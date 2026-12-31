@@ -1,0 +1,167 @@
+//! Shared mail tenant, `mail_cname_base` scope, and global domain index helpers.
+
+use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
+use anydb_spi_kv::KvStore;
+use anydb_spi_rel::{
+  Handle, RelCatalog, RelErr, RelKey, RelResult, RelRow, RelStaticTable, RelTxn, TenantRow,
+  TenantRowKey, decode_static_row_at,
+};
+use anydb_spi_tenant::sys_table_id;
+use anydb_spi_type::{DatabaseId, EngineId, RowScratch, SchemaId, TenantId, cname_slug};
+use anydb_store::KvRelEngine;
+
+/// `global_name.kind` tag for normalized mail domain names (`mail_domain.domain_norm`).
+pub const GLOBAL_NAME_KIND_MAIL_DOMAIN: u8 = 1;
+/// `global_name.kind` tag for encoded mail domain ID slugs (`cname_slug(domain_id)`).
+pub const GLOBAL_NAME_KIND_MAIL_DOMAIN_ID: u8 = 2;
+
+const SCOPE_SUBTREE: u8 = 1;
+const ROOT_MAX_SCOPE: u8 = 1;
+
+/// Builds the primary key handle of one `mail_dkim_key` row.
+#[must_use]
+pub fn dkim_key_handle(domain_id: u64, slot: u8) -> Handle {
+  let mut buf = Vec::with_capacity(9);
+  buf.extend_from_slice(&domain_id.to_be_bytes());
+  buf.push(slot);
+  Handle::new(buf)
+}
+
+/// Loads the `TenantRow` of `tenant_id` from `txn`.
+pub async fn load_tenant_row<S: KvStore + Clone, T: RelTxn>(
+  rel: &KvRelEngine<S>,
+  txn: &T,
+  tenant_id: TenantId,
+) -> RelResult<Option<TenantRow>> {
+  if rel.static_schema(sys_table_id::TENANT).is_none() {
+    return Err(RelErr::Internal(Box::from(
+      "tenant static table is not registered",
+    )));
+  }
+  let key = TenantRowKey {
+    tenant_id: tenant_id.get(),
+  };
+  let shard = key.shard_key();
+  let handle = key.to_handle();
+  let mut scratch = RowScratch::new();
+  let Some(buf) = txn.get(sys_table_id::TENANT, &shard, &handle, &[]).await? else {
+    return Ok(None);
+  };
+  Ok(Some(decode_static_row_at::<TenantRow>(
+    sys_table_id::TENANT,
+    shard.as_slice(),
+    handle.as_slice(),
+    buf.val(),
+    &mut scratch,
+  )?))
+}
+
+/// Builds the deduplicated ordered candidate tenants for a `mail_cname_base` lookup.
+///
+/// With a `TenantRow` the order is owner, intermediate ancestors bottom-up, then root.
+/// Without one it optionally falls back to `zone_tenant` before root.
+pub fn tenant_candidates(
+  owner_tenant: TenantId,
+  zone_tenant: Option<TenantId>,
+  row: Option<&TenantRow>,
+) -> RelResult<Vec<TenantId>> {
+  let mut out = vec![owner_tenant];
+  match row {
+    Some(row) => {
+      for raw in row.ancestor_path.iter().rev() {
+        let Some(id) = TenantId::new(*raw) else {
+          return Err(RelErr::TypeMismatch(Box::from(
+            "corrupt tenant ancestor_path",
+          )));
+        };
+        if id != owner_tenant && id != TenantId::ROOT && !out.contains(&id) {
+          out.push(id);
+        }
+      }
+    }
+    None => {
+      if let Some(zone_tenant) = zone_tenant
+        && zone_tenant != owner_tenant
+        && zone_tenant != TenantId::ROOT
+        && !out.contains(&zone_tenant)
+      {
+        out.push(zone_tenant);
+      }
+    }
+  }
+  if !out.contains(&TenantId::ROOT) {
+    out.push(TenantId::ROOT);
+  }
+  Ok(out)
+}
+
+/// Enforces `mail_cname_base.scope` for one candidate tenant.
+#[must_use]
+pub fn scope_allowed(
+  scope: Option<u8>,
+  candidate: TenantId,
+  owner_tenant: TenantId,
+  zone_tenant: Option<TenantId>,
+  had_row: bool,
+) -> bool {
+  let Some(scope) = scope else {
+    return true;
+  };
+  if candidate == owner_tenant {
+    return true;
+  }
+  if candidate == TenantId::ROOT {
+    return scope <= ROOT_MAX_SCOPE;
+  }
+  if had_row {
+    scope == SCOPE_SUBTREE
+  } else {
+    zone_tenant == Some(candidate) && scope <= ROOT_MAX_SCOPE
+  }
+}
+
+/// Resolves the owning tenant of a mail domain via the `global_name` (252) index in O(1).
+///
+/// Probes the `cname_slug(domain_id)` key first so delegated CNAME bases also resolve
+/// in one lookup, then falls back to `domain_norm` when `base` names the domain itself.
+pub async fn lookup_mail_domain_tenant<S: KvStore + Clone>(
+  rel: &KvRelEngine<S>,
+  domain_id: u64,
+  base: &str,
+) -> RelResult<Option<TenantId>> {
+  if rel.static_schema(GlobalNameRow::TABLE).is_none() {
+    return Ok(None);
+  }
+  let txn = rel
+    .begin(
+      TenantId::ROOT,
+      DatabaseId::new(1),
+      SchemaId::new(1),
+      GlobalNameRow::TABLE,
+    )
+    .await?;
+  let slug_key = GlobalNameRowKey {
+    kind: GLOBAL_NAME_KIND_MAIL_DOMAIN_ID,
+    engine_id: EngineId::MAIL.get(),
+    name: cname_slug(domain_id),
+  };
+  let by_id = GlobalNameRow::get(&txn, &slug_key).await;
+  let found = match by_id {
+    Ok(Some(row)) if row.subject_id == domain_id => Ok(TenantId::new(row.tenant_id)),
+    Ok(_) => {
+      let name_key = GlobalNameRowKey {
+        kind: GLOBAL_NAME_KIND_MAIL_DOMAIN,
+        engine_id: EngineId::MAIL.get(),
+        name: base.to_owned(),
+      };
+      match GlobalNameRow::get(&txn, &name_key).await {
+        Ok(Some(row)) if row.subject_id == domain_id => Ok(TenantId::new(row.tenant_id)),
+        Ok(_) => Ok(None),
+        Err(err) => Err(err),
+      }
+    }
+    Err(err) => Err(err),
+  };
+  let _ = txn.rollback().await;
+  found
+}

@@ -1,0 +1,39 @@
+[package]
+name = "dane_tlsa"
+homepage = "https://atomgit.com/anydb/alg-net/blob/main/dane_tlsa/README.md"
+description = "RFC 6698 / RFC 7672 DANE TLSA certificate verifier, SPKI DER extractor, and rustls ClientConfig builder"
+keywords = ["dane", "tlsa", "rustls", "tls", "x509"]
+categories = ["cryptography", "network-programming"]
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+dns_wire = ["dep:dns_wire"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+dns_wire = { version = "0.1.0", path = "../dns_wire", optional = true }
+rustls = { version = "0.23.49", default-features = false, features = [
+  "std",
+  "tls12"
+] }
+sha2 = "0.11.3"
+x509_lite = { version = "0.1.0", path = "../../codec/x509_lite", default-features = false }
+
+[dev-dependencies]
+aok = "0.1"
+ctor = "1"
+log = "0.4"
+log_init = "0.1"
+rustls-graviola-quic = "0.4.9"

@@ -1,0 +1,129 @@
+{
+  "version": 1,
+  "note": "Per-host per-unit work of the rows tool/insGuard.js protects. Regenerate with `./tool/insGuard.js --update` after a real gain; the bands are percentages around the recorded median.",
+  "host_li": [
+    {
+      "key": "projectstar|linux/x64|AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+      "host": "projectstar",
+      "os": "linux",
+      "arch": "x64",
+      "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+      "created_at": "2026-11-30T03:00:45.664Z",
+      "repeat": 3,
+      "sec": 0.2,
+      "cpu": "20-31",
+      "row_li": [
+        {
+          "scene": "chan/spsc_b100",
+          "imp": "hio-chan",
+          "unit": "msg",
+          "instr": 94.87,
+          "cycle": 163.49,
+          "instr_drift_pct": 5,
+          "cycle_drift_pct": 50,
+          "measured_cv_instr": 2.37,
+          "measured_cv_cycle": 34.1
+        },
+        {
+          "scene": "chan/mpsc4_unbounded",
+          "imp": "hio-chan",
+          "unit": "msg",
+          "instr": 176.12,
+          "cycle": 63.91,
+          "instr_drift_pct": 3,
+          "cycle_drift_pct": 50,
+          "measured_cv_instr": 0.63,
+          "measured_cv_cycle": 3.85
+        },
+        {
+          "scene": "chan/mpmc4_unbounded",
+          "imp": "hio-chan",
+          "unit": "msg",
+          "instr": 269.25,
+          "cycle": 644.38,
+          "instr_drift_pct": 5,
+          "cycle_drift_pct": 50,
+          "measured_cv_instr": 2.32,
+          "measured_cv_cycle": 25.5
+        },
+        {
+          "scene": "chan/mpmc16_unbounded",
+          "imp": "hio-chan",
+          "unit": "msg",
+          "instr": 289.63,
+          "cycle": 1099.81,
+          "instr_drift_pct": 5,
+          "cycle_drift_pct": 50,
+          "measured_cv_instr": 2.34,
+          "measured_cv_cycle": 2.44
+        },
+        {
+          "scene": "chan/rt_spsc_b100",
+          "imp": "hio-chan",
+          "unit": "msg",
+          "instr": 282.03,
+          "cycle": 50.67,
+          "instr_drift_pct": 3,
+          "cycle_drift_pct": 50,
+          "measured_cv_instr": 0.82,
+          "measured_cv_cycle": 2.52
+        },
+        {
+          "scene": "chan/rt_mpsc4_b100",
+          "imp": "hio-chan",
+          "unit": "msg",
+          "instr": 307.21,
+          "cycle": 70.08,
+          "instr_drift_pct": 3,
+          "cycle_drift_pct": 50,
+          "measured_cv_instr": 0,
+          "measured_cv_cycle": 0.34
+        },
+        {
+          "scene": "chan/rt_select4_rr",
+          "imp": "hio-chan",
+          "unit": "msg",
+          "instr": 459.52,
+          "cycle": 139.22,
+          "instr_drift_pct": 3,
+          "cycle_drift_pct": 50,
+          "measured_cv_instr": 0.53,
+          "measured_cv_cycle": 0.55
+        },
+        {
+          "scene": "chan/mpmc2_b100",
+          "imp": "hio-chan",
+          "unit": "msg",
+          "instr": 208.78,
+          "cycle": 879.61,
+          "instr_drift_pct": 8,
+          "cycle_drift_pct": 50,
+          "measured_cv_instr": 2.04,
+          "measured_cv_cycle": 10.07
+        },
+        {
+          "scene": "queue/spsc_seg_round",
+          "imp": "hio-spsc-seg",
+          "unit": "msg",
+          "instr": 41.43,
+          "cycle": 6.99,
+          "instr_drift_pct": 2,
+          "cycle_drift_pct": 50,
+          "measured_cv_instr": 0.2,
+          "measured_cv_cycle": 0.86
+        },
+        {
+          "scene": "queue/mpmc_seg_round",
+          "imp": "hio-mpmc-seg",
+          "unit": "msg",
+          "instr": 133.43,
+          "cycle": 96.87,
+          "instr_drift_pct": 3,
+          "cycle_drift_pct": 50,
+          "measured_cv_instr": 2.21,
+          "measured_cv_cycle": 2.37
+        }
+      ]
+    }
+  ]
+}

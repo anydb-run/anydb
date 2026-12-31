@@ -1,0 +1,92 @@
+cargo-features = ["panic-immediate-abort"]
+
+[workspace]
+resolver = "3"
+members = ["engine", "lua", "proto", "repl"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.1"
+license = "MulanPSL-2.0"
+repository = "https://atomgit.com/anydb/anydb"
+homepage = "https://anydb.run"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_unsafe = "deny"
+
+[workspace.lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+disallowed_macros = "deny"
+undocumented_unsafe_blocks = "deny"
+absolute_paths = "deny"
+ptr_as_ptr = "deny"
+ptr_cast_constness = "deny"
+ref_as_ptr = "deny"
+borrow_as_ptr = "deny"
+as_ptr_cast_mut = "deny"
+cast_ptr_alignment = "deny"
+transmute_ptr_to_ptr = "deny"
+useless_transmute = "deny"
+transmutes_expressible_as_ptr_casts = "deny"
+
+[workspace.dependencies.anydb_base]
+path = "../../type/core/base"
+version = "0.1.4"
+
+[workspace.dependencies.anydb_valkey_proto]
+path = "proto"
+version = "0.1.1"
+
+[workspace.dependencies.byte_wild]
+path = "../../alg/text/byte_wild"
+version = "0.2.0"
+
+[workspace.dependencies.hio]
+path = "../../hio"
+version = "0.2.4"
+
+[workspace.dependencies.hio_buf]
+path = "../../hio/core/buf"
+version = "0.2.4"
+
+[workspace.dependencies.hio_sync]
+path = "../../hio/core/sync"
+version = "0.2.2"
+
+[workspace.dependencies.ihash]
+path = "../../alg/hash/ihash"
+version = "0.3.1"
+
+[workspace.dependencies.sonic-rs]
+version = "0.5.12"
+
+[workspace.dependencies.thiserror]
+version = "2.0.21"
+
+[workspace.dependencies.zmij]
+version = "1.0.23"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+panic = "immediate-abort"
+overflow-checks = false
+debug = false
+strip = "symbols"
+split-debuginfo = "off"
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+debug = "line-tables-only"
+strip = "none"
+panic = "unwind"

@@ -1,0 +1,237 @@
+//! Four-level namespace resolution.
+
+use anydb_base::{DatabaseId, RoleId, SchemaId};
+use anydb_pg_parser::{AstArena, NodeList};
+use anydb_pg_sysview::{
+  ANYDB_SCHEMA, CRON_SCHEMA, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, PG_CATALOG,
+  PG_CATALOG_SCHEMA_ID, is_system_schema, system_schema_of, virtual_relation,
+};
+use anydb_plan::{BindContext, Error, Result, RoleContext, catalog::CatalogView};
+use anydb_sql_dialect::PgDialect;
+
+use super::{Binder, RelationRef, ResolvedRelation, name_text};
+
+impl<'c, C: CatalogView> Binder<'c, C> {
+  pub(super) fn schema_id_in(&self, db_id: DatabaseId, name: &str) -> Result<SchemaId> {
+    let catalog = self.catalog;
+    catalog
+      .schema_by_name(db_id, name)
+      .map(|schema| schema.schema_id)
+      .ok_or_else(|| Error::UndefinedSchema {
+        schema: String::from(name).into(),
+      })
+  }
+
+  /// Locates a catalog relation through the four-level namespace rules.
+  pub(crate) fn resolve_relation(&self, part_li: &[&str]) -> Result<RelationRef> {
+    if part_li.is_empty() {
+      return Err(Error::UndefinedTable {
+        name: String::new().into(),
+      });
+    }
+    let (db_id, schema_name, name) = match part_li {
+      [name] => {
+        if let Some(schema_id) = self.pg_catalog_relation(name) {
+          return Ok(RelationRef {
+            db_id: self.ctx.db_id,
+            schema_id,
+            name: String::from(*name),
+          });
+        }
+        if let Some((schema_id, name)) = self.search_path_relation(name) {
+          return Ok(RelationRef {
+            db_id: self.ctx.db_id,
+            schema_id,
+            name,
+          });
+        }
+        return Err(Error::UndefinedTable {
+          name: String::from(*name).into(),
+        });
+      }
+      [schema, name] => (self.ctx.db_id, *schema, *name),
+      [db_name, schema, name] => {
+        // The database qualifier is validated before the schema is inspected,
+        // so `missing_db.pg_catalog.pg_class` reports `3D000` instead of
+        // silently resolving against the current database.
+        let db_id = if db_name.eq_ignore_ascii_case(self.ctx.current_db_name.as_str()) {
+          self.ctx.db_id
+        } else {
+          if !self.ctx.allow_cross_db {
+            return Err(Error::CrossDatabase {
+              name: part_li.join(".").into(),
+            });
+          }
+          self
+            .catalog
+            .database_by_name(db_name)
+            .ok_or_else(|| Error::UndefinedDatabase {
+              name: String::from(*db_name).into(),
+            })?
+            .db_id
+        };
+        (db_id, *schema, *name)
+      }
+      _ => {
+        return Err(Error::Unsupported(
+          "qualified name with more than three parts",
+        ));
+      }
+    };
+    if is_system_schema(schema_name) {
+      if virtual_relation(schema_name, name).is_some()
+        && let Some(schema_id) = system_schema_of(schema_name)
+      {
+        return Ok(RelationRef {
+          db_id,
+          schema_id,
+          name: String::from(name),
+        });
+      }
+      return Err(Error::UndefinedTable {
+        name: String::from(name).into(),
+      });
+    }
+    let schema_id = self.schema_id_in(db_id, schema_name)?;
+    Ok(RelationRef {
+      db_id,
+      schema_id,
+      name: String::from(name),
+    })
+  }
+
+  /// Resolves one relation reference to a table, virtual catalog or view.
+  pub(crate) fn relation_of(&self, relation: &RelationRef) -> Result<ResolvedRelation<'c>> {
+    if relation.schema_id == PG_CATALOG_SCHEMA_ID
+      || relation.schema_id == INFORMATION_SCHEMA_ID
+      || is_system_schema(
+        self
+          .catalog
+          .schema_by_id(relation.schema_id)
+          .map(|schema| schema.name.as_str())
+          .unwrap_or_default(),
+      )
+    {
+      let schema_name = if relation.schema_id == PG_CATALOG_SCHEMA_ID {
+        PG_CATALOG
+      } else {
+        INFORMATION_SCHEMA
+      };
+      let table =
+        virtual_relation(schema_name, &relation.name).ok_or_else(|| Error::UndefinedTable {
+          name: relation.name.clone().into(),
+        })?;
+      return Ok(ResolvedRelation::Virtual(Box::new(table)));
+    }
+    if let Some(schema) = self.catalog.schema_by_id(relation.schema_id)
+      && schema.db_id != relation.db_id
+    {
+      return Err(Error::UndefinedTable {
+        name: relation.name.clone().into(),
+      });
+    }
+    if let Some(table) = self
+      .catalog
+      .table_by_name(relation.schema_id, &relation.name)
+    {
+      return Ok(ResolvedRelation::Table(table));
+    }
+    if let Some(view) = self
+      .catalog
+      .view_by_name(relation.schema_id, &relation.name)
+    {
+      return Ok(ResolvedRelation::View(view));
+    }
+    Err(Error::UndefinedTable {
+      name: relation.name.clone().into(),
+    })
+  }
+
+  /// Implicit `pg_catalog` lookup for a one-part name.
+  pub(super) fn pg_catalog_relation(&self, name: &str) -> Option<SchemaId> {
+    if virtual_relation(PG_CATALOG, name).is_some() {
+      Some(PG_CATALOG_SCHEMA_ID)
+    } else {
+      None
+    }
+  }
+
+  /// Walks the effective `search_path` for a one-part name.
+  pub(super) fn search_path_relation(&self, name: &str) -> Option<(SchemaId, String)> {
+    for entry in &self.ctx.search_path {
+      let raw = entry.as_str();
+      let schema_name = if raw == "\"$user\"" || raw == "$user" {
+        let user = self.ctx.user_name.as_str();
+        if is_system_schema(user)
+          || user.eq_ignore_ascii_case(ANYDB_SCHEMA)
+          || user.eq_ignore_ascii_case(CRON_SCHEMA)
+        {
+          continue;
+        }
+        user
+      } else {
+        raw
+      };
+      let Some(schema) = self.catalog.schema_by_name(self.ctx.db_id, schema_name) else {
+        continue;
+      };
+      if self.catalog.table_by_name(schema.schema_id, name).is_some()
+        || self.catalog.view_by_name(schema.schema_id, name).is_some()
+      {
+        return Some((schema.schema_id, String::from(name)));
+      }
+    }
+    None
+  }
+}
+
+/// Relation object kind resolved by the namespace lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedRelationKind {
+  /// Base table from the catalog.
+  Table,
+  /// Shared virtual system catalog.
+  Virtual,
+  /// View metadata.
+  View,
+}
+
+/// One relation resolved through the binder namespace rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRelationTarget {
+  /// Owning database.
+  pub db_id: DatabaseId,
+  /// Resolved schema.
+  pub schema_id: SchemaId,
+  /// Resolved relation name.
+  pub name: String,
+  /// Resolved object kind.
+  pub kind: ResolvedRelationKind,
+  /// View identifier when the target is a view.
+  pub view_id: Option<u32>,
+}
+
+/// Resolves one AST relation name through the binder namespace rules.
+pub fn resolve_relation_target<C: CatalogView>(
+  catalog: &C,
+  ctx: BindContext<PgDialect>,
+  arena: &AstArena<'_>,
+  relation: NodeList,
+) -> Result<ResolvedRelationTarget> {
+  let part_li = name_text(arena, relation);
+  // Namespace resolution does not inspect role privileges.
+  let binder = Binder::new(catalog, ctx, RoleContext::role(RoleId::new(1)));
+  let relation_ref = binder.resolve_relation(&part_li)?;
+  let (kind, view_id) = match binder.relation_of(&relation_ref)? {
+    ResolvedRelation::Table(_) => (ResolvedRelationKind::Table, None),
+    ResolvedRelation::Virtual(_) => (ResolvedRelationKind::Virtual, None),
+    ResolvedRelation::View(view) => (ResolvedRelationKind::View, Some(view.view_id)),
+  };
+  Ok(ResolvedRelationTarget {
+    db_id: relation_ref.db_id,
+    schema_id: relation_ref.schema_id,
+    name: relation_ref.name,
+    kind,
+    view_id,
+  })
+}

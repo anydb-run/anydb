@@ -1,0 +1,30 @@
+[package]
+name = "anydb_kv_compact_spi"
+description = "Stateless remote compaction coordination protocol and .compactions CAS store for anydb"
+keywords = ["compaction", "lsm", "cas", "object-storage", "spi"]
+categories = ["database-implementations", "data-structures"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_kv_format.workspace = true
+anydb_spi_compact.workspace = true
+anydb_spi_obj.workspace = true
+anydb_spi_type.workspace = true
+crc32c_simd.workspace = true
+hio_ctrl = { workspace = true, features = ["rt"] }
+icode.workspace = true
+zerocopy.workspace = true
+
+[dev-dependencies]
+anydb_mock_compact.workspace = true
+anydb_mock_obj.workspace = true
+hio_exec.workspace = true
+hio_trait.workspace = true

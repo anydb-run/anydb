@@ -1,0 +1,39 @@
+[package]
+name = "anydb_kv_lsm"
+description = "Per-core !Send SlateDB-style LSM engine over ObjStore and HybridCache with EpochFence"
+keywords = ["lsm", "slatedb", "object-storage", "hybrid-cache", "wal"]
+categories = ["database-implementations", "data-structures"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_cache_hybrid.workspace = true
+anydb_kv_format.workspace = true
+anydb_obj_common.workspace = true
+anydb_spi_cache.workspace = true
+anydb_spi_obj.workspace = true
+anydb_spi_type.workspace = true
+arena_btree.workspace = true
+hio_cache.workspace = true
+hio_ctrl = { workspace = true, features = ["rt"] }
+hio_exec.workspace = true
+hio_sync.workspace = true
+hio_trait.workspace = true
+ihash.workspace = true
+loser_tree.workspace = true
+ordkey.workspace = true
+s3fifo.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+anydb_mock_cache.workspace = true
+anydb_mock_obj.workspace = true
+hio = { workspace = true, features = ["fs", "ext", "macro"] }
+hio_buf.workspace = true

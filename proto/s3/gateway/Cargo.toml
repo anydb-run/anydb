@@ -1,0 +1,52 @@
+[package]
+name = "anydb_s3_gateway"
+description = "Per-core S3 protocol HTTP/1.1 gateway with SigV4 authentication and streaming object assembly"
+keywords = ["s3", "gateway", "object-storage", "http", "sigv4"]
+categories = ["network-programming", "database-implementations"]
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+anydb_obj_s3.workspace = true
+anydb_rel_sys.workspace = true
+anydb_spi_kv.workspace = true
+anydb_spi_obj.workspace = true
+anydb_spi_proto.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_tenant.workspace = true
+anydb_spi_type.workspace = true
+anydb_tenant.workspace = true
+anydb_net.workspace = true
+aws_sigv4.workspace = true
+byte_b64.workspace = true
+chunk_aead.workspace = true
+civil_date.workspace = true
+crc32c_simd.workspace = true
+iam_policy.workspace = true
+icode.workspace = true
+ihash.workspace = true
+byte_hex.workspace = true
+hio = { workspace = true, default-features = false, features = ["fs", "srv", "sync"] }
+hio_exec.workspace = true
+hio_http_base.workspace = true
+hio_trait.workspace = true
+itoa.workspace = true
+log.workspace = true
+mime_stream.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+wsieve = { version = "0.1.1", path = "../../../alg/cache/wsieve" }
+
+[dev-dependencies]
+anydb_mock_kv.workspace = true
+anydb_mock_obj.workspace = true
+anydb_store.workspace = true
+hio = { workspace = true, features = ["mock", "sync"] }
+hmac.workspace = true
+ordkey.workspace = true

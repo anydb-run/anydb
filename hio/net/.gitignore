@@ -1,0 +1,11 @@
+*.rlib
+.run-*
+.codegraph/
+node_modules/
+target/
+target-*/
+/sh
+/sh/
+
+/target2/
+issue/

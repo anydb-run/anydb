@@ -1,0 +1,8 @@
+export const TICK_ACME = 0,
+  TICK_DNS = 1,
+  TICK_CDN = 2,
+  TICK_CF = 3,
+  TICK_PUSH = 4,
+  TICK_ALERT = 5,
+  TICK_BINDING = 6,
+  TICK_ACCOUNT = 7

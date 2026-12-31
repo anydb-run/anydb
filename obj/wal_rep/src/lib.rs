@@ -1,0 +1,72 @@
+//! Multi-replica quorum object channel for high-frequency WAL and Manifest files.
+
+#![forbid(unsafe_code)]
+
+mod gc;
+mod ops;
+mod page;
+mod quorum;
+mod record;
+mod replica;
+mod slot;
+mod stream_page;
+
+use anydb_spi_obj::{ObjErr, ObjKey, ObjResult, ObjStore};
+pub use gc::{WalGcCfg, WalGcStats};
+pub(crate) use hio_ctrl::pin_inline_slots;
+pub use record::WriteVer;
+use record::{RecordKind, blob_key, meta_key};
+pub use replica::{ReplicaNode, WalRepStore};
+use slot::read_slot_on;
+
+/// Local evidence for a small metadata object, never a quorum decision.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReplicaProbe {
+  /// Only the metadata slot is absent. Orphan blobs and other keys may exist.
+  Empty,
+  /// One live, committed slot and its verified, version-bound payload.
+  Committed {
+    /// Compare the entire stamp across replicas, including the writer and attempt.
+    ver: WriteVer,
+    /// Compare the bytes as well before accepting a common version.
+    data: Vec<u8>,
+  },
+  /// A prepare, tombstone, cleared slot, or missing payload precludes a vote.
+  Unresolved,
+}
+
+/// Reads one physical replica of a key written with [`ObjStore::put`].
+///
+/// Pass the underlying store, never a repairing [`WalRepStore`]. This performs
+/// only local gets, without resolving prepares, repairing replicas or fencing.
+/// Streamed objects use a different, chunk-dependent ETag and are unsupported.
+/// Read and integrity errors propagate. A missing slot alone cannot prove a
+/// fresh volume or authorize initialization.
+pub async fn probe_replica<B: ObjStore>(store: &B, key: &ObjKey) -> ObjResult<ReplicaProbe> {
+  let Some(slot) = read_slot_on(store, &meta_key(key)?).await? else {
+    return Ok(ReplicaProbe::Empty);
+  };
+  let (Some(entry), None) = (slot.state.committed, slot.state.prepared) else {
+    return Ok(ReplicaProbe::Unresolved);
+  };
+  if entry.kind == RecordKind::Tombstone {
+    return Ok(ReplicaProbe::Unresolved);
+  }
+  let ver = entry.ver;
+  if ver.seq == 0 || ver.writer_id == 0 {
+    return Err(ObjErr::Protocol("invalid committed replica version".into()));
+  }
+  let data = match store.get(&blob_key(key, ver)?).await {
+    Ok(obj) => obj.data,
+    Err(ObjErr::NotFound) => return Ok(ReplicaProbe::Unresolved),
+    Err(err) => return Err(err),
+  };
+  if data.len() as u64 != entry.size_byte {
+    return Err(ObjErr::Protocol("replica payload size mismatch".into()));
+  }
+  entry.checksum.verify(&data)?;
+  if ops::unary_etag(&data, ver.seq) != entry.etag {
+    return Err(ObjErr::Protocol("replica unary ETag mismatch".into()));
+  }
+  Ok(ReplicaProbe::Committed { ver, data })
+}

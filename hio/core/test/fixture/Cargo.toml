@@ -1,0 +1,24 @@
+
+[package]
+name = "hio_fixture"
+version = "0.1.0"
+description = "Static TLS certificate fixtures shared by the hio test and benchmark suites"
+keywords = ["certificate", "test", "fixture", "tls"]
+categories = ["development-tools::testing"]
+
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+
+[package.repository]
+workspace = true
+
+[lints]
+workspace = true

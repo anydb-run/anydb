@@ -1,0 +1,32 @@
+
+[package]
+name = "ec_simd"
+homepage = "https://atomgit.com/anydb/alg-codec/blob/main/ec_simd/README.md"
+description = "High-speed systematic Cauchy Reed-Solomon erasure coding over GF(2^8) powered by fearless_simd"
+keywords = ["erasure-coding", "reed-solomon", "simd", "galois-field", "fec"]
+categories = ["algorithms", "encoding", "compression", "data-structures"]
+version = "0.2.2"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+rustc-args = ["-C", "target-feature=+aes"]
+
+[dependencies]
+fearless_simd = "1.4.0"
+thiserror = "2"
+
+[dev-dependencies]
+aok = "0.1"
+ctor = "1"
+log = "0.4"
+log_init = "0.1"

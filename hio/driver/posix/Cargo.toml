@@ -1,0 +1,96 @@
+
+[package]
+version = "0.2.2"
+readme = "README.md"
+name = "hio_posix"
+description = "Shared POSIX base for the hio Linux and macOS backends: error helpers, auxiliary drains, sockets, Unix sockets, file-system calls, signals and terminal control"
+keywords = ["posix", "unix", "async", "runtime", "zero-copy"]
+categories = ["asynchronous", "network-programming", "os::unix-apis"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+net = []
+tcp = ["net"]
+udp = ["net"]
+uds = ["net"]
+fs = []
+idle = []
+signal = []
+shm = []
+proc = ["dep:ihash"]
+tty = []
+
+[dependencies.hio_trait]
+version = "0.2.2"
+path = "../../core/trait"
+features = ["std"]
+
+[[test]]
+name = "fs"
+path = "tests/fs.rs"
+required-features = ["fs"]
+
+[[test]]
+name = "net"
+path = "tests/net.rs"
+required-features = ["net"]
+
+[[test]]
+name = "proc"
+path = "tests/proc.rs"
+required-features = ["proc"]
+
+[[test]]
+name = "shm"
+path = "tests/shm.rs"
+required-features = ["shm"]
+
+[[test]]
+name = "udp"
+path = "tests/udp.rs"
+required-features = ["udp"]
+
+[[test]]
+name = "uds"
+path = "tests/uds.rs"
+required-features = ["uds"]
+
+[[test]]
+name = "uds_pass"
+path = "tests/uds_pass.rs"
+required-features = ["uds"]
+
+[lints]
+workspace = true
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.192"
+
+[target."cfg(unix)".dependencies.ihash]
+path = "../../../alg/hash/ihash"
+version = "0.3.1"
+optional = true
+
+[target."cfg(unix)".dependencies.hio_slab]
+version = "0.2.2"
+path = "../../core/slab"
+
+[dev-dependencies.hio_test_support]
+path = "../../core/test/test_support"
+version = "0.1.0"

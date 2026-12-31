@@ -1,0 +1,25 @@
+[package]
+name = "posting_shard"
+homepage = "https://atomgit.com/anydb/alg-struct/blob/main/posting_shard/README.md"
+description = "Adaptive Elias-Fano and RoaringBitmap posting-list shard codec with zero-expansion intersection"
+keywords = [
+  "posting-list",
+  "elias-fano",
+  "roaring",
+  "inverted-index",
+  "compression"
+]
+categories = ["data-structures", "compression", "encoding"]
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/README.md"]
+
+[lints]
+workspace = true
+
+[dependencies]
+eliasfano = { version = "0.1.1", path = "../eliasfano" }
+roaring = "0.12.0"

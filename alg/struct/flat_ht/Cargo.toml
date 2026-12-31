@@ -1,0 +1,32 @@
+
+[package]
+name = "flat_ht"
+homepage = "https://atomgit.com/anydb/alg-struct/blob/main/flat_ht/README.md"
+description = "SIMD SwissTable flat hash multi-map and group table for SQL hash join, aggregate, and distinct"
+keywords = ["hashtable", "swisstable", "simd", "hash-join", "no-std"]
+categories = ["data-structures", "algorithms", "no-std"]
+version = "0.1.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/benches/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["fearless_simd/std"]
+
+[[bench]]
+name = "main"
+harness = false
+
+[dependencies]
+fearless_simd = { version = "1.4.0", default-features = false }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+rustc-args = ["-C", "target-feature=+aes"]

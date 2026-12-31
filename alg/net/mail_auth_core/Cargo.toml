@@ -1,0 +1,42 @@
+
+[package]
+name = "mail_auth_core"
+homepage = "https://atomgit.com/anydb/alg-net/blob/main/mail_auth_core/README.md"
+description = "Pure no-IO mail authentication primitives: DKIM (RSA-2048 compact p/q & Ed25519), SPF FSM and DMARC"
+keywords = ["dkim", "spf", "dmarc", "email", "cryptography"]
+categories = ["email", "cryptography", "authentication"]
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["send", "verify"]
+send = ["dep:rand_chacha", "dep:getrandom", "dep:ihash"]
+verify = ["dep:ihash"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+rustc-args = ["-C", "target-feature=+aes"]
+
+[dependencies]
+byte_b64 = { version = "0.1.0", path = "../../codec/byte_b64" }
+crypto_base = { version = "0.1.0", path = "../../hash/crypto_base", features = ["hash"] }
+ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
+getrandom = { version = "0.4.4", optional = true }
+ihash = { version = "0.3.1", path = "../../hash/ihash", optional = true }
+mapped_cidr = { version = "0.1.0", path = "../mapped_cidr" }
+num-bigint-dig = "0.9.1"
+rand_chacha = { version = "0.10.1", optional = true }
+rsa = "0.10.0"
+sha2 = "0.11.3"
+thiserror = "2"
+
+[dev-dependencies]
+base64 = "0.23.1"

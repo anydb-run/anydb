@@ -1,0 +1,40 @@
+[package]
+name = "anydb_catalog"
+description = "Unlimited u64 catalog namespace, Mode A/B layout, sharded ids and per-core metadata cache"
+keywords = ["database", "catalog", "postgresql", "multi-org"]
+categories = ["database", "data-structures"]
+version = "0.1.2"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hio_sync.workspace = true
+hipstr.workspace = true
+ihash.workspace = true
+anydb_base.workspace = true
+anydb_cdc.workspace = true
+anydb_spi_kv.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_type.workspace = true
+anydb_tuple.workspace = true
+icode.workspace = true
+strum = { workspace = true, features = ["derive"] }
+thiserror.workspace = true
+zerocopy.workspace = true
+hio_exec.workspace = true
+hio_trait.workspace = true
+ordkey.workspace = true
+wsieve.workspace = true
+
+[dev-dependencies]
+anydb_mock_kv.workspace = true
+anydb_spi_kv.workspace = true
+hlc_clock.workspace = true
+
+hio = { workspace = true, features = ["mock"] }

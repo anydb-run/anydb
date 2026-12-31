@@ -1,0 +1,32 @@
+[package]
+name = "anydb_fts"
+description = "Stateless sharded GIN full-text search over ordered index keys"
+keywords = ["database", "full-text", "gin", "fts", "search"]
+categories = ["database"]
+version = "0.1.2"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+log = { workspace = true, features = ["kv"] }
+anydb_autoid.workspace = true
+anydb_base.workspace = true
+fts_kernel.workspace = true
+anydb_index.workspace = true
+anydb_store.workspace = true
+roaring.workspace = true
+thiserror.workspace = true
+anydb_spi_kv.workspace = true
+ordkey.workspace = true
+posting_shard.workspace = true
+
+[dev-dependencies]
+anydb_mock_kv.workspace = true
+eliasfano.workspace = true
+hio = { workspace = true, features = ["mock"] }

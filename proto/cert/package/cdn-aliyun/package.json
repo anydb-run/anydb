@@ -1,0 +1,30 @@
+{
+  "name": "@anydb/cert-cdn-aliyun",
+  "version": "0.1.0",
+  "description": "Aliyun CDN, ESA and CAS certificate binding and cleanup",
+  "license": "MulanPSL-2.0",
+  "type": "module",
+  "exports": {
+    "./cdn": "./src/cdn.js",
+    "./esa": "./src/esa.js",
+    "./cas": "./src/cas.js"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "keywords": [
+    "certificate",
+    "cdn",
+    "aliyun",
+    "esa",
+    "cas"
+  ],
+  "dependencies": {
+    "@anydb/cert-core": "workspace:*",
+    "@anydb/cert-sign": "workspace:*"
+  }
+}

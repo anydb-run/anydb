@@ -1,0 +1,39 @@
+[package]
+name = "anydb_obj_pool"
+description = "Immutable erasure-coded storage pools with zero-downtime hot expansion for anydb"
+keywords = ["object-storage", "erasure-coding", "pool", "expansion"]
+categories = ["database-implementations", "data-structures"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_obj_common = { path = "../common", version = "0.1.0" }
+anydb_spi_obj.workspace = true
+ec_stripe.workspace = true
+blob_pack = { version = "0.1.0", path = "../../alg/codec/blob_pack" }
+byte_b64 = { version = "0.1.0", path = "../../alg/codec/byte_b64" }
+crc32c_simd.workspace = true
+hio_exec.workspace = true
+hio_ctrl = { workspace = true, features = ["rt"] }
+hio_sync.workspace = true
+icode.workspace = true
+ihash.workspace = true
+thiserror.workspace = true
+tier_codec.workspace = true
+zerocopy.workspace = true
+anydb_spi_type.workspace = true
+
+[dev-dependencies]
+anydb_mock_obj.workspace = true
+anydb_obj_disk.workspace = true
+anydb_obj_server.workspace = true
+hio = { workspace = true, features = ["udp", "net", "macro"] }
+hio_quic_plain.workspace = true
+hio_rpc.workspace = true

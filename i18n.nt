@@ -1,0 +1,4 @@
+-
+  dir: ./**/i18n
+  from: zh
+  replace: https://cdn.jsdmirror.com/gh/anydb-run/.github@95af260/out/$lang/

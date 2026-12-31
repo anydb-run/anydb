@@ -1,0 +1,34 @@
+
+[package]
+name = "prefix_block"
+homepage = "https://atomgit.com/anydb/alg-struct/blob/main/prefix_block/README.md"
+description = "Deterministic restart-point prefix-delta ordered block codec with Elias-Fano and fearless_simd"
+keywords = ["prefix-delta", "sst", "block", "no-std", "simd"]
+categories = ["data-structures", "encoding", "no-std"]
+version = "0.1.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/benches/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["common_prefix/std"]
+
+[[bench]]
+name = "main"
+harness = false
+
+[dependencies]
+byte_varint = { version = "0.1.0", path = "../../codec/byte_varint" }
+common_prefix.workspace = true
+eliasfano = { version = "0.1.1", path = "../eliasfano", default-features = false }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+rustc-args = ["-C", "target-feature=+aes"]

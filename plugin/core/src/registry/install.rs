@@ -1,0 +1,579 @@
+//! Extension installation, recording, reconciliation and drop.
+
+use std::rc::Rc;
+
+use anydb_spi_plugin::{PluginHost, PluginResult, PluginScope};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+
+use super::{
+  InstallExtOpt, InstalledExtension, PluginRegistry, PluginTarget, merge_index_am_into,
+  register_guc_into, register_shared_func_into, register_shared_op_into, register_type_into,
+};
+use crate::{
+  datum::plugin_err,
+  def::normalize_ext_name,
+  name::NameFold,
+  scope::{
+    BuiltinContribution, BuiltinEntry, DbPluginState, InstalledSnapshot, PluginDelta, PluginUndoOp,
+  },
+  sqlstate::{
+    SQLSTATE_DATA_EXCEPTION, SQLSTATE_DEPENDENT_OBJECTS_EXIST, SQLSTATE_DUPLICATE_OBJECT,
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_OBJECT,
+  },
+};
+
+/// Mutable state threaded through a recursive built-in install.
+struct InstallCtx<'h, 'd> {
+  target: PluginTarget,
+  host: Option<&'h mut dyn PluginHost>,
+  in_progress: Vec<String>,
+  delta: Option<&'d mut PluginDelta>,
+}
+
+impl PluginRegistry {
+  /// Installs a compiled-in Rust plugin into the active database.
+  pub fn install_builtin(
+    &mut self,
+    name: &str,
+    schema: Option<&str>,
+    version: Option<&str>,
+    if_not_exists: bool,
+    cascade: bool,
+  ) -> PluginResult<bool> {
+    let opt = InstallExtOpt {
+      schema,
+      version,
+      if_not_exists,
+      cascade,
+    };
+    self.install_builtin_in(self.active_scope(), name, opt, None)
+  }
+
+  /// Installs a compiled-in Rust plugin into `scope`, executing [`anydb_spi_plugin::PgPlugin::on_install`]
+  /// when `host` is active.
+  pub fn install_builtin_in(
+    &mut self,
+    scope: PluginScope,
+    name: &str,
+    opt: InstallExtOpt<'_>,
+    host: Option<&mut dyn PluginHost>,
+  ) -> PluginResult<bool> {
+    let mut scratch = PluginDelta::new(scope);
+    let mut ctx = InstallCtx {
+      target: PluginTarget::Scope(scope),
+      host,
+      in_progress: Vec::new(),
+      delta: Some(&mut scratch),
+    };
+    let outcome = self.install_builtin_inner(name, opt, &mut ctx);
+    if outcome.is_err() {
+      let undo_li = scratch.take_all();
+      self.apply_undo_target(PluginTarget::Scope(scope), undo_li);
+    }
+    outcome
+  }
+
+  /// Installs a compiled-in Rust plugin into the core-wide preinstalled view.
+  ///
+  /// Used by [`crate::PluginSet::populate`] for providers enabled with
+  /// `with_auto_plugin`; prerequisites are installed under `CASCADE` and a
+  /// failure rolls every contribution back.
+  pub fn install_preinstalled(&mut self, name: &str) -> PluginResult<bool> {
+    let mut scratch = PluginDelta::new(PluginScope::default());
+    let mut ctx = InstallCtx {
+      target: PluginTarget::Preinstalled,
+      host: None,
+      in_progress: Vec::new(),
+      delta: Some(&mut scratch),
+    };
+    let opt = InstallExtOpt {
+      schema: None,
+      version: None,
+      if_not_exists: true,
+      cascade: true,
+    };
+    let outcome = self.install_builtin_inner(name, opt, &mut ctx);
+    if outcome.is_err() {
+      let undo_li = scratch.take_all();
+      self.apply_undo_target(PluginTarget::Preinstalled, undo_li);
+    }
+    outcome
+  }
+
+  /// Installs a compiled-in Rust plugin, executing [`anydb_spi_plugin::PgPlugin::on_install`]
+  /// when `host` is active.
+  pub fn install_builtin_with_host(
+    &mut self,
+    name: &str,
+    opt: InstallExtOpt<'_>,
+    host: Option<&mut dyn PluginHost>,
+  ) -> PluginResult<bool> {
+    self.install_builtin_in(self.active_scope(), name, opt, host)
+  }
+
+  fn install_builtin_inner(
+    &mut self,
+    name: &str,
+    opt: InstallExtOpt<'_>,
+    ctx: &mut InstallCtx<'_, '_>,
+  ) -> PluginResult<bool> {
+    let target = ctx.target;
+    let key = normalize_ext_name(name);
+    if self
+      .target_state(target)
+      .is_some_and(|state| state.installed_map.contains_key(key.as_str()))
+    {
+      if opt.if_not_exists {
+        return Ok(false);
+      }
+      return Err(plugin_err(
+        SQLSTATE_DUPLICATE_OBJECT,
+        format!("extension \"{key}\" already exists"),
+      ));
+    }
+    if ctx.in_progress.iter().any(|item| item == &key) {
+      return Err(plugin_err(
+        SQLSTATE_DATA_EXCEPTION,
+        format!("extension dependency cycle detected at \"{key}\""),
+      ));
+    }
+    ctx.in_progress.push(key.clone());
+    let outcome = self.install_builtin_checked(&key, opt, ctx);
+    ctx.in_progress.pop();
+    outcome
+  }
+
+  fn install_builtin_checked(
+    &mut self,
+    key: &str,
+    opt: InstallExtOpt<'_>,
+    ctx: &mut InstallCtx<'_, '_>,
+  ) -> PluginResult<bool> {
+    let target = ctx.target;
+    let (default_version, manifest_schema, relocatable, comment, require_li, plugin) = {
+      let entry = self.builtin.get(key).ok_or_else(|| {
+        plugin_err(
+          SQLSTATE_UNDEFINED_OBJECT,
+          format!("extension \"{key}\" is not available"),
+        )
+      })?;
+      let manifest = &entry.manifest;
+      if let Some(requested_ver) = opt.version
+        && requested_ver != manifest.default_version.as_ref()
+      {
+        return Err(plugin_err(
+          SQLSTATE_DATA_EXCEPTION,
+          format!("extension \"{key}\" has no installation script for version \"{requested_ver}\""),
+        ));
+      }
+      let require_li: Rc<[String]> = manifest
+        .require_li
+        .iter()
+        .map(|req| req.to_string())
+        .collect::<Vec<_>>()
+        .into();
+      (
+        manifest.default_version.to_string(),
+        manifest.schema.as_ref().map(|schema| schema.to_string()),
+        manifest.relocatable,
+        manifest.comment.to_string(),
+        require_li,
+        Rc::clone(&entry.plugin),
+      )
+    };
+    for req in require_li.iter() {
+      let req_key = normalize_ext_name(req);
+      let present = match target {
+        PluginTarget::Preinstalled => self
+          .preinstalled
+          .installed_map
+          .contains_key(req_key.as_str()),
+        PluginTarget::Scope(scope) => self.is_installed_in(scope, &req_key),
+      };
+      if !present {
+        if opt.cascade {
+          self.install_builtin_inner(
+            &req_key,
+            InstallExtOpt {
+              schema: opt.schema,
+              version: None,
+              if_not_exists: true,
+              cascade: true,
+            },
+            ctx,
+          )?;
+        } else {
+          return Err(plugin_err(
+            SQLSTATE_UNDEFINED_OBJECT,
+            format!(
+              "required extension \"{req_key}\" is not installed; use CASCADE to install required extensions"
+            ),
+          ));
+        }
+      }
+    }
+
+    let target_schema = opt
+      .schema
+      .map(str::to_owned)
+      .or(manifest_schema)
+      .unwrap_or_else(|| String::from("public"));
+    let oid = self.alloc_oid()?;
+    let contribution = {
+      let (state, builtin) = self.target_state_and_builtin_mut(target);
+      let entry = builtin.get(key).ok_or_else(|| {
+        plugin_err(
+          SQLSTATE_UNDEFINED_OBJECT,
+          format!("extension \"{key}\" is not available"),
+        )
+      })?;
+      register_contribution_into(state, entry);
+      Rc::clone(&entry.contribution)
+    };
+    if let Some(sql_host) = ctx.host.as_deref_mut()
+      && let Err(err) = plugin.borrow_mut().on_install(sql_host)
+    {
+      undo_contribution_in(self.target_state_mut(target), &contribution);
+      return Err(err);
+    }
+    self.target_state_mut(target).insert(InstalledExtension {
+      oid,
+      name: key.to_owned(),
+      schema: target_schema,
+      version: opt.version.map_or(default_version, str::to_owned),
+      relocatable,
+      comment,
+      from_native_abi: false,
+      func_name_li: Rc::clone(&contribution.func_name_li),
+      func_sig_li: Rc::clone(&contribution.func_sig_li),
+      type_name_li: Rc::clone(&contribution.type_name_li),
+      op_def_li: Rc::clone(&contribution.op_def_li),
+      guc_name_li: Rc::clone(&contribution.guc_name_li),
+      index_am_li: Rc::clone(&contribution.index_am_li),
+      require_li,
+    });
+    if let Some(delta) = ctx.delta.as_mut() {
+      delta.push(PluginUndoOp::RemoveInstalled(key.to_owned()));
+    }
+    Ok(true)
+  }
+
+  /// Records an installed extension (including extensions loaded via `plugin/pg_abi`).
+  pub fn record_installed(&mut self, ext: InstalledExtension) -> PluginResult<u32> {
+    self.record_installed_in(self.active_scope(), ext)
+  }
+
+  /// Records an installed extension inside `scope`.
+  pub fn record_installed_in(
+    &mut self,
+    scope: PluginScope,
+    mut ext: InstalledExtension,
+  ) -> PluginResult<u32> {
+    if ext.oid == 0 {
+      ext.oid = self.alloc_oid()?;
+    } else if ext.oid >= self.next_oid {
+      self.next_oid = ext.oid.saturating_add(1);
+    }
+    let key = normalize_ext_name(&ext.name);
+    ext.name = key;
+    let oid = ext.oid;
+    self.state_in_mut(scope).insert(ext);
+    Ok(oid)
+  }
+
+  /// Removes an installed extension and any functions/operators/types/GUCs/opclasses it owns.
+  pub fn drop_extension(&mut self, name: &str, if_exists: bool) -> PluginResult<bool> {
+    self.drop_extension_cascade_in(self.active_scope(), name, if_exists, None, false)
+  }
+
+  /// Removes an installed extension, running [`anydb_spi_plugin::PgPlugin::on_drop`] when `host` is supplied.
+  pub fn drop_extension_with_host(
+    &mut self,
+    name: &str,
+    if_exists: bool,
+    host: Option<&mut dyn PluginHost>,
+  ) -> PluginResult<bool> {
+    self.drop_extension_cascade_in(self.active_scope(), name, if_exists, host, false)
+  }
+
+  /// Removes an installed extension inside `scope`, optionally cascading.
+  pub fn drop_extension_cascade_in(
+    &mut self,
+    scope: PluginScope,
+    name: &str,
+    if_exists: bool,
+    host: Option<&mut dyn PluginHost>,
+    cascade: bool,
+  ) -> PluginResult<bool> {
+    let key = normalize_ext_name(name);
+    if !self.installed_in_scope(scope, &key, if_exists)? {
+      return Ok(false);
+    }
+    let order_li = self.drop_order_checked(scope, &key, cascade)?;
+    let mut host = host;
+    for drop_key in order_li {
+      self.drop_one_in(scope, &drop_key, &mut host)?;
+    }
+    self.prune_if_empty(scope);
+    Ok(true)
+  }
+
+  fn installed_in_scope(
+    &self,
+    scope: PluginScope,
+    key: &str,
+    if_exists: bool,
+  ) -> PluginResult<bool> {
+    if self
+      .state_in(scope)
+      .is_some_and(|state| state.installed_map.contains_key(key))
+    {
+      return Ok(true);
+    }
+    if if_exists {
+      return Ok(false);
+    }
+    Err(plugin_err(
+      SQLSTATE_UNDEFINED_OBJECT,
+      format!("extension \"{key}\" does not exist"),
+    ))
+  }
+
+  fn drop_order_checked(
+    &self,
+    scope: PluginScope,
+    key: &str,
+    cascade: bool,
+  ) -> PluginResult<Vec<String>> {
+    let mut order_li = Vec::new();
+    if let Some(state) = self.state_in(scope) {
+      // Single O(N + E) pass: normalize each requirement once to build reverse edges.
+      let mut rev_deps: HashMap<String, Vec<String>> = HashMap::new();
+      for ext in state.installed_map.values() {
+        for req in ext.require_li.iter() {
+          let req_key = normalize_ext_name(req);
+          if req_key != ext.name {
+            rev_deps.entry(req_key).or_default().push(ext.name.clone());
+          }
+        }
+      }
+
+      enum DfsStep {
+        Enter(String),
+        Exit(String),
+      }
+
+      // Iterative post-order DFS with `visited` breaks any cyclic edges deterministically
+      // so `DROP EXTENSION ... CASCADE` stays recoverable without stack overflow.
+      let mut visited: HashSet<String> = HashSet::new();
+      let mut stack = vec![DfsStep::Enter(key.to_owned())];
+      while let Some(step) = stack.pop() {
+        match step {
+          DfsStep::Enter(node) => {
+            if !visited.insert(node.clone()) {
+              continue;
+            }
+            if let Some(dependents) = rev_deps.get(node.as_str()) {
+              stack.push(DfsStep::Exit(node));
+              for dep in dependents {
+                if !visited.contains(dep.as_str()) {
+                  stack.push(DfsStep::Enter(dep.clone()));
+                }
+              }
+            } else {
+              order_li.push(node);
+            }
+          }
+          DfsStep::Exit(node) => {
+            order_li.push(node);
+          }
+        }
+      }
+    }
+    if !cascade
+      && order_li.len() > 1
+      && let Some(dependent) = order_li.first()
+    {
+      return Err(plugin_err(
+        SQLSTATE_DEPENDENT_OBJECTS_EXIST,
+        format!(
+          "cannot drop extension \"{key}\" because extension \"{dependent}\" depends on it; use CASCADE to drop dependent extensions"
+        ),
+      ));
+    }
+    Ok(order_li)
+  }
+
+  fn drop_one_in(
+    &mut self,
+    scope: PluginScope,
+    key: &str,
+    host: &mut Option<&mut dyn PluginHost>,
+  ) -> PluginResult<Option<InstalledSnapshot>> {
+    let Some(ext) = self
+      .state_in(scope)
+      .and_then(|state| state.get(key))
+      .cloned()
+    else {
+      return Ok(None);
+    };
+    let snapshot = self.state_in(scope).map_or_else(
+      || DbPluginState::new(scope).snapshot_of(&ext),
+      |state| state.snapshot_of(&ext),
+    );
+    let plugin = self.builtin.get(key).map(|entry| entry.plugin.clone());
+    if let Some(plugin) = plugin
+      && let Some(sql_host) = host.as_mut()
+    {
+      plugin.borrow_mut().on_drop(&mut **sql_host)?;
+    }
+    if let Some(removed) = self.state_in_mut(scope).remove(key) {
+      self.state_in_mut(scope).remove_owned(&removed);
+    }
+    Ok(Some(snapshot))
+  }
+
+  /// Moves a relocatable installed extension inside `scope` to `new_schema`.
+  pub fn rename_extension_schema_in(
+    &mut self,
+    scope: PluginScope,
+    name: &str,
+    new_schema: &str,
+  ) -> PluginResult<()> {
+    let key = normalize_ext_name(name);
+    let ext = self
+      .db_map
+      .get_mut(&scope)
+      .and_then(|state| Rc::make_mut(state).installed_map.get_mut(key.as_str()))
+      .ok_or_else(|| {
+        plugin_err(
+          SQLSTATE_UNDEFINED_OBJECT,
+          format!("extension \"{key}\" does not exist"),
+        )
+      })?;
+    if !ext.relocatable {
+      return Err(plugin_err(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        format!("extension \"{key}\" does not support SET SCHEMA"),
+      ));
+    }
+    ext.schema = new_schema.to_owned();
+    Ok(())
+  }
+
+  /// Updates an installed extension's version inside `scope`.
+  pub fn update_extension_version_in(
+    &mut self,
+    scope: PluginScope,
+    name: &str,
+    new_version: &str,
+  ) -> PluginResult<()> {
+    let key = normalize_ext_name(name);
+    let ext = self
+      .db_map
+      .get_mut(&scope)
+      .and_then(|state| Rc::make_mut(state).installed_map.get_mut(key.as_str()))
+      .ok_or_else(|| {
+        plugin_err(
+          SQLSTATE_UNDEFINED_OBJECT,
+          format!("extension \"{key}\" does not exist"),
+        )
+      })?;
+    ext.version = new_version.to_owned();
+    Ok(())
+  }
+
+  /// Installs a built-in plugin into `delta.scope()` and records every undo op.
+  pub fn install_builtin_recorded(
+    &mut self,
+    name: &str,
+    opt: InstallExtOpt<'_>,
+    host: Option<&mut dyn PluginHost>,
+    delta: &mut PluginDelta,
+  ) -> PluginResult<bool> {
+    let scope = delta.scope();
+    let mark = delta.savepoint();
+    let mut ctx = InstallCtx {
+      target: PluginTarget::Scope(scope),
+      host,
+      in_progress: Vec::new(),
+      delta: Some(delta),
+    };
+    let outcome = self.install_builtin_inner(name, opt, &mut ctx);
+    if outcome.is_err() {
+      let undo_li = delta.rollback_to(mark);
+      self.apply_undo_li_in(scope, undo_li);
+    }
+    outcome
+  }
+
+  /// Drops extensions inside `delta.scope()` and records their full snapshots.
+  pub fn drop_extension_recorded(
+    &mut self,
+    name: &str,
+    if_exists: bool,
+    cascade: bool,
+    host: Option<&mut dyn PluginHost>,
+    delta: &mut PluginDelta,
+  ) -> PluginResult<bool> {
+    let scope = delta.scope();
+    let key = normalize_ext_name(name);
+    if !self.installed_in_scope(scope, &key, if_exists)? {
+      return Ok(false);
+    }
+    let order_li = self.drop_order_checked(scope, &key, cascade)?;
+    let mark = delta.savepoint();
+    let mut host = host;
+    for drop_key in order_li {
+      match self.drop_one_in(scope, &drop_key, &mut host) {
+        Ok(Some(snapshot)) => delta.push(PluginUndoOp::RestoreInstalled(Box::new(snapshot))),
+        Ok(None) => {}
+        Err(err) => {
+          let undo_li = delta.rollback_to(mark);
+          self.apply_undo_li_in(scope, undo_li);
+          return Err(err);
+        }
+      }
+    }
+    self.prune_if_empty(scope);
+    Ok(true)
+  }
+}
+
+fn register_contribution_into(state: &mut DbPluginState, entry: &BuiltinEntry) {
+  for func in &entry.func_li {
+    register_shared_func_into(state, Rc::clone(func));
+  }
+  for op in &entry.op_li {
+    register_shared_op_into(state, Rc::clone(op));
+  }
+  for ty in &entry.type_li {
+    register_type_into(state, ty.clone());
+  }
+  for guc in &entry.guc_li {
+    register_guc_into(state, guc.clone());
+  }
+  for am in &entry.index_am_li {
+    merge_index_am_into(state, am);
+  }
+}
+
+fn undo_contribution_in(state: &mut DbPluginState, contribution: &BuiltinContribution) {
+  for sig in contribution.func_sig_li.iter() {
+    state.remove_func_sig(&sig.name, &sig.arg_ty_li, sig.variadic);
+  }
+  for op in contribution.op_def_li.iter() {
+    state.remove_op(op.as_ref());
+  }
+  for name in contribution.type_name_li.iter() {
+    state.type_map.remove(NameFold::plain(name).as_str());
+  }
+  for name in contribution.guc_name_li.iter() {
+    let key = NameFold::plain(name);
+    state.guc_map.remove(key.as_str());
+    state.guc_def_map.remove(key.as_str());
+  }
+  for am in contribution.index_am_li.iter() {
+    state.remove_index_am(am);
+  }
+}

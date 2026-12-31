@@ -1,0 +1,42 @@
+# One development node. Keep its data separate from legacy cluster volumes.
+name: anydb-dev
+services:
+  anydb:
+    image: ${ANYDB_IMAGE:?set ANYDB_IMAGE in docker/.env}
+    build:
+      context: ..
+      dockerfile: docker/anydb/Dockerfile.source
+      args:
+        VERSION: ${ANYDB_VERSION:?run ./docker/upgrade.js}
+    pull_policy: never
+    mem_limit: ${ANYDB_MEMORY_LIMIT}
+    environment:
+      - ANYDB_POSTGRESQL_PASSWORD
+    ports:
+      - '127.0.0.1:${ANYDB1_PG_PORT}:5432'
+      - '127.0.0.1:${ANYDB1_VALKEY_PORT:-6379}:6379'
+      - '127.0.0.1:${ANYDB1_S3_PORT}:9000'
+      - '127.0.0.1:${ANYDB1_ADMIN_PORT}:9187'
+    volumes:
+      - ${ANYDB_CONF_DIR:-./conf}:/etc/anydb:ro
+      - ${ANYDB_DATA:-dev_data}:/var/lib/anydb
+    healthcheck:
+      test:
+        [
+          'CMD',
+          '/usr/local/bin/anydb',
+          '--host',
+          '127.0.0.1',
+          '--port',
+          '5432',
+          'doctor',
+          '--engine',
+          'pg'
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+volumes:
+  dev_data:

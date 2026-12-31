@@ -1,0 +1,105 @@
+
+[package]
+name = "hio_cert"
+version = "0.2.2"
+readme = "README.md"
+description = "Single-core dynamic certificate cache for hio: lazy SNI loading, singleflight, S3-FIFO eviction, negative caching and TCP plus QUIC server configurations"
+keywords = ["certificate", "cache", "tls", "quic", "sni"]
+categories = ["network-programming", "cryptography"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["store"]
+store = [
+  "dep:graviola-quic",
+  "dep:hio_buf",
+  "dep:hio_cert_trait",
+  "dep:hio_exec",
+  "dep:hio_signal",
+  "dep:hio_sync",
+  "dep:hio_tls",
+  "dep:ihash",
+  "dep:log",
+  "dep:s3fifo",
+  "dep:x509_lite"
+]
+
+[dependencies]
+graviola-quic = { version = "0.4.7", optional = true }
+ihash = { version = "0.3.1", path = "../../../alg/hash/ihash", optional = true }
+log = { version = "0.4.35", optional = true }
+rustls-graviola-quic = "0.4.9"
+s3fifo = { version = "0.1.1", path = "../../../alg/cache/s3fifo", optional = true }
+thiserror = "2.0.21"
+webpki-roots = "1.0.12"
+x509_lite = { version = "0.1.0", path = "../../../alg/codec/x509_lite", default-features = false, features = ["alloc"], optional = true }
+
+[dependencies.hio_buf]
+version = "0.2.4"
+path = "../../core/buf"
+optional = true
+
+[dependencies.hio_cert_trait]
+version = "0.1.1"
+path = "../cert_trait"
+optional = true
+
+[dependencies.hio_exec]
+version = "0.2.4"
+path = "../../core/exec"
+optional = true
+
+[dependencies.hio_signal]
+version = "0.2.0"
+path = "../../driver/signal"
+optional = true
+
+[dependencies.hio_sync]
+version = "0.2.2"
+path = "../../core/sync"
+optional = true
+
+[dependencies.hio_tls]
+version = "0.2.0"
+path = "../tls"
+default-features = false
+optional = true
+
+[dependencies.rustls]
+version = "0.23.49"
+default-features = false
+features = ["std", "tls12"]
+
+[dev-dependencies.hio_fixture]
+version = "0.1.0"
+path = "../../core/test/fixture"
+
+[dev-dependencies.hio_trait]
+version = "0.2.2"
+path = "../../core/trait"
+features = ["std"]
+
+[target."cfg(target_os = \"linux\")".dev-dependencies.hio_linux]
+path = "../../driver/linux"
+version = "0.2.2"
+
+[target."cfg(target_os = \"macos\")".dev-dependencies.hio_mac]
+path = "../../driver/mac"
+version = "0.2.3"

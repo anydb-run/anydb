@@ -1,0 +1,53 @@
+[package]
+name = "anydb_mail_core"
+version = "0.1.0"
+description = "Multi-tenant cloud mail control plane: static rel tables, DKIM rotation and object-backed message bodies"
+keywords = ["anydb", "mail", "smtp", "dkim", "multi-tenant"]
+categories = ["database"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.homepage]
+workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+anydb_rel_sys.workspace = true
+anydb_spi_kv.workspace = true
+anydb_spi_obj.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_tenant.workspace = true
+anydb_spi_type.workspace = true
+anydb_spi_worker.workspace = true
+anydb_store.workspace = true
+civil_date.workspace = true
+drs_kdf.workspace = true
+getrandom.workspace = true
+hio_ctrl.workspace = true
+hio_sync.workspace = true
+icode.workspace = true
+ihash.workspace = true
+mail_auth_core.workspace = true
+mime_stream.workspace = true
+ordkey.workspace = true
+rel_derive.workspace = true
+smtp_codec.workspace = true
+v6pool.workspace = true
+
+[dev-dependencies]
+anydb_mock_kv.workspace = true
+anydb_mock_obj.workspace = true
+anydb_worker_host.workspace = true

@@ -1,0 +1,87 @@
+
+[package]
+name = "hio_quic_plain"
+version = "0.1.2"
+description = "Encryption-free plaintext QUIC transport over hio_quic_core with fixed-offset hio_quic_dcid routing and eBPF hot-restart draining"
+keywords = ["quic", "plaintext", "rpc", "udp", "ebpf"]
+categories = ["network-programming", "asynchronous"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+test-support = []
+
+[lints]
+workspace = true
+
+[dependencies]
+crc32c_simd = { version = "0.1.0", path = "../../../alg/codec/crc32c_simd" }
+fastrand = "2.5"
+ihash = { version = "0.3.1", path = "../../../alg/hash/ihash" }
+thiserror = "2.0.21"
+
+[dependencies.hio_buf]
+version = "0.2.4"
+path = "../../core/buf"
+
+[dependencies.hio_ctrl]
+version = "0.1.1"
+path = "../../core/ctrl"
+
+[dependencies.hio_exec]
+version = "0.2.4"
+path = "../../core/exec"
+
+[dependencies.hio_net]
+version = "0.2.0"
+path = "../../net/net"
+
+[dependencies.hio_quic_core]
+version = "0.1.1"
+path = "../quic_core"
+
+[dependencies.hio_sync]
+version = "0.2.2"
+path = "../../core/sync"
+
+[dependencies.hio_trait]
+version = "0.2.2"
+path = "../../core/trait"
+features = ["std"]
+
+[dependencies.hio_udp]
+version = "0.2.0"
+path = "../../net/udp"
+
+[dev-dependencies.hio_quic_dcid]
+version = "0.1.1"
+path = "../quic_dcid"
+
+[dev-dependencies.hio_restart]
+version = "0.2.3"
+path = "../restart"
+features = ["test-support"]
+
+[target."cfg(target_os = \"linux\")".dev-dependencies.hio_linux]
+path = "../../driver/linux"
+version = "0.2.2"
+features = ["udp"]
+
+[target."cfg(target_os = \"macos\")".dev-dependencies.hio_mac]
+path = "../../driver/mac"
+version = "0.2.3"
+features = ["udp"]

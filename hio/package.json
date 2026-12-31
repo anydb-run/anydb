@@ -1,0 +1,13 @@
+{
+  "type": "module",
+  "scripts": {
+    "prepare": "husky"
+  },
+  "devDependencies": {
+    "@1-/read": "^0.1.1",
+    "@i18n.site/rs.action": "^0.1.7",
+    "husky": "^9.1.7",
+    "yargs": "^18.2.1",
+    "zx": "^8.8.5"
+  }
+}

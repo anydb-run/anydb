@@ -1,0 +1,707 @@
+//! Synchronous C-ABI `SPI_execute` over a lazily loaded table cache.
+//!
+//! The native ABI callback cannot await the executor, so the first call only
+//! binds the statement and records the relations it needs. The async layer
+//! loads exactly those relations from the live transaction and replays the
+//! statement; later calls evaluate pure queries against the warm cache.
+
+use std::rc::Rc;
+
+use anydb_base::{ColId, OwnedDatum, RoleId, TableId, now_us};
+use anydb_catalog::{ColumnMeta, TableMeta};
+use anydb_exec::{
+  DEFAULT_CHUNK_ROW_CNT, DataRow, EvalEnv, SlotValue, SyncCheckpoint, SysEvalHost, dialect_policy,
+  plan_uses_outer, predicate_holds_env,
+};
+use anydb_expr::{ExprId, ExprNode, FuncId as ExprFuncId};
+use anydb_pg_binder::bind_sql;
+use anydb_pg_err::{
+  SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_FEATURE_NOT_SUPPORTED,
+  SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+};
+use anydb_pg_sysview::PgSysViewProvider;
+use anydb_plan::{
+  AggFunc, CatalogView, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, SequenceCallKind, Slot,
+  StmtKind, SubqueryKind, SubqueryRef,
+};
+use anydb_plugin_core::plugin_err;
+use anydb_spi_kv::KvStore;
+use anydb_spi_plugin::{PluginErr, PluginResult, PluginSqlResult, PluginSqlRow};
+use anydb_spi_tenant::{CapMask, SessionIdentity, TenantPlaneSpi};
+use anydb_spi_type::SqlType;
+use anydb_sql_dialect::PgDialect;
+use anydb_store::TableStore;
+use ihash::HashMap;
+
+use super::{
+  plan_eval::{self, exec_plugin_err},
+  util::{bind_context, tick},
+};
+use crate::{
+  engine::{EmbedCatalog, EngineCtx},
+  sql::{
+    dml_host::scan::scan_table_all,
+    exec_bridge::{
+      BridgeCtx, GucUpdateLi, SpiSysHostReq, build_spi_sys_host, check_plan_table_priv, exec_diag,
+      handle_col, internal, plan_needs_sys_host, store_diag,
+    },
+  },
+  static_rel::base_to_spi_datum,
+};
+
+type SpiRowPair = (Vec<u8>, Vec<(ColId, OwnedDatum)>);
+
+/// Rows of one relation loaded on demand for the C ABI SPI path.
+struct CachedTable {
+  meta: TableMeta,
+  row_li: Vec<DataRow>,
+}
+
+/// Catalog snapshot plus the checkpoint active when the relation was requested.
+///
+/// Cold loading runs after the executor context is dropped, so the snapshot
+/// carries the captured abort token and deadline budget to the conversion loop.
+pub(crate) struct SpiCatalog {
+  catalog: Rc<EmbedCatalog>,
+  checkpoint: SyncCheckpoint,
+}
+
+/// Session-scoped cache backing synchronous `SPI_execute`.
+pub(crate) struct SpiCache<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> {
+  engine: Rc<EngineCtx<B, P>>,
+  auth: SessionIdentity,
+  outer_superuser: bool,
+  login_role_name: String,
+  bypass_rls: bool,
+  catalog: Rc<EmbedCatalog>,
+  guc: HashMap<String, String>,
+  /// Session sink receiving `set_config` writes staged by synchronous SPI.
+  guc_update_li: GucUpdateLi,
+  now_micro: i64,
+  backend_pid: i32,
+  table_map: HashMap<TableId, CachedTable>,
+  missing: Vec<TableId>,
+  checkpoint: SyncCheckpoint,
+}
+
+impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SpiCache<B, P> {
+  /// Builds one cache bound to the execution bridge's session identity and catalog.
+  pub(crate) fn new(ctx: &BridgeCtx<'_, B, P>, catalog: Rc<EmbedCatalog>) -> Self {
+    Self {
+      engine: Rc::clone(&ctx.engine_rc),
+      auth: ctx.auth.clone(),
+      outer_superuser: ctx.outer_superuser,
+      login_role_name: ctx.login_role_name.to_owned(),
+      bypass_rls: ctx.bypass_rls,
+      catalog,
+      guc: ctx.guc.clone(),
+      guc_update_li: Rc::clone(&ctx.guc_update_li),
+      now_micro: ctx.stmt_now_micro,
+      backend_pid: ctx.backend_pid,
+      table_map: HashMap::default(),
+      missing: Vec::new(),
+      checkpoint: SyncCheckpoint::none(),
+    }
+  }
+
+  /// Relations whose rows the next async replay must load.
+  pub(crate) fn missing_table_li(&self) -> Vec<TableId> {
+    self.missing.clone()
+  }
+
+  /// Whether `table_id` is already cached.
+  pub(crate) fn has_table(&self, table_id: TableId) -> bool {
+    self.table_map.contains_key(&table_id)
+  }
+
+  /// Catalog snapshot and checkpoint shared by this cache.
+  pub(crate) fn catalog(&self) -> SpiCatalog {
+    SpiCatalog {
+      catalog: Rc::clone(&self.catalog),
+      checkpoint: self.checkpoint.clone(),
+    }
+  }
+
+  /// Whether any call recorded a relation that still needs loading.
+  pub(crate) fn needs_reload(&self) -> bool {
+    !self.missing.is_empty()
+  }
+
+  /// Forgets the reload request after a successful replay.
+  pub(crate) fn clear_missing(&mut self) {
+    self.missing.clear();
+  }
+
+  /// Fetches one relation from the live transaction without holding any cache borrow.
+  pub(crate) async fn fetch_table(
+    catalog: &SpiCatalog,
+    txn: &mut anydb_store::SqlTxn<B>,
+    table_id: TableId,
+  ) -> anydb_pg_proto::PgResult<(TableMeta, Vec<DataRow>)> {
+    let Some(meta) = catalog
+      .catalog
+      .table_by_id(table_id)
+      .map(|snap| snap.meta.clone())
+    else {
+      return Err(internal("SPI relation is not in the catalog"));
+    };
+    let store = TableStore::new(meta.clone(), handle_col(&meta)).map_err(store_diag)?;
+    let full_proj = store.full_projection();
+    let pair_li = scan_table_all(txn, &store, &full_proj).await?;
+    let row_li = convert_spi_row_li(&meta.column_li, pair_li, &catalog.checkpoint)?;
+    Ok((meta, row_li))
+  }
+
+  /// Inserts one fetched relation into this cache.
+  pub(crate) fn insert_table(&mut self, table_id: TableId, meta: TableMeta, row_li: Vec<DataRow>) {
+    self
+      .table_map
+      .insert(table_id, CachedTable { meta, row_li });
+  }
+
+  /// Executes one `SPI_execute` query against the warm cache.
+  ///
+  /// The cache evaluates pure reads only: a mutating statement is rejected
+  /// with the read-only diagnostic when the caller declared `read_only`, and
+  /// with the feature diagnostic otherwise, so no synchronous call can ever
+  /// stage a write outside the statement's own transaction bookkeeping.
+  pub(crate) fn exec(
+    &mut self,
+    sql: &str,
+    read_only: bool,
+    max_row: u64,
+  ) -> PluginResult<PluginSqlResult> {
+    if let Some(active) = SyncCheckpoint::current() {
+      self.checkpoint = active;
+    } else {
+      self.checkpoint = SyncCheckpoint::none();
+    }
+    let plan = bind_sql(
+      self.catalog.as_ref(),
+      bind_context(&self.auth, &self.guc),
+      role_context(&self.auth, self.bypass_rls),
+      sql,
+    )
+    .map_err(|err| plugin_err(err.sqlstate(), err.to_string()))?;
+    check_plan_table_priv(
+      &self.engine,
+      &self.auth,
+      Some(&self.catalog),
+      &plan,
+      self.backend_pid,
+    )
+    .map_err(|diag| plugin_err(diag.sqlstate, diag.message))?;
+    if read_only && let Some(name) = plan_mutating_sequence_fn(&plan) {
+      return Err(plugin_err(
+        SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+        format!("cannot execute {name}() in a read-only transaction"),
+      ));
+    }
+    if plan_writes(&plan) {
+      return Err(if read_only {
+        plugin_err(
+          SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+          format!(
+            "cannot execute {} in a read-only call",
+            stmt_word(plan.stmt_kind())
+          ),
+        )
+      } else {
+        plugin_err(
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
+          "synchronous SPI cannot execute data-modifying statements".to_owned(),
+        )
+      });
+    }
+    let plan_ref = PlanIr::as_ref(&plan);
+    // The flat plan arena stores subquery subplans beside the outer query, so
+    // every slot subplan dependency is covered by this scan; keep the slot
+    // roots as an explicit guard in case a binder emits a detached subplan.
+    let mut missing = Vec::new();
+    let mut seen_subquery = Vec::new();
+    for entry in plan_ref.slot_li {
+      if let Slot::Subquery(reference) = entry
+        && !seen_subquery.contains(&reference.plan)
+      {
+        seen_subquery.push(reference.plan);
+        collect_missing_scan(
+          &plan_ref,
+          reference.plan,
+          &self.table_map,
+          &mut missing,
+          &mut Vec::new(),
+        );
+      }
+    }
+    for node in plan_ref.node_li {
+      if let PlanNode::Scan(scan) = node
+        && !self.table_map.contains_key(&scan.table_id)
+        && !missing.contains(&scan.table_id)
+      {
+        missing.push(scan.table_id);
+      }
+    }
+    let output_li = plan.output_li();
+    let col_name_li: Vec<String> = output_li
+      .iter()
+      .map(|out| {
+        plan
+          .name_li()
+          .get(out.name_id as usize)
+          .map_or_else(String::new, |name| name.as_str().to_owned())
+      })
+      .collect();
+    let col_ty_li: Vec<SqlType> = output_li.iter().map(|out| out.sql_type).collect();
+    if !missing.is_empty() {
+      for table_id in missing {
+        if !self.missing.contains(&table_id) {
+          self.missing.push(table_id);
+        }
+      }
+      return Ok(PluginSqlResult {
+        col_name_li: col_name_li
+          .into_iter()
+          .map(String::into_boxed_str)
+          .collect(),
+        col_ty_li,
+        row_li: Vec::new(),
+        affected_row_cnt: 0,
+      });
+    }
+    let sys_host = plan_needs_sys_host(&plan_ref).then(|| {
+      build_spi_sys_host(SpiSysHostReq {
+        engine: &self.engine,
+        auth: &self.auth,
+        outer_superuser: self.outer_superuser,
+        login_role_name: &self.login_role_name,
+        catalog: self.catalog.as_ref(),
+        guc: &self.guc,
+        guc_update_li: Some(Rc::clone(&self.guc_update_li)),
+        now_sec: now_us() / 1_000_000,
+        backend_pid: self.backend_pid,
+      })
+    });
+    let mut slot = SlotValue::default();
+    self.fill_subquery_slot(&plan_ref, &mut slot, sys_host.as_ref())?;
+    let mut row_li = self.eval_node(&plan_ref, plan.root(), &slot, sys_host.as_ref())?;
+    if max_row != 0 {
+      row_li.truncate(usize::try_from(max_row).unwrap_or(usize::MAX));
+    }
+    let affected_row_cnt = u64::try_from(row_li.len()).unwrap_or(u64::MAX);
+    let mut plugin_row_li = Vec::with_capacity(row_li.len());
+    for (row_idx, value_li) in row_li.into_iter().enumerate() {
+      tick(&self.checkpoint, row_idx)?;
+      plugin_row_li.push(PluginSqlRow {
+        value_li: value_li.into_iter().map(base_to_spi_datum).collect(),
+      });
+    }
+    Ok(PluginSqlResult {
+      col_name_li: col_name_li
+        .into_iter()
+        .map(String::into_boxed_str)
+        .collect(),
+      col_ty_li,
+      row_li: plugin_row_li,
+      affected_row_cnt,
+    })
+  }
+
+  fn eval_node(
+    &self,
+    plan: &PlanRef<'_>,
+    id: PlanId,
+    slot: &SlotValue,
+    host: Option<&SysEvalHost<PgSysViewProvider>>,
+  ) -> PluginResult<Vec<DataRow>> {
+    let env = self.env(host);
+    let eval = plan_eval::PlanEval {
+      slot,
+      env,
+      checkpoint: &self.checkpoint,
+    };
+    let Some(node) = plan.node(id) else {
+      return Err(spi_error("plan node is missing"));
+    };
+    match node {
+      PlanNode::SingleRow => Ok(vec![Vec::new()]),
+      PlanNode::Values(values) => {
+        let start = values.item_li.start as usize;
+        let end = values.item_li.end as usize;
+        let width = values.col_len.max(1) as usize;
+        let expr_li = plan.expr_ref_li.get(start..end).unwrap_or_default();
+        plan_eval::values_rows(plan, expr_li, width, &eval)
+      }
+      PlanNode::Scan(scan) => {
+        let table = self
+          .table_map
+          .get(&scan.table_id)
+          .ok_or_else(|| spi_error("SPI relation is not loaded"))?;
+        let col_ref_li = plan
+          .col_ref_li
+          .get(scan.col_li.start as usize..scan.col_li.end as usize)
+          .unwrap_or_default();
+        let idx_li: Vec<usize> = col_ref_li
+          .iter()
+          .map(|col_id| {
+            table
+              .meta
+              .column_li
+              .iter()
+              .position(|col| !col.dropped && col.col_id == *col_id)
+              .unwrap_or(usize::MAX)
+          })
+          .collect();
+        let mut out = Vec::with_capacity(table.row_li.len());
+        for (row_idx, raw) in table.row_li.iter().enumerate() {
+          tick(&self.checkpoint, row_idx)?;
+          let projected: DataRow = idx_li
+            .iter()
+            .map(|idx| raw.get(*idx).cloned().unwrap_or(OwnedDatum::Null))
+            .collect();
+          if let Some(filter) = scan.filter
+            && !predicate_holds_env(plan, filter, &projected, slot, env).map_err(exec_plugin_err)?
+          {
+            continue;
+          }
+          out.push(projected);
+        }
+        Ok(out)
+      }
+      PlanNode::SysViewScan(scan) => {
+        let host = host.ok_or_else(|| spi_error("system view scan requires a session host"))?;
+        let mut lease = host
+          .open_scan(scan.view_id, None)
+          .map_err(exec_plugin_err)?;
+        let mut out = Vec::new();
+        let mut step = 0usize;
+        while let Some(chunk) = host
+          .next_scan_chunk(&mut lease, DEFAULT_CHUNK_ROW_CNT)
+          .map_err(exec_plugin_err)?
+        {
+          for row in chunk {
+            tick(&self.checkpoint, step)?;
+            step = step.saturating_add(1);
+            if let Some(filter) = scan.filter
+              && !predicate_holds_env(plan, filter, &row, slot, env).map_err(exec_plugin_err)?
+            {
+              continue;
+            }
+            out.push(row);
+          }
+        }
+        Ok(out)
+      }
+      PlanNode::Filter { input, pred } => {
+        let row_li = self.eval_node(plan, *input, slot, host)?;
+        plan_eval::filter_rows(plan, row_li, *pred, &eval)
+      }
+      PlanNode::Project { input, item_li } => {
+        let row_li = self.eval_node(plan, *input, slot, host)?;
+        let agg_lane = match plan.node(*input) {
+          Some(PlanNode::Aggregate(agg)) => Some(
+            plan
+              .agg_ref_li
+              .get(agg.agg_li.start as usize..agg.agg_li.end as usize)
+              .map(<[_]>::to_vec)
+              .unwrap_or_default(),
+          ),
+          _ => None,
+        };
+        let item_li = plan
+          .project_item_li
+          .get(item_li.start as usize..item_li.end as usize)
+          .unwrap_or_default();
+        plan_eval::project_rows(plan, row_li, item_li, agg_lane.as_deref(), &eval)
+      }
+      PlanNode::Limit {
+        input,
+        limit,
+        offset,
+        ties,
+      } => {
+        if ties.is_some() {
+          return Err(spi_error(
+            "FETCH FIRST ... WITH TIES is not supported in SPI plan evaluation",
+          ));
+        }
+        let row_li = self.eval_node(plan, *input, slot, host)?;
+        plan_eval::limit_rows(plan, row_li, *limit, *offset, &eval)
+      }
+      PlanNode::Aggregate(agg) => {
+        let row_li = self.eval_node(plan, agg.input, slot, host)?;
+        let group_expr_li = plan
+          .expr_ref_li
+          .get(agg.group_li.start as usize..agg.group_li.end as usize)
+          .unwrap_or_default();
+        let ref_slice = plan
+          .agg_ref_li
+          .get(agg.agg_li.start as usize..agg.agg_li.end as usize)
+          .unwrap_or_default();
+        if !group_expr_li.is_empty() {
+          return Err(spi_error("grouped SPI aggregate is not supported"));
+        }
+        let mut out_row = Vec::with_capacity(ref_slice.len());
+        for &agg_idx in ref_slice {
+          let item = plan
+            .agg_item_li
+            .get(agg_idx as usize)
+            .ok_or_else(|| spi_error("aggregate item is invalid"))?;
+          let value = match item.func {
+            AggFunc::Count => {
+              let cnt = plan_eval::count_non_null(plan, &row_li, item.arg, &eval)?;
+              OwnedDatum::Int8(cnt)
+            }
+            _ => return Err(spi_error("SPI aggregate is not supported")),
+          };
+          out_row.push(value);
+        }
+        Ok(vec![out_row])
+      }
+      _ => Err(spi_error("SPI statement uses an unsupported operator")),
+    }
+  }
+
+  fn env<'a>(
+    &self,
+    host: Option<&'a SysEvalHost<PgSysViewProvider>>,
+  ) -> EvalEnv<'a, PgSysViewProvider> {
+    EvalEnv::<PgSysViewProvider> {
+      host,
+      policy: dialect_policy::<PgDialect>(),
+      now_micro: Some(self.now_micro),
+      effect: None,
+    }
+  }
+
+  /// Evaluates uncorrelated subqueries referenced by the plan and stores each
+  /// result in `slot.subquery_li` indexed by the subplan id.
+  ///
+  /// Subplans appear in creation order, so sorting by plan id evaluates nested
+  /// subqueries before the subqueries that read their slots. Correlated or
+  /// unsupported subquery forms fail explicitly instead of falling through to
+  /// the evaluator's null placeholder.
+  fn fill_subquery_slot(
+    &self,
+    plan: &PlanRef<'_>,
+    slot: &mut SlotValue,
+    host: Option<&SysEvalHost<PgSysViewProvider>>,
+  ) -> PluginResult<()> {
+    let mut reference_li: Vec<SubqueryRef> = Vec::new();
+    for entry in plan.slot_li {
+      let Slot::Subquery(reference) = entry else {
+        continue;
+      };
+      if reference_li
+        .iter()
+        .any(|existing| existing.plan == reference.plan)
+      {
+        continue;
+      }
+      reference_li.push(reference.clone());
+    }
+    reference_li.sort_by_key(|reference| reference.plan.index());
+    for reference in reference_li {
+      if plan_uses_outer(plan, reference.plan) {
+        return Err(spi_error(
+          "correlated subquery is not supported in SPI evaluation",
+        ));
+      }
+      let row_li = self.eval_node(plan, reference.plan, slot, host)?;
+      let value = match reference.kind {
+        SubqueryKind::Exists => OwnedDatum::Bool(!row_li.is_empty()),
+        SubqueryKind::Scalar => {
+          if row_li.len() > 1 {
+            return Err(plugin_err(
+              SQLSTATE_CARDINALITY_VIOLATION,
+              "more than one row returned by a subquery used as an expression".to_owned(),
+            ));
+          }
+          row_li
+            .first()
+            .and_then(|row| row.first())
+            .cloned()
+            .unwrap_or(OwnedDatum::Null)
+        }
+        _ => {
+          return Err(plugin_err(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "subquery form is not supported in SPI evaluation".to_owned(),
+          ));
+        }
+      };
+      let index = reference.plan.index();
+      if slot.subquery_li.len() <= index {
+        slot
+          .subquery_li
+          .resize(index.saturating_add(1), OwnedDatum::Null);
+      }
+      slot.subquery_li[index] = value;
+    }
+    Ok(())
+  }
+}
+
+/// Collects base-table scans reachable from one plan node for cold loading.
+fn collect_missing_scan(
+  plan: &PlanRef<'_>,
+  root: PlanId,
+  table_map: &HashMap<TableId, CachedTable>,
+  missing: &mut Vec<TableId>,
+  visited: &mut Vec<PlanId>,
+) {
+  if visited.contains(&root) {
+    return;
+  }
+  visited.push(root);
+  let Some(node) = plan.node(root) else {
+    return;
+  };
+  match node {
+    PlanNode::Scan(scan) => {
+      if !table_map.contains_key(&scan.table_id) && !missing.contains(&scan.table_id) {
+        missing.push(scan.table_id);
+      }
+    }
+    PlanNode::Filter { input, .. }
+    | PlanNode::Project { input, .. }
+    | PlanNode::Limit { input, .. }
+    | PlanNode::Sort { input, .. }
+    | PlanNode::Distinct { input, .. }
+    | PlanNode::Lateral { input, .. } => {
+      collect_missing_scan(plan, *input, table_map, missing, visited);
+    }
+    PlanNode::Aggregate(agg) => {
+      collect_missing_scan(plan, agg.input, table_map, missing, visited);
+    }
+    PlanNode::Window(window) => {
+      collect_missing_scan(plan, window.input, table_map, missing, visited);
+    }
+    PlanNode::Join(join) => {
+      collect_missing_scan(plan, join.left, table_map, missing, visited);
+      collect_missing_scan(plan, join.right, table_map, missing, visited);
+    }
+    PlanNode::SetOp { left, right, .. } => {
+      collect_missing_scan(plan, *left, table_map, missing, visited);
+      collect_missing_scan(plan, *right, table_map, missing, visited);
+    }
+    PlanNode::CteRef(id) => {
+      collect_missing_scan(plan, *id, table_map, missing, visited);
+    }
+    _ => {}
+  }
+}
+
+/// Converts fetched rows into the cache's dense column layout with ticks.
+fn convert_spi_row_li(
+  column_li: &[ColumnMeta],
+  pair_li: Vec<SpiRowPair>,
+  checkpoint: &SyncCheckpoint,
+) -> anydb_pg_proto::PgResult<Vec<DataRow>> {
+  let mut row_li = Vec::with_capacity(pair_li.len());
+  let mut step = 0usize;
+  for (_, value_li) in pair_li {
+    checkpoint.tick(step).map_err(exec_diag)?;
+    step = step.saturating_add(1);
+    let mut row = Vec::with_capacity(column_li.len());
+    for col in column_li {
+      checkpoint.tick(step).map_err(exec_diag)?;
+      step = step.saturating_add(1);
+      let value = value_li
+        .iter()
+        .find(|(id, _)| *id == col.col_id)
+        .map_or(OwnedDatum::Null, |(_, value)| value.clone());
+      row.push(value);
+    }
+    row_li.push(row);
+  }
+  Ok(row_li)
+}
+
+fn role_context(auth: &SessionIdentity, bypass_rls: bool) -> RoleContext {
+  RoleContext {
+    role_id: RoleId::new(auth.principal_id.get()),
+    is_superuser: auth.is_superuser,
+    bypass_rls,
+    cap_mask: if auth.is_superuser {
+      CapMask::ALL
+    } else {
+      CapMask::from_raw(0)
+    },
+  }
+}
+
+fn spi_error(message: &str) -> PluginErr {
+  plugin_err("XX000", message.to_owned())
+}
+
+/// Whether one bound plan mutates tables or runs a data-modifying CTE.
+///
+/// `EXPLAIN ANALYZE` executes its inner statement, so an explained DML node is
+/// a write for the read-only SPI contract even though the outer kind is
+/// `Explain`.
+fn plan_writes(plan: &PlanIr) -> bool {
+  if !plan.dml_cte_li.is_empty() {
+    return true;
+  }
+  match plan.stmt_kind() {
+    StmtKind::Select => false,
+    StmtKind::Explain => plan.node_li.iter().any(|node| {
+      matches!(
+        node,
+        PlanNode::Insert(_) | PlanNode::Update(_) | PlanNode::Delete(_) | PlanNode::Merge(_)
+      )
+    }),
+    _ => true,
+  }
+}
+
+/// Name of the sequence-mutating function a plan calls, when it calls one.
+///
+/// `nextval` and `setval` bind as system calls that only expose their SQL name
+/// on the plan, so the read-only SPI gate cannot see them through a built-in
+/// `FuncId`. Oracle-style sequence projections are checked through the sequence
+/// plan, which appends one `NEXTVAL` per row.
+fn plan_mutating_sequence_fn(plan: &PlanIr) -> Option<&'static str> {
+  for (index, node) in plan.expr_node_li.iter().enumerate() {
+    let ExprNode::FuncCall {
+      id: ExprFuncId::ExtFunc,
+      ..
+    } = node
+    else {
+      continue;
+    };
+    let Ok(index) = u32::try_from(index) else {
+      continue;
+    };
+    match plan.func_name(ExprId(index)) {
+      Some("nextval") => return Some("nextval"),
+      Some("setval") => return Some("setval"),
+      _ => {}
+    }
+  }
+  let oracle_nextval = plan.sequence_li.iter().any(|(_, sequence)| {
+    sequence
+      .call_li
+      .iter()
+      .any(|call| call.kind == SequenceCallKind::NextVal)
+  }) || plan.dml_sequence_li.iter().any(|(_, sequence)| {
+    sequence
+      .call_li
+      .iter()
+      .any(|call| call.kind == SequenceCallKind::NextVal)
+  });
+  oracle_nextval.then_some("nextval")
+}
+
+/// Command word of one statement kind, as PG diagnostics spell it.
+const fn stmt_word(kind: StmtKind) -> &'static str {
+  match kind {
+    StmtKind::Insert => "INSERT",
+    StmtKind::Update => "UPDATE",
+    StmtKind::Delete => "DELETE",
+    StmtKind::Merge => "MERGE",
+    StmtKind::Copy => "COPY",
+    StmtKind::Ddl => "utility commands",
+    StmtKind::Select | StmtKind::Explain => "this statement",
+  }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "anydb_spi_cluster"
+description = "Per-core consensus, durable log, lease, topology, and routing SPI contracts for anydb"
+keywords = ["anydb", "cluster", "consensus", "spi", "routing"]
+categories = ["database-implementations", "asynchronous"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_spi_type.workspace = true
+thiserror.workspace = true

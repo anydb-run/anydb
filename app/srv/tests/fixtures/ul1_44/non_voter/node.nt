@@ -1,0 +1,33 @@
+node_id: 4
+data_dir: /var/lib/anydb/srv
+uds_dir: /run/anydb
+admin_uds: /run/anydb/admin.sock
+admin_listen: 127.0.0.1:9100
+node_key: /etc/anydb/keys/node.key
+worker_core_cnt: 6
+pin_cpu_li: 1,2,3,4,5,6,7
+peer_listen: [2001:db8::4]:9200
+tls:
+  peer_ca_cert: /etc/anydb/tls/peer-ca.pem
+  peer_cert: /etc/anydb/tls/peer.pem
+  peer_key: /etc/anydb/tls/peer.key
+kv_enabled: true
+consensus_enabled: false
+kv_peer_li:
+  - [2001:db8::1]:9200
+  - [2001:db8::2]:9200
+  - [2001:db8::3]:9200
+  - [2001:db8::4]:9200
+obj_peer_li:
+  - [2001:db8::1]:9201
+  - [2001:db8::2]:9201
+  - [2001:db8::3]:9201
+  - [2001:db8::4]:9201
+consensus:
+  shard_count: 1024
+  lease_ttl_ms: 6500
+  heartbeat_ms: 750
+  consensus_peer_li:
+    - 2@[2001:db8::1]:9202
+    - 3@[2001:db8::2]:9202
+    - 1@[2001:db8::3]:9202

@@ -1,0 +1,21 @@
+[package]
+name = "phonetic_code"
+homepage = "https://atomgit.com/anydb/alg-text/blob/main/phonetic_code/README.md"
+description = "Zero-dependency PostgreSQL-compatible classical phonetic encoders: Soundex, Metaphone, Double Metaphone, and Daitch-Mokotoff"
+keywords = ["phonetic", "soundex", "metaphone", "daitch-mokotoff", "no-std"]
+categories = ["algorithms", "text-processing", "no-std"]
+version = "0.1.0"
+include = [
+  "src/**",
+  "tests/**",
+  "examples/**",
+  "README.md",
+  "i18n/zh/README.md",
+  "i18n/en/README.md"
+]
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

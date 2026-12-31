@@ -1,0 +1,33 @@
+
+[package]
+name = "heavy_keeper"
+homepage = "https://atomgit.com/anydb/alg-cache/blob/main/heavy_keeper/README.md"
+description = "Constant-memory HeavyKeeper top-K hot-key tracker with fearless_simd decay"
+keywords = ["heavy-keeper", "top-k", "sketch", "no-std", "simd"]
+categories = ["algorithms", "data-structures", "no-std"]
+version = "0.1.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/benches/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["fearless_simd/std"]
+
+[[bench]]
+name = "main"
+harness = false
+
+[dependencies]
+fearless_simd = { version = "1.4.0", default-features = false }
+ihash = { version = "0.3.1", path = "../../hash/ihash", default-features = false }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+rustc-args = ["-C", "target-feature=+aes"]

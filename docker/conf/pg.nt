@@ -1,0 +1,2 @@
+enabled: true
+plain_listen: 0.0.0.0:5432

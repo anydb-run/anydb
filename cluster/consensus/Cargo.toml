@@ -1,0 +1,47 @@
+[package]
+name = "anydb_cluster_consensus"
+description = "Durable witness driver and CRC32-framed WAL/checkpoint log wrapping quepaxa_io"
+keywords = ["consensus", "quepaxa", "witness", "wal", "durability"]
+categories = ["database-implementations", "concurrency"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Exposes fault-injection hooks and test-only `FsDurableLog` helpers consumed by test doubles and integration tests.
+test-hooks = ["dep:hio"]
+
+[dependencies]
+anydb_spi_cluster.workspace = true
+anydb_spi_type.workspace = true
+bounded_dedup.workspace = true
+crc32c_simd.workspace = true
+hio = { workspace = true, default-features = false, features = [
+  "ctrl",
+  "fs"
+], optional = true }
+hio_buf.workspace = true
+hio_ctrl.workspace = true
+hio_exec.workspace = true
+hio_fs = { path = "../../hio/driver/fs", version = "0.2.3" }
+hio_quic_plain.workspace = true
+hio_rpc.workspace = true
+hio_sync.workspace = true
+hio_trait.workspace = true
+icode.workspace = true
+ihash.workspace = true
+memento_hash.workspace = true
+quepaxa_io.workspace = true
+thiserror.workspace = true
+zerocopy.workspace = true
+
+[dev-dependencies]
+anydb_mock_cluster.workspace = true
+hio = { workspace = true, features = ["net", "udp", "macro", "mock"] }
+hio_net.workspace = true

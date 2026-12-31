@@ -1,0 +1,34 @@
+
+[package]
+name = "mcut_bench"
+version = "0.1.0"
+publish = false
+description = "Throughput and memory benchmark comparing mcut against mainstream Rust tokenizers"
+homepage = "https://atomgit.com/anydb/alg-text/blob/main/mcut_bench/README.md"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+charabia = { version = "0.10.0", default-features = false, features = [
+  "chinese",
+  "thai",
+  "hebrew",
+  "greek",
+  "vietnamese",
+  "khmer",
+  "german-segmentation",
+  "turkish",
+  "swedish-recomposition"
+] }
+ihash = { version = "0.3.1", path = "../../hash/ihash" }
+jieba-rs = "0.12.1"
+libc = "0.2.192"
+mcut = { version = "0.1.3", path = "../mcut" }
+mcut_ja_sm = { version = "0.1.0", path = "../mcut_dict/ja_sm" }
+mcut_th_sm = { version = "0.1.0", path = "../mcut_dict/th_sm" }
+mcut_zh_sm = { version = "0.1.0", path = "../mcut_dict/zh_sm" }
+unicode-segmentation = "1.14.0"

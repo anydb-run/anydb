@@ -1,0 +1,25 @@
+[package]
+name = "fts_kernel"
+homepage = "https://atomgit.com/anydb/alg-text/blob/main/fts_kernel/README.md"
+description = "Multilingual full-text segmentation, query parser, and ranking kernel powered by mcut and lexf"
+keywords = ["fts", "search", "cjk", "mcut", "lexf"]
+categories = ["text-processing", "algorithms"]
+version = "0.1.0"
+readme = "README.md"
+include = ["Cargo.toml", "src/**", "tests/**", "examples/**", "README.md"]
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+byte_varint = { version = "0.1.0", path = "../../codec/byte_varint" }
+hipstr = "0.9.2"
+ihash = { version = "0.3.1", path = "../../hash/ihash" }
+itoa = "1.0.19"
+lexf = { version = "0.1.0", path = "../lexf" }
+mcut = { version = "0.1.3", path = "../mcut" }
+smallvec = "1.16.7"
+thiserror = "2.0.23"

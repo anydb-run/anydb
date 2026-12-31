@@ -1,0 +1,187 @@
+//! Non-overlapping key-boundary splitting for parallel subcompactions.
+
+use std::cmp::Reverse;
+
+use anydb_kv_compact_spi::{CompactionRange, JobTierSpec, SubcompactionPlanSpec};
+use anydb_kv_format::FilterKeyDomain;
+use anydb_spi_compact::SstId;
+
+use crate::planner::SstMeta;
+
+const MVCC_TRAILER_LEN: usize = 13;
+
+/// Configuration controlling parallel key-range partitioning and incremental SST checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubcompactCfg {
+  /// Maximum parallel subcompaction partitions created for one large compaction plan.
+  pub target_subjob_cnt: usize,
+  /// Minimum total input bytes required before splitting into multiple subcompactions.
+  pub min_subcompaction_bytes: u64,
+  /// Per-output SST byte quota triggering incremental checkpoint persistence (`0` = single SST).
+  pub max_output_sst_bytes: u64,
+}
+
+impl Default for SubcompactCfg {
+  fn default() -> Self {
+    Self {
+      target_subjob_cnt: 4,
+      min_subcompaction_bytes: 64 * 1024,
+      max_output_sst_bytes: 0,
+    }
+  }
+}
+
+/// Splits `sst_li` along SST key boundaries into strictly disjoint, contiguous
+/// [`SubcompactionPlanSpec`] partitions covering `(-inf, +inf)` without gaps or overlaps.
+pub fn split_subcompactions(
+  sst_li: &[SstMeta],
+  target_level: u8,
+  cfg: SubcompactCfg,
+  tier_spec: Option<JobTierSpec>,
+) -> Vec<SubcompactionPlanSpec> {
+  let domain = JobTierSpec::domain(tier_spec);
+  if sst_li.is_empty() || !sst_li.iter().all(|s| s.valid_in(domain)) {
+    return Vec::new();
+  }
+  let mut ordered: Vec<&SstMeta> = sst_li.iter().collect();
+  ordered.sort_by(|a, b| {
+    Reverse(a.level)
+      .cmp(&Reverse(b.level))
+      .then_with(|| a.id.cmp(&b.id))
+  });
+
+  let total_bytes: u64 = ordered.iter().map(|s| s.size_byte).sum();
+  if cfg.target_subjob_cnt <= 1 || total_bytes < cfg.min_subcompaction_bytes {
+    return vec![single_full_spec(&ordered, target_level, cfg, tier_spec)];
+  }
+
+  let mut boundaries: Vec<Vec<u8>> = Vec::with_capacity(ordered.len().saturating_mul(2));
+  for sst in &ordered {
+    if !sst.min_key.is_empty() {
+      boundaries.push(user_key_boundary(domain, &sst.min_key));
+    }
+    if !sst.max_key.is_empty() && domain.cmp_keys(&sst.max_key, &sst.min_key).is_gt() {
+      boundaries.push(user_key_boundary(domain, &sst.max_key));
+    }
+  }
+  boundaries.sort_by(|a, b| domain.cmp_keys(a, b));
+  boundaries.dedup();
+  if boundaries.len() < 2 {
+    return vec![single_full_spec(&ordered, target_level, cfg, tier_spec)];
+  }
+
+  // Drop global smallest boundary so the first cut splits strictly inside the keyspace.
+  let interior = &boundaries[1..];
+  let desired_parts = cfg.target_subjob_cnt.min(interior.len() + 1);
+  if desired_parts <= 1 {
+    return vec![single_full_spec(&ordered, target_level, cfg, tier_spec)];
+  }
+
+  let cut_cnt = desired_parts - 1;
+  let mut cuts = Vec::with_capacity(cut_cnt);
+  for i in 0..cut_cnt {
+    let idx = (i * interior.len() + interior.len() / 2) / cut_cnt;
+    let clamped = idx.min(interior.len() - 1);
+    if cuts.last() != Some(&interior[clamped]) {
+      cuts.push(interior[clamped].clone());
+    }
+  }
+  if cuts.is_empty() {
+    return vec![single_full_spec(&ordered, target_level, cfg, tier_spec)];
+  }
+
+  let mut raw_ranges: Vec<CompactionRange> = Vec::with_capacity(cuts.len() + 1);
+  for idx in 0..=cuts.len() {
+    let start_key = if idx == 0 {
+      None
+    } else {
+      Some(cuts[idx - 1].clone())
+    };
+    let end_key = if idx == cuts.len() {
+      None
+    } else {
+      Some(cuts[idx].clone())
+    };
+    raw_ranges.push(CompactionRange { start_key, end_key });
+  }
+
+  // Merge any range with zero overlapping input SSTs into an adjacent range so every
+  // subjob has non-empty input SSTs while keeping complete contiguous coverage.
+  type PartitionInputs = (CompactionRange, Vec<(u8, SstId)>);
+  let mut merged: Vec<PartitionInputs> = Vec::with_capacity(raw_ranges.len());
+  let mut pending_start: Option<Option<Vec<u8>>> = None;
+  for mut range in raw_ranges {
+    if let Some(s) = pending_start.take() {
+      range.start_key = s;
+    }
+    let overlapping: Vec<(u8, SstId)> = ordered
+      .iter()
+      .filter(|sst| range.overlaps_sst_with_domain(&sst.min_key, &sst.max_key, domain))
+      .map(|sst| (sst.level, sst.id))
+      .collect();
+    if overlapping.is_empty() {
+      if let Some((prev_range, _)) = merged.last_mut() {
+        prev_range.end_key = range.end_key;
+      } else {
+        pending_start = Some(range.start_key);
+      }
+    } else {
+      merged.push((range, overlapping));
+    }
+  }
+
+  if merged.is_empty() {
+    return vec![single_full_spec(&ordered, target_level, cfg, tier_spec)];
+  }
+
+  let part_cnt = u32::try_from(merged.len()).unwrap_or(u32::MAX);
+  merged
+    .into_iter()
+    .enumerate()
+    .map(|(idx, (key_range, input_level_li))| {
+      let input_sst_li = input_level_li.iter().map(|&(_, id)| id).collect();
+      SubcompactionPlanSpec {
+        input_sst_li,
+        target_level,
+        part_idx: u32::try_from(idx).unwrap_or(u32::MAX),
+        part_cnt,
+        key_range,
+        tier_spec,
+        max_output_bytes: cfg.max_output_sst_bytes,
+        can_drop_tombstones: false,
+        input_level_li,
+      }
+    })
+    .collect()
+}
+
+/// Normalizes a candidate split point to the canonical start of its user key group.
+fn user_key_boundary(domain: FilterKeyDomain, key: &[u8]) -> Vec<u8> {
+  if domain != FilterKeyDomain::UserKeyPrefix {
+    return key.to_vec();
+  }
+  let prefix = domain.split_key(key);
+  let mut out = Vec::with_capacity(prefix.len() + MVCC_TRAILER_LEN);
+  out.extend_from_slice(prefix);
+  out.resize(prefix.len() + MVCC_TRAILER_LEN, 0);
+  out
+}
+
+fn single_full_spec(
+  ordered: &[&SstMeta],
+  target_level: u8,
+  cfg: SubcompactCfg,
+  tier_spec: Option<JobTierSpec>,
+) -> SubcompactionPlanSpec {
+  SubcompactionPlanSpec {
+    input_sst_li: ordered.iter().map(|s| s.id).collect(),
+    target_level,
+    part_idx: 0,
+    part_cnt: 1,
+    key_range: CompactionRange::full(),
+    tier_spec,
+    max_output_bytes: cfg.max_output_sst_bytes,
+    can_drop_tombstones: false,
+    input_level_li: ordered.iter().map(|s| (s.level, s.id)).collect(),
+  }
+}

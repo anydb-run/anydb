@@ -1,0 +1,26 @@
+[package]
+name = "anydb_cluster_topo"
+description = "Cluster membership view and hot/failover override delta state for anydb"
+keywords = ["topology", "membership", "override", "delta", "cluster"]
+categories = ["database-implementations", "network-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_spi_cluster.workspace = true
+anydb_spi_type.workspace = true
+byte_ancestor.workspace = true
+icode.workspace = true
+ihash.workspace = true
+memento_hash.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+anydb_mock_cluster.workspace = true

@@ -1,0 +1,10 @@
+enabled: true
+nvme_li:
+  -
+    path: /dev/anydb/raw0
+    ec_k: 4
+    ec_m: 2
+  -
+    path: /dev/anydb/raw1
+    ec_k: 4
+    ec_m: 2

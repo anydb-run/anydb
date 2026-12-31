@@ -1,0 +1,141 @@
+//! r9k7b: identity reset only touches auto-increment columns in one batch.
+
+use anydb_base::{ColId, OwnedDatum, TimeoutBudget};
+use anydb_catalog::{
+  AUTOID_KIND_COLUMN, Catalog, CatalogMutation, ColumnMeta, autoid_key, autoid_table_end,
+  autoid_table_prefix, commit_mutation_li,
+};
+use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor};
+use anydb_spi_kv::{KeyRange, KvStore};
+use anydb_spi_type::SqlType;
+use hio::MockRuntime;
+
+use super::common::{TestCluster, TestResult, backend, seed_parent, table_meta};
+
+fn watermark_key(org: u64, db: u64, table: u64, col: u32) -> Vec<u8> {
+  autoid_key(org, db, AUTOID_KIND_COLUMN, table, u64::from(col))
+}
+
+async fn read_watermark(
+  cluster: &TestCluster,
+  key: &[u8],
+  budget: TimeoutBudget,
+) -> TestResult<Option<Vec<u8>>> {
+  Ok(
+    Catalog::new(backend(cluster)?)?
+      .get_raw(key, budget)
+      .await?,
+  )
+}
+
+async fn autoid_row_cnt(cluster: &TestCluster, begin: Vec<u8>, end: Vec<u8>) -> TestResult<usize> {
+  let kv = backend(cluster)?;
+  let rows = kv
+    .scan(&KeyRange::forward(begin, end, 64), None, None)
+    .await?;
+  Ok(rows.len())
+}
+
+#[test]
+fn r9k7b_restart_identity_without_auto_columns_writes_no_watermark() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = TestCluster::new();
+    seed_parent(&cluster, 1).await?;
+    let meta = table_meta(1, 80, 81_920);
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    let budget = TimeoutBudget::empty();
+    executor.create_table(&meta, budget).await?;
+
+    let commits = cluster.commit_call_cnt();
+    executor.restart_identity(&meta, budget).await?;
+    assert_eq!(
+      cluster.commit_call_cnt(),
+      commits,
+      "a table without auto-increment columns needs no transaction"
+    );
+    let rows = autoid_row_cnt(
+      &cluster,
+      autoid_table_prefix(1, 2, 80),
+      autoid_table_end(1, 2, 80),
+    )
+    .await?;
+    assert_eq!(rows, 0, "ordinary columns must not own watermarks");
+    Ok(())
+  }))
+}
+
+#[test]
+fn r9k7b_restart_identity_batches_multiple_auto_columns_in_one_transaction() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = TestCluster::new();
+    seed_parent(&cluster, 1).await?;
+    let mut meta = table_meta(1, 81, 82_944);
+    meta.identity_col = Some(ColId::new(1));
+    let mut serial = ColumnMeta::new(ColId::new(2), "seq_b", SqlType::Int8);
+    serial.default_val = Some(OwnedDatum::Text("nextval('seq_b')".into()));
+    let mut plain = ColumnMeta::new(ColId::new(3), "plain", SqlType::Int8);
+    plain.default_val = Some(OwnedDatum::Text("42".into()));
+    meta.column_li = vec![meta.column_li[0].clone(), serial, plain];
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    let budget = TimeoutBudget::empty();
+    executor.create_table(&meta, budget).await?;
+
+    let key_a = watermark_key(1, 2, 81, 1);
+    let key_b = watermark_key(1, 2, 81, 2);
+    let kv = backend(&cluster)?;
+    commit_mutation_li(
+      &kv,
+      vec![
+        CatalogMutation::put(&key_a, &55_i64.to_be_bytes()),
+        CatalogMutation::put(&key_b, &77_i64.to_be_bytes()),
+      ],
+      budget,
+    )
+    .await?;
+
+    let commits = cluster.commit_call_cnt();
+    executor.restart_identity(&meta, budget).await?;
+    assert_eq!(
+      cluster.commit_call_cnt() - commits,
+      1,
+      "every auto-increment watermark must share one commit"
+    );
+    for key in [&key_a, &key_b] {
+      assert_eq!(
+        read_watermark(&cluster, key, budget).await?.as_deref(),
+        Some(&0_i64.to_be_bytes()[..])
+      );
+    }
+    let plain_key = watermark_key(1, 2, 81, 3);
+    assert!(
+      read_watermark(&cluster, &plain_key, budget)
+        .await?
+        .is_none(),
+      "a plain default must not create a watermark"
+    );
+    let rows = autoid_row_cnt(
+      &cluster,
+      autoid_table_prefix(1, 2, 81),
+      autoid_table_end(1, 2, 81),
+    )
+    .await?;
+    assert_eq!(rows, 2);
+    Ok(())
+  }))
+}
+
+#[test]
+fn r9k7b_index_hot_paths_have_no_yield_loop() {
+  for source in [
+    include_str!("../../src/executor/index.rs"),
+    include_str!("../../src/executor/index_online.rs"),
+    include_str!("../../src/executor/index_stage.rs"),
+  ] {
+    assert!(
+      !source.contains("yield_now"),
+      "production index paths must not retain test yield loops"
+    );
+  }
+}

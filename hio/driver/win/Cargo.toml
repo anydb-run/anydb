@@ -1,0 +1,157 @@
+
+[package]
+version = "0.2.2"
+readme = "README.md"
+name = "hio_win"
+description = "Windows IOCP and IoRing backend for hio: processor-group pinning, private batch completion loop, inline-overlapped slots, TCP/UDP/UDS with USO/URO, and file primitives"
+keywords = ["iocp", "windows", "async", "overlapped", "runtime"]
+categories = ["asynchronous", "network-programming", "os::windows-apis"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+targets = ["x86_64-pc-windows-msvc"]
+
+[features]
+default = []
+net = [
+  "dep:hio_buf",
+  "windows-sys/Win32_Networking_WinSock",
+  "windows-sys/Win32_Storage_FileSystem",
+  "windows-sys/Win32_System_WindowsProgramming"
+]
+tcp = ["net"]
+# Adds the IOCP idle batch watch used by the protocol layer.
+idle = ["tcp", "hio_trait/idle"]
+udp = ["net"]
+uds = ["net"]
+signal = ["dep:parking_lot", "windows-sys/Win32_System_Console"]
+fs = [
+  "dep:hio_buf",
+  "windows-sys/Win32_Security",
+  "windows-sys/Win32_Storage_FileSystem",
+  "windows-sys/Win32_System_LibraryLoader",
+  "windows-sys/Win32_System_WindowsProgramming"
+]
+proc = [
+  "windows-sys/Win32_Security",
+  "windows-sys/Win32_Storage_FileSystem",
+  "windows-sys/Win32_System_Console",
+  "windows-sys/Win32_System_LibraryLoader"
+]
+shm = ["windows-sys/Win32_System_Memory", "windows-sys/Win32_Security"]
+tty = [
+  "windows-sys/Win32_System_Console",
+  "windows-sys/Win32_Storage_FileSystem",
+  "windows-sys/Win32_Security"
+]
+watch = [
+  "windows-sys/Win32_Security",
+  "windows-sys/Win32_Storage_FileSystem",
+  "windows-sys/Win32_System_LibraryLoader",
+  "windows-sys/Win32_System_SystemServices",
+  "windows-sys/Win32_System_WindowsProgramming"
+]
+test-support = []
+
+[[test]]
+name = "signal"
+required-features = ["signal", "test-support"]
+
+[[test]]
+name = "core"
+required-features = ["test-support"]
+
+[[test]]
+name = "fs"
+required-features = ["fs", "test-support"]
+
+[[test]]
+name = "ioring"
+required-features = ["fs", "test-support"]
+
+[[test]]
+name = "tcp"
+required-features = ["tcp", "test-support"]
+
+[[test]]
+name = "udp"
+required-features = ["udp", "test-support"]
+
+[[test]]
+name = "uds"
+required-features = ["uds", "test-support"]
+
+[[test]]
+name = "watch"
+required-features = ["watch", "test-support"]
+
+[[test]]
+name = "mount"
+required-features = ["watch", "test-support"]
+
+[[test]]
+name = "waker_reentry"
+required-features = ["fs", "watch", "test-support"]
+
+[lints]
+workspace = true
+
+[target."cfg(target_os = \"windows\")".dependencies]
+ihash = { version = "0.3.1", path = "../../../alg/hash/ihash" }
+
+[target."cfg(target_os = \"windows\")".dependencies.hio_buf]
+path = "../../core/buf"
+version = "0.2.4"
+optional = true
+
+[target."cfg(target_os = \"windows\")".dependencies.hio_queue]
+version = "0.2.2"
+path = "../../core/queue"
+default-features = false
+features = ["std"]
+
+[target."cfg(target_os = \"windows\")".dependencies.hio_slab]
+path = "../../core/slab"
+version = "0.2.2"
+
+[target."cfg(target_os = \"windows\")".dependencies.parking_lot]
+version = "0.12.5"
+optional = true
+
+[target."cfg(target_os = \"windows\")".dependencies.hio_trait]
+path = "../../core/trait"
+version = "0.2.2"
+features = ["std"]
+
+[target."cfg(target_os = \"windows\")".dependencies.windows-sys]
+version = "0.101.0"
+features = [
+  "Win32_Foundation",
+  "Win32_System_IO",
+  "Win32_System_Kernel",
+  "Win32_System_Performance",
+  "Win32_System_Pipes",
+  "Win32_System_Power",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading"
+]
+
+[target."cfg(target_os = \"windows\")".dev-dependencies]
+parking_lot = "0.12.5"
+
+[[example]]
+name = "wake_cancel"
+required-features = ["test-support"]

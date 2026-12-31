@@ -1,0 +1,33 @@
+
+[package]
+name = "nt_syntax"
+version = "0.2.4"
+edition.workspace = true
+license.workspace = true
+description = "NestedText lexer, validator and value tree with official error messages"
+keywords = ["nestedtext", "parser", "lexer", "serialization", "config"]
+categories = ["parser-implementations", "text-processing", "encoding"]
+repository.workspace = true
+homepage = "https://atomgit.com/anydb/alg-codec/blob/main/nt_syntax/README.md"
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+# docs.rs 默认未启用 aes，x86_64 上部分哈希依赖要求该特性
+rustc-args = ["-C", "target-feature=+aes"]
+
+[dependencies]
+ihash = { version = "0.3.1", path = "../../hash/ihash" }
+memchr = "2.8.4"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+base64 = "0.23.1"
+serde = { version = "1.0.230", default-features = false, features = [
+  "derive",
+  "std"
+] }
+sonic-rs = "0.5.12"

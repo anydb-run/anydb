@@ -1,0 +1,21 @@
+[package]
+name = "iam_policy"
+homepage = "https://atomgit.com/anydb/alg-text/blob/main/iam_policy/README.md"
+description = "Zero-I/O AWS IAM and S3 bucket policy JSON compiler and evaluator"
+keywords = ["iam", "policy", "s3", "acl", "rbac"]
+categories = ["authentication", "text-processing", "algorithms"]
+version = "0.1.0"
+readme = "README.md"
+include = ["Cargo.toml", "src/**", "tests/**", "examples/**", "README.md"]
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+byte_wild = { version = "0.2.0", path = "../byte_wild" }
+ihash = { version = "0.3.1", path = "../../hash/ihash" }
+jsonb_doc = { version = "0.1.0", path = "../../struct/jsonb_doc" }
+thiserror = "2.0.23"

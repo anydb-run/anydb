@@ -1,0 +1,33 @@
+
+[package]
+name = "ultra_loglog"
+homepage = "https://atomgit.com/anydb/alg-sketch/blob/main/ultra_loglog/README.md"
+description = "Space-efficient no_std UltraLogLog cardinality sketch with FGRA estimator and fearless_simd"
+keywords = ["ultraloglog", "cardinality", "sketch", "no-std", "simd"]
+categories = ["algorithms", "data-structures", "no-std"]
+version = "0.1.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/benches/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["fearless_simd/std"]
+
+[[bench]]
+name = "main"
+harness = false
+
+[dependencies]
+fearless_simd = { version = "1.4.0", default-features = false }
+ihash = { version = "0.3.1", path = "../../hash/ihash", default-features = false }
+libm = { version = "0.2.16", default-features = false }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

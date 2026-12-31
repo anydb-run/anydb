@@ -1,0 +1,23 @@
+[package]
+name = "pg_sql_lex"
+homepage = "https://atomgit.com/anydb/alg-text/blob/main/pg_sql_lex/README.md"
+description = "PostgreSQL 19 single-pass lexical scanner, keyword table, and comment stripper"
+keywords = ["postgresql", "sql", "lexer", "scanner", "comments"]
+categories = ["database", "parser-implementations", "text-processing"]
+version = "0.1.0"
+readme = "README.md"
+include = ["Cargo.toml", "src/**", "tests/**", "examples/**", "README.md"]
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+byte_hex = { version = "0.1.0", path = "../../hash/byte_hex" }
+hipstr = "0.9.2"
+memchr = "2.8.4"
+phf = { version = "0.14.0", features = ["macros"] }
+strum = { version = "0.28.0", features = ["derive"] }
+thiserror = "2.0.23"

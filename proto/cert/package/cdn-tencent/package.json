@@ -1,0 +1,30 @@
+{
+  "name": "@anydb/cert-cdn-tencent",
+  "version": "0.1.0",
+  "description": "Tencent Cloud EdgeOne and SSL certificate synchronization and cleanup",
+  "license": "MulanPSL-2.0",
+  "type": "module",
+  "exports": {
+    "./api": "./src/api.js",
+    "./ssl": "./src/ssl.js",
+    "./teo": "./src/teo.js"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "keywords": [
+    "certificate",
+    "cdn",
+    "tencent",
+    "edgeone",
+    "ssl"
+  ],
+  "dependencies": {
+    "@anydb/cert-core": "workspace:*",
+    "@anydb/cert-sign": "workspace:*"
+  }
+}

@@ -1,0 +1,20 @@
+set -ex
+
+cargo +nightly fmt --check || true
+command -v codegraph >/dev/null 2>&1 && codegraph sync || true
+
+# Format all staged files and restage them.
+bun fmt --staged --write
+
+# Lint the staged JS/TS files, then restage the fixes.
+JS_FILE=$(git diff --cached --name-only --diff-filter=ACMR |
+  grep -E '\.(js|jsx|ts|tsx|mjs|cjs)$' |
+  while IFS= read -r file; do
+    [ -f "$file" ] && printf '%s\n' "$file"
+  done)
+
+if [ -n "$JS_FILE" ]; then
+  printf '%s\n' "$JS_FILE" | tr '\n' '\0' | xargs -0 bun x oxlint --fix
+  printf '%s\n' "$JS_FILE" | tr '\n' '\0' | xargs -0 git add --
+fi
+

@@ -1,0 +1,22 @@
+
+[package]
+name = "sampled_ndv"
+homepage = "https://atomgit.com/anydb/alg-sketch/blob/main/sampled_ndv/README.md"
+description = "Mergeable adaptive distinct counting over prehashed streams with a bounded sample"
+keywords = ["cardinality", "streaming", "distinct", "sketch"]
+categories = ["algorithms", "data-structures"]
+version = "0.1.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+ihash = { version = "0.3.1", path = "../../hash/ihash" }
+thiserror = "2"

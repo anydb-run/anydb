@@ -1,0 +1,690 @@
+//! 2PC, MVCC snapshot, pessimistic lock, and fenced range-delete RPC client methods.
+
+use core::future::Future;
+
+use anydb_cluster_route::{RouteRetryErr, RouteTarget};
+use anydb_spi_type::{Epoch, ShardId};
+use hio_rpc::{CallBudget, CallOpts, RpcConn};
+use hio_trait::UdpDriver;
+use hlc_clock::HlcTs;
+use icode::{Decode, Encode};
+
+use super::{
+  KvRpcClient,
+  err::{ClientErr, check_budget, client_err_to_kv, deadline_from_budget},
+  refresh::run_with_budget,
+};
+use crate::{
+  proto::{
+    KV_WIRE_VERSION, KvAck, KvRpcErr, KvTxnAbortReq, KvTxnBatchGetReq, KvTxnBatchGetResp,
+    KvTxnCleanupReq, KvTxnCleanupResp, KvTxnCommitReq, KvTxnCommitResp, KvTxnConfirmShardsReq,
+    KvTxnConfirmShardsResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq, KvTxnLockResp,
+    KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp, KvTxnStatusReq,
+    KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, M_POLL_CDC, M_TXN_ABORT, M_TXN_BATCH_GET,
+    M_TXN_BATCH_GET_LEASED, M_TXN_CLEANUP, M_TXN_COMMIT, M_TXN_CONFIRM_SHARDS, M_TXN_GET,
+    M_TXN_LOCK, M_TXN_PREPARE, M_TXN_SCAN, M_TXN_STATUS, M_TXN_UNLOCK, M_TXN_UNLOCK_PESS, SVC_KV,
+  },
+  proto_cdc::{KvPollCdcReq, KvPollCdcResp},
+  proto_reader::{KvTxnBatchGetLeasedReq, KvTxnBatchGetLeasedResp},
+  server::KvLocalStore,
+};
+
+// A routed write keeps its idempotency key across all attempts, including owner changes.
+#[derive(Clone, Copy)]
+enum TxnCall {
+  Read,
+  Unary,
+  Idempotent(u64),
+}
+
+struct TxnOp<Req> {
+  method_id: u32,
+  base: Req,
+  call: TxnCall,
+}
+
+/// Stamps the routed shard identity onto an outbound KV RPC request.
+trait ShardFenceReq {
+  fn set_shard_fence(&mut self, shard: ShardId, epoch: Option<Epoch>);
+}
+
+macro_rules! impl_shard_fence_req {
+  ($($req:ty),+ $(,)?) => {$(
+    impl ShardFenceReq for $req {
+      fn set_shard_fence(&mut self, shard: ShardId, epoch: Option<Epoch>) {
+        self.shard_id = shard.0;
+        self.epoch = epoch.map(|e| e.0);
+      }
+    }
+  )+};
+}
+
+impl_shard_fence_req!(
+  KvPollCdcReq,
+  KvTxnAbortReq,
+  KvTxnBatchGetReq,
+  KvTxnCleanupReq,
+  KvTxnCommitReq,
+  KvTxnConfirmShardsReq,
+  KvTxnGetReq,
+  KvTxnLockReq,
+  KvTxnPrepareReq,
+  KvTxnScanReq,
+  KvTxnStatusReq,
+  KvTxnUnlockPessReq,
+  KvTxnUnlockReq,
+);
+
+impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<D, S, C> {
+  async fn dispatch_target<Req, Resp, L, Fut>(
+    &self,
+    target: RouteTarget,
+    budget: CallBudget,
+    op: TxnOp<Req>,
+    local: L,
+  ) -> Result<Resp, ClientErr>
+  where
+    Req: Encode,
+    Resp: for<'a> Decode<'a>,
+    L: FnOnce(ShardId, Option<Epoch>, Req) -> Fut,
+    Fut: Future<Output = Result<Resp, KvRpcErr>>,
+  {
+    check_budget(budget)?;
+    if target.is_local {
+      self.local_hit_cnt.set(self.local_hit_cnt.get() + 1);
+      return local(target.shard, target.shard_epoch, op.base)
+        .await
+        .map_err(RouteRetryErr::App);
+    }
+    self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
+    let mut opts = CallOpts::default().with_budget(budget);
+    if let TxnCall::Idempotent(key) = op.call {
+      opts = opts.with_idem_key(key);
+    }
+    self
+      .call_peer_with_mode(
+        target.owner,
+        (SVC_KV, op.method_id, matches!(op.call, TxnCall::Read)),
+        &op.base,
+        opts,
+      )
+      .await
+  }
+
+  /// Clones and stamps `op.base` with the current target shard, then dispatches with retry.
+  async fn dispatch_routed<Req, Resp, L, Fut>(
+    &self,
+    route_key: &[u8],
+    now_ms: u64,
+    budget: CallBudget,
+    op: TxnOp<Req>,
+    local: L,
+  ) -> Result<Resp, KvRpcErr>
+  where
+    Req: Encode + Clone + ShardFenceReq,
+    Resp: for<'a> Decode<'a>,
+    L: Fn(ShardId, Option<Epoch>, Req) -> Fut,
+    Fut: Future<Output = Result<Resp, KvRpcErr>>,
+  {
+    let TxnOp {
+      method_id,
+      base,
+      call,
+    } = op;
+    let res = self
+      .exec_routed_with_retry(route_key, now_ms, budget, |target| {
+        let mut r = base.clone();
+        r.set_shard_fence(target.shard, target.shard_epoch);
+        self.dispatch_target(
+          target,
+          budget,
+          TxnOp {
+            method_id,
+            base: r,
+            call,
+          },
+          &local,
+        )
+      })
+      .await;
+    res.map_err(client_err_to_kv)
+  }
+
+  /// Clones and stamps `op.base` with the explicit target shard, then dispatches with retry.
+  async fn dispatch_shard<Req, Resp, L, Fut>(
+    &self,
+    target: RouteTarget,
+    budget: CallBudget,
+    now_ms: u64,
+    op: TxnOp<Req>,
+    local: L,
+  ) -> Result<Resp, KvRpcErr>
+  where
+    Req: Encode + Clone + ShardFenceReq,
+    Resp: for<'a> Decode<'a>,
+    L: Fn(ShardId, Option<Epoch>, Req) -> Fut,
+    Fut: Future<Output = Result<Resp, KvRpcErr>>,
+  {
+    let TxnOp {
+      method_id,
+      base,
+      call,
+    } = op;
+    let res = self
+      .exec_shard_with_retry(target, budget, now_ms, |t| {
+        let mut r = base.clone();
+        r.set_shard_fence(t.shard, t.shard_epoch);
+        self.dispatch_target(
+          t,
+          budget,
+          TxnOp {
+            method_id,
+            base: r,
+            call,
+          },
+          &local,
+        )
+      })
+      .await;
+    res.map_err(client_err_to_kv)
+  }
+
+  /// Routed 2PC `prepare` (prewrite) RPC keyed by `route_key`.
+  pub async fn txn_prepare(
+    &self,
+    route_key: &[u8],
+    req: KvTxnPrepareReq,
+    now_ms: u64,
+  ) -> Result<KvTxnPrepareResp, KvRpcErr> {
+    let budget = CallBudget::from_timeout(self.timeout);
+    let idem_key = self.alloc_idem_key();
+    self
+      .dispatch_routed(
+        route_key,
+        now_ms,
+        budget,
+        TxnOp {
+          method_id: M_TXN_PREPARE,
+          base: req,
+          call: TxnCall::Idempotent(idem_key),
+        },
+        |shard, epoch, r| self.local_store.txn_prepare(shard, epoch, r),
+      )
+      .await
+  }
+
+  /// Routed 2PC `commit` RPC keyed by `route_key`.
+  pub async fn txn_commit(
+    &self,
+    route_key: &[u8],
+    req: KvTxnCommitReq,
+    now_ms: u64,
+  ) -> Result<KvTxnCommitResp, KvRpcErr> {
+    let budget = CallBudget::from_timeout(self.timeout);
+    self
+      .txn_commit_with_budget(route_key, req, now_ms, budget)
+      .await
+  }
+
+  /// Routed 2PC `commit` RPC sharing an explicit monotonic `budget`.
+  pub async fn txn_commit_with_budget(
+    &self,
+    route_key: &[u8],
+    req: KvTxnCommitReq,
+    now_ms: u64,
+    budget: CallBudget,
+  ) -> Result<KvTxnCommitResp, KvRpcErr> {
+    let idem_key = self.alloc_idem_key();
+    self
+      .dispatch_routed(
+        route_key,
+        now_ms,
+        budget,
+        TxnOp {
+          method_id: M_TXN_COMMIT,
+          base: req,
+          call: TxnCall::Idempotent(idem_key),
+        },
+        |shard, epoch, r| self.local_store.txn_commit(shard, epoch, r),
+      )
+      .await
+  }
+
+  /// Routed 2PC `abort` RPC keyed by `route_key`.
+  pub async fn txn_abort(
+    &self,
+    route_key: &[u8],
+    req: KvTxnAbortReq,
+    now_ms: u64,
+  ) -> Result<(), KvRpcErr> {
+    let budget = CallBudget::from_timeout(self.timeout);
+    self
+      .txn_abort_with_budget(route_key, req, now_ms, budget)
+      .await
+  }
+
+  /// Routed 2PC `abort` RPC sharing an explicit monotonic `budget`.
+  pub async fn txn_abort_with_budget(
+    &self,
+    route_key: &[u8],
+    req: KvTxnAbortReq,
+    now_ms: u64,
+    budget: CallBudget,
+  ) -> Result<(), KvRpcErr> {
+    let idem_key = self.alloc_idem_key();
+    let _: KvAck = self
+      .dispatch_routed(
+        route_key,
+        now_ms,
+        budget,
+        TxnOp {
+          method_id: M_TXN_ABORT,
+          base: req,
+          call: TxnCall::Idempotent(idem_key),
+        },
+        |shard, epoch, r| async move {
+          self
+            .local_store
+            .txn_abort(shard, epoch, r)
+            .await
+            .map(|()| KvAck { ok: true })
+        },
+      )
+      .await?;
+    Ok(())
+  }
+
+  /// Routed 2PC `status` RPC keyed by `primary_key`.
+  pub async fn txn_status(
+    &self,
+    primary_key: &[u8],
+    txn_id: u64,
+    start_ms: u64,
+    start_log: u32,
+    now_ms: u64,
+  ) -> Result<KvTxnStatusResp, KvRpcErr> {
+    let budget = CallBudget::from_timeout(self.timeout);
+    self
+      .txn_status_with_budget(
+        primary_key,
+        txn_id,
+        HlcTs::new(start_ms, start_log),
+        now_ms,
+        budget,
+      )
+      .await
+  }
+
+  /// Routed 2PC `status` RPC sharing an explicit monotonic `budget`.
+  pub async fn txn_status_with_budget(
+    &self,
+    primary_key: &[u8],
+    txn_id: u64,
+    start_ts: HlcTs,
+    now_ms: u64,
+    budget: CallBudget,
+  ) -> Result<KvTxnStatusResp, KvRpcErr> {
+    let base = KvTxnStatusReq {
+      shard_id: 0,
+      epoch: None,
+      txn_id,
+      start_ms: start_ts.physical_ms,
+      start_log: start_ts.logical,
+    };
+    self
+      .dispatch_routed(
+        primary_key,
+        now_ms,
+        budget,
+        TxnOp {
+          method_id: M_TXN_STATUS,
+          base,
+          call: TxnCall::Read,
+        },
+        |shard, epoch, r| self.local_store.txn_status(shard, epoch, r),
+      )
+      .await
+  }
+
+  /// Routed 2PC `unlock` RPC keyed by `route_key`.
+  pub async fn txn_unlock(
+    &self,
+    route_key: &[u8],
+    req: KvTxnUnlockReq,
+    now_ms: u64,
+  ) -> Result<(), KvRpcErr> {
+    self
+      .txn_unlock_with_budget(
+        route_key,
+        req,
+        now_ms,
+        CallBudget::from_timeout(self.timeout),
+      )
+      .await
+  }
+
+  /// Routed 2PC `unlock` RPC sharing an explicit monotonic `budget`.
+  pub async fn txn_unlock_with_budget(
+    &self,
+    route_key: &[u8],
+    req: KvTxnUnlockReq,
+    now_ms: u64,
+    budget: CallBudget,
+  ) -> Result<(), KvRpcErr> {
+    let idem_key = self.alloc_idem_key();
+    let _: KvAck = self
+      .dispatch_routed(
+        route_key,
+        now_ms,
+        budget,
+        TxnOp {
+          method_id: M_TXN_UNLOCK,
+          base: req,
+          call: TxnCall::Idempotent(idem_key),
+        },
+        |shard, epoch, r| async move {
+          self
+            .local_store
+            .txn_unlock(shard, epoch, r)
+            .await
+            .map(|()| KvAck { ok: true })
+        },
+      )
+      .await?;
+    Ok(())
+  }
+
+  /// Routed snapshot MVCC `txn_get` RPC keyed by `key`.
+  pub async fn txn_get(
+    &self,
+    key: &[u8],
+    read_ms: u64,
+    read_log: u32,
+    now_ms: u64,
+  ) -> Result<KvTxnGetResp, KvRpcErr> {
+    let budget = CallBudget::from_timeout(self.timeout);
+    self
+      .txn_get_with_budget(key, read_ms, read_log, now_ms, budget)
+      .await
+  }
+
+  /// Routed snapshot MVCC `txn_get` RPC sharing an explicit monotonic `budget`.
+  pub async fn txn_get_with_budget(
+    &self,
+    key: &[u8],
+    read_ms: u64,
+    read_log: u32,
+    now_ms: u64,
+    budget: CallBudget,
+  ) -> Result<KvTxnGetResp, KvRpcErr> {
+    let base = KvTxnGetReq {
+      wire_ver: KV_WIRE_VERSION,
+      shard_id: 0,
+      epoch: None,
+      key: key.to_vec(),
+      read_ms,
+      read_log,
+    };
+    self
+      .dispatch_routed(
+        key,
+        now_ms,
+        budget,
+        TxnOp {
+          method_id: M_TXN_GET,
+          base,
+          call: TxnCall::Read,
+        },
+        |shard, epoch, r| self.local_store.txn_get(shard, epoch, r),
+      )
+      .await
+  }
+
+  /// Snapshot MVCC batch point read targeting an explicit shard with `StaleEpoch` retry under `budget`.
+  pub async fn txn_batch_get_shard_with_budget(
+    &self,
+    target: RouteTarget,
+    mut req: KvTxnBatchGetReq,
+    budget: CallBudget,
+    now_ms: u64,
+  ) -> Result<KvTxnBatchGetResp, KvRpcErr> {
+    req.wire_ver = KV_WIRE_VERSION;
+    self
+      .dispatch_shard(
+        target,
+        budget,
+        now_ms,
+        TxnOp {
+          method_id: M_TXN_BATCH_GET,
+          base: req,
+          call: TxnCall::Read,
+        },
+        |shard, epoch, r| self.local_store.txn_batch_get(shard, epoch, r),
+      )
+      .await
+  }
+
+  /// Snapshot MVCC `M_TXN_BATCH_GET_LEASED` bound directly to the registered reader lease's epoch.
+  pub async fn txn_batch_get_leased_with_budget(
+    &self,
+    target: RouteTarget,
+    mut req: KvTxnBatchGetLeasedReq,
+    budget: CallBudget,
+  ) -> Result<KvTxnBatchGetLeasedResp, KvRpcErr> {
+    if budget.is_expired() {
+      return Err(KvRpcErr::Timeout);
+    }
+    req.wire_ver = KV_WIRE_VERSION;
+    let shard = ShardId(req.lease.shard_id);
+    let epoch = Epoch(req.lease.epoch);
+    let res = if target.is_local {
+      self.local_hit_cnt.set(self.local_hit_cnt.get() + 1);
+      run_with_budget(
+        budget,
+        self
+          .local_store
+          .txn_batch_get_leased(shard, Some(epoch), req),
+      )
+      .await
+      .map_err(RouteRetryErr::App)
+    } else {
+      self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
+      self
+        .call_peer_read::<KvTxnBatchGetLeasedReq, KvTxnBatchGetLeasedResp>(
+          target.owner,
+          SVC_KV,
+          M_TXN_BATCH_GET_LEASED,
+          &req,
+          CallOpts::default().with_budget(budget),
+        )
+        .await
+    };
+    self.invalidate_on_route_err(shard, &res);
+    res.map_err(client_err_to_kv)
+  }
+
+  /// Snapshot MVCC `M_TXN_SCAN` targeting an explicit shard with `StaleEpoch` retry under `budget`.
+  pub async fn txn_scan_shard_with_budget(
+    &self,
+    target: RouteTarget,
+    req: KvTxnScanReq,
+    budget: CallBudget,
+    now_ms: u64,
+  ) -> Result<KvTxnScanResp, KvRpcErr> {
+    self
+      .txn_scan_routed(target, req, budget, now_ms)
+      .await
+      .map(|(_, resp)| resp)
+  }
+
+  // The retry may follow a transient epoch hint without updating the router.
+  // A cursor must retain the destination that actually served the page.
+  pub(crate) async fn txn_scan_routed(
+    &self,
+    target: RouteTarget,
+    mut req: KvTxnScanReq,
+    budget: CallBudget,
+    now_ms: u64,
+  ) -> Result<(RouteTarget, KvTxnScanResp), KvRpcErr> {
+    req.wire_ver = KV_WIRE_VERSION;
+    let res = self
+      .exec_shard_with_retry(target, budget, now_ms, |t| {
+        let mut r = req.clone();
+        r.set_shard_fence(t.shard, t.shard_epoch);
+        async move {
+          let resp = self
+            .dispatch_target(
+              t,
+              budget,
+              TxnOp {
+                method_id: M_TXN_SCAN,
+                base: r,
+                call: TxnCall::Read,
+              },
+              |shard, epoch, r| self.local_store.txn_scan(shard, epoch, r),
+            )
+            .await?;
+          Ok((t, resp))
+        }
+      })
+      .await;
+    res.map_err(client_err_to_kv)
+  }
+
+  /// Persistent shard CDC `M_POLL_CDC` targeting an explicit shard with `StaleEpoch` retry.
+  pub async fn poll_cdc_shard_with_budget(
+    &self,
+    target: RouteTarget,
+    mut req: KvPollCdcReq,
+    budget: CallBudget,
+    now_ms: u64,
+  ) -> Result<KvPollCdcResp, KvRpcErr> {
+    req.wire_ver = KV_WIRE_VERSION;
+    self
+      .dispatch_shard(
+        target,
+        budget,
+        now_ms,
+        TxnOp {
+          method_id: M_POLL_CDC,
+          base: req,
+          call: TxnCall::Read,
+        },
+        |shard, epoch, r| self.local_store.poll_cdc(shard, epoch, r),
+      )
+      .await
+  }
+
+  /// Routed pessimistic `M_TXN_LOCK` RPC sharing an explicit monotonic `budget`.
+  pub async fn txn_lock_with_budget(
+    &self,
+    route_key: &[u8],
+    mut req: KvTxnLockReq,
+    now_ms: u64,
+    budget: CallBudget,
+  ) -> Result<KvTxnLockResp, KvRpcErr> {
+    req.wire_ver = KV_WIRE_VERSION;
+    self
+      .dispatch_routed(
+        route_key,
+        now_ms,
+        budget,
+        TxnOp {
+          method_id: M_TXN_LOCK,
+          base: req,
+          call: TxnCall::Unary,
+        },
+        |shard, epoch, r| async move {
+          let Some(rem) = budget.remaining() else {
+            return Err(KvRpcErr::Timeout);
+          };
+          let dl = deadline_from_budget(budget)?;
+          match hio_exec::timeout(rem, self.local_store.txn_lock(shard, epoch, r, Some(dl))).await {
+            Ok(res) => res,
+            Err(_) => Err(KvRpcErr::Timeout),
+          }
+        },
+      )
+      .await
+  }
+
+  /// Routed pessimistic `M_TXN_UNLOCK_PESS` RPC sharing an explicit monotonic `budget`.
+  pub async fn txn_unlock_pess_with_budget(
+    &self,
+    route_key: &[u8],
+    mut req: KvTxnUnlockPessReq,
+    now_ms: u64,
+    budget: CallBudget,
+  ) -> Result<(), KvRpcErr> {
+    req.wire_ver = KV_WIRE_VERSION;
+    let _: KvAck = self
+      .dispatch_routed(
+        route_key,
+        now_ms,
+        budget,
+        TxnOp {
+          method_id: M_TXN_UNLOCK_PESS,
+          base: req,
+          call: TxnCall::Unary,
+        },
+        |shard, epoch, r| async move {
+          self
+            .local_store
+            .txn_unlock_pess(shard, epoch, r)
+            .await
+            .map(|()| KvAck { ok: true })
+        },
+      )
+      .await?;
+    Ok(())
+  }
+
+  /// Routed participant-shard confirmation RPC keyed by `primary_key`.
+  pub async fn txn_confirm_shards_with_budget(
+    &self,
+    primary_key: &[u8],
+    mut req: KvTxnConfirmShardsReq,
+    now_ms: u64,
+    budget: CallBudget,
+  ) -> Result<KvTxnConfirmShardsResp, KvRpcErr> {
+    req.wire_ver = KV_WIRE_VERSION;
+    let idem_key = self.alloc_idem_key();
+    self
+      .dispatch_routed(
+        primary_key,
+        now_ms,
+        budget,
+        TxnOp {
+          method_id: M_TXN_CONFIRM_SHARDS,
+          base: req,
+          call: TxnCall::Idempotent(idem_key),
+        },
+        |shard, epoch, r| self.local_store.txn_confirm_shards(shard, epoch, r),
+      )
+      .await
+  }
+
+  /// Shard-targeted 2PC terminal cleanup RPC with `StaleEpoch` retry under `budget`.
+  pub async fn txn_cleanup_shard_with_budget(
+    &self,
+    target: RouteTarget,
+    mut req: KvTxnCleanupReq,
+    budget: CallBudget,
+    now_ms: u64,
+  ) -> Result<KvTxnCleanupResp, KvRpcErr> {
+    req.wire_ver = KV_WIRE_VERSION;
+    self
+      .dispatch_shard(
+        target,
+        budget,
+        now_ms,
+        TxnOp {
+          method_id: M_TXN_CLEANUP,
+          base: req,
+          call: TxnCall::Unary,
+        },
+        |shard, epoch, r| self.local_store.txn_cleanup_txns(shard, epoch, r),
+      )
+      .await
+  }
+}

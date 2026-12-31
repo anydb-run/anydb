@@ -1,0 +1,31 @@
+{
+  "name": "@anydb/cert-sign",
+  "version": "0.1.0",
+  "description": "Aliyun ACS3, Huawei and Tencent TC3 request signing",
+  "license": "MulanPSL-2.0",
+  "type": "module",
+  "exports": {
+    "./acs3": "./src/acs3.js",
+    "./tc3": "./src/tc3.js",
+    "./huawei": "./src/huawei.js"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "keywords": [
+    "certificate",
+    "signing",
+    "acs3",
+    "tc3",
+    "huawei",
+    "aliyun",
+    "tencent"
+  ],
+  "dependencies": {
+    "@anydb/cert-core": "workspace:*"
+  }
+}

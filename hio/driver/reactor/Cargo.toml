@@ -1,0 +1,68 @@
+
+[package]
+version = "0.2.1"
+readme = "README.md"
+name = "hio_reactor"
+description = "Shared Unix readiness engine for hio: socket handles, generation-checked readiness, managed buffers, stream, datagram and Unix-domain operations over an epoll or kqueue loop"
+keywords = ["reactor", "readiness", "posix", "async", "runtime"]
+categories = ["asynchronous", "network-programming", "os::unix-apis"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+net = [
+  "dep:libc",
+  "dep:hio_buf",
+  "dep:hio_posix",
+  "dep:hio_slab",
+  "hio_posix/net"
+]
+tcp = ["net", "hio_posix/tcp", "hio_posix/fs"]
+udp = ["net", "hio_posix/udp"]
+uds = ["net", "hio_posix/uds"]
+
+[dependencies.hio_trait]
+version = "0.2.2"
+path = "../../core/trait"
+features = ["std"]
+
+[lints]
+workspace = true
+
+[target."cfg(unix)".dependencies.libc]
+version = "0.2.192"
+optional = true
+
+[target."cfg(unix)".dependencies.hio_buf]
+version = "0.2.4"
+path = "../../core/buf"
+optional = true
+
+[target."cfg(unix)".dependencies.hio_posix]
+version = "0.2.2"
+path = "../posix"
+optional = true
+
+[target."cfg(unix)".dependencies.hio_slab]
+version = "0.2.2"
+path = "../../core/slab"
+optional = true
+
+[dev-dependencies.hio_test_support]
+path = "../../core/test/test_support"
+version = "0.1.0"

@@ -1,0 +1,33 @@
+
+[package]
+name = "tinylfu"
+homepage = "https://atomgit.com/anydb/alg-cache/blob/main/tinylfu/README.md"
+description = "Constant-memory TinyLFU frequency admission filter with fearless_simd reset"
+keywords = ["tinylfu", "cache", "sketch", "no-std", "simd"]
+categories = ["caching", "algorithms", "no-std"]
+version = "0.1.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/benches/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["fearless_simd/std"]
+
+[[bench]]
+name = "main"
+harness = false
+
+[dependencies]
+fearless_simd = { version = "1.4.0", default-features = false }
+ihash = { version = "0.3.1", path = "../../hash/ihash", default-features = false }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+rustc-args = ["-C", "target-feature=+aes"]

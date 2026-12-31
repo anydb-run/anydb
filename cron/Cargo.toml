@@ -1,0 +1,167 @@
+cargo-features = ["panic-immediate-abort"]
+
+[workspace]
+resolver = "3"
+members = ["pg", "sched"]
+exclude = []
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MulanPSL-2.0"
+repository = "https://atomgit.com/anydb/anydb"
+homepage = "https://anydb.run"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_unsafe = "deny"
+
+[workspace.lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+disallowed_macros = "deny"
+undocumented_unsafe_blocks = "deny"
+absolute_paths = "deny"
+ptr_as_ptr = "deny"
+ptr_cast_constness = "deny"
+ref_as_ptr = "deny"
+borrow_as_ptr = "deny"
+as_ptr_cast_mut = "deny"
+cast_ptr_alignment = "deny"
+transmute_ptr_to_ptr = "deny"
+useless_transmute = "deny"
+transmutes_expressible_as_ptr_casts = "deny"
+
+[workspace.dependencies.anydb_spi_tenant]
+path = "../spi/tenant"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_spi_type]
+path = "../spi/type"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_spi_rel]
+path = "../spi/rel"
+version = "0.1.0"
+
+[workspace.dependencies.hlc_clock]
+path = "../alg/dist/hlc_clock"
+version = "0.2.0"
+
+[workspace.dependencies.wsieve]
+path = "../alg/cache/wsieve"
+version = "0.1.1"
+
+[workspace.dependencies.cron_tick]
+path = "../alg/dist/cron_tick"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_spi_kv]
+path = "../spi/kv"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_spi_worker]
+path = "../spi/worker"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_spi_cron]
+path = "../spi/cron"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_spi_plugin]
+path = "../spi/plugin"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_store]
+path = "../rel/engine/store"
+version = "0.1.2"
+default-features = false
+
+[workspace.dependencies.anydb_rel_sys]
+path = "../rel/engine/sys"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_mock_kv]
+path = "../mock/kv"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_mock_cron]
+path = "../mock/cron"
+version = "0.1.0"
+
+[workspace.dependencies.hio_exec]
+path = "../hio/core/exec"
+version = "0.2.4"
+
+[workspace.dependencies.hio_ctrl]
+path = "../hio/core/ctrl"
+version = "0.1.1"
+
+[workspace.dependencies.log]
+version = "0.4.35"
+
+[workspace.dependencies.hio_sync]
+path = "../hio/core/sync"
+version = "0.2.2"
+
+[workspace.dependencies.hio_trait]
+path = "../hio/core/trait"
+version = "0.2.2"
+
+[workspace.dependencies.ordkey]
+path = "../alg/codec/ordkey"
+version = "0.1.0"
+
+[workspace.dependencies.ihash]
+path = "../alg/hash/ihash"
+version = "0.3.1"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+# Keep the all-protocol daemon and its consumers below Mach-O's 24-bit
+# DWARF offset limit for compact unwind (`package."*"` does not cover
+# workspace members).
+[profile.dev.package.anydb_srv]
+opt-level = 1
+
+[profile.dev.package.fearless_simd]
+opt-level = 2
+
+[profile.dev.package.hashbrown]
+opt-level = 2
+
+[profile.dev.package.mcut]
+opt-level = 2
+
+# Maximum speed, minimum size. Release build scripts (docker/anydb/dist.js and
+# docker/anydb/Dockerfile.source) pass `-Z build-std=std,panic_abort` so std/core
+# are rebuilt from source with these settings and LTO reaches into std instead
+# of linking a prebuilt, unwind-enabled copy.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+panic = "immediate-abort"
+overflow-checks = false
+debug = false
+strip = "symbols"
+split-debuginfo = "off"
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+debug = "line-tables-only"
+strip = "none"
+panic = "unwind"
+
+[profile.perf]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = true
+debug = "line-tables-only"
+strip = "none"

@@ -1,0 +1,30 @@
+{
+  "name": "@anydb/cert-core",
+  "version": "0.1.0",
+  "description": "Certificate domain, pagination, encoding, DER, X.509 and time helpers",
+  "license": "MulanPSL-2.0",
+  "type": "module",
+  "exports": {
+    "./time": "./src/time.js",
+    "./domain": "./src/domain.js",
+    "./page": "./src/page.js",
+    "./encoding": "./src/encoding.js",
+    "./hash": "./src/hash.js",
+    "./der": "./src/der.js",
+    "./x509": "./src/x509.js"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "keywords": [
+    "certificate",
+    "x509",
+    "der",
+    "encoding",
+    "pki"
+  ]
+}

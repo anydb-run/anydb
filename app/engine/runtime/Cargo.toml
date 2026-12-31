@@ -1,0 +1,43 @@
+[package]
+name = "anydb_runtime"
+description = "Protocol-neutral per-core cluster runtime: keyspaces, catalog, orgs, usage, CDC, GC and safe points"
+keywords = ["anydb", "runtime", "kv", "keyspace", "thread-per-core"]
+categories = ["database", "asynchronous"]
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+[dependencies]
+hio_sync.workspace = true
+ihash.workspace = true
+log.workspace = true
+thiserror.workspace = true
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_cdc.workspace = true
+anydb_ddl.workspace = true
+anydb_net.workspace = true
+anydb_runtime_meta.workspace = true
+anydb_tenant.workspace = true
+anydb_spi_type.workspace = true
+anydb_usage.workspace = true
+anydb_spi_kv.workspace = true
+
+[dev-dependencies]
+anydb_mock_kv.workspace = true
+anydb_rel_sys.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_tenant.workspace = true
+hio = { workspace = true, features = ["mesh"] }
+hio_conn.workspace = true
+hio_exec.workspace = true
+hlc_clock.workspace = true

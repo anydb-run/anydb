@@ -1,0 +1,108 @@
+
+[package]
+version = "0.2.2"
+readme = "README.md"
+name = "hio_linux"
+description = "Dual-backend Linux runtime selector for hio: io_uring and epoll auto-selection with one portable handle API"
+keywords = ["io_uring", "epoll", "linux", "async", "runtime"]
+categories = ["asynchronous", "network-programming", "os::linux-apis"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["uring", "poll"]
+uring = ["dep:hio_uring"]
+idle = [
+  "tcp",
+  "hio_trait/idle",
+  "hio_posix/idle",
+  "dep:hio_slab",
+  "hio_slab/idle"
+]
+poll = ["dep:hio_epoll"]
+net = ["hio_posix/net", "hio_uring?/net", "hio_epoll?/net"]
+tcp = ["net", "hio_posix/tcp", "hio_uring?/tcp", "hio_epoll?/tcp"]
+udp = ["net", "hio_posix/udp", "hio_uring?/udp", "hio_epoll?/udp"]
+uds = ["net", "hio_posix/uds", "hio_uring?/uds", "hio_epoll?/uds"]
+fs = ["hio_posix/fs", "hio_linux_sys/fs", "hio_uring?/fs", "hio_epoll?/fs"]
+ktls = ["hio_linux_sys/ktls", "hio_uring?/ktls", "hio_epoll?/ktls"]
+proc = ["hio_linux_sys/proc", "hio_uring?/proc", "hio_epoll?/proc"]
+signal = [
+  "hio_posix/signal",
+  "hio_linux_sys/signal",
+  "hio_uring?/signal",
+  "hio_epoll?/signal"
+]
+shm = ["hio_linux_sys/shm", "hio_uring?/shm", "hio_epoll?/shm"]
+tty = ["hio_posix/tty", "hio_uring?/tty", "hio_epoll?/tty"]
+watch = ["hio_linux_sys/watch", "hio_uring?/watch", "hio_epoll?/watch"]
+
+[[example]]
+name = "wake_cancel"
+required-features = ["uring"]
+
+[[test]]
+name = "fs_bulk_alloc"
+required-features = ["fs"]
+
+[lints]
+workspace = true
+
+[target."cfg(target_os = \"linux\")".dependencies]
+libc = "0.2.192"
+
+[target."cfg(target_os = \"linux\")".dependencies.hio_trait]
+version = "0.2.2"
+path = "../../core/trait"
+features = ["std"]
+
+[target."cfg(target_os = \"linux\")".dependencies.hio_epoll]
+version = "0.2.2"
+path = "../epoll"
+default-features = false
+optional = true
+
+[target."cfg(target_os = \"linux\")".dependencies.hio_linux_sys]
+version = "0.2.3"
+path = "../linux_sys"
+
+[target."cfg(target_os = \"linux\")".dependencies.hio_posix]
+version = "0.2.2"
+path = "../posix"
+
+[target."cfg(target_os = \"linux\")".dependencies.hio_slab]
+version = "0.2.2"
+path = "../../core/slab"
+optional = true
+
+[target."cfg(target_os = \"linux\")".dependencies.hio_uring]
+version = "0.2.4"
+path = "../uring"
+default-features = false
+optional = true
+
+[target."cfg(target_os = \"linux\")".dev-dependencies.hio_queue]
+path = "../../core/queue"
+version = "0.2.2"
+
+[target."cfg(target_os = \"linux\")".dev-dependencies.hio_slab]
+path = "../../core/slab"
+version = "0.2.2"
+
+[target."cfg(target_os = \"linux\")".dev-dependencies.crypto_base]
+path = "../../../alg/hash/crypto_base"
+version = "0.1.0"
+default-features = false

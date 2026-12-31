@@ -1,0 +1,36 @@
+[package]
+name = "anydb_pg_abi"
+description = "PostgreSQL 19 C-ABI dynamic extension host (fmgr V1, palloc/MemoryContext, ereport sigsetjmp, varlena, ArrayType, GUC, SRF, SPI, .control/.sql)"
+keywords = ["postgresql", "extension", "abi", "fmgr", "dlopen"]
+categories = ["database"]
+version = "0.1.3"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+crc32c_simd.workspace = true
+hio_sync.workspace = true
+ihash.workspace = true
+libc.workspace = true
+anydb_plugin_core = { path = "../core" }
+anydb_spi_plugin.workspace = true
+anydb_spi_type.workspace = true
+pg_bytea.workspace = true
+byte_hex.workspace = true
+pg_sql_lex.workspace = true
+thiserror.workspace = true
+wsieve.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+
+[package.metadata.cargo-machete]
+# `cc` drives the C fixture and upstream-contrib build script.
+ignored = ["cc"]

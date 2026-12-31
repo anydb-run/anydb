@@ -1,0 +1,41 @@
+[package]
+name = "anydb_dns_core"
+version = "0.1.0"
+description = "Authoritative DNS open engine: orthogonal binary zone tables, inherited CNAME bases and stateless dynamic synthesis"
+keywords = ["anydb", "dns", "authoritative", "zone", "fcrdns"]
+categories = ["database"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.homepage]
+workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_rel_sys.workspace = true
+anydb_spi_kv.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_tenant.workspace = true
+anydb_spi_type.workspace = true
+anydb_store.workspace = true
+byte_b64.workspace = true
+dns_wire.workspace = true
+hio_ctrl.workspace = true
+hio_exec.workspace = true
+rel_derive.workspace = true
+v6pool.workspace = true
+
+[dev-dependencies]
+anydb_mock_kv.workspace = true

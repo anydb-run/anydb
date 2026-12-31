@@ -1,0 +1,65 @@
+
+[package]
+version = "0.2.4"
+readme = "README.md"
+name = "hio_buf"
+description = "Zero-copy buffer base for hio: aligned storage, compact slice, local owners and a page-aligned arena pool"
+keywords = ["buffer", "zero-copy", "arena", "alignment", "async"]
+categories = ["memory-management", "network-programming"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["std"]
+std = ["hio_trait/std", "thiserror/std"]
+test-support = []
+
+[dependencies.thiserror]
+version = "2.0.21"
+default-features = false
+
+[dependencies.hio_trait]
+path = "../trait"
+version = "0.2.2"
+default-features = false
+
+[lints]
+workspace = true
+
+[target."cfg(unix)".dependencies.libc]
+version = "0.2.192"
+default-features = false
+
+[target."cfg(windows)".dependencies.windows-sys]
+version = "0.101.0"
+features = ["Win32_System_Memory"]
+
+[dev-dependencies]
+ihash = { version = "0.3.1", path = "../../../alg/hash/ihash" }
+
+[dev-dependencies.hio_test_support]
+path = "../test/test_support"
+version = "0.1.0"
+
+[[bench]]
+name = "r37b02"
+harness = false
+required-features = ["std"]
+
+[[test]]
+name = "unit_pool"
+required-features = ["test-support"]

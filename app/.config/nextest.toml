@@ -1,0 +1,15 @@
+[test-groups.real_cluster_e2e]
+max-threads = 1
+
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 1 }
+
+[[profile.default.overrides]]
+filter = "binary(if43_e2e_test) | binary(if37_rejoin_drain_test) | binary(gate2_batch1_challenge_test) | binary(sy1_42_compact_gc_and_dir_services_test) | binary(if131_if184_if187_ec_test) | binary(if145_if146_if148_kv_test)"
+test-group = "real_cluster_e2e"
+
+[profile.ci]
+# `slow-timeout` is looked up as one setting, so `terminate-after` from
+# `default` is not inherited here. Without it a hung test would only stop at
+# the CI job timeout; 4 periods = 20 minutes per test.
+slow-timeout = { period = "300s", terminate-after = 4 }

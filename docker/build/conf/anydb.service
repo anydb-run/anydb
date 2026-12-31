@@ -1,0 +1,16 @@
+[Unit]
+Description=AnyDB multi-protocol distributed database daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/anydb
+WorkingDirectory=/var/lib/anydb
+ExecStart=/usr/local/bin/anydbd --conf-dir /etc/anydb
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
