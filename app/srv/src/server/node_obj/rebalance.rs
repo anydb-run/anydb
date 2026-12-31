@@ -8,7 +8,7 @@ use std::{cell::RefCell, rc::Rc};
 use anydb_net::Shutdown;
 use anydb_obj_heal::{
   HealBudget, HealBudgetCfg, HealErr, HioClock, PoolRebalancer, RebalanceCfg, RebalanceCheckpoint,
-  SharedIoBudget,
+  RebalanceTarget, SharedIoBudget,
 };
 use anydb_obj_pool::{PoolCluster, PoolErr, PoolState};
 use anydb_spi_obj::{ObjKey, ObjStore};
@@ -505,7 +505,11 @@ where
       pass_state: Rc::clone(&pass_state),
     };
     let res = rebalancer
-      .rebalance_stream_budgeted(&src, &dst, &switch, "", &mut ckpt, &mut self.budget)
+      .rebalance_stream_budgeted(
+        RebalanceTarget::new(&src, &dst, &switch, ""),
+        &mut ckpt,
+        &mut self.budget,
+      )
       .await;
     RelocatePassState::discard_uncommitted(&pass_state, &self.pool).await;
     let stats = match res {

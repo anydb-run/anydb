@@ -22,6 +22,14 @@ const NOT_DRAINED_CAP: usize = 256;
 
 type NotDrainedKey = (u64, Option<u64>);
 
+/// Target core, shard, and reply pool capacity for [`NodeCoreKvDispatch::forward_chan`].
+#[derive(Clone, Copy)]
+pub(super) struct ForwardTarget {
+  pub(super) core: usize,
+  pub(super) shard: ShardId,
+  pub(super) pool_cap: usize,
+}
+
 /// Bounded short-lived negative cache for shards already known to be drained locally.
 pub struct NotDrainedCache {
   entry_map: HashMap<NotDrainedKey, u64>,
@@ -229,26 +237,24 @@ impl NodeCoreKvDispatch {
   pub(super) async fn forward_chan<C: Send, R: Send + 'static>(
     &self,
     tx_li: &[MAsyncTx<mpmc::Ring<C>>],
-    core: usize,
-    shard: ShardId,
-    pool_cap: usize,
+    target: ForwardTarget,
     make: impl FnOnce(KvReply<R>) -> C,
     missing_reply: KvRpcErr,
   ) -> CoreKvRes<R> {
-    let res = if let Some(tx) = tx_li.get(core) {
-      let (rtx, rrx) = pooled_reply_channel_with_cap::<R>(pool_cap);
+    let res = if let Some(tx) = tx_li.get(target.core) {
+      let (rtx, rrx) = pooled_reply_channel_with_cap::<R>(target.pool_cap);
       if self.send_stop(tx, make(rtx)).await {
         recv_oneshot_cached(rrx, &self.mesh_stopped_rx, &self.stop_signal)
           .await
           .unwrap_or(Err(missing_reply))
       } else {
-        Err(KvRpcErr::NotHeld(shard))
+        Err(KvRpcErr::NotHeld(target.shard))
       }
     } else {
-      Err(KvRpcErr::NotHeld(shard))
+      Err(KvRpcErr::NotHeld(target.shard))
     };
     if matches!(res, Err(KvRpcErr::NotHeld(_))) {
-      self.remote_core_cache.borrow_mut().remove(&shard.0);
+      self.remote_core_cache.borrow_mut().remove(&target.shard.0);
     }
     res
   }

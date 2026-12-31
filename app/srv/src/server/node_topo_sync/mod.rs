@@ -146,7 +146,8 @@ pub use announce_grants::{StartupGrants, publish_startup_grants, split_startup_g
   feature = "mail_send"
 ))]
 pub(in crate::server) use seed_poll::{
-  SeedRpcCallErr, TopoSeedPollOutcome, TopoSeedPollSource, poll_topo_seed_once,
+  SeedRpcCallErr, SeedTargetCall, TopoSeedPollOutcome, TopoSeedPollReq, TopoSeedPollSource,
+  poll_topo_seed_once,
 };
 #[cfg(feature = "role-kv")]
 pub(super) use seeds::{

@@ -6,7 +6,7 @@
 
 mod cron;
 mod identity;
-mod mail_verify;
+pub mod mail_verify;
 mod ops;
 mod subtree;
 pub mod tls_cert;
@@ -34,8 +34,9 @@ pub use identity::{
   WORKER_SECRET_SCHEMA, WorkerSecretRow, WorkerSecretRowKey,
 };
 pub use mail_verify::{
-  DomainCheckRecord, DomainCheckRecordKey, MAIL_DOMAIN_CHECK_SCHEMA, VERIFY_QUEUE_BUCKET_CNT,
-  verify_queue_bucket,
+  DomainCheckRecord, DomainCheckRecordKey, MAIL_DOMAIN_CHECK_SCHEMA, MAIL_VERIFY_QUEUE_SCHEMA,
+  MAIL_VERIFY_QUEUE_TABLE_ID, MailVerifyQueueRecord, MailVerifyQueueRecordKey,
+  VERIFY_QUEUE_BUCKET_CNT, sync_verify_queue_in_txn, verify_queue_bucket,
 };
 pub use ops::{
   CRON_ENGINE_PG, CRON_ENGINE_TRIGGER_EVENT, CRON_ENGINE_WORKER, CRON_JOB_IDX_DUE,

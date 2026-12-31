@@ -92,6 +92,12 @@ struct ReadRound {
   replied: HashSet<NodeId>,
   /// Voters already probed for this round.
   asked: HashSet<NodeId>,
+  /// Highest high-water frontier reported by each voter in this round.
+  peer_high_water: BTreeMap<NodeId, Slot>,
+  /// `(next_commit_slot, high_water)` last requested immediately on `Msg::ReadReply`.
+  catchup_frontier: Option<(u64, Slot)>,
+  /// Round-robin cursor across eligible catch-up responders on retransmit ticks.
+  catchup_cursor: usize,
   /// Representative probe request shared by all voters in this round.
   req: ReadReq,
 }
@@ -367,6 +373,13 @@ impl Replica {
     if let Some(round) = &mut self.reads.round {
       round.replied.insert(from);
       round.asked.insert(from);
+      if from != self.self_id {
+        round
+          .peer_high_water
+          .entry(from)
+          .and_modify(|hw| *hw = (*hw).max(reply.high_water))
+          .or_insert(reply.high_water);
+      }
       if reply.high_water > round.k {
         round.k = reply.high_water;
       }
@@ -515,8 +528,120 @@ impl Replica {
       cfg_sig,
       replied,
       asked,
+      peer_high_water: BTreeMap::new(),
+      catchup_frontier: None,
+      catchup_cursor: 0,
       req,
     });
+  }
+
+  pub(super) fn read_round_peer_ahead(&self, peer: NodeId, next_commit: u64) -> bool {
+    self.reads.round.as_ref().is_some_and(|round| {
+      round.k.0 > next_commit
+        && round
+          .peer_high_water
+          .get(&peer)
+          .is_some_and(|hw| hw.0 > next_commit)
+    })
+  }
+
+  pub(super) fn maybe_emit_read_catchup_on_reply(
+    &mut self,
+    from: NodeId,
+    reply: ReadReply,
+    out: &mut Vec<Action>,
+  ) {
+    if self.fenced
+      || self.pending_install_through.is_some()
+      || from == self.self_id
+      || reply.reader_incarnation != self.incarnation
+      || !self.comm_peer_contains(from)
+      || reply.high_water.0 <= self.next_commit_slot
+    {
+      return;
+    }
+    let Some(round) = &mut self.reads.round else {
+      return;
+    };
+    if round.probe_id != reply.read_id || self.next_commit_slot >= round.k.0 {
+      return;
+    }
+    if !round
+      .peer_high_water
+      .get(&from)
+      .is_some_and(|hw| hw.0 > self.next_commit_slot)
+    {
+      return;
+    }
+    let already_covered = round
+      .catchup_frontier
+      .is_some_and(|(slot, hw)| slot >= self.next_commit_slot && hw >= reply.high_water);
+    if already_covered {
+      return;
+    }
+    round.catchup_frontier = Some((self.next_commit_slot, reply.high_water));
+    round.catchup_cursor = round.catchup_cursor.wrapping_add(1);
+    out.push(Action::Send(Envelope {
+      from: self.self_id,
+      to: from,
+      msg: Msg::CatchUpReq {
+        from_slot: Slot(self.next_commit_slot),
+      },
+    }));
+  }
+
+  pub(super) fn emit_read_round_catchup(&mut self, out: &mut Vec<Action>) {
+    if self.fenced || self.pending_install_through.is_some() {
+      return;
+    }
+    let Some(round) = &self.reads.round else {
+      return;
+    };
+    let next_commit = self.next_commit_slot;
+    let round_k = round.k;
+    if next_commit >= round_k.0 {
+      return;
+    }
+    let mut ranked: Vec<(bool, Slot, NodeId)> = round
+      .peer_high_water
+      .iter()
+      .filter(|&(&id, &hw)| id != self.self_id && hw.0 > next_commit && self.comm_peer_contains(id))
+      .map(|(&id, &hw)| (hw < round_k, hw, id))
+      .collect();
+    ranked.sort_unstable_by(|a, b| {
+      a.0
+        .cmp(&b.0)
+        .then_with(|| b.1.cmp(&a.1))
+        .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut targets: Vec<NodeId> = ranked.into_iter().map(|(_, _, id)| id).collect();
+    if targets.is_empty() {
+      targets = self
+        .peer_committed
+        .iter()
+        .filter(|&(&id, &ps)| {
+          id != self.self_id && ps.0 >= next_commit && self.comm_peer_contains(id)
+        })
+        .map(|(&id, _)| id)
+        .collect();
+      targets.sort_unstable();
+    }
+    if targets.is_empty() {
+      return;
+    }
+    let Some(round) = &mut self.reads.round else {
+      return;
+    };
+    let idx = round.catchup_cursor % targets.len();
+    round.catchup_cursor = round.catchup_cursor.wrapping_add(1);
+    let to = targets[idx];
+    out.push(Action::Send(Envelope {
+      from: self.self_id,
+      to,
+      msg: Msg::CatchUpReq {
+        from_slot: Slot(next_commit),
+      },
+    }));
   }
 
   pub(super) fn reset_stale_read_round(&mut self) {

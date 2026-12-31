@@ -368,10 +368,15 @@ async fn circuit_open_slot_is_dropped_while_healthy_sibling_stays_live()
 
   let key = ObjKey::parse("g11/sync/circuit-open")?;
   client.put(&key, b"warm", PutCond::if_absent()).await?;
+  // Warm slot B while healthy; otherwise the first read cold-probes B and `get`
+  // (SchedMode::Hedged -> LowestRtt) ignores weight and can stay pinned on B.
+  assert_eq!(client.get(&key).await?.data, b"warm");
   fail_a.set(true);
   let mut tripped = false;
   for _ in 0..8_u32 {
-    assert_eq!(client.get(&key).await?.data, b"warm");
+    // Use `put` (SchedMode::BandwidthWeighted) so weight = u16::MAX routes onto slot A
+    // and trips its circuit breaker, while failing over onto healthy slot B.
+    client.put(&key, b"warm", PutCond::overwrite()).await?;
     tripped = peer_conn
       .bulk_slot_views()
       .into_iter()

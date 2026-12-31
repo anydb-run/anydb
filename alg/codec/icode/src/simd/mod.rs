@@ -19,6 +19,14 @@ pub(crate) struct Bit4Plane {
   pub idx: usize,
 }
 
+/// Strided multi-field output target passed to `merge_f32_bit4_group`.
+#[derive(Clone, Copy)]
+pub(crate) struct F32GroupOut<const K: usize> {
+  pub dst: *mut u8,
+  pub off_li: [usize; K],
+  pub stride: usize,
+}
+
 /// Byte-plane and scan kernels. Planes are plane-major: plane `k` holds byte `k`
 /// (little-endian) of every value.
 trait Kern {
@@ -100,15 +108,13 @@ trait Kern {
   ///
   /// # Safety
   /// Each field's planes `0..3` have `n` readable bytes; `p3[k].ptr` has nibbles for
-  /// `p3[k].idx..p3[k].idx + n`; `dst.byte_add(i * stride + off_li[k])` is writable as `f32`.
+  /// `p3[k].idx..p3[k].idx + n`; `out.dst.byte_add(i * out.stride + out.off_li[k])` is writable as `f32`.
   unsafe fn merge_f32_bit4_group<const K: usize>(
     ptr_li: [[*const u8; 3]; K],
     p3: [Bit4Plane; K],
     raw3_step: Option<usize>,
     n: usize,
-    dst: *mut u8,
-    off_li: [usize; K],
-    stride: usize,
+    out: F32GroupOut<K>,
   );
 
   /// Writes `src[i] ^ 0x80` into `dst[i]`.
@@ -272,16 +278,10 @@ pub(crate) unsafe fn merge_f32_bit4_group<const K: usize>(
   p3: [Bit4Plane; K],
   raw3_step: Option<usize>,
   n: usize,
-  dst: *mut u8,
-  off_li: [usize; K],
-  stride: usize,
+  out: F32GroupOut<K>,
 ) {
   // SAFETY: caller upholds bounds.
-  unsafe {
-    pick!(merge_f32_bit4_group(
-      ptr_li, p3, raw3_step, n, dst, off_li, stride
-    ))
-  };
+  unsafe { pick!(merge_f32_bit4_group(ptr_li, p3, raw3_step, n, out)) };
 }
 
 /// Writes `src[i] ^ 0x80` into `dst[i]`.

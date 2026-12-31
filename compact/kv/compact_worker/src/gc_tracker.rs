@@ -24,6 +24,14 @@ type PersistedScopeEntries = (Vec<(u64, u64)>, u64);
 type PreparedCandidates = (Vec<(SstId, u64)>, usize);
 
 #[derive(Debug, Clone, Copy)]
+pub(crate) struct PagePrepareCtx<'a> {
+  pub(crate) protected: &'a HashSet<SstId>,
+  pub(crate) safe_sst_cutoff: u64,
+  pub(crate) now_ms: u64,
+  pub(crate) scan_gen: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct ScopeTrackEntry {
   first_seen_ms: u64,
   scan_gen: u64,
@@ -302,11 +310,14 @@ impl ScopeGcTracker {
     &mut self,
     scope: &str,
     candidate_ids: &[SstId],
-    protected: &HashSet<SstId>,
-    safe_sst_cutoff: u64,
-    now_ms: u64,
-    scan_gen: u64,
+    ctx: PagePrepareCtx<'_>,
   ) -> PreparedCandidates {
+    let PagePrepareCtx {
+      protected,
+      safe_sst_cutoff,
+      now_ms,
+      scan_gen,
+    } = ctx;
     // Detach `scope` from `scopes` and `by_len` so `by_len` only indexes other scopes
     // when selecting a donor during fair cross-scope eviction.
     let (scope_key, mut scope_state) = match self.scopes.remove_entry(scope) {

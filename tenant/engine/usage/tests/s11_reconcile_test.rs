@@ -130,11 +130,11 @@ async fn read_raw_rollup(
   store: &KvUsageStore<ScopedMemKvStore>,
   target: UsageTarget,
   org: u64,
-  subject_kind: u8,
-  subject_id: u64,
+  subject: (u8, u64),
   engine: EngineId,
   abort: &AbortToken,
 ) -> Result<Option<UsageRollupRow>> {
+  let (subject_kind, subject_id) = subject;
   let key = usage_rollup_key(
     org,
     subject_kind,
@@ -191,7 +191,7 @@ fn usage_delta_row(input: UsageDeltaInput) -> UsageRow {
   }
 }
 
-fn meta_delta_row(
+struct MetaDeltaInput {
   target: UsageTarget,
   hour: u64,
   org: u64,
@@ -199,19 +199,21 @@ fn meta_delta_row(
   meta_byte: i64,
   obj_cnt: i64,
   sealed: bool,
-) -> UsageRow {
+}
+
+fn meta_delta_row(input: MetaDeltaInput) -> UsageRow {
   let mut row = meta_delta_to_row(
-    org,
-    resource_id,
+    input.org,
+    input.resource_id,
     1,
     2,
-    hour,
-    MetaUsageDelta::new(meta_byte, 0, 0, obj_cnt),
+    input.hour,
+    MetaUsageDelta::new(input.meta_byte, 0, 0, input.obj_cnt),
   );
-  row.sealed = sealed;
+  row.sealed = input.sealed;
   UsageRow {
-    target,
-    key: usage_meta_delta_key(org, resource_id, 1, 2, hour),
+    target: input.target,
+    key: usage_meta_delta_key(input.org, input.resource_id, 1, 2, input.hour),
     value: encode_usage_meta_delta_row(&row).expect("encode meta row"),
   }
 }
@@ -285,7 +287,7 @@ fn cold_start_bottommost_materializes_stock_propagates_ancestors_and_keeps_tombs
     store
       .retire_db_summary(usage_ctx(s3, org, budget, &abort), DatabaseId::new(200), 60)
       .await?;
-    let tombstone = read_raw_rollup(&store, s3, 20, SUBJECT_DB, 200, EngineId::S3, &abort)
+    let tombstone = read_raw_rollup(&store, s3, 20, (SUBJECT_DB, 200), EngineId::S3, &abort)
       .await?
       .ok_or("retired tombstone")?;
     assert_ne!(tombstone.out_byte, u64::MAX);
@@ -339,7 +341,7 @@ fn cold_start_bottommost_materializes_stock_propagates_ancestors_and_keeps_tombs
         "org {org_id} after tombstone replay"
       );
     }
-    let preserved = read_raw_rollup(&store, s3, 20, SUBJECT_DB, 200, EngineId::S3, &abort)
+    let preserved = read_raw_rollup(&store, s3, 20, (SUBJECT_DB, 200), EngineId::S3, &abort)
       .await?
       .ok_or("preserved tombstone")?;
     assert_ne!(preserved.out_byte, u64::MAX);
@@ -701,9 +703,33 @@ fn effective_org_space_combines_materialized_and_unsealed_deltas() -> TestResult
         delta: RawUsageDelta::new(0, 0, 777),
         sealed: false,
       }),
-      meta_delta_row(s3, 70, 20, 200, 40, 3, false),
-      meta_delta_row(s3, 70, 20, 0, 25, 0, false),
-      meta_delta_row(s3, 69, 20, 201, 500, 9, false),
+      meta_delta_row(MetaDeltaInput {
+        target: s3,
+        hour: 70,
+        org: 20,
+        resource_id: 200,
+        meta_byte: 40,
+        obj_cnt: 3,
+        sealed: false,
+      }),
+      meta_delta_row(MetaDeltaInput {
+        target: s3,
+        hour: 70,
+        org: 20,
+        resource_id: 0,
+        meta_byte: 25,
+        obj_cnt: 0,
+        sealed: false,
+      }),
+      meta_delta_row(MetaDeltaInput {
+        target: s3,
+        hour: 69,
+        org: 20,
+        resource_id: 201,
+        meta_byte: 500,
+        obj_cnt: 9,
+        sealed: false,
+      }),
     ];
     store.write_target(s3, &rows, budget, &abort).await?;
     let effective = store

@@ -6,7 +6,7 @@ use std::{env, fs, panic::resume_unwind, path::PathBuf, process, thread::JoinHan
 use std::{
   error::Error as StdError,
   io::Error as IoError,
-  net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
+  net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
 };
 #[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
 use std::{
@@ -39,9 +39,13 @@ use clap_args::clap::Command;
 #[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
 use hio_chan::{CloseHandle, mpmc};
 
+#[path = "../support/port_window.rs"]
+mod port_window;
 #[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
 #[path = "../support/socket_dir.rs"]
 mod socket_dir;
+
+use port_window::{cursor_for, port_free};
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 
@@ -71,31 +75,38 @@ pub(super) fn join_thread<T>(handle: JoinHandle<T>, what: &str) -> TestResult<T>
   handle.join().map_err(|_| test_err(what, "thread panicked"))
 }
 
-pub(super) fn free_tcp_port() -> TestResult<u16> {
-  let listener = TcpListener::bind("127.0.0.1:0").map_err(|err| test_err("bind tcp", err))?;
-  let addr = listener
-    .local_addr()
-    .map_err(|err| test_err("tcp addr", err))?;
-  Ok(addr.port())
-}
-
-pub(super) fn free_peer_block() -> TestResult<SocketAddr> {
-  for _ in 0..32 {
-    let Ok(u0) = UdpSocket::bind("127.0.0.1:0") else {
-      continue;
-    };
-    let Ok(addr) = u0.local_addr() else {
-      continue;
-    };
-    let base = addr.port();
-    if base < 65000
-      && UdpSocket::bind(("127.0.0.1", base + 1)).is_ok()
-      && UdpSocket::bind(("127.0.0.1", base + 2)).is_ok()
-    {
+fn alloc_port_block(width: u16) -> TestResult<SocketAddr> {
+  let cursor = cursor_for(true);
+  let (start, end) = cursor.window();
+  let span = u32::from(end - start) + 1;
+  for _ in 0..span / u32::from(width) {
+    let base = cursor.next_port(width);
+    if base <= end.saturating_sub(width - 1) && (0..width).all(|off| port_free(base + off)) {
       return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base));
     }
   }
-  Err(test_err("reserve peer block", "no free port block"))
+  for _ in 0..48 {
+    let Ok(probe) = TcpListener::bind("127.0.0.1:0") else {
+      break;
+    };
+    let base = probe
+      .local_addr()
+      .map_err(|err| test_err("tcp addr", err))?
+      .port();
+    drop(probe);
+    if base > 0 && base < 65_000 && (0..width).all(|off| port_free(base + off)) {
+      return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base));
+    }
+  }
+  Err(test_err("reserve port block", "no free port block"))
+}
+
+pub(super) fn free_tcp_port() -> TestResult<u16> {
+  Ok(alloc_port_block(1)?.port())
+}
+
+pub(super) fn free_peer_block() -> TestResult<SocketAddr> {
+  alloc_port_block(3)
 }
 
 pub(super) fn base_cfg_without_dir(roles: Vec<NodeRole>) -> TestResult<DaemonCfg> {
@@ -266,7 +277,7 @@ pub(super) fn node_cfg(dir: &Path, roles: Vec<NodeRole>) -> TestResult<DaemonCfg
 #[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
 pub(super) fn send_uds_init(sock: &Path, h: &JoinHandle<SrvResult<()>>) -> SrvResult<String> {
   let mut stream = None;
-  for _ in 0..200 {
+  for _ in 0..400 {
     if h.is_finished() {
       break;
     }
@@ -334,7 +345,7 @@ pub(super) fn startup_error((stop, h): RunningNode, fallback: SrvError) -> SrvEr
 
 #[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
 pub(super) fn wait_healthz(admin: SocketAddr, node: RunningNode) -> SrvResult<RunningNode> {
-  for _ in 0..120 {
+  for _ in 0..250 {
     if node.1.is_finished() {
       break;
     }

@@ -64,49 +64,50 @@ fn diag_msg(result: PluginResult<OwnedDatum>) -> String {
   }
 }
 
+fn eval_f64(registry: &PluginRegistry, name: &str, left: &[f32], right: &[f32]) -> f64 {
+  as_f64(eval(registry, name, &[vec(left), vec(right)]))
+}
+
+fn eval_f64_1(registry: &PluginRegistry, name: &str, v: &[f32]) -> f64 {
+  as_f64(eval(registry, name, &[vec(v)]))
+}
+
 #[test]
 fn distance_kernel_and_dim() {
   let registry = registry();
 
-  let distance = as_f64(eval(
-    &registry,
-    "l2_distance",
-    &[vec(&[0.0, 0.0]), vec(&[3.0, 4.0])],
-  ));
-  assert_eq!(distance, 5.0);
+  assert_eq!(
+    eval_f64(&registry, "l2_distance", &[0.0, 0.0], &[3.0, 4.0]),
+    5.0
+  );
 
   let dim = eval(&registry, "vector_dims", &[vec(&[1.0, 2.0, 3.0])]).expect("vector_dims");
   assert_eq!(dim, OwnedDatum::Int4(3));
 
-  let norm = as_f64(eval(&registry, "vector_norm", &[vec(&[3.0, 4.0])]));
-  assert_eq!(norm, 5.0);
-
-  let cosine = as_f64(eval(
-    &registry,
-    "cosine_distance",
-    &[vec(&[1.0, 0.0]), vec(&[1.0, 0.0])],
-  ));
-  assert_eq!(cosine, 0.0);
-
-  let negative = as_f64(eval(
-    &registry,
-    "vector_negative_inner_product",
-    &[vec(&[1.0, 2.0]), vec(&[3.0, 4.0])],
-  ));
-  assert_eq!(negative, -11.0);
-
-  let l1 = as_f64(eval(
-    &registry,
-    "l1_distance",
-    &[vec(&[1.0, 2.0]), vec(&[4.0, 6.0])],
-  ));
-  assert_eq!(l1, 7.0);
-
-  let spherical = as_f64(eval(
+  assert_eq!(eval_f64_1(&registry, "vector_norm", &[3.0, 4.0]), 5.0);
+  assert_eq!(
+    eval_f64(&registry, "cosine_distance", &[1.0, 0.0], &[1.0, 0.0]),
+    0.0
+  );
+  assert_eq!(
+    eval_f64(
+      &registry,
+      "vector_negative_inner_product",
+      &[1.0, 2.0],
+      &[3.0, 4.0]
+    ),
+    -11.0
+  );
+  assert_eq!(
+    eval_f64(&registry, "l1_distance", &[1.0, 2.0], &[4.0, 6.0]),
+    7.0
+  );
+  let spherical = eval_f64(
     &registry,
     "vector_spherical_distance",
-    &[vec(&[1.0, 0.0]), vec(&[0.0, 1.0])],
-  ));
+    &[1.0, 0.0],
+    &[0.0, 1.0],
+  );
   assert!((spherical - 0.5).abs() < 1e-12);
 }
 
@@ -118,21 +119,22 @@ fn distance_match_vector_float32_ref() {
   let left_ref = VectorFloat32Ref::from_f32(&left).expect("valid vector");
   let right_ref = VectorFloat32Ref::from_f32(&right).expect("valid vector");
 
-  let l2 = as_f64(eval(&registry, "l2_distance", &[vec(&left), vec(&right)]));
-  assert_eq!(l2, left_ref.l2_distance(right_ref).expect("kernel"));
-
-  let ip = as_f64(eval(&registry, "inner_product", &[vec(&left), vec(&right)]));
-  assert_eq!(ip, left_ref.inner_product(right_ref).expect("kernel"));
-
-  let l1 = as_f64(eval(&registry, "l1_distance", &[vec(&left), vec(&right)]));
-  assert_eq!(l1, left_ref.l1_distance(right_ref).expect("kernel"));
-
-  let cosine = as_f64(eval(
-    &registry,
-    "cosine_distance",
-    &[vec(&left), vec(&right)],
-  ));
-  assert_eq!(cosine, left_ref.cosine_distance(right_ref).expect("kernel"));
+  assert_eq!(
+    eval_f64(&registry, "l2_distance", &left, &right),
+    left_ref.l2_distance(right_ref).expect("kernel")
+  );
+  assert_eq!(
+    eval_f64(&registry, "inner_product", &left, &right),
+    left_ref.inner_product(right_ref).expect("kernel")
+  );
+  assert_eq!(
+    eval_f64(&registry, "l1_distance", &left, &right),
+    left_ref.l1_distance(right_ref).expect("kernel")
+  );
+  assert_eq!(
+    eval_f64(&registry, "cosine_distance", &left, &right),
+    left_ref.cosine_distance(right_ref).expect("kernel")
+  );
 }
 
 #[test]
@@ -152,38 +154,21 @@ fn vector_in_follows_pgvector_rules() {
     vec![0.5, 1.0, 2.0]
   );
   // ASCII whitespace only: a non-breaking space is not a separator.
-  assert_eq!(
-    sqlstate(eval(&registry, "vector_in", &[text("[1\u{a0},2]")])),
-    "22P02"
-  );
-  assert_eq!(
-    sqlstate(eval(&registry, "vector_in", &[text("1,2")])),
-    "22P02"
-  );
-  assert_eq!(
-    sqlstate(eval(&registry, "vector_in", &[text("[1,]")])),
-    "22P02"
-  );
-  assert_eq!(
-    sqlstate(eval(&registry, "vector_in", &[text("[1,,2]")])),
-    "22P02"
-  );
-  assert_eq!(
-    sqlstate(eval(&registry, "vector_in", &[text("[1,2")])),
-    "22P02"
-  );
-  assert_eq!(
-    sqlstate(eval(&registry, "vector_in", &[text("[1,2] junk")])),
-    "22P02"
-  );
-  assert_eq!(
-    sqlstate(eval(&registry, "vector_in", &[text("[abc]")])),
-    "22P02"
-  );
-  assert_eq!(
-    sqlstate(eval(&registry, "vector_in", &[text("[1 2]")])),
-    "22P02"
-  );
+  for bad in [
+    "[1\u{a0},2]",
+    "1,2",
+    "[1,]",
+    "[1,,2]",
+    "[1,2",
+    "[1,2] junk",
+    "[abc]",
+    "[1 2]",
+  ] {
+    assert_eq!(
+      sqlstate(eval(&registry, "vector_in", &[text(bad)])),
+      "22P02"
+    );
+  }
 
   assert_eq!(
     diag_msg(eval(&registry, "vector_in", &[text("[1,2] junk")])),

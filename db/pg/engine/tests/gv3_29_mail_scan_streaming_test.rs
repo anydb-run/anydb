@@ -10,12 +10,11 @@ use std::{
 };
 
 use anydb_base::TimeoutCeiling;
-use anydb_catalog::table_id_of;
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, EngineCtx, PgModule, QueryOutcome, auth::try_auth_lookup,
 };
-use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
+use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn, decode_kv_key};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, SchemaId, TenantId};
 use hio::MockRuntime;
@@ -71,7 +70,12 @@ fn table_scan_budget(metric: &ProbeMetric, table_id: i64) -> u64 {
   limits
     .iter()
     .zip(starts.iter())
-    .filter(|(_, start)| table_id_of(start) == Some(table_id))
+    .filter(|(_, start)| {
+      matches!(
+        decode_kv_key(start),
+        Ok(Some(d)) if d.table().get() as i64 == table_id
+      )
+    })
     .map(|(&limit, _)| u64::from(limit))
     .sum()
 }

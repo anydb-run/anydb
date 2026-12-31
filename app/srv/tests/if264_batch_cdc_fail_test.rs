@@ -11,6 +11,7 @@ use anydb_spi_kv::{
 };
 use anydb_spi_type::ShardId;
 use anydb_srv::server::kv_adapter::NodeKvBackend;
+use hlc_clock::HlcTs;
 use support::{
   FaultKind, MockLocalStore, SHARD_CNT, seed_local_cdc, setup_backend, setup_local_cdc,
   stagger_per_shard_delay,
@@ -107,42 +108,78 @@ async fn probe_shard_keys(backend: &NodeKvBackend, shard_cnt: u32) -> Vec<Vec<u8
     .collect()
 }
 
+#[derive(Clone, Copy, Debug)]
+enum BatchGetMode {
+  SingleLatest,
+  UnpinnedMulti,
+  Leased(HlcTs),
+  Txn,
+}
+
 async fn assert_batch_get_fault(
   backend: &NodeKvBackend,
   local: &MockLocalStore,
   refs: &[&[u8]],
   bad_shard: ShardId,
   kind: FaultKind,
-  use_txn: bool,
+  mode: BatchGetMode,
 ) {
-  local.state.borrow_mut().txn_get_fault = Some((bad_shard, kind));
-  let err = if use_txn {
-    let tx = backend.begin(None).await.expect("begin fault txn");
-    let err = tx
-      .batch_get(refs, None)
-      .await
-      .expect_err("faulted txn batch_get must fail");
-    local.state.borrow_mut().txn_get_fault = None;
-    tx.rollback().await.expect("rollback fault txn");
-    err
-  } else {
-    let err = backend
-      .batch_get(refs, None, None)
-      .await
-      .expect_err("faulted backend batch_get must fail");
-    local.state.borrow_mut().txn_get_fault = None;
-    err
+  {
+    let mut st = local.state.borrow_mut();
+    st.reset_batch_counts();
+    st.txn_get_fault = Some((bad_shard, kind));
+  }
+  let err = match mode {
+    BatchGetMode::Txn => {
+      let tx = backend.begin(None).await.expect("begin fault txn");
+      let err = tx
+        .batch_get(refs, None)
+        .await
+        .expect_err("faulted txn batch_get must fail");
+      local.state.borrow_mut().txn_get_fault = None;
+      tx.rollback().await.expect("rollback fault txn");
+      err
+    }
+    BatchGetMode::SingleLatest | BatchGetMode::UnpinnedMulti => {
+      let err = backend
+        .batch_get(refs, None, None)
+        .await
+        .expect_err("faulted unpinned backend batch_get must fail");
+      local.state.borrow_mut().txn_get_fault = None;
+      err
+    }
+    BatchGetMode::Leased(read_ts) => {
+      let err = backend
+        .batch_get(refs, Some(read_ts), None)
+        .await
+        .expect_err("faulted leased backend batch_get must fail");
+      local.state.borrow_mut().txn_get_fault = None;
+      err
+    }
   };
+  let st = local.state.borrow();
+  assert_eq!(st.txn_get_calls, 0);
+  match mode {
+    BatchGetMode::SingleLatest => assert_eq!(st.txn_batch_get_leased_calls, 0),
+    BatchGetMode::UnpinnedMulti | BatchGetMode::Leased(_) | BatchGetMode::Txn => {
+      assert_eq!(st.txn_batch_get_calls, 0);
+    }
+  }
   assert!(
     kind.matches(&err),
-    "unexpected batch_get error for {kind:?} (use_txn={use_txn}): {err}"
+    "unexpected batch_get error for {kind:?} ({mode:?}): {err}"
   );
 }
 
-fn assert_batch_counts(local: &MockLocalStore, leased_calls: usize, key_cnt: usize) {
+fn assert_batch_counts(
+  local: &MockLocalStore,
+  batch_calls: usize,
+  leased_calls: usize,
+  key_cnt: usize,
+) {
   let st = local.state.borrow();
   assert_eq!(st.txn_get_calls, 0);
-  assert_eq!(st.txn_batch_get_calls, 0);
+  assert_eq!(st.txn_batch_get_calls, batch_calls);
   assert_eq!(st.txn_batch_get_leased_calls, leased_calls);
   assert_eq!(st.txn_batch_get_keys, key_cnt);
 }
@@ -183,13 +220,33 @@ async fn if264_remote_multi_shard_faults_never_mask_missing_or_advance_cursor() 
   assert_eq!(expected.iter().filter(|val| val.is_none()).count(), 1);
 
   stagger_per_shard_delay(&local, SHARD_CNT);
+  // Single-shard unpinned reads (`read_ts = None`) stay on the unleased `LATEST` fast path.
+  let single_refs = [shard_keys[0].as_slice(), shard_keys[0].as_slice()];
+  local.state.borrow_mut().reset_batch_counts();
+  let got_single = backend
+    .batch_get(&single_refs, None, None)
+    .await
+    .expect("healthy single-shard latest backend batch_get");
+  assert_eq!(got_single, vec![val_map.get(&shard_keys[0]).cloned(); 2]);
+  assert_batch_counts(&local, 1, 0, 1);
+
+  // Multi-shard unpinned reads (`read_ts = None`) pin a fresh HLC snapshot on the leased path.
   local.state.borrow_mut().reset_batch_counts();
   let got = backend
     .batch_get(&refs, None, None)
     .await
-    .expect("healthy backend batch_get");
+    .expect("healthy multi-shard unpinned backend batch_get");
   assert_eq!(got, expected);
-  assert_batch_counts(&local, SHARD_CNT as usize, 21);
+  assert_batch_counts(&local, 0, SHARD_CNT as usize, 21);
+
+  // Pinned reads (`read_ts = Some(seed_ts)`) take the leased snapshot path.
+  local.state.borrow_mut().reset_batch_counts();
+  let got_leased = backend
+    .batch_get(&refs, Some(seed_ts), None)
+    .await
+    .expect("healthy leased backend batch_get");
+  assert_eq!(got_leased, expected);
+  assert_batch_counts(&local, 0, SHARD_CNT as usize, 21);
 
   let mut tx = backend.begin(None).await.expect("begin healthy txn");
   tx.put(shard_keys[1].clone(), b"txn-put".to_vec())
@@ -215,7 +272,7 @@ async fn if264_remote_multi_shard_faults_never_mask_missing_or_advance_cursor() 
     .filter(|k| *k != &shard_keys[1] && *k != &shard_keys[2])
     .filter_map(|k| backend.shard_fence(k).ok().map(|f| f.shard))
     .collect();
-  assert_batch_counts(&local, expected_tx_shards.len(), 19);
+  assert_batch_counts(&local, 0, expected_tx_shards.len(), 19);
   tx.rollback().await.expect("rollback healthy txn");
 
   let mut sorted_keys = shard_keys.clone();
@@ -261,8 +318,35 @@ async fn if264_remote_multi_shard_faults_never_mask_missing_or_advance_cursor() 
   let bad_shards = [ShardId(0), ShardId(10), ShardId(19)];
   for kind in [FaultKind::Unavailable, FaultKind::Internal] {
     for bad_shard in bad_shards {
-      assert_batch_get_fault(&backend, &local, &refs, bad_shard, kind, false).await;
-      assert_batch_get_fault(&backend, &local, &refs, bad_shard, kind, true).await;
+      let single_ref = [shard_keys[usize::try_from(bad_shard.0).expect("shard idx")].as_slice()];
+      assert_batch_get_fault(
+        &backend,
+        &local,
+        &single_ref,
+        bad_shard,
+        kind,
+        BatchGetMode::SingleLatest,
+      )
+      .await;
+      assert_batch_get_fault(
+        &backend,
+        &local,
+        &refs,
+        bad_shard,
+        kind,
+        BatchGetMode::UnpinnedMulti,
+      )
+      .await;
+      assert_batch_get_fault(
+        &backend,
+        &local,
+        &refs,
+        bad_shard,
+        kind,
+        BatchGetMode::Leased(seed_ts),
+      )
+      .await;
+      assert_batch_get_fault(&backend, &local, &refs, bad_shard, kind, BatchGetMode::Txn).await;
     }
   }
 

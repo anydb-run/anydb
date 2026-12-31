@@ -47,7 +47,7 @@ pub use spi_rel::{
 };
 pub use store::TableStore;
 pub use txn::{
-  SqlTxn, SqlTxnHandle, SqlTxnLease, SqlTxnOwner,
+  SqlTxn, SqlTxnHandle, SqlTxnLease, SqlTxnOwner, SsiRelScanReq,
   types::{
     DEFAULT_TXN_TIMEOUT, IsolationLevel, LocalKeyState, MutationOverlay, Notice, OverlayEntry,
     ReadShape, RollbackReport, Savepoint, ScanScope, SqlTxnCfg, TxnDdlPolicy, TxnMode, TxnOutcome,

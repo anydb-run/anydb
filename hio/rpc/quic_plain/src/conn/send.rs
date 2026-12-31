@@ -224,7 +224,7 @@ impl ConnState {
   ) {
     let pn = self.next_pn[SPACE_INITIAL];
     let width = pn_len(pn, None);
-    let payload = encode_hello(&self.cfg);
+    let payload = encode_hello(&self.cfg, self.is_server);
     let mut cfg = EncodeCfg {
       kind: PacketKind::Initial,
       dcid: &self.peer_dcid,

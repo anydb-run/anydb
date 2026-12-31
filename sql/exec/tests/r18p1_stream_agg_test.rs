@@ -354,121 +354,17 @@ fn lineitem_meta() -> TableMeta {
   }
 }
 
-struct TableScanLeaf {
-  scan_id: PlanId,
-  meta: TableMeta,
-  txn: SqlTxnHandle<ScopedMemKvStore>,
-  proj: Vec<ColId>,
-  out_ty: Vec<SqlType>,
-}
-
-impl LeafBuilder<ScopedMemKvStore> for TableScanLeaf {
-  fn build_leaf(
-    &mut self,
-    _plan: &PlanRef<'_>,
-    id: PlanId,
-  ) -> anydb_exec::Result<Option<Box<PhysExec<ScopedMemKvStore>>>> {
-    if id != self.scan_id {
-      return Ok(None);
-    }
-    let store =
-      TableStore::new(self.meta.clone(), ColId::new(1)).map_err(anydb_exec::Error::from)?;
-    Ok(Some(Box::new(PhysExec::Scan(Box::new(ScanExec::Table(
-      TableScanExec::new(
-        store,
-        self.txn.clone(),
-        self.proj.clone(),
-        self.out_ty.clone(),
-      ),
-    ))))))
-  }
-}
-
 #[test]
 fn compiler_selects_stream_agg_only_for_pk_prefix() -> TestResult {
   let cluster = MockKvCluster::new();
   let meta = lineitem_meta();
-  let store = TableStore::new(meta.clone(), ColId::new(1))?;
   let rt = MockRuntime::new()?;
-  let txn = rt.block_on(Box::pin(async {
-    let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
-    txn.set_write_xid(FIRST_NORMAL_TXID)?;
-    for (orderkey, linenum, suppkey) in [(1_i64, 1_i32, 10_i32), (1, 2, 20), (2, 1, 10)] {
-      let ok = OwnedDatum::Int8(orderkey);
-      let ln = OwnedDatum::Int4(linenum);
-      let handle =
-        encode_pk_handle_ordered(store.meta(), &[&ok, &ln])?.ok_or("invalid lineitem key")?;
-      store.insert(
-        &mut txn,
-        &handle,
-        &[
-          (ColId::new(1), ok),
-          (ColId::new(2), ln),
-          (ColId::new(3), OwnedDatum::Int4(suppkey)),
-        ],
-      )?;
-    }
-    txn.commit().await?;
-    let read_txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
-    Ok::<_, Box<dyn error::Error>>(read_txn)
-  }))?;
-  let txn = SqlTxnOwner::new(txn);
+  let txn = rt.block_on(Box::pin(seed_lineitem(&cluster, &meta)))?;
   let order = pk_scan_order(&meta, false).ok_or("expected pk order")?;
 
-  let compile_group = |group_slot: u32,
-                       group_ty: SqlType|
-   -> Result<PhysExec<ScopedMemKvStore>, Box<dyn error::Error>> {
-    let mut plan = PlanIr::new();
-    let start = u32::try_from(plan.col_ref_li.len())?;
-    plan
-      .col_ref_li
-      .extend([ColId::new(1), ColId::new(2), ColId::new(3)]);
-    let end = u32::try_from(plan.col_ref_li.len())?;
-    let scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
-      table_id: meta.table_id,
-      schema_sig: 0,
-      col_li: start..end,
-      key_slot: Some(0),
-      sys_col_li: Vec::new(),
-      filter: None,
-      tier_policy: TierPolicy::HOT_ONLY,
-      order_li: vec![order.clone()],
-    })))?;
-    let g_expr = plan.push_expr(ExprNode::Column(group_slot), ty(group_ty))?;
-    let g0 = plan.push_expr_ref(g_expr)?;
-    let item = plan.push_agg_item(AggItem {
-      func: AggFunc::Count,
-      arg: None,
-      delim: None,
-      distinct: false,
-      filter: None,
-      order_li: 0..0,
-      within_group_dir: None,
-    })?;
-    let a0 = plan.push_agg_ref(item)?;
-    let agg = plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
-      input: scan,
-      group_li: g0..g0 + 1,
-      agg_li: a0..a0 + 1,
-      having: None,
-      grouping_set_li: Vec::new(),
-    })))?;
-    let plan = plan.with_root(agg);
-    let leaf = Rc::new(RefCell::new(TableScanLeaf {
-      scan_id: scan,
-      meta: meta.clone(),
-      txn: txn.handle(),
-      proj: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
-      out_ty: vec![SqlType::Int8, SqlType::Int4, SqlType::Int4],
-    }));
-    Ok(compile_rc_as::<PgDialect, NoSysView, ScopedMemKvStore, _>(
-      Rc::new(plan),
-      leaf,
-    )?)
-  };
-
   // Grouping by l_orderkey (PK prefix) chooses StreamAgg.
-  let stream_exec = compile_group(0, SqlType::Int8)?;
+  let (plan, scan) = lineitem_plan(&meta, vec![order.clone()], (0, SqlType::Int8), None)?;
+  let (stream_exec, _) = compile_lineitem_leaf(plan, scan, &meta, txn.handle(), LeafKind::Table)?;
   assert_eq!(stream_exec.name(), "StreamAgg");
   let out = run_phys(stream_exec, 64)?;
   assert_eq!(
@@ -480,7 +376,8 @@ fn compiler_selects_stream_agg_only_for_pk_prefix() -> TestResult {
   );
 
   // Grouping by l_suppkey (not a PK prefix) stays on HashAgg ("Aggregate").
-  let hash_exec = compile_group(2, SqlType::Int4)?;
+  let (plan, scan) = lineitem_plan(&meta, vec![order], (2, SqlType::Int4), None)?;
+  let (hash_exec, _) = compile_lineitem_leaf(plan, scan, &meta, txn.handle(), LeafKind::Table)?;
   assert_eq!(hash_exec.name(), "Aggregate");
   let mut out = run_phys(hash_exec, 1024 * 1024)?;
   out.sort_by_key(|row| match row[0] {

@@ -28,6 +28,16 @@ mod uds_io;
 ))]
 pub(super) mod witness;
 pub use anydb_admin_proto::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse};
+#[cfg(any(
+  feature = "role-consensus",
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-worker",
+  feature = "role-cron",
+  feature = "dns",
+  feature = "mail_send"
+))]
 use anydb_net::Shutdown;
 #[cfg(feature = "mail_send")]
 pub use bootstrap::AdminMailInitCfg;
@@ -60,14 +70,38 @@ pub use bootstrap::{BootGate, verify_recover_signature};
 pub use self::uds_io::accept_uds_step;
 #[cfg(feature = "role-kv")]
 use crate::server::node_kv::NodeCacheCtrl;
+#[cfg(any(
+  feature = "role-consensus",
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-worker",
+  feature = "role-cron",
+  feature = "dns",
+  feature = "mail_send"
+))]
 use crate::server::node_witness::WitnessCtrlTx;
+#[cfg(feature = "role-sql")]
+use crate::server::pg::PgAuthInvalCtrl;
 
 /// Shared control handles and stop signal forwarded into admin UDS listeners.
+#[cfg(any(
+  feature = "role-consensus",
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-worker",
+  feature = "role-cron",
+  feature = "dns",
+  feature = "mail_send"
+))]
 pub(in crate::server) struct AdminUdsCtrl<'a> {
   pub stop: &'a Shutdown,
   pub witness_tx: Option<WitnessCtrlTx>,
   #[cfg(feature = "role-kv")]
   pub cache_ctrl: Option<NodeCacheCtrl>,
+  #[cfg(feature = "role-sql")]
+  pub pg_auth_inval: Option<PgAuthInvalCtrl>,
 }
 
 #[cfg(any(
@@ -90,6 +124,8 @@ mod tenant_uds {
     ADMIN_CHALLENGE_NONCE_LEN, current_epoch_ms, decode_uds_payload, encode_uds_frame,
     random_challenge_nonce,
   };
+  #[cfg(feature = "role-sql")]
+  use anydb_base::OrgId;
   use anydb_net::Shutdown;
   use anydb_spi_kv::KvStore;
   #[cfg(feature = "mail_send")]
@@ -104,6 +140,8 @@ mod tenant_uds {
 
   #[cfg(feature = "role-kv")]
   use super::super::node_kv::NodeCacheCtrl;
+  #[cfg(feature = "role-sql")]
+  use super::PgAuthInvalCtrl;
   #[cfg(feature = "role-sql")]
   use super::bootstrap::tenant_boot::encode_pg_verifier;
   #[cfg(feature = "mail_send")]
@@ -161,7 +199,7 @@ mod tenant_uds {
     Ok(())
   }
 
-  struct AdminChallengeCtx<'a, B: KvStore, P> {
+  struct AdminClientCtx<'a, B: KvStore, P> {
     plane: &'a TenantPlane<B>,
     node_key_path: Option<&'a Path>,
     gate: &'a BootGate,
@@ -169,24 +207,37 @@ mod tenant_uds {
     witness_tx: Option<&'a WitnessCtrlTx>,
     #[cfg(feature = "role-kv")]
     cache_ctrl: Option<&'a NodeCacheCtrl>,
-    expected_nonce: [u8; ADMIN_CHALLENGE_NONCE_LEN],
-    expected_ts_ms: u64,
+    #[cfg(feature = "role-sql")]
+    pg_auth_inval: Option<&'a PgAuthInvalCtrl>,
+  }
+
+  fn fail_resp(message: impl Into<String>) -> (AdminUdsResponse, bool) {
+    (
+      AdminUdsResponse {
+        ok: false,
+        message: message.into(),
+        api_token: None,
+      },
+      false,
+    )
   }
 
   async fn process_admin_request<B: KvStore + Clone, P: PostInitHook>(
-    ctx: AdminChallengeCtx<'_, B, P>,
+    ctx: AdminClientCtx<'_, B, P>,
+    expected_nonce: [u8; ADMIN_CHALLENGE_NONCE_LEN],
+    expected_ts_ms: u64,
     req: AdminUdsRequest,
-  ) -> AdminUdsResponse {
-    let AdminChallengeCtx {
+  ) -> (AdminUdsResponse, bool) {
+    let AdminClientCtx {
       plane,
       node_key_path,
-      gate,
+      gate: _,
       post_init,
       witness_tx,
       #[cfg(feature = "role-kv")]
       cache_ctrl,
-      expected_nonce,
-      expected_ts_ms,
+      #[cfg(feature = "role-sql")]
+      pg_auth_inval,
     } = ctx;
     match req {
       AdminUdsRequest::Init {
@@ -195,18 +246,10 @@ mod tenant_uds {
         engine_mask,
       } => {
         if admin_user.is_empty() || password.is_empty() {
-          return AdminUdsResponse {
-            ok: false,
-            message: String::from("admin_user and password must be non-empty"),
-            api_token: None,
-          };
+          return fail_resp("admin_user and password must be non-empty");
         }
         if let Err(err) = post_init.validate() {
-          return AdminUdsResponse {
-            ok: false,
-            message: err.to_string(),
-            api_token: None,
-          };
+          return fail_resp(err.to_string());
         }
         match init_cluster_bounded(
           plane,
@@ -220,14 +263,16 @@ mod tenant_uds {
           InitOutcome::Initialized(message) => {
             let now_ms = match current_epoch_ms() {
               Ok(ms) => ms,
-              Err(_) => expected_ts_ms,
+              Err(err) => {
+                return fail_resp(format!(
+                  "cluster initialized but system clock unavailable: {err}"
+                ));
+              }
             };
             if let Err(err) = post_init.run(now_ms).await {
-              return AdminUdsResponse {
-                ok: false,
-                message: format!("cluster initialized but root mail base init failed: {err}"),
-                api_token: None,
-              };
+              return fail_resp(format!(
+                "cluster initialized but root mail base init failed: {err}"
+              ));
             }
             let api_token = match issue_root_api_token_bounded(
               plane,
@@ -239,56 +284,52 @@ mod tenant_uds {
             {
               Ok(token) => token,
               Err(err) => {
-                return AdminUdsResponse {
-                  ok: false,
-                  message: format!(
-                    "cluster initialized but root api token issuance failed: {err}; run `anydb recover-root` to issue a new root api token"
-                  ),
-                  api_token: None,
-                };
+                return fail_resp(format!(
+                  "cluster initialized but root api token issuance failed: {err}; run `anydb recover-root` to issue a new root api token"
+                ));
               }
             };
-            gate.mark_ready();
-            AdminUdsResponse {
-              ok: true,
-              message,
-              api_token: Some(api_token),
-            }
+            (
+              AdminUdsResponse {
+                ok: true,
+                message,
+                api_token: Some(api_token),
+              },
+              true,
+            )
           }
           InitOutcome::AlreadyInitialized => {
             let now_ms = match current_epoch_ms() {
               Ok(ms) => ms,
-              Err(_) => expected_ts_ms,
+              Err(err) => {
+                return fail_resp(format!(
+                  "cluster initialized but system clock unavailable: {err}"
+                ));
+              }
             };
             match post_init.run(now_ms).await {
-              Err(err) => AdminUdsResponse {
-                ok: false,
-                message: format!("cluster initialized but root mail base init failed: {err}"),
-                api_token: None,
-              },
-              Ok(true) => {
-                gate.mark_ready();
+              Err(err) => fail_resp(format!(
+                "cluster initialized but root mail base init failed: {err}"
+              )),
+              Ok(true) => (
                 AdminUdsResponse {
                   ok: true,
                   message: String::from("completed pending root mail base initialization"),
                   api_token: None,
-                }
-              }
-              Ok(false) => {
-                gate.mark_ready();
+                },
+                true,
+              ),
+              Ok(false) => (
                 AdminUdsResponse {
                   ok: false,
                   message: String::from("cluster already initialized (bootstrap_completed)"),
                   api_token: None,
-                }
-              }
+                },
+                true,
+              ),
             }
           }
-          InitOutcome::Failed(message) => AdminUdsResponse {
-            ok: false,
-            message,
-            api_token: None,
-          },
+          InitOutcome::Failed(message) => fail_resp(message),
         }
       }
       AdminUdsRequest::RecoverRoot {
@@ -300,11 +341,7 @@ mod tenant_uds {
       } => {
         if admin_user.is_empty() || new_password.is_empty() {
           log::warn!("anydbd audit: recover-root rejected empty principal or password");
-          return AdminUdsResponse {
-            ok: false,
-            message: String::from("admin_user and new_password must be non-empty"),
-            api_token: None,
-          };
+          return fail_resp("admin_user and new_password must be non-empty");
         }
         match plane.is_bootstrap_completed().await {
           Ok(true) => {}
@@ -312,40 +349,24 @@ mod tenant_uds {
             log::warn!(
               "anydbd audit: recover-root rejected for `{admin_user}` before cluster initialization"
             );
-            return AdminUdsResponse {
-              ok: false,
-              message: String::from("cluster is not initialized yet"),
-              api_token: None,
-            };
+            return fail_resp("cluster is not initialized yet");
           }
           Err(err) => {
             log::warn!(
               "anydbd audit: recover-root bootstrap check failed for `{admin_user}`: {err}"
             );
-            return AdminUdsResponse {
-              ok: false,
-              message: format!("bootstrap status check failed: {err}"),
-              api_token: None,
-            };
+            return fail_resp(format!("bootstrap status check failed: {err}"));
           }
         }
         let Some(key_path) = node_key_path else {
           log::warn!("anydbd audit: recover-root rejected without configured node private key");
-          return AdminUdsResponse {
-            ok: false,
-            message: String::from("node private key path is not configured"),
-            api_token: None,
-          };
+          return fail_resp("node private key path is not configured");
         };
         let node_key = match load_node_private_key(key_path).await {
           Ok(key) => key,
           Err(err) => {
             log::warn!("anydbd audit: recover-root failed reading node key: {err}");
-            return AdminUdsResponse {
-              ok: false,
-              message: err.to_string(),
-              api_token: None,
-            };
+            return fail_resp(err.to_string());
           }
         };
         let valid_nonce = nonce == expected_nonce && ts_ms == expected_ts_ms;
@@ -362,42 +383,26 @@ mod tenant_uds {
             log::warn!(
               "anydbd audit: recover-root signature verification error for `{admin_user}`: {err}"
             );
-            return AdminUdsResponse {
-              ok: false,
-              message: format!("signature verification error: {err}"),
-              api_token: None,
-            };
+            return fail_resp(format!("signature verification error: {err}"));
           }
         };
         if !valid_nonce || !valid_sig {
           log::warn!(
             "anydbd audit: recover-root rejected invalid node-key signature for `{admin_user}`"
           );
-          return AdminUdsResponse {
-            ok: false,
-            message: String::from("invalid node private key signature"),
-            api_token: None,
-          };
+          return fail_resp("invalid node private key signature");
         }
         match plane.get_principal(TenantId::ROOT, 1).await {
           Ok(Some(root)) if root.name == admin_user => {}
           Ok(Some(_)) | Ok(None) => {
             log::warn!("anydbd audit: recover-root rejected unknown root principal `{admin_user}`");
-            return AdminUdsResponse {
-              ok: false,
-              message: format!("unknown root admin principal `{admin_user}`"),
-              api_token: None,
-            };
+            return fail_resp(format!("unknown root admin principal `{admin_user}`"));
           }
           Err(err) => {
             log::warn!(
               "anydbd audit: recover-root principal check failed for `{admin_user}`: {err}"
             );
-            return AdminUdsResponse {
-              ok: false,
-              message: format!("failed to verify root principal: {err}"),
-              api_token: None,
-            };
+            return fail_resp(format!("failed to verify root principal: {err}"));
           }
         }
         #[cfg(feature = "role-sql")]
@@ -407,11 +412,7 @@ mod tenant_uds {
             log::warn!(
               "anydbd audit: recover-root credential encode failed for `{admin_user}`: {message}"
             );
-            return AdminUdsResponse {
-              ok: false,
-              message,
-              api_token: None,
-            };
+            return fail_resp(message);
           }
         };
         #[cfg(not(feature = "role-sql"))]
@@ -423,11 +424,9 @@ mod tenant_uds {
               "anydbd audit: recover-root rotated root credential for `{admin_user}` at ts_ms={ts_ms}"
             );
             if let Err(err) = revoke_root_api_tokens(plane).await {
-              return AdminUdsResponse {
-                ok: false,
-                message: format!("root credential rotated but api token revocation failed: {err}"),
-                api_token: None,
-              };
+              return fail_resp(format!(
+                "root credential rotated but api token revocation failed: {err}"
+              ));
             }
             let api_token = match issue_root_api_token_bounded(
               plane,
@@ -439,67 +438,64 @@ mod tenant_uds {
             {
               Ok(token) => token,
               Err(err) => {
-                return AdminUdsResponse {
-                  ok: false,
-                  message: format!("root credential rotated but api token issuance failed: {err}"),
-                  api_token: None,
-                };
+                return fail_resp(format!(
+                  "root credential rotated but api token issuance failed: {err}"
+                ));
               }
             };
-            AdminUdsResponse {
-              ok: true,
-              message: format!("rotated root credential for `{admin_user}`"),
-              api_token: Some(api_token),
+            #[cfg(feature = "role-sql")]
+            if let Some(ctrl) = pg_auth_inval
+              && let Err(err) = ctrl
+                .invalidate_org_auth(OrgId::new(TenantId::ROOT.get()))
+                .await
+            {
+              return fail_resp(format!(
+                "root credential rotated but pg auth cache invalidation failed: {err}"
+              ));
             }
+            (
+              AdminUdsResponse {
+                ok: true,
+                message: format!("rotated root credential for `{admin_user}`"),
+                api_token: Some(api_token),
+              },
+              false,
+            )
           }
           Err(err) => {
             log::warn!(
               "anydbd audit: recover-root storage update failed for `{admin_user}`: {err}"
             );
-            AdminUdsResponse {
-              ok: false,
-              message: format!("recover-root failed: {err}"),
-              api_token: None,
-            }
+            fail_resp(format!("recover-root failed: {err}"))
           }
         }
       }
       AdminUdsRequest::CacheStats => {
         #[cfg(feature = "role-kv")]
-        {
-          handle_cache_stats_req(cache_ctrl).await
-        }
+        let resp = handle_cache_stats_req(cache_ctrl).await;
         #[cfg(not(feature = "role-kv"))]
-        {
-          handle_cache_stats_req().await
-        }
+        let resp = handle_cache_stats_req().await;
+        (resp, false)
       }
       AdminUdsRequest::CacheResize { mem_max_byte } => {
         #[cfg(feature = "role-kv")]
-        {
-          handle_cache_resize_req(cache_ctrl, mem_max_byte).await
-        }
+        let resp = handle_cache_resize_req(cache_ctrl, mem_max_byte).await;
         #[cfg(not(feature = "role-kv"))]
-        {
-          handle_cache_resize_req(mem_max_byte).await
-        }
+        let resp = handle_cache_resize_req(mem_max_byte).await;
+        (resp, false)
       }
       other @ (AdminUdsRequest::WitnessStatus
       | AdminUdsRequest::WitnessAddCandidate { .. }
-      | AdminUdsRequest::WitnessBeginReconfig { .. }) => {
-        super::witness::handle_witness_request(witness_tx, other).await
-      }
+      | AdminUdsRequest::WitnessBeginReconfig { .. }) => (
+        super::witness::handle_witness_request(witness_tx, other).await,
+        false,
+      ),
     }
   }
 
   async fn handle_uds_client<B: KvStore + Clone, P: PostInitHook>(
     mut stream: UnixStream,
-    plane: &TenantPlane<B>,
-    node_key_path: Option<&Path>,
-    gate: &BootGate,
-    post_init: &P,
-    witness_tx: Option<&WitnessCtrlTx>,
-    #[cfg(feature = "role-kv")] cache_ctrl: Option<&NodeCacheCtrl>,
+    ctx: AdminClientCtx<'_, B, P>,
   ) -> Result<()> {
     let nonce = random_challenge_nonce().map_err(|err| Error::Server(err.to_string()))?;
     let ts_ms = current_epoch_ms().map_err(|err| Error::Server(err.to_string()))?;
@@ -509,33 +505,35 @@ mod tenant_uds {
     write_all_uds(&mut stream, ch_frame).await?;
 
     let req_buf = read_uds_frame(&mut stream).await?;
-    let resp = match decode_uds_payload::<AdminUdsRequest>(&req_buf) {
-      Ok(req) => {
-        process_admin_request(
-          AdminChallengeCtx {
-            plane,
-            node_key_path,
-            gate,
-            post_init,
-            witness_tx,
-            #[cfg(feature = "role-kv")]
-            cache_ctrl,
-            expected_nonce: nonce,
-            expected_ts_ms: ts_ms,
+    let gate = ctx.gate.clone();
+    let (init_guard, resp, should_mark_ready) =
+      match decode_uds_payload::<AdminUdsRequest>(&req_buf) {
+        Ok(req) => {
+          let init_guard =
+            matches!(&req, AdminUdsRequest::Init { .. }).then(|| gate.begin_local_init());
+          let (resp, should_mark_ready) = process_admin_request(ctx, nonce, ts_ms, req).await;
+          (init_guard, resp, should_mark_ready)
+        }
+        Err(err) => (
+          None,
+          AdminUdsResponse {
+            ok: false,
+            message: format!("invalid admin request: {err}"),
+            api_token: None,
           },
-          req,
-        )
-        .await
-      }
-      Err(err) => AdminUdsResponse {
-        ok: false,
-        message: format!("invalid admin request: {err}"),
-        api_token: None,
-      },
-    };
-    write_response_frame(&mut stream, &resp).await?;
-    let _ = stream.shutdown(IoShutdown::Both).await;
+          false,
+        ),
+      };
+    let write_res = write_response_frame(&mut stream, &resp).await;
+    if should_mark_ready {
+      gate.mark_ready();
+    }
+    drop(init_guard);
+    if write_res.is_ok() {
+      let _ = stream.shutdown(IoShutdown::Both).await;
+    }
     let _ = stream.close().await;
+    write_res?;
     Ok(())
   }
 
@@ -557,6 +555,8 @@ mod tenant_uds {
         witness_tx: None,
         #[cfg(feature = "role-kv")]
         cache_ctrl: None,
+        #[cfg(feature = "role-sql")]
+        pg_auth_inval: None,
       },
     )
     .await
@@ -581,6 +581,8 @@ mod tenant_uds {
         witness_tx: ctrl.witness_tx,
         #[cfg(feature = "role-kv")]
         cache_ctrl: ctrl.cache_ctrl,
+        #[cfg(feature = "role-sql")]
+        pg_auth_inval: ctrl.pg_auth_inval,
       },
       ctrl.stop,
     )
@@ -611,6 +613,8 @@ mod tenant_uds {
         witness_tx: None,
         #[cfg(feature = "role-kv")]
         cache_ctrl: None,
+        #[cfg(feature = "role-sql")]
+        pg_auth_inval: None,
       },
     )
     .await
@@ -644,6 +648,8 @@ mod tenant_uds {
         witness_tx: ctrl.witness_tx,
         #[cfg(feature = "role-kv")]
         cache_ctrl: ctrl.cache_ctrl,
+        #[cfg(feature = "role-sql")]
+        pg_auth_inval: ctrl.pg_auth_inval,
       },
       ctrl.stop,
     )
@@ -658,6 +664,8 @@ mod tenant_uds {
     witness_tx: Option<WitnessCtrlTx>,
     #[cfg(feature = "role-kv")]
     cache_ctrl: Option<NodeCacheCtrl>,
+    #[cfg(feature = "role-sql")]
+    pg_auth_inval: Option<PgAuthInvalCtrl>,
   }
 
   async fn spawn_admin_uds_inner<
@@ -676,6 +684,8 @@ mod tenant_uds {
       witness_tx,
       #[cfg(feature = "role-kv")]
       cache_ctrl,
+      #[cfg(feature = "role-sql")]
+      pg_auth_inval,
     } = opts;
     let listener = bind_0600_admin_uds(&socket_path).await?;
     let cleanup_path = socket_path.clone();
@@ -688,16 +698,22 @@ mod tenant_uds {
       let client_witness_tx = witness_tx.clone();
       #[cfg(feature = "role-kv")]
       let client_cache_ctrl = cache_ctrl.clone();
+      #[cfg(feature = "role-sql")]
+      let client_pg_auth_inval = pg_auth_inval.clone();
       async move {
         handle_uds_client(
           stream,
-          &client_plane,
-          client_key.as_deref(),
-          &client_gate,
-          &client_post_init,
-          client_witness_tx.as_ref(),
-          #[cfg(feature = "role-kv")]
-          client_cache_ctrl.as_ref(),
+          AdminClientCtx {
+            plane: &client_plane,
+            node_key_path: client_key.as_deref(),
+            gate: &client_gate,
+            post_init: &client_post_init,
+            witness_tx: client_witness_tx.as_ref(),
+            #[cfg(feature = "role-kv")]
+            cache_ctrl: client_cache_ctrl.as_ref(),
+            #[cfg(feature = "role-sql")]
+            pg_auth_inval: client_pg_auth_inval.as_ref(),
+          },
         )
         .await
       }

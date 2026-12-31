@@ -255,29 +255,51 @@ fn cr1_05_cron_dispatch_router_pg_triggers_delayed_oneshot_and_outbox() -> TestR
     let delayed_before = exec(&mut sess, "SELECT note FROM delayed_log;").await?;
     assert!(delayed_before.is_empty());
 
-    // Verify trigger-scheduled `worker:///ops/notify` and `delayed_once_pg` exist in `cron.job`.
-    let followup_jobs = exec(
+    // Verify all 5 scheduled jobs (1 initial SQL job, 2 KvCronStore trigger jobs,
+    // and 2 trigger-scheduled follow-up jobs) appear in `cron.job` for superuser `alice`.
+    let cron_jobs = exec(
       &mut sess,
       "SELECT jobid, jobname, schedule, command FROM cron.job ORDER BY jobid;",
     )
     .await?;
-    assert_eq!(followup_jobs.len(), 3);
-    let delayed_row = followup_jobs
-      .iter()
-      .find(|r| r.get(1).and_then(|v| v.as_deref()) == Some(b"delayed_once_pg"))
-      .ok_or("missing trigger-scheduled delayed_once_pg")?;
-    let delayed_job_id: u64 = String::from_utf8_lossy(
-      delayed_row[0].as_deref().ok_or("missing jobid")?,
-    )
-    .parse()?;
-    let worker_row = followup_jobs
-      .iter()
-      .find(|r| r.get(1).and_then(|v| v.as_deref()) == Some(b"worker_followup"))
-      .ok_or("missing trigger-scheduled worker_followup")?;
-    let worker_job_id: u64 = String::from_utf8_lossy(
-      worker_row[0].as_deref().ok_or("missing jobid")?,
-    )
-    .parse()?;
+    assert_eq!(cron_jobs.len(), 5);
+    let find_job = |name: &str| -> Result<(u64, String, String), Box<dyn Error>> {
+      let row = cron_jobs
+        .iter()
+        .find(|r| r.get(1).and_then(|v| v.as_deref()) == Some(name.as_bytes()))
+        .ok_or_else(|| format!("missing cron.job row for {name}"))?;
+      let jobid: u64 =
+        String::from_utf8_lossy(row[0].as_deref().ok_or("missing jobid")?).parse()?;
+      let schedule =
+        String::from_utf8_lossy(row[2].as_deref().ok_or("missing schedule")?).into_owned();
+      let command =
+        String::from_utf8_lossy(row[3].as_deref().ok_or("missing command")?).into_owned();
+      Ok((jobid, schedule, command))
+    };
+
+    let (pg_id, pg_sched, pg_cmd) = find_job("pg_insert_job")?;
+    assert_eq!(pg_id, pg_job_id);
+    assert_eq!(pg_sched, hourly_expr);
+    assert_eq!(pg_cmd, "INSERT INTO events VALUES (1, 'cron')");
+
+    let (rule_id, rule_sched, rule_cmd) = find_job("rule_trigger_job")?;
+    assert_eq!(rule_id, rule_trig_job_id.get());
+    assert_eq!(rule_sched, hourly_expr);
+    assert_eq!(rule_cmd, "cron/orders#tick");
+
+    let (direct_id, direct_sched, direct_cmd) = find_job("direct_trigger_job")?;
+    assert_eq!(direct_id, direct_trig_job_id.get());
+    assert_eq!(direct_sched, hourly_expr);
+    assert_eq!(direct_cmd, "ops/direct");
+
+    let delayed_due_expr = format!("at {delayed_due_sec}");
+    let (delayed_job_id, delayed_sched, delayed_cmd) = find_job("delayed_once_pg")?;
+    assert_eq!(delayed_sched, delayed_due_expr);
+    assert_eq!(delayed_cmd, "INSERT INTO delayed_log VALUES ('fired_at_due')");
+
+    let (worker_job_id, worker_sched, worker_cmd) = find_job("worker_followup")?;
+    assert_eq!(worker_sched, worker_hourly_expr);
+    assert_eq!(worker_cmd, "worker:///ops/notify");
 
     // Verify TriggerEvent jobs wrote both rule-staged (`ops/orders`) and direct (`ops/direct`) outbox items.
     let outbox_items = outbox.poll_ready(u64::MAX, 16).await?;

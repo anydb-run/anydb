@@ -498,6 +498,13 @@ type WalSegItem<'a> = (u64, &'a [WalOp], usize);
 
 type WalBuildOut = (Vec<WalSegment>, Vec<(u64, u64)>);
 
+#[derive(Clone, Copy)]
+pub(crate) struct WalSegLimits {
+  pub(crate) group_max_bytes: usize,
+  pub(crate) obj_max_bytes: usize,
+  pub(crate) split_at: Option<u64>,
+}
+
 /// Builds WAL segments while honoring previously frozen `(first_seq, last_seq)` boundaries
 /// for unconfirmed `pending_wal` records so retries never re-split at a shifted `split_at`.
 ///
@@ -508,10 +515,10 @@ pub(crate) fn build_wal_segments_with_frozen<'a>(
   frozen: &VecDeque<(u64, u64)>,
   base_seq: u64,
   batch: &'a [SyncWaiter],
-  split_at: Option<u64>,
-  max_segment_bytes: usize,
+  limits: WalSegLimits,
 ) -> LsmResult<WalBuildOut> {
-  let cap = max_segment_bytes.max(1);
+  let obj_cap = limits.obj_max_bytes;
+  let chunk_cap = limits.group_max_bytes.min(obj_cap).max(1);
   let mut out = Vec::new();
   let mut pending_iter = pending.iter().peekable();
   let mut seg_items: Vec<(u64, &[WalOp])> = Vec::new();
@@ -529,7 +536,7 @@ pub(crate) fn build_wal_segments_with_frozen<'a>(
       }
     }
     if !seg_items.is_empty() {
-      emit_bounded_segment(&seg_items, &mut out)?;
+      emit_bounded_segment(&seg_items, obj_cap, &mut out)?;
     }
   }
   let frozen_out_len = out.len();
@@ -539,7 +546,7 @@ pub(crate) fn build_wal_segments_with_frozen<'a>(
   let mut after: Vec<WalSegItem<'_>> = Vec::with_capacity(batch.len());
   for (rec, approx_bytes) in pending_iter {
     rem_max_seq = rem_max_seq.max(rec.seq);
-    if let Some(boundary) = split_at
+    if let Some(boundary) = limits.split_at
       && rec.seq <= boundary
     {
       before.push((rec.seq, rec.op_li(), *approx_bytes));
@@ -553,8 +560,8 @@ pub(crate) fn build_wal_segments_with_frozen<'a>(
     let seq = base_seq.saturating_add(i as u64);
     after.push((seq, waiter.op_li.as_slice(), waiter.approx_bytes));
   }
-  push_chunked_segments(&before, cap, &mut out)?;
-  push_chunked_segments(&after, cap, &mut out)?;
+  push_chunked_segments(&before, chunk_cap, obj_cap, &mut out)?;
+  push_chunked_segments(&after, chunk_cap, obj_cap, &mut out)?;
 
   let mut new_frozen = Vec::new();
   if rem_max_seq > 0 {
@@ -570,13 +577,14 @@ pub(crate) fn build_wal_segments_with_frozen<'a>(
 fn push_chunked_segments(
   items: &[WalSegItem<'_>],
   max_segment_bytes: usize,
+  max_obj_bytes: usize,
   out: &mut Vec<WalSegment>,
 ) -> LsmResult<()> {
   let mut chunk: Vec<(u64, &[WalOp])> = Vec::new();
   let mut chunk_bytes = 0_usize;
   for &(seq, op_li, bytes) in items {
     if !chunk.is_empty() && chunk_bytes.saturating_add(bytes) > max_segment_bytes {
-      emit_bounded_segment(&chunk, out)?;
+      emit_bounded_segment(&chunk, max_obj_bytes, out)?;
       chunk.clear();
       chunk_bytes = 0;
     }
@@ -584,28 +592,39 @@ fn push_chunked_segments(
     chunk_bytes = chunk_bytes.saturating_add(bytes);
   }
   if !chunk.is_empty() {
-    emit_bounded_segment(&chunk, out)?;
+    emit_bounded_segment(&chunk, max_obj_bytes, out)?;
   }
   Ok(())
 }
 
-fn emit_bounded_segment(recs: &[(u64, &[WalOp])], out: &mut Vec<WalSegment>) -> LsmResult<()> {
+fn emit_bounded_segment(
+  recs: &[(u64, &[WalOp])],
+  max_obj_bytes: usize,
+  out: &mut Vec<WalSegment>,
+) -> LsmResult<()> {
   let first_seq = recs.first().map_or(0, |&(seq, _)| seq);
   let last_seq = recs.last().map_or(0, |&(seq, _)| seq);
   if recs.len() == 1 {
     let (_, op_li) = recs[0];
-    out.push((first_seq, last_seq, encode_wal_frame_ref(first_seq, op_li)?));
+    let encoded = encode_wal_frame_ref(first_seq, op_li)?;
+    if encoded.len() > max_obj_bytes {
+      return Err(LsmErr::Format(FormatErr::PayloadTooLarge {
+        len: encoded.len(),
+        limit: max_obj_bytes,
+      }));
+    }
+    out.push((first_seq, last_seq, encoded));
     return Ok(());
   }
   match encode_wal_batch_ref(recs, FormatCodecKind::Lz4Fast) {
-    Ok(bytes) => {
+    Ok(bytes) if bytes.len() <= max_obj_bytes => {
       out.push((first_seq, last_seq, bytes));
       Ok(())
     }
-    Err(FormatErr::PayloadTooLarge { .. }) => {
+    Ok(_) | Err(FormatErr::PayloadTooLarge { .. }) => {
       let mid = recs.len() / 2;
-      emit_bounded_segment(&recs[..mid], out)?;
-      emit_bounded_segment(&recs[mid..], out)
+      emit_bounded_segment(&recs[..mid], max_obj_bytes, out)?;
+      emit_bounded_segment(&recs[mid..], max_obj_bytes, out)
     }
     Err(e) => Err(LsmErr::Format(e)),
   }

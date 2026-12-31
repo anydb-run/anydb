@@ -24,7 +24,7 @@ use super::{
   format::serve_init_format,
   state::TopoMutOut,
   wire_net_to_domain,
-  witness::{DropGuard, WireTopoCmd, WitnessTopoHost, propose_topo_cmd},
+  witness::{DropGuard, WireTopoCmd, WitnessTopoHost, propose_topo_cmd_with_cancel},
 };
 use crate::{
   error::Error,
@@ -188,7 +188,17 @@ impl<St: RpcStream + 'static> WitnessStreamExtHandler<St> for WitnessTopoRpcHand
             now_ms: now_ms(),
             grant_li: req.grant_li,
           };
-          let sync = match propose_topo_cmd(&self.host, cmd, &self.stop).await {
+          if ctx.is_canceled() {
+            return Ok(());
+          }
+          let sync = match propose_topo_cmd_with_cancel(
+            &self.host,
+            cmd,
+            &self.stop,
+            ctx.cancelled(),
+          )
+          .await
+          {
             Ok(TopoMutOut::Snap(sc, snap)) => {
               if active {
                 self.host.borrow_mut().record_heartbeat(id, incarnation);
@@ -202,6 +212,7 @@ impl<St: RpcStream + 'static> WitnessStreamExtHandler<St> for WitnessTopoRpcHand
             Ok(_) => Err(Error::Server(String::from(
               "unexpected announce commit out",
             ))),
+            Err(Error::Stopped) if ctx.is_canceled() => return Ok(()),
             Err(e) => Err(e),
           };
           write_topo_frame(
@@ -272,7 +283,17 @@ impl<St: RpcStream + 'static> WitnessStreamExtHandler<St> for WitnessTopoRpcHand
             active: req.active,
             now_ms: req.now_ms.max(1),
           };
-          let resp: WireAllocIncResp = match propose_topo_cmd(&self.host, cmd, &self.stop).await {
+          if ctx.is_canceled() {
+            return Ok(());
+          }
+          let resp: WireAllocIncResp = match propose_topo_cmd_with_cancel(
+            &self.host,
+            cmd,
+            &self.stop,
+            ctx.cancelled(),
+          )
+          .await
+          {
             Ok(TopoMutOut::Inc(inc, ver, sc, snap)) => WireAllocIncResp {
               ok: true,
               incarnation: inc,
@@ -289,6 +310,7 @@ impl<St: RpcStream + 'static> WitnessStreamExtHandler<St> for WitnessTopoRpcHand
               snap: None,
               err: String::from("unexpected alloc_inc commit out"),
             },
+            Err(Error::Stopped) if ctx.is_canceled() => return Ok(()),
             Err(e) => WireAllocIncResp {
               ok: false,
               incarnation: 0,
@@ -328,21 +350,13 @@ impl<St: RpcStream + 'static> WitnessStreamExtHandler<St> for WitnessTopoRpcHand
             expected_ver: req.expected_ver,
             now_ms: req.now_ms.max(1),
           };
-          let sync = match propose_topo_cmd(&self.host, cmd, &self.stop).await {
-            Ok(_) => {
-              let (ver, sc, snap) = self.host.borrow().state.snapshot();
-              Ok(TopoSyncPayload::Snapshot {
-                ver,
-                shard_count: sc,
-                snap,
-              })
-            }
-            Err(e) => Err(e),
-          };
-          write_topo_frame(
-            &mut stream,
+          propose_snapshot_cmd(
+            &self.host,
+            &self.stop,
+            &ctx,
             M_TOPO_UPDATE_ENDPOINTS,
-            encode_msg(&sync_payload_to_wire(sync))?,
+            cmd,
+            &mut stream,
           )
           .await
         }
@@ -428,26 +442,18 @@ impl<St: RpcStream + 'static> WitnessStreamExtHandler<St> for WitnessTopoRpcHand
               }
             }
           };
-          let sync = match propose_topo_cmd(&self.host, cmd, &self.stop).await {
-            Ok(_) => {
-              let (ver, sc, snap) = self.host.borrow().state.snapshot();
-              Ok(TopoSyncPayload::Snapshot {
-                ver,
-                shard_count: sc,
-                snap,
-              })
-            }
-            Err(e) => Err(e),
-          };
-          write_topo_frame(
-            &mut stream,
+          propose_snapshot_cmd(
+            &self.host,
+            &self.stop,
+            &ctx,
             first.method_id,
-            encode_msg(&sync_payload_to_wire(sync))?,
+            cmd,
+            &mut stream,
           )
           .await
         }
         M_TOPO_DRAIN_BATCH_BEGIN => {
-          serve_drain_batch_begin(&self.host, &self.stop, &first, &mut stream).await
+          serve_drain_batch_begin(&self.host, &self.stop, &ctx, &first, &mut stream).await
         }
         M_TOPO_DRAIN_BATCH_REPORT => {
           serve_drain_batch_report(&self.host, &self.stop, &ctx, &first, &mut stream).await
@@ -479,21 +485,13 @@ impl<St: RpcStream + 'static> WitnessStreamExtHandler<St> for WitnessTopoRpcHand
             epoch: req.epoch,
             target_owner: req.target_owner,
           };
-          let sync = match propose_topo_cmd(&self.host, cmd, &self.stop).await {
-            Ok(_) => {
-              let (ver, sc, snap) = self.host.borrow().state.snapshot();
-              Ok(TopoSyncPayload::Snapshot {
-                ver,
-                shard_count: sc,
-                snap,
-              })
-            }
-            Err(e) => Err(e),
-          };
-          write_topo_frame(
-            &mut stream,
+          propose_snapshot_cmd(
+            &self.host,
+            &self.stop,
+            &ctx,
             M_TOPO_REDIRECT_GRANT,
-            encode_msg(&sync_payload_to_wire(sync))?,
+            cmd,
+            &mut stream,
           )
           .await
         }
@@ -510,6 +508,32 @@ impl<St: RpcStream + 'static> WitnessStreamExtHandler<St> for WitnessTopoRpcHand
       }
     })
   }
+}
+
+async fn propose_snapshot_cmd<St: RpcStream>(
+  host: &Rc<RefCell<WitnessTopoHost>>,
+  stop: &Shutdown,
+  ctx: &CallCtx,
+  method_id: u32,
+  cmd: WireTopoCmd,
+  stream: &mut St,
+) -> RpcResult<()> {
+  if ctx.is_canceled() {
+    return Ok(());
+  }
+  let sync = match propose_topo_cmd_with_cancel(host, cmd, stop, ctx.cancelled()).await {
+    Ok(_) => {
+      let (ver, sc, snap) = host.borrow().state.snapshot();
+      Ok(TopoSyncPayload::Snapshot {
+        ver,
+        shard_count: sc,
+        snap,
+      })
+    }
+    Err(Error::Stopped) if ctx.is_canceled() => return Ok(()),
+    Err(e) => Err(e),
+  };
+  write_topo_frame(stream, method_id, encode_msg(&sync_payload_to_wire(sync))?).await
 }
 
 fn drain_err_resp(reason: impl Into<String>) -> WireDrainBatchResp {
@@ -529,18 +553,26 @@ fn drain_err_resp(reason: impl Into<String>) -> WireDrainBatchResp {
 async fn propose_drain_cmd(
   host: &Rc<RefCell<WitnessTopoHost>>,
   stop: &Shutdown,
+  ctx: &CallCtx,
   cmd: WireDrainCmd,
-) -> WireDrainBatchResp {
-  match propose_topo_cmd(host, WireTopoCmd::DrainBatch(cmd), stop).await {
-    Ok(TopoMutOut::DrainBatch(resp)) => resp,
-    Ok(_) => drain_err_resp("unexpected drain_batch commit out"),
-    Err(err) => drain_err_resp(err.to_string()),
+) -> Option<WireDrainBatchResp> {
+  if ctx.is_canceled() {
+    return None;
+  }
+  match propose_topo_cmd_with_cancel(host, WireTopoCmd::DrainBatch(cmd), stop, ctx.cancelled())
+    .await
+  {
+    Ok(TopoMutOut::DrainBatch(resp)) => Some(resp),
+    Ok(_) => Some(drain_err_resp("unexpected drain_batch commit out")),
+    Err(Error::Stopped) if ctx.is_canceled() => None,
+    Err(err) => Some(drain_err_resp(err.to_string())),
   }
 }
 
 async fn serve_drain_batch_begin<St: RpcStream>(
   host: &Rc<RefCell<WitnessTopoHost>>,
   stop: &Shutdown,
+  ctx: &CallCtx,
   first: &RpcFrame,
   stream: &mut St,
 ) -> RpcResult<()> {
@@ -565,7 +597,9 @@ async fn serve_drain_batch_begin<St: RpcStream>(
   if req.now_ms == 0 {
     req.now_ms = now_ms().max(1);
   }
-  let resp = propose_drain_cmd(host, stop, WireDrainCmd::Begin(req)).await;
+  let Some(resp) = propose_drain_cmd(host, stop, ctx, WireDrainCmd::Begin(req)).await else {
+    return Ok(());
+  };
   write_topo_frame(stream, M_TOPO_DRAIN_BATCH_BEGIN, encode_msg(&resp)?).await
 }
 
@@ -611,18 +645,27 @@ async fn serve_drain_batch_report<St: RpcStream>(
     }
     QueryDrainDecision::ReplyImmediate(resp) => resp,
     QueryDrainDecision::NeedExpire(batch_id) => {
-      propose_drain_cmd(
+      let Some(resp) = propose_drain_cmd(
         host,
         stop,
+        ctx,
         WireDrainCmd::Expire {
           batch_id,
           now_ms: req.now_ms,
         },
       )
       .await
+      else {
+        return Ok(());
+      };
+      resp
     }
     QueryDrainDecision::NeedPropose => {
-      propose_drain_cmd(host, stop, WireDrainCmd::Report(req.clone())).await
+      let Some(resp) = propose_drain_cmd(host, stop, ctx, WireDrainCmd::Report(req.clone())).await
+      else {
+        return Ok(());
+      };
+      resp
     }
   };
   if resp.ok && resp.found && resp.phase == WireDrainBatchPhase::Pending && req.wait_ms > 0 {
@@ -637,15 +680,20 @@ async fn serve_drain_batch_report<St: RpcStream>(
       let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
       let cur_ms = base_now_ms.saturating_add(elapsed_ms);
       if cur_ms >= resp.deadline_ms {
-        resp = propose_drain_cmd(
+        let Some(expired_resp) = propose_drain_cmd(
           host,
           stop,
+          ctx,
           WireDrainCmd::Expire {
             batch_id: resp.batch_id,
             now_ms: cur_ms,
           },
         )
-        .await;
+        .await
+        else {
+          return Ok(());
+        };
+        resp = expired_resp;
         break;
       }
       let until_dl =

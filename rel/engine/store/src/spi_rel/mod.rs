@@ -16,7 +16,7 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
   DatabaseMeta, RelCatalog, RelErr, RelResult, SchemaFence, TableMeta, TableSchema,
 };
-use anydb_spi_type::{DatabaseId, OrgId, SchemaId, SchemaVer, TableId, TenantId};
+use anydb_spi_type::{DatabaseId, DeadlineMs, OrgId, SchemaId, SchemaVer, TableId, TenantId};
 pub use cap::MAX_LOOKUP_HANDLES;
 pub use codec::{decode_spi_row, encode_spi_row};
 use ihash::{HashMap, HashMapExt};
@@ -232,6 +232,21 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
     schema: SchemaId,
     table: TableId,
   ) -> RelResult<KvRelTxn<S>> {
+    self
+      .begin_with_deadline(tenant, db, schema, table, None)
+      .await
+  }
+
+  /// Opens a snapshot-isolated relational transaction pinned to `table`'s schema version
+  /// with an optional KV deadline propagated to reads, scans, and commit.
+  pub async fn begin_with_deadline(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    schema: SchemaId,
+    table: TableId,
+    deadline: Option<DeadlineMs>,
+  ) -> RelResult<KvRelTxn<S>> {
     let ver = {
       let state = self.state.borrow();
       state
@@ -241,12 +256,13 @@ impl<S: KvStore + Clone> KvRelEngine<S> {
         .map_or(state.meta.schema_ver, |meta| meta.version)
     };
     let fence = SchemaFence::new(tenant, db, schema, table, ver);
-    let kv_txn = self.kv.begin(None).await?;
+    let kv_txn = self.kv.begin(deadline).await?;
     Ok(KvRelTxn::new(
       self.kv.clone(),
       Rc::clone(&self.state),
       kv_txn,
       fence,
+      deadline,
     ))
   }
 }

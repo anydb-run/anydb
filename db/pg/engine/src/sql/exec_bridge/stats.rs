@@ -3,7 +3,6 @@
 use core::fmt;
 use std::rc::Rc;
 
-use anydb_base::DatabaseId;
 use anydb_exec::{TABLE_STAT_COL, stats_key};
 use anydb_plan::{
   StatsCatalog, StatsCatalogSpi,
@@ -14,7 +13,6 @@ use anydb_spi_kv::{KvErr, KvStore, KvTxn};
 use anydb_spi_tenant::TenantPlaneSpi;
 
 use super::{prelude::*, *};
-use crate::engine::OrgId;
 
 /// Only tables with a decoded cache miss can request extra column payloads.
 struct PendingStats<'a> {
@@ -80,45 +78,16 @@ pub(super) async fn load_stats_catalog<
   P: TenantPlaneSpi + 'static,
 >(
   ctx: &BridgeCtx<'_, B, P>,
-  plan: &PlanIr,
+  meta_map: &HashMap<TableId, TableMeta>,
 ) -> PgResult<LoadedStats> {
-  let mut table_id_li: Vec<TableId> = Vec::new();
-  for node in &plan.node_li {
-    let tid = match node {
-      PlanNode::Scan(scan) => Some(scan.table_id),
-      PlanNode::IndexScan(scan) => Some(scan.table_id),
-      _ => None,
-    };
-    if let Some(tid) = tid
-      && !table_id_li.contains(&tid)
-    {
-      table_id_li.push(tid);
-    }
-  }
-  if table_id_li.is_empty() {
+  if meta_map.is_empty() {
     return Ok(LoadedStats::default());
   }
-
-  let meta_li: Vec<TableMeta> = {
-    let dir = ctx.engine.catalog.dir.borrow();
-    table_id_li
-      .iter()
-      .filter_map(|&tid| {
-        dir
-          .table_by_id(
-            OrgId::new(ctx.auth.tenant_id.get()),
-            DatabaseId::new(ctx.auth.db_id.get()),
-            tid,
-          )
-          .map(|entry| entry.meta.clone())
-      })
-      .collect()
-  };
   let stats_cache = &ctx.engine.catalog.stats_cache;
   let lease_live = ctx.engine.is_node_lease_live();
   let mut loaded = LoadedStats::default();
   let mut misses = Vec::new();
-  for meta in &meta_li {
+  for meta in meta_map.values() {
     if lease_live && let Some(stats_opt) = stats_cache.lookup(meta, None) {
       if let Some(stats) = stats_opt {
         loaded.table_catalog_map.insert(meta.table_id, stats);
@@ -249,11 +218,7 @@ pub(super) fn collect_table_meta_map<B: KvStore + Clone + 'static, P: TenantPlan
 
 /// Runs the unified logical + stats-aware optimization pipeline on `plan`
 /// using preloaded statistics and catalog metadata.
-pub(super) fn optimize_plan_with_stats<
-  B: KvStore + Clone + 'static,
-  P: TenantPlaneSpi + 'static,
->(
-  ctx: &BridgeCtx<'_, B, P>,
+pub(super) fn optimize_plan_with_stats(
   plan: &mut PlanIr,
   params: &[OwnedDatum],
   stats: &LoadedStats,
@@ -265,7 +230,7 @@ pub(super) fn optimize_plan_with_stats<
   let report =
     OptimizerPipeline::optimize_full(plan, dialect_policy::<PgDialect>(), stats, Some(meta_map));
   if report.changed {
-    narrow_after_reorder(ctx, plan);
+    narrow_after_reorder(plan, meta_map);
   }
   report
 }
@@ -318,9 +283,9 @@ pub(super) async fn optimize_query_plan<
       Ok((plan_rc, ReorderReport::default(), None))
     };
   }
-  let stats = load_stats_catalog(ctx, &plan_rc).await?;
+  let stats = load_stats_catalog(ctx, &meta_map).await?;
   let mut opt_plan = (*plan_rc).clone();
-  let report = optimize_plan_with_stats(ctx, &mut opt_plan, params, &stats, &meta_map);
+  let report = optimize_plan_with_stats(&mut opt_plan, params, &stats, &meta_map);
   Ok((Rc::new(opt_plan), report, Some(Rc::new(stats))))
 }
 
@@ -330,24 +295,7 @@ pub(super) async fn optimize_query_plan<
 /// the inner side of a join still exposes every column its predicate read.
 /// Narrowing its output keeps those payload columns out of outer join hash
 /// tables.
-pub(super) fn narrow_after_reorder<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
-  ctx: &BridgeCtx<'_, B, P>,
-  plan: &mut PlanIr,
-) {
-  let mut table_id_li: Vec<TableId> = Vec::new();
-  for node in &plan.node_li {
-    if let PlanNode::Scan(scan) = node
-      && !table_id_li.contains(&scan.table_id)
-    {
-      table_id_li.push(scan.table_id);
-    }
-  }
-  let mut meta_map: HashMap<TableId, TableMeta> = HashMap::new();
-  for table_id in table_id_li {
-    if let Ok(meta) = ctx.table_meta(table_id) {
-      meta_map.insert(table_id, meta);
-    }
-  }
+pub(super) fn narrow_after_reorder(plan: &mut PlanIr, meta_map: &HashMap<TableId, TableMeta>) {
   let lookup = |table_id: TableId, col_id: ColId| -> Option<anydb_plan::ExprTy> {
     let col = meta_map.get(&table_id)?.column(col_id)?;
     Some(anydb_plan::ExprTy {

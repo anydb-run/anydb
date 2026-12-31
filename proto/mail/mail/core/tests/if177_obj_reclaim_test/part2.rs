@@ -4,6 +4,17 @@ use anydb_spi_worker::WorkerErr;
 
 use super::*;
 
+fn open_outbox_rel(kv: MemKvStore) -> KvRelEngine<MemKvStore> {
+  let rel = KvRelEngine::new(kv);
+  rel.register_static_table(&OUTBOX_SCHEMA);
+  rel.register_table(
+    OUTBOX_SCHEMA
+      .to_table_meta()
+      .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
+  );
+  rel
+}
+
 #[test]
 fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
   block_on(Box::pin(async {
@@ -35,24 +46,8 @@ fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
       .store_inbound_message(
         tid,
         acct.account_id,
-        &InboundMessageInput {
-          bucket_resource_id: 1,
-          envelope_from: "s@remote.example",
-          envelope_to_li: &rcpt_li,
-          rfc_message_id: "<keep@remote>",
-          subject: "keep",
-          snippet: "keep",
-          auth_result_mask: 0,
-          raw_eml: &keep_raw,
-          now_ms: 5,
-        },
-        &[AttachmentInput {
-          file_name: "k.bin",
-          content_type_code: 3,
-          content_type_raw: None,
-          disposition: 2,
-          data: &keep_att,
-        }],
+        &inbound_input(&rcpt_li, &keep_raw, "<keep@remote>", 5),
+        &[attachment_input("k.bin", &keep_att)],
       )
       .await
       .expect("store keep msg");
@@ -78,13 +73,7 @@ fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
       .await
       .expect("store outbound");
 
-    let rel = KvRelEngine::new(kv.clone());
-    rel.register_static_table(&OUTBOX_SCHEMA);
-    rel.register_table(
-      OUTBOX_SCHEMA
-        .to_table_meta()
-        .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
-    );
+    let rel = open_outbox_rel(kv.clone());
     let out_key_text = raw_object_key(tid.get(), acct.account_id, out_msg.message_id);
     let out_blob_ref = blob_ref(
       1,
@@ -170,24 +159,8 @@ fn if177_deleted_message_keeps_raw_until_outbox_and_event_refs_release() {
       .store_inbound_message(
         tid,
         acct.account_id,
-        &InboundMessageInput {
-          bucket_resource_id: 1,
-          envelope_from: "s@remote.example",
-          envelope_to_li: &rcpt_li,
-          rfc_message_id: "<del@remote>",
-          subject: "del-att",
-          snippet: "del",
-          auth_result_mask: 0,
-          raw_eml: &del_raw,
-          now_ms: 15,
-        },
-        &[AttachmentInput {
-          file_name: "d.bin",
-          content_type_code: 3,
-          content_type_raw: None,
-          disposition: 2,
-          data: &del_att,
-        }],
+        &inbound_input(&rcpt_li, &del_raw, "<del@remote>", 15),
+        &[attachment_input("d.bin", &del_att)],
       )
       .await
       .expect("store del_msg");
@@ -355,13 +328,7 @@ fn ml18_forward_and_worker_unique_object_keys_reclaim_and_raw_reads() {
       .create_domain(tid, "fwd.example", 1, 1, 1)
       .await
       .expect("domain");
-    let rel = KvRelEngine::new(kv.clone());
-    rel.register_static_table(&OUTBOX_SCHEMA);
-    rel.register_table(
-      OUTBOX_SCHEMA
-        .to_table_meta()
-        .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
-    );
+    let rel = open_outbox_rel(kv.clone());
 
     // 1. Two distinct forward tasks produce distinct unique object keys (even for identical bytes).
     let raw_a = raw_mail("fwd-a", b"shared-payload");
@@ -682,13 +649,7 @@ fn mail_reclaim_rejects_corrupt_event_payload_without_fallback() {
       .await
       .expect("register reclaim");
 
-    let rel = KvRelEngine::new(kv);
-    rel.register_static_table(&OUTBOX_SCHEMA);
-    rel.register_table(
-      OUTBOX_SCHEMA
-        .to_table_meta()
-        .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
-    );
+    let rel = open_outbox_rel(kv);
     let mut legacy_payload = MailEventPayload::default().encode();
     legacy_payload[4] = 99;
     let ev_entry = OutboxEntry {

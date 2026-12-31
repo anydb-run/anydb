@@ -11,6 +11,35 @@ use crate::{
   error::{Error, Result},
 };
 
+/// Presence flags for `s3.nt` fields not yet supported by the embedded S3 gateway.
+pub(crate) struct S3UnsupportedFields {
+  pub(crate) tls_listen: bool,
+  pub(crate) tls_override: bool,
+  pub(crate) region: bool,
+  pub(crate) inline_max_byte: bool,
+  pub(crate) pack_volume_byte: bool,
+  pub(crate) storage_class_li: bool,
+}
+
+/// Rejects `s3.nt` fields that the embedded S3 gateway does not yet support.
+pub(crate) fn reject_unsupported_s3_fields(fields: S3UnsupportedFields) -> Result<()> {
+  for (present, field) in [
+    (fields.tls_listen, "tls_listen"),
+    (fields.tls_override, "tls override"),
+    (fields.region, "region"),
+    (fields.inline_max_byte, "inline_max_byte"),
+    (fields.pack_volume_byte, "pack_volume_byte"),
+    (fields.storage_class_li, "storage_class_li"),
+  ] {
+    if present {
+      return Err(Error::Invalid(format!(
+        "s3.nt {field} is not yet supported by the embedded S3 gateway"
+      )));
+    }
+  }
+  Ok(())
+}
+
 /// Validates `cfg.dir_services` and related polling intervals, rejecting unimplemented fields
 /// instead of silently ignoring them (`SY1_42`).
 ///
@@ -54,40 +83,24 @@ pub fn validate_dir_services(cfg: &DaemonCfg) -> Result<()> {
       "consensus.heartbeat_ms must be greater than zero",
     )));
   }
+  if let (Some(lease_ttl_ms), Some(heartbeat_ms)) = (svc.lease_ttl_ms, svc.heartbeat_ms)
+    && lease_ttl_ms <= heartbeat_ms
+  {
+    return Err(Error::Invalid(String::from(
+      "consensus.lease_ttl_ms must exceed consensus.heartbeat_ms",
+    )));
+  }
   if let Some(ref s3) = svc.s3 {
-    if s3.tls_listen.is_some() {
-      return Err(Error::Invalid(String::from(
-        "s3.nt tls_listen is not yet supported by the embedded S3 gateway",
-      )));
-    }
-    if s3.tls.mode != cfg.engine.tls_mode
-      || s3.tls.cert != cfg.engine.shared.tls_cert
-      || s3.tls.key != cfg.engine.shared.tls_key
-    {
-      return Err(Error::Invalid(String::from(
-        "s3.nt tls override is not yet supported by the embedded S3 gateway",
-      )));
-    }
-    if s3.region.is_some() {
-      return Err(Error::Invalid(String::from(
-        "s3.nt region is not yet supported by the embedded S3 gateway",
-      )));
-    }
-    if s3.inline_max_byte.is_some() {
-      return Err(Error::Invalid(String::from(
-        "s3.nt inline_max_byte is not yet supported by the embedded S3 gateway",
-      )));
-    }
-    if s3.pack_volume_byte.is_some() {
-      return Err(Error::Invalid(String::from(
-        "s3.nt pack_volume_byte is not yet supported by the embedded S3 gateway",
-      )));
-    }
-    if !s3.storage_class_li.is_empty() {
-      return Err(Error::Invalid(String::from(
-        "s3.nt storage_class_li is not yet supported by the embedded S3 gateway",
-      )));
-    }
+    reject_unsupported_s3_fields(S3UnsupportedFields {
+      tls_listen: s3.tls_listen.is_some(),
+      tls_override: s3.tls.mode != cfg.engine.tls_mode
+        || s3.tls.cert != cfg.engine.shared.tls_cert
+        || s3.tls.key != cfg.engine.shared.tls_key,
+      region: s3.region.is_some(),
+      inline_max_byte: s3.inline_max_byte.is_some(),
+      pack_volume_byte: s3.pack_volume_byte.is_some(),
+      storage_class_li: !s3.storage_class_li.is_empty(),
+    })?;
     if s3.virtual_host_domain_li.len() > 1 {
       return Err(Error::Invalid(String::from(
         "s3.nt supports at most one virtual_host_domain_li entry",

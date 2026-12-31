@@ -65,6 +65,41 @@ pub struct EncodedSlice {
   pub dict_id: u32,
 }
 
+/// Compression tier, entropy hint, policy, and optional shared dictionary for
+/// [`LocalTierCodec::encode_into`].
+pub struct EncodeOpts<'a, P: ?Sized> {
+  /// Target storage tier compression profile.
+  pub tier: TierProfile,
+  /// Upstream hint indicating the payload is already incompressible.
+  pub inherited_high_entropy: bool,
+  /// Policy governing codec selection, limits, and savings gates.
+  pub policy: &'a P,
+  /// Optional shared Zstandard dictionary.
+  pub dict: Option<&'a PreparedDict>,
+}
+
+impl<P: ?Sized> Clone for EncodeOpts<'_, P> {
+  #[inline]
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<P: ?Sized> Copy for EncodeOpts<'_, P> {}
+
+impl<'a, P: ?Sized> EncodeOpts<'a, P> {
+  /// Creates encode options with `inherited_high_entropy = false` and no shared dictionary.
+  #[inline]
+  pub const fn new(tier: TierProfile, policy: &'a P) -> Self {
+    Self {
+      tier,
+      inherited_high_entropy: false,
+      policy,
+      dict: None,
+    }
+  }
+}
+
 /// Per-core `!Send` tiered codec lazily allocating heavy Zstd and large-LZ4 tables,
 /// with bounded scratch retention to cap steady-state RAM per core.
 pub struct LocalTierCodec {
@@ -304,11 +339,14 @@ impl LocalTierCodec {
     &mut self,
     data: &[u8],
     dst: &mut [u8],
-    tier: TierProfile,
-    inherited_high_entropy: bool,
-    policy: &P,
-    dict: Option<&PreparedDict>,
+    opts: EncodeOpts<'_, P>,
   ) -> Result<EncodedSlice, CodecError> {
+    let EncodeOpts {
+      tier,
+      inherited_high_entropy,
+      policy,
+      dict,
+    } = opts;
     let raw_len = data.len();
     if dst.len() < raw_len {
       return Err(CodecError::OutputTooSmall);

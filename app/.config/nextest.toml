@@ -5,11 +5,160 @@ max-threads = 1
 slow-timeout = { period = "60s", terminate-after = 1 }
 
 [[profile.default.overrides]]
-filter = "binary(if43_e2e_test) | binary(if37_rejoin_drain_test) | binary(gate2_batch1_challenge_test) | binary(sy1_42_compact_gc_and_dir_services_test) | binary(if131_if184_if187_ec_test) | binary(if145_if146_if148_kv_test)"
+filter = """\
+binary(if43_e2e_test) | \
+binary(if37_rejoin_drain_test) | \
+binary(gate2_batch1_challenge_test) | \
+binary(sy1_42_compact_gc_and_dir_services_test) | \
+binary(if131_if184_if187_ec_test) | \
+binary(if145_if146_if148_kv_test) | \
+binary(ul1_35_cluster_drain_e2e) | \
+binary(ul1_35_cluster_drain_test) | \
+binary(g11_multipath_e2e) | \
+binary(ml10_mail_e2e) | \
+binary(soak_leak) | \
+binary(fd1_06_shard_format_test) | \
+binary(if122_if123_assembly_test) | \
+binary(admin_uds_test) | \
+binary(if17_if107_remote_kv_test) | \
+binary(if125_lifecycle_test) | \
+binary(compat_cluster_55p03_test) | \
+binary(sf19_witness_identity_test) | \
+binary(st1_09_cache_identity_test) | \
+binary(sy1_41_single_obj_ns_test) | \
+binary(sy1_33_cache_budget_and_admin_test) | \
+binary(shard_drain_redirect_test) | \
+binary(sr1_02_rebalance_and_degraded_open_test) | \
+binary(admin_live_test) | \
+binary(anydb_admin_dml_test) | \
+binary(cdc_invalidation_test) | \
+binary(g11_peer_mtls_runtime_test) | \
+binary(org_destroy_resume_test) | \
+binary(pg_stateless_ha_test) | \
+binary(r16h6_sched_group_test) | \
+binary(r18c1_lease_shutdown_test) | \
+binary(role_assembly_test) | \
+binary(server_test) | \
+binary(terminate_drain_test) | \
+binary(tickless_test) | \
+binary(tls_test) | \
+binary(wire_test) | \
+binary(worker_obj_test) | \
+binary(worker_runtime_test) | \
+binary(c06_multi_ip_failover_test) | \
+binary(df1_41_witness_topo_fail_closed_test) | \
+binary(g11_node_obj_hot_refresh_test) | \
+binary(g11_topo_sync_control_plane_test) | \
+binary(gv1_12_node_witness_test) | \
+binary(gv1_23_role_kv_s3_retire_test) | \
+binary(gv1_46_drain_test) | \
+binary(gv1_46_test) | \
+binary(gv1_48_srv_phase2_test) | \
+binary(if110_lease_recovery_test) | \
+binary(if123_isolated_worker_test) | \
+binary(if126_consumer_roles_test) | \
+binary(if143_if189_topo_test) | \
+binary(if15_role_assembly_test) | \
+binary(if262_ec_gc_sched_test) | \
+binary(if280_alloc_inc_storm_test) | \
+binary(if280_witness_restart_grant_test) | \
+binary(if37_sigkill_process_test) | \
+binary(if87_if89_wave2_test) | \
+binary(lease_recovery_cooldown_test) | \
+binary(lr1_12_corrupt_cache_boot_test) | \
+binary(r2l7_05_compact_sched_test) | \
+binary(rv39_01_lease_topo_sync_test) | \
+binary(rv39_02_03_dispatch_router_test) | \
+binary(rv39_dispatch_lease_test) | \
+binary(rv9_app_test) | \
+binary(s11_s3_gateway_wiring_test) | \
+binary(st1_03_vol_ownership_test) | \
+binary(sy1_32_shutdown_order_test) | \
+binary(sy1_44_ec_pool_retry_test) | \
+binary(ml10_cluster_mail_e2e) | \
+binary(s14_multi_engine_e2e)"""
 test-group = "real_cluster_e2e"
+slow-timeout = { period = "120s", terminate-after = 2 }
 
 [profile.ci]
 # `slow-timeout` is looked up as one setting, so `terminate-after` from
 # `default` is not inherited here. Without it a hung test would only stop at
 # the CI job timeout; 4 periods = 20 minutes per test.
+slow-timeout = { period = "300s", terminate-after = 4 }
+
+# Keep the CI slow-timeout budget for `real_cluster_e2e` binaries instead of
+# letting `profile.default.overrides` narrow it to 120s * 2.
+[[profile.ci.overrides]]
+filter = """\
+binary(if43_e2e_test) | \
+binary(if37_rejoin_drain_test) | \
+binary(gate2_batch1_challenge_test) | \
+binary(sy1_42_compact_gc_and_dir_services_test) | \
+binary(if131_if184_if187_ec_test) | \
+binary(if145_if146_if148_kv_test) | \
+binary(ul1_35_cluster_drain_e2e) | \
+binary(ul1_35_cluster_drain_test) | \
+binary(g11_multipath_e2e) | \
+binary(ml10_mail_e2e) | \
+binary(soak_leak) | \
+binary(fd1_06_shard_format_test) | \
+binary(if122_if123_assembly_test) | \
+binary(admin_uds_test) | \
+binary(if17_if107_remote_kv_test) | \
+binary(if125_lifecycle_test) | \
+binary(compat_cluster_55p03_test) | \
+binary(sf19_witness_identity_test) | \
+binary(st1_09_cache_identity_test) | \
+binary(sy1_41_single_obj_ns_test) | \
+binary(sy1_33_cache_budget_and_admin_test) | \
+binary(shard_drain_redirect_test) | \
+binary(sr1_02_rebalance_and_degraded_open_test) | \
+binary(admin_live_test) | \
+binary(anydb_admin_dml_test) | \
+binary(cdc_invalidation_test) | \
+binary(g11_peer_mtls_runtime_test) | \
+binary(org_destroy_resume_test) | \
+binary(pg_stateless_ha_test) | \
+binary(r16h6_sched_group_test) | \
+binary(r18c1_lease_shutdown_test) | \
+binary(role_assembly_test) | \
+binary(server_test) | \
+binary(terminate_drain_test) | \
+binary(tickless_test) | \
+binary(tls_test) | \
+binary(wire_test) | \
+binary(worker_obj_test) | \
+binary(worker_runtime_test) | \
+binary(c06_multi_ip_failover_test) | \
+binary(df1_41_witness_topo_fail_closed_test) | \
+binary(g11_node_obj_hot_refresh_test) | \
+binary(g11_topo_sync_control_plane_test) | \
+binary(gv1_12_node_witness_test) | \
+binary(gv1_23_role_kv_s3_retire_test) | \
+binary(gv1_46_drain_test) | \
+binary(gv1_46_test) | \
+binary(gv1_48_srv_phase2_test) | \
+binary(if110_lease_recovery_test) | \
+binary(if123_isolated_worker_test) | \
+binary(if126_consumer_roles_test) | \
+binary(if143_if189_topo_test) | \
+binary(if15_role_assembly_test) | \
+binary(if262_ec_gc_sched_test) | \
+binary(if280_alloc_inc_storm_test) | \
+binary(if280_witness_restart_grant_test) | \
+binary(if37_sigkill_process_test) | \
+binary(if87_if89_wave2_test) | \
+binary(lease_recovery_cooldown_test) | \
+binary(lr1_12_corrupt_cache_boot_test) | \
+binary(r2l7_05_compact_sched_test) | \
+binary(rv39_01_lease_topo_sync_test) | \
+binary(rv39_02_03_dispatch_router_test) | \
+binary(rv39_dispatch_lease_test) | \
+binary(rv9_app_test) | \
+binary(s11_s3_gateway_wiring_test) | \
+binary(st1_03_vol_ownership_test) | \
+binary(sy1_32_shutdown_order_test) | \
+binary(sy1_44_ec_pool_retry_test) | \
+binary(ml10_cluster_mail_e2e) | \
+binary(s14_multi_engine_e2e)"""
 slow-timeout = { period = "300s", terminate-after = 4 }

@@ -187,7 +187,17 @@ pub(crate) fn pack<U: UInt>(
   } else {
     0
   };
-  byte::split_pack_plane(v, w, raw_n, |x| x.wsub(base), plane_buf, out, esc_buf);
+  byte::split_pack_plane(
+    v,
+    w,
+    raw_n,
+    |x| x.wsub(base),
+    byte::PlaneOut {
+      plane: plane_buf,
+      out,
+      esc: esc_buf,
+    },
+  );
 }
 
 /// Unpacks `n` raw LE integers directly into `col` without scratch allocations.

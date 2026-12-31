@@ -64,16 +64,29 @@ fn lifetime_pair_keys(tenant_id: u64, engine: EngineId) -> (Vec<u8>, Vec<u8>) {
   )
 }
 
+/// Batch-read parameters for [`prepare_org_rollups`].
+pub(super) struct OrgRollupReq<'a> {
+  pub(super) org_id: u64,
+  pub(super) ancestor_ids: &'a [u64],
+  pub(super) engine: EngineId,
+  pub(super) hours: &'a [u64],
+  pub(super) last_next_hour: u64,
+  pub(super) budget: TimeoutBudget,
+}
+
 /// Batch-reads lifetime and monthly summaries for `org_id` and every ancestor.
 pub(super) async fn prepare_org_rollups<T: KvTxn>(
   txn: &T,
-  org_id: u64,
-  ancestor_ids: &[u64],
-  engine: EngineId,
-  hours: &[u64],
-  last_next_hour: u64,
-  budget: TimeoutBudget,
+  req: OrgRollupReq<'_>,
 ) -> Result<OrgRollupState> {
+  let OrgRollupReq {
+    org_id,
+    ancestor_ids,
+    engine,
+    hours,
+    last_next_hour,
+    budget,
+  } = req;
   let mut targets = Vec::with_capacity(ancestor_ids.len().saturating_add(1));
   let mut seen: HashSet<u64> = HashSet::default();
   seen.insert(org_id);

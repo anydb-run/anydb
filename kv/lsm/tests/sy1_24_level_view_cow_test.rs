@@ -179,8 +179,7 @@ async fn sy1_24_concurrent_scan_flush_zero_l1_clone_and_single_sst_meta_buffer()
       sst_li.push(SstMeta::new(
         id,
         1,
-        target_built.min_key.clone(),
-        target_built.max_key.clone(),
+        (target_built.min_key.clone(), target_built.max_key.clone()),
         target_built.bytes.len() as u64,
         target_built.entry_cnt,
         FilterKeyDomain::FullKey,
@@ -190,8 +189,7 @@ async fn sy1_24_concurrent_scan_flush_zero_l1_clone_and_single_sst_meta_buffer()
       sst_li.push(SstMeta::new(
         id,
         1,
-        k.clone(),
-        k,
+        (k.clone(), k),
         4096,
         16,
         FilterKeyDomain::FullKey,
@@ -288,8 +286,7 @@ async fn sy1_24_compaction_2048_sst_linear_delete_and_local_binary_insert() -> T
     sst_li.push(SstMeta::new(
       id,
       0,
-      k.clone(),
-      k,
+      (k.clone(), k),
       1024,
       4,
       FilterKeyDomain::FullKey,
@@ -301,8 +298,7 @@ async fn sy1_24_compaction_2048_sst_linear_delete_and_local_binary_insert() -> T
     sst_li.push(SstMeta::new(
       id,
       1,
-      k.clone(),
-      k,
+      (k.clone(), k),
       4096,
       16,
       FilterKeyDomain::FullKey,
@@ -355,8 +351,7 @@ async fn sy1_24_compaction_2048_sst_linear_delete_and_local_binary_insert() -> T
   let out_meta = SstMeta::new(
     out_id,
     1,
-    built.min_key,
-    built.max_key,
+    (built.min_key, built.max_key),
     built.bytes.len() as u64,
     built.entry_cnt,
     FilterKeyDomain::FullKey,
@@ -394,8 +389,7 @@ async fn sy1_24_compaction_2048_sst_linear_delete_and_local_binary_insert() -> T
   let ov_meta = SstMeta::new(
     ov_id,
     1,
-    overlap_built.min_key,
-    overlap_built.max_key,
+    (overlap_built.min_key, overlap_built.max_key),
     overlap_built.bytes.len() as u64,
     overlap_built.entry_cnt,
     FilterKeyDomain::FullKey,

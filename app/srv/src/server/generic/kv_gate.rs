@@ -184,6 +184,16 @@ pub(super) struct KvBootstrapArgs<'a> {
   pub(super) reload_handle: Option<&'a ReloadHandle>,
   pub(super) obj: &'a ObjHandle,
   pub(super) preloaded: &'a ServicePreload,
+  #[cfg(any(
+    feature = "role-kv",
+    feature = "role-sql",
+    feature = "role-s3",
+    feature = "role-compact",
+    feature = "role-cron",
+    feature = "role-worker",
+    feature = "dns",
+    feature = "mail_send"
+  ))]
   pub(super) needs_bootstrap: bool,
 }
 
@@ -343,10 +353,12 @@ mod kv_imp {
       if let Some(witness_handle) = node::boot_node_witness_with_relay_and_cluster_identity(
         ctx.cfg,
         ctx.roles,
-        ctx.node_id,
-        ctx.core_idx,
-        Some(self.kv_mesh.witness.clone()),
-        cluster_identity,
+        node::WitnessBootOpts {
+          node_id: ctx.node_id,
+          core_idx: ctx.core_idx,
+          relay: Some(self.kv_mesh.witness.clone()),
+          cluster_identity,
+        },
         ctx.stop,
       )
       .await?
@@ -530,6 +542,8 @@ mod kv_imp {
                   witness_tx,
                   #[cfg(feature = "role-kv")]
                   cache_ctrl: self.cache_ctrl.clone(),
+                  #[cfg(feature = "role-sql")]
+                  pg_auth_inval: None,
                 },
               )
               .await?,

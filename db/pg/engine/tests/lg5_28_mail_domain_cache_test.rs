@@ -5,7 +5,6 @@
 use std::{cell::Cell, error, future::Future, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
-use anydb_catalog::table_id_of;
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, EngineCtx, PgModule, QueryOutcome, auth::try_auth_lookup,
@@ -15,7 +14,7 @@ use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
   ScanStatus, ShardFence, WriteCond, WriteItem,
 };
-use anydb_spi_rel::{Handle, RelRow, RelStaticTable, RelTable, RelTxn, ShardKey};
+use anydb_spi_rel::{Handle, RelRow, RelStaticTable, RelTable, RelTxn, ShardKey, decode_kv_key};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, DeadlineMs, Epoch, SchemaId, TenantId};
 use hio::MockRuntime;
@@ -61,7 +60,12 @@ struct DomainFaultTxn {
 }
 
 fn maybe_fail_domain_scan(flag: &Cell<bool>, range: &KeyRange) -> KvResult<()> {
-  if flag.get() && table_id_of(&range.start) == Some(sys_table_id::MAIL_DOMAIN.get() as i64) {
+  if flag.get()
+    && matches!(
+      decode_kv_key(&range.start),
+      Ok(Some(d)) if d.table() == sys_table_id::MAIL_DOMAIN
+    )
+  {
     flag.set(false);
     return Err(KvErr::Internal("injected domain scan error".into()));
   }
@@ -285,7 +289,12 @@ fn table_scan_cnt(metric: &ProbeMetric, table_id: i64) -> usize {
     .scan_start_li
     .borrow()
     .iter()
-    .filter(|start| table_id_of(start) == Some(table_id))
+    .filter(|start| {
+      matches!(
+        decode_kv_key(start),
+        Ok(Some(d)) if d.table().get() as i64 == table_id
+      )
+    })
     .count()
 }
 
@@ -582,9 +591,14 @@ fn lg5_28_read_error_and_corrupt_domain_are_not_cached() -> TestResult {
       .rel_catalog()
       .table_handle(TestMailDomainRow::TABLE)?;
     let key = dom_tbl.row_key(&shard, &Handle::from_i64(10))?.into_vec();
+    let good_val = env
+      .raw
+      .get(&key, None, None)
+      .await?
+      .ok_or("missing seeded domain row")?;
     let fence = env.raw.shard_fence(&key)?;
     let mut raw_txn = env.raw.begin(None).await?;
-    raw_txn.put(key, vec![0xFF; 3])?;
+    raw_txn.put(key.clone(), vec![0xFF; 3])?;
     raw_txn.commit(&[fence], None).await?;
 
     for (label, sql) in [("mail_account", acc_sql), ("mail_route", rt_sql)] {
@@ -593,6 +607,13 @@ fn lg5_28_read_error_and_corrupt_domain_are_not_cached() -> TestResult {
         .expect_err("expected corrupt domain decode error");
       assert_eq!(err.sqlstate, SQLSTATE_INTERNAL_ERROR, "{label}");
     }
+
+    // Restore the valid primary row before updating through `RelTable::put`
+    // so secondary index cleanup can decode the previous row strictly.
+    let fence = env.raw.shard_fence(&key)?;
+    let mut raw_txn = env.raw.begin(None).await?;
+    raw_txn.put(key, good_val)?;
+    raw_txn.commit(&[fence], None).await?;
 
     // Repairing the row makes the new value visible immediately on both views.
     let mut txn = env

@@ -2,18 +2,20 @@
 //! and soft/hard failure state-machine transitions (`EM1_08`).
 
 use anydb_dns_core::conflict_backoff_wait;
-use anydb_rel_sys::{VERIFY_QUEUE_BUCKET_CNT, verify_queue_bucket};
+use anydb_rel_sys::mail_verify::{
+  MailVerifyQueueRecord, MailVerifyQueueRecordKey, VERIFY_QUEUE_BUCKET_CNT,
+  remove_verify_queue_key, sync_verify_queue_in_txn as sync_verify_queue_row,
+};
 use anydb_spi_kv::{KvErr, KvStore};
 use anydb_spi_rel::{
-  CdcMode, Handle, KeyBuilder, PutMode, RelCatalog, RelErr, RelKey, RelResult, RelRow, RelScan,
-  RelStaticTable, RelTxn, RowBatch, RowBuilder, RowBytes, RowKeyAad, RowRange, ShardKey,
-  StaticHandleLayout, StaticTable, TableKind, TableSchema, WritePolicy, get_u16, get_u64,
-  ordkey::{decode_u64_arr, encode_u8_arr, encode_u64_arr},
-  static_row_aad_key,
+  CdcMode, KeyBuilder, RelCatalog, RelErr, RelKey, RelResult, RelRow, RelScan, RelStaticTable,
+  RelTxn, RowBatch, RowBuilder, RowRange, ShardKey, StaticHandleLayout, StaticTable, TableKind,
+  TableSchema, WritePolicy, get_u16, get_u64,
+  ordkey::{encode_u8_arr, encode_u64_arr},
 };
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{
-  ColId, ColSchema, DatabaseId, Datum, DecodedRow, KeyspaceId, SchemaId, SqlType, TableId, TenantId,
+  ColId, ColSchema, DatabaseId, Datum, DecodedRow, SchemaId, SqlType, TableId, TenantId,
 };
 use anydb_store::KvRelEngine;
 
@@ -160,60 +162,19 @@ pub fn apply_jitter(base_ms: u64, jitter_pct: u8, seed: u64) -> u64 {
   base_ms.saturating_sub(max_delta).saturating_add(offset)
 }
 
+/// Capability marker confirming `mail_verify_queue` (table 57) is registered in `RelCatalog`.
 #[derive(Debug, Clone, Copy)]
-pub struct MailVerifyQueueCols {
-  pub bucket_id: ColId,
-  pub due_ms: ColId,
-  pub tenant_id: ColId,
-  pub domain_id: ColId,
-}
+pub struct MailVerifyQueueCols;
 
 impl MailVerifyQueueCols {
-  pub(crate) fn from_schema(schema: &'static TableSchema) -> Result<Self> {
-    let find = |name: &'static str| -> Result<ColId> {
-      schema
-        .col_li
-        .iter()
-        .find(|col| col.name == name)
-        .map(|col| col.col_id)
-        .ok_or(Error::Config(
-          "missing expected column in mail_verify_queue",
-        ))
-    };
-    Ok(Self {
-      bucket_id: find("bucket_id")?,
-      due_ms: find("due_ms")?,
-      tenant_id: find("tenant_id")?,
-      domain_id: find("domain_id")?,
-    })
+  pub(crate) fn from_schema(_schema: &'static TableSchema) -> Result<Self> {
+    Ok(Self)
   }
-}
-
-fn queue_handle(due_ms: u64, tenant_id: u64, domain_id: u64) -> Handle {
-  let mut buf = Vec::with_capacity(24);
-  buf.extend_from_slice(&encode_u64_arr(due_ms));
-  buf.extend_from_slice(&encode_u64_arr(tenant_id));
-  buf.extend_from_slice(&encode_u64_arr(domain_id));
-  Handle::from(buf)
-}
-
-fn decode_queue_handle(bytes: &[u8]) -> Option<(u64, u64, u64)> {
-  if bytes.len() != 24 {
-    return None;
-  }
-  let due: [u8; 8] = bytes[0..8].try_into().ok()?;
-  let tid: [u8; 8] = bytes[8..16].try_into().ok()?;
-  let did: [u8; 8] = bytes[16..24].try_into().ok()?;
-  Some((
-    decode_u64_arr(due),
-    decode_u64_arr(tid),
-    decode_u64_arr(did),
-  ))
 }
 
 /// Atomically moves a domain's scheduled due timestamp inside `mail_verify_queue` (table 57).
 ///
-/// Entries with `due_ms == 0` (expired or disabled) are never inserted so cold domains
+/// Entries with `due_ms == 0` or `u64::MAX` are never inserted so cold or disabled domains
 /// consume zero queue scan work.
 pub(crate) async fn sync_verify_queue_in_txn<T: RelTxn>(
   txn: &mut T,
@@ -223,56 +184,12 @@ pub(crate) async fn sync_verify_queue_in_txn<T: RelTxn>(
   tenant_id: TenantId,
   domain_id: u64,
 ) -> Result<()> {
-  let Some(cols) = qcols else {
-    return Ok(());
-  };
-  let next_clean = if next_due_ms == u64::MAX {
-    0
-  } else {
-    next_due_ms
-  };
-  if prev_due_ms == next_clean && next_clean > 0 {
-    return Ok(());
+  if qcols.is_none() {
+    return Err(Error::Config(
+      "missing mail_verify_queue static schema in RelCatalog",
+    ));
   }
-  let bucket_id = verify_queue_bucket(domain_id);
-  let shard = ShardKey::new(encode_u8_arr(bucket_id).to_vec());
-  if prev_due_ms > 0 && prev_due_ms < u64::MAX {
-    let old_handle = queue_handle(prev_due_ms, tenant_id.get(), domain_id);
-    if txn
-      .get(sys_table_id::MAIL_VERIFY_QUEUE, &shard, &old_handle, &[])
-      .await?
-      .is_some()
-    {
-      txn
-        .delete(sys_table_id::MAIL_VERIFY_QUEUE, &shard, &old_handle)
-        .await?;
-    }
-  }
-  if next_clean > 0 {
-    let handle = queue_handle(next_clean, tenant_id.get(), domain_id);
-    let mut val = Vec::new();
-    let kv_key = static_row_aad_key(
-      sys_table_id::MAIL_VERIFY_QUEUE,
-      shard.as_slice(),
-      handle.as_slice(),
-    )?;
-    let aad = RowKeyAad::new(KeyspaceId::default(), &kv_key);
-    let mut b = RowBuilder::new_with_aad(&mut val, aad);
-    b.start_row(4);
-    b.push_col(cols.bucket_id, Datum::Uint1(bucket_id))?;
-    b.push_col(cols.due_ms, Datum::Uint8(next_clean))?;
-    b.push_col(cols.tenant_id, Datum::Uint8(tenant_id.get()))?;
-    b.push_col(cols.domain_id, Datum::Uint8(domain_id))?;
-    let bytes = RowBytes::new(handle.as_slice(), &val);
-    txn
-      .put(
-        sys_table_id::MAIL_VERIFY_QUEUE,
-        &shard,
-        bytes,
-        PutMode::Upsert,
-      )
-      .await?;
-  }
+  sync_verify_queue_row(txn, tenant_id.get(), domain_id, prev_due_ms, next_due_ms).await?;
   Ok(())
 }
 
@@ -297,7 +214,12 @@ pub async fn claim_due_verify_queue<S: KvStore + Clone>(
   cfg: &VerifyConfig,
   req: QueueClaimReq,
 ) -> Result<Vec<(TenantId, u64)>> {
-  if cols.queue.is_none() || req.owner_id == 0 {
+  if cols.queue.is_none() {
+    return Err(Error::Config(
+      "missing mail_verify_queue static schema in RelCatalog",
+    ));
+  }
+  if req.owner_id == 0 {
     return Ok(Vec::new());
   }
   for _ in 0..MAX_QUEUE_CLAIM_RETRIES {
@@ -342,11 +264,13 @@ async fn claim_due_verify_queue_once<S: KvStore + Clone>(
     let mut out = Vec::new();
     while out.len() < cap && scan.next_batch(&mut batch, cap - out.len()).await? > 0 {
       for raw in batch.iter() {
-        if let Some((due_ms, tid_raw, domain_id)) = decode_queue_handle(raw.handle)
-          && let Some(tid) = TenantId::new(tid_raw)
-        {
-          out.push((due_ms, tid, domain_id));
-        }
+        let key = MailVerifyQueueRecordKey::decode(raw.handle)?;
+        let tid = TenantId::new(key.tenant_id).ok_or_else(|| {
+          RelErr::TypeMismatch(Box::from(
+            "corrupt mail_verify_queue row with zero tenant_id",
+          ))
+        })?;
+        out.push((key.due_ms, tid, key.domain_id));
       }
     }
     Ok(out)
@@ -371,18 +295,24 @@ async fn claim_due_verify_queue_once<S: KvStore + Clone>(
       let Some(mut check) =
         read_domain_check(&txn, &cols.domain_check, tenant_id, domain_id).await?
       else {
-        let stale = queue_handle(due_ms, tenant_id.get(), domain_id);
-        txn
-          .delete(sys_table_id::MAIL_VERIFY_QUEUE, &shard, &stale)
-          .await?;
+        let stale = MailVerifyQueueRecordKey {
+          bucket_id: bucket,
+          due_ms,
+          tenant_id: tenant_id.get(),
+          domain_id,
+        };
+        MailVerifyQueueRecord::remove(&mut txn, &stale).await?;
         continue;
       };
       if check.next_check_ms == 0 || check.next_check_ms > req.now_ms {
         if check.next_check_ms == 0 || due_ms != check.next_check_ms {
-          let stale = queue_handle(due_ms, tenant_id.get(), domain_id);
-          txn
-            .delete(sys_table_id::MAIL_VERIFY_QUEUE, &shard, &stale)
-            .await?;
+          let stale = MailVerifyQueueRecordKey {
+            bucket_id: bucket,
+            due_ms,
+            tenant_id: tenant_id.get(),
+            domain_id,
+          };
+          MailVerifyQueueRecord::remove(&mut txn, &stale).await?;
         }
         continue;
       }
@@ -395,16 +325,13 @@ async fn claim_due_verify_queue_once<S: KvStore + Clone>(
       // Remove any orphaned entry at `check.next_check_ms` if `due_ms` diverged, then move the
       // queue entry forward to `lease_until_ms` so leased items never block the bucket head.
       if check.next_check_ms > 0 && check.next_check_ms != due_ms {
-        let extra = queue_handle(check.next_check_ms, tenant_id.get(), domain_id);
-        if txn
-          .get(sys_table_id::MAIL_VERIFY_QUEUE, &shard, &extra, &[])
-          .await?
-          .is_some()
-        {
-          txn
-            .delete(sys_table_id::MAIL_VERIFY_QUEUE, &shard, &extra)
-            .await?;
-        }
+        let extra = MailVerifyQueueRecordKey {
+          bucket_id: bucket,
+          due_ms: check.next_check_ms,
+          tenant_id: tenant_id.get(),
+          domain_id,
+        };
+        remove_verify_queue_key(&mut txn, &extra).await?;
       }
       sync_verify_queue_in_txn(
         &mut txn,

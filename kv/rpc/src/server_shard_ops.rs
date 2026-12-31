@@ -269,21 +269,21 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
       _ => return Err(KvRpcErr::Internal("invalid lock wait policy".into())),
     };
 
-    let mut sorted_keys = req.key_li.clone();
+    let mut sorted_keys = req.key_li;
     sorted_keys.sort();
     sorted_keys.dedup();
     let mut batch_guard = self
       .pess_locks
       .begin_batch(shard, req.txn_id, sorted_keys.len());
 
-    for key in &sorted_keys {
+    for key in sorted_keys {
       let mut waiter_guard = None;
       loop {
-        let key_slice = slice::from_ref(key);
+        let key_slice = slice::from_ref(&key);
         let key_guard = self.key_gates.acquire_key_gate_li(shard.0, key_slice).await;
         let engine = self.engine_for(shard, epoch)?;
         if let IntentReadAction::Resolve(intent) =
-          check_intent_for_read(&engine, key, HlcTs::new(u64::MAX, u32::MAX))
+          check_intent_for_read(&engine, &key, HlcTs::new(u64::MAX, u32::MAX))
             .await
             .map_err(map_kv_to_rpc_err)?
           && intent.txn_id != req.txn_id
@@ -297,7 +297,7 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
           shard,
           epoch: lease_epoch,
           txn_id: req.txn_id,
-          key,
+          key: &key,
           primary: &req.primary_key,
           mode,
           wait,
@@ -312,7 +312,7 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
               wg.disarm();
             }
             drop(key_guard);
-            batch_guard.push(key.clone(), prev_mode);
+            batch_guard.push(key, prev_mode);
             break;
           }
           PessTryAcquire::NoWaitLocked => return Err(KvRpcErr::KeyLocked),
@@ -325,7 +325,7 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
               .pess_locks
               .wait_for_key(&PessWaitCtx {
                 shard,
-                key,
+                key: &key,
                 waiter_id,
                 txn_id: req.txn_id,
                 mode,
@@ -343,7 +343,7 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
               .pess_locks
               .wait_for_key(&PessWaitCtx {
                 shard,
-                key,
+                key: &key,
                 waiter_id,
                 txn_id: req.txn_id,
                 mode,

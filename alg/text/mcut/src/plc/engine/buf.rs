@@ -90,6 +90,34 @@ pub(super) struct CutState {
   pub search: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Boundary {
+  pub buf_idx: usize,
+  pub global_idx: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HanWindow {
+  pub start: usize,
+  pub end: usize,
+  pub zero_pos: usize,
+  pub safe_wrap: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MaskSub {
+  pub start_buf: usize,
+  pub width: usize,
+  pub mask: u128,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SubwordSpan {
+  pub start_byte: usize,
+  pub end_byte: usize,
+  pub char_len: usize,
+}
+
 #[inline(always)]
 pub(super) fn slice_step_i16(slice: &[i16], start: usize) -> Option<&[i16; STEP]> {
   slice

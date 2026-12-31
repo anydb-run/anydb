@@ -226,8 +226,7 @@ async fn os3_01_l0_overwrite_and_tombstone_beat_compacted_l1_in_get_and_scan() {
   let l1_meta = SstMeta::new(
     l1_id,
     1,
-    built.min_key,
-    built.max_key,
+    (built.min_key, built.max_key),
     built.bytes.len() as u64,
     built.entry_cnt,
     FilterKeyDomain::FullKey,
@@ -289,8 +288,7 @@ async fn os3_01_l1_non_overlapping_binary_search_touches_at_most_one_sst() {
     sst_li.push(SstMeta::new(
       id,
       1,
-      built.min_key,
-      built.max_key,
+      (built.min_key, built.max_key),
       built.bytes.len() as u64,
       built.entry_cnt,
       FilterKeyDomain::FullKey,

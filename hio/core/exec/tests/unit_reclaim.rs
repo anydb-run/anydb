@@ -330,10 +330,12 @@ fn idle_executor_parks_unbounded_when_live_hooks_report_no_reclaim() {
   assert!(exec.unregister_reclaim(id));
 }
 
+type ActionSlot = RefCell<Option<Box<dyn FnMut()>>>;
+
 struct DeferredHook {
   tag: &'static str,
   log: Rc<RefCell<Vec<&'static str>>>,
-  action: RefCell<Option<Box<dyn FnMut()>>>,
+  action: ActionSlot,
 }
 
 impl ReclaimHook for DeferredHook {

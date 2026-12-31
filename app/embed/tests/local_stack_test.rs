@@ -7,6 +7,7 @@ use std::{
   fmt::Display,
   fs,
   path::PathBuf,
+  pin::pin,
   process,
   task::{Context, Poll, Waker},
   time::{SystemTime, UNIX_EPOCH},
@@ -220,7 +221,7 @@ fn open_local_without_runtime_returns_no_runtime_error() -> Result<(), Box<str>>
   let fut = open_local(&dir.0, LocalCfg::default());
   let waker = Waker::noop();
   let mut cx = Context::from_waker(waker);
-  let mut pinned = Box::pin(fut);
+  let mut pinned = pin!(fut);
   let Poll::Ready(res) = pinned.as_mut().poll(&mut cx) else {
     return Err(Box::from(
       "open_local without runtime must fail immediately",

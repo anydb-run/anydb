@@ -33,13 +33,18 @@ const OBJECT_META_OVERHEAD_BYTE: u64 = 64;
 /// Rollup granularity slot storing metadata bytes and the bucket incarnation.
 const GRANULARITY_META_EXTRA: u8 = 4;
 
+/// Target S3 bucket incarnation and hour bucket for usage retirement.
+pub(super) struct RetireBucketTarget {
+  pub(super) tenant_id: TenantId,
+  pub(super) bucket_id: u64,
+  pub(super) incarnation: u64,
+  pub(super) hour_ts: u64,
+}
+
 /// Retires one S3 bucket incarnation through the shared usage store.
 pub(super) async fn retire_bucket_usage<B: KvStore + Clone + 'static>(
   kv: &B,
-  tenant_id: TenantId,
-  bucket_id: u64,
-  incarnation: u64,
-  hour_ts: u64,
+  target: RetireBucketTarget,
   budget: TimeoutBudget,
   abort: &AbortToken,
 ) -> CoreResult<bool, UsageError> {
@@ -48,13 +53,13 @@ pub(super) async fn retire_bucket_usage<B: KvStore + Clone + 'static>(
     .retire_bucket_incarnation(
       UsageCtx {
         target: UsageTarget::Engine(EngineId::S3),
-        org_id: OrgId::new(tenant_id.get()),
+        org_id: OrgId::new(target.tenant_id.get()),
         budget,
         abort,
       },
-      DatabaseId::new(bucket_id),
-      incarnation,
-      hour_ts,
+      DatabaseId::new(target.bucket_id),
+      target.incarnation,
+      target.hour_ts,
     )
     .await
 }
@@ -86,10 +91,12 @@ pub(super) async fn reconcile_s3_buckets_once<B: KvStore + Clone + 'static>(
     ensure_live(budget, abort)?;
     let applied = reconcile_active_bucket(
       kv,
-      tenant_id,
-      res.resource_id,
-      res.incarnation,
-      now_ms,
+      ActiveBucketTarget {
+        tenant_id,
+        bucket_id: res.resource_id,
+        incarnation: res.incarnation,
+        now_ms,
+      },
       budget,
       abort,
     )
@@ -103,14 +110,16 @@ pub(super) async fn reconcile_s3_buckets_once<B: KvStore + Clone + 'static>(
   Ok(count.saturating_add(swept))
 }
 
-fn ensure_live(budget: TimeoutBudget, abort: &AbortToken) -> CoreResult<(), UsageError> {
+fn ensure_live(
+  budget: TimeoutBudget,
+  abort: &AbortToken,
+) -> CoreResult<Option<DeadlineMs>, UsageError> {
   if abort.is_aborted() {
     return Err(UsageError::Canceled);
   }
-  let _ = budget
+  budget
     .effective_deadline_checked()
-    .map_err(UsageError::Base)?;
-  Ok(())
+    .map_err(UsageError::Base)
 }
 
 fn object_meta_unit(key: &str) -> u64 {
@@ -130,6 +139,40 @@ fn object_version_bucket_range(bucket_id: u64) -> (Vec<u8>, Vec<u8>) {
   (start, end)
 }
 
+async fn scan_bucket_pages<T: KvTxn>(
+  txn: &T,
+  range: (Vec<u8>, Vec<u8>),
+  deadline: Option<DeadlineMs>,
+  mut on_pair: impl FnMut(&[u8], &[u8]) -> CoreResult<(), UsageError>,
+) -> CoreResult<(), UsageError> {
+  let (mut lower, upper) = range;
+  loop {
+    if lower >= upper {
+      break;
+    }
+    let mut batch = txn
+      .scan(
+        &KeyRange::forward(lower, upper.clone(), SCAN_PAGE_CNT),
+        deadline,
+      )
+      .await
+      .map_err(UsageError::Kv)?;
+    let full_page = batch.len() == SCAN_PAGE_CNT;
+    for pair in &batch {
+      on_pair(&pair.key, &pair.val)?;
+    }
+    if !full_page {
+      break;
+    }
+    let Some(mut last) = batch.pop() else {
+      break;
+    };
+    last.key.push(0);
+    lower = last.key;
+  }
+  Ok(())
+}
+
 async fn scan_bucket_stock<T: KvTxn>(
   txn: &T,
   bucket_id: u64,
@@ -145,39 +188,25 @@ async fn scan_bucket_stock<T: KvTxn>(
     .map_err(UsageError::Kv)?
     .is_empty();
   let mut current_versions: HashMap<String, u64> = HashMap::default();
-  let (mut lower, upper) = bucket_object_range(bucket_id);
-  loop {
-    if lower >= upper {
-      break;
-    }
-    let batch = txn
-      .scan(
-        &KeyRange::forward(lower, upper.clone(), SCAN_PAGE_CNT),
-        deadline,
-      )
-      .await
-      .map_err(UsageError::Kv)?;
-    if batch.is_empty() {
-      break;
-    }
-    let batch_len = batch.len();
-    let mut last_key = Vec::new();
-    for pair in batch {
-      last_key = pair.key.clone();
+  scan_bucket_pages(
+    txn,
+    bucket_object_range(bucket_id),
+    deadline,
+    |raw_key, raw_val| {
       let Ok(S3ObjKey::ObjectCurrent {
         bucket_id: bid,
         key,
-      }) = decode_obj_key(&pair.key)
+      }) = decode_obj_key(raw_key)
       else {
-        continue;
+        return Ok(());
       };
       if bid != bucket_id {
-        continue;
+        return Ok(());
       }
       let cur: ObjectCurrentRecord =
-        icode::decode(&pair.val).map_err(|_| UsageError::CorruptValue)?;
+        icode::decode(raw_val).map_err(|_| UsageError::CorruptValue)?;
       if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_IS_TOMBSTONE) != 0 {
-        continue;
+        return Ok(());
       }
       data_byte = data_byte.saturating_add(cur.size_byte);
       meta_byte = meta_byte.saturating_add(object_meta_unit(&key));
@@ -185,82 +214,63 @@ async fn scan_bucket_stock<T: KvTxn>(
       if has_versions {
         current_versions.insert(key, cur.version_seq);
       }
-    }
-    if batch_len < SCAN_PAGE_CNT {
-      break;
-    }
-    last_key.push(0);
-    lower = last_key;
-  }
+      Ok(())
+    },
+  )
+  .await?;
   if has_versions {
-    let (mut lower, upper) = object_version_bucket_range(bucket_id);
-    loop {
-      if lower >= upper {
-        break;
-      }
-      let batch = txn
-        .scan(
-          &KeyRange::forward(lower, upper.clone(), SCAN_PAGE_CNT),
-          deadline,
-        )
-        .await
-        .map_err(UsageError::Kv)?;
-      if batch.is_empty() {
-        break;
-      }
-      let batch_len = batch.len();
-      let mut last_key = Vec::new();
-      for pair in batch {
-        last_key = pair.key.clone();
+    scan_bucket_pages(
+      txn,
+      object_version_bucket_range(bucket_id),
+      deadline,
+      |raw_key, raw_val| {
         let Ok(S3ObjKey::ObjectVersion {
           bucket_id: bid,
           key,
           seq,
           ..
-        }) = decode_obj_key(&pair.key)
+        }) = decode_obj_key(raw_key)
         else {
-          continue;
+          return Ok(());
         };
         if bid != bucket_id {
-          continue;
+          return Ok(());
         }
         let ver: ObjectVersionRecord =
-          icode::decode(&pair.val).map_err(|_| UsageError::CorruptValue)?;
+          icode::decode(raw_val).map_err(|_| UsageError::CorruptValue)?;
         if (ver.flags & ObjectVersionRecord::OBJECT_FLAG_IS_TOMBSTONE) != 0 {
-          continue;
+          return Ok(());
         }
         if current_versions.get(&key) == Some(&seq) {
-          continue;
+          return Ok(());
         }
         data_byte = data_byte.saturating_add(ver.size_byte);
         meta_byte = meta_byte.saturating_add(object_meta_unit(&key));
         obj_cnt = obj_cnt.saturating_add(1);
-      }
-      if batch_len < SCAN_PAGE_CNT {
-        break;
-      }
-      last_key.push(0);
-      lower = last_key;
-    }
+        Ok(())
+      },
+    )
+    .await?;
   }
   Ok((data_byte, meta_byte, obj_cnt))
 }
 
-async fn reconcile_active_bucket<B: KvStore + Clone + 'static>(
-  kv: &B,
+struct ActiveBucketTarget {
   tenant_id: TenantId,
   bucket_id: u64,
   incarnation: u64,
   now_ms: u64,
+}
+
+async fn reconcile_active_bucket<B: KvStore + Clone + 'static>(
+  kv: &B,
+  target: ActiveBucketTarget,
   budget: TimeoutBudget,
   abort: &AbortToken,
 ) -> CoreResult<bool, UsageError> {
-  ensure_live(budget, abort)?;
-  let deadline = budget
-    .effective_deadline_checked()
-    .map_err(UsageError::Base)?;
+  let deadline = ensure_live(budget, abort)?;
   let txn = kv.begin(deadline).await.map_err(UsageError::Kv)?;
-  let scan = scan_bucket_stock(&txn, bucket_id, deadline).await;
+  let scan = scan_bucket_stock(&txn, target.bucket_id, deadline).await;
   let rollback = txn.rollback().await;
   let (data_byte, meta_byte, obj_cnt) = scan?;
   rollback.map_err(UsageError::Kv)?;
@@ -269,14 +279,14 @@ async fn reconcile_active_bucket<B: KvStore + Clone + 'static>(
     .reconcile_bucket_incarnation(
       UsageCtx {
         target: UsageTarget::Engine(EngineId::S3),
-        org_id: OrgId::new(tenant_id.get()),
+        org_id: OrgId::new(target.tenant_id.get()),
         budget,
         abort,
       },
       BucketIncarnationReport {
-        bucket_id: DatabaseId::new(bucket_id),
-        incarnation,
-        as_of_hour: now_ms / USAGE_HOUR_MS,
+        bucket_id: DatabaseId::new(target.bucket_id),
+        incarnation: target.incarnation,
+        as_of_hour: target.now_ms / USAGE_HOUR_MS,
         data_byte,
         meta_byte,
         obj_cnt,
@@ -297,8 +307,8 @@ async fn discover_s3_resources<B: KvStore + Clone + 'static>(
   visited.insert(TenantId::ROOT.get());
   queue.push_back(TenantId::ROOT);
   while let Some(tid) = queue.pop_front() {
-    ensure_live(budget, abort)?;
-    match plane.children_of(tid).await {
+    let deadline = ensure_live(budget, abort)?;
+    match plane.children_of_with_deadline(tid, deadline).await {
       Ok(child_li) => {
         for child in child_li {
           if visited.insert(child.get()) {
@@ -307,15 +317,18 @@ async fn discover_s3_resources<B: KvStore + Clone + 'static>(
         }
       }
       Err(err) => {
+        ensure_live(budget, abort)?;
         log::debug!(
           "s3 usage reconcile skipped tenant children tenant_id={}: {err}",
           tid.get()
         );
       }
     }
-    let resource_li = match plane.resources_of(tid).await {
+    let deadline = ensure_live(budget, abort)?;
+    let resource_li = match plane.resources_of_with_deadline(tid, deadline).await {
       Ok(li) => li,
       Err(err) => {
+        ensure_live(budget, abort)?;
         log::debug!(
           "s3 usage reconcile skipped tenant resources tenant_id={}: {err}",
           tid.get()
@@ -386,9 +399,7 @@ async fn sweep_rollup_rows<B: KvStore + Clone + 'static>(
       break;
     }
     let full_page = pairs.len() == SWEEP_PAGE_CNT;
-    let mut last_key = cursor.clone();
     for pair in &pairs {
-      last_key = pair.key.clone();
       let Some((tenant_id, table_id, tag)) = parse_colocated_usage_key(&pair.key) else {
         continue;
       };
@@ -414,8 +425,11 @@ async fn sweep_rollup_rows<B: KvStore + Clone + 'static>(
       let Some(tid) = TenantId::new(tenant_id) else {
         continue;
       };
-      ensure_live(budget, abort)?;
-      match plane.get_resource(tid, row.subject_id).await {
+      let deadline = ensure_live(budget, abort)?;
+      match plane
+        .get_resource_with_deadline(tid, row.subject_id, deadline)
+        .await
+      {
         Ok(None) => {
           if retire_orphaned_rollup(kv, tid, row.subject_id, now_ms, budget, abort).await? {
             count = count.saturating_add(1);
@@ -429,10 +443,12 @@ async fn sweep_rollup_rows<B: KvStore + Clone + 'static>(
           {
             let applied = reconcile_active_bucket(
               kv,
-              tid,
-              res.resource_id,
-              res.incarnation,
-              now_ms,
+              ActiveBucketTarget {
+                tenant_id: tid,
+                bucket_id: res.resource_id,
+                incarnation: res.incarnation,
+                now_ms,
+              },
               budget,
               abort,
             )
@@ -444,6 +460,7 @@ async fn sweep_rollup_rows<B: KvStore + Clone + 'static>(
           }
         }
         Err(err) => {
+          ensure_live(budget, abort)?;
           log::debug!(
             "s3 usage reconcile skipped resource lookup tenant_id={} bucket_id={}: {err}",
             tenant_id,
@@ -455,7 +472,10 @@ async fn sweep_rollup_rows<B: KvStore + Clone + 'static>(
     if !full_page {
       break;
     }
-    cursor = next_sweep_cursor(&last_key);
+    let Some(last) = pairs.last() else {
+      break;
+    };
+    cursor = next_sweep_cursor(&last.key);
   }
   Ok(count)
 }

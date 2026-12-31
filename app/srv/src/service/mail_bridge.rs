@@ -486,6 +486,18 @@ impl<B: KvStore + CdcSource + Clone, O: ObjStore> SmtpDeliverSpi for TenantMailB
       .map_err(map_mail_kv_err)?;
     self.mail.begin_submit(meta).await
   }
+  async fn check_submit_sender(
+    &self,
+    peer: SocketAddr,
+    ehlo: &str,
+    principal: &Self::Principal,
+    sender: &str,
+  ) -> CoreResult<EnvelopeVerdict, Self::Err> {
+    self
+      .mail
+      .check_submit_sender(peer, ehlo, principal, sender)
+      .await
+  }
   async fn write_chunk(&self, tx: &mut Self::Tx, chunk: &[u8]) -> CoreResult<(), Self::Err> {
     self.mail.write_chunk(tx, chunk).await
   }
@@ -494,6 +506,9 @@ impl<B: KvStore + CdcSource + Clone, O: ObjStore> SmtpDeliverSpi for TenantMailB
   }
   async fn abort(&self, tx: Self::Tx) {
     self.mail.abort(tx).await
+  }
+  fn map_deliver_err(&self, err: &Self::Err) -> (u16, String) {
+    self.mail.map_deliver_err(err)
   }
 }
 

@@ -483,18 +483,24 @@ impl FaultPlan {
 #[derive(Clone, Copy)]
 struct OkHitExpect {
   min_hits: usize,
-  commit_max: usize,
+  commit_max_lo: usize,
+  commit_max_hi: usize,
   /// When both remote peers form the 2-of-3 quorum commit and the local disk lags,
   /// `vol_owner::find_pool_layout` probes one remote peer once after commit, yielding
-  /// `(commit_max + 1, commit_max)` (or swapped).
+  /// `(commit_max_hi + 1, commit_max_hi)` (or swapped).
   allow_fallback_probe: bool,
 }
 
 impl OkHitExpect {
   const fn exact_commit(min_hits: usize, commit_max: usize) -> Self {
+    Self::commit_window(min_hits, commit_max, commit_max)
+  }
+
+  const fn commit_window(min_hits: usize, commit_max_lo: usize, commit_max_hi: usize) -> Self {
     Self {
       min_hits,
-      commit_max,
+      commit_max_lo,
+      commit_max_hi,
       allow_fallback_probe: false,
     }
   }
@@ -534,15 +540,17 @@ async fn verify_transient_retry_cycle(
   .await?;
   let ok_min = h1.min(h2);
   let ok_max = h1.max(h2);
-  let commit_ok = ok_min >= expect.min_hits && ok_max == expect.commit_max;
-  let fallback_ok =
-    expect.allow_fallback_probe && ok_min == expect.commit_max && ok_max == expect.commit_max + 1;
+  let commit_ok =
+    ok_min >= expect.min_hits && (expect.commit_max_lo..=expect.commit_max_hi).contains(&ok_max);
+  let fallback_ok = expect.allow_fallback_probe
+    && ok_min == expect.commit_max_hi
+    && ok_max == expect.commit_max_hi + 1;
   assert!(
     commit_ok || fallback_ok,
-    "{tag_prefix}: expected recovery hits in {}..={} with max {} (fallback_probe={}), got ({h1}, {h2})",
+    "{tag_prefix}: expected recovery hits with min>={} and max in {}..={} (fallback_probe={}), got ({h1}, {h2})",
     expect.min_hits,
-    expect.commit_max,
-    expect.commit_max,
+    expect.commit_max_lo,
+    expect.commit_max_hi,
     expect.allow_fallback_probe
   );
 
@@ -598,9 +606,11 @@ fn sy1_44_ec_layout_quorum_unavailable_retries_exhausts_and_cancels() -> TestRes
       kind: FaultKind::QuorumUnavailable,
     },
     ["read pool_layout failed", "quorum unavailable"],
-    OkHitExpect::exact_commit(6, 7).with_fallback_probe(),
+    // `sync_committed_all` adds `discover_quorum` (+1) plus `repair_slot_on` (+0..=+1)
+    // on remote replicas beyond the base `6..=7` commit window.
+    OkHitExpect::commit_window(8, 8, 9).with_fallback_probe(),
   )))?;
-  assert!((7..=8).contains(&ok_max), "unexpected ok_max: {ok_max}");
+  assert!((8..=10).contains(&ok_max), "unexpected ok_max: {ok_max}");
   assert_eq!(exhaust_hits, MAX_COLD_START_ATTEMPT);
   assert_eq!(cancel_hits, 2);
   Ok(())
@@ -640,7 +650,9 @@ fn sy1_44_ec_pool_open_quorum_unavailable_and_unresolved_prepare_retry_exhaust_a
         kind: FaultKind::QuorumUnavailable,
       },
       ["PoolCluster open failed", "quorum unavailable"],
-      OkHitExpect::exact_commit(7, 8),
+      // `sync_committed_all` adds `discover_quorum` (+1) plus `repair_slot_on` (+0..=+1)
+      // on remote replicas beyond the base `7..=8` commit window.
+      OkHitExpect::commit_window(9, 9, 10),
     )
     .await?;
     let u = verify_transient_retry_cycle(
@@ -657,7 +669,12 @@ fn sy1_44_ec_pool_open_quorum_unavailable_and_unresolved_prepare_retry_exhaust_a
     .await?;
     Ok::<_, Box<dyn Error>>((q, u))
   }))?;
-  assert_eq!(quorum, (8, MAX_COLD_START_ATTEMPT, 2));
+  assert!(
+    (9..=10).contains(&quorum.0),
+    "unexpected open-quorum ok_max: {}",
+    quorum.0
+  );
+  assert_eq!((quorum.1, quorum.2), (MAX_COLD_START_ATTEMPT, 2));
   assert_eq!(unresolved, (5, MAX_COLD_START_ATTEMPT, 2));
   Ok(())
 }

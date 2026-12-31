@@ -11,8 +11,8 @@ use anydb_spi_rel::{
   TableMeta, project_spi_row, project_spi_row_with_aad, static_row_aad_key, try_encode_spi_key_col,
 };
 use anydb_spi_type::{
-  ColId, Datum, DecodedRow, IndexId, KeyBuf, KeyspaceId, RowCodec, RowKeyAad, RowScratch, TableId,
-  Tso,
+  ColId, Datum, DeadlineMs, DecodedRow, IndexId, KeyBuf, KeyspaceId, RowCodec, RowKeyAad,
+  RowScratch, TableId, Tso,
 };
 use smallvec::SmallVec;
 
@@ -21,7 +21,7 @@ use super::{
   codec::{has_null_datum, tokenize_text},
   key::{fts_key, non_unique_index_key, prefix_upper, row_key, row_prefix, unique_index_key},
 };
-use crate::{Error, SqlTxn};
+use crate::{Error, SqlTxn, SsiRelScanReq};
 
 impl<S: KvStore> SqlTxn<S> {
   /// Point-reads one raw system-table key through the active system view,
@@ -126,14 +126,14 @@ impl KvRelTable {
     range.start.extend_from_slice(start);
     let limit = u32::try_from(limit).unwrap_or(u32::MAX);
     let mut rows = txn
-      .scan_rel_scoped(
-        self.meta.is_colocated(),
-        shard.as_slice(),
-        self.meta.table_id,
-        (&range.start, &range.end),
+      .scan_rel_scoped(SsiRelScanReq {
+        colocated: self.meta.is_colocated(),
+        shard: shard.as_slice(),
+        table_id: self.meta.table_id,
+        range: (&range.start, &range.end),
         limit,
-        false,
-      )
+        reverse: false,
+      })
       .await
       .map_err(rel_error)?;
     for (key, _) in &mut rows {
@@ -200,6 +200,7 @@ pub struct KvRelScan<'a, T: KvTxn> {
   batch: KvBatch,
   cursor: usize,
   has_more: bool,
+  deadline: Option<DeadlineMs>,
 }
 
 impl<T: KvTxn> KvRelScan<'_, T> {
@@ -215,7 +216,11 @@ impl<T: KvTxn> KvRelScan<'_, T> {
       reverse: self.reverse,
       limit: self.remaining,
     };
-    let status = match self.kv_txn.scan_into(&range, &mut self.batch, None).await {
+    let status = match self
+      .kv_txn
+      .scan_into(&range, &mut self.batch, self.deadline)
+      .await
+    {
       Ok(status) => status,
       Err(KvErr::RowTooLarge) => return Err(RelErr::RowTooLarge),
       Err(err) => return Err(err.into()),
@@ -314,6 +319,7 @@ pub struct KvRelTxn<S: KvStore> {
   fence_li: Vec<ShardFence>,
   fence: SchemaFence,
   scratch: IndexScratch,
+  pub(super) deadline: Option<DeadlineMs>,
 }
 
 impl<S: KvStore> KvRelTxn<S> {
@@ -322,6 +328,7 @@ impl<S: KvStore> KvRelTxn<S> {
     state: Rc<RefCell<CatalogState>>,
     kv_txn: S::Txn,
     fence: SchemaFence,
+    deadline: Option<DeadlineMs>,
   ) -> Self {
     Self {
       kv,
@@ -330,11 +337,18 @@ impl<S: KvStore> KvRelTxn<S> {
       fence_li: Vec::new(),
       fence,
       scratch: IndexScratch::default(),
+      deadline,
     }
+  }
+  /// Overrides the KV deadline forwarded by reads, scans, and commit.
+  #[must_use]
+  pub fn with_deadline(mut self, deadline: Option<DeadlineMs>) -> Self {
+    self.deadline = deadline;
+    self
   }
   /// Reads a raw KV key at this transaction's snapshot.
   pub async fn get_raw(&self, key: &[u8]) -> RelResult<Option<Vec<u8>>> {
-    Ok(self.kv_txn.get(key, None).await?)
+    Ok(self.kv_txn.get(key, self.deadline).await?)
   }
   /// Stages a conditional raw KV put and records its shard fence.
   pub fn put_raw_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> RelResult<()> {
@@ -353,6 +367,7 @@ impl<S: KvStore> KvRelTxn<S> {
         kv: &self.kv,
         txn: &mut self.kv_txn,
         fence_li: &mut self.fence_li,
+        deadline: self.deadline,
       },
     )
   }
@@ -379,6 +394,7 @@ enum Target<'a, S: KvStore> {
     kv: &'a S,
     txn: &'a mut S::Txn,
     fence_li: &'a mut Vec<ShardFence>,
+    deadline: Option<DeadlineMs>,
   },
   Sql(&'a mut SqlTxn<S>),
 }
@@ -386,7 +402,7 @@ enum Target<'a, S: KvStore> {
 impl<S: KvStore> Target<'_, S> {
   async fn get(&mut self, key: &[u8]) -> RelResult<Option<Vec<u8>>> {
     match self {
-      Self::Kv { txn, .. } => Ok(txn.get(key, None).await?),
+      Self::Kv { txn, deadline, .. } => Ok(txn.get(key, *deadline).await?),
       Self::Sql(txn) => txn.system_view().get(key).await.map_err(rel_error),
     }
   }
@@ -399,7 +415,9 @@ impl<S: KvStore> Target<'_, S> {
     value: Option<&[u8]>,
   ) -> RelResult<()> {
     match self {
-      Self::Kv { kv, txn, fence_li } => {
+      Self::Kv {
+        kv, txn, fence_li, ..
+      } => {
         record_fence(*kv, fence_li, key.as_slice())?;
         match value {
           Some(value) => txn.put(key.into_vec(), value.to_vec())?,
@@ -429,52 +447,51 @@ struct IndexScratch {
 }
 
 impl IndexScratch {
-  fn prepare_put_index_ops(
+  fn collect_index_keys(
     &mut self,
     meta: &TableMeta,
-    shard: &[u8],
-    handle: &[u8],
-    row_val: &[u8],
-  ) -> RelResult<(UniqueProbeLi, IndexStageLi)> {
-    let decoded = decode_row_into(row_val, meta, shard, handle, &mut self.row_scratch)?;
-    let mut probes: UniqueProbeLi = SmallVec::new();
-    let mut entries: IndexStageLi = SmallVec::new();
+    ctx: IndexKeyCtx<'_>,
+    raw: &[u8],
+    for_delete: bool,
+    mut on_key: impl FnMut(&IndexMeta, KeyBuf, bool),
+  ) -> RelResult<()> {
+    let decoded = decode_row_into(raw, meta, ctx.shard, ctx.handle, &mut self.row_scratch)?;
     if meta.index_li.is_empty() {
-      return Ok((probes, entries));
+      return Ok(());
     }
-    let colocated = meta.is_colocated();
-    let fixed8 = matches!(meta.handle, HandleLayout::IntPk(_));
     let mut datums: SmallVec<[Datum<'_>; 8]> = SmallVec::new();
     for idx in &meta.index_li {
-      if !idx.state.maintains_write() {
+      let active = if for_delete {
+        idx.state.maintains_delete()
+      } else {
+        idx.state.maintains_write()
+      };
+      if !active {
         continue;
       }
       if idx.kind.is_gin() {
         for col_id in &idx.key_col_li {
           if let Some(Datum::Text(text)) = decoded.get(*col_id) {
             for tok in tokenize_text(text) {
-              let fkey = fts_key(colocated, shard, meta.table_id, idx.index_id, &tok, handle)?;
-              entries.push((fkey, false));
+              let fkey = fts_key(
+                ctx.colocated,
+                ctx.shard,
+                meta.table_id,
+                idx.index_id,
+                &tok,
+                ctx.handle,
+              )?;
+              on_key(idx, fkey, false);
             }
           }
         }
         continue;
       }
-      let ctx = IndexKeyCtx {
-        colocated,
-        fixed8,
-        shard,
-        table: meta.table_id,
-        handle,
-      };
       let (entry_key, is_unique) =
         build_index_key_borrowed(ctx, idx, &decoded, &mut datums, &mut self.key_scratch)?;
-      if is_unique {
-        probes.push((idx.index_id, entry_key.clone()));
-      }
-      entries.push((entry_key, is_unique));
+      on_key(idx, entry_key, is_unique);
     }
-    Ok((probes, entries))
+    Ok(())
   }
 
   fn prepare_old_index_deletes(
@@ -485,39 +502,10 @@ impl IndexScratch {
     old_val: &[u8],
   ) -> RelResult<SmallVec<[KeyBuf; 4]>> {
     let mut delete_keys: SmallVec<[KeyBuf; 4]> = SmallVec::new();
-    let decoded = decode_row_into(old_val, meta, shard, handle, &mut self.row_scratch)?;
-    if meta.index_li.is_empty() {
-      return Ok(delete_keys);
-    }
-    let colocated = meta.is_colocated();
-    let fixed8 = matches!(meta.handle, HandleLayout::IntPk(_));
-    let mut datums: SmallVec<[Datum<'_>; 8]> = SmallVec::new();
-    for idx in &meta.index_li {
-      if !idx.state.maintains_delete() {
-        continue;
-      }
-      if idx.kind.is_gin() {
-        for col_id in &idx.key_col_li {
-          if let Some(Datum::Text(text)) = decoded.get(*col_id) {
-            for tok in tokenize_text(text) {
-              let fkey = fts_key(colocated, shard, meta.table_id, idx.index_id, &tok, handle)?;
-              delete_keys.push(fkey);
-            }
-          }
-        }
-        continue;
-      }
-      let ctx = IndexKeyCtx {
-        colocated,
-        fixed8,
-        shard,
-        table: meta.table_id,
-        handle,
-      };
-      let (entry_key, _) =
-        build_index_key_borrowed(ctx, idx, &decoded, &mut datums, &mut self.key_scratch)?;
+    let ctx = IndexKeyCtx::new(meta, shard, handle);
+    self.collect_index_keys(meta, ctx, old_val, true, |_, entry_key, _| {
       delete_keys.push(entry_key);
-    }
+    })?;
     Ok(delete_keys)
   }
 
@@ -551,9 +539,19 @@ impl IndexScratch {
       Some(old) => self.prepare_old_index_deletes(meta, shard.as_slice(), row.handle, &old)?,
       None => SmallVec::new(),
     };
-    let (probes, entries) =
-      self.prepare_put_index_ops(meta, shard.as_slice(), row.handle, row.val)?;
-    for (idx_id, ukey) in probes {
+    let mut probes: UniqueProbeLi = SmallVec::new();
+    let mut entries: IndexStageLi = SmallVec::new();
+    let ctx = IndexKeyCtx::new(meta, shard.as_slice(), row.handle);
+    self.collect_index_keys(meta, ctx, row.val, false, |idx, entry_key, is_unique| {
+      if is_unique {
+        probes.push((idx.index_id, entries.len()));
+      }
+      entries.push((entry_key, is_unique));
+    })?;
+    for (idx_id, entry_idx) in probes {
+      let Some((ukey, _)) = entries.get(entry_idx) else {
+        continue;
+      };
       if let Some(existing) = target.get(ukey.as_slice()).await?
         && existing.as_slice() != row.handle
       {
@@ -594,7 +592,7 @@ impl IndexScratch {
   }
 }
 
-type UniqueProbeLi = SmallVec<[(IndexId, KeyBuf); 4]>;
+type UniqueProbeLi = SmallVec<[(IndexId, usize); 4]>;
 type IndexStageLi = SmallVec<[(KeyBuf, bool); 4]>;
 
 fn decode_row_into<'a>(
@@ -621,20 +619,29 @@ fn collect_key_datums<'a>(
 ) {
   out.clear();
   for &col_id in col_li {
-    let datum = match decoded.get(col_id) {
-      Some(d) => d,
-      None => Datum::Null,
-    };
-    out.push(datum);
+    out.push(decoded.get(col_id).unwrap_or(Datum::Null));
   }
 }
 
+#[derive(Clone, Copy)]
 struct IndexKeyCtx<'a> {
   colocated: bool,
   fixed8: bool,
   shard: &'a [u8],
   table: TableId,
   handle: &'a [u8],
+}
+
+impl<'a> IndexKeyCtx<'a> {
+  fn new(meta: &TableMeta, shard: &'a [u8], handle: &'a [u8]) -> Self {
+    Self {
+      colocated: meta.is_colocated(),
+      fixed8: matches!(meta.handle, HandleLayout::IntPk(_)),
+      shard,
+      table: meta.table_id,
+      handle,
+    }
+  }
 }
 
 fn build_index_key_borrowed<'a>(
@@ -692,25 +699,23 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
       table,
       handle.as_slice(),
     )?;
-    match self.kv_txn.get(rkey.as_slice(), None).await? {
-      Some(val) => {
-        let projected = if col_li.is_empty() {
-          val
-        } else if meta.kind == TableKind::Static {
-          let kv_key = static_row_aad_key(table, shard.as_slice(), handle.as_slice())?;
-          let aad = RowKeyAad::new(KeyspaceId::default(), kv_key.as_slice());
-          project_spi_row_with_aad(&val, col_li, aad)?
-        } else {
-          project_spi_row(&val, col_li)?
-        };
-        Ok(Some(RowBuf::from_part(
-          shard.as_slice(),
-          handle.as_slice(),
-          &projected,
-        )?))
-      }
-      None => Ok(None),
-    }
+    let Some(val) = self.kv_txn.get(rkey.as_slice(), self.deadline).await? else {
+      return Ok(None);
+    };
+    let projected = if col_li.is_empty() {
+      val
+    } else if meta.kind == TableKind::Static {
+      let kv_key = static_row_aad_key(table, shard.as_slice(), handle.as_slice())?;
+      let aad = RowKeyAad::new(KeyspaceId::default(), kv_key.as_slice());
+      project_spi_row_with_aad(&val, col_li, aad)?
+    } else {
+      project_spi_row(&val, col_li)?
+    };
+    Ok(Some(RowBuf::from_part(
+      shard.as_slice(),
+      handle.as_slice(),
+      &projected,
+    )?))
   }
 
   async fn scan(&self, table: TableId, range: &RowRange) -> RelResult<Self::Scan<'_>> {
@@ -740,6 +745,7 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
       batch: KvBatch::new(),
       cursor: 0,
       has_more: range.limit > 0,
+      deadline: self.deadline,
     })
   }
 
@@ -772,7 +778,7 @@ impl<S: KvStore> RelTxn for KvRelTxn<S> {
     if self.fence_li.is_empty() {
       self.fence_li.push(self.kv.shard_fence(&[])?);
     }
-    Ok(self.kv_txn.commit(&self.fence_li, None).await?)
+    Ok(self.kv_txn.commit(&self.fence_li, self.deadline).await?)
   }
 
   async fn rollback(self) -> RelResult<()> {

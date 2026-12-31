@@ -535,8 +535,7 @@ fn os5_21_sweep_scope_if_manifest_fences_gc_pending_delete_and_put() -> TestResu
     manifest.sst_li = vec![SstMeta::new(
       5,
       0,
-      b"a".to_vec(),
-      b"z".to_vec(),
+      (b"a".to_vec(), b"z".to_vec()),
       64,
       1,
       FilterKeyDomain::FullKey,
@@ -585,8 +584,7 @@ fn os5_21_sweep_scope_if_manifest_fences_gc_pending_delete_and_put() -> TestResu
     manifest.sst_li.push(SstMeta::new(
       1,
       0,
-      b"a".to_vec(),
-      b"b".to_vec(),
+      (b"a".to_vec(), b"b".to_vec()),
       64,
       1,
       FilterKeyDomain::FullKey,
@@ -594,8 +592,7 @@ fn os5_21_sweep_scope_if_manifest_fences_gc_pending_delete_and_put() -> TestResu
     manifest.sst_li.push(SstMeta::new(
       2,
       0,
-      b"c".to_vec(),
-      b"d".to_vec(),
+      (b"c".to_vec(), b"d".to_vec()),
       64,
       1,
       FilterKeyDomain::FullKey,

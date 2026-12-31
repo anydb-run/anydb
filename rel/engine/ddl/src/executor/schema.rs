@@ -154,8 +154,10 @@ impl<B: KvStore, W: LocalWatermarkSource> DdlExecutor<B, W> {
         .iter()
         .any(|lease| self.lease_maybe_lag(lease, fence.epoch, local_commit));
       if !maybe_lag {
-        let id_li: HashSet<u64> = lease_li.iter().map(|lease| lease.node_id.get()).collect();
-        self.prune_node_watch(&id_li);
+        if !self.node_watch_li.borrow().is_empty() {
+          let id_li: HashSet<u64> = lease_li.iter().map(|lease| lease.node_id.get()).collect();
+          self.prune_node_watch(&id_li);
+        }
         return Ok(());
       }
       let (ts, now_ms) = if let Some(clock) = clock.as_ref() {

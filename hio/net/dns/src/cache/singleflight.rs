@@ -92,7 +92,7 @@ impl<K: Eq + Hash, V: Clone> Default for Singleflight<K, V> {
 }
 
 impl<K: Eq + Hash, V: Clone> Singleflight<K, V> {
-  /// Creates an empty singleflight table bounded by [`DEFAULT_MAX_KEYS`].
+  /// Creates an empty singleflight table bounded by `DEFAULT_MAX_KEYS`.
   pub fn new() -> Self {
     Self::with_max_keys(DEFAULT_MAX_KEYS)
   }

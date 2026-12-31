@@ -189,21 +189,27 @@ struct FaultKvTxn {
   scanned_rows: Rc<Cell<usize>>,
 }
 
+macro_rules! fwd_async {
+  ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+    $(async fn $name(&self, $($arg: $ty),*) -> $ret { self.inner.$name($($arg),*).await })*
+  };
+}
+
+macro_rules! fwd_sync {
+  ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+    $(fn $name(&mut self, $($arg: $ty),*) -> $ret { self.inner.$name($($arg),*) })*
+  };
+}
+
 impl KvTxn for FaultKvTxn {
   fn start_ts(&self) -> HlcTs {
     self.inner.start_ts()
   }
 
-  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
-    self.inner.get(key, deadline).await
-  }
-
-  async fn batch_get(
-    &self,
-    key_li: &[&[u8]],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.batch_get(key_li, deadline).await
+  fwd_async! {
+    get(key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>>;
+    batch_get(key_li: &[&[u8]], deadline: Option<DeadlineMs>) -> KvResult<Vec<Option<Vec<u8>>>>;
+    scan_into(range: &SpiKeyRange, out: &mut KvBatch, deadline: Option<DeadlineMs>) -> KvResult<ScanStatus>;
   }
 
   async fn scan(&self, range: &SpiKeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
@@ -214,28 +220,11 @@ impl KvTxn for FaultKvTxn {
     Ok(pairs)
   }
 
-  async fn scan_into(
-    &self,
-    range: &SpiKeyRange,
-    out: &mut KvBatch,
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<ScanStatus> {
-    self.inner.scan_into(range, out, deadline).await
-  }
-  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
-    self.inner.put(key, val)
-  }
-
-  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
-    self.inner.put_cond(key, val, cond)
-  }
-
-  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
-    self.inner.delete(key)
-  }
-
-  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
-    self.inner.delete_cond(key, cond)
+  fwd_sync! {
+    put(key: Vec<u8>, val: Vec<u8>) -> KvResult<()>;
+    put_cond(key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()>;
+    delete(key: Vec<u8>) -> KvResult<()>;
+    delete_cond(key: Vec<u8>, cond: WriteCond) -> KvResult<()>;
   }
 
   fn set_txn_source(&mut self, txn_source: u64) {
@@ -285,30 +274,13 @@ impl KvStore for FaultKvStore {
     self.inner.shard_fence(key)
   }
 
-  async fn get(
-    &self,
-    key: &[u8],
-    ts: Option<HlcTs>,
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<Option<Vec<u8>>> {
-    self.inner.get(key, ts, deadline).await
-  }
-  async fn get_versioned(
-    &self,
-    key: &[u8],
-    ts: Option<HlcTs>,
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<Option<anydb_spi_kv::VersionedVal>> {
-    self.inner.get_versioned(key, ts, deadline).await
-  }
-
-  async fn batch_get(
-    &self,
-    key_li: &[&[u8]],
-    ts: Option<HlcTs>,
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.batch_get(key_li, ts, deadline).await
+  fwd_async! {
+    get(key: &[u8], ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>>;
+    get_versioned(key: &[u8], ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Option<anydb_spi_kv::VersionedVal>>;
+    batch_get(key_li: &[&[u8]], ts: Option<HlcTs>, deadline: Option<DeadlineMs>) -> KvResult<Vec<Option<Vec<u8>>>>;
+    scan_into(range: &SpiKeyRange, ts: Option<HlcTs>, out: &mut KvBatch, deadline: Option<DeadlineMs>) -> KvResult<ScanStatus>;
+    write_batch(fence_li: &[anydb_spi_kv::ShardFence], item_li: &[WriteItem], deadline: Option<DeadlineMs>) -> KvResult<HlcTs>;
+    delete_range(fence_li: &[anydb_spi_kv::ShardFence], start: &[u8], end: &[u8], deadline: Option<DeadlineMs>) -> KvResult<u64>;
   }
 
   async fn scan(
@@ -322,38 +294,6 @@ impl KvStore for FaultKvStore {
       .scanned_rows
       .set(self.scanned_rows.get().saturating_add(pairs.len()));
     Ok(pairs)
-  }
-
-  async fn scan_into(
-    &self,
-    range: &SpiKeyRange,
-    ts: Option<HlcTs>,
-    out: &mut KvBatch,
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<ScanStatus> {
-    self.inner.scan_into(range, ts, out, deadline).await
-  }
-
-  async fn write_batch(
-    &self,
-    fence_li: &[anydb_spi_kv::ShardFence],
-    item_li: &[WriteItem],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<HlcTs> {
-    self.inner.write_batch(fence_li, item_li, deadline).await
-  }
-
-  async fn delete_range(
-    &self,
-    fence_li: &[anydb_spi_kv::ShardFence],
-    start: &[u8],
-    end: &[u8],
-    deadline: Option<DeadlineMs>,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .delete_range(fence_li, start, end, deadline)
-      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

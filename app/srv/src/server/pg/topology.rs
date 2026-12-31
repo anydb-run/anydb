@@ -140,12 +140,14 @@ pub(super) async fn boot_pg_core_backend(
   if let Some(witness_handle) = node::boot_node_witness_with_relay_and_cluster_identity(
     cfg,
     roles,
-    node_id,
-    core_idx,
-    Some(mesh.witness.clone()),
-    node_obj
-      .as_ref()
-      .and_then(|store| store.stable_cluster_identity()),
+    node::WitnessBootOpts {
+      node_id,
+      core_idx,
+      relay: Some(mesh.witness.clone()),
+      cluster_identity: node_obj
+        .as_ref()
+        .and_then(|store| store.stable_cluster_identity()),
+    },
     stop,
   )
   .await?
@@ -531,6 +533,8 @@ fn topology_until_impl(
 
   let cancel_recv_li = buses.cancel_recv_li;
   let peer_db_slot_li = buses.peer_db_slot_li;
+  let auth_inval_rx_slots = buses.auth_inval_rx_slots;
+  let auth_inval_ctrl_slot = buses.auth_inval_ctrl_slot;
   let core_boot_rx_slots = buses.core_boot_rx_slots;
   let src_tx = buses.src_tx;
   let stat_tx = buses.coord.stat_tx().clone();
@@ -542,14 +546,18 @@ fn topology_until_impl(
     let local_opt = idx.checked_sub(1);
     let stop_tx_li = stop_tx_share.clone();
     let inputs_res: Result<SqlWorkerInputs> = (|| {
-      let (cancel, peer_db, handoff) = match local_opt {
+      let (cancel, peer_db, auth_inval_rx, handoff) = match local_opt {
         Some(local) => (
           Some(take_slot(&cancel_recv_li, local, "cancel")?),
           Some(take_slot(&peer_db_slot_li, local, "peer_db")?),
+          Some(take_slot(&auth_inval_rx_slots, local, "auth_inval_rx")?),
           Some(take_slot(&core_boot_rx_slots, local, "core_boot_handoff")?),
         ),
-        None => (None, None, None),
+        None => (None, None, None, None),
       };
+      let pg_auth_inval = (local_opt == Some(0))
+        .then(|| take_single(&auth_inval_ctrl_slot, "pg_auth_inval"))
+        .transpose()?;
       let boot_ready = (local_opt == Some(0))
         .then(|| take_single(&boot_ready_slot, "boot_ready"))
         .transpose()?;
@@ -572,6 +580,8 @@ fn topology_until_impl(
         route: coord_worker.take_control(local_opt),
         cancel,
         peer_db,
+        auth_inval_rx,
+        pg_auth_inval,
         handoff,
         src_tx: src_tx.clone(),
         stat_tx: stat_tx.clone(),

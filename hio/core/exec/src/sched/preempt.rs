@@ -7,13 +7,12 @@ use core::{
   future::Future,
   marker::PhantomData,
   pin::Pin,
-  task::{Context, Poll},
+  task::{Context, Poll, Waker},
 };
 #[cfg(feature = "std")]
 use std::time::Instant;
 
 use crate::{
-  exec::is_root_waker,
   task::{FLAG_YIELD_FIFO, current_polled_task, slot_flag_get, slot_flag_set},
   tls,
   waker::local_waker_hdr,
@@ -277,6 +276,17 @@ pub fn need_preempt() -> bool {
   tls::with_state(|state| preempt_need(state.preempt())).unwrap_or(false)
 }
 
+/// Returns `true` if `waker` is a no-op waker.
+///
+/// `core::task::Waker::noop()` promotes a `const` `RawWakerVTable` per CGU/crate,
+/// so `will_wake(Waker::noop())` returns `false` across crate boundaries;
+/// checking `waker.data().is_null()` identifies `Waker::noop()` reliably
+/// (all real executor and test wakers carry a non-null pointer).
+#[inline]
+fn is_noop_waker(waker: &Waker) -> bool {
+  waker.will_wake(Waker::noop()) || waker.data().is_null()
+}
+
 /// Cooperatively yields back to the core scheduler only when the active time
 /// slice has expired.
 #[inline]
@@ -313,11 +323,11 @@ impl Future for MaybeYield {
     if !expired {
       return Poll::Ready(());
     }
-    // The trigger may only be consumed by a target that can actually yield.
-    // Polling with a foreign waker (for example `Waker::noop`) must leave the
-    // preemption state intact so the next real task still observes it.
+    // The trigger may only be consumed when the future can be re-scheduled.
+    // Polling with `Waker::noop()` outside any task cannot re-schedule and must
+    // leave the preemption state intact so the next real task still observes it.
     let hdr = local_waker_hdr(cx.waker()).or_else(current_polled_task);
-    if hdr.is_none() && !is_root_waker(cx.waker()) {
+    if hdr.is_none() && is_noop_waker(cx.waker()) {
       return Poll::Ready(());
     }
     this.yielded = true;
@@ -331,9 +341,9 @@ impl Future for MaybeYield {
     if let Some(hdr) = hdr {
       slot_flag_set(hdr, slot_flag_get(hdr) | FLAG_YIELD_FIFO);
     }
-    // A root future has no task header to requeue, so waking its own waker is
-    // the yield: the drive step then runs queued tasks before the root is
-    // polled again, and the second poll of this future reports `Ready`.
+    // A root future or combinator slot has no task header to requeue, so
+    // waking its own waker is the yield: the loop or combinator then polls
+    // sibling or queued work before the second poll of this future reports `Ready`.
     cx.waker().wake_by_ref();
     Poll::Pending
   }

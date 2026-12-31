@@ -195,8 +195,7 @@ fn sy1_42_compact_worker_safe_gc_deletes_obsolete_sst_and_honors_grace_window() 
       sst_li: vec![SstMeta::new(
         2,
         1,
-        b"a".to_vec(),
-        b"z".to_vec(),
+        (b"a".to_vec(), b"z".to_vec()),
         64,
         1,
         FilterKeyDomain::FullKey,

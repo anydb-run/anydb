@@ -243,33 +243,11 @@ fn hyperconverged_obj_kv_s3_compact_gates_before_init_and_isolates_tenants() {
   }
 
   send_uds_init(&sock_path);
-  let mut ready = false;
-  let mut last_probe = String::from("no healthz attempt");
-  // Exceed `QUERY_GATEWAY_COVERAGE_TIMEOUT` (15s) so loaded debug runs never trip prematurely.
-  for _ in 0..1000 {
-    assert!(
-      !handle.is_finished(),
-      "generic multicore S3 node exited before becoming ready on {s3_addr}"
-    );
-    match http_roundtrip(
-      admin_addr,
-      &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
-    ) {
-      Ok(resp) if resp.starts_with("HTTP/1.1 200") => {
-        if TcpStream::connect(s3_addr).is_ok() {
-          ready = true;
-          break;
-        }
-        last_probe = format!("healthz=200 but s3_addr connect failed; resp={resp:?}");
-      }
-      Ok(resp) => last_probe = format!("healthz={resp:?}"),
-      Err(err) => last_probe = format!("healthz err={err}"),
-    }
-    sleep(Duration::from_millis(25));
-  }
-  assert!(
-    ready,
-    "hyperconverged Obj+Kv+S3+Compact did not open /healthz and {s3_addr}: {last_probe}"
+  wait_s3_ready(
+    admin_addr,
+    s3_addr,
+    &handle,
+    "hyperconverged Obj+Kv+S3+Compact",
   );
   assert!(
     dir.join("obj-core-0").exists(),
@@ -661,6 +639,46 @@ fn ul1_33_generic_topology_routes_s3_across_three_cores() {
 }
 
 #[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
+fn wait_s3_ready(
+  admin_addr: SocketAddr,
+  s3_addr: SocketAddr,
+  handle: &JoinHandle<SrvResult<()>>,
+  label: &str,
+) {
+  use core::time::Duration;
+  use std::{net::TcpStream, thread::sleep};
+
+  let mut ready = false;
+  let mut last_probe = String::from("no healthz attempt");
+  // Exceed `QUERY_GATEWAY_COVERAGE_TIMEOUT` (15s) across multi-core QUIC boot and readiness barrier.
+  for _ in 0..1000 {
+    assert!(
+      !handle.is_finished(),
+      "{label} exited before becoming ready on {s3_addr}"
+    );
+    match http_roundtrip(
+      admin_addr,
+      &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
+    ) {
+      Ok(resp) if resp.starts_with("HTTP/1.1 200") => {
+        if TcpStream::connect(s3_addr).is_ok() {
+          ready = true;
+          break;
+        }
+        last_probe = format!("healthz=200 but s3_addr connect failed; resp={resp:?}");
+      }
+      Ok(resp) => last_probe = format!("healthz={resp:?}"),
+      Err(err) => last_probe = format!("healthz err={err}"),
+    }
+    sleep(Duration::from_millis(25));
+  }
+  assert!(
+    ready,
+    "{label} did not become ready on {s3_addr}: {last_probe}"
+  );
+}
+
+#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-s3"))]
 fn check_generic_multicore_s3(workers: usize) -> (usize, usize) {
   use core::time::Duration;
   use std::{
@@ -668,7 +686,7 @@ fn check_generic_multicore_s3(workers: usize) -> (usize, usize) {
     fs,
     io::{Read, Write},
     net::{Shutdown as StdShutdown, TcpStream},
-    thread::{Builder as ThreadBuilder, sleep},
+    thread::Builder as ThreadBuilder,
   };
 
   let backing = BackingStorage::spawn("generic_mc_s3_bk");
@@ -703,34 +721,7 @@ fn check_generic_multicore_s3(workers: usize) -> (usize, usize) {
     .spawn(move || run_generic_topology_until_unpinned(cfg, stop_rx))
     .expect("spawn generic multicore s3");
 
-  let mut ready = false;
-  let mut last_probe = String::from("no healthz attempt");
-  // Exceed `QUERY_GATEWAY_COVERAGE_TIMEOUT` (15s) across multi-core QUIC boot and readiness barrier.
-  for _ in 0..1000 {
-    assert!(
-      !handle.is_finished(),
-      "generic multicore S3 node exited before becoming ready on {s3_addr}"
-    );
-    match http_roundtrip(
-      admin_addr,
-      &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
-    ) {
-      Ok(resp) if resp.starts_with("HTTP/1.1 200") => {
-        if TcpStream::connect(s3_addr).is_ok() {
-          ready = true;
-          break;
-        }
-        last_probe = format!("healthz=200 but s3_addr connect failed; resp={resp:?}");
-      }
-      Ok(resp) => last_probe = format!("healthz={resp:?}"),
-      Err(err) => last_probe = format!("healthz err={err}"),
-    }
-    sleep(Duration::from_millis(25));
-  }
-  assert!(
-    ready,
-    "generic multicore S3 node did not become ready on {s3_addr}: {last_probe}"
-  );
+  wait_s3_ready(admin_addr, s3_addr, &handle, "generic multicore S3 node");
 
   let mut req_ids = BTreeSet::new();
   let mut core_prefixes = BTreeSet::new();

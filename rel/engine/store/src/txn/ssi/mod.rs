@@ -48,6 +48,23 @@ use super::{
 
 /// Exclusive key-range bounds `[begin, end)` for multi-page scoped scans.
 pub type ScanRangeBound = (Vec<u8>, Vec<u8>);
+
+/// Bounded scan request for one R03 `(colocated, shard, table_id)` table.
+#[derive(Debug, Clone, Copy)]
+pub struct SsiRelScanReq<'a> {
+  /// Whether the table uses shard-colocated key prefixes.
+  pub colocated: bool,
+  /// Shard key prefix bytes.
+  pub shard: &'a [u8],
+  /// Target R03 table identifier.
+  pub table_id: TableId,
+  /// Half-open `[begin, end)` KV key bounds.
+  pub range: (&'a [u8], &'a [u8]),
+  /// Maximum number of rows to return.
+  pub limit: u32,
+  /// Scan direction (`true` for descending).
+  pub reverse: bool,
+}
 use crate::{
   error::{Error, Result},
   scope::{
@@ -305,19 +322,18 @@ impl<B: KvStore> SqlTxn<B> {
     Ok(())
   }
 
-  /// Scans `[range.0, range.1)` inside one R03 `(colocated, shard, table_id)` table,
+  /// Scans `[req.range.0, req.range.1)` inside one R03 `(colocated, shard, table_id)` table,
   /// validating table bounds and registering exact SSI range epochs when serializable.
-  pub async fn scan_rel_scoped(
-    &mut self,
-    colocated: bool,
-    shard: &[u8],
-    table_id: TableId,
-    range: (&[u8], &[u8]),
-    limit: u32,
-    reverse: bool,
-  ) -> Result<PairLi> {
+  pub async fn scan_rel_scoped(&mut self, req: SsiRelScanReq<'_>) -> Result<PairLi> {
     self.guard()?;
-    let (begin, end) = range;
+    let SsiRelScanReq {
+      colocated,
+      shard,
+      table_id,
+      range: (begin, end),
+      limit,
+      reverse,
+    } = req;
     if !end.is_empty() && begin >= end {
       return Ok(Vec::new());
     }

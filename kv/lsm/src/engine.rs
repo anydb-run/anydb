@@ -10,12 +10,12 @@ use std::{
 
 use anydb_cache_hybrid::HybridCache;
 use anydb_kv_format::{
-  FilterKeyDomain, FormatErr, Manifest, ManifestCheckpoint, ShardBackupSpanMeta, SstMeta,
-  VersionEdit, WalOp, WalRecord,
+  FilterKeyDomain, Manifest, ManifestCheckpoint, ShardBackupSpanMeta, SstMeta, VersionEdit, WalOp,
+  WalRecord,
 };
 use anydb_obj_common::RetryingObj;
 use anydb_spi_cache::{BlockCache, CacheStat};
-use anydb_spi_obj::{ObjStore, ObjStreamStore};
+use anydb_spi_obj::{MAX_SMALL_OBJ_BYTE, ObjStore, ObjStreamStore};
 use anydb_spi_type::Epoch;
 use hio_cache::CacheStats;
 use hio_sync::{Mutex, Notify};
@@ -25,19 +25,28 @@ use ihash::{HashSet, HashSetExt};
 use crate::{
   config::{AsyncLossWindow, DurabilityMode, LsmCfg, TierStatSnapshot},
   error::{LsmErr, LsmResult},
-  group::{validate_wal_ops, wait_snapshot_unblocked},
+  group::{validate_wal_ops, wait_snapshot_keys_unblocked, wait_snapshot_unblocked},
   group_commit::{
-    CommitTsGuard, FlushBusyGuard, InFlightFlush, Inner, LsmState, flush_wal_inner,
-    spawn_bg_wal_flusher, submit_sync_write, wait_sync_wal_io_idle,
+    CommitTsGuard, Inner, LsmState, flush_wal_inner, spawn_bg_wal_flusher, submit_sync_write,
+    validate_engine_write, wait_sync_wal_io_idle,
   },
   level_view::{LevelView, LevelViewStats, ManifestHead, validate_edit_against_state},
-  persist::{
-    prune_obsolete_edits, prune_wal_spans, publish_version_edit, seed_wal_spans, wal_replay_seq_for,
-  },
+  persist::{prune_obsolete_edits, publish_version_edit, seed_wal_spans},
   replay::{ReplayOut, replay_wal},
-  sst_domain::{OpenedManifest, build_compaction_edit, open_manifest, verify_compaction_domain},
-  sst_stream::write_sst_once,
+  sst_domain::{
+    CompactionBase, OpenedManifest, build_compaction_edit, open_manifest, verify_compaction_domain,
+  },
+  sst_stream::flush_l0_inner,
 };
+
+#[inline]
+fn clamp_wal_obj_max_bytes(stream_cap: Option<u64>) -> usize {
+  stream_cap.map_or(MAX_SMALL_OBJ_BYTE, |cap| {
+    usize::try_from(cap)
+      .unwrap_or(usize::MAX)
+      .min(MAX_SMALL_OBJ_BYTE)
+  })
+}
 
 /// Single-threaded SlateDB-style LSM engine backed by object storage and hybrid block cache.
 pub struct LsmEngine<O, D, C = HybridCache<D>> {
@@ -69,9 +78,15 @@ impl<O: ObjStore + 'static, D: FsExtDriver> LsmEngine<O, D, HybridCache<D>> {
 
 impl<O: ObjStore + 'static, D, C: BlockCache + 'static> LsmEngine<O, D, C> {
   /// Fences `cfg.scope` at `cfg.epoch`, loads the latest Manifest, and replays WAL segments.
-  pub async fn open_with_cache(cfg: LsmCfg, obj: O, cache: C) -> LsmResult<Self> {
+  pub async fn open_with_cache(mut cfg: LsmCfg, obj: O, cache: C) -> LsmResult<Self> {
     cfg.validate()?;
     let obj = RetryingObj::new(obj);
+    let stream_obj_cap = obj.max_stream_obj_bytes();
+    if let Some(cap) = stream_obj_cap {
+      cfg.sst_max_bytes = cfg.sst_max_bytes.min(cap);
+    }
+    let wal_obj_max_bytes = clamp_wal_obj_max_bytes(stream_obj_cap);
+    cfg.wal_group_max_bytes = cfg.wal_group_max_bytes.min(wal_obj_max_bytes.max(1));
     let opened = open_manifest(&obj, &cfg).await?;
     let replayed = replay_wal(
       &obj,
@@ -125,9 +140,11 @@ impl<O: ObjStore + 'static, D, C: BlockCache + 'static> LsmEngine<O, D, C> {
     if cfg.wal_seg_cache.is_some() {
       wal_seg_cache.evict_shard(cfg.shard_id);
     }
+    let wal_obj_max_bytes = clamp_wal_obj_max_bytes(obj.max_stream_obj_bytes());
     Self {
       inner: Rc::new(Inner {
         cfg,
+        wal_obj_max_bytes,
         obj,
         cache,
         wal_gate: Mutex::new(()),
@@ -135,7 +152,7 @@ impl<O: ObjStore + 'static, D, C: BlockCache + 'static> LsmEngine<O, D, C> {
         in_flight_commits: Rc::default(),
         tier_stats: RefCell::new(TierStatSnapshot::default()),
         wal_io_notify: Notify::new(),
-        bp_notify: Notify::new(),
+        bp_notify: Rc::new(Notify::new()),
         leader_notify: Notify::new(),
         bg_wal_spawn: Cell::new(None),
         state: RefCell::new(LsmState {
@@ -282,12 +299,18 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
     let _flush_guard = self.inner.flush_gate.lock().await;
     let mut edit = {
       let st = self.inner.state.borrow();
+      let in_flight_gen_ids = st
+        .in_flight_flush
+        .as_ref()
+        .map_or(&[][..], |f| f.gen_ids.as_slice());
       build_compaction_edit(
-        &st.manifest_head,
-        &st.live_sst_ids,
-        st.in_flight_flush.as_ref().map(|f| f.gen_id),
-        st.manifest_pub_ver.unwrap_or(0),
-        self.inner.cfg.epoch.0,
+        CompactionBase {
+          head: &st.manifest_head,
+          live_sst_ids: &st.live_sst_ids,
+          in_flight_gen_ids,
+          cur_ver: st.manifest_pub_ver.unwrap_or(0),
+          epoch: self.inner.cfg.epoch.0,
+        },
         input_sst_id_li,
         output_sst_li,
       )?
@@ -417,12 +440,25 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
 
   /// Registers an in-flight commit until it is released or transferred to a sync write.
   pub fn begin_commit_ts(&self, physical_ms: u64, logical: u32) -> CommitTsGuard {
-    CommitTsGuard::register(&self.inner.in_flight_commits, (physical_ms, logical))
+    CommitTsGuard::register(
+      &self.inner.in_flight_commits,
+      Rc::clone(&self.inner.bp_notify),
+      (physical_ms, logical),
+    )
   }
 
   /// Unknown write sets and uncertain durability fence all keys up to the read timestamp.
   pub fn blocks_snapshot(&self, ts: (u64, u32), span: crate::ReadSpan<'_>) -> bool {
     self.inner.in_flight_commits.borrow().blocks(ts, span)
+  }
+
+  /// Checks whether any in-flight commit up to `ts` blocks at least one key in `key_li`.
+  pub fn blocks_snapshot_keys(&self, ts: (u64, u32), key_li: &[Vec<u8>]) -> bool {
+    self
+      .inner
+      .in_flight_commits
+      .borrow()
+      .blocks_keys(ts, key_li)
   }
 
   /// Minimum active or unresolved commit. A single bounded sync segment can be
@@ -456,8 +492,19 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     span: crate::ReadSpan<'_>,
     budget: Duration,
   ) -> bool {
-    let (map, notify) = (&self.inner.in_flight_commits, &self.inner.bp_notify);
+    let (map, notify) = (&self.inner.in_flight_commits, self.inner.bp_notify.as_ref());
     wait_snapshot_unblocked(map, notify, ts, span, budget).await
+  }
+
+  /// Short bounded wait for transient in-flight commits covering `key_li` to settle.
+  pub async fn wait_snapshot_keys_unblocked(
+    &self,
+    ts: (u64, u32),
+    key_li: &[Vec<u8>],
+    budget: Duration,
+  ) -> bool {
+    let (map, notify) = (&self.inner.in_flight_commits, self.inner.bp_notify.as_ref());
+    wait_snapshot_keys_unblocked(map, notify, ts, key_li, budget).await
   }
 
   /// Persists queued async WAL records without draining them before durable confirmation.
@@ -565,6 +612,7 @@ impl<O: ObjStore + ObjStreamStore, D, C: BlockCache> LsmEngine<O, D, C> {
       return Err(LsmErr::Uncertain);
     }
     let approx_bytes = validate_wal_ops(&op_li)?;
+    validate_engine_write(&self.inner, &op_li, approx_bytes)?;
     self.wait_backpressure(approx_bytes).await?;
 
     let mode = durability.unwrap_or(self.inner.cfg.durability);
@@ -598,135 +646,7 @@ impl<O: ObjStore + ObjStreamStore, D, C: BlockCache> LsmEngine<O, D, C> {
 
   /// Freezes active memory and atomically publishes SST + Manifest via CAS and EpochFence.
   pub async fn flush(&self) -> LsmResult<Option<SstMeta>> {
-    let _flush_guard = self.inner.flush_gate.lock().await;
-    let _busy_guard = FlushBusyGuard::enter(&self.inner);
-
-    let need_reserve = {
-      let mut st = self.inner.state.borrow_mut();
-      if st.in_flight_flush.is_some() {
-        false
-      } else {
-        if st.imm_li.is_empty() && !st.active.is_empty() {
-          self.inner.freeze_active(&mut st);
-        }
-        if st.imm_li.is_empty() {
-          return Ok(None);
-        }
-        let max_cnt = self.inner.cfg.manifest_limits.max_sst_cnt;
-        if st.live_sst_ids.len() >= max_cnt {
-          return Err(LsmErr::Format(FormatErr::PayloadTooLarge {
-            len: st.live_sst_ids.len().saturating_add(1),
-            limit: max_cnt,
-          }));
-        }
-        if st.pending_flush_seq.is_none() {
-          let flushed_seq = st.imm_li.iter().fold(0_u64, |acc, l| acc.max(l.max_seq));
-          st.pending_flush_seq = Some(flushed_seq);
-        }
-        !st.manifest_head.has_reserved_sst_id()
-      }
-    };
-    if need_reserve {
-      self.reserve_flush_sst_batch().await?;
-    }
-
-    let inflight = {
-      let mut st = self.inner.state.borrow_mut();
-      if st.in_flight_flush.is_none() {
-        let flushed_seq = match st.pending_flush_seq {
-          Some(seq) => seq,
-          None => {
-            let seq = st.imm_li.iter().fold(0_u64, |acc, l| acc.max(l.max_seq));
-            st.pending_flush_seq = Some(seq);
-            seq
-          }
-        };
-        let layer_cnt = st
-          .imm_li
-          .iter()
-          .take_while(|l| l.max_seq <= flushed_seq)
-          .count();
-        if layer_cnt == 0 {
-          st.pending_flush_seq = None;
-          return Ok(None);
-        }
-        let gen_id = st
-          .manifest_head
-          .take_reserved_sst_id()
-          .ok_or_else(|| LsmErr::Obj(Box::from("missing reserved SST ID before flush")))?;
-        st.in_flight_flush = Some(InFlightFlush {
-          gen_id,
-          layer_cnt,
-          flushed_seq,
-          sst_meta: None,
-        });
-      }
-      let Some(f) = st.in_flight_flush.clone() else {
-        return Ok(None);
-      };
-      f
-    };
-
-    let meta = match inflight.sst_meta {
-      Some(existing) => existing,
-      None => {
-        let layers: Vec<Rc<_>> = {
-          let st = self.inner.state.borrow();
-          let end = inflight.layer_cnt.min(st.imm_li.len());
-          st.imm_li[..end]
-            .iter()
-            .map(|l| Rc::clone(&l.table))
-            .collect()
-        };
-        let built_meta = write_sst_once(
-          &self.inner.obj,
-          &self.inner.cfg,
-          &self.inner.tier_stats,
-          inflight.gen_id,
-          &layers,
-        )
-        .await?;
-        if let Some(f) = self.inner.state.borrow_mut().in_flight_flush.as_mut() {
-          f.sst_meta = Some(built_meta.clone());
-        }
-        built_meta
-      }
-    };
-
-    let need_wal_flush = self
-      .inner
-      .state
-      .borrow()
-      .pending_wal
-      .front()
-      .is_some_and(|(rec, _)| rec.seq <= inflight.flushed_seq);
-    if need_wal_flush {
-      let _ = flush_wal_inner(&self.inner).await?;
-    }
-
-    let flushed_seq = inflight.flushed_seq;
-    let edit = {
-      let st = self.inner.state.borrow();
-      let replay = wal_replay_seq_for(&st.wal_spans, flushed_seq);
-      st.manifest_head.build_flush_edit(
-        self.inner.cfg.epoch.0,
-        flushed_seq,
-        replay,
-        meta.clone(),
-      )?
-    };
-    let _ = self.commit_version_edit_locked(edit).await?;
-    let mut st = self.inner.state.borrow_mut();
-    let drain_n = inflight.layer_cnt.min(st.imm_li.len());
-    st.imm_li.drain(..drain_n);
-    self.inner.trim_pending(&mut st, flushed_seq);
-    prune_wal_spans(&mut st.wal_spans, flushed_seq);
-    st.durable_wal_seq = st.durable_wal_seq.max(flushed_seq);
-    st.in_flight_flush = None;
-    st.pending_flush_seq = None;
-    drop(st);
-    self.inner.bp_notify.notify_waiter_li();
-    Ok(Some(meta))
+    flush_l0_inner(self).await
   }
 }
 

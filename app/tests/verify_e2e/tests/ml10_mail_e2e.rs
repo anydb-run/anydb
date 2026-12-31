@@ -42,7 +42,7 @@ use anydb_srv::{
       AdminMailInitCfg, BootGate, ensure_startup_bootstrap, spawn_admin_uds_task,
       spawn_admin_uds_task_with_mail,
     },
-    node::boot_node_witness_with_relay_and_cluster_identity,
+    node::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
     node_obj::boot_node_obj,
   },
@@ -627,10 +627,12 @@ fn ml10_admin_uds_post_init_retry_repairs_missing_root_base() {
             boot_node_witness_with_relay_and_cluster_identity(
               &cfg,
               roles,
-              21,
-              0,
-              Some(mesh.witness().clone()),
-              obj.stable_cluster_identity(),
+              WitnessBootOpts {
+                node_id: 21,
+                core_idx: 0,
+                relay: Some(mesh.witness().clone()),
+                cluster_identity: obj.stable_cluster_identity(),
+              },
               &stop,
             )
           })

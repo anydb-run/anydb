@@ -22,7 +22,7 @@ use hio_quic::{ClientCfg, Endpoint, EndpointCfg, QuicConn, ServerCfg, crypto::pr
 use hio_quic_dcid::DcidRoute;
 use hio_signal::ShutdownFlag;
 use hio_srv::{H3Cfg, Response, Router, Server, Service, SrvCfg};
-use hio_trait::{DriverCfg, IoResult};
+use hio_trait::{DriverCfg, ErrorKind, IoResult};
 use hio_udp::UdpSock;
 use rustls::{
   ClientConfig, RootCertStore, ServerConfig,
@@ -225,6 +225,27 @@ pub(super) async fn expect_close_code(conn: &QuicConn, what: &str, want: u64) {
   assert_eq!(code, want, "{what} closed with {reason}");
 }
 
+/// Binds a TCP server and matching UDP socket on the same loopback port,
+/// retrying when the chosen TCP ephemeral port is already bound on UDP.
+pub(super) fn bind_dual_stack(
+  cfg: SrvCfg,
+) -> (Server<PlatDriver>, UdpSock<PlatDriver>, SocketAddr) {
+  let core = current_net_core();
+  let mut held = Vec::new();
+  for attempt in 0..64 {
+    let server = Server::on(core.clone(), "127.0.0.1:0")
+      .expect("bind")
+      .cfg(cfg);
+    let addr = server.local_addr().expect("local address");
+    match UdpSock::bind(core.clone(), addr) {
+      Ok(sock) => return (server, sock, addr),
+      Err(err) if err.kind() == ErrorKind::AddrInUse && attempt < 63 => held.push(server),
+      Err(err) => panic!("bind udp {addr}: {err}"),
+    }
+  }
+  unreachable!("dual-stack bind retry loop must return or panic")
+}
+
 /// Starts a dual-stack server with `app` and `cfg`.
 pub(super) async fn start_app<C>(
   app: Router<(), C>,
@@ -234,11 +255,8 @@ where
   C: Service<()> + 'static,
 {
   let flag = ShutdownFlag::new();
-  let server = Server::on(current_net_core(), "127.0.0.1:0")
-    .expect("bind")
-    .cfg(cfg)
-    .with_shutdown_flag(flag.clone());
-  let addr = server.local_addr().expect("local address");
+  let (server, sock, addr) = bind_dual_stack(cfg);
+  let server = server.with_shutdown_flag(flag.clone());
   let (_, server_tls) = tls_pair();
   let h3 = H3Cfg::new(
     addr,
@@ -248,7 +266,10 @@ where
     },
   );
   let task = spawn_local(async move {
-    server.serve_h3(app, h3).await.expect("server");
+    server
+      .serve_h3_with_sock(app, sock, h3)
+      .await
+      .expect("server");
   });
   (addr, flag, task)
 }

@@ -7,24 +7,23 @@
 //! read to decide its track.
 
 use anydb_base::{
-  KeyRange as BaseKeyRange, TimeoutBudget, TimeoutKind, hlc_to_tso_u64, tso_physical_ms,
-  tso_to_hlc_u64,
+  KeyRange as BaseKeyRange, TimeoutBudget, TimeoutKind, tso_physical_ms, tso_to_hlc_u64,
 };
 use anydb_catalog::{
   CatalogMutation, gc_task_done_key, gc_task_final_keyspace_prefix, gc_task_key,
   gc_task_open_keyspace_prefix, gc_task_quarantine_key, gc_task_quarantine_keyspace_prefix,
   is_cas_conflict,
 };
-use anydb_spi_kv::{KeyRange, KvErr, KvPair, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KeyRange, KvErr, KvPair, KvStore, WriteCond};
 use anydb_spi_type::KeyspaceCodec;
 use hio_sync::AbortToken;
-use hlc_clock::HlcTs;
 use log::warn;
 use ordkey::prefix_end;
 
 use super::{
   GC_TASK_PAGE, GcBound, GcDrain, GcPrefix, GcQueue, GcRoute, GcTarget, GcTask, NoSafePoint,
   SafePointPlane,
+  advance::sample_tso_ts,
   kv_plane::{kv_barrier_floor, kv_load_watermark},
   validate_task,
 };
@@ -80,33 +79,27 @@ impl GcQueueTag {
     let task = match GcTask::decode(raw) {
       Ok(task) => task,
       Err(err) => {
-        return match self {
-          Self::Final => {
-            warn!("quarantining malformed SYS_GC_TASK row: {err}");
-            QueueRow::Poison
-          }
+        match self {
+          Self::Final => warn!("quarantining malformed SYS_GC_TASK row: {err}"),
           Self::Quarantine => {
             warn!("leaving malformed quarantined SYS_GC_TASK row for manual repair: {err}");
-            QueueRow::Leave
           }
-        };
+        }
+        return self.invalid_row();
       }
     };
     if matches!(self, Self::Quarantine) && !task.is_finalised() {
       warn!("leaving unfinalised quarantined SYS_GC_TASK row untouched");
-      return QueueRow::Leave;
+      return self.invalid_row();
     }
     if task.keyspace_id != keyspace_id {
-      return match self {
-        Self::Final => {
-          warn!("quarantining SYS_GC_TASK row stored under a foreign keyspace");
-          QueueRow::Poison
-        }
+      match self {
+        Self::Final => warn!("quarantining SYS_GC_TASK row stored under a foreign keyspace"),
         Self::Quarantine => {
           warn!("leaving quarantined SYS_GC_TASK row stored under a foreign keyspace");
-          QueueRow::Leave
         }
-      };
+      }
+      return self.invalid_row();
     }
     if let Err(err) = validate_task(&task) {
       match self {
@@ -136,6 +129,9 @@ enum QueueRow {
   Leave,
 }
 
+/// Safe-point bound, pre-scanned per-keyspace barrier floors, and optional round TSO timestamp.
+pub(super) type DrainFloors<'a> = (GcBound, &'a [(u32, Option<u64>)], Option<u64>);
+
 /// Shared state of one routed drain pass over a keyspace segment.
 struct DrainCtx<'a, B: KvStore> {
   backend: &'a B,
@@ -143,20 +139,19 @@ struct DrainCtx<'a, B: KvStore> {
   target_li: &'a [GcTarget<'a, B>],
   scan_keyspace: u32,
   ts: u64,
-  hlc_ts: HlcTs,
   budget: TimeoutBudget,
   abort: &'a AbortToken,
 }
 
 impl<B: KvStore> DrainCtx<'_, B> {
-  /// Snapshots one page of a GC task range.
+  /// Scans one page of a GC task range at `LATEST`; mutations guard via CAS/version.
   async fn scan(&self, begin: Vec<u8>, end: Vec<u8>) -> Result<Vec<KvPair>> {
     let deadline = self.budget.effective_deadline_checked()?;
     self
       .backend
       .scan(
         &KeyRange::forward(begin, end, GC_TASK_PAGE as usize),
-        Some(self.hlc_ts),
+        None,
         deadline,
       )
       .await
@@ -218,6 +213,19 @@ impl GcQueue {
     safe_point: GcBound,
     run: GcDrain<'_>,
   ) -> Result<usize> {
+    self
+      .drain_routed_with_floors(route, (keyspace, backend), (safe_point, &[], None), run)
+      .await
+  }
+
+  /// Routed drain reusing per-keyspace barrier floors and optional `now_ts` measured during watermark advance.
+  pub(super) async fn drain_routed_with_floors<P: SafePointPlane, B: KvStore>(
+    &mut self,
+    route: GcRoute<'_, B, P>,
+    (keyspace, backend): (&KeyspaceCodec, &B),
+    (safe_point, floor_li, now_ts): DrainFloors<'_>,
+    run: GcDrain<'_>,
+  ) -> Result<usize> {
     let GcRoute {
       target_li,
       safe_point: plane,
@@ -231,13 +239,15 @@ impl GcQueue {
     // reaching this path is a stale scheduler and must not touch data.
     let scan_keyspace = keyspace.id().get();
     Self::verify_stamp(backend, scan_keyspace, stamp, budget).await?;
-    let deadline = budget.effective_deadline_checked()?;
-    let probe_txn = backend.begin(deadline).await?;
-    let hlc_ts = probe_txn.start_ts();
-    let _ = probe_txn.rollback().await;
-    let ts = hlc_to_tso_u64(hlc_ts)?;
+    let ts = match now_ts {
+      Some(ts) => ts,
+      None => sample_tso_ts(backend, budget).await?,
+    };
     let now_ms = tso_physical_ms(ts);
-    let scan_floor = kv_barrier_floor(backend, scan_keyspace, now_ms, budget).await?;
+    let scan_floor = match floor_li.iter().find(|(id, _)| *id == scan_keyspace) {
+      Some((_, floor)) => *floor,
+      None => kv_barrier_floor(backend, scan_keyspace, now_ms, budget).await?,
+    };
     let clamped_scan_bound = match scan_floor {
       Some(floor) => GcBound {
         txn_safe_point: safe_point.txn_safe_point.min(floor),
@@ -257,13 +267,20 @@ impl GcQueue {
       let kv_bound = kv_load_watermark(target.backend, keyspace_id, budget).await?;
       bound.txn_safe_point = bound.txn_safe_point.max(kv_bound.txn_safe_point);
       bound.gc_safe_point = bound.gc_safe_point.max(kv_bound.gc_safe_point);
-      if let Some(floor) = kv_barrier_floor(target.backend, keyspace_id, now_ms, budget).await? {
-        bound.txn_safe_point = bound.txn_safe_point.min(floor);
-        bound.gc_safe_point = bound.gc_safe_point.min(floor);
-      }
-      if let Some(floor) = kv_barrier_floor(backend, keyspace_id, now_ms, budget).await? {
-        bound.txn_safe_point = bound.txn_safe_point.min(floor);
-        bound.gc_safe_point = bound.gc_safe_point.min(floor);
+      if let Some((_, cached_floor)) = floor_li.iter().find(|(id, _)| *id == keyspace_id) {
+        if let Some(floor) = *cached_floor {
+          bound.txn_safe_point = bound.txn_safe_point.min(floor);
+          bound.gc_safe_point = bound.gc_safe_point.min(floor);
+        }
+      } else {
+        if let Some(floor) = kv_barrier_floor(target.backend, keyspace_id, now_ms, budget).await? {
+          bound.txn_safe_point = bound.txn_safe_point.min(floor);
+          bound.gc_safe_point = bound.gc_safe_point.min(floor);
+        }
+        if let Some(floor) = kv_barrier_floor(backend, keyspace_id, now_ms, budget).await? {
+          bound.txn_safe_point = bound.txn_safe_point.min(floor);
+          bound.gc_safe_point = bound.gc_safe_point.min(floor);
+        }
       }
       segment_li.push((keyspace_id, bound));
     }
@@ -274,7 +291,6 @@ impl GcQueue {
       target_li,
       scan_keyspace,
       ts,
-      hlc_ts,
       budget,
       abort,
     };

@@ -78,94 +78,66 @@ impl NodePoolMetaStore {
 }
 
 #[cfg(feature = "role-obj")]
+macro_rules! dispatch_meta_obj {
+  ($self:expr, |$s:ident| $call:expr) => {
+    match $self {
+      Self::Single($s) => $call,
+      Self::Replicated($s) => $call,
+    }
+  };
+}
+
+#[cfg(feature = "role-obj")]
 impl ObjStore for NodePoolMetaStore {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    match self {
-      Self::Single(s) => s.put(key, data, cond).await,
-      Self::Replicated(w) => w.put(key, data, cond).await,
-    }
+    dispatch_meta_obj!(self, |s| s.put(key, data, cond).await)
   }
   async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    match self {
-      Self::Single(s) => s.get(key).await,
-      Self::Replicated(w) => w.get(key).await,
-    }
+    dispatch_meta_obj!(self, |s| s.get(key).await)
   }
   async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    match self {
-      Self::Single(s) => s.range_read(key, range).await,
-      Self::Replicated(w) => w.range_read(key, range).await,
-    }
+    dispatch_meta_obj!(self, |s| s.range_read(key, range).await)
   }
   async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    match self {
-      Self::Single(s) => s.head(key).await,
-      Self::Replicated(w) => w.head(key).await,
-    }
+    dispatch_meta_obj!(self, |s| s.head(key).await)
   }
   async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
-    match self {
-      Self::Single(s) => s.delete(key, cond).await,
-      Self::Replicated(w) => w.delete(key, cond).await,
-    }
+    dispatch_meta_obj!(self, |s| s.delete(key, cond).await)
   }
   async fn open_read_session(&self, key: &ObjKey) -> ObjResult<ObjReadSession> {
-    match self {
-      Self::Single(s) => s.open_read_session(key).await,
-      Self::Replicated(w) => w.open_read_session(key).await,
-    }
+    dispatch_meta_obj!(self, |s| s.open_read_session(key).await)
   }
   async fn range_read_with_session(
     &self,
     session: &ObjReadSession,
     range: RangeSpec,
   ) -> ObjResult<Vec<u8>> {
-    match self {
-      Self::Single(s) => s.range_read_with_session(session, range).await,
-      Self::Replicated(w) => w.range_read_with_session(session, range).await,
-    }
+    dispatch_meta_obj!(self, |s| s.range_read_with_session(session, range).await)
   }
   async fn read_page(&self, req: ReadPageReq<'_>) -> ObjResult<ReadPage> {
-    match self {
-      Self::Single(s) => s.read_page(req).await,
-      Self::Replicated(w) => w.read_page(req).await,
-    }
+    dispatch_meta_obj!(self, |s| s.read_page(req).await)
   }
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    match self {
-      Self::Single(s) => s.list_page(req).await,
-      Self::Replicated(w) => w.list_page(req).await,
-    }
+    dispatch_meta_obj!(self, |s| s.list_page(req).await)
   }
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    match self {
-      Self::Single(s) => s.fence_epoch(scope, epoch).await,
-      Self::Replicated(w) => w.fence_epoch(scope, epoch).await,
-    }
+    dispatch_meta_obj!(self, |s| s.fence_epoch(scope, epoch).await)
+  }
+  fn max_stream_obj_bytes(&self) -> Option<u64> {
+    dispatch_meta_obj!(self, |s| s.max_stream_obj_bytes())
   }
   fn record_pack_stat_delta(&self, total_delta: i64, live_delta: i64) {
-    match self {
-      Self::Single(s) => s.record_pack_stat_delta(total_delta, live_delta),
-      Self::Replicated(w) => w.record_pack_stat_delta(total_delta, live_delta),
-    }
+    dispatch_meta_obj!(self, |s| s.record_pack_stat_delta(total_delta, live_delta));
   }
   fn record_blob_ref_delta(&self, logical_delta: i64, unique_delta: i64) {
-    match self {
-      Self::Single(s) => s.record_blob_ref_delta(logical_delta, unique_delta),
-      Self::Replicated(w) => w.record_blob_ref_delta(logical_delta, unique_delta),
-    }
+    dispatch_meta_obj!(self, |s| s
+      .record_blob_ref_delta(logical_delta, unique_delta));
   }
   async fn flush_stat_deltas(&self) {
-    match self {
-      Self::Single(s) => s.flush_stat_deltas().await,
-      Self::Replicated(w) => w.flush_stat_deltas().await,
-    }
+    dispatch_meta_obj!(self, |s| s.flush_stat_deltas().await);
   }
   fn storage_stats(&self) -> ObjStorageStats {
-    match self {
-      Self::Single(s) => s.storage_stats(),
-      Self::Replicated(w) => w.storage_stats(),
-    }
+    dispatch_meta_obj!(self, |s| s.storage_stats())
   }
 }
 
@@ -271,6 +243,12 @@ impl ObjStore for LocalObjTarget {
     match self {
       Self::Local(store, _) => store.cluster_identity(),
       Self::Pool(pool, _) => pool.cluster_identity(),
+    }
+  }
+  fn max_stream_obj_bytes(&self) -> Option<u64> {
+    match self {
+      Self::Local(store, _) => store.max_stream_obj_bytes(),
+      Self::Pool(pool, _) => ObjStore::max_stream_obj_bytes(pool),
     }
   }
   async fn put_packed_batch(
@@ -707,6 +685,14 @@ impl ObjStore for NodeObjStore {
       |s| s.storage_stats(),
       |p| ObjStore::storage_stats(p),
       |c| c.storage_stats()
+    )
+  }
+  fn max_stream_obj_bytes(&self) -> Option<u64> {
+    dispatch_node_obj!(
+      self,
+      |s| s.max_stream_obj_bytes(),
+      |p| ObjStore::max_stream_obj_bytes(p),
+      |c| c.max_stream_obj_bytes()
     )
   }
 }

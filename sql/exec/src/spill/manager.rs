@@ -222,6 +222,13 @@ impl<D: SpillDevice> Drop for DeviceGuard<'_, D> {
   }
 }
 
+struct SealRunMeta {
+  part: u16,
+  row_cnt: usize,
+  has_filter: bool,
+  filter_tag: u8,
+}
+
 /// Per-operator spill manager.
 pub struct SpillManager<D: SpillDevice + 'static> {
   core: Rc<RefCell<SpillCore<D>>>,
@@ -411,7 +418,16 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
     }
     let out = builder.finish()?;
     self
-      .seal_run(part, row_cnt, filter_raw.is_some(), filter_tag, out, ctx)
+      .seal_run(
+        SealRunMeta {
+          part,
+          row_cnt,
+          has_filter: filter_raw.is_some(),
+          filter_tag,
+        },
+        out,
+        ctx,
+      )
       .await
   }
 
@@ -487,7 +503,18 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
       builder.push_block(len, block)?;
     }
     let out = builder.finish()?;
-    self.seal_run(part, row_cnt, false, 0, out, ctx).await
+    self
+      .seal_run(
+        SealRunMeta {
+          part,
+          row_cnt,
+          has_filter: false,
+          filter_tag: 0,
+        },
+        out,
+        ctx,
+      )
+      .await
   }
 
   /// Seals an already assembled run buffer without copying it again.
@@ -499,19 +526,33 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
     ctx: &mut ExecContext<E, P, B>,
   ) -> Result<u64> {
     ctx.checkpoint().await?;
-    self.seal_run(part, row_cnt, false, 0, out, ctx).await
+    self
+      .seal_run(
+        SealRunMeta {
+          part,
+          row_cnt,
+          has_filter: false,
+          filter_tag: 0,
+        },
+        out,
+        ctx,
+      )
+      .await
   }
 
   /// Transfers one finished run buffer and publishes its metadata.
   async fn seal_run<E: SqlDialect, P: SysViewHostSpi, B: ExecBackend>(
     &mut self,
-    part: u16,
-    row_cnt: usize,
-    has_filter: bool,
-    filter_tag: u8,
+    meta: SealRunMeta,
     out: Vec<u8>,
     ctx: &mut ExecContext<E, P, B>,
   ) -> Result<u64> {
+    let SealRunMeta {
+      part,
+      row_cnt,
+      has_filter,
+      filter_tag,
+    } = meta;
     let byte_len = out.len();
     let id = {
       let mut core = self.core.borrow_mut();

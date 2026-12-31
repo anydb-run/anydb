@@ -34,8 +34,8 @@ use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint};
 use hio_rpc::{CallOpts, RpcClient};
 
 use crate::common::{
-  RoleCfgOpts, assert_witness_members_unchanged, free_peer_block, http_req, peer_off, role_cfg,
-  send_uds_init_single, shard_ctrl_rpc, unique_dir, wait_healthz_status,
+  RoleCfgOpts, assert_witness_members_unchanged, free_peer_block, peer_off, role_cfg,
+  send_uds_init_single, shard_ctrl_rpc, unique_dir, wait_healthz_status, wait_witness_uds_ready,
 };
 
 fn join_node(handle: JoinHandle<SrvResult<()>>, name: &str) -> Result<(), Box<dyn Error>> {
@@ -141,12 +141,7 @@ fn run_if37_drain_or_kill_rejoin(kill_mode: bool) -> Result<(usize, u64, u64), B
     obj_peers: vec![o9],
     uds: None,
   });
-  let (aw_li, a9, a10, a11) = (
-    [cw1.admin_listen, cw2.admin_listen, cw3.admin_listen],
-    c9.admin_listen,
-    c10.admin_listen,
-    c11.admin_listen,
-  );
+  let (a9, a10, a11) = (c9.admin_listen, c10.admin_listen, c11.admin_listen);
 
   let (
     (sw1_tx, sw1_rx),
@@ -172,27 +167,15 @@ fn run_if37_drain_or_kill_rejoin(kill_mode: bool) -> Result<(usize, u64, u64), B
   let hw3 = ThreadBuilder::new()
     .stack_size(8 * 1024 * 1024)
     .spawn(move || run_generic_topology_until_unpinned(cw3, sw3_rx))?;
-  let aw_tok = [
-    (aw_li[0], send_uds_init_single(&dw1.join("admin.sock"))),
-    (aw_li[1], send_uds_init_single(&dw2.join("admin.sock"))),
-    (aw_li[2], send_uds_init_single(&dw3.join("admin.sock"))),
+  let w_uds = [
+    dw1.join("admin.sock"),
+    dw2.join("admin.sock"),
+    dw3.join("admin.sock"),
   ];
-  for (a, tok) in &aw_tok {
-    for _ in 0..200 {
-      if http_req(
-        *a,
-        &format!(
-          "GET /api/v1/witness/status HTTP/1.1\r\nHost: {a}\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
-        ),
-      )
-      .is_ok_and(|s| s.contains("\"member_li\":[1,2,3]"))
-      {
-        break;
-      }
-      std_sleep(Duration::from_millis(50));
-    }
+  for (sock, handle) in w_uds.iter().zip([&hw1, &hw2, &hw3]) {
+    wait_witness_uds_ready(sock, handle, 480);
   }
-  assert_witness_members_unchanged(&aw_tok);
+  assert_witness_members_unchanged(&w_uds);
   let h9 = ThreadBuilder::new()
     .stack_size(8 * 1024 * 1024)
     .spawn(move || run_generic_topology_until_unpinned(c9, s9_rx))?;
@@ -211,7 +194,7 @@ fn run_if37_drain_or_kill_rejoin(kill_mode: bool) -> Result<(usize, u64, u64), B
     wait_healthz_status(a10, "HTTP/1.1 200", 120) && wait_healthz_status(a11, "HTTP/1.1 200", 120),
     "kv nodes ready"
   );
-  assert_witness_members_unchanged(&aw_tok);
+  assert_witness_members_unchanged(&w_uds);
 
   let (
     (ready_tx, ready_rx),
@@ -242,7 +225,7 @@ fn run_if37_drain_or_kill_rejoin(kill_mode: bool) -> Result<(usize, u64, u64), B
     }
     std_sleep(Duration::from_millis(20));
   };
-  assert_witness_members_unchanged(&aw_tok);
+  assert_witness_members_unchanged(&w_uds);
   if !kill_mode {
     for &(sid, owner, ep0) in &info.shards_11 {
       assert_eq!(
@@ -344,7 +327,7 @@ fn run_if37_drain_or_kill_rejoin(kill_mode: bool) -> Result<(usize, u64, u64), B
       "node 11 must be marked Down before rejoin"
     );
   }
-  assert_witness_members_unchanged(&aw_tok);
+  assert_witness_members_unchanged(&w_uds);
   let a11_b = c11_rejoin.admin_listen;
   let (s11b_tx, s11b_rx) = mpmc::null_async();
   let h11b = ThreadBuilder::new()
@@ -354,7 +337,7 @@ fn run_if37_drain_or_kill_rejoin(kill_mode: bool) -> Result<(usize, u64, u64), B
     wait_healthz_status(a11_b, "HTTP/1.1 200", 120),
     "rejoined node 11 ready"
   );
-  assert_witness_members_unchanged(&aw_tok);
+  assert_witness_members_unchanged(&w_uds);
   let _ = rejoined_tx.try_send(());
   while done_rx.try_recv().is_err() {
     if cli_h.is_finished() {
@@ -365,7 +348,7 @@ fn run_if37_drain_or_kill_rejoin(kill_mode: bool) -> Result<(usize, u64, u64), B
   let (old_inc, new_inc) = cli_h
     .join()
     .map_err(|err| format!("client thread panicked early: {err:?}"))??;
-  assert_witness_members_unchanged(&aw_tok);
+  assert_witness_members_unchanged(&w_uds);
   // Stop KV nodes first so their drain probes still reach live witnesses.
   drop((s11b_tx, s10_tx, s9_tx));
   join_node(h11b, "h11b")?;

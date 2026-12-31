@@ -3,6 +3,7 @@ use super::*;
 struct EnotsockCoreDriver {
   inner: Rc<MockDriver>,
   accept_err: Cell<Option<IoError>>,
+  idle_try_recv_err: Cell<Option<IoError>>,
 }
 
 impl EnotsockCoreDriver {
@@ -10,6 +11,7 @@ impl EnotsockCoreDriver {
     Rc::new(Self {
       inner,
       accept_err: Cell::new(Some(IoError::from_os(ErrorKind::Other, os_code))),
+      idle_try_recv_err: Cell::new(None),
     })
   }
 }
@@ -357,6 +359,9 @@ impl IdlePollDriver for EnotsockCoreDriver {
     key: IdleKey,
     buf: &mut [u8],
   ) -> IoResult<usize> {
+    if let Some(err) = self.idle_try_recv_err.take() {
+      return Err(err);
+    }
     self.inner.idle_try_recv(set, key, buf)
   }
 
@@ -551,5 +556,129 @@ fn uds_io_stream_readable_uses_uds_readable() {
     res.expect("write uds");
     waiter.await.expect("join readable").expect("uds readable");
     let _ = fs::remove_file(&uds_path);
+  });
+}
+
+#[test]
+fn core_server_closes_parked_conn_on_inline_recv_error() {
+  struct InlineErrProto {
+    resume_cnt: Rc<Cell<u32>>,
+  }
+
+  impl ProtocolServer<EnotsockCoreDriver> for InlineErrProto {
+    type Conn = TcpStream<EnotsockCoreDriver>;
+    type Idle = EchoSession;
+
+    async fn handshake(
+      &self,
+      raw: RawConn<EnotsockCoreDriver>,
+      _abort: AbortToken,
+    ) -> Result<HandshakeOutcome<Self::Conn>> {
+      match raw {
+        RawConn::Tcp(io, _) => Ok(HandshakeOutcome::Conn(io)),
+        RawConn::Uds(_) => Err(Error::NotTcp),
+      }
+    }
+
+    async fn run_active(
+      &self,
+      conn: Self::Conn,
+      _abort: AbortToken,
+      _idle_park_delay: Duration,
+    ) -> RunOutcome<EnotsockCoreDriver, Self::Idle> {
+      RunOutcome::Idle(Box::new(IdleParkReq {
+        io: conn,
+        tls: IdleTls::Plain,
+        abort: AbortSource::new().token(),
+        session: EchoSession { tag: 1 },
+        idle_timeout_ms: 0,
+        deep_delay_ms: 0,
+        tenant_id: None,
+        deadline_ms: None,
+      }))
+    }
+
+    async fn resume(
+      &self,
+      idle: ResumedConn<EnotsockCoreDriver, Self::Idle>,
+      _abort: AbortToken,
+    ) -> Result<Self::Conn> {
+      self.resume_cnt.set(self.resume_cnt.get() + 1);
+      Ok(idle.io)
+    }
+  }
+
+  impl CoreHook<EnotsockCoreDriver, InlineErrProto> for EchoHook {
+    type Lease = ();
+
+    fn conn_accept(&self, _id: u64) -> Result<Self::Lease> {
+      Ok(())
+    }
+
+    fn conn_started(&self, _id: u64, _conn: &mut TcpStream<EnotsockCoreDriver>) {}
+
+    async fn conn_closed(&self, _id: u64) {
+      self.closed_cnt.set(self.closed_cnt.get() + 1);
+    }
+  }
+
+  let (mock, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&mock));
+  exec.block_on(async move {
+    let driver = EnotsockCoreDriver::new(Rc::clone(&mock), 0);
+    driver.accept_err.set(None);
+    let core = NetCore::new(Rc::clone(&driver));
+    let listener =
+      NetListener::bind_tcp(core.clone(), "127.0.0.1:0", ListenerCfg::default()).expect("bind");
+    let addr = listener.tcp_addr().expect("addr");
+
+    let stop = Shutdown::new();
+    let resume_cnt = Rc::new(Cell::new(0));
+    let closed_cnt = Rc::new(Cell::new(0));
+    let proto = InlineErrProto {
+      resume_cnt: Rc::clone(&resume_cnt),
+    };
+    let hook = EchoHook {
+      closed_cnt: Rc::clone(&closed_cnt),
+      shutdown_cnt: Rc::new(Cell::new(0)),
+      idle_shutdown_li: Rc::new(RefCell::new(Vec::new())),
+    };
+    let srv =
+      CoreServer::build(listener, proto, hook, CoreCfg::default(), stop.clone()).expect("build");
+    let stat = srv.stat();
+    let srv_task = spawn_local(async move {
+      srv.run().await.expect("run");
+    });
+
+    let mut sock = TcpStream::connect(core, addr).await.expect("connect");
+    timeout(Duration::from_millis(500), async {
+      while stat.idle() == 0 {
+        sleep(Duration::from_millis(1)).await;
+      }
+    })
+    .await
+    .expect("connection must park");
+
+    driver
+      .idle_try_recv_err
+      .set(Some(IoError::new(ErrorKind::ConnectionReset)));
+    let (wres, _) = sock.write_all(b"PING".to_vec()).await;
+    wres.expect("write PING");
+
+    timeout(Duration::from_millis(500), async {
+      while closed_cnt.get() == 0 {
+        sleep(Duration::from_millis(1)).await;
+      }
+    })
+    .await
+    .expect("inline recv error must close parked connection");
+
+    assert_eq!(resume_cnt.get(), 0);
+    assert_eq!(closed_cnt.get(), 1);
+    assert_eq!(stat.idle(), 0);
+    assert_eq!(stat.active(), 0);
+
+    stop.trigger();
+    srv_task.await.expect("srv task");
   });
 }

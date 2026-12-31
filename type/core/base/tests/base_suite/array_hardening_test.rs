@@ -8,6 +8,14 @@ fn parse(ty: SqlType, text: &str) -> SqlArray {
   SqlArray::parse_pg_text(ty, text.as_bytes()).expect("valid array text")
 }
 
+fn assert_invalid_elem(ty: SqlType, text: &str, want: &str) {
+  let err = SqlArray::parse_pg_text(ty, text.as_bytes()).unwrap_err();
+  assert!(
+    matches!(err, Error::InvalidText(msg) if msg == want),
+    "{ty:?} {text}: {err:?}"
+  );
+}
+
 #[test]
 fn multibyte_escape_and_escaped_literal_are_preserved() {
   let arr = parse(SqlType::Text, r#"{"\你"}"#);
@@ -315,41 +323,31 @@ fn timestamp_accepts_bc_and_utc_suffix_and_clock_omits_second() {
 
 #[test]
 fn date_clock_and_offset_field_reject_signed_segment() {
-  for (ty, text, want) in [
-    (
-      SqlType::Date,
-      r#"{"2024-+01-+01"}"#,
-      "invalid date array element",
-    ),
-    (
-      SqlType::Time,
-      r#"{"12:+30:00"}"#,
-      "invalid time array element",
-    ),
-    (
-      SqlType::TimeTz,
-      r#"{"12:00:00++1:+2"}"#,
-      "invalid timetz array element",
-    ),
-    (
-      SqlType::Timestamp,
-      r#"{"2018-01-01 12:00:00++1:+2"}"#,
-      "invalid timestamp array element",
-    ),
-    (
-      SqlType::Interval,
-      r#"{"1 day 12:+00:00"}"#,
-      "invalid interval array element",
-    ),
-  ] {
-    assert!(
-      matches!(
-        SqlArray::parse_pg_text(ty, text.as_bytes()),
-        Err(Error::InvalidText(msg)) if msg == want
-      ),
-      "{text}"
-    );
-  }
+  assert_invalid_elem(
+    SqlType::Date,
+    r#"{"2024-+01-+01"}"#,
+    "invalid date array element",
+  );
+  assert_invalid_elem(
+    SqlType::Time,
+    r#"{"12:+30:00"}"#,
+    "invalid time array element",
+  );
+  assert_invalid_elem(
+    SqlType::TimeTz,
+    r#"{"12:00:00++1:+2"}"#,
+    "invalid timetz array element",
+  );
+  assert_invalid_elem(
+    SqlType::Timestamp,
+    r#"{"2018-01-01 12:00:00++1:+2"}"#,
+    "invalid timestamp array element",
+  );
+  assert_invalid_elem(
+    SqlType::Interval,
+    r#"{"1 day 12:+00:00"}"#,
+    "invalid interval array element",
+  );
   // A sign is only legal once, on the whole offset or interval component.
   let tz = SqlArray::parse_pg_text(SqlType::TimeTz, b"{12:00:00+05:30}").expect("timetz valid");
   assert_eq!(
@@ -375,36 +373,26 @@ fn date_clock_and_offset_field_reject_signed_segment() {
 
 #[test]
 fn extreme_year_literal_is_rejected_without_overflow() {
-  for (ty, text, want) in [
-    (
-      SqlType::Date,
-      r#"{"99999999999999999-03-01"}"#,
-      "invalid date array element",
-    ),
-    (
-      SqlType::Date,
-      r#"{"-9223372036854775808-01-01 BC"}"#,
-      "invalid date array element",
-    ),
-    (
-      SqlType::Timestamp,
-      r#"{"99999999999999999-03-01 00:00:00"}"#,
-      "invalid timestamp array element",
-    ),
-    (
-      SqlType::Timestamp,
-      r#"{"-9223372036854775808-01-01 00:00:00 BC"}"#,
-      "invalid timestamp array element",
-    ),
-  ] {
-    assert!(
-      matches!(
-        SqlArray::parse_pg_text(ty, text.as_bytes()),
-        Err(Error::InvalidText(msg)) if msg == want
-      ),
-      "{text}"
-    );
-  }
+  assert_invalid_elem(
+    SqlType::Date,
+    r#"{"99999999999999999-03-01"}"#,
+    "invalid date array element",
+  );
+  assert_invalid_elem(
+    SqlType::Date,
+    r#"{"-9223372036854775808-01-01 BC"}"#,
+    "invalid date array element",
+  );
+  assert_invalid_elem(
+    SqlType::Timestamp,
+    r#"{"99999999999999999-03-01 00:00:00"}"#,
+    "invalid timestamp array element",
+  );
+  assert_invalid_elem(
+    SqlType::Timestamp,
+    r#"{"-9223372036854775808-01-01 00:00:00 BC"}"#,
+    "invalid timestamp array element",
+  );
 }
 
 #[test]
@@ -679,46 +667,36 @@ fn empty_pseudo_type_array_uses_a_safe_placeholder() {
 #[test]
 fn year_zero_calendar_literal_is_rejected() {
   // PostgreSQL has no year zero; the calendar jumps from 1 BC to 1 AD.
-  for (ty, text, want) in [
-    (
-      SqlType::Date,
-      r#"{0000-01-01}"#,
-      "invalid date array element",
-    ),
-    (
-      SqlType::Date,
-      r#"{0000-01-01 BC}"#,
-      "invalid date array element",
-    ),
-    (
-      SqlType::Timestamp,
-      r#"{0000-01-01}"#,
-      "invalid timestamp array element",
-    ),
-    (
-      SqlType::Timestamp,
-      r#"{0000-01-01 BC}"#,
-      "invalid timestamp array element",
-    ),
-    (
-      SqlType::Timestamp,
-      r#"{0000-01-01 00:00:00}"#,
-      "invalid timestamp array element",
-    ),
-    (
-      SqlType::Timestamp,
-      r#"{0000-01-01 00:00:00 BC}"#,
-      "invalid timestamp array element",
-    ),
-  ] {
-    assert!(
-      matches!(
-        SqlArray::parse_pg_text(ty, text.as_bytes()),
-        Err(Error::InvalidText(msg)) if msg == want
-      ),
-      "{ty:?} {text}"
-    );
-  }
+  assert_invalid_elem(
+    SqlType::Date,
+    r#"{0000-01-01}"#,
+    "invalid date array element",
+  );
+  assert_invalid_elem(
+    SqlType::Date,
+    r#"{0000-01-01 BC}"#,
+    "invalid date array element",
+  );
+  assert_invalid_elem(
+    SqlType::Timestamp,
+    r#"{0000-01-01}"#,
+    "invalid timestamp array element",
+  );
+  assert_invalid_elem(
+    SqlType::Timestamp,
+    r#"{0000-01-01 BC}"#,
+    "invalid timestamp array element",
+  );
+  assert_invalid_elem(
+    SqlType::Timestamp,
+    r#"{0000-01-01 00:00:00}"#,
+    "invalid timestamp array element",
+  );
+  assert_invalid_elem(
+    SqlType::Timestamp,
+    r#"{0000-01-01 00:00:00 BC}"#,
+    "invalid timestamp array element",
+  );
   for (ty, text, want) in [
     (SqlType::Date, r#"{0001-01-01}"#, OwnedDatum::Date(-719_162)),
     (

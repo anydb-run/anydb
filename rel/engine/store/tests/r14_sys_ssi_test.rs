@@ -24,7 +24,7 @@ use anydb_spi_type::{
 };
 use anydb_store::{
   Error as StoreError, IsolationLevel, KvRelTable, SSI_TAG, ScanScope, SqlTxn, SqlTxnCfg,
-  TableStore, rel_table_range,
+  SsiRelScanReq, TableStore, rel_table_range,
 };
 use hio::MockRuntime;
 use ordkey::prefix_end;
@@ -193,14 +193,14 @@ fn colocated_static_table_scan_sql_detects_phantoms_and_isolates_shards() -> Tes
     let mut escape_txn = begin_scoped(&store, IsolationLevel::Serializable).await?;
     let other_range = table.row_range(&shard_2)?;
     let err = escape_txn
-      .scan_rel_scoped(
-        true,
-        shard_1.as_slice(),
-        COLOC_TABLE_ID,
-        (&other_range.start, &other_range.end),
-        16,
-        false,
-      )
+      .scan_rel_scoped(SsiRelScanReq {
+        colocated: true,
+        shard: shard_1.as_slice(),
+        table_id: COLOC_TABLE_ID,
+        range: (&other_range.start, &other_range.end),
+        limit: 16,
+        reverse: false,
+      })
       .await
       .expect_err("scan_rel_scoped must reject foreign shard bounds");
     assert!(matches!(err, StoreError::Unsupported(_)));
@@ -338,14 +338,14 @@ fn static_partial_range_and_index_scans_detect_put_and_delete_sql_40001() -> Tes
     let mut reader_ok = begin_scoped(&store, IsolationLevel::Serializable).await?;
     assert!(
       reader_ok
-        .scan_rel_scoped(
-          true,
-          shard.as_slice(),
-          COLOC_TABLE_ID,
-          (&lo, &hi),
-          16,
-          false
-        )
+        .scan_rel_scoped(SsiRelScanReq {
+          colocated: true,
+          shard: shard.as_slice(),
+          table_id: COLOC_TABLE_ID,
+          range: (&lo, &hi),
+          limit: 16,
+          reverse: false,
+        })
         .await?
         .is_empty()
     );
@@ -387,14 +387,14 @@ fn static_partial_range_and_index_scans_detect_put_and_delete_sql_40001() -> Tes
 
     let mut idx_reader = begin_scoped(&store, IsolationLevel::Serializable).await?;
     let idx_rows = idx_reader
-      .scan_rel_scoped(
-        true,
-        shard.as_slice(),
-        COLOC_TABLE_ID,
-        (&idx_lo, &idx_hi),
-        16,
-        false,
-      )
+      .scan_rel_scoped(SsiRelScanReq {
+        colocated: true,
+        shard: shard.as_slice(),
+        table_id: COLOC_TABLE_ID,
+        range: (&idx_lo, &idx_hi),
+        limit: 16,
+        reverse: false,
+      })
       .await?;
     assert_eq!(idx_rows.len(), 1);
 
@@ -414,14 +414,14 @@ fn static_partial_range_and_index_scans_detect_put_and_delete_sql_40001() -> Tes
     let mut reader_hit = begin_scoped(&store, IsolationLevel::Serializable).await?;
     assert!(
       reader_hit
-        .scan_rel_scoped(
-          true,
-          shard.as_slice(),
-          COLOC_TABLE_ID,
-          (&lo, &hi),
-          16,
-          false
-        )
+        .scan_rel_scoped(SsiRelScanReq {
+          colocated: true,
+          shard: shard.as_slice(),
+          table_id: COLOC_TABLE_ID,
+          range: (&lo, &hi),
+          limit: 16,
+          reverse: false,
+        })
         .await?
         .is_empty()
     );

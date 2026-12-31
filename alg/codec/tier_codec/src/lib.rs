@@ -17,7 +17,7 @@ mod policy;
 mod text_block;
 
 pub use backend::{DecodeDict, PreparedDict};
-pub use codec::{EncodedFrame, EncodedRef, EncodedSlice, LocalTierCodec};
+pub use codec::{EncodeOpts, EncodedFrame, EncodedRef, EncodedSlice, LocalTierCodec};
 pub use entropy::{
   ENTROPY_PROBE_MIN_BYTES, ENTROPY_SAMPLE_BYTES, EntropyReport, has_incompressible_magic,
   probe_entropy,

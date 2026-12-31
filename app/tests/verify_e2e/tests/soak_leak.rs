@@ -9,17 +9,13 @@
 
 mod support;
 
-use std::{
-  rc::Rc,
-  slice, thread,
-  time::{Duration, Instant},
-};
+use std::{rc::Rc, slice, time::Duration};
 
 use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, KvAutoIdStore};
 use anydb_base::{
   DatabaseId, LockStrength, LockWait, OrgId, SQLSTATE_IDLE_IN_TXN_TIMEOUT,
   SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT,
-  TimeoutBudget, TimeoutCeiling,
+  TimeoutBudget, TimeoutCeiling, now_instant,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup, tier2::Tier2State};
@@ -162,9 +158,9 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
     let cluster = MockKvCluster::new();
     let store = cluster.scoped_by_name("anydb")?;
     let raw_store = store.inner_store().clone();
-    let past = Instant::now() - Duration::from_millis(5);
+    let past = now_instant() - Duration::from_millis(5);
     let make_cases = || {
-      let soon = Instant::now() + Duration::from_millis(5);
+      let soon = now_instant() + Duration::from_millis(5);
       [
         (
           TimeoutBudget::new(Some(soon), None, None),
@@ -190,7 +186,7 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
       .await
       {
         Ok(mut txn) => {
-          thread::sleep(Duration::from_millis(10));
+          hio_exec::sleep(Duration::from_millis(10)).await;
           let err = txn
             .get(b"soak/timeout")
             .await
@@ -240,19 +236,17 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
       .await?;
     assert_eq!(raw_store.active_lock_cnt(), 1);
 
-    // The window only has to outlive the uncontended first lock; the contended
-    // call still backs off for the whole budget before reporting `55P03`.
-    let deadline = Instant::now() + Duration::from_millis(200);
     let mut waiter = SqlTxn::begin(
       store.clone(),
       SqlTxnCfg::new()
         .with_keyspace_id(store.codec().id())
-        .pessimistic()
-        .with_budget(TimeoutBudget::new(None, None, Some(deadline))),
+        .pessimistic(),
     )
     .await?;
-    // The waiter first holds its own lock, so the timeout path below proves the
-    // failed call neither leaks a probe lock nor releases earlier locks.
+    // The waiter first holds its own lock under an unbounded budget so
+    // scheduler stalls cannot abort setup with `55P03`; the timeout path below
+    // then proves the failed call neither leaks a probe lock nor releases
+    // earlier locks.
     waiter
       .lock_key_li(
         slice::from_ref(&waiter_key),
@@ -265,6 +259,10 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
       2,
       "waiter lock was not acquired"
     );
+    // Arm the 200ms lock budget only for the contended wait; the call still
+    // backs off for the full budget before reporting `55P03`.
+    let deadline = now_instant() + Duration::from_millis(200);
+    waiter.set_budget(TimeoutBudget::new(None, None, Some(deadline)));
     // A multi-key wait keeps blocking until the lock budget expires.
     let err = waiter
       .lock_key_li(

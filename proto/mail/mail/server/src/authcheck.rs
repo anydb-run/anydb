@@ -8,6 +8,7 @@ use core::{
 };
 use std::net::SocketAddr;
 
+use hio_exec::{join, join_all};
 use ihash::{HashMap as IHashMap, HashMapExt as _, HashSet as IHashSet, HashSetExt as _};
 use mail_auth_core::{
   ArcChainStatus, AuthResEntry, AuthResMethod, AuthResStatus, DkimVerifyOpts, DmarcDnsAnswer,
@@ -18,12 +19,20 @@ use mail_auth_core::{
 pub(crate) use crate::authcheck_hdr::extract_mailbox_addresses;
 use crate::{
   authcheck_hdr::{
-    FromHeaderEval, cap_dkim_signatures, collect_dkim_and_arc_key_queries,
+    FromHeaderEval, KeyQueryPlan, cap_dkim_signatures, collect_dkim_and_arc_key_queries,
     evaluate_header_from_domain, extract_domain_from_addr, normalize_dns_domain,
     normalize_key_part, strip_forged_auth_results,
   },
   util::split_header_lines,
 };
+
+type DkimTxtMap = IHashMap<String, IHashMap<String, StdResult<String, AuthDnsErr>>>;
+
+struct SpfEvalResult {
+  outcome: SpfOutcome,
+  domain: String,
+  from_helo: bool,
+}
 
 /// SPF pass flag bit in `MessageRecord.auth_result_mask`.
 pub const AUTH_MASK_SPF_PASS: u16 = 1 << 0;
@@ -160,6 +169,15 @@ pub trait InboundAuthSpi {
       report
     }
   }
+
+  /// Evaluates full structured authentication and policy report at `now_unix_sec`.
+  fn verify_report_at(
+    &self,
+    input: &InboundAuthInput<'_>,
+    _now_unix_sec: u64,
+  ) -> impl Future<Output = AuthReport> {
+    self.verify_report(input)
+  }
 }
 
 /// Zero-IO stub verifier used only when DNS authentication is disabled (`LocalAuthVerifier`).
@@ -190,6 +208,14 @@ impl<D: AuthDnsSpi> DnsAuthVerifier<D> {
       dkim_opts: DkimVerifyOpts::default(),
     }
   }
+
+  /// Overrides DKIM verification policy options (`now_unix_sec`, `max_clock_skew_sec`,
+  /// `min_rsa_bits`, `reject_body_truncation`).
+  #[must_use]
+  pub fn with_dkim_opts(mut self, opts: DkimVerifyOpts) -> Self {
+    self.dkim_opts = opts;
+    self
+  }
 }
 
 impl<D: AuthDnsSpi> InboundAuthSpi for DnsAuthVerifier<D> {
@@ -206,60 +232,62 @@ impl<D: AuthDnsSpi> InboundAuthSpi for DnsAuthVerifier<D> {
   }
 
   async fn verify_report(&self, input: &InboundAuthInput<'_>) -> AuthReport {
+    let now_unix_sec = self
+      .dkim_opts
+      .now_unix_sec
+      .unwrap_or_else(|| anydb_mail_core::current_ms() / 1_000);
+    self.verify_report_with_now(input, now_unix_sec).await
+  }
+
+  async fn verify_report_at(&self, input: &InboundAuthInput<'_>, now_unix_sec: u64) -> AuthReport {
+    let effective_now = self.dkim_opts.now_unix_sec.unwrap_or(now_unix_sec);
+    self.verify_report_with_now(input, effective_now).await
+  }
+}
+
+impl<D: AuthDnsSpi> DnsAuthVerifier<D> {
+  async fn verify_report_with_now(
+    &self,
+    input: &InboundAuthInput<'_>,
+    now_unix_sec: u64,
+  ) -> AuthReport {
     let mut report = AuthReport::unverified();
     let (hdr_lines, _, sep_offset) = split_header_lines(input.raw_eml);
+    let key_plan =
+      collect_dkim_and_arc_key_queries(&hdr_lines, MAX_DKIM_KEY_QUERIES, MAX_ARC_KEY_QUERIES);
+    let from_eval = evaluate_header_from_domain(&hdr_lines);
+    let first_dmarc_name = match &from_eval {
+      FromHeaderEval::Single(from_domain) => match DmarcEval::new(from_domain, &[], None).step() {
+        DmarcStep::NeedDns { name } => Some(name),
+        DmarcStep::Done(_) => None,
+      },
+      FromHeaderEval::AmbiguousOrMalformed | FromHeaderEval::Missing => None,
+    };
 
-    // 1. Evaluate SPF using MAIL FROM domain, or HELO domain for null bounce sender `<>`.
-    let mailfrom_domain = extract_domain_from_addr(input.sender);
-    let spf_from_helo = mailfrom_domain.is_none();
-    let spf_domain = mailfrom_domain.or_else(|| normalize_dns_domain(input.helo));
+    // Drive independent external DNS lookups concurrently on the local executor:
+    // SPF state machine, all deduplicated DKIM/ARC selector TXT queries (`join_all`),
+    // and the initial `_dmarc.<from>` TXT lookup when `From` is valid and singular.
+    let (spf_res, (txt_map, mut cached_dmarc_first)) = join(
+      eval_spf(&self.dns, input),
+      join(
+        resolve_dkim_arc_keys(&self.dns, &key_plan),
+        prefetch_dmarc_txt(&self.dns, first_dmarc_name.as_deref()),
+      ),
+    )
+    .await;
+
+    // 1. Record SPF outcome and Authentication-Results entry.
     let mut spf_pass_domain: Option<String> = None;
-    if let Some(domain) = spf_domain {
-      // RFC 7208 section 7.3: synthesize postmaster@<helo> when MAIL FROM is null or domainless.
-      let helo_sender = spf_from_helo.then(|| format!("postmaster@{domain}"));
-      let spf_sender = helo_sender.as_deref().unwrap_or(input.sender);
-      let mut eval = SpfEval::new(input.peer.ip(), domain.clone())
-        .with_helo(input.helo)
-        .with_sender(spf_sender);
-      let outcome = loop {
-        match eval.step() {
-          SpfStep::Done(res) => break res,
-          SpfStep::NeedDns { qtype, name } => {
-            let ans = match qtype {
-              SpfQueryKind::Txt => match self.dns.lookup_txt(&name).await {
-                Ok(recs) => SpfDnsAnswer::Txt(recs),
-                Err(AuthDnsErr::NotFound) => SpfDnsAnswer::NotFound,
-                Err(AuthDnsErr::TempError) => SpfDnsAnswer::TempError,
-              },
-              SpfQueryKind::A => match self.dns.lookup_a(&name).await {
-                Ok(ips) => SpfDnsAnswer::AddrList(ips.into_iter().map(Into::into).collect()),
-                Err(AuthDnsErr::NotFound) => SpfDnsAnswer::NotFound,
-                Err(AuthDnsErr::TempError) => SpfDnsAnswer::TempError,
-              },
-              SpfQueryKind::Aaaa => match self.dns.lookup_aaaa(&name).await {
-                Ok(ips) => SpfDnsAnswer::AddrList(ips.into_iter().map(Into::into).collect()),
-                Err(AuthDnsErr::NotFound) => SpfDnsAnswer::NotFound,
-                Err(AuthDnsErr::TempError) => SpfDnsAnswer::TempError,
-              },
-              SpfQueryKind::Mx => match self.dns.lookup_mx(&name).await {
-                Ok(hosts) => SpfDnsAnswer::MxList(hosts),
-                Err(AuthDnsErr::NotFound) => SpfDnsAnswer::NotFound,
-                Err(AuthDnsErr::TempError) => SpfDnsAnswer::TempError,
-              },
-            };
-            eval.feed_dns(ans);
-          }
-        }
-      };
-      report.spf_outcome = Some(outcome);
-      report.spf_domain = Some(domain.clone());
-      if outcome == SpfOutcome::Pass {
+    if let Some(spf) = spf_res {
+      report.spf_outcome = Some(spf.outcome);
+      report.spf_domain = Some(spf.domain.clone());
+      if spf.outcome == SpfOutcome::Pass {
         report.mask |= AUTH_MASK_SPF_PASS;
-        spf_pass_domain = Some(domain.clone());
+        spf_pass_domain = Some(spf.domain.clone());
       }
-      let spf_status = map_spf_status(outcome);
-      let prop = if spf_from_helo {
-        AuthResEntry::new(AuthResMethod::Spf, spf_status).with_prop("smtp", "helo", domain)
+      let spf_status = map_spf_status(spf.outcome);
+      let prop = if spf.from_helo {
+        AuthResEntry::new(AuthResMethod::Spf, spf_status).with_prop("smtp", "helo", spf.domain)
       } else {
         AuthResEntry::new(AuthResMethod::Spf, spf_status).with_prop(
           "smtp",
@@ -270,36 +298,18 @@ impl<D: AuthDnsSpi> InboundAuthSpi for DnsAuthVerifier<D> {
       report.entries.push(prop);
     }
 
-    // 2. Pre-resolve bounded DKIM and ARC selector TXT records with independent quotas (`RV58_03`).
-    type DkimTxtMap = IHashMap<(String, String), StdResult<String, AuthDnsErr>>;
-    let key_plan =
-      collect_dkim_and_arc_key_queries(&hdr_lines, MAX_DKIM_KEY_QUERIES, MAX_ARC_KEY_QUERIES);
-    let mut txt_map: DkimTxtMap = IHashMap::new();
-    for (dom, sel) in key_plan
-      .dkim_queries
-      .into_iter()
-      .chain(key_plan.arc_queries)
-    {
-      if txt_map.contains_key(&(dom.clone(), sel.clone())) {
-        continue;
-      }
-      let qname = format!("{sel}._domainkey.{dom}");
-      let resolved = match self.dns.lookup_txt(&qname).await {
-        Ok(recs) => recs
-          .into_iter()
-          .find(|r| r.contains("v=DKIM1") || r.contains("p="))
-          .ok_or(AuthDnsErr::NotFound),
-        Err(err) => Err(err),
-      };
-      txt_map.insert((dom, sel), resolved);
-    }
-
-    // 3. Verify bounded number of DKIM signatures against preserved CRLF bytes (`RV38_04`).
+    // 2. Verify bounded number of DKIM signatures against preserved CRLF bytes (`RV38_04`).
     let (dkim_view, truncated_sigs) = cap_dkim_signatures(input.raw_eml, &hdr_lines, sep_offset);
     let mut passed_set: IHashSet<String> = IHashSet::new();
-    let dkim_checks = verify_dkim_all(dkim_view.as_ref(), &self.dkim_opts, |dom, sel| {
-      let key = (normalize_key_part(dom), normalize_key_part(sel));
-      match txt_map.get(&key) {
+    let mut dkim_opts = self.dkim_opts;
+    dkim_opts.now_unix_sec = Some(now_unix_sec);
+    let dkim_checks = verify_dkim_all(dkim_view.as_ref(), &dkim_opts, |dom, sel| {
+      let dom_norm = normalize_key_part(dom);
+      let sel_norm = normalize_key_part(sel);
+      match txt_map
+        .get(dom_norm.as_str())
+        .and_then(|sels| sels.get(sel_norm.as_str()))
+      {
         Some(Ok(txt)) => Ok(txt.clone()),
         Some(Err(AuthDnsErr::NotFound)) | None => Err(mail_auth_core::Error::InvalidPublicKey),
         Some(Err(AuthDnsErr::TempError)) => Err(mail_auth_core::Error::SignatureMismatch),
@@ -321,8 +331,14 @@ impl<D: AuthDnsSpi> InboundAuthSpi for DnsAuthVerifier<D> {
         }
         (Ok(sig), Err(err)) => {
           let dom_norm = normalize_key_part(sig.domain);
-          let key = (dom_norm.clone(), normalize_key_part(sig.selector));
-          let (status, reason) = if matches!(txt_map.get(&key), Some(Err(AuthDnsErr::TempError))) {
+          let sel_norm = normalize_key_part(sig.selector);
+          let is_temp_err = matches!(
+            txt_map
+              .get(dom_norm.as_str())
+              .and_then(|sels| sels.get(sel_norm.as_str())),
+            Some(Err(AuthDnsErr::TempError))
+          );
+          let (status, reason) = if is_temp_err {
             (
               AuthResStatus::TempError,
               "dns lookup temporary error".to_owned(),
@@ -334,7 +350,7 @@ impl<D: AuthDnsSpi> InboundAuthSpi for DnsAuthVerifier<D> {
             AuthResEntry::new(AuthResMethod::Dkim, status)
               .with_reason(reason)
               .with_prop("header", "d", dom_norm)
-              .with_prop("header", "s", normalize_key_part(sig.selector)),
+              .with_prop("header", "s", sel_norm),
           );
         }
         (Err(err), _) => {
@@ -352,7 +368,7 @@ impl<D: AuthDnsSpi> InboundAuthSpi for DnsAuthVerifier<D> {
       );
     }
 
-    // 4. Verify RFC 8617 ARC chain with isolated ARC DNS quota (`RV38_04`, `RV58_03`).
+    // 3. Verify RFC 8617 ARC chain with isolated ARC DNS quota (`RV38_04`, `RV58_03`).
     if key_plan.arc_truncated {
       report.arc_status = ArcChainStatus::None;
       report.entries.push(
@@ -362,8 +378,12 @@ impl<D: AuthDnsSpi> InboundAuthSpi for DnsAuthVerifier<D> {
     } else {
       let saw_arc_temp_err = Cell::new(false);
       let arc_res = verify_arc(input.raw_eml, |dom, sel| {
-        let key = (normalize_key_part(dom), normalize_key_part(sel));
-        match txt_map.get(&key) {
+        let dom_norm = normalize_key_part(dom);
+        let sel_norm = normalize_key_part(sel);
+        match txt_map
+          .get(dom_norm.as_str())
+          .and_then(|sels| sels.get(sel_norm.as_str()))
+        {
           Some(Ok(txt)) => Ok(txt.clone()),
           Some(Err(AuthDnsErr::NotFound)) | None => Err(mail_auth_core::Error::InvalidPublicKey),
           Some(Err(AuthDnsErr::TempError)) => {
@@ -396,8 +416,8 @@ impl<D: AuthDnsSpi> InboundAuthSpi for DnsAuthVerifier<D> {
       }
     }
 
-    // 5. Evaluate DMARC RFC 9989 tree walk; multi/conflicting From headers NEVER fail open (`RV38_04`).
-    match evaluate_header_from_domain(&hdr_lines) {
+    // 4. Evaluate DMARC RFC 9989 tree walk; multi/conflicting From headers NEVER fail open (`RV38_04`).
+    match from_eval {
       FromHeaderEval::Single(from_domain) => {
         let dkim_refs: Vec<&str> = report
           .dkim_passed_domains
@@ -409,10 +429,14 @@ impl<D: AuthDnsSpi> InboundAuthSpi for DnsAuthVerifier<D> {
           match eval.step() {
             DmarcStep::Done(out) => break out,
             DmarcStep::NeedDns { name } => {
-              let ans = match self.dns.lookup_txt(&name).await {
-                Ok(recs) => DmarcDnsAnswer::Txt(recs),
-                Err(AuthDnsErr::NotFound) => DmarcDnsAnswer::NotFound,
-                Err(AuthDnsErr::TempError) => DmarcDnsAnswer::TempError,
+              let ans = if let Some((cached_name, cached_ans)) = cached_dmarc_first.take() {
+                if cached_name == name {
+                  cached_ans
+                } else {
+                  lookup_dmarc_answer(&self.dns, &name).await
+                }
+              } else {
+                lookup_dmarc_answer(&self.dns, &name).await
               };
               eval.feed_dns(ans);
             }
@@ -493,6 +517,108 @@ impl<D: AuthDnsSpi> InboundAuthSpi for DnsAuthVerifier<D> {
     }
 
     report
+  }
+}
+
+async fn eval_spf<D: AuthDnsSpi>(dns: &D, input: &InboundAuthInput<'_>) -> Option<SpfEvalResult> {
+  // Evaluate SPF using MAIL FROM domain, or HELO domain for null bounce sender `<>`.
+  let mailfrom_domain = extract_domain_from_addr(input.sender);
+  let from_helo = mailfrom_domain.is_none();
+  let domain = mailfrom_domain.or_else(|| normalize_dns_domain(input.helo))?;
+  // RFC 7208 section 7.3: synthesize postmaster@<helo> when MAIL FROM is null or domainless.
+  let helo_sender = from_helo.then(|| format!("postmaster@{domain}"));
+  let spf_sender = helo_sender.as_deref().unwrap_or(input.sender);
+  let mut eval = SpfEval::new(input.peer.ip(), domain.clone())
+    .with_helo(input.helo)
+    .with_sender(spf_sender);
+  let outcome = loop {
+    match eval.step() {
+      SpfStep::Done(res) => break res,
+      SpfStep::NeedDns { qtype, name } => {
+        let ans = match qtype {
+          SpfQueryKind::Txt => match dns.lookup_txt(&name).await {
+            Ok(recs) => SpfDnsAnswer::Txt(recs),
+            Err(AuthDnsErr::NotFound) => SpfDnsAnswer::NotFound,
+            Err(AuthDnsErr::TempError) => SpfDnsAnswer::TempError,
+          },
+          SpfQueryKind::A => match dns.lookup_a(&name).await {
+            Ok(ips) => SpfDnsAnswer::AddrList(ips.into_iter().map(Into::into).collect()),
+            Err(AuthDnsErr::NotFound) => SpfDnsAnswer::NotFound,
+            Err(AuthDnsErr::TempError) => SpfDnsAnswer::TempError,
+          },
+          SpfQueryKind::Aaaa => match dns.lookup_aaaa(&name).await {
+            Ok(ips) => SpfDnsAnswer::AddrList(ips.into_iter().map(Into::into).collect()),
+            Err(AuthDnsErr::NotFound) => SpfDnsAnswer::NotFound,
+            Err(AuthDnsErr::TempError) => SpfDnsAnswer::TempError,
+          },
+          SpfQueryKind::Mx => match dns.lookup_mx(&name).await {
+            Ok(hosts) => SpfDnsAnswer::MxList(hosts),
+            Err(AuthDnsErr::NotFound) => SpfDnsAnswer::NotFound,
+            Err(AuthDnsErr::TempError) => SpfDnsAnswer::TempError,
+          },
+        };
+        eval.feed_dns(ans);
+      }
+    }
+  };
+  Some(SpfEvalResult {
+    outcome,
+    domain,
+    from_helo,
+  })
+}
+
+async fn resolve_dkim_arc_keys<D: AuthDnsSpi>(dns: &D, key_plan: &KeyQueryPlan) -> DkimTxtMap {
+  let mut unique_keys: Vec<(String, String)> = Vec::with_capacity(
+    key_plan
+      .dkim_queries
+      .len()
+      .saturating_add(key_plan.arc_queries.len()),
+  );
+  let mut seen_keys: IHashSet<(String, String)> = IHashSet::new();
+  for (dom, sel) in key_plan
+    .dkim_queries
+    .iter()
+    .chain(key_plan.arc_queries.iter())
+  {
+    let key = (dom.clone(), sel.clone());
+    if seen_keys.insert(key.clone()) {
+      unique_keys.push(key);
+    }
+  }
+  let resolved_li = join_all(unique_keys.into_iter().map(|(dom, sel)| async move {
+    let qname = format!("{sel}._domainkey.{dom}");
+    let resolved = match dns.lookup_txt(&qname).await {
+      Ok(recs) => recs
+        .into_iter()
+        .find(|r| r.contains("v=DKIM1") || r.contains("p="))
+        .ok_or(AuthDnsErr::NotFound),
+      Err(err) => Err(err),
+    };
+    (dom, sel, resolved)
+  }))
+  .await;
+  let mut txt_map: DkimTxtMap = IHashMap::new();
+  for (dom, sel, resolved) in resolved_li {
+    txt_map.entry(dom).or_default().insert(sel, resolved);
+  }
+  txt_map
+}
+
+async fn prefetch_dmarc_txt<D: AuthDnsSpi>(
+  dns: &D,
+  qname: Option<&str>,
+) -> Option<(String, DmarcDnsAnswer)> {
+  let name = qname?;
+  let ans = lookup_dmarc_answer(dns, name).await;
+  Some((name.to_owned(), ans))
+}
+
+async fn lookup_dmarc_answer<D: AuthDnsSpi>(dns: &D, name: &str) -> DmarcDnsAnswer {
+  match dns.lookup_txt(name).await {
+    Ok(recs) => DmarcDnsAnswer::Txt(recs),
+    Err(AuthDnsErr::NotFound) => DmarcDnsAnswer::NotFound,
+    Err(AuthDnsErr::TempError) => DmarcDnsAnswer::TempError,
   }
 }
 

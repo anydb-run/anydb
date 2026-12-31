@@ -6,7 +6,7 @@ use anydb_rel_sys::{
 };
 use anydb_spi_kv::{KvErr, KvStore, KvTxn, ShardFence, WriteCond};
 use anydb_spi_rel::{RelKey, RelRow, RelTable};
-use anydb_spi_tenant::TenantErr;
+use anydb_spi_tenant::{CreateChildReq, TenantErr};
 use anydb_spi_type::{RowScratch, TenantId};
 
 use super::{
@@ -235,29 +235,28 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     route_slug: Option<&str>,
   ) -> Result<TenantMeta> {
     self
-      .create_child(caller, parent_id, name, route_slug, None, None)
-      .await
-  }
-
-  /// Creates a child with optional control-plane id and statement timeout.
-  pub async fn create_child(
-    &self,
-    caller: TenantId,
-    parent_id: TenantId,
-    name: &str,
-    route_slug: Option<&str>,
-    requested: Option<TenantId>,
-    timeout: Option<u64>,
-  ) -> Result<TenantMeta> {
-    self
-      .create_child_inner(
+      .create_child(CreateChildReq {
         caller,
         parent_id,
         name,
         route_slug,
+        requested: None,
+        timeout: None,
+      })
+      .await
+  }
+
+  /// Creates a child with optional control-plane id and statement timeout.
+  pub async fn create_child(&self, req: CreateChildReq<'_>) -> Result<TenantMeta> {
+    self
+      .create_child_inner(
+        req.caller,
+        req.parent_id,
+        req.name,
+        req.route_slug,
         ChildInit {
-          requested,
-          timeout,
+          requested: req.requested,
+          timeout: req.timeout,
           binding: None,
         },
       )

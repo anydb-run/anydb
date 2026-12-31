@@ -548,9 +548,19 @@ fn four_core_org_routing_drops_cold_orgs_and_hits_only_active_cores() -> TestRes
         let go2_rx = go2_rx.clone();
         async move {
           match core {
-            1 => {
+            1 | 2 => {
+              let (tag, db, table_id, go_rx) = if core == 1 {
+                ("route_a", "db_a", 9_001, go1_rx)
+              } else {
+                // Each core has its own allocator. Keep B distinct from A and the cold range 3..=26.
+                engine
+                  .ensure_org_id(OrgId::new(27), "route_b", TimeoutCeiling::default())
+                  .await
+                  .map_err(|err| err.to_string())?;
+                ("route_b", "db_b", 9_002, go2_rx)
+              };
               let (org, db, _) = engine
-                .seed("route_a", "db_a", "admin", TimeoutCeiling::default())
+                .seed(tag, db, "admin", TimeoutCeiling::default())
                 .await
                 .map_err(|err| err.to_string())?;
               engine
@@ -558,17 +568,17 @@ fn four_core_org_routing_drops_cold_orgs_and_hits_only_active_cores() -> TestRes
                 .await
                 .map_err(|err| err.to_string())?;
               ready_tx
-                .send((1, OrgId::new(org.tenant_id), db.db_id))
+                .send((core, OrgId::new(org.tenant_id), db.db_id))
                 .await
                 .map_err(|_| String::from("ready channel closed"))?;
-              go1_rx
+              go_rx
                 .recv()
                 .await
-                .map_err(|_| String::from("core 1 go channel closed"))?;
+                .map_err(|_| format!("core {core} go channel closed"))?;
               let event = loop {
                 let ev = timeout(Duration::from_secs(5), invalidation.recv())
                   .await
-                  .map_err(|_| String::from("core 1 did not receive active-org invalidation"))?
+                  .map_err(|_| format!("core {core} did not receive active-org invalidation"))?
                   .map_err(|err| err.to_string())?;
                 if ev.key != InvalidationKey::NodeLease {
                   break ev;
@@ -578,80 +588,24 @@ fn four_core_org_routing_drops_cold_orgs_and_hits_only_active_cores() -> TestRes
                 org_id: OrgId::new(org.tenant_id),
                 db_id: db.db_id,
                 schema_id: SchemaId::new(1),
-                table_id: TableId::new(9_001),
+                table_id: TableId::new(table_id),
                 new_epoch: 7,
               };
               if event.key != expected {
                 return Err(format!(
-                  "core 1 received unexpected invalidation: {:?}",
+                  "core {core} received unexpected invalidation: {:?}",
                   event.key
                 ));
               }
               if let Ok(Ok(extra)) = timeout(Duration::from_millis(80), invalidation.recv()).await
                 && extra.key != InvalidationKey::NodeLease
               {
-                return Err(String::from(
-                  "core 1 received an unrelated or cold-org invalidation",
-                ));
-              }
-              routed_tx
-                .send((1, event.key))
-                .await
-                .map_err(|_| String::from("routed channel closed"))?;
-            }
-            2 => {
-              // Each core has its own allocator. Keep B distinct from A and the cold range 3..=26.
-              engine
-                .ensure_org_id(OrgId::new(27), "route_b", TimeoutCeiling::default())
-                .await
-                .map_err(|err| err.to_string())?;
-              let (org, db, _) = engine
-                .seed("route_b", "db_b", "admin", TimeoutCeiling::default())
-                .await
-                .map_err(|err| err.to_string())?;
-              engine
-                .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
-                .await
-                .map_err(|err| err.to_string())?;
-              ready_tx
-                .send((2, OrgId::new(org.tenant_id), db.db_id))
-                .await
-                .map_err(|_| String::from("ready channel closed"))?;
-              go2_rx
-                .recv()
-                .await
-                .map_err(|_| String::from("core 2 go channel closed"))?;
-              let event = loop {
-                let ev = timeout(Duration::from_secs(5), invalidation.recv())
-                  .await
-                  .map_err(|_| String::from("core 2 did not receive active-org invalidation"))?
-                  .map_err(|err| err.to_string())?;
-                if ev.key != InvalidationKey::NodeLease {
-                  break ev;
-                }
-              };
-              let expected = InvalidationKey::Table {
-                org_id: OrgId::new(org.tenant_id),
-                db_id: db.db_id,
-                schema_id: SchemaId::new(1),
-                table_id: TableId::new(9_002),
-                new_epoch: 7,
-              };
-              if event.key != expected {
                 return Err(format!(
-                  "core 2 received unexpected invalidation: {:?}",
-                  event.key
-                ));
-              }
-              if let Ok(Ok(extra)) = timeout(Duration::from_millis(80), invalidation.recv()).await
-                && extra.key != InvalidationKey::NodeLease
-              {
-                return Err(String::from(
-                  "core 2 received an unrelated or cold-org invalidation",
+                  "core {core} received an unrelated or cold-org invalidation"
                 ));
               }
               routed_tx
-                .send((2, event.key))
+                .send((core, event.key))
                 .await
                 .map_err(|_| String::from("routed channel closed"))?;
             }

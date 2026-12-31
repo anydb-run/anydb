@@ -224,8 +224,7 @@ async fn m03_tiered_compression_off_hot_cold_and_32k_64k_block_parity() {
     let cold_meta = SstMeta::new(
       cold_id,
       2,
-      built.min_key,
-      built.max_key,
+      (built.min_key, built.max_key),
       built.bytes.len() as u64,
       built.entry_cnt,
       FilterKeyDomain::FullKey,
@@ -459,8 +458,7 @@ async fn m03_scan_records_off_hot_cold_tier_stats_and_32k_64k_cold_scan() {
     let cold_meta = SstMeta::new(
       cold_id,
       2,
-      built.min_key,
-      built.max_key,
+      (built.min_key, built.max_key),
       built.bytes.len() as u64,
       built.entry_cnt,
       FilterKeyDomain::FullKey,

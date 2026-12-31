@@ -1,8 +1,10 @@
 //! Worker channel contract and validation core for TLS certificate upserts (`EM1_04`).
 
+use core::fmt;
 #[cfg(feature = "mail_send")]
 use core::num::NonZeroU64;
-use core::{fmt, result::Result as CoreResult};
+#[cfg(feature = "mail_send")]
+use core::result::Result as CoreResult;
 
 #[cfg(feature = "mail_send")]
 use anydb_base::encode_hex;

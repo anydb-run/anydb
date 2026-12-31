@@ -97,10 +97,11 @@ fn mtls_client_cfg(max_streams: u64) -> Result<ClientCfg, String> {
   .map_err(|e| e.to_string())
 }
 
-async fn run_mtls_unary_stream_burst(initial_max_streams: u64, total_rpcs: u32) -> TestRes {
-  let (driver, _wake) = PlatDriver::new(&DriverCfg::new()).map_err(|e| e.to_string())?;
-  let net = NetCore::new(driver);
-
+async fn run_mtls_unary_stream_burst(
+  net: NetCore<PlatDriver>,
+  initial_max_streams: u64,
+  total_rpcs: u32,
+) -> TestRes {
   let srv_ep = Endpoint::bind_server(
     net.clone(),
     loopback(),
@@ -168,21 +169,26 @@ async fn run_mtls_unary_stream_burst(initial_max_streams: u64, total_rpcs: u32) 
   Ok(())
 }
 
-fn run<F: Future<Output = TestRes>>(fut: F) -> TestRes {
+fn run<F, Fut>(make: F) -> TestRes
+where
+  F: FnOnce(NetCore<PlatDriver>) -> Fut,
+  Fut: Future<Output = TestRes>,
+{
   let (driver, _wake) = PlatDriver::new(&DriverCfg::new()).map_err(|e| e.to_string())?;
+  let net = NetCore::new(Rc::clone(&driver));
+  let fut = make(net);
   Executor::new(driver).block_on(Box::pin(fut))
 }
 
 #[test]
 fn mtls_unary_recv_exact_exceeds_64_streams_and_grants_max_streams() -> TestRes {
-  run(run_mtls_unary_stream_burst(64, 600))
+  run(|net| run_mtls_unary_stream_burst(net, 64, 600))
 }
 
 #[test]
 fn mtls_unary_recv_exact_exceeds_default_max_streams() -> TestRes {
-  assert!(DEFAULT_MAX_STREAMS >= 1024);
-  run(run_mtls_unary_stream_burst(
-    DEFAULT_MAX_STREAMS,
-    (DEFAULT_MAX_STREAMS as u32) + 256,
-  ))
+  const _: () = assert!(DEFAULT_MAX_STREAMS >= 1024);
+  run(|net| {
+    run_mtls_unary_stream_burst(net, DEFAULT_MAX_STREAMS, (DEFAULT_MAX_STREAMS as u32) + 256)
+  })
 }

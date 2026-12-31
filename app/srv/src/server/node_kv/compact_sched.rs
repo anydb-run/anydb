@@ -8,16 +8,17 @@ mod usage;
 
 use core::{cmp::Reverse, fmt::Display, future::Future, time::Duration};
 use std::{
-  collections::{BTreeMap, BinaryHeap},
+  collections::{BTreeMap, BTreeSet, BinaryHeap},
   rc::Rc,
   time::{SystemTime, UNIX_EPOCH},
 };
 
 use anydb_kv_compact_sched::{
-  CompactionScheduler, LevelSnapshot, SchedPolicy, SstMeta as SchedSstMeta, TierPolicy,
+  CompactionPlanner, CompactionScheduler, LevelSnapshot, SchedPolicy, SstMeta as SchedSstMeta,
+  TierPolicy,
 };
-use anydb_kv_compact_spi::{CompactionsStore, map_obj_err};
-use anydb_kv_format::Manifest;
+use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, PlanJobOpts, map_obj_err};
+use anydb_kv_format::{FilterKeyDomain, Manifest};
 use anydb_kv_lsm::{LsmEngine, LsmErr};
 use anydb_kv_shard::ShardMgr;
 use anydb_net::Shutdown;
@@ -72,6 +73,15 @@ impl ShardCompactPolicy {
         ..SchedPolicy::default()
       },
       tier: TierPolicy::default(),
+    }
+  }
+
+  /// Clamps `max_output_bytes` against `obj.max_stream_obj_bytes()` when present (`0` = unbounded).
+  #[must_use]
+  pub fn clamp_max_output_bytes<O: ObjStore>(&self, obj: &O, max_output_bytes: u64) -> u64 {
+    match obj.max_stream_obj_bytes() {
+      Some(cap) if max_output_bytes == 0 || max_output_bytes > cap => cap,
+      _ => max_output_bytes,
     }
   }
 }
@@ -203,7 +213,14 @@ async fn ensure_compaction_sst_floor<O: ObjStore>(
   let needs_bump = match store.inner().get(&key).await {
     Ok(raw) => match <[u8; 8]>::try_from(raw.data.as_slice()) {
       Ok(bytes) => u64::from_be_bytes(bytes) < min_next_sst_id,
-      Err(_) => true,
+      Err(_) => {
+        log::warn!(
+          "anydbd: corrupt next_sst_id length {} at key={}",
+          raw.data.len(),
+          key.as_str()
+        );
+        return Err(CompactErr::CorruptFormat);
+      }
     },
     Err(ObjErr::NotFound) => true,
     Err(err) => return Err(CompactErr::Unavailable(err.to_string().into())),
@@ -304,6 +321,61 @@ where
     .await
     .map(|(report, ..)| report)
 }
+async fn schedule_tiered_with_max_output<O: ObjStore>(
+  store: &CompactionsStore<O>,
+  domain: FilterKeyDomain,
+  snap: &LevelSnapshot,
+  ctx: CompactRoundCtx,
+  max_output_bytes: u64,
+) -> CompactResult<Option<CompactionJob>> {
+  if snap
+    .sst_li
+    .iter()
+    .any(|s| domain.cmp_keys(&s.min_key, &s.max_key).is_gt())
+  {
+    return Err(CompactErr::InvalidInput(
+      "SST metadata has min_key > max_key".into(),
+    ));
+  }
+  let state = store.load_state().await?;
+  let mut in_flight = BTreeSet::new();
+  for job in &state.job_li {
+    if matches!(
+      job.state,
+      CompactionJobState::Submitted | CompactionJobState::Running | CompactionJobState::Compacted
+    ) {
+      for &id in &job.input_sst_li {
+        in_flight.insert(id);
+      }
+    }
+  }
+  let mut planner = CompactionPlanner::new(ctx.policy.sched, domain);
+  planner.set_gc_safe_point(ctx.authorized_gc_floor);
+  let Some((plan, tier_spec)) =
+    planner.plan_tiered_with_in_flight(snap, &ctx.policy.tier, &in_flight)
+  else {
+    return Ok(None);
+  };
+  let job = store
+    .plan_job_at_safe_point(
+      PlanJobOpts {
+        shard: store.shard(),
+        input_sst_li: plan.input_sst_li,
+        target_level: plan.target_level,
+        fence: state.manifest_fence,
+        tier_spec: Some(tier_spec),
+        key_range: CompactionRange::full(),
+        max_output_bytes,
+        can_drop_tombstones: plan.can_drop_tombstones,
+        input_level_li: plan.input_level_li,
+        now_ms: ctx.now_ms,
+      },
+      plan.gc_safe_point_ts,
+    )
+    .await?;
+  Ok(Some(job))
+}
+
 async fn drive_shard_compaction_once_inner<O, D, C>(
   obj: &O,
   shard_id: ShardId,
@@ -449,11 +521,24 @@ where
         .await
         .map_err(|e| cerr("ensure_sst_floor", e))?;
     }
+    let max_output_bytes = policy.clamp_max_output_bytes(obj, 0);
     let level_snap = level_snapshot_from_manifest(&post_snap);
-    let scheduled = sched
-      .maybe_schedule_tiered(&level_snap, &policy.tier, now_ms)
+    let scheduled = if max_output_bytes == 0 {
+      sched
+        .maybe_schedule_tiered(&level_snap, &policy.tier, now_ms)
+        .await
+        .map_err(|e| cerr("maybe_schedule_tiered", e))?
+    } else {
+      schedule_tiered_with_max_output(
+        sched.store(),
+        engine.key_domain(),
+        &level_snap,
+        ctx,
+        max_output_bytes,
+      )
       .await
-      .map_err(|e| cerr("maybe_schedule_tiered", e))?;
+      .map_err(|e| cerr("maybe_schedule_tiered", e))?
+    };
     report.scheduled_job = scheduled.is_some();
   }
   let has_active_jobs = post_state.job_li.iter().any(|j| {
@@ -474,11 +559,33 @@ where
   D: 'static,
   C: BlockCache + Clone + 'static,
 {
-  let proof = mgr.authorized_gc_floor(shard_id, epoch).ok().flatten()?;
+  let proof = match mgr.authorized_gc_floor(shard_id, epoch) {
+    Ok(Some(proof)) => proof,
+    Ok(None) => return None,
+    Err(err) => {
+      log::debug!(
+        "anydbd: authorized gc floor check failed shard={} epoch={}: {err}",
+        shard_id.0,
+        epoch.0
+      );
+      return None;
+    }
+  };
   if proof.shard != shard_id || proof.epoch != epoch {
     return None;
   }
-  hlc_to_tso_u64(proof.floor).ok().filter(|&ts| ts > 0)
+  match hlc_to_tso_u64(proof.floor) {
+    Ok(ts) if ts > 0 => Some(ts),
+    Ok(_) => None,
+    Err(err) => {
+      log::warn!(
+        "anydbd: authorized gc floor HLC conversion failed shard={} epoch={}: {err}",
+        shard_id.0,
+        epoch.0
+      );
+      None
+    }
+  }
 }
 fn held_shard_compaction_ctx<O, D, C>(
   mgr: &ShardMgr<O, D, C>,
@@ -490,7 +597,17 @@ where
   C: BlockCache + Clone + 'static,
 {
   let lease = mgr.lease(shard_id)?;
-  let engine = mgr.engine_live(shard_id).ok()?;
+  let engine = match mgr.engine_live(shard_id) {
+    Ok(engine) => engine,
+    Err(err) => {
+      log::debug!(
+        "anydbd: held shard compaction engine unavailable shard={} epoch={}: {err}",
+        shard_id.0,
+        lease.epoch.0
+      );
+      return None;
+    }
+  };
   (engine.epoch() == lease.epoch)
     .then(|| (engine, authorized_gc_safe_point(mgr, shard_id, lease.epoch)))
 }

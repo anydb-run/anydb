@@ -28,6 +28,32 @@ use crate::{
   },
 };
 
+/// Arguments for [`PeerObjClient::compact_packed_volume_with_idem`].
+#[derive(Debug, Clone)]
+#[must_use]
+pub struct CompactVolumeArgs<'a> {
+  /// Source pack object key to compact from.
+  pub old_pack_key: &'a ObjKey,
+  /// Destination pack object key to seal live needles into.
+  pub new_pack_key: &'a ObjKey,
+  /// Numeric identifier assigned to the destination pack.
+  pub new_pack_id: u64,
+  /// Blob identifiers to preserve in the destination pack.
+  pub live_blob_ids: &'a [u64],
+  /// Write precondition enforced when sealing the destination pack.
+  pub cond: PutCond,
+  /// Caller-supplied idempotency key for safe retry deduplication.
+  pub idem_key: u64,
+}
+
+struct PutPackedBatchArgs<'a> {
+  pack_key: &'a ObjKey,
+  pack_id: u64,
+  items: &'a [PackWriteItem<'a>],
+  cond: &'a PutCond,
+  idem_key: u64,
+}
+
 struct StatFlushGuard<'a> {
   state: &'a RefCell<StatSyncState>,
   notify: &'a Notify,
@@ -76,23 +102,9 @@ impl<D: UdpDriver + 'static, S: ObjStore, C: RpcConn + 'static> PeerObjClient<D,
   /// Compacts a packed volume using an explicit idempotency key for safe retry deduplication.
   pub async fn compact_packed_volume_with_idem(
     &self,
-    old_pack_key: &ObjKey,
-    new_pack_key: &ObjKey,
-    new_pack_id: u64,
-    live_blob_ids: &[u64],
-    cond: PutCond,
-    idem_key: u64,
+    args: CompactVolumeArgs<'_>,
   ) -> ObjResult<Option<PackSealResult>> {
-    self
-      .packed_compact_volume_with_idem_impl(
-        old_pack_key,
-        new_pack_key,
-        new_pack_id,
-        live_blob_ids,
-        cond,
-        idem_key,
-      )
-      .await
+    self.packed_compact_volume_with_idem_impl(args).await
   }
 
   pub(crate) async fn packed_put_batch_impl(
@@ -132,14 +144,17 @@ impl<D: UdpDriver + 'static, S: ObjStore, C: RpcConn + 'static> PeerObjClient<D,
         let total_bytes = items
           .iter()
           .fold(0_usize, |acc, it| acc.saturating_add(it.data.len()));
+        let args = PutPackedBatchArgs {
+          pack_key,
+          pack_id,
+          items,
+          cond: &cond,
+          idem_key,
+        };
         if total_bytes <= MAX_SMALL_OBJ_BYTE && items.len() <= MAX_UNARY_PACKED_ITEMS {
-          self
-            .remote_put_packed_batch_unary(remote, pack_key, pack_id, items, &cond, idem_key)
-            .await
+          self.remote_put_packed_batch_unary(remote, args).await
         } else {
-          self
-            .remote_put_packed_batch_stream(remote, pack_key, pack_id, items, &cond, idem_key)
-            .await
+          self.remote_put_packed_batch_stream(remote, args).await
         }
       }
     }
@@ -216,41 +231,42 @@ impl<D: UdpDriver + 'static, S: ObjStore, C: RpcConn + 'static> PeerObjClient<D,
     cond: PutCond,
   ) -> ObjResult<Option<PackSealResult>> {
     self
-      .packed_compact_volume_with_idem_impl(
+      .packed_compact_volume_with_idem_impl(CompactVolumeArgs {
         old_pack_key,
         new_pack_key,
         new_pack_id,
         live_blob_ids,
         cond,
-        self.alloc_idem_key(),
-      )
+        idem_key: self.alloc_idem_key(),
+      })
       .await
   }
 
   async fn packed_compact_volume_with_idem_impl(
     &self,
-    old_pack_key: &ObjKey,
-    new_pack_key: &ObjKey,
-    new_pack_id: u64,
-    live_blob_ids: &[u64],
-    cond: PutCond,
-    idem_key: u64,
+    args: CompactVolumeArgs<'_>,
   ) -> ObjResult<Option<PackSealResult>> {
     match self.target.resolve() {
       Ok(s) => {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
-        s.compact_packed_volume(old_pack_key, new_pack_key, new_pack_id, live_blob_ids, cond)
-          .await
+        s.compact_packed_volume(
+          args.old_pack_key,
+          args.new_pack_key,
+          args.new_pack_id,
+          args.live_blob_ids,
+          args.cond,
+        )
+        .await
       }
       Err(remote) => {
         self.flush_stat_deltas_impl().await;
         let mut req = CompactPackedVolumeReq::from_args(
           0,
-          old_pack_key,
-          new_pack_key,
-          new_pack_id,
-          live_blob_ids,
-          &cond,
+          args.old_pack_key,
+          args.new_pack_key,
+          args.new_pack_id,
+          args.live_blob_ids,
+          &args.cond,
         );
         let resp: CompactPackedVolumeResp = call_with_reconnect(
           remote.endpoint,
@@ -259,7 +275,7 @@ impl<D: UdpDriver + 'static, S: ObjStore, C: RpcConn + 'static> PeerObjClient<D,
             req.drive_id = drive_id;
             let opts = CallOpts::default()
               .with_timeout(remote.timeout)
-              .with_idem_key(idem_key);
+              .with_idem_key(args.idem_key);
             client
               .unary_with_opts(SVC_OBJ, M_COMPACT_PACKED_VOLUME, &req, opts)
               .await
@@ -274,13 +290,10 @@ impl<D: UdpDriver + 'static, S: ObjStore, C: RpcConn + 'static> PeerObjClient<D,
   async fn remote_put_packed_batch_unary(
     &self,
     remote: RemoteTarget<'_, D, C>,
-    pack_key: &ObjKey,
-    pack_id: u64,
-    items: &[PackWriteItem<'_>],
-    cond: &PutCond,
-    idem_key: u64,
+    args: PutPackedBatchArgs<'_>,
   ) -> ObjResult<PackSealResult> {
-    let mut req = PutPackedBatchReq::from_args(0, pack_key, pack_id, items, cond);
+    let mut req =
+      PutPackedBatchReq::from_args(0, args.pack_key, args.pack_id, args.items, args.cond);
     let resp: PackSealResp = call_with_reconnect(
       remote.endpoint,
       &self.remote_rpc_cnt,
@@ -288,7 +301,7 @@ impl<D: UdpDriver + 'static, S: ObjStore, C: RpcConn + 'static> PeerObjClient<D,
         req.drive_id = drive_id;
         let opts = CallOpts::default()
           .with_timeout(remote.timeout)
-          .with_idem_key(idem_key);
+          .with_idem_key(args.idem_key);
         client
           .unary_with_opts(SVC_OBJ, M_PUT_PACKED_BATCH, &req, opts)
           .await
@@ -301,13 +314,9 @@ impl<D: UdpDriver + 'static, S: ObjStore, C: RpcConn + 'static> PeerObjClient<D,
   async fn remote_put_packed_batch_stream(
     &self,
     remote: RemoteTarget<'_, D, C>,
-    pack_key: &ObjKey,
-    pack_id: u64,
-    items: &[PackWriteItem<'_>],
-    cond: &PutCond,
-    idem_key: u64,
+    args: PutPackedBatchArgs<'_>,
   ) -> ObjResult<PackSealResult> {
-    let item_cnt = u32::try_from(items.len())
+    let item_cnt = u32::try_from(args.items.len())
       .map_err(|_| ObjErr::InvalidArg("packed batch item count exceeds u32::MAX".into()))?;
     let budget = CallBudget::from_timeout(remote.timeout);
     let mut retry = StreamRetry::new();
@@ -319,11 +328,11 @@ impl<D: UdpDriver + 'static, S: ObjStore, C: RpcConn + 'static> PeerObjClient<D,
       let init_msg = PutPackedStreamInitMsg {
         drive_id: bs.drive_slot,
         wire_ver: OBJ_WIRE_VERSION,
-        idem_key,
-        pack_key: pack_key.as_str().to_owned(),
-        pack_id,
+        idem_key: args.idem_key,
+        pack_key: args.pack_key.as_str().to_owned(),
+        pack_id: args.pack_id,
         item_cnt,
-        cond: encode_cond_fields(cond),
+        cond: encode_cond_fields(args.cond),
       };
       let init_payload = encode_msg(&init_msg).map_err(map_err)?;
       let Some(rem_ms) = attempt_budget.remaining_ms() else {
@@ -340,7 +349,7 @@ impl<D: UdpDriver + 'static, S: ObjStore, C: RpcConn + 'static> PeerObjClient<D,
       if let Err(err) = write_frame_budget(
         &mut bs.stream,
         &init_frame,
-        items.is_empty(),
+        args.items.is_empty(),
         &attempt_budget,
       )
       .await
@@ -359,7 +368,7 @@ impl<D: UdpDriver + 'static, S: ObjStore, C: RpcConn + 'static> PeerObjClient<D,
       }
 
       if early_write_err.is_none() {
-        for (idx, item) in items.iter().enumerate() {
+        for (idx, item) in args.items.iter().enumerate() {
           let Some(rem_ms) = budget.remaining_ms() else {
             early_write_err = Some(RpcErr::Timeout);
             break;
@@ -372,7 +381,7 @@ impl<D: UdpDriver + 'static, S: ObjStore, C: RpcConn + 'static> PeerObjClient<D,
           let payload = encode_msg(&msg).map_err(map_err)?;
           let frame = RpcFrame::new(MsgKind::StreamItem, SVC_OBJ, M_PUT_PACKED_STREAM, payload)
             .with_timeout_ms(Some(rem_ms));
-          let is_last = idx + 1 == items.len();
+          let is_last = idx + 1 == args.items.len();
           if let Err(err) = write_frame_budget(&mut bs.stream, &frame, is_last, &budget).await {
             early_write_err = Some(err);
             break;
@@ -392,7 +401,7 @@ impl<D: UdpDriver + 'static, S: ObjStore, C: RpcConn + 'static> PeerObjClient<D,
         other => other,
       };
 
-      let resp_budget = if items.is_empty() {
+      let resp_budget = if args.items.is_empty() {
         attempt_budget
       } else {
         budget

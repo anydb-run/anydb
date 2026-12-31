@@ -1,6 +1,6 @@
 //! Regression tests (`LR2_37`) for witness fence wakeup and `ProposalDropped` delivery.
 
-mod common;
+pub mod common;
 
 use core::cell::Cell;
 use std::{

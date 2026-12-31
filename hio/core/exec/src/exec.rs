@@ -45,7 +45,6 @@ const _: () = assert!(COOP_BUDGET > 0);
 #[cfg(all(feature = "test-support", feature = "std"))]
 #[doc(hidden)]
 pub use self::cold_root::__test_exec;
-pub(crate) use self::cold_root::is_root_waker;
 #[cfg(feature = "std")]
 use crate::blocking::{BlockingCancel, BlockingCfg, BlockingHandle};
 use crate::{

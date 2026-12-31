@@ -9,7 +9,7 @@ use std::{error::Error, thread::sleep, time::Duration};
 
 use anydb_rel_sys::{TenantRow, TenantRowKey};
 use anydb_spi_rel::{RelKey, RelRow, RelTable};
-use anydb_spi_tenant::{CapMask, ConnLeaseReq};
+use anydb_spi_tenant::{AuthorizeSyncReq, CapMask, ConnLeaseReq};
 use anydb_spi_type::{EngineId, EngineMask, PrincipalId, ResourceId, TenantId};
 use anydb_tenant::TenantPlane;
 use hio_sync::AbortSource;
@@ -117,11 +117,13 @@ fn gv3_32_stalled_cdc_auth_does_not_advance_last_cdc_sync() -> TestResult {
     let resource_id = ResourceId::new(9_999).ok_or("zero resource id")?;
     let allowed = plane
       .authorize_with_sync(
-        &auth_session,
-        resource_id,
-        CapMask::ALL,
-        None,
-        &token,
+        AuthorizeSyncReq {
+          session: &auth_session,
+          resource_id,
+          cap: CapMask::ALL,
+          deadline: None,
+          abort: &token,
+        },
         || true,
       )
       .await?;

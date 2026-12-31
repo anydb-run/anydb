@@ -1,7 +1,7 @@
 use core::{future::Future, pin::Pin, time::Duration};
 use std::{
   fs,
-  io::{Read, Result as IoResult, Write},
+  io::{Error as IoError, Read, Result as IoResult, Write},
   net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
   os::unix::net::UnixStream as StdUnixStream,
   path::{Path, PathBuf},
@@ -112,26 +112,28 @@ pub(super) fn storage_cfg(opts: StorageCfgOpts<'_>) -> DaemonCfg {
   cfg
 }
 
-pub(super) fn query_only_sql_cfg(
-  node_id: u32,
-  conf_dir: &Path,
-  pg_addr: SocketAddr,
-  admin_addr: SocketAddr,
-  kv_seeds: Vec<SocketAddr>,
-  obj_peers: Vec<SocketAddr>,
-  consensus_peers: Vec<(u32, SocketAddr)>,
-) -> DaemonCfg {
-  let mut cfg = base_daemon_cfg(conf_dir);
-  cfg.engine.shared.node_id = Some(node_id);
+pub(super) struct QueryOnlySqlCfgOpts<'a> {
+  pub(super) node_id: u32,
+  pub(super) conf_dir: &'a Path,
+  pub(super) pg_addr: SocketAddr,
+  pub(super) admin_addr: SocketAddr,
+  pub(super) kv_seeds: Vec<SocketAddr>,
+  pub(super) obj_peers: Vec<SocketAddr>,
+  pub(super) consensus_peers: Vec<(u32, SocketAddr)>,
+}
+
+pub(super) fn query_only_sql_cfg(opts: QueryOnlySqlCfgOpts<'_>) -> DaemonCfg {
+  let mut cfg = base_daemon_cfg(opts.conf_dir);
+  cfg.engine.shared.node_id = Some(opts.node_id);
   cfg.engine.shared.data_dir = None;
-  cfg.admin_listen = admin_addr;
+  cfg.admin_listen = opts.admin_addr;
   cfg.node.enabled_role_li = vec![NodeRole::Sql];
-  cfg.node.kv_peer_li = kv_seeds;
-  cfg.node.obj_peer_li = obj_peers;
-  cfg.node.consensus_peer_li = consensus_peers;
+  cfg.node.kv_peer_li = opts.kv_seeds;
+  cfg.node.obj_peer_li = opts.obj_peers;
+  cfg.node.consensus_peer_li = opts.consensus_peers;
   if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
     pg.enabled = true;
-    pg.plain_listen = pg_addr;
+    pg.plain_listen = opts.pg_addr;
   }
   cfg
 }
@@ -374,18 +376,53 @@ pub(super) fn role_cfg(opts: RoleCfgOpts<'_>) -> DaemonCfg {
   c
 }
 
-pub(super) fn assert_witness_members_unchanged(admins: &[(SocketAddr, String)]) {
-  for (a, tok) in admins {
-    let st = http_req(
-      *a,
-      &format!(
-        "GET /api/v1/witness/status HTTP/1.1\r\nHost: {a}\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
-      ),
-    )
-    .expect("witness status");
+pub(super) fn query_uds_witness_status(sock: &Path) -> IoResult<AdminUdsResponse> {
+  let mut stream = StdUnixStream::connect(sock)?;
+  stream.set_read_timeout(Some(Duration::from_secs(12)))?;
+  let mut hdr = [0_u8; UDS_FRAME_LEN_PREFIX_BYTE];
+  stream.read_exact(&mut hdr)?;
+  let ch_len = decode_uds_frame_len(hdr).map_err(|err| IoError::other(err.to_string()))?;
+  let mut ch_buf = vec![0_u8; ch_len];
+  stream.read_exact(&mut ch_buf)?;
+  let _challenge: AdminUdsChallenge =
+    decode_uds_payload(&ch_buf).map_err(|err| IoError::other(err.to_string()))?;
+  let frame = encode_uds_frame(&AdminUdsRequest::WitnessStatus)
+    .map_err(|err| IoError::other(err.to_string()))?;
+  stream.write_all(&frame)?;
+  stream.flush()?;
+  stream.read_exact(&mut hdr)?;
+  let resp_len = decode_uds_frame_len(hdr).map_err(|err| IoError::other(err.to_string()))?;
+  let mut resp_buf = vec![0_u8; resp_len];
+  stream.read_exact(&mut resp_buf)?;
+  decode_uds_payload(&resp_buf).map_err(|err| IoError::other(err.to_string()))
+}
+
+pub(super) fn wait_witness_uds_ready(sock: &Path, handle: &NodeJoin, tries: usize) {
+  for _ in 0..tries {
     assert!(
-      st.contains("\"member_li\":[1,2,3]"),
-      "witness member_li mutated on {a}: {st}"
+      !handle.is_finished(),
+      "witness exited before admin UDS ready on {}",
+      sock.display()
+    );
+    if let Ok(resp) = query_uds_witness_status(sock)
+      && resp.ok
+      && resp.message.contains("\"member_li\":[1,2,3]")
+    {
+      return;
+    }
+    std_sleep(Duration::from_millis(50));
+  }
+  panic!("witness {} not ready", sock.display());
+}
+
+pub(super) fn assert_witness_members_unchanged(w_uds: &[PathBuf]) {
+  for sock in w_uds {
+    let resp = query_uds_witness_status(sock).expect("witness status");
+    assert!(
+      resp.ok && resp.message.contains("\"member_li\":[1,2,3]"),
+      "witness member_li mutated on {}: {}",
+      sock.display(),
+      resp.message
     );
   }
 }

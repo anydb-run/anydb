@@ -616,5 +616,107 @@ async fn run_data_prewrite_retry(
   Ok(())
 }
 
+#[test]
+fn point_select_large_in_list_dedups_and_preserves_order() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+
+    sql(
+      session
+        .execute("CREATE TABLE large_in_probe (id int4 PRIMARY KEY, v int4)")
+        .await,
+    )?;
+    let values = (1..=64_i32)
+      .map(|id| format!("({id}, {})", id * 10))
+      .collect::<Vec<_>>()
+      .join(", ");
+    sql(
+      session
+        .execute(&format!("INSERT INTO large_in_probe VALUES {values}"))
+        .await,
+    )?;
+
+    // Non-monotonic unique order with duplicates both before and after the
+    // 16-key linear-to-hash deduplication threshold.
+    let expected: Vec<i32> = (1..=64_i32)
+      .step_by(2)
+      .chain((2..=64_i32).step_by(2))
+      .collect();
+    let mut in_li: Vec<i32> = Vec::with_capacity(expected.len() * 2 + 16);
+    in_li.extend_from_slice(&expected[..16]);
+    in_li.extend_from_slice(&expected[..16]);
+    in_li.extend_from_slice(&expected[16..]);
+    in_li.extend(expected.iter().rev().copied());
+    let in_sql = in_li
+      .iter()
+      .map(i32::to_string)
+      .collect::<Vec<_>>()
+      .join(", ");
+
+    let res = sql(
+      session
+        .execute(&format!(
+          "SELECT id, v FROM large_in_probe WHERE id IN ({in_sql})"
+        ))
+        .await,
+    )?;
+    assert_eq!(res.row_li.len(), expected.len());
+    for (idx, &id) in expected.iter().enumerate() {
+      assert_eq!(cell(&res, idx, 0), id.to_string());
+      assert_eq!(cell(&res, idx, 1), (id * 10).to_string());
+    }
+    Ok(())
+  }))
+}
+
+#[test]
+fn point_select_in_1025_uses_fast_path() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let (metric, mut session) = warm_lease_retry_session().await?;
+    sql(
+      session
+        .execute("CREATE TABLE in_1025_probe (id int4 PRIMARY KEY, v int4)")
+        .await,
+    )?;
+    for chunk in [1..=512_i32, 513..=1025_i32] {
+      let values = chunk
+        .map(|id| format!("({id}, {})", id * 10))
+        .collect::<Vec<_>>()
+        .join(", ");
+      sql(
+        session
+          .execute(&format!("INSERT INTO in_1025_probe VALUES {values}"))
+          .await,
+      )?;
+    }
+
+    let in_sql = (1..=1025_i32)
+      .map(|id| id.to_string())
+      .collect::<Vec<_>>()
+      .join(", ");
+    metric.reset();
+    let res = sql(
+      session
+        .execute(&format!(
+          "SELECT id, v FROM in_1025_probe WHERE id IN ({in_sql})"
+        ))
+        .await,
+    )?;
+    assert_eq!(res.row_li.len(), 1025);
+    for (idx, id) in (1..=1025_i32).enumerate() {
+      assert_eq!(cell(&res, idx, 0), id.to_string());
+      assert_eq!(cell(&res, idx, 1), (id * 10).to_string());
+    }
+    // 1025 keys stay on the batched point-get fast path without scanning.
+    assert_eq!(metric.base_scan_cnt.get(), 0);
+    assert_eq!(metric.base_get_key_cnt.get(), 1025);
+    assert!(metric.batch_get_req_cnt.get() >= 1);
+    Ok(())
+  }))
+}
+
 #[path = "issue08a4b_point_fastpath/write_retry.rs"]
 mod write_retry;

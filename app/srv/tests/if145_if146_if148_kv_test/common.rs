@@ -95,17 +95,14 @@ pub(super) fn witness_cfg(
   learner: bool,
   shard_count: u32,
 ) -> DaemonCfg {
-  let mut c = base_cfg(dir);
-  c.engine.shared.node_id = Some(id);
-  c.admin_listen = free_tcp_addr();
-  c.admin_uds = Some(dir.join("admin.sock"));
-  c.node.enabled_role_li = vec![NodeRole::Consensus];
-  c.node.cluster_id = Some(1);
-  c.node.peer_listen = Some(peer_base);
-  c.node.consensus_peer_li = peers;
-  c.node.consensus_learner = learner;
-  c.node.shard_count = Some(shard_count);
-  c
+  let role_spec = NodeRoleSpec {
+    roles: vec![NodeRole::Consensus],
+    learner,
+    init_shards: None,
+  };
+  let mut spec = data_spec(peers, Vec::new(), Vec::new(), shard_count);
+  spec.uds_path = Some(dir.join("admin.sock"));
+  node_cfg_with_roles(id, dir, peer_base, &role_spec, spec)
 }
 
 pub(super) struct DataNodeSpec {
@@ -122,22 +119,17 @@ pub(super) fn data_cfg(
   peer_base: SocketAddr,
   spec: DataNodeSpec,
 ) -> DaemonCfg {
-  let mut c = base_cfg(dir);
-  c.engine.shared.node_id = Some(id);
-  c.admin_listen = free_tcp_addr();
-  c.admin_uds = spec.uds_path;
-  c.node.enabled_role_li = if spec.obj_peers.is_empty() {
+  let roles = if spec.obj_peers.is_empty() {
     vec![NodeRole::Obj, NodeRole::Kv]
   } else {
     vec![NodeRole::Kv]
   };
-  c.node.peer_listen = Some(peer_base);
-  c.node.consensus_peer_li = spec.witness_peers;
-  c.node.kv_peer_li = spec.kv_seeds;
-  c.node.obj_peer_li = spec.obj_peers;
-  c.node.shard_count = Some(spec.shard_count);
-  c.node.init_shard_li = None;
-  c
+  let role_spec = NodeRoleSpec {
+    roles,
+    learner: false,
+    init_shards: None,
+  };
+  node_cfg_with_roles(id, dir, peer_base, &role_spec, spec)
 }
 
 pub(super) fn compact_cfg(
@@ -171,15 +163,7 @@ impl NodeRoleSpec {
     peer_base: SocketAddr,
     spec: DataNodeSpec,
   ) -> DaemonCfg {
-    node_cfg_with_roles(
-      id,
-      dir,
-      peer_base,
-      self.roles.clone(),
-      self.learner,
-      self.init_shards.clone(),
-      spec,
-    )
+    node_cfg_with_roles(id, dir, peer_base, self, spec)
   }
 }
 
@@ -187,25 +171,41 @@ pub(super) fn node_cfg_with_roles(
   id: u32,
   dir: &Path,
   peer_base: SocketAddr,
-  roles: Vec<NodeRole>,
-  learner: bool,
-  init_shards: Option<Vec<u64>>,
+  role_spec: &NodeRoleSpec,
   spec: DataNodeSpec,
 ) -> DaemonCfg {
   let mut c = base_cfg(dir);
   c.engine.shared.node_id = Some(id);
   c.admin_listen = free_tcp_addr();
   c.admin_uds = spec.uds_path;
-  c.node.cluster_id = roles.contains(&NodeRole::Consensus).then_some(1);
-  c.node.enabled_role_li = roles;
+  c.node.cluster_id = role_spec.roles.contains(&NodeRole::Consensus).then_some(1);
+  c.node.enabled_role_li = role_spec.roles.clone();
   c.node.peer_listen = Some(peer_base);
   c.node.consensus_peer_li = spec.witness_peers;
   c.node.kv_peer_li = spec.kv_seeds;
   c.node.obj_peer_li = spec.obj_peers;
-  c.node.consensus_learner = learner;
+  c.node.consensus_learner = role_spec.learner;
   c.node.shard_count = Some(spec.shard_count);
-  c.node.init_shard_li = init_shards;
+  c.node.init_shard_li = role_spec.init_shards.clone();
   c
+}
+
+pub(super) struct WitnessSpec {
+  pub(super) peers: Vec<(u32, SocketAddr)>,
+  pub(super) learner: bool,
+  pub(super) shard_count: u32,
+}
+
+pub(super) fn witness_spec(
+  peers: Vec<(u32, SocketAddr)>,
+  learner: bool,
+  shard_count: u32,
+) -> WitnessSpec {
+  WitnessSpec {
+    peers,
+    learner,
+    shard_count,
+  }
 }
 
 pub(super) fn data_spec(
@@ -443,16 +443,19 @@ impl TestCluster {
     id: u32,
     tag: &str,
     peer_base: SocketAddr,
-    peers: Vec<(u32, SocketAddr)>,
-    learner: bool,
-    shard_count: u32,
+    spec: WitnessSpec,
   ) {
     let dir = unique_dir(tag);
     let sock = dir.join("admin.sock");
-    self.add(
-      witness_cfg(id, &dir, peer_base, peers, learner, shard_count),
-      dir,
+    let cfg = witness_cfg(
+      id,
+      &dir,
+      peer_base,
+      spec.peers,
+      spec.learner,
+      spec.shard_count,
     );
+    self.add(cfg, dir);
     wait_witness_ready(&sock);
   }
 

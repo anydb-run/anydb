@@ -114,17 +114,31 @@ pub fn parse_multipart_form_boundary(content_type: &str) -> Result<String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BoundarySuffixState {
+  pub(super) from_preamble: bool,
+  pub(super) dash_pending: u8,
+  pub(super) lws_len: usize,
+  pub(super) pending_cr: bool,
+}
+
+impl BoundarySuffixState {
+  pub(super) const fn new(from_preamble: bool) -> Self {
+    Self {
+      from_preamble,
+      dash_pending: 0,
+      lws_len: 0,
+      pending_cr: false,
+    }
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FormState {
   Preamble {
     at_line_start: bool,
     pending_cr: bool,
   },
-  BoundarySuffix {
-    from_preamble: bool,
-    dash_pending: u8,
-    lws_len: usize,
-    pending_cr: bool,
-  },
+  BoundarySuffix(BoundarySuffixState),
   PartHeader,
   PartBody,
   Epilogue,
@@ -285,23 +299,11 @@ impl MultipartFormParser {
           }
           self.step_preamble(chunk, pos, at_line_start, pending_cr)?;
         }
-        FormState::BoundarySuffix {
-          from_preamble,
-          dash_pending,
-          lws_len,
-          pending_cr,
-        } => {
+        FormState::BoundarySuffix(suffix) => {
           if *pos >= chunk.len() {
             return Ok(FormEvent::NeedMore);
           }
-          if let Some(ev) = self.step_boundary_suffix(
-            chunk,
-            pos,
-            from_preamble,
-            dash_pending,
-            lws_len,
-            pending_cr,
-          )? {
+          if let Some(ev) = self.step_boundary_suffix(chunk, pos, suffix)? {
             return Ok(ev);
           }
           if matches!(self.state, FormState::PartBody)
@@ -343,12 +345,12 @@ impl MultipartFormParser {
   pub fn finish_events(&mut self) -> Result<FormEvent<'static>> {
     match self.state {
       FormState::Epilogue => Ok(FormEvent::Finished),
-      FormState::BoundarySuffix {
+      FormState::BoundarySuffix(BoundarySuffixState {
         from_preamble: false,
         dash_pending: 2,
         pending_cr: false,
         ..
-      } => {
+      }) => {
         self.suffix_buf.clear();
         self.state = FormState::Epilogue;
         if let Some(ev) = self.take_active_part_event() {

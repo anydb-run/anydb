@@ -38,7 +38,7 @@ use hio_rpc::{
 use crate::common::{
   TestCluster, compact_cfg, data_spec, discover_shard_keys, free_peer_block, lease_owner_view,
   peer_offset, rpc_connect_block, shard_ctrl_rpc_live, unique_dir, wait_data_nodes_active,
-  write_shard_values,
+  witness_spec, write_shard_values,
 };
 
 /// Witness RPC proxy that counts revoke calls forwarded to the real witness.
@@ -229,7 +229,7 @@ fn if158_fenced_drain_rejects_bad_targets_and_reentry_replay() {
   let revoke_cnt = Arc::new(AtomicU64::new(0));
   let (proxy_addr, proxy_stop, proxy_handle) = spawn_witness_proxy(w, Arc::clone(&revoke_cnt));
   let mut cl = TestCluster::new();
-  cl.add_witness(101, "158_w", pw, vec![(101, w)], false, sc);
+  cl.add_witness(101, "158_w", pw, witness_spec(vec![(101, w)], false, sc));
   // Wait until the witness accepts snapshots so data nodes reach it through the proxy.
   Runtime::new()
     .expect("rt 158 witness wait")

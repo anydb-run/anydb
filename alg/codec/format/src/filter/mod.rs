@@ -7,7 +7,9 @@ use core::cmp::Ordering;
 
 use ihash::hash64;
 pub use section::FilterKind;
-use section::{FilterInner, OwnedChunk, OwnedRangeDigest};
+use section::{
+  FilterInner, OwnedChunk, OwnedRangeDigest, encoded_range_digest_bytes, encoded_section_bytes,
+};
 pub use wire::{FILTER_HEADER_LEN, FILTER_MAGIC, SstFilterRef, parse_filter_header_key_domain};
 use wire::{decode_filter_frame_owned, encode_filter_frame};
 use xor_filter::{
@@ -230,6 +232,7 @@ pub struct SstFilterBuilder {
   has_chunk_key: bool,
   total_keys: u64,
   chunks: Vec<OwnedChunk>,
+  chunks_body_bytes: usize,
 }
 
 impl SstFilterBuilder {
@@ -250,6 +253,7 @@ impl SstFilterBuilder {
       has_chunk_key: false,
       total_keys: 0,
       chunks: Vec::new(),
+      chunks_body_bytes: 0,
     }
   }
 
@@ -420,6 +424,17 @@ impl SstFilterBuilder {
       None
     };
 
+    let chunk_bytes = 4_usize
+      .saturating_add(self.chunk_first.len())
+      .saturating_add(4)
+      .saturating_add(self.chunk_last.len())
+      .saturating_add(encoded_section_bytes(&inner))
+      .saturating_add(if self.range_max_len > 0 {
+        encoded_range_digest_bytes(range_digest.as_ref())
+      } else {
+        0
+      });
+    self.chunks_body_bytes = self.chunks_body_bytes.saturating_add(chunk_bytes);
     self.chunks.push(OwnedChunk {
       first_key: self.chunk_first.clone(),
       last_key: self.chunk_last.clone(),

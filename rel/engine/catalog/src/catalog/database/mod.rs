@@ -127,14 +127,13 @@ impl<B: KvStore> Catalog<B> {
     if watermark == 0 {
       return Ok(0);
     }
-    let ts = self.store_ts_u64(budget).await?;
     let begin = table_prefix_with(SYS_SCHEMA_VER, 0);
     let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let mut threshold_map: HashMap<(u64, u64), u64> = HashMap::default();
     let mut cursor = begin;
     loop {
       let (pair_li, next) = self
-        .scan_page_at(cursor.clone(), end.clone(), ts, DELETE_CHUNK as u32, budget)
+        .scan_page_latest(cursor.clone(), end.clone(), DELETE_CHUNK as u32, budget)
         .await?;
       for (key, raw) in pair_li {
         let (org_id, db_id) = parse_schema_ver_key(&key).ok_or(Error::CorruptKey)?;
@@ -176,10 +175,11 @@ impl<B: KvStore> Catalog<B> {
     let mut removed = 0_usize;
     let mut attempt = 0_u32;
     loop {
-      let txn = self.begin_txn(budget).await?;
-      let ts = hlc_to_tso_u64(txn.start_ts())?;
+      // Versions are strictly monotonic and `watermark` is fixed for this db,
+      // so scanning LATEST avoids per-shard snapshot reader registration while
+      // the deletion batch still commits through a transaction.
       let (pair_li, next) = self
-        .scan_page_at(cursor.clone(), end.clone(), ts, DELETE_CHUNK as u32, budget)
+        .scan_page_latest(cursor.clone(), end.clone(), DELETE_CHUNK as u32, budget)
         .await?;
       if pair_li.is_empty() {
         break;
@@ -192,6 +192,7 @@ impl<B: KvStore> Catalog<B> {
         }
       }
       if !delete_key_li.is_empty() {
+        let txn = self.begin_txn(budget).await?;
         let mutation_li: Vec<CatalogMutation> = delete_key_li
           .iter()
           .map(|key| CatalogMutation::delete(key))
@@ -208,8 +209,6 @@ impl<B: KvStore> Catalog<B> {
           }
           Err(err) => return Err(err),
         }
-      } else {
-        let _ = txn.rollback().await;
       }
       attempt = 0;
       let Some(next) = next else {

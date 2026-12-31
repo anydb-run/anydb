@@ -67,7 +67,7 @@ pub(super) fn bind_client_eps(
   core_idx: usize,
   peer_li: &[(u32, SocketAddr)],
 ) -> Result<(PlainEndpoint<PlatDriver>, Option<PlainEndpoint<PlatDriver>>)> {
-  let pcfg = plain_cfg(core_idx);
+  let pcfg = plain_cfg(core_idx).with_accept_enabled(false);
   let mut peers = peer_li
     .iter()
     .filter(|(id, _)| *id != node_id)

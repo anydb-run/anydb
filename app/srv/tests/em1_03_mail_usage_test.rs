@@ -49,7 +49,9 @@ use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{ObjKey, ObjStore};
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoResult};
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
-use anydb_spi_tenant::{CAP_TENANT_ADMIN, CapMask, TenantMeta, TriggerCtx, sys_table_id};
+use anydb_spi_tenant::{
+  CAP_TENANT_ADMIN, CapMask, CreateChildReq, TenantMeta, TriggerCtx, sys_table_id,
+};
 use anydb_spi_type::{DatabaseId, EngineId, EngineMask, SchemaId, TenantId};
 use anydb_srv::service::{
   MailUsageFoldState, PreloadedServices, PreloadedSpawnOpt, fold_sealed_mail_usage,
@@ -442,7 +444,14 @@ async fn mk_child(
   name: &str,
 ) -> StdResult<(TenantMeta, TenantId), Box<dyn error::Error>> {
   let meta = tp
-    .create_child(TenantId::ROOT, parent, name, None, None, None)
+    .create_child(CreateChildReq {
+      caller: TenantId::ROOT,
+      parent_id: parent,
+      name,
+      route_slug: None,
+      requested: None,
+      timeout: None,
+    })
     .await?;
   Ok((
     meta.clone(),

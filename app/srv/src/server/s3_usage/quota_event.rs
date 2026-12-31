@@ -55,17 +55,28 @@ fn proto_err_to_usage(err: ProtoErr) -> UsageError {
   UsageError::Base(BaseError::Io(io::Error::other(err.to_string())))
 }
 
+/// Execution parameters for [`emit_quota_exceeded_events_prepared`].
+pub(super) struct QuotaEmitCtx<'a> {
+  pub(super) occurred_ms: u64,
+  pub(super) cdc_synced: bool,
+  pub(super) budget: TimeoutBudget,
+  pub(super) abort: &'a AbortToken,
+}
+
 /// Stages `sys/tenant#quota_exceeded` outbox rows in real KV transactions for
 /// every newly tripped tenant in `status_li`.
 pub(super) async fn emit_quota_exceeded_events_prepared<B: KvStore + Clone + 'static>(
   kv: &B,
   plane: &TenantPlane<B>,
   status_li: &[QuotaGateStatus],
-  occurred_ms: u64,
-  cdc_synced: bool,
-  budget: TimeoutBudget,
-  abort: &AbortToken,
+  ctx: QuotaEmitCtx<'_>,
 ) -> CoreResult<usize, UsageError> {
+  let QuotaEmitCtx {
+    occurred_ms,
+    cdc_synced,
+    budget,
+    abort,
+  } = ctx;
   if abort.is_aborted() {
     return Err(UsageError::Canceled);
   }
@@ -185,7 +196,18 @@ pub async fn emit_quota_exceeded_events<B: KvStore + CdcSource + Clone + 'static
     .effective_deadline_checked()
     .map_err(UsageError::Base)?;
   let _ = plane.sync_gate_cdc().await.map_err(tenant_err_to_usage)?;
-  emit_quota_exceeded_events_prepared(kv, plane, status_li, occurred_ms, true, budget, abort).await
+  emit_quota_exceeded_events_prepared(
+    kv,
+    plane,
+    status_li,
+    QuotaEmitCtx {
+      occurred_ms,
+      cdc_synced: true,
+      budget,
+      abort,
+    },
+  )
+  .await
 }
 
 /// Folds sealed PG and S3 usage rows, evaluates `policy_li`, syncs tenant CDC
@@ -223,7 +245,17 @@ pub(super) async fn emit_quota_events_timeout<B: KvStore + Clone + 'static>(
   let abort_tok = abort_src.token();
   match timeout(
     step_timeout,
-    emit_quota_exceeded_events_prepared(kv, plane, status_li, now, false, budget, &abort_tok),
+    emit_quota_exceeded_events_prepared(
+      kv,
+      plane,
+      status_li,
+      QuotaEmitCtx {
+        occurred_ms: now,
+        cdc_synced: false,
+        budget,
+        abort: &abort_tok,
+      },
+    ),
   )
   .await
   {

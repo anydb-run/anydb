@@ -17,7 +17,7 @@ use core::{
 };
 use std::{fs, rc::Rc};
 
-use anydb_kv_shard::{CoverageRoster, READ_RESERVE_MS, ShardErr, ShardLeaseClient};
+use anydb_kv_shard::{CoverageRoster, READ_RESERVE_MS, ReaderRegReq, ShardErr, ShardLeaseClient};
 use anydb_mock_cluster::MemConsensusCluster;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cluster::LeaseSpi;
@@ -361,6 +361,94 @@ async fn try_reserve_read_cached_hits_without_persistence() -> Result<(), Box<dy
     mgr.try_reserve_read_cached(&g_beyond),
     Err(ShardErr::LeaseExpired(shard))
   );
+
+  let _ = fs::remove_dir_all(dir);
+  Ok(())
+}
+
+#[hio::test]
+async fn in_flight_floor_publish_allows_readers_at_or_above_effective_floor()
+-> Result<(), Box<dyn Error>> {
+  let store = MemObjStore::new();
+  let obj = FaultObjStore::new(store);
+  let clock = Rc::new(Cell::new(100));
+  let (dir, mgr) = make_mgr(
+    "if275-inflight-floor-readers",
+    NodeId(1),
+    5_000,
+    obj.clone(),
+    Rc::clone(&clock),
+  )
+  .await;
+  let cluster = MemConsensusCluster::new(&[NodeId(1), NodeId(2), NodeId(3)]);
+  let mut client = ShardLeaseClient::new(
+    Rc::clone(&mgr),
+    AutoPumpDriver {
+      cluster: cluster.clone(),
+      inner: cluster
+        .driver(NodeId(1))
+        .ok_or("missing driver for node 1")?,
+    },
+  );
+  let shard = ShardId(2756);
+  let grant = client.acquire(shard).await?;
+  let epoch = grant.epoch;
+  let m = member(1);
+  mgr
+    .set_coverage_roster(
+      shard,
+      epoch,
+      CoverageRoster {
+        coverage_ver: 1,
+        member_li: vec![m],
+      },
+    )
+    .await?;
+
+  let reader = mgr
+    .register_reader(&ReaderRegReq {
+      shard,
+      epoch,
+      member: m,
+      reader_id: 1,
+      read_ts: HlcTs::new(500, 0),
+      ttl_ms: 2_000,
+    })
+    .await?;
+  let mut stale = reader;
+  stale.read_ts = HlcTs::new(100, 0);
+
+  let reports = [floor_report(m, epoch, 1, 500, clock.get())];
+  obj.arm_put_hang();
+  {
+    let mut pending = pin!(mgr.advance_read_floor(shard, epoch, 1, &reports));
+    poll_fn(|cx| {
+      assert!(pending.as_mut().poll(cx).is_pending());
+      Poll::Ready(())
+    })
+    .await;
+    assert!(mgr.read_guard_in_flight(shard, epoch));
+    mgr.validate_reader(&reader, clock.get())?;
+    let guard = mgr.admit_registered_read(&reader, clock.get())?;
+    drop(guard);
+    assert!(matches!(
+      mgr.validate_reader(&stale, clock.get()),
+      Err(ShardErr::SnapshotTooOld { .. })
+    ));
+    assert!(matches!(
+      mgr.admit_registered_read(&stale, clock.get()),
+      Err(ShardErr::SnapshotTooOld { .. })
+    ));
+  }
+  obj.clear_faults();
+  assert!(!mgr.read_guard_in_flight(shard, epoch));
+  for err in [
+    mgr.validate_reader(&reader, clock.get()).err(),
+    mgr.admit_registered_read(&reader, clock.get()).err(),
+  ] {
+    let reason = read_protection_reason(err.ok_or("expected lost floor error")?)?;
+    assert!(reason.contains("unconfirmed read floor"), "{reason}");
+  }
 
   let _ = fs::remove_dir_all(dir);
   Ok(())

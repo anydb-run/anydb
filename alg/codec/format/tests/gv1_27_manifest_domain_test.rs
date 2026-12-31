@@ -40,8 +40,7 @@ fn indexed_edit_validates_declared_mvcc_domain_and_enforces_checkpoint_cap() -> 
   let tagged = SstMeta::new(
     1,
     1,
-    mvcc_key(b"0", 0x00),
-    mvcc_key(b"00", 0x00),
+    (mvcc_key(b"0", 0x00), mvcc_key(b"00", 0x00)),
     1024,
     4,
     FilterKeyDomain::UserKeyPrefix,
@@ -66,8 +65,7 @@ fn indexed_edit_validates_declared_mvcc_domain_and_enforces_checkpoint_cap() -> 
   let added = SstMeta::new(
     2,
     0,
-    mvcc_key(b"a", 0xff),
-    mvcc_key(b"ab", 0x00),
+    (mvcc_key(b"a", 0xff), mvcc_key(b"ab", 0x00)),
     2048,
     8,
     FilterKeyDomain::UserKeyPrefix,
@@ -187,8 +185,7 @@ fn strict_key_domain_rejects_missing_and_conflicting_order_bits() -> TestResult 
     let mut meta = SstMeta::new(
       2,
       0,
-      mvcc_key(b"a", 0xff),
-      mvcc_key(b"ab", 0x00),
+      (mvcc_key(b"a", 0xff), mvcc_key(b"ab", 0x00)),
       2048,
       8,
       FilterKeyDomain::UserKeyPrefix,

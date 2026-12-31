@@ -7,7 +7,7 @@ use anydb_spi_tenant::{EngineChain, EngineHub, TenantErr};
 use anydb_spi_type::{EngineId, TenantId};
 use hio_sync::AbortToken;
 
-use super::race_abort;
+use super::{IncompleteResourceRef, race_abort};
 use crate::{
   GLOBAL_NAME_RESOURCE_ORG,
   error::{Error, Result},
@@ -134,10 +134,12 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         if self
           .cleanup_incomplete_resource(
             hub,
-            tenant_id,
-            engine,
-            row.resource_id,
-            row.incarnation,
+            IncompleteResourceRef {
+              tenant_id,
+              engine_id: engine,
+              resource_id: row.resource_id,
+              incarnation: row.incarnation,
+            },
             abort,
           )
           .await?

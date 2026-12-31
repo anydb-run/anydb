@@ -248,7 +248,7 @@ pub(super) fn resolve_scan_order_limit(
           if off_i64 >= 0
             && let Ok(total) = u32::try_from(lim_i64.saturating_add(off_i64))
           {
-            limit_val = Some(total.max(1));
+            limit_val = Some(total);
           }
         }
         break;

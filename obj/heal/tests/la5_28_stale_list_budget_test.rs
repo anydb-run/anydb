@@ -9,7 +9,7 @@ use std::{cell::RefCell, rc::Rc};
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_heal::{
   HealBudget, HealBudgetCfg, HealErr, LocatorSwitch, PoolRebalancer, RebalanceCfg,
-  RebalanceCheckpoint, StoreLocatorSwitch,
+  RebalanceCheckpoint, RebalanceTarget, StoreLocatorSwitch,
 };
 use anydb_spi_obj::{
   DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
@@ -168,7 +168,11 @@ async fn la5_28_prefix_rebalance_rejects_oversized_pinned_generation() {
     ..HealBudgetCfg::default()
   });
   let err = reb
-    .rebalance_prefix_budgeted(&src, &dst, &switch, "la5_28/stale/", &mut ckpt, &mut budget)
+    .rebalance_prefix_budgeted(
+      RebalanceTarget::new(&src, &dst, &switch, "la5_28/stale/"),
+      &mut ckpt,
+      &mut budget,
+    )
     .await
     .unwrap_err();
   assert!(matches!(
@@ -258,10 +262,7 @@ async fn la5_28_prefix_rebalance_stops_before_oversized_second_generation_and_re
   });
   let sb = reb
     .rebalance_prefix_budgeted(
-      &src,
-      &dst,
-      &switch,
-      "la5_28/second/",
+      RebalanceTarget::new(&src, &dst, &switch, "la5_28/second/"),
       &mut ckpt,
       &mut budget,
     )

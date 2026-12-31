@@ -2,14 +2,19 @@
 
 use core::fmt::Display;
 use std::{
-  env, fs,
+  env,
+  ffi::OsStr,
+  fs,
   io::{Read, Write},
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
   os::unix::fs::DirBuilderExt,
   path::{Path, PathBuf},
   process::{self, Child, Command, ExitStatus, Stdio},
   str::from_utf8,
-  sync::atomic::{AtomicU64, Ordering},
+  sync::{
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+    atomic::{AtomicU64, Ordering},
+  },
   thread,
   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -23,7 +28,7 @@ use anydb_runtime_meta::{AnyDbConfig, SharedEngineCfg};
 use anydb_spi_type::{EngineId, NetClass, NodeEndpoint, NodeEndpointSet, PlaneMask};
 use anydb_srv::{
   DaemonCfg,
-  config::{ConfDirServicesCfg, EngineCfg},
+  config::{ConfDirServicesCfg, EngineCfg, load_dir_cfg},
   role::{NodeRole, NodeRoleCfg},
   server::node_topo::{
     begin_cluster_drain_to_seeds, drain_batch::WireDrainBatchMemberId, fetch_snapshot_from_seeds,
@@ -73,13 +78,10 @@ pub(super) fn free_peer_block(ip: IpAddr) -> Result<SocketAddr, String> {
   for _ in 0..64 {
     let s0 = UdpSocket::bind(SocketAddr::new(ip, 0)).map_err(err_str)?;
     let port = s0.local_addr().map_err(err_str)?.port();
-    if port > u16::MAX - 2 {
-      continue;
-    }
-    if let (Ok(_), Ok(_)) = (
-      UdpSocket::bind(SocketAddr::new(ip, port + 1)),
-      UdpSocket::bind(SocketAddr::new(ip, port + 2)),
-    ) {
+    if port <= u16::MAX - 2
+      && UdpSocket::bind(SocketAddr::new(ip, port + 1)).is_ok()
+      && UdpSocket::bind(SocketAddr::new(ip, port + 2)).is_ok()
+    {
       return Ok(SocketAddr::new(ip, port));
     }
   }
@@ -104,24 +106,20 @@ pub(super) fn default_endpoints(addrs: &[SocketAddr]) -> Result<Vec<NodeEndpoint
     .iter()
     .enumerate()
     .map(|(idx, &addr)| {
-      NodeEndpoint::new(
-        addr,
-        NetClass::Private,
-        PlaneMask::ALL,
-        u8::try_from(idx).unwrap_or(0),
-        200_u16
-          .saturating_sub(u16::try_from(idx * 50).unwrap_or(0))
-          .max(1),
-      )
-      .map_err(err_str)
+      let nic = u8::try_from(idx).unwrap_or(0);
+      let w = 200_u16
+        .saturating_sub(u16::try_from(idx * 50).unwrap_or(0))
+        .max(1);
+      NodeEndpoint::new(addr, NetClass::Private, PlaneMask::ALL, nic, w).map_err(err_str)
     })
     .collect()
 }
 
-fn fe_frame(msg: &FeMessage<'_>) -> Result<Vec<u8>, String> {
+fn send_fe(stream: &mut TcpStream, msg: &FeMessage<'_>) -> Result<(), String> {
   let mut out = Vec::new();
   msg.encode(&mut out).map_err(err_str)?;
-  Ok(out)
+  stream.write_all(&out).map_err(err_str)?;
+  stream.flush().map_err(err_str)
 }
 
 fn read_pg_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), String> {
@@ -180,7 +178,6 @@ impl PgConn {
     let mut authenticated = false;
     loop {
       let (tag, body) = read_pg_frame(&mut stream)?;
-      let mut outgoing: Option<Vec<u8>> = None;
       match BeMessage::parse_body(tag, &body).map_err(err_str)? {
         BeMessage::AuthenticationOk => authenticated = true,
         BeMessage::AuthenticationSasl { method_li } => {
@@ -189,12 +186,13 @@ impl PgConn {
           }
           let client = ClientExchange::new(user, password).map_err(err_str)?;
           let first = client.first();
-          outgoing = Some(fe_frame(&FeMessage::SaslInitialResponse(
-            SaslInitialResponse {
+          send_fe(
+            &mut stream,
+            &FeMessage::SaslInitialResponse(SaslInitialResponse {
               mechanism: SCRAM_SHA_256,
               data: Some(first.as_bytes()),
-            },
-          ))?);
+            }),
+          )?;
           exchange = Some(client);
         }
         BeMessage::AuthenticationSaslContinue { data } => {
@@ -203,9 +201,12 @@ impl PgConn {
             .as_mut()
             .ok_or_else(|| String::from("unexpected SASL continuation"))?;
           let final_msg = client.final_message(challenge).map_err(err_str)?;
-          outgoing = Some(fe_frame(&FeMessage::SaslResponse(SaslResponse {
-            data: final_msg.as_bytes(),
-          }))?);
+          send_fe(
+            &mut stream,
+            &FeMessage::SaslResponse(SaslResponse {
+              data: final_msg.as_bytes(),
+            }),
+          )?;
         }
         BeMessage::AuthenticationSaslFinal { data } => {
           let verifier = from_utf8(data).map_err(err_str)?;
@@ -219,10 +220,6 @@ impl PgConn {
         BeMessage::ReadyForQuery { .. } => break,
         _ => {}
       }
-      if let Some(payload) = outgoing {
-        stream.write_all(&payload).map_err(err_str)?;
-        stream.flush().map_err(err_str)?;
-      }
     }
     if !authenticated {
       return Err(String::from("authentication did not complete"));
@@ -234,9 +231,7 @@ impl PgConn {
   }
 
   pub(super) fn query(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
-    let payload = fe_frame(&FeMessage::Query { query: sql })?;
-    self.stream.write_all(&payload).map_err(err_str)?;
-    self.stream.flush().map_err(err_str)?;
+    send_fe(&mut self.stream, &FeMessage::Query { query: sql })?;
     let mut rows = Vec::new();
     let mut failure: Option<String> = None;
     loop {
@@ -253,16 +248,13 @@ impl PgConn {
         _ => {}
       }
     }
-    match failure {
-      Some(err) => Err(err),
-      None => Ok(rows),
-    }
+    failure.map_or(Ok(rows), Err)
   }
 
   pub(super) fn scalar(&mut self, sql: &str) -> Result<Option<String>, String> {
-    let rows = self.query(sql)?;
     Ok(
-      rows
+      self
+        .query(sql)?
         .into_iter()
         .next()
         .and_then(|row| row.into_iter().next())
@@ -273,9 +265,7 @@ impl PgConn {
   pub(super) fn close(mut self) -> Result<(), String> {
     if !self.closed {
       self.closed = true;
-      let payload = fe_frame(&FeMessage::Terminate)?;
-      self.stream.write_all(&payload).map_err(err_str)?;
-      let _ = self.stream.flush();
+      send_fe(&mut self.stream, &FeMessage::Terminate)?;
     }
     Ok(())
   }
@@ -285,9 +275,7 @@ impl Drop for PgConn {
   fn drop(&mut self) {
     if !self.closed {
       self.closed = true;
-      if let Ok(payload) = fe_frame(&FeMessage::Terminate) {
-        let _ = self.stream.write_all(&payload);
-      }
+      let _ = send_fe(&mut self.stream, &FeMessage::Terminate);
     }
   }
 }
@@ -358,40 +346,33 @@ fn encode_endpoint(ep: &NodeEndpoint) -> String {
 }
 
 fn parse_endpoint(raw: &str) -> Result<NodeEndpoint, String> {
-  let parts: Vec<&str> = raw.split('@').collect();
-  if parts.len() != 5 {
+  let p: Vec<&str> = raw.split('@').collect();
+  if p.len() != 5 {
     return Err(format!("invalid encoded endpoint: {raw}"));
   }
-  let addr: SocketAddr = parts[0].parse().map_err(err_str)?;
-  let net_raw: u8 = parts[1].parse().map_err(err_str)?;
-  let net_class = NetClass::from_raw(net_raw).map_err(err_str)?;
-  let plane_raw: u8 = parts[2].parse().map_err(err_str)?;
-  let plane = PlaneMask::try_from_raw(plane_raw).map_err(err_str)?;
-  let nic_group: u8 = parts[3].parse().map_err(err_str)?;
-  let weight: u16 = parts[4].parse().map_err(err_str)?;
-  NodeEndpoint::new(addr, net_class, plane, nic_group, weight).map_err(err_str)
+  NodeEndpoint::new(
+    p[0].parse().map_err(err_str)?,
+    NetClass::from_raw(p[1].parse().map_err(err_str)?).map_err(err_str)?,
+    PlaneMask::try_from_raw(p[2].parse().map_err(err_str)?).map_err(err_str)?,
+    p[3].parse().map_err(err_str)?,
+    p[4].parse().map_err(err_str)?,
+  )
+  .map_err(err_str)
+}
+
+fn split_csv<T>(s: &str, f: impl Fn(&str) -> Result<T, String>) -> Result<Vec<T>, String> {
+  if s.is_empty() {
+    return Ok(Vec::new());
+  }
+  s.split(',').map(f).collect()
+}
+
+fn join_csv<T>(li: &[T], f: impl Fn(&T) -> String) -> String {
+  li.iter().map(f).collect::<Vec<_>>().join(",")
 }
 
 impl MpNodeSpec {
   pub(super) fn encode(&self) -> String {
-    let join_addrs = |li: &[SocketAddr]| {
-      li.iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(",")
-    };
-    let join_eps = self
-      .endpoint_li
-      .iter()
-      .map(encode_endpoint)
-      .collect::<Vec<_>>()
-      .join(",");
-    let join_cons = self
-      .consensus_peer_li
-      .iter()
-      .map(|(id, addr)| format!("{id}@{addr}"))
-      .collect::<Vec<_>>()
-      .join(",");
     let data = self
       .data_dir
       .as_ref()
@@ -404,11 +385,11 @@ impl MpNodeSpec {
       self.conf_dir.display().to_string(),
       self.admin_listen.to_string(),
       self.pg_listen.to_string(),
-      join_addrs(&self.peer_listen_li),
-      join_eps,
-      join_addrs(&self.kv_peer_li),
-      join_addrs(&self.obj_peer_li),
-      join_cons,
+      join_csv(&self.peer_listen_li, ToString::to_string),
+      join_csv(&self.endpoint_li, encode_endpoint),
+      join_csv(&self.kv_peer_li, ToString::to_string),
+      join_csv(&self.obj_peer_li, ToString::to_string),
+      join_csv(&self.consensus_peer_li, |(id, a)| format!("{id}@{a}")),
     ]
     .join("|")
   }
@@ -418,33 +399,7 @@ impl MpNodeSpec {
     if f.len() != 12 {
       return Err(format!("invalid g11 child spec field count: {}", f.len()));
     }
-    let parse_addrs = |s: &str| -> Result<Vec<SocketAddr>, String> {
-      if s.is_empty() {
-        return Ok(Vec::new());
-      }
-      s.split(',')
-        .map(|item| item.parse().map_err(err_str))
-        .collect()
-    };
-    let parse_eps = |s: &str| -> Result<Vec<NodeEndpoint>, String> {
-      if s.is_empty() {
-        return Ok(Vec::new());
-      }
-      s.split(',').map(parse_endpoint).collect()
-    };
-    let parse_cons = |s: &str| -> Result<Vec<(u32, SocketAddr)>, String> {
-      if s.is_empty() {
-        return Ok(Vec::new());
-      }
-      s.split(',')
-        .map(|item| {
-          let (id, addr) = item
-            .split_once('@')
-            .ok_or_else(|| format!("invalid consensus id@addr: {item}"))?;
-          Ok((id.parse().map_err(err_str)?, addr.parse().map_err(err_str)?))
-        })
-        .collect()
-    };
+    let parse_addr = |s: &str| s.parse().map_err(err_str);
     Ok(Self {
       node_id: f[0].parse().map_err(err_str)?,
       worker_core_cnt: f[1].parse().map_err(err_str)?,
@@ -453,33 +408,35 @@ impl MpNodeSpec {
       conf_dir: PathBuf::from(f[4]),
       admin_listen: f[5].parse().map_err(err_str)?,
       pg_listen: f[6].parse().map_err(err_str)?,
-      peer_listen_li: parse_addrs(f[7])?,
-      endpoint_li: parse_eps(f[8])?,
-      kv_peer_li: parse_addrs(f[9])?,
-      obj_peer_li: parse_addrs(f[10])?,
-      consensus_peer_li: parse_cons(f[11])?,
+      peer_listen_li: split_csv(f[7], parse_addr)?,
+      endpoint_li: split_csv(f[8], parse_endpoint)?,
+      kv_peer_li: split_csv(f[9], parse_addr)?,
+      obj_peer_li: split_csv(f[10], parse_addr)?,
+      consensus_peer_li: split_csv(f[11], |item| {
+        let (id, addr) = item
+          .split_once('@')
+          .ok_or_else(|| format!("invalid consensus id@addr: {item}"))?;
+        Ok((id.parse().map_err(err_str)?, addr.parse().map_err(err_str)?))
+      })?,
     })
   }
 
   pub(super) fn daemon_cfg(&self) -> Result<DaemonCfg, String> {
     let is_storage = self.role_mode == MpRoleMode::Storage;
-    let pg_enabled = self.role_mode != MpRoleMode::Compact;
     let role_li = match self.role_mode {
-      MpRoleMode::Storage => {
-        let mut roles = vec![NodeRole::Sql, NodeRole::Kv, NodeRole::Consensus];
-        if self.obj_peer_li.is_empty() {
-          roles.push(NodeRole::Obj);
-        }
-        roles
-      }
+      MpRoleMode::Storage if self.obj_peer_li.is_empty() => vec![
+        NodeRole::Sql,
+        NodeRole::Kv,
+        NodeRole::Consensus,
+        NodeRole::Obj,
+      ],
+      MpRoleMode::Storage => vec![NodeRole::Sql, NodeRole::Kv, NodeRole::Consensus],
       MpRoleMode::Gateway => vec![NodeRole::Sql],
       MpRoleMode::Compact => vec![NodeRole::Compact],
     };
-    let advertise_endpoint_li = if self.endpoint_li.is_empty() {
-      None
-    } else {
-      Some(NodeEndpointSet::new(self.endpoint_li.clone()).map_err(err_str)?)
-    };
+    let advertise_endpoint_li = (!self.endpoint_li.is_empty())
+      .then(|| NodeEndpointSet::new(self.endpoint_li.clone()).map_err(err_str))
+      .transpose()?;
     let compact_poll_ms = if self.role_mode == MpRoleMode::Compact {
       80
     } else {
@@ -498,7 +455,7 @@ impl MpNodeSpec {
       },
       engine_li: vec![EngineCfg {
         kind: EngineId::PG,
-        enabled: pg_enabled,
+        enabled: self.role_mode != MpRoleMode::Compact,
         plain_listen: self.pg_listen,
         tls_listen: None,
       }],
@@ -530,34 +487,87 @@ impl MpNodeSpec {
   }
 }
 
-pub(super) struct ChildGuard(Option<Child>);
+// Tracks spawned child processes by admin endpoint so readiness polling fails fast on early exit.
+type ChildSlot = Arc<Mutex<Option<Child>>>;
+static CHILD_REGISTRY: OnceLock<Mutex<Vec<(SocketAddr, String, ChildSlot)>>> = OnceLock::new();
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+  m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn check_child_alive(admin: SocketAddr) -> Result<(), String> {
+  let Some(reg) = CHILD_REGISTRY.get() else {
+    return Ok(());
+  };
+  let guard = lock_unpoisoned(reg);
+  for (entry_admin, hint, slot_arc) in guard.iter().rev() {
+    if *entry_admin != admin {
+      continue;
+    }
+    let mut slot = lock_unpoisoned(slot_arc);
+    if let Some(child) = slot.as_mut()
+      && let Some(status) = child.try_wait().map_err(err_str)?
+    {
+      return Err(format!(
+        "child pid={} ({hint}) exited early before {admin} became ready: {status} (check child stderr/logs)",
+        child.id()
+      ));
+    }
+    break;
+  }
+  Ok(())
+}
+
+pub(super) struct ChildGuard(ChildSlot);
 
 impl ChildGuard {
-  pub(super) fn spawn(spec: &MpNodeSpec) -> Result<Self, String> {
+  fn spawn_child(
+    env_key: &str,
+    env_val: impl AsRef<OsStr>,
+    admin: Option<SocketAddr>,
+    hint: String,
+  ) -> Result<Self, String> {
     let exe = env::current_exe().map_err(err_str)?;
     let child = Command::new(exe)
       .args(["--exact", CHILD_TEST])
-      .env(CHILD_ENV, spec.encode())
+      .env(env_key, env_val)
       .stdin(Stdio::null())
       .spawn()
-      .map_err(|err| format!("spawn g11 multipath child: {err}"))?;
-    Ok(Self(Some(child)))
+      .map_err(|err| format!("spawn g11 child ({hint}): {err}"))?;
+    let slot = Arc::new(Mutex::new(Some(child)));
+    if let Some(admin) = admin {
+      let reg = CHILD_REGISTRY.get_or_init(|| Mutex::new(Vec::new()));
+      lock_unpoisoned(reg).push((admin, hint, Arc::clone(&slot)));
+    }
+    Ok(Self(slot))
+  }
+
+  pub(super) fn spawn(spec: &MpNodeSpec) -> Result<Self, String> {
+    let hint = format!(
+      "node_id={} conf_dir={}",
+      spec.node_id,
+      spec.conf_dir.display()
+    );
+    Self::spawn_child(CHILD_ENV, spec.encode(), Some(spec.admin_listen), hint)
   }
 
   #[cfg(feature = "quic-mtls")]
   pub(super) fn spawn_from_conf_dir(conf_dir: &Path) -> Result<Self, String> {
-    let exe = env::current_exe().map_err(err_str)?;
-    let child = Command::new(exe)
-      .args(["--exact", CHILD_TEST])
-      .env(CONF_DIR_CHILD_ENV, conf_dir)
-      .stdin(Stdio::null())
-      .spawn()
-      .map_err(|err| format!("spawn g11 conf_dir child: {err}"))?;
-    Ok(Self(Some(child)))
+    let admin = load_dir_cfg(conf_dir)
+      .ok()
+      .and_then(|cfg| cfg.node.admin_listen)
+      .and_then(|raw| raw.parse::<SocketAddr>().ok());
+    Self::spawn_child(
+      CONF_DIR_CHILD_ENV,
+      conf_dir,
+      admin,
+      format!("conf_dir={}", conf_dir.display()),
+    )
   }
 
   pub(super) fn is_running(&mut self) -> Result<bool, String> {
-    let Some(child) = self.0.as_mut() else {
+    let mut slot = lock_unpoisoned(&self.0);
+    let Some(child) = slot.as_mut() else {
       return Ok(false);
     };
     child
@@ -567,19 +577,21 @@ impl ChildGuard {
   }
 
   pub(super) fn send_stop(&self) -> Result<(), String> {
-    let Some(child) = self.0.as_ref() else {
-      return Err(String::from("child already stopped"));
-    };
-    let pid = child.id();
-    let rt = Runtime::new().map_err(err_str)?;
-    rt.block_on(Box::pin(async {
+    let pid = lock_unpoisoned(&self.0)
+      .as_ref()
+      .map(Child::id)
+      .ok_or_else(|| String::from("child already stopped"))?;
+    Runtime::new().map_err(err_str)?.block_on(Box::pin(async {
       let _ = current_driver().proc_kill(pid, ProcSignal::Terminate);
     }));
     Ok(())
   }
 
   pub(super) fn wait(&mut self, budget: Duration) -> Result<ExitStatus, String> {
-    let Some(mut child) = self.0.take() else {
+    if let Some(reg) = CHILD_REGISTRY.get() {
+      lock_unpoisoned(reg).retain(|(_, _, slot)| !Arc::ptr_eq(slot, &self.0));
+    }
+    let Some(mut child) = lock_unpoisoned(&self.0).take() else {
       return Err(String::from("child already stopped"));
     };
     let deadline = Instant::now() + budget;
@@ -602,7 +614,7 @@ impl ChildGuard {
 }
 
 fn is_transient_pg_connect_err(err: &str) -> bool {
-  const PATTERNS: &[&str] = &[
+  const PATS: &[&str] = &[
     "28000",
     "timed out",
     "TimedOut",
@@ -611,7 +623,7 @@ fn is_transient_pg_connect_err(err: &str) -> bool {
     "ConnectionReset",
     "BrokenPipe",
   ];
-  PATTERNS.iter().any(|pat| err.contains(pat))
+  PATS.iter().any(|pat| err.contains(pat))
 }
 
 pub(super) fn connect_pg_retry(addr: SocketAddr, budget: Duration) -> Result<PgConn, String> {
@@ -688,10 +700,48 @@ pub(super) fn stop_all_and_wait(
 
 impl Drop for ChildGuard {
   fn drop(&mut self) {
-    if let Some(mut child) = self.0.take() {
+    if let Some(reg) = CHILD_REGISTRY.get() {
+      lock_unpoisoned(reg).retain(|(_, _, slot)| !Arc::ptr_eq(slot, &self.0));
+    }
+    if let Some(mut child) = lock_unpoisoned(&self.0).take() {
       let _ = child.kill();
       let _ = child.wait();
     }
+  }
+}
+
+fn wait_endpoint_ready(
+  admin: SocketAddr,
+  pg: Option<SocketAddr>,
+  budget: Duration,
+) -> Result<(), String> {
+  let deadline = Instant::now() + budget;
+  loop {
+    check_child_alive(admin)?;
+    let last = match http_get(admin, "/healthz") {
+      Ok(body) if body.contains("200") => match pg {
+        Some(pg_addr) => match PgConn::connect(pg_addr, PG_USER, PG_PASSWORD, PG_DATABASE) {
+          Ok(conn) => {
+            let _ = conn.close();
+            return Ok(());
+          }
+          Err(err) => format!("pg connect: {err}"),
+        },
+        None => return Ok(()),
+      },
+      Ok(body) => format!("healthz not 200: {body:?}"),
+      Err(err) => err,
+    };
+    check_child_alive(admin)?;
+    if Instant::now() >= deadline {
+      return Err(match pg {
+        Some(pg_addr) => {
+          format!("node admin={admin} pg={pg_addr} not ready within {budget:?}: {last}")
+        }
+        None => format!("node admin={admin} not ready within {budget:?}: {last}"),
+      });
+    }
+    thread::sleep(Duration::from_millis(100));
   }
 }
 
@@ -700,45 +750,11 @@ pub(super) fn wait_ready(
   pg: SocketAddr,
   budget: Duration,
 ) -> Result<(), String> {
-  let deadline = Instant::now() + budget;
-  loop {
-    let last = match http_get(admin, "/healthz") {
-      Ok(body) if body.contains("200") => {
-        match PgConn::connect(pg, PG_USER, PG_PASSWORD, PG_DATABASE) {
-          Ok(conn) => {
-            let _ = conn.close();
-            return Ok(());
-          }
-          Err(err) => format!("pg connect: {err}"),
-        }
-      }
-      Ok(body) => format!("healthz not 200: {body:?}"),
-      Err(err) => err,
-    };
-    if Instant::now() >= deadline {
-      return Err(format!(
-        "node admin={admin} pg={pg} not ready within {budget:?}: {last}"
-      ));
-    }
-    thread::sleep(Duration::from_millis(100));
-  }
+  wait_endpoint_ready(admin, Some(pg), budget)
 }
 
 pub(super) fn wait_admin_ready(admin: SocketAddr, budget: Duration) -> Result<(), String> {
-  let deadline = Instant::now() + budget;
-  loop {
-    let last = match http_get(admin, "/healthz") {
-      Ok(body) if body.contains("200") => return Ok(()),
-      Ok(body) => format!("healthz not 200: {body:?}"),
-      Err(err) => err,
-    };
-    if Instant::now() >= deadline {
-      return Err(format!(
-        "node admin={admin} not ready within {budget:?}: {last}"
-      ));
-    }
-    thread::sleep(Duration::from_millis(100));
-  }
+  wait_endpoint_ready(admin, None, budget)
 }
 
 pub(super) fn write_multipath_conf_dir(

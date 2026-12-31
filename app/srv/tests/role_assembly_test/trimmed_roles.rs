@@ -105,10 +105,10 @@ mod pg_storage {
   use std::{
     fs,
     io::ErrorKind,
-    net::{SocketAddr, TcpStream},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
     path::Path,
     rc::Rc,
-    thread::{Builder as ThreadBuilder, sleep},
+    thread::{Builder as ThreadBuilder, JoinHandle, sleep},
   };
 
   use anydb_cli::{
@@ -120,6 +120,7 @@ mod pg_storage {
   use anydb_spi_type::EngineId;
   use anydb_srv::{
     config::DaemonCfg,
+    error::Result as SrvResult,
     role::{CompiledRoleMask, NodeRole, validate_node_roles},
     server::{
       kv_adapter::NodeKvBackend, node_kv::boot_node_kv, run_generic_topology_until_unpinned,
@@ -130,23 +131,44 @@ mod pg_storage {
   use hio::Runtime;
   use hio_chan::mpmc;
 
-  use crate::common::{base_cfg, free_addr, http_roundtrip, send_uds_init, unique_dir};
+  use crate::{
+    common::{
+      base_cfg, free_addr as fallback_free_addr, http_roundtrip, send_uds_init, unique_dir,
+    },
+    port_window::{cursor_for, port_free},
+  };
 
-  fn free_peer_block() -> SocketAddr {
-    use std::net::{IpAddr, Ipv4Addr, UdpSocket};
-
+  fn alloc_port_block(width: u16) -> SocketAddr {
+    let cursor = cursor_for(true);
+    let (start, end) = cursor.window();
+    let span = u32::from(end - start) + 1;
+    for _ in 0..span / u32::from(width) {
+      let base = cursor.next_port(width);
+      if base <= end.saturating_sub(width - 1) && (0..width).all(|off| port_free(base + off)) {
+        return SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base);
+      }
+    }
+    if width == 1 {
+      return fallback_free_addr();
+    }
     for _ in 0..32 {
       if let Ok(u0) = UdpSocket::bind("127.0.0.1:0") {
         let base = u0.local_addr().expect("u0").port();
-        if base < 65_000
-          && UdpSocket::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), base + 1)).is_ok()
-          && UdpSocket::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), base + 2)).is_ok()
-        {
+        drop(u0);
+        if base > 0 && base < 65_000 && (0..width).all(|off| port_free(base + off)) {
           return SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base);
         }
       }
     }
-    panic!("failed to reserve 3 consecutive UDP ports");
+    panic!("failed to reserve {width} consecutive loopback ports");
+  }
+
+  fn free_addr() -> SocketAddr {
+    alloc_port_block(1)
+  }
+
+  fn free_peer_block() -> SocketAddr {
+    alloc_port_block(3)
   }
 
   fn peer_offset(base: SocketAddr, off: u16) -> SocketAddr {
@@ -167,8 +189,15 @@ mod pg_storage {
     false
   }
 
-  fn wait_ready(admin_addr: SocketAddr, tcp_li: &[SocketAddr]) -> bool {
+  fn wait_ready_or_exit(
+    admin_addr: SocketAddr,
+    tcp_li: &[SocketAddr],
+    handle: &JoinHandle<SrvResult<()>>,
+  ) -> bool {
     for _ in 0..1200 {
+      if handle.is_finished() {
+        return false;
+      }
       if wait_healthz(admin_addr, "HTTP/1.1 200", 1)
         && tcp_li.iter().all(|addr| TcpStream::connect(*addr).is_ok())
       {
@@ -322,8 +351,13 @@ mod pg_storage {
     );
     send_uds_init(&sock_path);
     let _ = fs::remove_file(&sock_path);
+    let ready = wait_ready_or_exit(admin_addr, &[], &handle);
+    if !ready && handle.is_finished() {
+      let early = handle.join().expect("backing storage join");
+      panic!("backing storage exited before readiness: {early:?}");
+    }
     assert!(
-      wait_ready(admin_addr, &[]),
+      ready,
       "backing storage must become ready after admin UDS init"
     );
     let seed_dir = unique_dir("trim_query_seed");
@@ -371,14 +405,12 @@ mod pg_storage {
       .name(String::from("w28_query_only_1"))
       .spawn(move || run_topology_until_unpinned(q_cfg, q_rx))
       .expect("spawn query-only SQL node");
-    assert!(
-      wait_ready(q_admin, &[]) || q_handle.is_finished(),
-      "query-only SQL node must become ready"
-    );
+    let ready = wait_ready_or_exit(q_admin, &[], &q_handle);
     if q_handle.is_finished() {
       let early = q_handle.join().expect("query-only join");
       panic!("query-only SQL node exited before readiness: {early:?}");
     }
+    assert!(ready, "query-only SQL node must become ready");
     assert!(
       !qdir.join("obj-core-0").exists() && !qdir.join("cache-core-0").exists(),
       "query-only SQL node must open zero local disk stores"
@@ -414,10 +446,12 @@ mod pg_storage {
       .name(String::from("w28_query_only_2"))
       .spawn(move || run_topology_until_unpinned(q_cfg2, q_rx2))
       .expect("spawn restarted query-only SQL node");
-    assert!(
-      wait_ready(q_admin2, &[]),
-      "restarted query-only SQL node must become ready"
-    );
+    let ready2 = wait_ready_or_exit(q_admin2, &[], &q_handle2);
+    if q_handle2.is_finished() {
+      let early = q_handle2.join().expect("restarted query-only join");
+      panic!("restarted query-only SQL node exited before readiness: {early:?}");
+    }
+    assert!(ready2, "restarted query-only SQL node must become ready");
     assert!(
       !qdir.join("obj-core-0").exists() && !qdir.join("cache-core-0").exists(),
       "restarted query-only SQL node must open zero local disk stores"
@@ -464,23 +498,34 @@ mod pg_storage {
     use hio_chan::mpmc;
 
     use super::{
-      assert_tcp_refused, free_peer_block, pg_exec, pg_first_val, remote_cli_cfg,
-      seed_remote_default_pg, wait_healthz, wait_ready,
+      assert_tcp_refused, free_addr, free_peer_block, pg_exec, pg_first_val, remote_cli_cfg,
+      seed_remote_default_pg, wait_healthz, wait_ready_or_exit,
     };
-    use crate::common::{free_addr, send_uds_init, unique_dir};
+    use crate::common::{send_uds_init, unique_dir};
     fn write_nt(dir: &Path, name: &str, body: &str) {
       fs::write(dir.join(name), body).expect("write .nt fixture");
     }
 
-    fn write_colocated_conf(
-      dir: &Path,
-      data_dir: &Path,
-      admin_uds: Option<&Path>,
+    struct ColocatedConf<'a> {
+      dir: &'a Path,
+      data_dir: &'a Path,
+      admin_uds: Option<&'a Path>,
       admin_addr: SocketAddr,
       peer_base: SocketAddr,
       pg_addr: SocketAddr,
       s3_addr: SocketAddr,
-    ) {
+    }
+
+    fn write_colocated_conf(conf: ColocatedConf<'_>) {
+      let ColocatedConf {
+        dir,
+        data_dir,
+        admin_uds,
+        admin_addr,
+        peer_base,
+        pg_addr,
+        s3_addr,
+      } = conf;
       let mut node_nt = format!(
         "node_id: 1\nworker_core_cnt: 1\ndata_dir: {}\nadmin_listen: {admin_addr}\npeer_listen: {peer_base}\nconsensus:\n  cluster_id: 1\n  shard_count: 1\n  init_shard_li:\n    - 0\n",
         data_dir.display()
@@ -578,15 +623,15 @@ mod pg_storage {
       let _ = fs::remove_file(&sock_path);
       let peer_base = free_peer_block();
       let (admin_addr, pg_addr, s3_addr) = (free_addr(), free_addr(), free_addr());
-      write_colocated_conf(
-        &dir,
-        &data_dir,
-        Some(&sock_path),
+      write_colocated_conf(ColocatedConf {
+        dir: &dir,
+        data_dir: &data_dir,
+        admin_uds: Some(&sock_path),
         admin_addr,
         peer_base,
         pg_addr,
         s3_addr,
-      );
+      });
       let matches = configure_cmd(Command::new("anydbd"))
         .try_get_matches_from(["anydbd"])
         .expect("default matches");
@@ -605,10 +650,12 @@ mod pg_storage {
       );
       assert_tcp_refused(&[pg_addr, s3_addr]);
       send_uds_init(&sock_path);
-      assert!(
-        wait_ready(admin_addr, &[pg_addr, s3_addr]),
-        "colocated node did not become ready after UDS init"
-      );
+      let ready = wait_ready_or_exit(admin_addr, &[pg_addr, s3_addr], &handle);
+      if handle.is_finished() {
+        let early = handle.join().expect("colocated join");
+        panic!("colocated node exited before readiness: {early:?}");
+      }
+      assert!(ready, "colocated node did not become ready after UDS init");
       let (ak, sk) = seed_remote_pg_and_s3(&dir, peer_base);
       let rt = Runtime::new().expect("rt sql");
       rt.block_on(Box::pin(async {
@@ -656,15 +703,15 @@ mod pg_storage {
         .expect("clean colocated shutdown");
       let _ = fs::remove_file(&sock_path);
       let (admin_addr2, pg_addr2, s3_addr2) = (free_addr(), free_addr(), free_addr());
-      write_colocated_conf(
-        &dir,
-        &data_dir,
-        None,
-        admin_addr2,
-        free_peer_block(),
-        pg_addr2,
-        s3_addr2,
-      );
+      write_colocated_conf(ColocatedConf {
+        dir: &dir,
+        data_dir: &data_dir,
+        admin_uds: None,
+        admin_addr: admin_addr2,
+        peer_base: free_peer_block(),
+        pg_addr: pg_addr2,
+        s3_addr: s3_addr2,
+      });
       let cfg2 = build_cfg_from_dir_with_mask(&matches, &dir, CompiledRoleMask::current())
         .expect("build colocated reopen daemon cfg");
       assert!(cfg2.admin_uds.is_none());
@@ -674,10 +721,12 @@ mod pg_storage {
         .name(String::from("w28_colocated_reopen"))
         .spawn(move || run_topology_until_unpinned(cfg2, stop_rx2))
         .expect("spawn reopened colocated node");
-      assert!(
-        wait_ready(admin_addr2, &[pg_addr2, s3_addr2]),
-        "reopened colocated node did not become ready"
-      );
+      let ready2 = wait_ready_or_exit(admin_addr2, &[pg_addr2, s3_addr2], &handle2);
+      if handle2.is_finished() {
+        let early = handle2.join().expect("reopened colocated join");
+        panic!("reopened colocated node exited before readiness: {early:?}");
+      }
+      assert!(ready2, "reopened colocated node did not become ready");
       rt.block_on(Box::pin(async {
         assert_eq!(
           pg_first_val(

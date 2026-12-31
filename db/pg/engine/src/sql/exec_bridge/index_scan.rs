@@ -259,16 +259,16 @@ fn build_hnsw_exec<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
         name,
       )
     };
-    let ef_search = read_guc_f32("hnsw.ef_search")
+    let ef_search = read_guc_f32("hnsw.ef_search")?
       .unwrap_or(40.0)
       .round()
       .clamp(1.0, 1000.0) as usize;
-    let iterative = match read_guc("hnsw.iterative_scan").as_deref().map(str::trim) {
+    let iterative = match read_guc("hnsw.iterative_scan")?.as_deref().map(str::trim) {
       Some("off") => HnswIterativeMode::Off,
       Some("relaxed_order") => HnswIterativeMode::RelaxedOrder,
       _ => HnswIterativeMode::StrictOrder,
     };
-    let max_scan_tuples = read_guc("hnsw.max_scan_tuples")
+    let max_scan_tuples = read_guc("hnsw.max_scan_tuples")?
       .and_then(|value| {
         value.trim().parse::<usize>().ok().or_else(|| {
           value
@@ -280,7 +280,7 @@ fn build_hnsw_exec<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
       })
       .unwrap_or(20_000)
       .max(1);
-    let mem_multiplier = read_guc_f32("hnsw.scan_mem_multiplier")
+    let mem_multiplier = read_guc_f32("hnsw.scan_mem_multiplier")?
       .unwrap_or(1.0)
       .clamp(1.0, 1000.0);
     (ef_search, iterative, max_scan_tuples, mem_multiplier)
@@ -351,34 +351,36 @@ fn read_hnsw_guc_text<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>
   staged: Option<&super::GucUpdateLi>,
   meta: &TableMeta,
   name: &str,
-) -> Option<String> {
-  let scope = plugin_scope_of(engine, sys_host, meta);
+) -> Result<Option<String>, ExecError> {
+  let scope = plugin_scope_of(engine, sys_host, meta)?;
   if let Some(host) = sys_host {
     let plugin_host = ExecPluginHost {
       provider: &host.provider,
       scope,
     };
     if let Some(value) = PluginHost::get_guc(&plugin_host, name) {
-      return Some(value.into_owned());
+      return Ok(Some(value.into_owned()));
     }
   }
   if let Some(staged) = staged {
     for write in staged.borrow().iter().rev() {
       if write.key.eq_ignore_ascii_case(name) {
-        return write.value.clone();
+        return Ok(write.value.clone());
       }
     }
   }
   if let Some(guc) = guc
     && let Some(value) = guc.get(name)
   {
-    return Some(value.clone());
+    return Ok(Some(value.clone()));
   }
-  engine
-    .plugin_reg()
-    .borrow()
-    .get_guc_in(scope, name)
-    .map(str::to_owned)
+  Ok(
+    engine
+      .plugin_reg()
+      .borrow()
+      .get_guc_in(scope, name)
+      .map(str::to_owned),
+  )
 }
 
 fn read_hnsw_guc_f32<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
@@ -388,36 +390,36 @@ fn read_hnsw_guc_f32<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   staged: Option<&super::GucUpdateLi>,
   meta: &TableMeta,
   name: &str,
-) -> Option<f32> {
+) -> Result<Option<f32>, ExecError> {
   if let Some(host) = sys_host {
-    let scope = plugin_scope_of(engine, sys_host, meta);
+    let scope = plugin_scope_of(engine, sys_host, meta)?;
     let plugin_host = ExecPluginHost {
       provider: &host.provider,
       scope,
     };
     if let Some(value) = PluginHost::get_guc_f32(&plugin_host, name) {
-      return Some(value);
+      return Ok(Some(value));
     }
   }
-  read_hnsw_guc_text(engine, None, guc, staged, meta, name)?
-    .trim()
-    .parse::<f32>()
-    .ok()
+  Ok(
+    read_hnsw_guc_text(engine, None, guc, staged, meta, name)?
+      .and_then(|value| value.trim().parse::<f32>().ok()),
+  )
 }
 
 fn plugin_scope_of<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   engine: &EngineCtx<B, P>,
   sys_host: Option<&PgQueryHost<B, P>>,
   meta: &TableMeta,
-) -> PluginScope {
-  sys_host
-    .and_then(|host| host.provider.plugin_reg.as_ref())
-    .map(|reg| reg.borrow().active_scope())
-    .unwrap_or_else(|| {
-      engine
-        .try_plugin_scope(meta.org_id, meta.db_id)
-        .unwrap_or_default()
-    })
+) -> Result<PluginScope, ExecError> {
+  if let Some(host) = sys_host
+    && let Some(reg) = host.provider.plugin_reg.as_ref()
+  {
+    return Ok(reg.borrow().active_scope());
+  }
+  engine
+    .try_plugin_scope(meta.org_id, meta.db_id)
+    .map_err(|err| ExecError::Diag(engine_diag(err)))
 }
 
 /// Annotates `plan` with the secondary-index and covering-scan choices that

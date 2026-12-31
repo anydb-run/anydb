@@ -424,7 +424,7 @@ mod unix_tests {
   async fn chunked_response_is_decoded_and_malformed_chunks_fail() -> io::Result<()> {
     let dir = temp_dir("chunked");
     let token_file = write_token(&dir, TOKEN);
-    let reply = r#"{"self_id":7,"local_addr":"127.0.0.1:19000","member_li":[7],"comm_peer_li":[7,8],"fenced":false,"committed_slot":99}"#;
+    let reply = r#"{"self_id":7,"local_addr":"127.0.0.1:19000","member_li":[7],"comm_peer_li":[7,8],"fenced":false,"committed_slot":99,"term":1,"member_epoch":0}"#;
     let outcome = run_with_mock(
       |port| base_args(port, &["witness", "status"], &token_file),
       200,

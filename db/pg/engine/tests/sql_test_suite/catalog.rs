@@ -176,6 +176,26 @@ fn pg19_sys_functions_regclass_and_catalog_metadata_work_end_to_end() -> TestRes
         && pg_user_col_li.contains(&Some("usesysid".to_owned())),
       "{pg_user_col_li:?}"
     );
+
+    let regproc_out = sql(
+      session
+        .execute(
+          "SELECT 'version()'::regprocedure::text, 11001::regprocedure::text, \
+           to_regprocedure('current_setting(text, boolean)')::text, \
+           to_regprocedure('current_setting(text, boolean)')::oid",
+        )
+        .await,
+    )
+    .map_err(|err| format!("regproc_out: {err}"))?;
+    assert_eq!(
+      row_text_li(&regproc_out.row_li),
+      vec![vec![
+        Some("version()".to_owned()),
+        Some("version()".to_owned()),
+        Some("current_setting(text,boolean)".to_owned()),
+        Some("11015".to_owned()),
+      ]]
+    );
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
   Ok(())

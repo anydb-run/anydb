@@ -15,7 +15,8 @@ mod gv3_37_admin_single_auth {
   use anydb_mock_kv::MemKvStore;
   use anydb_net::Shutdown;
   use anydb_spi_tenant::{
-    ApiTokenIssueReq, AuthSession, CAP_CLUSTER_ADMIN, CAP_TENANT_ADMIN, CapMask, TriggerCtx,
+    ApiTokenIssueReq, AuthSession, CAP_CLUSTER_ADMIN, CAP_TENANT_ADMIN, CapMask, CreateChildReq,
+    TriggerCtx,
   };
   use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TenantId};
   use anydb_srv::admin::{
@@ -202,14 +203,14 @@ mod gv3_37_admin_single_auth {
       plane.bootstrap_root(EngineMask::ALL).await?;
       let tenant_id = TenantId::new(TENANT_RAW_ID).ok_or("invalid tenant id")?;
       plane
-        .create_child(
-          TenantId::ROOT,
-          TenantId::ROOT,
-          "tenant-7",
-          Some("tenant-7"),
-          Some(tenant_id),
-          None,
-        )
+        .create_child(CreateChildReq {
+          caller: TenantId::ROOT,
+          parent_id: TenantId::ROOT,
+          name: "tenant-7",
+          route_slug: Some("tenant-7"),
+          requested: Some(tenant_id),
+          timeout: None,
+        })
         .await?;
       let tenant_session = AuthSession {
         tenant_id,

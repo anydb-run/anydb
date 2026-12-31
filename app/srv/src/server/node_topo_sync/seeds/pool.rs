@@ -8,7 +8,7 @@ use std::{
 };
 
 use anydb_cluster_topo::TopoSnapshot;
-use anydb_spi_cluster::{MemberInfo, MemberState};
+use anydb_spi_cluster::{MemberInfo, MemberState, NodeRoleMask};
 use anydb_spi_type::{
   LinkScope, Locality, NodeEndpoint, NodeEndpointSet, NodeId, PlaneMask, offset_peer_addr,
 };
@@ -58,6 +58,15 @@ pub(in crate::server::node_topo_sync) type PreparedSeedDial = (
   Option<Rc<MultiPathRpcClient<SeedRpcConn>>>,
   Vec<DialTargetMeta>,
 );
+
+/// Request payload and timeout parameters for [`SeedConnCache::unary_target`].
+pub(in crate::server::node_topo_sync) struct SeedUnaryReq<'a, Req> {
+  pub(in crate::server::node_topo_sync) core_idx: usize,
+  pub(in crate::server::node_topo_sync) method_id: u32,
+  pub(in crate::server::node_topo_sync) req: &'a Req,
+  pub(in crate::server::node_topo_sync) conn_timeout: Duration,
+  pub(in crate::server::node_topo_sync) rpc_timeout: Duration,
+}
 
 fn seed_mp_cfg() -> MultiPathCfg {
   MultiPathCfg {
@@ -419,7 +428,12 @@ impl SeedConnCache {
         (Some(s), Some(other)) => scope_rank(s.scope_to(&other)),
         _ => 1,
       };
-      (best_nc, loc_rank, t.first_seed_idx)
+      (
+        !self.has_live_target(t),
+        best_nc,
+        loc_rank,
+        t.first_seed_idx,
+      )
     });
     self
       .mp_map
@@ -446,11 +460,54 @@ impl SeedConnCache {
   }
 
   /// Returns `true` if `target` has at least one non-circuit-open `CONTROL` slot cached.
-  fn has_live_target(&self, target: &SeedTarget) -> bool {
+  pub(in crate::server::node_topo_sync) fn has_live_target(&self, target: &SeedTarget) -> bool {
     self
       .mp_map
       .get(&target.key)
       .is_some_and(|mp| mp_has_live_control(mp))
+  }
+
+  /// Drops cached control connections for closed `DATA` peers while guaranteeing
+  /// at least one other open seed member remains live or outside cooldown.
+  pub(in crate::server::node_topo_sync) fn deprioritize_closed_data_peers(
+    &mut self,
+    seed_addr_li: &[SocketAddr],
+    self_node: NodeId,
+    is_open: impl Fn(NodeId) -> bool,
+    now_ns: u64,
+  ) {
+    let targets = self.resolve_seed_targets(seed_addr_li);
+    let has_open_seed = targets.iter().any(|t| {
+      matches!(t.key, SeedTargetKey::Member(id) if id != self_node && is_open(id))
+        && (self.has_live_target(t) || !self.target_in_cooldown(t, now_ns))
+    });
+    if !has_open_seed {
+      return;
+    }
+    for t in &targets {
+      let SeedTargetKey::Member(id) = t.key else {
+        continue;
+      };
+      if id == self_node || is_open(id) {
+        continue;
+      }
+      let is_active_data = self.latest_snap.as_ref().is_some_and(|snap| {
+        snap.member_li.iter().any(|m| {
+          m.id == id && m.state == MemberState::Active && m.is_role_routable(NodeRoleMask::DATA)
+        })
+      });
+      if !is_active_data {
+        continue;
+      }
+      if let Some(mp) = self.mp_map.remove(&t.key) {
+        for v in mp.slot_views(Plane::Control) {
+          self.fail_until.arm(v.meta.addr, FAIL_COOLDOWN, (), now_ns);
+        }
+      }
+      for meta in &t.metas {
+        self.fail_until.arm(meta.addr, FAIL_COOLDOWN, (), now_ns);
+      }
+    }
   }
 
   /// Returns `true` when every candidate `CONTROL` endpoint of `target` is in failure cooldown.
@@ -481,6 +538,9 @@ impl SeedConnCache {
         .any(|v| !target.metas.iter().any(|m| control_slot_matches(v, m)));
       for v in &views {
         if !target.metas.iter().any(|m| control_slot_matches(v, m)) {
+          if v.state == PathState::CircuitOpen {
+            self.fail_until.arm(v.meta.addr, FAIL_COOLDOWN, (), now_ns);
+          }
           let _ = mp.remove_path(v.meta.addr);
         }
       }
@@ -518,8 +578,9 @@ impl SeedConnCache {
       .map_err(SeedDialErr::Fatal)?;
     dial_targets.retain(|(m, _)| !skip_addrs.contains(&m.addr));
     let has_live = existing.as_ref().is_some_and(|mp| mp_has_live_control(mp));
+    let fast_urgent = conn_timeout <= Duration::from_millis(250);
     if has_live
-      && dial_targets.is_empty()
+      && (dial_targets.is_empty() || fast_urgent)
       && let Some(mp) = existing
     {
       return Ok(mp);
@@ -571,17 +632,20 @@ impl SeedConnCache {
   /// healthy and freshly dialed backup `CONTROL` endpoints of `target`.
   pub(in crate::server::node_topo_sync) async fn unary_target<Req, Resp>(
     &mut self,
-    core_idx: usize,
     target: &SeedTarget,
-    method_id: u32,
-    req: &Req,
-    conn_timeout: Duration,
-    rpc_timeout: Duration,
+    call: SeedUnaryReq<'_, Req>,
   ) -> CoreResult<Resp, SeedRpcCallErr>
   where
     Req: icode::Encode,
     Resp: for<'a> icode::Decode<'a>,
   {
+    let SeedUnaryReq {
+      core_idx,
+      method_id,
+      req,
+      conn_timeout,
+      rpc_timeout,
+    } = call;
     let mut tried_addrs: Vec<SocketAddr> = Vec::new();
     for attempt in 0..2_u8 {
       let mp = match self
@@ -603,7 +667,11 @@ impl SeedConnCache {
         }
       }
       let healthy_cnt = call_addrs.len().max(1);
-      let budget_timeout = rpc_timeout.saturating_mul(healthy_cnt.min(MAX_PATHS) as u32);
+      let budget_timeout = if rpc_timeout <= Duration::from_millis(250) {
+        rpc_timeout
+      } else {
+        rpc_timeout.saturating_mul(healthy_cnt.min(MAX_PATHS) as u32)
+      };
       let outer_timeout = budget_timeout.saturating_add(Duration::from_millis(50));
       let plan = CallPlan::new(Plane::Control);
       let opts = CallOpts::default().with_timeout(budget_timeout);

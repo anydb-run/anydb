@@ -398,28 +398,12 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
       };
       tried.insert(path);
       let has_more_cands = healthy_cnt > 1 && attempt + 1 < max_attempts;
-      let attempt_opts = match opts.budget {
-        Some(b) if has_more_cands => {
-          let Some(rem) = b.remaining() else {
-            return Err(RpcErr::Timeout);
-          };
-          let share = rem / (healthy_cnt as u32).max(2);
-          let share = if plan.plane == Plane::Bulk {
-            share.min(NON_LAST_BULK_PATH_CAP)
-          } else {
-            share.min(NON_LAST_DATA_PATH_CAP)
-          };
-          let cap = share.max(Duration::from_millis(10).min(rem));
-          let cap_deadline = b
-            .deadline_ns()
-            .unwrap_or(now)
-            .min(now.saturating_add(duration_to_ns(cap)));
-          opts
-            .clone()
-            .with_budget(CallBudget::from_deadline_ns(cap_deadline))
-        }
-        _ => opts.clone(),
+      let rem_cands = if has_more_cands {
+        (healthy_cnt as u32).max(2)
+      } else {
+        1
       };
+      let attempt_opts = cap_attempt_opts(&opts, plan.plane, rem_cands, now)?;
       let req_bytes = if has_more_cands {
         match payload_opt.as_ref() {
           Some(bytes) => bytes.clone(),
@@ -557,14 +541,11 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
     };
 
     tried.insert(primary);
+    let p_cand_cnt = if has_fallback_slots { 3 } else { 2 };
+    let p_opts = cap_attempt_opts(call.opts, call.plane, p_cand_cnt, now)?;
     let p_payload = call.payload.as_ref().map_or_else(Vec::new, Vec::clone);
-    let mut p_fut = pin!(self.exec_on_path(
-      primary,
-      call.service_id,
-      call.method_id,
-      p_payload,
-      call.opts.clone()
-    ));
+    let mut p_fut =
+      pin!(self.exec_on_path(primary, call.service_id, call.method_id, p_payload, p_opts));
     let mut timer = pin!(sleep(delay));
     match select(p_fut.as_mut(), timer.as_mut()).await {
       Either::Left(Ok(bytes)) => {
@@ -588,6 +569,11 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
     }
 
     tried.insert(hedge_path);
+    let h_opts = if has_fallback_slots {
+      cap_attempt_opts(call.opts, call.plane, 2, ExecClock.now_ns())?
+    } else {
+      call.opts.clone()
+    };
     let h_payload = if has_fallback_slots {
       call.payload.as_ref().map_or_else(Vec::new, Vec::clone)
     } else {
@@ -598,7 +584,7 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
       call.service_id,
       call.method_id,
       h_payload,
-      call.opts.clone()
+      h_opts
     ));
     match select(p_fut.as_mut(), h_fut.as_mut()).await {
       Either::Left(Ok(bytes)) => {
@@ -651,6 +637,39 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
     ConnRpcClient::new(conn)
       .unary_raw_with_opts(service_id, method_id, payload, opts)
       .await
+  }
+}
+
+/// Caps a per-attempt call budget when additional candidate paths remain.
+fn cap_attempt_opts(
+  opts: &CallOpts,
+  plane: Plane,
+  rem_cands: u32,
+  now: u64,
+) -> RpcResult<CallOpts> {
+  match opts.budget {
+    Some(b) if rem_cands > 1 => {
+      let Some(rem) = b.remaining() else {
+        return Err(RpcErr::Timeout);
+      };
+      let share = rem / rem_cands.max(2);
+      let share = if plane == Plane::Bulk {
+        share.min(NON_LAST_BULK_PATH_CAP)
+      } else {
+        share.min(NON_LAST_DATA_PATH_CAP)
+      };
+      let cap = share.max(Duration::from_millis(10).min(rem));
+      let cap_deadline = b
+        .deadline_ns()
+        .unwrap_or(now)
+        .min(now.saturating_add(duration_to_ns(cap)));
+      Ok(
+        opts
+          .clone()
+          .with_budget(CallBudget::from_deadline_ns(cap_deadline)),
+      )
+    }
+    _ => Ok(opts.clone()),
   }
 }
 

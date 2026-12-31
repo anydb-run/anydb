@@ -209,6 +209,55 @@ impl HookState {
     self.rule_scan_rows.set(0);
     self.tenant_get_calls.set(0);
   }
+
+  async fn on_get(self: &Rc<Self>, key: &[u8]) -> KvResult<()> {
+    if key_table(key) == Some(sys_table_id::GLOBAL_NAME.get()) {
+      self
+        .global_name_get_cnt
+        .set(self.global_name_get_cnt.get() + 1);
+    } else if key_table(key) == Some(sys_table_id::TENANT.get()) {
+      let next_call = self.tenant_get_calls.get() + 1;
+      self.tenant_get_calls.set(next_call);
+      if self.fail_tenant_get_on_call.get() == next_call {
+        return Err(KvErr::Unavailable(Box::from("injected tenant get failure")));
+      }
+      if self.suspend_tenant_get_on_call.get() == next_call {
+        let state = Rc::clone(self);
+        poll_fn(move |_| {
+          if state.suspend_tenant_get_on_call.get() == next_call {
+            Poll::Pending
+          } else {
+            Poll::Ready(())
+          }
+        })
+        .await;
+      }
+    }
+    Ok(())
+  }
+
+  async fn on_rule_scan(self: &Rc<Self>, range: &KeyRange) -> KvResult<()> {
+    if range.limit > self.max_rule_scan_limit.get() {
+      self.max_rule_scan_limit.set(range.limit);
+    }
+    let next_call = self.rule_scan_calls.get() + 1;
+    self.rule_scan_calls.set(next_call);
+    if self.fail_rule_scan_on_call.get() == next_call {
+      return Err(KvErr::Unavailable(Box::from("injected rule scan failure")));
+    }
+    if self.suspend_rule_scan_on_call.get() == next_call {
+      let state = Rc::clone(self);
+      poll_fn(move |_| {
+        if state.suspend_rule_scan_on_call.get() == next_call {
+          Poll::Pending
+        } else {
+          Poll::Ready(())
+        }
+      })
+      .await;
+    }
+    Ok(())
+  }
 }
 
 #[derive(Clone)]
@@ -252,29 +301,7 @@ impl KvTxn for HookKvTxn {
   }
 
   async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
-    if key_table(key) == Some(sys_table_id::GLOBAL_NAME.get()) {
-      self
-        .state
-        .global_name_get_cnt
-        .set(self.state.global_name_get_cnt.get() + 1);
-    } else if key_table(key) == Some(sys_table_id::TENANT.get()) {
-      let next_call = self.state.tenant_get_calls.get() + 1;
-      self.state.tenant_get_calls.set(next_call);
-      if self.state.fail_tenant_get_on_call.get() == next_call {
-        return Err(KvErr::Unavailable(Box::from("injected tenant get failure")));
-      }
-      if self.state.suspend_tenant_get_on_call.get() == next_call {
-        let state = Rc::clone(&self.state);
-        poll_fn(move |_| {
-          if state.suspend_tenant_get_on_call.get() == next_call {
-            Poll::Pending
-          } else {
-            Poll::Ready(())
-          }
-        })
-        .await;
-      }
-    }
+    self.state.on_get(key).await?;
     self.inner.get(key, deadline).await
   }
 
@@ -318,26 +345,7 @@ impl KvTxn for HookKvTxn {
         self.state.max_resource_scan_limit.set(range.limit);
       }
     } else if tid == Some(sys_table_id::TRIGGER_RULE.get()) {
-      let prev_max = self.state.max_rule_scan_limit.get();
-      if range.limit > prev_max {
-        self.state.max_rule_scan_limit.set(range.limit);
-      }
-      let next_call = self.state.rule_scan_calls.get() + 1;
-      self.state.rule_scan_calls.set(next_call);
-      if self.state.fail_rule_scan_on_call.get() == next_call {
-        return Err(KvErr::Unavailable(Box::from("injected rule scan failure")));
-      }
-      if self.state.suspend_rule_scan_on_call.get() == next_call {
-        let state = Rc::clone(&self.state);
-        poll_fn(move |_| {
-          if state.suspend_rule_scan_on_call.get() == next_call {
-            Poll::Pending
-          } else {
-            Poll::Ready(())
-          }
-        })
-        .await;
-      }
+      self.state.on_rule_scan(range).await?;
     }
     let status = self.inner.scan_into(range, out, deadline).await?;
     if tid == Some(sys_table_id::RESOURCE.get()) {
@@ -505,29 +513,7 @@ impl KvStore for HookKvStore {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
-    if key_table(key) == Some(sys_table_id::GLOBAL_NAME.get()) {
-      self
-        .state
-        .global_name_get_cnt
-        .set(self.state.global_name_get_cnt.get() + 1);
-    } else if key_table(key) == Some(sys_table_id::TENANT.get()) {
-      let next_call = self.state.tenant_get_calls.get() + 1;
-      self.state.tenant_get_calls.set(next_call);
-      if self.state.fail_tenant_get_on_call.get() == next_call {
-        return Err(KvErr::Unavailable(Box::from("injected tenant get failure")));
-      }
-      if self.state.suspend_tenant_get_on_call.get() == next_call {
-        let state = Rc::clone(&self.state);
-        poll_fn(move |_| {
-          if state.suspend_tenant_get_on_call.get() == next_call {
-            Poll::Pending
-          } else {
-            Poll::Ready(())
-          }
-        })
-        .await;
-      }
-    }
+    self.state.on_get(key).await?;
     self.inner.get(key, read_ts, deadline).await
   }
 
@@ -585,26 +571,7 @@ impl KvStore for HookKvStore {
         self.state.max_resource_scan_limit.set(range.limit);
       }
     } else if tid == Some(sys_table_id::TRIGGER_RULE.get()) {
-      let prev_max = self.state.max_rule_scan_limit.get();
-      if range.limit > prev_max {
-        self.state.max_rule_scan_limit.set(range.limit);
-      }
-      let next_call = self.state.rule_scan_calls.get() + 1;
-      self.state.rule_scan_calls.set(next_call);
-      if self.state.fail_rule_scan_on_call.get() == next_call {
-        return Err(KvErr::Unavailable(Box::from("injected rule scan failure")));
-      }
-      if self.state.suspend_rule_scan_on_call.get() == next_call {
-        let state = Rc::clone(&self.state);
-        poll_fn(move |_| {
-          if state.suspend_rule_scan_on_call.get() == next_call {
-            Poll::Pending
-          } else {
-            Poll::Ready(())
-          }
-        })
-        .await;
-      }
+      self.state.on_rule_scan(range).await?;
     }
     let status = self.inner.scan_into(range, read_ts, out, deadline).await?;
     if tid == Some(sys_table_id::RESOURCE.get()) {

@@ -103,7 +103,7 @@ pub fn pack_text_column_frame<P: CodecPolicy, C: FnOnce(&[u8]) -> u32>(
   crc: C,
 ) -> Result<Vec<u8>, CodecError> {
   let row_cnt = rows.len();
-  let row_cnt_u32 = u32::try_from(row_cnt).map_err(|_| CodecError::OutputTooSmall)?;
+  let _ = u32::try_from(row_cnt).map_err(|_| CodecError::OutputTooSmall)?;
   let mut raw_len = 0usize;
   for row in rows {
     raw_len = raw_len
@@ -121,15 +121,15 @@ pub fn pack_text_column_frame<P: CodecPolicy, C: FnOnce(&[u8]) -> u32>(
 
   let raw_frame_len = frame_size(magic.len(), 0, row_cnt, raw_len)?;
   let mut body = if raw_len >= policy.min_compress_bytes() {
-    let fsst_body = build_fsst_body(magic, rows, row_cnt_u32, raw_len_u32, row_cnt)?;
+    let fsst_body = build_fsst_body(magic, rows, raw_len_u32)?;
     let fsst_len = fsst_body.len().saturating_add(4);
     if policy.accepts_compressed(raw_len, fsst_len) && fsst_len < raw_frame_len {
       fsst_body
     } else {
-      build_raw_body(magic, rows, row_cnt_u32, raw_len_u32, row_cnt, raw_len)?
+      build_raw_body(magic, rows, raw_len_u32, raw_len)?
     }
   } else {
-    build_raw_body(magic, rows, row_cnt_u32, raw_len_u32, row_cnt, raw_len)?
+    build_raw_body(magic, rows, raw_len_u32, raw_len)?
   };
   let sum = crc(&body);
   body.extend_from_slice(&sum.to_le_bytes());
@@ -211,13 +211,11 @@ pub fn unpack_text_column_frame<C: FnOnce(&[u8]) -> u32>(
 fn build_raw_body(
   magic: &[u8],
   rows: &[&[u8]],
-  row_cnt_u32: u32,
   raw_len_u32: u32,
-  row_cnt: usize,
   raw_len: usize,
 ) -> Result<Vec<u8>, CodecError> {
   let mut payload = Vec::with_capacity(raw_len);
-  let mut off_li = Vec::with_capacity(row_cnt.saturating_add(1));
+  let mut off_li = Vec::with_capacity(rows.len().saturating_add(1));
   off_li.push(0u32);
   for row in rows {
     payload.extend_from_slice(row);
@@ -226,29 +224,24 @@ fn build_raw_body(
   }
   build_body(
     magic,
-    MODE_RAW,
-    row_cnt_u32,
-    raw_len_u32,
-    &[],
-    &off_li,
-    &payload,
+    BodyParts {
+      mode: MODE_RAW,
+      raw_len_u32,
+      table: &[],
+      off_li: &off_li,
+      payload: &payload,
+    },
   )
 }
 
-fn build_fsst_body(
-  magic: &[u8],
-  rows: &[&[u8]],
-  row_cnt_u32: u32,
-  raw_len_u32: u32,
-  row_cnt: usize,
-) -> Result<Vec<u8>, CodecError> {
+fn build_fsst_body(magic: &[u8], rows: &[&[u8]], raw_len_u32: u32) -> Result<Vec<u8>, CodecError> {
   let comp = Compressor::train(rows);
   let table = comp.decompressor().to_bytes();
   if table.len() > MAX_SYMBOL_TABLE_BYTES {
     return Err(CodecError::OutputTooSmall);
   }
   let mut payload = Vec::new();
-  let mut off_li = Vec::with_capacity(row_cnt.saturating_add(1));
+  let mut off_li = Vec::with_capacity(rows.len().saturating_add(1));
   off_li.push(0u32);
   let mut row_buf = Vec::new();
   for row in rows {
@@ -259,28 +252,37 @@ fn build_fsst_body(
   }
   build_body(
     magic,
-    MODE_FSST,
-    row_cnt_u32,
-    raw_len_u32,
-    &table,
-    &off_li,
-    &payload,
+    BodyParts {
+      mode: MODE_FSST,
+      raw_len_u32,
+      table: &table,
+      off_li: &off_li,
+      payload: &payload,
+    },
   )
 }
 
-fn build_body(
-  magic: &[u8],
+struct BodyParts<'a> {
   mode: u8,
-  row_cnt_u32: u32,
   raw_len_u32: u32,
-  table: &[u8],
-  off_li: &[u32],
-  payload: &[u8],
-) -> Result<Vec<u8>, CodecError> {
+  table: &'a [u8],
+  off_li: &'a [u32],
+  payload: &'a [u8],
+}
+
+fn build_body(magic: &[u8], parts: BodyParts<'_>) -> Result<Vec<u8>, CodecError> {
+  let BodyParts {
+    mode,
+    raw_len_u32,
+    table,
+    off_li,
+    payload,
+  } = parts;
   let row_cnt = off_li
     .len()
     .checked_sub(1)
     .ok_or(CodecError::OutputTooSmall)?;
+  let row_cnt_u32 = u32::try_from(row_cnt).map_err(|_| CodecError::OutputTooSmall)?;
   let total = frame_size(magic.len(), table.len(), row_cnt, payload.len())?;
   let body_len = total.checked_sub(4).ok_or(CodecError::OutputTooSmall)?;
   let table_len_u32 = u32::try_from(table.len()).map_err(|_| CodecError::OutputTooSmall)?;

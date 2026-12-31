@@ -100,6 +100,7 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
         | SqlType::Regnamespace
         | SqlType::Regtype
         | SqlType::Regproc
+        | SqlType::Regprocedure
         | SqlType::Regrole),
       ..
     } => {
@@ -575,6 +576,7 @@ fn reg_scalar_source(sql_type: SqlType) -> Option<SqlType> {
       | SqlType::Regnamespace
       | SqlType::Regtype
       | SqlType::Regproc
+      | SqlType::Regprocedure
       | SqlType::Regrole
   )
   .then_some(sql_type)
@@ -742,7 +744,9 @@ fn resolve_reg_text<P: SysViewHostSpi>(
   match target {
     SqlType::Regnamespace => host.resolve_namespace_id(text),
     SqlType::Regclass => host.resolve_relation_id(text),
-    SqlType::Regtype | SqlType::Regproc | SqlType::Regrole => host.resolve_reg_id(target, text),
+    SqlType::Regtype | SqlType::Regproc | SqlType::Regprocedure | SqlType::Regrole => {
+      host.resolve_reg_id(target, text)
+    }
     _ => Err(Error::Invalid("reg* array target type")),
   }
 }

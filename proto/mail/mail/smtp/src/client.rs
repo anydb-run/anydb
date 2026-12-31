@@ -19,7 +19,7 @@ use hio_exec::timeout;
 use hio_net::NetCore;
 use hio_tcp::{TcpSock, TcpStream};
 use hio_trait::{AsKtlsFd, Domain, ErrorKind, IoError, SockCfg, TcpDriver, UdpDriver};
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use mail_auth_core::DkimSigner;
 use rustls::ClientConfig;
 
@@ -55,7 +55,7 @@ where
   dns: DnsClient<D>,
   tls_cfg: SharedCfg<ClientConfig>,
   pool: RefCell<ClientPool<D>>,
-  rng_state: Cell<u64>,
+  rng_state: Cell<Option<u64>>,
 }
 
 impl<D: TcpDriver + UdpDriver, O: SmtpOutboundSpi> SmtpClient<D, O>
@@ -71,11 +71,6 @@ where
   ) -> Self {
     let dns = DnsClient::new(core.clone(), cfg.timeouts.command);
     let pool = ClientPool::new(cfg.max_pool_conn, cfg.timeouts.idle, cfg.tls_neg_ttl);
-    let mut seed_bytes = [0u8; 8];
-    let seed = match getrandom::fill(&mut seed_bytes) {
-      Ok(()) => u64::from_le_bytes(seed_bytes),
-      Err(_) => splitmix64(SPLITMIX_GAMMA),
-    };
     Self {
       core,
       cfg,
@@ -83,7 +78,7 @@ where
       dns,
       tls_cfg,
       pool: RefCell::new(pool),
-      rng_state: Cell::new(seed),
+      rng_state: Cell::new(None),
     }
   }
 
@@ -151,12 +146,16 @@ where
     }
 
     let payload = self.prepare_payload(sender_domain, raw_rfc5322).await?;
+    let mut seen_rcpt: HashSet<&str> = HashSet::with_capacity(rcpt_li.len());
     let mut group_map: HashMap<String, Vec<String>> = HashMap::new();
     let mut domain_order: Vec<String> = Vec::new();
     for rcpt in rcpt_li {
       let Some(domain) = split_email_domain(rcpt) else {
         return Err(SmtpError::InvalidAddr(rcpt.clone()));
       };
+      if !seen_rcpt.insert(rcpt.as_str()) {
+        continue;
+      }
       let key = domain.to_ascii_lowercase();
       if !group_map.contains_key(&key) {
         domain_order.push(key.clone());
@@ -179,15 +178,9 @@ where
 
     let mut ordered = Vec::with_capacity(rcpt_li.len());
     for rcpt in rcpt_li {
-      let outcome = result_map
-        .remove(rcpt)
-        .unwrap_or_else(|| SendOutcome::TempFail {
-          mx_host: String::new(),
-          src_ip: None,
-          code: 451,
-          msg: "delivery outcome missing".to_owned(),
-          stage: FailStage::Other,
-        });
+      let outcome = result_map.get(rcpt).cloned().ok_or_else(|| {
+        SmtpError::Protocol(format!("missing delivery outcome for recipient {rcpt}"))
+      })?;
       ordered.push(RcptSendResult {
         rcpt: rcpt.clone(),
         outcome,
@@ -276,6 +269,7 @@ where
       Err(SmtpError::Rejected { code, msg }) => {
         return Ok(fill_perm_fail(rcpt_li, domain, code, msg));
       }
+      Err(err @ SmtpError::Spi(_)) => return Err(err),
       Err(err) => {
         return Ok(fill_temp_fail_stage(
           rcpt_li,
@@ -334,6 +328,7 @@ where
 
       let addr_li = match self.resolve_host_addr_li(&mx.host).await {
         Ok(li) => li,
+        Err(err @ SmtpError::Spi(_)) => return Err(err),
         Err(err) => {
           last_err = Some(FailInfo {
             mx_host: mx.host,
@@ -588,7 +583,7 @@ where
     } else {
       mx_li.sort_by_key(|entry| entry.pref);
       for group in mx_li.chunk_by_mut(|a, b| a.pref == b.pref) {
-        self.shuffle_slice(group);
+        self.shuffle_slice(group)?;
       }
     }
     Ok(mx_li)
@@ -634,8 +629,8 @@ where
       }
     }
 
-    self.shuffle_slice(&mut v6_li);
-    self.shuffle_slice(&mut v4_li);
+    self.shuffle_slice(&mut v6_li)?;
+    self.shuffle_slice(&mut v4_li)?;
     if self.cfg.prefer_v6 {
       Ok([v6_li, v4_li].concat())
     } else {
@@ -643,20 +638,29 @@ where
     }
   }
 
-  fn next_rand_u64(&self) -> u64 {
-    let cur = self.rng_state.get();
-    self.rng_state.set(cur.wrapping_add(SPLITMIX_GAMMA));
-    splitmix64(cur)
+  fn next_rand_u64(&self) -> Result<u64> {
+    let cur = match self.rng_state.get() {
+      Some(state) => state,
+      None => {
+        let mut seed_bytes = [0u8; 8];
+        getrandom::fill(&mut seed_bytes)
+          .map_err(|err| SmtpError::Spi(format!("os entropy failure: {err}")))?;
+        u64::from_le_bytes(seed_bytes)
+      }
+    };
+    self.rng_state.set(Some(cur.wrapping_add(SPLITMIX_GAMMA)));
+    Ok(splitmix64(cur))
   }
 
-  fn shuffle_slice<T>(&self, slice: &mut [T]) {
+  fn shuffle_slice<T>(&self, slice: &mut [T]) -> Result<()> {
     if slice.len() <= 1 {
-      return;
+      return Ok(());
     }
     for i in (1..slice.len()).rev() {
-      let j = (self.next_rand_u64() as usize) % (i + 1);
+      let j = (self.next_rand_u64()? as usize) % (i + 1);
       slice.swap(i, j);
     }
+    Ok(())
   }
 
   /// Prepares zero-copy payload, signing and prepending all active `DKIM-Signature` headers.

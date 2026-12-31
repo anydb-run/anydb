@@ -62,6 +62,16 @@ impl ToctouKvStore {
       hook: Rc::clone(&self.hook),
     }
   }
+
+  fn note_scan(&self, range: &KeyRange, read_ts: Option<HlcTs>) {
+    if self.hooks_enabled
+      && read_ts.is_none()
+      && self.hook.mode.get() == InterleaveMode::RenewBetweenScanAndPrune
+      && range.start.starts_with(&self.hook.barrier_prefix)
+    {
+      self.hook.armed_before_t2.set(true);
+    }
+  }
 }
 
 struct ToctouKvTxn {
@@ -72,17 +82,6 @@ struct ToctouKvTxn {
   renew_store: ScopedMemKvStore,
   clock_ref: Rc<Cell<u64>>,
   has_barrier_delete: bool,
-}
-
-impl ToctouKvTxn {
-  fn note_scan(&self, range: &KeyRange) {
-    if self.hooks_enabled
-      && self.hook.mode.get() == InterleaveMode::RenewBetweenScanAndPrune
-      && range.start.starts_with(&self.hook.barrier_prefix)
-    {
-      self.hook.armed_before_t2.set(true);
-    }
-  }
 }
 
 impl KvTxn for ToctouKvTxn {
@@ -107,7 +106,6 @@ impl KvTxn for ToctouKvTxn {
   }
 
   async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
-    self.note_scan(range);
     self.inner.scan(range, deadline).await
   }
 
@@ -117,7 +115,6 @@ impl KvTxn for ToctouKvTxn {
     out: &mut KvBatch,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<ScanStatus> {
-    self.note_scan(range);
     self.inner.scan_into(range, out, deadline).await
   }
 
@@ -263,6 +260,7 @@ impl KvStore for ToctouKvStore {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
+    self.note_scan(range, read_ts);
     self
       .inner
       .scan(range, read_ts.and_then(map_ts), deadline)
@@ -276,6 +274,7 @@ impl KvStore for ToctouKvStore {
     out: &mut KvBatch,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<ScanStatus> {
+    self.note_scan(range, read_ts);
     self
       .inner
       .scan_into(range, read_ts.and_then(map_ts), out, deadline)

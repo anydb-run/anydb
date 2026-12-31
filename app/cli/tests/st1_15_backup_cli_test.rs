@@ -153,6 +153,15 @@ fn dir_arg(value: &Path) -> String {
 }
 
 fn env_arg_li(obj_dir: &Path, reader_ver: &str, max_ver: &str) -> Vec<String> {
+  env_arg_li_with_caps(obj_dir, reader_ver, max_ver, CAPS_HEX)
+}
+
+fn env_arg_li_with_caps(
+  obj_dir: &Path,
+  reader_ver: &str,
+  max_ver: &str,
+  caps: &str,
+) -> Vec<String> {
   vec![
     String::from("--obj-dir"),
     dir_arg(obj_dir),
@@ -161,7 +170,7 @@ fn env_arg_li(obj_dir: &Path, reader_ver: &str, max_ver: &str) -> Vec<String> {
     String::from("--max-ver"),
     String::from(max_ver),
     String::from("--caps"),
-    String::from(CAPS_HEX),
+    String::from(caps),
     String::from("--dict-ver"),
     String::from("9"),
     String::from("--key-ref"),
@@ -463,20 +472,7 @@ async fn backup_preflight_restore_fails_closed_with_zero_writes() {
   let cases = [
     (env_arg_li(&objs, "0", "1"), String::from("stale")),
     (
-      vec![
-        String::from("--obj-dir"),
-        dir_arg(&objs),
-        String::from("--reader-ver"),
-        String::from("1"),
-        String::from("--max-ver"),
-        String::from("1"),
-        String::from("--caps"),
-        String::from("0x7"),
-        String::from("--dict-ver"),
-        String::from("9"),
-        String::from("--key-ref"),
-        String::from("keys/v1"),
-      ],
+      env_arg_li_with_caps(&objs, "1", "1", "0x7"),
       String::from("caps"),
     ),
   ];
@@ -724,31 +720,28 @@ async fn backup_upgrade_reexport_chains_and_preserves_physical_ids() {
 
   // A non-increasing epoch is rejected and writes nothing.
   let epoch_path = dir.join("v4_epoch.json");
-  let arg_li = {
-    let mut arg_li = vec![
-      String::from("backup"),
-      String::from("upgrade-reexport"),
-      String::from("--prev"),
-      dir_arg(&v2_path),
-      String::from("--out"),
-      dir_arg(&epoch_path),
-    ];
-    arg_li.extend(env_arg_li(&dst, "2", "2"));
-    arg_li.extend([
-      String::from("--next-format-ver"),
-      String::from("3"),
-      String::from("--next-epoch"),
-      String::from("2"),
-      String::from("--next-ts"),
-      String::from("7000"),
-      String::from("--source-dir"),
-      dir_arg(&src),
-      String::from("--dest-dir"),
-      dir_arg(&fresh_dst),
-      String::from("--json-out"),
-    ]);
-    arg_li
-  };
+  let mut arg_li = vec![
+    String::from("backup"),
+    String::from("upgrade-reexport"),
+    String::from("--prev"),
+    dir_arg(&v2_path),
+    String::from("--out"),
+    dir_arg(&epoch_path),
+  ];
+  arg_li.extend(env_arg_li(&dst, "2", "2"));
+  arg_li.extend([
+    String::from("--next-format-ver"),
+    String::from("3"),
+    String::from("--next-epoch"),
+    String::from("2"),
+    String::from("--next-ts"),
+    String::from("7000"),
+    String::from("--source-dir"),
+    dir_arg(&src),
+    String::from("--dest-dir"),
+    dir_arg(&fresh_dst),
+    String::from("--json-out"),
+  ]);
   let outcome = run_cli(&arg_li).await;
   assert!(!outcome.ok(), "a non-increasing epoch must be rejected");
   assert!(!epoch_path.exists());
@@ -758,31 +751,28 @@ async fn backup_upgrade_reexport_chains_and_preserves_physical_ids() {
   let missing_objs = dir.join("missing_objs");
   fs::create_dir_all(&missing_objs).expect("create empty object directory");
   let unreadable_out = dir.join("v4_unreadable.json");
-  let arg_li = {
-    let mut arg_li = vec![
-      String::from("backup"),
-      String::from("upgrade-reexport"),
-      String::from("--prev"),
-      dir_arg(&v2_path),
-      String::from("--out"),
-      dir_arg(&unreadable_out),
-    ];
-    arg_li.extend(env_arg_li(&missing_objs, "2", "2"));
-    arg_li.extend([
-      String::from("--next-format-ver"),
-      String::from("3"),
-      String::from("--next-epoch"),
-      String::from("5"),
-      String::from("--next-ts"),
-      String::from("7000"),
-      String::from("--source-dir"),
-      dir_arg(&src),
-      String::from("--dest-dir"),
-      dir_arg(&fresh_dst),
-      String::from("--json-out"),
-    ]);
-    arg_li
-  };
+  let mut arg_li = vec![
+    String::from("backup"),
+    String::from("upgrade-reexport"),
+    String::from("--prev"),
+    dir_arg(&v2_path),
+    String::from("--out"),
+    dir_arg(&unreadable_out),
+  ];
+  arg_li.extend(env_arg_li(&missing_objs, "2", "2"));
+  arg_li.extend([
+    String::from("--next-format-ver"),
+    String::from("3"),
+    String::from("--next-epoch"),
+    String::from("5"),
+    String::from("--next-ts"),
+    String::from("7000"),
+    String::from("--source-dir"),
+    dir_arg(&src),
+    String::from("--dest-dir"),
+    dir_arg(&fresh_dst),
+    String::from("--json-out"),
+  ]);
   let outcome = run_cli(&arg_li).await;
   assert!(
     !outcome.ok(),

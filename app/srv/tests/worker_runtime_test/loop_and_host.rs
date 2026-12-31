@@ -78,6 +78,48 @@ pub(super) async fn put_obj<H: WorkerHost>(host: &H, key: &str, data: &[u8]) -> 
     .map(|_| ())
 }
 
+fn run_event(
+  tid: TenantId,
+  event_id: u64,
+  trace_id: u64,
+  hop_depth: u8,
+  source_path: &str,
+  ts_ms: u64,
+) -> TriggerEvent {
+  TriggerEvent {
+    event_id,
+    source: EngineId::WORKER,
+    origin_tenant_id: tid,
+    runner_tenant_id: tid,
+    trace_id,
+    hop_depth,
+    truncated: false,
+    locator: None,
+    source_path: Box::from(source_path),
+    event_kind: Box::from("run"),
+    ts: HlcTs::new(ts_ms, 0),
+    attempt: 1,
+    payload: b"p".to_vec(),
+  }
+}
+
+fn ops_outbox_item(
+  event: TriggerEvent,
+  tenant_id: TenantId,
+  max_attempts: u8,
+  base_backoff_ms: u64,
+) -> OutboxItem {
+  OutboxItem {
+    event,
+    tenant_id,
+    target_path: FnPath::parse_single(tenant_id, "/ops", None).expect("path"),
+    is_alert_rule: false,
+    next_attempt_ms: 1000,
+    max_attempts,
+    base_backoff_ms,
+  }
+}
+
 // Boots one PG->S3 notification chain over `insert_sql` and runs the four dispatch rounds.
 fn run_pg_s3_loop_breaker(insert_sql: &str, want: usize) -> (usize, usize, bool, usize) {
   test_rt().block_on(Box::pin(async {
@@ -212,33 +254,11 @@ fn if116_cron_claim_failure_keeps_trigger_dispatching_and_diagnoses_dual_errors(
     let t7 = TenantId::new(7).expect("tenant");
     let outbox = KvTriggerOutbox::new(store.clone());
     let mut txn = store.begin(None).await.expect("txn");
+    let mut evt = run_event(t7, 999, 1, 0, "manual/if116", 1000);
+    evt.event_kind = Box::from("renew");
+    evt.payload = b"if116-ok".to_vec();
     outbox
-      .enqueue_in_txn(
-        &mut txn,
-        &OutboxItem {
-          event: TriggerEvent {
-            event_id: 999,
-            source: EngineId::WORKER,
-            origin_tenant_id: t7,
-            runner_tenant_id: t7,
-            trace_id: 1,
-            hop_depth: 0,
-            truncated: false,
-            locator: None,
-            source_path: Box::from("manual/if116"),
-            event_kind: Box::from("renew"),
-            ts: HlcTs::new(1000, 0),
-            attempt: 1,
-            payload: b"if116-ok".to_vec(),
-          },
-          tenant_id: t7,
-          target_path: FnPath::parse_single(t7, "/ops", None).expect("path"),
-          is_alert_rule: false,
-          next_attempt_ms: 1000,
-          max_attempts: 3,
-          base_backoff_ms: 100,
-        },
-      )
+      .enqueue_in_txn(&mut txn, &ops_outbox_item(evt, t7, 3, 100))
       .expect("enqueue");
     let mut probe_key = vec![b's', 8];
     probe_key.extend_from_slice(&t7.get().to_be_bytes());
@@ -505,28 +525,13 @@ fn if178_trigger_batch_isolates_causal_context_across_orders() {
         .expect("deploy");
 
       let outbox = KvTriggerOutbox::new(store.clone());
-      let mk = |id: u64, trace_id: u64, hop_depth: u8, ts_ms: u64| OutboxItem {
-        event: TriggerEvent {
-          event_id: id,
-          source: EngineId::WORKER,
-          origin_tenant_id: t1,
-          runner_tenant_id: t1,
-          trace_id,
-          hop_depth,
-          truncated: false,
-          locator: None,
-          source_path: Box::from("manual/ctx"),
-          event_kind: Box::from("run"),
-          ts: HlcTs::new(ts_ms, 0),
-          attempt: 1,
-          payload: b"p".to_vec(),
-        },
-        tenant_id: t1,
-        target_path: FnPath::parse_single(t1, "/ops", None).expect("p"),
-        is_alert_rule: false,
-        next_attempt_ms: 1000,
-        max_attempts: 2,
-        base_backoff_ms: 50,
+      let mk = |id: u64, trace_id: u64, hop_depth: u8, ts_ms: u64| {
+        ops_outbox_item(
+          run_event(t1, id, trace_id, hop_depth, "manual/ctx", ts_ms),
+          t1,
+          2,
+          50,
+        )
       };
       let mut txn = store.begin(None).await.expect("txn");
       let (first, second) = if reverse {
@@ -673,21 +678,8 @@ async fn if231_runtime_trace_isolation<F: WorkerCoreFactory>(
     .await
     .expect("deploy");
   let path = FnPath::parse_single(tid, "ops", None).expect("path");
-  let mk = |event_id: u64, trace_id: u64| TriggerEvent {
-    event_id,
-    source: EngineId::WORKER,
-    origin_tenant_id: tid,
-    runner_tenant_id: tid,
-    trace_id,
-    hop_depth: 0,
-    truncated: false,
-    locator: None,
-    source_path: Box::from("manual/if231"),
-    event_kind: Box::from("run"),
-    ts: HlcTs::new(1000, 0),
-    attempt: 1,
-    payload: b"p".to_vec(),
-  };
+  let mk =
+    |event_id: u64, trace_id: u64| run_event(tid, event_id, trace_id, 0, "manual/if231", 1000);
   let forward = rt
     .call_trigger_batch(&path, &[mk(1, 101), mk(2, 303)])
     .await;

@@ -14,7 +14,9 @@ use std::{
 };
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_server::{IDEM_DONE_OK, ObjRpcServer, POOL_DRIVE_ID, PeerObjClient, PoolSlotHandle};
+use anydb_obj_server::{
+  CompactVolumeArgs, IDEM_DONE_OK, ObjRpcServer, POOL_DRIVE_ID, PeerObjClient, PoolSlotHandle,
+};
 use anydb_spi_obj::{
   Checksum, CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
   ObjResult, ObjStore, ObjStreamStore, PackSealResult, PackWriteItem, PackedNeedleRef, PutCond,
@@ -484,12 +486,26 @@ async fn os2_02_remote_pool_pack_unary_stream_and_idem() {
   let key2 = ObjKey::parse("os2/remote/pack-2").unwrap();
   let compact_idem = 0xfeed_beef_0003;
   let compacted = remote
-    .compact_packed_volume_with_idem(&key1, &key2, 303, &[20], PutCond::overwrite(), compact_idem)
+    .compact_packed_volume_with_idem(CompactVolumeArgs {
+      old_pack_key: &key1,
+      new_pack_key: &key2,
+      new_pack_id: 303,
+      live_blob_ids: &[20],
+      cond: PutCond::overwrite(),
+      idem_key: compact_idem,
+    })
     .await
     .unwrap()
     .expect("surviving needle remains");
   let compacted_dup = remote
-    .compact_packed_volume_with_idem(&key1, &key2, 303, &[20], PutCond::overwrite(), compact_idem)
+    .compact_packed_volume_with_idem(CompactVolumeArgs {
+      old_pack_key: &key1,
+      new_pack_key: &key2,
+      new_pack_id: 303,
+      live_blob_ids: &[20],
+      cond: PutCond::overwrite(),
+      idem_key: compact_idem,
+    })
     .await
     .unwrap()
     .expect("cached compact outcome");

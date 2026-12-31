@@ -91,7 +91,7 @@ impl MtuEnforcingDriver {
     let Ok(plain) = packet::decrypt(&protect, &mut copy[..meta.end], hlen, pn) else {
       return;
     };
-    if plain.len() < 4 || plain[0] != 0x50 || plain[1] != 1 {
+    if plain.len() < 4 || plain[0] != 0x50 || !(1..=3).contains(&plain[1]) {
       return;
     }
     let body_len = u16::from_le_bytes([plain[2], plain[3]]) as usize;

@@ -1,12 +1,25 @@
 #![cfg(all(feature = "role-kv", feature = "role-compact"))]
 
 use core::cell::Cell;
-use std::{error::Error as StdError, rc::Rc};
+use std::{
+  env,
+  error::Error as StdError,
+  fs,
+  net::{IpAddr, Ipv4Addr, SocketAddr},
+  path::PathBuf,
+  process,
+  rc::Rc,
+  time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
+use anydb_cache_hybrid::{HybridCache, open_region_cache};
+use anydb_cluster_route::ClusterRouter;
+use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView, single_endpoint_set};
 use anydb_kv_compact_sched::{SchedPolicy, TierPolicy};
 use anydb_kv_compact_spi::CompactionsStore;
 use anydb_kv_compact_worker::{CompactionWorker, WorkerCfg, WorkerOutcome};
 use anydb_kv_lsm::LsmEngine;
+use anydb_kv_rpc::{KvCoverageMember, KvRpcClient, KvRpcServer, ShardKvStore};
 use anydb_kv_shard::{
   CoverageMember, CoverageRoster, HotCfg, LeaseAuthority, MemberSafeReport, RemoteLeaseClient,
   ShardAuthView, ShardMgr,
@@ -17,22 +30,39 @@ use anydb_kv_txn::{
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_mock_obj::MemObjStore;
+use anydb_net::Shutdown;
 use anydb_spi_cache::{
   AdmitDecision, BlockCache, BlockKey, BlockLoader, CacheHint, CachePayload, CacheResult, CacheStat,
 };
-use anydb_spi_cluster::{DriverErr, DriverResult, LeaseGrant, LeaseSpi};
+use anydb_spi_cluster::{DriverErr, DriverResult, LeaseGrant, LeaseSpi, NodeRoleMask};
 use anydb_spi_kv::{
   GC_LEASE_TAG_BARRIER, GC_LEASE_TAG_LEASE, GC_LEASE_TAG_NODE_GENERATION, GC_LEASE_TAG_WATERMARK,
   KvStore, SYS_GC_LEASE_PREFIX, WriteCond, WriteItem, WriteOp,
 };
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TSO_LOGICAL_BIT};
-use anydb_srv::server::node_kv::{
-  ShardCompactPolicy, authorized_gc_safe_point, drive_held_shard_compaction_once,
-  drive_safepoint_round, scope_for_shard,
+use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId, TSO_LOGICAL_BIT};
+use anydb_srv::{
+  config::{FileCfg, build_cfg, configure_cmd},
+  server::{
+    kv_adapter::{NodeKvBackend, NodeLocalKv, RemoteKvStore},
+    node_kv::{
+      ShardCompactPolicy, authorized_gc_safe_point, drive_held_shard_compaction_once,
+      drive_safepoint_round,
+      safepoint::{drive_query_safepoint_round, spawn_query_safepoint_loop},
+      scope_for_shard,
+    },
+  },
 };
-use hio::{PlatDriver, Runtime};
+use clap_args::clap::Command;
+use hio::{
+  JoinHandle, PlatDriver, Runtime, current_net_core, spawn_local, time::sleep, try_current_driver,
+};
 use hio_buf::AlignedBuf;
+use hio_cache::RegionCfg;
+use hio_exec::{try_now_ms, try_wall_clock_ms};
+use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
+use hio_rpc::RpcClient;
 use hlc_clock::HlcTs;
+use ihash::{HashMap, HashMapExt};
 
 type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 type HeldMgr = ShardMgr<MemObjStore, PlatDriver, PassThroughCache>;
@@ -231,18 +261,28 @@ async fn held_mgr(shard_id: ShardId) -> TestResult<(MemObjStore, Rc<HeldMgr>, Ep
   Ok((obj, mgr, grant.epoch))
 }
 
-fn local_member() -> CoverageMember {
+fn member_for(node_id: u64) -> CoverageMember {
   CoverageMember {
-    node_id: NodeId(1),
+    node_id: NodeId(node_id),
     core_id: 0,
     keyspace_id: 0,
   }
 }
 
-async fn install_roster(
-  mgr: &HeldMgr,
+fn mock_kv(name: &str) -> TestResult<(MockKvCluster, u32, ScopedMemKvStore)> {
+  let cluster = MockKvCluster::new();
+  cluster.store().set_clock(HlcTs::new(WALL_NOW_MS, 0));
+  let codec = cluster.codec(name)?;
+  let ks = codec.id().get();
+  let kv = cluster.scoped(codec);
+  Ok((cluster, ks, kv))
+}
+
+async fn install_roster<C: BlockCache + Clone + 'static>(
+  mgr: &ShardMgr<MemObjStore, PlatDriver, C>,
   shard_id: ShardId,
   epoch: Epoch,
+  coverage_ver: u64,
   member_li: Vec<CoverageMember>,
 ) -> TestResult {
   mgr
@@ -250,7 +290,7 @@ async fn install_roster(
       shard_id,
       epoch,
       CoverageRoster {
-        coverage_ver: 1,
+        coverage_ver,
         member_li,
       },
     )
@@ -258,71 +298,60 @@ async fn install_roster(
   Ok(())
 }
 
-fn lease_row_key(tag: u8, keyspace_id: u32, tail: &[u8]) -> Vec<u8> {
-  let mut key = SYS_GC_LEASE_PREFIX.to_vec();
-  key.push(tag);
-  key.extend_from_slice(&keyspace_id.to_be_bytes());
-  key.extend_from_slice(tail);
-  key
+fn lease_row_key(tag: u8, ks: u32, tail: &[u8]) -> Vec<u8> {
+  [&SYS_GC_LEASE_PREFIX[..], &[tag], &ks.to_be_bytes(), tail].concat()
 }
 
 fn pair_bytes(first: u64, second: u64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(16);
-  out.extend_from_slice(&first.to_be_bytes());
-  out.extend_from_slice(&second.to_be_bytes());
-  out
+  [&first.to_be_bytes()[..], &second.to_be_bytes()[..]].concat()
 }
 
-async fn write_row(kv: &ScopedMemKvStore, key: Vec<u8>, val: Vec<u8>) -> TestResult {
+async fn write_op<B: KvStore>(kv: &B, key: Vec<u8>, op: WriteOp) -> TestResult {
   let fence = kv.shard_fence(&key)?;
-  kv.write_batch(
-    &[fence],
-    &[WriteItem {
-      key,
-      op: WriteOp::Put(val),
-      cond: WriteCond::None,
-    }],
-    None,
-  )
-  .await?;
+  let item = WriteItem {
+    key,
+    op,
+    cond: WriteCond::None,
+  };
+  kv.write_batch(&[fence], &[item], None).await?;
   Ok(())
 }
 
-async fn seed_watermark(kv: &ScopedMemKvStore, keyspace_id: u32, gc_safe_point: u64) -> TestResult {
-  write_row(
+async fn seed_watermark<B: KvStore>(kv: &B, ks: u32, gc_safe_point: u64) -> TestResult {
+  write_op(
     kv,
-    lease_row_key(GC_LEASE_TAG_LEASE, keyspace_id, &[]),
-    vec![0_u8; 32],
+    lease_row_key(GC_LEASE_TAG_LEASE, ks, &[]),
+    WriteOp::Put(vec![0_u8; 32]),
   )
   .await?;
-  write_row(
+  let val = pair_bytes(gc_safe_point, gc_safe_point);
+  write_op(
     kv,
-    lease_row_key(GC_LEASE_TAG_WATERMARK, keyspace_id, &[]),
-    pair_bytes(gc_safe_point, gc_safe_point),
+    lease_row_key(GC_LEASE_TAG_WATERMARK, ks, &[]),
+    WriteOp::Put(val),
   )
   .await
 }
 
-async fn seed_barrier(
-  kv: &ScopedMemKvStore,
-  keyspace_id: u32,
+async fn seed_barrier<B: KvStore>(
+  kv: &B,
+  ks: u32,
   barrier_id: &str,
   safe_point: u64,
   expire_ts_ms: u64,
 ) -> TestResult {
-  write_row(
-    kv,
-    lease_row_key(GC_LEASE_TAG_BARRIER, keyspace_id, barrier_id.as_bytes()),
-    pair_bytes(safe_point, expire_ts_ms),
-  )
-  .await
+  let key = lease_row_key(GC_LEASE_TAG_BARRIER, ks, barrier_id.as_bytes());
+  write_op(kv, key, WriteOp::Put(pair_bytes(safe_point, expire_ts_ms))).await
 }
 
-async fn seed_node_generation(kv: &ScopedMemKvStore, node_id: u64, generation: u64) -> TestResult {
-  let mut key = SYS_GC_LEASE_PREFIX.to_vec();
-  key.push(GC_LEASE_TAG_NODE_GENERATION);
-  key.extend_from_slice(&node_id.to_be_bytes());
-  write_row(kv, key, generation.to_be_bytes().to_vec()).await
+async fn seed_node_generation<B: KvStore>(kv: &B, node_id: u64, generation: u64) -> TestResult {
+  let key = [
+    &SYS_GC_LEASE_PREFIX[..],
+    &[GC_LEASE_TAG_NODE_GENERATION],
+    &node_id.to_be_bytes(),
+  ]
+  .concat();
+  write_op(kv, key, WriteOp::Put(generation.to_be_bytes().to_vec())).await
 }
 
 fn compact_policy() -> ShardCompactPolicy {
@@ -339,9 +368,9 @@ fn compact_policy() -> ShardCompactPolicy {
   }
 }
 
-async fn compact_once(
+async fn compact_once<C: BlockCache + Clone + 'static>(
   obj: &MemObjStore,
-  mgr: &HeldMgr,
+  mgr: &ShardMgr<MemObjStore, PlatDriver, C>,
   shard_id: ShardId,
   epoch: Epoch,
   now_ms: u64,
@@ -374,13 +403,9 @@ async fn compact_once(
 #[test]
 fn gv4_26_overwrite_1000_versions_compacts_to_latest_only() -> TestResult {
   Runtime::new()?.block_on(Box::pin(async {
-    let cluster = MockKvCluster::new();
-    cluster.store().set_clock(HlcTs::new(WALL_NOW_MS, 0));
-    let codec = cluster.codec("anydb")?;
-    let ks = codec.id().get();
-    let kv = cluster.scoped(codec.clone());
+    let (_cluster, ks, kv) = mock_kv("anydb")?;
     let (obj, mgr, epoch) = held_mgr(SHARD).await?;
-    install_roster(&mgr, SHARD, epoch, vec![local_member()]).await?;
+    install_roster(&mgr, SHARD, epoch, 1, vec![member_for(1)]).await?;
 
     let engine = mgr.engine_live(SHARD)?;
     let mut latest_val = Vec::new();
@@ -388,8 +413,9 @@ fn gv4_26_overwrite_1000_versions_compacts_to_latest_only() -> TestResult {
       let ms = CLOCK_START_MS + idx;
       latest_val = format!("v{idx}").into_bytes();
       let key = encode_mvcc_key(USER_KEY, HlcTs::new(ms, 0));
-      let value = encode_mvcc_put_owned(latest_val.clone(), 0);
-      engine.put(key, value).await?;
+      engine
+        .put(key, encode_mvcc_put_owned(latest_val.clone(), 0))
+        .await?;
     }
     let first_ts = HlcTs::new(CLOCK_START_MS, 0);
     let latest_ts = HlcTs::new(CLOCK_START_MS + OVERWRITE_CNT - 1, 0);
@@ -407,15 +433,16 @@ fn gv4_26_overwrite_1000_versions_compacts_to_latest_only() -> TestResult {
     assert_eq!(mgr.read_floor(SHARD, epoch)?, HlcTs::new(floor_ms, 0));
 
     assert_eq!(compact_once(&obj, &mgr, SHARD, epoch, 1_000).await?, 1);
-    let snap = engine.manifest_snapshot();
-    assert_eq!(snap.sst_li.len(), 1);
-    let latest_key = encode_mvcc_key(USER_KEY, latest_ts);
-    let latest_expected = encode_mvcc_put_owned(latest_val, 0);
-    assert_eq!(engine.get(&latest_key).await?, Some(latest_expected));
-    let first_key = encode_mvcc_key(USER_KEY, first_ts);
-    let prev_key = encode_mvcc_key(USER_KEY, prev_ts);
-    assert_eq!(engine.get(&first_key).await?, None);
-    assert_eq!(engine.get(&prev_key).await?, None);
+    assert_eq!(engine.manifest_snapshot().sst_li.len(), 1);
+    assert_eq!(
+      engine.get(&encode_mvcc_key(USER_KEY, latest_ts)).await?,
+      Some(encode_mvcc_put_owned(latest_val, 0))
+    );
+    assert_eq!(
+      engine.get(&encode_mvcc_key(USER_KEY, first_ts)).await?,
+      None
+    );
+    assert_eq!(engine.get(&encode_mvcc_key(USER_KEY, prev_ts)).await?, None);
     Ok(())
   }))
 }
@@ -423,13 +450,9 @@ fn gv4_26_overwrite_1000_versions_compacts_to_latest_only() -> TestResult {
 #[test]
 fn gv4_26_barrier_clamps_floor_and_preserves_as_of_history() -> TestResult {
   Runtime::new()?.block_on(Box::pin(async {
-    let cluster = MockKvCluster::new();
-    cluster.store().set_clock(HlcTs::new(WALL_NOW_MS, 0));
-    let codec = cluster.codec("anydb")?;
-    let ks = codec.id().get();
-    let kv = cluster.scoped(codec.clone());
+    let (_cluster, ks, kv) = mock_kv("anydb")?;
     let (obj, mgr, epoch) = held_mgr(SHARD).await?;
-    install_roster(&mgr, SHARD, epoch, vec![local_member()]).await?;
+    install_roster(&mgr, SHARD, epoch, 1, vec![member_for(1)]).await?;
 
     let engine = mgr.engine_live(SHARD)?;
     for (ms, val) in [
@@ -437,9 +460,12 @@ fn gv4_26_barrier_clamps_floor_and_preserves_as_of_history() -> TestResult {
       (2_000, &b"v2000"[..]),
       (3_000, &b"v3000"[..]),
     ] {
-      let key = encode_mvcc_key(b"hist", HlcTs::new(ms, 0));
-      let value = encode_mvcc_put_owned(val.to_vec(), 0);
-      engine.put(key, value).await?;
+      engine
+        .put(
+          encode_mvcc_key(b"hist", HlcTs::new(ms, 0)),
+          encode_mvcc_put_owned(val.to_vec(), 0),
+        )
+        .await?;
     }
     if engine.flush().await?.is_none() {
       return Err("expected one flushed history SST".into());
@@ -463,7 +489,6 @@ fn gv4_26_barrier_clamps_floor_and_preserves_as_of_history() -> TestResult {
       let report = drive_safepoint_round(&mgr, &kv, WALL_NOW_MS + round).await?;
       assert_eq!(report.lease_floor_ts, barrier_ts);
       assert_eq!(report.advanced_shard_cnt, 1);
-      assert!(report.lease_floor_ts <= barrier_ts);
       let authorized = authorized_gc_safe_point(&mgr, SHARD, epoch)
         .ok_or("expected an authorized GC safe point")?;
       assert!(authorized <= barrier_ts);
@@ -474,16 +499,22 @@ fn gv4_26_barrier_clamps_floor_and_preserves_as_of_history() -> TestResult {
     let authorized_after = authorized_gc_safe_point(&mgr, SHARD, epoch)
       .ok_or("expected an authorized GC safe point after compaction")?;
     assert!(authorized_after <= barrier_ts);
-    let old_key = encode_mvcc_key(b"hist", HlcTs::new(1_000, 0));
-    let kept_key = encode_mvcc_key(b"hist", HlcTs::new(2_000, 0));
-    let newer_key = encode_mvcc_key(b"hist", HlcTs::new(3_000, 0));
-    assert_eq!(engine.get(&old_key).await?, None);
     assert_eq!(
-      engine.get(&kept_key).await?,
+      engine
+        .get(&encode_mvcc_key(b"hist", HlcTs::new(1_000, 0)))
+        .await?,
+      None
+    );
+    assert_eq!(
+      engine
+        .get(&encode_mvcc_key(b"hist", HlcTs::new(2_000, 0)))
+        .await?,
       Some(encode_mvcc_put_owned(b"v2000".to_vec(), 0))
     );
     assert_eq!(
-      engine.get(&newer_key).await?,
+      engine
+        .get(&encode_mvcc_key(b"hist", HlcTs::new(3_000, 0)))
+        .await?,
       Some(encode_mvcc_put_owned(b"v3000".to_vec(), 0))
     );
     assert_eq!(
@@ -497,20 +528,11 @@ fn gv4_26_barrier_clamps_floor_and_preserves_as_of_history() -> TestResult {
 #[test]
 fn gv4_26_multi_member_roster_requires_remote_report_and_clamps_oldest_active() -> TestResult {
   Runtime::new()?.block_on(Box::pin(async {
-    let cluster = MockKvCluster::new();
-    cluster.store().set_clock(HlcTs::new(WALL_NOW_MS, 0));
-    let codec = cluster.codec("anydb")?;
-    let ks = codec.id().get();
-    let kv = cluster.scoped(codec.clone());
+    let (_cluster, ks, kv) = mock_kv("anydb")?;
     let shard_id = ShardId(92);
     let (_obj, mgr, epoch) = held_mgr(shard_id).await?;
-    let local = local_member();
-    let remote = CoverageMember {
-      node_id: NodeId(2),
-      core_id: 0,
-      keyspace_id: 0,
-    };
-    install_roster(&mgr, shard_id, epoch, vec![local, remote]).await?;
+    let (local, remote) = (member_for(1), member_for(2));
+    install_roster(&mgr, shard_id, epoch, 1, vec![local, remote]).await?;
     let ceiling_ms = 5_000_u64;
     seed_watermark(&kv, ks, ceiling_ms << TSO_LOGICAL_BIT).await?;
 
@@ -543,6 +565,223 @@ fn gv4_26_multi_member_roster_requires_remote_report_and_clamps_oldest_active() 
     let authorized = authorized_gc_safe_point(&mgr, shard_id, epoch)
       .ok_or("expected an authorized GC safe point")?;
     assert_eq!(authorized, oldest_ms << TSO_LOGICAL_BIT);
+    Ok(())
+  }))
+}
+
+fn bind_plain_ep(core_id: u8, addr: SocketAddr) -> TestResult<PlainEndpoint<PlatDriver>> {
+  Ok(PlainEndpoint::bind(
+    current_net_core(),
+    addr,
+    PlainCfg::new(DcidRoute::new(0, core_id))
+      .with_mode(PlainMode::Crc32c)
+      .with_max_streams_bidi(10_000),
+  )?)
+}
+
+struct QueryGatewayRig {
+  dir: PathBuf,
+  obj: MemObjStore,
+  mgr: Rc<ShardMgr<MemObjStore, PlatDriver>>,
+  epoch: Epoch,
+  query_remote: RemoteKvStore,
+  query_backend: NodeKvBackend,
+  srv_task: Option<JoinHandle<()>>,
+}
+
+impl Drop for QueryGatewayRig {
+  fn drop(&mut self) {
+    if let Some(task) = self.srv_task.take() {
+      task.abort();
+    }
+    let _ = fs::remove_dir_all(&self.dir);
+  }
+}
+
+impl QueryGatewayRig {
+  async fn start(tag: &str) -> TestResult<Self> {
+    let nanos = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .map_or(0, |d| d.as_nanos());
+    let dir = env::temp_dir().join(format!("anydb-gv4-26-{tag}-{}-{nanos}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let driver = try_current_driver().ok_or("missing active hio driver")?;
+    let mut rcfg = RegionCfg::new(dir.join("cache"), 2, 4 * 1024 * 1024);
+    rcfg.direct = false;
+    rcfg.fixed_buf_slots = 16;
+    let cache = HybridCache::new(512 * 1024, open_region_cache(driver, rcfg).await?);
+    let obj = MemObjStore::new();
+    let hot = HotCfg::default();
+    let mgr = Rc::new(ShardMgr::new(
+      NodeId(1),
+      LEASE_TTL_MS,
+      obj.clone(),
+      cache,
+      hot,
+    )?);
+    let clock = Rc::new(Cell::new(try_now_ms()?));
+    let mut lease_cli = RemoteLeaseClient::new(Rc::clone(&mgr), HeldLeaseAuthority::new(clock));
+    let epoch = lease_cli.acquire(ShardId(0)).await?.epoch;
+    let m1 = member_for(1);
+    install_roster(&mgr, ShardId(0), epoch, 1, vec![m1]).await?;
+    install_roster(&mgr, ShardId(0), epoch, 2, vec![m1, member_for(2)]).await?;
+
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let ep = bind_plain_ep(2, loopback)?;
+    let srv_addr = ep.local_addr()?;
+    let srv = KvRpcServer::new(ep, ShardKvStore::try_new(Rc::clone(&mgr))?);
+    let srv_task = spawn_local(async move {
+      let _ = srv.serve().await;
+    });
+
+    let mut topo = TopoView::default();
+    let data_ep = single_endpoint_set(srv_addr, NetClass::Private, PlaneMask::ALL)?;
+    let query_ep = single_endpoint_set(loopback, NetClass::Private, PlaneMask::ALL)?;
+    let (d_role, q_role) = (NodeRoleMask::DATA, NodeRoleMask::QUERY);
+    for (id, ep_set, role) in [(1, data_ep, d_role), (2, query_ep, q_role)] {
+      let _ = topo.join_member(NodeId(id), 1, ep_set, role, DeadlineMs(1))?;
+      let _ = topo.activate_member(NodeId(id), 1, role, DeadlineMs(2))?;
+    }
+    let reason = OverrideReason::Failover;
+    let ov = OwnerOverride {
+      owner: NodeId(1),
+      epoch,
+      expire_ms: None,
+      reason,
+    };
+    let _ = topo.set_shard_override_at_ver(ShardId(0), ov, topo.ver())?;
+
+    let router = ClusterRouter::new(NodeId(2), 1, topo)?;
+    let lkv = NodeLocalKv::default();
+    let rpc_cli = Rc::new(KvRpcClient::new(router, lkv, Duration::from_secs(3), 2));
+    let cli_ep = bind_plain_ep(1, loopback)?;
+    rpc_cli.add_peer(NodeId(1), RpcClient::new(cli_ep.connect(srv_addr).await?));
+    let cov = KvCoverageMember {
+      node_id: 2,
+      core_id: 0,
+      keyspace_id: 0,
+    };
+    let query_remote = RemoteKvStore::new(rpc_cli)?.with_coverage_member(cov);
+    let query_backend = NodeKvBackend::remote(query_remote.clone());
+    Ok(Self {
+      dir,
+      obj,
+      mgr,
+      epoch,
+      query_remote,
+      query_backend,
+      srv_task: Some(srv_task),
+    })
+  }
+
+  async fn step_query_and_advance(
+    &self,
+    wall_now_ms: u64,
+    pin_ms: Option<u64>,
+    (want_floor_ms, want_bound_ms): (u64, u64),
+    cache: &mut HashMap<(ShardId, Epoch), u64>,
+  ) -> TestResult {
+    let pin = pin_ms.map(|ms| HlcTs::new(ms, 0));
+    let (b, r) = (&self.query_backend, &self.query_remote);
+    let q = drive_query_safepoint_round(b, r, wall_now_ms, pin, cache).await?;
+    assert_eq!(q.lease_floor_ts, want_floor_ms << TSO_LOGICAL_BIT);
+    assert_eq!(q.reported_bound, HlcTs::new(want_bound_ms, 0));
+    assert_eq!(q.accepted_shard_cnt, 1);
+    let r = drive_safepoint_round(&self.mgr, &self.query_backend, wall_now_ms).await?;
+    assert_eq!(r.advanced_shard_cnt, 1);
+    let want_ts = want_bound_ms << TSO_LOGICAL_BIT;
+    assert_eq!(
+      authorized_gc_safe_point(&self.mgr, ShardId(0), self.epoch),
+      Some(want_ts)
+    );
+    Ok(())
+  }
+}
+
+#[test]
+fn gv4_26_query_gateway_roster_advances_and_clamps_safepoint() -> TestResult {
+  Runtime::new()?.block_on(Box::pin(async {
+    let rig = QueryGatewayRig::start("query-round").await?;
+    let engine = rig.mgr.engine_live(ShardId(0))?;
+    for (ms, val) in [
+      (1_000_u64, &b"v1000"[..]),
+      (2_000, &b"v2000"[..]),
+      (4_000, &b"v4000"[..]),
+    ] {
+      let key = encode_mvcc_key(USER_KEY, HlcTs::new(ms, 0));
+      engine
+        .put(key, encode_mvcc_put_owned(val.to_vec(), 0))
+        .await?;
+    }
+    if engine.flush().await?.is_none() {
+      return Err("expected flushed MVCC SST".into());
+    }
+
+    let wall_now_ms = try_wall_clock_ms()?;
+    let mut cache = HashMap::new();
+    let (b, r) = (&rig.query_backend, &rig.query_remote);
+    let empty = drive_query_safepoint_round(b, r, wall_now_ms, None, &mut cache).await?;
+    assert_eq!((empty.lease_floor_ts, empty.accepted_shard_cnt), (0, 0));
+    let gc = || authorized_gc_safe_point(&rig.mgr, ShardId(0), rig.epoch);
+    assert_eq!(gc(), None);
+
+    let (ks, watermark_ms, barrier_ms, pin_ms) = (1_u32, 5_000_u64, 2_500_u64, 1_500_u64);
+    seed_watermark(b, ks, watermark_ms << TSO_LOGICAL_BIT).await?;
+    let expire = wall_now_ms.saturating_add(60_000);
+    seed_barrier(b, ks, "flashback", barrier_ms << TSO_LOGICAL_BIT, expire).await?;
+
+    let c = &mut cache;
+    rig
+      .step_query_and_advance(wall_now_ms, Some(pin_ms), (barrier_ms, pin_ms), c)
+      .await?;
+    assert_eq!(c.get(&(ShardId(0), rig.epoch)), Some(&2));
+    rig
+      .step_query_and_advance(wall_now_ms, None, (barrier_ms, barrier_ms), c)
+      .await?;
+
+    let bkey = lease_row_key(GC_LEASE_TAG_BARRIER, ks, b"flashback");
+    write_op(b, bkey, WriteOp::Delete).await?;
+    rig
+      .step_query_and_advance(wall_now_ms, None, (watermark_ms, watermark_ms), c)
+      .await?;
+    let compacted = compact_once(&rig.obj, &rig.mgr, ShardId(0), rig.epoch, 1_000).await?;
+    assert_eq!(compacted, 1);
+    let v4 = Some(encode_mvcc_put_owned(b"v4000".to_vec(), 0));
+    for (ms, want) in [(1_000_u64, None), (2_000, None), (4_000, v4)] {
+      let k = encode_mvcc_key(USER_KEY, HlcTs::new(ms, 0));
+      assert_eq!(engine.get(&k).await?, want);
+    }
+    Ok(())
+  }))
+}
+
+#[test]
+fn gv4_26_query_safepoint_loop_reports_and_stops_cleanly() -> TestResult {
+  Runtime::new()?.block_on(Box::pin(async {
+    let rig = QueryGatewayRig::start("query-loop").await?;
+    let watermark_ms = 5_000_u64;
+    seed_watermark(&rig.query_backend, 1, watermark_ms << TSO_LOGICAL_BIT).await?;
+    let matches = configure_cmd(Command::new("anydbd")).try_get_matches_from(["anydbd"])?;
+    let cfg = build_cfg(&matches, FileCfg::default())?;
+    let stop = Shutdown::new();
+    let (b, r) = (rig.query_backend.clone(), rig.query_remote.clone());
+    let loop_h = spawn_query_safepoint_loop(&cfg, b, r, &stop)?;
+
+    let wall_now_ms = try_wall_clock_ms()?;
+    let want_ts = watermark_ms << TSO_LOGICAL_BIT;
+    let mut reached = false;
+    for _ in 0..50 {
+      let _ = drive_safepoint_round(&rig.mgr, &rig.query_backend, wall_now_ms).await?;
+      if authorized_gc_safe_point(&rig.mgr, ShardId(0), rig.epoch) == Some(want_ts) {
+        reached = true;
+        break;
+      }
+      sleep(Duration::from_millis(20)).await;
+    }
+    stop.trigger();
+    loop_h.await??;
+    assert!(reached, "query safepoint loop must advance shard GC floor");
     Ok(())
   }))
 }

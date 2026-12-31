@@ -182,6 +182,13 @@ pub(crate) enum RetryDecision {
   Fail(ObjErr),
 }
 
+/// Per-attempt connection and slot context passed to [`StreamRetry::on_failure`].
+struct FailureTarget<'a, C: RpcConn> {
+  client: &'a BulkClient<C>,
+  gen_id: u64,
+  slot: Option<usize>,
+}
+
 /// Slot exclusion and generation reconnect state shared across one stream operation.
 pub(crate) struct StreamRetry {
   excluded_mask: u16,
@@ -211,17 +218,15 @@ impl StreamRetry {
   fn on_failure<D: UdpDriver + 'static, C: RpcConn + 'static>(
     &mut self,
     endpoint: &RemoteEndpoint<D, C>,
-    client: &BulkClient<C>,
-    gen_id: u64,
-    slot: Option<usize>,
+    target: FailureTarget<'_, C>,
     err: RpcErr,
     budget: &CallBudget,
   ) -> RetryDecision {
     if !is_reconnectable_err(&err) || budget.is_expired() || self.attempts >= MAX_STREAM_ATTEMPTS {
-      return RetryDecision::Fail(map_stream_err(endpoint, client, gen_id, err));
+      return RetryDecision::Fail(map_stream_err(endpoint, target.client, target.gen_id, err));
     }
-    if should_invalidate(client, &err) {
-      endpoint.invalidate(gen_id);
+    if should_invalidate(target.client, &err) {
+      endpoint.invalidate(target.gen_id);
       if endpoint.can_reconnect() && !self.gen_reconnected {
         self.gen_reconnected = true;
         self.excluded_mask = 0;
@@ -230,14 +235,14 @@ impl StreamRetry {
       }
       return RetryDecision::Fail(map_err(err));
     }
-    if let Some(idx) = slot {
+    if let Some(idx) = target.slot {
       self.exclude(idx);
     }
-    if client.has_untried_bulk_slot(self.excluded_mask) {
+    if target.client.has_untried_bulk_slot(self.excluded_mask) {
       self.attempts += 1;
       RetryDecision::Retry
     } else {
-      RetryDecision::Fail(map_stream_err(endpoint, client, gen_id, err))
+      RetryDecision::Fail(map_stream_err(endpoint, target.client, target.gen_id, err))
     }
   }
 
@@ -251,9 +256,11 @@ impl StreamRetry {
     bs.client.record_stream_failure(bs.path_slot, &err);
     self.on_failure(
       endpoint,
-      &bs.client,
-      bs.gen_id,
-      Some(bs.path_slot),
+      FailureTarget {
+        client: &bs.client,
+        gen_id: bs.gen_id,
+        slot: Some(bs.path_slot),
+      },
       err,
       budget,
     )
@@ -306,10 +313,17 @@ pub(crate) async fn open_stream_once<D: UdpDriver + 'static, C: RpcConn + 'stati
           path_slot,
         });
       }
-      Err((slot, err)) => match retry.on_failure(endpoint, &client, gen_id, slot, err, budget) {
-        RetryDecision::Retry => {}
-        RetryDecision::Fail(obj_err) => return Err(obj_err),
-      },
+      Err((slot, err)) => {
+        let target = FailureTarget {
+          client: &client,
+          gen_id,
+          slot,
+        };
+        match retry.on_failure(endpoint, target, err, budget) {
+          RetryDecision::Retry => {}
+          RetryDecision::Fail(obj_err) => return Err(obj_err),
+        }
+      }
     }
   }
 }

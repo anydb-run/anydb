@@ -2,6 +2,7 @@
 
 use core::{
   future::Future,
+  hint::black_box,
   mem, pin as core_pin,
   pin::Pin,
   task::{Context, Poll, Waker},
@@ -342,11 +343,11 @@ fn try_join_all_ok_and_short_circuit_drops_remaining() {
   }
 
   for err_idx in [5_usize, 18] {
-    let (futs, polls, drops) = make_probes(24, |idx| {
-      if idx == err_idx {
-        (Err(idx), 0)
+    let (futs, polls, drops) = make_probes(24, |i| {
+      if i == err_idx {
+        (Err(i), 0)
       } else {
-        (Ok(idx), 3)
+        (Ok(i), 3)
       }
     });
     assert_eq!(block_on(try_join_all(futs)), Err(err_idx));
@@ -619,23 +620,14 @@ impl<T: Unpin> Future for ManualSlotFut<T> {
   }
 }
 
-struct BigFut([u8; 4096]);
+struct BigFut<T>(T, [u8; 4096]);
 
-impl Future for BigFut {
-  type Output = usize;
-
-  fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-    Poll::Ready(self.0.len())
-  }
-}
-
-struct BigResultFut([u8; 4096]);
-
-impl Future for BigResultFut {
-  type Output = Result<usize, ()>;
+impl<T: Copy + Unpin> Future for BigFut<T> {
+  type Output = T;
 
   fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-    Poll::Ready(Ok(self.0.len()))
+    black_box(self.1[0]);
+    Poll::Ready(self.0)
   }
 }
 
@@ -772,11 +764,11 @@ fn ur4_01_join_all_and_try_join_all_dispatch_by_slot_waker_in_linear_polls() {
 
 #[test]
 fn ur4_01_small_concurrency_avoids_16_slot_inline_stack_bloat() {
-  let inline_budget_16 = 16 * mem::size_of::<Option<BigFut>>();
-  let f_all = join_all([BigFut([0; 4096])]);
-  let f_wave = join_wave([BigFut([0; 4096])], 1);
-  let f_try = try_join_all([BigResultFut([0; 4096])]);
-  let f_vec = join_all(Vec::<BigFut>::new());
+  let inline_budget_16 = 16 * mem::size_of::<Option<BigFut<usize>>>();
+  let f_all = join_all([BigFut(4096, [0; 4096])]);
+  let f_wave = join_wave([BigFut(4096, [0; 4096])], 1);
+  let f_try = try_join_all([BigFut(Ok::<usize, ()>(4096), [0; 4096])]);
+  let f_vec = join_all(Vec::<BigFut<usize>>::new());
 
   for sz in [
     mem::size_of_val(&f_all),
@@ -791,5 +783,3 @@ fn ur4_01_small_concurrency_avoids_16_slot_inline_stack_bloat() {
   assert_eq!(block_on(f_try), Ok(vec![4096]));
   assert!(block_on(f_vec).is_empty());
 }
-
-// Combined into ur5_02_combinators_cap_inflated_size_hint_without_oom above.

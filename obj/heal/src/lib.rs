@@ -9,7 +9,7 @@ mod error;
 mod heal;
 mod switch;
 
-pub use balance::PoolRebalancer;
+pub use balance::{PoolRebalancer, RebalanceTarget};
 pub use balance_types::{RebalanceCfg, RebalanceCheckpoint, RebalanceStats, SeenGenerations};
 pub use budget::{
   BudgetClock, BudgetExhausted, ForegroundIoGuard, ForegroundLoad, HealBudget, HealBudgetCfg,

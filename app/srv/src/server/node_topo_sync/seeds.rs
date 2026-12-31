@@ -23,7 +23,7 @@ use dial::dial_seed_unary_client;
 pub(in crate::server) use dial::ensure_plain_peer_mtls_addrs;
 pub(super) use dial::{SeedRpcConn, SeedTargetDialer, dial_seed_target};
 use hio::{PlatDriver, current_net_core};
-use hio_ctrl::KeyedCooldown;
+use hio_ctrl::{ExpBackoff, KeyedCooldown};
 #[cfg(feature = "role-kv")]
 use hio_exec::try_spawn_local_in;
 use hio_exec::{Deadline, sleep, timeout, timeout_at, try_now_ns};
@@ -33,12 +33,12 @@ use hio_rpc::CallOpts;
 use hio_rpc::MultiPathRpcClient;
 use ihash::{HashMap, HashMapExt};
 pub(super) use pool::{
-  FAIL_COOLDOWN, PROBE_CONNECT_TIMEOUT, SeedTarget, SeedTargetKey, build_or_update_mp,
-  mp_has_live_control,
+  FAIL_COOLDOWN, PROBE_CONNECT_TIMEOUT, SeedTarget, SeedTargetKey, SeedUnaryReq,
+  build_or_update_mp, mp_has_live_control,
 };
 pub(super) use retry::SeedRetry;
 
-use super::{SeedRpcCallErr, TopoSeedPollSource, wire_to_sync_payload};
+use super::{SeedRpcCallErr, SeedTargetCall, TopoSeedPollSource, wire_to_sync_payload};
 #[cfg(feature = "role-kv")]
 use crate::server::node::resolve_net_class;
 #[cfg(feature = "role-kv")]
@@ -60,6 +60,9 @@ use crate::{
 };
 
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
+const MIN_SEED_BUDGET_SHARE: Duration = Duration::from_secs(6);
+const SNAPSHOT_FETCH_BUDGET: Duration = Duration::from_secs(15);
+const SNAPSHOT_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct SeedConnCache {
   pub(super) peer_mtls: Option<ResolvedPeerMtlsCfg>,
@@ -142,21 +145,35 @@ impl TopoSeedPollSource for SeedConnCache {
     self.target_in_cooldown(target, now_ns)
   }
 
+  fn poll_target_has_live(&self, target: &SeedTarget) -> bool {
+    self.has_live_target(target)
+  }
+
   fn observe_poll_snapshot(&mut self, snap: &TopoSnapshot) {
     self.observe_snapshot(snap);
   }
 
   async fn call_seed_target(
     &mut self,
-    core_idx: usize,
-    _endpoints: Option<&NodeEndpointSet>,
     target: &SeedTarget,
-    method_id: u32,
-    req: &WireSnapReq,
-    wait_dur: Duration,
+    call: SeedTargetCall<'_>,
   ) -> CoreResult<WireSyncResp, SeedRpcCallErr> {
+    let conn_timeout = if call.req.wait_ms == 0 && call.wait_dur <= Duration::from_millis(250) {
+      PROBE_CONNECT_TIMEOUT.min(call.wait_dur)
+    } else {
+      CONNECT_TIMEOUT
+    };
     self
-      .unary_target(core_idx, target, method_id, req, CONNECT_TIMEOUT, wait_dur)
+      .unary_target(
+        target,
+        SeedUnaryReq {
+          core_idx: call.core_idx,
+          method_id: call.method_id,
+          req: call.req,
+          conn_timeout,
+          rpc_timeout: call.wait_dur,
+        },
+      )
       .await
   }
 }
@@ -168,7 +185,7 @@ pub fn bind_client_ep_for(
   PlainEndpoint::bind(
     current_net_core(),
     ephemeral_bind_for(target),
-    plain_cfg(core_idx),
+    plain_cfg(core_idx).with_accept_enabled(false),
   )
   .map(Rc::new)
   .map_err(|err| Error::Server(format!("kv client bind failed: {err}")))
@@ -207,9 +224,9 @@ pub async fn fetch_snapshot_from_seeds_with_mtls(
   endpoints: Option<&NodeEndpointSet>,
 ) -> Result<(u32, TopoSnapshot)> {
   if seed_addr_li.is_empty() {
-    return Err(Error::Invalid(String::from(
-      "kv_peer_li discovery seeds cannot be empty",
-    )));
+    return Err(Error::Invalid(
+      "kv_peer_li discovery seeds cannot be empty".into(),
+    ));
   }
   ensure_plain_peer_mtls_addrs(seed_addr_li, 2, peer_mtls, endpoints)?;
   let mut cache = SeedConnCache::new().with_peer_mtls(peer_mtls.cloned(), endpoints.cloned());
@@ -219,29 +236,52 @@ pub async fn fetch_snapshot_from_seeds_with_mtls(
     min_ver: 0,
     wait_ms: 0,
   };
-  let dur = Duration::from_secs(3);
-  for target in &targets {
-    match cache
-      .unary_target::<WireSnapReq, WireSyncResp>(
+  let deadline = Instant::now() + SNAPSHOT_FETCH_BUDGET;
+  let mut backoff =
+    ExpBackoff::from_duration(Duration::from_millis(100), Duration::from_millis(300)).state();
+  loop {
+    cache.fail_until.clear();
+    for target in &targets {
+      let rem = deadline.saturating_duration_since(Instant::now());
+      if rem.is_zero() {
+        break;
+      }
+      let call = SeedUnaryReq {
         core_idx,
-        target,
-        M_TOPO_SNAPSHOT,
-        &req,
-        CONNECT_TIMEOUT,
-        dur,
+        method_id: M_TOPO_SNAPSHOT,
+        req: &req,
+        conn_timeout: CONNECT_TIMEOUT.min(rem),
+        rpc_timeout: SNAPSHOT_RPC_TIMEOUT.min(rem),
+      };
+      match timeout(
+        rem,
+        cache.unary_target::<WireSnapReq, WireSyncResp>(target, call),
       )
       .await
-    {
-      Ok(wire) => match wire_to_sync_payload(wire) {
-        Ok(TopoSyncPayload::Snapshot {
-          shard_count, snap, ..
-        }) if shard_count > 0 => return Ok((shard_count, snap)),
-        Ok(_) => last_err = String::from("peer has no authoritative shard topology yet"),
-        Err(err) => last_err = err,
-      },
-      Err(SeedRpcCallErr::Fatal(err)) => return Err(err),
-      Err(SeedRpcCallErr::Retry(err, _)) => last_err = err,
+      {
+        Ok(Ok(wire)) => match wire_to_sync_payload(wire) {
+          Ok(TopoSyncPayload::Snapshot {
+            shard_count, snap, ..
+          }) if shard_count > 0 => return Ok((shard_count, snap)),
+          Ok(_) => last_err = String::from("peer has no authoritative shard topology yet"),
+          Err(err) => last_err = err,
+        },
+        Ok(Err(SeedRpcCallErr::Fatal(err))) => return Err(err),
+        Ok(Err(SeedRpcCallErr::Retry(err, _))) => last_err = err,
+        Err(_) => {
+          cache.invalidate_target(target);
+          if last_err == "no kv peer seeds tried" {
+            last_err = String::from("kv topology discovery timed out");
+          }
+          break;
+        }
+      }
     }
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+      break;
+    }
+    sleep(backoff.next_equal_jitter().min(rem)).await;
   }
   Err(Error::Server(format!(
     "kv topology discovery failed across seeds: {last_err}"
@@ -329,29 +369,26 @@ where
     let (conn_timeout, rpc_timeout, target_budget) = match budget_end {
       Some(end) => {
         let rem = end.saturating_duration_since(Instant::now());
-        let share = rem / (len - off).max(1) as u32;
-        if share.is_zero() {
+        if rem.is_zero() {
           break;
         }
+        let share = (rem / (len - off).max(1) as u32)
+          .max(MIN_SEED_BUDGET_SHARE)
+          .min(rem);
         let rpc = rpc_timeout.min(share);
         (conn_timeout.min(rpc), rpc, Some(share))
       }
       None => (conn_timeout, rpc_timeout, None),
     };
+    let call = SeedUnaryReq {
+      core_idx,
+      method_id,
+      req,
+      conn_timeout,
+      rpc_timeout,
+    };
     let outcome = match target_budget {
-      Some(limit) => match timeout(
-        limit,
-        cache.unary_target::<Req, Resp>(
-          core_idx,
-          target,
-          method_id,
-          req,
-          conn_timeout,
-          rpc_timeout,
-        ),
-      )
-      .await
-      {
+      Some(limit) => match timeout(limit, cache.unary_target::<Req, Resp>(target, call)).await {
         Ok(res) => res,
         Err(_) => {
           cache.invalidate_target(target);
@@ -361,11 +398,7 @@ where
           ))
         }
       },
-      None => {
-        cache
-          .unary_target::<Req, Resp>(core_idx, target, method_id, req, conn_timeout, rpc_timeout)
-          .await
-      }
+      None => cache.unary_target::<Req, Resp>(target, call).await,
     };
     let outcome = match outcome {
       Ok(resp) => map(resp),
@@ -407,9 +440,9 @@ pub async fn allocate_incarnation_from_seeds_with_mtls(
   endpoints: Option<&NodeEndpointSet>,
 ) -> Result<(u64, u32, TopoSnapshot)> {
   if seed_addr_li.is_empty() {
-    return Err(Error::Invalid(String::from(
-      "seed_addr_li cannot be empty for incarnation allocation",
-    )));
+    return Err(Error::Invalid(
+      "seed_addr_li cannot be empty for incarnation allocation".into(),
+    ));
   }
   ensure_plain_peer_mtls_addrs(seed_addr_li, 2, peer_mtls, endpoints)?;
   let req = WireAllocIncReq {
@@ -423,7 +456,7 @@ pub async fn allocate_incarnation_from_seeds_with_mtls(
   };
   let (mut cache, mut retry) = (
     SeedConnCache::new().with_peer_mtls(peer_mtls.cloned(), endpoints.cloned()),
-    SeedRetry::new(Duration::from_secs(30)),
+    SeedRetry::new(Duration::from_secs(60)),
   );
   cache.set_self_node(update.id);
   loop {
@@ -582,9 +615,9 @@ pub(in crate::server) async fn announce_drain_to_seeds(
   req: &TopoAnnounceReq,
 ) -> Result<(u32, TopoSnapshot)> {
   if seed_addr_li.is_empty() {
-    return Err(Error::Invalid(String::from(
-      "seed_addr_li cannot be empty for drain_announce",
-    )));
+    return Err(Error::Invalid(
+      "seed_addr_li cannot be empty for drain_announce".into(),
+    ));
   }
   ensure_plain_peer_mtls_addrs(
     seed_addr_li,
@@ -597,11 +630,7 @@ pub(in crate::server) async fn announce_drain_to_seeds(
   const DRAIN_RETRY_BACKOFF: Duration = Duration::from_millis(120);
   cache.set_self_node(NodeId(req.node_id));
   let target_addrs = cache.all_control_addrs(seed_addr_li);
-  let total_budget = if target_addrs.len() > 1 {
-    Duration::from_millis(2_400)
-  } else {
-    Duration::from_millis(900)
-  };
+  let total_budget = Duration::from_millis(if target_addrs.len() > 1 { 2_400 } else { 900 });
   let deadline = Deadline::Instant(Instant::now() + total_budget);
   let wire_req = encode_announce_wire(req);
   let mut last_err = String::from("no kv peer seeds reached");
@@ -714,17 +743,13 @@ pub(in super::super) async fn sync_shard_redirect_to_seeds_cached(
     epoch: grant.2,
     target_owner,
   };
-  let (ct, rt) = if seed_addr_li.len() > 1 {
-    (CONNECT_TIMEOUT, Duration::from_secs(3))
-  } else {
-    (CONNECT_TIMEOUT, Duration::from_secs(5))
-  };
+  let rt = Duration::from_secs(if seed_addr_li.len() > 1 { 3 } else { 5 });
   send_topo_mutation_to_seeds(
     cache,
     seed_addr_li,
     core_idx,
     &req,
-    (M_TOPO_REDIRECT_GRANT, "shard redirect", ct, rt),
+    (M_TOPO_REDIRECT_GRANT, "shard redirect", CONNECT_TIMEOUT, rt),
   )
   .await
 }
@@ -744,26 +769,18 @@ pub(in super::super) async fn sync_shard_grant_to_seeds_cached(
     epoch: grant.2,
     remove,
   };
-  let (ct, rt) = if seed_addr_li.len() > 1 {
-    (CONNECT_TIMEOUT, Duration::from_secs(3))
+  let rt = Duration::from_secs(if seed_addr_li.len() > 1 { 3 } else { 5 });
+  let method = if remove {
+    M_TOPO_REMOVE_GRANT_AT_EPOCH
   } else {
-    (CONNECT_TIMEOUT, Duration::from_secs(5))
+    M_TOPO_SHARD_OP
   };
   send_topo_mutation_to_seeds(
     cache,
     seed_addr_li,
     core_idx,
     &req,
-    (
-      if remove {
-        M_TOPO_REMOVE_GRANT_AT_EPOCH
-      } else {
-        M_TOPO_SHARD_OP
-      },
-      "shard op",
-      ct,
-      rt,
-    ),
+    (method, "shard op", CONNECT_TIMEOUT, rt),
   )
   .await
 }

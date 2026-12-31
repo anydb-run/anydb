@@ -9,7 +9,7 @@
 use anydb_base::{LockStrength, LockWait};
 use anydb_spi_kv::{KvErr, KvStore, KvTxn, LockWaitPolicy};
 use anydb_tuple::KeyBuf;
-use ihash::{HashMap, HashMapExt, HashSet};
+use ihash::{HashMap, HashMapExt};
 
 use super::{
   SqlTxn,
@@ -64,47 +64,59 @@ impl<B: KvStore> SqlTxn<B> {
     strength: LockStrength,
     policy: LockWait,
   ) -> Result<Vec<Option<Vec<u8>>>> {
+    let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+    self
+      .batch_get_for_update_slices(&ref_li, strength, policy)
+      .await
+  }
+
+  /// Locks several key slices and returns their latest committed values.
+  pub async fn batch_get_for_update_slices(
+    &mut self,
+    key_li: &[&[u8]],
+    strength: LockStrength,
+    policy: LockWait,
+  ) -> Result<Vec<Option<Vec<u8>>>> {
     self.guard()?;
     if key_li.is_empty() {
       return Ok(Vec::new());
     }
     let shared = is_shared(strength);
     let mode = lock_mode(strength);
-    let (unique_key_li, input_slot_li) = dedup_key_li(key_li);
+    let (unique_key_li, input_slot_li) = dedup_key_slices(key_li);
     let mut unique_out: Vec<Option<Vec<u8>>> = vec![None; unique_key_li.len()];
     let mut overlay_value_li: Vec<OverlayHit> = Vec::new();
-    let mut overlay_lock_li: Vec<Vec<u8>> = Vec::new();
+    let mut overlay_lock_li: Vec<&[u8]> = Vec::new();
     let mut fetch_idx_li: Vec<usize> = Vec::new();
-    for (slot, key) in unique_key_li.iter().enumerate() {
-      match self
-        .write_ref()
-        .and_then(|state| state.overlay.get(key.as_slice()))
-      {
+    for (slot, &key) in unique_key_li.iter().enumerate() {
+      match self.write_ref().and_then(|state| state.overlay.get(key)) {
         Some(stack) => {
           let value = stack.last().and_then(|entry| entry.value.clone());
           overlay_value_li.push((slot, value));
-          overlay_lock_li.push(key.clone());
+          overlay_lock_li.push(key);
         }
         None => fetch_idx_li.push(slot),
       }
     }
     if !overlay_lock_li.is_empty() {
-      let acquired = self.lock_key_li(&overlay_lock_li, strength, policy).await?;
-      if acquired.len() == overlay_lock_li.len() {
-        for ((slot, value), _) in overlay_value_li.iter().zip(&overlay_lock_li) {
-          if let Some(out) = unique_out.get_mut(*slot) {
-            *out = value.clone();
+      match self
+        .lock_key_slices(&overlay_lock_li, strength, policy)
+        .await?
+      {
+        None => {
+          for (slot, value) in overlay_value_li {
+            if let Some(out) = unique_out.get_mut(slot) {
+              *out = value;
+            }
           }
         }
-      } else {
-        // `SKIP LOCKED` may skip part of the overlay list; only the keys it
-        // acquired carry a value.
-        let keep: HashSet<&[u8]> = acquired.iter().map(Vec::as_slice).collect();
-        for ((slot, value), key) in overlay_value_li.iter().zip(&overlay_lock_li) {
-          if keep.contains(key.as_slice())
-            && let Some(out) = unique_out.get_mut(*slot)
-          {
-            *out = value.clone();
+        Some(keep_li) => {
+          // `SKIP LOCKED` may skip part of the overlay list; only the keys it
+          // acquired carry a value.
+          for ((slot, value), keep) in overlay_value_li.into_iter().zip(keep_li) {
+            if keep && let Some(out) = unique_out.get_mut(slot) {
+              *out = value;
+            }
           }
         }
       }
@@ -112,9 +124,9 @@ impl<B: KvStore> SqlTxn<B> {
     if fetch_idx_li.is_empty() {
       return Ok(expand_out(&unique_out, &input_slot_li));
     }
-    let fetch_key_li: Vec<Vec<u8>> = fetch_idx_li
+    let fetch_key_li: Vec<&[u8]> = fetch_idx_li
       .iter()
-      .filter_map(|&slot| unique_key_li.get(slot).cloned())
+      .filter_map(|&slot| unique_key_li.get(slot).copied())
       .collect();
     if fetch_key_li.is_empty() {
       return Ok(expand_out(&unique_out, &input_slot_li));
@@ -122,10 +134,9 @@ impl<B: KvStore> SqlTxn<B> {
     match policy {
       LockWait::Block => {
         let deadline = lock_deadline(self.budget, self.lock_wait_ms)?;
-        let ref_li: Vec<&[u8]> = fetch_key_li.iter().map(Vec::as_slice).collect();
         let result = self
           .active_txn_mut()?
-          .lock_keys(&ref_li, mode, LockWaitPolicy::Block, deadline)
+          .lock_keys(&fetch_key_li, mode, LockWaitPolicy::Block, deadline)
           .await
           .map_err(lock_error);
         if let Err(err) = result {
@@ -145,10 +156,9 @@ impl<B: KvStore> SqlTxn<B> {
       }
       LockWait::NoWait => {
         let deadline = lock_deadline(self.budget, 0)?;
-        let ref_li: Vec<&[u8]> = fetch_key_li.iter().map(Vec::as_slice).collect();
         let result = self
           .active_txn_mut()?
-          .lock_keys(&ref_li, mode, LockWaitPolicy::NoWait, deadline)
+          .lock_keys(&fetch_key_li, mode, LockWaitPolicy::NoWait, deadline)
           .await
           .map_err(lock_error);
         if let Err(err) = result {
@@ -177,10 +187,9 @@ impl<B: KvStore> SqlTxn<B> {
           if slice.is_empty() {
             continue;
           }
-          let ref_li: Vec<&[u8]> = slice.iter().map(Vec::as_slice).collect();
           let result = self
             .active_txn_mut()?
-            .lock_keys(&ref_li, mode, LockWaitPolicy::NoWait, deadline)
+            .lock_keys(slice, mode, LockWaitPolicy::NoWait, deadline)
             .await;
           match result {
             Ok(()) => {
@@ -204,11 +213,11 @@ impl<B: KvStore> SqlTxn<B> {
             }
           }
         }
-        let acquired_li: Vec<Vec<u8>> = fetch_key_li
+        let acquired_li: Vec<&[u8]> = fetch_key_li
           .iter()
           .zip(&keep_li)
           .filter(|(_, keep)| **keep)
-          .map(|(key, _)| key.clone())
+          .map(|(&key, _)| key)
           .collect();
         let acquired_vals = self.fetch_for_lock_li(&acquired_li, deadline).await?;
         let mut value_li: Vec<Option<Vec<u8>>> = vec![None; fetch_key_li.len()];
@@ -237,13 +246,13 @@ impl<B: KvStore> SqlTxn<B> {
   fn record_fetch(
     &mut self,
     fetch_idx_li: &[usize],
-    fetch_key_li: &[Vec<u8>],
+    fetch_key_li: &[&[u8]],
     value_li: Vec<Option<Vec<u8>>>,
     keep_li: Option<&[bool]>,
     unique_out: &mut [Option<Vec<u8>>],
   ) {
     let serializable = self.isolation.is_serializable();
-    for (index, ((&slot, value), key)) in fetch_idx_li
+    for (index, ((&slot, value), &key)) in fetch_idx_li
       .iter()
       .zip(value_li)
       .zip(fetch_key_li)
@@ -260,18 +269,18 @@ impl<B: KvStore> SqlTxn<B> {
   }
 }
 
-/// Deduplicates `key_li`, returning each unique key and the slot of every input.
-fn dedup_key_li(key_li: &[Vec<u8>]) -> (Vec<Vec<u8>>, Vec<usize>) {
-  let mut slot_of: HashMap<&[u8], usize> = HashMap::with_capacity(key_li.len());
-  let mut unique_li: Vec<Vec<u8>> = Vec::with_capacity(key_li.len());
+/// Deduplicates `key_li`, returning each unique slice and the slot of every input.
+fn dedup_key_slices<'a>(key_li: &[&'a [u8]]) -> (Vec<&'a [u8]>, Vec<usize>) {
+  let mut slot_of: HashMap<&'a [u8], usize> = HashMap::with_capacity(key_li.len());
+  let mut unique_li: Vec<&'a [u8]> = Vec::with_capacity(key_li.len());
   let mut input_slot_li: Vec<usize> = Vec::with_capacity(key_li.len());
-  for key in key_li {
-    let slot = match slot_of.get(key.as_slice()) {
+  for &key in key_li {
+    let slot = match slot_of.get(key) {
       Some(&slot) => slot,
       None => {
         let slot = unique_li.len();
-        slot_of.insert(key.as_slice(), slot);
-        unique_li.push(key.clone());
+        slot_of.insert(key, slot);
+        unique_li.push(key);
         slot
       }
     };

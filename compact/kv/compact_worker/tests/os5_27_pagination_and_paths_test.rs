@@ -107,8 +107,7 @@ fn os5_27_discover_and_gc_stop_on_single_page_when_not_truncated() -> TestResult
       sst_li: vec![SstMeta::new(
         1,
         0,
-        b"a".to_vec(),
-        b"z".to_vec(),
+        (b"a".to_vec(), b"z".to_vec()),
         64,
         1,
         FilterKeyDomain::FullKey,
@@ -136,8 +135,7 @@ fn os5_27_discover_and_gc_stop_on_single_page_when_not_truncated() -> TestResult
       add_sst_li: vec![SstMeta::new(
         2,
         0,
-        b"b".to_vec(),
-        b"y".to_vec(),
+        (b"b".to_vec(), b"y".to_vec()),
         64,
         1,
         FilterKeyDomain::FullKey,

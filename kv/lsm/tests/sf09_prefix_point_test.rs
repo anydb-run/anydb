@@ -569,8 +569,7 @@ async fn sf12_same_sst_flush_and_reopen_isolates_prefix_keys_a_and_ab() -> Resul
   let cold = SstMeta::new(
     hot.sst_id + 1,
     2,
-    built.min_key,
-    built.max_key,
+    (built.min_key, built.max_key),
     built.bytes.len() as u64,
     built.entry_cnt,
     engine2.key_domain(),

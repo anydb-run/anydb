@@ -207,23 +207,14 @@ fn net_err_maps_to_io_err() {
 #[test]
 fn local_alloc_rejects_out_of_range_size() {
   let pool = NetBufPool::<TestDriver>::new();
-  assert!(pool.local_pool().alloc_for(0).is_none());
-  assert!(pool.local_pool().alloc_for(usize::MAX).is_none());
-  assert!(
-    pool
-      .local_pool()
-      .alloc_for(SizeClass::K64.block_size() + 1)
-      .is_none()
-  );
+  let lp = pool.local_pool();
+  assert!(lp.alloc_for(0).is_none());
+  assert!(lp.alloc_for(usize::MAX).is_none());
+  assert!(lp.alloc_for(SizeClass::K64.block_size() + 1).is_none());
 
   // The rejected calls still leave a usable, initialised local pool.
   assert!(pool.is_local_init());
-  assert!(
-    pool
-      .local_pool()
-      .alloc_for(SizeClass::K64.block_size())
-      .is_some()
-  );
+  assert!(lp.alloc_for(SizeClass::K64.block_size()).is_some());
 }
 
 #[test]
@@ -358,12 +349,9 @@ fn unbound_sock_moves_between_thread() {
   assert_send_static::<Unbound<MockDriver>>();
 
   let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver starts");
+  let cfg = SockCfg::new().with_reuse_addr(true);
   let raw = driver
-    .sock_open(
-      Domain::V4,
-      SockType::Stream,
-      &SockCfg::new().with_reuse_addr(true),
-    )
+    .sock_open(Domain::V4, SockType::Stream, &cfg)
     .expect("mock opens a handle");
 
   // The handle crosses to a thread that owns no part of the originating driver.
@@ -533,10 +521,8 @@ fn split_guard_forwards_driver_bridge() {
 #[test]
 fn split_guard_forwards_ktls_view() {
   let driver = Rc::new(TestDriver::new());
-  let guard = Rc::new(SockDropGuard::new(
-    NetCore::new(Rc::clone(&driver)),
-    TestSock::new(21),
-  ));
+  let core = NetCore::new(Rc::clone(&driver));
+  let guard = Rc::new(SockDropGuard::new(core, TestSock::new(21)));
 
   assert_eq!(guard.ktls_raw_fd(), Some(21));
 
@@ -629,24 +615,22 @@ fn accept_loop_retries_a_connection_lost_during_accept() {
   // The aborted accept is retried, the next connection reaches the handler and
   // only the invalid-input failure ends the listener.
   assert_eq!(*handled.borrow(), [7]);
-  assert_eq!(
-    out.expect_err("an invalid accept ends the loop").kind(),
-    ErrorKind::InvalidInput
-  );
+  let err = out.expect_err("an invalid accept ends the loop");
+  assert_eq!(err.kind(), ErrorKind::InvalidInput);
 }
 
 #[test]
 fn local_wake_set_only_polls_woken_slots_and_guards_dropped_slots() {
   let wake_set = LocalWakeSet::new();
-  let mut slots = Vec::with_capacity(1000);
-  let mut poll_cnt = Vec::with_capacity(1000);
-  let mut stored_wakers = Vec::with_capacity(1000);
-
+  let (mut slots, mut poll_cnt, mut stored_wakers) = (
+    Vec::with_capacity(1000),
+    vec![0usize; 1000],
+    Vec::with_capacity(1000),
+  );
   for idx in 0..1000 {
     let slot = wake_set.alloc_slot(idx);
     stored_wakers.push(slot.waker().clone());
     slots.push(Some(slot));
-    poll_cnt.push(0usize);
   }
 
   let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
@@ -689,7 +673,7 @@ fn local_wake_set_only_polls_woken_slots_and_guards_dropped_slots() {
   assert_eq!(poll_cnt[500], 1, "woken slot 500 must be polled once");
   assert_eq!(
     poll_cnt[999], 1,
-    "duplicate wakes before poll must coalesce into one poll"
+    "duplicate wakes must coalesce into one poll"
   );
   let total_idle: usize =
     poll_cnt[1..500].iter().sum::<usize>() + poll_cnt[501..999].iter().sum::<usize>();

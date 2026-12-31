@@ -84,6 +84,16 @@ pub const ALPN_PROTOCOL_HTTP11: &[u8] = b"http/1.1";
   feature = "compress-gzip"
 ))]
 pub use self::compress::CompressCfg;
+#[cfg(all(
+  feature = "test-support",
+  any(
+    feature = "compress-zstd",
+    feature = "compress-br",
+    feature = "compress-gzip"
+  )
+))]
+#[doc(hidden)]
+pub use self::compress::test_support as compress_test_support;
 #[cfg(any(
   feature = "compress-zstd",
   feature = "compress-br",

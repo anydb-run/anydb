@@ -46,6 +46,34 @@ fn unsupported_err<T>(op: &str, shard: ShardId) -> Result<T, KvRpcErr> {
   ))
 }
 
+macro_rules! local_store_unsupported_methods {
+  ($($name:ident($req:ty) -> $resp:ty, $label:literal);+ $(;)?) => { $(
+    /// Default unsupported shard-local RPC stub returning [`KvRpcErr::Internal`].
+    fn $name(
+      &self,
+      shard: ShardId,
+      _epoch: Option<Epoch>,
+      _req: $req,
+    ) -> impl Future<Output = Result<$resp, KvRpcErr>> {
+      async move { unsupported_err($label, shard) }
+    }
+  )+ };
+}
+
+macro_rules! local_store_ref_methods {
+  ($($name:ident -> $owned:ident($req:ty, $resp:ty)),+ $(,)?) => { $(
+    /// Borrowed local-dispatch variant avoiding request cloning on local hits.
+    fn $name(
+      &self,
+      shard: ShardId,
+      epoch: Option<Epoch>,
+      req: &$req,
+    ) -> impl Future<Output = Result<$resp, KvRpcErr>> {
+      self.$owned(shard, epoch, req.clone())
+    }
+  )+ };
+}
+
 /// Single-threaded local KV store backend served by [`KvRpcHandler`] and short-circuited by [`crate::KvRpcClient`].
 pub trait KvLocalStore {
   /// Local-only lower bound for a single-participant commit. Consult it before
@@ -195,75 +223,15 @@ pub trait KvLocalStore {
     req: KvPollCdcReq,
   ) -> impl Future<Output = Result<KvPollCdcResp, KvRpcErr>>;
 
-  /// Registers a cross-request historical reader lease on `shard`.
-  fn reader_register(
-    &self,
-    shard: ShardId,
-    _epoch: Option<Epoch>,
-    _req: KvReaderRegReq,
-  ) -> impl Future<Output = Result<KvReaderLease, KvRpcErr>> {
-    async move { unsupported_err("reader lease", shard) }
-  }
-
-  /// Renews an active cross-request historical reader lease on `shard`.
-  fn reader_renew(
-    &self,
-    shard: ShardId,
-    _epoch: Option<Epoch>,
-    _req: KvReaderRenewReq,
-  ) -> impl Future<Output = Result<KvReaderLease, KvRpcErr>> {
-    async move { unsupported_err("reader lease", shard) }
-  }
-
-  /// Explicitly releases an active cross-request historical reader lease on `shard`.
-  fn reader_release(
-    &self,
-    shard: ShardId,
-    _epoch: Option<Epoch>,
-    _req: KvReaderReleaseReq,
-  ) -> impl Future<Output = Result<(), KvRpcErr>> {
-    async move { unsupported_err("reader lease", shard) }
-  }
-
-  /// Records one member's current safe-point observation on `shard`.
-  fn reader_report_safe(
-    &self,
-    shard: ShardId,
-    _epoch: Option<Epoch>,
-    _req: KvMemberSafeReportReq,
-  ) -> impl Future<Output = Result<KvMemberSafeReportResp, KvRpcErr>> {
-    async move { unsupported_err("member safe-point report", shard) }
-  }
-
-  /// Snapshot MVCC point read admitted under a registered cross-request reader lease.
-  fn txn_get_leased(
-    &self,
-    shard: ShardId,
-    _epoch: Option<Epoch>,
-    _req: KvTxnGetLeasedReq,
-  ) -> impl Future<Output = Result<KvTxnGetResp, KvRpcErr>> {
-    async move { unsupported_err("leased txn_get", shard) }
-  }
-
-  /// Snapshot MVCC logical range scan admitted under a registered cross-request reader lease.
-  fn txn_scan_leased(
-    &self,
-    shard: ShardId,
-    _epoch: Option<Epoch>,
-    _req: KvTxnScanLeasedReq,
-  ) -> impl Future<Output = Result<KvTxnScanResp, KvRpcErr>> {
-    async move { unsupported_err("leased txn_scan", shard) }
-  }
-
-  /// Snapshot MVCC batch point read admitted under a registered cross-request reader lease.
-  fn txn_batch_get_leased(
-    &self,
-    shard: ShardId,
-    _epoch: Option<Epoch>,
-    _req: KvTxnBatchGetLeasedReq,
-  ) -> impl Future<Output = Result<KvTxnBatchGetLeasedResp, KvRpcErr>> {
-    async move { unsupported_err("leased txn_batch_get", shard) }
-  }
+  local_store_unsupported_methods!(
+    reader_register(KvReaderRegReq) -> KvReaderLease, "reader lease";
+    reader_renew(KvReaderRenewReq) -> KvReaderLease, "reader lease";
+    reader_release(KvReaderReleaseReq) -> (), "reader lease";
+    reader_report_safe(KvMemberSafeReportReq) -> KvMemberSafeReportResp, "member safe-point report";
+    txn_get_leased(KvTxnGetLeasedReq) -> KvTxnGetResp, "leased txn_get";
+    txn_scan_leased(KvTxnScanLeasedReq) -> KvTxnScanResp, "leased txn_scan";
+    txn_batch_get_leased(KvTxnBatchGetLeasedReq) -> KvTxnBatchGetLeasedResp, "leased txn_batch_get";
+  );
 
   /// Registers participant shards on the primary shard.
   fn txn_register_shards(
@@ -289,6 +257,18 @@ pub trait KvLocalStore {
       })
     }
   }
+
+  local_store_ref_methods!(
+    txn_get_ref -> txn_get(KvTxnGetReq, KvTxnGetResp),
+    txn_batch_get_ref -> txn_batch_get(KvTxnBatchGetReq, KvTxnBatchGetResp),
+    txn_scan_ref -> txn_scan(KvTxnScanReq, KvTxnScanResp),
+    txn_get_leased_ref -> txn_get_leased(KvTxnGetLeasedReq, KvTxnGetResp),
+    txn_batch_get_leased_ref -> txn_batch_get_leased(
+      KvTxnBatchGetLeasedReq,
+      KvTxnBatchGetLeasedResp
+    ),
+    txn_scan_leased_ref -> txn_scan_leased(KvTxnScanLeasedReq, KvTxnScanResp),
+  );
 
   /// Cleans up terminal 2PC records covered by the absorbed safe point on `shard`.
   fn txn_cleanup_txns(
@@ -359,18 +339,12 @@ impl<S: KvLocalStore + Clone + 'static> KvRpcHandler<S> {
       .await;
     }
     if let Err(err) = ctx.check() {
-      let (code, msg) = match err {
-        RpcErr::Timeout => (ERR_DEADLINE_EXCEEDED, "deadline exceeded"),
-        _ => (ERR_CANCELED, "request canceled"),
-      };
-      return send_rpc_err(&mut stream, SVC_KV, first.method_id, code, msg).await;
+      return send_ctx_err(&mut stream, first.method_id, matches!(err, RpcErr::Timeout)).await;
     }
     if first.method_id == M_QUERY_IDEM {
       let req: KvIdemQueryReq = match decode_msg(&first.payload) {
         Ok(r) => r,
-        Err(err) => {
-          return send_rpc_err(&mut stream, SVC_KV, M_QUERY_IDEM, 400, &err.to_string()).await;
-        }
+        Err(err) => return send_kv_err(&mut stream, M_QUERY_IDEM, 400, &err.to_string()).await,
       };
       let status = self.idem.query_status(req.idem_key);
       let resp = KvIdemQueryResp {
@@ -401,23 +375,16 @@ impl<S: KvLocalStore + Clone + 'static> KvRpcHandler<S> {
     );
     let idem_guard = if is_mutation && let Some(idem_key) = ctx.idem_key() {
       match self.idem.begin(idem_key) {
-        IdemBegin::Cached(IdemOutcome::Ok(payload)) => {
-          return send_ok(&mut stream, first.method_id, payload).await;
-        }
-        IdemBegin::Cached(IdemOutcome::Err { code, msg }) => {
-          return send_rpc_err(&mut stream, SVC_KV, first.method_id, code, &msg).await;
+        IdemBegin::Cached(outcome) => {
+          return send_idem_outcome(&mut stream, first.method_id, outcome).await;
         }
         IdemBegin::InFlight(waiter) => match waiter.wait_cancellable(&ctx).await {
-          Ok(Some(IdemOutcome::Ok(payload))) => {
-            return send_ok(&mut stream, first.method_id, payload).await;
-          }
-          Ok(Some(IdemOutcome::Err { code, msg })) => {
-            return send_rpc_err(&mut stream, SVC_KV, first.method_id, code, &msg).await;
+          Ok(Some(outcome)) => {
+            return send_idem_outcome(&mut stream, first.method_id, outcome).await;
           }
           Ok(None) => {
-            return send_rpc_err(
+            return send_kv_err(
               &mut stream,
-              SVC_KV,
               first.method_id,
               ERR_UNAVAILABLE,
               "in-flight aborted",
@@ -426,23 +393,19 @@ impl<S: KvLocalStore + Clone + 'static> KvRpcHandler<S> {
           }
           Err(err) => {
             let (code, msg) = idem_wait_error(err);
-            return send_rpc_err(&mut stream, SVC_KV, first.method_id, code, msg).await;
+            return send_kv_err(&mut stream, first.method_id, code, msg).await;
           }
         },
         IdemBegin::Execute(guard) => {
           if let Err(err) = ctx.check() {
-            let (code, msg) = match err {
-              RpcErr::Timeout => (ERR_DEADLINE_EXCEEDED, "deadline exceeded"),
-              _ => (ERR_CANCELED, "request canceled"),
-            };
-            return send_rpc_err(&mut stream, SVC_KV, first.method_id, code, msg).await;
+            return send_ctx_err(&mut stream, first.method_id, matches!(err, RpcErr::Timeout))
+              .await;
           }
           Some(guard)
         }
         IdemBegin::Full => {
-          return send_rpc_err(
+          return send_kv_err(
             &mut stream,
-            SVC_KV,
             first.method_id,
             ERR_OVERLOADED,
             "idempotency table full",
@@ -469,12 +432,7 @@ impl<S: KvLocalStore + Clone + 'static> KvRpcHandler<S> {
       },
     };
     let Some(res) = res else {
-      let (code, msg) = if ctx.is_expired() {
-        (ERR_DEADLINE_EXCEEDED, "deadline exceeded")
-      } else {
-        (ERR_CANCELED, "request canceled")
-      };
-      return send_rpc_err(&mut stream, SVC_KV, first.method_id, code, msg).await;
+      return send_ctx_err(&mut stream, first.method_id, ctx.is_expired()).await;
     };
 
     match res {
@@ -485,6 +443,39 @@ impl<S: KvLocalStore + Clone + 'static> KvRpcHandler<S> {
       }
     }
   }
+}
+
+async fn send_kv_err<St: RpcStream>(
+  stream: &mut St,
+  method_id: u32,
+  code: u16,
+  msg: &str,
+) -> RpcResult<()> {
+  send_rpc_err(stream, SVC_KV, method_id, code, msg).await
+}
+
+async fn send_idem_outcome<St: RpcStream>(
+  stream: &mut St,
+  method_id: u32,
+  outcome: IdemOutcome,
+) -> RpcResult<()> {
+  match outcome {
+    IdemOutcome::Ok(payload) => send_ok(stream, method_id, payload).await,
+    IdemOutcome::Err { code, msg } => send_kv_err(stream, method_id, code, &msg).await,
+  }
+}
+
+async fn send_ctx_err<St: RpcStream>(
+  stream: &mut St,
+  method_id: u32,
+  expired: bool,
+) -> RpcResult<()> {
+  let (code, msg) = if expired {
+    (ERR_DEADLINE_EXCEEDED, "deadline exceeded")
+  } else {
+    (ERR_CANCELED, "request canceled")
+  };
+  send_kv_err(stream, method_id, code, msg).await
 }
 
 async fn send_ok<St: RpcStream>(
@@ -570,6 +561,13 @@ pub(super) async fn dispatch<S: KvLocalStore>(
       let (s, e) = (ShardId(r.lease.shard_id), Some(Epoch(r.lease.epoch)));
       enc(&store.$method(s, e, r).await?)
     }};
+    (leased_ack $req:ty, $method:ident) => {{
+      let r: $req = dec(payload)?;
+      check_wire_ver(r.wire_ver)?;
+      let (s, e) = (ShardId(r.lease.shard_id), Some(Epoch(r.lease.epoch)));
+      store.$method(s, e, r).await?;
+      ack_ok()
+    }};
   }
 
   match method_id {
@@ -578,17 +576,10 @@ pub(super) async fn dispatch<S: KvLocalStore>(
       let val = store
         .get(ShardId(r.shard_id), r.epoch.map(Epoch), &r.key)
         .await?;
-      let resp = match val {
-        Some(v) => KvGetResp {
-          found: true,
-          val: v,
-        },
-        None => KvGetResp {
-          found: false,
-          val: Vec::new(),
-        },
-      };
-      enc(&resp)
+      enc(&KvGetResp {
+        found: val.is_some(),
+        val: val.unwrap_or_default(),
+      })
     }
     M_PUT => {
       let r: KvPutReq = dec(payload)?;
@@ -640,18 +631,9 @@ pub(super) async fn dispatch<S: KvLocalStore>(
     M_POLL_CDC => rpc_resp!(ver KvPollCdcReq, poll_cdc),
     M_READER_REGISTER => rpc_resp!(ver KvReaderRegReq, reader_register),
     M_READER_RENEW => rpc_resp!(leased KvReaderRenewReq, reader_renew),
-    M_READER_RELEASE => {
-      let r: KvReaderReleaseReq = dec(payload)?;
-      check_wire_ver(r.wire_ver)?;
-      store
-        .reader_release(ShardId(r.lease.shard_id), Some(Epoch(r.lease.epoch)), r)
-        .await?;
-      ack_ok()
-    }
+    M_READER_RELEASE => rpc_resp!(leased_ack KvReaderReleaseReq, reader_release),
     M_TXN_GET_LEASED => rpc_resp!(leased KvTxnGetLeasedReq, txn_get_leased),
-    M_TXN_BATCH_GET_LEASED => {
-      rpc_resp!(leased KvTxnBatchGetLeasedReq, txn_batch_get_leased)
-    }
+    M_TXN_BATCH_GET_LEASED => rpc_resp!(leased KvTxnBatchGetLeasedReq, txn_batch_get_leased),
     M_TXN_SCAN_LEASED => rpc_resp!(leased KvTxnScanLeasedReq, txn_scan_leased),
     M_READER_REPORT_SAFE => rpc_resp!(ver KvMemberSafeReportReq, reader_report_safe),
     _ => Err(KvRpcErr::Internal(

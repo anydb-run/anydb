@@ -183,8 +183,7 @@ async fn rl7_01_truncate_wal_before_never_deletes_unflushed_overwritten_wal() {
     sst_li: vec![SstMeta::new(
       1,
       0,
-      built.min_key,
-      built.max_key,
+      (built.min_key, built.max_key),
       built.bytes.len() as u64,
       built.entry_cnt,
       FilterKeyDomain::FullKey,
@@ -307,8 +306,7 @@ async fn rl7_06_commit_version_edit_rejects_limit_overflow_before_remote_put() {
   let l1_meta = SstMeta::new(
     l1_id,
     1,
-    built.min_key,
-    built.max_key,
+    (built.min_key, built.max_key),
     built.bytes.len() as u64,
     built.entry_cnt,
     FilterKeyDomain::FullKey,

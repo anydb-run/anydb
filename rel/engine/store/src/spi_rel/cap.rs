@@ -3,8 +3,8 @@
 use anydb_catalog::{AUTOID_KIND_COLUMN, autoid_key as catalog_autoid_key, is_cas_conflict};
 use anydb_spi_kv::{KeyRange, KvPair, KvStore, KvTxn, WriteCond};
 use anydb_spi_rel::{
-  CdcMode, Handle, HandleLayout, IdRange, IndexRange, RelAutoId, RelErr, RelIndex, RelResult,
-  ShardKey, try_encode_spi_key_col,
+  Handle, HandleLayout, IdRange, IndexRange, RelAutoId, RelErr, RelIndex, RelResult, ShardKey,
+  try_encode_spi_key_col,
 };
 use anydb_spi_type::{ColId, Datum, IndexId, TableId};
 use ordkey::next_key;
@@ -46,7 +46,7 @@ impl<S: KvStore> KvRelTxn<S> {
       reverse,
       limit,
     };
-    Ok(self.kv_txn.scan(&range, None).await?)
+    Ok(self.kv_txn.scan(&range, self.deadline).await?)
   }
 
   async fn scan_index_band(
@@ -210,18 +210,6 @@ impl<S: KvStore> KvRelTxn<S> {
       cursor = next;
     }
     Ok((out, has_more))
-  }
-}
-
-impl<S: KvStore + Clone> KvRelEngine<S> {
-  pub(super) fn cdc_mode_of(&self, table: TableId) -> CdcMode {
-    self
-      .state
-      .borrow()
-      .meta
-      .static_map
-      .get(&table)
-      .map_or(CdcMode::Row, |schema| schema.cdc_mode)
   }
 }
 

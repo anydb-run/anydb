@@ -30,8 +30,7 @@ use anydb_spi_kv::{
 use anydb_spi_rel::{RelRow, RowKeyAad, SpiRowCodec};
 use anydb_spi_tenant::{AuthSession, CapMask, TriggerCtx};
 use anydb_spi_type::{
-  DeadlineMs, EngineId, EngineMask, Epoch, HlcTs, KeyspaceId, PrincipalId, RowScratch,
-  TenantId,
+  DeadlineMs, EngineId, EngineMask, Epoch, HlcTs, KeyspaceId, PrincipalId, RowScratch, TenantId,
 };
 use anydb_srv::server::s3_usage;
 use anydb_tenant::TenantPlane;

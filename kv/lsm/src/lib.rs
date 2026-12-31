@@ -32,7 +32,7 @@ pub use group::ReadSpan;
 pub use group_commit::CommitTsGuard;
 pub use keys::{WAL_LIST_PAGE_SIZE, wal_key_str};
 pub use level_view::LevelViewStats;
-pub use scan::{LOW_BYPASS_SCAN_LIMIT, ScanOpts};
+pub use scan::{LOW_BYPASS_SCAN_LIMIT, PrefixScanReq, ScanOpts};
 pub use wal_read::{
   DEFAULT_WAL_CACHE_MAX_BYTES, SharedWalSegCache, WalSegCacheStats, WalWindowMeta,
 };

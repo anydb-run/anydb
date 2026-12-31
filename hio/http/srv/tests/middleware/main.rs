@@ -14,6 +14,7 @@ pub(crate) use hio_exec::{Executor, sleep, spawn_local, yield_now};
 pub(crate) use hio_http_base::vocab::{Method, StatusCode};
 pub(crate) use hio_mock::MockDriver;
 pub(crate) use hio_signal::ShutdownFlag;
+use hio_srv::mw::set_real_ip;
 pub(crate) use hio_srv::{
   Ctx, HeaderLi, Layer, Response, Router, Server, Service, SrvCfg, StreamBody, Version,
   mw::{BodyLimit, Cors, CorsOrigin, DurFmt, RealIp, TraceLog, real_ip_of},
@@ -374,7 +375,7 @@ impl<C> Layer<C> for FixedIp {
 
 impl<S, C: Service<S>> Service<S> for FixedIpSvc<C> {
   async fn call(&self, mut ctx: Ctx<S>) -> Response {
-    hio_srv::mw::set_real_ip(&mut ctx, self.1);
+    set_real_ip(&mut ctx, self.1);
     self.0.call(ctx).await
   }
 }

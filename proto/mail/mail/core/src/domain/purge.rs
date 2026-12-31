@@ -1,6 +1,6 @@
 //! Bounded batched tenant cascade purge across mail tables.
 
-use anydb_rel_sys::GlobalNameRow;
+use anydb_rel_sys::{GlobalNameRow, mail_verify::sync_verify_queue_in_txn};
 use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_rel::{
@@ -139,7 +139,28 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     }
 
     removed += purge!(CnameBaseRecord, CnameBaseRecordKey, base_id);
-    removed += purge!(DomainCheckRecord, DomainCheckRecordKey, domain_id);
+    while let Some((mut txn, check_li)) = self
+      .scan_purge_batch::<DomainCheckRecord>(tenant_id, &shard)
+      .await?
+    {
+      let count = check_li.len();
+      let step: Result<usize> = async {
+        for r in check_li {
+          let k = DomainCheckRecordKey {
+            tenant_id: tid,
+            domain_id: r.domain_id,
+          };
+          sync_verify_queue_in_txn(&mut txn, tid, r.domain_id, r.next_check_ms, 0).await?;
+          DomainCheckRecord::remove(&mut txn, &k).await?;
+        }
+        Ok(count)
+      }
+      .await;
+      removed += finish_write(txn, step).await?;
+      if count < PURGE_BATCH_SIZE {
+        break;
+      }
+    }
     removed += purge!(DkimKeyRecord, DkimKeyRecordKey, domain_id, slot);
     removed += purge!(AccountRecord, AccountRecordKey, account_id);
     removed += purge!(

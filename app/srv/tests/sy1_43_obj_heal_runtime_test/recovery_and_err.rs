@@ -4,9 +4,10 @@ use core::time::Duration;
 
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
+use anydb_obj_heal::HealBudgetCfg;
 use anydb_obj_pool::{ClusterCfg, PoolCluster};
 use anydb_spi_obj::{DeleteCond, ObjErr, ObjKey, ObjStore, PutCond};
-use anydb_srv::server::node_obj::spawn_ec_heal_loop_with_cfg;
+use anydb_srv::server::node_obj::{ObjHealLoopCfg, spawn_ec_heal_loop_with_cfg};
 use hio::{Runtime, time::sleep};
 
 use super::{
@@ -189,4 +190,116 @@ fn sy1_44_structured_obj_err_transient_classification() {
   assert!(err.is_transient_conflict());
   assert!(!ObjErr::Backend("fatal disk failure".into()).is_transient_conflict());
   assert!(!ObjErr::NotFound.is_transient_conflict());
+}
+
+#[test]
+fn ec_scrub_honors_pass_cooldown_and_mid_page_budget() -> TestResult {
+  Runtime::new()?.block_on(Box::pin(async {
+    let (pool, drives) = open_cluster().await?;
+    for idx in 0..16_u32 {
+      let key = ObjKey::parse(&format!("sy1_43/budget/obj-{idx:02}"))?;
+      put_ec_bytes(&pool, &key, 0x2A, 32 * 1024).await?;
+    }
+    clear_logs(&drives);
+
+    let cfg = ObjHealLoopCfg {
+      scrub_interval: Duration::from_millis(5),
+      pass_cooldown: Duration::from_millis(90),
+      scrub_batch: 16,
+      max_scrub_batch: 16,
+      resolve_concurrency: 4,
+      budget: HealBudgetCfg {
+        max_obj_per_pass: Some(2),
+        ..HealBudgetCfg::default()
+      },
+      ..ObjHealLoopCfg::default()
+    };
+    let stop = Shutdown::new();
+    let handle = spawn_ec_heal_loop_with_cfg(pool, &stop, cfg)?;
+    sleep(Duration::from_millis(200)).await;
+    finish_heal(&stop, handle).await?;
+
+    let scanned = drives[0].head_log.borrow().len();
+    assert!(
+      (2..=8).contains(&scanned),
+      "expected mid-page budget + pass_cooldown to bound heads to 2..=8, got {scanned}"
+    );
+    Ok(())
+  }))
+}
+
+#[test]
+fn ec_scrub_production_cfg_bounded_and_repairs_promptly() -> TestResult {
+  Runtime::new()?.block_on(Box::pin(async {
+    let prod = ObjHealLoopCfg::production();
+    assert!(prod.scrub_interval >= Duration::from_secs(600));
+    assert!(prod.pass_cooldown >= Duration::from_millis(100));
+    assert!(prod.max_scrub_batch <= 64);
+    assert!(prod.resolve_concurrency <= 8);
+    assert!(prod.budget.max_scan_byte_per_pass.is_some());
+    assert!(prod.budget.max_dur_per_pass.is_some());
+    assert!(prod.budget.max_obj_per_pass.is_some());
+    assert!(prod.budget.rate_byte_per_sec.is_some());
+
+    let (pool, drives) = open_cluster().await?;
+    let key = ObjKey::parse("sy1_43/prod/reactive-repair")?;
+    put_ec_bytes(&pool, &key, 0x5E, 32 * 1024).await?;
+    let (skey, orig) = break_shard(&pool, &drives, &key, 0, 0, true).await?;
+
+    let stop = Shutdown::new();
+    let handle = spawn_ec_heal_loop_with_cfg(pool.clone(), &stop, prod)?;
+    pool.enqueue_repair_key(&key);
+    let repaired = wait_until(100, Duration::from_millis(20), || {
+      shard_eq(&drives[0], &skey, &orig)
+    })
+    .await;
+    finish_heal(&stop, handle).await?;
+    assert!(
+      repaired,
+      "reactive repair must complete promptly under production scrub cfg"
+    );
+    Ok(())
+  }))
+}
+
+#[test]
+fn ec_scrub_progresses_when_pass_cooldown_exceeds_max_dur_per_pass() -> TestResult {
+  Runtime::new()?.block_on(Box::pin(async {
+    let (pool, drives) = open_cluster().await?;
+    for idx in 0..6_u32 {
+      let key = ObjKey::parse(&format!("sy1_43/cooldown-dur/obj-{idx:02}"))?;
+      put_ec_bytes(&pool, &key, 0x3F, 32 * 1024).await?;
+    }
+    clear_logs(&drives);
+
+    let cfg = ObjHealLoopCfg {
+      scrub_interval: Duration::from_millis(5),
+      pass_cooldown: Duration::from_millis(70),
+      scrub_batch: 6,
+      max_scrub_batch: 6,
+      resolve_concurrency: 4,
+      budget: HealBudgetCfg {
+        max_dur_per_pass: Some(Duration::from_millis(15)),
+        max_obj_per_pass: Some(1),
+        rate_byte_per_sec: None,
+        ..HealBudgetCfg::default()
+      },
+      ..ObjHealLoopCfg::default()
+    };
+    let stop = Shutdown::new();
+    let handle = spawn_ec_heal_loop_with_cfg(pool, &stop, cfg)?;
+    let progressed = wait_until(40, Duration::from_millis(15), || async {
+      drives[0].head_log.borrow().len() >= 3
+    })
+    .await;
+    finish_heal(&stop, handle).await?;
+
+    let scanned = drives[0].head_log.borrow().len();
+    assert!(
+      progressed && (3..=6).contains(&scanned),
+      "expected 3..=6 heads when pass_cooldown > max_dur_per_pass, got {scanned} \
+       (progressed={progressed})"
+    );
+    Ok(())
+  }))
 }

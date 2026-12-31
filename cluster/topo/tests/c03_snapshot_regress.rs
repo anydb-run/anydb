@@ -16,6 +16,15 @@ use icode::{Encode, decode, encode};
 use memento_hash::NodeRingSnapshot;
 use topo_fixture::{add_active_data, ep};
 
+fn ov(owner: u64, epoch: u64, reason: OverrideReason) -> OwnerOverride {
+  OwnerOverride {
+    owner: NodeId(owner),
+    epoch: Epoch(epoch),
+    expire_ms: None,
+    reason,
+  }
+}
+
 #[test]
 fn if07_snapshot_preserves_shard_max_epoch_across_prefix_move_and_tombstone_gc() {
   let shard_a = ShardId(10);
@@ -30,12 +39,7 @@ fn if07_snapshot_preserves_shard_max_epoch_across_prefix_move_and_tombstone_gc()
     .set_prefix_override_at_ver(
       b"hot/move/".to_vec(),
       shard_a,
-      OwnerOverride {
-        owner: NodeId(1),
-        epoch: Epoch(9),
-        expire_ms: None,
-        reason: OverrideReason::HotSplit,
-      },
+      ov(1, 9, OverrideReason::HotSplit),
       v,
     )
     .unwrap();
@@ -44,12 +48,7 @@ fn if07_snapshot_preserves_shard_max_epoch_across_prefix_move_and_tombstone_gc()
     .set_prefix_override_at_ver(
       b"hot/move/".to_vec(),
       shard_b,
-      OwnerOverride {
-        owner: NodeId(2),
-        epoch: Epoch(10),
-        expire_ms: None,
-        reason: OverrideReason::HotSplit,
-      },
+      ov(2, 10, OverrideReason::HotSplit),
       v,
     )
     .unwrap();
@@ -59,16 +58,7 @@ fn if07_snapshot_preserves_shard_max_epoch_across_prefix_move_and_tombstone_gc()
   for view in [&mut moved_origin, &mut moved_restored] {
     let cur_ver = view.ver();
     let err = view
-      .set_shard_override_at_ver(
-        shard_a,
-        OwnerOverride {
-          owner: NodeId(2),
-          epoch: Epoch(8),
-          expire_ms: None,
-          reason: OverrideReason::Failover,
-        },
-        cur_ver,
-      )
+      .set_shard_override_at_ver(shard_a, ov(2, 8, OverrideReason::Failover), cur_ver)
       .unwrap_err();
     assert_eq!(
       err,
@@ -79,16 +69,7 @@ fn if07_snapshot_preserves_shard_max_epoch_across_prefix_move_and_tombstone_gc()
     );
     assert_eq!(view.ver(), cur_ver);
     let d_ok = view
-      .set_shard_override_at_ver(
-        shard_a,
-        OwnerOverride {
-          owner: NodeId(2),
-          epoch: Epoch(10),
-          expire_ms: None,
-          reason: OverrideReason::Failover,
-        },
-        cur_ver,
-      )
+      .set_shard_override_at_ver(shard_a, ov(2, 10, OverrideReason::Failover), cur_ver)
       .unwrap();
     assert_eq!(d_ok.ver, TopoVer(cur_ver.0 + 1));
     assert_eq!(view.ver(), d_ok.ver);
@@ -100,16 +81,7 @@ fn if07_snapshot_preserves_shard_max_epoch_across_prefix_move_and_tombstone_gc()
   add_active_data(&mut gc_origin, NodeId(2), 10);
   let v = gc_origin.ver();
   gc_origin
-    .set_shard_override_at_ver(
-      shard_a,
-      OwnerOverride {
-        owner: NodeId(1),
-        epoch: Epoch(9),
-        expire_ms: None,
-        reason: OverrideReason::Failover,
-      },
-      v,
-    )
+    .set_shard_override_at_ver(shard_a, ov(1, 9, OverrideReason::Failover), v)
     .unwrap();
   let v = gc_origin.ver();
   gc_origin.clear_shard_override(shard_a, v).unwrap();
@@ -125,16 +97,7 @@ fn if07_snapshot_preserves_shard_max_epoch_across_prefix_move_and_tombstone_gc()
   for view in [&mut gc_origin, &mut gc_restored] {
     let cur_ver = view.ver();
     let err = view
-      .set_shard_override_at_ver(
-        shard_a,
-        OwnerOverride {
-          owner: NodeId(2),
-          epoch: Epoch(8),
-          expire_ms: None,
-          reason: OverrideReason::Failover,
-        },
-        cur_ver,
-      )
+      .set_shard_override_at_ver(shard_a, ov(2, 8, OverrideReason::Failover), cur_ver)
       .unwrap_err();
     assert_eq!(
       err,
@@ -146,16 +109,7 @@ fn if07_snapshot_preserves_shard_max_epoch_across_prefix_move_and_tombstone_gc()
     assert_eq!(view.ver(), cur_ver);
 
     let d_ok = view
-      .set_shard_override_at_ver(
-        shard_a,
-        OwnerOverride {
-          owner: NodeId(2),
-          epoch: Epoch(10),
-          expire_ms: None,
-          reason: OverrideReason::Failover,
-        },
-        cur_ver,
-      )
+      .set_shard_override_at_ver(shard_a, ov(2, 10, OverrideReason::Failover), cur_ver)
       .unwrap();
     assert_eq!(d_ok.ver, TopoVer(cur_ver.0 + 1));
     assert_eq!(view.ver(), d_ok.ver);
@@ -171,16 +125,7 @@ fn if165_stale_hints_rejected_after_tombstone_gc_without_mutating_ver() {
 
   let v = origin.ver();
   origin
-    .set_shard_override_at_ver(
-      shard_a,
-      OwnerOverride {
-        owner: NodeId(1),
-        epoch: Epoch(9),
-        expire_ms: None,
-        reason: OverrideReason::Failover,
-      },
-      v,
-    )
+    .set_shard_override_at_ver(shard_a, ov(1, 9, OverrideReason::Failover), v)
     .unwrap();
   let clear_ver = origin.ver();
   origin.clear_shard_override(shard_a, clear_ver).unwrap();
@@ -194,27 +139,11 @@ fn if165_stale_hints_rejected_after_tombstone_gc_without_mutating_ver() {
 
   for view in [&mut origin, &mut restored] {
     let ver_before = view.ver();
-    for stale_ep in [Epoch(8), Epoch(9)] {
-      assert!(!view.apply_override_hint(
-        shard_a,
-        OwnerOverride {
-          owner: NodeId(2),
-          epoch: stale_ep,
-          expire_ms: None,
-          reason: OverrideReason::Failover,
-        },
-      ));
+    for stale_ep in [8, 9] {
+      assert!(!view.apply_override_hint(shard_a, ov(2, stale_ep, OverrideReason::Failover)));
       assert_eq!(view.match_shard_hint(shard_a, DeadlineMs(50)), None);
     }
-    assert!(view.apply_override_hint(
-      shard_a,
-      OwnerOverride {
-        owner: NodeId(2),
-        epoch: Epoch(10),
-        expire_ms: None,
-        reason: OverrideReason::Failover,
-      },
-    ));
+    assert!(view.apply_override_hint(shard_a, ov(2, 10, OverrideReason::Failover)));
     assert_eq!(
       view.match_shard_hint(shard_a, DeadlineMs(50)),
       Some((NodeId(2), Epoch(10)))

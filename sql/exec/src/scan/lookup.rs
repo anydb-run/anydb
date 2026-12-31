@@ -36,6 +36,27 @@ impl IndexSide {
     Ok(true)
   }
 
+  /// Records `&handle` into `seen` for non-unique index deduplication without
+  /// cloning on duplicate hits or probing twice on inserts.
+  fn record_seen_ref(&mut self, handle: &Handle, budget: usize) -> Result<bool> {
+    if !self.dedupe {
+      return Ok(true);
+    }
+    let mut inserted = false;
+    let stored = self.seen.get_or_insert_with(handle, |h| {
+      inserted = true;
+      h.clone()
+    });
+    if !inserted {
+      return Ok(false);
+    }
+    self.seen_bytes = self.seen_bytes.saturating_add(handle_mem_bytes(stored));
+    if self.seen_bytes > budget {
+      return Err(Error::WorkMemExceeded);
+    }
+    Ok(true)
+  }
+
   /// Whether the current half-open scan range is empty.
   fn range_is_empty(&self) -> bool {
     !self.stop.is_empty() && self.start >= self.stop
@@ -344,7 +365,7 @@ impl<B: KvStore> IndexLookUpExec<B> {
     };
     while self.pending.is_empty() && !index.done {
       ctx.checkpoint().await?;
-      if !index.stop.is_empty() && index.start >= index.stop {
+      if index.range_is_empty() {
         index.done = true;
         break;
       }
@@ -383,18 +404,8 @@ impl<B: KvStore> IndexLookUpExec<B> {
         let entry = IndexEntry { key, value };
         let decoded = index.spec.decode(&entry)?;
         let handle = decoded.handle;
-        if !index.dedupe {
+        if !index.dedupe || index.record_seen_ref(&handle, budget)? {
           self.pending.push(handle);
-        } else {
-          let is_new = match &handle {
-            Handle::Int(id) => index.record_seen(Handle::Int(*id), budget)?,
-            Handle::Common(_) => {
-              !index.seen.contains(&handle) && index.record_seen(handle.clone(), budget)?
-            }
-          };
-          if is_new {
-            self.pending.push(handle);
-          }
         }
         if idx == last_idx {
           last_key = Some(entry.key);

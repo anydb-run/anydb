@@ -3,6 +3,7 @@
 use std::{
   cell::RefCell,
   error,
+  rc::Rc,
   time::{Duration, Instant},
 };
 
@@ -10,6 +11,7 @@ use anydb_base::{LeaseOwnerId, TimeoutBudget, Tso};
 use anydb_catalog::db_key;
 use anydb_ddl::{
   GC_LIFE_TIME_MS, GcAdvance, GcBound, GcLeaseStamp, GcQueue, GcRun, GcTarget, SafePointPlane,
+  SafePointSet,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_runtime::{
@@ -35,7 +37,11 @@ fn build_runtime(cluster: &MockKvCluster) -> TestResult<TestRuntime> {
     views.push((slot, codec, store));
   }
   let keyspace_set = CoreKeyspaceSet::from_view_li(layout, views)?;
-  Ok(CoreClusterRuntime::new(7, keyspace_set)?)
+  Ok(CoreClusterRuntime::from_part(
+    7,
+    keyspace_set,
+    Rc::new(SafePointSet::new()),
+  )?)
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Per-connection state machine for plaintext QUIC transport.
 
 mod ctrl;
+mod hello;
 mod recv;
 mod send;
 
@@ -13,9 +14,10 @@ use std::{
 };
 
 use ctrl::CtrlQueue;
+pub(crate) use hello::{decode_hello, encode_hello, fresh_client_dcid, fresh_routed_dcid};
 use hio_quic_core::{
   MAX_UDP,
-  dcid::{DCID_LEN, DCID_TAG, Dcid, DcidRoute, SUFFIX_LEN},
+  dcid::{DCID_LEN, DcidRoute},
   error::Error,
   frame::{Dir, Frame},
   packet::{SPACE_CNT, SPACE_DATA},
@@ -41,10 +43,6 @@ pub const MIN_MAX_UDP: usize = CORE_MIN_MAX_UDP as usize;
 pub const DEFAULT_MAX_UDP: usize = MIN_MAX_UDP;
 /// Default maximum active/draining connections accepted by a server endpoint.
 pub(crate) const DEFAULT_MAX_CONN: usize = 1 << 14;
-/// Minimal 1-byte marker sent in an Initial handshake packet.
-pub(crate) const HELLO_MAGIC: u8 = 0x50;
-/// Hello format version carrying encoded RFC 9000 transport parameters.
-pub(crate) const HELLO_VER_PARAMS: u8 = 1;
 /// Default handshake timeout duration.
 pub(crate) const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default connection-level receive flow-control window.
@@ -88,6 +86,8 @@ pub struct PlainCfg {
   pub max_conn: usize,
   /// Congestion control strategy for connections on this endpoint.
   pub cc_mode: CcMode,
+  /// Whether this endpoint accepts inbound connections.
+  pub accept_enabled: bool,
 }
 
 impl PlainCfg {
@@ -106,6 +106,7 @@ impl PlainCfg {
       close_drain: DEFAULT_CLOSE_DRAIN,
       max_conn: DEFAULT_MAX_CONN,
       cc_mode: CcMode::IntraDcCubic,
+      accept_enabled: true,
     }
   }
 
@@ -172,6 +173,12 @@ impl PlainCfg {
   /// Sets the congestion control mode for connections on this endpoint.
   pub fn with_cc_mode(mut self, cc_mode: CcMode) -> Self {
     self.cc_mode = cc_mode;
+    self
+  }
+
+  /// Configures whether this endpoint accepts inbound connections.
+  pub const fn with_accept_enabled(mut self, enabled: bool) -> Self {
+    self.accept_enabled = enabled;
     self
   }
 
@@ -733,43 +740,4 @@ impl ConnState {
       self.push_ctrl_dedup(Frame::MaxStreamData { id, max });
     }
   }
-}
-
-/// Encodes an Initial hello payload carrying local transport parameters.
-pub(crate) fn encode_hello(cfg: &PlainCfg) -> Vec<u8> {
-  let params = cfg.transport_params().encode();
-  let mut out = Vec::with_capacity(4 + params.len());
-  out.push(HELLO_MAGIC);
-  out.push(HELLO_VER_PARAMS);
-  out.extend_from_slice(&(params.len() as u16).to_le_bytes());
-  out.extend_from_slice(&params);
-  out
-}
-
-/// Decodes peer transport parameters from an Initial hello payload.
-pub(crate) fn decode_hello(plain: &[u8]) -> Option<TransportParam> {
-  if plain.first().copied() != Some(HELLO_MAGIC) || plain.len() < 4 || plain[1] != HELLO_VER_PARAMS
-  {
-    return None;
-  }
-  let len = u16::from_le_bytes([plain[2], plain[3]]) as usize;
-  let body = plain.get(4..4 + len)?;
-  TransportParam::decode(body).ok()
-}
-
-/// Generates a fresh server DCID embedding `route`.
-pub(crate) fn fresh_routed_dcid(route: DcidRoute) -> [u8; DCID_LEN] {
-  let mut suffix = [0_u8; SUFFIX_LEN];
-  fastrand::fill(&mut suffix);
-  Dcid::from_suffix(route, suffix).encode()
-}
-
-/// Generates a fresh client DCID guaranteed not to collide with routed DCID tag.
-pub(crate) fn fresh_client_dcid() -> [u8; DCID_LEN] {
-  let mut out = [0_u8; DCID_LEN];
-  fastrand::fill(&mut out);
-  if out[0] == DCID_TAG {
-    out[0] ^= 0x80;
-  }
-  out
 }

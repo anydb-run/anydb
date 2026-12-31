@@ -58,7 +58,7 @@ enum ProbeEncodeMode {
 
 impl ProbeEncodeMode {
   /// Appends one key-column value, returning false when the value cannot encode.
-  fn encode(&self, col_idx: usize, key: &mut ProbeKeyBuf, val: &OwnedDatum) -> bool {
+  fn encode(&self, col_idx: usize, key: &mut ProbeKeyBuf, val: Datum<'_>) -> bool {
     match self {
       Self::PkInt => {
         let Some(num) = probe_signed(val) else {
@@ -71,7 +71,7 @@ impl ProbeEncodeMode {
         let Some(ty) = ty_li.get(col_idx).copied() else {
           return false;
         };
-        let Some(datum) = probe_key_datum(val, ty) else {
+        let Some(datum) = probe_key_datum(&val, ty) else {
           return false;
         };
         encode_key(&datum, key).is_ok()
@@ -80,13 +80,18 @@ impl ProbeEncodeMode {
         let Some(col_meta) = col_meta_li.get(col_idx) else {
           return false;
         };
-        let Ok(coerced) = coerce_for_lookup(col_meta, val.clone()) else {
+        // Borrow directly when `val` already encodes for the column type to avoid cloning.
+        if let Some(datum) = probe_key_datum(&val, col_meta.pg_type) {
+          return encode_key(&datum, key).is_ok();
+        }
+        let Ok(coerced) = coerce_for_lookup(col_meta, val.into_owned()) else {
           return false;
         };
         if coerced.is_null() {
           return false;
         }
-        let Some(datum) = probe_key_datum(&coerced, col_meta.pg_type) else {
+        let coerced_datum = coerced.as_datum();
+        let Some(datum) = probe_key_datum(&coerced_datum, col_meta.pg_type) else {
           return false;
         };
         encode_key(&datum, key).is_ok()
@@ -264,7 +269,11 @@ fn analyze_shape(
 }
 
 fn merge_alts(left: Vec<PartialBind>, right: Vec<PartialBind>) -> Option<Vec<PartialBind>> {
-  let mut out = Vec::with_capacity(left.len().saturating_mul(right.len()));
+  let cap = left.len().checked_mul(right.len())?;
+  if cap > MAX_POINT_GET_KEY_CNT {
+    return None;
+  }
+  let mut out = Vec::with_capacity(cap);
   for base in &left {
     for extra in &right {
       let mut merged = base.clone();
@@ -442,7 +451,7 @@ impl ProbeResolveCtx<'_, '_> {
         if value.is_null() {
           return Some(());
         }
-        if !mode.encode(col_idx, key, value) {
+        if !mode.encode(col_idx, key, value.as_datum()) {
           return None;
         }
         self.encode_branch(mode, branch, col_idx + 1, key)
@@ -460,13 +469,23 @@ impl ProbeResolveCtx<'_, '_> {
           if array.is_null(idx) {
             continue;
           }
-          let element = array.get_owned(idx)?;
-          if element.is_null() {
-            continue;
-          }
-          key.truncate(mark);
-          if !mode.encode(col_idx, key, &element) {
-            return None;
+          if let Some(element) = array.get_datum(idx) {
+            if element.is_null() {
+              continue;
+            }
+            key.truncate(mark);
+            if !mode.encode(col_idx, key, element) {
+              return None;
+            }
+          } else {
+            let element = array.get_owned(idx)?;
+            if element.is_null() {
+              continue;
+            }
+            key.truncate(mark);
+            if !mode.encode(col_idx, key, element.as_datum()) {
+              return None;
+            }
           }
           self.encode_branch(mode, branch, col_idx + 1, key)?;
         }
@@ -511,88 +530,88 @@ fn index_prefix_arr(table_id: i64, index_id: i64) -> [u8; INDEX_PREFIX_LEN] {
   out
 }
 
-fn probe_signed(val: &OwnedDatum) -> Option<i64> {
+fn probe_signed(val: Datum<'_>) -> Option<i64> {
   match val {
-    OwnedDatum::Bool(value) => Some(i64::from(u8::from(*value))),
-    OwnedDatum::Int1(value) => Some(i64::from(*value)),
-    OwnedDatum::Int2(value) => Some(i64::from(*value)),
-    OwnedDatum::Int4(value) => Some(i64::from(*value)),
-    OwnedDatum::Int8(value) => Some(*value),
-    OwnedDatum::Int128(value) => i64::try_from(value.get()).ok(),
-    OwnedDatum::Uint1(value) => Some(i64::from(*value)),
-    OwnedDatum::Uint2(value) => Some(i64::from(*value)),
-    OwnedDatum::Uint4(value) => Some(i64::from(*value)),
-    OwnedDatum::Uint8(value) => i64::try_from(*value).ok(),
-    OwnedDatum::Uint128(value) => i64::try_from(value.get()).ok(),
-    OwnedDatum::Oid(value) => Some(i64::from(*value)),
+    Datum::Bool(value) => Some(i64::from(u8::from(value))),
+    Datum::Int1(value) => Some(i64::from(value)),
+    Datum::Int2(value) => Some(i64::from(value)),
+    Datum::Int4(value) => Some(i64::from(value)),
+    Datum::Int8(value) => Some(value),
+    Datum::Int128(value) => i64::try_from(value.get()).ok(),
+    Datum::Uint1(value) => Some(i64::from(value)),
+    Datum::Uint2(value) => Some(i64::from(value)),
+    Datum::Uint4(value) => Some(i64::from(value)),
+    Datum::Uint8(value) => i64::try_from(value).ok(),
+    Datum::Uint128(value) => i64::try_from(value.get()).ok(),
+    Datum::Oid(value) => Some(i64::from(value)),
     _ => None,
   }
 }
 
-fn probe_unsigned(val: &OwnedDatum) -> Option<u64> {
+fn probe_unsigned(val: Datum<'_>) -> Option<u64> {
   match val {
-    OwnedDatum::Bool(value) => Some(u64::from(u8::from(*value))),
-    OwnedDatum::Int1(value) => u64::try_from(*value).ok(),
-    OwnedDatum::Int2(value) => u64::try_from(*value).ok(),
-    OwnedDatum::Int4(value) => u64::try_from(*value).ok(),
-    OwnedDatum::Int8(value) => u64::try_from(*value).ok(),
-    OwnedDatum::Int128(value) => u64::try_from(value.get()).ok(),
-    OwnedDatum::Uint1(value) => Some(u64::from(*value)),
-    OwnedDatum::Uint2(value) => Some(u64::from(*value)),
-    OwnedDatum::Uint4(value) => Some(u64::from(*value)),
-    OwnedDatum::Uint8(value) => Some(*value),
-    OwnedDatum::Uint128(value) => u64::try_from(value.get()).ok(),
-    OwnedDatum::Oid(value) => Some(u64::from(*value)),
+    Datum::Bool(value) => Some(u64::from(u8::from(value))),
+    Datum::Int1(value) => u64::try_from(value).ok(),
+    Datum::Int2(value) => u64::try_from(value).ok(),
+    Datum::Int4(value) => u64::try_from(value).ok(),
+    Datum::Int8(value) => u64::try_from(value).ok(),
+    Datum::Int128(value) => u64::try_from(value.get()).ok(),
+    Datum::Uint1(value) => Some(u64::from(value)),
+    Datum::Uint2(value) => Some(u64::from(value)),
+    Datum::Uint4(value) => Some(u64::from(value)),
+    Datum::Uint8(value) => Some(value),
+    Datum::Uint128(value) => u64::try_from(value.get()).ok(),
+    Datum::Oid(value) => Some(u64::from(value)),
     _ => None,
   }
 }
 
-fn probe_key_datum<'a>(val: &'a OwnedDatum, col_ty: SqlType) -> Option<KeyDatum<'a>> {
+fn probe_key_datum<'a>(val: &'a Datum<'_>, col_ty: SqlType) -> Option<KeyDatum<'a>> {
   Some(match col_ty {
     SqlType::Bool => {
-      let flag = match val {
-        OwnedDatum::Bool(value) => *value,
+      let flag = match *val {
+        Datum::Bool(value) => value,
         other => probe_signed(other)? != 0,
       };
       KeyDatum::Int(i64::from(flag))
     }
-    SqlType::Int1 => KeyDatum::Int(i64::from(i8::try_from(probe_signed(val)?).ok()?)),
-    SqlType::Int2 => KeyDatum::Int(i64::from(i16::try_from(probe_signed(val)?).ok()?)),
-    SqlType::Int4 => KeyDatum::Int(i64::from(i32::try_from(probe_signed(val)?).ok()?)),
-    SqlType::Int8 => KeyDatum::Int(probe_signed(val)?),
-    SqlType::Uint1 => KeyDatum::Uint(u64::from(u8::try_from(probe_unsigned(val)?).ok()?)),
-    SqlType::Uint2 => KeyDatum::Uint(u64::from(u16::try_from(probe_unsigned(val)?).ok()?)),
-    SqlType::Uint4 => KeyDatum::Uint(u64::from(u32::try_from(probe_unsigned(val)?).ok()?)),
-    SqlType::Uint8 => KeyDatum::Uint(probe_unsigned(val)?),
-    SqlType::Oid => KeyDatum::Uint(u64::from(u32::try_from(probe_unsigned(val)?).ok()?)),
+    SqlType::Int1 => KeyDatum::Int(i64::from(i8::try_from(probe_signed(*val)?).ok()?)),
+    SqlType::Int2 => KeyDatum::Int(i64::from(i16::try_from(probe_signed(*val)?).ok()?)),
+    SqlType::Int4 => KeyDatum::Int(i64::from(i32::try_from(probe_signed(*val)?).ok()?)),
+    SqlType::Int8 => KeyDatum::Int(probe_signed(*val)?),
+    SqlType::Uint1 => KeyDatum::Uint(u64::from(u8::try_from(probe_unsigned(*val)?).ok()?)),
+    SqlType::Uint2 => KeyDatum::Uint(u64::from(u16::try_from(probe_unsigned(*val)?).ok()?)),
+    SqlType::Uint4 => KeyDatum::Uint(u64::from(u32::try_from(probe_unsigned(*val)?).ok()?)),
+    SqlType::Uint8 => KeyDatum::Uint(probe_unsigned(*val)?),
+    SqlType::Oid => KeyDatum::Uint(u64::from(u32::try_from(probe_unsigned(*val)?).ok()?)),
     SqlType::Date => {
-      let days = match val {
-        OwnedDatum::Date(value) => *value,
+      let days = match *val {
+        Datum::Date(value) => value,
         other => i32::try_from(probe_signed(other)?).ok()?,
       };
       KeyDatum::Int(encode_date_wire(days))
     }
     SqlType::Time => {
-      let micros = match val {
-        OwnedDatum::Time(value) => *value,
+      let micros = match *val {
+        Datum::Time(value) => value,
         other => probe_signed(other)?,
       };
       KeyDatum::Int(micros)
     }
-    SqlType::Timestamp | SqlType::TimestampTz => match val {
-      OwnedDatum::Timestamp(value) => KeyDatum::Int(value.as_microsecond()),
+    SqlType::Timestamp | SqlType::TimestampTz => match *val {
+      Datum::Timestamp(value) => KeyDatum::Int(value.as_microsecond()),
       other => KeyDatum::Int(probe_signed(other)?),
     },
-    SqlType::Text | SqlType::Varchar => match val {
-      OwnedDatum::Text(value) => KeyDatum::Bytea(Cow::Borrowed(value.as_bytes())),
+    SqlType::Text | SqlType::Varchar => match *val {
+      Datum::Text(value) => KeyDatum::Bytea(Cow::Borrowed(value.as_bytes())),
       _ => return None,
     },
-    SqlType::Bytea => match val {
-      OwnedDatum::Bytea(value) => KeyDatum::Bytea(Cow::Borrowed(value.as_slice())),
+    SqlType::Bytea => match *val {
+      Datum::Bytea(value) => KeyDatum::Bytea(Cow::Borrowed(value)),
       _ => return None,
     },
     SqlType::Uuid => match val {
-      OwnedDatum::Uuid(value) => KeyDatum::Bytea(Cow::Borrowed(&value.as_bytes()[..])),
+      Datum::Uuid(value) => KeyDatum::Bytea(Cow::Borrowed(&value.as_bytes()[..])),
       _ => return None,
     },
     _ => return None,

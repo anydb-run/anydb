@@ -36,16 +36,7 @@ impl<S: KvStore + Clone> TenantPlaneSpi for TenantPlane<S> {
   where
     F: Fn() -> bool,
   {
-    TenantPlane::authorize_with_sync(
-      self,
-      req.session,
-      req.resource_id,
-      req.cap,
-      req.deadline,
-      req.abort,
-      can_refresh,
-    )
-    .await
+    TenantPlane::authorize_with_sync(self, req, can_refresh).await
   }
 
   async fn acquire_conn_lease_with_req<F>(
@@ -159,17 +150,9 @@ impl<S: KvStore + Clone> TenantPlaneSpi for TenantPlane<S> {
   }
 
   async fn create_child(&self, req: CreateChildReq<'_>) -> TenantResult<TenantMeta> {
-    TenantPlane::create_child(
-      self,
-      req.caller,
-      req.parent_id,
-      req.name,
-      req.route_slug,
-      req.requested,
-      req.timeout,
-    )
-    .await
-    .map_err(TenantErr::from)
+    TenantPlane::create_child(self, req)
+      .await
+      .map_err(TenantErr::from)
   }
 
   async fn mutate_tenant<F>(

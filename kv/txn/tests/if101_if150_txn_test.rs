@@ -183,12 +183,13 @@ async fn if101_local_2pc_primary_err_reconcile_100_rounds_anchors_primary_before
   let dir = next_dir("local-reconcile");
   let obj = FaultObjStore::new();
   let wall_ms = Rc::new(Cell::new(10_000_u64));
-  let eng0 = open_lsm(&dir, 0, 1, obj.clone()).await;
-  let eng1 = open_lsm(&dir, 1, 1, obj.clone()).await;
-  let store = LsmKvStore::new(
+  let mut epoch = 1_u64;
+  let mut eng0 = open_lsm(&dir, 0, epoch, obj.clone()).await;
+  let mut eng1 = open_lsm(&dir, 1, epoch, obj.clone()).await;
+  let mut store = LsmKvStore::new(
     HlcClock::new(SharedWallClock(Rc::clone(&wall_ms)), 500).unwrap(),
     vec![eng0.clone(), eng1.clone()],
-    1,
+    epoch,
   )
   .unwrap()
   .with_lock_ttl_ms(200)
@@ -213,8 +214,8 @@ async fn if101_local_2pc_primary_err_reconcile_100_rounds_anchors_primary_before
   } else {
     (k_s1, k_s0, 1_u64)
   };
-  let f0 = store.shard_fence(&primary_k).unwrap();
-  let f1 = store.shard_fence(&secondary_k).unwrap();
+  let mut f0 = store.shard_fence(&primary_k).unwrap();
+  let mut f1 = store.shard_fence(&secondary_k).unwrap();
 
   for round in 0..100_u32 {
     let v = format!("round-{round:03}").into_bytes();
@@ -222,8 +223,9 @@ async fn if101_local_2pc_primary_err_reconcile_100_rounds_anchors_primary_before
     tx.put(primary_k.clone(), v.clone()).unwrap();
     tx.put(secondary_k.clone(), v.clone()).unwrap();
 
-    // Fail primary WAL during Phase 2? Simulate by failing primary WAL on odd rounds via prep_err
-    // and checking Phase 1 / Phase 2 cleanup leaves zero partial commits and zero lingering intents.
+    // Inject primary WAL failure on even rounds to trigger fail-closed `unregistered_uncertain`
+    // (`lr2_41`), verify zero partial commits or lingering intents, then perform a higher-epoch
+    // fenced reopen before continuing with the next round.
     if round % 2 == 0 {
       obj.set_fail_shard_wal(Some(p_shard));
       let commit_err = tx.commit(&[f0, f1], None).await.unwrap_err();
@@ -240,6 +242,28 @@ async fn if101_local_2pc_primary_err_reconcile_100_rounds_anchors_primary_before
     let s_val = store.get(&secondary_k, None, None).await.unwrap();
     assert_eq!(p_val, s_val, "round {round} torn state");
     assert_eq!(store.durable_intent_cnt().await.unwrap(), 0);
+
+    if round % 2 == 0 {
+      eng0.close().await.unwrap();
+      eng1.close().await.unwrap();
+      epoch += 1;
+      wall_ms.set(wall_ms.get().saturating_add(1));
+      eng0 = open_lsm(&dir, 0, epoch, obj.clone()).await;
+      eng1 = open_lsm(&dir, 1, epoch, obj.clone()).await;
+      store = LsmKvStore::new(
+        HlcClock::new(SharedWallClock(Rc::clone(&wall_ms)), 500).unwrap(),
+        vec![eng0.clone(), eng1.clone()],
+        epoch,
+      )
+      .unwrap()
+      .with_lock_ttl_ms(200)
+      .unwrap();
+      f0 = store.shard_fence(&primary_k).unwrap();
+      f1 = store.shard_fence(&secondary_k).unwrap();
+      assert_eq!(store.get(&primary_k, None, None).await.unwrap(), p_val);
+      assert_eq!(store.get(&secondary_k, None, None).await.unwrap(), s_val);
+      assert_eq!(store.durable_intent_cnt().await.unwrap(), 0);
+    }
   }
 
   let _ = fs::remove_dir_all(&dir);

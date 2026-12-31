@@ -14,7 +14,7 @@ use anydb_exec::DataRow;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::TableId;
-use anydb_store::{SqlTxnHandle, SqlTxnOwner};
+use anydb_store::{SqlTxn, SqlTxnHandle, SqlTxnOwner};
 use hio_exec::try_spawn_local;
 use hio_sync::AbortSource;
 
@@ -326,7 +326,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       let owns_txn = decoder.owns_txn();
       self.copy_in_discard_stream(owns_txn).await;
     }
-    self.copy_in_end_snapshot();
+    self.copy_in_end_snapshot().await;
     outcome
   }
 
@@ -429,17 +429,22 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     drop(decoder.take_stream());
     let owns_txn = decoder.owns_txn();
     self.copy_in_discard_stream(owns_txn).await;
-    self.copy_in_end_snapshot();
+    self.copy_in_end_snapshot().await;
   }
 
   /// Ends the statement snapshot pinned for an active COPY stream.
-  fn copy_in_end_snapshot(&self) {
-    if let Some(txn_owner) = self.txn.shared.as_ref() {
-      match txn_owner.lease() {
-        Ok(mut txn) => txn.end_stmt_snapshot(),
-        Err(err) => log::warn!("COPY snapshot release skipped: {err}"),
+  async fn copy_in_end_snapshot(&self) {
+    let Some(txn_owner) = self.txn.shared.as_ref() else {
+      return;
+    };
+    let pair = match txn_owner.lease() {
+      Ok(mut txn) => txn.detach_stmt_snapshot(),
+      Err(err) => {
+        log::warn!("COPY snapshot release skipped: {err}");
+        return;
       }
-    }
+    };
+    SqlTxn::<B>::rollback_stmt_txn_pair(pair).await;
   }
 
   /// Discards an autocommit `COPY` transaction after a stream failure.
@@ -449,7 +454,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       return;
     }
     if !owns_txn {
-      self.copy_in_end_snapshot();
+      self.copy_in_end_snapshot().await;
       return;
     }
     if let Some(txn_owner) = self.txn.shared.take()

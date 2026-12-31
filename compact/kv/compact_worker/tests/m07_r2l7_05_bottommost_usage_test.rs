@@ -132,7 +132,7 @@ fn test_fail<T>(msg: impl Display) -> Result<T, String> {
 }
 
 fn full_meta(id: u64, level: u8, min: Vec<u8>, max: Vec<u8>, size: u64, cnt: u64) -> SstMeta {
-  SstMeta::new(id, level, min, max, size, cnt, FilterKeyDomain::FullKey)
+  SstMeta::new(id, level, (min, max), size, cnt, FilterKeyDomain::FullKey)
 }
 
 fn usage_key(scope: &str, job_id: JobId) -> Result<ObjKey, String> {
@@ -164,11 +164,7 @@ fn m07_r2l7_05_worker_bottommost_persists_exact_usage_without_extra_sst_io() {
 
       let store = CompactionsStore::new(obj.clone(), scope).with_manifest_fence(1, 50);
       let input_level_li: Vec<(u8, SstId)> = input_ids.iter().map(|&id| (0, id)).collect();
-      let fence = CompactionManifestFence {
-        compactor_epoch: Epoch(1),
-        manifest_ver: 1,
-        min_l0_ulid_ms: 50,
-      };
+      let fence = manifest_fence(1, 50);
 
       // 1. Non-bottommost job (`target_level = 1 < 6`) must NOT emit `.ausg` usage report.
       let non_bot = store
@@ -181,19 +177,12 @@ fn m07_r2l7_05_worker_bottommost_persists_exact_usage_without_extra_sst_io() {
           key_range: CompactionRange::full(),
           max_output_bytes: 0,
           can_drop_tombstones: false,
-          input_level_li: input_level_li.clone(),
+          input_level_li,
           now_ms: 100,
         })
         .await
         .ctx("plan non_bot")?;
-      let mut w1 = CompactionWorker::new(
-        store.clone(),
-        WorkerCfg {
-          worker_id: "w-non-bot".into(),
-          bottommost_level: 6,
-          next_output_sst_id: 100,
-        },
-      );
+      let mut w1 = CompactionWorker::new(store.clone(), worker_cfg("w-non-bot", 100));
       obj.reset();
       let WorkerOutcome::Compacted { .. } = w1.run_once(110).await.ctx("run non_bot")? else {
         return test_fail("expected non_bot Compacted");
@@ -210,28 +199,10 @@ fn m07_r2l7_05_worker_bottommost_persists_exact_usage_without_extra_sst_io() {
       // 2. Bottommost job (`target_level = 6`, `can_drop_tombstones = true`) emits exact `.ausg`
       //    with ZERO extra SST reads.
       let bot = store
-        .plan_job_with_meta(PlanJobOpts {
-          shard: ShardId::new(77),
-          input_sst_li: input_ids,
-          target_level: 6,
-          fence,
-          tier_spec: None,
-          key_range: CompactionRange::full(),
-          max_output_bytes: 0,
-          can_drop_tombstones: true,
-          input_level_li,
-          now_ms: 200,
-        })
+        .plan_job_with_meta(bottommost_opts(77, input_ids, 0, fence, 200))
         .await
         .ctx("plan bot")?;
-      let mut w2 = CompactionWorker::new(
-        store,
-        WorkerCfg {
-          worker_id: "w-bot".into(),
-          bottommost_level: 6,
-          next_output_sst_id: 200,
-        },
-      );
+      let mut w2 = CompactionWorker::new(store, worker_cfg("w-bot", 200));
       obj.reset();
       let WorkerOutcome::Compacted { .. } = w2.run_once(210).await.ctx("run bot")? else {
         return test_fail("expected bot Compacted");

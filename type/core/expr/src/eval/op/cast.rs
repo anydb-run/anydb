@@ -111,21 +111,23 @@ pub(crate) fn cast_value_mod<'a>(
   if to.is_integer() {
     return cast_to_integer(value, to);
   }
-  if to == SqlType::Oid
-    && let Datum::Uint4(oid) = cast_to_integer(value, SqlType::Uint4)?
-  {
-    return Ok(Datum::Oid(oid));
-  }
   if matches!(
     to,
-    SqlType::Regclass
+    SqlType::Oid
+      | SqlType::Regclass
       | SqlType::Regproc
+      | SqlType::Regprocedure
       | SqlType::Regtype
       | SqlType::Regnamespace
       | SqlType::Regrole
       | SqlType::Regconfig
-  ) {
-    return cast_to_integer(value, SqlType::Int8);
+      | SqlType::Regoper
+      | SqlType::Regoperator
+      | SqlType::Regdictionary
+      | SqlType::Regcollation
+  ) && let Datum::Uint4(oid) = cast_to_integer(value, SqlType::Uint4)?
+  {
+    return Ok(Datum::Oid(oid));
   }
   match to {
     // The multi-engine spellings share the PostgreSQL storage classes.

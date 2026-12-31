@@ -400,169 +400,94 @@ impl<'a, K: KvStore> Batch<'a, K> {
       }
       KeyExtract::None | KeyExtract::NumKeys { .. } => {}
     }
-    if let StorageOp::Expire(cmd) = op {
-      return self.expire_cmd(cmd, args).await;
-    }
-    if let StorageOp::ExpireQuery(cmd) = op {
-      return self.expire_query_cmd(cmd, args).await;
-    }
-    if matches!(op, StorageOp::MsetNx) {
-      return self.msetnx(access, args).await;
-    }
-    if matches!(op, StorageOp::MsetEx) {
-      return self.msetex(access, args).await;
-    }
-    if matches!(op, StorageOp::Lcs) {
-      return self.lcs(access, args, abort).await;
-    }
-    if let StorageOp::PathHash(cmd) = op {
-      return self.pathhash(cmd, args).await;
-    }
-    if let StorageOp::Bit(cmd) = op {
-      return self.bit_cmd(cmd, access, args).await;
-    }
-    if let StorageOp::StringCond(cmd) = op {
-      return self.string_cond_cmd(cmd, args).await;
-    }
-    if let StorageOp::Dump(cmd) = op {
-      return self.dump_cmd(cmd, args).await;
-    }
-    if let StorageOp::KeyOps(cmd) = op {
-      return self.key_ops_cmd(access, cmd, args).await;
-    }
-    if let StorageOp::Sort(cmd) = op {
-      return self.sort_cmd(access, cmd, args).await;
-    }
-    if let StorageOp::Stream(cmd) = op {
-      return self.stream_cmd(cmd, access, args).await;
-    }
-    if let StorageOp::StreamGroup(cmd) = op {
-      return self.stream_group_cmd(cmd, access, args).await;
-    }
-    if let StorageOp::Geo(cmd) = op {
-      return self.geo_cmd(access, cmd, args).await;
-    }
-    if let StorageOp::Hash(cmd) = op {
-      return self.hash_ops(cmd, args).await;
-    }
-    if let StorageOp::HashTtl(cmd) = op {
-      return self.hash_ttl(cmd, args).await;
-    }
-    if let StorageOp::ListMove(cmd) = op {
-      return self.list_move_cmd(access, cmd, args).await;
-    }
-    if let StorageOp::ListOp(cmd) = op {
-      return self.list_op_cmd(cmd, args).await;
-    }
-    if let StorageOp::SetOps(cmd) = op {
-      return self.set_ops(access, cmd, args).await;
-    }
-    if let StorageOp::SetAlg(cmd) = op {
-      return self.set_alg(access, cmd, args).await;
-    }
-    if let StorageOp::ZsetAlg(cmd) = op {
-      return self.zset_alg(access, cmd, args).await;
-    }
-    if let StorageOp::ZsetOp(cmd) = op {
-      return self.zset_ops(access, cmd, args).await;
-    }
-    if let StorageOp::ZsetRange(cmd) = op {
-      return self.zset_range_cmd(access, cmd, args).await;
-    }
-    if let StorageOp::Coll(cmd) = op {
-      return self.collection(cmd, args).await;
-    }
-    if let StorageOp::Hll(cmd) = op {
-      return self.hll(access, cmd, args).await;
-    }
-    if let StorageOp::StringRange(cmd) = op {
-      return self.string_range_cmd(cmd, args).await;
-    }
-    if matches!(op, StorageOp::Mset) {
-      for [raw, value] in args.as_chunks::<2>().0 {
-        self.put(key(self.head, raw.as_bytes()), pack(value.as_bytes(), 0))?;
-      }
-      return Ok(Reply::status(OK));
-    }
-    if let StorageOp::Multi(multi) = op {
-      let mut keys: Vec<_> = args.iter().map(|a| key(self.head, a.as_bytes())).collect();
-      if write {
-        keys.sort_unstable();
-        keys.dedup();
-      }
-      let refs: Vec<_> = keys.iter().map(Vec::as_slice).collect();
-      let values = self.txn.batch_get(&refs, None).await?;
-      if matches!(multi, MultiOp::Mget) {
-        return values
-          .into_iter()
-          .map(|v| bulk(v, self.now))
-          .collect::<Result<_>>()
-          .map(Reply::Array);
-      }
-      let mut count = 0;
-      for (k, value) in keys.into_iter().zip(values) {
-        if let Some(v) = value
-          && live(&v, self.now)?
-        {
-          if matches!(multi, MultiOp::Del) {
-            let (expiry, ..) = split(&v)?;
-            self.delete_expire_index(&k, expiry)?;
-            self.delete(k)?;
-          }
-          count += 1;
-        }
-      }
-      return Ok(Reply::Integer(count));
-    }
-    let first = args.first().ok_or(SYNTAX)?;
-    let k = key(self.head, first.as_bytes());
-    if matches!(op, StorageOp::Set) {
-      return self.exec_set_ext(k, args).await;
-    }
-    let old = self.txn.get(&k, None).await?;
-    if matches!(op, StorageOp::Get) {
-      return Ok(
-        live_string(old.as_deref(), self.now)?
-          .map_or(Reply::NullBulk, |body| Reply::Bulk(body.to_vec())),
-      );
-    }
-    let value = old
-      .as_deref()
-      .map(split)
-      .transpose()?
-      .filter(|(expires, ..)| *expires == 0 || *expires > self.now);
     match op {
-      StorageOp::Incr(incr) => self.incr_cmd(incr, k, value, args).await,
-      StorageOp::Get
-      | StorageOp::Set
-      | StorageOp::Mset
-      | StorageOp::MsetEx
-      | StorageOp::MsetNx
-      | StorageOp::Lcs
-      | StorageOp::Expire(_)
-      | StorageOp::ExpireQuery(_)
-      | StorageOp::Multi(_)
-      | StorageOp::Coll(_)
-      | StorageOp::Dump(_)
-      | StorageOp::Geo(_)
-      | StorageOp::Hash(_)
-      | StorageOp::HashTtl(_)
-      | StorageOp::KeyOps(_)
-      | StorageOp::ListMove(_)
-      | StorageOp::ListOp(_)
-      | StorageOp::SetAlg(_)
-      | StorageOp::SetOps(_)
-      | StorageOp::Sort(_)
-      | StorageOp::Stream(_)
-      | StorageOp::StreamGroup(_)
-      | StorageOp::ZsetAlg(_)
-      | StorageOp::ZsetOp(_)
-      | StorageOp::ZsetRange(_)
-      | StorageOp::Bit(_)
-      | StorageOp::Hll(_)
-      | StorageOp::PathHash(_)
-      | StorageOp::StringCond(_)
-      | StorageOp::StringRange(_) => Err(UNSUPPORTED),
+      StorageOp::Expire(cmd) => self.expire_cmd(cmd, args).await,
+      StorageOp::ExpireQuery(cmd) => self.expire_query_cmd(cmd, args).await,
+      StorageOp::MsetNx => self.msetnx(access, args).await,
+      StorageOp::MsetEx => self.msetex(access, args).await,
+      StorageOp::Lcs => self.lcs(access, args, abort).await,
+      StorageOp::PathHash(cmd) => self.pathhash(cmd, args).await,
+      StorageOp::Bit(cmd) => self.bit_cmd(cmd, access, args).await,
+      StorageOp::StringCond(cmd) => self.string_cond_cmd(cmd, args).await,
+      StorageOp::Dump(cmd) => self.dump_cmd(cmd, args).await,
+      StorageOp::KeyOps(cmd) => self.key_ops_cmd(access, cmd, args).await,
+      StorageOp::Sort(cmd) => self.sort_cmd(access, cmd, args).await,
+      StorageOp::Stream(cmd) => self.stream_cmd(cmd, access, args).await,
+      StorageOp::StreamGroup(cmd) => self.stream_group_cmd(cmd, access, args).await,
+      StorageOp::Geo(cmd) => self.geo_cmd(access, cmd, args).await,
+      StorageOp::Hash(cmd) => self.hash_ops(cmd, args).await,
+      StorageOp::HashTtl(cmd) => self.hash_ttl(cmd, args).await,
+      StorageOp::ListMove(cmd) => self.list_move_cmd(access, cmd, args).await,
+      StorageOp::ListOp(cmd) => self.list_op_cmd(cmd, args).await,
+      StorageOp::SetOps(cmd) => self.set_ops(access, cmd, args).await,
+      StorageOp::SetAlg(cmd) => self.set_alg(access, cmd, args).await,
+      StorageOp::ZsetAlg(cmd) => self.zset_alg(access, cmd, args).await,
+      StorageOp::ZsetOp(cmd) => self.zset_ops(access, cmd, args).await,
+      StorageOp::ZsetRange(cmd) => self.zset_range_cmd(access, cmd, args).await,
+      StorageOp::Coll(cmd) => self.collection(cmd, args).await,
+      StorageOp::Hll(cmd) => self.hll(access, cmd, args).await,
+      StorageOp::StringRange(cmd) => self.string_range_cmd(cmd, args).await,
+      StorageOp::Mset => {
+        for [raw, value] in args.as_chunks::<2>().0 {
+          self.put(key(self.head, raw.as_bytes()), pack(value.as_bytes(), 0))?;
+        }
+        Ok(Reply::status(OK))
+      }
+      StorageOp::Multi(multi) => {
+        let mut keys: Vec<_> = args.iter().map(|a| key(self.head, a.as_bytes())).collect();
+        if write {
+          keys.sort_unstable();
+          keys.dedup();
+        }
+        let refs: Vec<_> = keys.iter().map(Vec::as_slice).collect();
+        let values = self.txn.batch_get(&refs, None).await?;
+        if matches!(multi, MultiOp::Mget) {
+          return values
+            .into_iter()
+            .map(|v| bulk(v, self.now))
+            .collect::<Result<_>>()
+            .map(Reply::Array);
+        }
+        let mut count = 0;
+        for (k, value) in keys.into_iter().zip(values) {
+          if let Some(v) = value
+            && live(&v, self.now)?
+          {
+            if matches!(multi, MultiOp::Del) {
+              let (expiry, ..) = split(&v)?;
+              self.delete_expire_index(&k, expiry)?;
+              self.delete(k)?;
+            }
+            count += 1;
+          }
+        }
+        Ok(Reply::Integer(count))
+      }
+      StorageOp::Set => {
+        let first = args.first().ok_or(SYNTAX)?;
+        let k = key(self.head, first.as_bytes());
+        self.exec_set_ext(k, args).await
+      }
+      StorageOp::Get => {
+        let first = args.first().ok_or(SYNTAX)?;
+        let k = key(self.head, first.as_bytes());
+        let old = self.txn.get(&k, None).await?;
+        Ok(
+          live_string(old.as_deref(), self.now)?
+            .map_or(Reply::NullBulk, |body| Reply::Bulk(body.to_vec())),
+        )
+      }
+      StorageOp::Incr(incr) => {
+        let first = args.first().ok_or(SYNTAX)?;
+        let k = key(self.head, first.as_bytes());
+        let old = self.txn.get(&k, None).await?;
+        let value = old
+          .as_deref()
+          .map(split)
+          .transpose()?
+          .filter(|(expires, ..)| *expires == 0 || *expires > self.now);
+        self.incr_cmd(incr, k, value, args).await
+      }
     }
   }
 }

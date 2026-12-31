@@ -5,13 +5,13 @@ use core::{
   cell::OnceCell,
   cmp::Ordering,
   future::{Future, poll_fn},
-  ops::Deref,
+  mem,
   pin::Pin,
   task::{Context, Poll},
 };
 use std::collections::BTreeMap;
 
-use anydb_kv_format::{BlockHandle, EntryKind, FilterKeyDomain, SstIndexRef, SstMeta};
+use anydb_kv_format::{BlockHandle, DataBlock, EntryKind, FilterKeyDomain, SstIndexRef, SstMeta};
 use anydb_spi_cache::{BlockCache, BlockKind, CacheHint};
 use anydb_spi_obj::{ObjKey, ObjStore};
 use hio_exec::try_now_ns;
@@ -43,18 +43,21 @@ struct SlotMeta {
   block_idx: usize,
 }
 
+struct SstStreamingState<C: BlockCache> {
+  blocks: Vec<(BlockHandle, Vec<u8>)>,
+  next_decode_idx: usize,
+  next_prefetch_idx: usize,
+  ready_slots: ReadySlots<C>,
+  in_flight_cnt: usize,
+  coalesced_buf: BTreeMap<usize, BlockSlice<C::Block>>,
+  cur_block: Option<(DataBlock, Vec<u8>, usize)>,
+  cur_entries: Vec<DecodedEntry>,
+  cur_pos: usize,
+}
+
 enum SstCursorState<C: BlockCache> {
   Unopened,
-  Streaming {
-    blocks: Vec<(BlockHandle, Vec<u8>)>,
-    next_decode_idx: usize,
-    next_prefetch_idx: usize,
-    ready_slots: ReadySlots<C>,
-    in_flight_cnt: usize,
-    coalesced_buf: BTreeMap<usize, BlockSlice<C::Block>>,
-    cur_entries: Vec<DecodedEntry>,
-    cur_pos: usize,
-  },
+  Streaming(Box<SstStreamingState<C>>),
   Exhausted,
 }
 
@@ -103,65 +106,24 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
   }
 
   pub(super) fn peek_next_key(&self) -> Option<Vec<u8>> {
-    let SstCursorState::Streaming {
-      blocks,
-      next_decode_idx,
-      cur_entries,
-      cur_pos,
-      ..
-    } = &self.state
-    else {
+    let SstCursorState::Streaming(st) = &self.state else {
       return None;
     };
-    if let Some((key, _)) = cur_entries.get(*cur_pos) {
+    if let Some((key, _)) = st.cur_entries.get(st.cur_pos) {
       return Some(key.clone());
     }
-    blocks
-      .get(*next_decode_idx)
+    if let Some((_, resume_key, _)) = &st.cur_block {
+      return Some(resume_key.clone());
+    }
+    st.blocks
+      .get(st.next_decode_idx)
       .map(|(_, bound_key)| bound_key.clone())
   }
 
   async fn open_stream(&mut self, obj_key_cell: &OnceCell<ObjKey>) -> LsmResult<()> {
     let parsed_key = sst_obj_key(self.engine.shard_id(), self.meta)?;
     let obj_key = obj_key_cell.get_or_init(|| parsed_key);
-    let (footer, tail_meta) = self.engine.fetch_footer(obj_key, self.meta).await?;
-    let mut filter_raw: Option<BlockSlice<C::Block>> =
-      tail_meta.filter.map(BlockSlice::BypassPayload);
-    let mut index_raw: Option<BlockSlice<C::Block>> =
-      tail_meta.index.map(BlockSlice::BypassPayload);
-    if filter_raw.is_none() || index_raw.is_none() {
-      let mut meta_reqs: Vec<(usize, BlockHandle, BlockKind)> = Vec::with_capacity(2);
-      if filter_raw.is_none() {
-        meta_reqs.push((
-          0_usize,
-          BlockHandle {
-            off: footer.filter_off,
-            len: footer.filter_len,
-          },
-          BlockKind::Filter,
-        ));
-      }
-      if index_raw.is_none() {
-        meta_reqs.push((
-          1_usize,
-          BlockHandle {
-            off: footer.index_off,
-            len: footer.index_len,
-          },
-          BlockKind::Index,
-        ));
-      }
-      let mut meta_blocks =
-        fetch_coalesced_meta(self.engine, obj_key, self.meta.sst_id, &meta_reqs).await?;
-      if filter_raw.is_none() {
-        filter_raw = meta_blocks.remove(&0);
-      }
-      if index_raw.is_none() {
-        index_raw = meta_blocks.remove(&1);
-      }
-    }
-    let filter_raw =
-      filter_raw.ok_or_else(|| LsmErr::Obj(Box::from("missing coalesced SST filter block")))?;
+    let (filter_raw, index_raw) = fetch_sst_filter_index(self.engine, obj_key, self.meta).await?;
     let filter = decode_filter_slice(&filter_raw)?;
     if filter.key_domain() == self.domain {
       if let Some((pfx, pfx_hash)) = self.point_prefix
@@ -191,8 +153,6 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
       }
     }
 
-    let index_raw =
-      index_raw.ok_or_else(|| LsmErr::Obj(Box::from("missing coalesced SST index block")))?;
     let mut part_handles = Vec::new();
     let mut flat_blocks = Vec::new();
     let is_partitioned = {
@@ -248,32 +208,27 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
       }
     }
 
-    self.state = SstCursorState::Streaming {
+    self.state = SstCursorState::Streaming(Box::new(SstStreamingState {
       blocks,
       next_decode_idx: 0,
       next_prefetch_idx: 0,
       ready_slots: array::from_fn(|_| None),
       in_flight_cnt: 0,
       coalesced_buf: BTreeMap::new(),
+      cur_block: None,
       cur_entries: Vec::new(),
       cur_pos: 0,
-    };
+    }));
     Ok(())
   }
 
   async fn next_coalesced_block(&mut self, obj_key: &ObjKey) -> LsmResult<BlockSlice<C::Block>> {
-    let SstCursorState::Streaming {
-      blocks,
-      next_decode_idx,
-      coalesced_buf,
-      ..
-    } = &mut self.state
-    else {
+    let SstCursorState::Streaming(st) = &mut self.state else {
       return Err(LsmErr::Obj(Box::from("invalid SST stream state")));
     };
-    let cur_idx = *next_decode_idx;
-    if let Some(blk) = coalesced_buf.remove(&cur_idx) {
-      *next_decode_idx += 1;
+    let cur_idx = st.next_decode_idx;
+    if let Some(blk) = st.coalesced_buf.remove(&cur_idx) {
+      st.next_decode_idx += 1;
       return Ok(blk);
     }
     let lookahead = self.opts.limit.clamp(1, COALESCE_LOOKAHEAD_BLOCKS);
@@ -281,7 +236,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
       self.engine,
       obj_key,
       self.meta.sst_id,
-      blocks,
+      &st.blocks,
       DataWindowReq {
         head_idx: cur_idx,
         lookahead,
@@ -292,8 +247,8 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
     let head = fetched
       .remove(&cur_idx)
       .ok_or_else(|| LsmErr::Obj(Box::from("missing head SST coalesced block")))?;
-    coalesced_buf.extend(fetched);
-    *next_decode_idx += 1;
+    st.coalesced_buf.extend(fetched);
+    st.next_decode_idx += 1;
     Ok(head)
   }
 }
@@ -327,15 +282,11 @@ impl<'w, Fut, F> PrefetchWindow<'w, Fut, F> {
         continue;
       }
       // Only steal lookahead depth >= 2 so demand heads (including prefetch_blocks == 0) stay pinned.
-      if let SstCursorState::Streaming {
-        next_decode_idx,
-        next_prefetch_idx,
-        ..
-      } = &sst_streams[meta.stream_idx].state
-        && *next_prefetch_idx > *next_decode_idx + 1
-        && meta.block_idx + 1 == *next_prefetch_idx
+      if let SstCursorState::Streaming(st) = &sst_streams[meta.stream_idx].state
+        && st.next_prefetch_idx > st.next_decode_idx + 1
+        && meta.block_idx + 1 == st.next_prefetch_idx
       {
-        let dist = meta.block_idx - *next_decode_idx;
+        let dist = meta.block_idx - st.next_decode_idx;
         if best.is_none_or(|(_, _, best_dist)| dist > best_dist) {
           best = Some((slot_i, meta.stream_idx, dist));
         }
@@ -344,14 +295,9 @@ impl<'w, Fut, F> PrefetchWindow<'w, Fut, F> {
     let (slot_i, victim_stream, _) = best?;
     self.slots[slot_i].as_mut().set(None);
     self.meta[slot_i] = None;
-    if let SstCursorState::Streaming {
-      next_prefetch_idx,
-      in_flight_cnt,
-      ..
-    } = &mut sst_streams[victim_stream].state
-    {
-      *next_prefetch_idx = next_prefetch_idx.saturating_sub(1);
-      *in_flight_cnt = in_flight_cnt.saturating_sub(1);
+    if let SstCursorState::Streaming(st) = &mut sst_streams[victim_stream].state {
+      st.next_prefetch_idx = st.next_prefetch_idx.saturating_sub(1);
+      st.in_flight_cnt = st.in_flight_cnt.saturating_sub(1);
     }
     Some(slot_i)
   }
@@ -375,23 +321,20 @@ impl<'w, Fut, F> PrefetchWindow<'w, Fut, F> {
     };
     loop {
       let (handle, b_idx, need_head) = {
-        let SstCursorState::Streaming {
-          blocks,
-          next_decode_idx,
-          next_prefetch_idx,
-          ..
-        } = &sst_streams[stream_idx].state
-        else {
+        let SstCursorState::Streaming(st) = &sst_streams[stream_idx].state else {
           break;
         };
-        let target_end = next_decode_idx.saturating_add(window_cap).min(blocks.len());
-        if *next_prefetch_idx >= target_end {
+        let target_end = st
+          .next_decode_idx
+          .saturating_add(window_cap)
+          .min(st.blocks.len());
+        if st.next_prefetch_idx >= target_end {
           break;
         }
         (
-          blocks[*next_prefetch_idx].0,
-          *next_prefetch_idx,
-          *next_prefetch_idx == *next_decode_idx,
+          st.blocks[st.next_prefetch_idx].0,
+          st.next_prefetch_idx,
+          st.next_prefetch_idx == st.next_decode_idx,
         )
       };
 
@@ -413,14 +356,9 @@ impl<'w, Fut, F> PrefetchWindow<'w, Fut, F> {
         block_idx: b_idx,
       });
       mark_new[slot_i] = true;
-      if let SstCursorState::Streaming {
-        next_prefetch_idx,
-        in_flight_cnt,
-        ..
-      } = &mut sst_streams[stream_idx].state
-      {
-        *next_prefetch_idx += 1;
-        *in_flight_cnt += 1;
+      if let SstCursorState::Streaming(st) = &mut sst_streams[stream_idx].state {
+        st.next_prefetch_idx += 1;
+        st.in_flight_cnt += 1;
       }
     }
   }
@@ -443,18 +381,12 @@ impl<'w, Fut, F> PrefetchWindow<'w, Fut, F> {
     if let Poll::Ready(val) = fut.poll(cx) {
       self.slots[slot_i].as_mut().set(None);
       self.meta[slot_i] = None;
-      if let SstCursorState::Streaming {
-        next_decode_idx,
-        ready_slots,
-        in_flight_cnt,
-        ..
-      } = &mut sst_streams[meta.stream_idx].state
-      {
-        *in_flight_cnt = in_flight_cnt.saturating_sub(1);
-        if let Some(off) = meta.block_idx.checked_sub(*next_decode_idx)
-          && off < ready_slots.len()
+      if let SstCursorState::Streaming(st) = &mut sst_streams[meta.stream_idx].state {
+        st.in_flight_cnt = st.in_flight_cnt.saturating_sub(1);
+        if let Some(off) = meta.block_idx.checked_sub(st.next_decode_idx)
+          && off < st.ready_slots.len()
         {
-          ready_slots[off] = Some(val);
+          st.ready_slots[off] = Some(val);
         }
       }
       return true;
@@ -466,19 +398,14 @@ impl<'w, Fut, F> PrefetchWindow<'w, Fut, F> {
     sst_streams: &mut [SstStream<'_, O, D, C>],
     stream_idx: usize,
   ) -> Option<LsmResult<BlockSlice<C::Block>>> {
-    let SstCursorState::Streaming {
-      next_decode_idx,
-      ready_slots,
-      ..
-    } = &mut sst_streams[stream_idx].state
-    else {
+    let SstCursorState::Streaming(st) = &mut sst_streams[stream_idx].state else {
       return None;
     };
-    let res = ready_slots[0].take()?;
+    let res = st.ready_slots[0].take()?;
     for i in 0..MAX_PREFETCH_BLOCKS - 1 {
-      ready_slots[i] = ready_slots[i + 1].take();
+      st.ready_slots[i] = st.ready_slots[i + 1].take();
     }
-    *next_decode_idx += 1;
+    st.next_decode_idx += 1;
     Some(res)
   }
 
@@ -546,6 +473,10 @@ where
   Fut: Future<Output = LsmResult<BlockSlice<C::Block>>>,
 {
   loop {
+    let (domain, start, end, opts) = {
+      let s = &sst_streams[stream_idx];
+      (s.domain, s.start, s.end, s.opts)
+    };
     match &mut sst_streams[stream_idx].state {
       SstCursorState::Exhausted => return Ok(StepResult::Exhausted),
       SstCursorState::Unopened => {
@@ -556,19 +487,26 @@ where
           return Ok(StepResult::Exhausted);
         }
       }
-      SstCursorState::Streaming {
-        blocks,
-        next_decode_idx,
-        cur_entries,
-        cur_pos,
-        ..
-      } => {
-        if *cur_pos < cur_entries.len() {
-          let (key, val) = cur_entries[*cur_pos].clone();
-          *cur_pos += 1;
+      SstCursorState::Streaming(st) => {
+        if st.cur_pos < st.cur_entries.len() {
+          let (key, val) = mem::take(&mut st.cur_entries[st.cur_pos]);
+          st.cur_pos += 1;
           return Ok(StepResult::ReadyEntry { key, val });
         }
-        if *next_decode_idx >= blocks.len() {
+        if let Some((block, resume_key, batch_lim)) = st.cur_block.take() {
+          let (entries, next_resume) =
+            decode_filtered_block(domain, &block, (&resume_key, end), false, batch_lim)?;
+          if let Some(next_key) = next_resume {
+            st.cur_block = Some((block, next_key, batch_lim.saturating_mul(2)));
+          }
+          if !entries.is_empty() {
+            st.cur_entries = entries;
+            st.cur_pos = 0;
+            return Ok(StepResult::Advanced);
+          }
+          continue;
+        }
+        if st.next_decode_idx >= st.blocks.len() {
           sst_streams[stream_idx].state = SstCursorState::Exhausted;
           return Ok(StepResult::Exhausted);
         }
@@ -583,55 +521,50 @@ where
         } else {
           window.next_block(sst_streams, stream_idx).await?
         };
-        let entries = {
-          let stream = &sst_streams[stream_idx];
-          let entries = decode_filtered_block(
-            stream.domain,
-            &block_raw,
-            stream.start,
-            stream.end,
-            stream.opts.reverse,
-          )?;
-          let elapsed_ns = try_now_ns().unwrap_or(t0).saturating_sub(t0);
-          record_tier_read(
-            &stream.engine.inner.tier_stats,
-            stream.meta.level,
-            &block_raw,
-            elapsed_ns,
-          );
-          entries
-        };
-        if !entries.is_empty() {
-          if let SstCursorState::Streaming {
-            cur_entries,
-            cur_pos,
-            ..
-          } = &mut sst_streams[stream_idx].state
-          {
-            *cur_entries = entries;
-            *cur_pos = 0;
+        let block = decode_data_slice(&block_raw)?;
+        let elapsed_ns = try_now_ns().unwrap_or(t0).saturating_sub(t0);
+        record_tier_read(
+          &sst_streams[stream_idx].engine.inner.tier_stats,
+          sst_streams[stream_idx].meta.level,
+          &block_raw,
+          elapsed_ns,
+        );
+        let limit = opts.limit.max(1);
+        let (entries, next_resume) =
+          decode_filtered_block(domain, &block, (start, end), opts.reverse, limit)?;
+        let resume = next_resume.map(|key| (block, key, limit.saturating_mul(2)));
+        if let SstCursorState::Streaming(st) = &mut sst_streams[stream_idx].state {
+          st.cur_block = resume;
+          if !entries.is_empty() {
+            st.cur_entries = entries;
+            st.cur_pos = 0;
+            return Ok(StepResult::Advanced);
           }
-          return Ok(StepResult::Advanced);
         }
       }
     }
   }
 }
 
-fn decode_filtered_block<B: Deref<Target = [u8]>>(
+pub(super) fn decode_filtered_block(
   domain: FilterKeyDomain,
-  block_raw: &BlockSlice<B>,
-  start: &[u8],
-  end: &[u8],
+  block: &DataBlock,
+  range: (&[u8], &[u8]),
   reverse: bool,
-) -> LsmResult<Vec<DecodedEntry>> {
-  let block = decode_data_slice(block_raw)?;
+  limit: usize,
+) -> LsmResult<(Vec<DecodedEntry>, Option<Vec<u8>>)> {
+  let (start, end) = range;
   let mut cursor = if start.is_empty() {
     block.cursor()
   } else {
     block.seek_with_cmp(start, |a, b| domain.cmp_keys(a, b))
   };
-  let mut out = Vec::new();
+  let cap = if reverse { usize::MAX } else { limit.max(1) };
+  let mut out = if cap < usize::MAX {
+    Vec::with_capacity(cap.min(64))
+  } else {
+    Vec::new()
+  };
   while cursor.valid() {
     let (key, kind, val) = cursor.entry()?;
     if !start.is_empty() && compare_domain_keys(domain, key, start) == Ordering::Less {
@@ -642,6 +575,9 @@ fn decode_filtered_block<B: Deref<Target = [u8]>>(
     }
     if !end.is_empty() && compare_domain_keys(domain, key, end) != Ordering::Less {
       break;
+    }
+    if out.len() >= cap {
+      return Ok((out, Some(key.to_vec())));
     }
     let val = match kind {
       EntryKind::Put => Some(val.to_vec()),
@@ -655,12 +591,12 @@ fn decode_filtered_block<B: Deref<Target = [u8]>>(
   if reverse {
     out.reverse();
   }
-  Ok(out)
+  Ok((out, None))
 }
 
-type LeafBlockBound = (BlockHandle, Vec<u8>, Vec<u8>);
+pub(super) type LeafBlockBound = (BlockHandle, Vec<u8>, Vec<u8>);
 
-fn collect_leaf_entries(
+pub(super) fn collect_leaf_entries(
   domain: FilterKeyDomain,
   index: &SstIndexRef<'_>,
   start: &[u8],
@@ -694,6 +630,53 @@ fn collect_leaf_entries(
     }
   }
   Ok(())
+}
+
+/// Loads the SST filter and root index blocks via tail-meta shortcut or coalesced metadata fetch.
+pub(super) async fn fetch_sst_filter_index<O: ObjStore, D, C: BlockCache>(
+  engine: &LsmEngine<O, D, C>,
+  obj_key: &ObjKey,
+  meta: &SstMeta,
+) -> LsmResult<(BlockSlice<C::Block>, BlockSlice<C::Block>)> {
+  let (footer, tail_meta) = engine.fetch_footer(obj_key, meta).await?;
+  let mut filter_raw: Option<BlockSlice<C::Block>> =
+    tail_meta.filter.map(BlockSlice::BypassPayload);
+  let mut index_raw: Option<BlockSlice<C::Block>> = tail_meta.index.map(BlockSlice::BypassPayload);
+  if filter_raw.is_none() || index_raw.is_none() {
+    let mut meta_reqs: Vec<(usize, BlockHandle, BlockKind)> = Vec::with_capacity(2);
+    if filter_raw.is_none() {
+      meta_reqs.push((
+        0_usize,
+        BlockHandle {
+          off: footer.filter_off,
+          len: footer.filter_len,
+        },
+        BlockKind::Filter,
+      ));
+    }
+    if index_raw.is_none() {
+      meta_reqs.push((
+        1_usize,
+        BlockHandle {
+          off: footer.index_off,
+          len: footer.index_len,
+        },
+        BlockKind::Index,
+      ));
+    }
+    let mut meta_blocks = fetch_coalesced_meta(engine, obj_key, meta.sst_id, &meta_reqs).await?;
+    if filter_raw.is_none() {
+      filter_raw = meta_blocks.remove(&0);
+    }
+    if index_raw.is_none() {
+      index_raw = meta_blocks.remove(&1);
+    }
+  }
+  let filter_raw =
+    filter_raw.ok_or_else(|| LsmErr::Obj(Box::from("missing coalesced SST filter block")))?;
+  let index_raw =
+    index_raw.ok_or_else(|| LsmErr::Obj(Box::from("missing coalesced SST index block")))?;
+  Ok((filter_raw, index_raw))
 }
 
 pub(crate) fn sst_overlaps(

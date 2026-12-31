@@ -10,7 +10,7 @@ use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjData, ObjErr, ObjKey, ObjStore, R
 use crc32c_simd::crc32c;
 use ec_stripe::EcErr;
 use hio_exec::join_wave;
-use probe::{SubsetProbe, VerifiedSubsetReq, find_verified_subset};
+use probe::{ExcludeProbeReq, SubsetProbe, VerifiedSubsetReq, find_verified_subset};
 
 use crate::{
   catalog::make_chunk_shard_key,
@@ -267,9 +267,11 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let found_corrupt = self.flag_corrupt_excluded_drives(
       target,
       &mut shard_li,
-      &present,
-      &chosen,
-      chunk,
+      ExcludeProbeReq {
+        present: &present,
+        chosen: &chosen,
+        chunk,
+      },
       &mut probe,
     );
     if found_corrupt || present.len() < total_slots {

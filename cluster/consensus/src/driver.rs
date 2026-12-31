@@ -557,6 +557,18 @@ impl<L: DurableLog> WitnessDriver<L> {
     self.replica.tick_now()
   }
 
+  /// Returns this replica's monotonically increasing startup incarnation.
+  #[inline]
+  pub const fn incarnation(&self) -> u64 {
+    self.replica.incarnation()
+  }
+
+  /// Returns the monotonically increasing committed voter configuration epoch.
+  #[inline]
+  pub const fn cfg_epoch(&self) -> u64 {
+    self.replica.committed_cfg().cfg_epoch
+  }
+
   /// Returns the sorted current witness voter list.
   #[inline]
   pub fn member_li(&self) -> &[NodeId] {

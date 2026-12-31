@@ -118,12 +118,67 @@ macro_rules! dispatch_kv_op {
       res
     } else {
       $self
-        .forward_chan($tx_li, core, $shard, $cap, $make_cmd, $missing_reply)
+        .forward_chan(
+          $tx_li,
+          routing::ForwardTarget {
+            core,
+            shard: $shard,
+            pool_cap: $cap,
+          },
+          $make_cmd,
+          $missing_reply,
+        )
         .await
     };
     $self.maybe_request_fenced_reopen($shard, core, &res);
     res
   }};
+}
+
+macro_rules! dispatch_txn_read_pair {
+  ($owned:ident / $ref_fn:ident($req_ty:ty) -> $resp_ty:ty, $local_ref:ident, $cmd:ident, $cap:expr) => {
+    async fn $owned(
+      &self,
+      shard: ShardId,
+      epoch: Option<Epoch>,
+      req: $req_ty,
+    ) -> CoreKvRes<$resp_ty> {
+      dispatch_kv_op!(
+        self,
+        shard,
+        self.local_store.$local_ref(shard, epoch, &req),
+        &self.kv_tx_li,
+        $cap,
+        |reply| CoreKvCmd::$cmd {
+          shard,
+          epoch,
+          req,
+          reply
+        }
+      )
+    }
+
+    async fn $ref_fn(
+      &self,
+      shard: ShardId,
+      epoch: Option<Epoch>,
+      req: &$req_ty,
+    ) -> CoreKvRes<$resp_ty> {
+      dispatch_kv_op!(
+        self,
+        shard,
+        self.local_store.$local_ref(shard, epoch, req),
+        &self.kv_tx_li,
+        $cap,
+        |reply| CoreKvCmd::$cmd {
+          shard,
+          epoch,
+          req: req.clone(),
+          reply
+        }
+      )
+    }
+  };
 }
 
 impl KvLocalStore for NodeCoreKvDispatch {
@@ -316,46 +371,18 @@ impl KvLocalStore for NodeCoreKvDispatch {
       _ => committed
     )
   }
-  async fn txn_get(
-    &self,
-    shard: ShardId,
-    epoch: Option<Epoch>,
-    req: KvTxnGetReq,
-  ) -> CoreKvRes<KvTxnGetResp> {
-    dispatch_kv_op!(
-      self,
-      shard,
-      self.local_store.txn_get(shard, epoch, req),
-      &self.kv_tx_li,
-      HOT_REPLY_POOL_CAP,
-      |reply| CoreKvCmd::TxnGet {
-        shard,
-        epoch,
-        req,
-        reply
-      }
-    )
-  }
-  async fn txn_batch_get(
-    &self,
-    shard: ShardId,
-    epoch: Option<Epoch>,
-    req: KvTxnBatchGetReq,
-  ) -> CoreKvRes<KvTxnBatchGetResp> {
-    dispatch_kv_op!(
-      self,
-      shard,
-      self.local_store.txn_batch_get(shard, epoch, req),
-      &self.kv_tx_li,
-      HOT_REPLY_POOL_CAP,
-      |reply| CoreKvCmd::TxnBatchGet {
-        shard,
-        epoch,
-        req,
-        reply
-      }
-    )
-  }
+  dispatch_txn_read_pair!(
+    txn_get / txn_get_ref(KvTxnGetReq) -> KvTxnGetResp,
+    txn_get_ref,
+    TxnGet,
+    HOT_REPLY_POOL_CAP
+  );
+  dispatch_txn_read_pair!(
+    txn_batch_get / txn_batch_get_ref(KvTxnBatchGetReq) -> KvTxnBatchGetResp,
+    txn_batch_get_ref,
+    TxnBatchGet,
+    HOT_REPLY_POOL_CAP
+  );
   async fn txn_single_commit(
     &self,
     shard: ShardId,
@@ -382,26 +409,12 @@ impl KvLocalStore for NodeCoreKvDispatch {
       notify_ok
     )
   }
-  async fn txn_scan(
-    &self,
-    shard: ShardId,
-    epoch: Option<Epoch>,
-    req: KvTxnScanReq,
-  ) -> CoreKvRes<KvTxnScanResp> {
-    dispatch_kv_op!(
-      self,
-      shard,
-      self.local_store.txn_scan(shard, epoch, req),
-      &self.kv_tx_li,
-      HOT_REPLY_POOL_CAP,
-      |reply| CoreKvCmd::TxnScan {
-        shard,
-        epoch,
-        req,
-        reply
-      }
-    )
-  }
+  dispatch_txn_read_pair!(
+    txn_scan / txn_scan_ref(KvTxnScanReq) -> KvTxnScanResp,
+    txn_scan_ref,
+    TxnScan,
+    HOT_REPLY_POOL_CAP
+  );
   async fn txn_lock(
     &self,
     shard: ShardId,
@@ -566,64 +579,23 @@ impl KvLocalStore for NodeCoreKvDispatch {
     )
   }
 
-  async fn txn_get_leased(
-    &self,
-    shard: ShardId,
-    epoch: Option<Epoch>,
-    req: KvTxnGetLeasedReq,
-  ) -> CoreKvRes<KvTxnGetResp> {
-    dispatch_kv_op!(
-      self,
-      shard,
-      self.local_store.txn_get_leased(shard, epoch, req),
-      &self.kv_tx_li,
-      HOT_REPLY_POOL_CAP,
-      |reply| CoreKvCmd::TxnGetLeased {
-        shard,
-        epoch,
-        req,
-        reply
-      }
-    )
-  }
-  async fn txn_batch_get_leased(
-    &self,
-    shard: ShardId,
-    epoch: Option<Epoch>,
-    req: KvTxnBatchGetLeasedReq,
-  ) -> CoreKvRes<KvTxnBatchGetLeasedResp> {
-    dispatch_kv_op!(
-      self,
-      shard,
-      self.local_store.txn_batch_get_leased(shard, epoch, req),
-      &self.kv_tx_li,
-      COLD_REPLY_POOL_CAP,
-      |reply| CoreKvCmd::TxnBatchGetLeased {
-        shard,
-        epoch,
-        req,
-        reply
-      }
-    )
-  }
-  async fn txn_scan_leased(
-    &self,
-    shard: ShardId,
-    epoch: Option<Epoch>,
-    req: KvTxnScanLeasedReq,
-  ) -> CoreKvRes<KvTxnScanResp> {
-    dispatch_kv_op!(
-      self,
-      shard,
-      self.local_store.txn_scan_leased(shard, epoch, req),
-      &self.kv_tx_li,
-      HOT_REPLY_POOL_CAP,
-      |reply| CoreKvCmd::TxnScanLeased {
-        shard,
-        epoch,
-        req,
-        reply
-      }
-    )
-  }
+  dispatch_txn_read_pair!(
+    txn_get_leased / txn_get_leased_ref(KvTxnGetLeasedReq) -> KvTxnGetResp,
+    txn_get_leased_ref,
+    TxnGetLeased,
+    HOT_REPLY_POOL_CAP
+  );
+  dispatch_txn_read_pair!(
+    txn_batch_get_leased / txn_batch_get_leased_ref(KvTxnBatchGetLeasedReq)
+      -> KvTxnBatchGetLeasedResp,
+    txn_batch_get_leased_ref,
+    TxnBatchGetLeased,
+    COLD_REPLY_POOL_CAP
+  );
+  dispatch_txn_read_pair!(
+    txn_scan_leased / txn_scan_leased_ref(KvTxnScanLeasedReq) -> KvTxnScanResp,
+    txn_scan_leased_ref,
+    TxnScanLeased,
+    HOT_REPLY_POOL_CAP
+  );
 }

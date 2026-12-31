@@ -225,8 +225,7 @@ fn os5_26_small_sst_32k_opens_with_zero_head_and_single_get() {
       vec![SstMeta::new(
         1,
         0,
-        built.min_key,
-        built.max_key,
+        (built.min_key, built.max_key),
         sst_bytes as u64,
         built.entry_cnt,
         FilterKeyDomain::FullKey,
@@ -362,8 +361,7 @@ fn os5_26_large_4mib_256_blocks_coalesced_range_reads_le_8() {
       vec![SstMeta::new(
         1,
         0,
-        built.min_key,
-        built.max_key,
+        (built.min_key, built.max_key),
         sst_bytes as u64,
         built.entry_cnt,
         FilterKeyDomain::FullKey,
@@ -532,8 +530,7 @@ fn os5_26_large_filter_outside_tail_window_never_issues_8b_range_read() {
         SstMeta::new(
           1,
           0,
-          built.min_key.clone(),
-          built.max_key.clone(),
+          (built.min_key.clone(), built.max_key.clone()),
           built.bytes.len() as u64,
           built.entry_cnt,
           FilterKeyDomain::UserKeyPrefix,
@@ -541,8 +538,7 @@ fn os5_26_large_filter_outside_tail_window_never_issues_8b_range_read() {
         SstMeta::new(
           2,
           1,
-          built.min_key,
-          built.max_key,
+          (built.min_key, built.max_key),
           padded.len() as u64,
           built.entry_cnt,
           FilterKeyDomain::UserKeyPrefix,

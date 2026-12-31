@@ -40,7 +40,7 @@ use hio_dns::{
   dns_wire::{Message, QType, RCode, RData},
   load_system_cfg,
 };
-use hio_exec::{Either, select, sleep, spawn_local, timeout};
+use hio_exec::{Either, select, sleep, spawn_local, timeout, try_now_ns};
 use hio_smtp::{
   DkimSignMaterial, RcptSendResult, SmtpClient, SmtpClientCfg, SmtpError, SmtpOutboundSpi,
 };
@@ -53,6 +53,7 @@ use super::TenantMailBridge;
 use crate::error::{Error, Result};
 
 const MAX_AUTH_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const MIN_AUTH_DNS_SERVER_TIMEOUT: Duration = Duration::from_millis(200);
 const MAIL_OUTBOUND_IDLE_MIN: Duration = Duration::from_millis(200);
 const MAIL_OUTBOUND_IDLE_MAX: Duration = Duration::from_secs(5);
 const OUTBOX_IDLE_POLL_MS: u64 = 1_000;
@@ -88,7 +89,13 @@ impl HioAuthDnsSpi {
     }
     let core = hio::current_net_core();
     let nameserver_li = cfg.nameserver_li.clone();
-    let timeout = cfg.timeout;
+    let server_cnt = u32::try_from(nameserver_li.len())
+      .unwrap_or(u32::MAX)
+      .max(1);
+    let per_server_cap = (MAX_AUTH_DNS_TIMEOUT / server_cnt)
+      .max(MIN_AUTH_DNS_SERVER_TIMEOUT.min(MAX_AUTH_DNS_TIMEOUT));
+    let timeout = cfg.timeout.min(per_server_cap);
+    cfg.timeout = timeout;
     let resolver = Resolver::new(core.clone(), cfg);
     let client = DnsClient::new(core, timeout);
     Self {
@@ -102,35 +109,55 @@ impl HioAuthDnsSpi {
     if self.nameserver_li.is_empty() {
       return Err(AuthDnsErr::TempError);
     }
-    let query_all = async {
-      let mut last_err = AuthDnsErr::TempError;
-      for &server in &self.nameserver_li {
-        match self
-          .client
-          .query_at(server, name, qtype, QueryMode::Cached)
-          .await
-        {
-          Ok(msg) => match msg.header.rcode() {
-            Some(RCode::NxDomain) => return Err(AuthDnsErr::NotFound),
-            Some(RCode::NoError) => return Ok(msg),
-            Some(RCode::ServFail | RCode::Refused | RCode::NotImp | RCode::FormErr) | None => {
-              last_err = AuthDnsErr::TempError;
-            }
-          },
-          Err(err) => {
-            last_err = map_dns_err(err);
-            if last_err == AuthDnsErr::NotFound {
-              return Err(AuthDnsErr::NotFound);
-            }
+    let server_cnt = self.nameserver_li.len();
+    let overall_ns = u64::try_from(MAX_AUTH_DNS_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
+    let start_ns = try_now_ns().ok();
+    let mut last_err = AuthDnsErr::TempError;
+    for (idx, &server) in self.nameserver_li.iter().enumerate() {
+      let rem_servers = u32::try_from(server_cnt.saturating_sub(idx))
+        .unwrap_or(u32::MAX)
+        .max(1);
+      let rem_budget = match start_ns.and_then(|start| {
+        try_now_ns()
+          .ok()
+          .map(|now| overall_ns.saturating_sub(now.saturating_sub(start)))
+      }) {
+        Some(0) => break,
+        Some(left_ns) => Duration::from_nanos(left_ns),
+        None => {
+          let total_servers = u32::try_from(server_cnt).unwrap_or(u32::MAX).max(1);
+          MAX_AUTH_DNS_TIMEOUT / total_servers
+        }
+      };
+      // Split remaining budget across remaining nameservers so a blackholed
+      // primary never starves backup nameservers of a bounded attempt window.
+      let attempt_budget =
+        (rem_budget / rem_servers).max(MIN_AUTH_DNS_SERVER_TIMEOUT.min(rem_budget));
+      let outcome = timeout(
+        attempt_budget,
+        self.client.query_at(server, name, qtype, QueryMode::Cached),
+      )
+      .await;
+      match outcome {
+        Ok(Ok(msg)) => match msg.header.rcode() {
+          Some(RCode::NxDomain) => return Err(AuthDnsErr::NotFound),
+          Some(RCode::NoError) => return Ok(msg),
+          Some(RCode::ServFail | RCode::Refused | RCode::NotImp | RCode::FormErr) | None => {
+            last_err = AuthDnsErr::TempError;
+          }
+        },
+        Ok(Err(err)) => {
+          last_err = map_dns_err(err);
+          if last_err == AuthDnsErr::NotFound {
+            return Err(AuthDnsErr::NotFound);
           }
         }
+        Err(_) => {
+          last_err = AuthDnsErr::TempError;
+        }
       }
-      Err(last_err)
-    };
-    match timeout(MAX_AUTH_DNS_TIMEOUT, query_all).await {
-      Ok(res) => res,
-      Err(_) => Err(AuthDnsErr::TempError),
     }
+    Err(last_err)
   }
 }
 
@@ -167,11 +194,15 @@ impl AuthDnsSpi for HioAuthDnsSpi {
   }
 
   async fn lookup_a(&self, name: &str) -> CoreResult<Vec<Ipv4Addr>, AuthDnsErr> {
-    let addr_li = self
-      .resolver
-      .resolve_auto(name, AddrQType::A)
-      .await
-      .map_err(map_dns_err)?;
+    let addr_li = match timeout(
+      MAX_AUTH_DNS_TIMEOUT,
+      self.resolver.resolve_auto(name, AddrQType::A),
+    )
+    .await
+    {
+      Ok(res) => res.map_err(map_dns_err)?,
+      Err(_) => return Err(AuthDnsErr::TempError),
+    };
     let out: Vec<Ipv4Addr> = addr_li
       .into_iter()
       .filter_map(|ip| match ip {
@@ -187,11 +218,15 @@ impl AuthDnsSpi for HioAuthDnsSpi {
   }
 
   async fn lookup_aaaa(&self, name: &str) -> CoreResult<Vec<Ipv6Addr>, AuthDnsErr> {
-    let addr_li = self
-      .resolver
-      .resolve_auto(name, AddrQType::Aaaa)
-      .await
-      .map_err(map_dns_err)?;
+    let addr_li = match timeout(
+      MAX_AUTH_DNS_TIMEOUT,
+      self.resolver.resolve_auto(name, AddrQType::Aaaa),
+    )
+    .await
+    {
+      Ok(res) => res.map_err(map_dns_err)?,
+      Err(_) => return Err(AuthDnsErr::TempError),
+    };
     let out: Vec<Ipv6Addr> = addr_li
       .into_iter()
       .filter_map(|ip| match ip {

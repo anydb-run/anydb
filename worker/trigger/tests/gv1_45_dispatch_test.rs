@@ -42,9 +42,9 @@ fn make_item(
   next_attempt_ms: u64,
   module: &str,
   trace_id: u64,
-  max_attempts: u32,
-  base_backoff_ms: u64,
+  retry: (u32, u64),
 ) -> OutboxItem {
+  let (max_attempts, base_backoff_ms) = retry;
   let tid = TenantId::new(tenant_id).expect("non-zero tenant");
   OutboxItem {
     event: TriggerEvent {
@@ -108,9 +108,9 @@ async fn gv1_45_batch_short_reply_reports_group_batch_count() {
     &kv,
     &outbox,
     &[
-      make_item(1, 1, 1_000, "ops/solo", 10, 1, 100),
-      make_item(1, 2, 1_000, "ops/batch", 20, 1, 100),
-      make_item(1, 3, 1_000, "ops/batch", 20, 1, 100),
+      make_item(1, 1, 1_000, "ops/solo", 10, (1, 100)),
+      make_item(1, 2, 1_000, "ops/batch", 20, (1, 100)),
+      make_item(1, 3, 1_000, "ops/batch", 20, (1, 100)),
     ],
   )
   .await;
@@ -153,7 +153,7 @@ async fn gv1_45_timeout_and_cooperative_cancel_release_claims() {
   enqueue_li(
     &kv,
     &outbox,
-    &[make_item(2, 11, 500, "ops/hang", 1, 2, 100)],
+    &[make_item(2, 11, 500, "ops/hang", 1, (2, 100))],
   )
   .await;
 
@@ -191,8 +191,8 @@ async fn gv1_45_timeout_and_cooperative_cancel_release_claims() {
     &kv2,
     &outbox2,
     &[
-      make_item(3, 21, 1_000, "ops/a", 1, 2, 50),
-      make_item(3, 22, 1_000, "ops/b", 2, 2, 50),
+      make_item(3, 21, 1_000, "ops/a", 1, (2, 50)),
+      make_item(3, 22, 1_000, "ops/b", 2, (2, 50)),
     ],
   )
   .await;
@@ -273,14 +273,14 @@ async fn gv1_45_bounded_concurrency_and_group_batch_cap() {
   let kv = MemKvStore::new();
   let outbox = KvTriggerOutbox::new(kv.clone());
   let items = vec![
-    make_item(4, 1, 100, "ops/g0", 1, 2, 50),
-    make_item(4, 2, 100, "ops/g1", 2, 2, 50),
-    make_item(4, 3, 100, "ops/g2", 3, 2, 50),
-    make_item(4, 4, 100, "ops/batch", 9, 2, 50),
-    make_item(4, 5, 100, "ops/batch", 9, 2, 50),
-    make_item(4, 6, 100, "ops/batch", 9, 2, 50),
-    make_item(4, 7, 100, "ops/batch", 9, 2, 50),
-    make_item(4, 8, 100, "ops/batch", 9, 2, 50),
+    make_item(4, 1, 100, "ops/g0", 1, (2, 50)),
+    make_item(4, 2, 100, "ops/g1", 2, (2, 50)),
+    make_item(4, 3, 100, "ops/g2", 3, (2, 50)),
+    make_item(4, 4, 100, "ops/batch", 9, (2, 50)),
+    make_item(4, 5, 100, "ops/batch", 9, (2, 50)),
+    make_item(4, 6, 100, "ops/batch", 9, (2, 50)),
+    make_item(4, 7, 100, "ops/batch", 9, (2, 50)),
+    make_item(4, 8, 100, "ops/batch", 9, (2, 50)),
   ];
   enqueue_li(&kv, &outbox, &items).await;
 
@@ -332,7 +332,7 @@ async fn gv1_45_jittered_backoff_stays_within_bounds_and_unknown_err_code_is_199
   enqueue_li(
     &kv,
     &outbox,
-    &[make_item(5, 31, 10_000, "ops/retry", 1, 2, 1_000)],
+    &[make_item(5, 31, 10_000, "ops/retry", 1, (2, 1_000))],
   )
   .await;
 

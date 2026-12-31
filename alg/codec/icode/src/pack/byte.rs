@@ -131,6 +131,13 @@ pub(crate) fn pack(src: &[u8], out: &mut Vec<u8>, esc_buf: &mut Vec<u8>) {
   pack_with_range(src, lo, hi, out, esc_buf);
 }
 
+/// Reusable scratch and output buffers for [`split_pack_plane`].
+pub(super) struct PlaneOut<'a> {
+  pub plane: &'a mut Vec<u8>,
+  pub out: &'a mut Vec<u8>,
+  pub esc: &'a mut Vec<u8>,
+}
+
 /// Splits `src` by `f` into `w` byte planes, emitting the first `raw_n` verbatim as `RAW` and
 /// compressing the remaining `w - raw_n` planes through [`pack`].
 #[inline(always)]
@@ -139,10 +146,13 @@ pub(super) fn split_pack_plane<U: UInt>(
   w: usize,
   raw_n: usize,
   f: impl Fn(U) -> U,
-  plane_buf: &mut Vec<u8>,
-  out: &mut Vec<u8>,
-  esc_buf: &mut Vec<u8>,
+  dst_buf: PlaneOut<'_>,
 ) {
+  let PlaneOut {
+    plane: plane_buf,
+    out,
+    esc: esc_buf,
+  } = dst_buf;
   let n = src.len();
   let pack_n = w - raw_n;
   let raw_len = raw_n * (1 + n);

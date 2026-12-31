@@ -134,8 +134,7 @@ async fn sf10_10k_sst_flush_uses_tiny_version_edit_and_replays_checkpoint_plus_e
   let mut virtual_meta = SstMeta::new(
     1,
     1,
-    built.min_key,
-    built.max_key,
+    (built.min_key, built.max_key),
     built.bytes.len() as u64,
     built.entry_cnt,
     FilterKeyDomain::FullKey,
@@ -148,8 +147,10 @@ async fn sf10_10k_sst_flush_uses_tiny_version_edit_and_replays_checkpoint_plus_e
     sst_li.push(SstMeta::new(
       id,
       1,
-      format!("z:{id:08}").into_bytes(),
-      format!("z:{id:08}").into_bytes(),
+      (
+        format!("z:{id:08}").into_bytes(),
+        format!("z:{id:08}").into_bytes(),
+      ),
       4096,
       16,
       FilterKeyDomain::FullKey,

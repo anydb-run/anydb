@@ -22,8 +22,8 @@ mod model;
 mod plane;
 mod resource;
 mod token;
-mod valkey;
 mod validate;
+mod valkey;
 
 pub use auth::EngineAuthLookup;
 pub use cache::DEFAULT_CACHE_CAP;

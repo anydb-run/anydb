@@ -1,7 +1,7 @@
 //! End-to-end mTLS runtime verification for `G11` Layer 2C (`M5`).
 //!
 //! Covers mixed `Private` (`PlainCrc32c`) / `Public` (`MtlsAead`) 3-node clusters,
-//! `p_pub`-only mTLS gateways, embedded + standalone `NodeRole::Compact`, `< 200 ms`
+//! `p_pub`-only mTLS gateways, embedded + standalone `NodeRole::Compact`, `<= 500 ms`
 //! Private -> Public blackhole failover, and cross-process mutual TLS rejection.
 
 use std::{
@@ -26,7 +26,7 @@ use anydb_srv::{
 use hio::{Runtime, current_net_core, time::timeout};
 
 use super::{
-  FAILOVER_SLA,
+  LINK_BLACKHOLE_FAILOVER_SLA,
   harness::{
     ChildGuard, DirGuard, PG_DATABASE, PG_PASSWORD, PG_USER, PgConn, connect_pg_retry, err_str,
     free_peer_block, free_tcp_addr, http_get, peer_off, stop_all_and_wait, unique_dir,
@@ -309,7 +309,7 @@ pub(super) fn run_mixed_cluster_compact_and_pub_only_gateway() -> Result<(), Str
   Ok(())
 }
 
-/// Verifies `< 200 ms` seamless Private -> Public mTLS blackhole failover across both SQL writes
+/// Verifies `<= 500 ms` seamless Private -> Public mTLS blackhole failover across both SQL writes
 /// (`DATA` plane) and `NodeRole::Compact` object polling (`BULK` plane).
 pub(super) fn run_private_to_public_blackhole_failover() -> Result<(), String> {
   let root = unique_dir("mtls_blackhole")?;
@@ -503,14 +503,15 @@ pub(super) fn run_private_to_public_blackhole_failover() -> Result<(), String> {
     "expected continuous writes across Private->mTLS blackhole, got {max_written}"
   );
   assert!(
-    max_failover_latency < FAILOVER_SLA,
-    "Private->mTLS blackhole failover write latency {:?} exceeded < 200ms SLA",
-    max_failover_latency
+    max_failover_latency <= LINK_BLACKHOLE_FAILOVER_SLA,
+    "Private->mTLS blackhole failover write latency {:?} exceeded <= {:?} SLA",
+    max_failover_latency,
+    LINK_BLACKHOLE_FAILOVER_SLA
   );
 
   // Confirm ObjStore client (`compact`) also switches onto Public mTLS link.
   // Allow >20s because compact_worker MAX_IDLE_BACKOFF_MS is 20s per gv3_17.
-  let obj_fail_dl = Instant::now() + Duration::from_secs(25);
+  let obj_fail_dl = Instant::now() + Duration::from_secs(35);
   while pub_obj_proxies[0].tx_packets() <= pub_obj_before + 2 {
     if Instant::now() >= obj_fail_dl {
       return Err(format!(

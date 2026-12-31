@@ -203,7 +203,7 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
     let Ok(plain) = packet::decrypt(&self.protect, &mut buf[..meta.end], hlen, pn) else {
       return;
     };
-    let Some(peer_params) = decode_hello(plain) else {
+    let Some((peer_params, sender_is_server)) = decode_hello(plain) else {
       return;
     };
 
@@ -226,6 +226,17 @@ impl<D: UdpDriver + 'static> EndpointInner<D> {
         }
         return;
       }
+    }
+
+    // Never treat a server Initial reply as an inbound client handshake, even on
+    // server-capable endpoints (`accept_enabled == true`).
+    if sender_is_server == Some(true) {
+      return;
+    }
+
+    // Client-only endpoints never accept inbound connections.
+    if !self.cfg.accept_enabled {
+      return;
     }
 
     // Idempotent handling for retransmitted client Initial packets.
@@ -465,12 +476,12 @@ impl<D: UdpDriver + 'static> Drop for ConnectGuard<'_, D> {
   fn drop(&mut self) {
     if !self.completed {
       let mut conn = self.conn.borrow_mut();
-      if conn.phase == ConnPhase::Handshaking {
+      if conn.phase != ConnPhase::Closed {
         conn.close_with_kind(CloseKind::Closed, Instant::now(), false);
-        drop(conn);
-        self.inner.conn_map.borrow_mut().remove(&self.local_dcid);
-        self.inner.notify_tx();
       }
+      drop(conn);
+      self.inner.conn_map.borrow_mut().remove(&self.local_dcid);
+      self.inner.notify_tx();
     }
   }
 }

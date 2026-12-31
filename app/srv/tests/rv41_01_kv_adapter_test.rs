@@ -388,9 +388,7 @@ impl KvLocalStore for MockLocalStore {
   }
 
   async fn reader_register(&self, shard: Sh, ep: Ep, req: KvReaderRegReq) -> R<KvReaderLease> {
-    if req.shard_id != shard.0 {
-      return Err(KvRpcErr::SnapshotTooOld);
-    }
+    check_shard(req.shard_id, shard)?;
     self.state.borrow_mut().reader_register_calls += 1;
     Ok(KvReaderLease {
       shard_id: shard.0,
@@ -406,23 +404,17 @@ impl KvLocalStore for MockLocalStore {
   }
 
   async fn reader_renew(&self, shard: Sh, _ep: Ep, req: KvReaderRenewReq) -> R<KvReaderLease> {
-    if req.lease.shard_id != shard.0 {
-      return Err(KvRpcErr::SnapshotTooOld);
-    }
+    check_shard(req.lease.shard_id, shard)?;
     Ok(req.lease)
   }
 
   async fn reader_release(&self, shard: Sh, _ep: Ep, req: KvReaderReleaseReq) -> R<()> {
-    if req.lease.shard_id != shard.0 {
-      return Err(KvRpcErr::SnapshotTooOld);
-    }
+    check_shard(req.lease.shard_id, shard)?;
     Ok(())
   }
 
   async fn txn_get_leased(&self, shard: Sh, ep: Ep, req: KvTxnGetLeasedReq) -> R<KvTxnGetResp> {
-    if req.lease.shard_id != shard.0 {
-      return Err(KvRpcErr::SnapshotTooOld);
-    }
+    check_shard(req.lease.shard_id, shard)?;
     let get_req = KvTxnGetReq {
       wire_ver: KV_WIRE_VERSION,
       shard_id: shard.0,
@@ -440,9 +432,7 @@ impl KvLocalStore for MockLocalStore {
     _ep: Ep,
     req: KvTxnBatchGetLeasedReq,
   ) -> R<KvTxnBatchGetLeasedResp> {
-    if req.lease.shard_id != shard.0 {
-      return Err(KvRpcErr::SnapshotTooOld);
-    }
+    check_shard(req.lease.shard_id, shard)?;
     Ok(KvTxnBatchGetLeasedResp {
       item_li: self.read_batch_items(shard, &req.key_li, true)?,
       lock_li: Vec::new(),
@@ -450,9 +440,7 @@ impl KvLocalStore for MockLocalStore {
   }
 
   async fn txn_scan_leased(&self, shard: Sh, _ep: Ep, req: KvTxnScanLeasedReq) -> R<KvTxnScanResp> {
-    if req.lease.shard_id != shard.0 {
-      return Err(KvRpcErr::SnapshotTooOld);
-    }
+    check_shard(req.lease.shard_id, shard)?;
     let scan_req = KvTxnScanReq {
       wire_ver: KV_WIRE_VERSION,
       shard_id: shard.0,
@@ -467,6 +455,12 @@ impl KvLocalStore for MockLocalStore {
     };
     self.run_scan(shard, scan_req, true)
   }
+}
+
+fn check_shard(actual: u64, shard: Sh) -> R<()> {
+  (actual == shard.0)
+    .then_some(())
+    .ok_or(KvRpcErr::SnapshotTooOld)
 }
 
 async fn setup_backend(
@@ -496,19 +490,16 @@ async fn setup_backend(
   topo
     .activate_member(NodeId(2), 1, NodeRoleMask::DATA, DeadlineMs(2))
     .expect("activate");
+  let ov = OwnerOverride {
+    owner: NodeId(2),
+    epoch: Epoch(1),
+    expire_ms: None,
+    reason: OverrideReason::Failover,
+  };
   for sid in 0..shard_cnt {
     let ver = topo.ver();
     let _ = topo
-      .set_shard_override_at_ver(
-        ShardId(u64::from(sid)),
-        OwnerOverride {
-          owner: NodeId(2),
-          epoch: Epoch(1),
-          expire_ms: None,
-          reason: OverrideReason::Failover,
-        },
-        ver,
-      )
+      .set_shard_override_at_ver(ShardId(u64::from(sid)), ov, ver)
       .expect("override");
   }
 
@@ -539,23 +530,19 @@ async fn rv41_01_paged_delete_range_batch_get_scan_cdc_and_unlock_overflow() {
   let local = MockLocalStore::default();
   let (backend, fences, _srv) = setup_backend(20, local.clone()).await;
 
+  let put_item = |key: Vec<u8>, val: Vec<u8>| WriteItem {
+    key,
+    op: WriteOp::Put(val),
+    cond: WriteCond::None,
+  };
   let mut items = Vec::with_capacity(10_002);
-  items.push(WriteItem {
-    key: b"bulk0_keep_before".to_vec(),
-    op: WriteOp::Put(b"keep0".to_vec()),
-    cond: WriteCond::None,
-  });
-  items.push(WriteItem {
-    key: b"bulk~_keep_after".to_vec(),
-    op: WriteOp::Put(b"keep1".to_vec()),
-    cond: WriteCond::None,
-  });
+  items.push(put_item(b"bulk0_keep_before".to_vec(), b"keep0".to_vec()));
+  items.push(put_item(b"bulk~_keep_after".to_vec(), b"keep1".to_vec()));
   for i in 0..10_000_u32 {
-    items.push(WriteItem {
-      key: format!("bulk:{i:05}").into_bytes(),
-      op: WriteOp::Put(format!("v:{i}").into_bytes()),
-      cond: WriteCond::None,
-    });
+    items.push(put_item(
+      format!("bulk:{i:05}").into_bytes(),
+      format!("v:{i}").into_bytes(),
+    ));
   }
   for chunk in items.chunks(512) {
     backend
@@ -605,24 +592,46 @@ async fn rv41_01_paged_delete_range_batch_get_scan_cdc_and_unlock_overflow() {
   );
 
   // Deduplicated cross-shard batch_get & RemoteKvTxn::batch_get / scan_into.
-  let mut k_li = Vec::with_capacity(24);
-  for i in 0..24_u32 {
-    k_li.push(format!("bg:{i:02}").into_bytes());
-  }
+  let k_li: Vec<Vec<u8>> = (0..24_u32)
+    .map(|i| format!("bg:{i:02}").into_bytes())
+    .collect();
   let put_li: Vec<WriteItem> = k_li
     .iter()
     .enumerate()
-    .map(|(idx, k)| WriteItem {
-      key: k.clone(),
-      op: WriteOp::Put(format!("val:{idx:02}").into_bytes()),
-      cond: WriteCond::None,
-    })
+    .map(|(idx, k)| put_item(k.clone(), format!("val:{idx:02}").into_bytes()))
     .collect();
   let hist_ts = backend
     .write_batch(&fences, &put_li, None)
     .await
     .expect("bg seed");
 
+  let assert_batch_stats = |batch_calls: usize,
+                            leased_calls: usize,
+                            reg_calls: usize,
+                            ts: Option<(u64, u32)>,
+                            keys: usize| {
+    let st = local.state.borrow();
+    assert_eq!(st.txn_get_calls, 0);
+    assert_eq!(st.txn_batch_get_calls, batch_calls);
+    assert_eq!(st.txn_batch_get_leased_calls, leased_calls);
+    assert_eq!(st.reader_register_calls, reg_calls);
+    assert_eq!(st.last_batch_get_ts, ts);
+    assert_eq!(st.txn_batch_get_keys, keys);
+  };
+
+  // Single-shard unpinned batch_get stays on the 1-RPC LATEST fast path.
+  local.reset_read_stats();
+  let single_got = backend
+    .batch_get(&[k_li[0].as_slice(), k_li[0].as_slice()], None, None)
+    .await
+    .expect("single-shard latest batch_get");
+  assert_eq!(
+    single_got,
+    vec![Some(b"val:00".to_vec()), Some(b"val:00".to_vec())]
+  );
+  assert_batch_stats(1, 0, 0, Some((u64::MAX, u32::MAX)), 1);
+
+  // Multi-shard unpinned batch_get pins a fresh HLC snapshot on the leased path.
   local.reset_read_stats();
   let mut req_keys: Vec<&[u8]> = k_li.iter().map(Vec::as_slice).collect();
   req_keys.push(k_li[0].as_slice());
@@ -638,16 +647,9 @@ async fn rv41_01_paged_delete_range_batch_get_scan_cdc_and_unlock_overflow() {
     .iter()
     .filter_map(|k| backend.shard_fence(k).ok().map(|f| f.shard))
     .collect();
-  {
-    let st = local.state.borrow();
-    assert_eq!(st.txn_get_calls, 0);
-    assert_eq!(st.txn_batch_get_calls, expected_shards.len());
-    assert_eq!(st.txn_batch_get_leased_calls, 0);
-    assert_eq!(st.reader_register_calls, 0);
-    assert_eq!(st.last_batch_get_ts, Some((u64::MAX, u32::MAX)));
-    assert_eq!(st.txn_batch_get_keys, 24);
-  }
+  assert_batch_stats(0, expected_shards.len(), expected_shards.len(), None, 24);
 
+  local.reset_read_stats();
   let mut batch = KvBatch::with_capacity(1024, 64);
   let st_rev = backend
     .scan_into(
@@ -659,17 +661,9 @@ async fn rv41_01_paged_delete_range_batch_get_scan_cdc_and_unlock_overflow() {
     .await
     .expect("backend reverse scan_into");
   assert_eq!(st_rev, ScanStatus::More(ScanStop::Limit));
-  let rev_keys: Vec<Vec<u8>> = batch.iter().map(|(k, _)| k.to_vec()).collect();
-  assert_eq!(
-    rev_keys,
-    vec![
-      b"bg:23".to_vec(),
-      b"bg:22".to_vec(),
-      b"bg:21".to_vec(),
-      b"bg:20".to_vec(),
-      b"bg:19".to_vec(),
-    ]
-  );
+  let rev_keys: Vec<&[u8]> = batch.iter().map(|(k, _)| k).collect();
+  let want_rev: [&[u8]; 5] = [b"bg:23", b"bg:22", b"bg:21", b"bg:20", b"bg:19"];
+  assert_eq!(rev_keys, want_rev);
   let scanned = backend
     .scan(&KeyRange::forward(b"bg:", b"bg:~", 4), None, None)
     .await
@@ -730,31 +724,26 @@ async fn rv41_01_paged_delete_range_batch_get_scan_cdc_and_unlock_overflow() {
     .expect("tx batch_get");
   assert_eq!(
     tx_got,
-    vec![
-      Some(b"overwritten".to_vec()),
+    [
+      Some(b"overwritten".as_slice()),
       None,
-      Some(b"val:03".to_vec())
+      Some(b"val:03".as_slice())
     ]
+    .map(|v| v.map(<[u8]>::to_vec))
   );
   let st_tx = tx
     .scan_into(&KeyRange::forward(b"bg:00", b"bg:04", 10), &mut batch, None)
     .await
     .expect("tx scan_into");
   assert_eq!(st_tx, ScanStatus::Exhausted);
-  type KvBytePair = (Vec<u8>, Vec<u8>);
-  let tx_pairs: Vec<KvBytePair> = batch
-    .iter()
-    .map(|(k, v)| (k.to_vec(), v.to_vec()))
-    .collect();
-  assert_eq!(
-    tx_pairs,
-    vec![
-      (b"bg:00".to_vec(), b"val:00".to_vec()),
-      (b"bg:01".to_vec(), b"overwritten".to_vec()),
-      (b"bg:025".to_vec(), b"inserted".to_vec()),
-      (b"bg:03".to_vec(), b"val:03".to_vec()),
-    ]
-  );
+  let tx_pairs: Vec<(&[u8], &[u8])> = batch.iter().collect();
+  let want_pairs: [(&[u8], &[u8]); 4] = [
+    (b"bg:00", b"val:00"),
+    (b"bg:01", b"overwritten"),
+    (b"bg:025", b"inserted"),
+    (b"bg:03", b"val:03"),
+  ];
+  assert_eq!(tx_pairs, want_pairs);
   tx.rollback().await.expect("rollback");
 
   // Bounded multi-shard CDC across 20 shards (> MAX_SHARD_CONCURRENCY).

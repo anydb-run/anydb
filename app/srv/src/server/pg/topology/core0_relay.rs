@@ -40,7 +40,9 @@ use crate::{
     hook::WakeTap,
     kv_adapter::NodeKvBackend,
     node_witness::WitnessCtrlTx,
-    pg::{sched::BACKGROUND_GROUP, serve::ensure_root_default_pg_database},
+    pg::{
+      sched::BACKGROUND_GROUP, serve::ensure_root_default_pg_database, worker_bg::PgAuthInvalCtrl,
+    },
   },
 };
 
@@ -286,6 +288,7 @@ pub(super) struct WorkerBootGateArgs<'a> {
   pub(super) witness_tx: Option<WitnessCtrlTx>,
   #[cfg(feature = "role-kv")]
   pub(super) cache_ctrl: Option<NodeCacheCtrl>,
+  pub(super) pg_auth_inval: Option<PgAuthInvalCtrl>,
   pub(super) stop: &'a Shutdown,
 }
 
@@ -300,6 +303,7 @@ pub(super) async fn init_worker_boot_gate(
   let witness_tx = args.witness_tx;
   #[cfg(feature = "role-kv")]
   let cache_ctrl = args.cache_ctrl;
+  let pg_auth_inval = args.pg_auth_inval;
   let need_root_pg_db =
     cfg.admin_uds.is_some() && cfg.engine_cfg(EngineId::PG).is_some_and(|c| c.enabled);
   if local == 0 {
@@ -323,6 +327,7 @@ pub(super) async fn init_worker_boot_gate(
           witness_tx,
           #[cfg(feature = "role-kv")]
           cache_ctrl,
+          pg_auth_inval,
         },
       )
       .await?;
@@ -337,6 +342,7 @@ pub(super) async fn init_worker_boot_gate(
           witness_tx,
           #[cfg(feature = "role-kv")]
           cache_ctrl,
+          pg_auth_inval,
         },
       )
       .await?;

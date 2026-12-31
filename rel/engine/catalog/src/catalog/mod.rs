@@ -13,7 +13,7 @@ use anydb_base::{
   DatabaseId, LeaseOwnerId, MetaUsageCtx, MetaUsageDelta, OrgId, SchemaId, TableId, TimeoutBudget,
   TimeoutCeiling, Tso, hlc_to_tso_u64, tso_to_hlc_u64,
 };
-use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
+use anydb_spi_kv::{KeyRange, KvBatch, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
 use anydb_tuple::{ID_LEN, PREFIX_LEN};
 use hio_exec::cold_stack;
 use ordkey::{next_key, prefix_end};
@@ -60,12 +60,53 @@ const UPDATE_CONFLICT_RETRY_MAX: u32 = 16;
 /// One logical key/value pair committed by the catalog.
 pub type RawPair = (Vec<u8>, Vec<u8>);
 
+/// Scans one bounded page of a logical range at `ts` (`None` for latest).
+///
+/// Both row count and payload bytes are bounded independently of the caller's
+/// logical result size. Uses [`KvStore::scan_into`] so `next` is `None` once
+/// the backend reports exhaustion and the page byte cap was not hit; otherwise
+/// `next` carries the successor of the last returned key.
+async fn scan_range_page_opt<B: KvStore>(
+  backend: &B,
+  begin: Vec<u8>,
+  end: Vec<u8>,
+  ts: Option<u64>,
+  limit: u32,
+  budget: TimeoutBudget,
+) -> Result<(Vec<RawPair>, Option<Vec<u8>>)> {
+  let deadline = budget.effective_deadline_checked()?;
+  let row_limit = limit.clamp(1, CATALOG_SCAN_PAGE_ROW_MAX) as usize;
+  let range = KeyRange::forward(begin, end, row_limit);
+  // Keep default max byte on the batch arena so a single catalog row larger
+  // than `CATALOG_SCAN_PAGE_BYTE_MAX` is still returned instead of failing.
+  let mut batch = KvBatch::new();
+  let status = backend
+    .scan_into(&range, ts.map(tso_to_hlc_u64), &mut batch, deadline)
+    .await?;
+  let mut pair_li = Vec::with_capacity(batch.len());
+  let mut bytes = 0_usize;
+  let mut byte_truncated = false;
+  for (key, val) in batch.iter() {
+    let entry_bytes = key.len().saturating_add(val.len());
+    if !pair_li.is_empty() && bytes.saturating_add(entry_bytes) > CATALOG_SCAN_PAGE_BYTE_MAX {
+      byte_truncated = true;
+      break;
+    }
+    bytes = bytes.saturating_add(entry_bytes);
+    pair_li.push((key.to_vec(), val.to_vec()));
+  }
+  let next = if byte_truncated || status.has_more() {
+    pair_li.last().map(|(key, _)| next_key(key))
+  } else {
+    None
+  };
+  Ok((pair_li, next))
+}
+
 /// Scans one bounded page of a logical range at a fixed snapshot timestamp.
 ///
 /// Both row count and payload bytes are bounded independently of the caller's
-/// logical result size. Because the byte budget may stop a page before its row
-/// cap, a non-empty page always carries the successor of its last key; only an
-/// empty follow-up page ends the stream.
+/// logical result size. Returns `next = None` when the range is exhausted.
 pub async fn scan_range_page<B: KvStore>(
   backend: &B,
   begin: Vec<u8>,
@@ -74,24 +115,18 @@ pub async fn scan_range_page<B: KvStore>(
   limit: u32,
   budget: TimeoutBudget,
 ) -> Result<(Vec<RawPair>, Option<Vec<u8>>)> {
-  let deadline = budget.effective_deadline_checked()?;
-  let row_limit = limit.clamp(1, CATALOG_SCAN_PAGE_ROW_MAX) as usize;
-  let range = KeyRange::forward(begin, end, row_limit);
-  let kv_li = backend
-    .scan(&range, Some(tso_to_hlc_u64(ts)), deadline)
-    .await?;
-  let mut pair_li = Vec::with_capacity(kv_li.len());
-  let mut bytes = 0_usize;
-  for pair in kv_li {
-    let entry_bytes = pair.key.len().saturating_add(pair.val.len());
-    if !pair_li.is_empty() && bytes.saturating_add(entry_bytes) > CATALOG_SCAN_PAGE_BYTE_MAX {
-      break;
-    }
-    bytes = bytes.saturating_add(entry_bytes);
-    pair_li.push((pair.key, pair.val));
-  }
-  let next = pair_li.last().map(|(key, _)| next_key(key));
-  Ok((pair_li, next))
+  scan_range_page_opt(backend, begin, end, Some(ts), limit, budget).await
+}
+
+/// Scans one bounded page of a logical range at the latest committed state.
+pub async fn scan_range_page_latest<B: KvStore>(
+  backend: &B,
+  begin: Vec<u8>,
+  end: Vec<u8>,
+  limit: u32,
+  budget: TimeoutBudget,
+) -> Result<(Vec<RawPair>, Option<Vec<u8>>)> {
+  scan_range_page_opt(backend, begin, end, None, limit, budget).await
 }
 
 /// Scans one full range within an active transaction.
@@ -585,6 +620,30 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<(Vec<RawPair>, Option<Vec<u8>>)> {
     scan_range_page(&self.backend, begin, end, ts, limit, budget).await
+  }
+
+  /// Scans at most `limit` rows of one logical range at the latest committed
+  /// state without registering a historical snapshot reader.
+  pub async fn scan_page_latest(
+    &self,
+    begin: Vec<u8>,
+    end: Vec<u8>,
+    limit: u32,
+    budget: TimeoutBudget,
+  ) -> Result<(Vec<RawPair>, Option<Vec<u8>>)> {
+    scan_range_page_latest(&self.backend, begin, end, limit, budget).await
+  }
+
+  /// Scans at most `limit` rows at an optional snapshot (`None` for latest).
+  pub(crate) async fn scan_page_opt(
+    &self,
+    begin: Vec<u8>,
+    end: Vec<u8>,
+    ts: Option<u64>,
+    limit: u32,
+    budget: TimeoutBudget,
+  ) -> Result<(Vec<RawPair>, Option<Vec<u8>>)> {
+    scan_range_page_opt(&self.backend, begin, end, ts, limit, budget).await
   }
 
   /// Evicts one table after a DDL invalidation.

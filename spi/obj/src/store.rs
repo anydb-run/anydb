@@ -95,6 +95,12 @@ pub trait ObjStore {
     None
   }
 
+  /// Returns the safe maximum single-object payload byte limit for streaming writes if bounded
+  /// by backend segment/frame geometry, or `None` when the backend shards or has no fixed ceiling.
+  fn max_stream_obj_bytes(&self) -> Option<u64> {
+    None
+  }
+
   /// Packs `items` into an aligned immutable `BlobPack` volume at `pack_key` and
   /// returns committed volume metadata with exact per-needle locators.
   fn put_packed_batch(

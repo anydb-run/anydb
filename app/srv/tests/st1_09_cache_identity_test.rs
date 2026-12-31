@@ -484,14 +484,28 @@ fn st1_09_local_multicore_race_warm_hit_and_reused_dir_isolation() {
   assert_ne!(id_node2.history_id, id_core0.history_id);
 }
 
+fn ec_nvme_pair(dir: &Path) -> Vec<NvmeDeviceCfg> {
+  ["d0", "d1"]
+    .into_iter()
+    .map(|name| {
+      let path = dir.join(name);
+      fs::create_dir_all(&path).expect("create nvme dir");
+      NvmeDeviceCfg {
+        path,
+        io_budget_cost: 2048,
+        ec_k: 1,
+        ec_m: 1,
+      }
+    })
+    .collect()
+}
+
 #[test]
 fn st1_09_ec_pool_multicore_and_multipeer_remote_share_canonical_identity() {
   let root = CleanDir(unique_dir("ec-pool"));
 
   // Part A: Single-host 2-drive EC pool (2 cores: Core 0 Pool vs Core 1 Remote).
   let single_dir = root.0.join("single_pool");
-  fs::create_dir_all(single_dir.join("d0")).expect("single d0");
-  fs::create_dir_all(single_dir.join("d1")).expect("single d1");
   let mut cfg_single = base_cfg(&single_dir);
   cfg_single.engine.shared.node_id = Some(1);
   cfg_single.engine.shared.worker_core_cnt = 2;
@@ -500,20 +514,7 @@ fn st1_09_ec_pool_multicore_and_multipeer_remote_share_canonical_identity() {
   cfg_single.node.peer_listen = Some(free_peer_block());
   cfg_single.node.shard_count = Some(2);
   cfg_single.node.init_shard_li = Some(vec![0, 1]);
-  cfg_single.node.nvme_li = vec![
-    NvmeDeviceCfg {
-      path: single_dir.join("d0"),
-      io_budget_cost: 2048,
-      ec_k: 1,
-      ec_m: 1,
-    },
-    NvmeDeviceCfg {
-      path: single_dir.join("d1"),
-      io_budget_cost: 2048,
-      ec_k: 1,
-      ec_m: 1,
-    },
-  ];
+  cfg_single.node.nvme_li = ec_nvme_pair(&single_dir);
   let roles_single =
     validate_node_roles(&cfg_single, CompiledRoleMask::current(), &[]).expect("roles single");
   let mesh_single = preplanned_mesh(&cfg_single, 2, 2);
@@ -632,22 +633,7 @@ fn st1_09_ec_pool_multicore_and_multipeer_remote_share_canonical_identity() {
     } else {
       vec![NodeRole::Obj]
     };
-    cfg.node.nvme_li = vec![
-      NvmeDeviceCfg {
-        path: dir.join("d0"),
-        io_budget_cost: 2048,
-        ec_k: 1,
-        ec_m: 1,
-      },
-      NvmeDeviceCfg {
-        path: dir.join("d1"),
-        io_budget_cost: 2048,
-        ec_k: 1,
-        ec_m: 1,
-      },
-    ];
-    fs::create_dir_all(&cfg.node.nvme_li[0].path).expect("d0");
-    fs::create_dir_all(&cfg.node.nvme_li[1].path).expect("d1");
+    cfg.node.nvme_li = ec_nvme_pair(dir);
     cfg
   };
 
@@ -704,7 +690,8 @@ fn st1_09_ec_pool_multicore_and_multipeer_remote_share_canonical_identity() {
       let (rem_opt, rem_hs) = boot_node_obj(kv_cfg, roles_kv, 0, &stop)
         .await
         .expect("rem obj");
-      assert!(rem_hs.is_empty());
+      assert_eq!(rem_hs.len(), 1);
+      all_hs.extend(rem_hs);
       let mesh = preplanned_mesh(kv_cfg, 1, 2);
       let opts = NodeKvBootOpts {
         node_id,

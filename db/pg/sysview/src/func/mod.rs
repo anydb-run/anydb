@@ -85,6 +85,13 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         }
         Ok(OwnedDatum::Bool(false))
       }
+      "pg_my_temp_schema" => {
+        let oid = self
+          .session_temp_schema()
+          .and_then(|schema| self.schema_id(&schema))
+          .map_or(0, schema_pg_oid);
+        Ok(OwnedDatum::Oid(oid))
+      }
       "pg_relation_is_publishable" => {
         if nullable(arg_li, 0) {
           return Ok(OwnedDatum::Null);
@@ -154,7 +161,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       "set_config" => self.set_config(arg_li),
       "pg_show_all_settings" => Ok(datum::text(self.ctx.guc.borrow().render())),
       "pg_get_expr" => {
-        if nullable(arg_li, 0) {
+        if arg_li.iter().any(OwnedDatum::is_null) {
           return Ok(OwnedDatum::Null);
         }
         let raw = self.text_arg(arg_li, 0, "pg_get_expr")?;
@@ -166,7 +173,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         Ok(datum::text(pg_get_expr(raw.as_bytes(), pretty)?))
       }
       "pg_get_indexdef" => {
-        if nullable(arg_li, 0) {
+        if arg_li.iter().any(OwnedDatum::is_null) {
           return Ok(OwnedDatum::Null);
         }
         let oid = self.uint_arg(arg_li, 0, "pg_get_indexdef")?;
@@ -184,7 +191,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         )?))
       }
       "pg_get_constraintdef" => {
-        if nullable(arg_li, 0) {
+        if arg_li.iter().any(OwnedDatum::is_null) {
           return Ok(OwnedDatum::Null);
         }
         let oid = self.uint_arg(arg_li, 0, "pg_get_constraintdef")?;
@@ -202,7 +209,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         )?))
       }
       "pg_get_triggerdef" => {
-        if nullable(arg_li, 0) {
+        if arg_li.iter().any(OwnedDatum::is_null) {
           return Ok(OwnedDatum::Null);
         }
         let oid = self.uint_arg(arg_li, 0, "pg_get_triggerdef")?;
@@ -213,7 +220,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         Ok(datum::text(pg_get_triggerdef(&trigger, pretty)))
       }
       "pg_get_ruledef" => {
-        if nullable(arg_li, 0) {
+        if arg_li.iter().any(OwnedDatum::is_null) {
           return Ok(OwnedDatum::Null);
         }
         let oid = self.uint_arg(arg_li, 0, "pg_get_ruledef")?;
@@ -260,8 +267,15 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           _ => pg_get_function_result(&func),
         }))
       }
+      "pg_get_statisticsobjdef" => {
+        if arg_li.iter().any(OwnedDatum::is_null) {
+          return Ok(OwnedDatum::Null);
+        }
+        let _oid = self.uint_arg(arg_li, 0, "pg_get_statisticsobjdef")?;
+        Ok(OwnedDatum::Null)
+      }
       "pg_get_viewdef" => {
-        if nullable(arg_li, 0) {
+        if arg_li.iter().any(OwnedDatum::is_null) {
           return Ok(OwnedDatum::Null);
         }
         let pretty = arg_li.get(1).and_then(datum::as_bool).unwrap_or(false);
@@ -320,7 +334,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       "hashtext" => self.eval_hashtext(arg_li),
       "hashtextextended" => self.eval_hashtextextended(arg_li),
       "format_type" => {
-        if nullable(arg_li, 0) {
+        if arg_li.iter().any(OwnedDatum::is_null) {
           return Ok(OwnedDatum::Null);
         }
         let oid = self.uint_arg(arg_li, 0, "format_type")?;
@@ -352,6 +366,11 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
             .map_or(Ok(OwnedDatum::Null), |oid| Ok(OwnedDatum::Oid(oid))),
         }
       }
+      "to_regtype" => self.eval_to_reg(SqlType::Regtype, arg_li),
+      "to_regproc" => self.eval_to_reg(SqlType::Regproc, arg_li),
+      "to_regprocedure" => self.eval_to_reg(SqlType::Regprocedure, arg_li),
+      "to_regrole" => self.eval_to_reg(SqlType::Regrole, arg_li),
+      "to_regnamespace" => self.eval_to_reg(SqlType::Regnamespace, arg_li),
       "has_table_privilege" | "has_column_privilege" | "has_any_column_privilege" => {
         if arg_li.iter().any(OwnedDatum::is_null) {
           return Ok(OwnedDatum::Null);
@@ -388,21 +407,33 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           return Ok(OwnedDatum::Null);
         }
         let oid = self.uint_arg(arg_li, 0, "pg_table_is_visible")?;
-        Ok(OwnedDatum::Bool(self.relation_exists(oid)))
+        Ok(
+          self
+            .table_is_visible(oid)
+            .map_or(OwnedDatum::Null, OwnedDatum::Bool),
+        )
       }
       "pg_type_is_visible" => {
         if nullable(arg_li, 0) {
           return Ok(OwnedDatum::Null);
         }
         let oid = self.uint_arg(arg_li, 0, "pg_type_is_visible")?;
-        Ok(OwnedDatum::Bool(self.type_is_visible(oid)))
+        Ok(
+          self
+            .type_is_visible(oid)
+            .map_or(OwnedDatum::Null, OwnedDatum::Bool),
+        )
       }
       "pg_function_is_visible" => {
         if nullable(arg_li, 0) {
           return Ok(OwnedDatum::Null);
         }
         let oid = self.uint_arg(arg_li, 0, "pg_function_is_visible")?;
-        Ok(OwnedDatum::Bool(self.function_is_visible(oid)))
+        Ok(
+          self
+            .function_is_visible(oid)
+            .map_or(OwnedDatum::Null, OwnedDatum::Bool),
+        )
       }
       "parse_ident" => self.parse_ident(arg_li),
       "pg_get_serial_sequence" => self.get_serial_sequence(arg_li),
@@ -444,24 +475,28 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       "obj_description" | "shobj_description" | "col_description" => {
         self.eval_description(&lower, arg_li)
       }
-      "pg_relation_size" | "pg_table_size" | "pg_total_relation_size" => {
-        if nullable(arg_li, 0) {
+      "pg_relation_filenode" => {
+        let Some(oid) = self.resolve_relation_oid_arg(arg_li, "pg_relation_filenode")? else {
           return Ok(OwnedDatum::Null);
+        };
+        if oid != 0 && self.relation_exists(oid) {
+          Ok(OwnedDatum::Oid(oid))
+        } else {
+          Ok(OwnedDatum::Null)
         }
-        let oid = match arg_li.first() {
-          Some(OwnedDatum::Text(name)) => self
-            .regclass_oid(name.as_str())
-            .ok_or_else(|| Error::UnknownRelation(name.to_string()))?,
-          Some(other) => datum::as_i64(other)
-            .and_then(|raw| u32::try_from(raw).ok())
-            .ok_or_else(|| Error::InvalidArgument {
-              function: String::from("pg_relation_size"),
-              reason: "argument is not a relation OID or name",
-            })?,
-          None => return Ok(OwnedDatum::Null),
+      }
+      "pg_relation_size" | "pg_table_size" | "pg_total_relation_size" => {
+        let Some(oid) = self.resolve_relation_oid_arg(arg_li, &lower)? else {
+          return Ok(OwnedDatum::Null);
         };
         let total = lower == "pg_total_relation_size";
         Ok(OwnedDatum::Int8(self.relation_byte(oid, total) as i64))
+      }
+      "pg_indexes_size" => {
+        let Some(oid) = self.resolve_relation_oid_arg(arg_li, "pg_indexes_size")? else {
+          return Ok(OwnedDatum::Null);
+        };
+        Ok(OwnedDatum::Int8(self.relation_indexes_byte(oid) as i64))
       }
       "pg_database_size" => {
         if nullable(arg_li, 0) {
@@ -570,6 +605,49 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         Ok(OwnedDatum::Null)
       }
       _ => Err(Error::NotFound(format!("function {name}"))),
+    }
+  }
+
+  fn resolve_relation_oid_arg(&self, arg_li: &[OwnedDatum], function: &str) -> Result<Option<u32>> {
+    if arg_li.iter().any(OwnedDatum::is_null) {
+      return Ok(None);
+    }
+    match arg_li.first() {
+      Some(OwnedDatum::Text(name)) => self
+        .regclass_oid(name.as_str())
+        .map(Some)
+        .ok_or_else(|| Error::UnknownRelation(name.to_string())),
+      Some(other) => datum::as_i64(other)
+        .and_then(|raw| u32::try_from(raw).ok())
+        .map(Some)
+        .ok_or_else(|| Error::InvalidArgument {
+          function: String::from(function),
+          reason: "argument is not a relation OID or name",
+        }),
+      None => Ok(None),
+    }
+  }
+
+  fn eval_to_reg(&self, target: SqlType, arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
+    let Some(value) = arg_li.first() else {
+      return Ok(OwnedDatum::Null);
+    };
+    let text_owned;
+    let text = match value {
+      OwnedDatum::Null => return Ok(OwnedDatum::Null),
+      OwnedDatum::Text(text) => text.as_str(),
+      other => {
+        let Some(oid) = datum::as_i64(other).and_then(|raw| u32::try_from(raw).ok()) else {
+          return Ok(OwnedDatum::Null);
+        };
+        text_owned = oid.to_string();
+        text_owned.as_str()
+      }
+    };
+    match self.resolve_reg_id(target, text) {
+      Ok(oid) => Ok(OwnedDatum::Oid(oid)),
+      Err(Error::NotFound(_)) => Ok(OwnedDatum::Null),
+      Err(err) => Err(err),
     }
   }
 

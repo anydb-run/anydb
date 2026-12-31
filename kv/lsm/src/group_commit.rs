@@ -10,7 +10,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_kv_format::{SstMeta, WalOp, WalRecord};
+use anydb_kv_format::{EntryKind, SstMeta, WAL_OP_DELETE, WalOp, WalRecord};
 use anydb_spi_obj::{ObjKey, ObjStore};
 use hio_exec::{JoinHandle, try_spawn_local, yield_now};
 use hio_sync::{Mutex, Notify};
@@ -21,12 +21,14 @@ pub(crate) use crate::group_leader::{run_group_commit_leader, submit_sync_write}
 use crate::{
   config::{LsmCfg, TierStatSnapshot},
   error::LsmResult,
-  group::{CommitTsMap, SyncWaiter},
+  group::{CommitTsMap, SyncWaiter, validate_wal_frame_cap},
   level_view::{LevelView, ManifestHead},
   persist::{
-    build_wal_segments_with_frozen, record_wal_span, trim_pending_up_to, upload_wal_segments,
+    WalSegLimits, build_wal_segments_with_frozen, record_wal_span, trim_pending_up_to,
+    upload_wal_segments,
   },
   replay::{MemTable, apply_wal_to_mem, new_memtable},
+  sst_stream::{new_l0_sst_builder, validate_entry_sst_budget},
   wal_read::SharedWalSegCache,
 };
 
@@ -39,10 +41,10 @@ pub(crate) struct ImmLayer {
 
 #[derive(Clone)]
 pub(crate) struct InFlightFlush {
-  pub(crate) gen_id: u64,
+  pub(crate) gen_ids: Vec<u64>,
   pub(crate) layer_cnt: usize,
   pub(crate) flushed_seq: u64,
-  pub(crate) sst_meta: Option<SstMeta>,
+  pub(crate) sst_metas: Vec<SstMeta>,
 }
 
 pub(crate) struct LsmState {
@@ -84,6 +86,7 @@ pub(crate) struct LsmState {
 
 pub(crate) struct Inner<O, C> {
   pub(crate) cfg: LsmCfg,
+  pub(crate) wal_obj_max_bytes: usize,
   pub(crate) obj: O,
   pub(crate) cache: C,
   pub(crate) wal_gate: Mutex<()>,
@@ -91,13 +94,20 @@ pub(crate) struct Inner<O, C> {
   pub(crate) in_flight_commits: Rc<RefCell<CommitTsMap>>,
   pub(crate) tier_stats: RefCell<TierStatSnapshot>,
   pub(crate) wal_io_notify: Notify,
-  pub(crate) bp_notify: Notify,
+  pub(crate) bp_notify: Rc<Notify>,
   pub(crate) leader_notify: Notify,
   pub(crate) bg_wal_spawn: Cell<Option<BgWalSpawnFn<O, C>>>,
   pub(crate) state: RefCell<LsmState>,
 }
 
 impl<O, C> Inner<O, C> {
+  /// Effective per-segment WAL byte threshold bounded by group config, `MAX_SMALL_OBJ_BYTE`,
+  /// and backend `max_stream_obj_bytes`.
+  #[inline]
+  pub(crate) fn effective_wal_group_bytes(&self) -> usize {
+    self.cfg.wal_group_max_bytes.min(self.wal_obj_max_bytes)
+  }
+
   /// Both threshold and explicit flushes must retain the shard's key order on rotation.
   pub(crate) fn freeze_active(&self, st: &mut LsmState) {
     let active = mem::replace(&mut st.active, new_memtable(self.cfg.filter_key_domain));
@@ -250,8 +260,11 @@ pub(crate) async fn flush_wal_inner<O: ObjStore, C>(
       &st.frozen_wal_segs,
       0,
       &[],
-      split_at,
-      inner.cfg.wal_group_max_bytes,
+      WalSegLimits {
+        group_max_bytes: inner.effective_wal_group_bytes(),
+        obj_max_bytes: inner.wal_obj_max_bytes,
+        split_at,
+      },
     )?;
     st.frozen_wal_segs.extend(new_frozen);
     (segments, st.pending_wal_bytes)
@@ -356,4 +369,31 @@ pub(crate) fn spawn_bg_wal_flusher<O: ObjStore + 'static, C: 'static>(inner: &Rc
       inner.state.borrow_mut().bg_wal_active = false;
     }
   }
+}
+
+/// Validates a write batch against the engine's effective WAL object ceiling and L0 SST budget.
+pub(crate) fn validate_engine_write<O, C>(
+  inner: &Inner<O, C>,
+  op_li: &[WalOp],
+  approx_bytes: usize,
+) -> LsmResult<()> {
+  validate_wal_frame_cap(op_li, approx_bytes, inner.wal_obj_max_bytes)?;
+  if !op_li.is_empty() {
+    let empty_builder = new_l0_sst_builder(&inner.cfg)?;
+    for op in op_li {
+      let kind = if op.kind == WAL_OP_DELETE {
+        EntryKind::Delete
+      } else {
+        EntryKind::Put
+      };
+      validate_entry_sst_budget(
+        &empty_builder,
+        inner.cfg.sst_max_bytes,
+        op.key.len(),
+        kind,
+        op.val.len(),
+      )?;
+    }
+  }
+  Ok(())
 }

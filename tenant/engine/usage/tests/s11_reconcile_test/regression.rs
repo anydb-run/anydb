@@ -1,19 +1,19 @@
 //! Regression tests for effective org space delta accumulation and database
 //! incarnation preservation across summary read-modify-write paths.
 
-use anydb_base::{DatabaseId, OrgId, RawUsageDelta, TimeoutBudget, UserId};
+use anydb_base::{DatabaseId, OrgId, RawUsageDelta, UserId};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_rel_sys::{USAGE_DELTA_SCHEMA, USAGE_ROLLUP_SCHEMA};
 use anydb_spi_type::EngineId;
 use anydb_usage::{
-  BucketIncarnationReport, Error, GRANULARITY_LIFETIME, KvUsageStore, Result, SUBJECT_DB,
-  UsageStore, UsageTarget, decode_usage_rollup_row, tenant_table_range,
+  BucketIncarnationReport, Error, GRANULARITY_LIFETIME, KvUsageStore, PrefixRecalcReq, Result,
+  SUBJECT_DB, UsageCtx, UsageStore, UsageTarget, decode_usage_rollup_row, tenant_table_range,
 };
 use hio_sync::AbortToken;
 
 use super::{
-  TestResult, UsageDeltaInput, block_on, empty_budget, meta_delta_row, open_store, seed_tenants,
-  test_abort, usage_ctx, usage_delta_row,
+  MetaDeltaInput, TestResult, UsageDeltaInput, block_on, empty_budget, meta_delta_row, open_store,
+  seed_tenants, test_abort, usage_ctx, usage_delta_row,
 };
 
 fn bucket_report(
@@ -63,30 +63,22 @@ async fn read_incarnation(
 
 async fn assert_stale_incarnation_rejected(
   store: &KvUsageStore<ScopedMemKvStore>,
-  target: UsageTarget,
-  org: OrgId,
+  ctx: UsageCtx<'_>,
   db: DatabaseId,
-  budget: TimeoutBudget,
-  abort: &AbortToken,
   label: &str,
 ) -> TestResult {
   let stale = store
-    .reconcile_bucket_incarnation(
-      usage_ctx(target, org, budget, abort),
-      bucket_report(db.get(), 1, 80, 9_999, 999, 99),
-    )
+    .reconcile_bucket_incarnation(ctx, bucket_report(db.get(), 1, 80, 9_999, 999, 99))
     .await?;
   assert!(!stale.applied, "{label}: stale report must not apply");
   assert!(
     stale.stale_incarnation,
     "{label}: stale report must be flagged"
   );
-  let retired = store
-    .retire_bucket_incarnation(usage_ctx(target, org, budget, abort), db, 1, 90)
-    .await?;
+  let retired = store.retire_bucket_incarnation(ctx, db, 1, 90).await?;
   assert!(!retired, "{label}: stale retirement must be rejected");
   let summary = store
-    .read_db_summary(target, org, db, budget, abort)
+    .read_db_summary(ctx.target, ctx.org_id, db, ctx.budget, ctx.abort)
     .await?
     .ok_or("db summary must remain live")?;
   assert!(!summary.is_retired(), "{label}: db must remain live");
@@ -159,7 +151,15 @@ fn effective_org_space_sums_signed_deltas_and_excludes_retired_dbs() -> TestResu
         delta: RawUsageDelta::new(0, 0, 999),
         sealed: false,
       }),
-      meta_delta_row(s3, 50, 20, 200, 500, 50, false),
+      meta_delta_row(MetaDeltaInput {
+        target: s3,
+        hour: 50,
+        org: 20,
+        resource_id: 200,
+        meta_byte: 500,
+        obj_cnt: 50,
+        sealed: false,
+      }),
       usage_delta_row(UsageDeltaInput {
         target: s3,
         hour: 50,
@@ -190,10 +190,42 @@ fn effective_org_space_sums_signed_deltas_and_excludes_retired_dbs() -> TestResu
         delta: RawUsageDelta::new(0, 0, 300),
         sealed: false,
       }),
-      meta_delta_row(s3, 50, 20, 201, -100, -10, false),
-      meta_delta_row(s3, 51, 20, 201, 80, 3, false),
-      meta_delta_row(s3, 50, 20, 0, -10, -1, false),
-      meta_delta_row(s3, 51, 20, 0, 35, 5, false),
+      meta_delta_row(MetaDeltaInput {
+        target: s3,
+        hour: 50,
+        org: 20,
+        resource_id: 201,
+        meta_byte: -100,
+        obj_cnt: -10,
+        sealed: false,
+      }),
+      meta_delta_row(MetaDeltaInput {
+        target: s3,
+        hour: 51,
+        org: 20,
+        resource_id: 201,
+        meta_byte: 80,
+        obj_cnt: 3,
+        sealed: false,
+      }),
+      meta_delta_row(MetaDeltaInput {
+        target: s3,
+        hour: 50,
+        org: 20,
+        resource_id: 0,
+        meta_byte: -10,
+        obj_cnt: -1,
+        sealed: false,
+      }),
+      meta_delta_row(MetaDeltaInput {
+        target: s3,
+        hour: 51,
+        org: 20,
+        resource_id: 0,
+        meta_byte: 35,
+        obj_cnt: 5,
+        sealed: false,
+      }),
     ];
     store.write_target(s3, &rows, budget, &abort).await?;
 
@@ -256,23 +288,31 @@ fn db_incarnation_survives_summary_read_modify_write_paths() -> TestResult {
     store.write_target(s3, &fold_rows, budget, &abort).await?;
     store.fold_sealed_hours([s3], 51, budget, &abort).await?;
     assert_eq!(read_incarnation(&store, s3, org, db, &abort).await?, 2);
-    assert_stale_incarnation_rejected(&store, s3, org, db, budget, &abort, "after fold").await?;
+    assert_stale_incarnation_rejected(&store, usage_ctx(s3, org, budget, &abort), db, "after fold")
+      .await?;
 
     store
       .register_db_owner(usage_ctx(s3, org, budget, &abort), db, UserId::new(7), 51)
       .await?;
     assert_eq!(read_incarnation(&store, s3, org, db, &abort).await?, 2);
-    assert_stale_incarnation_rejected(&store, s3, org, db, budget, &abort, "after register")
-      .await?;
+    assert_stale_incarnation_rejected(
+      &store,
+      usage_ctx(s3, org, budget, &abort),
+      db,
+      "after register",
+    )
+    .await?;
 
     let range = tenant_table_range(org.get(), &USAGE_DELTA_SCHEMA);
     let prefix = store
       .recalculate_prefix_stock(
         usage_ctx(s3, org, budget, &abort),
-        db,
-        &range,
-        52,
-        true,
+        PrefixRecalcReq {
+          db_id: db,
+          prefix_range: &range,
+          as_of_hour: 52,
+          apply_reconcile: true,
+        },
         |_, _| None,
       )
       .await?;
@@ -280,11 +320,8 @@ fn db_incarnation_survives_summary_read_modify_write_paths() -> TestResult {
     assert_eq!(read_incarnation(&store, s3, org, db, &abort).await?, 2);
     assert_stale_incarnation_rejected(
       &store,
-      s3,
-      org,
+      usage_ctx(s3, org, budget, &abort),
       db,
-      budget,
-      &abort,
       "after prefix recalculation",
     )
     .await?;

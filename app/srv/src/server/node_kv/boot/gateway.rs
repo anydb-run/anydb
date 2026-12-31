@@ -509,6 +509,210 @@ pub(super) async fn await_query_gateway_coverage(
   Ok(())
 }
 
+/// Spawns the periodic remote safe-point reporting loop for a standalone query gateway.
+#[cfg(feature = "role-kv")]
+pub(super) fn spawn_query_gateway_safepoint(
+  cfg: &DaemonCfg,
+  remote: &RemoteKvStore,
+  stop: &Shutdown,
+) -> Result<ListenerHandle> {
+  super::super::safepoint::spawn_query_safepoint_loop(
+    cfg,
+    super::super::super::kv_adapter::NodeKvBackend::remote(remote.clone()),
+    remote.clone(),
+    stop,
+  )
+}
+
+#[cfg(not(feature = "role-kv"))]
+pub(super) fn spawn_query_gateway_safepoint(
+  cfg: &DaemonCfg,
+  remote: &RemoteKvStore,
+  stop: &Shutdown,
+) -> Result<ListenerHandle> {
+  query_safepoint::spawn_query_safepoint_loop(
+    cfg,
+    super::super::super::kv_adapter::NodeKvBackend::remote(remote.clone()),
+    remote.clone(),
+    stop,
+  )
+}
+
+#[cfg(not(feature = "role-kv"))]
+mod query_safepoint {
+  use core::time::Duration;
+  use std::time::Instant;
+
+  use anydb_base::TimeoutBudget;
+  use anydb_kv_rpc::{KvCoverageMember, KvMemberSafeReportReq, KvRpcErr};
+  use anydb_net::Shutdown;
+  use anydb_spi_kv::scan_gc_lease_floor;
+  use anydb_spi_type::{DeadlineMs, Epoch, HlcTs, ShardId, tso_to_hlc_u64};
+  use hio_exec::{Either, select, sleep, try_spawn_local_in, try_wall_clock_ms};
+  use ihash::{HashMap, HashMapExt};
+
+  use super::super::super::super::{
+    bootstrap::ListenerHandle,
+    kv_adapter::{NodeKvBackend, RemoteKvStore},
+    sched::BACKGROUND_GROUP,
+  };
+  use crate::{
+    config::DaemonCfg,
+    error::{Error, Result},
+  };
+
+  async fn drive_round(
+    backend: &NodeKvBackend,
+    remote: &RemoteKvStore,
+    now_wall_ms: u64,
+    cache: &mut HashMap<(ShardId, Epoch), u64>,
+  ) -> Result<()> {
+    let deadline = TimeoutBudget::new(
+      Some(Instant::now() + Duration::from_millis(5_000)),
+      None,
+      None,
+    )
+    .effective_deadline_checked()
+    .map(|dl| dl.unwrap_or(DeadlineMs(u64::MAX)))
+    .map_err(|err| Error::Server(format!("safe-point round deadline unavailable: {err}")))?;
+    let now_ms = remote
+      .refresh_now()
+      .map_err(|err| Error::Server(format!("safe-point monotonic clock unavailable: {err}")))?;
+    let (self_node, cnt) = (remote.client.self_node(), remote.client.shard_count());
+    let mut has_live = false;
+    for sid in 0..cnt {
+      let Ok(t) = remote.client.route_shard(ShardId(u64::from(sid)), now_ms) else {
+        return Ok(());
+      };
+      if t.shard_epoch.is_none() {
+        return Ok(());
+      }
+      has_live |= !t.is_local && t.owner != self_node && remote.client.has_live_peer(t.owner);
+    }
+    if cnt == 0 || !has_live {
+      return Ok(());
+    }
+    let budget = remote
+      .client
+      .call_budget(Some(deadline))
+      .map_err(|err| Error::Server(format!("safe-point call budget unavailable: {err}")))?;
+    let Some(ts) = scan_gc_lease_floor(backend, now_wall_ms, deadline)
+      .await
+      .map_err(|err| Error::Server(format!("SYS_GC_LEASE floor read failed: {err}")))?
+    else {
+      return Ok(());
+    };
+    let ceiling = tso_to_hlc_u64(ts);
+    if ts == 0 || ceiling == HlcTs::ZERO {
+      return Ok(());
+    }
+    let member = KvCoverageMember {
+      node_id: self_node.0,
+      core_id: 0,
+      keyspace_id: 0,
+    };
+    for sid in 0..cnt {
+      if budget.is_expired() {
+        break;
+      }
+      let shard = ShardId(u64::from(sid));
+      let Ok(target) = remote.client.route_shard(shard, now_ms) else {
+        continue;
+      };
+      if target.is_local || target.owner == self_node || !remote.client.has_live_peer(target.owner)
+      {
+        continue;
+      }
+      let Some(epoch) = target.shard_epoch else {
+        continue;
+      };
+      let key = (shard, epoch);
+      let mut req = KvMemberSafeReportReq {
+        wire_ver: 0,
+        shard_id: shard.0,
+        epoch: Some(epoch.0),
+        member,
+        coverage_ver: cache.get(&key).copied().unwrap_or(1),
+        has_oldest_active: false,
+        oldest_active_ms: 0,
+        oldest_active_log: 0,
+        safe_upper_ms: ceiling.physical_ms,
+        safe_upper_log: ceiling.logical,
+        ttl_ms: 60_000,
+      };
+      for attempt in 0..2 {
+        let res = remote
+          .client
+          .reader_report_safe_with_budget(target, req, budget)
+          .await;
+        match res {
+          Ok(r) if r.accepted => {
+            if r.coverage_ver > 0 {
+              cache.retain(|(s, e), _| *s != shard || *e == epoch);
+              cache.insert(key, r.coverage_ver);
+            }
+            break;
+          }
+          Ok(r) if r.coverage_ver > 0 && r.coverage_ver != req.coverage_ver => {
+            cache.retain(|(s, e), _| *s != shard || *e == epoch);
+            cache.insert(key, r.coverage_ver);
+            if attempt == 0 && !budget.is_expired() {
+              req.coverage_ver = r.coverage_ver;
+              continue;
+            }
+            break;
+          }
+          Ok(_) => break,
+          Err(err) => {
+            if matches!(err, KvRpcErr::StaleEpoch { .. } | KvRpcErr::NotHeld(_)) {
+              cache.remove(&key);
+            }
+            break;
+          }
+        }
+      }
+    }
+    Ok(())
+  }
+
+  pub(super) fn spawn_query_safepoint_loop(
+    cfg: &DaemonCfg,
+    backend: NodeKvBackend,
+    remote: RemoteKvStore,
+    stop: &Shutdown,
+  ) -> Result<ListenerHandle> {
+    let poll = Duration::from_millis(cfg.node.compact_poll_ms.max(15_000));
+    let stop_wait = stop.clone();
+    try_spawn_local_in(BACKGROUND_GROUP, async move {
+      let mut cache = HashMap::new();
+      while !stop_wait.hit() {
+        if let Ok(now_wall_ms) = try_wall_clock_ms() {
+          let round = drive_round(&backend, &remote, now_wall_ms, &mut cache);
+          match select(stop_wait.wait(), round).await {
+            Either::Left(()) => break,
+            Either::Right(Err(err)) if !stop_wait.hit() => {
+              log::warn!("anydbd: query safe-point coordinator failed: {err}");
+            }
+            Either::Right(_) => {}
+          }
+        }
+        if matches!(
+          select(stop_wait.wait(), sleep(poll)).await,
+          Either::Left(())
+        ) {
+          break;
+        }
+      }
+      Ok(())
+    })
+    .map_err(|err| {
+      Error::Server(format!(
+        "failed to spawn query safe-point coordinator: {err}"
+      ))
+    })
+  }
+}
+
 struct QueryGatewayHeartbeatCfg {
   node_id: u64,
   incarnation: u64,
@@ -524,55 +728,40 @@ fn spawn_query_gateway_heartbeat(
   cfg: QueryGatewayHeartbeatCfg,
   stop: &Shutdown,
 ) -> Result<ListenerHandle> {
-  let QueryGatewayHeartbeatCfg {
-    node_id,
-    incarnation,
-    seed_li,
-    core_idx,
-    peer_mtls,
-    cfg_endpoints,
-    snap_classes,
-  } = cfg;
   let hb_stop = stop.clone();
   try_spawn_local_in(BACKGROUND_GROUP, async move {
     let mut pool = GatewaySeedPool::new(
-      seed_li.len(),
-      core_idx,
-      peer_mtls.as_ref(),
-      cfg_endpoints,
-      snap_classes,
+      cfg.seed_li.len(),
+      cfg.core_idx,
+      cfg.peer_mtls.as_ref(),
+      cfg.cfg_endpoints,
+      cfg.snap_classes,
       QUERY_HB_TIMEOUT,
     )?;
     let mut cursor = 0_usize;
     while !hb_stop.hit() {
-      let len = seed_li.len();
+      let len = cfg.seed_li.len();
       let start = cursor % len.max(1);
       for off in 0..len {
         let idx = (start + off) % len;
-        let (addr, port_offset) = seed_li[idx];
+        let (addr, port_offset) = cfg.seed_li[idx];
         let Ok(rpc) = pool
-          .get_or_connect(idx, addr, port_offset, core_idx, QUERY_HB_TIMEOUT)
+          .get_or_connect(idx, addr, port_offset, cfg.core_idx, QUERY_HB_TIMEOUT)
           .await
         else {
           continue;
         };
-        let ok = matches!(
-          timeout(
-            QUERY_HB_TIMEOUT,
-            rpc.unary_with_opts::<WireHeartbeatReq, WireHeartbeatResp>(
-              SVC_TOPO,
-              M_TOPO_HEARTBEAT,
-              &WireHeartbeatReq {
-                node_id,
-                incarnation,
-              },
-              CallOpts::default().with_timeout(QUERY_HB_TIMEOUT),
-            ),
-          )
-          .await,
-          Ok(Ok(resp)) if resp.ok
+        let req = WireHeartbeatReq {
+          node_id: cfg.node_id,
+          incarnation: cfg.incarnation,
+        };
+        let call = rpc.unary_with_opts::<WireHeartbeatReq, WireHeartbeatResp>(
+          SVC_TOPO,
+          M_TOPO_HEARTBEAT,
+          &req,
+          CallOpts::default().with_timeout(QUERY_HB_TIMEOUT),
         );
-        if ok {
+        if matches!(timeout(QUERY_HB_TIMEOUT, call).await, Ok(Ok(resp)) if resp.ok) {
           cursor = idx;
         } else {
           pool.invalidate(idx);

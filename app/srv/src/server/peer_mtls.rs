@@ -446,10 +446,11 @@ impl<D: UdpDriver + 'static> PeerClientEndpoint<D> {
         Some(ep) => ep,
         None => {
           let bind_addr = ephemeral_bind_for(addr);
+          let cfg = self.cfg.plain_cfg.with_accept_enabled(false);
           let bound = Rc::new(
-            PlainEndpoint::bind(self.core.clone(), bind_addr, self.cfg.plain_cfg).map_err(
-              |err| Error::Server(format!("bind plaintext client endpoint failed: {err}")),
-            )?,
+            PlainEndpoint::bind(self.core.clone(), bind_addr, cfg).map_err(|err| {
+              Error::Server(format!("bind plaintext client endpoint failed: {err}"))
+            })?,
           );
           *slot.borrow_mut() = Some(Rc::clone(&bound));
           bound

@@ -29,8 +29,7 @@ fn sst_meta(id: u64, level: u8) -> SstMeta {
   SstMeta::new(
     id,
     level,
-    b"a".to_vec(),
-    b"z".to_vec(),
+    (b"a".to_vec(), b"z".to_vec()),
     64,
     1,
     FilterKeyDomain::FullKey,

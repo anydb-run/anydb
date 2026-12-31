@@ -144,12 +144,14 @@ fn sy1_12_later_batch_completion_waits_for_earlier_batch_before_projecting() -> 
     let admin = TenantPlane::new(raw)?;
 
     // Seed `suspended=true` through the engine's own tenant plane so both the local gate
-    // cache and KV start out suspended (`engine.seed` already warmed the gate slot).
+    // cache and KV start out suspended, then re-warm `rule_cache` after `set_suspended`
+    // bumped `meta.epoch` and evicted the stale rule entry.
     engine
       .tenant_plane()
       .set_suspended(TenantId::ROOT, tid, true)
       .await?;
     assert!(engine.tenant_plane().load_gate(tid).await?.suspended);
+    engine.tenant_plane().load_rules(tid).await?;
     ctrl.read_seq.borrow_mut().clear();
 
     // Batch 1 (`suspended=false`) pauses in flight; batch 2 (`suspended=true`) is queued immediately.

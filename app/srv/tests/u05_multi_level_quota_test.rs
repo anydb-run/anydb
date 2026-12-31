@@ -19,7 +19,8 @@ use anydb_rel_sys::{TenantRow, TenantRowKey};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{RelKey, RelRow, RowKeyAad, SpiRowCodec};
 use anydb_spi_tenant::{
-  AuthSession, AuthorizeSyncReq, CapMask, EngineChain, EngineHub, TenantPlaneSpi, TriggerCtx,
+  AuthSession, AuthorizeSyncReq, CapMask, CreateChildReq, EngineChain, EngineHub, TenantPlaneSpi,
+  TriggerCtx,
 };
 use anydb_spi_type::{
   EngineId, EngineMask, KeyspaceId, PrincipalId, ResourceId, RowScratch, SharedEngineCfg, TenantId,
@@ -138,14 +139,14 @@ async fn create_tree_tenant(
   let name = format!("t{id}");
   let requested = TenantId::new(id).ok_or("zero tenant id")?;
   let meta = plane
-    .create_child(
-      TenantId::ROOT,
-      parent,
-      &name,
-      Some(&name),
-      Some(requested),
-      None,
-    )
+    .create_child(CreateChildReq {
+      caller: TenantId::ROOT,
+      parent_id: parent,
+      name: &name,
+      route_slug: Some(&name),
+      requested: Some(requested),
+      timeout: None,
+    })
     .await?;
   let tenant_id = TenantId::new(meta.tenant_id).ok_or("zero tenant id")?;
   Ok(tenant_id)

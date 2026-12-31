@@ -115,6 +115,18 @@ impl FaultObjStore {
       TargetKind::Manifest => st.manifest_puts += 1,
     }
   }
+
+  async fn pre_put_fault(&self, target: TargetKind) -> ObjResult<bool> {
+    match self.take_fault(target) {
+      Some(FaultMode::Fail) => Err(ObjErr::Backend(Box::from("injected put failure"))),
+      Some(FaultMode::Pending) => {
+        pending::<()>().await;
+        Err(ObjErr::Cancelled)
+      }
+      Some(FaultMode::CommitThenPending) => Ok(true),
+      None => Ok(false),
+    }
+  }
 }
 
 fn classify_key(key: &ObjKey) -> Option<TargetKind> {
@@ -133,22 +145,11 @@ fn classify_key(key: &ObjKey) -> Option<TargetKind> {
 impl ObjStore for FaultObjStore {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     if let Some(target) = classify_key(key) {
-      if let Some(fault) = self.take_fault(target) {
-        match fault {
-          FaultMode::Fail => {
-            return Err(ObjErr::Backend(Box::from("injected put failure")));
-          }
-          FaultMode::Pending => {
-            pending::<()>().await;
-            return Err(ObjErr::Cancelled);
-          }
-          FaultMode::CommitThenPending => {
-            let _ = self.inner.put(key, data, cond).await?;
-            self.record_put(target, key);
-            pending::<()>().await;
-            return Err(ObjErr::Cancelled);
-          }
-        }
+      if self.pre_put_fault(target).await? {
+        let _ = self.inner.put(key, data, cond).await?;
+        self.record_put(target, key);
+        pending::<()>().await;
+        return Err(ObjErr::Cancelled);
       }
       let meta = self.inner.put(key, data, cond).await?;
       self.record_put(target, key);
@@ -230,22 +231,11 @@ impl ObjStreamStore for FaultObjStore {
   {
     let key = init.key.clone();
     if let Some(target) = classify_key(&key) {
-      if let Some(fault) = self.take_fault(target) {
-        match fault {
-          FaultMode::Fail => {
-            return Err(ObjErr::Backend(Box::from("injected put failure")));
-          }
-          FaultMode::Pending => {
-            pending::<()>().await;
-            return Err(ObjErr::Cancelled);
-          }
-          FaultMode::CommitThenPending => {
-            let _ = self.inner.put_stream(init, next_chunk).await?;
-            self.record_put(target, &key);
-            pending::<()>().await;
-            return Err(ObjErr::Cancelled);
-          }
-        }
+      if self.pre_put_fault(target).await? {
+        let _ = self.inner.put_stream(init, next_chunk).await?;
+        self.record_put(target, &key);
+        pending::<()>().await;
+        return Err(ObjErr::Cancelled);
       }
       let meta = self.inner.put_stream(init, next_chunk).await?;
       self.record_put(target, &key);
@@ -307,6 +297,25 @@ async fn open_engine(
   (dir, lsm)
 }
 
+fn assert_injected_fail<T>(res: Result<T, LsmErr>) {
+  assert!(matches!(res, Err(LsmErr::Obj(ref msg)) if msg.contains("injected put failure")));
+}
+
+async fn try_open_default(
+  tag: &str,
+  shard_id: u64,
+  epoch: u64,
+  obj: FaultObjStore,
+) -> (
+  PathBuf,
+  Result<LsmEngine<FaultObjStore, PlatDriver>, LsmErr>,
+) {
+  let (dir, disk) = temp_disk_cache(tag).await;
+  let cache = HybridCache::new(512 * 1024, disk);
+  let res = LsmEngine::open(LsmCfg::new(shard_id, Epoch(epoch)), obj, cache).await;
+  (dir, res)
+}
+
 #[hio::test]
 async fn k02_fenced_sync_wal_write_is_invisible_and_does_not_skip_seq() {
   let obj = FaultObjStore::new();
@@ -346,9 +355,7 @@ async fn k02_wal_fault_and_cancel_atomicity() {
 
   // flush_wal failure keeps queued records for ordered retry.
   obj.inject(TargetKind::Wal, FaultMode::Fail);
-  assert!(
-    matches!(e1.flush_wal().await, Err(LsmErr::Obj(ref msg)) if msg.contains("injected put failure"))
-  );
+  assert_injected_fail(e1.flush_wal().await);
   assert_eq!(e1.durable_wal_seq(), 0);
 
   // flush_wal cancellation before commit keeps queued records intact.
@@ -364,7 +371,7 @@ async fn k02_wal_fault_and_cancel_atomicity() {
       Some(DurabilityMode::SyncWal),
     )
     .await;
-  assert!(matches!(bad_sync, Err(LsmErr::Obj(ref msg)) if msg.contains("injected put failure")));
+  assert_injected_fail(bad_sync);
   assert_eq!(e1.get(b"bad1").await.unwrap(), None);
   assert_eq!(e1.next_seq(), 2);
 
@@ -417,9 +424,7 @@ async fn k02_sst_fault_and_cancel_keeps_frozen_readable_and_writes_once() {
   assert_eq!(e1.put(b"k2".to_vec(), b"v2".to_vec()).await.unwrap(), 2);
 
   obj.inject(TargetKind::Sst, FaultMode::Fail);
-  assert!(
-    matches!(e1.flush().await, Err(LsmErr::Obj(ref msg)) if msg.contains("injected put failure"))
-  );
+  assert_injected_fail(e1.flush().await);
   assert_eq!(e1.get(b"k1").await.unwrap(), Some(b"v1".to_vec()));
   assert_eq!(e1.manifest_snapshot().sst_li.len(), 0);
 
@@ -456,9 +461,7 @@ async fn k02_manifest_fault_and_cancel_writes_sst_once_and_preserves_atomicity()
 
   // Fail and cancel at atomic Manifest CAS publish.
   obj.inject(TargetKind::Manifest, FaultMode::Fail);
-  assert!(
-    matches!(e1.flush().await, Err(LsmErr::Obj(ref msg)) if msg.contains("injected put failure"))
-  );
+  assert_injected_fail(e1.flush().await);
   assert_eq!(e1.get(b"m1").await.unwrap(), Some(b"v1".to_vec()));
 
   obj.inject(TargetKind::Manifest, FaultMode::Pending);
@@ -524,11 +527,8 @@ async fn k02_cursor_replay_gap_detection_and_sealed_wal_truncation() {
       .unwrap();
   }
 
-  let (dir1, disk1) = temp_disk_cache("rep1").await;
-  let cache1 = HybridCache::new(512 * 1024, disk1);
-  let e1 = LsmEngine::open(LsmCfg::new(5, Epoch(1)), obj.clone(), cache1)
-    .await
-    .unwrap();
+  let (dir1, e1) = try_open_default("rep1", 5, 1, obj.clone()).await;
+  let e1 = e1.unwrap();
   assert_eq!(obj.wal_tail_reqs(), 0);
   assert_eq!(e1.get(b"k:0001").await.unwrap(), Some(b"v:0001".to_vec()));
   assert_eq!(e1.next_seq(), (total + 1) as u64);
@@ -542,12 +542,8 @@ async fn k02_cursor_replay_gap_detection_and_sealed_wal_truncation() {
     .put(&sealed_key, &sealed, PutCond::overwrite())
     .await
     .unwrap();
-  let (dir2, disk2) = temp_disk_cache("rep2").await;
-  let cache2 = HybridCache::new(512 * 1024, disk2);
-  let err = LsmEngine::open(LsmCfg::new(5, Epoch(2)), obj.clone(), cache2)
-    .await
-    .err();
-  assert_eq!(err, Some(LsmErr::Format(FormatErr::Truncated)));
+  let (dir2, res2) = try_open_default("rep2", 5, 2, obj.clone()).await;
+  assert_eq!(res2.err(), Some(LsmErr::Format(FormatErr::Truncated)));
 
   // Deleting a middle sealed segment creates a gap detected by open.
   obj
@@ -556,11 +552,8 @@ async fn k02_cursor_replay_gap_detection_and_sealed_wal_truncation() {
     .unwrap();
   let gap_key = ObjKey::parse(&wal_key_str(5, 20)).unwrap();
   obj.delete(&gap_key, DeleteCond::any()).await.unwrap();
-  let (dir3, disk3) = temp_disk_cache("rep3").await;
-  let cache3 = HybridCache::new(512 * 1024, disk3);
-  let gap_err = LsmEngine::open(LsmCfg::new(5, Epoch(3)), obj, cache3)
-    .await
-    .err();
+  let (dir3, res3) = try_open_default("rep3", 5, 3, obj).await;
+  let gap_err = res3.err();
   assert_eq!(
     gap_err,
     Some(LsmErr::WalSequence {

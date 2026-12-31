@@ -358,8 +358,7 @@ async fn os5_26_coalesces_overflow_filter_index_partitioned_leaves_and_scan_coal
   let meta = SstMeta::new(
     sst_id,
     1,
-    built.min_key,
-    built.max_key,
+    (built.min_key, built.max_key),
     built.bytes.len() as u64,
     built.entry_cnt,
     FilterKeyDomain::FullKey,
@@ -468,8 +467,7 @@ async fn os5_26_coalesces_overflow_filter_index_partitioned_leaves_and_scan_coal
   let p_meta = SstMeta::new(
     p_sst_id,
     1,
-    p_built.min_key,
-    p_built.max_key,
+    (p_built.min_key, p_built.max_key),
     p_built.bytes.len() as u64,
     p_built.entry_cnt,
     FilterKeyDomain::FullKey,

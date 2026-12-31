@@ -265,6 +265,20 @@ fn r17p11_stable_defaults_skip_backfill_and_volatile_uses_bound_identity() -> Te
     .await?;
     assert!(restarted_metric.base_scan_cnt.get() > scans_nested);
 
+    // Stable catalog builtins perform zero DDL row scans.
+    let scans_cat = restarted_metric.base_scan_cnt.get();
+    run_sql(
+      &mut restarted,
+      "ALTER TABLE a ADD COLUMN rt regtype DEFAULT to_regtype('int4'), \
+       ADD COLUMN ts oid DEFAULT pg_my_temp_schema()",
+    )
+    .await?;
+    assert_eq!(restarted_metric.base_scan_cnt.get(), scans_cat);
+    let cat_rows = run_sql(&mut restarted, "SELECT rt::text, ts FROM a ORDER BY id").await?;
+    assert_eq!(cat_rows.len(), 2);
+    assert_eq!(cell_text(&cat_rows[0], 0).as_deref(), Some("integer"));
+    assert_eq!(cell_text(&cat_rows[0], 1).as_deref(), Some("0"));
+
     // Unresolved function fails before any catalog write.
     let cols_before = column_names(&mut restarted, "a").await?;
     let err = exec_sql(

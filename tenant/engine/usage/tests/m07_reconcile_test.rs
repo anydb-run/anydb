@@ -16,11 +16,11 @@ use anydb_rel_sys::{USAGE_DELTA_SCHEMA, USAGE_ROLLUP_SCHEMA, UsageRollupRow};
 use anydb_spi_type::EngineId;
 use anydb_usage::{
   BottommostStockEntry, BottommostStockReport, Error as UsageError, GRANULARITY_LIFETIME,
-  KvUsageStore, PrefixStockKind, ReconcileOutcome, Result, SUBJECT_DB, SUBJECT_USER, UsageCtx,
-  UsageRow, UsageStore, UsageTarget, decode_usage_rollup_row, delta_to_usage_row,
-  encode_usage_delta_row, encode_usage_meta_delta_row, meta_delta_to_row, month_of_hour,
-  namespace_bytes_to_usage_deltas, tenant_table_range, usage_delta_key, usage_meta_delta_key,
-  usage_rollup_key,
+  KvUsageStore, PrefixRecalcReq, PrefixStockKind, ReconcileOutcome, Result, SUBJECT_DB,
+  SUBJECT_USER, UsageCtx, UsageRow, UsageStore, UsageTarget, decode_usage_rollup_row,
+  delta_to_usage_row, encode_usage_delta_row, encode_usage_meta_delta_row, meta_delta_to_row,
+  month_of_hour, namespace_bytes_to_usage_deltas, tenant_table_range, usage_delta_key,
+  usage_meta_delta_key, usage_rollup_key,
 };
 use hio_sync::{AbortSource, AbortToken};
 
@@ -186,6 +186,23 @@ async fn raw_db_summary(
   }
 }
 
+fn stock_entry(db_id: u64, data_byte: u64, meta_byte: u64, obj_cnt: u64) -> BottommostStockEntry {
+  BottommostStockEntry {
+    db_id,
+    data_byte,
+    meta_byte,
+    obj_cnt,
+  }
+}
+
+macro_rules! db_sum {
+  ($s:expr, $t:expr, $o:expr, $d:expr, $a:expr) => {
+    $s.read_db_summary($t, $o, $d, empty_budget(), $a)
+      .await?
+      .ok_or("db summary")?
+  };
+}
+
 #[test]
 fn bottommost_reconcile_converges_drift_and_settles_idle_months() -> TestResult {
   block_on(Box::pin(async {
@@ -233,18 +250,8 @@ fn bottommost_reconcile_converges_drift_and_settles_idle_months() -> TestResult 
     seed_fold(&store, target, &rows, &abort).await?;
 
     let entries = [
-      BottommostStockEntry {
-        db_id: owned_db.get(),
-        data_byte: 5_000,
-        meta_byte: 3_000,
-        obj_cnt: 7,
-      },
-      BottommostStockEntry {
-        db_id: orphan_db.get(),
-        data_byte: 300,
-        meta_byte: 900,
-        obj_cnt: 1,
-      },
+      stock_entry(owned_db.get(), 5_000, 3_000, 7),
+      stock_entry(orphan_db.get(), 300, 900, 1),
     ];
     let report = BottommostStockReport {
       job_id: 100,
@@ -261,10 +268,7 @@ fn bottommost_reconcile_converges_drift_and_settles_idle_months() -> TestResult 
     assert_eq!(outcome.meta_byte_delta, 1_452);
     assert_eq!(outcome.obj_cnt_delta, 0);
 
-    let owned = store
-      .read_db_summary(target, org, owned_db, empty_budget(), &abort)
-      .await?
-      .ok_or("owned db summary")?;
+    let owned = db_sum!(store, target, org, owned_db, &abort);
     assert_eq!(
       (
         owned.data_byte,
@@ -275,10 +279,7 @@ fn bottommost_reconcile_converges_drift_and_settles_idle_months() -> TestResult 
       ),
       (5_000, 3_000, 0, 7, as_of)
     );
-    let orphan = store
-      .read_db_summary(target, org, orphan_db, empty_budget(), &abort)
-      .await?
-      .ok_or("orphan db summary")?;
+    let orphan = db_sum!(store, target, org, orphan_db, &abort);
     assert_eq!(
       (orphan.data_byte, orphan.meta_byte, orphan.obj_cnt),
       (300, 900, 1)
@@ -363,12 +364,7 @@ fn bottommost_reconcile_skips_partial_coverage_reports() -> TestResult {
     ];
     seed_fold(&store, target, &rows, &abort).await?;
 
-    let entries = [BottommostStockEntry {
-      db_id: db.get(),
-      data_byte: 9_999,
-      meta_byte: 9_999,
-      obj_cnt: 99,
-    }];
+    let entries = [stock_entry(db.get(), 9_999, 9_999, 99)];
     let partial = BottommostStockReport {
       job_id: 200,
       full_bottommost_coverage: false,
@@ -381,10 +377,7 @@ fn bottommost_reconcile_skips_partial_coverage_reports() -> TestResult {
     assert_eq!(skipped, ReconcileOutcome::default());
     assert!(!skipped.applied);
 
-    let unchanged = store
-      .read_db_summary(target, org, db, empty_budget(), &abort)
-      .await?
-      .ok_or("db summary")?;
+    let unchanged = db_sum!(store, target, org, db, &abort);
     assert_eq!(
       (
         unchanged.data_byte,
@@ -404,10 +397,7 @@ fn bottommost_reconcile_skips_partial_coverage_reports() -> TestResult {
     let applied = store.reconcile_bottommost_stock(ctx, full).await?;
     assert!(applied.applied);
     assert_eq!(applied.adjusted_db_cnt, 1);
-    let converged = store
-      .read_db_summary(target, org, db, empty_budget(), &abort)
-      .await?
-      .ok_or("db summary")?;
+    let converged = db_sum!(store, target, org, db, &abort);
     assert_eq!((converged.data_byte, converged.meta_byte), (9_999, 9_999));
     assert_eq!(converged.obj_cnt, 99);
     Ok(())
@@ -435,12 +425,7 @@ fn bottommost_reconcile_replays_are_idempotent_and_preserve_later_writes() -> Te
     seed_fold(&store, target, &rows, &abort).await?;
     let ctx = usage_ctx(target, org, empty_budget(), &abort);
 
-    let entries = [BottommostStockEntry {
-      db_id: db.get(),
-      data_byte: 5_000,
-      meta_byte: 3_000,
-      obj_cnt: 7,
-    }];
+    let entries = [stock_entry(db.get(), 5_000, 3_000, 7)];
     let first = BottommostStockReport {
       job_id: 100,
       full_bottommost_coverage: true,
@@ -457,12 +442,7 @@ fn bottommost_reconcile_replays_are_idempotent_and_preserve_later_writes() -> Te
     let replay = store.reconcile_bottommost_stock(ctx, first).await?;
     assert_eq!(replay, ReconcileOutcome::default());
 
-    let entries_new = [BottommostStockEntry {
-      db_id: db.get(),
-      data_byte: 6_000,
-      meta_byte: 3_000,
-      obj_cnt: 8,
-    }];
+    let entries_new = [stock_entry(db.get(), 6_000, 3_000, 8)];
     let second = BottommostStockReport {
       job_id: 101,
       full_bottommost_coverage: true,
@@ -508,10 +488,7 @@ fn bottommost_reconcile_replays_are_idempotent_and_preserve_later_writes() -> Te
         .await?,
       3
     );
-    let after_fold = store
-      .read_db_summary(target, org, db, empty_budget(), &abort)
-      .await?
-      .ok_or("db summary")?;
+    let after_fold = db_sum!(store, target, org, db, &abort);
     assert_eq!(
       (
         after_fold.data_byte,
@@ -524,10 +501,7 @@ fn bottommost_reconcile_replays_are_idempotent_and_preserve_later_writes() -> Te
     // Replaying the older job id must not roll back the later fold.
     let stale = store.reconcile_bottommost_stock(ctx, first).await?;
     assert_eq!(stale, ReconcileOutcome::default());
-    let preserved = store
-      .read_db_summary(target, org, db, empty_budget(), &abort)
-      .await?
-      .ok_or("db summary")?;
+    let preserved = db_sum!(store, target, org, db, &abort);
     assert_eq!(
       (preserved.data_byte, preserved.meta_byte, preserved.obj_cnt),
       (6_256, 3_064, 9)
@@ -668,10 +642,23 @@ fn prefix_recalculation_reports_dry_run_applies_and_rejects_bad_requests() -> Te
     assert!(expected_data > 0 && expected_meta > 0);
 
     let range = tenant_table_range(org.get(), &USAGE_DELTA_SCHEMA);
+    fn prefix_req(
+      db_id: DatabaseId,
+      prefix_range: &KeyRange,
+      as_of_hour: u64,
+      apply_reconcile: bool,
+    ) -> PrefixRecalcReq<'_> {
+      PrefixRecalcReq {
+        db_id,
+        prefix_range,
+        as_of_hour,
+        apply_reconcile,
+      }
+    }
 
     // Dry run reports the recalculated stock without touching the summaries.
     let dry = store
-      .recalculate_prefix_stock(ctx, db, &range, as_of, false, classify)
+      .recalculate_prefix_stock(ctx, prefix_req(db, &range, as_of, false), classify)
       .await?;
     assert!(!dry.applied);
     assert_eq!(dry.db_id, db);
@@ -684,10 +671,7 @@ fn prefix_recalculation_reports_dry_run_applies_and_rejects_bad_requests() -> Te
       (dry.prev_data_byte, dry.prev_meta_byte, dry.prev_obj_cnt),
       (4_000, 2_048, 5)
     );
-    let unchanged = store
-      .read_db_summary(target, org, db, empty_budget(), &abort)
-      .await?
-      .ok_or("db summary")?;
+    let unchanged = db_sum!(store, target, org, db, &abort);
     assert_eq!(
       (unchanged.data_byte, unchanged.as_of_hour),
       (4_000, SEED_HOUR + 1)
@@ -695,15 +679,12 @@ fn prefix_recalculation_reports_dry_run_applies_and_rejects_bad_requests() -> Te
 
     // Applying commits the recalculated stock into db, owner and organization summaries.
     let applied = store
-      .recalculate_prefix_stock(ctx, db, &range, as_of, true, classify)
+      .recalculate_prefix_stock(ctx, prefix_req(db, &range, as_of, true), classify)
       .await?;
     assert!(applied.applied);
     assert_eq!(applied.scanned_key_cnt, 2);
     let expected = (expected_data, expected_meta, expected_obj);
-    let db_after = store
-      .read_db_summary(target, org, db, empty_budget(), &abort)
-      .await?
-      .ok_or("db summary")?;
+    let db_after = db_sum!(store, target, org, db, &abort);
     assert_eq!(
       (db_after.data_byte, db_after.meta_byte, db_after.obj_cnt),
       expected
@@ -748,7 +729,7 @@ fn prefix_recalculation_reports_dry_run_applies_and_rejects_bad_requests() -> Te
     ] {
       assert!(matches!(
         store
-          .recalculate_prefix_stock(ctx, db, &bad, as_of, false, classify)
+          .recalculate_prefix_stock(ctx, prefix_req(db, &bad, as_of, false), classify)
           .await,
         Err(UsageError::InvalidUsage)
       ));

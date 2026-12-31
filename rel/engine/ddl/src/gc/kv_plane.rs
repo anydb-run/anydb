@@ -1,6 +1,6 @@
 //! Authoritative KV-backed safe-point barrier and watermark persistence (`SYS_GC_LEASE`).
 
-use core::{result::Result as CoreResult, str::from_utf8};
+use core::{future::Future, result::Result as CoreResult, str::from_utf8};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{TimeoutBudget, hlc_to_tso_u64, tso_physical_ms};
@@ -9,7 +9,7 @@ use anydb_catalog::{
 };
 use anydb_cdc::SafePointRegistration;
 use anydb_spi_kv::{
-  KeyRange, KeyVersion, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
+  KeyRange, KeyVersion, KvErr, KvPair, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
   scan_gc_lease_floor,
 };
 use anydb_spi_type::DeadlineMs;
@@ -86,50 +86,117 @@ fn decode_kv_watermark(raw: &[u8]) -> Result<GcBound> {
   })
 }
 
+pub(super) trait PageScan {
+  fn scan_page(
+    &self,
+    range: &KeyRange,
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = CoreResult<Vec<KvPair>, KvErr>>;
+}
+
+pub(super) struct TxnPageScan<'a, T>(pub(super) &'a T);
+
+impl<T: KvTxn> PageScan for TxnPageScan<'_, T> {
+  #[inline]
+  fn scan_page(
+    &self,
+    range: &KeyRange,
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = CoreResult<Vec<KvPair>, KvErr>> {
+    self.0.scan(range, deadline)
+  }
+}
+
+pub(super) struct LatestPageScan<'a, B>(pub(super) &'a B);
+
+impl<B: KvStore> PageScan for LatestPageScan<'_, B> {
+  #[inline]
+  fn scan_page(
+    &self,
+    range: &KeyRange,
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = CoreResult<Vec<KvPair>, KvErr>> {
+    self.0.scan(range, None, deadline)
+  }
+}
+
+/// Scans `[begin, gc_prefix_upper(&begin))` in fixed-size pages and folds each page.
+pub(super) async fn scan_prefix_pages<S: PageScan>(
+  scanner: S,
+  begin: Vec<u8>,
+  deadline: Option<DeadlineMs>,
+  mut fold: impl FnMut(Vec<KvPair>) -> Result<()>,
+) -> Result<()> {
+  let end = gc_prefix_upper(&begin);
+  let mut range = KeyRange::forward(begin, end, GC_TASK_PAGE as usize);
+  loop {
+    let pair_li = scanner.scan_page(&range, deadline).await?;
+    let next = (pair_li.len() == GC_TASK_PAGE as usize)
+      .then(|| pair_li.last().map(|pair| next_key(&pair.key)))
+      .flatten();
+    fold(pair_li)?;
+    let Some(next) = next else {
+      break;
+    };
+    if next <= range.start || next >= range.end {
+      break;
+    }
+    range.start = next;
+  }
+  Ok(())
+}
+
+async fn scan_kv_barriers_with<S: PageScan>(
+  scanner: S,
+  keyspace_id: u32,
+  now_ms: u64,
+  deadline: Option<DeadlineMs>,
+) -> Result<(Option<u64>, Vec<Vec<u8>>)> {
+  let mut floor: Option<u64> = None;
+  let mut expired = Vec::new();
+  scan_prefix_pages(
+    scanner,
+    kv_barrier_prefix(keyspace_id),
+    deadline,
+    |pair_li| {
+      for pair in pair_li {
+        let (safe_point, expire_ts_ms) = decode_kv_pair(&pair.val)?;
+        if expire_ts_ms > now_ms {
+          floor = min_non_zero_floor(floor, safe_point);
+        } else if expired.len() < GC_TASK_PAGE as usize {
+          expired.push(pair.key);
+        }
+      }
+      Ok(())
+    },
+  )
+  .await?;
+  Ok((floor, expired))
+}
+
 pub(super) async fn scan_kv_barriers_in_txn<T: KvTxn>(
   txn: &T,
   keyspace_id: u32,
   now_ms: u64,
-  deadline: Option<anydb_spi_type::DeadlineMs>,
+  deadline: Option<DeadlineMs>,
 ) -> Result<(Option<u64>, Vec<Vec<u8>>)> {
-  let begin = kv_barrier_prefix(keyspace_id);
-  let end = gc_prefix_upper(&begin);
-  let mut cursor = begin;
-  let mut floor: Option<u64> = None;
-  let mut expired = Vec::new();
-  loop {
-    let pair_li = txn
-      .scan(
-        &KeyRange::forward(cursor.clone(), end.clone(), GC_TASK_PAGE as usize),
-        deadline,
-      )
-      .await?;
-    let Some(last) = pair_li.last().map(|pair| pair.key.clone()) else {
-      break;
-    };
-    let full_page = pair_li.len() == GC_TASK_PAGE as usize;
-    for pair in pair_li {
-      let (safe_point, expire_ts_ms) = decode_kv_pair(&pair.val)?;
-      if expire_ts_ms > now_ms {
-        if safe_point != 0 {
-          floor = Some(floor.map_or(safe_point, |cur| cur.min(safe_point)));
-        }
-      } else if expired.len() < GC_TASK_PAGE as usize {
-        expired.push(pair.key);
-      }
-    }
-    if !full_page {
-      break;
-    }
-    cursor = next_key(&last);
-    if cursor >= end {
-      break;
-    }
-  }
-  Ok((floor, expired))
+  scan_kv_barriers_with(TxnPageScan(txn), keyspace_id, now_ms, deadline).await
 }
 
-/// Loads the minimum live durable GC barrier timestamp for `keyspace_id` at `now_ms`.
+/// Scans durable GC barriers for `keyspace_id` at `LATEST` without registering a reader lease.
+pub(super) async fn scan_kv_barriers_latest<B: KvStore>(
+  backend: &B,
+  keyspace_id: u32,
+  now_ms: u64,
+  deadline: Option<DeadlineMs>,
+) -> Result<(Option<u64>, Vec<Vec<u8>>)> {
+  scan_kv_barriers_with(LatestPageScan(backend), keyspace_id, now_ms, deadline).await
+}
+
+/// Loads the minimum live durable GC barrier timestamp and expired barrier keys for `keyspace_id`.
+///
+/// Scans at `LATEST` without registering a reader lease; callers pass the resulting floor into
+/// drain to avoid rescanning per tick.
 pub(super) async fn kv_barrier_floor_and_expired<B: KvStore>(
   backend: &B,
   keyspace_id: u32,
@@ -137,10 +204,7 @@ pub(super) async fn kv_barrier_floor_and_expired<B: KvStore>(
   budget: TimeoutBudget,
 ) -> Result<(Option<u64>, Vec<Vec<u8>>)> {
   let deadline = budget.effective_deadline_checked()?;
-  let txn = backend.begin(deadline).await?;
-  let res = scan_kv_barriers_in_txn(&txn, keyspace_id, now_ms, deadline).await;
-  let _ = txn.rollback().await;
-  res
+  scan_kv_barriers_latest(backend, keyspace_id, now_ms, deadline).await
 }
 
 /// Loads the minimum live durable GC barrier timestamp for `keyspace_id` at `now_ms`.
@@ -150,7 +214,8 @@ pub(super) async fn kv_barrier_floor<B: KvStore>(
   now_ms: u64,
   budget: TimeoutBudget,
 ) -> Result<Option<u64>> {
-  let (floor, _) = kv_barrier_floor_and_expired(backend, keyspace_id, now_ms, budget).await?;
+  let deadline = budget.effective_deadline_checked()?;
+  let (floor, _) = scan_kv_barriers_latest(backend, keyspace_id, now_ms, deadline).await?;
   Ok(floor)
 }
 
@@ -210,7 +275,7 @@ async fn read_latest_watermark<B: KvStore>(
 }
 
 #[inline]
-fn min_non_zero_floor(cur: Option<u64>, next: u64) -> Option<u64> {
+pub(super) fn min_non_zero_floor(cur: Option<u64>, next: u64) -> Option<u64> {
   if next == 0 {
     return cur;
   }
@@ -395,13 +460,16 @@ pub async fn kv_gc_lease_floor<B: KvStore>(
 
 /// Advances and persists `(txn_safe_point, gc_safe_point)` in KV while holding the
 /// per-keyspace watermark arbitration lock across the barrier scan and the write.
+///
+/// Returns `(watermark, barrier_floor)` where `barrier_floor` is the live barrier floor
+/// observed under the lock.
 pub(super) async fn kv_advance_watermark<B: KvStore>(
   backend: &B,
   keyspace_id: u32,
   target: GcBound,
   now_ms: u64,
   budget: TimeoutBudget,
-) -> Result<GcBound> {
+) -> Result<(GcBound, Option<u64>)> {
   let deadline = budget.effective_deadline_checked()?;
   let key = kv_watermark_key(keyspace_id);
   for _ in 0..KV_SAFE_POINT_CAS_RETRY {
@@ -422,27 +490,17 @@ pub(super) async fn kv_advance_watermark<B: KvStore>(
         return Err(err);
       }
     };
-    // Start a fresh snapshot under the lock so every barrier committed before the
-    // lock was granted is visible to this scan.
-    let read_txn = match backend.begin(deadline).await {
-      Ok(read_txn) => read_txn,
+    // Scan at `LATEST` under the exclusive lock: every `kv_set_barrier` committed
+    // before the lock grant is visible and no concurrent `kv_set_barrier` can write
+    // until this transaction ends, avoiding an extra reader-lease snapshot scan.
+    let barrier_floor = match scan_kv_barriers_latest(backend, keyspace_id, now_ms, deadline).await
+    {
+      Ok((found, _)) => found,
       Err(err) => {
         let _ = txn.rollback().await;
-        return Err(err.into());
+        return Err(err);
       }
     };
-    let barrier_floor =
-      match scan_kv_barriers_in_txn(&read_txn, keyspace_id, now_ms, deadline).await {
-        Ok((found, _)) => {
-          let _ = read_txn.rollback().await;
-          found
-        }
-        Err(err) => {
-          let _ = read_txn.rollback().await;
-          let _ = txn.rollback().await;
-          return Err(err);
-        }
-      };
     let capped_txn = barrier_floor.map_or(target.txn_safe_point, |f| target.txn_safe_point.min(f));
     let capped_gc = barrier_floor.map_or(target.gc_safe_point, |f| target.gc_safe_point.min(f));
     let next_txn = prev.txn_safe_point.max(capped_txn);
@@ -453,7 +511,7 @@ pub(super) async fn kv_advance_watermark<B: KvStore>(
     };
     if next == prev {
       let _ = txn.rollback().await;
-      return Ok(next);
+      return Ok((next, barrier_floor));
     }
     let encoded = encode_kv_pair(next.txn_safe_point, next.gc_safe_point);
     let cond = watermark_version_cond(prev_version);
@@ -468,7 +526,7 @@ pub(super) async fn kv_advance_watermark<B: KvStore>(
     )
     .await
     {
-      Ok(_) => return Ok(next),
+      Ok(_) => return Ok((next, barrier_floor)),
       Err(Error::Kv(err)) if is_retryable_conflict(&err) => continue,
       Err(err) => return Err(err),
     }

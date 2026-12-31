@@ -20,7 +20,8 @@ use crate::{
   ts::prev_ts,
 };
 
-pub(super) const MAX_WAL_SEG_SUMMARIES: usize = 8192;
+pub(super) const MAX_WAL_SEG_SUMMARIES: usize = 16_384;
+const MAX_STAGED_SUMMARIES: usize = 131_072;
 const MAX_DECODED_SEG_CACHE: usize = 4;
 pub(super) const MAX_DECODED_SEG_EVENTS: usize = 16_384;
 
@@ -133,12 +134,57 @@ fn decode_intent_start_ts(raw: &[u8]) -> Result<HlcTs, CdcPollErr> {
   Ok(HlcTs::new(start_ms, start_log))
 }
 
+/// Aggregated digest for WAL segments evicted from the front of `ShardWalCdcCache::seg_li`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct EvictedPrefixMeta {
+  pub(super) len: usize,
+  pub(super) first_seq: u64,
+  pub(super) last_first_seq: u64,
+  pub(super) last_wal_seq: u64,
+  pub(super) min_retained_seq: u64,
+  pub(super) max_ts: Option<HlcTs>,
+  pub(super) earliest_ts: Option<HlcTs>,
+  pub(super) has_prefix_gap: bool,
+}
+
+impl EvictedPrefixMeta {
+  fn fold_seg(&mut self, seg: WalSegSummary, min_retained_seq: u64, low_watermark_seq: u64) {
+    if self.len == 0 {
+      *self = Self {
+        len: 1,
+        first_seq: seg.first_seq,
+        last_first_seq: seg.first_seq,
+        last_wal_seq: seg.last_seq,
+        min_retained_seq,
+        max_ts: seg.max_ts,
+        earliest_ts: seg.min_ts,
+        has_prefix_gap: seg.first_seq > 1 && seg.first_seq <= low_watermark_seq,
+      };
+      return;
+    }
+    let expected = self.last_wal_seq.saturating_add(1);
+    if seg.first_seq > expected && seg.first_seq <= low_watermark_seq.max(1) {
+      self.has_prefix_gap = true;
+    }
+    self.len += 1;
+    self.last_first_seq = seg.first_seq;
+    self.last_wal_seq = seg.last_seq;
+    self.min_retained_seq = min_retained_seq;
+    self.max_ts = self.max_ts.max(seg.max_ts);
+    self.earliest_ts = match (self.earliest_ts, seg.min_ts) {
+      (Some(a), Some(b)) => Some(a.min(b)),
+      (a, b) => a.or(b),
+    };
+  }
+}
+
 /// Bounded per-shard summary, recent-segment decode cache, and incremental intent tracker for CDC.
 #[derive(Default)]
 pub struct ShardWalCdcCache {
   min_retained_seq: u64,
   pub(super) seg_li: VecDeque<WalSegSummary>,
   pub(super) prefix_max_ts: VecDeque<Option<HlcTs>>,
+  pub(super) evicted: EvictedPrefixMeta,
   pub(super) verified_prefix_len: usize,
   pub(super) verified_first_seq: u64,
   pub(super) verified_last_seq: u64,
@@ -146,10 +192,11 @@ pub struct ShardWalCdcCache {
   pub(super) verified_min_retained: u64,
   pub(super) verified_has_prefix_gap: bool,
   pub(super) verified_earliest_ts: Option<HlcTs>,
+  staged_summaries: BTreeMap<u64, WalSegSummary>,
   decoded_map: BTreeMap<u64, CachedDecodedSeg>,
   oversized_seg: Option<(u64, CachedDecodedSeg)>,
-  intents_seeded: bool,
-  intent_seq: u64,
+  pub(super) intents_seeded: bool,
+  pub(super) intent_seq: u64,
   active_intents: BTreeMap<Vec<u8>, HlcTs>,
   cached_min_intent_ts: Option<HlcTs>,
 }
@@ -165,16 +212,23 @@ impl ShardWalCdcCache {
     let min_adv = min_retained_seq > self.min_retained_seq;
     if min_adv {
       self.min_retained_seq = min_retained_seq;
+      self.evicted = EvictedPrefixMeta::default();
       self.verified_prefix_len = 0;
     }
     let Some(first_live) = first_live else {
       self.seg_li.clear();
       self.prefix_max_ts.clear();
+      self.evicted = EvictedPrefixMeta::default();
       self.verified_prefix_len = 0;
+      self.staged_summaries.clear();
       self.decoded_map.clear();
       self.oversized_seg = None;
       return;
     };
+    if self.evicted.len > 0 && first_live != self.evicted.first_seq {
+      self.evicted = EvictedPrefixMeta::default();
+      self.verified_prefix_len = 0;
+    }
     let floor = if min_adv {
       min_retained_seq.max(first_live)
     } else {
@@ -186,6 +240,13 @@ impl ShardWalCdcCache {
         self.prefix_max_ts.pop_front();
       }
       self.verified_prefix_len = 0;
+    }
+    while self
+      .staged_summaries
+      .first_key_value()
+      .is_some_and(|(&seq, _)| seq < floor)
+    {
+      self.staged_summaries.pop_first();
     }
     while self
       .decoded_map
@@ -201,6 +262,142 @@ impl ShardWalCdcCache {
     }
   }
 
+  pub(super) fn push_verified_tail(
+    &mut self,
+    summary: WalSegSummary,
+    min_retained_seq: u64,
+    low_watermark_seq: u64,
+  ) {
+    if self
+      .seg_li
+      .back()
+      .is_some_and(|b| b.first_seq >= summary.first_seq)
+    {
+      self.insert(summary);
+      return;
+    }
+    if self.seg_li.len() >= MAX_WAL_SEG_SUMMARIES
+      && let Some(front) = self.seg_li.pop_front()
+    {
+      self.prefix_max_ts.pop_front();
+      self
+        .evicted
+        .fold_seg(front, min_retained_seq, low_watermark_seq);
+    }
+    let pmax = self
+      .prefix_max_ts
+      .back()
+      .copied()
+      .flatten()
+      .max(self.evicted.max_ts)
+      .max(summary.max_ts);
+    self.seg_li.push_back(summary);
+    self.prefix_max_ts.push_back(pmax);
+    if !self.staged_summaries.is_empty() {
+      self.staged_summaries.remove(&summary.first_seq);
+    }
+  }
+
+  pub(super) fn staged_summary(&self, first_seq: u64) -> Option<WalSegSummary> {
+    self.staged_summaries.get(&first_seq).copied()
+  }
+
+  pub(super) fn record_staged_summaries(&mut self, batch: &[WalSegSummary]) {
+    for &summary in batch {
+      if self.staged_summaries.len() >= MAX_STAGED_SUMMARIES
+        && !self.staged_summaries.contains_key(&summary.first_seq)
+      {
+        if self
+          .staged_summaries
+          .first_key_value()
+          .is_some_and(|(&oldest, _)| summary.first_seq > oldest)
+        {
+          self.staged_summaries.pop_first();
+        } else {
+          continue;
+        }
+      }
+      self.staged_summaries.insert(summary.first_seq, summary);
+    }
+  }
+
+  pub(super) fn clear_staged_summaries(&mut self) {
+    self.staged_summaries.clear();
+  }
+
+  pub(super) fn rebuild_tail_window(
+    &mut self,
+    summaries: &[WalSegSummary],
+    min_retained_seq: u64,
+    low_watermark_seq: u64,
+  ) {
+    self.rebuild_window_inner(summaries, min_retained_seq, low_watermark_seq, false);
+  }
+
+  pub(super) fn extend_tail_window(
+    &mut self,
+    summaries: &[WalSegSummary],
+    min_retained_seq: u64,
+    low_watermark_seq: u64,
+  ) {
+    self.rebuild_window_inner(summaries, min_retained_seq, low_watermark_seq, true);
+  }
+
+  fn rebuild_window_inner(
+    &mut self,
+    summaries: &[WalSegSummary],
+    min_retained_seq: u64,
+    low_watermark_seq: u64,
+    keep_evicted: bool,
+  ) {
+    if !keep_evicted {
+      self.evicted = EvictedPrefixMeta::default();
+    }
+    let keep_start = summaries.len().saturating_sub(MAX_WAL_SEG_SUMMARIES);
+    for &seg in &summaries[..keep_start] {
+      self
+        .evicted
+        .fold_seg(seg, min_retained_seq, low_watermark_seq);
+    }
+    self.seg_li.clear();
+    self.prefix_max_ts.clear();
+    let mut cur_max = self.evicted.max_ts;
+    let mut cur_earliest = self.evicted.earliest_ts;
+    let mut prev_wal = (self.evicted.len > 0).then_some(self.evicted.last_wal_seq);
+    let mut has_gap = self.evicted.has_prefix_gap;
+    for &seg in &summaries[keep_start..] {
+      if let Some(prev) = prev_wal
+        && seg.first_seq > prev.saturating_add(1)
+        && seg.first_seq <= low_watermark_seq.max(1)
+      {
+        has_gap = true;
+      }
+      prev_wal = Some(seg.last_seq);
+      cur_max = cur_max.max(seg.max_ts);
+      if let Some(t) = seg.min_ts {
+        cur_earliest = Some(cur_earliest.map_or(t, |p| p.min(t)));
+      }
+      self.seg_li.push_back(seg);
+      self.prefix_max_ts.push_back(cur_max);
+    }
+    self.min_retained_seq = min_retained_seq;
+    self.verified_min_retained = min_retained_seq;
+    self.verified_has_prefix_gap = has_gap;
+    self.verified_earliest_ts = cur_earliest;
+    self.staged_summaries.clear();
+    if let (Some(first), Some(last)) = (self.seg_li.front(), self.seg_li.back()) {
+      self.verified_prefix_len = self.seg_li.len();
+      self.verified_first_seq = first.first_seq;
+      self.verified_last_seq = last.first_seq;
+      self.verified_last_wal_seq = last.last_seq;
+    } else {
+      self.verified_prefix_len = 0;
+      self.verified_first_seq = 0;
+      self.verified_last_seq = 0;
+      self.verified_last_wal_seq = prev_wal.unwrap_or(0);
+    }
+  }
+
   pub(super) fn insert(&mut self, summary: WalSegSummary) {
     if self
       .seg_li
@@ -210,6 +407,7 @@ impl ShardWalCdcCache {
       if self.seg_li.len() >= MAX_WAL_SEG_SUMMARIES {
         self.seg_li.pop_front();
         self.prefix_max_ts.pop_front();
+        self.evicted = EvictedPrefixMeta::default();
         self.verified_prefix_len = 0;
       }
       let pmax = self
@@ -217,6 +415,7 @@ impl ShardWalCdcCache {
         .back()
         .copied()
         .flatten()
+        .max(self.evicted.max_ts)
         .max(summary.max_ts);
       self.seg_li.push_back(summary);
       self.prefix_max_ts.push_back(pmax);
@@ -232,9 +431,14 @@ impl ShardWalCdcCache {
       }
       Err(idx) => {
         if self.seg_li.len() >= MAX_WAL_SEG_SUMMARIES {
+          if idx == 0 {
+            self.verified_prefix_len = 0;
+            return;
+          }
           self.seg_li.pop_front();
           self.prefix_max_ts.pop_front();
-          let ins = idx.saturating_sub(1);
+          self.evicted = EvictedPrefixMeta::default();
+          let ins = idx - 1;
           self.seg_li.insert(ins, summary);
           self.prefix_max_ts.insert(ins, summary.max_ts);
           self.recompute_prefix_max_from(ins);
@@ -252,7 +456,7 @@ impl ShardWalCdcCache {
     let mut cur = if start_idx > 0 {
       self.prefix_max_ts[start_idx - 1]
     } else {
-      None
+      self.evicted.max_ts
     };
     for (seg, pmax) in self
       .seg_li
@@ -287,7 +491,7 @@ impl ShardWalCdcCache {
         .filter(|(s, _)| *s == first_seq)
         .map(|(_, seg)| seg)
     })?;
-    Some((seg.entries.len(), seg.arena.len(), 2))
+    Some((seg.entries.len(), seg.arena_len(), 2))
   }
 
   /// Returns the cached segment summary `(first_seq, last_seq, min_ts, max_ts)` if resident.
@@ -414,7 +618,7 @@ pub(super) async fn sync_shard_intents<O: ObjStore, D: FsExtDriver>(
     return reseed_shard_intents(engine, cache, ctx.last_wal_seq).await;
   }
 
-  let start_idx = ctx
+  let mut start_idx = ctx
     .sealed_segs
     .partition_point(|&(first_seq, _)| first_seq <= intent_seq)
     .saturating_sub(1);
@@ -423,6 +627,14 @@ pub(super) async fn sync_shard_intents<O: ObjStore, D: FsExtDriver>(
   let mut has_new_in_newly_read = false;
   if start_idx < ctx.sealed_segs.len() {
     let c = cache.borrow();
+    if c.evicted.len > 0
+      && intent_seq >= c.evicted.last_wal_seq
+      && ctx.sealed_segs.len() >= c.evicted.len
+      && ctx.sealed_segs[0].0 == c.evicted.first_seq
+      && ctx.sealed_segs[c.evicted.len - 1].0 == c.evicted.last_first_seq
+    {
+      start_idx = start_idx.max(c.evicted.len);
+    }
     for (first_seq, obj_key) in &ctx.sealed_segs[start_idx..] {
       if let Some(&(last_seq, _)) = ctx.newly_read_segs.get(first_seq) {
         if last_seq > intent_seq {

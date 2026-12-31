@@ -63,6 +63,8 @@ struct PausingStore {
   inner: MemObjStore,
   armed: Rc<Cell<bool>>,
   paused: Rc<Cell<bool>>,
+  armed_wal: Rc<Cell<bool>>,
+  paused_wal: Rc<Cell<bool>>,
 }
 
 impl PausingStore {
@@ -74,10 +76,20 @@ impl PausingStore {
       }
     }
   }
+
+  async fn pause_wal(&self, key: &ObjKey) {
+    if key.as_str().contains("/wal/") && self.armed_wal.take() {
+      self.paused_wal.set(true);
+      while self.paused_wal.get() {
+        yield_now().await;
+      }
+    }
+  }
 }
 
 impl ObjStore for PausingStore {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    self.pause_wal(key).await;
     self.inner.put(key, data, cond).await
   }
 
@@ -447,5 +459,106 @@ async fn gv3_21_latest_scan_is_linearizable_during_intent_resolution() -> Result
     Err(KvRpcErr::KeyLocked) => {}
     other => assert_eq!(other, Ok(after)),
   }
+  Ok(())
+}
+
+#[hio::test]
+async fn gv3_21_latest_batch_get_ignores_in_flight_2pc_commit_on_other_key()
+-> Result<(), Box<dyn Error>> {
+  let rig = setup("gv3-21-2pc-track-keys").await?;
+  let shard = ShardId(0);
+  let epoch = rig.epoch(0).ok_or("missing shard epoch")?;
+  let engine = rig.mgr.engine_live(shard)?;
+
+  rig
+    .store
+    .put(shard, Some(epoch), b"z".to_vec(), b"old".to_vec())
+    .await?;
+  let start = rig.clock.now()?;
+  let prepare = KvTxnPrepareReq {
+    shard_id: shard.0,
+    epoch: Some(epoch.0),
+    txn_id: TXN + 1,
+    start_ms: start.physical_ms,
+    start_log: start.logical,
+    primary_key: b"b".to_vec(),
+    is_primary: true,
+    lock_ttl_ms: 5_000,
+    item_li: vec![KvTxnPrepareItem::from_parts(
+      b"b".to_vec(),
+      WriteOp::Put(b"new".to_vec()),
+      WriteCond::None,
+      0,
+      start,
+    )],
+  };
+  let ack = rig.store.txn_prepare(shard, Some(epoch), prepare).await?;
+  rig
+    .clock
+    .observe(HlcTs::new(ack.observed_ms, ack.observed_log))?;
+  let chosen = rig.clock.now()?;
+
+  let mut commit = Box::pin(rig.store.txn_commit(
+    shard,
+    Some(epoch),
+    KvTxnCommitReq {
+      shard_id: shard.0,
+      epoch: Some(epoch.0),
+      txn_id: TXN + 1,
+      start_ms: start.physical_ms,
+      start_log: start.logical,
+      commit_ms: chosen.physical_ms,
+      commit_log: chosen.logical,
+    },
+  ));
+  rig.obj.armed_wal.set(true);
+  timeout(
+    BUDGET,
+    poll_fn(|cx| {
+      let polled = Pin::new(&mut commit).poll(cx);
+      assert!(polled.is_pending(), "commit completed before WAL pause");
+      if rig.obj.paused_wal.get() {
+        Poll::Ready(())
+      } else {
+        Poll::Pending
+      }
+    }),
+  )
+  .await
+  .map_err(|_| "commit did not reach WAL pause")?;
+
+  // Key `b` must be fenced while disjoint key `z` remains readable during the 2PC commit.
+  assert!(engine.blocks_snapshot_keys((chosen.physical_ms, chosen.logical), &[b"b".to_vec()]));
+  assert!(!engine.blocks_snapshot_keys((chosen.physical_ms, chosen.logical), &[b"z".to_vec()]));
+  let batch = timeout(
+    BUDGET,
+    rig.store.txn_batch_get(
+      shard,
+      Some(epoch),
+      KvTxnBatchGetReq {
+        wire_ver: KV_WIRE_VERSION,
+        shard_id: shard.0,
+        epoch: Some(epoch.0),
+        read_ms: LATEST.physical_ms,
+        read_log: LATEST.logical,
+        key_li: vec![b"z".to_vec()],
+      },
+    ),
+  )
+  .await
+  .map_err(|_| "disjoint batch_get timed out during in-flight 2PC commit")??;
+  assert!(batch.lock_li.is_empty());
+  assert_eq!(batch.item_li.len(), 1);
+  assert!(batch.item_li[0].found);
+  assert_eq!(batch.item_li[0].val, b"old");
+
+  assert!(rig.obj.paused_wal.replace(false));
+  let commit_ack = timeout(BUDGET, commit)
+    .await
+    .map_err(|_| "commit timed out after WAL unpause")??;
+  assert_eq!(
+    HlcTs::new(commit_ack.commit_ms, commit_ack.commit_log),
+    chosen
+  );
   Ok(())
 }

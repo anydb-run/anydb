@@ -7,7 +7,7 @@ mod common;
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_heal::{
   HealBudget, HealBudgetCfg, HealErr, PoolRebalancer, RebalanceCfg, RebalanceCheckpoint,
-  StoreLocatorSwitch,
+  RebalanceTarget, StoreLocatorSwitch,
 };
 use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, PutCond};
 use common::SpyMemStore;
@@ -53,7 +53,11 @@ async fn lr2_23_default_rejects_oversized_while_opt_in_streams_single_and_yields
     ..HealBudgetCfg::default()
   });
   let err_budgeted = default_reb
-    .rebalance_stream_budgeted(&src, &dst, &switch, "lr2_23/", &mut ckpt, &mut budget)
+    .rebalance_stream_budgeted(
+      RebalanceTarget::new(&src, &dst, &switch, "lr2_23/"),
+      &mut ckpt,
+      &mut budget,
+    )
     .await
     .unwrap_err();
   assert!(matches!(
@@ -121,7 +125,11 @@ async fn lr2_23_opt_in_budgeted_streams_oversized_below_min_chunk() {
     ..HealBudgetCfg::default()
   });
   let err = default_reb
-    .rebalance_stream_budgeted(&src, &dst, &switch, "lr2_23/", &mut ckpt, &mut budget)
+    .rebalance_stream_budgeted(
+      RebalanceTarget::new(&src, &dst, &switch, "lr2_23/"),
+      &mut ckpt,
+      &mut budget,
+    )
     .await
     .unwrap_err();
   assert!(matches!(err, HealErr::BudgetExceeded { .. }));
@@ -129,7 +137,11 @@ async fn lr2_23_opt_in_budgeted_streams_oversized_below_min_chunk() {
   let opt_in = PoolRebalancer::new(cfg).with_allow_oversized_single_stream(true);
   budget.reset_pass();
   let s1 = opt_in
-    .rebalance_stream_budgeted(&src, &dst, &switch, "lr2_23/", &mut ckpt, &mut budget)
+    .rebalance_stream_budgeted(
+      RebalanceTarget::new(&src, &dst, &switch, "lr2_23/"),
+      &mut ckpt,
+      &mut budget,
+    )
     .await
     .unwrap();
   assert_eq!(s1.migrated, 1);
@@ -145,7 +157,11 @@ async fn lr2_23_opt_in_budgeted_streams_oversized_below_min_chunk() {
 
   budget.reset_pass();
   let s2 = opt_in
-    .rebalance_stream_budgeted(&src, &dst, &switch, "lr2_23/", &mut ckpt, &mut budget)
+    .rebalance_stream_budgeted(
+      RebalanceTarget::new(&src, &dst, &switch, "lr2_23/"),
+      &mut ckpt,
+      &mut budget,
+    )
     .await
     .unwrap();
   assert_eq!(s2.migrated, 1);
@@ -178,7 +194,11 @@ async fn lr2_23_opt_in_yields_when_shared_budget_not_fresh() {
   });
   budget.consume_rebuild(512);
   let s = opt_in
-    .rebalance_stream_budgeted(&src, &dst, &switch, "lr2_23/", &mut ckpt, &mut budget)
+    .rebalance_stream_budgeted(
+      RebalanceTarget::new(&src, &dst, &switch, "lr2_23/"),
+      &mut ckpt,
+      &mut budget,
+    )
     .await
     .unwrap();
   assert_eq!(s.migrated, 0);

@@ -14,6 +14,8 @@ use anydb_spi_type::NodeEndpointSet;
 use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt};
 #[cfg(feature = "role-kv")]
+use safepoint::SafepointNodeRole;
+#[cfg(feature = "role-kv")]
 use {
   anydb_kv_rpc::ShardKvStore,
   anydb_net::Shutdown,
@@ -197,6 +199,10 @@ pub struct KvNodeMesh {
   cache_budget: CoreResult<CacheBudgetPlan, String>,
   #[cfg(feature = "role-kv")]
   dir_budget: Arc<OnceLock<DirBudgetEntry>>,
+  #[cfg(feature = "role-kv")]
+  safepoint_tx_li: Vec<MAsyncTx<mpmc::Ring<(u64, u64)>>>,
+  #[cfg(feature = "role-kv")]
+  safepoint_rx_li: Vec<MAsyncRx<mpmc::Ring<(u64, u64)>>>,
   pub(in crate::server) peer_mtls:
     Arc<OnceLock<(Option<ResolvedPeerMtlsCfg>, Option<NodeEndpointSet>)>>,
 }
@@ -252,6 +258,9 @@ impl KvNodeMesh {
     #[cfg(feature = "role-kv")]
     let (announced_tx_li, announced_rx_li): (Vec<_>, Vec<_>) =
       (0..sib).map(|_| mpmc::one_async()).unzip();
+    #[cfg(feature = "role-kv")]
+    let (safepoint_tx_li, safepoint_rx_li): (Vec<_>, Vec<_>) =
+      (0..sib).map(|_| mpmc::bounded_async(4)).unzip();
     #[cfg(feature = "role-kv")]
     let (
       (mesh_tx, mesh_rx),
@@ -327,6 +336,10 @@ impl KvNodeMesh {
       cache_budget,
       #[cfg(feature = "role-kv")]
       dir_budget: Arc::new(OnceLock::new()),
+      #[cfg(feature = "role-kv")]
+      safepoint_tx_li,
+      #[cfg(feature = "role-kv")]
+      safepoint_rx_li,
       peer_mtls: Arc::new(OnceLock::new()),
     }
   }
@@ -341,6 +354,30 @@ impl KvNodeMesh {
       .peer_mtls
       .get()
       .map_or((None, None), |(pm, eps)| (pm.clone(), eps.clone()))
+  }
+
+  /// Builds the per-core `hio_chan`-backed leader or follower role for safe-point floor distribution.
+  #[cfg(feature = "role-kv")]
+  fn safepoint_role(&self, core_idx: usize) -> Result<SafepointNodeRole> {
+    if core_idx == 0 {
+      let follower_ch_li = self
+        .safepoint_tx_li
+        .iter()
+        .cloned()
+        .zip(self.safepoint_rx_li.iter().cloned())
+        .collect();
+      Ok(SafepointNodeRole::Leader { follower_ch_li })
+    } else {
+      let floor_rx = self
+        .safepoint_rx_li
+        .get(core_idx - 1)
+        .cloned()
+        .ok_or_else(|| Error::Invalid(format!("missing safepoint channel for core {core_idx}")))?;
+      Ok(SafepointNodeRole::Follower {
+        floor_rx,
+        last_floor: (0, 0),
+      })
+    }
   }
 
   /// Resolves injected node-wide memory and same-filesystem capacity before workers start.

@@ -40,7 +40,7 @@ pub use peer_pool::{
 };
 
 use super::{
-  TopoSeedPollOutcome,
+  TopoSeedPollOutcome, TopoSeedPollReq,
   heartbeat::{HEARTBEAT_INTERVAL, send_heartbeats_to_seeds},
   poll_topo_seed_once,
   seeds::SeedConnCache,
@@ -59,6 +59,7 @@ use crate::{
 const BASE_RETRY_BACKOFF_MS: u64 = 100;
 const MAX_RETRY_BACKOFF_MS: u64 = 500;
 const LONG_POLL_WAIT_MS: u64 = 500;
+const PEER_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 fn self_incarnation_from_snap(snap: &TopoSnapshot, self_node: NodeId) -> Option<u64> {
   snap
@@ -68,16 +69,18 @@ fn self_incarnation_from_snap(snap: &TopoSnapshot, self_node: NodeId) -> Option<
     .map(|m| m.incarnation)
 }
 
-/// Resolves once the next member-peer reconnect window elapses, or never while no peer
-/// resync is pending so the caller keeps full control over cancellation.
+/// Periodically checks member-peer health and resolves once the next reconnect window elapses.
 async fn peer_resync_tick<S: KvLocalStore + 'static, C: RpcConn + 'static>(
   client: &Rc<KvRpcClient<PlatDriver, S, C>>,
   self_node: NodeId,
   tracked: &Rc<RefCell<TrackedPeers>>,
 ) {
-  let pending_reconnect = tracked.borrow().has_reconnect_pending();
-  if !pending_reconnect && !peer_pool_needs_sync(client, self_node, tracked) {
-    return pending().await;
+  loop {
+    let pending_reconnect = tracked.borrow().has_reconnect_pending();
+    if pending_reconnect || peer_pool_needs_sync(client, self_node, tracked) {
+      break;
+    }
+    sleep(PEER_HEALTH_CHECK_INTERVAL).await;
   }
   let now_ns = try_now_ns().unwrap_or_default();
   let wait = tracked
@@ -154,11 +157,13 @@ impl<S: KvLocalStore + 'static, C: RpcConn + 'static, E: PeerDialEndpoint<C>>
           let mut snap_cursor = 0_usize;
           if let TopoSeedPollOutcome::Payload(box_p) = poll_topo_seed_once(
             seed_cache,
-            core_idx,
-            None,
-            self.seed_addr_li,
-            0,
-            0,
+            TopoSeedPollReq {
+              core_idx,
+              endpoints: None,
+              seed_addrs: self.seed_addr_li,
+              min_ver: 0,
+              wait_ms: 0,
+            },
             &mut snap_cursor,
           )
           .await
@@ -367,11 +372,13 @@ fn spawn_topo_sync_loops_inner<
           // against dead `CONTROL` candidates on every resync window.
           let mut poll = pin!(poll_topo_seed_once(
             &mut seed_cache,
-            core_idx,
-            None,
-            &seed_addr_li,
-            cur_ver,
-            LONG_POLL_WAIT_MS,
+            TopoSeedPollReq {
+              core_idx,
+              endpoints: None,
+              seed_addrs: &seed_addr_li,
+              min_ver: cur_ver,
+              wait_ms: LONG_POLL_WAIT_MS,
+            },
             &mut next_cursor,
           ));
           loop {
@@ -438,14 +445,25 @@ fn spawn_topo_sync_loops_inner<
           if let Some(ref snap) = snap_opt {
             seed_cache.observe_snapshot(snap);
           }
+          if !seed_addr_li.is_empty() {
+            let now_ns = try_now_ns().unwrap_or_default();
+            seed_cache.deprioritize_closed_data_peers(
+              &seed_addr_li,
+              self_node,
+              |id| client.has_open_peer(id),
+              now_ns,
+            );
+          }
           if !seed_addr_li.is_empty()
             && let TopoSeedPollOutcome::Payload(payload) = poll_topo_seed_once(
               &mut seed_cache,
-              core_idx,
-              None,
-              &seed_addr_li,
-              client.topo_ver(),
-              0,
+              TopoSeedPollReq {
+                core_idx,
+                endpoints: None,
+                seed_addrs: &seed_addr_li,
+                min_ver: client.topo_ver(),
+                wait_ms: 0,
+              },
               &mut seed_cursor,
             )
             .await
@@ -457,7 +475,9 @@ fn spawn_topo_sync_loops_inner<
               .await
               .or_else(|| snap_opt.or_else(|| Some(client.topo_snapshot())));
           }
-          if peer_pool_needs_sync(&client, self_node, &tracked) {
+          if peer_pool_needs_sync(&client, self_node, &tracked)
+            || tracked.borrow().has_reconnect_pending()
+          {
             let fallback_snap = client.topo_snapshot();
             let snap = snap_opt.as_ref().map_or(&fallback_snap, |snap| snap);
             sync_peer_pool_refresh_fast(&client, &ep, self_node, &tracked, snap).await;

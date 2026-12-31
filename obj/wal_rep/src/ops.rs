@@ -485,4 +485,12 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
       .find(|node| node.online)
       .map_or_else(ObjStorageStats::default, |node| node.store.storage_stats())
   }
+
+  fn max_stream_obj_bytes(&self) -> Option<u64> {
+    let st = self.state.borrow();
+    st.replica_li
+      .iter()
+      .filter_map(|node| node.store.max_stream_obj_bytes())
+      .min()
+  }
 }

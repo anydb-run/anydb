@@ -2,12 +2,13 @@
 
 use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 
+use anydb_cluster_route::{RouteErr, TransportKind};
 use anydb_kv_rpc::TxnCommitCtx;
 use anydb_spi_kv::{
   FenceSet, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, ScanStatus, ShardFence,
   VersionedVal, WriteCond, WriteItem, WriteOp,
 };
-use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
+use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 use hio_sync::Notify;
 use hlc_clock::HlcTs;
 
@@ -35,6 +36,24 @@ pub(super) fn log_kv_err(op: &str, err: KvErr) -> KvErr {
     log::warn!("kv_adapter {op} failed: {err}");
   }
   err
+}
+
+fn map_route_err(err: RouteErr) -> KvErr {
+  match err {
+    RouteErr::StaleEpoch { expected, .. } => KvErr::StaleEpoch {
+      expected,
+      actual: Epoch::new(0),
+    },
+    RouteErr::Transport {
+      kind: TransportKind::Timeout,
+      ..
+    } => KvErr::LockTimeout,
+    RouteErr::NoActiveNode
+    | RouteErr::NotRoutable(_)
+    | RouteErr::RetryExhausted { .. }
+    | RouteErr::Transport { .. } => KvErr::Unavailable(err.to_string().into()),
+    other => KvErr::Internal(other.to_string().into()),
+  }
 }
 
 /// Concrete `RemoteKvStore` type used by [`NodeKvBackend`].
@@ -207,6 +226,38 @@ impl NodeKvBackend {
       actual: Epoch::new(0),
     })
   }
+
+  /// Selects `LATEST` only when every key in `key_li` routes to one `(owner, shard)` target.
+  ///
+  /// Multi-shard unpinned reads pin a fresh HLC snapshot so concurrent multi-shard commits
+  /// cannot produce a torn read across shards.
+  fn resolve_unpinned_batch_ts(&self, key_li: &[&[u8]]) -> KvResult<HlcTs> {
+    let now_ms = self.inner.now_ms.get();
+    let mut first_target: Option<(NodeId, ShardId)> = None;
+    let mut single_target = true;
+    for &key in key_li {
+      let target = self
+        .inner
+        .client
+        .route_key(key, now_ms)
+        .map_err(map_route_err)?;
+      let key_target = (target.owner, target.shard);
+      match first_target {
+        None => first_target = Some(key_target),
+        Some(first) if first != key_target => single_target = false,
+        Some(_) => {}
+      }
+    }
+    if single_target {
+      Ok(LATEST)
+    } else {
+      self
+        .inner
+        .clock
+        .now()
+        .map_err(|err| KvErr::Internal(err.to_string().into()))
+    }
+  }
 }
 
 impl KvStore for NodeKvBackend {
@@ -279,8 +330,13 @@ impl KvStore for NodeKvBackend {
     if key_li.is_empty() {
       return Ok(Vec::new());
     }
-    // Unpinned latest batch reads stay on the LATEST fast path while historical reads stay leased.
-    let ts = read_ts.unwrap_or(LATEST);
+    // Single-shard unpinned reads stay on the 1-RPC LATEST fast path; multi-shard reads pin one snapshot.
+    let ts = match read_ts {
+      Some(ts) => ts,
+      None => self
+        .resolve_unpinned_batch_ts(key_li)
+        .map_err(|err| log_kv_err("batch_get", err))?,
+    };
     let lease = OneShotLease::new(&self.inner, ts);
     let res = lease
       .slot()

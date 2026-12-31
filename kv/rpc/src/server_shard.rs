@@ -2,6 +2,7 @@
 
 #[macro_use]
 mod read;
+mod read_batch;
 mod read_err;
 mod scan;
 
@@ -423,26 +424,12 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
     self.txn_unlock_impl(shard, epoch, req).await
   }
 
-  async fn txn_get(
-    &self,
-    shard: ShardId,
-    epoch: Option<Epoch>,
-    req: KvTxnGetReq,
-  ) -> Result<KvTxnGetResp, KvRpcErr> {
-    let read_ts = HlcTs::new(req.read_ms, req.read_log);
-    read::require_latest_read(read_ts)?;
-    let span = ReadSpan::Point(&req.key);
-    self
-      .read_snapshot(shard, epoch, read_ts, span, |engine| {
-        read::txn_get(engine, &req, read_ts)
-      })
-      .await
-  }
-
   batch_get_trait_methods!(
-    txn_batch_get(KvTxnBatchGetReq) -> KvTxnBatchGetResp => txn_batch_get_impl,
-    txn_batch_get_leased(KvTxnBatchGetLeasedReq) -> KvTxnBatchGetLeasedResp
-      => txn_batch_get_leased_impl,
+    txn_get / txn_get_ref(KvTxnGetReq) -> KvTxnGetResp => txn_get_impl,
+    txn_scan / txn_scan_ref(KvTxnScanReq) -> KvTxnScanResp => txn_scan_impl,
+    txn_batch_get / txn_batch_get_ref(KvTxnBatchGetReq) -> KvTxnBatchGetResp => txn_batch_get_impl,
+    txn_batch_get_leased / txn_batch_get_leased_ref(KvTxnBatchGetLeasedReq)
+      -> KvTxnBatchGetLeasedResp => txn_batch_get_leased_impl,
   );
 
   async fn txn_single_commit(
@@ -454,22 +441,6 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
   ) -> Result<KvTxnCommitResp, KvRpcErr> {
     self
       .txn_single_commit_impl(shard, epoch, req, commit_ts)
-      .await
-  }
-
-  async fn txn_scan(
-    &self,
-    shard: ShardId,
-    epoch: Option<Epoch>,
-    req: KvTxnScanReq,
-  ) -> Result<KvTxnScanResp, KvRpcErr> {
-    let read_ts = HlcTs::new(req.read_ms, req.read_log);
-    read::require_latest_read(read_ts)?;
-    let span = ReadSpan::Range(&req.start, &req.end);
-    self
-      .read_snapshot(shard, epoch, read_ts, span, |engine| {
-        scan::txn_scan(engine, &req, read_ts)
-      })
       .await
   }
 
@@ -664,23 +635,11 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
     self.reader_report_safe_impl(shard, epoch, req).await
   }
 
-  async fn txn_get_leased(
-    &self,
-    shard: ShardId,
-    epoch: Option<Epoch>,
-    req: KvTxnGetLeasedReq,
-  ) -> Result<KvTxnGetResp, KvRpcErr> {
-    self.txn_get_leased_impl(shard, epoch, req).await
-  }
-
-  async fn txn_scan_leased(
-    &self,
-    shard: ShardId,
-    epoch: Option<Epoch>,
-    req: KvTxnScanLeasedReq,
-  ) -> Result<KvTxnScanResp, KvRpcErr> {
-    self.txn_scan_leased_impl(shard, epoch, req).await
-  }
+  batch_get_trait_methods!(
+    txn_get_leased / txn_get_leased_ref(KvTxnGetLeasedReq) -> KvTxnGetResp => txn_get_leased_impl,
+    txn_scan_leased / txn_scan_leased_ref(KvTxnScanLeasedReq) -> KvTxnScanResp
+      => txn_scan_leased_impl,
+  );
 
   async fn txn_register_shards(
     &self,

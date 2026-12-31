@@ -17,6 +17,8 @@ use hio_exec::spawn_local;
 use hio_exec::{Either, select};
 #[cfg(not(feature = "quic-mtls"))]
 use hio_quic_plain::PlainConn;
+#[cfg(all(feature = "role-obj", not(feature = "quic-mtls")))]
+use hio_quic_plain::PlainEndpointSet;
 #[cfg(any(
   not(feature = "quic-mtls"),
   feature = "role-consensus",
@@ -29,9 +31,7 @@ use hio_quic_plain::PlainConn;
   feature = "dns",
   feature = "mail_send"
 ))]
-use hio_quic_plain::PlainEndpoint;
-#[cfg(all(feature = "role-obj", not(feature = "quic-mtls")))]
-use hio_quic_plain::PlainEndpointSet;
+use hio_quic_plain::{PlainCfg, PlainEndpoint};
 #[cfg(not(feature = "quic-mtls"))]
 use hio_rpc::NetClass as RpcNetClass;
 #[cfg(feature = "quic-mtls")]
@@ -46,7 +46,18 @@ use hio_rpc::{RpcSetServer, ServerLimits};
 
 #[cfg(feature = "role-obj")]
 use super::super::bootstrap::{ListenerHandle, drain_rpc_server};
-#[cfg(all(feature = "role-obj", not(feature = "quic-mtls")))]
+#[cfg(any(
+  not(feature = "quic-mtls"),
+  feature = "role-consensus",
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-compact",
+  feature = "role-cron",
+  feature = "role-worker",
+  feature = "dns",
+  feature = "mail_send"
+))]
 use super::super::node::plain_cfg;
 #[cfg(feature = "quic-mtls")]
 use super::super::node::rpc_to_spi_net_class;
@@ -103,17 +114,31 @@ fn srv_err(ctx: &str, err: impl Display) -> Error {
   Error::Server(format!("{ctx}: {err}"))
 }
 
+/// Parameters for binding the per-core internal object RPC server.
+#[cfg(feature = "role-obj")]
+pub(super) struct ObjRpcBindSpec<'a> {
+  pub(super) drive_li: &'a [LocalDiskObj],
+  pub(super) group: Option<FreshGroup>,
+  pub(super) pool_handle: PoolSlotHandle<LocalObjTarget>,
+  pub(super) peer_base_li: &'a [SocketAddr],
+  pub(super) sec: PeerRpcSecurity<'a>,
+  pub(super) core_idx: usize,
+}
+
 /// Binds the object RPC server on every configured peer listen address.
 #[cfg(feature = "role-obj")]
 pub(super) fn spawn_obj_rpc_server_li(
-  drive_li: &[LocalDiskObj],
-  group: Option<FreshGroup>,
-  pool_handle: PoolSlotHandle<LocalObjTarget>,
-  peer_base_li: &[SocketAddr],
-  sec: PeerRpcSecurity<'_>,
-  core_idx: usize,
+  spec: ObjRpcBindSpec<'_>,
   stop: &Shutdown,
 ) -> Result<ListenerHandle> {
+  let ObjRpcBindSpec {
+    drive_li,
+    group,
+    pool_handle,
+    peer_base_li,
+    sec,
+    core_idx,
+  } = spec;
   let PeerRpcSecurity {
     endpoints,
     peer_mtls,
@@ -135,9 +160,15 @@ pub(super) fn spawn_obj_rpc_server_li(
     .collect();
   #[cfg(feature = "quic-mtls")]
   let srv: ObjRpcSetServer = {
-    let transport = PeerTransportCfg::from_resolved(core_idx, peer_mtls, DEFAULT_PEER_ALPN)?;
+    let transport = with_obj_rpc_streams(PeerTransportCfg::from_resolved(
+      core_idx,
+      peer_mtls,
+      DEFAULT_PEER_ALPN,
+    )?);
     let split = transport.split_service_listen_addrs(&addr_li, endpoints, 1, true)?;
-    transport.bind_peer_server(current_net_core(), &split, limits)?
+    transport
+      .bind_peer_server(current_net_core(), &split, limits)
+      .map_err(|e| srv_err(&format!("obj rpc bind `{addr_li:?}` failed"), e))?
   };
   #[cfg(not(feature = "quic-mtls"))]
   let srv: ObjRpcSetServer = {
@@ -154,8 +185,8 @@ pub(super) fn spawn_obj_rpc_server_li(
         "NetClass::Public peer endpoints require the `quic-mtls` feature",
       )));
     }
-    let ep_set = PlainEndpointSet::bind_all(current_net_core(), &addr_li, plain_cfg(core_idx))
-      .map_err(|e| srv_err(&format!("obj rpc multipath bind `{addr_li:?}` failed"), e))?;
+    let ep_set = PlainEndpointSet::bind_all(current_net_core(), &addr_li, obj_plain_cfg(core_idx))
+      .map_err(|e| srv_err(&format!("obj rpc bind `{addr_li:?}` failed"), e))?;
     RpcSetServer::with_limits(ep_set, limits)
   };
   let handler = ObjRpcHandler::new_multi_with_pool_handle(drive_uuid_li, pool_handle)
@@ -214,6 +245,36 @@ pub(super) async fn teardown_listeners(stop: &Shutdown, handle_li: Vec<ListenerH
 const LOOPBACK_PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const CROSS_NODE_PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(3_500);
 const OBJ_POOL_RPC_TIMEOUT: Duration = Duration::from_secs(45);
+/// QUIC stream concurrency limit aligned with `ServerLimits::with_max_inflight_streams(4096)`.
+const OBJ_RPC_MAX_STREAMS: u64 = 4096;
+
+#[cfg(feature = "quic-mtls")]
+pub(super) fn with_obj_rpc_streams(mut transport: PeerTransportCfg) -> PeerTransportCfg {
+  transport.plain_cfg = transport
+    .plain_cfg
+    .with_max_streams_bidi(OBJ_RPC_MAX_STREAMS);
+  let ep_cfg = transport
+    .endpoint_cfg
+    .clone()
+    .with_max_stream(OBJ_RPC_MAX_STREAMS, OBJ_RPC_MAX_STREAMS);
+  transport.with_endpoint_cfg(ep_cfg)
+}
+
+#[cfg(any(
+  not(feature = "quic-mtls"),
+  feature = "role-consensus",
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-compact",
+  feature = "role-cron",
+  feature = "role-worker",
+  feature = "dns",
+  feature = "mail_send"
+))]
+fn obj_plain_cfg(core_idx: usize) -> PlainCfg {
+  plain_cfg(core_idx).with_max_streams_bidi(OBJ_RPC_MAX_STREAMS)
+}
 
 pub(super) fn peer_handshake_timeout(addr: SocketAddr) -> Duration {
   if addr.ip().is_loopback() {
@@ -277,7 +338,11 @@ impl ObjDialState {
       } else {
         handshake_timeout.max(CROSS_NODE_PEER_HANDSHAKE_TIMEOUT)
       };
-      let mut transport = PeerTransportCfg::from_resolved(core_idx, peer_mtls, DEFAULT_PEER_ALPN)?;
+      let mut transport = with_obj_rpc_streams(PeerTransportCfg::from_resolved(
+        core_idx,
+        peer_mtls,
+        DEFAULT_PEER_ALPN,
+      )?);
       transport.plain_cfg = transport
         .plain_cfg
         .with_handshake_timeout(effective_timeout);
@@ -380,16 +445,30 @@ impl ObjDialState {
   }
 }
 
+/// Parameters for connecting a peer object RPC handle over bulk paths.
+pub(super) struct PeerConnectSpec<'a> {
+  pub(super) paths: &'a [PathMeta],
+  pub(super) core_idx: usize,
+  pub(super) peer_mtls: Option<&'a ResolvedPeerMtlsCfg>,
+  pub(super) stop: Option<&'a Shutdown>,
+  pub(super) deadline: Option<Instant>,
+  pub(super) handshake_timeout: Duration,
+  pub(super) retry_pause: Duration,
+}
+
 /// Connects one peer object RPC handle over up to `MAX_PATHS` bulk paths.
 pub(super) async fn connect_peer_obj_rpc_paths(
-  paths: &[PathMeta],
-  core_idx: usize,
-  peer_mtls: Option<&ResolvedPeerMtlsCfg>,
-  stop: Option<&Shutdown>,
-  deadline: Option<Instant>,
-  handshake_timeout: Duration,
-  retry_pause: Duration,
+  spec: PeerConnectSpec<'_>,
 ) -> Result<Rc<ObjPeerConn<PlatDriver, PeerObjRpcConn>>> {
+  let PeerConnectSpec {
+    paths,
+    core_idx,
+    peer_mtls,
+    stop,
+    deadline,
+    handshake_timeout,
+    retry_pause,
+  } = spec;
   let bulk_paths: Vec<PathMeta> = paths
     .iter()
     .copied()
@@ -482,15 +561,15 @@ pub(super) async fn connect_remote_obj_pool(
   } else {
     CROSS_NODE_PEER_HANDSHAKE_TIMEOUT
   };
-  let peer_conn = connect_peer_obj_rpc_paths(
-    &paths,
+  let peer_conn = connect_peer_obj_rpc_paths(PeerConnectSpec {
+    paths: &paths,
     core_idx,
-    sec.peer_mtls,
-    Some(stop),
-    None,
+    peer_mtls: sec.peer_mtls,
+    stop: Some(stop),
+    deadline: None,
     handshake_timeout,
-    Duration::from_millis(30),
-  )
+    retry_pause: Duration::from_millis(30),
+  })
   .await?;
   let client =
     PeerObjClient::remote_conn_pool_reconnect(Rc::clone(&peer_conn), OBJ_POOL_RPC_TIMEOUT);
@@ -511,15 +590,15 @@ pub(super) async fn connect_and_describe_peer(
   let (meta, hs) = (bulk_meta(addr, sec), peer_handshake_timeout(addr));
   let mut last_err = None;
   while Instant::now() < deadline {
-    let peer_conn = connect_peer_obj_rpc_paths(
-      &[meta],
+    let peer_conn = connect_peer_obj_rpc_paths(PeerConnectSpec {
+      paths: &[meta],
       core_idx,
-      sec.peer_mtls,
-      Some(stop),
-      Some(deadline),
-      hs,
-      Duration::from_millis(30),
-    )
+      peer_mtls: sec.peer_mtls,
+      stop: Some(stop),
+      deadline: Some(deadline),
+      handshake_timeout: hs,
+      retry_pause: Duration::from_millis(30),
+    })
     .await?;
     let rem = deadline.saturating_duration_since(Instant::now());
     if rem.is_zero() {
@@ -572,15 +651,15 @@ pub(super) async fn connect_local_ec_pool_client_li(
       None => {
         // Use a short loopback handshake timeout so sibling cores racing ahead of
         // core 0's UDP bind recover quickly instead of stalling 1.5s on shutdown/boot.
-        let conn_res = connect_peer_obj_rpc_paths(
+        let conn_res = connect_peer_obj_rpc_paths(PeerConnectSpec {
           paths,
           core_idx,
           peer_mtls,
-          Some(stop),
-          Some(deadline),
-          Duration::from_millis(100),
-          Duration::from_millis(10),
-        )
+          stop: Some(stop),
+          deadline: Some(deadline),
+          handshake_timeout: Duration::from_millis(100),
+          retry_pause: Duration::from_millis(10),
+        })
         .await
         .map(|conn| {
           Rc::new(PeerObjClient::remote_conn_pool_reconnect(
@@ -676,7 +755,9 @@ pub(super) fn ec_pool_endpoint_for(
   } else {
     handshake_timeout.max(CROSS_NODE_PEER_HANDSHAKE_TIMEOUT)
   };
-  let cfg = super::super::node::plain_cfg(core_idx).with_handshake_timeout(effective_timeout);
+  let cfg = obj_plain_cfg(core_idx)
+    .with_handshake_timeout(effective_timeout)
+    .with_accept_enabled(false);
   let bind = super::super::node::ephemeral_bind_for(addr);
   let ep = Rc::new(
     PlainEndpoint::bind(current_net_core(), bind, cfg)

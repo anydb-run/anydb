@@ -42,6 +42,7 @@ use super::{
   sched::{BACKGROUND_GROUP, OLTP_GROUP, install_default_share},
   topology::{CancelPlan, cancel_server_cnt, check_cancel_core_cnt},
   worker::{WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
+  worker_bg::PgAuthInvalCtrl,
 };
 #[cfg(feature = "worker_workerd")]
 use crate::admin::http::deploy_channel;
@@ -462,6 +463,16 @@ where
     // listeners must share one cancel registry and one notification pipeline.
     let registry = CancelRegistry::new().map_err(|err| Error::Server(err.to_string()))?;
     if let Some(admin_uds_path) = cfg.admin_uds.clone() {
+      let ctrl = AdminUdsCtrl {
+        stop: boot.stop(),
+        witness_tx: witness_ctrl_tx,
+        #[cfg(feature = "role-kv")]
+        cache_ctrl,
+        pg_auth_inval: Some(PgAuthInvalCtrl::spawn_for_engine(
+          Rc::clone(&engine),
+          boot.stop(),
+        )?),
+      };
       #[cfg(feature = "mail_send")]
       let listener = start_admin_uds_task_with_mail(
         Rc::clone(engine.tenant_plane()),
@@ -469,12 +480,7 @@ where
         cfg.node_key.clone(),
         listener_gate.clone(),
         mail_init,
-        AdminUdsCtrl {
-          stop: boot.stop(),
-          witness_tx: witness_ctrl_tx,
-          #[cfg(feature = "role-kv")]
-          cache_ctrl,
-        },
+        ctrl,
       )
       .await?;
       #[cfg(not(feature = "mail_send"))]
@@ -483,12 +489,7 @@ where
         admin_uds_path,
         cfg.node_key.clone(),
         listener_gate.clone(),
-        AdminUdsCtrl {
-          stop: boot.stop(),
-          witness_tx: witness_ctrl_tx,
-          #[cfg(feature = "role-kv")]
-          cache_ctrl,
-        },
+        ctrl,
       )
       .await?;
       admin_uds = Some(listener);
@@ -635,6 +636,7 @@ where
           stop: worker_stop.clone(),
           stat_li: worker_stat,
           inv: None,
+          auth_inval_rx: None,
           peer_db: None,
           is_first: local == 0,
           stop_auth_on_exit: false,

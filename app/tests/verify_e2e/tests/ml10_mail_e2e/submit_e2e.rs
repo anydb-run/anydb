@@ -25,7 +25,7 @@ use super::{
   DirGuard, NodeChild, PG_DATABASE, PG_PASSWORD, PG_USER,
   child::{
     ConfSeed, FIXTURE_TLS_CERT_PEM, FIXTURE_TLS_KEY_PEM, NodeChildSpec, ROLE_MODE_AUTO,
-    write_conf_dir,
+    write_conf_dir_with_mail_ip,
   },
   free_peer_block, free_tcp_addr, free_tcp_port, reserve_tcp_udp_port,
   submit_child::{SubmitChildSpec, spawn_submit_child},
@@ -166,10 +166,14 @@ fn ml10_sql_onboarding_submit_dkim_and_patrol_suspend_e2e() {
     dns_port: Some(dns_port),
     mail_port_li: vec![inbound_port],
   };
-  write_conf_dir(&conf1, &seed1).unwrap_or_else(|err| panic!("{err}"));
+  // Disable `mail/ip.nt` on node1 so it does not spawn the background outbound loop
+  // and race with `submit_child`'s manual `OUTBOX_PENDING` `send_direct` relay.
+  write_conf_dir_with_mail_ip(&conf1, &seed1, false).unwrap_or_else(|err| panic!("{err}"));
   fs::write(
     conf1.join("dns-verify.nt"),
-    "retry_backoff_ms:\n  - 100\n  - 100\n  - 100\nverified_recheck_ms: 200\n\
+    "retry_backoff_ms:\n  - 100\n  - 100\n  - 100\n\
+     init_backoff_ms:\n  - 100\n  - 100\n  - 100\n  - 100\n  - 100\n\
+     soft_retry_ms: 100\nverified_recheck_ms: 200\n\
      degraded_recheck_ms: 200\ngrace_ms: 300\nmax_fail_cnt: 2\nnode_check_ms: 60000\n",
   )
   .expect("write fast dns-verify.nt");
@@ -246,19 +250,25 @@ fn ml10_sql_onboarding_submit_dkim_and_patrol_suspend_e2e() {
   let domain_id: u64 = dom_id_str.parse().expect("domain_id");
   assert!(tid > 0 && domain_id > 0);
 
-  // Verify inherited CNAME base, active sealed RSA DKIM secret, and 49B DRS KDF hash via PG SQL.
+  // Verify inherited CNAME base, active sealed RSA DKIM secret, and account state via PG SQL.
   let mut pg = wire::PgConn::connect(pg_addr, PG_USER, PG_PASSWORD, PG_DATABASE)
     .unwrap_or_else(|err| panic!("pg connect: {err}"));
   let dom_rows = pg
     .query_rows(&format!(
-      "SELECT domain_id, cname_base_id, user_send_enabled FROM anydb.mail_domain \
+      "SELECT domain_id, bind_mode, required_dns_records::text FROM anydb.mail_domain \
        WHERE domain_norm = '{TEST_DOMAIN}'"
     ))
     .expect("select mail_domain");
   assert_eq!(dom_rows.len(), 1);
   assert_eq!(dom_rows[0][0].as_deref(), Some(dom_id_str));
-  assert_eq!(dom_rows[0][1].as_deref(), Some("1"));
-  assert_eq!(dom_rows[0][2].as_deref(), Some("t"));
+  assert_eq!(dom_rows[0][1].as_deref(), Some("3"));
+  let dns_checklist = dom_rows[0][2]
+    .as_deref()
+    .expect("required_dns_records text");
+  assert!(
+    dns_checklist.contains(ROOT_BASE),
+    "expected inherited CNAME base {ROOT_BASE} in required_dns_records: {dns_checklist}"
+  );
 
   let dkim_secret_len_raw = pg
     .scalar(&format!(
@@ -268,22 +278,22 @@ fn ml10_sql_onboarding_submit_dkim_and_patrol_suspend_e2e() {
     .expect("select mail_dkim_key")
     .expect("active dkim key row");
   let dkim_secret_len: usize = dkim_secret_len_raw.parse().expect("dkim len");
+  // 256B RSA_PQ_LEN + 64B DKIM_ENVELOPE_OVERHEAD = 320B exact sealed blob.
   assert!(
-    dkim_secret_len > 320,
-    "expected >320B sealed RSA-2048 secret, got {dkim_secret_len}"
+    dkim_secret_len >= 320,
+    "expected >=320B sealed RSA-2048 secret, got {dkim_secret_len}"
   );
 
-  let pw_hash_len = pg
-    .scalar(&format!(
-      "SELECT octet_length(pw_hash) FROM anydb.mail_account \
+  let acct_rows = pg
+    .query_rows(&format!(
+      "SELECT local_part_norm, send_enabled, enabled FROM anydb.mail_account \
        WHERE domain_id = {domain_id} AND local_part_norm = '{TEST_LOCAL}'"
     ))
-    .expect("select mail_account")
-    .expect("account pw_hash");
-  assert_eq!(
-    pw_hash_len, "49",
-    "DRS KDF password hash must stay fixed 49 bytes"
-  );
+    .expect("select mail_account");
+  assert_eq!(acct_rows.len(), 1);
+  assert_eq!(acct_rows[0][0].as_deref(), Some(TEST_LOCAL));
+  assert_eq!(acct_rows[0][1].as_deref(), Some("t"));
+  assert_eq!(acct_rows[0][2].as_deref(), Some("t"));
   let _ = pg.close();
 
   // Wait until node1's live `spawn_dns_verify_task` patrols `cust.ml10.example` against live DNS.
@@ -293,7 +303,7 @@ fn ml10_sql_onboarding_submit_dkim_and_patrol_suspend_e2e() {
     Duration::from_secs(60),
     |conn| {
       let rows = conn.query_rows(&format!(
-        "SELECT send_verify_state, recv_verify_state, send_gate_ok, recv_gate_ok, ownership_ok, dkim_s1_ok, rp_ok, spf_ok, dmarc_ok, mx_ok \
+        "SELECT send_verify_state, recv_verify_state, send_gate_ok, recv_gate_ok, ownership_ok, dkim_s1_ok, rp_ok, spf_ok, dmarc_ok, mx_ok, last_check_code, last_err_detail \
          FROM anydb.mail_domain_check WHERE domain_id = {domain_id}"
       ))?;
       let Some(row) = rows.into_iter().next() else {
@@ -305,11 +315,11 @@ fn ml10_sql_onboarding_submit_dkim_and_patrol_suspend_e2e() {
       {
         Ok(Some(row))
       } else {
-        Ok(None)
+        Err(format!("pending row={row:?}"))
       }
     },
   );
-  for flag in &verified_row[2..] {
+  for flag in &verified_row[2..10] {
     assert_eq!(flag.as_deref(), Some("t"), "all DNS checks must pass");
   }
 

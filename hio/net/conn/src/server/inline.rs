@@ -108,7 +108,9 @@ where
     tx: &mut Vec<u8>,
   ) -> InlineStep {
     match self.idle.try_recv(key, rx) {
-      Err(Error::Io(err)) if err.kind() == ErrorKind::WouldBlock => {
+      Err(Error::Io(err))
+        if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+      {
         if hup {
           self.close_parked(key).await;
           InlineStep::Closed
@@ -120,7 +122,11 @@ where
         self.close_parked(key).await;
         InlineStep::Closed
       }
-      Err(_) => InlineStep::Unpark(Vec::new()),
+      Err(err) => {
+        log::debug!("hio_conn: inline recv failed: {err:?}");
+        self.close_parked(key).await;
+        InlineStep::Closed
+      }
       Ok(cnt) => {
         let handler = Rc::clone(&self.handler);
         let outcome = self

@@ -14,9 +14,12 @@ use hio_exec::sleep;
 
 use super::*;
 use crate::{
-  cdc_feed::{advance_gc, coalesce_batch_invalidation_li},
+  cdc_feed::coalesce_batch_invalidation_li,
   cluster::{NODE_LEASE_TTL_MS, NodeSignalTx, dispatch_infra_signal_li, signal_fanout_pair},
-  instance::{GC_ADVANCE_TTL_SEC, GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS, infra_rpc_budget},
+  instance::{
+    GC_ADVANCE_TTL_SEC, GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS, infra::advance_engine_gc,
+    infra_rpc_budget,
+  },
 };
 
 struct InfraCdcRetry<'a> {
@@ -237,7 +240,6 @@ where
       .await
       .map_err(|err| format!("infra feed start timestamp: {err}"))?,
   );
-  let backend = engine.kv_backend();
   let keyspace_id = engine.store.keyspace.id().get();
   let mut cdc =
     cdc::CatalogFeed::<S>::open(&engine, start_ts, start_ts).map_err(|err| err.to_string())?;
@@ -653,17 +655,7 @@ where
             budget: gc_budget,
             abort: &usage_abort_tok,
           };
-          if let Err(err) = pinned(|| {
-            advance_gc(
-              engine.gc_queue(),
-              &engine.store.keyspace,
-              engine.runtime.safe_point.as_ref(),
-              &backend,
-              run,
-            )
-          })
-          .await
-          {
+          if let Err(err) = pinned(|| advance_engine_gc(&engine, run)).await {
             log::warn!("anydb: infra GC advance failed: {err}");
           }
           collector.drain_limit(USAGE_RING_CAP);
@@ -675,11 +667,12 @@ where
         };
         if ts.is_some()
           && let Err(err) =
-            pinned(|| gc_ssi_epoch_tick(&engine, stamp, gc_budget, &mut ssi_gc_cursor)).await
+            pinned(|| gc_ssi_epoch_tick(&engine, stamp, infra_rpc_budget(), &mut ssi_gc_cursor))
+              .await
         {
           log::warn!("anydb: infra SSI epoch GC failed: {err}");
         }
-        pinned(|| run_holder_sweeps(&engine, now_ms, &mut gc_maint, gc_budget)).await;
+        pinned(|| run_holder_sweeps(&engine, now_ms, &mut gc_maint, infra_rpc_budget())).await;
         collector.drain_limit(USAGE_RING_CAP);
         // Only the lease holder prunes durable usage ledgers, so a follower
         // core never races the leader's checkpoints and range deletes.

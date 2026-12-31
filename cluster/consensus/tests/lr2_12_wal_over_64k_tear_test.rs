@@ -2,10 +2,11 @@
 //! both no later frame and all-zero tail through true EOF for >64 KiB tails.
 
 use std::{
+  cell::Cell,
   env, fs,
   path::{Path, PathBuf},
   process,
-  sync::atomic::{AtomicU64, Ordering},
+  time::{SystemTime, UNIX_EPOCH},
 };
 
 use anydb_cluster_consensus::{
@@ -14,10 +15,20 @@ use anydb_cluster_consensus::{
 };
 use quepaxa_io::{PersistRecord, Slot, Snapshot};
 
+thread_local! {
+  static SEQ: Cell<u64> = const { Cell::new(0) };
+}
+
 fn make_tmp_dir(tag: &str) -> PathBuf {
-  static SEQ: AtomicU64 = AtomicU64::new(0);
-  let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-  let dir = env::temp_dir().join(format!("lr2_12_{tag}_{}_{seq}", process::id()));
+  let seq = SEQ.with(|c| {
+    let cur = c.get();
+    c.set(cur + 1);
+    cur
+  });
+  let nanos = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
+  let dir = env::temp_dir().join(format!("lr2_12_{tag}_{}_{nanos}_{seq}", process::id()));
   let _ = fs::remove_dir_all(&dir);
   fs::create_dir_all(&dir).expect("create temp dir");
   dir

@@ -64,8 +64,7 @@ fn os5_27_shared_paths_round_trip_and_reject_malformed_keys() -> TestResult {
   let meta_local = SstMeta::new(
     55,
     0,
-    b"a".to_vec(),
-    b"z".to_vec(),
+    (b"a".to_vec(), b"z".to_vec()),
     64,
     1,
     FilterKeyDomain::FullKey,
@@ -74,8 +73,7 @@ fn os5_27_shared_paths_round_trip_and_reject_malformed_keys() -> TestResult {
   let mut meta_virtual = SstMeta::new(
     55,
     1,
-    b"a".to_vec(),
-    b"z".to_vec(),
+    (b"a".to_vec(), b"z".to_vec()),
     64,
     1,
     FilterKeyDomain::FullKey,

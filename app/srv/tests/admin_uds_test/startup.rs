@@ -3,7 +3,7 @@
 use std::{
   error::Error as StdError,
   fs,
-  net::{SocketAddr, TcpListener},
+  net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
   os::unix::{
     fs::{MetadataExt, PermissionsExt, symlink},
     net::UnixListener,
@@ -26,12 +26,39 @@ use hio_exec::{sleep, timeout};
 #[path = "../support/port_window.rs"]
 mod port_window;
 
-use port_window::{cursor_for, port_free};
+use port_window::{RESERVED_PORT_LI, cursor_for, port_free};
 
 use super::{
   READY_DEADLINE, TestResult, assert_health, is_0600_unix_socket, read_uds_frame,
   socket_dir::unique_dir, support,
 };
+
+/// Reserves a free loopback port outside the kernel ephemeral window and holds
+/// its TCP listener until the server under test is ready to bind it.
+///
+/// Keeping the reservation live across `config_for` and async instance setup
+/// prevents another process from claiming the port during the pre-bind window.
+fn reserve_addr() -> Result<(SocketAddr, TcpListener), Box<dyn StdError>> {
+  let cursor = cursor_for(false);
+  let (start, end) = cursor.window();
+  let span = u32::from(end - start) + 1;
+  for _ in 0..span {
+    let port = cursor.next_port(1);
+    if port == 0 || RESERVED_PORT_LI.contains(&port) {
+      continue;
+    }
+    let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) else {
+      continue;
+    };
+    if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+      let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+      return Ok((addr, listener));
+    }
+  }
+  Err(Box::from(format!(
+    "no free loopback test port in {start}..={end}"
+  )))
+}
 
 /// Picks a free loopback port outside the kernel ephemeral window.
 ///
@@ -41,10 +68,6 @@ use super::{
 /// the gap before the server under test binds it. Candidates come from a
 /// process-wide cursor of the lower private half, so concurrent tests of this
 /// binary never share a candidate either.
-///
-/// A candidate stays unowned until the instance that binds it starts, so every
-/// startup probes its own candidate instead of reusing one across rounds: a
-/// port kept for the whole test is claimable by a neighbouring test process.
 pub(super) fn free_addr() -> Result<String, Box<dyn StdError>> {
   let cursor = cursor_for(false);
   let (start, end) = cursor.window();
@@ -52,8 +75,6 @@ pub(super) fn free_addr() -> Result<String, Box<dyn StdError>> {
   for _ in 0..span {
     let port = cursor.next_port(1);
     if port_free(port) {
-      // The probe socket is dropped here; the caller binds immediately after,
-      // and `assert_released` proves no other process claims the port between.
       return Ok(format!("127.0.0.1:{port}"));
     }
   }
@@ -67,13 +88,13 @@ pub(super) fn addr_port(addr: &str) -> Result<u16, Box<dyn StdError>> {
   Ok(addr.rsplit(':').next().ok_or("port")?.parse()?)
 }
 
-fn config_for(dir: &Path) -> Result<DaemonCfg, Box<dyn StdError>> {
+fn config_for_addr(dir: &Path, admin_addr: &str) -> Result<DaemonCfg, Box<dyn StdError>> {
   let args = config::configure_cmd(Command::new("anydbd")).try_get_matches_from([
     "anydbd",
     "--pg-plain-listen",
     "127.0.0.1:0",
     "--admin-listen",
-    &free_addr()?,
+    admin_addr,
     "--worker-core-cnt",
     "1",
   ])?;
@@ -84,18 +105,28 @@ fn config_for(dir: &Path) -> Result<DaemonCfg, Box<dyn StdError>> {
   Ok(cfg)
 }
 
+fn config_for(dir: &Path) -> Result<(DaemonCfg, TcpListener), Box<dyn StdError>> {
+  let (addr, guard) = reserve_addr()?;
+  let cfg = config_for_addr(dir, &addr.to_string())?;
+  Ok((cfg, guard))
+}
+
 /// Asserts a failed startup already released `addr` by rebinding it at once.
 ///
-/// The address is taken from the safe test port range of `free_addr`, so a
-/// single plain bind must succeed; no delay or retry may mask a leaked socket.
+/// The address is taken from the safe test port range of [`reserve_addr`], so
+/// a single plain bind must succeed; no delay or retry may mask a leaked
+/// socket.
 fn assert_released(addr: SocketAddr) -> TestResult {
   let listener = TcpListener::bind(addr)?;
   drop(listener);
   Ok(())
 }
 
-async fn embedded(cfg: DaemonCfg, stop: Shutdown) -> TestResult {
+async fn embedded(cfg: DaemonCfg, guard: Option<TcpListener>, stop: Shutdown) -> TestResult {
   let (instance, cluster) = support::new_instance(cfg.engine.clone()).await?;
+  // Release the pre-bind reservation right before `serve_instance` spawns the
+  // admin HTTP listener so async engine init leaves zero unowned window.
+  drop(guard);
   server::serve_instance(
     cfg,
     instance,
@@ -112,7 +143,7 @@ async fn embedded(cfg: DaemonCfg, stop: Shutdown) -> TestResult {
 fn binding_failure_does_not_leave_admin_or_stop_siblings() -> TestResult {
   let dir = unique_dir("uds-boot");
   let sibling_dir = unique_dir("uds-sib");
-  let sibling_cfg = config_for(&sibling_dir)?;
+  let (sibling_cfg, sibling_guard) = config_for(&sibling_dir)?;
   let sibling_port = sibling_cfg.admin_listen.port();
   let sibling_path = sibling_dir.join("admin.sock");
   let (tx, rx) = oneshot::channel::<()>();
@@ -125,7 +156,7 @@ fn binding_failure_does_not_leave_admin_or_stop_siblings() -> TestResult {
         let rt = Runtime::new().map_err(|err| err.to_string())?;
         rt.block_on(Box::pin(async {
           let stop = Shutdown::new();
-          let mut task = spawn_local(embedded(sibling_cfg, stop.clone()));
+          let mut task = spawn_local(embedded(sibling_cfg, Some(sibling_guard), stop.clone()));
           // A dropped sender also terminates this service on test failure.
           match select(rx, &mut task).await {
             Either::Left(_) => {
@@ -157,12 +188,12 @@ fn binding_failure_does_not_leave_admin_or_stop_siblings() -> TestResult {
         (dir.join("x".repeat(108)), "sun_path"),
         (sibling_path.clone(), "failed to bind admin uds"),
       ] {
-        // Every failed startup probes its own admin candidate, so a published
-        // port is only unowned while the instance that binds it is starting.
-        let mut invalid = config_for(&dir)?;
+        // Every failed startup holds its own admin reservation until
+        // `serve_instance` binds it, preventing cross-process port stealing.
+        let (mut invalid, guard) = config_for(&dir)?;
         invalid.admin_uds = Some(bad_path);
         let addr = invalid.admin_listen;
-        let failed = spawn_local(embedded(invalid, shared.clone()));
+        let failed = spawn_local(embedded(invalid, Some(guard), shared.clone()));
         let err = timeout(READY_DEADLINE, failed)
           .await??
           .expect_err("invalid UDS");
@@ -193,10 +224,10 @@ fn binding_failure_does_not_leave_admin_or_stop_siblings() -> TestResult {
     let stale = dir.join("admin.sock");
     drop(UnixListener::bind(&stale)?);
     assert!(stale.exists());
-    let cfg = config_for(&dir)?;
+    let (cfg, guard) = config_for(&dir)?;
     let addr = cfg.admin_listen;
     let own_stop = shared.child();
-    let replacement = spawn_local(embedded(cfg, own_stop.clone()));
+    let replacement = spawn_local(embedded(cfg, Some(guard), own_stop.clone()));
     assert_health(addr.port(), 200, "ok")
       .await
       .map_err(|e| format!("replacement health: {e}"))?;
@@ -225,7 +256,7 @@ fn binding_failure_does_not_leave_admin_or_stop_siblings() -> TestResult {
 fn cancelled_instance_reclaims_admin_listeners_without_stopping_sibling() -> TestResult {
   let dir = unique_dir("uds-cancel");
   let sibling_dir = unique_dir("uds-cancel-sib");
-  let sibling_cfg = config_for(&sibling_dir)?;
+  let (sibling_cfg, sibling_guard) = config_for(&sibling_dir)?;
   let sibling_port = sibling_cfg.admin_listen.port();
   let sibling_path = sibling_dir.join("admin.sock");
   let (tx, rx) = oneshot::channel::<()>();
@@ -238,7 +269,7 @@ fn cancelled_instance_reclaims_admin_listeners_without_stopping_sibling() -> Tes
         let rt = Runtime::new().map_err(|err| err.to_string())?;
         rt.block_on(Box::pin(async {
           let stop = Shutdown::new();
-          let mut task = spawn_local(embedded(sibling_cfg, stop.clone()));
+          let mut task = spawn_local(embedded(sibling_cfg, Some(sibling_guard), stop.clone()));
           // A dropped sender also terminates this service on test failure.
           match select(rx, &mut task).await {
             Either::Left(_) => {
@@ -265,11 +296,11 @@ fn cancelled_instance_reclaims_admin_listeners_without_stopping_sibling() -> Tes
       .map_err(|e| format!("sibling health: {e}"))?;
     assert!(is_0600_unix_socket(&sibling_path));
 
-    let cfg = config_for(&dir)?;
+    let (cfg, guard) = config_for(&dir)?;
     let admin_addr = cfg.admin_listen;
     let uds_path = dir.join("admin.sock");
     let stop = Shutdown::new();
-    let target = spawn_local(embedded(cfg, stop.clone()));
+    let target = spawn_local(embedded(cfg, Some(guard), stop.clone()));
     assert_health(admin_addr.port(), 200, "ok")
       .await
       .map_err(|e| format!("target health: {e}"))?;
@@ -312,12 +343,13 @@ fn single_instance_preserves_bind_error_and_releases_admin_address() -> TestResu
   let dir = unique_dir("admin-boot");
   let result = Runtime::new()?.block_on(Box::pin(async {
     let stop = Shutdown::new();
-    let mut cfg = config_for(&dir)?;
+    let (mut cfg, guard) = config_for(&dir)?;
     cfg.engine.shared.node_id = Some(1);
     cfg.engine.shared.data_dir = Some(dir.clone());
     cfg.node.enabled_role_li = vec![NodeRole::Sql, NodeRole::Kv, NodeRole::Obj];
     cfg.admin_uds = Some(dir.join("x".repeat(108)));
     let addr = cfg.admin_listen;
+    drop(guard);
     let err = timeout(READY_DEADLINE, server::serve(cfg, stop.clone()))
       .await?
       .expect_err("invalid UDS");
@@ -327,9 +359,8 @@ fn single_instance_preserves_bind_error_and_releases_admin_address() -> TestResu
     );
     assert!(!stop.hit());
 
-    let mut retry = config_for(&dir)?;
-    retry.admin_listen = addr;
-    let service = spawn_local(embedded(retry, stop.clone()));
+    let retry = config_for_addr(&dir, &addr.to_string())?;
+    let service = spawn_local(embedded(retry, None, stop.clone()));
     assert_health(addr.port(), 200, "ok")
       .await
       .map_err(|e| format!("replacement health: {e}"))?;
@@ -356,14 +387,13 @@ fn occupied_or_protected_admin_paths_keep_their_owner() -> TestResult {
     let shared = Shutdown::new();
     for path in [&regular, &link, &protected] {
       let before = fs::symlink_metadata(path)?;
-      // Each round probes its own admin candidate right before the instance
-      // binds it. One candidate reused by every round stays unowned for the
-      // whole test, so a concurrent test on the host can claim it and make the
-      // release rebind fail with `AddrInUse`.
-      let mut cfg = config_for(&dir)?;
+      // Each round reserves its own admin candidate and holds the listener
+      // across async instance setup until `serve_instance` binds it, avoiding
+      // an unowned TOCTOU gap before `assert_released` rebinds `addr`.
+      let (mut cfg, guard) = config_for(&dir)?;
       cfg.admin_uds = Some(path.clone());
       let addr = cfg.admin_listen;
-      let task = spawn_local(embedded(cfg, shared.clone()));
+      let task = spawn_local(embedded(cfg, Some(guard), shared.clone()));
       let err = timeout(READY_DEADLINE, task)
         .await??
         .expect_err("occupied UDS path");
@@ -377,6 +407,9 @@ fn occupied_or_protected_admin_paths_keep_their_owner() -> TestResult {
         (before.dev(), before.ino(), before.mode())
       );
       assert!(!shared.hit());
+      // Advance the reactor once so `io_uring` flushes `cancel_li` and
+      // `PENDING_FD_RELEASE` before the single non-retrying `assert_released`.
+      sleep(Duration::from_millis(10)).await;
       assert_released(addr)?;
     }
     assert_eq!(fs::read(&regular)?, b"owned by someone else");

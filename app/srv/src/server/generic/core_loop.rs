@@ -75,8 +75,8 @@ use crate::{
   server::{
     admin_uds::BootGate,
     bootstrap::{
-      ListenerHandle, ServerBootstrap, await_listener_li, finalize_core_outcome,
-      prefer_primary_error, spawn_signal_fanout, spawn_stop_bridge,
+      ServerBootstrap, await_listener_li, finalize_core_outcome, prefer_primary_error,
+      spawn_signal_fanout, spawn_stop_bridge,
     },
     sched::BACKGROUND_GROUP,
     scope::ModuleScope,
@@ -91,30 +91,21 @@ pub(super) struct AdminDeployHandle {
 
 impl AdminDeployHandle {
   pub(super) const fn empty() -> Self {
-    #[cfg(feature = "worker_workerd")]
-    {
-      Self { rx: None }
-    }
-    #[cfg(not(feature = "worker_workerd"))]
-    {
-      Self {}
+    Self {
+      #[cfg(feature = "worker_workerd")]
+      rx: None,
     }
   }
 
   pub(super) fn attach(admin_state: AdminState, roles: ResolvedRoles) -> (AdminState, Self) {
     #[cfg(feature = "worker_workerd")]
-    {
-      if roles.worker {
-        let (tx, rx) = deploy_channel();
-        return (admin_state.with_deploy(tx), Self { rx: Some(rx) });
-      }
-      (admin_state, Self::empty())
+    if roles.worker {
+      let (tx, rx) = deploy_channel();
+      return (admin_state.with_deploy(tx), Self { rx: Some(rx) });
     }
     #[cfg(not(feature = "worker_workerd"))]
-    {
-      let _ = roles;
-      (admin_state, Self::empty())
-    }
+    let _ = roles;
+    (admin_state, Self::empty())
   }
 }
 
@@ -156,6 +147,24 @@ impl Drop for BackendReleaseGuard {
   fn drop(&mut self) {
     self.release();
   }
+}
+
+/// Returns whether any `ANYDB_INIT_*` password variable requests env-driven bootstrap.
+#[cfg(any(
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-compact",
+  feature = "role-cron",
+  feature = "role-worker",
+  feature = "dns",
+  feature = "mail_send"
+))]
+fn bootstrap_env_configured() -> bool {
+  use std::env::var_os;
+
+  let set = |k| var_os(k).is_some_and(|v| !v.is_empty());
+  set("ANYDB_INIT_PASSWORD_FILE") || set("ANYDB_INIT_PASSWORD") || set("ANYDB_INIT_ADMIN_PASSWORD")
 }
 
 pub(super) async fn drive_generic_core(
@@ -224,6 +233,15 @@ pub(super) async fn drive_generic_core(
   #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
   let mut worker_secret_rx = None;
   let mut deploy_handle = None;
+  #[cfg(any(
+    feature = "role-sql",
+    feature = "role-kv",
+    feature = "role-s3",
+    feature = "role-worker",
+    feature = "role-cron",
+    feature = "dns",
+    feature = "mail_send"
+  ))]
   let mut auth_plane_slot = None;
   let mut reload_handle: Option<ReloadHandle> = if ctx.core_idx == 0 {
     spawn_signal_fanout(stop.clone(), signal_tx_li.clone());
@@ -237,7 +255,18 @@ pub(super) async fn drive_generic_core(
     );
     let admin_state = AdminState::new(boot.snapshot(node_id, 0), None, None, Some(stat_rx))
       .with_boot_ready(Rc::clone(&service_ready));
-    auth_plane_slot = Some(admin_state.auth_plane_slot());
+    #[cfg(any(
+      feature = "role-sql",
+      feature = "role-kv",
+      feature = "role-s3",
+      feature = "role-worker",
+      feature = "role-cron",
+      feature = "dns",
+      feature = "mail_send"
+    ))]
+    let () = {
+      auth_plane_slot = Some(admin_state.auth_plane_slot());
+    };
     let admin_state = mesh.attach_witness(admin_state, roles);
     #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
     let admin_state = {
@@ -253,20 +282,21 @@ pub(super) async fn drive_generic_core(
     drop(stat_rx);
     None
   };
-  let drain_gate = if let Some(rh) = reload_handle.as_ref() {
-    Some(rh.gate().clone())
-  } else {
-    drain_rx.map(|rx| {
-      let gate = DrainGate::new();
-      spawn_core_drain_agent(
-        gate.clone(),
-        Some(Rc::clone(boot.stat_li())),
-        rx,
-        stop.clone(),
-      );
-      gate
-    })
-  };
+  let drain_gate = reload_handle
+    .as_ref()
+    .map(|rh| rh.gate().clone())
+    .or_else(|| {
+      drain_rx.map(|rx| {
+        let gate = DrainGate::new();
+        spawn_core_drain_agent(
+          gate.clone(),
+          Some(Rc::clone(boot.stat_li())),
+          rx,
+          stop.clone(),
+        );
+        gate
+      })
+    });
   #[cfg(feature = "worker_workerd")]
   let outbox_probe: OutboxProbeSlot = Rc::new(RefCell::new(None));
   #[cfg(feature = "worker_workerd")]
@@ -287,13 +317,10 @@ pub(super) async fn drive_generic_core(
     boot.stop(),
   );
   let result = cold_stack(async {
-    let mut service_handles: Vec<ListenerHandle> = Vec::new();
-    let mut backend_handles: Vec<ListenerHandle> = Vec::new();
-    let backend_stop = Shutdown::new();
-    let early_boot_done = Shutdown::new();
-    let early_stop = stop.clone();
-    let early_backend_stop = backend_stop.clone();
-    let early_done = early_boot_done.clone();
+    let (mut service_handles, mut backend_handles) = (Vec::new(), Vec::new());
+    let (backend_stop, early_boot_done) = (Shutdown::new(), Shutdown::new());
+    let (early_stop, early_backend_stop, early_done) =
+      (stop.clone(), backend_stop.clone(), early_boot_done.clone());
     let early_watch = match try_spawn_local_in(BACKGROUND_GROUP, async move {
       if matches!(
         select(early_stop.wait(), early_done.wait()).await,
@@ -324,11 +351,8 @@ pub(super) async fn drive_generic_core(
       stop: &backend_stop,
     };
     let service_boot = CoreBootCtx {
-      cfg: &worker_cfg,
-      roles,
-      node_id,
-      core_idx: ctx.core_idx,
       stop: &stop,
+      ..backend_boot
     };
     let backend_boot_res: Result<_> = Box::pin(async {
       let node_obj =
@@ -366,6 +390,22 @@ pub(super) async fn drive_generic_core(
         &mut backend_handles,
       ))
       .await?;
+      #[cfg(any(
+        feature = "role-sql",
+        feature = "role-kv",
+        feature = "role-s3",
+        feature = "role-worker",
+        feature = "role-cron",
+        feature = "dns",
+        feature = "mail_send"
+      ))]
+      if let Some(slot) = auth_plane_slot.as_ref()
+        && let Some(backend) = node_kv.kv_backend()
+      {
+        let plane = TenantPlane::new(backend.clone())
+          .map_err(|err| Error::Server(format!("admin auth tenant plane init failed: {err}")))?;
+        slot.install(Rc::new(plane));
+      }
       Ok((node_obj, node_kv))
     })
     .await;
@@ -386,38 +426,6 @@ pub(super) async fn drive_generic_core(
         return Err(err);
       }
     };
-    #[cfg(any(
-      feature = "role-sql",
-      feature = "role-kv",
-      feature = "role-s3",
-      feature = "role-worker",
-      feature = "role-cron",
-      feature = "dns",
-      feature = "mail_send"
-    ))]
-    if let Some(slot) = auth_plane_slot.as_ref()
-      && let Some(backend) = node_kv.kv_backend()
-    {
-      match TenantPlane::new(backend.clone()) {
-        Ok(plane) => slot.install(Rc::new(plane)),
-        Err(err) => {
-          early_boot_done.trigger();
-          let _ = early_watch.await;
-          backend_stop.trigger();
-          if ctx.core_idx == 0 {
-            broadcast_boot(&boot_tx_li, false);
-          }
-          backend_release_guard.release();
-          let _ = await_listener_li(&backend_stop, backend_handles).await;
-          if let Some(tx) = service_done_tx {
-            let _ = tx.try_send(());
-          }
-          return Err(Error::Server(format!(
-            "admin auth tenant plane init failed: {err}"
-          )));
-        }
-      }
-    }
     #[cfg(any(
       feature = "role-kv",
       feature = "role-sql",
@@ -496,13 +504,6 @@ pub(super) async fn drive_generic_core(
       broadcast_boot(&boot_tx_li, false);
       false
     } else if ctx.core_idx == 0 {
-      let needs_bootstrap = worker_cfg.admin_uds.is_some()
-        || roles.sql
-        || roles.s3
-        || roles.worker
-        || roles.cron
-        || roles.dns
-        || roles.mail;
       let ok = match node_kv
         .wait_bootstrap(KvBootstrapArgs {
           cfg: &worker_cfg,
@@ -512,7 +513,25 @@ pub(super) async fn drive_generic_core(
           reload_handle: reload_handle.as_ref(),
           obj: &node_obj,
           preloaded: &preloaded,
-          needs_bootstrap,
+          #[cfg(any(
+            feature = "role-kv",
+            feature = "role-sql",
+            feature = "role-s3",
+            feature = "role-compact",
+            feature = "role-cron",
+            feature = "role-worker",
+            feature = "dns",
+            feature = "mail_send"
+          ))]
+          needs_bootstrap: worker_cfg.admin_uds.is_some()
+            || roles.sql
+            || roles.s3
+            || roles.worker
+            || roles.cron
+            || roles.dns
+            || roles.mail
+            || (roles.kv
+              && (worker_cfg.node.consensus_peer_li.is_empty() || bootstrap_env_configured())),
         })
         .await
       {
@@ -609,10 +628,9 @@ pub(super) async fn drive_generic_core(
             })?,
           );
         }
-        let deploy = match deploy_handle.take() {
-          Some(handle) => handle,
-          None => AdminDeployHandle::empty(),
-        };
+        let deploy = deploy_handle
+          .take()
+          .unwrap_or_else(AdminDeployHandle::empty);
         Box::pin(node_kv.spawn_services(KvServiceArgs {
           boot: service_boot,
           mask,

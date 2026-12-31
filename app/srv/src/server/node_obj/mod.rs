@@ -31,6 +31,15 @@ use {
   std::{collections::BTreeMap, path::PathBuf, rc::Rc, time::Instant},
 };
 
+#[cfg(any(
+  feature = "role-obj",
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-worker",
+  feature = "role-compact",
+  feature = "mail_send"
+))]
 use crate::{
   config::DaemonCfg,
   role::{RawDevCache, ResolvedRoles},
@@ -491,12 +500,14 @@ async fn boot_node_obj_inner(
           let srv_stop = stop.child();
           if !peer_listen_li.is_empty() {
             handles.push(rpc::spawn_obj_rpc_server_li(
-              &drive_li,
-              Some(ec_pool::fresh_group(cfg, ec_k, ec_m)),
-              pool_handle.clone(),
-              &peer_listen_li,
-              rpc::peer_security(cfg),
-              core_idx,
+              rpc::ObjRpcBindSpec {
+                drive_li: &drive_li,
+                group: Some(ec_pool::fresh_group(cfg, ec_k, ec_m)),
+                pool_handle: pool_handle.clone(),
+                peer_base_li: &peer_listen_li,
+                sec: rpc::peer_security(cfg),
+                core_idx,
+              },
               &srv_stop,
             )?);
           }
@@ -551,7 +562,7 @@ async fn boot_node_obj_inner(
             rpc::teardown_listeners(&srv_stop, handles).await;
             return Err(Error::Stopped);
           }
-          let heal_cfg = ObjHealLoopCfg::default().with_io_budget(io_budget.clone());
+          let heal_cfg = ObjHealLoopCfg::production().with_io_budget(io_budget.clone());
           handles.push(heal::spawn_ec_heal_loop_with_cfg(
             pool.clone(),
             stop,
@@ -644,12 +655,14 @@ async fn boot_node_obj_inner(
             Some(io_budget.clone()),
           ));
           handles.push(rpc::spawn_obj_rpc_server_li(
-            &drive_li,
-            None,
-            pool_handle,
-            &peer_listen_li,
-            rpc::peer_security(cfg),
-            core_idx,
+            rpc::ObjRpcBindSpec {
+              drive_li: &drive_li,
+              group: None,
+              pool_handle,
+              peer_base_li: &peer_listen_li,
+              sec: rpc::peer_security(cfg),
+              core_idx,
+            },
             stop,
           )?);
         }

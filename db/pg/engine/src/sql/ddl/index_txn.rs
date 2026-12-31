@@ -106,7 +106,7 @@ fn btree_backfill_projection(
 }
 
 async fn backfill_btree_index_in_txn<B: KvStore + Clone + 'static>(
-  txn: &mut SqlTxn<B>,
+  txn_rc: &SqlTxnHandle<B>,
   meta: &TableMeta,
   mut index: IndexMeta,
   index_name: &str,
@@ -122,28 +122,33 @@ async fn backfill_btree_index_in_txn<B: KvStore + Clone + 'static>(
   if let Some(kind) = budget.expired_kind_now() {
     return Err(store_diag(StoreError::Timeout(kind)));
   }
-  if txn.is_flushed() {
-    return Err(pg_error(
-      SQLSTATE_FEATURE_NOT_SUPPORTED,
-      "in-transaction index backfill cannot run after a pipelined flush",
-    ));
-  }
   if !matches!(index.kind, IndexKind::BTree) {
     return Err(pg_error(
       SQLSTATE_FEATURE_NOT_SUPPORTED,
       "in-transaction index backfill supports B-tree indexes only",
     ));
   }
-
-  let pinned_rc_snapshot = txn.isolation().is_read_committed() && !txn.has_stmt_snapshot();
-  if pinned_rc_snapshot {
-    txn.begin_stmt_snapshot().await.map_err(store_diag)?;
+  let mut guard = txn_rc.lease().map_err(store_diag)?;
+  if guard.is_flushed() {
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "in-transaction index backfill cannot run after a pipelined flush",
+    ));
   }
-  let sp_name = format!("__anydb_ddl_idx_sp_{}", txn.depth());
-  if let Err(err) = txn.savepoint(&sp_name).map_err(store_diag) {
-    if pinned_rc_snapshot {
-      txn.end_stmt_snapshot();
-    }
+
+  let pinned_rc_snapshot = guard.isolation().is_read_committed() && !guard.has_stmt_snapshot();
+  if pinned_rc_snapshot {
+    guard.begin_stmt_snapshot().await.map_err(store_diag)?;
+  }
+  let sp_name = format!("__anydb_ddl_idx_sp_{}", guard.depth());
+  if let Err(err) = guard.savepoint(&sp_name).map_err(store_diag) {
+    let pair = if pinned_rc_snapshot {
+      guard.detach_stmt_snapshot()
+    } else {
+      (None, None)
+    };
+    drop(guard);
+    SqlTxn::<B>::rollback_stmt_txn_pair(pair).await;
     return Err(err);
   }
 
@@ -163,36 +168,41 @@ async fn backfill_btree_index_in_txn<B: KvStore + Clone + 'static>(
       if let Some(kind) = budget.expired_kind_now() {
         return Err(store_diag(StoreError::Timeout(kind)));
       }
-      let Some(row_li) = cursor.next_page(txn, &store, &projection).await? else {
+      let Some(row_li) = cursor.next_page(&mut guard, &store, &projection).await? else {
         break;
       };
       store
-        .backfill_index_page(txn, &spec, &projection, row_li)
+        .backfill_index_page(&mut guard, &spec, &projection, row_li)
         .await
         .map_err(|err| txn_index_store_diag(err, index_name))?;
       hio_exec::maybe_yield().await;
     }
-    publish_index_meta_in_txn(txn, meta, index).await
+    publish_index_meta_in_txn(&mut guard, meta, index).await
   }
   .await;
 
-  if pinned_rc_snapshot {
-    txn.end_stmt_snapshot();
-  }
-  match outcome {
-    Ok(updated_meta) => {
-      txn.release_savepoint(&sp_name).map_err(store_diag)?;
-      Ok(updated_meta)
-    }
+  let pair = if pinned_rc_snapshot {
+    guard.detach_stmt_snapshot()
+  } else {
+    (None, None)
+  };
+  let finish = match outcome {
+    Ok(updated_meta) => guard
+      .release_savepoint(&sp_name)
+      .map_err(store_diag)
+      .map(|()| updated_meta),
     Err(err) => {
-      if let Err(rb_err) = txn.rollback_to_savepoint(&sp_name).await {
+      if let Err(rb_err) = guard.rollback_to_savepoint(&sp_name).await {
         log::warn!("in-txn index backfill savepoint rollback failed: {rb_err}");
-      } else if let Err(rel_err) = txn.release_savepoint(&sp_name) {
+      } else if let Err(rel_err) = guard.release_savepoint(&sp_name) {
         log::warn!("in-txn index backfill savepoint release failed: {rel_err}");
       }
       Err(err)
     }
-  }
+  };
+  drop(guard);
+  SqlTxn::<B>::rollback_stmt_txn_pair(pair).await;
+  finish
 }
 
 /// Applies one catalog mutation inside `txn` without losing prior local preconditions.
@@ -491,7 +501,6 @@ pub(super) async fn run_index_in_txn<B: KvStore + Clone + 'static, P: TenantPlan
         .push(publish_index_meta_in_txn(&mut guard, table_meta, new_index.clone()).await?);
     }
   } else {
-    let mut guard = txn_rc.lease().map_err(store_diag)?;
     for target_meta in target_meta_li {
       let target_idx = if target_meta.table_id == table_meta.table_id {
         new_index.clone()
@@ -499,23 +508,17 @@ pub(super) async fn run_index_in_txn<B: KvStore + Clone + 'static, P: TenantPlan
         remap_index_for_child(table_meta, target_meta, new_index, None)?
       };
       updated_metas.push(
-        backfill_btree_index_in_txn(
-          &mut guard,
-          target_meta,
-          target_idx,
-          index_name,
-          budget,
-          &abort,
-        )
-        .await?,
+        backfill_btree_index_in_txn(&txn_rc, target_meta, target_idx, index_name, budget, &abort)
+          .await?,
       );
     }
     if is_partitioned {
       let parent_meta = if table_meta.column_li.is_empty() {
+        let mut guard = txn_rc.lease().map_err(store_diag)?;
         publish_index_meta_in_txn(&mut guard, table_meta, new_index.clone()).await?
       } else {
         backfill_btree_index_in_txn(
-          &mut guard,
+          &txn_rc,
           table_meta,
           new_index.clone(),
           index_name,

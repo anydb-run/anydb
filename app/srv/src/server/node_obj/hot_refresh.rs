@@ -1,13 +1,13 @@
 //! Runtime `ObjPeerConn` `BULK`-plane endpoint hot refresh driven by cluster topology updates.
 
-use core::{future::Future, result::Result as CoreResult, time::Duration};
+use core::{future::Future, time::Duration};
 use std::{net::SocketAddr, rc::Rc, time::Instant};
 
 use anydb_cluster_topo::{ApplyOutcome, TopoDelta, TopoSnapshot, TopoView};
 use anydb_net::Shutdown;
 use anydb_obj_server::ObjPeerConn;
 use anydb_runtime_meta::ResolvedPeerMtlsCfg;
-use anydb_spi_cluster::{MemberInfo, MemberState};
+use anydb_spi_cluster::{MemberInfo, MemberState, NodeRoleMask};
 use anydb_spi_type::{
   MAX_NODE_ENDPOINTS, NetClass as SpiNetClass, NodeEndpoint, NodeEndpointSet, NodeId, PlaneMask,
   offset_peer_addr,
@@ -50,7 +50,8 @@ use super::rpc::{ec_pool_endpoint_for, peer_handshake_timeout};
 use super::{
   super::{
     bootstrap::ListenerHandle,
-    node_topo::{NodeTopoCoord, TopoSyncPayload},
+    node_topo::{NodeTopoCoord, TopoSyncPayload, TopoWaitErr},
+    node_topo_sync::TopoSeedPollReq,
     sched::BACKGROUND_GROUP,
   },
   connect_local_service_addr,
@@ -111,6 +112,22 @@ enum TrackedConn {
 
 type PeerObjConn = Rc<ObjPeerConn<PlatDriver, PeerObjRpcConn>>;
 type PeerObjPeerList = Vec<(Vec<SocketAddr>, PeerObjConn)>;
+#[cfg(any(
+  not(feature = "quic-mtls"),
+  feature = "role-consensus",
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-compact",
+  feature = "role-cron",
+  feature = "role-worker",
+  feature = "dns",
+  feature = "mail_send"
+))]
+type AltPlainEndpointPair = (
+  Option<Rc<PlainEndpoint<PlatDriver>>>,
+  Option<Rc<PlainEndpoint<PlatDriver>>>,
+);
 
 struct TrackedObjPeer {
   initial_addrs: Vec<SocketAddr>,
@@ -180,7 +197,7 @@ impl TrackedObjPeer {
     }
     let live: Vec<_> = members
       .iter()
-      .filter(|m| m.state != MemberState::Down)
+      .filter(|m| m.state != MemberState::Down && m.roles.contains(NodeRoleMask::DATA))
       .collect();
     let exact: Vec<NodeId> = live
       .iter()
@@ -237,7 +254,7 @@ impl TrackedObjPeer {
   fn target_endpoint_set(&self, view: &TopoView) -> Option<NodeEndpointSet> {
     if self.bound_nodes.len() == 1 && self.obj_port_offset != Some(true) {
       let m = view.member(self.bound_nodes[0])?;
-      if m.state == MemberState::Down {
+      if m.state == MemberState::Down || !m.roles.contains(NodeRoleMask::DATA) {
         return None;
       }
       m.endpoint_li.for_plane(PlaneMask::BULK).next()?;
@@ -245,7 +262,10 @@ impl TrackedObjPeer {
     }
     let mut eps = Vec::new();
     for &nid in &self.bound_nodes {
-      let Some(m) = view.member(nid).filter(|m| m.state != MemberState::Down) else {
+      let Some(m) = view
+        .member(nid)
+        .filter(|m| m.state != MemberState::Down && m.roles.contains(NodeRoleMask::DATA))
+      else {
         continue;
       };
       self.map_member_bulk_endpoints(m, &mut eps);
@@ -274,20 +294,7 @@ impl TrackedObjPeer {
       feature = "dns",
       feature = "mail_send"
     ))]
-    v4_ep: &mut Option<Rc<PlainEndpoint<PlatDriver>>>,
-    #[cfg(any(
-      not(feature = "quic-mtls"),
-      feature = "role-consensus",
-      feature = "role-kv",
-      feature = "role-sql",
-      feature = "role-s3",
-      feature = "role-compact",
-      feature = "role-cron",
-      feature = "role-worker",
-      feature = "dns",
-      feature = "mail_send"
-    ))]
-    v6_ep: &mut Option<Rc<PlainEndpoint<PlatDriver>>>,
+    alt_eps: &mut AltPlainEndpointPair,
     peer_mtls: Option<&ResolvedPeerMtlsCfg>,
   ) -> Result<bool> {
     #[cfg(not(feature = "quic-mtls"))]
@@ -343,8 +350,13 @@ impl TrackedObjPeer {
         .iter()
         .map(|m| m.addr)
         .find(|a| a.is_ipv6() != self.primary_is_v6)
-      && let Ok(alt) =
-        ec_pool_endpoint_for(opp, core_idx, peer_handshake_timeout(opp), v4_ep, v6_ep)
+      && let Ok(alt) = ec_pool_endpoint_for(
+        opp,
+        core_idx,
+        peer_handshake_timeout(opp),
+        &mut alt_eps.0,
+        &mut alt_eps.1,
+      )
     {
       conn.set_alt_endpoint(Some(alt));
     }
@@ -381,20 +393,7 @@ pub struct ObjPeerHotRefresher {
     feature = "dns",
     feature = "mail_send"
   ))]
-  v4_ep: Option<Rc<PlainEndpoint<PlatDriver>>>,
-  #[cfg(any(
-    not(feature = "quic-mtls"),
-    feature = "role-consensus",
-    feature = "role-kv",
-    feature = "role-sql",
-    feature = "role-s3",
-    feature = "role-compact",
-    feature = "role-cron",
-    feature = "role-worker",
-    feature = "dns",
-    feature = "mail_send"
-  ))]
-  v6_ep: Option<Rc<PlainEndpoint<PlatDriver>>>,
+  alt_eps: AltPlainEndpointPair,
 }
 
 impl ObjPeerHotRefresher {
@@ -426,20 +425,7 @@ impl ObjPeerHotRefresher {
         feature = "dns",
         feature = "mail_send"
       ))]
-      v4_ep: None,
-      #[cfg(any(
-        not(feature = "quic-mtls"),
-        feature = "role-consensus",
-        feature = "role-kv",
-        feature = "role-sql",
-        feature = "role-s3",
-        feature = "role-compact",
-        feature = "role-cron",
-        feature = "role-worker",
-        feature = "dns",
-        feature = "mail_send"
-      ))]
-      v6_ep: None,
+      alt_eps: (None, None),
     }
   }
 
@@ -494,22 +480,23 @@ impl ObjPeerHotRefresher {
   }
 
   /// Applies contiguous [`TopoDelta`] updates, returning `Err` when snapshot catch-up or rejection occurs.
-  pub fn apply_deltas(&mut self, delta_li: Vec<TopoDelta>) -> CoreResult<usize, &'static str> {
+  pub fn apply_deltas(&mut self, delta_li: Vec<TopoDelta>) -> Result<usize> {
     let mut adopted = false;
     for delta in delta_li {
       match self.view.apply_ordered(delta) {
         Ok(ApplyOutcome::Applied(applied)) if !applied.is_empty() => adopted = true,
-        Ok(ApplyOutcome::BufferedGap { .. }) | Err(_) => return Err("snapshot catch-up required"),
+        Ok(ApplyOutcome::BufferedGap { .. }) => {
+          return Err(Error::Server(String::from("snapshot catch-up required")));
+        }
+        Err(err) => {
+          return Err(Error::Server(format!(
+            "obj hot refresh apply_ordered failed: {err}"
+          )));
+        }
         Ok(ApplyOutcome::Applied(_) | ApplyOutcome::IgnoredStale) => {}
       }
     }
-    if adopted {
-      self
-        .reconcile_all()
-        .map_err(|_| "obj hot refresh rejected NetClass::Public endpoint")
-    } else {
-      Ok(0)
-    }
+    if adopted { self.reconcile_all() } else { Ok(0) }
   }
 
   fn reconcile_all(&mut self) -> Result<usize> {
@@ -531,20 +518,7 @@ impl ObjPeerHotRefresher {
           feature = "dns",
           feature = "mail_send"
         ))]
-        &mut self.v4_ep,
-        #[cfg(any(
-          not(feature = "quic-mtls"),
-          feature = "role-consensus",
-          feature = "role-kv",
-          feature = "role-sql",
-          feature = "role-s3",
-          feature = "role-compact",
-          feature = "role-cron",
-          feature = "role-worker",
-          feature = "dns",
-          feature = "mail_send"
-        ))]
-        &mut self.v6_ep,
+        &mut self.alt_eps,
         peer_mtls,
       )? {
         updated += 1;
@@ -555,16 +529,16 @@ impl ObjPeerHotRefresher {
 }
 
 fn apply_sync_payload(refresher: &mut ObjPeerHotRefresher, payload: TopoSyncPayload) -> bool {
-  match payload {
-    TopoSyncPayload::Unchanged { .. } => true,
-    TopoSyncPayload::Deltas { delta_li, .. } => refresher.apply_deltas(delta_li).is_ok(),
-    TopoSyncPayload::Snapshot { snap, .. } => match refresher.install_snapshot(&snap) {
-      Ok(_) => true,
-      Err(err) => {
-        log::warn!("obj hot refresh rejected snapshot update: {err}");
-        false
-      }
-    },
+  let res = match payload {
+    TopoSyncPayload::Unchanged { .. } => return true,
+    TopoSyncPayload::Deltas { delta_li, .. } => refresher.apply_deltas(delta_li),
+    TopoSyncPayload::Snapshot { snap, .. } => refresher.install_snapshot(&snap),
+  };
+  if let Err(err) = res {
+    log::warn!("obj hot refresh rejected topology update: {err}");
+    false
+  } else {
+    true
   }
 }
 
@@ -584,6 +558,12 @@ async fn wait_or_stop<Fut: Future>(stop: &Shutdown, fut: Fut) -> Option<Fut::Out
     Either::Left(()) => None,
     Either::Right(val) => Some(val),
   }
+}
+
+async fn backoff_or_stop(stop: &Shutdown) -> bool {
+  wait_or_stop(stop, sleep(Duration::from_millis(200)))
+    .await
+    .is_some()
 }
 
 /// Spawns a non-blocking background `SVC_TOPO` long-poll loop refreshing `ObjPeerConn` endpoints.
@@ -625,11 +605,13 @@ pub fn spawn_obj_topo_refresh_loop(
       let mut next_cursor = seed_cursor;
       let poll = poll_topo_seeds(
         &mut cache,
-        core_idx,
-        endpoints.as_ref(),
-        &seed_addrs,
-        cur_ver,
-        wait_ms,
+        TopoSeedPollReq {
+          core_idx,
+          endpoints: endpoints.as_ref(),
+          seed_addrs: &seed_addrs,
+          min_ver: cur_ver,
+          wait_ms,
+        },
         &mut next_cursor,
       );
       let Some(poll_res) = wait_or_stop(&loop_stop, poll).await else {
@@ -645,11 +627,13 @@ pub fn spawn_obj_topo_refresh_loop(
             let mut snap_cursor = seed_cursor;
             let snap_fut = poll_topo_seeds(
               &mut cache,
-              core_idx,
-              endpoints.as_ref(),
-              &seed_addrs,
-              0,
-              0,
+              TopoSeedPollReq {
+                core_idx,
+                endpoints: endpoints.as_ref(),
+                seed_addrs: &seed_addrs,
+                min_ver: 0,
+                wait_ms: 0,
+              },
               &mut snap_cursor,
             );
             let Some(res) = wait_or_stop(&loop_stop, snap_fut).await else {
@@ -657,7 +641,14 @@ pub fn spawn_obj_topo_refresh_loop(
             };
             if let Some(TopoSyncPayload::Snapshot { snap, .. }) = res {
               seed_cursor = snap_cursor;
-              let _ = refresher.install_snapshot(&snap);
+              if let Err(err) = refresher.install_snapshot(&snap) {
+                log::warn!("obj hot refresh catch-up snapshot failed: {err}");
+                seed_cursor = seed_cursor.wrapping_add(1);
+                next_retry_at = Some(Instant::now() + backoff.next_delay());
+              }
+            } else {
+              seed_cursor = seed_cursor.wrapping_add(1);
+              next_retry_at = Some(Instant::now() + backoff.next_delay());
             }
           }
         }
@@ -673,6 +664,28 @@ pub fn spawn_obj_topo_refresh_loop(
   .map_err(|err| Error::Server(format!("failed to spawn obj topo refresh loop: {err}")))
 }
 
+async fn sync_coord_snapshot(
+  coord: &NodeTopoCoord,
+  refresher: &mut ObjPeerHotRefresher,
+  stop: &Shutdown,
+  phase: &str,
+) -> Option<bool> {
+  match wait_or_stop(stop, coord.build_snapshot()).await? {
+    Ok((_, _, snap)) => match refresher.install_snapshot(&snap) {
+      Ok(_) => Some(true),
+      Err(err) => {
+        log::warn!("obj hot refresh {phase} coord snapshot failed: {err}");
+        Some(false)
+      }
+    },
+    Err(_) if coord.is_stopped() => None,
+    Err(err) => {
+      log::warn!("obj hot refresh {phase} coord build_snapshot failed: {err}");
+      Some(false)
+    }
+  }
+}
+
 /// Spawns a background task subscribing directly to a local [`NodeTopoCoord`] for `ObjPeerConn` hot refresh.
 pub fn spawn_obj_topo_coord_refresh_loop(
   coord: NodeTopoCoord,
@@ -685,36 +698,45 @@ pub fn spawn_obj_topo_coord_refresh_loop(
     let wait_dur = Duration::from_millis(LONG_POLL_WAIT_MS);
     while !loop_stop.hit() {
       if refresher.topo_ver() == 0 {
-        let Some(Ok((_, _, snap))) = wait_or_stop(&loop_stop, coord.build_snapshot()).await else {
-          break;
-        };
-        let _ = refresher.install_snapshot(&snap);
+        match sync_coord_snapshot(&coord, &mut refresher, &loop_stop, "initial").await {
+          None => break,
+          Some(false) if !backoff_or_stop(&loop_stop).await => break,
+          Some(false) => continue,
+          Some(true) => {}
+        }
       }
-      let cur_ver = refresher.topo_ver();
-      let Some(step) = wait_or_stop(&loop_stop, coord.wait_for_sync(cur_ver, wait_dur)).await
+      let Some(step) = wait_or_stop(
+        &loop_stop,
+        coord.wait_for_sync(refresher.topo_ver(), wait_dur),
+      )
+      .await
       else {
         break;
       };
       match step {
         Ok(payload) => {
           if !apply_sync_payload(&mut refresher, payload) {
-            let Some(res) = wait_or_stop(&loop_stop, coord.build_snapshot()).await else {
-              break;
-            };
-            if let Ok((_, _, snap)) = res {
-              let _ = refresher.install_snapshot(&snap);
+            match sync_coord_snapshot(&coord, &mut refresher, &loop_stop, "catch-up").await {
+              None => break,
+              Some(false) if !backoff_or_stop(&loop_stop).await => break,
+              Some(_) => {}
             }
           }
         }
         Err(_) if coord.is_stopped() => break,
-        Err(_)
-          if wait_or_stop(&loop_stop, sleep(Duration::from_millis(200)))
-            .await
-            .is_none() =>
-        {
-          break;
+        Err(err) => {
+          match err {
+            TopoWaitErr::TooManyWaiters => {
+              log::debug!("obj hot refresh coord wait_for_sync: too many waiters");
+            }
+            TopoWaitErr::Other(err) => {
+              log::warn!("obj hot refresh coord wait_for_sync failed: {err}")
+            }
+          }
+          if !backoff_or_stop(&loop_stop).await {
+            break;
+          }
         }
-        Err(_) => {}
       }
     }
     Ok(())

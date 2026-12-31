@@ -1,5 +1,6 @@
 //! Pure SPI `WorkerEngine` / `WorkerHost` implementation for the offline ops_cert demo.
 
+#[cfg(not(feature = "worker_workerd"))]
 use core::marker::PhantomData;
 use std::{cell::RefCell, future::Future, rc::Rc, time::Duration};
 

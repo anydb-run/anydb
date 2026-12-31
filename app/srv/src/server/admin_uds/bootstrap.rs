@@ -59,6 +59,16 @@ pub fn verify_recover_signature(
 pub struct BootGate {
   ready: Rc<Cell<bool>>,
   notify: Rc<Notify>,
+  #[cfg(any(
+    feature = "role-kv",
+    feature = "role-sql",
+    feature = "role-s3",
+    feature = "role-worker",
+    feature = "role-cron",
+    feature = "dns",
+    feature = "mail_send"
+  ))]
+  local_init_inflight: Rc<Cell<usize>>,
 }
 
 impl BootGate {
@@ -68,6 +78,16 @@ impl BootGate {
     Self {
       ready: Rc::new(Cell::new(ready)),
       notify: Rc::new(Notify::new()),
+      #[cfg(any(
+        feature = "role-kv",
+        feature = "role-sql",
+        feature = "role-s3",
+        feature = "role-worker",
+        feature = "role-cron",
+        feature = "dns",
+        feature = "mail_send"
+      ))]
+      local_init_inflight: Rc::new(Cell::new(0)),
     }
   }
 
@@ -120,7 +140,7 @@ impl BootGate {
 pub(super) mod tenant_boot {
   #[cfg(feature = "mail_send")]
   use core::str;
-  use core::{future::Future, result::Result as CoreResult, time::Duration};
+  use core::{cell::Cell, future::Future, result::Result as CoreResult, time::Duration};
   use std::{
     env::{self, VarError},
     path::Path,
@@ -143,7 +163,9 @@ pub(super) mod tenant_boot {
     ApiTokenIssueReq, CAP_CLUSTER_ADMIN, CAP_TENANT_ADMIN, CapMask, TenantErr,
   };
   use anydb_spi_type::{EngineMask, PrincipalId, TenantId};
-  use anydb_tenant::{BootstrapCredential, Error as TenantError, TenantPlane};
+  use anydb_tenant::{
+    BootstrapCredential, BootstrapRootOutcome, Error as TenantError, TenantPlane,
+  };
   use hio_ctrl::ExpBackoff;
   use hio_exec::{Deadline, Either, cold_stack, select, sleep, timeout_at, try_spawn_local_in};
 
@@ -162,6 +184,37 @@ pub(super) mod tenant_boot {
   const BOOTSTRAP_RETRY_MAX: Duration = Duration::from_millis(500);
   const BOOTSTRAP_TIMEOUT_MSG: &str =
     "startup bootstrap timed out waiting for transient cluster state";
+
+  /// RAII guard tracking an in-flight local UDS `init` request so the poll watcher
+  /// waits until the response frame is written before opening the boot gate.
+  pub(in super::super) struct LocalInitGuard {
+    inflight: Rc<Cell<usize>>,
+  }
+
+  impl Drop for LocalInitGuard {
+    fn drop(&mut self) {
+      self.inflight.set(self.inflight.get().saturating_sub(1));
+    }
+  }
+
+  impl BootGate {
+    /// Marks a local UDS `init` request as in-flight until the returned guard drops.
+    #[must_use]
+    pub(in super::super) fn begin_local_init(&self) -> LocalInitGuard {
+      self
+        .local_init_inflight
+        .set(self.local_init_inflight.get().saturating_add(1));
+      LocalInitGuard {
+        inflight: Rc::clone(&self.local_init_inflight),
+      }
+    }
+
+    /// Returns whether a local UDS `init` request is currently running or flushing its response.
+    #[must_use]
+    pub(in super::super) fn is_local_init_inflight(&self) -> bool {
+      self.local_init_inflight.get() > 0
+    }
+  }
 
   /// Builds the retry-budget timeout error, keeping `timed out` plus the last transient cause.
   fn timeout_err(last_err: Option<&Error>) -> Error {
@@ -261,14 +314,18 @@ pub(super) mod tenant_boot {
         if gate.is_ready() || s.hit() {
           break;
         }
-        match p.is_bootstrap_completed().await {
-          Ok(true) => {
-            gate.mark_ready();
-            break;
-          }
-          Ok(false) => {}
-          Err(err) => {
-            log::debug!("anydbd: bootstrap poll check failed: {err}");
+        if !gate.is_local_init_inflight() {
+          match p.is_bootstrap_completed().await {
+            Ok(true) => {
+              if !gate.is_local_init_inflight() {
+                gate.mark_ready();
+                break;
+              }
+            }
+            Ok(false) => {}
+            Err(err) => {
+              log::debug!("anydbd: bootstrap poll check failed: {err}");
+            }
           }
         }
         if matches!(
@@ -327,6 +384,36 @@ pub(super) mod tenant_boot {
       .map_err(|err| format!("pg credential encode failed: {err}"))
   }
 
+  enum BootstrapOutcomeErr {
+    #[cfg(feature = "role-sql")]
+    Encode(String),
+    Tenant(TenantError),
+  }
+
+  /// Bootstraps root with a `SCRAM-SHA-256` PG verifier when `role-sql` is enabled.
+  async fn bootstrap_root_for_runtime<B: KvStore + Clone>(
+    plane: &TenantPlane<B>,
+    admin_user: &str,
+    password: &[u8],
+    mask: EngineMask,
+  ) -> CoreResult<BootstrapRootOutcome, BootstrapOutcomeErr> {
+    #[cfg(feature = "role-sql")]
+    {
+      let pg_verifier = encode_pg_verifier(password).map_err(BootstrapOutcomeErr::Encode)?;
+      plane
+        .bootstrap_root_with_pg_verifier(admin_user, 1, password, &pg_verifier, mask)
+        .await
+        .map_err(BootstrapOutcomeErr::Tenant)
+    }
+    #[cfg(not(feature = "role-sql"))]
+    {
+      plane
+        .bootstrap_root_with_credentials(admin_user, 1, password, mask)
+        .await
+        .map_err(BootstrapOutcomeErr::Tenant)
+    }
+  }
+
   async fn try_init_once<B: KvStore + Clone>(
     plane: &TenantPlane<B>,
     admin_user: &str,
@@ -335,32 +422,15 @@ pub(super) mod tenant_boot {
   ) -> CoreResult<InitOutcome, InitStepErr> {
     match plane.is_bootstrap_completed().await {
       Ok(true) => Ok(InitOutcome::AlreadyInitialized),
-      Ok(false) => {
+      Ok(false) => match bootstrap_root_for_runtime(plane, admin_user, password, mask).await {
+        Ok(outcome) => Ok(InitOutcome::Initialized(format!(
+          "initialized root admin `{admin_user}` with credentials {}",
+          format_bootstrap_credentials(&outcome.credentials)
+        ))),
         #[cfg(feature = "role-sql")]
-        let pg_verifier: Option<Vec<u8>> = match encode_pg_verifier(password) {
-          Ok(verifier) => Some(verifier),
-          Err(err) => return Err(InitStepErr::Fatal(err)),
-        };
-        #[cfg(not(feature = "role-sql"))]
-        let pg_verifier: Option<Vec<u8>> = None;
-        let attempt = match pg_verifier.as_deref() {
-          Some(pg_verifier) => {
-            plane
-              .bootstrap_root_with_pg_verifier(admin_user, 1, password, pg_verifier, mask)
-              .await
-          }
-          None => {
-            plane
-              .bootstrap_root_with_credentials(admin_user, 1, password, mask)
-              .await
-          }
-        };
-        match attempt {
-          Ok(outcome) => Ok(InitOutcome::Initialized(format!(
-            "initialized root admin `{admin_user}` with credentials {}",
-            format_bootstrap_credentials(&outcome.credentials)
-          ))),
-          Err(TenantError::Conflict) => match plane.is_bootstrap_completed().await {
+        Err(BootstrapOutcomeErr::Encode(err)) => Err(InitStepErr::Fatal(err)),
+        Err(BootstrapOutcomeErr::Tenant(TenantError::Conflict)) => {
+          match plane.is_bootstrap_completed().await {
             Ok(true) => Ok(InitOutcome::AlreadyInitialized),
             Ok(false) => Err(InitStepErr::Fatal(String::from(
               "bootstrap failed: conflict",
@@ -371,13 +441,15 @@ pub(super) mod tenant_boot {
             Err(err) => Err(InitStepErr::Fatal(format!(
               "bootstrap status recheck failed: {err}"
             ))),
-          },
-          Err(err) if is_transient_tenant_err(&err) => {
-            Err(InitStepErr::Transient(format!("bootstrap failed: {err}")))
           }
-          Err(err) => Err(InitStepErr::Fatal(format!("bootstrap failed: {err}"))),
         }
-      }
+        Err(BootstrapOutcomeErr::Tenant(err)) if is_transient_tenant_err(&err) => {
+          Err(InitStepErr::Transient(format!("bootstrap failed: {err}")))
+        }
+        Err(BootstrapOutcomeErr::Tenant(err)) => {
+          Err(InitStepErr::Fatal(format!("bootstrap failed: {err}")))
+        }
+      },
       Err(err) if is_transient_tenant_err(&err) => Err(InitStepErr::Transient(format!(
         "bootstrap status check failed: {err}"
       ))),
@@ -584,16 +656,15 @@ pub(super) mod tenant_boot {
     let Some((user, pass)) = resolve_init_env().await? else {
       return Ok(false);
     };
-    match plane
-      .bootstrap_root_atomic(&user, 1, pass.as_bytes(), EngineMask::ALL)
-      .await
-    {
+    match bootstrap_root_for_runtime(plane, &user, pass.as_bytes(), EngineMask::ALL).await {
       Ok(_) => Ok(true),
-      Err(TenantError::Conflict) => plane
+      #[cfg(feature = "role-sql")]
+      Err(BootstrapOutcomeErr::Encode(msg)) => Err(BootstrapErr::InvalidEnv(msg)),
+      Err(BootstrapOutcomeErr::Tenant(TenantError::Conflict)) => plane
         .is_bootstrap_completed()
         .await
         .map_err(BootstrapErr::Recheck),
-      Err(err) => Err(BootstrapErr::Bootstrap(err)),
+      Err(BootstrapOutcomeErr::Tenant(err)) => Err(BootstrapErr::Bootstrap(err)),
     }
   }
 

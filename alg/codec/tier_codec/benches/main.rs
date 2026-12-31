@@ -1,6 +1,6 @@
 use std::{hint::black_box, time::Instant};
 
-use tier_codec::{DefaultCodecPolicy, LocalTierCodec, TierProfile};
+use tier_codec::{DefaultCodecPolicy, EncodeOpts, LocalTierCodec, TierProfile};
 
 fn run_suite(codec: &mut LocalTierCodec, label: &str, payload: &[u8], iters: u32) {
   let policy = DefaultCodecPolicy::new();
@@ -44,7 +44,11 @@ fn run_suite(codec: &mut LocalTierCodec, label: &str, payload: &[u8], iters: u32
     let t2 = Instant::now();
     for _ in 0..iters {
       let enc = codec
-        .encode_into(black_box(payload), &mut enc_dst, tier, false, &policy, None)
+        .encode_into(
+          black_box(payload),
+          &mut enc_dst,
+          EncodeOpts::new(tier, &policy),
+        )
         .unwrap();
       codec
         .decode_into(

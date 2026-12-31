@@ -147,6 +147,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<Vec<QuotaGateStatus>> {
+    ensure_live(budget, abort)?;
     let mut out = Vec::with_capacity(policy_li.len());
     for &policy in policy_li {
       out.push(
@@ -167,6 +168,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<(usize, Vec<QuotaGateStatus>)> {
+    ensure_live(budget, abort)?;
     let targets: Vec<UsageTarget> = target_li.into_iter().collect();
     let removed = self
       .fold_sealed_hours(targets.iter().copied(), sealed_hour, budget, abort)

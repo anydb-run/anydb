@@ -278,7 +278,7 @@ fn register_schemas<S: KvStore + Clone>(engine: &KvRelEngine<S>) {
   engine.register_table(row_table_meta());
 }
 
-fn kv_row_event(
+struct RowEventSpec {
   commit_ms: u64,
   seq: u32,
   table: TableId,
@@ -286,7 +286,18 @@ fn kv_row_event(
   handle_id: i64,
   op: CdcOp,
   val: Option<Vec<u8>>,
-) -> Result<CdcEvent, Box<dyn error::Error>> {
+}
+
+fn kv_row_event(spec: RowEventSpec) -> Result<CdcEvent, Box<dyn error::Error>> {
+  let RowEventSpec {
+    commit_ms,
+    seq,
+    table,
+    shard_id,
+    handle_id,
+    op,
+    val,
+  } = spec;
   let shard = ShardKey::from_u64(shard_id);
   let handle = Handle::from_i64(handle_id);
   let key = row_key(true, shard.as_slice(), table, handle.as_slice())?;
@@ -472,8 +483,24 @@ fn empty_payload_put_preserved_and_missing_val_put_rejected() -> TestResult {
   rt.block_on(Box::pin(async {
     // 1. Empty payload Put (Some(vec![])) must stay RowOp::Put(&[]) on Row, Gate, and Index.
     let valid_events = vec![
-      kv_row_event(10, 1, ROW_TABLE_ID, 1, 1, CdcOp::Put, Some(Vec::new()))?,
-      kv_row_event(11, 1, GATE_TABLE_ID, 2, 2, CdcOp::Put, Some(Vec::new()))?,
+      kv_row_event(RowEventSpec {
+        commit_ms: 10,
+        seq: 1,
+        table: ROW_TABLE_ID,
+        shard_id: 1,
+        handle_id: 1,
+        op: CdcOp::Put,
+        val: Some(Vec::new()),
+      })?,
+      kv_row_event(RowEventSpec {
+        commit_ms: 11,
+        seq: 1,
+        table: GATE_TABLE_ID,
+        shard_id: 2,
+        handle_id: 2,
+        op: CdcOp::Put,
+        val: Some(Vec::new()),
+      })?,
       kv_non_unique_index_event(12, 1, 1, 1, CdcOp::Put, Some(Vec::new()))?,
     ];
     let valid_engine = KvRelEngine::new(ScriptedCdcKv::new(valid_events, false));
@@ -495,21 +522,37 @@ fn empty_payload_put_preserved_and_missing_val_put_rejected() -> TestResult {
 
     // 2. (CdcOp::Put, None) must fail closed on Row, Gate (even before a later Put), and Index.
     for bad_ev in [
-      kv_row_event(20, 1, ROW_TABLE_ID, 1, 1, CdcOp::Put, None)?,
-      kv_row_event(21, 1, GATE_TABLE_ID, 1, 1, CdcOp::Put, None)?,
+      kv_row_event(RowEventSpec {
+        commit_ms: 20,
+        seq: 1,
+        table: ROW_TABLE_ID,
+        shard_id: 1,
+        handle_id: 1,
+        op: CdcOp::Put,
+        val: None,
+      })?,
+      kv_row_event(RowEventSpec {
+        commit_ms: 21,
+        seq: 1,
+        table: GATE_TABLE_ID,
+        shard_id: 1,
+        handle_id: 1,
+        op: CdcOp::Put,
+        val: None,
+      })?,
       kv_non_unique_index_event(22, 1, 1, 1, CdcOp::Put, None)?,
     ] {
       let mut events = vec![bad_ev];
       if events[0].commit_ts.physical_ms == 21 {
-        events.push(kv_row_event(
-          21,
-          2,
-          GATE_TABLE_ID,
-          1,
-          1,
-          CdcOp::Put,
-          Some(b"later".to_vec()),
-        )?);
+        events.push(kv_row_event(RowEventSpec {
+          commit_ms: 21,
+          seq: 2,
+          table: GATE_TABLE_ID,
+          shard_id: 1,
+          handle_id: 1,
+          op: CdcOp::Put,
+          val: Some(b"later".to_vec()),
+        })?);
       }
       let bad_engine = KvRelEngine::new(ScriptedCdcKv::new(events, false));
       register_schemas(&bad_engine);
@@ -532,36 +575,60 @@ fn early_break_stops_next_cursor_at_last_delivered_event() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     // Backend ignores limit=2 and returns all 6 events at once with tail_cursor at ts=60.
-    let e1 = kv_row_event(
-      10,
-      1,
-      GATE_TABLE_ID,
-      1,
-      1,
-      CdcOp::Put,
-      Some(b"g1_v1".to_vec()),
-    )?;
-    let e2 = kv_row_event(20, 1, ROW_TABLE_ID, 1, 10, CdcOp::Put, Some(b"r1".to_vec()))?;
-    let e3 = kv_row_event(
-      30,
-      1,
-      GATE_TABLE_ID,
-      1,
-      1,
-      CdcOp::Put,
-      Some(b"g1_v2".to_vec()),
-    )?;
-    let e4 = kv_row_event(40, 1, ROW_TABLE_ID, 1, 20, CdcOp::Put, Some(b"r2".to_vec()))?;
-    let e5 = kv_row_event(
-      50,
-      1,
-      GATE_TABLE_ID,
-      2,
-      2,
-      CdcOp::Put,
-      Some(b"g2_v1".to_vec()),
-    )?;
-    let e6 = kv_row_event(60, 1, ROW_TABLE_ID, 1, 30, CdcOp::Put, Some(b"r3".to_vec()))?;
+    let e1 = kv_row_event(RowEventSpec {
+      commit_ms: 10,
+      seq: 1,
+      table: GATE_TABLE_ID,
+      shard_id: 1,
+      handle_id: 1,
+      op: CdcOp::Put,
+      val: Some(b"g1_v1".to_vec()),
+    })?;
+    let e2 = kv_row_event(RowEventSpec {
+      commit_ms: 20,
+      seq: 1,
+      table: ROW_TABLE_ID,
+      shard_id: 1,
+      handle_id: 10,
+      op: CdcOp::Put,
+      val: Some(b"r1".to_vec()),
+    })?;
+    let e3 = kv_row_event(RowEventSpec {
+      commit_ms: 30,
+      seq: 1,
+      table: GATE_TABLE_ID,
+      shard_id: 1,
+      handle_id: 1,
+      op: CdcOp::Put,
+      val: Some(b"g1_v2".to_vec()),
+    })?;
+    let e4 = kv_row_event(RowEventSpec {
+      commit_ms: 40,
+      seq: 1,
+      table: ROW_TABLE_ID,
+      shard_id: 1,
+      handle_id: 20,
+      op: CdcOp::Put,
+      val: Some(b"r2".to_vec()),
+    })?;
+    let e5 = kv_row_event(RowEventSpec {
+      commit_ms: 50,
+      seq: 1,
+      table: GATE_TABLE_ID,
+      shard_id: 2,
+      handle_id: 2,
+      op: CdcOp::Put,
+      val: Some(b"g2_v1".to_vec()),
+    })?;
+    let e6 = kv_row_event(RowEventSpec {
+      commit_ms: 60,
+      seq: 1,
+      table: ROW_TABLE_ID,
+      shard_id: 1,
+      handle_id: 30,
+      op: CdcOp::Put,
+      val: Some(b"r3".to_vec()),
+    })?;
     let tail_cursor = e6.cursor();
 
     let kv = ScriptedCdcKv::new(

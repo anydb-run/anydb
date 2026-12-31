@@ -10,7 +10,7 @@ use anydb_kv_rpc::{
   ClusterTxnCoord, KvRpcClient, KvRpcErr, KvRpcServer, KvTxnAbortReq, KvTxnCommitReq,
   KvTxnPrepareItem, KvTxnPrepareReq, ShardKvStore, TxnCommitCtx,
 };
-use anydb_kv_shard::{ShardLeaseClient, ShardMgr};
+use anydb_kv_shard::{READ_RESERVE_MS, ShardLeaseClient, ShardMgr};
 use anydb_kv_txn::scan_intents_in_range;
 use anydb_mock_cluster::MemConsensusCluster;
 use anydb_mock_obj::MemObjStore;
@@ -464,22 +464,22 @@ async fn st1_05_rpc_cross_node_default_get_and_scan_after_read_reservation() {
 
 #[hio::test]
 async fn st1_05_rpc_handover_inherits_read_upper_bound_over_quic() {
+  let snap_ms = 10_503 - READ_RESERVE_MS;
   let (env, n1, mut n2, mut topo, (_, grant1), client, ep) =
-    two_node_cluster("st1-05-handover", NOW_MS, 10_495).await;
+    two_node_cluster("st1-05-handover", NOW_MS, snap_ms).await;
   let key = find_key(&client, ShardId(1), "h1:");
-  let fast = clock_at(10_495);
+  let fast = clock_at(snap_ms);
   let reader = n1.coord(&client, &fast);
   let snapshot = fast.now().unwrap();
-  assert_eq!(snapshot, at(10_495));
+  assert_eq!(snapshot, at(snap_ms));
   assert_eq!(reader.get_at(&key, snapshot).await.unwrap(), None);
   assert!(client.remote_rpc_cnt() > 0);
 
-  // Handover to a cold replacement owner inherits the inclusive ceiling (10_495 + 8ms).
   n2.lease.revoke(grant1).await.unwrap();
   let mut n3 = env.spawn(NodeId(3), 10_050).await;
   let grant2 = n3.lease.acquire(ShardId(1)).await.unwrap();
   install_test_roster(&n3.mgr, ShardId(1), grant2.epoch, &[1]).await;
-  let ceiling = at(10_503);
+  let ceiling = at(snap_ms + READ_RESERVE_MS);
   assert!(grant2.epoch > grant1.epoch);
   assert_eq!(
     n3.mgr.served_through(ShardId(1), grant2.epoch).unwrap(),
@@ -489,7 +489,7 @@ async fn st1_05_rpc_handover_inherits_read_upper_bound_over_quic() {
   // Stale owner/epoch fence is rejected before routing updates.
   let stale_ctx = TxnCommitCtx {
     txn_id: reader.alloc_txn_id(),
-    start_ts: HlcTs::new(10_495, 1),
+    start_ts: HlcTs::new(snap_ms, 1),
     lock_ts_map: BTreeMap::new(),
     fence_li: vec![ShardFence::new(ShardId(1), NodeId(2), grant1.epoch)],
     item_li: vec![WriteItem {
@@ -530,7 +530,7 @@ async fn st1_05_rpc_handover_inherits_read_upper_bound_over_quic() {
     .await
     .unwrap_err();
   let drift = HlcErr::ClockDriftExceeded {
-    remote_ms: 10_503,
+    remote_ms: snap_ms + READ_RESERVE_MS,
     local_ms: 10_000,
     max_drift_ms: 500,
   };

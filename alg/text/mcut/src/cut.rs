@@ -54,6 +54,19 @@ impl<T: LangCut + ?Sized> LangCut for &T {
   }
 }
 
+/// Prefix slice parameters passed to [`LangPack::cut_prefix`].
+#[derive(Clone, Copy, Debug)]
+pub struct PrefixMatch {
+  /// Byte offset within `text` where the matched run begins.
+  pub start: usize,
+  /// Byte offset of `text` within the caller's outer buffer.
+  pub base: usize,
+  /// First character at `start`.
+  pub first_ch: char,
+  /// Active segmentation mode.
+  pub mode: CutMode,
+}
+
 /// Static-dispatch collection of pluggable [`LangCut`] extensions.
 pub trait LangPack: Send + Sync {
   /// Compile-time hint used to eliminate extension scanning when empty.
@@ -62,15 +75,12 @@ pub trait LangPack: Send + Sync {
   /// Returns `true` if any registered language claims `ch`.
   fn matches_any(&self, ch: char) -> bool;
 
-  /// Cuts the maximal matched run starting at `start` (whose first character is `first_ch`)
+  /// Cuts the maximal matched run described by `span`
   /// and returns its exclusive end byte offset within `text`.
   fn cut_prefix<'a, F: FnMut(Token<'a>)>(
     &self,
     text: &'a str,
-    start: usize,
-    base: usize,
-    first_ch: char,
-    mode: CutMode,
+    span: PrefixMatch,
     emit: &mut F,
   ) -> usize;
 }
@@ -85,13 +95,10 @@ impl<T: LangPack + ?Sized> LangPack for &T {
   fn cut_prefix<'a, F: FnMut(Token<'a>)>(
     &self,
     text: &'a str,
-    start: usize,
-    base: usize,
-    first_ch: char,
-    mode: CutMode,
+    span: PrefixMatch,
     emit: &mut F,
   ) -> usize {
-    (*self).cut_prefix(text, start, base, first_ch, mode, emit)
+    (*self).cut_prefix(text, span, emit)
   }
 }
 
@@ -111,13 +118,10 @@ impl LangPack for NoLang {
   fn cut_prefix<'a, F: FnMut(Token<'a>)>(
     &self,
     _text: &'a str,
-    start: usize,
-    _base: usize,
-    _first_ch: char,
-    _mode: CutMode,
+    span: PrefixMatch,
     _emit: &mut F,
   ) -> usize {
-    start
+    span.start
   }
 }
 
@@ -145,18 +149,13 @@ impl<L: LangCut, Next: LangPack> LangPack for LangChain<L, Next> {
   fn cut_prefix<'a, F: FnMut(Token<'a>)>(
     &self,
     text: &'a str,
-    start: usize,
-    base: usize,
-    first_ch: char,
-    mode: CutMode,
+    span: PrefixMatch,
     emit: &mut F,
   ) -> usize {
-    if self.lang.matches(first_ch) {
-      return cut_lang_prefix(&self.lang, text, start, base, mode, emit);
+    if self.lang.matches(span.first_ch) {
+      return cut_lang_prefix(&self.lang, text, span, emit);
     }
-    self
-      .next
-      .cut_prefix(text, start, base, first_ch, mode, emit)
+    self.next.cut_prefix(text, span, emit)
   }
 }
 
@@ -170,13 +169,10 @@ impl<L: LangCut> LangPack for [L] {
   fn cut_prefix<'a, F: FnMut(Token<'a>)>(
     &self,
     text: &'a str,
-    start: usize,
-    base: usize,
-    first_ch: char,
-    mode: CutMode,
+    span: PrefixMatch,
     emit: &mut F,
   ) -> usize {
-    cut_slice_prefix(self, text, start, base, first_ch, mode, emit)
+    cut_slice_prefix(self, text, span, emit)
   }
 }
 
@@ -192,15 +188,10 @@ impl<L: LangCut, const N: usize> LangPack for [L; N] {
   fn cut_prefix<'a, F: FnMut(Token<'a>)>(
     &self,
     text: &'a str,
-    start: usize,
-    base: usize,
-    first_ch: char,
-    mode: CutMode,
+    span: PrefixMatch,
     emit: &mut F,
   ) -> usize {
-    self
-      .as_slice()
-      .cut_prefix(text, start, base, first_ch, mode, emit)
+    self.as_slice().cut_prefix(text, span, emit)
   }
 }
 
@@ -214,54 +205,44 @@ impl<L: LangCut> LangPack for Vec<L> {
   fn cut_prefix<'a, F: FnMut(Token<'a>)>(
     &self,
     text: &'a str,
-    start: usize,
-    base: usize,
-    first_ch: char,
-    mode: CutMode,
+    span: PrefixMatch,
     emit: &mut F,
   ) -> usize {
-    self
-      .as_slice()
-      .cut_prefix(text, start, base, first_ch, mode, emit)
+    self.as_slice().cut_prefix(text, span, emit)
   }
 }
 
 fn cut_slice_prefix<'a, L: LangCut, F: FnMut(Token<'a>)>(
   item_li: &[L],
   text: &'a str,
-  start: usize,
-  base: usize,
-  first_ch: char,
-  mode: CutMode,
+  span: PrefixMatch,
   emit: &mut F,
 ) -> usize {
   for lang in item_li {
-    if lang.matches(first_ch) {
-      return cut_lang_prefix(lang, text, start, base, mode, emit);
+    if lang.matches(span.first_ch) {
+      return cut_lang_prefix(lang, text, span, emit);
     }
   }
-  script::next_char(text, start)
+  script::next_char(text, span.start)
 }
 
 fn cut_lang_prefix<'a, L: LangCut + ?Sized, F: FnMut(Token<'a>)>(
   lang: &L,
   text: &'a str,
-  start: usize,
-  base: usize,
-  mode: CutMode,
+  span: PrefixMatch,
   emit: &mut F,
 ) -> usize {
-  let tail = &text[start..];
+  let tail = &text[span.start..];
   let mut run_end = text.len();
   for (rel, ch) in tail.char_indices() {
     if rel > 0 && !lang.matches(ch) && !script::is_combining_mark(ch) {
-      run_end = start + rel;
+      run_end = span.start + rel;
       break;
     }
   }
-  lang.cut_run(&text[start..run_end], mode, |mut tok| {
-    tok.start += base + start;
-    tok.end += base + start;
+  lang.cut_run(&text[span.start..run_end], span.mode, |mut tok| {
+    tok.start += span.base + span.start;
+    tok.end += span.base + span.start;
     emit(tok);
   });
   run_end

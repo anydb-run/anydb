@@ -541,9 +541,9 @@ pub(super) fn recover<H: LuaHost>(
 }
 
 async fn drive_async<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> Result<ExecState> {
+  let mut slice = YIELD_EVERY;
   loop {
     ctx.back_edge()?;
-    let mut slice = YIELD_EVERY;
     let mut host_call = None;
     {
       let _active = ctx.tracker.activate();
@@ -552,12 +552,13 @@ async fn drive_async<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> R
           Ok(state) => state,
           Err(err) => {
             recover(thread, ctx, err)?;
+            slice = slice.saturating_sub(1);
             break;
           }
         };
         match state {
           ExecState::Running => {
-            slice -= 1;
+            slice = slice.saturating_sub(1);
             if slice == 0 {
               break;
             }
@@ -584,8 +585,12 @@ async fn drive_async<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>) -> R
       if let Err(err) = apply_host(thread, ctx, call, out) {
         recover(thread, ctx, err)?;
       }
+      slice = slice.saturating_sub(1);
     }
-    hio_exec::yield_now().await;
+    if slice == 0 {
+      slice = YIELD_EVERY;
+      hio_exec::yield_now().await;
+    }
   }
 }
 

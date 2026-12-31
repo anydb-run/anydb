@@ -194,9 +194,10 @@ fn if126_role_s3_single_feature_remote_obj_kv_and_readiness_check() {
     let (obj_opt, obj_hs) = boot_node_obj(&cfg_ok, roles, 0, &stop)
       .await
       .expect("remote obj");
-    assert!(
-      obj_hs.is_empty(),
-      "remote obj client must bind 0 local storage listeners"
+    assert_eq!(
+      obj_hs.len(),
+      1,
+      "remote obj client must spawn only hot-refresh handle and bind 0 local storage listeners"
     );
     let obj_store = obj_opt.clone().expect("remote obj store");
     let key = ObjKey::parse("if126/s3.bin").expect("key");
@@ -221,6 +222,9 @@ fn if126_role_s3_single_feature_remote_obj_kv_and_readiness_check() {
       None
     );
     stop.trigger();
+    for h in obj_hs {
+      let _ = h.await;
+    }
     for h in kv_hs {
       let _ = h.await;
     }
@@ -421,7 +425,11 @@ fn if126_role_compact_single_feature_remote_obj_kv_and_readiness_check() {
     let (obj_opt, obj_hs) = boot_node_obj(&cfg, roles, 0, &stop)
       .await
       .expect("remote obj");
-    assert!(obj_hs.is_empty());
+    assert_eq!(
+      obj_hs.len(),
+      1,
+      "remote obj client must spawn only hot-refresh handle and bind 0 local storage listeners"
+    );
     let (kv_opt, kv_hs) = boot_node_kv(&cfg, roles, 9, 0, obj_opt.clone(), &stop)
       .await
       .expect("remote kv");
@@ -454,6 +462,9 @@ fn if126_role_compact_single_feature_remote_obj_kv_and_readiness_check() {
     assert!(saw_list, "compact worker must query remote ObjStore");
     stop.trigger();
     let _ = compact_h.await;
+    for h in obj_hs {
+      let _ = h.await;
+    }
     for h in kv_hs {
       let _ = h.await;
     }

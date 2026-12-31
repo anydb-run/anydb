@@ -75,13 +75,7 @@ impl FaultObjStore {
   fn new(inner: MemObjStore) -> Self {
     Self {
       inner,
-      ctrl: Rc::new(FaultObjCtrl {
-        put_cnt: Cell::new(0),
-        fail_put_at: Cell::new(None),
-        pause_on_put_at: Cell::new(None),
-        delete_cnt: Cell::new(0),
-        fail_delete_at: Cell::new(None),
-      }),
+      ctrl: Rc::default(),
     }
   }
 }
@@ -464,6 +458,16 @@ fn attachment_input<'a>(file_name: &'a str, data: &'a [u8]) -> AttachmentInput<'
   }
 }
 
+async fn assert_reclaim_empty(plane: &MailPlane<MemKvStore, MemObjStore>) {
+  assert_eq!(
+    plane
+      .reclaim_all_unreferenced_objects(16)
+      .await
+      .expect("repeat reclaim"),
+    ReclaimReport::default()
+  );
+}
+
 #[test]
 fn if177_regress_dual_instance_interleaved_publish_keeps_completed_objects() {
   block_on(Box::pin(async {
@@ -514,13 +518,7 @@ fn if177_regress_dual_instance_interleaved_publish_keeps_completed_objects() {
         .expect("peer reads published attachment"),
       att
     );
-    assert_eq!(
-      plane_b
-        .reclaim_all_unreferenced_objects(16)
-        .await
-        .expect("repeat peer reclaim"),
-      ReclaimReport::default()
-    );
+    assert_reclaim_empty(&plane_b).await;
   }));
 }
 
@@ -562,13 +560,7 @@ fn if177_regress_second_attachment_failure_reclaims_after_restart() {
     assert_eq!(first.deleted_obj_cnt, 2);
     assert_eq!(first.resolved_entry_cnt, 1);
     assert_eq!(count_tenant_objects(&obj, tid).await, 0);
-    assert_eq!(
-      restarted
-        .reclaim_all_unreferenced_objects(16)
-        .await
-        .expect("repeat reclaim"),
-      ReclaimReport::default()
-    );
+    assert_reclaim_empty(&restarted).await;
   }));
 }
 
@@ -626,13 +618,7 @@ fn if177_regress_lost_commit_ack_preserves_committed_objects_after_restart() {
         .expect("committed attachment survives"),
       att
     );
-    assert_eq!(
-      restarted
-        .reclaim_all_unreferenced_objects(16)
-        .await
-        .expect("repeat reclaim"),
-      ReclaimReport::default()
-    );
+    assert_reclaim_empty(&restarted).await;
   }));
 }
 
@@ -707,13 +693,7 @@ fn if177_regress_deleted_message_defers_until_outbox_reference_releases() {
     assert_eq!(deleted, 1);
     assert_eq!(resolved, 1);
     assert_eq!(count_tenant_objects(&obj, tid).await, 0);
-    assert_eq!(
-      plane
-        .reclaim_all_unreferenced_objects(16)
-        .await
-        .expect("repeat reclaim"),
-      ReclaimReport::default()
-    );
+    assert_reclaim_empty(&plane).await;
   }));
 }
 
@@ -786,12 +766,6 @@ fn if177_regress_corrupt_reference_decode_preserves_objects_until_repaired() {
     assert_eq!(rep.deleted_obj_cnt, 2);
     assert_eq!(rep.resolved_entry_cnt, 1);
     assert_eq!(count_msg_objects(&obj, tid, account_id, msg_id).await, 0);
-    assert_eq!(
-      plane
-        .reclaim_all_unreferenced_objects(16)
-        .await
-        .expect("repeat reclaim"),
-      ReclaimReport::default()
-    );
+    assert_reclaim_empty(&plane).await;
   }));
 }

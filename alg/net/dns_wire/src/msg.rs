@@ -377,7 +377,7 @@ fn decode_rr(raw: &[u8], pos: usize) -> Result<(ResourceRecord, usize)> {
     return Err(Error::Truncated);
   }
 
-  let rdata = decode_rdata(raw, &name, rtype, rclass, ttl, rd_start, rd_end)?;
+  let rdata = decode_rdata(raw, &name, RrMeta { rtype, rclass, ttl }, rd_start, rd_end)?;
   Ok((
     ResourceRecord {
       name,
@@ -389,19 +389,24 @@ fn decode_rr(raw: &[u8], pos: usize) -> Result<(ResourceRecord, usize)> {
   ))
 }
 
-fn decode_rdata(
-  raw: &[u8],
-  owner: &str,
+#[derive(Clone, Copy)]
+struct RrMeta {
   rtype: u16,
   rclass: u16,
   ttl: u32,
+}
+
+fn decode_rdata(
+  raw: &[u8],
+  owner: &str,
+  meta: RrMeta,
   rd_start: usize,
   rd_end: usize,
 ) -> Result<RData> {
   let slice = &raw[rd_start..rd_end];
-  let Some(qtype) = QType::from_code(rtype) else {
+  let Some(qtype) = QType::from_code(meta.rtype) else {
     return Ok(RData::Raw {
-      rtype,
+      rtype: meta.rtype,
       data: slice.to_vec(),
     });
   };
@@ -543,13 +548,13 @@ fn decode_rdata(
         pos = end;
       }
       Ok(RData::Opt {
-        udp_payload: rclass,
-        ext_rcode_flags: ttl,
+        udp_payload: meta.rclass,
+        ext_rcode_flags: meta.ttl,
         opt_li,
       })
     }
     QType::Any => Ok(RData::Raw {
-      rtype,
+      rtype: meta.rtype,
       data: slice.to_vec(),
     }),
   }

@@ -6,8 +6,8 @@ use anydb_rel_sys::{GlobalRouteRow, GlobalRouteRowKey, PrincipalPgRow, Principal
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
 use anydb_spi_tenant::{
-  AuthSession, CapMask, ConnLease, EngineAuthSpi, EngineLoginReq, LeaseRenewSpi, TenantErr,
-  TenantGate, TenantResult,
+  AuthSession, AuthorizeSyncReq, CapMask, ConnLease, EngineAuthSpi, EngineLoginReq, LeaseRenewSpi,
+  TenantErr, TenantGate, TenantResult,
 };
 use anydb_spi_type::{DeadlineMs, EngineId, EngineMask, Epoch, PrincipalId, ResourceId, TenantId};
 use hio_sync::AbortToken;
@@ -124,7 +124,16 @@ impl<S: KvStore + Clone> EngineAuthSpi for TenantPlane<S> {
     abort: &AbortToken,
   ) -> TenantResult<bool> {
     self
-      .authorize_with_sync(session, resource_id, cap, deadline, abort, || false)
+      .authorize_with_sync(
+        AuthorizeSyncReq {
+          session,
+          resource_id,
+          cap,
+          deadline,
+          abort,
+        },
+        || false,
+      )
       .await
   }
 
@@ -306,16 +315,19 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   /// Authorizes one capability check, allowing a caller-certified gate read when `can_refresh` is true.
   pub async fn authorize_with_sync<F>(
     &self,
-    session: &AuthSession,
-    resource_id: ResourceId,
-    cap: CapMask,
-    deadline: Option<DeadlineMs>,
-    abort: &AbortToken,
+    req: AuthorizeSyncReq<'_>,
     can_refresh: F,
   ) -> TenantResult<bool>
   where
     F: Fn() -> bool,
   {
+    let AuthorizeSyncReq {
+      session,
+      resource_id,
+      cap,
+      deadline,
+      abort,
+    } = req;
     self.check_abort_deadline(deadline, Some(abort))?;
     let Some(_) = self
       .check_active_tenant_gate_with_sync(session.tenant_id, session.engine_id, false, &can_refresh)

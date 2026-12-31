@@ -52,9 +52,10 @@ impl EntityType {
 
 impl Generate for EntityType {
   fn generate<R: Rng>(rng: &mut R) -> Self {
-    let index =
-      WeightedIndex::new(Self::ALL.map(Self::frequency)).unwrap_or_else(|_| unreachable!());
-    Self::ALL[rng.sample(index)]
+    match WeightedIndex::new(Self::ALL.map(Self::frequency)) {
+      Ok(index) => Self::ALL[rng.sample(index)],
+      Err(_) => Self::ALL[rng.gen_range(0..Self::ALL.len())],
+    }
   }
 }
 

@@ -2,7 +2,7 @@
 
 use core::{
   cell::Cell,
-  future::pending,
+  future::{Future, pending},
   task::{Context, Poll, Waker},
 };
 use std::{error, rc::Rc};
@@ -279,6 +279,14 @@ async fn wait_flag(flag: Rc<Cell<bool>>) {
   }
 }
 
+async fn park_on(fut: impl Future, pend: &Cell<bool>, entered: Rc<Cell<bool>>) {
+  pend.set(true);
+  assert!(matches!(
+    hio::select(fut, wait_flag(entered)).await,
+    Either::Right(())
+  ));
+}
+
 async fn read_key(
   cluster: &MockKvCluster,
   key: &[u8],
@@ -303,9 +311,7 @@ fn cancel_before_stage_overlay_keeps_writable_active_state() -> TestResult {
     txn.put(b"k1", b"v1")?;
     txn.notify(b"n1".to_vec())?;
 
-    pend.set(true);
-    let outcome = hio::select(txn.commit(), wait_flag(entered)).await;
-    assert!(matches!(outcome, Either::Right(())));
+    park_on(txn.commit(), &pend, entered).await;
 
     // Cancellation before `stage_overlay` preserves the overlay and stays writable.
     assert!(txn.overlay().is_some_and(|overlay| overlay.len() == 1));
@@ -338,9 +344,7 @@ fn cancel_during_stage_ssi_write_forbids_read_only_fallback_and_write() -> TestR
     txn.note_table_write(4096, b"k-ssi");
     txn.notify(b"n-ssi".to_vec())?;
 
-    pend.set(true);
-    let outcome = hio::select(txn.commit(), wait_flag(entered)).await;
-    assert!(matches!(outcome, Either::Right(())));
+    park_on(txn.commit(), &pend, entered).await;
 
     // Staged writes cannot accept new mutations or emit notices early.
     assert_staged(txn.put(b"k-late", b"v-late"));
@@ -380,13 +384,12 @@ fn cancel_during_stage_ssi_write_resumes_ddl_post_commit() -> TestResult {
     txn.note_table_write(4096, b"ddl-k");
     txn.notify(b"n-ddl".to_vec())?;
 
-    pend.set(true);
-    let outcome = hio::select(
+    park_on(
       txn.ddl_post_commit(TxnDdlPolicy::ImplicitCommitBeforeAfter),
-      wait_flag(entered),
+      &pend,
+      entered,
     )
     .await;
-    assert!(matches!(outcome, Either::Right(())));
 
     assert_staged(txn.put(b"ddl-late", b"x"));
     assert_staged(txn.delete(b"ddl-k"));
@@ -430,9 +433,7 @@ fn cancel_during_stage_ssi_write_rollback_clears_lock_and_notice() -> TestResult
     txn.note_table_write(4096, b"k-rb");
     txn.notify(b"n-rb".to_vec())?;
 
-    pend.set(true);
-    let outcome = hio::select(txn.commit(), wait_flag(entered)).await;
-    assert!(matches!(outcome, Either::Right(())));
+    park_on(txn.commit(), &pend, entered).await;
 
     txn.rollback().await?;
     assert_eq!(cluster.store().active_lock_cnt(), 0);
@@ -459,9 +460,7 @@ fn cancel_during_stage_lock_wait_retries_and_rolls_back_cleanly() -> TestResult 
     txn.put(b"pw-k", b"pw-v")?;
     txn.notify(b"pw-n".to_vec())?;
 
-    pend.set(true);
-    let outcome = hio::select(txn.commit(), wait_flag(entered)).await;
-    assert!(matches!(outcome, Either::Right(())));
+    park_on(txn.commit(), &pend, entered).await;
 
     assert_staged(txn.put(b"pw-late", b"x"));
     assert_staged(txn.delete(b"pw-k"));
@@ -484,9 +483,7 @@ fn cancel_during_stage_lock_wait_retries_and_rolls_back_cleanly() -> TestResult 
     let _ = txn2.get(b"pw-rb-guard").await?;
     txn2.put(b"pw-rb", b"rb")?;
     txn2.notify(b"pw-rb-n".to_vec())?;
-    pend2.set(true);
-    let outcome2 = hio::select(txn2.commit(), wait_flag(entered2)).await;
-    assert!(matches!(outcome2, Either::Right(())));
+    park_on(txn2.commit(), &pend2, entered2).await;
     assert_eq!(cluster.store().active_lock_cnt(), 1);
 
     txn2.rollback().await?;
@@ -512,13 +509,12 @@ fn cancel_during_stage_lock_wait_resumes_ddl_post_commit() -> TestResult {
     txn.put(b"pw-ddl", b"v")?;
     txn.notify(b"pw-ddl-n".to_vec())?;
 
-    pend.set(true);
-    let outcome = hio::select(
+    park_on(
       txn.ddl_post_commit(TxnDdlPolicy::ImplicitCommitBeforeAfter),
-      wait_flag(entered),
+      &pend,
+      entered,
     )
     .await;
-    assert!(matches!(outcome, Either::Right(())));
 
     pend.set(false);
     let committed = txn
@@ -544,9 +540,7 @@ fn cancel_after_commit_sent_marks_undetermined_and_forbids_retry() -> TestResult
     txn.put(b"uc-k", b"uc-v")?;
     txn.notify(b"uc-n".to_vec())?;
 
-    pend.set(true);
-    let outcome = hio::select(txn.commit(), wait_flag(entered)).await;
-    assert!(matches!(outcome, Either::Right(())));
+    park_on(txn.commit(), &pend, entered).await;
 
     assert_eq!(txn.state_tag(), TxnStateTag::Failed);
     assert!(matches!(
@@ -610,9 +604,7 @@ fn cancel_during_stage_lock_wait_preserves_delete_on_retry() -> TestResult {
     txn.delete(b"del-k")?;
     txn.notify(b"del-n".to_vec())?;
 
-    pend.set(true);
-    let outcome = hio::select(txn.commit(), wait_flag(entered)).await;
-    assert!(matches!(outcome, Either::Right(())));
+    park_on(txn.commit(), &pend, entered).await;
     assert_staged(txn.put(b"del-k", b"resurrect"));
 
     pend.set(false);
@@ -638,9 +630,7 @@ fn cancel_during_stage_ssi_write_detects_concurrent_read_conflict() -> TestResul
     txn.note_table_write(4096, b"wk");
     txn.notify(b"n-conflict".to_vec())?;
 
-    pend.set(true);
-    let outcome = hio::select(txn.commit(), wait_flag(entered)).await;
-    assert!(matches!(outcome, Either::Right(())));
+    park_on(txn.commit(), &pend, entered).await;
 
     // Another transaction commits the read key before retry.
     let mut writer = SqlTxn::begin(PendCommitStore::new(&cluster)?, two_pc_cfg()).await?;
@@ -692,9 +682,7 @@ fn cancel_during_flushed_staging_retries_and_rolls_back() -> TestResult {
     txn.put(b"fl-buf", b"buf-v")?;
     txn.notify(b"fl-n".to_vec())?;
 
-    pend.set(true);
-    let outcome = hio::select(txn.commit(), wait_flag(entered)).await;
-    assert!(matches!(outcome, Either::Right(())));
+    park_on(txn.commit(), &pend, entered).await;
     assert_staged(txn.put(b"fl-late", b"x"));
 
     pend.set(false);
@@ -718,9 +706,7 @@ fn cancel_during_flushed_staging_retries_and_rolls_back() -> TestResult {
     txn_ssi.put(b"fl-ssi", b"ssi-v")?;
     txn_ssi.note_table_write(4096, b"fl-ssi");
     assert_eq!(txn_ssi.flush_chunk().await?, 1);
-    pend_ssi.set(true);
-    let outcome_ssi = hio::select(txn_ssi.commit(), wait_flag(entered_ssi)).await;
-    assert!(matches!(outcome_ssi, Either::Right(())));
+    park_on(txn_ssi.commit(), &pend_ssi, entered_ssi).await;
     assert_staged(txn_ssi.put(b"fl-ssi-late", b"x"));
     pend_ssi.set(false);
     let committed_ssi = txn_ssi.commit().await?;
@@ -740,9 +726,7 @@ fn cancel_during_flushed_staging_retries_and_rolls_back() -> TestResult {
     txn2.put(b"fl-rb-buf", b"rb2")?;
     txn2.notify(b"fl-rb-n".to_vec())?;
 
-    pend2.set(true);
-    let outcome2 = hio::select(txn2.commit(), wait_flag(entered2)).await;
-    assert!(matches!(outcome2, Either::Right(())));
+    park_on(txn2.commit(), &pend2, entered2).await;
 
     txn2.rollback().await?;
     assert_eq!(cluster.store().active_lock_cnt(), 0);

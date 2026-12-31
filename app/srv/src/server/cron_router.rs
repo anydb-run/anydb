@@ -1,8 +1,8 @@
 //! Unified multi-engine [`CronDispatchRouter`] assembly for PG, worker, and trigger outbox.
 
-use core::future::Future;
 #[cfg(not(feature = "role-sql"))]
 use core::marker::PhantomData;
+use core::{future::Future, result::Result as CoreResult};
 use std::rc::Rc;
 
 use anydb_cron_sched::CronDispatchRouter;
@@ -95,14 +95,24 @@ where
   B: KvStore + Clone + 'static,
   W: WorkerCronInvoker,
 {
+  let init_plane = || {
+    TenantPlane::new(opts.backend.clone())
+      .map(Rc::new)
+      .map_err(|err| {
+        let msg: Box<str> =
+          format!("failed to initialize TenantPlane for cron trigger outbox: {err}")
+            .into_boxed_str();
+        log::error!("{msg}");
+        msg
+      })
+  };
   #[cfg(feature = "role-sql")]
-  let plane = opts
-    .pg_engine
-    .as_ref()
-    .map(|engine| Rc::clone(engine.tenant_plane()))
-    .or_else(|| TenantPlane::new(opts.backend.clone()).ok().map(Rc::new));
+  let plane = match opts.pg_engine.as_ref() {
+    Some(engine) => Ok(Rc::clone(engine.tenant_plane())),
+    None => init_plane(),
+  };
   #[cfg(not(feature = "role-sql"))]
-  let plane = TenantPlane::new(opts.backend.clone()).ok().map(Rc::new);
+  let plane = init_plane();
 
   let pg = PgCronDispatcher {
     #[cfg(feature = "role-sql")]
@@ -198,7 +208,7 @@ impl<B: KvStore + Clone + 'static, W: WorkerCronInvoker> CronEngineExecutor
 /// Trigger-event cron executor staging rule-matched events or writing directly to trigger outbox.
 pub struct TriggerOutboxExecutor<B: KvStore + Clone + 'static> {
   backend: B,
-  plane: Option<Rc<TenantPlane<B>>>,
+  plane: CoreResult<Rc<TenantPlane<B>>, Box<str>>,
   outbox_hub: Option<OutboxTenantHub>,
 }
 
@@ -315,70 +325,72 @@ impl<B: KvStore + Clone + 'static> CronEngineExecutor for TriggerOutboxExecutor<
     let event_id = cron_event_id(job, fire_sec);
     let fire_ms = u64::try_from(fire_sec).unwrap_or(0).saturating_mul(1000);
 
-    if let Some(plane) = &self.plane {
-      let engine_id = if source_path.starts_with("sys/") {
-        EngineId::SYS
-      } else {
-        EngineId::WORKER
-      };
-      let is_sys = engine_id.get() == EngineId::SYS.get();
-      let prepared = if plane.cached_tenant(job.tenant_id).is_some()
-        && plane.has_rules(job.tenant_id, engine_id, is_sys)
-      {
-        true
-      } else {
-        match plane.prepare_tenant(job.tenant_id).await {
-          Ok(()) => true,
-          Err(TenantErr::NotFound) => false,
-          Err(err) => return Err(CronErr::Store(err.to_string().into())),
-        }
-      };
-      if prepared && plane.has_rules(job.tenant_id, engine_id, is_sys) {
-        let mut sink = CronEventSink::default();
-        let staged = plane
-          .stage_in_txn(
-            &mut sink,
-            &TriggerCtx::new(event_id),
-            &EventStageReq {
-              origin_tenant_id: job.tenant_id,
-              occurred_ms: fire_ms,
-              occurrence_id: event_id,
-              input: EventInputRef {
-                engine_id,
-                source_path,
-                event_kind,
-                payload,
-              },
+    let plane = match &self.plane {
+      Ok(plane) => plane,
+      Err(err) => return Err(CronErr::Store(err.clone())),
+    };
+    let engine_id = if source_path.starts_with("sys/") {
+      EngineId::SYS
+    } else {
+      EngineId::WORKER
+    };
+    let is_sys = engine_id.get() == EngineId::SYS.get();
+    let prepared = if plane.cached_tenant(job.tenant_id).is_some()
+      && plane.has_rules(job.tenant_id, engine_id, is_sys)
+    {
+      true
+    } else {
+      match plane.prepare_tenant(job.tenant_id).await {
+        Ok(()) => true,
+        Err(TenantErr::NotFound) => false,
+        Err(err) => return Err(CronErr::Store(err.to_string().into())),
+      }
+    };
+    if prepared && plane.has_rules(job.tenant_id, engine_id, is_sys) {
+      let mut sink = CronEventSink::default();
+      let staged = plane
+        .stage_in_txn(
+          &mut sink,
+          &TriggerCtx::new(event_id),
+          &EventStageReq {
+            origin_tenant_id: job.tenant_id,
+            occurred_ms: fire_ms,
+            occurrence_id: event_id,
+            input: EventInputRef {
+              engine_id,
+              source_path,
+              event_kind,
+              payload,
             },
-          )
+          },
+        )
+        .map_err(|err| CronErr::Store(err.to_string().into()))?;
+      if staged > 0 {
+        let fence = self
+          .backend
+          .shard_fence(&cron_shard_key(job.tenant_id))
           .map_err(|err| CronErr::Store(err.to_string().into()))?;
-        if staged > 0 {
-          let fence = self
-            .backend
-            .shard_fence(&cron_shard_key(job.tenant_id))
-            .map_err(|err| CronErr::Store(err.to_string().into()))?;
-          let mut txn = self
-            .backend
-            .begin(None)
-            .await
-            .map_err(|err| CronErr::Store(err.to_string().into()))?;
-          for (key, val) in sink.puts {
-            txn
-              .put(key, val)
-              .map_err(|err| CronErr::Store(err.to_string().into()))?;
-          }
+        let mut txn = self
+          .backend
+          .begin(None)
+          .await
+          .map_err(|err| CronErr::Store(err.to_string().into()))?;
+        for (key, val) in sink.puts {
           txn
-            .commit(&[fence], None)
-            .await
+            .put(key, val)
             .map_err(|err| CronErr::Store(err.to_string().into()))?;
-          if let Some(hub) = &self.outbox_hub {
-            hub.notify_tenant_committed(job.tenant_id);
-          }
-          return Ok(CronExecOutcome {
-            job_pid: 0,
-            return_message: Box::from("trigger staged"),
-          });
         }
+        txn
+          .commit(&[fence], None)
+          .await
+          .map_err(|err| CronErr::Store(err.to_string().into()))?;
+        if let Some(hub) = &self.outbox_hub {
+          hub.notify_tenant_committed(job.tenant_id);
+        }
+        return Ok(CronExecOutcome {
+          job_pid: 0,
+          return_message: Box::from("trigger staged"),
+        });
       }
     }
 

@@ -46,11 +46,10 @@ pub(crate) async fn execute_explain<B: KvStore + Clone + 'static, P: TenantPlane
     ) {
       inner_plan.stmt_kind = StmtKind::Select;
     }
-    let stats_cat = stats::load_stats_catalog(ctx, &inner_plan).await?;
     let meta_map = stats::collect_table_meta_map(ctx, &inner_plan);
+    let stats_cat = stats::load_stats_catalog(ctx, &meta_map).await?;
     let reorder_report =
-      stats::optimize_plan_with_stats(ctx, &mut inner_plan, &param_li, &stats_cat, &meta_map);
-    let opt_root = inner_plan.root();
+      stats::optimize_plan_with_stats(&mut inner_plan, &param_li, &stats_cat, &meta_map);
     let scan_stat =
       (option.analyze && option.scan).then(|| Rc::new(RefCell::new(ScanStat::default())));
 
@@ -70,10 +69,11 @@ pub(crate) async fn execute_explain<B: KvStore + Clone + 'static, P: TenantPlane
     elide_explain_redundant_sort(&mut explain_plan, |dir| {
       anydb_exec::default_null_order::<PgDialect>(dir)
     });
+    let explain_root = explain_plan.root();
     let explain_ref = PlanIr::as_ref(&explain_plan);
     let cost_li = OptimizerPipeline::estimate_cost(
       &explain_ref,
-      opt_root,
+      explain_root,
       &stats_cat,
       Some(&reorder_report.join_kind_li),
     );
@@ -99,14 +99,14 @@ pub(crate) async fn execute_explain<B: KvStore + Clone + 'static, P: TenantPlane
           loop_cnt: 1,
           ..NodeStat::default()
         }),
-        root: opt_root,
+        root: explain_root,
         cost_li,
         join_kind_li: reorder_report.join_kind_li,
       }
     } else {
       AnalyzeStatSrc {
         stat: None,
-        root: opt_root,
+        root: explain_root,
         cost_li,
         join_kind_li: reorder_report.join_kind_li,
       }

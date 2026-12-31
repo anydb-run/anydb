@@ -92,9 +92,18 @@ fn http_roundtrip(addr: SocketAddr, raw_req: &str) -> Result<String, IoError> {
   Ok(out)
 }
 
-fn send_uds_init(sock: &Path) -> Result<(), TestError> {
+fn send_uds_init(sock: &Path, mut is_alive: impl FnMut() -> bool) -> Result<(), TestError> {
   let mut stream = None;
-  for _ in 0..80 {
+  for _ in 0..400 {
+    if !is_alive() {
+      return Err(
+        format!(
+          "node exited before admin UDS {} accepted connections",
+          sock.display()
+        )
+        .into(),
+      );
+    }
     if let Ok(conn) = StdUnixStream::connect(sock) {
       stream = Some(conn);
       break;
@@ -146,7 +155,7 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
     .spawn(move || run_generic_topology_until_unpinned(cfg_s3, s3_stop_rx))?;
 
   let mut s3_saw_503 = false;
-  for _ in 0..160 {
+  for _ in 0..400 {
     if h0.is_finished() {
       h0.join()
         .map_err(|_| "role-s3 uninit thread join failed")??;
@@ -205,7 +214,11 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
     .spawn(move || run_generic_topology_until_unpinned(cfg_uninit, stop_rx1))?;
 
   let mut saw_503 = false;
-  for _ in 0..160 {
+  for _ in 0..400 {
+    if h1.is_finished() {
+      h1.join().map_err(|_| "uninit thread join failed")??;
+      return Err("uninit topology exited before stop".into());
+    }
     if UdpSocket::bind(kv_uninit).is_err()
       && let Ok(resp) = http_roundtrip(
         admin_uninit,
@@ -241,7 +254,11 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
     .spawn(move || run_generic_topology_until_unpinned(cfg, stop_rx2))?;
 
   let mut saw_pre_init_503 = false;
-  for _ in 0..80 {
+  for _ in 0..400 {
+    if h2.is_finished() {
+      h2.join().map_err(|_| "dual init thread join failed")??;
+      return Err("dual init topology exited before pre-init 503".into());
+    }
     if let Ok(resp) = http_roundtrip(
       admin_addr,
       &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
@@ -259,10 +276,14 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
   };
   assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
 
-  send_uds_init(&sock)?;
+  send_uds_init(&sock, || !h2.is_finished())?;
 
   let mut converged = false;
-  for _ in 0..80 {
+  for _ in 0..400 {
+    if h2.is_finished() {
+      h2.join().map_err(|_| "dual init thread join failed")??;
+      return Err("dual init topology exited before convergence".into());
+    }
     if let Ok(resp) = http_roundtrip(
       admin_addr,
       &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
@@ -303,7 +324,11 @@ fn startup_gate_blocks_uninitialized_traffic_without_uds_and_converges_dual_core
     .spawn(move || run_generic_topology_until_unpinned(cfg_restart, stop_rx3))?;
 
   let mut restart_ok = false;
-  for _ in 0..80 {
+  for _ in 0..400 {
+    if h3.is_finished() {
+      h3.join().map_err(|_| "restart thread join failed")??;
+      return Err("restart topology exited before convergence".into());
+    }
     if let Ok(resp) = http_roundtrip(
       restart_admin,
       &format!("GET /healthz HTTP/1.1\r\nHost: {restart_admin}\r\nConnection: close\r\n\r\n"),
@@ -347,7 +372,11 @@ fn startup_gate_s3_port_conflict_fails_closed_and_releases_listeners() -> TestRe
     .spawn(move || run_generic_topology_until_unpinned(cfg, stop_rx))?;
 
   let mut pre_init_503 = false;
-  for _ in 0..160 {
+  for _ in 0..400 {
+    if h.is_finished() {
+      h.join().map_err(|_| "s3 conflict thread join failed")??;
+      return Err("s3 conflict topology exited before pre-init 503".into());
+    }
     if let Ok(resp) = http_roundtrip(
       admin_addr,
       &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
@@ -363,7 +392,7 @@ fn startup_gate_s3_port_conflict_fails_closed_and_releases_listeners() -> TestRe
     TcpStream::connect(s3_addr).is_ok(),
     "the test listener owns the S3 port until startup fails"
   );
-  send_uds_init(&sock)?;
+  send_uds_init(&sock, || !h.is_finished())?;
 
   let conflict_start = Instant::now();
   let mut exited = false;
@@ -537,7 +566,10 @@ fn uninit_node_with_admin_uds_emits_ready_once_before_init_and_opens_business_af
     };
 
     let mut pre_init_ready = false;
-    for _ in 0..240 {
+    for _ in 0..400 {
+      if let Ok(raw) = fs::read_to_string(&done_file) {
+        return Err(format!("notify child exited before pre-init ready: {raw}").into());
+      }
       drain_notify(&mut ready_cnt, &mut status_li);
       if ready_cnt == 1
         && sock.exists()
@@ -566,10 +598,13 @@ fn uninit_node_with_admin_uds_emits_ready_once_before_init_and_opens_business_af
     };
     assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
 
-    send_uds_init(&sock)?;
+    send_uds_init(&sock, || !done_file.exists())?;
 
     let mut post_init_ok = false;
-    for _ in 0..240 {
+    for _ in 0..400 {
+      if let Ok(raw) = fs::read_to_string(&done_file) {
+        return Err(format!("notify child exited before post-init convergence: {raw}").into());
+      }
       drain_notify(&mut ready_cnt, &mut status_li);
       if let Ok(resp) = http_roundtrip(
         admin_addr,

@@ -21,6 +21,7 @@ use memento_hash::NodeId;
 
 use self::{
   reads::ReadsState,
+  recover::CheckpointSnap,
   types::{PendingPersist, PendingReconfig, PersistEffect, RegisterEntry, StepBuf},
 };
 pub use self::{
@@ -407,9 +408,7 @@ impl Replica {
       .with_origin_watermarks(watermarks);
     self.pending_compact_through = Some(slot);
     let records = self.export_checkpoint_with_cfg(
-      Some(snap.clone()),
-      None,
-      Some(slot),
+      Some(CheckpointSnap::Full(snap.clone())),
       self.durable_next_commit_slot,
       self.committed_cfg.clone(),
       self.incarnation,

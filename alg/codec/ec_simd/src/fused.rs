@@ -67,21 +67,18 @@ fn store_pair<S: Simd, const ADD: bool>(
 #[inline(always)]
 fn store_triple<S: Simd, const ADD: bool>(
   simd: S,
-  r0: u8x32<S>,
-  r1: u8x32<S>,
-  r2: u8x32<S>,
-  d0: &mut [u8; 32],
-  d1: &mut [u8; 32],
-  d2: &mut [u8; 32],
+  r: (u8x32<S>, u8x32<S>, u8x32<S>),
+  d: [&mut [u8; 32]; 3],
 ) {
+  let [d0, d1, d2] = d;
   if ADD {
-    (r0 ^ u8x32::load_array_ref(simd, d0)).store_array(d0);
-    (r1 ^ u8x32::load_array_ref(simd, d1)).store_array(d1);
-    (r2 ^ u8x32::load_array_ref(simd, d2)).store_array(d2);
+    (r.0 ^ u8x32::load_array_ref(simd, d0)).store_array(d0);
+    (r.1 ^ u8x32::load_array_ref(simd, d1)).store_array(d1);
+    (r.2 ^ u8x32::load_array_ref(simd, d2)).store_array(d2);
   } else {
-    r0.store_array(d0);
-    r1.store_array(d1);
-    r2.store_array(d2);
+    r.0.store_array(d0);
+    r.1.store_array(d1);
+    r.2.store_array(d2);
   }
 }
 
@@ -291,12 +288,11 @@ fn batch_1x3<S: Simd, const FIRST_XOR: bool, const ADD: bool>(
   mask: u8x32<S>,
   s: &[u8],
   c: [u8; 3],
-  p0: &mut [u8],
-  p1: &mut [u8],
-  p2: &mut [u8],
+  p: &mut [&mut [u8]; 3],
 ) {
   let l0 = luts3::<_, FIRST_XOR>(simd, c);
   let (c0, t0) = s.as_chunks::<32>();
+  let [p0, p1, p2] = p;
   let (d0, td0) = p0.as_chunks_mut::<32>();
   let (d1, td1) = p1.as_chunks_mut::<32>();
   let (d2, td2) = p2.as_chunks_mut::<32>();
@@ -306,8 +302,8 @@ fn batch_1x3<S: Simd, const FIRST_XOR: bool, const ADD: bool>(
     .zip(d1.iter_mut())
     .zip(d2.iter_mut())
   {
-    let (r0, r1, r2) = acc_col_3(simd, mask, l0, a);
-    store_triple::<_, ADD>(simd, r0, r1, r2, o0, o1, o2);
+    let r = acc_col_3(simd, mask, l0, a);
+    store_triple::<_, ADD>(simd, r, [o0, o1, o2]);
   }
   tail_3::<FIRST_XOR, ADD>(t0, c, td0, td1, td2);
 }
@@ -318,9 +314,7 @@ fn batch_2x3<S: Simd, const FIRST_XOR: bool, const ADD: bool>(
   mask: u8x32<S>,
   s: [&[u8]; 2],
   c: [[u8; 3]; 2],
-  p0: &mut [u8],
-  p1: &mut [u8],
-  p2: &mut [u8],
+  p: &mut [&mut [u8]; 3],
 ) {
   let (l0, l1) = (
     luts3::<_, FIRST_XOR>(simd, c[0]),
@@ -328,6 +322,7 @@ fn batch_2x3<S: Simd, const FIRST_XOR: bool, const ADD: bool>(
   );
   let (c0, t0) = s[0].as_chunks::<32>();
   let (c1, t1) = s[1].as_chunks::<32>();
+  let [p0, p1, p2] = p;
   let (d0, td0) = p0.as_chunks_mut::<32>();
   let (d1, td1) = p1.as_chunks_mut::<32>();
   let (d2, td2) = p2.as_chunks_mut::<32>();
@@ -340,7 +335,7 @@ fn batch_2x3<S: Simd, const FIRST_XOR: bool, const ADD: bool>(
   {
     let (a0, a1, a2) = acc_col_3(simd, mask, l0, a);
     let (b0, b1, b2) = acc_col_3(simd, mask, l1, b);
-    store_triple::<_, ADD>(simd, a0 ^ b0, a1 ^ b1, a2 ^ b2, o0, o1, o2);
+    store_triple::<_, ADD>(simd, (a0 ^ b0, a1 ^ b1, a2 ^ b2), [o0, o1, o2]);
   }
   tail_3::<FIRST_XOR, ADD>(t0, c[0], td0, td1, td2);
   tail_3::<FIRST_XOR, true>(t1, c[1], td0, td1, td2);
@@ -352,9 +347,7 @@ fn batch_3x3<S: Simd, const FIRST_XOR: bool, const ADD: bool>(
   mask: u8x32<S>,
   s: [&[u8]; 3],
   c: [[u8; 3]; 3],
-  p0: &mut [u8],
-  p1: &mut [u8],
-  p2: &mut [u8],
+  p: &mut [&mut [u8]; 3],
 ) {
   let (l0, l1, l2) = (
     luts3::<_, FIRST_XOR>(simd, c[0]),
@@ -364,6 +357,7 @@ fn batch_3x3<S: Simd, const FIRST_XOR: bool, const ADD: bool>(
   let (c0, t0) = s[0].as_chunks::<32>();
   let (c1, t1) = s[1].as_chunks::<32>();
   let (c2, t2) = s[2].as_chunks::<32>();
+  let [p0, p1, p2] = p;
   let (d0, td0) = p0.as_chunks_mut::<32>();
   let (d1, td1) = p1.as_chunks_mut::<32>();
   let (d2, td2) = p2.as_chunks_mut::<32>();
@@ -378,7 +372,11 @@ fn batch_3x3<S: Simd, const FIRST_XOR: bool, const ADD: bool>(
     let (a0, a1, a2) = acc_col_3(simd, mask, l0, a);
     let (b0, b1, b2) = acc_col_3(simd, mask, l1, b);
     let (e0, e1, e2) = acc_col_3(simd, mask, l2, cc);
-    store_triple::<_, ADD>(simd, a0 ^ b0 ^ e0, a1 ^ b1 ^ e1, a2 ^ b2 ^ e2, o0, o1, o2);
+    store_triple::<_, ADD>(
+      simd,
+      (a0 ^ b0 ^ e0, a1 ^ b1 ^ e1, a2 ^ b2 ^ e2),
+      [o0, o1, o2],
+    );
   }
   tail_3::<FIRST_XOR, ADD>(t0, c[0], td0, td1, td2);
   tail_3::<FIRST_XOR, true>(t1, c[1], td0, td1, td2);
@@ -391,9 +389,7 @@ fn batch_4x3<S: Simd, const FIRST_XOR: bool, const ADD: bool>(
   mask: u8x32<S>,
   s: [&[u8]; 4],
   c: [[u8; 3]; 4],
-  p0: &mut [u8],
-  p1: &mut [u8],
-  p2: &mut [u8],
+  p: &mut [&mut [u8]; 3],
 ) {
   let (l0, l1, l2, l3) = (
     luts3::<_, FIRST_XOR>(simd, c[0]),
@@ -405,6 +401,7 @@ fn batch_4x3<S: Simd, const FIRST_XOR: bool, const ADD: bool>(
   let (c1, t1) = s[1].as_chunks::<32>();
   let (c2, t2) = s[2].as_chunks::<32>();
   let (c3, t3) = s[3].as_chunks::<32>();
+  let [p0, p1, p2] = p;
   let (d0, td0) = p0.as_chunks_mut::<32>();
   let (d1, td1) = p1.as_chunks_mut::<32>();
   let (d2, td2) = p2.as_chunks_mut::<32>();
@@ -423,12 +420,8 @@ fn batch_4x3<S: Simd, const FIRST_XOR: bool, const ADD: bool>(
     let (f0, f1, f2) = acc_col_3(simd, mask, l3, dd);
     store_triple::<_, ADD>(
       simd,
-      a0 ^ b0 ^ e0 ^ f0,
-      a1 ^ b1 ^ e1 ^ f1,
-      a2 ^ b2 ^ e2 ^ f2,
-      o0,
-      o1,
-      o2,
+      (a0 ^ b0 ^ e0 ^ f0, a1 ^ b1 ^ e1 ^ f1, a2 ^ b2 ^ e2 ^ f2),
+      [o0, o1, o2],
     );
   }
   tail_3::<FIRST_XOR, ADD>(t0, c[0], td0, td1, td2);
@@ -536,9 +529,7 @@ pub(crate) fn encode_3_tiled_impl<S: Simd, const FIRST_XOR: bool>(
   let mask = u8x32::splat(simd, 0x0f);
   for off in (0..len).step_by(L1_TILE_BYTES) {
     let end = (off + L1_TILE_BYTES).min(len);
-    let d0 = &mut p0[off..end];
-    let d1 = &mut p1[off..end];
-    let d2 = &mut p2[off..end];
+    let mut dst: [&mut [u8]; 3] = [&mut p0[off..end], &mut p1[off..end], &mut p2[off..end]];
     let mut pos = 0_usize;
     while pos + 4 <= total {
       let s = [
@@ -554,9 +545,9 @@ pub(crate) fn encode_3_tiled_impl<S: Simd, const FIRST_XOR: bool>(
         coeff_li[pos + 3],
       ];
       if pos == 0 {
-        batch_4x3::<_, FIRST_XOR, false>(simd, mask, s, c, d0, d1, d2);
+        batch_4x3::<_, FIRST_XOR, false>(simd, mask, s, c, &mut dst);
       } else {
-        batch_4x3::<_, FIRST_XOR, true>(simd, mask, s, c, d0, d1, d2);
+        batch_4x3::<_, FIRST_XOR, true>(simd, mask, s, c, &mut dst);
       }
       pos += 4;
     }
@@ -569,18 +560,18 @@ pub(crate) fn encode_3_tiled_impl<S: Simd, const FIRST_XOR: bool>(
         ];
         let c = [coeff_li[pos], coeff_li[pos + 1], coeff_li[pos + 2]];
         if pos == 0 {
-          batch_3x3::<_, FIRST_XOR, false>(simd, mask, s, c, d0, d1, d2);
+          batch_3x3::<_, FIRST_XOR, false>(simd, mask, s, c, &mut dst);
         } else {
-          batch_3x3::<_, FIRST_XOR, true>(simd, mask, s, c, d0, d1, d2);
+          batch_3x3::<_, FIRST_XOR, true>(simd, mask, s, c, &mut dst);
         }
       }
       2 => {
         let s = [&data_li[pos][off..end], &data_li[pos + 1][off..end]];
         let c = [coeff_li[pos], coeff_li[pos + 1]];
         if pos == 0 {
-          batch_2x3::<_, FIRST_XOR, false>(simd, mask, s, c, d0, d1, d2);
+          batch_2x3::<_, FIRST_XOR, false>(simd, mask, s, c, &mut dst);
         } else {
-          batch_2x3::<_, FIRST_XOR, true>(simd, mask, s, c, d0, d1, d2);
+          batch_2x3::<_, FIRST_XOR, true>(simd, mask, s, c, &mut dst);
         }
       }
       1 => {
@@ -590,9 +581,7 @@ pub(crate) fn encode_3_tiled_impl<S: Simd, const FIRST_XOR: bool>(
             mask,
             &data_li[pos][off..end],
             coeff_li[pos],
-            d0,
-            d1,
-            d2,
+            &mut dst,
           );
         } else {
           batch_1x3::<_, FIRST_XOR, true>(
@@ -600,9 +589,7 @@ pub(crate) fn encode_3_tiled_impl<S: Simd, const FIRST_XOR: bool>(
             mask,
             &data_li[pos][off..end],
             coeff_li[pos],
-            d0,
-            d1,
-            d2,
+            &mut dst,
           );
         }
       }

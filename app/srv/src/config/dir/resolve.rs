@@ -6,10 +6,9 @@ use std::{
   path::{Path, PathBuf},
 };
 
-use byte_hex::decode_hex_array;
 use clap_args::clap::ArgMatches;
 use hio_conn::TlsMode;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 
 use super::super::{
   EngineFileCfg,
@@ -18,6 +17,7 @@ use super::super::{
     CompactDirCfg, CompactModuleCfg, CronDirCfg, CronModuleCfg, NodeDirCfg, ResolvedTlsCfg,
     S3DirCfg, S3ModuleCfg, TlsSectionCfg, ValkeyDirCfg, WorkerDirCfg, WorkerModuleCfg,
   },
+  listener::split_section_enabled,
   rt_to_invalid,
 };
 use crate::{
@@ -26,65 +26,9 @@ use crate::{
   role::{
     DEFAULT_CRON_MAX_CONCURRENT, DEFAULT_CRON_REFRESH_MS, DEFAULT_CRON_TICK_MS,
     DEFAULT_WORKER_MAX_WORKERS, DEFAULT_WORKER_MEM_LIMIT_MB, DEFAULT_WORKER_REFRESH_MS,
-    DEFAULT_WORKER_TIMEOUT_MS,
+    DEFAULT_WORKER_TIMEOUT_MS, S3UnsupportedFields, reject_unsupported_s3_fields,
   },
 };
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum NtListField {
-  Scalar(String),
-  Seq(Vec<String>),
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(super) struct DnsServiceDirCfg {
-  enabled: Option<bool>,
-  listen_addr: Option<String>,
-  listen_port: Option<u16>,
-  max_udp_payload: Option<u16>,
-  rrl_per_sec: Option<u32>,
-  cache_max_byte: Option<usize>,
-  soa_mname: Option<String>,
-  soa_rname: Option<String>,
-  soa_serial: Option<u32>,
-  soa_refresh: Option<u32>,
-  soa_retry: Option<u32>,
-  soa_expire: Option<u32>,
-  soa_minimum: Option<u32>,
-  root_base: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(super) struct MailServiceDirCfg {
-  enabled: Option<bool>,
-  hostname: Option<String>,
-  #[serde(alias = "ports")]
-  port_li: Option<NtListField>,
-  max_msg_byte: Option<usize>,
-  auth_cache_ttl_ms: Option<u64>,
-  auth_cache_max_byte: Option<usize>,
-  outbound_concurrency: Option<u16>,
-  #[serde(alias = "tls_cert")]
-  tls_cert_path: Option<String>,
-  #[serde(alias = "tls_key")]
-  tls_key_path: Option<String>,
-  tls_enabled: Option<String>,
-  mem_budget_byte: Option<usize>,
-  max_received_hops: Option<usize>,
-  max_internal_forward_hops: Option<usize>,
-  loop_dedup_ttl_ms: Option<u64>,
-  strict_dmarc_temp_err: Option<String>,
-  srs_secret: Option<String>,
-  fbl_local_parts: Option<NtListField>,
-  trusted_fbl_domains: Option<NtListField>,
-  bucket_resource_id: Option<u64>,
-  forward_http_listen: Option<String>,
-  forward_http_trust_proxy: Option<String>,
-  public_base_url: Option<String>,
-}
 
 pub(super) fn invalid(msg: impl Into<String>) -> Error {
   Error::Invalid(msg.into())
@@ -112,13 +56,6 @@ pub(super) fn parse_nt_text<T: DeserializeOwned>(text: &str, label: &str) -> Res
     .map_err(|err| Error::Invalid(format!("{label}: invalid NestedText config: {err}")))
 }
 
-pub(super) fn parse_optional_nt_default<T: DeserializeOwned + Default>(
-  text: &str,
-  label: &str,
-) -> Result<T> {
-  parse_nt_text::<Option<T>>(text, label).map(Option::unwrap_or_default)
-}
-
 pub(super) fn read_optional_nt<T: DeserializeOwned>(path: &Path, label: &str) -> Result<Option<T>> {
   let Some(text) = read_optional_nt_text(path, label)? else {
     return Ok(None);
@@ -126,99 +63,24 @@ pub(super) fn read_optional_nt<T: DeserializeOwned>(path: &Path, label: &str) ->
   parse_nt_text(&text, label).map(Some)
 }
 
-pub(super) fn check_dns_dir_cfg(cfg: &DnsServiceDirCfg) -> bool {
-  let _schema_fields = (
-    &cfg.listen_addr,
-    cfg.listen_port,
-    cfg.max_udp_payload,
-    cfg.rrl_per_sec,
-    cfg.cache_max_byte,
-    &cfg.soa_mname,
-    &cfg.soa_rname,
-    cfg.soa_serial,
-    cfg.soa_refresh,
-    cfg.soa_retry,
-    cfg.soa_expire,
-    cfg.soa_minimum,
-    &cfg.root_base,
-  );
-  is_section_enabled(cfg.enabled)
+pub(super) fn check_dns_nt_text(text: &str) -> Result<bool> {
+  let (enabled, stripped) = split_section_enabled(text, "dns.nt")?;
+  #[cfg(feature = "dns")]
+  let _ = anydb_dns_server::parse_dns_config(&stripped)
+    .map_err(|err| invalid(format!("dns.nt: {err}")))?;
+  #[cfg(not(feature = "dns"))]
+  let _ = stripped;
+  Ok(is_section_enabled(enabled))
 }
 
-pub(super) fn check_mail_dir_cfg(cfg: &MailServiceDirCfg) -> Result<bool> {
-  let check_port = |raw: &str| {
-    raw
-      .parse::<u16>()
-      .map_err(|err| invalid(format!("mail.nt: invalid port `{raw}`: {err}")))
-  };
-  match &cfg.port_li {
-    Some(NtListField::Scalar(raw)) if !raw.trim().is_empty() => {
-      check_port(raw.trim())?;
-    }
-    Some(NtListField::Seq(li)) => {
-      for raw in li {
-        check_port(raw.trim())?;
-      }
-    }
-    _ => {}
-  }
-  if let Some(raw_listen) = cfg
-    .forward_http_listen
-    .as_deref()
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-  {
-    let _ = parse_addr(raw_listen.to_owned(), "mail.nt: forward_http_listen")?;
-  }
-  if let Some(raw_trust) = cfg.forward_http_trust_proxy.as_deref() {
-    let _ = parse_bool(raw_trust, "mail.nt: forward_http_trust_proxy")?;
-  }
-  if let Some(raw_url) = cfg
-    .public_base_url
-    .as_deref()
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    && !raw_url.starts_with("https://")
-    && !raw_url.starts_with("http://")
-  {
-    return Err(invalid(
-      "mail.nt: public_base_url must use http:// or https://",
-    ));
-  }
-  if let Some(raw_secret) = cfg
-    .srs_secret
-    .as_deref()
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-  {
-    let decoded = decode_hex_array::<32>(raw_secret.as_bytes())
-      .ok_or_else(|| invalid("mail.nt: srs_secret must be 64 hex chars"))?;
-    if decoded == [0u8; 32] {
-      return Err(invalid("mail.nt: srs_secret must not be all-zero"));
-    }
-  }
-  let _schema_fields = (
-    &cfg.hostname,
-    cfg.max_msg_byte,
-    cfg.auth_cache_ttl_ms,
-    cfg.auth_cache_max_byte,
-    cfg.outbound_concurrency,
-    &cfg.tls_cert_path,
-    &cfg.tls_key_path,
-    &cfg.tls_enabled,
-    cfg.mem_budget_byte,
-    cfg.max_received_hops,
-    cfg.max_internal_forward_hops,
-    cfg.loop_dedup_ttl_ms,
-    &cfg.strict_dmarc_temp_err,
-    &cfg.fbl_local_parts,
-    &cfg.trusted_fbl_domains,
-    cfg.bucket_resource_id,
-    &cfg.forward_http_listen,
-    &cfg.forward_http_trust_proxy,
-    &cfg.public_base_url,
-  );
-  Ok(is_section_enabled(cfg.enabled))
+pub(super) fn check_mail_nt_text(text: &str) -> Result<bool> {
+  let (enabled, stripped) = split_section_enabled(text, "mail.nt")?;
+  #[cfg(feature = "mail_send")]
+  let _ = anydb_mail_server::parse_server_config(&stripped)
+    .map_err(|err| invalid(format!("mail.nt: {err}")))?;
+  #[cfg(not(feature = "mail_send"))]
+  let _ = stripped;
+  Ok(is_section_enabled(enabled))
 }
 
 pub(super) fn read_nt_file<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T> {
@@ -316,25 +178,17 @@ pub(super) fn resolve_s3_section(
       "s3.nt specifies conflicting listen `{a}` and plain_listen `{b}`"
     )));
   }
-  for (present, field) in [
-    (s3.tls_listen.is_some(), "tls_listen"),
-    (s3.tls.is_some(), "tls override"),
-    (s3.region.is_some(), "region"),
-    (s3.inline_max_byte.is_some(), "inline_max_byte"),
-    (s3.pack_volume_byte.is_some(), "pack_volume_byte"),
-    (
-      s3.storage_class_li
-        .as_ref()
-        .is_some_and(|li| !li.is_empty()),
-      "storage_class_li",
-    ),
-  ] {
-    if present {
-      return Err(invalid(format!(
-        "s3.nt {field} is not yet supported by the embedded S3 gateway"
-      )));
-    }
-  }
+  reject_unsupported_s3_fields(S3UnsupportedFields {
+    tls_listen: s3.tls_listen.is_some(),
+    tls_override: s3.tls.is_some(),
+    region: s3.region.is_some(),
+    inline_max_byte: s3.inline_max_byte.is_some(),
+    pack_volume_byte: s3.pack_volume_byte.is_some(),
+    storage_class_li: s3
+      .storage_class_li
+      .as_ref()
+      .is_some_and(|li| !li.is_empty()),
+  })?;
   let listen_src = if s3_opt.is_some() {
     "s3.nt listen"
   } else {

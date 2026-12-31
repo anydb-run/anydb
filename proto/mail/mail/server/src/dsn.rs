@@ -3,9 +3,9 @@
 use core::fmt::Write as _;
 
 use anydb_mail_core::{
-  Error as MailCoreErr, InboundMessageInput, MAX_MAIL_HOP_DEPTH, MailAllocCategory, MailPlane,
-  OutboxRecord, OutboxReq, SUPPRESS_HARD_BOUNCE, SuppressRecipientReq, blob_ref,
-  forward_object_key, placement_for_size,
+  Error as MailCoreErr, ForwardDestBounceReq, InboundMessageInput, MAX_MAIL_HOP_DEPTH,
+  MailAllocCategory, MailPlane, OutboxRecord, OutboxReq, SUPPRESS_HARD_BOUNCE,
+  SuppressRecipientReq, blob_ref, forward_object_key, placement_for_size,
 };
 use anydb_mail_route::{BounceAction, BounceClass, classify_bounce};
 use anydb_spi_kv::KvStore;
@@ -222,14 +222,14 @@ pub async fn process_outbox_failure<S: KvStore + Clone, O: ObjStore>(
   if is_5xx_hard_bounce {
     for rcpt in &rcpt_li {
       match plane
-        .mark_forward_dest_bounced_with_suppress(
-          req.tenant_id,
-          rcpt,
-          false,
-          verdict.class == BounceClass::InvalidRecipient,
-          req.diagnostic,
-          req.now_ms,
-        )
+        .mark_forward_dest_bounced_with_suppress(&ForwardDestBounceReq {
+          tenant_id: req.tenant_id,
+          raw_dest: rcpt,
+          is_complaint: false,
+          suppress_recipient: verdict.class == BounceClass::InvalidRecipient,
+          detail: req.diagnostic,
+          now_ms: req.now_ms,
+        })
         .await
       {
         Ok(_) | Err(MailCoreErr::NotFound | MailCoreErr::InvalidArgument(_)) => {}

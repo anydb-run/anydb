@@ -124,8 +124,7 @@ async fn ur7_01_default_shard_mgr_uses_user_key_prefix_through_compaction_and_ta
   let cold = SstMeta::new(
     hot.sst_id + 1,
     2,
-    built.min_key,
-    built.max_key,
+    (built.min_key, built.max_key),
     built.bytes.len() as u64,
     built.entry_cnt,
     eng1.key_domain(),

@@ -5,7 +5,6 @@
 //! O(K). A shared lock upgraded to exclusive inside the subtransaction is
 //! restored to shared instead of being dropped with it.
 
-use core::slice::from_ref;
 use std::mem::take;
 
 use anydb_base::{LockStrength, LockWait};
@@ -35,19 +34,42 @@ impl<B: KvStore> SqlTxn<B> {
     strength: LockStrength,
     policy: LockWait,
   ) -> Result<Vec<Vec<u8>>> {
+    let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+    match self.lock_key_slices(&ref_li, strength, policy).await? {
+      None => Ok(key_li.to_vec()),
+      Some(keep_li) => Ok(
+        key_li
+          .iter()
+          .zip(keep_li)
+          .filter(|(_, keep)| *keep)
+          .map(|(key, _)| key.clone())
+          .collect(),
+      ),
+    }
+  }
+
+  /// Acquires `FOR UPDATE` / `FOR SHARE` locks on borrowed key slices.
+  ///
+  /// Returns `None` when every input key was locked, or `Some(keep_li)` when
+  /// `SKIP LOCKED` skipped one or more conflicting keys.
+  pub(super) async fn lock_key_slices(
+    &mut self,
+    key_li: &[&[u8]],
+    strength: LockStrength,
+    policy: LockWait,
+  ) -> Result<Option<Vec<bool>>> {
     let shared = is_shared(strength);
     let mode = lock_mode(strength);
     self.guard()?;
     if key_li.is_empty() {
-      return Ok(Vec::new());
+      return Ok(None);
     }
     match policy {
       LockWait::Block => {
         let deadline = lock_deadline(self.budget, self.lock_wait_ms)?;
-        let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
         let result = self
           .active_txn_mut()?
-          .lock_keys(&ref_li, mode, LockWaitPolicy::Block, deadline)
+          .lock_keys(key_li, mode, LockWaitPolicy::Block, deadline)
           .await
           .map_err(lock_error);
         if let Err(err) = result {
@@ -57,14 +79,13 @@ impl<B: KvStore> SqlTxn<B> {
         }
         self.mark_locked(key_li, shared)?;
         self.validate_lock_li(key_li, deadline).await?;
-        Ok(key_li.to_vec())
+        Ok(None)
       }
       LockWait::NoWait => {
         let deadline = lock_deadline(self.budget, 0)?;
-        let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
         let result = self
           .active_txn_mut()?
-          .lock_keys(&ref_li, mode, LockWaitPolicy::NoWait, deadline)
+          .lock_keys(key_li, mode, LockWaitPolicy::NoWait, deadline)
           .await
           .map_err(lock_error);
         if let Err(err) = result {
@@ -74,7 +95,7 @@ impl<B: KvStore> SqlTxn<B> {
         }
         self.mark_locked(key_li, shared)?;
         self.validate_lock_li(key_li, deadline).await?;
-        Ok(key_li.to_vec())
+        Ok(None)
       }
       LockWait::SkipLocked => {
         // Lock as many keys per round trip as the batch allows, splitting a
@@ -89,10 +110,9 @@ impl<B: KvStore> SqlTxn<B> {
           if slice.is_empty() {
             continue;
           }
-          let ref_li: Vec<&[u8]> = slice.iter().map(Vec::as_slice).collect();
           let result = self
             .active_txn_mut()?
-            .lock_keys(&ref_li, mode, LockWaitPolicy::NoWait, deadline)
+            .lock_keys(slice, mode, LockWaitPolicy::NoWait, deadline)
             .await;
           match result {
             Ok(()) => {
@@ -114,14 +134,14 @@ impl<B: KvStore> SqlTxn<B> {
             }
           }
         }
-        let acquired: Vec<Vec<u8>> = key_li
+        let acquired: Vec<&[u8]> = key_li
           .iter()
-          .zip(keep_li)
-          .filter(|(_, keep)| *keep)
-          .map(|(key, _)| key.clone())
+          .zip(&keep_li)
+          .filter(|(_, keep)| **keep)
+          .map(|(&key, _)| key)
           .collect();
         self.validate_lock_li(&acquired, deadline).await?;
-        Ok(acquired)
+        Ok(Some(keep_li))
       }
     }
   }
@@ -139,13 +159,14 @@ impl<B: KvStore> SqlTxn<B> {
     let shared = is_shared(strength);
     let mode = lock_mode(strength);
     let key_buf = KeyBuf::from_slice(key);
+    let ref_li = [key];
     if self
       .write_ref()
       .is_some_and(|state| state.overlay.contains_key(key))
     {
-      let key_li = [key.to_vec()];
-      let acquired = self.lock_key_li(&key_li, strength, policy).await?;
-      if acquired.is_empty() {
+      if let Some(keep_li) = self.lock_key_slices(&ref_li, strength, policy).await?
+        && !keep_li.first().copied().unwrap_or(false)
+      {
         return Ok(None);
       }
       return Ok(
@@ -157,9 +178,6 @@ impl<B: KvStore> SqlTxn<B> {
       );
     }
     self.guard()?;
-    let key_vec = key.to_vec();
-    let single = from_ref(&key_vec);
-    let ref_li = [key];
     let deadline = match policy {
       LockWait::Block => {
         let deadline = lock_deadline(self.budget, self.lock_wait_ms)?;
@@ -169,7 +187,7 @@ impl<B: KvStore> SqlTxn<B> {
           .await
           .map_err(lock_error);
         if let Err(err) = result {
-          self.note_lock_failure(single, true);
+          self.note_lock_failure(&ref_li, true);
           self.lifecycle = TxnLifecycle::Failed;
           return Err(err);
         }
@@ -183,7 +201,7 @@ impl<B: KvStore> SqlTxn<B> {
           .await
           .map_err(lock_error);
         if let Err(err) = result {
-          self.note_lock_failure(single, false);
+          self.note_lock_failure(&ref_li, false);
           self.lifecycle = TxnLifecycle::Failed;
           return Err(err);
         }
@@ -199,15 +217,15 @@ impl<B: KvStore> SqlTxn<B> {
           Ok(()) => deadline,
           Err(KvErr::KeyLocked) => return Ok(None),
           Err(err) => {
-            self.note_lock_failure(single, false);
+            self.note_lock_failure(&ref_li, false);
             self.lifecycle = TxnLifecycle::Failed;
             return Err(lock_error(err));
           }
         }
       }
     };
-    self.mark_locked(single, shared)?;
-    let mut val_li = self.fetch_for_lock_li(single, deadline).await?;
+    self.mark_locked(&ref_li, shared)?;
+    let mut val_li = self.fetch_for_lock_li(&ref_li, deadline).await?;
     if self.isolation.is_serializable() {
       self.write().read_key_li.insert(key_buf);
     }
@@ -470,12 +488,12 @@ impl<B: KvStore> SqlTxn<B> {
       if let Err(err) = result {
         // The exclusive lock of this outer key was already released above, so
         // failing to restore its shared strength loses the outer lock.
-        self.note_lock_failure(&relock_shared_li, true);
+        self.note_lock_failure(&ref_li, true);
         self.outer_lock_lost = true;
         self.lifecycle = TxnLifecycle::Failed;
         return Err(err);
       }
-      if let Err(err) = self.validate_lock_li(&relock_shared_li, deadline).await {
+      if let Err(err) = self.validate_lock_li(&ref_li, deadline).await {
         // The shared strength is already restored in KV storage, so the outer
         // lock is intact; only the local savepoint state still sits at the
         // inner depth. Settle it before reporting the conflict, otherwise a
@@ -626,7 +644,7 @@ impl<B: KvStore> SqlTxn<B> {
   /// Storage never downgrades an exclusive lock to shared, so re-locking an
   /// exclusively held key with a shared strength keeps the stronger mode in
   /// both the effective map and the per-depth undo log.
-  pub(super) fn mark_locked(&mut self, key_li: &[Vec<u8>], shared: bool) -> Result<()> {
+  pub(super) fn mark_locked(&mut self, key_li: &[&[u8]], shared: bool) -> Result<()> {
     let depth = self.depth;
     let mode = if shared {
       HeldLockMode::Shared
@@ -644,7 +662,7 @@ impl<B: KvStore> SqlTxn<B> {
       ..
     } = self;
     let write = write.get_or_insert_with(|| Box::new(TxnWriteState::new()));
-    for key in key_li {
+    for &key in key_li {
       let buf = KeyBuf::from_slice(key);
       write.first_locked_depth.entry(buf.clone()).or_insert(depth);
       let effective = match write.lock_mode.get(&buf) {
@@ -663,7 +681,7 @@ impl<B: KvStore> SqlTxn<B> {
         log.insert(buf, log_mode);
       }
     }
-    for key in key_li {
+    for &key in key_li {
       self.observe_key_fence(key)?;
     }
     Ok(())
@@ -675,15 +693,15 @@ impl<B: KvStore> SqlTxn<B> {
   /// holds, while a `NOWAIT`/`SKIP LOCKED` failure only touches the keys in its
   /// own request. Only a blocking failure or one that re-locks a key held by an
   /// outer depth therefore invalidates the outer locks.
-  pub(super) fn note_lock_failure(&mut self, key_li: &[Vec<u8>], blocking: bool) {
+  pub(super) fn note_lock_failure(&mut self, key_li: &[&[u8]], blocking: bool) {
     if self.depth == 0 {
       return;
     }
     let depth = self.depth;
-    let overlaps_outer = key_li.iter().any(|key| {
+    let overlaps_outer = key_li.iter().any(|&key| {
       self
         .write_ref()
-        .and_then(|state| state.first_locked_depth.get(key.as_slice()))
+        .and_then(|state| state.first_locked_depth.get(key))
         .is_some_and(|&locked| locked < depth)
     });
     if blocking || overlaps_outer {
@@ -695,7 +713,7 @@ impl<B: KvStore> SqlTxn<B> {
   /// of committed data hidden by the transaction's own writes.
   pub(super) async fn fetch_for_lock_li(
     &mut self,
-    key_li: &[Vec<u8>],
+    key_li: &[&[u8]],
     deadline: Option<DeadlineMs>,
   ) -> Result<Vec<Option<Vec<u8>>>> {
     let latest = self.validate_lock_li(key_li, deadline).await?;
@@ -703,7 +721,7 @@ impl<B: KvStore> SqlTxn<B> {
       key_li
         .iter()
         .zip(&latest)
-        .filter_map(|(key, raw)| Some((key.as_slice(), raw.as_deref()?))),
+        .filter_map(|(&key, raw)| Some((key, raw.as_deref()?))),
     );
     Ok(latest)
   }
@@ -711,18 +729,17 @@ impl<B: KvStore> SqlTxn<B> {
   /// Fetches latest committed values for locked keys and rejects write conflicts under `RR`/`SSI`.
   async fn validate_lock_li(
     &mut self,
-    key_li: &[Vec<u8>],
+    key_li: &[&[u8]],
     deadline: Option<DeadlineMs>,
   ) -> Result<Vec<Option<Vec<u8>>>> {
     if key_li.is_empty() {
       return Ok(Vec::new());
     }
-    let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
-    let latest = self.backend.batch_get(&ref_li, None, deadline).await?;
+    let latest = self.backend.batch_get(key_li, None, deadline).await?;
     if self.isolation.rejects_write_conflict() {
       let baseline = match self.read_hlc {
-        Some(hlc) => self.backend.batch_get(&ref_li, Some(hlc), deadline).await?,
-        None => self.active_txn()?.batch_get(&ref_li, deadline).await?,
+        Some(hlc) => self.backend.batch_get(key_li, Some(hlc), deadline).await?,
+        None => self.active_txn()?.batch_get(key_li, deadline).await?,
       };
       if latest != baseline {
         self.lifecycle = TxnLifecycle::Failed;

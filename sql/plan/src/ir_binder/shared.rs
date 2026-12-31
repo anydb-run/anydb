@@ -444,44 +444,76 @@ pub fn common_type(left: SqlType, right: SqlType) -> Result<SqlType> {
   })))
 }
 
-/// Folds a non-empty expression list with `AND` or `OR`.
+/// Emits one `AND` or `OR` node, propagating nullability from both operands.
+fn emit_bool_pair(
+  emit: &mut impl ExprEmitter,
+  left: ExprId,
+  right: ExprId,
+  is_or: bool,
+) -> Result<ExprId> {
+  let left_nullable = emit.plan_mut().expr_ty(left).nullable;
+  let right_nullable = emit.plan_mut().expr_ty(right).nullable;
+  let ty = ExprTy {
+    sql_type: SqlType::Bool,
+    nullable: left_nullable || right_nullable,
+  };
+  let node = if is_or {
+    ExprNode::Or(left, right)
+  } else {
+    ExprNode::And(left, right)
+  };
+  emit.emit_expr(node, ty)
+}
+
+/// Folds an expression list with `AND` or `OR` into a balanced binary tree.
 ///
-/// An empty list yields a constant boolean and never emits a node.
+/// Adjacent elements are combined bottom-up and an odd trailing element is
+/// carried into the next level, keeping the pre-order leaf sequence intact and
+/// propagating `nullable`. An empty list yields a non-null boolean constant.
 pub fn fold_bool_slice(
   emit: &mut impl ExprEmitter,
   expr_li: &[ExprId],
   is_or: bool,
   empty_value: bool,
 ) -> Result<ExprId> {
-  let mut acc: Option<ExprId> = None;
-  for &expr in expr_li {
-    let nullable = emit.plan_mut().expr_ty(expr).nullable;
-    acc = Some(match acc {
-      Some(prev) => {
-        let prev_nullable = emit.plan_mut().expr_ty(prev).nullable;
-        let ty = ExprTy {
-          sql_type: SqlType::Bool,
-          nullable: prev_nullable || nullable,
-        };
-        let node = if is_or {
-          ExprNode::Or(prev, expr)
-        } else {
-          ExprNode::And(prev, expr)
-        };
-        emit.emit_expr(node, ty)?
-      }
-      None => expr,
-    });
-  }
-  match acc {
-    Some(expr) => Ok(expr),
-    None => emit.emit_expr(
+  match *expr_li {
+    [] => emit.emit_expr(
       ExprNode::Bool(empty_value),
       ExprTy {
         sql_type: SqlType::Bool,
         nullable: false,
       },
     ),
+    [single] => Ok(single),
+    [left, right] => emit_bool_pair(emit, left, right, is_or),
+    _ => {
+      let mut level = Vec::with_capacity(expr_li.len().div_ceil(2));
+      let (pairs, rem) = expr_li.as_chunks::<2>();
+      for &[left, right] in pairs {
+        level.push(emit_bool_pair(emit, left, right, is_or)?);
+      }
+      if let [tail] = *rem {
+        level.push(tail);
+      }
+      while level.len() > 1 {
+        let mut next_len = 0;
+        let mut idx = 0;
+        while idx + 1 < level.len() {
+          let merged = emit_bool_pair(emit, level[idx], level[idx + 1], is_or)?;
+          level[next_len] = merged;
+          next_len += 1;
+          idx += 2;
+        }
+        if idx < level.len() {
+          level[next_len] = level[idx];
+          next_len += 1;
+        }
+        level.truncate(next_len);
+      }
+      level
+        .pop()
+        .ok_or(Error::Internal("boolean fold produced no root"))
+    }
   }
 }
 

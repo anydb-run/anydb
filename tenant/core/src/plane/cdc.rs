@@ -103,7 +103,11 @@ impl<S: KvStore + Clone> TenantPlane<S> {
             .gate(),
         )
       } else {
-        self.cached_tenant(ancestor).map(|cached| cached.gate())
+        self
+          .meta_cache
+          .borrow_mut()
+          .get(ancestor.get())
+          .map(TenantMeta::gate)
       };
       let existing = self.gate_cache.borrow_mut().get(ancestor.get()).cloned();
       if let Some(existing) = existing
@@ -148,12 +152,15 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       .unwrap_or_else(retired_gate)
   }
 
-  /// Returns the effective gate if CDC is fresh, or [`Error::GateBlocked`] when stale (`>= 50ms`).
+  /// Returns the effective gate if CDC is fresh and cached, or [`Error::GateBlocked`] when stale
+  /// (`>= 50ms`) or absent from the gate cache.
   pub fn check_gate_fresh(&self, tenant_id: TenantId) -> Result<TenantGate> {
     if self.gate_is_stale() {
       return Err(Error::GateBlocked);
     }
-    Ok(self.cached_gate(tenant_id))
+    self
+      .cached_gate_if_present(tenant_id)
+      .ok_or(Error::GateBlocked)
   }
 
   /// Returns the cached effective gate, populating the slot when absent.

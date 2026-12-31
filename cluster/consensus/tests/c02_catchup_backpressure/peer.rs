@@ -2,17 +2,18 @@
 
 use std::{
   cell::{Cell, RefCell},
+  net::SocketAddr,
   rc::Rc,
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 use anydb_cluster_consensus::{EnvelopeAck, EnvelopeMsg, M_ENVELOPE, SVC_WITNESS};
 use anydb_mock_cluster::envelope_from_wire;
-use hio::{PlatDriver, time::sleep};
-use hio_quic_plain::PlainStream;
+use hio::{JoinHandle, PlatDriver, spawn_local, time::sleep};
+use hio_quic_plain::{PlainEndpoint, PlainStream};
 use hio_rpc::{
-  CallCtx, ERR_OVERLOADED, MsgKind, RpcFrame, RpcHandler, RpcResult, decode_msg, encode_msg,
-  send_err, write_frame,
+  CallCtx, ERR_OVERLOADED, MsgKind, RpcFrame, RpcHandler, RpcResult, RpcServer, decode_msg,
+  encode_msg, send_err, write_frame,
 };
 use hio_sync::Notify;
 use quepaxa_io::Msg;
@@ -52,6 +53,52 @@ impl RpcHandler<PlatDriver> for CatchUpMockPeer {
       true,
     )
     .await
+  }
+}
+
+pub(super) struct MockPeer {
+  pub(super) addr: SocketAddr,
+  pub(super) pause_armed: Rc<Cell<bool>>,
+  pub(super) entered_pause: Rc<Notify>,
+  pub(super) release_pause: Rc<Notify>,
+  pub(super) received: Rc<RefCell<Vec<Msg>>>,
+  pub(super) task: JoinHandle<()>,
+}
+
+pub(super) fn spawn_mock_peer(ep: PlainEndpoint<PlatDriver>) -> MockPeer {
+  let addr = ep.local_addr().unwrap();
+  let pause_armed = Rc::new(Cell::new(false));
+  let entered_pause = Rc::new(Notify::new());
+  let release_pause = Rc::new(Notify::new());
+  let received = Rc::new(RefCell::new(Vec::new()));
+  let handler = CatchUpMockPeer {
+    pause_armed: Rc::clone(&pause_armed),
+    entered_pause: Rc::clone(&entered_pause),
+    release_pause: Rc::clone(&release_pause),
+    received: Rc::clone(&received),
+  };
+  let task = spawn_local(async move {
+    let _ = RpcServer::new(ep).serve(handler).await;
+  });
+  MockPeer {
+    addr,
+    pause_armed,
+    entered_pause,
+    release_pause,
+    received,
+    task,
+  }
+}
+
+pub(super) async fn wait_until(
+  dl: Instant,
+  step_ms: u64,
+  msg: &str,
+  mut cond: impl FnMut() -> bool,
+) {
+  while !cond() {
+    assert!(Instant::now() < dl, "{msg}");
+    sleep(Duration::from_millis(step_ms)).await;
   }
 }
 

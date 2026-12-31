@@ -2,14 +2,14 @@
 
 use core::cell::Cell;
 
-use anydb_base::Error as BaseError;
+use anydb_base::{Error as BaseError, now_instant};
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_pg_binder::is_sys_func_name;
 use anydb_pg_sysview::{ANYDB_SCHEMA, CRON_SCHEMA, PG_CATALOG, proc_by_name};
 use anydb_spi_kv::KvStore;
 use anydb_spi_plugin::PluginVolatility;
 use anydb_spi_tenant::TenantPlaneSpi;
-use hio_ctrl::{AbortableBackoff, ExpBackoff};
+use hio_ctrl::AbortableBackoff;
 
 mod budget;
 mod exec;
@@ -18,7 +18,8 @@ pub(super) use budget::delay_abortable;
 #[cfg(feature = "cron")]
 use budget::is_retryable_autocommit_cron_plan;
 use budget::{
-  AutocommitRetryKind, is_retryable_autocommit_diag, is_retryable_autocommit_insert_plan,
+  AUTOCOMMIT_RETRY_BACKOFF, AUTOCOMMIT_RETRY_WINDOW, AutocommitRetryKind,
+  is_retryable_autocommit_diag, is_retryable_autocommit_insert_plan,
   is_retryable_autocommit_select_plan, run_with_budget,
 };
 pub(in crate::sql) use budget::{MAX_AUTOCOMMIT_INSERT_RETRY, is_retryable_autocommit_insert_diag};
@@ -100,7 +101,9 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     retry_kind: AutocommitRetryKind,
   ) -> PgResult<()> {
     let (budget, abort) = (req.budget, req.abort);
-    let mut backoff = AbortableBackoff::new(ExpBackoff::cas(), budget.effective_deadline(), abort);
+    let retry_until = now_instant() + AUTOCOMMIT_RETRY_WINDOW;
+    let mut backoff =
+      AbortableBackoff::new(AUTOCOMMIT_RETRY_BACKOFF, budget.effective_deadline(), abort);
     let mut attempt = 0_u32;
     loop {
       let guard_res = if attempt > 0 && self.txn.shared.is_none() {
@@ -141,11 +144,17 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       match attempt_res {
         Ok(()) => return Ok(()),
         Err(diag)
-          if attempt < MAX_AUTOCOMMIT_INSERT_RETRY
-            && self.txn.state == TransactionStatus::Idle
+          if self.txn.state == TransactionStatus::Idle
             && self.txn.shared.is_none()
             && is_retryable_autocommit_diag(retry_kind, &diag) =>
         {
+          let now = now_instant();
+          if let Some(kind) = budget.expired_kind(now) {
+            return Err(pg_error(kind.sqlstate(), kind.message()));
+          }
+          if now >= retry_until {
+            return Err(diag);
+          }
           attempt = attempt.saturating_add(1);
           self.reset_output();
           backoff
@@ -175,7 +184,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       let root_node = req.plan.node(req.plan.root());
       if matches!(
         root_node,
-        Some(PlanNode::Project { .. } | PlanNode::Limit { .. })
+        Some(PlanNode::Project { .. } | PlanNode::Sort { .. } | PlanNode::Limit { .. })
       ) && let Some(fast) = req.point_fast.as_ref()
         && fast.lock.is_none()
       {

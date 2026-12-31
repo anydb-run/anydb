@@ -11,7 +11,7 @@ use anydb_pg_engine::{
 use anydb_spi_type::EngineId;
 #[cfg(feature = "worker_workerd")]
 use anydb_tenant::TenantPlane;
-use hio_chan::{MAsyncTx, mpmc};
+use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_exec::{cold_stack, try_spawn_local_in};
 use sd_reload::DrainGate;
 
@@ -63,6 +63,7 @@ use crate::{
       sched::{BACKGROUND_GROUP, install_default_share},
       trigger::trigger_bridge,
       worker::{PeerDbBus, WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
+      worker_bg::{PeerAuthInvalReq, PgAuthInvalCtrl},
     },
     scope::ModuleScope,
     stat::spawn_stat_reporter,
@@ -87,6 +88,8 @@ pub(super) struct SqlWorkerInputs {
   pub(super) route: Result<CoordControlRoute>,
   pub(super) cancel: Option<WorkerCancel>,
   pub(super) peer_db: Option<PeerDbBus>,
+  pub(super) auth_inval_rx: Option<MAsyncRx<mpmc::Ring<PeerAuthInvalReq>>>,
+  pub(super) pg_auth_inval: Option<PgAuthInvalCtrl>,
   pub(super) handoff: Option<CoreBootHandoff>,
   pub(super) src_tx: MAsyncTx<mpmc::Ring<CatalogInvalidation>>,
   pub(super) stat_tx: StatTx,
@@ -117,6 +120,8 @@ pub(super) async fn drive_sql_worker(
     route,
     cancel,
     peer_db,
+    auth_inval_rx,
+    pg_auth_inval,
     handoff,
     src_tx,
     stat_tx,
@@ -250,6 +255,7 @@ pub(super) async fn drive_sql_worker(
             witness_tx: (local == 0).then(|| witness_ctrl_tx.clone()).flatten(),
             #[cfg(feature = "role-kv")]
             cache_ctrl,
+            pg_auth_inval,
             stop: &stop,
           },
         )
@@ -417,6 +423,7 @@ pub(super) async fn drive_sql_worker(
           stop: stop.clone(),
           stat_li: Rc::clone(boot.stat_li()),
           inv: Some(inv),
+          auth_inval_rx,
           peer_db,
           is_first: local == 0,
           stop_auth_on_exit: true,

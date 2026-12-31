@@ -9,6 +9,15 @@ use fearless_simd::{
 
 use super::{Bit4Plane, HALF, LANE, as_raw, store_byte16, store16};
 
+/// Quad-field output target and step metadata for `merge_f32_quad_core`.
+#[derive(Clone, Copy)]
+pub(super) struct QuadDst {
+  pub raw3_step: Option<usize>,
+  pub n: usize,
+  pub dst: *mut u8,
+  pub stride: usize,
+}
+
 #[inline(always)]
 pub(super) fn split_f32_plane_impl<S: Simd>(
   s: S,
@@ -330,19 +339,11 @@ unsafe fn store_4_f32_4<S: Simd>(
 }
 
 #[inline(always)]
-unsafe fn store_8_f32_4_y<S: Simd>(
-  r0: u32x8<S>,
-  r1: u32x8<S>,
-  r2: u32x8<S>,
-  r3: u32x8<S>,
-  d: &mut *mut u8,
-  stride: usize,
-  s4: usize,
-) {
-  let (lo0, hi0) = r0.split();
-  let (lo1, hi1) = r1.split();
-  let (lo2, hi2) = r2.split();
-  let (lo3, hi3) = r3.split();
+unsafe fn store_8_f32_4_y<S: Simd>(r: [u32x8<S>; 4], d: &mut *mut u8, stride: usize, s4: usize) {
+  let (lo0, hi0) = r[0].split();
+  let (lo1, hi1) = r[1].split();
+  let (lo2, hi2) = r[2].split();
+  let (lo3, hi3) = r[3].split();
   // SAFETY: caller guarantees 8 strided `4 * f32` slots at `*d` and `s4 == 4 * stride`.
   unsafe {
     store_4_f32_4(lo0, lo1, lo2, lo3, *d, stride);
@@ -579,12 +580,16 @@ pub(super) unsafe fn merge_f32_bit4_triple_impl<S: Simd>(
 unsafe fn merge_f32_quad_core<S: Simd, const N: usize>(
   s: S,
   ptr_li: [[*const u8; N]; 4],
-  raw3_step: Option<usize>,
-  n: usize,
-  (mut d, stride): (*mut u8, usize),
+  out: QuadDst,
   mut load_p3_16: impl FnMut(usize, usize) -> [u8x16<S>; 4],
   load_p3_8: impl FnOnce(usize) -> [u8x16<S>; 4],
 ) -> usize {
+  let QuadDst {
+    raw3_step,
+    n,
+    dst: mut d,
+    stride,
+  } = out;
   let full16 = n / LANE;
   let s4 = 4 * stride;
   if let Some(step) = raw3_step {
@@ -599,8 +604,8 @@ unsafe fn merge_f32_quad_core<S: Simd, const N: usize>(
         let r1 = load_and_merge_f32_16_step_y(s, b1.add(o), step, step2, p3_1);
         let r2 = load_and_merge_f32_16_step_y(s, b2.add(o), step, step2, p3_2);
         let r3 = load_and_merge_f32_16_step_y(s, b3.add(o), step, step2, p3_3);
-        store_8_f32_4_y(r0[0], r1[0], r2[0], r3[0], &mut d, stride, s4);
-        store_8_f32_4_y(r0[1], r1[1], r2[1], r3[1], &mut d, stride, s4);
+        store_8_f32_4_y([r0[0], r1[0], r2[0], r3[0]], &mut d, stride, s4);
+        store_8_f32_4_y([r0[1], r1[1], r2[1], r3[1]], &mut d, stride, s4);
       }
     }
   } else {
@@ -613,8 +618,8 @@ unsafe fn merge_f32_quad_core<S: Simd, const N: usize>(
         let r1 = load_and_merge_f32_16_y(s, head3(ptr_li[1]), o, p3_1);
         let r2 = load_and_merge_f32_16_y(s, head3(ptr_li[2]), o, p3_2);
         let r3 = load_and_merge_f32_16_y(s, head3(ptr_li[3]), o, p3_3);
-        store_8_f32_4_y(r0[0], r1[0], r2[0], r3[0], &mut d, stride, s4);
-        store_8_f32_4_y(r0[1], r1[1], r2[1], r3[1], &mut d, stride, s4);
+        store_8_f32_4_y([r0[0], r1[0], r2[0], r3[0]], &mut d, stride, s4);
+        store_8_f32_4_y([r0[1], r1[1], r2[1], r3[1]], &mut d, stride, s4);
       }
     }
   }
@@ -650,9 +655,12 @@ pub(super) unsafe fn merge_f32_quad_impl<S: Simd>(
     merge_f32_quad_core(
       s,
       ptr_li,
-      raw3_step,
-      n,
-      (dst, stride),
+      QuadDst {
+        raw3_step,
+        n,
+        dst,
+        stride,
+      },
       |_, o| {
         [
           u8x16::from_slice(s, from_raw_parts(q0.add(o), LANE)),
@@ -678,10 +686,7 @@ pub(super) unsafe fn merge_f32_bit4_quad_impl<S: Simd>(
   s: S,
   ptr_li: [[*const u8; 3]; 4],
   p3: [Bit4Plane; 4],
-  raw3_step: Option<usize>,
-  n: usize,
-  dst: *mut u8,
-  stride: usize,
+  out: QuadDst,
 ) -> usize {
   let base_0 = u8x16::splat(s, p3[0].base);
   let base_1 = u8x16::splat(s, p3[1].base);
@@ -696,9 +701,7 @@ pub(super) unsafe fn merge_f32_bit4_quad_impl<S: Simd>(
     merge_f32_quad_core(
       s,
       ptr_li,
-      raw3_step,
-      n,
-      (dst, stride),
+      out,
       |i, _| {
         let p_off = i * HALF;
         [

@@ -271,7 +271,7 @@ pub(super) async fn ensure_default_pool<B: KvStore + Clone, O: ObjStore>(
 }
 
 pub(super) struct OnboardDomainOpts<'a> {
-  pub(super) tenant_name: &'a str,
+  pub(super) tenant_name: Option<&'a str>,
   pub(super) domain_name: &'a str,
   pub(super) local_part: &'a str,
   pub(super) password: &'a str,
@@ -298,11 +298,15 @@ pub(super) async fn onboard_domain_and_account<B: KvStore + Clone, O: ObjStore>(
     .bootstrap_root(EngineMask::ALL)
     .await
     .map_err(err_str)?;
-  let meta = tenant_plane
-    .create_tenant(TenantId::ROOT, TenantId::ROOT, tenant_name, None)
-    .await
-    .map_err(err_str)?;
-  let tid = TenantId::new(meta.tenant_id).ok_or_else(|| String::from("non-zero tenant_id"))?;
+  let tid = if let Some(name) = tenant_name {
+    let meta = tenant_plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, name, None)
+      .await
+      .map_err(err_str)?;
+    TenantId::new(meta.tenant_id).ok_or_else(|| String::from("non-zero tenant_id"))?
+  } else {
+    TenantId::ROOT
+  };
   let pool_id = ensure_default_pool(mail_plane, now_ms).await?;
 
   let (domain, _) = mail_plane
@@ -481,7 +485,11 @@ pub(super) struct StorageNodeHarness {
   pub(super) root_base: String,
 }
 
-pub(super) fn spawn_storage_node(tag: &str, mail_ports: Vec<u16>) -> StorageNodeHarness {
+pub(super) fn spawn_storage_node(
+  tag: &str,
+  mail_ports: Vec<u16>,
+  write_mail_ip: bool,
+) -> StorageNodeHarness {
   let base_dir = unique_dir(tag);
   let conf_dir = base_dir.join("conf");
   let data_dir = base_dir.join("data");
@@ -501,7 +509,7 @@ pub(super) fn spawn_storage_node(tag: &str, mail_ports: Vec<u16>) -> StorageNode
     dns_port: Some(dns_port),
     mail_port_li: mail_ports,
   };
-  child::write_conf_dir(&conf_dir, &seed).expect("write storage conf");
+  child::write_conf_dir_with_mail_ip(&conf_dir, &seed, write_mail_ip).expect("write storage conf");
 
   let spec = child::NodeChildSpec {
     node_id: 1,
@@ -515,12 +523,12 @@ pub(super) fn spawn_storage_node(tag: &str, mail_ports: Vec<u16>) -> StorageNode
     adopt_fd3: false,
   };
   let child = NodeChild::spawn(&spec, None);
-  wait_socket(&admin_uds, Duration::from_secs(15));
+  wait_socket(&admin_uds, Duration::from_secs(60));
   let init_resp = wire::send_uds_init(&admin_uds, PG_USER, PG_PASSWORD, EngineMask::ALL.raw())
     .expect("admin uds init");
   assert!(init_resp.ok, "admin uds init failed: {init_resp:?}");
 
-  let health = wait_health_200(admin_listen, Duration::from_secs(15));
+  let health = wait_health_200(admin_listen, Duration::from_secs(60));
   assert!(health.contains("ok"), "unexpected healthz: {health}");
 
   let root_base = wait_pg_scalar(
@@ -529,7 +537,7 @@ pub(super) fn spawn_storage_node(tag: &str, mail_ports: Vec<u16>) -> StorageNode
     PG_PASSWORD,
     PG_DATABASE,
     "SELECT base_domain_norm FROM anydb.mail_cname_base WHERE base_id = 1",
-    Duration::from_secs(15),
+    Duration::from_secs(60),
   )
   .expect("root mail_cname_base");
   StorageNodeHarness {
@@ -649,7 +657,7 @@ pub(super) fn spawn_submit_465_gateway(
           kv.clone(),
           &mail_plane,
           OnboardDomainOpts {
-            tenant_name: "ml10_465_org",
+            tenant_name: None,
             domain_name: &domain_name,
             local_part: &local_part,
             password: &password,

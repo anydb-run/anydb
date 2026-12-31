@@ -507,19 +507,18 @@ impl Replica {
         reader_incarnation,
         high_water,
       } => {
-        let act_li = self.on_read_reply(
-          env.from,
-          ReadReply {
-            read_id,
-            reader_incarnation,
-            high_water,
-          },
-        );
+        let reply = ReadReply {
+          read_id,
+          reader_incarnation,
+          high_water,
+        };
+        let act_li = self.on_read_reply(env.from, reply);
         for act in act_li {
           if let Some(read_env) = self.read_action_envelope(act) {
             out.push(Action::Send(read_env));
           }
         }
+        self.maybe_emit_read_catchup_on_reply(env.from, reply, out);
       }
     }
   }

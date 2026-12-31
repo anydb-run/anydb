@@ -116,6 +116,30 @@ impl<D: TcpDriver> Server<D> {
     S: 'static,
     C: Service<S> + 'static,
   {
+    let sock = UdpSock::bind(self.listener.net_core().clone(), h3.bind)?;
+    self.serve_h3_with_sock(router, sock, h3).await
+  }
+
+  /// Serves HTTP/1.1 over TCP and HTTP/3 over an already bound UDP socket.
+  ///
+  /// Matches [`Server::serve_h3`], using `sock` instead of binding `h3.bind`
+  /// so callers can pair TCP and UDP ephemeral ports before starting the loop.
+  ///
+  /// # Errors
+  ///
+  /// Returns the QUIC endpoint creation failure or the TCP accept failure.
+  pub async fn serve_h3_with_sock<S, C>(
+    self,
+    router: Router<S, C>,
+    sock: UdpSock<D>,
+    h3: H3Cfg,
+  ) -> IoResult<()>
+  where
+    D: UdpDriver + SignalDriver,
+    D::Sock: hio_trait::AsKtlsFd,
+    S: 'static,
+    C: Service<S> + 'static,
+  {
     let cfg = self.cfg;
     let mut quic = h3.quic;
     // One drain window governs both transports: the QUIC endpoint must not
@@ -126,7 +150,6 @@ impl<D: TcpDriver> Server<D> {
       .cfg
       .max_stream_bidi
       .min(u64::from(cfg.max_stream_limit)) as usize;
-    let sock = UdpSock::bind(self.listener.net_core().clone(), h3.bind)?;
     let endpoint = Rc::new(Endpoint::server(sock, quic).map_err(IoError::other)?);
     // Only a caller-configured latch arms process signals; an internal latch
     // still drives the QUIC drain, but it must not install SIGINT/SIGTERM.

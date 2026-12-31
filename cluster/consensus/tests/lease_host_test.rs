@@ -54,18 +54,45 @@ impl WitnessTopoSink for RecordingTopoSink {
     self.dropped.set(self.dropped.get().saturating_add(1));
   }
 }
-use hio::{Either, mock::MockDriver, select, spawn_local, time::sleep};
+use hio::{Either, JoinHandle, mock::MockDriver, select, spawn_local, time::sleep};
 use hio_net::NetCore;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
 use hio_rpc::{
   CallCtx, CallOpts, MsgKind, RpcClient, RpcFrame, RpcHandler, RpcResult, RpcServer, decode_msg,
   encode_msg, write_frame,
 };
-use hio_sync::AbortSource;
+use hio_sync::{AbortSource, AbortToken};
 use memento_hash::NodeId;
 use quepaxa_io::{
   ConsensusCfg, ConsensusErr, Envelope, LEADER_PRIORITY, Msg, Proposal, Slot, ValueKey,
 };
+
+fn bind_crc(core: &NetCore<MockDriver>, dcid: u8) -> PlainEndpoint<MockDriver> {
+  PlainEndpoint::bind(
+    core.clone(),
+    loopback(),
+    PlainCfg::new(DcidRoute::new(0, dcid)).with_mode(PlainMode::Crc32c),
+  )
+  .unwrap()
+}
+
+fn spawn_pump<S: WitnessTopoSink + 'static>(
+  node: &WitnessNode<MockDriver, CrashableMemLog>,
+  host: &Rc<RefCell<WitnessLeaseHost<MockDriver, CrashableMemLog, S>>>,
+  tok: &AbortToken,
+) -> JoinHandle<()> {
+  let notify = node.event_notify();
+  let pump_host = Rc::clone(host);
+  let pump_tok = tok.clone();
+  spawn_local(async move {
+    loop {
+      match select(pump_tok.aborted(), notify.notified()).await {
+        Either::Left(()) => break,
+        Either::Right(()) => pump_host.borrow_mut().drain_events(),
+      }
+    }
+  })
+}
 
 #[test]
 fn rv5_01_concurrent_over_600_proposals_never_drop_outcomes() {
@@ -333,42 +360,19 @@ fn rv25_01_propose_preempted_backoff_bounds_retries() {
     let driver = WitnessDriver::open(c_cfg, CrashableMemLog::new(), 0)
       .await
       .unwrap();
-    let route2 = DcidRoute::new(0, 2);
     let node2 = Rc::new(
       WitnessNode::start(
         driver,
-        PlainEndpoint::bind(
-          mock_core.clone(),
-          loopback(),
-          PlainCfg::new(route2).with_mode(PlainMode::Crc32c),
-        )
-        .unwrap(),
-        PlainEndpoint::bind(
-          mock_core.clone(),
-          loopback(),
-          PlainCfg::new(route2).with_mode(PlainMode::Crc32c),
-        )
-        .unwrap(),
+        bind_crc(&mock_core, 2),
+        bind_crc(&mock_core, 2),
         cfg_net,
       )
       .unwrap(),
     );
 
-    let srv1_ep = PlainEndpoint::bind(
-      mock_core.clone(),
-      loopback(),
-      PlainCfg::new(DcidRoute::new(0, 1)).with_mode(PlainMode::Crc32c),
-    )
-    .unwrap();
+    let srv1_ep = bind_crc(&mock_core, 1);
     let srv1_addr = srv1_ep.local_addr().unwrap();
-    let cli1_ep = Rc::new(
-      PlainEndpoint::bind(
-        mock_core.clone(),
-        loopback(),
-        PlainCfg::new(DcidRoute::new(0, 11)).with_mode(PlainMode::Crc32c),
-      )
-      .unwrap(),
-    );
+    let cli1_ep = Rc::new(bind_crc(&mock_core, 11));
     let req_cnt = Rc::new(Cell::new(0_u64));
     let h1 = PreemptPeerHandler {
       node_id: NodeId(1),
@@ -389,18 +393,7 @@ fn rv25_01_propose_preempted_backoff_bounds_retries() {
     )));
     let abort = AbortSource::new();
     let tok = abort.token();
-
-    let notify = node2.event_notify();
-    let pump_host = Rc::clone(&host);
-    let pump_tok = tok.clone();
-    let pump_task = spawn_local(async move {
-      loop {
-        match select(pump_tok.aborted(), notify.notified()).await {
-          Either::Left(()) => break,
-          Either::Right(()) => pump_host.borrow_mut().drain_events(),
-        }
-      }
-    });
+    let pump_task = spawn_pump(&node2, &host, &tok);
 
     let resp = WitnessLeaseHost::execute_op(
       &host,
@@ -471,23 +464,11 @@ fn rv35_04_reconfig_in_progress_maps_to_no_quorum_and_retries_cleanly() {
     )
     .await
     .unwrap();
-    let r1 = DcidRoute::new(0, 1);
-    let r2 = DcidRoute::new(0, 2);
     let n1 = Rc::new(
       WitnessNode::start(
         drv1,
-        PlainEndpoint::bind(
-          mock_core.clone(),
-          loopback(),
-          PlainCfg::new(r1).with_mode(PlainMode::Crc32c),
-        )
-        .unwrap(),
-        PlainEndpoint::bind(
-          mock_core.clone(),
-          loopback(),
-          PlainCfg::new(r1).with_mode(PlainMode::Crc32c),
-        )
-        .unwrap(),
+        bind_crc(&mock_core, 1),
+        bind_crc(&mock_core, 1),
         cfg_net.clone(),
       )
       .unwrap(),
@@ -495,18 +476,8 @@ fn rv35_04_reconfig_in_progress_maps_to_no_quorum_and_retries_cleanly() {
     let n2 = Rc::new(
       WitnessNode::start(
         drv2,
-        PlainEndpoint::bind(
-          mock_core.clone(),
-          loopback(),
-          PlainCfg::new(r2).with_mode(PlainMode::Crc32c),
-        )
-        .unwrap(),
-        PlainEndpoint::bind(
-          mock_core,
-          loopback(),
-          PlainCfg::new(r2).with_mode(PlainMode::Crc32c),
-        )
-        .unwrap(),
+        bind_crc(&mock_core, 2),
+        bind_crc(&mock_core, 2),
         cfg_net,
       )
       .unwrap(),
@@ -520,17 +491,7 @@ fn rv35_04_reconfig_in_progress_maps_to_no_quorum_and_retries_cleanly() {
     )));
     let abort = AbortSource::new();
     let tok = abort.token();
-    let notify = n1.event_notify();
-    let pump_host = Rc::clone(&host);
-    let pump_tok = tok.clone();
-    let pump_task = spawn_local(async move {
-      loop {
-        match select(pump_tok.aborted(), notify.notified()).await {
-          Either::Left(()) => break,
-          Either::Right(()) => pump_host.borrow_mut().drain_events(),
-        }
-      }
-    });
+    let pump_task = spawn_pump(&n1, &host, &tok);
 
     log1.pause_persist();
     let reconf_node = Rc::clone(&n1);

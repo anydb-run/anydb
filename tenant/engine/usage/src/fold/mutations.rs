@@ -9,7 +9,7 @@ use ihash::{HashMap, HashSet};
 
 use super::{
   HourBatch, SpaceDelta, TOMBSTONE_RETENTION_HOURS, Traffic,
-  ancestors::{load_month_if_absent, load_or_take_month, prepare_org_rollups},
+  ancestors::{OrgRollupReq, load_month_if_absent, load_or_take_month, prepare_org_rollups},
 };
 use crate::{
   Error, Result,
@@ -342,12 +342,14 @@ pub(super) async fn fold_org_hours_mutations<T: KvTxn>(
     Some(
       prepare_org_rollups(
         txn,
-        org_id,
-        ancestor_ids,
-        engine,
-        &hour_li,
-        last_next_hour,
-        budget,
+        OrgRollupReq {
+          org_id,
+          ancestor_ids,
+          engine,
+          hours: &hour_li,
+          last_next_hour,
+          budget,
+        },
       )
       .await?,
     )

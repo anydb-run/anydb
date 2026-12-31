@@ -20,7 +20,7 @@ use crate::{
   },
   model_infra::MailAllocCategory,
   platform::{MailPlane, RelTxnRawWriter},
-  quota::{BurstPermit, QuotaBumpReq, check_and_bump_quota_in_txn},
+  quota::{BurstPermit, ForwardQuotaReq, QuotaBumpReq, check_and_bump_quota_in_txn},
   route_cycle::check_route_cycle_dfs,
   sync::load_or_init_sync_state_in_txn,
 };
@@ -104,6 +104,14 @@ pub struct OutboxReq<'a> {
   pub hop_depth: u8,
   /// Creation timestamp.
   pub now_ms: u64,
+}
+
+#[derive(Default)]
+struct OutboxCreateOpts {
+  explicit_id: Option<u64>,
+  charge_account: bool,
+  charge_domain: bool,
+  forward_quota: Option<(u32, u64)>,
 }
 
 impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
@@ -412,10 +420,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
 
   async fn create_outbox_inner<F, E>(
     &self,
-    explicit_id: Option<u64>,
-    charge_account: bool,
-    charge_domain: bool,
-    forward_quota: Option<(u32, u64)>,
+    opts: OutboxCreateOpts,
     req: &OutboxReq<'_>,
     mut stage: F,
   ) -> StdResult<OutboxRecord, E>
@@ -427,7 +432,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       return Err(Error::LoopDepthExceeded.into());
     }
     let tenant_id = req.tenant_id;
-    let outbox_id = match explicit_id {
+    let outbox_id = match opts.explicit_id {
       Some(0) => return Err(Error::InvalidArgument("zero outbox_id").into()),
       Some(id) => id,
       None => self.alloc_id(MailAllocCategory::Outbox).await?,
@@ -436,7 +441,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let mut txn = self.begin_for(tenant_id, OutboxRecord::TABLE).await?;
     let delta = u32::try_from(req.rcpt_to_li.len().max(1)).map_err(|_| Error::QuotaExceeded)?;
 
-    if charge_account && let Some(account_id) = req.account_id {
+    if opts.charge_account
+      && let Some(account_id) = req.account_id
+    {
       let acct_key = AccountRecordKey {
         tenant_id: tenant_id.get(),
         account_id,
@@ -470,7 +477,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       }
     }
 
-    if charge_domain && (req.account_id.is_none() || charge_account) {
+    if opts.charge_domain && (req.account_id.is_none() || opts.charge_account) {
       let dom_key = MailDomainRecordKey {
         tenant_id: tenant_id.get(),
         domain_id: req.domain_id,
@@ -501,27 +508,30 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       }
     }
 
-    let burst_permit: Option<BurstPermit> = if let Some((rcpt_cnt, payload_byte)) = forward_quota {
-      match self
-        .check_and_bump_forward_quota_in_txn(
-          &mut txn,
-          tenant_id,
-          req.domain_id,
-          rcpt_cnt,
-          payload_byte,
-          req.now_ms,
-        )
-        .await
-      {
-        Ok(permit) => Some(permit),
-        Err(err) => {
-          let _ = txn.rollback().await;
-          return Err(err.into());
+    let burst_permit: Option<BurstPermit> =
+      if let Some((rcpt_cnt, payload_byte)) = opts.forward_quota {
+        match self
+          .check_and_bump_forward_quota_in_txn(
+            &mut txn,
+            ForwardQuotaReq {
+              tenant_id,
+              domain_id: req.domain_id,
+              rcpt_cnt,
+              payload_byte,
+              now_ms: req.now_ms,
+            },
+          )
+          .await
+        {
+          Ok(permit) => Some(permit),
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(err.into());
+          }
         }
-      }
-    } else {
-      None
-    };
+      } else {
+        None
+      };
 
     if let Err(err) = OutboxRecord::put(&mut txn, &record).await {
       let _ = txn.rollback().await;
@@ -550,7 +560,14 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     E: From<Error>,
   {
     self
-      .create_outbox_inner(None, false, true, None, req, stage)
+      .create_outbox_inner(
+        OutboxCreateOpts {
+          charge_domain: true,
+          ..OutboxCreateOpts::default()
+        },
+        req,
+        stage,
+      )
       .await
   }
 
@@ -567,7 +584,16 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     E: From<Error>,
   {
     self
-      .create_outbox_inner(Some(outbox_id), true, true, None, req, stage)
+      .create_outbox_inner(
+        OutboxCreateOpts {
+          explicit_id: Some(outbox_id),
+          charge_account: true,
+          charge_domain: true,
+          forward_quota: None,
+        },
+        req,
+        stage,
+      )
       .await
   }
 
@@ -585,7 +611,14 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     E: From<Error>,
   {
     self
-      .create_outbox_inner(Some(outbox_id), false, false, None, req, stage)
+      .create_outbox_inner(
+        OutboxCreateOpts {
+          explicit_id: Some(outbox_id),
+          ..OutboxCreateOpts::default()
+        },
+        req,
+        stage,
+      )
       .await
   }
 
@@ -605,10 +638,11 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   {
     self
       .create_outbox_inner(
-        Some(outbox_id),
-        false,
-        false,
-        Some((rcpt_cnt, payload_byte)),
+        OutboxCreateOpts {
+          explicit_id: Some(outbox_id),
+          forward_quota: Some((rcpt_cnt, payload_byte)),
+          ..OutboxCreateOpts::default()
+        },
         req,
         stage,
       )
@@ -631,7 +665,14 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       return Err(Error::InvalidArgument("system outbox requires null reverse-path").into());
     }
     self
-      .create_outbox_inner(Some(outbox_id), false, false, None, req, stage)
+      .create_outbox_inner(
+        OutboxCreateOpts {
+          explicit_id: Some(outbox_id),
+          ..OutboxCreateOpts::default()
+        },
+        req,
+        stage,
+      )
       .await
   }
 

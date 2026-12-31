@@ -44,15 +44,64 @@ impl IdleSession for SteadySession {
 fn timer_wheel_high_level_deadlines_fire_at_exact_deadline() {
   for (idx, &deadline) in WHEEL_DEADLINE_LI.iter().enumerate() {
     let mut wheel = wheel::TimerWheel::new();
+    assert_eq!(wheel.node_stat().0, 0);
+    assert!(!wheel.has_due(deadline));
     let key = IdleKey::from_u64(idx as u64 + 1);
     let node = wheel.insert(key, deadline, 0);
     assert_ne!(node, wheel::NO_NODE);
+    assert_eq!(wheel.node_stat().0, 1);
     let mut out = Vec::new();
     wheel.drain(deadline - 1, &mut out);
     assert!(out.is_empty(), "deadline {deadline} fired early");
+    assert_eq!(wheel.node_stat().0, 1);
+    assert!(!wheel.has_due(deadline - 1));
+    assert!(wheel.has_due(deadline));
     wheel.drain(deadline, &mut out);
     assert_eq!(out, vec![key], "deadline {deadline} fired late");
+    assert_eq!(wheel.node_stat().0, 0);
+    assert!(!wheel.has_due(deadline));
   }
+}
+
+#[test]
+fn timer_wheel_remove_detaches_and_reuses_released_nodes() {
+  let mut wheel = wheel::TimerWheel::new();
+  let k1 = IdleKey::from_u64(1);
+  let k2 = IdleKey::from_u64(2);
+  let k3 = IdleKey::from_u64(3);
+  let n1 = wheel.insert(k1, 65_536, 0);
+  let n2 = wheel.insert(k2, 65_536, 0);
+  let _n3 = wheel.insert(k3, 65_536, 0);
+  assert_eq!(wheel.node_stat().0, 3);
+  let cap_before = wheel.node_stat().1;
+
+  // Removing a middle node (`n2`), a tail node (`n1`), and `NO_NODE` keeps
+  // the remaining node armed and returns freed indices to the free list.
+  wheel.remove(wheel::NO_NODE);
+  wheel.remove(n2);
+  wheel.remove(n1);
+  assert_eq!(wheel.node_stat().0, 1);
+  assert!(wheel.has_due(65_536));
+
+  // Re-inserting reuses a released slot without growing node storage, and
+  // removing the sole node of another slot clears its occupancy bit.
+  let k4 = IdleKey::from_u64(4);
+  let n4 = wheel.insert(k4, 65_536, 0);
+  assert_ne!(n4, wheel::NO_NODE);
+  assert_eq!(wheel.node_stat(), (2, cap_before));
+  let n5 = wheel.insert(IdleKey::from_u64(5), 256, 0);
+  assert_ne!(n5, wheel::NO_NODE);
+  assert!(wheel.has_due(256));
+  wheel.remove(n5);
+  assert!(!wheel.has_due(256));
+  assert_eq!(wheel.node_stat(), (2, cap_before));
+
+  let mut out = Vec::new();
+  wheel.drain(65_536, &mut out);
+  out.sort_by_key(|key| key.to_u64());
+  assert_eq!(out, vec![k3, k4]);
+  assert_eq!(wheel.node_stat().0, 0);
+  assert!(!wheel.has_due(65_536));
 }
 
 #[test]

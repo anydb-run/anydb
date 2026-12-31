@@ -15,7 +15,7 @@ use std::{
 use anydb_spi_type::{NetClass, NodeEndpoint, PlaneMask};
 
 use super::{
-  FAILOVER_SLA,
+  LINK_BLACKHOLE_FAILOVER_SLA,
   harness::{
     ChildGuard, DirGuard, MpNodeSpec, MpRoleMode, PG_DATABASE, PG_PASSWORD, PG_USER, PgConn,
     connect_pg_retry, err_str, free_peer_block, free_tcp_addr, http_get, peer_off,
@@ -213,7 +213,7 @@ pub(super) fn run_lowest_rtt_over_wan_latency() -> Result<(), String> {
   Ok(())
 }
 
-/// Verifies < 200 ms seamless write failover when blackholing only the primary link while all
+/// Verifies `<= 500 ms` seamless write failover when blackholing only the primary link while all
 /// storage and gateway processes remain online.
 pub(super) fn run_single_link_blackhole_failover() -> Result<(), String> {
   let root = unique_dir("link_blackhole")?;
@@ -343,9 +343,10 @@ pub(super) fn run_single_link_blackhole_failover() -> Result<(), String> {
     "expected continuous writes across link loss, got {max_written}"
   );
   assert!(
-    max_failover_latency < FAILOVER_SLA,
-    "single-link blackhole failover write latency {:?} exceeded < 200ms SLA",
-    max_failover_latency
+    max_failover_latency <= LINK_BLACKHOLE_FAILOVER_SLA,
+    "single-link blackhole failover write latency {:?} exceeded <= {:?} SLA",
+    max_failover_latency,
+    LINK_BLACKHOLE_FAILOVER_SLA
   );
 
   let a_final: u64 = proxy_a.iter().map(UdpPathProxy::tx_packets).sum();

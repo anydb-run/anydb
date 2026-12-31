@@ -4,7 +4,7 @@ use anydb_base::now_ms;
 use anydb_mock_kv::MemKvStore;
 use anydb_rel_sys::{GrantRow, PrincipalPgRow, PrincipalPgRowKey};
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
-use anydb_spi_tenant::{CapMask, TenantErr};
+use anydb_spi_tenant::{AuthorizeSyncReq, CapMask, TenantErr};
 use anydb_spi_type::{DatabaseId, EngineId, EngineMask, ResourceId, SchemaId, TenantId};
 use anydb_tenant::{
   CAP_TENANT_ADMIN, Error, RESOURCE_RETIRED, ResourceArgs, TenantPlane, is_grant_active,
@@ -481,7 +481,16 @@ fn expired_grants_stop_authorizing_and_granting_capabilities() {
     .await;
     assert!(
       !plane
-        .authorize_with_sync(&alice_session, resource_id, cap, None, &token, || false)
+        .authorize_with_sync(
+          AuthorizeSyncReq {
+            session: &alice_session,
+            resource_id,
+            cap,
+            deadline: None,
+            abort: &token,
+          },
+          || false,
+        )
         .await
         .unwrap()
     );
@@ -495,7 +504,16 @@ fn expired_grants_stop_authorizing_and_granting_capabilities() {
     .await;
     assert!(
       plane
-        .authorize_with_sync(&alice_session, resource_id, cap, None, &token, || false)
+        .authorize_with_sync(
+          AuthorizeSyncReq {
+            session: &alice_session,
+            resource_id,
+            cap,
+            deadline: None,
+            abort: &token,
+          },
+          || false,
+        )
         .await
         .unwrap()
     );

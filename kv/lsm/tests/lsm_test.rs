@@ -360,8 +360,7 @@ async fn m04_publish_compaction_cas_and_stale_baseline_rejection() {
   let out_meta = SstMeta::new(
     3,
     1,
-    built.min_key,
-    built.max_key,
+    (built.min_key, built.max_key),
     built.bytes.len() as u64,
     built.entry_cnt,
     FilterKeyDomain::FullKey,

@@ -143,15 +143,34 @@ async fn get_health(port: u16) -> io::Result<String> {
     }
     body.extend_from_slice(&buf[..n]);
   }
+  if body.is_empty() {
+    return Err(io::Error::new(
+      io::ErrorKind::UnexpectedEof,
+      "empty HTTP response",
+    ));
+  }
   String::from_utf8(body).map_err(io::Error::other)
+}
+
+fn is_retryable_health_err(err: &io::Error) -> bool {
+  matches!(
+    err.kind(),
+    io::ErrorKind::ConnectionRefused
+      | io::ErrorKind::ConnectionReset
+      | io::ErrorKind::UnexpectedEof
+      | io::ErrorKind::BrokenPipe
+      | io::ErrorKind::WouldBlock
+      | io::ErrorKind::TimedOut
+  )
 }
 
 async fn assert_health(port: u16, status: u16, body: &str) -> TestResult {
   // The HTTP listener starts before the bootstrap gate is checked.
+  // Retry transient connect/read/reconnect races within the existing deadline.
   timeout(READY_DEADLINE, async {
     loop {
       match get_health(port).await {
-        Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {}
+        Err(err) if is_retryable_health_err(&err) => {}
         Err(err) => return Err(err.into()),
         Ok(response) => {
           let (headers, payload) = response.split_once("\r\n\r\n").expect("HTTP response");

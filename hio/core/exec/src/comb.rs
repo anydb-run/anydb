@@ -22,6 +22,17 @@ use crate::sync_wake::{self, Hub, Slot};
 const WAVE_POLL_BUDGET: usize = 64;
 const MAX_PREALLOC_SLOTS: usize = 1024;
 
+/// Returns `true` if `waker` is a no-op waker.
+///
+/// `core::task::Waker::noop()` promotes a `const` `RawWakerVTable` per CGU/crate,
+/// so `will_wake(Waker::noop())` returns `false` across crate boundaries;
+/// checking `waker.data().is_null()` identifies `Waker::noop()` reliably
+/// (all real executor and test wakers carry a non-null pointer).
+#[inline]
+fn is_noop_waker(waker: &Waker) -> bool {
+  waker.will_wake(Waker::noop()) || waker.data().is_null()
+}
+
 struct SlotDriver<F> {
   slots: Vec<Pin<Box<Option<F>>>>,
   orig_idx: Vec<Option<usize>>,
@@ -137,7 +148,7 @@ impl<F> SlotDriver<F> {
 
     // Tight-loop drivers (such as `Waker::noop()`) never wake individual slots,
     // so fall back to one pass across active slots when the wake queue is empty.
-    if self.scratch.is_empty() && cx.waker().will_wake(Waker::noop()) {
+    if self.scratch.is_empty() && is_noop_waker(cx.waker()) {
       for (slot_idx, orig) in self.orig_idx.iter().enumerate() {
         if orig.is_some() {
           self.scratch.push_back(slot_idx);

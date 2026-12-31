@@ -26,7 +26,7 @@ use crate::{
     TenantPlane, now_ms, push_unique_fence, resource_owner_route_key, retire_done_route_key,
     slug_route_key,
   },
-  resource::RESOURCE_RECOVERY_PAGE_LIMIT,
+  resource::{IncompleteResourceRef, RESOURCE_RECOVERY_PAGE_LIMIT},
 };
 
 mod dependencies;
@@ -279,8 +279,14 @@ impl<S: KvStore + Clone> TenantPlane<S> {
             return Err(Error::Spi(TenantErr::EngineNotRegistered));
           }
           if state == RESOURCE_PROVISIONING {
+            let target_res = IncompleteResourceRef {
+              tenant_id: target,
+              engine_id: engine,
+              resource_id,
+              incarnation,
+            };
             let cleaned = self
-              .cleanup_incomplete_resource(hub, target, engine, resource_id, incarnation, None)
+              .cleanup_incomplete_resource(hub, target_res, None)
               .await?;
             if !cleaned {
               let _ = self

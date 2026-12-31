@@ -357,15 +357,6 @@ fn mail_view(view_id: u32, name: &'static str, col_li: Vec<ViewColumn>) -> ViewE
   }
 }
 
-/// Computes the deterministic 16-bucket verification queue partition from `domain_id`.
-#[inline]
-pub(crate) const fn verify_queue_bucket(domain_id: u64) -> u8 {
-  let mut x = domain_id.wrapping_add(0x9E37_79B9_7F4A_7C15);
-  x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-  x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-  ((x ^ (x >> 31)) % 16) as u8
-}
-
 /// Computes deterministic base-36 `cname_slug` matching `anydb_spi_type::cname_slug`.
 pub(crate) fn cname_slug(domain_id: u64) -> String {
   anydb_spi_type::cname_slug(domain_id)

@@ -9,7 +9,7 @@ use crate::{
   Error,
   hash::{SLOT_PER_BUCKET, alt_bucket, fp8, fp16, layout, primary_bucket},
   simd::{
-    contains_pair_u8, contains_pair_u8_with, contains_pair_u16, contains_pair_u16_with,
+    ProbeU8, contains_pair_u8, contains_pair_u8_with, contains_pair_u16, contains_pair_u16_with,
     contains_two_pair_u8_with, find_empty_u8, find_empty_u16, match_pair_u8, match_pair_u16,
     simd_level,
   },
@@ -259,21 +259,29 @@ impl Vf8 {
 
         let (r0, r1) = contains_two_pair_u8_with(
           simd,
-          bucket_li[a0],
-          bucket_li[b0],
-          fp0,
-          bucket_li[a1],
-          bucket_li[b1],
-          fp1,
+          ProbeU8 {
+            b1: bucket_li[a0],
+            b2: bucket_li[b0],
+            fp: fp0,
+          },
+          ProbeU8 {
+            b1: bucket_li[a1],
+            b2: bucket_li[b1],
+            fp: fp1,
+          },
         );
         let (r2, r3) = contains_two_pair_u8_with(
           simd,
-          bucket_li[a2],
-          bucket_li[b2],
-          fp2,
-          bucket_li[a3],
-          bucket_li[b3],
-          fp3,
+          ProbeU8 {
+            b1: bucket_li[a2],
+            b2: bucket_li[b2],
+            fp: fp2,
+          },
+          ProbeU8 {
+            b1: bucket_li[a3],
+            b2: bucket_li[b3],
+            fp: fp3,
+          },
         );
         out[idx] = r0;
         out[idx + 1] = r1;

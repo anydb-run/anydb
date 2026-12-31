@@ -155,7 +155,8 @@ fn if195_metadata_drive_wipe_then_primary_node_shutdown_keeps_3plus3_and_4plus2_
       let mut items = Vec::with_capacity(12);
       for idx in 0..12_u8 {
         let key = ObjKey::parse(&format!("if195/{tag}/pre-{idx:02}")).expect("k");
-        let payload = vec![idx.wrapping_mul(29).wrapping_add(7); 4096 + usize::from(idx) * 313];
+        let payload =
+          vec![idx.wrapping_mul(29).wrapping_add(7); 20 * 1024 + usize::from(idx) * 313];
         let meta = cli_a
           .put(&key, &payload, PutCond::if_absent())
           .await
@@ -212,7 +213,7 @@ fn if195_metadata_drive_wipe_then_primary_node_shutdown_keeps_3plus3_and_4plus2_
 
       for idx in 0..4_u8 {
         let k = ObjKey::parse(&format!("if195/{tag}/wiped-{idx}")).expect("k");
-        let v = vec![0xD0_u8.wrapping_add(idx); 3584 + usize::from(idx) * 197];
+        let v = vec![0xD0_u8.wrapping_add(idx); 20 * 1024 + usize::from(idx) * 197];
         let m = cli_b
           .put(&k, &v, PutCond::if_absent())
           .await
@@ -239,7 +240,7 @@ fn if195_metadata_drive_wipe_then_primary_node_shutdown_keeps_3plus3_and_4plus2_
 
       // Overwrite existing key via B, read via C.
       let (ref upd_key, _, upd_ver) = records[0];
-      let upd_val = vec![0xE5_u8; 5120];
+      let upd_val = vec![0xE5_u8; 21 * 1024];
       let m_upd = cli_b
         .put(upd_key, &upd_val, PutCond::if_version(upd_ver))
         .await
@@ -267,7 +268,7 @@ fn if195_metadata_drive_wipe_then_primary_node_shutdown_keeps_3plus3_and_4plus2_
 
       // Fresh write on C, read + list on B.
       let k_new = ObjKey::parse(&format!("if195/{tag}/survive-final")).expect("kf");
-      let v_new = vec![0x7A_u8; 8192];
+      let v_new = vec![0x7A_u8; 24 * 1024];
       let _ = cli_c
         .put(&k_new, &v_new, PutCond::if_absent())
         .await

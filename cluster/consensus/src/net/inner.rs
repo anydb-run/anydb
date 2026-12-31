@@ -194,7 +194,9 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
       return true;
     }
     let replica = self.replica.borrow();
-    replica.has_pending_effective_config() || replica.has_uncommitted_pipeline()
+    replica.has_pending_effective_config()
+      || replica.has_uncommitted_pipeline()
+      || replica.pending_read_barrier_count() > 0
   }
 
   pub(super) fn note_tick_outcome(&self, active_work: bool) {

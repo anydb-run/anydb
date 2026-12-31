@@ -637,7 +637,7 @@ pub fn eval_reg_oid_cast<P: SysViewHostSpi>(
       let oid = match target {
         SqlType::Regnamespace => host.resolve_namespace_id(name.as_str())?,
         SqlType::Regclass => host.resolve_relation_id(name.as_str())?,
-        SqlType::Regtype | SqlType::Regproc | SqlType::Regrole => {
+        SqlType::Regtype | SqlType::Regproc | SqlType::Regprocedure | SqlType::Regrole => {
           host.resolve_reg_id(target, name.as_str())?
         }
         _ => host.resolve_relation_id(name.as_str())?,

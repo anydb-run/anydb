@@ -21,18 +21,21 @@ use std::fs;
 use std::{
   fs,
   net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
+  path::Path,
   thread::Builder as ThreadBuilder,
 };
 #[cfg(all(feature = "role-sql", feature = "role-cron"))]
 use std::{
-  thread::sleep as std_sleep,
+  thread::{JoinHandle, sleep as std_sleep},
   time::{SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(all(feature = "role-sql", feature = "role-cron"))]
 use anydb_cron_sched::KvCronStore;
 #[cfg(all(feature = "role-sql", feature = "role-cron"))]
-use anydb_spi_cron::{CronAction, CronEngineKind, CronErr, CronJobMeta, CronRunStatus, CronStore};
+use anydb_spi_cron::{
+  CronAction, CronEngineKind, CronErr, CronJobMeta, CronRunRecord, CronRunStatus, CronStore,
+};
 #[cfg(feature = "worker_workerd")]
 use anydb_spi_kv::{KvStore, KvTxn};
 #[cfg(feature = "worker_workerd")]
@@ -46,6 +49,10 @@ use anydb_spi_type::EngineId;
 use anydb_spi_type::TenantId;
 #[cfg(all(feature = "role-sql", feature = "role-cron"))]
 use anydb_spi_type::{JobId, TenantId as CronTenantId};
+#[cfg(feature = "worker_workerd")]
+use anydb_srv::DaemonCfg;
+#[cfg(all(feature = "role-sql", feature = "role-cron"))]
+use anydb_srv::error::Result as SrvResult;
 #[cfg(any(
   feature = "worker_workerd",
   all(feature = "role-sql", feature = "role-cron")
@@ -62,6 +69,8 @@ use anydb_worker_trigger::TriggerErr;
   all(feature = "role-sql", feature = "role-cron")
 ))]
 use anydb_worker_trigger::{KvTriggerOutbox, TriggerOutbox};
+#[cfg(all(feature = "role-sql", feature = "role-cron"))]
+use hio_chan::CloseHandle;
 #[cfg(any(
   feature = "worker_workerd",
   all(feature = "role-sql", feature = "role-cron")
@@ -73,6 +82,8 @@ use hio_chan::mpmc;
   all(feature = "role-sql", feature = "role-cron")
 ))]
 use self::client::Client;
+#[cfg(feature = "worker_workerd")]
+use crate::common::node_cfg;
 #[cfg(all(feature = "role-sql", feature = "role-cron"))]
 use crate::common::startup_error;
 use crate::common::{
@@ -83,7 +94,7 @@ use crate::common::{
   feature = "worker_workerd",
   all(feature = "role-sql", feature = "role-cron")
 ))]
-use crate::common::{free_tcp_port, node_cfg, wait_healthz};
+use crate::common::{base_cfg_without_dir, free_tcp_port, wait_healthz};
 #[cfg(any(
   feature = "worker_workerd",
   all(feature = "role-sql", feature = "role-cron")
@@ -136,17 +147,22 @@ pub(super) fn b64_encode(raw: &[u8]) -> String {
 }
 
 #[cfg(feature = "worker_workerd")]
-fn worker_bundle_json(tenant_id: u64, cron_li: &str) -> String {
-  const JS_CODE: &[u8] = b"export default {\n  async scheduled(ctrl, env) {\n    await env.ASSETS.put('sched.txt', 'cron-ok');\n  },\n  async trigger(event, env) {\n    await env.ASSETS.put('pure.txt', 'worker-ok:' + event.payload);\n    return { status: 'ack' };\n  },\n};\n";
-  let js_b64 = b64_encode(JS_CODE);
+fn encode_worker_bundle(tenant_id: u64, cron_li: &str, js: &[u8]) -> String {
+  let js_b64 = b64_encode(js);
   format!(
     "{{\"manifest\":{{\"schema_ver\":1,\"tenant_id\":{tenant_id},\"name\":\"ops\",\"entry\":\"index.js\",\
      \"chunk_li\":[{{\"path\":\"index.js\",\"kind\":\"esm\",\"size\":{},\"crc32\":\"\",\"encoding\":\"identity\"}}],\
      \"bucket_li\":[{{\"binding\":\"ASSETS\",\"prefix\":\"certs\",\"read_only\":false}}],\
      \"cron_li\":{cron_li},\"compat_date\":\"2026-01-01\",\"etag\":\"\"}},\
      \"chunk_li\":[{{\"path\":\"index.js\",\"data_b64\":\"{js_b64}\"}}]}}",
-    JS_CODE.len()
+    js.len()
   )
+}
+
+#[cfg(feature = "worker_workerd")]
+fn worker_bundle_json(tenant_id: u64, cron_li: &str) -> String {
+  const JS_CODE: &[u8] = b"export default {\n  async scheduled(ctrl, env) {\n    await env.ASSETS.put('sched.txt', 'cron-ok');\n  },\n  async trigger(event, env) {\n    await env.ASSETS.put('pure.txt', 'worker-ok:' + event.payload);\n    return { status: 'ack' };\n  },\n};\n";
+  encode_worker_bundle(tenant_id, cron_li, JS_CODE)
 }
 
 #[cfg(feature = "worker_workerd")]
@@ -171,15 +187,7 @@ fn worker_version_bundle_json(tenant_id: u64, tag: &str) -> String {
   let js = format!(
     "export default {{\n  async trigger(event, env) {{\n    await env.ASSETS.put('pure-{tag}.txt', 'worker-{tag}:' + event.payload);\n    return {{ status: 'ack' }};\n  }},\n}};\n"
   );
-  let js_b64 = b64_encode(js.as_bytes());
-  format!(
-    "{{\"manifest\":{{\"schema_ver\":1,\"tenant_id\":{tenant_id},\"name\":\"ops\",\"entry\":\"index.js\",\
-     \"chunk_li\":[{{\"path\":\"index.js\",\"kind\":\"esm\",\"size\":{},\"crc32\":\"\",\"encoding\":\"identity\"}}],\
-     \"bucket_li\":[{{\"binding\":\"ASSETS\",\"prefix\":\"certs\",\"read_only\":false}}],\
-     \"cron_li\":[],\"compat_date\":\"2026-01-01\",\"etag\":\"\"}},\
-     \"chunk_li\":[{{\"path\":\"index.js\",\"data_b64\":\"{js_b64}\"}}]}}",
-    js.len()
-  )
+  encode_worker_bundle(tenant_id, "[]", js.as_bytes())
 }
 
 #[test]
@@ -211,273 +219,315 @@ fn is_transient_lock_err(msg: &str) -> bool {
 }
 
 #[cfg(all(feature = "role-sql", feature = "role-cron"))]
-#[test]
-fn if122_sql_plus_cron_without_workerd_claims_enqueues_and_rejects_unexecutable_action()
--> TestResult {
-  let storage_dir = unique_dir("if122_store")?;
-  let (kv_addr, _obj_addr, _admin, st_stop, st_h, _tok) = start_storage_node(&storage_dir)?;
-
-  let seed_dir = unique_dir("if122_seed")?;
-  let mut cli_cfg = node_cfg(&seed_dir, vec![NodeRole::Cron])?;
-  cli_cfg.engine.shared.node_id = Some(98);
-  cli_cfg.engine.shared.data_dir = None;
-  cli_cfg.node.peer_listen = None;
-  cli_cfg.node.kv_peer_li = vec![kv_addr];
-  let cli_roles = ResolvedRoles {
-    cron: true,
-    ..ResolvedRoles::default()
-  };
-
-  let job_ok = test_some(JobId::new(101), "job ok")?;
-  let job_bad = test_some(JobId::new(102), "job bad")?;
-  let job_idle = test_some(JobId::new(103), "job idle")?;
-
-  // 1. SQL + Cron node (no worker role) claims due WorkerFn once, writes outbox, and marks EngineCmd Failed.
-  let mut client = Client::new("rt seed")?;
-  let kv = client.kv(&cli_cfg, cli_roles, 98, None)?;
-  let cron_store = KvCronStore::new(kv);
-  let now_sec = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |d| d.as_secs() as i64);
+fn list_runs<S: CronStore>(
+  client: &mut Client,
+  store: &S,
+  tid: CronTenantId,
+  job_id: JobId,
+) -> Result<Vec<CronRunRecord>, CronErr> {
   client
     .rt
-    .block_on(Box::pin(cron_store.upsert_job(CronJobMeta {
-      job_id: job_ok,
-      tenant_id: CronTenantId::ROOT,
-      username: Box::from(""),
-      name: Box::from("if122-sql-cron-ok"),
-      expr: Box::from("* * * * *"),
-      tz_offset_sec: 0,
-      action: CronAction::WorkerFn {
-        target: Box::from("ops/__scheduled"),
-        payload: b"if122-sql-payload".to_vec(),
-      },
-      enabled: true,
-      next_fire_sec: now_sec.saturating_sub(60),
-    })))?;
-  client
-    .rt
-    .block_on(Box::pin(cron_store.upsert_job(CronJobMeta {
-      job_id: job_bad,
-      tenant_id: CronTenantId::ROOT,
-      username: Box::from(""),
-      name: Box::from("if122-sql-cron-bad"),
-      expr: Box::from("* * * * *"),
-      tz_offset_sec: 0,
-      action: CronAction::EngineCmd {
-        engine: CronEngineKind::Pg,
-        db_name: Box::from("postgres"),
-        cmd: Box::from("SELECT 1"),
-      },
-      enabled: true,
-      next_fire_sec: now_sec.saturating_sub(60),
-    })))?;
-  client.drain(cron_store)?;
+    .block_on(Box::pin(store.list_run(tid, job_id, None, 10)))
+}
 
-  let sql_dir = unique_dir("if122_sql_cron")?;
-  let pg_port = free_tcp_port()?;
-  let pg_listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), pg_port);
-  let mut sql_cfg = node_cfg(&sql_dir, vec![NodeRole::Sql, NodeRole::Cron])?;
-  sql_cfg.engine.shared.node_id = Some(95);
-  sql_cfg.engine.shared.data_dir = None;
-  sql_cfg.engine.shared.worker_core_cnt = 2;
-  sql_cfg.node.peer_listen = None;
-  sql_cfg.node.kv_peer_li = vec![kv_addr];
-  if let Some(pg) = sql_cfg
-    .engine_li
-    .iter_mut()
-    .find(|e| e.kind == EngineId::PG)
-  {
+#[cfg(all(feature = "role-sql", feature = "role-cron"))]
+fn list_run_retry<S: CronStore>(
+  client: &mut Client,
+  store: &S,
+  job_id: JobId,
+  label: &str,
+) -> TestResult<Option<Vec<CronRunRecord>>> {
+  match list_runs(client, store, CronTenantId::ROOT, job_id) {
+    Ok(runs) => Ok(Some(runs)),
+    Err(CronErr::KeyLocked) => Ok(None),
+    Err(CronErr::Store(m)) if is_transient_lock_err(&m) => Ok(None),
+    Err(e) => Err(test_err(label, e)),
+  }
+}
+
+#[cfg(all(feature = "role-sql", feature = "role-cron"))]
+fn start_sql_node(
+  dir: &Path,
+  node_id: u32,
+  worker_core_cnt: usize,
+  roles: Vec<NodeRole>,
+  kv_addr: SocketAddr,
+  obj_addr: Option<SocketAddr>,
+) -> TestResult<(
+  SocketAddr,
+  CloseHandle<mpmc::Null>,
+  JoinHandle<SrvResult<()>>,
+)> {
+  let pg_listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_tcp_port()?);
+  let mut cfg = base_cfg_without_dir(roles)?;
+  cfg.conf_dir = dir.to_path_buf();
+  cfg.engine.shared.node_id = Some(node_id);
+  cfg.engine.shared.data_dir = None;
+  cfg.engine.shared.worker_core_cnt = worker_core_cnt;
+  cfg.node.peer_listen = None;
+  cfg.node.kv_peer_li = vec![kv_addr];
+  if let Some(obj) = obj_addr {
+    cfg.node.obj_peer_li = vec![obj];
+  }
+  if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
     pg.enabled = true;
     pg.plain_listen = pg_listen;
   }
-  let sql_admin = sql_cfg.admin_listen;
-  let (sql_stop, sql_rx) = mpmc::null_async();
-  let sql_h = ThreadBuilder::new()
+  let admin = cfg.admin_listen;
+  let (stop_tx, stop_rx) = mpmc::null_async();
+  let h = ThreadBuilder::new()
     .stack_size(8 * 1024 * 1024)
-    .spawn(move || run_topology_until_unpinned(sql_cfg, sql_rx))?;
-  let (sql_stop, sql_h) = wait_healthz(sql_admin, (sql_stop, sql_h))?;
+    .spawn(move || run_topology_until_unpinned(cfg, stop_rx))?;
+  let (stop_tx, h) = wait_healthz(admin, (stop_tx, h))?;
   if let Err(err) = TcpStream::connect(pg_listen) {
-    let cause = startup_error((sql_stop, sql_h), err.into());
+    let cause = startup_error((stop_tx, h), err.into());
     return Err(test_err(
       "PG listener",
       format!("{pg_listen} unavailable: {cause}"),
     ));
   }
+  Ok((admin, stop_tx, h))
+}
 
-  let mut client = Client::new("rt sample")?;
-  let kv = client.kv(&cli_cfg, cli_roles, 98, None)?;
-  let cron_store = KvCronStore::new(kv.clone());
-  let outbox = KvTriggerOutbox::new(kv);
-  let mut done = false;
-  for _ in 0..80 {
-    let ok_runs = match client.rt.block_on(Box::pin(cron_store.list_run(
-      CronTenantId::ROOT,
-      job_ok,
-      None,
-      10,
-    ))) {
-      Ok(r) => r,
-      Err(CronErr::KeyLocked) => continue,
-      Err(CronErr::Store(m)) if is_transient_lock_err(&m) => continue,
-      Err(e) => return Err(test_err("list_run ok err", e)),
-    };
-    let bad_runs = match client.rt.block_on(Box::pin(cron_store.list_run(
-      CronTenantId::ROOT,
-      job_bad,
-      None,
-      10,
-    ))) {
-      Ok(r) => r,
-      Err(CronErr::KeyLocked) => continue,
-      Err(CronErr::Store(m)) if is_transient_lock_err(&m) => continue,
-      Err(e) => return Err(test_err("list_run bad err", e)),
-    };
-    let out_items = match client
-      .rt
-      .block_on(Box::pin(outbox.poll_ready(u64::MAX, 10)))
-    {
-      Ok(it) => it,
-      Err(TriggerErr::Store(m)) if is_transient_lock_err(&m) => continue,
-      Err(e) => return Err(test_err("poll_ready err", e)),
-    };
-    let out_matched = out_items
-      .iter()
-      .any(|it| it.event.payload == b"if122-sql-payload");
-    if ok_runs.iter().any(|r| r.status == CronRunStatus::Succeeded)
-      && bad_runs.iter().any(|r| r.status == CronRunStatus::Failed)
-      && out_matched
-    {
-      done = true;
-      break;
-    }
-    if !out_matched {
-      outbox.refresh_tenants();
-    }
-    client
-      .rt
-      .block_on(Box::pin(hio_exec::sleep(Duration::from_millis(50))));
-  }
-  assert!(
-    done,
-    "sql+cron node must claim WorkerFn once into outbox and mark unexecutable EngineCmd failed"
-  );
-  client.drain((outbox, cron_store))?;
-
-  drop(sql_stop);
-  join_thread(sql_h, "join sql")??;
-
-  // Verify exact single run & single outbox delivery after background node drained.
-  let mut client = Client::new("rt verify")?;
-  let kv = client.kv(&cli_cfg, cli_roles, 98, None)?;
-  let cron_store = KvCronStore::new(kv.clone());
-  let ok_runs = client.rt.block_on(Box::pin(cron_store.list_run(
-    CronTenantId::ROOT,
-    job_ok,
-    None,
-    10,
-  )))?;
-  assert_eq!(
-    ok_runs.len(),
-    1,
-    "expected exactly 1 run for due job: {ok_runs:?}"
-  );
-  assert_eq!(ok_runs[0].status, CronRunStatus::Succeeded);
-
-  let bad_runs = client.rt.block_on(Box::pin(cron_store.list_run(
-    CronTenantId::ROOT,
-    job_bad,
-    None,
-    10,
-  )))?;
-  assert_eq!(
-    bad_runs.len(),
-    1,
-    "expected 1 run for bad job: {bad_runs:?}"
-  );
-  assert_eq!(bad_runs[0].status, CronRunStatus::Failed);
-
-  let items = client
-    .rt
-    .block_on(Box::pin(KvTriggerOutbox::new(kv).poll_ready(u64::MAX, 10)))?;
-  let matched: Vec<_> = items
-    .iter()
-    .filter(|it| it.event.payload == b"if122-sql-payload")
-    .collect();
-  assert_eq!(
-    matched.len(),
-    1,
-    "expected exactly 1 outbox item: {matched:?}"
-  );
-  assert_eq!(matched[0].event.source_path.as_ref(), "cron/schedule");
-
-  // 2. SQL without Cron role must perform 0 cron polls.
+#[cfg(all(feature = "role-sql", feature = "role-cron"))]
+fn upsert_due_job<S: CronStore>(
+  client: &mut Client,
+  cron_store: &S,
+  job_id: JobId,
+  tenant_id: CronTenantId,
+  name: &str,
+  action: CronAction,
+) -> TestResult {
   let now_sec = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_secs() as i64);
   client
     .rt
     .block_on(Box::pin(cron_store.upsert_job(CronJobMeta {
-      job_id: job_idle,
-      tenant_id: CronTenantId::ROOT,
+      job_id,
+      tenant_id,
       username: Box::from(""),
-      name: Box::from("if122-sql-no-cron"),
+      name: Box::from(name),
       expr: Box::from("* * * * *"),
       tz_offset_sec: 0,
-      action: CronAction::WorkerFn {
-        target: Box::from("ops/__scheduled"),
-        payload: b"idle".to_vec(),
-      },
+      action,
       enabled: true,
       next_fire_sec: now_sec.saturating_sub(60),
     })))?;
-  client.drain(cron_store)?;
-
-  let nocron_dir = unique_dir("if122_sql_nocron")?;
-  let nocron_pg = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_tcp_port()?);
-  let mut nocron_cfg = node_cfg(&nocron_dir, vec![NodeRole::Sql])?;
-  nocron_cfg.engine.shared.node_id = Some(94);
-  nocron_cfg.engine.shared.data_dir = None;
-  nocron_cfg.node.peer_listen = None;
-  nocron_cfg.node.kv_peer_li = vec![kv_addr];
-  if let Some(pg) = nocron_cfg
-    .engine_li
-    .iter_mut()
-    .find(|e| e.kind == EngineId::PG)
-  {
-    pg.enabled = true;
-    pg.plain_listen = nocron_pg;
-  }
-  let nocron_admin = nocron_cfg.admin_listen;
-  let (nc_stop, nc_rx) = mpmc::null_async();
-  let nc_h = ThreadBuilder::new()
-    .stack_size(8 * 1024 * 1024)
-    .spawn(move || run_topology_until_unpinned(nocron_cfg, nc_rx))?;
-  let (nc_stop, nc_h) = wait_healthz(nocron_admin, (nc_stop, nc_h))?;
-  std_sleep(Duration::from_millis(500));
-  drop(nc_stop);
-  join_thread(nc_h, "join sql nocron")??;
-
-  let mut client = Client::new("rt verify nocron")?;
-  let kv = client.kv(&cli_cfg, cli_roles, 98, None)?;
-  let runs = client.rt.block_on(Box::pin(KvCronStore::new(kv).list_run(
-    CronTenantId::ROOT,
-    job_idle,
-    None,
-    10,
-  )))?;
-  assert!(
-    runs.is_empty(),
-    "sql without cron role must not poll cron jobs: {runs:?}"
-  );
-  client.drain(())?;
-
-  drop(st_stop);
-  join_thread(st_h, "join storage")??;
-  for d in [storage_dir, seed_dir, sql_dir, nocron_dir] {
-    let _ = fs::remove_dir_all(&d);
-  }
   Ok(())
+}
+
+#[cfg(all(feature = "role-sql", feature = "role-cron"))]
+#[test]
+fn if122_sql_plus_cron_without_workerd_claims_enqueues_and_rejects_unexecutable_action()
+-> TestResult {
+  with_isolated_test_env(
+    "assembly::if122_sql_plus_cron_without_workerd_claims_enqueues_and_rejects_unexecutable_action",
+    || -> TestResult {
+      let storage_dir = unique_dir("if122_store")?;
+      let (kv_addr, _obj_addr, _admin, st_stop, st_h, _tok) = start_storage_node(&storage_dir)?;
+
+      let seed_dir = unique_dir("if122_seed")?;
+      let mut cli_cfg = base_cfg_without_dir(vec![NodeRole::Cron])?;
+      cli_cfg.conf_dir = seed_dir.clone();
+      cli_cfg.engine.shared.node_id = Some(98);
+      cli_cfg.engine.shared.data_dir = None;
+      cli_cfg.node.peer_listen = None;
+      cli_cfg.node.kv_peer_li = vec![kv_addr];
+      let cli_roles = ResolvedRoles {
+        cron: true,
+        ..ResolvedRoles::default()
+      };
+
+      let job_ok = test_some(JobId::new(101), "job ok")?;
+      let job_bad = test_some(JobId::new(102), "job bad")?;
+      let job_idle = test_some(JobId::new(103), "job idle")?;
+
+      // 1. SQL + Cron node (no worker role) claims due WorkerFn once, writes outbox, and marks EngineCmd Failed.
+      let mut client = Client::new("rt seed")?;
+      let kv = client.kv(&cli_cfg, cli_roles, 98, None)?;
+      let cron_store = KvCronStore::new(kv);
+      upsert_due_job(
+        &mut client,
+        &cron_store,
+        job_ok,
+        CronTenantId::ROOT,
+        "if122-sql-cron-ok",
+        CronAction::WorkerFn {
+          target: Box::from("ops/__scheduled"),
+          payload: b"if122-sql-payload".to_vec(),
+        },
+      )?;
+      upsert_due_job(
+        &mut client,
+        &cron_store,
+        job_bad,
+        CronTenantId::ROOT,
+        "if122-sql-cron-bad",
+        CronAction::EngineCmd {
+          engine: CronEngineKind::Pg,
+          db_name: Box::from("postgres"),
+          cmd: Box::from("SELECT 1"),
+        },
+      )?;
+      client.drain(cron_store)?;
+
+      let sql_dir = unique_dir("if122_sql_cron")?;
+      let (_sql_admin, sql_stop, sql_h) = start_sql_node(
+        &sql_dir,
+        95,
+        2,
+        vec![NodeRole::Sql, NodeRole::Cron],
+        kv_addr,
+        None,
+      )?;
+
+      let mut client = Client::new("rt sample")?;
+      let kv = client.kv(&cli_cfg, cli_roles, 98, None)?;
+      let cron_store = KvCronStore::new(kv.clone());
+      let outbox = KvTriggerOutbox::new(kv);
+      let mut done = false;
+      for _ in 0..80 {
+        let Some(ok_runs) = list_run_retry(&mut client, &cron_store, job_ok, "list_run ok err")?
+        else {
+          continue;
+        };
+        let Some(bad_runs) = list_run_retry(&mut client, &cron_store, job_bad, "list_run bad err")?
+        else {
+          continue;
+        };
+        let out_items = match client
+          .rt
+          .block_on(Box::pin(outbox.poll_ready(u64::MAX, 10)))
+        {
+          Ok(it) => it,
+          Err(TriggerErr::Store(m)) if is_transient_lock_err(&m) => continue,
+          Err(e) => return Err(test_err("poll_ready err", e)),
+        };
+        let out_matched = out_items
+          .iter()
+          .any(|it| it.event.payload == b"if122-sql-payload");
+        if ok_runs.iter().any(|r| r.status == CronRunStatus::Succeeded)
+          && bad_runs.iter().any(|r| r.status == CronRunStatus::Failed)
+          && out_matched
+        {
+          done = true;
+          break;
+        }
+        if !out_matched {
+          outbox.refresh_tenants();
+        }
+        client
+          .rt
+          .block_on(Box::pin(hio_exec::sleep(Duration::from_millis(50))));
+      }
+      assert!(
+        done,
+        "sql+cron node must claim WorkerFn once into outbox and mark unexecutable EngineCmd failed"
+      );
+      client.drain((outbox, cron_store))?;
+
+      drop(sql_stop);
+      join_thread(sql_h, "join sql")??;
+
+      // Verify exact single run & single outbox delivery after background node drained.
+      let mut client = Client::new("rt verify")?;
+      let kv = client.kv(&cli_cfg, cli_roles, 98, None)?;
+      let cron_store = KvCronStore::new(kv.clone());
+      let ok_runs = list_runs(&mut client, &cron_store, CronTenantId::ROOT, job_ok)?;
+      assert_eq!(ok_runs.len(), 1, "expected 1 run for due job: {ok_runs:?}");
+      assert_eq!(ok_runs[0].status, CronRunStatus::Succeeded);
+
+      let bad_runs = list_runs(&mut client, &cron_store, CronTenantId::ROOT, job_bad)?;
+      assert_eq!(
+        bad_runs.len(),
+        1,
+        "expected 1 run for bad job: {bad_runs:?}"
+      );
+      assert_eq!(bad_runs[0].status, CronRunStatus::Failed);
+
+      let items = client
+        .rt
+        .block_on(Box::pin(KvTriggerOutbox::new(kv).poll_ready(u64::MAX, 10)))?;
+      let matched: Vec<_> = items
+        .iter()
+        .filter(|it| it.event.payload == b"if122-sql-payload")
+        .collect();
+      assert_eq!(
+        matched.len(),
+        1,
+        "expected exactly 1 outbox item: {matched:?}"
+      );
+      assert_eq!(matched[0].event.source_path.as_ref(), "cron/schedule");
+
+      // 2. SQL without Cron role must perform 0 cron polls.
+      upsert_due_job(
+        &mut client,
+        &cron_store,
+        job_idle,
+        CronTenantId::ROOT,
+        "if122-sql-no-cron",
+        CronAction::WorkerFn {
+          target: Box::from("ops/__scheduled"),
+          payload: b"idle".to_vec(),
+        },
+      )?;
+      client.drain(cron_store)?;
+
+      let nocron_dir = unique_dir("if122_sql_nocron")?;
+      let (_nocron_admin, nc_stop, nc_h) =
+        start_sql_node(&nocron_dir, 94, 1, vec![NodeRole::Sql], kv_addr, None)?;
+      std_sleep(Duration::from_millis(500));
+      drop(nc_stop);
+      join_thread(nc_h, "join sql nocron")??;
+
+      let mut client = Client::new("rt verify nocron")?;
+      let kv = client.kv(&cli_cfg, cli_roles, 98, None)?;
+      let runs = list_runs(
+        &mut client,
+        &KvCronStore::new(kv),
+        CronTenantId::ROOT,
+        job_idle,
+      )?;
+      assert!(
+        runs.is_empty(),
+        "sql without cron role must not poll cron jobs: {runs:?}"
+      );
+      client.drain(())?;
+
+      drop(st_stop);
+      join_thread(st_h, "join storage")??;
+      for d in [storage_dir, seed_dir, sql_dir, nocron_dir] {
+        let _ = fs::remove_dir_all(&d);
+      }
+      Ok(())
+    },
+  )
+}
+
+#[cfg(feature = "worker_workerd")]
+fn s3_cli_cfg(
+  dir: &Path,
+  node_id: u32,
+  kv_addr: SocketAddr,
+  obj_addr: SocketAddr,
+) -> TestResult<(DaemonCfg, ResolvedRoles)> {
+  let mut cfg = base_cfg_without_dir(vec![NodeRole::S3])?;
+  cfg.conf_dir = dir.to_path_buf();
+  cfg.engine.shared.node_id = Some(node_id);
+  cfg.engine.shared.data_dir = None;
+  cfg.node.peer_listen = None;
+  cfg.node.kv_peer_li = vec![kv_addr];
+  cfg.node.obj_peer_li = vec![obj_addr];
+  cfg.node.s3_listen = Some(SocketAddr::new(
+    IpAddr::V4(Ipv4Addr::LOCALHOST),
+    free_tcp_port()?,
+  ));
+  let roles = ResolvedRoles {
+    s3: true,
+    ..ResolvedRoles::default()
+  };
+  Ok((cfg, roles))
 }
 
 #[cfg(feature = "worker_workerd")]
@@ -524,20 +574,7 @@ fn if123_pure_worker_without_sql_deploys_executes_and_drains() -> TestResult {
       assert_ne!(etag1, etag2, "each deploy must mint a distinct etag");
 
       let seed_dir = unique_dir("if123_pure_seed")?;
-      let mut cli_cfg = node_cfg(&seed_dir, vec![NodeRole::S3])?;
-      cli_cfg.engine.shared.node_id = Some(91);
-      cli_cfg.engine.shared.data_dir = None;
-      cli_cfg.node.peer_listen = None;
-      cli_cfg.node.kv_peer_li = vec![kv_addr];
-      cli_cfg.node.obj_peer_li = vec![obj_addr];
-      cli_cfg.node.s3_listen = Some(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        free_tcp_port()?,
-      ));
-      let cli_roles = ResolvedRoles {
-        s3: true,
-        ..ResolvedRoles::default()
-      };
+      let (cli_cfg, cli_roles) = s3_cli_cfg(&seed_dir, 91, kv_addr, obj_addr)?;
 
       let mut client = Client::new("rt trigger")?;
       let obj = client.obj(&cli_cfg, cli_roles)?;
@@ -676,52 +713,19 @@ fn if122_if123_sql_cron_worker_colocated_deploys_and_runs_scheduled() -> TestRes
       let (kv_addr, obj_addr, _admin, st_stop, st_h, tok) = start_storage_node(&storage_dir)?;
 
       let sql_dir = unique_dir("if122_coloc_sql")?;
-      let pg_listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_tcp_port()?);
-      let mut cfg = node_cfg(
+      let (admin, stop_tx, h) = start_sql_node(
         &sql_dir,
+        90,
+        2,
         vec![NodeRole::Sql, NodeRole::Cron, NodeRole::Worker],
+        kv_addr,
+        Some(obj_addr),
       )?;
-      cfg.engine.shared.node_id = Some(90);
-      cfg.engine.shared.data_dir = None;
-      cfg.engine.shared.worker_core_cnt = 2;
-      cfg.node.peer_listen = None;
-      cfg.node.kv_peer_li = vec![kv_addr];
-      cfg.node.obj_peer_li = vec![obj_addr];
-      if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
-        pg.enabled = true;
-        pg.plain_listen = pg_listen;
-      }
-      let admin = cfg.admin_listen;
-      let (stop_tx, stop_rx) = mpmc::null_async();
-      let h = ThreadBuilder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(move || run_topology_until_unpinned(cfg, stop_rx))?;
-      let (stop_tx, h) = wait_healthz(admin, (stop_tx, h))?;
-      if let Err(err) = TcpStream::connect(pg_listen) {
-        let cause = startup_error((stop_tx, h), err.into());
-        return Err(test_err(
-          "PG listener",
-          format!("{pg_listen} unavailable: {cause}"),
-        ));
-      }
 
       deploy_worker_http(admin, &worker_bundle_json(7, "[]"), &tok)?;
 
       let seed_dir = unique_dir("if122_coloc_chk")?;
-      let mut cli_cfg = node_cfg(&seed_dir, vec![NodeRole::S3])?;
-      cli_cfg.engine.shared.node_id = Some(89);
-      cli_cfg.engine.shared.data_dir = None;
-      cli_cfg.node.peer_listen = None;
-      cli_cfg.node.kv_peer_li = vec![kv_addr];
-      cli_cfg.node.obj_peer_li = vec![obj_addr];
-      cli_cfg.node.s3_listen = Some(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        free_tcp_port()?,
-      ));
-      let cli_roles = ResolvedRoles {
-        s3: true,
-        ..ResolvedRoles::default()
-      };
+      let (cli_cfg, cli_roles) = s3_cli_cfg(&seed_dir, 89, kv_addr, obj_addr)?;
       let job_coloc = test_some(JobId::new(201), "job coloc")?;
       let tid7 = test_some(CronTenantId::new(7), "tenant")?;
 
@@ -729,25 +733,17 @@ fn if122_if123_sql_cron_worker_colocated_deploys_and_runs_scheduled() -> TestRes
       let obj = client.obj(&cli_cfg, cli_roles)?;
       let kv = client.kv(&cli_cfg, cli_roles, 89, Some(obj.clone()))?;
       let cron_store = KvCronStore::new(kv);
-      let now_sec = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-      client
-        .rt
-        .block_on(Box::pin(cron_store.upsert_job(CronJobMeta {
-          job_id: job_coloc,
-          tenant_id: tid7,
-          username: Box::from(""),
-          name: Box::from("if122-coloc-job"),
-          expr: Box::from("* * * * *"),
-          tz_offset_sec: 0,
-          action: CronAction::WorkerFn {
-            target: Box::from("ops/__scheduled"),
-            payload: Vec::new(),
-          },
-          enabled: true,
-          next_fire_sec: now_sec.saturating_sub(60),
-        })))?;
+      upsert_due_job(
+        &mut client,
+        &cron_store,
+        job_coloc,
+        tid7,
+        "if122-coloc-job",
+        CronAction::WorkerFn {
+          target: Box::from("ops/__scheduled"),
+          payload: Vec::new(),
+        },
+      )?;
 
       let key = test_ctx(ObjKey::parse("tenant/7/certs/sched.txt"), "sched key")?;
       let mut ran = false;
@@ -758,9 +754,7 @@ fn if122_if123_sql_cron_worker_colocated_deploys_and_runs_scheduled() -> TestRes
         }
         if ran {
           // The handler writes the object before the scheduler commits the final run status.
-          runs = client
-            .rt
-            .block_on(Box::pin(cron_store.list_run(tid7, job_coloc, None, 10)))?;
+          runs = list_runs(&mut client, &cron_store, tid7, job_coloc)?;
           assert_eq!(
             runs.len(),
             1,

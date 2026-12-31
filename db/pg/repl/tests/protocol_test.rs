@@ -241,6 +241,15 @@ fn encode(message: &PgOutputMsg<'_>) -> Vec<u8> {
   raw
 }
 
+fn pg_col(flag: u8, name: &'static str, data_type: u32) -> PgOutputColumn<'static> {
+  PgOutputColumn {
+    flag,
+    name,
+    data_type,
+    type_modifier: -1,
+  }
+}
+
 fn relation_message() -> PgOutputMsg<'static> {
   PgOutputMsg::Relation {
     rel_id: 10,
@@ -248,18 +257,8 @@ fn relation_message() -> PgOutputMsg<'static> {
     relname: "orders",
     replica_identity: b'd',
     col_li: vec![
-      PgOutputColumn {
-        flag: COLUMN_FLAG_PART_OF_KEY,
-        name: "id",
-        data_type: 20,
-        type_modifier: -1,
-      },
-      PgOutputColumn {
-        flag: 0,
-        name: "payload",
-        data_type: 25,
-        type_modifier: -1,
-      },
+      pg_col(COLUMN_FLAG_PART_OF_KEY, "id", 20),
+      pg_col(0, "payload", 25),
     ],
     stream_xid: None,
   }
@@ -287,20 +286,7 @@ fn relation_message_full_identity() -> PgOutputMsg<'static> {
     nspname: "public",
     relname: "orders",
     replica_identity: b'f',
-    col_li: vec![
-      PgOutputColumn {
-        flag: 0,
-        name: "payload",
-        data_type: 25,
-        type_modifier: -1,
-      },
-      PgOutputColumn {
-        flag: 0,
-        name: "id",
-        data_type: 20,
-        type_modifier: -1,
-      },
-    ],
+    col_li: vec![pg_col(0, "payload", 25), pg_col(0, "id", 20)],
     stream_xid: None,
   }
 }
@@ -313,18 +299,8 @@ fn relation_message_key_second() -> PgOutputMsg<'static> {
     relname: "orders",
     replica_identity: b'd',
     col_li: vec![
-      PgOutputColumn {
-        flag: 0,
-        name: "payload",
-        data_type: 25,
-        type_modifier: -1,
-      },
-      PgOutputColumn {
-        flag: COLUMN_FLAG_PART_OF_KEY,
-        name: "id",
-        data_type: 20,
-        type_modifier: -1,
-      },
+      pg_col(0, "payload", 25),
+      pg_col(COLUMN_FLAG_PART_OF_KEY, "id", 20),
     ],
     stream_xid: None,
   }

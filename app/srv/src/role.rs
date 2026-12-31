@@ -22,6 +22,7 @@ pub use dir_services::validate_dir_services;
 pub(crate) use dir_services::worker_limits;
 #[cfg(feature = "worker_workerd")]
 pub(crate) use dir_services::worker_refresh_ms;
+pub(crate) use dir_services::{S3UnsupportedFields, reject_unsupported_s3_fields};
 pub use raw_dev::{DEFAULT_NVME_IO_BUDGET_COST, NvmeDeviceCfg, RawDevCache};
 /// Default standalone cron scheduler tick interval in milliseconds.
 pub const DEFAULT_CRON_TICK_MS: u64 = 1000;

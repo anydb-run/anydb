@@ -1,6 +1,7 @@
 #![cfg(feature = "worker_workerd")]
 
 use hio::Runtime;
+#[path = "r2l10_02_03_worker_test/if231.rs"]
 mod if231;
 
 use std::rc::Rc;
@@ -14,11 +15,11 @@ use anydb_spi_worker::{
 use anydb_srv::worker_host::{GenericWorkerHost, HostOpGate};
 use anydb_tenant::TenantPlane;
 
-pub(super) fn runtime() -> hio::Runtime {
+pub(crate) fn runtime() -> hio::Runtime {
   Runtime::new().expect("runtime")
 }
 
-pub(super) fn bundle_with_buckets(
+pub(crate) fn bundle_with_buckets(
   tid: TenantId,
   version: &str,
   bucket_binding_li: Vec<BucketBindingSpec>,
@@ -37,7 +38,7 @@ pub(super) fn bundle_with_buckets(
   }
 }
 
-pub(super) fn bucket(
+pub(crate) fn bucket(
   tid: TenantId,
   binding: &str,
   prefix: &str,

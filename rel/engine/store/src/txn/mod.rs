@@ -37,6 +37,7 @@ pub use handle::{SqlTxnHandle, SqlTxnLease, SqlTxnOwner};
 use hlc_clock::HlcTs;
 use overlay::{SavepointLog, TxnShardFences, TxnWriteState};
 use smallvec::SmallVec;
+pub use ssi::SsiRelScanReq;
 use types::{
   IsolationLevel, Notice, STAGED_WRITE_FORBIDDEN, SqlTxnCfg, TsoClock, TxnLifecycle, TxnMode,
   TxnStateTag,
@@ -70,6 +71,8 @@ pub struct SqlTxn<B: KvStore> {
   ssi_snapshot: Option<ssi::SsiSnapshotProof>,
   schema_fence_li: Vec<SchemaFence>,
   stmt_ts: Option<u64>,
+  /// Live probe transaction backing the pinned `READ COMMITTED` statement snapshot.
+  stmt_txn: Option<B::Txn>,
   /// Physical-millisecond projection anchored at the newest observed TSO.
   clock: TsoClock,
   depth: u16,
@@ -99,7 +102,13 @@ impl<B: KvStore> SqlTxn<B> {
     let deadline = cfg.budget.effective_deadline_checked()?;
     let mut txn = backend.begin(deadline).await?;
     txn.set_txn_source(cfg.txn_source & 0xFF);
-    let raw_ts = hlc_to_tso_u64(txn.start_ts())?;
+    let raw_ts = match hlc_to_tso_u64(txn.start_ts()) {
+      Ok(ts) => ts,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err.into());
+      }
+    };
     let override_ts = if start_ts != 0 {
       Some(start_ts)
     } else {
@@ -134,6 +143,7 @@ impl<B: KvStore> SqlTxn<B> {
       ssi_snapshot: None,
       schema_fence_li: cfg.schema_fence.into_iter().collect(),
       stmt_ts: None,
+      stmt_txn: None,
       clock,
       depth: 0,
       write: None,
@@ -149,11 +159,22 @@ impl<B: KvStore> SqlTxn<B> {
     }
   }
 
-  /// Allocates a fresh monotonic timestamp from the backend clock.
-  pub(super) async fn fresh_ts(&self) -> Result<u64> {
+  /// Allocates a fresh monotonic timestamp and keeps its probe transaction alive.
+  pub(super) async fn fresh_ts_txn(&self) -> Result<(u64, B::Txn)> {
     let deadline = self.budget.effective_deadline_checked()?;
     let probe = self.backend.begin(deadline).await?;
-    let ts = hlc_to_tso_u64(probe.start_ts())?;
+    match hlc_to_tso_u64(probe.start_ts()) {
+      Ok(ts) => Ok((ts, probe)),
+      Err(err) => {
+        let _ = probe.rollback().await;
+        Err(err.into())
+      }
+    }
+  }
+
+  /// Allocates a fresh monotonic timestamp from the backend clock.
+  pub(super) async fn fresh_ts(&self) -> Result<u64> {
+    let (ts, probe) = self.fresh_ts_txn().await?;
     let _ = probe.rollback().await;
     Ok(ts)
   }
@@ -322,8 +343,22 @@ impl<B: KvStore> SqlTxn<B> {
     result
   }
 
-  /// Drops every local savepoint and read-set artefact.
-  fn clear_local(&mut self) {
+  /// Drops every local savepoint and read-set artefact after rolling back
+  /// any pinned statement or split-system snapshot handles.
+  pub(super) async fn clear_local(&mut self) {
+    self.end_stmt_snapshot().await;
+    if let Some(mut system) = self.system.take() {
+      system.end_stmt_snapshot().await;
+      if let Some(sys_txn) = system.txn.take() {
+        let _ = sys_txn.rollback().await;
+      }
+      system.clear_local_fields();
+    }
+    self.clear_local_fields();
+  }
+
+  /// Resets synchronous local overlay, fence, and usage state without KV handles.
+  fn clear_local_fields(&mut self) {
     self.write = None;
     self.shard_fences.clear();
     self.savepoint_log = None;

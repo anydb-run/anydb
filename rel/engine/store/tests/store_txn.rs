@@ -599,7 +599,7 @@ fn read_committed_refreshes_each_statement_snapshot() -> TestResult {
       .await?
       .ok_or("missing pinned row")?;
     assert_eq!(pinned[1].1, OwnedDatum::Text("alpha".into()));
-    reader.end_stmt_snapshot();
+    reader.end_stmt_snapshot().await;
     let refreshed = store
       .get(&mut reader, &Handle::Int(1), &projection)
       .await?

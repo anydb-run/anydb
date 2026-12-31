@@ -1,11 +1,9 @@
 mod buf;
 mod han;
 
-use core::ops::Range;
-
 use buf::{
-  BUF_LEN, BlockBuf, CutState, HAN4_IDX, HISTORY, MAX_OOV_SEARCH_LEN, STEP, Span, slice_step_i16,
-  slice_step_i16_mut, slice_step_u8,
+  BUF_LEN, BlockBuf, Boundary, CutState, HAN4_IDX, HISTORY, HanWindow, MAX_OOV_SEARCH_LEN, MaskSub,
+  STEP, Span, SubwordSpan, slice_step_i16, slice_step_i16_mut, slice_step_u8,
 };
 
 use crate::{
@@ -56,8 +54,6 @@ impl<'a> PlcSegmenter<'a> {
   fn cut_plc<'t, F: FnMut(Token<'t>)>(&self, text: &'t str, search: bool, emit: &mut F) {
     let model_empty = self.model.is_empty();
     let bias = self.model.bias();
-    let max_word_char = self.model.max_word_char();
-    let dict_weight = self.model.dict_weight();
     let trie = self.model.trie();
     let type_lut = self.model.type_lut();
     let use_tcc = self.model.use_tcc();
@@ -153,25 +149,21 @@ impl<'a> PlcSegmenter<'a> {
         if !model_empty {
           if search {
             let hit = score_position::<false, true>(
-              trie,
+              &self.model,
               &buf.char_id,
               &mut buf.score,
               p,
               p_global > 0,
-              max_word_char,
-              dict_weight,
             );
             buf.dict2_mask |= u128::from(hit & 1) << p;
             buf.dict3_mask |= u128::from(hit >> 1) << p;
           } else {
             score_position::<false, false>(
-              trie,
+              &self.model,
               &buf.char_id,
               &mut buf.score,
               p,
               p_global > 0,
-              max_word_char,
-              dict_weight,
             );
           }
         }
@@ -253,16 +245,21 @@ impl<'a> PlcSegmenter<'a> {
             while split_mask != 0 {
               let rel = split_mask.trailing_zeros() as usize;
               split_mask &= split_mask - 1;
-              let b = HISTORY + rel;
-              let b_global = block_global_base + rel;
-              self.emit_boundary(text, b, b_global, &mut state, &buf, emit);
+              let boundary = Boundary {
+                buf_idx: HISTORY + rel,
+                global_idx: block_global_base + rel,
+              };
+              self.emit_boundary(text, boundary, &mut state, &buf, emit);
             }
           }
         } else {
           for b in eval_start..eval_end {
             if self.should_split_empty(buf.lock[b], buf.ch[b - 1], buf.ch[b]) {
-              let b_global = block_global_base + (b - HISTORY);
-              self.emit_boundary(text, b, b_global, &mut state, &buf, emit);
+              let boundary = Boundary {
+                buf_idx: b,
+                global_idx: block_global_base + (b - HISTORY),
+              };
+              self.emit_boundary(text, boundary, &mut state, &buf, emit);
             }
           }
         }
@@ -292,22 +289,21 @@ impl<'a> PlcSegmenter<'a> {
   fn emit_boundary<'t, F: FnMut(Token<'t>)>(
     &self,
     text: &'t str,
-    b: usize,
-    b_global: usize,
+    boundary: Boundary,
     state: &mut CutState,
     buf: &BlockBuf,
     emit: &mut F,
   ) {
-    let tok_end_byte = buf.byte_off[b];
+    let tok_end_byte = buf.byte_off[boundary.buf_idx];
     let span = Span {
       start_byte: state.start_byte,
       end_byte: tok_end_byte,
       start_char: state.start_char,
-      end_char: b_global,
-      end_buf_idx: b,
+      end_char: boundary.global_idx,
+      end_buf_idx: boundary.buf_idx,
     };
     self.emit_token(text, span, state.search, buf, emit);
-    state.start_char = b_global;
+    state.start_char = boundary.global_idx;
     state.start_byte = tok_end_byte;
   }
 
@@ -359,15 +355,37 @@ impl<'a> PlcSegmenter<'a> {
       };
       if (m2 | m3) != 0 {
         emitted_sub = 1;
-        emit_mask_subword(text, start_buf, 2, m2, &span, buf, emit);
-        emit_mask_subword(text, start_buf, 3, m3, &span, buf, emit);
+        emit_mask_subword(
+          text,
+          MaskSub {
+            start_buf,
+            width: 2,
+            mask: m2,
+          },
+          &span,
+          buf,
+          emit,
+        );
+        emit_mask_subword(
+          text,
+          MaskSub {
+            start_buf,
+            width: 3,
+            mask: m3,
+          },
+          &span,
+          buf,
+          emit,
+        );
       }
     } else {
       emitted_sub = emit_trie_subword(
         text,
-        span.start_byte,
-        span.end_byte,
-        char_len,
+        SubwordSpan {
+          start_byte: span.start_byte,
+          end_byte: span.end_byte,
+          char_len,
+        },
         trie,
         user_fst,
         emit,
@@ -518,13 +536,11 @@ pub(super) const fn decode_utf8_3([b0, b1, b2]: [u8; 3]) -> u32 {
 }
 
 #[inline(always)]
-pub(super) fn score_han_window<const TRACK_SUB: bool>(
-  safe_wrap: bool,
+fn score_han_window<const TRACK_SUB: bool>(
   model: Model<'_>,
   char_id: &[u16],
   score: &mut [i16],
-  range: Range<usize>,
-  zero_pos: usize,
+  win: HanWindow,
   on_hit: impl FnMut(usize, u8),
 ) {
   #[inline(always)]
@@ -532,51 +548,37 @@ pub(super) fn score_han_window<const TRACK_SUB: bool>(
     model: Model<'_>,
     char_id: &[u16],
     score: &mut [i16],
-    range: Range<usize>,
-    zero_pos: usize,
+    win: HanWindow,
     mut on_hit: impl FnMut(usize, u8),
   ) {
-    let trie = model.trie();
-    let max_word_char = model.max_word_char();
-    let dict_weight = model.dict_weight();
-    for p in range {
-      let hit = score_position::<WRAP, TRACK_SUB>(
-        trie,
-        char_id,
-        score,
-        p,
-        p != zero_pos,
-        max_word_char,
-        dict_weight,
-      );
+    for p in win.start..win.end {
+      let hit = score_position::<WRAP, TRACK_SUB>(&model, char_id, score, p, p != win.zero_pos);
       if TRACK_SUB {
         on_hit(p, hit);
       }
     }
   }
 
-  if safe_wrap {
-    run::<true, TRACK_SUB>(model, char_id, score, range, zero_pos, on_hit);
+  if win.safe_wrap {
+    run::<true, TRACK_SUB>(model, char_id, score, win, on_hit);
   } else {
-    run::<false, TRACK_SUB>(model, char_id, score, range, zero_pos, on_hit);
+    run::<false, TRACK_SUB>(model, char_id, score, win, on_hit);
   }
 }
 
 #[inline(always)]
 fn emit_mask_subword<'t, F: FnMut(Token<'t>)>(
   text: &'t str,
-  start_buf: usize,
-  width: usize,
-  mut mask: u128,
+  mut sub: MaskSub,
   span: &Span,
   buf: &BlockBuf,
   emit: &mut F,
 ) {
-  while mask != 0 {
-    let rel = mask.trailing_zeros() as usize;
-    mask &= mask - 1;
-    let s_slot = start_buf + rel;
-    let e_slot = s_slot + width;
+  while sub.mask != 0 {
+    let rel = sub.mask.trailing_zeros() as usize;
+    sub.mask &= sub.mask - 1;
+    let s_slot = sub.start_buf + rel;
+    let e_slot = s_slot + sub.width;
     let sub_end = if e_slot == span.end_buf_idx {
       span.end_byte
     } else {
@@ -604,18 +606,16 @@ pub(super) const fn low_mask_u128(bits: usize) -> u128 {
   }
 }
 
-pub(super) fn emit_trie_subword<'t, F: FnMut(Token<'t>)>(
+fn emit_trie_subword<'t, F: FnMut(Token<'t>)>(
   text: &'t str,
-  start_byte: usize,
-  end_byte: usize,
-  char_len: usize,
+  span: SubwordSpan,
   trie: &FusedTrie<'_>,
   user_fst: Option<WordFst<'_>>,
   emit: &mut F,
 ) -> usize {
-  let tok_slice = &text[start_byte..end_byte];
+  let tok_slice = &text[span.start_byte..span.end_byte];
   let mut emitted_sub = 0usize;
-  let max_width = 3usize.min(char_len - 1);
+  let max_width = 3usize.min(span.char_len - 1);
   for width in 2..=max_width {
     let mut pos_ring = [0usize; 4];
     for (idx, (off, ch)) in tok_slice.char_indices().enumerate() {
@@ -627,8 +627,8 @@ pub(super) fn emit_trie_subword<'t, F: FnMut(Token<'t>)>(
         if trie.contains(sub) || user_fst.is_some_and(|fst| fst.contains(sub)) {
           emit(Token::word(
             text,
-            start_byte + sub_start,
-            start_byte + sub_end,
+            span.start_byte + sub_start,
+            span.start_byte + sub_end,
           ));
           emitted_sub += 1;
         }
@@ -640,14 +640,15 @@ pub(super) fn emit_trie_subword<'t, F: FnMut(Token<'t>)>(
 
 #[inline(always)]
 fn score_position<const WRAP: bool, const TRACK_SUB: bool>(
-  trie: &FusedTrie<'_>,
+  model: &Model<'_>,
   char_id: &[u16],
   score: &mut [i16],
   p: usize,
   has_prev: bool,
-  max_word_char: usize,
-  dict_weight: &[i8; DICT_WEIGHT_LEN],
 ) -> u8 {
+  let trie = model.trie();
+  let max_word_char = model.max_word_char();
+  let dict_weight = model.dict_weight();
   let id0 = char_id[p];
   if id0 == 0 {
     return 0;

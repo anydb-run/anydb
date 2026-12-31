@@ -79,17 +79,6 @@ struct SpyTxn {
   state: Rc<RefCell<SpyState>>,
 }
 
-fn cap_scan_range(range: &KeyRange, page_cap: Option<usize>) -> KeyRange {
-  match page_cap {
-    Some(cap) if range.limit > cap => {
-      let mut capped = range.clone();
-      capped.limit = cap;
-      capped
-    }
-    _ => range.clone(),
-  }
-}
-
 fn adjust_capped_status(
   range_limit: usize,
   out_len: usize,
@@ -112,14 +101,13 @@ fn prepare_spy_scan_into(
 ) -> Result<KeyRange, ScanStatus> {
   let (page_cap, batch_max_byte, force_empty_more) = {
     let mut st = state.borrow_mut();
+    let cap = (out.arena_capacity(), out.entry_capacity());
     if is_store {
       st.store_scan_into_cnt += 1;
-      st.store_cap_li
-        .push((out.arena_capacity(), out.entry_capacity()));
+      st.store_cap_li.push(cap);
     } else {
       st.txn_scan_into_cnt += 1;
-      st.txn_cap_li
-        .push((out.arena_capacity(), out.entry_capacity()));
+      st.txn_cap_li.push(cap);
     }
     (st.page_cap, st.batch_max_byte, st.force_empty_more)
   };
@@ -134,7 +122,11 @@ fn prepare_spy_scan_into(
   if let Some(max_byte) = batch_max_byte {
     out.set_max_byte(max_byte);
   }
-  Ok(cap_scan_range(range, page_cap))
+  let mut effective = range.clone();
+  if let Some(cap) = page_cap {
+    effective.limit = effective.limit.min(cap);
+  }
+  Ok(effective)
 }
 
 impl KvTxn for SpyTxn {
@@ -392,6 +384,10 @@ fn rel_table_meta() -> TableMeta {
   }
 }
 
+fn row_key(store: &TableStore, id: i64) -> Vec<u8> {
+  store.row_key(&Handle::Int(id))
+}
+
 #[test]
 fn rv3_05_ssi_validation_uses_scan_into_and_reuses_batch_across_pages_and_intervals() -> TestResult
 {
@@ -405,14 +401,8 @@ fn rv3_05_ssi_validation_uses_scan_into_and_reuses_batch_across_pages_and_interv
     // Cap each scan_into page at 16 rows (and later byte budget) to span multiple pages.
     spy.state.borrow_mut().page_cap = Some(16);
 
-    let (lo_a, hi_a) = (
-      store.row_key(&Handle::Int(1)),
-      store.row_key(&Handle::Int(81)),
-    );
-    let (lo_b, hi_b) = (
-      store.row_key(&Handle::Int(100)),
-      store.row_key(&Handle::Int(181)),
-    );
+    let (lo_a, hi_a) = (row_key(&store, 1), row_key(&store, 81));
+    let (lo_b, hi_b) = (row_key(&store, 100), row_key(&store, 181));
 
     let mut reader = begin_spy(&spy, cfg.clone()).await?;
     reader.track_range_epoch(PHYS_TABLE, &lo_a, &hi_a).await?;
@@ -437,7 +427,7 @@ fn rv3_05_ssi_validation_uses_scan_into_and_reuses_batch_across_pages_and_interv
       .track_range_epoch(PHYS_TABLE, &lo_a, &hi_a)
       .await?;
     let mut writer = begin(&cluster, cfg).await?;
-    writer.note_table_write(PHYS_TABLE, &store.row_key(&Handle::Int(75)));
+    writer.note_table_write(PHYS_TABLE, &row_key(&store, 75));
     writer.put(b"bump", b"1")?;
     writer.commit().await?;
 
@@ -461,10 +451,7 @@ fn rv3_05_ssi_validation_and_gc_reject_oversized_or_empty_more_without_spinning(
     seed_epoch_keys(&cluster, &store, &cfg, 10).await?;
 
     let spy = SpyStore::new(&cluster)?;
-    let (lo, hi) = (
-      store.row_key(&Handle::Int(1)),
-      store.row_key(&Handle::Int(11)),
-    );
+    let (lo, hi) = (row_key(&store, 1), row_key(&store, 11));
 
     // Case 1: first epoch key exceeds KvBatch max_byte -> RowTooLarge without spinning.
     let mut reader = begin_spy(&spy, cfg.clone()).await?;

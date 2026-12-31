@@ -10,7 +10,7 @@ use anydb_spi_obj::{
 use crate::{
   quorum::{RaceBudgetOutcome, race_slice, race_slice_budget},
   record::{RecordKind, SlotState, StateEntry, blob_key, meta_prefix, strip_meta_key},
-  replica::WalRepStore,
+  replica::{RepairOutcome, WalRepStore},
 };
 
 struct SlotPage {
@@ -284,7 +284,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         }
       }
       for (key, vote) in votes {
-        let (entry, holder_li) = if !all_replicas && vote.unresolved() {
+        let (mut entry, mut holder_li) = if !all_replicas && vote.unresolved() {
           let disc = self.discover_quorum(&key).await?;
           online_dirty = true;
           let Some(entry) = disc.best_committed else {
@@ -295,6 +295,28 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           let Some(entry) = vote.best else { continue };
           (entry, vote.holder_li)
         };
+        if entry.kind == RecordKind::Tombstone
+          && holder_li.len() < quorum
+          && matches!(
+            self.repair_committed(&key, entry, &holder_li, None).await?,
+            RepairOutcome::Superseded(_)
+          )
+        {
+          // A concurrent write superseded this tombstone; re-discover once so the scan
+          // reflects the newer committed live or tombstone state without failing.
+          let disc = self.discover_quorum(&key).await?;
+          online_dirty = true;
+          let Some(cur) = disc.best_committed else {
+            continue;
+          };
+          entry = cur;
+          holder_li = disc.committed_holders;
+          if entry.kind == RecordKind::Tombstone && holder_li.len() < quorum {
+            match self.repair_committed(&key, entry, &holder_li, None).await? {
+              RepairOutcome::Confirmed | RepairOutcome::Superseded(_) => {}
+            }
+          }
+        }
         // A recovered cooled replica may hold the only copy of the payload.
         if holder_li
           .iter()
@@ -303,9 +325,6 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           online_dirty = true;
         }
         if entry.kind == RecordKind::Tombstone {
-          if holder_li.len() < quorum {
-            self.repair_committed(&key, entry, &holder_li, None).await?;
-          }
           continue;
         }
         if pending.len() == limit {
@@ -342,9 +361,14 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         .data
         .ok_or(ObjErr::QuorumUnavailable("missing catalog payload"))?;
       if row.holder_li.len() < quorum {
-        self
+        // If a concurrent write superseded `row.entry`, keep the already-verified payload
+        // from this scan's linearization point without overwriting the newer slot.
+        match self
           .repair_committed(&row.key, row.entry, &row.holder_li, Some(&data))
-          .await?;
+          .await?
+        {
+          RepairOutcome::Confirmed | RepairOutcome::Superseded(_) => {}
+        }
       }
       out.item_li.push(ObjData {
         meta: row.entry.into_meta(row.key),

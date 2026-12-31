@@ -6,7 +6,6 @@
 use alloc::sync::Arc;
 use core::{
   cell::Cell,
-  ptr,
   sync::atomic::{AtomicBool, AtomicU32, Ordering},
   task::{RawWaker, RawWakerVTable, Waker},
 };
@@ -118,13 +117,6 @@ static REMOTE_ROOT_VTABLE: RawWakerVTable = RawWakerVTable::new(
   root_wake_by_ref,
   remote_root_drop,
 );
-
-/// Returns whether `waker` belongs to `Executor::block_on`'s root future.
-#[inline]
-pub(crate) fn is_root_waker(waker: &Waker) -> bool {
-  ptr::eq(waker.vtable(), &raw const LOCAL_ROOT_VTABLE)
-    || ptr::eq(waker.vtable(), &raw const REMOTE_ROOT_VTABLE)
-}
 
 /// Whether `sig` belongs to the calling thread.
 #[inline]

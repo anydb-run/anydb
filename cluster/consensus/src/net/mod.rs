@@ -339,6 +339,16 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Witn
     self.inner.replica.borrow().committed_cfg().clone()
   }
 
+  /// Returns this witness replica's monotonically increasing startup incarnation.
+  pub fn incarnation(&self) -> u64 {
+    self.inner.replica.borrow().incarnation()
+  }
+
+  /// Returns the monotonically increasing committed voter configuration epoch.
+  pub fn cfg_epoch(&self) -> u64 {
+    self.inner.replica.borrow().committed_cfg().cfg_epoch
+  }
+
   /// Returns `true` when this witness node has permanently self-fenced.
   pub fn is_fenced(&self) -> bool {
     self.inner.replica.borrow().is_fenced()

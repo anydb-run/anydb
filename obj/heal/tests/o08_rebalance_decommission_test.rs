@@ -6,7 +6,7 @@ mod common;
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_heal::{
   HealBudget, HealBudgetCfg, HealErr, LocatorSwitch, PoolRebalancer, RebalanceCfg,
-  RebalanceCheckpoint, StoreLocatorSwitch, SwitchCommit,
+  RebalanceCheckpoint, RebalanceTarget, StoreLocatorSwitch, SwitchCommit,
 };
 use anydb_spi_obj::{ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
 use common::SpyMemStore;
@@ -280,11 +280,8 @@ async fn gv1_17_prefix_rebalance_skips_readback_persists_checkpoint_and_paces_bu
 
   let (ckpt1, s1) = reb
     .rebalance_prefix_persisted(
-      &src,
-      &dst,
-      &switch,
+      RebalanceTarget::new(&src, &dst, &switch, "gv1_17/"),
       (&meta, &ckpt_key),
-      "gv1_17/",
       Some(&mut budget),
     )
     .await
@@ -304,11 +301,8 @@ async fn gv1_17_prefix_rebalance_skips_readback_persists_checkpoint_and_paces_bu
 
   let (ckpt2, s2) = reb
     .rebalance_prefix_persisted(
-      &src,
-      &dst,
-      &switch,
+      RebalanceTarget::new(&src, &dst, &switch, "gv1_17/"),
       (&meta, &ckpt_key),
-      "gv1_17/",
       Some(&mut budget),
     )
     .await
@@ -352,14 +346,22 @@ async fn gv1_17_heal_budget_hard_cap_holds_across_batches_and_stream_rebalance()
   });
 
   let s1 = reb
-    .rebalance_prefix_budgeted(&src, &dst, &switch, "gv1_17/cap/", &mut ckpt, &mut budget)
+    .rebalance_prefix_budgeted(
+      RebalanceTarget::new(&src, &dst, &switch, "gv1_17/cap/"),
+      &mut ckpt,
+      &mut budget,
+    )
     .await
     .unwrap();
   assert_eq!(s1.migrated, 1);
   assert_eq!(budget.rebuilt_byte(), 4096);
 
   let s2 = reb
-    .rebalance_prefix_budgeted(&src, &dst, &switch, "gv1_17/cap/", &mut ckpt, &mut budget)
+    .rebalance_prefix_budgeted(
+      RebalanceTarget::new(&src, &dst, &switch, "gv1_17/cap/"),
+      &mut ckpt,
+      &mut budget,
+    )
     .await
     .unwrap();
   assert_eq!(s2.migrated, 0);
@@ -367,7 +369,11 @@ async fn gv1_17_heal_budget_hard_cap_holds_across_batches_and_stream_rebalance()
 
   // Also verify streaming rebalance obeys HealBudget hard limit (`rebuilt_byte` stays <= 6144).
   let s3 = reb
-    .rebalance_stream_budgeted(&src, &dst, &switch, "gv1_17/cap/", &mut ckpt, &mut budget)
+    .rebalance_stream_budgeted(
+      RebalanceTarget::new(&src, &dst, &switch, "gv1_17/cap/"),
+      &mut ckpt,
+      &mut budget,
+    )
     .await
     .unwrap();
   assert_eq!(s3.migrated, 0);
@@ -483,11 +489,8 @@ async fn gv1_17_persisted_checkpoint_survives_budget_stop_and_resumes_without_re
 
   let (ckpt1, s1) = reb
     .rebalance_prefix_persisted(
-      &src,
-      &dst,
-      &switch,
+      RebalanceTarget::new(&src, &dst, &switch, "gv1_17/resume/"),
       (&meta, &ckpt_key),
-      "gv1_17/resume/",
       Some(&mut budget),
     )
     .await
@@ -503,11 +506,8 @@ async fn gv1_17_persisted_checkpoint_survives_budget_stop_and_resumes_without_re
   // pinned at the last completed key instead of rewinding to the prefix start.
   let (ckpt2, s2) = reb
     .rebalance_prefix_persisted(
-      &src,
-      &dst,
-      &switch,
+      RebalanceTarget::new(&src, &dst, &switch, "gv1_17/resume/"),
       (&meta, &ckpt_key),
-      "gv1_17/resume/",
       Some(&mut budget),
     )
     .await
@@ -529,11 +529,8 @@ async fn gv1_17_persisted_checkpoint_survives_budget_stop_and_resumes_without_re
   budget.reset_pass();
   let (ckpt3, s3) = restarted
     .rebalance_prefix_persisted(
-      &src,
-      &dst,
-      &switch,
+      RebalanceTarget::new(&src, &dst, &switch, "gv1_17/resume/"),
       (&meta, &ckpt_key),
-      "gv1_17/resume/",
       Some(&mut budget),
     )
     .await
@@ -551,11 +548,8 @@ async fn gv1_17_persisted_checkpoint_survives_budget_stop_and_resumes_without_re
   budget.reset_pass();
   let (ckpt4, s4) = restarted
     .rebalance_prefix_persisted(
-      &src,
-      &dst,
-      &switch,
+      RebalanceTarget::new(&src, &dst, &switch, "gv1_17/resume/"),
       (&meta, &ckpt_key),
-      "gv1_17/resume/",
       Some(&mut budget),
     )
     .await

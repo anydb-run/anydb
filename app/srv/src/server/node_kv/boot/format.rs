@@ -11,7 +11,8 @@ use hio_exec::sleep;
 
 use super::super::super::{
   node_topo::{
-    DEFAULT_VIRTUAL_SHARD_CNT, ROUTE_ALG_MEMENTO_V1, format::init_format_with_mtls,
+    DEFAULT_VIRTUAL_SHARD_CNT, ROUTE_ALG_MEMENTO_V1,
+    format::{InitFormatArgs, init_format_with_mtls},
     validate_shard_format,
   },
   obj_adapter::NodeObjStore,
@@ -192,13 +193,15 @@ async fn confirm_persisted_format(
   }
   if !topo_seed_li.is_empty() {
     let (shard_count, route_alg_ver) = init_format_with_mtls(
-      topo_seed_li,
-      core_idx,
-      Some(fmt.shard_count),
-      fmt.route_alg_ver,
+      InitFormatArgs {
+        seed_addr_li: topo_seed_li,
+        core_idx,
+        requested_shard_count: Some(fmt.shard_count),
+        route_alg_ver: fmt.route_alg_ver,
+        peer_mtls: cfg.dir_services.peer_mtls.as_ref(),
+        endpoints: cfg.dir_services.advertise_endpoint_li.as_ref(),
+      },
       stop,
-      cfg.dir_services.peer_mtls.as_ref(),
-      cfg.dir_services.advertise_endpoint_li.as_ref(),
     )
     .await?;
     if shard_count != fmt.shard_count || route_alg_ver != fmt.route_alg_ver {
@@ -240,13 +243,15 @@ pub(super) async fn resolve_shard_format(
   }
   let fmt = if !topo_seed_li.is_empty() {
     let (shard_count, route_alg_ver) = init_format_with_mtls(
-      topo_seed_li,
-      core_idx,
-      cfg_shard_count,
-      ROUTE_ALG_MEMENTO_V1,
+      InitFormatArgs {
+        seed_addr_li: topo_seed_li,
+        core_idx,
+        requested_shard_count: cfg_shard_count,
+        route_alg_ver: ROUTE_ALG_MEMENTO_V1,
+        peer_mtls: cfg.dir_services.peer_mtls.as_ref(),
+        endpoints: cfg.dir_services.advertise_endpoint_li.as_ref(),
+      },
       stop,
-      cfg.dir_services.peer_mtls.as_ref(),
-      cfg.dir_services.advertise_endpoint_li.as_ref(),
     )
     .await?;
     ShardFormat {

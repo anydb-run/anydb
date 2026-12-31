@@ -374,7 +374,7 @@ async fn sink_on_bucket_retired_flushes_dirty_and_retires_rollup_idempotently() 
   let budget = TimeoutBudget::empty();
   let abort = AbortSource::new().token();
   let applied =
-    s3_usage::retire_s3_bucket_once(&kv, tid, bucket_id, incarnation, 13, budget, &abort)
+    s3_usage::retire_s3_bucket_once(&kv, (tid, bucket_id, incarnation), 13, budget, &abort)
       .await
       .expect("retire once");
   assert!(!applied, "bucket retirement must be idempotent");

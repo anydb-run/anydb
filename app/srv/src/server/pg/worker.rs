@@ -33,7 +33,7 @@ use super::{
   org_destroy_resume::spawn_gc_recovery_task,
   sched::{OLTP_GROUP, install_default_share},
   topology::WorkerCancel,
-  worker_bg::{finish_worker_exit, spawn_invalidation_loop, spawn_peer_db_loop},
+  worker_bg::{PeerAuthInvalReq, finish_worker_exit, spawn_invalidation_loop, spawn_peer_db_loop},
 };
 #[cfg(feature = "worker_workerd")]
 use crate::role::{worker_limits, worker_refresh_ms};
@@ -108,6 +108,8 @@ where
   pub(super) stat_li: Rc<RefCell<Vec<ServerStat>>>,
   /// Cross-core invalidation feed of this worker.
   pub(super) inv: Option<InvalidationRx>,
+  /// Cross-core synchronous auth-cache invalidation receiver of this worker.
+  pub(super) auth_inval_rx: Option<MAsyncRx<mpmc::Ring<PeerAuthInvalReq>>>,
   /// Multi-core sibling worker channel bus for cross-core `DROP DATABASE`.
   pub(super) peer_db: Option<PeerDbBus>,
   /// First worker core owns the local socket and the admin endpoint.
@@ -169,6 +171,7 @@ where
     stop,
     stat_li,
     mut inv,
+    auth_inval_rx,
     peer_db,
     is_first,
     stop_auth_on_exit,
@@ -223,7 +226,12 @@ where
       task_li.push(spawn_peer_db_loop(Rc::clone(&engine), my_rx, &stop)?);
     }
     if let Some(inv_rx) = inv {
-      task_li.push(spawn_invalidation_loop(Rc::clone(&engine), inv_rx, &stop)?);
+      task_li.push(spawn_invalidation_loop(
+        Rc::clone(&engine),
+        inv_rx,
+        auth_inval_rx,
+        &stop,
+      )?);
     }
     Ok(())
   }

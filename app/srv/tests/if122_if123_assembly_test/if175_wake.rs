@@ -3,6 +3,7 @@ use std::{
   fs,
   io::ErrorKind,
   net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
+  path::Path,
   thread::sleep as std_sleep,
   time::{SystemTime, UNIX_EPOCH},
 };
@@ -12,6 +13,7 @@ use anydb_spi_obj::{ObjErr, ObjKey, ObjStore};
 use anydb_spi_type::{EngineId, Epoch, NodeId, TenantId};
 use anydb_spi_worker::{FnPath, TriggerEvent};
 use anydb_srv::{
+  config::DaemonCfg,
   role::{CompiledRoleMask, NodeRole, ResolvedRoles, validate_node_roles},
   server::{
     kv_adapter::NodeKvBackend,
@@ -69,6 +71,29 @@ fn outbox_probe_key(tid: TenantId) -> Vec<u8> {
 
 fn peer_offset(base: SocketAddr, off: u16) -> SocketAddr {
   SocketAddr::new(base.ip(), base.port() + off)
+}
+
+fn s3_client_cfg(
+  seed_dir: &Path,
+  node_id: u64,
+  kv_peer_li: Vec<SocketAddr>,
+  obj_peer_li: Vec<SocketAddr>,
+) -> TestResult<(DaemonCfg, ResolvedRoles)> {
+  let mut cli_cfg = node_cfg(seed_dir, vec![NodeRole::S3])?;
+  cli_cfg.engine.shared.node_id = Some(node_id);
+  cli_cfg.engine.shared.data_dir = None;
+  cli_cfg.node.peer_listen = None;
+  cli_cfg.node.kv_peer_li = kv_peer_li;
+  cli_cfg.node.obj_peer_li = obj_peer_li;
+  cli_cfg.node.s3_listen = Some(SocketAddr::new(
+    IpAddr::V4(Ipv4Addr::LOCALHOST),
+    free_tcp_port()?,
+  ));
+  let cli_roles = ResolvedRoles {
+    s3: true,
+    ..ResolvedRoles::default()
+  };
+  Ok((cli_cfg, cli_roles))
 }
 
 fn parse_prometheus_counter(body: &str, metric: &str) -> Option<u64> {
@@ -308,20 +333,7 @@ fn if175_local_kv_obj_worker_idle_wakes_on_client_commit_and_runs_earlier_first(
       assert!(deploy_resp.contains("\"etag\":\""), "{deploy_resp}");
 
       let seed_dir = unique_dir("if175_local_cli")?;
-      let mut cli_cfg = node_cfg(&seed_dir, vec![NodeRole::S3])?;
-      cli_cfg.engine.shared.node_id = Some(91);
-      cli_cfg.engine.shared.data_dir = None;
-      cli_cfg.node.peer_listen = None;
-      cli_cfg.node.kv_peer_li = vec![kv_addr];
-      cli_cfg.node.obj_peer_li = vec![obj_addr];
-      cli_cfg.node.s3_listen = Some(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        free_tcp_port()?,
-      ));
-      let cli_roles = ResolvedRoles {
-        s3: true,
-        ..ResolvedRoles::default()
-      };
+      let (cli_cfg, cli_roles) = s3_client_cfg(&seed_dir, 91, vec![kv_addr], vec![obj_addr])?;
 
       let mut client = Client::new("if175 client")?;
       let obj = client.obj(&cli_cfg, cli_roles)?;
@@ -523,20 +535,7 @@ fn if175_local_kv_obj_worker_handoff_zero_old_claims_and_reacquire_wakes() -> Te
       let deploy_resp = deploy_worker_http(admin1, &if175_bundle_json(7), &tok1)?;
       assert!(deploy_resp.contains("\"etag\":\""), "{deploy_resp}");
 
-      let mut cli_cfg = node_cfg(&seed_dir, vec![NodeRole::S3])?;
-      cli_cfg.engine.shared.node_id = Some(92);
-      cli_cfg.engine.shared.data_dir = None;
-      cli_cfg.node.peer_listen = None;
-      cli_cfg.node.kv_peer_li = vec![kv1, kv2];
-      cli_cfg.node.obj_peer_li = vec![obj1];
-      cli_cfg.node.s3_listen = Some(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        free_tcp_port()?,
-      ));
-      let cli_roles = ResolvedRoles {
-        s3: true,
-        ..ResolvedRoles::default()
-      };
+      let (cli_cfg, cli_roles) = s3_client_cfg(&seed_dir, 92, vec![kv1, kv2], vec![obj1])?;
 
       let mut client = Client::new("if175 handoff client")?;
       let obj = client.obj(&cli_cfg, cli_roles)?;
@@ -694,20 +693,7 @@ fn if175_local_kv_obj_worker_repeated_idle_wake_stress() -> TestResult {
       assert!(deploy_resp.contains("\"etag\":\""), "{deploy_resp}");
 
       let seed_dir = unique_dir("if175_stress_cli")?;
-      let mut cli_cfg = node_cfg(&seed_dir, vec![NodeRole::S3])?;
-      cli_cfg.engine.shared.node_id = Some(93);
-      cli_cfg.engine.shared.data_dir = None;
-      cli_cfg.node.peer_listen = None;
-      cli_cfg.node.kv_peer_li = vec![kv_addr];
-      cli_cfg.node.obj_peer_li = vec![obj_addr];
-      cli_cfg.node.s3_listen = Some(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        free_tcp_port()?,
-      ));
-      let cli_roles = ResolvedRoles {
-        s3: true,
-        ..ResolvedRoles::default()
-      };
+      let (cli_cfg, cli_roles) = s3_client_cfg(&seed_dir, 93, vec![kv_addr], vec![obj_addr])?;
 
       let mut client = Client::new("if175 stress client")?;
       let obj = client.obj(&cli_cfg, cli_roles)?;

@@ -16,8 +16,10 @@ async fn publish_compaction_large_manifest_linear_set_verification() {
     sst_li.push(SstMeta::new(
       id,
       u8::from(id > 1_000),
-      format!("k:{id:08}").into_bytes(),
-      format!("k:{id:08}").into_bytes(),
+      (
+        format!("k:{id:08}").into_bytes(),
+        format!("k:{id:08}").into_bytes(),
+      ),
       4096,
       32,
       FilterKeyDomain::FullKey,
@@ -59,8 +61,7 @@ async fn publish_compaction_large_manifest_linear_set_verification() {
   let output_meta = SstMeta::new(
     10_001,
     1,
-    built.min_key,
-    built.max_key,
+    (built.min_key, built.max_key),
     built.bytes.len() as u64,
     built.entry_cnt,
     FilterKeyDomain::FullKey,
@@ -97,8 +98,7 @@ async fn publish_compaction_large_manifest_linear_set_verification() {
   let second_out = SstMeta::new(
     10_002,
     1,
-    b"k:00000500".to_vec(),
-    b"k:00000500".to_vec(),
+    (b"k:00000500".to_vec(), b"k:00000500".to_vec()),
     1024,
     1,
     FilterKeyDomain::FullKey,

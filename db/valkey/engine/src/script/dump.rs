@@ -19,7 +19,7 @@ use ihash::{HashSet, HashSetExt};
 
 use crate::{
   Failure, Result, Session, meter,
-  script::{LibraryHost, function_failure, require_function_write},
+  script::{LibraryHost, function_failure, require_function_write, with_shared_lua_env},
   storage::{Batch, SYNTAX},
 };
 
@@ -179,7 +179,7 @@ pub(crate) async fn compile_library_source(
   abort: &AbortToken,
   timeout: TimeoutBudget,
 ) -> Result<CompiledLibrary> {
-  let mut vm = LuaVm::with_host(LibraryHost);
+  let mut vm = with_shared_lua_env(|shared| LuaVm::with_shared_env(shared, LibraryHost));
   vm.set_timeout(timeout);
   vm.compile_function(src, abort)
     .await

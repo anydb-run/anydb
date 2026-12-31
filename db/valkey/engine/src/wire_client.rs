@@ -199,12 +199,12 @@ fn resolve_err_msg(err: ResolveErr) -> &'static [u8] {
   }
 }
 
-fn write_err(out: &mut LocalBufMut, gate: &mut ReplyGate, msg: &[u8]) -> proto::Result<()> {
+fn write_err(out: &mut LocalBufMut, gate: &mut ReplyGate, msg: &[u8]) -> proto::Result<usize> {
+  let before = out.len();
   if !gate.is_suppressed() {
     put_error(out, msg)?;
   }
-  gate.finish_cmd();
-  Ok(())
+  Ok(gate.finish_output(out, before))
 }
 
 /// Clears session state for `RESET` while preserving the connection's `client_id`.
@@ -234,8 +234,7 @@ fn route_client<P, K>(
 ) -> proto::Result<Result<usize, usize>> {
   let version = active.session.version;
   let Some(sub_arg) = args.first() else {
-    write_err(out, gate, ERR_SYNTAX)?;
-    return Ok(Ok(0));
+    return Ok(Ok(write_err(out, gate, ERR_SYNTAX)?));
   };
   let sub = sub_arg.as_bytes();
   let sub_args = &args[1..];
@@ -243,23 +242,20 @@ fn route_client<P, K>(
     let tcmd = match TrackingCmd::resolve(b"CLIENT", Some(sub), args.len()) {
       Ok(cmd) => cmd,
       Err(err) => {
-        write_err(out, gate, resolve_err_msg(err))?;
-        return Ok(Ok(0));
+        return Ok(Ok(write_err(out, gate, resolve_err_msg(err))?));
       }
     };
     match tracking::run_cmd(&active.tracking, tcmd, sub_args) {
       Ok(reply) => reply,
       Err(err) => {
-        write_err(out, gate, &err.to_wire_bytes())?;
-        return Ok(Ok(0));
+        return Ok(Ok(write_err(out, gate, &err.to_wire_bytes())?));
       }
     }
   } else if sub.eq_ignore_ascii_case(b"UNBLOCK") {
     match blocking::run_client_unblock(&ctx.waiters, session_head(&active.session), sub_args) {
       Ok(reply) => reply,
       Err(err) => {
-        write_err(out, gate, err.to_string().as_bytes())?;
-        return Ok(Ok(0));
+        return Ok(Ok(write_err(out, gate, err.to_string().as_bytes())?));
       }
     }
   } else {
@@ -271,8 +267,7 @@ fn route_client<P, K>(
     match client_dispatch(client, args, info_ctx) {
       Ok(reply) => reply,
       Err(err) => {
-        write_err(out, gate, err.wire_bytes())?;
-        return Ok(Ok(0));
+        return Ok(Ok(write_err(out, gate, err.wire_bytes())?));
       }
     }
   };
@@ -293,12 +288,10 @@ fn route_pubsub<P, K>(
   let pcmd = match PubSubCmd::resolve(name, sub, args.len()) {
     Ok(pcmd) => pcmd,
     Err(ResolveErr::Syntax) => {
-      write_err(out, gate, ERR_SYNTAX)?;
-      return Ok(Ok(0));
+      return Ok(Ok(write_err(out, gate, ERR_SYNTAX)?));
     }
     Err(err) => {
-      write_err(out, gate, resolve_err_msg(err))?;
-      return Ok(Ok(0));
+      return Ok(Ok(write_err(out, gate, resolve_err_msg(err))?));
     }
   };
   let sub_args = if name.eq_ignore_ascii_case(b"PUBSUB") {
@@ -329,10 +322,7 @@ fn route_pubsub<P, K>(
       let emitted = gate.finish_output(out, before);
       Ok(Ok(emitted))
     }
-    Err(err) => {
-      write_err(out, gate, err.wire_message().as_bytes())?;
-      Ok(Ok(0))
-    }
+    Err(err) => Ok(Ok(write_err(out, gate, err.wire_message().as_bytes())?)),
   }
 }
 
@@ -367,16 +357,24 @@ pub(super) fn try_route_conn<P, K>(
     && !pubsub::is_allowed_in_subscribed_mode(active.session.version, name)
   {
     let msg = pubsub::subscribed_mode_err(name);
-    write_err(state.out, state.gate, &msg)?;
+    let emitted = write_err(state.out, state.gate, &msg)?;
+    state.usage.prepare(&active.session);
+    state.usage.add_bytes(read_len, emitted as u64);
     return Ok(RouteOutcome::Handled(ConnAction::Continue));
   }
+  let before = state.out.len();
   if let Some(action) = exec_conn_cmd(cmd, state.login.is_some(), state.gate, state.out)? {
+    if let Some(active) = state.login.as_ref() {
+      let emitted = state.out.len().saturating_sub(before);
+      state.usage.prepare(&active.session);
+      state.usage.add_bytes(read_len, emitted as u64);
+    }
     if matches!(action, ConnAction::Reset) {
       reset_login(state.login, state.client, state.usage);
     }
     return Ok(RouteOutcome::Handled(action));
   }
-  if state.login.is_none() {
+  let Some(active) = state.login.as_ref() else {
     if !name.eq_ignore_ascii_case(b"AUTH") && !name.eq_ignore_ascii_case(b"HELLO") {
       if !state.gate.is_suppressed() {
         put_noauth(state.out)?;
@@ -385,12 +383,8 @@ pub(super) fn try_route_conn<P, K>(
       return Ok(RouteOutcome::Handled(ConnAction::Continue));
     }
     return Ok(RouteOutcome::PassThrough);
-  }
+  };
   if name.eq_ignore_ascii_case(b"CLIENT") {
-    let active = match state.login.as_ref() {
-      Some(active) => active,
-      None => return Ok(RouteOutcome::Handled(ConnAction::Continue)),
-    };
     state.usage.prepare(&active.session);
     state.usage.add_bytes(read_len, 0);
     return match route_client(ctx, active, state.client, cmd.rest(), state.gate, state.out)? {
@@ -402,10 +396,6 @@ pub(super) fn try_route_conn<P, K>(
     };
   }
   if is_pubsub_name(name) {
-    let active = match state.login.as_ref() {
-      Some(active) => active,
-      None => return Ok(RouteOutcome::Handled(ConnAction::Continue)),
-    };
     state.usage.prepare(&active.session);
     state.usage.add_bytes(read_len, 0);
     return match route_pubsub(ctx, active, cmd, state.gate, state.out)? {

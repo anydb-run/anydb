@@ -15,15 +15,15 @@ use anydb_net::Shutdown;
 use anydb_rel_sys::TenantChildRow;
 #[cfg(feature = "role-sql")]
 use anydb_spi_kv::KvStore;
-#[cfg(feature = "role-sql")]
-use anydb_spi_rel::{
-  RelErr, RelRow, RelScan, RelTxn, RowBatch, RowRange, ShardKey, decode_static_row_at,
-};
+#[cfg(any(feature = "role-kv", feature = "role-sql"))]
+use anydb_spi_rel::RelErr;
 #[cfg(feature = "role-kv")]
 use anydb_spi_rel::{
-  colocated_row_prefix, decode_kv_key, match_row_key, next_shard_prefix,
+  RelResult, colocated_row_prefix, decode_kv_key, match_row_key, next_shard_prefix,
   rel_colocated_domain_range, shard_prefix_of,
 };
+#[cfg(feature = "role-sql")]
+use anydb_spi_rel::{RelRow, RelScan, RelTxn, RowBatch, RowRange, ShardKey, decode_static_row_at};
 #[cfg(any(feature = "role-kv", feature = "role-sql"))]
 use anydb_spi_tenant::EngineChain;
 #[cfg(any(
@@ -81,7 +81,7 @@ type Hub2 = EngineLink<anydb_mail_core::MailEngineAdapter, Hub1>;
 type Hub2 = Hub1;
 
 /// Static compile-time engine chain shared by protocol services (`S3`, `DNS`, `MAIL`).
-pub type ServiceEngineChain = anydb_spi_tenant::EngineLink<anydb_spi_tenant::ValkeyAdapter,Hub2>;
+pub type ServiceEngineChain = anydb_spi_tenant::EngineLink<anydb_spi_tenant::ValkeyAdapter, Hub2>;
 
 /// Static [`EngineHub`] registering compiled service-plane engine adapters.
 pub type ServiceEngineHub = EngineHub<ServiceEngineChain>;
@@ -124,28 +124,24 @@ pub fn node_engine_hub() -> NodeEngineHub {
 const SHARD_TENANT_SCAN_BATCH: usize = 64;
 
 #[cfg(feature = "role-kv")]
-fn next_scan_cursor(last_key: &[u8]) -> Option<Vec<u8>> {
-  let advance = || {
+fn next_scan_cursor(last_key: &[u8]) -> RelResult<Vec<u8>> {
+  let shard_prefix = shard_prefix_of(last_key)
+    .ok_or_else(|| RelErr::Internal(Box::from("colocated key missing valid shard prefix")))?;
+  let shard = shard_prefix
+    .get(2..)
+    .ok_or_else(|| RelErr::Internal(Box::from("colocated shard prefix truncated")))?;
+  let Some(decoded) = decode_kv_key(last_key)? else {
     let mut next = last_key.to_vec();
     next.push(0);
-    next
-  };
-  let Some(shard_prefix) = shard_prefix_of(last_key) else {
-    return Some(advance());
-  };
-  let shard = shard_prefix.get(2..)?;
-  let Some(decoded) = decode_kv_key(last_key).ok().flatten() else {
-    return Some(advance());
+    return Ok(next);
   };
   let resource_table = sys_table_id::RESOURCE;
   let table = decoded.table();
   if table < resource_table || (table == resource_table && !decoded.is_row()) {
-    colocated_row_prefix(shard, resource_table).ok()
-  } else if table == resource_table {
-    // Skip the remaining resource rows of this shard instead of advancing one byte at a time.
-    next_shard_prefix(shard).ok()
+    colocated_row_prefix(shard, resource_table)
   } else {
-    next_shard_prefix(shard).ok()
+    // Skip the remaining resource rows and trailing tables of this shard instead of advancing one byte at a time.
+    next_shard_prefix(shard)
   }
 }
 
@@ -346,12 +342,19 @@ async fn recover_shard_pass<H: EngineChain>(
         ShardRecoveryStatus::Complete
       };
     }
-    let Some(next) = pairs.last().and_then(|(k, _)| next_scan_cursor(k)) else {
+    let Some((last_key, _)) = pairs.last() else {
       return if unsettled {
         ShardRecoveryStatus::Deferred
       } else {
         ShardRecoveryStatus::Complete
       };
+    };
+    let next = match next_scan_cursor(last_key) {
+      Ok(next) => next,
+      Err(err) => {
+        log::warn!("shard {shard_id} core {core_idx} resource scan cursor failed: {err}");
+        return ShardRecoveryStatus::Deferred;
+      }
     };
     if next.as_slice() >= end.as_slice() {
       return if unsettled {

@@ -5,11 +5,14 @@ use fearless_simd::{Level, Simd, SimdBase, SimdMask, dispatch, u8x32};
 /// Minimum input length (4 KiB) that triggers SIMD byte-distribution sampling.
 pub const ENTROPY_PROBE_MIN_BYTES: usize = 4096;
 
-/// Sample window size (4 KiB) inspected at the head of large inputs.
+/// Sample window size (4 KiB) inspected across large inputs.
 pub const ENTROPY_SAMPLE_BYTES: usize = 4096;
 
-/// Stage-1 early-exit prefix size (512 B) screened before inspecting the full 4 KiB window.
+/// Stage-1 early-exit prefix size (512 B) screened before inspecting the full 4 KiB sample.
 const ENTROPY_FAST_STAGE_BYTES: usize = 512;
+
+/// Per-window sample size (1 KiB) used across head, middle, and tail for inputs > 4 KiB.
+const ENTROPY_MULTI_WINDOW_BYTES: usize = ENTROPY_SAMPLE_BYTES / 4;
 
 /// Outcome of magic-byte and SIMD entropy probing on an input payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +150,9 @@ fn hist_stats(hist: &[u16; 256]) -> (u16, u16) {
 ///
 /// Inputs shorter than [`ENTROPY_PROBE_MIN_BYTES`] skip statistical sampling
 /// and only check incompressible magic headers. Large inputs run a 512 B SIMD
-/// Stage-1 fast exit before scanning the remaining sample window.
+/// Stage-1 fast exit before scanning either the remaining prefix (for inputs
+/// up to [`ENTROPY_SAMPLE_BYTES`]) or four evenly spaced 1 KiB windows across
+/// head, middle, and tail totaling [`ENTROPY_SAMPLE_BYTES`].
 pub fn probe_entropy(data: &[u8]) -> EntropyReport {
   if has_incompressible_magic(data) {
     return EntropyReport {
@@ -166,14 +171,19 @@ pub fn probe_entropy(data: &[u8]) -> EntropyReport {
     };
   }
 
-  let sample_len = data.len().min(ENTROPY_SAMPLE_BYTES);
-  let sample = &data[..sample_len];
-  let stage1_len = sample_len.min(ENTROPY_FAST_STAGE_BYTES);
   let mut hist = [0_u16; 256];
   let level = Level::new();
 
-  let same_adj_1 =
-    dispatch!(level, simd => simd_scan_range(simd, sample, 0, stage1_len, &mut hist));
+  let same_adj_1 = dispatch!(
+    level,
+    simd => simd_scan_range(
+      simd,
+      &data[..ENTROPY_FAST_STAGE_BYTES],
+      0,
+      ENTROPY_FAST_STAGE_BYTES,
+      &mut hist,
+    )
+  );
   let (unique_1, max_freq_1) = hist_stats(&hist);
   if unique_1 < 180 || same_adj_1 >= 24 {
     return EntropyReport {
@@ -184,8 +194,39 @@ pub fn probe_entropy(data: &[u8]) -> EntropyReport {
     };
   }
 
-  let same_adj = same_adj_1
-    + dispatch!(level, simd => simd_scan_range(simd, sample, stage1_len, sample_len, &mut hist));
+  let (sample_len, same_adj_rest) = if data.len() <= ENTROPY_SAMPLE_BYTES {
+    let sample_len = data.len();
+    let rest = dispatch!(
+      level,
+      simd => simd_scan_range(
+        simd,
+        &data[..sample_len],
+        ENTROPY_FAST_STAGE_BYTES,
+        sample_len,
+        &mut hist,
+      )
+    );
+    (sample_len, rest)
+  } else {
+    // Sample 4 non-overlapping 1 KiB windows (head, mid1, mid2, tail) totaling 4096 B
+    // so an incompressible prefix followed by a compressible body does not bypass compression.
+    let win = ENTROPY_MULTI_WINDOW_BYTES;
+    let span = data.len() - win;
+    let step = span / 3;
+    let head = &data[..win];
+    let mid1 = &data[step..step + win];
+    let mid2 = &data[step * 2..step * 2 + win];
+    let tail = &data[span..];
+    let rest = dispatch!(level, simd => {
+      simd_scan_range(simd, head, ENTROPY_FAST_STAGE_BYTES, win, &mut hist)
+        + simd_scan_range(simd, mid1, 0, win, &mut hist)
+        + simd_scan_range(simd, mid2, 0, win, &mut hist)
+        + simd_scan_range(simd, tail, 0, win, &mut hist)
+    });
+    (ENTROPY_SAMPLE_BYTES, rest)
+  };
+
+  let same_adj = same_adj_1 + same_adj_rest;
   let (unique_bytes, max_freq) = hist_stats(&hist);
 
   // Uniform random 4 KiB bytes have ~255-256 unique symbols, max_freq ~ 32 (< 85),

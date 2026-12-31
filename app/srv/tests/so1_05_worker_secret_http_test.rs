@@ -70,28 +70,32 @@ mod so1_05_http {
       .unwrap_or(0)
   }
 
-  async fn issue_tenant_token(
-    plane: &TenantPlane<MemKvStore>,
+  struct TenantTokenSpec<'a> {
     tenant_id: TenantId,
     principal_id: PrincipalId,
     engine_mask: EngineMask,
     cap_mask: CapMask,
-    label: &str,
+    label: &'a str,
     expires_ms: Option<u64>,
+  }
+
+  async fn issue_tenant_token(
+    plane: &TenantPlane<MemKvStore>,
+    spec: TenantTokenSpec<'_>,
   ) -> TestResult<(u64, String)> {
     let issued = plane
       .issue_api_token(ApiTokenIssueReq {
-        tenant_id,
-        caller_principal_id: principal_id,
+        tenant_id: spec.tenant_id,
+        caller_principal_id: spec.principal_id,
         caller_scope: None,
         caller_engine_mask: None,
         caller_resource_id: None,
-        principal_id: Some(principal_id),
-        label,
-        engine_mask,
-        cap_mask,
+        principal_id: Some(spec.principal_id),
+        label: spec.label,
+        engine_mask: spec.engine_mask,
+        cap_mask: spec.cap_mask,
         resource_id: None,
-        expires_ms,
+        expires_ms: spec.expires_ms,
       })
       .await?;
     Ok((issued.credential_id, issued.token))
@@ -265,32 +269,38 @@ mod so1_05_http {
       let pg_engine_mask = EngineMask::from_raw(1_u64 << EngineId::PG.get());
       let (_, tok_a) = issue_tenant_token(
         &auth_plane,
-        tid_a,
-        p_a_id,
-        worker_engine_mask,
-        CapMask::TENANT_ADMIN,
-        "tenant-a",
-        None,
+        TenantTokenSpec {
+          tenant_id: tid_a,
+          principal_id: p_a_id,
+          engine_mask: worker_engine_mask,
+          cap_mask: CapMask::TENANT_ADMIN,
+          label: "tenant-a",
+          expires_ms: None,
+        },
       )
       .await?;
       let (_, tok_b) = issue_tenant_token(
         &auth_plane,
-        tid_b,
-        p_b_id,
-        worker_engine_mask,
-        CapMask::TENANT_ADMIN,
-        "tenant-b",
-        None,
+        TenantTokenSpec {
+          tenant_id: tid_b,
+          principal_id: p_b_id,
+          engine_mask: worker_engine_mask,
+          cap_mask: CapMask::TENANT_ADMIN,
+          label: "tenant-b",
+          expires_ms: None,
+        },
       )
       .await?;
       let (dis_credential_id, tok_dis) = issue_tenant_token(
         &auth_plane,
-        tid_a,
-        p_a_id,
-        worker_engine_mask,
-        CapMask::TENANT_ADMIN,
-        "disabled",
-        None,
+        TenantTokenSpec {
+          tenant_id: tid_a,
+          principal_id: p_a_id,
+          engine_mask: worker_engine_mask,
+          cap_mask: CapMask::TENANT_ADMIN,
+          label: "disabled",
+          expires_ms: None,
+        },
       )
       .await?;
       assert!(
@@ -307,33 +317,39 @@ mod so1_05_http {
       );
       let (_, tok_exp) = issue_tenant_token(
         &auth_plane,
-        tid_a,
-        p_a_id,
-        worker_engine_mask,
-        CapMask::TENANT_ADMIN,
-        "expired",
-        Some(current_unix_ms().saturating_add(500)),
+        TenantTokenSpec {
+          tenant_id: tid_a,
+          principal_id: p_a_id,
+          engine_mask: worker_engine_mask,
+          cap_mask: CapMask::TENANT_ADMIN,
+          label: "expired",
+          expires_ms: Some(current_unix_ms().saturating_add(500)),
+        },
       )
       .await?;
       let (_, tok_other_scope) = issue_tenant_token(
         &auth_plane,
-        tid_a,
-        p_a_id,
-        pg_engine_mask,
-        CapMask::TENANT_ADMIN,
-        "pg-admin",
-        None,
+        TenantTokenSpec {
+          tenant_id: tid_a,
+          principal_id: p_a_id,
+          engine_mask: pg_engine_mask,
+          cap_mask: CapMask::TENANT_ADMIN,
+          label: "pg-admin",
+          expires_ms: None,
+        },
       )
       .await?;
       let root_principal = PrincipalId::new(1).ok_or("invalid root principal")?;
       let (_, admin_token) = issue_tenant_token(
         &auth_plane,
-        TenantId::ROOT,
-        root_principal,
-        worker_engine_mask,
-        CapMask::from_raw(CAP_CLUSTER_ADMIN | CAP_TENANT_ADMIN),
-        "platform-admin",
-        None,
+        TenantTokenSpec {
+          tenant_id: TenantId::ROOT,
+          principal_id: root_principal,
+          engine_mask: worker_engine_mask,
+          cap_mask: CapMask::from_raw(CAP_CLUSTER_ADMIN | CAP_TENANT_ADMIN),
+          label: "platform-admin",
+          expires_ms: None,
+        },
       )
       .await?;
       let mut tampered = tok_a.clone();

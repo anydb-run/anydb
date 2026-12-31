@@ -44,8 +44,8 @@ use hio_rpc::{CallOpts, RpcClient, RpcErr};
 
 use crate::common::{
   RoleCfgOpts, assert_confirmed_no_duplicate, assert_witness_members_unchanged, free_peer_block,
-  http_req, peer_off, reconcile_uncertain_writes, role_cfg, send_uds_init_single, unique_dir,
-  wait_healthz_status, wait_shard_fence_retry,
+  peer_off, reconcile_uncertain_writes, role_cfg, send_uds_init_single, unique_dir,
+  wait_healthz_status, wait_shard_fence_retry, wait_witness_uds_ready,
 };
 
 #[test]
@@ -158,8 +158,7 @@ fn if37_c_three_kv_nodes_heartbeat_timeout_and_isolation() {
       obj_peers: vec![o9],
       uds: None,
     });
-    let (aw_li, a9, a10, a11, a12) = (
-      [cw1.admin_listen, cw2.admin_listen, cw3.admin_listen],
+    let (a9, a10, a11, a12) = (
       c9.admin_listen,
       c10.admin_listen,
       c11.admin_listen,
@@ -195,27 +194,15 @@ fn if37_c_three_kv_nodes_heartbeat_timeout_and_isolation() {
       .stack_size(8 * 1024 * 1024)
       .spawn(move || run_generic_topology_until_unpinned(cw3, sw3_rx))
       .unwrap();
-    let aw_tok = [
-      (aw_li[0], send_uds_init_single(&dw1.join("admin.sock"))),
-      (aw_li[1], send_uds_init_single(&dw2.join("admin.sock"))),
-      (aw_li[2], send_uds_init_single(&dw3.join("admin.sock"))),
+    let w_uds = [
+      dw1.join("admin.sock"),
+      dw2.join("admin.sock"),
+      dw3.join("admin.sock"),
     ];
-    for (a, tok) in &aw_tok {
-      for _ in 0..240 {
-        if http_req(
-          *a,
-          &format!(
-            "GET /api/v1/witness/status HTTP/1.1\r\nHost: {a}\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
-          ),
-        )
-        .is_ok_and(|s| s.contains("\"member_li\":[1,2,3]"))
-        {
-          break;
-        }
-        std_sleep(Duration::from_millis(50));
-      }
+    for (sock, handle) in w_uds.iter().zip([&hw1, &hw2, &hw3]) {
+      wait_witness_uds_ready(sock, handle, 480);
     }
-    assert_witness_members_unchanged(&aw_tok);
+    assert_witness_members_unchanged(&w_uds);
     let h9 = ThreadBuilder::new()
       .stack_size(8 * 1024 * 1024)
       .spawn(move || run_generic_topology_until_unpinned(c9, s9_rx))
@@ -243,7 +230,7 @@ fn if37_c_three_kv_nodes_heartbeat_timeout_and_isolation() {
         && wait_healthz_status(a12, "HTTP/1.1 200", 240),
       "all 3 pure KV nodes ready"
     );
-    assert_witness_members_unchanged(&aw_tok);
+    assert_witness_members_unchanged(&w_uds);
 
     struct Ready3 {
       target_sid: u64,
@@ -562,7 +549,7 @@ fn if37_c_three_kv_nodes_heartbeat_timeout_and_isolation() {
       }
       std_sleep(Duration::from_millis(20));
     };
-    assert_witness_members_unchanged(&aw_tok);
+    assert_witness_members_unchanged(&w_uds);
 
     // Stop node 11 without drain -> heartbeat timeout auto MarkDown + proactive survivor takeover (< 20s, zero 30s QUIC hang).
     drop(s11_tx);
@@ -657,7 +644,7 @@ fn if37_c_three_kv_nodes_heartbeat_timeout_and_isolation() {
       .unwrap();
     assert!(!hb_resp.ok, "heartbeat for Down member must be rejected: {hb_resp:?}");
   }));
-    assert_witness_members_unchanged(&aw_tok);
+    assert_witness_members_unchanged(&w_uds);
 
     let a11_b = c11_rejoin.admin_listen;
     let (s11b_tx, s11b_rx) = mpmc::null_async();
@@ -669,14 +656,14 @@ fn if37_c_three_kv_nodes_heartbeat_timeout_and_isolation() {
       wait_healthz_status(a11_b, "HTTP/1.1 200", 240),
       "rejoined node 11 ready"
     );
-    assert_witness_members_unchanged(&aw_tok);
+    assert_witness_members_unchanged(&w_uds);
     let _ = rejoined_tx.try_send(());
     while done_rx.try_recv().is_err() {
       assert!(!cli_h.is_finished(), "client thread panicked early");
       std_sleep(Duration::from_millis(30));
     }
     cli_h.join().unwrap();
-    assert_witness_members_unchanged(&aw_tok);
+    assert_witness_members_unchanged(&w_uds);
 
     // Stop KV nodes first so their drain probes still reach live witnesses.
     drop((s11b_tx, s12_tx, s10_tx, s9_tx));

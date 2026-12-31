@@ -13,6 +13,9 @@ use crate::{
 /// Default MemTable flush threshold (16 MiB) aligned with object-store SST sizing.
 pub const DEFAULT_MEMTABLE_MAX_BYTE: usize = 16 * 1024 * 1024;
 
+/// Default maximum encoded byte size per flushed L0 SST (`256 MiB` unless bounded by backend).
+pub const DEFAULT_SST_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Upper bound on MemTable flush threshold (512 MiB), leaving headroom below the `u32` arena cap.
 const MAX_MEMTABLE_MAX_BYTE: usize = 512 * 1024 * 1024;
 
@@ -184,6 +187,8 @@ pub struct LsmCfg {
   pub epoch: Epoch,
   /// Active MemTable byte threshold triggering immutable freeze.
   pub memtable_max_byte: usize,
+  /// Maximum encoded byte size per flushed L0 SST (clamped by `ObjStore::max_stream_obj_bytes`).
+  pub sst_max_bytes: u64,
   /// Target SST data block size (`4 KiB..=64 KiB`).
   pub block_size_byte: usize,
   /// Default commit durability mode.
@@ -218,6 +223,7 @@ impl LsmCfg {
       scope: Box::from(format!("shard:{shard_id}")),
       epoch,
       memtable_max_byte: DEFAULT_MEMTABLE_MAX_BYTE,
+      sst_max_bytes: DEFAULT_SST_MAX_BYTES,
       block_size_byte: DEFAULT_BLOCK_SIZE,
       durability: DurabilityMode::AsyncBatch,
       wal_group_max_bytes: 64 * 1024,
@@ -250,6 +256,9 @@ impl LsmCfg {
       return Err(LsmErr::InvalidCfg(
         format!("memtable_max_byte must be in 1..={MAX_MEMTABLE_MAX_BYTE}").into(),
       ));
+    }
+    if self.sst_max_bytes == 0 {
+      return Err(LsmErr::InvalidCfg(Box::from("sst_max_bytes must be > 0")));
     }
     if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&self.block_size_byte) {
       return Err(LsmErr::InvalidCfg(

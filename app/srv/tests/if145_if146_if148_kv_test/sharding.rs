@@ -33,7 +33,7 @@ use crate::common::{
   normalize_claims_by_ring, peer_offset, rpc_connect_block, send_uds_init, send_witness_uds,
   shard_ctrl_rpc, shard_ctrl_rpc_live, spawn_8m, spawn_node, try_shard_ctrl_rpc, unique_dir,
   wait_data_node_rejoined, wait_data_nodes_active, wait_healthz, wait_startup_claims_ready,
-  wait_witness_ready, witness_cfg, write_shard_values,
+  wait_witness_ready, witness_cfg, witness_spec, write_shard_values,
 };
 
 #[test]
@@ -490,7 +490,7 @@ fn if146_startup_claims_independent_of_voting_and_converge_without_init_list() {
       let mut cl = TestCluster::new();
       let [pw, p1, p2] = from_fn(|_| free_peer_block());
       let w = peer_offset(pw, 2);
-      cl.add_witness(101, "146a_w1", pw, vec![(101, w)], false, SC8);
+      cl.add_witness(101, "146a_w1", pw, witness_spec(vec![(101, w)], false, SC8));
       let s1 = data_spec(vec![(101, w)], vec![w], vec![], SC8);
       cl.add_data("146a_d1", 1, p1, s1);
       let s2 = data_spec(vec![(101, w)], vec![w, p1], vec![peer_offset(p1, 1)], SC8);
@@ -505,7 +505,7 @@ fn if146_startup_claims_independent_of_voting_and_converge_without_init_list() {
       let [w1, w2, w3] = [pw1, pw2, pw3].map(|p| peer_offset(p, 2));
       let wp = vec![(101, w1), (102, w2), (103, w3)];
       for (id, base) in [(101, pw1), (102, pw2), (103, pw3)] {
-        cl.add_witness(id, "146a_w2", base, wp.clone(), false, SC8);
+        cl.add_witness(id, "146a_w2", base, witness_spec(wp.clone(), false, SC8));
       }
       let d1s = data_spec(wp.clone(), vec![w1, w2], vec![], SC8);
       cl.add_data("146a_d1b", 1, p1, d1s);
@@ -524,7 +524,12 @@ fn if146_startup_claims_independent_of_voting_and_converge_without_init_list() {
         let mut peers = vec![(1, w1), (2, w2)];
         if with_third {
           peers.push((3, w3));
-          cl.add_witness(3, "146a_co3_w3", p3, peers.clone(), false, SC8);
+          cl.add_witness(
+            3,
+            "146a_co3_w3",
+            p3,
+            witness_spec(peers.clone(), false, SC8),
+          );
         }
         if reverse {
           peers.reverse();
@@ -547,8 +552,8 @@ fn if146_startup_claims_independent_of_voting_and_converge_without_init_list() {
       let peers = vec![(2, w2), (3, w3), (4, w4)];
       let learner = roles_spec(vec![Kv, Consensus], true, None);
       let voter = roles_spec(vec![Obj, Kv, Consensus], false, None);
-      cl.add_witness(3, "146a_lw3", p3, peers.clone(), false, SC8);
-      cl.add_witness(4, "146a_lw4", p4, peers.clone(), false, SC8);
+      cl.add_witness(3, "146a_lw3", p3, witness_spec(peers.clone(), false, SC8));
+      cl.add_witness(4, "146a_lw4", p4, witness_spec(peers.clone(), false, SC8));
       let ps = || data_spec(peers.clone(), vec![], vec![], SC8);
       let p1s = data_spec(peers.clone(), vec![], vec![peer_offset(p2, 1)], SC8);
       cl.add_roles("146a_l2", &voter, 2, p2, ps());

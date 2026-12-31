@@ -137,6 +137,9 @@ pub(crate) async fn sweep_expired_holders_tick<
   {
     return Ok(0);
   }
+  // Stamp on attempt so repeated RPC failures back off for the full interval
+  // instead of retrying on every GC lease renewal tick.
+  state.last_holder_sweep_ms = now_ms;
   let (reclaimed, next) = engine
     .cluster
     .advisory
@@ -147,7 +150,6 @@ pub(crate) async fn sweep_expired_holders_tick<
     )
     .await?;
   state.advisory_sweep_cursor = next;
-  state.last_holder_sweep_ms = now_ms;
   Ok(reclaimed)
 }
 
@@ -195,6 +197,7 @@ pub(crate) async fn sweep_expired_notify_tick<
   {
     return Ok(0);
   }
+  state.last_notify_sweep_ms = now_ms;
   let cutoff_bucket = notify_bucket(cutoff_ts);
   let table_prefix = notify_log_prefix();
   let table_end =
@@ -205,7 +208,6 @@ pub(crate) async fn sweep_expired_notify_tick<
   };
   if cur >= table_end {
     state.notify_sweep_cursor = None;
-    state.last_notify_sweep_ms = now_ms;
     return Ok(0);
   }
   // Probe one latest row without a transaction so an empty table never opens
@@ -218,7 +220,6 @@ pub(crate) async fn sweep_expired_notify_tick<
     .await?;
   if probe.is_empty() {
     state.notify_sweep_cursor = None;
-    state.last_notify_sweep_ms = now_ms;
     return Ok(0);
   }
   let cfg = SqlTxnCfg::new()
@@ -249,7 +250,6 @@ pub(crate) async fn sweep_expired_notify_tick<
     let _ = txn.rollback().await;
   }
   state.notify_sweep_cursor = next;
-  state.last_notify_sweep_ms = now_ms;
   Ok(deleted)
 }
 
@@ -273,6 +273,7 @@ async fn sweep_gin_delta_tick<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 
   {
     return Ok(0);
   }
+  state.last_gin_compact_ms = now_ms;
   let mut gin_li: Vec<_> = {
     let map = engine.tier2.gin_map.borrow();
     map
@@ -284,7 +285,6 @@ async fn sweep_gin_delta_tick<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 
     .gin_cursor_map
     .retain(|key, _| gin_li.iter().any(|(present, _)| present == key));
   if gin_li.is_empty() {
-    state.last_gin_compact_ms = now_ms;
     return Ok(0);
   }
   gin_li.sort_unstable_by_key(|(key, _)| *key);
@@ -327,7 +327,6 @@ async fn sweep_gin_delta_tick<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 
     }
     state.gin_index_cursor = Some(*key);
   }
-  state.last_gin_compact_ms = now_ms;
   Ok(merged)
 }
 
@@ -346,8 +345,9 @@ async fn sweep_schema_diff_tick<B: KvStore + Clone + 'static, P: TenantPlaneSpi 
   {
     return Ok(0);
   }
-  let removed = engine.catalog.kv.truncate_schema_diff(budget).await?;
+  // Stamp on attempt so a failed prune backs off for SCHEMA_DIFF_PRUNE_INTERVAL_MS.
   state.last_schema_diff_prune_ms = now_ms;
+  let removed = engine.catalog.kv.truncate_schema_diff(budget).await?;
   if removed > 0 {
     log::debug!("anydb: pruned {removed} obsolete SYS_SCHEMA_DIFF rows");
   }
@@ -380,24 +380,54 @@ pub(crate) async fn release_gc_lease_best_effort<
   }
 }
 
-/// Runs low-frequency GC-lease-holder sweeps and logs transient failures.
+/// Bounds one maintenance sweep by both `budget` and [`super::infra_rpc_budget`].
+fn sweep_step_budget(budget: TimeoutBudget) -> TimeoutBudget {
+  let fresh = super::infra_rpc_budget();
+  let stmt_deadline = match (fresh.stmt_deadline, budget.stmt_deadline) {
+    (Some(a), Some(b)) => Some(a.min(b)),
+    (a, b) => a.or(b),
+  };
+  TimeoutBudget::new(stmt_deadline, budget.txn_deadline, budget.lock_deadline)
+}
+
+/// Runs low-frequency GC-lease-holder sweeps bounded by `budget` and logs transient failures.
+///
+/// Each sequential sweep receives its own [`super::infra_rpc_budget`] capped by
+/// `budget` so latency in an earlier sweep does not starve later ones while still
+/// honoring the caller's deadline.
 pub(crate) async fn run_holder_sweeps<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   engine: &EngineCtx<B, P>,
   now_ms: u64,
   state: &mut MaintCursorState,
   budget: TimeoutBudget,
 ) {
-  if let Err(err) = sweep_expired_holders_tick(engine, now_ms, state, budget).await {
+  if budget.expired_kind_now().is_some() {
+    return;
+  }
+  if let Err(err) =
+    sweep_expired_holders_tick(engine, now_ms, state, sweep_step_budget(budget)).await
+  {
     log::warn!("anydb: infra advisory dead-holder sweep failed: {err}");
   }
+  if budget.expired_kind_now().is_some() {
+    return;
+  }
   let cutoff_ts = engine.gc_queue().borrow().last_safe_point();
-  if let Err(err) = sweep_expired_notify_tick(engine, now_ms, cutoff_ts, state, budget).await {
+  if let Err(err) =
+    sweep_expired_notify_tick(engine, now_ms, cutoff_ts, state, sweep_step_budget(budget)).await
+  {
     log::warn!("anydb: infra notify log GC failed: {err}");
   }
-  if let Err(err) = sweep_gin_delta_tick(engine, now_ms, state, budget).await {
+  if budget.expired_kind_now().is_some() {
+    return;
+  }
+  if let Err(err) = sweep_gin_delta_tick(engine, now_ms, state, sweep_step_budget(budget)).await {
     log::warn!("anydb: infra GIN delta compaction failed: {err}");
   }
-  if let Err(err) = sweep_schema_diff_tick(engine, now_ms, state, budget).await {
+  if budget.expired_kind_now().is_some() {
+    return;
+  }
+  if let Err(err) = sweep_schema_diff_tick(engine, now_ms, state, sweep_step_budget(budget)).await {
     log::warn!("anydb: infra schema diff prune failed: {err}");
   }
 }

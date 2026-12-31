@@ -169,8 +169,7 @@ fn manifest_icode_round_trip_and_v2_evolution() {
   let sst11 = SstMeta::new(
     11,
     0,
-    b"a".to_vec(),
-    b"z".to_vec(),
+    (b"a".to_vec(), b"z".to_vec()),
     8192,
     128,
     FilterKeyDomain::FullKey,
@@ -180,8 +179,7 @@ fn manifest_icode_round_trip_and_v2_evolution() {
   let mut virtual_sst = SstMeta::new(
     12,
     1,
-    b"m".to_vec(),
-    b"z".to_vec(),
+    (b"m".to_vec(), b"z".to_vec()),
     4096,
     64,
     FilterKeyDomain::FullKey,

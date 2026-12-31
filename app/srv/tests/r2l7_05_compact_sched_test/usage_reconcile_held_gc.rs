@@ -27,7 +27,7 @@ fn ul1_16_roster_floor_folds_versions_below_the_member_clamp() -> TestResult {
     mgr
       .set_coverage_roster(shard_id, epoch, coverage_roster(1, ks1, ks2))
       .await?;
-    let proof = advance_clamped_floor(&mgr, shard_id, epoch, 1, ks1, ks2, clock.get()).await?;
+    let proof = advance_clamped_floor(&mgr, shard_id, epoch, 1, [ks1, ks2], clock.get()).await?;
     assert_eq!(proof.floor, HlcTs::new(100, 0));
     let expected_ts = compose_tso_u64(100, 0)?;
     assert_eq!(
@@ -403,7 +403,7 @@ fn ul1_16_expired_proof_and_rotated_roster_stay_fail_closed() -> TestResult {
     mgr
       .set_coverage_roster(shard_id, epoch, coverage_roster(1, ks1, ks2))
       .await?;
-    advance_clamped_floor(&mgr, shard_id, epoch, 1, ks1, ks2, clock.get()).await?;
+    advance_clamped_floor(&mgr, shard_id, epoch, 1, [ks1, ks2], clock.get()).await?;
     assert!(authorized_gc_safe_point(&mgr, shard_id, epoch).is_some());
     clock.set(1_000 + SAFE_REPORT_TTL_MS);
     assert_eq!(authorized_gc_safe_point(&mgr, shard_id, epoch), None);
@@ -416,7 +416,7 @@ fn ul1_16_expired_proof_and_rotated_roster_stay_fail_closed() -> TestResult {
     mgr
       .set_coverage_roster(shard_id, epoch, coverage_roster(1, ks1, ks2))
       .await?;
-    advance_clamped_floor(&mgr, shard_id, epoch, 1, ks1, ks2, clock.get()).await?;
+    advance_clamped_floor(&mgr, shard_id, epoch, 1, [ks1, ks2], clock.get()).await?;
     assert!(authorized_gc_safe_point(&mgr, shard_id, epoch).is_some());
     mgr
       .set_coverage_roster(shard_id, epoch, coverage_roster(2, ks1, ks2))

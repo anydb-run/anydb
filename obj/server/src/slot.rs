@@ -245,6 +245,13 @@ impl<S: ObjStore, P: ObjStore> ObjStore for SlotStore<S, P> {
       Self::Pool(p) => p.storage_stats(),
     }
   }
+
+  fn max_stream_obj_bytes(&self) -> Option<u64> {
+    match self {
+      Self::Drive(s) => s.max_stream_obj_bytes(),
+      Self::Pool(p) => p.max_stream_obj_bytes(),
+    }
+  }
 }
 
 impl<S: ObjStreamStore, P: ObjStreamStore<PinnedFile = S::PinnedFile>> ObjStreamStore

@@ -13,14 +13,14 @@ use byte::{
   sum_and_max_impl, unpfor_nibble_impl, xor80_impl,
 };
 use f32_plane::{
-  is_contig_f32, merge_f32_bit4_pair_impl, merge_f32_bit4_quad_impl, merge_f32_bit4_strided_impl,
-  merge_f32_bit4_triple_impl, merge_f32_pair_impl, merge_f32_quad_impl, merge_f32_strided_impl,
-  merge_f32_triple_impl, split_f32_plane_impl,
+  QuadDst, is_contig_f32, merge_f32_bit4_pair_impl, merge_f32_bit4_quad_impl,
+  merge_f32_bit4_strided_impl, merge_f32_bit4_triple_impl, merge_f32_pair_impl,
+  merge_f32_quad_impl, merge_f32_strided_impl, merge_f32_triple_impl, split_f32_plane_impl,
 };
 use fearless_simd::{Level, Simd, dispatch, u8x16};
 use int_plane::{merge_add_impl, merge_f64_rotr1_impl, split_plane_impl};
 
-use super::{Bit4Plane, Kern, scalar};
+use super::{Bit4Plane, F32GroupOut, Kern, scalar};
 use crate::{Result, num::UInt};
 
 pub(super) struct Vector;
@@ -228,21 +228,19 @@ impl Kern for Vector {
     mut p3: [Bit4Plane; K],
     raw3_step: Option<usize>,
     mut n: usize,
-    mut dst: *mut u8,
-    off_li: [usize; K],
-    stride: usize,
+    mut out: F32GroupOut<K>,
   ) {
     if n <= 1 {
       // SAFETY: handle the last row without advancing a strided field pointer beyond it.
-      unsafe { scalar::merge_f32_bit4_group_tail::<K>(ptr_li, p3, 0, n, dst, off_li, stride) };
+      unsafe { scalar::merge_f32_bit4_group_tail::<K>(ptr_li, p3, 0, n, out) };
       return;
     }
     let parity = p3[0].idx & 1;
-    if !is_contig_f32::<K>(off_li) || !p3.iter().all(|p| (p.idx & 1) == parity) {
+    if !is_contig_f32::<K>(out.off_li) || !p3.iter().all(|p| (p.idx & 1) == parity) {
       for k in 0..K {
         // SAFETY: caller upholds bounds; fallback per field for gaps or diverging parities.
         unsafe {
-          Self::merge_f32_bit4_strided(ptr_li[k], p3[k], n, dst.add(off_li[k]), stride);
+          Self::merge_f32_bit4_strided(ptr_li[k], p3[k], n, out.dst.add(out.off_li[k]), out.stride);
         }
       }
       return;
@@ -250,7 +248,7 @@ impl Kern for Vector {
     if parity == 1 {
       // SAFETY: leading odd element aligns every field's `p3.idx` to a byte boundary.
       unsafe {
-        scalar::merge_f32_bit4_group_tail::<K>(ptr_li, p3, 0, 1, dst, off_li, stride);
+        scalar::merge_f32_bit4_group_tail::<K>(ptr_li, p3, 0, 1, out);
         for k in 0..K {
           ptr_li[k] = [
             ptr_li[k][0].add(1),
@@ -259,12 +257,13 @@ impl Kern for Vector {
           ];
           p3[k].idx += 1;
         }
-        dst = dst.add(stride);
+        out.dst = out.dst.add(out.stride);
         n -= 1;
       }
     }
-    // SAFETY: caller ensures `off_li[0]` starts `K` contiguous `f32` slots per element.
-    let d = unsafe { dst.add(off_li[0]) };
+    // SAFETY: caller ensures `out.off_li[0]` starts `K` contiguous `f32` slots per element.
+    let d = unsafe { out.dst.add(out.off_li[0]) };
+    let stride = out.stride;
     let min_n = if K == 3 { LANE } else { HALF };
     let done = if n < min_n {
       0
@@ -291,14 +290,24 @@ impl Kern for Vector {
           let p3_quad = [p3[0], p3[1], p3[2], p3[3]];
           // SAFETY: caller upholds bounds and even nibble indices.
           dispatch!(level(), simd => unsafe {
-            merge_f32_bit4_quad_impl(simd, quad, p3_quad, raw3_step, n, d, stride)
+            merge_f32_bit4_quad_impl(
+              simd,
+              quad,
+              p3_quad,
+              QuadDst {
+                raw3_step,
+                n,
+                dst: d,
+                stride,
+              },
+            )
           })
         }
         _ => 0,
       }
     };
     // SAFETY: caller upholds bounds.
-    unsafe { scalar::merge_f32_bit4_group_tail::<K>(ptr_li, p3, done, n, dst, off_li, stride) };
+    unsafe { scalar::merge_f32_bit4_group_tail::<K>(ptr_li, p3, done, n, out) };
   }
 
   fn xor80(src: &[u8], dst: &mut [MaybeUninit<u8>]) {

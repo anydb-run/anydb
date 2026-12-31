@@ -27,7 +27,7 @@ use anydb_kv_rpc::{
   ClusterTxnCoord, KvCoverageMember, KvRpcClient, KvRpcErr, KvRpcServer, ShardKvStore,
 };
 use anydb_kv_shard::{
-  CoverageMember, MemberSafeReport, ReadGuardState, ShardLeaseClient, ShardMgr,
+  CoverageMember, MemberSafeReport, READ_RESERVE_MS, ReadGuardState, ShardLeaseClient, ShardMgr,
 };
 use anydb_mock_cluster::MemConsensusCluster;
 use anydb_mock_obj::MemObjStore;
@@ -410,7 +410,7 @@ async fn concurrent_batch_get_scan_release_and_cached_guard_skip() -> TestResult
   assert_eq!(rig.client.remote_rpc_cnt() - rel_before, 2);
 
   // Fresh `scan_page` at a timestamp above `reserved` also registers both shards concurrently.
-  rig.now.set(rig.now.get() + 50);
+  rig.now.set(rig.now.get() + READ_RESERVE_MS + 10);
   let snap2 = rig.clock.now()?;
   rig.obj.reset_ceiling_puts();
   rig.obj.arm_barrier(2);

@@ -177,6 +177,15 @@ impl AdminState {
   }
 
   /// Returns a cloneable slot for installing the auth plane after state construction.
+  #[cfg(any(
+    feature = "role-sql",
+    feature = "role-kv",
+    feature = "role-s3",
+    feature = "role-worker",
+    feature = "role-cron",
+    feature = "dns",
+    feature = "mail_send"
+  ))]
   pub(crate) fn auth_plane_slot(&self) -> AdminAuthPlaneSlot {
     self.auth_plane.clone()
   }

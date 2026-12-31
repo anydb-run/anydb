@@ -127,6 +127,18 @@ impl<T: KvTxn> CountingKvTxn<T> {
       .as_mut()
       .ok_or_else(|| KvErr::Internal(Box::from("transaction already finished")))
   }
+
+  fn take_inner(&mut self) -> KvResult<T> {
+    let inner = self
+      .inner
+      .take()
+      .ok_or_else(|| KvErr::Internal(Box::from("transaction already finished")))?;
+    self
+      .stats
+      .active_txns
+      .set(self.stats.active_txns.get().saturating_sub(1));
+    Ok(inner)
+  }
 }
 
 impl<T: KvTxn> KvTxn for CountingKvTxn<T> {
@@ -207,25 +219,13 @@ impl<T: KvTxn> KvTxn for CountingKvTxn<T> {
     fence_li: &[ShardFence],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<CommitRes> {
-    let Some(inner) = self.inner.take() else {
-      return Err(KvErr::Internal(Box::from("transaction already finished")));
-    };
-    self
-      .stats
-      .active_txns
-      .set(self.stats.active_txns.get().saturating_sub(1));
+    let inner = self.take_inner()?;
     self.stats.commit_cnt.set(self.stats.commit_cnt.get() + 1);
     inner.commit(fence_li, deadline).await
   }
 
   async fn rollback(mut self) -> KvResult<()> {
-    let Some(inner) = self.inner.take() else {
-      return Err(KvErr::Internal(Box::from("transaction already finished")));
-    };
-    self
-      .stats
-      .active_txns
-      .set(self.stats.active_txns.get().saturating_sub(1));
+    let inner = self.take_inner()?;
     self
       .stats
       .rollback_cnt
@@ -330,6 +330,17 @@ impl KvStore for CountingKvStore {
 
 fn tenant(raw: u64) -> TenantId {
   TenantId::new(raw).expect("non-zero tenant")
+}
+
+fn assert_txns_clean(stats: &KvStats) {
+  assert_eq!(stats.active_txns.get(), 0);
+  assert_eq!(stats.unclosed_drops.get(), 0);
+}
+
+macro_rules! id_of {
+  ($e:expr, $f:ident) => {
+    $e.await.unwrap().map(|x| x.$f)
+  };
 }
 
 #[test]
@@ -483,31 +494,26 @@ fn five_unique_index_misses_never_fallback_to_scan_and_reads_always_rollback() {
       .await
       .expect("other domain");
 
-    assert_eq!(stats.active_txns.get(), 0);
-    assert_eq!(stats.unclosed_drops.get(), 0);
+    assert_txns_clean(&stats);
     stats.reset();
 
     // 1. All 5 unique-index miss paths must perform 0 scans and cleanly roll back txns.
-    let miss_dom = plane
-      .domain_by_name(tid, "missing.example")
-      .await
-      .expect("domain miss");
-    assert_eq!(miss_dom.map(|d| d.domain_id), None);
-    let miss_base = plane
-      .cname_base_by_name(tid, "missing-ns.example")
-      .await
-      .expect("cname miss");
-    assert_eq!(miss_base.map(|b| b.base_id), None);
-    let miss_host = plane
-      .host_ip_by_name(tid, "mx-missing")
-      .await
-      .expect("host ip miss");
-    assert_eq!(miss_host.map(|h| h.host_id), None);
-    let miss_pool = plane
-      .ip_pool_by_name(tid, "pool-missing")
-      .await
-      .expect("ip pool miss");
-    assert_eq!(miss_pool.map(|p| p.pool_id), None);
+    assert_eq!(
+      id_of!(plane.domain_by_name(tid, "missing.example"), domain_id),
+      None
+    );
+    assert_eq!(
+      id_of!(plane.cname_base_by_name(tid, "missing-ns.example"), base_id),
+      None
+    );
+    assert_eq!(
+      id_of!(plane.host_ip_by_name(tid, "mx-missing"), host_id),
+      None
+    );
+    assert_eq!(
+      id_of!(plane.ip_pool_by_name(tid, "pool-missing"), pool_id),
+      None
+    );
     let miss_acct: Option<AccountRecord> = plane
       .account_by_local(tid, domain.domain_id, "nobody")
       .await
@@ -518,16 +524,14 @@ fn five_unique_index_misses_never_fallback_to_scan_and_reads_always_rollback() {
     assert_eq!(stats.begin_cnt.get(), 5);
     assert_eq!(stats.rollback_cnt.get(), 5);
     assert_eq!(stats.commit_cnt.get(), 0);
-    assert_eq!(stats.active_txns.get(), 0);
-    assert_eq!(stats.unclosed_drops.get(), 0);
+    assert_txns_clean(&stats);
 
     // 2. Every read-only method and early-exit write method across the 6 modules must rollback.
     stats.reset();
-    let dom = plane
-      .get_domain(tid, domain.domain_id)
-      .await
-      .expect("get_domain");
-    assert_eq!(dom.map(|d| d.domain_id), Some(domain.domain_id));
+    assert_eq!(
+      id_of!(plane.get_domain(tid, domain.domain_id), domain_id),
+      Some(domain.domain_id)
+    );
     assert_eq!(
       plane
         .find_domain_global("existing.example")
@@ -559,16 +563,14 @@ fn five_unique_index_misses_never_fallback_to_scan_and_reads_always_rollback() {
         .await
         .expect("release mismatch")
     );
-    let dkim = plane
-      .get_dkim_key(tid, domain.domain_id, 0)
-      .await
-      .expect("get_dkim_key");
-    assert_eq!(dkim.map(|k| k.domain_id), Some(domain.domain_id));
-    let cb = plane
-      .get_cname_base(tid, base.base_id)
-      .await
-      .expect("get_cname_base");
-    assert_eq!(cb.map(|b| b.base_id), Some(base.base_id));
+    assert_eq!(
+      id_of!(plane.get_dkim_key(tid, domain.domain_id, 0), domain_id),
+      Some(domain.domain_id)
+    );
+    assert_eq!(
+      id_of!(plane.get_cname_base(tid, base.base_id), base_id),
+      Some(base.base_id)
+    );
     assert!(matches!(
       plane.set_cname_base_verified(tid, 9999, true, 20).await,
       Err(Error::NotFound)
@@ -579,17 +581,15 @@ fn five_unique_index_misses_never_fallback_to_scan_and_reads_always_rollback() {
         .await
         .expect("delete_cname_base missing")
     );
-    let hip = plane.get_host_ip(tid, 1).await.expect("get_host_ip");
-    assert_eq!(hip.map(|h| h.host_id), Some(1));
+    assert_eq!(id_of!(plane.get_host_ip(tid, 1), host_id), Some(1));
     assert_eq!(
       plane.list_host_ips(tid).await.expect("list_host_ips").len(),
       1
     );
-    let hh = plane
-      .get_host_health(tid, 1)
-      .await
-      .expect("get_host_health");
-    assert_eq!(hh.map(|h| h.health_state), Some(HEALTH_ONLINE));
+    assert_eq!(
+      id_of!(plane.get_host_health(tid, 1), health_state),
+      Some(HEALTH_ONLINE)
+    );
     assert_eq!(
       plane
         .list_host_health(tid)
@@ -598,16 +598,17 @@ fn five_unique_index_misses_never_fallback_to_scan_and_reads_always_rollback() {
         .len(),
       1
     );
-    let ip = plane
-      .get_ip_pool(tid, pool.pool_id)
-      .await
-      .expect("get_ip_pool");
-    assert_eq!(ip.map(|p| p.pool_id), Some(pool.pool_id));
-    let pm = plane
-      .get_pool_member(tid, pool.pool_id, 1, 4, &[192, 0, 2, 10])
-      .await
-      .expect("get_pool_member");
-    assert_eq!(pm.map(|m| m.weight), Some(100));
+    assert_eq!(
+      id_of!(plane.get_ip_pool(tid, pool.pool_id), pool_id),
+      Some(pool.pool_id)
+    );
+    assert_eq!(
+      id_of!(
+        plane.get_pool_member(tid, pool.pool_id, 1, 4, &[192, 0, 2, 10]),
+        weight
+      ),
+      Some(100)
+    );
     assert_eq!(
       plane
         .list_pool_members(tid, Some(pool.pool_id))
@@ -617,19 +618,11 @@ fn five_unique_index_misses_never_fallback_to_scan_and_reads_always_rollback() {
       1
     );
     assert_eq!(
-      plane
-        .get_v6_lease(tid, domain.domain_id, 1)
-        .await
-        .expect("get_v6_lease")
-        .map(|l| l.state),
+      id_of!(plane.get_v6_lease(tid, domain.domain_id, 1), state),
       Some(V6_ACTIVE)
     );
     assert_eq!(
-      plane
-        .get_account(tid, account.account_id)
-        .await
-        .expect("get_account")
-        .map(|a| a.account_id),
+      id_of!(plane.get_account(tid, account.account_id), account_id),
       Some(account.account_id)
     );
     assert_eq!(
@@ -641,11 +634,7 @@ fn five_unique_index_misses_never_fallback_to_scan_and_reads_always_rollback() {
       1
     );
     assert_eq!(
-      plane
-        .get_outbox(tid, outbox.outbox_id)
-        .await
-        .expect("get_outbox")
-        .map(|o| o.outbox_id),
+      id_of!(plane.get_outbox(tid, outbox.outbox_id), outbox_id),
       Some(outbox.outbox_id)
     );
     assert_eq!(plane.list_outbox(tid).await.expect("list_outbox").len(), 1);
@@ -657,11 +646,10 @@ fn five_unique_index_misses_never_fallback_to_scan_and_reads_always_rollback() {
       1
     );
     assert_eq!(
-      plane
-        .get_message_meta(tid, account.account_id, 500)
-        .await
-        .expect("get_message_meta")
-        .map(|m| m.message_id),
+      id_of!(
+        plane.get_message_meta(tid, account.account_id, 500),
+        message_id
+      ),
       None
     );
     assert_eq!(
@@ -675,8 +663,7 @@ fn five_unique_index_misses_never_fallback_to_scan_and_reads_always_rollback() {
 
     assert_eq!(stats.commit_cnt.get(), 0);
     assert_eq!(stats.rollback_cnt.get(), stats.begin_cnt.get());
-    assert_eq!(stats.active_txns.get(), 0);
-    assert_eq!(stats.unclosed_drops.get(), 0);
+    assert_txns_clean(&stats);
   }));
 }
 
@@ -765,8 +752,7 @@ fn cascade_purge_tenant_cleans_large_tables_in_bounded_batches() {
       "expected >= 7 batch commits across domains, 600 rules and 300 outbox rows, got {}",
       stats.commit_cnt.get()
     );
-    assert_eq!(stats.active_txns.get(), 0);
-    assert_eq!(stats.unclosed_drops.get(), 0);
+    assert_txns_clean(&stats);
 
     // Idempotent second pass deletes nothing.
     let second_pass = plane

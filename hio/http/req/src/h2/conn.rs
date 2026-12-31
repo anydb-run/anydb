@@ -226,7 +226,7 @@ impl<S: H2Io> H2Conn<S> {
   ///
   /// A `GOAWAY` frame is queued for the peer, the reader task stops, and the
   /// writer task drains what is already queued before shutting the transport
-  /// down. Stream handles observe [`ReqError::H2`] with [`CODE_CANCEL`].
+  /// down. Stream handles observe [`ReqError::H2`] with `CODE_CANCEL`.
   pub fn close(&self) {
     {
       let mut st = self.shared.state.borrow_mut();

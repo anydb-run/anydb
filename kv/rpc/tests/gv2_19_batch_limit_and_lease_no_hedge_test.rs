@@ -652,17 +652,16 @@ fn setup_remote_router(srv_addr: SocketAddr, key: &[u8]) -> Result<ClusterRouter
 async fn gv2_19_multi_nic_leased_reads_never_hedge_and_send_single_stream()
 -> Result<(), Box<dyn Error>> {
   let shared = Rc::new(RefCell::new(BTreeMap::new()));
-  let ep0 = PlainEndpoint::bind(
-    current_net_core(),
-    v4_loopback(),
-    PlainCfg::new(DcidRoute::new(0, 41)).with_mode(PlainMode::Crc32c),
-  )?;
+  let bind = |addr, id| {
+    PlainEndpoint::bind(
+      current_net_core(),
+      addr,
+      PlainCfg::new(DcidRoute::new(0, id)).with_mode(PlainMode::Crc32c),
+    )
+  };
+  let ep0 = bind(v4_loopback(), 41)?;
   let addr0 = ep0.local_addr()?;
-  let ep1 = PlainEndpoint::bind(
-    current_net_core(),
-    v6_loopback(),
-    PlainCfg::new(DcidRoute::new(0, 42)).with_mode(PlainMode::Crc32c),
-  )?;
+  let ep1 = bind(v6_loopback(), 42)?;
   let addr1 = ep1.local_addr()?;
 
   let get_calls = Rc::new(Cell::new(0));
@@ -670,7 +669,9 @@ async fn gv2_19_multi_nic_leased_reads_never_hedge_and_send_single_stream()
   let batch_get_leased_calls = Rc::new(Cell::new(0));
   let scan_leased_calls = Rc::new(Cell::new(0));
 
-  let store0 = CountingLeasedKvStore {
+  // Keep both servers slower than the 15ms hedge delay so the unleased baseline
+  // always launches the hedged second stream regardless of primary selection.
+  let mk_store = || CountingLeasedKvStore {
     data: Rc::clone(&shared),
     delay: Duration::from_millis(60),
     get_calls: Rc::clone(&get_calls),
@@ -678,16 +679,7 @@ async fn gv2_19_multi_nic_leased_reads_never_hedge_and_send_single_stream()
     batch_get_leased_calls: Rc::clone(&batch_get_leased_calls),
     scan_leased_calls: Rc::clone(&scan_leased_calls),
   };
-  let store1 = CountingLeasedKvStore {
-    data: Rc::clone(&shared),
-    // Keep both servers slower than the 15ms hedge delay so the unleased baseline
-    // always launches the hedged second stream regardless of primary selection.
-    delay: Duration::from_millis(60),
-    get_calls: Rc::clone(&get_calls),
-    get_leased_calls: Rc::clone(&get_leased_calls),
-    batch_get_leased_calls: Rc::clone(&batch_get_leased_calls),
-    scan_leased_calls: Rc::clone(&scan_leased_calls),
-  };
+  let (store0, store1) = (mk_store(), mk_store());
 
   let _srv0_h = spawn_local(async move {
     let _ = KvRpcServer::new(ep0, store0).serve().await;
@@ -703,16 +695,8 @@ async fn gv2_19_multi_nic_leased_reads_never_hedge_and_send_single_stream()
     Duration::from_secs(2),
     1,
   );
-  let cli_v4 = PlainEndpoint::bind(
-    current_net_core(),
-    v4_loopback(),
-    PlainCfg::new(DcidRoute::new(0, 43)).with_mode(PlainMode::Crc32c),
-  )?;
-  let cli_v6 = PlainEndpoint::bind(
-    current_net_core(),
-    v6_loopback(),
-    PlainCfg::new(DcidRoute::new(0, 44)).with_mode(PlainMode::Crc32c),
-  )?;
+  let cli_v4 = bind(v4_loopback(), 43)?;
+  let cli_v6 = bind(v6_loopback(), 44)?;
   let conn0 = cli_v4.connect(addr0).await?;
   let conn1 = cli_v6.connect(addr1).await?;
 

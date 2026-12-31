@@ -1,6 +1,7 @@
 //! System-view and plugin hosts built from session state.
 
 use core::{cell::RefCell, time::Duration};
+use std::borrow::Cow;
 
 use anydb_base::{DatabaseId, now_instant};
 use anydb_pg_plpgsql::ParamMode;
@@ -42,15 +43,21 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> BridgeCtx<'_, B,
     .with_login_user(self.login_role_name);
     let mut base = SysContext::new(sys_auth, now_ts, self.backend_pid)
       .with_outer_superuser(self.outer_superuser);
-    for (key, value) in self.guc {
-      if let Some(entry) = base
-        .setting_li
-        .iter_mut()
-        .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
-      {
-        entry.1 = value.clone();
-      } else {
-        base.setting_li.push((key.clone(), value.clone()));
+    if !self.guc.is_empty() {
+      let mut pending: HashMap<Cow<'_, str>, (&str, &String)> =
+        HashMap::with_capacity(self.guc.len());
+      for (key, value) in self.guc {
+        pending.insert(fold_ascii_lower(key), (key.as_str(), value));
+      }
+      for (existing, slot) in &mut base.setting_li {
+        let key_lower = fold_ascii_lower(existing);
+        if let Some((_, value)) = pending.remove(&*key_lower) {
+          slot.clone_from(value);
+        }
+      }
+      base.setting_li.reserve(pending.len());
+      for (_, (key, value)) in pending {
+        base.setting_li.push((key.to_owned(), value.clone()));
       }
     }
     let role_member_li = self.catalog.as_deref().map_or_else(Vec::new, |catalog| {
@@ -132,6 +139,7 @@ fn cast_needs_sys_host(source: SqlType, to: SqlType) -> bool {
     SqlType::Regclass
       | SqlType::Regtype
       | SqlType::Regproc
+      | SqlType::Regprocedure
       | SqlType::Regnamespace
       | SqlType::Regrole
       | SqlType::RegclassArray
@@ -155,6 +163,7 @@ fn cast_needs_sys_host(source: SqlType, to: SqlType) -> bool {
     SqlType::Regclass
       | SqlType::Regtype
       | SqlType::Regproc
+      | SqlType::Regprocedure
       | SqlType::Regnamespace
       | SqlType::Regrole
       | SqlType::RegclassArray
@@ -163,6 +172,15 @@ fn cast_needs_sys_host(source: SqlType, to: SqlType) -> bool {
       | SqlType::RegnamespaceArray
       | SqlType::RegroleArray
   )
+}
+
+/// Borrows `name` when already ASCII lowercase, otherwise allocates a folded copy.
+fn fold_ascii_lower(name: &str) -> Cow<'_, str> {
+  if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+    Cow::Owned(name.to_ascii_lowercase())
+  } else {
+    Cow::Borrowed(name)
+  }
 }
 
 /// Maps a PL/pgSQL parameter mode onto its `pg_proc.proargmodes` character.
@@ -211,11 +229,15 @@ impl SchemaOidMap {
         return oid;
       }
     }
-    self
-      .oid_by_name
-      .get(&name.to_ascii_lowercase())
-      .copied()
-      .unwrap_or(PUBLIC_FALLBACK_OID)
+    if let Some(&oid) = self.oid_by_name.get(name) {
+      return oid;
+    }
+    if name.bytes().any(|byte| byte.is_ascii_uppercase())
+      && let Some(&oid) = self.oid_by_name.get(name.to_ascii_lowercase().as_str())
+    {
+      return oid;
+    }
+    PUBLIC_FALLBACK_OID
   }
 }
 
@@ -235,6 +257,7 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
   catalog: &EmbedCatalog,
 ) -> SnapshotSource {
   let org_id = OrgId::new(auth.tenant_id.get());
+  let db_id = DatabaseId::new(auth.db_id.get());
   let role_id = RoleId::new(auth.principal_id.get());
   let dir = engine.catalog.dir.borrow();
   let schema_oids = SchemaOidMap::build(catalog);
@@ -252,7 +275,7 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
     catalog.view_li.clone(),
     catalog.sequence_li.clone(),
   )
-  .with_catalog_epoch(engine.db_epoch(org_id, DatabaseId::new(auth.db_id.get())));
+  .with_catalog_epoch(engine.db_epoch(org_id, db_id));
   let role_member_li: Vec<(String, String)> = catalog
     .role_member_li
     .iter()
@@ -281,16 +304,15 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
     .with_role_member_li(role_member_li)
     .with_role_edge_li(edges)
     .with_db_grant_set(Rc::clone(&catalog.db_grant_set));
-  for view in dir.view_li(org_id, DatabaseId::new(auth.db_id.get())) {
+  for view in dir.view_li(org_id, db_id) {
     source = source.with_view_definition(view.meta.view_id, view.query_sql.clone());
   }
   let (ext_meta_li, avail_meta_li, ext_func_li, ext_installed_li) = {
     let reg = engine.plugin.reg.borrow();
-    let installed_li =
-      engine
-        .plugin
-        .host
-        .installed_extension_li(&reg, org_id, DatabaseId::new(auth.db_id.get()));
+    let installed_li = engine
+      .plugin
+      .host
+      .installed_extension_li(&reg, org_id, db_id);
     let owner_oid = u32::try_from(role_id.get()).unwrap_or(10);
     let ext_meta_li: Vec<ExtensionMeta> = installed_li
       .iter()
@@ -326,10 +348,7 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
   // settings, so those columns stay empty; PL/pgSQL parameters keep
   // `has_default`, which is enough for the `pronargdefaults` count.
   let mut routine_li: Vec<RoutineMeta> = Vec::new();
-  for routine in engine
-    .tier2
-    .sql_function_li(org_id, DatabaseId::new(auth.db_id.get()))
-  {
+  for routine in engine.tier2.sql_function_li(org_id, db_id) {
     let sig_text = routine.sig_text();
     let namespace_oid = schema_oid(&routine.schema);
     let arg_ty_li = routine.pg_arg_oid_li();
@@ -346,12 +365,8 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
       all_arg_ty_li.clear();
       arg_mode_li.clear();
     }
-    let mut execute_li =
-      execute_grantee_li(engine, org_id, DatabaseId::new(auth.db_id.get()), &sig_text);
-    if let Some(owner) =
-      engine
-        .tier2
-        .routine_owner_of(org_id, DatabaseId::new(auth.db_id.get()), &sig_text)
+    let mut execute_li = execute_grantee_li(engine, org_id, db_id, &sig_text);
+    if let Some(owner) = engine.tier2.routine_owner_of(org_id, db_id, &sig_text)
       && !execute_li.contains(&owner)
     {
       execute_li.push(owner);
@@ -378,10 +393,7 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
       execute_grantee_li: execute_li,
     });
   }
-  for (sig, func) in engine
-    .tier2
-    .pl_function_entry_li(org_id, DatabaseId::new(auth.db_id.get()))
-  {
+  for (sig, func) in engine.tier2.pl_function_entry_li(org_id, db_id) {
     let namespace_oid = schema_oid(&sig.schema);
     let arg_ty_li = sig
       .arg_ty_li
@@ -406,12 +418,8 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
     let retset = matches!(func.ret, RetKind::SetOfScalar | RetKind::Table);
     let rettype = pl_ret_oid_cached(&engine.tier2, &func.source, func.ret);
     let sig_text = sig.sig_text();
-    let mut execute_li =
-      execute_grantee_li(engine, org_id, DatabaseId::new(auth.db_id.get()), &sig_text);
-    if let Some(owner) =
-      engine
-        .tier2
-        .routine_owner_of(org_id, DatabaseId::new(auth.db_id.get()), &sig_text)
+    let mut execute_li = execute_grantee_li(engine, org_id, db_id, &sig_text);
+    if let Some(owner) = engine.tier2.routine_owner_of(org_id, db_id, &sig_text)
       && !execute_li.contains(&owner)
     {
       execute_li.push(owner);
@@ -518,11 +526,7 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
   for table in &catalog.table_li {
     for (slot, route) in engine
       .tier2
-      .partition_child_li(
-        org_id,
-        DatabaseId::new(auth.db_id.get()),
-        table.meta.table_id,
-      )
+      .partition_child_li(org_id, db_id, table.meta.table_id)
       .iter()
       .enumerate()
     {
@@ -537,7 +541,6 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
     }
   }
   {
-    let db_id = DatabaseId::new(auth.db_id.get());
     let acl = engine.catalog.acl.borrow();
     for table in &catalog.table_li {
       if !table.fk_li.is_empty()
@@ -590,15 +593,11 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
         );
       }
     }
-    for item in acl.db_obj_acl_li(org_id, DatabaseId::new(auth.db_id.get())) {
-      source.mark_obj_acl_explicit(
-        DatabaseId::new(auth.db_id.get()),
-        item.kind.tag(),
-        item.obj_id,
-      );
+    for item in acl.db_obj_acl_li(org_id, db_id) {
+      source.mark_obj_acl_explicit(db_id, item.kind.tag(), item.obj_id);
       for grant in item.grant_li {
         source.push_obj_acl_grant(
-          DatabaseId::new(auth.db_id.get()),
+          db_id,
           item.kind.tag(),
           item.obj_id,
           (
@@ -610,13 +609,8 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
         );
       }
     }
-    for item in acl.db_obj_owner_li(org_id, DatabaseId::new(auth.db_id.get())) {
-      source.set_obj_owner(
-        DatabaseId::new(auth.db_id.get()),
-        item.kind.tag(),
-        item.obj_id,
-        item.owner_role_id,
-      );
+    for item in acl.db_obj_owner_li(org_id, db_id) {
+      source.set_obj_owner(db_id, item.kind.tag(), item.obj_id, item.owner_role_id);
     }
     for (role, db, setting) in acl.role_setting_iter(org_id) {
       let mut config = Vec::with_capacity(2);
@@ -628,9 +622,9 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
       }
       source.push_role_setting(role, db, config);
     }
-    for item in acl.default_acl_entry_li(org_id, DatabaseId::new(auth.db_id.get())) {
+    for item in acl.default_acl_entry_li(org_id, db_id) {
       source.push_default_acl(
-        DatabaseId::new(auth.db_id.get()),
+        db_id,
         DefaultAclMeta {
           owner_id: item.owner_id,
           schema_id: item.schema_id,
@@ -643,7 +637,7 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
   }
   source
     .with_enum_li(catalog.enum_li.clone())
-    .with_inherit_li_for(DatabaseId::new(auth.db_id.get()), inherit_li)
+    .with_inherit_li_for(db_id, inherit_li)
     .with_role_li(
       catalog
         .role_li

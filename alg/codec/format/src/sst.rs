@@ -15,7 +15,7 @@ use crate::{
   filter::{FilterKeyDomain, FilterPolicy, KeySplitFn, SstFilterBuilder},
   index::{
     BlockHandle, DEFAULT_INDEX_INLINE_THRESHOLD, DEFAULT_INDEX_PARTITION_BYTES, EncodedIndex,
-    IndexEntry, SstIndex, shortest_separator_for_domain,
+    IndexEntry, IndexSizeBound, SstIndex, shortest_separator_for_domain,
   },
 };
 
@@ -245,6 +245,9 @@ pub struct SstStreamBuilder {
   cur_last: Vec<u8>,
   pending_index: Option<(Vec<u8>, BlockHandle)>,
   index: SstIndex,
+  index_raw_data_sum: u64,
+  index_sep_len_sum: u64,
+  index_max_sep_len: usize,
   min_key: Vec<u8>,
   max_key: Vec<u8>,
   entry_cnt: u64,
@@ -276,6 +279,9 @@ impl SstStreamBuilder {
       cur_last: Vec::new(),
       pending_index: None,
       index: SstIndex::default(),
+      index_raw_data_sum: 0,
+      index_sep_len_sum: 0,
+      index_max_sep_len: 0,
       min_key: Vec::new(),
       max_key: Vec::new(),
       entry_cnt: 0,
@@ -376,6 +382,76 @@ impl SstStreamBuilder {
     self.filter_builder.scratch_bytes()
   }
 
+  /// Returns an O(1), never-underestimating upper bound on total finished SST bytes
+  /// after appending one entry of `(key_len, kind, val_len)` and calling [`Self::finish`].
+  pub fn projected_sst_bytes(&self, key_len: usize, kind: EntryKind, val_len: usize) -> u64 {
+    let cur_empty = self.cur_block.is_empty();
+    let will_cut = !cur_empty
+      && (self.cur_block.estimated_size() >= self.target_block_byte
+        || self
+          .cur_block
+          .would_exceed_max_raw_len(key_len, kind, val_len));
+    let single_block = BlockBuilder::single_entry_worst_case_block_bytes(key_len, kind, val_len);
+
+    let mut entry_cnt = self.index.entry_li.len();
+    let mut raw_data_bytes = self.index_raw_data_sum;
+    let mut sep_len_sum = self.index_sep_len_sum;
+    let mut max_sep_len = self.index_max_sep_len;
+    let mut add_idx = |sep_len: usize, off: u64, len: u64| {
+      entry_cnt = entry_cnt.saturating_add(1);
+      raw_data_bytes = raw_data_bytes.saturating_add(
+        IndexEntry::worst_case_encoded_len_for_bounds(sep_len, off, len),
+      );
+      sep_len_sum = sep_len_sum.saturating_add(sep_len as u64);
+      max_sep_len = max_sep_len.max(sep_len);
+    };
+
+    if let Some((prev_last, prev_handle)) = &self.pending_index {
+      let sep_len = max_separator_len(self.key_domain, prev_last.len());
+      add_idx(sep_len, prev_handle.off, u64::from(prev_handle.len));
+    }
+
+    let data_blocks_upper = if cur_empty {
+      let off = self.written_off;
+      add_idx(key_len, off, single_block);
+      off.saturating_add(single_block)
+    } else if will_cut {
+      let cur_bytes = self.cur_block.estimated_size() as u64;
+      let cur_sep_len = max_separator_len(self.key_domain, self.cur_last.len());
+      let cur_off = self.written_off;
+      add_idx(cur_sep_len, cur_off, cur_bytes);
+
+      let next_off = cur_off.saturating_add(cur_bytes);
+      add_idx(key_len, next_off, single_block);
+      next_off.saturating_add(single_block)
+    } else {
+      let cur_plus_new = self
+        .cur_block
+        .projected_encoded_bytes(key_len, kind, val_len);
+      let cur_off = self.written_off;
+      add_idx(key_len, cur_off, cur_plus_new);
+      cur_off.saturating_add(cur_plus_new)
+    };
+
+    let filter_upper = self.filter_builder.projected_encoded_bytes(key_len);
+    let index_upper = SstIndex::worst_case_partitioned_bytes(
+      IndexSizeBound {
+        entry_cnt,
+        raw_data_bytes,
+        sep_len_sum,
+        max_sep_len,
+      },
+      data_blocks_upper,
+      self.index_partition_bytes,
+      self.index_inline_threshold,
+    );
+
+    data_blocks_upper
+      .saturating_add(filter_upper)
+      .saturating_add(index_upper)
+      .saturating_add(FOOTER_LEN as u64)
+  }
+
   /// Appends one strictly sorted `(key, kind, val)` entry, emitting a block when full.
   pub fn push(&mut self, key: &[u8], kind: EntryKind, val: &[u8]) -> FormatResult<Option<Vec<u8>>> {
     BlockBuilder::validate_single_entry(key.len(), kind, val.len())?;
@@ -460,6 +536,10 @@ impl SstStreamBuilder {
     let last_key = mem::take(&mut self.cur_last);
     if let Some((prev_last, prev_handle)) = self.pending_index.replace((last_key, handle)) {
       let sep_key = shortest_separator_for_domain(self.key_domain, &prev_last, &first_key);
+      let entry_bytes = IndexEntry::worst_case_encoded_len(sep_key.len(), prev_handle);
+      self.index_raw_data_sum = self.index_raw_data_sum.saturating_add(entry_bytes);
+      self.index_sep_len_sum = self.index_sep_len_sum.saturating_add(sep_key.len() as u64);
+      self.index_max_sep_len = self.index_max_sep_len.max(sep_key.len());
       self.index.entry_li.push(IndexEntry {
         sep_key,
         handle: prev_handle,
@@ -631,6 +711,13 @@ impl SstBuilder {
     self.inner.scratch_bytes()
   }
 
+  /// Returns an O(1), never-underestimating upper bound on total finished SST bytes
+  /// after appending one entry of `(key_len, kind, val_len)` and calling [`Self::finish`].
+  #[inline]
+  pub fn projected_sst_bytes(&self, key_len: usize, kind: EntryKind, val_len: usize) -> u64 {
+    self.inner.projected_sst_bytes(key_len, kind, val_len)
+  }
+
   /// Appends one strictly sorted `(key, kind, val)` entry.
   pub fn push(&mut self, key: &[u8], kind: EntryKind, val: &[u8]) -> FormatResult<()> {
     if let Some(block) = self.inner.push(key, kind, val)? {
@@ -660,5 +747,19 @@ impl SstBuilder {
       block_cnt: tail.block_cnt,
       footer: tail.footer,
     })
+  }
+}
+
+#[inline]
+const fn max_separator_len(domain: FilterKeyDomain, prev_last_len: usize) -> usize {
+  match domain {
+    FilterKeyDomain::FullKey => prev_last_len,
+    FilterKeyDomain::UserKeyPrefix => {
+      if prev_last_len < 13 {
+        13
+      } else {
+        prev_last_len
+      }
+    }
   }
 }

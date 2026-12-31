@@ -34,7 +34,6 @@ use hio_trait::{Clock, DropTicket, LocalSpawn, ReclaimHook, RemoteWake, WakeSink
 use crate::blocking::{BlockingCancel, BlockingCfg, BlockingHandle, BlockingPool};
 use crate::{
   error::ExecError,
-  exec::is_root_waker,
   join::JoinHandle,
   sched::{
     DEFAULT_PREEMPT_SLICE_NS, PreemptState, SchedGroup, SchedGroupTable, preempt_arm_from_anchor,

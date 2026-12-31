@@ -40,8 +40,7 @@ fn order_fixture(id: u64, lo: &[u8], hi: &[u8]) -> SstMeta {
   SstMeta::new(
     id,
     0,
-    lo.to_vec(),
-    hi.to_vec(),
+    (lo.to_vec(), hi.to_vec()),
     64,
     1,
     FilterKeyDomain::FullKey,

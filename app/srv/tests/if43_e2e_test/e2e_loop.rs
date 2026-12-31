@@ -30,9 +30,9 @@ use hio_rpc::{CallOpts, RpcClient};
 use hlc_clock::HlcTs;
 
 use crate::common::{
-  StorageCfgOpts, free_peer_block, free_tcp_addr, http_req, pg_connect_cfg, query_only_sql_cfg,
-  seed_default_pg_org_via_remote_kv, send_uds_init, shard_ctrl_rpc, shard_drain_rpc, storage_cfg,
-  unique_dir, wait_healthz_status,
+  QueryOnlySqlCfgOpts, StorageCfgOpts, free_peer_block, free_tcp_addr, http_req, pg_connect_cfg,
+  query_only_sql_cfg, seed_default_pg_org_via_remote_kv, send_uds_init, shard_ctrl_rpc,
+  shard_drain_rpc, storage_cfg, unique_dir, wait_healthz_status,
 };
 
 fn join_node(handle: JoinHandle<SrvResult<()>>, name: &str) -> Result<(), Box<dyn Error>> {
@@ -119,18 +119,18 @@ fn run_e2e_loop() -> Result<(), Box<dyn Error>> {
   // Boot standalone pure-query SQL node (`0` local drives/obj dirs).
   let pg_port_a = free_tcp_addr();
   let q_admin_a = free_tcp_addr();
-  let q_cfg_a = query_only_sql_cfg(
-    10,
-    &dq,
-    pg_port_a,
-    q_admin_a,
-    vec![p1, p2],
-    vec![
+  let q_cfg_a = query_only_sql_cfg(QueryOnlySqlCfgOpts {
+    node_id: 10,
+    conf_dir: &dq,
+    pg_addr: pg_port_a,
+    admin_addr: q_admin_a,
+    kv_seeds: vec![p1, p2],
+    obj_peers: vec![
       SocketAddr::new(p1.ip(), p1.port() + 1),
       SocketAddr::new(p2.ip(), p2.port() + 1),
     ],
-    peers12.clone(),
-  );
+    consensus_peers: peers12.clone(),
+  });
   let (q_stop_a, q_rx_a) = mpmc::null_async();
   let hq_a = ThreadBuilder::new()
     .stack_size(8 * 1024 * 1024)
@@ -231,18 +231,18 @@ fn run_e2e_loop() -> Result<(), Box<dyn Error>> {
 
   let pg_port_b = free_tcp_addr();
   let q_admin_b = free_tcp_addr();
-  let q_cfg_b = query_only_sql_cfg(
-    10,
-    &dq,
-    pg_port_b,
-    q_admin_b,
-    vec![p1, p2],
-    vec![
+  let q_cfg_b = query_only_sql_cfg(QueryOnlySqlCfgOpts {
+    node_id: 10,
+    conf_dir: &dq,
+    pg_addr: pg_port_b,
+    admin_addr: q_admin_b,
+    kv_seeds: vec![p1, p2],
+    obj_peers: vec![
       SocketAddr::new(p1.ip(), p1.port() + 1),
       SocketAddr::new(p2.ip(), p2.port() + 1),
     ],
-    peers12.clone(),
-  );
+    consensus_peers: peers12.clone(),
+  });
   let (q_stop_b, q_rx_b) = mpmc::null_async();
   let hq_b = ThreadBuilder::new()
     .stack_size(8 * 1024 * 1024)
@@ -496,15 +496,15 @@ fn run_e2e_loop() -> Result<(), Box<dyn Error>> {
   // Backend unavailable fails pure-query SQL readiness cleanly and opens 0 local disk stores.
   let dead_pg = free_tcp_addr();
   let dead_admin = free_tcp_addr();
-  let dead_q_cfg = query_only_sql_cfg(
-    11,
-    &dq,
-    dead_pg,
-    dead_admin,
-    vec![p1, p2],
-    Vec::new(),
-    Vec::new(),
-  );
+  let dead_q_cfg = query_only_sql_cfg(QueryOnlySqlCfgOpts {
+    node_id: 11,
+    conf_dir: &dq,
+    pg_addr: dead_pg,
+    admin_addr: dead_admin,
+    kv_seeds: vec![p1, p2],
+    obj_peers: Vec::new(),
+    consensus_peers: Vec::new(),
+  });
   let (_dead_stop, dead_rx) = mpmc::null_async();
   let err = run_topology_until_unpinned(dead_q_cfg, dead_rx)
     .expect_err("unreachable KV backend must fail pure-query SQL readiness");

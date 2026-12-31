@@ -18,6 +18,8 @@ mod issue09c2b3_edge2;
 mod on_conflict_arbiter;
 #[path = "support/outcome.rs"]
 mod outcome;
+#[path = "dml/pf2_01_fast_select_depth_test.rs"]
+mod pf2_01_fast_select_depth_test;
 #[path = "dml/point_fast_autocommit.rs"]
 mod point_fast_autocommit;
 #[path = "support/probe_store.rs"]

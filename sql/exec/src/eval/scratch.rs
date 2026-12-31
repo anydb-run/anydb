@@ -178,6 +178,7 @@ fn cast_requires_sys(plan: &PlanRef<'_>, arg: ExprId, to: SqlType) -> bool {
     SqlType::Regclass
       | SqlType::Regtype
       | SqlType::Regproc
+      | SqlType::Regprocedure
       | SqlType::Regnamespace
       | SqlType::Regrole
       | SqlType::RegclassArray
@@ -195,6 +196,7 @@ fn reg_catalog_source(sql_type: SqlType) -> Option<SqlType> {
     SqlType::Regclass
       | SqlType::Regtype
       | SqlType::Regproc
+      | SqlType::Regprocedure
       | SqlType::Regnamespace
       | SqlType::Regrole
       | SqlType::RegclassArray

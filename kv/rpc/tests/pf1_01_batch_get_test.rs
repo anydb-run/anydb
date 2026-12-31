@@ -430,15 +430,26 @@ async fn pf1_01_batch_get_groups_by_shard_and_counts_rpcs() -> Result<(), Box<dy
   Ok(())
 }
 
-fn prepare_req(
+struct PrepareArgs<'a> {
   shard: ShardId,
   epoch: Epoch,
   txn_id: u64,
   start_ts: HlcTs,
-  key: &[u8],
-  primary_key: &[u8],
+  key: &'a [u8],
+  primary_key: &'a [u8],
   is_primary: bool,
-) -> KvTxnPrepareReq {
+}
+
+fn prepare_req(args: PrepareArgs<'_>) -> KvTxnPrepareReq {
+  let PrepareArgs {
+    shard,
+    epoch,
+    txn_id,
+    start_ts,
+    key,
+    primary_key,
+    is_primary,
+  } = args;
   KvTxnPrepareReq {
     shard_id: shard.0,
     epoch: Some(epoch.0),
@@ -489,24 +500,24 @@ async fn pf1_01_batch_get_resolves_locked_keys_and_rejects_pending_locks()
   let txn_id = 9001_u64;
   let start_ts = env.clock.now()?;
   let budget = env.client.call_budget(None)?;
-  let prep_local = prepare_req(
-    LOCAL_SHARD,
-    env.grant1.epoch,
+  let prep_local = prepare_req(PrepareArgs {
+    shard: LOCAL_SHARD,
+    epoch: env.grant1.epoch,
     txn_id,
     start_ts,
-    &k_lock_local,
-    &k_lock_local,
-    true,
-  );
-  let prep_remote = prepare_req(
-    REMOTE_SHARD,
-    env.grant2.epoch,
+    key: &k_lock_local,
+    primary_key: &k_lock_local,
+    is_primary: true,
+  });
+  let prep_remote = prepare_req(PrepareArgs {
+    shard: REMOTE_SHARD,
+    epoch: env.grant2.epoch,
     txn_id,
     start_ts,
-    &k_lock_remote,
-    &k_lock_local,
-    false,
-  );
+    key: &k_lock_remote,
+    primary_key: &k_lock_local,
+    is_primary: false,
+  });
   env
     .client
     .txn_prepare_fenced(NodeId(1), LOCAL_SHARD, env.grant1.epoch, prep_local, budget)
@@ -563,24 +574,24 @@ async fn pf1_01_batch_get_resolves_locked_keys_and_rejects_pending_locks()
   let pending_ts = env.clock.now()?;
   let k_pending_local = find_key(&env.client, b'p', LOCAL_SHARD, env.now.get())?;
   let k_pending_remote = find_key(&env.client, b't', REMOTE_SHARD, env.now.get())?;
-  let pending_local = prepare_req(
-    LOCAL_SHARD,
-    env.grant1.epoch,
-    pending_txn,
-    pending_ts,
-    &k_pending_local,
-    &k_pending_local,
-    true,
-  );
-  let pending_remote = prepare_req(
-    REMOTE_SHARD,
-    env.grant2.epoch,
-    pending_txn,
-    pending_ts,
-    &k_pending_remote,
-    &k_pending_local,
-    false,
-  );
+  let pending_local = prepare_req(PrepareArgs {
+    shard: LOCAL_SHARD,
+    epoch: env.grant1.epoch,
+    txn_id: pending_txn,
+    start_ts: pending_ts,
+    key: &k_pending_local,
+    primary_key: &k_pending_local,
+    is_primary: true,
+  });
+  let pending_remote = prepare_req(PrepareArgs {
+    shard: REMOTE_SHARD,
+    epoch: env.grant2.epoch,
+    txn_id: pending_txn,
+    start_ts: pending_ts,
+    key: &k_pending_remote,
+    primary_key: &k_pending_local,
+    is_primary: false,
+  });
   env
     .client
     .txn_prepare_fenced(

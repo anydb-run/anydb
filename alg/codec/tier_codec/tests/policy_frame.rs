@@ -1,8 +1,8 @@
 use std::cell::Cell;
 
 use tier_codec::{
-  CODEC_TAG_MASK, CodecError, CodecKind, CodecPolicy, DefaultCodecPolicy, LocalTierCodec,
-  TierProfile, pack_crc_frame, unpack_crc_frame, with_local_tier_codec,
+  CODEC_TAG_MASK, CodecError, CodecKind, CodecPolicy, DefaultCodecPolicy, EncodeOpts,
+  LocalTierCodec, TierProfile, pack_crc_frame, unpack_crc_frame, with_local_tier_codec,
 };
 
 const MAGIC: &[u8] = b"TPF1";
@@ -184,7 +184,11 @@ fn savings_shift_upper_bound_is_safe_across_paths() {
 
     let mut dst = vec![0_u8; raw_len * 2];
     let sliced = codec
-      .encode_into(&payload, &mut dst, TierProfile::Hot, false, &policy, None)
+      .encode_into(
+        &payload,
+        &mut dst,
+        EncodeOpts::new(TierProfile::Hot, &policy),
+      )
       .unwrap();
     assert_eq!(sliced.codec, CodecKind::Lz4Fast);
     assert_eq!(sliced.stored_len, written);
@@ -219,10 +223,7 @@ fn savings_shift_upper_bound_is_safe_across_paths() {
     .encode_into(
       &payload,
       &mut dst,
-      TierProfile::Hot,
-      false,
-      &zero_shift,
-      None,
+      EncodeOpts::new(TierProfile::Hot, &zero_shift),
     )
     .unwrap();
   assert_eq!(sliced.codec, CodecKind::Raw);
@@ -293,10 +294,7 @@ fn savings_threshold_open_and_closed_boundaries() {
     .encode_into(
       &payload,
       &mut dst,
-      TierProfile::Hot,
-      false,
-      &strict_at,
-      None,
+      EncodeOpts::new(TierProfile::Hot, &strict_at),
     )
     .unwrap();
   assert_eq!(strict_slice.codec, CodecKind::Raw);
@@ -307,10 +305,7 @@ fn savings_threshold_open_and_closed_boundaries() {
     .encode_into(
       &payload,
       &mut dst,
-      TierProfile::Hot,
-      false,
-      &strict_below,
-      None,
+      EncodeOpts::new(TierProfile::Hot, &strict_below),
     )
     .unwrap();
   assert_eq!(strict_below_slice.codec, CodecKind::Lz4Fast);
@@ -356,10 +351,7 @@ fn savings_threshold_open_and_closed_boundaries() {
     .encode_into(
       &payload,
       &mut dst,
-      TierProfile::Hot,
-      false,
-      &inclusive_at,
-      None,
+      EncodeOpts::new(TierProfile::Hot, &inclusive_at),
     )
     .unwrap();
   assert_eq!(inclusive_slice.codec, CodecKind::Lz4Fast);

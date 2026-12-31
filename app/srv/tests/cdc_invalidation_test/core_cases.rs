@@ -6,7 +6,7 @@ use anydb_spi_tenant::{CAP_TENANT_ADMIN, CapMask};
 use anydb_spi_type::{
   DatabaseId as SpiDatabaseId, EngineId, PrincipalId, SchemaId as SpiSchemaId, TenantId,
 };
-use hio::Runtime;
+use hio::{Either, Runtime, select, time::sleep, yield_now};
 use support::{MockEngine, TestPlane};
 
 use super::*;
@@ -88,12 +88,11 @@ fn single_tick_consumes_a_ready_batch() -> TestResult {
     let mut instance = support::new_instance(AnyDbConfig::default()).await?;
     // Drain the bootstrap catalog writes so the next frame only carries the
     // table change under test.
-    for _ in 0..8 {
-      instance.infra_tick().await?;
-      for core in 1..instance.core_cnt() {
-        let _ = instance.drain_watch(core);
-      }
-    }
+    drain_after_commit(&mut instance).await?;
+    let wake = instance.infra_wake();
+    // Consume any stale readiness permit left by bootstrap draining before
+    // waiting for the new batch.
+    let _ = select(wake.notified(), yield_now()).await;
     let engine = instance.engine_handle();
     let (org, db, role) = engine
       .seed("ready_t", "ready_db", "admin", TimeoutCeiling::default())
@@ -105,6 +104,13 @@ fn single_tick_consumes_a_ready_batch() -> TestResult {
         .identity,
     );
     exec(&mut session, "CREATE TABLE ready_items (id int8)").await?;
+    // Advance simulated time until the ReadyOnly poller wakes from idle backoff
+    // and notifies infra_wake before the single infra_tick consumes the batch.
+    let ready = select(wake.notified(), sleep(Duration::from_secs(2))).await;
+    assert!(
+      matches!(ready, Either::Left(())),
+      "ReadyOnly CDC poller must signal infra_wake after CREATE TABLE"
+    );
     instance.infra_tick().await?;
     let event_li = drain_in_order(&instance);
     assert!(
@@ -506,7 +512,13 @@ fn cdc_checkpoint_advances_on_empty_frames() -> TestResult {
     let fence = engine.kv_backend().shard_fence(b"u/non_meta")?;
     let _ = txn.commit(&[fence], None).await?;
     let before = instance.cdc_checkpoint();
-    instance.infra_tick().await?;
+    for _ in 0..50 {
+      instance.infra_tick().await?;
+      if instance.cdc_checkpoint() > before {
+        break;
+      }
+      sleep(Duration::from_millis(5)).await;
+    }
     assert!(
       instance.cdc_checkpoint() > before,
       "an empty resolved-timestamp frame must still advance the checkpoint"

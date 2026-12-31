@@ -119,8 +119,7 @@ async fn ur7_01_prefix_condition_snapshot_and_reopen() -> TestResult {
   let cold = SstMeta::new(
     hot.sst_id + 1,
     2,
-    built.min_key,
-    built.max_key,
+    (built.min_key, built.max_key),
     built.bytes.len() as u64,
     built.entry_cnt,
     engine.key_domain(),

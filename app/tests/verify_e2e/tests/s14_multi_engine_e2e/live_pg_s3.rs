@@ -394,14 +394,18 @@ pub(super) fn provision_tenants(
   })
 }
 
-fn bind_cross_credential(
-  dir: &Path,
-  kv_addr: SocketAddr,
-  obj_addr: SocketAddr,
+struct CrossCredReq {
   tid: TenantId,
   caller_principal: u64,
   target_principal: u64,
   bucket_resource_id: u64,
+}
+
+fn bind_cross_credential(
+  dir: &Path,
+  kv_addr: SocketAddr,
+  obj_addr: SocketAddr,
+  req: CrossCredReq,
 ) -> Result<(), VerifyError> {
   let dir = dir.to_path_buf();
   run_with_stack("s14_bind_cross_cred", move || {
@@ -411,27 +415,38 @@ fn bind_cross_credential(
         .await
         .map_err(message)?;
       let plane = engine.tenant_plane();
-      let caller = AuthSession {
-        tenant_id: tid,
-        principal_id: PrincipalId::new(caller_principal)
-          .ok_or_else(|| message("zero caller principal id"))?,
-        engine_id: EngineId::PG,
-        cap_mask: CapMask::ALL,
-        trigger_ctx: TriggerCtx::new(0),
-        is_system: false,
-      };
-      let mut result = plane
-        .bind_credential(&caller, target_principal, EngineId::S3, 1, b"sk-cross-live")
-        .await
-        .map(|_| ())
-        .map_err(|err| message(err.to_string()));
-      if result.is_ok() {
-        result = plane
-          .create_grant(&caller, bucket_resource_id, target_principal, CapMask::ALL)
+      let result = async {
+        let caller = AuthSession {
+          tenant_id: req.tid,
+          principal_id: PrincipalId::new(req.caller_principal)
+            .ok_or_else(|| message("zero caller principal id"))?,
+          engine_id: EngineId::PG,
+          cap_mask: CapMask::ALL,
+          trigger_ctx: TriggerCtx::new(0),
+          is_system: false,
+        };
+        plane
+          .bind_credential(
+            &caller,
+            req.target_principal,
+            EngineId::S3,
+            1,
+            b"sk-cross-live",
+          )
           .await
-          .map(|_| ())
-          .map_err(|err| message(err.to_string()));
+          .map_err(|err| message(err.to_string()))?;
+        plane
+          .create_grant(
+            &caller,
+            req.bucket_resource_id,
+            req.target_principal,
+            CapMask::ALL,
+          )
+          .await
+          .map_err(|err| message(err.to_string()))?;
+        Ok::<_, VerifyError>(())
       }
+      .await;
       stop_client(&stop, kv_hs, obj_hs).await;
       result
     }))
@@ -444,45 +459,40 @@ fn healthz_status(addr: SocketAddr) -> Option<u16> {
   s3_http::http_raw(addr, &req).ok().map(|(status, _)| status)
 }
 
+fn wait_until<F>(deadline: Instant, msg: &str, mut ready: F) -> Result<(), VerifyError>
+where
+  F: FnMut() -> bool,
+{
+  while !ready() {
+    if Instant::now() >= deadline {
+      return Err(message(msg));
+    }
+    thread::sleep(Duration::from_millis(100));
+  }
+  Ok(())
+}
+
 pub(super) fn wait_node_ready(
   admin_addr: SocketAddr,
   pg_addr: SocketAddr,
   s3_addr: SocketAddr,
 ) -> Result<(), VerifyError> {
   let deadline = Instant::now() + Duration::from_secs(60);
-  loop {
-    if healthz_status(admin_addr) == Some(200) {
-      break;
-    }
-    if Instant::now() >= deadline {
-      return Err(message(format!(
-        "timed out waiting for /healthz on {admin_addr}"
-      )));
-    }
-    thread::sleep(Duration::from_millis(100));
-  }
-  loop {
-    if PgConn::connect(pg_addr, "anydb", "secret", "anydb").is_ok() {
-      break;
-    }
-    if Instant::now() >= deadline {
-      return Err(message(format!(
-        "timed out waiting for PG listener on {pg_addr}"
-      )));
-    }
-    thread::sleep(Duration::from_millis(100));
-  }
-  loop {
-    if TcpStream::connect(s3_addr).is_ok() {
-      return Ok(());
-    }
-    if Instant::now() >= deadline {
-      return Err(message(format!(
-        "timed out waiting for S3 listener on {s3_addr}"
-      )));
-    }
-    thread::sleep(Duration::from_millis(100));
-  }
+  wait_until(
+    deadline,
+    &format!("timed out waiting for /healthz on {admin_addr}"),
+    || healthz_status(admin_addr) == Some(200),
+  )?;
+  wait_until(
+    deadline,
+    &format!("timed out waiting for PG listener on {pg_addr}"),
+    || PgConn::connect(pg_addr, "anydb", "secret", "anydb").is_ok(),
+  )?;
+  wait_until(
+    deadline,
+    &format!("timed out waiting for S3 listener on {s3_addr}"),
+    || TcpStream::connect(s3_addr).is_ok(),
+  )
 }
 
 pub(super) fn sigv4(
@@ -513,18 +523,12 @@ pub(super) fn pg_query(pg: &mut PgConn, sql: &str) -> Result<(), VerifyError> {
   pg.query(sql).map(|_| ()).map_err(message)
 }
 
-fn assert_ok_status((status, body): (u16, String), what: &str) -> Result<(), VerifyError> {
-  if status == 200 {
-    Ok(())
-  } else {
-    Err(message(format!(
-      "{what} failed with status {status}: {body}"
-    )))
-  }
-}
-
-fn assert_delete_status((status, body): (u16, String), what: &str) -> Result<(), VerifyError> {
-  if status == 200 || status == 204 {
+fn assert_http_status(
+  (status, body): (u16, String),
+  ok_li: &[u16],
+  what: &str,
+) -> Result<(), VerifyError> {
+  if ok_li.contains(&status) {
     Ok(())
   } else {
     Err(message(format!(
@@ -553,7 +557,7 @@ fn s14_live_pg_and_s3_http_mutual_visibility_and_isolation() -> TestResult {
   let beta_secret = b"sk-beta-secret".as_slice();
 
   let s3_ok = |m: &str, p: &str, u: &str, s: &[u8], b: &[u8]| -> Result<(), VerifyError> {
-    assert_ok_status(sigv4(s3_addr, m, p, u, s, b)?, p)
+    assert_http_status(sigv4(s3_addr, m, p, u, s, b)?, &[200], p)
   };
   let s3_get = |p: &str, u: &str, s: &[u8]| sigv4(s3_addr, "GET", p, u, s, b"");
 
@@ -617,12 +621,14 @@ fn s14_live_pg_and_s3_http_mutual_visibility_and_isolation() -> TestResult {
     busy_status, 409,
     "non-empty bucket delete must be rejected: {busy_body}"
   );
-  assert_delete_status(
+  assert_http_status(
     sigv4(s3_addr, "DELETE", "/assets/k1", alpha, alpha_secret, b"")?,
+    &[200, 204],
     "alpha DELETE /assets/k1",
   )?;
-  assert_delete_status(
+  assert_http_status(
     sigv4(s3_addr, "DELETE", "/assets", alpha, alpha_secret, b"")?,
+    &[200, 204],
     "alpha DELETE /assets",
   )?;
   assert_eq!(
@@ -710,57 +716,44 @@ fn s14_live_pg_and_s3_http_mutual_visibility_and_isolation() -> TestResult {
     &mut pg_a,
     "CREATE ROLE cross_live_u LOGIN PASSWORD 'pg-live-pass' SUPERUSER;",
   )?;
-  let db_user_id = pg_scalar(
+  let target_principal: u64 = pg_scalar(
     &mut pg_a,
     "SELECT db_user_id FROM anydb.db_user WHERE name = 'cross_live_u'",
   )?
-  .ok_or_else(|| message("cross_live_u db_user row missing"))?;
-  let from_s3_id_raw = pg_scalar(
+  .ok_or_else(|| message("cross_live_u db_user row missing"))?
+  .parse()
+  .map_err(|err| message(format!("invalid db_user_id: {err}")))?;
+  let from_s3_id: u64 = pg_scalar(
     &mut pg_a,
     "SELECT resource_id FROM anydb.resource WHERE name = 'from-s3' AND state = 0",
   )?
-  .ok_or_else(|| message("from-s3 resource missing in PG"))?;
-  let from_s3_id = from_s3_id_raw.parse::<u64>().map_err(|err| {
-    message(format!(
-      "invalid from-s3 resource_id {from_s3_id_raw}: {err}"
-    ))
-  })?;
-  let target_principal = db_user_id
-    .parse::<u64>()
-    .map_err(|err| message(format!("invalid db_user_id {db_user_id}: {err}")))?;
+  .ok_or_else(|| message("from-s3 resource missing in PG"))?
+  .parse()
+  .map_err(|err| message(format!("invalid from-s3 resource_id: {err}")))?;
   bind_cross_credential(
     &dir,
     peer_addr,
     obj_addr,
-    tid_a,
-    admin_a,
-    target_principal,
-    from_s3_id,
+    CrossCredReq {
+      tid: tid_a,
+      caller_principal: admin_a,
+      target_principal,
+      bucket_resource_id: from_s3_id,
+    },
   )?;
 
   let cross_user = "cross_live_u@s14-alpha";
   let cross_secret = b"sk-cross-live".as_slice();
   let cross_pg = pg_connect(pg_addr, cross_user, "pg-live-pass", "db_alpha")?;
-  assert_ok_status(
-    sigv4(
-      s3_addr,
-      "PUT",
-      "/from-s3/cross.txt",
-      cross_user,
-      cross_secret,
-      b"cross-payload",
-    )?,
-    "cross PUT /from-s3/cross.txt",
+  s3_ok(
+    "PUT",
+    "/from-s3/cross.txt",
+    cross_user,
+    cross_secret,
+    b"cross-payload",
   )?;
   assert_eq!(
-    sigv4(
-      s3_addr,
-      "GET",
-      "/from-s3/cross.txt",
-      cross_user,
-      cross_secret,
-      b""
-    )?,
+    s3_get("/from-s3/cross.txt", cross_user, cross_secret)?,
     (200, String::from("cross-payload"))
   );
 
@@ -770,14 +763,7 @@ fn s14_live_pg_and_s3_http_mutual_visibility_and_isolation() -> TestResult {
     "dropped role must not authenticate on live PG"
   );
   assert_eq!(
-    sigv4(
-      s3_addr,
-      "GET",
-      "/from-s3/cross.txt",
-      cross_user,
-      cross_secret,
-      b""
-    )?,
+    s3_get("/from-s3/cross.txt", cross_user, cross_secret)?,
     (200, String::from("cross-payload"))
   );
 

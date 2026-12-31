@@ -552,10 +552,10 @@ async fn advance_clamped_floor(
   shard_id: ShardId,
   epoch: Epoch,
   coverage_ver: u64,
-  ks1: CoverageMember,
-  ks2: CoverageMember,
+  members: [CoverageMember; 2],
   now_ms: u64,
 ) -> Result<GcFloorProof, Box<dyn Error>> {
+  let [ks1, ks2] = members;
   let proof = mgr
     .advance_read_floor(
       shard_id,

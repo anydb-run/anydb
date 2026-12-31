@@ -534,6 +534,7 @@ dependencies = [
  "byte_hex",
  "hio_ctrl",
  "hio_dns",
+ "hio_exec",
  "hio_net",
  "hio_trait",
  "mail_auth_core",

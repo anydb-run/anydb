@@ -10,19 +10,11 @@ use hio_sync::{AbortSource, AbortToken};
 pub struct NullHost;
 
 impl LuaHost for NullHost {
-  fn call(
-    &mut self,
-    _cmd: &[u8],
-    _arg_li: &[LuaValue],
-  ) -> impl Future<Output = Result<LuaValue>> {
+  fn call(&mut self, _cmd: &[u8], _arg_li: &[LuaValue]) -> impl Future<Output = Result<LuaValue>> {
     ready(Err(Error::Runtime("redis.call is not available")))
   }
 
-  fn pcall(
-    &mut self,
-    _cmd: &[u8],
-    _arg_li: &[LuaValue],
-  ) -> impl Future<Output = Result<LuaValue>> {
+  fn pcall(&mut self, _cmd: &[u8], _arg_li: &[LuaValue]) -> impl Future<Output = Result<LuaValue>> {
     ready(Err(Error::Runtime("redis.pcall is not available")))
   }
 

@@ -112,6 +112,16 @@ fn encode(message: &PgOutputMsg<'_>) -> Vec<u8> {
   raw
 }
 
+fn insert_frame(stream_xid: Option<u32>, rel_id: u32, val: &[u8]) -> Vec<u8> {
+  encode(&PgOutputMsg::Insert {
+    stream_xid,
+    rel_id,
+    tuple: TupleData {
+      col_li: vec![TupleValue::Text(val)],
+    },
+  })
+}
+
 fn prepared_frame_li() -> Vec<(&'static str, Vec<u8>)> {
   vec![
     (
@@ -474,16 +484,7 @@ fn interleaved_begin_inside_open_stream_is_rejected() {
       .await
       .expect("stream start");
     state
-      .apply(
-        &encode(&PgOutputMsg::Insert {
-          stream_xid: Some(10),
-          rel_id: 1,
-          tuple: TupleData {
-            col_li: vec![TupleValue::Text(b"1")],
-          },
-        }),
-        &mut sink,
-      )
+      .apply(&insert_frame(Some(10), 1, b"1"), &mut sink)
       .await
       .expect("insert");
     state
@@ -610,7 +611,7 @@ fn subscription_filter_skips_unsubscribed_tables_and_recovers_on_resubscribe() {
           nspname: "public",
           relname: "keep_t",
           replica_identity: b'd',
-          col_li: key_col,
+          col_li: key_col.clone(),
         }),
         &mut sink,
       )
@@ -622,16 +623,7 @@ fn subscription_filter_skips_unsubscribed_tables_and_recovers_on_resubscribe() {
 
     // Events targeting filtered `drop_t` (rel_id 10) must fast-skip without decoding or invoking sink.
     state
-      .apply(
-        &encode(&PgOutputMsg::Insert {
-          stream_xid: None,
-          rel_id: 10,
-          tuple: TupleData {
-            col_li: vec![TupleValue::Text(b"999")],
-          },
-        }),
-        &mut sink,
-      )
+      .apply(&insert_frame(None, 10, b"999"), &mut sink)
       .await
       .expect("skip insert");
     state
@@ -664,16 +656,7 @@ fn subscription_filter_skips_unsubscribed_tables_and_recovers_on_resubscribe() {
 
     // Events targeting subscribed `keep_t` (rel_id 20) still flow through.
     state
-      .apply(
-        &encode(&PgOutputMsg::Insert {
-          stream_xid: None,
-          rel_id: 20,
-          tuple: TupleData {
-            col_li: vec![TupleValue::Text(b"42")],
-          },
-        }),
-        &mut sink,
-      )
+      .apply(&insert_frame(None, 20, b"42"), &mut sink)
       .await
       .expect("apply keep insert");
     state
@@ -695,12 +678,6 @@ fn subscription_filter_skips_unsubscribed_tables_and_recovers_on_resubscribe() {
     assert_eq!(sink.truncate_li, vec![vec![20]]);
 
     // Large batch of unsubscribed relations skips and unskips without quadratic rebuilds.
-    let key_col = vec![anydb_pg_proto::PgOutputColumn {
-      flag: anydb_pg_proto::COLUMN_FLAG_PART_OF_KEY,
-      name: "id",
-      data_type: 20,
-      type_modifier: -1,
-    }];
     for idx in 100_u32..300 {
       state
         .apply(
@@ -736,16 +713,7 @@ fn subscription_filter_skips_unsubscribed_tables_and_recovers_on_resubscribe() {
       .expect("unmark_skipped relation");
     assert!(state.relation(101).is_some());
     state
-      .apply(
-        &encode(&PgOutputMsg::Insert {
-          stream_xid: None,
-          rel_id: 101,
-          tuple: TupleData {
-            col_li: vec![TupleValue::Text(b"55")],
-          },
-        }),
-        &mut sink,
-      )
+      .apply(&insert_frame(None, 101, b"55"), &mut sink)
       .await
       .expect("insert after unmark_skipped");
 
@@ -768,16 +736,7 @@ fn subscription_filter_skips_unsubscribed_tables_and_recovers_on_resubscribe() {
     assert!(state.relation(10).is_some());
 
     state
-      .apply(
-        &encode(&PgOutputMsg::Insert {
-          stream_xid: None,
-          rel_id: 10,
-          tuple: TupleData {
-            col_li: vec![TupleValue::Text(b"77")],
-          },
-        }),
-        &mut sink,
-      )
+      .apply(&insert_frame(None, 10, b"77"), &mut sink)
       .await
       .expect("insert after resubscribe");
     assert_eq!(

@@ -113,6 +113,9 @@ impl ObjStore for LocalDiskObj {
     let uuid = self.vol_uuid();
     (uuid != [0; 16]).then_some(uuid)
   }
+  fn max_stream_obj_bytes(&self) -> Option<u64> {
+    self.disk.max_stream_obj_bytes()
+  }
 }
 
 impl ObjStreamStore for LocalDiskObj {

@@ -253,15 +253,25 @@ fn poll_all<'a, T>(futs: Vec<Pin<Box<dyn Future<Output = T> + 'a>>>) -> Vec<T> {
   results.into_iter().flatten().collect()
 }
 
-fn refresh_fut<'a>(
+struct VerifyCtx<'a> {
   rel: &'a KvRelEngine<YieldingKvStore>,
   cols: &'a MailVerifyCols,
   lookup: &'a CountingLookup,
   cfg: &'a VerifyConfig,
+}
+
+fn refresh_fut<'a>(
+  ctx: &VerifyCtx<'a>,
   tenant_id: TenantId,
   domain_id: u64,
   now_ms: u64,
 ) -> VerifyFut<'a> {
+  let VerifyCtx {
+    rel,
+    cols,
+    lookup,
+    cfg,
+  } = *ctx;
   Box::pin(async move {
     manual_refresh_domain(
       rel,
@@ -277,6 +287,29 @@ fn refresh_fut<'a>(
     )
     .await
   })
+}
+
+async fn claim_64(
+  rel: &KvRelEngine<MemKvStore>,
+  cols: &MailVerifyCols,
+  cfg: &VerifyConfig,
+  bucket_id: u8,
+  owner_id: u64,
+  now_ms: u64,
+) -> Vec<(TenantId, u64)> {
+  claim_due_verify_queue(
+    rel,
+    cols,
+    cfg,
+    QueueClaimReq {
+      bucket_id,
+      owner_id,
+      now_ms,
+      limit: 64,
+    },
+  )
+  .await
+  .expect("claim due queue")
 }
 
 #[derive(Clone)]
@@ -637,34 +670,10 @@ fn claim_100_due_domains_with_limit_64_has_zero_head_of_line_blocking() {
     assert_eq!(count_bucket_rows(&rel, target_bucket).await, 100);
 
     // Two consecutive limit=64 claims cover all 100 unique due domains without head-of-line blocking.
-    let c1 = claim_due_verify_queue(
-      &rel,
-      &cols,
-      &cfg,
-      QueueClaimReq {
-        bucket_id: target_bucket,
-        owner_id: 1,
-        now_ms: 10_000,
-        limit: 64,
-      },
-    )
-    .await
-    .expect("claim 1");
+    let c1 = claim_64(&rel, &cols, &cfg, target_bucket, 1, 10_000).await;
     assert_eq!(c1.len(), 64);
 
-    let c2 = claim_due_verify_queue(
-      &rel,
-      &cols,
-      &cfg,
-      QueueClaimReq {
-        bucket_id: target_bucket,
-        owner_id: 2,
-        now_ms: 10_000,
-        limit: 64,
-      },
-    )
-    .await
-    .expect("claim 2");
+    let c2 = claim_64(&rel, &cols, &cfg, target_bucket, 2, 10_000).await;
     assert_eq!(c2.len(), 36);
 
     let unique: BTreeSet<u64> = c1.iter().chain(c2.iter()).map(|&(_, id)| id).collect();
@@ -672,48 +681,12 @@ fn claim_100_due_domains_with_limit_64_has_zero_head_of_line_blocking() {
     assert_eq!(unique, expected);
 
     // All 100 leased items remain deferred until lease_ttl_ms expires.
-    let c3 = claim_due_verify_queue(
-      &rel,
-      &cols,
-      &cfg,
-      QueueClaimReq {
-        bucket_id: target_bucket,
-        owner_id: 3,
-        now_ms: 10_500,
-        limit: 64,
-      },
-    )
-    .await
-    .expect("claim 3 empty");
+    let c3 = claim_64(&rel, &cols, &cfg, target_bucket, 3, 10_500).await;
     assert!(c3.is_empty());
 
     // After lease expiry, two claims reclaim all 100 domains cleanly.
-    let r1 = claim_due_verify_queue(
-      &rel,
-      &cols,
-      &cfg,
-      QueueClaimReq {
-        bucket_id: target_bucket,
-        owner_id: 4,
-        now_ms: 70_000,
-        limit: 64,
-      },
-    )
-    .await
-    .expect("reclaim 1");
-    let r2 = claim_due_verify_queue(
-      &rel,
-      &cols,
-      &cfg,
-      QueueClaimReq {
-        bucket_id: target_bucket,
-        owner_id: 5,
-        now_ms: 70_000,
-        limit: 64,
-      },
-    )
-    .await
-    .expect("reclaim 2");
+    let r1 = claim_64(&rel, &cols, &cfg, target_bucket, 4, 70_000).await;
+    let r2 = claim_64(&rel, &cols, &cfg, target_bucket, 5, 70_000).await;
     assert_eq!(r1.len(), 64);
     assert_eq!(r2.len(), 36);
 
@@ -754,8 +727,14 @@ fn concurrent_10_manual_refreshes_allow_only_one_and_reject_rest() {
   poll_all(vec![Box::pin(seed_domain(&rel, tenant_id, 101, None))]);
 
   let lookup = CountingLookup::default();
+  let ctx = VerifyCtx {
+    rel: &rel,
+    cols: &cols,
+    lookup: &lookup,
+    cfg: &cfg,
+  };
   let futs: Vec<VerifyFut<'_>> = (0..10)
-    .map(|_| refresh_fut(&rel, &cols, &lookup, &cfg, tenant_id, 101, 10_000))
+    .map(|_| refresh_fut(&ctx, tenant_id, 101, 10_000))
     .collect();
   let outcomes: Vec<Result<VerifyReport, Error>> = poll_all(futs);
   let ok_cnt = outcomes.iter().filter(|r| r.is_ok()).count();
@@ -785,8 +764,14 @@ fn concurrent_10_manual_refreshes_allow_only_one_and_reject_rest() {
     }
   })]);
   let lookup2 = CountingLookup::default();
+  let ctx2 = VerifyCtx {
+    rel: &rel2,
+    cols: &cols2,
+    lookup: &lookup2,
+    cfg: &cfg2,
+  };
   let futs2: Vec<VerifyFut<'_>> = (1_u64..=10)
-    .map(|did| refresh_fut(&rel2, &cols2, &lookup2, &cfg2, tenant2, did, 20_000))
+    .map(|did| refresh_fut(&ctx2, tenant2, did, 20_000))
     .collect();
   let outcomes2: Vec<Result<VerifyReport, Error>> = poll_all(futs2);
   let ok_cnt2 = outcomes2.iter().filter(|r| r.is_ok()).count();

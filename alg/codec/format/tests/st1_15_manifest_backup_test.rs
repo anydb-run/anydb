@@ -9,8 +9,7 @@ fn st1_15_manifest_backup_span_includes_active_checkpoints_and_diffs_incremental
   let mut s1 = SstMeta::new(
     1,
     0,
-    b"a".to_vec(),
-    b"b".to_vec(),
+    (b"a".to_vec(), b"b".to_vec()),
     128,
     4,
     FilterKeyDomain::FullKey,
@@ -19,8 +18,7 @@ fn st1_15_manifest_backup_span_includes_active_checkpoints_and_diffs_incremental
   let s2 = SstMeta::new(
     2,
     1,
-    b"c".to_vec(),
-    b"d".to_vec(),
+    (b"c".to_vec(), b"d".to_vec()),
     256,
     8,
     FilterKeyDomain::FullKey,
@@ -79,8 +77,7 @@ fn st1_15_manifest_backup_span_includes_active_checkpoints_and_diffs_incremental
   manifest_v2.sst_li.push(SstMeta::new(
     3,
     0,
-    b"e".to_vec(),
-    b"f".to_vec(),
+    (b"e".to_vec(), b"f".to_vec()),
     512,
     16,
     FilterKeyDomain::FullKey,
@@ -106,8 +103,7 @@ fn st1_15_manifest_backup_span_rejects_wal_log_gaps() {
     sst_li: vec![SstMeta::new(
       1,
       0,
-      b"a".to_vec(),
-      b"z".to_vec(),
+      (b"a".to_vec(), b"z".to_vec()),
       64,
       2,
       FilterKeyDomain::FullKey,

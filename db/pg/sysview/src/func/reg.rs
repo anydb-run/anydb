@@ -267,4 +267,114 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     }
     self.builtin_type_oid(name)
   }
+
+  /// Renders one OID as the catalog name of a `reg*` target type.
+  pub fn render_reg_name(&self, target: SqlType, oid: u32) -> Result<String> {
+    match target {
+      SqlType::Regtype => Ok(self.format_type(oid, -1)),
+      SqlType::Regproc => Ok(
+        dict::proc_by_oid(oid)
+          .map(|row| String::from(row.name))
+          .or_else(|| {
+            self
+              .source
+              .routine_li(self.org(), self.db())
+              .iter()
+              .find(|routine| routine.oid == oid)
+              .map(|routine| routine.name.to_string())
+          })
+          .unwrap_or_else(|| oid.to_string()),
+      ),
+      SqlType::Regprocedure => Ok(self.render_regprocedure(oid)),
+      SqlType::Regrole => Ok(
+        self
+          .find_in_scope(|org, _| self.source.role_by_oid(org, oid))
+          .map_or_else(|| oid.to_string(), |role| role.name.to_string()),
+      ),
+      SqlType::Regclass => Ok(self.render_relation_name(oid)),
+      SqlType::Regnamespace => Ok(self.render_namespace_name(oid)),
+      _ => Ok(oid.to_string()),
+    }
+  }
+
+  /// Renders one `regprocedure` OID as `name(arg1,arg2,...)`.
+  fn render_regprocedure(&self, oid: u32) -> String {
+    if oid == 0 {
+      return String::from("-");
+    }
+    if let Some(row) = dict::proc_by_oid(oid) {
+      let args: Vec<String> = row
+        .arg_li
+        .iter()
+        .map(|ty| self.format_type(*ty, -1))
+        .collect();
+      return format!("{}({})", row.name, args.join(","));
+    }
+    if let Some(routine) = self
+      .source
+      .routine_li(self.org(), self.db())
+      .into_iter()
+      .find(|routine| routine.oid == oid)
+    {
+      let args: Vec<String> = routine
+        .arg_ty_li
+        .iter()
+        .map(|ty| self.format_type(*ty, -1))
+        .collect();
+      return format!("{}({})", routine.name, args.join(","));
+    }
+    oid.to_string()
+  }
+
+  /// Renders a relation OID as its unqualified name.
+  fn render_relation_name(&self, oid: u32) -> String {
+    if let Some(spec) = relation_by_oid(oid) {
+      return String::from(spec.name);
+    }
+    let org = self.org();
+    let db = self.db();
+    let mut table_index = 0;
+    while let Some(table) = self.source.table_at(org, db, table_index) {
+      if table.meta.pg_oid == oid {
+        return table.meta.name.to_string();
+      }
+      table_index += 1;
+    }
+    let mut view_index = 0;
+    while let Some(view) = self.source.view_at(org, db, view_index) {
+      if view.view_id == oid {
+        return view.name.to_string();
+      }
+      view_index += 1;
+    }
+    let mut sequence_index = 0;
+    while let Some(sequence) = self.source.sequence_at(org, db, sequence_index) {
+      if sequence.pg_oid.get() == oid {
+        return sequence.name.to_string();
+      }
+      sequence_index += 1;
+    }
+    oid.to_string()
+  }
+
+  /// Renders a namespace OID as its schema name.
+  fn render_namespace_name(&self, oid: u32) -> String {
+    if oid == schema_pg_oid(PG_CATALOG_SCHEMA_ID) {
+      return String::from(PG_CATALOG);
+    }
+    if oid == schema_pg_oid(INFORMATION_SCHEMA_ID) {
+      return String::from(INFORMATION_SCHEMA);
+    }
+    if oid == ANYDB_SCHEMA_OID {
+      return String::from(ANYDB_SCHEMA);
+    }
+    let mut index = 0;
+    while let Some(schema) = self.source.schema_at(self.org(), self.db(), index) {
+      if schema_pg_oid(schema.schema_id) == oid {
+        return schema.name.to_string();
+      }
+      index += 1;
+    }
+    oid.to_string()
+  }
 }

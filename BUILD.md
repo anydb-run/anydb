@@ -1,6 +1,6 @@
 # 单仓构建与测试
 
-检出主仓即可取得根工作区和 33 个模块。PostgreSQL 数值和时间编解码分别位于 `alg/codec/pg_numeric_wire` 和 `alg/codec/pg_temporal_wire`，由本地路径依赖直接引用。无需手工拼装相邻仓库。
+检出主仓即可取得根工作区和 `conf/modules.js` 登记的各模块。PostgreSQL 数值和时间编解码分别位于 `alg/codec/pg_numeric_wire` 和 `alg/codec/pg_temporal_wire`，由本地路径依赖直接引用。无需手工拼装相邻仓库。
 
 使用 `./sync.js --dry-run` 检查目录和工作区归属。执行 `./sync.js` 只会补齐 `conf/release.json` 固定的独立 workerd。若该目录已存在并且提交不一致，脚本会停止并保留现场。普通模块不接受嵌套 Git 目录。算法和运行时共享库仍独立发布，主仓包含构建所需的快照。
 
@@ -13,7 +13,7 @@
 
 ## 本地测试
 
-- `./test.sh` 先执行本地路径检查，再运行根工作区契约和模拟实现，以及 PostgreSQL、S3、DNS、邮件工作区。
+- `./test.sh` 先执行本地路径检查，再运行根工作区契约和模拟实现，以及 PostgreSQL、Valkey、S3、DNS、邮件工作区。
 - `./test.sh --module db/pg -p anydb_pg_proto` 只运行指定模块中的协议包。将路径换成 `kv`、`obj`、`hio/net` 等即可选择其他工作区。直接使用 `./test.sh -p anydb_spi_obj` 仍按原方式把参数传给根工作区。
 - `./test.sh --all-modules` 运行根和全部登记工作区。根、PostgreSQL 与 hio 系列沿用全部特性，其余模块沿用默认特性。独立的 `plugin/pgext` 和外部 workerd 保留各自的构建流程。
 - 应用工作区及全模块测试要求先同步 workerd，Cargo 解析可选依赖时也需要适配器清单。显式启用 `worker_workerd` 还需 Bazel 工具和对应缓存。

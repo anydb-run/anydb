@@ -6,10 +6,10 @@
 //! by-value or fixed-length datum as a pointer.
 
 use core::{
+  cell::Cell,
   ffi::{c_int, c_void},
   ptr::null_mut,
 };
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 use anydb_pg_abi::{
   AbiError, PgAbiHost, has_pending_error, owned_from_pg_array, reset_pending_error,
@@ -42,20 +42,22 @@ unsafe extern "C" {
   fn anydb_abi_call_init(fn_ptr: unsafe extern "C" fn()) -> c_int;
 }
 
-static CONSTRUCT_RETURNED: AtomicBool = AtomicBool::new(true);
-static DECONSTRUCT_ARRAY: AtomicUsize = AtomicUsize::new(0);
-static DECONSTRUCT_ELEMS: AtomicUsize = AtomicUsize::new(usize::MAX);
-static DECONSTRUCT_NULLS: AtomicUsize = AtomicUsize::new(usize::MAX);
-static DECONSTRUCT_NELEMS: AtomicI32 = AtomicI32::new(-1);
+thread_local! {
+  static CONSTRUCT_RETURNED: Cell<bool> = const { Cell::new(true) };
+  static DECONSTRUCT_ARRAY: Cell<usize> = const { Cell::new(0) };
+  static DECONSTRUCT_ELEMS: Cell<usize> = const { Cell::new(usize::MAX) };
+  static DECONSTRUCT_NULLS: Cell<usize> = const { Cell::new(usize::MAX) };
+  static DECONSTRUCT_NELEMS: Cell<i32> = const { Cell::new(-1) };
+}
 
 unsafe extern "C" fn construct_unsupported_oid() {
   // SAFETY: Runs inside the `anydb_abi_call_init` trampoline; the by-value
   // int4-shaped datum must not be dereferenced as a varlena pointer.
   unsafe {
     let mut elem: usize = 7;
-    CONSTRUCT_RETURNED.store(false, Ordering::SeqCst);
+    CONSTRUCT_RETURNED.with(|flag| flag.set(false));
     let _ = construct_array_builtin(&raw mut elem, 1, UNKNOWN_OID);
-    CONSTRUCT_RETURNED.store(true, Ordering::SeqCst);
+    CONSTRUCT_RETURNED.with(|flag| flag.set(true));
   }
 }
 
@@ -63,7 +65,7 @@ unsafe extern "C" fn deconstruct_unsupported_oid() {
   // SAFETY: Runs inside the `anydb_abi_call_init` trampoline; `DECONSTRUCT_ARRAY`
   // is a valid `ArrayType` header carrying `UNKNOWN_OID`.
   unsafe {
-    let array = DECONSTRUCT_ARRAY.load(Ordering::SeqCst) as *mut c_void;
+    let array = DECONSTRUCT_ARRAY.with(Cell::get) as *mut c_void;
     let mut elems: *mut usize = null_mut();
     let mut nulls: *mut bool = null_mut();
     let mut nelems: c_int = 0;
@@ -74,16 +76,16 @@ unsafe extern "C" fn deconstruct_unsupported_oid() {
       &raw mut nulls,
       &raw mut nelems,
     );
-    DECONSTRUCT_ELEMS.store(elems as usize, Ordering::SeqCst);
-    DECONSTRUCT_NULLS.store(nulls as usize, Ordering::SeqCst);
-    DECONSTRUCT_NELEMS.store(nelems, Ordering::SeqCst);
+    DECONSTRUCT_ELEMS.with(|cell| cell.set(elems as usize));
+    DECONSTRUCT_NULLS.with(|cell| cell.set(nulls as usize));
+    DECONSTRUCT_NELEMS.with(|cell| cell.set(nelems));
   }
 }
 
 #[test]
 fn construct_array_builtin_raises_for_an_unsupported_oid() {
   let _host = PgAbiHost::new();
-  CONSTRUCT_RETURNED.store(true, Ordering::SeqCst);
+  CONSTRUCT_RETURNED.with(|flag| flag.set(true));
   // SAFETY: The callback only calls the exported array builder.
   let jumped = unsafe { anydb_abi_call_init(construct_unsupported_oid) };
   assert_eq!(
@@ -91,7 +93,7 @@ fn construct_array_builtin_raises_for_an_unsupported_oid() {
     "construct_array_builtin must raise for an unsupported element OID"
   );
   assert!(
-    !CONSTRUCT_RETURNED.load(Ordering::SeqCst),
+    !CONSTRUCT_RETURNED.with(Cell::get),
     "construct_array_builtin must not return normally"
   );
   assert!(has_pending_error(), "the raised diagnostic must be pending");
@@ -105,10 +107,10 @@ fn deconstruct_array_builtin_raises_for_an_unsupported_oid() {
   // SAFETY: Explicit layout matches the by-value int4-shaped datum.
   let array = unsafe { construct_array(&raw mut elem, 1, UNKNOWN_OID, 4, true, b'i') };
   assert!(!array.is_null(), "array construction failed");
-  DECONSTRUCT_ARRAY.store(array as usize, Ordering::SeqCst);
-  DECONSTRUCT_ELEMS.store(usize::MAX, Ordering::SeqCst);
-  DECONSTRUCT_NULLS.store(usize::MAX, Ordering::SeqCst);
-  DECONSTRUCT_NELEMS.store(-1, Ordering::SeqCst);
+  DECONSTRUCT_ARRAY.with(|cell| cell.set(array as usize));
+  DECONSTRUCT_ELEMS.with(|cell| cell.set(usize::MAX));
+  DECONSTRUCT_NULLS.with(|cell| cell.set(usize::MAX));
+  DECONSTRUCT_NELEMS.with(|cell| cell.set(-1));
   // SAFETY: The callback only calls the exported array deconstructor.
   let jumped = unsafe { anydb_abi_call_init(deconstruct_unsupported_oid) };
   assert_eq!(
@@ -116,12 +118,12 @@ fn deconstruct_array_builtin_raises_for_an_unsupported_oid() {
     "deconstruct_array_builtin must raise for an unsupported element OID"
   );
   assert_eq!(
-    DECONSTRUCT_NELEMS.load(Ordering::SeqCst),
+    DECONSTRUCT_NELEMS.with(Cell::get),
     -1,
     "the deconstructor must not publish outputs before raising"
   );
-  assert_eq!(DECONSTRUCT_ELEMS.load(Ordering::SeqCst), usize::MAX);
-  assert_eq!(DECONSTRUCT_NULLS.load(Ordering::SeqCst), usize::MAX);
+  assert_eq!(DECONSTRUCT_ELEMS.with(Cell::get), usize::MAX);
+  assert_eq!(DECONSTRUCT_NULLS.with(Cell::get), usize::MAX);
   assert!(has_pending_error(), "the raised diagnostic must be pending");
   reset_pending_error();
 }

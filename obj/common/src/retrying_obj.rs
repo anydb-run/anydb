@@ -185,6 +185,10 @@ impl<O: ObjStore> ObjStore for RetryingObj<O> {
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     retry_idempotent!(self, self.inner.fence_epoch(scope, epoch))
   }
+
+  fn max_stream_obj_bytes(&self) -> Option<u64> {
+    self.inner.max_stream_obj_bytes()
+  }
 }
 
 impl<O: ObjStore + ObjStreamStore> ObjStreamStore for RetryingObj<O> {
@@ -288,6 +292,10 @@ impl<O: ObjStore> ObjStore for ObjRef<'_, O> {
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     self.0.fence_epoch(scope, epoch).await
+  }
+
+  fn max_stream_obj_bytes(&self) -> Option<u64> {
+    self.0.max_stream_obj_bytes()
   }
 }
 

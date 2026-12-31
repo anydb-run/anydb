@@ -6,6 +6,7 @@ use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::TableId;
+use anydb_store::SqlTxn;
 use hio_exec::cold_stack;
 
 use super::{
@@ -95,7 +96,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       budget,
       abort,
       max_row,
-      param_li,
+      mut param_li,
       result_fmt_li,
       catalog,
       ..
@@ -147,7 +148,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           .await
           .map_err(store_error_diag)?;
       } else {
-        guard.pin_autocommit_snapshot().map_err(store_error_diag)?;
+        guard
+          .pin_autocommit_snapshot()
+          .await
+          .map_err(store_error_diag)?;
       }
       Ok((
         guard.overlay().is_none_or(|overlay| overlay.is_empty()),
@@ -249,7 +253,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
             &plan,
             &node.option_li,
             node.input,
-            &param_li,
+            &mut param_li,
             text,
           );
           Ok((
@@ -331,7 +335,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         }
         _ => {
           let fast_row_opt = match point_fast.as_ref() {
-            Some(fast) => execute_point_select_fast(&bridge, fast, &plan, &param_li).await?,
+            Some(fast) => execute_point_select_fast(&bridge, fast, &plan, &mut param_li).await?,
             None => None,
           };
           if let Some(row_li) = fast_row_opt {
@@ -372,20 +376,20 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     // A `COPY FROM STDIN` statement keeps its snapshot until the stream
     // finishes, so every batch and trigger sees one statement snapshot.
     let keep_stmt_snapshot = outcome.as_ref().is_ok_and(|tuple| tuple.6.is_some());
-    let outcome = if !keep_stmt_snapshot {
+    let (pair, outcome) = if !keep_stmt_snapshot {
       // The statement snapshot ends with the statement, so a later statement
       // of the same explicit transaction pins a fresh one.
       match txn_handle_end.lease() {
-        Ok(mut guard) => {
-          guard.end_stmt_snapshot();
-          outcome
+        Ok(mut guard) => (guard.detach_stmt_snapshot(), outcome),
+        Err(err) if outcome.is_ok() && !fast_committed.get() => {
+          ((None, None), Err(store_error_diag(err)))
         }
-        Err(err) if outcome.is_ok() && !fast_committed.get() => Err(store_error_diag(err)),
-        Err(_) => outcome,
+        Err(_) => ((None, None), outcome),
       }
     } else {
-      outcome
+      ((None, None), outcome)
     };
+    SqlTxn::<B>::rollback_stmt_txn_pair(pair).await;
     // Staged `set_config` writes only reach the session when the statement
     // succeeds, so a failed statement leaves no partially applied state.
     let mut guc_write_li = take(&mut *guc_update_li.borrow_mut());

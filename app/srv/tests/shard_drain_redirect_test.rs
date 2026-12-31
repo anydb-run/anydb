@@ -157,27 +157,31 @@ fn witness_cfg(
   Ok(c)
 }
 
+struct DataPeers {
+  witness: Vec<(u32, SocketAddr)>,
+  kv_seeds: Vec<SocketAddr>,
+  obj: Vec<SocketAddr>,
+}
+
 fn data_cfg(
   id: u32,
   dir: &Path,
   peer_base: SocketAddr,
-  witness_peers: Vec<(u32, SocketAddr)>,
-  kv_seeds: Vec<SocketAddr>,
-  obj_peers: Vec<SocketAddr>,
+  peers: DataPeers,
   shard_count: u32,
 ) -> Result<DaemonCfg, Box<dyn Error>> {
   let mut c = base_cfg(dir)?;
   c.engine.shared.node_id = Some(id);
   c.admin_listen = free_tcp_addr()?;
-  c.node.enabled_role_li = if obj_peers.is_empty() {
+  c.node.enabled_role_li = if peers.obj.is_empty() {
     vec![NodeRole::Obj, NodeRole::Kv]
   } else {
     vec![NodeRole::Kv]
   };
   c.node.peer_listen = Some(peer_base);
-  c.node.consensus_peer_li = witness_peers;
-  c.node.kv_peer_li = kv_seeds;
-  c.node.obj_peer_li = obj_peers;
+  c.node.consensus_peer_li = peers.witness;
+  c.node.kv_peer_li = peers.kv_seeds;
+  c.node.obj_peer_li = peers.obj;
   c.node.shard_count = Some(shard_count);
   c.node.init_shard_li = None;
   Ok(c)
@@ -258,9 +262,11 @@ fn single_node_m_shard_drain_rejects_cleanly_without_leaving_unowned_shard() -> 
     1,
     &d1,
     p1,
-    vec![(101, w)],
-    vec![w],
-    Vec::new(),
+    DataPeers {
+      witness: vec![(101, w)],
+      kv_seeds: vec![w],
+      obj: Vec::new(),
+    },
     sc,
   )?)?;
   let (_, snap) = wait_data_active(w, &[1])?;
@@ -272,6 +278,7 @@ fn single_node_m_shard_drain_rejects_cleanly_without_leaving_unowned_shard() -> 
   cli_cfg.engine.shared.data_dir = None;
   cli_cfg.admin_listen = free_tcp_addr()?;
   cli_cfg.node.enabled_role_li = vec![NodeRole::Compact];
+  cli_cfg.node.consensus_peer_li = vec![(101, w)];
   cli_cfg.node.kv_peer_li = vec![p1];
   cli_cfg.node.obj_peer_li = vec![peer_offset(p1, 1)];
   let roles = validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[])?;
@@ -281,18 +288,30 @@ fn single_node_m_shard_drain_rejects_cleanly_without_leaving_unowned_shard() -> 
     let stop = Shutdown::new();
     let (kv_opt, hs) = boot_node_kv(&cli_cfg, roles, 99, 0, None, &stop).await?;
     let kv = kv_opt.ok_or("missing remote kv")?;
-    let key = b"single-node-drain-k".to_vec();
+    let key = b"k-single-node-drain".to_vec();
     let f = {
       let mut out = None;
-      for _ in 0..40 {
-        let _ = kv.get(&key, None, None).await;
-        if let Ok(fence) = kv.shard_fence(&key) {
-          out = Some(fence);
-          break;
+      let mut last_get_err = None;
+      let mut last_fence_err = None;
+      // Allow up to 10s (matching `wait_owner`) for cold on-demand acquire and topo sync.
+      for _ in 0..200 {
+        if let Err(err) = kv.get(&key, None, None).await {
+          last_get_err = Some(err);
+        }
+        match kv.shard_fence(&key) {
+          Ok(fence) => {
+            out = Some(fence);
+            break;
+          }
+          Err(err) => last_fence_err = Some(err),
         }
         sleep(Duration::from_millis(50)).await;
       }
-      out.ok_or("single-node fence did not converge")?
+      out.ok_or_else(|| {
+        format!(
+          "single-node fence did not converge: get={last_get_err:?}, fence={last_fence_err:?}"
+        )
+      })?
     };
     kv.write_batch(
       &[f],
@@ -364,18 +383,22 @@ fn m_shard_drain_redirects_default_hash_owner_to_live_peer_and_client_recovers()
     1,
     &d1,
     p1,
-    vec![(101, w)],
-    vec![w],
-    Vec::new(),
+    DataPeers {
+      witness: vec![(101, w)],
+      kv_seeds: vec![w],
+      obj: Vec::new(),
+    },
     sc,
   )?)?;
   let mut n2 = NodeGuard::spawn(data_cfg(
     2,
     &d2,
     p2,
-    vec![(101, w)],
-    vec![w, p1],
-    vec![peer_offset(p1, 1)],
+    DataPeers {
+      witness: vec![(101, w)],
+      kv_seeds: vec![w, p1],
+      obj: vec![peer_offset(p1, 1)],
+    },
     sc,
   )?)?;
   let (_, snap0) = wait_data_active(w, &[1, 2])?;
@@ -500,7 +523,17 @@ fn m_shard_drain_redirects_default_hash_owner_to_live_peer_and_client_recovers()
       Some(b"after-drain".to_vec())
     );
 
-    let final_route = client.route_shard(ShardId::new(sid), 1_000)?;
+    // Background topology sync refreshes asynchronously after RetryNow; poll briefly until the router converges.
+    let route_dl = Instant::now() + Duration::from_secs(2);
+    let final_route = loop {
+      match client.route_shard(ShardId::new(sid), 1_000) {
+        Ok(route) if route.owner == NodeId(2) && route.shard_epoch.is_some_and(|e| e.0 > e1) => {
+          break route;
+        }
+        res if Instant::now() >= route_dl => break res?,
+        _ => sleep(Duration::from_millis(20)).await,
+      }
+    };
     assert_eq!(final_route.owner, NodeId(2));
     assert!(final_route.shard_epoch.is_some_and(|e| e.0 > e1));
 

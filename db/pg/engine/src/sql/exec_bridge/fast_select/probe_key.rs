@@ -3,9 +3,14 @@
 use core::mem::replace;
 
 use anydb_tuple::TupleBuf;
+use ihash::{Entry, HashMap, HashMapExt, hash64};
 
 /// Inline capacity of a single encoded row or index key.
 const STACK_KEY_CAP: usize = 64;
+/// Maximum batch key count deduplicated with an inline linear scan.
+const LINEAR_DEDUP_LIMIT: usize = 16;
+/// Sentinel terminating an intrusive hash collision chain.
+const NO_NEXT: usize = usize::MAX;
 
 /// Fixed-width stack-first key buffer for one encoded point key.
 pub(super) struct ProbeKeyBuf {
@@ -173,6 +178,97 @@ pub(super) enum PointKeySet {
 pub(super) struct PointKeyBatch {
   buf: Vec<u8>,
   span_li: Vec<(usize, usize)>,
+  /// Lazily allocated hash index enabled only once `span_li.len() > LINEAR_DEDUP_LIMIT`.
+  dedup: Option<Box<PointKeyDedup>>,
+}
+
+/// Intrusive hash index mapping `hash64(key)` to `span_li` chains for exact comparison.
+struct PointKeyDedup {
+  head_map: HashMap<u64, usize>,
+  next_li: Vec<usize>,
+}
+
+impl PointKeyDedup {
+  /// Builds the hash index from an already-deduplicated span slice.
+  fn build(buf: &[u8], span_li: &[(usize, usize)]) -> Self {
+    let mut head_map = HashMap::with_capacity(span_li.len());
+    let mut next_li = Vec::with_capacity(span_li.len());
+    for (idx, &(start, len)) in span_li.iter().enumerate() {
+      let Some(slice) = buf.get(start..start.saturating_add(len)) else {
+        next_li.push(NO_NEXT);
+        continue;
+      };
+      let hash = hash64(slice);
+      let prev = head_map.insert(hash, idx).unwrap_or(NO_NEXT);
+      next_li.push(prev);
+    }
+    Self { head_map, next_li }
+  }
+}
+
+/// Appends `key` into the flat buffer and returns its new span index.
+fn append_span(buf: &mut Vec<u8>, span_li: &mut Vec<(usize, usize)>, key: &[u8]) -> usize {
+  let idx = span_li.len();
+  let start = buf.len();
+  buf.extend_from_slice(key);
+  span_li.push((start, key.len()));
+  idx
+}
+
+/// Checks whether the span at `idx` equals `key`.
+fn span_key_eq(buf: &[u8], span_li: &[(usize, usize)], idx: usize, key: &[u8]) -> bool {
+  span_li
+    .get(idx)
+    .and_then(|&(start, len)| buf.get(start..start.saturating_add(len)))
+    == Some(key)
+}
+
+impl PointKeyBatch {
+  /// Checks for `key` with an inline scan over small batches.
+  fn contains_linear(&self, key: &[u8]) -> bool {
+    self
+      .span_li
+      .iter()
+      .any(|&(start, len)| self.buf.get(start..start.saturating_add(len)) == Some(key))
+  }
+
+  /// Inserts `key` if absent, promoting to a hash index above `LINEAR_DEDUP_LIMIT`.
+  fn push_unique(&mut self, key: &[u8]) {
+    if let Some(dedup) = self.dedup.as_deref_mut() {
+      let hash = hash64(key);
+      match dedup.head_map.entry(hash) {
+        Entry::Occupied(mut occupied) => {
+          let mut cursor = *occupied.get();
+          while cursor != NO_NEXT {
+            if span_key_eq(&self.buf, &self.span_li, cursor, key) {
+              return;
+            }
+            let Some(&next) = dedup.next_li.get(cursor) else {
+              break;
+            };
+            cursor = next;
+          }
+          let new_idx = append_span(&mut self.buf, &mut self.span_li, key);
+          let prev_head = occupied.insert(new_idx);
+          dedup.next_li.push(prev_head);
+        }
+        Entry::Vacant(vacant) => {
+          let new_idx = append_span(&mut self.buf, &mut self.span_li, key);
+          dedup.next_li.push(NO_NEXT);
+          vacant.insert(new_idx);
+        }
+      }
+      return;
+    }
+
+    if self.contains_linear(key) {
+      return;
+    }
+    append_span(&mut self.buf, &mut self.span_li, key);
+    if self.span_li.len() > LINEAR_DEDUP_LIMIT {
+      self.dedup = Some(Box::new(PointKeyDedup::build(&self.buf, &self.span_li)));
+    }
+  }
 }
 
 impl PointKeySet {
@@ -208,10 +304,27 @@ impl PointKeySet {
     }
   }
 
+  /// Appends borrowed slices of every key in insertion order.
+  pub(super) fn collect_slices<'a>(&'a self, out: &mut Vec<&'a [u8]>) -> Option<()> {
+    match self {
+      Self::Empty => Some(()),
+      Self::Single(key) => {
+        out.push(key.as_slice());
+        Some(())
+      }
+      Self::Batch(batch) => {
+        out.reserve(batch.span_li.len());
+        for &(start, len) in &batch.span_li {
+          out.push(batch.buf.get(start..start.saturating_add(len))?);
+        }
+        Some(())
+      }
+    }
+  }
+
   /// Inserts one key while preserving first-occurrence order.
   pub(super) fn push_unique(&mut self, key: &[u8]) {
-    let previous = replace(self, Self::Empty);
-    match previous {
+    match self {
       Self::Empty => {
         let mut single = ProbeKeyBuf::new();
         single.extend_from_slice(key);
@@ -219,31 +332,37 @@ impl PointKeySet {
       }
       Self::Single(existing) => {
         if existing.as_slice() == key {
-          *self = Self::Single(existing);
           return;
         }
-        let mut buf = Vec::with_capacity(existing.len() + key.len());
         let first_len = existing.len();
+        let mut buf = Vec::with_capacity(first_len.saturating_add(key.len()));
         buf.extend_from_slice(existing.as_slice());
         let second_start = buf.len();
         buf.extend_from_slice(key);
         *self = Self::Batch(PointKeyBatch {
           buf,
           span_li: vec![(0, first_len), (second_start, key.len())],
+          dedup: None,
         });
       }
-      Self::Batch(mut batch) => {
-        let duplicate = batch
-          .span_li
-          .iter()
-          .any(|&(start, len)| batch.buf.get(start..start.saturating_add(len)) == Some(key));
-        if !duplicate {
-          let start = batch.buf.len();
-          batch.buf.extend_from_slice(key);
-          batch.span_li.push((start, key.len()));
-        }
-        *self = Self::Batch(batch);
+      Self::Batch(batch) => {
+        batch.push_unique(key);
       }
     }
+  }
+
+  /// Sorts batch keys in encoded byte order (or reversed when `desc` is true).
+  pub(super) fn sort(&mut self, desc: bool) {
+    let Self::Batch(batch) = self else {
+      return;
+    };
+    let buf = &batch.buf;
+    batch
+      .span_li
+      .sort_unstable_by(|&(a_start, a_len), &(b_start, b_len)| {
+        let ord = buf[a_start..a_start + a_len].cmp(&buf[b_start..b_start + b_len]);
+        if desc { ord.reverse() } else { ord }
+      });
+    batch.dedup = None;
   }
 }

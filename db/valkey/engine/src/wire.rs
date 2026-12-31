@@ -15,7 +15,7 @@ use hio::{
   time::sleep,
   try_spawn_local,
 };
-use hio_buf::LocalBufMut;
+use hio_buf::{BufPool, LocalBufMut, PooledBuf, SizeClass};
 use hio_sync::{AbortToken, Semaphore};
 
 use crate::{
@@ -51,6 +51,10 @@ const MAX_CONNECTIONS: usize = 1024;
 const REFRESH: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const OVERSIZE_ERR: &[u8] = b"ERR response exceeds output limit";
+
+thread_local! {
+  static READ_POOL: BufPool = BufPool::new();
+}
 
 /// Effective transport policy of one connection.
 #[derive(Clone, Copy)]
@@ -192,14 +196,69 @@ struct ServeSetup<P, K, A> {
 
 async fn read_chunk<S: AsyncReadRent>(
   stream: &mut S,
-  buf: Vec<u8>,
+  mut buf: PooledBuf,
   timeout: Duration,
-) -> Option<(usize, Vec<u8>)> {
+) -> Option<(usize, PooledBuf)> {
+  buf.clear();
   let (read, buf) = match select(stream.read(buf), sleep(timeout)).await {
     Either::Left(pair) => pair,
     Either::Right(()) => return None,
   };
   Some((read.ok()?, buf))
+}
+
+#[inline]
+fn may_yield_cmd(name: &[u8]) -> bool {
+  matches!(
+    name.first(),
+    Some(
+      b'B'
+        | b'b'
+        | b'D'
+        | b'd'
+        | b'E'
+        | b'e'
+        | b'F'
+        | b'f'
+        | b'I'
+        | b'i'
+        | b'K'
+        | b'k'
+        | b'R'
+        | b'r'
+        | b'S'
+        | b's'
+        | b'W'
+        | b'w'
+        | b'X'
+        | b'x'
+    )
+  ) && (name.eq_ignore_ascii_case(b"BLPOP")
+    || name.eq_ignore_ascii_case(b"BRPOP")
+    || name.eq_ignore_ascii_case(b"BLMOVE")
+    || name.eq_ignore_ascii_case(b"BRPOPLPUSH")
+    || name.eq_ignore_ascii_case(b"BLMPOP")
+    || name.eq_ignore_ascii_case(b"BZPOPMIN")
+    || name.eq_ignore_ascii_case(b"BZPOPMAX")
+    || name.eq_ignore_ascii_case(b"BZMPOP")
+    || name.eq_ignore_ascii_case(b"XREAD")
+    || name.eq_ignore_ascii_case(b"XREADGROUP")
+    || name.eq_ignore_ascii_case(b"EVAL")
+    || name.eq_ignore_ascii_case(b"EVAL_RO")
+    || name.eq_ignore_ascii_case(b"EVALSHA")
+    || name.eq_ignore_ascii_case(b"EVALSHA_RO")
+    || name.eq_ignore_ascii_case(b"FCALL")
+    || name.eq_ignore_ascii_case(b"FCALL_RO")
+    || name.eq_ignore_ascii_case(b"EXEC")
+    || name.eq_ignore_ascii_case(b"FLUSHDB")
+    || name.eq_ignore_ascii_case(b"SCAN")
+    || name.eq_ignore_ascii_case(b"KEYS")
+    || name.eq_ignore_ascii_case(b"DBSIZE")
+    || name.eq_ignore_ascii_case(b"RANDOMKEY")
+    || name.eq_ignore_ascii_case(b"INFO")
+    || name.eq_ignore_ascii_case(b"SCRIPT")
+    || name.eq_ignore_ascii_case(b"FUNCTION")
+    || name.eq_ignore_ascii_case(b"WATCH"))
 }
 
 async fn flush_out<S: AsyncWriteRent>(
@@ -254,7 +313,9 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
   let mut client = ClientMeta::with_new_id();
   let mut gate = ReplyGate::new();
   let mut pending = Vec::new();
-  let mut input = vec![0; 16 * 1024];
+  let pool = READ_POOL.with(Clone::clone);
+  let mut input = pool.alloc(SizeClass::K16);
+  let mut key_scratch = Vec::new();
   let mut out = LocalBufMut::new();
   let mut usage = MeteredUsage::new(&ctx.meter);
   loop {
@@ -275,8 +336,9 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
       {
         Either::Left(res) => res,
         Either::Right(_) => {
-          // `hio::select` dropped the in-flight `read_chunk` along with `input`.
-          input = vec![0; 16 * 1024];
+          // `hio::select` drops the interrupted `read_chunk`; its `PooledBuf`
+          // returns to `READ_POOL` on drop/cancellation without freeing memory.
+          input = pool.alloc(SizeClass::K16);
           continue;
         }
       },
@@ -298,6 +360,8 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
     };
     let mut consumed = 0;
     let mut close_after_flush = false;
+    let mut needs_maintain = true;
+    let mut batch_now = None;
     {
       let mut decoder = RequestDecoder::new(raw);
       loop {
@@ -311,9 +375,17 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
         if out.len() >= super::OUTPUT_WATERMARK {
           usage.settle();
           out = flush_out(&mut stream, out, ctx.io_timeout).await?;
+          needs_maintain = true;
+          batch_now = None;
         }
-        if !maintain_login(ctx, &mut login, &mut usage, policy).await {
-          return None;
+        if needs_maintain || ctx.refresh.is_zero() {
+          if !maintain_login(ctx, &mut login, &mut usage, policy).await {
+            return None;
+          }
+          if !needs_maintain {
+            batch_now = None;
+          }
+          needs_maintain = false;
         }
         let start = decoder.position();
         let cmd = match decode(&mut decoder) {
@@ -362,10 +434,9 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
         }
         let name = cmd.name().unwrap_or_default();
         let control_cmd = name.eq_ignore_ascii_case(b"AUTH") || name.eq_ignore_ascii_case(b"HELLO");
-        if login.is_some() && !control_cmd {
+        if !control_cmd && let Some(current) = login.as_mut() {
           let before = out.len();
           let outcome = {
-            let current = login.as_mut()?;
             usage.prepare(&current.session);
             usage.add_bytes(read_len, 0);
             let mut sink = ReplySink {
@@ -381,12 +452,18 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
               client_id: client.id(),
               abort: &ctx.abort,
               usage: usage.delta_mut(),
+              batch_now: &mut batch_now,
+              key_scratch: &mut key_scratch,
             };
             current
               .session
               .execute_into_with(&ctx.kv, &cmd, &mut io)
               .await
           };
+          if may_yield_cmd(name) {
+            needs_maintain = true;
+            batch_now = None;
+          }
           match outcome {
             Ok(true) => {
               let emitted = gate.finish_output(&mut out, before);
@@ -396,7 +473,7 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
             Ok(false) => {
               usage.settle();
               let keep = out.len();
-              let session = login.as_ref().map(|current| &current.session);
+              let session = Some(&current.session);
               return reject_oversize(&mut stream, out, keep, &ctx.meter, session, ctx.io_timeout)
                 .await;
             }
@@ -414,6 +491,10 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
         {
           return None;
         }
+        // Re-check login state so newly authenticated replica sessions pin
+        // their generation lease before subsequent pipelined commands run.
+        needs_maintain = true;
+        batch_now = None;
         if !fits_output_limit(out.len().saturating_sub(before), ctx.max_output) {
           let session = login.as_ref().map(|current| &current.session);
           return reject_oversize(

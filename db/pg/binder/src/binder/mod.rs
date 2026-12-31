@@ -33,6 +33,7 @@ mod select;
 mod sys_func;
 mod sys_func_arg;
 mod sys_func_name;
+mod sys_func_sig;
 
 pub use dml::{canonical_index_elem, canonical_index_expr, encode_index_expr_raw, index_elem_attr};
 use scope::ScopeIndex;
@@ -629,6 +630,7 @@ fn is_oid_like(ty: SqlType) -> bool {
     SqlType::Oid
       | SqlType::Regclass
       | SqlType::Regproc
+      | SqlType::Regprocedure
       | SqlType::Regtype
       | SqlType::Regnamespace
       | SqlType::Regrole

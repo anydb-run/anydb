@@ -17,8 +17,10 @@ use crate::{
   GatePermit,
   error::{LsmErr, LsmResult},
   group::{CommitTsGuard, SyncSlotState, SyncWaiter, peek_slot_waker, take_done_waker},
-  group_commit::{Inner, LsmState, invalidate_wal_cache, record_uploaded_wal_seg},
-  persist::{build_wal_segments_with_frozen, upload_wal_segments},
+  group_commit::{
+    Inner, LsmState, invalidate_wal_cache, record_uploaded_wal_seg, validate_engine_write,
+  },
+  persist::{WalSegLimits, build_wal_segments_with_frozen, upload_wal_segments},
 };
 
 struct SyncCancelGuard<O, C> {
@@ -40,21 +42,26 @@ impl<O, C> Drop for SyncCancelGuard<O, C> {
       }
       *slot_st = SyncSlotState::Cancelled;
     }
-    let handoff_waker = {
+    let (removed, handoff_waker) = {
       let mut st = self.inner.state.borrow_mut();
-      if let Some(idx) = st.sync_queue.iter().position(|w| w.id == self.waiter_id)
+      let removed = if let Some(idx) = st.sync_queue.iter().position(|w| w.id == self.waiter_id)
         && let Some(removed) = st.sync_queue.remove(idx)
       {
         st.queued_sync_bytes = st.queued_sync_bytes.saturating_sub(removed.approx_bytes);
-      }
-      if !st.leader_active
+        Some(removed)
+      } else {
+        None
+      };
+      let handoff_waker = if !st.leader_active
         && let Some(front) = st.sync_queue.front()
       {
         peek_slot_waker(&front.slot)
       } else {
         None
-      }
+      };
+      (removed, handoff_waker)
     };
+    drop(removed);
     self.inner.bp_notify.notify_waiter_li();
     if let Some(w) = handoff_waker {
       w.wake();
@@ -73,7 +80,7 @@ struct LeaderGuard<O, C> {
 
 impl<O, C> LeaderGuard<O, C> {
   fn finalize_batch(&mut self, io_err: Option<LsmErr>, dropping: bool) {
-    let wakers = {
+    let (wakers, dropped) = {
       let mut st = self.inner.state.borrow_mut();
       if dropping {
         st.leader_active = false;
@@ -97,6 +104,7 @@ impl<O, C> LeaderGuard<O, C> {
         &self.in_flight_batch,
       );
       let mut out = Vec::with_capacity(self.in_flight_batch.len());
+      let mut dropped = Vec::new();
       let mut first_unwritten = false;
       let mut first_apply_err: Option<LsmErr> = None;
       let mut requeue = Vec::new();
@@ -148,6 +156,7 @@ impl<O, C> LeaderGuard<O, C> {
         if let Some(wk) = take_done_waker(&waiter.slot, res) {
           out.push(wk);
         }
+        dropped.push(waiter);
       }
 
       if retry && !first_unwritten {
@@ -170,6 +179,8 @@ impl<O, C> LeaderGuard<O, C> {
           if keep {
             st.queued_sync_bytes = st.queued_sync_bytes.saturating_add(waiter.approx_bytes);
             st.sync_queue.push_front(waiter);
+          } else {
+            dropped.push(waiter);
           }
         }
       }
@@ -181,8 +192,9 @@ impl<O, C> LeaderGuard<O, C> {
           }
         }
       }
-      out
+      (out, dropped)
     };
+    drop(dropped);
     self.inner.wal_io_notify.notify_waiter_li();
     self.inner.bp_notify.notify_waiter_li();
     for wk in wakers {
@@ -246,6 +258,7 @@ pub(crate) async fn submit_sync_write<O: ObjStore, C>(
   registration: Option<CommitTsGuard>,
   permits: Vec<GatePermit>,
 ) -> LsmResult<u64> {
+  validate_engine_write(inner, &op_li, approx_bytes)?;
   let slot = Rc::new(RefCell::new(SyncSlotState::Queued { waker: None }));
   let (waiter_id, wake_leader) = {
     let mut st = inner.state.borrow_mut();
@@ -335,9 +348,10 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
   };
 
   loop {
+    let mut dropped = Vec::new();
     let should_coalesce = {
       let mut st = inner.state.borrow_mut();
-      prune_cancelled(&mut st);
+      prune_cancelled(&mut st, &mut dropped);
       if st.sync_queue.is_empty() {
         break;
       }
@@ -346,6 +360,7 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
         && st.queued_sync_bytes < inner.cfg.wal_group_max_bytes
         && st.sync_queue.len() < inner.cfg.wal_group_max_records
     };
+    drop(dropped);
 
     if should_coalesce {
       // Allow same-turn concurrent writes to enqueue into one group commit (FIFO past LIFO slot).
@@ -376,21 +391,24 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
     }
 
     let _wal_guard = inner.wal_gate.lock().await;
+    let mut dropped = Vec::new();
     let prepared = {
       let mut st = inner.state.borrow_mut();
-      prune_cancelled(&mut st);
+      prune_cancelled(&mut st, &mut dropped);
       let mut batch_bytes = 0_usize;
       while let Some(front) = st.sync_queue.front() {
         let is_cancelled = matches!(*front.slot.borrow(), SyncSlotState::Cancelled);
         if is_cancelled {
           if let Some(removed) = st.sync_queue.pop_front() {
             st.queued_sync_bytes = st.queued_sync_bytes.saturating_sub(removed.approx_bytes);
+            dropped.push(removed);
           }
           continue;
         }
         if !guard.in_flight_batch.is_empty()
           && (guard.in_flight_batch.len() >= inner.cfg.wal_group_max_records
-            || batch_bytes.saturating_add(front.approx_bytes) > inner.cfg.wal_group_max_bytes)
+            || batch_bytes.saturating_add(front.approx_bytes)
+              > inner.effective_wal_group_bytes().max(1))
         {
           break;
         }
@@ -427,8 +445,11 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
         &st.frozen_wal_segs,
         guard.base_seq,
         &guard.in_flight_batch,
-        split_at,
-        inner.cfg.wal_group_max_bytes,
+        WalSegLimits {
+          group_max_bytes: inner.effective_wal_group_bytes(),
+          obj_max_bytes: inner.wal_obj_max_bytes,
+          split_at,
+        },
       ) {
         Ok((segments, new_frozen)) => {
           st.frozen_wal_segs.extend(new_frozen);
@@ -441,6 +462,7 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
         Err(err) => Err(err),
       }
     };
+    drop(dropped);
     let segments = match prepared {
       Ok(segs) => segs,
       Err(err) => {
@@ -476,13 +498,14 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
   }
 }
 
-fn prune_cancelled(st: &mut LsmState) {
+fn prune_cancelled(st: &mut LsmState, dropped: &mut Vec<SyncWaiter>) {
   while let Some(front) = st.sync_queue.front() {
     if !matches!(*front.slot.borrow(), SyncSlotState::Cancelled) {
       break;
     }
     if let Some(removed) = st.sync_queue.pop_front() {
       st.queued_sync_bytes = st.queued_sync_bytes.saturating_sub(removed.approx_bytes);
+      dropped.push(removed);
     }
   }
 }

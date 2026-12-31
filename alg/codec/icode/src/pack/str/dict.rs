@@ -6,6 +6,59 @@ use super::{
 };
 use crate::fast::{load_u64_le, load_u128_le};
 
+trait DictSlot: Copy + Default {
+  fn is_empty(&self) -> bool;
+  fn clear(&mut self);
+}
+
+impl DictSlot for Slot16B {
+  #[inline(always)]
+  fn is_empty(&self) -> bool {
+    self.meta == 0
+  }
+
+  #[inline(always)]
+  fn clear(&mut self) {
+    self.meta = 0;
+  }
+}
+
+impl DictSlot for Slot32B {
+  #[inline(always)]
+  fn is_empty(&self) -> bool {
+    self.meta == 0
+  }
+
+  #[inline(always)]
+  fn clear(&mut self) {
+    self.meta = 0;
+  }
+}
+
+impl DictSlot for SlotLong {
+  #[inline(always)]
+  fn is_empty(&self) -> bool {
+    self.meta == 0
+  }
+
+  #[inline(always)]
+  fn clear(&mut self) {
+    self.meta = 0;
+  }
+}
+
+impl DictSlot for u64 {
+  #[inline(always)]
+  fn is_empty(&self) -> bool {
+    *self == 0
+  }
+
+  #[inline(always)]
+  fn clear(&mut self) {
+    *self = 0;
+  }
+}
+
 fn grow_slot<T: Copy + Default>(vec: &mut Vec<T>, cap: usize, mask: &mut usize) {
   if vec.len() < cap {
     vec.resize(cap, T::default());
@@ -16,26 +69,21 @@ fn grow_slot<T: Copy + Default>(vec: &mut Vec<T>, cap: usize, mask: &mut usize) 
 /// # Safety
 /// Every index in `used_li` must lie within `slot_li`.
 #[inline(always)]
-unsafe fn clear_slot_li<T>(
-  used_li: &mut Vec<u16>,
-  slot_li: &mut [T],
-  mut zero: impl FnMut(&mut T),
-) {
+unsafe fn clear_slot_li<T: DictSlot>(used_li: &mut Vec<u16>, slot_li: &mut [T]) {
   for &p in used_li.iter() {
     // SAFETY: caller guarantees every recorded index lies inside `slot_li`.
-    zero(unsafe { slot_li.get_unchecked_mut(usize::from(p)) });
+    unsafe { slot_li.get_unchecked_mut(usize::from(p)) }.clear();
   }
   used_li.clear();
 }
 
 #[inline(always)]
-fn rehash_slot<T: Copy + Default>(
+fn rehash_slot<T: DictSlot>(
   slot_li: &mut Vec<T>,
   used_li: &mut Vec<u16>,
   span_li: &[(u32, u32)],
   cap: usize,
   mask: &mut usize,
-  is_empty: impl Fn(&T) -> bool,
   mut init_slot: impl FnMut(u8, u32, usize) -> (usize, T),
 ) -> bool {
   grow_slot(slot_li, cap, mask);
@@ -47,7 +95,7 @@ fn rehash_slot<T: Copy + Default>(
     loop {
       // SAFETY: `p <= m < slot_li.len()`.
       let e = unsafe { slot_li.get_unchecked_mut(p) };
-      if is_empty(e) {
+      if e.is_empty() {
         collided |= p != p0;
         *e = entry;
         used_li.push(p as u16);
@@ -60,25 +108,23 @@ fn rehash_slot<T: Copy + Default>(
 }
 
 #[cold]
-fn tune_mul<T>(
+fn tune_mul<T: DictSlot>(
   slot_li: &mut [T],
   used_li: &mut Vec<u16>,
   span_li: &[(u32, u32)],
   hash_mul: &mut u64,
-  is_empty: impl Fn(&T) -> bool,
-  mut zero: impl FnMut(&mut T),
   mut init_slot: impl FnMut(u8, u32, usize, u64) -> (usize, T),
 ) -> bool {
   let base_mul = *hash_mul;
   'outer: for step in 1u64..=32 {
     let mul = base_mul.wrapping_add(MUL_STEP.wrapping_mul(step));
     // SAFETY: `used_li` only holds indices into `slot_li`.
-    unsafe { clear_slot_li(used_li, slot_li, &mut zero) };
+    unsafe { clear_slot_li(used_li, slot_li) };
     for (id, &(off, len)) in span_li.iter().enumerate() {
       let (p, entry) = init_slot(id as u8, off, len as usize, mul);
       // SAFETY: caller returns `p < slot_li.len()`.
       let e = unsafe { slot_li.get_unchecked_mut(p) };
-      if !is_empty(e) {
+      if !e.is_empty() {
         continue 'outer;
       }
       *e = entry;
@@ -130,12 +176,10 @@ impl SmallDict {
     // SAFETY: `used_state` selects the table whose indices populate `used_li`.
     unsafe {
       match self.used_state {
-        EncState::Dict8 => clear_slot_li(&mut self.used_li, &mut self.slot16, |e| e.meta = 0),
-        EncState::Dict16 => clear_slot_li(&mut self.used_li, &mut self.slot32, |e| e.meta = 0),
-        EncState::Dict48 => clear_slot_li(&mut self.used_li, &mut self.slot8, |e| *e = 0),
-        EncState::DictLong => {
-          clear_slot_li(&mut self.used_li, &mut self.slot_long, |e| e.meta = 0);
-        }
+        EncState::Dict8 => clear_slot_li(&mut self.used_li, &mut self.slot16),
+        EncState::Dict16 => clear_slot_li(&mut self.used_li, &mut self.slot32),
+        EncState::Dict48 => clear_slot_li(&mut self.used_li, &mut self.slot8),
+        EncState::DictLong => clear_slot_li(&mut self.used_li, &mut self.slot_long),
         _ => self.used_li.clear(),
       }
     }
@@ -168,7 +212,6 @@ impl SmallDict {
       &self.span_li,
       cap,
       &mut self.mask,
-      |e| e.meta == 0,
       |id, off, n| {
         // SAFETY: `off..off + n` lies inside `arena` and `n <= 8`.
         let word = unsafe { load_u64_le(arena.add(off as usize), n) };
@@ -187,8 +230,6 @@ impl SmallDict {
       &mut self.used_li,
       &self.span_li,
       &mut self.hash_mul,
-      |e| e.meta == 0,
-      |e| e.meta = 0,
       |id, off, n, mul| {
         // SAFETY: `off..off + n` lies inside `arena` and `n <= 8`.
         let word = unsafe { load_u64_le(arena.add(off as usize), n) };
@@ -212,7 +253,6 @@ impl SmallDict {
       &self.span_li,
       cap,
       &mut self.mask,
-      |e| e.meta == 0,
       |id, off, n| {
         // SAFETY: `off..off + n` lies inside `arena` and `n <= 16`.
         let (lo, hi) = unsafe { load_u128_le(arena.add(off as usize), n) };
@@ -231,8 +271,6 @@ impl SmallDict {
       &mut self.used_li,
       &self.span_li,
       &mut self.hash_mul,
-      |e| e.meta == 0,
-      |e| e.meta = 0,
       |id, off, n, mul| {
         // SAFETY: `off..off + n` lies inside `arena` and `n <= 16`.
         let (lo, hi) = unsafe { load_u128_le(arena.add(off as usize), n) };
@@ -255,7 +293,6 @@ impl SmallDict {
       &self.span_li,
       cap,
       &mut self.mask,
-      |&e| e == 0,
       |id, off, n| {
         // SAFETY: `off..off + n` lies inside `arena` and `n <= 48`.
         let h = unsafe { hash48_any(arena.add(off as usize), n) };
@@ -275,7 +312,6 @@ impl SmallDict {
       &self.span_li,
       new_cap,
       &mut self.mask,
-      |e| e.meta == 0,
       |id, off, n| {
         let h = any_hash(&arena[off as usize..off as usize + n]);
         (

@@ -341,10 +341,14 @@ impl<B: KvStore> SqlTxn<B> {
       KeyRange::forward(begin, end, page as usize)
     };
     let pair_li: PairLi = if let Some(ts) = base_ts {
-      let pair_li = self
-        .backend
-        .scan(&range, Some(tso_to_hlc_u64(ts)), deadline)
-        .await?;
+      let pair_li = if let Some(tx) = self.snapshot_reader_txn(ts) {
+        tx.scan(&range, deadline).await?
+      } else {
+        self
+          .backend
+          .scan(&range, Some(tso_to_hlc_u64(ts)), deadline)
+          .await?
+      };
       pair_li
         .into_iter()
         .map(|pair| (pair.key, pair.val))

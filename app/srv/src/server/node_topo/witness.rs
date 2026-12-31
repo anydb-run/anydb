@@ -16,7 +16,7 @@ use anydb_spi_cluster::{
   NodeRoleMask, Slot as SpiSlot, ValueKey as SpiValueKey,
 };
 use anydb_spi_type::{Epoch, NodeId, ShardId, TopoVer};
-pub(super) use hb::{boot_witness_topo_impl, propose_topo_cmd};
+pub(super) use hb::{boot_witness_topo_impl, propose_topo_cmd, propose_topo_cmd_with_cancel};
 use hio::PlatDriver;
 use hio_quic_plain::PlainStream;
 use hio_rpc::{CallCtx, RpcFrame, RpcResult, RpcStream};
@@ -190,6 +190,13 @@ impl WitnessTopoHooks {
   }
 }
 
+pub(super) struct HbEntry {
+  pub(super) incarnation: u64,
+  pub(super) state: MemberState,
+  pub(super) last_at: Instant,
+  pub(super) seen_hb: bool,
+}
+
 pub(super) struct WitnessTopoHost {
   pub(super) node_id: u32,
   pub(super) state: TopoState,
@@ -201,7 +208,7 @@ pub(super) struct WitnessTopoHost {
   pub(super) early_drop_map: HashMap<SpiValueKey, DropReason>,
   pub(super) fenced: bool,
   pub(super) committed_slot: Option<SpiSlot>,
-  pub(super) hb_map: HashMap<NodeId, (u64, MemberState, Instant)>,
+  pub(super) hb_map: HashMap<NodeId, HbEntry>,
   pub(super) inflight_down_map: HashMap<NodeId, u64>,
   pub(super) hb_wake: Rc<Notify>,
   pub(super) drain_batch: DrainBatchMachine,
@@ -576,7 +583,15 @@ impl WitnessTopoHost {
     if self.hb_map.is_empty() {
       self.hb_wake.notify_one();
     }
-    self.hb_map.insert(nid, (inc, state, Instant::now()));
+    self.hb_map.insert(
+      nid,
+      HbEntry {
+        incarnation: inc,
+        state,
+        last_at: Instant::now(),
+        seen_hb: true,
+      },
+    );
     WireHeartbeatResp {
       ok: true,
       reason: WireHeartbeatReject::None,

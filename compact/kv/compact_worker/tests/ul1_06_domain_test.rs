@@ -60,8 +60,7 @@ async fn seed(
   Ok(SstMeta::new(
     id,
     level,
-    built.min_key,
-    built.max_key,
+    (built.min_key, built.max_key),
     built.bytes.len() as u64,
     built.entry_cnt,
     domain,
@@ -312,8 +311,7 @@ fn exact_ff11_fe01_bounds_preserve_tombstones_across_worker_and_safegc() -> Test
     let m0 = SstMeta::new(
       1,
       0,
-      s0_built.min_key,
-      s0_built.max_key,
+      (s0_built.min_key, s0_built.max_key),
       s0_built.bytes.len() as u64,
       s0_built.entry_cnt,
       DOMAIN,
@@ -333,8 +331,7 @@ fn exact_ff11_fe01_bounds_preserve_tombstones_across_worker_and_safegc() -> Test
     let m1 = SstMeta::new(
       2,
       0,
-      s1_built.min_key,
-      s1_built.max_key,
+      (s1_built.min_key, s1_built.max_key),
       s1_built.bytes.len() as u64,
       s1_built.entry_cnt,
       DOMAIN,
@@ -354,8 +351,7 @@ fn exact_ff11_fe01_bounds_preserve_tombstones_across_worker_and_safegc() -> Test
     let m2 = SstMeta::new(
       3,
       2,
-      s2_built.min_key,
-      s2_built.max_key,
+      (s2_built.min_key, s2_built.max_key),
       s2_built.bytes.len() as u64,
       s2_built.entry_cnt,
       DOMAIN,

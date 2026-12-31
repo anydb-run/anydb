@@ -47,8 +47,31 @@ pub(super) struct LeafPlan<'a, B: KvStore, P: TenantPlaneSpi + 'static> {
   pub(super) static_scans: Option<Rc<StaticScanMap<B, P>>>,
 }
 
-/// Precompiled non-materialized view executors keyed by their `ViewScan` node.
-type ViewExecMap<B> = Rc<RefCell<HashMap<PlanId, PhysExec<B>>>>;
+/// Precompiled non-materialized view entry keyed by its `ViewScan` node.
+enum ViewPrecompile<B: KvStore + Clone + 'static> {
+  Ready {
+    exec: Option<PhysExec<B>>,
+    sub_plan: Rc<PlanIr>,
+  },
+  BindErr(&'static str),
+  DiagErr(Box<SqlDiag>),
+}
+
+type ViewExecMap<B> = Rc<RefCell<HashMap<PlanId, ViewPrecompile<B>>>>;
+
+fn build_scan_residual(
+  filter: Option<ExprId>,
+  plan_for_leaf: &Rc<PlanIr>,
+  shared_slot: &Rc<SlotValue>,
+) -> Option<Predicate> {
+  filter.map(|expr| {
+    Predicate::Bound(ScalarExpr::Bound(Box::new(anydb_exec::BoundScalar {
+      plan: Rc::clone(plan_for_leaf),
+      expr,
+      slot: Rc::clone(shared_slot),
+    })))
+  })
+}
 
 pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   ctx: &BridgeCtx<'_, B, P>,
@@ -75,7 +98,11 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
   };
   let bypass_rls = ctx.bypass_rls;
   let search_li = util::effective_search_path(Some(ctx.guc));
-  let param_owned = param_li.to_vec();
+  let shared_slot = Rc::new(SlotValue {
+    param_li: param_li.to_vec(),
+    effect: Some(Rc::clone(&effect)),
+    ..SlotValue::default()
+  });
   let stmt_now_micro = ctx.stmt_now_micro;
   let plan_cell = Rc::new(RefCell::new(Rc::clone(plan_rc)));
   let dir = Rc::clone(&ctx.engine.catalog.dir);
@@ -90,7 +117,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
   let hnsw_guc_update_li = Rc::clone(&ctx.guc_update_li);
   let hnsw_budget = ctx.budget;
   let mut ref_table_id_li: Vec<TableId> = Vec::new();
-  let mut has_view_or_sys_scan = false;
+  let mut ref_view_id_li: Vec<u32> = Vec::new();
   for node in plan_ref_scan.node_li {
     match node {
       PlanNode::Scan(scan) => {
@@ -103,64 +130,63 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
           ref_table_id_li.push(scan.table_id);
         }
       }
-      PlanNode::ViewScan(_) | PlanNode::SysViewScan(_) => {
-        has_view_or_sys_scan = true;
+      PlanNode::ViewScan(view) if !ref_view_id_li.contains(&view.view_id) => {
+        ref_view_id_li.push(view.view_id);
       }
       _ => {}
     }
   }
-  let catalog_opt = has_view_or_sys_scan
+  let has_view_scan = !ref_view_id_li.is_empty();
+  let catalog_opt = has_view_scan
     .then_some(ctx.catalog.as_ref())
     .flatten()
     .cloned();
-  let view_li: Vec<ViewEntry> = if has_view_or_sys_scan {
+  let view_li: Vec<ViewEntry> = if has_view_scan {
     let dir_borrow = dir.borrow();
     let mut collected: Vec<ViewEntry> = dir_borrow
       .view_li(org_id, DatabaseId::new(auth.db_id.get()))
+      .filter(|view| ref_view_id_li.contains(&view.meta.view_id))
       .cloned()
       .collect();
-    collected.extend(cron_view_entries());
-    collected.extend(mail_view_entries());
-    for view in &collected {
-      if let Some(backing_id) = view.backing_table
-        && !ref_table_id_li.contains(&backing_id)
-      {
-        ref_table_id_li.push(backing_id);
+    let mut missing_view_id_li: Vec<u32> = ref_view_id_li
+      .iter()
+      .copied()
+      .filter(|vid| !collected.iter().any(|view| view.meta.view_id == *vid))
+      .collect();
+    if !missing_view_id_li.is_empty() {
+      for view in cron_view_entries() {
+        if let Some(pos) = missing_view_id_li
+          .iter()
+          .position(|vid| *vid == view.meta.view_id)
+        {
+          missing_view_id_li.swap_remove(pos);
+          collected.push(view);
+        }
+      }
+    }
+    if !missing_view_id_li.is_empty() {
+      for view in mail_view_entries() {
+        if let Some(pos) = missing_view_id_li
+          .iter()
+          .position(|vid| *vid == view.meta.view_id)
+        {
+          missing_view_id_li.swap_remove(pos);
+          collected.push(view);
+        }
       }
     }
     collected
   } else {
     Vec::new()
   };
-  let table_map: Rc<HashMap<TableId, TableMeta>> = Rc::new({
-    let dir_borrow = dir.borrow();
-    let mut map: HashMap<TableId, TableMeta> = dir_borrow
-      .table_li(org_id, DatabaseId::new(auth.db_id.get()))
-      .filter(|(_, embed)| has_view_or_sys_scan || ref_table_id_li.contains(&embed.meta.table_id))
-      .map(|(_, embed)| {
-        let meta = ctx
-          .private_meta(&embed.meta, embed.temp_owner)
-          .unwrap_or(&embed.meta);
-        (meta.table_id, meta.clone())
-      })
-      .collect();
-    for schema in engine_rc.static_schemas() {
-      let tid = TableId::new(schema.table_id.get());
-      if has_view_or_sys_scan || ref_table_id_li.contains(&tid) {
-        map.insert(
-          tid,
-          to_pg_table_meta(schema, org_id, DatabaseId::new(auth.db_id.get())),
-        );
-      }
-    }
-    map
-  });
   // Non-materialized views are bound and compiled once per ViewScan node up
   // front, so their subplans take the same constant folding and local
-  // execution path as top-level queries. The leaf closure only moves the
-  // compiled operator into the outer plan tree.
+  // execution path as top-level queries. Bind and privilege failures are
+  // cached in `view_exec_map` so `build_view_scan_exec` does not re-bind the
+  // same failing view; only a compiler fallback requests the full table map.
   let view_exec_map: ViewExecMap<B> = Rc::new(RefCell::new(HashMap::default()));
-  if let Some(catalog) = catalog_opt.as_ref() {
+  let mut needs_full_table_map = false;
+  if has_view_scan {
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     for (index, node) in plan_ref_scan.node_li.iter().enumerate() {
       let PlanNode::ViewScan(view) = node else {
@@ -172,9 +198,20 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
       else {
         continue;
       };
-      if entry.materialized || entry.query_sql.is_empty() {
+      if entry.materialized {
+        if let Some(backing_id) = entry.backing_table
+          && !ref_table_id_li.contains(&backing_id)
+        {
+          ref_table_id_li.push(backing_id);
+        }
         continue;
       }
+      if entry.query_sql.is_empty() {
+        continue;
+      }
+      let Some(catalog) = catalog_opt.as_ref() else {
+        continue;
+      };
       let bind_ctx = BindContext::new(
         org_id,
         DatabaseId::new(auth.db_id.get()),
@@ -188,29 +225,58 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
         bypass_rls,
         cap_mask,
       };
-      let Ok(mut sub_plan) = bind_sql(catalog.as_ref(), bind_ctx, role_ctx, &entry.query_sql)
-      else {
-        continue;
+      let mut sub_plan = match bind_sql(catalog.as_ref(), bind_ctx, role_ctx, &entry.query_sql) {
+        Ok(plan) => plan,
+        Err(_err) => {
+          view_exec_map.borrow_mut().insert(
+            PlanId(index as u32),
+            ViewPrecompile::BindErr("view definition could not bind"),
+          );
+          continue;
+        }
       };
-      if check_billing_privilege(&sub_plan, &auth).is_err() {
+      if let Err(err) = check_billing_privilege(&sub_plan, &auth) {
+        view_exec_map
+          .borrow_mut()
+          .insert(PlanId(index as u32), ViewPrecompile::DiagErr(err));
         continue;
       }
-      if check_plan_table_priv_with_transition(
+      if let Err(err) = check_plan_table_priv_with_transition(
         &engine_rc,
         &auth,
         Some(catalog.as_ref()),
         &sub_plan,
         transition_table_map.as_deref(),
         backend_pid,
-      )
-      .is_err()
-      {
+      ) {
+        view_exec_map
+          .borrow_mut()
+          .insert(PlanId(index as u32), ViewPrecompile::DiagErr(err));
         continue;
       }
       let _ = OptimizerPipeline::optimize_logical(&mut sub_plan, dialect_policy::<PgDialect>());
-      let Ok(exec) = compile_plan_rc_with_spi(
+      for sub_node in PlanIr::as_ref(&sub_plan).node_li {
+        match sub_node {
+          PlanNode::Scan(scan) => {
+            if !ref_table_id_li.contains(&scan.table_id) {
+              ref_table_id_li.push(scan.table_id);
+            }
+          }
+          PlanNode::IndexScan(scan) => {
+            if !ref_table_id_li.contains(&scan.table_id) {
+              ref_table_id_li.push(scan.table_id);
+            }
+          }
+          PlanNode::ViewScan(_) => {
+            needs_full_table_map = true;
+          }
+          _ => {}
+        }
+      }
+      let sub_rc = Rc::new(sub_plan);
+      let exec = match compile_plan_rc_with_spi(
         ctx,
-        Rc::new(sub_plan),
+        Rc::clone(&sub_rc),
         param_li,
         PlanCompileCfg {
           sys_host: sys_host.clone(),
@@ -223,14 +289,45 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
           stats: None,
           static_scans: static_scans.clone(),
         },
-      ) else {
-        continue;
+      ) {
+        Ok(exec) => Some(exec),
+        Err(_err) => {
+          needs_full_table_map = true;
+          None
+        }
       };
-      view_exec_map
-        .borrow_mut()
-        .insert(PlanId(index as u32), exec);
+      view_exec_map.borrow_mut().insert(
+        PlanId(index as u32),
+        ViewPrecompile::Ready {
+          exec,
+          sub_plan: sub_rc,
+        },
+      );
     }
   }
+  let table_map: Rc<HashMap<TableId, TableMeta>> = Rc::new({
+    let dir_borrow = dir.borrow();
+    let mut map: HashMap<TableId, TableMeta> = dir_borrow
+      .table_li(org_id, DatabaseId::new(auth.db_id.get()))
+      .filter(|(_, embed)| needs_full_table_map || ref_table_id_li.contains(&embed.meta.table_id))
+      .map(|(_, embed)| {
+        let meta = ctx
+          .private_meta(&embed.meta, embed.temp_owner)
+          .unwrap_or(&embed.meta);
+        (meta.table_id, meta.clone())
+      })
+      .collect();
+    for schema in engine_rc.static_schemas() {
+      let tid = TableId::new(schema.table_id.get());
+      if needs_full_table_map || ref_table_id_li.contains(&tid) {
+        map.insert(
+          tid,
+          to_pg_table_meta(schema, org_id, DatabaseId::new(auth.db_id.get())),
+        );
+      }
+    }
+    map
+  });
   // Pre-collect partition child maps per scan node in this query.
   let (part_child_map, part_dir_map) =
     collect_part_child_map(engine_rc.as_ref(), &auth, &plan_ref_scan, &table_map);
@@ -238,7 +335,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
   let pk_plan_cell = Rc::clone(&plan_cell);
   let pk_table_map = Rc::clone(&table_map);
   let pk_txn = txn.clone();
-  let pk_param_owned = param_owned.clone();
+  let pk_slot = Rc::clone(&shared_slot);
   let pk_transition_table_map = transition_table_map.clone();
   let pk_part_child_map = part_child_map.clone();
   let pk_fn = move |plan: &PlanRef<'_>, id: PlanId| -> ExecResult<Option<PkScanPart<B>>> {
@@ -248,7 +345,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
       id,
       plan_owner: &owner,
       txn: &pk_txn,
-      param_owned: &pk_param_owned,
+      param_owned: &pk_slot.param_li,
       table_map: &pk_table_map,
       transition_table_map: pk_transition_table_map.as_deref(),
       part_child_map: &pk_part_child_map,
@@ -263,7 +360,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
         PlanNode::Scan(scan) => {
           if let Some(map) = &transition_table_map
             && let Some(exec) =
-              ctx::transition_scan_exec(map, plan_for_leaf, &param_owned, plan, scan)?
+              ctx::transition_scan_exec(map, plan_for_leaf, &shared_slot.param_li, plan, scan)?
           {
             return Ok(Some(exec));
           }
@@ -282,35 +379,15 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
           for sys in &scan.sys_col_li {
             out_ty.push(sys.sql_type());
           }
-          let residual = scan.filter.map(|expr| {
-            Predicate::Bound(ScalarExpr::Bound(Box::new(anydb_exec::BoundScalar {
-              plan: Rc::clone(plan_for_leaf),
-              expr,
-              slot: Rc::new(SlotValue {
-                param_li: param_owned.clone(),
-                ..SlotValue::default()
-              }),
-            })))
-          });
-          let pred_slot = SlotValue {
-            param_li: param_owned.clone(),
-            effect: Some(Rc::clone(&effect)),
-            ..SlotValue::default()
-          };
           let pred_ctx = collect_scan_context_pred(&ScanPredReq {
             plan,
             scan_id: id,
             scan_filter: scan.filter,
             meta: &meta,
             projection: &projection,
-            slot: &pred_slot,
+            slot: &shared_slot,
             now_micro: Some(stmt_now_micro),
           });
-          let eval_slot = SlotValue {
-            param_li: param_owned.clone(),
-            effect: Some(Rc::clone(&effect)),
-            ..SlotValue::default()
-          };
           if scan.table_id.get() <= SpiTableId::STATIC_MAX
             && let Some(schema) = engine_rc.static_schema(scan.table_id)
           {
@@ -331,7 +408,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
               stop: bound_stop,
             })?;
             let mut exec = PhysExec::Scan(Box::new(ScanExec::Chunk(source)));
-            if let Some(pred) = residual {
+            if let Some(pred) = build_scan_residual(scan.filter, plan_for_leaf, &shared_slot) {
               let exec_schema = exec.schema().to_vec();
               exec = PhysExec::Filter(FilterExec::new(Box::new(exec), pred, exec_schema));
             }
@@ -355,7 +432,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
               projection,
               out_ty,
               sys_col_li: scan.sys_col_li.clone(),
-              residual,
+              residual: build_scan_residual(scan.filter, plan_for_leaf, &shared_slot),
               lock: scan_lock,
               shape: ReadShape::Predicate,
             })));
@@ -371,7 +448,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
                 projection: Some(&projection),
                 now_micro: Some(stmt_now_micro),
               },
-              &eval_slot,
+              &shared_slot,
               &pred_ctx.eq_li,
             )
           {
@@ -382,7 +459,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
               projection,
               out_ty,
               sys_col_li: scan.sys_col_li.clone(),
-              residual,
+              residual: build_scan_residual(scan.filter, plan_for_leaf, &shared_slot),
               lock: scan_lock,
               shape: ReadShape::Point,
             })));
@@ -400,7 +477,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
             meta: &meta,
             projection: &projection,
             used_slot_li: used_slot_li.as_deref(),
-            slot: &eval_slot,
+            slot: &shared_slot,
             now_micro: Some(stmt_now_micro),
           };
           let range_hint = if !is_partitioned {
@@ -434,7 +511,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
               has_lock: false,
               allow_covering: true,
               hint: Some(idx_pick),
-              residual,
+              residual: build_scan_residual(scan.filter, plan_for_leaf, &shared_slot),
               hnsw: None::<HnswExecCfg<B, P>>,
             })?;
             return Ok(Some(exec));
@@ -452,8 +529,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
             apply_limit: true,
             used_slot_li,
             scan_lock,
-            param_owned: &param_owned,
-            effect: &effect,
+            shared_slot: &shared_slot,
           });
           if let Some(child_meta_li) = child_meta_li {
             let pruned_phys_li = part_dir_map.get(&scan.table_id).and_then(|part_dir| {
@@ -461,7 +537,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
                 plan,
                 &pred_ctx,
                 &projection,
-                &pred_slot,
+                &shared_slot,
                 Some(stmt_now_micro),
                 part_dir,
               )
@@ -517,8 +593,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
               apply_limit: false,
               used_slot_li: None,
               scan_lock: None,
-              param_owned: &param_owned,
-              effect: &effect,
+              shared_slot: &shared_slot,
             });
             let mut store_li = Vec::with_capacity(child_meta_li.len());
             for child in child_meta_li {
@@ -533,16 +608,6 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
               table_scan,
             ))))));
           }
-          let residual = scan.filter.map(|expr| {
-            Predicate::Bound(ScalarExpr::Bound(Box::new(anydb_exec::BoundScalar {
-              plan: Rc::clone(plan_for_leaf),
-              expr,
-              slot: Rc::new(SlotValue {
-                param_li: param_owned.clone(),
-                ..SlotValue::default()
-              }),
-            })))
-          });
           let scan_lock = scan_lock_of(plan, id);
           if scan.sys_col_li.is_empty()
             && scan_lock.is_none()
@@ -552,18 +617,13 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
               .find(|item| item.index_id == scan.index_id)
               .cloned()
           {
-            let eval_slot = SlotValue {
-              param_li: param_owned.clone(),
-              effect: Some(Rc::clone(&effect)),
-              ..SlotValue::default()
-            };
             let pred_ctx = collect_scan_context_pred(&ScanPredReq {
               plan,
               scan_id: id,
               scan_filter: scan.filter,
               meta: &meta,
               projection: &projection,
-              slot: &eval_slot,
+              slot: &shared_slot,
               now_micro: Some(stmt_now_micro),
             });
             let used_slot_li = compute_scan_used_slot_li(plan, id, projection.len());
@@ -574,7 +634,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
               meta: &meta,
               projection: &projection,
               used_slot_li: used_slot_li.as_deref(),
-              slot: &eval_slot,
+              slot: &shared_slot,
               now_micro: Some(stmt_now_micro),
             };
             let hint = is_index_usable(&index)
@@ -587,7 +647,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
               sys_host: sys_host.clone(),
               guc: hnsw_guc.clone(),
               guc_update_li: Some(Rc::clone(&hnsw_guc_update_li)),
-              param_li: param_owned.clone(),
+              param_li: shared_slot.param_li.clone(),
               effect: Rc::clone(&effect),
               now_micro: Some(stmt_now_micro),
               budget: hnsw_budget,
@@ -604,7 +664,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
               has_lock: false,
               allow_covering: scan.index_only,
               hint,
-              residual,
+              residual: build_scan_residual(scan.filter, plan_for_leaf, &shared_slot),
               hnsw,
             })?;
             return Ok(Some(exec));
@@ -622,8 +682,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
             apply_limit: false,
             used_slot_li: None,
             scan_lock,
-            param_owned: &param_owned,
-            effect: &effect,
+            shared_slot: &shared_slot,
           });
           Ok(Some(Box::new(PhysExec::Scan(Box::new(ScanExec::Table(
             table_scan,
@@ -634,7 +693,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
           scan,
           effect: Some(effect.as_ref()),
           plan_rc: plan_for_leaf,
-          param_owned: &param_owned,
+          param_owned: &shared_slot.param_li,
           sys_host: sys_host.clone(),
           now_micro: stmt_now_micro,
         })
@@ -644,7 +703,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
           plan_for_leaf,
           id,
           func: func.as_ref(),
-          param_owned: &param_owned,
+          shared_slot: &shared_slot,
           outer,
           sql_srf: &sql_srf,
         }),
@@ -660,12 +719,9 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
           engine_rc: Rc::clone(&engine_rc),
           auth: &auth,
           catalog_opt: &catalog_opt,
-          search_li: &search_li,
-          bypass_rls,
-          transition_table_map: &transition_table_map,
           backend_pid,
           sys_host: sys_host.clone(),
-          param_owned: &param_owned,
+          shared_slot: &shared_slot,
           static_scans: static_scans.clone(),
         }),
         _ => Ok(None),

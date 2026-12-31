@@ -189,8 +189,9 @@ fn rv39_03_remaining_kv_local_store_fast_paths_perform_zero_extra_clones() -> Te
       shard_id: 0,
       epoch: None,
       key: vec![0x44_u8; 96 * 1024],
-      read_ms: 20,
-      read_log: 0,
+      // Unleased `txn_get` only permits `HlcTs::LATEST` (`u64::MAX`, `u32::MAX`).
+      read_ms: u64::MAX,
+      read_log: u32::MAX,
     };
     mesh.register_shard_owner(0, 0).await;
     begin_large_alloc_tracking();

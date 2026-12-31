@@ -27,12 +27,14 @@ use anydb_cli::{
   cfg::SslMode,
   wire::{ClientCfg, PgClient},
 };
-use anydb_spi_type::EngineId;
+use anydb_spi_cluster::MemberState;
+use anydb_spi_type::{EngineId, NodeId};
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
   role::NodeRole,
   server::{
     admin_uds::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse},
+    node_topo::fetch_snapshot_from_seeds,
     run_topology_until_unpinned,
   },
 };
@@ -40,6 +42,7 @@ use clap_args::clap::Command;
 use hio::{
   Runtime,
   proc::{ProcSpawnDriver, SpawnOpt, StdioMode},
+  time::sleep,
 };
 use hio_chan::mpmc;
 use hio_trait::PathView;
@@ -170,7 +173,7 @@ fn init_cluster_token(sock: &Path) -> String {
   let _challenge: AdminUdsChallenge = decode_uds_payload(&ch_buf).expect("decode challenge");
   let req = AdminUdsRequest::Init {
     admin_user: String::from("admin"),
-    password: String::from("TestPassw0rd!"),
+    password: String::from(TEST_PG_PASSWORD),
     engine_mask: u64::MAX,
   };
   let frame = encode_uds_frame(&req).expect("encode init");
@@ -204,22 +207,23 @@ fn wait_witness_members(admins: &[SocketAddr], tok: &str) -> bool {
   false
 }
 
-fn wait_member_not_active(addr: SocketAddr, tok: &str, node_id: u32) -> bool {
-  let needle_draining = format!("\"id\":{node_id},\"state\":\"Draining\"");
-  let needle_down = format!("\"id\":{node_id},\"state\":\"Down\"");
-  for _ in 0..480 {
-    if let Ok(resp) = http_req(
-      addr,
-      &format!(
-        "GET /api/v1/cluster/members HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
-      ),
-    ) && (resp.contains(&needle_draining) || resp.contains(&needle_down))
-    {
-      return true;
+fn wait_member_not_active(seed_w: SocketAddr, node_id: u32) -> bool {
+  let rt = Runtime::new().expect("snapshot runtime");
+  rt.block_on(Box::pin(async {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+      if let Ok((_, snap)) = fetch_snapshot_from_seeds(&[seed_w], 0).await
+        && snap.member_li.iter().any(|m| {
+          m.id == NodeId(u64::from(node_id))
+            && matches!(m.state, MemberState::Draining | MemberState::Down)
+        })
+      {
+        return true;
+      }
+      sleep(Duration::from_millis(25)).await;
     }
-    std_sleep(Duration::from_millis(25));
-  }
-  false
+    false
+  }))
 }
 
 #[derive(Clone, Copy)]
@@ -246,14 +250,22 @@ fn node_cfg(
   cfg.engine.shared.data_dir = Some(dir.to_path_buf());
   cfg.engine.shared.worker_core_cnt = 1;
   cfg.admin_listen = addr.admin;
-  cfg.admin_uds = None;
+  // Every node must use admin-UDS mode (`with_seed(false)`) so sibling nodes
+  // wait for `init_cluster_token(&uds1)` instead of racing `bootstrap_root`.
+  cfg.admin_uds = Some(dir.join("admin.sock"));
   cfg.node.cluster_id = Some(1);
-  cfg.node.enabled_role_li = vec![
-    NodeRole::Consensus,
-    NodeRole::Obj,
-    NodeRole::Kv,
-    NodeRole::Sql,
-  ];
+  // Only the local host node enables `NodeRole::Obj` so all 3 KV nodes read/write the shared
+  // `DiskObjStore` via `obj_peers` across Node 3 shutdown instead of isolated per-node disks.
+  cfg.node.enabled_role_li = if obj_peers.is_empty() {
+    vec![
+      NodeRole::Consensus,
+      NodeRole::Obj,
+      NodeRole::Kv,
+      NodeRole::Sql,
+    ]
+  } else {
+    vec![NodeRole::Consensus, NodeRole::Kv, NodeRole::Sql]
+  };
   cfg.node.peer_listen = Some(addr.peer);
   cfg.node.consensus_peer_li = consensus_peers;
   cfg.node.kv_peer_li = kv_seeds;
@@ -273,9 +285,9 @@ fn pg_cfg(port: u16) -> ClientCfg {
   ClientCfg {
     host: String::from("127.0.0.1"),
     port,
-    user: String::from("anydb"),
+    user: String::from("admin@root"),
     password: String::from(TEST_PG_PASSWORD),
-    database: Some(String::from("anydb")),
+    database: Some(String::from("postgres")),
     org: None,
     keyspace: None,
     application_name: String::from("compat-cluster-55p03"),
@@ -363,13 +375,13 @@ fn three_node_graceful_stop_node3_cold_select_no_55p03() {
       let (p1, p2, p3) = (free_peer_block(), free_peer_block(), free_peer_block());
       let (a1, a2, a3) = (free_tcp_addr(), free_tcp_addr(), free_tcp_addr());
       let (pg1, pg2, pg3) = (free_tcp_addr(), free_tcp_addr(), free_tcp_addr());
-      let (o1, o2, o3) = (peer_off(p1, 1), peer_off(p2, 1), peer_off(p3, 1));
+      let o1 = peer_off(p1, 1);
       let (w1, w2, w3) = (peer_off(p1, 2), peer_off(p2, 2), peer_off(p3, 2));
       let consensus_peers = vec![(1, w1), (2, w2), (3, w3)];
-      let obj_peers = vec![o1, o2, o3];
+      let obj_peers = vec![o1];
       let kv_seeds = vec![p1, p2, p3];
 
-      let mut cfg1 = node_cfg(
+      let cfg1 = node_cfg(
         1,
         &d1,
         NodeAddr {
@@ -379,10 +391,9 @@ fn three_node_graceful_stop_node3_cold_select_no_55p03() {
         },
         consensus_peers.clone(),
         kv_seeds.clone(),
-        obj_peers.clone(),
+        Vec::new(),
       );
       let uds1 = d1.join("admin.sock");
-      cfg1.admin_uds = Some(uds1.clone());
       let cfg2 = node_cfg(
         2,
         &d2,
@@ -441,7 +452,7 @@ fn three_node_graceful_stop_node3_cold_select_no_55p03() {
       drop(stop3);
       h3.join().expect("join n3").expect("n3 clean shutdown");
       assert!(
-        wait_member_not_active(a2, &tok, 3),
+        wait_member_not_active(w2, 3),
         "node 2 observed node 3 Draining/Down"
       );
 

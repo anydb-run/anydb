@@ -9,15 +9,21 @@
 //! the complement of the reported window, and two suites split that complement
 //! by half so they never hand out the same port.
 //!
-//! Parallel test runners start one process per test, so a process local cursor
-//! alone still hands out overlapping ports to adjacent process ids. The cursor
-//! state is therefore shared through a small lock-protected file under the
-//! temporary directory, and every candidate is probed on both TCP and UDP
-//! because cluster peers bind QUIC listeners on the same port block.
+//! Parallel test runners start one process per test and often isolate
+//! `$TMPDIR` per binary or worker. The cursor state is therefore shared through
+//! a small lock-protected file inside a fixed short directory under `/tmp`
+//! (verified for ownership and `0o700` permissions on Unix), and every
+//! candidate is probed on both TCP and UDP because cluster peers bind QUIC
+//! listeners on the same port block.
 
+#[cfg(not(unix))]
+use std::env;
+#[cfg(unix)]
+use std::fs::{DirBuilder, Permissions};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::{
-  env, fs,
-  fs::OpenOptions,
+  fs::{self, OpenOptions},
   io::{ErrorKind, Write},
   net::{TcpListener, UdpSocket},
   path::{Path, PathBuf},
@@ -30,6 +36,13 @@ use std::{
   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(unix)]
+use libc::geteuid;
+
+/// Lowest unprivileged port considered when the preferred range is exhausted.
+const UNPRIV_FLOOR: u16 = 1024;
+/// Highest unprivileged port considered when the preferred range is exhausted.
+const UNPRIV_CEIL: u16 = u16::MAX;
 /// Lowest candidate port considered outside the kernel ephemeral window.
 const PORT_FLOOR: u16 = 4096;
 /// Highest candidate port considered outside the kernel ephemeral window.
@@ -38,20 +51,25 @@ const PORT_CEIL: u16 = 65000;
 const EPHEMERAL_FLOOR: u16 = 32768;
 /// Ephemeral ceiling assumed when the host window is unreadable.
 const EPHEMERAL_CEIL: u16 = 60999;
-/// Candidate window used when the host leaves no private range.
-const FALLBACK_MIN: u16 = 4096;
-/// Candidate window used when the host leaves no private range.
-const FALLBACK_MAX: u16 = 31999;
 /// Smallest private window worth splitting between two suites.
 const MIN_SPAN: u16 = 512;
+/// Minimum span (`end - start`) required to split a window into two disjoint halves.
+const MIN_SPLIT_SPAN: u16 = 1;
 /// Host file reporting the kernel ephemeral port window.
 const EPHEMERAL_PATH: &str = "/proc/sys/net/ipv4/ip_local_port_range";
-/// Ports the daemon binds by default, so a private candidate never owns one.
-const RESERVED_PORT_LI: [u16; 5] = [1521, 3306, 5432, 6379, 9100];
+/// Ports owned by default services or common host daemons, never handed out.
+pub(crate) const RESERVED_PORT_LI: [u16; 14] = [
+  1521, 3306, 5353, 5432, 6379, 8069, 8088, 9000, 9001, 9002, 9010, 9100, 9187, 9999,
+];
 /// Longest wait for the cross-process cursor lock before local fallback.
 const LOCK_WAIT: Duration = Duration::from_millis(2_000);
 /// Age after which an abandoned cursor lock is reclaimed.
 const LOCK_STALE: Duration = Duration::from_secs(10);
+/// Common short directory root on Unix, independent of `$TMPDIR`.
+#[cfg(unix)]
+const SHARED_ROOT: &str = "/tmp";
+/// Fixed directory prefix holding shared cursor state and lock files.
+const SHARED_DIR_PREFIX: &str = "anydb-port-window";
 
 /// Shared cursor of the lower private half.
 static LOWER: OnceLock<Cursor> = OnceLock::new();
@@ -70,41 +88,53 @@ fn ephemeral_window() -> (u16, u16) {
   }
 }
 
+/// Picks the larger exclusive complement of `low..=high` inside `floor..=ceil`.
+fn complement_window(
+  low: u16,
+  high: u16,
+  floor: u16,
+  ceil: u16,
+  min_span: u16,
+) -> Option<(u16, u16)> {
+  let below = (low > floor)
+    .then(|| (floor, low - 1))
+    .filter(|(s, e)| e.checked_sub(*s).is_some_and(|span| span >= min_span));
+  let above = (high < ceil)
+    .then(|| (high + 1, ceil))
+    .filter(|(s, e)| e.checked_sub(*s).is_some_and(|span| span >= min_span));
+  match (below, above) {
+    (Some((b_start, b_end)), Some((a_start, a_end))) => {
+      if a_end - a_start > b_end - b_start {
+        Some((a_start, a_end))
+      } else {
+        Some((b_start, b_end))
+      }
+    }
+    (Some(win), None) | (None, Some(win)) => Some(win),
+    (None, None) => None,
+  }
+}
+
 /// Returns the inclusive port window owned by the half chosen by `upper`.
 ///
 /// `upper == false` yields the lower half, owned by the admin UDS suite;
 /// `upper == true` yields the upper half, owned by the cluster suite.
+///
+/// # Panics
+///
+/// Panics if the host ephemeral range covers the entire unprivileged port space
+/// without leaving at least two exclusive ports to split across suites.
 fn private_window(upper: bool) -> (u16, u16) {
   let (low, high) = ephemeral_window();
-  let below = if low > PORT_FLOOR {
-    Some((PORT_FLOOR, low - 1))
-  } else {
-    None
-  };
-  let above = if high < PORT_CEIL {
-    Some((high + 1, PORT_CEIL))
-  } else {
-    None
-  };
-  let (start, end) = match (below, above) {
-    (Some((b_start, b_end)), Some((a_start, a_end))) => {
-      if a_end.saturating_sub(a_start) > b_end.saturating_sub(b_start) {
-        (a_start, a_end)
-      } else {
-        (b_start, b_end)
-      }
-    }
-    (Some(win), None) | (None, Some(win)) => win,
-    (None, None) => (FALLBACK_MIN, FALLBACK_MAX),
-  };
-  let (start, end) = if end.saturating_sub(start) < MIN_SPAN {
-    (FALLBACK_MIN, FALLBACK_MAX)
-  } else {
-    (start, end)
-  };
+  let (start, end) = complement_window(low, high, PORT_FLOOR, PORT_CEIL, MIN_SPAN)
+    .or_else(|| complement_window(low, high, PORT_FLOOR, PORT_CEIL, MIN_SPLIT_SPAN))
+    .or_else(|| complement_window(low, high, UNPRIV_FLOOR, UNPRIV_CEIL, MIN_SPLIT_SPAN))
+    .unwrap_or_else(|| {
+      panic!("no exclusive loopback port window outside host ip_local_port_range ({low}..={high})")
+    });
   let middle = start + (end - start) / 2;
   if upper {
-    (middle.saturating_add(1), end)
+    (middle + 1, end)
   } else {
     (start, middle)
   }
@@ -115,7 +145,8 @@ fn private_window(upper: bool) -> (u16, u16) {
 /// A port the daemon binds by default is never handed out, because another
 /// suite booting a daemon with default settings owns it.
 pub(crate) fn port_free(port: u16) -> bool {
-  !RESERVED_PORT_LI.contains(&port)
+  port != 0
+    && !RESERVED_PORT_LI.contains(&port)
     && TcpListener::bind(("127.0.0.1", port)).is_ok()
     && UdpSocket::bind(("127.0.0.1", port)).is_ok()
 }
@@ -133,26 +164,76 @@ pub(crate) fn cursor_for(upper: bool) -> &'static Cursor {
   }
 }
 
-/// Path of the shared cursor state file of `window`.
-fn shared_state_path(window: (u16, u16)) -> PathBuf {
-  env::temp_dir().join(format!("anydb-port-cursor-{}-{}", window.0, window.1))
+/// Creates or verifies the per-user shared cursor directory on Unix.
+///
+/// Rejects symbolic links, non-directories, foreign ownership and loose
+/// permissions so a shared `/tmp` entry cannot redirect cursor reads or writes.
+#[cfg(unix)]
+fn ensure_shared_dir(dir: &Path, uid: u32) -> bool {
+  match DirBuilder::new().mode(0o700).create(dir) {
+    Ok(()) => true,
+    Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+      let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+      };
+      if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+        return false;
+      }
+      if (meta.mode() & 0o077) != 0
+        && fs::set_permissions(dir, Permissions::from_mode(0o700)).is_err()
+      {
+        return false;
+      }
+      fs::symlink_metadata(dir).is_ok_and(|checked| {
+        !checked.file_type().is_symlink()
+          && checked.is_dir()
+          && checked.uid() == uid
+          && (checked.mode() & 0o077) == 0
+      })
+    }
+    Err(_) => false,
+  }
 }
 
-/// Path of the shared cursor lock file of `window`.
-fn shared_lock_path(window: (u16, u16)) -> PathBuf {
-  env::temp_dir().join(format!("anydb-port-cursor-{}-{}.lock", window.0, window.1))
+/// Returns the fixed short directory shared across processes, regardless of `$TMPDIR`.
+#[cfg(unix)]
+fn shared_dir() -> Option<PathBuf> {
+  // SAFETY: `geteuid` takes no pointers and cannot invalidate Rust memory.
+  let uid = unsafe { geteuid() };
+  let dir = Path::new(SHARED_ROOT).join(format!("{SHARED_DIR_PREFIX}-{uid}"));
+  ensure_shared_dir(&dir, uid).then_some(dir)
+}
+
+/// Returns the fixed directory shared across processes on non-Unix hosts.
+#[cfg(not(unix))]
+fn shared_dir() -> Option<PathBuf> {
+  let dir = env::temp_dir().join(SHARED_DIR_PREFIX);
+  fs::create_dir_all(&dir).is_ok().then_some(dir)
+}
+
+/// Path of the shared cursor state file of `window` inside `dir`.
+fn shared_state_path(dir: &Path, window: (u16, u16)) -> PathBuf {
+  dir.join(format!("cursor-{}-{}", window.0, window.1))
+}
+
+/// Path of the shared cursor lock file of `window` inside `dir`.
+fn shared_lock_path(dir: &Path, window: (u16, u16)) -> PathBuf {
+  dir.join(format!("cursor-{}-{}.lock", window.0, window.1))
 }
 
 /// Removes `path` when its owner process is gone or the lock is abandoned.
 fn remove_stale_lock(path: &Path) -> bool {
   let pid = fs::read_to_string(path)
     .ok()
-    .and_then(|raw| raw.trim().parse::<u32>().ok());
+    .and_then(|raw| raw.trim().parse::<u32>().ok())
+    .filter(|&pid| pid > 0);
   let age = fs::metadata(path)
     .and_then(|meta| meta.modified())
     .ok()
     .and_then(|modified| modified.elapsed().ok());
-  let owner_gone = pid.is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists());
+  let proc_available = Path::new("/proc/self").exists();
+  let owner_gone =
+    proc_available && pid.is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists());
   let abandoned = age.is_some_and(|age| age > LOCK_STALE);
   if owner_gone || abandoned {
     fs::remove_file(path).is_ok()
@@ -165,10 +246,20 @@ fn remove_stale_lock(path: &Path) -> bool {
 struct LockGuard {
   /// Lock file created by this guard.
   path: PathBuf,
+  /// Device and inode identity of the lock file created by this guard.
+  #[cfg(unix)]
+  identity: Option<(u64, u64)>,
 }
 
 impl Drop for LockGuard {
   fn drop(&mut self) {
+    #[cfg(unix)]
+    if let Some(expected) = self.identity
+      && let Ok(meta) = fs::symlink_metadata(&self.path)
+      && (meta.dev(), meta.ino()) != expected
+    {
+      return;
+    }
     let _ = fs::remove_file(&self.path);
   }
 }
@@ -180,8 +271,12 @@ fn try_lock(path: &Path) -> Option<LockGuard> {
     match OpenOptions::new().write(true).create_new(true).open(path) {
       Ok(mut file) => {
         let _ = writeln!(file, "{}", process::id());
+        #[cfg(unix)]
+        let identity = file.metadata().ok().map(|meta| (meta.dev(), meta.ino()));
         return Some(LockGuard {
           path: path.to_path_buf(),
+          #[cfg(unix)]
+          identity,
         });
       }
       Err(err) if err.kind() == ErrorKind::AlreadyExists => {
@@ -209,16 +304,23 @@ fn seed_offset(span: u32) -> u32 {
 
 /// Advances and returns the shared offset of `window` by `advance` ports.
 fn bump_shared_offset(window: (u16, u16), advance: u32) -> Option<u32> {
+  let dir = shared_dir()?;
   let span = u32::from(window.1 - window.0) + 1;
-  let guard = try_lock(&shared_lock_path(window))?;
-  let state_path = shared_state_path(window);
+  let guard = try_lock(&shared_lock_path(&dir, window))?;
+  let state_path = shared_state_path(&dir, window);
   let current = fs::read_to_string(&state_path)
     .ok()
     .and_then(|raw| raw.trim().parse::<u32>().ok())
     .map_or_else(|| seed_offset(span), |offset| offset % span);
   let next = (current + advance) % span;
-  let tmp = state_path.with_extension(format!("tmp-{}", process::id()));
+  let tmp = dir.join(format!(
+    "cursor-{}-{}.tmp-{}",
+    window.0,
+    window.1,
+    process::id()
+  ));
   if fs::write(&tmp, format!("{next}\n")).is_err() || fs::rename(&tmp, &state_path).is_err() {
+    let _ = fs::remove_file(&tmp);
     return None;
   }
   drop(guard);

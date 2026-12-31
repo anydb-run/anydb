@@ -78,7 +78,10 @@ impl<B: KvStore> SqlTxn<B> {
         .with_txn_source(self.txn_source)
         .with_owner(self.owner);
       let mut system = Self::begin(backend.clone(), cfg).await?;
-      system.pin_autocommit_snapshot()?;
+      if let Err(err) = system.pin_autocommit_snapshot().await {
+        let _ = system.rollback().await;
+        return Err(err);
+      }
       self.system = Some(Box::new(system));
     } else if let Some(system) = &mut self.system
       && !system.has_stmt_snapshot()
@@ -116,7 +119,7 @@ impl<B: KvStore> SqlTxn<B> {
     self.commit_one(cancelled).await
   }
 
-  async fn take_split_reader(&mut self) -> Result<B::Txn> {
+  async fn take_split_reader(&mut self) -> Result<(B::Txn, Option<B::Txn>)> {
     self.guard()?;
     // Its rollback must never release a lock protecting a pending write
     // on the other backend, or discard mutations staged behind the overlay.
@@ -128,25 +131,40 @@ impl<B: KvStore> SqlTxn<B> {
     self.validate_ssi_snapshot_proof().await?;
     self.validate_commit_fences(self.start_ts()).await?;
     self.validate_schema_fence_li().await?;
-    self.txn.take().ok_or(Error::NotActive)
+    let Some(txn) = self.txn.take() else {
+      return Err(Error::NotActive);
+    };
+    self.stmt_ts = None;
+    let stmt_txn = self.stmt_txn.take();
+    Ok((txn, stmt_txn))
   }
 
   async fn commit_split(&mut self, cancelled: &Cell<bool>) -> Result<TxnOutcome> {
     let system = self.system.as_deref_mut().ok_or(Error::NotActive)?;
     let system_writes = system.has_write();
     let reader = if system_writes { &mut *self } else { system };
-    let read_txn = reader.take_split_reader().await;
+    let read_res = reader.take_split_reader().await;
     // Fail both domains on preflight errors. After detach only a full abort is safe.
     self.lifecycle = TxnLifecycle::Failed;
-    read_txn?.rollback().await?;
+    let (read_txn, read_stmt_txn) = read_res?;
+    let read_rb = read_txn.rollback().await;
+    if let Some(stmt_tx) = read_stmt_txn {
+      let _ = stmt_tx.rollback().await;
+    }
+    read_rb?;
     if system_writes {
       // Keep the original backend bound for a later implicit DDL restart.
       let writer = self.system.as_deref_mut().ok_or(Error::NotActive)?;
+      writer.end_stmt_snapshot().await;
       let outcome = writer.commit_one(cancelled).await?;
-      self.system = None;
-      return Ok(self.finish_committed(outcome.commit_ts));
+      if let Some(mut system) = self.system.take() {
+        system.clear_local().await;
+      }
+      return Ok(self.finish_committed(outcome.commit_ts).await);
     }
-    self.system = None;
+    if let Some(mut system) = self.system.take() {
+      system.clear_local().await;
+    }
     self.lifecycle = TxnLifecycle::Active;
     self.commit_one(cancelled).await
   }
@@ -213,7 +231,7 @@ impl<B: KvStore> SqlTxn<B> {
   /// Resumes a commit whose overlay writes were already staged into KV.
   async fn resume_staged_before_commit(&mut self, ssi_done: bool) -> Result<Option<TxnOutcome>> {
     if let Some(commit_ts) = self.commit_ts {
-      return Ok(Some(self.finish_committed(commit_ts)));
+      return Ok(Some(self.finish_committed(commit_ts).await));
     }
     if self.txn.is_none() {
       self.lifecycle = TxnLifecycle::Undetermined;
@@ -268,6 +286,7 @@ impl<B: KvStore> SqlTxn<B> {
 
   /// Drives `KvTxn::commit` while guarding against cancelled commit attempts.
   async fn commit_staged(&mut self, cancelled: &Cell<bool>) -> Result<TxnOutcome> {
+    self.end_stmt_snapshot().await;
     if let Err(err) = self.validate_staged_fences(self.start_ts()).await {
       self.lifecycle = TxnLifecycle::Failed;
       if let Some(txn) = self.txn.take() {
@@ -294,7 +313,7 @@ impl<B: KvStore> SqlTxn<B> {
       Ok(outcome) => {
         let commit_ts = hlc_to_tso_u64(outcome.commit_ts)?;
         self.commit_ts = Some(commit_ts);
-        Ok(self.finish_committed(commit_ts))
+        Ok(self.finish_committed(commit_ts).await)
       }
       Err(err) => {
         if matches!(
@@ -317,20 +336,24 @@ impl<B: KvStore> SqlTxn<B> {
       if let Some(txn) = self.txn.take() {
         let _ = txn.rollback().await;
       }
+      self.end_stmt_snapshot().await;
       return Err(err);
     }
     if let Some(txn) = self.txn.take() {
       self.lifecycle = TxnLifecycle::Failed;
-      txn.rollback().await?;
+      if let Err(err) = txn.rollback().await {
+        self.end_stmt_snapshot().await;
+        return Err(err.into());
+      }
     }
-    Ok(self.finish_committed(start_ts))
+    Ok(self.finish_committed(start_ts).await)
   }
 
-  /// Drains notices and usage and returns the session to idle.
-  fn finish_committed(&mut self, commit_ts: u64) -> TxnOutcome {
+  /// Drains notices and usage, clears local state, and returns the session to idle.
+  async fn finish_committed(&mut self, commit_ts: u64) -> TxnOutcome {
     let notice_li = take(&mut self.notice_li);
     let usage = self.take_usage();
-    self.clear_local();
+    self.clear_local().await;
     self.lifecycle = TxnLifecycle::Idle;
     TxnOutcome {
       commit_ts,
@@ -342,44 +365,69 @@ impl<B: KvStore> SqlTxn<B> {
   /// Rolls the transaction back and releases every held lock immediately.
   pub async fn rollback(&mut self) -> Result<()> {
     self.sync_undetermined();
-    if self.lifecycle == TxnLifecycle::Active {
+    if matches!(
+      self.lifecycle,
+      TxnLifecycle::Active | TxnLifecycle::Staged { .. }
+    ) {
       self.lifecycle = TxnLifecycle::Failed;
     }
-    let system_err = match self.system.as_mut().and_then(|system| system.txn.take()) {
-      Some(txn) => txn.rollback().await.err(),
+    let system_err = match self.system.take() {
+      Some(mut system) => {
+        let txn_err = match system.txn.take() {
+          Some(txn) => txn.rollback().await.err(),
+          None => None,
+        };
+        system.end_stmt_snapshot().await;
+        txn_err
+      }
       None => None,
     };
-    self.system = None;
     if self.lifecycle == TxnLifecycle::Idle {
-      self.clear_local();
-      return Ok(());
+      self.clear_local().await;
+      return system_err.map_or(Ok(()), |err| Err(err.into()));
     }
     if self.lifecycle == TxnLifecycle::Undetermined {
-      self.clear_local();
+      self.clear_local().await;
       self.lifecycle = TxnLifecycle::Idle;
       return Err(undetermined_err());
     }
     if self.commit_ts.is_some() {
-      self.clear_local();
+      self.clear_local().await;
       self.lifecycle = TxnLifecycle::Idle;
       return Err(Error::Kv(KvErr::Unavailable(
         "transaction is already committed".into(),
       )));
     }
-    if let Some(txn) = self.txn.take() {
-      txn.rollback().await?;
+    let txn_res = match self.txn.take() {
+      Some(txn) => txn.rollback().await,
+      None => Ok(()),
+    };
+    self.end_stmt_snapshot().await;
+    txn_res?;
+    if let Some(err) = system_err {
+      return Err(err.into());
     }
-    self.clear_local();
+    self.clear_local().await;
     self.lifecycle = TxnLifecycle::Idle;
-    system_err.map_or(Ok(()), |err| Err(err.into()))
+    Ok(())
   }
 
   /// Restarts a fresh transaction after an implicit commit.
   async fn restart(&mut self) -> Result<()> {
+    self.clear_local().await;
+    if let Some(old_txn) = self.txn.take() {
+      let _ = old_txn.rollback().await;
+    }
     let deadline = self.budget.effective_deadline_checked()?;
     let mut txn = self.backend.begin(deadline).await?;
     txn.set_txn_source(self.txn_source & 0xFF);
-    let raw_ts = hlc_to_tso_u64(txn.start_ts())?;
+    let raw_ts = match hlc_to_tso_u64(txn.start_ts()) {
+      Ok(ts) => ts,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err.into());
+      }
+    };
     let override_ts = self.snapshot_ts.filter(|&ts| ts != 0);
     let effective_ts = override_ts.unwrap_or(raw_ts);
     self.txn = Some(txn);
@@ -388,9 +436,7 @@ impl<B: KvStore> SqlTxn<B> {
     self.commit_ts = None;
     self.clock = TsoClock::new(effective_ts, now_instant());
     self.lifecycle = TxnLifecycle::Active;
-    self.stmt_ts = None;
     self.depth = 0;
-    self.clear_local();
     Ok(())
   }
 }

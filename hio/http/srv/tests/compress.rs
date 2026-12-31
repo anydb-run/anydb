@@ -175,6 +175,46 @@ fn h1_vary_tracks_negotiation_not_the_request() {
 }
 
 #[test]
+fn h1_offload_fallback_preserves_incompressible_body() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    let mut s = 0x9e37_79b9_7f4a_7c15_u64;
+    let payload: Vec<u8> = (0..72 * 1024)
+      .map(|_| {
+        s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (s >> 24) as u8
+      })
+      .collect();
+    let expected = payload.clone();
+    let app = Router::new().get("/raw", move || {
+      let body = payload.clone();
+      async move { Response::from_vec(StatusCode::OK, body).header("content-type", "text/plain") }
+    });
+    serve_one(&driver, SrvCfg::new(), app, async |addr| {
+      let mut client = connect(&driver, addr).await;
+      client
+        .send(b"GET /raw HTTP/1.1\r\nHost: x\r\nAccept-Encoding: zstd\r\n\r\n")
+        .await;
+      let resp = client.recv_response().await;
+      assert_eq!(resp.status, 200);
+      assert_eq!(resp.header("content-encoding"), None);
+      assert!(
+        resp
+          .header("vary")
+          .is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding"))
+      );
+      assert_eq!(
+        resp.header("content-length").map(str::parse::<usize>),
+        Some(Ok(expected.len()))
+      );
+      assert_eq!(resp.body, expected);
+    })
+    .await;
+  });
+}
+
+#[test]
 fn h1_respects_min_len_and_no_compress() {
   let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("driver");
   let exec = Executor::with_driver_clock(Rc::clone(&driver));
@@ -384,23 +424,12 @@ mod h2 {
 
   /// The four mandatory request pseudo-headers.
   fn req_head<'a>(method: &'a str, path: &'a str) -> [HeaderRef<'a>; 4] {
+    let f = |name, val| HeaderRef { name, val };
     [
-      HeaderRef {
-        name: ":method",
-        val: method,
-      },
-      HeaderRef {
-        name: ":scheme",
-        val: "http",
-      },
-      HeaderRef {
-        name: ":path",
-        val: path,
-      },
-      HeaderRef {
-        name: ":authority",
-        val: "localhost",
-      },
+      f(":method", method),
+      f(":scheme", "http"),
+      f(":path", path),
+      f(":authority", "localhost"),
     ]
   }
 
@@ -455,16 +484,11 @@ mod h2 {
       let _server = spawn_local(async move { Server::with_listener(listener).serve(app).await });
 
       let conn = h2_conn(&core, addr).await;
-      let headers = [
-        req_head("GET", "/big")[0],
-        req_head("GET", "/big")[1],
-        req_head("GET", "/big")[2],
-        req_head("GET", "/big")[3],
-        HeaderRef {
-          name: "accept-encoding",
-          val: "gzip, deflate, br, zstd",
-        },
-      ];
+      let mut headers = req_head("GET", "/big").to_vec();
+      headers.push(HeaderRef {
+        name: "accept-encoding",
+        val: "gzip, deflate, br, zstd",
+      });
       let mut stream = conn
         .start_request(&headers, true)
         .await

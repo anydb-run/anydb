@@ -48,8 +48,7 @@ fn on_conflict_do_update_returning_old_and_new() -> TestResult {
       .with_conflict(conflict)
       .with_returning(returning),
     ));
-    let mut ctx =
-      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx = test_ctx();
     let chunk = pull(&mut exec, &mut ctx)
       .await?
       .ok_or("missing returning")?;
@@ -93,8 +92,7 @@ fn on_conflict_do_select_touches_a_row_twice() -> TestResult {
     let mut exec = PhysExec::Insert(Box::new(
       InsertExec::new(store, txn.handle(), input, insert_cfg(Vec::new()))?.with_conflict(conflict),
     ));
-    let mut ctx =
-      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx = test_ctx();
     let error = pull(&mut exec, &mut ctx).await.expect_err("second touch");
     assert_eq!(error.sqlstate(), "21000");
     Ok::<(), Box<dyn error::Error>>(())
@@ -139,8 +137,7 @@ fn deferred_autoid_consumes_no_identifier_on_conflict() -> TestResult {
     let fetch_cnt = exec.auto_id_fetch_cnt();
     let _ = fetch_cnt;
     let mut exec = PhysExec::Insert(Box::new(exec));
-    let mut ctx =
-      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx = test_ctx();
     pull(&mut exec, &mut ctx).await?;
     let deferred_cnt = match &exec {
       PhysExec::Insert(inner) => inner.auto_id_fetch_cnt(),
@@ -169,8 +166,7 @@ fn copy_from_uses_pipelined_path_only_for_optimistic_txn() -> TestResult {
     let data = b"1\talpha\n2\tbeta\n";
     let mut host = BaseHost::new(table_meta());
     let mut exec = CopyFromExec::new(store, txn.handle(), cfg.clone(), CopyFormat::Text);
-    let mut ctx =
-      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx = test_ctx();
     let report = exec.run(data, &mut ctx, &mut host).await?;
     assert!(report.pipelined);
     assert_eq!(report.row_cnt, 2);
@@ -192,6 +188,10 @@ fn copy_from_uses_pipelined_path_only_for_optimistic_txn() -> TestResult {
   Ok(())
 }
 
+fn test_ctx() -> ExecContext<PgDialect, NoSysView, ScopedMemKvStore> {
+  ExecContext::new_in(TimeoutBudget::empty())
+}
+
 fn table_meta_with(policy: TierPolicy) -> TableMeta {
   TableMeta {
     tier_policy: policy,
@@ -202,8 +202,7 @@ fn table_meta_with(policy: TierPolicy) -> TableMeta {
 async fn collect(
   exec: &mut PhysExec<ScopedMemKvStore>,
 ) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
-  let mut ctx =
-    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+  let mut ctx = test_ctx();
   let mut out = Vec::new();
   while let Some(chunk) = pull(exec, &mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -330,11 +329,7 @@ fn update_rejects_duplicate_target_and_existing_handle() -> TestResult {
     ));
     // `UPDATE ... FROM` skips a later match for a row it already updated
     // instead of raising `21000`.
-    pull(
-      &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
-    )
-    .await?;
+    pull(&mut exec, &mut test_ctx()).await?;
     let PhysExec::Update(inner) = &exec else {
       return Err("wrong update operator".into());
     };
@@ -353,12 +348,9 @@ fn update_rejects_duplicate_target_and_existing_handle() -> TestResult {
       )?
       .with_assignment_li(vec![(0, ScalarExpr::Const(int(2)))]),
     ));
-    let error = pull(
-      &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
-    )
-    .await
-    .expect_err("existing handle");
+    let error = pull(&mut exec, &mut test_ctx())
+      .await
+      .expect_err("existing handle");
     assert_eq!(error.sqlstate(), "23505");
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
@@ -393,11 +385,7 @@ fn update_partial_projection_keeps_unprojected_column() -> TestResult {
       )?
       .with_assignment_li(vec![(1, ScalarExpr::Const(text("updated")))]),
     ));
-    pull(
-      &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
-    )
-    .await?;
+    pull(&mut exec, &mut test_ctx()).await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut txn = txn.lease()?;
     let value_row = read_store
@@ -483,12 +471,9 @@ fn delete_streams_returning_and_rejects_read_only_tier() -> TestResult {
       out_ty: Vec::new(),
     };
     let mut exec = PhysExec::Delete(Box::new(DeleteExec::new(store, txn.handle(), input, cfg)));
-    let error = pull(
-      &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
-    )
-    .await
-    .expect_err("read-only tier");
+    let error = pull(&mut exec, &mut test_ctx())
+      .await
+      .expect_err("read-only tier");
     assert_eq!(error.sqlstate(), "25006");
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
@@ -607,12 +592,9 @@ fn merge_updates_inserts_and_reports_cardinality() -> TestResult {
       MergeExec::new(store, txn.handle(), target, source, on, merge_cfg())
         .with_when_li(merge_when_update_insert()),
     ));
-    let error = pull(
-      &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
-    )
-    .await
-    .expect_err("cardinality violation");
+    let error = pull(&mut exec, &mut test_ctx())
+      .await
+      .expect_err("cardinality violation");
     assert_eq!(error.sqlstate(), "21000");
     assert_eq!(
       error.to_string(),
@@ -719,8 +701,7 @@ fn returning_into_captures_values_in_bind_order() -> TestResult {
       vec![vec![int(1), text("a")]],
       returning,
     )?;
-    let mut ctx =
-      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx = test_ctx();
     let chunk = pull(&mut exec, &mut ctx)
       .await?
       .ok_or("missing returning")?;
@@ -753,8 +734,7 @@ fn returning_into_count_mismatch_is_rejected() -> TestResult {
       vec![vec![int(1), text("a")]],
       returning,
     )?;
-    let mut ctx =
-      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx = test_ctx();
     let error = pull(&mut exec, &mut ctx).await.expect_err("count mismatch");
     assert_eq!(error.sqlstate(), "21000");
     Ok::<(), Box<dyn error::Error>>(())
@@ -781,8 +761,7 @@ fn returning_into_rejects_more_than_one_row() -> TestResult {
       vec![vec![int(1), text("a")], vec![int(2), text("b")]],
       returning,
     )?;
-    let mut ctx =
-      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
+    let mut ctx = test_ctx();
     let error = pull(&mut exec, &mut ctx).await.expect_err("multiple rows");
     assert_eq!(error.sqlstate(), "21000");
     Ok::<(), Box<dyn error::Error>>(())

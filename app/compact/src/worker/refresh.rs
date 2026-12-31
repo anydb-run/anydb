@@ -163,6 +163,16 @@ impl Drop for TopoRefreshHandle {
   }
 }
 
+fn finish_endpoint_set(ep_li: Vec<NodeEndpoint>, context: &str) -> Option<NodeEndpointSet> {
+  match NodeEndpointSet::new(ep_li) {
+    Ok(set) => Some(set),
+    Err(err) => {
+      warn!("{context}: {err}");
+      None
+    }
+  }
+}
+
 /// Builds a `BULK`-only endpoint set from static `SocketAddr` entries, preserving order.
 pub(super) fn bulk_set_from_addrs(
   addrs: &[SocketAddr],
@@ -173,14 +183,18 @@ pub(super) fn bulk_set_from_addrs(
     if ep_li.iter().any(|seen| seen.addr == addr) {
       continue;
     }
-    let Ok(ep) = NodeEndpoint::new(
+    let ep = match NodeEndpoint::new(
       addr,
       resolve_peer_net_class(addr, advertise_endpoints, 1),
       SpiPlaneMask::BULK,
       0,
       DEFAULT_ENDPOINT_WEIGHT,
-    ) else {
-      continue;
+    ) {
+      Ok(ep) => ep,
+      Err(err) => {
+        warn!("ignoring invalid static BULK endpoint {addr}: {err}");
+        continue;
+      }
     };
     ep_li.push(ep);
     if ep_li.len() >= MAX_NODE_ENDPOINTS {
@@ -190,7 +204,7 @@ pub(super) fn bulk_set_from_addrs(
   if ep_li.is_empty() {
     None
   } else {
-    NodeEndpointSet::new(ep_li).ok()
+    finish_endpoint_set(ep_li, "failed to construct static BULK NodeEndpointSet")
   }
 }
 
@@ -227,14 +241,15 @@ pub(super) fn merge_bulk_endpoints_with(
 
   let mut dyn_bulk: Vec<NodeEndpoint> = Vec::new();
   for ep in dyn_set.for_plane(SpiPlaneMask::BULK) {
-    if let Ok(normalized) = NodeEndpoint::new(
+    match NodeEndpoint::new(
       ep.addr,
       ep.net_class,
       SpiPlaneMask::BULK,
       ep.nic_group,
       ep.weight,
     ) {
-      dyn_bulk.push(normalized);
+      Ok(normalized) => dyn_bulk.push(normalized),
+      Err(err) => warn!("ignoring invalid dynamic BULK endpoint {}: {err}", ep.addr),
     }
   }
   if dyn_bulk.is_empty() {
@@ -249,20 +264,23 @@ pub(super) fn merge_bulk_endpoints_with(
     let ep = if let Some(found) = dyn_bulk.iter().find(|ep| ep.addr == addr) {
       *found
     } else {
-      let Ok(synth) = NodeEndpoint::new(
+      match NodeEndpoint::new(
         addr,
         resolve_peer_net_class(addr, advertise_endpoints, 1),
         SpiPlaneMask::BULK,
         0,
         DEFAULT_ENDPOINT_WEIGHT,
-      ) else {
-        continue;
-      };
-      synth
+      ) {
+        Ok(synth) => synth,
+        Err(err) => {
+          warn!("ignoring invalid static BULK endpoint {addr}: {err}");
+          continue;
+        }
+      }
     };
     merged.push(ep);
     if merged.len() >= MAX_NODE_ENDPOINTS {
-      return NodeEndpointSet::new(merged).ok();
+      return finish_endpoint_set(merged, "failed to construct merged BULK NodeEndpointSet");
     }
   }
 
@@ -285,7 +303,7 @@ pub(super) fn merge_bulk_endpoints_with(
   if merged.is_empty() {
     None
   } else {
-    NodeEndpointSet::new(merged).ok()
+    finish_endpoint_set(merged, "failed to construct merged BULK NodeEndpointSet")
   }
 }
 
@@ -534,10 +552,36 @@ pub fn spawn_topo_refresh_task(
     let compact_path = base_cfg.conf_dir.join("compact.nt");
     let watch_conf_dir = match try_current_driver() {
       Some(driver) => {
-        fs::metadata(driver.as_ref(), &node_path).await.is_ok()
-          && fs::metadata(driver.as_ref(), &compact_path).await.is_ok()
+        let has_node = match fs::metadata(driver.as_ref(), &node_path).await {
+          Ok(_) => true,
+          Err(err) => {
+            warn!(
+              "compact config dir watch disabled ({}): {err}",
+              node_path.display()
+            );
+            false
+          }
+        };
+        let has_compact = if has_node {
+          match fs::metadata(driver.as_ref(), &compact_path).await {
+            Ok(_) => true,
+            Err(err) => {
+              warn!(
+                "compact config dir watch disabled ({}): {err}",
+                compact_path.display()
+              );
+              false
+            }
+          }
+        } else {
+          false
+        };
+        has_node && has_compact
       }
-      None => false,
+      None => {
+        warn!("compact config dir watch disabled: active runtime driver unavailable");
+        false
+      }
     };
     let mut state = RefreshLoopState {
       static_obj_peers: base_cfg.obj_peer_li.clone(),

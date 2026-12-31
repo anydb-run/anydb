@@ -5,12 +5,9 @@
 //! or the worker stops.
 
 use core::{cell::Cell, result::Result as CoreResult};
-use std::{
-  rc::Rc,
-  time::{Duration, Instant},
-};
+use std::{rc::Rc, time::Duration};
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{TimeoutBudget, now_instant};
 use anydb_net::Shutdown;
 use anydb_pg_engine::{EngineCtx, PgTenantDestroy};
 use anydb_rel_sys::TenantRetireTaskRow;
@@ -259,7 +256,7 @@ where
 /// Rebuilds one bounded task budget for GC-lease probing.
 fn recovery_budget() -> TimeoutBudget {
   TimeoutBudget::new(
-    Some(Instant::now() + Duration::from_millis(ORG_DESTROY_RESUME_PASS_TIMEOUT_MS)),
+    Some(now_instant() + Duration::from_millis(ORG_DESTROY_RESUME_PASS_TIMEOUT_MS)),
     None,
     None,
   )

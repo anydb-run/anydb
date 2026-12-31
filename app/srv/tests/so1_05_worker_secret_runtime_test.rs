@@ -54,8 +54,12 @@ impl IsolateMetrics {
   }
 }
 
+type EnvVarPair = (Box<str>, Box<str>);
+type IsolateBundleKey = (TenantId, Box<str>, Box<str>);
+type IsolateEnvCache = HashMap<IsolateBundleKey, Vec<EnvVarPair>>;
+
 struct MockIsolateCore {
-  cached: HashMap<(TenantId, Box<str>, Box<str>), Vec<(Box<str>, Box<str>)>>,
+  cached: IsolateEnvCache,
   metrics: IsolateMetrics,
 }
 

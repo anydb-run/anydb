@@ -51,7 +51,7 @@ impl CoreLoadTable {
   /// # Errors
   ///
   /// Returns [`MeshError::ZeroCore`] when `core_cnt` is zero, and
-  /// [`MeshError::CoreLimit`] when `core_cnt` exceeds [`CORE_GRID_MAX`].
+  /// [`MeshError::CoreLimit`] when `core_cnt` exceeds `CORE_GRID_MAX`.
   pub fn new(core_cnt: usize) -> Result<Self> {
     if core_cnt == 0 {
       return Err(MeshError::ZeroCore);

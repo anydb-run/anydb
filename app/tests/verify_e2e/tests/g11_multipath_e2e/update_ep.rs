@@ -24,7 +24,7 @@ use anydb_srv::{
     node::boot_node_obj,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
     node_topo::fetch_snapshot_from_seeds,
-    node_witness::boot_node_witness_with_relay_and_cluster_identity,
+    node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
   },
 };
 use hio::{Either, Runtime, select, signal::ShutdownFlag};
@@ -148,10 +148,12 @@ fn spawn_node1_with_topo_ctrl(
           boot_node_witness_with_relay_and_cluster_identity(
             &cfg,
             roles,
-            1,
-            0,
-            Some(mesh.witness().clone()),
-            obj.stable_cluster_identity(),
+            WitnessBootOpts {
+              node_id: 1,
+              core_idx: 0,
+              relay: Some(mesh.witness().clone()),
+              cluster_identity: obj.stable_cluster_identity(),
+            },
             &stop,
           )
         })

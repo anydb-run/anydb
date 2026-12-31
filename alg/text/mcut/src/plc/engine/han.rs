@@ -1,10 +1,8 @@
-use core::ops::Range;
-
 use super::{
   PlcSegmenter,
   buf::{
     BUF_LEN, HAN_BASE, HAN_BUF_LEN, HAN_END_IDX, HAN_PAIR_IDX, HAN_START_IDX, HAN4_IDX, HISTORY,
-    MAX_OOV_SEARCH_LEN, STEP, slice_step_i16,
+    HanWindow, MAX_OOV_SEARCH_LEN, STEP, SubwordSpan, slice_step_i16,
   },
   decode_utf8_3, emit_trie_subword, is_wrap_safe, low_mask_u64, low_mask_u128, score_han_window,
 };
@@ -98,12 +96,15 @@ impl PlcSegmenter<'_> {
     let mut dict3_mask = 0u64;
     let safe_wrap = is_wrap_safe(init_max, max_word_char, dict_weight);
     score_han_window::<SEARCH>(
-      safe_wrap,
       self.model,
       &char_id,
       &mut score,
-      HAN_BASE..(HAN_BASE + char_count),
-      HAN_BASE,
+      HanWindow {
+        start: HAN_BASE,
+        end: HAN_BASE + char_count,
+        zero_pos: HAN_BASE,
+        safe_wrap,
+      },
       |p, hit| {
         let rel = p - HAN_BASE;
         dict2_mask |= u64::from(hit & 1) << rel;
@@ -176,12 +177,15 @@ impl PlcSegmenter<'_> {
 
       let score_limit = (HAN_BASE + STEP + 1).min(valid_end);
       score_han_window::<false>(
-        safe_wrap,
         self.model,
         &char_id,
         &mut score,
-        scored_end..score_limit,
-        if block_global_base == 0 { HAN_BASE } else { 0 },
+        HanWindow {
+          start: scored_end,
+          end: score_limit,
+          zero_pos: if block_global_base == 0 { HAN_BASE } else { 0 },
+          safe_wrap,
+        },
         |_, _| {},
       );
       scored_end = score_limit;
@@ -268,12 +272,15 @@ impl PlcSegmenter<'_> {
 
       let score_limit = (HISTORY + STEP + 1).min(valid_end);
       score_han_window::<true>(
-        safe_wrap,
         self.model,
         &char_id,
         &mut score,
-        scored_end..score_limit,
-        if block_global_base == 0 { HISTORY } else { 0 },
+        HanWindow {
+          start: scored_end,
+          end: score_limit,
+          zero_pos: if block_global_base == 0 { HISTORY } else { 0 },
+          safe_wrap,
+        },
         |p, hit| {
           dict2_mask |= u128::from(hit & 1) << p;
           dict3_mask |= u128::from(hit >> 1) << p;
@@ -375,27 +382,37 @@ fn fill_han_char_id<const N: usize>(
   }
 }
 
+#[derive(Clone, Copy)]
+struct HanSubSpan {
+  start_char: usize,
+  end_char: usize,
+  score_start: usize,
+}
+
+#[derive(Clone, Copy)]
+struct HanSubMask<M: HanMask> {
+  m2: M,
+  m3: M,
+}
+
 #[inline(always)]
 fn emit_oov_weak_han<'t, F: FnMut(Token<'t>)>(
   text: &'t str,
-  start_char: usize,
-  end_char: usize,
-  score: &[i16],
-  score_start: usize,
-  search_threshold: i16,
+  span: HanSubSpan,
+  ctx: &HanSearchCtx<'_>,
   emit: &mut F,
 ) {
-  let char_len = end_char - start_char;
-  let mut sub_start = start_char;
+  let char_len = span.end_char - span.start_char;
+  let mut sub_start = span.start_char;
   for rel in 1..char_len {
-    if score[score_start + rel] > search_threshold {
-      let split_char = start_char + rel;
+    if ctx.score[span.score_start + rel] > ctx.search_threshold {
+      let split_char = span.start_char + rel;
       emit(Token::word(text, sub_start * 3, split_char * 3));
       sub_start = split_char;
     }
   }
-  if sub_start > start_char {
-    emit(Token::word(text, sub_start * 3, end_char * 3));
+  if sub_start > span.start_char {
+    emit(Token::word(text, sub_start * 3, span.end_char * 3));
   }
 }
 
@@ -435,35 +452,23 @@ impl HanMask for u128 {
 #[inline(always)]
 fn emit_han_mask_sub<'t, M: HanMask, F: FnMut(Token<'t>)>(
   text: &'t str,
-  char_range: Range<usize>,
-  mut m2: M,
-  mut m3: M,
-  score_start: usize,
+  span: HanSubSpan,
+  mut mask: HanSubMask<M>,
   ctx: &HanSearchCtx<'_>,
   emit: &mut F,
 ) {
-  let start_char = char_range.start;
-  let end_char = char_range.end;
-  let char_len = end_char - start_char;
-  if m2.is_nonzero() || m3.is_nonzero() {
-    while m2.is_nonzero() {
-      let s = (start_char + m2.pop_tz()) * 3;
+  let char_len = span.end_char - span.start_char;
+  if mask.m2.is_nonzero() || mask.m3.is_nonzero() {
+    while mask.m2.is_nonzero() {
+      let s = (span.start_char + mask.m2.pop_tz()) * 3;
       emit(Token::word(text, s, s + 6));
     }
-    while m3.is_nonzero() {
-      let s = (start_char + m3.pop_tz()) * 3;
+    while mask.m3.is_nonzero() {
+      let s = (span.start_char + mask.m3.pop_tz()) * 3;
       emit(Token::word(text, s, s + 9));
     }
   } else if char_len <= MAX_OOV_SEARCH_LEN {
-    emit_oov_weak_han(
-      text,
-      start_char,
-      end_char,
-      ctx.score,
-      score_start,
-      ctx.search_threshold,
-      emit,
-    );
+    emit_oov_weak_han(text, span, ctx, emit);
   }
 }
 
@@ -499,10 +504,12 @@ fn emit_han_search_u64<'t, F: FnMut(Token<'t>)>(
   };
   emit_han_mask_sub(
     text,
-    start_char..end_char,
-    m2,
-    m3,
-    ctx.score_base + start_char,
+    HanSubSpan {
+      start_char,
+      end_char,
+      score_start: ctx.score_base + start_char,
+    },
+    HanSubMask { m2, m3 },
     ctx,
     emit,
   );
@@ -531,13 +538,25 @@ fn emit_han_search_u128<'t, F: FnMut(Token<'t>)>(
     } else {
       0
     };
-    emit_han_mask_sub(text, start_char..end_char, m2, m3, start_buf, ctx, emit);
+    emit_han_mask_sub(
+      text,
+      HanSubSpan {
+        start_char,
+        end_char,
+        score_start: start_buf,
+      },
+      HanSubMask { m2, m3 },
+      ctx,
+      emit,
+    );
   } else {
     emit_trie_subword(
       text,
-      start_char * 3,
-      end_char * 3,
-      char_len,
+      SubwordSpan {
+        start_byte: start_char * 3,
+        end_byte: end_char * 3,
+        char_len,
+      },
       ctx.trie,
       None,
       emit,

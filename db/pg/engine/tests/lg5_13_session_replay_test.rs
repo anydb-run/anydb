@@ -15,7 +15,7 @@ use anydb_pg_engine::{
   DnsZoneRmReq, DnsZoneSetReq, EmbedSqlSession, PgModule, QueryOutcome, S3CredBridge, S3Result,
   S3ScopedKeyReq, S3SqlErr, TlsCertBridge, TlsCertFut, TlsCertSqlErr, TriggerBridge,
   TriggerEmitReq, TriggerFut, TriggerReplayReq, TriggerRuleSetReq, TriggerSqlErr,
-  auth::try_auth_lookup, own_output,
+  auth::try_auth_lookup,
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_spi_tenant::{CAP_TENANT_ADMIN, CapMask};
@@ -327,15 +327,9 @@ async fn assert_err_code(sess: &mut Sess, sql: &str, code: &str, abort_now: bool
   if abort_now {
     abort.abort();
   }
-  let budget = sess.budget_at(Instant::now());
   let err = sess
-    .execute_simple(sql, budget, &abort.token())
+    .execute_simple(sql, sess.budget_at(Instant::now()), &abort.token())
     .await
-    .map(|v| {
-      v.into_iter()
-        .next()
-        .map_or_else(QueryOutcome::default, own_output)
-    })
     .expect_err("expected diagnostic error");
   assert_eq!(err.sqlstate, code, "{sql}");
 }
@@ -351,6 +345,30 @@ type RealFx = (
   PrincipalId,
 );
 
+async fn seed_admin_sess(
+  engine: &Rc<support::MockEngine>,
+  org_name: &str,
+  db_name: &str,
+  user: &str,
+  base_ms: u64,
+) -> Result<(Sess, TenantId, PrincipalId), Box<dyn error::Error>> {
+  let (org, db, role) = engine
+    .seed(org_name, db_name, user, TimeoutCeiling::default())
+    .await?;
+  seed_mock_tenant_row(engine, &org, base_ms).await?;
+  let tid = TenantId::new(org.tenant_id).ok_or("missing tid")?;
+  let pid = PrincipalId::new(role.role_id.get()).ok_or("missing pid")?;
+  engine.tenant_plane().add_principal(
+    tid,
+    pid,
+    user,
+    CapMask::from_raw(CAP_TENANT_ADMIN),
+    false,
+  )?;
+  let sess = EmbedSqlSession::new(Rc::clone(engine), try_auth_lookup(org, db, role)?.identity);
+  Ok((sess, tid, pid))
+}
+
 async fn setup_real_engine(prefix: &str) -> Result<RealFx, Box<dyn error::Error>> {
   let base_ms: u64 = 1_750_000_000_000;
   let _ = try_set_wall_clock_us(base_ms * 1000);
@@ -358,49 +376,22 @@ async fn setup_real_engine(prefix: &str) -> Result<RealFx, Box<dyn error::Error>
   let pg_schemas: Vec<_> = PgModule.static_schema_li().iter().collect();
   engine.register_static_schemas(&pg_schemas);
   engine.register_static_schemas(TEST_MAIL_TABLE_LI);
-  let (oa, da, aa) = engine
-    .seed(
-      &format!("{prefix}_oa"),
-      &format!("{prefix}_da"),
-      "admin_a",
-      TimeoutCeiling::default(),
-    )
-    .await?;
-  let (ob, db, ab) = engine
-    .seed(
-      &format!("{prefix}_ob"),
-      &format!("{prefix}_db"),
-      "admin_b",
-      TimeoutCeiling::default(),
-    )
-    .await?;
-  seed_mock_tenant_row(&engine, &oa, base_ms).await?;
-  seed_mock_tenant_row(&engine, &ob, base_ms).await?;
-  let (ta, tb) = (
-    TenantId::new(oa.tenant_id).ok_or("ta")?,
-    TenantId::new(ob.tenant_id).ok_or("tb")?,
-  );
-  let (pa, pb) = (
-    PrincipalId::new(aa.role_id.get()).ok_or("pa")?,
-    PrincipalId::new(ab.role_id.get()).ok_or("pb")?,
-  );
-  let tp = engine.tenant_plane();
-  tp.add_principal(
-    ta,
-    pa,
+  let (sa, ta, pa) = seed_admin_sess(
+    &engine,
+    &format!("{prefix}_oa"),
+    &format!("{prefix}_da"),
     "admin_a",
-    CapMask::from_raw(CAP_TENANT_ADMIN),
-    false,
-  )?;
-  tp.add_principal(
-    tb,
-    pb,
+    base_ms,
+  )
+  .await?;
+  let (sb, tb, pb) = seed_admin_sess(
+    &engine,
+    &format!("{prefix}_ob"),
+    &format!("{prefix}_db"),
     "admin_b",
-    CapMask::from_raw(CAP_TENANT_ADMIN),
-    false,
-  )?;
-  let sa = EmbedSqlSession::new(Rc::clone(&engine), try_auth_lookup(oa, da, aa)?.identity);
-  let sb = EmbedSqlSession::new(Rc::clone(&engine), try_auth_lookup(ob, db, ab)?.identity);
+    base_ms,
+  )
+  .await?;
   Ok((engine, sa, sb, ta, tb, pa, pb))
 }
 

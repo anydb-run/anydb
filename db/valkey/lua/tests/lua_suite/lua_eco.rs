@@ -85,20 +85,12 @@ impl EcoHost {
 }
 
 impl LuaHost for EcoHost {
-  fn call(
-    &mut self,
-    cmd: &[u8],
-    arg_li: &[LuaValue],
-  ) -> impl Future<Output = Result<LuaValue>> {
+  fn call(&mut self, cmd: &[u8], arg_li: &[LuaValue]) -> impl Future<Output = Result<LuaValue>> {
     self.log.push((cmd.to_vec(), arg_li.to_vec()));
     ready(self.reply(cmd, arg_li))
   }
 
-  fn pcall(
-    &mut self,
-    cmd: &[u8],
-    arg_li: &[LuaValue],
-  ) -> impl Future<Output = Result<LuaValue>> {
+  fn pcall(&mut self, cmd: &[u8], arg_li: &[LuaValue]) -> impl Future<Output = Result<LuaValue>> {
     self.call(cmd, arg_li)
   }
 

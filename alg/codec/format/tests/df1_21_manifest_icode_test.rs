@@ -55,8 +55,7 @@ fn df1_21_version_edit_size_reduction_and_columnar_batching() -> TestResult {
   let sst = SstMeta::new(
     9,
     0,
-    b"k_0001".to_vec(),
-    b"k_0999".to_vec(),
+    (b"k_0001".to_vec(), b"k_0999".to_vec()),
     4096,
     128,
     FilterKeyDomain::FullKey,
@@ -141,8 +140,10 @@ fn df1_21_version_edit_size_reduction_and_columnar_batching() -> TestResult {
         SstMeta::new(
           id,
           0,
-          format!("a_{id:03}").into_bytes(),
-          format!("z_{id:03}").into_bytes(),
+          (
+            format!("a_{id:03}").into_bytes(),
+            format!("z_{id:03}").into_bytes(),
+          ),
           8192,
           256,
           FilterKeyDomain::FullKey,
@@ -261,8 +262,7 @@ fn df1_21_bidirectional_schema_evolution_for_sst_manifest_and_edit() -> TestResu
   let mut expected_sst = SstMeta::new(
     5,
     1,
-    b"a".to_vec(),
-    b"k".to_vec(),
+    (b"a".to_vec(), b"k".to_vec()),
     1024,
     32,
     FilterKeyDomain::FullKey,
@@ -431,8 +431,7 @@ fn df1_21_rejects_missing_core_fields_and_enforces_limits() -> TestResult {
     add_sst_li: vec![SstMeta::new(
       1,
       0,
-      b"aaaa".to_vec(),
-      b"zzzz".to_vec(),
+      (b"aaaa".to_vec(), b"zzzz".to_vec()),
       128,
       1,
       FilterKeyDomain::FullKey,

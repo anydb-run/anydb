@@ -142,21 +142,16 @@ pub(crate) async fn execute_point_update_autocommit<
         fast,
         &plan_ref,
         &slot,
-        handle,
-        (fence.fence, None),
+        (handle, &key),
+        fence.fence,
       )
       .await;
     }
     Err(err) => return Err(store_error_diag(err.into())),
   };
-  let Some(new_value_li) = prepare_optimistic_assignments(
-    &exec_ctx,
-    fast,
-    &plan_ref,
-    &slot,
-    (handle, &raw, keyspace_id),
-  )
-  .await?
+  let Some(new_value_li) =
+    prepare_optimistic_assignments(&exec_ctx, fast, &plan_ref, &slot, (&key, &raw, keyspace_id))
+      .await?
   else {
     return Ok(Some(PointUpdateOutcome::none(true)));
   };
@@ -171,8 +166,6 @@ pub(crate) async fn execute_point_update_autocommit<
     .await
     .map_err(store_error_diag)?;
   ctx.engine.attach_schema_validator(&mut txn);
-  txn.set_budget(ctx.budget);
-  txn.set_lock_wait_ms(ctx.lock_timeout_ms);
   if fence.armed
     && let Some(schema_fence) = fence.fence
   {
@@ -182,7 +175,7 @@ pub(crate) async fn execute_point_update_autocommit<
     &exec_ctx,
     fast,
     &mut txn,
-    (handle, &new_value_li, &raw, Some(version)),
+    (handle, &key, &new_value_li, &raw, Some(version)),
     fence,
   )
   .await?
@@ -194,8 +187,8 @@ pub(crate) async fn execute_point_update_autocommit<
         fast,
         &plan_ref,
         &slot,
-        handle,
-        (fence.fence, None),
+        (handle, &key),
+        fence.fence,
       )
       .await
     }

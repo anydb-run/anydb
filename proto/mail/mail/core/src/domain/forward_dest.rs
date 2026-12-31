@@ -15,7 +15,7 @@ use token::{
   random_token_pair, scan_shard_until,
 };
 
-use super::{finish_read, finish_write};
+use super::{ForwardDestBounceReq, finish_read, finish_write};
 use crate::{
   error::{Error, Result},
   model::{
@@ -635,33 +635,28 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     now_ms: u64,
   ) -> Result<MailForwardDestRecord> {
     self
-      .mark_forward_dest_bounced_with_suppress(
+      .mark_forward_dest_bounced_with_suppress(&ForwardDestBounceReq {
         tenant_id,
         raw_dest,
         is_complaint,
-        true,
+        suppress_recipient: true,
         detail,
         now_ms,
-      )
+      })
       .await
   }
 
   /// Circuit-breaks a forwarding destination, optionally writing global suppression.
   pub async fn mark_forward_dest_bounced_with_suppress(
     &self,
-    tenant_id: TenantId,
-    raw_dest: &str,
-    is_complaint: bool,
-    suppress_recipient: bool,
-    detail: &str,
-    now_ms: u64,
+    req: &ForwardDestBounceReq<'_>,
   ) -> Result<MailForwardDestRecord> {
-    let dest_norm = normalize_forward_dest(raw_dest)?;
+    let dest_norm = normalize_forward_dest(req.raw_dest)?;
     let mut txn = self
-      .begin_for(tenant_id, MailForwardDestRecord::TABLE)
+      .begin_for(req.tenant_id, MailForwardDestRecord::TABLE)
       .await?;
     let key = MailForwardDestRecordKey {
-      tenant_id: tenant_id.get(),
+      tenant_id: req.tenant_id.get(),
       dest_norm: dest_norm.clone(),
     };
     let res: Result<MailForwardDestRecord> = async {
@@ -670,39 +665,39 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       };
       invalidate_dest_tokens_in_txn(
         &mut txn,
-        tenant_id,
+        req.tenant_id,
         &row.dest_norm,
         &row.verify_token_hash,
-        now_ms,
+        req.now_ms,
       )
       .await?;
       row.verify_token_hash.clear();
       row.verify_state = FWD_DEST_BOUNCED;
-      row.revoked_reason = if is_complaint {
+      row.revoked_reason = if req.is_complaint {
         FWD_REVOKE_COMPLAINT
       } else {
         FWD_REVOKE_HARD_BOUNCE
       };
       row.admin_bypass = false;
-      row.updated_ms = now_ms;
-      put_dest_row_in_txn(&mut txn, tenant_id, &row).await?;
-      let req = SuppressRecipientReq {
-        tenant_id,
+      row.updated_ms = req.now_ms;
+      put_dest_row_in_txn(&mut txn, req.tenant_id, &row).await?;
+      let sup_req = SuppressRecipientReq {
+        tenant_id: req.tenant_id,
         account_id: 0,
         rcpt: &dest_norm,
-        reason: if is_complaint {
+        reason: if req.is_complaint {
           SUPPRESS_COMPLAINT
         } else {
           SUPPRESS_HARD_BOUNCE
         },
-        detail,
-        now_ms,
+        detail: req.detail,
+        now_ms: req.now_ms,
       };
-      if suppress_recipient {
-        suppress_recipient_in_txn(&mut txn, &req).await?;
+      if req.suppress_recipient {
+        suppress_recipient_in_txn(&mut txn, &sup_req).await?;
       }
       self
-        .disable_forward_rules_in_txn(&mut txn, tenant_id, &dest_norm)
+        .disable_forward_rules_in_txn(&mut txn, req.tenant_id, &dest_norm)
         .await?;
       Ok(row)
     }

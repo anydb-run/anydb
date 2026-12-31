@@ -2,7 +2,7 @@
 //! filtering/gate collapse) for [`KvRelEngine`].
 
 use anydb_spi_kv::{CdcCursor, CdcOp, CdcSource, KvStore};
-use anydb_spi_rel::{CdcBuf, CdcMode, RelCdc, RelErr, RelResult};
+use anydb_spi_rel::{COLOCATED_TAG, CdcBuf, CdcMode, RelCdc, RelErr, RelResult, TABLE_TAG};
 use anydb_spi_type::{IndexId, TableId};
 use ihash::{HashMap, HashMapExt};
 
@@ -42,6 +42,44 @@ enum PendingEvent {
   },
 }
 
+/// Extracts `(colocated, table_id)` from the leading `b's'` or `b't'` prefix
+/// without validating record kind or payload, so foreign-engine keys are
+/// skipped before strict R03 layout decoding.
+fn key_table_identity(key: &[u8]) -> Option<(bool, TableId)> {
+  match key.first().copied()? {
+    COLOCATED_TAG => {
+      let shard_len = usize::from(*key.get(1)?);
+      let table_off = 2usize.checked_add(shard_len)?;
+      let table_end = table_off.checked_add(8)?;
+      let raw: [u8; 8] = key.get(table_off..table_end)?.try_into().ok()?;
+      Some((true, TableId::new(u64::from_be_bytes(raw))))
+    }
+    TABLE_TAG => {
+      let raw: [u8; 8] = key.get(1..9)?.try_into().ok()?;
+      Some((false, TableId::new(u64::from_be_bytes(raw))))
+    }
+    _ => None,
+  }
+}
+
+impl<S: KvStore + Clone> KvRelEngine<S> {
+  /// Returns the active CDC mode when `table` belongs to this engine and
+  /// matches `colocated`, or `None` to ignore foreign/mismatched keys.
+  fn cdc_mode_for_key(&self, colocated: bool, table: TableId) -> Option<CdcMode> {
+    let state = self.state.borrow();
+    let meta = state.meta.table_map.get(&table)?;
+    if meta.is_colocated() != colocated {
+      return None;
+    }
+    let mode = state
+      .meta
+      .static_map
+      .get(&table)
+      .map_or(CdcMode::Row, |schema| schema.cdc_mode);
+    (mode != CdcMode::None).then_some(mode)
+  }
+}
+
 impl<S: KvStore + Clone + CdcSource> RelCdc for KvRelEngine<S> {
   async fn poll_into(&self, after: CdcCursor, limit: usize, out: &mut CdcBuf) -> RelResult<usize> {
     out.clear();
@@ -59,12 +97,21 @@ impl<S: KvStore + Clone + CdcSource> RelCdc for KvRelEngine<S> {
 
     for ev in page.event_li {
       let ev_cursor = ev.cursor();
-      match decode_kv_key(&ev.key)? {
-        Some(DecodedKey::Row {
+      let Some((colocated, table)) = key_table_identity(&ev.key) else {
+        continue;
+      };
+      let Some(mode) = self.cdc_mode_for_key(colocated, table) else {
+        continue;
+      };
+      let Some(decoded) = decode_kv_key(&ev.key)? else {
+        continue;
+      };
+      match decoded {
+        DecodedKey::Row {
           table,
           shard,
           handle,
-        }) => match self.cdc_mode_of(table) {
+        } => match mode {
           CdcMode::None => {}
           CdcMode::Gate => {
             let gate_key = (table, shard.to_vec());
@@ -105,14 +152,14 @@ impl<S: KvStore + Clone + CdcSource> RelCdc for KvRelEngine<S> {
             last_delivered_cursor = ev_cursor;
           }
         },
-        Some(DecodedKey::Index {
+        DecodedKey::Index {
           table,
           index,
           key,
           handle,
           ..
-        }) => {
-          if self.cdc_mode_of(table) != CdcMode::Row {
+        } => {
+          if mode != CdcMode::Row {
             continue;
           }
           if total_emitted >= limit {
@@ -130,7 +177,7 @@ impl<S: KvStore + Clone + CdcSource> RelCdc for KvRelEngine<S> {
           total_emitted += 1;
           last_delivered_cursor = ev_cursor;
         }
-        Some(DecodedKey::Fts { .. }) | None => {}
+        DecodedKey::Fts { .. } => {}
       }
     }
 

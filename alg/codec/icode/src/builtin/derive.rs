@@ -105,7 +105,7 @@ impl<'a> VarDec<'a> {
   }
 
   /// Reads `n` extensible-enum discriminants, validating bounds against `normal_n` / `written`
-  /// and counting normal tags `< normal_n` when `hist`.
+  /// and counting normal tags `< normal_n`.
   pub fn populate_extensible(
     &mut self,
     inp: &mut In<'a>,
@@ -113,7 +113,6 @@ impl<'a> VarDec<'a> {
     normal_n: usize,
     written: usize,
     allow_unknown: bool,
-    hist: bool,
   ) -> Result<()> {
     let (s, bound) = byte::unpack_col(inp, n, &mut self.col)?;
     if n != 0 {
@@ -131,9 +130,9 @@ impl<'a> VarDec<'a> {
         return Err(Error::Variant);
       }
     }
-    if hist {
+    self.count.clear();
+    if normal_n > 0 {
       inp.charge_alloc::<usize>(normal_n)?;
-      self.count.clear();
       self.count.resize(normal_n, 0);
       for &b in s {
         let idx = usize::from(b);

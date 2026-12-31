@@ -9,7 +9,7 @@ use anydb_valkey_repl::{
 use hio_sync::AbortSource;
 
 use crate::{
-  Access,
+  Access, Failure,
   cmd::{CmdDesc, CmdId, Entry, ResolveErr, resolve as resolve_cmd},
   storage::{Batch, key, number, stream_read::StreamReadCmd},
 };
@@ -189,6 +189,16 @@ impl Checkpoint {
 
 fn storage<T>(_: T) -> Error {
   Error::Link("replica storage operation failed")
+}
+
+fn snapshot_err(err: Failure) -> Error {
+  match err {
+    Failure::Storage => Error::Link("replica storage operation failed"),
+    Failure::Command(msg) => Error::Link(msg),
+    Failure::Protocol(err) => Error::Resp(err),
+    Failure::Oversize => Error::Link("replica snapshot entry exceeds limit"),
+    Failure::Script(_) => Error::Link("replica snapshot script error"),
+  }
 }
 
 /// Drop the receiver on any error. Reopen from the last committed checkpoint.
@@ -448,10 +458,13 @@ impl<'a, K: KvStore> Receiver<'a, K> {
               db_id: entry.db_id,
               ..head
             };
-            let stored = batch
+            let stored = match batch
               .put_snapshot_value(key(head, &entry.key), &entry.value, expiry)
               .await
-              .map_err(|_| Error::Link("unsupported RDB value type"))?;
+            {
+              Ok(stored) => stored,
+              Err(err) => return Err(snapshot_err(err)),
+            };
             if !stored {
               continue;
             }

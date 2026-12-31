@@ -363,6 +363,7 @@ impl<C: CatalogView> Binder<'_, C> {
       SqlType::Regclass
         | SqlType::Regtype
         | SqlType::Regproc
+        | SqlType::Regprocedure
         | SqlType::Regnamespace
         | SqlType::Regrole
     ) && let Some(index) = self.param_of(value)

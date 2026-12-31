@@ -324,18 +324,27 @@ pub(super) struct DegradedResolveCtx<'a> {
   pub(super) core_idx: usize,
   pub(super) config: &'a FreshGroup,
   pub(super) writer: u64,
+  pub(super) offline_peer_addrs: &'a HashSet<SocketAddr>,
 }
 
 async fn inspect_degraded(
   hosts: &[Host],
   key: &ObjKey,
-) -> Result<(Option<Vec<u8>>, HashSet<Uuid>, HashSet<Uuid>)> {
+) -> Result<(Option<Vec<u8>>, HashSet<Uuid>, HashSet<Uuid>, Vec<String>)> {
   let mut votes = HashSet::new();
   let mut first = None;
   let mut pending = HashSet::new();
+  let mut probe_errs = Vec::new();
   for drive in hosts.iter().flatten() {
     match probe_replica(&drive.store.store, key).await {
-      Ok(ReplicaProbe::Empty) | Err(_) => (),
+      Ok(ReplicaProbe::Empty) => (),
+      Err(err) => {
+        log::warn!(
+          "degraded EC metadata probe failed for {}: {err}",
+          drive.endpoint
+        );
+        probe_errs.push(format!("{}: {err}", drive.endpoint));
+      }
       Ok(ReplicaProbe::Unresolved) => {
         pending.insert(drive.store.uuid);
       }
@@ -351,17 +360,26 @@ async fn inspect_degraded(
       }
     }
   }
-  Ok((first.map(|(_, bytes)| bytes), votes, pending))
+  Ok((first.map(|(_, bytes)| bytes), votes, pending, probe_errs))
 }
 
 async fn probe_latest_topo(hosts: &[Host]) -> Result<Option<Vec<u8>>> {
   let key = ObjKey::parse(TOPO_HEAD_KEY).map_err(|_| invalid("invalid topo head key"))?;
   let mut best: Option<(WriteVer, Vec<u8>)> = None;
   for drive in hosts.iter().flatten() {
-    if let Ok(ReplicaProbe::Committed { ver, data }) = probe_replica(&drive.store.store, &key).await
-      && best.as_ref().is_none_or(|(best_ver, _)| ver > *best_ver)
-    {
-      best = Some((ver, data));
+    match probe_replica(&drive.store.store, &key).await {
+      Ok(ReplicaProbe::Committed { ver, data })
+        if best.as_ref().is_none_or(|(best_ver, _)| ver > *best_ver) =>
+      {
+        best = Some((ver, data));
+      }
+      Ok(_) => (),
+      Err(err) => {
+        log::warn!(
+          "degraded EC topo head probe failed for {}: {err}",
+          drive.endpoint
+        );
+      }
     }
   }
   Ok(best.map(|(_, bytes)| bytes))
@@ -476,11 +494,16 @@ pub(super) async fn resolve_degraded(
   ctx: &mut DegradedResolveCtx<'_>,
 ) -> Result<(NodePoolMetaStore, Vec<u8>, Vec<Box<str>>)> {
   let key = ObjKey::parse(POOL_LAYOUT_KEY).map_err(|_| invalid("invalid layout key"))?;
-  let (layout_opt, votes, pending) = inspect_degraded(ctx.hosts, &key).await?;
+  let (layout_opt, votes, pending, probe_errs) = inspect_degraded(ctx.hosts, &key).await?;
   let Some(raw) = layout_opt else {
-    return Err(invalid(
-      "degraded cold start requires existing committed PECL layout",
-    ));
+    let suffix = if probe_errs.is_empty() {
+      String::new()
+    } else {
+      format!("; probe errors: {}", probe_errs.join(", "))
+    };
+    return Err(invalid(&format!(
+      "degraded cold start requires existing committed PECL layout{suffix}"
+    )));
   };
   let (ec_k, ec_m) = (ctx.config.ec_k, ctx.config.ec_m);
   let stored = decode_ec_pool_layout(&raw)?;
@@ -499,7 +522,14 @@ pub(super) async fn resolve_degraded(
     ));
   }
   if votes.len() <= orig_group.len() / 2 {
-    return Err(invalid("degraded cold start lacks metadata layout quorum"));
+    let suffix = if probe_errs.is_empty() {
+      String::new()
+    } else {
+      format!("; probe errors: {}", probe_errs.join(", "))
+    };
+    return Err(invalid(&format!(
+      "degraded cold start lacks metadata layout quorum{suffix}"
+    )));
   }
   if !pending.iter().all(|id| orig_group.contains(id)) {
     return Err(invalid(
@@ -549,17 +579,28 @@ pub(super) async fn resolve_degraded(
       drive_by_uuid.insert(drv.store.uuid, (hi, di));
     }
   }
+  let degraded_set: HashSet<&str> = degraded_endpoints.iter().map(Box::as_ref).collect();
   let mut replicas = Vec::with_capacity(orig_group.len());
   for uuid in orig_group {
     let &(hi, di) = drive_by_uuid
       .get(&uuid)
       .ok_or_else(|| invalid("missing replica slot after placeholder fill"))?;
     let drv = &full_hosts[hi][di];
-    replicas.push(ReplicaNode::new(
-      drv.endpoint.as_ref(),
-      drv.store.store.clone(),
-    ));
+    // Mark placeholders for unreachable peers offline immediately so metadata WAL
+    // probing never wastes the 1500ms resolve budget in `cooled_online_fallback`.
+    let is_offline = degraded_set.contains(drv.endpoint.as_ref())
+      || (!matches!(drv.store.store, NodeObjDrive::Local(_))
+        && drv
+          .store
+          .locator
+          .remote_addr
+          .parse::<SocketAddr>()
+          .is_ok_and(|addr| ctx.offline_peer_addrs.contains(&addr)));
+    let mut node = ReplicaNode::new(drv.endpoint.as_ref(), drv.store.store.clone());
+    node.online = !is_offline;
+    replicas.push(node);
   }
+  drop(degraded_set);
   let store = NodePoolMetaStore::replicated(replicas, ctx.writer)
     .map_err(|err| Error::Invalid(format!("init degraded replicated metadata failed: {err}")))?;
   *ctx.hosts = full_hosts;

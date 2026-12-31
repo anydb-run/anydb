@@ -661,7 +661,7 @@ impl<T> Drop for SlotOwner<T> {
   }
 }
 
-/// Caps synthetic segment lengths with [`IovSet::cap_total`] for white-box tests.
+/// Caps synthetic segment lengths with `IovSet::cap_total` for white-box tests.
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub fn __cap_iov_lens(lens: &[usize], cap: usize) -> Vec<usize> {

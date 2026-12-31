@@ -11,7 +11,10 @@ use crate::{
   server::{
     bootstrap::StopTx,
     generic::coord::{CoreCoordBus, SlotRx, slot_one},
-    pg::worker::PeerDbBus,
+    pg::{
+      worker::PeerDbBus,
+      worker_bg::{PeerAuthInvalReq, PgAuthInvalCtrl},
+    },
   },
 };
 
@@ -96,6 +99,8 @@ pub(super) struct CoreBuses {
   pub(super) coord: CoreCoordBus,
   pub(super) cancel_recv_li: Vec<SlotRx<WorkerCancel>>,
   pub(super) peer_db_slot_li: Vec<SlotRx<PeerDbBus>>,
+  pub(super) auth_inval_rx_slots: Vec<SlotRx<MAsyncRx<mpmc::Ring<PeerAuthInvalReq>>>>,
+  pub(super) auth_inval_ctrl_slot: SlotRx<PgAuthInvalCtrl>,
   pub(super) core0_err_tx: MAsyncTx<mpmc::One<Error>>,
   pub(super) core0_err_rx: SlotRx<Error>,
   pub(super) src_tx: MAsyncTx<mpmc::Ring<CatalogInvalidation>>,
@@ -144,6 +149,15 @@ impl CoreBuses {
       peer_db_slot_li.push(slot_one(PeerDbBus { peer_tx_li, my_rx })?);
     }
 
+    let mut auth_inval_tx_li = Vec::with_capacity(worker_cnt);
+    let mut auth_inval_rx_slots = Vec::with_capacity(worker_cnt);
+    for _ in 0..worker_cnt {
+      let (tx, rx) = mpmc::bounded_async::<PeerAuthInvalReq>(16);
+      auth_inval_tx_li.push(tx);
+      auth_inval_rx_slots.push(slot_one(rx)?);
+    }
+    let auth_inval_ctrl_slot = slot_one(PgAuthInvalCtrl::new(auth_inval_tx_li))?;
+
     let (core0_err_tx, core0_err_rx) = mpmc::one_async::<Error>();
     let (src_tx, src_rx) = mpmc::bounded_async::<CatalogInvalidation>(64);
 
@@ -182,6 +196,8 @@ impl CoreBuses {
         coord,
         cancel_recv_li,
         peer_db_slot_li,
+        auth_inval_rx_slots,
+        auth_inval_ctrl_slot,
         core0_err_tx,
         core0_err_rx,
         src_tx,

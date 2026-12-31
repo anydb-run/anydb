@@ -1,19 +1,17 @@
 //! Dynamic `TableSchema` column maps and row codecs for `mail.*` PG control-plane views
 //! and SQL operations without adding a compile-time dependency on `anydb_mail_core`.
 
+use anydb_rel_sys::mail_verify::{MAIL_VERIFY_QUEUE_TABLE_ID, VerifyQueueSyncPlan};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
-  Handle, PutMode, RelCatalog, RelErr, RelResult, RowBuilder, RowBytes, RowKeyAad, ShardKey,
-  TableSchema, decode_row_ref_with_aad, get_bool, get_bytes, get_str, get_u8, get_u16, get_u32,
-  get_u64,
+  Handle, PutMode, RelCatalog, RelErr, RelKey, RelResult, RowBuilder, RowBytes, RowKeyAad,
+  ShardKey, TableSchema, decode_row_ref_with_aad, get_bool, get_bytes, get_str, get_u8, get_u16,
+  get_u32, get_u64,
   ordkey::{encode_bytes, encode_u8_arr, encode_u32_arr, encode_u64_arr},
   static_row_aad_key,
 };
-use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{ColId, Datum, DecodedRow, KeyspaceId, RowScratch, TableId};
 use anydb_store::{KvRelEngine, KvRelTable, SqlTxn};
-
-use super::mail_views::verify_queue_bucket;
 
 /// Decodes a static row after verifying checksum bound to its physical location.
 pub(crate) fn decode_row_ref_at<'a, T>(
@@ -174,14 +172,6 @@ pub(crate) fn suppression_handle(account_id: u64, rcpt_norm: &str) -> Handle {
   Handle::from(buf)
 }
 
-pub(crate) fn verify_queue_handle(due_ms: u64, tenant_id: u64, domain_id: u64) -> Handle {
-  let mut buf = Vec::with_capacity(24);
-  buf.extend_from_slice(&encode_u64_arr(due_ms));
-  buf.extend_from_slice(&encode_u64_arr(tenant_id));
-  buf.extend_from_slice(&encode_u64_arr(domain_id));
-  Handle::from(buf)
-}
-
 /// Synchronizes `mail_verify_queue` (57) inside `txn` when `next_check_ms` transitions.
 pub(crate) async fn sync_verify_queue_in_txn<B: KvStore + Clone>(
   rel: &KvRelEngine<B>,
@@ -191,36 +181,21 @@ pub(crate) async fn sync_verify_queue_in_txn<B: KvStore + Clone>(
   old_due_ms: u64,
   new_due_ms: u64,
 ) -> RelResult<()> {
-  if old_due_ms == new_due_ms {
-    return Ok(());
-  }
-  let Some(schema) = rel.static_schema(sys_table_id::MAIL_VERIFY_QUEUE) else {
+  let _schema = schema_required(rel, MAIL_VERIFY_QUEUE_TABLE_ID)?;
+  let Some(plan) = VerifyQueueSyncPlan::build(tenant_id, domain_id, old_due_ms, new_due_ms) else {
     return Ok(());
   };
-  let mut table = rel.table_handle(sys_table_id::MAIL_VERIFY_QUEUE)?;
-  let bucket_id = verify_queue_bucket(domain_id);
-  let shard = ShardKey::new(encode_u8_arr(bucket_id).to_vec());
-  if old_due_ms > 0 {
-    let old_handle = verify_queue_handle(old_due_ms, tenant_id, domain_id);
-    match table.delete_sql(txn, &shard, old_handle.as_slice()).await {
+  let mut table = rel.table_handle(MAIL_VERIFY_QUEUE_TABLE_ID)?;
+  if let Some(old_key) = &plan.remove_key {
+    let shard = old_key.shard_key();
+    let handle = old_key.to_handle();
+    match table.delete_sql(txn, &shard, handle.as_slice()).await {
       Ok(()) | Err(RelErr::NotFound(_)) => {}
       Err(err) => return Err(err),
     }
   }
-  if new_due_ms > 0 {
-    let c_bucket = find_col(schema, "bucket_id")?;
-    let c_due = find_col(schema, "due_ms")?;
-    let c_tid = find_col(schema, "tenant_id")?;
-    let c_did = find_col(schema, "domain_id")?;
-    let handle = verify_queue_handle(new_due_ms, tenant_id, domain_id);
-    let mut val = Vec::new();
-    let aad_key = static_row_aad_key(schema.table_id, shard.as_slice(), handle.as_slice())?;
-    let mut b = RowBuilder::new_with_aad(&mut val, RowKeyAad::new(KeyspaceId::default(), &aad_key));
-    b.start_row(4);
-    b.push_col(c_bucket, Datum::Uint1(bucket_id))?;
-    b.push_col(c_due, Datum::Uint8(new_due_ms))?;
-    b.push_col(c_tid, Datum::Uint8(tenant_id))?;
-    b.push_col(c_did, Datum::Uint8(domain_id))?;
+  if let Some(row) = &plan.put_row {
+    let (shard, handle, val) = row.encode_row()?;
     table
       .put_sql(
         txn,

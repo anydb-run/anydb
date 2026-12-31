@@ -194,7 +194,7 @@ pub(crate) fn part_decode(cx: &DecCtx<'_>, ident: &syn::Ident, variant_li: &[Var
             return ::core::result::Result::Ok(());
           }
           let (mut sub, __written) = _inp.node(0)?;
-          self.tag.populate_extensible(&mut sub, _n, 0, __written, true, true)?;
+          self.tag.populate_extensible(&mut sub, _n, 0, __written, true)?;
           sub.finish_node(__written, 0)?;
         },
         quote! {
@@ -221,7 +221,7 @@ pub(crate) fn part_decode(cx: &DecCtx<'_>, ident: &syn::Ident, variant_li: &[Var
             return ::core::result::Result::Ok(());
           }
           let (mut sub, __written) = _inp.node(0)?;
-          self.tag.populate_extensible(&mut sub, _n, #normal_n, __written, #allow_unknown, true)?;
+          self.tag.populate_extensible(&mut sub, _n, #normal_n, __written, #allow_unknown)?;
           let __known = __written.min(#normal_n);
           #pop_variants
           sub.finish_node(__written, __known)?;

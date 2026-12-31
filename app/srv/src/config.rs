@@ -280,6 +280,31 @@ pub(super) fn build_cfg_with_services(
   build_cfg_with_services_and_roles(matches, file, dir_services, None)
 }
 
+fn parse_consensus_peer_li(raw_li: Option<Vec<String>>) -> Result<Vec<(u32, SocketAddr)>> {
+  raw_li
+    .unwrap_or_default()
+    .into_iter()
+    .map(|entry| {
+      let (id_str, addr_str) = entry.split_once('@').ok_or_else(|| {
+        Error::Invalid(format!(
+          "consensus peer `{entry}` must use `node_id@ip:port` format"
+        ))
+      })?;
+      let peer_id = id_str
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| Error::Invalid(format!("invalid node id `{id_str}` in consensus peer")))?;
+      if peer_id == 0 {
+        return Err(Error::Invalid(format!(
+          "consensus peer `{entry}` must use non-zero node_id"
+        )));
+      }
+      let addr = parse_addr(addr_str.trim().to_owned(), "consensus-peer-li")?;
+      Ok((peer_id, addr))
+    })
+    .collect()
+}
+
 /// Builds [`DaemonCfg`] while accepting an already-resolved role list, which keeps
 /// `--conf-dir` assembly from round-tripping roles through their string names.
 pub(super) fn build_cfg_with_services_and_roles(
@@ -292,7 +317,20 @@ pub(super) fn build_cfg_with_services_and_roles(
     .or(file.keyspace_prefix.clone())
     .unwrap_or_else(|| String::from(DEFAULT_KEYSPACE_PREFIX));
   let engine_li = build_engine_li(matches, &file)?;
-  let node_id = parse_or(matches, "node-id", file.node_id)?;
+  let node_id = match text(matches, "node-id") {
+    Some(raw) => {
+      let id = raw
+        .parse::<u32>()
+        .map_err(|_| Error::Invalid(format!("invalid value `{raw}` for node-id")))?;
+      if id == 0 {
+        return Err(Error::Invalid(String::from(
+          "node-id must be greater than zero",
+        )));
+      }
+      Some(id)
+    }
+    None => file.node_id,
+  };
   let worker_core_cnt = match text(matches, "worker-core-cnt") {
     Some(raw) => raw
       .parse()
@@ -507,24 +545,7 @@ pub(super) fn build_cfg_with_services_and_roles(
       .map(|s| parse_addr(s, "obj-peer-li"))
       .collect::<Result<Vec<_>>>()?,
   };
-  let consensus_peer_li = node_file
-    .consensus_peer_li
-    .unwrap_or_default()
-    .into_iter()
-    .map(|entry| {
-      let (id_str, addr_str) = entry.split_once('@').ok_or_else(|| {
-        Error::Invalid(format!(
-          "consensus peer `{entry}` must use `node_id@ip:port` format"
-        ))
-      })?;
-      let peer_id = id_str
-        .trim()
-        .parse::<u32>()
-        .map_err(|_| Error::Invalid(format!("invalid node id `{id_str}` in consensus peer")))?;
-      let addr = parse_addr(addr_str.trim().to_owned(), "consensus-peer-li")?;
-      Ok((peer_id, addr))
-    })
-    .collect::<Result<Vec<_>>>()?;
+  let consensus_peer_li = parse_consensus_peer_li(node_file.consensus_peer_li)?;
   let nvme_li: Vec<_> = node_file
     .nvme_li
     .unwrap_or_default()
@@ -602,6 +623,16 @@ impl DaemonCfg {
     if self.node.cluster_id == Some(0) {
       return Err(Error::Invalid(String::from(
         "cluster_id must be greater than zero",
+      )));
+    }
+    if self
+      .node
+      .consensus_peer_li
+      .iter()
+      .any(|&(peer_id, _)| peer_id == 0)
+    {
+      return Err(Error::Invalid(String::from(
+        "consensus_peer_li node_id must be greater than zero",
       )));
     }
     if let Some(init) = &self.node.raw_init {

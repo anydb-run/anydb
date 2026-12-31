@@ -86,10 +86,12 @@ impl MeshHandle {
     if let Some(witness_handle) = node::boot_node_witness_with_relay_and_cluster_identity(
       ctx.cfg,
       ctx.roles,
-      ctx.node_id,
-      ctx.core_idx,
-      Some(self.witness_relay.clone()),
-      cluster_identity,
+      node::WitnessBootOpts {
+        node_id: ctx.node_id,
+        core_idx: ctx.core_idx,
+        relay: Some(self.witness_relay.clone()),
+        cluster_identity,
+      },
       ctx.stop,
     )
     .await?

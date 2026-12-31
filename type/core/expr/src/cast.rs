@@ -186,6 +186,7 @@ pub const fn type_class(kind: SqlType) -> TypeClass {
     SqlType::Oid
     | SqlType::Regclass
     | SqlType::Regproc
+    | SqlType::Regprocedure
     | SqlType::Regtype
     | SqlType::Regnamespace
     | SqlType::Regrole

@@ -205,6 +205,29 @@ fn strip_header_lines(raw: &[u8], remove_name: &[u8]) -> Vec<u8> {
   out.into_bytes()
 }
 
+macro_rules! accept_route {
+  ($srv:expr, $rcpt:expr, $ts:expr) => {
+    match $srv.route_recipient($rcpt, $ts).await.expect("route") {
+      RouteOutcome::Accept(ctx) => ctx,
+      other => panic!("unexpected route: {other:?}"),
+    }
+  };
+}
+
+macro_rules! send_tx {
+  ($srv:expr, $helo:expr, $sender:expr, $rcpt:expr, $route:expr, $raw:expr, $ts:expr) => {{
+    let mut tx = $srv.begin_inbound_tx(InboundTxReq {
+      peer: peer_v6(),
+      helo: $helo,
+      sender: $sender,
+      rcpt_li: vec![($rcpt.to_owned(), $route)],
+      tls_used: true,
+    });
+    $srv.append_chunk(&mut tx, $raw).expect("chunk");
+    $srv.commit_tx_at(tx, $ts).await
+  }};
+}
+
 #[test]
 fn em1_11_loop_guard_blocks_delivered_to_and_signed_x_anydb_loop() {
   block_on(Box::pin(async {
@@ -213,29 +236,20 @@ fn em1_11_loop_guard_blocks_delivered_to_and_signed_x_anydb_loop() {
       .expect("server")
       .with_bucket_resource_id(1);
 
-    let route = match server
-      .route_recipient("fwd@example.com", 100)
-      .await
-      .expect("r")
-    {
-      RouteOutcome::Accept(ctx) => ctx,
-      other => panic!("unexpected route: {other:?}"),
-    };
-    let mut tx = server.begin_inbound_tx(InboundTxReq {
-      peer: peer_v6(),
-      helo: "mx.sender.example",
-      sender: "orig@sender.example",
-      rcpt_li: vec![("fwd@example.com".to_owned(), route.clone())],
-      tls_used: true,
-    });
+    let route = accept_route!(server, "fwd@example.com", 100);
     let orig_msg = b"From: <orig@sender.example>\r\nSubject: loop\r\nMessage-ID: <m1@sender.example>\r\n\r\nhello";
-    server.append_chunk(&mut tx, orig_msg).expect("chunk");
-    let outbox_id = server
-      .commit_tx_at(tx, 1_700_000_000_000)
-      .await
-      .expect("first forward")
-      .parse::<u64>()
-      .expect("id");
+    let outbox_id = send_tx!(
+      server,
+      "mx.sender.example",
+      "orig@sender.example",
+      "fwd@example.com",
+      route.clone(),
+      orig_msg,
+      1_700_000_000_000
+    )
+    .expect("first forward")
+    .parse::<u64>()
+    .expect("id");
 
     let fwd_raw = server
       .plane()
@@ -266,18 +280,16 @@ fn em1_11_loop_guard_blocks_delivered_to_and_signed_x_anydb_loop() {
       .len();
 
     // 1. Round-trip with both `Delivered-To` and `X-AnyDB-Loop` fails with 550 5.4.6 & zero writes.
-    let mut tx_loop = server.begin_inbound_tx(InboundTxReq {
-      peer: peer_v6(),
-      helo: "mx.remote.example",
-      sender: "SRS0=abcd=ZZ=sender.example=orig@example.com",
-      rcpt_li: vec![("fwd@example.com".to_owned(), route.clone())],
-      tls_used: true,
-    });
-    server.append_chunk(&mut tx_loop, &fwd_raw).expect("chunk");
-    let err = server
-      .commit_tx_at(tx_loop, 1_700_000_001_000)
-      .await
-      .expect_err("loop must fail");
+    let err = send_tx!(
+      server,
+      "mx.remote.example",
+      "SRS0=abcd=ZZ=sender.example=orig@example.com",
+      "fwd@example.com",
+      route.clone(),
+      &fwd_raw,
+      1_700_000_001_000
+    )
+    .expect_err("loop must fail");
     assert!(matches!(err, Error::LoopDepthExceeded));
     let (code, smtp_msg) = server.map_deliver_err(&err);
     assert_eq!(code, 550);
@@ -285,20 +297,16 @@ fn em1_11_loop_guard_blocks_delivered_to_and_signed_x_anydb_loop() {
 
     // 2. Stripping `Delivered-To` still triggers signed `X-AnyDB-Loop` protection.
     let without_delivered_to = strip_header_lines(&fwd_raw, b"delivered-to");
-    let mut tx_sig_only = server.begin_inbound_tx(InboundTxReq {
-      peer: peer_v6(),
-      helo: "mx.remote.example",
-      sender: "orig@sender.example",
-      rcpt_li: vec![("fwd@example.com".to_owned(), route.clone())],
-      tls_used: true,
-    });
-    server
-      .append_chunk(&mut tx_sig_only, &without_delivered_to)
-      .expect("chunk");
-    let err_sig = server
-      .commit_tx_at(tx_sig_only, 1_700_000_002_000)
-      .await
-      .expect_err("signed header must stop loop");
+    let err_sig = send_tx!(
+      server,
+      "mx.remote.example",
+      "orig@sender.example",
+      "fwd@example.com",
+      route,
+      &without_delivered_to,
+      1_700_000_002_000
+    )
+    .expect_err("signed header must stop loop");
     assert!(matches!(err_sig, Error::LoopDepthExceeded));
 
     let obj_after = server
@@ -361,33 +369,22 @@ fn em1_11_forged_headers_mailbox_isolation_and_max_internal_hops() {
       .with_bucket_resource_id(1);
 
     // 1. Forged `Delivered-To` does NOT block local `RouteAction::Mailbox`.
-    let alice_route = match server
-      .route_recipient("alice@example.com", 100)
-      .await
-      .expect("r")
-    {
-      RouteOutcome::Accept(ctx) => ctx,
-      other => panic!("{other:?}"),
-    };
-    let mut tx_alice = server.begin_inbound_tx(InboundTxReq {
-      peer: peer_v6(),
-      helo: "mx.orig.example",
-      sender: "orig@sender.example",
-      rcpt_li: vec![("alice@example.com".to_owned(), alice_route)],
-      tls_used: true,
-    });
+    let alice_route = accept_route!(server, "alice@example.com", 100);
     let forged_mbox_msg = b"Delivered-To: alice@example.com\r\n\
       X-AnyDB-Loop: v1; hop=99; rcpt=0000000000000000; rule=1; sig=deadbeefdeadbeefdeadbeef\r\n\
       From: <orig@sender.example>\r\nSubject: local\r\n\r\nhi";
-    server
-      .append_chunk(&mut tx_alice, forged_mbox_msg)
-      .expect("chunk");
-    let msg_id = server
-      .commit_tx_at(tx_alice, 1_700_000_010_000)
-      .await
-      .expect("mailbox ignores Delivered-To")
-      .parse::<u64>()
-      .expect("msg id");
+    let msg_id = send_tx!(
+      server,
+      "mx.orig.example",
+      "orig@sender.example",
+      "alice@example.com",
+      alice_route,
+      forged_mbox_msg,
+      1_700_000_010_000
+    )
+    .expect("mailbox ignores Delivered-To")
+    .parse::<u64>()
+    .expect("msg id");
     assert!(
       server
         .plane()
@@ -398,33 +395,22 @@ fn em1_11_forged_headers_mailbox_isolation_and_max_internal_hops() {
     );
 
     // 2. Forged `X-AnyDB-Loop` is ignored; legitimate chain hits `max_internal_forward_hops = 2`.
-    let fwd_route = match server
-      .route_recipient("fwd@example.com", 101)
-      .await
-      .expect("r")
-    {
-      RouteOutcome::Accept(ctx) => ctx,
-      other => panic!("{other:?}"),
-    };
-    let mut tx_hop1 = server.begin_inbound_tx(InboundTxReq {
-      peer: peer_v6(),
-      helo: "mx.orig.example",
-      sender: "orig@sender.example",
-      rcpt_li: vec![("fwd@example.com".to_owned(), fwd_route)],
-      tls_used: true,
-    });
+    let fwd_route = accept_route!(server, "fwd@example.com", 101);
     let forged_fwd_msg =
       b"X-AnyDB-Loop: v1; hop=99; rcpt=0000000000000000; rule=1; sig=000000000000000000000000\r\n\
       From: <orig@sender.example>\r\nSubject: hop1\r\n\r\nbody";
-    server
-      .append_chunk(&mut tx_hop1, forged_fwd_msg)
-      .expect("chunk");
-    let hop1_id = server
-      .commit_tx_at(tx_hop1, 1_700_000_011_000)
-      .await
-      .expect("forged signature ignored")
-      .parse::<u64>()
-      .expect("hop1 id");
+    let hop1_id = send_tx!(
+      server,
+      "mx.orig.example",
+      "orig@sender.example",
+      "fwd@example.com",
+      fwd_route,
+      forged_fwd_msg,
+      1_700_000_011_000
+    )
+    .expect("forged signature ignored")
+    .parse::<u64>()
+    .expect("hop1 id");
     let hop1_raw = server
       .plane()
       .read_outbox_raw(h.tenant_id, hop1_id)
@@ -432,54 +418,36 @@ fn em1_11_forged_headers_mailbox_isolation_and_max_internal_hops() {
       .expect("hop1 raw");
     assert!(String::from_utf8_lossy(&hop1_raw).contains("X-AnyDB-Loop: v1; hop=1;"));
 
-    let hop2_route = match server
-      .route_recipient("hop2@example.com", 102)
-      .await
-      .expect("r")
-    {
-      RouteOutcome::Accept(ctx) => ctx,
-      other => panic!("{other:?}"),
-    };
-    let mut tx_hop2 = server.begin_inbound_tx(InboundTxReq {
-      peer: peer_v6(),
-      helo: "mx.relay.example",
-      sender: "orig@sender.example",
-      rcpt_li: vec![("hop2@example.com".to_owned(), hop2_route)],
-      tls_used: true,
-    });
-    server.append_chunk(&mut tx_hop2, &hop1_raw).expect("chunk");
-    let hop2_id = server
-      .commit_tx_at(tx_hop2, 1_700_000_012_000)
-      .await
-      .expect("hop 2 permitted")
-      .parse::<u64>()
-      .expect("hop2 id");
+    let hop2_route = accept_route!(server, "hop2@example.com", 102);
+    let hop2_id = send_tx!(
+      server,
+      "mx.relay.example",
+      "orig@sender.example",
+      "hop2@example.com",
+      hop2_route,
+      &hop1_raw,
+      1_700_000_012_000
+    )
+    .expect("hop 2 permitted")
+    .parse::<u64>()
+    .expect("hop2 id");
     let hop2_raw = server
       .plane()
       .read_outbox_raw(h.tenant_id, hop2_id)
       .await
       .expect("hop2 raw");
 
-    let hop3_route = match server
-      .route_recipient("hop3@example.com", 103)
-      .await
-      .expect("r")
-    {
-      RouteOutcome::Accept(ctx) => ctx,
-      other => panic!("{other:?}"),
-    };
-    let mut tx_hop3 = server.begin_inbound_tx(InboundTxReq {
-      peer: peer_v6(),
-      helo: "mx.relay2.example",
-      sender: "orig@sender.example",
-      rcpt_li: vec![("hop3@example.com".to_owned(), hop3_route)],
-      tls_used: true,
-    });
-    server.append_chunk(&mut tx_hop3, &hop2_raw).expect("chunk");
-    let err_hop3 = server
-      .commit_tx_at(tx_hop3, 1_700_000_013_000)
-      .await
-      .expect_err("hop 3 must fail");
+    let hop3_route = accept_route!(server, "hop3@example.com", 103);
+    let err_hop3 = send_tx!(
+      server,
+      "mx.relay2.example",
+      "orig@sender.example",
+      "hop3@example.com",
+      hop3_route,
+      &hop2_raw,
+      1_700_000_013_000
+    )
+    .expect_err("hop 3 must fail");
     assert!(matches!(err_hop3, Error::LoopDepthExceeded));
   }));
 }
@@ -497,30 +465,21 @@ fn em1_11_received_cap_s3fifo_breaker_and_rfc3834_suppression() {
       .expect("server")
       .with_bucket_resource_id(1);
 
-    let fwd_route = match server
-      .route_recipient("fwd@example.com", 100)
-      .await
-      .expect("r")
-    {
-      RouteOutcome::Accept(ctx) => ctx,
-      other => panic!("{other:?}"),
-    };
+    let fwd_route = accept_route!(server, "fwd@example.com", 100);
 
     // 1. Received count > max_received_hops (3) -> Error::LoopDepthExceeded (550 5.4.6).
-    let mut tx_rcv = server.begin_inbound_tx(InboundTxReq {
-      peer: peer_v6(),
-      helo: "mx.orig.example",
-      sender: "orig@sender.example",
-      rcpt_li: vec![("fwd@example.com".to_owned(), fwd_route.clone())],
-      tls_used: true,
-    });
     let too_many_received = b"Received: from h4\r\nReceived: from h3\r\nReceived: from h2\r\n\
       Received: from h1\r\nFrom: <orig@sender.example>\r\nSubject: rec\r\n\r\nbody";
-    server
-      .append_chunk(&mut tx_rcv, too_many_received)
-      .expect("chunk");
     assert!(matches!(
-      server.commit_tx_at(tx_rcv, 1_700_000_020_000).await,
+      send_tx!(
+        server,
+        "mx.orig.example",
+        "orig@sender.example",
+        "fwd@example.com",
+        fwd_route.clone(),
+        too_many_received,
+        1_700_000_020_000
+      ),
       Err(Error::LoopDepthExceeded)
     ));
 
@@ -528,29 +487,27 @@ fn em1_11_received_cap_s3fifo_breaker_and_rfc3834_suppression() {
     let raw_replay =
       b"Message-ID: <same-id@sender.example>\r\nFrom: <orig@sender.example>\r\nSubject: r\r\n\r\nhi";
     for idx in 0..2 {
-      let mut tx = server.begin_inbound_tx(InboundTxReq {
-        peer: peer_v6(),
-        helo: "mx.orig.example",
-        sender: "orig@sender.example",
-        rcpt_li: vec![("fwd@example.com".to_owned(), fwd_route.clone())],
-        tls_used: true,
-      });
-      server.append_chunk(&mut tx, raw_replay).expect("chunk");
-      server
-        .commit_tx_at(tx, 1_700_000_030_000 + idx * 1_000)
-        .await
-        .expect("first two permitted");
+      send_tx!(
+        server,
+        "mx.orig.example",
+        "orig@sender.example",
+        "fwd@example.com",
+        fwd_route.clone(),
+        raw_replay,
+        1_700_000_030_000 + idx * 1_000
+      )
+      .expect("first two permitted");
     }
-    let mut tx_3rd = server.begin_inbound_tx(InboundTxReq {
-      peer: peer_v6(),
-      helo: "mx.orig.example",
-      sender: "orig@sender.example",
-      rcpt_li: vec![("fwd@example.com".to_owned(), fwd_route)],
-      tls_used: true,
-    });
-    server.append_chunk(&mut tx_3rd, raw_replay).expect("chunk");
     assert!(matches!(
-      server.commit_tx_at(tx_3rd, 1_700_000_032_000).await,
+      send_tx!(
+        server,
+        "mx.orig.example",
+        "orig@sender.example",
+        "fwd@example.com",
+        fwd_route,
+        raw_replay,
+        1_700_000_032_000
+      ),
       Err(Error::LoopDepthExceeded)
     ));
 
@@ -621,30 +578,21 @@ fn em1_11_worker_forward_writes_trace_headers_and_blocks_round_trip() {
       .with_bucket_resource_id(1)
       .with_worker_handler(worker);
 
-    let route = match server
-      .route_recipient("hook@example.com", 100)
-      .await
-      .expect("route")
-    {
-      RouteOutcome::Accept(ctx) => ctx,
-      other => panic!("unexpected route: {other:?}"),
-    };
+    let route = accept_route!(server, "hook@example.com", 100);
     let raw =
       b"From: <orig@sender.example>\r\nSubject: worker fwd\r\nMessage-ID: <wf1@sender.example>\r\n\r\nhi";
-    let mut tx = server.begin_inbound_tx(InboundTxReq {
-      peer: peer_v6(),
-      helo: "mx.orig.example",
-      sender: "orig@sender.example",
-      rcpt_li: vec![("hook@example.com".to_owned(), route.clone())],
-      tls_used: true,
-    });
-    server.append_chunk(&mut tx, raw).expect("chunk");
-    let outbox_id = server
-      .commit_tx_at(tx, 1_700_000_100_000)
-      .await
-      .expect("worker forward")
-      .parse::<u64>()
-      .expect("outbox id");
+    let outbox_id = send_tx!(
+      server,
+      "mx.orig.example",
+      "orig@sender.example",
+      "hook@example.com",
+      route.clone(),
+      raw,
+      1_700_000_100_000
+    )
+    .expect("worker forward")
+    .parse::<u64>()
+    .expect("outbox id");
     let fwd_raw = server
       .plane()
       .read_outbox_raw(h.tenant_id, outbox_id)
@@ -663,20 +611,16 @@ fn em1_11_worker_forward_writes_trace_headers_and_blocks_round_trip() {
       .expect("list")
       .item_li
       .len();
-    let mut tx_loop = server.begin_inbound_tx(InboundTxReq {
-      peer: peer_v6(),
-      helo: "mx.remote.example",
-      sender: "orig@sender.example",
-      rcpt_li: vec![("hook@example.com".to_owned(), route)],
-      tls_used: true,
-    });
-    server
-      .append_chunk(&mut tx_loop, &fwd_raw)
-      .expect("chunk loop");
-    let err = server
-      .commit_tx_at(tx_loop, 1_700_000_101_000)
-      .await
-      .expect_err("worker forward loop must fail");
+    let err = send_tx!(
+      server,
+      "mx.remote.example",
+      "orig@sender.example",
+      "hook@example.com",
+      route,
+      &fwd_raw,
+      1_700_000_101_000
+    )
+    .expect_err("worker forward loop must fail");
     assert!(matches!(err, Error::LoopDepthExceeded));
     let (code, smtp_msg) = server.map_deliver_err(&err);
     assert_eq!(code, 550);
@@ -718,14 +662,7 @@ fn em1_11_worker_reply_guards_and_forced_auto_submitted_headers() {
       .with_bucket_resource_id(1)
       .with_worker_handler(worker);
 
-    let route = match server
-      .route_recipient("hook@example.com", 100)
-      .await
-      .expect("route")
-    {
-      RouteOutcome::Accept(ctx) => ctx,
-      other => panic!("unexpected route: {other:?}"),
-    };
+    let route = accept_route!(server, "hook@example.com", 100);
 
     let suppressed = [
       (
@@ -742,18 +679,16 @@ fn em1_11_worker_reply_guards_and_forced_auto_submitted_headers() {
       ),
     ];
     for (idx, (sender, raw)) in suppressed.into_iter().enumerate() {
-      let mut tx = server.begin_inbound_tx(InboundTxReq {
-        peer: peer_v6(),
-        helo: "mx.orig.example",
+      let res = send_tx!(
+        server,
+        "mx.orig.example",
         sender,
-        rcpt_li: vec![("hook@example.com".to_owned(), route.clone())],
-        tls_used: true,
-      });
-      server.append_chunk(&mut tx, raw).expect("chunk");
-      let res = server
-        .commit_tx_at(tx, 1_700_000_110_000 + idx as u64)
-        .await
-        .expect("suppressed auto-reply still accepts inbound");
+        "hook@example.com",
+        route.clone(),
+        raw,
+        1_700_000_110_000 + idx as u64
+      )
+      .expect("suppressed auto-reply still accepts inbound");
       assert_eq!(res, "0", "suppressed case {idx} must not emit a reply");
     }
     assert!(
@@ -767,22 +702,20 @@ fn em1_11_worker_reply_guards_and_forced_auto_submitted_headers() {
         .is_empty()
     );
 
-    let mut tx_ok = server.begin_inbound_tx(InboundTxReq {
-      peer: peer_v6(),
-      helo: "mx.orig.example",
-      sender: "orig@sender.example",
-      rcpt_li: vec![("hook@example.com".to_owned(), route)],
-      tls_used: true,
-    });
     let normal =
       b"From: <orig@sender.example>\r\nSubject: human\r\nMessage-ID: <m1@sender.example>\r\n\r\nhi";
-    server.append_chunk(&mut tx_ok, normal).expect("chunk");
-    let outbox_id = server
-      .commit_tx_at(tx_ok, 1_700_000_120_000)
-      .await
-      .expect("reply ok")
-      .parse::<u64>()
-      .expect("outbox id");
+    let outbox_id = send_tx!(
+      server,
+      "mx.orig.example",
+      "orig@sender.example",
+      "hook@example.com",
+      route,
+      normal,
+      1_700_000_120_000
+    )
+    .expect("reply ok")
+    .parse::<u64>()
+    .expect("outbox id");
     let reply_raw = server
       .plane()
       .read_outbox_raw(h.tenant_id, outbox_id)

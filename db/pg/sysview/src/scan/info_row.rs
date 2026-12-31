@@ -31,6 +31,9 @@ pub(super) fn default_datum(sql_type: SqlType) -> OwnedDatum {
     | SqlType::Regclass
     | SqlType::Regtype
     | SqlType::Regproc
+    | SqlType::Regprocedure
+    | SqlType::Regnamespace
+    | SqlType::Regrole
     | SqlType::Xid
     | SqlType::Cid => datum::oid(0),
     SqlType::Int2 | SqlType::Int4 | SqlType::Int8 => datum::int(0),

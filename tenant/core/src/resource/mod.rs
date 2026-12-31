@@ -23,7 +23,7 @@ use anydb_spi_tenant::{
   AuthSession, CredentialMode, CredentialPayload, EngineChain, EngineHub, ProvisionReq, RetireReq,
   TenantErr,
 };
-use anydb_spi_type::{EngineId, KeyspaceId, ResourceId, RowScratch, TenantId};
+use anydb_spi_type::{DeadlineMs, EngineId, KeyspaceId, ResourceId, RowScratch, TenantId};
 use anydb_store::KvRelTxn;
 use hio_sync::AbortToken;
 
@@ -79,6 +79,14 @@ fn retired_name(raw_name: &str, resource_id: u64) -> String {
   }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct IncompleteResourceRef {
+  pub(crate) tenant_id: TenantId,
+  pub(crate) engine_id: EngineId,
+  pub(crate) resource_id: u64,
+  pub(crate) incarnation: u64,
+}
+
 /// Arguments of one cross-engine resource provision request.
 pub struct ResourceArgs<'a> {
   /// Calling authenticated session.
@@ -101,7 +109,20 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     tenant_id: TenantId,
     resource_id: u64,
   ) -> Result<Option<u64>> {
-    let txn = self.begin_rel(TenantId::ROOT, GlobalNameRow::TABLE).await?;
+    self
+      .resource_credential_id_with_deadline(tenant_id, resource_id, None)
+      .await
+  }
+
+  pub(crate) async fn resource_credential_id_with_deadline(
+    &self,
+    tenant_id: TenantId,
+    resource_id: u64,
+    deadline: Option<DeadlineMs>,
+  ) -> Result<Option<u64>> {
+    let txn = self
+      .begin_rel_with_deadline(TenantId::ROOT, GlobalNameRow::TABLE, deadline)
+      .await?;
     let row = GlobalNameRow::get(
       &txn,
       &GlobalNameRowKey {
@@ -292,16 +313,15 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       password: args.password,
       caller_principal: args.caller.principal_id,
     };
+    let incomplete = IncompleteResourceRef {
+      tenant_id,
+      engine_id: args.engine_id,
+      resource_id: resource_id_raw,
+      incarnation,
+    };
     if let Err(err) = hub.provision(args.engine_id, &req).await {
       let _ = self
-        .cleanup_incomplete_resource(
-          hub,
-          tenant_id,
-          args.engine_id,
-          resource_id_raw,
-          incarnation,
-          None,
-        )
+        .cleanup_incomplete_resource(hub, incomplete, None)
         .await?;
       return Err(Error::Spi(err));
     }
@@ -341,14 +361,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
           return Err(err);
         }
         let _ = self
-          .cleanup_incomplete_resource(
-            hub,
-            tenant_id,
-            args.engine_id,
-            resource_id_raw,
-            incarnation,
-            None,
-          )
+          .cleanup_incomplete_resource(hub, incomplete, None)
           .await?;
         Err(err)
       }
@@ -482,12 +495,15 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   pub(crate) async fn cleanup_incomplete_resource<H: EngineChain>(
     &self,
     hub: &EngineHub<H>,
-    tenant_id: TenantId,
-    engine_id: EngineId,
-    resource_id_raw: u64,
-    incarnation: u64,
+    target: IncompleteResourceRef,
     abort: Option<&AbortToken>,
   ) -> Result<bool> {
+    let IncompleteResourceRef {
+      tenant_id,
+      engine_id,
+      resource_id: resource_id_raw,
+      incarnation,
+    } = target;
     let res_id = ResourceId::new(resource_id_raw).ok_or(Error::InvalidRow("zero resource id"))?;
     let key = ResourceRowKey {
       tenant_id: tenant_id.get(),
@@ -702,25 +718,29 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     tenant_id: TenantId,
     start: &[u8],
   ) -> Result<(Vec<ResourceRow>, Option<Vec<u8>>)> {
+    self
+      .scan_resource_page_with_deadline(tenant_id, start, None)
+      .await
+  }
+
+  pub(crate) async fn scan_resource_page_with_deadline(
+    &self,
+    tenant_id: TenantId,
+    start: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> Result<(Vec<ResourceRow>, Option<Vec<u8>>)> {
+    let limit = RESOURCE_RECOVERY_PAGE_LIMIT;
     let shard = ShardKey::from_u64(tenant_id.get());
-    let txn = self.begin_rel(tenant_id, ResourceRow::TABLE).await?;
-    let range = RowRange::forward(
-      shard,
-      start.to_vec(),
-      Vec::new(),
-      RESOURCE_RECOVERY_PAGE_LIMIT,
-    );
+    let txn = self
+      .begin_rel_with_deadline(tenant_id, ResourceRow::TABLE, deadline)
+      .await?;
+    let range = RowRange::forward(shard, start.to_vec(), Vec::new(), limit);
     let mut scan = txn.scan(ResourceRow::TABLE, &range).await?;
     let mut batch = RowBatch::new();
     let mut scratch = RowScratch::new();
     let mut rows = Vec::new();
     let mut last_resource_id = 0u64;
-    while rows.len() < RESOURCE_RECOVERY_PAGE_LIMIT
-      && scan
-        .next_batch(&mut batch, RESOURCE_RECOVERY_PAGE_LIMIT - rows.len())
-        .await?
-        > 0
-    {
+    while rows.len() < limit && scan.next_batch(&mut batch, limit - rows.len()).await? > 0 {
       for raw in batch.iter() {
         let row: ResourceRow = decode_row_buf(raw, &mut scratch)?;
         last_resource_id = row.resource_id;
@@ -728,7 +748,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       }
     }
     txn.rollback().await?;
-    let next_start = if rows.len() < RESOURCE_RECOVERY_PAGE_LIMIT {
+    let next_start = if rows.len() < limit {
       None
     } else {
       last_resource_id.checked_add(1).map(|next_id| {

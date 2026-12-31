@@ -19,9 +19,7 @@ use anydb_spi_tenant::{
   AuthSession, CapMask, EngineAuthSpi, EngineLoginReq, EventInput, EventScope, SessionIdentity,
   TriggerCtx, sys_table_id,
 };
-use anydb_spi_type::{
-  EngineId, EngineMask, KeyspaceId, PrincipalId, RowScratch, TenantId,
-};
+use anydb_spi_type::{EngineId, EngineMask, KeyspaceId, PrincipalId, RowScratch, TenantId};
 use anydb_srv::server::engine_hub::node_engine_hub;
 use anydb_tenant::{AccessKeyId, ResourceArgs, RuleArgs, TenantPlane};
 use hio::MockRuntime;
@@ -103,19 +101,19 @@ async fn run() -> Result<(usize, u64, u64, String), Box<dyn StdError>> {
     .map_err(|err| err.to_string())?;
 
   let (org_a, _db_a, adm_a) = engine
-    .seed("s14_alpha", "db_a", "adm_a", TimeoutCeiling::default())
+    .seed("s14-alpha", "db_a", "adm_a", TimeoutCeiling::default())
     .await
     .map_err(|err| err.to_string())?;
   let (org_b, _db_b, adm_b) = engine
-    .seed("s14_beta", "db_b", "adm_b", TimeoutCeiling::default())
+    .seed("s14-beta", "db_b", "adm_b", TimeoutCeiling::default())
     .await
     .map_err(|err| err.to_string())?;
-  let tid_a = TenantId::new(org_a.tenant_id).ok_or("missing s14_alpha tenant id")?;
-  let tid_b = TenantId::new(org_b.tenant_id).ok_or("missing s14_beta tenant id")?;
+  let tid_a = TenantId::new(org_a.tenant_id).ok_or("missing s14-alpha tenant id")?;
+  let tid_b = TenantId::new(org_b.tenant_id).ok_or("missing s14-beta tenant id")?;
 
   // A PG-created principal must keep its S3 credential after the PG role is dropped.
-  let auth = PgOrgAuth::new(Rc::clone(&engine), Some("s14_alpha"));
-  let adm_identity = pg_login(&auth, "s14_alpha", "adm_a", "db_a").await?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), Some("s14-alpha"));
+  let adm_identity = pg_login(&auth, "s14-alpha", "adm_a", "db_a").await?;
   let mut adm_sess = EmbedSqlSession::new(Rc::clone(&engine), adm_identity);
   exec_sql(
     &mut adm_sess,
@@ -139,10 +137,7 @@ async fn run() -> Result<(usize, u64, u64, String), Box<dyn StdError>> {
     trigger_ctx: TriggerCtx::new(0),
     is_system: false,
   };
-  let access_key = AccessKeyId::encode(
-    tid_a,
-    u32::try_from(role.role_id.get()).map_err(|_| "principal id exceeds u32")?,
-  );
+  let access_key = AccessKeyId::encode(tid_a, role.pg_oid);
   plane
     .bind_credential(
       &caller_a,
@@ -162,7 +157,7 @@ async fn run() -> Result<(usize, u64, u64, String), Box<dyn StdError>> {
         engine_id: EngineId::S3,
         principal_name: "pg_asset_u",
         database_name: "",
-        tenant_hint: Some("s14_alpha"),
+        tenant_hint: Some("s14-alpha"),
         sni_host: None,
         is_tls: false,
         default_tenant: None,
@@ -178,7 +173,7 @@ async fn run() -> Result<(usize, u64, u64, String), Box<dyn StdError>> {
     "self-routed S3 credential must resolve after the PG role is dropped"
   );
   assert!(
-    pg_login(&auth, "s14_alpha", "pg_asset_u", "db_a")
+    pg_login(&auth, "s14-alpha", "pg_asset_u", "db_a")
       .await
       .is_err(),
     "the dropped PG role must not authenticate on PG"

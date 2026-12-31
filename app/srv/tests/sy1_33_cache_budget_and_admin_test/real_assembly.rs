@@ -1,7 +1,7 @@
 use core::{error::Error, time::Duration};
 use std::{
   fs,
-  io::{Read, Write},
+  io::{ErrorKind, Read, Write},
   net::{IpAddr, Ipv4Addr, Shutdown as NetShut, SocketAddr, TcpListener, TcpStream, UdpSocket},
   path::Path,
   rc::Rc,
@@ -28,6 +28,7 @@ use anydb_srv::{
 };
 use clap_args::clap::Command;
 use hio::{PlatDriver, current_net_core};
+use hio_buf::io_align;
 use hio_chan::{MAsyncRx, mpmc};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint};
 use hio_rpc::RpcClient;
@@ -43,12 +44,14 @@ const SQL_ROLES: &[NodeRole] = &[
   NodeRole::Sql,
 ];
 
-const FLUSH_VAL_BYTES: usize = 24 * 1024;
+const FLUSH_VAL_BYTES: usize = 48 * 1024;
+const INCOMPRESSIBLE_PREFIX_BYTES: usize = 9_600;
 // Exceeding DEFAULT_MEMTABLE_MAX_BYTE (16 MiB) * max_imm_layers (4) triggers a live SST flush.
-const FLUSH_KEY_CNT: usize = 2_820;
+const FLUSH_KEY_CNT: usize = 1_420;
+const RAW_DISK_BYTES: u64 = 256 * MIB;
 const WRITE_BATCH_KEYS: usize = 8;
-const ROUND_KEY_STEP: usize = 20;
-const ROUND_KEY_CNT: usize = 20;
+const ROUND_KEY_STEP: usize = 30;
+const ROUND_KEY_CNT: usize = 30;
 const ROUND_RESIZE_BYTES: [u64; 3] = [128 * KIB, 192 * KIB, 128 * KIB];
 
 fn free_peers() -> Result<SocketAddr, Box<dyn Error>> {
@@ -81,7 +84,9 @@ async fn uds_wait(
   hs: &[&JoinHandle<SrvResult<()>>],
 ) -> Result<AdminUdsResponse, Box<dyn Error>> {
   for _ in 0..400 {
-    assert!(!hs.iter().any(|h| h.is_finished()), "node exited early");
+    if hs.iter().any(|h| h.is_finished()) {
+      return Err("node exited early".into());
+    }
     if let Ok(resp) = send_admin_req(sock, req).await {
       return Ok(resp);
     }
@@ -93,7 +98,9 @@ async fn uds_wait(
 fn wait_healthz(addr: SocketAddr, hs: &[&JoinHandle<SrvResult<()>>]) -> TestResult {
   let req = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
   for _ in 0..400 {
-    assert!(!hs.iter().any(|h| h.is_finished()), "node exited early");
+    if hs.iter().any(|h| h.is_finished()) {
+      return Err("node exited early".into());
+    }
     if let Ok(mut s) = TcpStream::connect(addr) {
       let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
       if s.write_all(req.as_bytes()).is_ok() {
@@ -109,63 +116,132 @@ fn wait_healthz(addr: SocketAddr, hs: &[&JoinHandle<SrvResult<()>>]) -> TestResu
   Err(format!("timeout /healthz on {addr}").into())
 }
 
+struct NodeSpec<'a> {
+  roles: &'a [NodeRole],
+  shards: &'a [u64],
+  peer: Option<SocketAddr>,
+  pg_enabled: bool,
+}
+
 fn node_cfg(
   tag: &str,
   node_id: u32,
   workers: usize,
-  roles: &[NodeRole],
-  shards: &[u64],
-  peer: Option<SocketAddr>,
-  pg_enabled: bool,
+  spec: NodeSpec<'_>,
 ) -> Result<DaemonCfg, Box<dyn Error>> {
   let dir = unique_temp_dir(tag)?;
-  let matches = config::configure_cmd(Command::new("anydbd")).try_get_matches_from(["anydbd"])?;
-  let mut cfg = config::build_cfg(&matches, FileCfg::default())?;
-  cfg.conf_dir = dir.clone();
-  cfg.engine.shared.data_dir = (!shards.is_empty()).then_some(dir);
-  cfg.engine.shared.node_id = Some(node_id);
-  cfg.engine.shared.worker_core_cnt = workers;
-  cfg.admin_listen = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
-  cfg.admin_uds = Some(cfg.conf_dir.join("admin.sock"));
-  cfg.node.enabled_role_li = roles.to_vec();
-  cfg.node.cluster_id = Some(1);
-  cfg.node.peer_listen = peer;
-  cfg.node.dns_enabled = Some(false);
-  cfg.node.mail_enabled = Some(false);
-  cfg.node_key = None;
-  cfg.node.nvme_li.clear();
-  if roles.contains(&NodeRole::Obj) {
-    let disk = cfg.conf_dir.join("disk");
-    fs::create_dir_all(&disk)?;
-    cfg.node.nvme_li.push(NvmeDeviceCfg {
-      path: disk,
-      ..NvmeDeviceCfg::default()
-    });
-  }
-  if !shards.is_empty() {
-    cfg.node.shard_count = Some(u32::try_from(shards.len())?);
-    cfg.node.init_shard_li = Some(shards.to_vec());
-  }
-  if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
-    pg.enabled = pg_enabled;
-    if pg_enabled {
-      pg.plain_listen = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+  let build = (|| -> Result<DaemonCfg, Box<dyn Error>> {
+    let matches = config::configure_cmd(Command::new("anydbd")).try_get_matches_from(["anydbd"])?;
+    let mut cfg = config::build_cfg(&matches, FileCfg::default())?;
+    cfg.conf_dir = dir.clone();
+    cfg.engine.shared.data_dir = (!spec.shards.is_empty()).then_some(dir.clone());
+    cfg.engine.shared.node_id = Some(node_id);
+    cfg.engine.shared.worker_core_cnt = workers;
+    cfg.admin_listen = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    cfg.admin_uds = Some(cfg.conf_dir.join("admin.sock"));
+    cfg.node.enabled_role_li = spec.roles.to_vec();
+    cfg.node.cluster_id = Some(1);
+    cfg.node.peer_listen = spec.peer;
+    cfg.node.dns_enabled = Some(false);
+    cfg.node.mail_enabled = Some(false);
+    cfg.node_key = None;
+    cfg.node.nvme_li.clear();
+    if spec.roles.contains(&NodeRole::Obj) {
+      // Default DirSegVol (64 MiB, 32 MiB usable after reserve) cannot hold 66.1 MiB WAL + SST peak;
+      // a sparse 256 MiB raw image provides 224 MiB usable segments without changing obj/disk defaults.
+      let disk = cfg.conf_dir.join("disk.img");
+      fs::File::create(&disk)?.set_len(RAW_DISK_BYTES)?;
+      cfg.node.nvme_li.push(NvmeDeviceCfg {
+        path: disk,
+        ..NvmeDeviceCfg::default()
+      });
     }
+    if !spec.shards.is_empty() {
+      cfg.node.shard_count = Some(u32::try_from(spec.shards.len())?);
+      cfg.node.init_shard_li = Some(spec.shards.to_vec());
+    }
+    if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
+      pg.enabled = spec.pg_enabled;
+      if spec.pg_enabled {
+        pg.plain_listen = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+      }
+    }
+    Ok(cfg)
+  })();
+  if build.is_err() {
+    let _ = fs::remove_dir_all(&dir);
   }
-  Ok(cfg)
+  build
+}
+
+struct AcrgHdr {
+  region_id: u16,
+  align: u32,
+  region_byte: u64,
+}
+
+fn read_acrg_hdr(file: &mut fs::File, path: &Path) -> Result<AcrgHdr, Box<dyn Error>> {
+  let mut buf = [0_u8; 32];
+  file.read_exact(&mut buf)?;
+  assert_eq!(
+    &buf[0..4],
+    b"ACRG",
+    "invalid ACRG magic in {}",
+    path.display()
+  );
+  let ver = u16::from_le_bytes(buf[4..6].try_into()?);
+  assert_eq!(
+    ver,
+    3,
+    "unexpected ACRG version {ver} in {}",
+    path.display()
+  );
+  Ok(AcrgHdr {
+    region_id: u16::from_le_bytes(buf[6..8].try_into()?),
+    align: u32::from_le_bytes(buf[8..12].try_into()?),
+    region_byte: u64::from_le_bytes(buf[20..28].try_into()?),
+  })
 }
 
 fn check_if185_dirs(dir: &Path, cores: usize) -> TestResult {
   let rcnt = u64::try_from(DEFAULT_CACHE_REGION_CNT)?;
+  let expected_align = u32::try_from(io_align())?;
+  let align_u64 = u64::from(expected_align);
   for c in 0..cores {
     let cdir = dir.join(format!("cache-core-{c}"));
     assert!(cdir.is_dir(), "missing {}", cdir.display());
-    let mut reg_len = None;
+    let mut region_byte_r0 = None;
     for r in 0..DEFAULT_CACHE_REGION_CNT {
-      let len = fs::metadata(cdir.join(format!("region_{r:04}.acache")))?.len();
-      assert!(len > 0 && len % ALIGN_64K == 0 && *reg_len.get_or_insert(len) == len);
+      let path = cdir.join(format!("region_{r:04}.acache"));
+      let mut file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(err) if r >= 1 && err.kind() == ErrorKind::NotFound => continue,
+        Err(err) => return Err(err.into()),
+      };
+      let len = file.metadata()?.len();
+      let hdr = read_acrg_hdr(&mut file, &path)?;
+      assert_eq!(hdr.region_id, u16::try_from(r)?);
+      assert_eq!(hdr.align, expected_align);
+      let rbyte = *region_byte_r0.get_or_insert(hdr.region_byte);
+      assert_eq!(hdr.region_byte, rbyte);
+      assert!(
+        rbyte > 0 && rbyte % ALIGN_64K == 0 && rbyte.saturating_mul(rcnt) <= 512 * MIB,
+        "invalid region_byte {rbyte} in {}",
+        path.display()
+      );
+      assert!(
+        len >= align_u64 && len % align_u64 == 0 && len <= rbyte,
+        "invalid region len {len} in {}",
+        path.display()
+      );
+      if c == 0 && r == 0 {
+        assert!(
+          len > align_u64,
+          "expected disk spill beyond header in {}, len={len}",
+          path.display()
+        );
+      }
     }
-    assert!(reg_len.ok_or("no regions")? * rcnt <= 512 * MIB);
   }
   assert!(!dir.join(format!("cache-core-{cores}")).exists());
   Ok(())
@@ -213,8 +289,23 @@ async fn connect_live_kv(
 }
 
 fn fill_pattern(idx: usize) -> Vec<u8> {
-  let byte = u8::try_from((idx.wrapping_mul(37).wrapping_add(11)) & 0xff).unwrap_or(0x5a);
-  vec![byte; FLUSH_VAL_BYTES]
+  // Mix an incompressible SplitMix64 prefix with a zero tail so Lz4Fast keeps each SST
+  // block ~9.6 KiB (total L0 SST ~12.8 MiB < 16 MiB) while still triggering cache eviction.
+  let mut out = vec![0_u8; FLUSH_VAL_BYTES];
+  let mut state = u64::try_from(idx)
+    .unwrap_or(u64::MAX)
+    .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    ^ 0x94d0_49bb_1331_11eb;
+  for chunk in out[..INCOMPRESSIBLE_PREFIX_BYTES].chunks_mut(8) {
+    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let bytes = z.to_le_bytes();
+    chunk.copy_from_slice(&bytes[..chunk.len()]);
+  }
+  out
 }
 
 async fn seed_shard0_sst(
@@ -417,7 +508,17 @@ fn run_local_case(
 
 #[test]
 fn sy1_33_generic_assembly_uds_reads_and_resizes_all_cores() -> TestResult {
-  let cfg = node_cfg("gen", 1, 2, GEN_ROLES, &[0, 1], Some(free_peers()?), false)?;
+  let cfg = node_cfg(
+    "gen",
+    1,
+    2,
+    NodeSpec {
+      roles: GEN_ROLES,
+      shards: &[0, 1],
+      peer: Some(free_peers()?),
+      pg_enabled: false,
+    },
+  )?;
   let stats = run_local_case("generic", 2, cfg, run_generic_topology_until_unpinned)?;
   assert_eq!(
     (stats.core_cnt, stats.corrupt_cnt, stats.write_failed),
@@ -433,51 +534,121 @@ fn sy1_33_sql_local_and_remote_kv_assembly_uds() -> TestResult {
   use anydb_srv::server::run_topology_until_unpinned;
 
   let pb_l = free_peers()?;
-  let lcfg = node_cfg("sql-n1", 1, 2, SQL_ROLES, &[0, 1, 2], Some(pb_l), true)?;
+  let lcfg = node_cfg(
+    "sql-n1",
+    1,
+    2,
+    NodeSpec {
+      roles: SQL_ROLES,
+      shards: &[0, 1, 2],
+      peer: Some(pb_l),
+      pg_enabled: true,
+    },
+  )?;
   let sql_stats = run_local_case("sql-n1", 3, lcfg, run_topology_until_unpinned)?;
   assert_eq!(sql_stats.core_cnt, 3);
 
+  let rt = Runtime::new()?;
   let pb = free_peers()?;
-  let st_cfg = node_cfg("st-peer", 1, 1, GEN_ROLES, &[0, 1], Some(pb), false)?;
-  let mut rem_cfg = node_cfg("sql-rem", 2, 2, &[NodeRole::Sql], &[], None, true)?;
+  let st_cfg = node_cfg(
+    "st-peer",
+    1,
+    1,
+    NodeSpec {
+      roles: GEN_ROLES,
+      shards: &[0, 1],
+      peer: Some(pb),
+      pg_enabled: false,
+    },
+  )?;
+  let st_dir = st_cfg.conf_dir.clone();
+  let mut rem_cfg = match node_cfg(
+    "sql-rem",
+    2,
+    2,
+    NodeSpec {
+      roles: &[NodeRole::Sql],
+      shards: &[],
+      peer: None,
+      pg_enabled: true,
+    },
+  ) {
+    Ok(cfg) => cfg,
+    Err(err) => {
+      let _ = fs::remove_dir_all(&st_dir);
+      return Err(err);
+    }
+  };
   rem_cfg.node.kv_peer_li = vec![pb];
   rem_cfg.node.obj_peer_li = vec![SocketAddr::new(pb.ip(), pb.port() + 1)];
-  let (st_dir, st_admin) = (st_cfg.conf_dir.clone(), st_cfg.admin_listen);
-  let (rem_dir, rem_admin) = (rem_cfg.conf_dir.clone(), rem_cfg.admin_listen);
-  let ((st_tx, st_rx), (r_tx, r_rx)) = (mpmc::null_async(), mpmc::null_async());
-  let st_h = ThreadBuilder::new()
+  let (st_admin, rem_dir, rem_admin) = (
+    st_cfg.admin_listen,
+    rem_cfg.conf_dir.clone(),
+    rem_cfg.admin_listen,
+  );
+  let (st_tx, st_rx) = mpmc::null_async();
+  let st_h = match ThreadBuilder::new()
     .stack_size(8 * 1024 * 1024)
-    .spawn(move || run_generic_topology_until_unpinned(st_cfg, st_rx))?;
-  let r_h = ThreadBuilder::new()
-    .stack_size(8 * 1024 * 1024)
-    .spawn(move || run_topology_until_unpinned(rem_cfg, r_rx))?;
-  let r_res: TestResult = Runtime::new()?.block_on(Box::pin(async {
+    .spawn(move || run_generic_topology_until_unpinned(st_cfg, st_rx))
+  {
+    Ok(h) => h,
+    Err(err) => {
+      let _ = (fs::remove_dir_all(&rem_dir), fs::remove_dir_all(&st_dir));
+      return Err(err.into());
+    }
+  };
+  let st_res: TestResult = rt.block_on(Box::pin(async {
     let st_uds = st_dir.join("admin.sock");
-    assert!(uds_wait(&st_uds, &init_req(), &[&st_h]).await?.ok);
+    if !uds_wait(&st_uds, &init_req(), &[&st_h]).await?.ok {
+      return Err("st-peer init failed".into());
+    }
     wait_healthz(st_admin, &[&st_h])?;
-    wait_healthz(rem_admin, &[&st_h, &r_h])?;
-    let rem_uds = rem_dir.join("admin.sock");
-    for req in [
-      AdminUdsRequest::CacheStats,
-      AdminUdsRequest::CacheResize { mem_max_byte: MIB },
-    ] {
-      let resp = uds_wait(&rem_uds, &req, &[&st_h, &r_h]).await?;
-      assert!(!resp.ok && resp.message.contains("unavailable"));
-    }
-    for entry in fs::read_dir(&rem_dir)? {
-      let name = entry?.file_name();
-      assert!(!name.to_string_lossy().starts_with("cache-core-"));
-    }
     Ok(())
   }));
-  drop((r_tx, st_tx));
-  let (rj, sj) = (
-    r_h.join().map_err(|_| "rem panic"),
-    st_h.join().map_err(|_| "st panic"),
-  );
+  let (mut r_res, mut rj): (TestResult, _) = (Ok(()), None);
+  if st_res.is_ok() {
+    let (r_tx, r_rx) = mpmc::null_async();
+    match ThreadBuilder::new()
+      .stack_size(8 * 1024 * 1024)
+      .spawn(move || run_topology_until_unpinned(rem_cfg, r_rx))
+    {
+      Ok(r_h) => {
+        r_res = rt.block_on(Box::pin(async {
+          wait_healthz(rem_admin, &[&st_h, &r_h])?;
+          let rem_uds = rem_dir.join("admin.sock");
+          for req in [
+            AdminUdsRequest::CacheStats,
+            AdminUdsRequest::CacheResize { mem_max_byte: MIB },
+          ] {
+            let resp = uds_wait(&rem_uds, &req, &[&st_h, &r_h]).await?;
+            if resp.ok || !resp.message.contains("unavailable") {
+              return Err(format!("unexpected remote cache resp: {resp:?}").into());
+            }
+          }
+          for entry in fs::read_dir(&rem_dir)? {
+            let name = entry?.file_name();
+            if name.to_string_lossy().starts_with("cache-core-") {
+              return Err(format!("unexpected local cache dir {}", name.to_string_lossy()).into());
+            }
+          }
+          Ok(())
+        }));
+        // Shut down and join the remote-KV SQL node before stopping `st_h` so
+        // its infra shutdown usage flush still has an active KV backend.
+        drop(r_tx);
+        rj = Some(r_h.join().map_err(|_| "rem panic"));
+      }
+      Err(err) => r_res = Err(err.into()),
+    }
+  }
+  drop(st_tx);
+  let sj = st_h.join().map_err(|_| "st panic");
   let _ = (fs::remove_dir_all(&rem_dir), fs::remove_dir_all(&st_dir));
+  st_res?;
   r_res?;
-  rj??;
+  if let Some(rj) = rj {
+    rj??;
+  }
   sj??;
   Ok(())
 }

@@ -1,6 +1,7 @@
 //! Rename, route, and allocator identity tests.
 
 use anydb_mock_kv::MemKvStore;
+use anydb_spi_tenant::CreateChildReq;
 use anydb_spi_type::{EngineMask, TenantId};
 use anydb_tenant::{Error, TenantPlane};
 
@@ -194,13 +195,27 @@ fn fixed_id_and_auto_id_share_allocator_and_identity_rules() {
     plane.bootstrap_root(EngineMask::ALL).await.unwrap();
     let id = TenantId::new(50).unwrap();
     let first = plane
-      .create_child(root, root, "first", Some("custom"), Some(id), Some(42))
+      .create_child(CreateChildReq {
+        caller: root,
+        parent_id: root,
+        name: "first",
+        route_slug: Some("custom"),
+        requested: Some(id),
+        timeout: Some(42),
+      })
       .await
       .unwrap();
     assert_eq!(first.timeout_ceiling, 42);
     assert_eq!(
       plane
-        .create_child(root, root, "other", Some("other"), Some(id), None)
+        .create_child(CreateChildReq {
+          caller: root,
+          parent_id: root,
+          name: "other",
+          route_slug: Some("other"),
+          requested: Some(id),
+          timeout: None,
+        })
         .await,
       Err(Error::Conflict)
     );
@@ -261,18 +276,39 @@ fn explicit_id_can_fill_a_gap_but_cannot_revive_a_retired_tenant() {
       .await
       .unwrap();
     plane
-      .create_child(root, root, "last", None, TenantId::new(9), None)
+      .create_child(CreateChildReq {
+        caller: root,
+        parent_id: root,
+        name: "last",
+        route_slug: None,
+        requested: TenantId::new(9),
+        timeout: None,
+      })
       .await
       .unwrap();
     let id = TenantId::new(7).unwrap();
     plane
-      .create_child(root, root, "gap", None, Some(id), None)
+      .create_child(CreateChildReq {
+        caller: root,
+        parent_id: root,
+        name: "gap",
+        route_slug: None,
+        requested: Some(id),
+        timeout: None,
+      })
       .await
       .unwrap();
     plane.delete_tenant(root, id, false).await.unwrap();
     assert_eq!(
       plane
-        .create_child(root, root, "gap", Some("new"), Some(id), None)
+        .create_child(CreateChildReq {
+          caller: root,
+          parent_id: root,
+          name: "gap",
+          route_slug: Some("new"),
+          requested: Some(id),
+          timeout: None,
+        })
         .await,
       Err(Error::Conflict)
     );

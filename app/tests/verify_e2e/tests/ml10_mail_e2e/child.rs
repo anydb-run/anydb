@@ -74,6 +74,17 @@ fn err_str(err: impl Display) -> String {
 /// Writes the real `node.nt`, `pg.nt`, `obj.nt`, `dns.nt`, `dns-verify.nt`, `mail.nt`,
 /// `dkim.nt` and `mail/ip.nt` files of one `0o700` fixture configuration directory.
 pub(crate) fn write_conf_dir(conf_dir: &Path, seed: &ConfSeed) -> Result<(), String> {
+  write_conf_dir_with_mail_ip(conf_dir, seed, true)
+}
+
+/// Writes one `0o700` fixture configuration directory, optionally skipping `mail/ip.nt`
+/// so a storage node does not spawn the background outbound loop and race with manual
+/// `send_direct` fixtures.
+pub(crate) fn write_conf_dir_with_mail_ip(
+  conf_dir: &Path,
+  seed: &ConfSeed,
+  write_mail_ip: bool,
+) -> Result<(), String> {
   fs::DirBuilder::new()
     .recursive(true)
     .mode(0o700)
@@ -132,7 +143,9 @@ pub(crate) fn write_conf_dir(conf_dir: &Path, seed: &ConfSeed) -> Result<(), Str
         key_path.display()
       ),
     )?;
-    write_file(&conf_dir.join("mail").join("ip.nt"), "prefer_v6: true\n")?;
+    if write_mail_ip {
+      write_file(&conf_dir.join("mail").join("ip.nt"), "prefer_v6: true\n")?;
+    }
   }
   if seed.dns_port.is_some() || !seed.mail_port_li.is_empty() {
     write_file(

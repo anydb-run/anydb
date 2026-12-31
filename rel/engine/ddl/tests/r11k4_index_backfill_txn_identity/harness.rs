@@ -463,6 +463,41 @@ impl RecordBackend {
   pub fn clear_abort(&self) {
     self.state.borrow_mut().abort_after_scan = None;
   }
+
+  fn is_watched_range(&self, range: &KeyRange) -> bool {
+    let state = self.state.borrow();
+    !state.row_prefix.is_empty() && range.start.starts_with(&state.row_prefix)
+  }
+
+  async fn record_watched_scan(&self, read_ts: Option<HlcTs>) -> KvResult<()> {
+    let scan_ts = read_ts.map(tso_u64).transpose()?.unwrap_or(0);
+    let (abort_source, hook_meta) = {
+      let mut state = self.state.borrow_mut();
+      state.scan_cnt = state.scan_cnt.saturating_add(1);
+      state.scan_ts_li.push(scan_ts);
+      let abort_source = state
+        .abort_after_scan
+        .as_ref()
+        .filter(|(target, _)| *target == state.scan_cnt)
+        .map(|(_, source)| Rc::clone(source));
+      let hook_meta = if state.hook_done {
+        None
+      } else {
+        state.hook_done = true;
+        state.hook_meta.take()
+      };
+      (abort_source, hook_meta)
+    };
+    if let Some(source) = abort_source {
+      source.abort();
+    }
+    if let Some(meta) = hook_meta
+      && let Err(err) = run_hook(&self.cluster, meta).await
+    {
+      self.state.borrow_mut().hook_err = Some(err.to_string());
+    }
+    Ok(())
+  }
 }
 
 fn index_contains(state: &RecordState, key: &[u8]) -> bool {
@@ -624,36 +659,10 @@ impl KvStore for RecordBackend {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
-    let watch = !self.state.borrow().row_prefix.is_empty()
-      && range.start.starts_with(&self.state.borrow().row_prefix);
+    let watch = self.is_watched_range(range);
     let result = self.inner.scan(range, read_ts, deadline).await;
     if watch && result.is_ok() {
-      let scan_ts = read_ts.map(tso_u64).transpose()?.unwrap_or(0);
-      let (abort_source, hook_meta) = {
-        let mut state = self.state.borrow_mut();
-        state.scan_cnt = state.scan_cnt.saturating_add(1);
-        state.scan_ts_li.push(scan_ts);
-        let abort_source = state
-          .abort_after_scan
-          .as_ref()
-          .filter(|(target, _)| *target == state.scan_cnt)
-          .map(|(_, source)| Rc::clone(source));
-        let hook_meta = if state.hook_done {
-          None
-        } else {
-          state.hook_done = true;
-          state.hook_meta.take()
-        };
-        (abort_source, hook_meta)
-      };
-      if let Some(source) = abort_source {
-        source.abort();
-      }
-      if let Some(meta) = hook_meta
-        && let Err(err) = run_hook(&self.cluster, meta).await
-      {
-        self.state.borrow_mut().hook_err = Some(err.to_string());
-      }
+      self.record_watched_scan(read_ts).await?;
     }
     result
   }
@@ -665,36 +674,10 @@ impl KvStore for RecordBackend {
     out: &mut KvBatch,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<ScanStatus> {
-    let watch = !self.state.borrow().row_prefix.is_empty()
-      && range.start.starts_with(&self.state.borrow().row_prefix);
+    let watch = self.is_watched_range(range);
     let result = self.inner.scan_into(range, read_ts, out, deadline).await;
     if watch && result.is_ok() {
-      let scan_ts = read_ts.map(tso_u64).transpose()?.unwrap_or(0);
-      let (abort_source, hook_meta) = {
-        let mut state = self.state.borrow_mut();
-        state.scan_cnt = state.scan_cnt.saturating_add(1);
-        state.scan_ts_li.push(scan_ts);
-        let abort_source = state
-          .abort_after_scan
-          .as_ref()
-          .filter(|(target, _)| *target == state.scan_cnt)
-          .map(|(_, source)| Rc::clone(source));
-        let hook_meta = if state.hook_done {
-          None
-        } else {
-          state.hook_done = true;
-          state.hook_meta.take()
-        };
-        (abort_source, hook_meta)
-      };
-      if let Some(source) = abort_source {
-        source.abort();
-      }
-      if let Some(meta) = hook_meta
-        && let Err(err) = run_hook(&self.cluster, meta).await
-      {
-        self.state.borrow_mut().hook_err = Some(err.to_string());
-      }
+      self.record_watched_scan(read_ts).await?;
     }
     result
   }

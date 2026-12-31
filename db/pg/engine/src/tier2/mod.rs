@@ -96,7 +96,7 @@ pub(crate) use search::{PreparedTableTier2, RestoreHooks, build_gin_entry};
 pub use spill::*;
 pub(crate) use sql_routine::*;
 pub use state::*;
-pub use trigger::*;
+pub(crate) use trigger::*;
 pub(crate) use trigger_host::*;
 pub use util::*;
 

@@ -30,8 +30,10 @@ use crate::{
 };
 
 const BEGIN_RETRY_BUDGET: Duration = Duration::from_secs(10);
-const INITIAL_PROBE_BUDGET: Duration = Duration::from_secs(5);
-const PROBE_ATTEMPT_BUDGET: Duration = Duration::from_millis(1_200);
+const INITIAL_PROBE_BUDGET: Duration = Duration::from_secs(6);
+// Must exceed CONNECT_TIMEOUT (1_500ms) so one slow QUIC handshake completes
+// before the probe deadline truncates it, while staying under 3_000ms.
+const PROBE_ATTEMPT_BUDGET: Duration = Duration::from_millis(2_000);
 
 /// Returns local success or the concrete local flush failure.
 fn local_outcome(flushed_ok: bool, flush_err: &str) -> Result<()> {
@@ -299,7 +301,12 @@ pub async fn resolve_cluster_drain_ctx(
         .iter()
         .find(|m| m.id.0 == spi_node_id)
         .map_or(fallback_inc, |m| m.incarnation),
-      Err(_) => fallback_inc,
+      Err(err) => {
+        log::warn!(
+          "resolve_cluster_drain_ctx failed to fetch local topo snapshot for node {spi_node_id}, falling back to inc {fallback_inc}: {err}"
+        );
+        fallback_inc
+      }
     }
   } else {
     fallback_inc

@@ -96,6 +96,19 @@ pub enum PrefixStockKind {
   Meta,
 }
 
+/// Parameters for recalculating one database's stock from a bounded key prefix.
+#[derive(Debug, Clone, Copy)]
+pub struct PrefixRecalcReq<'a> {
+  /// Database owning the scanned key range.
+  pub db_id: DatabaseId,
+  /// Bounded key range to scan and classify.
+  pub prefix_range: &'a KeyRange,
+  /// Settlement hour watermark applied when `apply_reconcile` is `true`.
+  pub as_of_hour: u64,
+  /// Commits recalculated totals into materialized stock when `true`; dry-runs otherwise.
+  pub apply_reconcile: bool,
+}
+
 /// Outcome of one targeted prefix stock recalculation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PrefixRecalcReport {
@@ -401,10 +414,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
   pub async fn recalculate_prefix_stock<F>(
     &self,
     ctx: UsageCtx<'_>,
-    db_id: DatabaseId,
-    prefix_range: &KeyRange,
-    as_of_hour: u64,
-    apply_reconcile: bool,
+    req: PrefixRecalcReq<'_>,
     mut classify: F,
   ) -> Result<PrefixRecalcReport>
   where
@@ -416,6 +426,12 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       budget,
       abort,
     } = ctx;
+    let PrefixRecalcReq {
+      db_id,
+      prefix_range,
+      as_of_hour,
+      apply_reconcile,
+    } = req;
     ensure_live(budget, abort)?;
     if matches!(target, UsageTarget::Sys) {
       return Err(Error::InvalidUsage);

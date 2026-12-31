@@ -2,6 +2,7 @@
 
 use super::{
   Replica, merge_origin_watermark,
+  recover::CheckpointSnap,
   types::{Action, CFG_LAG, DropReason, PersistEffect, StepBuf},
 };
 use crate::{
@@ -430,7 +431,7 @@ impl Replica {
   fn prepare_install_snapshot_meta(
     &mut self,
     meta: &SnapshotMeta,
-  ) -> ConsensusResult<(Slot, u64, VoterConfig, u64)> {
+  ) -> ConsensusResult<(u64, VoterConfig, u64)> {
     if !meta.verify_meta() {
       return Err(ConsensusErr::CorruptSnapshot);
     }
@@ -482,7 +483,7 @@ impl Replica {
       .ok_or(ConsensusErr::CorruptSnapshot)?;
     let target_inc = self.incarnation.max(next_snap_inc);
     self.pending_install_through = Some(target_through);
-    Ok((target_through, target_next, target_cfg, target_inc))
+    Ok((target_next, target_cfg, target_inc))
   }
 
   pub(super) fn on_install_snapshot(
@@ -494,12 +495,9 @@ impl Replica {
       return Err(ConsensusErr::CorruptSnapshot);
     }
     let meta = snap.meta();
-    let (target_through, target_next, target_cfg, target_inc) =
-      self.prepare_install_snapshot_meta(&meta)?;
+    let (target_next, target_cfg, target_inc) = self.prepare_install_snapshot_meta(&meta)?;
     let records = self.export_checkpoint_with_cfg(
-      Some(snap.clone()),
-      None,
-      Some(target_through),
+      Some(CheckpointSnap::Full(snap.clone())),
       target_next,
       target_cfg,
       target_inc,
@@ -519,12 +517,9 @@ impl Replica {
     meta: SnapshotMeta,
     out: &mut Vec<Action>,
   ) -> ConsensusResult<()> {
-    let (target_through, target_next, target_cfg, target_inc) =
-      self.prepare_install_snapshot_meta(&meta)?;
+    let (target_next, target_cfg, target_inc) = self.prepare_install_snapshot_meta(&meta)?;
     let records = self.export_checkpoint_with_cfg(
-      None,
-      Some(meta.clone()),
-      Some(target_through),
+      Some(CheckpointSnap::Meta(meta.clone())),
       target_next,
       target_cfg,
       target_inc,

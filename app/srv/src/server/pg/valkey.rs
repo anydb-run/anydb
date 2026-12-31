@@ -123,11 +123,22 @@ pub(super) async fn follow<B: KvStore + Clone + 'static>(args: FollowArgs<B>) ->
       if stop.hit() {
         return;
       }
-      let Some((resource, host, port)) = plane.valkey_source(tenant).await.ok().flatten() else {
-        if wait_or_stop(&stop, CHECK_INTERVAL).await {
-          return;
+      let (resource, host, port) = match plane.valkey_source(tenant).await {
+        Ok(Some(source)) => source,
+        Ok(None) => {
+          if wait_or_stop(&stop, CHECK_INTERVAL).await {
+            return;
+          }
+          continue;
         }
-        continue;
+        Err(err) => {
+          log::warn!("Valkey source lookup failed for tenant {id}: {err}");
+          if wait_or_stop(&stop, backoff.equal_jitter_delay(attempt)).await {
+            return;
+          }
+          attempt = attempt.saturating_add(1);
+          continue;
+        }
       };
       if host != allowed.ip().to_string() || port != allowed.port() {
         if wait_or_stop(&stop, CHECK_INTERVAL).await {
@@ -211,7 +222,11 @@ pub(super) async fn follow<B: KvStore + Clone + 'static>(args: FollowArgs<B>) ->
                 break;
               }
             }
-            Ok(None) | Err(_) => break,
+            Ok(None) => break,
+            Err(err) => {
+              log::warn!("Valkey source auth watch failed for tenant {id}: {err}");
+              break;
+            }
           }
         }
         Wake::SourceChanged

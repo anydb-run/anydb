@@ -57,7 +57,9 @@ enum PtrReq {
 
 #[test]
 fn ml10_submit_465_implicit_tls_auth_plain_and_dkim_e2e() {
-  let mut storage = spawn_storage_node("ml10_465_store", vec![free_tcp_port()]);
+  // Disable `mail/ip.nt` on the storage node so it does not race with the gateway's
+  // `send_direct` relay to claim `TenantId::ROOT` `OUTBOX_PENDING`.
+  let mut storage = spawn_storage_node("ml10_465_store", vec![free_tcp_port()], false);
   let gw_dir = DirGuard(unique_dir("ml10_465_gw"));
   let submit_port = free_tcp_port();
   let submit_addr = SocketAddr::from(([127, 0, 0, 1], submit_port));
@@ -99,7 +101,7 @@ fn ml10_submit_465_implicit_tls_auth_plain_and_dkim_e2e() {
   let (ehlo_caps, bad_auth_code, submit_code, quit_code) = Runtime::new()
     .expect("client runtime")
     .block_on(Box::pin(async {
-      let mut client = ImplicitTlsSmtpClient::connect(submit_addr, "localhost")
+      let mut client = ImplicitTlsSmtpClient::connect(submit_addr, "anydb.local")
         .await
         .expect("implicit TLS connect");
       let (banner_code, banner_text) = client.read_reply().await.expect("465 banner");
@@ -197,13 +199,13 @@ fn ml10_submit_465_implicit_tls_auth_plain_and_dkim_e2e() {
   );
 
   gw.stop_and_join().expect("stop 465 gateway");
-  let status = storage.child.terminate_and_reap(Duration::from_secs(10));
+  let status = storage.child.terminate_and_reap(Duration::from_secs(60));
   assert!(status.success(), "storage node exit failed: {status:?}");
 }
 
 #[test]
 fn ml10_ptr_invalid_falls_back_to_public_ipv4_pool_e2e() {
-  let mut storage = spawn_storage_node("ml10_ptr_store", vec![free_tcp_port()]);
+  let mut storage = spawn_storage_node("ml10_ptr_store", vec![free_tcp_port()], true);
   let gw_dir = DirGuard(unique_dir("ml10_ptr_gw"));
   let dummy_port = free_tcp_port();
   write_gateway_mail_conf(&gw_dir.0, dummy_port).expect("write gw conf");
@@ -250,7 +252,7 @@ fn ml10_ptr_invalid_falls_back_to_public_ipv4_pool_e2e() {
           kv,
           &mail_plane,
           OnboardDomainOpts {
-            tenant_name: "ml10_ptr_org",
+            tenant_name: Some("ml10_ptr_org"),
             domain_name: &domain_name,
             local_part: "alice",
             password: "ptr-pw",
@@ -489,14 +491,14 @@ fn ml10_ptr_invalid_falls_back_to_public_ipv4_pool_e2e() {
   let _ = tx_req.send(PtrReq::Stop);
   stop.store(true, Ordering::Release);
   join.join().expect("join ptr gw").expect("ptr gw ok");
-  let status = storage.child.terminate_and_reap(Duration::from_secs(10));
+  let status = storage.child.terminate_and_reap(Duration::from_secs(60));
   assert!(status.success(), "storage node exit failed: {status:?}");
 }
 
 #[test]
 fn ml10_inbound_25_receive_and_loop_depth_exceeded_e2e() {
   let inbound_port = free_tcp_port();
-  let mut storage = spawn_storage_node("ml10_in25_store", vec![inbound_port]);
+  let mut storage = spawn_storage_node("ml10_in25_store", vec![inbound_port], true);
   let gw_dir = DirGuard(unique_dir("ml10_in25_gw"));
   write_gateway_mail_conf(&gw_dir.0, free_tcp_port()).expect("write gw conf");
 
@@ -532,7 +534,7 @@ fn ml10_inbound_25_receive_and_loop_depth_exceeded_e2e() {
         kv,
         &mail_plane,
         OnboardDomainOpts {
-          tenant_name: "ml10_in25_org",
+          tenant_name: Some("ml10_in25_org"),
           domain_name: &domain_name,
           local_part: "alice",
           password: "inbound-pw",
@@ -616,6 +618,6 @@ fn ml10_inbound_25_receive_and_loop_depth_exceeded_e2e() {
   assert_eq!(count_after.as_deref(), Some("1"));
   let _ = pg.close();
 
-  let status = storage.child.terminate_and_reap(Duration::from_secs(10));
+  let status = storage.child.terminate_and_reap(Duration::from_secs(60));
   assert!(status.success(), "storage node exit failed: {status:?}");
 }

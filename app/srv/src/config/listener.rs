@@ -9,7 +9,6 @@ use anydb_spi_type::{EngineId, NodeEndpoint, NodeEndpointSet, PlaneMask, offset_
 use clap_args::clap::ArgMatches;
 use hio_conn::TlsMode;
 use ihash::{HashSet, HashSetExt};
-#[cfg(any(feature = "dns", feature = "mail_send"))]
 use serde::Deserialize;
 
 use super::{
@@ -357,14 +356,12 @@ fn is_service_active(
   }
 }
 
-#[cfg(any(feature = "dns", feature = "mail_send"))]
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct SectionEnabledProbe {
   enabled: Option<bool>,
 }
 
-#[cfg(any(feature = "dns", feature = "mail_send"))]
 pub(crate) fn split_section_enabled(raw: &str, label: &str) -> Result<(Option<bool>, String)> {
   let probe = serde_nt::from_str::<Option<SectionEnabledProbe>>(raw)
     .map_err(|err| Error::Invalid(format!("{label}: invalid NestedText config: {err}")))?

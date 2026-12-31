@@ -281,7 +281,13 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
     if let Some(snapshot) = self.cached_pg_role_snapshot(org_id, role_id) {
       return Ok(Some(snapshot));
     }
-    if let Some(snapshot) = self.inval.org_cache.borrow().get_sys(org_id) {
+    if let Some(snapshot) = self
+      .inval
+      .org_cache
+      .borrow()
+      .get_sys(org_id)
+      .filter(|snapshot| snapshot.pg_role_of(role_id).is_some())
+    {
       return Ok(Some(snapshot));
     }
     let _interest = self.begin_org_load(org_id).await?;
@@ -292,7 +298,13 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
       if let Some(snapshot) = self.cached_pg_role_snapshot(org_id, role_id) {
         return Ok(Some(snapshot));
       }
-      if let Some(snapshot) = self.inval.org_cache.borrow().get_sys(org_id) {
+      if let Some(snapshot) = self
+        .inval
+        .org_cache
+        .borrow()
+        .get_sys(org_id)
+        .filter(|snapshot| snapshot.pg_role_of(role_id).is_some())
+      {
         return Ok(Some(snapshot));
       }
       let observed = self.inval.org_cache.borrow().observe_sys(org_id);
@@ -482,6 +494,21 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
   pub fn invalidate_org_cache(&self, org_id: OrgId) {
     self.invalidate_pg_org_cache(org_id);
     self.inval.org_cache.borrow().invalidate_frozen_org(org_id);
+  }
+
+  /// Drops every cached `_sys` role/org snapshot, role closure, and tenant metadata freshness for `org_id`.
+  pub fn invalidate_org_auth_cache(&self, org_id: OrgId) {
+    self.invalidate_sys_org_cache(org_id);
+    self
+      .catalog
+      .acl
+      .borrow_mut()
+      .invalidate_role_closure(org_id);
+    self
+      .inval
+      .org_cache
+      .borrow_mut()
+      .mark_tenant_meta_dirty(org_id);
   }
 
   /// Drops only the `_sys` role and membership snapshot of `org_id`.

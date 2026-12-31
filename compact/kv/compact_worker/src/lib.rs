@@ -18,7 +18,7 @@ pub use gc::{
   GcReport, LiveSstSnapshot, SafeGc, ScopeGcTracker, SweepBatchReport, SweepRound,
   load_live_sst_snapshot_from_obj, sweep_discovered_scopes_round,
 };
-pub use manifest_gc::{ManifestGcTracker, sweep_periodic_meta_gc_scopes};
+pub use manifest_gc::{ManifestGcTracker, MetaGcSweepCtx, sweep_periodic_meta_gc_scopes};
 pub use runner::{
   GcLoopCfg, LoopCfg, ScopeBatch, ScopeDiscovery, WorkerLoopEvent, discover_scope_li,
   release_worker_scope_li, run_worker_and_gc_loop, run_worker_loop, run_worker_loop_with,

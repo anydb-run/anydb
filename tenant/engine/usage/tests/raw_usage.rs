@@ -376,6 +376,43 @@ fn fold_meta_only_updates_database_user_and_org_without_raw_rows() -> TestResult
   Ok(())
 }
 
+fn rollup_row(
+  target: UsageTarget,
+  org: OrgId,
+  subject: (u8, u64),
+  gran: (u8, u64),
+  byte_cnt: i64,
+) -> Result<UsageRow> {
+  let eng = EngineId::PG.get();
+  let (subject_kind, subject_id) = subject;
+  let (granularity, period_ts) = gran;
+  Ok(UsageRow {
+    target,
+    key: usage_rollup_key(
+      org.get(),
+      subject_kind,
+      subject_id,
+      eng,
+      granularity,
+      period_ts,
+    ),
+    value: encode_usage_rollup_row(&UsageRollupRow {
+      tenant_id: org.get(),
+      subject_kind,
+      subject_id,
+      engine_id: eng,
+      granularity,
+      period_ts,
+      obj_cnt: 0,
+      byte_cnt,
+      req_cnt: 0,
+      in_byte: 0,
+      out_byte: 0,
+      lua_cpu_ns: 0,
+    })?,
+  })
+}
+
 #[test]
 fn idle_entities_settle_without_folding_writes() -> TestResult {
   block_on(Box::pin(async {
@@ -387,108 +424,35 @@ fn idle_entities_settle_without_folding_writes() -> TestResult {
     let total = 3 * 1024 * 1024_i64;
     let org = OrgId::new(5);
     let user = UserId::new(6);
-    let eng = EngineId::PG.get();
     let rows = vec![
-      UsageRow {
+      rollup_row(
         target,
-        key: usage_rollup_key(
-          org.get(),
-          SUBJECT_USER,
-          user.get(),
-          eng,
-          GRANULARITY_LIFETIME,
-          0,
-        ),
-        value: encode_usage_rollup_row(&UsageRollupRow {
-          tenant_id: org.get(),
-          subject_kind: SUBJECT_USER,
-          subject_id: user.get(),
-          engine_id: eng,
-          granularity: GRANULARITY_LIFETIME,
-          period_ts: 0,
-          obj_cnt: 0,
-          byte_cnt: total,
-          req_cnt: 0,
-          in_byte: 0,
-          out_byte: 0,
-          lua_cpu_ns: 0,
-        })?,
-      },
-      UsageRow {
+        org,
+        (SUBJECT_USER, user.get()),
+        (GRANULARITY_LIFETIME, 0),
+        total,
+      )?,
+      rollup_row(
         target,
-        key: usage_rollup_key(
-          org.get(),
-          SUBJECT_USER,
-          user.get(),
-          eng,
-          GRANULARITY_MONTH,
-          u64::from(month),
-        ),
-        value: encode_usage_rollup_row(&UsageRollupRow {
-          tenant_id: org.get(),
-          subject_kind: SUBJECT_USER,
-          subject_id: user.get(),
-          engine_id: eng,
-          granularity: GRANULARITY_MONTH,
-          period_ts: u64::from(month),
-          obj_cnt: 0,
-          byte_cnt: 0,
-          req_cnt: 0,
-          in_byte: 0,
-          out_byte: 0,
-          lua_cpu_ns: 0,
-        })?,
-      },
-      UsageRow {
+        org,
+        (SUBJECT_USER, user.get()),
+        (GRANULARITY_MONTH, u64::from(month)),
+        0,
+      )?,
+      rollup_row(
         target,
-        key: usage_rollup_key(
-          org.get(),
-          SUBJECT_TENANT,
-          org.get(),
-          eng,
-          GRANULARITY_LIFETIME,
-          0,
-        ),
-        value: encode_usage_rollup_row(&UsageRollupRow {
-          tenant_id: org.get(),
-          subject_kind: SUBJECT_TENANT,
-          subject_id: org.get(),
-          engine_id: eng,
-          granularity: GRANULARITY_LIFETIME,
-          period_ts: 0,
-          obj_cnt: 0,
-          byte_cnt: total,
-          req_cnt: 0,
-          in_byte: 0,
-          out_byte: 0,
-          lua_cpu_ns: 0,
-        })?,
-      },
-      UsageRow {
+        org,
+        (SUBJECT_TENANT, org.get()),
+        (GRANULARITY_LIFETIME, 0),
+        total,
+      )?,
+      rollup_row(
         target,
-        key: usage_rollup_key(
-          org.get(),
-          SUBJECT_TENANT,
-          org.get(),
-          eng,
-          GRANULARITY_MONTH,
-          u64::from(month),
-        ),
-        value: encode_usage_rollup_row(&UsageRollupRow {
-          tenant_id: org.get(),
-          subject_kind: SUBJECT_TENANT,
-          subject_id: org.get(),
-          engine_id: eng,
-          granularity: GRANULARITY_MONTH,
-          period_ts: u64::from(month),
-          obj_cnt: 0,
-          byte_cnt: 0,
-          req_cnt: 0,
-          in_byte: 0,
-          out_byte: 0,
-          lua_cpu_ns: 0,
-        })?,
-      },
+        org,
+        (SUBJECT_TENANT, org.get()),
+        (GRANULARITY_MONTH, u64::from(month)),
+        0,
+      )?,
     ];
     store
       .write_target(target, &rows, empty_budget(), &abort)

@@ -17,6 +17,7 @@ use anydb_expr::ExprId;
 use anydb_expr::{ExprNode, FuncId};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
+use hio_ctrl::ExpBackoff;
 use hio_exec::Elapsed;
 
 use super::super::*;
@@ -30,9 +31,16 @@ pub(super) enum AutocommitRetryKind {
   Cron,
 }
 
-/// Bounded retry cap for standalone autocommit statements hitting transient
-/// split/failover/overload/conflict failures.
-pub(in crate::sql) const MAX_AUTOCOMMIT_INSERT_RETRY: u32 = 96;
+/// Bounded retry cap for table-lock guard checks in `dispatch.rs` (~4s mean
+/// under `ExpBackoff::cas()`, clamped by `TimeoutBudget`).
+pub(in crate::sql) const MAX_AUTOCOMMIT_INSERT_RETRY: u32 = 480;
+
+/// Time budget for standalone autocommit statement replay across multi-node
+/// failover windows (~2s lease/election convergence plus route refresh).
+pub(super) const AUTOCOMMIT_RETRY_WINDOW: Duration = Duration::from_millis(4_000);
+
+/// Jittered backoff policy for autocommit retries (1ms..64ms).
+pub(super) const AUTOCOMMIT_RETRY_BACKOFF: ExpBackoff = ExpBackoff::new(1_000, 64_000, 6);
 
 /// Whether a plan is a side-effect-free single-node `INSERT ... VALUES` that is
 /// safe to replay under autocommit after a rolled-back transient failure.

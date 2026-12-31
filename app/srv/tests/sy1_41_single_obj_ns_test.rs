@@ -20,11 +20,11 @@ use core::{cell::Cell, error::Error, future::Future, str::from_utf8, time::Durat
 use std::{
   env, fs,
   io::{Read, Write},
-  net::{IpAddr, Ipv4Addr, Shutdown as StdShutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
+  net::{IpAddr, Ipv4Addr, Shutdown as StdShutdown, SocketAddr, TcpListener, TcpStream},
   path::{Path, PathBuf},
   process,
   thread::{Builder as ThreadBuilder, JoinHandle, sleep as std_sleep},
-  time::{SystemTime, UNIX_EPOCH},
+  time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anydb_cli::{
@@ -50,6 +50,11 @@ use clap_args::clap::Command;
 use hio_chan::mpmc;
 use kv_probe::{find_key_for_shard, write_shard_bulk};
 
+#[path = "support/port_window.rs"]
+mod port_window;
+
+use port_window::{cursor_for, port_free};
+
 type TestResult = Result<(), Box<dyn Error>>;
 
 thread_local! {
@@ -74,24 +79,35 @@ fn unique_dir(tag: &str) -> Result<PathBuf, Box<dyn Error>> {
   Ok(dir)
 }
 
+fn alloc_port_block(width: u16) -> Result<SocketAddr, Box<dyn Error>> {
+  let cursor = cursor_for(true);
+  let (start, end) = cursor.window();
+  let span = u32::from(end - start) + 1;
+  for _ in 0..span / u32::from(width) {
+    let base = cursor.next_port(width);
+    if base <= end.saturating_sub(width - 1) && (0..width).all(|off| port_free(base + off)) {
+      return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base));
+    }
+  }
+  for _ in 0..48 {
+    let Ok(probe) = TcpListener::bind("127.0.0.1:0") else {
+      break;
+    };
+    let base = probe.local_addr()?.port();
+    drop(probe);
+    if base > 0 && base < 65_000 && (0..width).all(|off| port_free(base + off)) {
+      return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base));
+    }
+  }
+  Err(format!("failed to reserve {width} consecutive loopback ports").into())
+}
+
 fn free_tcp_addr() -> Result<SocketAddr, Box<dyn Error>> {
-  Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?)
+  alloc_port_block(1)
 }
 
 fn free_peer_block() -> Result<SocketAddr, Box<dyn Error>> {
-  for _ in 0..48 {
-    if let Ok(u0) = UdpSocket::bind("127.0.0.1:0") {
-      let base = u0.local_addr()?.port();
-      if base < 65_000
-        && let Ok(u1) = UdpSocket::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), base + 1))
-        && let Ok(u2) = UdpSocket::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), base + 2))
-      {
-        drop((u0, u1, u2));
-        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base));
-      }
-    }
-  }
-  Err("failed to reserve 3 consecutive UDP ports".into())
+  alloc_port_block(3)
 }
 
 fn peer_offset(base: SocketAddr, off: u16) -> SocketAddr {
@@ -163,7 +179,8 @@ async fn stop_and_join<F: Future>(stop: &Shutdown, a: Vec<F>, b: Vec<F>) {
 }
 
 fn wait_ready(admin: SocketAddr, extra_tcp: Option<SocketAddr>) -> Result<(), Box<dyn Error>> {
-  for _ in 0..160 {
+  let deadline = Instant::now() + Duration::from_secs(30);
+  while Instant::now() < deadline {
     if let Ok(mut stream) = TcpStream::connect(admin) {
       stream.set_read_timeout(Some(Duration::from_secs(2)))?;
       let req = format!("GET /healthz HTTP/1.1\r\nHost: {admin}\r\nConnection: close\r\n\r\n");
@@ -340,7 +357,9 @@ fn sy1_41_non_ec_multicore_requires_peer_listen_and_s3_readable_via_obj_rpc() ->
     Ok::<(String, Vec<u8>), Box<dyn Error>>((ak, secret.to_vec()))
   }))?;
 
-  let payload: Vec<u8> = (0..24_576_usize)
+  // Exceed PACK_MAX_BYTE (1 MiB) so S3 streams directly to ObjRpcServer under `tenant/`
+  // instead of inline KV or `pack/{pack_id}`.
+  let payload: Vec<u8> = (0..1_052_672_usize)
     .map(|idx| ((idx.wrapping_mul(37).wrapping_add(11)) % 251) as u8)
     .collect();
   assert_eq!(

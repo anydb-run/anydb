@@ -2,8 +2,9 @@ use core::time::Duration;
 use std::{
   fs,
   net::SocketAddr,
+  panic::resume_unwind,
   path::Path,
-  thread::{Builder as ThreadBuilder, sleep as std_sleep},
+  thread::{Builder as ThreadBuilder, JoinHandle, sleep as std_sleep},
   time::Instant,
 };
 
@@ -13,6 +14,7 @@ use anydb_kv_shard::lease_rpc::WireLeaseView;
 use anydb_net::Shutdown;
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_srv::{
+  error::Result as SrvResult,
   role::{CompiledRoleMask, validate_node_roles},
   server::{
     node_kv::boot_node_kv,
@@ -29,35 +31,77 @@ use hio_rpc::{CallOpts, RpcClient};
 
 use crate::common::{
   DataNodeSpec, compact_cfg, data_cfg, free_peer_block, peer_offset, rpc_connect_block,
-  send_uds_init, send_witness_uds, unique_dir, wait_http_200, wait_view_lease, witness_cfg,
+  send_uds_init, send_witness_uds, try_witness_uds, unique_dir, wait_http_200, wait_view_lease,
+  witness_cfg,
 };
 
-fn wait_witness_member(sock: &Path, expect: &str) -> String {
-  let req = AdminUdsRequest::WitnessStatus;
-  let mut last = String::new();
-  for _ in 0..200 {
-    let resp = send_witness_uds(sock, &req);
-    last = resp.message;
-    if resp.ok && last.contains(expect) {
-      return last;
+fn check_witness_alive(
+  sock: &Path,
+  handle: JoinHandle<SrvResult<()>>,
+) -> JoinHandle<SrvResult<()>> {
+  if handle.is_finished() {
+    match handle.join() {
+      Ok(Ok(())) => panic!("witness exited early before UDS {} ready", sock.display()),
+      Ok(Err(err)) => panic!("witness exited early on UDS {}: {err:?}", sock.display()),
+      Err(payload) => resume_unwind(payload),
     }
-    std_sleep(Duration::from_millis(50));
   }
-  panic!("witness UDS {} missing {expect}: {last}", sock.display());
+  handle
 }
 
-fn wait_witness_ready(sock: &Path) {
+fn wait_witness_member(
+  sock: &Path,
+  expect: &str,
+  mut handle: JoinHandle<SrvResult<()>>,
+) -> (String, JoinHandle<SrvResult<()>>) {
   let req = AdminUdsRequest::WitnessStatus;
   let mut last = String::new();
   for _ in 0..200 {
-    let resp = send_witness_uds(sock, &req);
-    if resp.ok {
-      return;
+    handle = check_witness_alive(sock, handle);
+    match try_witness_uds(sock, &req) {
+      Ok(resp) => {
+        last = resp.message;
+        if resp.ok && last.contains(expect) {
+          return (last, handle);
+        }
+      }
+      Err(err) => last = err.to_string(),
     }
-    last = resp.message;
     std_sleep(Duration::from_millis(50));
   }
-  panic!("witness UDS {} not ready: {last}", sock.display());
+  handle = check_witness_alive(sock, handle);
+  let alive = !handle.is_finished();
+  panic!(
+    "witness UDS {} missing {expect} (alive={alive}): {last}",
+    sock.display()
+  );
+}
+
+fn wait_witness_ready(
+  sock: &Path,
+  mut handle: JoinHandle<SrvResult<()>>,
+) -> JoinHandle<SrvResult<()>> {
+  let req = AdminUdsRequest::WitnessStatus;
+  let mut last = String::new();
+  for _ in 0..200 {
+    handle = check_witness_alive(sock, handle);
+    match try_witness_uds(sock, &req) {
+      Ok(resp) => {
+        if resp.ok {
+          return handle;
+        }
+        last = resp.message;
+      }
+      Err(err) => last = err.to_string(),
+    }
+    std_sleep(Duration::from_millis(50));
+  }
+  handle = check_witness_alive(sock, handle);
+  let alive = !handle.is_finished();
+  panic!(
+    "witness UDS {} not ready (alive={alive}): {last}",
+    sock.display()
+  );
 }
 
 fn snapshot(resp: WireSyncResp) -> WireTopoSnapshot {
@@ -147,8 +191,8 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
     let cw2 = witness_cfg(2, &dw2, pw2, w_peers.clone(), false, 16);
     let cw2_restart = cw2.clone();
     let cw3 = witness_cfg(3, &dw3, pw3, w_peers.clone(), false, 16);
-    let cw3_restart = cw3.clone();
     let cw4 = witness_cfg(4, &dw4, pw4, w_peers.clone(), true, 16);
+    let cw4_restart = cw4.clone();
     let ((sw1_tx, sw1_rx), (sw2_tx, sw2_rx), (sw3_tx, sw3_rx)) =
       (mpmc::null_async(), mpmc::null_async(), mpmc::null_async());
     let hw1 = ThreadBuilder::new()
@@ -163,9 +207,9 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
       .stack_size(8 * 1024 * 1024)
       .spawn(move || run_generic_topology_until_unpinned(cw3, sw3_rx))
       .unwrap();
-    for dir in [&dw1, &dw2, &dw3] {
-      wait_witness_member(&dir.join("admin.sock"), "\"member_li\":[1,2,3]");
-    }
+    let (_, hw1) = wait_witness_member(&dw1.join("admin.sock"), "\"member_li\":[1,2,3]", hw1);
+    let (_, hw2) = wait_witness_member(&dw2.join("admin.sock"), "\"member_li\":[1,2,3]", hw2);
+    let (_, hw3) = wait_witness_member(&dw3.join("admin.sock"), "\"member_li\":[1,2,3]", hw3);
 
     let initial_ver = rpc_connect_block(w1, |rpc| async move { read_snapshot(&rpc).await.ver });
     let uds1 = unique_dir("mw_uds").join("admin.sock");
@@ -338,7 +382,8 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
       .stack_size(8 * 1024 * 1024)
       .spawn(move || run_generic_topology_until_unpinned(cw1b, sw1b_rx))
       .unwrap();
-    let st_w1b = wait_witness_member(&dw1.join("admin.sock"), "\"member_li\":[1,2,3]");
+    let (st_w1b, hw1b) =
+      wait_witness_member(&dw1.join("admin.sock"), "\"member_li\":[1,2,3]", hw1b);
     assert!(st_w1b.contains("\"member_li\":[1,2,3]"), "{st_w1b}");
     let v_w1b = check_replica(w1, target_sid, committed_ver);
     assert_eq!(v_w1b.owner, v_mid.owner);
@@ -350,7 +395,7 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
       .stack_size(8 * 1024 * 1024)
       .spawn(move || run_generic_topology_until_unpinned(cw4, sw4_rx))
       .unwrap();
-    wait_witness_ready(&dw4.join("admin.sock"));
+    let hw4 = wait_witness_ready(&dw4.join("admin.sock"), hw4);
     let add_resp = send_witness_uds(
       &dw1.join("admin.sock"),
       &AdminUdsRequest::WitnessAddCandidate {
@@ -389,7 +434,7 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
     assert_eq!(v_w4.owner, v_mid.owner);
     assert_eq!(v_w4.epoch, v_mid.epoch);
 
-    // Full witness restart of [w1, w2, w3]: restart w1, w2 & w3!
+    // Full witness restart of [w1, w2, w4]: restart the reconfigured quorum after removing w3.
     drop(sw1b_tx);
     drop(sw2_tx);
     drop(sw4_tx);
@@ -397,7 +442,7 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
     hw2.join().unwrap().unwrap();
     hw4.join().unwrap().unwrap();
 
-    let ((sw1c_tx, sw1c_rx), (sw2c_tx, sw2c_rx), (sw3c_tx, sw3c_rx)) =
+    let ((sw1c_tx, sw1c_rx), (sw2c_tx, sw2c_rx), (sw4c_tx, sw4c_rx)) =
       (mpmc::null_async(), mpmc::null_async(), mpmc::null_async());
     let hw1c = ThreadBuilder::new()
       .stack_size(8 * 1024 * 1024)
@@ -407,12 +452,13 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
       .stack_size(8 * 1024 * 1024)
       .spawn(move || run_generic_topology_until_unpinned(cw2_restart, sw2c_rx))
       .unwrap();
-    let hw3c = ThreadBuilder::new()
+    let hw4c = ThreadBuilder::new()
       .stack_size(8 * 1024 * 1024)
-      .spawn(move || run_generic_topology_until_unpinned(cw3_restart, sw3c_rx))
+      .spawn(move || run_generic_topology_until_unpinned(cw4_restart, sw4c_rx))
       .unwrap();
-    wait_witness_ready(&dw1.join("admin.sock"));
-    wait_witness_ready(&dw2.join("admin.sock"));
+    let (_, hw1c) = wait_witness_member(&dw1.join("admin.sock"), "\"member_li\":[1,2,4]", hw1c);
+    let (_, hw2c) = wait_witness_member(&dw2.join("admin.sock"), "\"member_li\":[1,2,4]", hw2c);
+    let hw4c = wait_witness_ready(&dw4.join("admin.sock"), hw4c);
     let v_after_restart = check_replica(w1, target_sid, committed_ver);
     assert_eq!(v_after_restart.owner, v_mid.owner);
     assert_eq!(v_after_restart.epoch, v_mid.epoch);
@@ -424,10 +470,10 @@ fn gate2_multi_witness_joint_compact_64_slots_leader_restart_and_learner_catchup
     hd2.join().unwrap().unwrap();
     drop(sw1c_tx);
     drop(sw2c_tx);
-    drop(sw3c_tx);
+    drop(sw4c_tx);
     hw1c.join().unwrap().unwrap();
     hw2c.join().unwrap().unwrap();
-    hw3c.join().unwrap().unwrap();
+    hw4c.join().unwrap().unwrap();
     for d in [dw1, dw2, dw3, dw4, dd1, dd2, dc] {
       let _ = fs::remove_dir_all(d);
     }

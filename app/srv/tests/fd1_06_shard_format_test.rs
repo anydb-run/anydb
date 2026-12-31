@@ -14,11 +14,11 @@ use std::{
   collections::BTreeSet,
   env, fs,
   io::{Read, Write},
-  net::{IpAddr, Ipv4Addr, Shutdown as StdShutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
+  net::{IpAddr, Ipv4Addr, Shutdown as StdShutdown, SocketAddr, TcpListener, TcpStream},
   path::{Path, PathBuf},
   process,
   thread::{Builder as ThreadBuilder, JoinHandle, sleep as std_sleep},
-  time::{Duration, SystemTime, UNIX_EPOCH},
+  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anydb_cli::{
@@ -46,6 +46,11 @@ use anydb_srv::{
 use clap_args::clap::Command;
 use hio::{Runtime, rt::run_each_unpinned_with, spawn_local};
 use hio_chan::{MAsyncTx, mpmc};
+
+#[path = "support/port_window.rs"]
+mod port_window;
+
+use port_window::{cursor_for, port_free};
 
 type Res<T> = Result<T, Box<dyn Error>>;
 type TestResult = Res<()>;
@@ -79,23 +84,35 @@ fn unique_dir(tag: &str) -> Res<PathBuf> {
   Ok(dir)
 }
 
+fn alloc_port_block(width: u16) -> Res<SocketAddr> {
+  let cursor = cursor_for(true);
+  let (start, end) = cursor.window();
+  let span = u32::from(end - start) + 1;
+  for _ in 0..span / u32::from(width) {
+    let base = cursor.next_port(width);
+    if base <= end.saturating_sub(width - 1) && (0..width).all(|off| port_free(base + off)) {
+      return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base));
+    }
+  }
+  for _ in 0..48 {
+    let Ok(probe) = TcpListener::bind("127.0.0.1:0") else {
+      break;
+    };
+    let base = probe.local_addr()?.port();
+    drop(probe);
+    if base > 0 && base < 65_000 && (0..width).all(|off| port_free(base + off)) {
+      return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base));
+    }
+  }
+  Err(format!("failed to reserve {width} consecutive loopback ports").into())
+}
+
 fn free_tcp_addr() -> Res<SocketAddr> {
-  Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?)
+  alloc_port_block(1)
 }
 
 fn free_peer_block() -> Res<SocketAddr> {
-  let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
-  for _ in 0..48 {
-    let Ok(u0) = UdpSocket::bind("127.0.0.1:0") else {
-      continue;
-    };
-    let base = u0.local_addr()?.port();
-    let free = |off: u16| UdpSocket::bind((lo, base + off)).is_ok();
-    if base < 65_000 && free(1) && free(2) {
-      return Ok(SocketAddr::new(lo, base));
-    }
-  }
-  Err("failed to reserve 3 consecutive UDP ports".into())
+  alloc_port_block(3)
 }
 
 fn fixture_cfg(dir: &Path, peer_base: SocketAddr) -> Res<DaemonCfg> {
@@ -133,6 +150,23 @@ fn node_cfg(dir: &Path, node_id: u32, role_li: Vec<NodeRole>) -> Res<(DaemonCfg,
   Ok((cfg, peer_base))
 }
 
+fn resolve_roles(cfg: &DaemonCfg) -> Res<ResolvedRoles> {
+  Ok(validate_node_roles(cfg, CompiledRoleMask::current(), &[])?)
+}
+
+fn open_fixture(tag: &str) -> Res<(PathBuf, DaemonCfg, ResolvedRoles)> {
+  let dir = unique_dir(tag)?;
+  let cfg = fixture_cfg(&dir, free_peer_block()?)?;
+  let roles = resolve_roles(&cfg)?;
+  Ok((dir, cfg, roles))
+}
+
+fn kv_join_cfg(dir: &Path, node_id: u32, w_addr: SocketAddr) -> Res<DaemonCfg> {
+  let (mut cfg, _) = node_cfg(dir, node_id, vec![NodeRole::Obj, NodeRole::Kv])?;
+  cfg.node.consensus_peer_li = vec![(1, w_addr)];
+  Ok(cfg)
+}
+
 fn pg_seedless_cfg(dir: &Path, cores: usize, cnt: Option<u32>) -> Res<(DaemonCfg, SocketAddr)> {
   let mut cfg = fixture_cfg(dir, free_peer_block()?)?;
   cfg.engine.shared.worker_core_cnt = cores;
@@ -160,7 +194,8 @@ fn healthz_ok(admin: SocketAddr) -> bool {
 }
 
 fn wait_ready(admin: SocketAddr, extra_tcp: Option<SocketAddr>) -> TestResult {
-  for _ in 0..200 {
+  let deadline = Instant::now() + Duration::from_secs(30);
+  while Instant::now() < deadline {
     if healthz_ok(admin) && extra_tcp.is_none_or(|addr| TcpStream::connect(addr).is_ok()) {
       return Ok(());
     }
@@ -196,10 +231,13 @@ async fn list_keys(disk: &DiskObjStore, prefix: &str) -> Res<Vec<String>> {
   Ok(out)
 }
 
+async fn format_disk(dir: &Path) -> Res<(DiskObjStore, ObjKey)> {
+  Ok((open_disk(dir).await?, ObjKey::parse(SHARD_FORMAT_KEY)?))
+}
+
 fn read_persisted_format(dir: &Path) -> Res<Option<(u32, u16)>> {
-  block_on(Box::pin(async {
-    let disk = open_disk(dir).await?;
-    let key = ObjKey::parse(SHARD_FORMAT_KEY)?;
+  block_on(async {
+    let (disk, key) = format_disk(dir).await?;
     match disk.get(&key).await {
       Ok(obj) => {
         let raw = &obj.data;
@@ -216,13 +254,12 @@ fn read_persisted_format(dir: &Path) -> Res<Option<(u32, u16)>> {
       Err(ObjErr::NotFound) => Ok(None),
       Err(err) => Err(err.into()),
     }
-  }))
+  })
 }
 
 fn publish_format_record(dir: &Path, cnt: u32, ver: u16) -> TestResult {
-  block_on(Box::pin(async {
-    let disk = open_disk(dir).await?;
-    let key = ObjKey::parse(SHARD_FORMAT_KEY)?;
+  block_on(async {
+    let (disk, key) = format_disk(dir).await?;
     let mut raw = [0_u8; SHARD_FORMAT_LEN];
     raw[0..4].copy_from_slice(b"ADSF");
     raw[4..6].copy_from_slice(&1_u16.to_le_bytes());
@@ -231,31 +268,29 @@ fn publish_format_record(dir: &Path, cnt: u32, ver: u16) -> TestResult {
     assert!(crc32c_simd::seal_tagged_frame(&mut raw));
     disk.put(&key, &raw, PutCond::if_absent()).await?;
     Ok(())
-  }))
+  })
 }
 
 fn remove_format_record(dir: &Path) -> TestResult {
-  block_on(Box::pin(async {
-    let disk = open_disk(dir).await?;
-    let key = ObjKey::parse(SHARD_FORMAT_KEY)?;
+  block_on(async {
+    let (disk, key) = format_disk(dir).await?;
     disk.delete(&key, DeleteCond::any()).await?;
     Ok(())
-  }))
+  })
 }
 
 fn shard_object_keys(dir: &Path) -> Res<Vec<String>> {
-  block_on(Box::pin(async {
-    let disk = open_disk(dir).await?;
-    list_keys(&disk, "shard/").await
-  }))
+  block_on(async { list_keys(&open_disk(dir).await?, "shard/").await })
 }
 
 fn shard_scope_ids(dir: &Path) -> Res<BTreeSet<u64>> {
-  let ids: BTreeSet<u64> = shard_object_keys(dir)?
-    .iter()
-    .filter_map(|key| key.split('/').nth(1).and_then(|id| id.parse().ok()))
-    .collect();
-  Ok(ids)
+  let keys = shard_object_keys(dir)?;
+  Ok(
+    keys
+      .iter()
+      .filter_map(|k| k.split('/').nth(1)?.parse().ok())
+      .collect(),
+  )
 }
 
 /// One written key with its value, virtual shard, and lease epoch.
@@ -269,14 +304,8 @@ fn boot_err(err: impl Display) -> BootErr {
 #[derive(Clone)]
 enum CoreTask {
   Idle,
-  Write {
-    prefix: String,
-    shard_li: Vec<u64>,
-  },
-  Read {
-    expect_li: Vec<Recorded>,
-    scan_prefix: Option<String>,
-  },
+  Write(String, Vec<u64>),
+  Read(Vec<Recorded>, Option<String>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -290,7 +319,7 @@ async fn run_task(kv: &NodeKvBackend, task: &CoreTask) -> TaskRes {
   let mut out = CoreOut::default();
   match task {
     CoreTask::Idle => {}
-    CoreTask::Write { prefix, shard_li } => {
+    CoreTask::Write(prefix, shard_li) => {
       for &sid in shard_li {
         let key = (0..16_384_u32)
           .map(|idx| format!("{prefix}-s{sid}-{idx}").into_bytes())
@@ -298,10 +327,9 @@ async fn run_task(kv: &NodeKvBackend, task: &CoreTask) -> TaskRes {
           .ok_or_else(|| boot_err(format!("failed to find probe key for shard {sid}")))?;
         let val = format!("{prefix}:shard={sid}:v=1").into_bytes();
         let fence = kv.shard_fence(&key).map_err(boot_err)?;
-        let op = WriteOp::Put(val.clone());
         let item = WriteItem {
           key: key.clone(),
-          op,
+          op: WriteOp::Put(val.clone()),
           cond: WriteCond::None,
         };
         kv.write_batch(&[fence], &[item], None)
@@ -310,10 +338,7 @@ async fn run_task(kv: &NodeKvBackend, task: &CoreTask) -> TaskRes {
         out.recorded.push(Recorded(key, val, sid, fence.epoch.0));
       }
     }
-    CoreTask::Read {
-      expect_li,
-      scan_prefix,
-    } => {
+    CoreTask::Read(expect_li, scan_prefix) => {
       for exp in expect_li {
         let fence = kv.shard_fence(&exp.0).map_err(boot_err)?;
         let got = kv.get(&exp.0, None, None).await.map_err(boot_err)?;
@@ -344,14 +369,13 @@ async fn shutdown_core(stop: &Shutdown, handles: Vec<ListenerHandle>, sig: SigTx
 }
 
 async fn boot_core(
-  cfg: &DaemonCfg,
-  roles: ResolvedRoles,
-  mesh: &KvNodeMesh,
+  node: (&DaemonCfg, ResolvedRoles, &KvNodeMesh),
   core_idx: usize,
   stop: &Shutdown,
   task: &CoreTask,
   sig: SigTx<'_>,
 ) -> TaskRes {
+  let (cfg, roles, mesh) = node;
   let node_id = cfg.engine.shared.node_id.unwrap_or(1);
   let mut handles = Vec::new();
   let booted: Result<Option<NodeKvBackend>, SrvError> = async {
@@ -418,7 +442,7 @@ fn run_node(cfg: &DaemonCfg, roles: ResolvedRoles, cores: usize, task: CoreTask)
             }
           });
         }
-        boot_core(&c, roles, &m, core_idx, &stop, &t, tx_opt.as_ref()).await
+        boot_core((&c, roles, &m), core_idx, &stop, &t, tx_opt.as_ref()).await
       }
     },
   );
@@ -440,10 +464,7 @@ fn write_keys(
   prefix: &str,
   shard_li: &[u64],
 ) -> Res<CoreOut> {
-  let task = CoreTask::Write {
-    prefix: String::from(prefix),
-    shard_li: shard_li.to_vec(),
-  };
+  let task = CoreTask::Write(String::from(prefix), shard_li.to_vec());
   Ok(run_node(cfg, roles, cores, task)?)
 }
 
@@ -454,10 +475,7 @@ fn verify_reopen(
   prefix: &str,
   expect_li: &[Recorded],
 ) -> TestResult {
-  let task = CoreTask::Read {
-    expect_li: expect_li.to_vec(),
-    scan_prefix: Some(String::from(prefix)),
-  };
+  let task = CoreTask::Read(expect_li.to_vec(), Some(String::from(prefix)));
   let out = run_node(cfg, roles, cores, task)?;
   assert_eq!(out.readback.len(), expect_li.len(), "readback mismatch");
   for (exp, (key, got, shard)) in expect_li.iter().zip(out.readback.iter()) {
@@ -471,6 +489,19 @@ fn verify_reopen(
     .collect();
   scan.sort();
   assert_eq!(out.scan, scan, "range scan must stay consistent");
+  Ok(())
+}
+
+fn run_idle_err(cfg: &DaemonCfg, roles: ResolvedRoles, msg: &str) -> Res<BootErr> {
+  match run_node(cfg, roles, 1, CoreTask::Idle) {
+    Ok(_) => Err(msg.into()),
+    Err(err) => Ok(err),
+  }
+}
+
+fn assert_format(dir: &Path, cnt: u32) -> TestResult {
+  let got = read_persisted_format(dir)?;
+  assert_eq!(got, Some((cnt, ROUTE_ALG_MEMENTO_V1)));
   Ok(())
 }
 
@@ -490,12 +521,8 @@ fn assert_conflict_rejected(
   let before = shard_object_keys(dir)?;
   let mut bad_cfg = cfg.clone();
   bad_cfg.node.shard_count = Some(bad_cnt);
-  let err = match run_node(&bad_cfg, roles, 1, CoreTask::Idle) {
-    Ok(_) => {
-      return Err(format!("conflicting shard_count {bad_cnt} rejected before ready").into());
-    }
-    Err(err) => err,
-  };
+  let msg = format!("conflicting shard_count {bad_cnt} rejected before ready");
+  let err = run_idle_err(&bad_cfg, roles, &msg)?;
   assert_format_conflict(&err, &format!("shard_count={bad_cnt}"))?;
   let after = shard_object_keys(dir)?;
   assert_eq!(after, before, "conflicting boot wrote shard objects");
@@ -504,9 +531,7 @@ fn assert_conflict_rejected(
 
 #[test]
 fn fd1_06_seedless_virtual_shard_cnt_survives_core_changes() -> TestResult {
-  let dir = unique_dir("seedless")?;
-  let cfg = fixture_cfg(&dir, free_peer_block()?)?;
-  let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])?;
+  let (dir, cfg, roles) = open_fixture("seedless")?;
   assert!(roles.kv && roles.obj && roles.sql && !roles.consensus);
   assert!(cfg.node.consensus_peer_li.is_empty() && cfg.node.kv_peer_li.is_empty());
 
@@ -545,17 +570,14 @@ fn fd1_06_fixed_shard_cnt_control_and_pg_seedless_restart() -> TestResult {
   let mut cfg = fixture_cfg(&dir, free_peer_block()?)?;
   cfg.node.shard_count = Some(3);
   cfg.node.init_shard_li = Some(vec![0, 1, 2]);
-  let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])?;
+  let roles = resolve_roles(&cfg)?;
   let write_out = write_keys(&cfg, roles, 3, "fd1-06-fixed", &[2])?;
   assert_eq!(write_out.recorded.len(), 1);
   assert_eq!(write_out.recorded[0].2, 2);
 
   let rcfg = fixture_cfg(&dir, free_peer_block()?)?;
-  let reopen_roles = validate_node_roles(&rcfg, CompiledRoleMask::current(), &[])?;
-  assert_eq!(
-    read_persisted_format(&dir)?,
-    Some((3, ROUTE_ALG_MEMENTO_V1))
-  );
+  let reopen_roles = resolve_roles(&rcfg)?;
+  assert_format(&dir, 3)?;
   verify_reopen(&rcfg, reopen_roles, 2, "fd1-06-fixed", &write_out.recorded)?;
   assert_conflict_rejected(&dir, &rcfg, reopen_roles, 2)?;
   let _ = fs::remove_dir_all(&dir);
@@ -564,16 +586,12 @@ fn fd1_06_fixed_shard_cnt_control_and_pg_seedless_restart() -> TestResult {
   let pg_dir = unique_dir("pg_seedless")?;
   let create = "CREATE TABLE fd1_06_items (id INT PRIMARY KEY, payload TEXT)";
   let mut insert_li = vec![String::from(create)];
-  for id in 1..=12_u32 {
-    insert_li.push(format!(
-      "INSERT INTO fd1_06_items (id, payload) VALUES ({id}, 'row-{id:02}')"
-    ));
-  }
-  pg_round(&pg_dir, 2, None, "fd1-06-p1", &insert_li)?;
-  assert_eq!(
-    read_persisted_format(&pg_dir)?,
-    Some((DEFAULT_SHARD_CNT, 1))
+  insert_li.extend(
+    (1..=12_u32)
+      .map(|id| format!("INSERT INTO fd1_06_items (id, payload) VALUES ({id}, 'row-{id:02}')")),
   );
+  pg_round(&pg_dir, 2, None, "fd1-06-p1", &insert_li)?;
+  assert_format(&pg_dir, DEFAULT_SHARD_CNT)?;
   let select = String::from("SELECT id, payload FROM fd1_06_items ORDER BY id");
   let rows = pg_round(&pg_dir, 1, None, "fd1-06-p2", &[select])?;
   assert_eq!(rows.len(), 12, "all 12 rows must survive the core shrink");
@@ -619,21 +637,16 @@ fn pg_round(dir: &Path, cores: usize, cnt: Option<u32>, app: &str, sql: &[String
     application_name: String::from(app),
     ssl: SslMode::Disable,
   };
-  let rows = block_on(Box::pin(async {
-    let mut client = PgClient::connect(&cli)
-      .await
-      .map_err(|e| format!("{e:?}"))?;
+  let rows = block_on(async {
+    let dbg = |e| format!("{e:?}");
+    let mut client = PgClient::connect(&cli).await.map_err(dbg)?;
     let mut rows = Vec::new();
     for stmt in sql {
-      rows = client
-        .query(stmt)
-        .await
-        .map_err(|e| format!("{e:?}"))?
-        .row_li;
+      rows = client.query(stmt).await.map_err(dbg)?.row_li;
     }
     client.close().await;
     Ok(rows)
-  }))?;
+  })?;
   drop(stop_tx);
   join_topology(h)?;
   Ok(rows)
@@ -641,60 +654,50 @@ fn pg_round(dir: &Path, cores: usize, cnt: Option<u32>, app: &str, sql: &[String
 
 #[test]
 fn fd1_06_interrupted_format_publication_and_missing_metadata_fail_closed() -> TestResult {
-  for round in 0..3_u32 {
-    let dir = unique_dir(&format!("interrupt{round}"))?;
-    match round {
-      0 => {
-        // Interrupt before the first publication: empty earlier boot dirs are not KV data.
-        fs::create_dir_all(dir.join("obj-core-0"))?;
-        fs::create_dir_all(dir.join("witness-node-1"))?;
-        let cfg = fixture_cfg(&dir, free_peer_block()?)?;
-        let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])?;
-        let out = write_keys(&cfg, roles, 2, "fd1-06-r0", &[1])?;
-        assert_eq!(read_persisted_format(&dir)?, Some((DEFAULT_SHARD_CNT, 1)));
-        let scope = shard_scope_ids(&dir)?;
-        verify_reopen(&cfg, roles, 3, "fd1-06-r0", &out.recorded)?;
-        verify_reopen(&cfg, roles, 4, "fd1-06-r0", &out.recorded)?;
-        assert_eq!(shard_scope_ids(&dir)?, scope);
-        assert_conflict_rejected(&dir, &cfg, roles, 4)?;
-      }
-      1 => {
-        // Interrupt right after the first publication, before any KV data exists.
-        fs::create_dir_all(dir.join("obj-core-0"))?;
-        publish_format_record(&dir, DEFAULT_SHARD_CNT, ROUTE_ALG_MEMENTO_V1)?;
-        let mut cfg = fixture_cfg(&dir, free_peer_block()?)?;
-        let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])?;
-        assert_conflict_rejected(&dir, &cfg, roles, 3)?;
-        cfg.node.shard_count = None;
-        let out = write_keys(&cfg, roles, 2, "fd1-06-r1", &[2])?;
-        verify_reopen(&cfg, roles, 3, "fd1-06-r1", &out.recorded)?;
-        assert_eq!(read_persisted_format(&dir)?, Some((DEFAULT_SHARD_CNT, 1)));
-      }
-      _ => {
-        // Explicit consensus node exercises `M_TOPO_INIT_FORMAT` against its witness.
-        let mut cfg = fixture_cfg(&dir, free_peer_block()?)?;
-        cfg.node.enabled_role_li = vec![
-          NodeRole::Sql,
-          NodeRole::Kv,
-          NodeRole::Obj,
-          NodeRole::Consensus,
-        ];
-        let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])?;
-        assert!(roles.consensus);
-        let out = write_keys(&cfg, roles, 2, "fd1-06-r2", &[3])?;
-        assert_eq!(out.recorded.first().map(|r| r.2), Some(3));
-        assert_eq!(read_persisted_format(&dir)?, Some((DEFAULT_SHARD_CNT, 1)));
-        verify_reopen(&cfg, roles, 2, "fd1-06-r2", &out.recorded)?;
-        assert_conflict_rejected(&dir, &cfg, roles, 4)?;
-      }
-    }
-    let _ = fs::remove_dir_all(&dir);
-  }
+  // Round 0: interrupt before the first publication; empty earlier boot dirs are not KV data.
+  let (dir, cfg, roles) = open_fixture("interrupt0")?;
+  fs::create_dir_all(dir.join("obj-core-0"))?;
+  fs::create_dir_all(dir.join("witness-node-1"))?;
+  let out = write_keys(&cfg, roles, 2, "fd1-06-r0", &[1])?;
+  assert_format(&dir, DEFAULT_SHARD_CNT)?;
+  let scope = shard_scope_ids(&dir)?;
+  verify_reopen(&cfg, roles, 3, "fd1-06-r0", &out.recorded)?;
+  verify_reopen(&cfg, roles, 4, "fd1-06-r0", &out.recorded)?;
+  assert_eq!(shard_scope_ids(&dir)?, scope);
+  assert_conflict_rejected(&dir, &cfg, roles, 4)?;
+  let _ = fs::remove_dir_all(&dir);
+
+  // Round 1: interrupt right after the first publication, before any KV data exists.
+  let (dir, mut cfg, roles) = open_fixture("interrupt1")?;
+  fs::create_dir_all(dir.join("obj-core-0"))?;
+  publish_format_record(&dir, DEFAULT_SHARD_CNT, ROUTE_ALG_MEMENTO_V1)?;
+  assert_conflict_rejected(&dir, &cfg, roles, 3)?;
+  cfg.node.shard_count = None;
+  let out = write_keys(&cfg, roles, 2, "fd1-06-r1", &[2])?;
+  verify_reopen(&cfg, roles, 3, "fd1-06-r1", &out.recorded)?;
+  assert_format(&dir, DEFAULT_SHARD_CNT)?;
+  let _ = fs::remove_dir_all(&dir);
+
+  // Round 2: explicit consensus node exercises `M_TOPO_INIT_FORMAT` against its witness.
+  let dir = unique_dir("interrupt2")?;
+  let mut cfg = fixture_cfg(&dir, free_peer_block()?)?;
+  cfg.node.enabled_role_li = vec![
+    NodeRole::Sql,
+    NodeRole::Kv,
+    NodeRole::Obj,
+    NodeRole::Consensus,
+  ];
+  let roles = resolve_roles(&cfg)?;
+  assert!(roles.consensus);
+  let out = write_keys(&cfg, roles, 2, "fd1-06-r2", &[3])?;
+  assert_eq!(out.recorded.first().map(|r| r.2), Some(3));
+  assert_format(&dir, DEFAULT_SHARD_CNT)?;
+  verify_reopen(&cfg, roles, 2, "fd1-06-r2", &out.recorded)?;
+  assert_conflict_rejected(&dir, &cfg, roles, 4)?;
+  let _ = fs::remove_dir_all(&dir);
 
   // Existing KV data without its authoritative shard format record fails closed.
-  let dir = unique_dir("missing_fmt")?;
-  let cfg = fixture_cfg(&dir, free_peer_block()?)?;
-  let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])?;
+  let (dir, cfg, roles) = open_fixture("missing_fmt")?;
   let out = write_keys(&cfg, roles, 2, "fd1-06-m", &[0, 5])?;
   assert_eq!(out.recorded.len(), 2);
   remove_format_record(&dir)?;
@@ -703,10 +706,7 @@ fn fd1_06_interrupted_format_publication_and_missing_metadata_fail_closed() -> T
   for sc in [None, Some(DEFAULT_SHARD_CNT)] {
     let mut bad = cfg.clone();
     bad.node.shard_count = sc;
-    let err = match run_node(&bad, roles, 1, CoreTask::Idle) {
-      Ok(_) => return Err("missing metadata must fail".into()),
-      Err(err) => err,
-    };
+    let err = run_idle_err(&bad, roles, "missing metadata must fail")?;
     assert_format_conflict(&err, &format!("missing metadata shard_count={sc:?}"))?;
     assert_eq!(shard_object_keys(&dir)?, before);
   }
@@ -732,34 +732,28 @@ fn fd1_06_multinode_consensus_inherits_committed_non_default_shard_cnt() -> Test
   wait_ready(w_admin, None)?;
 
   // Node 2 commits the non-default 3-shard format and writes a key in virtual shard 2.
-  let (mut cfg2, _) = node_cfg(&d2, 2, vec![NodeRole::Obj, NodeRole::Kv])?;
+  let mut cfg2 = kv_join_cfg(&d2, 2, w_addr)?;
   cfg2.node.shard_count = Some(3);
   cfg2.node.init_shard_li = Some(vec![0, 1, 2]);
-  cfg2.node.consensus_peer_li = vec![(1, w_addr)];
-  let roles2 = validate_node_roles(&cfg2, CompiledRoleMask::current(), &[])?;
+  let roles2 = resolve_roles(&cfg2)?;
   let out2 = write_keys(&cfg2, roles2, 1, JOIN_PREFIX, &[2])?;
   assert_eq!(out2.recorded.len(), 1);
   assert_eq!(out2.recorded[0].2, 2);
-  assert_eq!(read_persisted_format(&d2)?, Some((3, ROUTE_ALG_MEMENTO_V1)));
+  assert_format(&d2, 3)?;
 
   // Node 3 joins with requested_shard_count = 0 and inherits the committed format
   // instead of falling back to the 64-shard default.
-  let (mut cfg3, _) = node_cfg(&d3, 3, vec![NodeRole::Obj, NodeRole::Kv])?;
+  let mut cfg3 = kv_join_cfg(&d3, 3, w_addr)?;
   cfg3.node.init_shard_li = Some(Vec::new());
-  cfg3.node.consensus_peer_li = vec![(1, w_addr)];
-  let roles3 = validate_node_roles(&cfg3, CompiledRoleMask::current(), &[])?;
+  let roles3 = resolve_roles(&cfg3)?;
   run_node(&cfg3, roles3, 1, CoreTask::Idle)?;
-  assert_eq!(read_persisted_format(&d3)?, Some((3, ROUTE_ALG_MEMENTO_V1)));
+  assert_format(&d3, 3)?;
 
   // Node 4 requests a conflicting format and is rejected before ready.
-  let (mut cfg4, _) = node_cfg(&d4, 4, vec![NodeRole::Obj, NodeRole::Kv])?;
+  let mut cfg4 = kv_join_cfg(&d4, 4, w_addr)?;
   cfg4.node.shard_count = Some(5);
-  cfg4.node.consensus_peer_li = vec![(1, w_addr)];
-  let roles4 = validate_node_roles(&cfg4, CompiledRoleMask::current(), &[])?;
-  let err = match run_node(&cfg4, roles4, 1, CoreTask::Idle) {
-    Ok(_) => return Err("conflicting join must fail".into()),
-    Err(err) => err,
-  };
+  let roles4 = resolve_roles(&cfg4)?;
+  let err = run_idle_err(&cfg4, roles4, "conflicting join must fail")?;
   assert_format_conflict(&err, "multinode join shard_count=5")?;
   assert!(read_persisted_format(&d4)?.is_none(), "join wrote format");
   assert!(shard_object_keys(&d4)?.is_empty(), "join wrote shards");
@@ -778,11 +772,12 @@ fn fd1_06_distributed_node_without_advertise_endpoint_rejects_startup() -> TestR
   cfg.node.peer_listen = None;
   cfg.dir_services.advertise_endpoint_li = None;
   cfg.node.consensus_peer_li = vec![(1, SocketAddr::new(peer_base.ip(), peer_base.port() + 2))];
-  let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])?;
-  let err = match run_node(&cfg, roles, 1, CoreTask::Idle) {
-    Ok(_) => return Err("distributed KV node without advertise endpoint must fail".into()),
-    Err(err) => err,
-  };
+  let roles = resolve_roles(&cfg)?;
+  let err = run_idle_err(
+    &cfg,
+    roles,
+    "distributed KV node without advertise endpoint must fail",
+  )?;
   if !err.contains("advertise_endpoint_li or peer_listen") {
     return Err(format!("unexpected missing advertise endpoint error: {err}").into());
   }

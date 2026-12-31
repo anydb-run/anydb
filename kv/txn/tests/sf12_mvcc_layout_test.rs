@@ -43,6 +43,59 @@ use hlc_clock::{HlcClock, HlcTs, WallClock};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
+fn big_composite_key() -> Vec<u8> {
+  [
+    b"z/cmp\x00".as_slice(),
+    &[0_u8; 16],
+    &[0xFF_u8; 16],
+    &[0x5A_u8; 122],
+  ]
+  .concat()
+}
+
+fn edge_corpus() -> Vec<(Vec<u8>, Vec<u8>)> {
+  vec![
+    (vec![0], b"v-z1".to_vec()),
+    (vec![0; 13], b"v-z13".to_vec()),
+    (vec![0x00, 0x02, 0, 0, 0, 0, 0, 0, 0, 1], b"v-pfx2".to_vec()),
+    (
+      vec![0x00, 0x04, 0, 0, b'T', b'X', b'N', b'F', b'L', b'R'],
+      b"v-flr".to_vec(),
+    ),
+    (b"a".to_vec(), b"v-a-1".to_vec()),
+    (b"a\x00".to_vec(), b"v-a0-1".to_vec()),
+    (b"a\x00\x00".to_vec(), b"v-a00".to_vec()),
+    (b"ab".to_vec(), b"v-ab".to_vec()),
+    (b"k\x00\x00\x00".to_vec(), b"v-k000".to_vec()),
+    (big_composite_key(), b"v-comp".to_vec()),
+  ]
+}
+
+fn put_item(key: Vec<u8>, val: Vec<u8>) -> WriteItem {
+  WriteItem {
+    key,
+    op: WriteOp::Put(val),
+    cond: WriteCond::None,
+  }
+}
+
+async fn scan_pairs(
+  store: &LsmKvStore<CountingObjStore, SharedWallClock, hio::PlatDriver>,
+  start: &[u8],
+  end: &[u8],
+  limit: usize,
+  ts: HlcTs,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, KvErr> {
+  Ok(
+    store
+      .scan(&KeyRange::forward(start, end, limit), Some(ts), None)
+      .await?
+      .into_iter()
+      .map(|p| (p.key, p.val))
+      .collect(),
+  )
+}
+
 #[derive(Clone)]
 struct SharedWallClock(Rc<Cell<u64>>);
 
@@ -238,17 +291,12 @@ async fn sf12_colocated_point_lookup_reads_single_block_and_respects_newer_inten
   // Populate multiple keys so SST contains >1 data block, then flush to object store.
   let mut items = Vec::with_capacity(120);
   for i in 0..120_u16 {
-    items.push(WriteItem {
-      key: format!("a/pad/{i:04}").into_bytes(),
-      op: WriteOp::Put(vec![0xAB_u8; 256]),
-      cond: WriteCond::None,
-    });
+    items.push(put_item(
+      format!("a/pad/{i:04}").into_bytes(),
+      vec![0xAB_u8; 256],
+    ));
   }
-  items.push(WriteItem {
-    key: b"z/target".to_vec(),
-    op: WriteOp::Put(b"steady-val".to_vec()),
-    cond: WriteCond::None,
-  });
+  items.push(put_item(b"z/target".to_vec(), b"steady-val".to_vec()));
   let commit_ts = store1.write_batch(&[fence], &items, None).await?;
   shard1.flush().await?;
   shard1.close().await?;
@@ -350,16 +398,8 @@ async fn sf12_scan_intents_page_skips_colocated_data_versions_and_inlines_short_
       .write_batch(
         &[fence],
         &[
-          WriteItem {
-            key: b"k/02_mid".to_vec(),
-            op: WriteOp::Put(vec![round; 8]),
-            cond: WriteCond::None,
-          },
-          WriteItem {
-            key: b"k/03_mid".to_vec(),
-            op: WriteOp::Put(vec![round; 8]),
-            cond: WriteCond::None,
-          },
+          put_item(b"k/02_mid".to_vec(), vec![round; 8]),
+          put_item(b"k/03_mid".to_vec(), vec![round; 8]),
         ],
         None,
       )
@@ -532,27 +572,9 @@ fn sf12_edge_keys_adjacent_kinds_and_corrupt_tail_rejection() {
   let domain = FilterKeyDomain::UserKeyPrefix;
   let ts_hi = HlcTs::new(500_000, 9);
   let ts_lo = HlcTs::new(100_000, 2);
-  let big_composite: Vec<u8> = [
-    b"z/cmp\x00".as_slice(),
-    &[0_u8; 16],
-    &[0xFF_u8; 16],
-    &[0x5A_u8; 122],
-  ]
-  .concat();
-  assert_eq!(big_composite.len(), 160);
-  let sample_keys: Vec<Vec<u8>> = vec![
-    vec![],
-    vec![0],
-    vec![0; 13],
-    vec![0x00, 0x02, 0, 0, 0, 0, 0, 0, 0, 1],
-    vec![0x00, 0x04, 0, 0, b'T', b'X', b'N', b'F', b'L', b'R'],
-    b"a".to_vec(),
-    b"a\x00".to_vec(),
-    b"a\x00\x00".to_vec(),
-    b"ab".to_vec(),
-    b"k\x00\x00\x00".to_vec(),
-    big_composite.clone(),
-  ];
+  assert_eq!(big_composite_key().len(), 160);
+  let mut sample_keys: Vec<Vec<u8>> = vec![vec![]];
+  sample_keys.extend(edge_corpus().into_iter().map(|(k, _)| k));
 
   // Build keys in strict logical oracle order and verify domain cmp_keys matches bit-for-bit.
   type KeyOracle = (Vec<u8>, u8, u64, u32);
@@ -652,34 +674,9 @@ fn sf12_edge_keys_adjacent_kinds_and_corrupt_tail_rejection() {
 
 #[hio::test]
 async fn sf12_reopen_point_lookup_range_oracle_and_three_round_determinism() -> TestResult {
-  let big_comp: Vec<u8> = [
-    b"z/cmp\x00".as_slice(),
-    &[0_u8; 16],
-    &[0xFF_u8; 16],
-    &[0x5A_u8; 122],
-  ]
-  .concat();
-  let corpus: Vec<(Vec<u8>, Vec<u8>)> = vec![
-    (vec![0], b"v-z1".to_vec()),
-    (vec![0; 13], b"v-z13".to_vec()),
-    (vec![0x00, 0x02, 0, 0, 0, 0, 0, 0, 0, 1], b"v-pfx2".to_vec()),
-    (
-      vec![0x00, 0x04, 0, 0, b'T', b'X', b'N', b'F', b'L', b'R'],
-      b"v-flr".to_vec(),
-    ),
-    (b"a".to_vec(), b"v-a-1".to_vec()),
-    (b"a\x00".to_vec(), b"v-a0-1".to_vec()),
-    (b"a\x00\x00".to_vec(), b"v-a00".to_vec()),
-    (b"ab".to_vec(), b"v-ab".to_vec()),
-    (b"k\x00\x00\x00".to_vec(), b"v-k000".to_vec()),
-    (big_comp.clone(), b"v-comp".to_vec()),
-  ];
+  let big_comp = big_composite_key();
+  let corpus = edge_corpus();
   let mut baseline: Option<Vec<(Vec<u8>, Vec<u8>)>> = None;
-  let mk_put = |key: Vec<u8>, val: Vec<u8>| WriteItem {
-    key,
-    op: WriteOp::Put(val),
-    cond: WriteCond::None,
-  };
   for round in 0..3_u8 {
     let mem = MemObjStore::new();
     let obj = CountingObjStore::new(mem.clone());
@@ -695,7 +692,7 @@ async fn sf12_reopen_point_lookup_range_oracle_and_three_round_determinism() -> 
     }
     let batch1: Vec<WriteItem> = oracle_t1
       .iter()
-      .map(|(k, v)| mk_put(k.clone(), v.clone()))
+      .map(|(k, v)| put_item(k.clone(), v.clone()))
       .collect();
     let ts1 = store1.write_batch(&[fence], &batch1, None).await?;
 
@@ -708,7 +705,7 @@ async fn sf12_reopen_point_lookup_range_oracle_and_three_round_determinism() -> 
     for (k, v) in &updates {
       oracle_t2.insert(k.clone(), v.clone());
     }
-    let batch2: Vec<WriteItem> = updates.into_iter().map(|(k, v)| mk_put(k, v)).collect();
+    let batch2: Vec<WriteItem> = updates.into_iter().map(|(k, v)| put_item(k, v)).collect();
     let ts2 = store1.write_batch(&[fence], &batch2, None).await?;
 
     // Commit a durable 2PC decision sharing the [0x00, 0x02] prefix before reopen.
@@ -763,19 +760,9 @@ async fn sf12_reopen_point_lookup_range_oracle_and_three_round_determinism() -> 
       Some(b"v-a-2".to_vec())
     );
 
-    let full_rows: Vec<(Vec<u8>, Vec<u8>)> = store2
-      .scan(&KeyRange::forward(b"", b"\xfe", 256), Some(c_ts), None)
-      .await?
-      .into_iter()
-      .map(|p| (p.key, p.val))
-      .collect();
+    let full_rows = scan_pairs(&store2, b"", b"\xfe", 256, c_ts).await?;
     assert_eq!(full_rows, oracle_t2.into_iter().collect::<Vec<_>>());
-    let pfx_rows: Vec<(Vec<u8>, Vec<u8>)> = store2
-      .scan(&KeyRange::forward(b"a", b"a\x01", 32), Some(c_ts), None)
-      .await?
-      .into_iter()
-      .map(|p| (p.key, p.val))
-      .collect();
+    let pfx_rows = scan_pairs(&store2, b"a", b"a\x01", 32, c_ts).await?;
     assert_eq!(
       pfx_rows,
       [

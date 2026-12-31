@@ -4,6 +4,9 @@
 
 #[path = "role_assembly_test/common.rs"]
 mod common;
+#[cfg(feature = "role-obj")]
+#[path = "support/port_window.rs"]
+mod port_window;
 #[cfg(feature = "role-s3")]
 #[path = "role_assembly_test/s3_gateway.rs"]
 mod s3_gateway;

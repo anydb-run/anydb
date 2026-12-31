@@ -14,14 +14,18 @@ fn engine_mask_of(engine_id: EngineId) -> EngineMask {
   EngineMask::from_raw(1_u64 << engine_id.get())
 }
 
+struct TokenScope {
+  engine_mask: EngineMask,
+  cap_mask: CapMask,
+  resource_id: Option<ResourceId>,
+}
+
 async fn issue_scoped_token(
   plane: &TenantPlane<MemKvStore>,
   tenant_id: TenantId,
   principal_id: PrincipalId,
   label: &str,
-  engine_mask: EngineMask,
-  cap_mask: CapMask,
-  resource_id: Option<ResourceId>,
+  scope: TokenScope,
 ) -> Result<ApiTokenIssued, Error> {
   plane
     .issue_api_token(ApiTokenIssueReq {
@@ -32,9 +36,9 @@ async fn issue_scoped_token(
       caller_resource_id: None,
       principal_id: Some(principal_id),
       label,
-      engine_mask,
-      cap_mask,
-      resource_id,
+      engine_mask: scope.engine_mask,
+      cap_mask: scope.cap_mask,
+      resource_id: scope.resource_id,
       expires_ms: None,
     })
     .await
@@ -663,9 +667,11 @@ fn restricted_tenant_admin_lists_and_revokes_only_within_caller_scope() {
       child_id,
       admin_id,
       "broad",
-      EngineMask::ALL,
-      CapMask::TENANT_ADMIN,
-      None,
+      TokenScope {
+        engine_mask: EngineMask::ALL,
+        cap_mask: CapMask::TENANT_ADMIN,
+        resource_id: None,
+      },
     )
     .await
     .expect("broad token");
@@ -674,9 +680,11 @@ fn restricted_tenant_admin_lists_and_revokes_only_within_caller_scope() {
       child_id,
       admin_id,
       "allowed",
-      pg,
-      CapMask::TENANT_ADMIN,
-      Some(r7),
+      TokenScope {
+        engine_mask: pg,
+        cap_mask: CapMask::TENANT_ADMIN,
+        resource_id: Some(r7),
+      },
     )
     .await
     .expect("allowed token");
@@ -685,9 +693,11 @@ fn restricted_tenant_admin_lists_and_revokes_only_within_caller_scope() {
       child_id,
       admin_id,
       "wide-engine",
-      EngineMask::ALL,
-      CapMask::TENANT_ADMIN,
-      Some(r7),
+      TokenScope {
+        engine_mask: EngineMask::ALL,
+        cap_mask: CapMask::TENANT_ADMIN,
+        resource_id: Some(r7),
+      },
     )
     .await
     .expect("wide engine token");
@@ -696,9 +706,11 @@ fn restricted_tenant_admin_lists_and_revokes_only_within_caller_scope() {
       child_id,
       admin_id,
       "other-resource",
-      pg,
-      CapMask::TENANT_ADMIN,
-      Some(r8),
+      TokenScope {
+        engine_mask: pg,
+        cap_mask: CapMask::TENANT_ADMIN,
+        resource_id: Some(r8),
+      },
     )
     .await
     .expect("other resource token");
@@ -707,9 +719,11 @@ fn restricted_tenant_admin_lists_and_revokes_only_within_caller_scope() {
       child_id,
       admin_id,
       "high-cap",
-      pg,
-      CapMask::from_raw(CAP_TENANT_ADMIN | 1),
-      Some(r7),
+      TokenScope {
+        engine_mask: pg,
+        cap_mask: CapMask::from_raw(CAP_TENANT_ADMIN | 1),
+        resource_id: Some(r7),
+      },
     )
     .await
     .expect("high cap token");

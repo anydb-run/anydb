@@ -17,10 +17,9 @@ use anydb_spi_type::NetClass;
 use clap_args::clap::{ArgMatches, Command};
 pub use resolve::read_optional_nt_text;
 use resolve::{
-  DnsServiceDirCfg, MailServiceDirCfg, check_dns_dir_cfg, check_mail_dir_cfg, cli_bool, invalid,
-  is_section_enabled, parse_optional_nt_default, read_nt_file, read_optional_nt,
-  resolve_compact_section, resolve_cron_section, resolve_node_tls, resolve_s3_section,
-  resolve_section_tls, resolve_worker_section, valkey_dir_to_file,
+  check_dns_nt_text, check_mail_nt_text, cli_bool, invalid, is_section_enabled, read_nt_file,
+  read_optional_nt, resolve_compact_section, resolve_cron_section, resolve_node_tls,
+  resolve_s3_section, resolve_section_tls, resolve_worker_section, valkey_dir_to_file,
 };
 
 use super::{
@@ -74,17 +73,11 @@ pub fn load_dir_cfg(conf_dir: &Path) -> Result<ConfDirCfg> {
   let dns_nt = read_optional_nt_text(&conf_dir.join("dns.nt"), "dns.nt")?;
   let mail_nt = read_optional_nt_text(&conf_dir.join("mail.nt"), "mail.nt")?;
   let has_dns = match dns_nt.as_deref() {
-    Some(text) => {
-      let dns: DnsServiceDirCfg = parse_optional_nt_default(text, "dns.nt")?;
-      check_dns_dir_cfg(&dns)
-    }
+    Some(text) => check_dns_nt_text(text)?,
     None => false,
   };
   let has_mail = match mail_nt.as_deref() {
-    Some(text) => {
-      let mail: MailServiceDirCfg = parse_optional_nt_default(text, "mail.nt")?;
-      check_mail_dir_cfg(&mail)?
-    }
+    Some(text) => check_mail_nt_text(text)?,
     None => false,
   };
   Ok(ConfDirCfg {
@@ -181,6 +174,9 @@ pub(crate) fn assemble_dir_cfg(
   #[cfg(feature = "quic-mtls")]
   let peer_mtls = raw.node.resolve_peer_mtls(true).map_err(rt_to_invalid)?;
   let node_id = raw.node.parse_node_id_u32().map_err(rt_to_invalid)?;
+  if node_id == Some(0) {
+    return Err(invalid("node.nt node_id must be greater than zero"));
+  }
   if let Some(raw_cli) = text(matches, "peer-listen") {
     let cli_addr = parse_addr(raw_cli, "peer-listen")?;
     if !peer_listen_li.contains(&cli_addr) {
@@ -325,6 +321,13 @@ pub(crate) fn assemble_dir_cfg(
   if consensus.heartbeat_ms == Some(0) {
     return Err(invalid(
       "node.nt consensus.heartbeat_ms must be greater than zero",
+    ));
+  }
+  if let (Some(lease_ttl_ms), Some(heartbeat_ms)) = (consensus.lease_ttl_ms, consensus.heartbeat_ms)
+    && lease_ttl_ms <= heartbeat_ms
+  {
+    return Err(invalid(
+      "node.nt consensus.lease_ttl_ms must exceed consensus.heartbeat_ms",
     ));
   }
   let mut consensus_peer_li = consensus.consensus_peer_li.unwrap_or_default();

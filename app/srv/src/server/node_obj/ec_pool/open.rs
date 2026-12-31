@@ -51,6 +51,8 @@ use crate::{
 const EC_METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 const DEGRADED_PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TOPO_HEAD_KEY: &str = "sys/pool/topo/head";
+const VER_EPOCH_KEY: &str = "sys/pool/ver/epoch";
+const STATS_AUX_KEY: &str = "sys/pool/stats/aux";
 
 type GatheredEcDrives = (
   Vec<Vec<DriveSpec<SlotStore>>>,
@@ -268,14 +270,97 @@ pub(in super::super) async fn cold_start_backoff(
   attempt: usize,
   stop: &Shutdown,
 ) -> Result<()> {
-  const MIN_DELAY_US: u64 = 10_000;
-  const MAX_DELAY_US: u64 = 80_000;
-  let attempt_u32 = u32::try_from(attempt).unwrap_or(u32::MAX);
-  let delay_us = equal_jitter_us(MIN_DELAY_US, MAX_DELAY_US, attempt_u32, writer_id);
+  const BASE_DELAY_US: u64 = 25_000;
+  const CAP_DELAY_US: u64 = 2_000_000;
+  // Shift attempt by 1 so attempt 0 also draws per-writer jitter instead of a fixed base delay.
+  let exp_attempt = u32::try_from(attempt).unwrap_or(u32::MAX).saturating_add(1);
+  let delay_us = equal_jitter_us(BASE_DELAY_US, CAP_DELAY_US, exp_attempt, writer_id);
   if sleep_stop(Some(stop), Duration::from_micros(delay_us)).await {
     return Err(Error::Stopped);
   }
   Ok(())
+}
+
+async fn stagger_degraded_cold_start(
+  host_drive_li: &[Vec<DriveSpec<SlotStore>>],
+  degraded_endpoints: &[Box<str>],
+  offline_peer_addrs: &HashSet<SocketAddr>,
+  writer_id: u64,
+  stop: &Shutdown,
+) -> Result<()> {
+  const STAGGER_STEP_US: u64 = 75_000;
+  const STAGGER_MAX_SLOTS: usize = 16;
+  const STAGGER_JITTER_US: u64 = 15_000;
+  let degraded_set: HashSet<&str> = degraded_endpoints.iter().map(Box::as_ref).collect();
+  let mut online_rank = 0_usize;
+  let mut self_rank = None;
+  for host in host_drive_li {
+    let is_self = host
+      .iter()
+      .any(|d| matches!(d.store.store, NodeObjDrive::Local(_)));
+    if is_self {
+      self_rank = Some(online_rank);
+      break;
+    }
+    let is_online = host.iter().any(|d| {
+      !degraded_set.contains(d.endpoint.as_ref())
+        && d
+          .store
+          .locator
+          .remote_addr
+          .parse::<SocketAddr>()
+          .is_ok_and(|addr| !offline_peer_addrs.contains(&addr))
+    });
+    if is_online {
+      online_rank += 1;
+    }
+  }
+  let rank = self_rank.unwrap_or_else(|| (hash64(&writer_id) as usize) % STAGGER_MAX_SLOTS);
+  let slot = u64::try_from(rank % STAGGER_MAX_SLOTS).unwrap_or(0);
+  let wrap_offset = u64::try_from((rank / STAGGER_MAX_SLOTS) % 4)
+    .unwrap_or(0)
+    .saturating_mul(18_000);
+  let jitter_us = wrap_offset.saturating_add(hash64(&writer_id) % STAGGER_JITTER_US);
+  let delay_us = slot
+    .saturating_mul(STAGGER_STEP_US)
+    .saturating_add(jitter_us);
+  if stop.hit() {
+    return Err(Error::Stopped);
+  }
+  if delay_us > 0 && sleep_stop(Some(stop), Duration::from_micros(delay_us)).await {
+    return Err(Error::Stopped);
+  }
+  Ok(())
+}
+
+async fn sync_meta_key_all(
+  meta_store: &NodePoolMetaStore,
+  raw_key: &str,
+  writer_id: u64,
+  stop: &Shutdown,
+) -> Result<()> {
+  const MAX_SYNC_ATTEMPTS: usize = 8;
+  let key = ObjKey::parse(raw_key)
+    .map_err(|err| Error::Server(format!("invalid metadata key `{raw_key}`: {err}")))?;
+  for attempt in 0..MAX_SYNC_ATTEMPTS {
+    if stop.hit() {
+      return Err(Error::Stopped);
+    }
+    match meta_store.sync_committed_all(&key).await {
+      Ok(()) => return Ok(()),
+      Err(ref err) if is_transient_cold_start_err(err) && attempt + 1 < MAX_SYNC_ATTEMPTS => {
+        cold_start_backoff(writer_id, attempt, stop).await?;
+      }
+      Err(err) => {
+        return Err(Error::Server(format!(
+          "sync `{raw_key}` replicas failed: {err}"
+        )));
+      }
+    }
+  }
+  Err(Error::Server(format!(
+    "sync `{raw_key}` replicas failed after concurrent retries"
+  )))
 }
 
 type ResolvedEcLayout = (
@@ -392,6 +477,14 @@ pub(in super::super) async fn open_persisted_ec_pool(
   let allow_degraded = cfg.node.raw_init.is_none() && has_local_ec_marker(local_drives).await;
   let (mut host_drive_li, mut peer_conns, peer_connect_err) =
     gather_cluster_ec_drives(cfg, core_idx, local_drives, stop, allow_degraded).await?;
+  // Snapshot only live connected remote drives before `resolve_degraded` injects
+  // disconnected placeholders for offline peers.
+  let connected_remote_drives: Vec<([u8; 16], NodeObjDrive)> = host_drive_li
+    .iter()
+    .flatten()
+    .filter(|drive| !matches!(drive.store.store, NodeObjDrive::Local(_)))
+    .map(|drive| (drive.store.uuid, drive.store.store.clone()))
+    .collect();
   let is_degraded = peer_connect_err.is_some();
   let offline_peer_addrs: HashSet<SocketAddr> = if is_degraded {
     let self_addrs = self_obj_addrs(cfg);
@@ -423,6 +516,7 @@ pub(in super::super) async fn open_persisted_ec_pool(
         core_idx,
         config: &group,
         writer: writer_id,
+        offline_peer_addrs: &offline_peer_addrs,
       };
       replicas::resolve_degraded(&mut dctx)
         .await
@@ -549,20 +643,30 @@ pub(in super::super) async fn open_persisted_ec_pool(
   profile.data_cnt = ec_k;
   profile.parity_cnt = ec_m;
   let initial_pool_cfg = PoolCfg::new(PoolId(1), profile, 100, sets);
-  let resolver = Rc::new(PoolDriveResolver::new(
-    cfg,
-    core_idx,
-    local_drives,
-    &peer_conns,
-    stop,
-  ));
+  let resolver = Rc::new(
+    PoolDriveResolver::new(cfg, core_idx, local_drives, &peer_conns, stop)
+      .with_remote_drives(connected_remote_drives),
+  );
 
   const MAX_OPEN_ATTEMPTS: usize = 12;
+  const DEGRADED_BACKOFF_START_ATTEMPT: usize = 2;
   if is_degraded {
-    // Stagger surviving nodes leaving the degraded connect barrier so they do not
-    // collide simultaneously on `sys/pool/ver/epoch`.
-    cold_start_backoff(writer_id, 0, stop).await?;
+    // Stagger surviving nodes leaving the degraded connect barrier by deterministic online rank
+    // so they do not collide simultaneously on `sys/pool/ver/epoch`.
+    stagger_degraded_cold_start(
+      &host_drive_li,
+      &degraded_endpoints,
+      &offline_peer_addrs,
+      writer_id,
+      stop,
+    )
+    .await?;
   }
+  let backoff_offset = if is_degraded {
+    DEGRADED_BACKOFF_START_ATTEMPT
+  } else {
+    0
+  };
   for attempt in 0..MAX_OPEN_ATTEMPTS {
     if stop.hit() {
       return Err(Error::Stopped);
@@ -645,20 +749,18 @@ pub(in super::super) async fn open_persisted_ec_pool(
           shutdown: Some(stop.clone()),
         };
         if !is_degraded {
-          // Ensure all online metadata replicas durably hold PECL and PTOP before
-          // reporting a healthy boot, so losing any quorum minority keeps metadata readable.
-          if let Ok(key) = ObjKey::parse(POOL_LAYOUT_KEY) {
-            let _ = meta_store.sync_committed_all(&key).await;
-          }
-          if let Ok(key) = ObjKey::parse(TOPO_HEAD_KEY) {
-            let _ = meta_store.sync_committed_all(&key).await;
-          }
+          // Ensure all online metadata replicas durably hold PECL, PTOP, and
+          // epoch/stats metadata before reporting a healthy boot, so losing any
+          // quorum minority keeps metadata readable.
+          sync_meta_key_all(&meta_store, POOL_LAYOUT_KEY, writer_id, stop).await?;
+          sync_meta_key_all(&meta_store, TOPO_HEAD_KEY, writer_id, stop).await?;
           let cluster_gen = cluster.generation();
-          if cluster_gen > 0
-            && let Ok(key) = ObjKey::parse(&format!("sys/pool/topo/g/{cluster_gen:016x}"))
-          {
-            let _ = meta_store.sync_committed_all(&key).await;
+          if cluster_gen > 0 {
+            let gen_key = format!("sys/pool/topo/g/{cluster_gen:016x}");
+            sync_meta_key_all(&meta_store, &gen_key, writer_id, stop).await?;
           }
+          sync_meta_key_all(&meta_store, VER_EPOCH_KEY, writer_id, stop).await?;
+          sync_meta_key_all(&meta_store, STATS_AUX_KEY, writer_id, stop).await?;
         }
         return Ok(OpenedEcPool {
           pool: cluster,
@@ -670,12 +772,12 @@ pub(in super::super) async fn open_persisted_ec_pool(
         });
       }
       Err(PoolErr::StaleTicket) if attempt + 1 < MAX_OPEN_ATTEMPTS => {
-        cold_start_backoff(writer_id, attempt, stop).await?
+        cold_start_backoff(writer_id, attempt + backoff_offset, stop).await?
       }
       Err(PoolErr::Obj(ref oerr))
         if is_transient_cold_start_err(oerr) && attempt + 1 < MAX_OPEN_ATTEMPTS =>
       {
-        cold_start_backoff(writer_id, attempt, stop).await?;
+        cold_start_backoff(writer_id, attempt + backoff_offset, stop).await?;
       }
       Err(err) => return Err(Error::Invalid(format!("PoolCluster open failed: {err}"))),
     }

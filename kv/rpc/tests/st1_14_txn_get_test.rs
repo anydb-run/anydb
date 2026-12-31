@@ -216,15 +216,26 @@ async fn scan_baseline(
   Ok((TXN_GET_OK, false, Vec::new()))
 }
 
-async fn commit_one(
-  store: &ShardKvStore<CountingObj, hio::PlatDriver, SharedWallClock>,
-  epoch: Epoch,
+struct CommitEntry<'a> {
   txn_id: u64,
   start_ms: u64,
   commit_ms: u64,
-  key: &[u8],
-  val: &[u8],
+  key: &'a [u8],
+  val: &'a [u8],
+}
+
+async fn commit_one(
+  store: &ShardKvStore<CountingObj, hio::PlatDriver, SharedWallClock>,
+  epoch: Epoch,
+  entry: CommitEntry<'_>,
 ) -> TestResult {
+  let CommitEntry {
+    txn_id,
+    start_ms,
+    commit_ms,
+    key,
+    val,
+  } = entry;
   let start = HlcTs::new(start_ms, 0);
   store
     .txn_prepare(
@@ -272,14 +283,58 @@ async fn st1_14_txn_get_preserves_point_hints_and_matches_unfiltered_scan() -> T
   let engine = mgr.engine_live(SHARD)?;
   assert_eq!(engine.key_domain(), FilterKeyDomain::UserKeyPrefix);
 
-  commit_one(&store, grant.epoch, 1, 10_050, 10_100, b"a", b"va_100").await?;
+  commit_one(
+    &store,
+    grant.epoch,
+    CommitEntry {
+      txn_id: 1,
+      start_ms: 10_050,
+      commit_ms: 10_100,
+      key: b"a",
+      val: b"va_100",
+    },
+  )
+  .await?;
   flush_padded_sst(&engine, 1).await?;
 
-  commit_one(&store, grant.epoch, 2, 10_250, 10_300, b"a", b"va_300").await?;
+  commit_one(
+    &store,
+    grant.epoch,
+    CommitEntry {
+      txn_id: 2,
+      start_ms: 10_250,
+      commit_ms: 10_300,
+      key: b"a",
+      val: b"va_300",
+    },
+  )
+  .await?;
   flush_padded_sst(&engine, 2).await?;
 
-  commit_one(&store, grant.epoch, 3, 10_150, 10_200, b"a\0", b"va0_200").await?;
-  commit_one(&store, grant.epoch, 4, 10_170, 10_220, b"ab", b"vab_220").await?;
+  commit_one(
+    &store,
+    grant.epoch,
+    CommitEntry {
+      txn_id: 3,
+      start_ms: 10_150,
+      commit_ms: 10_200,
+      key: b"a\0",
+      val: b"va0_200",
+    },
+  )
+  .await?;
+  commit_one(
+    &store,
+    grant.epoch,
+    CommitEntry {
+      txn_id: 4,
+      start_ms: 10_170,
+      commit_ms: 10_220,
+      key: b"ab",
+      val: b"vab_220",
+    },
+  )
+  .await?;
   flush_padded_sst(&engine, 3).await?;
 
   store

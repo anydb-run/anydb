@@ -531,11 +531,6 @@ impl<B: KvStore> TableScanExec<B> {
             prepared
               .decode_slot_li(&self.projection, &rest_slot_li, &mut row)
               .map_err(Error::from)?;
-            if !self.runtime_filter_li.is_empty()
-              && !probe_filter_matches_row(&self.runtime_filter_li, &row)
-            {
-              continue;
-            }
             hit_li.push(row);
             if hit_li.len() >= remaining_lim {
               break;
@@ -588,7 +583,6 @@ impl<B: KvStore> TableScanExec<B> {
               .map_err(Error::from)?
           }
         };
-        let slot_li_cloned = slot_li.clone();
         let page_cnt = pair_li.len();
         let last_key = pair_li.last().map(|(key, _)| key.clone());
         let mut hit_limit = false;
@@ -599,7 +593,7 @@ impl<B: KvStore> TableScanExec<B> {
             row.resize(total_len, OwnedDatum::Null);
             for (sys_idx, sys) in self.sys_col_li.iter().enumerate() {
               let slot = user_len.saturating_add(sys_idx);
-              if slot_li_cloned.contains(&slot) {
+              if slot_li.contains(&slot) {
                 row[slot] = match sys {
                   SystemColumn::TableOid => OwnedDatum::Oid(oid),
                   // `xmin` requests never take this sparse path.

@@ -21,6 +21,7 @@ const VER_EPOCH_KEY: &str = "sys/pool/ver/epoch";
 const VER_EPOCH_LOCK_KEY: &str = "__sys_ver_epoch__";
 const STATS_FLUSH_LOCK_KEY: &str = "__sys_stats_flush__";
 const CAS_RETRY_MAX: u32 = 64;
+const UNRESOLVED_PREPARE_RETRY_MAX: u32 = 16;
 
 async fn cas_retry_pause(attempt: u32) -> PoolResult<()> {
   cas_backoff_wait(attempt, None)
@@ -454,6 +455,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
     let meta = self.state.borrow().meta_store.clone();
     let epoch_key = ObjKey::parse(VER_EPOCH_KEY)?;
+    let mut unresolved_retries = 0_u32;
     for attempt in 0..CAS_RETRY_MAX {
       let (next_epoch, cond) = match meta.get(&epoch_key).await {
         Ok(obj) => {
@@ -474,6 +476,13 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           )
         }
         Err(ObjErr::NotFound) => (min_epoch, PutCond::if_absent().with_codec(CodecKind::Raw)),
+        Err(ObjErr::UnresolvedPrepare(_))
+          if attempt + 1 < CAS_RETRY_MAX && unresolved_retries < UNRESOLVED_PREPARE_RETRY_MAX =>
+        {
+          unresolved_retries = unresolved_retries.saturating_add(1);
+          cas_retry_pause(attempt).await?;
+          continue;
+        }
         Err(err) => return Err(err.into()),
       };
       match meta.put(&epoch_key, &next_epoch.to_le_bytes(), cond).await {
@@ -484,6 +493,13 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           return Ok(next_epoch);
         }
         Err(ObjErr::AlreadyExists | ObjErr::VersionConflict { .. }) => {
+          cas_retry_pause(attempt).await?;
+          continue;
+        }
+        Err(ObjErr::UnresolvedPrepare(_))
+          if attempt + 1 < CAS_RETRY_MAX && unresolved_retries < UNRESOLVED_PREPARE_RETRY_MAX =>
+        {
+          unresolved_retries = unresolved_retries.saturating_add(1);
           cas_retry_pause(attempt).await?;
           continue;
         }

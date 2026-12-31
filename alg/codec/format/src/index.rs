@@ -30,6 +30,7 @@ pub const DEFAULT_MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_INDEX_INLINE_THRESHOLD: usize = 16 * 1024;
 /// Target encoded size (`4 KiB`) for each second-level index partition block.
 pub const DEFAULT_INDEX_PARTITION_BYTES: usize = 4 * 1024;
+const PREFIX_BLOCK_FOOTER_LEN: usize = 24;
 
 const INDEX_FLAG_PARTITIONED: u8 = 1 << 0;
 
@@ -59,6 +60,90 @@ pub struct IndexEntry {
   pub sep_key: Vec<u8>,
   /// Exact byte range for `ObjStore::range_read`.
   pub handle: BlockHandle,
+}
+
+impl IndexEntry {
+  /// Worst-case unshared `prefix_block` entry bytes for `(sep_len, handle)`.
+  #[inline]
+  pub fn worst_case_encoded_len(sep_len: usize, handle: BlockHandle) -> u64 {
+    Self::worst_case_encoded_len_for_bounds(sep_len, handle.off, u64::from(handle.len))
+  }
+
+  /// Worst-case unshared `prefix_block` entry bytes for `sep_len` and handle bounds.
+  #[inline]
+  pub fn worst_case_encoded_len_for_bounds(sep_len: usize, max_off: u64, max_len: u64) -> u64 {
+    let sep_u64 = sep_len as u64;
+    let val_len = (varint_len(max_off) + varint_len(max_len)) as u64;
+    1_u64
+      .saturating_add(varint_len(sep_u64) as u64)
+      .saturating_add(varint_len(val_len) as u64)
+      .saturating_add(sep_u64)
+      .saturating_add(val_len)
+  }
+}
+
+/// Summary bounds used to compute an O(1) worst-case encoded index size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexSizeBound {
+  /// Total number of leaf index entries.
+  pub entry_cnt: usize,
+  /// Worst-case unshared entry payload bytes across all leaf entries.
+  pub raw_data_bytes: u64,
+  /// Sum of separator key lengths across all leaf entries.
+  pub sep_len_sum: u64,
+  /// Maximum separator key length across all leaf entries.
+  pub max_sep_len: usize,
+}
+
+fn eliasfano_upper_bytes(len: u64, max_val: u64) -> u64 {
+  if len == 0 {
+    return 32;
+  }
+  let max_low_bit = if max_val == 0 {
+    0_u64
+  } else {
+    u64::from(63 - max_val.leading_zeros())
+  };
+  let lower_words = len.saturating_mul(max_low_bit).div_ceil(64);
+  let upper_words = if max_low_bit == 0 {
+    len.saturating_add(max_val).div_ceil(64)
+  } else {
+    len.saturating_mul(3).div_ceil(64)
+  };
+  let select_len = len.div_ceil(256);
+  32_u64.saturating_add(
+    lower_words
+      .saturating_add(upper_words)
+      .saturating_add(select_len)
+      .saturating_mul(8),
+  )
+}
+
+fn ef_partition_sum_upper(big_parts: u64, total_restarts: u64, max_data_bytes: u64) -> u64 {
+  if big_parts == 0 || total_restarts == 0 {
+    return 0;
+  }
+  let max_low_bit = if max_data_bytes == 0 {
+    0_u64
+  } else {
+    u64::from(63 - max_data_bytes.leading_zeros())
+  };
+  let slack = big_parts.saturating_sub(1);
+  let lower_words = total_restarts
+    .saturating_mul(max_low_bit)
+    .div_ceil(64)
+    .saturating_add(slack);
+  let upper_words = total_restarts
+    .saturating_mul(3)
+    .div_ceil(64)
+    .saturating_add(slack);
+  let select_words = total_restarts.div_ceil(256).saturating_add(slack);
+  big_parts.saturating_mul(32).saturating_add(
+    lower_words
+      .saturating_add(upper_words)
+      .saturating_add(select_words)
+      .saturating_mul(8),
+  )
 }
 
 /// Result of encoding an SST index in either inline flat or two-level partitioned layout.
@@ -629,5 +714,74 @@ impl SstIndex {
       .entry_li
       .partition_point(|entry| domain.cmp_keys(entry.sep_key.as_slice(), target) == Ordering::Less);
     self.entry_li.get(idx).map(|entry| entry.handle)
+  }
+
+  /// Returns an O(1), never-underestimating upper bound on total encoded `AIDX`
+  /// bytes (leaf partitions plus top-level frame) from accumulated [`IndexSizeBound`].
+  pub fn worst_case_partitioned_bytes(
+    bound: IndexSizeBound,
+    partitions_base_off: u64,
+    partition_target_bytes: usize,
+    inline_threshold_bytes: usize,
+  ) -> u64 {
+    let restarts = bound.entry_cnt.div_ceil(DEFAULT_RESTART_INTERVAL as usize) as u64;
+    let frame_base = (INDEX_HEADER_LEN + 4 + PREFIX_BLOCK_FOOTER_LEN) as u64;
+    let flat_restarts = if bound.raw_data_bytes <= u64::from(u16::MAX) {
+      restarts.saturating_mul(2)
+    } else {
+      restarts
+        .saturating_mul(2)
+        .max(eliasfano_upper_bytes(restarts, bound.raw_data_bytes))
+    };
+    let flat_upper = frame_base
+      .saturating_add(bound.raw_data_bytes)
+      .saturating_add(flat_restarts);
+    // `estimate_flat_index_bytes` uses 28 instead of 24 for the prefix footer.
+    let est_flat_upper = (INDEX_HEADER_LEN as u64 + 4 + 28)
+      .saturating_add(bound.raw_data_bytes)
+      .saturating_add(restarts.saturating_mul(2));
+
+    if bound.entry_cnt <= 1 || est_flat_upper <= inline_threshold_bytes as u64 {
+      return flat_upper;
+    }
+
+    let n = bound.entry_cnt as u64;
+    let l = bound.raw_data_bytes;
+    let part_limit = partition_target_bytes.max(256) as u64;
+    let p_max = 1_u64
+      .saturating_add(l.saturating_add(n.saturating_sub(1) / 4) / (part_limit - 47))
+      .min(n);
+    let r_tot = p_max.saturating_add(n.saturating_sub(p_max) / 16);
+    let mut parts_restarts = r_tot.saturating_mul(2);
+    if l > u64::from(u16::MAX) {
+      let big_parts = (l / (u64::from(u16::MAX) + 1)).min(p_max);
+      parts_restarts = parts_restarts.saturating_add(ef_partition_sum_upper(big_parts, r_tot, l));
+    }
+    let parts_total = p_max
+      .saturating_mul(frame_base)
+      .saturating_add(l)
+      .saturating_add(parts_restarts);
+
+    let top_sep_sum = bound
+      .sep_len_sum
+      .min(p_max.saturating_mul(bound.max_sep_len as u64));
+    let max_part_off = partitions_base_off.saturating_add(parts_total);
+    let per_top_meta = 2_u64
+      .saturating_add(varint_len(bound.max_sep_len as u64) as u64)
+      .saturating_add(varint_len(max_part_off) as u64)
+      .saturating_add(varint_len(parts_total) as u64);
+    let top_data = top_sep_sum.saturating_add(p_max.saturating_mul(per_top_meta));
+    let top_restarts = p_max.div_ceil(u64::from(DEFAULT_RESTART_INTERVAL));
+    let top_restart_bytes = if top_data <= u64::from(u16::MAX) {
+      top_restarts.saturating_mul(2)
+    } else {
+      top_restarts
+        .saturating_mul(2)
+        .max(eliasfano_upper_bytes(top_restarts, top_data))
+    };
+    let top_upper = frame_base
+      .saturating_add(top_data)
+      .saturating_add(top_restart_bytes);
+    flat_upper.max(parts_total.saturating_add(top_upper))
   }
 }

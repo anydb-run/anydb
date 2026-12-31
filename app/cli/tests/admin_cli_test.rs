@@ -636,7 +636,7 @@ mod unix_tests {
   async fn witness_status_renders_live_state() -> io::Result<()> {
     let dir = temp_dir("witness");
     let token_file = write_token(&dir, "token", TOKEN);
-    let reply = r#"{"self_id":1,"local_addr":"127.0.0.1:19000","member_li":[1,2],"comm_peer_li":[1,2,3],"fenced":false,"committed_slot":42}"#;
+    let reply = r#"{"self_id":1,"local_addr":"127.0.0.1:19000","member_li":[1,2],"comm_peer_li":[1,2,3],"fenced":false,"committed_slot":42,"term":1,"member_epoch":0}"#;
     let outcome = run_with_mock(
       |port| base_args(port, &["witness", "status"], &token_file),
       200,

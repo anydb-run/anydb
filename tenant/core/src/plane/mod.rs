@@ -22,11 +22,9 @@ use anydb_rel_sys::{
 };
 pub(crate) use anydb_spi_kv::push_unique_fence;
 use anydb_spi_kv::{CdcCursor, KvErr, KvStore};
-use anydb_spi_rel::{
-  RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn, RowBatch, RowRange, ShardKey,
-};
+use anydb_spi_rel::{RelKey, RelRow, RelScan, RelTable, RelTxn, RowBatch, RowRange, ShardKey};
 use anydb_spi_tenant::TenantErr;
-use anydb_spi_type::{DatabaseId, DeadlineMs, RowScratch, SchemaId, TenantId};
+use anydb_spi_type::{DatabaseId, DeadlineMs, RowScratch, SchemaId, TableId, TenantId};
 use anydb_store::{KvRelEngine, KvRelTxn};
 pub use bootstrap::{
   BootstrapCredential, BootstrapRootOutcome, ROOT_CREDENTIAL_ENGINES, format_s3_access_key,
@@ -47,6 +45,10 @@ const DEFAULT_STALE_LIMIT: Duration = Duration::from_millis(50);
 const SCAN_PAGE_LIMIT: usize = 64;
 const TENANT_READ_RETRY_LIMIT: usize = 4;
 const S3_ACCESS_KEY_ROUTE_PREFIX: &str = "s3ak:";
+
+thread_local! {
+  static NEXT_PLANE_ID: Cell<u64> = const { Cell::new(1) };
+}
 
 fn is_transient_tenant_read_err(err: &Error) -> bool {
   matches!(
@@ -92,6 +94,7 @@ pub(crate) fn retire_done_route_key(tenant_id: TenantId) -> String {
 
 /// Per-core `!Send` tenant control plane backed by `KvRelEngine` over `anydb_rel_sys`.
 pub struct TenantPlane<S: KvStore> {
+  instance_id: u64,
   pub(crate) rel: KvRelEngine<S>,
   pub(crate) sys_id: SysIdAllocator<KvAutoIdStore<S>>,
   pub(crate) gate_cache: RefCell<GateCache>,
@@ -109,11 +112,25 @@ pub struct TenantPlane<S: KvStore> {
   pub(crate) stale_limit: Cell<Duration>,
 }
 
+impl<S: KvStore> TenantPlane<S> {
+  /// Returns the monotonic identifier assigned to this `TenantPlane` instance.
+  #[must_use]
+  pub fn instance_id(&self) -> u64 {
+    self.instance_id
+  }
+}
+
 impl<S: KvStore + Clone> TenantPlane<S> {
   /// Creates a tenant control plane mounting all 21 R03 static schemas.
   pub fn new(store: S) -> Result<Self> {
+    let instance_id = NEXT_PLANE_ID.with(|next| {
+      let id = next.get();
+      next.set(id.wrapping_add(1).max(1));
+      id
+    });
     let sys_id = SysIdAllocator::new(KvAutoIdStore::new(store.clone()), AutoIdCfg::default())?;
     Ok(Self {
+      instance_id,
       rel: mount_control_plane_rel(store),
       sys_id,
       gate_cache: RefCell::new(GateCache::new_gate(DEFAULT_CACHE_CAP)),
@@ -283,15 +300,26 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     self.rel.kv()
   }
 
-  pub(crate) async fn begin_rel(
+  pub(crate) async fn begin_rel(&self, tenant_id: TenantId, table: TableId) -> Result<KvRelTxn<S>> {
+    self.begin_rel_with_deadline(tenant_id, table, None).await
+  }
+
+  pub(crate) async fn begin_rel_with_deadline(
     &self,
     tenant_id: TenantId,
-    table: anydb_spi_type::TableId,
+    table: TableId,
+    deadline: Option<DeadlineMs>,
   ) -> Result<KvRelTxn<S>> {
     Ok(
       self
         .rel
-        .begin(tenant_id, DatabaseId::new(0), SchemaId::new(0), table)
+        .begin_with_deadline(
+          tenant_id,
+          DatabaseId::new(0),
+          SchemaId::new(0),
+          table,
+          deadline,
+        )
         .await?,
     )
   }
@@ -385,35 +413,35 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       .await
   }
 
+  /// Reads one global route row at LATEST without allocating a timestamped transaction snapshot.
+  async fn fetch_global_route_latest(&self, route_key: String) -> Result<Option<GlobalRouteRow>> {
+    let table = self.rel.table_handle(GlobalRouteRow::TABLE)?;
+    let key = GlobalRouteRowKey { route_key };
+    let shard = key.shard_key();
+    let handle = key.to_handle();
+    let row_key = table.row_key(&shard, &handle)?;
+    let Some(raw) = self.store().get(row_key.as_slice(), None, None).await? else {
+      return Ok(None);
+    };
+    let mut scratch = RowScratch::new();
+    Ok(Some(decode_row_bytes(
+      row_key.as_slice(),
+      &raw,
+      &mut scratch,
+    )?))
+  }
+
   /// Resolves a route slug to its owning tenant identifier via `global_route`.
   pub async fn resolve_route_slug(&self, slug: &str) -> Result<Option<TenantId>> {
-    let txn = self
-      .begin_rel(TenantId::ROOT, GlobalRouteRow::TABLE)
-      .await?;
-    let row = GlobalRouteRow::get(
-      &txn,
-      &GlobalRouteRowKey {
-        route_key: slug_route_key(slug),
-      },
-    )
-    .await?;
-    txn.rollback().await?;
+    let row = self.fetch_global_route_latest(slug_route_key(slug)).await?;
     Ok(row.and_then(|r| TenantId::new(r.tenant_id)))
   }
 
   /// Resolves an S3 access-key route key to its owning tenant identifier.
   pub async fn resolve_s3_access_key_tenant(&self, access_key: &str) -> Result<Option<TenantId>> {
-    let txn = self
-      .begin_rel(TenantId::ROOT, GlobalRouteRow::TABLE)
+    let row = self
+      .fetch_global_route_latest(format!("{S3_ACCESS_KEY_ROUTE_PREFIX}{access_key}"))
       .await?;
-    let row = GlobalRouteRow::get(
-      &txn,
-      &GlobalRouteRowKey {
-        route_key: format!("{S3_ACCESS_KEY_ROUTE_PREFIX}{access_key}"),
-      },
-    )
-    .await?;
-    txn.rollback().await?;
     Ok(row.and_then(|r| TenantId::new(r.tenant_id)))
   }
 
@@ -472,13 +500,25 @@ impl<S: KvStore + Clone> TenantPlane<S> {
 
   /// Lists direct child tenant identifiers of `parent_id` using `tenant_child` (table 9).
   pub async fn children_of(&self, parent_id: TenantId) -> Result<Vec<TenantId>> {
+    self.children_of_with_deadline(parent_id, None).await
+  }
+
+  /// Lists direct child tenant identifiers of `parent_id` using `tenant_child` (table 9)
+  /// with an optional KV deadline.
+  pub async fn children_of_with_deadline(
+    &self,
+    parent_id: TenantId,
+    deadline: Option<DeadlineMs>,
+  ) -> Result<Vec<TenantId>> {
     let shard = ShardKey::from_u64(parent_id.get());
     let mut start = Vec::new();
     let mut batch = RowBatch::new();
     let mut scratch = RowScratch::new();
     let mut out = Vec::new();
     loop {
-      let txn = self.begin_rel(parent_id, TenantChildRow::TABLE).await?;
+      let txn = self
+        .begin_rel_with_deadline(parent_id, TenantChildRow::TABLE, deadline)
+        .await?;
       let range = RowRange::forward(shard.clone(), start.clone(), Vec::new(), SCAN_PAGE_LIMIT);
       let mut scan = txn.scan(TenantChildRow::TABLE, &range).await?;
       let mut page_cnt = 0usize;
@@ -587,6 +627,12 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let category = AllocCategory::from_name(category)
       .ok_or(Error::Unsupported("unknown global_alloc category"))?;
     self.alloc_id(category).await
+  }
+
+  /// Returns whether `tenant_id` metadata is currently cached on this core without cloning.
+  #[inline]
+  pub fn has_cached_tenant(&self, tenant_id: TenantId) -> bool {
+    self.meta_cache.borrow().contains_key(tenant_id.get())
   }
 
   /// Returns a cached metadata snapshot when already loaded on this core.

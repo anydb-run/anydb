@@ -2,12 +2,13 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{ColId, OrgId, OwnedDatum};
+use anydb_base::{ColId, DatabaseId, OidMap, OrgId, OwnedDatum, RoleId, SchemaId, TableId};
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta};
 use anydb_pg_sysview::{
-  INT4_ARRAY, Lookup, SnapshotSource, VirtualSysTableScan, proc_by_name, proc_by_oid, relation,
-  type_by_name,
+  Error, INT4_ARRAY, Lookup, SnapshotSource, SysFuncEval, TableUsage, UsageSnapshot,
+  VirtualSysTableScan, proc_by_name, proc_by_oid, relation, schema_pg_oid, type_by_name,
 };
+use anydb_plan::SchemaMeta;
 use anydb_spi_type::SqlType;
 
 #[path = "common/role_fixture.rs"]
@@ -289,4 +290,308 @@ fn pg_proc_exposes_set_returning_and_array_return_type() {
     row_li[0][column("pg_catalog", "pg_proc", "proretset")],
     OwnedDatum::Bool(true)
   );
+}
+
+#[test]
+fn newly_wired_catalog_functions_and_strict_null_checks() {
+  let org = OrgId::new(1);
+  let db = DatabaseId::new(1);
+  let mut ctx = org_admin_ctx();
+  ctx.usage = UsageSnapshot {
+    table_li: vec![TableUsage {
+      org_id: org,
+      db_id: db,
+      table_id: TableId::new(1),
+      storage_byte: 4_096,
+      index_byte: 2_048,
+    }],
+    ..UsageSnapshot::default()
+  };
+
+  let temp_schema = SchemaMeta {
+    schema_id: SchemaId::new(9),
+    db_id: db,
+    name: hip("pg_temp_4242"),
+    owner_role_id: RoleId::new(10),
+  };
+  let orders = table_meta(
+    1,
+    1,
+    "orders",
+    vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)],
+    Vec::new(),
+  );
+  let orders_oid = orders.meta.pg_oid;
+  let source = SnapshotSource::new(
+    org,
+    vec![db_meta(1, "alpha", 7)],
+    vec![schema_meta(1, 1), temp_schema],
+    vec![orders],
+    Vec::new(),
+    Vec::new(),
+  )
+  .with_role_li(vec![role(10, 7_010, "alice")]);
+
+  let mut eval = SysFuncEval::new(&ctx, &source);
+  let text = |s: &str| OwnedDatum::Text(s.into());
+
+  // `pg_relation_filenode`
+  assert_eq!(
+    eval
+      .eval("pg_relation_filenode", &[text("public.orders")])
+      .expect("filenode by name"),
+    OwnedDatum::Oid(orders_oid)
+  );
+  assert_eq!(
+    eval
+      .eval("pg_relation_filenode", &[OwnedDatum::Oid(orders_oid)])
+      .expect("filenode by oid"),
+    OwnedDatum::Oid(orders_oid)
+  );
+  assert_eq!(
+    eval
+      .eval("pg_relation_filenode", &[text("pg_catalog.pg_class")])
+      .expect("filenode pg_class"),
+    OwnedDatum::Oid(1_259)
+  );
+  assert_eq!(
+    eval
+      .eval("pg_relation_filenode", &[OwnedDatum::Int4(0)])
+      .expect("filenode 0"),
+    OwnedDatum::Null
+  );
+  assert_eq!(
+    eval
+      .eval("pg_relation_filenode", &[OwnedDatum::Int4(999_999)])
+      .expect("filenode missing oid"),
+    OwnedDatum::Null
+  );
+  assert!(matches!(
+    eval.eval("pg_relation_filenode", &[text("no_such_relation")]),
+    Err(Error::UnknownRelation(_))
+  ));
+
+  // `pg_get_statisticsobjdef`
+  assert_eq!(
+    eval
+      .eval("pg_get_statisticsobjdef", &[OwnedDatum::Int4(0)])
+      .expect("statisticsobjdef 0"),
+    OwnedDatum::Null
+  );
+  assert_eq!(
+    eval
+      .eval("pg_get_statisticsobjdef", &[OwnedDatum::Oid(12_345)])
+      .expect("statisticsobjdef missing"),
+    OwnedDatum::Null
+  );
+
+  // `pg_indexes_size`
+  assert_eq!(
+    eval
+      .eval("pg_indexes_size", &[text("public.orders")])
+      .expect("indexes size by name"),
+    OwnedDatum::Int8(2_048)
+  );
+  assert_eq!(
+    eval
+      .eval("pg_indexes_size", &[OwnedDatum::Oid(orders_oid)])
+      .expect("indexes size by oid"),
+    OwnedDatum::Int8(2_048)
+  );
+  assert!(matches!(
+    eval.eval("pg_indexes_size", &[text("no_such_relation")]),
+    Err(Error::UnknownRelation(_))
+  ));
+
+  // `to_reg*` family
+  assert_eq!(
+    eval
+      .eval("to_regtype", &[text("integer")])
+      .expect("to_regtype"),
+    OwnedDatum::Oid(OidMap::INT4)
+  );
+  assert_eq!(
+    eval
+      .eval(
+        "to_regtype",
+        &[OwnedDatum::Int4(i32::try_from(OidMap::INT4).unwrap_or(23))]
+      )
+      .expect("to_regtype numeric"),
+    OwnedDatum::Oid(OidMap::INT4)
+  );
+  assert_eq!(
+    eval
+      .eval("to_regtype", &[text("no_such_type")])
+      .expect("to_regtype missing"),
+    OwnedDatum::Null
+  );
+  assert_eq!(
+    eval
+      .eval("to_regtype", &[OwnedDatum::Null])
+      .expect("to_regtype null"),
+    OwnedDatum::Null
+  );
+
+  assert_eq!(
+    eval
+      .eval("to_regproc", &[text("version")])
+      .expect("to_regproc"),
+    OwnedDatum::Oid(11_001)
+  );
+  assert_eq!(
+    eval
+      .eval("to_regproc", &[OwnedDatum::Int4(11_001)])
+      .expect("to_regproc numeric"),
+    OwnedDatum::Oid(11_001)
+  );
+  assert_eq!(
+    eval
+      .eval("to_regproc", &[text("no_such_proc")])
+      .expect("to_regproc missing"),
+    OwnedDatum::Null
+  );
+
+  assert_eq!(
+    eval
+      .eval("to_regprocedure", &[text("current_setting(text, bool)")])
+      .expect("to_regprocedure"),
+    OwnedDatum::Oid(11_015)
+  );
+  assert_eq!(
+    eval
+      .eval("to_regprocedure", &[OwnedDatum::Int4(11_015)])
+      .expect("to_regprocedure numeric"),
+    OwnedDatum::Oid(11_015)
+  );
+  assert_eq!(
+    eval
+      .eval("to_regprocedure", &[text("current_setting(int4)")])
+      .expect("to_regprocedure missing"),
+    OwnedDatum::Null
+  );
+  assert_eq!(
+    eval
+      .render_reg_name(SqlType::Regprocedure, 11_015)
+      .expect("render_reg_name regprocedure"),
+    "current_setting(text,boolean)"
+  );
+  assert_eq!(
+    eval
+      .render_reg_name(SqlType::Regprocedure, 0)
+      .expect("render_reg_name regprocedure 0"),
+    "-"
+  );
+
+  assert_eq!(
+    eval
+      .eval("to_regrole", &[text("alice")])
+      .expect("to_regrole"),
+    OwnedDatum::Oid(7_010)
+  );
+  assert_eq!(
+    eval
+      .eval("to_regrole", &[OwnedDatum::Int4(7_010)])
+      .expect("to_regrole numeric"),
+    OwnedDatum::Oid(7_010)
+  );
+  assert_eq!(
+    eval
+      .eval("to_regrole", &[text("no_such_role")])
+      .expect("to_regrole missing"),
+    OwnedDatum::Null
+  );
+
+  assert_eq!(
+    eval
+      .eval("to_regnamespace", &[text("pg_catalog")])
+      .expect("to_regnamespace"),
+    OwnedDatum::Oid(11)
+  );
+  assert_eq!(
+    eval
+      .eval("to_regnamespace", &[OwnedDatum::Int4(11)])
+      .expect("to_regnamespace numeric"),
+    OwnedDatum::Oid(11)
+  );
+  assert_eq!(
+    eval
+      .eval("to_regnamespace", &[text("no_such_schema")])
+      .expect("to_regnamespace missing"),
+    OwnedDatum::Null
+  );
+
+  for (name, expected_oid) in [
+    ("to_regtype", 11_099_u32),
+    ("to_regproc", 11_100),
+    ("to_regprocedure", 11_101),
+    ("to_regrole", 11_102),
+    ("to_regnamespace", 11_103),
+    ("pg_my_temp_schema", 11_104),
+  ] {
+    assert_eq!(proc_by_name(name).map(|row| row.oid), Some(expected_oid));
+  }
+
+  // `pg_my_temp_schema`
+  assert_eq!(
+    eval.eval("pg_my_temp_schema", &[]).expect("my temp schema"),
+    OwnedDatum::Oid(schema_pg_oid(SchemaId::new(9)))
+  );
+  let empty_temp_source = SnapshotSource::new(
+    org,
+    vec![db_meta(1, "alpha", 7)],
+    vec![schema_meta(1, 1)],
+    Vec::new(),
+    Vec::new(),
+    Vec::new(),
+  );
+  let mut empty_temp_eval = SysFuncEval::new(&ctx, &empty_temp_source);
+  assert_eq!(
+    empty_temp_eval
+      .eval("pg_my_temp_schema", &[])
+      .expect("no temp schema"),
+    OwnedDatum::Oid(0)
+  );
+
+  // `STRICT` NULL checks on multi-argument and newly wired functions
+  for (func, args) in [
+    ("format_type", vec![OwnedDatum::Int4(23), OwnedDatum::Null]),
+    ("pg_get_expr", vec![text("a + 1"), OwnedDatum::Null]),
+    (
+      "pg_get_expr",
+      vec![text("a + 1"), OwnedDatum::Oid(orders_oid), OwnedDatum::Null],
+    ),
+    (
+      "pg_get_indexdef",
+      vec![
+        OwnedDatum::Oid(1),
+        OwnedDatum::Null,
+        OwnedDatum::Bool(false),
+      ],
+    ),
+    (
+      "pg_get_constraintdef",
+      vec![OwnedDatum::Oid(1), OwnedDatum::Null],
+    ),
+    (
+      "pg_get_triggerdef",
+      vec![OwnedDatum::Oid(1), OwnedDatum::Null],
+    ),
+    ("pg_get_ruledef", vec![OwnedDatum::Oid(1), OwnedDatum::Null]),
+    ("pg_get_viewdef", vec![OwnedDatum::Oid(1), OwnedDatum::Null]),
+    (
+      "pg_relation_size",
+      vec![text("public.orders"), OwnedDatum::Null],
+    ),
+    ("pg_table_size", vec![OwnedDatum::Null]),
+    ("pg_total_relation_size", vec![OwnedDatum::Null]),
+    ("pg_relation_filenode", vec![OwnedDatum::Null]),
+    ("pg_get_statisticsobjdef", vec![OwnedDatum::Null]),
+    ("pg_indexes_size", vec![OwnedDatum::Null]),
+  ] {
+    assert_eq!(
+      eval.eval(func, &args).expect(func),
+      OwnedDatum::Null,
+      "{func}({args:?})"
+    );
+  }
 }

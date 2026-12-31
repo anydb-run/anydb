@@ -139,85 +139,88 @@ impl Inner {
     keys: &[&[u8]],
   ) -> (RecordOutcome, Vec<Rc<Notify>>) {
     let mut to_wake = Vec::new();
-    let (active, access_prefix, dest_id) = match self.clients.get(&client_id) {
-      Some(entry)
-        if entry.enabled && !entry.bcast && !entry.broken_redirect && entry.access_read =>
-      {
-        (
-          true,
-          entry.access_prefix.clone(),
-          entry.redirect_id.unwrap_or(client_id),
-        )
-      }
-      _ => (false, Vec::new(), client_id),
-    };
-    if !active || keys.is_empty() {
+    if keys.is_empty() {
       return (RecordOutcome::Skipped, to_wake);
     }
+    let Self {
+      limits,
+      clients,
+      scopes,
+      total_tracked_keys,
+      ..
+    } = self;
+    let Some(entry) = clients.get_mut(&client_id) else {
+      return (RecordOutcome::Skipped, to_wake);
+    };
+    if !entry.enabled || entry.bcast || entry.broken_redirect || !entry.access_read {
+      return (RecordOutcome::Skipped, to_wake);
+    }
+    let dest_id = entry.redirect_id.unwrap_or(client_id);
 
     let mut recorded = 0_usize;
+    let mut overflow = None;
     for &raw_key in keys {
-      if !raw_key.starts_with(&access_prefix) {
+      if !raw_key.starts_with(&entry.access_prefix) {
         continue;
       }
-      let already_tracked = self
-        .clients
-        .get(&client_id)
-        .and_then(|entry| entry.tracked_keys.get(&scope))
-        .is_some_and(|set| set.contains(raw_key));
-      if already_tracked {
+      if entry
+        .tracked_keys
+        .get(&scope)
+        .is_some_and(|set| set.contains(raw_key))
+      {
         continue;
       }
-
-      let client_count = self
-        .clients
-        .get(&client_id)
-        .map_or(0, |entry| entry.tracked_key_count);
-      if client_count >= self.limits.max_keys_per_client {
-        self.remove_client_tracked_keys(client_id);
-        self.enqueue_all_to(dest_id, &mut to_wake);
-        return (RecordOutcome::ClientOverflow, to_wake);
+      if entry.tracked_key_count >= limits.max_keys_per_client {
+        overflow = Some(RecordOutcome::ClientOverflow);
+        break;
       }
 
-      let key_exists = self
-        .scopes
+      let key_exists = scopes
         .get(&scope)
         .is_some_and(|table| table.keys.contains_key(raw_key));
       if !key_exists {
-        let scope_len = self.scopes.get(&scope).map_or(0, |table| table.keys.len());
-        if scope_len >= self.limits.max_tracked_keys_per_scope
-          || self.total_tracked_keys >= self.limits.max_tracked_keys_global
+        let scope_len = scopes.get(&scope).map_or(0, |table| table.keys.len());
+        if scope_len >= limits.max_tracked_keys_per_scope
+          || *total_tracked_keys >= limits.max_tracked_keys_global
         {
-          let mut dests = HashSet::new();
-          self.flush_scope_normal(&scope, &mut dests);
-          dests.insert(dest_id);
-          for tid in dests {
-            self.enqueue_all_to(tid, &mut to_wake);
-          }
-          return (RecordOutcome::ScopeOverflow, to_wake);
+          overflow = Some(RecordOutcome::ScopeOverflow);
+          break;
         }
       }
 
       let key_rc: Rc<[u8]> = Rc::from(raw_key);
-      let table = self.scopes.entry(scope).or_insert_with(ScopeTable::new);
+      let table = scopes.entry(scope).or_insert_with(ScopeTable::new);
       if let Some(set) = table.keys.get_mut(&key_rc) {
         set.insert(client_id);
       } else {
         let mut set = HashSet::new();
         set.insert(client_id);
         table.keys.insert(Rc::clone(&key_rc), set);
-        self.total_tracked_keys = self.total_tracked_keys.saturating_add(1);
+        *total_tracked_keys = total_tracked_keys.saturating_add(1);
       }
-      if let Some(entry) = self.clients.get_mut(&client_id) {
-        let inserted = entry.tracked_keys.entry(scope).or_default().insert(key_rc);
-        if inserted {
-          entry.tracked_key_count = entry.tracked_key_count.saturating_add(1);
-          recorded += 1;
-        }
+      if entry.tracked_keys.entry(scope).or_default().insert(key_rc) {
+        entry.tracked_key_count = entry.tracked_key_count.saturating_add(1);
+        recorded += 1;
       }
     }
 
-    (RecordOutcome::Recorded(recorded), to_wake)
+    match overflow {
+      Some(RecordOutcome::ClientOverflow) => {
+        self.remove_client_tracked_keys(client_id);
+        self.enqueue_all_to(dest_id, &mut to_wake);
+        (RecordOutcome::ClientOverflow, to_wake)
+      }
+      Some(RecordOutcome::ScopeOverflow) => {
+        let mut dests = HashSet::new();
+        self.flush_scope_normal(&scope, &mut dests);
+        dests.insert(dest_id);
+        for tid in dests {
+          self.enqueue_all_to(tid, &mut to_wake);
+        }
+        (RecordOutcome::ScopeOverflow, to_wake)
+      }
+      _ => (RecordOutcome::Recorded(recorded), to_wake),
+    }
   }
 
   pub(super) fn invalidate_keys(
@@ -297,20 +300,43 @@ impl Inner {
     }
 
     if let Some(bcast_ids) = self.bcast_by_scope.get(scope) {
+      type KeySlot = Option<Rc<[u8]>>;
+      let mut single_rc: [KeySlot; 1] = [None];
+      let mut multi_rcs: Vec<KeySlot>;
+      let key_rcs: &mut [KeySlot] = if keys.len() == 1 {
+        &mut single_rc
+      } else {
+        multi_rcs = vec![None; keys.len()];
+        &mut multi_rcs
+      };
       for &cid in bcast_ids {
         let Some(entry) = self.clients.get(&cid) else {
           continue;
         };
-        if entry.broken_redirect || (origin_client_id == Some(cid) && entry.noloop) {
+        if !entry.access_read
+          || entry.broken_redirect
+          || (origin_client_id == Some(cid) && entry.noloop)
+        {
           continue;
         }
         let dest_id = entry.redirect_id.unwrap_or(cid);
-        for &raw_key in keys {
+        let dest = if dest_id == cid {
+          entry
+        } else if let Some(dest) = self.clients.get(&dest_id) {
+          dest
+        } else {
+          continue;
+        };
+        if !dest.access_read {
+          continue;
+        }
+        for (idx, &raw_key) in keys.iter().enumerate() {
           if entry.matches_bcast_prefix(raw_key)
-            && delivery_allowed(&self.clients, cid, dest_id, raw_key)
+            && raw_key.starts_with(&entry.access_prefix)
+            && raw_key.starts_with(&dest.access_prefix)
           {
-            let key_rc: Rc<[u8]> = Rc::from(raw_key);
-            dispatch.push(dest_id, &key_rc);
+            let key_rc = key_rcs[idx].get_or_insert_with(|| Rc::from(raw_key));
+            dispatch.push(dest_id, key_rc);
           }
         }
       }

@@ -4,9 +4,9 @@
 use hio_exec::{spawn_local, yield_now};
 use hio_quic::{EndpointCfg, ServerCfg};
 use hio_quic_dcid::DcidRoute;
-use hio_srv::{H3Cfg, Response, Router, Server};
+use hio_srv::{H3Cfg, Response, Router, SrvCfg};
 
-use super::common::{Runtime, current_net_core, tls_pair};
+use super::common::{Runtime, bind_dual_stack, tls_pair};
 
 /// Reads the process signal mask installed by `signal(SIG...)` handlers.
 fn caught_signal_mask() -> u64 {
@@ -26,8 +26,7 @@ fn serve_h3_without_flag_does_not_arm_signals() {
   // signal handler before this point.
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
-    let server = Server::on(current_net_core(), "127.0.0.1:0").expect("bind");
-    let addr = server.local_addr().expect("local address");
+    let (server, sock, addr) = bind_dual_stack(SrvCfg::new());
     let (_, server_tls) = tls_pair();
     let h3 = H3Cfg::new(
       addr,
@@ -38,7 +37,11 @@ fn serve_h3_without_flag_does_not_arm_signals() {
     );
     let task = spawn_local(async move {
       let _ = server
-        .serve_h3(Router::new().get("/", || async { Response::ok("ok") }), h3)
+        .serve_h3_with_sock(
+          Router::new().get("/", || async { Response::ok("ok") }),
+          sock,
+          h3,
+        )
         .await;
     });
     // Let `serve_h3` run its first poll, which reaches the accept loop and would

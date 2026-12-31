@@ -207,7 +207,7 @@ async fn wait_job(
   Err("timed out waiting for compaction job".into())
 }
 
-/// Stall the first worker after upload and observe the replacement worker’s report.
+/// Stall the first worker after upload and observe the replacement worker's report.
 #[derive(Clone)]
 struct WorkerProbe {
   inner: NodeObjStore,

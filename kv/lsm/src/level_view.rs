@@ -12,7 +12,7 @@ use ihash::{HashSet, HashSetExt};
 use crate::{
   error::{LsmErr, LsmResult},
   keys::compare_domain_keys,
-  scan::sst_overlaps,
+  scan::{PrefixScanReq, sst_overlaps},
 };
 
 const DEL_SET_THRESHOLD: usize = 8;
@@ -122,11 +122,14 @@ impl ManifestHead {
     epoch: u64,
     batch_len: u64,
     min_start: u64,
+    pending_flush: bool,
   ) -> LsmResult<(u64, VersionEdit)> {
     let start = self.next_sst_id.max(min_start).max(1);
     let mut edit = self.new_edit(epoch)?;
     edit.next_sst_id = start.saturating_add(batch_len.max(1));
-    edit.reserved_sst_floor = self.reserved_sst_floor.max(start);
+    if !pending_flush {
+      edit.reserved_sst_floor = self.reserved_sst_floor.max(start);
+    }
     Ok((start, edit))
   }
 
@@ -145,13 +148,16 @@ impl ManifestHead {
     epoch: u64,
     flushed_seq: u64,
     wal_replay_seq: u64,
-    meta: SstMeta,
+    metas: Vec<SstMeta>,
   ) -> LsmResult<VersionEdit> {
     let mut edit = self.new_edit(epoch)?;
-    self.record_sst_output(&mut edit, meta.sst_id, false);
+    let max_id = metas.iter().map(|m| m.sst_id).max().unwrap_or(0);
+    if max_id > 0 {
+      self.record_sst_output(&mut edit, max_id, false);
+    }
     edit.wal_flushed_seq = self.wal_flushed_seq.max(flushed_seq);
     edit.wal_replay_seq = self.wal_replay_seq.max(wal_replay_seq);
-    edit.add_sst_li = vec![meta];
+    edit.add_sst_li = metas;
     Ok(edit)
   }
 
@@ -655,6 +661,104 @@ impl LevelView {
       }
     }
   }
+
+  /// Collects SST candidates for an ordered batch of prefix scan requests using monotonic cursors
+  /// across non-overlapping sorted runs and a pre-filtered L0 envelope.
+  pub(crate) fn collect_batch_scan_candidates(
+    &self,
+    reqs: &[PrefixScanReq<'_>],
+    order: &[usize],
+    out: &mut [Vec<Rc<SstMeta>>],
+  ) {
+    for list in out.iter_mut() {
+      list.clear();
+    }
+    if order.is_empty() {
+      return;
+    }
+    let domain = self.domain;
+    if !self.l0_li.is_empty() {
+      let batch_min_start = reqs[order[0]].seek_start;
+      let batch_max_end = order
+        .iter()
+        .try_fold(&[][..], |acc, &idx| {
+          let end = reqs[idx].range_end;
+          if end.is_empty() {
+            None
+          } else if acc.is_empty() || compare_domain_keys(domain, end, acc) == Ordering::Greater {
+            Some(end)
+          } else {
+            Some(acc)
+          }
+        })
+        .unwrap_or(&[]);
+      let active_l0: Vec<&Rc<SstMeta>> = self
+        .l0_li
+        .iter()
+        .filter(|meta| sst_overlaps(domain, meta, batch_min_start, batch_max_end))
+        .collect();
+      if !active_l0.is_empty() {
+        for &idx in order {
+          let req = &reqs[idx];
+          if !is_nonempty_range(domain, req) {
+            continue;
+          }
+          for &meta in &active_l0 {
+            if sst_overlaps(domain, meta, req.seek_start, req.range_end) {
+              out[idx].push(Rc::clone(meta));
+            }
+          }
+        }
+      }
+    }
+
+    for lvl in &self.levels {
+      let mut cursor = 0_usize;
+      for &idx in order {
+        let req = &reqs[idx];
+        if !is_nonempty_range(domain, req) {
+          continue;
+        }
+        if lvl.non_overlapping {
+          if cursor < lvl.sst_li.len()
+            && compare_domain_keys(domain, &lvl.sst_li[cursor].max_key, req.seek_start)
+              == Ordering::Less
+          {
+            cursor += lvl.sst_li[cursor..].partition_point(|m| {
+              compare_domain_keys(domain, &m.max_key, req.seek_start) == Ordering::Less
+            });
+          }
+          for meta in &lvl.sst_li[cursor..] {
+            if !req.range_end.is_empty()
+              && compare_domain_keys(domain, &meta.min_key, req.range_end) != Ordering::Less
+            {
+              break;
+            }
+            out[idx].push(Rc::clone(meta));
+          }
+        } else {
+          let base = out[idx].len();
+          for meta in lvl.sst_li.iter() {
+            if !req.range_end.is_empty()
+              && compare_domain_keys(domain, &meta.min_key, req.range_end) != Ordering::Less
+            {
+              break;
+            }
+            if sst_overlaps(domain, meta, req.seek_start, req.range_end) {
+              out[idx].push(Rc::clone(meta));
+            }
+          }
+          out[idx][base..].sort_by_key(|a| Reverse(a.sst_id));
+        }
+      }
+    }
+  }
+}
+
+#[inline]
+fn is_nonempty_range(domain: FilterKeyDomain, req: &PrefixScanReq<'_>) -> bool {
+  req.range_end.is_empty()
+    || compare_domain_keys(domain, req.seek_start, req.range_end) == Ordering::Less
 }
 
 /// Validates a [`VersionEdit`] against `(head, live_ids)` in `O(|edit|)` without cloning `Manifest`.

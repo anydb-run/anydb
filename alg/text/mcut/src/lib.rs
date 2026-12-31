@@ -11,7 +11,7 @@ mod plc;
 mod script;
 mod token;
 
-pub use cut::{Cut, LangChain, LangCut, LangPack, NoLang, PlcLang};
+pub use cut::{Cut, LangChain, LangCut, LangPack, NoLang, PlcLang, PrefixMatch};
 pub use cutter::{Cutter, CutterBuilder};
 pub use error::{Error, Result};
 pub use format::{Model, ModelStat, OwnedModel, OwnedUserDict, UserDict};

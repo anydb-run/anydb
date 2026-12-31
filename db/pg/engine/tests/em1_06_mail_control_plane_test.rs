@@ -52,6 +52,34 @@ fn verify_queue_bucket(domain_id: u64) -> u8 {
   ((x ^ (x >> 31)) % 16) as u8
 }
 
+async fn put_usage_delta(
+  txn: &mut impl RelTxn,
+  tenant_id: u64,
+  hour_ts: u64,
+  counts: [u64; 5],
+) -> TestResult {
+  UsageDeltaRow::put(
+    txn,
+    &UsageDeltaRow {
+      tenant_id,
+      subject_kind: 3,
+      subject_id: tenant_id,
+      engine_id: EngineId::MAIL.get(),
+      hour_ts,
+      obj_cnt: i64::try_from(counts[0])?,
+      byte_cnt: i64::try_from(counts[1])?,
+      req_cnt: counts[2],
+      in_byte: counts[3],
+      out_byte: counts[4],
+      sealed: false,
+      lua_cpu_ns: 0,
+      writer_epoch: 0,
+    },
+  )
+  .await?;
+  Ok(())
+}
+
 async fn setup_engine() -> Result<Rc<support::MockEngine>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let pg_schemas: Vec<_> = PgModule.static_schema_li().iter().collect();
@@ -462,25 +490,7 @@ fn mail_lifecycle_views_quota_forward_route_and_account_e2e() -> TestResult {
         },
       )
       .await?;
-      UsageDeltaRow::put(
-        &mut txn,
-        &UsageDeltaRow {
-          tenant_id: tid_a.get(),
-          subject_kind: 3,
-          subject_id: tid_a.get(),
-          engine_id: EngineId::MAIL.get(),
-          hour_ts: 486_111,
-          obj_cnt: 2,
-          byte_cnt: 4096,
-          req_cnt: 12,
-          in_byte: 2048,
-          out_byte: 8192,
-          sealed: false,
-          lua_cpu_ns: 0,
-          writer_epoch: 0,
-        },
-      )
-      .await?;
+      put_usage_delta(&mut txn, tid_a.get(), 486_111, [2, 4096, 12, 2048, 8192]).await?;
       UsageRollupRow::put(
         &mut txn,
         &UsageRollupRow {
@@ -672,63 +682,21 @@ fn mail_admin_privilege_and_parent_child_subtree_isolation() -> TestResult {
         },
       )
       .await?;
-      UsageDeltaRow::put(
+      put_usage_delta(
         &mut txn,
-        &UsageDeltaRow {
-          tenant_id: parent_org.tenant_id,
-          subject_kind: 3,
-          subject_id: parent_org.tenant_id,
-          engine_id: EngineId::MAIL.get(),
-          hour_ts: 100,
-          obj_cnt: 1,
-          byte_cnt: 100,
-          req_cnt: 10,
-          in_byte: 100,
-          out_byte: 200,
-          sealed: false,
-          lua_cpu_ns: 0,
-          writer_epoch: 0,
-        },
+        parent_org.tenant_id,
+        100,
+        [1, 100, 10, 100, 200],
       )
       .await?;
-      UsageDeltaRow::put(
+      put_usage_delta(
         &mut txn,
-        &UsageDeltaRow {
-          tenant_id: child_org.tenant_id,
-          subject_kind: 3,
-          subject_id: child_org.tenant_id,
-          engine_id: EngineId::MAIL.get(),
-          hour_ts: 100,
-          obj_cnt: 1,
-          byte_cnt: 200,
-          req_cnt: 25,
-          in_byte: 300,
-          out_byte: 400,
-          sealed: false,
-          lua_cpu_ns: 0,
-          writer_epoch: 0,
-        },
+        child_org.tenant_id,
+        100,
+        [1, 200, 25, 300, 400],
       )
       .await?;
-      UsageDeltaRow::put(
-        &mut txn,
-        &UsageDeltaRow {
-          tenant_id: sib_org.tenant_id,
-          subject_kind: 3,
-          subject_id: sib_org.tenant_id,
-          engine_id: EngineId::MAIL.get(),
-          hour_ts: 100,
-          obj_cnt: 1,
-          byte_cnt: 999,
-          req_cnt: 999,
-          in_byte: 999,
-          out_byte: 999,
-          sealed: false,
-          lua_cpu_ns: 0,
-          writer_epoch: 0,
-        },
-      )
-      .await?;
+      put_usage_delta(&mut txn, sib_org.tenant_id, 100, [1, 999, 999, 999, 999]).await?;
       txn.commit().await?;
     }
 

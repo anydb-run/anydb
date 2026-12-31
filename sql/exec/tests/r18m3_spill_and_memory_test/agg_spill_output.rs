@@ -44,7 +44,7 @@ fn build_pool() -> TestResult<ParallelPool> {
   })
 }
 
-fn build_exec(
+struct AggExecSpec {
   schema: Vec<SqlType>,
   row_li: Vec<DataRow>,
   group_col_li: Vec<usize>,
@@ -52,7 +52,18 @@ fn build_exec(
   out_ty: Vec<SqlType>,
   work_mem: usize,
   spill: Option<SpillManager<HioSpillDevice>>,
-) -> PhysExec<ScopedMemKvStore> {
+}
+
+fn build_exec(spec: AggExecSpec) -> PhysExec<ScopedMemKvStore> {
+  let AggExecSpec {
+    schema,
+    row_li,
+    group_col_li,
+    agg_li,
+    out_ty,
+    work_mem,
+    spill,
+  } = spec;
   let mut agg = AggregateExec::new(
     value_exec(schema, row_li),
     group_col_li,
@@ -114,15 +125,15 @@ fn agg_spill_output_handles_empty_input_and_sparse_partitions() -> TestResult {
     };
 
     // Empty input yields no groups on every path.
-    let mut mem_exec = build_exec(
-      schema.clone(),
-      Vec::new(),
-      group_col_li.clone(),
-      build_agg(),
-      out_ty.clone(),
-      64 * 1024 * 1024,
-      None,
-    );
+    let mut mem_exec = build_exec(AggExecSpec {
+      schema: schema.clone(),
+      row_li: Vec::new(),
+      group_col_li: group_col_li.clone(),
+      agg_li: build_agg(),
+      out_ty: out_ty.clone(),
+      work_mem: 64 * 1024 * 1024,
+      spill: None,
+    });
     let mut mem_ctx = memory_ctx();
     assert!(
       collect_sorted(&mut mem_exec, &mut mem_ctx)
@@ -130,15 +141,15 @@ fn agg_spill_output_handles_empty_input_and_sparse_partitions() -> TestResult {
         .is_empty()
     );
 
-    let mut local_exec = build_exec(
-      schema.clone(),
-      Vec::new(),
-      group_col_li.clone(),
-      build_agg(),
-      out_ty.clone(),
-      1_024,
-      Some(dir.spill(1_024)),
-    );
+    let mut local_exec = build_exec(AggExecSpec {
+      schema: schema.clone(),
+      row_li: Vec::new(),
+      group_col_li: group_col_li.clone(),
+      agg_li: build_agg(),
+      out_ty: out_ty.clone(),
+      work_mem: 1_024,
+      spill: Some(dir.spill(1_024)),
+    });
     let mut local_ctx = TestCtx::new(TimeoutBudget::empty())
       .with_work_mem(1_024)
       .with_spill_dir(dir.0.clone());
@@ -149,15 +160,15 @@ fn agg_spill_output_handles_empty_input_and_sparse_partitions() -> TestResult {
     );
 
     let pool = build_pool()?;
-    let mut parallel_exec = build_exec(
-      schema.clone(),
-      Vec::new(),
-      group_col_li.clone(),
-      build_agg(),
-      out_ty.clone(),
-      1_024,
-      Some(dir.spill(1_024)),
-    );
+    let mut parallel_exec = build_exec(AggExecSpec {
+      schema: schema.clone(),
+      row_li: Vec::new(),
+      group_col_li: group_col_li.clone(),
+      agg_li: build_agg(),
+      out_ty: out_ty.clone(),
+      work_mem: 1_024,
+      spill: Some(dir.spill(1_024)),
+    });
     let mut parallel_ctx = TestCtx::new(TimeoutBudget::empty())
       .with_work_mem(1_024)
       .with_spill_dir(dir.0.clone())
@@ -183,42 +194,42 @@ fn agg_spill_output_handles_empty_input_and_sparse_partitions() -> TestResult {
       }
     }
     const SPARSE_WORK_MEM: usize = 2_048;
-    let mut mem_exec = build_exec(
-      schema.clone(),
-      row_li.clone(),
-      group_col_li.clone(),
-      build_agg(),
-      out_ty.clone(),
-      64 * 1024 * 1024,
-      None,
-    );
+    let mut mem_exec = build_exec(AggExecSpec {
+      schema: schema.clone(),
+      row_li: row_li.clone(),
+      group_col_li: group_col_li.clone(),
+      agg_li: build_agg(),
+      out_ty: out_ty.clone(),
+      work_mem: 64 * 1024 * 1024,
+      spill: None,
+    });
     let expected = collect_sorted(&mut mem_exec, &mut mem_ctx).await?;
     assert_eq!(expected.len(), 6);
 
-    let mut local_exec = build_exec(
-      schema.clone(),
-      row_li.clone(),
-      group_col_li.clone(),
-      build_agg(),
-      out_ty.clone(),
-      SPARSE_WORK_MEM,
-      Some(dir.spill(SPARSE_WORK_MEM)),
-    );
+    let mut local_exec = build_exec(AggExecSpec {
+      schema: schema.clone(),
+      row_li: row_li.clone(),
+      group_col_li: group_col_li.clone(),
+      agg_li: build_agg(),
+      out_ty: out_ty.clone(),
+      work_mem: SPARSE_WORK_MEM,
+      spill: Some(dir.spill(SPARSE_WORK_MEM)),
+    });
     let mut local_ctx = TestCtx::new(TimeoutBudget::empty())
       .with_work_mem(SPARSE_WORK_MEM)
       .with_spill_dir(dir.0.clone());
     let local = collect_sorted(&mut local_exec, &mut local_ctx).await?;
     assert_eq!(local, expected);
 
-    let mut parallel_exec = build_exec(
+    let mut parallel_exec = build_exec(AggExecSpec {
       schema,
       row_li,
       group_col_li,
-      build_agg(),
+      agg_li: build_agg(),
       out_ty,
-      SPARSE_WORK_MEM,
-      Some(dir.spill(SPARSE_WORK_MEM)),
-    );
+      work_mem: SPARSE_WORK_MEM,
+      spill: Some(dir.spill(SPARSE_WORK_MEM)),
+    });
     let mut parallel_ctx = TestCtx::new(TimeoutBudget::empty())
       .with_work_mem(SPARSE_WORK_MEM)
       .with_spill_dir(dir.0.clone())
@@ -260,28 +271,28 @@ fn agg_spill_output_exact_chunk_group_count_matches_memory() -> TestResult {
       ]
     };
 
-    let mut mem_exec = build_exec(
-      schema.clone(),
-      row_li.clone(),
-      group_col_li.clone(),
-      build_agg(),
-      out_ty.clone(),
-      64 * 1024 * 1024,
-      None,
-    );
+    let mut mem_exec = build_exec(AggExecSpec {
+      schema: schema.clone(),
+      row_li: row_li.clone(),
+      group_col_li: group_col_li.clone(),
+      agg_li: build_agg(),
+      out_ty: out_ty.clone(),
+      work_mem: 64 * 1024 * 1024,
+      spill: None,
+    });
     let mut mem_ctx = memory_ctx();
     let expected = collect_sorted(&mut mem_exec, &mut mem_ctx).await?;
     assert_eq!(expected.len(), DEFAULT_CHUNK_ROW_CNT);
 
-    let mut local_exec = build_exec(
-      schema.clone(),
-      row_li.clone(),
-      group_col_li.clone(),
-      build_agg(),
-      out_ty.clone(),
-      EXACT_WORK_MEM,
-      Some(dir.spill(EXACT_WORK_MEM)),
-    );
+    let mut local_exec = build_exec(AggExecSpec {
+      schema: schema.clone(),
+      row_li: row_li.clone(),
+      group_col_li: group_col_li.clone(),
+      agg_li: build_agg(),
+      out_ty: out_ty.clone(),
+      work_mem: EXACT_WORK_MEM,
+      spill: Some(dir.spill(EXACT_WORK_MEM)),
+    });
     let mut local_ctx = TestCtx::new(TimeoutBudget::empty())
       .with_work_mem(EXACT_WORK_MEM)
       .with_spill_dir(dir.0.clone());
@@ -291,15 +302,15 @@ fn agg_spill_output_exact_chunk_group_count_matches_memory() -> TestResult {
     assert!(local_lens.iter().all(|&len| len <= DEFAULT_CHUNK_ROW_CNT));
 
     let pool = build_pool()?;
-    let mut parallel_exec = build_exec(
+    let mut parallel_exec = build_exec(AggExecSpec {
       schema,
       row_li,
       group_col_li,
-      build_agg(),
+      agg_li: build_agg(),
       out_ty,
-      EXACT_WORK_MEM,
-      Some(dir.spill(EXACT_WORK_MEM)),
-    );
+      work_mem: EXACT_WORK_MEM,
+      spill: Some(dir.spill(EXACT_WORK_MEM)),
+    });
     let mut parallel_ctx = TestCtx::new(TimeoutBudget::empty())
       .with_work_mem(EXACT_WORK_MEM)
       .with_spill_dir(dir.0.clone())
@@ -339,28 +350,28 @@ fn agg_spill_output_partition_larger_than_chunk_advances_cursor() -> TestResult 
       ]
     };
 
-    let mut mem_exec = build_exec(
-      schema.clone(),
-      row_li.clone(),
-      group_col_li.clone(),
-      build_agg(),
-      out_ty.clone(),
-      64 * 1024 * 1024,
-      None,
-    );
+    let mut mem_exec = build_exec(AggExecSpec {
+      schema: schema.clone(),
+      row_li: row_li.clone(),
+      group_col_li: group_col_li.clone(),
+      agg_li: build_agg(),
+      out_ty: out_ty.clone(),
+      work_mem: 64 * 1024 * 1024,
+      spill: None,
+    });
     let mut mem_ctx = memory_ctx();
     let expected = collect_sorted(&mut mem_exec, &mut mem_ctx).await?;
     assert_eq!(expected.len(), GROUP_CNT as usize);
 
-    let mut local_exec = build_exec(
-      schema.clone(),
-      row_li.clone(),
-      group_col_li.clone(),
-      build_agg(),
-      out_ty.clone(),
-      CROSS_WORK_MEM,
-      Some(dir.spill(CROSS_WORK_MEM)),
-    );
+    let mut local_exec = build_exec(AggExecSpec {
+      schema: schema.clone(),
+      row_li: row_li.clone(),
+      group_col_li: group_col_li.clone(),
+      agg_li: build_agg(),
+      out_ty: out_ty.clone(),
+      work_mem: CROSS_WORK_MEM,
+      spill: Some(dir.spill(CROSS_WORK_MEM)),
+    });
     let mut local_ctx = TestCtx::new(TimeoutBudget::empty())
       .with_work_mem(CROSS_WORK_MEM)
       .with_spill_dir(dir.0.clone());
@@ -373,15 +384,15 @@ fn agg_spill_output_partition_larger_than_chunk_advances_cursor() -> TestResult 
     );
 
     let pool = build_pool()?;
-    let mut parallel_exec = build_exec(
+    let mut parallel_exec = build_exec(AggExecSpec {
       schema,
       row_li,
       group_col_li,
-      build_agg(),
+      agg_li: build_agg(),
       out_ty,
-      CROSS_WORK_MEM,
-      Some(dir.spill(CROSS_WORK_MEM)),
-    );
+      work_mem: CROSS_WORK_MEM,
+      spill: Some(dir.spill(CROSS_WORK_MEM)),
+    });
     let mut parallel_ctx = TestCtx::new(TimeoutBudget::empty())
       .with_work_mem(CROSS_WORK_MEM)
       .with_spill_dir(dir.0.clone())
@@ -447,28 +458,28 @@ fn agg_spill_output_skew_recursion_matches_memory() -> TestResult {
       ]
     };
 
-    let mut mem_exec = build_exec(
-      schema.clone(),
-      row_li.clone(),
-      group_col_li.clone(),
-      build_agg(),
-      out_ty.clone(),
-      64 * 1024 * 1024,
-      None,
-    );
+    let mut mem_exec = build_exec(AggExecSpec {
+      schema: schema.clone(),
+      row_li: row_li.clone(),
+      group_col_li: group_col_li.clone(),
+      agg_li: build_agg(),
+      out_ty: out_ty.clone(),
+      work_mem: 64 * 1024 * 1024,
+      spill: None,
+    });
     let mut mem_ctx = memory_ctx();
     let expected = collect_sorted(&mut mem_exec, &mut mem_ctx).await?;
     assert_eq!(expected.len(), (OTHER_GROUPS + 1) as usize);
 
-    let mut local_exec = build_exec(
-      schema.clone(),
-      row_li.clone(),
-      group_col_li.clone(),
-      build_agg(),
-      out_ty.clone(),
-      WORK_MEM,
-      Some(dir.spill(WORK_MEM)),
-    );
+    let mut local_exec = build_exec(AggExecSpec {
+      schema: schema.clone(),
+      row_li: row_li.clone(),
+      group_col_li: group_col_li.clone(),
+      agg_li: build_agg(),
+      out_ty: out_ty.clone(),
+      work_mem: WORK_MEM,
+      spill: Some(dir.spill(WORK_MEM)),
+    });
     let mut local_ctx = TestCtx::new(TimeoutBudget::empty())
       .with_work_mem(WORK_MEM)
       .with_spill_dir(dir.0.clone());
@@ -476,15 +487,15 @@ fn agg_spill_output_skew_recursion_matches_memory() -> TestResult {
     assert_eq!(local, expected);
 
     let pool = build_pool()?;
-    let mut parallel_exec = build_exec(
+    let mut parallel_exec = build_exec(AggExecSpec {
       schema,
       row_li,
       group_col_li,
-      build_agg(),
+      agg_li: build_agg(),
       out_ty,
-      WORK_MEM,
-      Some(dir.spill(WORK_MEM)),
-    );
+      work_mem: WORK_MEM,
+      spill: Some(dir.spill(WORK_MEM)),
+    });
     let mut parallel_ctx = TestCtx::new(TimeoutBudget::empty())
       .with_work_mem(WORK_MEM)
       .with_spill_dir(dir.0.clone())
@@ -516,15 +527,15 @@ fn agg_spill_output_cancel_returns_canceled_and_keeps_worker_pool() -> TestResul
         AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(1))),
       ]
     };
-    let mut mem_exec = build_exec(
-      schema.clone(),
-      row_li.clone(),
-      group_col_li.clone(),
-      build_agg(),
-      out_ty.clone(),
-      64 * 1024 * 1024,
-      None,
-    );
+    let mut mem_exec = build_exec(AggExecSpec {
+      schema: schema.clone(),
+      row_li: row_li.clone(),
+      group_col_li: group_col_li.clone(),
+      agg_li: build_agg(),
+      out_ty: out_ty.clone(),
+      work_mem: 64 * 1024 * 1024,
+      spill: None,
+    });
     let mut mem_ctx = memory_ctx();
     let expected = collect_sorted(&mut mem_exec, &mut mem_ctx).await?;
     assert_eq!(expected.len(), GROUP_CNT as usize);
@@ -537,15 +548,15 @@ fn agg_spill_output_cancel_returns_canceled_and_keeps_worker_pool() -> TestResul
         .with_work_mem(WORK_MEM)
         .with_spill_dir(dir.0.clone())
         .with_abort(token);
-      let mut exec = build_exec(
-        schema.clone(),
-        row_li.clone(),
-        group_col_li.clone(),
-        build_agg(),
-        out_ty.clone(),
-        WORK_MEM,
-        Some(dir.spill(WORK_MEM)),
-      );
+      let mut exec = build_exec(AggExecSpec {
+        schema: schema.clone(),
+        row_li: row_li.clone(),
+        group_col_li: group_col_li.clone(),
+        agg_li: build_agg(),
+        out_ty: out_ty.clone(),
+        work_mem: WORK_MEM,
+        spill: Some(dir.spill(WORK_MEM)),
+      });
       let first = timeout(Duration::from_secs(5), exec.next_chunk(&mut ctx))
         .await
         .map_err(|_| "local spilled aggregate first pull timed out")??
@@ -574,15 +585,15 @@ fn agg_spill_output_cancel_returns_canceled_and_keeps_worker_pool() -> TestResul
         .with_spill_dir(dir.0.clone())
         .with_parallel(Rc::clone(&pool.client))
         .with_abort(token);
-      let mut exec = build_exec(
-        schema.clone(),
-        row_li.clone(),
-        group_col_li.clone(),
-        build_agg(),
-        out_ty.clone(),
-        WORK_MEM,
-        Some(dir.spill(WORK_MEM)),
-      );
+      let mut exec = build_exec(AggExecSpec {
+        schema: schema.clone(),
+        row_li: row_li.clone(),
+        group_col_li: group_col_li.clone(),
+        agg_li: build_agg(),
+        out_ty: out_ty.clone(),
+        work_mem: WORK_MEM,
+        spill: Some(dir.spill(WORK_MEM)),
+      });
       let first = timeout(Duration::from_secs(5), exec.next_chunk(&mut ctx))
         .await
         .map_err(|_| "parallel spilled aggregate first pull timed out")??
@@ -603,15 +614,15 @@ fn agg_spill_output_cancel_returns_canceled_and_keeps_worker_pool() -> TestResul
       .with_work_mem(64 * 1024 * 1024)
       .with_spill_dir(dir.0.clone())
       .with_parallel(Rc::clone(&pool.client));
-    let mut retry_exec = build_exec(
+    let mut retry_exec = build_exec(AggExecSpec {
       schema,
       row_li,
       group_col_li,
-      build_agg(),
+      agg_li: build_agg(),
       out_ty,
-      64 * 1024 * 1024,
-      None,
-    );
+      work_mem: 64 * 1024 * 1024,
+      spill: None,
+    });
     let retry = timeout(
       Duration::from_secs(5),
       collect_sorted(&mut retry_exec, &mut retry_ctx),

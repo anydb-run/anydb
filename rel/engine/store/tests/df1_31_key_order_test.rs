@@ -244,22 +244,9 @@ fn df1_31_fixed8_non_unique_index_omits_length_trailer_with_mock_parity() -> Tes
         ),
       ])?;
       let handle = Handle::from_i64(id);
-      store_txn
-        .put(
-          table_id,
-          &shard,
-          RowBytes::new(handle.as_slice(), &row),
-          PutMode::Insert,
-        )
-        .await?;
-      mock_txn
-        .put(
-          table_id,
-          &shard,
-          RowBytes::new(handle.as_slice(), &row),
-          PutMode::Insert,
-        )
-        .await?;
+      let rb = RowBytes::new(handle.as_slice(), &row);
+      store_txn.put(table_id, &shard, rb, PutMode::Insert).await?;
+      mock_txn.put(table_id, &shard, rb, PutMode::Insert).await?;
     }
 
     let raw_15 = encode_numeric_bytes("1.5")?;
@@ -438,22 +425,9 @@ fn df1_31_text_escaping_negative_and_multicolumn_scan_order_parity() -> TestResu
         (ColId::new(4), OwnedDatum::Text(label.into())),
       ])?;
       let handle = Handle::from_i64(id);
-      store_txn
-        .put(
-          table_id,
-          &shard,
-          RowBytes::new(handle.as_slice(), &row),
-          PutMode::Insert,
-        )
-        .await?;
-      mock_txn
-        .put(
-          table_id,
-          &shard,
-          RowBytes::new(handle.as_slice(), &row),
-          PutMode::Insert,
-        )
-        .await?;
+      let rb = RowBytes::new(handle.as_slice(), &row);
+      store_txn.put(table_id, &shard, rb, PutMode::Insert).await?;
+      mock_txn.put(table_id, &shard, rb, PutMode::Insert).await?;
     }
     store_txn.commit().await?;
     mock_txn.commit().await?;
@@ -467,6 +441,8 @@ fn df1_31_text_escaping_negative_and_multicolumn_scan_order_parity() -> TestResu
       .collect();
     let expected_multi_rev: Vec<Handle> = expected_multi_fwd.iter().rev().cloned().collect();
 
+    let full_fwd = IndexRange::forward(shard.clone(), Vec::new(), Vec::new(), usize::MAX);
+    let full_rev = IndexRange::reverse(shard.clone(), Vec::new(), Vec::new(), usize::MAX);
     for (idx, expected_fwd, expected_rev) in [
       (
         idx_score,
@@ -475,39 +451,22 @@ fn df1_31_text_escaping_negative_and_multicolumn_scan_order_parity() -> TestResu
       ),
       (idx_multi, expected_multi_fwd, expected_multi_rev),
     ] {
-      let store_fwd = RelIndex::range(
-        &store_read,
-        table_id,
-        idx,
-        &IndexRange::forward(shard.clone(), Vec::new(), Vec::new(), usize::MAX),
-      )
-      .await?;
-      let mock_fwd = RelIndex::range(
-        &mock_read,
-        table_id,
-        idx,
-        &IndexRange::forward(shard.clone(), Vec::new(), Vec::new(), usize::MAX),
-      )
-      .await?;
-      assert_eq!(store_fwd, expected_fwd);
-      assert_eq!(mock_fwd, expected_fwd);
-
-      let store_rev = RelIndex::range(
-        &store_read,
-        table_id,
-        idx,
-        &IndexRange::reverse(shard.clone(), Vec::new(), Vec::new(), usize::MAX),
-      )
-      .await?;
-      let mock_rev = RelIndex::range(
-        &mock_read,
-        table_id,
-        idx,
-        &IndexRange::reverse(shard.clone(), Vec::new(), Vec::new(), usize::MAX),
-      )
-      .await?;
-      assert_eq!(store_rev, expected_rev);
-      assert_eq!(mock_rev, expected_rev);
+      assert_eq!(
+        RelIndex::range(&store_read, table_id, idx, &full_fwd).await?,
+        expected_fwd
+      );
+      assert_eq!(
+        RelIndex::range(&mock_read, table_id, idx, &full_fwd).await?,
+        expected_fwd
+      );
+      assert_eq!(
+        RelIndex::range(&store_read, table_id, idx, &full_rev).await?,
+        expected_rev
+      );
+      assert_eq!(
+        RelIndex::range(&mock_read, table_id, idx, &full_rev).await?,
+        expected_rev
+      );
     }
 
     // Label index sorts by raw UTF-8/NUL byte order, breaking ties by ascending 8-byte IntPk handle.
@@ -515,22 +474,14 @@ fn df1_31_text_escaping_negative_and_multicolumn_scan_order_parity() -> TestResu
       .into_iter()
       .map(Handle::from_i64)
       .collect();
-    let store_label = RelIndex::range(
-      &store_read,
-      table_id,
-      idx_label,
-      &IndexRange::forward(shard.clone(), Vec::new(), Vec::new(), usize::MAX),
-    )
-    .await?;
-    let mock_label = RelIndex::range(
-      &mock_read,
-      table_id,
-      idx_label,
-      &IndexRange::forward(shard.clone(), Vec::new(), Vec::new(), usize::MAX),
-    )
-    .await?;
-    assert_eq!(store_label, expected_label_fwd);
-    assert_eq!(mock_label, expected_label_fwd);
+    assert_eq!(
+      RelIndex::range(&store_read, table_id, idx_label, &full_fwd).await?,
+      expected_label_fwd
+    );
+    assert_eq!(
+      RelIndex::range(&mock_read, table_id, idx_label, &full_fwd).await?,
+      expected_label_fwd
+    );
 
     // Bounded multi-column range `[(-1, ""), (-1, "b"))` constructed from independent fixed bytes.
     let bound_start = vec![

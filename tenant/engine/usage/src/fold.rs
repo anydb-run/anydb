@@ -141,6 +141,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<usize> {
+    ensure_live(budget, abort)?;
     if sealed_hour == 0 {
       return Ok(0);
     }
@@ -253,18 +254,7 @@ async fn ensure_org_hour_batch<'a, B: KvStore + 'static>(
 ) -> Result<&'a mut HourBatch> {
   let switching = matches!(cur_org, Some((cur_id, _)) if *cur_id != tenant_id);
   if switching && let Some((prev_id, prev_map)) = cur_org.take() {
-    *removed = removed.saturating_add(
-      flush_org_hours(
-        ctx.store,
-        ctx.backend,
-        prev_id,
-        ctx.engine,
-        prev_map,
-        ctx.budget,
-        ctx.abort,
-      )
-      .await?,
-    );
+    *removed = removed.saturating_add(flush_org_hours(ctx, prev_id, prev_map).await?);
   }
   let (_, org_map) = cur_org.get_or_insert_with(|| (tenant_id, BTreeMap::new()));
   Ok(org_map.entry(hour_ts).or_insert_with(|| HourBatch {
@@ -401,9 +391,14 @@ async fn fold_target_single_pass<B: KvStore + 'static>(
     let Some((prev_id, prev_map)) = cur_org.take() else {
       continue;
     };
-    removed = removed.saturating_add(
-      flush_org_hours(store, backend, prev_id, engine, prev_map, budget, abort).await?,
-    );
+    let flush_ctx = FoldCtx {
+      store,
+      backend,
+      engine,
+      budget,
+      abort,
+    };
+    removed = removed.saturating_add(flush_org_hours(&flush_ctx, prev_id, prev_map).await?);
   }
   Ok(removed)
 }
@@ -451,14 +446,15 @@ fn chunk_org_hours(org_map: BTreeMap<u64, HourBatch>) -> Vec<Vec<HourBatch>> {
 }
 
 async fn flush_org_hours<B: KvStore + 'static>(
-  store: &KvUsageStore<B>,
-  backend: &B,
+  ctx: &FoldCtx<'_, B>,
   org_id: u64,
-  engine: EngineId,
   org_map: BTreeMap<u64, HourBatch>,
-  budget: TimeoutBudget,
-  abort: &AbortToken,
 ) -> Result<usize> {
+  let store = ctx.store;
+  let backend = ctx.backend;
+  let engine = ctx.engine;
+  let budget = ctx.budget;
+  let abort = ctx.abort;
   let ancestor_ids = store.load_ancestor_ids(org_id, budget, abort).await?;
   let mut queue: Vec<Vec<HourBatch>> = chunk_org_hours(org_map);
   queue.reverse();

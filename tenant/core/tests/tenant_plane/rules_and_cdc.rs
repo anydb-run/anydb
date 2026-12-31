@@ -18,6 +18,30 @@ use super::common::{
   TestSink, block_on, drain_cdc, is_r03_outbox_key, outbox_entries, session, trigger_errors,
 };
 
+fn stage_ev(
+  plane: &TenantPlane<MemKvStore>,
+  ctx: TriggerCtx,
+  origin_tenant_id: TenantId,
+  occurred_ms: u64,
+  occurrence_id: u64,
+  event: &EventInput,
+) -> (TestSink, usize) {
+  let mut sink = TestSink::default();
+  let staged = plane
+    .stage_in_txn(
+      &mut sink,
+      &ctx,
+      &EventStageReq {
+        origin_tenant_id,
+        occurred_ms,
+        occurrence_id,
+        input: event.as_ref(),
+      },
+    )
+    .expect("stage");
+  (sink, staged)
+}
+
 #[test]
 fn trigger_rules_outbox_loop_breaker_and_truncation() {
   block_on(Box::pin(async {
@@ -71,19 +95,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
       payload: b"row".to_vec(),
     };
     let before_ts = drain_cdc(&store).await;
-    let mut sink = TestSink::default();
-    let staged = plane
-      .stage_in_txn(
-        &mut sink,
-        &TriggerCtx::new(77),
-        &EventStageReq {
-          origin_tenant_id: child,
-          occurred_ms: 1234,
-          occurrence_id: 1,
-          input: event.as_ref(),
-        },
-      )
-      .expect("stage");
+    let (sink, staged) = stage_ev(&plane, TriggerCtx::new(77), child, 1234, 1, &event);
     assert_eq!(staged, 1);
     assert_eq!(sink.puts.len(), 1);
     let delta = store
@@ -107,24 +119,12 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
     assert_eq!(env.trace_id, 77);
     assert_eq!(env.inline_payload, b"row");
     assert!(!entry.truncated);
-    let mut no_match = TestSink::default();
     let other_event = EventInput {
       event_kind: "read".to_owned(),
       ..event.clone()
     };
     assert_eq!(
-      plane
-        .stage_in_txn(
-          &mut no_match,
-          &TriggerCtx::new(1),
-          &EventStageReq {
-            origin_tenant_id: child,
-            occurred_ms: 1,
-            occurrence_id: 2,
-            input: other_event.as_ref(),
-          },
-        )
-        .expect("stage"),
+      stage_ev(&plane, TriggerCtx::new(1), child, 1, 2, &other_event).1,
       0
     );
     let subtree_business = plane
@@ -173,22 +173,8 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
       event_kind: "create".to_owned(),
       payload: b"{}".to_vec(),
     };
-    let mut sys_sink = TestSink::default();
-    assert_eq!(
-      plane
-        .stage_in_txn(
-          &mut sys_sink,
-          &TriggerCtx::new(91),
-          &EventStageReq {
-            origin_tenant_id: child,
-            occurred_ms: 2,
-            occurrence_id: 3,
-            input: sys_event.as_ref(),
-          },
-        )
-        .expect("stage sys"),
-      1
-    );
+    let (sys_sink, sys_staged) = stage_ev(&plane, TriggerCtx::new(91), child, 2, 3, &sys_event);
+    assert_eq!(sys_staged, 1);
     let sys_entries = outbox_entries(&sys_sink);
     assert_eq!(sys_entries.len(), 1);
     assert_eq!(sys_entries[0].2.runner_tenant_id, TenantId::ROOT.get());
@@ -213,22 +199,17 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
       event_kind: "tick".to_owned(),
       payload: Vec::new(),
     };
-    let mut loop_sink = TestSink::default();
-    let _ = plane
-      .stage_in_txn(
-        &mut loop_sink,
-        &TriggerCtx {
-          trace_id: 5,
-          hop_depth: 1,
-        },
-        &EventStageReq {
-          origin_tenant_id: child,
-          occurred_ms: 3,
-          occurrence_id: 4,
-          input: loop_event.as_ref(),
-        },
-      )
-      .expect("stage loop");
+    let (loop_sink, _) = stage_ev(
+      &plane,
+      TriggerCtx {
+        trace_id: 5,
+        hop_depth: 1,
+      },
+      child,
+      3,
+      4,
+      &loop_event,
+    );
     let errors = trigger_errors(&loop_sink);
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].rule_id, loop_rule.rule_id);
@@ -257,19 +238,7 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
       event_kind: "error".to_owned(),
       payload: Vec::new(),
     };
-    let mut alert_sink = TestSink::default();
-    let staged = plane
-      .stage_in_txn(
-        &mut alert_sink,
-        &TriggerCtx::new(9),
-        &EventStageReq {
-          origin_tenant_id: child,
-          occurred_ms: 4,
-          occurrence_id: 5,
-          input: alert_event.as_ref(),
-        },
-      )
-      .expect("stage alert");
+    let (alert_sink, staged) = stage_ev(&plane, TriggerCtx::new(9), child, 4, 5, &alert_event);
     assert_eq!(staged, 1, "only the parent subtree audit rule may fire");
     let alert_entries = outbox_entries(&alert_sink);
     assert_eq!(alert_entries.len(), 1);
@@ -285,25 +254,18 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
       event_kind: "write".to_owned(),
       payload: vec![7u8; 17_000],
     };
-    let mut big_sink = TestSink::default();
-    assert_eq!(
-      plane
-        .stage_in_txn(
-          &mut big_sink,
-          &TriggerCtx {
-            trace_id: 11,
-            hop_depth: DEFAULT_MAX_DEPTH - 1
-          },
-          &EventStageReq {
-            origin_tenant_id: child,
-            occurred_ms: 5,
-            occurrence_id: 6,
-            input: big.as_ref(),
-          },
-        )
-        .expect("stage big"),
-      1
+    let (big_sink, big_staged) = stage_ev(
+      &plane,
+      TriggerCtx {
+        trace_id: 11,
+        hop_depth: DEFAULT_MAX_DEPTH - 1,
+      },
+      child,
+      5,
+      6,
+      &big,
     );
+    assert_eq!(big_staged, 1);
     let big_entries = outbox_entries(&big_sink);
     assert_eq!(big_entries.len(), 1);
     assert!(big_entries[0].1.truncated);
@@ -522,33 +484,9 @@ fn retiring_tenant_removes_r03_outbox_rows() {
       event_kind: "write".to_owned(),
       payload: b"payload".to_vec(),
     };
-    let mut sink_one = TestSink::default();
-    let staged_one = plane
-      .stage_in_txn(
-        &mut sink_one,
-        &TriggerCtx::new(42),
-        &EventStageReq {
-          origin_tenant_id: victim,
-          occurred_ms: 1000,
-          occurrence_id: 7,
-          input: event.as_ref(),
-        },
-      )
-      .expect("stage first");
+    let (mut sink_one, staged_one) = stage_ev(&plane, TriggerCtx::new(42), victim, 1000, 7, &event);
     assert_eq!(staged_one, 1);
-    let mut sink_two = TestSink::default();
-    let staged_two = plane
-      .stage_in_txn(
-        &mut sink_two,
-        &TriggerCtx::new(43),
-        &EventStageReq {
-          origin_tenant_id: victim,
-          occurred_ms: 2000,
-          occurrence_id: 8,
-          input: event.as_ref(),
-        },
-      )
-      .expect("stage second");
+    let (mut sink_two, staged_two) = stage_ev(&plane, TriggerCtx::new(43), victim, 2000, 8, &event);
     assert_eq!(staged_two, 1);
     let (victim_key_one, victim_val_one) = sink_one.puts.pop().expect("first outbox put");
     let (victim_key_two, victim_val_two) = sink_two.puts.pop().expect("second outbox put");
@@ -746,48 +684,24 @@ fn fd1_17_event_mask_and_alert_identity_remain_orthogonal() {
     );
 
     // Non-alert S3 rule with non-zero event_mask stages OutboxEnvelope with is_alert_rule = false.
-    let mut s3_sink = TestSink::default();
     let s3_ev = EventInput {
       engine_id: EngineId::S3,
       source_path: String::from("s3/bkt/k"),
       event_kind: String::from("put"),
       payload: b"ok".to_vec(),
     };
-    let s3_staged = plane
-      .stage_in_txn(
-        &mut s3_sink,
-        &TriggerCtx::new(50),
-        &EventStageReq {
-          origin_tenant_id: tid,
-          occurred_ms: 10,
-          occurrence_id: 50,
-          input: s3_ev.as_ref(),
-        },
-      )
-      .expect("stage s3");
+    let (s3_sink, s3_staged) = stage_ev(&plane, TriggerCtx::new(50), tid, 10, 50, &s3_ev);
     assert_eq!(s3_staged, 1);
     assert!(!outbox_entries(&s3_sink)[0].2.is_alert_rule);
 
     // On sys/trigger_error, only the true alert rule is suppressed; non-alert non-zero mask fires.
-    let mut err_sink = TestSink::default();
     let err_ev = EventInput {
       engine_id: EngineId::SYS,
       source_path: String::from("sys/trigger_error"),
       event_kind: String::from("error"),
       payload: Vec::new(),
     };
-    let err_staged = plane
-      .stage_in_txn(
-        &mut err_sink,
-        &TriggerCtx::new(51),
-        &EventStageReq {
-          origin_tenant_id: tid,
-          occurred_ms: 11,
-          occurrence_id: 51,
-          input: err_ev.as_ref(),
-        },
-      )
-      .expect("stage err");
+    let (err_sink, err_staged) = stage_ev(&plane, TriggerCtx::new(51), tid, 11, 51, &err_ev);
     assert_eq!(err_staged, 1);
     let entries = outbox_entries(&err_sink);
     assert_eq!(entries[0].1.rule_id, 701);

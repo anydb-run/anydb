@@ -161,15 +161,7 @@ fn rv39_01_acquire_registers_active_grant_renews_and_drains_cleanly() {
     let ctrl = mesh.shard_ctrl_tx();
     let mut epochs = Vec::new();
     for sid in 0..4_u64 {
-      let (tx, rx) = mpmc::one_async();
-      ctrl
-        .send(NodeShardCtrlCmd::Acquire {
-          shard_id: sid,
-          reply: tx,
-        })
-        .await
-        .expect("send acq");
-      epochs.push(rx.recv().await.expect("recv acq").expect("acq ok"));
+      epochs.push(acquire_cmd(&ctrl, sid).await.expect("acq ok"));
     }
 
     // Verify all acquired grants entered active_grant_li and renew cleanly past 1 TTL/3 cycle.
@@ -188,28 +180,10 @@ fn rv39_01_acquire_registers_active_grant_renews_and_drains_cleanly() {
     }
 
     // Drain shard 0 must find the registered grant in active_grant_li and revoke it cleanly.
-    let (dtx, drx) = mpmc::one_async();
-    ctrl
-      .send(NodeShardCtrlCmd::Drain {
-        shard_id: 0,
-        expected_owner: 1,
-        expected_epoch: epochs[0],
-        reply: dtx,
-      })
-      .await
-      .expect("send drain");
-    let drained_ep = drx.recv().await.expect("recv drain").expect("drain ok");
+    let drained_ep = drain_cmd(&ctrl, 0, 1, epochs[0]).await.expect("drain ok");
     assert_eq!(drained_ep, epochs[0]);
 
-    let (atx2, arx2) = mpmc::one_async();
-    ctrl
-      .send(NodeShardCtrlCmd::Acquire {
-        shard_id: 0,
-        reply: atx2,
-      })
-      .await
-      .expect("send acq2");
-    let ep2 = arx2.recv().await.expect("recv acq2").expect("acq2 ok");
+    let ep2 = acquire_cmd(&ctrl, 0).await.expect("acq2 ok");
     assert!(ep2 > epochs[0]);
 
     stop.trigger();
@@ -221,6 +195,18 @@ fn rv39_01_acquire_registers_active_grant_renews_and_drains_cleanly() {
 }
 
 type CtrlTx = MAsyncTx<mpmc::Ring<NodeShardCtrlCmd>>;
+
+async fn acquire_cmd(ctrl: &CtrlTx, shard: u64) -> Result<u64, String> {
+  let (tx, rx) = mpmc::one_async();
+  ctrl
+    .send(NodeShardCtrlCmd::Acquire {
+      shard_id: shard,
+      reply: tx,
+    })
+    .await
+    .expect("send acq");
+  rx.recv().await.expect("recv").map_err(|e| e.to_string())
+}
 
 async fn drain_cmd(ctrl: &CtrlTx, shard: u64, owner: u64, epoch: u64) -> Result<u64, String> {
   let (tx, rx) = mpmc::one_async();
@@ -328,15 +314,7 @@ fn rv39_if158_fenced_drain_rejects_invalid_and_reentry_replay() {
     let ctrl = mesh.shard_ctrl_tx();
     let rpc = witness_rpc(witness_addr).await;
 
-    let (tx, rx) = mpmc::one_async();
-    ctrl
-      .send(NodeShardCtrlCmd::Acquire {
-        shard_id: 0,
-        reply: tx,
-      })
-      .await
-      .expect("send acq");
-    let ep1 = rx.recv().await.expect("recv acq").expect("acq ok");
+    let ep1 = acquire_cmd(&ctrl, 0).await.expect("acq ok");
     assert!(ep1 > 0);
     let mut key = Vec::new();
     for _ in 0..400 {
@@ -370,15 +348,7 @@ fn rv39_if158_fenced_drain_rejects_invalid_and_reentry_replay() {
     wait_view(&rpc, 0, None).await;
     assert!(drain_cmd(&ctrl, 0, 1, ep1).await.is_err());
 
-    let (tx2, rx2) = mpmc::one_async();
-    ctrl
-      .send(NodeShardCtrlCmd::Acquire {
-        shard_id: 0,
-        reply: tx2,
-      })
-      .await
-      .expect("acq2");
-    let ep2 = rx2.recv().await.expect("recv acq2").expect("acq2 ok");
+    let ep2 = acquire_cmd(&ctrl, 0).await.expect("acq2 ok");
     assert!(ep2 > ep1, "same-shard re-entry must advance epoch: {ep2}");
     write_read_epoch(&kv, &key, NodeId(1), ep2, b"e2-v1").await;
     assert!(drain_cmd(&ctrl, 0, 1, ep1).await.is_err());
@@ -468,32 +438,15 @@ fn rv39_02_ctrl_router_nonblocking_and_4096_takeover_bounded() {
           let mut c0_futs = Vec::new();
           for _ in 0..24 {
             let tx = ctrl.clone();
-            c0_futs.push(spawn_local(async move {
-              let (rtx, rrx) = mpmc::one_async();
-              tx.send(NodeShardCtrlCmd::Acquire {
-                shard_id: 0,
-                reply: rtx,
-              })
-              .await
-              .expect("send s0");
-              rrx.recv().await
-            }));
+            c0_futs.push(spawn_local(async move { acquire_cmd(&tx, 0).await }));
           }
 
           let t0 = Instant::now();
           for (owner, epoch) in [(0, s1_ep), (1, 0), (2, s1_ep), (1, s1_ep + 1)] {
-            let (btx, brx) = mpmc::one_async();
-            ctrl
-              .send(NodeShardCtrlCmd::Drain {
-                shard_id: 1,
-                expected_owner: owner,
-                expected_epoch: epoch,
-                reply: btx,
-              })
-              .await
-              .expect("send bad s1 drain");
-            let bad = brx.recv().await.expect("recv bad s1 drain");
-            assert!(bad.is_err(), "shard 1 drain ({owner}, {epoch}) must fail");
+            assert!(
+              drain_cmd(&ctrl, 1, owner, epoch).await.is_err(),
+              "shard 1 drain ({owner}, {epoch}) must fail"
+            );
           }
           assert!(
             view_lease(&rpc, 1)
@@ -501,31 +454,9 @@ fn rv39_02_ctrl_router_nonblocking_and_4096_takeover_bounded() {
               .is_some_and(|v| v.owner == Some(1) && v.epoch == s1_ep),
             "rejected drains must not revoke shard 1"
           );
-          let (dtx1, drx1) = mpmc::one_async();
-          ctrl
-            .send(NodeShardCtrlCmd::Drain {
-              shard_id: 1,
-              expected_owner: 1,
-              expected_epoch: s1_ep,
-              reply: dtx1,
-            })
-            .await
-            .expect("send s1 drain");
-          let d1_ep = drx1
-            .recv()
-            .await
-            .expect("recv s1 drain")
-            .expect("drain s1 ok");
+          let d1_ep = drain_cmd(&ctrl, 1, 1, s1_ep).await.expect("drain s1 ok");
           assert_eq!(d1_ep, s1_ep);
-          let (atx1, arx1) = mpmc::one_async();
-          ctrl
-            .send(NodeShardCtrlCmd::Acquire {
-              shard_id: 1,
-              reply: atx1,
-            })
-            .await
-            .expect("send s1 acq");
-          let a1_ep = arx1.recv().await.expect("recv s1 acq").expect("acq s1 ok");
+          let a1_ep = acquire_cmd(&ctrl, 1).await.expect("acq s1 ok");
           assert!(a1_ep > d1_ep);
           assert!(
             t0.elapsed() < Duration::from_secs(2),
@@ -744,33 +675,17 @@ fn rv39_03_dual_core_dispatch_not_held_does_not_wipe_sibling_owner() {
           assert_eq!(mesh.lookup_shard_owner(1).await, Some(1));
 
           // Drain shard 1 on core 1 -> stale forward gets NotHeld (clears only core 0 cache) without wiping new owner on re-acquire.
-          let (dtx, drx) = mpmc::one_async();
-          mesh
-            .shard_ctrl_tx()
-            .send(NodeShardCtrlCmd::Drain {
-              shard_id: 1,
-              expected_owner: 1,
-              expected_epoch: f1[0].epoch.0,
-              reply: dtx,
-            })
+          let _ = drain_cmd(&mesh.shard_ctrl_tx(), 1, 1, f1[0].epoch.0)
             .await
-            .expect("send drain1");
-          let _ = drx.recv().await.expect("recv drain1").expect("drain1 ok");
+            .expect("drain1 ok");
           assert!(matches!(
             kv.get(&s1_key, None, None).await,
             Err(KvErr::StaleEpoch { .. })
           ));
 
-          let (atx, arx) = mpmc::one_async();
-          mesh
-            .shard_ctrl_tx()
-            .send(NodeShardCtrlCmd::Acquire {
-              shard_id: 1,
-              reply: atx,
-            })
+          let _ = acquire_cmd(&mesh.shard_ctrl_tx(), 1)
             .await
-            .expect("send acq1");
-          let _ = arx.recv().await.expect("recv acq1").expect("acq1 ok");
+            .expect("acq1 ok");
           assert_eq!(mesh.lookup_shard_owner(1).await, Some(1));
           assert_eq!(
             kv.get(&s1_key, None, None)

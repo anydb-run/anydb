@@ -10,8 +10,7 @@ use hio_exec::{Either, join_wave, select, yield_now};
 use log::warn;
 
 use super::state::{
-  ItemOutcome, PartitionId, RESOLVE_CONCURRENCY, SCRUB_STATE_PREFIX, pick_catchup_partition,
-  resolve_key_partition,
+  ItemOutcome, PartitionId, SCRUB_STATE_PREFIX, pick_catchup_partition, resolve_key_partition,
 };
 
 pub(super) const STAGE_SWEEP_BATCH_PER_DRIVE: usize = 128;
@@ -76,12 +75,20 @@ where
     self.reset_scrub_batch();
     self.reset_drain_batch();
     self.persist_state().await;
-    self.budget.reset_pass();
+    if self.scrub_active && !self.in_backoff && !self.cfg.pass_cooldown.is_zero() {
+      self.next_scrub_at = self
+        .next_scrub_at
+        .max(Instant::now() + self.cfg.pass_cooldown);
+      self.need_pass_reset = true;
+    } else {
+      self.budget.reset_pass();
+      self.need_pass_reset = false;
+    }
     yield_now().await;
   }
 
   /// Ends the current pass once any rebuild, scan, object, or time budget runs low.
-  pub(super) async fn ensure_scrub_budget(&mut self) {
+  pub(super) async fn ensure_scrub_budget(&mut self) -> bool {
     let max_rebuild = self.budget.max_byte_per_pass();
     let low_rebuild =
       max_rebuild > 0 && self.budget.remaining_rebuild_byte() < (max_rebuild / 2).max(1);
@@ -109,7 +116,9 @@ where
       || low_time
     {
       self.end_exhausted_pass().await;
+      return true;
     }
+    false
   }
 
   /// Persists scrub state only when the current step actually advanced state.
@@ -157,7 +166,7 @@ where
           probe_indices
             .iter()
             .map(|&idx| resolve_key_partition(&self.pool, &page.item_li[idx].key)),
-          RESOLVE_CONCURRENCY,
+          self.cfg.resolve_concurrency.max(1),
         ),
       )
       .await
@@ -192,6 +201,11 @@ where
           .is_some_and(|last| last >= key.as_str())
       });
       if !already_scanned && !self.is_inflight_key(pid, key) {
+        if self.budget.is_scan_exhausted() {
+          self.persist_if_progress(progressed).await;
+          self.end_exhausted_pass().await;
+          return;
+        }
         let mut advance_part = false;
         match self.heal_key_with_pid(key, pid, false).await {
           ItemOutcome::Done => advance_part = true,
@@ -357,7 +371,7 @@ where
           probe_indices
             .iter()
             .map(|&idx| resolve_key_partition(&self.pool, &page.item_li[idx].key)),
-          RESOLVE_CONCURRENCY,
+          self.cfg.resolve_concurrency.max(1),
         ),
       )
       .await
@@ -384,6 +398,15 @@ where
         }
         saw_defer = true;
         continue;
+      }
+      if self.budget.is_scan_exhausted() {
+        if let Some(ref k) = last_done {
+          self.advance_part_last_key(pid, k);
+        }
+        let part = self.partitions.entry(pid).or_default();
+        (part.degraded, part.dirty, self.state_dirty) = (true, true, true);
+        self.end_exhausted_pass().await;
+        return false;
       }
       match self.heal_key_with_pid(key, Some(pid), false).await {
         ItemOutcome::Done => {

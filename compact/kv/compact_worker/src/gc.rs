@@ -15,7 +15,7 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 pub use crate::gc_tracker::ScopeGcTracker;
 use crate::{
-  gc_tracker::{gc_pending_key, load_gc_pending, sync_gc_pending},
+  gc_tracker::{PagePrepareCtx, gc_pending_key, load_gc_pending, sync_gc_pending},
   runner::discover_scope_li,
   runner_exec::{ObjRef, WorkerRetryingObj},
 };
@@ -538,10 +538,12 @@ impl<B: ObjStore> SafeGc<B> {
         let (candidate_sst_li, saturated_cnt) = tracker.prepare_page(
           scope,
           &candidate_ids,
-          &protected,
-          safe_sst_cutoff,
-          now_ms,
-          scan_gen,
+          PagePrepareCtx {
+            protected: &protected,
+            safe_sst_cutoff,
+            now_ms,
+            scan_gen,
+          },
         );
         report.saturated_cnt = report.saturated_cnt.saturating_add(saturated_cnt);
         for (id, last_seen_ms) in candidate_sst_li {

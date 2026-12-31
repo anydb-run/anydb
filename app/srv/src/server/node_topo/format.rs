@@ -295,16 +295,30 @@ const INIT_FORMAT_BUDGET: Duration = Duration::from_secs(30);
 #[cfg(feature = "role-kv")]
 const INIT_FORMAT_BACKOFF: Duration = Duration::from_millis(150);
 
+/// Parameters for negotiating cluster shard format against topology seeds.
+#[cfg(feature = "role-kv")]
+pub(in crate::server) struct InitFormatArgs<'a> {
+  pub(in crate::server) seed_addr_li: &'a [SocketAddr],
+  pub(in crate::server) core_idx: usize,
+  pub(in crate::server) requested_shard_count: Option<u32>,
+  pub(in crate::server) route_alg_ver: u16,
+  pub(in crate::server) peer_mtls: Option<&'a ResolvedPeerMtlsCfg>,
+  pub(in crate::server) endpoints: Option<&'a NodeEndpointSet>,
+}
+
 #[cfg(feature = "role-kv")]
 pub(in crate::server) async fn init_format_with_mtls(
-  seed_addr_li: &[SocketAddr],
-  core_idx: usize,
-  requested_shard_count: Option<u32>,
-  route_alg_ver: u16,
+  args: InitFormatArgs<'_>,
   stop: &Shutdown,
-  peer_mtls: Option<&ResolvedPeerMtlsCfg>,
-  endpoints: Option<&NodeEndpointSet>,
 ) -> Result<(u32, u16)> {
+  let InitFormatArgs {
+    seed_addr_li,
+    core_idx,
+    requested_shard_count,
+    route_alg_ver,
+    peer_mtls,
+    endpoints,
+  } = args;
   if seed_addr_li.is_empty() {
     return Err(Error::Invalid(String::from(
       "seed_addr_li cannot be empty for init_format",

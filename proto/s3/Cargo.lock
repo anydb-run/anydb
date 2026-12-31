@@ -32,7 +32,6 @@ dependencies = [
  "anydb_spi_type",
  "hio_ctrl",
  "hio_exec",
- "hio_trait",
  "ihash",
  "log",
  "thiserror",
@@ -131,7 +130,6 @@ dependencies = [
  "anydb_spi_type",
  "anydb_tuple",
  "hio_exec",
- "hio_trait",
  "hipstr",
  "hlc_clock",
  "icode",
@@ -244,9 +242,7 @@ dependencies = [
  "anydb_spi_rel",
  "anydb_spi_type",
  "icode",
- "ihash",
  "rel_derive",
- "wsieve",
  "x509_lite",
 ]
 
@@ -275,6 +271,7 @@ dependencies = [
  "civil_date",
  "crc32c_simd",
  "hio",
+ "hio_exec",
  "hio_http_base",
  "hio_trait",
  "hmac",
@@ -342,10 +339,14 @@ dependencies = [
 name = "anydb_spi_rel"
 version = "0.1.0"
 dependencies = [
+ "anydb_spi_cron",
  "anydb_spi_kv",
  "anydb_spi_type",
+ "icode",
+ "ihash",
  "ordkey",
  "thiserror",
+ "wsieve",
 ]
 
 [[package]]
@@ -407,6 +408,7 @@ dependencies = [
  "crc32c_simd",
  "hio_exec",
  "hio_sync",
+ "icode",
  "ihash",
  "ordkey",
  "size_lru",
@@ -418,7 +420,6 @@ version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_spi_type",
- "crc32fast",
  "icode",
  "ordkey",
  "smallvec",
@@ -1140,6 +1141,7 @@ version = "0.2.2"
 dependencies = [
  "hio_exec",
  "hio_slab",
+ "hio_trait",
 ]
 
 [[package]]
@@ -2165,6 +2167,7 @@ version = "0.1.0"
 dependencies = [
  "byte_b64",
  "civil_date",
+ "crypto_base",
 ]
 
 [[package]]

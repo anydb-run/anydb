@@ -5,37 +5,47 @@ use std::{rc::Rc, time::Duration};
 
 use anydb_kv_lsm::{LsmEngine, ReadSpan};
 use anydb_kv_shard::{ReadGuard, ReadProtectionKind, ReaderRegReq, ShardErr};
-use anydb_kv_txn::{
-  TxnStatus, decode_intent_key, decode_intent_record, decode_mvcc_key, decode_mvcc_val,
-  encode_mvcc_key, encode_user_end, encode_user_prefix, participant_status,
-};
+use anydb_kv_txn::{ScanProjection, ScanWindow, scan_shard_mvcc_window};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::{Epoch, ShardId};
-use hio_exec::{sleep, try_spawn_local};
+use hio_exec::try_spawn_local;
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
 
-use super::{ShardKvStore, map_shard_err, read_err::GuardErrCtx, scan};
+use super::{
+  ShardKvStore, map_shard_err,
+  read_batch::{txn_get as txn_get_op, txn_get_borrowed},
+  read_err::GuardErrCtx,
+  scan,
+};
 use crate::{
   proto::{
-    KV_WIRE_VERSION, KvRpcErr, KvTxnBatchGetItem, KvTxnBatchGetLock, KvTxnBatchGetReq,
-    KvTxnBatchGetResp, KvTxnGetReq, KvTxnGetResp, KvTxnScanReq, KvTxnScanResp, TXN_GET_LOCKED,
-    TXN_GET_OK, map_kv_to_rpc_err, validate_batch_get_len,
+    KvRpcErr, KvScanItem, KvTxnGetReq, KvTxnGetResp, KvTxnScanReq, KvTxnScanResp,
+    MAX_TXN_SCAN_BYTES, MAX_TXN_SCAN_LIMIT, SCAN_ITEM_OVERHEAD_BYTES,
+    SCAN_RESP_HEADER_OVERHEAD_BYTES, TXN_SCAN_LOCKED, TXN_SCAN_OK, map_kv_to_rpc_err,
   },
   proto_reader::{
     KvMemberSafeReportReq, KvMemberSafeReportResp, KvReaderLease, KvReaderRegReq,
-    KvReaderReleaseReq, KvReaderRenewReq, KvTxnBatchGetLeasedReq, KvTxnBatchGetLeasedResp,
-    KvTxnGetLeasedReq, KvTxnScanLeasedReq,
+    KvReaderReleaseReq, KvReaderRenewReq, KvTxnGetLeasedReq, KvTxnScanLeasedReq,
   },
 };
 
 macro_rules! batch_get_trait_methods {
-  ($($name:ident($req:ty) -> $resp:ty => $imp:ident),+ $(,)?) => { $(
+  ($($name:ident / $ref_name:ident ($req:ty) -> $resp:ty => $imp:ident),+ $(,)?) => { $(
     async fn $name(
       &self,
       shard: ShardId,
       epoch: Option<Epoch>,
       req: $req,
+    ) -> Result<$resp, KvRpcErr> {
+      self.$imp(shard, epoch, &req).await
+    }
+
+    async fn $ref_name(
+      &self,
+      shard: ShardId,
+      epoch: Option<Epoch>,
+      req: &$req,
     ) -> Result<$resp, KvRpcErr> {
       self.$imp(shard, epoch, req).await
     }
@@ -44,8 +54,8 @@ macro_rules! batch_get_trait_methods {
 
 const LATEST: HlcTs = HlcTs::new(u64::MAX, u32::MAX);
 const LATEST_FENCE_TS: (u64, u32) = (u64::MAX, u32::MAX);
-const SNAPSHOT_BLOCK_WAIT: Duration = Duration::from_millis(2);
-const READ_ATTEMPT_MAX: usize = 2;
+pub(super) const SNAPSHOT_BLOCK_WAIT: Duration = Duration::from_millis(50);
+pub(super) const READ_ATTEMPT_MAX: usize = 2;
 
 /// Unleased RPC entrypoints fail closed for historical reads because no reader lease covers them.
 pub(super) fn require_latest_read(read_ts: HlcTs) -> Result<(), KvRpcErr> {
@@ -200,38 +210,6 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
     self.read_with_guard(engine, target, read).await
   }
 
-  async fn read_batch_with_guard(
-    &self,
-    engine: LsmEngine<O, D>,
-    guard: ReadGuard,
-    read_ts: HlcTs,
-    key_li: &[Vec<u8>],
-    ctx: GuardErrCtx,
-  ) -> Result<KvTxnBatchGetResp, KvRpcErr> {
-    validate_batch_get_len(key_li.len())?;
-    let shard = ShardId(engine.shard_id());
-    let mut pending: Option<KvTxnBatchGetResp> = None;
-    for _ in 0..READ_ATTEMPT_MAX {
-      let seq = snapshot_seq_for_keys_wait(&engine, read_ts, key_li).await?;
-      let mut item_li = Vec::with_capacity(key_li.len());
-      let mut lock_li = Vec::new();
-      for (idx, key) in key_li.iter().enumerate() {
-        let resp = txn_get_key(engine.clone(), key, read_ts).await?;
-        push_batch_result(idx, key, resp, &mut item_li, &mut lock_li)?;
-      }
-      let after_seq = snapshot_seq_for_keys_wait(&engine, read_ts, key_li).await?;
-      self
-        .mgr
-        .validate_read(&guard, self.live_now_ms()?)
-        .map_err(|err| self.map_guard_err(shard, ctx, err))?;
-      let response = KvTxnBatchGetResp { item_li, lock_li };
-      if let Some(out) = finish_read_attempt(&mut pending, response, seq == after_seq) {
-        return out;
-      }
-    }
-    Err(KvRpcErr::KeyLocked)
-  }
-
   pub(super) async fn reader_register_impl(
     &self,
     shard: ShardId,
@@ -378,11 +356,42 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
     }
   }
 
+  pub(super) async fn txn_get_impl(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: &KvTxnGetReq,
+  ) -> Result<KvTxnGetResp, KvRpcErr> {
+    let read_ts = HlcTs::new(req.read_ms, req.read_log);
+    require_latest_read(read_ts)?;
+    let span = ReadSpan::Point(&req.key);
+    self
+      .read_snapshot(shard, epoch, read_ts, span, |engine| {
+        txn_get_op(engine, req, read_ts)
+      })
+      .await
+  }
+
+  pub(super) async fn txn_scan_impl(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: &KvTxnScanReq,
+  ) -> Result<KvTxnScanResp, KvRpcErr> {
+    let read_ts = HlcTs::new(req.read_ms, req.read_log);
+    require_latest_read(read_ts)?;
+    let span = ReadSpan::Range(&req.start, &req.end);
+    Box::pin(self.read_snapshot(shard, epoch, read_ts, span, |engine| {
+      scan::txn_scan(engine, req, read_ts)
+    }))
+    .await
+  }
+
   pub(super) async fn txn_get_leased_impl(
     &self,
     shard: ShardId,
     epoch: Option<Epoch>,
-    req: KvTxnGetLeasedReq,
+    req: &KvTxnGetLeasedReq,
   ) -> Result<KvTxnGetResp, KvRpcErr> {
     if req.lease.shard_id != shard.0 {
       return Err(KvRpcErr::SnapshotTooOld);
@@ -403,15 +412,7 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
     let guard = self
       .prepare_snapshot_guard(shard, guard, lease.read_ts, GuardErrCtx::Registered)
       .await?;
-    let inner = KvTxnGetReq {
-      wire_ver: KV_WIRE_VERSION,
-      shard_id: shard.0,
-      epoch: Some(engine.epoch().0),
-      key: req.key,
-      read_ms: lease.read_ts.physical_ms,
-      read_log: lease.read_ts.logical,
-    };
-    let span = ReadSpan::Point(&inner.key);
+    let span = ReadSpan::Point(&req.key);
     let target = GuardRead {
       guard,
       read_ts: lease.read_ts,
@@ -419,73 +420,26 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
       ctx: GuardErrCtx::Registered,
     };
     self
-      .read_with_guard(engine, target, |eng| txn_get(eng, &inner, lease.read_ts))
+      .read_with_guard(engine, target, |eng| {
+        txn_get_borrowed(eng, &req.key, lease.read_ts)
+      })
       .await
-  }
-
-  pub(super) async fn txn_batch_get_impl(
-    &self,
-    shard: ShardId,
-    epoch: Option<Epoch>,
-    req: KvTxnBatchGetReq,
-  ) -> Result<KvTxnBatchGetResp, KvRpcErr> {
-    validate_batch_get_len(req.key_li.len())?;
-    let read_ts = HlcTs::new(req.read_ms, req.read_log);
-    require_latest_read(read_ts)?;
-    let engine = self.engine_for(shard, epoch)?;
-    let guard = self.begin_snapshot(shard, engine.epoch(), read_ts).await?;
-    self
-      .read_batch_with_guard(
-        engine,
-        guard,
-        read_ts,
-        &req.key_li,
-        GuardErrCtx::Unregistered,
-      )
-      .await
-  }
-
-  pub(super) async fn txn_batch_get_leased_impl(
-    &self,
-    shard: ShardId,
-    epoch: Option<Epoch>,
-    req: KvTxnBatchGetLeasedReq,
-  ) -> Result<KvTxnBatchGetLeasedResp, KvRpcErr> {
-    validate_batch_get_len(req.key_li.len())?;
-    if req.lease.shard_id != shard.0 {
-      return Err(KvRpcErr::SnapshotTooOld);
-    }
-    let engine = self.engine_for(shard, epoch)?;
-    if req.lease.epoch != engine.epoch().0 {
-      return Err(KvRpcErr::StaleEpoch {
-        shard,
-        expected: engine.epoch(),
-        hint_owner: self.mgr.lease(shard).map(|l| l.owner),
-      });
-    }
-    let lease = req.lease.into_shard();
-    let read_ts = lease.read_ts;
-    let guard = self
-      .mgr
-      .admit_registered_read(&lease, self.live_now_ms()?)
-      .map_err(|err| self.map_reader_err(shard, err))?;
-    let guard = self
-      .prepare_snapshot_guard(shard, guard, read_ts, GuardErrCtx::Registered)
-      .await?;
-    let resp = self
-      .read_batch_with_guard(engine, guard, read_ts, &req.key_li, GuardErrCtx::Registered)
-      .await?;
-    Ok(KvTxnBatchGetLeasedResp {
-      item_li: resp.item_li,
-      lock_li: resp.lock_li,
-    })
   }
 
   pub(super) async fn txn_scan_leased_impl(
     &self,
     shard: ShardId,
     epoch: Option<Epoch>,
-    req: KvTxnScanLeasedReq,
+    req: &KvTxnScanLeasedReq,
+  ) -> Result<KvTxnScanResp, KvRpcErr> {
+    Box::pin(self.txn_scan_leased_inner(shard, epoch, req)).await
+  }
+
+  async fn txn_scan_leased_inner(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: &KvTxnScanLeasedReq,
   ) -> Result<KvTxnScanResp, KvRpcErr> {
     if req.lease.shard_id != shard.0 {
       return Err(KvRpcErr::SnapshotTooOld);
@@ -506,19 +460,7 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
     let guard = self
       .prepare_snapshot_guard(shard, guard, lease.read_ts, GuardErrCtx::Registered)
       .await?;
-    let inner = KvTxnScanReq {
-      wire_ver: KV_WIRE_VERSION,
-      shard_id: shard.0,
-      epoch: Some(engine.epoch().0),
-      start: req.start,
-      end: req.end,
-      reverse: req.reverse,
-      key_only: req.key_only,
-      limit: req.limit,
-      read_ms: lease.read_ts.physical_ms,
-      read_log: lease.read_ts.logical,
-    };
-    let span = ReadSpan::Range(&inner.start, &inner.end);
+    let span = ReadSpan::Range(&req.start, &req.end);
     let target = GuardRead {
       guard,
       read_ts: lease.read_ts,
@@ -527,16 +469,86 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
     };
     self
       .read_with_guard(engine, target, |eng| {
-        scan::txn_scan(eng, &inner, lease.read_ts)
+        scan_leased_window(eng, req, lease.read_ts)
       })
       .await
   }
 }
 
+async fn scan_leased_window<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver>(
+  engine: LsmEngine<O, D>,
+  req: &KvTxnScanLeasedReq,
+  read_ts: HlcTs,
+) -> Result<KvTxnScanResp, KvRpcErr> {
+  if !req.end.is_empty() && req.start > req.end {
+    return Err(KvRpcErr::InvalidRange);
+  }
+  let base = KvTxnScanResp {
+    state: TXN_SCAN_OK,
+    item_li: Vec::new(),
+    has_more: false,
+    lock_key: Vec::new(),
+    lock_txn_id: 0,
+    lock_start_ms: 0,
+    lock_start_log: 0,
+    lock_primary: Vec::new(),
+    lock_expire_ms: 0,
+  };
+  let limit = usize::try_from(req.limit)
+    .unwrap_or(MAX_TXN_SCAN_LIMIT)
+    .min(MAX_TXN_SCAN_LIMIT);
+  if limit == 0 || (!req.end.is_empty() && req.start == req.end) {
+    return Ok(base);
+  }
+  let window = ScanWindow {
+    start: &req.start,
+    end: &req.end,
+    read_ts,
+    reverse: req.reverse,
+    limit,
+    projection: ScanProjection::from(req.key_only),
+  };
+  let (pairs, shard_has_more, lock) = scan_shard_mvcc_window(&engine, window)
+    .await
+    .map_err(map_kv_to_rpc_err)?;
+  if let Some((lock_key, intent)) = lock {
+    return Ok(KvTxnScanResp {
+      state: TXN_SCAN_LOCKED,
+      lock_key,
+      lock_txn_id: intent.txn_id,
+      lock_start_ms: intent.start_ts.physical_ms,
+      lock_start_log: intent.start_ts.logical,
+      lock_primary: intent.primary_key,
+      lock_expire_ms: intent.expire_ms,
+      ..base
+    });
+  }
+  let mut item_li = Vec::with_capacity(pairs.len());
+  let mut used_bytes = SCAN_RESP_HEADER_OVERHEAD_BYTES;
+  let mut byte_truncated = false;
+  for (key, val) in pairs {
+    let row_bytes = key
+      .len()
+      .saturating_add(val.len())
+      .saturating_add(SCAN_ITEM_OVERHEAD_BYTES);
+    if !item_li.is_empty() && used_bytes.saturating_add(row_bytes) > MAX_TXN_SCAN_BYTES {
+      byte_truncated = true;
+      break;
+    }
+    used_bytes = used_bytes.saturating_add(row_bytes);
+    item_li.push(KvScanItem { key, val });
+  }
+  Ok(KvTxnScanResp {
+    item_li,
+    has_more: shard_has_more || byte_truncated,
+    ..base
+  })
+}
+
 /// Accepts a result only when the key-domain fence is stable or two bounded
 /// attempts observe the same value. Unrelated writes change the WAL sequence
 /// but not this value, while a torn intent resolution changes it.
-fn finish_read_attempt<T: PartialEq>(
+pub(super) fn finish_read_attempt<T: PartialEq>(
   pending: &mut Option<T>,
   response: T,
   stable: bool,
@@ -560,29 +572,21 @@ fn finish_read_attempt<T: PartialEq>(
 // Intent resolution may publish rows and remove the intent between scans.
 // Reject a torn observation even if the commit registry is empty again.
 // Latest reads still use their key span so disjoint writes do not block them.
+pub(super) fn fence_ts(read_ts: HlcTs) -> (u64, u32) {
+  if read_ts == LATEST {
+    LATEST_FENCE_TS
+  } else {
+    (read_ts.physical_ms, read_ts.logical)
+  }
+}
+
 pub(super) fn snapshot_seq<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver>(
   engine: &LsmEngine<O, D>,
   read_ts: HlcTs,
   span: ReadSpan<'_>,
 ) -> Result<u64, KvRpcErr> {
-  let ts = if read_ts == LATEST {
-    LATEST_FENCE_TS
-  } else {
-    (read_ts.physical_ms, read_ts.logical)
-  };
-  if engine.blocks_snapshot(ts, span) {
+  if engine.blocks_snapshot(fence_ts(read_ts), span) {
     return Err(KvRpcErr::KeyLocked);
-  }
-  Ok(engine.durable_wal_seq())
-}
-
-fn snapshot_seq_for_keys<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver>(
-  engine: &LsmEngine<O, D>,
-  read_ts: HlcTs,
-  key_li: &[Vec<u8>],
-) -> Result<u64, KvRpcErr> {
-  for key in key_li {
-    snapshot_seq(engine, read_ts, ReadSpan::Point(key))?;
   }
   Ok(engine.durable_wal_seq())
 }
@@ -596,161 +600,11 @@ async fn snapshot_seq_wait<O: ObjStore + ObjStreamStore + Clone + 'static, D: Fs
     Err(KvRpcErr::KeyLocked) => {
       // Give an active in-flight commit one short bounded window to finish before
       // surfacing a retryable KeyLocked to the caller.
-      sleep(SNAPSHOT_BLOCK_WAIT).await;
+      let _ = engine
+        .wait_snapshot_unblocked(fence_ts(read_ts), span, SNAPSHOT_BLOCK_WAIT)
+        .await;
       snapshot_seq(engine, read_ts, span)
     }
     res => res,
-  }
-}
-
-async fn snapshot_seq_for_keys_wait<
-  O: ObjStore + ObjStreamStore + Clone + 'static,
-  D: FsExtDriver,
->(
-  engine: &LsmEngine<O, D>,
-  read_ts: HlcTs,
-  key_li: &[Vec<u8>],
-) -> Result<u64, KvRpcErr> {
-  match snapshot_seq_for_keys(engine, read_ts, key_li) {
-    Err(KvRpcErr::KeyLocked) => {
-      sleep(SNAPSHOT_BLOCK_WAIT).await;
-      snapshot_seq_for_keys(engine, read_ts, key_li)
-    }
-    res => res,
-  }
-}
-
-fn push_batch_result(
-  idx: usize,
-  key: &[u8],
-  resp: KvTxnGetResp,
-  item_li: &mut Vec<KvTxnBatchGetItem>,
-  lock_li: &mut Vec<KvTxnBatchGetLock>,
-) -> Result<(), KvRpcErr> {
-  let slot =
-    u32::try_from(idx).map_err(|_| KvRpcErr::Internal("batch_get key list too large".into()))?;
-  match resp.state {
-    TXN_GET_OK => {
-      item_li.push(KvTxnBatchGetItem {
-        idx: slot,
-        found: resp.found,
-        val: resp.val,
-        ver_ms: resp.ver_ms,
-        ver_log: resp.ver_log,
-      });
-      Ok(())
-    }
-    TXN_GET_LOCKED => {
-      lock_li.push(KvTxnBatchGetLock {
-        idx: slot,
-        key: key.to_vec(),
-        txn_id: resp.lock_txn_id,
-        start_ms: resp.lock_start_ms,
-        start_log: resp.lock_start_log,
-        primary_key: resp.lock_primary,
-        expire_ms: resp.lock_expire_ms,
-      });
-      Ok(())
-    }
-    _ => Err(KvRpcErr::Internal("unknown txn_get state".into())),
-  }
-}
-
-pub(super) async fn txn_get<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver>(
-  engine: LsmEngine<O, D>,
-  req: &KvTxnGetReq,
-  read_ts: HlcTs,
-) -> Result<KvTxnGetResp, KvRpcErr> {
-  txn_get_key(engine, &req.key, read_ts).await
-}
-
-pub(super) async fn txn_get_key<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver>(
-  engine: LsmEngine<O, D>,
-  key: &[u8],
-  read_ts: HlcTs,
-) -> Result<KvTxnGetResp, KvRpcErr> {
-  let base = KvTxnGetResp {
-    state: TXN_GET_OK,
-    found: false,
-    val: Vec::new(),
-    ver_ms: 0,
-    ver_log: 0,
-    lock_txn_id: 0,
-    lock_start_ms: 0,
-    lock_start_log: 0,
-    lock_primary: Vec::new(),
-    lock_expire_ms: 0,
-  };
-  let mut rows = engine
-    .scan_latest_by_prefix(key, &encode_user_prefix(key), &encode_user_end(key), 2)
-    .await
-    .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?
-    .into_iter();
-  let Some((k0, v0)) = rows.next() else {
-    return Ok(base);
-  };
-  let data_row = if decode_intent_key(&k0).as_deref() == Some(key) {
-    let intent = decode_intent_record(&v0).map_err(map_kv_to_rpc_err)?;
-    if intent.start_ts <= read_ts {
-      let lock_primary = if intent.primary_key.is_empty()
-        && let TxnStatus::Pending { primary_key, .. } =
-          participant_status(&engine, intent.txn_id, intent.start_ts)
-            .await
-            .map_err(map_kv_to_rpc_err)?
-      {
-        primary_key
-      } else {
-        intent.primary_key
-      };
-      return Ok(KvTxnGetResp {
-        state: TXN_GET_LOCKED,
-        lock_txn_id: intent.txn_id,
-        lock_start_ms: intent.start_ts.physical_ms,
-        lock_start_log: intent.start_ts.logical,
-        lock_primary,
-        lock_expire_ms: intent.expire_ms,
-        ..base
-      });
-    }
-    rows.next()
-  } else {
-    Some((k0, v0))
-  };
-
-  let Some((raw_k, raw_v)) = data_row else {
-    return Ok(base);
-  };
-  let (uk, ver_ts) =
-    decode_mvcc_key(&raw_k).ok_or_else(|| KvRpcErr::Internal("corrupt mvcc key".into()))?;
-  if uk != key {
-    return Ok(base);
-  }
-  let (resolved_ts, resolved_val) = if ver_ts <= read_ts {
-    (ver_ts, raw_v)
-  } else {
-    let Some((ts_k, ts_v)) = engine
-      .get_latest_by_prefix(key, &encode_mvcc_key(key, read_ts), &encode_user_end(key))
-      .await
-      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))?
-    else {
-      return Ok(base);
-    };
-    let (ts_uk, ts) =
-      decode_mvcc_key(&ts_k).ok_or_else(|| KvRpcErr::Internal("corrupt mvcc key".into()))?;
-    if ts_uk != key {
-      return Ok(base);
-    }
-    (ts, ts_v)
-  };
-  match decode_mvcc_val(&resolved_val) {
-    Some(Some(val)) => Ok(KvTxnGetResp {
-      found: true,
-      val: val.to_vec(),
-      ver_ms: resolved_ts.physical_ms,
-      ver_log: resolved_ts.logical,
-      ..base
-    }),
-    Some(None) => Ok(base),
-    None => Err(KvRpcErr::Internal("corrupt mvcc val".into())),
   }
 }

@@ -120,7 +120,7 @@ pub(super) fn collect_single_col_or_eq(
   now_micro: Option<i64>,
 ) -> Option<(usize, Vec<OwnedDatum>)> {
   let disjunct_li = collect_disjunct_li(&plan.expr, expr);
-  if disjunct_li.len() < 2 || disjunct_li.len() > 64 {
+  if disjunct_li.len() < 2 || disjunct_li.len() > MAX_POINT_GET_KEY_CNT {
     return None;
   }
   let mut target_slot: Option<usize> = None;
@@ -388,7 +388,7 @@ pub(super) fn unwrap_same_family_col(
   }
 }
 
-pub(super) const MAX_POINT_GET_KEY_CNT: usize = 1024;
+pub(super) const MAX_POINT_GET_KEY_CNT: usize = 4096;
 
 pub(super) fn collect_disjunct_li(ir: &ExprIr<'_>, expr: ExprId) -> Vec<ExprId> {
   let mut out = Vec::new();

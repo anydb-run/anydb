@@ -16,11 +16,7 @@ struct TestHost {
 }
 
 impl LuaHost for TestHost {
-  fn call(
-    &mut self,
-    cmd: &[u8],
-    arg_li: &[LuaValue],
-  ) -> impl Future<Output = Result<LuaValue>> {
+  fn call(&mut self, cmd: &[u8], arg_li: &[LuaValue]) -> impl Future<Output = Result<LuaValue>> {
     ready(match cmd {
       b"GET" => Ok(LuaValue::text("value")),
       b"ECHO" => Ok(arg_li.first().cloned().unwrap_or_default()),
@@ -28,11 +24,7 @@ impl LuaHost for TestHost {
     })
   }
 
-  fn pcall(
-    &mut self,
-    cmd: &[u8],
-    arg_li: &[LuaValue],
-  ) -> impl Future<Output = Result<LuaValue>> {
+  fn pcall(&mut self, cmd: &[u8], arg_li: &[LuaValue]) -> impl Future<Output = Result<LuaValue>> {
     self.call(cmd, arg_li)
   }
 
@@ -46,19 +38,11 @@ struct FatalHost {
 }
 
 impl LuaHost for FatalHost {
-  fn call(
-    &mut self,
-    _cmd: &[u8],
-    _arg_li: &[LuaValue],
-  ) -> impl Future<Output = Result<LuaValue>> {
+  fn call(&mut self, _cmd: &[u8], _arg_li: &[LuaValue]) -> impl Future<Output = Result<LuaValue>> {
     ready(Err(Error::Runtime("unused")))
   }
 
-  fn pcall(
-    &mut self,
-    _cmd: &[u8],
-    _arg_li: &[LuaValue],
-  ) -> impl Future<Output = Result<LuaValue>> {
+  fn pcall(&mut self, _cmd: &[u8], _arg_li: &[LuaValue]) -> impl Future<Output = Result<LuaValue>> {
     ready(match self.err.take() {
       Some(err) => Err(err),
       None => Err(Error::Runtime("no configured error")),

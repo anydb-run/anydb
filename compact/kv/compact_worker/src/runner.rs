@@ -22,7 +22,7 @@ use sd_reload::DrainGate;
 pub use crate::runner_exec::{discover_scope_li, release_worker_scope_li};
 use crate::{
   gc::{ScopeGcTracker, sweep_discovered_scopes_round},
-  manifest_gc::{ManifestGcTracker, sweep_periodic_meta_gc_scopes},
+  manifest_gc::{ManifestGcTracker, MetaGcSweepCtx, sweep_periodic_meta_gc_scopes},
   runner_exec::{JobExecOpts, StagingDir, WorkerRetryingObj, execute_one_job, now_wall_ms},
 };
 
@@ -402,11 +402,13 @@ where
           }
           match sweep_periodic_meta_gc_scopes(
             &gc_obj,
-            &round.scope_li,
-            &round.manifest_state_map,
-            &failed_sst_scopes,
-            now_ms,
-            gc_cfg.grace_ms,
+            MetaGcSweepCtx {
+              scope_li: &round.scope_li,
+              manifest_state_map: &round.manifest_state_map,
+              failed_sst_scopes: &failed_sst_scopes,
+              now_ms,
+              min_age_ms: gc_cfg.grace_ms,
+            },
             &mut manifest_tracker,
           )
           .await

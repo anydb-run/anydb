@@ -203,8 +203,7 @@ pub(super) async fn inspect_output_sst_meta<O: ObjStore>(
   let mut meta = FormatSstMeta::new(
     out_id.0,
     target_level,
-    min_key.unwrap_or_default(),
-    max_key,
+    (min_key.unwrap_or_default(), max_key),
     total_size,
     footer.entry_cnt,
     domain,

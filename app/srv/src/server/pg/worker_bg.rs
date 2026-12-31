@@ -19,7 +19,7 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::DeadlineMs;
 use anydb_tenant::TenantPlane;
-use hio_chan::{MAsyncRx, mpmc};
+use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_exec::{Either, JoinHandle, select, sleep, timeout, try_spawn_local_in};
 use hio_sync::AbortSource;
 
@@ -109,13 +109,90 @@ where
   .map_err(|err| Error::Server(format!("failed to spawn peer_db loop: {err}")))
 }
 
-/// Spawns the cross-core catalog invalidation loop of one worker core.
+/// Cross-core request instructing one SQL worker core to invalidate cached org auth state.
+pub(super) struct PeerAuthInvalReq {
+  pub(super) org_id: OrgId,
+  pub(super) reply: MAsyncTx<mpmc::One<()>>,
+}
+
+/// Sends synchronous auth-cache invalidation requests to every SQL worker core.
+#[derive(Clone)]
+pub(in crate::server) struct PgAuthInvalCtrl {
+  tx_li: Vec<MAsyncTx<mpmc::Ring<PeerAuthInvalReq>>>,
+}
+
+impl PgAuthInvalCtrl {
+  /// Builds a controller targeting each SQL worker core's invalidation inbox.
+  pub(super) fn new(tx_li: Vec<MAsyncTx<mpmc::Ring<PeerAuthInvalReq>>>) -> Self {
+    Self { tx_li }
+  }
+
+  /// Spawns an auth-invalidation loop for a single shared `EngineCtx` (e.g. `serve.rs`).
+  pub(in crate::server) fn spawn_for_engine<B>(
+    engine: Rc<EngineCtx<B, TenantPlane<B>>>,
+    stop: &Shutdown,
+  ) -> Result<Self>
+  where
+    B: KvStore + Clone + 'static,
+  {
+    let (tx, rx) = mpmc::bounded_async::<PeerAuthInvalReq>(16);
+    let loop_stop = stop.clone();
+    try_spawn_local_in(BACKGROUND_GROUP, async move {
+      while !loop_stop.hit() {
+        match select(rx.recv(), loop_stop.wait()).await {
+          Either::Left(Ok(req)) => {
+            engine.invalidate_org_auth_cache(req.org_id);
+            if req.reply.try_send(()).is_err() {
+              log::debug!("anydbd: auth invalidation reply lost");
+            }
+          }
+          Either::Left(Err(_)) | Either::Right(()) => break,
+        }
+      }
+    })
+    .map_err(|err| Error::Server(format!("failed to spawn pg auth invalidation loop: {err}")))?;
+    Ok(Self::new(vec![tx]))
+  }
+
+  /// Invalidates `org_id`'s cached auth state across every PG worker core and waits for acks.
+  pub(in crate::server) async fn invalidate_org_auth(&self, org_id: OrgId) -> Result<()> {
+    if self.tx_li.is_empty() {
+      return Ok(());
+    }
+    timeout(BACKGROUND_DRAIN_TIMEOUT, async {
+      let mut rx_li = Vec::with_capacity(self.tx_li.len());
+      for tx in &self.tx_li {
+        let (reply_tx, reply_rx) = mpmc::one_async();
+        tx.send(PeerAuthInvalReq {
+          org_id,
+          reply: reply_tx,
+        })
+        .await
+        .map_err(|_| Error::Server(String::from("pg worker auth invalidation channel closed")))?;
+        rx_li.push(reply_rx);
+      }
+      for rx in rx_li {
+        rx.recv().await.map_err(|_| {
+          Error::Server(String::from(
+            "pg worker auth invalidation reply channel closed",
+          ))
+        })?;
+      }
+      Ok(())
+    })
+    .await
+    .map_err(|_| Error::Server(String::from("pg worker auth invalidation timed out")))?
+  }
+}
+
+/// Spawns the cross-core catalog and synchronous auth invalidation loop of one worker core.
 ///
 /// The returned handle owns the task, so the worker core keeps it and drains it
 /// before the tenant plane closes.
 pub(super) fn spawn_invalidation_loop<B>(
   engine: Rc<EngineCtx<B, TenantPlane<B>>>,
   mut inv_rx: InvalidationRx,
+  mut auth_inval_rx: Option<MAsyncRx<mpmc::Ring<PeerAuthInvalReq>>>,
   stop: &Shutdown,
 ) -> Result<JoinHandle<()>>
 where
@@ -124,11 +201,41 @@ where
   let inv_stop = stop.clone();
   try_spawn_local_in(BACKGROUND_GROUP, async move {
     while !inv_stop.hit() {
-      match select(inv_rx.recv(), inv_stop.wait()).await {
-        Either::Left(Ok(msg)) => {
-          let _ = engine.apply_invalidation(msg);
+      if let Some(ref auth_rx) = auth_inval_rx {
+        match select(select(inv_rx.recv(), auth_rx.recv()), inv_stop.wait()).await {
+          Either::Left(Either::Left(Ok(msg))) => {
+            engine.apply_invalidation(msg);
+          }
+          Either::Left(Either::Left(Err(err))) => {
+            if !inv_stop.hit() {
+              log::debug!("anydbd: catalog invalidation channel closed: {err}");
+            }
+            break;
+          }
+          Either::Right(()) => break,
+          Either::Left(Either::Right(Ok(req))) => {
+            engine.invalidate_org_auth_cache(req.org_id);
+            if req.reply.try_send(()).is_err() {
+              log::debug!("anydbd: cross-core auth invalidation reply lost");
+            }
+          }
+          Either::Left(Either::Right(Err(_))) => {
+            auth_inval_rx = None;
+          }
         }
-        Either::Left(Err(_)) | Either::Right(()) => break,
+      } else {
+        match select(inv_rx.recv(), inv_stop.wait()).await {
+          Either::Left(Ok(msg)) => {
+            engine.apply_invalidation(msg);
+          }
+          Either::Left(Err(err)) => {
+            if !inv_stop.hit() {
+              log::debug!("anydbd: catalog invalidation channel closed: {err}");
+            }
+            break;
+          }
+          Either::Right(()) => break,
+        }
       }
     }
   })

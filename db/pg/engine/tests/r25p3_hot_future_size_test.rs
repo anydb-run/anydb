@@ -1,9 +1,9 @@
 //! Regression tests for hot-path future sizes and fast-select optimizations.
 
 use core::mem::size_of_val;
-use std::{error, rc::Rc, time::Instant};
+use std::{error, rc::Rc};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso, now_instant};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_mock_tenant::MockTenantPlane;
 use anydb_pg_engine::{
@@ -233,7 +233,7 @@ fn fast_select_projection_format_restore_and_expired_budget() -> TestResult {
     );
 
     // Expired statement deadline is rejected by BudgetFut.
-    let expired = TimeoutBudget::new(Some(Instant::now()), None, None);
+    let expired = TimeoutBudget::new(Some(now_instant()), None, None);
     sql(
       session
         .bind(BindReq {

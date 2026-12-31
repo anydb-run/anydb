@@ -114,6 +114,14 @@ pub(super) fn find_verified_subset(
   })
 }
 
+/// Borrowed subset selection and chunk metadata for excluded-drive probing.
+#[derive(Clone, Copy)]
+pub(super) struct ExcludeProbeReq<'a> {
+  pub(super) present: &'a [usize],
+  pub(super) chosen: &'a [usize],
+  pub(super) chunk: ChunkMeta,
+}
+
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   /// Probes each present-but-unselected shard to identify silently corrupted drives.
   ///
@@ -123,11 +131,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     &self,
     target: &ReadTarget<B>,
     shard_li: &mut [Option<Vec<u8>>],
-    present: &[usize],
-    chosen: &[usize],
-    chunk: ChunkMeta,
+    req: ExcludeProbeReq<'_>,
     probe: &mut SubsetProbe,
   ) -> bool {
+    let ExcludeProbeReq {
+      present,
+      chosen,
+      chunk,
+    } = req;
     if chosen.is_empty() || present.len() <= chosen.len() {
       return false;
     }

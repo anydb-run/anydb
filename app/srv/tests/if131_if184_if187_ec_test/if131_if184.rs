@@ -49,7 +49,7 @@ fn if184_three_node_ec_cold_start_simultaneous_and_staggered() {
     let ep = bind_client_ep(9);
     let pool_cli = connect_pool_cli(&ep, ports.peer_li[0]).await;
     let k = ObjKey::parse("if184/cold-start-key").expect("key");
-    let payload = vec![0x5A_u8; 4096];
+    let payload = vec![0x5A_u8; 20 * 1024];
     pool_cli
       .put(&k, &payload, PutCond::if_absent())
       .await
@@ -254,9 +254,10 @@ fn if131_cross_core_and_remote_share_same_ec_pool_and_tolerate_one_drive_loss() 
   let k0 = ObjKey::parse("if131/shared/k-core0").expect("k0");
   let k1 = ObjKey::parse("if131/shared/k-core1").expect("k1");
   let kr = ObjKey::parse("if131/shared/k-remote").expect("kr");
-  let v0 = b"value-from-core-0-ec-pool".to_vec();
-  let v1 = b"value-from-core-1-ec-pool".to_vec();
-  let vr = b"value-from-pure-remote-ec-pool".to_vec();
+  let v0 = vec![0xA0_u8; 20 * 1024];
+  let v1 = vec![0xA1_u8; 20 * 1024 + 17];
+  let vr = vec![0xA2_u8; 20 * 1024 + 31];
+  let v_upd = vec![0xA3_u8; 20 * 1024 + 63];
 
   // Core 0 releases the held node ports right before it binds them, so the
   // thread start window never exposes a free object RPC port.
@@ -267,7 +268,7 @@ fn if131_cross_core_and_remote_share_same_ec_pool_and_tolerate_one_drive_loss() 
   let cfg_mc = cfg.clone();
   let rem_cfg_mc = rem_cfg.clone();
   let (k0c, k1c, krc) = (k0.clone(), k1.clone(), kr.clone());
-  let (v0c, v1c, vrc) = (v0.clone(), v1.clone(), vr.clone());
+  let (v0c, v1c, vrc, v_updc) = (v0.clone(), v1.clone(), vr.clone(), v_upd.clone());
 
   let res_li = run_each_unpinned_with(
     2,
@@ -276,7 +277,7 @@ fn if131_cross_core_and_remote_share_same_ec_pool_and_tolerate_one_drive_loss() 
       let c = cfg_mc.clone();
       let rc = rem_cfg_mc.clone();
       let (k0, k1, kr) = (k0c.clone(), k1c.clone(), krc.clone());
-      let (v0, v1, vr) = (v0c.clone(), v1c.clone(), vrc.clone());
+      let (v0, v1, vr, v_upd) = (v0c.clone(), v1c.clone(), vrc.clone(), v_updc.clone());
       let c1_tx = (ctx.core_idx == 1).then(|| c1_done_tx.clone());
       let c1_rx = (ctx.core_idx == 0).then(|| c1_done_rx.clone());
       let ad_tx = (ctx.core_idx == 0).then(|| all_done_tx.clone());
@@ -350,7 +351,6 @@ fn if131_cross_core_and_remote_share_same_ec_pool_and_tolerate_one_drive_loss() 
           assert_eq!(listed_rem.item_li.len(), 3);
 
           // Update via CAS from remote, read back from pool, and verify parity/data shards exist on all 3 drives.
-          let v_upd = b"updated-via-remote-cas".to_vec();
           let m_upd = rem
             .put(&kr, &v_upd, PutCond::if_version(m_r.version))
             .await
@@ -437,10 +437,7 @@ fn if131_cross_core_and_remote_share_same_ec_pool_and_tolerate_one_drive_loss() 
         .expect("reopen ec pool");
       let obj = obj_opt.expect("obj");
       assert_eq!(obj.get(&k0).await.expect("k0 after restart").data, v0);
-      assert_eq!(
-        obj.get(&kr).await.expect("kr after restart").data,
-        b"updated-via-remote-cas"
-      );
+      assert_eq!(obj.get(&kr).await.expect("kr after restart").data, v_upd);
       assert!(matches!(obj.get(&k1).await, Err(ObjErr::NotFound)));
       stop.trigger();
       for h in handles {

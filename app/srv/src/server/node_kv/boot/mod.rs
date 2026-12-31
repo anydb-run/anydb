@@ -29,7 +29,9 @@ mod plan;
 
 #[cfg(feature = "role-kv")]
 use cache::{HybridCacheOpenCfg, open_core_hybrid_cache};
-use gateway::{announce_query_gateway, await_query_gateway_coverage};
+use gateway::{
+  announce_query_gateway, await_query_gateway_coverage, spawn_query_gateway_safepoint,
+};
 #[cfg(feature = "role-kv")]
 use local::{LocalKvCtx, LocalKvTasks, boot_local_kv_inner, close_aborted_cache};
 #[cfg(feature = "role-kv")]
@@ -450,6 +452,9 @@ pub fn boot_node_kv_with_net<'a, D: UdpDriver + 'static>(
       };
       if stop.hit() {
         return Ok((None, handles));
+      }
+      if core_idx == 0 {
+        handles.push(spawn_query_gateway_safepoint(cfg, &remote, stop)?);
       }
       let backend = NodeKvBackend::remote(remote);
       #[cfg(any(feature = "role-sql", feature = "worker_workerd"))]

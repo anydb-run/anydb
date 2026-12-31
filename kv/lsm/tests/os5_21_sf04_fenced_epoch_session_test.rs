@@ -288,8 +288,7 @@ where
   let sst_meta = SstMeta::new(
     1,
     1,
-    built.min_key,
-    built.max_key,
+    (built.min_key, built.max_key),
     built.bytes.len() as u64,
     built.entry_cnt,
     FilterKeyDomain::FullKey,

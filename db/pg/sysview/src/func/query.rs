@@ -2,7 +2,10 @@ use anydb_base::DatabaseId;
 use anydb_pg_err::SQLSTATE_CANT_CHANGE_RUNTIME_PARAM;
 use anydb_sql_dialect::PgDialect;
 
-use super::{misc::role_is_member, *};
+use super::{
+  misc::{SchemaCache, role_is_member},
+  *,
+};
 
 impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   /// Commits transaction-local GUC overrides into the session overlay.
@@ -27,25 +30,74 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     self.source.view_definition(self.org(), self.db(), oid)
   }
 
-  pub(super) fn relation_exists(&self, oid: u32) -> bool {
-    if relation_by_oid(oid).is_some() {
-      return true;
+  /// Resolves a `pg_class` entry's `(schema_id, relname)` if `oid` exists.
+  pub(super) fn relation_identity(&self, oid: u32) -> Option<(SchemaId, String)> {
+    if let Some(spec) = relation_by_oid(oid) {
+      let schema_id = self.schema_id(spec.schema)?;
+      return Some((schema_id, String::from(spec.name)));
     }
     let org = self.org();
     let db = self.db();
-    if self.source.table_by_oid(org, db, oid).is_some()
-      || self.source.view_by_oid(org, db, oid).is_some()
-    {
-      return true;
+    if let Some(table) = self.source.table_by_oid(org, db, oid) {
+      return Some((table.meta.schema_id, table.meta.name.to_string()));
     }
-    let mut index = 0;
-    while let Some(sequence) = self.source.sequence_at(org, db, index) {
+    if let Some(view) = self.source.view_by_oid(org, db, oid) {
+      return Some((view.schema_id, view.name.to_string()));
+    }
+    let mut seq_index = 0;
+    while let Some(sequence) = self.source.sequence_at(org, db, seq_index) {
       if sequence.pg_oid.get() == oid {
-        return true;
+        return Some((sequence.schema_id, sequence.name.to_string()));
       }
-      index += 1;
+      seq_index += 1;
     }
-    false
+    let mut scope_oid_map: Option<Rc<DerivedOidMap>> = None;
+    let mut table_index = 0;
+    while let Some(table) = self.source.table_at(org, db, table_index) {
+      if let Some(idx) = table.meta.index_li.iter().find(|idx| idx.pg_oid == oid) {
+        return Some((table.meta.schema_id, idx.name.to_string()));
+      }
+      if missing_pk_constraint(&table).is_some() {
+        let oid_map =
+          scope_oid_map.get_or_insert_with(|| cached_db_oid_map(self.ctx, self.source, org, db));
+        if let Some((idx, _)) = effective_index_li(&table, oid_map)
+          .into_iter()
+          .find(|(idx, _)| idx.pg_oid == oid)
+        {
+          return Some((table.meta.schema_id, idx.name.to_string()));
+        }
+      }
+      table_index += 1;
+    }
+    None
+  }
+
+  pub(super) fn relation_exists(&self, oid: u32) -> bool {
+    self.relation_identity(oid).is_some()
+  }
+
+  /// Whether one relation OID exists and is visible in the current `search_path`.
+  pub(super) fn table_is_visible(&self, oid: u32) -> Option<bool> {
+    let (rel_schema_id, rel_name) = self.relation_identity(oid)?;
+    let mut schema_cache: Option<SchemaCache> = None;
+    let path_ids = self.search_path_schema_ids(&mut schema_cache);
+    // Quick exit: unless the relation lives in pg_catalog or an active
+    // search_path schema, it cannot be visible (matches PG RelationIsVisibleExt).
+    if rel_schema_id != PG_CATALOG_SCHEMA_ID && !path_ids.contains(&rel_schema_id) {
+      return Some(false);
+    }
+    for schema_id in path_ids {
+      if schema_id == rel_schema_id {
+        return Some(true);
+      }
+      let shadowed = system_schema_name(schema_id).is_some_and(|sys_schema| {
+        relation_in(sys_schema, &rel_name).is_some_and(|spec| spec.name == rel_name)
+      }) || self.relation_oid_in_schema(schema_id, &rel_name).is_some();
+      if shadowed {
+        return Some(false);
+      }
+    }
+    Some(false)
   }
 
   pub(super) fn format_type(&self, oid: u32, typmod: i32) -> String {
@@ -93,6 +145,23 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     String::from("public")
   }
 
+  fn table_usage_sum(
+    &self,
+    org: OrgId,
+    db: DatabaseId,
+    table_id: anydb_base::TableId,
+    field: impl Fn(&crate::TableUsage) -> u64,
+  ) -> u64 {
+    self
+      .ctx
+      .usage
+      .table_li
+      .iter()
+      .filter(|row| row.org_id == org && row.db_id == db && row.table_id == table_id)
+      .map(field)
+      .fold(0_u64, u64::saturating_add)
+  }
+
   /// Resolves a table by OID and returns its storage size.
   pub(super) fn relation_byte(&self, oid: u32, total: bool) -> u64 {
     let org = self.org();
@@ -100,49 +169,31 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     let Some(table) = self.source.table_by_oid(org, db, oid) else {
       return 0;
     };
-    let heap_byte = self
-      .ctx
-      .usage
-      .table_li
-      .iter()
-      .filter(|row| row.org_id == org && row.db_id == db && row.table_id == table.meta.table_id)
-      .map(|row| row.storage_byte)
-      .fold(0_u64, u64::saturating_add);
+    let heap_byte = self.table_usage_sum(org, db, table.meta.table_id, |row| row.storage_byte);
     if !total {
       return heap_byte;
     }
-    heap_byte.saturating_add(
-      self
-        .ctx
-        .usage
-        .table_li
-        .iter()
-        .filter(|row| row.org_id == org && row.db_id == db && row.table_id == table.meta.table_id)
-        .map(|row| row.index_byte)
-        .fold(0_u64, u64::saturating_add),
-    )
+    heap_byte
+      .saturating_add(self.table_usage_sum(org, db, table.meta.table_id, |row| row.index_byte))
+  }
+
+  /// Resolves a table by OID and returns the total size of its indexes.
+  pub(super) fn relation_indexes_byte(&self, oid: u32) -> u64 {
+    let org = self.org();
+    let db = self.db();
+    let Some(table) = self.source.table_by_oid(org, db, oid) else {
+      return 0;
+    };
+    self.table_usage_sum(org, db, table.meta.table_id, |row| row.index_byte)
   }
 
   /// Builds the `current_schemas` array of existing schema names.
   pub(super) fn current_schema_array(&self, include_implicit: bool) -> Result<SqlArray> {
-    let mut item_li: Vec<OwnedDatum> = Vec::new();
-    let mut push = |name: &str| {
-      if item_li
-        .iter()
-        .any(|item| datum::as_text(item) == Some(name))
-      {
-        return;
-      }
-      item_li.push(OwnedDatum::Text(name.into()));
-    };
-    if include_implicit {
-      push(PG_CATALOG);
-    }
-    for schema in self.explicit_search_path() {
-      if self.schema_id(&schema).is_some() {
-        push(&schema);
-      }
-    }
+    let item_li: Vec<OwnedDatum> = self
+      .resolved_search_path(include_implicit)
+      .into_iter()
+      .map(|schema| OwnedDatum::Text(schema.into()))
+      .collect();
     SqlArray::from_owned_slice(SqlType::Name, &item_li).map_err(|_| Error::InvalidArgument {
       function: String::from("current_schemas"),
       reason: "cannot encode schema array",
@@ -271,6 +322,14 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     None
   }
 
+  pub(super) fn session_temp_schema(&self) -> Option<String> {
+    let pid = u32::try_from(self.ctx.backend_pid)
+      .ok()
+      .filter(|pid| *pid > 0)?;
+    let name = format!("pg_temp_{pid}");
+    self.schema_id(&name).map(|_| name)
+  }
+
   /// Resolves the first existing schema along `search_path`.
   pub(super) fn resolve_current_schema(&self) -> Option<String> {
     for candidate in self.explicit_search_path() {
@@ -309,6 +368,8 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       } else {
         self.ctx.session.user_name.clone()
       }
+    } else if schema.eq_ignore_ascii_case("pg_temp") {
+      self.session_temp_schema().unwrap_or_default()
     } else {
       String::from(schema)
     }
@@ -340,20 +401,85 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     None
   }
 
-  /// Schemas of the implicit and explicit `search_path`, in lookup order.
-  pub(super) fn search_path(&self) -> Vec<String> {
-    let mut path = vec![String::from(PG_CATALOG)];
-    let raw = self.ctx.guc.borrow().get("search_path").map(str::to_owned);
-    if let Some(raw) = raw {
-      for part in raw.split(',') {
-        let schema = self.expand_schema(part.trim().trim_matches('"'));
-        if schema.is_empty() || schema.eq_ignore_ascii_case(PG_CATALOG) {
-          continue;
-        }
-        path.push(schema);
+  fn session_temp_schema_cached(
+    &self,
+    cache: &mut Option<SchemaCache>,
+  ) -> Option<(String, SchemaId)> {
+    let pid = u32::try_from(self.ctx.backend_pid)
+      .ok()
+      .filter(|pid| *pid > 0)?;
+    let name = format!("pg_temp_{pid}");
+    let id = self.cached_schema_id(&name, cache)?;
+    Some((name, id))
+  }
+
+  /// Resolves active `search_path` schemas in lookup order.
+  ///
+  /// Mirrors PostgreSQL `finalNamespacePath` / `fetch_search_path`: explicit
+  /// existing schemas keep their declared order (including an explicit
+  /// `pg_catalog` or `pg_temp`); when `include_implicit` is true, an active
+  /// session `pg_temp_<pid>` and `pg_catalog` are prepended only if absent.
+  fn resolved_search_path_entries(
+    &self,
+    include_implicit: bool,
+    cache: &mut Option<SchemaCache>,
+  ) -> Vec<(String, SchemaId)> {
+    let mut explicit: Vec<(String, SchemaId)> = Vec::new();
+    for schema in self.explicit_search_path() {
+      if schema.is_empty() {
+        continue;
+      }
+      let Some(schema_id) = self.cached_schema_id(&schema, cache) else {
+        continue;
+      };
+      if !explicit
+        .iter()
+        .any(|(item, _)| item.eq_ignore_ascii_case(&schema))
+      {
+        explicit.push((schema, schema_id));
       }
     }
+    if !include_implicit {
+      return explicit;
+    }
+    let has_pg_catalog = explicit.iter().any(|(_, id)| *id == PG_CATALOG_SCHEMA_ID);
+    let temp_schema = self.session_temp_schema_cached(cache);
+    let has_temp = temp_schema
+      .as_ref()
+      .is_some_and(|(_, temp_id)| explicit.iter().any(|(_, id)| id == temp_id));
+    let mut path = Vec::with_capacity(explicit.len() + 2);
+    if let Some(temp) = temp_schema
+      && !has_temp
+    {
+      path.push(temp);
+    }
+    if !has_pg_catalog {
+      path.push((String::from(PG_CATALOG), PG_CATALOG_SCHEMA_ID));
+    }
+    path.extend(explicit);
     path
+  }
+
+  fn resolved_search_path(&self, include_implicit: bool) -> Vec<String> {
+    let mut cache: Option<SchemaCache> = None;
+    self
+      .resolved_search_path_entries(include_implicit, &mut cache)
+      .into_iter()
+      .map(|(name, _)| name)
+      .collect()
+  }
+
+  pub(super) fn search_path_schema_ids(&self, cache: &mut Option<SchemaCache>) -> Vec<SchemaId> {
+    self
+      .resolved_search_path_entries(true, cache)
+      .into_iter()
+      .map(|(_, id)| id)
+      .collect()
+  }
+
+  /// Schemas of the implicit and explicit `search_path`, in lookup order.
+  pub(super) fn search_path(&self) -> Vec<String> {
+    self.resolved_search_path(true)
   }
 
   /// Implements both `pg_database_size(oid)` and `pg_database_size(name)`.

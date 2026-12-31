@@ -426,27 +426,19 @@ impl SysScanExec {
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     ctx.checkpoint().await?;
-    if self.handle.is_none() {
-      let host = ctx
-        .sys_host
-        .as_ref()
-        .ok_or(Error::Invalid("system context is missing"))?;
-      self.handle = Some(host.open_scan(self.view_id, self.attrelid)?);
-    }
-    let Some(host) = ctx.sys_host.as_ref() else {
-      self.handle = None;
-      return Err(Error::Invalid("system context is missing"));
-    };
-    let Some(handle) = self.handle.as_mut() else {
-      return Ok(None);
+    let host = ctx
+      .sys_host
+      .as_ref()
+      .ok_or(Error::Invalid("system context is missing"))?;
+    let handle = match self.handle.as_mut() {
+      Some(h) => h,
+      None => self
+        .handle
+        .insert(host.open_scan(self.view_id, self.attrelid)?),
     };
     let row_li = match host.next_scan_chunk(handle, DEFAULT_CHUNK_ROW_CNT)? {
       Some(row_li) if !row_li.is_empty() => row_li,
-      Some(_) => {
-        self.handle = None;
-        return Ok(None);
-      }
-      None => {
+      Some(_) | None => {
         self.handle = None;
         return Ok(None);
       }

@@ -230,6 +230,18 @@ fn if244_if251_identical_snapshots_bind_each_index_to_its_transaction() -> TestR
   }))
 }
 
+macro_rules! begin_pair {
+  ($eng:expr, $tenant:expr, $ms:expr) => {{
+    let ts = HlcTs::new($ms, 0);
+    $eng.kv().set_clock(ts);
+    let a = $eng.begin($tenant, DB_ID, SCHEMA_ID, TBL_ID).await?;
+    $eng.kv().set_clock(ts);
+    let b = $eng.begin($tenant, DB_ID, SCHEMA_ID, TBL_ID).await?;
+    assert_eq!(a.start_ts(), b.start_ts());
+    (a, b)
+  }};
+}
+
 #[test]
 fn sy1_13_same_start_ts_overlays_stay_strictly_isolated() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -242,11 +254,7 @@ fn sy1_13_same_start_ts_overlays_stay_strictly_isolated() -> TestResult {
     let shard = ShardKey::from_u64(7);
 
     // 1. Force identical KV snapshots before staging distinct writes.
-    engine.kv().set_clock(HlcTs::new(42, 0));
-    let mut txn_a = engine.begin(tenant, DB_ID, SCHEMA_ID, TBL_ID).await?;
-    engine.kv().set_clock(HlcTs::new(42, 0));
-    let mut txn_b = engine.begin(tenant, DB_ID, SCHEMA_ID, TBL_ID).await?;
-    assert_eq!(txn_a.start_ts(), txn_b.start_ts());
+    let (mut txn_a, mut txn_b) = begin_pair!(engine, tenant, 42);
 
     put_ins(&mut txn_a, &shard, 1, "alice@ex.io", "shared").await?;
     put_ins(&mut txn_b, &shard, 2, "bob@ex.io", "shared").await?;
@@ -308,11 +316,7 @@ fn sy1_13_same_start_ts_overlays_stay_strictly_isolated() -> TestResult {
     rtxn.rollback().await?;
 
     // 3. Dropping `txn_c` without commit/rollback must not disturb active `txn_d` at the same `start_ts`.
-    engine.kv().set_clock(HlcTs::new(52, 0));
-    let mut txn_c = engine.begin(tenant, DB_ID, SCHEMA_ID, TBL_ID).await?;
-    engine.kv().set_clock(HlcTs::new(52, 0));
-    let mut txn_d = engine.begin(tenant, DB_ID, SCHEMA_ID, TBL_ID).await?;
-    assert_eq!(txn_c.start_ts(), txn_d.start_ts());
+    let (mut txn_c, mut txn_d) = begin_pair!(engine, tenant, 52);
     put_ins(&mut txn_c, &shard, 3, "carol@ex.io", "t3").await?;
     put_ins(&mut txn_d, &shard, 4, "dave@ex.io", "t4").await?;
     drop(txn_c);
@@ -323,11 +327,7 @@ fn sy1_13_same_start_ts_overlays_stay_strictly_isolated() -> TestResult {
     txn_d.commit().await?;
 
     // 4. Committing `txn_e` while `txn_f` stays active at the same `start_ts` preserves `txn_f`'s overlay.
-    engine.kv().set_clock(HlcTs::new(62, 0));
-    let mut txn_e = engine.begin(tenant, DB_ID, SCHEMA_ID, TBL_ID).await?;
-    engine.kv().set_clock(HlcTs::new(62, 0));
-    let mut txn_f = engine.begin(tenant, DB_ID, SCHEMA_ID, TBL_ID).await?;
-    assert_eq!(txn_e.start_ts(), txn_f.start_ts());
+    let (mut txn_e, mut txn_f) = begin_pair!(engine, tenant, 62);
     put_ins(&mut txn_e, &shard, 5, "erin@ex.io", "t5").await?;
     put_ins(&mut txn_f, &shard, 6, "frank@ex.io", "t6").await?;
     txn_e.commit().await?;
@@ -398,10 +398,8 @@ impl YieldingKvStore {
     Self {
       inner: MemKvStore::new(),
       stats: Rc::new(Cell::new(AutoIdRaceStats {
-        yield_gets: 0,
-        cas_retries: 0,
         inject_key_locked,
-        injected_locked: 0,
+        ..AutoIdRaceStats::default()
       })),
     }
   }
@@ -489,20 +487,16 @@ impl KvTxn for YieldingKvTxn {
       self.inner.rollback().await?;
       return Err(KvErr::KeyLocked);
     }
-    match self.inner.commit(fence_li, deadline).await {
-      Ok(res) => Ok(res),
-      Err(err) => {
-        if matches!(
-          err,
-          KvErr::Conflict | KvErr::AlreadyExists | KvErr::KeyNotFound | KvErr::KeyLocked
-        ) {
-          let mut st = self.stats.get();
-          st.cas_retries += 1;
-          self.stats.set(st);
-        }
-        Err(err)
-      }
+    let res = self.inner.commit(fence_li, deadline).await;
+    if matches!(
+      res,
+      Err(KvErr::Conflict | KvErr::AlreadyExists | KvErr::KeyNotFound | KvErr::KeyLocked)
+    ) {
+      let mut st = self.stats.get();
+      st.cas_retries += 1;
+      self.stats.set(st);
     }
+    res
   }
 
   async fn rollback(self) -> KvResult<()> {
@@ -610,12 +604,7 @@ fn sy1_13_concurrent_same_ts_commit_rollback_three_rounds() -> TestResult {
       engine.register_database(db_meta());
       engine.register_table(table_meta());
 
-      let ts = HlcTs::new(100 + round as u64, 0);
-      engine.kv().set_clock(ts);
-      let mut txn_commit = engine.begin(tenant, DB_ID, SCHEMA_ID, TBL_ID).await?;
-      engine.kv().set_clock(ts);
-      let mut txn_rollback = engine.begin(tenant, DB_ID, SCHEMA_ID, TBL_ID).await?;
-      assert_eq!(txn_commit.start_ts(), txn_rollback.start_ts());
+      let (mut txn_commit, mut txn_rollback) = begin_pair!(engine, tenant, 100 + round as u64);
 
       let keep_id = round * 10 + 1;
       let drop_id = round * 10 + 2;
@@ -685,6 +674,23 @@ fn sy1_13_concurrent_same_ts_commit_rollback_three_rounds() -> TestResult {
     }
     Ok(())
   }))
+}
+
+async fn check_autoid_watermark(
+  kv: &YieldingKvStore,
+  engine: &KvRelEngine<YieldingKvStore>,
+  table: TableId,
+  expected_next: i64,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+  let wm = engine.fetch_range(table, ColId::new(1), 0).await?;
+  assert_eq!(wm.start(), expected_next);
+  let key = autoid_key(0, 0, AUTOID_KIND_COLUMN, table.get(), 1);
+  let raw = kv
+    .get(&key, None, None)
+    .await?
+    .ok_or("missing autoid key")?;
+  assert_eq!(raw, wm.start().to_be_bytes());
+  Ok(key)
 }
 
 #[test]
@@ -766,28 +772,11 @@ fn sy1_13_concurrent_notify_autoid_cas_and_key_domain_three_rounds() -> TestResu
       assert_eq!(stats.injected_locked, usize::from(round == 0));
 
       // Verify exact `SYS_AUTOID` key domain watermarks match observed next start.
-      let res_wm = engine
-        .fetch_range(ResourceRow::TABLE, ColId::new(1), 0)
-        .await?;
-      let rule_wm = engine
-        .fetch_range(TriggerRuleRecord::TABLE, ColId::new(1), 0)
-        .await?;
-      assert_eq!(res_wm.start(), RACERS as i64 + 1);
-      assert_eq!(rule_wm.start(), rule_total + 1);
-
-      let res_key = autoid_key(0, 0, AUTOID_KIND_COLUMN, ResourceRow::TABLE.get(), 1);
-      let rule_key = autoid_key(0, 0, AUTOID_KIND_COLUMN, TriggerRuleRecord::TABLE.get(), 1);
+      let res_key =
+        check_autoid_watermark(&kv, &engine, ResourceRow::TABLE, RACERS as i64 + 1).await?;
+      let rule_key =
+        check_autoid_watermark(&kv, &engine, TriggerRuleRecord::TABLE, rule_total + 1).await?;
       assert_ne!(res_key, rule_key);
-      let raw_res = kv
-        .get(&res_key, None, None)
-        .await?
-        .ok_or("missing resource autoid key")?;
-      let raw_rule = kv
-        .get(&rule_key, None, None)
-        .await?
-        .ok_or("missing rule autoid key")?;
-      assert_eq!(raw_res, res_wm.start().to_be_bytes());
-      assert_eq!(raw_rule, rule_wm.start().to_be_bytes());
     }
     Ok(())
   }))

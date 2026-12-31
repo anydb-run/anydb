@@ -124,16 +124,16 @@ impl SstMeta {
     }
   }
 
-  /// Constructs compact SST metadata carrying an explicit physical key `domain`.
+  /// Constructs compact SST metadata carrying an explicit physical key `domain` and `key_range`.
   pub fn new(
     sst_id: u64,
     level: u8,
-    min_key: Vec<u8>,
-    max_key: Vec<u8>,
+    key_range: (Vec<u8>, Vec<u8>),
     size_byte: u64,
     entry_cnt: u64,
     domain: FilterKeyDomain,
   ) -> Self {
+    let (min_key, max_key) = key_range;
     let mut meta = Self {
       sst_id,
       level,

@@ -36,7 +36,7 @@ pub use filter::{
 pub use index::{
   BlockHandle, DEFAULT_INDEX_INLINE_THRESHOLD, DEFAULT_INDEX_PARTITION_BYTES,
   DEFAULT_MAX_INDEX_BYTES, DEFAULT_MAX_INDEX_ENTRIES, EncodedIndex, INDEX_HEADER_LEN, INDEX_MAGIC,
-  IndexEntry, SstIndex, SstIndexCursor, SstIndexRef, shortest_separator,
+  IndexEntry, IndexSizeBound, SstIndex, SstIndexCursor, SstIndexRef, shortest_separator,
   shortest_separator_for_domain,
 };
 pub use manifest::{

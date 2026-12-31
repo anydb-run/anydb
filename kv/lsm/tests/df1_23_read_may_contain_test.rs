@@ -145,8 +145,7 @@ async fn df1_23_read_path_16_chunk_may_contain_prunes_at_single_chunk_fpr() -> T
   let out_meta = SstMeta::new(
     out_id,
     1,
-    built.min_key,
-    built.max_key,
+    (built.min_key, built.max_key),
     built.bytes.len() as u64,
     built.entry_cnt,
     FilterKeyDomain::UserKeyPrefix,

@@ -8,10 +8,18 @@ use hio_ctrl::cas_backoff_wait;
 use crate::{
   quorum::{RaceBudgetOutcome, race_slice_budget},
   record::{MAX_SLOT_BYTES, RecordKind, SlotState, StateEntry, WriteVer, blob_key},
-  replica::{SlotSnapshot, WalRepStore},
+  replica::{RepairOutcome, SlotSnapshot, WalRepStore},
 };
 
 pub(crate) const MAX_SLOT_CAS_RETRY: u32 = 8;
+
+/// Outcome of attempting to repair one replica's metadata slot to a committed entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotRepair {
+  Confirmed,
+  Superseded(StateEntry),
+  Unconfirmed,
+}
 
 async fn cas_retry_pause(attempt: u32) -> ObjResult<()> {
   cas_backoff_wait(attempt, None)
@@ -135,10 +143,17 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     entry: StateEntry,
     holder_li: &[usize],
   ) -> ObjResult<()> {
-    self
+    let outcome = self
       .repair_committed(target.key, entry, holder_li, None)
       .await?;
     if !holder_li.contains(&target.rep_idx) {
+      if matches!(outcome, RepairOutcome::Superseded(_))
+        && read_slot_on(target.store, target.mkey)
+          .await?
+          .is_some_and(|s| s.state.committed.is_some_and(|c| c.ver >= entry.ver))
+      {
+        return Ok(());
+      }
       if entry.kind == RecordKind::Live {
         let bkey = blob_key(target.key, entry.ver)?;
         if matches!(target.store.head(&bkey).await, Err(ObjErr::NotFound)) {
@@ -163,7 +178,14 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           }
         }
       }
-      let _ = repair_slot_on(target.store, target.mkey, entry).await?;
+      match repair_slot_on(target.store, target.mkey, entry).await? {
+        SlotRepair::Confirmed | SlotRepair::Superseded(_) => {}
+        SlotRepair::Unconfirmed => {
+          return Err(ObjErr::UnresolvedPrepare(
+            "wal committed slot repair retry exhausted",
+          ));
+        }
+      }
     }
     Ok(())
   }
@@ -571,7 +593,7 @@ pub(crate) async fn repair_slot_on<B: ObjStore>(
   store: &B,
   mkey: &ObjKey,
   entry: StateEntry,
-) -> ObjResult<bool> {
+) -> ObjResult<SlotRepair> {
   for attempt in 0..MAX_SLOT_CAS_RETRY {
     let snap = read_slot_on(store, mkey).await?;
     let (cur, slot_ver) = match snap {
@@ -579,10 +601,12 @@ pub(crate) async fn repair_slot_on<B: ObjStore>(
       None => (SlotState::default(), None),
     };
     if cur.committed == Some(entry) && cur.prepared.is_none_or(|p| p.ver > entry.ver) {
-      return Ok(true);
+      return Ok(SlotRepair::Confirmed);
     }
-    if cur.committed.is_some_and(|c| c.ver > entry.ver) {
-      return Ok(false);
+    if let Some(c) = cur.committed
+      && c.ver > entry.ver
+    {
+      return Ok(SlotRepair::Superseded(c));
     }
     let next = cur.with_commit(entry);
     let mut buf = [0_u8; MAX_SLOT_BYTES];
@@ -595,7 +619,7 @@ pub(crate) async fn repair_slot_on<B: ObjStore>(
       )
       .await
     {
-      Ok(_) => return Ok(true),
+      Ok(_) => return Ok(SlotRepair::Confirmed),
       Err(ObjErr::AlreadyExists | ObjErr::VersionConflict { .. }) => {
         cas_retry_pause(attempt).await?;
         continue;
@@ -603,7 +627,7 @@ pub(crate) async fn repair_slot_on<B: ObjStore>(
       Err(err) => return Err(err),
     }
   }
-  Ok(false)
+  Ok(SlotRepair::Unconfirmed)
 }
 
 /// Clears a prepared entry matching `ver` and returns `true` only when the slot

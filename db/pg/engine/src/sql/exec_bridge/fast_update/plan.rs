@@ -134,7 +134,7 @@ impl PointUpdateFastPlan {
       let slot = projection
         .iter()
         .position(|col| *col == assignment.col_id)?;
-      if !plain_pred(&plan_ref, assignment.value, 0) {
+      if !plain_pred(&plan_ref, assignment.value) {
         return None;
       }
       assigned_col_li.push(assignment.col_id);
@@ -161,18 +161,18 @@ impl PointUpdateFastPlan {
       return None;
     }
     let col_cnt = projection.len();
-    if !plain_pred(&plan_ref, filter, 0)
-      || !slots_within(&plan_ref.expr, filter, col_cnt, 0)
+    if !plain_pred(&plan_ref, filter)
+      || !slots_within(&plan_ref.expr, filter, col_cnt)
       || !assignment_li
         .iter()
-        .all(|assignment| slots_within(&plan_ref.expr, assignment.value, col_cnt, 0))
+        .all(|assignment| slots_within(&plan_ref.expr, assignment.value, col_cnt))
     {
       return None;
     }
-    let needs_effect = expr_needs_effect(&plan_ref, filter, 0)
+    let needs_effect = expr_needs_effect(&plan_ref, filter)
       || assignment_li
         .iter()
-        .any(|assignment| expr_needs_effect(&plan_ref, assignment.value, 0));
+        .any(|assignment| expr_needs_effect(&plan_ref, assignment.value));
     let has_param = has_slot_param(&plan_ref);
     let store = TableStore::new(meta.clone(), handle_col(meta)).ok()?;
     Some(Rc::new(Self {

@@ -431,13 +431,7 @@ impl VolStore for RawBlockVol {
     let raw_cap = if self.is_block_dev {
       self.file.block_size_byte().await.map_err(map_vol_io)?
     } else {
-      match self.file.block_size_byte().await {
-        Ok(b) => b,
-        Err(e) if e.kind() == ErrorKind::Unsupported => {
-          self.file.stat().await.map_err(map_vol_io)?.size
-        }
-        Err(e) => return Err(map_vol_io(e)),
-      }
+      self.file.stat().await.map_err(map_vol_io)?.size
     };
     let align_u64 = u64::from(self.align);
     let usable = (raw_cap / align_u64) * align_u64;
@@ -533,14 +527,29 @@ fn alloc_16k_pool() -> VolResult<Vec<AlignedBuf>> {
 }
 
 async fn probe_capacity(file: &File) -> VolResult<(u64, bool)> {
-  match file.block_size_byte().await {
-    Ok(bytes) => Ok((bytes, true)),
-    Err(e) if e.kind() == ErrorKind::Unsupported => {
-      let st = file.stat().await.map_err(map_vol_io)?;
-      Ok((st.size, false))
-    }
-    Err(e) => Err(map_vol_io(e)),
+  let st = file.stat().await.map_err(map_vol_io)?;
+  if st.is_file {
+    return Ok((st.size, false));
   }
+  #[cfg(unix)]
+  {
+    // S_IFMT (0o170000) == S_IFBLK (0o060000)
+    if (st.mode & 0o170000) != 0o060000 {
+      return Err(VolErr::Unsupported(Box::from(
+        "raw volume requires a block device or regular file",
+      )));
+    }
+  }
+  #[cfg(not(unix))]
+  {
+    if st.is_dir {
+      return Err(VolErr::Unsupported(Box::from(
+        "raw volume requires a block device or regular file",
+      )));
+    }
+  }
+  let bytes = file.block_size_byte().await.map_err(map_vol_io)?;
+  Ok((bytes, true))
 }
 
 async fn probe_sector_align(file: &File) -> u32 {

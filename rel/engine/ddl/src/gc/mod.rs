@@ -229,7 +229,7 @@ fn validate_task(task: &GcTask) -> Result<()> {
       GcPrefix::Sql(_) | GcPrefix::SqlUsage { .. } => start >= &prefix_start && end <= &prefix_end,
       GcPrefix::SqlExtent { .. } => start == &prefix_start && end == &prefix_end,
     };
-    if !start_ok || end > &prefix_end {
+    if !start_ok {
       return Err(Error::UnsafeRange(
         "range escapes the safe prefix that owns the task",
       ));

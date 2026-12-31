@@ -173,8 +173,16 @@ pub(crate) fn encode_chunk_into_flat(
         out.span_li.push((FLAT_NULL_START, 0));
         continue;
       };
-      let ty = out.col_ty_li.get(i).copied().unwrap_or(SqlType::Unknown);
-      let fmt = out.col_fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
+      let ty = out
+        .col_ty_li
+        .get(i)
+        .copied()
+        .ok_or_else(|| internal("flat column type missing"))?;
+      let fmt = out
+        .col_fmt_li
+        .get(i)
+        .copied()
+        .ok_or_else(|| internal("flat column format missing"))?;
       let start = out.buf.len();
       encode_row_cell_into(out.buf, val, ty, fmt, Some(&out.time_zone))?;
       let len = out.buf.len() - start;
@@ -386,7 +394,11 @@ async fn execute_query_plan_rc_outer<B: KvStore + Clone + 'static, P: TenantPlan
         for row in 0..chunk.row_len() {
           let mut value_li = Vec::with_capacity(chunk.col_len());
           for col in 0..chunk.col_len() {
-            value_li.push(chunk.owned(row, col).unwrap_or(OwnedDatum::Null));
+            value_li.push(
+              chunk
+                .owned(row, col)
+                .ok_or_else(|| internal("chunk cell out of bounds"))?,
+            );
           }
           row_li.push(value_li);
         }

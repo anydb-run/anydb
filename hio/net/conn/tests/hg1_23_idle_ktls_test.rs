@@ -386,7 +386,7 @@ fn ktls_offloaded_iostream_roundtrip_preserves_mode_alpn_and_close_notify() {
     assert_eq!(idle.tls.mode(), expected_mode(ktls_compiled()));
     assert!(!idle.tls.has_buffered_read());
 
-    let mut restored = NetConn::from_idle_transport(None, idle);
+    let restored = NetConn::from_idle_transport(None, idle);
     assert!(restored.is_tls());
     assert_eq!(restored.alpn(), Some(b"h2".as_slice()));
     assert!(!restored.io.supports_managed_read());

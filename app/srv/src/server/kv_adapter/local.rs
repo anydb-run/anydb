@@ -188,6 +188,21 @@ impl KvLocalStore for NodeLocalKv {
     }
   }
 
+  async fn txn_get_ref(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: &KvTxnGetReq,
+  ) -> Result<KvTxnGetResp, KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req);
+    match self {
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
+      Self::Sharded(s) => Box::pin(s.txn_get_ref(shard, epoch, req)).await,
+    }
+  }
+
   async fn txn_batch_get(
     &self,
     shard: ShardId,
@@ -200,6 +215,21 @@ impl KvLocalStore for NodeLocalKv {
       Self::Absent => Err(KvRpcErr::NotHeld(shard)),
       #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.txn_batch_get(shard, epoch, req)).await,
+    }
+  }
+
+  async fn txn_batch_get_ref(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: &KvTxnBatchGetReq,
+  ) -> Result<KvTxnBatchGetResp, KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req);
+    match self {
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
+      Self::Sharded(s) => Box::pin(s.txn_batch_get_ref(shard, epoch, req)).await,
     }
   }
 
@@ -231,6 +261,21 @@ impl KvLocalStore for NodeLocalKv {
       Self::Absent => Err(KvRpcErr::NotHeld(shard)),
       #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.txn_scan(shard, epoch, req)).await,
+    }
+  }
+
+  async fn txn_scan_ref(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: &KvTxnScanReq,
+  ) -> Result<KvTxnScanResp, KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req);
+    match self {
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
+      Self::Sharded(s) => Box::pin(s.txn_scan_ref(shard, epoch, req)).await,
     }
   }
 
@@ -370,6 +415,21 @@ impl KvLocalStore for NodeLocalKv {
     }
   }
 
+  async fn txn_get_leased_ref(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: &KvTxnGetLeasedReq,
+  ) -> Result<KvTxnGetResp, KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req);
+    match self {
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
+      Self::Sharded(s) => Box::pin(s.txn_get_leased_ref(shard, epoch, req)).await,
+    }
+  }
+
   async fn txn_batch_get_leased(
     &self,
     shard: ShardId,
@@ -385,6 +445,21 @@ impl KvLocalStore for NodeLocalKv {
     }
   }
 
+  async fn txn_batch_get_leased_ref(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: &KvTxnBatchGetLeasedReq,
+  ) -> Result<KvTxnBatchGetLeasedResp, KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req);
+    match self {
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
+      Self::Sharded(s) => Box::pin(s.txn_batch_get_leased_ref(shard, epoch, req)).await,
+    }
+  }
+
   async fn txn_scan_leased(
     &self,
     shard: ShardId,
@@ -397,6 +472,21 @@ impl KvLocalStore for NodeLocalKv {
       Self::Absent => Err(KvRpcErr::NotHeld(shard)),
       #[cfg(feature = "role-kv")]
       Self::Sharded(s) => Box::pin(s.txn_scan_leased(shard, epoch, req)).await,
+    }
+  }
+
+  async fn txn_scan_leased_ref(
+    &self,
+    shard: ShardId,
+    epoch: Option<Epoch>,
+    req: &KvTxnScanLeasedReq,
+  ) -> Result<KvTxnScanResp, KvRpcErr> {
+    #[cfg(not(feature = "role-kv"))]
+    let _ = (epoch, req);
+    match self {
+      Self::Absent => Err(KvRpcErr::NotHeld(shard)),
+      #[cfg(feature = "role-kv")]
+      Self::Sharded(s) => Box::pin(s.txn_scan_leased_ref(shard, epoch, req)).await,
     }
   }
 }

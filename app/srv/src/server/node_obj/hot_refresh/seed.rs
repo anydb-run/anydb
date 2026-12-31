@@ -25,7 +25,10 @@ use ihash::{HashMap, HashMapExt};
 use super::super::super::{
   node::resolve_net_class,
   node_topo::{SVC_TOPO, TopoSyncPayload, WireSnapReq, WireSyncResp},
-  node_topo_sync::{SeedRpcCallErr, TopoSeedPollOutcome, TopoSeedPollSource, poll_topo_seed_once},
+  node_topo_sync::{
+    SeedRpcCallErr, SeedTargetCall, TopoSeedPollOutcome, TopoSeedPollReq, TopoSeedPollSource,
+    poll_topo_seed_once,
+  },
 };
 #[cfg(not(feature = "quic-mtls"))]
 use super::super::rpc::ec_pool_endpoint_for;
@@ -149,24 +152,10 @@ impl ObjSeedConnCache {
 
 pub(super) async fn poll_topo_seeds(
   cache: &mut ObjSeedConnCache,
-  core_idx: usize,
-  endpoints: Option<&NodeEndpointSet>,
-  seed_addrs: &[SocketAddr],
-  min_ver: u64,
-  wait_ms: u64,
+  req: TopoSeedPollReq<'_>,
   seed_cursor: &mut usize,
 ) -> Option<TopoSyncPayload> {
-  match poll_topo_seed_once(
-    cache,
-    core_idx,
-    endpoints,
-    seed_addrs,
-    min_ver,
-    wait_ms,
-    seed_cursor,
-  )
-  .await
-  {
+  match poll_topo_seed_once(cache, req, seed_cursor).await {
     TopoSeedPollOutcome::Payload(payload) => Some(*payload),
     TopoSeedPollOutcome::Failed => None,
   }
@@ -191,27 +180,26 @@ impl TopoSeedPollSource for ObjSeedConnCache {
 
   async fn call_seed_target(
     &mut self,
-    core_idx: usize,
-    endpoints: Option<&NodeEndpointSet>,
     target: &SocketAddr,
-    method_id: u32,
-    req: &WireSnapReq,
-    wait_dur: Duration,
+    call: SeedTargetCall<'_>,
   ) -> CoreResult<WireSyncResp, SeedRpcCallErr> {
-    let Ok(rpc) = self.get_or_connect(core_idx, endpoints, *target).await else {
+    let Ok(rpc) = self
+      .get_or_connect(call.core_idx, call.endpoints, *target)
+      .await
+    else {
       self.invalidate(*target);
       return Err(SeedRpcCallErr::Retry(
         String::from("seed connect failed"),
         true,
       ));
     };
-    let call = rpc.unary_with_opts::<WireSnapReq, WireSyncResp>(
+    let rpc_call = rpc.unary_with_opts::<WireSnapReq, WireSyncResp>(
       SVC_TOPO,
-      method_id,
-      req,
-      CallOpts::default().with_timeout(wait_dur),
+      call.method_id,
+      call.req,
+      CallOpts::default().with_timeout(call.wait_dur),
     );
-    match timeout(wait_dur, call).await {
+    match timeout(call.wait_dur, rpc_call).await {
       Ok(Ok(wire)) => Ok(wire),
       Ok(Err(err)) if !matches!(err, RpcErr::Closed | RpcErr::Transport(_) | RpcErr::Timeout) => {
         Err(SeedRpcCallErr::Retry(err.to_string(), false))

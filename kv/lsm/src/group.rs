@@ -11,14 +11,14 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_kv_format::{WalOp, WalRecord};
+use anydb_kv_format::{FormatErr, WAL_HEADER_LEN, WalOp, WalRecord, encode_wal_frame_ref};
 use anydb_spi_obj::MAX_SMALL_OBJ_BYTE;
 use hio_exec::{now_instant, select, sleep, try_now_ns};
 use hio_sync::Notify;
 
-use crate::error::LsmResult;
+use crate::error::{LsmErr, LsmResult};
 
-/// Validates WAL operations against replay limits before mutating state or allocating seq.
+/// Validates WAL operations against replay limits and single-frame `ObjStore::put` ceiling.
 ///
 /// Returns an estimated encoded byte weight (minimum `1`).
 pub(crate) fn validate_wal_ops(op_li: &[WalOp]) -> LsmResult<usize> {
@@ -30,7 +30,30 @@ pub(crate) fn validate_wal_ops(op_li: &[WalOp]) -> LsmResult<usize> {
       .saturating_add(op.val.len())
       .saturating_add(16);
   }
-  Ok(total_payload.max(1))
+  let approx_bytes = total_payload.max(1);
+  validate_wal_frame_cap(op_li, approx_bytes, MAX_SMALL_OBJ_BYTE)?;
+  Ok(approx_bytes)
+}
+
+/// Validates that a single `WalRecord` frame fits within `max_wal_obj_bytes` once encoded.
+///
+/// Uses a fast uncompressed bound first so small writes avoid extra frame encoding.
+pub(crate) fn validate_wal_frame_cap(
+  op_li: &[WalOp],
+  approx_bytes: usize,
+  max_wal_obj_bytes: usize,
+) -> LsmResult<()> {
+  if approx_bytes.saturating_add(WAL_HEADER_LEN + 16) <= max_wal_obj_bytes {
+    return Ok(());
+  }
+  let encoded = encode_wal_frame_ref(0, op_li)?;
+  if encoded.len() > max_wal_obj_bytes {
+    return Err(LsmErr::Format(FormatErr::PayloadTooLarge {
+      len: encoded.len(),
+      limit: max_wal_obj_bytes,
+    }));
+  }
+  Ok(())
 }
 
 type CommitTs = (u64, u32);
@@ -191,6 +214,20 @@ impl CommitTsMap {
         .any(|(_, keys)| keys.as_ref().is_none_or(|keys| span.intersects(keys)))
   }
 
+  pub(crate) fn blocks_keys(&self, ts: CommitTs, key_li: &[Vec<u8>]) -> bool {
+    if self.uncertain.is_some_and(|floor| floor <= ts) {
+      return true;
+    }
+    if self.active.is_empty() || key_li.is_empty() {
+      return false;
+    }
+    self.active.range(..=(ts, u64::MAX)).any(|(_, keys)| {
+      keys
+        .as_ref()
+        .is_none_or(|keys| key_li.iter().any(|k| ReadSpan::Point(k).intersects(keys)))
+    })
+  }
+
   pub(crate) fn has_uncertain(&self) -> bool {
     self.uncertain.is_some() || self.unregistered_uncertain
   }
@@ -311,13 +348,11 @@ impl CommitTsMap {
   }
 }
 
-/// Bounded wait for transient in-flight commits covering `span` to settle.
-pub(crate) async fn wait_snapshot_unblocked(
+async fn wait_snapshot_pred(
   map: &Rc<RefCell<CommitTsMap>>,
   notify: &Notify,
-  ts: CommitTs,
-  span: ReadSpan<'_>,
   budget: Duration,
+  blocks: impl Fn(&CommitTsMap) -> bool,
 ) -> bool {
   let Ok(start_ns) = try_now_ns() else {
     return false;
@@ -325,7 +360,7 @@ pub(crate) async fn wait_snapshot_unblocked(
   let budget_ns = u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX);
   let until_ns = start_ns.saturating_add(budget_ns);
   loop {
-    if !map.borrow().blocks(ts, span) {
+    if !blocks(&map.borrow()) {
       return true;
     }
     if map.borrow().has_uncertain() {
@@ -342,15 +377,38 @@ pub(crate) async fn wait_snapshot_unblocked(
   }
 }
 
+/// Bounded wait for transient in-flight commits covering `span` to settle.
+pub(crate) async fn wait_snapshot_unblocked(
+  map: &Rc<RefCell<CommitTsMap>>,
+  notify: &Notify,
+  ts: CommitTs,
+  span: ReadSpan<'_>,
+  budget: Duration,
+) -> bool {
+  wait_snapshot_pred(map, notify, budget, |m| m.blocks(ts, span)).await
+}
+
+/// Bounded wait for transient in-flight commits covering `key_li` to settle.
+pub(crate) async fn wait_snapshot_keys_unblocked(
+  map: &Rc<RefCell<CommitTsMap>>,
+  notify: &Notify,
+  ts: CommitTs,
+  key_li: &[Vec<u8>],
+  budget: Duration,
+) -> bool {
+  wait_snapshot_pred(map, notify, budget, |m| m.blocks_keys(ts, key_li)).await
+}
+
 /// RAII registration of a commit timestamp that must not yet be passed by readers.
 pub struct CommitTsGuard {
   pub(crate) map: Rc<RefCell<CommitTsMap>>,
+  notify: Rc<Notify>,
   ts: CommitTs,
   id: u64,
 }
 
 impl CommitTsGuard {
-  pub(crate) fn register(map: &Rc<RefCell<CommitTsMap>>, ts: CommitTs) -> Self {
+  pub(crate) fn register(map: &Rc<RefCell<CommitTsMap>>, notify: Rc<Notify>, ts: CommitTs) -> Self {
     let mut m = map.borrow_mut();
     let id = loop {
       let id = m.next_id;
@@ -362,6 +420,7 @@ impl CommitTsGuard {
     };
     Self {
       map: Rc::clone(map),
+      notify,
       ts,
       id,
     }
@@ -390,7 +449,10 @@ impl CommitTsGuard {
 
 impl Drop for CommitTsGuard {
   fn drop(&mut self) {
-    self.map.borrow_mut().active.remove(&(self.ts, self.id));
+    {
+      self.map.borrow_mut().active.remove(&(self.ts, self.id));
+    }
+    self.notify.notify_waiter_li();
   }
 }
 

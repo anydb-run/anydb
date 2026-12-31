@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 #[cfg(feature = "role-obj")]
 use std::{
   fs,
+  net::{IpAddr, Ipv4Addr, UdpSocket},
   thread::{Builder as ThreadBuilder, JoinHandle, sleep},
 };
 
@@ -21,13 +22,47 @@ use hio_chan::mpmc;
 #[cfg(all(feature = "role-obj", feature = "role-kv"))]
 use crate::common::send_uds_init;
 #[cfg(feature = "role-obj")]
-use crate::common::{base_cfg, bulk_peer, free_addr, http_roundtrip, unique_dir};
+use crate::common::{
+  base_cfg, bulk_peer, free_addr as fallback_free_addr, http_roundtrip, unique_dir,
+};
+#[cfg(feature = "role-obj")]
+use crate::port_window::{cursor_for, port_free};
+
+#[cfg(feature = "role-obj")]
+fn alloc_port_block(width: u16) -> SocketAddr {
+  let width = width.max(1);
+  let cursor = cursor_for(true);
+  let (start, end) = cursor.window();
+  let span = u32::from(end - start) + 1;
+  for _ in 0..span / u32::from(width) {
+    let base = cursor.next_port(width);
+    if base <= end.saturating_sub(width - 1) && (0..width).all(|off| port_free(base + off)) {
+      return SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base);
+    }
+  }
+  if width == 1 {
+    return fallback_free_addr();
+  }
+  for _ in 0..32 {
+    if let Ok(u0) = UdpSocket::bind("127.0.0.1:0") {
+      let base = u0.local_addr().expect("u0").port();
+      drop(u0);
+      if base > 0 && base < 65_000 && (0..width).all(|off| port_free(base + off)) {
+        return SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base);
+      }
+    }
+  }
+  panic!("failed to reserve {width} consecutive loopback ports");
+}
+
+#[cfg(feature = "role-obj")]
+fn free_addr() -> SocketAddr {
+  alloc_port_block(1)
+}
 
 #[cfg(feature = "role-obj")]
 #[test]
 fn option_a_dual_raw_image_files_mount_under_single_multiplexed_obj_server() {
-  use std::net::{IpAddr, Ipv4Addr, UdpSocket};
-
   use anydb_obj_server::PeerObjClient;
   use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
   use hio::{PlatDriver, current_net_core};
@@ -42,11 +77,9 @@ fn option_a_dual_raw_image_files_mount_under_single_multiplexed_obj_server() {
     f.set_len(32 * 1024 * 1024).expect("size sparse raw image");
   }
 
-  let obj_sock = UdpSocket::bind("127.0.0.1:0").expect("bind udp");
-  let obj_port = obj_sock.local_addr().expect("udp local").port();
-  drop(obj_sock);
-  let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), obj_port - 1);
-  let obj_rpc_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), obj_port);
+  // Reserve two consecutive non-ephemeral ports: `base` for peer, `base + 1` for obj RPC.
+  let peer_addr = alloc_port_block(2);
+  let obj_rpc_addr = SocketAddr::new(peer_addr.ip(), peer_addr.port() + 1);
   let admin_addr = free_addr();
 
   let mut cfg = base_cfg();
@@ -198,8 +231,6 @@ fn option_a_dual_raw_image_files_mount_under_single_multiplexed_obj_server() {
 #[cfg(all(feature = "role-obj", feature = "role-kv"))]
 #[test]
 fn kv_restart_with_preserved_disk_store_advances_fence_epoch_cleanly() {
-  use std::net::{IpAddr, Ipv4Addr};
-
   use crate::common::free_peer_port;
 
   let dir = unique_dir("kv_restart_epoch");

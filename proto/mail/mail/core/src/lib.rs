@@ -43,7 +43,9 @@ pub use dkim::{
   dkim_rsa_public_txt, encrypt_secret, generate_ed25519_secret, generate_rsa_secret,
 };
 pub use dns_read::{DnsRecordCols, DnsRecordView, read_dns_records_for_owner};
-pub use domain::{CreateDomainReq, DKIM_RETIRE_MS, normalize_domain, normalize_forward_dest};
+pub use domain::{
+  CreateDomainReq, DKIM_RETIRE_MS, ForwardDestBounceReq, normalize_domain, normalize_forward_dest,
+};
 pub use email_binding::{
   DomainRecipientGroup, MailEmailBinding, group_recipients_by_domain, split_mailbox_norm,
 };

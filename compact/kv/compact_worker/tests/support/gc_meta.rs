@@ -2,7 +2,8 @@
 
 use anydb_kv_compact_spi::CompactionsStore;
 use anydb_kv_compact_worker::{
-  ManifestGcTracker, ScopeGcTracker, sweep_discovered_scopes_round, sweep_periodic_meta_gc_scopes,
+  ManifestGcTracker, MetaGcSweepCtx, ScopeGcTracker, sweep_discovered_scopes_round,
+  sweep_periodic_meta_gc_scopes,
 };
 use anydb_spi_compact::{CompactErr, CompactResult};
 use anydb_spi_obj::{ObjKey, ObjStore};
@@ -27,13 +28,16 @@ pub async fn sweep_meta_round<O: ObjStore + Clone>(
 ) -> CompactResult<Vec<(Box<str>, CompactErr)>> {
   let mut scope_tracker = ScopeGcTracker::default();
   let round = sweep_discovered_scopes_round(obj, now_ms, 0, &mut scope_tracker).await?;
+  let failed_sst_scopes = Default::default();
   sweep_periodic_meta_gc_scopes(
     obj,
-    &round.scope_li,
-    &round.manifest_state_map,
-    &Default::default(),
-    now_ms,
-    min_age_ms,
+    MetaGcSweepCtx {
+      scope_li: &round.scope_li,
+      manifest_state_map: &round.manifest_state_map,
+      failed_sst_scopes: &failed_sst_scopes,
+      now_ms,
+      min_age_ms,
+    },
     manifest_tracker,
   )
   .await

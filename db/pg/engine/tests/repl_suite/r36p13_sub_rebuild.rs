@@ -98,10 +98,63 @@ fn subscription_oid(
     .map(|entry| entry.pg_oid)
 }
 
-fn pending_recovery_key(sync_key: &[u8]) -> Vec<u8> {
+fn suffix_key(sync_key: &[u8], suffix: &[u8]) -> Vec<u8> {
   let mut key = sync_key.to_vec();
-  key.extend_from_slice(b"pusg");
+  key.extend_from_slice(suffix);
   key
+}
+
+fn pending_recovery_key(sync_key: &[u8]) -> Vec<u8> {
+  suffix_key(sync_key, b"pusg")
+}
+
+fn pending_commit_key(sync_key: &[u8]) -> Vec<u8> {
+  suffix_key(sync_key, b"pend")
+}
+
+async fn seed_mock_ctx(
+  label: &str,
+  db_name: &str,
+) -> Result<
+  (
+    Rc<EngineCtx<impl KvStore + Clone + 'static, impl TenantPlaneSpi + 'static>>,
+    OrgId,
+    DatabaseId,
+    SessionIdentity,
+  ),
+  Box<dyn error::Error>,
+> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+  let (org, database, role) = engine
+    .seed(label, db_name, "alice", TimeoutCeiling::default())
+    .await?;
+  let org_id = OrgId::new(org.tenant_id);
+  let db_id = database.db_id;
+  let auth = try_auth_lookup(org, database, role)
+    .expect("auth lookup requires non-zero tenant and role ids")
+    .identity
+    .clone();
+  Ok((engine, org_id, db_id, auth))
+}
+
+fn make_inbound_sink<S: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
+  engine: &Rc<EngineCtx<S, P>>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  auth: SessionIdentity,
+) -> EmbedInboundSink<S, P> {
+  EmbedInboundSink::new(
+    InboundSinkStorage {
+      backend: engine.backend.clone(),
+      keyspace_id: engine.probe().keyspace.id(),
+    },
+    Rc::clone(engine.probe().dir),
+    org_id,
+    db_id,
+    Rc::clone(engine.probe().auto_id),
+  )
+  .with_tier2(engine.tier2.clone_repl_handle())
+  .with_trigger_host(Rc::clone(engine), auth)
 }
 
 fn encode_pending_commit(start_ts: u64, expected_lsn: u64, expected_raw: &[u8]) -> Vec<u8> {
@@ -169,12 +222,10 @@ async fn seed_confirmed_recovery(
   let pending = encode_pending_commit(42, applied_lsn, &sync_raw);
   let recovery = encode_pending_recovery(&pending, usage, had_hnsw);
   if include_pending {
-    let mut pending_key = key.to_vec();
-    pending_key.extend_from_slice(b"pend");
     engine
       .probe()
       .kv
-      .put_raw(&pending_key, &pending, TimeoutBudget::empty())
+      .put_raw(&pending_commit_key(key), &pending, TimeoutBudget::empty())
       .await?;
   }
   engine
@@ -227,21 +278,7 @@ async fn r36p13_pending_reply_loss_meters_usage() -> io::Result<()> {
 #[hio::test]
 async fn r36p13_public_ddl_invalidation_keeps_active_subscription_running() -> io::Result<()> {
   let body: TestResult = async {
-    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (org, database, role) = engine
-      .seed(
-        "r36p13_ddl",
-        "r36p13_db",
-        "alice",
-        TimeoutCeiling::default(),
-      )
-      .await?;
-    let org_id = OrgId::new(org.tenant_id);
-    let db_id = database.db_id;
-    let auth = try_auth_lookup(org, database, role)
-      .expect("auth lookup requires non-zero tenant and role ids")
-      .identity
-      .clone();
+    let (engine, org_id, db_id, auth) = seed_mock_ctx("r36p13_ddl", "r36p13_db").await?;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     run_sql(
       &mut session,
@@ -301,21 +338,7 @@ async fn r36p13_public_ddl_invalidation_keeps_active_subscription_running() -> i
 #[hio::test]
 async fn r36p13_drop_removes_pending_recovery_row_family() -> io::Result<()> {
   let body: TestResult = async {
-    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (org, database, role) = engine
-      .seed(
-        "r36p13_drop",
-        "r36p13_db",
-        "alice",
-        TimeoutCeiling::default(),
-      )
-      .await?;
-    let org_id = OrgId::new(org.tenant_id);
-    let db_id = database.db_id;
-    let auth = try_auth_lookup(org, database, role)
-      .expect("auth lookup requires non-zero tenant and role ids")
-      .identity
-      .clone();
+    let (engine, org_id, db_id, auth) = seed_mock_ctx("r36p13_drop", "r36p13_db").await?;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     run_sql(
       &mut session,
@@ -353,21 +376,7 @@ async fn r36p13_drop_removes_pending_recovery_row_family() -> io::Result<()> {
 #[hio::test]
 async fn r36p23_confirmed_commit_recovery_applies_after_restart() -> io::Result<()> {
   let body: TestResult = async {
-    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (org, database, role) = engine
-      .seed(
-        "r36p23_rec",
-        "r36p23_db",
-        "alice",
-        TimeoutCeiling::default(),
-      )
-      .await?;
-    let org_id = OrgId::new(org.tenant_id);
-    let db_id = database.db_id;
-    let auth = try_auth_lookup(org, database, role)
-      .expect("auth lookup requires non-zero tenant and role ids")
-      .identity
-      .clone();
+    let (engine, org_id, db_id, auth) = seed_mock_ctx("r36p23_rec", "r36p23_db").await?;
     let baseline = engine.committed_usage(org_id, db_id);
 
     let refresh_key = b"r36p23_refresh_sync".to_vec();
@@ -380,19 +389,8 @@ async fn r36p23_confirmed_commit_recovery_applies_after_restart() -> io::Result<
       lua_cpu_ns: 0,
     };
     seed_confirmed_recovery(&engine, &refresh_key, 0x20, refresh_usage, true, true).await?;
-    let mut refreshed = EmbedInboundSink::new(
-      InboundSinkStorage {
-        backend: engine.backend.clone(),
-        keyspace_id: engine.probe().keyspace.id(),
-      },
-      Rc::clone(engine.probe().dir),
-      org_id,
-      db_id,
-      Rc::clone(engine.probe().auto_id),
-    )
-    .with_tier2(engine.tier2.clone_repl_handle())
-    .with_trigger_host(Rc::clone(&engine), auth.clone())
-    .with_subscription_sync(refresh_key.clone(), SubscriptionSyncState::default());
+    let mut refreshed = make_inbound_sink(&engine, org_id, db_id, auth.clone())
+      .with_subscription_sync(refresh_key.clone(), SubscriptionSyncState::default());
     assert_eq!(refreshed.refresh_subscription_sync().await?, Some(0x20));
     let after_refresh = engine.committed_usage(org_id, db_id);
     assert_eq!(
@@ -427,19 +425,8 @@ async fn r36p23_confirmed_commit_recovery_applies_after_restart() -> io::Result<
       lua_cpu_ns: 0,
     };
     seed_confirmed_recovery(&engine, &begin_key, 0x30, begin_usage, false, false).await?;
-    let mut restarted = EmbedInboundSink::new(
-      InboundSinkStorage {
-        backend: engine.backend.clone(),
-        keyspace_id: engine.probe().keyspace.id(),
-      },
-      Rc::clone(engine.probe().dir),
-      org_id,
-      db_id,
-      Rc::clone(engine.probe().auto_id),
-    )
-    .with_tier2(engine.tier2.clone_repl_handle())
-    .with_trigger_host(Rc::clone(&engine), auth)
-    .with_subscription_sync(begin_key.clone(), SubscriptionSyncState::default());
+    let mut restarted = make_inbound_sink(&engine, org_id, db_id, auth)
+      .with_subscription_sync(begin_key.clone(), SubscriptionSyncState::default());
     restarted.begin(1).await?;
     restarted.abort().await?;
     let after_begin = engine.committed_usage(org_id, db_id);
@@ -468,12 +455,6 @@ async fn r36p23_confirmed_commit_recovery_applies_after_restart() -> io::Result<
   }
   .await;
   body.map_err(|err| io::Error::other(err.to_string()))
-}
-
-fn pending_commit_key(sync_key: &[u8]) -> Vec<u8> {
-  let mut key = sync_key.to_vec();
-  key.extend_from_slice(b"pend");
-  key
 }
 
 async fn vector_engine_setup(
@@ -531,19 +512,8 @@ fn vector_sink(
   auth: SessionIdentity,
   key: Vec<u8>,
 ) -> EmbedInboundSink<ProbeStore, MockTenantPlane> {
-  EmbedInboundSink::new(
-    InboundSinkStorage {
-      backend: engine.backend.clone(),
-      keyspace_id: engine.probe().keyspace.id(),
-    },
-    Rc::clone(engine.probe().dir),
-    org_id,
-    db_id,
-    Rc::clone(engine.probe().auto_id),
-  )
-  .with_tier2(engine.tier2.clone_repl_handle())
-  .with_trigger_host(Rc::clone(engine), auth)
-  .with_subscription_sync(key, SubscriptionSyncState::default())
+  make_inbound_sink(engine, org_id, db_id, auth)
+    .with_subscription_sync(key, SubscriptionSyncState::default())
 }
 
 #[hio::test]
@@ -631,18 +601,7 @@ async fn r36p28_recovery_without_sync_key_applies_side_effects() -> io::Result<(
       vector_engine_setup("r36p28_nosync").await?;
     let rel = hnsw_relation();
     let baseline = engine.committed_usage(org_id, db_id);
-    let mut sink = EmbedInboundSink::new(
-      InboundSinkStorage {
-        backend: engine.backend.clone(),
-        keyspace_id: engine.probe().keyspace.id(),
-      },
-      Rc::clone(engine.probe().dir),
-      org_id,
-      db_id,
-      Rc::clone(engine.probe().auto_id),
-    )
-    .with_tier2(engine.tier2.clone_repl_handle())
-    .with_trigger_host(Rc::clone(&engine), auth);
+    let mut sink = make_inbound_sink(&engine, org_id, db_id, auth);
     sink.relation(&rel).await?;
     sink.set_session_replication_role(true).await?;
     sink.begin(1).await?;

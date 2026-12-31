@@ -7,9 +7,11 @@ use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_net::Shutdown;
 use anydb_pg_engine::AnyDbConfig;
 use anydb_rel_sys::{ResourceRow, TenantRetireTaskRow, TenantRetireTaskRowKey};
-use anydb_spi_rel::{RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey};
+use anydb_spi_rel::{
+  RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey, decode_static_row_at,
+};
 use anydb_spi_tenant::{TenantDestroySpi, TenantErr};
-use anydb_spi_type::{DatabaseId, EngineId, EngineMask, SchemaId, TenantId};
+use anydb_spi_type::{DatabaseId, EngineId, EngineMask, RowScratch, SchemaId, TenantId};
 use anydb_srv::server::pg::{
   GC_RECOVERY_IDLE_MIN, resume_org_destroy_loop, spawn_gc_recovery_task,
 };
@@ -327,6 +329,39 @@ async fn write_legacy_task(
   Ok(row)
 }
 
+async fn retire_tasks(
+  plane: &TenantPlane<ScopedMemKvStore>,
+) -> Result<Vec<TenantRetireTaskRow>, Box<dyn error::Error>> {
+  let txn = plane
+    .rel()
+    .begin(
+      TenantId::ROOT,
+      DatabaseId::new(0),
+      SchemaId::new(0),
+      TenantRetireTaskRow::TABLE,
+    )
+    .await?;
+  let range = RowRange::all_in_shard(ShardKey::from_u64(TenantId::ROOT.get()), 16);
+  let mut scan = txn.scan(TenantRetireTaskRow::TABLE, &range).await?;
+  let mut batch = RowBatch::new();
+  let mut scratch = RowScratch::new();
+  let mut rows = Vec::new();
+  while scan.next_batch(&mut batch, 16).await? > 0 {
+    for raw in batch.iter() {
+      rows.push(decode_static_row_at::<TenantRetireTaskRow>(
+        TenantRetireTaskRow::TABLE,
+        raw.shard,
+        raw.handle,
+        raw.val,
+        &mut scratch,
+      )?);
+    }
+  }
+  drop(scan);
+  txn.rollback().await?;
+  Ok(rows)
+}
+
 #[test]
 fn if230_cascade_delete_preserves_legacy_token_until_reprepared() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
@@ -339,34 +374,39 @@ fn if230_cascade_delete_preserves_legacy_token_until_reprepared() -> TestResult 
     let child = TenantId::new(row.tenant_id).ok_or("bad child")?;
     let old = legacy_task(&plane, child).await?;
     assert!(!plane.delete_tenant(TenantId::ROOT, child, true).await?);
-    // The original task must still be the only task in this isolated queue.
-    let txn = plane
-      .rel()
-      .begin(
-        TenantId::ROOT,
-        DatabaseId::new(0),
-        SchemaId::new(0),
-        TenantRetireTaskRow::TABLE,
-      )
-      .await?;
-    let range = RowRange::all_in_shard(ShardKey::from_u64(TenantId::ROOT.get()), 2);
-    let mut scan = txn.scan(TenantRetireTaskRow::TABLE, &range).await?;
-    let mut batch = RowBatch::new();
-    assert_eq!(scan.next_batch(&mut batch, 2).await?, 1);
-    assert_eq!(scan.next_batch(&mut batch, 2).await?, 0);
-    drop(scan);
-    txn.rollback().await?;
+    // O(1) marker-only enqueue does not scan TenantRetireTaskRow, so cascade
+    // delete writes a new marked task while the unmarked legacy row coexists.
+    let tasks = retire_tasks(&plane).await?;
+    assert_eq!(tasks.len(), 2);
+    let orphan = tasks[0].clone();
+    let cascaded = tasks[1].task_id;
+    assert_eq!(orphan.task_id, old);
+    assert_eq!(orphan.tenant_id, child.get());
+    assert!(cascaded > old);
+    assert_eq!(tasks[1].tenant_id, child.get());
     assert_eq!(task_target(&plane, old).await?, Some(child.get()));
-
-    let current = plane.prepare_tenant_destroy(child, None).await?;
-    assert!(current > old);
-    assert_eq!(task_target(&plane, old).await?, None);
+    assert_eq!(task_target(&plane, cascaded).await?, Some(child.get()));
     assert!(matches!(
       plane.finish_tenant_destroy(child, old, None).await,
       Err(TenantErr::Conflict)
     ));
-    // A legacy orphan and a current pending marker may already coexist on upgrade.
-    let orphan = write_legacy_task(&plane, child, old).await?;
+    assert!(plane.load_tenant_uncached(child).await?.is_some());
+
+    // Re-preparing rotates from the pending marker and deletes only that
+    // previously marked task; the unmarked legacy row remains until recovery.
+    let current = plane.prepare_tenant_destroy(child, None).await?;
+    assert!(current > cascaded);
+    assert_eq!(task_target(&plane, cascaded).await?, None);
+    assert_eq!(task_target(&plane, old).await?, Some(child.get()));
+    assert_eq!(task_target(&plane, current).await?, Some(child.get()));
+    assert!(matches!(
+      plane.finish_tenant_destroy(child, cascaded, None).await,
+      Err(TenantErr::Conflict)
+    ));
+    assert!(matches!(
+      plane.finish_tenant_destroy(child, old, None).await,
+      Err(TenantErr::Conflict)
+    ));
     assert!(!plane.resume_retire_task(&orphan, None).await?);
     assert_eq!(task_target(&plane, old).await?, Some(child.get()));
     assert!(matches!(
@@ -375,8 +415,10 @@ fn if230_cascade_delete_preserves_legacy_token_until_reprepared() -> TestResult 
     ));
     assert!(plane.load_tenant_uncached(child).await?.is_some());
     assert_eq!(task_target(&plane, current).await?, Some(child.get()));
+
     plane.finish_tenant_destroy(child, current, None).await?;
     assert!(plane.load_tenant(child).await?.is_none());
+    assert_eq!(task_target(&plane, current).await?, None);
     assert!(matches!(
       plane.finish_tenant_destroy(child, old, None).await,
       Err(TenantErr::Conflict)

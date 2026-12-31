@@ -611,12 +611,93 @@ static PROC_HEAD_LI: &[PgProcRow] = &[
     's',
     false
   ),
+  p!(
+    11096,
+    "pg_table_is_visible",
+    OidMap::BOOL,
+    &[OidMap::OID],
+    'f',
+    's',
+    false
+  ),
+  p!(
+    11097,
+    "pg_type_is_visible",
+    OidMap::BOOL,
+    &[OidMap::OID],
+    'f',
+    's',
+    false
+  ),
+  p!(
+    11098,
+    "pg_function_is_visible",
+    OidMap::BOOL,
+    &[OidMap::OID],
+    'f',
+    's',
+    false
+  ),
+  p!(
+    11099,
+    "to_regtype",
+    OidMap::REGTYPE,
+    &[OidMap::TEXT],
+    'f',
+    's',
+    false
+  ),
+  p!(
+    11100,
+    "to_regproc",
+    OidMap::REGPROC,
+    &[OidMap::TEXT],
+    'f',
+    's',
+    false
+  ),
+  p!(
+    11101,
+    "to_regprocedure",
+    OidMap::REGPROCEDURE,
+    &[OidMap::TEXT],
+    'f',
+    's',
+    false
+  ),
+  p!(
+    11102,
+    "to_regrole",
+    OidMap::REGROLE,
+    &[OidMap::TEXT],
+    'f',
+    's',
+    false
+  ),
+  p!(
+    11103,
+    "to_regnamespace",
+    OidMap::REGNAMESPACE,
+    &[OidMap::TEXT],
+    'f',
+    's',
+    false
+  ),
+  p!(
+    11104,
+    "pg_my_temp_schema",
+    OidMap::OID,
+    &[],
+    'f',
+    's',
+    false
+  ),
 ];
 
 /// Total number of builtin `pg_proc` rows.
 const PROC_LEN: usize = PROC_HEAD_LI.len() + PROC_TAIL_LI.len();
 
-const PROC_ALL_LI: [PgProcRow; PROC_LEN] = concat_proc(PROC_HEAD_LI, PROC_TAIL_LI);
+static PROC_ALL_LI: [PgProcRow; PROC_LEN] = concat_proc(PROC_HEAD_LI, PROC_TAIL_LI);
 
 /// Every builtin and information function exposed by `pg_proc`.
 pub static PROC_LI: &[PgProcRow] = &PROC_ALL_LI;

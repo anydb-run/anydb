@@ -30,6 +30,7 @@ pub const DEFAULT_LOOP_DEDUP_TTL_MS: u64 = 10 * 60 * 1_000;
 pub const LOOP_DEDUP_MAX_FORWARDS_IN_WINDOW: u8 = 2;
 
 const LOOP_KEY_DERIVE_CTX: &str = "anydb.mail.loop_guard.v1";
+const LOOP_SIG_BYTE_LEN: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DedupEntry {
@@ -102,7 +103,7 @@ fn rcpt_hmac_tag(secret: &[u8; 32], tenant_id: TenantId, rcpt_norm: &str) -> Str
 }
 
 fn sign_loop_body(secret: &[u8; 32], body: &str) -> String {
-  keyed_hex_prefix(secret, body.as_bytes(), 12)
+  keyed_hex_prefix(secret, body.as_bytes(), LOOP_SIG_BYTE_LEN)
 }
 
 /// Formats one signed `X-AnyDB-Loop` header value (`v1; hop=<n>; rcpt=<hmac8>; rule=<id>; sig=<hmac12>`).
@@ -237,7 +238,14 @@ fn verify_one_loop_header(raw_val: &str, secret: &[u8; 32]) -> Option<VerifiedLo
 
   let canonical_body = format!("v1; hop={hop}; rcpt={rcpt_tag}; rule={rule_id}");
   let expected_sig = sign_loop_body(secret, &canonical_body);
-  if !ct_eq(sig.to_ascii_lowercase().as_bytes(), expected_sig.as_bytes()) {
+  let sig_bytes = sig.as_bytes();
+  if sig_bytes.len() != expected_sig.len() || sig_bytes.len() > LOOP_SIG_BYTE_LEN * 2 {
+    return None;
+  }
+  let mut sig_lower = [0u8; LOOP_SIG_BYTE_LEN * 2];
+  sig_lower[..sig_bytes.len()].copy_from_slice(sig_bytes);
+  sig_lower[..sig_bytes.len()].make_ascii_lowercase();
+  if !ct_eq(&sig_lower[..sig_bytes.len()], expected_sig.as_bytes()) {
     return None;
   }
   Some(VerifiedLoopHeader {

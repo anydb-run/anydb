@@ -476,8 +476,7 @@ fn sst_stream_matches_builder_and_manifest_limits() {
     sst_li: vec![SstMeta::new(
       8,
       2,
-      b"aaaa".to_vec(),
-      b"zzzz".to_vec(),
+      (b"aaaa".to_vec(), b"zzzz".to_vec()),
       built.bytes.len() as u64,
       600,
       FilterKeyDomain::FullKey,

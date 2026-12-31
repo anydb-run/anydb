@@ -96,23 +96,18 @@ pub async fn fold_s3_sealed_hours_once<B: KvStore + Clone + 'static>(
 /// Returns usage storage failures, timeout, or cancellation.
 pub async fn retire_s3_bucket_once<B: KvStore + Clone + 'static>(
   kv: &B,
-  tenant_id: TenantId,
-  bucket_id: u64,
-  incarnation: u64,
+  (tenant_id, bucket_id, incarnation): (TenantId, u64, u64),
   hour_ts: u64,
   budget: TimeoutBudget,
   abort: &AbortToken,
 ) -> CoreResult<bool, UsageError> {
-  reconcile::retire_bucket_usage(
-    kv,
+  let target = reconcile::RetireBucketTarget {
     tenant_id,
     bucket_id,
     incarnation,
     hour_ts,
-    budget,
-    abort,
-  )
-  .await
+  };
+  reconcile::retire_bucket_usage(kv, target, budget, abort).await
 }
 
 /// Reconciles active S3 bucket stock and retires orphaned bucket rollups.
@@ -462,9 +457,7 @@ impl<B: KvStore + Clone + 'static> S3UsageCollector<B> {
       self.step_timeout,
       retire_s3_bucket_once(
         &self.kv,
-        tenant_id,
-        bucket_id,
-        incarnation,
+        (tenant_id, bucket_id, incarnation),
         hour_ts,
         budget,
         &abort_tok,

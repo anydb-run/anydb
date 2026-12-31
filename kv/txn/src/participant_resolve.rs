@@ -1,5 +1,7 @@
 //! Durable 2PC participant resolution (commit, abort, status, unlock) under key serialization gates.
 
+use std::rc::Rc;
+
 use anydb_kv_format::WalOp;
 use anydb_kv_lsm::LsmEngine;
 use anydb_spi_kv::{CommitRes, KvErr, KvResult, WriteOp};
@@ -165,15 +167,24 @@ fn build_resolve_plan(
   }
 }
 
+struct ResolveTarget<'a> {
+  txn_id: u64,
+  start_ts: HlcTs,
+  mode: ResolveMode<'a>,
+}
+
 async fn resolve_txn_serialized<O: ObjStore + ObjStreamStore, D: FsExtDriver, W: WallClock>(
   engine: &LsmEngine<O, D>,
   clock: Option<&HlcClock<W>>,
   gate: &KeyGateMgr,
-  txn_id: u64,
-  start_ts: HlcTs,
-  mode: ResolveMode<'_>,
+  target: ResolveTarget<'_>,
   delta_out: Option<&mut NamespaceUsageDelta>,
 ) -> KvResult<Option<CommitRes>> {
+  let ResolveTarget {
+    txn_id,
+    start_ts,
+    mode,
+  } = target;
   let register = |commit_ts: HlcTs| {
     if commit_ts <= start_ts {
       return Err(KvErr::Conflict);
@@ -233,13 +244,18 @@ async fn resolve_txn_serialized<O: ObjStore + ObjStreamStore, D: FsExtDriver, W:
     _ => &[],
   };
   let sorted_key_li = collect_sorted_key_li(&plan.rec.key_li, extra_key_li);
+  let sorted_key_li = if let Some(guard) = commit_guard.as_mut() {
+    guard.track_keys(sorted_key_li)
+  } else {
+    Rc::new(sorted_key_li)
+  };
   let mut key_guard_li = gate.acquire_key_gate_li(shard_id, &sorted_key_li).await;
 
   let mut wal_op_li = Vec::with_capacity(sorted_key_li.len() * 2 + usize::from(plan.write_rec));
   let mut own_intent_found = false;
   let track_delta = delta_out.is_some() && plan.write_rec && plan.commit_ts.is_some();
   let mut local_delta = NamespaceUsageDelta::default();
-  for key in &sorted_key_li {
+  for key in sorted_key_li.iter() {
     let (intent_opt, latest_opt) = if track_delta && KvNamespace::from_key(key).is_some() {
       read_intent_and_latest(engine, key).await?
     } else {
@@ -334,9 +350,11 @@ pub async fn participant_commit_with_gate<
     engine,
     Some(clock),
     gate,
-    txn_id,
-    start_ts,
-    ResolveMode::Commit { commit_ts },
+    ResolveTarget {
+      txn_id,
+      start_ts,
+      mode: ResolveMode::Commit { commit_ts },
+    },
     None,
   )
   .await?
@@ -362,9 +380,11 @@ pub async fn participant_commit_with_gate_metered<
     engine,
     Some(clock),
     gate,
-    txn_id,
-    start_ts,
-    ResolveMode::Commit { commit_ts },
+    ResolveTarget {
+      txn_id,
+      start_ts,
+      mode: ResolveMode::Commit { commit_ts },
+    },
     Some(&mut delta),
   )
   .await?
@@ -410,9 +430,11 @@ pub async fn participant_abort_with_gate<O: ObjStore + ObjStreamStore, D: FsExtD
     engine,
     None,
     gate,
-    txn_id,
-    start_ts,
-    ResolveMode::Abort { primary_key_hint },
+    ResolveTarget {
+      txn_id,
+      start_ts,
+      mode: ResolveMode::Abort { primary_key_hint },
+    },
     None,
   )
   .await?;
@@ -477,11 +499,13 @@ pub async fn participant_unlock_with_gate<
     engine,
     Some(clock),
     gate,
-    req.txn_id,
-    req.start_ts,
-    ResolveMode::Unlock {
-      key_li: req.key_li,
-      decision_hint: req.decision_hint,
+    ResolveTarget {
+      txn_id: req.txn_id,
+      start_ts: req.start_ts,
+      mode: ResolveMode::Unlock {
+        key_li: req.key_li,
+        decision_hint: req.decision_hint,
+      },
     },
     None,
   )
@@ -506,11 +530,13 @@ pub async fn participant_unlock_with_gate_metered<
     engine,
     Some(clock),
     gate,
-    req.txn_id,
-    req.start_ts,
-    ResolveMode::Unlock {
-      key_li: req.key_li,
-      decision_hint: req.decision_hint,
+    ResolveTarget {
+      txn_id: req.txn_id,
+      start_ts: req.start_ts,
+      mode: ResolveMode::Unlock {
+        key_li: req.key_li,
+        decision_hint: req.decision_hint,
+      },
     },
     Some(&mut delta),
   )

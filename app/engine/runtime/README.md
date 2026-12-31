@@ -26,6 +26,9 @@ Every core on a compute node must resolve its keyspaces, open the catalog, read 
 The storage backend and the CDC feed body are static generics, so every call is monomorphised and no storage variant is selected at run time. `slot_li` lists the control plane and each engine plane. The caller resolves one `(slot, codec, backend)` triple per enabled keyspace view, then assembles the runtime:
 
 ```rust
+use std::rc::Rc;
+
+use anydb_ddl::SafePointSet;
 use anydb_runtime::{CoreClusterRuntime, CoreKeyspaceSet, Result};
 use anydb_spi_kv::KvStore;
 use anydb_spi_type::{KeyspaceCodec, KeyspaceLayout, KeyspaceSlot};
@@ -34,9 +37,10 @@ use anydb_spi_type::{KeyspaceCodec, KeyspaceLayout, KeyspaceSlot};
 fn assemble<B: KvStore + Clone>(
   layout: KeyspaceLayout,
   view_li: impl IntoIterator<Item = (KeyspaceSlot, KeyspaceCodec, B)>,
+  safe_point: Rc<SafePointSet>,
 ) -> Result<CoreClusterRuntime<B>> {
   let keyspace = CoreKeyspaceSet::from_view_li(layout, view_li)?;
-  CoreClusterRuntime::new(7, keyspace)
+  CoreClusterRuntime::from_part(7, keyspace, safe_point)
 }
 ```
 

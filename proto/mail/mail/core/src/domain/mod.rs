@@ -4,7 +4,7 @@ mod dkim;
 mod forward_dest;
 mod purge;
 
-use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
+use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey, mail_verify::sync_verify_queue_in_txn};
 use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
 use anydb_spi_rel::{
@@ -62,6 +62,23 @@ pub const DKIM_RETIRE_MS: u64 = 48 * 3600 * 1000;
 /// Normalizes one domain name and rejects empty or malformed values.
 pub fn normalize_domain(raw: &str) -> Result<String> {
   smtp_codec::normalize_domain(raw).ok_or(Error::InvalidArgument("domain name syntax"))
+}
+
+/// Request arguments for circuit-breaking a bounced forwarding destination.
+#[derive(Debug, Clone, Copy)]
+pub struct ForwardDestBounceReq<'a> {
+  /// Owning tenant.
+  pub tenant_id: TenantId,
+  /// Raw destination mailbox address.
+  pub raw_dest: &'a str,
+  /// `true` when triggered by an ARF complaint rather than a hard bounce.
+  pub is_complaint: bool,
+  /// Whether to record a tenant-global recipient suppression entry.
+  pub suppress_recipient: bool,
+  /// Diagnostic detail stored with the suppression row.
+  pub detail: &'a str,
+  /// Event timestamp in milliseconds.
+  pub now_ms: u64,
 }
 
 /// Request arguments for creating one mail domain with explicit binding mode.
@@ -184,6 +201,14 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let res: Result<()> = async {
       MailDomainRecord::put(&mut txn, &domain).await?;
       DomainCheckRecord::put(&mut txn, &check).await?;
+      sync_verify_queue_in_txn(
+        &mut txn,
+        req.tenant_id.get(),
+        domain_id,
+        0,
+        check.next_check_ms,
+      )
+      .await?;
       Ok(())
     }
     .await;
@@ -298,14 +323,33 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     finish_read(txn, res).await
   }
 
-  /// Upserts one domain check row.
+  /// Upserts one domain check row and keeps `mail_verify_queue` (57) in sync.
   pub async fn put_check(&self, tenant_id: TenantId, check: &DomainCheckRecord) -> Result<()> {
     let mut row = check.clone();
     row.tenant_id = tenant_id.get();
     let mut txn = self.begin_for(tenant_id, DomainCheckRecord::TABLE).await?;
-    let res = DomainCheckRecord::put(&mut txn, &row)
-      .await
-      .map_err(Error::from);
+    let res: Result<()> = async {
+      let prev_due_ms = DomainCheckRecord::get(
+        &txn,
+        &DomainCheckRecordKey {
+          tenant_id: tenant_id.get(),
+          domain_id: row.domain_id,
+        },
+      )
+      .await?
+      .map_or(0, |prev| prev.next_check_ms);
+      DomainCheckRecord::put(&mut txn, &row).await?;
+      sync_verify_queue_in_txn(
+        &mut txn,
+        tenant_id.get(),
+        row.domain_id,
+        prev_due_ms,
+        row.next_check_ms,
+      )
+      .await?;
+      Ok(())
+    }
+    .await;
     finish_write(txn, res).await
   }
 
@@ -377,10 +421,19 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         check.send_fail_cnt = 0;
         check.send_grace_until_ms = 0;
       }
+      let old_due_ms = check.next_check_ms;
       check.last_check_code = 0;
       check.last_check_ms = now_ms;
       check.next_check_ms = now_ms.saturating_add(6 * 3600 * 1000);
       DomainCheckRecord::put(&mut txn, &check).await?;
+      sync_verify_queue_in_txn(
+        &mut txn,
+        tenant_id.get(),
+        domain_id,
+        old_due_ms,
+        check.next_check_ms,
+      )
+      .await?;
       Ok(check)
     }
     .await;
@@ -424,7 +477,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         tenant_id: tenant_id.get(),
         domain_id,
       };
-      if DomainCheckRecord::get(&txn, &check_key).await?.is_some() {
+      if let Some(prev) = DomainCheckRecord::get(&txn, &check_key).await? {
+        sync_verify_queue_in_txn(&mut txn, tenant_id.get(), domain_id, prev.next_check_ms, 0)
+          .await?;
         DomainCheckRecord::remove(&mut txn, &check_key).await?;
       }
       for slot in 0..2u8 {

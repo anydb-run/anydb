@@ -91,15 +91,26 @@ async fn verify_tables<O: ObjStore>(obj: &O, cfg: &LsmCfg, tables: &[SstMeta]) -
   Ok(())
 }
 
+pub(crate) struct CompactionBase<'a> {
+  pub(crate) head: &'a ManifestHead,
+  pub(crate) live_sst_ids: &'a HashSet<u64>,
+  pub(crate) in_flight_gen_ids: &'a [u64],
+  pub(crate) cur_ver: u64,
+  pub(crate) epoch: u64,
+}
+
 pub(crate) fn build_compaction_edit(
-  head: &ManifestHead,
-  live_sst_ids: &HashSet<u64>,
-  in_flight_gen_id: Option<u64>,
-  cur_ver: u64,
-  epoch: u64,
+  base: CompactionBase<'_>,
   input_sst_id_li: &[u64],
   output_sst_li: Vec<SstMeta>,
 ) -> LsmResult<VersionEdit> {
+  let CompactionBase {
+    head,
+    live_sst_ids,
+    in_flight_gen_ids,
+    cur_ver,
+    epoch,
+  } = base;
   let mut input_set = HashSet::with_capacity(input_sst_id_li.len());
   for &id in input_sst_id_li {
     if !live_sst_ids.contains(&id) || !input_set.insert(id) {
@@ -109,7 +120,7 @@ pub(crate) fn build_compaction_edit(
   let mut output_set = HashSet::with_capacity(output_sst_li.len());
   let mut max_out_id = 0_u64;
   for out in &output_sst_li {
-    let in_flight_conflict = in_flight_gen_id == Some(out.sst_id);
+    let in_flight_conflict = in_flight_gen_ids.contains(&out.sst_id);
     if in_flight_conflict
       || !output_set.insert(out.sst_id)
       || (!input_set.contains(&out.sst_id) && live_sst_ids.contains(&out.sst_id))
@@ -119,7 +130,7 @@ pub(crate) fn build_compaction_edit(
     max_out_id = max_out_id.max(out.sst_id);
   }
   let mut edit = head.new_edit(epoch)?;
-  head.record_sst_output(&mut edit, max_out_id, in_flight_gen_id.is_some());
+  head.record_sst_output(&mut edit, max_out_id, !in_flight_gen_ids.is_empty());
   edit.add_sst_li = output_sst_li;
   edit.del_sst_id_li = input_sst_id_li.to_vec();
   Ok(edit)
@@ -261,9 +272,12 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
   /// compaction publication while still skipping remote IDs already handed to workers.
   pub(crate) async fn reserve_flush_sst_batch(&self) -> LsmResult<()> {
     let epoch = self.inner.cfg.epoch.0;
-    let min_start = {
+    let (min_start, pending_flush) = {
       let st = self.inner.state.borrow();
-      st.manifest_head.next_sst_id.max(1)
+      (
+        st.manifest_head.next_sst_id.max(1),
+        st.in_flight_flush.is_some(),
+      )
     };
     let floor_start = reserve_compaction_sst_floor(
       &self.inner.obj,
@@ -274,8 +288,12 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     .await?;
     let (reserve_start, reserve_edit) = {
       let st = self.inner.state.borrow();
-      st.manifest_head
-        .build_reserve_sst_id_edit(epoch, SST_ID_RESERVE_BATCH, floor_start)?
+      st.manifest_head.build_reserve_sst_id_edit(
+        epoch,
+        SST_ID_RESERVE_BATCH,
+        floor_start,
+        pending_flush,
+      )?
     };
     let _ = self.commit_version_edit_locked(reserve_edit).await?;
     self

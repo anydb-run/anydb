@@ -10,7 +10,7 @@
 //! deadlock.
 //!
 //! The ready queue, the slot flags and the `RawWaker` vtable live here once:
-//! [`crate::comb`] drives its variable-length combinators with them, and
+//! `crate::comb` drives its variable-length combinators with them, and
 //! `hio_net` builds its `WakeSlot` / `LocalWakeSet` pair on the same
 //! primitives.
 

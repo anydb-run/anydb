@@ -333,17 +333,35 @@ async fn sweep_manifest_edits_loaded<O: ObjStore>(
   Ok(deleted_cnt)
 }
 
+/// Borrowed round inputs and timing bounds for [`sweep_periodic_meta_gc_scopes`].
+#[derive(Debug, Clone, Copy)]
+pub struct MetaGcSweepCtx<'a> {
+  /// Scopes discovered in the current GC round.
+  pub scope_li: &'a [String],
+  /// Loaded Manifest states keyed by scope name.
+  pub manifest_state_map: &'a HashMap<Box<str>, LoadedManifestState>,
+  /// Scopes whose SST GC step failed and must skip metadata GC this round.
+  pub failed_sst_scopes: &'a HashSet<Box<str>>,
+  /// Current wall-clock timestamp in milliseconds.
+  pub now_ms: u64,
+  /// Minimum age in milliseconds before folded edits or history are eligible for deletion.
+  pub min_age_ms: u64,
+}
+
 /// Runs periodic Compactions history, folded Manifest edit, and sealed WAL segment GC for the
 /// scopes and loaded Manifest states produced by [`crate::sweep_discovered_scopes_round`].
 pub async fn sweep_periodic_meta_gc_scopes<O: ObjStore + Clone>(
   obj: &O,
-  scope_li: &[String],
-  manifest_state_map: &HashMap<Box<str>, LoadedManifestState>,
-  failed_sst_scopes: &HashSet<Box<str>>,
-  now_ms: u64,
-  min_age_ms: u64,
+  ctx: MetaGcSweepCtx<'_>,
   manifest_tracker: &mut ManifestGcTracker,
 ) -> CompactResult<Vec<(Box<str>, CompactErr)>> {
+  let MetaGcSweepCtx {
+    scope_li,
+    manifest_state_map,
+    failed_sst_scopes,
+    now_ms,
+    min_age_ms,
+  } = ctx;
   manifest_tracker.retain_scopes(scope_li);
   let mut failed_li = Vec::new();
   for scope in scope_li {

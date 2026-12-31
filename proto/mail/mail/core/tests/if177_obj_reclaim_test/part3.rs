@@ -35,24 +35,8 @@ fn if177_dual_instance_publish_protection_and_takeover_fence() {
     // 1. Instance A writes raw.eml and pauses before attachments/commit; Instance B runs reclaim.
     let raw_1 = raw_mail("dual-ok", b"dual-body-1");
     let att_1 = vec![0x33u8; 96];
-    let in_1 = InboundMessageInput {
-      bucket_resource_id: 1,
-      envelope_from: "s@remote.example",
-      envelope_to_li: &rcpt_li,
-      rfc_message_id: "<dual-1@remote>",
-      subject: "dual-ok",
-      snippet: "dual-body-1",
-      auth_result_mask: 0,
-      raw_eml: &raw_1,
-      now_ms: 10,
-    };
-    let att_li_1 = [AttachmentInput {
-      file_name: "f1.bin",
-      content_type_code: 3,
-      content_type_raw: None,
-      disposition: 2,
-      data: &att_1,
-    }];
+    let in_1 = inbound_input(&rcpt_li, &raw_1, "<dual-1@remote>", 10);
+    let att_li_1 = [attachment_input("f1.bin", &att_1)];
 
     fault_obj.ctrl.put_cnt.set(0);
     fault_obj.ctrl.pause_on_put_at.set(Some(1));
@@ -105,24 +89,8 @@ fn if177_dual_instance_publish_protection_and_takeover_fence() {
     // 2. Instance A pauses after raw.eml; Instance B takes over & revokes expired pending publish.
     let raw_2 = raw_mail("dual-revoked", b"dual-body-2");
     let att_2 = vec![0x44u8; 64];
-    let in_2 = InboundMessageInput {
-      bucket_resource_id: 1,
-      envelope_from: "s@remote.example",
-      envelope_to_li: &rcpt_li,
-      rfc_message_id: "<dual-2@remote>",
-      subject: "dual-revoked",
-      snippet: "dual-body-2",
-      auth_result_mask: 0,
-      raw_eml: &raw_2,
-      now_ms: 20,
-    };
-    let att_li_2 = [AttachmentInput {
-      file_name: "f2.bin",
-      content_type_code: 3,
-      content_type_raw: None,
-      disposition: 2,
-      data: &att_2,
-    }];
+    let in_2 = inbound_input(&rcpt_li, &raw_2, "<dual-2@remote>", 20);
+    let att_li_2 = [attachment_input("f2.bin", &att_2)];
     fault_obj.ctrl.put_cnt.set(0);
     fault_obj.ctrl.pause_on_put_at.set(Some(1));
     let mut fut_2 = Box::pin(plane_a.store_inbound_message(tid, acct.account_id, &in_2, &att_li_2));
@@ -250,24 +218,8 @@ fn if177_fail_closed_decode_errors_preserve_objects() {
       .store_inbound_message(
         tid,
         acct.account_id,
-        &InboundMessageInput {
-          bucket_resource_id: 1,
-          envelope_from: "s@remote.example",
-          envelope_to_li: &rcpt_li,
-          rfc_message_id: "<corrupt@remote>",
-          subject: "corrupt-ref",
-          snippet: "must-not-delete",
-          auth_result_mask: 0,
-          raw_eml: &raw,
-          now_ms: 10,
-        },
-        &[AttachmentInput {
-          file_name: "safe.bin",
-          content_type_code: 3,
-          content_type_raw: None,
-          disposition: 2,
-          data: &att,
-        }],
+        &inbound_input(&rcpt_li, &raw, "<corrupt@remote>", 10),
+        &[attachment_input("safe.bin", &att)],
       )
       .await
       .expect("store msg");
@@ -494,24 +446,8 @@ fn if177_paged_reclaim_advances_past_referenced_first_batch() {
         .store_inbound_message(
           tid,
           acct.account_id,
-          &InboundMessageInput {
-            bucket_resource_id: 1,
-            envelope_from: "s@remote.example",
-            envelope_to_li: &rcpt_li,
-            rfc_message_id: &format!("<orphan-{idx}@remote>"),
-            subject: "orphan",
-            snippet: "orphan",
-            auth_result_mask: 0,
-            raw_eml: &raw,
-            now_ms: 20 + idx,
-          },
-          &[AttachmentInput {
-            file_name: "p.bin",
-            content_type_code: 3,
-            content_type_raw: None,
-            disposition: 2,
-            data: &att,
-          }],
+          &inbound_input(&rcpt_li, &raw, &format!("<orphan-{idx}@remote>"), 20 + idx),
+          &[attachment_input("p.bin", &att)],
         )
         .await
         .expect("store orphan inbound");
@@ -633,24 +569,8 @@ fn if177_drive_disconnect_delete_failure_preserves_reclaim_entry_and_retries() {
       .store_inbound_message(
         tid,
         acct.account_id,
-        &InboundMessageInput {
-          bucket_resource_id: 1,
-          envelope_from: "s@remote.example",
-          envelope_to_li: &rcpt_li,
-          rfc_message_id: "<live@remote>",
-          subject: "live-keep",
-          snippet: "live-body",
-          auth_result_mask: 0,
-          raw_eml: &live_raw,
-          now_ms: 10,
-        },
-        &[AttachmentInput {
-          file_name: "live.bin",
-          content_type_code: 3,
-          content_type_raw: None,
-          disposition: 2,
-          data: &live_att,
-        }],
+        &inbound_input(&rcpt_li, &live_raw, "<live@remote>", 10),
+        &[attachment_input("live.bin", &live_att)],
       )
       .await
       .expect("store live msg");
@@ -663,32 +583,10 @@ fn if177_drive_disconnect_delete_failure_preserves_reclaim_entry_and_retries() {
       .store_inbound_message(
         tid,
         acct.account_id,
-        &InboundMessageInput {
-          bucket_resource_id: 1,
-          envelope_from: "s@remote.example",
-          envelope_to_li: &rcpt_li,
-          rfc_message_id: "<dead@remote>",
-          subject: "dead-reclaim",
-          snippet: "dead-body",
-          auth_result_mask: 0,
-          raw_eml: &dead_raw,
-          now_ms: 20,
-        },
+        &inbound_input(&rcpt_li, &dead_raw, "<dead@remote>", 20),
         &[
-          AttachmentInput {
-            file_name: "a.bin",
-            content_type_code: 3,
-            content_type_raw: None,
-            disposition: 2,
-            data: &dead_att_a,
-          },
-          AttachmentInput {
-            file_name: "b.bin",
-            content_type_code: 3,
-            content_type_raw: None,
-            disposition: 2,
-            data: &dead_att_b,
-          },
+          attachment_input("a.bin", &dead_att_a),
+          attachment_input("b.bin", &dead_att_b),
         ],
       )
       .await

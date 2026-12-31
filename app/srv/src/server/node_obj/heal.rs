@@ -35,10 +35,16 @@ const MAX_ADAPTIVE_BATCH: usize = 4096;
 pub struct ObjHealLoopCfg {
   /// Idle interval between completed cluster scrub rounds.
   pub scrub_interval: Duration,
+  /// Quiet cooldown after each bounded scrub pass before starting the next pass.
+  pub pass_cooldown: Duration,
   /// Maximum repair-queue keys drained in one burst before yielding to scrub/budget checks.
   pub drain_batch: usize,
   /// Maximum live objects inspected per incremental scrub page.
   pub scrub_batch: usize,
+  /// Upper bound on adaptive scrub page batch growth.
+  pub max_scrub_batch: usize,
+  /// Maximum concurrent key-partition resolutions per scrub or drain page.
+  pub resolve_concurrency: usize,
   /// Maximum recent `(shard_key, generation)` pairs deduplicated in memory.
   pub dedup_cap: usize,
   /// Single-object rate limits forwarded to `BitrotHealer`.
@@ -55,8 +61,11 @@ impl Default for ObjHealLoopCfg {
   fn default() -> Self {
     Self {
       scrub_interval: Duration::from_secs(60),
+      pass_cooldown: Duration::ZERO,
       drain_batch: 128,
       scrub_batch: 256,
+      max_scrub_batch: MAX_ADAPTIVE_BATCH,
+      resolve_concurrency: RESOLVE_CONCURRENCY,
       dedup_cap: 4096,
       heal: HealCfg::default(),
       window: WindowHealCfg::default(),
@@ -71,6 +80,35 @@ impl Default for ObjHealLoopCfg {
 }
 
 impl ObjHealLoopCfg {
+  /// Returns the production EC heal and scrub profile with bounded passes and cooldown pacing.
+  #[must_use]
+  pub fn production() -> Self {
+    Self {
+      scrub_interval: Duration::from_secs(1800),
+      pass_cooldown: Duration::from_millis(900),
+      drain_batch: 64,
+      scrub_batch: 16,
+      max_scrub_batch: 64,
+      resolve_concurrency: 8,
+      dedup_cap: 4096,
+      heal: HealCfg::default(),
+      window: WindowHealCfg {
+        max_inflight: 4,
+        ..WindowHealCfg::default()
+      },
+      budget: HealBudgetCfg {
+        rate_byte_per_sec: Some(16 * 1024 * 1024),
+        burst_byte: Some(512 * 1024),
+        max_scan_byte_per_pass: Some(4 * 1024 * 1024),
+        max_dur_per_pass: Some(Duration::from_millis(100)),
+        max_obj_per_pass: Some(16),
+        min_throttle_scale_bps: 100,
+        ..HealBudgetCfg::default()
+      },
+      io_budget: None,
+    }
+  }
+
   /// Attaches a shared foreground/background I/O pressure handle.
   #[must_use]
   pub fn with_io_budget(mut self, io_budget: SharedIoBudget) -> Self {
@@ -104,6 +142,7 @@ struct LoopState<B, M> {
   scrub_active: bool,
   scrub_prefer_next: bool,
   in_backoff: bool,
+  need_pass_reset: bool,
   next_scrub_at: Instant,
   scrub_page_limit: usize,
   drain_page_limit: usize,
@@ -143,6 +182,7 @@ where
       scrub_active: false,
       scrub_prefer_next: false,
       in_backoff: false,
+      need_pass_reset: false,
       next_scrub_at,
       scrub_page_limit,
       drain_page_limit,
@@ -157,16 +197,25 @@ where
   fn reset_drain_batch(&mut self) {
     self.drain_page_limit = self.cfg.drain_batch.max(1);
   }
-  fn grow_batch(cur: usize, base: usize) -> usize {
+  fn grow_batch(cur: usize, base: usize, max_batch: usize) -> usize {
+    let min_batch = base.max(1);
     cur
       .saturating_mul(2)
-      .clamp(base.max(1), MAX_ADAPTIVE_BATCH.max(base.max(1)))
+      .clamp(min_batch, max_batch.max(min_batch))
   }
   fn grow_scrub_batch(&mut self) {
-    self.scrub_page_limit = Self::grow_batch(self.scrub_page_limit, self.cfg.scrub_batch);
+    self.scrub_page_limit = Self::grow_batch(
+      self.scrub_page_limit,
+      self.cfg.scrub_batch,
+      self.cfg.max_scrub_batch,
+    );
   }
   fn grow_drain_batch(&mut self) {
-    self.drain_page_limit = Self::grow_batch(self.drain_page_limit, self.cfg.drain_batch);
+    self.drain_page_limit = Self::grow_batch(
+      self.drain_page_limit,
+      self.cfg.drain_batch,
+      MAX_ADAPTIVE_BATCH,
+    );
   }
   fn mark_scrub_if_active(&mut self) {
     if self.global_cursor.is_some()
@@ -186,6 +235,17 @@ where
   }
   fn scrub_due(&self) -> bool {
     Instant::now() >= self.next_scrub_at
+  }
+  fn reset_deferred_pass_on_wake(&mut self) {
+    if self.need_pass_reset
+      || self
+        .budget
+        .remaining_time()
+        .is_some_and(|rem| rem.is_zero())
+    {
+      self.budget.reset_pass();
+      self.need_pass_reset = false;
+    }
   }
   async fn load_persisted_state(&mut self) {
     let (gs, ps) = load_persisted_snapshots(
@@ -317,14 +377,27 @@ where
       Either::Right(Ok(_)) => true,
       Either::Right(Err(err)) => {
         warn!("ack repair key `{}` failed: {err}", key.as_str());
-        let _ = self.enqueue_deferred(key.clone(), pid, attempts.saturating_add(1), false);
+        if !self.enqueue_deferred(key.clone(), pid, attempts.saturating_add(1), false) {
+          warn!(
+            "deferred repair queue full (cap={DEFAULT_DEFERRED_CAP}); backtracked scrub cursor after ack failure for `{}` (pid={pid:?})",
+            key.as_str()
+          );
+        }
         true
       }
     }
   }
   fn enqueue_rest(&mut self, iter: impl Iterator<Item = RepairEntry>) {
+    let mut overflow_cnt = 0_usize;
     for (rpid, ratt, rkey) in iter {
-      let _ = self.enqueue_deferred(rkey, rpid, ratt, true);
+      if !self.enqueue_deferred(rkey, rpid, ratt, true) {
+        overflow_cnt += 1;
+      }
+    }
+    if overflow_cnt > 0 {
+      warn!(
+        "deferred repair queue full (cap={DEFAULT_DEFERRED_CAP}); backtracked scrub cursor for {overflow_cnt} remaining repair item(s)"
+      );
     }
   }
   async fn process_repair_items(&mut self, items: Vec<RepairEntry>) -> bool {
@@ -344,14 +417,19 @@ where
         ItemOutcome::Defer(dpid) => {
           let eff = dpid.or(pid);
           if !self.is_inflight_key(eff, &key) && !self.enqueue_deferred(key, eff, att, false) {
+            warn!(
+              "deferred repair queue full (cap={DEFAULT_DEFERRED_CAP}); backtracked scrub cursor on deferred repair (pid={eff:?})"
+            );
             self.enqueue_rest(iter);
             self.end_exhausted_pass().await;
             return true;
           }
         }
         _ => {
-          if !self.is_inflight_key(pid, &key) {
-            let _ = self.enqueue_deferred(key, pid, att, true);
+          if !self.is_inflight_key(pid, &key) && !self.enqueue_deferred(key, pid, att, true) {
+            warn!(
+              "deferred repair queue full (cap={DEFAULT_DEFERRED_CAP}); backtracked scrub cursor for paused/stopped repair (pid={pid:?})"
+            );
           }
           self.enqueue_rest(iter);
           if !matches!(out, ItemOutcome::Stopped) {
@@ -388,6 +466,10 @@ where
       paused || this.stop.hit()
     };
     if !ready.is_empty() {
+      if self.need_pass_reset {
+        self.budget.reset_pass();
+        self.need_pass_reset = false;
+      }
       did_repair = true;
       let ready_len = ready.len();
       ready.sort_by_key(|e| e.0);
@@ -413,10 +495,14 @@ where
     if keys.is_empty() {
       return did_repair;
     }
+    if self.need_pass_reset {
+      self.budget.reset_pass();
+      self.need_pass_reset = false;
+    }
     let keys_len = keys.len();
     let resolve_fut = join_wave(
       keys.iter().map(|k| resolve_key_partition(&self.pool, k)),
-      RESOLVE_CONCURRENCY,
+      self.cfg.resolve_concurrency.max(1),
     );
     let pids = match select(self.stop.wait(), resolve_fut).await {
       Either::Left(()) => {
@@ -439,13 +525,19 @@ where
       .into_iter()
       .map(|(_, _, p, k)| (Some(p), 0, k))
       .collect();
-    let _ = run_batch(self, items, keys_len).await;
+    if run_batch(self, items, keys_len).await && !self.stop.hit() {
+      log::debug!("ec heal repair batch paused under budget or backpressure ({keys_len} keys)");
+    }
     true
   }
 
   async fn resume_inflight_partition(&mut self) -> Option<bool> {
     let now = Instant::now();
     let (pid, key) = pick_inflight_partition(&self.partitions, now, &mut self.last_inflight_pid)?;
+    if self.need_pass_reset {
+      self.budget.reset_pass();
+      self.need_pass_reset = false;
+    }
     match self.heal_key_with_pid(&key, Some(pid), false).await {
       ItemOutcome::Done => {
         clear_inflight_obj(&mut self.partitions, &mut self.state_dirty, &key, pid);
@@ -496,16 +588,35 @@ where
           .as_ref()
           .is_some_and(|i| i.retry_at <= Instant::now())
       }) {
-        let _ = self.resume_inflight_partition().await;
-        if self.stop.hit() {
-          break;
+        match self.resume_inflight_partition().await {
+          Some(true) => {
+            if self.stop.hit() {
+              break;
+            }
+          }
+          Some(false) => {
+            if self.stop.hit() {
+              break;
+            }
+            log::debug!("ec heal inflight partition resume deferred or paused");
+          }
+          None => {
+            log::debug!("ec heal inflight partition became unready before resume");
+          }
         }
       }
       if self.scrub_due() {
         (self.in_backoff, self.scrub_prefer_next, self.scrub_active) = (false, did_repair, true);
-        self.ensure_scrub_budget().await;
+        if self.need_pass_reset {
+          self.budget.reset_pass();
+          self.need_pass_reset = false;
+        }
+        let reset = self.ensure_scrub_budget().await;
         if self.stop.hit() {
           break;
+        }
+        if reset && !self.scrub_due() {
+          continue;
         }
         self.run_scrub_step().await;
         self.scrub_prefer_next &= self.scrub_active;
@@ -536,15 +647,16 @@ where
         });
       if wake.is_zero() {
         yield_now().await;
-      } else if matches!(
-        select(
+      } else {
+        match select(
           self.stop.wait(),
-          select(self.pool.wait_repair_or_sweep(), sleep(wake))
+          select(self.pool.wait_repair_or_sweep(), sleep(wake)),
         )
-        .await,
-        Either::Left(())
-      ) {
-        break;
+        .await
+        {
+          Either::Left(()) => break,
+          Either::Right(_) => self.reset_deferred_pass_on_wake(),
+        }
       }
     }
     self.persist_state().await;

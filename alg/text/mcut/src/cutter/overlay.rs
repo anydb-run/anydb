@@ -23,14 +23,14 @@ impl<E: LangPack> Cutter<'_, E> {
     while pos < text.len() {
       if pos >= sent_end {
         if pos > cursor {
-          self.cut_segment_shifted(text, cursor, sent_end, opt, Some(sent_hint), emit);
+          self.cut_segment_shifted(text, cursor..sent_end, opt, Some(sent_hint), emit);
           cursor = sent_end;
         }
         (sent_end, sent_hint) = next_sentence_hint(text, pos);
       }
       if let Some(best_end) = find_mixed_user_match(ud, text, pos) {
         if pos > cursor {
-          self.cut_segment_shifted(text, cursor, pos, opt, Some(sent_hint), emit);
+          self.cut_segment_shifted(text, cursor..pos, opt, Some(sent_hint), emit);
         }
 
         let match_hint = (best_end <= sent_end).then_some(sent_hint);
@@ -44,7 +44,7 @@ impl<E: LangPack> Cutter<'_, E> {
             keep_separator: false,
           };
           let matched = &text[pos..best_end];
-          self.cut_segment_shifted(text, pos, best_end, sub_opt, match_hint, &mut |tok| {
+          self.cut_segment_shifted(text, pos..best_end, sub_opt, match_hint, &mut |tok| {
             if tok.text != matched {
               emit(tok);
             }
@@ -62,7 +62,7 @@ impl<E: LangPack> Cutter<'_, E> {
     }
 
     if cursor < text.len() {
-      self.cut_segment_shifted(text, cursor, text.len(), opt, Some(sent_hint), emit);
+      self.cut_segment_shifted(text, cursor..text.len(), opt, Some(sent_hint), emit);
     }
   }
 }

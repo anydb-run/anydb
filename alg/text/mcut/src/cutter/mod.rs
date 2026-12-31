@@ -6,7 +6,7 @@ use core::ops::Range;
 pub use builder::CutterBuilder;
 
 use crate::{
-  cut::{Cut, LangPack, NoLang},
+  cut::{Cut, LangPack, NoLang, PrefixMatch},
   format::{Model, UserDict},
   i18n::{self, Lang},
   mode::{CutMode, CutOption},
@@ -77,17 +77,25 @@ struct SliceCtx {
   hint: CjkHint,
 }
 
+#[derive(Clone, Copy)]
+struct PlcSlice {
+  lang: Lang,
+  base: usize,
+  mode: CutMode,
+  pure_bmp_han: bool,
+}
+
 impl<E: LangPack> Cutter<'_, E> {
   pub(crate) fn cut_segment_shifted<'t, F: FnMut(Token<'t>)>(
     &self,
     text: &'t str,
-    start: usize,
-    end: usize,
+    range: Range<usize>,
     opt: CutOption,
     hint: Option<CjkHint>,
     emit: &mut F,
   ) {
-    let slice = &text[start..end];
+    let start = range.start;
+    let slice = &text[range];
     let mut forward = |mut tok: Token<'t>| {
       tok.start += start;
       tok.end += start;
@@ -96,16 +104,8 @@ impl<E: LangPack> Cutter<'_, E> {
     self.cut_auto_segment(slice, opt, hint, &mut forward);
   }
 
-  fn cut_plc_shifted<'t, F: FnMut(Token<'t>)>(
-    &self,
-    lang: Lang,
-    run: &'t str,
-    base: usize,
-    mode: CutMode,
-    pure_bmp_han: bool,
-    emit: &mut F,
-  ) {
-    let custom = match lang {
+  fn cut_plc_shifted<'t, F: FnMut(Token<'t>)>(&self, run: &'t str, spec: PlcSlice, emit: &mut F) {
+    let custom = match spec.lang {
       Lang::Zh => self.zh,
       Lang::Ja => self.ja,
       Lang::Th => self.th,
@@ -113,7 +113,7 @@ impl<E: LangPack> Cutter<'_, E> {
     };
     let model = match custom {
       Some(m) => m,
-      None => match lang {
+      None => match spec.lang {
         Lang::Zh => *i18n::zh::default_model(),
         Lang::Ja => *i18n::ja::default_model(),
         Lang::Th => *i18n::th::default_model(),
@@ -122,14 +122,14 @@ impl<E: LangPack> Cutter<'_, E> {
     };
     let seg = PlcSegmenter::new(model, self.user_dict);
     let mut shifted = |mut token: Token<'t>| {
-      token.start += base;
-      token.end += base;
+      token.start += spec.base;
+      token.end += spec.base;
       emit(token);
     };
-    if pure_bmp_han && mode != CutMode::Full {
-      seg.cut_han_stream(run, mode == CutMode::Search, &mut shifted);
+    if spec.pure_bmp_han && spec.mode != CutMode::Full {
+      seg.cut_han_stream(run, spec.mode == CutMode::Search, &mut shifted);
     } else {
-      seg.cut_stream(run, mode, shifted);
+      seg.cut_stream(run, spec.mode, shifted);
     }
   }
 
@@ -143,27 +143,27 @@ impl<E: LangPack> Cutter<'_, E> {
     // Fast path: when no Kana exists anywhere in `text` and separator splitting is disabled,
     // every CJK run is Chinese, skipping sentence splitting and per-sentence scanning.
     if forced_hint.is_none() && !opt.keep_separator && !script::has_kana_byte(text.as_bytes()) {
-      self.cut_sentence_slice(text, 0, text.len(), opt, CjkHint::Zh, emit);
+      self.cut_sentence_slice(text, 0..text.len(), opt, CjkHint::Zh, emit);
       return;
     }
 
     script::for_each_sentence(text, |s_start, s_end| {
       let sentence = &text[s_start..s_end];
       let hint = forced_hint.unwrap_or_else(|| script::cjk_hint(sentence));
-      self.cut_sentence_slice(text, s_start, s_end, opt, hint, emit);
+      self.cut_sentence_slice(text, s_start..s_end, opt, hint, emit);
     });
   }
 
   fn cut_sentence_slice<'t, F: FnMut(Token<'t>)>(
     &self,
     text: &'t str,
-    s_start: usize,
-    s_end: usize,
+    range: Range<usize>,
     opt: CutOption,
     hint: CjkHint,
     emit: &mut F,
   ) {
-    let sentence = &text[s_start..s_end];
+    let s_start = range.start;
+    let sentence = &text[range];
     if E::IS_EMPTY {
       let ctx = SliceCtx {
         base: s_start,
@@ -186,9 +186,16 @@ impl<E: LangPack> Cutter<'_, E> {
           };
           self.cut_unclaimed_slice(text, &sentence[cursor..pos], ctx, emit);
         }
-        let end = self
-          .ext
-          .cut_prefix(sentence, pos, s_start, ch, opt.mode, emit);
+        let end = self.ext.cut_prefix(
+          sentence,
+          PrefixMatch {
+            start: pos,
+            base: s_start,
+            first_ch: ch,
+            mode: opt.mode,
+          },
+          emit,
+        );
         let next = end.max(pos + ch.len_utf8());
         cursor = next;
         pos = next;
@@ -262,11 +269,13 @@ impl<E: LangPack> Cutter<'_, E> {
       }
       RunKind::Thai => {
         self.cut_plc_shifted(
-          Lang::Th,
           &text[start..end],
-          start,
-          ctx.opt.mode,
-          false,
+          PlcSlice {
+            lang: Lang::Th,
+            base: start,
+            mode: ctx.opt.mode,
+            pure_bmp_han: false,
+          },
           emit,
         );
       }
@@ -277,21 +286,25 @@ impl<E: LangPack> Cutter<'_, E> {
       } => match (ctx.hint, has_kana, has_zh_only) {
         (CjkHint::Zh, ..) | (CjkHint::Mixed, false, _) => {
           self.cut_plc_shifted(
-            Lang::Zh,
             &text[start..end],
-            start,
-            ctx.opt.mode,
-            pure_bmp_han,
+            PlcSlice {
+              lang: Lang::Zh,
+              base: start,
+              mode: ctx.opt.mode,
+              pure_bmp_han,
+            },
             emit,
           );
         }
         (CjkHint::Ja, ..) | (CjkHint::Mixed, true, false) => {
           self.cut_plc_shifted(
-            Lang::Ja,
             &text[start..end],
-            start,
-            ctx.opt.mode,
-            pure_bmp_han,
+            PlcSlice {
+              lang: Lang::Ja,
+              base: start,
+              mode: ctx.opt.mode,
+              pure_bmp_han,
+            },
             emit,
           );
         }
@@ -300,11 +313,13 @@ impl<E: LangPack> Cutter<'_, E> {
           script::for_each_han_kana_part(run, |p_start, p_end, is_kana_part| {
             let lang = if is_kana_part { Lang::Ja } else { Lang::Zh };
             self.cut_plc_shifted(
-              lang,
               &run[p_start..p_end],
-              start + p_start,
-              ctx.opt.mode,
-              false,
+              PlcSlice {
+                lang,
+                base: start + p_start,
+                mode: ctx.opt.mode,
+                pure_bmp_han: false,
+              },
               emit,
             );
           });

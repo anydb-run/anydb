@@ -29,7 +29,7 @@ use anydb_base::{OrgId, RoleId};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_net::Shutdown;
 use anydb_pg_engine::{AnyDbConfig, PgOrgAuth};
-use anydb_pg_proto::ServerSecret;
+use anydb_pg_proto::{ClientExchange, ScramError, ServerExchange, ServerSecret};
 use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, TenantErr};
 use anydb_spi_type::{EngineId, TenantId};
 use anydb_srv::server::admin_uds::{
@@ -184,6 +184,46 @@ fn err_text(err: impl Display) -> String {
   err.to_string()
 }
 
+fn assert_scram_verifier_matches(
+  secret: &[u8],
+  username: &str,
+  password: &str,
+) -> Result<(), Box<dyn StdError>> {
+  let verifier = from_utf8(secret).map_err(|err| err.to_string())?;
+  assert!(verifier.starts_with("SCRAM-SHA-256$"), "{verifier}");
+  let parsed = ServerSecret::parse(verifier).map_err(|err| err.to_string())?;
+  assert_eq!(parsed.encode(), verifier);
+  let mut server = ServerExchange::random(&parsed).map_err(|err| err.to_string())?;
+  let mut client = ClientExchange::new(username, password).map_err(|err| err.to_string())?;
+  let client_first = client.first();
+  let server_first = server
+    .client_first(&client_first)
+    .map_err(|err| err.to_string())?;
+  let client_final = client
+    .final_message(&server_first)
+    .map_err(|err| err.to_string())?;
+  let server_final = server
+    .client_final(&client_final)
+    .map_err(|err| err.to_string())?;
+  client
+    .verify_server_final(&server_final)
+    .map_err(|err| err.to_string())?;
+  let mut bad_server = ServerExchange::random(&parsed).map_err(|err| err.to_string())?;
+  let mut bad_client =
+    ClientExchange::new(username, "wrong-password").map_err(|err| err.to_string())?;
+  let bad_first = bad_server
+    .client_first(&bad_client.first())
+    .map_err(|err| err.to_string())?;
+  let bad_final = bad_client
+    .final_message(&bad_first)
+    .map_err(|err| err.to_string())?;
+  assert_eq!(
+    bad_server.client_final(&bad_final),
+    Err(ScramError::AuthFailed)
+  );
+  Ok(())
+}
+
 async fn run_cases(guard: &InitEnvGuard) -> Result<(bool, Vec<u8>, bool), Box<dyn StdError>> {
   let work = temp_dir("env")?;
   let pass_path = work.join("init.pass");
@@ -274,9 +314,10 @@ async fn run_cases(guard: &InitEnvGuard) -> Result<(bool, Vec<u8>, bool), Box<dy
   let secret = login_secret(&auth, "root@root", "postgres", Some("root"))
     .await
     .map_err(|err| format!("{err:?}"))?;
-  assert_eq!(secret, b" init-pass-1 \t");
+  assert_ne!(secret, b" init-pass-1 \t");
+  assert_scram_verifier_matches(&secret, "root", " init-pass-1 \t")?;
 
-  // Restart bootstrap with lingering env must return Ok(true) and keep the password.
+  // Restart bootstrap with lingering env must return Ok(true) and keep the verifier.
   fs::write(&pass_path, b"file-overwrite-pass\n")?;
   guard.set("ANYDB_INIT_PASSWORD", OsStr::new("literal-overwrite-pass"));
   assert!(
@@ -289,13 +330,14 @@ async fn run_cases(guard: &InitEnvGuard) -> Result<(bool, Vec<u8>, bool), Box<dy
       .await
       .map_err(err_text)?
   );
-  let secret = login_secret(&auth, "root@root", "postgres", Some("root"))
+  let secret_after = login_secret(&auth, "root@root", "postgres", Some("root"))
     .await
     .map_err(|err| format!("{err:?}"))?;
   assert_eq!(
-    secret, b" init-pass-1 \t",
+    secret_after, secret,
     "lingering init env must never rotate the stored credential"
   );
+  assert_scram_verifier_matches(&secret_after, "root", " init-pass-1 \t")?;
 
   // Three cold nodes sharing one MockKvCluster converge on a single bootstrap.
   let cluster = MockKvCluster::new();
@@ -344,6 +386,28 @@ async fn run_cases(guard: &InitEnvGuard) -> Result<(bool, Vec<u8>, bool), Box<dy
     converge_meta.epoch, 1,
     "concurrent nodes must commit exactly one bootstrap"
   );
+
+  // Direct ANYDB_INIT_PASSWORD bootstrap encodes a valid PG SCRAM verifier.
+  guard.clear();
+  let (engine_env_pw, _cluster_env_pw) =
+    support::engine_parts(AnyDbConfig::default()).map_err(|err| err.to_string())?;
+  let engine_env_pw = Rc::new(engine_env_pw);
+  let auth_env_pw = PgOrgAuth::new(Rc::clone(&engine_env_pw), None);
+  let plane_env_pw = Rc::clone(engine_env_pw.tenant_plane());
+  guard.set("ANYDB_INIT_USER", "anydb");
+  guard.set("ANYDB_INIT_PASSWORD", "chaos-test-pw");
+  assert!(
+    ensure_startup_bootstrap(plane_env_pw.as_ref())
+      .await
+      .map_err(err_text)?
+  );
+  engine_env_pw
+    .ensure_database(OrgId::new(TenantId::ROOT.get()), "postgres", RoleId::new(1))
+    .await?;
+  let env_pw_secret = login_secret(&auth_env_pw, "anydb@root", "postgres", Some("root"))
+    .await
+    .map_err(|err| format!("{err:?}"))?;
+  assert_scram_verifier_matches(&env_pw_secret, "anydb", "chaos-test-pw")?;
 
   // Uninitialized cluster rejects login until initialized, and recover-root
   // over the 0600 admin UDS verifies the node-key signature.

@@ -15,6 +15,14 @@ use crate::{
 const MAX_SHARD: usize = u8::MAX as usize;
 const MAX_LOST_DATA: usize = MAX_SHARD / 2;
 
+#[derive(Clone, Copy)]
+struct RebuildPlan<'a> {
+  data_ok: &'a [bool],
+  parity_ok: &'a [bool],
+  lost: usize,
+  missing: usize,
+}
+
 /// Systematic Cauchy Reed-Solomon codec supporting any `data_cnt + parity_cnt <= 255`.
 #[derive(Debug, Clone)]
 pub struct Codec {
@@ -403,10 +411,16 @@ impl Codec {
     {
       return Ok(());
     }
+    let plan = RebuildPlan {
+      data_ok,
+      parity_ok,
+      lost,
+      missing,
+    };
     let level = Level::new();
     dispatch!(
       level,
-      simd => self.rebuild_with::<FULL, _>(simd, shard_li, data_ok, parity_ok, lost, missing)
+      simd => self.rebuild_with::<FULL, _>(simd, shard_li, plan)
     );
     Ok(())
   }
@@ -415,11 +429,14 @@ impl Codec {
     &self,
     simd: S,
     shard_li: &mut [&mut [u8]],
-    data_ok: &[bool],
-    parity_ok: &[bool],
-    lost: usize,
-    missing: usize,
+    plan: RebuildPlan<'_>,
   ) {
+    let RebuildPlan {
+      data_ok,
+      parity_ok,
+      lost,
+      missing,
+    } = plan;
     if lost == 1 && parity_ok[0] {
       let Some(idx) = data_ok.iter().position(|&ok| !ok) else {
         return;

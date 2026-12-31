@@ -195,6 +195,3 @@ pub(crate) fn view_trigger_rel_id(org_id: OrgId, db_id: DatabaseId, view_id: u32
   raw[16..20].copy_from_slice(&view_id.to_le_bytes());
   (1_u64 << 63) | (ihash::hash64(&raw) & ((1_u64 << 63) - 1))
 }
-
-/// Type alias kept for call sites that map a trigger failure to a string.
-pub type TriggerResult<T> = Result<T, TriggerError<Tier2Error>>;

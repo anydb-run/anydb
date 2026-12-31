@@ -235,7 +235,11 @@ fn p03_spawn_s3_gateway_honors_s3_module_listen_and_virtual_host_domain() {
   cfg.dir_services.s3 = Some(S3ModuleCfg {
     listen: Some(s3_addr),
     tls_listen: None,
-    tls: ResolvedTlsCfg::default(),
+    tls: ResolvedTlsCfg {
+      mode: cfg.engine.tls_mode,
+      cert: cfg.engine.shared.tls_cert.clone(),
+      key: cfg.engine.shared.tls_key.clone(),
+    },
     region: None,
     virtual_host_domain_li: vec![String::from("s3.example.test")],
     inline_max_byte: None,

@@ -16,11 +16,13 @@ use anydb_obj_pool::{
   ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolStorageStats,
   single_drive_profile,
 };
+use anydb_obj_s3::key::{OBJ_CLEANUP_PENDING, OBJ_PREFIX};
 use anydb_obj_server::{ObjRpcServer, POOL_DRIVE_ID, PeerObjClient, PoolSlotHandle};
 use anydb_s3_gateway::{
-  CAP_S3_ALL, DirectFileBody, DirectFileDuplicate, S3GatewayCfg, SigV4SignReq, bind_s3_gateway,
-  provision_s3_credential, sign_sigv4_headers,
+  CAP_S3_ALL, DirectFileBody, DirectFileDuplicate, S3GatewayCfg, S3Store, SigV4SignReq,
+  bind_s3_gateway, meta::WriteIntentRecord, provision_s3_credential, sign_sigv4_headers,
 };
+use anydb_spi_kv::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask, TriggerCtx};
 use anydb_spi_type::{EngineId, EngineMask, PoolId, PrincipalId, SetId, TenantId};
@@ -154,6 +156,27 @@ async fn s3_call(
   Err("incomplete HTTP response".into())
 }
 
+/// Ages persisted retired pack intents past the `RETIRED_PACK_GRACE_MS` window.
+async fn expire_retired_pack_intents(kv: &MemKvStore) -> TestResult {
+  let start = vec![OBJ_PREFIX, OBJ_CLEANUP_PENDING, 2];
+  let end = vec![OBJ_PREFIX, OBJ_CLEANUP_PENDING, 3];
+  let pairs = kv
+    .scan(&KeyRange::forward(start, end, 64), None, None)
+    .await?;
+  for pair in pairs {
+    let mut rec: WriteIntentRecord = icode::decode(&pair.val)?;
+    rec.created_ms = 0;
+    let fence = kv.shard_fence(&pair.key)?;
+    let item = WriteItem {
+      key: pair.key,
+      op: WriteOp::Put(icode::encode(&rec)),
+      cond: WriteCond::None,
+    };
+    kv.write_batch(&[fence], &[item], None).await?;
+  }
+  Ok(())
+}
+
 async fn run_s11_lifecycle<O>(
   kv: MemKvStore,
   obj: O,
@@ -172,7 +195,7 @@ where
   };
   let stop = Shutdown::new();
   let bind_addr: SocketAddr = "127.0.0.1:0".parse()?;
-  let bound = bind_s3_gateway(bind_addr, kv, obj, cfg, stop.clone())?;
+  let bound = bind_s3_gateway(bind_addr, kv.clone(), obj.clone(), cfg, stop.clone())?;
   // Seal each packed PUT immediately so separate PUTs produce distinct pack volumes.
   bound.store().set_pack_batch_cfg(1, 1);
   let addr = bound.local_addr()?;
@@ -190,6 +213,7 @@ where
     s3_call(addr, "PUT", "/bkt/a.bin", creds, &[], &body_a).await?,
     200
   );
+  obj.flush_stat_deltas().await;
   let st1 = pool.storage_stats();
   assert!(st1.pack_total_bytes >= 30_000);
   assert_eq!(st1.pack_live_bytes, 30_000);
@@ -202,6 +226,7 @@ where
     s3_call(addr, "PUT", "/bkt/b.bin", creds, &[], &body_b).await?,
     200
   );
+  obj.flush_stat_deltas().await;
   let st2 = pool.storage_stats();
   assert!(st2.pack_total_bytes > st1.pack_total_bytes);
   assert_eq!(st2.pack_live_bytes, 54_000);
@@ -221,6 +246,7 @@ where
     .await?,
     200
   );
+  obj.flush_stat_deltas().await;
   let st3 = pool.storage_stats();
   assert_eq!(st3.pack_total_bytes, st2.pack_total_bytes);
   assert_eq!(st3.pack_live_bytes, 54_000);
@@ -233,24 +259,43 @@ where
     s3_call(addr, "PUT", "/bkt/a.bin", creds, &[], &body_a2).await?,
     200
   );
+  obj.flush_stat_deltas().await;
   let st4 = pool.storage_stats();
   assert_eq!(st4.pack_live_bytes, 74_000);
   assert_eq!(st4.dedup_logical_bytes, 74_000);
   assert_eq!(st4.dedup_unique_bytes, 74_000);
 
-  // 5. Deleting a_copy.bin frees the 30_000 B needle and its empty pack while keeping b.bin & a.bin live.
+  // 5. Deleting a_copy.bin frees the 30_000 B needle immediately while GV3_03 defers
+  //    empty-pack deletion for RETIRED_PACK_GRACE_MS; aging the retired intent and flushing
+  //    reclaims the empty pack while keeping b.bin & a.bin live.
   assert_eq!(
     s3_call(addr, "DELETE", "/bkt/a_copy.bin", creds, &[], b"").await?,
     204
   );
+  obj.flush_stat_deltas().await;
   let st5 = pool.storage_stats();
   assert_eq!(st5.pack_live_bytes, 44_000);
   assert_eq!(st5.dedup_logical_bytes, 44_000);
   assert_eq!(st5.dedup_unique_bytes, 44_000);
   assert!(st5.pack_total_bytes >= 44_000);
-  assert!(st5.pack_total_bytes < st4.pack_total_bytes);
 
-  // 6. Deleting remaining objects returns pack and dedup counters cleanly to zero.
+  let sweeper = S3Store::new(kv.clone(), obj.clone())?;
+  assert_eq!(sweeper.flush_retired_packs().await?, 0);
+  obj.flush_stat_deltas().await;
+  assert_eq!(pool.storage_stats().pack_total_bytes, st5.pack_total_bytes);
+
+  expire_retired_pack_intents(&kv).await?;
+  assert!(sweeper.flush_retired_packs().await? >= 1);
+  obj.flush_stat_deltas().await;
+  let st5_reclaimed = pool.storage_stats();
+  assert_eq!(st5_reclaimed.pack_live_bytes, 44_000);
+  assert_eq!(st5_reclaimed.dedup_logical_bytes, 44_000);
+  assert_eq!(st5_reclaimed.dedup_unique_bytes, 44_000);
+  assert!(st5_reclaimed.pack_total_bytes >= 44_000);
+  assert!(st5_reclaimed.pack_total_bytes < st4.pack_total_bytes);
+
+  // 6. Deleting remaining objects zeroes live/dedup counters immediately; shutting down the
+  //    gateway drops its writer_id so flush_retired_packs returns pack_total_bytes cleanly to zero.
   assert_eq!(
     s3_call(addr, "DELETE", "/bkt/a.bin", creds, &[], b"").await?,
     204
@@ -259,14 +304,23 @@ where
     s3_call(addr, "DELETE", "/bkt/b.bin", creds, &[], b"").await?,
     204
   );
+  obj.flush_stat_deltas().await;
   let st6 = pool.storage_stats();
-  assert_eq!(st6.pack_total_bytes, 0);
   assert_eq!(st6.pack_live_bytes, 0);
   assert_eq!(st6.dedup_logical_bytes, 0);
   assert_eq!(st6.dedup_unique_bytes, 0);
+  assert_eq!(st6.pack_total_bytes, st5_reclaimed.pack_total_bytes);
 
   stop.trigger();
   let _ = srv.await;
+  assert!(sweeper.flush_retired_packs().await? >= 2);
+  obj.flush_stat_deltas().await;
+  let st6_reclaimed = pool.storage_stats();
+  assert_eq!(st6_reclaimed.pack_total_bytes, 0);
+  assert_eq!(st6_reclaimed.pack_live_bytes, 0);
+  assert_eq!(st6_reclaimed.dedup_logical_bytes, 0);
+  assert_eq!(st6_reclaimed.dedup_unique_bytes, 0);
+
   Ok(())
 }
 

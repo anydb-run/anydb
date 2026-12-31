@@ -12,7 +12,7 @@ use hio_rpc::{MAX_PATHS, NetClass as RpcNetClass, PathMeta, PlaneMask as RpcPlan
 use super::TrackedPeers;
 
 /// Upper bound for waiting on in-flight background reconnects during fast refresh.
-pub(super) const FAST_REFRESH_WAIT: Duration = Duration::from_millis(80);
+pub(super) const FAST_REFRESH_WAIT: Duration = Duration::from_millis(300);
 
 pub(super) fn clear_cooldowns_collect_inflight(
   self_node: NodeId,

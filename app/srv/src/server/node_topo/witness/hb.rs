@@ -2,6 +2,7 @@
 
 use core::{
   cell::{Cell, RefCell},
+  future::{Future, pending},
   time::Duration,
 };
 use std::{rc::Rc, time::Instant};
@@ -23,7 +24,7 @@ use super::{
     state::{TopoMutOut, TopoState},
     witness_rpc::WitnessTopoRpcHandler,
   },
-  DropGuard, WireTopoCmd, WireTopoLog, WitnessTopoHooks, WitnessTopoHost,
+  DropGuard, HbEntry, WireTopoCmd, WireTopoLog, WitnessTopoHooks, WitnessTopoHost,
 };
 use crate::{
   config::DaemonCfg,
@@ -124,8 +125,8 @@ fn collect_expired_heartbeats(host: &Rc<RefCell<WitnessTopoHost>>) -> Vec<(NodeI
   let self_nid = NodeId(u64::from(h.node_id));
   let mut expired = Vec::new();
   let view = &h.state.view;
-  // Seed any live remote member that has never heartbeated to this witness (e.g. crashed
-  // right after joining or before witness restart) so timeout detection covers it.
+  // Seed any live remote member not yet tracked in hb_map with seen_hb = false so a
+  // cold-started or newly added witness waits JOINING_HEARTBEAT_TIMEOUT before timing it out.
   for member in view.cluster_topo().member_li.iter() {
     if member.id == self_nid || member.state == MemberState::Down {
       continue;
@@ -133,32 +134,44 @@ fn collect_expired_heartbeats(host: &Rc<RefCell<WitnessTopoHost>>) -> Vec<(NodeI
     h.hb_map
       .entry(member.id)
       .and_modify(|entry| {
-        if entry.0 != member.incarnation
-          || (entry.1 == MemberState::Joining && member.state != MemberState::Joining)
-        {
-          *entry = (member.incarnation, member.state, now);
+        if entry.incarnation != member.incarnation {
+          *entry = HbEntry {
+            incarnation: member.incarnation,
+            state: member.state,
+            last_at: now,
+            seen_hb: false,
+          };
         } else {
-          entry.1 = member.state;
+          if entry.state == MemberState::Joining && member.state != MemberState::Joining {
+            entry.last_at = now;
+          }
+          entry.state = member.state;
         }
       })
-      .or_insert((member.incarnation, member.state, now));
+      .or_insert(HbEntry {
+        incarnation: member.incarnation,
+        state: member.state,
+        last_at: now,
+        seen_hb: false,
+      });
   }
   let inflight = &mut h.inflight_down_map;
-  h.hb_map.retain(|&nid, &mut (inc, _state, last_at)| {
-    let Some(member) = view
-      .member(nid)
-      .filter(|m| nid != self_nid && m.incarnation == inc && m.state != MemberState::Down)
-    else {
+  h.hb_map.retain(|&nid, entry| {
+    let Some(member) = view.member(nid).filter(|m| {
+      nid != self_nid && m.incarnation == entry.incarnation && m.state != MemberState::Down
+    }) else {
       return false;
     };
-    let timeout = if member.state == MemberState::Joining {
+    let timeout = if member.state == MemberState::Joining || !entry.seen_hb {
       JOINING_HEARTBEAT_TIMEOUT
     } else {
       HEARTBEAT_TIMEOUT
     };
-    if now.duration_since(last_at) >= timeout && inflight.get(&nid).copied() != Some(inc) {
-      inflight.insert(nid, inc);
-      expired.push((nid, inc));
+    if now.duration_since(entry.last_at) >= timeout
+      && inflight.get(&nid).copied() != Some(entry.incarnation)
+    {
+      inflight.insert(nid, entry.incarnation);
+      expired.push((nid, entry.incarnation));
     }
     true
   });
@@ -170,6 +183,25 @@ pub(in super::super) async fn propose_topo_cmd(
   cmd: WireTopoCmd,
   stop: &Shutdown,
 ) -> Result<TopoMutOut> {
+  propose_topo_cmd_inner(host, cmd, stop, pending()).await
+}
+
+pub(in super::super) async fn propose_topo_cmd_with_cancel(
+  host: &Rc<RefCell<WitnessTopoHost>>,
+  cmd: WireTopoCmd,
+  stop: &Shutdown,
+  cancel: impl Future<Output = ()>,
+) -> Result<TopoMutOut> {
+  propose_topo_cmd_inner(host, cmd, stop, cancel).await
+}
+
+async fn propose_topo_cmd_inner(
+  host: &Rc<RefCell<WitnessTopoHost>>,
+  cmd: WireTopoCmd,
+  stop: &Shutdown,
+  cancel: impl Future<Output = ()>,
+) -> Result<TopoMutOut> {
+  let mut cancel = core::pin::pin!(cancel);
   let (relay, req_id, payload, reply_rx) = {
     let mut h = host.borrow_mut();
     if h.fenced {
@@ -196,10 +228,12 @@ pub(in super::super) async fn propose_topo_cmd(
       h.key_req_map.retain(|_, v| *v != req_id);
     }),
   };
-  let ticket = relay
-    .propose_topo(payload)
-    .await
-    .map_err(|e| Error::Server(format!("witness propose_topo failed: {e}")))?;
+  let ticket = match select(cancel.as_mut(), relay.propose_topo(payload)).await {
+    Either::Left(()) => return Err(Error::Stopped),
+    Either::Right(res) => {
+      res.map_err(|e| Error::Server(format!("witness propose_topo failed: {e}")))?
+    }
+  };
   {
     let mut h = host.borrow_mut();
     if let Some(reason) = h.early_drop_map.remove(&ticket.key) {
@@ -212,8 +246,8 @@ pub(in super::super) async fn propose_topo_cmd(
     }
   }
   let wait = select(sleep(CONSENSUS_PROPOSE_TIMEOUT), reply_rx.recv());
-  match select(stop.wait(), wait).await {
-    Either::Left(()) => Err(Error::Stopped),
+  match select(select(stop.wait(), cancel.as_mut()), wait).await {
+    Either::Left(Either::Left(())) | Either::Left(Either::Right(())) => Err(Error::Stopped),
     Either::Right(Either::Left(())) => Err(Error::Server("witness topo commit timed out".into())),
     Either::Right(Either::Right(r)) => {
       guard.on_drop = None;

@@ -2,7 +2,7 @@
 
 use std::mem::MaybeUninit;
 
-use super::{Bit4Plane, Kern};
+use super::{Bit4Plane, F32GroupOut, Kern};
 use crate::{Error, Result, num::UInt};
 
 pub(super) struct Scalar;
@@ -110,12 +110,10 @@ impl Kern for Scalar {
     p3: [Bit4Plane; K],
     _raw3_step: Option<usize>,
     n: usize,
-    dst: *mut u8,
-    off_li: [usize; K],
-    stride: usize,
+    out: F32GroupOut<K>,
   ) {
     // SAFETY: caller upholds bounds.
-    unsafe { merge_f32_bit4_group_tail::<K>(ptr_li, p3, 0, n, dst, off_li, stride) };
+    unsafe { merge_f32_bit4_group_tail::<K>(ptr_li, p3, 0, n, out) };
   }
 
   fn xor80(src: &[u8], dst: &mut [MaybeUninit<u8>]) {
@@ -275,24 +273,22 @@ pub(super) unsafe fn merge_f32_group_tail<const K: usize>(
 /// Merges `from..n` groups of `K` rotated `f32` fields with 4-bit exponent planes.
 ///
 /// # Safety
-/// Every plane and packed nibble slice covers `from..n`; `dst.byte_add(i * stride + off_li[k])` is writable.
+/// Every plane and packed nibble slice covers `from..n`; `out.dst.byte_add(i * out.stride + out.off_li[k])` is writable.
 #[inline(always)]
 pub(super) unsafe fn merge_f32_bit4_group_tail<const K: usize>(
   ptr_li: [[*const u8; 3]; K],
   p3: [Bit4Plane; K],
   from: usize,
   n: usize,
-  dst: *mut u8,
-  off_li: [usize; K],
-  stride: usize,
+  out: F32GroupOut<K>,
 ) {
   for i in from..n {
     // SAFETY: caller upholds bounds.
     unsafe {
-      let d = dst.add(i * stride);
+      let d = out.dst.add(i * out.stride);
       for k in 0..K {
         let bit = merge_f32_bit4_one(ptr_li[k], p3[k], i);
-        d.add(off_li[k]).cast::<u32>().write_unaligned(bit);
+        d.add(out.off_li[k]).cast::<u32>().write_unaligned(bit);
       }
     }
   }

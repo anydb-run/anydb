@@ -15,6 +15,14 @@ pub(crate) fn simd_level() -> Level {
   }
 }
 
+/// Pair of 4-slot `u8` buckets and target fingerprint for SIMD probing.
+#[derive(Clone, Copy)]
+pub(crate) struct ProbeU8 {
+  pub(crate) b1: [u8; 4],
+  pub(crate) b2: [u8; 4],
+  pub(crate) fp: u8,
+}
+
 #[inline(always)]
 fn pack_pair_u8<S: Simd>(simd: S, b1: [u8; 4], b2: [u8; 4]) -> u8x16<S> {
   u8x16::load_array(
@@ -26,18 +34,12 @@ fn pack_pair_u8<S: Simd>(simd: S, b1: [u8; 4], b2: [u8; 4]) -> u8x16<S> {
 }
 
 #[inline(always)]
-fn pack_two_pair_u8<S: Simd>(
-  simd: S,
-  a1: [u8; 4],
-  a2: [u8; 4],
-  b1: [u8; 4],
-  b2: [u8; 4],
-) -> u8x16<S> {
+fn pack_two_pair_u8<S: Simd>(simd: S, a: ProbeU8, b: ProbeU8) -> u8x16<S> {
   u8x16::load_array(
     simd,
     [
-      a1[0], a1[1], a1[2], a1[3], a2[0], a2[1], a2[2], a2[3], b1[0], b1[1], b1[2], b1[3], b2[0],
-      b2[1], b2[2], b2[3],
+      a.b1[0], a.b1[1], a.b1[2], a.b1[3], a.b2[0], a.b2[1], a.b2[2], a.b2[3], b.b1[0], b.b1[1],
+      b.b1[2], b.b1[3], b.b2[0], b.b2[1], b.b2[2], b.b2[3],
     ],
   )
 }
@@ -77,21 +79,13 @@ pub(crate) fn contains_pair_u8_with<S: Simd>(
 
 /// Checks two independent `(b1, b2, fp)` probes simultaneously in a single `u8x16` compare.
 #[inline(always)]
-pub(crate) fn contains_two_pair_u8_with<S: Simd>(
-  simd: S,
-  a1: [u8; 4],
-  a2: [u8; 4],
-  fp_a: u8,
-  b1: [u8; 4],
-  b2: [u8; 4],
-  fp_b: u8,
-) -> (bool, bool) {
-  let v = pack_two_pair_u8(simd, a1, a2, b1, b2);
+pub(crate) fn contains_two_pair_u8_with<S: Simd>(simd: S, a: ProbeU8, b: ProbeU8) -> (bool, bool) {
+  let v = pack_two_pair_u8(simd, a, b);
   let t = u8x16::load_array(
     simd,
     [
-      fp_a, fp_a, fp_a, fp_a, fp_a, fp_a, fp_a, fp_a, fp_b, fp_b, fp_b, fp_b, fp_b, fp_b, fp_b,
-      fp_b,
+      a.fp, a.fp, a.fp, a.fp, a.fp, a.fp, a.fp, a.fp, b.fp, b.fp, b.fp, b.fp, b.fp, b.fp, b.fp,
+      b.fp,
     ],
   );
   let mask = v.simd_eq(t).to_bitmask();

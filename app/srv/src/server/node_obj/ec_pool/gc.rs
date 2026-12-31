@@ -144,7 +144,19 @@ impl<M: ObjStore + Clone + 'static> GcClusterCoord<M> {
             Ok(false)
           }
         }
-        Err(_) => self.cas_claim(&key, Some(obj.meta.version), 1).await,
+        Err(err) => {
+          warn!(
+            "corrupt ec gc lease record `{}` (version {}): {err}",
+            self.lease_key, obj.meta.version
+          );
+          Err(ObjErr::Backend(
+            format!(
+              "corrupt ec gc lease record `{}` (version {}): {err}",
+              self.lease_key, obj.meta.version
+            )
+            .into(),
+          ))
+        }
       },
       Err(ObjErr::NotFound) => self.cas_claim(&key, None, 1).await,
       Err(err) => Err(err),

@@ -63,15 +63,59 @@ async fn clear_stale_switch_if_gone<S: ObjStore, C: LocatorSwitch>(
   Ok(())
 }
 
+/// Borrowed source, destination, switch journal, and key prefix for a rebalance pass.
+pub struct RebalanceTarget<'a, S, D, C> {
+  /// Source object store being drained.
+  pub src: &'a S,
+  /// Destination object store receiving migrated objects.
+  pub dst: &'a D,
+  /// Locator switch journal coordinating cutover.
+  pub switch: &'a C,
+  /// Key prefix scope for this pass.
+  pub prefix: &'a str,
+}
+
+impl<S, D, C> Clone for RebalanceTarget<'_, S, D, C> {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<S, D, C> Copy for RebalanceTarget<'_, S, D, C> {}
+
+impl<'a, S, D, C> RebalanceTarget<'a, S, D, C> {
+  /// Creates a rebalance pass target descriptor.
+  #[must_use]
+  pub const fn new(src: &'a S, dst: &'a D, switch: &'a C, prefix: &'a str) -> Self {
+    Self {
+      src,
+      dst,
+      switch,
+      prefix,
+    }
+  }
+}
+
+/// Verified committed-switch context for cleaning up a leftover source generation.
+#[derive(Clone, Copy)]
+pub(super) struct SwitchRecovery<'a> {
+  pub(super) pinned: &'a ObjMeta,
+  pub(super) committed: &'a SwitchCommit,
+  pub(super) dst_matched: bool,
+}
+
 pub(super) async fn recover_committed_switch<S: ObjStore, C: LocatorSwitch>(
   src: &S,
   switch: &C,
-  pinned: &ObjMeta,
-  committed: &SwitchCommit,
-  dst_matched: bool,
+  recovery: SwitchRecovery<'_>,
   ckpt: &mut RebalanceCheckpoint,
   stats: &mut RebalanceStats,
 ) -> HealResult<()> {
+  let SwitchRecovery {
+    pinned,
+    committed,
+    dst_matched,
+  } = recovery;
   if committed.size_byte != pinned.size_byte
     || committed.checksum != pinned.checksum
     || !dst_matched
@@ -267,7 +311,9 @@ impl PoolRebalancer {
   {
     self
       .rebalance_prefix_inner::<S, D, C, NoopIoPressure, HioClock>(
-        src, dst, switch, prefix, ckpt, None,
+        RebalanceTarget::new(src, dst, switch, prefix),
+        ckpt,
+        None,
       )
       .await
   }
@@ -275,10 +321,7 @@ impl PoolRebalancer {
   /// Rate-limited, pressure-aware prefix rebalance governed by a shared [`HealBudget`].
   pub async fn rebalance_prefix_budgeted<S, D, C, P, K>(
     &self,
-    src: &S,
-    dst: &D,
-    switch: &C,
-    prefix: &str,
+    target: RebalanceTarget<'_, S, D, C>,
     ckpt: &mut RebalanceCheckpoint,
     budget: &mut HealBudget<P, K>,
   ) -> HealResult<RebalanceStats>
@@ -290,7 +333,7 @@ impl PoolRebalancer {
     K: BudgetClock,
   {
     self
-      .rebalance_prefix_inner(src, dst, switch, prefix, ckpt, Some(budget))
+      .rebalance_prefix_inner(target, ckpt, Some(budget))
       .await
   }
 
@@ -327,11 +370,8 @@ impl PoolRebalancer {
   /// Runs one rate-limited rebalance batch while loading and persisting `RebalanceCheckpoint`.
   pub async fn rebalance_prefix_persisted<S, D, C, M, P, K>(
     &self,
-    src: &S,
-    dst: &D,
-    switch: &C,
+    target: RebalanceTarget<'_, S, D, C>,
     ckpt_target: (&M, &ObjKey),
-    prefix: &str,
     budget: Option<&mut HealBudget<P, K>>,
   ) -> HealResult<(RebalanceCheckpoint, RebalanceStats)>
   where
@@ -348,7 +388,7 @@ impl PoolRebalancer {
       .await?
       .unwrap_or_default();
     let stats = self
-      .rebalance_prefix_inner(src, dst, switch, prefix, &mut ckpt, budget)
+      .rebalance_prefix_inner(target, &mut ckpt, budget)
       .await?;
     let _ = self.save_checkpoint(meta_store, ckpt_key, &ckpt).await?;
     Ok((ckpt, stats))
@@ -356,10 +396,7 @@ impl PoolRebalancer {
 
   async fn rebalance_prefix_inner<S, D, C, P, K>(
     &self,
-    src: &S,
-    dst: &D,
-    switch: &C,
-    prefix: &str,
+    target: RebalanceTarget<'_, S, D, C>,
     ckpt: &mut RebalanceCheckpoint,
     mut budget: Option<&mut HealBudget<P, K>>,
   ) -> HealResult<RebalanceStats>
@@ -370,6 +407,12 @@ impl PoolRebalancer {
     P: IoPressureHook,
     K: BudgetClock,
   {
+    let RebalanceTarget {
+      src,
+      dst,
+      switch,
+      prefix,
+    } = target;
     if self.cfg.max_obj_per_pass == 0 {
       return Err(HealErr::BudgetExceeded {
         limit: 0,
@@ -453,8 +496,18 @@ impl PoolRebalancer {
         let dst_ok = verify_dst_meta_matches(dst, &pinned.key, pinned.size_byte, pinned.checksum)
           .await?
           .is_some();
-        recover_committed_switch(src, switch, &pinned, &committed, dst_ok, ckpt, &mut stats)
-          .await?;
+        recover_committed_switch(
+          src,
+          switch,
+          SwitchRecovery {
+            pinned: &pinned,
+            committed: &committed,
+            dst_matched: dst_ok,
+          },
+          ckpt,
+          &mut stats,
+        )
+        .await?;
         last_cursor = Some(ListCursor::new(pinned.key.as_str()));
         yield_now().await;
         continue;

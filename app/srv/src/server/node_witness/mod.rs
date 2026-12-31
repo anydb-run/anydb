@@ -109,6 +109,8 @@ async fn exec_witness_ctrl(witness: &ActiveWitnessNode, cmd: WitnessCtrlCmd) {
         comm_peer_li: witness.comm_peer_li().into_iter().map(|n| n.0).collect(),
         fenced: witness.is_fenced(),
         committed_slot: witness.committed_slot().map(|s| s.0),
+        term: witness.incarnation(),
+        member_epoch: witness.cfg_epoch(),
       };
       send_ctrl_reply("status", reply, Ok(st));
     }
@@ -521,25 +523,37 @@ async fn spawn_witness_loops(
             }
           }
         }
-        Either::Right(Either::Right(Either::Right(Ok((op, reply))))) => {
+        Either::Right(Either::Right(Either::Right(Ok((op, reply, cancel_rx))))) => {
+          if cancel_rx.is_closed() {
+            log::debug!("witness `lease_op` canceled before dispatch");
+            continue;
+          }
           let (h, hooks, sr) = (Rc::clone(&host_loop), topo_hooks.clone(), stop_tok.clone());
           let reply_slot = Rc::new(Cell::new(Some(reply)));
-          let task_reply = Rc::clone(&reply_slot);
+          let (task_reply, task_cancel) = (Rc::clone(&reply_slot), cancel_rx.clone());
           if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
             let reply = task_reply.take();
-            let resp = Host::execute_op(&h, op, &sr).await;
+            let req_abort = sr.child();
+            let req_tok = req_abort.token();
+            let resp =
+              relay::race_cancel(&req_abort, &task_cancel, Host::execute_op(&h, op, &req_tok))
+                .await;
             Host::drain_events_async(&h).await;
             Host::maybe_compact(&h, &sr, true, move || hooks.encode_snapshot());
             if let Some(tx) = reply {
-              send_dispatch_reply("lease_op", tx, resp);
+              if let Some(resp) = resp {
+                relay::send_lease_reply(tx, resp, task_cancel.is_closed());
+              } else {
+                log::debug!("witness `lease_op` canceled by client");
+              }
             }
           }) {
             log::warn!("failed to spawn witness lease op task: {err}");
             if let Some(tx) = reply_slot.take() {
-              send_dispatch_reply(
-                "lease_op_rejected",
+              relay::send_lease_reply(
                 tx,
                 LeaseRpcResp::Err(WireLeaseErr::NoQuorum),
+                cancel_rx.is_closed(),
               );
             }
           }
@@ -552,11 +566,11 @@ async fn spawn_witness_loops(
     while let Ok((_payload, reply)) = event_relay.topo_req_rx.try_recv() {
       send_dispatch_reply("topo_propose_drain", reply, Err(SpiDriverErr::Fenced));
     }
-    while let Ok((_op, reply)) = event_relay.lease_req_rx.try_recv() {
-      send_dispatch_reply(
-        "lease_op_drain",
+    while let Ok((_op, reply, cancel_rx)) = event_relay.lease_req_rx.try_recv() {
+      relay::send_lease_reply(
         reply,
         LeaseRpcResp::Err(WireLeaseErr::NoQuorum),
+        cancel_rx.is_closed(),
       );
     }
     *ext_clear.topo_hooks.borrow_mut() = None;
@@ -639,47 +653,43 @@ pub async fn boot_node_witness_with_relay(
   stop: &Shutdown,
 ) -> Result<Option<ListenerHandle>> {
   let opts = WitnessBootOpts {
+    node_id,
+    core_idx,
     relay,
     cluster_identity: None,
   };
-  boot_node_witness_inner(cfg, roles, node_id, core_idx, opts, stop).await
+  boot_node_witness_inner(cfg, roles, opts, stop).await
 }
 
-/// Starts embedded witness consensus wired to `relay` and binds the co-located local witness to
-/// the object store's stable 128-bit cluster identity instead of any default value.
+/// Options for [`boot_node_witness_with_relay_and_cluster_identity`].
+#[cfg(feature = "role-consensus")]
+pub struct WitnessBootOpts {
+  pub node_id: u32,
+  pub core_idx: usize,
+  pub relay: Option<WitnessRelayMesh>,
+  pub cluster_identity: Option<[u8; 16]>,
+}
+
+/// Starts embedded witness consensus wired to `opts.relay` and binds the co-located local witness
+/// to the object store's stable 128-bit cluster identity instead of any default value.
 #[cfg(feature = "role-consensus")]
 pub async fn boot_node_witness_with_relay_and_cluster_identity(
   cfg: &DaemonCfg,
   roles: ResolvedRoles,
-  node_id: u32,
-  core_idx: usize,
-  relay: Option<WitnessRelayMesh>,
-  cluster_identity: Option<[u8; 16]>,
+  opts: WitnessBootOpts,
   stop: &Shutdown,
 ) -> Result<Option<ListenerHandle>> {
-  let opts = WitnessBootOpts {
-    relay,
-    cluster_identity,
-  };
-  boot_node_witness_inner(cfg, roles, node_id, core_idx, opts, stop).await
-}
-
-#[cfg(feature = "role-consensus")]
-struct WitnessBootOpts {
-  relay: Option<WitnessRelayMesh>,
-  cluster_identity: Option<[u8; 16]>,
+  boot_node_witness_inner(cfg, roles, opts, stop).await
 }
 
 #[cfg(feature = "role-consensus")]
 async fn boot_node_witness_inner(
   cfg: &DaemonCfg,
   roles: ResolvedRoles,
-  node_id: u32,
-  core_idx: usize,
   opts: WitnessBootOpts,
   stop: &Shutdown,
 ) -> Result<Option<ListenerHandle>> {
-  if core_idx != 0 {
+  if opts.core_idx != 0 {
     return Ok(None);
   }
   let peer_li: &[(u32, SocketAddr)] = if roles.consensus {
@@ -732,8 +742,8 @@ async fn boot_node_witness_inner(
   let learner = roles.consensus && cfg.node.consensus_learner;
   let spec = WitnessNodeSpec {
     cluster_id,
-    node_id,
-    core_idx,
+    node_id: opts.node_id,
+    core_idx: opts.core_idx,
     listen_addrs: &listen_addrs,
     learner_mode: learner,
   };
@@ -747,7 +757,7 @@ async fn boot_node_witness_inner(
     Rc::clone(&ext_handler) as Rc<dyn WitnessStreamExtHandler<_>>
   ));
 
-  let (topo_hooks, topo_handle) = boot_witness_topo(cfg, roles, node_id, &relay_mesh, stop)?;
+  let (topo_hooks, topo_handle) = boot_witness_topo(cfg, roles, opts.node_id, &relay_mesh, stop)?;
   *ext_handler.topo_hooks.borrow_mut() = Some(topo_hooks.clone());
 
   Ok(Some(

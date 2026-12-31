@@ -11,6 +11,21 @@ use crate::{
   replica::{ConsensusCfg, Replica},
 };
 
+/// Snapshot payload included in a full checkpoint export.
+pub(super) enum CheckpointSnap {
+  Full(Snapshot),
+  Meta(SnapshotMeta),
+}
+
+impl CheckpointSnap {
+  fn through_slot(&self) -> Slot {
+    match self {
+      Self::Full(snap) => snap.through_slot,
+      Self::Meta(meta) => meta.through_slot,
+    }
+  }
+}
+
 impl Replica {
   /// Reconstructs a voting replica from `records` with explicit genesis `cfg` and `tick_now` clock.
   pub fn recover(
@@ -277,11 +292,8 @@ impl Replica {
   /// Exports a full self-contained checkpoint suitable for atomic replace persistence.
   #[must_use]
   pub fn export_checkpoint(&self, snap: Option<Snapshot>) -> Vec<PersistRecord> {
-    let snap_through = snap.as_ref().map(|s| s.through_slot);
     self.export_checkpoint_with_cfg(
-      snap,
-      None,
-      snap_through,
+      snap.map(CheckpointSnap::Full),
       self.durable_next_commit_slot,
       self.committed_cfg.clone(),
       self.incarnation,
@@ -290,13 +302,12 @@ impl Replica {
 
   pub(super) fn export_checkpoint_with_cfg(
     &self,
-    snap: Option<Snapshot>,
-    snap_meta: Option<SnapshotMeta>,
-    snap_through: Option<Slot>,
+    snap: Option<CheckpointSnap>,
     next_commit_slot: u64,
     voter_cfg: VoterConfig,
     incarnation: u64,
   ) -> Vec<PersistRecord> {
+    let snap_through = snap.as_ref().map(CheckpointSnap::through_slot);
     let mut records = Vec::with_capacity(3 + self.register_map.len() + self.decided_map.len());
     records.push(PersistRecord::Meta {
       member_li: self.initial_voter_li.clone(),
@@ -307,10 +318,11 @@ impl Replica {
       voter_cfg: Some(voter_cfg),
     });
     records.push(PersistRecord::Incarnation(incarnation));
-    if let Some(s) = snap {
-      records.push(PersistRecord::Snapshot(s));
-    } else if let Some(m) = snap_meta {
-      records.push(PersistRecord::SnapshotMeta(m));
+    if let Some(item) = snap {
+      match item {
+        CheckpointSnap::Full(s) => records.push(PersistRecord::Snapshot(s)),
+        CheckpointSnap::Meta(m) => records.push(PersistRecord::SnapshotMeta(m)),
+      }
     }
     let mut reg_slots: Vec<Slot> = self
       .register_map

@@ -8,7 +8,7 @@ mod cs2_02;
 mod peer;
 
 use std::{
-  cell::{Cell, RefCell},
+  cell::Cell,
   path::PathBuf,
   rc::Rc,
   time::{Duration, Instant},
@@ -28,10 +28,9 @@ use c02_helpers::{
 use hio::{PlatDriver, current_net_core, spawn_local, time::sleep};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::{CallOpts, ERR_DEADLINE_EXCEEDED, RpcClient, RpcErr, RpcServer};
-use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt};
 use memento_hash::NodeId;
-use peer::{CatchUpMockPeer, ModePeerHandler};
+use peer::{ModePeerHandler, spawn_mock_peer, wait_until};
 use quepaxa_io::{ConsensusCfg, Envelope, Msg, PersistRecord, Proposal, Slot, Snapshot, ValueKey};
 
 async fn start_mem_witness(
@@ -108,13 +107,26 @@ fn bind_loopback_ep(dcid: u8) -> PlainEndpoint<PlatDriver> {
   .unwrap()
 }
 
-/// Sends one witness envelope and unwraps the acknowledgement.
-async fn send_env_wire(client: &RpcClient<PlatDriver>, wire: &EnvelopeMsg) -> EnvelopeAck {
-  let opts = CallOpts::default().with_timeout(ENV_RPC_TIMEOUT);
+/// Sends one witness envelope with custom options and returns the raw RPC result.
+async fn try_send_env<Req: icode::Encode>(
+  client: &RpcClient<PlatDriver>,
+  wire: &Req,
+  opts: CallOpts,
+) -> Result<EnvelopeAck, RpcErr> {
   client
     .unary_with_opts(SVC_WITNESS, M_ENVELOPE, wire, opts)
     .await
-    .unwrap()
+}
+
+/// Sends one witness envelope and unwraps the acknowledgement.
+async fn send_env_wire(client: &RpcClient<PlatDriver>, wire: &EnvelopeMsg) -> EnvelopeAck {
+  try_send_env(
+    client,
+    wire,
+    CallOpts::default().with_timeout(ENV_RPC_TIMEOUT),
+  )
+  .await
+  .unwrap()
 }
 
 /// Returns true when the witness rejected the request as malformed.
@@ -134,19 +146,8 @@ async fn rpc_idempotency_validation_slicing_and_non_blocking_propose() {
   cfg.max_catchup_batch_bytes = 4 * 1024;
   let node = start_node(NodeId(1), &members, dir, cfg.clone()).await;
 
-  let mock_ep = bind_loopback_ep(55);
-  let mock_addr = mock_ep.local_addr().unwrap();
-  let received = Rc::new(RefCell::new(Vec::new()));
-  let mock_handler = CatchUpMockPeer {
-    pause_armed: Rc::new(Cell::new(false)),
-    entered_pause: Rc::new(Notify::new()),
-    release_pause: Rc::new(Notify::new()),
-    received: Rc::clone(&received),
-  };
-  let mock_srv = spawn_local(async move {
-    let _ = RpcServer::new(mock_ep).serve(mock_handler).await;
-  });
-  node.try_set_peer_addr(NodeId(2), mock_addr).unwrap();
+  let mock = spawn_mock_peer(bind_loopback_ep(55));
+  node.try_set_peer_addr(NodeId(2), mock.addr).unwrap();
 
   let raw_ep = bind_loopback_ep(99);
   let conn = raw_ep.connect(node.local_addr()).await.unwrap();
@@ -157,14 +158,15 @@ async fn rpc_idempotency_validation_slicing_and_non_blocking_propose() {
     assert!(send_env_wire(&client, &wire).await.ok);
   }
   let dl = Instant::now() + Duration::from_secs(5);
-  while node.committed_slot() < Some(Slot(9)) {
-    assert!(Instant::now() < dl, "timed out waiting for decided commits");
-    sleep(Duration::from_millis(10)).await;
-  }
+  wait_until(dl, 10, "timed out waiting for decided commits", || {
+    node.committed_slot() >= Some(Slot(9))
+  })
+  .await;
   let req = voter2_wire(Msg::CatchUpReq { from_slot: Slot(0) });
   assert!(send_env_wire(&client, &req).await.ok);
   let batch_li = loop {
-    let batch_li: Vec<Vec<(Slot, Vec<u8>)>> = received
+    let batch_li: Vec<Vec<(Slot, Vec<u8>)>> = mock
+      .received
       .borrow()
       .iter()
       .filter_map(|m| match m {
@@ -210,8 +212,8 @@ async fn rpc_idempotency_validation_slicing_and_non_blocking_propose() {
     assert_eq!(slot.0, idx as u64);
     assert_eq!(*payload, vec![(slot.0 & 0xFF) as u8; 1024]);
   }
-  mock_srv.cancel();
-  let _ = mock_srv.await;
+  mock.task.cancel();
+  let _ = mock.task.await;
 
   node.set_peer_blocked(NodeId(2), true);
   node.set_peer_blocked(NodeId(3), true);
@@ -226,9 +228,7 @@ async fn rpc_idempotency_validation_slicing_and_non_blocking_propose() {
   node.set_peer_blocked(NodeId(2), false);
   let before_recv = node.stats().recv_envelopes;
   let rpc_opts = CallOpts::default().with_timeout(ENV_RPC_TIMEOUT);
-  let bad_raw: Result<EnvelopeAck, RpcErr> = client
-    .unary_with_opts(SVC_WITNESS, M_ENVELOPE, &vec![0xFF_u8; 7], rpc_opts.clone())
-    .await;
+  let bad_raw = try_send_env(&client, &vec![0xFF_u8; 7], rpc_opts.clone()).await;
   assert!(is_bad_request(&bad_raw));
 
   let unknown_sender = envelope_to_wire(&Envelope {
@@ -239,9 +239,7 @@ async fn rpc_idempotency_validation_slicing_and_non_blocking_propose() {
       committed_slot: None,
     },
   });
-  let bad_sender: Result<EnvelopeAck, RpcErr> = client
-    .unary_with_opts(SVC_WITNESS, M_ENVELOPE, &unknown_sender, rpc_opts)
-    .await;
+  let bad_sender = try_send_env(&client, &unknown_sender, rpc_opts).await;
   assert!(is_bad_request(&bad_sender));
   assert_eq!(node.stats().recv_envelopes, before_recv);
 
@@ -253,24 +251,17 @@ async fn rpc_idempotency_validation_slicing_and_non_blocking_propose() {
     .with_timeout(ENV_RPC_TIMEOUT)
     .with_idem_key(0xDEAD_BEEF_1234);
 
-  let ack1: EnvelopeAck = client
-    .unary_with_opts(SVC_WITNESS, M_ENVELOPE, &hb, opts.clone())
-    .await
-    .unwrap();
+  let ack1 = try_send_env(&client, &hb, opts.clone()).await.unwrap();
   assert!(ack1.ok && !ack1.deduplicated);
 
-  let ack2: EnvelopeAck = client
-    .unary_with_opts(SVC_WITNESS, M_ENVELOPE, &hb, opts.clone())
-    .await
-    .unwrap();
+  let ack2 = try_send_env(&client, &hb, opts.clone()).await.unwrap();
   assert!(ack2.ok && ack2.deduplicated);
   assert!(node.stats().rpc_dedup_hits >= 1);
   conn.close().await;
 
   // A transport reconnect retries the very same item, with its original key.
   let reconnected = raw_ep.connect(node.local_addr()).await.unwrap();
-  let ack3: EnvelopeAck = RpcClient::new(reconnected.clone())
-    .unary_with_opts(SVC_WITNESS, M_ENVELOPE, &hb, opts)
+  let ack3 = try_send_env(&RpcClient::new(reconnected.clone()), &hb, opts)
     .await
     .unwrap();
   assert!(ack3.ok && ack3.deduplicated);
@@ -392,24 +383,17 @@ async fn rv35_02_catchup_saturation_preserves_ctrl_plane_and_oversized_single_ca
       .with_handshake_timeout(cfg.connect_timeout),
   )
   .unwrap();
-  let mock_addr = mock_ep.local_addr().unwrap();
-  let pause_armed = Rc::new(Cell::new(false));
-  let entered_pause = Rc::new(Notify::new());
-  let release_pause = Rc::new(Notify::new());
-  let received = Rc::new(RefCell::new(Vec::new()));
-  let mock_handler = CatchUpMockPeer {
-    pause_armed: Rc::clone(&pause_armed),
-    entered_pause: Rc::clone(&entered_pause),
-    release_pause: Rc::clone(&release_pause),
-    received: Rc::clone(&received),
-  };
-  let mock_srv = spawn_local(async move {
-    let _ = RpcServer::new(mock_ep).serve(mock_handler).await;
-  });
+  let mock = spawn_mock_peer(mock_ep);
+  let (pause_armed, entered_pause, release_pause, received) = (
+    &mock.pause_armed,
+    &mock.entered_pause,
+    &mock.release_pause,
+    &mock.received,
+  );
 
   n1.set_peer_blocked(NodeId(2), true);
   n3.set_peer_blocked(NodeId(2), true);
-  n1.try_set_peer_addr(NodeId(2), mock_addr).unwrap();
+  n1.try_set_peer_addr(NodeId(2), mock.addr).unwrap();
 
   for s in 0..8_u64 {
     n1.propose(vec![(s as u8).wrapping_add(1); 4 * 1024])
@@ -417,10 +401,10 @@ async fn rv35_02_catchup_saturation_preserves_ctrl_plane_and_oversized_single_ca
       .unwrap();
   }
   let dl = Instant::now() + Duration::from_secs(5);
-  while n1.committed_slot() < Some(Slot(7)) || n3.committed_slot() < Some(Slot(7)) {
-    assert!(Instant::now() < dl, "timed out waiting for initial commits");
-    sleep(Duration::from_millis(10)).await;
-  }
+  wait_until(dl, 10, "timed out waiting for initial commits", || {
+    n1.committed_slot() >= Some(Slot(7)) && n3.committed_slot() >= Some(Slot(7))
+  })
+  .await;
 
   let cli_ep = bind_loopback_ep(44);
   let cli_conn = cli_ep.connect(n1.local_addr()).await.unwrap();
@@ -470,10 +454,10 @@ async fn rv35_02_catchup_saturation_preserves_ctrl_plane_and_oversized_single_ca
     sleep(Duration::from_millis(10)).await;
   }
 
-  while n1.committed_slot() < Some(Slot(9)) || n3.committed_slot() < Some(Slot(9)) {
-    assert!(Instant::now() < dl_recv);
-    sleep(Duration::from_millis(10)).await;
-  }
+  wait_until(dl_recv, 10, "commit 9", || {
+    n1.committed_slot() >= Some(Slot(9)) && n3.committed_slot() >= Some(Slot(9))
+  })
+  .await;
   let big_lens: Vec<usize> = received
     .borrow()
     .iter()
@@ -496,10 +480,10 @@ async fn rv35_02_catchup_saturation_preserves_ctrl_plane_and_oversized_single_ca
   );
   let big_payload = vec![0xAB_u8; 16 * 1024];
   n1.propose(big_payload.clone()).await.unwrap();
-  while n1.committed_slot() < Some(Slot(10)) || n3.committed_slot() < Some(Slot(10)) {
-    assert!(Instant::now() < dl_recv);
-    sleep(Duration::from_millis(10)).await;
-  }
+  wait_until(dl_recv, 10, "commit 10", || {
+    n1.committed_slot() >= Some(Slot(10)) && n3.committed_slot() >= Some(Slot(10))
+  })
+  .await;
 
   received.borrow_mut().clear();
   pause_armed.set(true);
@@ -543,8 +527,8 @@ async fn rv35_02_catchup_saturation_preserves_ctrl_plane_and_oversized_single_ca
   }
 
   cli_conn.close().await;
-  mock_srv.cancel();
-  let _ = mock_srv.await;
+  mock.task.cancel();
+  let _ = mock.task.await;
   n1.shutdown().await;
   n3.shutdown().await;
 }
@@ -569,16 +553,14 @@ async fn cs2_02_unpersisted_msg_not_deduped_and_saturated_sem_allows_heartbeat_a
   let cli1 = cli.clone();
   let w1 = decided_wire.clone();
   let t1 = spawn_local(async move {
-    cli1
-      .unary_with_opts::<_, EnvelopeAck>(
-        SVC_WITNESS,
-        M_ENVELOPE,
-        &w1,
-        CallOpts::default()
-          .with_timeout(Duration::from_secs(2))
-          .with_idem_key(101),
-      )
-      .await
+    try_send_env(
+      &cli1,
+      &w1,
+      CallOpts::default()
+        .with_timeout(Duration::from_secs(2))
+        .with_idem_key(101),
+    )
+    .await
   });
   log.wait_persist_paused().await;
   assert_eq!(n1.stats().leased_persist_permits, 1);
@@ -591,20 +573,14 @@ async fn cs2_02_unpersisted_msg_not_deduped_and_saturated_sem_allows_heartbeat_a
     },
     Msg::CatchUpReq { from_slot: Slot(0) },
   ] {
-    let raw = envelope_to_wire(&Envelope {
-      from: NodeId(2),
-      to: NodeId(1),
-      msg,
-    });
-    let ack: EnvelopeAck = cli
-      .unary_with_opts(
-        SVC_WITNESS,
-        M_ENVELOPE,
-        &raw,
-        CallOpts::default().with_timeout(Duration::from_millis(250)),
-      )
-      .await
-      .unwrap();
+    let raw = voter2_wire(msg);
+    let ack = try_send_env(
+      &cli,
+      &raw,
+      CallOpts::default().with_timeout(Duration::from_millis(250)),
+    )
+    .await
+    .unwrap();
     assert!(ack.ok);
   }
   // persist_sem stayed saturated by t1 while both Heartbeat and CatchUpReq
@@ -615,14 +591,12 @@ async fn cs2_02_unpersisted_msg_not_deduped_and_saturated_sem_allows_heartbeat_a
   // 3. Non-fencing failure (persist permit canceled by deadline) must NOT poison semantic dedup.
   let non_fencing_wire = decided_env_wire(1, 2, b"retry-after-cancel");
   let recv_before_cancel = n1.stats().recv_envelopes;
-  let canceled_res: Result<EnvelopeAck, RpcErr> = cli
-    .unary_with_opts(
-      SVC_WITNESS,
-      M_ENVELOPE,
-      &non_fencing_wire,
-      CallOpts::default().with_timeout(Duration::from_millis(20)),
-    )
-    .await;
+  let canceled_res = try_send_env(
+    &cli,
+    &non_fencing_wire,
+    CallOpts::default().with_timeout(Duration::from_millis(20)),
+  )
+  .await;
   let failed_by_deadline = match &canceled_res {
     Err(RpcErr::Timeout) => true,
     Err(RpcErr::Status { code, .. }) => *code == ERR_DEADLINE_EXCEEDED,
@@ -645,29 +619,25 @@ async fn cs2_02_unpersisted_msg_not_deduped_and_saturated_sem_allows_heartbeat_a
   assert!(res1.ok && !res1.deduplicated);
 
   // Retry the identical Msg::Decided: it must run fresh, not hit a poisoned dedup window.
-  let retry_ack: EnvelopeAck = cli
-    .unary_with_opts(
-      SVC_WITNESS,
-      M_ENVELOPE,
-      &non_fencing_wire,
-      CallOpts::default().with_timeout(Duration::from_secs(1)),
-    )
-    .await
-    .unwrap();
+  let retry_ack = try_send_env(
+    &cli,
+    &non_fencing_wire,
+    CallOpts::default().with_timeout(Duration::from_secs(1)),
+  )
+  .await
+  .unwrap();
   assert!(retry_ack.ok && !retry_ack.deduplicated);
   assert_eq!(n1.stats().semantic_dedup_hits, 0);
 
   // 4. Failed persistence (BeforeWalWrite) must NOT poison semantic dedup.
   log.arm_crash(CrashPoint::BeforeWalWrite);
   let fail_wire = decided_env_wire(2, 3, b"fail-decided");
-  let err_res: Result<EnvelopeAck, RpcErr> = cli
-    .unary_with_opts(
-      SVC_WITNESS,
-      M_ENVELOPE,
-      &fail_wire,
-      CallOpts::default().with_timeout(Duration::from_secs(1)),
-    )
-    .await;
+  let err_res = try_send_env(
+    &cli,
+    &fail_wire,
+    CallOpts::default().with_timeout(Duration::from_secs(1)),
+  )
+  .await;
   assert!(
     matches!(&err_res, Err(RpcErr::Status { code, .. }) if *code == ERR_WITNESS_INTERNAL),
     "expected witness internal persist failure, got {err_res:?}"
@@ -709,20 +679,14 @@ async fn cs2_04_overloaded_nack_and_timeout_preserve_healthy_peer_conn() {
 
   // 1. ERR_OVERLOADED preserves active peer connection.
   n1.propose(b"overload-check".to_vec()).await.unwrap();
-  while hits.get() < 1 {
-    assert!(Instant::now() < dl);
-    sleep(Duration::from_millis(5)).await;
-  }
+  wait_until(dl, 5, "overload hit", || hits.get() >= 1).await;
   sleep(Duration::from_millis(10)).await;
   assert_eq!(n1.stats().active_peer_conns, 1);
 
   // 2. ack.ok == false preserves active peer connection.
   mode.set(1);
   n1.propose(b"nack-check".to_vec()).await.unwrap();
-  while n1.stats().dropped_envelopes < 2 {
-    assert!(Instant::now() < dl);
-    sleep(Duration::from_millis(5)).await;
-  }
+  wait_until(dl, 5, "nack drop", || n1.stats().dropped_envelopes >= 2).await;
   assert_eq!(n1.stats().active_peer_conns, 1);
 
   // 3. Single RpcErr::Timeout does NOT tear down conn or double-block 2 * rpc_timeout.
@@ -730,16 +694,13 @@ async fn cs2_04_overloaded_nack_and_timeout_preserve_healthy_peer_conn() {
   mode.set(2);
   let t0 = Instant::now();
   n1.propose(b"timeout-item".to_vec()).await.unwrap();
-  while hits.get() <= hits_before_to {
-    assert!(Instant::now() < dl);
-    sleep(Duration::from_millis(5)).await;
-  }
+  wait_until(dl, 5, "timeout hit", || hits.get() > hits_before_to).await;
   mode.set(3);
   n1.propose(b"fast-after-timeout".to_vec()).await.unwrap();
-  while n1.stats().sent_envelopes == 0 {
-    assert!(Instant::now() < dl);
-    sleep(Duration::from_millis(5)).await;
-  }
+  wait_until(dl, 5, "fast after timeout", || {
+    n1.stats().sent_envelopes > 0
+  })
+  .await;
   assert!(
     t0.elapsed() < Duration::from_millis(230),
     "timeout burned double window: {:?}",
@@ -773,10 +734,10 @@ async fn ul1_55_same_sender_restart_must_not_ack_an_undelivered_record() {
       .unwrap();
     let (key, slot) = sender.propose(payload.to_vec()).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
-    while sender.stats().sent_envelopes == 0 {
-      assert!(Instant::now() < deadline, "missing RPC acknowledgement");
-      sleep(Duration::from_millis(5)).await;
-    }
+    wait_until(deadline, 5, "missing RPC acknowledgement", || {
+      sender.stats().sent_envelopes > 0
+    })
+    .await;
     assert_eq!(sender.stats().sent_envelopes, 1);
     sent.push((key, slot, payload));
     sender.shutdown().await;

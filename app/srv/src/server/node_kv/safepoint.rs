@@ -22,6 +22,7 @@ use anydb_spi_cache::BlockCache;
 use anydb_spi_kv::{KvStore, scan_gc_lease_floor};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{DeadlineMs, Epoch, HlcTs, ShardId, tso_to_hlc_u64};
+use hio_chan::{MAsyncRx, MAsyncTx, TrySendErr, mpmc};
 use hio_exec::{Either, select, sleep, try_spawn_local_in, try_wall_clock_ms};
 use hio_rpc::CallBudget;
 use ihash::{HashMap, HashMapExt};
@@ -34,27 +35,28 @@ use crate::{
 
 /// Minimum interval between safe-point coordination rounds.
 const MIN_POLL_MS: u64 = 10;
+/// Minimum interval between background remote safe-point rounds (4x fresher than `REPORT_TTL_MS`).
+const MIN_REMOTE_SAFEPOINT_POLL_MS: u64 = 15_000;
+/// Minimum durable floor advance step in milliseconds to avoid EC `read.guard` write storms.
+const FLOOR_PERSIST_STEP_MS: u64 = 60_000;
 /// Bounded RPC deadline of one coordination round.
 const ROUND_TIMEOUT_MS: u64 = 5_000;
 /// Validity of the member reports submitted by the local node.
-const REPORT_TTL_MS: u64 = 30_000;
+const REPORT_TTL_MS: u64 = 60_000;
 /// Fallback initial coverage roster version before the first owner response populates the cache.
 const DEFAULT_COVERAGE_VER: u64 = 1;
 /// Maximum terminal 2PC records reclaimed per shard per maintenance round.
 const TXN_CLEANUP_BATCH_LIMIT: u32 = 256;
 
 fn round_deadline() -> Result<DeadlineMs> {
-  let budget = TimeoutBudget::new(
+  TimeoutBudget::new(
     Some(Instant::now() + Duration::from_millis(ROUND_TIMEOUT_MS)),
     None,
     None,
-  );
-  Ok(
-    budget
-      .effective_deadline_checked()
-      .map_err(|err| Error::Server(format!("safe-point round deadline unavailable: {err}")))?
-      .unwrap_or(DeadlineMs(u64::MAX)),
   )
+  .effective_deadline_checked()
+  .map(|dl| dl.unwrap_or(DeadlineMs(u64::MAX)))
+  .map_err(|err| Error::Server(format!("safe-point round deadline unavailable: {err}")))
 }
 
 /// Outcome of one safe-point coordination round.
@@ -83,8 +85,22 @@ where
   C: BlockCache + Clone + 'static,
   B: KvStore,
 {
-  let lease_li = mgr.held_shard_li();
-  if lease_li.is_empty() {
+  drive_safepoint_round_with_step(mgr, backend, now_wall_ms, 0).await
+}
+
+async fn drive_safepoint_round_with_step<O, D, C, B>(
+  mgr: &ShardMgr<O, D, C>,
+  backend: &B,
+  now_wall_ms: u64,
+  min_floor_step_ms: u64,
+) -> Result<SafepointRoundReport>
+where
+  O: ObjStore + Clone + 'static,
+  D: 'static,
+  C: BlockCache + Clone + 'static,
+  B: KvStore,
+{
+  if mgr.held_shard_li().is_empty() {
     return Ok(SafepointRoundReport::default());
   }
   let deadline = round_deadline()?;
@@ -94,27 +110,41 @@ where
   else {
     return Ok(SafepointRoundReport::default());
   };
+  Ok(advance_held_shards_with_floor(mgr, lease_floor_ts, min_floor_step_ms).await)
+}
+
+async fn advance_held_shards_with_floor<O, D, C>(
+  mgr: &ShardMgr<O, D, C>,
+  lease_floor_ts: u64,
+  min_floor_step_ms: u64,
+) -> SafepointRoundReport
+where
+  O: ObjStore + Clone + 'static,
+  D: 'static,
+  C: BlockCache + Clone + 'static,
+{
+  let lease_li = mgr.held_shard_li();
+  if lease_li.is_empty() {
+    return SafepointRoundReport::default();
+  }
   let ceiling = tso_to_hlc_u64(lease_floor_ts);
   if ceiling == HlcTs::ZERO {
-    return Ok(SafepointRoundReport::default());
+    return SafepointRoundReport::default();
   }
   let mut report = SafepointRoundReport {
     lease_floor_ts,
-    advanced_shard_cnt: 0,
+    ..SafepointRoundReport::default()
   };
   for lease in lease_li {
-    let roster = match mgr.active_coverage_roster(lease.shard_id, lease.epoch) {
+    let (sid, ep) = (lease.shard_id.0, lease.epoch.0);
+    let (coverage_ver, member_li) = match mgr.active_coverage_roster(lease.shard_id, lease.epoch) {
       Ok(Some(roster)) => roster,
       Ok(None) => continue,
       Err(err) => {
-        log::debug!(
-          "anydbd: safe-point roster unavailable shard={}: {err}",
-          lease.shard_id.0
-        );
+        log::debug!("anydbd: safe-point roster unavailable shard={sid}: {err}");
         continue;
       }
     };
-    let (coverage_ver, member_li) = roster;
     if member_li.is_empty() {
       continue;
     }
@@ -137,27 +167,38 @@ where
         .submit_member_safe_report(lease.shard_id, lease.epoch, member_report)
         .await
       {
-        log::debug!(
-          "anydbd: local safe-point report failed shard={} epoch={}: {err}",
-          lease.shard_id.0,
-          lease.epoch.0
-        );
+        log::debug!("anydbd: local safe-point report failed shard={sid} epoch={ep}: {err}");
       }
     }
     let mut report_li = match mgr.collect_fresh_member_reports(lease.shard_id, lease.epoch) {
       Ok(report_li) => report_li,
       Err(err) => {
-        log::debug!(
-          "anydbd: safe-point reports unavailable shard={} epoch={}: {err}",
-          lease.shard_id.0,
-          lease.epoch.0
-        );
+        log::debug!("anydbd: safe-point reports unavailable shard={sid} epoch={ep}: {err}");
         continue;
       }
     };
+    let shard_ceiling = if min_floor_step_ms > 0 {
+      let prev_floor = match mgr.read_floor(lease.shard_id, lease.epoch) {
+        Ok(floor) => floor,
+        Err(err) => {
+          log::debug!("anydbd: safe-point read floor unavailable shard={sid} epoch={ep}: {err}");
+          continue;
+        }
+      };
+      let step_ms = min_floor_step_ms.saturating_add((sid % 30).saturating_mul(1_000));
+      if prev_floor > HlcTs::ZERO
+        && ceiling.physical_ms < prev_floor.physical_ms.saturating_add(step_ms)
+      {
+        prev_floor
+      } else {
+        ceiling
+      }
+    } else {
+      ceiling
+    };
     for member_report in &mut report_li {
-      if member_report.safe_upper_ts > ceiling {
-        member_report.safe_upper_ts = ceiling;
+      if member_report.safe_upper_ts > shard_ceiling {
+        member_report.safe_upper_ts = shard_ceiling;
       }
     }
     if report_li.len() != member_li.len() {
@@ -167,21 +208,16 @@ where
       .advance_read_floor(lease.shard_id, lease.epoch, coverage_ver, &report_li)
       .await
     {
-      Ok(proof) => {
-        if proof.floor > HlcTs::ZERO {
-          report.advanced_shard_cnt = report.advanced_shard_cnt.saturating_add(1);
-        }
+      Ok(proof) if proof.floor > HlcTs::ZERO => {
+        report.advanced_shard_cnt = report.advanced_shard_cnt.saturating_add(1);
       }
+      Ok(_) => {}
       Err(err) => {
-        log::debug!(
-          "anydbd: safe-point floor advance failed shard={} epoch={}: {err}",
-          lease.shard_id.0,
-          lease.epoch.0
-        );
+        log::debug!("anydbd: safe-point floor advance failed shard={sid} epoch={ep}: {err}");
       }
     }
   }
-  Ok(report)
+  report
 }
 
 async fn run_safepoint_loop<O, D, C, B>(
@@ -203,13 +239,10 @@ async fn run_safepoint_loop<O, D, C, B>(
           log::warn!("anydbd: safe-point coordinator failed: {err}");
         }
       }
-      Err(err) => {
-        log::warn!("anydbd: safe-point wall clock unavailable: {err}");
-      }
+      Err(err) => log::warn!("anydbd: safe-point wall clock unavailable: {err}"),
     }
-    match select(stop.wait(), sleep(poll)).await {
-      Either::Left(()) => break,
-      Either::Right(()) => {}
+    if matches!(select(stop.wait(), sleep(poll)).await, Either::Left(())) {
+      break;
     }
   }
 }
@@ -238,34 +271,28 @@ where
 
 fn has_remote_live_shard(remote: &RemoteKvStore, now_ms: u64) -> bool {
   let self_node = remote.client.self_node();
-  for sid in 0..remote.client.shard_count() {
-    if let Ok(target) = remote.client.route_shard(ShardId(u64::from(sid)), now_ms)
-      && !target.is_local
-      && target.owner != self_node
-      && target.shard_epoch.is_some()
-      && remote.client.has_live_peer(target.owner)
-    {
-      return true;
-    }
-  }
-  false
+  (0..remote.client.shard_count()).any(|sid| {
+    remote
+      .client
+      .route_shard(ShardId(u64::from(sid)), now_ms)
+      .is_ok_and(|t| {
+        !t.is_local
+          && t.owner != self_node
+          && t.shard_epoch.is_some()
+          && remote.client.has_live_peer(t.owner)
+      })
+  })
 }
 
 fn all_shards_have_epoch(remote: &RemoteKvStore, now_ms: u64) -> bool {
   let cnt = remote.client.shard_count();
-  if cnt == 0 {
-    return false;
-  }
-  for sid in 0..cnt {
-    let assigned = remote
-      .client
-      .route_shard(ShardId(u64::from(sid)), now_ms)
-      .is_ok_and(|target| target.shard_epoch.is_some());
-    if !assigned {
-      return false;
-    }
-  }
-  true
+  cnt > 0
+    && (0..cnt).all(|sid| {
+      remote
+        .client
+        .route_shard(ShardId(u64::from(sid)), now_ms)
+        .is_ok_and(|t| t.shard_epoch.is_some())
+    })
 }
 
 fn cache_coverage_ver(
@@ -281,6 +308,29 @@ fn cache_coverage_ver(
   }
 }
 
+/// Outcome of one remote safe-point coordination round on a stateless query gateway.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QuerySafepointReport {
+  /// Minimum live allowed floor loaded from `SYS_GC_LEASE`, or zero when fail-closed.
+  pub lease_floor_ts: u64,
+  /// Effective safe-point upper bound reported to remote shard owners.
+  pub reported_bound: HlcTs,
+  /// Number of remote shards whose owner accepted this node's report.
+  pub accepted_shard_cnt: usize,
+}
+
+fn prepare_remote_round(remote: &RemoteKvStore) -> Result<(DeadlineMs, u64, CallBudget)> {
+  let deadline = round_deadline()?;
+  let now_ms = remote
+    .refresh_now()
+    .map_err(|err| Error::Server(format!("safe-point monotonic clock unavailable: {err}")))?;
+  let budget = remote
+    .client
+    .call_budget(Some(deadline))
+    .map_err(|err| Error::Server(format!("safe-point call budget unavailable: {err}")))?;
+  Ok((deadline, now_ms, budget))
+}
+
 /// Pushes this node's clamped safe-point observation to remote shard owners.
 ///
 /// Only shards owned by a live remote peer with a known epoch receive a report; locally owned
@@ -288,17 +338,22 @@ fn cache_coverage_ver(
 /// closed for that shard and never fabricates another node's report.
 async fn push_remote_safe_reports(
   remote: &RemoteKvStore,
-  ceiling: HlcTs,
+  (ceiling, oldest_active_ts): (HlcTs, Option<HlcTs>),
   now_ms: u64,
   budget: CallBudget,
   coverage_cache: &mut HashMap<(ShardId, Epoch), u64>,
-) {
+) -> usize {
   let self_node = remote.client.self_node();
   let self_member = KvCoverageMember {
     node_id: self_node.0,
     core_id: 0,
     keyspace_id: 0,
   };
+  let (has_oldest_active, oldest_active_ms, oldest_active_log) = match oldest_active_ts {
+    Some(ts) => (true, ts.physical_ms, ts.logical),
+    None => (false, 0, 0),
+  };
+  let mut accepted_cnt = 0_usize;
   for sid in 0..remote.client.shard_count() {
     if budget.is_expired() {
       break;
@@ -317,6 +372,7 @@ async fn push_remote_safe_reports(
     let Some(epoch) = target.shard_epoch else {
       continue;
     };
+    let (owner, ep) = (target.owner.0, epoch.0);
     let key = (shard, epoch);
     let initial_ver = coverage_cache
       .get(&key)
@@ -325,12 +381,12 @@ async fn push_remote_safe_reports(
     let mut req = KvMemberSafeReportReq {
       wire_ver: 0,
       shard_id: shard.0,
-      epoch: Some(epoch.0),
+      epoch: Some(ep),
       member: self_member,
       coverage_ver: initial_ver,
-      has_oldest_active: false,
-      oldest_active_ms: 0,
-      oldest_active_log: 0,
+      has_oldest_active,
+      oldest_active_ms,
+      oldest_active_log,
       safe_upper_ms: ceiling.physical_ms,
       safe_upper_log: ceiling.logical,
       ttl_ms: REPORT_TTL_MS,
@@ -345,31 +401,25 @@ async fn push_remote_safe_reports(
           if resp.coverage_ver > 0 {
             cache_coverage_ver(coverage_cache, shard, epoch, resp.coverage_ver);
           }
+          accepted_cnt = accepted_cnt.saturating_add(1);
           break;
         }
         Ok(resp) if resp.coverage_ver > 0 && resp.coverage_ver != req.coverage_ver => {
-          let sent_ver = req.coverage_ver;
-          cache_coverage_ver(coverage_cache, shard, epoch, resp.coverage_ver);
+          let sent = req.coverage_ver;
+          let active = resp.coverage_ver;
+          cache_coverage_ver(coverage_cache, shard, epoch, active);
           if attempt == 0 && !budget.is_expired() {
-            req.coverage_ver = resp.coverage_ver;
+            req.coverage_ver = active;
             continue;
           }
           log::debug!(
-            "anydbd: remote safe-point report coverage mismatch shard={} owner={} epoch={} sent={} active={}",
-            shard.0,
-            target.owner.0,
-            epoch.0,
-            sent_ver,
-            resp.coverage_ver
+            "anydbd: remote safe-point coverage mismatch shard={sid} owner={owner} epoch={ep} sent={sent} active={active}"
           );
           break;
         }
         Ok(_) => {
           log::debug!(
-            "anydbd: remote safe-point report rejected shard={} owner={} epoch={} coverage_ver={}",
-            shard.0,
-            target.owner.0,
-            epoch.0,
+            "anydbd: remote safe-point rejected shard={sid} owner={owner} epoch={ep} ver={}",
             req.coverage_ver
           );
           break;
@@ -379,16 +429,117 @@ async fn push_remote_safe_reports(
             coverage_cache.remove(&key);
           }
           log::debug!(
-            "anydbd: remote safe-point report failed shard={} owner={} epoch={}: {err}",
-            shard.0,
-            target.owner.0,
-            epoch.0
+            "anydbd: remote safe-point report failed shard={sid} owner={owner} epoch={ep}: {err}"
           );
           break;
         }
       }
     }
   }
+  accepted_cnt
+}
+
+async fn scan_remote_ceiling<B: KvStore>(
+  backend: &B,
+  remote: &RemoteKvStore,
+  now_wall_ms: u64,
+  deadline: DeadlineMs,
+  now_ms: u64,
+) -> Result<Option<(u64, HlcTs)>> {
+  if !all_shards_have_epoch(remote, now_ms) {
+    return Ok(None);
+  }
+  let Some(ts) = scan_gc_lease_floor(backend, now_wall_ms, deadline)
+    .await
+    .map_err(|err| Error::Server(format!("SYS_GC_LEASE floor read failed: {err}")))?
+  else {
+    return Ok(None);
+  };
+  let ceiling = tso_to_hlc_u64(ts);
+  Ok((ts > 0 && ceiling > HlcTs::ZERO).then_some((ts, ceiling)))
+}
+
+/// Runs one remote safe-point reporting round without a local `ShardMgr`.
+///
+/// Reads the cluster-wide `SYS_GC_LEASE` floor, optionally clamps it with `oldest_active_ts`,
+/// and pushes `M_READER_REPORT_SAFE` to every live remote shard owner with `coverage_ver` retry.
+pub async fn drive_query_safepoint_round<B: KvStore>(
+  backend: &B,
+  remote: &RemoteKvStore,
+  now_wall_ms: u64,
+  oldest_active_ts: Option<HlcTs>,
+  coverage_cache: &mut HashMap<(ShardId, Epoch), u64>,
+) -> Result<QuerySafepointReport> {
+  let (deadline, now_ms, budget) = prepare_remote_round(remote)?;
+  if !has_remote_live_shard(remote, now_ms) {
+    return Ok(QuerySafepointReport::default());
+  }
+  let Some((lease_floor_ts, ceiling)) =
+    scan_remote_ceiling(backend, remote, now_wall_ms, deadline, now_ms).await?
+  else {
+    return Ok(QuerySafepointReport::default());
+  };
+  let accepted_shard_cnt = push_remote_safe_reports(
+    remote,
+    (ceiling, oldest_active_ts),
+    now_ms,
+    budget,
+    coverage_cache,
+  )
+  .await;
+  Ok(QuerySafepointReport {
+    lease_floor_ts,
+    reported_bound: oldest_active_ts.map_or(ceiling, |ts| ts.min(ceiling)),
+    accepted_shard_cnt,
+  })
+}
+
+async fn run_query_safepoint_loop<B: KvStore + 'static>(
+  backend: B,
+  remote: RemoteKvStore,
+  poll_ms: u64,
+  stop: Shutdown,
+) {
+  let poll = Duration::from_millis(poll_ms);
+  let mut coverage_cache = HashMap::new();
+  while !stop.hit() {
+    match try_wall_clock_ms() {
+      Ok(now_wall_ms) => {
+        let round =
+          drive_query_safepoint_round(&backend, &remote, now_wall_ms, None, &mut coverage_cache);
+        match select(stop.wait(), round).await {
+          Either::Left(()) => break,
+          Either::Right(Err(err)) if !stop.hit() => {
+            log::warn!("anydbd: query safe-point coordinator failed: {err}");
+          }
+          Either::Right(_) => {}
+        }
+      }
+      Err(err) => log::warn!("anydbd: safe-point wall clock unavailable: {err}"),
+    }
+    if matches!(select(stop.wait(), sleep(poll)).await, Either::Left(())) {
+      break;
+    }
+  }
+}
+
+/// Spawns the periodic remote safe-point reporting loop for a standalone query gateway.
+pub fn spawn_query_safepoint_loop<B>(
+  cfg: &DaemonCfg,
+  backend: B,
+  remote: RemoteKvStore,
+  stop: &Shutdown,
+) -> Result<ListenerHandle>
+where
+  B: KvStore + 'static,
+{
+  let poll_ms = cfg.node.compact_poll_ms.max(MIN_REMOTE_SAFEPOINT_POLL_MS);
+  let stop_wait = stop.clone();
+  try_spawn_local_in(BACKGROUND_GROUP, async move {
+    run_query_safepoint_loop(backend, remote, poll_ms, stop_wait).await;
+    Ok(())
+  })
+  .map_err(|err| Error::Server(format!("spawn query safe-point failed: {err}")))
 }
 
 /// Flushes deferred 2PC confirmations and runs bounded terminal txn cleanup on held shards
@@ -410,107 +561,158 @@ async fn cleanup_held_shards<O, D, C>(
     if budget.is_expired() {
       break;
     }
+    let (sid, ep) = (lease.shard_id.0, lease.epoch.0);
     let floor = match mgr.authorized_gc_floor(lease.shard_id, lease.epoch) {
       Ok(Some(proof)) if proof.floor > HlcTs::ZERO => proof.floor,
       Ok(_) => continue,
       Err(err) => {
-        log::debug!(
-          "anydbd: cleanup floor check failed shard={} epoch={}: {err}",
-          lease.shard_id.0,
-          lease.epoch.0
-        );
+        log::debug!("anydbd: cleanup floor check failed shard={sid} epoch={ep}: {err}");
         continue;
       }
     };
-    if let Err(err) = remote
+    let cleanup = remote
       .coord
       .cleanup_txns_on_shard(lease.shard_id, floor, None, TXN_CLEANUP_BATCH_LIMIT, budget)
-      .await
-    {
-      log::debug!(
-        "anydbd: txn cleanup failed shard={} epoch={}: {err}",
-        lease.shard_id.0,
-        lease.epoch.0
-      );
+      .await;
+    if let Err(err) = cleanup {
+      log::debug!("anydbd: txn cleanup failed shard={sid} epoch={ep}: {err}");
     }
   }
 }
 
+/// Per-follower bounded channel pair transporting `(floor_ts, observed_ms)` from core 0.
+pub(super) type SafepointFollowerChan = (
+  MAsyncTx<mpmc::Ring<(u64, u64)>>,
+  MAsyncRx<mpmc::Ring<(u64, u64)>>,
+);
+
+/// Node-local leader/follower role for deduplicating cluster-wide safe-point scans
+/// over bounded `hio_chan` channels without shared locks.
+pub(super) enum SafepointNodeRole {
+  Leader {
+    follower_ch_li: Vec<SafepointFollowerChan>,
+  },
+  Follower {
+    floor_rx: MAsyncRx<mpmc::Ring<(u64, u64)>>,
+    last_floor: (u64, u64),
+  },
+}
+
+impl SafepointNodeRole {
+  pub(super) fn is_leader(&self) -> bool {
+    matches!(self, Self::Leader { .. })
+  }
+
+  pub(super) fn publish(&self, floor_ts: u64, observed_ms: u64) {
+    let Self::Leader { follower_ch_li } = self else {
+      return;
+    };
+    for (tx, rx) in follower_ch_li {
+      let mut msg = (floor_ts, observed_ms);
+      for _ in 0..4 {
+        let Err(TrySendErr::Full(returned)) = tx.try_send(msg) else {
+          break;
+        };
+        msg = returned;
+        // Evict the oldest unread entry so a stalled follower still observes the latest floor.
+        let _ = rx.try_recv();
+      }
+    }
+  }
+
+  pub(super) fn clear(&self) {
+    self.publish(0, 0);
+  }
+
+  pub(super) fn load_fresh(&mut self, now_wall_ms: u64, ttl_ms: u64) -> Option<u64> {
+    let Self::Follower {
+      floor_rx,
+      last_floor,
+    } = self
+    else {
+      return None;
+    };
+    while let Ok(next) = floor_rx.try_recv() {
+      *last_floor = next;
+    }
+    let (floor_ts, observed_ms) = *last_floor;
+    if floor_ts == 0 || observed_ms == 0 || now_wall_ms.saturating_sub(observed_ms) > ttl_ms {
+      return None;
+    }
+    Some(floor_ts)
+  }
+}
+
+struct SafepointRemoteCtx<B> {
+  backend: B,
+  remote: RemoteKvStore,
+  role: SafepointNodeRole,
+  coverage_cache: HashMap<(ShardId, Epoch), u64>,
+}
+
 async fn drive_safepoint_maintenance_round<O, D, C, B>(
   mgr: &ShardMgr<O, D, C>,
-  backend: &B,
-  remote: &RemoteKvStore,
+  ctx: &mut SafepointRemoteCtx<B>,
   now_wall_ms: u64,
-  coverage_cache: &mut HashMap<(ShardId, Epoch), u64>,
 ) where
   O: ObjStore + Clone + 'static,
   D: 'static,
   C: BlockCache + Clone + 'static,
   B: KvStore,
 {
-  let deadline = match round_deadline() {
-    Ok(dl) => dl,
+  let (deadline, now_ms, budget) = match prepare_remote_round(&ctx.remote) {
+    Ok(parts) => parts,
     Err(err) => {
-      log::warn!("anydbd: {err}");
+      ctx.role.clear();
+      log::debug!("anydbd: {err}");
       return;
     }
   };
-  let now_ms = match remote.refresh_now() {
-    Ok(now) => now,
-    Err(err) => {
-      log::debug!("anydbd: safe-point monotonic clock unavailable: {err}");
-      return;
-    }
-  };
-  let budget = match remote.client.call_budget(Some(deadline)) {
-    Ok(budget) => budget,
-    Err(err) => {
-      log::debug!("anydbd: safe-point call budget unavailable: {err}");
-      return;
-    }
-  };
-  // Avoid fanning out SYS_GC_LEASE scans while any shard lacks an epoch, which would
-  // trigger AcquireOnDemand on unallocated shards during cluster startup.
-  if all_shards_have_epoch(remote, now_ms) {
-    let round_res = drive_safepoint_round(mgr, backend, now_wall_ms).await;
-    let lease_floor_ts = match round_res {
-      Ok(report) => Some(report.lease_floor_ts),
+  if ctx.role.is_leader() {
+    match scan_remote_ceiling(&ctx.backend, &ctx.remote, now_wall_ms, deadline, now_ms).await {
+      Ok(Some((ts, ceiling))) => {
+        ctx.role.publish(ts, now_wall_ms);
+        let r = advance_held_shards_with_floor(mgr, ts, FLOOR_PERSIST_STEP_MS).await;
+        if r.advanced_shard_cnt > 0 {
+          log::debug!(
+            "anydbd: safe-point leader advanced {} shards (floor_ts={})",
+            r.advanced_shard_cnt,
+            r.lease_floor_ts
+          );
+        }
+        if has_remote_live_shard(&ctx.remote, now_ms) {
+          let _ = push_remote_safe_reports(
+            &ctx.remote,
+            (ceiling, None),
+            now_ms,
+            budget,
+            &mut ctx.coverage_cache,
+          )
+          .await;
+        }
+      }
+      Ok(None) => ctx.role.clear(),
       Err(err) => {
         log::warn!("anydbd: safe-point coordinator failed: {err}");
-        None
-      }
-    };
-    if let Some(floor_ts) = lease_floor_ts
-      && has_remote_live_shard(remote, now_ms)
-    {
-      let effective_floor_ts = if floor_ts > 0 {
-        Some(floor_ts)
-      } else if mgr.held_shard_li().is_empty() {
-        match scan_gc_lease_floor(backend, now_wall_ms, deadline).await {
-          Ok(ts) => ts,
-          Err(err) => {
-            log::debug!("anydbd: remote safe-point lease floor read failed: {err}");
-            None
-          }
-        }
-      } else {
-        None
-      };
-      if let Some(ts) = effective_floor_ts {
-        let ceiling = tso_to_hlc_u64(ts);
-        if ceiling > HlcTs::ZERO {
-          push_remote_safe_reports(remote, ceiling, now_ms, budget, coverage_cache).await;
-        }
+        ctx.role.clear();
       }
     }
+  } else if let Some(floor_ts) = ctx.role.load_fresh(now_wall_ms, REPORT_TTL_MS) {
+    let r = advance_held_shards_with_floor(mgr, floor_ts, FLOOR_PERSIST_STEP_MS).await;
+    if r.advanced_shard_cnt > 0 {
+      log::debug!(
+        "anydbd: safe-point follower advanced {} shards (floor_ts={})",
+        r.advanced_shard_cnt,
+        r.lease_floor_ts
+      );
+    }
   }
-  cleanup_held_shards(mgr, remote, budget).await;
+  cleanup_held_shards(mgr, &ctx.remote, budget).await;
 }
 
 async fn run_safepoint_loop_with_remote<O, D, C, B>(
   mgr: Rc<ShardMgr<O, D, C>>,
-  backend: B,
-  remote: RemoteKvStore,
+  mut ctx: SafepointRemoteCtx<B>,
   poll_ms: u64,
   stop: Shutdown,
 ) where
@@ -520,36 +722,40 @@ async fn run_safepoint_loop_with_remote<O, D, C, B>(
   B: KvStore + 'static,
 {
   let poll = Duration::from_millis(poll_ms);
-  let mut coverage_cache: HashMap<(ShardId, Epoch), u64> = HashMap::new();
+  let stagger_ms = if ctx.role.is_leader() {
+    (ctx.remote.client.self_node().0 % 10).saturating_mul(1_000)
+  } else {
+    let first = mgr.held_shard_li().first().map_or(0, |l| l.shard_id.0 % 8);
+    2_000_u64.saturating_add(first.saturating_mul(1_000))
+  };
+  let stagger = Duration::from_millis(stagger_ms);
+  if stagger_ms > 0 && matches!(select(stop.wait(), sleep(stagger)).await, Either::Left(())) {
+    return;
+  }
   loop {
     match try_wall_clock_ms() {
-      Ok(now_wall_ms) => {
-        drive_safepoint_maintenance_round(
-          &mgr,
-          &backend,
-          &remote,
-          now_wall_ms,
-          &mut coverage_cache,
-        )
-        .await;
-      }
+      Ok(now_wall_ms) => drive_safepoint_maintenance_round(&mgr, &mut ctx, now_wall_ms).await,
       Err(err) => {
+        ctx.role.clear();
         log::warn!("anydbd: safe-point wall clock unavailable: {err}");
       }
     }
-    match select(stop.wait(), sleep(poll)).await {
-      Either::Left(()) => break,
-      Either::Right(()) => {}
+    if matches!(select(stop.wait(), sleep(poll)).await, Either::Left(())) {
+      break;
     }
   }
 }
 
 /// Spawns the per-core safe-point coordinator with remote reporting and 2PC txn cleanup.
+///
+/// Only the leader core (`SafepointNodeRole::Leader`) scans `SYS_GC_LEASE` and pushes remote
+/// safe-point reports; follower cores advance local shard floors received via `hio_chan`.
 pub(super) fn spawn_safepoint_loop_with_remote<O, D, C, B>(
   cfg: &DaemonCfg,
   mgr: Rc<ShardMgr<O, D, C>>,
   backend: B,
   remote: RemoteKvStore,
+  role: SafepointNodeRole,
   stop: &Shutdown,
 ) -> Result<ListenerHandle>
 where
@@ -558,10 +764,16 @@ where
   C: BlockCache + Clone + 'static,
   B: KvStore + 'static,
 {
-  let poll_ms = cfg.node.compact_poll_ms.max(MIN_POLL_MS);
+  let poll_ms = cfg.node.compact_poll_ms.max(MIN_REMOTE_SAFEPOINT_POLL_MS);
+  let ctx = SafepointRemoteCtx {
+    backend,
+    remote,
+    role,
+    coverage_cache: HashMap::new(),
+  };
   let stop_wait = stop.clone();
   try_spawn_local_in(BACKGROUND_GROUP, async move {
-    run_safepoint_loop_with_remote(mgr, backend, remote, poll_ms, stop_wait).await;
+    run_safepoint_loop_with_remote(mgr, ctx, poll_ms, stop_wait).await;
     Ok(())
   })
   .map_err(|err| Error::Server(format!("failed to spawn safe-point coordinator: {err}")))

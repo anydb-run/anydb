@@ -204,6 +204,14 @@ impl LeaseState for SubLease {
   }
 }
 
+struct SsiSafePointReq<'a> {
+  lease_key: &'a [u8],
+  key: &'a [u8],
+  owner_id: LeaseOwnerId,
+  lease_epoch: u64,
+  safe_ts: u64,
+}
+
 impl<B: KvStore> Catalog<B> {
   /// Writes one raw value within `txn` using the precondition implied by `observed`.
   async fn cas_put_observed(
@@ -495,7 +503,16 @@ impl<B: KvStore> Catalog<B> {
       return Err(err.into());
     }
     let res = self
-      .publish_ssi_safe_point_locked(&lease_key, &key, owner_id, lease_epoch, safe_ts, budget)
+      .publish_ssi_safe_point_locked(
+        SsiSafePointReq {
+          lease_key: &lease_key,
+          key: &key,
+          owner_id,
+          lease_epoch,
+          safe_ts,
+        },
+        budget,
+      )
       .await;
     let _ = guard_txn.rollback().await;
     res
@@ -504,72 +521,57 @@ impl<B: KvStore> Catalog<B> {
   /// Publishes one SSI safe point while the caller holds a shared lease lock.
   async fn publish_ssi_safe_point_locked(
     &self,
-    lease_key: &[u8],
-    key: &[u8],
-    owner_id: LeaseOwnerId,
-    lease_epoch: u64,
-    safe_ts: u64,
+    req: SsiSafePointReq<'_>,
     budget: TimeoutBudget,
   ) -> Result<Option<u64>> {
     let deadline = budget.effective_deadline_checked()?;
     let txn = self.begin_txn(budget).await?;
     let now_ms = txn.start_ts().physical_ms;
-    let lease_raw = match txn.get(lease_key, deadline).await {
-      Ok(raw) => raw,
-      Err(err) => {
-        let _ = txn.rollback().await;
-        return Err(err.into());
+    let lease_valid = match txn
+      .get(req.lease_key, deadline)
+      .await
+      .map_err(Error::from)
+      .and_then(|raw| raw.as_deref().map(GcLease::decode).transpose())
+    {
+      Ok(Some(lease)) => {
+        lease.is_live(now_ms)
+          && lease.owner_id == req.owner_id
+          && lease.lease_epoch == req.lease_epoch
       }
-    };
-    let lease = match lease_raw.as_deref().map(GcLease::decode).transpose() {
-      Ok(Some(lease)) => lease,
-      Ok(None) => {
-        let _ = txn.rollback().await;
-        return Ok(None);
-      }
+      Ok(None) => false,
       Err(err) => {
         let _ = txn.rollback().await;
         return Err(err);
       }
     };
-    if !lease.is_live(now_ms) || lease.owner_id != owner_id || lease.lease_epoch != lease_epoch {
+    if !lease_valid {
       let _ = txn.rollback().await;
       return Ok(None);
     }
-    let current_raw = match txn.get(key, deadline).await {
-      Ok(raw) => raw,
+    let (current_raw, current) = match txn.get(req.key, deadline).await {
+      Ok(raw) => match raw.as_deref().map(GcLease::decode_counter).transpose() {
+        Ok(val) => (raw, val.unwrap_or(0)),
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      },
       Err(err) => {
         let _ = txn.rollback().await;
         return Err(err.into());
       }
     };
-    let current = match current_raw
-      .as_deref()
-      .map(GcLease::decode_counter)
-      .transpose()
-    {
-      Ok(val) => val.unwrap_or(0),
-      Err(err) => {
-        let _ = txn.rollback().await;
-        return Err(err);
-      }
-    };
-    if safe_ts <= current {
+    if req.safe_ts <= current {
       let _ = txn.rollback().await;
       return Ok(Some(current));
     }
-    let encoded = GcLease::encode_counter(safe_ts);
-    let cond = if current_raw.is_some() {
-      WriteCond::IfPresent
-    } else {
-      WriteCond::IfAbsent
-    };
-    let mutation_li = vec![CatalogMutation::put(key, &encoded).with_cond(cond)];
-    match self.commit_txn(txn, mutation_li, budget).await {
-      Ok(_) => Ok(Some(safe_ts)),
-      Err(Error::Kv(err)) if is_cas_conflict(&err) => Ok(None),
-      Err(err) => Err(err),
-    }
+    let encoded = GcLease::encode_counter(req.safe_ts);
+    Ok(
+      self
+        .cas_put_observed(txn, req.key, current_raw.as_deref(), &encoded, budget)
+        .await?
+        .then_some(req.safe_ts),
+    )
   }
 
   /// Advances and returns the incarnation generation of one compute node.
@@ -630,10 +632,9 @@ impl<B: KvStore> Catalog<B> {
     self.lease_get(&node_lease_key(node_id), budget).await
   }
 
-  /// Lists every live-or-stale compute node lease.
+  /// Lists every live-or-stale compute node lease at the latest committed state.
   pub async fn list_node_lease_li(&self, budget: TimeoutBudget) -> Result<Vec<NodeLease>> {
-    let ts = self.store_ts_u64(budget).await?;
-    self.list_node_lease_li_at(ts, budget).await
+    self.list_node_lease_li_opt(None, budget).await
   }
 
   /// Lists every live-or-stale compute node lease at an existing snapshot.
@@ -642,13 +643,21 @@ impl<B: KvStore> Catalog<B> {
     ts: u64,
     budget: TimeoutBudget,
   ) -> Result<Vec<NodeLease>> {
+    self.list_node_lease_li_opt(Some(ts), budget).await
+  }
+
+  async fn list_node_lease_li_opt(
+    &self,
+    ts: Option<u64>,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<NodeLease>> {
     let begin = node_lease_prefix();
     let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let mut lease_li = Vec::new();
     let mut cursor = begin;
     loop {
       let (pair_li, next) = self
-        .scan_page_at(cursor, end.clone(), ts, CATALOG_SCAN_PAGE_ROW_MAX, budget)
+        .scan_page_opt(cursor, end.clone(), ts, CATALOG_SCAN_PAGE_ROW_MAX, budget)
         .await?;
       for (_, raw) in pair_li {
         lease_li.push(NodeLease::decode(&raw)?);

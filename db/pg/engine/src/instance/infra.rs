@@ -1,13 +1,14 @@
 //! Infra-core tick, usage flushing and shutdown.
 
 use core::cell::RefCell;
-use std::{collections::BTreeMap, time::Instant};
+use std::{collections::BTreeMap, iter::from_fn, time::Instant};
 
 use anydb_base::{DatabaseId, OrgId, RawUsageDelta, UserId};
 use anydb_catalog::{NodeLease, ObjHeader, SYS_META_OBJ, TableMeta, parse_obj_key, table_boundary};
 use anydb_cdc::Error as CdcError;
-use anydb_ddl::{GcAdvance, GcLeaseStamp, GcQueue};
+use anydb_ddl::{GcAdvance, GcLeaseStamp, GcQueue, GcTarget, advance_gc_routed};
 use anydb_spi_kv::{KeyRange as SpiKeyRange, KvTxn};
+use anydb_spi_type::KeyspaceSlot;
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use hlc_clock::HlcTs;
 use ihash::HashMap;
@@ -71,6 +72,22 @@ impl SsiGcCursor {
     self.catalog_cursor.clear();
     self.active = None;
   }
+}
+
+/// Advances data and (under split-system) system keyspace GC watermarks.
+pub(crate) async fn advance_engine_gc<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
+  engine: &EngineCtx<B, P>,
+  run: GcRun<'_>,
+) -> Result<usize> {
+  let backend = engine.kv_backend();
+  let safe_point = engine.runtime.safe_point.as_ref();
+  let (ks, sys_ks) = (&engine.store.keyspace, &engine.store.sys_keyspace);
+  if sys_ks.id() == ks.id() {
+    return advance_gc(engine.gc_queue(), ks, safe_point, &backend, run).await;
+  }
+  let sys_kv = engine.sys_kv_backend();
+  let t = [GcTarget::new(KeyspaceSlot::Sys, sys_ks.clone(), &sys_kv)];
+  advance_gc_routed(engine.gc_queue(), &t, ks, safe_point, &backend, run).await
 }
 
 /// Finishes local table-lock cleanup and then deletes the node lease.
@@ -379,17 +396,13 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static, S: CdcFeedSpi>
     self.engine.flush_local_usage();
     let interval = Duration::from_millis(self.cfg.shared.usage_flush_interval_ms.max(1));
     let abort = self.usage_abort.token();
-    let cnt = self
-      .usage_collector
-      .flush_ready(
-        &self.usage_store,
-        interval,
-        force,
-        usage_flush_budget_for(force),
-        &abort,
-      )
-      .await?;
-    Ok(cnt)
+    let budget = usage_flush_budget_for(force);
+    Ok(
+      self
+        .usage_collector
+        .flush_ready(&self.usage_store, interval, force, budget, &abort)
+        .await?,
+    )
   }
 
   /// One tick of the Infra core: ordered catalog CDC invalidation broadcast,
@@ -406,9 +419,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static, S: CdcFeedSpi>
     if self.shutdown {
       return Ok(0);
     }
+    // Surface an existing tenant CDC gap even when worker revocations pause feed reads.
+    if self.cdc.take_tenant_cdc_gap().is_some() {
+      return Err(self.recover_cdc(CdcError::Aborted));
+    }
     let mut sent = 0_usize;
-    let mut coalesced_li: Vec<(InvalidationKey, Tso)> = Vec::new();
-    let mut control_li: Vec<(InvalidationKey, Tso)> = Vec::new();
+    let (mut coalesced_li, mut control_li) = (Vec::new(), Vec::new());
     // A slow worker must drain its revocations before we read another batch.
     let mut batch_cnt = 0_usize;
     while batch_cnt < CDC_TICK_BATCH_CAP && !self.org_revocation_blocked() {
@@ -497,29 +513,18 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static, S: CdcFeedSpi>
           lease_epoch: lease.lease_epoch,
         };
         let ts = self.engine.store.tso.tso().await?;
-        let policy = GcAdvance {
-          stamp,
-          candidate: ts,
-          ttl: GC_ADVANCE_TTL_SEC,
-        };
-        let backend = self.engine.kv_backend();
         let abort = self.usage_abort.token();
         let gc_budget = infra_rpc_budget();
         let run = GcRun {
-          policy,
+          policy: GcAdvance {
+            stamp,
+            candidate: ts,
+            ttl: GC_ADVANCE_TTL_SEC,
+          },
           budget: gc_budget,
           abort: &abort,
         };
-        pinned(|| {
-          advance_gc(
-            self.engine.gc_queue(),
-            &self.engine.store.keyspace,
-            self.engine.runtime.safe_point.as_ref(),
-            &backend,
-            run,
-          )
-        })
-        .await?;
+        pinned(|| advance_engine_gc(&self.engine, run)).await?;
         if let Err(err) =
           pinned(|| gc_ssi_epoch_tick(&self.engine, stamp, gc_budget, &mut self.gc_ssi_cursor))
             .await
@@ -570,11 +575,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static, S: CdcFeedSpi>
 
   /// Drains worker requests on the Infra core.
   pub fn drain_worker_req(&self) -> Vec<WorkerReq> {
-    let mut out_li = Vec::new();
-    while let Ok(req) = self.control_rx.try_recv() {
-      out_li.push(req);
-    }
-    out_li
+    from_fn(|| self.control_rx.try_recv().ok()).collect()
   }
 }
 
@@ -616,15 +617,11 @@ impl CoreSnapshotState {
   }
 
   fn dec_ts(&mut self, ts: u64) {
-    let empty = match self.ts_cnt_map.get_mut(&ts) {
-      Some(cnt) => {
-        *cnt = cnt.saturating_sub(1);
-        *cnt == 0
+    if let Some(cnt) = self.ts_cnt_map.get_mut(&ts) {
+      *cnt = cnt.saturating_sub(1);
+      if *cnt == 0 {
+        self.ts_cnt_map.remove(&ts);
       }
-      None => false,
-    };
-    if empty {
-      self.ts_cnt_map.remove(&ts);
     }
   }
 

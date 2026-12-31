@@ -35,6 +35,13 @@ use crate::{
 #[cfg(feature = "quic-mtls")]
 const COMPACT_PEER_ALPN: &[&[u8]] = &[b"anydb-peer-rpc"];
 
+/// Default idle timeout for long-lived inter-node RPC links.
+const PEER_LINK_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Default idle timeout in milliseconds for mTLS QUIC inter-node RPC links.
+#[cfg(feature = "quic-mtls")]
+const PEER_LINK_IDLE_TIMEOUT_MS: u64 = 120_000;
+
 #[cfg(feature = "quic-mtls")]
 pub(super) type CompactConn = PeerRpcConn<PlatDriver>;
 #[cfg(not(feature = "quic-mtls"))]
@@ -150,7 +157,8 @@ impl CompactTransportPool {
     let client_mtls = match cfg.peer_mtls.as_ref() {
       Some(creds) => {
         let ep_cfg = EndpointCfg::default()
-          .with_identity(DcidRoute::new(0, client_route_tag(&cfg.node_id, 0)));
+          .with_identity(DcidRoute::new(0, client_route_tag(&cfg.node_id, 0)))
+          .with_idle_ms(PEER_LINK_IDLE_TIMEOUT_MS);
         let cli_cfg = ClientCfg::mtls_from_pem_files(
           ep_cfg,
           &creds.peer_ca_cert,
@@ -207,7 +215,9 @@ impl CompactTransportPool {
     let plain_cfg = PlainCfg::new(DcidRoute::new(0, tag))
       .with_mode(PlainMode::Crc32c)
       .with_max_udp(DEFAULT_MAX_UDP)
-      .with_max_streams_bidi(100_000);
+      .with_idle_timeout(PEER_LINK_IDLE_TIMEOUT)
+      .with_max_streams_bidi(100_000)
+      .with_accept_enabled(false);
     let core = current_net_core()?;
     let ep = PlainEndpoint::bind(core, bind_addr, plain_cfg)
       .map_err(|err| format!("bind {bind_addr} failed: {err}"))?;

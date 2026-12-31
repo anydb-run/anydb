@@ -5,7 +5,7 @@ use std::mem::take;
 use anydb_spi_obj::{Checksum, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, PutCond, VolStore};
 use anydb_spi_type::Epoch;
 use ihash::hash64;
-use tier_codec::DefaultCodecPolicy;
+use tier_codec::{DefaultCodecPolicy, EncodeOpts};
 
 use crate::{
   format::{from_tier_codec, prepare_frame_write, tier_profile_for_codec},
@@ -43,10 +43,12 @@ impl<V: VolStore> DiskObjStore<V> {
       let encoded = self.codec.borrow_mut().encode_into(
         data,
         &mut comp_buf[..raw_len],
-        profile,
-        cond.high_entropy_hint,
-        &policy,
-        None,
+        EncodeOpts {
+          tier: profile,
+          inherited_high_entropy: cond.high_entropy_hint,
+          policy: &policy,
+          dict: None,
+        },
       );
       match encoded {
         Ok(enc) => {

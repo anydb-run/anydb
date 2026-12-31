@@ -24,7 +24,7 @@ use log::warn;
 #[cfg(not(feature = "quic-mtls"))]
 use super::super::rpc::ec_pool_endpoint_for;
 #[cfg(feature = "quic-mtls")]
-use super::super::rpc::peer_handshake_timeout;
+use super::super::rpc::{peer_handshake_timeout, with_obj_rpc_streams};
 use super::{
   super::rpc::{PeerObjRpcConn, PeerRpcSecurity, connect_and_describe_peer, wait::sleep_stop},
   control::validate_drive_path_li,
@@ -109,8 +109,11 @@ pub(super) fn make_disconnected_peer_conn(
   #[cfg(feature = "quic-mtls")]
   {
     let effective_timeout = peer_handshake_timeout(addr);
-    let mut transport =
-      PeerTransportCfg::from_resolved(core_idx, sec.peer_mtls, DEFAULT_PEER_ALPN)?;
+    let mut transport = with_obj_rpc_streams(PeerTransportCfg::from_resolved(
+      core_idx,
+      sec.peer_mtls,
+      DEFAULT_PEER_ALPN,
+    )?);
     transport.plain_cfg = transport
       .plain_cfg
       .with_handshake_timeout(effective_timeout);
@@ -144,9 +147,19 @@ pub(super) fn make_disconnected_peer_conn(
   }
 }
 
+fn is_remote_drive(store: &NodeObjDrive) -> bool {
+  match store {
+    NodeObjDrive::Local(_) => false,
+    NodeObjDrive::Remote(_) => true,
+    #[cfg(feature = "quic-mtls")]
+    NodeObjDrive::RemotePeer(_) => true,
+  }
+}
+
 /// Resolves persisted `PTOP` drive locators into live local or remote `NodeObjDrive` handles.
 pub(super) struct PoolDriveResolver {
   local_by_uuid: RefCell<HashMap<[u8; 16], LocalDiskObj>>,
+  remote_by_uuid: HashMap<[u8; 16], NodeObjDrive>,
   allowed_root_li: Vec<PathBuf>,
   peer_conns: RefCell<HashMap<SocketAddr, Rc<ObjPeerConn<PlatDriver, PeerObjRpcConn>>>>,
   self_obj_addrs: Vec<SocketAddr>,
@@ -175,6 +188,7 @@ impl PoolDriveResolver {
     }
     Self {
       local_by_uuid: RefCell::new(local_by_uuid),
+      remote_by_uuid: HashMap::new(),
       allowed_root_li: allowed_root_li_from_cfg(cfg),
       peer_conns: RefCell::new(conn_map),
       self_obj_addrs: self_obj_addrs(cfg),
@@ -184,6 +198,20 @@ impl PoolDriveResolver {
       endpoints: cfg.dir_services.advertise_endpoint_li.clone(),
       stop: stop.clone(),
     }
+  }
+
+  /// Registers already-connected remote drives keyed by `vol_uuid` so `PTOP`
+  /// resolution reuses live peer links even if a node's `remote_addr` changed.
+  pub(super) fn with_remote_drives(
+    mut self,
+    remote_drives: impl IntoIterator<Item = ([u8; 16], NodeObjDrive)>,
+  ) -> Self {
+    for (uuid, store) in remote_drives {
+      if uuid != [0; 16] && is_remote_drive(&store) {
+        self.remote_by_uuid.insert(uuid, store);
+      }
+    }
+    self
   }
 
   fn is_local_owner(&self, loc: &DriveLocator) -> bool {
@@ -282,10 +310,13 @@ impl PoolDriveResolver {
 
   async fn resolve_drive(&self, desc: &TopoDriveDesc) -> PoolResult<NodeObjDrive> {
     let uuid = desc.locator.vol_uuid;
-    if uuid != [0; 16]
-      && let Some(local) = self.local_by_uuid.borrow().get(&uuid).cloned()
-    {
-      return Ok(NodeObjDrive::Local(local));
+    if uuid != [0; 16] {
+      if let Some(local) = self.local_by_uuid.borrow().get(&uuid).cloned() {
+        return Ok(NodeObjDrive::Local(local));
+      }
+      if let Some(remote) = self.remote_by_uuid.get(&uuid).cloned() {
+        return Ok(remote);
+      }
     }
     if !desc.locator.local_path.is_empty() && self.is_local_owner(&desc.locator) {
       return self.open_local_by_path(desc).await;

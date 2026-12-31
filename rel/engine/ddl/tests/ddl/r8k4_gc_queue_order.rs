@@ -409,7 +409,8 @@ fn r8k4_mid_drain_cancel_stops_without_losing_the_rest() -> TestResult {
         .await?;
     }
     let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
-    let (cancel_kv, cancel_abort) = AbortAfterScan::new(kv.clone(), 3);
+    // `kv_barrier_floor` now uses `KvStore::scan` (LATEST), adding one store scan before task 1 runs.
+    let (cancel_kv, cancel_abort) = AbortAfterScan::new(kv.clone(), 4);
     let cancelled = queue
       .drain_routed(
         GcRoute {

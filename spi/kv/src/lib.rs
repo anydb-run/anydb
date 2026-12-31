@@ -16,8 +16,8 @@ pub use error::{KvErr, KvResult, kv_err_sqlstate};
 pub use fence::{FenceSet, push_unique_fence};
 pub use gc_lease::{
   GC_LEASE_TAG_BARRIER, GC_LEASE_TAG_LEASE, GC_LEASE_TAG_NODE_GENERATION,
-  GC_LEASE_TAG_SSI_SAFE_POINT, GC_LEASE_TAG_WATERMARK, SYS_GC_LEASE_END, SYS_GC_LEASE_PREFIX,
-  SYS_GC_LEASE_TABLE_ID, scan_gc_lease_floor,
+  GC_LEASE_TAG_SSI_SAFE_POINT, GC_LEASE_TAG_WATERMARK, GcLeaseFloorState, SYS_GC_LEASE_END,
+  SYS_GC_LEASE_PREFIX, SYS_GC_LEASE_TABLE_ID, scan_gc_lease_floor, scan_gc_lease_floor_state,
 };
 pub use store::{CdcSource, KvStore, KvTxn};
 pub use types::{

@@ -26,10 +26,10 @@ use crate::{
 };
 
 /// Duration in milliseconds added beyond a fixed read timestamp when persisting
-/// a durable reservation ceiling. Kept small so legitimate cross-node clock skew
-/// under `HlcClock::DEFAULT_MAX_DRIFT_MS` (`500ms`) does not trip drift limits
-/// when a successor inherits the reserved bound.
-pub const READ_RESERVE_MS: u64 = 8;
+/// a durable reservation ceiling. Kept at `100ms` (well under
+/// `HlcClock::DEFAULT_MAX_DRIFT_MS = 500ms`) so snapshot reads coalesce without
+/// triggering a durable EC read-guard write every few milliseconds.
+pub const READ_RESERVE_MS: u64 = 100;
 const LATEST: HlcTs = HlcTs::new(u64::MAX, u32::MAX);
 const MAX_RETIRED_READER: usize = 4096;
 
@@ -360,7 +360,7 @@ impl<O, D, C> ShardMgr<O, D, C> {
     if now_ms >= lease.expire_ms {
       return Err(ShardErr::LeaseExpired(lease.shard));
     }
-    if held.read.floor_uncertain.get() {
+    if held.read.floor_uncertain.get() && !held.read.guard_in_flight() {
       return Err(held.read.transient("unconfirmed read floor"));
     }
     let floor = held.read.effective_floor();
@@ -415,7 +415,7 @@ impl<O, D, C> ShardMgr<O, D, C> {
     if now_ms >= lease.expire_ms {
       return Err(ShardErr::LeaseExpired(lease.shard));
     }
-    if held.read.floor_uncertain.get() {
+    if held.read.floor_uncertain.get() && !held.read.guard_in_flight() {
       return Err(held.read.transient("unconfirmed read floor"));
     }
     let floor = held.read.effective_floor();

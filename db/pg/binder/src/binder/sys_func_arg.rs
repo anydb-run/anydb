@@ -36,7 +36,17 @@ impl PgSysFunc {
       (Self::FormatType, _) => &["type_oid", "typemod"],
       (Self::PgEncodingToChar, _) => &["encoding"],
       (Self::PgTablespaceLocation, _) => &["tablespace_oid"],
-      (Self::QuoteIdent | Self::QuoteLiteral | Self::ToRegclass, _) => &["str"],
+      (
+        Self::QuoteIdent
+        | Self::QuoteLiteral
+        | Self::ToRegclass
+        | Self::ToRegtype
+        | Self::ToRegproc
+        | Self::ToRegprocedure
+        | Self::ToRegrole
+        | Self::ToRegnamespace,
+        _,
+      ) => &["str"],
       (Self::HasTablePrivilege, 2) => &["table", "privilege"],
       (Self::HasColumnPrivilege, 3) => &["table", "column", "privilege"],
       (Self::HasDatabasePrivilege, 2) => &["database", "privilege"],

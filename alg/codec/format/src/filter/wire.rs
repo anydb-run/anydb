@@ -2,14 +2,14 @@
 
 use core::{cmp::Ordering, mem::size_of};
 
-use xor_filter::RangeDigestRef;
+use xor_filter::{DEFAULT_BITS_PER_KEY, Desc, FastLocalBloomBuilder, RangeDigestRef};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
   byteorder::little_endian::{U16, U32},
 };
 
 use super::{
-  FilterKeyDomain,
+  FilterKeyDomain, FilterPolicy, SMALL_FILTER_KEY_LIMIT, SstFilterBuilder,
   section::{
     FilterKind, OwnedChunk, decode_filter_section, decode_filter_section_owned,
     decode_range_digest, decode_range_digest_owned, encode_filter_section, encode_range_digest,
@@ -601,4 +601,91 @@ fn read_len_prefixed<'a>(buf: &'a [u8], pos: &mut usize) -> FormatResult<&'a [u8
   };
   *pos += 4 + len;
   Ok(slice)
+}
+
+impl SstFilterBuilder {
+  /// Returns an O(1), never-underestimating upper bound on the encoded `AFLT`
+  /// frame bytes after appending one more key of `key_len` bytes and finishing.
+  pub fn projected_encoded_bytes(&self, key_len: usize) -> u64 {
+    let empty_frame = (FILTER_HEADER_LEN + FILTER_CRC_LEN) as u64;
+    if matches!(self.policy, FilterPolicy::Omit) {
+      return empty_frame;
+    }
+    let new_chunk_keys = self.hash_buf.len().saturating_add(1);
+    if self.small_sst_omit
+      && self.chunks.is_empty()
+      && new_chunk_keys < self.chunk_keys
+      && new_chunk_keys < SMALL_FILTER_KEY_LIMIT
+    {
+      return empty_frame;
+    }
+
+    let first_key_len = if self.has_chunk_key {
+      self.chunk_first.len()
+    } else {
+      key_len
+    };
+    let total_chunks = self.chunks.len().saturating_add(1);
+    let header_and_table = (FILTER_HEADER_LEN as u64)
+      .saturating_add((total_chunks as u64).saturating_mul(4))
+      .saturating_add(FILTER_CRC_LEN as u64);
+    let bounds_bytes = 4_u64
+      .saturating_add(first_key_len as u64)
+      .saturating_add(4)
+      .saturating_add(key_len as u64);
+    let sec_bytes = worst_case_section_bytes(self.policy, new_chunk_keys);
+    let range_bytes = if self.range_max_len == 0 {
+      0_u64
+    } else {
+      let limit = key_len.min(self.range_max_len as usize);
+      let added_prefixes = if limit == 0 {
+        usize::from(!self.has_chunk_key)
+      } else {
+        (usize::BITS - limit.leading_zeros()) as usize
+      };
+      let max_hashes = self.prefix_hashes.len().saturating_add(added_prefixes);
+      if max_hashes == 0 {
+        1
+      } else {
+        let bloom_bytes = FastLocalBloomBuilder::byte_len_for_keys(max_hashes, DEFAULT_BITS_PER_KEY)
+          .unwrap_or(usize::MAX) as u64;
+        18_u64.saturating_add(bloom_bytes)
+      }
+    };
+
+    header_and_table
+      .saturating_add(self.chunks_body_bytes as u64)
+      .saturating_add(bounds_bytes)
+      .saturating_add(sec_bytes)
+      .saturating_add(range_bytes)
+  }
+}
+
+fn worst_case_section_bytes(policy: FilterPolicy, key_cnt: usize) -> u64 {
+  let bloom_bits = match policy {
+    FilterPolicy::FastLocalBloom { bits_per_key }
+    | FilterPolicy::Bf8 {
+      fallback_bits_per_key: bits_per_key,
+    } => bits_per_key,
+    FilterPolicy::Omit | FilterPolicy::Ribbon { .. } => DEFAULT_BITS_PER_KEY,
+  };
+  let bloom_len =
+    FastLocalBloomBuilder::byte_len_for_keys(key_cnt, bloom_bits).unwrap_or(usize::MAX) as u64;
+  let bloom_sec = 17_u64.saturating_add(bloom_len);
+  if key_cnt < SMALL_FILTER_KEY_LIMIT {
+    return bloom_sec;
+  }
+  match policy {
+    FilterPolicy::Omit => 1,
+    FilterPolicy::FastLocalBloom { .. } => bloom_sec,
+    FilterPolicy::Bf8 { .. } => {
+      let fp_len = Desc::for_size(key_cnt).map_or(usize::MAX, |d| d.fingerprint_len()) as u64;
+      25_u64.saturating_add(fp_len).max(bloom_sec)
+    }
+    FilterPolicy::Ribbon { result_bits } => {
+      let slot_n = (key_cnt as u64).saturating_add((key_cnt as u64 >> 3).max(64));
+      let data_len = slot_n.saturating_mul(u64::from(result_bits)).div_ceil(8);
+      18_u64.saturating_add(data_len).max(bloom_sec)
+    }
+  }
 }

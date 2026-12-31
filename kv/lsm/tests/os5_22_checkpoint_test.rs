@@ -86,8 +86,7 @@ async fn os5_22_lsm_register_reopen_and_release_manifest_checkpoint() -> TestRes
   let sst3 = SstMeta::new(
     3,
     1,
-    built.min_key,
-    built.max_key,
+    (built.min_key, built.max_key),
     built.bytes.len() as u64,
     built.entry_cnt,
     FilterKeyDomain::FullKey,

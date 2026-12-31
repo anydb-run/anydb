@@ -421,9 +421,10 @@ fn anydb_invoke_oversized_locator_rejects_without_row_or_outbox() -> TestResult 
     )
     .await?;
 
-    let big_pk = "p".repeat(20_000);
-    let big_sql = format!("INSERT INTO invoke_locator_item VALUES ('{big_pk}', 'body')");
-    let err = try_exec(&mut sess, &big_sql)
+    // `chr(1)` stays 1 byte per char in `ordkey` (total KV key < 4096 B `MAX_KEY_LEN`),
+    // while JSON escaping (`\u0001`) expands 3,200 chars to >19 KB (> 16 KB inline limit).
+    let big_sql = "INSERT INTO invoke_locator_item VALUES (repeat(chr(1), 3200), 'body')";
+    let err = try_exec(&mut sess, big_sql)
       .await
       .expect_err("oversized locator must fail");
     assert_eq!(err.sqlstate, "54000");

@@ -274,8 +274,7 @@ async fn install_ssts(
     let meta = SstMeta::new(
       sst_id,
       1,
-      built.min_key,
-      built.max_key,
+      (built.min_key, built.max_key),
       built.bytes.len() as u64,
       built.entry_cnt,
       domain,
@@ -536,8 +535,7 @@ async fn publish_sst(
   let meta = SstMeta::new(
     sst_id,
     1,
-    built.min_key.clone(),
-    built.max_key.clone(),
+    (built.min_key.clone(), built.max_key.clone()),
     built.bytes.len() as u64,
     built.entry_cnt,
     writer.key_domain(),

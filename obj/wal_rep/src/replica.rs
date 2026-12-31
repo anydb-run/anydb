@@ -5,7 +5,9 @@ mod extra;
 
 use std::{cell::RefCell, ops::ControlFlow, rc::Rc, time::Duration};
 
-use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjResult, ObjStore, PutCond};
+use anydb_spi_obj::{
+  Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjResult, ObjStore, PutCond,
+};
 use anydb_spi_type::Epoch;
 use hio_ctrl::KeyedCooldown;
 use hio_exec::{timeout, try_now_ns};
@@ -15,8 +17,24 @@ use crate::{
   gc::WalGcState,
   quorum::{KeyGate, race_slice},
   record::{RecordKind, SlotState, StateEntry, WriteVer, blob_key, meta_key},
-  slot::repair_slot_on,
+  slot::{SlotRepair, repair_slot_on},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RepairOutcome {
+  Confirmed,
+  Superseded(StateEntry),
+}
+
+struct RepairCtx<'a> {
+  mkey: &'a ObjKey,
+  bkey: &'a ObjKey,
+  entry: StateEntry,
+  data: Option<&'a [u8]>,
+  quorum: usize,
+  need_quorum: bool,
+  reserve_targets: usize,
+}
 
 const DEFAULT_RESOLVE_BUDGET: Duration = Duration::from_millis(100);
 const DEFAULT_REPLICA_COOLDOWN: Duration = Duration::from_millis(2_500);
@@ -286,31 +304,60 @@ pub(crate) fn next_write_ver(cond: &PutCond, disc: &DiscoverRes, writer: (u64, u
   }
 }
 
+async fn fetch_verified_blob_on<B: ObjStore>(
+  store: B,
+  bkey: ObjKey,
+  checksum: Checksum,
+) -> ObjResult<Vec<u8>> {
+  let obj = store.get(&bkey).await?;
+  checksum.verify(&obj.data)?;
+  Ok(obj.data)
+}
+
 impl<B: ObjStore + Clone> WalRepStore<B> {
+  async fn fetch_verified_blob_batch(
+    &self,
+    batch: OnlineList<B>,
+    preferred: &[usize],
+    bkey: &ObjKey,
+    checksum: Checksum,
+  ) -> ObjResult<Vec<u8>> {
+    self
+      .race_preferred_batches(
+        batch,
+        preferred,
+        |store| fetch_verified_blob_on(store, bkey.clone(), checksum),
+        |_| ControlFlow::Continue(()),
+        "wal committed blob unavailable",
+      )
+      .await
+  }
+
   pub(crate) async fn fetch_verified_blob(
     &self,
     key: &ObjKey,
     entry: StateEntry,
     preferred: &[usize],
   ) -> ObjResult<Vec<u8>> {
-    let (_, online) = self.snapshot_online();
+    let snap = self.snapshot_online_meta();
     let bkey = blob_key(key, entry.ver)?;
-    self
-      .race_preferred_batches(
-        online,
-        preferred,
-        |store| {
-          let bkey = bkey.clone();
-          async move {
-            let obj = store.get(&bkey).await?;
-            entry.checksum.verify(&obj.data)?;
-            Ok(obj.data)
-          }
-        },
-        |_| ControlFlow::Continue(()),
-        "wal committed blob unavailable",
-      )
-      .await
+    let fallback = if snap.skipped_cooled {
+      Some(self.cooled_online_fallback(&snap.online))
+    } else {
+      None
+    };
+    let res = self
+      .fetch_verified_blob_batch(snap.online, preferred, &bkey, entry.checksum)
+      .await;
+    if matches!(res, Err(ObjErr::QuorumUnavailable(_)))
+      && let Some(fb) = fallback
+      && !fb.is_empty()
+    {
+      return self
+        .fetch_verified_blob_batch(fb, preferred, &bkey, entry.checksum)
+        .await;
+    }
+    res
   }
 
   /// Best-effort bounded fan-out of the latest committed state for `key` to all
@@ -328,58 +375,22 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     Ok(())
   }
 
-  pub(crate) async fn repair_committed(
+  async fn repair_batch(
     &self,
-    key: &ObjKey,
-    entry: StateEntry,
-    holders: &[usize],
-    payload: Option<&[u8]>,
-  ) -> ObjResult<()> {
-    let (quorum, online) = self.snapshot_online();
-    let holder_set: HashSet<usize> = holders.iter().copied().collect();
-    let mut confirmed = holders
-      .iter()
-      .filter(|i| online.iter().any(|(idx, _)| idx == *i))
-      .count();
-    let targets: Vec<(usize, B)> = online
-      .into_iter()
-      .filter(|(i, _)| !holder_set.contains(i))
-      .collect();
-    if targets.is_empty() {
-      return if confirmed >= quorum {
-        Ok(())
-      } else {
-        Err(ObjErr::QuorumUnavailable(
-          "wal quorum unreachable for repair",
-        ))
-      };
-    }
-    if confirmed + targets.len() < quorum {
-      return Err(ObjErr::QuorumUnavailable(
-        "wal quorum unreachable for repair",
-      ));
-    }
-    let need_quorum = confirmed < quorum;
-    let owned_payload = if entry.kind == RecordKind::Live {
-      match payload {
-        Some(bytes) => Some(bytes.to_vec()),
-        None => Some(self.fetch_verified_blob(key, entry, holders).await?),
-      }
-    } else {
-      None
-    };
-
-    let mkey = meta_key(key)?;
-    let bkey = blob_key(key, entry.ver)?;
-    let total = targets.len();
+    batch: &[(usize, B)],
+    ctx: &RepairCtx<'_>,
+    confirmed: &mut usize,
+  ) -> Option<StateEntry> {
+    let total = batch.len();
     let mut done = 0_usize;
-
-    let res = race_slice(
-      &targets,
+    let mut superseded: Option<StateEntry> = None;
+    let _ = race_slice(
+      batch,
       |_, (_, store)| {
-        let mkey = &mkey;
-        let bkey = &bkey;
-        let data = owned_payload.as_deref();
+        let mkey = ctx.mkey;
+        let bkey = ctx.bkey;
+        let entry = ctx.entry;
+        let data = ctx.data;
         async move {
           if let Some(bytes) = data {
             match store
@@ -399,23 +410,111 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       },
       |idx, r| {
         done += 1;
-        self.record_replica_outcome(targets[idx].0, &r);
-        if matches!(r, Ok(true)) {
-          confirmed += 1;
-          if need_quorum && confirmed >= quorum {
-            return ControlFlow::Break(true);
+        self.record_replica_outcome(batch[idx].0, &r);
+        match r {
+          Ok(SlotRepair::Confirmed) => {
+            *confirmed += 1;
+            if ctx.need_quorum && *confirmed >= ctx.quorum {
+              return ControlFlow::Break(());
+            }
           }
+          Ok(SlotRepair::Superseded(newer)) => {
+            if superseded.is_none_or(|cur| newer.ver > cur.ver) {
+              superseded = Some(newer);
+            }
+            return ControlFlow::Break(());
+          }
+          Ok(SlotRepair::Unconfirmed) | Err(_) => {}
         }
-        if need_quorum && confirmed + (total - done) < quorum {
-          return ControlFlow::Break(false);
+        if ctx.need_quorum && *confirmed + (total - done) + ctx.reserve_targets < ctx.quorum {
+          return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
       },
     )
     .await;
+    superseded
+  }
 
-    if !need_quorum || res == Some(true) {
-      Ok(())
+  pub(crate) async fn repair_committed(
+    &self,
+    key: &ObjKey,
+    entry: StateEntry,
+    holders: &[usize],
+    payload: Option<&[u8]>,
+  ) -> ObjResult<RepairOutcome> {
+    let snap = self.snapshot_online_meta();
+    let (quorum, online, skipped_cooled) = (snap.quorum, snap.online, snap.skipped_cooled);
+    let holder_set: HashSet<usize> = holders.iter().copied().collect();
+    let mut confirmed = online
+      .iter()
+      .filter(|(idx, _)| holder_set.contains(idx))
+      .count();
+    let targets: Vec<(usize, B)> = online
+      .iter()
+      .filter(|(idx, _)| !holder_set.contains(idx))
+      .cloned()
+      .collect();
+    let cooled = if skipped_cooled {
+      self.cooled_online_fallback(&online)
+    } else {
+      Vec::new()
+    };
+    let need_quorum = confirmed < quorum;
+    if targets.is_empty() && (!need_quorum || cooled.is_empty()) {
+      return if !need_quorum {
+        Ok(RepairOutcome::Confirmed)
+      } else {
+        Err(ObjErr::QuorumUnavailable(
+          "wal quorum unreachable for repair",
+        ))
+      };
+    }
+    if need_quorum && confirmed + targets.len() + cooled.len() < quorum {
+      return Err(ObjErr::QuorumUnavailable(
+        "wal quorum unreachable for repair",
+      ));
+    }
+    let fetched_payload = if entry.kind == RecordKind::Live && payload.is_none() {
+      Some(self.fetch_verified_blob(key, entry, holders).await?)
+    } else {
+      None
+    };
+    let data = if entry.kind == RecordKind::Live {
+      payload.or(fetched_payload.as_deref())
+    } else {
+      None
+    };
+
+    let mkey = meta_key(key)?;
+    let bkey = blob_key(key, entry.ver)?;
+    let ctx = RepairCtx {
+      mkey: &mkey,
+      bkey: &bkey,
+      entry,
+      data,
+      quorum,
+      need_quorum,
+      reserve_targets: cooled.len(),
+    };
+    if !targets.is_empty()
+      && let Some(newer) = self.repair_batch(&targets, &ctx, &mut confirmed).await
+    {
+      return Ok(RepairOutcome::Superseded(newer));
+    }
+    if need_quorum && confirmed < quorum && !cooled.is_empty() && confirmed + cooled.len() >= quorum
+    {
+      let fb_ctx = RepairCtx {
+        reserve_targets: 0,
+        ..ctx
+      };
+      if let Some(newer) = self.repair_batch(&cooled, &fb_ctx, &mut confirmed).await {
+        return Ok(RepairOutcome::Superseded(newer));
+      }
+    }
+
+    if !need_quorum || confirmed >= quorum {
+      Ok(RepairOutcome::Confirmed)
     } else {
       Err(ObjErr::QuorumUnavailable("wal quorum repair failed"))
     }

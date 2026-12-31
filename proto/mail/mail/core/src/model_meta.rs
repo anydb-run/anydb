@@ -138,26 +138,6 @@ pub const TRIGGER_KIND_FOLLOWUP: u8 = 3;
 /// Verification trigger kind: initial binding fast-window check.
 pub const TRIGGER_KIND_BINDING: u8 = 4;
 
-/// 16-bucket distributed DNS verification due queue (`mail_verify_queue`, id 57).
-#[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
-#[rel_table(
-  id = 57,
-  name = "mail_verify_queue",
-  shard_by = "bucket_id",
-  pk = ["due_ms", "tenant_id", "domain_id"],
-  cdc = "none",
-  write_policy = "control_plane_only"
-)]
-pub struct MailVerifyQueueRecord {
-  /// Hash bucket (`0..16`) derived from `domain_id`.
-  pub bucket_id: u8,
-  /// Due check timestamp in milliseconds (always `> 0`; `next_check_ms == 0` is never enqueued).
-  pub due_ms: u64,
-  /// Owning tenant identifier.
-  pub tenant_id: u64,
-  /// Target domain identifier.
-  pub domain_id: u64,
-}
-
-/// Static schema descriptor for `mail_verify_queue` (id 57).
-pub const MAIL_VERIFY_QUEUE_SCHEMA: TableSchema = MailVerifyQueueRecord::SCHEMA;
+pub use anydb_rel_sys::mail_verify::{
+  MAIL_VERIFY_QUEUE_SCHEMA, MailVerifyQueueRecord, MailVerifyQueueRecordKey,
+};

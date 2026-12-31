@@ -4,6 +4,7 @@ use core::{cmp::Ordering, mem};
 use std::borrow::Cow;
 
 use eliasfano::estimate_bytes;
+use icode::varint::varint_len;
 use prefix_block::{
   Block, BlockBuilder as PrefixBuilder, Cursor as PrefixCursor, DEFAULT_RESTART_INTERVAL,
   ScanState as PrefixScanState,
@@ -200,8 +201,9 @@ impl BlockBuilder {
     let new_restart_cnt = entry_n
       .checked_add(1)?
       .div_ceil(DEFAULT_RESTART_INTERVAL as usize);
+    let u16_restarts = new_restart_cnt.checked_mul(2)?;
     let restart_bytes = if new_data_len <= u16::MAX as usize {
-      new_restart_cnt.checked_mul(2)?
+      u16_restarts
     } else {
       let is_restart = entry_n.is_multiple_of(DEFAULT_RESTART_INTERVAL as usize);
       let max_off = if is_restart {
@@ -209,11 +211,59 @@ impl BlockBuilder {
       } else {
         self.last_restart_off
       };
-      estimate_bytes(new_restart_cnt, max_off as u64)
+      let ef_restarts = estimate_bytes(new_restart_cnt, max_off as u64);
+      if data_len <= u16::MAX as usize {
+        // Prefix sharing can still keep actual entry data within `u16::MAX`.
+        ef_restarts.max(u16_restarts)
+      } else {
+        ef_restarts
+      }
     };
     new_data_len
       .checked_add(restart_bytes)?
       .checked_add(PREFIX_BLOCK_FOOTER_LEN)
+  }
+
+  /// Worst-case encoded SST data block bytes (including `BlockHeader` and CRC32C)
+  /// for a single-entry block, using saturating `u64` arithmetic.
+  pub fn single_entry_worst_case_block_bytes(
+    key_len: usize,
+    kind: EntryKind,
+    val_len: usize,
+  ) -> u64 {
+    let key_u64 = key_len as u64;
+    let block_val_len = match kind {
+      EntryKind::Delete => 1_u64,
+      EntryKind::Put => 1_u64.saturating_add(val_len as u64),
+    };
+    let data_len = 1_u64
+      .saturating_add(varint_len(key_u64) as u64)
+      .saturating_add(varint_len(block_val_len) as u64)
+      .saturating_add(key_u64)
+      .saturating_add(block_val_len);
+    let restart_bytes = if data_len <= u64::from(u16::MAX) {
+      2_u64
+    } else {
+      estimate_bytes(1, 0) as u64
+    };
+    data_len
+      .saturating_add(restart_bytes)
+      .saturating_add(PREFIX_BLOCK_FOOTER_LEN as u64)
+      .saturating_add(BLOCK_HEADER_LEN as u64 + 4)
+  }
+
+  /// Worst-case uncompressed encoded block bytes (including `BlockHeader` and CRC32C)
+  /// after appending one entry to the current block.
+  pub fn projected_encoded_bytes(&self, key_len: usize, kind: EntryKind, val_len: usize) -> u64 {
+    if self.is_empty() {
+      return Self::single_entry_worst_case_block_bytes(key_len, kind, val_len);
+    }
+    match self.projected_raw_len(key_len, kind, val_len) {
+      Some(raw_len) => (raw_len as u64).saturating_add(BLOCK_HEADER_LEN as u64 + 4),
+      None => (self.estimated_size() as u64).saturating_add(
+        Self::single_entry_worst_case_block_bytes(key_len, kind, val_len),
+      ),
+    }
   }
 
   /// Returns `true` when appending the entry would exceed the raw block limit.

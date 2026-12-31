@@ -1,10 +1,12 @@
 //! Plan recognition, limit resolution, and point-probe extraction.
 
 use anydb_catalog::IndexMeta;
-use anydb_plan::{BoundValue, CatalogView, StmtKind};
+use anydb_exec::default_null_order;
+use anydb_plan::{BoundValue, CatalogView, ProjectItem, SortKey, StmtKind};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::IndexState;
 use anydb_spi_tenant::TenantPlaneSpi;
+use anydb_sql_ir::NullOrder;
 
 use super::super::{prelude::*, *};
 
@@ -28,6 +30,7 @@ pub(crate) struct PointSelectFastPlan {
   pub(super) pk_probe: Option<super::pk_probe::PkProbePlan>,
   pub(super) unique_probe_li: Vec<super::pk_probe::UniqueProbePlan>,
   pub(super) direct_flat: Option<super::autocommit::DirectFlatPlan>,
+  pub(crate) pk_sort_desc: Option<bool>,
   pub limit: Option<LimitArg>,
   pub inner_limit: Option<LimitArg>,
   pub offset: Option<LimitArg>,
@@ -49,71 +52,78 @@ impl fmt::Debug for PointSelectFastPlan {
 /// A `Param` leaf may only reference a bound literal or query parameter. A
 /// subquery, outer, aggregate or window slot is produced by the executor and
 /// reads as `NULL` when evaluated without its runtime host.
-pub(crate) fn plain_pred(plan: &PlanRef<'_>, expr: ExprId, depth: u32) -> bool {
-  if depth > 64 {
-    return false;
-  }
-  match plan.expr.node(expr) {
-    Some(
-      ExprNode::Null
-      | ExprNode::Bool(_)
-      | ExprNode::Int1(_)
-      | ExprNode::Uint1(_)
-      | ExprNode::Int2(_)
-      | ExprNode::Uint2(_)
-      | ExprNode::Int4(_)
-      | ExprNode::Uint4(_)
-      | ExprNode::Int8(_)
-      | ExprNode::Uint8(_)
-      | ExprNode::Int128(_)
-      | ExprNode::Uint128(_)
-      | ExprNode::Float4(_)
-      | ExprNode::Float8(_)
-      | ExprNode::Text(_)
-      | ExprNode::Bytea(_)
-      | ExprNode::Uuid(_)
-      | ExprNode::Column(_),
-    ) => true,
-    Some(ExprNode::Param(slot)) => matches!(
-      plan.slot_li.get(*slot as usize),
-      Some(Slot::Literal(_) | Slot::Param(_))
-    ),
-    Some(ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg)) => {
-      plain_pred(plan, *arg, depth.saturating_add(1))
-    }
-    Some(
-      ExprNode::Binary { left, right, .. }
-      | ExprNode::And(left, right)
-      | ExprNode::Or(left, right)
-      | ExprNode::IsDistinct { left, right, .. },
-    ) => {
-      plain_pred(plan, *left, depth.saturating_add(1))
-        && plain_pred(plan, *right, depth.saturating_add(1))
-    }
-    Some(ExprNode::Coalesce(range)) => plan.expr.arg_slice(range.clone()).is_some_and(|arg_li| {
-      arg_li
-        .iter()
-        .all(|arg| plain_pred(plan, *arg, depth.saturating_add(1)))
-    }),
-    Some(ExprNode::FuncCall { id, arg_li }) => {
-      let Some(arg_li) = plan.expr.arg_slice(arg_li.clone()) else {
-        return false;
-      };
-      let shape_ok = match id {
-        FuncId::ArrayAnyOp => {
-          arg_li.len() == 3 && matches!(plan.expr.node(arg_li[2]), Some(ExprNode::Int4(0)))
+pub(crate) fn plain_pred(plan: &PlanRef<'_>, expr: ExprId) -> bool {
+  let mut cur = Some(expr);
+  let mut stack = Vec::new();
+  while let Some(id) = cur.take().or_else(|| stack.pop()) {
+    match plan.expr.node(id) {
+      Some(
+        ExprNode::Null
+        | ExprNode::Bool(_)
+        | ExprNode::Int1(_)
+        | ExprNode::Uint1(_)
+        | ExprNode::Int2(_)
+        | ExprNode::Uint2(_)
+        | ExprNode::Int4(_)
+        | ExprNode::Uint4(_)
+        | ExprNode::Int8(_)
+        | ExprNode::Uint8(_)
+        | ExprNode::Int128(_)
+        | ExprNode::Uint128(_)
+        | ExprNode::Float4(_)
+        | ExprNode::Float8(_)
+        | ExprNode::Text(_)
+        | ExprNode::Bytea(_)
+        | ExprNode::Uuid(_)
+        | ExprNode::Column(_),
+      ) => {}
+      Some(ExprNode::Param(slot)) => {
+        if !matches!(
+          plan.slot_li.get(*slot as usize),
+          Some(Slot::Literal(_) | Slot::Param(_))
+        ) {
+          return false;
         }
-        FuncId::ArrayAnyEq => arg_li.len() == 2,
-        FuncId::ArrayMake => true,
-        _ => false,
-      };
-      shape_ok
-        && arg_li
-          .iter()
-          .all(|arg| plain_pred(plan, *arg, depth.saturating_add(1)))
+      }
+      Some(ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg)) => {
+        cur = Some(*arg);
+      }
+      Some(
+        ExprNode::Binary { left, right, .. }
+        | ExprNode::And(left, right)
+        | ExprNode::Or(left, right)
+        | ExprNode::IsDistinct { left, right, .. },
+      ) => {
+        cur = Some(*left);
+        stack.push(*right);
+      }
+      Some(ExprNode::Coalesce(range)) => {
+        let Some(arg_li) = plan.expr.arg_slice(range.clone()) else {
+          return false;
+        };
+        stack.extend(arg_li.iter().copied().rev());
+      }
+      Some(ExprNode::FuncCall { id, arg_li }) => {
+        let Some(arg_li) = plan.expr.arg_slice(arg_li.clone()) else {
+          return false;
+        };
+        let shape_ok = match id {
+          FuncId::ArrayAnyOp => {
+            arg_li.len() == 3 && matches!(plan.expr.node(arg_li[2]), Some(ExprNode::Int4(0)))
+          }
+          FuncId::ArrayAnyEq => arg_li.len() == 2,
+          FuncId::ArrayMake => true,
+          _ => false,
+        };
+        if !shape_ok {
+          return false;
+        }
+        stack.extend(arg_li.iter().copied().rev());
+      }
+      _ => return false,
     }
-    _ => false,
   }
+  true
 }
 
 const fn is_calendar_ty(ty: SqlType) -> bool {
@@ -129,46 +139,55 @@ const fn is_calendar_ty(ty: SqlType) -> bool {
 }
 
 /// Whether evaluating `expr` can consult session time-zone or side effects.
-pub(crate) fn expr_needs_effect(plan: &PlanRef<'_>, expr: ExprId, depth: u32) -> bool {
-  if depth > 64 {
-    return true;
-  }
-  if is_calendar_ty(plan.expr_ty(expr).sql_type) {
-    return true;
-  }
-  let Some(node) = plan.expr.node(expr) else {
-    return false;
-  };
-  let next = depth.saturating_add(1);
-  match node {
-    ExprNode::Cast { arg, to, .. } => is_calendar_ty(*to) || expr_needs_effect(plan, *arg, next),
-    ExprNode::Unary { arg, .. } | ExprNode::Not(arg) => expr_needs_effect(plan, *arg, next),
-    ExprNode::Binary { left, right, .. }
-    | ExprNode::And(left, right)
-    | ExprNode::Or(left, right)
-    | ExprNode::IsDistinct { left, right, .. } => {
-      expr_needs_effect(plan, *left, next) || expr_needs_effect(plan, *right, next)
+pub(crate) fn expr_needs_effect(plan: &PlanRef<'_>, expr: ExprId) -> bool {
+  let mut cur = Some(expr);
+  let mut stack = Vec::new();
+  while let Some(id) = cur.take().or_else(|| stack.pop()) {
+    if is_calendar_ty(plan.expr_ty(id).sql_type) {
+      return true;
     }
-    ExprNode::Param(slot) => matches!(
-      plan.slot_li.get(*slot as usize),
-      Some(Slot::Literal(
-        BoundValue::Date(_) | BoundValue::Timestamp(_) | BoundValue::Interval(_)
-      ))
-    ),
-    ExprNode::Coalesce(range) => plan
-      .expr
-      .arg_slice(range.clone())
-      .is_some_and(|arg_li| arg_li.iter().any(|arg| expr_needs_effect(plan, *arg, next))),
-    ExprNode::FuncCall {
-      id: FuncId::ArrayAnyOp | FuncId::ArrayAnyEq | FuncId::ArrayMake,
-      arg_li,
-    } => plan
-      .expr
-      .arg_slice(arg_li.clone())
-      .is_some_and(|arg_li| arg_li.iter().any(|arg| expr_needs_effect(plan, *arg, next))),
-    ExprNode::FuncCall { .. } => true,
-    _ => false,
+    let Some(node) = plan.expr.node(id) else {
+      continue;
+    };
+    match node {
+      ExprNode::Cast { arg, to, .. } => {
+        if is_calendar_ty(*to) {
+          return true;
+        }
+        cur = Some(*arg);
+      }
+      ExprNode::Unary { arg, .. } | ExprNode::Not(arg) => cur = Some(*arg),
+      ExprNode::Binary { left, right, .. }
+      | ExprNode::And(left, right)
+      | ExprNode::Or(left, right)
+      | ExprNode::IsDistinct { left, right, .. } => {
+        cur = Some(*left);
+        stack.push(*right);
+      }
+      ExprNode::Param(slot) => {
+        if matches!(
+          plan.slot_li.get(*slot as usize),
+          Some(Slot::Literal(
+            BoundValue::Date(_) | BoundValue::Timestamp(_) | BoundValue::Interval(_)
+          ))
+        ) {
+          return true;
+        }
+      }
+      ExprNode::Coalesce(range)
+      | ExprNode::FuncCall {
+        id: FuncId::ArrayAnyOp | FuncId::ArrayAnyEq | FuncId::ArrayMake,
+        arg_li: range,
+      } => {
+        if let Some(arg_li) = plan.expr.arg_slice(range.clone()) {
+          stack.extend(arg_li.iter().copied().rev());
+        }
+      }
+      ExprNode::FuncCall { .. } => return true,
+      _ => {}
+    }
   }
+  false
 }
 
 /// Whether `plan` references any positional or named query parameter slot.
@@ -180,36 +199,38 @@ pub(crate) fn has_slot_param(plan: &PlanRef<'_>) -> bool {
 }
 
 /// Whether every column reference of `expr` addresses the decoded row.
-pub(crate) fn slots_within(ir: &ExprIr<'_>, expr: ExprId, col_cnt: usize, depth: u32) -> bool {
-  if depth > 64 {
-    return false;
-  }
-  match ir.node(expr) {
-    Some(ExprNode::Column(slot)) => (*slot as usize) < col_cnt,
-    Some(ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg)) => {
-      slots_within(ir, *arg, col_cnt, depth.saturating_add(1))
+pub(crate) fn slots_within(ir: &ExprIr<'_>, expr: ExprId, col_cnt: usize) -> bool {
+  let mut cur = Some(expr);
+  let mut stack = Vec::new();
+  while let Some(id) = cur.take().or_else(|| stack.pop()) {
+    match ir.node(id) {
+      Some(ExprNode::Column(slot)) => {
+        if (*slot as usize) >= col_cnt {
+          return false;
+        }
+      }
+      Some(ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg)) => {
+        cur = Some(*arg);
+      }
+      Some(
+        ExprNode::Binary { left, right, .. }
+        | ExprNode::And(left, right)
+        | ExprNode::Or(left, right)
+        | ExprNode::IsDistinct { left, right, .. },
+      ) => {
+        cur = Some(*left);
+        stack.push(*right);
+      }
+      Some(ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. }) => {
+        let Some(arg_li) = ir.arg_slice(range.clone()) else {
+          return false;
+        };
+        stack.extend(arg_li.iter().copied().rev());
+      }
+      _ => {}
     }
-    Some(
-      ExprNode::Binary { left, right, .. }
-      | ExprNode::And(left, right)
-      | ExprNode::Or(left, right)
-      | ExprNode::IsDistinct { left, right, .. },
-    ) => {
-      slots_within(ir, *left, col_cnt, depth.saturating_add(1))
-        && slots_within(ir, *right, col_cnt, depth.saturating_add(1))
-    }
-    Some(ExprNode::Coalesce(range)) => ir.arg_slice(range.clone()).is_some_and(|arg_li| {
-      arg_li
-        .iter()
-        .all(|arg| slots_within(ir, *arg, col_cnt, depth.saturating_add(1)))
-    }),
-    Some(ExprNode::FuncCall { arg_li, .. }) => ir.arg_slice(arg_li.clone()).is_some_and(|arg_li| {
-      arg_li
-        .iter()
-        .all(|arg| slots_within(ir, *arg, col_cnt, depth.saturating_add(1)))
-    }),
-    _ => true,
   }
+  true
 }
 
 fn parse_limit_arg(plan: &PlanRef<'_>, mut expr: ExprId) -> Option<LimitArg> {
@@ -337,6 +358,49 @@ pub(super) enum PointProbe<'a> {
   },
 }
 
+fn validate_pk_sort_keys(
+  plan: &PlanRef<'_>,
+  meta: &TableMeta,
+  projection: &[ColId],
+  pk_li: &[ColId],
+  key_li: &[SortKey],
+  project_item_li: Option<&[ProjectItem]>,
+) -> Option<bool> {
+  if key_li.is_empty() || key_li.len() > pk_li.len() {
+    return None;
+  }
+  let mut first_desc: Option<bool> = None;
+  let mut sort_col_li = Vec::with_capacity(key_li.len());
+  for key in key_li {
+    let cid = match project_item_li {
+      Some(item_li) => {
+        let (slot, _) = unwrap_same_family_slot(plan, key.expr)?;
+        let item = item_li.get(slot)?;
+        unwrap_same_family_col(plan, item.expr, meta, Some(projection))?
+      }
+      None => unwrap_same_family_col(plan, key.expr, meta, Some(projection))?,
+    };
+    let col_meta = meta.column(cid)?;
+    if !col_meta.not_null
+      && key.null_order != NullOrder::Default
+      && key.null_order != default_null_order::<PgDialect>(key.dir)
+    {
+      return None;
+    }
+    let desc = key.dir == SortDir::Desc;
+    match first_desc {
+      Some(expected) if expected != desc => return None,
+      Some(_) => {}
+      None => first_desc = Some(desc),
+    }
+    sort_col_li.push(cid);
+  }
+  if !pk_li.iter().take(sort_col_li.len()).eq(sort_col_li.iter()) {
+    return None;
+  }
+  first_desc
+}
+
 pub(super) fn resolve_point_probe<'a>(
   plan_ref: &PlanRef<'_>,
   fast: &'a PointSelectFastPlan,
@@ -344,7 +408,10 @@ pub(super) fn resolve_point_probe<'a>(
   now_micro: i64,
 ) -> Option<PointProbe<'a>> {
   if let Some(pk_probe) = &fast.pk_probe {
-    let keys = pk_probe.resolve(plan_ref, slot, now_micro)?;
+    let mut keys = pk_probe.resolve(plan_ref, slot, now_micro)?;
+    if let Some(desc) = fast.pk_sort_desc {
+      keys.sort(desc);
+    }
     return Some(PointProbe::Pk(keys));
   }
   for probe in &fast.unique_probe_li {
@@ -381,7 +448,7 @@ impl PointSelectFastPlan {
     let root = plan.root();
     // Walk only the reachable root chain so unreachable dead nodes never
     // disqualify a valid point lookup.
-    let (project_id, limit, offset) = match plan.node(root)? {
+    let (after_limit_id, limit, offset) = match plan.node(root)? {
       PlanNode::Limit {
         input,
         limit,
@@ -403,10 +470,14 @@ impl PointSelectFastPlan {
       }
       _ => (root, None, None),
     };
+    let (project_id, outer_sort_keys) = match plan.node(after_limit_id)? {
+      PlanNode::Sort { input, key_li } => (*input, Some(key_li.clone())),
+      _ => (after_limit_id, None),
+    };
     let PlanNode::Project { input, item_li } = plan.node(project_id)? else {
       return None;
     };
-    let (mut cur_id, inner_limit) = match plan.node(*input)? {
+    let (after_inner_limit_id, inner_limit) = match plan.node(*input)? {
       PlanNode::Limit {
         input: next,
         limit: lim,
@@ -428,6 +499,13 @@ impl PointSelectFastPlan {
         (*next, inner)
       }
       _ => (*input, None),
+    };
+    let (mut cur_id, inner_sort_keys) = match plan.node(after_inner_limit_id)? {
+      PlanNode::Sort {
+        input: next,
+        key_li,
+      } => (*next, Some(key_li.clone())),
+      _ => (after_inner_limit_id, None),
     };
     let mut pred_li = Vec::new();
     let mut depth = 0_u32;
@@ -474,12 +552,14 @@ impl PointSelectFastPlan {
     let item_li = plan
       .project_item_li
       .get(item_li.start as usize..item_li.end as usize)?;
-    if item_li.is_empty() {
+    let visible_cnt = plan.output_li().len();
+    if visible_cnt == 0 || visible_cnt > item_li.len() {
       return None;
     }
-    let mut project_slot_li = Vec::with_capacity(item_li.len());
+    let visible_item_li = &item_li[..visible_cnt];
+    let mut project_slot_li = Vec::with_capacity(visible_item_li.len());
     let mut all_column = true;
-    for item in item_li {
+    for item in visible_item_li {
       match plan_ref.expr.node(item.expr) {
         Some(ExprNode::Column(slot)) => {
           let slot = *slot as usize;
@@ -489,8 +569,8 @@ impl PointSelectFastPlan {
           project_slot_li.push(slot);
         }
         Some(_)
-          if plain_pred(&plan_ref, item.expr, 0)
-            && slots_within(&plan_ref.expr, item.expr, col_cnt, 0) =>
+          if plain_pred(&plan_ref, item.expr)
+            && slots_within(&plan_ref.expr, item.expr, col_cnt) =>
         {
           all_column = false;
         }
@@ -500,7 +580,7 @@ impl PointSelectFastPlan {
     let item_expr_li: Option<Vec<ExprId>> = if all_column {
       None
     } else {
-      Some(item_li.iter().map(|item| item.expr).collect())
+      Some(visible_item_li.iter().map(|item| item.expr).collect())
     };
     if all_column {
       project_slot_li.shrink_to_fit();
@@ -511,10 +591,10 @@ impl PointSelectFastPlan {
       pred_li.push(extra);
     }
     if pred_li.is_empty()
-      || !pred_li.iter().all(|expr| plain_pred(&plan_ref, *expr, 0))
+      || !pred_li.iter().all(|expr| plain_pred(&plan_ref, *expr))
       || !pred_li
         .iter()
-        .all(|expr| slots_within(&plan_ref.expr, *expr, col_cnt, 0))
+        .all(|expr| slots_within(&plan_ref.expr, *expr, col_cnt))
     {
       return None;
     }
@@ -526,17 +606,62 @@ impl PointSelectFastPlan {
     {
       return None;
     }
-    let has_pk = pk_col_li(meta).is_some();
+    let pk_li = pk_col_li(meta);
+    let outer_sort_desc = match outer_sort_keys {
+      Some(range) => {
+        let pk_li = pk_li?;
+        let key_slice = plan
+          .sort_key_li
+          .get(range.start as usize..range.end as usize)?;
+        Some(validate_pk_sort_keys(
+          &plan_ref,
+          meta,
+          &projection,
+          pk_li,
+          key_slice,
+          Some(item_li),
+        )?)
+      }
+      None => None,
+    };
+    let inner_sort_desc = match inner_sort_keys {
+      Some(range) => {
+        let pk_li = pk_li?;
+        let key_slice = plan
+          .sort_key_li
+          .get(range.start as usize..range.end as usize)?;
+        Some(validate_pk_sort_keys(
+          &plan_ref,
+          meta,
+          &projection,
+          pk_li,
+          key_slice,
+          None,
+        )?)
+      }
+      None => None,
+    };
+    let pk_sort_desc = match (outer_sort_desc, inner_sort_desc) {
+      (Some(outer), Some(inner)) => {
+        if outer != inner {
+          return None;
+        }
+        Some(outer)
+      }
+      (Some(desc), None) | (None, Some(desc)) => Some(desc),
+      (None, None) => None,
+    };
+    let has_pk = pk_li.is_some();
     let unique_index_li = eligible_unique_index_li(meta);
     if !has_pk && unique_index_li.is_empty() {
       return None;
     }
     let needs_effect = pred_li
       .iter()
-      .any(|expr| expr_needs_effect(&plan_ref, *expr, 0))
+      .any(|expr| expr_needs_effect(&plan_ref, *expr))
       || item_expr_li
         .as_ref()
-        .is_some_and(|li| li.iter().any(|expr| expr_needs_effect(&plan_ref, *expr, 0)));
+        .is_some_and(|li| li.iter().any(|expr| expr_needs_effect(&plan_ref, *expr)));
     let has_param = has_slot_param(&plan_ref);
     let store = TableStore::new(meta.clone(), handle_col(meta)).ok()?;
     let is_identity_project = project_slot_li.len() == col_cnt
@@ -549,12 +674,19 @@ impl PointSelectFastPlan {
     } else {
       None
     };
-    let unique_probe_li = unique_index_li
-      .iter()
-      .filter_map(|idx| {
-        super::pk_probe::UniqueProbePlan::build(&plan_ref, &pred_li, meta, &projection, idx)
-      })
-      .collect::<Vec<_>>();
+    if pk_sort_desc.is_some() && pk_probe.is_none() {
+      return None;
+    }
+    let unique_probe_li = if pk_sort_desc.is_some() {
+      Vec::new()
+    } else {
+      unique_index_li
+        .iter()
+        .filter_map(|idx| {
+          super::pk_probe::UniqueProbePlan::build(&plan_ref, &pred_li, meta, &projection, idx)
+        })
+        .collect::<Vec<_>>()
+    };
     let pred_covered_by_pk = has_pk
       && pk_probe
         .as_ref()
@@ -580,6 +712,7 @@ impl PointSelectFastPlan {
       pk_probe,
       unique_probe_li,
       direct_flat,
+      pk_sort_desc,
       limit,
       inner_limit,
       offset,

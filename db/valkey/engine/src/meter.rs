@@ -145,24 +145,31 @@ impl<const MANUAL: bool> Meter<MANUAL> {
   }
 }
 
+/// Reads the monotonic clock via vDSO (`CLOCK_MONOTONIC`) instead of
+/// `CLOCK_THREAD_CPUTIME_ID`, avoiding kernel syscalls on each poll boundary.
+/// Under single-core cooperative scheduling, no other task runs within a
+/// synchronous `Future::poll()` window, so monotonic deltas capture active
+/// execution while excluding `.await` suspension intervals.
 #[inline]
-fn thread_ns() -> u64 {
-  let ts = clock_gettime(ClockId::ThreadCPUTime);
+fn monotonic_ns() -> u64 {
+  let ts = clock_gettime(ClockId::Monotonic);
   (ts.tv_sec as u64)
     .saturating_mul(1_000_000_000)
     .saturating_add(ts.tv_nsec as u64)
 }
 
-/// Poll boundaries exclude socket waits, storage waits and unrelated futures.
+/// Accumulates synchronous poll execution time via single-core cooperative
+/// vDSO monotonic timestamps, excluding socket waits, storage waits, and
+/// unrelated futures across `.await` boundaries.
 pub(crate) async fn cpu_time<T>(future: impl Future<Output = T>, total: &mut u64) -> T {
   if !METERING_ENABLED {
     return future.await;
   }
   let mut future = pin!(future);
   poll_fn(|cx| {
-    let start = thread_ns();
+    let start = monotonic_ns();
     let poll = future.as_mut().poll(cx);
-    *total = total.saturating_add(thread_ns().saturating_sub(start));
+    *total = total.saturating_add(monotonic_ns().saturating_sub(start));
     poll
   })
   .await

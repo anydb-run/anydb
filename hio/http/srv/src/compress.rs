@@ -343,17 +343,14 @@ pub(crate) async fn encode_buf_async(
     return Err(raw);
   };
   let input = raw.as_slice().to_vec();
-  let Ok(handle) = try_spawn_blocking(move || match encode_slice_into(key, &input) {
-    Some(out) => Ok(out),
-    None => Err(input),
-  }) else {
+  let Ok(handle) = try_spawn_blocking(move || encode_slice_into(key, &input)) else {
     return encode_buf(raw, encoding, cfg);
   };
-  drop(raw);
+  // Keep `raw` alive until offload succeeds so worker panic or shutdown never
+  // truncates the response to an empty buffer.
   match handle.await {
-    Ok(Ok(out)) => Ok(LocalBuf::from_vec(out)),
-    Ok(Err(input)) => Err(LocalBuf::from_vec(input)),
-    Err(_) => Err(LocalBuf::new()),
+    Ok(Some(out)) => Ok(LocalBuf::from_vec(out)),
+    Ok(None) | Err(_) => Err(raw),
   }
 }
 
@@ -691,4 +688,37 @@ fn content_type_skip(header_li: &HeaderLi) -> bool {
 /// Ensures the head varies on `Accept-Encoding`, merging an existing field.
 pub(crate) fn vary_accept_encoding(header_li: &mut HeaderLi) {
   vary_header_li(header_li, "accept-encoding");
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod test_support {
+  use super::*;
+
+  /// Exposes `COMPRESS_OFFLOAD_MIN_LEN` for integration tests.
+  pub const OFFLOAD_MIN_LEN: usize = COMPRESS_OFFLOAD_MIN_LEN;
+
+  /// Invokes `encode_buf_async` for offload-failure integration tests.
+  pub async fn encode_buf_async_for_test(
+    raw: LocalBuf,
+    encoding: Encoding,
+    cfg: CompressCfg,
+  ) -> Result<LocalBuf, LocalBuf> {
+    encode_buf_async(raw, encoding, cfg).await
+  }
+
+  /// Invokes `compress_body_async` with `200 OK` for offload-failure integration tests.
+  pub async fn compress_body_async_for_test(
+    header_li: &mut HeaderLi,
+    raw: LocalBuf,
+    cfg: CompressCfg,
+    encoding: Encoding,
+  ) -> LocalBuf {
+    let comp = RespCompress {
+      cfg,
+      accept: Some(encoding),
+      no_compress: false,
+    };
+    compress_body_async(StatusCode::OK, false, header_li, raw, comp).await
+  }
 }

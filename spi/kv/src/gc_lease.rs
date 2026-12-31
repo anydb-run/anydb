@@ -35,6 +35,17 @@ const NODE_ID_LEN: usize = 8;
 /// Maximum rows fetched per page of one floor scan.
 const LEASE_PAGE: usize = 256;
 
+/// Explicit safe-point floor state decoded from one snapshot of `SYS_GC_LEASE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcLeaseFloorState {
+  /// No SQL/DDL lease, SSI safe point, watermark, or unexpired barrier exists.
+  Unconfigured,
+  /// At least one declared keyspace or unexpired barrier lacks a positive watermark.
+  Blocked,
+  /// All declared keyspaces carry positive watermarks clamped by any live barriers.
+  Floor(u64),
+}
+
 #[derive(Default)]
 struct KeyspaceLease {
   gc_safe_point: Option<u64>,
@@ -104,8 +115,8 @@ fn apply_pair(
       }
       let keyspace_id = decode_keyspace(&rest[..KEYSPACE_LEN])?;
       let (safe_point, expire_ts_ms) = decode_pair(&pair.val)?;
-      let state = state_map.entry(keyspace_id).or_default();
-      if expire_ts_ms > now_ms && safe_point != 0 {
+      if expire_ts_ms > now_ms {
+        let state = state_map.entry(keyspace_id).or_default();
         state.barrier_floor = min_optional(state.barrier_floor, safe_point);
       }
     }
@@ -162,18 +173,23 @@ async fn scan_rows<T: KvTxn>(
   Ok(state_map)
 }
 
-/// Loads the minimum allowed GC floor across one snapshot of `SYS_GC_LEASE`.
+/// Loads the explicit GC floor state across one snapshot of `SYS_GC_LEASE`.
 ///
 /// The scan runs in a single read-only transaction over the whole table, ignores
-/// node generation rows, and folds every keyspace watermark with its unexpired
-/// barrier floor. Any unknown row tag or malformed payload rolls back and returns
-/// [`KvErr::Corrupt`]. An empty table, a missing watermark, a zero watermark, or
-/// a zero clamped bound fails closed with `Ok(None)`.
-pub async fn scan_gc_lease_floor<B: KvStore>(
+/// node generation rows and expired barriers, and folds every declared keyspace
+/// watermark with its unexpired barrier floor. Any unknown row tag or malformed
+/// payload rolls back and returns [`KvErr::Corrupt`]. Returns:
+/// - [`GcLeaseFloorState::Unconfigured`] when no SQL/DDL lease, SSI safe point,
+///   watermark, or unexpired barrier row is present;
+/// - [`GcLeaseFloorState::Blocked`] when any declared keyspace or unexpired barrier
+///   lacks a positive watermark or clamps to zero;
+/// - [`GcLeaseFloorState::Floor`] when every declared keyspace provides a positive
+///   clamped watermark.
+pub async fn scan_gc_lease_floor_state<B: KvStore>(
   backend: &B,
   now_ms: u64,
   deadline: DeadlineMs,
-) -> KvResult<Option<u64>> {
+) -> KvResult<GcLeaseFloorState> {
   let txn = backend.begin(Some(deadline)).await?;
   let scan_res = scan_rows(&txn, now_ms, deadline).await;
   let rollback_res = txn.rollback().await;
@@ -188,23 +204,38 @@ pub async fn scan_gc_lease_floor<B: KvStore>(
     }
   };
   if state_map.is_empty() {
-    return Ok(None);
+    return Ok(GcLeaseFloorState::Unconfigured);
   }
   let mut floor: Option<u64> = None;
   for state in state_map.values() {
     let Some(gc_safe_point) = state.gc_safe_point else {
-      return Ok(None);
+      return Ok(GcLeaseFloorState::Blocked);
     };
     if gc_safe_point == 0 {
-      return Ok(None);
+      return Ok(GcLeaseFloorState::Blocked);
     }
     let allowed = state
       .barrier_floor
       .map_or(gc_safe_point, |barrier| gc_safe_point.min(barrier));
     if allowed == 0 {
-      return Ok(None);
+      return Ok(GcLeaseFloorState::Blocked);
     }
     floor = Some(floor.map_or(allowed, |cur| cur.min(allowed)));
   }
-  Ok(floor)
+  Ok(floor.map_or(GcLeaseFloorState::Blocked, GcLeaseFloorState::Floor))
+}
+
+/// Loads the minimum allowed GC floor across one snapshot of `SYS_GC_LEASE`.
+///
+/// Fails closed with `Ok(None)` for both [`GcLeaseFloorState::Unconfigured`] and
+/// [`GcLeaseFloorState::Blocked`], preserving strict SQL/DDL safe-point safety.
+pub async fn scan_gc_lease_floor<B: KvStore>(
+  backend: &B,
+  now_ms: u64,
+  deadline: DeadlineMs,
+) -> KvResult<Option<u64>> {
+  match scan_gc_lease_floor_state(backend, now_ms, deadline).await? {
+    GcLeaseFloorState::Floor(ts) => Ok(Some(ts)),
+    GcLeaseFloorState::Unconfigured | GcLeaseFloorState::Blocked => Ok(None),
+  }
 }

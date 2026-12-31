@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 mod tenant;
 
-use anydb_base::{DatabaseId, OrgId, Tso};
+use anydb_base::{DatabaseId, OrgId, RoleId, TableId, Tso};
 use anydb_catalog::{
   CatalogInvalidation, SYS_NODE_LEASE, SYS_NOTIFY_LOG, SYS_STATS, decode_table_lock_guard_mask,
   parse_table_lock_guard_key, parse_table_lock_holder_key, table_boundary, table_id_of,
@@ -18,16 +18,18 @@ use anydb_cdc::{
   CdcChange, CdcChangeBatch, DEFAULT_PENDING_CAP, Error as CdcError, InvalidationKey,
   OwnedMutation, WatchRouter, tso_to_hlc,
 };
-use anydb_rel_sys::PrincipalRow;
+use anydb_rel_sys::{
+  CredentialRow, GrantRow, PrincipalMemberRow, PrincipalPgRow, PrincipalPgRowKey, PrincipalRow,
+};
 use anydb_spi_kv::{CdcEvent, CdcOp, KvStore};
-use anydb_spi_rel::{RelRow, StaticTable};
+use anydb_spi_rel::{DecodedKey, RelKey, RelRow, RelStaticTable, decode_kv_key};
 use anydb_spi_tenant::{TenantPlaneSpi, sys_table_id};
 use anydb_spi_type::RowScratch;
 use hio_chan::{MAsyncRx, mpmc};
 use hio_ctrl::{BackoffState, ExpBackoff};
 use hio_exec::{Either, select, yield_now};
 use hio_sync::Notify;
-use ihash::HashSet;
+use ihash::{HashMap, HashSet};
 use tenant::{TENANT_CDC_RETRY_CAP, TenantCdcState};
 
 use super::{AnyDbInstance, topology::PlatWake};
@@ -67,6 +69,16 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
     self.tenant_cdc.queue.borrow().gap_ts.is_some()
   }
 
+  /// Consumes and logs any unconsumed tenant CDC gap raised by a prior failure.
+  pub(super) fn take_tenant_cdc_gap(&mut self) -> Option<Tso> {
+    let gap_ts = self.tenant_cdc.queue.borrow_mut().gap_ts.take()?;
+    log::warn!(
+      "anydb: tenant CDC apply failed at ts {}, triggering feed recovery",
+      gap_ts.get()
+    );
+    Some(gap_ts)
+  }
+
   /// Replays any previously failed tenant CDC updates before clearing a feed gap.
   pub(super) async fn replay_failed_tenant_cdc<
     B: KvStore + Clone + 'static,
@@ -79,11 +91,7 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
   }
 
   pub(super) async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
-    if let Some(gap_ts) = self.tenant_cdc.queue.borrow_mut().gap_ts.take() {
-      log::warn!(
-        "anydb: tenant CDC apply failed at ts {}, triggering feed recovery",
-        gap_ts.get()
-      );
+    if self.take_tenant_cdc_gap().is_some() {
       return Err(CdcError::Aborted);
     }
     if let Some(sys) = &mut self.sys {
@@ -319,7 +327,7 @@ pub(crate) fn drain_source_invalidation<
 }
 
 /// Parses one `SYS_STATS` key into `(org_id, db_id, phys_table_id)`.
-fn parse_stats_key_table(key: &[u8]) -> Option<(OrgId, anydb_base::DatabaseId, i64)> {
+fn parse_stats_key_table(key: &[u8]) -> Option<(OrgId, DatabaseId, i64)> {
   // Layout: b't' (1) || encode_i64(SYS_STATS) (8) || b"_r" (2) || org (8) || db (8) || table (8) || col (8)
   if key.len() != 43 || table_id_of(key) != Some(SYS_STATS) || key.get(9..11) != Some(b"_r") {
     return None;
@@ -453,16 +461,112 @@ pub(crate) fn apply_node_lease_change_li<
   Ok(())
 }
 
-fn decode_principal_row(
+enum AdminKeyLocation<'a> {
+  Row {
+    org_id: OrgId,
+    table_id: TableId,
+    handle: &'a [u8],
+  },
+  Index {
+    org_id: OrgId,
+    table_id: TableId,
+  },
+}
+
+fn parse_admin_key(key: &[u8]) -> Option<AdminKeyLocation<'_>> {
+  let Ok(Some(decoded)) = decode_kv_key(key) else {
+    return None;
+  };
+  match decoded {
+    DecodedKey::Row {
+      table,
+      shard,
+      handle,
+    } => {
+      let tenant_raw: [u8; 8] = shard.try_into().ok()?;
+      Some(AdminKeyLocation::Row {
+        org_id: OrgId::new(u64::from_be_bytes(tenant_raw)),
+        table_id: TableId::new(table.get()),
+        handle,
+      })
+    }
+    DecodedKey::Index { table, shard, .. } => {
+      let tenant_raw: [u8; 8] = shard.try_into().ok()?;
+      Some(AdminKeyLocation::Index {
+        org_id: OrgId::new(u64::from_be_bytes(tenant_raw)),
+        table_id: TableId::new(table.get()),
+      })
+    }
+    DecodedKey::Fts { .. } => None,
+  }
+}
+
+fn decode_admin_row<R: RelStaticTable>(
   key: &[u8],
   raw: &[u8],
   scratch: &mut RowScratch,
-) -> CoreResult<PrincipalRow, String> {
-  let decoded = decode_projected_row_kv_key(&PrincipalRow::SCHEMA, key, raw, &[], scratch)?;
-  PrincipalRow::decode(&decoded).map_err(|err| err.to_string())
+) -> CoreResult<R, String> {
+  let decoded = decode_projected_row_kv_key(&R::SCHEMA, key, raw, &[], scratch)?;
+  R::decode(&decoded).map_err(|err| err.to_string())
 }
 
-/// Applies committed control-plane principal & tenant CDC rows onto this core's caches.
+fn record_auth_inval_org(
+  auth_inval_orgs: &mut HashSet<OrgId>,
+  key_org: OrgId,
+  row_tenant_id: u64,
+) -> OrgId {
+  if row_tenant_id != 0 {
+    let row_org = OrgId::new(row_tenant_id);
+    auth_inval_orgs.insert(row_org);
+    if row_org != key_org {
+      auth_inval_orgs.insert(key_org);
+    }
+    row_org
+  } else {
+    auth_inval_orgs.insert(key_org);
+    key_org
+  }
+}
+
+fn is_pg_auth_admin_table(table_id: TableId) -> bool {
+  table_id == sys_table_id::PRINCIPAL
+    || table_id == CredentialRow::TABLE
+    || table_id == PrincipalPgRow::TABLE
+    || table_id == PrincipalMemberRow::TABLE
+    || table_id == GrantRow::TABLE
+}
+
+fn apply_auth_table_org_inval<R: RelStaticTable>(
+  table_label: &str,
+  change: &CdcChange,
+  key_org: OrgId,
+  scratch: &mut RowScratch,
+  auth_inval_orgs: &mut HashSet<OrgId>,
+  tenant_id_of: impl FnOnce(&R) -> u64,
+) {
+  match change.value() {
+    Some(raw) => match decode_admin_row::<R>(&change.key, raw, scratch) {
+      Ok(row) => {
+        let _ = record_auth_inval_org(auth_inval_orgs, key_org, tenant_id_of(&row));
+      }
+      Err(err) => {
+        log::warn!(
+          "anydb: unreadable {table_label} CDC row in org {}, invalidating auth cache fail-closed: {err}",
+          key_org.get()
+        );
+        auth_inval_orgs.insert(key_org);
+      }
+    },
+    None => {
+      auth_inval_orgs.insert(key_org);
+    }
+  }
+}
+
+type FrozenUpdates = HashMap<(OrgId, u64), Option<(String, bool)>>;
+
+/// Applies committed control-plane principal, credential, role, grant & tenant
+/// CDC rows onto this core's caches.
 pub(crate) fn apply_admin_change_li<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   engine: &Rc<EngineCtx<B, P>>,
   tenant_cdc: &mut TenantCdcState,
@@ -471,15 +575,30 @@ pub(crate) fn apply_admin_change_li<B: KvStore + Clone + 'static, P: TenantPlane
   let mut tenant_seen = HashSet::default();
   let mut tenant_events: Vec<(u64, CdcEvent)> = Vec::new();
   let mut tenant_max_ts = Tso::ZERO;
+  let mut auth_inval_orgs = HashSet::default();
+  let mut frozen_updates: FrozenUpdates = HashMap::default();
+  let mut frozen_poisoned_orgs = HashSet::default();
   let mut scratch = RowScratch::new();
   for (seq, change) in change_li.iter().enumerate() {
-    let Some((org_id, table_id, _handle)) =
-      RuntimeInvalidation::parse_colocated_row_key(change.key.as_slice())
-    else {
+    let Some(loc) = parse_admin_key(change.key.as_slice()) else {
       continue;
+    };
+    let (org_id, table_id, handle) = match loc {
+      AdminKeyLocation::Row {
+        org_id,
+        table_id,
+        handle,
+      } => (org_id, table_id, handle),
+      AdminKeyLocation::Index { org_id, table_id } => {
+        if is_pg_auth_admin_table(table_id) {
+          auth_inval_orgs.insert(org_id);
+        }
+        continue;
+      }
     };
     if table_id == sys_table_id::TENANT {
       tenant_max_ts = tenant_max_ts.max(change.commit_ts);
+      auth_inval_orgs.insert(org_id);
       if tenant_seen.insert(org_id.get()) {
         tenant_events.push((
           org_id.get(),
@@ -497,29 +616,111 @@ pub(crate) fn apply_admin_change_li<B: KvStore + Clone + 'static, P: TenantPlane
           },
         ));
       }
-    } else if table_id == sys_table_id::PRINCIPAL
-      && let Some(raw) = change.value()
-    {
-      match decode_principal_row(&change.key, raw, &mut scratch) {
-        Ok(row) => {
-          engine.set_account_frozen_cached(org_id, &row.name, row.frozen || row.disabled);
-        }
-        Err(err) => {
-          log::warn!(
-            "anydb: unreadable principal CDC row in org {}, fencing fail-closed: {err}",
-            org_id.get()
-          );
+    } else if table_id == sys_table_id::PRINCIPAL {
+      match change.value() {
+        Some(raw) => match decode_admin_row::<PrincipalRow>(&change.key, raw, &mut scratch) {
+          Ok(row) => {
+            let target_org = record_auth_inval_org(&mut auth_inval_orgs, org_id, row.tenant_id);
+            frozen_updates.insert(
+              (target_org, row.principal_id),
+              Some((row.name, row.frozen || row.disabled)),
+            );
+          }
+          Err(err) => {
+            log::warn!(
+              "anydb: unreadable principal CDC row in org {}, fencing fail-closed: {err}",
+              org_id.get()
+            );
+            if let Some((rev_org, user_id)) =
+              RuntimeInvalidation::parse_principal_row_key(change.key.as_slice())
+            {
+              engine.revoke_user_sessions(rev_org, user_id);
+              engine.evict_role_oid(rev_org, RoleId::new(user_id.get()));
+              frozen_updates.insert((rev_org, user_id.get()), None);
+            }
+            engine.apply_invalidation(RuntimeInvalidation::from_key(
+              InvalidationKey::Org { org_id },
+              change.commit_ts,
+            ));
+            frozen_poisoned_orgs.insert(org_id);
+          }
+        },
+        None => {
           if let Some((rev_org, user_id)) =
             RuntimeInvalidation::parse_principal_row_key(change.key.as_slice())
           {
             engine.revoke_user_sessions(rev_org, user_id);
+            engine.evict_role_oid(rev_org, RoleId::new(user_id.get()));
+            frozen_updates.insert((rev_org, user_id.get()), None);
+            auth_inval_orgs.insert(rev_org);
+            frozen_poisoned_orgs.insert(rev_org);
           }
-          engine.apply_invalidation(RuntimeInvalidation::from_key(
-            InvalidationKey::Org { org_id },
-            change.commit_ts,
-          ));
+          auth_inval_orgs.insert(org_id);
+          frozen_poisoned_orgs.insert(org_id);
         }
       }
+    } else if table_id == CredentialRow::TABLE {
+      apply_auth_table_org_inval::<CredentialRow>(
+        "credential",
+        change,
+        org_id,
+        &mut scratch,
+        &mut auth_inval_orgs,
+        |row| row.tenant_id,
+      );
+    } else if table_id == PrincipalPgRow::TABLE {
+      match change.value() {
+        Some(raw) => match decode_admin_row::<PrincipalPgRow>(&change.key, raw, &mut scratch) {
+          Ok(row) => {
+            let target_org = record_auth_inval_org(&mut auth_inval_orgs, org_id, row.tenant_id);
+            engine.cache_role_oid(target_org, RoleId::new(row.principal_id), row.pg_oid);
+          }
+          Err(err) => {
+            log::warn!(
+              "anydb: unreadable principal_pg CDC row in org {}, invalidating auth cache fail-closed: {err}",
+              org_id.get()
+            );
+            if let Ok(pk) = PrincipalPgRowKey::decode(handle) {
+              engine.evict_role_oid(org_id, RoleId::new(pk.principal_id));
+            }
+            auth_inval_orgs.insert(org_id);
+          }
+        },
+        None => {
+          if let Ok(pk) = PrincipalPgRowKey::decode(handle) {
+            engine.evict_role_oid(org_id, RoleId::new(pk.principal_id));
+          }
+          auth_inval_orgs.insert(org_id);
+        }
+      }
+    } else if table_id == PrincipalMemberRow::TABLE {
+      apply_auth_table_org_inval::<PrincipalMemberRow>(
+        "principal_member",
+        change,
+        org_id,
+        &mut scratch,
+        &mut auth_inval_orgs,
+        |row| row.tenant_id,
+      );
+    } else if table_id == GrantRow::TABLE {
+      apply_auth_table_org_inval::<GrantRow>(
+        "grant",
+        change,
+        org_id,
+        &mut scratch,
+        &mut auth_inval_orgs,
+        |row| row.tenant_id,
+      );
+    }
+  }
+  for org_id in auth_inval_orgs {
+    engine.invalidate_org_auth_cache(org_id);
+  }
+  for ((org_id, _), entry) in frozen_updates {
+    if !frozen_poisoned_orgs.contains(&org_id)
+      && let Some((name, frozen)) = entry
+    {
+      engine.set_account_frozen_cached(org_id, &name, frozen);
     }
   }
   if !tenant_events.is_empty() {

@@ -65,16 +65,16 @@ fn put_item(key: &[u8], val: &[u8]) -> WriteItem {
   }
 }
 
-async fn seed_one(ctx: &TestCtx, key: &[u8], val: &[u8]) {
+async fn seed_one(ctx: &TestCtx, key: &[u8], val: &[u8]) -> HlcTs {
   let fence = ctx.backend.shard_fence(key).unwrap();
   ctx
     .backend
     .write_batch(&[fence], &[put_item(key, val)], None)
     .await
-    .unwrap();
+    .unwrap()
 }
 
-async fn seed_pairs(ctx: &TestCtx, key_li: &[Vec<u8>], val_li: &[Vec<u8>]) {
+async fn seed_pairs(ctx: &TestCtx, key_li: &[Vec<u8>], val_li: &[Vec<u8>]) -> HlcTs {
   let item_li: Vec<WriteItem> = key_li
     .iter()
     .zip(val_li)
@@ -84,7 +84,19 @@ async fn seed_pairs(ctx: &TestCtx, key_li: &[Vec<u8>], val_li: &[Vec<u8>]) {
     .backend
     .write_batch(&ctx.fences, &item_li, None)
     .await
-    .unwrap();
+    .unwrap()
+}
+
+async fn assert_backend_batch_rpc(
+  ctx: &TestCtx,
+  key_li: &[&[u8]],
+  read_ts: Option<HlcTs>,
+  expected_rpc: u64,
+) -> Vec<Option<Vec<u8>>> {
+  let before = ctx.client.remote_rpc_cnt();
+  let res = ctx.backend.batch_get(key_li, read_ts, None).await.unwrap();
+  assert_eq!(ctx.client.remote_rpc_cnt() - before, expected_rpc);
+  res
 }
 
 fn to_ref_li(key_li: &[Vec<u8>]) -> Vec<&[u8]> {
@@ -220,7 +232,7 @@ async fn batch_get_empty_deadline_single_and_local_paths() {
   let k_missing = b"a:missing".to_vec();
   let k_local_put = b"a:local-put".to_vec();
   let k_local_del = b"a:local-del".to_vec();
-  seed_one(&ctx, &k_present, b"present-val").await;
+  let seed_ts = seed_one(&ctx, &k_present, b"present-val").await;
   let expired = Some(DeadlineMs::new(0));
 
   let before = ctx.client.remote_rpc_cnt();
@@ -228,6 +240,14 @@ async fn batch_get_empty_deadline_single_and_local_paths() {
     ctx
       .backend
       .batch_get(&[], None, None)
+      .await
+      .unwrap()
+      .is_empty()
+  );
+  assert!(
+    ctx
+      .backend
+      .batch_get(&[], Some(seed_ts), None)
       .await
       .unwrap()
       .is_empty()
@@ -240,28 +260,35 @@ async fn batch_get_empty_deadline_single_and_local_paths() {
       .unwrap_err(),
     KvErr::LockTimeout
   );
+  assert_eq!(
+    ctx
+      .backend
+      .batch_get(&[k_present.as_slice()], Some(seed_ts), expired)
+      .await
+      .unwrap_err(),
+    KvErr::LockTimeout
+  );
   assert_eq!(ctx.client.remote_rpc_cnt(), before);
 
-  let before = ctx.client.remote_rpc_cnt();
+  // Single-shard unpinned reads (`read_ts = None`) take the unleased 1-RPC `LATEST` fast path.
   assert_eq!(
-    ctx
-      .backend
-      .batch_get(&[k_present.as_slice()], None, None)
-      .await
-      .unwrap(),
+    assert_backend_batch_rpc(&ctx, &[k_present.as_slice()], None, 1).await,
     vec![Some(b"present-val".to_vec())]
   );
-  assert_eq!(ctx.client.remote_rpc_cnt() - before, 3);
-  let before = ctx.client.remote_rpc_cnt();
   assert_eq!(
-    ctx
-      .backend
-      .batch_get(&[k_missing.as_slice()], None, None)
-      .await
-      .unwrap(),
+    assert_backend_batch_rpc(&ctx, &[k_missing.as_slice()], None, 1).await,
     vec![None]
   );
-  assert_eq!(ctx.client.remote_rpc_cnt() - before, 3);
+
+  // Pinned reads (`read_ts = Some(seed_ts)`) take the 3-RPC leased path (register + batch_get + release).
+  assert_eq!(
+    assert_backend_batch_rpc(&ctx, &[k_present.as_slice()], Some(seed_ts), 3).await,
+    vec![Some(b"present-val".to_vec())]
+  );
+  assert_eq!(
+    assert_backend_batch_rpc(&ctx, &[k_missing.as_slice()], Some(seed_ts), 3).await,
+    vec![None]
+  );
 
   let tx = ctx.backend.begin(None).await.unwrap();
   let before = ctx.client.remote_rpc_cnt();
@@ -330,14 +357,12 @@ async fn batch_get_unique_multi_shard_order_buffers_and_rpc_count() {
   let val_li: Vec<Vec<u8>> = (0..key_li.len())
     .map(|i| format!("uniq:{i:03}").into_bytes())
     .collect();
-  seed_pairs(&ctx, &key_li, &val_li).await;
+  let seed_ts = seed_pairs(&ctx, &key_li, &val_li).await;
   let ref_li = to_ref_li(&key_li);
   let expected: Vec<Option<Vec<u8>>> = val_li.iter().map(|v| Some(v.clone())).collect();
 
   let shard_cnt = u64::from(SHARD_CNT);
-  let before = ctx.client.remote_rpc_cnt();
-  let mut res = ctx.backend.batch_get(&ref_li, None, None).await.unwrap();
-  assert_eq!(ctx.client.remote_rpc_cnt() - before, shard_cnt * 3);
+  let mut res = assert_backend_batch_rpc(&ctx, &ref_li, None, shard_cnt * 3).await;
   assert_eq!(res, expected);
   assert_distinct_buf(&res);
   res[0].as_mut().unwrap().push(b'X');
@@ -345,6 +370,10 @@ async fn batch_get_unique_multi_shard_order_buffers_and_rpc_count() {
   let mut want0 = val_li[0].clone();
   want0.push(b'X');
   assert_eq!(res[0].as_deref(), Some(want0.as_slice()));
+
+  let res_leased = assert_backend_batch_rpc(&ctx, &ref_li, Some(seed_ts), shard_cnt * 3).await;
+  assert_eq!(res_leased, expected);
+  assert_distinct_buf(&res_leased);
 
   let tx = ctx.backend.begin(None).await.unwrap();
   let before = ctx.client.remote_rpc_cnt();
@@ -362,7 +391,7 @@ async fn batch_get_unique_multi_shard_order_buffers_and_rpc_count() {
 async fn batch_get_all_duplicate_single_rpc_and_distinct_buffers() {
   let ctx = start_ctx("bg-c", NodeId(1)).await;
   let key = b"dup:key".to_vec();
-  seed_one(&ctx, &key, b"dup-val").await;
+  let seed_ts = seed_one(&ctx, &key, b"dup-val").await;
   let key_ref_li = [
     key.as_slice(),
     key.as_slice(),
@@ -371,16 +400,15 @@ async fn batch_get_all_duplicate_single_rpc_and_distinct_buffers() {
   ];
   let want_base = b"dup-val".to_vec();
 
-  let before = ctx.client.remote_rpc_cnt();
-  let mut res = ctx
-    .backend
-    .batch_get(&key_ref_li, None, None)
-    .await
-    .unwrap();
-  assert_eq!(ctx.client.remote_rpc_cnt() - before, 3);
+  let mut res = assert_backend_batch_rpc(&ctx, &key_ref_li, None, 1).await;
   assert_eq!(res, vec![Some(want_base.clone()); 4]);
   assert_distinct_buf(&res);
   verify_independent_mutation(&mut res, &want_base);
+
+  let mut res_leased = assert_backend_batch_rpc(&ctx, &key_ref_li, Some(seed_ts), 3).await;
+  assert_eq!(res_leased, vec![Some(want_base.clone()); 4]);
+  assert_distinct_buf(&res_leased);
+  verify_independent_mutation(&mut res_leased, &want_base);
 
   let tx = ctx.backend.begin(None).await.unwrap();
   let before = ctx.client.remote_rpc_cnt();
@@ -400,7 +428,7 @@ async fn batch_get_mixed_present_missing_duplicates() {
   let miss1 = b"mix:miss1".to_vec();
   let miss2 = b"mix:miss2".to_vec();
   seed_one(&ctx, &k1, b"v1").await;
-  seed_one(&ctx, &k2, b"v2").await;
+  let seed_ts = seed_one(&ctx, &k2, b"v2").await;
   let key_ref_li = [
     k1.as_slice(),
     miss1.as_slice(),
@@ -421,15 +449,14 @@ async fn batch_get_mixed_present_missing_duplicates() {
   ];
 
   let mix_shards = unique_shard_cnt(&ctx.backend, &key_ref_li);
-  let before = ctx.client.remote_rpc_cnt();
-  let res = ctx
-    .backend
-    .batch_get(&key_ref_li, None, None)
-    .await
-    .unwrap();
-  assert_eq!(ctx.client.remote_rpc_cnt() - before, mix_shards * 3);
+  let mix_latest_rpc = if mix_shards <= 1 { 1 } else { mix_shards * 3 };
+  let res = assert_backend_batch_rpc(&ctx, &key_ref_li, None, mix_latest_rpc).await;
   assert_eq!(res, expected);
   assert_distinct_buf(&res);
+
+  let res_leased = assert_backend_batch_rpc(&ctx, &key_ref_li, Some(seed_ts), mix_shards * 3).await;
+  assert_eq!(res_leased, expected);
+  assert_distinct_buf(&res_leased);
 
   let tx = ctx.backend.begin(None).await.unwrap();
   let before = ctx.client.remote_rpc_cnt();
@@ -552,15 +579,14 @@ async fn batch_get_128_unique_expanded_256_snapshot_consistency() {
     .collect();
 
   let batch_shards = unique_shard_cnt(&ctx.backend, &key_ref_li);
-  let before = ctx.client.remote_rpc_cnt();
-  let res = ctx
-    .backend
-    .batch_get(&key_ref_li, None, None)
-    .await
-    .unwrap();
-  assert_eq!(ctx.client.remote_rpc_cnt() - before, batch_shards * 3);
+  assert!(batch_shards > 1);
+  let res = assert_backend_batch_rpc(&ctx, &key_ref_li, None, batch_shards * 3).await;
   assert_eq!(res, expected_base);
   assert_distinct_buf(&res);
+
+  let res_leased = assert_backend_batch_rpc(&ctx, &key_ref_li, Some(ts0), batch_shards * 3).await;
+  assert_eq!(res_leased, expected_base);
+  assert_distinct_buf(&res_leased);
 
   let tx = ctx.backend.begin(None).await.unwrap();
   let before = ctx.client.remote_rpc_cnt();
@@ -585,11 +611,7 @@ async fn batch_get_128_unique_expanded_256_snapshot_consistency() {
     .write_batch(&ctx.fences, &upd_item_li, None)
     .await
     .unwrap();
-  let res_hist = ctx
-    .backend
-    .batch_get(&key_ref_li, Some(ts0), None)
-    .await
-    .unwrap();
+  let res_hist = assert_backend_batch_rpc(&ctx, &key_ref_li, Some(ts0), batch_shards * 3).await;
   assert_eq!(res_hist, expected_base);
   let res_tx_pin = tx_pin.batch_get(&key_ref_li, None).await.unwrap();
   assert_eq!(res_tx_pin, expected_base);

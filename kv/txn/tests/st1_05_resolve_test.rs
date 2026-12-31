@@ -200,6 +200,28 @@ async fn track_record_li(engine: &TestEngine) -> Vec<Vec<u8>> {
   meta_record_li(engine, [0x00, 0x03]).await
 }
 
+async fn prepare_pair(
+  shards: [&TestEngine; 2],
+  clock: &HlcClock<MockWallClock>,
+  gates: &KeyGateMgr,
+  txn_id: u64,
+  start_ts: HlcTs,
+  key: &[u8],
+) {
+  let shard_li = [shards[0].shard_id(), shards[1].shard_id()];
+  for (idx, eng) in shards.into_iter().enumerate() {
+    participant_prepare_tracked_with_gate(
+      eng,
+      clock,
+      prepare_req(txn_id, start_ts, key, key, idx == 0),
+      &shard_li,
+      gates,
+    )
+    .await
+    .unwrap();
+  }
+}
+
 #[hio::test]
 async fn st1_11_confirmed_txns_reclaimed_after_absorbed_safe_point() {
   const PRIMARY_SHARD: u64 = 7;
@@ -449,28 +471,18 @@ async fn st1_11_missing_secondary_confirmation_retains_and_later_reclaims() {
   let commit_pending = HlcTs::new(50_100, 1);
   let start_confirmed = clock.now().unwrap();
   let commit_confirmed = HlcTs::new(50_200, 1);
-  let shard_li = [PRIMARY_SHARD, SECONDARY_SHARD];
   {
     let primary = open_lsm(&dir, PRIMARY_SHARD, 1, obj.clone()).await;
     let secondary = open_lsm(&dir, SECONDARY_SHARD, 1, obj.clone()).await;
-    participant_prepare_tracked_with_gate(
-      &primary,
+    prepare_pair(
+      [&primary, &secondary],
       &clock,
-      prepare_req(TXN_PENDING, start_pending, KEY_PENDING, KEY_PENDING, true),
-      &shard_li,
       &gates,
+      TXN_PENDING,
+      start_pending,
+      KEY_PENDING,
     )
-    .await
-    .unwrap();
-    participant_prepare_tracked_with_gate(
-      &secondary,
-      &clock,
-      prepare_req(TXN_PENDING, start_pending, KEY_PENDING, KEY_PENDING, false),
-      &shard_li,
-      &gates,
-    )
-    .await
-    .unwrap();
+    .await;
     participant_commit_with_gate(
       &primary,
       &clock,
@@ -481,36 +493,15 @@ async fn st1_11_missing_secondary_confirmation_retains_and_later_reclaims() {
     )
     .await
     .unwrap();
-    participant_prepare_tracked_with_gate(
-      &primary,
+    prepare_pair(
+      [&primary, &secondary],
       &clock,
-      prepare_req(
-        TXN_CONFIRMED,
-        start_confirmed,
-        KEY_CONFIRMED,
-        KEY_CONFIRMED,
-        true,
-      ),
-      &shard_li,
       &gates,
+      TXN_CONFIRMED,
+      start_confirmed,
+      KEY_CONFIRMED,
     )
-    .await
-    .unwrap();
-    participant_prepare_tracked_with_gate(
-      &secondary,
-      &clock,
-      prepare_req(
-        TXN_CONFIRMED,
-        start_confirmed,
-        KEY_CONFIRMED,
-        KEY_CONFIRMED,
-        false,
-      ),
-      &shard_li,
-      &gates,
-    )
-    .await
-    .unwrap();
+    .await;
     participant_commit_with_gate(
       &primary,
       &clock,

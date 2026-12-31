@@ -14,6 +14,8 @@ const WATERMARK_SUMMARY_CAP: usize = 64;
 /// Bounded fallback wait for Infra flush after `stop` has already closed.
 const INFRA_FLUSH_WAIT_TIMEOUT_MS: u64 =
   USAGE_FLUSH_TIMEOUT_MS * 2 + USAGE_SHUTDOWN_FLUSH_TIMEOUT_MS + 2_000;
+/// Bounded wait for core 0 startup (query-gateway announce + coverage) to publish `InvalidationRx`.
+const INVALIDATION_ENDPOINT_WAIT_TIMEOUT: Duration = Duration::from_secs(40);
 /// Per-worker SPSC sender into the Infra wake multiplexer.
 type WakeTx = AsyncTx<spsc::Ring<WakePair>>;
 /// Per-worker SPSC sender into the Infra completion multiplexer.
@@ -281,9 +283,15 @@ where
       .await;
     });
   }
-  let mut invalidation = match timeout(Duration::from_secs(5), endpoint_rx.recv()).await {
-    Ok(Ok(endpoint)) => endpoint,
-    Ok(Err(err)) => {
+  let mut invalidation = match select(
+    channel.stop.recv(),
+    timeout(INVALIDATION_ENDPOINT_WAIT_TIMEOUT, endpoint_rx.recv()),
+  )
+  .await
+  {
+    Either::Left(_) => return finish_sql_core(&engine, core_slot, &mut channel.done).await,
+    Either::Right(Ok(Ok(endpoint))) => endpoint,
+    Either::Right(Ok(Err(err))) => {
       let shutdown = finish_sql_core(&engine, core_slot, &mut channel.done).await;
       return merge_worker_shutdown(
         Err(format!(
@@ -292,7 +300,7 @@ where
         shutdown,
       );
     }
-    Err(_) => {
+    Either::Right(Err(_)) => {
       let shutdown = finish_sql_core(&engine, core_slot, &mut channel.done).await;
       return merge_worker_shutdown(
         Err(String::from(

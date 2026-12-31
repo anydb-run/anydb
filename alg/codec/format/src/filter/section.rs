@@ -469,3 +469,19 @@ pub(crate) fn encode_filter_section(out: &mut Vec<u8>, inner: &FilterInner) -> F
   }
   Ok(())
 }
+
+pub(crate) fn encoded_section_bytes(inner: &FilterInner) -> usize {
+  match inner {
+    FilterInner::Empty => 1,
+    FilterInner::Bloom(f) => 1 + size_of::<BloomSecHdr>() + f.as_bytes().len(),
+    FilterInner::Bf8(f) => 1 + size_of::<Bf8SecHdr>() + f.fingerprint_li().len(),
+    FilterInner::Ribbon(f) => 1 + size_of::<RibbonSecHdr>() + f.as_bytes().len(),
+  }
+}
+
+pub(crate) fn encoded_range_digest_bytes(digest: Option<&OwnedRangeDigest>) -> usize {
+  match digest {
+    None => 1,
+    Some(d) => 1 + size_of::<RangeDigestSecHdr>() + d.data.len(),
+  }
+}

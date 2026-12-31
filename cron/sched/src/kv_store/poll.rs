@@ -44,13 +44,18 @@ impl ExpiredCursor {
   }
 }
 
+#[derive(Clone, Copy)]
+struct IndexTarget {
+  table: TableId,
+  index: IndexId,
+  fixed: bool,
+}
+
 // The non-unique handle disambiguates equal times in one tenant. Use the
 // relation codec for both single-column and composite primary keys.
 fn split_index(
   range: &IndexRange,
-  table: TableId,
-  index: IndexId,
-  fixed: bool,
+  target: IndexTarget,
   tenant: u64,
   (time, tid): (Datum<'_>, u64),
   pk: &impl RelKey,
@@ -64,14 +69,21 @@ fn split_index(
     let physical = non_unique_index_key(
       true,
       shard,
-      table,
-      index,
-      fixed,
+      target.table,
+      target.index,
+      target.fixed,
       (&key, pk.to_handle().as_slice()),
     )
     .map_err(map_rel_err)?;
-    let (prefix, _) = index_range_bounds(true, shard, table, index, (false, fixed), (&[], &[]))
-      .map_err(map_rel_err)?;
+    let (prefix, _) = index_range_bounds(
+      true,
+      shard,
+      target.table,
+      target.index,
+      (false, target.fixed),
+      (&[], &[]),
+    )
+    .map_err(map_rel_err)?;
     let suffix = physical
       .as_slice()
       .strip_prefix(prefix.as_slice())
@@ -147,9 +159,11 @@ impl DuePage {
     };
     split_index(
       range,
-      sys_table_id::CRON_JOB,
-      IDX_JOB_DUE,
-      true,
+      IndexTarget {
+        table: sys_table_id::CRON_JOB,
+        index: IDX_JOB_DUE,
+        fixed: true,
+      },
       tenant,
       (Datum::Int8(sec), tid),
       &JobRowKey {
@@ -359,9 +373,11 @@ impl<S: KvStore + Clone> KvCronStore<S> {
     let split = if let Some((ms, tid, job_id, fire_sec)) = cursor.after {
       split_index(
         &range,
-        sys_table_id::CRON_RUN,
-        IDX_RUN_STATE_LEASE,
-        false,
+        IndexTarget {
+          table: sys_table_id::CRON_RUN,
+          index: IDX_RUN_STATE_LEASE,
+          fixed: false,
+        },
         tenant_id.get(),
         (Datum::Uint8(ms), tid),
         &RunRowKey {

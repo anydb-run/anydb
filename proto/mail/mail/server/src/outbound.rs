@@ -24,7 +24,7 @@ use anydb_spi_type::TenantId;
 use hio_conn::{DialContext, DialOutcome, SourceIpPickerSpi};
 use hio_sync::Mutex;
 use s3fifo::S3Fifo;
-use smtp_codec::split_mailbox_norm;
+use smtp_codec::normalize_domain;
 
 use crate::{
   error::{Error, Result},
@@ -174,8 +174,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailSourcePicker<S, O> {
   }
 
   async fn pick_for(&self, ctx: &DialContext<'_>) -> Result<Option<IpAddr>> {
-    let Some((_, domain_norm)) = split_mailbox_norm(&format!("postmaster@{}", ctx.sender_domain))
-    else {
+    let Some(domain_norm) = normalize_domain(ctx.sender_domain.trim_end()) else {
       return Ok(None);
     };
     let Some((tenant_id, domain_id)) = lookup_global_domain(&self.plane, &domain_norm).await?
@@ -289,20 +288,20 @@ impl<S: KvStore + Clone, O: ObjStore> SourceIpPickerSpi for MailSourcePicker<S, 
 
   async fn report_outcome(&self, ctx: &DialContext<'_>, src: Option<IpAddr>, outcome: DialOutcome) {
     *self.outcome_cnt.borrow_mut() += 1;
+    let Some(ip) = src else {
+      return;
+    };
     let now_ms = anydb_mail_core::current_ms();
-    let domain_norm = ctx
-      .sender_domain
-      .trim()
-      .trim_end_matches('.')
-      .to_ascii_lowercase();
-    let key_dom = domain_norm.clone();
-    let meta = src.and_then(|ip| {
-      let key = PickKey {
-        domain_norm: key_dom.into_boxed_str(),
-        ip,
-      };
-      self.active_picks.borrow_mut().get(&key).cloned()
-    });
+    let key = PickKey {
+      domain_norm: ctx
+        .sender_domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+        .into_boxed_str(),
+      ip,
+    };
+    let meta = self.active_picks.borrow_mut().get(&key).cloned();
     let Some((tenant_id, domain_id, choice)) = meta else {
       return;
     };
@@ -327,7 +326,7 @@ impl<S: KvStore + Clone, O: ObjStore> SourceIpPickerSpi for MailSourcePicker<S, 
     {
       *self.outcome_err_cnt.borrow_mut() += 1;
       *self.last_outcome_err.borrow_mut() =
-        Some(format!("domain={domain_norm} src={src:?} err={err}"));
+        Some(format!("domain={} src={src:?} err={err}", key.domain_norm));
     }
   }
 }
@@ -336,8 +335,8 @@ impl<S: KvStore + Clone, O: ObjStore> SourceIpPickerSpi for MailSourcePicker<S, 
 pub fn helo_for_source(src_ip: IpAddr, sender_domain: &str, fallback_host: &str) -> String {
   match src_ip {
     IpAddr::V6(addr) => {
-      let octets = addr.octets();
-      let iid = u64::from_be_bytes(octets[8..].try_into().unwrap_or([0u8; 8]));
+      let [.., a, b, c, d, e, f, g, h] = addr.octets();
+      let iid = u64::from_be_bytes([a, b, c, d, e, f, g, h]);
       v6pool::encode_fcrdns(iid, "mail", sender_domain).unwrap_or_else(|_| fallback_host.to_owned())
     }
     IpAddr::V4(_) => fallback_host.to_owned(),

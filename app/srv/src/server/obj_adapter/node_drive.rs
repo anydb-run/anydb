@@ -1,6 +1,6 @@
 //! Non-recursive drive backend placed inside [`PoolCluster`] (`IF131`).
 
-use core::{future::Future, pin::Pin, time::Duration};
+use core::{future::Future, time::Duration};
 use std::rc::Rc;
 
 use anydb_obj_server::PeerObjClient;
@@ -21,34 +21,25 @@ use super::local_disk::LocalDiskObj;
 
 const REMOTE_DRIVE_TIMEOUT: Duration = Duration::from_secs(8);
 
-type BoxObjFut<'a, T> = Pin<Box<dyn Future<Output = ObjResult<T>> + 'a>>;
-
-fn remote_drive_call<'a, T, F>(fut: F) -> BoxObjFut<'a, T>
-where
-  F: Future<Output = ObjResult<T>> + 'a,
-{
-  Box::pin(async move {
-    let res = if try_now_ns().is_ok() {
-      match timeout(REMOTE_DRIVE_TIMEOUT, fut).await {
-        Ok(res) => res,
-        Err(_) => {
-          log::warn!("remote drive rpc timed out after {REMOTE_DRIVE_TIMEOUT:?}");
-          return Err(ObjErr::RpcTransient("remote drive rpc timeout"));
-        }
-      }
-    } else {
-      fut.await
-    };
-    if let Err(ref err) = res
-      && !matches!(
-        err,
-        ObjErr::NotFound | ObjErr::AlreadyExists | ObjErr::VersionConflict { .. }
-      )
-    {
-      log::warn!("remote drive rpc failed: {err}");
+async fn remote_drive_call<T, F: Future<Output = ObjResult<T>>>(fut: F) -> ObjResult<T> {
+  try_now_ns()
+    .map_err(|_| ObjErr::Backend("remote drive rpc requires active hio runtime clock".into()))?;
+  let res = match timeout(REMOTE_DRIVE_TIMEOUT, fut).await {
+    Ok(res) => res,
+    Err(_) => {
+      log::warn!("remote drive rpc timed out after {REMOTE_DRIVE_TIMEOUT:?}");
+      return Err(ObjErr::RpcTransient("remote drive rpc timeout"));
     }
-    res
-  })
+  };
+  if let Err(ref err) = res
+    && !matches!(
+      err,
+      ObjErr::NotFound | ObjErr::AlreadyExists | ObjErr::VersionConflict { .. }
+    )
+  {
+    log::warn!("remote drive rpc failed: {err}");
+  }
+  res
 }
 
 /// Non-recursive drive backend placed inside [`PoolCluster`] (`IF131`).
@@ -148,6 +139,14 @@ impl ObjStore for NodeObjDrive {
       Self::RemotePeer(c) => remote_drive_call(c.fence_epoch(scope, epoch)).await,
     }
   }
+  fn max_stream_obj_bytes(&self) -> Option<u64> {
+    match self {
+      Self::Local(s) => s.max_stream_obj_bytes(),
+      Self::Remote(c) => c.max_stream_obj_bytes(),
+      #[cfg(feature = "quic-mtls")]
+      Self::RemotePeer(c) => c.max_stream_obj_bytes(),
+    }
+  }
 }
 
 impl ObjStreamStore for NodeObjDrive {
@@ -186,13 +185,11 @@ impl ObjStreamStore for NodeObjDrive {
   ) -> ObjResult<DirectTransferProbe<Self::PinnedFile>> {
     match self {
       Self::Local(s) => s.probe_direct_transfer(key, range).await,
-      Self::Remote(c) => c
-        .probe_direct_transfer(key, range)
+      Self::Remote(c) => remote_drive_call(c.probe_direct_transfer(key, range))
         .await
         .map(|probe| probe.retype_stream::<Self::PinnedFile>()),
       #[cfg(feature = "quic-mtls")]
-      Self::RemotePeer(c) => c
-        .probe_direct_transfer(key, range)
+      Self::RemotePeer(c) => remote_drive_call(c.probe_direct_transfer(key, range))
         .await
         .map(|probe| probe.retype_stream::<Self::PinnedFile>()),
     }

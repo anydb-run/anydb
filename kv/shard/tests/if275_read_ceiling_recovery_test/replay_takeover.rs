@@ -359,7 +359,7 @@ async fn if275_read_guard_loss_fences_epoch_and_successor_inherits() -> Result<(
   assert_eq!(mgr1.served_through(shard, epoch1)?, HlcTs::new(t0, 3));
 
   // Cancelling a ceiling write fences the epoch and keeps the first loss.
-  let guard2 = mgr1.admit_read(shard, epoch1, HlcTs::new(t0 + 50, 1), t0)?;
+  let guard2 = mgr1.admit_read(shard, epoch1, HlcTs::new(t0 + READ_RESERVE_MS + 1, 1), t0)?;
   obj.arm_put_hang();
   {
     let mut pending = pin!(mgr1.reserve_read(&guard2));

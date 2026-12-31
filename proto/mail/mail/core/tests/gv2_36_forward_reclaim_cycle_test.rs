@@ -5,10 +5,8 @@ use core::{
   future::Future,
   hint::spin_loop,
   pin::pin,
-  sync::atomic::{AtomicBool, Ordering},
   task::{Context, Poll, Waker},
 };
-use std::{sync::Arc, task::Wake};
 
 use anydb_mail_core::{
   ACTION_FORWARD, DkimKeyring, Error, FWD_DEST_REVOKED, FWD_DEST_VERIFIED, FWD_TOKEN_CONFIRM,
@@ -32,23 +30,11 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
-struct FlagWake(AtomicBool);
-
-impl Wake for FlagWake {
-  fn wake(self: Arc<Self>) {
-    self.0.store(true, Ordering::Release);
-  }
-}
-
 fn block_on_pair<A: Future, B: Future>(a: A, b: B, kv: &MemKvStore) -> (A::Output, B::Output) {
   let mut fa = pin!(a);
   let mut fb = pin!(b);
-  let wake_a = Arc::new(FlagWake(AtomicBool::new(true)));
-  let wake_b = Arc::new(FlagWake(AtomicBool::new(true)));
-  let waker_a = Waker::from(wake_a.clone());
-  let waker_b = Waker::from(wake_b.clone());
-  let mut cx_a = Context::from_waker(&waker_a);
-  let mut cx_b = Context::from_waker(&waker_b);
+  let mut cx_a = Context::from_waker(Waker::noop());
+  let mut cx_b = Context::from_waker(Waker::noop());
   let mut out_a = None;
   let mut out_b = None;
   while out_a.is_none() || out_b.is_none() {

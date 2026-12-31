@@ -13,7 +13,7 @@ use anydb_kv_rpc::{
 use anydb_spi_kv::KvErr;
 use anydb_spi_type::{Epoch, NodeId, ShardId};
 use hio_ctrl::{BackoffState, ExpBackoff};
-use hio_exec::{sleep, try_spawn_local_in};
+use hio_exec::{join_all, sleep, try_spawn_local_in};
 use hio_rpc::CallBudget;
 use ihash::{HashMap, HashSet, HashSetExt};
 
@@ -270,6 +270,66 @@ async fn drain_pending_unlock_q<S: KvLocalStore + 'static>(
 
 type UnlockShardBatch = (Vec<u8>, Option<Epoch>, Vec<Vec<u8>>);
 
+#[derive(Clone, Copy)]
+struct UnlockCtx {
+  txn_id: u64,
+  now_ms: u64,
+  budget: CallBudget,
+}
+
+async fn release_shard_lock_batch<S: KvLocalStore + 'static>(
+  store: &RemoteKvStore<S>,
+  ctx: UnlockCtx,
+  shard: ShardId,
+  (route_key, lock_epoch, key_li): UnlockShardBatch,
+) -> (Option<Vec<Vec<u8>>>, Option<KvErr>) {
+  let route_target = match store.client.route_key(&route_key, ctx.now_ms) {
+    Ok(t) => t,
+    Err(err) => return (None, Some(KvErr::Internal(err.to_string().into()))),
+  };
+  let req = KvTxnUnlockPessReq {
+    wire_ver: KV_WIRE_VERSION,
+    shard_id: shard.0,
+    epoch: route_target.shard_epoch.map(|e| e.0),
+    txn_id: ctx.txn_id,
+    key_li: key_li.clone(),
+  };
+  match store
+    .client
+    .txn_unlock_pess_with_budget(&route_key, req, ctx.now_ms, ctx.budget)
+    .await
+  {
+    Ok(()) => (Some(key_li), None),
+    Err(err) => {
+      let server_superseded = matches!(
+        err,
+        KvRpcErr::StaleEpoch { expected, .. } if lock_epoch.is_some_and(|le| expected > le)
+      );
+      let check_now_ms = hio_exec::try_now_ms().unwrap_or(ctx.now_ms);
+      let topo_superseded = match store.client.route_key(&route_key, check_now_ms) {
+        Ok(t) => t
+          .shard_epoch
+          .is_some_and(|cur| lock_epoch.is_some_and(|le| cur > le)),
+        Err(route_err) => {
+          log::debug!("remote kv unlock route check failed for {shard}: {route_err}");
+          false
+        }
+      };
+      if server_superseded || topo_superseded {
+        (Some(key_li), None)
+      } else {
+        (
+          None,
+          Some(map_rpc_to_kv_err(
+            err,
+            lock_epoch.unwrap_or_else(|| Epoch::new(0)),
+          )),
+        )
+      }
+    }
+  }
+}
+
 pub(super) async fn release_held_lock_li<S: KvLocalStore + 'static>(
   store: &RemoteKvStore<S>,
   txn_id: u64,
@@ -290,56 +350,35 @@ pub(super) async fn release_held_lock_li<S: KvLocalStore + 'static>(
     }
     entry.2.push(key.clone());
   }
-  let budget = CallBudget::from_timeout(store.client.timeout());
+  let ctx = UnlockCtx {
+    txn_id,
+    now_ms,
+    budget: CallBudget::from_timeout(store.client.timeout()),
+  };
+  if by_shard.len() == 1 {
+    if let Some((shard, batch)) = by_shard.into_iter().next() {
+      let (done_li, err) = release_shard_lock_batch(store, ctx, shard, batch).await;
+      if let Some(keys) = done_li {
+        confirmed.extend(keys);
+      }
+      return (confirmed, err);
+    }
+    return (confirmed, None);
+  }
+  // Dispatch shard unlocks concurrently so one stalled shard cannot head-of-line block healthy shards.
+  let res_li = join_all(
+    by_shard
+      .into_iter()
+      .map(|(shard, batch)| release_shard_lock_batch(store, ctx, shard, batch)),
+  )
+  .await;
   let mut first_err: Option<KvErr> = None;
-  for (shard, (route_key, lock_epoch, key_li)) in by_shard {
-    let route_target = match store.client.route_key(&route_key, now_ms) {
-      Ok(t) => t,
-      Err(err) => {
-        if first_err.is_none() {
-          first_err = Some(KvErr::Internal(err.to_string().into()));
-        }
-        continue;
-      }
-    };
-    let req = KvTxnUnlockPessReq {
-      wire_ver: KV_WIRE_VERSION,
-      shard_id: shard.0,
-      epoch: route_target.shard_epoch.map(|e| e.0),
-      txn_id,
-      key_li: key_li.clone(),
-    };
-    match store
-      .client
-      .txn_unlock_pess_with_budget(&route_key, req, now_ms, budget)
-      .await
-    {
-      Ok(()) => {
-        confirmed.extend(key_li);
-      }
-      Err(err) => {
-        let server_superseded = matches!(
-          err,
-          KvRpcErr::StaleEpoch { expected, .. } if lock_epoch.is_some_and(|le| expected > le)
-        );
-        let topo_superseded = match store.client.route_key(&route_key, now_ms) {
-          Ok(t) => t
-            .shard_epoch
-            .is_some_and(|cur| lock_epoch.is_some_and(|le| cur > le)),
-          Err(route_err) => {
-            log::debug!("remote kv unlock route check failed for {shard}: {route_err}");
-            false
-          }
-        };
-        if server_superseded || topo_superseded {
-          confirmed.extend(key_li);
-        } else if first_err.is_none() {
-          first_err = Some(map_rpc_to_kv_err(
-            err,
-            lock_epoch.unwrap_or_else(|| Epoch::new(0)),
-          ));
-        }
-      }
+  for (done_li, err) in res_li {
+    if let Some(keys) = done_li {
+      confirmed.extend(keys);
+    }
+    if first_err.is_none() {
+      first_err = err;
     }
   }
   (confirmed, first_err)

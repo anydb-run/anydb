@@ -5,7 +5,7 @@
 use core::{cell::Cell, time::Duration};
 use std::{
   env, fs,
-  net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
+  net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
   path::{Path, PathBuf},
   process,
   time::{Instant, SystemTime, UNIX_EPOCH},
@@ -44,7 +44,13 @@ use hio_rpc::{CallOpts, RpcClient};
 use memento_hash::NodeId as VoterId;
 use quepaxa_io::ConsensusCfg;
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+#[path = "support/port_window.rs"]
+mod port_window;
+
+use port_window::{cursor_for, port_free};
+
+const TIMEOUT: Duration = Duration::from_secs(15);
+const PEER_BLOCK_SPAN: u16 = 3;
 
 thread_local! {
   static DIR_SEQ: Cell<u64> = const { Cell::new(0) };
@@ -85,27 +91,36 @@ fn parse_matches(args: &[&str]) -> ArgMatches {
     .expect("parse cli args")
 }
 
-fn free_tcp_addr() -> SocketAddr {
-  TcpListener::bind("127.0.0.1:0")
-    .expect("bind tcp")
-    .local_addr()
-    .expect("tcp addr")
-}
-
-fn free_peer_block() -> SocketAddr {
-  for _ in 0..48 {
-    if let Ok(u0) = UdpSocket::bind("127.0.0.1:0") {
-      let base = u0.local_addr().expect("u0").port();
-      if base < 65_000
-        && let Ok(u1) = UdpSocket::bind(("127.0.0.1", base + 1))
-        && let Ok(u2) = UdpSocket::bind(("127.0.0.1", base + 2))
-      {
-        drop((u0, u1, u2));
+fn alloc_port_block(width: u16) -> SocketAddr {
+  let cursor = cursor_for(true);
+  let (start, end) = cursor.window();
+  let span = u32::from(end - start) + 1;
+  for _ in 0..span / u32::from(width) {
+    let base = cursor.next_port(width);
+    if base <= end.saturating_sub(width - 1) && (0..width).all(|off| port_free(base + off)) {
+      return SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base);
+    }
+  }
+  for _ in 0..64 {
+    if let Ok(probe) = TcpListener::bind("127.0.0.1:0")
+      && let Ok(addr) = probe.local_addr()
+    {
+      let base = addr.port();
+      drop(probe);
+      if base > 0 && base < 65_000 && (0..width).all(|off| port_free(base + off)) {
         return SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base);
       }
     }
   }
-  panic!("failed to allocate 3 consecutive UDP ports");
+  panic!("failed to allocate {width} consecutive loopback ports");
+}
+
+fn free_tcp_addr() -> SocketAddr {
+  alloc_port_block(1)
+}
+
+fn free_peer_block() -> SocketAddr {
+  alloc_port_block(PEER_BLOCK_SPAN)
 }
 
 fn witness_addr(peer_base: SocketAddr) -> SocketAddr {
@@ -634,11 +649,6 @@ fn sf19_abc_to_abd_reconfig_preserves_cluster_id_and_rejects_removed_disk() {
     (2, witness_addr(p2)),
     (3, witness_addr(p3)),
   ];
-  let peers_abd = vec![
-    (1, witness_addr(p1)),
-    (2, witness_addr(p2)),
-    (4, witness_addr(p4)),
-  ];
 
   Runtime::new()
     .expect("rt reconfig")
@@ -646,7 +656,7 @@ fn sf19_abc_to_abd_reconfig_preserves_cluster_id_and_rejects_removed_disk() {
       let (c1, r1) = validated_witness_cfg(d1.path(), 500, 1, p1, peers_abc.clone(), false);
       let (c2, r2) = validated_witness_cfg(d2.path(), 500, 2, p2, peers_abc.clone(), false);
       let (c3, r3) = validated_witness_cfg(d3.path(), 500, 3, p3, peers_abc.clone(), false);
-      let (c4, r4) = validated_witness_cfg(d4.path(), 500, 4, p4, peers_abc, true);
+      let (c4, r4) = validated_witness_cfg(d4.path(), 500, 4, p4, peers_abc.clone(), true);
 
       let w1 = RunningWitness::boot(&c1, r1, 1, witness_addr(p1))
         .await
@@ -677,10 +687,13 @@ fn sf19_abc_to_abd_reconfig_preserves_cluster_id_and_rejects_removed_disk() {
       // Stop node 3 and advance commits under [1, 2, 4] with the same cluster_id 500.
       w3.stop().await;
       let _ = publish_lease(w1.addr, 1, 66, 12).await;
+      if let Some(slot) = w1.status().await.committed_slot {
+        wait_committed_at_least(&w4, slot).await;
+      }
 
-      // Restart node 4 with ABD peer list and same cluster_id 500.
+      // Restart node 4 with genesis ABC peers and learner=true; WAL replay restores [1, 2, 4].
       w4.stop().await;
-      let (c4_re, r4_re) = validated_witness_cfg(d4.path(), 500, 4, p4, peers_abd, false);
+      let (c4_re, r4_re) = validated_witness_cfg(d4.path(), 500, 4, p4, peers_abc, true);
       let w4_re = RunningWitness::boot(&c4_re, r4_re, 4, witness_addr(p4))
         .await
         .expect("restart d4");

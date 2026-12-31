@@ -49,6 +49,15 @@ struct OkItem {
   code: u16,
 }
 
+#[cfg(feature = "send")]
+struct PermFailBatch<'a> {
+  base_outbox: &'a OutboxRecord,
+  orig_headers: Option<&'a [u8]>,
+  perm_li: &'a [PermFailItem],
+  mark_message_bounced: bool,
+  only_permanent_bounce: bool,
+}
+
 /// Request arguments for folding per-recipient SMTP send results onto a leased outbox (`ML25`).
 #[cfg(feature = "send")]
 #[derive(Debug, Clone)]
@@ -424,27 +433,23 @@ where
   async fn process_perm_fail_items(
     &self,
     req: &OutboxSendResultsReq<'_>,
-    base_outbox: &OutboxRecord,
-    orig_headers: Option<&[u8]>,
-    perm_li: &[PermFailItem],
-    mark_message_bounced: bool,
-    only_permanent_bounce: bool,
+    batch: PermFailBatch<'_>,
   ) -> Result<(Option<DsnOutcome>, usize)> {
     let mut dsn_acc: Option<DsnOutcome> = None;
     let mut bounce_cnt = 0usize;
     let mut marked_msg = false;
 
-    for item in perm_li {
+    for item in batch.perm_li {
       let verdict = classify_bounce(Some(item.code), None, &item.msg);
       let is_perm_bounce = matches!(verdict.action, BounceAction::PermanentBounce);
-      if only_permanent_bounce && !is_perm_bounce {
+      if batch.only_permanent_bounce && !is_perm_bounce {
         continue;
       }
 
-      let mut scoped_outbox = base_outbox.clone();
+      let mut scoped_outbox = batch.base_outbox.clone();
       scoped_outbox.rcpt_to_raw = icode::encode(from_ref(&item.rcpt));
       scoped_outbox.last_mx_host = item.mx_host.clone();
-      let mark_now = mark_message_bounced && !marked_msg;
+      let mark_now = batch.mark_message_bounced && !marked_msg;
       let outcome = self
         .handle_outbox_failure_scoped(
           &OutboxFailNotice {
@@ -453,7 +458,7 @@ where
             smtp_code: Some(item.code),
             enhanced_code: None,
             diagnostic: &item.msg,
-            orig_headers,
+            orig_headers: batch.orig_headers,
             now_ms: req.now_ms,
           },
           mark_now,
@@ -463,7 +468,7 @@ where
         marked_msg = true;
       }
       merge_dsn_outcome(&mut dsn_acc, outcome);
-      if is_perm_bounce || base_outbox.state == OUTBOX_FAILED {
+      if is_perm_bounce || batch.base_outbox.state == OUTBOX_FAILED {
         bounce_cnt += 1;
       }
     }
@@ -603,17 +608,28 @@ where
           .orig_headers
           .or_else(|| raw_opt.as_deref().and_then(header_snippet));
         self
-          .process_perm_fail_items(req, &complete.record, orig_headers, &perm_li, true, false)
+          .process_perm_fail_items(
+            req,
+            PermFailBatch {
+              base_outbox: &complete.record,
+              orig_headers,
+              perm_li: &perm_li,
+              mark_message_bounced: true,
+              only_permanent_bounce: false,
+            },
+          )
           .await?
       } else {
         self
           .process_perm_fail_items(
             req,
-            &complete.record,
-            req.orig_headers,
-            &perm_li,
-            false,
-            true,
+            PermFailBatch {
+              base_outbox: &complete.record,
+              orig_headers: req.orig_headers,
+              perm_li: &perm_li,
+              mark_message_bounced: false,
+              only_permanent_bounce: true,
+            },
           )
           .await?
       };
@@ -636,11 +652,13 @@ where
       self
         .process_perm_fail_items(
           req,
-          &req.leased.record,
-          req.orig_headers,
-          &perm_li,
-          false,
-          false,
+          PermFailBatch {
+            base_outbox: &req.leased.record,
+            orig_headers: req.orig_headers,
+            perm_li: &perm_li,
+            mark_message_bounced: false,
+            only_permanent_bounce: false,
+          },
         )
         .await?
     } else {

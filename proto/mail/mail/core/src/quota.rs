@@ -497,24 +497,29 @@ pub(crate) async fn check_and_bump_quota_tree_in_txn<S: KvStore>(
   }
 }
 
+/// Parameters for checking and bumping forward quotas inside an existing transaction.
+pub(crate) struct ForwardQuotaReq {
+  pub(crate) tenant_id: TenantId,
+  pub(crate) domain_id: u64,
+  pub(crate) rcpt_cnt: u32,
+  pub(crate) payload_byte: u64,
+  pub(crate) now_ms: u64,
+}
+
 impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   /// Checks and increments forward quotas inside an existing `KvRelTxn`,
   /// returning a [`BurstPermit`] that must only be committed after `txn.commit()`.
   pub(crate) async fn check_and_bump_forward_quota_in_txn(
     &self,
     txn: &mut KvRelTxn<S>,
-    tenant_id: TenantId,
-    domain_id: u64,
-    rcpt_cnt: u32,
-    payload_byte: u64,
-    now_ms: u64,
+    req: ForwardQuotaReq,
   ) -> Result<BurstPermit> {
-    let domain = if domain_id > 0 {
+    let domain = if req.domain_id > 0 {
       MailDomainRecord::get(
         txn,
         &MailDomainRecordKey {
-          tenant_id: tenant_id.get(),
-          domain_id,
+          tenant_id: req.tenant_id.get(),
+          domain_id: req.domain_id,
         },
       )
       .await?
@@ -522,18 +527,18 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       None
     };
     let traffic = QuotaTrafficKind::Forward {
-      rcpt_cnt,
-      payload_byte,
+      rcpt_cnt: req.rcpt_cnt,
+      payload_byte: req.payload_byte,
     };
-    let req = QuotaTreeReq {
+    let tree_req = QuotaTreeReq {
       burst_windows: &self.burst_windows,
-      tenant_id,
+      tenant_id: req.tenant_id,
       account: None,
       domain: domain.as_ref(),
       traffic,
-      now_ms,
+      now_ms: req.now_ms,
     };
-    check_and_bump_quota_tree_in_txn(txn, req).await
+    check_and_bump_quota_tree_in_txn(txn, tree_req).await
   }
 
   /// Atomically checks and increments forward quotas across domain, group, tenant, and burst window.

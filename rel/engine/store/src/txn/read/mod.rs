@@ -32,17 +32,53 @@ impl<B: KvStore> SqlTxn<B> {
       return Ok(());
     }
     self.guard()?;
-    let ts = self.fresh_ts().await?.max(self.start_ts());
-    self.observe_clock_ts(ts);
-    self.stmt_ts = Some(ts);
+    let _ = self.pin_fresh_stmt_txn().await?;
     Ok(())
   }
-  /// Ends the snapshot pinned by [`Self::begin_stmt_snapshot`].
+  /// Pins a fresh statement snapshot transaction, rolling back any stale handle.
+  async fn pin_fresh_stmt_txn(&mut self) -> Result<u64> {
+    let (ts, probe) = self.fresh_ts_txn().await?;
+    let prev = self.stmt_txn.take();
+    let resolved_ts = if ts >= self.start_ts() {
+      self.stmt_txn = Some(probe);
+      ts
+    } else {
+      let _ = probe.rollback().await;
+      self.start_ts()
+    };
+    if let Some(old) = prev {
+      let _ = old.rollback().await;
+    }
+    self.observe_clock_ts(resolved_ts);
+    self.stmt_ts = Some(resolved_ts);
+    Ok(resolved_ts)
+  }
+  /// Ends the snapshot pinned by [`Self::begin_stmt_snapshot`] and rolls back
+  /// any pinned probe transactions.
+  pub async fn end_stmt_snapshot(&mut self) {
+    let pair = self.detach_stmt_snapshot();
+    Self::rollback_stmt_txn_pair(pair).await;
+  }
+  /// Clears statement snapshot timestamps and detaches both primary and system
+  /// probe transactions so callers holding a borrow can drop it before rollback.
   #[inline]
-  pub fn end_stmt_snapshot(&mut self) {
+  #[must_use]
+  pub fn detach_stmt_snapshot(&mut self) -> (Option<B::Txn>, Option<B::Txn>) {
     self.stmt_ts = None;
-    if let Some(system) = &mut self.system {
-      system.stmt_ts = None;
+    let primary = self.stmt_txn.take();
+    let system = self.system.as_mut().and_then(|sys| {
+      sys.stmt_ts = None;
+      sys.stmt_txn.take()
+    });
+    (primary, system)
+  }
+  /// Explicitly rolls back detached primary and system statement probe transactions.
+  pub async fn rollback_stmt_txn_pair(pair: (Option<B::Txn>, Option<B::Txn>)) {
+    if let Some(tx) = pair.0 {
+      let _ = tx.rollback().await;
+    }
+    if let Some(tx) = pair.1 {
+      let _ = tx.rollback().await;
     }
   }
   /// Snapshot timestamp pinned for the current statement.
@@ -55,12 +91,16 @@ impl<B: KvStore> SqlTxn<B> {
   pub const fn has_stmt_snapshot(&self) -> bool {
     self.stmt_ts.is_some()
   }
-  /// Pins the snapshot of an autocommit statement to its transaction start.
-  pub fn pin_autocommit_snapshot(&mut self) -> Result<()> {
+  /// Pins the snapshot of an autocommit statement to its transaction start,
+  /// rolling back any previously pinned probe transaction first.
+  pub async fn pin_autocommit_snapshot(&mut self) -> Result<()> {
     if !self.isolation.is_read_committed() {
       return Ok(());
     }
     self.guard()?;
+    if let Some(old) = self.stmt_txn.take() {
+      let _ = old.rollback().await;
+    }
     self.stmt_ts = Some(self.start_ts());
     Ok(())
   }
@@ -85,12 +125,32 @@ impl<B: KvStore> SqlTxn<B> {
     }
   }
   async fn refresh_read_ts(&mut self) -> Result<u64> {
+    if self.stmt_ts.is_some() {
+      return self.pin_fresh_stmt_txn().await;
+    }
     let ts = self.fresh_ts().await?.max(self.start_ts());
     self.observe_clock_ts(ts);
-    if self.stmt_ts.is_some() {
-      self.stmt_ts = Some(ts);
-    }
     Ok(ts)
+  }
+  /// Returns a live KV transaction pinned to `ts` when reading through it
+  /// cannot observe local writes already applied to `self.txn`.
+  pub(crate) fn snapshot_reader_txn(&self, ts: u64) -> Option<&B::Txn> {
+    let target = tso_to_hlc_u64(ts);
+    if let Some(tx) = self
+      .stmt_txn
+      .as_ref()
+      .filter(|tx| self.stmt_ts == Some(ts) && tx.start_ts() == target)
+    {
+      return Some(tx);
+    }
+    if self.read_hlc.is_none()
+      && self.lifecycle == TxnLifecycle::Active
+      && !self.is_flushed()
+      && self.write_ref().is_none_or(|w| !w.has_kv_write)
+    {
+      return self.txn.as_ref().filter(|tx| tx.start_ts() == target);
+    }
+    None
   }
   fn check_retry_budget(&self) -> Result<()> {
     self
@@ -104,6 +164,9 @@ impl<B: KvStore> SqlTxn<B> {
   }
   async fn snapshot_get(&self, key: &[u8], ts: u64) -> Result<Option<Vec<u8>>> {
     let deadline = self.budget.effective_deadline_checked()?;
+    if let Some(tx) = self.snapshot_reader_txn(ts) {
+      return Ok(tx.get(key, deadline).await?);
+    }
     Ok(
       self
         .backend
@@ -114,15 +177,17 @@ impl<B: KvStore> SqlTxn<B> {
   /// Reads a key batch directly from storage at a statement snapshot.
   pub(super) async fn snapshot_batch_get(
     &self,
-    key_li: &[Vec<u8>],
+    key_li: &[&[u8]],
     ts: u64,
   ) -> Result<Vec<Option<Vec<u8>>>> {
     let deadline = self.budget.effective_deadline_checked()?;
-    let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+    if let Some(tx) = self.snapshot_reader_txn(ts) {
+      return Ok(tx.batch_get(key_li, deadline).await?);
+    }
     Ok(
       self
         .backend
-        .batch_get(&ref_li, Some(tso_to_hlc_u64(ts)), deadline)
+        .batch_get(key_li, Some(tso_to_hlc_u64(ts)), deadline)
         .await?,
     )
   }
@@ -203,9 +268,10 @@ impl<B: KvStore> SqlTxn<B> {
     } else {
       self.start_ts()
     };
+    let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
     let mut attempt = 0;
     let value_li = loop {
-      match self.snapshot_batch_get(&key_li, ts).await {
+      match self.snapshot_batch_get(&ref_li, ts).await {
         Err(Error::Kv(KvErr::Conflict)) if rc && self.can_rc_retry(attempt) => {
           self.check_retry_budget()?;
           attempt += 1;
@@ -242,19 +308,18 @@ impl<B: KvStore> SqlTxn<B> {
   }
   /// Reads a batch of keys through the overlay and the transaction snapshot.
   pub async fn batch_get(&mut self, key_li: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+    let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+    self.batch_get_slices(&ref_li).await
+  }
+  /// Reads a batch of key slices through the overlay and the transaction snapshot.
+  pub async fn batch_get_slices(&mut self, key_li: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
     self.guard()?;
     let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(key_li.len());
     let mut missing_pos_li = Vec::with_capacity(key_li.len());
-    for (position, key) in key_li.iter().enumerate() {
-      if let Some(stack) = self
-        .write_ref()
-        .and_then(|state| state.overlay.get(key.as_slice()))
-      {
+    for (position, &key) in key_li.iter().enumerate() {
+      if let Some(stack) = self.write_ref().and_then(|state| state.overlay.get(key)) {
         out.push(stack.last().and_then(|entry| entry.value.clone()));
-      } else if let Some((value, _)) = self
-        .write_ref()
-        .and_then(|state| state.flushed.get(key.as_slice()))
-      {
+      } else if let Some((value, _)) = self.write_ref().and_then(|state| state.flushed.get(key)) {
         out.push(value.clone());
       } else {
         out.push(None);
@@ -264,33 +329,31 @@ impl<B: KvStore> SqlTxn<B> {
     if missing_pos_li.is_empty() {
       return Ok(out);
     }
-    let sub_li: Vec<Vec<u8>> = missing_pos_li
-      .iter()
-      .map(|&position| key_li[position].clone())
-      .collect();
-    for key in &sub_li {
-      if let Err(err) = self.observe_key_fence(key) {
-        return self.settle(Err(err));
+    let mut sub_li: Vec<&[u8]> = Vec::with_capacity(missing_pos_li.len());
+    for &position in &missing_pos_li {
+      if let Some(&key) = key_li.get(position) {
+        if let Err(err) = self.observe_key_fence(key) {
+          return self.settle(Err(err));
+        }
+        sub_li.push(key);
       }
     }
     let value_li = if self.isolation.is_read_committed() {
-      let result = self.rc_batch_get(sub_li).await;
+      let result = self.rc_batch_get(&sub_li).await;
       self.settle(result)?
     } else if let Some(hlc) = self.read_hlc {
       let deadline = self.budget.effective_deadline_checked()?;
-      let ref_li: Vec<&[u8]> = sub_li.iter().map(Vec::as_slice).collect();
       let result = self
         .backend
-        .batch_get(&ref_li, Some(hlc), deadline)
+        .batch_get(&sub_li, Some(hlc), deadline)
         .await
         .map_err(Error::from);
       self.settle(result)?
     } else {
       let deadline = self.budget.effective_deadline_checked()?;
-      let ref_li: Vec<&[u8]> = sub_li.iter().map(Vec::as_slice).collect();
       let result = self
         .active_txn()?
-        .batch_get(&ref_li, deadline)
+        .batch_get(&sub_li, deadline)
         .await
         .map_err(Error::from);
       self.settle(result)?
@@ -299,24 +362,23 @@ impl<B: KvStore> SqlTxn<B> {
       missing_pos_li
         .iter()
         .zip(&value_li)
-        .filter_map(|(&pos, value)| Some((key_li[pos].as_slice(), value.as_deref()?))),
+        .filter_map(|(&pos, value)| Some((*key_li.get(pos)?, value.as_deref()?))),
     );
     fill_value_li(&mut out, &missing_pos_li, value_li);
     if self.isolation.is_serializable() {
       for &position in &missing_pos_li {
-        self
-          .write()
-          .read_key_li
-          .insert(KeyBuf::from_slice(&key_li[position]));
+        if let Some(&key) = key_li.get(position) {
+          self.write().read_key_li.insert(KeyBuf::from_slice(key));
+        }
       }
     }
     Ok(out)
   }
-  async fn rc_batch_get(&mut self, key_li: Vec<Vec<u8>>) -> Result<Vec<Option<Vec<u8>>>> {
+  async fn rc_batch_get(&mut self, key_li: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
     let mut ts = self.read_ts().await?;
     let mut attempt = 0;
     loop {
-      match self.snapshot_batch_get(&key_li, ts).await {
+      match self.snapshot_batch_get(key_li, ts).await {
         Err(Error::Kv(KvErr::Conflict)) if self.can_rc_retry(attempt) => {
           self.check_retry_budget()?;
           attempt += 1;

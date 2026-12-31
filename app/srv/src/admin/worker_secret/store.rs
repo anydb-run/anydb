@@ -29,16 +29,20 @@ fn err_status(status: u16, msg: impl Into<String>) -> WorkerSecretErr {
   }
 }
 
-async fn exec_upsert_secret<B: KvStore + Clone + 'static>(
-  plane: &TenantPlane<B>,
-  keyring: &WorkerSecretKeyring,
+struct UpsertSecretReq<'a> {
   tenant_id: u64,
   worker_name: String,
   secret_key: String,
-  secret_value: &SecretText,
+  secret_value: &'a SecretText,
   now_ms: u64,
+}
+
+async fn exec_upsert_secret<B: KvStore + Clone + 'static>(
+  plane: &TenantPlane<B>,
+  keyring: &WorkerSecretKeyring,
+  req: UpsertSecretReq<'_>,
 ) -> Result<WorkerSecretUpsertResp, WorkerSecretErr> {
-  let tid = TenantId::new(tenant_id).ok_or_else(|| err_status(400, "invalid tenant_id"))?;
+  let tid = TenantId::new(req.tenant_id).ok_or_else(|| err_status(400, "invalid tenant_id"))?;
   let meta = plane
     .load_tenant(tid)
     .await
@@ -49,19 +53,19 @@ async fn exec_upsert_secret<B: KvStore + Clone + 'static>(
   }
   let (key_ver, ciphertext) = seal_worker_secret(
     keyring,
-    tenant_id,
-    &worker_name,
-    &secret_key,
-    secret_value.as_bytes(),
+    req.tenant_id,
+    &req.worker_name,
+    &req.secret_key,
+    req.secret_value.as_bytes(),
   )
   .map_err(|_| err_status(500, "failed sealing worker secret"))?;
   let row = WorkerSecretRow {
-    tenant_id,
-    worker_name: worker_name.clone(),
-    secret_key: secret_key.clone(),
+    tenant_id: req.tenant_id,
+    worker_name: req.worker_name.clone(),
+    secret_key: req.secret_key.clone(),
     ciphertext,
     key_ver,
-    updated_ms: now_ms,
+    updated_ms: req.now_ms,
   };
   validate_worker_secret_row(&row).map_err(|e| err_status(400, e.to_string()))?;
   let mut txn = plane
@@ -83,11 +87,11 @@ async fn exec_upsert_secret<B: KvStore + Clone + 'static>(
     .map_err(|_| err_status(500, "worker_secret commit failed"))?;
   Ok(WorkerSecretUpsertResp {
     ok: true,
-    tenant_id,
-    worker_name,
-    secret_key,
+    tenant_id: req.tenant_id,
+    worker_name: req.worker_name,
+    secret_key: req.secret_key,
     key_ver,
-    updated_ms: now_ms,
+    updated_ms: req.now_ms,
   })
 }
 
@@ -231,11 +235,13 @@ pub async fn serve_worker_secrets<B: KvStore + Clone + 'static>(
           let res = exec_upsert_secret(
             &plane,
             &keyring,
-            tenant_id,
-            worker_name,
-            secret_key,
-            &secret_value,
-            now_ms,
+            UpsertSecretReq {
+              tenant_id,
+              worker_name,
+              secret_key,
+              secret_value: &secret_value,
+              now_ms,
+            },
           )
           .await;
           let _ = reply.send(res).await;

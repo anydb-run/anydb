@@ -40,6 +40,17 @@ fn alter_action_li<'a>(
     .collect()
 }
 
+fn single_alter_action<'a>(
+  sql: &'a str,
+  parsed: &'a anydb_pg_parser::Parsed<'a>,
+) -> &'a AlterAction {
+  let action_li = alter_action_li(sql, parsed);
+  let [action] = action_li.as_slice() else {
+    panic!("expected one action");
+  };
+  action
+}
+
 /// Text of a string-literal expression handle.
 fn literal_text(parsed: &anydb_pg_parser::Parsed<'_>, expr: Option<ExprAstId>) -> Option<String> {
   match parsed.expr(expr?) {
@@ -78,10 +89,7 @@ fn spec_int(parsed: &anydb_pg_parser::Parsed<'_>, expr: Option<ExprAstId>) -> Op
 fn row_level_security_actions_are_typed() {
   let sql = "ALTER TABLE t ENABLE ROW LEVEL SECURITY";
   let parsed = parse(sql).expect("parse");
-  let action_li = alter_action_li(sql, &parsed);
-  let [action] = action_li.as_slice() else {
-    panic!("expected one action");
-  };
+  let action = single_alter_action(sql, &parsed);
   assert_eq!(action.kind, AlterActionKind::RowLevelSecurity);
   assert_eq!(
     action.detail,
@@ -92,10 +100,7 @@ fn row_level_security_actions_are_typed() {
 
   let sql = "ALTER TABLE t DISABLE ROW LEVEL SECURITY";
   let parsed = parse(sql).expect("parse");
-  let action_li = alter_action_li(sql, &parsed);
-  let [action] = action_li.as_slice() else {
-    panic!("expected one action");
-  };
+  let action = single_alter_action(sql, &parsed);
   assert_eq!(
     action.detail,
     AlterActionDetail::RowLevelSecurity(RlsToggle::Disable)
@@ -103,10 +108,7 @@ fn row_level_security_actions_are_typed() {
 
   let sql = "ALTER TABLE t FORCE ROW LEVEL SECURITY";
   let parsed = parse(sql).expect("parse");
-  let action_li = alter_action_li(sql, &parsed);
-  let [action] = action_li.as_slice() else {
-    panic!("expected one action");
-  };
+  let action = single_alter_action(sql, &parsed);
   assert_eq!(
     action.detail,
     AlterActionDetail::RowLevelSecurity(RlsToggle::Force)
@@ -114,10 +116,7 @@ fn row_level_security_actions_are_typed() {
 
   let sql = "ALTER TABLE t NO FORCE ROW LEVEL SECURITY";
   let parsed = parse(sql).expect("parse");
-  let action_li = alter_action_li(sql, &parsed);
-  let [action] = action_li.as_slice() else {
-    panic!("expected one action");
-  };
+  let action = single_alter_action(sql, &parsed);
   assert_eq!(action.kind, AlterActionKind::RowLevelSecurity);
   assert_eq!(
     action.detail,
@@ -131,10 +130,7 @@ fn row_level_security_actions_are_typed() {
 fn alter_column_markers_keep_the_verbatim_tail() {
   let sql = "ALTER TABLE t ALTER COLUMN c SET DEFAULT 5";
   let parsed = parse(sql).expect("parse");
-  let action_li = alter_action_li(sql, &parsed);
-  let [action] = action_li.as_slice() else {
-    panic!("expected one action");
-  };
+  let action = single_alter_action(sql, &parsed);
   assert_eq!(action.kind, AlterActionKind::AlterColumn);
   let AlterActionDetail::SetDefault(expr) = action.detail else {
     panic!("expected a typed SET DEFAULT payload");
@@ -146,10 +142,7 @@ fn alter_column_markers_keep_the_verbatim_tail() {
 
   let sql = "ALTER TABLE t ALTER COLUMN c SET NOT NULL";
   let parsed = parse(sql).expect("parse");
-  let action_li = alter_action_li(sql, &parsed);
-  let [action] = action_li.as_slice() else {
-    panic!("expected one action");
-  };
+  let action = single_alter_action(sql, &parsed);
   assert_eq!(action.detail, AlterActionDetail::SetNotNull);
   assert!(action.definition.is_none());
   assert_eq!(action.tail, "SET NOT NULL");
@@ -157,19 +150,13 @@ fn alter_column_markers_keep_the_verbatim_tail() {
 
   let sql = "ALTER TABLE t ALTER COLUMN c DROP DEFAULT";
   let parsed = parse(sql).expect("parse");
-  let action_li = alter_action_li(sql, &parsed);
-  let [action] = action_li.as_slice() else {
-    panic!("expected one action");
-  };
+  let action = single_alter_action(sql, &parsed);
   assert_eq!(action.detail, AlterActionDetail::DropDefault);
   assert_eq!(action.tail, "DROP DEFAULT");
 
   let sql = "ALTER TABLE t ALTER COLUMN c DROP NOT NULL";
   let parsed = parse(sql).expect("parse");
-  let action_li = alter_action_li(sql, &parsed);
-  let [action] = action_li.as_slice() else {
-    panic!("expected one action");
-  };
+  let action = single_alter_action(sql, &parsed);
   assert_eq!(action.detail, AlterActionDetail::DropNotNull);
   assert_eq!(action.tail, "DROP NOT NULL");
 }

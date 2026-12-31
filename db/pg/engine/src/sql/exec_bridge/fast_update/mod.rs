@@ -156,6 +156,7 @@ async fn wait_fast_update_retry(
 
 type OptimisticRow<'a> = (
   &'a Handle,
+  &'a [u8],
   &'a [(ColId, OwnedDatum)],
   &'a [u8],
   Option<KeyVersion>,
@@ -169,11 +170,10 @@ pub(super) async fn prepare_optimistic_assignments<
   fast: &PointUpdateFastPlan,
   plan_ref: &PlanRef<'_>,
   slot: &SlotValue,
-  row: (&Handle, &[u8], KeyspaceId),
+  row: (&[u8], &[u8], KeyspaceId),
 ) -> PgResult<Option<Vec<(ColId, OwnedDatum)>>> {
-  let (handle, raw, keyspace_id) = row;
-  let key = fast.store.row_key(handle);
-  let aad = RowKeyAad::new(keyspace_id, &key);
+  let (key, raw, keyspace_id) = row;
+  let aad = RowKeyAad::new(keyspace_id, key);
   let row_val_li = fast
     .store
     .decode_projected(raw, &fast.projection, aad)
@@ -201,18 +201,17 @@ pub(super) async fn finish_optimistic_update<
   row: OptimisticRow<'_>,
   fence: FastCommit<'_>,
 ) -> PgResult<Option<PointUpdateOutcome>> {
-  let (handle, new_value_li, raw, expected_version) = row;
+  let (handle, key, new_value_li, raw, expected_version) = row;
   let FastCommit {
     fence: schema_fence,
     armed: fence_armed,
     ..
   } = fence;
-  if let Some(version) = expected_version {
-    let key = fast.store.row_key(handle);
-    if let Err(err) = txn.put_with_cond(&key, &[], WriteCond::IfVersion(version)) {
-      let _ = txn.rollback().await;
-      return Err(store_error_diag(err));
-    }
+  if let Some(version) = expected_version
+    && let Err(err) = txn.put_with_cond(key, &[], WriteCond::IfVersion(version))
+  {
+    let _ = txn.rollback().await;
+    return Err(store_error_diag(err));
   }
   if let Err(err) = apply_store_update(&fast.store, txn, handle, new_value_li, raw).await {
     let _ = txn.rollback().await;
@@ -387,8 +386,8 @@ async fn execute_update_optimistic<B: KvStore + Clone + 'static, P: TenantPlaneS
         fast,
         plan_ref,
         slot,
-        handle,
-        (fence.fence, None),
+        (handle, &key),
+        fence.fence,
       )
       .await;
     }
@@ -398,7 +397,7 @@ async fn execute_update_optimistic<B: KvStore + Clone + 'static, P: TenantPlaneS
     return Ok(Some(PointUpdateOutcome::none(false)));
   };
   let Some(new_value_li) =
-    prepare_optimistic_assignments(exec_ctx, fast, plan_ref, slot, (handle, &raw, keyspace_id))
+    prepare_optimistic_assignments(exec_ctx, fast, plan_ref, slot, (&key, &raw, keyspace_id))
       .await?
   else {
     return Ok(Some(PointUpdateOutcome::none(false)));
@@ -407,7 +406,7 @@ async fn execute_update_optimistic<B: KvStore + Clone + 'static, P: TenantPlaneS
     exec_ctx,
     fast,
     &mut txn,
-    (handle, &new_value_li, &raw, None),
+    (handle, &key, &new_value_li, &raw, None),
     fence,
   )
   .await?
@@ -415,7 +414,7 @@ async fn execute_update_optimistic<B: KvStore + Clone + 'static, P: TenantPlaneS
     Some(out) => Ok(Some(out)),
     None => {
       drop(txn);
-      execute_update_pessimistic(exec_ctx, fast, plan_ref, slot, handle, (fence.fence, None)).await
+      execute_update_pessimistic(exec_ctx, fast, plan_ref, slot, (handle, &key), fence.fence).await
     }
   }
 }
@@ -428,11 +427,10 @@ pub(super) async fn execute_update_pessimistic<
   fast: &PointUpdateFastPlan,
   plan_ref: &PlanRef<'_>,
   slot: &SlotValue,
-  handle: &Handle,
-  init: (Option<SchemaFence>, Option<u64>),
+  row: (&Handle, &[u8]),
+  schema_fence: Option<SchemaFence>,
 ) -> PgResult<Option<PointUpdateOutcome>> {
-  let (schema_fence, mut initial_start_ts) = init;
-  let key = fast.store.row_key(handle);
+  let (handle, key) = row;
   let retry_budget = if ctx.budget.lock_deadline.is_none() && ctx.lock_timeout_ms != 0 {
     ctx
       .budget
@@ -455,14 +453,12 @@ pub(super) async fn execute_update_pessimistic<
     }
     let fence_armed =
       schema_fence.is_some_and(|fence| !ctx.engine.is_schema_fence_fresh(&fence, now_instant()));
-    let mut txn = begin_fast_txn(ctx, retry_budget, initial_start_ts.take()).await?;
-    txn.set_budget(retry_budget);
-    txn.set_lock_wait_ms(ctx.lock_timeout_ms);
+    let mut txn = begin_fast_txn(ctx, retry_budget).await?;
     if fence_armed && let Some(fence) = schema_fence {
       txn.set_schema_fence(fence);
     }
     let raw = match txn
-      .get_for_update_row(&key, StoreLockStrength::Update, LockWait::Block)
+      .get_for_update_row(key, StoreLockStrength::Update, LockWait::Block)
       .await
     {
       Ok(Some(raw)) => raw,
@@ -481,7 +477,7 @@ pub(super) async fn execute_update_pessimistic<
         return Err(store_error_diag(err));
       }
     };
-    let aad = RowKeyAad::new(txn.keyspace_id(), &key);
+    let aad = RowKeyAad::new(txn.keyspace_id(), key);
     let row_val_li = match fast.store.decode_projected(&raw, &fast.projection, aad) {
       Ok(row_val_li) => row_val_li,
       Err(err) => {
@@ -548,11 +544,10 @@ pub(super) async fn execute_update_pessimistic<
     }
   }
 }
-/// Starts a pessimistic transaction, optionally reusing a read-stage `start_ts`.
+/// Starts a pessimistic transaction for fast point-update fallback.
 async fn begin_fast_txn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   ctx: &UpdateExecCtx<'_, '_, B, P>,
   budget: TimeoutBudget,
-  start_ts: Option<u64>,
 ) -> PgResult<SqlTxn<B>> {
   let cfg = SqlTxnCfg::new()
     .with_keyspace_id(ctx.engine.store.keyspace.id())
@@ -562,12 +557,13 @@ async fn begin_fast_txn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'stati
     .with_rc_check_ts(ctx.engine.runtime.enable_rc_check_ts)
     .with_owner(Some(ctx.auth.principal_id.get()))
     .pessimistic();
-  let mut txn = match start_ts {
-    Some(ts) => SqlTxn::begin_with_start_ts(ctx.engine.backend.clone(), cfg, ts).await,
-    None => SqlTxn::begin(ctx.engine.backend.clone(), cfg).await,
-  }
-  .map_err(store_error_diag)?;
+  let mut txn = SqlTxn::begin(ctx.engine.backend.clone(), cfg)
+    .await
+    .map_err(store_error_diag)?;
   ctx.engine.attach_schema_validator(&mut txn);
-  txn.pin_autocommit_snapshot().map_err(store_error_diag)?;
+  txn
+    .pin_autocommit_snapshot()
+    .await
+    .map_err(store_error_diag)?;
   Ok(txn)
 }

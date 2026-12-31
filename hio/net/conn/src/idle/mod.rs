@@ -17,8 +17,7 @@ use core::{mem::replace, num::NonZeroU64};
 use std::rc::Rc;
 
 use hio_exec::{
-  ReclaimId, now_ms as exec_now_ms, timeout_at, try_now_ms as try_exec_now_ms,
-  try_register_reclaim, unregister_reclaim,
+  ReclaimId, timeout_at, try_now_ms as try_exec_now_ms, try_register_reclaim, unregister_reclaim,
 };
 use hio_net::NetCore;
 use hio_slab::SlabKey;
@@ -186,7 +185,7 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
   #[inline]
   #[must_use]
   pub fn now_ms(&self) -> u64 {
-    exec_now_ms().saturating_sub(self.start_ms)
+    try_exec_now_ms().map_or(0, |ms| ms.saturating_sub(self.start_ms))
   }
 
   /// Dehydrates `req.session` and parks `req.io` inside [`IdleTcpSet`].

@@ -314,8 +314,7 @@ async fn write_raw_input_sst(
   Ok(SstMeta::new(
     id.0,
     0,
-    min_k,
-    max_k,
+    (min_k, max_k),
     meta.size_byte,
     tail.entry_cnt,
     FilterKeyDomain::FullKey,

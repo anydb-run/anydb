@@ -15,6 +15,7 @@ mod slot;
 mod stream;
 
 pub use client::{PeerObjClient, RemoteOnly};
+pub use client_pack::CompactVolumeArgs;
 pub use conn::{BulkClient, ObjPeerConn, PeerDialer, PlainDualDialer};
 pub use proto::{
   DeleteReq, DescribeDrivesResp, DriveInfoMsg, ERR_CHECKSUM_ALG_MISMATCH, ERR_CORRUPT,

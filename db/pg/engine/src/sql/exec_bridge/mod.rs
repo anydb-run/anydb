@@ -45,7 +45,7 @@ use anydb_plan::{
   Assignment, BindContext, Error as PlanError, PlanId, PlanIr, PlanNode, PlanRef, RoleContext,
   Slot, StmtKind, SysViewScanNode, SystemColumn, TableFunc,
   opt::{
-    AnalyzePlan, IndexPredicate, IndexProbe, OptimizerPipeline, elide_conjunct, prune_columns,
+    AnalyzePlan, IndexPredicate, IndexProbe, OptimizerPipeline, elide_conjunct,
     prune_columns_narrow_filters,
   },
 };

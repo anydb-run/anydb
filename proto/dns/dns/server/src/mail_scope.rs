@@ -226,33 +226,17 @@ async fn probe_dkim_in_txn<S: KvStore + Clone, T: RelTxn>(
 async fn read_dkim_key_in_tenant<S: KvStore + Clone>(
   rel: &KvRelEngine<S>,
   cols: &MailDynamicCols,
-  tenant_id: TenantId,
-  zone_tenant: TenantId,
-  domain_id: u64,
-  slot: u8,
-  base: &str,
+  target: DkimProbeTarget<'_>,
 ) -> RelResult<DomainProbe> {
   let txn = rel
     .begin(
-      tenant_id,
+      target.tenant_id,
       DatabaseId::new(1),
       SchemaId::new(1),
       sys_table_id::MAIL_DOMAIN,
     )
     .await?;
-  let res = probe_dkim_in_txn(
-    rel,
-    &txn,
-    cols,
-    DkimProbeTarget {
-      tenant_id,
-      zone_tenant,
-      domain_id,
-      slot,
-      base,
-    },
-  )
-  .await;
+  let res = probe_dkim_in_txn(rel, &txn, cols, target).await;
   let _ = txn.rollback().await;
   res
 }
@@ -313,7 +297,19 @@ pub(crate) async fn read_dkim_key<S: KvStore + Clone>(
     return Ok((None, None, None));
   }
 
-  match read_dkim_key_in_tenant(rel, cols, zone_tenant, zone_tenant, domain_id, slot, base).await? {
+  match read_dkim_key_in_tenant(
+    rel,
+    cols,
+    DkimProbeTarget {
+      tenant_id: zone_tenant,
+      zone_tenant,
+      domain_id,
+      slot,
+      base,
+    },
+  )
+  .await?
+  {
     DomainProbe::Found(key, base_tenant) => {
       return Ok((Some(key), Some(zone_tenant), base_tenant));
     }
@@ -326,8 +322,18 @@ pub(crate) async fn read_dkim_key<S: KvStore + Clone>(
     && cached_raw != zone_tenant.get()
     && let Some(cached_tenant) = TenantId::new(cached_raw)
   {
-    match read_dkim_key_in_tenant(rel, cols, cached_tenant, zone_tenant, domain_id, slot, base)
-      .await?
+    match read_dkim_key_in_tenant(
+      rel,
+      cols,
+      DkimProbeTarget {
+        tenant_id: cached_tenant,
+        zone_tenant,
+        domain_id,
+        slot,
+        base,
+      },
+    )
+    .await?
     {
       DomainProbe::Found(key, base_tenant) => {
         return Ok((Some(key), Some(cached_tenant), base_tenant));
@@ -342,8 +348,18 @@ pub(crate) async fn read_dkim_key<S: KvStore + Clone>(
   if let Some(owner_tenant) = lookup_mail_domain_tenant(rel, domain_id, base).await?
     && owner_tenant != zone_tenant
   {
-    match read_dkim_key_in_tenant(rel, cols, owner_tenant, zone_tenant, domain_id, slot, base)
-      .await?
+    match read_dkim_key_in_tenant(
+      rel,
+      cols,
+      DkimProbeTarget {
+        tenant_id: owner_tenant,
+        zone_tenant,
+        domain_id,
+        slot,
+        base,
+      },
+    )
+    .await?
     {
       DomainProbe::Found(key, base_tenant) => {
         let _ =

@@ -3,10 +3,10 @@
 //! The runtime must never depend on a wire protocol to resolve keyspaces,
 //! orgs, usage, CDC or GC.
 
-use std::{cell::RefCell, error, time::Instant};
+use std::{cell::RefCell, error, rc::Rc};
 
 use anydb_base::{
-  DatabaseId, Error as BaseError, LeaseOwnerId, OrgId, TimeoutBudget, TimeoutKind, Tso,
+  DatabaseId, Error as BaseError, LeaseOwnerId, OrgId, TimeoutBudget, TimeoutKind, Tso, now_instant,
 };
 use anydb_catalog::{
   Catalog, GcLease, SYS_ADVISORY_LOCK, SYS_AUTOID, SYS_META_DB, gc_lease_key, table_boundary,
@@ -15,7 +15,7 @@ use anydb_catalog::{
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, CdcOrigin, CdcPipeline, InvalidationKey, OwnedMutation, PipelineCfg,
 };
-use anydb_ddl::{Error as DdlError, GcAdvance, GcLeaseStamp, GcQueue, GcRun};
+use anydb_ddl::{Error as DdlError, GcAdvance, GcLeaseStamp, GcQueue, GcRun, SafePointSet};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_runtime::{
   AnyDbConfig, CdcFeedSpi, CdcOpen, CoreClusterRuntime, CoreKeyspaceSet, Error as RuntimeError,
@@ -103,7 +103,7 @@ fn mock_cluster_runtime_with(
 ) -> RuntimeResult<CoreClusterRuntime<ScopedMemKvStore, MockCdcFeed>> {
   let node_id = resolve_node_id(cfg)?;
   let keyspace = mock_keyspace_set(cfg, enabled_li, &cluster)?;
-  CoreClusterRuntime::new(node_id, keyspace)
+  CoreClusterRuntime::from_part(node_id, keyspace, Rc::new(SafePointSet::new()))
 }
 
 /// Resolves the configured node identifier, or derives a unique one at boot.
@@ -143,7 +143,11 @@ fn poller_runtime(
   enabled_li: &[EngineId],
 ) -> Result<PollerRuntime, Box<dyn error::Error>> {
   let keyspace = mock_keyspace_set(&AnyDbConfig::default(), enabled_li, cluster)?;
-  Ok(CoreClusterRuntime::new(1, keyspace)?)
+  Ok(CoreClusterRuntime::from_part(
+    1,
+    keyspace,
+    Rc::new(SafePointSet::new()),
+  )?)
 }
 
 /// Builds one reserved-table row key inside the control-plane metadata range.
@@ -498,7 +502,7 @@ fn cancel_hub_and_gc_tick_are_protocol_neutral() -> TestResult {
       ttl: 60_000,
     };
     // Both entry points must forward the caller's deadline to storage.
-    let budget = TimeoutBudget::new(Some(Instant::now()), None, None);
+    let budget = TimeoutBudget::new(Some(now_instant()), None, None);
     let token = abort.token();
     let run = GcRun {
       policy,

@@ -1,7 +1,7 @@
 mod if250_support;
 mod sf15_proj;
 
-use core::cell::Cell;
+use core::{cell::Cell, fmt::Debug};
 
 use anydb_spi_kv::{CdcCursor, CommitRes};
 use anydb_spi_rel::{
@@ -32,14 +32,11 @@ impl RelKey for SampleKey {
     out.push_i64_be(self.id);
   }
   fn decode(bytes: &[u8]) -> RelResult<Self> {
-    let head: [u8; 8] = bytes
-      .get(..8)
-      .and_then(|s| s.try_into().ok())
-      .ok_or_else(|| RelErr::TypeMismatch(Box::from("bad tenant")))?;
-    let tail: [u8; 8] = bytes
-      .get(8..16)
-      .and_then(|s| s.try_into().ok())
-      .ok_or_else(|| RelErr::TypeMismatch(Box::from("bad id")))?;
+    let raw: [u8; 16] = bytes
+      .try_into()
+      .map_err(|_| RelErr::TypeMismatch(Box::from("bad key")))?;
+    let head: [u8; 8] = raw[..8].try_into().unwrap();
+    let tail: [u8; 8] = raw[8..].try_into().unwrap();
     Ok(Self {
       tenant_id: u64::from_be_bytes(head),
       id: (u64::from_be_bytes(tail) ^ (1u64 << 63)) as i64,
@@ -75,10 +72,10 @@ impl RelRow for SampleRow {
     let res = (|| -> RelResult<()> {
       out.push_col(ColId::new(1), Datum::Uint8(self.tenant_id))?;
       out.push_col(ColId::new(2), Datum::Int8(self.id))?;
-      match &self.label {
-        Some(v) => out.push_col(ColId::new(3), Datum::Text(v))?,
-        None => out.push_col(ColId::new(3), Datum::Null)?,
-      }
+      out.push_col(
+        ColId::new(3),
+        self.label.as_deref().map_or(Datum::Null, Datum::Text),
+      )?;
       out.push_col(ColId::new(4), Datum::Bytea(&self.payload))?;
       Ok(())
     })();
@@ -147,22 +144,12 @@ impl RelScan for EmptyScan {
   }
 }
 
+#[derive(Default)]
 struct CountingTxn {
   stored: Option<Vec<u8>>,
   get_cnt: Cell<usize>,
   put_cnt: usize,
   put_modes: Vec<PutMode>,
-}
-
-impl CountingTxn {
-  fn new(stored: Option<Vec<u8>>) -> Self {
-    Self {
-      stored,
-      get_cnt: Cell::new(0),
-      put_cnt: 0,
-      put_modes: Vec::new(),
-    }
-  }
 }
 
 impl RelTxn for CountingTxn {
@@ -183,14 +170,11 @@ impl RelTxn for CountingTxn {
     _col_li: &[ColId],
   ) -> RelResult<Option<RowBuf>> {
     self.get_cnt.set(self.get_cnt.get() + 1);
-    match &self.stored {
-      Some(val) => Ok(Some(RowBuf::from_part(
-        shard.as_slice(),
-        handle.as_slice(),
-        val,
-      )?)),
-      None => Ok(None),
-    }
+    self
+      .stored
+      .as_deref()
+      .map(|val| RowBuf::from_part(shard.as_slice(), handle.as_slice(), val))
+      .transpose()
   }
   async fn scan(&self, _table: TableId, _range: &RowRange) -> RelResult<Self::Scan<'_>> {
     Ok(EmptyScan)
@@ -338,7 +322,7 @@ fn if40_if61_if68_static_row_codec_put_and_scratch_reuse() {
 
   block_on(Box::pin(async {
     // Failing encode never triggers RelTxn::put or get.
-    let mut txn_fail = CountingTxn::new(None);
+    let mut txn_fail = CountingTxn::default();
     let err = static_put(&mut txn_fail, &fail_row)
       .await
       .expect_err("encode error must propagate");
@@ -347,7 +331,7 @@ fn if40_if61_if68_static_row_codec_put_and_scratch_reuse() {
     assert_eq!(txn_fail.put_cnt, 0);
 
     // static_put emits a single PutMode::Upsert with zero pre-read get calls.
-    let mut txn_ok = CountingTxn::new(None);
+    let mut txn_ok = CountingTxn::default();
     static_put(&mut txn_ok, &sample).await.expect("static_put");
     assert_eq!(txn_ok.get_cnt.get(), 0);
     assert_eq!(txn_ok.put_cnt, 1);
@@ -359,7 +343,7 @@ fn if40_if61_if68_static_row_codec_put_and_scratch_reuse() {
     assert_eq!(got, sample);
 
     // Miss does not decode or error even if decoder would fail.
-    let miss_txn = CountingTxn::new(None);
+    let miss_txn = CountingTxn::default();
     assert!(
       static_get::<SampleRow, _>(&miss_txn, &sample.key())
         .await
@@ -438,17 +422,22 @@ fn ex2_04_row_ref_reader_separates_absent_null_and_type_drift() {
     (7, 300, 70_000, true, 9, "edge1", &[1, 2, 3, 4][..], None)
   );
 
+  fn dec_u64(raw: &[u8], scratch: &mut RowScratch, col: u32) -> RelResult<u64> {
+    decode_row_ref_with(raw, scratch, |row| get_u64(row, ColId::new(col)))
+  }
+
   // NULL and an absent column report the missing column, never NotFound.
-  let null = decode_row_ref_with(&raw, &mut scratch, |row| get_u64(row, ColId::new(2)))
-    .expect_err("null in required column");
-  assert_eq!(null, RelErr::Type(Box::new(TypeErr::ColumnNotFound(2))));
-  let absent = decode_row_ref_with(&raw, &mut scratch, |row| get_u64(row, ColId::new(9)))
-    .expect_err("absent column");
-  assert_eq!(absent, RelErr::Type(Box::new(TypeErr::ColumnNotFound(9))));
+  assert_eq!(
+    dec_u64(&raw, &mut scratch, 2).expect_err("null in required column"),
+    RelErr::Type(Box::new(TypeErr::ColumnNotFound(2)))
+  );
+  assert_eq!(
+    dec_u64(&raw, &mut scratch, 9).expect_err("absent column"),
+    RelErr::Type(Box::new(TypeErr::ColumnNotFound(9)))
+  );
 
   // A wrong datum is a type mismatch naming both types.
-  let drift = decode_row_ref_with(&raw, &mut scratch, |row| get_u64(row, ColId::new(3)))
-    .expect_err("text stored in u64 slot");
+  let drift = dec_u64(&raw, &mut scratch, 3).expect_err("text stored in u64 slot");
   let RelErr::TypeMismatch(reason) = &drift else {
     panic!("expected type mismatch, got {drift:?}");
   };
@@ -464,14 +453,10 @@ fn ex2_04_row_ref_reader_separates_absent_null_and_type_drift() {
   .expect_err("trailing byte must fail the decode");
   assert!(matches!(trailing, RelErr::TypeMismatch(_)));
   assert!(!touched.get());
-  let garbage = decode_row_ref_with(&[0xA0, 0x01], &mut scratch, |row| {
-    get_u64(row, ColId::new(1))
-  })
-  .expect_err("header-only payload must fail the decode");
+  let garbage = dec_u64(&[0xA0, 0x01], &mut scratch, 1).expect_err("header-only fails");
   assert!(matches!(garbage, RelErr::TypeMismatch(_)));
   assert_eq!(
-    decode_row_ref_with(&raw, &mut scratch, |row| get_u64(row, ColId::new(1)))
-      .expect("scratch survives a failed decode"),
+    dec_u64(&raw, &mut scratch, 1).expect("scratch survives failed decode"),
     7
   );
 }
@@ -530,6 +515,16 @@ fn sf15_dense_schema_32_col_row_header_at_most_40_bytes() {
   assert_eq!(view.get(ColId::new(32)), Some(Datum::Text("ok")));
 }
 
+async fn if250_check_get<R: RelStaticTable + PartialEq>(
+  base: &mut If250Store,
+  key: &R::Key,
+  expected: Option<&R>,
+) {
+  let txn = If250Txn::open(base);
+  assert!(R::get(&txn, key).await.expect("get").as_ref() == expected);
+  txn.rollback().await.expect("rollback read");
+}
+
 async fn if250_exercise<R: RelStaticTable + PartialEq>(
   base: &mut If250Store,
   initial: &R,
@@ -555,59 +550,40 @@ async fn if250_exercise<R: RelStaticTable + PartialEq>(
     "updated row must shrink"
   );
 
+  macro_rules! txn_get {
+    ($txn:expr, $key:expr) => {
+      R::get(&$txn, $key).await.expect("get").as_ref()
+    };
+  }
+
   let mut txn = If250Txn::open(base);
   R::put(&mut txn, initial).await.expect("insert put");
-  assert!(R::get(&txn, &key).await.expect("staged get").as_ref() == Some(initial));
+  assert!(txn_get!(txn, &key) == Some(initial));
   txn.commit().await.expect("commit insert");
-  let txn = If250Txn::open(base);
-  assert!(R::get(&txn, &key).await.expect("committed get").as_ref() == Some(initial));
-  txn.rollback().await.expect("rollback read");
+  if250_check_get(base, &key, Some(initial)).await;
 
   let mut txn = If250Txn::open(base);
   R::put(&mut txn, updated).await.expect("overwrite put");
   txn.commit().await.expect("commit overwrite");
-  let txn = If250Txn::open(base);
-  assert!(R::get(&txn, &key).await.expect("overwritten get").as_ref() == Some(updated));
-  txn.rollback().await.expect("rollback read");
+  if250_check_get(base, &key, Some(updated)).await;
   let mut txn = If250Txn::open(base);
   R::put(&mut txn, initial).await.expect("staged overwrite");
-  assert!(
-    R::get(&txn, &key)
-      .await
-      .expect("staged overwrite get")
-      .as_ref()
-      == Some(initial)
-  );
+  assert!(txn_get!(txn, &key) == Some(initial));
   R::remove(&mut txn, &key).await.expect("staged remove");
-  assert!(
-    R::get(&txn, &key)
-      .await
-      .expect("staged remove get")
-      .is_none()
-  );
+  assert!(txn_get!(txn, &key).is_none());
   txn.rollback().await.expect("rollback staged");
-  let txn = If250Txn::open(base);
-  assert!(R::get(&txn, &key).await.expect("preserved get").as_ref() == Some(updated));
-  assert!(R::get(&txn, missing_key).await.expect("miss").is_none());
-  txn.rollback().await.expect("rollback read");
+  if250_check_get(base, &key, Some(updated)).await;
+  if250_check_get::<R>(base, missing_key, None).await;
 
   let mut txn = If250Txn::open(base);
   R::remove(&mut txn, &key).await.expect("remove");
-  assert!(R::get(&txn, &key).await.expect("deleted get").is_none());
+  assert!(txn_get!(txn, &key).is_none());
   txn.commit().await.expect("commit delete");
   let mut txn = If250Txn::open(base);
   R::put(&mut txn, initial).await.expect("staged re-insert");
-  assert!(
-    R::get(&txn, &key)
-      .await
-      .expect("staged re-insert get")
-      .as_ref()
-      == Some(initial)
-  );
+  assert!(txn_get!(txn, &key) == Some(initial));
   txn.rollback().await.expect("rollback insert");
-  let txn = If250Txn::open(base);
-  assert!(R::get(&txn, &key).await.expect("discarded get").is_none());
-  txn.rollback().await.expect("rollback read");
+  if250_check_get::<R>(base, &key, None).await;
   // One encode buffer and one scratch decode across shrinking payloads and errors.
   let mut buf = Vec::new();
   let mut scratch = RowScratch::new();
@@ -767,34 +743,43 @@ fn g01_tenant_and_resource_trailing_cols_default_zero_and_roundtrip() {
     (0, 0, 0, 0)
   );
 
-  let full_t = TenantRow {
-    home_region: 12,
-    jurisdiction_tag: 3,
-    jurisdiction_custom: 9,
-    default_kek_id: 77,
-    ..legacy_t
-  };
+  fn check_roundtrip<R: RelStaticTable + PartialEq + Debug>(
+    row: &R,
+    aad: RowKeyAad<'_>,
+    buf: &mut Vec<u8>,
+    scratch: &mut RowScratch,
+  ) {
+    buf.clear();
+    row.encode(&mut RowBuilder::new_with_aad(buf, aad)).unwrap();
+    assert_eq!(
+      &decode_static_row_with_aad::<R>(buf, scratch, aad).unwrap(),
+      row
+    );
+  }
+
   let mut buf = Vec::new();
-  full_t
-    .encode(&mut RowBuilder::new_with_aad(&mut buf, dummy_aad))
-    .unwrap();
-  assert_eq!(
-    decode_static_row_with_aad::<TenantRow>(&buf, &mut scratch, dummy_aad).unwrap(),
-    full_t
+  check_roundtrip(
+    &TenantRow {
+      home_region: 12,
+      jurisdiction_tag: 3,
+      jurisdiction_custom: 9,
+      default_kek_id: 77,
+      ..legacy_t
+    },
+    dummy_aad,
+    &mut buf,
+    &mut scratch,
   );
-  let full_r = ResourceRow {
-    home_region: 34,
-    jurisdiction_tag: 5,
-    jurisdiction_custom: 6,
-    default_kek_id: 88,
-    ..legacy_r
-  };
-  buf.clear();
-  full_r
-    .encode(&mut RowBuilder::new_with_aad(&mut buf, dummy_aad))
-    .unwrap();
-  assert_eq!(
-    decode_static_row_with_aad::<ResourceRow>(&buf, &mut scratch, dummy_aad).unwrap(),
-    full_r
+  check_roundtrip(
+    &ResourceRow {
+      home_region: 34,
+      jurisdiction_tag: 5,
+      jurisdiction_custom: 6,
+      default_kek_id: 88,
+      ..legacy_r
+    },
+    dummy_aad,
+    &mut buf,
+    &mut scratch,
   );
 }

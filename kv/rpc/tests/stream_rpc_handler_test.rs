@@ -81,19 +81,11 @@ impl PipeStream {
     )
   }
 
-  fn send_half(&self) -> &RefCell<HalfPipe> {
-    if self.is_a {
+  fn half(&self, send: bool) -> &RefCell<HalfPipe> {
+    if self.is_a == send {
       &self.inner.a_to_b
     } else {
       &self.inner.b_to_a
-    }
-  }
-
-  fn recv_half(&self) -> &RefCell<HalfPipe> {
-    if self.is_a {
-      &self.inner.b_to_a
-    } else {
-      &self.inner.a_to_b
     }
   }
 }
@@ -104,7 +96,7 @@ impl RpcStream for PipeStream {
   }
 
   async fn send_pair(&mut self, head: &[u8], body: &[u8], finish: bool) -> RpcResult<()> {
-    let mut half = self.send_half().borrow_mut();
+    let mut half = self.half(true).borrow_mut();
     if half.reset_code.is_some() {
       return Err(RpcErr::Canceled);
     }
@@ -124,16 +116,14 @@ impl RpcStream for PipeStream {
       return Ok(0);
     }
     poll_fn(|cx| {
-      let mut half = self.recv_half().borrow_mut();
+      let mut half = self.half(false).borrow_mut();
       if !half.buf.is_empty() {
         let mut n = 0;
-        while n < dst.len() {
-          if let Some(b) = half.buf.pop_front() {
-            dst[n] = b;
-            n += 1;
-          } else {
-            break;
-          }
+        while n < dst.len()
+          && let Some(b) = half.buf.pop_front()
+        {
+          dst[n] = b;
+          n += 1;
         }
         return Poll::Ready(Ok(n));
       }
@@ -163,7 +153,7 @@ impl RpcStream for PipeStream {
   }
 
   fn reset(&mut self, code: u64) -> RpcResult<()> {
-    let mut half = self.send_half().borrow_mut();
+    let mut half = self.half(true).borrow_mut();
     half.reset_code = Some(code);
     half.fin = true;
     if let Some(w) = half.waker.take() {
@@ -419,10 +409,9 @@ impl KvLocalStore for MemKvStore {
     req: KvTxnGetReq,
   ) -> Result<KvTxnGetResp, KvRpcErr> {
     let read_ts = HlcTs::new(req.read_ms, req.read_log);
-    let (found, val, ver) = match self.read_key(&req.key, read_ts) {
-      Some((v, ts)) => (true, v, ts),
-      None => (false, Vec::new(), HlcTs::ZERO),
-    };
+    let (found, val, ver) = self
+      .read_key(&req.key, read_ts)
+      .map_or((false, Vec::new(), HlcTs::ZERO), |(v, ts)| (true, v, ts));
     Ok(KvTxnGetResp {
       state: TXN_GET_OK,
       found,
@@ -448,21 +437,17 @@ impl KvLocalStore for MemKvStore {
       .key_li
       .iter()
       .enumerate()
-      .map(|(idx, k)| match self.read_key(k, read_ts) {
-        Some((val, ver)) => KvTxnBatchGetItem {
+      .map(|(idx, k)| {
+        let (found, val, ver) = self
+          .read_key(k, read_ts)
+          .map_or((false, Vec::new(), HlcTs::ZERO), |(v, ts)| (true, v, ts));
+        KvTxnBatchGetItem {
           idx: idx as u32,
-          found: true,
+          found,
           val,
           ver_ms: ver.physical_ms,
           ver_log: ver.logical,
-        },
-        None => KvTxnBatchGetItem {
-          idx: idx as u32,
-          found: false,
-          val: Vec::new(),
-          ver_ms: 0,
-          ver_log: 0,
-        },
+        }
       })
       .collect();
     Ok(KvTxnBatchGetResp {

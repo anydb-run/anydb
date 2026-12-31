@@ -149,8 +149,7 @@ fn g00_version_edit_tlv_and_footer_incompat_flags_contract() {
     add_sst_li: vec![SstMeta::new(
       1,
       0,
-      b"a".to_vec(),
-      b"z".to_vec(),
+      (b"a".to_vec(), b"z".to_vec()),
       512,
       8,
       FilterKeyDomain::FullKey,
@@ -284,8 +283,7 @@ fn rv55_02_version_edit_rejects_duplicates_epoch_regression_and_invalid_meta() {
     sst_li: vec![SstMeta::new(
       1,
       0,
-      b"a".to_vec(),
-      b"b".to_vec(),
+      (b"a".to_vec(), b"b".to_vec()),
       64,
       1,
       FilterKeyDomain::FullKey,
@@ -307,8 +305,7 @@ fn rv55_02_version_edit_rejects_duplicates_epoch_regression_and_invalid_meta() {
       SstMeta::new(
         7,
         0,
-        b"c".to_vec(),
-        b"d".to_vec(),
+        (b"c".to_vec(), b"d".to_vec()),
         64,
         1,
         FilterKeyDomain::FullKey,
@@ -316,8 +313,7 @@ fn rv55_02_version_edit_rejects_duplicates_epoch_regression_and_invalid_meta() {
       SstMeta::new(
         7,
         0,
-        b"e".to_vec(),
-        b"f".to_vec(),
+        (b"e".to_vec(), b"f".to_vec()),
         64,
         1,
         FilterKeyDomain::FullKey,
@@ -365,8 +361,7 @@ fn rv55_02_version_edit_rejects_duplicates_epoch_regression_and_invalid_meta() {
     add_sst_li: vec![SstMeta::new(
       7,
       0,
-      b"c".to_vec(),
-      b"d".to_vec(),
+      (b"c".to_vec(), b"d".to_vec()),
       64,
       1,
       FilterKeyDomain::FullKey,
@@ -393,8 +388,7 @@ fn rv55_02_version_edit_rejects_duplicates_epoch_regression_and_invalid_meta() {
     add_sst_li: vec![SstMeta::new(
       7,
       0,
-      b"z".to_vec(),
-      b"a".to_vec(),
+      (b"z".to_vec(), b"a".to_vec()),
       64,
       1,
       FilterKeyDomain::FullKey,
@@ -460,8 +454,7 @@ fn rv55_02_version_edit_rejects_duplicates_epoch_regression_and_invalid_meta() {
     big.sst_li.push(SstMeta::new(
       id,
       1,
-      b"a".to_vec(),
-      b"z".to_vec(),
+      (b"a".to_vec(), b"z".to_vec()),
       128,
       1,
       FilterKeyDomain::FullKey,
@@ -477,8 +470,7 @@ fn rv55_02_version_edit_rejects_duplicates_epoch_regression_and_invalid_meta() {
     add_sst_li: vec![SstMeta::new(
       10_001,
       0,
-      b"a".to_vec(),
-      b"z".to_vec(),
+      (b"a".to_vec(), b"z".to_vec()),
       128,
       1,
       FilterKeyDomain::FullKey,
@@ -577,8 +569,7 @@ fn rl7_06_decode_manifest_rejects_duplicate_sst_id() {
       SstMeta::new(
         7,
         0,
-        b"a".to_vec(),
-        b"b".to_vec(),
+        (b"a".to_vec(), b"b".to_vec()),
         64,
         1,
         FilterKeyDomain::FullKey,
@@ -586,8 +577,7 @@ fn rl7_06_decode_manifest_rejects_duplicate_sst_id() {
       SstMeta::new(
         7,
         1,
-        b"c".to_vec(),
-        b"d".to_vec(),
+        (b"c".to_vec(), b"d".to_vec()),
         64,
         1,
         FilterKeyDomain::FullKey,
@@ -609,8 +599,7 @@ fn rl7_06_apply_version_edit_leaves_manifest_unchanged_on_error() {
   let sst1 = SstMeta::new(
     1,
     0,
-    b"a".to_vec(),
-    b"c".to_vec(),
+    (b"a".to_vec(), b"c".to_vec()),
     64,
     2,
     FilterKeyDomain::FullKey,
@@ -659,8 +648,7 @@ fn rl7_06_apply_version_edit_leaves_manifest_unchanged_on_error() {
     add_sst_li: vec![SstMeta::new(
       1,
       0,
-      b"d".to_vec(),
-      b"e".to_vec(),
+      (b"d".to_vec(), b"e".to_vec()),
       64,
       1,
       FilterKeyDomain::FullKey,

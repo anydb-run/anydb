@@ -3,7 +3,8 @@ use std::mem;
 use memchr::memchr;
 
 use super::{
-  ActivePart, BodySlice, FormEvent, FormFileMeta, FormState, MultipartFormParser,
+  ActivePart, BodySlice, BoundarySuffixState, FormEvent, FormFileMeta, FormState,
+  MultipartFormParser,
   header::{has_raw_header_ctl, is_http_tchar, parse_http_form_disposition},
 };
 use crate::{
@@ -40,12 +41,7 @@ impl MultipartFormParser {
             self.suffix_buf.clear();
             self.suffix_buf.extend_from_slice(&self.tail);
             self.tail.clear();
-            self.state = FormState::BoundarySuffix {
-              from_preamble: true,
-              dash_pending: 0,
-              lws_len: 0,
-              pending_cr: false,
-            };
+            self.state = FormState::BoundarySuffix(BoundarySuffixState::new(true));
             return Ok(());
           }
           continue;
@@ -96,65 +92,57 @@ impl MultipartFormParser {
     &mut self,
     chunk: &[u8],
     pos: &mut usize,
-    from_preamble: bool,
-    mut dash_pending: u8,
-    mut lws_len: usize,
-    mut pending_cr: bool,
+    mut suffix: BoundarySuffixState,
   ) -> Result<Option<FormEvent<'static>>> {
     while let Some(&b) = chunk.get(*pos) {
-      if pending_cr {
+      if suffix.pending_cr {
         if b == b'\n' {
           *pos += 1;
-          return self.complete_boundary(from_preamble, dash_pending == 2);
+          return self.complete_boundary(suffix.from_preamble, suffix.dash_pending == 2);
         }
-        return self.abort_boundary_suffix(from_preamble, true, b, pos);
+        return self.abort_boundary_suffix(suffix.from_preamble, true, b, pos);
       }
 
-      if dash_pending == 1 {
+      if suffix.dash_pending == 1 {
         if b == b'-' {
           self.suffix_buf.push(b);
-          dash_pending = 2;
+          suffix.dash_pending = 2;
           *pos += 1;
           continue;
         }
-        return self.abort_boundary_suffix(from_preamble, false, b, pos);
+        return self.abort_boundary_suffix(suffix.from_preamble, false, b, pos);
       }
 
-      if dash_pending == 0 && lws_len == 0 && b == b'-' {
+      if suffix.dash_pending == 0 && suffix.lws_len == 0 && b == b'-' {
         self.suffix_buf.push(b);
-        dash_pending = 1;
+        suffix.dash_pending = 1;
         *pos += 1;
         continue;
       }
 
-      if matches!(b, b' ' | b'\t') && lws_len < MAX_BOUNDARY_LWS_BYTE {
+      if matches!(b, b' ' | b'\t') && suffix.lws_len < MAX_BOUNDARY_LWS_BYTE {
         self.suffix_buf.push(b);
-        lws_len += 1;
+        suffix.lws_len += 1;
         *pos += 1;
         continue;
       }
 
       if b == b'\r' {
-        pending_cr = true;
+        suffix.pending_cr = true;
         *pos += 1;
         continue;
       }
 
-      if from_preamble && b == b'\n' {
+      if suffix.from_preamble && b == b'\n' {
         return Err(Error::MalformedMime(
           "invalid multipart boundary line ending",
         ));
       }
 
-      return self.abort_boundary_suffix(from_preamble, false, b, pos);
+      return self.abort_boundary_suffix(suffix.from_preamble, false, b, pos);
     }
 
-    self.state = FormState::BoundarySuffix {
-      from_preamble,
-      dash_pending,
-      lws_len,
-      pending_cr,
-    };
+    self.state = FormState::BoundarySuffix(suffix);
     Ok(None)
   }
 
@@ -368,12 +356,7 @@ impl MultipartFormParser {
       if self.tail.len() == self.delim.len() {
         self.suffix_buf.clear();
         mem::swap(&mut self.suffix_buf, &mut self.tail);
-        self.state = FormState::BoundarySuffix {
-          from_preamble: false,
-          dash_pending: 0,
-          lws_len: 0,
-          pending_cr: false,
-        };
+        self.state = FormState::BoundarySuffix(BoundarySuffixState::new(false));
         return Ok(BodySlice::Continue);
       }
       return Ok(BodySlice::NeedMore);
@@ -419,12 +402,7 @@ impl MultipartFormParser {
       self.suffix_buf.clear();
       self.suffix_buf.extend_from_slice(&self.delim);
       *pos += self.delim.len();
-      self.state = FormState::BoundarySuffix {
-        from_preamble: false,
-        dash_pending: 0,
-        lws_len: 0,
-        pending_cr: false,
-      };
+      self.state = FormState::BoundarySuffix(BoundarySuffixState::new(false));
       return Ok(BodySlice::Continue);
     }
     self.tail.extend_from_slice(at_cr);

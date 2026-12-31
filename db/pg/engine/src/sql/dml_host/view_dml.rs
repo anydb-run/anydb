@@ -32,7 +32,7 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{SessionIdentity, TenantPlaneSpi};
 use anydb_spi_type::SqlType;
 use anydb_sql_dialect::PgDialect;
-use anydb_store::SqlTxnOwner;
+use anydb_store::{SqlTxn, SqlTxnOwner};
 use anydb_trigger::{Event, Level, RowImage, Timing, TriggerSet};
 use hio_sync::AbortToken;
 use ihash::HashMap;
@@ -51,6 +51,7 @@ use crate::{
     diag::{internal, store_error_diag},
     exec_bridge::{BridgeCtx, ObjPrivReq, check_obj_priv},
     format::command_tag,
+    plan_run::delay_abortable,
     txn::control::CommitError,
     util::effective_search_path,
   },
@@ -301,23 +302,37 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       self.identity.auth.clone(),
     );
     let (overlay_empty, stmt_read_ts) = {
-      let mut guard = txn_handle.lease().map_err(store_error_diag)?;
+      let mut guard = match txn_handle.lease() {
+        Ok(guard) => guard,
+        Err(err) => {
+          self.abort_failed_view_dml(explicit).await;
+          return Err(store_error_diag(err));
+        }
+      };
       guard.set_budget(budget);
       guard.set_lock_wait_ms(self.effective_timeout().lock_ms);
-      if explicit {
-        guard
-          .begin_stmt_snapshot()
-          .await
-          .map_err(store_error_diag)?;
+      let snap_res = if explicit {
+        guard.begin_stmt_snapshot().await
       } else {
-        guard.pin_autocommit_snapshot().map_err(store_error_diag)?;
+        guard.pin_autocommit_snapshot().await
+      };
+      if let Err(err) = snap_res {
+        drop(guard);
+        self.abort_failed_view_dml(explicit).await;
+        return Err(store_error_diag(err));
       }
       (
         guard.overlay().is_none_or(|overlay| overlay.is_empty()),
         guard.stmt_read_ts(),
       )
     };
-    let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
+    let catalog = match pinned(|| self.catalog_snapshot(budget)).await {
+      Ok(catalog) => catalog,
+      Err(err) => {
+        self.abort_failed_view_dml(explicit).await;
+        return Err(err);
+      }
+    };
     let eval_effect = Rc::new(RefCell::new(EvalEffect::default()));
     eval_effect
       .borrow_mut()
@@ -362,6 +377,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       trampoline: RoutineTrampoline::default(),
     };
     let Some(mut host) = bridge.routine_host() else {
+      drop(bridge);
+      self.abort_failed_view_dml(explicit).await;
       return Err(internal("routine host is unavailable"));
     };
     let mut rows: Vec<DataRow> = Vec::new();
@@ -440,39 +457,45 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     };
     drop(host);
     drop(bridge);
-    {
-      let mut guard = txn_handle.lease().map_err(store_error_diag)?;
-      guard.end_stmt_snapshot();
-    }
+    let (pair, outcome) = match txn_handle.lease() {
+      Ok(mut guard) => (guard.detach_stmt_snapshot(), outcome),
+      Err(err) => ((None, None), outcome.and(Err(store_error_diag(err)))),
+    };
+    SqlTxn::<B>::rollback_stmt_txn_pair(pair).await;
     if let Err(err) = outcome {
-      if explicit {
-        self.txn.state = TransactionStatus::FailedTransaction;
-      } else if let Some(txn_owner) = self.txn.shared.take() {
-        let _ = pinned(|| txn_owner.rollback()).await;
-        self.release_xact_advisory().await;
-        self.gin_discard();
-        self.clear_pending_routine();
-        self.txn.notify_buf.rollback();
-        AfterTriggerState::clear_all(&self.txn.after_trigger).await;
-        self.txn.start = None;
-        self.txn.state = TransactionStatus::Idle;
+      self.abort_failed_view_dml(explicit).await;
+      return Err(err);
+    }
+    let (staged, sleep_sec) = {
+      let effect = eval_effect.borrow();
+      (self.stage_eval_notify(&effect), effect.sleep_sec)
+    };
+    let pre_commit_res = match staged {
+      Ok(()) if sleep_sec.is_finite() && sleep_sec > 0.0 => {
+        pinned(|| delay_abortable(sleep_sec, abort, budget)).await
       }
+      Ok(()) => Ok(()),
+      Err(err) => Err(err),
+    };
+    if let Err(err) = pre_commit_res {
+      self.abort_failed_view_dml(explicit).await;
+      return Err(err);
+    }
+    let mut guc_write_li = guc_update_li.borrow_mut().drain(..).collect::<Vec<_>>();
+    if !explicit {
+      guc_write_li.retain(|write| !write.is_local);
+    }
+    if !guc_write_li.is_empty()
+      && let Err(err) = pinned(|| self.apply_guc_write_li(guc_write_li, budget)).await
+    {
+      self.abort_failed_view_dml(explicit).await;
       return Err(err);
     }
     if !explicit {
       if self.txn.after_trigger.borrow().has_pending_deferred()
         && let Err(err) = pinned(|| self.flush_deferred_triggers(budget, abort)).await
       {
-        if let Some(txn_owner) = self.txn.shared.take() {
-          let _ = pinned(|| txn_owner.rollback()).await;
-        }
-        self.release_xact_advisory().await;
-        self.gin_discard();
-        self.clear_pending_routine();
-        self.txn.notify_buf.rollback();
-        AfterTriggerState::clear_all(&self.txn.after_trigger).await;
-        self.txn.start = None;
-        self.txn.state = TransactionStatus::Idle;
+        self.abort_failed_view_dml(explicit).await;
         return Err(err);
       }
       AfterTriggerState::clear_all(&self.txn.after_trigger).await;
@@ -551,6 +574,31 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       Rc::new(mod_li),
       result_fmt_li,
     )
+  }
+
+  /// Detaches any active statement snapshot and resets failed view DML state.
+  async fn abort_failed_view_dml(&mut self, explicit: bool) {
+    if let Some(txn_owner) = self.txn.shared.as_ref()
+      && let Ok(mut guard) = txn_owner.lease()
+    {
+      let pair = guard.detach_stmt_snapshot();
+      drop(guard);
+      SqlTxn::<B>::rollback_stmt_txn_pair(pair).await;
+    }
+    if explicit {
+      self.txn.state = TransactionStatus::FailedTransaction;
+      return;
+    }
+    if let Some(txn_owner) = self.txn.shared.take() {
+      let _ = pinned(|| txn_owner.rollback()).await;
+    }
+    self.release_xact_advisory().await;
+    self.gin_discard();
+    self.clear_pending_routine();
+    self.txn.notify_buf.rollback();
+    AfterTriggerState::clear_all(&self.txn.after_trigger).await;
+    self.txn.start = None;
+    self.txn.state = TransactionStatus::Idle;
   }
 
   fn resolve_view_target(

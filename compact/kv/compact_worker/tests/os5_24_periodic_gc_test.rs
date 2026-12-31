@@ -230,8 +230,7 @@ fn full_sst(id: u64, level: u8, min: &[u8], max: &[u8]) -> SstMeta {
   SstMeta::new(
     id,
     level,
-    min.to_vec(),
-    max.to_vec(),
+    (min.to_vec(), max.to_vec()),
     64,
     1,
     FilterKeyDomain::FullKey,

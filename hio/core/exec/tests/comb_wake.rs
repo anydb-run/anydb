@@ -14,7 +14,9 @@ use core::{
   task::{Context, Poll, Waker},
 };
 use std::{
+  cell::Cell,
   pin::pin,
+  rc::Rc,
   sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -24,7 +26,10 @@ use std::{
   time::{Duration, Instant},
 };
 
-use hio_exec::{join_all, join_wave, try_join_all};
+use hio_exec::{
+  join_all, join_wave, maybe_yield, need_preempt, preempt_slice_ns, set_preempt_slice_ns,
+  try_join_all, yield_now,
+};
 
 struct ParkState {
   thread: Thread,
@@ -157,4 +162,114 @@ fn ur6_01_clear_queued_acqrel_coalescing_wake_stress() {
       Ok(expected)
     );
   }
+}
+
+#[test]
+fn yield_now_inside_join_all_interleaves_siblings() {
+  let flag = Rc::new(Cell::new(false));
+  let flag_wait = Rc::clone(&flag);
+  let flag_flip = Rc::clone(&flag);
+  let waiter = async move {
+    let mut yields = 0_usize;
+    while !flag_wait.get() {
+      yields += 1;
+      assert!(
+        yields < 16,
+        "yield_now inside join_all spun without yielding"
+      );
+      yield_now().await;
+    }
+    yields
+  };
+  let flipper = async move {
+    yield_now().await;
+    flag_flip.set(true);
+    0_usize
+  };
+  type BoxFut = Pin<Box<dyn Future<Output = usize>>>;
+  let futs: [BoxFut; 2] = [Box::pin(waiter), Box::pin(flipper)];
+  let out = block_with_deadline(join_all(futs), "yield_now_join_all");
+  // Waiter polls once (false), yields; flipper polls once, yields;
+  // waiter polls (false), yields; flipper sets flag true; waiter sees true.
+  assert_eq!(out, vec![2, 0]);
+  assert!(flag.get());
+}
+
+struct SliceGuard(u64);
+
+impl Drop for SliceGuard {
+  fn drop(&mut self) {
+    set_preempt_slice_ns(self.0);
+  }
+}
+
+struct FlagWake(AtomicBool);
+
+impl Wake for FlagWake {
+  fn wake(self: Arc<Self>) {
+    self.wake_by_ref();
+  }
+
+  fn wake_by_ref(self: &Arc<Self>) {
+    self.0.store(true, Ordering::Release);
+  }
+}
+
+#[test]
+fn maybe_yield_inside_join_all_interleaves_siblings() {
+  let _guard = SliceGuard(preempt_slice_ns());
+  set_preempt_slice_ns(0);
+
+  let flag = Rc::new(Cell::new(false));
+  let flag_wait = Rc::clone(&flag);
+  let flag_flip = Rc::clone(&flag);
+  let waiter = async move {
+    let mut yields = 0_usize;
+    while !flag_wait.get() {
+      yields += 1;
+      assert!(
+        yields < 16,
+        "maybe_yield inside join_all spun without yielding"
+      );
+      maybe_yield().await;
+    }
+    yields
+  };
+  let flipper = async move {
+    maybe_yield().await;
+    flag_flip.set(true);
+    0_usize
+  };
+  type BoxFut = Pin<Box<dyn Future<Output = usize>>>;
+  let futs: [BoxFut; 2] = [Box::pin(waiter), Box::pin(flipper)];
+  let out = block_with_deadline(join_all(futs), "maybe_yield_join_all");
+  // Waiter polls once (false), yields; flipper polls once, yields;
+  // waiter polls (false), yields; flipper sets flag true; waiter sees true.
+  assert_eq!(out, vec![2, 0]);
+  assert!(flag.get());
+}
+
+#[test]
+fn maybe_yield_custom_non_noop_waker_yields_once() {
+  let _guard = SliceGuard(preempt_slice_ns());
+  set_preempt_slice_ns(0);
+
+  let mut fut = pin!(maybe_yield());
+  let mut noop_cx = Context::from_waker(Waker::noop());
+  assert_eq!(fut.as_mut().poll(&mut noop_cx), Poll::Ready(()));
+  assert!(
+    need_preempt(),
+    "polling maybe_yield with Waker::noop() must not consume preemption state"
+  );
+
+  let woke = Arc::new(FlagWake(AtomicBool::new(false)));
+  let waker = Waker::from(Arc::clone(&woke));
+  let mut cx = Context::from_waker(&waker);
+  let mut fut = pin!(maybe_yield());
+  assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+  assert!(
+    woke.0.load(Ordering::Acquire),
+    "maybe_yield must wake a custom non-noop waker when yielding"
+  );
+  assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(()));
 }

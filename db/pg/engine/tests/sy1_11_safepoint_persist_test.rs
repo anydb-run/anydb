@@ -8,17 +8,22 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{LeaseOwnerId, TimeoutBudget, hlc_to_tso_u64, tso_to_hlc_u64};
+use anydb_base::{LeaseOwnerId, TimeoutBudget, Tso, hlc_to_tso_u64, tso_to_hlc_u64};
 use anydb_catalog::{Catalog, FIRST_USER_PHYS_TABLE_ID};
 use anydb_ddl::{
-  GC_LIFE_TIME_MS, GcAdvance, GcLeaseStamp, GcQueue, GcRun, GcTask, SafePointPlane, table_range,
+  GC_LIFE_TIME_MS, GcAdvance, GcLeaseStamp, GcQueue, GcRun, GcTask, SafePointPlane,
+  kv_delete_barrier, kv_gc_bound, kv_set_barrier, table_range,
 };
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_mock_tenant::MockTenantPlane;
-use anydb_pg_engine::{AnyDbConfig, EngineCtx, cdc_feed::BackgroundCdcFeed};
+use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, EngineCtx, cdc_feed::BackgroundCdcFeed};
 use anydb_pg_repl::{ReplBackend, service_id};
-use anydb_spi_kv::{KvStore, KvTxn};
-use anydb_spi_type::TSO_LOGICAL_BIT;
+use anydb_spi_kv::{
+  GC_LEASE_TAG_LEASE, GC_LEASE_TAG_NODE_GENERATION, GC_LEASE_TAG_WATERMARK, GcLeaseFloorState,
+  KvStore, KvTxn, SYS_GC_LEASE_PREFIX, WriteCond, WriteItem, WriteOp, scan_gc_lease_floor,
+  scan_gc_lease_floor_state,
+};
+use anydb_spi_type::{DeadlineMs, KeyspaceCodec, KeyspaceId, TSO_LOGICAL_BIT};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use hlc_clock::HlcTs;
@@ -291,6 +296,225 @@ fn sy1_11_dual_core_floor_hook_and_expired_kv_barrier_prune() -> TestResult {
       .kv_gc_bound(&store, keyspace_id, TimeoutBudget::empty())
       .await?;
     assert!(bound.gc_safe_point > ts_100);
+    Ok::<(), Box<dyn Error>>(())
+  }))
+}
+
+#[test]
+fn sy1_11_split_system_infra_tick_advances_sys_keyspace_and_respects_barrier() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let now_ms = 2_000_000_u64;
+    cluster.store().set_clock(HlcTs::new(now_ms, 0));
+    let raw_store = cluster.store().clone();
+    let cfg = AnyDbConfig::default();
+    let budget = TimeoutBudget::empty();
+
+    let sys_ks = KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb_sys");
+    let pg_ks = KeyspaceCodec::new(KeyspaceId::new(2)?, "anydb_pg");
+    let sys_ks_id = sys_ks.id().get();
+    let pg_ks_id = pg_ks.id().get();
+
+    // Install a durable barrier on `sys_keyspace_id` before any watermark is written.
+    let barrier_ts = ts_ms(500_000);
+    let sys_barrier_id = service_id(sys_ks_id, 1, 1, 1, 201);
+    kv_set_barrier(
+      &raw_store,
+      (sys_ks_id, &sys_barrier_id),
+      barrier_ts,
+      600,
+      budget,
+    )
+    .await?;
+    assert_eq!(
+      scan_gc_lease_floor(&raw_store, now_ms, DeadlineMs(u64::MAX)).await?,
+      None,
+      "unexpired sys_keyspace barrier without watermark must fail closed"
+    );
+
+    let plane = Rc::new(MockTenantPlane::new());
+    let engine = EngineCtx::from_backends_with_keyspace_and_plane(
+      raw_store.clone(),
+      pg_ks.clone(),
+      raw_store.clone(),
+      sys_ks.clone(),
+      Rc::clone(&plane),
+      &cfg,
+    )?;
+    let mut instance = AnyDbBuilder::new(cfg.clone())
+      .with_seed(false)
+      .build_with_engine::<_, MockTenantPlane, BackgroundCdcFeed>(engine, Tso::ZERO)
+      .await?;
+    let _ = instance.infra_tick().await?;
+
+    let expected_horizon = ts_ms(now_ms - GC_LIFE_TIME_MS);
+    let pg_bound = kv_gc_bound(&raw_store, pg_ks_id, budget).await?;
+    assert_eq!(pg_bound.gc_safe_point, expected_horizon);
+    let sys_bound = kv_gc_bound(&raw_store, sys_ks_id, budget).await?;
+    assert_eq!(sys_bound.gc_safe_point, barrier_ts);
+    assert_eq!(
+      scan_gc_lease_floor(&raw_store, now_ms, DeadlineMs(u64::MAX)).await?,
+      Some(barrier_ts),
+      "split_system infra_tick must advance sys_keyspace watermark clamped by its barrier"
+    );
+    instance.shutdown().await?;
+
+    // Release the sys_keyspace barrier and verify the next infra tick advances sys_keyspace.
+    assert_eq!(
+      kv_delete_barrier(&raw_store, sys_ks_id, &sys_barrier_id, budget).await?,
+      None
+    );
+    let engine2 = EngineCtx::from_backends_with_keyspace_and_plane(
+      raw_store.clone(),
+      pg_ks,
+      raw_store.clone(),
+      sys_ks,
+      plane,
+      &cfg,
+    )?;
+    let mut instance2 = AnyDbBuilder::new(cfg)
+      .with_seed(false)
+      .build_with_engine::<_, MockTenantPlane, BackgroundCdcFeed>(engine2, Tso::ZERO)
+      .await?;
+    let _ = instance2.infra_tick().await?;
+    assert_eq!(
+      kv_gc_bound(&raw_store, sys_ks_id, budget)
+        .await?
+        .gc_safe_point,
+      expected_horizon
+    );
+    assert_eq!(
+      scan_gc_lease_floor(&raw_store, now_ms, DeadlineMs(u64::MAX)).await?,
+      Some(expected_horizon)
+    );
+    instance2.shutdown().await?;
+    Ok::<(), Box<dyn Error>>(())
+  }))
+}
+
+#[test]
+fn sy1_11_pure_kv_keyspace_floor_state_distinguishes_unconfigured_blocked_and_floor() -> TestResult
+{
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let codec = cluster.codec("pure_kv")?;
+    let ks = codec.id().get();
+    let kv = cluster.scoped(codec);
+    let budget = TimeoutBudget::empty();
+    let now_ms = 2_000_000_u64;
+    cluster.store().set_clock(HlcTs::new(now_ms, 0));
+
+    // Empty `SYS_GC_LEASE` reports `Unconfigured` while `scan_gc_lease_floor` stays fail-closed.
+    assert_eq!(
+      scan_gc_lease_floor_state(&kv, now_ms, DeadlineMs(u64::MAX)).await?,
+      GcLeaseFloorState::Unconfigured
+    );
+    assert_eq!(
+      scan_gc_lease_floor(&kv, now_ms, DeadlineMs(u64::MAX)).await?,
+      None
+    );
+
+    // Node-generation rows (`b'g'`) alone keep the state `Unconfigured`.
+    let mut gen_key = SYS_GC_LEASE_PREFIX.to_vec();
+    gen_key.push(GC_LEASE_TAG_NODE_GENERATION);
+    gen_key.extend_from_slice(&1_u64.to_be_bytes());
+    let fence = kv.shard_fence(&gen_key)?;
+    kv.write_batch(
+      &[fence],
+      &[WriteItem {
+        key: gen_key,
+        op: WriteOp::Put(7_u64.to_be_bytes().to_vec()),
+        cond: WriteCond::None,
+      }],
+      None,
+    )
+    .await?;
+    assert_eq!(
+      scan_gc_lease_floor_state(&kv, now_ms, DeadlineMs(u64::MAX)).await?,
+      GcLeaseFloorState::Unconfigured
+    );
+    assert_eq!(
+      scan_gc_lease_floor(&kv, now_ms, DeadlineMs(u64::MAX)).await?,
+      None
+    );
+
+    // Installing an unexpired barrier without a durable watermark reports `Blocked`.
+    let barrier_id = service_id(ks, 1, 1, 1, 301);
+    kv_set_barrier(&kv, (ks, &barrier_id), ts_ms(300_000), 60, budget).await?;
+    assert_eq!(
+      scan_gc_lease_floor_state(&kv, now_ms, DeadlineMs(u64::MAX)).await?,
+      GcLeaseFloorState::Blocked
+    );
+    assert_eq!(
+      scan_gc_lease_floor(&kv, now_ms, DeadlineMs(u64::MAX)).await?,
+      None
+    );
+
+    // Once that barrier expires with no SQL/DDL lease or watermark rows, state returns to `Unconfigured`.
+    let after_expiry_ms = now_ms + 61_000;
+    cluster.store().set_clock(HlcTs::new(after_expiry_ms, 0));
+    assert_eq!(
+      scan_gc_lease_floor_state(&kv, after_expiry_ms, DeadlineMs(u64::MAX)).await?,
+      GcLeaseFloorState::Unconfigured
+    );
+    assert_eq!(
+      scan_gc_lease_floor(&kv, after_expiry_ms, DeadlineMs(u64::MAX)).await?,
+      None
+    );
+
+    // A declared SQL lease row without a durable watermark must report `Blocked`.
+    let mut lease_key = SYS_GC_LEASE_PREFIX.to_vec();
+    lease_key.push(GC_LEASE_TAG_LEASE);
+    lease_key.extend_from_slice(&ks.to_be_bytes());
+    let fence = kv.shard_fence(&lease_key)?;
+    kv.write_batch(
+      &[fence],
+      &[WriteItem {
+        key: lease_key,
+        op: WriteOp::Put(vec![0_u8; 32]),
+        cond: WriteCond::None,
+      }],
+      None,
+    )
+    .await?;
+    assert_eq!(
+      scan_gc_lease_floor_state(&kv, after_expiry_ms, DeadlineMs(u64::MAX)).await?,
+      GcLeaseFloorState::Blocked
+    );
+    assert_eq!(
+      scan_gc_lease_floor(&kv, after_expiry_ms, DeadlineMs(u64::MAX)).await?,
+      None
+    );
+
+    // Persisting a positive watermark row transitions the state to `Floor(ts)`.
+    let wm_ts = ts_ms(1_400_000);
+    let mut wm_key = SYS_GC_LEASE_PREFIX.to_vec();
+    wm_key.push(GC_LEASE_TAG_WATERMARK);
+    wm_key.extend_from_slice(&ks.to_be_bytes());
+    let mut wm_val = Vec::with_capacity(16);
+    wm_val.extend_from_slice(&wm_ts.to_be_bytes());
+    wm_val.extend_from_slice(&wm_ts.to_be_bytes());
+    let fence = kv.shard_fence(&wm_key)?;
+    kv.write_batch(
+      &[fence],
+      &[WriteItem {
+        key: wm_key,
+        op: WriteOp::Put(wm_val),
+        cond: WriteCond::None,
+      }],
+      None,
+    )
+    .await?;
+    assert_eq!(
+      scan_gc_lease_floor_state(&kv, after_expiry_ms, DeadlineMs(u64::MAX)).await?,
+      GcLeaseFloorState::Floor(wm_ts)
+    );
+    assert_eq!(
+      scan_gc_lease_floor(&kv, after_expiry_ms, DeadlineMs(u64::MAX)).await?,
+      Some(wm_ts)
+    );
     Ok::<(), Box<dyn Error>>(())
   }))
 }

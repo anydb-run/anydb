@@ -603,7 +603,7 @@ fn read_committed_scan_pages_share_one_statement_snapshot() -> TestResult {
     assert_eq!(pinned.len(), 2_100);
     assert!(pinned.iter().all(|(key, _)| key.as_slice() != b"p9999"));
 
-    reader.end_stmt_snapshot();
+    reader.end_stmt_snapshot().await;
     let refreshed = reader.scan(b"p", b"q", 3_000).await?;
     assert_eq!(refreshed.len(), 2_101);
     reader.rollback().await?;

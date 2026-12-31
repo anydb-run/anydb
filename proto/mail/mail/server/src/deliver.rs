@@ -175,7 +175,7 @@ where
 
   async fn materialize_stream(
     &self,
-    mut tx: DeliverTx,
+    tx: &mut DeliverTx,
   ) -> Result<(Vec<u8>, ParsedMail, Option<MemReservation>)> {
     let parsed = match tx.parser.take() {
       Some(p) => p
@@ -208,11 +208,10 @@ where
   }
 
   /// Finalizes one inbound or submission DATA transaction at an explicit timestamp.
-  pub async fn commit_tx_at(&self, tx: DeliverTx, now_ms: u64) -> Result<String> {
+  pub async fn commit_tx_at(&self, mut tx: DeliverTx, now_ms: u64) -> Result<String> {
     self.drain_orphan_spool().await;
     let hop_depth = tx.hop_depth;
-    let mode = tx.mode.clone();
-    let (raw, parsed, _budget_guard) = self.materialize_stream(tx).await?;
+    let (raw, parsed, _budget_guard) = self.materialize_stream(&mut tx).await?;
     if hop_depth >= MAX_MAIL_HOP_DEPTH {
       return Err(Error::LoopDepthExceeded);
     }
@@ -220,7 +219,7 @@ where
       return Err(Error::LoopDepthExceeded);
     }
 
-    match &mode {
+    match &tx.mode {
       DeliverMode::Inbound {
         peer,
         helo,
@@ -321,29 +320,28 @@ where
 
     // Deduplicate identical envelope recipients case-insensitively (`ML13`) while keeping
     // distinct forward targets for the same recipient.
-    let mut seen_rcpts: IHashSet<(String, Option<(String, u64)>)> = IHashSet::new();
+    let mut seen_rcpts: IHashSet<(&str, Option<(&str, u64)>)> = IHashSet::new();
     let mut unique_routes: Vec<(String, &MailRouteCtx)> = Vec::with_capacity(ctx.rcpt_li.len());
     for (rcpt, route) in ctx.rcpt_li {
-      let norm = route.recipient.clone();
-      let key = match &route.action {
-        RouteAction::Forward { target, rule_id } => (norm, Some((target.clone(), *rule_id))),
-        _ => (norm, None),
+      let fwd_key = match &route.action {
+        RouteAction::Forward { target, rule_id } => Some((target.as_str(), *rule_id)),
+        _ => None,
       };
-      if seen_rcpts.insert(key) {
+      if seen_rcpts.insert((route.recipient.as_str(), fwd_key)) {
         unique_routes.push((rcpt.clone(), route));
       }
     }
-    let recipients: Vec<String> = unique_routes.iter().map(|(r, _)| r.clone()).collect();
 
     // Verify SPF/DKIM/DMARC/ARC ONCE per DATA transaction against preserved CRLF bytes (`ML15`).
+    let auth_input = InboundAuthInput {
+      peer: ctx.peer,
+      helo: ctx.helo,
+      sender: ctx.sender,
+      raw_eml: raw,
+    };
     let auth_report = self
       .verifier
-      .verify_report(&InboundAuthInput {
-        peer: ctx.peer,
-        helo: ctx.helo,
-        sender: ctx.sender,
-        raw_eml: raw,
-      })
+      .verify_report_at(&auth_input, ctx.now_ms / 1_000)
       .await;
     if (auth_report.dmarc_temp_err || auth_report.arc_temp_err) && self.cfg.strict_dmarc_temp_err {
       return Err(Error::TempError("DMARC or ARC DNS lookup failed"));
@@ -359,9 +357,9 @@ where
     // Slice attachments using offsets from original `raw` BEFORE prepending Authentication-Results.
     let attachments = build_attachments(raw, parsed)?;
     let auth_raw = auth_report.prepend_auth_results(&self.cfg.hostname, raw);
-    let rfc_message_id = parsed.message_id.clone().unwrap_or_default();
-    let subject = parsed.subject.clone().unwrap_or_default();
-    let snippet = parsed.snippet.clone();
+    let rfc_message_id = parsed.message_id.as_deref().unwrap_or("");
+    let subject = parsed.subject.as_deref().unwrap_or("");
+    let snippet = parsed.snippet.as_str();
 
     // Process RFC 5965 ARF/FBL ONLY per authenticated authorized FBL route (`RV38_02`).
     let trace_id = ihash::hash64(raw);
@@ -378,12 +376,12 @@ where
         arf.feedback_type.as_str(),
         "abuse" | "fraud" | "opt-out" | "spam"
       );
-      let mut processed_fbl_domains: IHashSet<(u64, String)> = IHashSet::new();
+      let mut processed_fbl_domains: IHashSet<(u64, &str)> = IHashSet::new();
       for (_, route) in &unique_routes {
         if !self.is_authorized_fbl_target(route, &auth_report, &arf) {
           continue;
         }
-        if !processed_fbl_domains.insert((route.tenant_id.get(), route.domain_norm.clone())) {
+        if !processed_fbl_domains.insert((route.tenant_id.get(), route.domain_norm.as_str())) {
           continue;
         }
         if suppress_feedback {
@@ -449,6 +447,15 @@ where
       }
     }
 
+    let mut recipients = Vec::new();
+    if unique_routes.iter().any(|(_, r)| {
+      matches!(
+        r.action,
+        RouteAction::Mailbox { .. } | RouteAction::Worker { .. }
+      )
+    }) {
+      recipients = unique_routes.iter().map(|(r, _)| r.clone()).collect();
+    }
     let mut seen_mailboxes: IHashSet<(u64, u64)> = IHashSet::new();
     let mut last_id = 0_u64;
     for (recipient, route) in unique_routes {
@@ -470,9 +477,9 @@ where
                 sender: ctx.sender,
                 delivered_to: &route.recipient,
                 recipients: &recipients,
-                rfc_message_id: &rfc_message_id,
-                subject: &subject,
-                snippet: &snippet,
+                rfc_message_id,
+                subject,
+                snippet,
                 auth_report: &auth_report,
                 auth_raw: &auth_raw,
                 parsed,
@@ -562,9 +569,9 @@ where
                 auth_raw: &auth_raw,
                 parsed,
                 attachments: &attachments,
-                rfc_message_id: &rfc_message_id,
-                subject: &subject,
-                snippet: &snippet,
+                rfc_message_id,
+                subject,
+                snippet,
                 auth_report: &auth_report,
                 is_quarantined,
                 trace_id,

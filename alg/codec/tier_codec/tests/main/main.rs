@@ -1,8 +1,8 @@
 use std::ptr;
 
 use tier_codec::{
-  CodecError, CodecKind, DecodeDict, DefaultCodecPolicy, LocalTierCodec, PreparedDict, TierProfile,
-  probe_entropy,
+  CodecError, CodecKind, DecodeDict, DefaultCodecPolicy, EncodeOpts, LocalTierCodec, PreparedDict,
+  TierProfile, probe_entropy,
 };
 
 mod frame_tls;
@@ -250,10 +250,7 @@ fn encode_into_direct_and_tight_buffer_paths() {
     codec.encode_into(
       &sample,
       &mut too_small,
-      TierProfile::Hot,
-      false,
-      &policy,
-      None
+      EncodeOpts::new(TierProfile::Hot, &policy),
     ),
     Err(CodecError::OutputTooSmall)
   ));
@@ -267,7 +264,7 @@ fn encode_into_direct_and_tight_buffer_paths() {
   ] {
     let mut direct_dst = vec![0_u8; sample.len() + 4096];
     let s_direct = codec
-      .encode_into(&sample, &mut direct_dst, tier, false, &policy, None)
+      .encode_into(&sample, &mut direct_dst, EncodeOpts::new(tier, &policy))
       .unwrap();
     assert_ne!(s_direct.codec, CodecKind::Raw);
     let d1 = codec
@@ -282,7 +279,7 @@ fn encode_into_direct_and_tight_buffer_paths() {
 
     let mut tight_dst = vec![0_u8; sample.len()];
     let s_tight = codec
-      .encode_into(&sample, &mut tight_dst, tier, false, &policy, None)
+      .encode_into(&sample, &mut tight_dst, EncodeOpts::new(tier, &policy))
       .unwrap();
     assert_eq!(s_tight.codec, s_direct.codec);
     assert_eq!(s_tight.stored_len, s_direct.stored_len);
@@ -296,7 +293,16 @@ fn encode_into_direct_and_tight_buffer_paths() {
   let inh_dst_len = sample.len() + 4096;
   let mut dst = vec![0_u8; inh_dst_len];
   let s_inh = codec
-    .encode_into(&sample, &mut dst, TierProfile::Warm, true, &policy, None)
+    .encode_into(
+      &sample,
+      &mut dst,
+      EncodeOpts {
+        tier: TierProfile::Warm,
+        inherited_high_entropy: true,
+        policy: &policy,
+        dict: None,
+      },
+    )
     .unwrap();
   assert_eq!(s_inh.codec, CodecKind::Raw);
   assert!(s_inh.high_entropy_hint);
@@ -304,7 +310,7 @@ fn encode_into_direct_and_tight_buffer_paths() {
 
   let hard = lcg_random(2048);
   let s_hard = codec
-    .encode_into(&hard, &mut dst, TierProfile::Hot, false, &policy, None)
+    .encode_into(&hard, &mut dst, EncodeOpts::new(TierProfile::Hot, &policy))
     .unwrap();
   assert_eq!(s_hard.codec, CodecKind::Raw);
   assert!(!s_hard.high_entropy_hint);
@@ -315,10 +321,7 @@ fn encode_into_direct_and_tight_buffer_paths() {
     .encode_into(
       &hard,
       &mut tight_hard,
-      TierProfile::Hot,
-      false,
-      &policy,
-      None,
+      EncodeOpts::new(TierProfile::Hot, &policy),
     )
     .unwrap();
   assert_eq!(s_th.codec, CodecKind::Raw);
@@ -568,7 +571,11 @@ fn lazy_init_bounded_scratch_retention_and_shrink() {
   let policy = DefaultCodecPolicy::new();
   let mut tight = vec![0_u8; big.len()];
   let s = codec
-    .encode_into(&big, &mut tight, TierProfile::Warm, false, &policy, None)
+    .encode_into(
+      &big,
+      &mut tight,
+      EncodeOpts::new(TierProfile::Warm, &policy),
+    )
     .unwrap();
   let dec_ref = codec
     .decode_ref(s.codec, &tight[..s.stored_len], big.len(), None)
@@ -590,4 +597,38 @@ fn lazy_init_bounded_scratch_retention_and_shrink() {
     codec.decode_ref(enc_c, &saved, small.len(), None).unwrap(),
     small.as_slice()
   );
+}
+
+#[test]
+fn entropy_probe_samples_head_middle_tail_on_large_payload() {
+  let mut codec = LocalTierCodec::new().unwrap();
+
+  // 48 KiB payload: 9,600 incompressible random bytes followed by zeros must not bypass compression.
+  let mut mixed = lcg_random(9600);
+  mixed.resize(48 * 1024, 0);
+  let rep_mixed = probe_entropy(&mixed);
+  assert!(!rep_mixed.magic_bypass);
+  assert!(!rep_mixed.high_entropy);
+
+  let enc_mixed = codec.encode(&mixed, TierProfile::Hot, false).unwrap();
+  assert_eq!(enc_mixed.codec, CodecKind::Lz4Fast);
+  assert!(!enc_mixed.high_entropy_hint);
+  assert!(enc_mixed.payload.len() < mixed.len());
+  assert_eq!(
+    codec
+      .decode_ref(enc_mixed.codec, &enc_mixed.payload, enc_mixed.raw_len, None)
+      .unwrap(),
+    mixed.as_slice()
+  );
+
+  // Pure random >= 8 KiB (and > 4 KiB multi-window boundary) still bypasses as Raw.
+  for len in [4097_usize, 8192, 48 * 1024] {
+    let rand = lcg_random(len);
+    let rep_rand = probe_entropy(&rand);
+    assert!(!rep_rand.magic_bypass);
+    assert!(rep_rand.high_entropy);
+    let enc_rand = codec.encode(&rand, TierProfile::Hot, false).unwrap();
+    assert_eq!(enc_rand.codec, CodecKind::Raw);
+    assert!(enc_rand.high_entropy_hint);
+  }
 }

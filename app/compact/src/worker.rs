@@ -121,6 +121,10 @@ impl<O: ObjStore> ObjStore for SharedObj<O> {
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     self.0.fence_epoch(scope, epoch).await
   }
+
+  fn max_stream_obj_bytes(&self) -> Option<u64> {
+    self.0.max_stream_obj_bytes()
+  }
 }
 
 impl<O: ObjStreamStore> ObjStreamStore for SharedObj<O> {
@@ -273,6 +277,15 @@ impl ObjStore for FailoverObjClient {
       .inner
       .run_op(|client| async move { client.fence_epoch(scope, epoch).await })
       .await
+  }
+
+  fn max_stream_obj_bytes(&self) -> Option<u64> {
+    self
+      .inner
+      .active
+      .borrow()
+      .as_ref()
+      .and_then(|conn| conn.client.max_stream_obj_bytes())
   }
 }
 
@@ -696,7 +709,11 @@ where
   let stop_fut = async move {
     let exit_kind = match ctrl.recv().await {
       Ok(ControlEvent::Reload) => RunExit::Reload,
-      Ok(ControlEvent::Shutdown(_)) | Err(_) => RunExit::Shutdown,
+      Ok(ControlEvent::Shutdown(_)) => RunExit::Shutdown,
+      Err(err) => {
+        warn!("compaction signal watcher recv failed, triggering shutdown: {err}");
+        RunExit::Shutdown
+      }
     };
     if let Err(err) = ctrl.close() {
       warn!("failed to close compaction signal watcher: {err}");

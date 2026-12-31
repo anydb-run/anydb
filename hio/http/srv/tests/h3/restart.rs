@@ -10,21 +10,21 @@ use hio_quic::{ClientCfg, Endpoint, EndpointCfg, ServerCfg};
 use hio_quic_dcid::{CORE_SLOT_CNT, DcidRoute, GEN_CNT};
 use hio_restart::{BpfProg, SimCtx};
 use hio_signal::ShutdownFlag;
-use hio_srv::{H3Cfg, Response, Router, Server, SrvCfg, StreamBody};
+use hio_srv::{H3Cfg, Response, Router, SrvCfg, StreamBody};
 use hio_udp::UdpSock;
 
-use super::common::{Runtime, SERVER_NAME, current_net_core, h3_head, tls_pair, wait_until};
+use super::common::{
+  Runtime, SERVER_NAME, bind_dual_stack, current_net_core, h3_head, tls_pair, wait_until,
+};
 
 #[test]
 fn restart_generation_routes_old_streams_and_sends_goaway() {
   let runtime = Runtime::new().expect("runtime");
   runtime.block_on(async {
     let flag = ShutdownFlag::new();
-    let server = Server::on(current_net_core(), "127.0.0.1:0")
-      .expect("bind")
-      .cfg(SrvCfg::new().with_drain_timeout(Duration::from_secs(5)))
-      .with_shutdown_flag(flag.clone());
-    let addr = server.local_addr().expect("local address");
+    let (server, sock, addr) =
+      bind_dual_stack(SrvCfg::new().with_drain_timeout(Duration::from_secs(5)));
+    let server = server.with_shutdown_flag(flag.clone());
     let (client_tls, server_tls) = tls_pair();
     let h3 = H3Cfg::new(
       addr,
@@ -37,7 +37,7 @@ fn restart_generation_routes_old_streams_and_sends_goaway() {
     );
     let server_task = spawn_local(async move {
       server
-        .serve_h3(
+        .serve_h3_with_sock(
           Router::new()
             .get("/echo", || async { Response::ok("hello") })
             .get("/upper", || async {
@@ -70,6 +70,7 @@ fn restart_generation_routes_old_streams_and_sends_goaway() {
               .detach();
               Response::stream(body)
             }),
+          sock,
           h3,
         )
         .await

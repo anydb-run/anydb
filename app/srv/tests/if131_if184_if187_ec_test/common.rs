@@ -9,7 +9,7 @@ use std::{
   rc::Rc,
   sync::OnceLock,
   thread::{Builder as ThreadBuilder, JoinHandle, sleep as std_sleep},
-  time::{SystemTime, UNIX_EPOCH},
+  time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anydb_obj_disk::{DiskCfg, DiskObjStore};
@@ -39,8 +39,10 @@ const PORT_RANGE_MIN: u16 = 20_000;
 const PORT_RANGE_MAX: u16 = 32_000;
 /// Ports per node: peer, object RPC, spare.
 const PEER_BLOCK_SPAN: u16 = 3;
+/// Prime stride applied when an external socket occupies a pooled candidate port.
+const CONFLICT_STRIDE: u16 = 61;
 /// Ephemeral binds attempted before giving up on a contiguous peer block.
-const EPHEMERAL_TRY_CNT: usize = 32;
+const EPHEMERAL_TRY_CNT: usize = 64;
 
 thread_local! {
   static EC_TEST_SEQ: Cell<u64> = const { Cell::new(0) };
@@ -72,6 +74,24 @@ fn loopback(port: u16) -> SocketAddr {
   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
 }
 
+/// Mixes PID and wall-clock nanoseconds into an initial cursor across the pool range.
+fn seed_cursor() -> u16 {
+  let span = u64::from(PORT_RANGE_MAX - PORT_RANGE_MIN);
+  let now_ns = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0_u64, |d| {
+      d.as_secs().wrapping_mul(1_000_000_000) ^ u64::from(d.subsec_nanos())
+    });
+  let mut mixed = u64::from(process::id()).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ now_ns;
+  mixed ^= mixed >> 30;
+  mixed = mixed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+  mixed ^= mixed >> 27;
+  mixed = mixed.wrapping_mul(0x94D0_49BB_1331_11EB);
+  mixed ^= mixed >> 31;
+  let offset = u16::try_from(mixed % span).unwrap_or(0);
+  PORT_RANGE_MIN + offset
+}
+
 /// Ports reserved by one live test, tracked so no two tests share a port.
 struct PortPool {
   /// Next candidate base port of a run.
@@ -81,14 +101,19 @@ struct PortPool {
 }
 
 impl PortPool {
-  /// Seeds the cursor from the process id so parallel test processes spread out.
+  /// Seeds the cursor with mixed PID and clock entropy so parallel processes spread out.
   fn new() -> Self {
-    let span = u32::from(PORT_RANGE_MAX - PORT_RANGE_MIN);
-    let offset = u16::try_from(process::id() % span).unwrap_or(0);
     Self {
-      cursor: PORT_RANGE_MIN + offset,
+      cursor: seed_cursor(),
       active: BTreeSet::new(),
     }
+  }
+
+  /// Advances `cursor` modulo the pool span.
+  fn advance_cursor(&mut self, step: u16) {
+    let span = PORT_RANGE_MAX - PORT_RANGE_MIN;
+    let rel = self.cursor.saturating_sub(PORT_RANGE_MIN) % span;
+    self.cursor = PORT_RANGE_MIN + (rel + step % span) % span;
   }
 
   /// Reserves `span` consecutive free ports, advancing the cursor past them.
@@ -116,24 +141,30 @@ impl PortPool {
     }
   }
 
-  /// Reserves and binds the next free peer block.
+  /// Reserves and binds the next free peer block, bounding retries against external conflict.
   fn take_peer_block(&mut self) -> Option<(u16, [UdpSocket; 3])> {
-    while let Some(base) = self.take_run(PEER_BLOCK_SPAN) {
+    let max_tries = usize::from(PORT_RANGE_MAX - PORT_RANGE_MIN);
+    for _ in 0..max_tries {
+      let base = self.take_run(PEER_BLOCK_SPAN)?;
       if let Some(udp_li) = bind_peer_block(base) {
         return Some((base, udp_li));
       }
       self.release(base..base + PEER_BLOCK_SPAN);
+      self.advance_cursor(CONFLICT_STRIDE);
     }
     None
   }
 
-  /// Reserves and binds the next free admin TCP port.
+  /// Reserves and binds the next free admin TCP port, bounding retries against conflict.
   fn take_admin(&mut self) -> Option<(u16, TcpListener)> {
-    while let Some(port) = self.take_run(1) {
+    let max_tries = usize::from(PORT_RANGE_MAX - PORT_RANGE_MIN);
+    for _ in 0..max_tries {
+      let port = self.take_run(1)?;
       if let Ok(listener) = TcpListener::bind(loopback(port)) {
         return Some((port, listener));
       }
       self.release([port]);
+      self.advance_cursor(CONFLICT_STRIDE);
     }
     None
   }
@@ -310,12 +341,33 @@ fn ephemeral_peer_block() -> Option<(SocketAddr, [UdpSocket; 3])> {
 /// OS-chosen slots used only when the `20_000..32_000` pool is exhausted.
 fn ephemeral_slots(node_cnt: usize, with_admin: bool) -> SlotBatch {
   let mut slot_li = Vec::with_capacity(node_cnt);
+  let mut used = BTreeSet::new();
   for _ in 0..node_cnt {
-    let (peer, udp_li) = ephemeral_peer_block().expect("ephemeral 3-port peer block");
+    let (peer, udp_li) = (0..EPHEMERAL_TRY_CNT)
+      .find_map(|_| {
+        let (addr, socks) = ephemeral_peer_block()?;
+        let base = addr.port();
+        if (base..base + PEER_BLOCK_SPAN).any(|p| used.contains(&p)) {
+          return None;
+        }
+        used.extend(base..base + PEER_BLOCK_SPAN);
+        Some((addr, socks))
+      })
+      .expect("ephemeral 3-port peer block");
     let (admin, admin_sock) = if with_admin {
-      let listener = TcpListener::bind(loopback(0)).expect("ephemeral admin listener");
-      let addr = listener.local_addr().expect("ephemeral admin addr");
-      (addr, Some(listener))
+      let mut rejected = Vec::new();
+      let mut picked = None;
+      for _ in 0..EPHEMERAL_TRY_CNT {
+        let listener = TcpListener::bind(loopback(0)).expect("ephemeral admin listener");
+        let addr = listener.local_addr().expect("ephemeral admin addr");
+        if used.insert(addr.port()) {
+          picked = Some((addr, Some(listener)));
+          break;
+        }
+        // Keep colliding listeners held across retries so the OS allocates a fresh port.
+        rejected.push(listener);
+      }
+      picked.expect("disjoint ephemeral admin listener")
     } else {
       (loopback(0), None)
     };
@@ -473,8 +525,9 @@ pub(super) fn obj_addr(peer_base: SocketAddr) -> SocketAddr {
 }
 
 fn http_req(addr: SocketAddr, req: &str) -> IoResult<String> {
-  let mut s = TcpStream::connect(addr)?;
-  s.set_read_timeout(Some(Duration::from_secs(2)))?;
+  let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(1))?;
+  s.set_read_timeout(Some(Duration::from_secs(1)))?;
+  s.set_write_timeout(Some(Duration::from_secs(1)))?;
   s.write_all(req.as_bytes())?;
   let mut buf = String::new();
   s.read_to_string(&mut buf)?;
@@ -550,7 +603,8 @@ pub(super) fn assert_tcp_released(addr: SocketAddr) {
 }
 
 pub(super) fn wait_all_ready(admins: &[SocketAddr]) -> bool {
-  for _ in 0..240 {
+  let deadline = Instant::now() + Duration::from_secs(25);
+  while Instant::now() < deadline {
     if admins.iter().all(|&a| is_healthz_ready(a)) {
       return true;
     }
@@ -564,7 +618,7 @@ pub(super) async fn connect_pool_cli(
   peer_base: SocketAddr,
 ) -> PeerObjClient<PlatDriver> {
   let conn = ep.connect(obj_addr(peer_base)).await.expect("connect peer");
-  bulk_peer(RpcClient::new(conn), POOL_DRIVE_ID, Duration::from_secs(3))
+  bulk_peer(RpcClient::new(conn), POOL_DRIVE_ID, Duration::from_secs(5))
 }
 
 /// Builds a single-path `BULK` remote client targeting `drive_id` over `rpc`.

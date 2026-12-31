@@ -270,7 +270,10 @@ async fn begin_cron_page_txn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + '
   bridge.engine.attach_schema_validator(&mut txn);
   txn.set_budget(bridge.budget);
   txn.set_lock_wait_ms(bridge.lock_timeout_ms);
-  txn.pin_autocommit_snapshot().map_err(store_error_diag)?;
+  txn
+    .pin_autocommit_snapshot()
+    .await
+    .map_err(store_error_diag)?;
   if bridge.engine.store.split_system {
     txn
       .open_system_snapshot(&bridge.engine.store.sys_backend)

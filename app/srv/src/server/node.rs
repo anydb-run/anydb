@@ -115,7 +115,7 @@ pub use super::node_obj::boot_node_obj;
 pub use super::node_obj::core_io_ctx_cfg_for_core;
 #[cfg(feature = "role-consensus")]
 pub use super::node_witness::{
-  boot_node_witness_with_relay, boot_node_witness_with_relay_and_cluster_identity,
+  WitnessBootOpts, boot_node_witness_with_relay, boot_node_witness_with_relay_and_cluster_identity,
 };
 #[cfg(any(feature = "role-s3", feature = "role-compact"))]
 use super::obj_adapter::NodeObjStore;
@@ -133,7 +133,7 @@ use super::obj_adapter::NodeObjStore;
   feature = "mail_send"
 ))]
 /// Default idle timeout for long-lived inter-node RPC links.
-pub const PEER_LINK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const PEER_LINK_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 #[cfg(feature = "role-s3")]
 use super::s3_usage::{S3FoldCfg, server_s3_hooks_with_collector_and_plane};
 #[cfg(any(feature = "role-compact", feature = "role-s3"))]
@@ -514,8 +514,10 @@ pub(super) fn spawn_s3_gateway_on(
     ))
   })?;
   let default_cfg = S3GatewayCfg::default();
+  let core_id = u16::try_from(core_idx)
+    .map_err(|_| Error::Invalid(format!("core_idx {core_idx} exceeds u16::MAX")))?;
   let mut gw_cfg = S3GatewayCfg {
-    core_id: u16::try_from(core_idx).unwrap_or(0),
+    core_id,
     drain_timeout: Duration::from_millis(cfg.shutdown_grace_ms.max(500)),
     cleanup_sweep_interval: if core_idx == 0 {
       default_cfg.cleanup_sweep_interval

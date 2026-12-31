@@ -221,13 +221,20 @@ async fn check_adapter_streaming_backpressure<S: ObjStore + ObjStreamStore>(
     Err(ObjErr::NotFound)
   ));
 
-  // Deleting chunk 2 shards on both drives proves chunk-0 cancel never prefetches chunk 2.
-  let frag_c2 = format!("c2/{}/", key.as_str());
+  // Deleting chunk 2 (`chunk_idx = 2` -> compact `"c1/"`) shards on both drives proves chunk-0
+  // cancel never prefetches chunk 2.
+  let frag_c2 = format!("c1/{}/", key.as_str());
+  let mut deleted_c2 = 0_usize;
   for drv in [d0, d1] {
     for sk in list_drive_shards(drv, &frag_c2).await? {
       assert!(drv.delete(&sk, DeleteCond::any()).await?);
+      deleted_c2 += 1;
     }
   }
+  assert!(
+    deleted_c2 > 0,
+    "{tag}: expected chunk 2 shards ({frag_c2}) before chunk-0 cancel"
+  );
   let mut cancel_get = StreamGetReq::new(key);
   cancel_get.chunk_byte = DEFAULT_HOT_CHUNK_BYTE / 2;
   cancel_get.max_inflight = 2;
@@ -259,7 +266,8 @@ async fn check_adapter_streaming_backpressure<S: ObjStore + ObjStreamStore>(
       PutCond::if_absent().with_codec(CodecKind::Raw),
     )
     .await?;
-  let frag_tail = format!("c7/{}/", slow_key.as_str());
+  // Tail chunk is chunk 7 (`chunk_idx = 7` -> compact `"c6/"`).
+  let frag_tail = format!("c6/{}/", slow_key.as_str());
   let tail_d0 = list_drive_shards(d0, &frag_tail).await?;
   let tail_d1 = list_drive_shards(d1, &frag_tail).await?;
   assert!(
@@ -371,18 +379,33 @@ async fn check_overwrite_pin_and_corrupt_checksum<S: ObjStore + ObjStreamStore>(
       PutCond::if_absent().with_codec(CodecKind::Raw),
     )
     .await?;
+  const OBJ_HEAD_LEN: usize = 73;
   let expected_crc = meta.checksum.value;
   let cat_key = ObjKey::parse(&format!("sys/pool/obj/{}", bad_key.as_str()))?;
   let mut raw = d0.get(&cat_key).await?.data;
-  assert!(raw.len() > 52, "{tag}: unexpected catalog entry size");
-  assert_eq!(
-    &raw[44..48],
-    &expected_crc.to_le_bytes(),
-    "{tag}: expected object checksum at catalog offset 44..48"
+  let body_len = raw
+    .len()
+    .checked_sub(4)
+    .ok_or_else(|| format!("{tag}: catalog entry missing frame trailer"))?;
+  assert!(
+    body_len > OBJ_HEAD_LEN,
+    "{tag}: unexpected catalog entry size {}",
+    raw.len()
   );
-  raw[44] ^= 0x01;
-  let tampered_crc = u32::from_le_bytes([raw[44], raw[45], raw[46], raw[47]]);
-  let body_len = raw.len() - 4;
+  // `checksum_val` sits in the `icode` body after the 73-byte `RawObjHead` (`head_crc32c` stays valid).
+  let crc_bytes = expected_crc.to_le_bytes();
+  let rel_off = raw[OBJ_HEAD_LEN..body_len]
+    .windows(4)
+    .position(|w| w == crc_bytes)
+    .ok_or_else(|| format!("{tag}: expected object checksum in catalog body"))?;
+  let crc_off = OBJ_HEAD_LEN + rel_off;
+  raw[crc_off] ^= 0x01;
+  let tampered_crc = u32::from_le_bytes([
+    raw[crc_off],
+    raw[crc_off + 1],
+    raw[crc_off + 2],
+    raw[crc_off + 3],
+  ]);
   let frame_crc = Checksum::crc32c(&raw[..body_len]).value.to_le_bytes();
   raw[body_len..].copy_from_slice(&frame_crc);
   d0.put(&cat_key, &raw, PutCond::overwrite()).await?;

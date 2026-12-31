@@ -336,16 +336,25 @@ impl<S: KvStore + Clone> KvCronStore<S> {
   }
 }
 
+struct CompleteRunDetail<'a> {
+  claim: &'a KvCronClaim,
+  finished_sec: i64,
+  status: CronRunStatus,
+  err_msg: Option<Box<str>>,
+  job_pid: i32,
+  return_message: String,
+}
+
 impl<S: KvStore + Clone> KvCronStore<S> {
-  async fn complete_run_detail(
-    &self,
-    claim: &KvCronClaim,
-    finished_sec: i64,
-    status: CronRunStatus,
-    err_msg: Option<Box<str>>,
-    job_pid: i32,
-    return_message: String,
-  ) -> CronResult<()> {
+  async fn complete_run_detail(&self, detail: CompleteRunDetail<'_>) -> CronResult<()> {
+    let CompleteRunDetail {
+      claim,
+      finished_sec,
+      status,
+      err_msg,
+      job_pid,
+      return_message,
+    } = detail;
     let state = match status {
       CronRunStatus::Succeeded => RUN_STATE_SUCCEEDED,
       CronRunStatus::Failed => RUN_STATE_FAILED,
@@ -609,7 +618,14 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
       .as_ref()
       .map_or_else(String::new, |msg| msg.to_string());
     self
-      .complete_run_detail(claim, finished_sec, status, err_msg, 0, return_message)
+      .complete_run_detail(CompleteRunDetail {
+        claim,
+        finished_sec,
+        status,
+        err_msg,
+        job_pid: 0,
+        return_message,
+      })
       .await
   }
 
@@ -626,14 +642,14 @@ impl<S: KvStore + Clone> CronStore for KvCronStore<S> {
       None
     };
     self
-      .complete_run_detail(
+      .complete_run_detail(CompleteRunDetail {
         claim,
         finished_sec,
         status,
         err_msg,
-        outcome.job_pid,
-        outcome.return_message.to_string(),
-      )
+        job_pid: outcome.job_pid,
+        return_message: outcome.return_message.to_string(),
+      })
       .await
   }
 

@@ -43,5 +43,6 @@ pub(crate) use topology::{
   topology_until_with_modules_and_roles, topology_until_with_modules_unpinned,
   topology_until_with_plugin_set,
 };
+pub(in crate::server) use worker_bg::PgAuthInvalCtrl;
 #[doc(hidden)]
 pub use worker_bg::{BACKGROUND_DRAIN_TIMEOUT, drain_worker_background_tasks};

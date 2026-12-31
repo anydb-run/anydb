@@ -9,8 +9,8 @@ use anydb_spi_obj::{
 use hio_exec::yield_now;
 
 use super::{
-  DstCopy, DstTarget, PoolRebalancer, commit_and_delete_pinned, finish_batch,
-  recover_committed_switch,
+  DstCopy, DstTarget, PoolRebalancer, RebalanceTarget, SwitchRecovery, commit_and_delete_pinned,
+  finish_batch, recover_committed_switch,
 };
 use crate::{
   balance_types::{RebalanceCheckpoint, RebalanceStats},
@@ -37,7 +37,9 @@ impl PoolRebalancer {
   {
     self
       .rebalance_stream_inner::<S, D, C, NoopIoPressure, HioClock>(
-        src, dst, switch, prefix, ckpt, None,
+        RebalanceTarget::new(src, dst, switch, prefix),
+        ckpt,
+        None,
       )
       .await
   }
@@ -45,10 +47,7 @@ impl PoolRebalancer {
   /// Rate-limited, pressure-aware streaming rebalance governed by a shared [`HealBudget`].
   pub async fn rebalance_stream_budgeted<S, D, C, P, K>(
     &self,
-    src: &S,
-    dst: &D,
-    switch: &C,
-    prefix: &str,
+    target: RebalanceTarget<'_, S, D, C>,
     ckpt: &mut RebalanceCheckpoint,
     budget: &mut HealBudget<P, K>,
   ) -> HealResult<RebalanceStats>
@@ -60,16 +59,13 @@ impl PoolRebalancer {
     K: BudgetClock,
   {
     self
-      .rebalance_stream_inner(src, dst, switch, prefix, ckpt, Some(budget))
+      .rebalance_stream_inner(target, ckpt, Some(budget))
       .await
   }
 
   pub(super) async fn rebalance_stream_inner<S, D, C, P, K>(
     &self,
-    src: &S,
-    dst: &D,
-    switch: &C,
-    prefix: &str,
+    target: RebalanceTarget<'_, S, D, C>,
     ckpt: &mut RebalanceCheckpoint,
     mut budget: Option<&mut HealBudget<P, K>>,
   ) -> HealResult<RebalanceStats>
@@ -80,6 +76,12 @@ impl PoolRebalancer {
     P: IoPressureHook,
     K: BudgetClock,
   {
+    let RebalanceTarget {
+      src,
+      dst,
+      switch,
+      prefix,
+    } = target;
     if self.cfg.max_obj_per_pass == 0 {
       return Err(HealErr::BudgetExceeded {
         limit: 0,
@@ -159,8 +161,18 @@ impl PoolRebalancer {
         let dst_ok = verify_dst_meta_matches(dst, &pinned.key, pinned.size_byte, pinned.checksum)
           .await?
           .is_some();
-        recover_committed_switch(src, switch, &pinned, &committed, dst_ok, ckpt, &mut stats)
-          .await?;
+        recover_committed_switch(
+          src,
+          switch,
+          SwitchRecovery {
+            pinned: &pinned,
+            committed: &committed,
+            dst_matched: dst_ok,
+          },
+          ckpt,
+          &mut stats,
+        )
+        .await?;
         last_cursor = Some(ListCursor::new(pinned.key.as_str()));
         continue;
       }

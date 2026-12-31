@@ -176,7 +176,7 @@ fn public_endpoint_without_credentials_fails_closed() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(Box::pin(async {
     // Public class assigned on a loopback base port (+1 offset for Obj) without peer_mtls.
-    let node_nt = "\
+    let pub_node_nt = "\
 node_id: compact-fail-closed
 peer_listen: 127.0.0.1:0
 advertise_endpoint_li:
@@ -188,14 +188,35 @@ consensus:
   seed_li:
     - 127.0.0.1:19102
 ";
-    let cfg = parse_conf_pair(Path::new("/tmp"), node_nt, COMPACT_NT)?;
-    let Err(WorkerErr::ObjUnreachable(msg)) = connect_and_probe_obj(&cfg).await else {
-      return Err("dialing Public endpoint without mTLS credentials must fail closed".into());
+    #[cfg(feature = "quic-mtls")]
+    let cfg = {
+      let cfg = parse_conf_pair(Path::new("/tmp"), pub_node_nt, COMPACT_NT)?;
+      let Err(WorkerErr::ObjUnreachable(msg)) = connect_and_probe_obj(&cfg).await else {
+        return Err("dialing Public endpoint without mTLS credentials must fail closed".into());
+      };
+      assert!(
+        msg.contains("mTLS") || msg.contains("quic-mtls"),
+        "unexpected fail-closed message: {msg}"
+      );
+      cfg
     };
-    assert!(
-      msg.contains("mTLS") || msg.contains("quic-mtls"),
-      "unexpected fail-closed message: {msg}"
-    );
+    #[cfg(not(feature = "quic-mtls"))]
+    let cfg = {
+      assert!(matches!(
+        parse_conf_pair(Path::new("/tmp"), pub_node_nt, COMPACT_NT),
+        Err(ConfigErr::Invalid(msg)) if msg.contains("quic-mtls")
+      ));
+      let priv_node_nt = "\
+node_id: compact-fail-closed
+peer_listen: 127.0.0.1:0
+obj_peer_li:
+  - 127.0.0.1:19101
+consensus:
+  seed_li:
+    - 127.0.0.1:19102
+";
+      parse_conf_pair(Path::new("/tmp"), priv_node_nt, COMPACT_NT)?
+    };
 
     let pub_set = NodeEndpointSet::new(vec![bulk_ep(
       SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19101),

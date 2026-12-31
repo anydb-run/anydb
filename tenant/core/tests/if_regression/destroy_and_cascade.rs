@@ -24,6 +24,22 @@ use crate::helpers::{
   HookEngineAdapter, HookKvStore, block_on, decode_rel_row, hook_hub, key_table, session,
 };
 
+fn s3_args<'a>(
+  caller: &'a AuthSession,
+  name: &'a str,
+  config: &'a [u8],
+  password: Option<&'a [u8]>,
+) -> ResourceArgs<'a> {
+  ResourceArgs {
+    caller,
+    namespace: "ns",
+    engine_id: EngineId::S3,
+    name,
+    config,
+    password,
+  }
+}
+
 #[test]
 fn if66_never_retire_active_on_lost_ack_or_scan_race_and_claim_before_retire() {
   block_on(Box::pin(async {
@@ -50,17 +66,7 @@ fn if66_never_retire_active_on_lost_ack_or_scan_race_and_claim_before_retire() {
       .drop_ack_after_commit_on_table
       .set(Some(sys_table_id::GLOBAL_ROUTE.get()));
     let r1 = plane
-      .provision_resource(
-        &hub,
-        &ResourceArgs {
-          caller: &sess,
-          namespace: "ns",
-          engine_id: EngineId::S3,
-          name: "lost-ack",
-          config: b"cfg1",
-          password: Some(b"pw1"),
-        },
-      )
+      .provision_resource(&hub, &s3_args(&sess, "lost-ack", b"cfg1", Some(b"pw1")))
       .await
       .expect("lost ack confirmed active in KV");
     assert_eq!(adapter.retire_calls(), 0);
@@ -84,14 +90,7 @@ fn if66_never_retire_active_on_lost_ack_or_scan_race_and_claim_before_retire() {
     // Scenario 2: recover_resources finishes scan while provision is in-flight,
     // then provision commits RESOURCE_ACTIVE before recovery enters cleanup.
     kv.state.suspend_publish_commit.set(true);
-    let args_r2 = ResourceArgs {
-      caller: &sess,
-      namespace: "ns",
-      engine_id: EngineId::S3,
-      name: "scan-race",
-      config: b"cfg2",
-      password: Some(b"pw2"),
-    };
+    let args_r2 = s3_args(&sess, "scan-race", b"cfg2", Some(b"pw2"));
     let mut fut_prov = Box::pin(plane.provision_resource(&hub, &args_r2));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(fut_prov.as_mut().poll(&mut cx), Poll::Pending));
@@ -127,17 +126,7 @@ fn if66_never_retire_active_on_lost_ack_or_scan_race_and_claim_before_retire() {
       .set(Some(sys_table_id::GLOBAL_ROUTE.get()));
     adapter.fail_next_retire(1);
     let err = plane
-      .provision_resource(
-        &hub,
-        &ResourceArgs {
-          caller: &sess,
-          namespace: "ns",
-          engine_id: EngineId::S3,
-          name: "claim-first",
-          config: b"cfg3",
-          password: Some(b"pw3"),
-        },
-      )
+      .provision_resource(&hub, &s3_args(&sess, "claim-first", b"cfg3", Some(b"pw3")))
       .await
       .expect_err("cleanup retire failure must be observable");
     assert!(matches!(err, Error::Spi(TenantErr::Backend(_))));
@@ -174,17 +163,7 @@ fn if66_never_retire_active_on_lost_ack_or_scan_race_and_claim_before_retire() {
 
     // Quota is still held while instance remains in engine.
     let blocked = plane
-      .provision_resource(
-        &hub,
-        &ResourceArgs {
-          caller: &sess,
-          namespace: "ns",
-          engine_id: EngineId::S3,
-          name: "blocked",
-          config: b"cfg",
-          password: None,
-        },
-      )
+      .provision_resource(&hub, &s3_args(&sess, "blocked", b"cfg", None))
       .await
       .expect_err("quota held until retire finishes");
     assert!(matches!(blocked, Error::Spi(TenantErr::QuotaExceeded)));
@@ -202,31 +181,11 @@ fn if66_never_retire_active_on_lost_ack_or_scan_race_and_claim_before_retire() {
 
     // Exactly 1 quota slot is available now (total limit 3, 2 active).
     let _r3 = plane
-      .provision_resource(
-        &hub,
-        &ResourceArgs {
-          caller: &sess,
-          namespace: "ns",
-          engine_id: EngineId::S3,
-          name: "slot-3",
-          config: b"cfg4",
-          password: None,
-        },
-      )
+      .provision_resource(&hub, &s3_args(&sess, "slot-3", b"cfg4", None))
       .await
       .expect("3rd slot available");
     let over = plane
-      .provision_resource(
-        &hub,
-        &ResourceArgs {
-          caller: &sess,
-          namespace: "ns",
-          engine_id: EngineId::S3,
-          name: "slot-4",
-          config: b"cfg5",
-          password: None,
-        },
-      )
+      .provision_resource(&hub, &s3_args(&sess, "slot-4", b"cfg5", None))
       .await
       .expect_err("4th must exceed quota");
     assert!(matches!(over, Error::Spi(TenantErr::QuotaExceeded)));

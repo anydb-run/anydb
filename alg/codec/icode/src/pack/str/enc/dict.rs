@@ -65,21 +65,14 @@ impl StrEnc {
   pub(super) fn insert_dict16(
     &mut self,
     b: &[u8],
-    lo: u64,
-    hi: u64,
+    (lo, hi): (u64, u64),
     p: usize,
     p0: usize,
-    expect_lo: u32,
   ) -> bool {
     let Some((_, id)) = self.push_dict_entry(b) else {
       return false;
     };
-    self.dict.slot32[p] = Slot32B {
-      lo,
-      hi,
-      meta: (u64::from(id as u8) << 32) | u64::from(expect_lo),
-      _pad: 0,
-    };
+    self.dict.slot32[p] = Slot32B::new(lo, hi, b.len(), id as u8);
     self.dict.used_li.push(p as u16);
     if (id + 1) * 3 >= self.dict.cap() && self.dict.cap() < SLOT_MAX {
       let next_cap = (self.dict.cap() * 2).min(SLOT_MAX);
@@ -320,7 +313,7 @@ impl StrEnc {
         self.push_idx(id);
         true
       }
-      Err(p) => self.insert_dict16(b, lo, hi, p, p0, expect_lo),
+      Err(p) => self.insert_dict16(b, (lo, hi), p, p0),
     }
   }
 

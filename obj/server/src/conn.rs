@@ -662,7 +662,8 @@ impl<D: UdpDriver + 'static, C: RpcConn + 'static> ObjPeerConn<D, C> {
               Err(establish_err) => {
                 let err = establish_err.err;
                 let msg: Box<str> = err.to_string().into();
-                st.paths_dirty = false;
+                // Preserve `paths_dirty` when `keep_live` kept an incomplete client alive.
+                st.paths_dirty &= st.client.is_some();
                 if establish_err.handshake_failed {
                   st.fail_streak = st.fail_streak.saturating_add(1);
                   if let Ok(now_ns) = try_now_ns() {

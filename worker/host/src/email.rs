@@ -37,6 +37,25 @@ const EMAIL_ERROR_ID_TAG: u64 = 0x454d_4149_4c00_0000;
 const MAX_ERROR_ID_PROBE: u64 = 64;
 const WALL_CLOCK_UNAVAILABLE: &str = "hio runtime wall clock unavailable";
 
+/// Options controlling causal trigger metadata and forwarding policy on an
+/// [`InboundEmailEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InboundEventOpts {
+  /// Causal trigger context (`trace_id` and `hop_depth`).
+  pub ctx: TriggerCtx,
+  /// Whether `message.forward()` is permitted for this inbound event.
+  pub can_be_forwarded: bool,
+}
+
+impl Default for InboundEventOpts {
+  fn default() -> Self {
+    Self {
+      ctx: TriggerCtx::new(0),
+      can_be_forwarded: true,
+    }
+  }
+}
+
 /// Per-core host adapter enforcing Email Workers binding policies and loop
 /// depth diagnostics on top of any [`EmailBinding`] backend.
 pub struct EmailHostAdapter<E, S> {
@@ -405,7 +424,7 @@ impl<E: EmailBinding, S: KvStore + Clone> EmailHostAdapter<E, S> {
     from: &str,
     to: &str,
   ) -> WorkerResult<InboundEmailEvent> {
-    self.inbound_event_ctx(blob, from, to, 0, 0)
+    self.inbound_event_with_forward_flag(blob, from, to, InboundEventOpts::default())
   }
 
   /// Builds an inbound event carrying an explicit causal trigger context.
@@ -417,7 +436,18 @@ impl<E: EmailBinding, S: KvStore + Clone> EmailHostAdapter<E, S> {
     trace_id: u64,
     hop_depth: u8,
   ) -> WorkerResult<InboundEmailEvent> {
-    self.inbound_event_with_forward_flag(blob, from, to, trace_id, hop_depth, true)
+    self.inbound_event_with_forward_flag(
+      blob,
+      from,
+      to,
+      InboundEventOpts {
+        ctx: TriggerCtx {
+          trace_id,
+          hop_depth,
+        },
+        can_be_forwarded: true,
+      },
+    )
   }
 
   /// Builds an inbound event carrying causal trigger context and `can_be_forwarded`.
@@ -426,9 +456,7 @@ impl<E: EmailBinding, S: KvStore + Clone> EmailHostAdapter<E, S> {
     blob: EmailBlobRef,
     from: &str,
     to: &str,
-    trace_id: u64,
-    hop_depth: u8,
-    can_be_forwarded: bool,
+    opts: InboundEventOpts,
   ) -> WorkerResult<InboundEmailEvent> {
     Ok(InboundEmailEvent {
       tenant_id: blob.tenant_id,
@@ -437,10 +465,10 @@ impl<E: EmailBinding, S: KvStore + Clone> EmailHostAdapter<E, S> {
       to: to.into(),
       header_li: Vec::new(),
       raw_size_byte: blob.len,
-      can_be_forwarded,
+      can_be_forwarded: opts.can_be_forwarded,
       blob,
-      trace_id,
-      hop_depth,
+      trace_id: opts.ctx.trace_id,
+      hop_depth: opts.ctx.hop_depth,
     })
   }
 

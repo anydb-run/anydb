@@ -494,8 +494,7 @@ async fn st1_06_empty_or_shrunk_live_set_never_rewinds_reserved_sst_id() -> Test
   let l1_meta = SstMeta::new(
     l1_id,
     1,
-    built.min_key,
-    built.max_key,
+    (built.min_key, built.max_key),
     built.bytes.len() as u64,
     built.entry_cnt,
     FilterKeyDomain::FullKey,

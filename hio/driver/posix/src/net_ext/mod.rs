@@ -177,7 +177,7 @@ pub fn set_keepalive(fd: RawFd, cfg: SockKeepAlive) -> IoResult<()> {
 ///
 /// Linux and Android express the timeout in milliseconds; a non-zero
 /// sub-millisecond duration rounds up to `1` ms instead of disabling the timer,
-/// and other targets report [`ErrorKind::Unsupported`].
+/// and other targets report [`hio_trait::ErrorKind::Unsupported`].
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn set_tcp_user_timeout(fd: RawFd, dur: Duration) -> IoResult<()> {
   // The kernel field is a signed millisecond count, so a longer duration clamps

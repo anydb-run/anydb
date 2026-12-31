@@ -1,6 +1,39 @@
 //! Auxiliary information-schema functions: visibility, identifiers and serials.
 
+use anydb_base::DatabaseId;
+use ihash::HashMap;
+
 use super::*;
+use crate::source::RoutineMeta;
+
+struct FnIdentity {
+  schema: SchemaId,
+  name: String,
+  arg_ty_li: Vec<u32>,
+}
+
+pub(super) struct SchemaCache {
+  by_oid: HashMap<u32, SchemaId>,
+  by_name: HashMap<String, SchemaId>,
+}
+
+impl SchemaCache {
+  fn load<S: MetaSource>(source: &S, org: OrgId, db: DatabaseId) -> Self {
+    let mut by_oid = HashMap::default();
+    let mut by_name = HashMap::default();
+    let mut index = 0;
+    while let Some(schema) = source.schema_at(org, db, index) {
+      by_oid
+        .entry(schema_pg_oid(schema.schema_id))
+        .or_insert(schema.schema_id);
+      by_name
+        .entry(schema.name.as_str().to_ascii_lowercase())
+        .or_insert(schema.schema_id);
+      index += 1;
+    }
+    Self { by_oid, by_name }
+  }
+}
 
 impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   /// Resolves a relation argument that may be an OID or a regclass name.
@@ -14,102 +47,213 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     }
   }
 
-  /// Whether one type OID names a built-in or user-defined type in scope.
-  pub(super) fn type_is_visible(&self, oid: u32) -> bool {
-    dict::type_by_oid(oid).is_some()
-      || self
-        .find_in_scope(|org, db| self.source.enum_by_oid(org, db, oid))
-        .is_some()
-  }
-
-  /// Whether one function OID names a built-in or user-defined routine in scope.
-  pub(super) fn function_is_visible(&self, oid: u32) -> bool {
-    dict::proc_by_oid(oid).is_some()
-      || self
-        .source
-        .routine_li(self.org(), self.db())
-        .iter()
-        .any(|routine| routine.oid == oid)
-  }
-
-  /// Renders one OID as the catalog name of a `reg*` target type.
-  pub fn render_reg_name(&self, target: SqlType, oid: u32) -> Result<String> {
-    match target {
-      SqlType::Regtype => Ok(self.format_type(oid, -1)),
-      SqlType::Regproc => Ok(
-        dict::proc_by_oid(oid)
-          .map(|row| String::from(row.name))
-          .or_else(|| {
-            self
-              .source
-              .routine_li(self.org(), self.db())
-              .iter()
-              .find(|routine| routine.oid == oid)
-              .map(|routine| routine.name.to_string())
-          })
-          .unwrap_or_else(|| oid.to_string()),
-      ),
-      SqlType::Regrole => Ok(
-        self
-          .find_in_scope(|org, _| self.source.role_by_oid(org, oid))
-          .map_or_else(|| oid.to_string(), |role| role.name.to_string()),
-      ),
-      SqlType::Regclass => Ok(self.render_relation_name(oid)),
-      SqlType::Regnamespace => Ok(self.render_namespace_name(oid)),
-      _ => Ok(oid.to_string()),
-    }
-  }
-
-  /// Renders a relation OID as its unqualified name.
-  fn render_relation_name(&self, oid: u32) -> String {
-    if let Some(spec) = relation_by_oid(oid) {
-      return String::from(spec.name);
+  /// Resolves a `pg_type` entry's `(schema_id, typname)` if `oid` exists.
+  fn type_identity(&self, oid: u32) -> Option<(SchemaId, String)> {
+    if let Some(row) = dict::type_by_oid(oid) {
+      return Some((PG_CATALOG_SCHEMA_ID, String::from(row.name)));
     }
     let org = self.org();
     let db = self.db();
-    let mut table_index = 0;
-    while let Some(table) = self.source.table_at(org, db, table_index) {
-      if table.meta.pg_oid == oid {
-        return table.meta.name.to_string();
-      }
-      table_index += 1;
+    if let Some(item) = self.source.enum_by_oid(org, db, oid) {
+      let name = if oid == item.array_oid {
+        format!("_{}", item.name.as_str())
+      } else {
+        item.name.to_string()
+      };
+      return Some((item.schema_id, name));
     }
-    let mut view_index = 0;
-    while let Some(view) = self.source.view_at(org, db, view_index) {
-      if view.view_id == oid {
-        return view.name.to_string();
+    if (oid & 0x8000_0000) != 0 {
+      let rel_oid = oid ^ 0x8000_0000;
+      if let Some(table) = self.source.table_by_oid(org, db, rel_oid) {
+        return Some((table.meta.schema_id, table.meta.name.to_string()));
       }
-      view_index += 1;
-    }
-    let mut sequence_index = 0;
-    while let Some(sequence) = self.source.sequence_at(org, db, sequence_index) {
-      if sequence.pg_oid.get() == oid {
-        return sequence.name.to_string();
+      if let Some(view) = self.source.view_by_oid(org, db, rel_oid) {
+        return Some((view.schema_id, view.name.to_string()));
       }
-      sequence_index += 1;
     }
-    oid.to_string()
+    None
   }
 
-  /// Renders a namespace OID as its schema name.
-  fn render_namespace_name(&self, oid: u32) -> String {
-    if oid == schema_pg_oid(PG_CATALOG_SCHEMA_ID) {
-      return String::from(PG_CATALOG);
-    }
-    if oid == schema_pg_oid(INFORMATION_SCHEMA_ID) {
-      return String::from(INFORMATION_SCHEMA);
-    }
-    if oid == ANYDB_SCHEMA_OID {
-      return String::from(ANYDB_SCHEMA);
-    }
+  fn view_exists_in_schema(&self, schema_id: SchemaId, name: &str) -> bool {
+    let org = self.org();
+    let db = self.db();
     let mut index = 0;
-    while let Some(schema) = self.source.schema_at(self.org(), self.db(), index) {
-      if schema_pg_oid(schema.schema_id) == oid {
-        return schema.name.to_string();
+    while let Some(view) = self.source.view_at(org, db, index) {
+      if view.schema_id == schema_id && view.name.as_str() == name {
+        return true;
       }
       index += 1;
     }
-    oid.to_string()
+    false
+  }
+
+  /// Whether one type OID exists and is visible in the current `search_path`.
+  pub(super) fn type_is_visible(&self, oid: u32) -> Option<bool> {
+    let (typ_schema_id, typ_name) = self.type_identity(oid)?;
+    let mut schema_cache: Option<SchemaCache> = None;
+    let path_ids = self.search_path_schema_ids(&mut schema_cache);
+    // Quick exit: unless the type lives in pg_catalog or an active
+    // search_path schema, it cannot be visible (matches PG TypeIsVisibleExt).
+    if typ_schema_id != PG_CATALOG_SCHEMA_ID && !path_ids.contains(&typ_schema_id) {
+      return Some(false);
+    }
+    let org = self.org();
+    let db = self.db();
+    for schema_id in path_ids {
+      if schema_id == typ_schema_id {
+        return Some(true);
+      }
+      let shadowed = if schema_id == PG_CATALOG_SCHEMA_ID {
+        dict::type_by_name(&typ_name).is_some()
+      } else {
+        self
+          .source
+          .enum_by_name(org, db, schema_id, &typ_name)
+          .is_some()
+          || typ_name
+            .strip_prefix('_')
+            .is_some_and(|base| self.source.enum_by_name(org, db, schema_id, base).is_some())
+          || self
+            .source
+            .table_by_name(org, db, schema_id, &typ_name)
+            .is_some()
+          || self.view_exists_in_schema(schema_id, &typ_name)
+      };
+      if shadowed {
+        return Some(false);
+      }
+    }
+    Some(false)
+  }
+
+  fn system_routine_schema_id(namespace_oid: u32) -> Option<SchemaId> {
+    if namespace_oid == 11 {
+      return Some(PG_CATALOG_SCHEMA_ID);
+    }
+    if namespace_oid == 0 || namespace_oid == 2_200 {
+      return Some(SchemaId::new(1));
+    }
+    if namespace_oid == schema_pg_oid(INFORMATION_SCHEMA_ID) {
+      return Some(INFORMATION_SCHEMA_ID);
+    }
+    if namespace_oid == ANYDB_SCHEMA_OID {
+      return Some(ANYDB_SCHEMA_ID);
+    }
+    if namespace_oid == schema_pg_oid(CRON_SCHEMA_ID) {
+      return Some(CRON_SCHEMA_ID);
+    }
+    None
+  }
+
+  fn system_schema_id(name: &str) -> Option<SchemaId> {
+    if name.eq_ignore_ascii_case(PG_CATALOG) {
+      return Some(PG_CATALOG_SCHEMA_ID);
+    }
+    if name.eq_ignore_ascii_case(INFORMATION_SCHEMA) {
+      return Some(INFORMATION_SCHEMA_ID);
+    }
+    if name.eq_ignore_ascii_case(ANYDB_SCHEMA) {
+      return Some(ANYDB_SCHEMA_ID);
+    }
+    if name.eq_ignore_ascii_case(CRON_SCHEMA) {
+      return Some(CRON_SCHEMA_ID);
+    }
+    None
+  }
+
+  fn cached_routine_schema_id(
+    &self,
+    namespace_oid: u32,
+    cache: &mut Option<SchemaCache>,
+  ) -> Option<SchemaId> {
+    if let Some(id) = Self::system_routine_schema_id(namespace_oid) {
+      return Some(id);
+    }
+    let loaded = cache.get_or_insert_with(|| SchemaCache::load(self.source, self.org(), self.db()));
+    loaded.by_oid.get(&namespace_oid).copied()
+  }
+
+  pub(super) fn cached_schema_id(
+    &self,
+    name: &str,
+    cache: &mut Option<SchemaCache>,
+  ) -> Option<SchemaId> {
+    if let Some(id) = Self::system_schema_id(name) {
+      return Some(id);
+    }
+    let loaded = cache.get_or_insert_with(|| SchemaCache::load(self.source, self.org(), self.db()));
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+      loaded.by_name.get(&name.to_ascii_lowercase()).copied()
+    } else {
+      loaded.by_name.get(name).copied()
+    }
+  }
+
+  /// Resolves a `pg_proc` entry's `(schema, name, arg_ty_li)` if `oid` exists.
+  fn function_identity(
+    &self,
+    oid: u32,
+    routine_li: &mut Option<Vec<RoutineMeta>>,
+    schema_cache: &mut Option<SchemaCache>,
+  ) -> Option<FnIdentity> {
+    if let Some(row) = dict::proc_by_oid(oid) {
+      return Some(FnIdentity {
+        schema: PG_CATALOG_SCHEMA_ID,
+        name: String::from(row.name),
+        arg_ty_li: row.arg_li.to_vec(),
+      });
+    }
+    let list = routine_li.get_or_insert_with(|| self.source.routine_li(self.org(), self.db()));
+    let routine = list.iter().find(|routine| routine.oid == oid)?;
+    let schema = self.cached_routine_schema_id(routine.namespace_oid, schema_cache)?;
+    Some(FnIdentity {
+      schema,
+      name: routine.name.clone(),
+      arg_ty_li: routine.arg_ty_li.clone(),
+    })
+  }
+
+  /// Whether one function OID exists and is visible in the current `search_path`.
+  pub(super) fn function_is_visible(&self, oid: u32) -> Option<bool> {
+    let mut routine_li: Option<Vec<RoutineMeta>> = None;
+    let mut schema_cache: Option<SchemaCache> = None;
+    let target = self.function_identity(oid, &mut routine_li, &mut schema_cache)?;
+    let path_ids = self.search_path_schema_ids(&mut schema_cache);
+    if target.schema != PG_CATALOG_SCHEMA_ID && !path_ids.contains(&target.schema) {
+      return Some(false);
+    }
+    let mut shadow_schemas: Option<HashSet<SchemaId>> = None;
+    for schema_id in path_ids {
+      if schema_id == target.schema {
+        return Some(true);
+      }
+      let shadowed = if schema_id == PG_CATALOG_SCHEMA_ID {
+        dict::PROC_LI
+          .iter()
+          .any(|row| row.name == target.name && row.arg_li == target.arg_ty_li.as_slice())
+      } else {
+        let shadowed_set = shadow_schemas.get_or_insert_with(|| {
+          let list =
+            routine_li.get_or_insert_with(|| self.source.routine_li(self.org(), self.db()));
+          let mut set = HashSet::default();
+          for routine in list.iter() {
+            if routine.name == target.name
+              && routine.arg_ty_li == target.arg_ty_li
+              && let Some(id) =
+                self.cached_routine_schema_id(routine.namespace_oid, &mut schema_cache)
+            {
+              set.insert(id);
+            }
+          }
+          set
+        });
+        shadowed_set.contains(&schema_id)
+      };
+      if shadowed {
+        return Some(false);
+      }
+    }
+    Some(false)
   }
 
   /// Splits a qualified identifier into its array of normalized segments.
@@ -185,11 +329,11 @@ pub(super) fn role_is_member_multi(
   user: &str,
   target: &str,
 ) -> bool {
-  let user_lower = user.to_ascii_lowercase();
-  let target_lower = target.to_ascii_lowercase();
-  if user_lower == target_lower {
+  if user.eq_ignore_ascii_case(target) {
     return true;
   }
+  let user_lower = user.to_ascii_lowercase();
+  let target_lower = target.to_ascii_lowercase();
   let mut visited: HashSet<String> = HashSet::default();
   visited.insert(user_lower.clone());
   let mut frontier = vec![user_lower];
@@ -212,28 +356,9 @@ pub(super) fn role_is_member_multi(
 
 /// Whether `user` reaches `target` through the org role membership graph.
 pub(super) fn role_is_member(pair_li: &[(String, String)], user: &str, target: &str) -> bool {
-  // Unquoted identifiers fold to lower case and the catalog stores role names
-  // canonically, so membership comparison follows PostgreSQL's case rules.
-  if user.eq_ignore_ascii_case(target) {
-    return true;
-  }
-  let mut visited: HashSet<&str> = HashSet::default();
-  visited.insert(user);
-  let mut frontier = vec![user];
-  while let Some(current) = frontier.pop() {
-    for (grant, member) in pair_li {
-      if !member.eq_ignore_ascii_case(current) {
-        continue;
-      }
-      if grant.eq_ignore_ascii_case(target) {
-        return true;
-      }
-      if visited.insert(grant.as_str()) {
-        frontier.push(grant.as_str());
-      }
-    }
-  }
-  false
+  // Fold role names to lower case in `visited` so cycles across mixed-case
+  // spellings terminate just like `role_is_member_multi`.
+  role_is_member_multi(pair_li, &[], user, target)
 }
 
 impl<'a, S: MetaSource> SysFuncEval<'a, S> {

@@ -34,11 +34,7 @@ struct SlowHost {
 }
 
 impl LuaHost for SlowHost {
-  fn call(
-    &mut self,
-    _cmd: &[u8],
-    _arg_li: &[LuaValue],
-  ) -> impl Future<Output = Result<LuaValue>> {
+  fn call(&mut self, _cmd: &[u8], _arg_li: &[LuaValue]) -> impl Future<Output = Result<LuaValue>> {
     self.call_cnt += 1;
     let gate = Rc::clone(&self.gate);
     async move {
@@ -47,11 +43,7 @@ impl LuaHost for SlowHost {
     }
   }
 
-  fn pcall(
-    &mut self,
-    cmd: &[u8],
-    arg_li: &[LuaValue],
-  ) -> impl Future<Output = Result<LuaValue>> {
+  fn pcall(&mut self, cmd: &[u8], arg_li: &[LuaValue]) -> impl Future<Output = Result<LuaValue>> {
     self.call(cmd, arg_li)
   }
 
@@ -107,11 +99,7 @@ impl PendingHost {
 }
 
 impl LuaHost for PendingHost {
-  fn call(
-    &mut self,
-    _cmd: &[u8],
-    _arg_li: &[LuaValue],
-  ) -> impl Future<Output = Result<LuaValue>> {
+  fn call(&mut self, _cmd: &[u8], _arg_li: &[LuaValue]) -> impl Future<Output = Result<LuaValue>> {
     let gate = Rc::clone(&self.gate);
     let err = self.err;
     async move {
@@ -123,11 +111,7 @@ impl LuaHost for PendingHost {
     }
   }
 
-  fn pcall(
-    &mut self,
-    cmd: &[u8],
-    arg_li: &[LuaValue],
-  ) -> impl Future<Output = Result<LuaValue>> {
+  fn pcall(&mut self, cmd: &[u8], arg_li: &[LuaValue]) -> impl Future<Output = Result<LuaValue>> {
     self.call(cmd, arg_li)
   }
 

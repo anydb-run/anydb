@@ -8,8 +8,8 @@ use anydb_base::{Error as BaseError, TimeoutBudget};
 use anydb_spi_kv::KvStore;
 use anydb_valkey_lua::{
   self as lua, ActiveCallGuard, ActiveCallInfo, ActiveCallKind, FcallArgs, KillOutcome, LuaHost,
-  LuaProto, LuaTable, LuaValue, LuaVm, ScriptReply as Reply, ScriptStore, compile_with_timeout,
-  error_table,
+  LuaProto, LuaTable, LuaValue, LuaVm, ScriptReply as Reply, ScriptStore, SharedLuaEnv,
+  compile_with_timeout, error_table,
 };
 use anydb_valkey_proto::{CmdArg, RespVersion};
 use byte_wild::glob_match;
@@ -25,6 +25,15 @@ use crate::{
   meter,
   storage::{Batch, SYNTAX, number, stream_read::StreamReadCmd},
 };
+
+thread_local! {
+  static SHARED_ENV: SharedLuaEnv = SharedLuaEnv::new();
+}
+
+/// Runs `f` with this core's shared sealed Lua standard-library environment.
+pub(super) fn with_shared_lua_env<R>(f: impl FnOnce(&SharedLuaEnv) -> R) -> R {
+  SHARED_ENV.with(f)
+}
 
 struct Host<'a, 'b, K: KvStore> {
   batch: &'a mut Batch<'b, K>,
@@ -456,12 +465,17 @@ pub(crate) async fn run<K: KvStore>(
     ActiveCallKind::Script
   };
   let guard = session.scripts.begin_call(kind, &call_name, abort);
-  let mut vm = LuaVm::with_host(Host {
-    batch,
-    access,
-    call_guard: &guard,
-    failed: false,
-    resp: RespVersion::Resp2,
+  let mut vm = with_shared_lua_env(|shared| {
+    LuaVm::with_shared_env(
+      shared,
+      Host {
+        batch,
+        access,
+        call_guard: &guard,
+        failed: false,
+        resp: RespVersion::Resp2,
+      },
+    )
   });
   vm.set_timeout(timeout);
   let result = if let Some(proto) = proto {

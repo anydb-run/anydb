@@ -36,13 +36,19 @@ use crate::{
 
 fn collect_topo_seeds(cfg: &DaemonCfg, roles: ResolvedRoles) -> Vec<SocketAddr> {
   let mut out_li = Vec::new();
+  let mut self_li = Vec::new();
   let self_id = cfg.engine.shared.node_id;
   // Data peers can serve snapshots, but must never acknowledge a topology mutation.
   for &(id, addr) in &cfg.node.consensus_peer_li {
-    if roles.consensus && cfg.node.consensus_learner && self_id == Some(id) {
+    let is_self = self_id == Some(id);
+    if is_self && roles.consensus && cfg.node.consensus_learner {
       continue;
     }
-    if !out_li.contains(&addr) {
+    if is_self {
+      if !self_li.contains(&addr) {
+        self_li.push(addr);
+      }
+    } else if !out_li.contains(&addr) {
       out_li.push(addr);
     }
   }
@@ -51,8 +57,14 @@ fn collect_topo_seeds(cfg: &DaemonCfg, roles: ResolvedRoles) -> Vec<SocketAddr> 
     && let Some(pb) = cfg.node.peer_listen
   {
     let self_w = offset_peer_addr(pb, 2);
-    if !out_li.contains(&self_w) {
-      out_li.push(self_w);
+    if !self_li.contains(&self_w) {
+      self_li.push(self_w);
+    }
+  }
+  // Order already-running remote peers before self so a restarting node avoids local boot stalls.
+  for addr in self_li {
+    if !out_li.contains(&addr) {
+      out_li.push(addr);
     }
   }
   out_li

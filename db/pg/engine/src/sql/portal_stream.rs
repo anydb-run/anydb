@@ -7,6 +7,7 @@ use anydb_exec::Error;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::TableId;
+use anydb_store::SqlTxn;
 
 use super::{
   exec_bridge::{exec_diag, plan_uses_ext},
@@ -62,7 +63,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       && self.txn.shared.is_none()
       && max_row == 0
       && self.default_isolation_level().is_read_committed()
-      && matches!(plan.node(plan.root()), Some(PlanNode::Project { .. }))
+      && matches!(
+        plan.node(plan.root()),
+        Some(PlanNode::Project { .. } | PlanNode::Sort { .. } | PlanNode::Limit { .. })
+      )
       && point_fast.is_some();
     !zero_txn_fast
   }
@@ -155,7 +159,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         let snap = if explicit && !fresh_txn {
           guard.begin_stmt_snapshot().await
         } else {
-          guard.pin_autocommit_snapshot()
+          guard.pin_autocommit_snapshot().await
         };
         snap.map(|()| {
           (
@@ -425,10 +429,11 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     drop(exec);
     drop(exec_ctx);
     if let Some(txn_owner) = self.txn.shared.as_ref() {
-      txn_owner
-        .lease()
-        .map_err(store_error_diag)?
-        .end_stmt_snapshot();
+      let pair = {
+        let mut guard = txn_owner.lease().map_err(store_error_diag)?;
+        guard.detach_stmt_snapshot()
+      };
+      SqlTxn::<B>::rollback_stmt_txn_pair(pair).await;
     }
     let (staged, sleep_sec) = {
       let effect = eval_effect.borrow();

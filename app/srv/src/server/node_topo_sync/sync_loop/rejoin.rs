@@ -189,7 +189,13 @@ impl RejoinState {
     snap: &TopoSnapshot,
   ) {
     cache.observe_snapshot(snap);
-    let _ = ctx.client.install_snapshot(snap);
+    if let Err(err) = ctx.client.install_snapshot(snap) {
+      log::warn!(
+        "topo auto-rejoin install_snapshot failed for node {} ver {}: {err}",
+        ctx.self_node.0,
+        snap.ver.0
+      );
+    }
     ctx
       .self_inc_state
       .set((snap.ver.0, self_incarnation_from_snap(snap, ctx.self_node)));
@@ -204,7 +210,13 @@ impl RejoinState {
     old_inc: u64,
   ) {
     cache.observe_snapshot(snap);
-    let _ = ctx.client.install_snapshot(snap);
+    if let Err(err) = ctx.client.install_snapshot(snap) {
+      log::warn!(
+        "topo auto-rejoin install_snapshot failed for node {} ver {}: {err}",
+        ctx.self_node.0,
+        snap.ver.0
+      );
+    }
     ctx.self_inc_state.set((snap.ver.0, None));
     if let Some(lt) = ctx.local_topo {
       lt.merge_snapshot(sc, snap.clone()).await;
@@ -212,8 +224,11 @@ impl RejoinState {
         .member_li
         .iter()
         .any(|m| m.id == ctx.self_node && m.state != MemberState::Down);
-      if !still_live {
-        let _ = lt.mark_down_member(ctx.self_node, old_inc).await;
+      if !still_live && let Err(err) = lt.mark_down_member(ctx.self_node, old_inc).await {
+        log::warn!(
+          "topo auto-rejoin mark_down_member failed for node {} old_inc {old_inc}: {err}",
+          ctx.self_node.0
+        );
       }
       // Yield so the core-local lease loop handles TopoUpdate before M_TOPO_ALLOC_INC.
       hio_exec::yield_now().await;

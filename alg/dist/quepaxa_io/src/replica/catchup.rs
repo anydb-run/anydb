@@ -94,12 +94,13 @@ impl Replica {
       }
     }
     self.drain_commit(&mut buf);
-    if self.next_commit_slot > before_commit
-      && self
-        .peer_committed
-        .get(&from)
-        .is_some_and(|&ps| ps.0 >= self.next_commit_slot)
-    {
+    let peer_ahead = self
+      .peer_committed
+      .get(&from)
+      .is_some_and(|&ps| ps.0 >= self.next_commit_slot)
+      || (self.pending_install_through.is_none()
+        && self.read_round_peer_ahead(from, self.next_commit_slot));
+    if self.next_commit_slot > before_commit && peer_ahead {
       buf.gated_env.push(Envelope {
         from: self.self_id,
         to: from,
@@ -140,6 +141,7 @@ impl Replica {
           out.push(Action::Send(env));
         }
       }
+      self.emit_read_round_catchup(out);
     }
     let gap_persists = self.drive_stalled_gaps(persist_budget, out);
     if self.fenced {

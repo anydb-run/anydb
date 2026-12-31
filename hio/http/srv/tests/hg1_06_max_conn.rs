@@ -298,7 +298,7 @@ mod h3_max_conn {
   use hio_signal::ShutdownFlag;
   use hio_srv::{H3Cfg, Response, Router, Server, SrvCfg};
   use hio_tcp::TcpStream;
-  use hio_trait::{AsyncReadRent, DriverCfg};
+  use hio_trait::{AsyncReadRent, DriverCfg, ErrorKind};
   use hio_udp::UdpSock;
   use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
@@ -389,16 +389,33 @@ mod h3_max_conn {
     panic!("expected H3 connection rejection with H3_REQUEST_REJECTED");
   }
 
+  fn bind_dual_stack(
+    core: NetCore<PlatDriver>,
+    cfg: SrvCfg,
+    flag: ShutdownFlag,
+  ) -> (Server<PlatDriver>, UdpSock<PlatDriver>, SocketAddr) {
+    let mut held = Vec::new();
+    for attempt in 0..64 {
+      let server = Server::on(core.clone(), "127.0.0.1:0")
+        .expect("bind")
+        .cfg(cfg)
+        .with_shutdown_flag(flag.clone());
+      let addr = server.local_addr().expect("addr");
+      match UdpSock::bind(core.clone(), addr) {
+        Ok(sock) => return (server, sock, addr),
+        Err(err) if err.kind() == ErrorKind::AddrInUse && attempt < 63 => held.push(server),
+        Err(err) => panic!("bind udp {addr}: {err}"),
+      }
+    }
+    unreachable!("dual-stack bind retry loop must return or panic")
+  }
+
   async fn start_dual(
     core: NetCore<PlatDriver>,
     cfg: SrvCfg,
   ) -> (SocketAddr, ShutdownFlag, JoinHandle<()>) {
     let flag = ShutdownFlag::new();
-    let server = Server::on(core, "127.0.0.1:0")
-      .expect("bind")
-      .cfg(cfg)
-      .with_shutdown_flag(flag.clone());
-    let addr = server.local_addr().expect("addr");
+    let (server, sock, addr) = bind_dual_stack(core, cfg, flag.clone());
     let (_, server_tls) = tls_pair();
     let h3 = H3Cfg::new(
       addr,
@@ -409,7 +426,10 @@ mod h3_max_conn {
     );
     let app = Router::new().get("/ok", || async { Response::ok("ok") });
     let task = spawn_local(async move {
-      server.serve_h3(app, h3).await.expect("serve_h3");
+      server
+        .serve_h3_with_sock(app, sock, h3)
+        .await
+        .expect("serve_h3");
     });
     (addr, flag, task)
   }

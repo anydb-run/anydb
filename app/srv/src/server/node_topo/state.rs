@@ -149,7 +149,10 @@ pub(in crate::server) fn select_drain_successor_from_members(
   {
     return Ok(ro);
   }
-  let idx = usize::try_from(shard.0).unwrap_or(0) % peers.len();
+  let peer_cnt =
+    u64::try_from(peers.len()).map_err(|_| invalid(String::from("peer list exceeds u64::MAX")))?;
+  let idx = usize::try_from(shard.0 % peer_cnt)
+    .map_err(|_| invalid(String::from("peer index exceeds usize::MAX")))?;
   Ok(peers[idx])
 }
 

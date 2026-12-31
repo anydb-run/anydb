@@ -1,14 +1,17 @@
 //! Streaming bidirectional k-way heap scan over bounded MemTable cursors and SST block prefetchers.
 
+mod batch;
 mod coalesce;
 mod sst;
 
-use core::{cell::OnceCell, cmp::Ordering, future::Future, pin::pin};
+use core::{cell::OnceCell, cmp::Ordering, future::Future, mem, pin::pin};
 use std::rc::Rc;
 
 use anydb_kv_format::{BlockHandle, FilterKeyDomain};
 use anydb_spi_cache::{BlockCache, BlockKind, CacheHint};
 use anydb_spi_obj::{ObjKey, ObjStore};
+pub use batch::PrefixScanReq;
+use batch::batch_scan_latest_by_prefix_inner;
 use ihash::hash64;
 use loser_tree::LoserTree;
 use ordkey::prefix_end;
@@ -275,7 +278,17 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     )
   }
 
-  fn refill_mem_page(&self, entries: &mut Vec<DecodedEntry>, cursor: &mut MemCursorState) {
+  /// Batched point-filtered forward lookup pinning `LevelView` and `MemTable` layers once
+  /// across all `reqs`, sharing SST metadata/filter/index and adjacent data blocks in order.
+  pub async fn batch_scan_latest_by_prefix(
+    &self,
+    reqs: &[PrefixScanReq<'_>],
+    limit: usize,
+  ) -> LsmResult<Vec<Vec<(Vec<u8>, Vec<u8>)>>> {
+    batch_scan_latest_by_prefix_inner(self, reqs, limit).await
+  }
+
+  fn refill_mem_page(&self, entries: &mut Vec<DecodedEntry>, cursor: &mut MemCursorState<'_>) {
     entries.clear();
     let Some(resume) = cursor.next_cursor.take() else {
       cursor.exhausted = true;
@@ -288,9 +301,9 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     }
     let tables: Vec<&MemTable> = cursor.pinned_mems.iter().map(Rc::as_ref).collect();
     let (page_start, page_end) = if cursor.reverse {
-      (cursor.start.as_slice(), resume.as_slice())
+      (cursor.start, resume.as_slice())
     } else {
-      (resume.as_slice(), cursor.end.as_slice())
+      (resume.as_slice(), cursor.end)
     };
     let page = collect_mem_stream_page(
       self.inner.cfg.filter_key_domain,
@@ -323,24 +336,26 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       coalesce,
     } = cfg;
     let domain = self.inner.cfg.filter_key_domain;
-    if !end.is_empty() && compare_domain_keys(domain, start, end) == Ordering::Greater {
-      return Err(LsmErr::InvalidRange);
+    if !end.is_empty() {
+      match compare_domain_keys(domain, start, end) {
+        Ordering::Greater => return Err(LsmErr::InvalidRange),
+        Ordering::Equal => return Ok((Vec::new(), 0)),
+        Ordering::Less => {}
+      }
     }
-    if opts.limit == 0
-      || (!end.is_empty() && compare_domain_keys(domain, start, end) == Ordering::Equal)
-    {
+    if opts.limit == 0 {
       return Ok((Vec::new(), 0));
     }
 
     // Snapshot level_view and matching memtable layers atomically; freeze active only when
     // pagination may yield across `.await` so concurrent flush cannot tear the scan view.
-    let (level_view, page, pinned_mems) = {
+    let level_view;
+    let mut candidates = Vec::new();
+    let (page, pinned_mems, keep_tombstones) = {
       let mut st = self.inner.state.borrow_mut();
-      let level_view = Rc::clone(&st.level_view);
-      let mut has_candidates = Vec::new();
-      level_view.collect_scan_candidates(start, end, None, &mut has_candidates);
-      let keep_tombstones = !has_candidates.is_empty();
-      drop(has_candidates);
+      level_view = Rc::clone(&st.level_view);
+      level_view.collect_scan_candidates(start, end, None, &mut candidates);
+      let keep_tombstones = !candidates.is_empty();
       let page = {
         let mut tables: Vec<&MemTable> = Vec::with_capacity(1 + st.imm_li.len());
         tables.push(&st.active);
@@ -372,72 +387,72 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       } else {
         Vec::new()
       };
-      (level_view, page, pinned_mems)
+      (page, pinned_mems, keep_tombstones)
     };
-    let mut candidates = Vec::new();
-    level_view.collect_scan_candidates(start, end, None, &mut candidates);
-    let keep_tombstones = !candidates.is_empty();
     let (mut mem_entries, mem_cutoff, mem_next_cursor) =
       (page.entries, page.cutoff, page.next_cursor);
 
-    let (eff_start, eff_end, skip_eq_cutoff) = match (&mem_cutoff, opts.reverse) {
+    let (eff_start, eff_end) = match (&mem_cutoff, opts.reverse) {
       (Some(cut), false) => {
         let next_end = if end.is_empty() {
           cut.as_slice()
         } else {
           domain_min(domain, end, cut.as_slice())
         };
-        (start, next_end, true)
+        (start, next_end)
       }
-      (Some(cut), true) => (domain_max(domain, start, cut.as_slice()), end, true),
-      (None, _) => (start, end, false),
+      (Some(cut), true) => (domain_max(domain, start, cut.as_slice()), end),
+      (None, _) => (start, end),
     };
 
-    let sst_disabled = skip_eq_cutoff
+    let sst_disabled = mem_cutoff.is_some()
       && !eff_end.is_empty()
       && compare_domain_keys(domain, eff_start, eff_end) != Ordering::Less;
 
-    let mut sst_streams: Vec<SstStream<'_, O, D, C>> = Vec::new();
-    let mut init_items: Vec<Option<Vec<u8>>> =
-      Vec::with_capacity(1 + candidates.len().saturating_add(1));
-    init_items.push(mem_entries.first().map(|(k, _)| k.clone()));
-
     if sst_disabled {
       candidates.clear();
-    } else if !candidates.is_empty() {
-      let cut_opt = if skip_eq_cutoff && opts.reverse {
+    } else if !candidates.is_empty() && mem_cutoff.is_some() {
+      // Narrow SST candidates to `(eff_start, eff_end)` when the memtable cutoff clipped the range.
+      let cut_opt = if opts.reverse {
         mem_cutoff.as_deref()
       } else {
         None
       };
-      if mem_cutoff.is_some() {
-        level_view.collect_scan_candidates(eff_start, eff_end, cut_opt, &mut candidates);
-      }
-      for &meta in &candidates {
-        let init_key = if opts.reverse {
-          if eff_end.is_empty() {
-            meta.max_key.clone()
-          } else {
-            domain_min(domain, meta.max_key.as_slice(), eff_end).to_vec()
-          }
+      level_view.collect_scan_candidates(eff_start, eff_end, cut_opt, &mut candidates);
+    }
+
+    if mem_entries.is_empty() && mem_next_cursor.is_none() && candidates.is_empty() {
+      return Ok((Vec::new(), 0));
+    }
+
+    let mut sst_streams: Vec<SstStream<'_, O, D, C>> = Vec::with_capacity(candidates.len());
+    let mut init_items: Vec<Option<Vec<u8>>> =
+      Vec::with_capacity(candidates.len().saturating_add(1));
+    init_items.push(mem_entries.first_mut().map(|(k, _)| mem::take(k)));
+    for &meta in &candidates {
+      let init_key = if opts.reverse {
+        if eff_end.is_empty() {
+          meta.max_key.clone()
         } else {
-          domain_max(domain, meta.min_key.as_slice(), eff_start).to_vec()
-        };
-        sst_streams.push(SstStream::new(
-          self,
-          meta,
-          StreamQuery {
-            domain,
-            start: eff_start,
-            end: eff_end,
-            prefix_hint,
-            point_prefix,
-            opts,
-            coalesce,
-          },
-        ));
-        init_items.push(Some(init_key));
-      }
+          domain_min(domain, meta.max_key.as_slice(), eff_end).to_vec()
+        }
+      } else {
+        domain_max(domain, meta.min_key.as_slice(), eff_start).to_vec()
+      };
+      sst_streams.push(SstStream::new(
+        self,
+        meta,
+        StreamQuery {
+          domain,
+          start: eff_start,
+          end: eff_end,
+          prefix_hint,
+          point_prefix,
+          opts,
+          coalesce,
+        },
+      ));
+      init_items.push(Some(init_key));
     }
     let reverse = opts.reverse;
     let mut tree = LoserTree::new(init_items, move |a: &Vec<u8>, b: &Vec<u8>| {
@@ -450,9 +465,8 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
 
     let obj_keys: Vec<OnceCell<ObjKey>> = (0..candidates.len()).map(|_| OnceCell::new()).collect();
     let make_fetch = |stream_idx: usize, handle: BlockHandle, hint: CacheHint| {
-      let key_res = obj_keys
-        .get(stream_idx)
-        .and_then(OnceCell::get)
+      let key_res = obj_keys[stream_idx]
+        .get()
         .ok_or_else(|| LsmErr::Obj(Box::from("missing initialized SST obj_key")));
       let sst_id = candidates[stream_idx].sst_id;
       async move {
@@ -479,8 +493,8 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       mem_entries: &mut mem_entries,
       mem_pos: 0,
       mem_cursor: MemCursorState {
-        start: start.to_vec(),
-        end: end.to_vec(),
+        start,
+        end,
         reverse: opts.reverse,
         live_limit: opts.limit,
         live_emitted: 0,
@@ -498,9 +512,9 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
   }
 }
 
-struct MemCursorState {
-  start: Vec<u8>,
-  end: Vec<u8>,
+struct MemCursorState<'a> {
+  start: &'a [u8],
+  end: &'a [u8],
   reverse: bool,
   live_limit: usize,
   live_emitted: usize,
@@ -517,7 +531,7 @@ struct ScanMergeState<'m, 'a, O: ObjStore, D, C: BlockCache, Cmp> {
   sst_streams: &'m mut [SstStream<'a, O, D, C>],
   mem_entries: &'m mut Vec<DecodedEntry>,
   mem_pos: usize,
-  mem_cursor: MemCursorState,
+  mem_cursor: MemCursorState<'a>,
   tree: &'m mut LoserTree<Vec<u8>, Cmp>,
   opts: ScanOpts,
 }
@@ -570,7 +584,10 @@ where
           .refill_mem_page(merge.mem_entries, &mut merge.mem_cursor);
         merge.mem_pos = 0;
       }
-      let next_k = merge.mem_entries.get(merge.mem_pos).map(|(k, _)| k.clone());
+      let next_k = merge
+        .mem_entries
+        .get_mut(merge.mem_pos)
+        .map(|(k, _)| mem::take(k));
       let Some((_, key)) = merge.tree.replace_winner(next_k) else {
         break;
       };

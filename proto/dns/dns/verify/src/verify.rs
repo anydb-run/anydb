@@ -8,6 +8,7 @@ use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId, cname_slug};
 use anydb_store::{KvRelEngine, KvRelTxn};
 use byte_hex::encode_hex;
 use hio_dns::dns_wire::normalize_name;
+use hio_exec::join;
 use mail_auth_core::{DmarcPolicy, select_dmarc_txt};
 use serde::Serialize;
 
@@ -21,7 +22,10 @@ use crate::{
     claim_global_domain, read_cname_base_domain, read_domain, read_domain_check,
     write_domain_check,
   },
-  probe::{DkimTargetReq, check_spf, norm_host, prepare_dkim_target, verify_dkim_target},
+  probe::{
+    DkimTargetReq, PreparedDkimTarget, check_spf, norm_host, prepare_dkim_target,
+    verify_dkim_target,
+  },
   queue::{
     GateEvalReq, GateOutcome, GateTransition, advance_gate_state, claim_manual_refresh_slot,
     followup_next_ms, sync_verify_queue_in_txn,
@@ -124,6 +128,108 @@ struct VerifyRunOpts {
   req: VerifyReq,
   trigger_kind: u8,
   cold: bool,
+}
+
+#[derive(Default)]
+struct SendDnsOutcome {
+  dkim_s1_ok: bool,
+  dkim_s2_ok: bool,
+  dkim_ok: bool,
+  rp_ok: bool,
+  spf_ok: bool,
+  spf_lookup_cnt: u8,
+  dmarc_ok: bool,
+  err_parts: Vec<String>,
+}
+
+async fn probe_send_dns<L: LookupSpi>(
+  lookup: &L,
+  domain_id: u64,
+  domain_norm: &str,
+  cname_base_norm: Option<&str>,
+  s1_target: Option<&PreparedDkimTarget>,
+  s2_target: Option<&PreparedDkimTarget>,
+) -> SendDnsOutcome {
+  let rp_host = format!("b.{domain_norm}");
+  let dmarc_host = format!("_dmarc.{domain_norm}");
+  let (
+    ((s1_active, dkim_s1_ok), (s2_active, dkim_s2_ok)),
+    (rp_found, ((spf_ok, spf_lookup_cnt), dmarc_txt_li)),
+  ) = join(
+    join(
+      verify_dkim_target(lookup, s1_target),
+      verify_dkim_target(lookup, s2_target),
+    ),
+    join(
+      lookup.cname(&rp_host),
+      join(
+        check_spf(lookup, domain_norm, cname_base_norm),
+        lookup.txt(&dmarc_host),
+      ),
+    ),
+  )
+  .await;
+
+  let mut err_parts = Vec::new();
+  let dkim_ok = (!s1_active || dkim_s1_ok) && (!s2_active || dkim_s2_ok);
+  if !dkim_ok {
+    err_parts.push(format!(
+      "DKIM {domain_norm}: s1_ok={dkim_s1_ok} s2_ok={dkim_s2_ok}"
+    ));
+  }
+
+  let slug = cname_slug(domain_id);
+  // The customer publishes `b.<domain>` delegating to `<slug>.rp.<base>`.
+  let rp_ok = match cname_base_norm {
+    Some(base) => {
+      let required = format!("{slug}.rp.{}", norm_host(base));
+      let ok = rp_found
+        .as_deref()
+        .is_some_and(|target| norm_host(target) == required);
+      if !ok {
+        err_parts.push(format!(
+          "CNAME {rp_host}: expected {required}, got {}",
+          rp_found.as_deref().unwrap_or("missing")
+        ));
+      }
+      ok
+    }
+    None => {
+      let ok = rp_found
+        .as_deref()
+        .is_some_and(|target| normalize_name(target).is_ok_and(|norm| !norm.is_empty()));
+      if !ok {
+        err_parts.push(format!("CNAME {rp_host}: missing"));
+      }
+      ok
+    }
+  };
+
+  if !spf_ok {
+    err_parts.push(format!(
+      "SPF {domain_norm}: invalid or lookups={spf_lookup_cnt}"
+    ));
+  }
+
+  let dmarc_refs: Vec<&str> = dmarc_txt_li.iter().map(String::as_str).collect();
+  let dmarc_ok = matches!(
+    select_dmarc_txt(&dmarc_refs),
+    Ok(Some(txt)) if DmarcPolicy::parse(txt).is_ok()
+  );
+  if !dmarc_ok {
+    err_parts.push(format!("TXT {dmarc_host}: missing or invalid DMARC1"));
+  }
+
+  SendDnsOutcome {
+    dkim_s1_ok,
+    dkim_s2_ok,
+    dkim_ok,
+    rp_ok,
+    spf_ok,
+    spf_lookup_cnt,
+    dmarc_ok,
+    err_parts,
+  }
 }
 
 /// Runs scheduled/patrol DNS verification (`TRIGGER_KIND_SCHEDULED`) for a domain.
@@ -324,13 +430,39 @@ where
   };
   read_txn.rollback().await?;
 
-  // Stage 2: run all external DNS lookups with zero active KV transactions.
+  // Stage 2: run all independent external DNS lookups concurrently with zero active KV transactions.
   lookup.clear_transient_err();
   let mut err_parts: Vec<String> = Vec::new();
   let expected_token = encode_hex(&domain.verify_token);
   let verify_host = format!("_anydb-verify.{}", domain.domain_norm);
   let prefixed_token = format!("anydb-v1={expected_token}");
-  let verify_txt_li = lookup.txt(&verify_host).await;
+  let send_fut = async {
+    if check_send {
+      probe_send_dns(
+        lookup,
+        req.domain_id,
+        &domain.domain_norm,
+        cname_base_norm.as_deref(),
+        s1_target.as_ref(),
+        s2_target.as_ref(),
+      )
+      .await
+    } else {
+      SendDnsOutcome::default()
+    }
+  };
+  let (verify_txt_li, (send_res, mx_exchange_li)) = join(
+    lookup.txt(&verify_host),
+    join(send_fut, async {
+      if check_recv {
+        lookup.mx(&domain.domain_norm).await
+      } else {
+        Vec::new()
+      }
+    }),
+  )
+  .await;
+
   let mut ownership_ok = verify_txt_li.iter().any(|txt| {
     let value = txt.trim();
     value.eq_ignore_ascii_case(&expected_token) || value.eq_ignore_ascii_case(&prefixed_token)
@@ -342,80 +474,10 @@ where
     ));
   }
 
-  let (dkim_s1_ok, dkim_s2_ok, dkim_ok, rp_ok, spf_ok, spf_lookup_cnt, dmarc_ok) = if check_send {
-    let (s1_active, dkim_s1_ok) = verify_dkim_target(lookup, s1_target.as_ref()).await;
-    let (s2_active, dkim_s2_ok) = verify_dkim_target(lookup, s2_target.as_ref()).await;
-    let dkim_ok = (!s1_active || dkim_s1_ok) && (!s2_active || dkim_s2_ok);
-    if !dkim_ok {
-      err_parts.push(format!(
-        "DKIM {}: s1_ok={dkim_s1_ok} s2_ok={dkim_s2_ok}",
-        domain.domain_norm
-      ));
-    }
-
-    let slug = cname_slug(req.domain_id);
-    // The customer publishes `b.<domain>` delegating to `<slug>.rp.<base>`.
-    let rp_host = format!("b.{}", domain.domain_norm);
-    let rp_found = lookup.cname(&rp_host).await;
-    let rp_ok = match cname_base_norm.as_deref() {
-      Some(base) => {
-        let required = format!("{slug}.rp.{}", norm_host(base));
-        let ok = rp_found
-          .as_deref()
-          .is_some_and(|target| norm_host(target) == required);
-        if !ok {
-          err_parts.push(format!(
-            "CNAME {rp_host}: expected {required}, got {}",
-            rp_found.as_deref().unwrap_or("missing")
-          ));
-        }
-        ok
-      }
-      None => {
-        let ok = rp_found
-          .as_deref()
-          .is_some_and(|target| normalize_name(target).is_ok_and(|norm| !norm.is_empty()));
-        if !ok {
-          err_parts.push(format!("CNAME {rp_host}: missing"));
-        }
-        ok
-      }
-    };
-
-    let (spf_ok, spf_lookup_cnt) =
-      check_spf(lookup, &domain.domain_norm, cname_base_norm.as_deref()).await;
-    if !spf_ok {
-      err_parts.push(format!(
-        "SPF {}: invalid or lookups={spf_lookup_cnt}",
-        domain.domain_norm
-      ));
-    }
-
-    let dmarc_host = format!("_dmarc.{}", domain.domain_norm);
-    let dmarc_txt_li = lookup.txt(&dmarc_host).await;
-    let dmarc_refs: Vec<&str> = dmarc_txt_li.iter().map(String::as_str).collect();
-    let dmarc_ok = matches!(
-      select_dmarc_txt(&dmarc_refs),
-      Ok(Some(txt)) if DmarcPolicy::parse(txt).is_ok()
-    );
-    if !dmarc_ok {
-      err_parts.push(format!("TXT {dmarc_host}: missing or invalid DMARC1"));
-    }
-    (
-      dkim_s1_ok,
-      dkim_s2_ok,
-      dkim_ok,
-      rp_ok,
-      spf_ok,
-      spf_lookup_cnt,
-      dmarc_ok,
-    )
-  } else {
-    (false, false, false, false, false, 0, false)
-  };
+  err_parts.extend(send_res.err_parts);
+  let send_checks_ok = send_res.dkim_ok && send_res.rp_ok && send_res.spf_ok && send_res.dmarc_ok;
 
   let mx_ok = if check_recv {
-    let mx_exchange_li = lookup.mx(&domain.domain_norm).await;
     match cname_base_norm.as_deref() {
       Some(base) => {
         let required = format!("mx.{}", norm_host(base));
@@ -448,16 +510,16 @@ where
     code |= DIAG_OWNERSHIP;
   }
   if check_send {
-    if !dkim_ok {
+    if !send_res.dkim_ok {
       code |= DIAG_DKIM;
     }
-    if !rp_ok {
+    if !send_res.rp_ok {
       code |= DIAG_RP;
     }
-    if !spf_ok {
+    if !send_res.spf_ok {
       code |= DIAG_SPF;
     }
-    if !dmarc_ok {
+    if !send_res.dmarc_ok {
       code |= DIAG_DMARC;
     }
   }
@@ -488,7 +550,7 @@ where
     });
 
   let recv_passed = ownership_ok && mx_ok;
-  let send_passed = ownership_ok && dkim_ok && rp_ok && spf_ok && dmarc_ok;
+  let send_passed = ownership_ok && send_checks_ok;
   let all_passed = (!check_recv || recv_passed) && (!check_send || send_passed);
 
   // Manual refresh window/counters are reserved atomically in `claim_manual_refresh_slot`.
@@ -584,7 +646,7 @@ where
       cfg,
       GateEvalReq {
         is_recv: false,
-        gate_passed: ownership_ok && dkim_ok && rp_ok && spf_ok && dmarc_ok,
+        gate_passed: ownership_ok && send_checks_ok,
         cold: opts.cold,
         trigger_kind: opts.trigger_kind,
         now_ms: req.now_ms,
@@ -597,8 +659,8 @@ where
   let base_next_ms = recv_out.next_check_ms.min(send_out.next_check_ms);
   let any_expired = (check_recv && recv_out.state == VERIFY_EXPIRED)
     || (check_send && send_out.state == VERIFY_EXPIRED);
-  let final_all_ok = (!check_recv || (ownership_ok && mx_ok))
-    && (!check_send || (ownership_ok && dkim_ok && rp_ok && spf_ok && dmarc_ok));
+  let final_all_ok =
+    (!check_recv || (ownership_ok && mx_ok)) && (!check_send || (ownership_ok && send_checks_ok));
 
   let (followup_remaining, last_trigger_kind, next_check_ms) = if final_all_ok {
     (0, opts.trigger_kind, base_next_ms)
@@ -651,13 +713,13 @@ where
   next_check.send_fail_cnt = send_out.fail_cnt;
   next_check.send_grace_until_ms = send_out.grace_until_ms;
   next_check.ownership_ok = ownership_ok;
-  next_check.dkim_s1_ok = dkim_s1_ok;
-  next_check.dkim_s2_ok = dkim_s2_ok;
-  next_check.rp_ok = rp_ok;
-  next_check.spf_ok = spf_ok;
-  next_check.dmarc_ok = dmarc_ok;
+  next_check.dkim_s1_ok = send_res.dkim_s1_ok;
+  next_check.dkim_s2_ok = send_res.dkim_s2_ok;
+  next_check.rp_ok = send_res.rp_ok;
+  next_check.spf_ok = send_res.spf_ok;
+  next_check.dmarc_ok = send_res.dmarc_ok;
   next_check.mx_ok = mx_ok;
-  next_check.spf_lookup_cnt = spf_lookup_cnt;
+  next_check.spf_lookup_cnt = send_res.spf_lookup_cnt;
   next_check.next_check_ms = next_check_ms;
   next_check.last_check_code = code;
   next_check.last_check_ms = req.now_ms;

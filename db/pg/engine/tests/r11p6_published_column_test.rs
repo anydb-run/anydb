@@ -585,49 +585,35 @@ async fn run_filtered_case(scenario: Scenario) -> TestOutcome<Vec<(i64, i64, i64
   )
 }
 
-#[hio::test]
-async fn r11p6_text_copy_skips_unpublished_column_with_gaps_and_reordered_attrs() -> io::Result<()>
-{
+async fn assert_filtered(scenario: Scenario, expected: Vec<(i64, i64, i64)>) -> io::Result<()> {
   let body: TestResult = async {
-    let rows = run_filtered_case(Scenario::TextFiltered).await?;
-    assert_eq!(rows, vec![(5, 0, 7)]);
+    let rows = run_filtered_case(scenario).await?;
+    assert_eq!(rows, expected);
     Ok::<(), Box<dyn error::Error>>(())
   }
   .await;
   body.map_err(|err| io::Error::other(err.to_string()))
+}
+
+#[hio::test]
+async fn r11p6_text_copy_skips_unpublished_column_with_gaps_and_reordered_attrs() -> io::Result<()>
+{
+  assert_filtered(Scenario::TextFiltered, vec![(5, 0, 7)]).await
 }
 
 #[hio::test]
 async fn r11p6_binary_copy_skips_unpublished_column() -> io::Result<()> {
-  let body: TestResult = async {
-    let rows = run_filtered_case(Scenario::BinaryFiltered).await?;
-    assert_eq!(rows, vec![(5, 0, 7)]);
-    Ok::<(), Box<dyn error::Error>>(())
-  }
-  .await;
-  body.map_err(|err| io::Error::other(err.to_string()))
+  assert_filtered(Scenario::BinaryFiltered, vec![(5, 0, 7)]).await
 }
 
 #[hio::test]
 async fn r11p6_multiple_publications_agree_on_column_list() -> io::Result<()> {
-  let body: TestResult = async {
-    let rows = run_filtered_case(Scenario::MultiPublicationAgree).await?;
-    assert_eq!(rows, vec![(5, 0, 7)]);
-    Ok::<(), Box<dyn error::Error>>(())
-  }
-  .await;
-  body.map_err(|err| io::Error::other(err.to_string()))
+  assert_filtered(Scenario::MultiPublicationAgree, vec![(5, 0, 7)]).await
 }
 
 #[hio::test]
 async fn r11p6_unrestricted_publication_copies_all_columns() -> io::Result<()> {
-  let body: TestResult = async {
-    let rows = run_filtered_case(Scenario::AllColumns).await?;
-    assert_eq!(rows, vec![(5, 9, 7)]);
-    Ok::<(), Box<dyn error::Error>>(())
-  }
-  .await;
-  body.map_err(|err| io::Error::other(err.to_string()))
+  assert_filtered(Scenario::AllColumns, vec![(5, 9, 7)]).await
 }
 
 #[hio::test]

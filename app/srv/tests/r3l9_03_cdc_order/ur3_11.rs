@@ -29,13 +29,11 @@ async fn wait_until(mut cond: impl FnMut() -> bool, msg: &str) -> TestResult {
   Ok(())
 }
 
-/// Seeds tenants `a` and `b`, warms both gate slots, and returns their ids plus
-/// the encoded tenant row of `a`.
+/// Seeds tenants `a` and `b`, warms both gate slots, and returns their ids.
 async fn seed_tenant_pair<P: anydb_spi_tenant::TenantPlaneSpi + 'static>(
   engine: &Rc<EngineCtx<CtrlKvStore, P>>,
-  raw: &ScopedMemKvStore,
   tag: &str,
-) -> Result<(TenantId, TenantId, Vec<u8>), Box<dyn error::Error>> {
+) -> Result<(TenantId, TenantId), Box<dyn error::Error>> {
   let (org_a, _db_a, _role_a) = engine
     .seed(
       &format!("{tag}_a"),
@@ -56,11 +54,7 @@ async fn seed_tenant_pair<P: anydb_spi_tenant::TenantPlaneSpi + 'static>(
   let tid_b = TenantId::new(org_b.tenant_id).ok_or("zero tenant b")?;
   engine.tenant_plane().load_gate(tid_a).await?;
   engine.tenant_plane().load_gate(tid_b).await?;
-  let val_a = raw
-    .get(&tenant_row_key(tid_a.get()), None, None)
-    .await?
-    .ok_or("seeded tenant a row")?;
-  Ok((tid_a, tid_b, val_a))
+  Ok((tid_a, tid_b))
 }
 
 /// Drives the instance into the `UR3_11` replay state: the worker is parked on
@@ -72,14 +66,13 @@ async fn park_failed_tenant_a(
   ctrl: &TenantReadCtrl,
   tid_a: TenantId,
   tid_b: TenantId,
-  val_a: &[u8],
 ) -> TestResult {
   ctrl.pause_next.set(true);
-  push_batch(tenant_batch([tid_a.get()], val_a, Tso::new(100)));
+  push_batch(tenant_batch([tid_a.get()], Tso::new(100)));
   instance.infra_tick().await?;
   ctrl.hit_notify.notified().await;
 
-  push_batch(tenant_batch([tid_b.get()], val_a, Tso::new(200)));
+  push_batch(tenant_batch([tid_b.get()], Tso::new(200)));
   instance.infra_tick().await?;
 
   ctrl.fail_next.set(true);
@@ -105,11 +98,10 @@ async fn fail_single_tenant_a(
   instance: &mut CtrlInstance,
   ctrl: &TenantReadCtrl,
   tid_a: TenantId,
-  val_a: &[u8],
   ts: Tso,
 ) -> TestResult {
   ctrl.fail_next.set(true);
-  push_batch(tenant_batch([tid_a.get()], val_a, ts));
+  push_batch(tenant_batch([tid_a.get()], ts));
   instance.infra_tick().await?;
   wait_until(
     || instance.tenant_cdc_retry_len() == (1, 1),
@@ -131,9 +123,9 @@ fn ur3_11_replay_failed_sets_in_flight_and_blocks_newer_pending_overtake() -> Te
   Runtime::new()?.block_on(Box::pin(async {
     let (mut instance, ctrl, raw) = ctrl_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
-    let (tid_a, tid_b, val_a) = seed_tenant_pair(&engine, &raw, "ur3_11").await?;
+    let (tid_a, tid_b) = seed_tenant_pair(&engine, "ur3_11").await?;
     let admin_plane = TenantPlane::new(raw)?;
-    park_failed_tenant_a(&mut instance, &ctrl, tid_a, tid_b, &val_a).await?;
+    park_failed_tenant_a(&mut instance, &ctrl, tid_a, tid_b).await?;
 
     // Mutate both `tid_a` and `tid_b` in KV so replay vs pending order is observable.
     admin_plane
@@ -212,12 +204,12 @@ fn ur3_11_replay_drains_retry_fence_and_readmits_failed_tenant() -> TestResult {
   Runtime::new()?.block_on(Box::pin(async {
     let (mut instance, ctrl, raw) = ctrl_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
-    let (tid_a, tid_b, val_a) = seed_tenant_pair(&engine, &raw, "ur3_11_wm").await?;
+    let (tid_a, tid_b) = seed_tenant_pair(&engine, "ur3_11_wm").await?;
     let admin_plane = TenantPlane::new(raw)?;
 
     // Fail `tid_a@100`, then consume `gap_ts` via feed recovery while retaining it.
     ctrl.fail_next.set(true);
-    push_batch(tenant_batch([tid_a.get()], &val_a, Tso::new(100)));
+    push_batch(tenant_batch([tid_a.get()], Tso::new(100)));
     instance.infra_tick().await?;
     wait_until(
       || instance.tenant_cdc_retry_len() == (1, 1),
@@ -242,7 +234,7 @@ fn ur3_11_replay_drains_retry_fence_and_readmits_failed_tenant() -> TestResult {
     ctrl.read_seq.borrow_mut().clear();
 
     // A successful replay empties the fence, then the newer `tid_b@200` batch applies.
-    push_batch(tenant_batch([tid_b.get()], &val_a, Tso::new(200)));
+    push_batch(tenant_batch([tid_b.get()], Tso::new(200)));
     instance.infra_tick().await?;
     assert_eq!(instance.tenant_cdc_retry_len(), (0, 0));
     assert_eq!(instance.tenant_cdc_retry_ts(), Tso::ZERO);
@@ -262,7 +254,7 @@ fn ur3_11_replay_drains_retry_fence_and_readmits_failed_tenant() -> TestResult {
 
     // The drained fence must re-admit a later failure of the very same tenant.
     ctrl.fail_next.set(true);
-    push_batch(tenant_batch([tid_a.get()], &val_a, Tso::new(300)));
+    push_batch(tenant_batch([tid_a.get()], Tso::new(300)));
     instance.infra_tick().await?;
     wait_until(
       || instance.tenant_cdc_retry_len() == (1, 1),
@@ -283,9 +275,9 @@ fn ur3_11_dropping_replay_failed_resets_in_flight_and_restores_events() -> TestR
   Runtime::new()?.block_on(Box::pin(async {
     let (mut instance, ctrl, raw) = ctrl_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
-    let (tid_a, tid_b, val_a) = seed_tenant_pair(&engine, &raw, "ur3_11_drop").await?;
+    let (tid_a, tid_b) = seed_tenant_pair(&engine, "ur3_11_drop").await?;
     let admin_plane = TenantPlane::new(raw)?;
-    park_failed_tenant_a(&mut instance, &ctrl, tid_a, tid_b, &val_a).await?;
+    park_failed_tenant_a(&mut instance, &ctrl, tid_a, tid_b).await?;
     assert_eq!(instance.tenant_cdc_retry_ts(), Tso::new(100));
 
     // Mutate both `tid_a` and `tid_b` in KV so post-cancel replay order is observable.
@@ -367,12 +359,12 @@ fn ur3_11_retry_watermark_retains_highest_ts_across_failures_and_saturation() ->
   Runtime::new()?.block_on(Box::pin(async {
     let (mut instance, ctrl, raw) = ctrl_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
-    let (tid_a, _tid_b, val_a) = seed_tenant_pair(&engine, &raw, "ur3_11_wm_race").await?;
+    let (tid_a, _tid_b) = seed_tenant_pair(&engine, "ur3_11_wm_race").await?;
     let admin_plane = TenantPlane::new(raw)?;
     let cap = CtrlInstance::TENANT_CDC_RETRY_FENCE;
 
     // A single failure records ts=100; repeated failed replays must not zero it.
-    fail_single_tenant_a(&mut instance, &ctrl, tid_a, &val_a, Tso::new(100)).await?;
+    fail_single_tenant_a(&mut instance, &ctrl, tid_a, Tso::new(100)).await?;
     ctrl.fail_next.set(true);
     push_batch(empty_batch(Tso::new(120)));
     assert!(matches!(tick_err(&mut instance).await?, AnydbError::Cdc(_)));
@@ -396,14 +388,11 @@ fn ur3_11_retry_watermark_retains_highest_ts_across_failures_and_saturation() ->
     for idx in 1..=64_u64 {
       push_batch(tenant_batch(
         (0..64).map(|n| 50_000 + idx * 100 + n),
-        &val_a,
         Tso::new(300 + idx),
       ));
     }
     while !BATCH_QUEUE.with(|q| q.borrow().is_empty()) {
-      for core in 1..instance.core_cnt() {
-        let _ = instance.drain_watch(core);
-      }
+      drain_watch_all(&instance);
       instance.infra_tick().await?;
     }
 
@@ -411,7 +400,7 @@ fn ur3_11_retry_watermark_retains_highest_ts_across_failures_and_saturation() ->
       .into_iter()
       .chain((1..cap as u64 + 64).map(|n| 60_000 + n))
       .collect();
-    push_batch(tenant_batch(overflow_li, &val_a, Tso::new(900)));
+    push_batch(tenant_batch(overflow_li, Tso::new(900)));
     assert!(matches!(tick_err(&mut instance).await?, AnydbError::Cdc(_)));
     assert_eq!(instance.tenant_cdc_retry_len(), (cap, cap));
     assert_eq!(instance.tenant_cdc_retry_ts(), Tso::new(900));
@@ -442,6 +431,7 @@ fn ur3_11_retry_watermark_retains_highest_ts_across_failures_and_saturation() ->
     instance.infra_tick().await?;
     assert_eq!(instance.tenant_cdc_retry_len(), (0, 0));
     assert_eq!(instance.tenant_cdc_retry_ts(), Tso::ZERO);
+    assert_watch_clean(&mut instance, 911).await?;
     wait_until(
       || engine.tenant_plane().cached_gate(tid_a).suspended,
       "tid_a did not converge after saturation replay drained",
@@ -463,9 +453,9 @@ fn ur3_11_block_replay_then_deliver_new_event_two_rounds() -> TestResult {
       let tag = format!("ur3_11_seq_{round}");
       let (mut instance, ctrl, raw) = ctrl_instance(AnyDbConfig::default()).await?;
       let engine = instance.engine_handle();
-      let (tid_a, tid_b, val_a) = seed_tenant_pair(&engine, &raw, &tag).await?;
+      let (tid_a, tid_b) = seed_tenant_pair(&engine, &tag).await?;
       let admin_plane = TenantPlane::new(raw)?;
-      fail_single_tenant_a(&mut instance, &ctrl, tid_a, &val_a, Tso::new(100)).await?;
+      fail_single_tenant_a(&mut instance, &ctrl, tid_a, Tso::new(100)).await?;
 
       admin_plane
         .set_suspended(TenantId::ROOT, tid_a, true)
@@ -480,10 +470,9 @@ fn ur3_11_block_replay_then_deliver_new_event_two_rounds() -> TestResult {
       push_batch(empty_batch(Tso::new(150)));
       let ctrl_obs = ctrl.clone();
       let engine_obs = Rc::clone(&engine);
-      let val_b = val_a.clone();
       spawn_local(async move {
         ctrl_obs.hit_notify.notified().await;
-        push_batch(tenant_batch([tid_b.get()], &val_b, Tso::new(200)));
+        push_batch(tenant_batch([tid_b.get()], Tso::new(200)));
         sleep(Duration::from_millis(10)).await;
         assert_eq!(ctrl_obs.read_seq.borrow().as_slice(), &[1]);
         assert!(!engine_obs.tenant_plane().cached_gate(tid_a).suspended);
@@ -523,7 +512,7 @@ fn ur3_11_duplicate_notifications_project_once_with_and_without_replay() -> Test
   Runtime::new()?.block_on(Box::pin(async {
     let (mut instance, ctrl, raw) = ctrl_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
-    let (tid_a, _tid_b, val_a) = seed_tenant_pair(&engine, &raw, "ur3_11_dup").await?;
+    let (tid_a, _tid_b) = seed_tenant_pair(&engine, "ur3_11_dup").await?;
     let admin_plane = TenantPlane::new(raw)?;
 
     // Baseline without replay: duplicate notifications for the same tenant project once.
@@ -533,7 +522,6 @@ fn ur3_11_duplicate_notifications_project_once_with_and_without_replay() -> Test
     ctrl.read_seq.borrow_mut().clear();
     push_batch(tenant_batch(
       [tid_a.get(), tid_a.get(), tid_a.get()],
-      &val_a,
       Tso::new(50),
     ));
     instance.infra_tick().await?;
@@ -558,11 +546,7 @@ fn ur3_11_duplicate_notifications_project_once_with_and_without_replay() -> Test
       .set_suspended(TenantId::ROOT, tid_a, false)
       .await?;
     ctrl.fail_next.set(true);
-    push_batch(tenant_batch(
-      [tid_a.get(), tid_a.get()],
-      &val_a,
-      Tso::new(100),
-    ));
+    push_batch(tenant_batch([tid_a.get(), tid_a.get()], Tso::new(100)));
     instance.infra_tick().await?;
     wait_until(
       || instance.tenant_cdc_retry_len() == (1, 1),
@@ -621,14 +605,14 @@ async fn check_partial_drain(replay: bool) -> Result<PartialDrainSummary, Box<dy
   let (mut instance, ctrl, raw) = ctrl_instance(AnyDbConfig::default()).await?;
   let engine = instance.engine_handle();
   let plane = engine.tenant_plane();
-  let (tid_a, tid_b, val_a) = seed_tenant_pair(&engine, &raw, "r14_drain").await?;
+  let (tid_a, tid_b) = seed_tenant_pair(&engine, "r14_drain").await?;
   let admin = TenantPlane::new(raw)?;
   admin.set_suspended(TenantId::ROOT, tid_b, true).await?;
   if replay {
-    park_failed_tenant_a(&mut instance, &ctrl, tid_a, tid_b, &val_a).await?;
+    park_failed_tenant_a(&mut instance, &ctrl, tid_a, tid_b).await?;
   } else {
     ctrl.pause_next.set(true);
-    push_batch(tenant_batch([tid_a.get()], &val_a, Tso::new(100)));
+    push_batch(tenant_batch([tid_a.get()], Tso::new(100)));
     instance.infra_tick().await?;
     ctrl.hit_notify.notified().await;
     push_batch(tenant_put_batch(tid_b.get(), Tso::new(200)));

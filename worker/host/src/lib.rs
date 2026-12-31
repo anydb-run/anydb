@@ -15,7 +15,7 @@ pub use bridge::{KvErrorSink, ObjHostAdapter, ObjR2Meta};
 pub use chunk_aead::Zeroizing;
 pub use egress::{EgressDeadline, EgressPolicy};
 pub use email::{
-  EmailHostAdapter, collect_outbound_recipients, should_suppress_auto_reply,
+  EmailHostAdapter, InboundEventOpts, collect_outbound_recipients, should_suppress_auto_reply,
   validate_raw_mime_bytes,
 };
 pub use email_mime::{

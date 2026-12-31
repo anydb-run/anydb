@@ -656,11 +656,13 @@ pub(super) async fn boot_local_kv_inner<D: UdpDriver + 'static>(
   #[cfg(feature = "role-kv")]
   {
     let safepoint_backend = NodeKvBackend::remote(store.clone());
+    let role = mesh.safepoint_role(core_idx)?;
     safepoint_slot.install(spawn_safepoint_loop_with_remote(
       cfg,
       Rc::clone(&mgr),
       safepoint_backend,
       store.clone(),
+      role,
       stop,
     )?);
   }

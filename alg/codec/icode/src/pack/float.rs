@@ -21,7 +21,7 @@ use crate::{
   coder::{Decoder, Encoder, In, Out},
   fast::{Col, ColView, FastVec},
   num::UInt,
-  simd::{self, Bit4Plane},
+  simd::{self, Bit4Plane, F32GroupOut},
 };
 
 pub trait Float: Copy + Send + Sync + 'static {
@@ -73,9 +73,11 @@ fn pack_f64(src: &[u64], plane_buf: &mut Vec<u8>, out: &mut Out) {
       8,
       raw_n,
       UInt::rotl1,
-      plane_buf,
-      &mut out.buf,
-      &mut out.esc,
+      byte::PlaneOut {
+        plane: plane_buf,
+        out: &mut out.buf,
+        esc: &mut out.esc,
+      },
     );
   }
 }
@@ -86,9 +88,11 @@ fn pack_plane<U: UInt>(src: &[U], w: usize, plane_buf: &mut Vec<u8>, out: &mut O
     w,
     0,
     UInt::rotl1,
-    plane_buf,
-    &mut out.buf,
-    &mut out.esc,
+    byte::PlaneOut {
+      plane: plane_buf,
+      out: &mut out.buf,
+      esc: &mut out.esc,
+    },
   );
 }
 
@@ -374,7 +378,17 @@ impl<'a> FloatDec<'a, f32> {
       }
       // SAFETY: all decoders are `Bit4` with `n` remaining items; caller upholds target bounds.
       unsafe {
-        simd::merge_f32_bit4_group::<K>(ptr_li, p3, raw3_step, n, out, off_li, stride);
+        simd::merge_f32_bit4_group::<K>(
+          ptr_li,
+          p3,
+          raw3_step,
+          n,
+          F32GroupOut {
+            dst: out,
+            off_li,
+            stride,
+          },
+        );
         for (k, d) in dec_li.into_iter().enumerate() {
           let start = d.p3_idx;
           let end = start + n;

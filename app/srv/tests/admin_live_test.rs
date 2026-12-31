@@ -287,6 +287,8 @@ async fn run_control_auth_scenario(
               comm_peer_li: vec![1],
               fenced: false,
               committed_slot: Some(1),
+              term: 1,
+              member_epoch: 0,
             }))
             .await;
         }

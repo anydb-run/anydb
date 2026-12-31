@@ -285,7 +285,7 @@ fn push_foldable_child(
 /// Classifies one expression node after every child has been finalized.
 fn node_foldable(plan: &PlanIr, id: ExprId, node: &ExprNode, out: &[bool]) -> bool {
   let ty = plan.expr_ty(id).sql_type;
-  if matches!(ty, SqlType::TimestampTz | SqlType::TimeTz) {
+  if matches!(ty, SqlType::TimestampTz | SqlType::TimeTz) || is_reg_type(ty) {
     return false;
   }
   let child_ok = |child: ExprId| out.get(child.index()).copied().unwrap_or(false);
@@ -313,7 +313,9 @@ fn node_foldable(plan: &PlanIr, id: ExprId, node: &ExprNode, out: &[bool]) -> bo
       Some(Slot::Literal(value)) if value.to_datum().is_some()
     ),
     ExprNode::Unary { arg, .. } | ExprNode::Not(arg) => child_ok(*arg),
-    ExprNode::Cast { arg, .. } => child_ok(*arg),
+    ExprNode::Cast { arg, to, .. } => {
+      !cast_needs_host(plan.expr_ty(*arg).sql_type, *to) && child_ok(*arg)
+    }
     ExprNode::Binary { left, right, .. }
     | ExprNode::And(left, right)
     | ExprNode::Or(left, right)
@@ -341,6 +343,41 @@ fn node_foldable(plan: &PlanIr, id: ExprId, node: &ExprNode, out: &[bool]) -> bo
         .is_some_and(|arg_li| arg_li.iter().all(|child| child_ok(*child)))
     }
   }
+}
+
+/// Whether `ty` is a catalog-dependent `reg*` scalar or array type.
+const fn is_reg_type(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Regproc
+      | SqlType::Regprocedure
+      | SqlType::Regoper
+      | SqlType::Regoperator
+      | SqlType::Regclass
+      | SqlType::Regtype
+      | SqlType::Regconfig
+      | SqlType::Regdictionary
+      | SqlType::Regnamespace
+      | SqlType::Regrole
+      | SqlType::Regcollation
+      | SqlType::RegclassArray
+      | SqlType::RegtypeArray
+      | SqlType::RegprocArray
+      | SqlType::RegnamespaceArray
+      | SqlType::RegroleArray
+  )
+}
+
+/// Whether casting `source` to `to` resolves or renders catalog metadata at runtime.
+const fn cast_needs_host(source: SqlType, to: SqlType) -> bool {
+  if is_reg_type(source) || is_reg_type(to) {
+    return true;
+  }
+  matches!(source, SqlType::Record)
+    && matches!(
+      to,
+      SqlType::Text | SqlType::Varchar | SqlType::Name | SqlType::Bpchar | SqlType::Char
+    )
 }
 
 /// Whether a built-in has fixed, side-effect-free results independent of the

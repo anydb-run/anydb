@@ -28,6 +28,7 @@ use {
   hio_rpc::{
     CallCtx, MsgKind, RpcFrame, RpcResult, RpcStream, encode_msg, send_rpc_err, write_rpc_frame,
   },
+  hio_sync::AbortSource,
 };
 
 use crate::error::{Error, Result};
@@ -49,6 +50,10 @@ pub struct WitnessStatus {
   pub fenced: bool,
   /// Highest contiguously committed slot, if any.
   pub committed_slot: Option<u64>,
+  /// Monotonically increasing replica startup incarnation exposed as consensus term.
+  pub term: u64,
+  /// Monotonically increasing committed voter configuration epoch (`cfg_epoch`).
+  pub member_epoch: u64,
 }
 
 /// Control request sent to the core-0 witness task (`IF51`).
@@ -145,7 +150,50 @@ pub(super) type TopoProposeReq = (
   MAsyncTx<mpmc::One<SpiDriverResult<ProposalTicket>>>,
 );
 #[cfg(feature = "role-consensus")]
-pub(super) type LeaseOpReq = (WitnessLeaseOp, MAsyncTx<mpmc::One<LeaseRpcResp>>);
+pub(super) type LeaseOpReq = (
+  WitnessLeaseOp,
+  MAsyncTx<mpmc::One<LeaseRpcResp>>,
+  MAsyncRx<mpmc::Null>,
+);
+
+#[cfg(feature = "role-consensus")]
+pub(super) fn send_lease_reply(
+  reply: MAsyncTx<mpmc::One<LeaseRpcResp>>,
+  val: LeaseRpcResp,
+  canceled: bool,
+) {
+  if reply.try_send(val).is_err() {
+    if canceled {
+      log::debug!("witness `lease_op` reply channel closed after client cancel");
+    } else {
+      log::warn!("witness `lease_op` reply channel closed before completion");
+    }
+  }
+}
+
+/// Runs `fut` until it completes or `cancel_rx` closes, aborting `req_abort` and draining `fut`
+/// cleanly on client cancellation so in-flight lease proposals unwind all guards.
+#[cfg(feature = "role-consensus")]
+pub(super) async fn race_cancel<T, F: Future<Output = T>>(
+  req_abort: &AbortSource,
+  cancel_rx: &MAsyncRx<mpmc::Null>,
+  fut: F,
+) -> Option<T> {
+  if cancel_rx.is_closed() {
+    req_abort.abort();
+    return None;
+  }
+  let mut exec_fut = core::pin::pin!(fut);
+  let mut cancel_fut = core::pin::pin!(cancel_rx.recv());
+  match select(cancel_fut.as_mut(), exec_fut.as_mut()).await {
+    Either::Right(val) => Some(val),
+    Either::Left(_) => {
+      req_abort.abort();
+      let _ = exec_fut.as_mut().await;
+      None
+    }
+  }
+}
 
 /// Cross-core consensus relay hub created before spawning worker runtimes (`IF87` + `IF143` + `IF145`).
 #[derive(Clone)]
@@ -260,10 +308,11 @@ impl WitnessRelayMesh {
   #[cfg(feature = "role-consensus")]
   pub(in crate::server) async fn call_lease(&self, op: WitnessLeaseOp) -> LeaseRpcResp {
     let (reply_tx, reply_rx) = mpmc::one_async();
+    let (_cancel_tx, cancel_rx) = mpmc::null_async();
     if !matches!(
       select(
         self.stopped_rx.recv(),
-        self.lease_req_tx.send((op, reply_tx))
+        self.lease_req_tx.send((op, reply_tx, cancel_rx))
       )
       .await,
       Either::Right(Ok(()))
@@ -385,18 +434,27 @@ impl<St: RpcStream + 'static> WitnessStreamExtHandler<St> for WitnessCoreExtHand
         )
         .await;
       };
+      if ctx.is_canceled() {
+        return Ok(());
+      }
       let (reply_tx, reply_rx) = mpmc::one_async();
-      let sent = matches!(
+      let (cancel_tx, cancel_rx) = mpmc::null_async();
+      let sent = match select(
+        ctx.cancelled(),
         select(
-          ctx.cancelled(),
-          select(
-            self.stopped_rx.recv(),
-            self.lease_req_tx.send((op, reply_tx))
-          )
-        )
-        .await,
-        Either::Right(Either::Right(Ok(())))
-      );
+          self.stopped_rx.recv(),
+          self.lease_req_tx.send((op, reply_tx, cancel_rx)),
+        ),
+      )
+      .await
+      {
+        Either::Left(()) => {
+          drop(cancel_tx);
+          return Ok(());
+        }
+        Either::Right(Either::Right(Ok(()))) => true,
+        _ => false,
+      };
       let resp = if !sent {
         LeaseRpcResp::Err(WireLeaseErr::NoQuorum)
       } else {
@@ -406,10 +464,15 @@ impl<St: RpcStream + 'static> WitnessStreamExtHandler<St> for WitnessCoreExtHand
         )
         .await
         {
+          Either::Left(()) => {
+            drop(cancel_tx);
+            return Ok(());
+          }
           Either::Right(Either::Right(Ok(r))) => r,
           _ => LeaseRpcResp::Err(WireLeaseErr::NoQuorum),
         }
       };
+      drop(cancel_tx);
       let payload = encode_msg(&resp)?;
       write_rpc_frame(
         &mut stream,

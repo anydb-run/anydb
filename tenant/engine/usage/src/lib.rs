@@ -46,7 +46,7 @@ pub use ops::{
 pub use progress::{SETTLE_GRACE_MS, settleable_hour_from_ms};
 pub use reconcile::{
   BottommostStockEntry, BottommostStockReport, BucketIncarnationReport, BucketReconcileOutcome,
-  GRANULARITY_RECONCILE_WM, PrefixRecalcReport, PrefixStockKind, ReconcileOutcome,
+  GRANULARITY_RECONCILE_WM, PrefixRecalcReport, PrefixRecalcReq, PrefixStockKind, ReconcileOutcome,
   namespace_bytes_to_usage_deltas,
 };
 pub use sink::{

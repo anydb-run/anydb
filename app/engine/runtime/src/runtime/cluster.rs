@@ -45,19 +45,6 @@ pub struct CoreClusterRuntime<B: KvStore, S: CdcFeedSpi = BackgroundCdcFeed> {
 }
 
 impl<B: KvStore, S: CdcFeedSpi> CoreClusterRuntime<B, S> {
-  /// Assembles one runtime from already resolved keyspace views and a fresh
-  /// safe-point registry.
-  ///
-  /// # Errors
-  ///
-  /// Returns a catalog construction failure.
-  pub fn new(node_id: u32, keyspace: CoreKeyspaceSet<B>) -> Result<Self>
-  where
-    B: Clone,
-  {
-    Self::from_part(node_id, keyspace, Rc::new(SafePointSet::new()))
-  }
-
   /// Assembles one runtime from resolved views and a caller-supplied
   /// [`SafePointSet`].
   ///
