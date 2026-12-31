@@ -1,0 +1,160 @@
+use anydb_base::{PgDiag, TimeoutCeiling};
+use anydb_pg_engine::SharedEngineCfg;
+
+use super::*;
+
+/// Sends one COPY payload and returns the first stream diagnostic.
+async fn copy_data_or_finish_err(
+  session: &mut Session,
+  payload: &[u8],
+) -> Result<Box<PgDiag>, TestError> {
+  let budget = TimeoutBudget::empty();
+  let token = AbortSource::new().token();
+  match session.copy_in_data(payload, budget, &token).await {
+    Err(err) => Ok(err),
+    Ok(()) => match session.copy_in_finish(budget, &token).await {
+      Err(err) => Ok(err),
+      Ok(_) => Err("COPY stream must fail".into()),
+    },
+  }
+}
+
+#[test]
+fn copy_in_tail_frame_probe_pending_assertion() -> TestResult {
+  run_test(|| async {
+    for (dup_id, dup_u, why) in [(1_i32, "z", "pk"), (9_i32, "a", "unique")] {
+      let mut s = new_work_mem_session(4 * 1024).await?;
+      exec_ok(
+        &mut s,
+        "create table cp_tail_assert (id int primary key, u text unique)",
+      )
+      .await?;
+      exec_ok(&mut s, "insert into cp_tail_assert values (1, 'a')").await?;
+      exec_ok(&mut s, "copy cp_tail_assert from stdin").await?;
+      let first = format!("{dup_id}\t{dup_u}\n");
+      send_copy_in(&mut s, first.as_bytes()).await?;
+      let err = copy_data_or_finish_err(&mut s, b"2\tc").await?;
+      assert_eq!(err.sqlstate, "23505", "{why}: {err:?}");
+      assert_cell(&mut s, "select count(*) from cp_tail_assert", "1").await?;
+      assert_cell(&mut s, "select u from cp_tail_assert where id = 1", "a").await?;
+    }
+    Ok(())
+  })
+}
+
+#[test]
+fn copy_in_trigger_unique_assertion_probed_before_flush() -> TestResult {
+  run_test(|| async {
+    let mut s = new_work_mem_session(4 * 1024).await?;
+    exec_ok(
+      &mut s,
+      "create table cp_trg_src (id int primary key); \
+       create table cp_trg_log (id int primary key, u text unique); \
+       insert into cp_trg_log values (0, 'dup'); \
+       create function cp_trg_fn() returns trigger language plpgsql as $$ \
+       begin \
+         if NEW.id = 2 then \
+           insert into cp_trg_log values (NEW.id, 'dup'); \
+         else \
+           insert into cp_trg_log values (NEW.id, 'ok'); \
+         end if; \
+         return NEW; \
+       end $$; \
+       create trigger cp_trg_before before insert on cp_trg_src \
+       for each row execute function cp_trg_fn()",
+    )
+    .await?;
+    exec_ok(&mut s, "copy cp_trg_src from stdin").await?;
+    let budget = TimeoutBudget::empty();
+    let token = AbortSource::new().token();
+    let outcome = match s.copy_in_data(b"1\n2\n", budget, &token).await {
+      Err(err) => Err(err),
+      Ok(()) => s.copy_in_finish(budget, &token).await.map(|_| ()),
+    };
+    let err = outcome.expect_err("the trigger's duplicate unique key must fail");
+    assert_eq!(err.sqlstate, "23505", "{err:?}");
+    assert_cell(&mut s, "select count(*) from cp_trg_src", "0").await?;
+    assert_cell(&mut s, "select count(*) from cp_trg_log", "1").await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn copy_in_worker_keeps_statement_snapshot_across_batch() -> TestResult {
+  run_test(|| async {
+    let cfg = AnyDbConfig {
+      shared: SharedEngineCfg {
+        work_mem: 512 * 1024,
+        ..SharedEngineCfg::default()
+      },
+      ..AnyDbConfig::default()
+    };
+    let engine = Rc::new(support::mock_engine(&cfg)?);
+    let (org, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity;
+    let mut copier = Session::new(Rc::clone(&engine), auth.clone());
+    let mut writer = Session::new(engine, auth);
+    for (label, explicit, isolation, payload_row_cnt) in [
+      ("autocommit_batched", false, None, 4096_usize),
+      ("autocommit_late", false, None, 1024),
+      ("explicit_rc_batched", true, Some("READ COMMITTED"), 4096),
+      ("explicit_rc_late", true, Some("READ COMMITTED"), 1024),
+      ("explicit_rr_batched", true, Some("REPEATABLE READ"), 4096),
+      ("explicit_rr_late", true, Some("REPEATABLE READ"), 1024),
+    ] {
+      exec_ok(
+        &mut copier,
+        &format!(
+          "create table cp_snap_{label} (v int); \
+         insert into cp_snap_{label} values (1); \
+         create table cp_t_{label} (id int primary key); \
+         create table cp_log_{label} (id int primary key, cnt int); \
+         create function cp_fn_{label}() returns trigger language plpgsql as $$ \
+         declare n int; begin \
+           select count(*) into n from cp_snap_{label}; \
+           insert into cp_log_{label} values (NEW.id, n); \
+           return NEW; \
+         end $$; \
+         create trigger cp_trg_{label} before insert on cp_t_{label} \
+         for each row execute function cp_fn_{label}()"
+        ),
+      )
+      .await?;
+      if let Some(level) = isolation {
+        exec_ok(&mut copier, &format!("begin isolation level {level}")).await?;
+      }
+      exec_ok(&mut copier, &format!("copy cp_t_{label} from stdin")).await?;
+      let first: String = (0..payload_row_cnt).map(|id| format!("{id}\n")).collect();
+      send_copy_in(&mut copier, first.as_bytes()).await?;
+      exec_ok(
+        &mut writer,
+        &format!("insert into cp_snap_{label} values (2)"),
+      )
+      .await?;
+      let second: String = (100_000..100_000 + 8).map(|id| format!("{id}\n")).collect();
+      send_copy_in(&mut copier, second.as_bytes()).await?;
+      let total = finish_copy_in(&mut copier).await?;
+      assert_eq!(total, payload_row_cnt as u64 + 8, "{label}");
+      if explicit {
+        exec_ok(&mut copier, "commit").await?;
+      }
+      assert_cell(
+        &mut copier,
+        &format!("select count(*) from cp_log_{label} where cnt <> 1"),
+        "0",
+      )
+      .await?;
+      assert_cell(
+        &mut copier,
+        &format!("select count(*) from cp_log_{label}"),
+        &(payload_row_cnt + 8).to_string(),
+      )
+      .await?;
+    }
+    Ok(())
+  })
+}

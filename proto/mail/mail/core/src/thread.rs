@@ -1,0 +1,555 @@
+//! RFC 5256 base-subject normalization, header thread linkage (`mail_thread`), and lazy message metadata (`ML28`).
+
+use anydb_spi_kv::KvStore;
+use anydb_spi_obj::ObjStore;
+use anydb_spi_rel::{
+  RelIndex, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey,
+  decode_static_row_at,
+};
+use anydb_spi_type::{Datum, IndexId, RowScratch, TenantId};
+use anydb_store::KvRelTxn;
+
+use crate::{
+  error::Result,
+  folder::ensure_target_folder_in_txn,
+  model::{MessageRecord, MessageRecordKey},
+  model_folder::MailFolderRecord,
+  model_meta::{
+    MailMessageMetaRecord, MailMessageMetaRecordKey, MailThreadRecord, MailThreadRecordKey,
+  },
+  model_sync::MailSyncStateRecord,
+  platform::MailPlane,
+  sync::bump_email_mod_seq,
+};
+
+const MAX_THREAD_REFS: usize = 64;
+const THREAD_IDX_ID: IndexId = IndexId::new(1);
+
+/// Parsed RFC 5322 threading and date hints extracted from raw message headers.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParsedThreadMeta {
+  /// Normalized `Message-ID` (lowercase without angle brackets).
+  pub message_id_norm: String,
+  /// Normalized `In-Reply-To` first token when present.
+  pub in_reply_to_norm: String,
+  /// Normalized `References` chain ordered from ancestor to immediate parent.
+  pub references_li: Vec<String>,
+  /// RFC 5256 base subject with `Re:`/`Fwd:`/`[tag]` prefixes stripped.
+  pub subject_base: String,
+  /// Extracted `Date` timestamp in milliseconds (or caller fallback when absent/invalid).
+  pub sent_at_ms: u64,
+}
+
+/// Transaction input for thread assignment and [`MailMessageMetaRecord`] persistence.
+pub(crate) struct ThreadAssignReq<'a> {
+  pub tenant_id: TenantId,
+  pub account_id: u64,
+  pub message_id: u64,
+  pub attachment_cnt: u16,
+  pub raw_size_byte: u64,
+  pub raw_eml: &'a [u8],
+  pub parsed_mail: Option<&'a mime_stream::ParsedMail>,
+  pub rfc_message_id: &'a str,
+  pub subject: &'a str,
+  pub internal_date_ms: u64,
+}
+
+/// Normalizes one RFC `Message-ID` token (extracts `<...>` content and lowercases).
+#[must_use]
+pub fn normalize_msg_id(raw: &str) -> Option<String> {
+  let trimmed = raw.trim();
+  let inner = if let Some(start) = trimmed.find('<') {
+    let rest = &trimmed[start + 1..];
+    rest.split('>').next().unwrap_or("")
+  } else {
+    trimmed
+  };
+  let clean = inner.trim().to_ascii_lowercase();
+  if clean.is_empty() || clean.len() > 256 || !clean.contains('@') {
+    return None;
+  }
+  Some(clean)
+}
+
+fn extract_msg_id_li(raw: &str) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut rest = raw;
+  while let Some(open) = rest.find('<') {
+    let after = &rest[open + 1..];
+    let Some(close) = after.find('>') else {
+      break;
+    };
+    if let Some(norm) = normalize_msg_id(&after[..close])
+      && !out.iter().any(|existing| existing == &norm)
+    {
+      out.push(norm);
+      if out.len() >= MAX_THREAD_REFS {
+        break;
+      }
+    }
+    rest = &after[close + 1..];
+  }
+  if out.is_empty() && !raw.trim().is_empty() {
+    for tok in raw.split_whitespace() {
+      if let Some(norm) = normalize_msg_id(tok)
+        && !out.iter().any(|existing| existing == &norm)
+      {
+        out.push(norm);
+        if out.len() >= MAX_THREAD_REFS {
+          break;
+        }
+      }
+    }
+  }
+  out
+}
+
+/// Normalizes a subject line per RFC 5256 base-subject rules (iteratively strips `Re:` / `Fwd:` / `[tag]`).
+#[must_use]
+pub fn normalize_subject_base(raw_subject: &str) -> String {
+  let mut collapsed = String::with_capacity(raw_subject.len());
+  let mut prev_space = true;
+  for ch in raw_subject.chars() {
+    if ch.is_whitespace() {
+      if !prev_space {
+        collapsed.push(' ');
+        prev_space = true;
+      }
+    } else {
+      collapsed.push(ch);
+      prev_space = false;
+    }
+  }
+  let mut s = collapsed.trim().to_owned();
+  loop {
+    let before = s.len();
+    let lower = s.to_ascii_lowercase();
+    for prefix in ["re:", "fwd:", "fw:", "aw:", "sv:"] {
+      if lower.starts_with(prefix) {
+        s = s[prefix.len()..].trim_start().to_owned();
+        break;
+      }
+    }
+    if s.len() == before
+      && lower.starts_with("re[")
+      && let Some(end) = s.find("]:")
+      && end <= 8
+    {
+      s = s[end + 2..].trim_start().to_owned();
+    }
+    if s.len() == before
+      && s.starts_with('[')
+      && let Some(end) = s.find(']')
+      && end + 1 < s.len()
+    {
+      let after = s[end + 1..].trim_start();
+      if !after.is_empty() {
+        s = after.to_owned();
+      }
+    }
+    if s.len() == before {
+      break;
+    }
+  }
+  s.trim().to_owned()
+}
+
+/// Extracts normalized threading identifiers (`Message-ID`, `In-Reply-To`, `References`) and `subject_base`.
+#[must_use]
+pub fn parse_thread_headers(
+  raw_eml: &[u8],
+  fallback_subject: &str,
+  fallback_msg_id: &str,
+  now_ms: u64,
+) -> ParsedThreadMeta {
+  let parsed = parse_header_hints(raw_eml);
+
+  let message_id_norm = normalize_msg_id(fallback_msg_id)
+    .or_else(|| parsed.message_id.as_deref().and_then(normalize_msg_id))
+    .unwrap_or_default();
+  let in_reply_to_norm = parsed
+    .in_reply_to
+    .as_deref()
+    .and_then(|raw| extract_msg_id_li(raw).into_iter().next())
+    .unwrap_or_default();
+  let references_li = parsed
+    .references
+    .as_deref()
+    .map(extract_msg_id_li)
+    .unwrap_or_default();
+  let subject_raw = if fallback_subject.is_empty() {
+    parsed.subject.as_deref().unwrap_or("")
+  } else {
+    fallback_subject
+  };
+  let sent_at_ms = parsed
+    .date
+    .as_deref()
+    .and_then(civil_date::parse_rfc2822_ms)
+    .unwrap_or(now_ms);
+
+  ParsedThreadMeta {
+    message_id_norm,
+    in_reply_to_norm,
+    references_li,
+    subject_base: normalize_subject_base(subject_raw),
+    sent_at_ms,
+  }
+}
+
+/// Parses top-level headers through the shared streaming parser, degrading to empty hints on malformed input.
+fn parse_header_hints(raw_eml: &[u8]) -> mime_stream::ParsedMail {
+  let mut parser = mime_stream::MimeParser::new(mime_stream::ParserCfg::default());
+  if parser.feed(raw_eml).is_err() {
+    return mime_stream::ParsedMail::default();
+  }
+  parser.finish().unwrap_or_default()
+}
+
+fn thread_meta_from_req(req: &ThreadAssignReq<'_>) -> ParsedThreadMeta {
+  if let Some(parsed) = req.parsed_mail {
+    let fallback_mid = if req.rfc_message_id.trim().is_empty() {
+      parsed.message_id.as_deref().unwrap_or("")
+    } else {
+      req.rfc_message_id
+    };
+    let subject_raw = if req.subject.trim().is_empty() {
+      parsed.subject.as_deref().unwrap_or("")
+    } else {
+      req.subject
+    };
+    let in_reply_to_norm = parsed
+      .in_reply_to
+      .as_deref()
+      .and_then(|v| extract_msg_id_li(v).into_iter().next())
+      .unwrap_or_default();
+    let sent_at_ms = parsed
+      .date
+      .as_deref()
+      .and_then(civil_date::parse_rfc2822_ms)
+      .unwrap_or(req.internal_date_ms);
+    let references_li = parsed
+      .references
+      .as_deref()
+      .map(extract_msg_id_li)
+      .unwrap_or_default();
+    return ParsedThreadMeta {
+      message_id_norm: normalize_msg_id(fallback_mid).unwrap_or_default(),
+      in_reply_to_norm,
+      references_li,
+      subject_base: normalize_subject_base(subject_raw),
+      sent_at_ms,
+    };
+  }
+  parse_thread_headers(
+    req.raw_eml,
+    req.subject,
+    req.rfc_message_id,
+    req.internal_date_ms,
+  )
+}
+
+struct ThreadMergeCtx<'a> {
+  tenant_id: TenantId,
+  account_id: u64,
+  chosen_thread_id: u64,
+  old_thread_ids: &'a [u64],
+  now_ms: u64,
+}
+
+impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
+  async fn merge_thread_clusters_in_txn(
+    txn: &mut KvRelTxn<S>,
+    sync: &mut MailSyncStateRecord,
+    ctx: &ThreadMergeCtx<'_>,
+  ) -> Result<()> {
+    let tenant_id = ctx.tenant_id;
+    let account_id = ctx.account_id;
+    let chosen_thread_id = ctx.chosen_thread_id;
+    let old_thread_ids = ctx.old_thread_ids;
+    let now_ms = ctx.now_ms;
+    let shard = ShardKey::from_u64(tenant_id.get());
+    for &old_tid in old_thread_ids {
+      let key_li = [
+        Datum::Uint8(tenant_id.get()),
+        Datum::Uint8(account_id),
+        Datum::Uint8(old_tid),
+      ];
+      let handle_li = txn
+        .lookup(MailThreadRecord::TABLE, &shard, THREAD_IDX_ID, &key_li)
+        .await?;
+      for handle in handle_li {
+        let mut decoded = MailThreadRecordKey::decode(handle.as_slice())?;
+        decoded.tenant_id = tenant_id.get();
+        if let Some(mut anchor) = MailThreadRecord::get(txn, &decoded).await?
+          && anchor.account_id == account_id
+          && anchor.thread_id == old_tid
+        {
+          anchor.thread_id = chosen_thread_id;
+          anchor.updated_ms = now_ms;
+          MailThreadRecord::put(txn, &anchor).await?;
+        }
+      }
+    }
+
+    let shard = ShardKey::from_u64(tenant_id.get());
+    let msg_start = MessageRecordKey {
+      tenant_id: tenant_id.get(),
+      account_id,
+      message_id: 0,
+    }
+    .to_handle()
+    .into_vec();
+    let msg_end = if let Some(next_acct) = account_id.checked_add(1) {
+      MessageRecordKey {
+        tenant_id: tenant_id.get(),
+        account_id: next_acct,
+        message_id: 0,
+      }
+      .to_handle()
+      .into_vec()
+    } else {
+      Vec::new()
+    };
+    let msg_range = RowRange::forward(shard.clone(), msg_start, msg_end, usize::MAX);
+    let mut msg_scan = txn.scan(MessageRecord::TABLE, &msg_range).await?;
+    let mut batch = RowBatch::new();
+    let mut scratch = RowScratch::new();
+    let mut migrated_msgs = Vec::new();
+    while msg_scan.next_batch(&mut batch, 256).await? > 0 {
+      for raw in batch.iter() {
+        scratch.clear();
+        let row = decode_static_row_at::<MessageRecord>(
+          MessageRecord::TABLE,
+          raw.shard,
+          raw.handle,
+          raw.val,
+          &mut scratch,
+        )?;
+        if row.account_id == account_id && old_thread_ids.contains(&row.thread_id) {
+          migrated_msgs.push(row);
+        }
+      }
+    }
+    drop(msg_scan);
+
+    for mut msg in migrated_msgs {
+      let mod_seq = bump_email_mod_seq(sync, now_ms);
+      sync.thread_state_mod_seq = mod_seq;
+      msg.thread_id = chosen_thread_id;
+      msg.mod_seq = mod_seq;
+      let mut folder =
+        ensure_target_folder_in_txn(txn, tenant_id, account_id, msg.folder_id, now_ms).await?;
+      if mod_seq > folder.highest_mod_seq {
+        folder.highest_mod_seq = mod_seq;
+        folder.updated_ms = now_ms;
+        MailFolderRecord::put(txn, &folder).await?;
+      }
+      MessageRecord::put(txn, &msg).await?;
+    }
+
+    let meta_start = MailMessageMetaRecordKey {
+      tenant_id: tenant_id.get(),
+      account_id,
+      message_id: 0,
+    }
+    .to_handle()
+    .into_vec();
+    let meta_end = if let Some(next_acct) = account_id.checked_add(1) {
+      MailMessageMetaRecordKey {
+        tenant_id: tenant_id.get(),
+        account_id: next_acct,
+        message_id: 0,
+      }
+      .to_handle()
+      .into_vec()
+    } else {
+      Vec::new()
+    };
+    let meta_range = RowRange::forward(shard, meta_start, meta_end, usize::MAX);
+    let mut meta_scan = txn.scan(MailMessageMetaRecord::TABLE, &meta_range).await?;
+    let mut migrated_metas = Vec::new();
+    while meta_scan.next_batch(&mut batch, 256).await? > 0 {
+      for raw in batch.iter() {
+        scratch.clear();
+        let row = decode_static_row_at::<MailMessageMetaRecord>(
+          MailMessageMetaRecord::TABLE,
+          raw.shard,
+          raw.handle,
+          raw.val,
+          &mut scratch,
+        )?;
+        if row.account_id == account_id && old_thread_ids.contains(&row.thread_id) {
+          migrated_metas.push(row);
+        }
+      }
+    }
+    drop(meta_scan);
+
+    for mut meta in migrated_metas {
+      meta.thread_id = chosen_thread_id;
+      meta.updated_ms = now_ms;
+      MailMessageMetaRecord::put(txn, &meta).await?;
+    }
+    Ok(())
+  }
+
+  /// Resolves or merges a thread equivalence class inside `txn` and persists [`MailMessageMetaRecord`].
+  pub(crate) async fn assign_thread_and_meta_in_txn(
+    txn: &mut KvRelTxn<S>,
+    sync: &mut MailSyncStateRecord,
+    req: &ThreadAssignReq<'_>,
+  ) -> Result<u64> {
+    let meta = thread_meta_from_req(req);
+    let mut candidate_ids: Vec<String> = Vec::with_capacity(meta.references_li.len() + 2);
+    if !meta.message_id_norm.is_empty() {
+      candidate_ids.push(meta.message_id_norm.clone());
+    }
+    if !meta.in_reply_to_norm.is_empty() && !candidate_ids.contains(&meta.in_reply_to_norm) {
+      candidate_ids.push(meta.in_reply_to_norm.clone());
+    }
+    for r in &meta.references_li {
+      if !candidate_ids.contains(r) {
+        candidate_ids.push(r.clone());
+      }
+    }
+
+    let mut found_thread_ids: Vec<u64> = Vec::new();
+    for cid in &candidate_ids {
+      let key = MailThreadRecordKey {
+        tenant_id: req.tenant_id.get(),
+        account_id: req.account_id,
+        msg_id_norm: cid.clone(),
+      };
+      if let Some(existing) = MailThreadRecord::get(txn, &key).await?
+        && !found_thread_ids.contains(&existing.thread_id)
+      {
+        found_thread_ids.push(existing.thread_id);
+      }
+    }
+    let chosen_thread_id = found_thread_ids
+      .iter()
+      .copied()
+      .min()
+      .unwrap_or(req.message_id);
+    let old_thread_ids: Vec<u64> = found_thread_ids
+      .into_iter()
+      .filter(|&tid| tid != chosen_thread_id)
+      .collect();
+    if !old_thread_ids.is_empty() {
+      Self::merge_thread_clusters_in_txn(
+        txn,
+        sync,
+        &ThreadMergeCtx {
+          tenant_id: req.tenant_id,
+          account_id: req.account_id,
+          chosen_thread_id,
+          old_thread_ids: &old_thread_ids,
+          now_ms: req.internal_date_ms,
+        },
+      )
+      .await?;
+    }
+
+    for cid in candidate_ids {
+      let key = MailThreadRecordKey {
+        tenant_id: req.tenant_id.get(),
+        account_id: req.account_id,
+        msg_id_norm: cid.clone(),
+      };
+      let should_put = match MailThreadRecord::get(txn, &key).await? {
+        None => true,
+        Some(prev) => prev.thread_id != chosen_thread_id,
+      };
+      if should_put {
+        let row = MailThreadRecord {
+          account_id: req.account_id,
+          msg_id_norm: cid,
+          tenant_id: req.tenant_id.get(),
+          thread_id: chosen_thread_id,
+          subject_base: meta.subject_base.clone(),
+          updated_ms: req.internal_date_ms,
+        };
+        MailThreadRecord::put(txn, &row).await?;
+      }
+    }
+
+    let env_summary = icode::encode(&(req.subject, meta.message_id_norm.as_str(), meta.sent_at_ms));
+    let body_summary = icode::encode(&(req.attachment_cnt, req.raw_size_byte));
+    let meta_row = MailMessageMetaRecord {
+      account_id: req.account_id,
+      message_id: req.message_id,
+      tenant_id: req.tenant_id.get(),
+      internal_date_ms: req.internal_date_ms,
+      sent_at_ms: meta.sent_at_ms,
+      save_date_ms: req.internal_date_ms,
+      thread_id: chosen_thread_id,
+      subject_base: meta.subject_base,
+      message_id_norm: meta.message_id_norm,
+      in_reply_to_norm: meta.in_reply_to_norm,
+      references_raw: icode::encode(&meta.references_li),
+      envelope_compact: env_summary,
+      bodystructure_compact: body_summary,
+      updated_ms: req.internal_date_ms,
+    };
+    MailMessageMetaRecord::put(txn, &meta_row).await?;
+    Ok(chosen_thread_id)
+  }
+
+  /// Loads the extended metadata row for one message when populated.
+  pub async fn get_message_meta(
+    &self,
+    tenant_id: TenantId,
+    account_id: u64,
+    message_id: u64,
+  ) -> Result<Option<MailMessageMetaRecord>> {
+    let txn = self
+      .begin_for(tenant_id, MailMessageMetaRecord::TABLE)
+      .await?;
+    let key = MailMessageMetaRecordKey {
+      tenant_id: tenant_id.get(),
+      account_id,
+      message_id,
+    };
+    let row_res = MailMessageMetaRecord::get(&txn, &key).await;
+    let _ = txn.rollback().await;
+    Ok(row_res?)
+  }
+
+  /// Lists normalized `Message-ID` thread entries assigned to `thread_id` within `account_id`.
+  pub async fn list_thread_anchors(
+    &self,
+    tenant_id: TenantId,
+    account_id: u64,
+    thread_id: u64,
+  ) -> Result<Vec<MailThreadRecord>> {
+    let txn = self.begin_for(tenant_id, MailThreadRecord::TABLE).await?;
+    let res: Result<Vec<MailThreadRecord>> = async {
+      let shard = ShardKey::from_u64(tenant_id.get());
+      let key_li = [
+        Datum::Uint8(tenant_id.get()),
+        Datum::Uint8(account_id),
+        Datum::Uint8(thread_id),
+      ];
+      let handle_li = txn
+        .lookup(MailThreadRecord::TABLE, &shard, THREAD_IDX_ID, &key_li)
+        .await?;
+      let mut out = Vec::with_capacity(handle_li.len());
+      for handle in handle_li {
+        let mut decoded = MailThreadRecordKey::decode(handle.as_slice())?;
+        decoded.tenant_id = tenant_id.get();
+        if let Some(row) = MailThreadRecord::get(&txn, &decoded).await?
+          && row.account_id == account_id
+          && row.thread_id == thread_id
+        {
+          out.push(row);
+        }
+      }
+      out.sort_by(|a, b| a.msg_id_norm.cmp(&b.msg_id_norm));
+      Ok(out)
+    }
+    .await;
+    let _ = txn.rollback().await;
+    res
+  }
+}

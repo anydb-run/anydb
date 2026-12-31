@@ -1,0 +1,65 @@
+
+[package]
+version = "0.2.2"
+readme = "README.md"
+name = "hio_chan"
+description = "Hybrid blocking and async lock-free channels with zero-heap wait queues and hio_exec fast wake"
+keywords = ["channel", "mpmc", "mpsc", "spsc", "async"]
+categories = ["concurrency", "asynchronous"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+rt = ["dep:hio_exec", "dep:hio_trait"]
+spin-stats = ["hio_queue/spin-stats"]
+
+[dependencies]
+fastrand = "2.5.0"
+parking_lot = "0.12.5"
+thiserror = "2.0.21"
+
+[dependencies.hio_trait]
+path = "../trait"
+version = "0.2.2"
+features = ["std"]
+optional = true
+
+[dependencies.hio_queue]
+path = "../queue"
+default-features = false
+features = ["std"]
+version = "0.2.2"
+
+[dependencies.hio_slab]
+path = "../slab"
+version = "0.2.2"
+
+[dependencies.hio_exec]
+path = "../exec"
+optional = true
+version = "0.2.4"
+
+[lints]
+workspace = true
+
+[dev-dependencies.hio_mock]
+path = "../mock"
+version = "0.2.2"
+
+[dev-dependencies.hio_test_support]
+path = "../test/test_support"
+version = "0.1.0"

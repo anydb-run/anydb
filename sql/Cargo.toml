@@ -1,0 +1,291 @@
+cargo-features = ["panic-immediate-abort"]
+
+[workspace]
+resolver = "3"
+members = ["dialect", "plan", "gen", "exec", "trigger", "ir", "vm"]
+exclude = []
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.1"
+license = "MulanPSL-2.0"
+repository = "https://atomgit.com/anydb/anydb"
+homepage = "https://anydb.run"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_unsafe = "deny"
+
+[workspace.lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+disallowed_macros = "deny"
+undocumented_unsafe_blocks = "deny"
+absolute_paths = "deny"
+ptr_as_ptr = "deny"
+ptr_cast_constness = "deny"
+ref_as_ptr = "deny"
+borrow_as_ptr = "deny"
+as_ptr_cast_mut = "deny"
+cast_ptr_alignment = "deny"
+transmute_ptr_to_ptr = "deny"
+useless_transmute = "deny"
+transmutes_expressible_as_ptr_casts = "deny"
+
+[workspace.dependencies.anydb_base]
+path = "../type/core/base"
+version = "0.1.4"
+
+[workspace.dependencies.anydb_spi_tenant]
+path = "../spi/tenant"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_sql_dialect]
+path = "dialect"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_tuple]
+path = "../type/core/tuple"
+version = "0.1.1"
+
+[workspace.dependencies.anydb_expr]
+path = "../type/core/expr"
+version = "0.1.2"
+
+[workspace.dependencies.tier_codec]
+path = "../alg/codec/tier_codec"
+version = "0.1.0"
+
+[workspace.dependencies.crc32c_simd]
+path = "../alg/codec/crc32c_simd"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_spi_type]
+path = "../spi/type"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_spi_plugin]
+path = "../spi/plugin"
+version = "0.1.0"
+
+[workspace.dependencies.hlc_clock]
+path = "../alg/dist/hlc_clock"
+version = "0.2.0"
+
+[workspace.dependencies.anydb_spi_kv]
+path = "../spi/kv"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_spi_rel]
+path = "../spi/rel"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_catalog]
+path = "../rel/engine/catalog"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_autoid]
+path = "../rel/engine/autoid"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_plan]
+path = "plan"
+version = "0.1.1"
+
+[workspace.dependencies.pg_sql_lex]
+path = "../alg/text/pg_sql_lex"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_index]
+path = "../rel/engine/index"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_store]
+path = "../rel/engine/store"
+version = "0.1.2"
+default-features = false
+
+[workspace.dependencies.anydb_mock_kv]
+path = "../mock/kv"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_sql_ir]
+path = "ir"
+version = "0.1.2"
+
+# Application shells.
+[workspace.dependencies.hio]
+path = "../hio"
+version = "0.2.4"
+
+[workspace.dependencies.hio_chan]
+path = "../hio/core/chan"
+version = "0.2.2"
+
+[workspace.dependencies.hio_exec]
+path = "../hio/core/exec"
+version = "0.2.4"
+
+[workspace.dependencies.hio_fs]
+path = "../hio/driver/fs"
+version = "0.2.3"
+
+[workspace.dependencies.hio_sync]
+path = "../hio/core/sync"
+version = "0.2.2"
+
+[workspace.dependencies.pg_bytea]
+path = "../alg/codec/pg_bytea"
+version = "0.1.1"
+
+[workspace.dependencies.ordkey]
+path = "../alg/codec/ordkey"
+version = "0.1.0"
+
+[workspace.dependencies.loser_tree]
+path = "../alg/struct/loser_tree"
+version = "0.1.0"
+
+[workspace.dependencies.flat_ht]
+path = "../alg/struct/flat_ht"
+version = "0.1.1"
+
+[workspace.dependencies.sampled_ndv]
+path = "../alg/sketch/sampled_ndv"
+version = "0.1.1"
+
+[workspace.dependencies.ultra_loglog]
+path = "../alg/sketch/ultra_loglog"
+version = "0.1.1"
+
+[workspace.dependencies.equi_depth]
+path = "../alg/sketch/equi_depth"
+version = "0.1.0"
+
+[workspace.dependencies.ord_histogram]
+path = "../alg/sketch/ord_histogram"
+version = "0.1.1"
+
+[workspace.dependencies.freq_sketch]
+path = "../alg/sketch/freq_sketch"
+version = "0.1.2"
+
+[workspace.dependencies.record_boundary]
+path = "../alg/codec/record_boundary"
+version = "0.1.0"
+
+[workspace.dependencies.pg_copy_wire]
+path = "../alg/codec/pg_copy_wire"
+version = "0.1.0"
+
+[workspace.dependencies.pg_temporal_wire]
+path = "../alg/codec/pg_temporal_wire"
+version = "0.1.0"
+
+[workspace.dependencies.hio_trait]
+path = "../hio/core/trait"
+version = "0.2.2"
+
+[workspace.dependencies.thiserror]
+version = "2.0.21"
+
+[workspace.dependencies.hipstr]
+version = "0.9.2"
+
+[workspace.dependencies.ihash]
+path = "../alg/hash/ihash"
+version = "0.3.1"
+
+[workspace.dependencies.icode]
+path = "../alg/codec/icode"
+version = "0.4.0"
+
+[workspace.dependencies.wsieve]
+path = "../alg/cache/wsieve"
+version = "0.1.1"
+
+[workspace.dependencies.itoa]
+version = "1.0.19"
+
+[workspace.dependencies.log]
+version = "0.4.35"
+
+
+[workspace.dependencies.smallvec]
+version = "1.16.7"
+
+[workspace.dependencies.bigdecimal]
+version = "0.4.11"
+
+[workspace.dependencies.enum_dispatch]
+version = "0.3.13"
+
+[workspace.dependencies.jiff]
+version = "1.1.1"
+
+[workspace.dependencies.phf]
+version = "0.14.0"
+
+[workspace.dependencies.sonic-rs]
+version = "0.5.12"
+
+[workspace.dependencies.uuid]
+version = "1.29.3"
+
+[workspace.dependencies.xor_filter]
+path = "../alg/hash/xor_filter"
+version = "0.2.4"
+
+[workspace.dependencies.zmij]
+version = "1.0.23"
+
+# Compile external dependencies with light optimizations in dev/test builds to
+# shrink async poll frames and DWARF unwind tables while keeping fast rebuilds.
+[profile.dev.package."*"]
+opt-level = 1
+
+# Keep the all-protocol daemon and its consumers below Mach-O's 24-bit
+# DWARF offset limit for compact unwind (`package."*"` does not cover
+# workspace members).
+[profile.dev.package.anydb_srv]
+opt-level = 1
+
+[profile.dev.package.fearless_simd]
+opt-level = 2
+
+[profile.dev.package.hashbrown]
+opt-level = 2
+
+[profile.dev.package.mcut]
+opt-level = 2
+
+# Maximum speed, minimum size. Release build scripts (docker/anydb/dist.js and
+# docker/anydb/Dockerfile.source) pass `-Z build-std=std,panic_abort` so std/core
+# are rebuilt from source with these settings and LTO reaches into std instead
+# of linking a prebuilt, unwind-enabled copy.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+panic = "immediate-abort"
+overflow-checks = false
+debug = false
+strip = "symbols"
+split-debuginfo = "off"
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+debug = "line-tables-only"
+strip = "none"
+panic = "unwind"
+
+[profile.perf]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = true
+debug = "line-tables-only"
+strip = "none"

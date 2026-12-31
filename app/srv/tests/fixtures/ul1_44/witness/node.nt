@@ -1,0 +1,28 @@
+node_id: 2
+data_dir: /var/lib/anydb/srv
+uds_dir: /run/anydb
+admin_uds: /run/anydb/admin.sock
+admin_listen: 127.0.0.1:9100
+worker_core_cnt: 6
+pin_cpu_li: 1,2,3,4,5,6,7
+peer_listen: 192.0.2.1:9000
+tls:
+  peer_ca_cert: /etc/anydb/tls/peer-ca.pem
+  peer_cert: /etc/anydb/tls/peer.pem
+  peer_key: /etc/anydb/tls/peer.key
+kv_enabled: true
+consensus_enabled: true
+kv_peer_li:
+  - 192.0.2.1:9000
+  - 192.0.2.2:9000
+  - 192.0.2.3:9000
+obj_peer_li:
+  - 192.0.2.1:9001
+  - 192.0.2.2:9001
+  - 192.0.2.3:9001
+consensus:
+  cluster_id: 1
+  consensus_peer_li:
+    - 2@192.0.2.1:9002
+    - 3@192.0.2.2:9002
+    - 1@192.0.2.3:9002

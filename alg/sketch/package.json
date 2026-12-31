@@ -1,0 +1,11 @@
+{
+  "type": "module",
+  "scripts": {
+    "prepare": "husky"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "husky": "^9.1.7",
+    "oxlint": "^1.99.0"
+  }
+}

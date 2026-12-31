@@ -1,0 +1,83 @@
+//! Index predicate column-id stability and shared handle-column tests.
+
+use anydb_base::{ColId, IndexId, TimeoutBudget};
+use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta};
+use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor};
+use anydb_index::{BinaryOp, ExprId, ExprNode, encode_expr};
+use anydb_spi_type::SqlType;
+use hio::MockRuntime;
+
+use super::super::common::{
+  TestCluster, TestResult, abort_token, backend, call, seed_parent, table_meta,
+};
+
+#[test]
+fn drop_column_keeps_index_predicate_column_ids_after_prefix_drop() -> TestResult {
+  fn pred_bytes(col: u32) -> anydb_index::Result<Vec<u8>> {
+    let node_li = [
+      ExprNode::Column(col),
+      ExprNode::Int8(0),
+      ExprNode::Binary {
+        op: BinaryOp::Gt,
+        left: ExprId(0),
+        right: ExprId(1),
+      },
+    ];
+    encode_expr(&node_li, &[], ExprId(2))
+  }
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = TestCluster::new();
+    seed_parent(&cluster, 1).await?;
+    let mut meta = table_meta(1, 22, 9220);
+    meta.column_li = vec![
+      ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
+      ColumnMeta::new(ColId::new(2), "a", SqlType::Int8),
+      ColumnMeta::new(ColId::new(3), "b", SqlType::Int8),
+      ColumnMeta::new(ColId::new(4), "c", SqlType::Int8),
+    ];
+    let mut index = IndexMeta::new(
+      IndexId::new(6),
+      "pred_idx",
+      FIRST_USER_OID + 22,
+      vec![ColId::new(1)],
+    );
+    index.pred_raw = Some(pred_bytes(3)?);
+    meta.index_li.push(index);
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
+    let abort = abort_token();
+    let report = executor
+      .drop_column(&meta, ColId::new(2), call(&abort))
+      .await?;
+    // The predicate reads `b`, so dropping the unrelated trailing `c` must be
+    // allowed after the prefix column `a` is gone.
+    let report = executor
+      .drop_column(&report.meta, ColId::new(4), call(&abort))
+      .await?;
+    let err = executor
+      .drop_column(&report.meta, ColId::new(3), call(&abort))
+      .await
+      .err()
+      .ok_or("dropping a predicate column must be rejected")?;
+    assert_eq!(err.sqlstate(), "42P17");
+    Ok(())
+  }))
+}
+
+#[test]
+fn r10p23_catalog_resolves_handle_column() {
+  use anydb_base::{ColId, IndexId};
+  use anydb_catalog::{ColumnMeta, IndexMeta, TableMeta};
+
+  let mut meta: TableMeta = table_meta(1, 4, 4096);
+  meta.column_li = vec![
+    ColumnMeta::new(ColId::new(1), "dropped", SqlType::Text),
+    ColumnMeta::new(ColId::new(2), "key", SqlType::Int8),
+  ];
+  meta.column_li[0].dropped = true;
+  let mut index = IndexMeta::new(IndexId::new(1), "uq", 50_001, vec![ColId::new(2)]);
+  index.unique = true;
+  meta.index_li.push(index);
+  assert_eq!(anydb_catalog::handle_col(&meta), ColId::new(2));
+}

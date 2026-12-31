@@ -1,0 +1,303 @@
+
+[package]
+name = "hio_bench"
+description = "Cross-runtime benchmark suite of the hio components against competitor libraries"
+version = "0.1.1"
+readme = "README.md"
+keywords = ["benchmark", "async", "runtime"]
+categories = ["development-tools::profiling", "development-tools::testing"]
+autobenches = false
+autobins = false
+autoexamples = false
+publish = false
+
+[package.rust-version]
+workspace = true
+
+[package.edition]
+workspace = true
+
+[package.license]
+workspace = true
+
+
+[package.repository]
+workspace = true
+
+[lints]
+workspace = true
+
+[[example]]
+name = "bench"
+path = "examples/bench.rs"
+
+[[example]]
+name = "select4_fixed"
+path = "examples/select4_fixed.rs"
+required-features = ["bench-hiochan"]
+
+[[example]]
+name = "mpsc2_fixed"
+path = "examples/mpsc2_fixed.rs"
+required-features = ["bench-hiochan", "bench-chan"]
+
+[dependencies]
+fastrand = "2.5.0"
+ihash = { version = "0.3.1", path = "../../../alg/hash/ihash" }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12"], optional = true }
+rustls-graviola-quic = { version = "0.4.9", optional = true }
+sonic-rs = "0.5.12"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"], optional = true }
+
+[dependencies.async-channel]
+version = "2.5.0"
+optional = true
+
+[dependencies.bytes]
+version = "1.12.2"
+optional = true
+
+[dependencies.compio]
+version = "0.19.2"
+features = ["runtime", "net", "fs", "time"]
+optional = true
+
+[dependencies.crossbeam-channel]
+version = "0.5.17"
+optional = true
+
+[dependencies.crossbeam-queue]
+version = "0.3"
+optional = true
+
+[dependencies.crossfire]
+version = "3.1.23"
+optional = true
+
+[dependencies.flume]
+version = "0.12.0"
+optional = true
+
+[dependencies.hickory-proto]
+version = "0.26"
+optional = true
+
+[dependencies.http-body-util]
+version = "0.1.5"
+optional = true
+
+[dependencies.hyper]
+version = "1.13.1"
+features = ["client", "server", "http1"]
+optional = true
+
+[dependencies.hyper-util]
+version = "0.1.22"
+features = ["tokio"]
+optional = true
+
+[dependencies.kanal]
+version = "0.1.1"
+default-features = false
+optional = true
+features = ["async"]
+
+[dependencies.hio]
+package = "hio"
+version = "0.2.4"
+path = "../.."
+features = ["fs", "idle", "net", "tcp", "udp", "uds", "sync", "mesh"]
+
+[dependencies.hio_buf]
+version = "0.2.4"
+path = "../../core/buf"
+
+[dependencies.hio_chan]
+version = "0.2.2"
+path = "../../core/chan"
+optional = true
+features = ["rt"]
+
+[dependencies.hio_dns]
+version = "0.2.2"
+path = "../../net/dns"
+optional = true
+
+[dependencies.hio_exec]
+version = "0.2.4"
+path = "../../core/exec"
+
+[dependencies.hio_fs]
+version = "0.2.3"
+path = "../../driver/fs"
+
+[dependencies.hio_mock]
+version = "0.2.2"
+path = "../../core/mock"
+
+[dependencies.hio_net]
+version = "0.2.0"
+path = "../../net/net"
+
+[dependencies.hio_queue]
+version = "0.2.2"
+path = "../../core/queue"
+
+[dependencies.hio_slab]
+version = "0.2.2"
+path = "../../core/slab"
+
+[dependencies.hio_sync]
+version = "0.2.2"
+path = "../../core/sync"
+optional = true
+
+[dependencies.hio_tcp]
+version = "0.2.1"
+path = "../../net/tcp"
+features = ["idle"]
+
+[dependencies.hio_tls]
+version = "0.2.0"
+path = "../../tls/tls"
+optional = true
+
+[dependencies.hio_trait]
+version = "0.2.2"
+path = "../../core/trait"
+
+[dependencies.hio_udp]
+version = "0.2.0"
+path = "../../net/udp"
+
+[dependencies.hio_uds]
+version = "0.2.0"
+path = "../../net/uds"
+
+[dependencies.hio_fixture]
+version = "0.1.0"
+path = "../../core/test/fixture"
+optional = true
+
+[dependencies.reqwest]
+version = "0.13.5"
+default-features = false
+features = ["rustls-no-provider"]
+optional = true
+
+[dependencies.rtrb]
+version = "0.4.1"
+optional = true
+
+[dependencies.serde]
+version = "1.0.230"
+features = ["derive"]
+
+[dependencies.slab]
+version = "0.4.12"
+optional = true
+
+[dependencies.slotmap]
+version = "1.1.1"
+optional = true
+
+[dependencies.smol]
+version = "2.0.2"
+optional = true
+
+[dependencies.tokio]
+version = "1.55.0"
+features = [
+  "rt",
+  "rt-multi-thread",
+  "net",
+  "time",
+  "sync",
+  "test-util",
+  "fs",
+  "io-util",
+  "macros",
+  "signal"
+]
+optional = true
+
+[features]
+default = ["bench"]
+bench-bytes = ["dep:bytes"]
+bench-slab = ["dep:slab"]
+bench-slotmap = ["dep:slotmap"]
+bench-queue = ["dep:crossbeam-queue"]
+bench-rtrb = ["dep:rtrb"]
+bench-tokio = ["dep:tokio"]
+bench-smol = ["dep:smol"]
+bench-compio = ["dep:compio"]
+bench-monoio = ["dep:monoio"]
+bench-chan = [
+  "dep:async-channel",
+  "dep:crossbeam-channel",
+  "dep:crossfire",
+  "dep:flume",
+  "dep:kanal"
+]
+bench-hiochan = ["dep:hio_chan"]
+spin-stats = ["hio_chan?/spin-stats", "hio_queue/spin-stats"]
+bench-hiosync = ["dep:hio_sync", "dep:hio_chan"]
+bench-req = [
+  "dep:reqwest",
+  "dep:hio_fixture",
+  "dep:rustls",
+  "dep:rustls-graviola-quic",
+  "dep:tokio",
+  "hio/req",
+  "hio/tls"
+]
+bench-tls = [
+  "dep:hio_tls",
+  "dep:hio_fixture",
+  "dep:rustls",
+  "dep:rustls-graviola-quic",
+  "dep:tokio",
+  "dep:tokio-rustls"
+]
+bench-dns = ["dep:hio_dns", "hio_dns/tcp", "dep:hickory-proto", "dep:tokio"]
+bench-signal = ["bench-tokio", "hio/signal"]
+bench-hyper = [
+  "dep:hyper",
+  "dep:hyper-util",
+  "dep:http-body-util",
+  "dep:tokio",
+  "dep:tokio-rustls",
+  "bench-bytes",
+  "bench-req"
+]
+bench = [
+  "bench-bytes",
+  "bench-slab",
+  "bench-slotmap",
+  "bench-queue",
+  "bench-rtrb",
+  "bench-tokio",
+  "bench-smol",
+  "bench-compio",
+  "bench-monoio",
+  "bench-chan",
+  "bench-hiochan",
+  "bench-hiosync",
+  "bench-req",
+  "bench-tls",
+  "bench-dns",
+  "bench-signal",
+  "bench-hyper"
+]
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.192"
+
+[target."cfg(target_os = \"linux\")".dependencies.monoio]
+version = "0.2.4"
+default-features = false
+features = ["iouring", "async-cancel", "macros"]
+optional = true
+
+[dev-dependencies]
+humansize = "2.1.3"

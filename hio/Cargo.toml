@@ -1,0 +1,539 @@
+
+[package]
+version = "0.2.4"
+readme = "README.md"
+name = "hio"
+description = "Thread-per-core async runtime facade for hio: one dependency, one kernel driver per OS, and feature-gated net, fs, signal, sync, mesh and channel layers"
+keywords = ["async", "runtime", "thread-per-core", "io-uring", "kqueue"]
+categories = ["asynchronous", "network-programming"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lib]
+name = "hio"
+
+[features]
+default = ["macro", "uring"]
+macro = ["dep:hio_macro"]
+mock = ["dep:hio_mock"]
+ctrl = ["dep:hio_ctrl"]
+sync = ["dep:hio_sync"]
+mesh = ["dep:hio_mesh", "hio_tcp?/mesh", "hio_conn?/mesh"]
+chan = ["dep:hio_chan", "hio_chan/rt", "hio_signal?/chan"]
+conn = [
+  "dep:hio_conn",
+  "tcp",
+  "dns",
+  "sync"
+]
+net = [
+  "dep:hio_net",
+  "hio_linux/net",
+  "hio_mac/net",
+  "hio_win/net",
+  "hio_bare?/net"
+]
+epoll = ["hio_linux/poll"]
+idle = [
+  "tcp",
+  "hio_tcp/idle",
+  "hio_linux/idle",
+  "hio_mac/idle",
+  "hio_win/idle",
+  "hio_mock?/idle"
+]
+uring = ["hio_linux/uring"]
+tcp = [
+  "net",
+  "dep:hio_tcp",
+  "hio_dns?/tcp",
+  "hio_linux/tcp",
+  "hio_mac/tcp",
+  "hio_win/tcp"
+]
+udp = ["net", "dep:hio_udp", "hio_linux/udp", "hio_mac/udp", "hio_win/udp"]
+uds = [
+  "net",
+  "dep:hio_uds",
+  "hio_linux/uds",
+  "hio_mac/uds",
+  "hio_win/uds",
+  "hio_conn?/uds"
+]
+shm = [
+  "dep:hio_queue",
+  "hio_queue?/shm",
+  "hio_linux/shm",
+  "hio_mac/shm",
+  "hio_win/shm",
+  "hio_bare?/shm"
+]
+watch = [
+  "hio_linux/watch",
+  "hio_mac/watch",
+  "hio_win/watch",
+  "hio_bare?/watch"
+]
+ext = ["fs", "hio_fs/ext"]
+bare = ["dep:hio_bare"]
+proc = ["hio_linux/proc", "hio_mac/proc", "hio_win/proc", "hio_bare?/proc"]
+tty = ["hio_linux/tty", "hio_mac/tty", "hio_win/tty", "hio_bare?/tty"]
+signal = [
+  "dep:hio_signal",
+  "hio_linux/signal",
+  "hio_mac/signal",
+  "hio_win/signal",
+  "hio_conn?/signal"
+]
+compress = ["dep:hio_compress"]
+compress-zstd = [
+  "compress",
+  "hio_compress/zstd",
+  "hio_srv?/compress-zstd",
+  "hio_req?/compress-zstd"
+]
+compress-br = [
+  "compress",
+  "hio_compress/br",
+  "hio_srv?/compress-br",
+  "hio_req?/compress-br"
+]
+compress-gzip = [
+  "compress",
+  "hio_compress/gzip",
+  "hio_srv?/compress-gzip",
+  "hio_req?/compress-gzip"
+]
+srv = [
+  "dep:hio_srv",
+  "tcp",
+  "signal",
+  "http1"
+]
+srv-mw = ["srv", "hio_srv/mw"]
+srv-tls = ["srv", "tls", "hio_srv/tls"]
+srv-h2 = ["srv", "hio_srv/h2", "http2"]
+srv-h3 = ["srv-tls", "udp", "hio_srv/h3", "dep:hio_h3", "dep:hio_quic"]
+quic-plain = ["udp", "dep:hio_quic_core", "dep:hio_quic_plain"]
+restart = ["dep:hio_restart"]
+rpc = ["quic-plain", "dep:hio_rpc"]
+cert = [
+  "tls",
+  "dep:hio_cert",
+  "dep:hio_cert_trait",
+  "hio_conn?/cert"
+]
+srv-cert = ["srv-tls", "cert"]
+dns = ["net", "udp", "sync", "dep:hio_dns"]
+fs = [
+  "dep:hio_fs",
+  "hio_linux/fs",
+  "hio_mac/fs",
+  "hio_win/fs",
+  "hio_bare?/fs",
+  "hio_req?/fs"
+]
+http1 = ["dep:hio_http_base", "dep:hio_http1"]
+http2 = ["dep:hio_h2", "dep:hio_http_base", "hio_req?/h2"]
+http = ["http1", "http2"]
+tls = [
+  "dep:hio_tls",
+  "hio_req?/tls",
+  "hio_conn?/tls"
+]
+ktls = ["tls", "hio_tls/ktls", "hio_linux/ktls"]
+req = [
+  "tcp",
+  "dns",
+  "dep:hio_req",
+  "http1"
+]
+req-json = ["req", "hio_req/json"]
+full = [
+  "macro",
+  "ctrl",
+  "sync",
+  "mesh",
+  "chan",
+  "http",
+  "idle",
+  "tcp",
+  "udp",
+  "uds",
+  "shm",
+  "watch",
+  "ext",
+  "proc",
+  "tty",
+  "signal",
+  "dns",
+  "fs",
+  "tls",
+  "cert",
+  "req-json",
+  "srv-mw",
+  "srv-h2",
+  "srv-h3",
+  "srv-cert",
+  "conn",
+  "restart",
+  "compress-zstd",
+  "compress-br",
+  "compress-gzip"
+]
+
+[dependencies.hio_slab]
+version = "0.2.2"
+path = "core/slab"
+default-features = false
+
+[dependencies.hio_macro]
+path = "core/macro"
+optional = true
+version = "0.2.0"
+
+[dependencies.hio_tcp]
+path = "net/tcp"
+optional = true
+version = "0.2.1"
+
+[dependencies.hio_udp]
+path = "net/udp"
+optional = true
+version = "0.2.0"
+
+[dependencies.hio_uds]
+path = "net/uds"
+optional = true
+version = "0.2.0"
+
+[target."cfg(target_os = \"linux\")".dependencies.hio_linux_sys]
+version = "0.2.3"
+path = "driver/linux_sys"
+
+[target."cfg(target_os = \"linux\")".dependencies.hio_linux]
+path = "driver/linux"
+default-features = false
+version = "0.2.2"
+
+[target."cfg(target_os = \"linux\")".dev-dependencies]
+libc = "0.2.192"
+
+[target."cfg(target_os = \"macos\")".dependencies.hio_mac]
+path = "driver/mac"
+default-features = false
+version = "0.2.3"
+
+[target."cfg(target_os = \"macos\")".dev-dependencies]
+libc = "0.2.192"
+
+[target."cfg(target_os = \"windows\")".dependencies.hio_win]
+path = "driver/win"
+default-features = false
+version = "0.2.2"
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_trait]
+path = "core/trait"
+version = "0.2.2"
+features = ["std"]
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_buf]
+path = "core/buf"
+version = "0.2.4"
+features = ["std"]
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_exec]
+path = "core/exec"
+version = "0.2.4"
+features = ["std"]
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_queue]
+path = "core/queue"
+version = "0.2.2"
+optional = true
+default-features = false
+features = ["std"]
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_net]
+path = "net/net"
+version = "0.2.0"
+optional = true
+features = ["std"]
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_h3]
+path = "http/h3"
+version = "0.2.3"
+optional = true
+default-features = false
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_http1]
+path = "http/http1"
+version = "0.2.0"
+optional = true
+default-features = false
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_h2]
+path = "http/h2"
+version = "0.2.3"
+optional = true
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_http_base]
+path = "http/http_base"
+version = "0.2.3"
+optional = true
+default-features = false
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_quic]
+path = "rpc/quic"
+version = "0.2.3"
+optional = true
+default-features = false
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_quic_core]
+path = "rpc/quic_core"
+version = "0.1.1"
+optional = true
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_quic_plain]
+path = "rpc/quic_plain"
+version = "0.1.2"
+optional = true
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_rpc]
+path = "rpc/rpc"
+version = "0.2.1"
+optional = true
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_restart]
+path = "rpc/restart"
+version = "0.2.3"
+optional = true
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_srv]
+path = "http/srv"
+version = "0.2.3"
+optional = true
+default-features = false
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_compress]
+path = "http/compress"
+version = "0.2.2"
+optional = true
+default-features = false
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_cert]
+path = "tls/cert"
+version = "0.2.2"
+optional = true
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_cert_trait]
+path = "tls/cert_trait"
+version = "0.1.1"
+optional = true
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_signal]
+version = "0.2.0"
+path = "driver/signal"
+optional = true
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_mock]
+version = "0.2.2"
+path = "core/mock"
+optional = true
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_mesh]
+path = "core/mesh"
+optional = true
+version = "0.2.1"
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_chan]
+path = "core/chan"
+optional = true
+version = "0.2.2"
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_ctrl]
+path = "core/ctrl"
+optional = true
+version = "0.1.1"
+features = ["rt"]
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_sync]
+path = "core/sync"
+optional = true
+version = "0.2.2"
+features = ["hio_exec"]
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_dns]
+path = "net/dns"
+optional = true
+version = "0.2.2"
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_conn]
+path = "net/conn"
+optional = true
+version = "0.1.2"
+default-features = false
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_tls]
+path = "tls/tls"
+optional = true
+version = "0.2.0"
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_req]
+path = "http/req"
+optional = true
+version = "0.2.3"
+default-features = false
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_fs]
+path = "driver/fs"
+version = "0.2.3"
+optional = true
+features = ["std"]
+
+[target."cfg(not(target_os = \"none\"))".dependencies.hio_bare]
+path = "driver/bare"
+version = "0.2.1"
+optional = true
+default-features = false
+
+[target."cfg(target_os = \"none\")".dependencies.hio_trait]
+path = "core/trait"
+version = "0.2.2"
+default-features = false
+
+[target."cfg(target_os = \"none\")".dependencies.hio_buf]
+path = "core/buf"
+version = "0.2.4"
+default-features = false
+
+[target."cfg(target_os = \"none\")".dependencies.hio_exec]
+path = "core/exec"
+version = "0.2.4"
+default-features = false
+
+[target."cfg(target_os = \"none\")".dependencies.hio_queue]
+path = "core/queue"
+version = "0.2.2"
+optional = true
+default-features = false
+
+[target."cfg(target_os = \"none\")".dependencies.hio_net]
+path = "net/net"
+version = "0.2.0"
+optional = true
+default-features = false
+
+[target."cfg(target_os = \"none\")".dependencies.hio_fs]
+path = "driver/fs"
+version = "0.2.3"
+optional = true
+default-features = false
+
+[target."cfg(target_os = \"none\")".dependencies.hio_bare]
+path = "driver/bare"
+version = "0.2.1"
+optional = true
+default-features = false
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+rustls-graviola-quic = "0.4.9"
+
+[dev-dependencies.rustls]
+version = "0.23.49"
+default-features = false
+features = ["std", "tls12"]
+
+[dev-dependencies.hio_test_support]
+path = "core/test/test_support"
+version = "0.1.0"
+
+[dev-dependencies.hio_mock]
+path = "core/mock"
+version = "0.2.2"
+
+[dev-dependencies.hio_fixture]
+path = "core/test/fixture"
+version = "0.1.0"
+
+[dev-dependencies.hio_test_http]
+path = "http/test/test_http"
+version = "0.1.0"
+
+[[bench]]
+name = "audit_atomic"
+harness = false
+required-features = ["full"]
+
+[[bench]]
+name = "mem_audit"
+harness = false
+
+[[test]]
+name = "e2e"
+required-features = ["fs", "mesh", "net", "req", "tcp", "tls", "udp", "uds"]
+
+[workspace]
+resolver = "3"
+members = ["bench/mem", "bench/suite"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.92"
+license = "MulanPSL-2.0"
+repository = "https://atomgit.com/anydb/hio"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_unsafe = "deny"
+
+[workspace.lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+disallowed_macros = "deny"
+undocumented_unsafe_blocks = "deny"
+absolute_paths = "deny"
+ptr_as_ptr = "deny"
+ptr_cast_constness = "deny"
+ref_as_ptr = "deny"
+borrow_as_ptr = "deny"
+as_ptr_cast_mut = "deny"
+cast_ptr_alignment = "deny"
+transmute_ptr_to_ptr = "deny"
+useless_transmute = "deny"
+transmutes_expressible_as_ptr_casts = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+panic = "abort"
+overflow-checks = false
+debug = false
+strip = "symbols"
+split-debuginfo = "off"
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+strip = "none"
+panic = "unwind"

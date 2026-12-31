@@ -1,0 +1,55 @@
+[package]
+name = "anydb_kv_rpc"
+description = "Sharded KV RPC server and auto-routing client over hio_rpc and ClusterRouter for anydb"
+keywords = ["kv", "rpc", "quic", "routing", "icode"]
+categories = ["database-implementations", "network-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["server"]
+server = [
+  "dep:anydb_kv_lsm",
+  "dep:anydb_kv_shard",
+  "dep:anydb_kv_txn",
+  "dep:anydb_spi_obj"
+]
+
+[dependencies]
+anydb_cluster_route.workspace = true
+anydb_cluster_topo.workspace = true
+anydb_spi_cluster.workspace = true
+anydb_kv_lsm = { workspace = true, optional = true }
+anydb_kv_shard = { workspace = true, optional = true }
+anydb_kv_txn = { workspace = true, optional = true }
+anydb_spi_kv.workspace = true
+anydb_spi_obj = { workspace = true, optional = true }
+anydb_spi_type.workspace = true
+hio_ctrl.workspace = true
+hio_exec.workspace = true
+hio_quic_plain.workspace = true
+hio_rpc.workspace = true
+hio_trait.workspace = true
+hlc_clock.workspace = true
+icode.workspace = true
+ihash.workspace = true
+loser_tree.workspace = true
+byte_hex.workspace = true
+thiserror.workspace = true
+wsieve.workspace = true
+
+[dev-dependencies]
+anydb_cache_hybrid.workspace = true
+anydb_cluster_consensus.workspace = true
+anydb_kv_format.workspace = true
+anydb_mock_cluster.workspace = true
+anydb_mock_obj.workspace = true
+hio = { workspace = true, features = ["udp", "net", "macro", "fs", "ext"] }
+hio_cache.workspace = true

@@ -1,0 +1,33 @@
+
+[package]
+name = "wsieve"
+homepage = "https://atomgit.com/anydb/alg-cache/blob/main/wsieve/README.md"
+description = "Compact no_std dual-limit (entry count + weight) SIEVE eviction cache"
+keywords = ["cache", "sieve", "eviction", "weighted", "no-std"]
+categories = ["caching", "data-structures", "no-std"]
+version = "0.1.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/benches/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+[[bench]]
+name = "main"
+harness = false
+
+[dependencies]
+hashbrown = { version = "0.17.2", default-features = false, features = [
+  "inline-more"
+] }
+ihash = { version = "0.3.1", path = "../../hash/ihash", default-features = false }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

@@ -1,0 +1,41 @@
+
+[package]
+name = "quepaxa_io"
+homepage = "https://atomgit.com/anydb/alg-dist/blob/main/quepaxa_io/README.md"
+description = "Sans-IO QuePaxa witness-group single-round consensus engine"
+keywords = ["consensus", "quepaxa", "sans-io", "distributed", "witness"]
+categories = ["algorithms", "network-programming", "concurrency"]
+version = "0.2.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/benches/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+[[bench]]
+name = "main"
+harness = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+rustc-args = ["-C", "target-feature=+aes"]
+
+[dependencies]
+crypto_base = { version = "0.1.0", path = "../../hash/crypto_base" }
+crc32c_simd = { version = "0.1.0", path = "../../codec/crc32c_simd" }
+ihash = { version = "0.3.1", path = "../../hash/ihash" }
+memento_hash = { version = "0.1.3", path = "../memento_hash" }
+thiserror = "2"
+
+[dev-dependencies]
+aok = "0.1"
+ctor = "1"
+log = "0.4"
+log_init = "0.1"

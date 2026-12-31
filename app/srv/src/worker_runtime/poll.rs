@@ -1,0 +1,251 @@
+//! Retry deadlines and optional wake sources for the worker loop.
+
+use core::{
+  fmt::Display,
+  future::{Future, pending},
+  time::Duration,
+};
+use std::{rc::Rc, time::Instant};
+
+use anydb_base::now_ms as wall_ms;
+use anydb_net::Shutdown;
+use anydb_spi_kv::{CdcSource, KvStore};
+use anydb_spi_obj::ObjStore;
+use anydb_spi_type::Epoch;
+use hio_exec::{Either, select, sleep};
+
+use super::{WorkerCoreFactory, WorkerdRuntime};
+use crate::admin::http::{DeployReply, DeployReq, DeployRx};
+
+/// Computes the next poll wait duration from trigger, cron, and remote-scan deadlines.
+#[must_use]
+pub fn next_wait(
+  next_trig: Option<u64>,
+  next_cron: Option<u64>,
+  now_ms: u64,
+  remote_wait: Option<Duration>,
+) -> Option<Duration> {
+  [next_trig, next_cron]
+    .into_iter()
+    .flatten()
+    .map(|due| Duration::from_millis(due.saturating_sub(now_ms)))
+    .chain(remote_wait)
+    .min()
+}
+
+fn retry_due(err: impl Display, now_ms: u64, delay_ms: u64) -> (bool, Option<u64>) {
+  log::debug!("anydbd: worker runtime poll failed: {err}");
+  (false, Some(now_ms.saturating_add(delay_ms)))
+}
+
+async fn wait_wake(wake: Option<&hio_sync::Notify>) {
+  match wake {
+    Some(n) => n.notified().await,
+    None => pending().await,
+  }
+}
+
+async fn wait_timer(dur: Option<Duration>) {
+  match dur {
+    Some(d) => sleep(d).await,
+    None => pending().await,
+  }
+}
+
+trait SecretSync<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreFactory>
+{
+  fn sync<'a>(rt: &'a WorkerdRuntime<B, O, F>, cur_epoch: Epoch) -> impl Future<Output = ()> + 'a;
+}
+
+struct EpochSecretSync;
+
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreFactory>
+  SecretSync<B, O, F> for EpochSecretSync
+{
+  async fn sync(rt: &WorkerdRuntime<B, O, F>, cur_epoch: Epoch) {
+    if let Some(inv) = &rt.invoker
+      && let Err(err) = inv.sync_secrets_on_epoch(cur_epoch).await
+    {
+      log::debug!("anydbd: worker secret epoch refresh failed: {err}");
+    }
+  }
+}
+
+struct CdcSecretSync;
+
+impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreFactory>
+  SecretSync<B, O, F> for CdcSecretSync
+{
+  async fn sync(rt: &WorkerdRuntime<B, O, F>, _cur_epoch: Epoch) {
+    if let Some(inv) = &rt.invoker
+      && let Err(err) = inv.poll_secret_cdc().await
+    {
+      log::debug!("anydbd: worker secret cdc refresh failed: {err}");
+    }
+  }
+}
+
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreFactory>
+  WorkerdRuntime<B, O, F>
+{
+  async fn handle_deploy(&self, req: DeployReq) -> bool {
+    let res = self.deploy_json(&req.body, req.now_sec).await;
+    let ok = res.is_ok();
+    let reply = match res {
+      Ok(etag) => DeployReply::Ok(etag),
+      Err(msg) => DeployReply::Err(msg),
+    };
+    let _ = req.reply.try_send(reply);
+    ok
+  }
+
+  /// Runs the per-core worker loop until `stop` latches.
+  pub async fn run(&self, stop: Shutdown, deploy_rx: Option<DeployRx>) {
+    self.run_with_wake(stop, deploy_rx, None).await;
+  }
+
+  /// Runs the per-core worker loop, waking promptly on `commit_wake`, due timers, deploy requests, or `stop` (`IF15` + `IF175`).
+  pub async fn run_with_wake(
+    &self,
+    stop: Shutdown,
+    deploy_rx: Option<DeployRx>,
+    commit_wake: Option<Rc<hio_sync::Notify>>,
+  ) {
+    self
+      .run_loop::<EpochSecretSync>(stop, deploy_rx, commit_wake)
+      .await;
+  }
+
+  /// Runs the per-core worker loop with active `worker_secret` CDC hot-refresh (`SO1_05`).
+  pub async fn run_with_secret_cdc(
+    &self,
+    stop: Shutdown,
+    deploy_rx: Option<DeployRx>,
+    commit_wake: Option<Rc<hio_sync::Notify>>,
+  ) where
+    B: CdcSource,
+  {
+    self
+      .run_loop::<CdcSecretSync>(stop, deploy_rx, commit_wake)
+      .await;
+  }
+
+  async fn run_loop<M: SecretSync<B, O, F>>(
+    &self,
+    stop: Shutdown,
+    mut deploy_rx: Option<DeployRx>,
+    commit_wake: Option<Rc<hio_sync::Notify>>,
+  ) {
+    let has_cron = self.cron.is_some();
+    let has_trig = self.dispatcher.is_some();
+    let (mut cron_dirty, mut trig_dirty) = (has_cron, has_trig);
+    let (mut next_cron, mut next_trig) = (None::<u64>, None::<u64>);
+    let mut last_epoch = self.backend.epoch();
+    let mut scan_at = self
+      .remote_probe
+      .then(|| Instant::now() + self.remote_refresh);
+    let mut refresh = false;
+    let mut initial_secret_sync = true;
+
+    loop {
+      if stop.hit() {
+        break;
+      }
+      if initial_secret_sync {
+        initial_secret_sync = false;
+        M::sync(self, self.backend.epoch()).await;
+      }
+      while let Some(rx) = deploy_rx.as_mut() {
+        let Ok(req) = rx.try_recv() else { break };
+        refresh |= self.handle_deploy(req).await;
+        if stop.hit() {
+          return;
+        }
+      }
+      let now_ms = wall_ms();
+      let cur_epoch = self.backend.epoch();
+      let periodic = scan_at.is_some_and(|at| Instant::now() >= at);
+      if periodic || refresh || cur_epoch != last_epoch {
+        last_epoch = cur_epoch;
+        refresh = false;
+        M::sync(self, cur_epoch).await;
+        if let Some(cron) = &self.cron {
+          cron.refresh_tenants();
+          cron_dirty = true;
+        }
+        if let Some(probe) = &self.outbox_probe {
+          probe.refresh_tenants();
+          trig_dirty = true;
+        }
+      }
+      if let Some(cron) = &self.cron
+        && (cron_dirty || next_cron.is_some_and(|d| now_ms >= d))
+      {
+        (cron_dirty, next_cron) = match cron.tick_at(now_ms, 16).await {
+          Ok(tk) => {
+            trig_dirty |= tk.succeeded > 0 && has_trig;
+            cron.next_wake_ms().await.map_or_else(
+              |e| retry_due(e, now_ms, 1000),
+              |d| (tk.polled >= 16 && d.is_some_and(|t| t <= now_ms), d),
+            )
+          }
+          Err(e) => retry_due(e, now_ms, 1000),
+        };
+      }
+      if stop.hit() {
+        break;
+      }
+      // The cron tick can await remote work. Start trigger leases at dispatch time.
+      let now_ms = wall_ms();
+      if let Some(d) = &self.dispatcher
+        && (trig_dirty || next_trig.is_some_and(|t| now_ms >= t))
+      {
+        (trig_dirty, next_trig) = match d.dispatch_once(now_ms, 16).await {
+          Ok(ds) => d.next_due_ms().await.map_or_else(
+            |e| retry_due(e, now_ms, 200),
+            |due| (ds.polled > 0 && due.is_some_and(|t| t <= now_ms), due),
+          ),
+          Err(e) => retry_due(e, now_ms, 200),
+        };
+      }
+      if periodic {
+        // Schedule after completion so a slow scan cannot create a busy loop.
+        scan_at = Some(Instant::now() + self.remote_refresh);
+      }
+      if cron_dirty || trig_dirty {
+        continue;
+      }
+      let wait_dur = next_wait(
+        next_trig,
+        next_cron,
+        wall_ms(),
+        scan_at.map(|at| at.saturating_duration_since(Instant::now())),
+      );
+      let deploy_fut = async {
+        match deploy_rx.as_mut() {
+          Some(rx) => rx.recv().await,
+          None => pending().await,
+        }
+      };
+      match select(
+        stop.wait(),
+        select(
+          deploy_fut,
+          select(wait_wake(commit_wake.as_deref()), wait_timer(wait_dur)),
+        ),
+      )
+      .await
+      {
+        Either::Left(()) => break,
+        Either::Right(Either::Left(Ok(req))) => {
+          refresh = self.handle_deploy(req).await;
+        }
+        Either::Right(Either::Left(Err(_))) => deploy_rx = None,
+        Either::Right(Either::Right(Either::Left(()))) => {
+          refresh = true;
+        }
+        Either::Right(Either::Right(Either::Right(()))) => {}
+      }
+    }
+  }
+}

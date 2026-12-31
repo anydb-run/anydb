@@ -1,0 +1,379 @@
+{
+  "meta": {
+    "os": "macos",
+    "arch": "aarch64",
+    "target_bench_ms": 350
+  },
+  "case_li": [
+    { "id": "zh_short", "byte": 1026 },
+    { "id": "zh_doc", "byte": 5934 },
+    { "id": "zht_doc", "byte": 2652 },
+    { "id": "zh_search", "byte": 5934 },
+    { "id": "ja_doc", "byte": 2304 },
+    { "id": "th_doc", "byte": 2830 },
+    { "id": "mixed_doc", "byte": 3126 }
+  ],
+  "parity_li": [
+    {
+      "case": "zh_short",
+      "token_count": 149,
+      "stream_hash": "5933f66f24268cd2",
+      "vec_hash": "5933f66f24268cd2",
+      "matched": true
+    },
+    {
+      "case": "zh_doc",
+      "token_count": 1048,
+      "stream_hash": "91ccee723623b9f6",
+      "vec_hash": "91ccee723623b9f6",
+      "matched": true
+    },
+    {
+      "case": "zht_doc",
+      "token_count": 490,
+      "stream_hash": "3b8d62f6af91d2bb",
+      "vec_hash": "3b8d62f6af91d2bb",
+      "matched": true
+    },
+    {
+      "case": "zh_search",
+      "token_count": 1180,
+      "stream_hash": "cc752f05eb54f13c",
+      "vec_hash": "cc752f05eb54f13c",
+      "matched": true
+    },
+    {
+      "case": "ja_doc",
+      "token_count": 412,
+      "stream_hash": "6c6fed1b58378798",
+      "vec_hash": "6c6fed1b58378798",
+      "matched": true
+    },
+    {
+      "case": "th_doc",
+      "token_count": 194,
+      "stream_hash": "1a018e1d6291fde1",
+      "vec_hash": "1a018e1d6291fde1",
+      "matched": true
+    },
+    {
+      "case": "mixed_doc",
+      "token_count": 318,
+      "stream_hash": "75d6ab296548b535",
+      "vec_hash": "75d6ab296548b535",
+      "matched": true
+    }
+  ],
+  "engine_li": [
+    {
+      "name": "mcut-stream",
+      "init_ms": 15.222,
+      "live_kb": 0.0,
+      "peak_kb": 0.0,
+      "init_alloc_count": 0,
+      "rss_kb": 10560,
+      "case_li": [
+        {
+          "case": "zh_short",
+          "mb_per_sec": 207.87,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "zh_doc",
+          "mb_per_sec": 234.2,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "zht_doc",
+          "mb_per_sec": 245.84,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "zh_search",
+          "mb_per_sec": 222.16,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "ja_doc",
+          "mb_per_sec": 106.4,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "th_doc",
+          "mb_per_sec": 60.62,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "mixed_doc",
+          "mb_per_sec": 84.16,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        }
+      ]
+    },
+    {
+      "name": "mcut-sm",
+      "init_ms": 6.773,
+      "live_kb": 0.0,
+      "peak_kb": 0.0,
+      "init_alloc_count": 0,
+      "rss_kb": 5760,
+      "case_li": [
+        {
+          "case": "zh_short",
+          "mb_per_sec": 224.52,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "zh_doc",
+          "mb_per_sec": 255.18,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "zht_doc",
+          "mb_per_sec": 265.73,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "zh_search",
+          "mb_per_sec": 241.0,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "ja_doc",
+          "mb_per_sec": 108.23,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "th_doc",
+          "mb_per_sec": 61.13,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "mixed_doc",
+          "mb_per_sec": 82.8,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        }
+      ]
+    },
+    {
+      "name": "mcut-vec",
+      "init_ms": 1.801,
+      "live_kb": 0.0,
+      "peak_kb": 0.0,
+      "init_alloc_count": 0,
+      "rss_kb": 10560,
+      "case_li": [
+        {
+          "case": "zh_short",
+          "mb_per_sec": 183.75,
+          "call_alloc_count": 7,
+          "call_alloc_byte": 20320
+        },
+        {
+          "case": "zh_doc",
+          "mb_per_sec": 212.97,
+          "call_alloc_count": 10,
+          "call_alloc_byte": 163680
+        },
+        {
+          "case": "zht_doc",
+          "mb_per_sec": 224.67,
+          "call_alloc_count": 8,
+          "call_alloc_byte": 40800
+        },
+        {
+          "case": "zh_search",
+          "mb_per_sec": 204.05,
+          "call_alloc_count": 10,
+          "call_alloc_byte": 163680
+        },
+        {
+          "case": "ja_doc",
+          "mb_per_sec": 100.79,
+          "call_alloc_count": 8,
+          "call_alloc_byte": 40800
+        },
+        {
+          "case": "th_doc",
+          "mb_per_sec": 59.11,
+          "call_alloc_count": 7,
+          "call_alloc_byte": 20320
+        },
+        {
+          "case": "mixed_doc",
+          "mb_per_sec": 80.68,
+          "call_alloc_count": 8,
+          "call_alloc_byte": 40800
+        }
+      ]
+    },
+    {
+      "name": "mcut-zh",
+      "init_ms": 0.856,
+      "live_kb": 0.0,
+      "peak_kb": 0.0,
+      "init_alloc_count": 0,
+      "rss_kb": 6336,
+      "case_li": [
+        {
+          "case": "zh_short",
+          "mb_per_sec": 207.9,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "zh_doc",
+          "mb_per_sec": 238.68,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "zht_doc",
+          "mb_per_sec": 251.64,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "zh_search",
+          "mb_per_sec": 224.92,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        }
+      ]
+    },
+    {
+      "name": "jieba-rs",
+      "init_ms": 52.586,
+      "live_kb": 33273.4,
+      "peak_kb": 33297.4,
+      "init_alloc_count": 155,
+      "rss_kb": 39376,
+      "case_li": [
+        {
+          "case": "zh_short",
+          "mb_per_sec": 203.59,
+          "call_alloc_count": 1,
+          "call_alloc_byte": 24624
+        },
+        {
+          "case": "zh_doc",
+          "mb_per_sec": 206.29,
+          "call_alloc_count": 1,
+          "call_alloc_byte": 142416
+        },
+        {
+          "case": "zht_doc",
+          "mb_per_sec": 171.57,
+          "call_alloc_count": 1,
+          "call_alloc_byte": 63648
+        },
+        {
+          "case": "zh_search",
+          "mb_per_sec": 159.87,
+          "call_alloc_count": 1,
+          "call_alloc_byte": 142416
+        }
+      ]
+    },
+    {
+      "name": "charabia",
+      "init_ms": 106.58,
+      "live_kb": 45791.6,
+      "peak_kb": 45802.1,
+      "init_alloc_count": 352329,
+      "rss_kb": 50704,
+      "case_li": [
+        {
+          "case": "zh_short",
+          "mb_per_sec": 28.78,
+          "call_alloc_count": 374,
+          "call_alloc_byte": 102296
+        },
+        {
+          "case": "zh_doc",
+          "mb_per_sec": 24.75,
+          "call_alloc_count": 2525,
+          "call_alloc_byte": 662424
+        },
+        {
+          "case": "zht_doc",
+          "mb_per_sec": 26.87,
+          "call_alloc_count": 1377,
+          "call_alloc_byte": 295944
+        },
+        {
+          "case": "th_doc",
+          "mb_per_sec": 42.06,
+          "call_alloc_count": 19,
+          "call_alloc_byte": 1208
+        },
+        {
+          "case": "mixed_doc",
+          "mb_per_sec": 33.12,
+          "call_alloc_count": 446,
+          "call_alloc_byte": 89845
+        }
+      ]
+    },
+    {
+      "name": "unicode-seg",
+      "init_ms": 0.038,
+      "live_kb": 0.0,
+      "peak_kb": 0.0,
+      "init_alloc_count": 0,
+      "rss_kb": 2000,
+      "case_li": [
+        {
+          "case": "zh_short",
+          "mb_per_sec": 143.37,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "zh_doc",
+          "mb_per_sec": 103.16,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "zht_doc",
+          "mb_per_sec": 105.98,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "ja_doc",
+          "mb_per_sec": 93.56,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "th_doc",
+          "mb_per_sec": 93.98,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        },
+        {
+          "case": "mixed_doc",
+          "mb_per_sec": 119.58,
+          "call_alloc_count": 0,
+          "call_alloc_byte": 0
+        }
+      ]
+    }
+  ]
+}

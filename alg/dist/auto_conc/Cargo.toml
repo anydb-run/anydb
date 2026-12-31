@@ -1,0 +1,32 @@
+[package]
+name = "auto_conc"
+version = "0.1.9"
+description = "Adaptive per-slot concurrency scheduler with demand-gated probing and in-stream backoff"
+keywords = ["concurrency", "adaptive", "aimd", "rate-limit", "scheduler"]
+categories = ["concurrency", "asynchronous"]
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage = "https://atomgit.com/anydb/alg-dist/blob/main/auto_conc/README.md"
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+
+[dependencies]
+coarsetime = "0.1.39"
+fastrand = "2.5.0"
+hio_exec = "0.2.4"
+
+[dev-dependencies]
+aok = "0.1.18"
+ctor = "1.0.15"
+hio_trait = "0.2.2"
+log_init = "0.1.40"

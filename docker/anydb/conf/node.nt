@@ -1,0 +1,9 @@
+# Single-node symmetric storage + SQL daemon configuration for `--conf-dir`.
+# Binds all listeners on 0.0.0.0 so container port mappings work cleanly.
+
+node_id: 1
+worker_core_cnt: 2
+keyspace_prefix: anydb
+data_dir: /var/lib/anydb
+admin_listen: 0.0.0.0:9187
+peer_listen: 0.0.0.0:9200

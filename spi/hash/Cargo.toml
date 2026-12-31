@@ -1,0 +1,17 @@
+[package]
+name = "anydb_hash"
+description = "Fixed-width binary hash types with zero-allocation hex codecs for anydb"
+keywords = ["hash", "fixed-bytes", "no-std", "hex"]
+categories = ["no-std", "data-structures", "encoding"]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MulanPSL-2.0"
+repository = "https://atomgit.com/anydb/anydb"
+homepage = "https://anydb.run"
+
+[lints]
+workspace = true
+
+[dependencies]
+byte_hex = { version = "0.1.0", path = "../../alg/hash/byte_hex", default-features = false }

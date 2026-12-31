@@ -1,0 +1,19 @@
+[package]
+name = "anydb_admin_proto"
+description = "Shared binary wire types and signing helpers for the local admin UDS endpoint"
+keywords = ["database", "admin", "uds", "protocol"]
+categories = ["database", "network-programming"]
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+icode.workspace = true
+itoa.workspace = true

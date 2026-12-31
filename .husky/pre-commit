@@ -1,0 +1,4 @@
+set -x
+cargo +nightly fmt --check || true
+bun fmt --staged --write
+command -v codegraph >/dev/null 2>&1 && codegraph sync || true

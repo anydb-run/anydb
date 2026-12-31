@@ -1,0 +1,165 @@
+//! GC safe-point barrier held by long-running online backfills.
+//!
+//! A backfill reads historical rows outside one snapshot transaction, so the
+//! safe-point plane must not retire history below the timestamp it started from.
+//! The barrier is armed once at the backfill start timestamp and renewed on a
+//! coarse cadence, then released on both the success and the failure path.
+
+use std::time::Instant;
+
+use anydb_base::TimeoutBudget;
+use anydb_cdc::SafePointRegistration;
+use anydb_spi_kv::KvStore;
+use anydb_spi_type::{KeyspaceCodec, KeyspaceSlot};
+
+use super::Cadence;
+use crate::{
+  error::Result,
+  gc::{SafePointPlane, kv_delete_barrier, kv_set_barrier},
+};
+
+/// Seconds an online backfill pins the GC safe point below its start.
+pub(super) const BACKFILL_BARRIER_TTL_SEC: i64 = 600;
+/// Age at which a running backfill renews its GC barrier.
+pub(super) const BACKFILL_BARRIER_RENEW_SEC: u64 = 300;
+
+/// Installs one durable KV safe-point barrier and mirrors it into `safe_point`,
+/// rolling back the KV barrier if the local `SafePointPlane` rejects it.
+pub(super) async fn arm_kv_slot<B: KvStore, P: SafePointPlane>(
+  backend: &B,
+  safe_point: &P,
+  (keyspace_id, barrier_id): (u32, &str),
+  (barrier_ts, ttl_s): (u64, i64),
+  budget: TimeoutBudget,
+) -> Result<()> {
+  let (installed, _) = kv_set_barrier(
+    backend,
+    (keyspace_id, barrier_id),
+    barrier_ts,
+    ttl_s,
+    budget,
+  )
+  .await?;
+  if let Err(err) =
+    safe_point.set_barrier(keyspace_id, barrier_id, installed, ttl_s, Instant::now())
+  {
+    if let Err(release_err) =
+      kv_delete_barrier(backend, keyspace_id, barrier_id, TimeoutBudget::empty()).await
+    {
+      log::warn!(
+        "failed to clean up KV barrier {barrier_id} after local arm failure: {release_err}"
+      );
+    }
+    return Err(err);
+  }
+  Ok(())
+}
+
+/// Removes one durable KV safe-point barrier and its local mirror using an
+/// unbounded budget so cancelled or timed-out callers cannot leak KV barriers.
+pub(super) async fn release_kv_slot<B: KvStore, P: SafePointPlane>(
+  backend: &B,
+  safe_point: &P,
+  keyspace_id: u32,
+  barrier_id: &str,
+) -> (Result<()>, Result<()>) {
+  let kv_res = kv_delete_barrier(backend, keyspace_id, barrier_id, TimeoutBudget::empty())
+    .await
+    .map(|_| ());
+  let local_res = safe_point
+    .delete_barrier(keyspace_id, barrier_id, Instant::now())
+    .map(|_| ());
+  (kv_res, local_res)
+}
+
+/// Renewed GC barrier of one online backfill persisted into KV (`SYS_GC_LEASE`)
+/// alongside local [`SafePointPlane`] notifications.
+pub(super) struct KvBackfillBarrier<'a, B: KvStore, P: SafePointPlane> {
+  backend: &'a B,
+  safe_point: &'a P,
+  keyspace_id: u32,
+  registration: SafePointRegistration,
+  barrier_ts: u64,
+  renewal: Cadence,
+  kv_armed: bool,
+  local_armed: bool,
+}
+
+impl<'a, B: KvStore, P: SafePointPlane> KvBackfillBarrier<'a, B, P> {
+  /// Arms a fresh durable KV barrier at `barrier_ts` with a per-call nonce.
+  pub(super) async fn arm(
+    backend: &'a B,
+    safe_point: &'a P,
+    keyspace: &KeyspaceCodec,
+    (barrier_ts, nonce): (u64, u64),
+    budget: TimeoutBudget,
+  ) -> Result<Self> {
+    let registration = SafePointRegistration::new(keyspace, KeyspaceSlot::Sys, 0, nonce);
+    let keyspace_id = keyspace.id().get();
+    arm_kv_slot(
+      backend,
+      safe_point,
+      (keyspace_id, registration.service_id()),
+      (barrier_ts, BACKFILL_BARRIER_TTL_SEC),
+      budget,
+    )
+    .await?;
+    Ok(Self {
+      backend,
+      safe_point,
+      keyspace_id,
+      registration,
+      barrier_ts,
+      renewal: Cadence::start(),
+      kv_armed: true,
+      local_armed: true,
+    })
+  }
+
+  /// Renews the durable KV barrier and local state once the renewal cadence elapsed.
+  pub(super) async fn renew_if_due(&mut self, budget: TimeoutBudget) -> Result<()> {
+    if !self.renewal.reached(BACKFILL_BARRIER_RENEW_SEC * 1_000) {
+      return Ok(());
+    }
+    arm_kv_slot(
+      self.backend,
+      self.safe_point,
+      (self.keyspace_id, self.registration.service_id()),
+      (self.barrier_ts, BACKFILL_BARRIER_TTL_SEC),
+      budget,
+    )
+    .await?;
+    self.renewal.reset();
+    Ok(())
+  }
+
+  /// Removes the KV and local barrier and reports the first safe-point failure.
+  pub(super) async fn release(mut self) -> Result<()> {
+    let (kv_res, local_res) = release_kv_slot(
+      self.backend,
+      self.safe_point,
+      self.keyspace_id,
+      self.registration.service_id(),
+    )
+    .await;
+    self.kv_armed = kv_res.is_err();
+    self.local_armed = local_res.is_err();
+    kv_res?;
+    local_res
+  }
+}
+
+impl<B: KvStore, P: SafePointPlane> Drop for KvBackfillBarrier<'_, B, P> {
+  fn drop(&mut self) {
+    if self.kv_armed || self.local_armed {
+      // A cancelled future cannot perform async cleanup inside synchronous Drop,
+      // so warn explicitly and let the bounded KV barrier TTL expire it.
+      log::warn!(
+        "online KV backfill barrier {} was dropped before release (kv_armed={}, local_armed={})",
+        self.registration.service_id(),
+        self.kv_armed,
+        self.local_armed
+      );
+    }
+  }
+}

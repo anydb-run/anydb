@@ -1,0 +1,25 @@
+[package]
+name = "anydb_kv_format"
+description = "Fine-grained SST block, Bloom filter, WAL frame, and icode Manifest format for anydb"
+keywords = ["lsm", "sst", "wal", "manifest", "icode"]
+categories = ["database-implementations", "encoding"]
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage = "https://anydb.run"
+
+[lints]
+workspace = true
+
+[dependencies]
+byte_varint = { path = "../byte_varint", version = "0.1.0" }
+crc32c_simd = { path = "../crc32c_simd", version = "0.1.0" }
+eliasfano = { path = "../../struct/eliasfano", version = "0.1.1", default-features = false }
+icode = { path = "../icode", version = "0.4.0" }
+ihash = { path = "../../hash/ihash", version = "0.3.1" }
+prefix_block = { path = "../../struct/prefix_block", version = "0.1.1" }
+thiserror = "2.0.21"
+tier_codec = { path = "../tier_codec", version = "0.1.0" }
+xor_filter = { path = "../../hash/xor_filter", version = "0.2.4" }
+zerocopy = { version = "0.8.66", features = ["derive"] }

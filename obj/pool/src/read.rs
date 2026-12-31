@@ -1,0 +1,407 @@
+//! Hedged chunked EC reads, post-compression CRC32C verification, decompression, and range reads.
+
+mod probe;
+mod range;
+
+use core::{cell::RefCell, ops::Range};
+use std::time::Duration;
+
+use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjData, ObjErr, ObjKey, ObjStore, RangeSpec};
+use crc32c_simd::crc32c;
+use ec_stripe::EcErr;
+use hio_exec::join_wave;
+use probe::{SubsetProbe, VerifiedSubsetReq, find_verified_subset};
+
+use crate::{
+  catalog::make_chunk_shard_key,
+  cluster::PoolCluster,
+  error::{PoolErr, PoolResult},
+  hedged::{
+    CONCURRENT_BATCH_MAX, HedgeCandidate, HedgeOpts, merge_shard_slots, read_quorum_hedged,
+  },
+  io::{ReadTarget, loc_to_meta, to_tier_codec, verify_chunk_crc_and_raw_len},
+  types::{ChunkMeta, ObjLocator, PoolCodec},
+};
+
+const MAX_SUBSET_TRIALS: usize = 256;
+const MAX_UNARY_SHARD_READ_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_shard_chunked<B: ObjStore>(
+  drive: &B,
+  shard_key: &ObjKey,
+  expected_len: usize,
+) -> Result<Vec<u8>, ObjErr> {
+  let mut buf = Vec::with_capacity(expected_len);
+  let mut off = 0_u64;
+  while buf.len() < expected_len {
+    let remaining = expected_len - buf.len();
+    let req_len = remaining.min(MAX_UNARY_SHARD_READ_BYTES) as u32;
+    let part = drive
+      .range_read(shard_key, RangeSpec { off, len: req_len })
+      .await?;
+    if part.is_empty() || part.len() > req_len as usize {
+      return Err(ObjErr::Corrupt {
+        expected: expected_len as u32,
+        actual: buf.len().saturating_add(part.len()) as u32,
+      });
+    }
+    buf.extend_from_slice(&part);
+    off = off.saturating_add(part.len() as u64);
+  }
+  Ok(buf)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ShardReadReq<'a> {
+  key: &'a ObjKey,
+  loc: ObjLocator,
+  chunk_idx: usize,
+  range: Option<RangeSpec>,
+  expected_len: usize,
+}
+
+impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
+  /// Atomically reads payload and metadata for `key` from one committed generation.
+  pub async fn get_ec_data(&self, key: &ObjKey) -> PoolResult<ObjData> {
+    let (loc, data) = self.get_ec_versioned(key).await?;
+    Ok(ObjData {
+      meta: loc_to_meta(key.clone(), loc),
+      data,
+    })
+  }
+
+  /// Reads an entire object pinned to its committed version, reconstructing missing shards.
+  pub async fn get_ec(&self, key: &ObjKey) -> PoolResult<Vec<u8>> {
+    let (_, data) = self.get_ec_versioned(key).await?;
+    Ok(data)
+  }
+
+  pub(super) async fn fetch_shard_candidates(
+    &self,
+    req: ShardReadReq<'_>,
+    opts: HedgeOpts,
+    candidates: &[HedgeCandidate<'_, &B>],
+    tried: Option<&RefCell<Vec<bool>>>,
+  ) -> Vec<Option<Vec<u8>>> {
+    read_quorum_hedged(
+      opts,
+      candidates,
+      |drive, shard_idx| {
+        if let Some(flags) = tried {
+          flags.borrow_mut()[shard_idx] = true;
+        }
+        async move {
+          let shard_key = make_chunk_shard_key(
+            req.loc.pool_id,
+            req.loc.set_id,
+            req.loc.version,
+            req.chunk_idx,
+            req.key,
+            shard_idx,
+          )?;
+          let data = match req.range {
+            Some(spec) => drive.range_read(&shard_key, spec).await?,
+            None if req.expected_len > MAX_UNARY_SHARD_READ_BYTES => {
+              read_shard_chunked(drive, &shard_key, req.expected_len).await?
+            }
+            None => drive.get(&shard_key).await?.data,
+          };
+          if data.len() != req.expected_len {
+            return Err(ObjErr::Corrupt {
+              expected: req.expected_len as u32,
+              actual: data.len() as u32,
+            });
+          }
+          Ok(data)
+        }
+      },
+      |ep, elapsed| self.record_drive_ok(ep, elapsed),
+      |ep| self.record_drive_slow(ep),
+      |ep| self.record_drive_err(ep),
+    )
+    .await
+  }
+
+  pub(super) async fn fill_remaining_and_fallback(
+    &self,
+    req: ShardReadReq<'_>,
+    target: &ReadTarget<B>,
+    shard_li: &mut [Option<Vec<u8>>],
+    skip_primary: &[bool],
+  ) {
+    let (read_timeout, _, slow_threshold) = self.read_timings();
+    for (drives, skip) in [
+      (&target.drive_li, Some(skip_primary)),
+      (&target.fallback_li, None),
+    ] {
+      let extra: Vec<_> = drives
+        .iter()
+        .enumerate()
+        .filter_map(|(shard_idx, (ep, drive_opt))| {
+          let skipped = skip.is_some_and(|flags| flags[shard_idx]);
+          if shard_li[shard_idx].is_some() || skipped {
+            return None;
+          }
+          drive_opt.as_ref().map(|ctx| HedgeCandidate {
+            shard_idx,
+            endpoint: ep.as_ref(),
+            ctx,
+          })
+        })
+        .collect();
+      if extra.is_empty() {
+        continue;
+      }
+      let opts = HedgeOpts {
+        quorum: extra.len(),
+        total_slots: shard_li.len(),
+        read_timeout,
+        hedge_delay: Duration::ZERO,
+        slow_threshold,
+      };
+      let mut fetched = self.fetch_shard_candidates(req, opts, &extra, None).await;
+      merge_shard_slots(shard_li, &mut fetched);
+    }
+  }
+
+  pub(super) async fn read_chunk_reconstructed(
+    &self,
+    key: &ObjKey,
+    target: &ReadTarget<B>,
+    chunk_idx: usize,
+    chunk: ChunkMeta,
+  ) -> PoolResult<Vec<u8>> {
+    let total_slots = target.drive_li.len();
+    let quorum = usize::from(target.codec.profile().data_cnt);
+    let expected_len = match &target.codec {
+      PoolCodec::Direct { .. } => chunk.stored_len as usize,
+      PoolCodec::Ec(ec) => ec.profile().shard_len(u64::from(chunk.stored_len)) as usize,
+    };
+    let (read_timeout, hedge_delay, slow_threshold) = self.read_timings();
+
+    let mut candidates = Vec::with_capacity(total_slots);
+    for (shard_idx, (ep, drive_opt)) in target.drive_li.iter().enumerate() {
+      if let Some(ctx) = drive_opt.as_ref() {
+        candidates.push(HedgeCandidate {
+          shard_idx,
+          endpoint: ep.as_ref(),
+          ctx,
+        });
+      }
+    }
+
+    let req = ShardReadReq {
+      key,
+      loc: target.loc,
+      chunk_idx,
+      range: None,
+      expected_len,
+    };
+    let tried_primary = RefCell::new(vec![false; total_slots]);
+    let opts = HedgeOpts {
+      quorum,
+      total_slots,
+      read_timeout,
+      hedge_delay,
+      slow_threshold,
+    };
+    let mut shard_li = self
+      .fetch_shard_candidates(req, opts, &candidates, Some(&tried_primary))
+      .await;
+
+    let raw_present: Vec<bool> = shard_li.iter().map(Option::is_some).collect();
+    if raw_present.iter().filter(|b| **b).count() >= quorum
+      && let Ok(stored) = target
+        .codec
+        .reconstruct_data(&mut shard_li, chunk.stored_len as usize)
+      && crc32c(&stored) == chunk.stored_crc32c
+    {
+      let need_repair = candidates.len() < total_slots || {
+        let tried = tried_primary.borrow();
+        tried
+          .iter()
+          .zip(&raw_present)
+          .any(|(&was_tried, &ok)| was_tried && !ok)
+      };
+      if need_repair {
+        self.enqueue_repair_durable_or_mem(key).await;
+      }
+      return Ok(stored);
+    }
+    for (slot, had) in shard_li.iter_mut().zip(&raw_present) {
+      if !*had {
+        *slot = None;
+      }
+    }
+
+    let skip_primary = tried_primary.into_inner();
+    self
+      .fill_remaining_and_fallback(req, target, &mut shard_li, &skip_primary)
+      .await;
+
+    let present: Vec<usize> = shard_li
+      .iter()
+      .enumerate()
+      .filter_map(|(idx, slot)| slot.as_ref().map(|_| idx))
+      .collect();
+    let init_err = PoolErr::Ec(EcErr::TooManyMissing {
+      missing: total_slots.saturating_sub(present.len()),
+      max_parity: total_slots.saturating_sub(quorum),
+    });
+    if present.len() < quorum {
+      return Err(init_err);
+    }
+    let mut probe = SubsetProbe::new(total_slots, quorum);
+    let (data, chosen) = find_verified_subset(
+      VerifiedSubsetReq {
+        codec: &target.codec,
+        present: &present,
+        quorum,
+        init_err,
+        stored_len: chunk.stored_len as usize,
+        expected: chunk.stored_crc32c,
+      },
+      &mut shard_li,
+      &mut probe,
+    )?;
+    let found_corrupt = self.flag_corrupt_excluded_drives(
+      target,
+      &mut shard_li,
+      &present,
+      &chosen,
+      chunk,
+      &mut probe,
+    );
+    if found_corrupt || present.len() < total_slots {
+      self.enqueue_repair_durable_or_mem(key).await;
+    }
+    Ok(data)
+  }
+
+  pub(super) async fn read_chunk_verified(
+    &self,
+    key: &ObjKey,
+    target: &ReadTarget<B>,
+    chunk_idx: usize,
+    chunk: ChunkMeta,
+  ) -> PoolResult<Vec<u8>> {
+    let stored = Box::pin(self.read_chunk_reconstructed(key, target, chunk_idx, chunk)).await?;
+    self.decode_chunk_owned(chunk, stored)
+  }
+
+  /// Reads an entire object returning both its pinned [`ObjLocator`] and verified payload.
+  pub async fn get_ec_versioned(&self, key: &ObjKey) -> PoolResult<(ObjLocator, Vec<u8>)> {
+    let target = self.resolve_for_read(key).await?;
+    let _read_pin = self.pin_read_target(key, &target);
+    if let Some(inline) = target.inline_data {
+      target.loc.checksum.verify(&inline)?;
+      return Ok((target.loc, inline));
+    }
+    if target.chunks.len() == 1 {
+      let chunk = target.chunks[0];
+      let out = self.read_chunk_verified(key, &target, 0, chunk).await?;
+      if chunk.codec == CodecKind::Raw && target.loc.checksum.alg == ChecksumAlg::Crc32c {
+        if chunk.stored_crc32c != target.loc.checksum.value {
+          return Err(PoolErr::Obj(ObjErr::Corrupt {
+            expected: target.loc.checksum.value,
+            actual: chunk.stored_crc32c,
+          }));
+        }
+        if out.len() as u64 != target.loc.orig_len {
+          return Err(PoolErr::Obj(ObjErr::Corrupt {
+            expected: target.loc.orig_len as u32,
+            actual: out.len() as u32,
+          }));
+        }
+      } else {
+        target.loc.checksum.verify(&out)?;
+      }
+      return Ok((target.loc, out));
+    }
+
+    let total_raw: u64 = target.chunks.iter().map(|c| u64::from(c.raw_len)).sum();
+    if total_raw != target.loc.orig_len {
+      return Err(PoolErr::Obj(ObjErr::Corrupt {
+        expected: target.loc.orig_len as u32,
+        actual: total_raw as u32,
+      }));
+    }
+    let mut out = vec![0_u8; target.loc.orig_len as usize];
+    let mut cursor = 0_usize;
+    let full_crc32c = target.loc.checksum.alg == ChecksumAlg::Crc32c;
+    let wave_results = join_wave(
+      target
+        .chunks
+        .iter()
+        .enumerate()
+        .map(|(idx, &chunk)| self.read_chunk_reconstructed(key, &target, idx, chunk)),
+      CONCURRENT_BATCH_MAX,
+    )
+    .await;
+    for (&chunk, res) in target.chunks.iter().zip(wave_results) {
+      let stored = res?;
+      let raw_len = chunk.raw_len as usize;
+      // Skip redundant per-chunk CRC32C on Raw chunks because full-object CRC32C verifies `out`.
+      let verify_stored_crc = !(chunk.codec == CodecKind::Raw && full_crc32c);
+      self.decode_chunk_slice_into(
+        chunk,
+        &stored,
+        0..raw_len,
+        &mut out[cursor..cursor + raw_len],
+        verify_stored_crc,
+      )?;
+      cursor += raw_len;
+    }
+    target.loc.checksum.verify(&out)?;
+    Ok((target.loc, out))
+  }
+
+  pub(crate) fn decode_chunk_slice_into(
+    &self,
+    chunk: ChunkMeta,
+    stored: &[u8],
+    slice: Range<usize>,
+    dst: &mut [u8],
+    verify_stored_crc: bool,
+  ) -> PoolResult<()> {
+    verify_chunk_crc_and_raw_len(chunk, stored, verify_stored_crc)?;
+    if chunk.codec == CodecKind::Raw {
+      dst.copy_from_slice(&stored[slice]);
+      return Ok(());
+    }
+    self.with_codec(|codec_ref| {
+      if slice.start == 0 && slice.end == chunk.raw_len as usize {
+        codec_ref
+          .decode_into(
+            to_tier_codec(chunk.codec),
+            stored,
+            chunk.raw_len as usize,
+            dst,
+            None,
+          )
+          .map_err(|_| {
+            PoolErr::Obj(ObjErr::Corrupt {
+              expected: chunk.stored_crc32c,
+              actual: 0,
+            })
+          })?;
+      } else {
+        let raw = codec_ref
+          .decode_ref(
+            to_tier_codec(chunk.codec),
+            stored,
+            chunk.raw_len as usize,
+            None,
+          )
+          .map_err(|_| {
+            PoolErr::Obj(ObjErr::Corrupt {
+              expected: chunk.stored_crc32c,
+              actual: 0,
+            })
+          })?;
+        dst.copy_from_slice(&raw[slice]);
+      }
+      Ok(())
+    })
+  }
+}

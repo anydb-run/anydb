@@ -1,0 +1,173 @@
+//! Trait-only contract conformance checks for `anydb_spi_proto`.
+
+use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoResult, ServerModuleSet};
+use anydb_spi_tenant::{EventInput, HARD_MAX_DEPTH, MAX_INLINE_PAYLOAD_BYTE, TriggerCtx};
+use anydb_spi_type::{EngineId, TenantId};
+use ihash::{HashSet, HashSetExt};
+
+fn check(cond: bool, msg: &str) -> Result<(), Box<str>> {
+  if cond { Ok(()) } else { Err(Box::from(msg)) }
+}
+
+/// Verifies engine membership and descriptor aggregation on [`ServerModuleSet`].
+pub fn check_server_module_set<S>(
+  set: &S,
+  present: EngineId,
+  absent: EngineId,
+  expected_desc_cnt: usize,
+) -> Result<(), Box<str>>
+where
+  S: ServerModuleSet,
+{
+  check(
+    set.contains_engine(present),
+    "module set must report present engine",
+  )?;
+  check(
+    !set.contains_engine(absent),
+    "module set must not report absent engine",
+  )?;
+
+  let desc_li = set.desc_li();
+  let mut collected_desc_li = Vec::new();
+  set.collect_desc(&mut collected_desc_li);
+  check(
+    desc_li.len() == expected_desc_cnt,
+    "desc_li count did not match expectation",
+  )?;
+  check(
+    desc_li == collected_desc_li,
+    "desc_li must match collect_desc output",
+  )?;
+  check(
+    desc_li.iter().any(|desc| desc.engine == present),
+    "desc_li must include present engine descriptor",
+  )?;
+
+  let mut engine_set = HashSet::with_capacity(desc_li.len());
+  let mut port_set = HashSet::with_capacity(desc_li.len());
+  for desc in &desc_li {
+    check(
+      engine_set.insert(desc.engine.get()),
+      "duplicate EngineId detected in ServerModuleSet",
+    )?;
+    if desc.default_port != 0 {
+      check(
+        port_set.insert(desc.default_port),
+        "duplicate default_port detected in ServerModuleSet",
+      )?;
+    }
+  }
+
+  Ok(())
+}
+
+/// Verifies rule lookup, inline and truncated staging, and hop-limit checks on [`EventEmitSpi`].
+pub fn check_event_emit_spi<E, S>(
+  emitter: &E,
+  sink: &mut S,
+  present_tenant: TenantId,
+  absent_tenant: TenantId,
+  sample_input: &EventInput,
+) -> Result<(), Box<str>>
+where
+  E: EventEmitSpi,
+  S: EventTxnSink,
+{
+  let engine_id = sample_input.engine_id;
+  let is_sys = engine_id.get() == EngineId::SYS.get();
+  check(
+    !emitter.has_rules(absent_tenant, engine_id, is_sys),
+    "has_rules must return false when no rule is registered",
+  )?;
+  check(
+    emitter.has_rules(present_tenant, engine_id, is_sys),
+    "has_rules must return true for configured rule tuple",
+  )?;
+
+  let inline_input = EventInput {
+    engine_id,
+    source_path: sample_input.source_path.clone(),
+    event_kind: sample_input.event_kind.clone(),
+    payload: b"inline-body".to_vec(),
+  };
+  let root_ctx = TriggerCtx::new(42);
+
+  let absent_req = EventStageReq {
+    origin_tenant_id: absent_tenant,
+    occurred_ms: 10,
+    occurrence_id: 1,
+    input: inline_input.as_ref(),
+  };
+  let absent_staged = emitter
+    .stage_in_txn(sink, &root_ctx, &absent_req)
+    .map_err(|err| Box::<str>::from(format!("absent stage_in_txn failed: {err}")))?;
+  check(absent_staged == 0, "absent tenant must stage zero events")?;
+
+  let inline_req = EventStageReq {
+    origin_tenant_id: present_tenant,
+    occurred_ms: 11,
+    occurrence_id: 2,
+    input: inline_input.as_ref(),
+  };
+  let inline_staged = emitter
+    .stage_in_txn(sink, &root_ctx, &inline_req)
+    .map_err(|err| Box::<str>::from(format!("inline stage_in_txn failed: {err}")))?;
+  check(
+    inline_staged >= 1,
+    "inline event must stage at least one row",
+  )?;
+
+  let large_input = EventInput {
+    engine_id,
+    source_path: sample_input.source_path.clone(),
+    event_kind: sample_input.event_kind.clone(),
+    payload: vec![0xabu8; MAX_INLINE_PAYLOAD_BYTE + 256],
+  };
+  let large_req = EventStageReq {
+    origin_tenant_id: present_tenant,
+    occurred_ms: 12,
+    occurrence_id: 3,
+    input: large_input.as_ref(),
+  };
+  let large_staged = emitter
+    .stage_in_txn(sink, &root_ctx, &large_req)
+    .map_err(|err| Box::<str>::from(format!("large stage_in_txn failed: {err}")))?;
+  check(
+    large_staged >= 1,
+    "oversized payload must truncate and stage cleanly",
+  )?;
+
+  struct CountingSink<'a, S> {
+    inner: &'a mut S,
+    put_cnt: usize,
+  }
+
+  impl<S: EventTxnSink> EventTxnSink for CountingSink<'_, S> {
+    fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> ProtoResult<()> {
+      self.put_cnt += 1;
+      self.inner.put(key, value)
+    }
+  }
+
+  let exhausted_ctx = TriggerCtx {
+    trace_id: 42,
+    hop_depth: HARD_MAX_DEPTH,
+  };
+  let mut counting = CountingSink {
+    inner: sink,
+    put_cnt: 0,
+  };
+  let exhausted_staged = emitter
+    .stage_in_txn(&mut counting, &exhausted_ctx, &inline_req)
+    .map_err(|err| Box::<str>::from(format!("exhausted stage_in_txn failed: {err}")))?;
+  check(
+    exhausted_staged == 0,
+    "stage_in_txn at HARD_MAX_DEPTH must stage zero outbox events",
+  )?;
+  check(
+    counting.put_cnt >= 1,
+    "stage_in_txn at HARD_MAX_DEPTH must write a transactional trigger error row",
+  )?;
+  Ok(())
+}

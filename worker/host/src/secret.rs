@@ -1,0 +1,606 @@
+//! Envelope-encrypted tenant worker secret keyring, KV/CDC cache, and `env.<SECRET>` injection (`SO1_05`).
+
+use core::{fmt, str};
+
+use anydb_rel_sys::{WORKER_SECRET_SCHEMA, WorkerSecretRow, WorkerSecretRowKey};
+use anydb_spi_kv::{CdcCursor, CdcOp, CdcSource, KeyRange, KvStore};
+use anydb_spi_rel::{
+  DecodedKey, RelKey, RelRow, RowKeyAad, SpiRowCodec, decode_kv_key, prefix_upper, row_key,
+};
+use anydb_spi_tenant::sys_table_id;
+use anydb_spi_type::{KeyspaceId, RowScratch, TableId, TenantId};
+use anydb_spi_worker::{WorkerBundle, WorkerErr, WorkerResult};
+use chunk_aead::{SecretHeader, SecretScope, Zeroizing, open_secret_with, seal_secret};
+use ihash::{HashMap, HashMapExt, hash64};
+
+const SECRET_SCAN_PAGE_LIMIT: usize = 256;
+const SECRET_CDC_BATCH_LIMIT: usize = 256;
+const SECRET_CDC_MAX_PAGES: usize = 64;
+
+/// Identifies one worker whose encrypted secret snapshot may have changed.
+type TenantSecretEntry = (TenantId, Box<str>);
+/// Aggregates changed workers and whether more CDC pages remain.
+type TenantSecretBatch = (Vec<TenantSecretEntry>, bool);
+
+/// Authoritative table identifier protecting `worker_secret` AAD scopes.
+pub const WORKER_SECRET_TABLE_ID: TableId = WorkerSecretRow::TABLE;
+
+/// Returns the collision-free scope suffix `{worker_name}\0{secret_key}` bound into AEAD AAD.
+#[must_use]
+pub fn worker_secret_scope_key(worker_name: &str, secret_key: &str) -> String {
+  let mut out = String::with_capacity(worker_name.len().saturating_add(secret_key.len() + 1));
+  out.push_str(worker_name);
+  out.push('\0');
+  out.push_str(secret_key);
+  out
+}
+
+/// Versioned platform master keyring for sealing and opening `worker_secret` ciphertexts.
+///
+/// Secret key bytes are wrapped in [`Zeroizing`] and never exposed through [`fmt::Debug`].
+#[derive(Clone, Default)]
+pub struct WorkerSecretKeyring {
+  keys: HashMap<u32, Zeroizing<[u8; 32]>>,
+  active_ver: Option<u32>,
+}
+
+impl WorkerSecretKeyring {
+  /// Creates an empty keyring.
+  #[must_use]
+  pub fn new() -> Self {
+    Self {
+      keys: HashMap::new(),
+      active_ver: None,
+    }
+  }
+
+  /// Creates a keyring seeded with a single non-zero master key version.
+  pub fn from_single(key_ver: u32, master_key: [u8; 32]) -> WorkerResult<Self> {
+    let mut ring = Self::new();
+    ring.insert(key_ver, master_key)?;
+    Ok(ring)
+  }
+
+  /// Registers or updates `key_ver` (`> 0`) and advances the active version when higher.
+  pub fn insert(&mut self, key_ver: u32, master_key: [u8; 32]) -> WorkerResult<()> {
+    if key_ver == 0 {
+      return Err(WorkerErr::InvalidState(Box::from(
+        "zero worker secret key version",
+      )));
+    }
+    self.keys.insert(key_ver, Zeroizing::new(master_key));
+    self.active_ver = Some(self.active_ver.map_or(key_ver, |cur| cur.max(key_ver)));
+    Ok(())
+  }
+
+  /// Returns `true` when no master keys are registered.
+  #[must_use]
+  pub fn is_empty(&self) -> bool {
+    self.keys.is_empty()
+  }
+
+  /// Returns the number of registered master key versions.
+  #[must_use]
+  pub fn len(&self) -> usize {
+    self.keys.len()
+  }
+
+  /// Returns the active `(key_ver, master_key)` pair for sealing new secrets.
+  #[must_use]
+  pub fn active(&self) -> Option<(u32, &[u8; 32])> {
+    let ver = self.active_ver?;
+    self.keys.get(&ver).map(|key| (ver, &**key))
+  }
+
+  /// Looks up a master key by explicit version for decryption during key rotation.
+  #[must_use]
+  pub fn get(&self, key_ver: u32) -> Option<&[u8; 32]> {
+    self.keys.get(&key_ver).map(|key| &**key)
+  }
+}
+
+impl fmt::Debug for WorkerSecretKeyring {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("WorkerSecretKeyring")
+      .field("active_ver", &self.active_ver)
+      .field("key_cnt", &self.keys.len())
+      .finish()
+  }
+}
+
+/// Seals UTF-8 secret plaintext (without NUL bytes) using the active master key in `keyring`.
+pub fn seal_worker_secret(
+  keyring: &WorkerSecretKeyring,
+  tenant_id: u64,
+  worker_name: &str,
+  secret_key: &str,
+  plain: &[u8],
+) -> WorkerResult<(u32, Vec<u8>)> {
+  if tenant_id == 0 || worker_name.is_empty() || secret_key.is_empty() {
+    return Err(WorkerErr::InvalidState(Box::from(
+      "invalid worker secret scope",
+    )));
+  }
+  if plain.contains(&0) || str::from_utf8(plain).is_err() {
+    return Err(WorkerErr::InvalidState(Box::from(
+      "worker secret payload must be valid utf-8 without nul bytes",
+    )));
+  }
+  let (key_ver, master_key) = keyring.active().ok_or_else(|| {
+    WorkerErr::InvalidState(Box::from("worker secret master keyring not configured"))
+  })?;
+  let scope_key = worker_secret_scope_key(worker_name, secret_key);
+  let scope = SecretScope::with_str(tenant_id, WORKER_SECRET_TABLE_ID.get(), &scope_key);
+  let ct = seal_secret(master_key, key_ver, scope, plain)
+    .map_err(|_| WorkerErr::InvalidState(Box::from("worker secret seal failed")))?;
+  Ok((key_ver, ct))
+}
+
+/// Decrypts and verifies one `worker_secret` row in memory using `SecretScope` AAD and `keyring`.
+///
+/// Never includes secret plaintext or ciphertext in returned error messages.
+pub fn open_worker_secret(
+  keyring: &WorkerSecretKeyring,
+  row: &WorkerSecretRow,
+) -> WorkerResult<Zeroizing<String>> {
+  if row.tenant_id == 0
+    || row.worker_name.is_empty()
+    || row.secret_key.is_empty()
+    || row.key_ver == 0
+    || row.ciphertext.is_empty()
+  {
+    return Err(WorkerErr::InvalidState(Box::from(
+      "invalid worker_secret row metadata",
+    )));
+  }
+  let hdr = SecretHeader::decode(&row.ciphertext)
+    .map_err(|_| WorkerErr::InvalidState(Box::from("invalid worker secret envelope")))?;
+  if hdr.key_ver != row.key_ver {
+    return Err(WorkerErr::InvalidState(Box::from(
+      "worker secret key_ver mismatch",
+    )));
+  }
+  let scope_key = worker_secret_scope_key(&row.worker_name, &row.secret_key);
+  let scope = SecretScope::with_str(row.tenant_id, WORKER_SECRET_TABLE_ID.get(), &scope_key);
+  let plain = open_secret_with(scope, &row.ciphertext, |ver| keyring.get(ver))
+    .map_err(|_| WorkerErr::InvalidState(Box::from("worker secret decrypt failed")))?;
+  if plain.contains(&0) {
+    return Err(WorkerErr::InvalidState(Box::from(
+      "worker secret payload must not contain nul bytes",
+    )));
+  }
+  let text = str::from_utf8(&plain)
+    .map_err(|_| WorkerErr::InvalidState(Box::from("worker secret payload must be utf-8")))?;
+  Ok(Zeroizing::new(String::from(text)))
+}
+
+struct WorkerSecretMap {
+  values: HashMap<Box<str>, Zeroizing<String>>,
+  ciphers: HashMap<Box<str>, u64>,
+  digest: u64,
+  stale: bool,
+}
+
+impl WorkerSecretMap {
+  fn new() -> Self {
+    Self {
+      values: HashMap::new(),
+      ciphers: HashMap::new(),
+      digest: 0,
+      stale: false,
+    }
+  }
+
+  fn recompute_digest(&mut self) {
+    let mut pairs: Vec<(&str, u64)> = self
+      .ciphers
+      .iter()
+      .map(|(k, &fp)| (k.as_ref(), fp))
+      .collect();
+    pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut buf = Vec::with_capacity(pairs.len().saturating_mul(24));
+    buf.extend_from_slice(&(pairs.len() as u64).to_le_bytes());
+    for (k, fp) in pairs {
+      buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+      buf.extend_from_slice(k.as_bytes());
+      buf.extend_from_slice(&fp.to_le_bytes());
+    }
+    self.digest = hash64(&buf);
+  }
+}
+
+fn cipher_fingerprint(row: &WorkerSecretRow) -> u64 {
+  let mut buf = Vec::with_capacity(16 + row.ciphertext.len());
+  buf.extend_from_slice(&row.key_ver.to_le_bytes());
+  buf.extend_from_slice(&row.updated_ms.to_le_bytes());
+  buf.extend_from_slice(&(row.ciphertext.len() as u32).to_le_bytes());
+  buf.extend_from_slice(&row.ciphertext);
+  hash64(&buf)
+}
+
+fn decode_worker_secret_row(kv_key: &[u8], raw: &[u8]) -> WorkerResult<WorkerSecretRow> {
+  let mut scratch = RowScratch::new();
+  let aad = RowKeyAad::new(KeyspaceId::default(), kv_key);
+  let decoded = SpiRowCodec
+    .decode_row_with_aad(WORKER_SECRET_SCHEMA.col_li, raw, &[], &mut scratch, aad)
+    .map_err(|_| WorkerErr::InvalidState(Box::from("corrupt worker_secret row")))?;
+  WorkerSecretRow::decode(&decoded)
+    .map_err(|_| WorkerErr::InvalidState(Box::from("corrupt worker_secret columns")))
+}
+
+fn is_worker_secret_table(table: TableId) -> bool {
+  table == WORKER_SECRET_TABLE_ID || table == sys_table_id::WORKER_SECRET
+}
+
+/// Decrypted in-memory secret snapshot for a single `(tenant_id, worker_name)`.
+pub struct WorkerSecretSnapshot(WorkerSecretMap);
+
+/// Decoded `worker_secret` CDC delta batch ready to apply synchronously to [`WorkerSecretCache`].
+pub struct WorkerSecretCdcBatch {
+  deltas: Vec<CdcSecretDelta>,
+  next_cursor: CdcCursor,
+  has_more: bool,
+}
+
+enum CdcSecretDelta {
+  Put {
+    tenant_id: TenantId,
+    worker_name: Box<str>,
+    secret_key: Box<str>,
+    cipher_fp: u64,
+    plain: Zeroizing<String>,
+  },
+  Delete {
+    tenant_id: TenantId,
+    worker_name: Box<str>,
+    secret_key: Box<str>,
+  },
+  BadPut {
+    tenant_id: u64,
+    worker_name: Box<str>,
+    err_msg: &'static str,
+  },
+}
+
+/// Scans and decrypts all `worker_secret` rows for `(tenant_id, worker_name)` without holding
+/// any cache borrow across `.await`.
+pub async fn fetch_worker_secrets<B: KvStore>(
+  kv: &B,
+  tenant_id: TenantId,
+  worker_name: &str,
+  keyring: &WorkerSecretKeyring,
+) -> WorkerResult<WorkerSecretSnapshot> {
+  let tid = tenant_id.get();
+  let shard = tid.to_be_bytes();
+  let handle_prefix = WorkerSecretRowKey::worker_prefix(tid, worker_name);
+  let prefix = row_key(true, &shard, WORKER_SECRET_TABLE_ID, &handle_prefix)
+    .map_err(|_| WorkerErr::InvalidState(Box::from("worker_secret key encoding failed")))?
+    .into_vec();
+  let end = prefix_upper(&prefix)
+    .map_err(|_| WorkerErr::InvalidState(Box::from("worker_secret range overflow")))?;
+
+  let mut rows = Vec::new();
+  let mut cursor = prefix;
+  while cursor.as_slice() < end.as_slice() {
+    let pairs = kv
+      .scan(
+        &KeyRange::forward(cursor, end.clone(), SECRET_SCAN_PAGE_LIMIT),
+        None,
+        None,
+      )
+      .await
+      .map_err(|e| WorkerErr::Db(e.to_string().into()))?;
+    let Some(last) = pairs.last() else {
+      break;
+    };
+    let next =
+      (pairs.len() == SECRET_SCAN_PAGE_LIMIT).then(|| [last.key.as_slice(), &[0]].concat());
+    for pair in pairs {
+      if matches!(decode_kv_key(&pair.key), Ok(Some(DecodedKey::Row { table, .. })) if is_worker_secret_table(table))
+      {
+        let row = decode_worker_secret_row(&pair.key, &pair.val)?;
+        if row.tenant_id == tid && row.worker_name == worker_name {
+          rows.push(row);
+        }
+      }
+    }
+    let Some(next_key) = next else {
+      break;
+    };
+    cursor = next_key;
+  }
+
+  let mut map = WorkerSecretMap::new();
+  for row in &rows {
+    let plain = open_worker_secret(keyring, row)?;
+    let sk: Box<str> = Box::from(row.secret_key.as_str());
+    map.ciphers.insert(sk.clone(), cipher_fingerprint(row));
+    map.values.insert(sk, plain);
+  }
+  map.recompute_digest();
+  Ok(WorkerSecretSnapshot(map))
+}
+
+/// Polls and decrypts one `worker_secret` CDC batch without holding any cache borrow across `.await`.
+pub async fn fetch_secret_cdc_batch<C: CdcSource>(
+  cdc: &C,
+  after: CdcCursor,
+  keyring: &WorkerSecretKeyring,
+) -> WorkerResult<WorkerSecretCdcBatch> {
+  let page = cdc
+    .poll_cdc(after, SECRET_CDC_BATCH_LIMIT, None)
+    .await
+    .map_err(|e| WorkerErr::Db(e.to_string().into()))?;
+  let mut deltas = Vec::new();
+  for ev in &page.event_li {
+    let Ok(Some(DecodedKey::Row { table, handle, .. })) = decode_kv_key(&ev.key) else {
+      continue;
+    };
+    if !is_worker_secret_table(table) {
+      continue;
+    }
+    let key = WorkerSecretRowKey::decode(handle)
+      .map_err(|_| WorkerErr::InvalidState(Box::from("corrupt worker_secret cdc key")))?;
+    let Some(tid) = TenantId::new(key.tenant_id) else {
+      continue;
+    };
+    match ev.op {
+      CdcOp::Put => {
+        let Some(raw_val) = ev.val.as_deref() else {
+          deltas.push(CdcSecretDelta::BadPut {
+            tenant_id: key.tenant_id,
+            worker_name: Box::from(key.worker_name.as_str()),
+            err_msg: "missing worker_secret cdc value",
+          });
+          break;
+        };
+        let row = decode_worker_secret_row(&ev.key, raw_val)?;
+        match open_worker_secret(keyring, &row) {
+          Ok(plain) => deltas.push(CdcSecretDelta::Put {
+            tenant_id: tid,
+            worker_name: Box::from(key.worker_name.as_str()),
+            secret_key: Box::from(key.secret_key.as_str()),
+            cipher_fp: cipher_fingerprint(&row),
+            plain,
+          }),
+          Err(_) => {
+            deltas.push(CdcSecretDelta::BadPut {
+              tenant_id: key.tenant_id,
+              worker_name: Box::from(key.worker_name.as_str()),
+              err_msg: "worker secret decrypt failed",
+            });
+            break;
+          }
+        }
+      }
+      CdcOp::Delete => deltas.push(CdcSecretDelta::Delete {
+        tenant_id: tid,
+        worker_name: Box::from(key.worker_name.as_str()),
+        secret_key: Box::from(key.secret_key.as_str()),
+      }),
+    }
+  }
+  Ok(WorkerSecretCdcBatch {
+    deltas,
+    next_cursor: page.next_cursor,
+    has_more: page.has_more,
+  })
+}
+
+/// Per-core in-memory cache holding decrypted `worker_secret` values with zeroize-on-drop.
+#[derive(Default)]
+pub struct WorkerSecretCache {
+  entries: HashMap<(u64, Box<str>), WorkerSecretMap>,
+  cdc_cursor: CdcCursor,
+}
+
+impl fmt::Debug for WorkerSecretCache {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("WorkerSecretCache")
+      .field("worker_cnt", &self.entries.len())
+      .field("cdc_cursor", &self.cdc_cursor)
+      .finish()
+  }
+}
+
+impl WorkerSecretCache {
+  /// Creates an empty secret cache starting at `CdcCursor::ZERO`.
+  #[must_use]
+  pub fn new() -> Self {
+    Self {
+      entries: HashMap::new(),
+      cdc_cursor: CdcCursor::ZERO,
+    }
+  }
+
+  /// Returns `true` when `(tenant_id, worker_name)` is freshly loaded and not marked stale.
+  #[must_use]
+  pub fn is_loaded(&self, tenant_id: TenantId, worker_name: &str) -> bool {
+    self
+      .entries
+      .get(&(tenant_id.get(), Box::from(worker_name)))
+      .is_some_and(|entry| !entry.stale)
+  }
+
+  /// Marks all cached workers stale so the next invocation or refresh revalidates KV digests.
+  pub fn mark_all_stale(&mut self) {
+    for entry in self.entries.values_mut() {
+      entry.stale = true;
+    }
+  }
+
+  /// Clears and wipes every cached plaintext secret from memory.
+  pub fn clear(&mut self) {
+    self.entries.clear();
+  }
+
+  /// Returns the current CDC resume cursor.
+  #[must_use]
+  pub const fn cdc_cursor(&self) -> CdcCursor {
+    self.cdc_cursor
+  }
+
+  /// Returns the list of currently cached `(tenant_id, worker_name)` keys.
+  #[must_use]
+  pub fn loaded_workers(&self) -> Vec<TenantSecretEntry> {
+    self
+      .entries
+      .keys()
+      .filter_map(|(tid, name)| TenantId::new(*tid).map(|t| (t, name.clone())))
+      .collect()
+  }
+
+  /// Synchronously installs a freshly fetched [`WorkerSecretSnapshot`], wiping any replaced
+  /// secrets and returning `true` when the encrypted digest changed.
+  pub fn apply_snapshot(
+    &mut self,
+    tenant_id: TenantId,
+    worker_name: &str,
+    snap: WorkerSecretSnapshot,
+  ) -> bool {
+    let cache_key = (tenant_id.get(), Box::from(worker_name));
+    if let Some(prev) = self.entries.get_mut(&cache_key)
+      && prev.digest == snap.0.digest
+    {
+      prev.stale = false;
+      return false;
+    }
+    let has_secrets = !snap.0.values.is_empty();
+    let prev = self.entries.insert(cache_key, snap.0);
+    match prev {
+      Some(old) => !old.values.is_empty() || has_secrets,
+      None => has_secrets,
+    }
+  }
+
+  /// Loads or refreshes all secrets for `(tenant_id, worker_name)` from `worker_secret` in KV.
+  ///
+  /// Returns `true` when the worker's encrypted state changed relative to the previous snapshot
+  /// (caller should evict cached isolates so rotated or deleted secrets take effect immediately).
+  pub async fn refresh_worker_from_kv<B: KvStore>(
+    &mut self,
+    kv: &B,
+    tenant_id: TenantId,
+    worker_name: &str,
+    keyring: &WorkerSecretKeyring,
+  ) -> WorkerResult<bool> {
+    let snap = fetch_worker_secrets(kv, tenant_id, worker_name, keyring).await?;
+    Ok(self.apply_snapshot(tenant_id, worker_name, snap))
+  }
+
+  /// Applies one decoded [`WorkerSecretCdcBatch`] synchronously, advancing the CDC cursor and
+  /// returning `(changed_workers, has_more)`.
+  pub fn apply_cdc_batch(
+    &mut self,
+    batch: WorkerSecretCdcBatch,
+  ) -> WorkerResult<TenantSecretBatch> {
+    let mut changed = Vec::new();
+    for delta in batch.deltas {
+      match delta {
+        CdcSecretDelta::BadPut {
+          tenant_id,
+          worker_name,
+          err_msg,
+        } => {
+          self.entries.remove(&(tenant_id, worker_name));
+          return Err(WorkerErr::InvalidState(Box::from(err_msg)));
+        }
+        CdcSecretDelta::Put {
+          tenant_id,
+          worker_name,
+          secret_key,
+          cipher_fp,
+          plain,
+        } => {
+          let cache_key = (tenant_id.get(), worker_name.clone());
+          if let Some(entry) = self.entries.get_mut(&cache_key) {
+            entry.values.insert(secret_key.clone(), plain);
+            entry.ciphers.insert(secret_key, cipher_fp);
+            entry.recompute_digest();
+            entry.stale = false;
+          }
+          push_unique_worker(&mut changed, tenant_id, &worker_name);
+        }
+        CdcSecretDelta::Delete {
+          tenant_id,
+          worker_name,
+          secret_key,
+        } => {
+          let cache_key = (tenant_id.get(), worker_name.clone());
+          if let Some(entry) = self.entries.get_mut(&cache_key) {
+            entry.values.remove(secret_key.as_ref());
+            entry.ciphers.remove(secret_key.as_ref());
+            entry.recompute_digest();
+            entry.stale = false;
+          }
+          push_unique_worker(&mut changed, tenant_id, &worker_name);
+        }
+      }
+    }
+    self.cdc_cursor = batch.next_cursor;
+    Ok((changed, batch.has_more))
+  }
+
+  /// Consumes bounded `worker_secret` CDC batches, decrypting updates or wiping deletions in memory,
+  /// and returns every affected `(tenant_id, worker_name)` so stale isolates can be evicted.
+  pub async fn poll_cdc_once<C: CdcSource>(
+    &mut self,
+    cdc: &C,
+    keyring: &WorkerSecretKeyring,
+  ) -> WorkerResult<Vec<TenantSecretEntry>> {
+    let mut changed = Vec::new();
+    for _ in 0..SECRET_CDC_MAX_PAGES {
+      let batch = fetch_secret_cdc_batch(cdc, self.cdc_cursor, keyring).await?;
+      let (page_changed, has_more) = self.apply_cdc_batch(batch)?;
+      for (tid, name) in page_changed {
+        push_unique_worker(&mut changed, tid, &name);
+      }
+      if !has_more {
+        break;
+      }
+    }
+    Ok(changed)
+  }
+
+  /// Injects decrypted secrets for `bundle.path` into `bundle.env_var_li` (`env.<SECRET>`).
+  ///
+  /// Fails closed if any plaintext key in `bundle.env_var_li` collides with a stored secret.
+  pub fn inject_into_bundle(&self, bundle: &mut WorkerBundle) -> WorkerResult<()> {
+    let key = (
+      bundle.path.tenant_id.get(),
+      Box::from(bundle.path.module.as_ref()),
+    );
+    let Some(entry) = self.entries.get(&key) else {
+      return Ok(());
+    };
+    if entry.values.is_empty() {
+      return Ok(());
+    }
+    for (env_key, _) in &bundle.env_var_li {
+      if entry.values.contains_key(env_key.as_ref()) {
+        return Err(WorkerErr::Bundle(
+          format!("env_var_li collides with worker secret `{env_key}`").into(),
+        ));
+      }
+    }
+    let mut sorted: Vec<(&str, &str)> = entry
+      .values
+      .iter()
+      .map(|(k, v)| (k.as_ref(), v.as_str()))
+      .collect();
+    sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    bundle.env_var_li.reserve(sorted.len());
+    for (k, v) in sorted {
+      bundle.env_var_li.push((Box::from(k), Box::from(v)));
+    }
+    Ok(())
+  }
+}
+
+fn push_unique_worker(out: &mut Vec<TenantSecretEntry>, tid: TenantId, worker_name: &str) {
+  if !out.iter().any(|(existing_tid, existing_name)| {
+    *existing_tid == tid && existing_name.as_ref() == worker_name
+  }) {
+    out.push((tid, Box::from(worker_name)));
+  }
+}

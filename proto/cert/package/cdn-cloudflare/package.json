@@ -1,0 +1,28 @@
+{
+  "name": "@anydb/cert-cdn-cloudflare",
+  "version": "0.1.0",
+  "description": "Cloudflare API client and SaaS custom hostname synchronization",
+  "license": "MulanPSL-2.0",
+  "type": "module",
+  "exports": {
+    "./api": "./src/api.js",
+    "./saas": "./src/saas.js",
+    "./code": "./src/code.js"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "keywords": [
+    "certificate",
+    "cdn",
+    "cloudflare",
+    "saas"
+  ],
+  "dependencies": {
+    "@anydb/cert-core": "workspace:*"
+  }
+}

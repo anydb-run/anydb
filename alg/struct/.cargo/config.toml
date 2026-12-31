@@ -1,0 +1,39 @@
+[term]
+quiet = true
+
+# Rebuild std/core from source so the release profile's fat LTO,
+# codegen-units = 1 and immediate-abort panic strategy also cover the standard
+# library. Requires the nightly toolchain and the `rust-src` component:
+#   rustup component add rust-src
+# NOTE: this applies to every target and cannot be overridden from the command
+# line. Cross-compiling a `no_std` crate to a target without std support will
+# fail here because Cargo still builds std; temporarily move this file aside
+# for such a build.
+[unstable]
+build-std = ["std", "panic_abort"]
+
+# Pin a modern CPU baseline rather than a specific microarchitecture (there is
+# deliberately no `-C target-cpu`), so one release binary serves every CPU that
+# clears the bar below:
+#   x86_64  : AES-NI, PCLMULQDQ, SSSE3, AVX, AVX2, ADX, BMI2
+#             -> Haswell (2013+) / Excavator (2015+) / Zen 1+, i.e. most
+#                x86_64 CPUs made since about 2014.
+#   aarch64 : AES, PMULL, SHA1/SHA2, NEON (the ARMv8.0-A Crypto extensions)
+#             -> Apple Silicon, Cortex-A55/A75+, Neoverse, Raspberry Pi 5 and
+#                newer. This excludes Raspberry Pi 4 / Cortex-A53/A35, which
+#                have NEON but no Crypto extensions.
+# With these enabled the ihash short-key and HashMap probe paths inline the
+# native AES instructions instead of calling a runtime-dispatched fallback, and
+# LLVM may also auto-vectorize scalar loops across the whole workspace.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = [
+  "-C",
+  "target-feature=+aes,+pclmulqdq,+ssse3,+avx,+avx2,+adx,+bmi2"
+]
+
+# `pmull` has no standalone accepted rustc feature name: PMULL is implied by
+# `aes` (core::arch gates `vmull_p64` on `neon,aes`, and LLVM selects PMULL
+# under `HasAES`). Passing `+pmull` would only emit an "unknown and unstable
+# feature" warning that is slated to become a hard error.
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["-C", "target-feature=+aes,+sha2,+neon"]

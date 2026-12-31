@@ -1,0 +1,3 @@
+# `ihash` provides the wrapper types (`HashMap`, `HashSet`, `IBuildHasher`, `IHasher`)
+# over standard library primitives, so the workspace-wide ban does not apply here.
+disallowed-types = []

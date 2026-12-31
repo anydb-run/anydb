@@ -1,0 +1,18 @@
+
+[package]
+name = "ord_histogram"
+homepage = "https://atomgit.com/anydb/alg-sketch/blob/main/ord_histogram/README.md"
+description = "Tie-aware rank correlation and bounded histograms for ordered keys"
+keywords = ["histogram", "statistics", "spearman", "selectivity"]
+categories = ["algorithms", "data-structures"]
+version = "0.1.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

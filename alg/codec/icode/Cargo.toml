@@ -1,0 +1,57 @@
+
+[package]
+name = "icode"
+homepage = "https://atomgit.com/anydb/alg-codec/blob/main/icode/README.md"
+description = "Columnar binary serializer with deterministic little-endian wire format, SIMD packing, and struct field evolution"
+keywords = ["serialization", "binary", "encoding", "simd", "compression"]
+categories = ["encoding", "compression"]
+version = "0.4.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["derive", "arc"]
+derive = ["dep:icode_derive"]
+arc = []
+verify = []
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[[example]]
+name = "basic"
+required-features = ["derive"]
+
+[[test]]
+name = "compat"
+required-features = ["derive"]
+
+[[test]]
+name = "derive"
+required-features = ["derive"]
+
+[[test]]
+name = "error"
+required-features = ["derive"]
+
+[[test]]
+name = "q01_parity_vectors"
+required-features = ["derive"]
+
+[[test]]
+name = "roundtrip"
+required-features = ["derive"]
+
+[dependencies]
+byte_varint = { version = "0.1.0", path = "../byte_varint" }
+fearless_simd = "1.4.0"
+icode_derive = { version = "0.4.0", path = "derive", optional = true }
+thiserror = "2"
+typeid = "1.0.3"

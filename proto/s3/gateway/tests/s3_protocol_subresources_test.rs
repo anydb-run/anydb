@@ -1,0 +1,771 @@
+//! E2E tests for S3 protocol completeness (`100-continue`, `501`, checksums, `aws-chunked`, CORS,
+//! Bucket Tagging/Policy/PAB, conditional headers, object metadata/tags, URL encoding).
+
+mod common;
+#[path = "common/gw_base.rs"]
+mod gw;
+
+use core::{str::from_utf8, time::Duration};
+use std::net::SocketAddr;
+
+use anydb_base::crypto::md5;
+use anydb_mock_kv::MemKvStore;
+use anydb_mock_obj::MemObjStore;
+use anydb_net::Shutdown;
+use anydb_s3_gateway::{SigV4SignReq, sign_sigv4_headers};
+use common::{
+  hex_lower, read_http_resp, send_raw_http as send_raw, send_signed, setup_tenant_owner, write_all,
+  xml_tag,
+};
+use gw::{assert_s3_err, init_plane, start_gateway_with_obj};
+use hio::{current_net_core, tcp::TcpStream, time::sleep};
+use hio_trait::AsyncReadRent;
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::{Digest, Sha256};
+
+type HmacSha256 = Hmac<Sha256>;
+
+fn hmac_raw(key: &[u8], msg: &[u8]) -> [u8; 32] {
+  let mut mac = HmacSha256::new_from_slice(key).expect("hmac");
+  mac.update(msg);
+  mac.finalize().into_bytes().into()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+  hex_lower(&Sha256::digest(bytes))
+}
+
+async fn setup_gateway(
+  base_domain: Option<&str>,
+) -> (SocketAddr, String, Vec<u8>, Shutdown, hio::JoinHandle<()>) {
+  let kv = MemKvStore::new();
+  let plane = init_plane(kv.clone()).await;
+  let (_tid, _owner_session, ak, sk) =
+    setup_tenant_owner(&plane, "acme-org", "acme", b"test-secret-key-s3-proto").await;
+  let (addr, _host, stop, srv) = start_gateway_with_obj(kv, MemObjStore::new(), base_domain).await;
+  (addr, ak, sk, stop, srv)
+}
+
+#[hio::test]
+async fn expect_100_continue_and_501_unmapped_subresources() {
+  let (addr, ak, sk, stop, srv) = setup_gateway(None).await;
+  let host = addr.to_string();
+  let creds = (ak.as_str(), sk.as_slice());
+
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/proto-bkt", creds, &[], b"")
+      .await
+      .status,
+    200
+  );
+
+  // Unmapped subresources must return 501 NotImplemented and must NOT execute fallback CRUD.
+  for (method, target) in [
+    ("PUT", "/ghost-bkt?acl"),
+    ("GET", "/proto-bkt?acl"),
+    ("DELETE", "/proto-bkt?acl"),
+    ("PUT", "/proto-bkt?website"),
+    ("GET", "/proto-bkt/obj?acl"),
+    ("POST", "/proto-bkt/obj?restore"),
+  ] {
+    let r = send_signed(addr, &host, method, target, creds, &[], b"").await;
+    assert_s3_err(&r, 501, "NotImplemented", target);
+  }
+  assert_eq!(
+    send_signed(addr, &host, "HEAD", "/ghost-bkt", creds, &[], b"")
+      .await
+      .status,
+    404
+  );
+  assert_eq!(
+    send_signed(addr, &host, "HEAD", "/proto-bkt", creds, &[], b"")
+      .await
+      .status,
+    200
+  );
+
+  // AWS SDK v2 `x-id=PutObject` passthrough must still succeed.
+  let pass = send_signed(
+    addr,
+    &host,
+    "PUT",
+    "/proto-bkt/sdk.txt?x-id=PutObject",
+    creds,
+    &[],
+    b"sdk",
+  )
+  .await;
+  assert_eq!(pass.status, 200);
+
+  // Expect: 100-continue handshake over raw TCP: read `100 Continue` BEFORE writing body.
+  let body = b"expect-100-payload";
+  let (auth, amz_date, payload_hash) = sign_sigv4_headers(&SigV4SignReq {
+    method: "PUT",
+    host: &host,
+    path: "/proto-bkt/continue.txt",
+    raw_query: "",
+    access_key: creds.0,
+    secret: creds.1,
+    region: "us-east-1",
+    body,
+  })
+  .expect("sign");
+  let req_head = format!(
+    "PUT /proto-bkt/continue.txt HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth}\r\nx-amz-date: {amz_date}\r\nx-amz-content-sha256: {payload_hash}\r\nExpect: 100-continue\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    body.len()
+  );
+  let mut stream = TcpStream::connect(current_net_core(), addr)
+    .await
+    .expect("connect");
+  write_all(&mut stream, req_head.as_bytes()).await;
+
+  let mut interim = Vec::new();
+  loop {
+    let (res, buf) = stream.read(vec![0u8; 1024]).await;
+    let n = res.expect("read 100");
+    assert!(n > 0);
+    interim.extend_from_slice(&buf[..n]);
+    if interim.windows(4).any(|w| w == b"\r\n\r\n") {
+      break;
+    }
+  }
+  let interim_str = from_utf8(&interim).expect("100 utf8");
+  assert!(
+    interim_str.starts_with("HTTP/1.1 100 Continue\r\n"),
+    "got: {interim_str}"
+  );
+
+  write_all(&mut stream, body).await;
+  let final_resp = read_http_resp(&mut stream, false).await;
+  let _ = stream.close().await;
+  assert_eq!(final_resp.status, 200);
+  let got = send_signed(
+    addr,
+    &host,
+    "GET",
+    "/proto-bkt/continue.txt",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
+  assert_eq!(got.body, body);
+
+  stop.trigger();
+  let _ = srv.await;
+  sleep(Duration::from_millis(10)).await;
+}
+
+#[hio::test]
+async fn checksums_md5_and_aws_chunked_streaming() {
+  let (addr, ak, sk, stop, srv) = setup_gateway(None).await;
+  let host = addr.to_string();
+  let creds = (ak.as_str(), sk.as_slice());
+
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/csum-bkt", creds, &[], b"")
+      .await
+      .status,
+    200
+  );
+
+  // Content-MD5 verification against known RFC1321 digest of "hello": `XUFAKrxLKna5cZ2REBfFkg==`.
+  let bad_b64 = send_signed(
+    addr,
+    &host,
+    "PUT",
+    "/csum-bkt/bad-b64",
+    creds,
+    &[("Content-MD5", "not!base64")],
+    b"hello",
+  )
+  .await;
+  assert_eq!(bad_b64.status, 400);
+  assert!(bad_b64.body_str().contains("<Code>InvalidDigest</Code>"));
+  let bad_md5 = send_signed(
+    addr,
+    &host,
+    "PUT",
+    "/csum-bkt/bad-digest",
+    creds,
+    &[("Content-MD5", "AAAAAAAAAAAAAAAAAAAAAA==")],
+    b"hello",
+  )
+  .await;
+  assert_eq!(bad_md5.status, 400);
+  assert!(bad_md5.body_str().contains("<Code>BadDigest</Code>"));
+  let ok_md5 = send_signed(
+    addr,
+    &host,
+    "PUT",
+    "/csum-bkt/ok-md5",
+    creds,
+    &[("Content-MD5", "XUFAKrxLKna5cZ2REBfFkg==")],
+    b"hello",
+  )
+  .await;
+  assert_eq!(ok_md5.status, 200);
+  // The ETag of a single-part object is the lowercase hex MD5 of the payload.
+  assert_eq!(
+    ok_md5.header("etag"),
+    Some(format!("\"{}\"", hex_lower(&md5(b"hello"))).as_str())
+  );
+
+  // Independent x-amz-checksum-{crc32,crc32c,sha1,sha256} ground-truth vectors for b"hello".
+  for (hdr, valid_b64, bad_b64, key) in [
+    ("x-amz-checksum-crc32", "NhCmhg==", "AAAAAA==", "k-crc32"),
+    ("x-amz-checksum-crc32c", "mnG7TA==", "AAAAAA==", "k-crc32c"),
+    (
+      "x-amz-checksum-sha1",
+      "qvTGHdzF6KLavt4PO0gs2a6pQ00=",
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "k-sha1",
+    ),
+    (
+      "x-amz-checksum-sha256",
+      "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=",
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "k-sha256",
+    ),
+  ] {
+    let bad = send_signed(
+      addr,
+      &host,
+      "PUT",
+      &format!("/csum-bkt/{key}"),
+      creds,
+      &[(hdr, bad_b64)],
+      b"hello",
+    )
+    .await;
+    assert_eq!(bad.status, 400);
+    assert!(bad.body_str().contains("<Code>BadDigest</Code>"));
+    let ok = send_signed(
+      addr,
+      &host,
+      "PUT",
+      &format!("/csum-bkt/{key}"),
+      creds,
+      &[(hdr, valid_b64)],
+      b"hello",
+    )
+    .await;
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.header(hdr), Some(valid_b64));
+    let got = send_signed(
+      addr,
+      &host,
+      "GET",
+      &format!("/csum-bkt/{key}"),
+      creds,
+      &[],
+      b"",
+    )
+    .await;
+    assert_eq!(got.header(hdr), Some(valid_b64));
+  }
+
+  // Signed aws-chunked (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD`) multi-chunk upload & tamper rejection.
+  let amz_date = "20261224T000000Z";
+  let date_stamp = "20261224";
+  let region = "us-east-1";
+  let scope = format!("{date_stamp}/{region}/s3/aws4_request");
+  let k_date = hmac_raw(&[b"AWS4", sk.as_slice()].concat(), date_stamp.as_bytes());
+  let k_region = hmac_raw(&k_date, region.as_bytes());
+  let k_service = hmac_raw(&k_region, b"s3");
+  let k_sign = hmac_raw(&k_service, b"aws4_request");
+
+  let canon_req = format!(
+    "PUT\n/csum-bkt/chunked.bin\n\nhost:{host}\nx-amz-content-sha256:STREAMING-AWS4-HMAC-SHA256-PAYLOAD\nx-amz-date:{amz_date}\nx-amz-decoded-content-length:11\n\nhost;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length\nSTREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+  );
+  let sts = format!(
+    "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+    sha256_hex(canon_req.as_bytes())
+  );
+  let seed_sig = hex_lower(&hmac_raw(&k_sign, sts.as_bytes()));
+
+  let empty_sha = sha256_hex(b"");
+  let c1 = b"hello ";
+  let c1_sts = format!(
+    "AWS4-HMAC-SHA256-PAYLOAD\n{amz_date}\n{scope}\n{seed_sig}\n{empty_sha}\n{}",
+    sha256_hex(c1)
+  );
+  let c1_sig = hex_lower(&hmac_raw(&k_sign, c1_sts.as_bytes()));
+  let c2 = b"world";
+  let c2_sts = format!(
+    "AWS4-HMAC-SHA256-PAYLOAD\n{amz_date}\n{scope}\n{c1_sig}\n{empty_sha}\n{}",
+    sha256_hex(c2)
+  );
+  let c2_sig = hex_lower(&hmac_raw(&k_sign, c2_sts.as_bytes()));
+  let c3_sts =
+    format!("AWS4-HMAC-SHA256-PAYLOAD\n{amz_date}\n{scope}\n{c2_sig}\n{empty_sha}\n{empty_sha}");
+  let c3_sig = hex_lower(&hmac_raw(&k_sign, c3_sts.as_bytes()));
+
+  let mut chunk_body = Vec::new();
+  chunk_body.extend_from_slice(format!("6;chunk-signature={c1_sig}\r\nhello \r\n").as_bytes());
+  chunk_body.extend_from_slice(format!("5;chunk-signature={c2_sig}\r\nworld\r\n").as_bytes());
+  chunk_body.extend_from_slice(format!("0;chunk-signature={c3_sig}\r\n\r\n").as_bytes());
+
+  let auth_hdr = format!(
+    "AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length, Signature={seed_sig}"
+  );
+  let wire = [
+    format!(
+      "PUT /csum-bkt/chunked.bin HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth_hdr}\r\nx-amz-date: {amz_date}\r\nx-amz-content-sha256: STREAMING-AWS4-HMAC-SHA256-PAYLOAD\r\nx-amz-decoded-content-length: 11\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+      chunk_body.len()
+    )
+    .into_bytes(),
+    chunk_body.clone(),
+  ]
+  .concat();
+  let chunk_resp = send_raw(addr, &wire, false).await;
+  assert_eq!(chunk_resp.status, 200);
+  let got_chunk = send_signed(addr, &host, "GET", "/csum-bkt/chunked.bin", creds, &[], b"").await;
+  assert_eq!(got_chunk.body, b"hello world");
+
+  // Tamper one chunk byte -> must fail signature verification (403).
+  let mut bad_chunk = chunk_body;
+  let pos = bad_chunk
+    .windows(5)
+    .position(|w| w == b"world")
+    .expect("world");
+  bad_chunk[pos] = b'X';
+  let bad_wire = [
+    format!(
+      "PUT /csum-bkt/chunked.bin HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth_hdr}\r\nx-amz-date: {amz_date}\r\nx-amz-content-sha256: STREAMING-AWS4-HMAC-SHA256-PAYLOAD\r\nx-amz-decoded-content-length: 11\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+      bad_chunk.len()
+    )
+    .into_bytes(),
+    bad_chunk,
+  ]
+  .concat();
+  let bad_chunk_resp = send_raw(addr, &bad_wire, false).await;
+  assert_eq!(bad_chunk_resp.status, 403);
+  assert!(
+    bad_chunk_resp
+      .body_str()
+      .contains("<Code>SignatureDoesNotMatch</Code>")
+  );
+
+  // Unsigned trailer chunked (`STREAMING-UNSIGNED-PAYLOAD-TRAILER`) decodes payload & checks trailer.
+  let unsigned_body = b"5\r\nhello\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n";
+  let u_canon = format!(
+    "PUT\n/csum-bkt/uchunk.bin\n\nhost:{host}\nx-amz-content-sha256:STREAMING-UNSIGNED-PAYLOAD-TRAILER\nx-amz-date:{amz_date}\nx-amz-decoded-content-length:5\nx-amz-trailer:x-amz-checksum-crc32\n\nhost;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-trailer\nSTREAMING-UNSIGNED-PAYLOAD-TRAILER"
+  );
+  let u_sts = format!(
+    "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+    sha256_hex(u_canon.as_bytes())
+  );
+  let u_sig = hex_lower(&hmac_raw(&k_sign, u_sts.as_bytes()));
+  let u_auth = format!(
+    "AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-trailer, Signature={u_sig}"
+  );
+  let u_wire = [
+    format!(
+      "PUT /csum-bkt/uchunk.bin HTTP/1.1\r\nHost: {host}\r\nAuthorization: {u_auth}\r\nx-amz-date: {amz_date}\r\nx-amz-content-sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER\r\nx-amz-decoded-content-length: 5\r\nx-amz-trailer: x-amz-checksum-crc32\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+      unsigned_body.len()
+    )
+    .into_bytes(),
+    unsigned_body.to_vec(),
+  ]
+  .concat();
+  let u_resp = send_raw(addr, &u_wire, false).await;
+  assert_eq!(u_resp.status, 200);
+  let got_u = send_signed(addr, &host, "GET", "/csum-bkt/uchunk.bin", creds, &[], b"").await;
+  assert_eq!(got_u.body, b"hello");
+
+  stop.trigger();
+  let _ = srv.await;
+  sleep(Duration::from_millis(10)).await;
+}
+
+#[hio::test]
+async fn etag_is_md5_for_single_and_multipart_objects() {
+  let (addr, ak, sk, stop, srv) = setup_gateway(None).await;
+  let host = addr.to_string();
+  let creds = (ak.as_str(), sk.as_slice());
+
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/etag-bkt", creds, &[], b"")
+      .await
+      .status,
+    200
+  );
+
+  // Single-part PUT with `Content-MD5`: ETag is the lowercase hex MD5 of the body.
+  let body = b"hello";
+  let put = send_signed(
+    addr,
+    &host,
+    "PUT",
+    "/etag-bkt/single.txt",
+    creds,
+    &[("Content-MD5", "XUFAKrxLKna5cZ2REBfFkg==")],
+    body,
+  )
+  .await;
+  assert_eq!(put.status, 200);
+  let want_single_etag = format!("\"{}\"", hex_lower(&md5(body)));
+  assert_eq!(put.header("etag"), Some(want_single_etag.as_str()));
+  let got_single = send_signed(addr, &host, "GET", "/etag-bkt/single.txt", creds, &[], b"").await;
+  assert_eq!(got_single.status, 200);
+  assert_eq!(got_single.header("etag"), Some(want_single_etag.as_str()));
+
+  // Multipart ETag is `md5(concat(part_raw_md5_1..N))-N`.
+  let init = send_signed(
+    addr,
+    &host,
+    "POST",
+    "/etag-bkt/mp.bin?uploads",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
+  assert_eq!(init.status, 200);
+  let uid = match xml_tag(init.body_str(), "UploadId") {
+    Some(u) => u,
+    None => {
+      assert_eq!(init.status, 0, "missing UploadId");
+      String::new()
+    }
+  };
+  let part_bodies: [&[u8]; 2] = [b"part-one-data", b"part-two-data"];
+  let mut etag_input = Vec::new();
+  let mut complete_xml = String::from("<CompleteMultipartUpload>");
+  for (idx, part_body) in part_bodies.iter().enumerate() {
+    let part_no = idx + 1;
+    let up = send_signed(
+      addr,
+      &host,
+      "PUT",
+      &format!("/etag-bkt/mp.bin?partNumber={part_no}&uploadId={uid}"),
+      creds,
+      &[],
+      part_body,
+    )
+    .await;
+    assert_eq!(up.status, 200);
+    let part_md5 = md5(part_body);
+    let want_part_etag = format!("\"{}\"", hex_lower(&part_md5));
+    assert_eq!(up.header("etag"), Some(want_part_etag.as_str()));
+    etag_input.extend_from_slice(&part_md5);
+    complete_xml.push_str(&format!(
+      "<Part><PartNumber>{part_no}</PartNumber><ETag>{want_part_etag}</ETag></Part>"
+    ));
+  }
+  complete_xml.push_str("</CompleteMultipartUpload>");
+  let comp = send_signed(
+    addr,
+    &host,
+    "POST",
+    &format!("/etag-bkt/mp.bin?uploadId={uid}"),
+    creds,
+    &[],
+    complete_xml.as_bytes(),
+  )
+  .await;
+  assert_eq!(comp.status, 200);
+  let want_mp_etag = format!("\"{}-2\"", hex_lower(&md5(&etag_input)));
+  assert_eq!(
+    xml_tag(comp.body_str(), "ETag")
+      .map(|s| s.replace("&quot;", "\""))
+      .as_deref(),
+    Some(want_mp_etag.as_str())
+  );
+  let head = send_signed(addr, &host, "HEAD", "/etag-bkt/mp.bin", creds, &[], b"").await;
+  assert_eq!(head.status, 200);
+  assert_eq!(head.header("etag"), Some(want_mp_etag.as_str()));
+
+  stop.trigger();
+  let _ = srv.await;
+  sleep(Duration::from_millis(10)).await;
+}
+
+#[hio::test]
+async fn bucket_cors_policy_tagging_and_object_metadata_conditions() {
+  let (addr, ak, sk, stop, srv) = setup_gateway(Some("s3.local")).await;
+  let host = addr.to_string();
+  let creds = (ak.as_str(), sk.as_slice());
+
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/cfg-bkt", creds, &[], b"")
+      .await
+      .status,
+    200
+  );
+
+  // Location & Bucket Tagging.
+  let loc = send_signed(addr, &host, "GET", "/cfg-bkt?location", creds, &[], b"").await;
+  assert_eq!(loc.status, 200);
+  assert!(loc.body_str().contains("<LocationConstraint"));
+
+  let btag_xml =
+    b"<Tagging><TagSet><Tag><Key>team</Key><Value>storage</Value></Tag></TagSet></Tagging>";
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/cfg-bkt?tagging", creds, &[], btag_xml)
+      .await
+      .status,
+    204
+  );
+  let got_btag = send_signed(addr, &host, "GET", "/cfg-bkt?tagging", creds, &[], b"").await;
+  assert!(
+    got_btag
+      .body_str()
+      .contains("<Key>team</Key><Value>storage</Value>")
+  );
+  assert_eq!(
+    send_signed(addr, &host, "DELETE", "/cfg-bkt?tagging", creds, &[], b"")
+      .await
+      .status,
+    204
+  );
+  let missing_tag = send_signed(addr, &host, "GET", "/cfg-bkt?tagging", creds, &[], b"").await;
+  assert_eq!(missing_tag.status, 404);
+  assert!(missing_tag.body_str().contains("<Code>NoSuchTagSet</Code>"));
+
+  // Policy + PolicyStatus + PublicAccessBlock enforcement.
+  let pab_xml = b"<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>true</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>";
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/cfg-bkt?publicAccessBlock",
+      creds,
+      &[],
+      pab_xml
+    )
+    .await
+    .status,
+    200
+  );
+  let public_policy = br#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::cfg-bkt/*"}]}"#;
+  let blocked_pol = send_signed(
+    addr,
+    &host,
+    "PUT",
+    "/cfg-bkt?policy",
+    creds,
+    &[],
+    public_policy,
+  )
+  .await;
+  assert_eq!(blocked_pol.status, 403);
+  assert!(blocked_pol.body_str().contains("<Code>AccessDenied</Code>"));
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "DELETE",
+      "/cfg-bkt?publicAccessBlock",
+      creds,
+      &[],
+      b""
+    )
+    .await
+    .status,
+    204
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/cfg-bkt?policy",
+      creds,
+      &[],
+      public_policy
+    )
+    .await
+    .status,
+    204
+  );
+  let pstatus = send_signed(addr, &host, "GET", "/cfg-bkt?policyStatus", creds, &[], b"").await;
+  assert!(pstatus.body_str().contains("<IsPublic>true</IsPublic>"));
+  assert_eq!(
+    send_signed(addr, &host, "DELETE", "/cfg-bkt?policy", creds, &[], b"")
+      .await
+      .status,
+    204
+  );
+
+  // CORS XML + OPTIONS preflight (x-anydb-tenant & vhost) + Origin response headers.
+  let cors_xml = b"<CORSConfiguration><CORSRule><AllowedOrigin>https://app.example</AllowedOrigin><AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod><AllowedHeader>Authorization</AllowedHeader><ExposeHeader>ETag</ExposeHeader><MaxAgeSeconds>600</MaxAgeSeconds></CORSRule></CORSConfiguration>";
+  assert_eq!(
+    send_signed(addr, &host, "PUT", "/cfg-bkt?cors", creds, &[], cors_xml)
+      .await
+      .status,
+    200
+  );
+  let opt_ok = send_raw(
+    addr,
+    format!(
+      "OPTIONS /cfg-bkt/obj HTTP/1.1\r\nHost: {host}\r\nx-anydb-tenant: acme\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: Authorization\r\nConnection: close\r\n\r\n"
+    ).as_bytes(),
+    false,
+  ).await;
+  assert_eq!(opt_ok.status, 200);
+  assert_eq!(
+    opt_ok.header("access-control-allow-origin"),
+    Some("https://app.example")
+  );
+  let opt_vhost = send_raw(
+    addr,
+    b"OPTIONS /obj HTTP/1.1\r\nHost: cfg-bkt.acme.s3.local\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: PUT\r\nConnection: close\r\n\r\n",
+    false,
+  ).await;
+  assert_eq!(opt_vhost.status, 200);
+  assert_eq!(
+    opt_vhost.header("access-control-allow-origin"),
+    Some("https://app.example")
+  );
+  let opt_bad = send_raw(
+    addr,
+    format!(
+      "OPTIONS /cfg-bkt/obj HTTP/1.1\r\nHost: {host}\r\nx-anydb-tenant: acme\r\nOrigin: https://evil.example\r\nAccess-Control-Request-Method: GET\r\nConnection: close\r\n\r\n"
+    ).as_bytes(),
+    false,
+  ).await;
+  assert_eq!(opt_bad.status, 403);
+  assert!(opt_bad.body_str().contains("<Code>AccessDenied</Code>"));
+
+  // Standard object headers, x-amz-meta 2KiB limit, object tagging, conditionals, response-* overrides.
+  let huge_meta = "x".repeat(2100);
+  let too_big_meta = send_signed(
+    addr,
+    &host,
+    "PUT",
+    "/cfg-bkt/too-big",
+    creds,
+    &[("x-amz-meta-big", &huge_meta)],
+    b"v",
+  )
+  .await;
+  assert_eq!(too_big_meta.status, 400);
+  assert!(
+    too_big_meta
+      .body_str()
+      .contains("<Code>MetadataTooLarge</Code>")
+  );
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/cfg-bkt/a%20b%2Bc.txt",
+      creds,
+      &[
+        ("Content-Type", "text/plain"),
+        ("Cache-Control", "max-age=60"),
+        ("Content-Disposition", "inline"),
+        ("x-amz-tagging", "env=dev&role=web"),
+      ],
+      b"hello-meta",
+    )
+    .await
+    .status,
+    200
+  );
+  let got_obj = send_signed(
+    addr,
+    &host,
+    "GET",
+    "/cfg-bkt/a%20b%2Bc.txt?response-content-type=application/json&response-cache-control=no-store",
+    creds,
+    &[("Origin", "https://app.example")],
+    b"",
+  )
+  .await;
+  assert_eq!(got_obj.status, 200);
+  assert_eq!(got_obj.header("content-type"), Some("application/json"));
+  assert_eq!(got_obj.header("cache-control"), Some("no-store"));
+  assert_eq!(got_obj.header("content-disposition"), Some("inline"));
+  assert_eq!(got_obj.header("x-amz-tagging-count"), Some("2"));
+  assert_eq!(
+    got_obj.header("access-control-allow-origin"),
+    Some("https://app.example")
+  );
+
+  // Time conditionals: If-Modified-Since future -> 304; If-Unmodified-Since past -> 412.
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "GET",
+      "/cfg-bkt/a%20b%2Bc.txt",
+      creds,
+      &[("If-Modified-Since", "Wed, 01 Jan 2098 00:00:00 GMT")],
+      b""
+    )
+    .await
+    .status,
+    304
+  );
+  let precond = send_signed(
+    addr,
+    &host,
+    "GET",
+    "/cfg-bkt/a%20b%2Bc.txt",
+    creds,
+    &[("If-Unmodified-Since", "Thu, 01 Jan 1970 00:00:05 GMT")],
+    b"",
+  )
+  .await;
+  assert_s3_err(&precond, 412, "PreconditionFailed", "If-Unmodified-Since");
+
+  // CopyObject with x-amz-tagging-directive=REPLACE & ListObjectsV2 encoding-type=url + fetch-owner.
+  assert_eq!(
+    send_signed(
+      addr,
+      &host,
+      "PUT",
+      "/cfg-bkt/copied.txt",
+      creds,
+      &[
+        ("x-amz-copy-source", "/cfg-bkt/a%20b%2Bc.txt"),
+        ("x-amz-tagging-directive", "REPLACE"),
+        ("x-amz-tagging", "k=v"),
+      ],
+      b"",
+    )
+    .await
+    .status,
+    200
+  );
+  let copy_tags = send_signed(
+    addr,
+    &host,
+    "GET",
+    "/cfg-bkt/copied.txt?tagging",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
+  assert!(
+    copy_tags
+      .body_str()
+      .contains("<Key>k</Key><Value>v</Value>")
+  );
+  assert!(!copy_tags.body_str().contains("env"));
+
+  let lv2 = send_signed(
+    addr,
+    &host,
+    "GET",
+    "/cfg-bkt?list-type=2&encoding-type=url&fetch-owner=true",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
+  assert_eq!(lv2.status, 200);
+  assert!(lv2.body_str().contains("<EncodingType>url</EncodingType>"));
+  assert!(lv2.body_str().contains("<Key>a%20b%2Bc.txt</Key>"));
+  assert!(lv2.body_str().contains("<Owner><ID>tenant-"));
+
+  stop.trigger();
+  let _ = srv.await;
+  sleep(Duration::from_millis(10)).await;
+}

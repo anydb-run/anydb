@@ -1,0 +1,82 @@
+[package]
+name = "anydb_plugin"
+description = "Built-in pure-Rust PostgreSQL extensions plus native C-ABI discovery switch"
+keywords = ["database", "postgresql", "plugin", "extension"]
+categories = ["database"]
+version = "0.1.2"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["builtin_all"]
+all = ["builtin_all", "pg_abi"]
+builtin_all = [
+  "pg_trgm",
+  "pgcrypto",
+  "uuid_ossp",
+  "citext",
+  "unaccent",
+  "fuzzystrmatch",
+  "pgvector",
+  "hstore",
+  "pgext"
+]
+# The native C-ABI host lives in `anydb_pg_abi`; enabling this feature only
+# advertises native discovery to `builtin_plugin_set`.
+pg_abi = []
+pg_trgm = ["dep:ihash", "dep:zmij", "dep:byte_hex", "dep:crc32c_simd"]
+pgcrypto = [
+  "dep:aes",
+  "dep:blowfish",
+  "dep:byte_b64",
+  "dep:byte_hex",
+  "dep:cipher",
+  "dep:des",
+  "dep:flate2",
+  "dep:itoa",
+  "dep:pwhash",
+  "dep:sha2"
+]
+uuid_ossp = ["dep:uuid"]
+citext = ["dep:ihash"]
+unaccent = ["dep:ihash", "dep:unaccent_rule"]
+fuzzystrmatch = ["dep:ihash", "dep:phonetic_code", "dep:myers_dist"]
+pgvector = ["dep:anydb_tuple"]
+hstore = ["dep:ihash"]
+pgext = ["dep:anydb_int", "dep:anydb_hash", "dep:ihash"]
+
+[dependencies]
+aes = { workspace = true, optional = true }
+anydb_hash = { workspace = true, optional = true }
+anydb_int = { workspace = true, optional = true }
+anydb_plugin_core = { path = "../core" }
+anydb_spi_plugin.workspace = true
+anydb_spi_type.workspace = true
+anydb_tuple = { workspace = true, optional = true }
+blowfish = { workspace = true, optional = true }
+byte_b64 = { workspace = true, optional = true }
+byte_hex = { workspace = true, optional = true }
+cipher = { workspace = true, optional = true }
+crc32c_simd = { workspace = true, optional = true }
+des = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+ihash = { workspace = true, optional = true }
+itoa = { workspace = true, optional = true }
+myers_dist = { workspace = true, optional = true }
+phonetic_code = { workspace = true, optional = true }
+pwhash = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+unaccent_rule = { workspace = true, optional = true }
+uuid = { workspace = true, features = ["v4"], optional = true }
+zmij = { workspace = true, optional = true }
+
+[dev-dependencies]
+hio_sync.workspace = true
+ihash.workspace = true
+uuid = { workspace = true, features = ["v4"] }

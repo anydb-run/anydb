@@ -1,0 +1,711 @@
+//! Engine construction and core runtime plumbing.
+
+use core::{cell::Cell, time::Duration};
+use std::{env, fs, path::PathBuf, process};
+
+use anydb_base::{MetaUsageCtx, random_fill};
+use anydb_ddl::SafePointFloorHook;
+use anydb_exec::parallel::ParallelClient;
+use anydb_net::{PID_CORE_MAX, PID_NODE_MASK};
+use anydb_plan::plan_cache::shared_plan_cache_bytes;
+use anydb_spi_tenant::TenantPlaneSpi;
+use anydb_spi_type::{EngineId, KeyspaceLayout, KeyspaceSlot};
+use anydb_usage::LocalMetaUsageMap;
+
+#[cfg(feature = "cron")]
+use super::cron::{EngineCron, register_plugin as register_cron_plugin};
+use super::{
+  auth::{self as auth_engine, EngineAuth},
+  catalog_view::{CatalogSnapCache, StatsTableCache, SysViewSnapCache},
+  core_state::CoreState,
+  dns::{EngineDns, register_plugin as register_dns_plugin},
+  mail::{EngineMail, register_plugin as register_mail_plugin},
+  plane::{IDLE_DB_CACHE_CAP, IdleDbTracker, PLAN_CACHE_BYTE_CAP},
+  s3::{EngineS3, register_plugin as register_s3_plugin},
+  tls_cert::{EngineTlsCert, register_plugin as register_tls_cert_plugin},
+  trigger::{EngineTrigger, register_plugin as register_trigger_plugin},
+  *,
+};
+use crate::{
+  cdc_feed::CdcOpen,
+  config::DEFAULT_ADVISORY_RENEW_MS,
+  instance::watermark::NodeWatermarkBoard,
+  sql::{COMPUTE_OFFLOAD_SLOT_CNT, CachedPlanEntry, ComputeSlots},
+  static_rel::StaticSchemaRegistry,
+};
+
+thread_local! {
+  /// Per-thread sequence isolating spill directories of sibling engine instances.
+  static EXEC_SPILL_SEQ: Cell<u64> = const { Cell::new(1) };
+}
+
+/// Creates and validates the per-instance spill directory during engine assembly.
+///
+/// The directory lives under the configured data directory when present, and
+/// otherwise under the system temporary directory. Its name embeds the process,
+/// node, core, a per-thread sequence and a random suffix so multiple instances
+/// never share one spill root. A directory creation or write-probe failure is
+/// reported instead of being deferred to the first operator that spills.
+fn prepare_exec_spill_dir(cfg: &AnyDbConfig, node_id: NodeId, core_id: usize) -> Result<PathBuf> {
+  let seq = EXEC_SPILL_SEQ.with(|seq| {
+    let value = seq.get();
+    seq.set(value.wrapping_add(1));
+    value
+  });
+  let mut suffix = [0_u8; 8];
+  random_fill(&mut suffix)
+    .map_err(|err| Error::runtime(format!("cannot seed executor spill directory name: {err}")))?;
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let mut suffix_hex = String::with_capacity(suffix.len() * 2);
+  for byte in suffix {
+    suffix_hex.push(char::from(HEX[usize::from(byte >> 4)]));
+    suffix_hex.push(char::from(HEX[usize::from(byte & 0x0f)]));
+  }
+  let root = cfg.shared.data_dir.clone().unwrap_or_else(env::temp_dir);
+  let dir = root.join(format!(
+    "anydb-spill-{}-{}-{core_id}-{seq}-{suffix_hex}",
+    process::id(),
+    node_id.get()
+  ));
+  fs::create_dir_all(&dir).map_err(|err| {
+    Error::runtime(format!(
+      "cannot create executor spill directory {}: {err}",
+      dir.display()
+    ))
+  })?;
+  // A write probe catches a read-only or full filesystem before any statement
+  // relies on spilling into this directory.
+  let probe = dir.join(format!(".anydb-spill-probe-{}-{seq}", process::id()));
+  fs::write(&probe, b"").map_err(|err| {
+    Error::runtime(format!(
+      "executor spill directory {} is not writable: {err}",
+      dir.display()
+    ))
+  })?;
+  fs::remove_file(&probe).map_err(|err| {
+    Error::runtime(format!(
+      "cannot remove executor spill probe {}: {err}",
+      probe.display()
+    ))
+  })?;
+  Ok(dir)
+}
+
+/// The data client may share the system backend. Explicit codecs always travel together.
+struct Planes<B> {
+  backend: B,
+  sys: Option<B>,
+  codecs: Option<(KeyspaceCodec, KeyspaceCodec)>,
+}
+
+/// Builds the node-local schema proof and the process-unique lease owner.
+///
+/// The caller supplies a non-zero [`NodeId`], so the validator is always
+/// available without an `unwrap` or a panic path.
+fn node_proof(node_id: NodeId) -> Rc<SchemaValidator> {
+  let owner_id = LeaseOwnerId::new(node_owner_raw_of(node_id));
+  Rc::new(SchemaValidator::new(node_id, owner_id))
+}
+
+/// Deterministic lease owner bytes of one node identity.
+///
+/// The catalog's advisory reaper decodes the node id from bytes `0..4` and the
+/// worker core from bytes `4..8`, so both stay in the 32-bit wire form.
+fn node_owner_raw_of(node_id: NodeId) -> [u8; 16] {
+  let mut raw = [0_u8; 16];
+  raw[..4].copy_from_slice(&node_id_wire(node_id).to_be_bytes());
+  raw
+}
+
+/// Deterministic lease owner bytes of one worker core inside a compute node.
+///
+/// Core `0` matches [`node_owner_raw_of`], which is the owner recorded on
+/// `SYS_NODE_LEASE`; worker cores `1..=N` carry their core index in bytes
+/// `4..8` so sibling cores on the same compute node exclude each other on
+/// durable advisory locks while remaining tied to the parent node's lease.
+fn core_owner_raw_of(node_id: NodeId, core_id: u32) -> [u8; 16] {
+  let mut raw = node_owner_raw_of(node_id);
+  raw[4..8].copy_from_slice(&core_id.to_be_bytes());
+  raw
+}
+
+impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> {
+  /// Bind the PostgreSQL catalog and the organization directory to distinct clients.
+  pub fn from_backends_with_plane(
+    backend: B,
+    sys: B,
+    plane: Rc<P>,
+    cfg: &AnyDbConfig,
+  ) -> Result<Self> {
+    Self::from_parts(
+      Planes {
+        backend,
+        sys: Some(sys),
+        codecs: None,
+      },
+      plane,
+      cfg,
+      1,
+      0,
+      Rc::new(MeshLockWake::new()?),
+    )
+  }
+
+  /// Bind the PostgreSQL catalog and organization directory with explicit keyspaces.
+  pub fn from_backends_with_keyspace_and_plane(
+    backend: B,
+    keyspace: KeyspaceCodec,
+    sys: B,
+    sys_keyspace: KeyspaceCodec,
+    plane: Rc<P>,
+    cfg: &AnyDbConfig,
+  ) -> Result<Self> {
+    Self::from_parts(
+      Planes {
+        backend,
+        sys: Some(sys),
+        codecs: Some((keyspace, sys_keyspace)),
+      },
+      plane,
+      cfg,
+      1,
+      0,
+      Rc::new(MeshLockWake::new()?),
+    )
+  }
+
+  /// Builds one engine over an injected static backend and tenant plane.
+  ///
+  /// The constructor never inspects a storage enum: catalog, auto-increment,
+  /// advisory locks and the timestamp source all come from `backend`. The
+  /// caller owns any CDC factory and passes it to the handles that need it.
+  ///
+  /// # Errors
+  ///
+  /// Returns a catalog, auto-increment or advisory construction failure.
+  pub fn from_backend_with_plane(backend: B, plane: Rc<P>, cfg: &AnyDbConfig) -> Result<Self> {
+    Self::from_backend_with_wake_and_plane(backend, plane, cfg, 1, Rc::new(MeshLockWake::new()?))
+  }
+
+  /// Builds one engine over an injected static backend with an explicit keyspace.
+  ///
+  /// # Errors
+  ///
+  /// Returns a catalog, auto-increment or advisory construction failure.
+  pub fn from_backend_with_keyspace_and_plane(
+    backend: B,
+    keyspace: KeyspaceCodec,
+    plane: Rc<P>,
+    cfg: &AnyDbConfig,
+  ) -> Result<Self> {
+    Self::from_parts(
+      Planes {
+        backend,
+        sys: None,
+        codecs: Some((keyspace.clone(), keyspace)),
+      },
+      plane,
+      cfg,
+      1,
+      0,
+      Rc::new(MeshLockWake::new()?),
+    )
+  }
+
+  /// Builds one engine over an injected static backend bound to `(node_id, core_id)`.
+  ///
+  /// # Errors
+  ///
+  /// Returns a catalog, auto-increment or advisory construction failure.
+  pub fn from_backend_for_core_with_plane(
+    backend: B,
+    plane: Rc<P>,
+    cfg: &AnyDbConfig,
+    node_id: u32,
+    core_id: usize,
+  ) -> Result<Self> {
+    Self::from_parts(
+      Planes {
+        backend,
+        sys: None,
+        codecs: None,
+      },
+      plane,
+      cfg,
+      node_id,
+      core_id,
+      Rc::new(MeshLockWake::new()?),
+    )
+  }
+
+  /// Builds one engine over an injected static backend with an explicit node
+  /// identity and advisory release signal.
+  ///
+  /// Two contexts sharing one storage cluster use distinct node identities and
+  /// either a shared signal (sibling cores of one process) or a fresh one (two
+  /// independent compute nodes).
+  ///
+  /// # Errors
+  ///
+  /// Returns a catalog, auto-increment or advisory construction failure.
+  pub fn from_backend_with_wake_and_plane(
+    backend: B,
+    plane: Rc<P>,
+    cfg: &AnyDbConfig,
+    node_id: u32,
+    lock_wake: Rc<MeshLockWake>,
+  ) -> Result<Self> {
+    Self::from_parts(
+      Planes {
+        backend,
+        sys: None,
+        codecs: None,
+      },
+      plane,
+      cfg,
+      node_id,
+      0,
+      lock_wake,
+    )
+  }
+
+  /// Builds one engine over an injected static backend with an explicit keyspace,
+  /// node identity, and advisory release signal.
+  pub fn from_backend_with_keyspace_wake_and_plane(
+    backend: B,
+    keyspace: KeyspaceCodec,
+    plane: Rc<P>,
+    cfg: &AnyDbConfig,
+    node_id: u32,
+    lock_wake: Rc<MeshLockWake>,
+  ) -> Result<Self> {
+    Self::from_parts(
+      Planes {
+        backend,
+        sys: None,
+        codecs: Some((keyspace.clone(), keyspace)),
+      },
+      plane,
+      cfg,
+      node_id,
+      0,
+      lock_wake,
+    )
+  }
+
+  /// Current active KV backend.
+  #[inline]
+  pub fn kv_backend(&self) -> B {
+    self.backend.clone()
+  }
+
+  /// Control-plane KV backend of this core.
+  #[inline]
+  pub fn sys_kv_backend(&self) -> B {
+    self.store.sys_backend.clone()
+  }
+
+  /// Advisory release signal shared by the sibling cores of this process.
+  #[inline]
+  #[must_use]
+  pub fn lock_wake(&self) -> Rc<MeshLockWake> {
+    Rc::clone(&self.cluster.lock_wake)
+  }
+
+  /// Opens one replication backend sharing this core's safe-point barrier plane.
+  #[must_use]
+  pub fn repl_backend_with<S: CdcOpen<B>>(
+    &self,
+    org_id: u64,
+    db_id: u64,
+  ) -> EmbedReplBackend<B, S> {
+    self.repl_backend_with_safe_point(org_id, db_id, Rc::clone(&self.runtime.safe_point))
+  }
+
+  /// Opens one replication backend bound to an explicit safe-point barrier plane.
+  #[must_use]
+  pub fn repl_backend_with_safe_point<S: CdcOpen<B>>(
+    &self,
+    org_id: u64,
+    db_id: u64,
+    safe_point: Rc<SafePointSet>,
+  ) -> EmbedReplBackend<B, S> {
+    EmbedReplBackend::new(
+      self.backend.clone(),
+      self.store.keyspace.clone(),
+      Rc::clone(&self.catalog.kv),
+      org_id,
+      db_id,
+      safe_point,
+    )
+    .with_dir(Rc::clone(&self.catalog.dir))
+  }
+
+  /// Opens one independent system transaction on this core's storage.
+  ///
+  /// Used for auxiliary work such as GIN index maintenance that must become
+  /// durable after the user transaction commits without joining it. The
+  /// auxiliary transaction inherits the caller's statement budget so index
+  /// maintenance cannot outlive the user-visible deadline.
+  ///
+  /// # Errors
+  ///
+  /// Returns the transaction-begin failure.
+  pub async fn begin_aux_txn(&self, budget: TimeoutBudget) -> Result<SqlTxn<B>> {
+    self.begin_aux_txn_with_owner(budget, None).await
+  }
+
+  /// Opens one independent system transaction assigned to a durable owner.
+  ///
+  /// # Errors
+  ///
+  /// Returns the transaction-begin failure.
+  pub async fn begin_aux_txn_with_owner(
+    &self,
+    budget: TimeoutBudget,
+    owner: Option<u64>,
+  ) -> Result<SqlTxn<B>> {
+    let cfg = SqlTxnCfg::new()
+      .with_keyspace_id(self.store.keyspace.id())
+      .with_budget(budget)
+      .with_owner(owner);
+    let mut txn = SqlTxn::begin(self.backend.clone(), cfg).await?;
+    self.attach_schema_validator(&mut txn);
+    Ok(txn)
+  }
+
+  /// Opens one auxiliary write transaction bound to `(org_id, db_id)` with its
+  /// write transaction identifier materialized.
+  ///
+  /// # Errors
+  ///
+  /// Returns the transaction-begin or write-xid initialization failure.
+  pub async fn begin_aux_txn_for_db(
+    &self,
+    _org_id: OrgId,
+    _db_id: DatabaseId,
+    budget: TimeoutBudget,
+    owner: Option<u64>,
+  ) -> Result<SqlTxn<B>> {
+    let mut txn = self.begin_aux_txn_with_owner(budget, owner).await?;
+    txn.ensure_write_xid().await?;
+    Ok(txn)
+  }
+
+  /// Replaces the core's plugin configuration from a Rust [`PluginSet`].
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if an auto-installed plugin fails initialization.
+  pub fn apply_plugin_set(&self, set: &PluginSet) -> Result<()> {
+    let mut fresh = PluginRegistry::new();
+    set
+      .populate(&mut fresh)
+      .map_err(|err| Error::Config(Box::new(err.to_string())))?;
+    #[cfg(feature = "cron")]
+    register_cron_plugin(&mut fresh, &self.cron)?;
+    register_mail_plugin(&mut fresh, &self.mail)?;
+    auth_engine::register_plugin(&mut fresh, &self.auth)?;
+    register_s3_plugin(&mut fresh, &self.s3)?;
+    register_tls_cert_plugin(&mut fresh, &self.tls_cert)?;
+    register_trigger_plugin(&mut fresh, &self.trigger)?;
+    register_dns_plugin(&mut fresh, &self.dns)?;
+    *self.plugin.reg.borrow_mut() = fresh;
+    self.plugin.host.configure_from_set(set);
+    self.plugin.host.bump_epoch();
+    Ok(())
+  }
+
+  /// Queue of dropped physical ranges awaiting safe-point destruction.
+  #[inline]
+  pub const fn gc_queue(&self) -> &RefCell<GcQueue> {
+    &self.runtime.gc_queue
+  }
+
+  /// Assembles one context from a resolved backend and optional real planes.
+  fn from_parts(
+    planes: Planes<B>,
+    plane: Rc<P>,
+    cfg: &AnyDbConfig,
+    node_id: u32,
+    core_id: usize,
+    lock_wake: Rc<MeshLockWake>,
+  ) -> Result<Self> {
+    let Planes {
+      backend,
+      sys,
+      codecs,
+    } = planes;
+    // The node identity is 32-bit; only its pid projection must be non-zero.
+    if node_id & PID_NODE_MASK == 0 {
+      return Err(Error::Config(Box::new(String::from(
+        "node id must leave a non-zero wire node projection",
+      ))));
+    }
+    if core_id > PID_CORE_MAX {
+      return Err(Error::Config(Box::new(String::from(
+        "core id must stay inside the wire core field",
+      ))));
+    }
+    let node_id = NodeId::new(u64::from(node_id))
+      .ok_or_else(|| Error::Config(Box::new(String::from("node id must be non-zero"))))?;
+    let spill_dir = prepare_exec_spill_dir(cfg, node_id, core_id)?;
+    let (keyspace, sys_keyspace) = if let Some(pair) = codecs {
+      pair
+    } else {
+      let layout = KeyspaceLayout::new(cfg.keyspace_prefix())
+        .map_err(|err| Error::Config(Box::new(format!("invalid keyspace prefix: {err}"))))?;
+      let id = |n| KeyspaceId::new(n).map_err(|err| Error::Config(Box::new(err.to_string())));
+      let data = KeyspaceCodec::new(
+        id(if sys.is_some() { 2 } else { 1 })?,
+        &layout.name_for(KeyspaceSlot::Engine(EngineId::PG)),
+      );
+      let system = if sys.is_some() {
+        KeyspaceCodec::new(id(1)?, &layout.name_for(KeyspaceSlot::Sys))
+      } else {
+        data.clone()
+      };
+      (data, system)
+    };
+    let split_system = sys.is_some();
+    let sys_backend = sys.unwrap_or_else(|| backend.clone());
+    let static_rel = StaticSchemaRegistry::new(&[]);
+    let rel_catalog = KvRelEngine::new(sys_backend.clone());
+    static_rel.mount_into_rel_engine(&rel_catalog);
+    // The user auto-increment cache and the identifier allocators all share the
+    // control-plane keyspace, matching the online DDL executor's allocator.
+    let meta_usage = MetaUsageCtx::new();
+    let catalog = Rc::new(Catalog::with_meta_usage(
+      backend.clone(),
+      meta_usage.clone(),
+    )?);
+    let auto_id = Rc::new(AutoIdCache::new(bounded_auto_id(sys_backend.clone(), cfg)?));
+    let sys_id = Rc::new(
+      SysIdAllocator::new(KvAutoIdStore::new(sys_backend.clone()), cfg.autoid)
+        .map_err(Error::from)?,
+    );
+    let tso = EmbedTso::new(backend.clone());
+    let mail = EngineMail::new(sys_backend.clone(), rel_catalog.clone(), split_system);
+    let auth = EngineAuth::new(Rc::clone(&plane));
+    let s3 = EngineS3::new(rel_catalog.clone());
+    let tls_cert = EngineTlsCert::new(rel_catalog.clone());
+    let trigger = EngineTrigger::new(rel_catalog.clone());
+    let dns = EngineDns::new(rel_catalog.clone());
+    #[cfg(feature = "cron")]
+    let cron = EngineCron::new(sys_backend.clone(), rel_catalog.clone(), split_system);
+    let (plugin_reg, plugin_host) = init_plugin_set(BuiltinControlPlugins {
+      #[cfg(feature = "cron")]
+      cron: &cron,
+      mail: &mail,
+      auth: &auth,
+      s3: &s3,
+      tls_cert: &tls_cert,
+      trigger: &trigger,
+      dns: &dns,
+    })?;
+    let schema_validator = node_proof(node_id);
+    // The core id was validated against the wire core field above, so the
+    // narrowing cast is exact.
+    let advisory_owner = LeaseOwnerId::new(core_owner_raw_of(node_id, core_id as u32));
+    let advisory = Rc::new(AdvisoryLockManager::from_shared_opt(
+      Rc::clone(&catalog),
+      Some(schema_validator.node_id()),
+      advisory_owner,
+      ADVISORY_LOCK_TTL_MS,
+    ));
+    let plugin = PluginPlane {
+      reg: plugin_reg,
+      host: plugin_host,
+      node_cfg: cfg.shared.plugin,
+      compute_slots: Rc::new(ComputeSlots::new(COMPUTE_OFFLOAD_SLOT_CNT)),
+    };
+    let catalog = CatalogPlane {
+      kv: catalog,
+      dir: Rc::new(RefCell::new(OrgCatalog::default())),
+      rel_catalog,
+      tenant_plane: plane,
+      static_rel: RefCell::new(static_rel),
+      acl: RefCell::new(PgAclState::default()),
+      auto_id,
+      sys_id,
+      stats_cache: StatsTableCache::new()
+        .map_err(|err| Error::Config(Box::new(err.to_string())))?,
+      catalog_snap_cache: CatalogSnapCache::new()
+        .map_err(|err| Error::Config(Box::new(err.to_string())))?,
+      sysview_snap_cache: SysViewSnapCache::new()
+        .map_err(|err| Error::Config(Box::new(err.to_string())))?,
+      table_store: RefCell::new(HashMap::default()),
+      ddl_exec: RefCell::new(None),
+      sequence: Rc::new(RefCell::new(SequenceState::new())),
+    };
+    let store = StorePlane {
+      split_system,
+      sys_backend,
+      sys_keyspace,
+      keyspace: keyspace.clone(),
+      tso,
+    };
+    let cluster = ClusterPlane {
+      core_id: Cell::new(core_id),
+      advisory,
+      lock_wake,
+      advisory_activity: Rc::new(Notify::new()),
+      advisory_renew_interval: Duration::from_millis(if cfg.advisory_renew_interval_ms == 0 {
+        DEFAULT_ADVISORY_RENEW_MS
+      } else {
+        cfg.advisory_renew_interval_ms
+      }),
+      session_drop_wake: Rc::new(Notify::new()),
+      cluster_view: RefCell::new(ClusterViewState::default()),
+      signal_li: Rc::new(RefCell::new(Vec::new())),
+      activity_map: RefCell::new(HashMap::default()),
+      cancel_map: RefCell::new(HashMap::default()),
+      cancel_reason_map: RefCell::new(HashMap::default()),
+      local_abort_hook: RefCell::new(HashMap::default()),
+      peer_db_hook: RefCell::new(None),
+      sub_abort: Rc::new(RefCell::new(HashMap::default())),
+      revoke_committed_tso: RefCell::new(HashMap::default()),
+      revoke_disconnected_tso: RefCell::new(HashMap::default()),
+      revoke_gap_floor: Cell::new(0),
+      revoke_gap_open: Cell::new(false),
+      tenant_cdc_pending: Cell::new(false),
+      conn_slot_map: RefCell::new(HashMap::default()),
+      table_locks: RefCell::new(EngineTableLocks::default()),
+    };
+    let watermark = Rc::new(NodeWatermarkBoard::default());
+    let hook_watermark = Rc::downgrade(&watermark);
+    let hook: SafePointFloorHook = Rc::new(move |floor| {
+      if let Some(board) = hook_watermark.upgrade() {
+        board.set_safe_point_floor(floor);
+      }
+    });
+    let safe_point = Rc::new(SafePointSet::with_floor_hook(hook));
+    safe_point.register(store.keyspace.id().get());
+    if store.sys_keyspace.id() != store.keyspace.id() {
+      safe_point.register(store.sys_keyspace.id().get());
+    }
+    let runtime = RuntimePlane {
+      plan_cache: shared_plan_cache_bytes(PLAN_CACHE_BYTE_CAP, CachedPlanEntry::heap_bytes)
+        .map_err(|err| Error::Config(Box::new(err.to_string())))?,
+      plan_cache_gen: Cell::new(0),
+      org_plan_gen: RefCell::new(HashMap::default()),
+      db_plan_gen: RefCell::new(HashMap::default()),
+      work_mem: cfg.shared.work_mem,
+      default_org_timeout: cfg.default_org_timeout,
+      on_conflict_defer_autoid: cfg.on_conflict_defer_autoid,
+      enable_rc_check_ts: cfg.shared.enable_rc_check_ts,
+      usage_sink: RefCell::new(None),
+      local_usage: Default::default(),
+      local_meta: RefCell::new(LocalMetaUsageMap::new()),
+      meta_backpressured: Cell::new(false),
+      meta_usage,
+      usage_committed: RefCell::new(BTreeMap::new()),
+      gc_queue: RefCell::new(GcQueue::new()),
+      safe_point,
+    };
+    let lease = LeasePlane {
+      schema_validator,
+      watermark,
+      applied_control_ts: Cell::new(0),
+      last_node_lease_ms: Cell::new(0),
+      last_node_lease_ver: Cell::new(0),
+      last_node_lease_oldest: Cell::new(0),
+      tso_wall_offset_ms: Cell::new(0),
+      active_txn_ts: RefCell::new(HashMap::default()),
+    };
+    let inval = InvalPlane {
+      inv_tx: RefCell::new(None),
+      inv_overflow: Cell::new(false),
+      db_state: RefCell::new(HashMap::default()),
+      idle_db: RefCell::new(IdleDbTracker::new(IDLE_DB_CACHE_CAP)),
+      org_cache: RefCell::new(org_cache::OrgAuthCache::new(
+        cfg.org_cache_max_entry_cnt,
+        cfg.org_cache_max_byte_cnt,
+      )),
+      org_interest: RefCell::new(org_interest::OrgInterestState::default()),
+    };
+    Ok(Self {
+      node_id,
+      backend,
+      metric: Rc::new(RuntimeMetric::new()),
+      tier2: Tier2State::new(),
+      catalog,
+      store,
+      cluster,
+      runtime,
+      lease,
+      core: Rc::new(CoreState::default()),
+      inval,
+      plugin,
+      #[cfg(feature = "cron")]
+      cron,
+      mail,
+      auth,
+      s3,
+      tls_cert,
+      trigger,
+      dns,
+      parallel: RefCell::new(None),
+      sub_reconcile_gen: Rc::new(Cell::new(0)),
+      spill_dir,
+    })
+  }
+
+  /// Replaces this core's runtime metrics handle so server `/metrics` and the
+  /// engine share one counter set.
+  #[must_use]
+  pub fn with_runtime_metric(mut self, metric: Rc<RuntimeMetric>) -> Self {
+    self.metric = metric;
+    self
+  }
+
+  /// Installs this core's cross-core query scheduler client.
+  pub fn install_parallel_client(&self, client: Rc<ParallelClient>) {
+    *self.parallel.borrow_mut() = Some(client);
+  }
+
+  /// Borrows this core's cross-core query scheduler client, when present.
+  #[inline]
+  pub fn parallel_client(&self) -> Option<Rc<ParallelClient>> {
+    self.parallel.borrow().as_ref().cloned()
+  }
+
+  /// Rewinds sequence, cron, mail, auth and S3 replay cursors to the active frame start.
+  pub(crate) fn reset_eval_cursor(&self, sequence: &Rc<RefCell<anydb_pg_sysview::SequenceState>>) {
+    sequence.borrow_mut().reset_eval_cursor();
+    let key = Rc::as_ptr(sequence) as usize as u64;
+    #[cfg(feature = "cron")]
+    self.cron.reset_eval_cursor(key);
+    self.mail.reset_eval_cursor(key);
+    self.auth.reset_eval_cursor(key);
+    self.s3.reset_eval_cursor(key);
+    self.tls_cert.reset_eval_cursor(key);
+    self.trigger.reset_eval_cursor(key);
+    self.dns.reset_eval_cursor(key);
+  }
+
+  /// Rewinds sequence cursor and drops rolled-back replay replies in the active frame.
+  pub(crate) fn rollback_eval_cursor(
+    &self,
+    sequence: &Rc<RefCell<anydb_pg_sysview::SequenceState>>,
+  ) {
+    sequence.borrow_mut().reset_eval_cursor();
+    let key = Rc::as_ptr(sequence) as usize as u64;
+    #[cfg(feature = "cron")]
+    self.cron.rollback_eval_cursor(key);
+    self.mail.rollback_eval_cursor(key);
+    self.auth.rollback_eval_cursor(key);
+    self.s3.rollback_eval_cursor(key);
+    self.tls_cert.rollback_eval_cursor(key);
+    self.trigger.rollback_eval_cursor(key);
+    self.dns.rollback_eval_cursor(key);
+  }
+}
+
+/// Builds one bounded auto-increment cache over `backend`.
+fn bounded_auto_id<B: KvStore + Clone + 'static>(
+  backend: B,
+  cfg: &AnyDbConfig,
+) -> Result<BoundedAutoIdCache<KvAutoIdStore<B>>> {
+  BoundedAutoIdCache::new(KvAutoIdStore::new(backend), cfg.autoid).map_err(Error::from)
+}

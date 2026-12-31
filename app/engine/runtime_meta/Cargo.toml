@@ -1,0 +1,25 @@
+[package]
+name = "anydb_runtime_meta"
+description = "Lightweight protocol-neutral runtime configuration, metrics and node identity primitives"
+keywords = ["anydb", "runtime", "config", "metrics", "thread-per-core"]
+categories = ["database", "config"]
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+anydb_spi_type.workspace = true
+hio_conn.workspace = true
+mapped_cidr.workspace = true
+serde = { workspace = true, features = ["derive"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_nt.workspace = true

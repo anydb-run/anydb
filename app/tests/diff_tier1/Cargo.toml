@@ -1,0 +1,46 @@
+[package]
+name = "anydb_diff_tier1"
+description = "PostgreSQL 19.0 Differential Oracle Tier-1 and Self-Diff Verification Suite"
+version = "0.1.1"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+anydb_pg_proto.workspace = true
+anydb_pg_engine = { workspace = true, features = ["builtin_all", "pg_abi"] }
+hio_sync.workspace = true
+
+[dev-dependencies]
+hio = { workspace = true, features = ["mock"] }
+
+anydb_mock_kv.workspace = true
+
+anydb_autoid.workspace = true
+anydb_catalog.workspace = true
+anydb_exec.workspace = true
+anydb_index = { workspace = true, features = ["expr-index"] }
+anydb_net.workspace = true
+anydb_pg_err = { workspace = true, features = ["errmsg-lookup"] }
+anydb_pg_net.workspace = true
+anydb_pg_parser.workspace = true
+anydb_pg_repl.workspace = true
+anydb_pg_server.workspace = true
+anydb_plan.workspace = true
+anydb_spi_tenant.workspace = true
+anydb_spi_kv.workspace = true
+anydb_spi_type.workspace = true
+anydb_sql_dialect.workspace = true
+anydb_store = { workspace = true, features = ["expr-index"] }
+anydb_tenant.workspace = true
+anydb_pg_binder.workspace = true
+anydb_sql_ir.workspace = true
+hio_conn.workspace = true
+hio_exec.workspace = true

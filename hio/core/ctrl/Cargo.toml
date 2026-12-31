@@ -1,0 +1,86 @@
+
+[package]
+version = "0.1.1"
+readme = "README.md"
+name = "hio_ctrl"
+description = "Single-core async control primitives for hio: jittered exponential backoff, sliding-window rate limiter, deadline checks, single-flight coalescing, and racing a future against an abort signal and a deadline"
+keywords = ["async", "backoff", "rate-limit", "singleflight", "single-threaded"]
+categories = ["asynchronous", "concurrency"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+rt = ["dep:hio_exec", "dep:hio_sync"]
+
+[dependencies]
+fastrand = "2.5.0"
+ihash = { version = "0.3.1", path = "../../../alg/hash/ihash" }
+thiserror = "2.0.21"
+
+[dependencies.crypto_base]
+version = "0.1.0"
+path = "../../../alg/hash/crypto_base"
+
+[dependencies.hio_exec]
+path = "../exec"
+version = "0.2.4"
+optional = true
+
+[dependencies.hio_sync]
+path = "../sync"
+version = "0.2.2"
+optional = true
+
+[dependencies.hio_trait]
+path = "../trait"
+version = "0.2.2"
+
+[dev-dependencies.hio_exec]
+path = "../exec"
+version = "0.2.4"
+
+[dev-dependencies.hio_sync]
+path = "../sync"
+version = "0.2.2"
+
+[dev-dependencies.hio_mock]
+path = "../mock"
+version = "0.2.2"
+
+[dev-dependencies.hio_test_support]
+path = "../test/test_support"
+version = "0.1.0"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "ctrl"
+harness = false
+required-features = ["rt"]
+
+[[example]]
+name = "guard"
+required-features = ["rt"]
+
+[[test]]
+name = "guard"
+required-features = ["rt"]
+
+[[test]]
+name = "hg1_34"
+required-features = ["rt"]

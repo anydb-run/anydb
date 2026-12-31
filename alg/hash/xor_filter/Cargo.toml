@@ -1,0 +1,49 @@
+
+[package]
+name = "xor_filter"
+description = "Static Binary Fuse, fast cache-line Bloom, Ribbon and prefix-range filters"
+keywords = ["binary-fuse", "filter", "no-std", "database", "sst"]
+categories = ["data-structures", "no-std"]
+version = "0.2.4"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage = "https://atomgit.com/anydb/alg-hash/blob/main/xor_filter/README.md"
+
+[lints]
+workspace = true
+
+[features]
+# `std` enables runtime CPU feature detection via `fearless_simd`. The portable
+# fallback is always available for `no_std` builds.
+default = ["std"]
+std = ["fearless_simd/std"]
+
+[[bench]]
+name = "iai"
+harness = false
+
+[[bench]]
+name = "filter"
+harness = false
+
+[[bench]]
+name = "simd"
+harness = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+rustc-args = ["-C", "target-feature=+aes"]
+
+[dependencies]
+fearless_simd = { version = "1.4.0", default-features = false }
+ihash = { version = "0.3.1", path = "../ihash", default-features = false }
+libm = "0.2.16"
+thiserror = { version = "2", default-features = false }
+
+[dev-dependencies]
+criterion = "0.8"
+iai-callgrind = "0.16.2"
+xorf = "0.13"
+xorfilter-rs = "0.5.1"

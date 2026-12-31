@@ -1,0 +1,135 @@
+import { expect, test } from 'bun:test'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import topoCheck from './topoCheck.js'
+
+const put = (root, rel, content) => {
+  const full = join(root, rel)
+  mkdirSync(dirname(full), { recursive: true })
+  writeFileSync(full, content)
+}
+
+const withTempRoot = (fn) => {
+  const dir = mkdtempSync(join(tmpdir(), 'anydb-topo-check-'))
+  try {
+    fn(dir)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+test('detects cycles, R01 reverse-layer, cross-frontend, and hio facade violations', () => {
+  withTempRoot((dir) => {
+    put(dir, 'hio/Cargo.toml', '[package]\nname = "hio"\n')
+    put(dir, 'hio/src/lib.rs', 'pub fn init() {}\n')
+
+    put(
+      dir,
+      'hio/net/bad/Cargo.toml',
+      '[package]\nname = "hio_bad"\n[dependencies]\nhio = { path = "../.." }\n'
+    )
+    put(dir, 'hio/net/bad/src/lib.rs', 'pub fn b() {}\n')
+
+    put(
+      dir,
+      'hio/bench/ok/Cargo.toml',
+      '[package]\nname = "hio_bench_ok"\n[dependencies]\nhio = { path = "../.." }\n'
+    )
+    put(dir, 'hio/bench/ok/src/main.rs', 'fn main() {}\n')
+
+    put(
+      dir,
+      'kv/a/Cargo.toml',
+      '[package]\nname = "kv_a"\n[dependencies]\nkv_b = { path = "../b" }\n'
+    )
+    put(dir, 'kv/a/src/lib.rs', 'pub fn a() {}\n')
+
+    put(
+      dir,
+      'kv/b/Cargo.toml',
+      '[package]\nname = "kv_b"\n[dependencies]\nkv_a = { path = "../a" }\n'
+    )
+    put(dir, 'kv/b/src/lib.rs', 'pub fn b() {}\n')
+
+    put(dir, 'db/pg/srv/Cargo.toml', '[package]\nname = "pg_srv"\n')
+    put(dir, 'db/pg/srv/src/lib.rs', 'pub fn p() {}\n')
+
+    put(
+      dir,
+      'db/valkey/srv/Cargo.toml',
+      '[package]\nname = "valkey_srv"\n[dependencies]\npg_srv = { path = "../../pg/srv" }\n'
+    )
+    put(dir, 'db/valkey/srv/src/lib.rs', 'pub fn v() {}\n')
+
+    put(
+      dir,
+      'alg/hash/low/Cargo.toml',
+      '[package]\nname = "alg_low"\n[dependencies]\nkv_a = { path = "../../../kv/a" }\n'
+    )
+    put(dir, 'alg/hash/low/src/lib.rs', 'pub fn l() {}\n')
+
+    const res = topoCheck(dir)
+    expect(res.parse_errors).toEqual([])
+    expect(res.cycles).toEqual([['kv/a', 'kv/b']])
+    expect(res.facade_violations).toEqual([
+      {
+        kind: 'facade_hio_dep',
+        from: 'hio/net/bad',
+        to: 'hio',
+        detail: 'hio_bad 依赖门面 hio'
+      }
+    ])
+    expect(res.violations.some((v) => v.kind === 'cross_frontend' && v.from === 'db/valkey/srv')).toBe(true)
+    expect(res.violations.some((v) => v.kind === 'reverse_layer' && v.from === 'alg/hash/low')).toBe(true)
+  })
+})
+
+test('detects uncompiled orphan .rs files while honoring mod, #[path], cfg_attr, inline mod, and include!', () => {
+  withTempRoot((dir) => {
+    put(dir, 'app/srv/Cargo.toml', '[package]\nname = "srv"\n')
+    put(
+      dir,
+      'app/srv/src/lib.rs',
+      `mod used;
+#[path = "custom_dir/alt.rs"]
+mod alt;
+#[cfg_attr(unix, path = "unix_sys.rs")]
+mod sys;
+mod outer {
+  pub mod inner;
+}
+include!("gen.rs");
+// mod commented_out;
+const S: &str = "mod in_string;";
+`
+    )
+    put(dir, 'app/srv/src/used.rs', 'pub fn u() {}\n')
+    put(dir, 'app/srv/src/custom_dir/alt.rs', 'pub fn a() {}\n')
+    put(dir, 'app/srv/src/unix_sys.rs', 'pub fn s() {}\n')
+    put(dir, 'app/srv/src/outer/inner.rs', 'pub fn i() {}\n')
+    put(dir, 'app/srv/src/gen.rs', 'pub const G: usize = 1;\n')
+    put(dir, 'app/srv/src/orphan.rs', 'pub fn dead() {}\n')
+    put(dir, 'app/srv/src/commented_out.rs', 'pub fn c() {}\n')
+    put(dir, 'app/srv/src/in_string.rs', 'pub fn s() {}\n')
+
+    const res = topoCheck(dir)
+    expect(res.orphan_files.map((o) => o.file)).toEqual([
+      'app/srv/src/commented_out.rs',
+      'app/srv/src/in_string.rs',
+      'app/srv/src/orphan.rs'
+    ])
+  })
+})
+
+test('skips external workerd Bazel subrepo except worker/workerd/anydb/rs', () => {
+  withTempRoot((dir) => {
+    put(dir, 'worker/workerd/src/foo/Cargo.toml', '[package]\nname = "bazel_junk"\n')
+    put(dir, 'worker/workerd/src/foo/src/lib.rs', 'pub fn x() {}\n')
+    put(dir, 'worker/workerd/anydb/rs/Cargo.toml', '[package]\nname = "anydb_worker_workerd"\n')
+    put(dir, 'worker/workerd/anydb/rs/src/lib.rs', 'pub fn ok() {}\n')
+
+    const res = topoCheck(dir)
+    expect(res.crate_count).toBe(1)
+  })
+})

@@ -1,0 +1,35 @@
+
+[package]
+name = "mime_stream"
+homepage = "https://atomgit.com/anydb/alg-net/blob/main/mime_stream/README.md"
+description = "Single-pass streaming RFC 5322 and MIME parser, mail builder and SMTP dot-stuffing state machine"
+keywords = ["mime", "rfc5322", "email", "streaming", "smtp"]
+categories = ["email", "parser-implementations", "encoding"]
+version = "0.1.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+rustc-args = ["-C", "target-feature=+aes"]
+
+[dependencies]
+byte_b64 = { version = "0.1.0", path = "../../codec/byte_b64" }
+byte_hex = { version = "0.1.0", path = "../../hash/byte_hex", default-features = false }
+memchr = "2.8.4"
+thiserror = "2"
+
+[dev-dependencies]
+aok = "0.1"
+ctor = "1"
+log_init = "0.1"

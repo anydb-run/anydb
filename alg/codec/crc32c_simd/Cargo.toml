@@ -1,0 +1,27 @@
+[package]
+name = "crc32c_simd"
+homepage = "https://atomgit.com/anydb/alg-codec/blob/main/crc32c_simd/README.md"
+description = "Hardware-accelerated Castagnoli CRC32C checksum library with no_std slicing-by-8 fallback"
+keywords = ["crc32c", "castagnoli", "checksum", "simd", "no-std"]
+categories = ["algorithms", "no-std", "hardware-support"]
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/benches/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = []
+
+[[bench]]
+name = "main"
+harness = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

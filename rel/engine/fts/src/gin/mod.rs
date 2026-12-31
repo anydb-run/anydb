@@ -1,0 +1,58 @@
+//! Stateless sharded GIN posting lists over KV index keys.
+//!
+//! The engine is stateless: no document-id watermark, no resident posting
+//! list, and no reload pass. Document numbers come from the cluster-wide
+//! `anydb_autoid` `GinDoc` sequence, and every read or write runs through the
+//! asynchronous `!Send` [`crate::store::GinStore`] bound to the caller's transaction.
+
+pub mod query;
+mod scan;
+pub mod write;
+
+use fts_kernel::TsConfig;
+
+use crate::{
+  error::Result,
+  key::{GinConfig, GinKeySpace},
+};
+
+/// Stateless sharded posting-list operator.
+pub struct ShardedGin {
+  /// Index key space.
+  key: GinKeySpace,
+  /// Tokenizer applied by [`Self::insert_text`].
+  tokenizer: TsConfig,
+}
+
+impl ShardedGin {
+  /// Builds the operator over one index key space.
+  pub fn new(cfg: GinConfig) -> Result<Self> {
+    Ok(Self {
+      key: GinKeySpace::new(cfg)?,
+      tokenizer: cfg.tokenizer,
+    })
+  }
+
+  /// Builds the operator under an owner-supplied logical keyspace prefix.
+  ///
+  /// A non-SQL engine passes `v{org}{db}V{ver}` so its posting rows stay in
+  /// their own org/GC domain instead of a SQL physical-table keyspace.
+  pub fn with_prefix(cfg: GinConfig, prefix: impl Into<Vec<u8>>) -> Result<Self> {
+    Ok(Self {
+      key: GinKeySpace::with_prefix(cfg, prefix)?,
+      tokenizer: cfg.tokenizer,
+    })
+  }
+
+  /// Index metadata.
+  #[inline]
+  pub fn config(&self) -> GinConfig {
+    self.key.config()
+  }
+
+  /// Index key space.
+  #[inline]
+  pub fn key(&self) -> &GinKeySpace {
+    &self.key
+  }
+}

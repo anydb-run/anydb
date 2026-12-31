@@ -1,0 +1,37 @@
+[package]
+name = "anydb_worker_trigger"
+description = "Cross-database transactional Outbox, path rule router, and async webhook-style trigger dispatcher for anydb"
+keywords = ["trigger", "outbox", "worker", "webhook", "database"]
+categories = ["database-implementations", "asynchronous"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+anydb_rel_sys.workspace = true
+anydb_spi_kv.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_type.workspace = true
+anydb_spi_worker.workspace = true
+anydb_spi_tenant.workspace = true
+anydb_store.workspace = true
+byte_ancestor.workspace = true
+hio_ctrl.workspace = true
+hio_exec.workspace = true
+hio_sync.workspace = true
+hlc_clock.workspace = true
+ihash.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+anydb_mock_worker.workspace = true
+anydb_mock_kv.workspace = true
+anydb_worker_host.workspace = true
+hio = { workspace = true, features = ["macro"] }

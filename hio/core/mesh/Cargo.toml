@@ -1,0 +1,57 @@
+
+[package]
+version = "0.2.1"
+readme = "README.md"
+name = "hio_mesh"
+description = "Cross-core mesh for hio: lazily allocated SPSC matrix, segmented MPSC inbox, three-state sleep-edge wake, !Send spawn_on and power-of-two socket dispatch"
+keywords = ["spsc", "mpsc", "cross-core", "async", "runtime"]
+categories = ["asynchronous", "concurrency", "network-programming"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+test-support = []
+
+[dependencies]
+fastrand = "2.5.0"
+thiserror = "2.0.21"
+
+[dependencies.hio_queue]
+version = "0.2.2"
+path = "../queue"
+default-features = false
+features = ["std"]
+
+[dependencies.hio_trait]
+path = "../trait"
+version = "0.2.2"
+features = ["std"]
+
+[dependencies.hio_exec]
+path = "../exec"
+version = "0.2.4"
+
+[lints]
+workspace = true
+
+[dev-dependencies.hio_test_support]
+path = "../test/test_support"
+version = "0.1.0"
+
+[[test]]
+name = "unit_sharded"
+required-features = ["test-support"]

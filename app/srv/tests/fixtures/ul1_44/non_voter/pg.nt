@@ -1,0 +1,2 @@
+enabled: true
+plain_listen: [::1]:5544

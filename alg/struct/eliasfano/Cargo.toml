@@ -1,0 +1,32 @@
+
+[package]
+name = "eliasfano"
+homepage = "https://atomgit.com/anydb/alg-struct/blob/main/eliasfano/README.md"
+description = "Compact Elias-Fano monotone sequence codec with zero-copy view and fearless_simd"
+keywords = ["elias-fano", "succinct", "compression", "no-std", "simd"]
+categories = ["data-structures", "compression", "no-std"]
+version = "0.1.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/benches/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["fearless_simd/std"]
+
+[[bench]]
+name = "main"
+harness = false
+
+[dependencies]
+fearless_simd = { version = "1.4.0", default-features = false }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+rustc-args = ["-C", "target-feature=+aes"]

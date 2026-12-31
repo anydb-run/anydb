@@ -1,0 +1,36 @@
+{
+  "name": "@anydb/cert-flow",
+  "version": "0.1.0",
+  "description": "Storage-agnostic certificate state machine flows",
+  "license": "MulanPSL-2.0",
+  "type": "module",
+  "exports": {
+    "./constant": "./src/constant.js",
+    "./issue": "./src/issue.js",
+    "./dns": "./src/dns.js",
+    "./cdn": "./src/cdn.js",
+    "./cleanup": "./src/cleanup.js",
+    "./saas": "./src/saas.js",
+    "./push": "./src/push.js",
+    "./alert": "./src/alert.js",
+    "./view": "./src/view.js"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "keywords": [
+    "certificate",
+    "acme",
+    "state-machine",
+    "flow"
+  ],
+  "dependencies": {
+    "@anydb/cert-acme": "workspace:*",
+    "@anydb/cert-cdn-cloudflare": "workspace:*",
+    "@anydb/cert-core": "workspace:*"
+  }
+}

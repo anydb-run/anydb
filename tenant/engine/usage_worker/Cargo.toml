@@ -1,0 +1,25 @@
+[package]
+name = "anydb_usage_worker"
+description = "Per-core bounded usage batching and backpressure for AnyDB protocols"
+keywords = ["database", "metering", "batching"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+anydb_base = { version = "0.1.4", path = "../../../type/core/base" }
+anydb_usage = { version = "0.1.1", path = "../usage" }
+hio_chan = { version = "0.2.2", path = "../../../hio/core/chan", features = [
+  "rt"
+] }
+log = "0.4.35"
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+hio_mock = { path = "../../../hio/core/mock" }

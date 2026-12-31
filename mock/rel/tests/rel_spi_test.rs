@@ -1,0 +1,696 @@
+mod common;
+
+use anydb_mock_rel::{MemRelEngine, conformance};
+use anydb_spi_kv::CdcCursor;
+use anydb_spi_rel::{
+  CdcBuf, ColumnMeta, DatabaseMeta, Handle, IndexKind, IndexMeta, PutMode, RelAutoId, RelCdc,
+  RelErr, RelIndex, RelScan, RelTable, RelTxn, RowBatch, RowBytes, RowRange, ShardKey, TableMeta,
+  decode_spi_row, encode_spi_row, shard_prefix_of, try_encode_spi_key_col,
+};
+use anydb_spi_type::{
+  ColId, CommitTs, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, SchemaId, SqlType, TableId,
+  TenantId,
+};
+use common::block_on;
+
+fn user_table_meta(table_id: TableId, shard_by: Vec<ColId>) -> TableMeta {
+  let mut meta = common::user_table_meta(table_id, shard_by);
+  meta
+    .column_li
+    .push(ColumnMeta::new(ColId::new(4), "bio", SqlType::Text));
+  meta.index_li.push(
+    IndexMeta::new(IndexId::new(3), "idx_bio_fts", vec![ColId::new(4)])
+      .with_kind(IndexKind::Gin { raw: Vec::new() }),
+  );
+  meta
+}
+
+#[test]
+fn unique_constraint_conflict_rejection_and_null_distinctness() {
+  let engine = MemRelEngine::new();
+  let table = TableId::new(4096);
+  let idx_email = IndexId::new(1);
+  let shard = ShardKey::from_u64(TenantId::ROOT.get());
+  engine.register_table(user_table_meta(table, vec![ColId::new(1)]));
+
+  block_on(Box::pin(async {
+    let mut txn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin txn");
+
+    let h1 = Handle::from_i64(1);
+    let h2 = Handle::from_i64(2);
+    let row1 = encode_spi_row(&[
+      (ColId::new(1), OwnedDatum::Int8(1)),
+      (ColId::new(2), OwnedDatum::Text("a@example.com".into())),
+      (ColId::new(3), OwnedDatum::Text("vip".into())),
+      (ColId::new(4), OwnedDatum::Text("rust database".into())),
+    ])
+    .expect("encode row1");
+    txn
+      .put(
+        table,
+        &shard,
+        RowBytes::new(h1.as_slice(), &row1),
+        PutMode::Insert,
+      )
+      .await
+      .expect("insert row1");
+
+    let row2_dup = encode_spi_row(&[
+      (ColId::new(1), OwnedDatum::Int8(2)),
+      (ColId::new(2), OwnedDatum::Text("a@example.com".into())),
+      (ColId::new(3), OwnedDatum::Text("std".into())),
+      (ColId::new(4), OwnedDatum::Text("other".into())),
+    ])
+    .expect("encode row2_dup");
+    let err = txn
+      .put(
+        table,
+        &shard,
+        RowBytes::new(h2.as_slice(), &row2_dup),
+        PutMode::Insert,
+      )
+      .await
+      .expect_err("duplicate unique insert must fail");
+    assert_eq!(err, RelErr::UniqueViolation { index: idx_email });
+
+    // Null unique values remain distinct when null_not_distinct is false.
+    let row_null_1 = encode_spi_row(&[
+      (ColId::new(1), OwnedDatum::Int8(10)),
+      (ColId::new(2), OwnedDatum::Null),
+    ])
+    .expect("encode null1");
+    let row_null_2 = encode_spi_row(&[
+      (ColId::new(1), OwnedDatum::Int8(11)),
+      (ColId::new(2), OwnedDatum::Null),
+    ])
+    .expect("encode null2");
+    txn
+      .put(
+        table,
+        &shard,
+        RowBytes::new(Handle::from_i64(10).as_slice(), &row_null_1),
+        PutMode::Insert,
+      )
+      .await
+      .expect("insert null1");
+    txn
+      .put(
+        table,
+        &shard,
+        RowBytes::new(Handle::from_i64(11).as_slice(), &row_null_2),
+        PutMode::Insert,
+      )
+      .await
+      .expect("insert null2");
+
+    txn.commit().await.expect("commit");
+  }));
+}
+
+#[test]
+fn secondary_and_fts_index_symmetry_no_orphans() {
+  let engine = MemRelEngine::new();
+  let table = TableId::new(4097);
+  let idx_email = IndexId::new(1);
+  let idx_tag = IndexId::new(2);
+  let shard = ShardKey::from_u64(42);
+  engine.register_table(user_table_meta(table, vec![ColId::new(1)]));
+
+  block_on(Box::pin(async {
+    let h1 = Handle::from_i64(1);
+    let mut txn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin");
+    let v1 = encode_spi_row(&[
+      (ColId::new(1), OwnedDatum::Int8(1)),
+      (ColId::new(2), OwnedDatum::Text("old@example.com".into())),
+      (ColId::new(3), OwnedDatum::Text("alpha".into())),
+      (
+        ColId::new(4),
+        OwnedDatum::Text("alpha search engine".into()),
+      ),
+    ])
+    .expect("encode v1");
+    txn
+      .put(
+        table,
+        &shard,
+        RowBytes::new(h1.as_slice(), &v1),
+        PutMode::Insert,
+      )
+      .await
+      .expect("insert");
+    txn.commit().await.expect("commit insert");
+
+    // Update row and verify old index and FTS entries are cleanly removed.
+    let mut txn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin update");
+    let v2 = encode_spi_row(&[
+      (ColId::new(1), OwnedDatum::Int8(1)),
+      (ColId::new(2), OwnedDatum::Text("new@example.com".into())),
+      (ColId::new(3), OwnedDatum::Text("beta".into())),
+      (
+        ColId::new(4),
+        OwnedDatum::Text("beta storage kernel".into()),
+      ),
+    ])
+    .expect("encode v2");
+    txn
+      .put(
+        table,
+        &shard,
+        RowBytes::new(h1.as_slice(), &v2),
+        PutMode::Update,
+      )
+      .await
+      .expect("update");
+    txn.commit().await.expect("commit update");
+
+    let rtxn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin read");
+    assert!(
+      RelIndex::lookup(
+        &rtxn,
+        table,
+        &shard,
+        idx_email,
+        &[Datum::Text("old@example.com")]
+      )
+      .await
+      .expect("lookup old email")
+      .is_empty()
+    );
+    assert_eq!(
+      RelIndex::lookup(
+        &rtxn,
+        table,
+        &shard,
+        idx_email,
+        &[Datum::Text("new@example.com")]
+      )
+      .await
+      .expect("lookup new email"),
+      vec![h1.clone()]
+    );
+    assert!(
+      RelIndex::lookup(&rtxn, table, &shard, idx_tag, &[Datum::Text("alpha")])
+        .await
+        .expect("lookup old tag")
+        .is_empty()
+    );
+    assert_eq!(
+      RelIndex::lookup(&rtxn, table, &shard, idx_tag, &[Datum::Text("beta")])
+        .await
+        .expect("lookup new tag"),
+      vec![h1.clone()]
+    );
+    rtxn.rollback().await.expect("rollback read");
+
+    // Stage a delete + insert and roll it back: committed entries must remain intact.
+    let mut rb_txn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin rb");
+    let h2 = Handle::from_i64(2);
+    let temp = encode_spi_row(&[
+      (ColId::new(1), OwnedDatum::Int8(2)),
+      (ColId::new(2), OwnedDatum::Text("ghost@example.com".into())),
+      (ColId::new(3), OwnedDatum::Text("ghost".into())),
+      (ColId::new(4), OwnedDatum::Text("phantom doc".into())),
+    ])
+    .expect("encode temp");
+    rb_txn
+      .put(
+        table,
+        &shard,
+        RowBytes::new(h2.as_slice(), &temp),
+        PutMode::Insert,
+      )
+      .await
+      .expect("insert ghost");
+    rb_txn.delete(table, &shard, &h1).await.expect("delete h1");
+    rb_txn.rollback().await.expect("rollback");
+
+    let check_txn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin check");
+    assert!(
+      RelIndex::lookup(
+        &check_txn,
+        table,
+        &shard,
+        idx_email,
+        &[Datum::Text("ghost@example.com")]
+      )
+      .await
+      .expect("lookup ghost")
+      .is_empty()
+    );
+    assert_eq!(
+      RelIndex::lookup(
+        &check_txn,
+        table,
+        &shard,
+        idx_email,
+        &[Datum::Text("new@example.com")]
+      )
+      .await
+      .expect("lookup surviving")
+      .len(),
+      1
+    );
+    check_txn.rollback().await.expect("end check");
+
+    // Now commit delete and verify zero orphan index/FTS entries remain.
+    let mut dtxn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin delete");
+    dtxn.delete(table, &shard, &h1).await.expect("delete");
+    dtxn.commit().await.expect("commit delete");
+
+    let final_txn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin final");
+    assert!(
+      final_txn
+        .get(table, &shard, &h1, &[])
+        .await
+        .expect("get deleted")
+        .is_none()
+    );
+    assert!(
+      RelIndex::lookup(
+        &final_txn,
+        table,
+        &shard,
+        idx_email,
+        &[Datum::Text("new@example.com")]
+      )
+      .await
+      .expect("email orphan")
+      .is_empty()
+    );
+    assert!(
+      RelIndex::lookup(&final_txn, table, &shard, idx_tag, &[Datum::Text("beta")])
+        .await
+        .expect("tag orphan")
+        .is_empty()
+    );
+    final_txn.rollback().await.expect("end final");
+  }));
+}
+
+#[test]
+fn row_batch_and_cdc_buf_reuse_without_growth() {
+  let engine = MemRelEngine::new();
+  let table = TableId::new(4099);
+  let shard = ShardKey::from_u64(7);
+  engine.register_table(user_table_meta(table, vec![ColId::new(1)]));
+
+  block_on(Box::pin(async {
+    let mut txn1 = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin 1");
+    for i in 1..=6i64 {
+      let row = encode_spi_row(&[
+        (ColId::new(1), OwnedDatum::Int8(i)),
+        (
+          ColId::new(2),
+          OwnedDatum::Text(format!("u{i}@ex.io").into()),
+        ),
+        (ColId::new(3), OwnedDatum::Text("tag".into())),
+      ])
+      .expect("encode row");
+      txn1
+        .put(
+          table,
+          &shard,
+          RowBytes::new(Handle::from_i64(i).as_slice(), &row),
+          PutMode::Insert,
+        )
+        .await
+        .expect("insert");
+    }
+    let c1 = txn1.commit().await.expect("commit 1");
+
+    let mut txn2 = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin 2");
+    for i in 7..=12i64 {
+      let row = encode_spi_row(&[
+        (ColId::new(1), OwnedDatum::Int8(i)),
+        (
+          ColId::new(2),
+          OwnedDatum::Text(format!("u{i}@ex.io").into()),
+        ),
+        (ColId::new(3), OwnedDatum::Text("tag".into())),
+      ])
+      .expect("encode row");
+      txn2
+        .put(
+          table,
+          &shard,
+          RowBytes::new(Handle::from_i64(i).as_slice(), &row),
+          PutMode::Insert,
+        )
+        .await
+        .expect("insert");
+    }
+    let c2 = txn2.commit().await.expect("commit 2");
+    assert!(c2.commit_ts > c1.commit_ts);
+
+    let rtxn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin scan");
+    let mut scan = rtxn
+      .scan(table, &RowRange::all_in_shard(shard.clone(), 100))
+      .await
+      .expect("open scan");
+
+    let mut batch = RowBatch::with_capacity(4096, 8);
+    let cap_before = batch.capacity();
+    let mut total = 0usize;
+    loop {
+      let n = scan.next_batch(&mut batch, 4).await.expect("next_batch");
+      if n == 0 {
+        break;
+      }
+      for row in batch.iter() {
+        let cols = decode_spi_row(row.val).expect("decode scanned row");
+        assert_eq!(cols.len(), 3);
+        assert_eq!(cols[0].0, ColId::new(1));
+      }
+      assert_eq!(batch.capacity(), cap_before);
+      total += n;
+    }
+    assert_eq!(total, 12);
+    rtxn.rollback().await.expect("end scan");
+
+    let mut cdc_buf = CdcBuf::with_capacity(8192, 64, 64);
+    let cdc_cap_before = cdc_buf.capacity();
+    let n1_a = engine
+      .poll_into(CdcCursor::ZERO, 7, &mut cdc_buf)
+      .await
+      .expect("poll 1a");
+    assert_eq!(n1_a, 7);
+    assert!(cdc_buf.has_more());
+    assert_eq!(cdc_buf.commit_ts(), CommitTs::new(c1.commit_ts));
+    assert_eq!(cdc_buf.next_cursor().commit_ts, c1.commit_ts);
+    assert!(cdc_buf.next_cursor().seq > 0);
+    assert_eq!(cdc_buf.capacity(), cdc_cap_before);
+
+    let n1_b = engine
+      .poll_into(cdc_buf.next_cursor(), 11, &mut cdc_buf)
+      .await
+      .expect("poll 1b");
+    assert_eq!(n1_b, 11);
+    assert_eq!(cdc_buf.commit_ts(), CommitTs::new(c1.commit_ts));
+    assert_eq!(cdc_buf.capacity(), cdc_cap_before);
+
+    let n2 = engine
+      .poll_into(cdc_buf.next_cursor(), 18, &mut cdc_buf)
+      .await
+      .expect("poll 2");
+    assert_eq!(n2, 18);
+    assert!(!cdc_buf.has_more());
+    assert_eq!(cdc_buf.commit_ts(), CommitTs::new(c2.commit_ts));
+    assert_eq!(cdc_buf.capacity(), cdc_cap_before);
+  }));
+}
+
+#[test]
+fn row_batch_full_pauses_and_oversized_row_returns_error() {
+  let engine = MemRelEngine::new();
+  let table = TableId::new(4100);
+  engine.register_table(user_table_meta(table, Vec::new()));
+  let shard = ShardKey::default();
+
+  block_on(Box::pin(async {
+    let mut txn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin");
+    for id in 1..=2i64 {
+      let row = encode_spi_row(&[
+        (ColId::new(1), OwnedDatum::Int8(id)),
+        (
+          ColId::new(2),
+          OwnedDatum::Text(format!("u{id}@ex.io").into()),
+        ),
+        (ColId::new(3), OwnedDatum::Text("t".into())),
+      ])
+      .expect("encode row");
+      txn
+        .put(
+          table,
+          &shard,
+          RowBytes::new(Handle::from_i64(id).as_slice(), &row),
+          PutMode::Insert,
+        )
+        .await
+        .expect("insert");
+    }
+    let big_row = encode_spi_row(&[
+      (ColId::new(1), OwnedDatum::Int8(3)),
+      (ColId::new(2), OwnedDatum::Text("big@ex.io".into())),
+      (ColId::new(3), OwnedDatum::Text("x".repeat(256).into())),
+    ])
+    .expect("encode big_row");
+    txn
+      .put(
+        table,
+        &shard,
+        RowBytes::new(Handle::from_i64(3).as_slice(), &big_row),
+        PutMode::Insert,
+      )
+      .await
+      .expect("insert big");
+    txn.commit().await.expect("commit");
+
+    let rtxn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin scan");
+    let mut scan = rtxn
+      .scan(table, &RowRange::all_in_shard(shard.clone(), 16))
+      .await
+      .expect("open scan");
+
+    // Tight byte cap fits one small row at a time, then errors cleanly on the oversized row.
+    let mut tight = RowBatch::with_max_byte(64);
+    assert_eq!(scan.next_batch(&mut tight, 8).await.expect("batch 1"), 1);
+    assert_eq!(scan.next_batch(&mut tight, 8).await.expect("batch 2"), 1);
+    let err = scan
+      .next_batch(&mut tight, 8)
+      .await
+      .expect_err("oversized row must error");
+    assert_eq!(err, RelErr::RowTooLarge);
+    rtxn.rollback().await.expect("end scan");
+  }));
+}
+
+#[test]
+fn autoid_monotonicity_exhaustion_and_colocation() {
+  let engine = MemRelEngine::new();
+  let table = TableId::new(4101);
+  let meta = user_table_meta(table, vec![ColId::new(1)]);
+  engine.register_table(meta);
+  engine.set_autoid_cap(table, ColId::new(1), 1, 10);
+
+  // Single-shard colocation invariant: row key and ALL index keys share exact same shard prefix.
+  let tbl = engine.table_handle(table).expect("table handle");
+  let shard = ShardKey::from_u64(99);
+  let rkey = tbl.row_key(&shard, &Handle::from_i64(7)).expect("rkey");
+  let ikey1 = tbl
+    .index_key(&shard, IndexId::new(1), &[Datum::Text("x@y.z")])
+    .expect("ikey1");
+  let ikey2 = tbl
+    .index_key(&shard, IndexId::new(2), &[Datum::Text("tag")])
+    .expect("ikey2");
+  let prefix_row = shard_prefix_of(rkey.as_slice()).expect("row shard prefix");
+  assert_eq!(
+    prefix_row,
+    shard_prefix_of(ikey1.as_slice()).expect("idx1 prefix")
+  );
+  assert_eq!(
+    prefix_row,
+    shard_prefix_of(ikey2.as_slice()).expect("idx2 prefix")
+  );
+
+  // Auto-ID monotonicity and exhaustion.
+  block_on(Box::pin(async {
+    let txn = engine
+      .begin(TenantId::ROOT, DatabaseId::new(1), SchemaId::new(1), table)
+      .await
+      .expect("begin");
+    let r1 = engine
+      .fetch_range(table, ColId::new(1), 6)
+      .await
+      .expect("r1");
+    assert_eq!((r1.start(), r1.end(), r1.len()), (1, 7, 6));
+    txn.rollback().await.expect("rollback");
+    let r2 = engine
+      .fetch_range(table, ColId::new(1), 4)
+      .await
+      .expect("r2");
+    assert_eq!((r2.start(), r2.end(), r2.len()), (7, 11, 4));
+    assert_eq!(r1.end(), r2.start());
+    let zero = engine
+      .fetch_range(table, ColId::new(1), 0)
+      .await
+      .expect("zero budget");
+    assert!(zero.is_empty());
+    assert_eq!((zero.start(), zero.end(), zero.len()), (11, 11, 0));
+    let err = engine
+      .fetch_range(table, ColId::new(1), 1)
+      .await
+      .expect_err("exhausted");
+    assert_eq!(err, RelErr::AutoIdExhausted);
+  }));
+}
+
+#[test]
+fn rel_conformance_suite() {
+  let engine = MemRelEngine::new();
+  let org_id = OrgId::new(1);
+  let db_id = DatabaseId::new(1);
+  let table_id = TableId::new(5001);
+  engine.register_database(DatabaseMeta {
+    org_id,
+    db_id,
+    name: "app".into(),
+    encoding: 6,
+    collate: "C".into(),
+    ctype: "C".into(),
+    is_template: false,
+    allow_conn: true,
+  });
+  let meta = user_table_meta(table_id, vec![ColId::new(1)]);
+  engine.register_table(meta);
+  let table = engine.table_handle(table_id).unwrap();
+  let shard_a = ShardKey::new(b"t1");
+  let shard_b = ShardKey::new(b"t2");
+  let handle = Handle::new(1i64.to_be_bytes());
+  let key_col_li = [Datum::Text("a@b.test")];
+
+  conformance::verify_rel_table(
+    &table,
+    &shard_a,
+    &shard_b,
+    &handle,
+    IndexId::new(1),
+    &key_col_li,
+  )
+  .unwrap();
+
+  block_on(Box::pin(async {
+    conformance::verify_rel_catalog(&engine, db_id, org_id, table_id, "public", "account")
+      .await
+      .unwrap();
+
+    let txn = engine
+      .begin(TenantId::ROOT, db_id, SchemaId::new(1), table_id)
+      .await
+      .unwrap();
+    let v1 = encode_spi_row(&[
+      (ColId::new(1), OwnedDatum::Int8(1)),
+      (ColId::new(2), OwnedDatum::Text("a@b.test".into())),
+      (ColId::new(3), OwnedDatum::Text("tag1".into())),
+      (ColId::new(4), OwnedDatum::Text("hello world".into())),
+    ])
+    .expect("encode v1");
+    let v2 = encode_spi_row(&[
+      (ColId::new(1), OwnedDatum::Int8(1)),
+      (ColId::new(2), OwnedDatum::Text("b@b.test".into())),
+      (ColId::new(3), OwnedDatum::Text("tag2".into())),
+      (ColId::new(4), OwnedDatum::Text("updated bio".into())),
+    ])
+    .expect("encode v2");
+    conformance::verify_rel_txn_and_scan(txn, table_id, &shard_a, &handle, &v1, &v2)
+      .await
+      .unwrap();
+
+    conformance::verify_rel_cdc(&engine, CdcCursor::ZERO, 16)
+      .await
+      .unwrap();
+
+    let mut idx_txn = engine
+      .begin(TenantId::ROOT, db_id, SchemaId::new(1), table_id)
+      .await
+      .unwrap();
+    conformance::verify_rel_index_all_datum_range_order(
+      &mut idx_txn,
+      &conformance::DatumOrderTarget {
+        encode_key: try_encode_spi_key_col,
+        table: table_id,
+        index: IndexId::new(2),
+        pk_col: ColId::new(1),
+        val_col: ColId::new(3),
+        shard: &shard_b,
+      },
+    )
+    .await
+    .unwrap();
+    idx_txn.rollback().await.unwrap();
+
+    // Verify explicit shard lookup on a restarted reader without any in-memory write history.
+    let mut seed_txn = engine
+      .begin(TenantId::ROOT, db_id, SchemaId::new(1), table_id)
+      .await
+      .unwrap();
+    let h_tenant = Handle::new(99i64.to_be_bytes());
+    let tenant_row = encode_spi_row(&[
+      (ColId::new(1), OwnedDatum::Int8(99)),
+      (ColId::new(2), OwnedDatum::Text("tenant@b.test".into())),
+      (ColId::new(3), OwnedDatum::Text("tag99".into())),
+      (ColId::new(4), OwnedDatum::Text("tenant bio".into())),
+    ])
+    .expect("encode tenant row");
+    seed_txn
+      .put(
+        table_id,
+        &shard_b,
+        RowBytes::new(h_tenant.as_slice(), &tenant_row),
+        PutMode::Insert,
+      )
+      .await
+      .unwrap();
+    seed_txn.commit().await.unwrap();
+
+    let restarted = MemRelEngine::with_kv(engine.kv().clone());
+    restarted.register_table(user_table_meta(table_id, vec![ColId::new(1)]));
+    let rtxn = restarted
+      .begin(TenantId::ROOT, db_id, SchemaId::new(1), table_id)
+      .await
+      .unwrap();
+    conformance::verify_rel_index_explicit_shard_lookup(
+      &rtxn,
+      &conformance::ExplicitShardLookupTarget {
+        table: table_id,
+        unique_idx: IndexId::new(1),
+        target_shard: &shard_b,
+        other_shard: &shard_a,
+        target_datum: Datum::Text("tenant@b.test"),
+        expected_handle: &h_tenant,
+      },
+      None,
+    )
+    .await
+    .unwrap();
+    rtxn.rollback().await.unwrap();
+  }));
+}

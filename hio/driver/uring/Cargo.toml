@@ -1,0 +1,79 @@
+
+[package]
+version = "0.2.4"
+readme = "README.md"
+name = "hio_uring"
+description = "Linux io_uring completion backend for hio: fixed descriptor table, TCP/kTLS zero-copy, UDP batch/GSO/GRO, UDS handle passing and async file operations"
+keywords = ["io_uring", "linux", "async", "runtime", "completion"]
+categories = ["asynchronous", "network-programming", "os::linux-apis"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+test-support = []
+net = ["hio_posix/net", "dep:hio_buf"]
+tcp = ["net", "hio_posix/tcp"]
+udp = ["net", "hio_posix/udp"]
+uds = ["net", "hio_posix/uds"]
+fs = ["hio_posix/fs", "hio_linux_sys/fs", "dep:hio_fsblock"]
+ktls = ["hio_linux_sys/ktls"]
+proc = ["hio_linux_sys/proc"]
+signal = ["hio_posix/signal", "hio_linux_sys/signal"]
+shm = ["hio_linux_sys/shm"]
+tty = ["hio_posix/tty"]
+watch = ["hio_linux_sys/watch"]
+
+[lints]
+workspace = true
+
+[target."cfg(target_os = \"linux\")".dependencies]
+libc = "0.2.192"
+
+[target."cfg(target_os = \"linux\")".dependencies.hio_trait]
+version = "0.2.2"
+path = "../../core/trait"
+features = ["std"]
+
+[target."cfg(target_os = \"linux\")".dependencies.hio_slab]
+version = "0.2.2"
+path = "../../core/slab"
+
+[target."cfg(target_os = \"linux\")".dependencies.hio_buf]
+version = "0.2.4"
+path = "../../core/buf"
+optional = true
+
+[target."cfg(target_os = \"linux\")".dependencies.hio_fsblock]
+version = "0.2.2"
+path = "../fsblock"
+optional = true
+
+[target."cfg(target_os = \"linux\")".dependencies.hio_linux_sys]
+version = "0.2.3"
+path = "../linux_sys"
+
+[target."cfg(target_os = \"linux\")".dependencies.hio_posix]
+version = "0.2.2"
+path = "../posix"
+
+[dev-dependencies.hio_test_support]
+path = "../../core/test/test_support"
+version = "0.1.0"
+
+[[test]]
+name = "fs_probe"
+required-features = ["fs", "test-support"]

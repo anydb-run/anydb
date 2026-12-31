@@ -1,0 +1,21 @@
+[package]
+name = "smtp_bounce"
+homepage = "https://atomgit.com/anydb/alg-net/blob/main/smtp_bounce/README.md"
+description = "Pure no-IO no_std RFC 3463 enhanced status code parser and SMTP bounce classifier"
+keywords = ["smtp", "bounce", "rfc3463", "email", "no-std"]
+categories = ["email", "network-programming", "no-std"]
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/README.md"]
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]

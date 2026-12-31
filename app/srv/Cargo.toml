@@ -1,0 +1,596 @@
+[package]
+name = "anydb_srv"
+description = "anydb per-core shared-nothing server daemon"
+keywords = ["database", "postgresql", "server", "daemon", "thread-per-core"]
+categories = ["database", "command-line-utilities"]
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+minimal = []
+default = [
+  "role-sql",
+  "role-kv",
+  "role-obj",
+  "role-s3",
+  "role-consensus",
+  "role-cron",
+  "role-compact",
+  "builtin_all",
+  "pg_abi",
+  "dns",
+  "mail_send",
+  "quic-mtls"
+]
+quic-mtls = [
+  "dep:hio_quic",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "hio_rpc/quic-mtls"
+]
+# These presets use the same feature gates as CompiledRoleMask.
+# Keep the existing default independent of the external workerd toolchain.
+proto-pg = ["role-sql"]
+proto-s3 = ["role-s3"]
+proto-dns = ["dns"]
+proto-mail = ["mail_send"]
+role-storage = [
+  "role-kv",
+  "role-obj",
+  "role-consensus",
+  "role-compact",
+  "quic-mtls"
+]
+role-gateway = [
+  "proto-pg",
+  "proto-s3",
+  "proto-dns",
+  "proto-mail",
+  "role-cron",
+  "worker_workerd",
+  "quic-mtls"
+]
+role-full = ["role-storage", "role-gateway", "builtin_all", "pg_abi"]
+role-sql = [
+  "dep:anydb_valkey_engine",
+  "dep:anydb_pg_engine",
+  "anydb_pg_engine?/cron",
+  "dep:anydb_pg_net",
+  "dep:anydb_pg_proto",
+  "dep:anydb_pg_repl",
+  "dep:anydb_pg_server",
+  "dep:anydb_plugin",
+  "dep:anydb_plugin_core",
+  "dep:anydb_catalog",
+  "dep:anydb_rel_sys",
+  "dep:anydb_spi_rel",
+  "dep:anydb_spi_plugin",
+  "dep:anydb_tenant",
+  "dep:anydb_usage",
+  "dep:anydb_kv_rpc",
+  "dep:anydb_cluster_route",
+  "dep:anydb_cluster_topo",
+  "dep:anydb_spi_cluster",
+  "dep:anydb_obj_server",
+  "dep:anydb_spi_obj",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:hlc_clock",
+  "dep:icode"
+]
+role-kv = [
+  "dep:anydb_kv_format",
+  "dep:anydb_kv_lsm",
+  "dep:anydb_kv_txn",
+  "dep:anydb_kv_shard",
+  "dep:anydb_kv_rpc",
+  "anydb_kv_rpc?/server",
+  "dep:anydb_cluster_route",
+  "dep:anydb_cluster_topo",
+  "dep:anydb_spi_cluster",
+  "dep:anydb_spi_cache",
+  "dep:anydb_cache_hybrid",
+  "dep:crc32c_simd",
+  "dep:hio_cache",
+  "dep:anydb_spi_obj",
+  "dep:anydb_obj_server",
+  "dep:anydb_tenant",
+  "dep:anydb_spi_rel",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:hlc_clock",
+  "dep:icode",
+  "dep:memento_hash",
+  "dep:anydb_kv_compact_sched",
+  "dep:anydb_kv_compact_spi",
+  "dep:anydb_spi_compact"
+]
+role-obj = [
+  "dep:anydb_obj_disk",
+  "dep:anydb_obj_heal",
+  "dep:anydb_obj_pool",
+  "dep:anydb_obj_wal_rep",
+  "dep:anydb_obj_server",
+  "dep:anydb_spi_obj",
+  "dep:crc32c_simd",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:icode"
+]
+role-s3 = [
+  "dep:anydb_obj_s3",
+  "dep:anydb_spi_obj",
+  "dep:anydb_obj_server",
+  "dep:anydb_s3_gateway",
+  "dep:anydb_tenant",
+  "dep:anydb_usage",
+  "dep:anydb_rel_sys",
+  "dep:anydb_spi_rel",
+  "dep:anydb_kv_rpc",
+  "dep:anydb_cluster_route",
+  "dep:anydb_cluster_topo",
+  "dep:anydb_spi_cluster",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:hlc_clock",
+  "dep:icode"
+]
+role-consensus = [
+  "dep:anydb_cluster_consensus",
+  "dep:anydb_cluster_topo",
+  "dep:anydb_spi_cluster",
+  "dep:quepaxa_io",
+  "dep:memento_hash",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:icode"
+]
+role-worker = [
+  "dep:anydb_spi_worker",
+  "dep:anydb_spi_obj",
+  "dep:anydb_obj_server",
+  "dep:anydb_kv_rpc",
+  "dep:anydb_cluster_route",
+  "dep:anydb_cluster_topo",
+  "dep:anydb_spi_cluster",
+  "dep:anydb_tenant",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:hlc_clock",
+  "dep:anydb_worker_deploy",
+  "dep:anydb_spi_cron",
+  "dep:anydb_cron_sched",
+  "dep:icode"
+]
+role-cron = [
+  "dep:anydb_spi_cron",
+  "dep:anydb_cron_sched",
+  "dep:anydb_spi_worker",
+  "dep:anydb_worker_trigger",
+  "anydb_pg_engine?/cron",
+  "dep:anydb_kv_rpc",
+  "dep:anydb_cluster_route",
+  "dep:anydb_cluster_topo",
+  "dep:anydb_spi_cluster",
+  "dep:anydb_tenant",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:hlc_clock",
+  "dep:icode"
+]
+role-compact = [
+  "dep:anydb_kv_compact_worker",
+  "dep:anydb_kv_compact_spi",
+  "dep:anydb_spi_compact",
+  "dep:anydb_spi_obj",
+  "dep:anydb_obj_server",
+  "dep:anydb_kv_rpc",
+  "dep:anydb_cluster_route",
+  "dep:anydb_cluster_topo",
+  "dep:anydb_spi_cluster",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:hlc_clock",
+  "dep:icode"
+]
+dns = [
+  "dep:anydb_dns_core",
+  "dep:anydb_dns_server",
+  "dep:anydb_dns_verify",
+  "dep:anydb_kv_rpc",
+  "dep:anydb_cluster_route",
+  "dep:anydb_cluster_topo",
+  "dep:anydb_spi_cluster",
+  "dep:anydb_tenant",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:hlc_clock",
+  "dep:icode"
+]
+mail_send = [
+  "dep:anydb_mail_core",
+  "dep:anydb_mail_route",
+  "dep:anydb_spi_rel",
+  "dep:anydb_mail_server",
+  "dep:anydb_spi_obj",
+  "dep:anydb_obj_server",
+  "dep:anydb_kv_rpc",
+  "dep:anydb_cluster_route",
+  "dep:anydb_cluster_topo",
+  "dep:anydb_spi_cluster",
+  "dep:anydb_tenant",
+  "dep:hio_dns",
+  "dep:hio_quic_plain",
+  "dep:hio_rpc",
+  "dep:hlc_clock",
+  "dep:hio_smtp",
+  "dep:icode",
+  "hio/cert"
+]
+builtin_all = [
+  "role-sql",
+  "pg_trgm",
+  "pgcrypto",
+  "uuid_ossp",
+  "citext",
+  "unaccent",
+  "fuzzystrmatch",
+  "pgvector",
+  "hstore",
+  "pgext"
+]
+pg_abi = ["role-sql", "anydb_pg_engine?/pg_abi", "anydb_plugin?/pg_abi"]
+pg_trgm = ["role-sql", "anydb_pg_engine?/pg_trgm", "anydb_plugin?/pg_trgm"]
+pgcrypto = ["role-sql", "anydb_pg_engine?/pgcrypto", "anydb_plugin?/pgcrypto"]
+uuid_ossp = [
+  "role-sql",
+  "anydb_pg_engine?/uuid_ossp",
+  "anydb_plugin?/uuid_ossp"
+]
+citext = ["role-sql", "anydb_pg_engine?/citext", "anydb_plugin?/citext"]
+unaccent = ["role-sql", "anydb_pg_engine?/unaccent", "anydb_plugin?/unaccent"]
+fuzzystrmatch = [
+  "role-sql",
+  "anydb_pg_engine?/fuzzystrmatch",
+  "anydb_plugin?/fuzzystrmatch"
+]
+pgvector = ["role-sql", "anydb_pg_engine?/pgvector", "anydb_plugin?/pgvector"]
+hstore = ["role-sql", "anydb_pg_engine?/hstore", "anydb_plugin?/hstore"]
+pgext = ["role-sql", "anydb_pg_engine?/pgext", "anydb_plugin?/pgext"]
+worker_workerd = [
+  "role-worker",
+  "dep:anydb_worker_host",
+  "dep:anydb_worker_workerd",
+  "dep:anydb_worker_trigger"
+]
+
+[[bin]]
+name = "anydbd"
+path = "src/main.rs"
+
+[[example]]
+name = "custom_plugin"
+path = "examples/custom_plugin.rs"
+required-features = ["role-sql"]
+
+[dependencies]
+clap_args.workspace = true
+log.workspace = true
+anydb_admin_proto.workspace = true
+anydb_base.workspace = true
+anydb_catalog = { workspace = true, optional = true }
+anydb_net.workspace = true
+anydb_usage = { workspace = true, optional = true }
+anydb_pg_net = { workspace = true, optional = true }
+anydb_pg_proto = { workspace = true, optional = true }
+anydb_pg_repl = { workspace = true, optional = true }
+anydb_pg_server = { workspace = true, optional = true }
+anydb_plugin = { workspace = true, default-features = false, optional = true }
+anydb_plugin_core = { workspace = true, optional = true }
+anydb_rel_sys = { workspace = true, optional = true }
+anydb_spi_net.workspace = true
+anydb_spi_plugin = { workspace = true, optional = true }
+anydb_spi_proto.workspace = true
+anydb_spi_rel = { workspace = true, optional = true }
+ihash.workspace = true
+log_init.workspace = true
+sd_reload.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_nt.workspace = true
+sonic-rs.workspace = true
+thiserror.workspace = true
+hio_ctrl.workspace = true
+hio_conn.workspace = true
+hio_cert = { path = "../../hio/tls/cert", version = "0.2.2" }
+hio_cert_trait = { path = "../../hio/tls/cert_trait", version = "0.1.1" }
+hio_fs = { path = "../../hio/driver/fs", version = "0.2.3" }
+hio_http_base = { path = "../../hio/http/http_base", version = "0.2.3" }
+hio_net = { path = "../../hio/net/net", version = "0.2.0" }
+hio_signal = { path = "../../hio/driver/signal", version = "0.2.0" }
+hio_srv = { path = "../../hio/http/srv", version = "0.2.3", default-features = false, features = ["mw"] }
+hio_tcp = { path = "../../hio/net/tcp", version = "0.2.1" }
+hio_udp = { path = "../../hio/net/udp", version = "0.2.0" }
+hio_uds = { path = "../../hio/net/uds", version = "0.2.0" }
+anydb_pg_engine = { workspace = true, default-features = false, optional = true }
+anydb_spi_tenant.workspace = true
+anydb_tenant = { workspace = true, optional = true }
+anydb_dns_core = { workspace = true, optional = true }
+anydb_dns_server = { workspace = true, optional = true }
+anydb_dns_verify = { workspace = true, optional = true }
+anydb_mail_core = { workspace = true, optional = true }
+anydb_mail_route = { path = "../../proto/mail/mail/route", version = "0.1.0", optional = true }
+anydb_mail_server = { workspace = true, optional = true }
+hio_dns = { path = "../../hio/net/dns", version = "0.2.2", default-features = false, features = ["tcp"], optional = true }
+anydb_runtime_meta.workspace = true
+anydb_spi_kv.workspace = true
+anydb_spi_type.workspace = true
+anydb_spi_worker = { workspace = true, optional = true }
+anydb_spi_obj = { workspace = true, optional = true }
+anydb_obj_disk = { workspace = true, optional = true }
+anydb_obj_heal = { workspace = true, optional = true }
+anydb_obj_pool = { workspace = true, optional = true }
+anydb_obj_wal_rep = { workspace = true, optional = true }
+anydb_obj_server = { workspace = true, optional = true }
+anydb_obj_s3 = { workspace = true, optional = true }
+anydb_s3_gateway = { workspace = true, optional = true }
+crc32c_simd = { workspace = true, optional = true }
+byte_b64.workspace = true
+byte_hex.workspace = true
+x509_lite.workspace = true
+anydb_kv_format = { workspace = true, optional = true }
+anydb_kv_lsm = { workspace = true, optional = true }
+anydb_kv_txn = { workspace = true, optional = true }
+anydb_kv_shard = { workspace = true, optional = true }
+anydb_kv_rpc = { workspace = true, default-features = false, optional = true }
+anydb_kv_compact_sched = { workspace = true, optional = true }
+anydb_kv_compact_spi = { workspace = true, optional = true }
+anydb_kv_compact_worker = { workspace = true, optional = true }
+anydb_spi_compact = { workspace = true, optional = true }
+anydb_cluster_topo = { workspace = true, optional = true }
+anydb_cluster_route = { workspace = true, optional = true }
+anydb_cluster_consensus = { workspace = true, optional = true }
+anydb_spi_cluster = { workspace = true, optional = true }
+anydb_spi_cache = { workspace = true, optional = true }
+anydb_cache_hybrid = { workspace = true, optional = true }
+quepaxa_io = { workspace = true, optional = true }
+memento_hash = { workspace = true, optional = true }
+hlc_clock = { workspace = true, optional = true }
+hio_quic = { path = "../../hio/rpc/quic", version = "0.2.3", optional = true }
+hio_quic_plain = { workspace = true, optional = true }
+hio_cache = { workspace = true, optional = true }
+hio_rpc = { workspace = true, optional = true }
+icode = { workspace = true, optional = true }
+hio_smtp = { workspace = true, optional = true }
+anydb_worker_host = { workspace = true, optional = true }
+anydb_worker_deploy = { workspace = true, optional = true }
+anydb_worker_trigger = { workspace = true, optional = true }
+anydb_spi_cron = { workspace = true, optional = true }
+anydb_cron_sched = { workspace = true, optional = true }
+anydb_worker_workerd = { path = "../../worker/workerd/anydb/rs", version = "0.1.0", optional = true }
+hio_sync.workspace = true
+hio_chan = { workspace = true, features = ["rt"] }
+hio_exec.workspace = true
+hio_buf.workspace = true
+hio_trait.workspace = true
+hio = { workspace = true, features = ["net", "fs", "ext"] }
+anydb_valkey_engine = { version = "0.1.0", path = "../../db/valkey/engine", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+hio_linux = { path = "../../hio/driver/linux", version = "0.2.2", default-features = false, features = ["net", "tcp", "udp", "uds", "fs", "signal"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+hio_mac = { path = "../../hio/driver/mac", version = "0.2.3", default-features = false, features = ["net", "tcp", "udp", "uds", "fs", "signal"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+hio_win = { path = "../../hio/driver/win", version = "0.2.2", default-features = false, features = ["net", "tcp", "udp", "uds", "fs", "signal"] }
+windows-sys = { version = "0.101.0", features = [
+  "Win32_Storage_FileSystem",
+  "Win32_System_SystemInformation"
+] }
+
+[dev-dependencies]
+anydb_mock_kv.workspace = true
+anydb_mock_obj.workspace = true
+anydb_mock_cluster.workspace = true
+anydb_mock_worker.workspace = true
+anydb_obj_s3.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_worker.workspace = true
+anydb_cli.workspace = true
+icode.workspace = true
+hio_fixture = { path = "../../hio/core/test/fixture", version = "0.1.0" }
+hio = { workspace = true, features = [
+  "mock",
+  "proc",
+  "tcp",
+  "uds",
+  "udp",
+  "tls",
+  "cert",
+  "conn",
+  "signal"
+] }
+hlc_clock.workspace = true
+memento_hash.workspace = true
+anydb_autoid.workspace = true
+anydb_cdc.workspace = true
+anydb_mock_tenant.workspace = true
+anydb_pg_sysview.workspace = true
+anydb_store.workspace = true
+anydb_tuple.workspace = true
+rel_derive.workspace = true
+
+[[test]]
+name = "admin_test"
+path = "tests/admin_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "admin_live_test"
+path = "tests/admin_live_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "admin_uds_test"
+path = "tests/admin_uds_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "pg_opener_test"
+path = "tests/pg_opener_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "pg_stateless_ha_test"
+path = "tests/pg_stateless_ha_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "org_destroy_resume_test"
+path = "tests/org_destroy_resume_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "r16h6_sched_group_test"
+path = "tests/r16h6_sched_group_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "r18c1_lease_shutdown_test"
+path = "tests/r18c1_lease_shutdown_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "server_app_test"
+path = "tests/server_app_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "server_test"
+path = "tests/server_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "terminate_drain_test"
+path = "tests/terminate_drain_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "tickless_test"
+path = "tests/tickless_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "tls_test"
+path = "tests/tls_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "wire_test"
+path = "tests/wire_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "worker_engine_test"
+path = "tests/worker_engine_test.rs"
+
+[[test]]
+name = "worker_obj_test"
+path = "tests/worker_obj_test.rs"
+
+[[test]]
+name = "worker_deploy_test"
+path = "tests/worker_deploy_test.rs"
+
+[[test]]
+name = "worker_runtime_test"
+path = "tests/worker_runtime_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "reload_test"
+path = "tests/reload_test.rs"
+
+[[test]]
+name = "role_assembly_test"
+path = "tests/role_assembly_test.rs"
+
+[[test]]
+name = "anydb_admin_dml_test"
+path = "tests/anydb_admin_dml_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "anydb_admin_read_test"
+path = "tests/anydb_admin_read_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "ar72_04_error_retention_test"
+path = "tests/ar72_04_error_retention_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "la5_54_worker_background_drain_test"
+path = "tests/la5_54_worker_background_drain_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "if277_worker_gate_sync_test"
+path = "tests/if277_worker_gate_sync_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "r10a8_org_drop_admin_cleanup"
+path = "tests/r10a8_org_drop_admin_cleanup.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "r18c2_auth_cache_test"
+path = "tests/r18c2_auth_cache_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "r3l9_03_cdc_order_test"
+path = "tests/r3l9_03_cdc_order_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "r3l9_04_zero_id_test"
+path = "tests/r3l9_04_zero_id_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "cdc_invalidation_test"
+path = "tests/cdc_invalidation_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "r7t2_multi_engine_acl_test"
+path = "tests/r7t2_multi_engine_acl_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "rv9_cold_gate_cache_test"
+path = "tests/rv9_cold_gate_cache_test.rs"
+required-features = ["role-sql"]
+
+[[test]]
+name = "u05_multi_level_quota_test"
+path = "tests/u05_multi_level_quota_test.rs"
+required-features = ["role-sql", "role-s3"]
+
+[[test]]
+name = "g11_peer_mtls_runtime_test"
+path = "tests/g11_peer_mtls_runtime_test.rs"
+required-features = ["quic-mtls"]
+
+[target."cfg(unix)".dependencies]
+libc = "0.2"

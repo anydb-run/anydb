@@ -1,0 +1,36 @@
+
+[package]
+name = "lexf"
+version = "0.1.0"
+homepage = "https://atomgit.com/anydb/alg-text/blob/main/lexf/README.md"
+readme = "README.md"
+description = "Zero-unsafe multilingual morphological expander and query normalizer for search indexing"
+keywords = ["stemmer", "lemmatizer", "fts", "multilingual", "search"]
+categories = ["text-processing"]
+include = [
+  "Cargo.toml",
+  "src/**",
+  "tests/**",
+  "examples/**",
+  "script/*.py",
+  "README.md"
+]
+
+[package.edition]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+combining_diacritical.workspace = true
+
+[dev-dependencies.mcut]
+path = "../mcut"
+version = "0.1.3"

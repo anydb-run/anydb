@@ -1,0 +1,726 @@
+//! Idle parking, rehydration and deep-idle overlay serialization.
+
+use core::cell::Cell;
+use std::{rc::Rc, time::Duration};
+
+use anydb_base::Tso;
+use anydb_net::Shutdown;
+use anydb_pg_proto::{BeMessage, GucDelta, GucSetting, PgResult};
+use anydb_pg_server::{CancelSecret, PendingOverlay, PgIdleSession, Server, SessionOpenSpi};
+use anydb_spi_net::{IdleSessionSpi, NetErr};
+use anydb_spi_tenant::SessionIdentity;
+use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, PrincipalId, TenantId, Tso as SpiTso};
+use hio_exec::sleep;
+use support::{
+  PASSWORD, USER,
+  auth::MockAuth,
+  client::Client,
+  harness::{bind, cfg},
+  hook::NoHook,
+  repl::MockRepl,
+  session::MockSession,
+  wire::{expect_command, expect_ready, expect_tag, expect_value},
+};
+
+use crate::support;
+
+/// Executor opener that records how many sessions were created.
+struct CountingOpen {
+  /// Number of `open_session` calls.
+  cnt: Rc<Cell<usize>>,
+}
+
+impl SessionOpenSpi for CountingOpen {
+  type Session = MockSession;
+  type Repl = MockRepl;
+
+  async fn open_session(
+    &self,
+    _auth: &SessionIdentity,
+    _bypass_rls: bool,
+  ) -> PgResult<Self::Session> {
+    self.cnt.set(self.cnt.get() + 1);
+    let mut session = MockSession::new();
+    session.admitted = Tso::new(u64::try_from(self.cnt.get()).expect("open count"));
+    Ok(session)
+  }
+
+  async fn open_repl(&self, _auth: &SessionIdentity) -> PgResult<Self::Repl> {
+    Ok(MockRepl)
+  }
+}
+
+/// Authentication facts for a manually constructed idle session.
+fn idle_auth() -> SessionIdentity {
+  SessionIdentity {
+    engine_id: EngineId::PG,
+    tenant_id: TenantId::new(1).expect("tenant"),
+    tenant_name: "org-a".into(),
+    db_id: SpiDatabaseId::new(1),
+    db_name: "db-a".into(),
+    principal_id: PrincipalId::new(1).expect("principal"),
+    principal_name: "role-a".into(),
+    is_superuser: false,
+    is_system: false,
+    can_replicate: false,
+    require_tls: false,
+    timeout_ceiling_ms: u64::MAX,
+  }
+}
+
+#[test]
+fn dehydration_releases_encoder_scratch_capacity() {
+  let mut session = PgIdleSession {
+    login_role_oid: 10,
+    pid: 11,
+    conn_epoch: 11,
+    proto_ver: 0x0003_0000,
+    replication: false,
+    secret: CancelSecret::Mac([7; 4]),
+    auth: Rc::new(idle_auth()),
+    bypass_rls: false,
+    foreign_key_checks: false,
+    pending: Some(Box::new(PendingOverlay {
+      guc: Some(Box::new(GucDelta {
+        setting_li: vec![GucSetting {
+          key: "anydb.on_conflict_defer_autoid".into(),
+          val: "off".into(),
+        }],
+      })),
+      prep: None,
+    })),
+    peer: None,
+    idle_timeout_ms: 0,
+    admitted: Tso::ZERO,
+  };
+
+  let overlay = session.dehydrate_overlay().expect("overlay");
+  assert!(
+    session.pending.is_none(),
+    "the hot overlay box must be released"
+  );
+  assert!(!overlay.payload.is_empty());
+
+  session
+    .rehydrate_overlay(&overlay.payload)
+    .expect("rehydrate");
+  let guc = session
+    .pending
+    .as_deref()
+    .and_then(|pending| pending.guc.as_deref())
+    .expect("restored guc");
+  assert_eq!(guc.setting_li.len(), 1);
+  assert_eq!(guc.setting_li[0].key, "anydb.on_conflict_defer_autoid");
+  assert_eq!(guc.setting_li[0].val, "off");
+}
+
+#[hio::test]
+async fn foreign_key_checks_are_per_connection_and_survive_reopen() {
+  use std::cell::RefCell;
+
+  use support::{DATABASE, repl::ProbeOpen, session::Probe};
+
+  let mut config = cfg(true);
+  config.idle_park_delay = Duration::ZERO;
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
+  let stat = server.stat();
+  let probe = Rc::new(RefCell::new(Probe::default()));
+  let open = ProbeOpen {
+    probe: Rc::clone(&probe),
+  };
+  let server_task = server.run(listener, stop.clone(), open);
+  let client = async move {
+    let mut connections = Vec::new();
+    for options in [
+      Some("-c anydb.foreign_key_checks=on"),
+      None,
+      Some("-canydb.foreign_key_checks='ON'"),
+      Some("-c anydb.foreign_key_checks=on -canydb.foreign_key_checks=off"),
+    ] {
+      let mut client = Client::dial(addr).await.expect("dial");
+      let mut params = vec![("user", USER), ("database", DATABASE)];
+      if let Some(options) = options {
+        params.push(("options", options));
+      }
+      client
+        .login_with(&params, PASSWORD, 0x0003_0000)
+        .await
+        .expect("login");
+      connections.push(client);
+    }
+    let connection_count = u64::try_from(connections.len()).expect("connection count");
+    for _ in 0..200 {
+      if stat.idle() == connection_count {
+        break;
+      }
+      sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(stat.idle(), connection_count);
+    assert_eq!(
+      probe.borrow().foreign_key_checks_li,
+      [true, false, true, false]
+    );
+    for client in connections.iter_mut().rev() {
+      client
+        .query("SELECT 1")
+        .await
+        .expect("wake parked connection");
+      client.until_ready().await.expect("ready");
+    }
+    assert_eq!(
+      probe.borrow().foreign_key_checks_li,
+      [true, false, true, false, false, true, false, true]
+    );
+    stop.trigger();
+  };
+  hio::join(server_task, client).await.0.expect("server run");
+}
+
+#[hio::test]
+async fn idle_set_rehydrates_and_restores_guc() {
+  let mut config = cfg(true);
+  config.idle_park_delay = Duration::ZERO;
+  config.deep_idle = Duration::from_millis(20);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let server_stop = stop.clone();
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
+  let stat = server.stat();
+  let idle_group = server.idle_group();
+  let server_task = async move {
+    let open = support::repl::MockOpen;
+    server
+      .run(listener, server_stop, open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    client
+      .query("SET anydb.on_conflict_defer_autoid = off")
+      .await
+      .expect("set");
+    assert_eq!(expect_command(&mut client).await, "SET");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    // Wait until the session parks in `idle_pool` and `deep_idle` sweep
+    // dehydrates `pending` (`session.pending.is_none()`) into cold storage.
+    let mut dehydrated = false;
+    for _ in 0..200 {
+      if stat.idle() == 1 {
+        let mut parked_cold = false;
+        idle_group.for_each(|session| {
+          parked_cold = session.pending.is_none();
+        });
+        if parked_cold {
+          dehydrated = true;
+          break;
+        }
+      }
+      sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(stat.idle(), 1, "session must park in the idle pool");
+    assert!(
+      dehydrated,
+      "deep_idle sweep must dehydrate pending GUC overlay to cold storage"
+    );
+
+    client.query("SELECT 1").await.expect("select after park");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    client
+      .query("SHOW anydb.on_conflict_defer_autoid")
+      .await
+      .expect("show");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "off");
+    assert_eq!(expect_command(&mut client).await, "SHOW");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    // A value set before parking survives the overlay round trip, so the reset
+    // below proves the restored session still advertises the default.
+    client
+      .query("SET TimeZone = 'Europe/Paris'")
+      .await
+      .expect("set timezone");
+    let frame_li = client.until_ready().await.expect("set timezone frames");
+    assert!(
+      frame_li.iter().any(|frame| matches!(
+        frame.be(),
+        BeMessage::ParameterStatus {
+          name: "TimeZone",
+          value: "Europe/Paris"
+        }
+      )),
+      "SET must advertise the new TimeZone"
+    );
+
+    let mut dehydrated_again = false;
+    for _ in 0..200 {
+      if stat.idle() == 1 {
+        let mut parked_cold = false;
+        idle_group.for_each(|session| {
+          parked_cold = session.pending.is_none();
+        });
+        if parked_cold {
+          dehydrated_again = true;
+          break;
+        }
+      }
+      sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(stat.idle(), 1, "session must re-park in the idle pool");
+    assert!(
+      dehydrated_again,
+      "second deep_idle sweep must dehydrate pending GUC overlay to cold storage"
+    );
+    client.query("SELECT 1").await.expect("select after park");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    client
+      .query("SHOW anydb.on_conflict_defer_autoid")
+      .await
+      .expect("show after second park");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "off");
+    assert_eq!(expect_command(&mut client).await, "SHOW");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    client
+      .query("RESET TimeZone")
+      .await
+      .expect("reset timezone");
+    let frame_li = client.until_ready().await.expect("reset timezone frames");
+    assert!(
+      frame_li.iter().any(|frame| matches!(
+        frame.be(),
+        BeMessage::ParameterStatus {
+          name: "TimeZone",
+          value: "UTC"
+        }
+      )),
+      "RESET must restore the default TimeZone ParameterStatus"
+    );
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+}
+
+#[hio::test]
+async fn parked_hangup_releases_the_connection_slot() {
+  let mut config = cfg(true);
+  config.idle_park_delay = Duration::ZERO;
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let server_stop = stop.clone();
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
+  let stat = server.stat();
+  let client_stat = stat.clone();
+  let server_task = async move {
+    let open = support::repl::MockOpen;
+    server
+      .run(listener, server_stop, open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    let mut try_cnt = 0;
+    while client_stat.idle() != 1 && try_cnt < 400 {
+      sleep(Duration::from_millis(5)).await;
+      try_cnt += 1;
+    }
+    assert_eq!(client_stat.idle(), 1, "the session must park before hangup");
+
+    drop(client);
+
+    let mut try_cnt = 0;
+    while client_stat.idle() != 0 && try_cnt < 400 {
+      sleep(Duration::from_millis(5)).await;
+      try_cnt += 1;
+    }
+    assert_eq!(client_stat.idle(), 0, "the hangup must release the slot");
+    assert_eq!(client_stat.active(), 0, "the hung-up slot was released");
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+  assert_eq!(stat.active(), 0, "the hung-up slot was released");
+  assert_eq!(stat.idle(), 0, "no connection stayed parked");
+}
+
+#[hio::test]
+async fn parked_idle_deadline_reports_57p05_without_reopen() {
+  let mut config = cfg(true);
+  // The `SET` runs inside the hot grace period, so the session parks once the
+  // shortened idle deadline elapses instead of reopening for the setup query.
+  config.idle_park_delay = Duration::from_millis(500);
+  config.deep_idle = Duration::from_secs(30);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let server_stop = stop.clone();
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
+  let open_cnt = Rc::new(Cell::new(0));
+  let server_cnt = Rc::clone(&open_cnt);
+  let server_task = async move {
+    let open = CountingOpen { cnt: server_cnt };
+    server
+      .run(listener, server_stop, open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client_cnt = Rc::clone(&open_cnt);
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    client
+      .query("SET idle_session_timeout = 100")
+      .await
+      .expect("set");
+    assert_eq!(expect_command(&mut client).await, "SET");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    assert_eq!(client_cnt.get(), 1, "the executor must run once at login");
+
+    // The parked deadline elapses: the protocol reports the fatal
+    // `idle_session_timeout` diagnostic instead of reopening the executor.
+    let frame = support::wire::frame_timeout(&mut client, Duration::from_secs(2))
+      .await
+      .expect("idle timeout frame");
+    let response = support::wire::error_response(&frame);
+    assert_eq!(response.sqlstate.as_str(), "57P05");
+    assert_eq!(response.severity.as_str(), "FATAL");
+    assert_eq!(
+      client_cnt.get(),
+      1,
+      "an idle-expired connection must not reopen its executor session"
+    );
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+}
+
+#[hio::test]
+async fn prepared_stmt_survives_an_idle_cycle() {
+  let mut config = cfg(true);
+  config.idle_park_delay = Duration::ZERO;
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let server_stop = stop.clone();
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
+  let server_task = async move {
+    let open = support::repl::MockOpen;
+    server
+      .run(listener, server_stop, open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&support::wire::parse_frame("s", "SELECT 1", &[]));
+    batch.extend_from_slice(&support::wire::sync_frame());
+    client.write(&batch).await.expect("parse batch");
+    assert_eq!(expect_tag(&mut client, b'1').await.tag(), b'1');
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    sleep(Duration::from_millis(40)).await;
+
+    // The named statement was re-parsed during rehydration.
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&support::wire::bind_frame("p", "s"));
+    batch.extend_from_slice(&support::wire::execute_frame("p", 0));
+    batch.extend_from_slice(&support::wire::sync_frame());
+    client.write(&batch).await.expect("execute batch");
+    assert_eq!(expect_tag(&mut client, b'2').await.tag(), b'2');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    // A second idle cycle must persist the table again, not drop it.
+    sleep(Duration::from_millis(40)).await;
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&support::wire::bind_frame("q", "s"));
+    batch.extend_from_slice(&support::wire::execute_frame("q", 0));
+    batch.extend_from_slice(&support::wire::sync_frame());
+    client.write(&batch).await.expect("second execute batch");
+    assert_eq!(expect_tag(&mut client, b'2').await.tag(), b'2');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+}
+
+#[hio::test]
+async fn hot_grace_serves_consecutive_queries_without_parking() {
+  let mut config = cfg(true);
+  config.idle_park_delay = Duration::from_millis(500);
+  config.shutdown_grace = Duration::from_millis(100);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let server_stop = stop.clone();
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
+  let stat = server.stat();
+  let client_stat = stat.clone();
+  let open_cnt = Rc::new(Cell::new(0));
+  let server_cnt = Rc::clone(&open_cnt);
+  let server_task = async move {
+    let open = CountingOpen { cnt: server_cnt };
+    server
+      .run(listener, server_stop, open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client_cnt = Rc::clone(&open_cnt);
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+
+    for _ in 0..2 {
+      client.query("SELECT 1").await.expect("select");
+      assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+      assert_eq!(expect_value(&mut client).await, "1");
+      assert_eq!(expect_command(&mut client).await, "SELECT 1");
+      assert_eq!(expect_ready(&mut client).await, b'I');
+    }
+    // Both requests fit inside the grace window: the connection never parked,
+    // so no idle slot and no second executor were created.
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(client_stat.idle(), 0, "the hot connection must not park");
+    assert_eq!(client_stat.active(), 1, "the hot connection stays active");
+    assert_eq!(client_cnt.get(), 1, "the executor must be reused in place");
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+  assert_eq!(stat.idle(), 0);
+  assert_eq!(stat.active(), 0);
+  assert_eq!(open_cnt.get(), 1);
+}
+
+#[hio::test]
+async fn parked_connection_answers_a_bare_sync_in_place() {
+  let mut config = cfg(true);
+  config.idle_park_delay = Duration::ZERO;
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let server_stop = stop.clone();
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
+  let idle = server.idle_group();
+  let stat = server.stat();
+  let open_cnt = Rc::new(Cell::new(0));
+  let server_cnt = Rc::clone(&open_cnt);
+  let server_task = async move {
+    let open = CountingOpen { cnt: server_cnt };
+    server
+      .run(listener, server_stop, open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    client.query("SELECT 1").await.expect("select");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    sleep(Duration::from_millis(40)).await;
+    assert_eq!(stat.idle(), 1, "the connection must park");
+    let open_before = open_cnt.get();
+
+    // A bare `Sync` is served on the parked socket without rehydrating it.
+    client
+      .write(&support::wire::sync_frame())
+      .await
+      .expect("bare sync");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    assert_eq!(stat.idle(), 1, "the sync must be served in place");
+    assert_eq!(
+      open_cnt.get(),
+      open_before,
+      "the executor must not reopen for a bare sync"
+    );
+
+    // A real query still takes the full unpark path.
+    client.query("SELECT 1").await.expect("select after sync");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    sleep(Duration::from_millis(40)).await;
+    assert!(open_cnt.get() > open_before);
+    let mut admitted_li = Vec::new();
+    idle.for_each(|session| {
+      admitted_li.push(SpiTso::from_part(
+        session.admitted.physical_ms(),
+        (session.admitted.get() & 0x3_ffff) as u32,
+      ));
+    });
+    let admitted = admitted_li.first().copied().expect("parked again");
+    assert_eq!(admitted, SpiTso::from_part(0, 1));
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+}
+
+/// A rehydrated session re-parses a named statement on its first use, not for
+/// every entry restored from the overlay.
+#[hio::test]
+async fn restored_statement_reparses_on_first_use_only() {
+  use std::{cell::RefCell, rc::Rc};
+
+  use support::{repl::ProbeOpen, session::Probe};
+
+  let mut config = cfg(true);
+  config.idle_park_delay = Duration::ZERO;
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let probe = Rc::new(RefCell::new(Probe::default()));
+  let open = ProbeOpen {
+    probe: Rc::clone(&probe),
+  };
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
+  let server_stop = stop.clone();
+  let server_task = async move {
+    server
+      .run(listener, server_stop, open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client_probe = Rc::clone(&probe);
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&support::wire::parse_frame("s", "SELECT 1", &[]));
+    batch.extend_from_slice(&support::wire::sync_frame());
+    client.write(&batch).await.expect("parse batch");
+    assert_eq!(expect_tag(&mut client, b'1').await.tag(), b'1');
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    assert_eq!(client_probe.borrow().parse_cnt, 1);
+
+    // Park, then resume with a statement that never names the prepared one.
+    sleep(Duration::from_millis(40)).await;
+    client.query("SELECT 1").await.expect("resume query");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    assert_eq!(
+      client_probe.borrow().parse_cnt,
+      1,
+      "resume must not re-parse restored statements"
+    );
+
+    // The first bind naming the statement performs the lazy re-parse.
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&support::wire::bind_frame("p", "s"));
+    batch.extend_from_slice(&support::wire::execute_frame("p", 0));
+    batch.extend_from_slice(&support::wire::sync_frame());
+    client.write(&batch).await.expect("execute batch");
+    assert_eq!(expect_tag(&mut client, b'2').await.tag(), b'2');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    assert_eq!(
+      client_probe.borrow().parse_cnt,
+      2,
+      "the first bind re-parses the restored statement exactly once"
+    );
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+}
+
+#[test]
+fn overlay_from_another_connection_generation_is_rejected() {
+  let mut session = PgIdleSession {
+    login_role_oid: 10,
+    pid: 12,
+    conn_epoch: 12,
+    proto_ver: 0x0003_0000,
+    replication: false,
+    secret: CancelSecret::Mac([8; 4]),
+    auth: Rc::new(idle_auth()),
+    bypass_rls: false,
+    foreign_key_checks: false,
+    pending: Some(Box::new(PendingOverlay {
+      guc: Some(Box::new(GucDelta {
+        setting_li: vec![GucSetting {
+          key: "anydb.on_conflict_defer_autoid".into(),
+          val: "off".into(),
+        }],
+      })),
+      prep: None,
+    })),
+    peer: None,
+    idle_timeout_ms: 0,
+    admitted: Tso::ZERO,
+  };
+  let overlay = session.dehydrate_overlay().expect("overlay");
+  // The same slot reused by a new connection generation must not inherit the
+  // previous generation's GUC overlay.
+  session.conn_epoch = 13;
+  let err = session
+    .rehydrate_overlay(&overlay.payload)
+    .expect_err("stale conn_epoch must reject overlay");
+  assert!(
+    matches!(err, NetErr::Protocol(ref msg) if msg.as_ref() == "idle overlay epoch mismatch"),
+    "unexpected rehydrate error: {err:?}"
+  );
+  assert!(session.pending.is_none());
+  session.conn_epoch = 12;
+  session
+    .rehydrate_overlay(&overlay.payload)
+    .expect("same epoch");
+  assert!(session.pending.is_some());
+}

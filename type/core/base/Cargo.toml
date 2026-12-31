@@ -1,0 +1,45 @@
+[package]
+name = "anydb_base"
+description = "Shared identifiers, key ranges, numeric values, datum and batch primitives for anydb"
+keywords = ["database", "data-structures", "multi-engine"]
+categories = ["database", "data-structures"]
+version = "0.1.4"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bigdecimal.workspace = true
+byte_varint = { path = "../../../alg/codec/byte_varint", version = "0.1.0" }
+crypto_base.workspace = true
+getrandom.workspace = true
+hipstr.workspace = true
+ihash.workspace = true
+ipnet.workspace = true
+jiff.workspace = true
+anydb_int.workspace = true
+anydb_hash.workspace = true
+anydb_spi_kv.workspace = true
+sha1.workspace = true
+hmac.workspace = true
+jsonb_doc.workspace = true
+sonic-rs = { workspace = true, features = ["arbitrary_precision"] }
+thiserror.workspace = true
+itoa.workspace = true
+zmij.workspace = true
+uuid.workspace = true
+pg_bytea.workspace = true
+pg_temporal_wire.workspace = true
+hio_ctrl = { workspace = true, features = ["rt"] }
+hio_sync.workspace = true
+hio_exec.workspace = true
+ordkey.workspace = true
+anydb_spi_type.workspace = true
+
+[dev-dependencies]
+hio = { workspace = true, features = ["mock"] }

@@ -1,0 +1,29 @@
+#![forbid(unsafe_code)]
+
+//! `anydb` interactive shell and multi-tenant operations CLI.
+//!
+//! The crate is a pure Rust PostgreSQL v3 client.
+//! It deliberately does not depend on `app/embed`, so the interactive terminal
+//! and the operational commands build independently of the embedded engine.
+
+use std::{io::Write, path::PathBuf};
+
+use clap_args::clap::ArgMatches;
+
+use crate::error::Result;
+
+pub mod cfg;
+pub mod cli;
+pub mod command;
+pub mod error;
+pub mod format;
+pub mod sql;
+pub mod wire;
+
+/// Loads the configuration, resolves every global value and runs one command.
+pub async fn run<W: Write>(matches: &ArgMatches, out: &mut W) -> Result<()> {
+  let path = matches.get_one::<String>("config").map(PathBuf::from);
+  let file = cli::load_file_cfg(path.as_deref())?;
+  let cfg = cli::build_cfg(matches, file)?;
+  command::dispatch(matches, &cfg, out).await
+}
