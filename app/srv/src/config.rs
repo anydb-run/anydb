@@ -29,7 +29,7 @@ use crate::{
 /// Program name passed to `clap`.
 const PROJECT: &str = "anydbd";
 /// Version reported by `-v`.
-pub const VERSION: [u64; 3] = [0, 1, 2];
+pub const VERSION: [u64; 3] = [0, 1, 3];
 /// Default keyspace prefix shared by every engine.
 const DEFAULT_KEYSPACE_PREFIX: &str = DEFAULT_KEYSPACE;
 /// Default directory containing `dns.nt`, `mail.nt`, and service configs.

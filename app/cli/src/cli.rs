@@ -28,7 +28,7 @@ use crate::{
 /// Program name passed to `clap`.
 pub const PROJECT: &str = "anydb";
 /// Version reported by `-v`.
-pub const VERSION: [u64; 3] = [0, 1, 2];
+pub const VERSION: [u64; 3] = [0, 1, 3];
 /// Environment variable read for the login password.
 pub const PASSWORD_ENV: &str = "PGPASSWORD";
 
