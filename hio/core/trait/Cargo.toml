@@ -1,0 +1,36 @@
+
+[package]
+readme = "README.md"
+name = "hio_trait"
+description = "Pure contract layer for hio: buffers, topology, drivers and ownership-lending streams"
+keywords = ["async", "io", "buffer", "zero-copy", "runtime"]
+categories = ["asynchronous", "no-std"]
+version = "0.2.2"
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+std = []
+idle = []
+
+[lints]
+workspace = true
+
+[dev-dependencies.hio_test_support]
+path = "../test/test_support"
+version = "0.1.0"

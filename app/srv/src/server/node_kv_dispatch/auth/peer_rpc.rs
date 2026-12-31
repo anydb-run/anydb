@@ -1,0 +1,514 @@
+//! Remote witness lease multi-path RPC client and topology-aware peer failover (`IF145` + `IF146`).
+
+use core::{
+  cell::{Cell, RefCell},
+  cmp::Reverse,
+  future::Future,
+  result::Result as CoreResult,
+  time::Duration,
+};
+use std::{net::SocketAddr, rc::Rc};
+
+use anydb_kv_shard::lease_rpc::{LeaseRpcResp, SVC_LEASE};
+use anydb_runtime_meta::ResolvedPeerMtlsCfg;
+use anydb_spi_cluster::{DriverErr, DriverResult, MemberState};
+use anydb_spi_type::{NetClass as SpiNetClass, NodeEndpointSet, NodeId, PlaneMask};
+use hio::{PlatDriver, current_net_core};
+use hio_ctrl::KeyedCooldown;
+use hio_exec::{join_all, timeout, try_now_ns};
+#[cfg(not(feature = "quic-mtls"))]
+use hio_quic_plain::{PlainConn, PlainEndpoint};
+#[cfg(feature = "quic-mtls")]
+use hio_rpc::PeerRpcConn;
+use hio_rpc::{
+  CallOpts, CallPlan, MAX_PATHS, MultiPathRpcClient, NetClass as RpcNetClass, PathMeta,
+  PathSlotView, PathState, Plane, PlaneMask as RpcPlaneMask, RpcErr,
+};
+
+#[cfg(not(feature = "quic-mtls"))]
+use crate::server::node::{ephemeral_bind_for, plain_cfg};
+use crate::server::node_topo::NodeTopoCoord;
+#[cfg(feature = "quic-mtls")]
+use crate::server::peer_mtls::{DEFAULT_PEER_ALPN, PeerClientEndpoint, PeerTransportCfg};
+
+const LEASE_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+const LEASE_RPC_TIMEOUT: Duration = Duration::from_millis(1_500);
+const LEASE_FAIL_COOLDOWN: Duration = Duration::from_millis(5_000);
+
+#[cfg(feature = "quic-mtls")]
+type LeaseRpcConn = PeerRpcConn<PlatDriver>;
+#[cfg(not(feature = "quic-mtls"))]
+type LeaseRpcConn = PlainConn<PlatDriver>;
+
+struct PeerLeaseSlot {
+  node_id: Option<NodeId>,
+  metas: Vec<PathMeta>,
+  mp: Option<Rc<MultiPathRpcClient<LeaseRpcConn>>>,
+  inactive: bool,
+}
+
+struct RpcWitnessLeaseInner {
+  core_idx: usize,
+  peer_mtls: RefCell<Option<ResolvedPeerMtlsCfg>>,
+  peers: RefCell<Vec<PeerLeaseSlot>>,
+  fail_cooldown: RefCell<KeyedCooldown<usize, ()>>,
+  topo: Option<NodeTopoCoord>,
+  last_topo_ver: Cell<u64>,
+  #[cfg(feature = "quic-mtls")]
+  peer_ep: RefCell<Option<Rc<PeerClientEndpoint<PlatDriver>>>>,
+  #[cfg(not(feature = "quic-mtls"))]
+  v4_ep: RefCell<Option<Rc<PlainEndpoint<PlatDriver>>>>,
+  #[cfg(not(feature = "quic-mtls"))]
+  v6_ep: RefCell<Option<Rc<PlainEndpoint<PlatDriver>>>>,
+  active_idx: Cell<usize>,
+}
+
+#[derive(Clone)]
+pub struct RpcWitnessLeaseAuthority {
+  inner: Rc<RpcWitnessLeaseInner>,
+}
+
+fn control_path_metas(set: &NodeEndpointSet) -> Vec<PathMeta> {
+  let mut ep_li: Vec<_> = set.for_plane(PlaneMask::CONTROL).collect();
+  ep_li.sort_by_key(|ep| (ep.net_class, Reverse(ep.weight), ep.addr));
+  let mut out = Vec::with_capacity(ep_li.len().min(MAX_PATHS));
+  for ep in ep_li {
+    if out.iter().any(|seen: &PathMeta| seen.addr == ep.addr) {
+      continue;
+    }
+    let net_class = match ep.net_class {
+      SpiNetClass::Private => RpcNetClass::Private,
+      SpiNetClass::Public => RpcNetClass::Public,
+    };
+    let mut planes = RpcPlaneMask::CONTROL;
+    if ep.plane.contains(PlaneMask::DATA) {
+      planes = planes.union(RpcPlaneMask::DATA);
+    }
+    if ep.plane.contains(PlaneMask::BULK) {
+      planes = planes.union(RpcPlaneMask::BULK);
+    }
+    out.push(
+      PathMeta::new(ep.addr)
+        .with_net_class(net_class)
+        .with_planes(planes)
+        .with_nic_group(ep.nic_group)
+        .with_weight(ep.weight),
+    );
+    if out.len() >= MAX_PATHS {
+      break;
+    }
+  }
+  out
+}
+
+fn control_slot_matches(view: &PathSlotView, meta: &PathMeta) -> bool {
+  view.state != PathState::CircuitOpen
+    && view.meta.addr == meta.addr
+    && view.meta.net_class == meta.net_class
+    && view.meta.nic_group == meta.nic_group
+}
+
+fn mp_has_live_control(mp: &MultiPathRpcClient<LeaseRpcConn>) -> bool {
+  mp.slot_views(Plane::Control)
+    .iter()
+    .any(|v| v.state != PathState::CircuitOpen)
+}
+
+async fn dial_lease_conn<Fut, E>(addr: SocketAddr, fut: Fut) -> Option<(SocketAddr, LeaseRpcConn)>
+where
+  Fut: Future<Output = CoreResult<LeaseRpcConn, E>>,
+{
+  timeout(LEASE_CONNECT_TIMEOUT, fut)
+    .await
+    .ok()
+    .and_then(CoreResult::ok)
+    .map(|conn| (addr, conn))
+}
+
+impl RpcWitnessLeaseAuthority {
+  /// Constructs a topology-aware witness lease authority keyed by peer node id.
+  pub(in crate::server) fn from_peer_endpoint_sets(
+    core_idx: usize,
+    peer_sets: Vec<(NodeId, NodeEndpointSet)>,
+    topo: Option<NodeTopoCoord>,
+  ) -> Self {
+    let peers: Vec<PeerLeaseSlot> = peer_sets
+      .into_iter()
+      .filter_map(|(id, set)| {
+        let metas = control_path_metas(&set);
+        (!metas.is_empty()).then_some(PeerLeaseSlot {
+          node_id: Some(id),
+          metas,
+          mp: None,
+          inactive: false,
+        })
+      })
+      .collect();
+    let fail_keys = peers.len();
+    Self {
+      inner: Rc::new(RpcWitnessLeaseInner {
+        core_idx,
+        peer_mtls: RefCell::new(None),
+        peers: RefCell::new(peers),
+        fail_cooldown: RefCell::new(KeyedCooldown::with_max_keys(fail_keys)),
+        topo,
+        last_topo_ver: Cell::new(0),
+        #[cfg(feature = "quic-mtls")]
+        peer_ep: RefCell::new(None),
+        #[cfg(not(feature = "quic-mtls"))]
+        v4_ep: RefCell::new(None),
+        #[cfg(not(feature = "quic-mtls"))]
+        v6_ep: RefCell::new(None),
+        active_idx: Cell::new(0),
+      }),
+    }
+  }
+
+  /// Attaches resolved peer mTLS credentials used for mixed plaintext/mTLS witness RPCs.
+  #[must_use]
+  pub(in crate::server) fn with_peer_mtls(self, peer_mtls: Option<ResolvedPeerMtlsCfg>) -> Self {
+    *self.inner.peer_mtls.borrow_mut() = peer_mtls;
+    #[cfg(feature = "quic-mtls")]
+    {
+      *self.inner.peer_ep.borrow_mut() = None;
+    }
+    self
+  }
+
+  /// Refreshes peer liveness from topology so `Draining`/`Down` peers are skipped immediately.
+  async fn sync_peer_states(&self) {
+    let Some(topo) = &self.inner.topo else {
+      return;
+    };
+    let Ok((_, snap)) = topo.snapshot().await else {
+      return;
+    };
+    if snap.ver.0 == self.inner.last_topo_ver.get() {
+      return;
+    }
+    self.inner.last_topo_ver.set(snap.ver.0);
+    let mut peers = self.inner.peers.borrow_mut();
+    let mut fail_cooldown = self.inner.fail_cooldown.borrow_mut();
+    for (idx, slot) in peers.iter_mut().enumerate() {
+      let Some(pid) = slot.node_id else {
+        continue;
+      };
+      let Some(member) = snap.member_li.iter().find(|m| m.id == pid) else {
+        continue;
+      };
+      if matches!(member.state, MemberState::Draining | MemberState::Down) {
+        slot.inactive = true;
+        slot.mp = None;
+      } else if slot.inactive {
+        slot.inactive = false;
+        fail_cooldown.remove(&idx);
+      }
+    }
+  }
+
+  fn drop_conn(&self, idx: usize) {
+    if let Some(slot) = self.inner.peers.borrow_mut().get_mut(idx) {
+      slot.mp = None;
+    }
+  }
+
+  fn mark_fail(&self, idx: usize) {
+    if let Ok(now_ns) = try_now_ns() {
+      self
+        .inner
+        .fail_cooldown
+        .borrow_mut()
+        .arm(idx, LEASE_FAIL_COOLDOWN, (), now_ns);
+    }
+  }
+
+  fn clear_fail(&self, idx: usize) {
+    self.inner.fail_cooldown.borrow_mut().remove(&idx);
+  }
+
+  fn in_cooldown(&self, idx: usize) -> bool {
+    try_now_ns()
+      .ok()
+      .is_some_and(|now_ns| self.inner.fail_cooldown.borrow().is_active(&idx, now_ns))
+  }
+
+  #[cfg(feature = "quic-mtls")]
+  fn peer_ep(&self) -> CoreResult<Rc<PeerClientEndpoint<PlatDriver>>, ()> {
+    let mut slot = self.inner.peer_ep.borrow_mut();
+    if let Some(ep) = slot.as_ref() {
+      return Ok(Rc::clone(ep));
+    }
+    let creds = self.inner.peer_mtls.borrow();
+    let mut transport =
+      PeerTransportCfg::from_resolved(self.inner.core_idx, creds.as_ref(), DEFAULT_PEER_ALPN)
+        .map_err(|_| ())?;
+    transport.plain_cfg = transport
+      .plain_cfg
+      .with_handshake_timeout(LEASE_CONNECT_TIMEOUT);
+    let ep_cfg = transport
+      .endpoint_cfg
+      .clone()
+      .with_handshake_timeout(LEASE_CONNECT_TIMEOUT);
+    transport = transport.with_endpoint_cfg(ep_cfg);
+    let ep = Rc::new(PeerClientEndpoint::new(current_net_core(), transport));
+    *slot = Some(Rc::clone(&ep));
+    Ok(ep)
+  }
+
+  #[cfg(not(feature = "quic-mtls"))]
+  fn ep_for(&self, addr: SocketAddr) -> CoreResult<Rc<PlainEndpoint<PlatDriver>>, ()> {
+    let mut slot = if addr.is_ipv6() {
+      self.inner.v6_ep.borrow_mut()
+    } else {
+      self.inner.v4_ep.borrow_mut()
+    };
+    if let Some(ep) = slot.as_ref() {
+      return Ok(Rc::clone(ep));
+    }
+    let ep = PlainEndpoint::bind(
+      current_net_core(),
+      ephemeral_bind_for(addr),
+      plain_cfg(self.inner.core_idx),
+    )
+    .map(Rc::new)
+    .map_err(|_| ())?;
+    *slot = Some(Rc::clone(&ep));
+    Ok(ep)
+  }
+
+  async fn get_client(&self, idx: usize) -> CoreResult<Rc<MultiPathRpcClient<LeaseRpcConn>>, ()> {
+    #[cfg(not(feature = "quic-mtls"))]
+    if self.inner.peer_mtls.borrow().is_some() {
+      return Err(());
+    }
+    let (metas, missing) = {
+      let peers = self.inner.peers.borrow();
+      let slot = peers.get(idx).ok_or(())?;
+      let metas = slot.metas.clone();
+      let mut missing = metas.clone();
+      if let Some(mp) = slot.mp.as_ref() {
+        let views = mp.slot_views(Plane::Control);
+        let any_live = views.iter().any(|v| v.state != PathState::CircuitOpen);
+        missing.retain(|m| !views.iter().any(|v| control_slot_matches(v, m)));
+        let in_cooldown = self.in_cooldown(idx);
+        if missing.is_empty() || (any_live && in_cooldown) {
+          return Ok(Rc::clone(mp));
+        }
+      }
+      (metas, missing)
+    };
+    #[cfg(feature = "quic-mtls")]
+    let fresh_conns: Vec<(SocketAddr, LeaseRpcConn)> = {
+      let ep = self.peer_ep()?;
+      join_all(missing.iter().map(|m| {
+        let ep = Rc::clone(&ep);
+        let (addr, nc) = (
+          m.addr,
+          match m.net_class {
+            RpcNetClass::Private => SpiNetClass::Private,
+            RpcNetClass::Public => SpiNetClass::Public,
+          },
+        );
+        async move { dial_lease_conn(addr, ep.connect_addr(addr, nc, true)).await }
+      }))
+      .await
+      .into_iter()
+      .flatten()
+      .collect()
+    };
+    #[cfg(not(feature = "quic-mtls"))]
+    let fresh_conns: Vec<(SocketAddr, LeaseRpcConn)> = {
+      if missing.iter().any(|m| m.net_class == RpcNetClass::Public) {
+        return Err(());
+      }
+      let targets: Vec<_> = missing
+        .iter()
+        .filter_map(|m| self.ep_for(m.addr).ok().map(|ep| (m.addr, ep)))
+        .collect();
+      join_all(
+        targets
+          .into_iter()
+          .map(|(addr, ep)| async move { dial_lease_conn(addr, ep.connect(addr)).await }),
+      )
+      .await
+      .into_iter()
+      .flatten()
+      .collect()
+    };
+    let mut peers = self.inner.peers.borrow_mut();
+    let slot = peers.get_mut(idx).ok_or(())?;
+    let mp = match slot.mp.take() {
+      Some(existing) => {
+        for (addr, _) in &fresh_conns {
+          let _ = existing.remove_path(*addr);
+        }
+        let views = existing.slot_views(Plane::Control);
+        let active_metas: Vec<PathMeta> = metas
+          .iter()
+          .copied()
+          .filter(|m| {
+            fresh_conns.iter().any(|(a, _)| *a == m.addr)
+              || views.iter().any(|v| control_slot_matches(v, m))
+          })
+          .collect();
+        if !active_metas.is_empty()
+          && existing
+            .sync_paths(&active_metas, |m| {
+              fresh_conns
+                .iter()
+                .find(|(a, _)| *a == m.addr)
+                .map(|(_, c)| c.clone())
+                .ok_or(RpcErr::Closed)
+            })
+            .is_ok()
+        {
+          Some(existing)
+        } else {
+          None
+        }
+      }
+      None => {
+        let created = Rc::new(MultiPathRpcClient::with_default());
+        let added = metas
+          .iter()
+          .filter(|m| {
+            fresh_conns
+              .iter()
+              .find(|(a, _)| *a == m.addr)
+              .is_some_and(|(_, conn)| created.add_path(**m, conn.clone()).is_ok())
+          })
+          .count();
+        (added > 0).then_some(created)
+      }
+    };
+    let Some(mp) = mp else {
+      self.mark_fail(idx);
+      return Err(());
+    };
+    let live_cnt = mp
+      .slot_views(Plane::Control)
+      .iter()
+      .filter(|v| v.state != PathState::CircuitOpen)
+      .count();
+    if live_cnt == 0 {
+      self.mark_fail(idx);
+      return Err(());
+    }
+    slot.mp = Some(Rc::clone(&mp));
+    if live_cnt < metas.len() {
+      self.mark_fail(idx);
+    } else {
+      self.clear_fail(idx);
+    }
+    Ok(mp)
+  }
+
+  pub(super) async fn call_peer<Req: icode::Encode>(
+    &self,
+    method_id: u32,
+    req: &Req,
+    failover_on_sent_err: bool,
+  ) -> DriverResult<LeaseRpcResp> {
+    self.sync_peer_states().await;
+    let (len, active_cnt) = {
+      let peers = self.inner.peers.borrow();
+      (
+        peers.len(),
+        peers.iter().filter(|slot| !slot.inactive).count(),
+      )
+    };
+    if len == 0 || active_cnt == 0 {
+      return Err(DriverErr::NoQuorum);
+    }
+    let (start, mut last_err, mut active_seen) =
+      (self.inner.active_idx.get(), None::<DriverErr>, 0_usize);
+    let step = |cur: usize| self.inner.active_idx.set((cur + 1) % len);
+    for off in 0..len {
+      let cur = (start + off) % len;
+      let skip = {
+        let peers = self.inner.peers.borrow();
+        let slot = &peers[cur];
+        let live = slot.mp.as_ref().is_some_and(|mp| mp_has_live_control(mp));
+        slot.inactive
+          || (!live
+            && self.in_cooldown(cur)
+            && (active_seen + 1 < active_cnt || last_err.is_some()))
+      };
+      if skip {
+        if !self.inner.peers.borrow()[cur].inactive {
+          active_seen += 1;
+        }
+        step(cur);
+        continue;
+      }
+      active_seen += 1;
+      let Ok(mp) = self.get_client(cur).await else {
+        self.mark_fail(cur);
+        step(cur);
+        last_err.get_or_insert(DriverErr::NoQuorum);
+        continue;
+      };
+      let plan = CallPlan::new(Plane::Control);
+      let opts = CallOpts::default().with_timeout(LEASE_RPC_TIMEOUT);
+      match timeout(
+        LEASE_RPC_TIMEOUT,
+        mp.unary_with_plan(plan, SVC_LEASE, method_id, req, opts),
+      )
+      .await
+      {
+        Ok(Ok(LeaseRpcResp::Err(err))) => {
+          let derr = DriverErr::from(err);
+          if matches!(
+            derr,
+            DriverErr::NoQuorum | DriverErr::Fenced | DriverErr::NotLeader { .. }
+          ) {
+            self.clear_fail(cur);
+            step(cur);
+            if failover_on_sent_err {
+              last_err = Some(derr);
+              continue;
+            }
+          } else if matches!(derr, DriverErr::Internal(_)) && failover_on_sent_err && len > 1 {
+            // Peer may be evicted (`NotVoter`) or finalizing witness reconfiguration; fail over.
+            self.mark_fail(cur);
+            step(cur);
+            last_err = Some(derr);
+            continue;
+          } else {
+            self.clear_fail(cur);
+          }
+          return Err(derr);
+        }
+        Ok(Ok(resp)) => {
+          self.clear_fail(cur);
+          self.inner.active_idx.set(cur);
+          return Ok(resp);
+        }
+        Err(_)
+        | Ok(Err(
+          RpcErr::Timeout
+          | RpcErr::Closed
+          | RpcErr::Transport(_)
+          | RpcErr::Draining
+          | RpcErr::Canceled,
+        )) => {
+          if !mp_has_live_control(&mp) {
+            self.drop_conn(cur);
+          }
+          self.mark_fail(cur);
+          step(cur);
+          if failover_on_sent_err {
+            last_err.get_or_insert(DriverErr::NoQuorum);
+            continue;
+          }
+          return Err(last_err.unwrap_or(DriverErr::NoQuorum));
+        }
+        Ok(Err(err)) => {
+          self.drop_conn(cur);
+          return Err(DriverErr::Internal(err.to_string().into()));
+        }
+      }
+    }
+    Err(last_err.unwrap_or(DriverErr::NoQuorum))
+  }
+}

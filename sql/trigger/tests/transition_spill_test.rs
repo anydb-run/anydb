@@ -1,0 +1,501 @@
+//! Transition capture, spill segments, binary codec round-trips and failure
+//! atomicity.
+
+#[path = "support/after.rs"]
+mod after;
+#[path = "support/capture.rs"]
+mod capture;
+#[path = "support/catalog.rs"]
+mod catalog;
+#[path = "support/fired.rs"]
+mod fired;
+mod support;
+
+use std::str::FromStr;
+
+use anydb_base::{
+  ColId, JsonbDoc, OwnedBit, OwnedDatum, OwnedTsQuery, OwnedTsVector, SqlArray, SqlDecimal,
+  SqlInterval,
+};
+use anydb_spi_type::SqlType;
+use anydb_sql_dialect::PgDialect;
+use anydb_trigger::{
+  Event, EventSet, Level, ReplRole, RowImage, SpillHandle, Timing, TransitionBuffer,
+  TransitionCapture, TriggerSet,
+};
+use catalog::*;
+use crc32c_simd::crc32c;
+use hio_sync::AbortSource;
+use hipstr::{LocalHipByt, LocalHipStr};
+use support::*;
+use tier_codec::CodecKind;
+
+#[test]
+fn statement_transition_capture_streams_spilled_row() {
+  let mut trigger = trg("audit", Timing::After, Level::Statement, EventSet::INSERT);
+  trigger.transition = transition_alias(None, Some("new_rows"));
+  let set = TriggerSet::for_dialect::<PgDialect>(vec![trigger]).unwrap();
+  assert_eq!(
+    set.capture_needed(Event::Insert, ReplRole::Origin),
+    (false, true)
+  );
+  let meta = table_meta(vec![
+    col(1, "id", SqlType::Int4),
+    col(2, "note", SqlType::Text),
+  ]);
+  let mut fx = Fixture::new(meta, set);
+  let mut capture = TransitionCapture::new(false, true, 48);
+  for id in 0..5 {
+    let row = RowImage::new(vec![
+      OwnedDatum::Int4(id),
+      OwnedDatum::Text(LocalHipStr::from("0123456789")),
+    ]);
+    fx.capture_row(&mut capture, None, Some(row)).unwrap();
+  }
+  let new_capture = capture.new.as_ref().unwrap();
+  assert_eq!(new_capture.row_cnt(), 5);
+  let segment_cnt = new_capture.segment_cnt();
+  assert!(segment_cnt >= 1);
+
+  fx.fire_statement(Timing::After, Event::Insert, &[], Some(&capture))
+    .unwrap();
+  assert_eq!(fx.host.scanned_cnt, Some(5));
+  assert_eq!(fx.host.fired_name_li(), vec!["audit"]);
+
+  block_on(Box::pin(capture.clear(&mut fx.spill))).unwrap();
+  assert_eq!(fx.spill.released_li.len(), segment_cnt);
+
+  let err = fx
+    .fire_statement(Timing::After, Event::Insert, &[], None)
+    .unwrap_err();
+  assert_eq!(err.sqlstate(), "XX000");
+}
+
+#[test]
+fn row_transition_table_is_visible_at_statement_end() {
+  let mut trigger = trg("row_audit", Timing::After, Level::Row, EventSet::UPDATE);
+  trigger.transition = transition_alias(Some("old_rows"), Some("new_rows"));
+  let set = TriggerSet::for_dialect::<PgDialect>(vec![trigger]).unwrap();
+  assert_eq!(
+    set.capture_needed(Event::Update, ReplRole::Origin),
+    (true, true)
+  );
+  let mut fx = Fixture::new(table_meta(vec![col(1, "id", SqlType::Int4)]), set);
+  let mut capture = TransitionCapture::new(true, true, 1 << 20);
+  let old = RowImage::new(vec![OwnedDatum::Int4(1)]);
+  let new = RowImage::new(vec![OwnedDatum::Int4(2)]);
+  fx.capture_row(&mut capture, Some(old.clone()), Some(new.clone()))
+    .unwrap();
+  fx.after_row(
+    Event::Update,
+    Some(&old),
+    Some(&new),
+    &[ColId::new(1)],
+    Some(&capture),
+  )
+  .unwrap();
+  assert_eq!(fx.host.scanned_cnt, Some(2));
+  assert_eq!(fx.host.fired_name_li(), vec!["row_audit"]);
+
+  let err = fx
+    .after_row(
+      Event::Update,
+      Some(&old),
+      Some(&new),
+      &[ColId::new(1)],
+      None,
+    )
+    .unwrap_err();
+  assert_eq!(err.sqlstate(), "XX000");
+}
+
+#[test]
+fn transition_view_exposes_only_declared_relation() {
+  let mut trigger = trg(
+    "new_only",
+    Timing::After,
+    Level::Statement,
+    EventSet::UPDATE,
+  );
+  trigger.transition = transition_alias(None, Some("new_rows"));
+  let set = TriggerSet::for_dialect::<PgDialect>(vec![trigger]).unwrap();
+  let meta = table_meta(vec![col(1, "id", SqlType::Int4)]);
+  let mut fx = Fixture::new(meta, set);
+  let mut capture = TransitionCapture::new(true, true, 1 << 20);
+  let old = RowImage::new(vec![OwnedDatum::Int4(1)]);
+  let new = RowImage::new(vec![OwnedDatum::Int4(2)]);
+  fx.capture_row(&mut capture, Some(old), Some(new)).unwrap();
+  fx.fire_statement(Timing::After, Event::Update, &[], Some(&capture))
+    .unwrap();
+  assert_eq!(fx.host.scanned_cnt, Some(1));
+}
+
+#[test]
+fn transition_buffer_spills_and_replays_in_order() {
+  let row_li: Vec<RowImage> = (0..10)
+    .map(|id| {
+      RowImage::new(vec![
+        OwnedDatum::Int4(id),
+        OwnedDatum::Text(LocalHipStr::from("x".repeat(40))),
+      ])
+    })
+    .collect();
+  let mut spill = TestSpill::default();
+  let mut buffer = TransitionBuffer::new(64);
+  for row in &row_li {
+    block_on(Box::pin(buffer.push(&mut spill, row.clone()))).unwrap();
+  }
+  assert_eq!(buffer.row_cnt(), 10);
+  assert!(buffer.segment_cnt() >= 1);
+
+  let first: Vec<RowImage> = {
+    let mut iter = buffer.iter(&spill);
+    block_on(Box::pin(async {
+      let mut out = Vec::new();
+      while let Some(row) = iter.next_row().await {
+        out.push(row.unwrap().into_owned());
+      }
+      out
+    }))
+  };
+  assert_eq!(first, row_li);
+  let second: Vec<RowImage> = {
+    let mut iter = buffer.iter(&spill);
+    block_on(Box::pin(async {
+      let mut out = Vec::new();
+      while let Some(row) = iter.next_row().await {
+        out.push(row.unwrap().into_owned());
+      }
+      out
+    }))
+  };
+  assert_eq!(second, row_li);
+
+  let segment_cnt = buffer.segment_cnt();
+  block_on(Box::pin(buffer.clear(&mut spill))).unwrap();
+  assert_eq!(spill.released_li.len(), segment_cnt);
+  assert!(buffer.is_empty());
+  assert_eq!(buffer.row_cnt(), 0);
+}
+
+#[test]
+fn corrupt_transition_segment_reports_internal_error() {
+  let mut spill = TestSpill::default();
+  let mut buffer = TransitionBuffer::new(0);
+  for id in 0..3 {
+    let row = RowImage::new(vec![OwnedDatum::Int4(id)]);
+    block_on(Box::pin(buffer.push(&mut spill, row))).unwrap();
+  }
+  assert_eq!(buffer.segment_cnt(), 3);
+  spill.segment_li[0][0] ^= 0xff;
+  let err = {
+    let mut iter = buffer.iter(&spill);
+    block_on(Box::pin(async {
+      iter.next_row().await.unwrap().unwrap_err()
+    }))
+  };
+  assert_eq!(err.sqlstate(), "XX000");
+}
+
+#[test]
+fn transition_segment_round_trips_every_scalar() {
+  let row = RowImage::new(vec![
+    OwnedDatum::Null,
+    OwnedDatum::Bool(true),
+    OwnedDatum::Int1(-1),
+    OwnedDatum::Uint1(2),
+    OwnedDatum::Int2(-3),
+    OwnedDatum::Uint2(4),
+    OwnedDatum::Int4(-5),
+    OwnedDatum::Uint4(6),
+    OwnedDatum::Int8(-7),
+    OwnedDatum::Uint8(8),
+    OwnedDatum::Int128((-9_i128).into()),
+    OwnedDatum::Uint128(10_u128.into()),
+    OwnedDatum::Float4(1.5),
+    OwnedDatum::Float8(-2.5),
+    OwnedDatum::Text(LocalHipStr::from("text")),
+    OwnedDatum::Bytea(LocalHipByt::from(&b"bytes"[..])),
+    OwnedDatum::Uuid("936da01f-9abd-4d9d-80c7-02af85c822a8".parse().unwrap()),
+    OwnedDatum::Timestamp("2024-01-02T03:04:05Z".parse().unwrap()),
+    OwnedDatum::Date(19_000),
+    OwnedDatum::Time(123_456),
+    OwnedDatum::TimeTz(123_456, -3_600),
+    OwnedDatum::Interval(SqlInterval {
+      month: 1,
+      day: 2,
+      micro: 3,
+    }),
+    OwnedDatum::Vector(vec![1.5, -2.5]),
+    OwnedDatum::Oid(42),
+    OwnedDatum::Jsonb(JsonbDoc::from_json_str(r#"{"a":1}"#).unwrap()),
+    OwnedDatum::Inet("10.0.0.0/8".parse().unwrap()),
+    OwnedDatum::Numeric(SqlDecimal::from_str("1.25").unwrap()),
+    OwnedDatum::MacAddr([0x08, 0x00, 0x2b, 0x01, 0x02, 0x03]),
+    OwnedDatum::MacAddr8([0x08, 0x00, 0x2b, 0xff, 0xfe, 0x01, 0x02, 0x03]),
+    OwnedDatum::Bit(OwnedBit::from_bits(3, &[0xa0]).unwrap()),
+    OwnedDatum::TsVector(
+      OwnedTsVector::from_wire(vec![1, 3, b'f', b'o', b'o', 0, b'A'].into_boxed_slice()).unwrap(),
+    ),
+    OwnedDatum::TsQuery(
+      OwnedTsQuery::from_wire(vec![0x01, 3, b'f', b'o', b'o'].into_boxed_slice()).unwrap(),
+    ),
+  ]);
+  let mut spill = TestSpill::default();
+  let mut buffer = TransitionBuffer::new(0);
+  block_on(Box::pin(buffer.push(&mut spill, row.clone()))).unwrap();
+  let decoded: Vec<RowImage> = {
+    let mut iter = buffer.iter(&spill);
+    block_on(Box::pin(async {
+      let mut out = Vec::new();
+      while let Some(row) = iter.next_row().await {
+        out.push(row.unwrap().into_owned());
+      }
+      out
+    }))
+  };
+  assert_eq!(decoded, vec![row]);
+}
+
+#[test]
+fn transition_segment_round_trips_binary_scalar() {
+  let row = RowImage::new(vec![
+    OwnedDatum::Timestamp("1969-12-31T23:59:59.123456Z".parse().unwrap()),
+    OwnedDatum::Uuid("00000000-0000-0000-0000-00000000ffff".parse().unwrap()),
+    OwnedDatum::Inet("2001:db8::1/64".parse().unwrap()),
+    OwnedDatum::Numeric(SqlDecimal::small(1, -200)),
+  ]);
+  let mut spill = TestSpill::default();
+  let mut buffer = TransitionBuffer::new(0);
+  block_on(Box::pin(buffer.push(&mut spill, row.clone()))).unwrap();
+  let decoded: Vec<RowImage> = {
+    let mut iter = buffer.iter(&spill);
+    block_on(Box::pin(async {
+      let mut out = Vec::new();
+      while let Some(row) = iter.next_row().await {
+        out.push(row.unwrap().into_owned());
+      }
+      out
+    }))
+  };
+  assert_eq!(decoded, vec![row]);
+}
+
+#[test]
+fn transition_buffer_write_failure_rolls_back() {
+  let mut spill = TestSpill {
+    fail_after: Some(2),
+    ..Default::default()
+  };
+  let mut buffer = TransitionBuffer::new(0);
+  for id in 0..2 {
+    let row = RowImage::new(vec![OwnedDatum::Int4(id)]);
+    block_on(Box::pin(buffer.push(&mut spill, row))).unwrap();
+  }
+  assert_eq!(buffer.segment_cnt(), 2);
+  assert_eq!(buffer.row_cnt(), 2);
+  let err = block_on(Box::pin(
+    buffer.push(&mut spill, RowImage::new(vec![OwnedDatum::Int4(9)])),
+  ))
+  .unwrap_err();
+  assert_eq!(err.sqlstate(), "XX000");
+  assert!(buffer.is_empty());
+  assert_eq!(buffer.row_cnt(), 0);
+  assert_eq!(buffer.segment_cnt(), 0);
+  assert_eq!(spill.segment_li.len(), 2);
+  assert_eq!(spill.released_li, vec![SpillHandle(0), SpillHandle(1)]);
+}
+
+#[test]
+fn transition_capture_failure_discards_old_and_new() {
+  let set = TriggerSet::for_dialect::<PgDialect>(Vec::new()).unwrap();
+  let mut fx = Fixture::new(table_meta(vec![col(1, "id", SqlType::Int4)]), set);
+  fx.spill.fail_after = Some(1);
+  let mut capture = TransitionCapture::new(true, true, 0);
+  let old = RowImage::new(vec![OwnedDatum::Int4(1)]);
+  let new = RowImage::new(vec![OwnedDatum::Int4(2)]);
+  let err = fx
+    .capture_row(&mut capture, Some(old), Some(new))
+    .unwrap_err();
+  assert_eq!(err.sqlstate(), "XX000");
+  assert_eq!(fx.spill.segment_li.len(), 1);
+  assert_eq!(fx.spill.released_li, vec![SpillHandle(0)]);
+  assert!(capture.old.as_ref().is_some_and(|buffer| buffer.is_empty()));
+  assert!(capture.new.as_ref().is_some_and(|buffer| buffer.is_empty()));
+}
+
+#[test]
+fn capture_cancel_discards_sealed_segment() {
+  let set = TriggerSet::for_dialect::<PgDialect>(Vec::new()).unwrap();
+  let mut fx = Fixture::new(table_meta(vec![col(1, "id", SqlType::Int4)]), set);
+  let mut capture = TransitionCapture::new(true, false, 0);
+  let old = RowImage::new(vec![OwnedDatum::Int4(1)]);
+  fx.capture_row(&mut capture, Some(old.clone()), None)
+    .unwrap();
+  assert_eq!(capture.old.as_ref().unwrap().segment_cnt(), 1);
+
+  let source = AbortSource::new();
+  let token = source.token();
+  source.abort();
+  let err = block_on(Box::pin(
+    fx.runner(ReplRole::Origin)
+      .with_abort(token)
+      .capture_row(&mut capture, Some(old), None),
+  ))
+  .unwrap_err();
+  assert_eq!(err.sqlstate(), "57014");
+  assert_eq!(fx.spill.released_li, vec![SpillHandle(0)]);
+  assert!(capture.old.as_ref().is_some_and(|buffer| buffer.is_empty()));
+}
+
+#[test]
+fn transition_buffer_counts_array_heap_byte() {
+  let value_li: Vec<i32> = (0..1_024).collect();
+  let array = SqlArray::from_i32_slice(&value_li).unwrap();
+  let heap_byte_cnt = array.as_bytes().len();
+  assert!(heap_byte_cnt >= 4_096);
+  let image = RowImage::new(vec![OwnedDatum::Array(array)]);
+  assert!(image.approx_byte_cnt() >= heap_byte_cnt);
+}
+
+#[test]
+fn transition_buffer_counts_df1_38_byte_size() {
+  let bit = OwnedBit::from_bits(4_096, &vec![0x5a; 512]).unwrap();
+  let bit_len = bit.as_bytes().len();
+  let tsv =
+    OwnedTsVector::from_wire(vec![1, 3, b'f', b'o', b'o', 0, b'A'].into_boxed_slice()).unwrap();
+  let tsv_len = tsv.as_bytes().len();
+  let tsq = OwnedTsQuery::from_wire(vec![0x01, 3, b'f', b'o', b'o'].into_boxed_slice()).unwrap();
+  let tsq_len = tsq.as_bytes().len();
+  let image = RowImage::new(vec![
+    OwnedDatum::MacAddr([1, 2, 3, 4, 5, 6]),
+    OwnedDatum::MacAddr8([1, 2, 3, 4, 5, 6, 7, 8]),
+    OwnedDatum::Bit(bit),
+    OwnedDatum::TsVector(tsv),
+    OwnedDatum::TsQuery(tsq),
+  ]);
+  assert!(image.approx_byte_cnt() >= 6 + 8 + bit_len + tsv_len + tsq_len);
+}
+
+#[test]
+fn sealed_segment_keeps_the_little_endian_row_format() {
+  let row = RowImage::new(vec![
+    OwnedDatum::Int4(0x0102_0304),
+    OwnedDatum::Text(LocalHipStr::from("hi")),
+    OwnedDatum::Null,
+  ]);
+  let mut buffer = TransitionBuffer::new(0);
+  let mut spill = TestSpill::default();
+  block_on(Box::pin(buffer.push(&mut spill, row.clone()))).expect("seal the segment");
+  assert_eq!(spill.segment_li.len(), 1);
+
+  // One row, three values: segment count/width are little-endian u32, while
+  // each tagged datum uses `core/base::datum_codec` compact layout (big-endian
+  // fixed fields plus varint length prefixes), wrapped in a CRC32C-protected
+  // `TCF1` frame even when short or incompressible.
+  let expected_body = [
+    1, 0, 0, 0, // row count
+    3, 0, 0, 0, // value width
+    6, 0x01, 0x02, 0x03, 0x04, // TAG_I32 + i32 BE
+    14, 2, b'h', b'i', // TAG_TEXT + varint length + bytes
+    0,    // TAG_NULL
+  ];
+  let mut expected = Vec::with_capacity(5 + expected_body.len() + 4);
+  expected.extend_from_slice(b"TCF1");
+  expected.push(CodecKind::Raw.tag());
+  expected.extend_from_slice(&expected_body);
+  let sum = crc32c(&expected);
+  expected.extend_from_slice(&sum.to_le_bytes());
+  assert_eq!(spill.segment_li[0], expected);
+
+  let decoded = block_on(Box::pin(async {
+    let mut iter = buffer.iter(&spill);
+    let mut row_li = Vec::new();
+    while let Some(row) = iter.next_row().await {
+      row_li.push(row.expect("decode sealed segment").into_owned());
+    }
+    row_li
+  }));
+  assert_eq!(decoded, vec![row]);
+}
+
+#[test]
+fn transition_segment_protects_raw_boundary_and_rejects_corruption() {
+  // Cover empty, 511-byte boundary, 512-byte boundary, magic-prefixed,
+  // incompressible, and compressed segments, plus corrupt tag/body/magic/tail.
+  let mut empty_buf = TransitionBuffer::new(0);
+  let mut empty_spill = TestSpill::default();
+  block_on(Box::pin(
+    empty_buf.push(&mut empty_spill, RowImage::new(vec![])),
+  ))
+  .unwrap();
+  assert_eq!(empty_spill.segment_li.len(), 1);
+  assert!(empty_spill.segment_li[0].starts_with(b"TCF1"));
+
+  // Magic-prefixed payload and boundary sizes around the 511 / 512 byte raw
+  // frame boundary: the compact segment body spends eleven bytes on the row
+  // count, row width, value tag and two-byte varint length before the payload.
+  for payload_len in [0_usize, 500, 501, 1_024] {
+    let mut data = vec![b'T'; payload_len];
+    if data.len() >= 4 {
+      data[..4].copy_from_slice(b"TCF1");
+    }
+    let row = RowImage::new(vec![OwnedDatum::Bytea(LocalHipByt::from(data.as_slice()))]);
+    let mut buf = TransitionBuffer::new(0);
+    let mut spill = TestSpill::default();
+    block_on(Box::pin(buf.push(&mut spill, row.clone()))).unwrap();
+    let frame = &spill.segment_li[0];
+    assert!(frame.starts_with(b"TCF1"));
+
+    // Corrupting the payload, magic, tag, or CRC must fail without producing rows.
+    for flip_idx in [0, 4, 5, frame.len() / 2, frame.len() - 1] {
+      let mut bad_seg = spill.segment_li.clone();
+      bad_seg[0][flip_idx] ^= 0x01;
+      let bad_spill = TestSpill {
+        segment_li: bad_seg,
+        ..Default::default()
+      };
+      let err = block_on(Box::pin(async {
+        let mut iter = buf.iter(&bad_spill);
+        iter.next_row().await.unwrap().unwrap_err()
+      }));
+      assert_eq!(err.sqlstate(), "XX000");
+    }
+
+    // Truncating the frame must fail cleanly.
+    let mut trunc_seg = spill.segment_li.clone();
+    trunc_seg[0].pop();
+    let trunc_spill = TestSpill {
+      segment_li: trunc_seg,
+      ..Default::default()
+    };
+    let err = block_on(Box::pin(async {
+      let mut iter = buf.iter(&trunc_spill);
+      iter.next_row().await.unwrap().unwrap_err()
+    }));
+    assert_eq!(err.sqlstate(), "XX000");
+
+    // Unmodified frame round-trips intact.
+    let decoded = block_on(Box::pin(async {
+      let mut iter = buf.iter(&spill);
+      let mut rows = Vec::new();
+      while let Some(r) = iter.next_row().await {
+        rows.push(r.unwrap().into_owned());
+      }
+      rows
+    }));
+    assert_eq!(decoded, vec![row]);
+  }
+}
+
+#[test]
+fn transition_spill_rejects_non_finite_vector() {
+  let mut buffer = TransitionBuffer::new(1);
+  let mut spill = TestSpill::default();
+  let err = block_on(Box::pin(buffer.push(
+    &mut spill,
+    RowImage::new(vec![OwnedDatum::Vector(vec![1.0, f32::NAN])]),
+  )))
+  .expect_err("non-finite vector must not encode into a spill segment");
+  assert_eq!(err.sqlstate(), "XX000");
+}

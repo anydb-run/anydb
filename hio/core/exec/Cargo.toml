@@ -1,0 +1,144 @@
+
+[package]
+version = "0.2.4"
+readme = "README.md"
+name = "hio_exec"
+description = "Single-core thread-per-core async scheduler kernel for hio"
+keywords = ["async", "runtime", "executor", "scheduler", "timer"]
+categories = ["asynchronous", "concurrency"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["std"]
+std = ["hio_trait/std", "hio_slab/std", "hio_queue/std"]
+test-support = []
+
+[dependencies.crypto_base]
+version = "0.1.0"
+path = "../../../alg/hash/crypto_base"
+
+[dependencies.hio_queue]
+version = "0.2.2"
+path = "../queue"
+default-features = false
+
+[dependencies.hio_trait]
+path = "../trait"
+version = "0.2.2"
+default-features = false
+
+[dependencies.hio_slab]
+path = "../slab"
+version = "0.2.2"
+default-features = false
+
+[lints]
+workspace = true
+
+[dev-dependencies.hio_mock]
+path = "../mock"
+version = "0.2.2"
+
+[dev-dependencies.hio_test_support]
+path = "../test/test_support"
+version = "0.1.0"
+
+[[test]]
+name = "blocking"
+required-features = ["std"]
+
+[[test]]
+name = "comb"
+required-features = ["std"]
+
+[[test]]
+name = "exec"
+required-features = ["std"]
+
+[[test]]
+name = "fast_wake"
+required-features = ["std"]
+
+[[test]]
+name = "queue"
+required-features = ["std"]
+
+[[test]]
+name = "r37b01"
+required-features = ["std"]
+
+[[test]]
+name = "salt"
+required-features = ["std"]
+
+[[test]]
+name = "sched"
+required-features = ["std"]
+
+[[test]]
+name = "sync_wake"
+required-features = ["std"]
+
+[[test]]
+name = "task"
+required-features = ["std"]
+
+[[test]]
+name = "ui_bridge"
+required-features = ["std"]
+
+[[test]]
+name = "unit_exec"
+required-features = ["std", "test-support"]
+
+[[test]]
+name = "unit_group"
+required-features = ["std", "test-support"]
+
+[[test]]
+name = "unit_queue"
+required-features = ["std", "test-support"]
+
+[[test]]
+name = "unit_reclaim"
+required-features = ["std", "test-support"]
+
+[[test]]
+name = "unit_slab"
+required-features = ["std", "test-support"]
+
+[[test]]
+name = "unit_tls"
+required-features = ["std", "test-support"]
+
+[[test]]
+name = "unit_waker"
+required-features = ["std", "test-support"]
+
+[[example]]
+name = "exec_loop"
+required-features = ["std"]
+
+[[bench]]
+name = "gv4_01_trampoline"
+harness = false
+required-features = ["std"]
+
+[[bench]]
+name = "r37b01"
+harness = false
+required-features = ["std"]

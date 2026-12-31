@@ -1,0 +1,19 @@
+{
+  "name": "@anydb/cert-worker",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "dependencies": {
+    "@anydb/cert-core": "workspace:*",
+    "@anydb/cert-cdn-aliyun": "workspace:*",
+    "@anydb/cert-cdn-cloudflare": "workspace:*",
+    "@anydb/cert-cdn-tencent": "workspace:*",
+    "@anydb/cert-dns-aliyun": "workspace:*",
+    "@anydb/cert-dns-huawei": "workspace:*",
+    "@anydb/cert-dns-tencent": "workspace:*",
+    "@anydb/cert-flow": "workspace:*",
+    "@anydb/cert-store-sql": "workspace:*"
+  }
+}

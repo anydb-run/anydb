@@ -1,0 +1,73 @@
+[package]
+name = "anydb_worker_host"
+description = "Per-core !Send hio-based fetch, connect (TCP/TLS/STARTTLS), egress policy, and storage/error bridges for anydb workers"
+keywords = ["worker", "fetch", "sockets", "tls", "hio"]
+categories = ["network-programming", "asynchronous", "database-implementations"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+anydb_spi_kv.workspace = true
+anydb_spi_tenant.workspace = true
+anydb_spi_type.workspace = true
+anydb_spi_rel.workspace = true
+anydb_rel_sys.workspace = true
+anydb_store.workspace = true
+icode.workspace = true
+anydb_spi_obj.workspace = true
+anydb_spi_worker.workspace = true
+byte_b64.workspace = true
+chunk_aead.workspace = true
+getrandom.workspace = true
+hio_buf.workspace = true
+hio_dns = { path = "../../hio/net/dns", version = "0.2.2" }
+hio_exec.workspace = true
+hio_net = { path = "../../hio/net/net", version = "0.2.0" }
+hio_req.workspace = true
+hio_tcp = { path = "../../hio/net/tcp", version = "0.2.1" }
+hio_tls.workspace = true
+hio_trait.workspace = true
+ihash.workspace = true
+mapped_cidr.workspace = true
+smtp_codec.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+hio_linux = { path = "../../hio/driver/linux", version = "0.2.2", default-features = false, features = [
+  "uring",
+  "poll",
+  "tcp",
+  "udp"
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+hio_mac = { path = "../../hio/driver/mac", version = "0.2.3", default-features = false, features = [
+  "tcp",
+  "udp"
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+hio_win = { path = "../../hio/driver/win", version = "0.2.2", default-features = false, features = [
+  "tcp",
+  "udp"
+] }
+
+[dev-dependencies]
+anydb_mock_obj.workspace = true
+anydb_mock_kv.workspace = true
+anydb_mock_worker.workspace = true
+hio = { workspace = true, features = ["tcp", "dns", "req", "tls", "macro"] }
+hio_cert.workspace = true
+hlc_clock.workspace = true
+rcgen = { workspace = true, default-features = false, features = ["ring"] }
+rustls = { workspace = true, default-features = false, features = [
+  "std",
+  "tls12"
+] }

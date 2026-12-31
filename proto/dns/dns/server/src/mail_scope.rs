@@ -1,0 +1,368 @@
+//! Cross-tenant resolution of mail domain ownership and delegated `mail_cname_base` rows.
+//!
+//! A synthesized DKIM owner name (`s1.<slug>.dkim.<base>`) lives in the zone tenant
+//! while the owning `mail_domain` and `mail_dkim_key` rows may live in another tenant
+//! shard. This module resolves ownership via the O(1) `global_name` index instead of
+//! scanning cluster shards, caches `domain_id -> owner_tenant` hits, and retains a
+//! bounded TTL negative cache to prevent missing-selector query amplification.
+
+use core::cell::RefCell;
+
+use anydb_dns_core::{
+  dkim_key_handle, load_tenant_row, lookup_mail_domain_tenant, scope_allowed, tenant_candidates,
+};
+use anydb_spi_kv::KvStore;
+use anydb_spi_rel::{
+  Handle, RelResult, RelTxn, ShardKey, decode_row_ref_at, get_bytes, get_str, get_u8, get_u32,
+  get_u64,
+};
+use anydb_spi_tenant::sys_table_id;
+use anydb_spi_type::{DatabaseId, RowScratch, SchemaId, TenantId};
+use anydb_store::KvRelEngine;
+use s3fifo::S3Fifo;
+
+use crate::dynamic::{DkimKeyView, MailDynamicCols};
+
+/// Byte budget of the `domain_id -> owner_tenant` positive lookup cache.
+pub(crate) const DOMAIN_TENANT_CACHE_BYTE: usize = 64 * 1024;
+/// Byte budget of the bounded negative `(zone_tenant, domain_id, base)` lookup cache.
+pub(crate) const NEG_DKIM_CACHE_BYTE: usize = 64 * 1024;
+/// Positive cache weight per `domain_id -> owner_tenant` entry.
+const DOMAIN_TENANT_CACHE_WEIGHT: usize = 16;
+/// Default negative-cache TTL in milliseconds.
+const NEG_DKIM_CACHE_TTL_MS: u64 = 30_000;
+/// Base byte weight per negative-cache entry.
+const NEG_DKIM_BASE_WEIGHT: usize = 48;
+
+/// Cache key for missing cross-tenant DKIM domain lookups.
+pub(crate) type NegDkimKey = (u64, u64, String);
+
+/// Outcome of probing one tenant shard for a `mail_domain` row.
+enum DomainProbe {
+  /// The shard owns `domain_id` and yielded a DKIM key view (or an inactive sentinel).
+  Found(DkimKeyView, Option<TenantId>),
+  /// The shard owns `domain_id` but the domain neither matches `base` nor delegates to it.
+  WrongBase,
+  /// The shard has no `mail_domain` row for `domain_id`.
+  NotInShard,
+}
+
+fn current_wall_ms() -> u64 {
+  anydb_base::now_ms()
+}
+
+/// Loads `base_domain_norm` of `mail_cname_base` row `base_id` plus its supplying tenant.
+async fn cname_base_domain<S: KvStore + Clone, T: RelTxn>(
+  rel: &KvRelEngine<S>,
+  txn: &T,
+  cols: &MailDynamicCols,
+  owner_tenant: TenantId,
+  zone_tenant: TenantId,
+  base_id: u64,
+) -> RelResult<Option<(String, TenantId)>> {
+  let Some(cbase) = cols.cname_base else {
+    return Ok(None);
+  };
+  let row = load_tenant_row(rel, txn, owner_tenant).await?;
+  let had_row = row.is_some();
+  let candidate_li = tenant_candidates(owner_tenant, Some(zone_tenant), row.as_ref())?;
+  let handle = Handle::from_i64(base_id as i64);
+  let mut proj = [cbase.base_domain_norm; 2];
+  let proj_len = match cbase.scope {
+    Some(col) => {
+      proj[1] = col;
+      2
+    }
+    None => 1,
+  };
+  let mut scratch = RowScratch::new();
+  for candidate in candidate_li {
+    let shard = ShardKey::from_u64(candidate.get());
+    let Some(buf) = txn
+      .get(
+        sys_table_id::MAIL_CNAME_BASE,
+        &shard,
+        &handle,
+        &proj[..proj_len],
+      )
+      .await?
+    else {
+      continue;
+    };
+    let (base_domain, scope) = decode_row_ref_at(
+      sys_table_id::MAIL_CNAME_BASE,
+      shard.as_slice(),
+      handle.as_slice(),
+      buf.val(),
+      &mut scratch,
+      |row| {
+        let base_domain = get_str(row, cbase.base_domain_norm)?.to_owned();
+        let scope = match cbase.scope {
+          Some(col) => Some(get_u8(row, col)?),
+          None => None,
+        };
+        Ok((base_domain, scope))
+      },
+    )?;
+    if !scope_allowed(scope, candidate, owner_tenant, Some(zone_tenant), had_row) {
+      continue;
+    }
+    return Ok(Some((base_domain, candidate)));
+  }
+  Ok(None)
+}
+
+struct DkimProbeTarget<'a> {
+  tenant_id: TenantId,
+  zone_tenant: TenantId,
+  domain_id: u64,
+  slot: u8,
+  base: &'a str,
+}
+
+/// Probes one tenant shard inside `txn` for `domain_id`, `base`, and DKIM `slot`.
+async fn probe_dkim_in_txn<S: KvStore + Clone, T: RelTxn>(
+  rel: &KvRelEngine<S>,
+  txn: &T,
+  cols: &MailDynamicCols,
+  target: DkimProbeTarget<'_>,
+) -> RelResult<DomainProbe> {
+  let DkimProbeTarget {
+    tenant_id,
+    zone_tenant,
+    domain_id,
+    slot,
+    base,
+  } = target;
+  let shard = ShardKey::from_u64(tenant_id.get());
+  let domain_handle = Handle::from_i64(domain_id as i64);
+  let mut proj_dom = [cols.domain.domain_norm; 2];
+  let proj_len = match cols.domain.cname_base_id {
+    Some(col) => {
+      proj_dom[1] = col;
+      2
+    }
+    None => 1,
+  };
+  let Some(dom_buf) = txn
+    .get(
+      sys_table_id::MAIL_DOMAIN,
+      &shard,
+      &domain_handle,
+      &proj_dom[..proj_len],
+    )
+    .await?
+  else {
+    return Ok(DomainProbe::NotInShard);
+  };
+  let mut scratch = RowScratch::new();
+  let (domain_norm, cname_base_id) = decode_row_ref_at(
+    sys_table_id::MAIL_DOMAIN,
+    shard.as_slice(),
+    domain_handle.as_slice(),
+    dom_buf.val(),
+    &mut scratch,
+    |row| {
+      let domain_norm = get_str(row, cols.domain.domain_norm)?.to_owned();
+      let cname_base_id = match cols.domain.cname_base_id {
+        Some(col) => get_u64(row, col)?,
+        None => 0,
+      };
+      Ok((domain_norm, cname_base_id))
+    },
+  )?;
+  let mut base_tenant = None;
+  let matched = if domain_norm == base {
+    true
+  } else if cname_base_id != 0 {
+    match cname_base_domain(rel, txn, cols, tenant_id, zone_tenant, cname_base_id).await? {
+      Some((delegated, supplier)) if delegated == base => {
+        base_tenant = Some(supplier);
+        true
+      }
+      _ => false,
+    }
+  } else {
+    false
+  };
+  if !matched {
+    return Ok(DomainProbe::WrongBase);
+  }
+
+  let proj_dkim = [
+    cols.dkim_key.slot,
+    cols.dkim_key.generation,
+    cols.dkim_key.state,
+    cols.dkim_key.enc_key_ver,
+    cols.dkim_key.enc_secret,
+  ];
+  let key_handle = dkim_key_handle(domain_id, slot.saturating_sub(1));
+  let Some(dkim_buf) = txn
+    .get(sys_table_id::MAIL_DKIM_KEY, &shard, &key_handle, &proj_dkim)
+    .await?
+  else {
+    return Ok(DomainProbe::Found(DkimKeyView::missing(), base_tenant));
+  };
+  let key = decode_row_ref_at(
+    sys_table_id::MAIL_DKIM_KEY,
+    shard.as_slice(),
+    key_handle.as_slice(),
+    dkim_buf.val(),
+    &mut scratch,
+    |row| {
+      Ok(DkimKeyView {
+        slot: get_u8(row, cols.dkim_key.slot)?,
+        generation: get_u32(row, cols.dkim_key.generation)?,
+        state: get_u8(row, cols.dkim_key.state)?,
+        enc_key_ver: get_u8(row, cols.dkim_key.enc_key_ver)?,
+        enc_secret: get_bytes(row, cols.dkim_key.enc_secret)?.to_vec(),
+      })
+    },
+  )?;
+  Ok(DomainProbe::Found(key, base_tenant))
+}
+
+/// Probes one tenant shard in its own read transaction that always rolls back.
+async fn read_dkim_key_in_tenant<S: KvStore + Clone>(
+  rel: &KvRelEngine<S>,
+  cols: &MailDynamicCols,
+  tenant_id: TenantId,
+  zone_tenant: TenantId,
+  domain_id: u64,
+  slot: u8,
+  base: &str,
+) -> RelResult<DomainProbe> {
+  let txn = rel
+    .begin(
+      tenant_id,
+      DatabaseId::new(1),
+      SchemaId::new(1),
+      sys_table_id::MAIL_DOMAIN,
+    )
+    .await?;
+  let res = probe_dkim_in_txn(
+    rel,
+    &txn,
+    cols,
+    DkimProbeTarget {
+      tenant_id,
+      zone_tenant,
+      domain_id,
+      slot,
+      base,
+    },
+  )
+  .await;
+  let _ = txn.rollback().await;
+  res
+}
+
+fn record_negative_dkim(
+  neg_cache: &RefCell<S3Fifo<NegDkimKey, u64>>,
+  zone_tenant: TenantId,
+  domain_id: u64,
+  base: &str,
+  now_ms: u64,
+) {
+  let key = (zone_tenant.get(), domain_id, base.to_owned());
+  let weight = NEG_DKIM_BASE_WEIGHT.saturating_add(base.len());
+  let expire_ms = now_ms.saturating_add(NEG_DKIM_CACHE_TTL_MS);
+  let _ = neg_cache.borrow_mut().insert(key, expire_ms, weight);
+}
+
+/// Inputs describing one cross-tenant DKIM key lookup.
+pub(crate) struct DkimKeyQuery<'a> {
+  pub(crate) zone_tenant: TenantId,
+  pub(crate) domain_id: u64,
+  pub(crate) slot: u8,
+  pub(crate) base: &'a str,
+}
+
+/// Resolves a DKIM key row plus its owning and delegated-base tenants in O(1).
+///
+/// The zone tenant shard is probed first, then the positive owner cache, then the
+/// bounded TTL negative cache, and finally the `global_name` domain-to-tenant index.
+/// Any corrupt row surfaces as `Err` immediately without poisoning caches.
+pub(crate) async fn read_dkim_key<S: KvStore + Clone>(
+  rel: &KvRelEngine<S>,
+  cols: &MailDynamicCols,
+  cache: &RefCell<S3Fifo<u64, u64>>,
+  neg_cache: &RefCell<S3Fifo<NegDkimKey, u64>>,
+  query: DkimKeyQuery<'_>,
+) -> RelResult<(Option<DkimKeyView>, Option<TenantId>, Option<TenantId>)> {
+  let DkimKeyQuery {
+    zone_tenant,
+    domain_id,
+    slot,
+    base,
+  } = query;
+  let now_ms = current_wall_ms();
+  let neg_key = (zone_tenant.get(), domain_id, base.to_owned());
+  let neg_hit = {
+    let mut neg = neg_cache.borrow_mut();
+    match neg.get(&neg_key).copied() {
+      Some(expire_ms) if expire_ms > now_ms => true,
+      Some(_) => {
+        let _ = neg.remove(&neg_key);
+        false
+      }
+      None => false,
+    }
+  };
+  if neg_hit {
+    return Ok((None, None, None));
+  }
+
+  match read_dkim_key_in_tenant(rel, cols, zone_tenant, zone_tenant, domain_id, slot, base).await? {
+    DomainProbe::Found(key, base_tenant) => {
+      return Ok((Some(key), Some(zone_tenant), base_tenant));
+    }
+    DomainProbe::WrongBase => return Ok((None, Some(zone_tenant), None)),
+    DomainProbe::NotInShard => {}
+  }
+
+  let cached_raw = cache.borrow_mut().get(&domain_id).copied();
+  if let Some(cached_raw) = cached_raw
+    && cached_raw != zone_tenant.get()
+    && let Some(cached_tenant) = TenantId::new(cached_raw)
+  {
+    match read_dkim_key_in_tenant(rel, cols, cached_tenant, zone_tenant, domain_id, slot, base)
+      .await?
+    {
+      DomainProbe::Found(key, base_tenant) => {
+        return Ok((Some(key), Some(cached_tenant), base_tenant));
+      }
+      DomainProbe::WrongBase => return Ok((None, Some(cached_tenant), None)),
+      DomainProbe::NotInShard => {
+        let _ = cache.borrow_mut().remove(&domain_id);
+      }
+    }
+  }
+
+  if let Some(owner_tenant) = lookup_mail_domain_tenant(rel, domain_id, base).await?
+    && owner_tenant != zone_tenant
+  {
+    match read_dkim_key_in_tenant(rel, cols, owner_tenant, zone_tenant, domain_id, slot, base)
+      .await?
+    {
+      DomainProbe::Found(key, base_tenant) => {
+        let _ =
+          cache
+            .borrow_mut()
+            .insert(domain_id, owner_tenant.get(), DOMAIN_TENANT_CACHE_WEIGHT);
+        return Ok((Some(key), Some(owner_tenant), base_tenant));
+      }
+      DomainProbe::WrongBase => {
+        let _ =
+          cache
+            .borrow_mut()
+            .insert(domain_id, owner_tenant.get(), DOMAIN_TENANT_CACHE_WEIGHT);
+        return Ok((None, Some(owner_tenant), None));
+      }
+      DomainProbe::NotInShard => {}
+    }
+  }
+
+  record_negative_dkim(neg_cache, zone_tenant, domain_id, base, now_ms);
+  Ok((None, None, None))
+}

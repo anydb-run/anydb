@@ -1,0 +1,24 @@
+
+[package]
+name = "hio_test_support"
+version = "0.1.0"
+description = "Test-only driving fixtures shared by the hio test suites: future polling, wakers and unique temporary paths"
+keywords = ["test", "fixture", "executor"]
+categories = ["development-tools::testing"]
+
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+
+[package.repository]
+workspace = true
+
+[lints]
+workspace = true

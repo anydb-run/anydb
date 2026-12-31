@@ -1,0 +1,13 @@
+*.bin
+# smhasher3 ships its binary word list inside the crate; keep it trackable
+# even though generic build artifacts use the .bin extension.
+!smhasher3/data/yawl.bin
+*.lock
+*.rlib
+.codegraph/
+node_modules/
+target/
+/sh/
+/sh
+/skill/*
+issue/

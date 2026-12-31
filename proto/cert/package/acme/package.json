@@ -1,0 +1,29 @@
+{
+  "name": "@anydb/cert-acme",
+  "version": "0.1.0",
+  "description": "ACME directory, JWS, order, CSR and certificate download client",
+  "license": "MulanPSL-2.0",
+  "type": "module",
+  "exports": {
+    "./client": "./src/client.js",
+    "./csr": "./src/csr.js",
+    "./jws": "./src/jws.js"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "keywords": [
+    "certificate",
+    "acme",
+    "jws",
+    "csr",
+    "dns-01"
+  ],
+  "dependencies": {
+    "@anydb/cert-core": "workspace:*"
+  }
+}

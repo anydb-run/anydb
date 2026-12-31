@@ -1,0 +1,59 @@
+
+[package]
+version = "0.2.2"
+readme = "README.md"
+name = "hio_sync"
+description = "Single-core zero-allocation async synchronization primitives for hio"
+keywords = ["async", "sync", "mutex", "channel", "single-threaded"]
+categories = ["asynchronous", "concurrency"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies.hio_exec]
+version = "0.2.4"
+path = "../exec"
+optional = true
+
+[dependencies.hio_slab]
+path = "../slab"
+version = "0.2.2"
+default-features = false
+
+[dependencies.hio_trait]
+path = "../trait"
+version = "0.2.2"
+default-features = false
+
+[lints]
+workspace = true
+
+[dev-dependencies.hio_exec]
+path = "../exec"
+version = "0.2.4"
+
+[features]
+default = ["std"]
+std = ["hio_slab/std"]
+hio_exec = ["dep:hio_exec"]
+
+[[bench]]
+name = "r37b01"
+harness = false
+required-features = ["std"]
+
+[[test]]
+name = "r37b01"
+required-features = ["std"]

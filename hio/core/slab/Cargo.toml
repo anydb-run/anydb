@@ -1,0 +1,46 @@
+
+[package]
+version = "0.2.2"
+readme = "README.md"
+name = "hio_slab"
+description = "Low-memory slot, intrusive node and readiness key base for hio"
+keywords = ["slab", "intrusive-list", "readiness", "async", "zero-copy"]
+categories = ["memory-management", "data-structures"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+
+[package.repository]
+workspace = true
+
+# The slab base is `no_std` + `alloc` capable, so the contract layer never
+# reactivates `std` through its own default features. `std` stays the default
+# for host builds and only forwards to the contract layer.
+[features]
+default = ["std"]
+std = ["hio_trait/std"]
+# Adds the backend-generic idle batch watch set over `PagedGenSlab`.
+idle = ["hio_trait/idle"]
+test-support = []
+
+[dependencies.hio_trait]
+path = "../trait"
+version = "0.2.2"
+default-features = false
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[[test]]
+name = "unit_paged_gen"
+required-features = ["test-support"]

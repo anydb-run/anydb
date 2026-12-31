@@ -1,0 +1,62 @@
+
+[package]
+version = "0.2.2"
+readme = "README.md"
+name = "hio_fsblock"
+description = "Shared Unix blocking file worker pool and FsDriver/FsExtDriver engine for readiness backends"
+keywords = ["fs", "posix", "async", "pool", "runtime"]
+categories = ["asynchronous", "filesystem", "os::unix-apis"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+test-support = []
+
+[dependencies.hio_trait]
+version = "0.2.2"
+path = "../../core/trait"
+features = ["std"]
+
+[lints]
+workspace = true
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.192"
+
+[target."cfg(unix)".dependencies.hio_posix]
+version = "0.2.2"
+path = "../posix"
+features = ["fs"]
+
+[target."cfg(unix)".dependencies.hio_queue]
+version = "0.2.2"
+path = "../../core/queue"
+default-features = false
+features = ["std"]
+
+[target."cfg(unix)".dependencies.hio_slab]
+version = "0.2.2"
+path = "../../core/slab"
+
+[dev-dependencies.hio_test_support]
+path = "../../core/test/test_support"
+version = "0.1.0"
+
+[[test]]
+name = "iov_cap"
+required-features = ["test-support"]

@@ -1,0 +1,23 @@
+[package]
+name = "anydb_valkey_repl"
+description = "Valkey PSYNC2 inbound replication and streaming RDB codec"
+keywords = ["valkey", "replication", "psync", "rdb", "resp"]
+categories = ["database", "network-programming"]
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_valkey_proto = { version = "0.1.1", path = "../proto" }
+hio = { workspace = true, default-features = false, features = ["tcp", "dns"] }
+hio_sync = { version = "0.2.2", path = "../../../hio/core/sync" }
+itoa = "1.0.19"
+thiserror.workspace = true
+zerocopy = { version = "0.8.66", features = ["derive"] }
+

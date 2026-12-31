@@ -1,0 +1,28 @@
+[package]
+name = "anydb_trigger"
+description = "Row and statement trigger engine with transition tables and replication semantics"
+keywords = ["database", "sql", "trigger", "anydb"]
+categories = ["database"]
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hipstr.workspace = true
+log.workspace = true
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_sql_dialect.workspace = true
+crc32c_simd.workspace = true
+thiserror.workspace = true
+tier_codec.workspace = true
+hio_sync.workspace = true
+
+[dev-dependencies]
+anydb_spi_type.workspace = true

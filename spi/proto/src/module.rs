@@ -1,0 +1,106 @@
+//! Compile-time protocol module registration.
+
+use anydb_spi_type::EngineId;
+
+/// Static metadata snapshot describing one registered [`ServerModule`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerModuleDesc {
+  /// Engine discriminant.
+  pub engine: EngineId,
+  /// Stable lowercase protocol name (for example `pg` or `valkey`).
+  pub name: &'static str,
+  /// Configuration section key (for example `pg`, `dns`, or `mail`).
+  pub conf_key: &'static str,
+  /// Default listener port when omitted from configuration.
+  pub default_port: u16,
+}
+
+/// Zero-`dyn` per-core protocol module registered in a [`ServerModuleSet`].
+pub trait ServerModule: 'static {
+  /// Engine discriminant.
+  const ENGINE: EngineId;
+  /// Stable lowercase protocol name.
+  const NAME: &'static str;
+  /// Configuration section key for this module.
+  const CONF_KEY: &'static str;
+  /// Default listener port when omitted from configuration.
+  const DEFAULT_PORT: u16;
+
+  /// Builds the descriptor snapshot for this module.
+  #[inline]
+  fn desc(&self) -> ServerModuleDesc {
+    ServerModuleDesc {
+      engine: Self::ENGINE,
+      name: Self::NAME,
+      conf_key: Self::CONF_KEY,
+      default_port: Self::DEFAULT_PORT,
+    }
+  }
+}
+
+/// Compile-time type-level list of [`ServerModule`] registrations with zero `dyn`.
+pub trait ServerModuleSet {
+  /// Returns `true` when any module in the chain matches `engine`.
+  fn contains_engine(&self, engine: EngineId) -> bool;
+
+  /// Appends descriptors of all registered modules in registration order.
+  fn collect_desc(&self, out: &mut Vec<ServerModuleDesc>);
+
+  /// Returns module descriptors in registration order.
+  #[inline]
+  fn desc_li(&self) -> Vec<ServerModuleDesc> {
+    let mut out = Vec::new();
+    self.collect_desc(&mut out);
+    out
+  }
+
+  /// Appends `tail` to this compile-time module chain.
+  #[inline]
+  #[must_use]
+  fn chain<T: ServerModule>(self, tail: T) -> ModuleChain<Self, T>
+  where
+    Self: Sized,
+  {
+    ModuleChain { head: self, tail }
+  }
+}
+
+/// Empty terminator for a [`ServerModuleSet`] chain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EmptyModule;
+
+impl ServerModuleSet for EmptyModule {
+  #[inline]
+  fn contains_engine(&self, _engine: EngineId) -> bool {
+    false
+  }
+
+  #[inline]
+  fn collect_desc(&self, _out: &mut Vec<ServerModuleDesc>) {}
+}
+
+/// Compile-time cons cell appending module `T` after module set `H`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModuleChain<H, T> {
+  /// Previously registered modules.
+  pub head: H,
+  /// Newly appended module.
+  pub tail: T,
+}
+
+impl<H, T> ServerModuleSet for ModuleChain<H, T>
+where
+  H: ServerModuleSet,
+  T: ServerModule,
+{
+  #[inline]
+  fn contains_engine(&self, engine: EngineId) -> bool {
+    T::ENGINE == engine || self.head.contains_engine(engine)
+  }
+
+  #[inline]
+  fn collect_desc(&self, out: &mut Vec<ServerModuleDesc>) {
+    self.head.collect_desc(out);
+    out.push(self.tail.desc());
+  }
+}

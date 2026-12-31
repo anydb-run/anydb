@@ -1,0 +1,21 @@
+
+[package]
+name = "freq_sketch"
+homepage = "https://atomgit.com/anydb/alg-sketch/blob/main/freq_sketch/README.md"
+description = "Mergeable Count-Min sketch with disjoint bit slices from one hash"
+keywords = ["frequency", "count-min", "sketch", "streaming"]
+categories = ["algorithms", "data-structures"]
+version = "0.1.2"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ihash = { version = "0.3.1", path = "../../hash/ihash" }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

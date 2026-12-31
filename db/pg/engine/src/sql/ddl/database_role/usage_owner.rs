@@ -1,0 +1,111 @@
+//! Usage-plane owner registration and transfer for database DDL.
+
+use anydb_base::{DatabaseId, OrgId, UserId};
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::TenantPlaneSpi;
+use anydb_spi_type::EngineId;
+use anydb_usage::{HOUR_MS, UsageCtx, UsageTarget};
+
+use super::super::prelude::*;
+
+/// Resolves the billing user bound to one role, falling back to the caller.
+pub(super) async fn resolve_role_owner_user<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  engine: &EngineCtx<B, P>,
+  org_id: OrgId,
+  role_id: RoleId,
+  fallback: Option<UserId>,
+  budget: TimeoutBudget,
+) -> PgResult<UserId> {
+  if let Some(role) = engine
+    .get_role(org_id, role_id, budget)
+    .await
+    .map_err(engine_diag)?
+  {
+    return Ok(UserId::new(role.role_id.get()));
+  }
+  Ok(fallback.unwrap_or(UserId::new(0)))
+}
+
+/// Current UTC hour used to settle owner intervals during database DDL.
+async fn current_usage_hour<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
+  engine: &EngineCtx<B, P>,
+) -> PgResult<u64> {
+  let ts = engine.store.tso.tso().await.map_err(store_diag)?;
+  Ok(tso_physical_ms(ts) / HOUR_MS)
+}
+
+/// Registers the owner of a freshly created database in the usage plane.
+pub(super) async fn register_database_usage_owner<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  engine: &EngineCtx<B, P>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  owner: UserId,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let at_hour = current_usage_hour(engine).await?;
+  let abort_source = AbortSource::new();
+  let abort = abort_source.token();
+  let ctx = UsageCtx {
+    target: UsageTarget::Engine(EngineId::PG),
+    org_id,
+    budget,
+    abort: &abort,
+  };
+  engine
+    .usage_store()
+    .map_err(engine_diag)?
+    .register_db_owner(ctx, db_id, owner, at_hour)
+    .await
+    .map_err(store_diag)?;
+  Ok(())
+}
+
+/// Transfers the folded usage of one database to its new owner.
+pub(super) async fn sync_database_owner_usage<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  engine: &EngineCtx<B, P>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  new_owner: UserId,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let at_hour = current_usage_hour(engine).await?;
+  let abort_source = AbortSource::new();
+  let abort = abort_source.token();
+  let store = engine.usage_store().map_err(engine_diag)?;
+  let target = UsageTarget::Engine(EngineId::PG);
+  let ctx = UsageCtx {
+    target,
+    org_id,
+    budget,
+    abort: &abort,
+  };
+  match store
+    .read_db_summary(target, org_id, db_id, budget, &abort)
+    .await
+    .map_err(store_diag)?
+  {
+    Some(summary) => {
+      let old_owner = UserId::new(summary.owner_user_id);
+      store
+        .transfer_db_owner(ctx, db_id, old_owner, new_owner, at_hour)
+        .await
+        .map_err(store_diag)?;
+    }
+    None => {
+      store
+        .register_db_owner(ctx, db_id, new_owner, at_hour)
+        .await
+        .map_err(store_diag)?;
+    }
+  }
+  Ok(())
+}

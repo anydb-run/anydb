@@ -1,0 +1,35 @@
+# This backend owns the single blocking disk worker thread below hio_exec, so
+# it may share the worker ring, cancel flags, counters and wake handle through
+# `Arc`, atomics and `std::thread::Builder::spawn`.
+#
+# `Weak`, locks, standard hash collections, `thread::spawn`, `Command`, `mpsc`
+# and `Condvar` stay banned as in the root `clippy.toml`.
+disallowed-types = [
+  "std::sync::Weak",
+  "alloc::sync::Weak",
+  "std::sync::Mutex",
+  "std::sync::RwLock",
+
+  { path = "std::collections::HashMap", reason = "use ihash::HashMap instead" },
+  { path = "std::collections::HashSet", reason = "use ihash::HashSet instead" },
+  { path = "std::collections::hash_map::RandomState", reason = "use ihash::IBuildHasher instead" },
+  { path = "std::hash::RandomState", reason = "use ihash::IBuildHasher instead" },
+  { path = "std::collections::hash_map::DefaultHasher", reason = "use ihash::IHasher instead" },
+  { path = "std::hash::DefaultHasher", reason = "use ihash::IHasher instead" }
+]
+
+disallowed-methods = [
+  { path = "std::thread::spawn", reason = "use hio_exec / BlockingPool instead" },
+  { path = "std::thread::Builder::spawn_unchecked", reason = "use hio_exec / BlockingPool instead" },
+  { path = "std::thread::Builder::spawn_scoped", reason = "use hio_exec / BlockingPool instead" },
+  { path = "std::process::Command::new", reason = "use hio_trait::ProcSpawnDriver instead" },
+  { path = "std::sync::mpsc::channel", reason = "use hio_chan instead" },
+  { path = "std::sync::mpsc::sync_channel", reason = "use hio_chan instead" },
+  { path = "std::sync::Condvar::new", reason = "use hio_sync instead" }
+]
+
+disallowed-macros = [
+  { path = "std::dbg", reason = "remove before landing" },
+  { path = "std::println", reason = "library code must not write to stdout" },
+  { path = "std::eprintln", reason = "library code must not write to stderr" }
+]

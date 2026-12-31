@@ -1,0 +1,132 @@
+
+[package]
+version = "0.2.3"
+readme = "README.md"
+name = "hio_fs"
+description = "Asynchronous file-system layer for hio: driver-bound open options, positional transfers, three durability levels, a sector-aligned direct writer, pooled buffered streams and zero-copy send-file"
+keywords = ["async", "filesystem", "direct-io", "sendfile", "zero-copy"]
+categories = ["asynchronous", "filesystem"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["std"]
+std = ["hio_trait/std", "hio_buf/std", "hio_slab/std", "thiserror/std"]
+ext = []
+
+[dependencies.hio_slab]
+version = "0.2.2"
+path = "../../core/slab"
+default-features = false
+
+[dependencies.thiserror]
+version = "2.0.21"
+default-features = false
+
+[dependencies.hio_trait]
+path = "../../core/trait"
+version = "0.2.2"
+default-features = false
+
+[dependencies.hio_buf]
+path = "../../core/buf"
+version = "0.2.4"
+default-features = false
+
+[dependencies.ihash]
+version = "0.3.1"
+path = "../../../alg/hash/ihash"
+default-features = false
+
+[lints]
+workspace = true
+
+[target."cfg(unix)".dependencies.libc]
+version = "0.2.192"
+default-features = false
+
+[target."cfg(unix)".dependencies.hio_posix]
+version = "0.2.2"
+path = "../posix"
+features = ["fs"]
+
+[target."cfg(target_os = \"linux\")".dependencies.hio_linux_sys]
+version = "0.2.3"
+path = "../linux_sys"
+features = ["fs"]
+
+[dev-dependencies.hio_test_support]
+path = "../../core/test/test_support"
+version = "0.1.0"
+
+[dev-dependencies.hio_exec]
+path = "../../core/exec"
+version = "0.2.4"
+
+[dev-dependencies.hio_mock]
+path = "../../core/mock"
+version = "0.2.2"
+
+[target."cfg(target_os = \"macos\")".dev-dependencies.hio_mac]
+path = "../mac"
+version = "0.2.3"
+features = ["fs", "tcp"]
+
+[target."cfg(target_os = \"linux\")".dev-dependencies.hio_linux]
+path = "../linux"
+version = "0.2.2"
+features = ["fs", "tcp"]
+
+[target."cfg(target_os = \"windows\")".dev-dependencies.hio_win]
+path = "../win"
+version = "0.2.2"
+features = ["fs", "tcp"]
+
+[[test]]
+name = "file"
+required-features = ["std"]
+
+[[test]]
+name = "buf_io"
+required-features = ["std"]
+
+[[test]]
+name = "sched_vec"
+required-features = ["std"]
+
+[[test]]
+name = "spill"
+required-features = ["std"]
+
+[[test]]
+name = "unit_cap"
+required-features = ["std"]
+
+[[test]]
+name = "block_prim"
+required-features = ["std"]
+
+[[test]]
+name = "volume_info"
+required-features = ["std"]
+
+[[test]]
+name = "reload"
+required-features = ["std"]
+
+[[test]]
+name = "tear_test"
+required-features = ["std"]

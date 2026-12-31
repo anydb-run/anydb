@@ -1,0 +1,350 @@
+/// Active declared primary-key column identifiers from `meta`.
+///
+/// Optimizer and lookup paths treat a malformed descriptor as an unavailable
+/// key and decline the optimization. Write paths call [`TableMeta::pk_col_li`]
+/// directly so a missing or dropped key column fails explicitly.
+pub fn pk_col_li(meta: &TableMeta) -> Option<&[ColId]> {
+  meta.pk_col_li().ok().flatten()
+}
+
+/// Converts any integer [`OwnedDatum`] into signed 64-bit integer when exact.
+pub fn datum_to_i64(val: &OwnedDatum) -> Option<i64> {
+  match val {
+    OwnedDatum::Int1(v) => Some(i64::from(*v)),
+    OwnedDatum::Int2(v) => Some(i64::from(*v)),
+    OwnedDatum::Int4(v) => Some(i64::from(*v)),
+    OwnedDatum::Int8(v) => Some(*v),
+    OwnedDatum::Uint1(v) => Some(i64::from(*v)),
+    OwnedDatum::Uint2(v) => Some(i64::from(*v)),
+    OwnedDatum::Uint4(v) => Some(i64::from(*v)),
+    OwnedDatum::Uint8(v) => i64::try_from(*v).ok(),
+    _ => None,
+  }
+}
+
+/// Whether a primary-key column uses a signed-integer handle.
+pub(crate) fn is_int_handle_ty(ty: SqlType) -> bool {
+  anydb_catalog::is_int_handle_type(ty)
+}
+
+/// Converts one value into the signed integer an `IntHandle` carries.
+fn pk_signed(val: &OwnedDatum) -> Option<i64> {
+  match val {
+    OwnedDatum::Bool(v) => Some(i64::from(u8::from(*v))),
+    OwnedDatum::Int1(v) => Some(i64::from(*v)),
+    OwnedDatum::Int2(v) => Some(i64::from(*v)),
+    OwnedDatum::Int4(v) => Some(i64::from(*v)),
+    OwnedDatum::Int8(v) => Some(*v),
+    OwnedDatum::Int128(v) => i64::try_from(v.get()).ok(),
+    OwnedDatum::Uint1(v) => Some(i64::from(*v)),
+    OwnedDatum::Uint2(v) => Some(i64::from(*v)),
+    OwnedDatum::Uint4(v) => Some(i64::from(*v)),
+    OwnedDatum::Uint8(v) => i64::try_from(*v).ok(),
+    OwnedDatum::Uint128(v) => i64::try_from(v.get()).ok(),
+    OwnedDatum::Oid(v) => Some(i64::from(*v)),
+    _ => None,
+  }
+}
+
+/// Converts one value into the unsigned integer a comparable key carries.
+fn pk_unsigned(val: &OwnedDatum) -> Option<u64> {
+  match val {
+    OwnedDatum::Bool(v) => Some(u64::from(u8::from(*v))),
+    OwnedDatum::Int1(v) => u64::try_from(*v).ok(),
+    OwnedDatum::Int2(v) => u64::try_from(*v).ok(),
+    OwnedDatum::Int4(v) => u64::try_from(*v).ok(),
+    OwnedDatum::Int8(v) => u64::try_from(*v).ok(),
+    OwnedDatum::Int128(v) => u64::try_from(v.get()).ok(),
+    OwnedDatum::Uint1(v) => Some(u64::from(*v)),
+    OwnedDatum::Uint2(v) => Some(u64::from(*v)),
+    OwnedDatum::Uint4(v) => Some(u64::from(*v)),
+    OwnedDatum::Uint8(v) => Some(*v),
+    OwnedDatum::Uint128(v) => u64::try_from(v.get()).ok(),
+    OwnedDatum::Oid(v) => Some(u64::from(*v)),
+    _ => None,
+  }
+}
+
+/// Converts one value into the signed wide integer a key column carries.
+fn pk_i128(val: &OwnedDatum) -> Option<i128> {
+  match val {
+    OwnedDatum::Int128(v) => Some(v.get()),
+    OwnedDatum::Uint128(v) => i128::try_from(v.get()).ok(),
+    other => pk_signed(other).map(i128::from),
+  }
+}
+
+/// Converts one value into the unsigned wide integer a key column carries.
+fn pk_u128(val: &OwnedDatum) -> Option<u128> {
+  match val {
+    OwnedDatum::Uint128(v) => Some(v.get()),
+    OwnedDatum::Int128(v) => u128::try_from(v.get()).ok(),
+    other => pk_unsigned(other).map(u128::from),
+  }
+}
+
+/// Converts one value into the floating point a key column carries.
+fn pk_f64(val: &OwnedDatum) -> Option<f64> {
+  match val {
+    OwnedDatum::Float4(v) => Some(f64::from(*v)),
+    OwnedDatum::Float8(v) => Some(*v),
+    other => pk_signed(other).map(|value| value as f64),
+  }
+}
+
+/// Coerces one value into the exact comparable datum of a key column.
+///
+/// The declared column type decides the representation, so an unsigned column
+/// never shares the signed `IntHandle` space and a point lookup built from a
+/// differently typed constant still addresses the stored row. A value that the
+/// column type cannot represent is rejected instead of silently falling back to
+/// its text rendering.
+fn coerce_pk_datum(val: &OwnedDatum, col_ty: SqlType) -> Option<Datum<'_>> {
+  Some(match col_ty {
+    SqlType::Unknown => val.as_datum(),
+    SqlType::Bool => Datum::Bool(match val {
+      OwnedDatum::Bool(v) => *v,
+      other => pk_signed(other)? != 0,
+    }),
+    SqlType::Int1 => Datum::Int1(i8::try_from(pk_signed(val)?).ok()?),
+    SqlType::Int2 | SqlType::Year => Datum::Int2(i16::try_from(pk_signed(val)?).ok()?),
+    SqlType::Int4 => Datum::Int4(i32::try_from(pk_signed(val)?).ok()?),
+    SqlType::Int8 => Datum::Int8(pk_signed(val)?),
+    SqlType::Int128 => Datum::Int128(pk_i128(val)?.into()),
+    SqlType::Uint1 => Datum::Uint1(u8::try_from(pk_unsigned(val)?).ok()?),
+    SqlType::Uint2 => Datum::Uint2(u16::try_from(pk_unsigned(val)?).ok()?),
+    SqlType::Uint4 | SqlType::Xid | SqlType::Cid => {
+      Datum::Uint4(u32::try_from(pk_unsigned(val)?).ok()?)
+    }
+    SqlType::Uint8 | SqlType::Set64 => Datum::Uint8(pk_unsigned(val)?),
+    SqlType::Uint128 => Datum::Uint128(pk_u128(val)?.into()),
+    SqlType::Oid => Datum::Oid(u32::try_from(pk_unsigned(val)?).ok()?),
+    SqlType::Float4 | SqlType::Float8 | SqlType::BinaryFloat | SqlType::BinaryDouble => {
+      Datum::Float8(pk_f64(val)?)
+    }
+    SqlType::Date => Datum::Date(match val {
+      OwnedDatum::Date(v) => *v,
+      other => i32::try_from(pk_signed(other)?).ok()?,
+    }),
+    SqlType::Time => Datum::Time(match val {
+      OwnedDatum::Time(v) => *v,
+      other => pk_signed(other)?,
+    }),
+    SqlType::Timestamp | SqlType::TimestampTz => Datum::Timestamp(match val {
+      OwnedDatum::Timestamp(v) => *v,
+      other => Timestamp::from_microsecond(pk_signed(other)?).ok()?,
+    }),
+    SqlType::Text
+    | SqlType::Varchar
+    | SqlType::Char
+    | SqlType::Bpchar
+    | SqlType::Name
+    | SqlType::Clob
+    | SqlType::Citext
+    | SqlType::Hstore => match val {
+      OwnedDatum::Text(v) => Datum::Text(v.as_str()),
+      _ => return None,
+    },
+    SqlType::Bytea | SqlType::Raw | SqlType::Blob => match val {
+      OwnedDatum::Bytea(v) => Datum::Bytea(v.as_slice()),
+      _ => return None,
+    },
+    SqlType::Uuid => match val {
+      OwnedDatum::Uuid(v) => Datum::Uuid(*v),
+      _ => return None,
+    },
+    SqlType::Jsonb => match val {
+      OwnedDatum::Jsonb(v) => Datum::Jsonb(v.as_ref()),
+      _ => return None,
+    },
+    SqlType::Numeric | SqlType::Money => match val {
+      OwnedDatum::Numeric(v) => Datum::Numeric(v),
+      _ => return None,
+    },
+    SqlType::Inet | SqlType::Cidr => match val {
+      OwnedDatum::Inet(v) => Datum::Inet(*v),
+      _ => return None,
+    },
+    SqlType::Vector => match val {
+      OwnedDatum::Vector(v) => Datum::Vector(v.as_slice()),
+      _ => return None,
+    },
+    SqlType::MacAddr => match val {
+      OwnedDatum::MacAddr(v) => Datum::MacAddr(*v),
+      _ => return None,
+    },
+    SqlType::MacAddr8 => match val {
+      OwnedDatum::MacAddr8(v) => Datum::MacAddr8(*v),
+      _ => return None,
+    },
+    SqlType::Hash16 => match val {
+      OwnedDatum::Hash16(v) => Datum::Hash16(*v),
+      _ => return None,
+    },
+    SqlType::Hash32 => match val {
+      OwnedDatum::Hash32(v) => Datum::Hash32(v.as_bytes()),
+      _ => return None,
+    },
+    SqlType::Bit | SqlType::VarBit => match val {
+      OwnedDatum::Bit(v) => Datum::Bit(v.as_view()),
+      _ => return None,
+    },
+    _ => return None,
+  })
+}
+
+/// Encodes one primary-key value into the canonical storage [`Handle`].
+///
+/// Every executor funnels primary keys through this helper so an inserted or
+/// copied row is always addressable by point lookups and lookup joins. A
+/// signed-integer column keeps an `IntHandle`; every other column
+/// uses its memcomparable encoding, so unsigned values above `i64::MAX` keep
+/// their order instead of sharing the signed handle space.
+pub fn pk_handle_of_value(value: &OwnedDatum, col_ty: SqlType) -> Result<Handle> {
+  if value.is_null() {
+    return Err(Error::Invalid("row has no primary key"));
+  }
+  if is_int_handle_ty(col_ty)
+    && let Some(num) = pk_signed(value)
+  {
+    return Ok(Handle::Int(num));
+  }
+  if col_ty == SqlType::Unknown
+    && let Some(num) = pk_signed(value)
+  {
+    return Ok(Handle::Int(num));
+  }
+  let mut buf = IndexKeyBuf::with_capacity(16);
+  encode_pk_col_result(value, col_ty, &mut buf)?;
+  Ok(Handle::Common(buf.into_vec()))
+}
+
+/// Encodes one column value into memcomparable key bytes matching `col_ty`,
+/// propagating storage key-encoding errors while rejecting unsupported types.
+fn encode_pk_col_result(val: &OwnedDatum, col_ty: SqlType, out: &mut IndexKeyBuf) -> Result<()> {
+  if val.is_null() {
+    encode_key_col_into(Datum::Null, out)?;
+    return Ok(());
+  }
+  let datum = coerce_pk_datum(val, col_ty).ok_or(Error::Invalid("unsupported primary key type"))?;
+  encode_key_col_into(datum, out)?;
+  Ok(())
+}
+
+/// Encodes one column value into memcomparable key bytes matching `col_ty`.
+pub fn encode_pk_col_bytes(val: &OwnedDatum, col_ty: SqlType, out: &mut IndexKeyBuf) -> Option<()> {
+  encode_pk_col_result(val, col_ty, out).ok()
+}
+
+/// Encodes one declared primary-key tuple into a storage [`Handle`].
+///
+/// The caller supplies the key columns, so a data-modification statement that
+/// carries its own `pk_col_li` never depends on the catalog constraint list.
+/// A single component keeps an `IntHandle` for signed integers;
+/// every multi-column key and every non-signed component is memcomparable.
+/// Empty column lists, missing or dropped columns, NULL components and
+/// unsupported types are errors rather than a missing handle.
+pub fn encode_pk_handle_for_col_li(
+  meta: &TableMeta,
+  pk_col_li: &[ColId],
+  val_li: &[&OwnedDatum],
+) -> Result<Handle> {
+  if pk_col_li.is_empty() || val_li.len() != pk_col_li.len() {
+    return Err(Error::Invalid(
+      "primary key column list does not match the value list",
+    ));
+  }
+  if val_li.iter().any(|value| value.is_null()) {
+    return Err(Error::Invalid("row has no primary key"));
+  }
+  if let [single] = val_li {
+    let col_ty = pk_col_type(meta, pk_col_li[0])?;
+    return pk_handle_of_value(single, col_ty);
+  }
+  let mut buf = IndexKeyBuf::with_capacity(pk_col_li.len() * 12);
+  for (&cid, &val) in pk_col_li.iter().zip(val_li) {
+    let col_ty = pk_col_type(meta, cid)?;
+    encode_pk_col_result(val, col_ty, &mut buf)?;
+  }
+  Ok(Handle::Common(buf.into_vec()))
+}
+
+/// Declared type of one primary-key column, rejecting missing or dropped slots.
+fn pk_col_type(meta: &TableMeta, col_id: ColId) -> Result<SqlType> {
+  match meta.column(col_id) {
+    Some(column) if !column.dropped => Ok(column.pg_type),
+    _ => Err(Error::Invalid(
+      "primary key column is missing from the table",
+    )),
+  }
+}
+
+/// Encodes an already-ordered primary-key tuple into a storage [`Handle`].
+///
+/// The tuple aligns 1-to-1 with [`TableMeta::pk_col_li`]. `Ok(None)` is
+/// returned only when the table declares no primary key; a malformed
+/// descriptor, mismatched value count, missing key column, NULL component or
+/// unsupported type is an error.
+pub fn encode_pk_handle_ordered(
+  meta: &TableMeta,
+  val_li: &[&OwnedDatum],
+) -> Result<Option<Handle>> {
+  let Some(pk_li) = meta.pk_col_li()? else {
+    return Ok(None);
+  };
+  if val_li.len() != pk_li.len() {
+    return Err(Error::Invalid(
+      "primary key value count does not match the table key",
+    ));
+  }
+  encode_pk_handle_for_col_li(meta, pk_li, val_li).map(Some)
+}
+
+/// Encodes the declared primary key from column-keyed borrowed row values.
+///
+/// `Ok(None)` is returned only when `meta` declares no primary key. A missing
+/// key value, NULL, malformed descriptor or unsupported type is an error.
+pub fn encode_pk_handle_row(
+  meta: &TableMeta,
+  row: &[(ColId, OwnedDatum)],
+) -> Result<Option<Handle>> {
+  let Some(pk_li) = meta.pk_col_li()? else {
+    return Ok(None);
+  };
+  let mut val_li = Vec::with_capacity(pk_li.len());
+  for &cid in pk_li {
+    let Some((_, value)) = row.iter().find(|(id, _)| *id == cid) else {
+      return Err(Error::Invalid("primary key column is missing from the row"));
+    };
+    val_li.push(value);
+  }
+  encode_pk_handle_for_col_li(meta, pk_li, &val_li).map(Some)
+}
+
+/// Encodes a non-empty strict prefix of a composite primary key into the
+/// leading handle bytes shared by every row with that prefix.
+///
+/// The caller supplies values aligned with the leading columns of
+/// `pk_col_li(meta)`. A full tuple is encoded by [`encode_pk_handle_ordered`]
+/// instead, because a single signed-integer primary key uses the `IntHandle`
+/// representation rather than the memcomparable encoding.
+pub(crate) fn encode_pk_prefix_ordered(
+  meta: &TableMeta,
+  val_li: &[&OwnedDatum],
+) -> Result<Option<Vec<u8>>> {
+  let Some(pk_li) = meta.pk_col_li()? else {
+    return Ok(None);
+  };
+  if val_li.is_empty() || val_li.len() >= pk_li.len() {
+    return Ok(None);
+  }
+  if val_li.iter().any(|value| value.is_null()) {
+    return Err(Error::Invalid("row has no primary key"));
+  }
+  let mut buf = IndexKeyBuf::with_capacity(val_li.len() * 12);
+  for (&cid, &val) in pk_li.iter().zip(val_li) {
+    let col_ty = pk_col_type(meta, cid)?;
+    encode_pk_col_result(val, col_ty, &mut buf)?;
+  }
+  Ok(Some(buf.into_vec()))
+}

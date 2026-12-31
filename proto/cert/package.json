@@ -1,0 +1,20 @@
+{
+  "name": "anydb-cert",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "package/*"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "lint": "oxlint package",
+    "knip": "knip",
+    "deploy": "bun deploy.js"
+  },
+  "devDependencies": {
+    "@1-/read": "^0.1.1",
+    "@electric-sql/pglite": "0.6.4",
+    "knip": "^6.57.0",
+    "oxlint": "^1.98.0"
+  }
+}

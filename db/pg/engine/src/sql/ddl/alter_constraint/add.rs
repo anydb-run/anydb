@@ -1,0 +1,750 @@
+//! ADD CONSTRAINT execution.
+
+use anydb_base::DatabaseId;
+use anydb_spi_tenant::TenantPlaneSpi;
+
+use super::{
+  super::foreign_key::{BoundReference, Reference},
+  foreign_key::*,
+  parse::*,
+  rekey::rekey_rows_with_ctx,
+  resolve::*,
+  validate::*,
+  *,
+};
+use crate::{engine::OrgId, sql::ddl::table::constraint::validate_pk_cols_supported};
+
+/// Executes one `AlterActionKind::AddConstraint` action against `embed`.
+pub(in super::super) async fn exec_add_constraint<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  req: AddConstraintReq<'_, '_, B, P>,
+) -> PgResult<()> {
+  let AddConstraintReq {
+    ctx,
+    bridge,
+    action,
+    text,
+    embed,
+    dirty,
+    rollback,
+  } = req;
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    sql,
+    budget,
+    ..
+  } = *ctx;
+
+  let Some(def_id) = action.definition else {
+    return Err(pg_error(
+      SQLSTATE_SYNTAX_ERROR,
+      format!("invalid ADD CONSTRAINT clause: {}", text.trim()),
+    ));
+  };
+  let Node::TableConstraint(tc) = arena.node(def_id) else {
+    return Err(pg_error(
+      SQLSTATE_SYNTAX_ERROR,
+      format!("invalid constraint definition: {}", text.trim()),
+    ));
+  };
+
+  let attrs = parse_constraint_attrs(arena, sql, tc, action.tail.trim())?;
+  reject_unsupported_deferrable(&attrs)?;
+
+  let explicit_name = tc.name.as_ref().map(|ident| ident.as_str().to_owned());
+  let explicit_txn = bridge.is_some_and(|b| b.explicit_txn);
+  let is_partitioned = engine.tier2.is_partitioned(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    embed.meta.table_id,
+  );
+
+  match &tc.constraint {
+    Constraint::Check(expr_id) => {
+      if is_partitioned && attrs.no_inherit {
+        return Err(pg_error(
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
+          "cannot add NO INHERIT constraint to partitioned table",
+        ));
+      }
+      let expr_sql = arena.expr(*expr_id).span().slice(sql).trim();
+      if expr_sql.is_empty() {
+        return Err(pg_error(SQLSTATE_SYNTAX_ERROR, "empty CHECK expression"));
+      }
+      let name = resolve_constraint_name(
+        engine,
+        auth,
+        &embed.meta,
+        explicit_name.as_deref(),
+        &format!("{}_check", embed.meta.name.as_str()),
+        false,
+      )?;
+      validate_check_expr_and_rows(CheckValidateReq {
+        engine,
+        auth,
+        bridge,
+        parent_meta: &embed.meta,
+        con_name: &name,
+        expr_sql,
+        validate_rows: !attrs.not_valid && !attrs.not_enforced,
+        is_partitioned,
+        budget,
+      })
+      .await?;
+
+      let pg_oid = engine
+        .alloc_nonzero_oid(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          budget,
+        )
+        .await
+        .map_err(store_diag)?;
+      let con = ConstraintMeta {
+        name: LocalHipStr::from(name.as_str()),
+        pg_oid,
+        kind: ConstraintKind::Check,
+        conenforced: !attrs.not_enforced,
+        conperiod: false,
+        convalidated: !attrs.not_valid,
+        col_li: Vec::new(),
+        expr_raw: Some(expr_sql.as_bytes().to_vec()),
+      };
+      embed.meta.constraint_li.push(con.clone());
+      *dirty = true;
+      if is_partitioned && !attrs.no_inherit {
+        propagate_constraint_to_leaves(LeafPropagateReq {
+          engine,
+          auth,
+          parent_meta: &embed.meta,
+          con: &con,
+          rollback,
+          budget,
+        })
+        .await?;
+      }
+      Ok(())
+    }
+    Constraint::Unique { nulls_not_distinct } => {
+      if attrs.not_valid {
+        return Err(pg_error(
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
+          "UNIQUE constraints cannot be marked NOT VALID",
+        ));
+      }
+      if attrs.not_enforced {
+        return Err(pg_error(
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
+          "NOT ENFORCED is not supported for UNIQUE constraints",
+        ));
+      }
+      if attrs.no_inherit {
+        return Err(pg_error(
+          SQLSTATE_SYNTAX_ERROR,
+          "UNIQUE constraints cannot be marked NO INHERIT",
+        ));
+      }
+      let col_li = resolve_local_col_li(arena, &embed.meta, tc.column_li)?;
+      if col_li.is_empty() {
+        return Err(pg_error(
+          SQLSTATE_SYNTAX_ERROR,
+          "UNIQUE constraint requires at least one column",
+        ));
+      }
+      validate_index_cols_supported(&embed.meta, &col_li)?;
+      let default_base =
+        default_col_constraint_name(embed.meta.name.as_str(), &embed.meta, &col_li, "key");
+      let name = resolve_constraint_name(
+        engine,
+        auth,
+        &embed.meta,
+        explicit_name.as_deref(),
+        &default_base,
+        true,
+      )?;
+      let con_oid = engine
+        .alloc_nonzero_oid(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          budget,
+        )
+        .await
+        .map_err(store_diag)?;
+      let (index_id, index_pg_oid) =
+        alloc_parent_index_id(engine, auth, &embed.meta, budget).await?;
+      let mut new_index = IndexMeta::new(index_id, &name, index_pg_oid, col_li.clone());
+      new_index.unique = true;
+      new_index.nulls_not_distinct = *nulls_not_distinct;
+
+      let target_meta_li = collect_target_meta_li(engine, auth, &embed.meta, is_partitioned);
+      if !explicit_txn {
+        if *dirty {
+          flush_alter_table_ext(engine, auth, embed, budget).await?;
+          rollback.flushed_kv = true;
+          let embed_name = embed.meta.name.to_string();
+          engine.catalog.dir.borrow_mut().insert_table(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            embed_name,
+            embed.clone(),
+          );
+          *dirty = false;
+        }
+        rollback.flushed_kv = true;
+        if is_partitioned {
+          for child in &target_meta_li {
+            rollback.record_child_snapshot(engine, auth, child.table_id);
+          }
+        }
+        let fallback_abort = AbortSource::new();
+        let abort = bridge.map_or_else(|| fallback_abort.token(), |b| b.abort.clone());
+        run_index_exec(IndexExecReq {
+          engine,
+          auth,
+          budget,
+          abort,
+          table_meta: &embed.meta,
+          target_meta_li: &target_meta_li,
+          new_index: &new_index,
+          index_name: &name,
+          gin_cfg: TsConfig::English,
+          gin_expression: false,
+          gin_registrable: false,
+          is_gin: false,
+          is_hnsw: false,
+          hnsw_metric: VectorMetric::L2,
+          hnsw_m: anydb_index::DEFAULT_HNSW_M,
+          hnsw_ef_construction: anydb_index::DEFAULT_HNSW_EF_CONSTRUCTION,
+          is_partitioned,
+        })
+        .await?;
+        if let Some(updated) = engine
+          .catalog
+          .dir
+          .borrow()
+          .table_by_id(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            embed.meta.table_id,
+          )
+          .cloned()
+        {
+          embed.meta = updated.meta;
+        }
+        rollback
+          .created_index_li
+          .push((embed.meta.table_id, new_index.index_id));
+        if is_partitioned {
+          for child_meta in &target_meta_li {
+            if let Some(live_child) = engine.catalog.dir.borrow().table_by_id(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              child_meta.table_id,
+            ) && let Some(cidx) = live_child
+              .meta
+              .index_li
+              .iter()
+              .find(|idx| idx.name.as_str() == name)
+            {
+              rollback
+                .created_index_li
+                .push((child_meta.table_id, cidx.index_id));
+            }
+          }
+        }
+      } else {
+        backfill_unique_index_in_txn(UniqueBackfillReq {
+          engine,
+          auth,
+          bridge,
+          parent_meta: &embed.meta,
+          target_meta_li: &target_meta_li,
+          parent_index: &new_index,
+          is_partitioned,
+          rollback,
+          budget,
+        })
+        .await?;
+        new_index.state = IndexState::Public;
+        embed.meta.index_li.push(new_index);
+      }
+
+      let con = ConstraintMeta {
+        name: LocalHipStr::from(name.as_str()),
+        pg_oid: con_oid,
+        kind: ConstraintKind::Unique,
+        conenforced: true,
+        conperiod: false,
+        convalidated: true,
+        col_li,
+        expr_raw: None,
+      };
+      embed.meta.constraint_li.push(con.clone());
+      *dirty = true;
+      if is_partitioned {
+        propagate_constraint_to_leaves(LeafPropagateReq {
+          engine,
+          auth,
+          parent_meta: &embed.meta,
+          con: &con,
+          rollback,
+          budget,
+        })
+        .await?;
+      }
+      Ok(())
+    }
+    Constraint::PrimaryKey => {
+      if attrs.not_valid {
+        return Err(pg_error(
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
+          "PRIMARY KEY constraints cannot be marked NOT VALID",
+        ));
+      }
+      if attrs.not_enforced {
+        return Err(pg_error(
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
+          "NOT ENFORCED is not supported for PRIMARY KEY constraints",
+        ));
+      }
+      if attrs.no_inherit {
+        return Err(pg_error(
+          SQLSTATE_SYNTAX_ERROR,
+          "PRIMARY KEY constraints cannot be marked NO INHERIT",
+        ));
+      }
+      if embed
+        .meta
+        .constraint_li
+        .iter()
+        .any(|c| c.kind == ConstraintKind::PrimaryKey)
+      {
+        return Err(pg_error(
+          "42P16",
+          format!(
+            "multiple primary keys for table \"{}\" are not allowed",
+            embed.meta.name.as_str()
+          ),
+        ));
+      }
+      let col_li = resolve_local_col_li(arena, &embed.meta, tc.column_li)?;
+      if col_li.is_empty() {
+        return Err(pg_error(
+          SQLSTATE_SYNTAX_ERROR,
+          "PRIMARY KEY constraint requires at least one column",
+        ));
+      }
+      validate_pk_cols_supported(&embed.meta.column_li, &col_li)?;
+      // Rekeying moves HNSW graph nodes outside `SqlTxn`, so an explicit
+      // transaction block could not roll the graph back; reject it up front.
+      if explicit_txn
+        && (engine.tier2.has_hnsw(embed.meta.table_id.get())
+          || embed
+            .meta
+            .index_li
+            .iter()
+            .any(|idx| matches!(idx.kind, IndexKind::Hnsw { .. })))
+      {
+        return Err(pg_error(
+          SQLSTATE_ACTIVE_SQL_TRANSACTION,
+          "ADD PRIMARY KEY on a table with an HNSW index cannot run inside a transaction block",
+        ));
+      }
+      let name = resolve_constraint_name(
+        engine,
+        auth,
+        &embed.meta,
+        explicit_name.as_deref(),
+        &format!("{}_pkey", embed.meta.name.as_str()),
+        true,
+      )?;
+      let target_meta_li = collect_target_meta_li(engine, auth, &embed.meta, is_partitioned);
+      let mut scanned_targets: Vec<TargetScanRow> = Vec::new();
+      for target_meta in &target_meta_li {
+        let old_store =
+          TableStore::new(target_meta.clone(), handle_col(target_meta)).map_err(store_diag)?;
+        let full_proj = old_store.full_projection();
+        let row_li = scan_rows_with_ctx(engine, bridge, &old_store, &full_proj, budget).await?;
+        let child_col_li: Vec<ColId> = if target_meta.table_id == embed.meta.table_id {
+          col_li.clone()
+        } else {
+          col_li
+            .iter()
+            .copied()
+            .map(|pid| map_parent_col_id(&embed.meta, target_meta, pid))
+            .collect()
+        };
+        for (_, val_li) in &row_li {
+          for cid in &child_col_li {
+            let is_null = val_li
+              .iter()
+              .find(|(id, _)| *id == *cid)
+              .is_none_or(|(_, val)| val.is_null());
+            if is_null {
+              let col_name = target_meta.column(*cid).map_or("id", |c| c.name.as_str());
+              return Err(Box::new(
+                PgDiag::new(
+                  SQLSTATE_NOT_NULL_VIOLATION,
+                  format!(
+                    "column \"{col_name}\" of relation \"{}\" contains null values",
+                    target_meta.name.as_str()
+                  ),
+                )
+                .with_table(target_meta.name.as_str())
+                .with_column(col_name),
+              ));
+            }
+          }
+        }
+        if !row_li.is_empty() {
+          let mut synth_idx = IndexMeta::new(IndexId::new(0), &name, 0, child_col_li);
+          synth_idx.unique = true;
+          validate_unique_index_row_li(target_meta, &old_store, &synth_idx, &name, &row_li)?;
+        }
+        scanned_targets.push((target_meta.clone(), old_store, row_li));
+      }
+
+      let old_parent_meta = embed.meta.clone();
+      for cid in &col_li {
+        if let Some(col) = embed.meta.column_li.iter_mut().find(|c| c.col_id == *cid) {
+          col.not_null = true;
+        }
+        let has_nn = embed
+          .meta
+          .constraint_li
+          .iter()
+          .any(|c| c.kind == ConstraintKind::NotNull && c.col_li == slice::from_ref(cid));
+        if !has_nn {
+          let col_name = embed
+            .meta
+            .column(*cid)
+            .map_or("col", |c| c.name.as_str())
+            .to_owned();
+          let nn_name = resolve_constraint_name(
+            engine,
+            auth,
+            &embed.meta,
+            None,
+            &format!("{}_{}_not_null", embed.meta.name.as_str(), col_name),
+            false,
+          )?;
+          let nn_oid = engine
+            .alloc_nonzero_oid(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              budget,
+            )
+            .await
+            .map_err(store_diag)?;
+          embed.meta.constraint_li.push(ConstraintMeta {
+            name: LocalHipStr::from(nn_name.as_str()),
+            pg_oid: nn_oid,
+            kind: ConstraintKind::NotNull,
+            conenforced: true,
+            conperiod: false,
+            convalidated: true,
+            col_li: vec![*cid],
+            expr_raw: None,
+          });
+        }
+      }
+      let pk_oid = engine
+        .alloc_nonzero_oid(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          budget,
+        )
+        .await
+        .map_err(store_diag)?;
+      let pk_con = ConstraintMeta {
+        name: LocalHipStr::from(name.as_str()),
+        pg_oid: pk_oid,
+        kind: ConstraintKind::PrimaryKey,
+        conenforced: true,
+        conperiod: false,
+        convalidated: true,
+        col_li: col_li.clone(),
+        expr_raw: None,
+      };
+      embed.meta.constraint_li.push(pk_con.clone());
+      *dirty = true;
+
+      if is_partitioned {
+        for (old_child_meta, old_child_store, child_row_li) in &scanned_targets {
+          if old_child_meta.table_id == embed.meta.table_id {
+            continue;
+          }
+          let Some(mut child_embed) = engine
+            .catalog
+            .dir
+            .borrow()
+            .table_by_id(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              old_child_meta.table_id,
+            )
+            .cloned()
+          else {
+            continue;
+          };
+          let child_pk_col_li: Vec<ColId> = col_li
+            .iter()
+            .copied()
+            .map(|pid| map_parent_col_id(&old_parent_meta, &child_embed.meta, pid))
+            .collect();
+          apply_pk_to_child(ChildPkApplyReq {
+            engine,
+            auth,
+            parent_meta: &old_parent_meta,
+            child_embed: &mut child_embed,
+            pk_con: &pk_con,
+            child_pk_col_li: &child_pk_col_li,
+            budget,
+          })
+          .await?;
+          if !child_row_li.is_empty() {
+            rekey_rows_with_ctx(RekeyRowsReq {
+              engine,
+              auth,
+              bridge,
+              old_meta: old_child_meta,
+              old_store: old_child_store,
+              new_meta: &child_embed.meta,
+              pk_col_li: &child_pk_col_li,
+              row_li: child_row_li,
+              budget,
+            })
+            .await?;
+            rollback
+              .rekeyed_li
+              .push((old_child_meta.clone(), child_embed.meta.clone()));
+          }
+          rollback
+            .publish_child(engine, auth, child_embed, budget)
+            .await?;
+        }
+      } else if let Some((_, old_store, row_li)) = scanned_targets.first()
+        && !row_li.is_empty()
+      {
+        rekey_rows_with_ctx(RekeyRowsReq {
+          engine,
+          auth,
+          bridge,
+          old_meta: &old_parent_meta,
+          old_store,
+          new_meta: &embed.meta,
+          pk_col_li: &col_li,
+          row_li,
+          budget,
+        })
+        .await?;
+        rollback
+          .rekeyed_li
+          .push((old_parent_meta, embed.meta.clone()));
+      }
+      Ok(())
+    }
+    Constraint::References {
+      table: ref_tbl_node,
+      column_li: ref_col_node_li,
+      match_type,
+      on_update,
+      on_delete,
+      enforced,
+    } => {
+      if attrs.no_inherit {
+        return Err(pg_error(
+          SQLSTATE_SYNTAX_ERROR,
+          "FOREIGN KEY constraints cannot be marked NO INHERIT",
+        ));
+      }
+      let match_type =
+        checked_fk_match(*match_type, enforced.unwrap_or(true) && !attrs.not_enforced)?;
+      let on_update = fk_action(*on_update);
+      let on_delete = fk_action(*on_delete);
+      let col_li = resolve_local_col_li(arena, &embed.meta, tc.column_li)?;
+      if col_li.is_empty() {
+        return Err(pg_error(
+          SQLSTATE_SYNTAX_ERROR,
+          "FOREIGN KEY constraint requires at least one column",
+        ));
+      }
+      let (ref_table, ref_schema) = parse_ref_target(arena, *ref_tbl_node)?;
+      let ref_col_name_li: Vec<LocalHipStr<'static>> = collect_ident_list(arena, *ref_col_node_li)
+        .into_iter()
+        .map(LocalHipStr::from)
+        .collect();
+      let BoundReference {
+        meta: ref_meta,
+        schema: ref_schema,
+        columns: ref_col_li,
+        ref_index_oid,
+        ref_is_pk,
+      } = Reference {
+        schema: ref_schema.as_deref(),
+        table: &ref_table,
+        columns: &ref_col_name_li,
+      }
+      .bind_columns(ctx, &embed.meta, &col_li)?;
+
+      let default_base =
+        default_col_constraint_name(embed.meta.name.as_str(), &embed.meta, &col_li, "fkey");
+      let name = resolve_constraint_name(
+        engine,
+        auth,
+        &embed.meta,
+        explicit_name.as_deref(),
+        &default_base,
+        false,
+      )?;
+      let fk = ForeignKey {
+        name: LocalHipStr::from(name.as_str()),
+        col_li: col_li.clone(),
+        ref_table: LocalHipStr::from(ref_meta.name.as_str()),
+        ref_schema: Some(ref_schema),
+        ref_col_name_li,
+        on_update,
+        on_delete,
+        match_type,
+      };
+      let validate_fk = !attrs.not_valid && bridge.is_none_or(BridgeCtx::foreign_key_checks);
+      if validate_fk {
+        validate_fk_existing_rows_for_ddl(FkExistingReq {
+          engine,
+          auth,
+          bridge,
+          parent_meta: &embed.meta,
+          fk: &fk,
+          ref_meta: &ref_meta,
+          ref_col_li: &ref_col_li,
+          is_partitioned,
+          budget,
+        })
+        .await?;
+      }
+      let con_oid = engine
+        .alloc_nonzero_oid(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          budget,
+        )
+        .await
+        .map_err(store_diag)?;
+      if ref_meta.table_id != embed.meta.table_id {
+        let dir = engine.catalog.dir.borrow();
+        let current_ref = dir
+          .table_by_id(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            ref_meta.table_id,
+          )
+          .ok_or_else(|| {
+            pg_error(
+              SQLSTATE_UNDEFINED_TABLE,
+              format!("referenced relation \"{}\" no longer exists", ref_meta.name),
+            )
+          })?;
+        let still_valid = if ref_index_oid != 0 {
+          current_ref
+            .meta
+            .index_li
+            .iter()
+            .any(|idx| idx.pg_oid == ref_index_oid && idx.state.is_public())
+        } else if ref_is_pk {
+          current_ref
+            .meta
+            .constraint_li
+            .iter()
+            .any(|c| c.kind == ConstraintKind::PrimaryKey && c.conenforced)
+        } else {
+          true
+        };
+        if !still_valid {
+          return Err(pg_error(
+            "42830",
+            format!(
+              r#"there is no unique constraint matching given keys for referenced table "{}""#,
+              ref_meta.name
+            ),
+          ));
+        }
+      }
+      let con = ConstraintMeta {
+        name: LocalHipStr::from(name.as_str()),
+        pg_oid: con_oid,
+        kind: ConstraintKind::ForeignKey,
+        conenforced: true,
+        conperiod: false,
+        convalidated: validate_fk,
+        col_li: col_li.clone(),
+        expr_raw: None,
+      };
+      let fk_meta = ForeignKeyMeta {
+        name: LocalHipStr::from(name.as_str()),
+        pg_oid: con_oid.get(),
+        parent_oid: None,
+        ref_schema_id: ref_meta.schema_id,
+        ref_table_id: ref_meta.table_id,
+        col_li,
+        ref_col_li,
+        on_delete,
+        on_update,
+        match_type,
+        deferrable: false,
+        initially_deferred: false,
+      };
+      if is_partitioned {
+        change_partition_fk(
+          ctx,
+          &embed.meta,
+          &con,
+          FkChange::Add(&fk, &fk_meta, (ref_index_oid, ref_is_pk)),
+          rollback,
+        )
+        .await?;
+      }
+      embed.meta.constraint_li.push(con);
+      embed.meta.foreign_key_li.push(fk_meta);
+      embed.fk_li.push(fk);
+      embed
+        .fk_conindid_li
+        .push((con_oid.get(), ref_index_oid, ref_is_pk));
+      *dirty = true;
+      Ok(())
+    }
+    Constraint::NotNull => {
+      super::not_null::exec_add_not_null(
+        AddConstraintReq {
+          ctx,
+          bridge,
+          action,
+          text,
+          embed,
+          dirty,
+          rollback,
+        },
+        tc,
+        &attrs,
+        explicit_name.as_deref(),
+        is_partitioned,
+      )
+      .await
+    }
+    Constraint::Generated { .. }
+    | Constraint::Default(_)
+    | Constraint::Generic
+    | Constraint::Null
+    | Constraint::Identity { .. }
+    | Constraint::Collate(_) => Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      format!(
+        "unsupported constraint in ALTER TABLE ... ADD CONSTRAINT: {}",
+        text.trim()
+      ),
+    )),
+  }
+}

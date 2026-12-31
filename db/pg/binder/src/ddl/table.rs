@@ -1,0 +1,646 @@
+//! `CREATE TABLE` materialization.
+
+use anydb_base::{
+  ColId, RoleId, SQLSTATE_DUPLICATE_COLUMN, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN,
+  SchemaId, SqlDiag, TableId, TierPolicy,
+};
+use anydb_catalog::{
+  ColumnMeta, ConstraintKind, ConstraintMeta, Error as AnyDbCatalogError, FIRST_USER_OID, FkAction,
+  FkMatch, ForeignKeyMeta, IndexMeta, ReplicaIdentity, SchemaState, TableMeta,
+};
+use anydb_pg_parser::{
+  Constraint, Literal, Node, NodeId, NodeList, Parsed, RefMatch, StmtOptionValue, TableConstraint,
+  TableDef, TablePartition,
+};
+use anydb_plan::{Error, ForeignKey, Result, TableSnapshot};
+use anydb_sql_ir::ReferentialAction;
+use hipstr::LocalHipStr;
+use ihash::{HashMap, HashMapExt, HashSet};
+
+use super::{Builder, hip, like::LikeExpandCtx, name_text, type_text};
+
+const SQLSTATE_INVALID_TABLE_DEFINITION: &str = "42P16";
+
+/// Builds a binder diagnostic carrying an exact PostgreSQL SQLSTATE and message.
+pub(super) fn ddl_diag_err(sqlstate: &'static str, msg: impl Into<String>) -> Error {
+  Error::Parse(Box::new(SqlDiag::new(sqlstate, msg.into())))
+}
+
+/// Target constraint category for table-level key column resolution.
+#[derive(Clone, Copy)]
+enum TableKeyKind {
+  PrimaryKey,
+  Unique,
+  ForeignKey,
+  NotNull,
+}
+
+/// Extracts the bare identifier slice from an AST name node without allocating.
+fn node_name_str<'a>(parsed: &'a Parsed<'_>, id: NodeId) -> Option<&'a str> {
+  match parsed.arena.node(id) {
+    Node::Ident(ident) => Some(ident.as_str()),
+    Node::Name { part_li, .. } | Node::RoutineName { part_li, .. } => parsed
+      .arena
+      .list_slice(*part_li)
+      .iter()
+      .rev()
+      .find_map(|part| match parsed.arena.node(*part) {
+        Node::Ident(ident) => Some(ident.as_str()),
+        _ => None,
+      }),
+    _ => None,
+  }
+}
+
+/// Resolves a table-constraint column list against the complete column map in
+/// declaration order, rejecting missing or duplicate columns.
+fn resolve_table_key_col_li(
+  parsed: &Parsed<'_>,
+  col_node_li: NodeList,
+  col_by_name: &HashMap<String, ColId>,
+  kind: TableKeyKind,
+) -> Result<Vec<ColId>> {
+  let slice = parsed.arena.list_slice(col_node_li);
+  let mut col_id_li = Vec::with_capacity(slice.len());
+  for &cid in slice {
+    let Some(name) = node_name_str(parsed, cid) else {
+      return Err(ddl_diag_err(
+        SQLSTATE_SYNTAX_ERROR,
+        "invalid column reference",
+      ));
+    };
+    let Some(&col_id) = col_by_name.get(name) else {
+      let msg = match kind {
+        TableKeyKind::ForeignKey => {
+          format!("column \"{name}\" referenced in foreign key constraint does not exist")
+        }
+        TableKeyKind::PrimaryKey | TableKeyKind::Unique | TableKeyKind::NotNull => {
+          format!("column \"{name}\" named in key does not exist")
+        }
+      };
+      return Err(ddl_diag_err(SQLSTATE_UNDEFINED_COLUMN, msg));
+    };
+    if col_id_li.contains(&col_id) {
+      let msg = match kind {
+        TableKeyKind::PrimaryKey => {
+          format!("column \"{name}\" appears twice in primary key constraint")
+        }
+        TableKeyKind::Unique => format!("column \"{name}\" appears twice in unique constraint"),
+        TableKeyKind::ForeignKey => {
+          format!("column \"{name}\" appears twice in foreign key constraint")
+        }
+        TableKeyKind::NotNull => format!("column \"{name}\" specified more than once"),
+      };
+      return Err(ddl_diag_err(SQLSTATE_DUPLICATE_COLUMN, msg));
+    }
+    col_id_li.push(col_id);
+  }
+  if col_id_li.is_empty() {
+    let msg = match kind {
+      TableKeyKind::PrimaryKey => Some("PRIMARY KEY constraint requires at least one column"),
+      TableKeyKind::Unique => Some("UNIQUE constraint requires at least one column"),
+      TableKeyKind::ForeignKey => Some("FOREIGN KEY constraint requires at least one column"),
+      TableKeyKind::NotNull => None,
+    };
+    if let Some(msg) = msg {
+      return Err(ddl_diag_err(SQLSTATE_SYNTAX_ERROR, msg));
+    }
+  }
+  Ok(col_id_li)
+}
+
+/// Target table context and constraint sinks of one table definition.
+struct TableConstraintCtx<'a> {
+  table_name: &'a str,
+  col_by_name: &'a HashMap<String, ColId>,
+  col_li: &'a mut [ColumnMeta],
+  constraint_li: &'a mut Vec<ConstraintMeta>,
+  index_li: &'a mut Vec<IndexMeta>,
+  fk_li: &'a mut Vec<ForeignKey>,
+  /// Payloads awaiting stored-row resolution once the table is in the snapshot.
+  fk_spec_li: &'a mut Vec<FkMetaSpec>,
+  sql: &'a str,
+}
+
+/// Converts the parser referential action to the catalog action.
+pub fn fk_action(action: Option<ReferentialAction>) -> FkAction {
+  match action {
+    Some(ReferentialAction::Cascade) => FkAction::Cascade,
+    Some(ReferentialAction::Restrict) => FkAction::Restrict,
+    Some(ReferentialAction::SetNull) => FkAction::SetNull,
+    Some(ReferentialAction::SetDefault) => FkAction::SetDefault,
+    Some(ReferentialAction::NoAction) | None => FkAction::NoAction,
+  }
+}
+
+/// Converts the parser match type to the catalog match type.
+pub(super) fn fk_match(kind: Option<RefMatch>) -> FkMatch {
+  match kind {
+    Some(RefMatch::Full) => FkMatch::Full,
+    Some(RefMatch::Partial) => FkMatch::Partial,
+    Some(RefMatch::Simple) | None => FkMatch::Simple,
+  }
+}
+
+/// Schema qualifier of a `REFERENCES` target: `None` when unqualified, the
+/// leading part of `schema.table` and the middle part of `db.schema.table`.
+pub(super) fn ref_schema_of(part_li: &[&str]) -> Option<LocalHipStr<'static>> {
+  match part_li {
+    [schema, _] | [_, schema, _] => Some(hip(*schema)),
+    _ => None,
+  }
+}
+
+/// Deferred `REFERENCES` payload awaiting target resolution in the snapshot.
+pub(super) struct FkMetaSpec {
+  /// Referenced table name node.
+  pub(super) target: NodeList,
+  /// Referenced column name node list.
+  pub(super) ref_col_name_li: NodeList,
+  /// Constraint name.
+  pub(super) name: String,
+  /// Constraint OID allocated for the matching declaration row.
+  pub(super) pg_oid: u32,
+  /// Referencing columns.
+  pub(super) col_li: Vec<ColId>,
+  /// Action applied when the referenced key changes.
+  pub(super) on_update: FkAction,
+  /// Action applied when the referenced row is deleted.
+  pub(super) on_delete: FkAction,
+  /// Match type of a composite key.
+  pub(super) match_type: FkMatch,
+}
+
+impl Builder {
+  pub(super) fn create_table(
+    &mut self,
+    parsed: &Parsed<'_>,
+    def: &TableDef,
+    sql: &str,
+  ) -> Result<()> {
+    let partition = match &def.partition {
+      Some(TablePartition::By(part)) => Some(part),
+      Some(TablePartition::Of(child)) => child.subpartition.as_ref(),
+      None => None,
+    };
+    if let Some(part) = partition
+      && parsed
+        .arena
+        .list_slice(part.key_li)
+        .iter()
+        .any(|&id| matches!(parsed.arena.node(id), Node::IndexElem(_)))
+    {
+      return Err(Error::Unsupported(
+        "partition key operator classes are not supported",
+      ));
+    }
+    let part_li = name_text(parsed, def.name);
+    let (schema_id, table_name) = self.resolve_schema(&part_li)?;
+    if self.table_index(schema_id, &table_name).is_some() {
+      if def.if_not_exists {
+        return Ok(());
+      }
+      return Err(Error::Catalog(Box::new(AnyDbCatalogError::InvalidTable {
+        reason: "table already exists",
+      })));
+    }
+    let table_id = TableId::new(u64::from(self.next_table));
+    self.next_table = self.next_table.saturating_add(1);
+    let pg_oid = FIRST_USER_OID + table_id.get() as u32;
+    let mut column_li: Vec<ColumnMeta> = Vec::new();
+    let mut constraint_li: Vec<ConstraintMeta> = Vec::new();
+    let mut index_li: Vec<IndexMeta> = Vec::new();
+    let mut fk_li: Vec<ForeignKey> = Vec::new();
+    let mut fk_spec_li: Vec<FkMetaSpec> = Vec::new();
+    let mut auto_id_col_li: Vec<ColId> = Vec::new();
+    let mut column_pk_li: Vec<ColId> = Vec::new();
+    let mut col_by_name: HashMap<String, ColId> = HashMap::new();
+    let element_slice = parsed.arena.list_slice(def.element_li);
+    let reserved_constraint_name_li: HashSet<String> = element_slice
+      .iter()
+      .filter_map(|&element_id| match parsed.arena.node(element_id) {
+        Node::TableConstraint(table) => table.name.as_ref().map(|ident| ident.as_str().to_owned()),
+        _ => None,
+      })
+      .collect();
+
+    // Collect every declared column and its stable `ColId` before binding
+    // table constraints so constraints declared before or between columns see
+    // the full column set.
+    for &element_id in element_slice {
+      if let Node::TableLike(like) = parsed.arena.node(element_id) {
+        self.expand_like_element(
+          parsed,
+          like,
+          LikeExpandCtx {
+            table_id,
+            table_name: &table_name,
+            column_li: &mut column_li,
+            col_by_name: &mut col_by_name,
+            constraint_li: &mut constraint_li,
+            auto_id_col_li: &mut auto_id_col_li,
+            reserved_constraint_name_li: &reserved_constraint_name_li,
+          },
+        )?;
+        continue;
+      }
+      let Node::Column(column) = parsed.arena.node(element_id) else {
+        continue;
+      };
+      let col_id = ColId::new(u32::try_from(column_li.len() + 1).unwrap_or(u32::MAX));
+      let col_name = column.name.as_str();
+      if col_by_name.insert(col_name.to_owned(), col_id).is_some() {
+        return Err(ddl_diag_err(
+          SQLSTATE_DUPLICATE_COLUMN,
+          format!("column \"{col_name}\" specified more than once"),
+        ));
+      }
+      let bound = self.bind_column_constraints(super::constraint::ColConstraintCtx {
+        parsed,
+        sql,
+        table_id,
+        table_name: &table_name,
+        col_id,
+        col_name,
+        constraint_list: column.constraint_li,
+      })?;
+      let not_null = bound.not_null;
+      let attgenerated = bound.attgenerated;
+      let identity = bound.identity;
+      if bound.is_primary_key {
+        if !column_pk_li.is_empty() {
+          return Err(ddl_diag_err(
+            SQLSTATE_INVALID_TABLE_DEFINITION,
+            format!("multiple primary keys for table \"{table_name}\" are not allowed"),
+          ));
+        }
+        column_pk_li.push(col_id);
+      }
+      constraint_li.extend(bound.constraint_li);
+      index_li.extend(bound.index_li);
+      fk_li.extend(bound.fk_li);
+      fk_spec_li.extend(bound.fk_spec_li);
+      self.default_li.extend(bound.default_li);
+      let serial = match parsed.arena.node(column.type_name) {
+        Node::Type(ty) => matches!(
+          type_text(parsed, ty).to_ascii_lowercase().as_str(),
+          "serial" | "serial4" | "bigserial" | "serial8" | "smallserial" | "serial2"
+        ),
+        _ => false,
+      };
+      if identity || serial {
+        auto_id_col_li.push(col_id);
+      }
+      let (pg_type, elem_type, enum_type_oid) = self.type_and_elem_of(parsed, column.type_name)?;
+      let typmod = self.type_mod_of(parsed, column.type_name)?;
+      column_li.push(ColumnMeta {
+        col_id,
+        name: hip(col_name),
+        pg_type,
+        elem_type,
+        typmod,
+        not_null,
+        default_val: None,
+        missing_val: None,
+        attgenerated,
+        dropped: false,
+        enum_type_oid,
+        state: SchemaState::Public,
+        has_non_finite_numeric: false,
+      });
+    }
+    if !column_pk_li.is_empty() {
+      constraint_li.push(ConstraintMeta {
+        name: hip(format!("{table_name}_pkey")),
+        pg_oid: self.alloc_oid()?,
+        kind: ConstraintKind::PrimaryKey,
+        conenforced: true,
+        conperiod: false,
+        convalidated: true,
+        col_li: column_pk_li,
+        expr_raw: None,
+      });
+    }
+    for &element_id in element_slice {
+      let Node::TableConstraint(table) = parsed.arena.node(element_id) else {
+        continue;
+      };
+      self.apply_table_constraint(
+        parsed,
+        table,
+        TableConstraintCtx {
+          table_name: &table_name,
+          col_by_name: &col_by_name,
+          col_li: &mut column_li,
+          constraint_li: &mut constraint_li,
+          index_li: &mut index_li,
+          fk_li: &mut fk_li,
+          fk_spec_li: &mut fk_spec_li,
+          sql,
+        },
+      )?;
+    }
+    let pk_col_li: Vec<ColId> = constraint_li
+      .iter()
+      .filter(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
+      .flat_map(|constraint| constraint.col_li.iter().copied())
+      .collect();
+    for col in &mut column_li {
+      if pk_col_li.contains(&col.col_id) {
+        col.not_null = true;
+      }
+    }
+    // PostgreSQL 17+ exposes a first-class `NOT NULL` constraint for every
+    // not-null column, including the ones implied by the primary key.
+    for col in &column_li {
+      if !col.not_null {
+        continue;
+      }
+      let covered = constraint_li.iter().any(|constraint| {
+        constraint.kind == ConstraintKind::NotNull && constraint.col_li == [col.col_id]
+      });
+      if !covered {
+        constraint_li.push(ConstraintMeta::not_null(
+          &format!("{}_{}_not_null", table_name, col.name.as_str()),
+          self.alloc_oid()?,
+          vec![col.col_id],
+        ));
+      }
+    }
+    let phys_table_id = table_layout(parsed, def, table_id)?;
+    let meta = TableMeta {
+      org_id: self.org_id,
+      db_id: self.db_id,
+      schema_id,
+      table_id,
+      name: hip(&table_name),
+      pg_oid,
+      phys_table_id,
+      temporary: def.temporary,
+      unlogged: def.unlogged,
+      replica_identity: ReplicaIdentity::Default,
+      replica_identity_index_id: None,
+      relallfrozen: 0,
+      table_version: 1,
+      identity_col: None,
+      column_li,
+      constraint_li,
+      foreign_key_li: Vec::new(),
+      index_li,
+      tier_policy: TierPolicy::HOT_ONLY,
+      rls: false,
+      force_rls: false,
+      owner: RoleId::new(1),
+    };
+    self.table_li.push(TableSnapshot {
+      meta,
+      policy_li: Vec::new(),
+      fk_li,
+      auto_id_col_li,
+    });
+    // Stored `pg_constraint` rows resolve after the snapshot push, so a
+    // self-referencing `REFERENCES` takes the same path as any earlier
+    // target instead of being skipped for missing from the snapshot.
+    let fk_meta_li: Vec<ForeignKeyMeta> = fk_spec_li
+      .into_iter()
+      .filter_map(|spec| self.fk_meta_row(parsed, schema_id, spec))
+      .collect();
+    if let Some(table) = self.table_li.last_mut() {
+      table.meta.foreign_key_li = fk_meta_li;
+    }
+    Ok(())
+  }
+
+  fn apply_table_constraint(
+    &mut self,
+    parsed: &Parsed<'_>,
+    table: &TableConstraint<'_>,
+    ctx: TableConstraintCtx<'_>,
+  ) -> Result<()> {
+    let TableConstraintCtx {
+      table_name,
+      col_by_name,
+      col_li,
+      constraint_li,
+      index_li,
+      fk_li,
+      fk_spec_li,
+      sql,
+    } = ctx;
+    let name = table
+      .name
+      .as_ref()
+      .map(|ident| String::from(ident.as_str()))
+      .unwrap_or_else(|| format!("constraint_{}", constraint_li.len()));
+    match &table.constraint {
+      Constraint::PrimaryKey => {
+        if constraint_li
+          .iter()
+          .any(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
+        {
+          return Err(ddl_diag_err(
+            SQLSTATE_INVALID_TABLE_DEFINITION,
+            format!("multiple primary keys for table \"{table_name}\" are not allowed"),
+          ));
+        }
+        let col_id_li = resolve_table_key_col_li(
+          parsed,
+          table.column_li,
+          col_by_name,
+          TableKeyKind::PrimaryKey,
+        )?;
+        for col in col_li.iter_mut() {
+          if col_id_li.contains(&col.col_id) {
+            col.not_null = true;
+          }
+        }
+        constraint_li.push(ConstraintMeta {
+          name: hip(&name),
+          pg_oid: self.alloc_oid()?,
+          kind: ConstraintKind::PrimaryKey,
+          conenforced: true,
+          conperiod: false,
+          convalidated: true,
+          col_li: col_id_li,
+          expr_raw: None,
+        });
+      }
+      Constraint::Unique { nulls_not_distinct } => {
+        let col_id_li =
+          resolve_table_key_col_li(parsed, table.column_li, col_by_name, TableKeyKind::Unique)?;
+        constraint_li.push(ConstraintMeta {
+          name: hip(&name),
+          pg_oid: self.alloc_oid()?,
+          kind: ConstraintKind::Unique,
+          conenforced: true,
+          conperiod: false,
+          convalidated: true,
+          col_li: col_id_li.clone(),
+          expr_raw: None,
+        });
+        index_li.push(self.build_unique_constraint_index(&name, col_id_li, *nulls_not_distinct)?);
+      }
+      Constraint::Check(_) => constraint_li.push(ConstraintMeta {
+        name: hip(&name),
+        pg_oid: self.alloc_oid()?,
+        kind: ConstraintKind::Check,
+        conenforced: true,
+        conperiod: false,
+        convalidated: true,
+        col_li: Vec::new(),
+        expr_raw: Some(Vec::from(sql.as_bytes())),
+      }),
+      Constraint::References {
+        table: ref_table,
+        column_li,
+        match_type,
+        on_update,
+        on_delete,
+        enforced,
+      } => {
+        let col_id_li = resolve_table_key_col_li(
+          parsed,
+          table.column_li,
+          col_by_name,
+          TableKeyKind::ForeignKey,
+        )?;
+        let fk_oid = self.alloc_oid()?;
+        let on_update = fk_action(*on_update);
+        let on_delete = fk_action(*on_delete);
+        let match_type =
+          super::constraint::checked_fk_match(*match_type, enforced.unwrap_or(true))?;
+        constraint_li.push(ConstraintMeta {
+          name: hip(&name),
+          pg_oid: fk_oid,
+          kind: ConstraintKind::ForeignKey,
+          conenforced: true,
+          conperiod: false,
+          convalidated: true,
+          col_li: col_id_li.clone(),
+          expr_raw: None,
+        });
+        let ref_name_li = name_text(parsed, *ref_table);
+        fk_li.push(ForeignKey {
+          name: hip(&name),
+          col_li: col_id_li.clone(),
+          ref_table: hip(ref_name_li.last().copied().unwrap_or_default()),
+          ref_schema: ref_schema_of(&ref_name_li),
+          ref_col_name_li: name_text(parsed, *column_li).into_iter().map(hip).collect(),
+          on_update,
+          on_delete,
+          match_type,
+        });
+        fk_spec_li.push(FkMetaSpec {
+          target: *ref_table,
+          ref_col_name_li: *column_li,
+          name,
+          pg_oid: fk_oid.get(),
+          col_li: col_id_li,
+          on_update,
+          on_delete,
+          match_type,
+        });
+      }
+      Constraint::NotNull => {
+        let col_id_li =
+          resolve_table_key_col_li(parsed, table.column_li, col_by_name, TableKeyKind::NotNull)?;
+        for col in col_li.iter_mut() {
+          if col_id_li.contains(&col.col_id) {
+            col.not_null = true;
+          }
+        }
+        constraint_li.push(ConstraintMeta {
+          name: hip(&name),
+          pg_oid: self.alloc_oid()?,
+          kind: ConstraintKind::NotNull,
+          conenforced: true,
+          conperiod: false,
+          convalidated: true,
+          col_li: col_id_li,
+          expr_raw: None,
+        });
+      }
+      Constraint::Null
+      | Constraint::Default(_)
+      | Constraint::Generated { .. }
+      | Constraint::Identity { .. }
+      | Constraint::Collate(_)
+      | Constraint::Generic => {
+        return Err(Error::Unsupported("unsupported table constraint"));
+      }
+    }
+    Ok(())
+  }
+
+  /// Resolves a `REFERENCES` target inside the snapshot and builds the
+  /// stored foreign-key row carrying the referential actions. A target that
+  /// is not part of the snapshot yields `None`: PostgreSQL would have
+  /// rejected the statement, and the declaration row keeps the actions for
+  /// the planner.
+  fn fk_meta_row(
+    &self,
+    parsed: &Parsed<'_>,
+    schema_id: SchemaId,
+    spec: FkMetaSpec,
+  ) -> Option<ForeignKeyMeta> {
+    let part_li = name_text(parsed, spec.target);
+    let table_name = part_li.last().copied()?;
+    let target_schema_id = match part_li.len() {
+      1 => schema_id,
+      2 => self.schema_by_name(part_li[0])?,
+      _ => return None,
+    };
+    let index = self.table_index(target_schema_id, table_name)?;
+    let column_meta_li = &self.table_li[index].meta.column_li;
+    let ref_col_id_li = name_text(parsed, spec.ref_col_name_li)
+      .iter()
+      .filter_map(|col_name| {
+        column_meta_li
+          .iter()
+          .find(|col| col.name.as_str() == *col_name)
+          .map(|col| col.col_id)
+      })
+      .collect();
+    Some(ForeignKeyMeta {
+      name: hip(spec.name),
+      pg_oid: spec.pg_oid,
+      parent_oid: None,
+      ref_schema_id: target_schema_id,
+      ref_table_id: self.table_li[index].meta.table_id,
+      col_li: spec.col_li,
+      ref_col_li: ref_col_id_li,
+      on_delete: spec.on_delete,
+      on_update: spec.on_update,
+      match_type: spec.match_type,
+      deferrable: false,
+      initially_deferred: false,
+    })
+  }
+}
+
+pub(super) fn table_layout(parsed: &Parsed<'_>, def: &TableDef, table_id: TableId) -> Result<i64> {
+  let mut phys_table_id = None;
+  for &option_id in parsed.arena.list_slice(def.option_li) {
+    let Node::Option(option) = parsed.arena.node(option_id) else {
+      continue;
+    };
+    let name = option.name.as_str().to_ascii_lowercase();
+    let Some(value) = &option.value else {
+      continue;
+    };
+    let text = match value {
+      StmtOptionValue::Name(ident) => ident.as_str().to_owned(),
+      StmtOptionValue::Literal(Literal::Number { text, .. }) => String::from(*text),
+      _ => continue,
+    };
+    let raw: i64 = text
+      .trim_matches('\'')
+      .parse()
+      .map_err(|_| Error::InvalidParameter("invalid table storage option"))?;
+    if name == "phys_table_id" || name == "phys" {
+      phys_table_id = Some(raw);
+    }
+  }
+  let phys = phys_table_id.unwrap_or(1_024 + table_id.get() as i64);
+  Ok(phys)
+}

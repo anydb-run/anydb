@@ -1,0 +1,34 @@
+
+[package]
+name = "fsst_str"
+homepage = "https://atomgit.com/anydb/alg-codec/blob/main/fsst_str/README.md"
+description = "FSST fast static symbol table short-string compression with fearless_simd"
+keywords = ["fsst", "compression", "string", "no-std", "simd"]
+categories = ["compression", "encoding", "no-std"]
+version = "0.1.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/benches/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["fearless_simd/std"]
+test-support = []
+
+[[bench]]
+name = "main"
+harness = false
+required-features = ["test-support"]
+
+[dependencies]
+fearless_simd = { version = "1.4.0", default-features = false }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+rustc-args = ["-C", "target-feature=+aes"]

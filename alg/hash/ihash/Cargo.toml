@@ -1,0 +1,52 @@
+
+[package]
+name = "ihash"
+homepage = "https://atomgit.com/anydb/alg-hash/blob/main/ihash/README.md"
+description = "World's fastest high-quality non-cryptographic hash, deterministic cross-platform XOF, and seekable stream cipher"
+keywords = ["hash", "simd", "aes", "xof", "no-std"]
+categories = ["algorithms", "data-structures", "no-std"]
+version = "0.3.1"
+
+[lints]
+workspace = true
+
+[package.edition]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+rustc-args = ["-C", "target-feature=+aes"]
+
+[features]
+default = ["std"]
+std = ["fearless_simd?/std", "dep:hashbrown"]
+cpu = ["dep:fearless_simd", "fearless_simd?/libm"]
+c = []
+
+[dev-dependencies]
+aok = "0.1.18"
+ctor = "1.0.15"
+fastrand = "2.5.0"
+log = "0.4.35"
+log_init = "0.1.40"
+
+[dev-dependencies.smhasher3]
+version = "0.1.6"
+
+[dependencies.fearless_simd]
+version = "1.4.0"
+default-features = false
+optional = true
+
+[dependencies.hashbrown]
+version = "0.17.2"
+default-features = false
+features = ["inline-more", "allocator-api2", "equivalent", "raw-entry"]
+optional = true

@@ -1,0 +1,77 @@
+//! Sidecar scalar delta accounting over boundary keys and `0xff`-prefixed keys.
+
+use std::error;
+
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_store::{SqlTxn, SqlTxnCfg, sidecar_object_byte};
+use hio::MockRuntime;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+async fn begin(
+  cluster: &MockKvCluster,
+  owner: u64,
+) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let store = cluster.scoped_by_name("anydb")?;
+  Ok(SqlTxn::begin(store, SqlTxnCfg::new().with_owner(Some(owner))).await?)
+}
+
+#[test]
+fn sidecar_tracks_boundary_and_prefixed_keys_independently() -> TestResult {
+  MockRuntime::new()?.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let prefix = b"P".to_vec();
+    let boundary = {
+      let mut key = prefix.clone();
+      key.push(0x02);
+      key
+    };
+    let next_after_boundary = {
+      let mut key = boundary.clone();
+      key.push(0x00);
+      key
+    };
+
+    let mut txn = begin(&cluster, 55).await?;
+    txn.put(&boundary, b"ab")?;
+    txn.put(&next_after_boundary, b"cde")?;
+    txn.record_sidecar_object(&boundary, None, Some(b"ab"));
+    txn.record_sidecar_object(&next_after_boundary, None, Some(b"cde"));
+    let outcome = txn.commit().await?;
+
+    let expected = i64::try_from(sidecar_object_byte(&boundary, b"ab"))?
+      + i64::try_from(sidecar_object_byte(&next_after_boundary, b"cde"))?;
+    assert_eq!(outcome.usage.storage_byte_delta, expected);
+    Ok(())
+  }))
+}
+
+#[test]
+fn all_ff_prefix_sidecar_delta_closes_to_zero_on_delete() -> TestResult {
+  MockRuntime::new()?.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let first_key = vec![0xff, 0x00, 0x01];
+    let last_key = vec![0xff, 0xff, 0x02];
+
+    let mut put_txn = begin(&cluster, 66).await?;
+    put_txn.put(&first_key, b"first")?;
+    put_txn.put(&last_key, b"last-value")?;
+    put_txn.record_sidecar_object(&first_key, None, Some(b"first"));
+    put_txn.record_sidecar_object(&last_key, None, Some(b"last-value"));
+    let mut net = put_txn.commit().await?.usage.storage_byte_delta;
+    assert_eq!(
+      net,
+      i64::try_from(sidecar_object_byte(&first_key, b"first"))?
+        + i64::try_from(sidecar_object_byte(&last_key, b"last-value"))?
+    );
+
+    let mut del_txn = begin(&cluster, 67).await?;
+    del_txn.delete(&first_key)?;
+    del_txn.delete(&last_key)?;
+    del_txn.record_sidecar_object(&first_key, Some(b"first"), None);
+    del_txn.record_sidecar_object(&last_key, Some(b"last-value"), None);
+    net += del_txn.commit().await?.usage.storage_byte_delta;
+    assert_eq!(net, 0);
+    Ok(())
+  }))
+}

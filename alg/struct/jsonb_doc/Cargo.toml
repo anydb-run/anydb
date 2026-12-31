@@ -1,0 +1,28 @@
+[package]
+name = "jsonb_doc"
+homepage = "https://atomgit.com/anydb/alg-struct/blob/main/jsonb_doc/README.md"
+description = "Zero-copy indexed binary JSONB container with O(log K) key lookup, O(1) array indexing, containment, ordering, and path mutation"
+keywords = ["jsonb", "json", "zero-copy", "binary", "database"]
+categories = ["data-structures", "encoding", "database-implementations"]
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/README.md"]
+
+[lints]
+workspace = true
+
+[dependencies]
+byte_hex = { version = "0.1.0", path = "../../hash/byte_hex" }
+hashbrown = "0.17.2"
+hipstr = "0.9.2"
+ihash = { version = "0.3.1", path = "../../hash/ihash" }
+itoa = "1.0.19"
+sonic-rs = { version = "0.5.12", features = ["arbitrary_precision"] }
+thiserror = "2.0.23"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

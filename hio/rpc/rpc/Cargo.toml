@@ -1,0 +1,140 @@
+
+[package]
+name = "hio_rpc"
+version = "0.2.1"
+description = "Per-core !Send multiplexed RPC framework over plaintext QUIC (hio_quic_plain) and icode binary serialization"
+keywords = ["rpc", "quic", "icode", "streaming", "networking"]
+categories = ["network-programming", "asynchronous"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["quic-plain"]
+quic-plain = ["dep:hio_quic_plain"]
+quic-mtls = ["dep:hio_quic", "dep:hio_signal"]
+
+[lints]
+workspace = true
+
+[dependencies]
+icode = { version = "0.4.0", path = "../../../alg/codec/icode" }
+ihash = { version = "0.3.1", path = "../../../alg/hash/ihash" }
+thiserror = "2.0.21"
+
+[dependencies.hio_ctrl]
+version = "0.1.1"
+path = "../../core/ctrl"
+features = ["rt"]
+
+[dependencies.hio_exec]
+version = "0.2.4"
+path = "../../core/exec"
+
+[dependencies.hio_quic_core]
+version = "0.1.1"
+path = "../quic_core"
+
+[dependencies.hio_quic]
+version = "0.2.3"
+path = "../quic"
+optional = true
+
+[dependencies.hio_quic_plain]
+version = "0.1.2"
+path = "../quic_plain"
+optional = true
+
+[dependencies.hio_signal]
+version = "0.2.0"
+path = "../../driver/signal"
+optional = true
+
+[dependencies.hio_slab]
+version = "0.2.2"
+path = "../../core/slab"
+
+[dependencies.hio_sync]
+version = "0.2.2"
+path = "../../core/sync"
+
+[dependencies.hio_trait]
+version = "0.2.2"
+path = "../../core/trait"
+features = ["std"]
+
+[dev-dependencies.hio_fixture]
+version = "0.1.0"
+path = "../../core/test/fixture"
+
+[dev-dependencies.hio_net]
+version = "0.2.0"
+path = "../../net/net"
+
+[dev-dependencies.hio_udp]
+version = "0.2.0"
+path = "../../net/udp"
+
+[dev-dependencies.rustls]
+version = "0.23.49"
+default-features = false
+features = ["std"]
+
+[[test]]
+name = "e02_deadline_cancel"
+required-features = ["quic-plain"]
+
+[[test]]
+name = "ex2_16_backoff"
+required-features = ["quic-plain"]
+
+[[test]]
+name = "h10_multipath"
+path = "tests/h10_multipath/main.rs"
+required-features = ["quic-plain"]
+
+[[test]]
+name = "hg1_26_server_limits_send_err"
+required-features = ["quic-plain"]
+
+[[test]]
+name = "peer_mtls_test"
+required-features = ["quic-plain", "quic-mtls"]
+
+[[test]]
+name = "r01_deadline_streams"
+required-features = ["quic-plain"]
+
+[[test]]
+name = "rl2_04_05_rpc"
+required-features = ["quic-plain"]
+
+[[test]]
+name = "rpc_test"
+required-features = ["quic-plain"]
+
+[[test]]
+name = "rv43_cancel_sem"
+required-features = ["quic-plain"]
+
+[target."cfg(target_os = \"linux\")".dev-dependencies.hio_linux]
+path = "../../driver/linux"
+version = "0.2.2"
+features = ["udp"]
+
+[target."cfg(target_os = \"macos\")".dev-dependencies.hio_mac]
+path = "../../driver/mac"
+version = "0.2.3"
+features = ["udp"]

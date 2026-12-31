@@ -1,0 +1,26 @@
+
+[package]
+readme = "README.md"
+name = "hio_macro"
+description = "Procedural macros for hio: static assembly of feature-gated runtime layers without runtime registration"
+keywords = ["async", "runtime", "macro", "proc-macro"]
+categories = ["asynchronous", "development-tools::procedural-macro-helpers"]
+version = "0.2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+proc-macro = true
+# A proc-macro crate's unit-test target links the toolchain's dynamic std,
+# which a cross-compiled test binary cannot load on a run host without Rust.
+# The parser tests live in `tests/parse.rs` so they build as a normal test
+# binary that runs anywhere.
+test = false
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

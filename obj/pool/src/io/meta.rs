@@ -1,0 +1,179 @@
+//! Catalog entry loads, drive health recording, and read target resolution.
+
+use std::time::Duration;
+
+use anydb_spi_obj::{ObjErr, ObjKey, ObjStore};
+use hio_exec::now_instant;
+
+use crate::{
+  catalog::{EntryKind, PersistedObjEntry, obj_entry_key},
+  cluster::PoolCluster,
+  error::{PoolErr, PoolResult},
+  io::ReadTarget,
+  types::{ChunkMeta, PoolState},
+};
+
+impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
+  pub(crate) async fn load_latest_entry(
+    &self,
+    key: &ObjKey,
+  ) -> PoolResult<Option<PersistedObjEntry>> {
+    let meta = self.state.borrow().meta_store.clone();
+    let ekey = obj_entry_key(key)?;
+    match meta.get(&ekey).await {
+      Ok(obj) => Ok(Some(PersistedObjEntry::decode(&obj.data)?)),
+      Err(ObjErr::NotFound) => Ok(None),
+      Err(err) => Err(err.into()),
+    }
+  }
+
+  pub(crate) async fn load_latest_raw_entry(
+    &self,
+    key: &ObjKey,
+  ) -> PoolResult<Option<(PersistedObjEntry, Vec<u8>)>> {
+    let meta = self.state.borrow().meta_store.clone();
+    let ekey = obj_entry_key(key)?;
+    match meta.get(&ekey).await {
+      Ok(obj) => {
+        let entry = PersistedObjEntry::decode(&obj.data)?;
+        Ok(Some((entry, obj.data)))
+      }
+      Err(ObjErr::NotFound) => Ok(None),
+      Err(err) => Err(err.into()),
+    }
+  }
+
+  pub(crate) async fn load_latest_entry_with_meta_ver(
+    &self,
+    key: &ObjKey,
+  ) -> PoolResult<Option<(PersistedObjEntry, u64)>> {
+    let meta = self.state.borrow().meta_store.clone();
+    let ekey = obj_entry_key(key)?;
+    match meta.get(&ekey).await {
+      Ok(obj) => Ok(Some((
+        PersistedObjEntry::decode(&obj.data)?,
+        obj.meta.version,
+      ))),
+      Err(ObjErr::NotFound) => Ok(None),
+      Err(err) => Err(err.into()),
+    }
+  }
+
+  pub(crate) fn record_drive_ok(&self, endpoint: &str, elapsed: Duration) {
+    let now = now_instant();
+    let mut st = self.state.borrow_mut();
+    let hcfg = st.cfg.health;
+    let recovered = st
+      .health_map
+      .entry(endpoint.into())
+      .or_default()
+      .record_ok(elapsed, now, &hcfg);
+    if recovered {
+      st.repair_queue.notify_sweep();
+    }
+  }
+
+  pub(crate) fn record_drive_err(&self, endpoint: &str) {
+    let now = now_instant();
+    let mut st = self.state.borrow_mut();
+    let hcfg = st.cfg.health;
+    st.health_map
+      .entry(endpoint.into())
+      .or_default()
+      .record_err(now, &hcfg);
+  }
+
+  pub(crate) fn record_drive_corrupt(&self, endpoint: &str) {
+    let now = now_instant();
+    let mut st = self.state.borrow_mut();
+    let hcfg = st.cfg.health;
+    st.health_map
+      .entry(endpoint.into())
+      .or_default()
+      .record_corrupt(now, &hcfg);
+  }
+
+  pub(crate) fn record_drive_slow(&self, endpoint: &str) {
+    let now = now_instant();
+    let mut st = self.state.borrow_mut();
+    let hcfg = st.cfg.health;
+    st.health_map
+      .entry(endpoint.into())
+      .or_default()
+      .record_slow(now, &hcfg);
+  }
+
+  pub(crate) fn read_timings(&self) -> (Duration, Duration, Duration) {
+    let cfg = &self.state.borrow().cfg;
+    let hedge_delay = cfg.hedge_delay.unwrap_or(cfg.health.slow_threshold);
+    (cfg.read_timeout, hedge_delay, cfg.health.slow_threshold)
+  }
+
+  pub(crate) async fn resolve_for_read(&self, key: &ObjKey) -> PoolResult<ReadTarget<B>> {
+    let entry = match self.load_latest_entry(key).await? {
+      Some(entry) if entry.kind == EntryKind::Live => entry,
+      Some(_) | None => return Err(PoolErr::Obj(ObjErr::NotFound)),
+    };
+    match self.build_read_target(entry.clone()) {
+      Err(PoolErr::UnknownPool(pool_id)) => {
+        if self.sync_persisted_topo_if_configured().await?.is_some() {
+          return self.build_read_target(entry);
+        }
+        Err(PoolErr::UnknownPool(pool_id))
+      }
+      other => other,
+    }
+  }
+
+  pub(crate) fn build_read_target(&self, entry: PersistedObjEntry) -> PoolResult<ReadTarget<B>> {
+    let loc = entry.loc;
+    let (pool_idx, set_idx, codec, pstate) = {
+      let st = self.state.borrow();
+      let pool_idx = *st
+        .pool_idx_map
+        .get(&loc.pool_id)
+        .ok_or(PoolErr::UnknownPool(loc.pool_id))?;
+      let pool = &st.pool_li[pool_idx];
+      let set_idx = *pool
+        .set_idx_map
+        .get(&loc.set_id)
+        .ok_or(PoolErr::UnknownPool(loc.pool_id))?;
+      (pool_idx, set_idx, pool.codec.clone(), pool.state)
+    };
+    if pstate == PoolState::Decommissioned {
+      return Err(PoolErr::PoolDecommissioned(loc.pool_id));
+    }
+    let quorum = usize::from(codec.profile().data_cnt);
+    let (drive_li, fallback_li) =
+      self.snapshot_drives_for_read(pool_idx, set_idx, now_instant(), quorum);
+    let chunks = if entry.inline_data.is_some() {
+      Vec::new()
+    } else if entry.chunks.is_empty() {
+      let orig_len = u32::try_from(loc.orig_len).map_err(|_| {
+        PoolErr::Obj(ObjErr::Corrupt {
+          expected: u32::MAX,
+          actual: 0,
+        })
+      })?;
+      vec![ChunkMeta {
+        raw_len: orig_len,
+        stored_len: orig_len,
+        stored_crc32c: loc.checksum.value,
+        codec: loc.codec,
+        high_entropy_hint: loc.high_entropy_hint,
+        tier_id: 0,
+        dict_id: 0,
+      }]
+    } else {
+      entry.chunks
+    };
+    Ok(ReadTarget {
+      loc,
+      chunks,
+      inline_data: entry.inline_data,
+      codec,
+      drive_li,
+      fallback_li,
+    })
+  }
+}

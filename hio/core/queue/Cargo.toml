@@ -1,0 +1,114 @@
+
+[package]
+version = "0.2.2"
+readme = "README.md"
+name = "hio_queue"
+description = "Cross-process lock-free shared-memory queues, seqlock slabs and SharedPark for hio"
+keywords = ["shm", "spsc", "mpsc", "seqlock", "futex"]
+categories = ["concurrency", "memory-management", "data-structures"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["std", "shm"]
+std = ["hio_trait/std", "thiserror?/std", "dep:libc", "ihash/std"]
+shm = ["dep:thiserror"]
+spin-stats = ["std"]
+test-support = []
+
+[dependencies.thiserror]
+version = "2.0.21"
+default-features = false
+optional = true
+
+[dependencies.hio_trait]
+path = "../trait"
+version = "0.2.2"
+default-features = false
+
+[dependencies.ihash]
+path = "../../../alg/hash/ihash"
+version = "0.3.1"
+default-features = false
+
+[dependencies.byte_hex]
+path = "../../../alg/hash/byte_hex"
+version = "0.1.0"
+default-features = false
+
+[lints]
+workspace = true
+
+[target."cfg(unix)".dependencies.libc]
+version = "0.2.192"
+optional = true
+
+[[test]]
+name = "doorbell"
+required-features = ["std"]
+
+[[test]]
+name = "oneshot"
+required-features = ["std"]
+
+[[test]]
+name = "park"
+required-features = ["std"]
+
+[[test]]
+name = "park_shared"
+required-features = ["std"]
+
+[[test]]
+name = "seg_mpmc_shard"
+required-features = ["std"]
+
+[[test]]
+name = "seg_shard"
+required-features = ["std"]
+
+[[test]]
+name = "shm_ring"
+required-features = ["std", "shm"]
+
+[[test]]
+name = "shm_slab"
+required-features = ["std", "shm"]
+
+[[test]]
+name = "unit_fallback_impl"
+required-features = ["std", "test-support"]
+
+[[test]]
+name = "unit_heap"
+required-features = ["std", "test-support"]
+
+[[test]]
+name = "unit_shm_ring_hdr"
+required-features = ["std", "shm", "test-support"]
+
+[[test]]
+name = "unit_wait_time"
+required-features = ["std", "test-support"]
+
+[[example]]
+name = "shm_ring"
+required-features = ["shm"]
+
+[dev-dependencies.hio_test_support]
+path = "../test/test_support"
+version = "0.1.0"

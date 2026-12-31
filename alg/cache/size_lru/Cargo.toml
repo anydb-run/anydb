@@ -1,0 +1,47 @@
+
+[package]
+name = "size_lru"
+homepage = "https://atomgit.com/anydb/alg-cache/blob/main/size_lru/README.md"
+description = "Size-aware LRU cache with LHD eviction for higher byte hit rate"
+keywords = ["cache", "lru", "lhd", "eviction", "size-aware"]
+categories = ["caching", "algorithms", "data-structures", "database"]
+version = "0.4.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+include = ["/src/", "/examples/", "/tests/", "/README.md"]
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+sys-probe = ["dep:libc"]
+wasm = ["dep:wasm-bindgen", "dep:js-sys"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dev-dependencies]
+aok = "0.1"
+ctor = "1"
+log = "0.4"
+log_init = "0.1"
+
+[dependencies]
+fastrand = "2.5.0"
+hashbrown = { version = "0.17.2", default-features = false, features = [
+  "inline-more"
+] }
+ihash = { version = "0.3.1", path = "../../hash/ihash" }
+
+[target.wasm32-unknown-unknown.dependencies]
+js-sys = { version = "0.3", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { version = "0.2.192", optional = true }

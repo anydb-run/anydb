@@ -1,0 +1,33 @@
+
+[package]
+name = "dns_wire"
+homepage = "https://atomgit.com/anydb/alg-net/blob/main/dns_wire/README.md"
+description = "Zero-copy no_std RFC 1035/3596/6891/8482 DNS wire codec with safe pointer guards and TXT chunking"
+keywords = ["dns", "wire", "rfc1035", "edns0", "no-std"]
+categories = ["network-programming", "encoding", "no-std"]
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = []
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+rustc-args = ["-C", "target-feature=+aes"]
+
+[dependencies]
+thiserror = { version = "2", default-features = false }
+
+[dev-dependencies]
+aok = "0.1"
+ctor = "1"
+log_init = "0.1"

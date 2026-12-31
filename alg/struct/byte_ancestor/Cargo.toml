@@ -1,0 +1,27 @@
+
+[package]
+name = "byte_ancestor"
+homepage = "https://atomgit.com/anydb/alg-struct/blob/main/byte_ancestor/README.md"
+description = "Compact byte prefix snapshots for longest-prefix routing and subscription matching"
+keywords = ["prefix", "radix", "trie", "routing", "no-std"]
+categories = ["data-structures", "no-std"]
+version = "0.1.1"
+include = [
+  "src/**",
+  "tests/**",
+  "examples/**",
+  "benches/**",
+  "README.md",
+  "i18n/zh/README.md",
+  "i18n/en/README.md"
+]
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "lookup"
+harness = false

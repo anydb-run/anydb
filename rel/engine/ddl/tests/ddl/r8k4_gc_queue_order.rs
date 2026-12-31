@@ -1,0 +1,445 @@
+//! r8k4: GC queue key order, safe-point truncation and bounded progression.
+
+use anydb_base::TimeoutBudget;
+use anydb_catalog::{Catalog, CatalogMutation, commit_mutation_li, gc_task_done_key, gc_task_key};
+use anydb_ddl::{GcBound, GcQueue, GcRoute, GcTarget, GcTask, table_range};
+use anydb_spi_type::{EngineId, KeyspaceSlot};
+use hio::MockRuntime;
+
+use super::common::{
+  AbortAfterScan, TestCluster, TestResult, abort_token, arm_gc_lease, backend, drain_run,
+};
+
+const PAGE: usize = 256;
+
+fn bound(ts: u64) -> GcBound {
+  GcBound {
+    txn_safe_point: ts,
+    gc_safe_point: ts,
+  }
+}
+
+fn mk_task(id: u64, org: u64, drop_ts: u64) -> GcTask {
+  let mut task = GcTask::new(id, org, 1_000, 4096, vec![table_range(4096)]);
+  task.drop_ts = drop_ts;
+  task
+}
+
+#[test]
+fn r8k4_key_order_is_keyspace_time_org_task() {
+  let early = gc_task_key(2, 999, 9, 9);
+  let org_a = gc_task_key(2, 1_000, 1, 9);
+  let org_a_later_task = gc_task_key(2, 1_000, 1, 10);
+  let org_b = gc_task_key(2, 1_000, 2, 1);
+  let keyspace_a = gc_task_key(1, 5_000, 1, 1);
+  assert!(keyspace_a < early);
+  assert!(early < org_a);
+  assert!(org_a < org_a_later_task);
+  assert!(org_a_later_task < org_b);
+}
+
+async fn bounded_case(extra: usize) -> TestResult<(usize, u64, usize)> {
+  let cluster = TestCluster::new();
+  let codec = cluster.codec("anydb")?;
+  let kv = backend(&cluster)?;
+  let queue = GcQueue::new();
+  let budget = TimeoutBudget::empty();
+  for id in 1..=4_u64 {
+    queue
+      .persist(&codec, &kv, &mk_task(id, id, 1_000), budget)
+      .await?;
+  }
+  for idx in 0..extra {
+    let id = 100 + idx as u64;
+    let org = 1 + idx as u64 % 97;
+    queue
+      .persist(&codec, &kv, &mk_task(id, org, 1_001), budget)
+      .await?;
+  }
+  let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
+  let abort = abort_token();
+  let before = cluster.scan_call_cnt();
+  let mut queue = queue;
+  let done = queue
+    .drain_routed(
+      GcRoute {
+        target_li: &[],
+        safe_point: &cluster,
+      },
+      &codec,
+      &kv,
+      bound(1_000),
+      drain_run(stamp, &abort),
+    )
+    .await?;
+  let scan_cnt = cluster.scan_call_cnt() - before;
+  let pending = queue.pending_li(&kv, budget).await?.len();
+  Ok((done, scan_cnt, pending))
+}
+
+#[test]
+fn r8k4_due_reads_do_not_grow_with_undue_orgs_and_tasks() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let mut baseline = None;
+    for extra in [0_usize, PAGE + 44, PAGE * 2 + 88] {
+      let (done, scan_cnt, pending) = bounded_case(extra).await?;
+      assert_eq!(done, 4, "only the fixed due tasks may retire");
+      assert_eq!(pending, extra, "every undue task must survive");
+      assert!(
+        scan_cnt <= (5 + 4) as u64,
+        "due-only drain must stay within barrier check, fixed pages, probes and one empty confirmation page, got {scan_cnt}"
+      );
+      if let Some(base) = baseline {
+        assert_eq!(
+          scan_cnt, base,
+          "adding undue orgs and tasks must not add scan pages"
+        );
+      } else {
+        baseline = Some(scan_cnt);
+      }
+    }
+    Ok(())
+  }))
+}
+
+#[test]
+fn r8k4_same_time_and_exact_safe_point_retire_once() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = TestCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let kv = backend(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let mut queue = GcQueue::new();
+    for (id, org) in [(1_u64, 2_u64), (2, 1), (3, 1)] {
+      queue
+        .persist(&codec, &kv, &mk_task(id, org, 1_000), budget)
+        .await?;
+    }
+    queue
+      .persist(&codec, &kv, &mk_task(4, 1, 1_001), budget)
+      .await?;
+    let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
+    let abort = abort_token();
+    let done = queue
+      .drain_routed(
+        GcRoute {
+          target_li: &[],
+          safe_point: &cluster,
+        },
+        &codec,
+        &kv,
+        bound(1_000),
+        drain_run(stamp, &abort),
+      )
+      .await?;
+    assert_eq!(
+      done, 3,
+      "every task at the safe point must retire exactly once"
+    );
+    let left = queue.pending_li(&kv, budget).await?;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].task_id, 4, "the task above the safe point stays");
+    let done = queue
+      .drain_routed(
+        GcRoute {
+          target_li: &[],
+          safe_point: &cluster,
+        },
+        &codec,
+        &kv,
+        bound(1_001),
+        drain_run(stamp, &abort),
+      )
+      .await?;
+    assert_eq!(done, 1);
+    assert!(queue.pending_li(&kv, budget).await?.is_empty());
+    Ok(())
+  }))
+}
+
+#[test]
+fn r8k4_cross_keyspace_progress_is_gated_per_keyspace() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = TestCluster::new();
+    let sys_codec = cluster.codec("anydb")?;
+    let pg_codec = cluster.add_keyspace("anydb_pg")?;
+    let sys_kv = backend(&cluster)?;
+    let pg_kv = cluster.scoped(pg_codec.clone());
+    let budget = TimeoutBudget::empty();
+    let mut queue = GcQueue::new();
+    queue
+      .persist(&sys_codec, &sys_kv, &mk_task(1, 1, 1_000), budget)
+      .await?;
+    let mut pg_task = mk_task(2, 1, 1_000);
+    pg_task.stamp_keyspace(&pg_codec, KeyspaceSlot::Engine(EngineId::PG));
+    let pg_key = gc_task_key(
+      pg_task.keyspace_id,
+      pg_task.drop_ts,
+      pg_task.org_id,
+      pg_task.task_id,
+    );
+    commit_mutation_li(
+      &sys_kv,
+      vec![CatalogMutation::put(&pg_key, &pg_task.encode()?)],
+      budget,
+    )
+    .await?;
+    let pg_id = pg_codec.id().get();
+    cluster.advance_txn_safe_point_sync(pg_id, 999)?;
+    cluster.advance_gc_safe_point_sync(pg_id, 999)?;
+    let target_li = vec![
+      GcTarget::new(KeyspaceSlot::Sys, sys_codec.clone(), &sys_kv),
+      GcTarget::new(KeyspaceSlot::Engine(EngineId::PG), pg_codec.clone(), &pg_kv),
+    ];
+    let stamp = arm_gc_lease(&sys_kv, sys_codec.id().get()).await?;
+    let abort = abort_token();
+    let done = queue
+      .drain_routed(
+        GcRoute {
+          target_li: &target_li,
+          safe_point: &cluster,
+        },
+        &sys_codec,
+        &sys_kv,
+        bound(1_000),
+        drain_run(stamp, &abort),
+      )
+      .await?;
+    assert_eq!(done, 1, "only the keyspace past its safe point may retire");
+    let left = queue.pending_li(&sys_kv, budget).await?;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].task_id, 2);
+
+    cluster.advance_txn_safe_point_sync(pg_id, 1_000)?;
+    cluster.advance_gc_safe_point_sync(pg_id, 1_000)?;
+    let done = queue
+      .drain_routed(
+        GcRoute {
+          target_li: &target_li,
+          safe_point: &cluster,
+        },
+        &sys_codec,
+        &sys_kv,
+        bound(1_000),
+        drain_run(stamp, &abort),
+      )
+      .await?;
+    assert_eq!(done, 1);
+    assert!(queue.pending_li(&sys_kv, budget).await?.is_empty());
+    Ok(())
+  }))
+}
+
+#[test]
+fn r8k4_open_task_repair_waits_for_safe_point_and_stays_bounded() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = TestCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let kv = backend(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let mut queue = GcQueue::new();
+    let open = GcTask::new(7, 1, 1_000, 4096, vec![table_range(4096)]);
+    queue.persist(&codec, &kv, &open, budget).await?;
+    let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
+    let abort = abort_token();
+    let done = queue
+      .drain_routed(
+        GcRoute {
+          target_li: &[],
+          safe_point: &cluster,
+        },
+        &codec,
+        &kv,
+        bound(1_000),
+        drain_run(stamp, &abort),
+      )
+      .await?;
+    assert_eq!(
+      done, 0,
+      "a repaired open task must not bypass the safe point"
+    );
+    assert!(cluster.destroy_li().is_empty());
+    let repaired = queue
+      .pending_li(&kv, budget)
+      .await?
+      .into_iter()
+      .next()
+      .ok_or("open task disappeared before repair")?;
+    assert!(repaired.is_finalised());
+    assert!(repaired.drop_ts > 1_000);
+    let safe = bound(repaired.drop_ts);
+    let done = queue
+      .drain_routed(
+        GcRoute {
+          target_li: &[],
+          safe_point: &cluster,
+        },
+        &codec,
+        &kv,
+        safe,
+        drain_run(stamp, &abort),
+      )
+      .await?;
+    assert_eq!(done, 1);
+    assert!(queue.pending_li(&kv, budget).await?.is_empty());
+    Ok(())
+  }))
+}
+
+#[test]
+fn r8k4_takeover_drains_once_without_duplicate_or_residue() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = TestCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let kv = backend(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let mut first = GcQueue::new();
+    let mut second = GcQueue::new();
+    let sealed = mk_task(9, 1, 1_000);
+    first.persist(&codec, &kv, &sealed, budget).await?;
+    let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
+    let abort = abort_token();
+    let done = first
+      .drain_routed(
+        GcRoute {
+          target_li: &[],
+          safe_point: &cluster,
+        },
+        &codec,
+        &kv,
+        bound(1_000),
+        drain_run(stamp, &abort),
+      )
+      .await?;
+    assert_eq!(done, 1);
+    let done = second
+      .drain_routed(
+        GcRoute {
+          target_li: &[],
+          safe_point: &cluster,
+        },
+        &codec,
+        &kv,
+        bound(1_000),
+        drain_run(stamp, &abort),
+      )
+      .await?;
+    assert_eq!(
+      done, 0,
+      "a peer takeover must not retire the same task twice"
+    );
+    assert!(cluster.destroy_li().is_empty());
+    let catalog = Catalog::new(backend(&cluster)?)?;
+    let key = gc_task_key(codec.id().get(), 1_000, 9, 1);
+    assert!(catalog.get_raw(&key, budget).await?.is_none());
+    let done_key = gc_task_done_key(codec.id().get(), 9, 1);
+    assert!(catalog.get_raw(&done_key, budget).await?.is_none());
+    assert!(second.pending_li(&kv, budget).await?.is_empty());
+    Ok(())
+  }))
+}
+
+#[test]
+fn r8k4_isolated_task_is_left_for_its_runtime() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = TestCluster::new();
+    let sys_codec = cluster.codec("anydb")?;
+    let pg_codec = cluster.add_keyspace("anydb_pg")?;
+    let sys_kv = backend(&cluster)?;
+    let pg_kv = cluster.scoped(pg_codec.clone());
+    let budget = TimeoutBudget::empty();
+    let mut task = mk_task(5, 1, 1_000);
+    task.stamp_keyspace(&pg_codec, KeyspaceSlot::Sys);
+    let key = gc_task_key(task.keyspace_id, task.drop_ts, task.org_id, task.task_id);
+    commit_mutation_li(
+      &sys_kv,
+      vec![CatalogMutation::put(&key, &task.encode()?)],
+      budget,
+    )
+    .await?;
+    let pg_id = pg_codec.id().get();
+    cluster.advance_txn_safe_point_sync(pg_id, 1_000)?;
+    cluster.advance_gc_safe_point_sync(pg_id, 1_000)?;
+    let target_li = vec![
+      GcTarget::new(KeyspaceSlot::Sys, sys_codec.clone(), &sys_kv),
+      GcTarget::new(KeyspaceSlot::Engine(EngineId::PG), pg_codec.clone(), &pg_kv),
+    ];
+    let stamp = arm_gc_lease(&sys_kv, sys_codec.id().get()).await?;
+    let abort = abort_token();
+    let mut queue = GcQueue::new();
+    let done = queue
+      .drain_routed(
+        GcRoute {
+          target_li: &target_li,
+          safe_point: &cluster,
+        },
+        &sys_codec,
+        &sys_kv,
+        bound(1_000),
+        drain_run(stamp, &abort),
+      )
+      .await?;
+    assert_eq!(
+      done, 0,
+      "a task whose slot this runtime does not own stays put"
+    );
+    assert_eq!(queue.pending_li(&sys_kv, budget).await?.len(), 1);
+    Ok(())
+  }))
+}
+
+#[test]
+fn r8k4_mid_drain_cancel_stops_without_losing_the_rest() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = TestCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let kv = backend(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let mut queue = GcQueue::new();
+    for id in 1..=4_u64 {
+      queue
+        .persist(&codec, &kv, &mk_task(id, 1, 1_000), budget)
+        .await?;
+    }
+    let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
+    let (cancel_kv, cancel_abort) = AbortAfterScan::new(kv.clone(), 3);
+    let cancelled = queue
+      .drain_routed(
+        GcRoute {
+          target_li: &[],
+          safe_point: &cluster,
+        },
+        &codec,
+        &cancel_kv,
+        bound(1_000),
+        drain_run(stamp, &cancel_abort),
+      )
+      .await?;
+    assert_eq!(cancelled, 1, "cancel must stop after the task in flight");
+    assert_eq!(queue.pending_li(&kv, budget).await?.len(), 3);
+    assert!(cluster.destroy_li().is_empty());
+    let abort = abort_token();
+    let done = queue
+      .drain_routed(
+        GcRoute {
+          target_li: &[],
+          safe_point: &cluster,
+        },
+        &codec,
+        &kv,
+        bound(1_000),
+        drain_run(stamp, &abort),
+      )
+      .await?;
+    assert_eq!(done, 3, "the remaining tasks must survive cancellation");
+    assert!(queue.pending_li(&kv, budget).await?.is_empty());
+    Ok(())
+  }))
+}

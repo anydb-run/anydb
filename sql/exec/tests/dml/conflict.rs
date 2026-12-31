@@ -1,0 +1,728 @@
+#[test]
+fn merge_when_enforces_per_branch_using_and_check_rls() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
+    seed_row(&store, &mut txn, 1, "secret", 0).await?;
+    let txn = SqlTxnOwner::new(txn);
+    let target = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text],
+      vec![vec![int(1), text("secret")]],
+    )));
+    let source = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text],
+      vec![vec![int(1), text("public")]],
+    )));
+    let on = Predicate::Eq(ScalarExpr::Col(0), ScalarExpr::Col(2));
+    let when = vec![MergeWhen {
+      matched: MergeMatch::Matched,
+      condition: None,
+      using_filter: Some(Predicate::Eq(
+        ScalarExpr::Col(1),
+        ScalarExpr::Const(text("public")),
+      )),
+      check: None,
+      delete_where: None,
+      action: MergeActionSpec::Update {
+        set_li: vec![(1, ScalarExpr::Col(3))],
+      },
+    }];
+    let mut exec = PhysExec::Merge(Box::new(
+      MergeExec::new(store, txn.handle(), target, source, on, merge_cfg()).with_when_li(when),
+    ));
+    let err = pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
+    )
+    .await
+    .expect_err("per-branch USING failure must return PolicyViolation");
+    assert_eq!(err.sqlstate(), "42501");
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn analyze_publishes_column_and_table_stats() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
+    for (id, name) in [(1, "alpha"), (2, "beta"), (3, "alpha")] {
+      seed_row(&store, &mut txn, id, name, 0).await?;
+    }
+    let txn = SqlTxnOwner::new(txn);
+    let plan = AnalyzePlan::column(1024, vec![ColId::new(2)], NonZeroU32::new(100).unwrap());
+    let mut exec = PhysExec::Analyze(Box::new(AnalyzeExec::new(store, txn.handle(), plan)));
+    let chunk = pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
+    )
+    .await?;
+    assert!(chunk.is_none());
+
+    let PhysExec::Analyze(analyze) = &exec else {
+      return Err("wrong operator".into());
+    };
+    let resp = analyze.last_resp().ok_or("missing response")?;
+    assert_eq!(resp.row_cnt, 3);
+    assert_eq!(resp.column_li[0].ndv, 2);
+    let sketch = resp.column_li[0].sketch.as_ref().ok_or("missing sketch")?;
+    assert!(sketch.ndv() >= 2);
+
+    let key = stats_key(OrgId::new(1), DatabaseId::new(2), 1024, 2);
+    let table_key = stats_key(OrgId::new(1), DatabaseId::new(2), 1024, TABLE_STAT_COL);
+    let mut expected_byte = 0_i64;
+    let raw = {
+      let mut txn = txn.lease()?;
+      for stat_key in [&table_key, &key] {
+        let raw = txn.get(stat_key).await?.ok_or("missing SYS_STATS row")?;
+        expected_byte =
+          expected_byte.saturating_add(i64::try_from(stat_key.len().saturating_add(raw.len()))?);
+      }
+      txn.get(&key).await?
+    }
+    .ok_or("missing SYS_STATS row")?;
+    {
+      let events = analyze.meta_usage().take();
+      assert!(!events.is_empty());
+      assert!(
+        events
+          .iter()
+          .all(|event| event.0 == OrgId::new(1) && event.1 == DatabaseId::new(2))
+      );
+      let total = events
+        .iter()
+        .map(|event| event.2.meta_byte_delta)
+        .fold(0_i64, i64::saturating_add);
+      assert_eq!(total, expected_byte);
+    }
+    let decoded = decode_analyze_resp(&raw)?;
+    assert_eq!(decoded.table_id, 1024);
+    assert_eq!(decoded.column_li[0].column_id, 2);
+    assert_eq!(decoded.column_li[0].row_cnt, 3);
+    assert_eq!(decoded.column_li[0].null_cnt, 0);
+    let mut alpha = anydb_index::IndexKeyBuf::new();
+    anydb_index::encode_key_col_into(text("alpha").as_datum(), &mut alpha)?;
+    assert_eq!(decoded.column_li[0].mcv_li[0], (alpha.into_vec(), 2));
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn insert_fills_omitted_columns_from_the_catalog_default() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let txn = SqlTxnOwner::new(begin(&cluster, SqlTxnCfg::new()).await?);
+    let mut meta = table_meta();
+    meta.column_li[2] = ColumnMeta {
+      default_val: Some(int(42)),
+      ..meta.column_li[2].clone()
+    };
+    let store = TableStore::new(meta, ColId::new(1))?;
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text],
+      vec![vec![int(1), text("a")]],
+    )));
+    let mut exec = PhysExec::Insert(Box::new(
+      InsertExec::new(store, txn.handle(), input, insert_cfg(vec![SqlType::Int8]))?.with_returning(
+        ReturningSpec {
+          item_li: vec![ScalarExpr::Col(2)],
+          old_new: false,
+          returning_into_li: Vec::new(),
+          sys_col_li: Vec::new(),
+        },
+      ),
+    ));
+    let row_li = collect(&mut exec).await?;
+    assert_eq!(row_li, vec![vec![int(42)]]);
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn insert_detects_secondary_unique_conflict() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let mut index = IndexMeta::new(
+      IndexId::new(1),
+      "uq_name",
+      FIRST_USER_OID + 1,
+      vec![ColId::new(2)],
+    );
+    index.unique = true;
+    let mut meta = table_meta();
+    meta.index_li = vec![index];
+    let store = TableStore::new(meta, ColId::new(1))?;
+    seed_row(&store, &mut txn, 1, "x", 0).await?;
+    let txn = SqlTxnOwner::new(txn);
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text],
+      vec![vec![int(2), text("x")]],
+    )));
+    let mut exec = PhysExec::Insert(Box::new(
+      InsertExec::new(
+        TableStore::new(meta_from(1), ColId::new(1))?,
+        txn.handle(),
+        input,
+        insert_cfg(Vec::new()),
+      )?
+      .with_conflict(ConflictSpec {
+        action: ConflictActionSpec::Nothing,
+        using_filter: None,
+        check: None,
+        skip_unchanged_update: false,
+        allow_repeat_update: false,
+      }),
+    ));
+    assert!(
+      pull(
+        &mut exec,
+        &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+      )
+      .await?
+      .is_none()
+    );
+
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text],
+      vec![vec![int(3), text("x")]],
+    )));
+    let mut exec = PhysExec::Insert(Box::new(InsertExec::new(
+      TableStore::new(meta_with_unique(), ColId::new(1))?,
+      txn.handle(),
+      input,
+      insert_cfg(Vec::new()),
+    )?));
+    let error = pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
+    )
+    .await
+    .expect_err("unique conflict");
+    assert_eq!(error.sqlstate(), "23505");
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn read_committed_insert_detects_a_late_unique_commit() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let cfg = SqlTxnCfg::new()
+      .pessimistic()
+      .with_isolation(IsolationLevel::ReadCommitted);
+    let mut reader = begin(&cluster, cfg).await?;
+    // Pin the statement snapshot before the competing insert commits, so a
+    // snapshot probe would miss the row a lock at `for_update_ts` recovers.
+    reader.begin_stmt_snapshot().await?;
+
+    let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;
+    TableStore::new(meta_with_unique(), ColId::new(1))?.insert(
+      &mut writer,
+      &Handle::Int(1),
+      &[
+        (ColId::new(1), int(1)),
+        (ColId::new(2), text("x")),
+        (ColId::new(3), int(0)),
+      ],
+    )?;
+    writer.commit().await?;
+
+    let txn = SqlTxnOwner::new(reader);
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text],
+      vec![vec![int(2), text("x")]],
+    )));
+    let mut exec = PhysExec::Insert(Box::new(
+      InsertExec::new(
+        TableStore::new(meta_with_unique(), ColId::new(1))?,
+        txn.handle(),
+        input,
+        insert_cfg(Vec::new()),
+      )?
+      .with_conflict(ConflictSpec {
+        action: ConflictActionSpec::Nothing,
+        using_filter: None,
+        check: None,
+        skip_unchanged_update: false,
+        allow_repeat_update: false,
+      }),
+    ));
+    let chunk = pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
+    )
+    .await?;
+    assert!(chunk.is_none(), "the late commit must be absorbed");
+    // Absorbing the conflict leaves no buffered insert; a missed conflict
+    // would stage a second `x` entry and fail the commit's unique assertion.
+    txn.commit().await?;
+    let mut verify = begin(&cluster, SqlTxnCfg::new()).await?;
+    let read_store = TableStore::new(meta_with_unique(), ColId::new(1))?;
+    let cols = [ColId::new(1), ColId::new(2), ColId::new(3)];
+    assert_eq!(
+      read_store.get(&mut verify, &Handle::Int(1), &cols).await?,
+      Some(vec![
+        (ColId::new(1), int(1)),
+        (ColId::new(2), text("x")),
+        (ColId::new(3), int(0)),
+      ])
+    );
+    assert_eq!(
+      read_store.get(&mut verify, &Handle::Int(2), &cols).await?,
+      None
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+fn meta_from(_id: i64) -> TableMeta {
+  let mut index = IndexMeta::new(
+    IndexId::new(1),
+    "uq_name",
+    FIRST_USER_OID + 1,
+    vec![ColId::new(2)],
+  );
+  index.unique = true;
+  let mut meta = table_meta();
+  meta.index_li = vec![index];
+  meta
+}
+
+fn meta_with_unique() -> TableMeta {
+  meta_from(0)
+}
+
+#[test]
+fn on_conflict_do_select_supports_share_lock() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let seed_store = TableStore::new(table_meta(), ColId::new(1))?;
+    seed_row(&seed_store, &mut txn, 1, "a", 0).await?;
+    let txn = SqlTxnOwner::new(txn);
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text],
+      vec![vec![int(1), text("b")]],
+    )));
+    let mut exec = PhysExec::Insert(Box::new(
+      InsertExec::new(store, txn.handle(), input, insert_cfg(vec![SqlType::Int8]))?
+        .with_conflict(ConflictSpec {
+          action: ConflictActionSpec::Select {
+            lock: Some(LockStrength::Share),
+            where_clause: None,
+          },
+          using_filter: None,
+          check: None,
+          skip_unchanged_update: false,
+          allow_repeat_update: false,
+        })
+        .with_returning(ReturningSpec {
+          item_li: vec![ScalarExpr::Col(0)],
+          old_new: false,
+          returning_into_li: Vec::new(),
+          sys_col_li: Vec::new(),
+        }),
+    ));
+    let row_li = collect(&mut exec).await?;
+    assert_eq!(row_li.len(), 1);
+    assert_eq!(row_li[0], vec![int(1)]);
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn copy_csv_handles_multiline_and_doubled_quote() -> TestResult {
+  let data = b"1,\"hello\nworld\"\n2,\"a\"\"b\"\n";
+  let row_li = parse_copy(data, CopyFormat::Csv, &[SqlType::Int8, SqlType::Text])?;
+  assert_eq!(row_li.len(), 2);
+  assert_eq!(row_li[0][1], text("hello\nworld"));
+  assert_eq!(row_li[1][1], text("a\"b"));
+  Ok(())
+}
+
+#[test]
+fn copy_to_text_escapes_and_formats_datums() {
+  use anydb_base::SqlDecimal;
+  let row_li = vec![vec![
+    int(1),
+    OwnedDatum::Null,
+    text("a\tb\\c"),
+    OwnedDatum::Numeric(SqlDecimal::finite("1.5".parse().expect("decimal"))),
+    OwnedDatum::Bool(true),
+  ]];
+  let text = copy_to_text(&row_li, '\t');
+  assert_eq!(text, "1\t\\N\ta\\tb\\\\c\t1.5\tt\n");
+}
+
+#[test]
+fn copy_rejects_invalid_utf8_instead_of_truncating() {
+  let error = parse_copy(
+    b"1,\xff\n",
+    CopyFormat::Csv,
+    &[SqlType::Int8, SqlType::Text],
+  )
+  .expect_err("invalid utf-8");
+  assert!(error.to_string().contains("UTF-8"));
+}
+
+#[test]
+fn deferred_autoid_rebase_uses_the_explicit_identifier() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let txn = SqlTxnOwner::new(begin(&cluster, SqlTxnCfg::new()).await?);
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
+    let cache = auto_id_cache(&cluster)?;
+    let auto_id = deferred_auto_id(
+      cache,
+      AutoIdKey::column(1, 2, 0, 4),
+      AutoIdKind::Int4,
+      2,
+      false,
+    );
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
+      vec![
+        vec![int(1), text("a"), int(10)],
+        vec![int(2), text("b"), OwnedDatum::Null],
+      ],
+    )));
+    let cfg = InsertCfg {
+      col_li: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
+      table_col_li: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
+      pk_col_li: vec![ColId::new(1)],
+      where_pred: None,
+      out_ty: Vec::new(),
+    };
+    let mut exec = PhysExec::Insert(Box::new(
+      InsertExec::new(store, txn.handle(), input, cfg)?.with_auto_id(auto_id),
+    ));
+    pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
+    )
+    .await?;
+    let mut txn_guard = txn.lease()?;
+    let row = TableStore::new(table_meta(), ColId::new(1))?
+      .get(&mut txn_guard, &Handle::Int(2), &[ColId::new(3)])
+      .await
+      .map_err(|err| format!("{err:?}"))?
+      .ok_or("missing second row")?;
+    let Some((_, OwnedDatum::Int8(seq))) = row.first() else {
+      return Err("missing sequence value".into());
+    };
+    assert_eq!(
+      *seq, 11,
+      "the explicit 10 advances the watermark exactly once"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn explicit_int4_maximum_does_not_overflow_the_watermark() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let txn = SqlTxnOwner::new(begin(&cluster, SqlTxnCfg::new()).await?);
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
+    let cache = Rc::new(auto_id_cache(&cluster)?);
+    let key = AutoIdKey::column(1, 2, 0, 4);
+    let auto_id = deferred_auto_id(Rc::clone(&cache), key, AutoIdKind::Int4, 2, false);
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
+      vec![vec![int(1), text("a"), int(i64::from(i32::MAX))]],
+    )));
+    let cfg = InsertCfg {
+      col_li: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
+      table_col_li: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
+      pk_col_li: vec![ColId::new(1)],
+      where_pred: None,
+      out_ty: Vec::new(),
+    };
+    let mut exec = PhysExec::Insert(Box::new(
+      InsertExec::new(
+        TableStore::new(table_meta(), ColId::new(1))?,
+        txn.handle(),
+        input,
+        cfg.clone(),
+      )?
+      .with_auto_id(auto_id),
+    ));
+    pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
+    )
+    .await?;
+    drop(exec);
+    txn.commit().await?;
+
+    // Verify committed row `(1, "a", i32::MAX)` is durably readable.
+    let mut read_txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let row = store
+      .get(
+        &mut read_txn,
+        &Handle::Int(1),
+        &[ColId::new(1), ColId::new(2), ColId::new(3)],
+      )
+      .await
+      .map_err(|err| format!("{err:?}"))?
+      .ok_or("missing committed row 1")?;
+    assert_eq!(
+      row,
+      vec![
+        (ColId::new(1), int(1)),
+        (ColId::new(2), text("a")),
+        (ColId::new(3), int(i64::from(i32::MAX))),
+      ]
+    );
+    drop(read_txn);
+
+    // Direct allocation on the same cache must reject at the Int4 upper bound.
+    let direct_err = cache
+      .alloc_one_budget(key, AutoIdKind::Int4, 0, TimeoutBudget::empty())
+      .await
+      .expect_err("allocating past i32::MAX must fail with Int4 overflow");
+    assert!(
+      matches!(
+        &direct_err,
+        ExecError::AutoId(inner)
+          if matches!(**inner, AutoIdErr::Overflow { max } if max == i64::from(i32::MAX))
+      ),
+      "expected AutoIdErr::Overflow(i32::MAX), got {direct_err:?}"
+    );
+
+    // Subsequent implicit insert must reject with Overflow without wrapping or writing.
+    let next_txn = SqlTxnOwner::new(begin(&cluster, SqlTxnCfg::new()).await?);
+    let next_auto_id = deferred_auto_id(Rc::clone(&cache), key, AutoIdKind::Int4, 2, false);
+    let next_input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
+      vec![vec![int(2), text("b"), OwnedDatum::Null]],
+    )));
+    let mut next_exec = PhysExec::Insert(Box::new(
+      InsertExec::new(store, next_txn.handle(), next_input, cfg)?.with_auto_id(next_auto_id),
+    ));
+    let insert_err = pull(
+      &mut next_exec,
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
+    )
+    .await
+    .expect_err("implicit insert after explicit i32::MAX must fail with overflow");
+    assert!(
+      matches!(
+        &insert_err,
+        ExecError::AutoId(inner)
+          if matches!(**inner, AutoIdErr::Overflow { max } if max == i64::from(i32::MAX))
+      ),
+      "expected AutoIdErr::Overflow(i32::MAX), got {insert_err:?}"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn on_conflict_do_update_reads_the_excluded_row() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let mut seed = begin(&cluster, SqlTxnCfg::new()).await?;
+    let seed_store = TableStore::new(table_meta(), ColId::new(1))?;
+    seed_row(&seed_store, &mut seed, 1, "a", 0).await?;
+    let txn = SqlTxnOwner::new(seed);
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text],
+      vec![vec![int(1), text("b")]],
+    )));
+    let mut exec = PhysExec::Insert(Box::new(
+      InsertExec::new(store, txn.handle(), input, insert_cfg(vec![SqlType::Text]))?
+        .with_conflict(ConflictSpec {
+          action: ConflictActionSpec::Update {
+            // `excluded.name` sits one target width after the existing row.
+            set_li: vec![(1, ScalarExpr::Col(4))],
+            where_clause: None,
+          },
+          using_filter: None,
+          check: None,
+          skip_unchanged_update: false,
+          allow_repeat_update: false,
+        })
+        .with_returning(ReturningSpec {
+          item_li: vec![ScalarExpr::Col(1)],
+          old_new: false,
+          returning_into_li: Vec::new(),
+          sys_col_li: Vec::new(),
+        }),
+    ));
+    let row_li = collect(&mut exec).await?;
+    assert_eq!(row_li, vec![vec![text("b")]]);
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn update_detects_secondary_unique_conflict() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let store = TableStore::new(meta_with_unique(), ColId::new(1))?;
+    seed_row(&store, &mut txn, 1, "x", 0).await?;
+    seed_row(&store, &mut txn, 2, "y", 0).await?;
+    let txn = SqlTxnOwner::new(txn);
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
+      vec![vec![int(1), text("x"), int(0)]],
+    )));
+    let cfg = UpdateCfg {
+      projection: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
+      pk_col_li: vec![ColId::new(1)],
+      where_pred: None,
+      out_ty: Vec::new(),
+    };
+    let mut exec = PhysExec::Update(Box::new(
+      UpdateExec::new(
+        TableStore::new(meta_with_unique(), ColId::new(1))?,
+        txn.handle(),
+        input,
+        cfg,
+      )?
+      .with_assignment_li(vec![(1, ScalarExpr::Const(text("y")))]),
+    ));
+    let error = pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
+    )
+    .await
+    .expect_err("secondary unique conflict");
+    assert_eq!(error.sqlstate(), "23505");
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn on_conflict_do_update_enforces_with_check() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let mut seed = begin(&cluster, SqlTxnCfg::new()).await?;
+    let seed_store = TableStore::new(table_meta(), ColId::new(1))?;
+    seed_row(&seed_store, &mut seed, 1, "a", 0).await?;
+    let txn = SqlTxnOwner::new(seed);
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text],
+      vec![vec![int(1), text("b")]],
+    )));
+    let mut exec = PhysExec::Insert(Box::new(
+      InsertExec::new(store, txn.handle(), input, insert_cfg(Vec::new()))?.with_conflict(
+        ConflictSpec {
+          action: ConflictActionSpec::Update {
+            set_li: vec![(1, ScalarExpr::Col(4))],
+            where_clause: None,
+          },
+          using_filter: None,
+          check: Some(Predicate::eq_col(1, text("allowed"))),
+          skip_unchanged_update: false,
+          allow_repeat_update: false,
+        },
+      ),
+    ));
+    let error = pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
+    )
+    .await
+    .expect_err("WITH CHECK rejects the new row");
+    assert_eq!(error.sqlstate(), "42501");
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn analyze_index_samples_the_index_prefix() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let mut index = IndexMeta::new(
+      IndexId::new(1),
+      "idx_name",
+      FIRST_USER_OID + 1,
+      vec![ColId::new(2), ColId::new(3)],
+    );
+    index.unique = false;
+    let mut meta = table_meta();
+    meta.index_li = vec![index];
+    let store = TableStore::new(meta.clone(), ColId::new(1))?;
+    seed_row(&store, &mut txn, 1, "x", 0).await?;
+    seed_row(&store, &mut txn, 2, "y", 0).await?;
+    seed_row(&store, &mut txn, 3, "x", 0).await?;
+    store.insert(
+      &mut txn,
+      &Handle::Int(4),
+      &[
+        (ColId::new(1), int(4)),
+        (ColId::new(2), OwnedDatum::Null),
+        (ColId::new(3), int(0)),
+      ],
+    )?;
+    let txn = SqlTxnOwner::new(txn);
+    let plan = AnalyzePlan::index(
+      1024,
+      1,
+      vec![ColId::new(2), ColId::new(3)],
+      NonZeroU32::new(100).unwrap(),
+    );
+    let mut exec = PhysExec::Analyze(Box::new(AnalyzeExec::new(
+      TableStore::new(meta, ColId::new(1))?,
+      txn.handle(),
+      plan,
+    )));
+    pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
+    )
+    .await?;
+    let PhysExec::Analyze(analyze) = &exec else {
+      return Err("wrong operator".into());
+    };
+    let resp = analyze.last_resp().ok_or("missing response")?;
+    assert_eq!(resp.row_cnt, 4);
+    let [name, seq] = resp.column_li.as_slice() else {
+      return Err("expected two index columns".into());
+    };
+    assert_eq!((name.ndv, name.null_cnt), (2, 1));
+    assert_eq!(name.mcv_li[0].1, 2);
+    assert_eq!(name.mcv_li.len(), 2);
+    assert_eq!((seq.ndv, seq.null_cnt), (1, 0));
+    assert_eq!(seq.mcv_li[0].1, 4);
+    assert_eq!(seq.histogram.as_ref().map(|h| h.total()), Some(4));
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+include!("conflict/default_nextval.rs");
+include!("conflict/defer_probe.rs");

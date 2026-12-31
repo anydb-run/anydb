@@ -1,0 +1,27 @@
+[package]
+name = "civil_date"
+homepage = "https://atomgit.com/anydb/alg-codec/blob/main/civil_date/README.md"
+description = "Zero-dependency no_std proleptic Gregorian calendar conversion and RFC 2822/5322 UTC date codec"
+keywords = ["calendar", "gregorian", "rfc2822", "date", "no-std"]
+categories = ["date-and-time", "encoding", "no-std"]
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["rfc2822"]
+rfc2822 = []
+
+[[example]]
+name = "main"
+required-features = ["rfc2822"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

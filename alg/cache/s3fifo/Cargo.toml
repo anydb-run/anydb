@@ -1,0 +1,40 @@
+
+[package]
+name = "s3fifo"
+homepage = "https://atomgit.com/anydb/alg-cache/blob/main/s3fifo/README.md"
+description = "Byte-bounded S3-FIFO memory cache resistant to scan pollution"
+keywords = ["cache", "s3-fifo", "byte-bounded", "memory", "eviction"]
+categories = ["caching", "data-structures", "algorithms"]
+version = "0.1.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/benches/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+[[bench]]
+name = "main"
+harness = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+rustc-args = ["-C", "target-feature=+aes"]
+
+[dependencies]
+hashbrown = { version = "0.17.2", default-features = false, features = [
+  "inline-more"
+] }
+ihash = { version = "0.3.1", path = "../../hash/ihash" }
+
+[dev-dependencies]
+aok = "0.1"
+ctor = "1"
+log = "0.4"
+log_init = "0.1"

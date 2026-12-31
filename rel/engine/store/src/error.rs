@@ -1,0 +1,193 @@
+//! Structured table-store errors with their PostgreSQL SQLSTATE mapping.
+
+use core::result;
+use std::io;
+
+use anydb_base::{
+  ColId, Error as BaseError, SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_DATA_EXCEPTION,
+  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN, SQLSTATE_INSUFFICIENT_PRIVILEGE,
+  SQLSTATE_INTERNAL_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_READ_ONLY_TXN,
+  SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_SAVEPOINT, SqlDiag,
+  TimeoutKind,
+};
+use anydb_catalog::Error as CatalogError;
+use anydb_index::Error as IndexError;
+use anydb_spi_kv::KvErr;
+use anydb_tuple::Error as TupleError;
+use thiserror::Error;
+
+/// Result alias carrying [`enum@Error`].
+pub type Result<T> = result::Result<T, Error>;
+
+/// Failure raised by the table store or its transaction router.
+///
+/// The payloads stay inline by design. `size_of::<Error>()` is 40 bytes, below
+/// the 96-byte threshold where a box starts paying for itself, so boxing a
+/// variant would add one allocation to every error path without shrinking the
+/// hot `Result` values. External layers also match `Kv`, `Base`, `Catalog` and
+/// `Index` structurally (state mapping, diagnostics, retry classification), so
+/// keeping the transparent variants unboxed preserves those matches.
+#[derive(Debug, Error)]
+pub enum Error {
+  /// The storage layer failed.
+  #[error(transparent)]
+  Kv(#[from] KvErr),
+
+  /// A shared base-layer failure.
+  #[error(transparent)]
+  Base(#[from] BaseError),
+
+  /// Catalog metadata is inconsistent with the row.
+  #[error(transparent)]
+  Catalog(#[from] CatalogError),
+
+  /// Secondary-index maintenance failed.
+  #[error(transparent)]
+  Index(#[from] IndexError),
+
+  /// A Row v2 payload does not match its layout or checksum.
+  #[error(transparent)]
+  Tuple(#[from] TupleError),
+
+  /// A row value cannot be interpreted under its declared column type.
+  #[error("corrupt row: {0}")]
+  CorruptRow(&'static str),
+
+  /// The requested column is not part of the table.
+  #[error("column {0:?} is not part of the table")]
+  MissingColumn(ColId),
+
+  /// A read or write escaped the Mode A scope boundary.
+  #[error("operation crosses the org scope boundary")]
+  CrossOrg,
+
+  /// A read set or predicate changed after the snapshot.
+  #[error("serialization failure: {0}")]
+  Serialization(&'static str),
+
+  /// A `NOWAIT` lock acquisition found a conflicting holder.
+  #[error("lock not available: {0}")]
+  LockUnavailable(&'static str),
+
+  /// Every statement except `ROLLBACK` is rejected in this state.
+  #[error("current transaction is aborted, commands ignored until end of transaction block")]
+  InFailedTransaction,
+
+  /// The transaction already committed or rolled back.
+  #[error("transaction is not active")]
+  NotActive,
+
+  /// Another caller already holds a mutable lease on the transaction handle.
+  #[error("transaction handle is already borrowed")]
+  TxnBusy,
+
+  /// The owning transaction handle already committed or rolled back.
+  #[error("transaction handle has already closed")]
+  TxnClosed,
+
+  /// The named savepoint does not exist at the current depth.
+  #[error("savepoint does not exist")]
+  MissingSavepoint,
+
+  /// The requested feature is not available in the current transaction shape.
+  #[error("feature not supported: {0}")]
+  Unsupported(&'static str),
+
+  /// The table's tier policy rejects every write.
+  #[error("cannot execute write on a read-only tier")]
+  ReadOnlyTier,
+
+  /// A row write was attempted before a durable write transaction id was allocated.
+  #[error("write transaction id has not been allocated for this transaction")]
+  MissingWriteXid,
+
+  /// A caller attempted to assign a reserved PostgreSQL transaction id (`0..=2`).
+  #[error("write transaction id {xid} is reserved")]
+  ReservedWriteXid {
+    /// Rejected transaction identifier.
+    xid: u64,
+  },
+
+  /// A bound statement, transaction or lock deadline expired.
+  #[error("{0}")]
+  Timeout(TimeoutKind),
+}
+
+impl Error {
+  /// PostgreSQL SQLSTATE exposed by the server layer.
+  pub fn sqlstate(&self) -> &'static str {
+    match self {
+      Self::Kv(error) => CatalogError::Kv(error.clone()).sqlstate(),
+      Self::Timeout(kind) => kind.sqlstate(),
+      Self::Base(err) => err.sqlstate(),
+      Self::Catalog(err) => err.sqlstate(),
+      Self::Index(err) => err.sqlstate(),
+      Self::Tuple(err) => err.sqlstate(),
+      Self::CorruptRow(_) => SQLSTATE_DATA_EXCEPTION,
+      Self::MissingColumn(_) => SQLSTATE_UNDEFINED_COLUMN,
+      Self::CrossOrg => SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      Self::Serialization(_) => SQLSTATE_SERIALIZATION_FAILURE,
+      Self::LockUnavailable(_) => SQLSTATE_LOCK_NOT_AVAILABLE,
+      Self::InFailedTransaction => SQLSTATE_IN_FAILED_TXN,
+      Self::NotActive => SQLSTATE_ACTIVE_SQL_TXN,
+      Self::TxnBusy => SQLSTATE_INTERNAL_ERROR,
+      Self::TxnClosed => SQLSTATE_ACTIVE_SQL_TXN,
+      Self::MissingSavepoint => SQLSTATE_UNDEFINED_SAVEPOINT,
+      Self::Unsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
+      Self::ReadOnlyTier => SQLSTATE_READ_ONLY_TXN,
+      Self::MissingWriteXid | Self::ReservedWriteXid { .. } => SQLSTATE_INTERNAL_ERROR,
+    }
+  }
+
+  /// Protocol-neutral diagnostic carrying the exact wire fields.
+  pub fn to_diag(&self) -> SqlDiag {
+    match self {
+      Self::Base(error) => error.to_diag(),
+      Self::Catalog(error) => error.to_diag(),
+      Self::Index(error) => error.to_diag(),
+      _ => SqlDiag::new(self.sqlstate(), self.to_string()),
+    }
+  }
+
+  /// Timeout kind carried by the wrapped KV failure, if any.
+  pub fn timeout_kind(&self) -> Option<TimeoutKind> {
+    match self {
+      Self::Timeout(kind) => Some(*kind),
+      Self::Base(BaseError::Timeout(kind)) => Some(*kind),
+      Self::Kv(err) => CatalogError::Kv(err.clone()).timeout_kind(),
+      Self::Catalog(err) => err.timeout_kind(),
+      Self::Index(IndexError::Kv(err)) => CatalogError::Kv(err.clone()).timeout_kind(),
+      Self::Index(IndexError::Catalog(err)) => err.timeout_kind(),
+      _ => None,
+    }
+  }
+
+  /// Whether the caller may retry the whole transaction.
+  pub fn is_retryable(&self) -> bool {
+    match self {
+      Self::Serialization(_) => true,
+      Self::Base(BaseError::Conflict | BaseError::Deadlock) => true,
+      Self::Base(BaseError::Io(err))
+        if matches!(
+          err.kind(),
+          io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+        ) =>
+      {
+        true
+      }
+      Self::Kv(err) => CatalogError::Kv(err.clone()).is_retryable(),
+      Self::Catalog(err) => err.is_retryable(),
+      Self::Index(IndexError::Kv(err)) => CatalogError::Kv(err.clone()).is_retryable(),
+      Self::Index(IndexError::Catalog(err)) => err.is_retryable(),
+      _ => false,
+    }
+  }
+}
+
+/// Error returned when a transaction outcome is uncertain after a commit interruption.
+#[inline]
+pub(crate) fn undetermined_err() -> Error {
+  Error::Kv(KvErr::Undetermined)
+}

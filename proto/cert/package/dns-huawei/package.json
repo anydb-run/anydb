@@ -1,0 +1,28 @@
+{
+  "name": "@anydb/cert-dns-huawei",
+  "version": "0.1.0",
+  "description": "Huawei Cloud DNS TXT challenge record reader and writer",
+  "license": "MulanPSL-2.0",
+  "type": "module",
+  "exports": {
+    "./challenge": "./src/challenge.js"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "keywords": [
+    "certificate",
+    "dns",
+    "huawei",
+    "acme",
+    "txt"
+  ],
+  "dependencies": {
+    "@anydb/cert-core": "workspace:*",
+    "@anydb/cert-sign": "workspace:*"
+  }
+}

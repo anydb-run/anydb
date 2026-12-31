@@ -1,0 +1,28 @@
+[package]
+name = "anydb_mock_cluster"
+description = "Deterministic fault-injecting consensus, durable log, lease, and routing double for anydb"
+keywords = ["anydb", "cluster", "consensus", "mock", "testing"]
+categories = ["database-implementations", "development-tools::testing"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_cluster_consensus = { path = "../../cluster/consensus", version = "0.1.0", features = [
+  "test-hooks"
+] }
+anydb_spi_cluster.workspace = true
+anydb_spi_type.workspace = true
+byte_ancestor.workspace = true
+ihash.workspace = true
+memento_hash.workspace = true
+quepaxa_io = { path = "../../alg/dist/quepaxa_io", version = "0.2.1" }
+
+[dev-dependencies]
+hio_test_support.workspace = true

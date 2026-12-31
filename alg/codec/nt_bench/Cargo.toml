@@ -1,0 +1,43 @@
+
+[package]
+name = "nt_bench"
+version = "0.2.0"
+publish = false
+description = "Benchmark comparing nt_syntax and serde_nt against nested-text with allocation tracking"
+keywords = ["benchmark", "nestedtext", "serde", "parser", "performance"]
+homepage = "https://atomgit.com/anydb/alg-codec/blob/main/nt_bench/README.md"
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[package.edition]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustc-args = ["-C", "target-feature=+aes"]
+
+[dependencies.nt_syntax]
+version = "0.2.4"
+path = "../nt_syntax"
+
+[dependencies.serde_nt]
+version = "0.2.4"
+path = "../serde_nt"
+
+[dependencies.serde]
+version = "1.0.230"
+default-features = false
+features = ["derive", "std"]
+
+[dependencies.nested-text]
+version = "0.1.0"
+default-features = false
+features = ["serde"]

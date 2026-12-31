@@ -1,0 +1,22 @@
+[package]
+name = "anydb_sql_vm"
+description = "Shared procedural control-flow, cursor and exception virtual machine for PL/pgSQL, MariaDB PSM and Oracle PL/SQL"
+keywords = ["database", "sql", "virtual-machine", "stored-procedure", "plpgsql"]
+categories = ["database", "compilers"]
+version = "0.1.2"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+anydb_sql_dialect.workspace = true
+hio_exec.workspace = true
+hipstr.workspace = true
+thiserror.workspace = true
+hio_sync.workspace = true

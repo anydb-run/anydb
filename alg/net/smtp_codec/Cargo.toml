@@ -1,0 +1,27 @@
+[package]
+name = "smtp_codec"
+homepage = "https://atomgit.com/anydb/alg-net/blob/main/smtp_codec/README.md"
+description = "Pure no-IO no_std RFC 5321/4616 SMTP command, envelope, address, and reply codec"
+keywords = ["smtp", "esmtp", "rfc5321", "email", "no-std"]
+categories = ["email", "encoding", "network-programming", "no-std"]
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+auth = ["dep:byte_b64"]
+std = ["byte_b64?/std"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+byte_b64 = { version = "0.1.0", path = "../../codec/byte_b64", default-features = false, features = ["alloc"], optional = true }

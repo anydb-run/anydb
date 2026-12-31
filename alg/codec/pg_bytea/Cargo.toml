@@ -1,0 +1,27 @@
+
+[package]
+name = "pg_bytea"
+homepage = "https://atomgit.com/anydb/alg-codec/blob/main/pg_bytea/README.md"
+description = "PostgreSQL bytea text codec with borrowed plain input, reusable buffers and strict hex and octal decoding"
+keywords = ["postgresql", "bytea", "hex", "octal", "codec"]
+categories = ["encoding", "database"]
+version = "0.1.1"
+include = [
+  "src/**",
+  "tests/**",
+  "examples/**",
+  "benches/**",
+  "README.md",
+  "i18n/zh/README.md",
+  "i18n/en/README.md"
+]
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+byte_hex = { version = "0.1.0", path = "../../hash/byte_hex" }
+memchr = "2.8.4"

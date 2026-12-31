@@ -1,0 +1,23 @@
+[package]
+name = "pg_temporal_wire"
+homepage = "https://atomgit.com/anydb/alg-codec/blob/main/pg_temporal_wire/README.md"
+description = "PostgreSQL date, time, timetz, timestamp, timestamptz, and interval text and binary wire codec"
+keywords = ["postgresql", "temporal", "timestamp", "interval", "codec"]
+categories = ["date-and-time", "encoding", "database"]
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/README.md"]
+
+[lints]
+workspace = true
+
+[dependencies]
+civil_date = { path = "../civil_date" }
+thiserror = "2"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

@@ -1,0 +1,33 @@
+[package]
+name = "tier_codec"
+homepage = "https://atomgit.com/anydb/alg-codec/blob/main/tier_codec/README.md"
+description = "Tiered safe LZ4/Zstd codec with FearlessSIMD entropy probing, bomb limits, and cooperative yielding"
+keywords = ["compression", "zstd", "lz4", "simd", "entropy"]
+categories = ["compression", "algorithms", "data-structures"]
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/benches/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+[[bench]]
+name = "main"
+harness = false
+
+[dependencies]
+fearless_simd = "1.4.0"
+fsst_str = { path = "../fsst_str", version = "0.1.1" }
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std"] }
+mzstd = { version = "0.2.19", features = ["framed"] }
+thiserror = "2"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

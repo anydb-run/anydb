@@ -1,0 +1,31 @@
+[package]
+name = "anydb_obj_s3"
+description = "Billion-bucket ordered object metadata layout, placement tiers and delimiter skip-scan"
+keywords = ["object-storage", "metadata", "s3", "listing", "kv"]
+categories = ["database-implementations", "data-structures"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_spi_obj.workspace = true
+anydb_spi_proto.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_tenant.workspace = true
+anydb_spi_type.workspace = true
+byte_hex.workspace = true
+icode.workspace = true
+ordkey.workspace = true
+
+[dev-dependencies]
+anydb_mock_kv.workspace = true
+anydb_mock_proto.workspace = true
+anydb_spi_kv.workspace = true
+anydb_store.workspace = true
+hio = { workspace = true, features = ["macro"] }

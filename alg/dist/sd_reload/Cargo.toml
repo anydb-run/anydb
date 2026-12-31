@@ -1,0 +1,32 @@
+
+[package]
+name = "sd_reload"
+homepage = "https://atomgit.com/anydb/alg-dist/blob/main/sd_reload/README.md"
+description = "Pure-Rust systemd notify, socket activation, signal handling, graceful drain, and in-place re-exec"
+keywords = ["systemd", "sd-notify", "reload", "graceful", "reexec"]
+categories = ["os::unix-apis", "network-programming", "asynchronous"]
+version = "0.3.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+libc = "0.2.192"
+log = "0.4"
+thiserror = "2"
+
+[dev-dependencies]
+aok = "0.1"
+ctor = "1"
+log = "0.4"
+log_init = "0.1"

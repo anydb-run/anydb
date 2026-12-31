@@ -1,0 +1,35 @@
+
+[package]
+name = "serde_nt"
+version = "0.2.4"
+edition.workspace = true
+license.workspace = true
+description = "NestedText (de)serialization for serde, powered by nt_syntax"
+keywords = ["nestedtext", "serde", "serialization", "config", "parser"]
+categories = ["encoding", "text-processing", "parser-implementations"]
+repository.workspace = true
+homepage = "https://atomgit.com/anydb/alg-codec/blob/main/serde_nt/README.md"
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+# docs.rs 默认未启用 aes，x86_64 上部分哈希依赖要求该特性
+rustc-args = ["-C", "target-feature=+aes"]
+
+[dependencies]
+itoa = "1.0.19"
+memchr = "2.8.4"
+nt_syntax = { version = "0.2.4", path = "../nt_syntax" }
+serde = { version = "1.0.230", default-features = false, features = [
+  "derive",
+  "std"
+] }
+thiserror = "2.0.21"
+zmij = "1.0.23"
+
+[dev-dependencies]
+base64 = "0.23.1"
+sonic-rs = "0.5.12"

@@ -1,0 +1,600 @@
+//! Autocommit unlocked point-select fast path with direct flat encoding.
+
+use core::{cell::Cell, mem::take};
+use std::time::Instant;
+
+use anydb_base::{Datum, apply_numeric_scale};
+use anydb_exec::predicate_holds_env;
+use anydb_index::{Handle, decode_unique_value};
+use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
+use anydb_pg_proto::{
+  FormatCode, TimeZoneSpec, pg_error,
+  point_stat::{PointKind, PointStage, elapsed_micros, record_point_stage},
+};
+use anydb_spi_kv::{KvStore, KvTxn};
+use anydb_spi_tenant::TenantPlaneSpi;
+use anydb_spi_type::{KeyspaceId, SqlType};
+use anydb_sql_dialect::NoSysView;
+use anydb_store::{DecodedCell, decode_v2_col_borrowed, default_value};
+use anydb_tuple::{Error as TupleError, RowCell, RowKeyAad, RowV2};
+use ordkey::encode_i64_arr;
+
+use super::{
+  plan::{PointProbe, PointSelectFastPlan, resolve_fast_limit, resolve_point_probe},
+  probe_key::PointKeySet,
+};
+use crate::sql::{
+  FLAT_NULL_START,
+  diag::{check_deadline, store_error_diag},
+  exec_bridge::{prelude::*, *},
+  prelude::encode_row_cell_into,
+};
+
+struct OneRowCtx<'a> {
+  keyspace_id: KeyspaceId,
+  slot: &'a SlotValue,
+  now_micro: i64,
+  effect: Option<&'a RefCell<EvalEffect>>,
+  covered: bool,
+}
+
+/// Reusable output buffers for direct flat encoding of autocommit point reads.
+pub(crate) struct FastFlatOut<'a> {
+  pub buf: &'a mut Vec<u8>,
+  pub span_li: &'a mut Vec<(u32, u32)>,
+  pub col_ty_li: &'a [SqlType],
+  pub col_fmt_li: &'a [FormatCode],
+  pub time_zone: Option<&'a TimeZoneSpec>,
+}
+
+/// Precomputed column mapping for streaming a `RowV2` frame straight into `FastFlatOut`.
+pub(super) struct DirectFlatPlan {
+  sorted_col_id_li: Vec<i64>,
+  out_slot_li: Vec<(usize, usize)>,
+}
+
+impl DirectFlatPlan {
+  pub(super) fn build(
+    meta: &TableMeta,
+    projection: &[ColId],
+    project_slot_li: &[usize],
+  ) -> Option<Self> {
+    if project_slot_li.is_empty() {
+      return None;
+    }
+    let mut raw_out_li: Vec<(i64, usize)> = Vec::with_capacity(project_slot_li.len());
+    let mut sorted_col_id_li: Vec<i64> = Vec::with_capacity(project_slot_li.len());
+    for &proj_slot in project_slot_li {
+      let col_id = *projection.get(proj_slot)?;
+      let meta_idx = meta
+        .column_li
+        .binary_search_by_key(&col_id.get(), |col| col.col_id.get())
+        .ok()?;
+      let id = i64::from(col_id.get());
+      raw_out_li.push((id, meta_idx));
+      sorted_col_id_li.push(id);
+    }
+    sorted_col_id_li.sort_unstable();
+    sorted_col_id_li.dedup();
+    let mut out_slot_li: Vec<(usize, usize)> = Vec::with_capacity(raw_out_li.len());
+    for (id, meta_idx) in raw_out_li {
+      let cell_idx = sorted_col_id_li.binary_search(&id).ok()?;
+      out_slot_li.push((cell_idx, meta_idx));
+    }
+    Some(Self {
+      sorted_col_id_li,
+      out_slot_li,
+    })
+  }
+}
+
+fn push_span(span_li: &mut Vec<(u32, u32)>, start: usize, len: usize) -> PgResult<()> {
+  let start = u32::try_from(start)
+    .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat result exceeds 4 GiB"))?;
+  let len =
+    u32::try_from(len).map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat cell exceeds 4 GiB"))?;
+  span_li.push((start, len));
+  Ok(())
+}
+
+fn encode_flat_borrowed(out: &mut FastFlatOut<'_>, val: Datum<'_>, col_idx: usize) -> PgResult<()> {
+  if val.is_null() {
+    out.span_li.push((FLAT_NULL_START, 0));
+    return Ok(());
+  }
+  let ty = out
+    .col_ty_li
+    .get(col_idx)
+    .copied()
+    .unwrap_or(SqlType::Unknown);
+  let fmt = out
+    .col_fmt_li
+    .get(col_idx)
+    .copied()
+    .unwrap_or(FormatCode::Text);
+  let start = out.buf.len();
+  encode_row_cell_into(out.buf, val, ty, fmt, out.time_zone)?;
+  let len = out.buf.len() - start;
+  push_span(out.span_li, start, len)
+}
+
+fn encode_flat_datum(out: &mut FastFlatOut<'_>, val: &OwnedDatum, col_idx: usize) -> PgResult<()> {
+  encode_flat_borrowed(out, val.as_datum(), col_idx)
+}
+
+/// Streams a single authenticated Row v2 frame directly into `FastFlatOut`
+/// without allocating `Vec<OwnedDatum>` or per-column `LocalHipStr` values.
+fn encode_row_v2_direct_into_flat(
+  fast: &PointSelectFastPlan,
+  direct: &DirectFlatPlan,
+  key: &[u8],
+  raw: &[u8],
+  keyspace_id: KeyspaceId,
+  out: &mut FastFlatOut<'_>,
+) -> PgResult<usize> {
+  const STACK_CELL_CAP: usize = 32;
+  let schema = fast.store.row_schema();
+  let parsed = RowV2::parse_dense(raw, schema, RowKeyAad::new(keyspace_id, key))
+    .map_err(|err| store_error_diag(err.into()))?;
+  let need = direct.sorted_col_id_li.len();
+  let mut stack = [RowCell::Absent; STACK_CELL_CAP];
+  let mut heap: Vec<RowCell<'_>> = Vec::new();
+  let cell_li: &mut [RowCell<'_>] = if need <= STACK_CELL_CAP {
+    &mut stack[..need]
+  } else {
+    heap.resize(need, RowCell::Absent);
+    &mut heap[..need]
+  };
+  let mut pos = 0_usize;
+  parsed
+    .visit_dense_col_li::<TupleError, _>(schema, &direct.sorted_col_id_li, |_, cell| {
+      if let Some(slot) = cell_li.get_mut(pos) {
+        *slot = cell;
+      }
+      pos += 1;
+      Ok(())
+    })
+    .map_err(|err| store_error_diag(err.into()))?;
+
+  let meta = fast.store.meta();
+  out.span_li.reserve(direct.out_slot_li.len());
+  for (out_idx, &(cell_idx, meta_idx)) in direct.out_slot_li.iter().enumerate() {
+    let cell = cell_li.get(cell_idx).copied().unwrap_or(RowCell::Absent);
+    match cell {
+      RowCell::Null => out.span_li.push((FLAT_NULL_START, 0)),
+      RowCell::Absent => {
+        let col_meta = meta
+          .column_li
+          .get(meta_idx)
+          .ok_or_else(|| internal("projected column metadata missing"))?;
+        let owned = apply_numeric_scale(
+          default_value(col_meta).map_err(store_error_diag)?,
+          col_meta.numeric_scale(),
+        );
+        encode_flat_datum(out, &owned, out_idx)?;
+      }
+      RowCell::Value(raw_val) => {
+        let col_meta = meta
+          .column_li
+          .get(meta_idx)
+          .ok_or_else(|| internal("projected column metadata missing"))?;
+        let out_ty = out
+          .col_ty_li
+          .get(out_idx)
+          .copied()
+          .unwrap_or(SqlType::Unknown);
+        match decode_v2_col_borrowed(raw_val, col_meta).map_err(store_error_diag)? {
+          DecodedCell::Borrowed(Datum::Text(text))
+            if matches!(
+              out_ty,
+              SqlType::Text | SqlType::Varchar | SqlType::Char | SqlType::Name | SqlType::Unknown
+            ) =>
+          {
+            let start = out.buf.len();
+            out.buf.extend_from_slice(text.as_bytes());
+            push_span(out.span_li, start, text.len())?;
+          }
+          DecodedCell::Borrowed(datum) => encode_flat_borrowed(out, datum, out_idx)?,
+          DecodedCell::Owned(owned) => encode_flat_datum(out, &owned, out_idx)?,
+        }
+      }
+    }
+  }
+  Ok(1)
+}
+
+fn encode_projected_into_flat(
+  fast: &PointSelectFastPlan,
+  plan_ref: &PlanRef<'_>,
+  row: &[OwnedDatum],
+  slot: &SlotValue,
+  env: EvalEnv<'_, NoSysView>,
+  out: &mut FastFlatOut<'_>,
+) -> PgResult<()> {
+  let col_cnt = out.col_ty_li.len();
+  out.span_li.reserve(col_cnt);
+  if let Some(expr_li) = &fast.item_expr_li {
+    for i in 0..col_cnt {
+      let val = match expr_li.get(i) {
+        Some(&expr) => eval_expr_env(plan_ref, expr, row, slot, env).map_err(exec_diag)?,
+        None => OwnedDatum::Null,
+      };
+      encode_flat_datum(out, &val, i)?;
+    }
+  } else if fast.is_identity_project {
+    for i in 0..col_cnt {
+      encode_flat_datum(out, row.get(i).unwrap_or(&OwnedDatum::Null), i)?;
+    }
+  } else {
+    for i in 0..col_cnt {
+      let val = fast
+        .project_slot_li
+        .get(i)
+        .and_then(|&si| row.get(si))
+        .unwrap_or(&OwnedDatum::Null);
+      encode_flat_datum(out, val, i)?;
+    }
+  }
+  Ok(())
+}
+
+fn emit_autocommit_row(
+  fast: &PointSelectFastPlan,
+  plan_ref: &PlanRef<'_>,
+  key: &[u8],
+  raw: &[u8],
+  ctx: OneRowCtx<'_>,
+  out: &mut FastFlatOut<'_>,
+) -> PgResult<usize> {
+  if ctx.covered
+    && RowV2::is_dense_frame(raw)
+    && let Some(direct) = &fast.direct_flat
+    && direct.out_slot_li.len() == out.col_ty_li.len()
+  {
+    return encode_row_v2_direct_into_flat(fast, direct, key, raw, ctx.keyspace_id, out);
+  }
+  let row = fast
+    .store
+    .decode_projected(raw, &fast.projection, RowKeyAad::new(ctx.keyspace_id, key))
+    .map_err(store_error_diag)?;
+  let env: EvalEnv<'_, NoSysView> = EvalEnv {
+    host: None,
+    policy: dialect_policy::<PgDialect>(),
+    now_micro: Some(ctx.now_micro),
+    effect: ctx.effect,
+  };
+  if !ctx.covered {
+    for pred in &fast.pred_li {
+      if !predicate_holds_env(plan_ref, *pred, &row, ctx.slot, env).map_err(exec_diag)? {
+        return Ok(0);
+      }
+    }
+  }
+  encode_projected_into_flat(fast, plan_ref, &row, ctx.slot, env, out)?;
+  Ok(1)
+}
+
+/// Session facts the autocommit fast path needs before the bridge exists.
+pub(crate) struct AutocommitSelectCtx<'a, B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>
+{
+  /// Engine owning the storage backend.
+  pub engine: &'a EngineCtx<B, P>,
+  /// Effective session `timezone`, used by calendar predicates.
+  pub time_zone: &'a str,
+  /// Session slot receiving the executed point shape for wire attribution.
+  pub point_kind: Option<&'a Cell<Option<PointKind>>>,
+}
+
+/// Performs a single-key autocommit read at the latest visible snapshot.
+async fn autocommit_get_one<B: KvStore + Clone + 'static>(
+  backend: &B,
+  key: &[u8],
+  budget: TimeoutBudget,
+) -> PgResult<Option<Vec<u8>>> {
+  let deadline = budget
+    .effective_deadline_checked()
+    .map_err(|err| Box::new(err.to_diag()))?;
+  backend
+    .get(key, None, deadline)
+    .await
+    .map_err(|err| store_error_diag(err.into()))
+}
+
+/// Performs a multi-key autocommit batch read at the latest visible snapshot.
+async fn autocommit_get_many<B: KvStore + Clone + 'static>(
+  backend: &B,
+  key_ref_li: &[&[u8]],
+  budget: TimeoutBudget,
+) -> PgResult<Vec<Option<Vec<u8>>>> {
+  let deadline = budget
+    .effective_deadline_checked()
+    .map_err(|err| Box::new(err.to_diag()))?;
+  backend
+    .batch_get(key_ref_li, None, deadline)
+    .await
+    .map_err(|err| store_error_diag(err.into()))
+}
+
+struct AutocommitManyReq<'a, B: KvStore + Clone + 'static> {
+  backend: &'a B,
+  fast: &'a PointSelectFastPlan,
+  plan: &'a Rc<PlanIr>,
+  slot: &'a SlotValue,
+  keyspace_id: KeyspaceId,
+  stmt_now_micro: i64,
+  effect: Option<&'a RefCell<EvalEffect>>,
+  budget: TimeoutBudget,
+  limit: Option<usize>,
+  covered: bool,
+  kind: PointKind,
+}
+
+async fn execute_autocommit_many<B: KvStore + Clone + 'static>(
+  req: AutocommitManyReq<'_, B>,
+  keys: &PointKeySet,
+  out: &mut FastFlatOut<'_>,
+) -> PgResult<Option<usize>> {
+  let mut key_ref_li: Vec<&[u8]> = Vec::with_capacity(keys.len());
+  for idx in 0..keys.len() {
+    key_ref_li.push(
+      keys
+        .get(idx)
+        .ok_or_else(|| internal("batch point probe key missing"))?,
+    );
+  }
+  let kv_start = Instant::now();
+  let raw_li = autocommit_get_many(req.backend, &key_ref_li, req.budget).await?;
+  record_point_stage(req.kind, PointStage::KvRouteRpc, elapsed_micros(kv_start));
+  let encode_start = Instant::now();
+  let plan_ref = PlanIr::as_ref(req.plan);
+  let mut emitted = 0usize;
+  for (key, raw) in key_ref_li.into_iter().zip(raw_li) {
+    if req.limit.is_some_and(|lim| emitted >= lim) {
+      break;
+    }
+    let Some(raw) = raw else { continue };
+    let one = OneRowCtx {
+      keyspace_id: req.keyspace_id,
+      slot: req.slot,
+      now_micro: req.stmt_now_micro,
+      effect: req.effect,
+      covered: req.covered,
+    };
+    emitted += emit_autocommit_row(req.fast, &plan_ref, key, &raw, one, out)?;
+  }
+  record_point_stage(
+    req.kind,
+    PointStage::RowEncode,
+    elapsed_micros(encode_start),
+  );
+  Ok(Some(emitted))
+}
+
+async fn execute_autocommit_unique<B: KvStore + Clone + 'static>(
+  req: AutocommitManyReq<'_, B>,
+  keys: &PointKeySet,
+  out: &mut FastFlatOut<'_>,
+) -> PgResult<Option<usize>> {
+  if keys.is_empty() {
+    return Ok(Some(0));
+  }
+  let mut idx_ref_li: Vec<&[u8]> = Vec::with_capacity(keys.len());
+  for idx in 0..keys.len() {
+    idx_ref_li.push(
+      keys
+        .get(idx)
+        .ok_or_else(|| internal("unique point probe key missing"))?,
+    );
+  }
+  // A concurrent key transfer can change both the handle and the old row.
+  // Keep one snapshot live until every dependent row read has finished.
+  let kv_start = Instant::now();
+  let deadline = req
+    .budget
+    .effective_deadline_checked()
+    .map_err(|err| Box::new(err.to_diag()))?;
+  let txn = req.backend.begin(deadline).await.map_err(kv_diag)?;
+  let read: PgResult<_> = async {
+    let idx_val_li = if let [single] = idx_ref_li.as_slice() {
+      vec![txn.get(single, deadline).await.map_err(kv_diag)?]
+    } else {
+      txn
+        .batch_get(&idx_ref_li, deadline)
+        .await
+        .map_err(kv_diag)?
+    };
+    let prefix = req.fast.store.row_prefix();
+    let handle_kind = req.fast.store.handle_layout().handle_kind();
+    let mut row_key_buf = Vec::new();
+    let mut row_key_span_li: Vec<(usize, usize)> = Vec::with_capacity(idx_val_li.len());
+    for idx_val in idx_val_li.into_iter().flatten() {
+      let handle =
+        decode_unique_value(&idx_val, handle_kind).map_err(|err| store_error_diag(err.into()))?;
+      let start = row_key_buf.len();
+      row_key_buf.extend_from_slice(&prefix);
+      match handle {
+        Handle::Int(value) => row_key_buf.extend_from_slice(&encode_i64_arr(value)),
+        Handle::Common(raw) => row_key_buf.extend_from_slice(&raw),
+      }
+      row_key_span_li.push((start, row_key_buf.len() - start));
+    }
+    check_deadline(req.budget)?;
+    let mut row_ref_li: Vec<&[u8]> = Vec::with_capacity(row_key_span_li.len());
+    for &(start, len) in &row_key_span_li {
+      let key = row_key_buf
+        .get(start..start.saturating_add(len))
+        .ok_or_else(|| internal("unique row key span missing"))?;
+      row_ref_li.push(key);
+    }
+    let raw_li = if row_ref_li.is_empty() {
+      Vec::new()
+    } else if let [single] = row_ref_li.as_slice() {
+      vec![txn.get(single, deadline).await.map_err(kv_diag)?]
+    } else {
+      txn
+        .batch_get(&row_ref_li, deadline)
+        .await
+        .map_err(kv_diag)?
+    };
+    drop(row_ref_li);
+    Ok((row_key_buf, row_key_span_li, raw_li))
+  }
+  .await;
+  let release = txn.rollback().await;
+  let (row_key_buf, row_key_span_li, raw_li) = read?;
+  release.map_err(kv_diag)?;
+  record_point_stage(req.kind, PointStage::KvRouteRpc, elapsed_micros(kv_start));
+  let encode_start = Instant::now();
+  let plan_ref = PlanIr::as_ref(req.plan);
+  let mut emitted = 0usize;
+  for ((start, len), raw) in row_key_span_li.into_iter().zip(raw_li) {
+    if req.limit.is_some_and(|lim| emitted >= lim) {
+      break;
+    }
+    let Some(raw) = raw else { continue };
+    let key = row_key_buf
+      .get(start..start.saturating_add(len))
+      .ok_or_else(|| internal("unique row key span missing"))?;
+    let one = OneRowCtx {
+      keyspace_id: req.keyspace_id,
+      slot: req.slot,
+      now_micro: req.stmt_now_micro,
+      effect: req.effect,
+      covered: req.covered,
+    };
+    emitted += emit_autocommit_row(req.fast, &plan_ref, key, &raw, one, out)?;
+  }
+  record_point_stage(
+    req.kind,
+    PointStage::RowEncode,
+    elapsed_micros(encode_start),
+  );
+  Ok(Some(emitted))
+}
+
+/// Encodes an unlocked point select directly into `out`. Only a unique-index
+/// lookup needs a transaction to keep both reads on the same snapshot.
+pub(crate) async fn execute_point_select_autocommit<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  ctx: AutocommitSelectCtx<'_, B, P>,
+  fast: &PointSelectFastPlan,
+  plan: &Rc<PlanIr>,
+  param_li: &mut Vec<OwnedDatum>,
+  timing: (i64, TimeoutBudget),
+  out: &mut FastFlatOut<'_>,
+) -> PgResult<Option<usize>> {
+  let (stmt_now_micro, budget) = timing;
+  if fast.lock.is_some() {
+    return Ok(None);
+  }
+  let probe_start = Instant::now();
+  let Some(resolved_limit) = resolve_fast_limit(fast, param_li) else {
+    return Ok(None);
+  };
+  if resolved_limit == Some(0) {
+    return Ok(Some(0));
+  }
+  let AutocommitSelectCtx {
+    engine,
+    time_zone,
+    point_kind,
+  } = ctx;
+  let effect_cell = fast.needs_effect.then(|| {
+    let mut effect = EvalEffect::default();
+    effect.set_time_zone_name(time_zone);
+    Rc::new(RefCell::new(effect))
+  });
+  let param_vec = if fast.has_param && !param_li.is_empty() {
+    take(param_li)
+  } else {
+    Vec::new()
+  };
+  let slot = SlotValue {
+    param_li: param_vec,
+    effect: effect_cell.clone(),
+    ..SlotValue::default()
+  };
+  let probe = resolve_point_probe(&PlanIr::as_ref(plan), fast, &slot, stmt_now_micro);
+  let Some(probe) = probe else {
+    if fast.has_param && !slot.param_li.is_empty() {
+      *param_li = slot.param_li;
+    }
+    return Ok(None);
+  };
+  let kind = match &probe {
+    PointProbe::Pk(keys) | PointProbe::UniqueIndex { keys, .. } => {
+      if keys.len() > 1 {
+        PointKind::In
+      } else {
+        PointKind::Eq
+      }
+    }
+  };
+  record_point_stage(kind, PointStage::PlanProbe, elapsed_micros(probe_start));
+  if let Some(cell) = point_kind {
+    cell.set(Some(kind));
+  }
+  let backend = engine.kv_backend();
+  let keyspace_id = engine.store.keyspace.id();
+  match probe {
+    PointProbe::Pk(keys) => {
+      if keys.is_empty() {
+        return Ok(Some(0));
+      }
+      if keys.len() == 1 {
+        let key = keys
+          .get(0)
+          .ok_or_else(|| internal("point probe key missing"))?;
+        let kv_start = Instant::now();
+        let raw = autocommit_get_one(&backend, key, budget).await?;
+        record_point_stage(kind, PointStage::KvRouteRpc, elapsed_micros(kv_start));
+        let Some(raw) = raw else {
+          return Ok(Some(0));
+        };
+        let encode_start = Instant::now();
+        let one = OneRowCtx {
+          keyspace_id,
+          slot: &slot,
+          now_micro: stmt_now_micro,
+          effect: effect_cell.as_deref(),
+          covered: fast.pred_covered_by_pk,
+        };
+        let emitted = emit_autocommit_row(fast, &PlanIr::as_ref(plan), key, &raw, one, out)?;
+        record_point_stage(kind, PointStage::RowEncode, elapsed_micros(encode_start));
+        return Ok(Some(emitted));
+      }
+      let req = AutocommitManyReq {
+        backend: &backend,
+        fast,
+        plan,
+        slot: &slot,
+        keyspace_id,
+        stmt_now_micro,
+        effect: effect_cell.as_deref(),
+        budget,
+        limit: resolved_limit,
+        covered: fast.pred_covered_by_pk,
+        kind,
+      };
+      Box::pin(execute_autocommit_many(req, &keys, out)).await
+    }
+    PointProbe::UniqueIndex { keys, covered, .. } => {
+      let req = AutocommitManyReq {
+        backend: &backend,
+        fast,
+        plan,
+        slot: &slot,
+        keyspace_id,
+        stmt_now_micro,
+        effect: effect_cell.as_deref(),
+        budget,
+        limit: resolved_limit,
+        covered,
+        kind,
+      };
+      Box::pin(execute_autocommit_unique(req, &keys, out)).await
+    }
+  }
+}

@@ -1,0 +1,780 @@
+//! Validation and catalog registration of inline constraints declared on
+//! `ALTER TABLE ... ADD COLUMN` (`UNIQUE`, `PRIMARY KEY`, `CHECK`, `REFERENCES`).
+
+use core::iter::once;
+
+use anydb_base::DatabaseId;
+use anydb_catalog::{FkAction, FkMatch, ForeignKeyMeta, SchemaState};
+use anydb_ddl::AddColumnMode;
+use anydb_pg_err::{SQLSTATE_CHECK_VIOLATION, SQLSTATE_NOT_NULL_VIOLATION};
+use anydb_spi_kv::KvStore;
+use anydb_trigger::RowImage;
+
+use super::AddColEnv;
+use crate::{
+  engine::OrgId,
+  sql::{
+    ddl::{
+      alter_constraint::{
+        AlterRollbackState, ApplyRekeyReq, alloc_parent_index_id, apply_rekey_in_txn,
+        collect_btree_sec_specs, resolve_constraint_name, scan_rows_with_ctx, with_fk_read,
+      },
+      alter_table::{ChildRowPair, validate_unique_index_row_li},
+      alter_table_util::PendingColConstraint,
+      foreign_key::{BoundReference, Reference},
+      index_build::{compile_index_spec, index_row_from_val_li},
+      prelude::*,
+      table::constraint::{index_key_supported, unsupported_unique_key, validate_pk_col_types},
+    },
+    dml_host::{
+      col_value,
+      constraint::FkHistory,
+      pl_diag_err,
+      scan::{SCAN_PAGE, TablePageCursor, scan_table_all},
+    },
+  },
+};
+
+/// Pre-resolved metadata for one inline `REFERENCES` constraint.
+#[derive(Clone)]
+pub(in super::super) struct ValidatedRefSpec {
+  pub(in super::super) name: Option<String>,
+  pub(in super::super) ref_meta: TableMeta,
+  pub(in super::super) ref_schema: LocalHipStr<'static>,
+  pub(in super::super) ref_col_name_li: Vec<LocalHipStr<'static>>,
+  pub(in super::super) ref_col_li: Vec<ColId>,
+  pub(in super::super) match_type: FkMatch,
+  pub(in super::super) on_update: FkAction,
+  pub(in super::super) on_delete: FkAction,
+  pub(in super::super) ref_index_oid: u32,
+  pub(in super::super) ref_is_pk: bool,
+}
+
+/// Validated inline constraint ready to run row checks and attach to metadata.
+#[derive(Clone)]
+pub(in super::super) enum ValidatedColConstraint {
+  Unique {
+    name: Option<String>,
+    nulls_not_distinct: bool,
+  },
+  PrimaryKey {
+    name: Option<String>,
+  },
+  Check {
+    name: Option<String>,
+    expr_sql: String,
+  },
+  References(Box<ValidatedRefSpec>),
+}
+
+/// Pure pre-validation of every inline constraint on one `ADD COLUMN` before
+/// any catalog write occurs.
+pub(super) fn prevalidate_col_constraints<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  engine: &EngineCtx<B, P>,
+  auth: &SessionIdentity,
+  meta: &TableMeta,
+  col: &ColumnMeta,
+  pending_li: &[PendingColConstraint],
+  search_li: &[String],
+) -> PgResult<Vec<ValidatedColConstraint>> {
+  let mut out = Vec::with_capacity(pending_li.len());
+  let mut saw_pk = false;
+  for item in pending_li {
+    match item {
+      PendingColConstraint::Unique {
+        name,
+        nulls_not_distinct,
+      } => {
+        if !index_key_supported(col.pg_type) {
+          return Err(unsupported_unique_key(col.pg_type));
+        }
+        out.push(ValidatedColConstraint::Unique {
+          name: name.clone(),
+          nulls_not_distinct: *nulls_not_distinct,
+        });
+      }
+      PendingColConstraint::PrimaryKey { name } => {
+        if saw_pk
+          || meta
+            .constraint_li
+            .iter()
+            .any(|con| con.kind == ConstraintKind::PrimaryKey)
+        {
+          return Err(pg_error(
+            "42P16",
+            format!(
+              "multiple primary keys for table \"{}\" are not allowed",
+              meta.name.as_str()
+            ),
+          ));
+        }
+        validate_pk_col_types(&[(col.pg_type, col.elem_type)])?;
+        saw_pk = true;
+        out.push(ValidatedColConstraint::PrimaryKey { name: name.clone() });
+      }
+      PendingColConstraint::Check { name, expr_sql } => {
+        out.push(ValidatedColConstraint::Check {
+          name: name.clone(),
+          expr_sql: expr_sql.clone(),
+        });
+      }
+      PendingColConstraint::References {
+        name,
+        ref_table,
+        ref_schema,
+        ref_col_name_li,
+        match_type,
+        on_update,
+        on_delete,
+      } => {
+        let BoundReference {
+          meta: ref_meta,
+          schema: ref_schema,
+          columns: ref_col_li,
+          ref_index_oid,
+          ref_is_pk,
+        } = Reference {
+          schema: ref_schema.as_deref(),
+          table: ref_table,
+          columns: ref_col_name_li,
+        }
+        .bind(engine, auth, meta, search_li, once(Ok(col)))?;
+        out.push(ValidatedColConstraint::References(Box::new(
+          ValidatedRefSpec {
+            name: name.clone(),
+            ref_meta,
+            ref_schema,
+            ref_col_name_li: ref_col_name_li.clone(),
+            ref_col_li,
+            match_type: *match_type,
+            on_update: *on_update,
+            on_delete: *on_delete,
+            ref_index_oid,
+            ref_is_pk,
+          },
+        )));
+      }
+    }
+  }
+  Ok(out)
+}
+
+/// Validates existing rows against inline constraints for a metadata-only
+/// `ADD COLUMN` before any catalog write occurs.
+pub(super) async fn precheck_metadata_col_constraints<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  env: AddColEnv<'_, '_, B, P>,
+  meta: &TableMeta,
+  col: &ColumnMeta,
+  mode: AddColumnMode,
+  constraint_li: &[ValidatedColConstraint],
+) -> PgResult<()> {
+  let check_fk = env.bridge.is_none_or(BridgeCtx::foreign_key_checks);
+  if mode.needs_backfill() || !needs_row_check(constraint_li, check_fk) {
+    return Ok(());
+  }
+  let mut synth_meta = meta.clone();
+  synth_meta.column_li.push(col.clone());
+  let synth_store =
+    TableStore::new(synth_meta.clone(), handle_col(&synth_meta)).map_err(store_diag)?;
+  let row_with_col_li =
+    scan_col_constraint(env, &synth_store, col, constraint_li, check_fk).await?;
+  for item in constraint_li {
+    match item {
+      ValidatedColConstraint::Unique {
+        name,
+        nulls_not_distinct,
+      } => {
+        if !row_with_col_li.is_empty() {
+          let label = name.as_deref().unwrap_or(col.name.as_str());
+          let mut idx = IndexMeta::new(IndexId::new(0), label, 0, vec![col.col_id]);
+          idx.unique = true;
+          idx.nulls_not_distinct = *nulls_not_distinct;
+          validate_unique_index_row_li(&synth_meta, &synth_store, &idx, label, &row_with_col_li)?;
+        }
+      }
+      ValidatedColConstraint::PrimaryKey { name } => {
+        check_pk_rows(
+          &synth_meta,
+          &synth_store,
+          col,
+          name.as_deref(),
+          &row_with_col_li,
+        )?;
+      }
+      ValidatedColConstraint::Check { name, expr_sql } => {
+        check_expr_rows(
+          env.bridge,
+          &synth_meta,
+          col,
+          name.as_deref(),
+          expr_sql,
+          &row_with_col_li,
+        )?;
+      }
+      ValidatedColConstraint::References(spec) => {
+        if check_fk {
+          check_fk_rows(env, &synth_meta, col, spec, &row_with_col_li).await?;
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Validates existing rows (including freshly backfilled values) and attaches
+/// every inline constraint, unique index, and FK descriptor to `embed`.
+pub(super) async fn materialize_col_constraints<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  env: AddColEnv<'_, '_, B, P>,
+  embed: &mut EmbedTable,
+  col: &ColumnMeta,
+  mode: AddColumnMode,
+  constraint_li: &[ValidatedColConstraint],
+  rollback: &mut AlterRollbackState,
+) -> PgResult<()> {
+  if constraint_li.is_empty() {
+    return Ok(());
+  }
+  let store = TableStore::new(embed.meta.clone(), handle_col(&embed.meta)).map_err(store_diag)?;
+  let check_fk = env.bridge.is_none_or(BridgeCtx::foreign_key_checks);
+  // A metadata-only change preserves the prechecked rows and the statement's
+  // KEY SHARE locks. Backfills and detached prechecks require a fresh probe.
+  let probe_fk = check_fk && (mode.needs_barrier() || env.bridge.is_none());
+  let row_with_col_li = if needs_row_check(constraint_li, probe_fk) {
+    scan_col_constraint(env, &store, col, constraint_li, probe_fk).await?
+  } else {
+    Vec::new()
+  };
+  for item in constraint_li {
+    match item {
+      ValidatedColConstraint::Unique {
+        name,
+        nulls_not_distinct,
+      } => {
+        let default_base = format!("{}_{}_key", embed.meta.name.as_str(), col.name.as_str());
+        let con_name = resolve_constraint_name(
+          env.engine,
+          env.auth,
+          &embed.meta,
+          name.as_deref(),
+          &default_base,
+          true,
+        )?;
+        let mut temp_idx = IndexMeta::new(IndexId::new(0), &con_name, 0, vec![col.col_id]);
+        temp_idx.unique = true;
+        temp_idx.nulls_not_distinct = *nulls_not_distinct;
+        if !row_with_col_li.is_empty() {
+          validate_unique_index_row_li(
+            &embed.meta,
+            &store,
+            &temp_idx,
+            &con_name,
+            &row_with_col_li,
+          )?;
+        }
+        let con_oid = env
+          .engine
+          .alloc_nonzero_oid(
+            OrgId::new(env.auth.tenant_id.get()),
+            DatabaseId::new(env.auth.db_id.get()),
+            env.budget,
+          )
+          .await
+          .map_err(store_diag)?;
+        let (index_id, index_pg_oid) =
+          alloc_parent_index_id(env.engine, env.auth, &embed.meta, env.budget).await?;
+        let mut new_index = IndexMeta::new(index_id, &con_name, index_pg_oid, vec![col.col_id]);
+        new_index.unique = true;
+        new_index.nulls_not_distinct = *nulls_not_distinct;
+        new_index.state = IndexState::Public;
+        if !row_with_col_li.is_empty() {
+          backfill_inline_unique_index(env, &embed.meta, &store, &new_index, &row_with_col_li)
+            .await?;
+          rollback
+            .created_index_li
+            .push((embed.meta.table_id, new_index.index_id));
+        }
+        embed.meta.index_li.push(new_index);
+        embed.meta.constraint_li.push(ConstraintMeta {
+          name: LocalHipStr::from(con_name.as_str()),
+          pg_oid: con_oid,
+          kind: ConstraintKind::Unique,
+          conenforced: true,
+          conperiod: false,
+          convalidated: true,
+          col_li: vec![col.col_id],
+          expr_raw: None,
+        });
+      }
+      ValidatedColConstraint::PrimaryKey { name } => {
+        check_pk_rows(&embed.meta, &store, col, name.as_deref(), &row_with_col_li)?;
+        let con_name = resolve_constraint_name(
+          env.engine,
+          env.auth,
+          &embed.meta,
+          name.as_deref(),
+          &format!("{}_pkey", embed.meta.name.as_str()),
+          true,
+        )?;
+        let pk_oid = env
+          .engine
+          .alloc_nonzero_oid(
+            OrgId::new(env.auth.tenant_id.get()),
+            DatabaseId::new(env.auth.db_id.get()),
+            env.budget,
+          )
+          .await
+          .map_err(store_diag)?;
+        let has_nn = embed
+          .meta
+          .constraint_li
+          .iter()
+          .any(|c| c.kind == ConstraintKind::NotNull && c.col_li == [col.col_id]);
+        if !has_nn {
+          let nn_name = resolve_constraint_name(
+            env.engine,
+            env.auth,
+            &embed.meta,
+            None,
+            &format!(
+              "{}_{}_not_null",
+              embed.meta.name.as_str(),
+              col.name.as_str()
+            ),
+            false,
+          )?;
+          let nn_oid = env
+            .engine
+            .alloc_nonzero_oid(
+              OrgId::new(env.auth.tenant_id.get()),
+              DatabaseId::new(env.auth.db_id.get()),
+              env.budget,
+            )
+            .await
+            .map_err(store_diag)?;
+          embed.meta.constraint_li.push(ConstraintMeta::not_null(
+            &nn_name,
+            nn_oid,
+            vec![col.col_id],
+          ));
+        }
+        let pk_con = ConstraintMeta {
+          name: LocalHipStr::from(con_name.as_str()),
+          pg_oid: pk_oid,
+          kind: ConstraintKind::PrimaryKey,
+          conenforced: true,
+          conperiod: false,
+          convalidated: true,
+          col_li: vec![col.col_id],
+          expr_raw: None,
+        };
+        if !row_with_col_li.is_empty() {
+          let old_meta = embed.meta.clone();
+          embed.meta.constraint_li.push(pk_con.clone());
+          let mut new_meta = embed.meta.clone();
+          new_meta.column_li.iter_mut().for_each(|c| {
+            if c.col_id == col.col_id {
+              c.not_null = true;
+              c.state = SchemaState::Public;
+            }
+          });
+          rekey_for_new_pk(
+            env,
+            &old_meta,
+            &store,
+            &new_meta,
+            col.col_id,
+            &row_with_col_li,
+          )
+          .await?;
+          rollback.rekeyed_li.push((old_meta, new_meta));
+        } else {
+          embed.meta.constraint_li.push(pk_con);
+        }
+      }
+      ValidatedColConstraint::Check { name, expr_sql } => {
+        check_expr_rows(
+          env.bridge,
+          &embed.meta,
+          col,
+          name.as_deref(),
+          expr_sql,
+          &row_with_col_li,
+        )?;
+        let default_base = format!("{}_{}_check", embed.meta.name.as_str(), col.name.as_str());
+        let con_name = resolve_constraint_name(
+          env.engine,
+          env.auth,
+          &embed.meta,
+          name.as_deref(),
+          &default_base,
+          false,
+        )?;
+        let con_oid = env
+          .engine
+          .alloc_nonzero_oid(
+            OrgId::new(env.auth.tenant_id.get()),
+            DatabaseId::new(env.auth.db_id.get()),
+            env.budget,
+          )
+          .await
+          .map_err(store_diag)?;
+        embed.meta.constraint_li.push(ConstraintMeta {
+          name: LocalHipStr::from(con_name.as_str()),
+          pg_oid: con_oid,
+          kind: ConstraintKind::Check,
+          conenforced: true,
+          conperiod: false,
+          convalidated: true,
+          col_li: vec![col.col_id],
+          expr_raw: Some(expr_sql.as_bytes().to_vec()),
+        });
+      }
+      ValidatedColConstraint::References(spec) => {
+        if probe_fk {
+          check_fk_rows(env, &embed.meta, col, spec, &row_with_col_li).await?;
+        }
+        let default_base = format!("{}_{}_fkey", embed.meta.name.as_str(), col.name.as_str());
+        let con_name = resolve_constraint_name(
+          env.engine,
+          env.auth,
+          &embed.meta,
+          spec.name.as_deref(),
+          &default_base,
+          false,
+        )?;
+        let con_oid = env
+          .engine
+          .alloc_nonzero_oid(
+            OrgId::new(env.auth.tenant_id.get()),
+            DatabaseId::new(env.auth.db_id.get()),
+            env.budget,
+          )
+          .await
+          .map_err(store_diag)?;
+        let fk = spec.foreign_key(col, &con_name);
+        let fk_meta = ForeignKeyMeta {
+          name: LocalHipStr::from(con_name.as_str()),
+          pg_oid: con_oid.get(),
+          parent_oid: None,
+          ref_schema_id: spec.ref_meta.schema_id,
+          ref_table_id: spec.ref_meta.table_id,
+          col_li: vec![col.col_id],
+          ref_col_li: spec.ref_col_li.clone(),
+          on_delete: spec.on_delete,
+          on_update: spec.on_update,
+          match_type: spec.match_type,
+          deferrable: false,
+          initially_deferred: false,
+        };
+        embed.meta.constraint_li.push(ConstraintMeta {
+          name: LocalHipStr::from(con_name.as_str()),
+          pg_oid: con_oid,
+          kind: ConstraintKind::ForeignKey,
+          conenforced: true,
+          conperiod: false,
+          convalidated: check_fk,
+          col_li: vec![col.col_id],
+          expr_raw: None,
+        });
+        embed.meta.foreign_key_li.push(fk_meta);
+        embed.fk_li.push(fk);
+        embed
+          .fk_conindid_li
+          .push((con_oid.get(), spec.ref_index_oid, spec.ref_is_pk));
+      }
+    }
+  }
+  Ok(())
+}
+
+impl ValidatedRefSpec {
+  fn foreign_key(&self, col: &ColumnMeta, name: &str) -> ForeignKey {
+    ForeignKey {
+      name: LocalHipStr::from(name),
+      col_li: vec![col.col_id],
+      ref_table: LocalHipStr::from(self.ref_meta.name.as_str()),
+      ref_schema: Some(self.ref_schema.clone()),
+      ref_col_name_li: self.ref_col_name_li.clone(),
+      on_update: self.on_update,
+      on_delete: self.on_delete,
+      match_type: self.match_type,
+    }
+  }
+}
+
+/// Stream pure REFERENCES declarations together. An index rebuild or CHECK
+/// still needs its input rows, so mixed constraints share that single scan.
+async fn scan_col_constraint<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
+  env: AddColEnv<'_, '_, B, P>,
+  store: &TableStore,
+  col: &ColumnMeta,
+  constraint_li: &[ValidatedColConstraint],
+  check_fk: bool,
+) -> PgResult<Vec<ChildRowPair>> {
+  let refs: Vec<_> = constraint_li
+    .iter()
+    .filter_map(|item| match item {
+      ValidatedColConstraint::References(spec) if check_fk => Some(spec),
+      _ => None,
+    })
+    .collect();
+  if refs.is_empty() {
+    let rows = scan_rows_with_ctx(
+      env.engine,
+      env.bridge,
+      store,
+      &store.full_projection(),
+      env.budget,
+    )
+    .await?;
+    return Ok(attach_col_datum(rows, col));
+  }
+  with_fk_read(env.engine, env.auth, env.bridge, env.budget, async |txn| {
+    if refs.len() != constraint_li.len() {
+      let rows = scan_table_all(txn, store, &store.full_projection()).await?;
+      return Ok(attach_col_datum(rows, col));
+    }
+    let mut checks = Vec::with_capacity(refs.len());
+    for spec in refs {
+      checks.push((
+        spec.foreign_key(col, spec.name.as_deref().unwrap_or(col.name.as_str())),
+        FkHistory::new(env.engine, env.auth, &spec.ref_meta, &spec.ref_col_li)?,
+      ));
+    }
+    let mut cursor = TablePageCursor::new();
+    while let Some(page) = cursor.next_values(txn, store, &[col.col_id]).await? {
+      for (fk, history) in &mut checks {
+        history.validate_page(txn, store.meta(), fk, &page).await?;
+      }
+    }
+    Ok(Vec::new())
+  })
+  .await
+}
+
+fn needs_row_check(constraint_li: &[ValidatedColConstraint], check_fk: bool) -> bool {
+  constraint_li
+    .iter()
+    .any(|item| check_fk || !matches!(item, ValidatedColConstraint::References(_)))
+}
+
+/// Ensures every row carries `col`'s materialized datum (stored or missing value).
+fn attach_col_datum(mut row_li: Vec<ChildRowPair>, col: &ColumnMeta) -> Vec<ChildRowPair> {
+  for (_, val_li) in &mut row_li {
+    let pos = val_li.partition_point(|(cid, _)| cid.get() < col.col_id.get());
+    if val_li.get(pos).is_none_or(|(cid, _)| *cid != col.col_id) {
+      val_li.insert(
+        pos,
+        (
+          col.col_id,
+          col.missing_val.clone().unwrap_or(OwnedDatum::Null),
+        ),
+      );
+    }
+  }
+  row_li
+}
+
+fn check_pk_rows(
+  meta: &TableMeta,
+  store: &TableStore,
+  col: &ColumnMeta,
+  explicit_name: Option<&str>,
+  row_li: &[ChildRowPair],
+) -> PgResult<()> {
+  for (_, val_li) in row_li {
+    let is_null = val_li
+      .iter()
+      .find(|(cid, _)| *cid == col.col_id)
+      .is_none_or(|(_, val)| val.is_null());
+    if is_null {
+      return Err(Box::new(
+        PgDiag::new(
+          SQLSTATE_NOT_NULL_VIOLATION,
+          format!(
+            "column \"{}\" of relation \"{}\" contains null values",
+            col.name.as_str(),
+            meta.name.as_str()
+          ),
+        )
+        .with_table(meta.name.as_str())
+        .with_column(col.name.as_str()),
+      ));
+    }
+  }
+  if !row_li.is_empty() {
+    let label = explicit_name.unwrap_or("pkey");
+    let mut synth = IndexMeta::new(IndexId::new(0), label, 0, vec![col.col_id]);
+    synth.unique = true;
+    validate_unique_index_row_li(meta, store, &synth, label, row_li)?;
+  }
+  Ok(())
+}
+
+fn check_expr_rows<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
+  bridge: Option<&BridgeCtx<'_, B, P>>,
+  meta: &TableMeta,
+  col: &ColumnMeta,
+  explicit_name: Option<&str>,
+  expr_sql: &str,
+  row_li: &[ChildRowPair],
+) -> PgResult<()> {
+  let bridge_ctx = bridge
+    .ok_or_else(|| internal("CHECK constraint validation requires a live execution context"))?;
+  let pl_host = bridge_ctx
+    .routine_host()
+    .ok_or_else(|| internal("routine host unavailable for CHECK constraint validation"))?;
+  let con_name = explicit_name.unwrap_or(col.name.as_str());
+  // Validate expression binding even on empty tables.
+  let empty_img = RowImage::new(
+    meta
+      .column_li
+      .iter()
+      .map(|c| {
+        if c.col_id == col.col_id {
+          col.missing_val.clone().unwrap_or(OwnedDatum::Null)
+        } else {
+          OwnedDatum::Null
+        }
+      })
+      .collect(),
+  );
+  let _ = pl_host
+    .eval_row_expr(meta, expr_sql, None, Some(&empty_img))
+    .map_err(pl_diag_err)?;
+  for (_, val_li) in row_li {
+    let img = RowImage::new(
+      meta
+        .column_li
+        .iter()
+        .map(|c| {
+          val_li
+            .iter()
+            .find(|(cid, _)| *cid == c.col_id)
+            .map(|(_, val)| val.clone())
+            .or_else(|| (!c.dropped).then(|| c.missing_val.clone()).flatten())
+            .unwrap_or(OwnedDatum::Null)
+        })
+        .collect(),
+    );
+    let datum = pl_host
+      .eval_row_expr(meta, expr_sql, None, Some(&img))
+      .map_err(pl_diag_err)?;
+    if matches!(datum, OwnedDatum::Bool(false)) {
+      return Err(Box::new(
+        PgDiag::new(
+          SQLSTATE_CHECK_VIOLATION,
+          format!(
+            "check constraint \"{con_name}\" of relation \"{}\" is violated by some row",
+            meta.name.as_str()
+          ),
+        )
+        .with_table(meta.name.as_str())
+        .with_constraint(con_name),
+      ));
+    }
+  }
+  Ok(())
+}
+
+async fn check_fk_rows<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
+  env: AddColEnv<'_, '_, B, P>,
+  meta: &TableMeta,
+  col: &ColumnMeta,
+  spec: &ValidatedRefSpec,
+  row_li: &[ChildRowPair],
+) -> PgResult<()> {
+  if row_li.is_empty() {
+    return Ok(());
+  }
+  let fk = spec.foreign_key(col, spec.name.as_deref().unwrap_or(col.name.as_str()));
+  with_fk_read(env.engine, env.auth, env.bridge, env.budget, async |txn| {
+    let mut history = FkHistory::new(env.engine, env.auth, &spec.ref_meta, &spec.ref_col_li)?;
+    for chunk in row_li.chunks(SCAN_PAGE as usize) {
+      let values = chunk.iter().map(|(_, row)| [col_value(row, col.col_id)]);
+      history.validate_page(txn, meta, &fk, values).await?;
+    }
+    Ok(())
+  })
+  .await
+}
+
+async fn backfill_inline_unique_index<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
+  env: AddColEnv<'_, '_, B, P>,
+  meta: &TableMeta,
+  store: &TableStore,
+  index: &IndexMeta,
+  row_li: &[ChildRowPair],
+) -> PgResult<()> {
+  let spec = compile_index_spec(meta, index)?;
+  let cfg = SqlTxnCfg::new()
+    .with_keyspace_id(env.engine.store.keyspace.id())
+    .with_budget(env.budget)
+    .with_owner(Some(env.auth.principal_id.get()));
+  let mut txn = SqlTxn::begin(env.engine.backend.clone(), cfg)
+    .await
+    .map_err(store_diag)?;
+  for (raw_key, val_li) in row_li {
+    let handle = store.decode_row_handle(raw_key).map_err(store_diag)?;
+    let idx_row = index_row_from_val_li(val_li);
+    if let Some(entry) = spec
+      .entry(&idx_row, &handle)
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
+    {
+      txn.put(&entry.key, &entry.value).map_err(store_diag)?;
+    }
+  }
+  let outcome = txn.commit().await.map_err(store_diag)?;
+  env
+    .engine
+    .record_txn_usage(&outcome.usage, env.auth, outcome.commit_ts);
+  Ok(())
+}
+
+async fn rekey_for_new_pk<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
+  env: AddColEnv<'_, '_, B, P>,
+  old_meta: &TableMeta,
+  old_store: &TableStore,
+  new_meta: &TableMeta,
+  pk_col_id: ColId,
+  row_li: &[ChildRowPair],
+) -> PgResult<()> {
+  let new_store = TableStore::new(new_meta.clone(), handle_col(new_meta)).map_err(store_diag)?;
+  let sec_spec_li = collect_btree_sec_specs(old_meta, new_meta)?;
+  let cfg = SqlTxnCfg::new()
+    .with_keyspace_id(env.engine.store.keyspace.id())
+    .with_budget(env.budget)
+    .with_owner(Some(env.auth.principal_id.get()));
+  let mut txn = SqlTxn::begin(env.engine.backend.clone(), cfg)
+    .await
+    .map_err(store_diag)?;
+  let _ = apply_rekey_in_txn(
+    env.engine,
+    env.auth,
+    env.budget,
+    ApplyRekeyReq {
+      old_store,
+      new_meta,
+      new_store: &new_store,
+      pk_col_li: &[pk_col_id],
+      row_li,
+      sec_spec_li: &sec_spec_li,
+    },
+    &mut txn,
+  )
+  .await?;
+  let outcome = txn.commit().await.map_err(store_diag)?;
+  env
+    .engine
+    .record_txn_usage(&outcome.usage, env.auth, outcome.commit_ts);
+  Ok(())
+}

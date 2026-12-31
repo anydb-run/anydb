@@ -1,0 +1,15 @@
+
+[package]
+name = "mcut_zh_sm"
+description = "Pre-trained compact Chinese (Simplified & Traditional) word segmentation model for mcut"
+homepage = "https://atomgit.com/anydb/alg-text/blob/main/mcut/README.md"
+keywords = ["mcut", "tokenizer", "chinese", "nlp", "segmentation"]
+categories = ["text-processing"]
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+include = ["Cargo.toml", "src/lib.rs", "model.mcut"]
+
+[lints]
+workspace = true

@@ -1,0 +1,188 @@
+cargo-features = ["panic-immediate-abort"]
+
+[workspace]
+resolver = "3"
+members = ["core", "pg_abi", "builtin"]
+exclude = ["pgext"]
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.1"
+license = "MulanPSL-2.0"
+repository = "https://atomgit.com/anydb/anydb"
+homepage = "https://anydb.run"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_unsafe = "deny"
+
+[workspace.lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+disallowed_macros = "deny"
+undocumented_unsafe_blocks = "deny"
+absolute_paths = "deny"
+ptr_as_ptr = "deny"
+ptr_cast_constness = "deny"
+ref_as_ptr = "deny"
+borrow_as_ptr = "deny"
+as_ptr_cast_mut = "deny"
+cast_ptr_alignment = "deny"
+transmute_ptr_to_ptr = "deny"
+useless_transmute = "deny"
+transmutes_expressible_as_ptr_casts = "deny"
+
+[workspace.dependencies.anydb_int]
+path = "../type/core/int"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_hash]
+path = "../spi/hash"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_base]
+path = "../type/core/base"
+version = "0.1.4"
+
+[workspace.dependencies.anydb_tuple]
+path = "../type/core/tuple"
+version = "0.1.1"
+
+[workspace.dependencies.anydb_spi_type]
+path = "../spi/type"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_spi_plugin]
+path = "../spi/plugin"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_mock_plugin]
+path = "../mock/plugin"
+version = "0.1.0"
+
+[workspace.dependencies.hio_sync]
+path = "../hio/core/sync"
+version = "0.2.2"
+
+[workspace.dependencies.unaccent_rule]
+path = "../alg/text/unaccent_rule"
+version = "0.1.0"
+
+[workspace.dependencies.phonetic_code]
+path = "../alg/text/phonetic_code"
+version = "0.1.0"
+
+[workspace.dependencies.myers_dist]
+path = "../alg/text/myers_dist"
+version = "0.1.0"
+default-features = false
+features = ["alloc"]
+
+[workspace.dependencies.wsieve]
+path = "../alg/cache/wsieve"
+version = "0.1.1"
+
+[workspace.dependencies.thiserror]
+version = "2.0.21"
+
+[workspace.dependencies.ihash]
+path = "../alg/hash/ihash"
+version = "0.3.1"
+
+[workspace.dependencies.jsonb_doc]
+path = "../alg/struct/jsonb_doc"
+version = "0.1.0"
+
+[workspace.dependencies.pg_bytea]
+path = "../alg/codec/pg_bytea"
+version = "0.1.1"
+
+[workspace.dependencies.byte_hex]
+path = "../alg/hash/byte_hex"
+version = "0.1.0"
+
+[workspace.dependencies.crc32c_simd]
+path = "../alg/codec/crc32c_simd"
+version = "0.1.0"
+
+[workspace.dependencies.byte_b64]
+path = "../alg/codec/byte_b64"
+version = "0.1.0"
+
+[workspace.dependencies.pg_sql_lex]
+path = "../alg/text/pg_sql_lex"
+version = "0.1.0"
+
+[workspace.dependencies.aes]
+version = "0.8"
+
+[workspace.dependencies.blowfish]
+version = "0.9"
+
+[workspace.dependencies.cipher]
+version = "0.4"
+
+[workspace.dependencies.des]
+version = "0.8"
+
+[workspace.dependencies.flate2]
+version = "1"
+default-features = false
+features = ["rust_backend"]
+
+[workspace.dependencies.sha2]
+version = "0.11.3"
+
+[workspace.dependencies.cc]
+version = "1.15.0"
+
+[workspace.dependencies.libc]
+version = "0.2.192"
+
+[workspace.dependencies.pwhash]
+version = "1.0.0"
+
+[workspace.dependencies.uuid]
+version = "1.29.3"
+
+[workspace.dependencies.zmij]
+version = "1.0.23"
+
+[workspace.dependencies.itoa]
+version = "1.0.19"
+
+# Compile external dependencies with light optimizations in dev/test builds to
+# shrink async poll frames and DWARF unwind tables while keeping fast rebuilds.
+[profile.dev.package."*"]
+opt-level = 1
+
+# Maximum speed, minimum size. Release build scripts (docker/anydb/dist.js and
+# docker/anydb/Dockerfile.source) pass `-Z build-std=std,panic_abort` so std/core
+# are rebuilt from source with these settings and LTO reaches into std instead
+# of linking a prebuilt, unwind-enabled copy.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+panic = "immediate-abort"
+overflow-checks = false
+debug = false
+strip = "symbols"
+split-debuginfo = "off"
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+debug = "line-tables-only"
+strip = "none"
+panic = "unwind"
+
+[profile.perf]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = true
+debug = "line-tables-only"
+strip = "none"

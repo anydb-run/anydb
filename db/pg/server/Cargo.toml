@@ -1,0 +1,60 @@
+[package]
+name = "anydb_pg_server"
+description = "Per-core PostgreSQL 19 session state machine, SCRAM authentication and replication dispatch"
+keywords = ["postgresql", "server", "scram", "session", "thread-per-core"]
+categories = ["database", "network-programming"]
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hio = { workspace = true, default-features = false, features = [
+  "tcp",
+  "tls",
+  "uds"
+] }
+hio_buf.workspace = true
+hipstr.workspace = true
+ihash.workspace = true
+log = { workspace = true, features = ["kv"] }
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_cdc.workspace = true
+anydb_net.workspace = true
+anydb_spi_net.workspace = true
+anydb_spi_tenant.workspace = true
+anydb_spi_type.workspace = true
+anydb_tuple.workspace = true
+hio_mesh.workspace = true
+anydb_pg_parser.workspace = true
+anydb_pg_err.workspace = true
+anydb_pg_net.workspace = true
+anydb_pg_proto.workspace = true
+thiserror.workspace = true
+anydb_sql_dialect.workspace = true
+hio_conn.workspace = true
+hio_ctrl = { workspace = true, features = ["rt"] }
+hio_sync.workspace = true
+hio_exec.workspace = true
+hio_trait.workspace = true
+ordkey.workspace = true
+
+[dev-dependencies]
+ctor.workspace = true
+hio = { workspace = true, features = ["mock", "macro", "idle", "conn", "signal"] }
+hio_cert.workspace = true
+hio_chan = { workspace = true, features = ["rt"] }
+hio_tls.workspace = true
+log_init.workspace = true
+rcgen = { workspace = true, default-features = false, features = ["ring"] }
+rustls = { workspace = true, default-features = false, features = [
+  "ring",
+  "std",
+  "tls12"
+] }

@@ -1,0 +1,64 @@
+//! Unique marker layout regression tests (`r8p7`).
+//!
+//! Store DML must derive the prewrite assertion from the declared index layout,
+//! never from a value's first byte or a failed global-frame decode.
+
+use anydb_base::{ColId, IndexId, OwnedDatum};
+use anydb_catalog::{FIRST_USER_OID, IndexMeta};
+use anydb_index::Handle;
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::KvErr;
+use anydb_store::{Error, SqlTxnCfg, TableStore};
+use hio::MockRuntime;
+
+mod support;
+
+use support::{TestResult, begin, table_meta};
+
+fn unique_store() -> Result<TableStore, Error> {
+  let mut meta = table_meta();
+  let mut index = IndexMeta::new(
+    IndexId::new(7),
+    "r8p7_u",
+    FIRST_USER_OID + 20,
+    vec![ColId::new(2)],
+  );
+  index.unique = true;
+  meta.index_li.push(index);
+  TableStore::new(meta, ColId::new(1))
+}
+
+fn row_with_name(name: &'static str) -> Vec<(ColId, OwnedDatum)> {
+  vec![
+    (ColId::new(1), OwnedDatum::Int8(1)),
+    (ColId::new(2), OwnedDatum::Text(name.into())),
+  ]
+}
+
+#[test]
+fn r8p7_insert_conflicting_first_byte_02_unique_key_fails() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let store = unique_store()?;
+    let first_handle = Handle::Int(144_115_188_075_855_872);
+    let second_handle = Handle::Int(144_115_188_075_855_873);
+
+    let mut seed = begin(&cluster, SqlTxnCfg::new()).await?;
+    store.insert(&mut seed, &first_handle, &row_with_name("dup"))?;
+    seed.commit().await?;
+
+    let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;
+    store.insert(&mut writer, &second_handle, &row_with_name("dup"))?;
+    let err = writer
+      .commit()
+      .await
+      .expect_err("a second row sharing the unique key must fail prewrite");
+    assert!(
+      matches!(err, Error::Kv(KvErr::AlreadyExists)),
+      "unexpected failure: {err}"
+    );
+    Ok(()) as TestResult
+  }))?;
+  Ok(())
+}

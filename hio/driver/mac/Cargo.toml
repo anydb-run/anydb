@@ -1,0 +1,104 @@
+
+[package]
+version = "0.2.3"
+readme = "README.md"
+name = "hio_mac"
+description = "macOS kqueue backend for hio: core-pinned QoS driver, EVFILT_USER wake, TCP connectx/sendfile, UDP recvmsg_x/sendmsg_x batching, UDS, and a lazy file pool"
+keywords = ["kqueue", "macos", "async", "zero-copy", "runtime"]
+categories = ["asynchronous", "network-programming", "os::macos-apis"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+targets = ["aarch64-apple-darwin"]
+
+[features]
+default = []
+net = [
+  "hio_posix/net",
+  "hio_reactor/net",
+  "dep:hio_reactor",
+  "dep:hio_slab",
+  "dep:ihash"
+]
+tcp = ["net", "hio_posix/tcp", "hio_reactor/tcp"]
+udp = ["net", "hio_posix/udp", "hio_reactor/udp"]
+uds = ["net", "hio_posix/uds", "hio_reactor/uds"]
+fs = ["dep:hio_fsblock", "hio_posix/fs"]
+idle = ["tcp", "hio_trait/idle", "hio_posix/idle", "hio_slab/idle"]
+watch = ["hio_posix/fs", "dep:hio_fsblock", "dep:hio_slab"]
+shm = ["hio_posix/shm"]
+proc = ["hio_posix/proc"]
+tty = ["hio_posix/tty"]
+signal = ["hio_posix/signal", "dep:parking_lot", "dep:hio_slab"]
+
+[dependencies.hio_trait]
+path = "../../core/trait"
+version = "0.2.2"
+features = ["std"]
+
+[lints]
+workspace = true
+
+[target."cfg(target_os = \"macos\")".dependencies]
+libc = "0.2.192"
+
+[target."cfg(target_os = \"macos\")".dependencies.hio_reactor]
+version = "0.2.1"
+path = "../reactor"
+optional = true
+
+[target."cfg(target_os = \"macos\")".dependencies.hio_slab]
+version = "0.2.2"
+path = "../../core/slab"
+optional = true
+
+[target."cfg(target_os = \"macos\")".dependencies.hio_buf]
+version = "0.2.4"
+path = "../../core/buf"
+
+[target."cfg(target_os = \"macos\")".dependencies.ihash]
+path = "../../../alg/hash/ihash"
+version = "0.3.1"
+optional = true
+
+[target."cfg(target_os = \"macos\")".dependencies.parking_lot]
+version = "0.12.5"
+optional = true
+
+[target."cfg(target_os = \"macos\")".dependencies.hio_fsblock]
+version = "0.2.2"
+path = "../fsblock"
+optional = true
+
+[target."cfg(target_os = \"macos\")".dependencies.hio_posix]
+version = "0.2.2"
+path = "../posix"
+
+[target."cfg(target_os = \"macos\")".dependencies.hio_queue]
+version = "0.2.2"
+path = "../../core/queue"
+default-features = false
+
+[target."cfg(target_os = \"macos\")".dev-dependencies.hio_queue]
+version = "0.2.2"
+path = "../../core/queue"
+
+[dev-dependencies.hio_exec]
+path = "../../core/exec"
+version = "0.2.4"
+
+[dev-dependencies.hio_test_support]
+path = "../../core/test/test_support"
+version = "0.1.0"

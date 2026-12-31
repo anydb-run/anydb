@@ -1,0 +1,46 @@
+[package]
+name = "anydb_ddl"
+description = "Sharded online DDL, multi-engine GC, materialized-view refresh and flashback over storage SPI"
+keywords = ["database", "kv", "ddl", "gc", "flashback"]
+categories = ["database", "data-structures"]
+version = "0.1.2"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hio_sync.workspace = true
+zerocopy.workspace = true
+hipstr.workspace = true
+icode.workspace = true
+ihash.workspace = true
+thiserror.workspace = true
+anydb_base.workspace = true
+anydb_autoid.workspace = true
+anydb_catalog.workspace = true
+anydb_cdc.workspace = true
+anydb_fts.workspace = true
+anydb_index = { workspace = true, features = ["expr-index"] }
+anydb_rel_sys.workspace = true
+anydb_spi_rel.workspace = true
+anydb_store = { workspace = true, features = ["expr-index"] }
+anydb_tuple.workspace = true
+log.workspace = true
+hlc_clock.workspace = true
+anydb_spi_kv.workspace = true
+anydb_spi_type.workspace = true
+hio_exec.workspace = true
+ordkey.workspace = true
+ext_sort.workspace = true
+wsieve.workspace = true
+
+[dev-dependencies]
+anydb_mock_kv.workspace = true
+fts_kernel.workspace = true
+hio = { workspace = true, features = ["mock"] }
+hio_chan = { workspace = true, features = ["rt"] }

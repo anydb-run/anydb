@@ -1,0 +1,75 @@
+cargo-features = ["panic-immediate-abort"]
+
+[workspace]
+resolver = "3"
+members = [
+  "arena_btree",
+  "bounded_dedup",
+  "byte_ancestor",
+  "common_prefix",
+  "eliasfano",
+  "ext_sort",
+  "flat_ht",
+  "jsonb_doc",
+  "loser_tree",
+  "posting_shard",
+  "prefix_block",
+  "ptr_mph",
+  "vec_dist"
+]
+
+[workspace.package]
+edition = "2024"
+license = "MulanPSL-2.0"
+repository = "https://atomgit.com/anydb/alg-struct"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_unsafe = "deny"
+
+[workspace.lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+disallowed_macros = "deny"
+undocumented_unsafe_blocks = "deny"
+absolute_paths = "deny"
+ptr_as_ptr = "deny"
+ptr_cast_constness = "deny"
+ref_as_ptr = "deny"
+borrow_as_ptr = "deny"
+as_ptr_cast_mut = "deny"
+cast_ptr_alignment = "deny"
+transmute_ptr_to_ptr = "deny"
+useless_transmute = "deny"
+transmutes_expressible_as_ptr_casts = "deny"
+
+[workspace.dependencies.common_prefix]
+path = "common_prefix"
+version = "0.1.0"
+default-features = false
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+panic = "immediate-abort"
+overflow-checks = false
+debug = false
+strip = "symbols"
+split-debuginfo = "off"
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+# `bench` inherits `release`. Keep the symbol table so `cargo bench` binaries
+# stay profileable (perf, flamegraph).
+strip = "none"
+# Cargo forces `unwind` for bench targets, so the whole bench graph must use it;
+# otherwise build-std compiles two std variants and fails with E0152.
+panic = "unwind"
+
+[profile.dev.package.aes]
+opt-level = 3

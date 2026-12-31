@@ -1,0 +1,38 @@
+
+[package]
+name = "drs_kdf"
+homepage = "https://atomgit.com/anydb/alg-net/blob/main/drs_kdf/README.md"
+description = "Hybrid DRS+BRG memory-hard password hash with fearless_simd BlaMka and fixed 49-byte salted output"
+keywords = ["password-hash", "kdf", "memory-hard", "simd", "cryptography"]
+categories = ["cryptography", "authentication", "algorithms"]
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+include = ["/src/", "/examples/", "/tests/", "/README.md"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["fearless_simd/std"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+rustc-args = ["-C", "target-feature=+aes"]
+
+[dependencies]
+blake2 = "0.11.0"
+crypto_base = { version = "0.1.0", path = "../../hash/crypto_base" }
+fearless_simd = { version = "1.4.0", default-features = false }
+getrandom = "0.4.4"
+thiserror = "2"
+
+[dev-dependencies]
+aok = "0.1"
+ctor = "1"
+log = "0.4"
+log_init = "0.1"
