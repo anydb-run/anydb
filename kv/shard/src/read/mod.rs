@@ -558,7 +558,9 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     guard: &ReadGuard,
     max_drift_ms: u64,
   ) -> ShardResult<bool> {
-    let mono_now_ms = self.try_current_cached_now_ms()?;
+    // Anchor remaining lease lifetime to the fresh monotonic clock so it matches
+    // `try_current_wall_ms()` instead of inflating the window with stale tick cache.
+    let mono_now_ms = self.try_current_fresh_now_ms()?;
     let shard = guard.window.shard;
     let lease_expire_ms = {
       let map = self.held_map.borrow();
