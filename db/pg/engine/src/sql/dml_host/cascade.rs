@@ -38,7 +38,7 @@ use super::{
 use crate::{
   engine::{EmbedCatalog, EngineCtx, IncomingFk},
   pl_host::RoutineTrampoline,
-  sql::diag::store_error_diag,
+  sql::{cold_boxed, diag::store_error_diag},
   tier2::{AfterTriggerState, GinPending},
 };
 
@@ -300,7 +300,7 @@ pub(super) async fn apply_incoming_fk_li<
         let shared_state = Rc::clone(cascade_state);
         bridge
           .trampoline
-          .run_boxed(crate::sql::cold_boxed(move || async move {
+          .run_boxed(cold_boxed(move || async move {
             run_cascade_action(&owned.as_bridge(), action_spec, shared_state).await
           }))
           .await?;

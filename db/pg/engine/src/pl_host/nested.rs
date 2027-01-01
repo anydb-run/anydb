@@ -20,8 +20,8 @@ use super::{
 use crate::{
   engine::OrgId,
   sql::{
-    ParsedArgValue, ParsedRoutineArg, bind_named_arg_slot_li, parse_routine_call_ast_raw,
-    routine_param_name_li,
+    ParsedArgValue, ParsedRoutineArg, bind_named_arg_slot_li, cold_boxed,
+    parse_routine_call_ast_raw, routine_param_name_li,
     util::{effective_search_path, split_sql_stmt_li},
     value_type,
   },
@@ -191,7 +191,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedRoutineHost
     // Single heap boundary required by `RoutineTrampoline::run_boxed` (`Pin<Box<dyn Future>>`
     // up to 256 nested frames); `cold_boxed` keeps the unboxed temporary off the frame.
     let outcome = trampoline
-      .run_boxed(crate::sql::cold_boxed(move || async move {
+      .run_boxed(cold_boxed(move || async move {
         host.execute_sql(&sql, &param_owned).await
       }))
       .await?;
@@ -412,7 +412,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedRoutineHost
       let stmt_owned_li: Vec<String> = body_stmt_li.into_iter().map(str::to_owned).collect();
       let trampoline = self.trampoline.clone();
       let outcome = trampoline
-        .run_boxed(crate::sql::cold_boxed(move || async move {
+        .run_boxed(cold_boxed(move || async move {
           let mut last = SqlOutcome::tagged("SELECT 0");
           for stmt_sql in &stmt_owned_li {
             last = child.execute_sql(stmt_sql, &arg_val_li).await?;
