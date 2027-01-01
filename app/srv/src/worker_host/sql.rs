@@ -12,6 +12,7 @@ use anydb_spi_type::{Datum, EngineId, OwnedDatum, SqlType, TenantId};
 use anydb_spi_worker::{
   SqlFlatSink, SqlHost, SqlMeta, SqlRes, SqlStmt, SqlStmtRef, SqlTx, WorkerErr, WorkerResult,
 };
+use anydb_tenant::TenantPlane;
 use hio_exec::{JoinHandle, try_spawn_local};
 use ihash::{HashMap, HashMapExt};
 
@@ -599,7 +600,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> ServerSqlBinding
   async fn open_session(&self) -> WorkerResult<(HostOpGuard, SessionHandle<B, P>)> {
     let guard = HostOpGuard::enter(&self.op_gate);
     let id = &self.identity;
-    check_pg_gate(self.engine.tenant_plane(), id.tenant_id).await?;
+    check_pg_gate(self.engine.tenant_plane().as_ref(), id.tenant_id).await?;
     let mut s = take_pooled_session(&self.op_gate, &self.engine, id, self.read_only)
       .unwrap_or_else(|| {
         SessionHandle::for_worker(Rc::clone(&self.engine), id.clone(), self.read_only)

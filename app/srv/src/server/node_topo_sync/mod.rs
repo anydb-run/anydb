@@ -159,7 +159,7 @@ pub(super) use seeds::{
 };
 #[cfg(feature = "role-kv")]
 pub(super) use seeds::{allocate_incarnation_from_seeds_with_mtls, announce_to_seeds_with_mtls};
-#[cfg(feature = "role-kv")]
+#[cfg(all(feature = "role-kv", not(feature = "quic-mtls")))]
 pub(in crate::server) use sync_loop::spawn_topo_sync_loops_with_wake;
 #[cfg(all(
   feature = "quic-mtls",
