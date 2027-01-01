@@ -99,12 +99,7 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
   ) -> Result<ReadGuard, KvRpcErr> {
     if read_ts != LATEST && read_ts != HlcTs::ZERO {
       // Reject clock drift before reserving a durable upper bound.
-      if self.clock().last() <= read_ts {
-        self
-          .clock()
-          .observe(read_ts)
-          .map_err(|err| KvRpcErr::Internal(err.to_string().into()))?;
-      }
+      self.observe_read_ts(read_ts)?;
       if self
         .mgr
         .try_reserve_read_cached(&guard)
@@ -179,12 +174,7 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
       .admit_read(shard, epoch, read_ts, self.live_now_ms()?)
       .map_err(map_shard_err)?;
     if read_ts != LATEST && read_ts != HlcTs::ZERO {
-      if self.clock().last() <= read_ts {
-        self
-          .clock()
-          .observe(read_ts)
-          .map_err(|err| KvRpcErr::Internal(err.to_string().into()))?;
-      }
+      self.observe_read_ts(read_ts)?;
       if self
         .mgr
         .try_reserve_ephemeral_read(&guard, self.clock().max_drift_ms())
