@@ -7,7 +7,7 @@ use anydb_net::Shutdown;
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{DeadlineMs, Epoch, Locality, NodeEndpointSet, NodeId, ShardId, TopoVer};
 use hio_chan::{CloseHandle, MAsyncRx, MAsyncTx, mpmc};
-use hio_exec::{Either, select, sleep, try_spawn_local_in};
+use hio_exec::{Either, cold_pin, select, sleep, try_spawn_local_in};
 #[cfg(feature = "role-kv")]
 use {anydb_spi_cluster::MemberState, ihash::HashMap, std::time::Instant};
 
@@ -334,44 +334,48 @@ impl NodeTopoCoord {
       stop.clone(),
       self.stopped_tx_slot.try_recv().ok(),
     );
-    let mut state = TopoState::new(self.init_shard_count);
-    try_spawn_local_in(BACKGROUND_GROUP, async move {
-      let _stop_guard = stopped_tx;
-      #[cfg(feature = "role-kv")]
-      let mut releases = ReleaseWindow::default();
-      let mut gc_tick = Box::pin(sleep(TOPO_GC_INTERVAL));
-      let mut prev_gc_ver = TopoVer(0);
-      loop {
-        match select(actor_stop.wait(), select(rx.recv(), &mut gc_tick)).await {
-          Either::Left(()) | Either::Right(Either::Left(Err(_))) => break,
-          Either::Right(Either::Left(Ok(cmd))) => handle_coord_cmd(
-            &mut state,
-            cmd,
-            #[cfg(feature = "role-kv")]
-            &mut releases,
-          ),
-          Either::Right(Either::Right(())) => {
-            let cur_ver = state.view.ver();
-            let evicted = state.gc_expired_and_prune(DeadlineMs(now_ms()));
-            let compacted = if prev_gc_ver.0 > 0 {
-              state.view.compact_tombstones(prev_gc_ver)
-            } else {
-              0
-            };
-            prev_gc_ver = cur_ver;
-            if evicted > 0 || compacted > 0 {
-              log::debug!("topo gc evicted={evicted} compacted={compacted}");
+    let shard_count = self.init_shard_count;
+    try_spawn_local_in(
+      BACKGROUND_GROUP,
+      cold_pin(move || async move {
+        let mut state = TopoState::new(shard_count);
+        let _stop_guard = stopped_tx;
+        #[cfg(feature = "role-kv")]
+        let mut releases = ReleaseWindow::default();
+        let mut gc_tick = Box::pin(sleep(TOPO_GC_INTERVAL));
+        let mut prev_gc_ver = TopoVer(0);
+        loop {
+          match select(actor_stop.wait(), select(rx.recv(), &mut gc_tick)).await {
+            Either::Left(()) | Either::Right(Either::Left(Err(_))) => break,
+            Either::Right(Either::Left(Ok(cmd))) => handle_coord_cmd(
+              &mut state,
+              cmd,
+              #[cfg(feature = "role-kv")]
+              &mut releases,
+            ),
+            Either::Right(Either::Right(())) => {
+              let cur_ver = state.view.ver();
+              let evicted = state.gc_expired_and_prune(DeadlineMs(now_ms()));
+              let compacted = if prev_gc_ver.0 > 0 {
+                state.view.compact_tombstones(prev_gc_ver)
+              } else {
+                0
+              };
+              prev_gc_ver = cur_ver;
+              if evicted > 0 || compacted > 0 {
+                log::debug!("topo gc evicted={evicted} compacted={compacted}");
+              }
+              gc_tick.set(sleep(TOPO_GC_INTERVAL));
             }
-            gc_tick.set(sleep(TOPO_GC_INTERVAL));
           }
         }
-      }
-      while let Ok(cmd) = rx.try_recv() {
-        drop(cmd);
-      }
-      state.clear_waiters("topology coordinator stopped");
-      Ok(())
-    })
+        while let Ok(cmd) = rx.try_recv() {
+          drop(cmd);
+        }
+        state.clear_waiters("topology coordinator stopped");
+        Ok(())
+      }),
+    )
     .map_err(|err| Error::Server(format!("failed to spawn topo coord actor: {err}")))
   }
 

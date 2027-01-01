@@ -20,7 +20,7 @@ use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::DeadlineMs;
 use anydb_tenant::TenantPlane;
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
-use hio_exec::{Either, JoinHandle, select, sleep, timeout, try_spawn_local_in};
+use hio_exec::{Either, JoinHandle, cold_pin, select, sleep, timeout, try_spawn_local_in};
 use hio_sync::AbortSource;
 
 use super::sched::BACKGROUND_GROUP;
@@ -84,28 +84,31 @@ where
   B: KvStore + Clone + 'static,
 {
   let peer_stop = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    while !peer_stop.hit() {
-      match select(my_rx.recv(), peer_stop.wait()).await {
-        Either::Left(Ok(req)) => match req.action {
-          IdleDbAction::Count => {
-            let cnt = engine.local_db_session_cnt(req.org_id, req.db_id);
-            if req.reply.try_send(cnt).is_err() {
-              log::debug!("anydbd: cross-core database session count reply lost");
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      while !peer_stop.hit() {
+        match select(my_rx.recv(), peer_stop.wait()).await {
+          Either::Left(Ok(req)) => match req.action {
+            IdleDbAction::Count => {
+              let cnt = engine.local_db_session_cnt(req.org_id, req.db_id);
+              if req.reply.try_send(cnt).is_err() {
+                log::debug!("anydbd: cross-core database session count reply lost");
+              }
             }
-          }
-          IdleDbAction::Terminate => {
-            engine.terminate_local_db_sessions(req.org_id, req.db_id);
-            wait_local_db_sessions_zero(&engine, req.org_id, req.db_id).await;
-            if req.reply.try_send(0).is_err() {
-              log::debug!("anydbd: cross-core database terminate reply lost");
+            IdleDbAction::Terminate => {
+              engine.terminate_local_db_sessions(req.org_id, req.db_id);
+              wait_local_db_sessions_zero(&engine, req.org_id, req.db_id).await;
+              if req.reply.try_send(0).is_err() {
+                log::debug!("anydbd: cross-core database terminate reply lost");
+              }
             }
-          }
-        },
-        Either::Left(Err(_)) | Either::Right(()) => break,
+          },
+          Either::Left(Err(_)) | Either::Right(()) => break,
+        }
       }
-    }
-  })
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn peer_db loop: {err}")))
 }
 
@@ -137,19 +140,22 @@ impl PgAuthInvalCtrl {
   {
     let (tx, rx) = mpmc::bounded_async::<PeerAuthInvalReq>(16);
     let loop_stop = stop.clone();
-    try_spawn_local_in(BACKGROUND_GROUP, async move {
-      while !loop_stop.hit() {
-        match select(rx.recv(), loop_stop.wait()).await {
-          Either::Left(Ok(req)) => {
-            engine.invalidate_org_auth_cache(req.org_id);
-            if req.reply.try_send(()).is_err() {
-              log::debug!("anydbd: auth invalidation reply lost");
+    try_spawn_local_in(
+      BACKGROUND_GROUP,
+      cold_pin(move || async move {
+        while !loop_stop.hit() {
+          match select(rx.recv(), loop_stop.wait()).await {
+            Either::Left(Ok(req)) => {
+              engine.invalidate_org_auth_cache(req.org_id);
+              if req.reply.try_send(()).is_err() {
+                log::debug!("anydbd: auth invalidation reply lost");
+              }
             }
+            Either::Left(Err(_)) | Either::Right(()) => break,
           }
-          Either::Left(Err(_)) | Either::Right(()) => break,
         }
-      }
-    })
+      }),
+    )
     .map_err(|err| Error::Server(format!("failed to spawn pg auth invalidation loop: {err}")))?;
     Ok(Self::new(vec![tx]))
   }
@@ -191,54 +197,58 @@ impl PgAuthInvalCtrl {
 /// before the tenant plane closes.
 pub(super) fn spawn_invalidation_loop<B>(
   engine: Rc<EngineCtx<B, TenantPlane<B>>>,
-  mut inv_rx: InvalidationRx,
-  mut auth_inval_rx: Option<MAsyncRx<mpmc::Ring<PeerAuthInvalReq>>>,
+  inv_rx: InvalidationRx,
+  auth_inval_rx: Option<MAsyncRx<mpmc::Ring<PeerAuthInvalReq>>>,
   stop: &Shutdown,
 ) -> Result<JoinHandle<()>>
 where
   B: KvStore + Clone + 'static,
 {
   let inv_stop = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    while !inv_stop.hit() {
-      if let Some(ref auth_rx) = auth_inval_rx {
-        match select(select(inv_rx.recv(), auth_rx.recv()), inv_stop.wait()).await {
-          Either::Left(Either::Left(Ok(msg))) => {
-            engine.apply_invalidation(msg);
-          }
-          Either::Left(Either::Left(Err(err))) => {
-            if !inv_stop.hit() {
-              log::debug!("anydbd: catalog invalidation channel closed: {err}");
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let (mut inv_rx, mut auth_inval_rx) = (inv_rx, auth_inval_rx);
+      while !inv_stop.hit() {
+        if let Some(ref auth_rx) = auth_inval_rx {
+          match select(select(inv_rx.recv(), auth_rx.recv()), inv_stop.wait()).await {
+            Either::Left(Either::Left(Ok(msg))) => {
+              engine.apply_invalidation(msg);
             }
-            break;
-          }
-          Either::Right(()) => break,
-          Either::Left(Either::Right(Ok(req))) => {
-            engine.invalidate_org_auth_cache(req.org_id);
-            if req.reply.try_send(()).is_err() {
-              log::debug!("anydbd: cross-core auth invalidation reply lost");
+            Either::Left(Either::Left(Err(err))) => {
+              if !inv_stop.hit() {
+                log::debug!("anydbd: catalog invalidation channel closed: {err}");
+              }
+              break;
+            }
+            Either::Right(()) => break,
+            Either::Left(Either::Right(Ok(req))) => {
+              engine.invalidate_org_auth_cache(req.org_id);
+              if req.reply.try_send(()).is_err() {
+                log::debug!("anydbd: cross-core auth invalidation reply lost");
+              }
+            }
+            Either::Left(Either::Right(Err(_))) => {
+              auth_inval_rx = None;
             }
           }
-          Either::Left(Either::Right(Err(_))) => {
-            auth_inval_rx = None;
-          }
-        }
-      } else {
-        match select(inv_rx.recv(), inv_stop.wait()).await {
-          Either::Left(Ok(msg)) => {
-            engine.apply_invalidation(msg);
-          }
-          Either::Left(Err(err)) => {
-            if !inv_stop.hit() {
-              log::debug!("anydbd: catalog invalidation channel closed: {err}");
+        } else {
+          match select(inv_rx.recv(), inv_stop.wait()).await {
+            Either::Left(Ok(msg)) => {
+              engine.apply_invalidation(msg);
             }
-            break;
+            Either::Left(Err(err)) => {
+              if !inv_stop.hit() {
+                log::debug!("anydbd: catalog invalidation channel closed: {err}");
+              }
+              break;
+            }
+            Either::Right(()) => break,
           }
-          Either::Right(()) => break,
         }
       }
-    }
-  })
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn catalog invalidation loop: {err}")))
 }
 

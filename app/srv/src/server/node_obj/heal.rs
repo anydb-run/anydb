@@ -14,7 +14,7 @@ use anydb_obj_heal::{
 };
 use anydb_obj_pool::PoolCluster;
 use anydb_spi_obj::{ListCursor, ObjKey, ObjStore, ObjStreamStore};
-use hio_exec::{Either, join_wave, select, sleep, try_spawn_local_in, yield_now};
+use hio_exec::{Either, cold_pin, join_wave, select, sleep, try_spawn_local_in, yield_now};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use log::warn;
 use state::{
@@ -707,8 +707,9 @@ where
   M: ObjStore + Clone + 'static,
 {
   let task_stop = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    LoopState::new(pool, task_stop, cfg).run().await
-  })
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move { LoopState::new(pool, task_stop, cfg).run().await }),
+  )
   .map_err(|err| Error::Server(format!("spawn ec heal loop failed: {err}")))
 }

@@ -43,7 +43,7 @@ use {
   hio::PlatDriver,
   hio_chan::{MAsyncTx, mpmc},
   hio_ctrl::ExpBackoff,
-  hio_exec::{Either, select, sleep, timeout, try_spawn_local_in},
+  hio_exec::{Either, cold_pin, select, sleep, timeout, try_spawn_local_in},
   hio_sync::AbortSource,
   ihash::hash64,
   quepaxa_io::{ConsensusCfg, ConsensusErr},
@@ -474,110 +474,113 @@ async fn spawn_witness_loops(
   let (ext_clear, loop_witness) = (Rc::clone(&ext_handler), Rc::clone(&witness));
   let event_relay = relay_mesh.clone();
 
-  let event_handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let _stop_guard = stopped_tx;
-    let abort_src = AbortSource::new();
-    let stop_tok = abort_src.token();
-    loop {
-      let next = select(
-        event_stop.wait(),
-        select(
-          event_notify.notified(),
+  let event_handle = try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let _stop_guard = stopped_tx;
+      let abort_src = AbortSource::new();
+      let stop_tok = abort_src.token();
+      loop {
+        let next = select(
+          event_stop.wait(),
           select(
-            event_relay.topo_req_rx.recv(),
-            event_relay.lease_req_rx.recv(),
+            event_notify.notified(),
+            select(
+              event_relay.topo_req_rx.recv(),
+              event_relay.lease_req_rx.recv(),
+            ),
           ),
-        ),
-      )
-      .await;
-      match next {
-        Either::Left(()) => break,
-        Either::Right(Either::Left(())) => {
-          Host::drain_events_async(&host_loop).await;
-          let sf = topo_hooks.clone();
-          Host::maybe_compact(&host_loop, &stop_tok, true, move || sf.encode_snapshot());
-        }
-        Either::Right(Either::Right(Either::Left(Ok((topo_payload, reply))))) => {
-          let (w, h, s, hooks) = (
-            Rc::clone(&loop_witness),
-            Rc::clone(&host_loop),
-            propose_stop.clone(),
-            topo_hooks.clone(),
-          );
-          let sr = stop_tok.clone();
-          let reply_slot = Rc::new(Cell::new(Some(reply)));
-          let task_reply = Rc::clone(&reply_slot);
-          if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-            let reply = task_reply.take();
-            let mut tagged = Vec::with_capacity(1 + topo_payload.len());
-            tagged.push(TAG_TOPO);
-            tagged.extend_from_slice(&topo_payload);
-            let res = propose_topo_with_retry(&w, &s, tagged).await;
-            Host::drain_events_async(&h).await;
-            Host::maybe_compact(&h, &sr, true, move || hooks.encode_snapshot());
-            if let Some(tx) = reply {
-              send_dispatch_reply("topo_propose", tx, res);
-            }
-          }) {
-            log::warn!("failed to spawn witness topo propose task: {err}");
-            if let Some(tx) = reply_slot.take() {
-              send_dispatch_reply("topo_propose_rejected", tx, Err(SpiDriverErr::Fenced));
-            }
+        )
+        .await;
+        match next {
+          Either::Left(()) => break,
+          Either::Right(Either::Left(())) => {
+            Host::drain_events_async(&host_loop).await;
+            let sf = topo_hooks.clone();
+            Host::maybe_compact(&host_loop, &stop_tok, true, move || sf.encode_snapshot());
           }
-        }
-        Either::Right(Either::Right(Either::Right(Ok((op, reply, cancel_rx))))) => {
-          if cancel_rx.is_closed() {
-            log::debug!("witness `lease_op` canceled before dispatch");
-            continue;
-          }
-          let (h, hooks, sr) = (Rc::clone(&host_loop), topo_hooks.clone(), stop_tok.clone());
-          let reply_slot = Rc::new(Cell::new(Some(reply)));
-          let (task_reply, task_cancel) = (Rc::clone(&reply_slot), cancel_rx.clone());
-          if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-            let reply = task_reply.take();
-            let req_abort = sr.child();
-            let req_tok = req_abort.token();
-            let resp =
-              relay::race_cancel(&req_abort, &task_cancel, Host::execute_op(&h, op, &req_tok))
-                .await;
-            Host::drain_events_async(&h).await;
-            Host::maybe_compact(&h, &sr, true, move || hooks.encode_snapshot());
-            if let Some(tx) = reply {
-              if let Some(resp) = resp {
-                relay::send_lease_reply(tx, resp, task_cancel.is_closed());
-              } else {
-                log::debug!("witness `lease_op` canceled by client");
+          Either::Right(Either::Right(Either::Left(Ok((topo_payload, reply))))) => {
+            let (w, h, s, hooks) = (
+              Rc::clone(&loop_witness),
+              Rc::clone(&host_loop),
+              propose_stop.clone(),
+              topo_hooks.clone(),
+            );
+            let sr = stop_tok.clone();
+            let reply_slot = Rc::new(Cell::new(Some(reply)));
+            let task_reply = Rc::clone(&reply_slot);
+            if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
+              let reply = task_reply.take();
+              let mut tagged = Vec::with_capacity(1 + topo_payload.len());
+              tagged.push(TAG_TOPO);
+              tagged.extend_from_slice(&topo_payload);
+              let res = propose_topo_with_retry(&w, &s, tagged).await;
+              Host::drain_events_async(&h).await;
+              Host::maybe_compact(&h, &sr, true, move || hooks.encode_snapshot());
+              if let Some(tx) = reply {
+                send_dispatch_reply("topo_propose", tx, res);
+              }
+            }) {
+              log::warn!("failed to spawn witness topo propose task: {err}");
+              if let Some(tx) = reply_slot.take() {
+                send_dispatch_reply("topo_propose_rejected", tx, Err(SpiDriverErr::Fenced));
               }
             }
-          }) {
-            log::warn!("failed to spawn witness lease op task: {err}");
-            if let Some(tx) = reply_slot.take() {
-              relay::send_lease_reply(
-                tx,
-                LeaseRpcResp::Err(WireLeaseErr::NoQuorum),
-                cancel_rx.is_closed(),
-              );
+          }
+          Either::Right(Either::Right(Either::Right(Ok((op, reply, cancel_rx))))) => {
+            if cancel_rx.is_closed() {
+              log::debug!("witness `lease_op` canceled before dispatch");
+              continue;
+            }
+            let (h, hooks, sr) = (Rc::clone(&host_loop), topo_hooks.clone(), stop_tok.clone());
+            let reply_slot = Rc::new(Cell::new(Some(reply)));
+            let (task_reply, task_cancel) = (Rc::clone(&reply_slot), cancel_rx.clone());
+            if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
+              let reply = task_reply.take();
+              let req_abort = sr.child();
+              let req_tok = req_abort.token();
+              let resp =
+                relay::race_cancel(&req_abort, &task_cancel, Host::execute_op(&h, op, &req_tok))
+                  .await;
+              Host::drain_events_async(&h).await;
+              Host::maybe_compact(&h, &sr, true, move || hooks.encode_snapshot());
+              if let Some(tx) = reply {
+                if let Some(resp) = resp {
+                  relay::send_lease_reply(tx, resp, task_cancel.is_closed());
+                } else {
+                  log::debug!("witness `lease_op` canceled by client");
+                }
+              }
+            }) {
+              log::warn!("failed to spawn witness lease op task: {err}");
+              if let Some(tx) = reply_slot.take() {
+                relay::send_lease_reply(
+                  tx,
+                  LeaseRpcResp::Err(WireLeaseErr::NoQuorum),
+                  cancel_rx.is_closed(),
+                );
+              }
             }
           }
+          Either::Right(Either::Right(_)) => break,
         }
-        Either::Right(Either::Right(_)) => break,
       }
-    }
-    abort_src.abort();
-    drop(_stop_guard);
-    while let Ok((_payload, reply)) = event_relay.topo_req_rx.try_recv() {
-      send_dispatch_reply("topo_propose_drain", reply, Err(SpiDriverErr::Fenced));
-    }
-    while let Ok((_op, reply, cancel_rx)) = event_relay.lease_req_rx.try_recv() {
-      relay::send_lease_reply(
-        reply,
-        LeaseRpcResp::Err(WireLeaseErr::NoQuorum),
-        cancel_rx.is_closed(),
-      );
-    }
-    *ext_clear.topo_hooks.borrow_mut() = None;
-    Ok::<(), Error>(())
-  })
+      abort_src.abort();
+      drop(_stop_guard);
+      while let Ok((_payload, reply)) = event_relay.topo_req_rx.try_recv() {
+        send_dispatch_reply("topo_propose_drain", reply, Err(SpiDriverErr::Fenced));
+      }
+      while let Ok((_op, reply, cancel_rx)) = event_relay.lease_req_rx.try_recv() {
+        relay::send_lease_reply(
+          reply,
+          LeaseRpcResp::Err(WireLeaseErr::NoQuorum),
+          cancel_rx.is_closed(),
+        );
+      }
+      *ext_clear.topo_hooks.borrow_mut() = None;
+      Ok::<(), Error>(())
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn witness relay loop: {err}")))?;
 
   let (ctrl_stop, ctrl_witness, ctrl_rx) = (
@@ -585,47 +588,53 @@ async fn spawn_witness_loops(
     Rc::clone(&witness),
     relay_mesh.ctrl_rx.clone(),
   );
-  let ctrl_handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    loop {
-      match select(ctrl_stop.wait(), ctrl_rx.recv()).await {
-        Either::Left(()) | Either::Right(Err(_)) => break,
-        Either::Right(Ok(cmd)) => exec_witness_ctrl(&ctrl_witness, cmd).await,
+  let ctrl_handle = try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      loop {
+        match select(ctrl_stop.wait(), ctrl_rx.recv()).await {
+          Either::Left(()) | Either::Right(Err(_)) => break,
+          Either::Right(Ok(cmd)) => exec_witness_ctrl(&ctrl_witness, cmd).await,
+        }
       }
-    }
-    while let Ok(cmd) = ctrl_rx.try_recv() {
-      drop(cmd);
-    }
-    Ok::<(), Error>(())
-  })
+      while let Ok(cmd) = ctrl_rx.try_recv() {
+        drop(cmd);
+      }
+      Ok::<(), Error>(())
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn witness control loop: {err}")))?;
 
   let task_stop = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    const KV_LEASE_SHUTDOWN_BUDGET: Duration = Duration::from_millis(1_200);
-    task_stop.wait().await;
-    let mut kv_waiters = Vec::new();
-    while let Ok(rx) = relay_mesh.kv_reg_rx.try_recv() {
-      kv_waiters.push(rx);
-    }
-    if !kv_waiters.is_empty() {
-      let dl = Instant::now() + KV_LEASE_SHUTDOWN_BUDGET;
-      for rx in kv_waiters {
-        let rem = dl.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-          break;
-        }
-        let _ = timeout(rem, rx.recv()).await;
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      const KV_LEASE_SHUTDOWN_BUDGET: Duration = Duration::from_millis(1_200);
+      task_stop.wait().await;
+      let mut kv_waiters = Vec::new();
+      while let Ok(rx) = relay_mesh.kv_reg_rx.try_recv() {
+        kv_waiters.push(rx);
       }
-    }
-    relay_stop.trigger();
-    witness.shutdown().await;
-    let _ = event_handle.await;
-    let _ = ctrl_handle.await;
-    let _ = topo_handle.await;
-    drop(witness);
-    hio_exec::yield_now().await;
-    Ok(())
-  })
+      if !kv_waiters.is_empty() {
+        let dl = Instant::now() + KV_LEASE_SHUTDOWN_BUDGET;
+        for rx in kv_waiters {
+          let rem = dl.saturating_duration_since(Instant::now());
+          if rem.is_zero() {
+            break;
+          }
+          let _ = timeout(rem, rx.recv()).await;
+        }
+      }
+      relay_stop.trigger();
+      witness.shutdown().await;
+      let _ = event_handle.await;
+      let _ = ctrl_handle.await;
+      let _ = topo_handle.await;
+      drop(witness);
+      hio_exec::yield_now().await;
+      Ok(())
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn witness lifecycle loop: {err}")))
 }
 

@@ -22,7 +22,7 @@ use anydb_spi_cluster::MemberState;
 use anydb_spi_type::{Epoch, NodeEndpointSet, NodeId, ShardId};
 use hio::PlatDriver;
 use hio_ctrl::{ExpBackoff, KeyedCooldown};
-use hio_exec::{Either, select, sleep, try_now_ms, try_now_ns, try_spawn_local_in};
+use hio_exec::{Either, cold_pin, select, sleep, try_now_ms, try_now_ns, try_spawn_local_in};
 use hio_quic_plain::{PlainConn, PlainEndpoint};
 #[cfg(feature = "quic-mtls")]
 use hio_rpc::PeerRpcConn;
@@ -413,329 +413,300 @@ fn spawn_topo_sync_loops_inner<
   let (hb_mtls, hb_endpoints) = (peer_mtls.clone(), endpoints.clone());
   let self_inc_state = Rc::new(Cell::new((u64::MAX, None::<u64>)));
   let sync_self_inc = Rc::clone(&self_inc_state);
-  let handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let mut seed_cache = SeedConnCache::new().with_peer_mtls(peer_mtls, endpoints);
+  let handle = try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let mut seed_cache = SeedConnCache::new().with_peer_mtls(peer_mtls, endpoints);
     seed_cache.set_self_node(self_node);
-    seed_cache.observe_snapshot(&client.topo_snapshot());
-    let mut prev_local_shards = commit_wake
-      .is_some()
-      .then(|| capture_local_shards(&client));
-    let mut remote_backoff = ExpBackoff::from_duration(
-      Duration::from_millis(BASE_RETRY_BACKOFF_MS),
-      Duration::from_millis(MAX_RETRY_BACKOFF_MS),
-    )
-    .state();
-    let (mut remote_next_poll_at, mut seed_cursor) = (None::<Instant>, 0_usize);
-    let core_idx = 0_usize;
-    let apply_ctx = SyncApplyCtx {
-      client: &client,
-      ep: &ep,
-      self_node,
-      tracked: &tracked,
-      local_topo: local_topo.as_ref(),
-      seed_addr_li: &seed_addr_li,
-      self_inc_state: &sync_self_inc,
-    };
-    enum StepAction {
-      Stop,
-      Refresh(u64),
-      Payload(bool, Box<TopoSyncPayload>),
-      RemoteFailed,
-      PeerResync,
-    }
-    while !loop_stop.hit() {
-      let (cur_ver, mut next_cursor) = (client.topo_ver(), seed_cursor);
-      let step = {
-        let local_fut = async {
-          let Some(lt) = local_topo.as_ref() else {
-            return pending().await;
-          };
-          loop {
-            match lt.wait_for_sync(cur_ver, Duration::from_secs(10)).await {
-              Ok(TopoSyncPayload::Unchanged { .. }) => {}
-              Ok(payload) => return Ok(payload),
-              Err(TopoWaitErr::TooManyWaiters) => {
-                sleep(Duration::from_millis(50)).await;
-              }
-              Err(err) => return Err(err),
-            }
-          }
-        };
-        let remote_fut = async {
-          if seed_addr_li.is_empty() {
-            return pending().await;
-          }
-          if let Some(rem) = remote_next_poll_at
-            .map(|dl| dl.saturating_duration_since(Instant::now()))
-            .filter(|r| !r.is_zero())
-          {
-            sleep(rem).await;
-          }
-          // Peer reconnect wakeups are serviced inline so they never cancel an in-flight
-          // control-plane long poll, which would otherwise restart `CONNECT_TIMEOUT` dials
-          // against dead `CONTROL` candidates on every resync window.
-          let mut poll = pin!(poll_topo_seed_once(
-            &mut seed_cache,
-            TopoSeedPollReq {
-              core_idx,
-              endpoints: None,
-              seed_addrs: &seed_addr_li,
-              min_ver: cur_ver,
-              wait_ms: LONG_POLL_WAIT_MS,
-            },
-            &mut next_cursor,
-          ));
-          loop {
-            match select(
-              poll.as_mut(),
-              peer_resync_tick(&client, self_node, &tracked),
-            )
-            .await
-            {
-              Either::Left(outcome) => return outcome,
-              Either::Right(()) => {
-                sync_peer_pool_nonblocking(
-                  &client,
-                  &ep,
-                  self_node,
-                  &tracked,
-                  &client.topo_snapshot(),
-                );
-              }
-            }
-          }
-        };
-        let resync_fut = async {
-          if !seed_addr_li.is_empty() {
-            return pending().await;
-          }
-          peer_resync_tick(&client, self_node, &tracked).await;
-        };
-        match select(
-          loop_stop.wait(),
-          select(
-            client.next_topo_refresh(),
-            select(local_fut, select(remote_fut, resync_fut)),
-          ),
-        )
-        .await
-        {
-          Either::Left(())
-          | Either::Right(Either::Left(None))
-          | Either::Right(Either::Right(Either::Left(Err(_)))) => StepAction::Stop,
-          Either::Right(Either::Left(Some((req_id, _)))) => StepAction::Refresh(req_id),
-          Either::Right(Either::Right(Either::Left(Ok(p)))) => {
-            StepAction::Payload(false, Box::new(p))
-          }
-          Either::Right(Either::Right(Either::Right(Either::Left(
-            TopoSeedPollOutcome::Payload(p),
-          )))) => {
-            seed_cursor = next_cursor;
-            StepAction::Payload(true, p)
-          }
-          Either::Right(Either::Right(Either::Right(Either::Left(
-            TopoSeedPollOutcome::Failed,
-          )))) => {
-            seed_cursor = next_cursor;
-            StepAction::RemoteFailed
-          }
-          Either::Right(Either::Right(Either::Right(Either::Right(())))) => StepAction::PeerResync,
-        }
+      seed_cache.observe_snapshot(&client.topo_snapshot());
+      let mut prev_local_shards = commit_wake
+        .is_some()
+        .then(|| capture_local_shards(&client));
+      let mut remote_backoff = ExpBackoff::from_duration(
+        Duration::from_millis(BASE_RETRY_BACKOFF_MS),
+        Duration::from_millis(MAX_RETRY_BACKOFF_MS),
+      )
+      .state();
+      let (mut remote_next_poll_at, mut seed_cursor) = (None::<Instant>, 0_usize);
+      let core_idx = 0_usize;
+      let apply_ctx = SyncApplyCtx {
+        client: &client,
+        ep: &ep,
+        self_node,
+        tracked: &tracked,
+        local_topo: local_topo.as_ref(),
+        seed_addr_li: &seed_addr_li,
+        self_inc_state: &sync_self_inc,
       };
-      let mut topo_updated = false;
-      match step {
-        StepAction::Stop => break,
-        StepAction::Refresh(req_id) => {
-          let mut snap_opt = match apply_ctx.local_install().await {
-            Ok(snap) => snap,
-            Err(err) => {
-              log::warn!("sync_loop refresh local_install failed: {err}");
-              None
+      enum StepAction {
+        Stop,
+        Refresh(u64),
+        Payload(bool, Box<TopoSyncPayload>),
+        RemoteFailed,
+        PeerResync,
+      }
+      while !loop_stop.hit() {
+        let (cur_ver, mut next_cursor) = (client.topo_ver(), seed_cursor);
+        let step = {
+          let local_fut = async {
+            let Some(lt) = local_topo.as_ref() else {
+              return pending().await;
+            };
+            loop {
+              match lt.wait_for_sync(cur_ver, Duration::from_secs(10)).await {
+                Ok(TopoSyncPayload::Unchanged { .. }) => {}
+                Ok(payload) => return Ok(payload),
+                Err(TopoWaitErr::TooManyWaiters) => {
+                  sleep(Duration::from_millis(50)).await;
+                }
+                Err(err) => return Err(err),
+              }
             }
           };
-          if let Some(ref snap) = snap_opt {
-            seed_cache.observe_snapshot(snap);
-            topo_updated = true;
-          }
-          if !seed_addr_li.is_empty() {
-            let now_ns = try_now_ns().unwrap_or_default();
-            seed_cache.deprioritize_closed_data_peers(
-              &seed_addr_li,
-              self_node,
-              |id| client.has_open_peer(id),
-              now_ns,
-            );
-          }
-          if !seed_addr_li.is_empty()
-            && let TopoSeedPollOutcome::Payload(payload) = poll_topo_seed_once(
+          let remote_fut = async {
+            if seed_addr_li.is_empty() {
+              return pending().await;
+            }
+            if let Some(rem) = remote_next_poll_at
+              .map(|dl| dl.saturating_duration_since(Instant::now()))
+              .filter(|r| !r.is_zero())
+            {
+              sleep(rem).await;
+            }
+            // Peer reconnect wakeups are serviced inline so they never cancel an in-flight
+            // control-plane long poll, which would otherwise restart `CONNECT_TIMEOUT` dials
+            // against dead `CONTROL` candidates on every resync window.
+            let mut poll = pin!(poll_topo_seed_once(
               &mut seed_cache,
               TopoSeedPollReq {
                 core_idx,
                 endpoints: None,
                 seed_addrs: &seed_addr_li,
-                min_ver: client.topo_ver(),
-                wait_ms: 0,
+                min_ver: cur_ver,
+                wait_ms: LONG_POLL_WAIT_MS,
               },
-              &mut seed_cursor,
-            )
-            .await
-          {
-            match apply_ctx
-              .apply_sync_payload(&mut seed_cache, core_idx, *payload, false)
+              &mut next_cursor,
+            ));
+            loop {
+              match select(
+                poll.as_mut(),
+                peer_resync_tick(&client, self_node, &tracked),
+              )
               .await
-            {
-              Ok(applied) => {
-                remote_backoff.reset();
-                remote_next_poll_at = None;
-                topo_updated |= applied.is_some();
-                snap_opt = applied.or_else(|| snap_opt.or_else(|| Some(client.topo_snapshot())));
-              }
-              Err(err) => {
-                log::warn!("sync_loop refresh apply_sync_payload failed: {err}");
-                seed_cursor = seed_cursor.wrapping_add(1);
-                remote_next_poll_at = Some(Instant::now() + remote_backoff.next_delay());
-                snap_opt = snap_opt.or_else(|| Some(client.topo_snapshot()));
-              }
-            }
-          }
-          if peer_pool_needs_sync(&client, self_node, &tracked)
-            || tracked.borrow().has_reconnect_pending()
-          {
-            let fallback_snap = client.topo_snapshot();
-            let snap = snap_opt.as_ref().map_or(&fallback_snap, |snap| snap);
-            sync_peer_pool_refresh_fast(&client, &ep, self_node, &tracked, snap).await;
-          }
-          client.finish_topo_refresh_snapshot(req_id, snap_opt);
-        }
-        StepAction::Payload(from_remote, payload) => {
-          if matches!(&*payload, TopoSyncPayload::Unchanged { .. }) {
-            if from_remote {
-              remote_backoff.reset();
-              remote_next_poll_at = None;
-            }
-          } else {
-            match apply_ctx
-              .apply_sync_payload(&mut seed_cache, core_idx, *payload, !from_remote)
-              .await
-            {
-              Ok(res) => {
-                if from_remote {
-                  remote_backoff.reset();
-                  remote_next_poll_at = None;
-                }
-                if res.is_some() {
-                  topo_updated = true;
-                } else {
-                  log::debug!(
-                    "sync_loop ignored stale/empty payload (from_remote={from_remote}, cur_ver={})",
-                    client.topo_ver()
+              {
+                Either::Left(outcome) => return outcome,
+                Either::Right(()) => {
+                  sync_peer_pool_nonblocking(
+                    &client,
+                    &ep,
+                    self_node,
+                    &tracked,
+                    &client.topo_snapshot(),
                   );
                 }
               }
+            }
+          };
+          let resync_fut = async {
+            if !seed_addr_li.is_empty() {
+              return pending().await;
+            }
+            peer_resync_tick(&client, self_node, &tracked).await;
+          };
+          match select(
+            loop_stop.wait(),
+            select(
+              client.next_topo_refresh(),
+              select(local_fut, select(remote_fut, resync_fut)),
+            ),
+          )
+          .await
+          {
+            Either::Left(())
+            | Either::Right(Either::Left(None))
+            | Either::Right(Either::Right(Either::Left(Err(_)))) => StepAction::Stop,
+            Either::Right(Either::Left(Some((req_id, _)))) => StepAction::Refresh(req_id),
+            Either::Right(Either::Right(Either::Left(Ok(p)))) => {
+              StepAction::Payload(false, Box::new(p))
+            }
+            Either::Right(Either::Right(Either::Right(Either::Left(
+              TopoSeedPollOutcome::Payload(p),
+            )))) => {
+              seed_cursor = next_cursor;
+              StepAction::Payload(true, p)
+            }
+            Either::Right(Either::Right(Either::Right(Either::Left(
+              TopoSeedPollOutcome::Failed,
+            )))) => {
+              seed_cursor = next_cursor;
+              StepAction::RemoteFailed
+            }
+            Either::Right(Either::Right(Either::Right(Either::Right(())))) => StepAction::PeerResync,
+          }
+        };
+        let mut topo_updated = false;
+        match step {
+          StepAction::Stop => break,
+          StepAction::Refresh(req_id) => {
+            let mut snap_opt = match apply_ctx.local_install().await {
+              Ok(snap) => snap,
               Err(err) => {
-                log::warn!(
-                  "sync_loop apply_sync_payload failed (from_remote={from_remote}, cur_ver={}): {err}",
-                  client.topo_ver()
-                );
-                if from_remote {
+                log::warn!("sync_loop refresh local_install failed: {err}");
+                None
+              }
+            };
+            if let Some(ref snap) = snap_opt {
+              seed_cache.observe_snapshot(snap);
+              topo_updated = true;
+            }
+            if !seed_addr_li.is_empty() {
+              let now_ns = try_now_ns().unwrap_or_default();
+              seed_cache.deprioritize_closed_data_peers(
+                &seed_addr_li,
+                self_node,
+                |id| client.has_open_peer(id),
+                now_ns,
+              );
+            }
+            if !seed_addr_li.is_empty()
+              && let TopoSeedPollOutcome::Payload(payload) = poll_topo_seed_once(
+                &mut seed_cache,
+                TopoSeedPollReq {
+                  core_idx,
+                  endpoints: None,
+                  seed_addrs: &seed_addr_li,
+                  min_ver: client.topo_ver(),
+                  wait_ms: 0,
+                },
+                &mut seed_cursor,
+              )
+              .await
+            {
+              match apply_ctx
+                .apply_sync_payload(&mut seed_cache, core_idx, *payload, false)
+                .await
+              {
+                Ok(applied) => {
+                  remote_backoff.reset();
+                  remote_next_poll_at = None;
+                  topo_updated |= applied.is_some();
+                  snap_opt = applied.or_else(|| snap_opt.or_else(|| Some(client.topo_snapshot())));
+                }
+                Err(err) => {
+                  log::warn!("sync_loop refresh apply_sync_payload failed: {err}");
                   seed_cursor = seed_cursor.wrapping_add(1);
                   remote_next_poll_at = Some(Instant::now() + remote_backoff.next_delay());
+                  snap_opt = snap_opt.or_else(|| Some(client.topo_snapshot()));
+                }
+              }
+            }
+            if peer_pool_needs_sync(&client, self_node, &tracked)
+              || tracked.borrow().has_reconnect_pending()
+            {
+              let fallback_snap = client.topo_snapshot();
+              let snap = snap_opt.as_ref().map_or(&fallback_snap, |snap| snap);
+              sync_peer_pool_refresh_fast(&client, &ep, self_node, &tracked, snap).await;
+            }
+            client.finish_topo_refresh_snapshot(req_id, snap_opt);
+          }
+          StepAction::Payload(from_remote, payload) => {
+            if matches!(&*payload, TopoSyncPayload::Unchanged { .. }) {
+              if from_remote {
+                remote_backoff.reset();
+                remote_next_poll_at = None;
+              }
+            } else {
+              match apply_ctx
+                .apply_sync_payload(&mut seed_cache, core_idx, *payload, !from_remote)
+                .await
+              {
+                Ok(res) => {
+                  if from_remote {
+                    remote_backoff.reset();
+                    remote_next_poll_at = None;
+                  }
+                  if res.is_some() {
+                    topo_updated = true;
+                  } else {
+                    log::debug!(
+                      "sync_loop ignored stale/empty payload (from_remote={from_remote}, cur_ver={})",
+                      client.topo_ver()
+                    );
+                  }
+                }
+                Err(err) => {
+                  log::warn!(
+                    "sync_loop apply_sync_payload failed (from_remote={from_remote}, cur_ver={}): {err}",
+                    client.topo_ver()
+                  );
+                  if from_remote {
+                    seed_cursor = seed_cursor.wrapping_add(1);
+                    remote_next_poll_at = Some(Instant::now() + remote_backoff.next_delay());
+                  }
                 }
               }
             }
           }
+          StepAction::RemoteFailed => {
+            seed_cursor = seed_cursor.wrapping_add(1);
+            remote_next_poll_at = Some(Instant::now() + remote_backoff.next_delay());
+          }
+          StepAction::PeerResync => {}
         }
-        StepAction::RemoteFailed => {
-          seed_cursor = seed_cursor.wrapping_add(1);
-          remote_next_poll_at = Some(Instant::now() + remote_backoff.next_delay());
+        if peer_pool_needs_sync(&client, self_node, &tracked) {
+          sync_peer_pool_nonblocking(&client, &ep, self_node, &tracked, &client.topo_snapshot());
         }
-        StepAction::PeerResync => {}
+        // Wake worker dispatch only when this node acquires or advances a local shard epoch.
+        if topo_updated
+          && let Some(wake) = &commit_wake
+          && prev_local_shards
+            .as_mut()
+            .is_some_and(|prev| refresh_acquired_local_shards(&client, prev))
+        {
+          wake.notify_one();
+        }
       }
-      if peer_pool_needs_sync(&client, self_node, &tracked) {
-        sync_peer_pool_nonblocking(&client, &ep, self_node, &tracked, &client.topo_snapshot());
-      }
-      // Wake worker dispatch only when this node acquires or advances a local shard epoch.
-      if topo_updated
-        && let Some(wake) = &commit_wake
-        && prev_local_shards
-          .as_mut()
-          .is_some_and(|prev| refresh_acquired_local_shards(&client, prev))
-      {
-        wake.notify_one();
-      }
-    }
-    client.close_topo_refresh();
-    seed_cache.clear();
-    Ok(())
-  })
+      client.close_topo_refresh();
+      seed_cache.clear();
+      Ok(())
+      }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn topo sync loop: {err}")))?;
   let mut handles = vec![handle];
   if has_local && !hb_seeds.is_empty() {
     let hb_stop = stop.clone();
     handles.push(
-      try_spawn_local_in(BACKGROUND_GROUP, async move {
-        let (mut hb_cache, mut backoff_map) = (
-          SeedConnCache::new().with_peer_mtls(hb_mtls, hb_endpoints),
-          KeyedCooldown::new(),
-        );
-        hb_cache.set_self_node(self_node);
-        let (mut cached_ver, mut cached_inc) = (u64::MAX, None::<u64>);
-        #[cfg(feature = "role-kv")]
-        let mut rejoin_state = rejoin::RejoinState::new();
-        while !hb_stop.hit() {
-          let cur_ver = hb_client.topo_ver();
-          if cur_ver != cached_ver {
-            let snap = hb_client.topo_snapshot();
-            hb_cache.observe_snapshot(&snap);
-            #[cfg(feature = "role-kv")]
-            rejoin_state.observe_snapshot(&snap, self_node);
-            let shared = self_inc_state.get();
-            let inc = if shared.0 == cur_ver {
-              shared.1
-            } else {
-              let found = hb_client.self_member_incarnation();
-              self_inc_state.set((cur_ver, found));
-              found
-            };
-            cached_ver = cur_ver;
-            cached_inc = inc;
-          }
+      try_spawn_local_in(
+        BACKGROUND_GROUP,
+        cold_pin(move || async move {
+          let (mut hb_cache, mut backoff_map) = (
+            SeedConnCache::new().with_peer_mtls(hb_mtls, hb_endpoints),
+            KeyedCooldown::new(),
+          );
+          hb_cache.set_self_node(self_node);
+          let (mut cached_ver, mut cached_inc) = (u64::MAX, None::<u64>);
           #[cfg(feature = "role-kv")]
-          if rejoin_state.should_retry_activate(Instant::now()) {
-            let ctx = rejoin::RejoinCtx {
-              client: &hb_client,
-              self_node,
-              seed_addr_li: &hb_seeds,
-              local_topo: hb_local_topo.as_ref(),
-              self_inc_state: &self_inc_state,
-              stop: &hb_stop,
-            };
-            let fut = rejoin_state.retry_activate(&ctx, &mut hb_cache);
-            if matches!(select(hb_stop.wait(), fut).await, Either::Left(())) {
-              break;
+          let mut rejoin_state = rejoin::RejoinState::new();
+          while !hb_stop.hit() {
+            let cur_ver = hb_client.topo_ver();
+            if cur_ver != cached_ver {
+              let snap = hb_client.topo_snapshot();
+              hb_cache.observe_snapshot(&snap);
+              #[cfg(feature = "role-kv")]
+              rejoin_state.observe_snapshot(&snap, self_node);
+              let shared = self_inc_state.get();
+              let inc = if shared.0 == cur_ver {
+                shared.1
+              } else {
+                let found = hb_client.self_member_incarnation();
+                self_inc_state.set((cur_ver, found));
+                found
+              };
+              cached_ver = cur_ver;
+              cached_inc = inc;
             }
-            cached_ver = u64::MAX;
-            continue;
-          }
-          #[cfg(feature = "role-kv")]
-          let hb_inc = rejoin_state.heartbeat_inc(cached_inc);
-          #[cfg(not(feature = "role-kv"))]
-          let hb_inc = cached_inc;
-          if let Some(inc) = hb_inc {
-            let fut = send_heartbeats_to_seeds(
-              &mut hb_cache,
-              &mut backoff_map,
-              0,
-              &hb_seeds,
-              self_node.0,
-              inc,
-            );
-            let summary = match select(hb_stop.wait(), fut).await {
-              Either::Left(()) => break,
-              Either::Right(summary) => summary,
-            };
             #[cfg(feature = "role-kv")]
-            if rejoin_state.should_start_rejoin(summary, Instant::now()) {
+            if rejoin_state.should_retry_activate(Instant::now()) {
               let ctx = rejoin::RejoinCtx {
                 client: &hb_client,
                 self_node,
@@ -744,25 +715,60 @@ fn spawn_topo_sync_loops_inner<
                 self_inc_state: &self_inc_state,
                 stop: &hb_stop,
               };
-              let fut = rejoin_state.perform_rejoin(&ctx, &mut hb_cache);
+              let fut = rejoin_state.retry_activate(&ctx, &mut hb_cache);
               if matches!(select(hb_stop.wait(), fut).await, Either::Left(())) {
                 break;
               }
               cached_ver = u64::MAX;
+              continue;
             }
+            #[cfg(feature = "role-kv")]
+            let hb_inc = rejoin_state.heartbeat_inc(cached_inc);
             #[cfg(not(feature = "role-kv"))]
-            let _ = summary;
+            let hb_inc = cached_inc;
+            if let Some(inc) = hb_inc {
+              let fut = send_heartbeats_to_seeds(
+                &mut hb_cache,
+                &mut backoff_map,
+                0,
+                &hb_seeds,
+                self_node.0,
+                inc,
+              );
+              let summary = match select(hb_stop.wait(), fut).await {
+                Either::Left(()) => break,
+                Either::Right(summary) => summary,
+              };
+              #[cfg(feature = "role-kv")]
+              if rejoin_state.should_start_rejoin(summary, Instant::now()) {
+                let ctx = rejoin::RejoinCtx {
+                  client: &hb_client,
+                  self_node,
+                  seed_addr_li: &hb_seeds,
+                  local_topo: hb_local_topo.as_ref(),
+                  self_inc_state: &self_inc_state,
+                  stop: &hb_stop,
+                };
+                let fut = rejoin_state.perform_rejoin(&ctx, &mut hb_cache);
+                if matches!(select(hb_stop.wait(), fut).await, Either::Left(())) {
+                  break;
+                }
+                cached_ver = u64::MAX;
+              }
+              #[cfg(not(feature = "role-kv"))]
+              let _ = summary;
+            }
+            if matches!(
+              select(hb_stop.wait(), sleep(HEARTBEAT_INTERVAL)).await,
+              Either::Left(())
+            ) {
+              break;
+            }
           }
-          if matches!(
-            select(hb_stop.wait(), sleep(HEARTBEAT_INTERVAL)).await,
-            Either::Left(())
-          ) {
-            break;
-          }
-        }
-        hb_cache.clear();
-        Ok(())
-      })
+          hb_cache.clear();
+          Ok(())
+        }),
+      )
       .map_err(|err| Error::Server(format!("failed to spawn topo heartbeat loop: {err}")))?,
     );
   }
