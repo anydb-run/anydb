@@ -19,8 +19,6 @@ use hio::PlatDriver;
 #[cfg(feature = "quic-mtls")]
 use hio::current_net_core;
 use hio_exec::{Either, select, spawn_blocking, spawn_local, timeout};
-#[cfg(not(feature = "quic-mtls"))]
-use hio_quic_plain::PlainEndpoint;
 use hio_rpc::{MAX_PATHS, NetClass as RpcNetClass, PathMeta, PlaneMask as RpcPlaneMask};
 use ihash::{HashMap, HashMapExt};
 use log::warn;
