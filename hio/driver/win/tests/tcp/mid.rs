@@ -1,6 +1,6 @@
 //! Connect-with-payload, vector I/O, shutdown, std-adopt and cancel tests.
 
-use super::*;
+use super::{ext::connect_refused, *};
 
 #[test]
 fn tcp_connect_with_first_payload() {

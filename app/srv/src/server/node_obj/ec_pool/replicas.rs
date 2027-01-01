@@ -428,7 +428,8 @@ pub(super) async fn stagger_degraded_cold_start(
       online_rank += 1;
     }
   }
-  let rank = self_rank.unwrap_or_else(|| (hash64(&writer_id) as usize) % STAGGER_MAX_SLOTS);
+  let writer_hash = hash64(&writer_id.to_le_bytes());
+  let rank = self_rank.unwrap_or_else(|| (writer_hash as usize) % STAGGER_MAX_SLOTS);
   let slot = u64::try_from(rank % STAGGER_MAX_SLOTS).unwrap_or(0);
   let wrap = u64::try_from((rank / STAGGER_MAX_SLOTS) % 4)
     .unwrap_or(0)
@@ -436,7 +437,7 @@ pub(super) async fn stagger_degraded_cold_start(
   let delay_us = slot
     .saturating_mul(STAGGER_STEP_US)
     .saturating_add(wrap)
-    .saturating_add(hash64(&writer_id) % STAGGER_JITTER_US);
+    .saturating_add(writer_hash % STAGGER_JITTER_US);
   if stop.hit() {
     return Err(Error::Stopped);
   }

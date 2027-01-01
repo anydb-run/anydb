@@ -1,3 +1,5 @@
+use core::ops::Range;
+
 use anydb_base::{ColId, IndexId, TableId, TierPolicy};
 use anydb_gen::{
   Error, ExplainOption, NamedExplain, RelationName, RuntimeExplain, ScanExplain, explain,
@@ -432,7 +434,7 @@ fn invalid_plan_id_and_plan_ref_range_fail_closed() {
     .push_node(PlanNode::Delete(Box::new(DeleteNode {
       table_id: TableId::new(1),
       schema_sig: 1,
-      using_plan_li: 2..1,
+      using_plan_li: Range { start: 2, end: 1 },
       filter: None,
       returning_li: 0..0,
       returning_into_li: Vec::new(),

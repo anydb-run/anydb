@@ -36,11 +36,31 @@ mod unix_tests {
   const CACHE_STATS_JSON: &str = r#"{"core_cnt":2,"req_cnt":10,"req_bytes":2048,"hit_bytes":1024,"hits":5,"misses":5,"mem_hit":4,"queue_hit":0,"disk_hit":1,"coalesced_hit":0,"obj_fetch":5,"admit_reject_cnt":0,"bypass_cnt":0,"write_queued":1,"write_flushed":1,"disk_write_bytes":1024,"write_dropped":0,"write_throttled":0,"write_rejected":0,"write_failed":0,"mem_evicted":0,"corrupt_cnt":0,"mem_byte":4096,"disk_live_bytes":1024,"hit_rate":0.5,"byte_hit_rate":0.5,"write_amplification":0.5}"#;
   const WITNESS_STATUS_JSON: &str = r#"{"self_id":1,"local_addr":"127.0.0.1:9200","member_li":[1,2,3],"comm_peer_li":[1,2,3,4],"fenced":false,"committed_slot":42}"#;
 
-  fn temp_dir(tag: &str) -> PathBuf {
-    let dir = env::temp_dir().join(format!("anydb_cli_cp_{tag}_{}_{}", process::id(), now_ms()));
+  struct TempDirGuard(PathBuf);
+
+  impl TempDirGuard {
+    fn path(&self) -> &Path {
+      &self.0
+    }
+  }
+
+  impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+      let _ = fs::remove_dir_all(&self.0);
+    }
+  }
+
+  fn temp_dir(tag: &str) -> TempDirGuard {
+    let sub = format!("ac_{tag}_{}_{}", process::id(), now_ms());
+    let mut dir = env::temp_dir().join(&sub);
+    // macOS `TMPDIR` (`/var/folders/...`) can push `dir/admin.sock` past the
+    // 104-byte `sun_path` limit; fall back to `/tmp` when needed.
+    if dir.join("admin.sock").as_os_str().len() >= 100 {
+      dir = Path::new("/tmp").join(&sub);
+    }
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+    TempDirGuard(dir)
   }
 
   fn write_token(dir: &Path) -> String {
@@ -97,7 +117,7 @@ mod unix_tests {
   #[hio::test]
   async fn cache_stats_and_resize_use_admin_uds() {
     let dir = temp_dir("cache");
-    let sock = dir.join("admin.sock");
+    let sock = dir.path().join("admin.sock");
     let sock_str = sock.display().to_string();
 
     let srv = spawn_uds_once(&sock, |req| {
@@ -139,14 +159,12 @@ mod unix_tests {
     .await;
     srv.join().expect("join cache resize server");
     assert!(resize_out.contains("hit_rate"), "{resize_out}");
-
-    let _ = fs::remove_dir_all(&dir);
   }
 
   #[hio::test]
   async fn witness_subcommands_route_through_admin_uds() {
     let dir = temp_dir("witness_uds");
-    let sock = dir.join("admin.sock");
+    let sock = dir.path().join("admin.sock");
     let sock_str = sock.display().to_string();
 
     let srv = spawn_uds_once(&sock, |req| {
@@ -278,7 +296,7 @@ mod unix_tests {
     srv.join().expect("join multi add-candidate server");
     assert!(add_multi.contains("witness add-candidate"), "{add_multi}");
 
-    let req_json = dir.join("add_candidate.json");
+    let req_json = dir.path().join("add_candidate.json");
     fs::write(
       &req_json,
       r#"{"node_id":4,"addr":"127.0.0.1:9204","addr_li":["127.0.0.1:9205","127.0.0.1:9204"]}"#,
@@ -351,7 +369,7 @@ mod unix_tests {
       "{reconfig_multi}"
     );
 
-    let reconf_json = dir.join("reconfig.json");
+    let reconf_json = dir.path().join("reconfig.json");
     fs::write(
       &reconf_json,
       r#"{"voters":[1,2,4],"candidates":[{"node_id":4,"addr_li":["127.0.0.1:9204","127.0.0.1:9205"]}]}"#,
@@ -423,8 +441,6 @@ mod unix_tests {
     .await;
     srv.join().expect("join addr-li add-candidate server");
     assert!(add_li_out.contains("witness add-candidate"), "{add_li_out}");
-
-    let _ = fs::remove_dir_all(&dir);
   }
 
   #[hio::test]
@@ -440,7 +456,7 @@ mod unix_tests {
     assert!(help.contains("LocalPoolSpec"), "{help}");
 
     let dir = temp_dir("pool_rebalance");
-    let token_file = write_token(&dir);
+    let token_file = write_token(dir.path());
     let listener = listen((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
     let srv = hio::spawn_local(async move {
@@ -487,7 +503,6 @@ mod unix_tests {
     let text = String::from_utf8(out).expect("utf8 output");
     assert!(text.contains("4096"), "{text}");
     assert!(text.contains("2,3"), "{text}");
-    let _ = fs::remove_dir_all(&dir);
     Ok(())
   }
 }

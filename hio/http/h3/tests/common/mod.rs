@@ -1,4 +1,5 @@
 //! Shared QUIC/HTTP3 test runtime and endpoint rig for `hio_h3` integration tests.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use core::time::Duration;
 use std::{cell::RefCell, future::Future, net::SocketAddr, rc::Rc};

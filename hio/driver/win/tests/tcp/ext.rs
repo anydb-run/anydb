@@ -83,7 +83,7 @@ fn tcp_connect_with_cancel_no_leak() {
 
 /// Opens a client, closes the listener that answers its port, and returns the
 /// client after its connect failed.
-fn connect_refused(driver: &WinDriver, wake: &WinWake) -> Sock {
+pub(crate) fn connect_refused(driver: &WinDriver, wake: &WinWake) -> Sock {
   let (dead_listener, dead_addr) = listen(driver, SockCfg::new());
   block_on(driver, wake, driver.sock_close(dead_listener)).expect("close the dead listener");
   let client = driver

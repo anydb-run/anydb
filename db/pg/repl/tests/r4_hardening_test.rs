@@ -234,7 +234,8 @@ async fn run_copy_with_frames(binary: bool, frames: Vec<(u8, Vec<u8>)>) -> io::R
 
 #[hio::test]
 async fn copy_initial_table_rejects_corrupt_copy_out_and_missing_copy_done() -> io::Result<()> {
-  let bad_cases: Vec<(bool, Vec<(u8, Vec<u8>)>)> = vec![
+  type CopyFrameCase = (bool, Vec<(u8, Vec<u8>)>);
+  let bad_cases: Vec<CopyFrameCase> = vec![
     // Empty CopyOutResponse.
     (
       true,
@@ -590,8 +591,7 @@ fn failed_stream_setup_and_persist_finish_failure_release_lease() {
   let abort = AbortSource::new().token();
   let err = runtime
     .block_on(Box::pin(stream.finish(&abort)))
-    .err()
-    .expect("finish surfaces deferred setup error after releasing lease");
+    .expect_err("finish surfaces deferred setup error after releasing lease");
   assert!(err.message.contains("LSN 1"));
   let released = SlotState::decode(&backend.stored(&key).expect("slot")).expect("decode");
   assert_eq!(released.lease_owner, 0);
@@ -629,8 +629,7 @@ fn failed_stream_setup_and_persist_finish_failure_release_lease() {
     let err = stream3
       .next_frame(&abort)
       .await
-      .err()
-      .expect("persist_finish failure in next_frame must propagate");
+      .expect_err("persist_finish failure in next_frame must propagate");
     assert!(err.message.contains("injected get failure"));
     backend.inner.borrow_mut().fail_get = false;
     stream3
@@ -682,8 +681,7 @@ fn ensure_relation_overflow_preserves_type_announcer_and_strict_codecs() {
     let err = sink
       .apply_row(100, &change)
       .await
-      .err()
-      .expect("overflow on Type+Relation must fail");
+      .expect_err("overflow on Type+Relation must fail");
     assert!(matches!(err, Error::BufferOverflow(130)), "got {err:?}");
     // Drain the queued `Begin` frame so `Type` + `Relation` fit on retry.
     assert!(sink.pop_queued().is_some());
@@ -698,11 +696,15 @@ fn ensure_relation_overflow_preserves_type_announcer_and_strict_codecs() {
       continue;
     };
     match PgOutputMsg::parse(PgOutputVersion::V4, data).expect("pgoutput") {
-      PgOutputMsg::Type { typname, .. } if typname == "vector" => {
+      PgOutputMsg::Type {
+        typname: "vector", ..
+      } => {
         assert!(!seen_relation, "Type must precede Relation");
         seen_type = true;
       }
-      PgOutputMsg::Relation { relname, .. } if relname == "ext_t" => {
+      PgOutputMsg::Relation {
+        relname: "ext_t", ..
+      } => {
         seen_relation = true;
       }
       _ => {}

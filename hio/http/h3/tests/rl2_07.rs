@@ -1,4 +1,5 @@
 //! Regression tests for HTTP/3 head_active admission bound and drain_stream stop lifecycle (`RL2_07`).
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod common;
 

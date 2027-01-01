@@ -46,13 +46,13 @@ use quepaxa_io::{ConsensusCfg, ConsensusErr, PersistRecord, Slot};
 use support::{FaultFsDriver, make_tmp_dir};
 
 #[derive(Clone)]
-struct FailPruneSnapStore(Rc<RefCell<CrashableMemLog>>);
+struct FailPruneSnapStore(CrashableMemLog);
 
 impl SnapPayloadStore for FailPruneSnapStore {
   type Reader = MemSnapReader;
 
   async fn open_reader(&self, epoch: u64) -> DriverResult<Self::Reader> {
-    self.0.borrow().snap_store().open_reader(epoch).await
+    self.0.snap_store().open_reader(epoch).await
   }
 
   async fn prune_snapshots(
@@ -65,22 +65,22 @@ impl SnapPayloadStore for FailPruneSnapStore {
 }
 
 #[derive(Clone)]
-struct FailPruneLog(Rc<RefCell<CrashableMemLog>>);
+struct FailPruneLog(CrashableMemLog);
 
 impl DurableLog for FailPruneLog {
   type Spool = MemSnapSpoolStore;
   type SnapStore = FailPruneSnapStore;
 
   async fn load(&mut self) -> DriverResult<Vec<PersistRecord>> {
-    self.0.borrow_mut().load().await
+    self.0.load().await
   }
 
   async fn append_batch(&mut self, records: &[PersistRecord]) -> DriverResult<()> {
-    self.0.borrow_mut().append_batch(records).await
+    self.0.append_batch(records).await
   }
 
   async fn replace_checkpoint(&mut self, records: &[PersistRecord]) -> DriverResult<()> {
-    self.0.borrow_mut().replace_checkpoint(records).await
+    self.0.replace_checkpoint(records).await
   }
 
   async fn replace_checkpoint_spooled(
@@ -91,7 +91,6 @@ impl DurableLog for FailPruneLog {
   ) -> DriverResult<()> {
     self
       .0
-      .borrow_mut()
       .replace_checkpoint_spooled(records, reader, cleanup_errs)
       .await
   }
@@ -101,15 +100,15 @@ impl DurableLog for FailPruneLog {
   }
 
   fn snap_store(&self) -> Self::SnapStore {
-    FailPruneSnapStore(Rc::clone(&self.0))
+    FailPruneSnapStore(self.0.clone())
   }
 
   fn epoch(&self) -> u64 {
-    self.0.borrow().epoch()
+    self.0.epoch()
   }
 
   fn identity(&self) -> WalIdentity {
-    self.0.borrow().identity()
+    self.0.identity()
   }
 }
 
@@ -374,8 +373,7 @@ fn start_fs_cluster_node<F: FsDriver + 'static>(
 
 #[hio::test]
 async fn prune_snapshots_error_is_counted_in_stats() {
-  let mem = Rc::new(RefCell::new(CrashableMemLog::new()));
-  let log = FailPruneLog(Rc::clone(&mem));
+  let log = FailPruneLog(CrashableMemLog::new());
   let drv = WitnessDriver::open(solo_cfg(NodeId(1)), log, 1)
     .await
     .unwrap();
@@ -629,7 +627,11 @@ async fn maybe_compact_aborts_on_transient_drain_err_and_recovers() {
     topo_flag.set(true);
     Vec::new()
   });
-  sleep(Duration::from_millis(50)).await;
+  let dl_err = Instant::now() + Duration::from_secs(5);
+  while host2.borrow().host_stats().compact_errs == 0 {
+    assert!(Instant::now() < dl_err, "transient drain abort timed out");
+    sleep(Duration::from_millis(10)).await;
+  }
   assert!(!topo_called.get());
   assert_eq!(host2.borrow().host_stats().transient_drain_errs, 1);
   assert_eq!(host2.borrow().host_stats().compact_errs, 1);

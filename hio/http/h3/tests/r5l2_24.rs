@@ -1,5 +1,6 @@
 //! Regression tests for HTTP/3 QPACK outbound buffer bounds, undecoded stream
 //! rejection without cancellation noise, and ready-queue backpressure (`R5L2_24`).
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod common;
 

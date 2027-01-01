@@ -362,7 +362,7 @@ fn malformed_lengths_close_connection_without_affecting_peers() -> TestResult {
     let auth = format!("aUtH {} {}\r\n", fx.resource, fx.token);
     healthy.write_all(auth.into_bytes()).await.0?;
     read_exact(&mut healthy, b"+OK\r\n").await?;
-    healthy.write_all(b"pInG\r\n").await.0?;
+    healthy.write_all(b"pInG\r\n".as_slice()).await.0?;
     read_exact(&mut healthy, b"+PONG\r\n").await
   })))
 }

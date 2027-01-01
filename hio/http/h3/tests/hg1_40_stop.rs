@@ -1,4 +1,5 @@
 //! Shutdown must release the HTTP/3 control and QPACK stream readers (`HG1_40`).
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod common;
 

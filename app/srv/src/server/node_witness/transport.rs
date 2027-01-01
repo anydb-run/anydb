@@ -19,9 +19,8 @@ use {
   hio_rpc::{NetClass as RpcNetClass, RpcResult},
 };
 
-pub(super) use super::super::node::resolve_net_class;
 #[cfg(not(feature = "quic-mtls"))]
-use super::super::node::{ephemeral_bind_for, plain_cfg};
+use super::super::node::{ephemeral_bind_for, plain_cfg, resolve_net_class};
 #[cfg(feature = "quic-mtls")]
 use super::super::peer_mtls::{DEFAULT_PEER_ALPN, PeerClientEndpoint, PeerTransportCfg};
 use crate::error::{Error, Result};

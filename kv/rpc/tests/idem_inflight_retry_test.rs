@@ -23,13 +23,16 @@ use hio_rpc::{
 };
 use hlc_clock::HlcTs;
 
+type StoredKvPair = (Vec<u8>, Vec<u8>);
+type StoredKv = Rc<RefCell<Option<StoredKvPair>>>;
+
 #[derive(Clone, Default)]
 struct RetryableKv {
   put_calls: Rc<Cell<u32>>,
   fail_first_put: Rc<Cell<bool>>,
   first_delay: Duration,
   retry_delay: Duration,
-  stored: Rc<RefCell<Option<(Vec<u8>, Vec<u8>)>>>,
+  stored: StoredKv,
 }
 
 impl RetryableKv {

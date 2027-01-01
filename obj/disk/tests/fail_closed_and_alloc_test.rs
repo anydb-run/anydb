@@ -310,8 +310,12 @@ fn witness_reopen_failure_propagates_instead_of_setting_synced() -> TestResult {
       .put(&key, b"payload", PutCond::if_absent())
       .await
       .err();
+    // Sync-group batch commits stringify commit errors into ObjErr::Backend(msg).
     assert!(
-      matches!(err, Some(ObjErr::NotFound)),
+      matches!(
+        err,
+        Some(ObjErr::Backend(ref msg)) if msg.contains("object not found")
+      ),
       "expected NotFound propagated from missing witness reopen, got {err:?}"
     );
     assert!(matches!(

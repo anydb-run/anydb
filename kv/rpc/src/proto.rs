@@ -26,9 +26,11 @@ pub const MAX_TXN_SCAN_LIMIT: usize = 4096;
 pub const MAX_TXN_SCAN_BYTES: usize = 4 * 1024 * 1024;
 
 /// Conservative fixed wire header overhead reserved when budgeting `KvTxnScanResp`.
+#[cfg(feature = "server")]
 pub(crate) const SCAN_RESP_HEADER_OVERHEAD_BYTES: usize = 64;
 
 /// Conservative per-item wire overhead reserved when budgeting `KvScanItem`.
+#[cfg(feature = "server")]
 pub(crate) const SCAN_ITEM_OVERHEAD_BYTES: usize = 16;
 
 /// Validates that a single-shard `BatchGet` or `BatchGetLeased` key count fits [`MAX_BATCH_GET_KEYS`].

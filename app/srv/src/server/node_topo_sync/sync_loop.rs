@@ -192,6 +192,7 @@ impl<S: KvLocalStore + 'static, C: RpcConn + 'static, E: PeerDialEndpoint<C>>
             &mut snap_cursor,
           )
           .await;
+          let is_failed = matches!(outcome, TopoSeedPollOutcome::Failed);
           if let TopoSeedPollOutcome::Payload(box_p) = outcome
             && let TopoSyncPayload::Snapshot {
               shard_count, snap, ..
@@ -213,7 +214,7 @@ impl<S: KvLocalStore + 'static, C: RpcConn + 'static, E: PeerDialEndpoint<C>>
           if let Some(err) = delta_err {
             return Err(err);
           }
-          if matches!(outcome, TopoSeedPollOutcome::Failed) && !self.seed_addr_li.is_empty() {
+          if is_failed && !self.seed_addr_li.is_empty() {
             return Err(Error::Server(format!(
               "sync_loop failed to fetch recovery snapshot for delta payload ver={ver}"
             )));

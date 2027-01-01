@@ -2,10 +2,12 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, TableId, TierPolicy};
+use anydb_base::{
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, TableId, TierPolicy,
+};
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, FkAction, FkMatch, ForeignKeyMeta,
-  IndexId, IndexMeta, ReplicaIdentity, TableMeta,
+  IndexMeta, ReplicaIdentity, TableMeta,
 };
 use anydb_pg_sysview::{
   ANYDB_SCHEMA_ID, Error, Lookup, MetaSource, SessionAuth, SnapshotSource, SysContext, SysFuncEval,
@@ -318,6 +320,7 @@ fn renamed_fk_parent_resolves_in_linear_table_reads_and_index_rows_stay_cached()
       parent_oid: None,
       ref_schema_id: SchemaId::new(1),
       ref_table_id: TableId::new(1),
+      col_li: vec![ColId::new(1)],
       ref_col_li: vec![ColId::new(1)],
       on_update: FkAction::NoAction,
       on_delete: FkAction::NoAction,

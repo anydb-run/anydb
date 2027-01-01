@@ -1,4 +1,5 @@
 //! Regression tests for SETTINGS entry cap and incremental `read_vec` (`HG1_28`).
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod common;
 

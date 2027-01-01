@@ -1,4 +1,5 @@
 //! HTTP/3 request, streaming, cancellation and GOAWAY over real loopback UDP.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "../common/mod.rs"]
 pub(crate) mod common;

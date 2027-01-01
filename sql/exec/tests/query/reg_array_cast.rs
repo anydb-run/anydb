@@ -240,7 +240,9 @@ fn deep_sys_cast_preserves_col_slot_and_sys_flag() {
   let rendered = cast(&mut plan, reg, SqlType::Text);
   let expected_text = text_slot(&mut plan, "pg_class");
 
-  plan.slot_li.push(Slot::Literal(BoundValue::Int8(1)));
+  plan
+    .slot_li
+    .push(Slot::Literal(BoundValue::Numeric(String::from("1"))));
   plan.slot_li.push(Slot::Param(0));
   let param_slot = u32::try_from(plan.slot_li.len() - 1).unwrap_or(0);
   let bool_ty = ExprTy {

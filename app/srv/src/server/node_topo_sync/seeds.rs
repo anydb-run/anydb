@@ -15,6 +15,7 @@ use std::{net::SocketAddr, rc::Rc, time::Instant};
 use anydb_cluster_topo::TopoSnapshot;
 #[cfg(feature = "role-kv")]
 use anydb_cluster_topo::{to_wire_endpoint_li, to_wire_locality};
+#[cfg(feature = "role-kv")]
 use anydb_net::Shutdown;
 use anydb_runtime_meta::ResolvedPeerMtlsCfg;
 use anydb_spi_type::{NodeEndpointSet, NodeId};
@@ -25,8 +26,8 @@ pub(super) use dial::{SeedRpcConn, SeedTargetDialer, dial_seed_target};
 use hio::{PlatDriver, current_net_core};
 use hio_ctrl::{ExpBackoff, KeyedCooldown};
 #[cfg(feature = "role-kv")]
-use hio_exec::try_spawn_local_in;
-use hio_exec::{Deadline, sleep, timeout, timeout_at, try_now_ns};
+use hio_exec::{Deadline, timeout_at, try_spawn_local_in};
+use hio_exec::{sleep, timeout, try_now_ns};
 use hio_quic_plain::PlainEndpoint;
 #[cfg(feature = "role-kv")]
 use hio_rpc::CallOpts;

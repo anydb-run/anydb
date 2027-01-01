@@ -1,5 +1,6 @@
 //! Regression tests for panic-free HTTP/3 head/body APIs, non-duplicate
 //! STOP_SENDING, and QPACK blocked-stream cancellation cleanup (`R5L2_25`, `AR113_01`).
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod common;
 

@@ -1,7 +1,10 @@
 //! Regression tests ensuring local short-circuit RPCs strictly respect monotonic `CallBudget`.
 
 use core::{future::pending, num::NonZeroU64, time::Duration};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::{
+  net::{IpAddr, Ipv4Addr, SocketAddr},
+  thread,
+};
 
 use anydb_cluster_route::{ClusterRouter, RouteErr, RouteRetryErr, TransportKind};
 use anydb_cluster_topo::{TopoView, single_endpoint_set};
@@ -477,7 +480,7 @@ fn cofired_expired_budget_wins_over_local_completion() {
     // Advance the wheel past both the 450 us budget and the 600 us local delay in one turn.
     let stall_get = spawn_local(async {
       yield_now().await;
-      std::thread::sleep(Duration::from_millis(2));
+      thread::sleep(Duration::from_millis(2));
     });
     let budget_get = CallBudget::from_deadline_ns(now_ns().saturating_add(450_000));
     let get_res = timeout(
@@ -496,7 +499,7 @@ fn cofired_expired_budget_wins_over_local_completion() {
       ),
       "expired budget must beat co-fired local get completion: {get_res:?}"
     );
-    stall_get.await;
+    stall_get.await.expect("stall get task must complete");
 
     let lease = KvReaderLease {
       shard_id: target.shard.0,
@@ -504,7 +507,7 @@ fn cofired_expired_budget_wins_over_local_completion() {
     };
     let stall_renew = spawn_local(async {
       yield_now().await;
-      std::thread::sleep(Duration::from_millis(2));
+      thread::sleep(Duration::from_millis(2));
     });
     let budget_renew = CallBudget::from_deadline_ns(now_ns().saturating_add(450_000));
     let renew_res = timeout(
@@ -526,6 +529,6 @@ fn cofired_expired_budget_wins_over_local_completion() {
       Err(KvRpcErr::Timeout),
       "expired budget must beat co-fired local reader_renew completion: {renew_res:?}"
     );
-    stall_renew.await;
+    stall_renew.await.expect("stall renew task must complete");
   });
 }

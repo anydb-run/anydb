@@ -113,9 +113,11 @@ fn idle_rearm_and_batch_rearm_live_parked_sockets() {
   let mut set = driver.idle_set_new::<u32>().expect("idle set");
   let k1 = driver
     .idle_park(&mut set, server1, 1)
+    .map_err(|(_, err)| err)
     .expect("park server1");
   let k2 = driver
     .idle_park(&mut set, server2, 2)
+    .map_err(|(_, err)| err)
     .expect("park server2");
 
   // Single and batch rearm on already-armed slots are no-ops.
