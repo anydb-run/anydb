@@ -9,7 +9,7 @@ use anydb_ddl::{VALKEY_SPACE_IDENTITY, ValkeyDbHead, valkey_meta_key};
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvErr, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
-  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
+  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, HlcTs, NodeId, ShardId, colocation_shard_slice};
 use anydb_usage::channel_pair;
