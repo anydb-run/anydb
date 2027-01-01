@@ -388,8 +388,8 @@ fn g12_http_and_uds_witness_multi_endpoint_status_validation_and_reconfig() -> T
     with_kv: false,
   })?;
 
-  let mut n1 = NodeProc::spawn(c1)?;
-  let mut n2 = NodeProc::spawn(c2)?;
+  let n1 = NodeProc::spawn(c1)?;
+  let n2 = NodeProc::spawn(c2)?;
   let mut n3 = NodeProc::spawn(c3)?;
   let mut n4 = NodeProc::spawn(c4)?;
 
@@ -594,7 +594,7 @@ fn g12_uds_multi_endpoint_single_addr_compat_and_try_set_peer_endpoints() -> Tes
   let peers_abc = vec![(1, w1), (2, w2), (3, w3)];
   let admin1 = free_tcp_addr()?;
 
-  let mut n1 = NodeProc::spawn(mk_node_cfg(NodeCfgSpec {
+  let n1 = NodeProc::spawn(mk_node_cfg(NodeCfgSpec {
     id: 1,
     dir: d1.path(),
     peer_base: p1,
@@ -604,7 +604,7 @@ fn g12_uds_multi_endpoint_single_addr_compat_and_try_set_peer_endpoints() -> Tes
     admin: Some(admin1),
     with_kv: true,
   })?)?;
-  let mut n2 = NodeProc::spawn(mk_node_cfg(NodeCfgSpec {
+  let n2 = NodeProc::spawn(mk_node_cfg(NodeCfgSpec {
     id: 2,
     dir: d2.path(),
     peer_base: p2,
@@ -614,7 +614,7 @@ fn g12_uds_multi_endpoint_single_addr_compat_and_try_set_peer_endpoints() -> Tes
     admin: None,
     with_kv: false,
   })?)?;
-  let mut n3 = NodeProc::spawn(mk_node_cfg(NodeCfgSpec {
+  let n3 = NodeProc::spawn(mk_node_cfg(NodeCfgSpec {
     id: 3,
     dir: d3.path(),
     peer_base: p3,

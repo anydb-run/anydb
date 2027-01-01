@@ -133,10 +133,12 @@ fn all_pair(a: (SocketAddr, u8, u16), b: (SocketAddr, u8, u16)) -> TestRes<NodeE
 struct IdentMemObj(MemObjStore, [u8; 16]);
 
 macro_rules! fwd_obj_methods {
-  ($([$($g:tt)*])? fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty $(where $($w:tt)*)?; $($rest:tt)*) => {
-    fn $name$(<$($g)*>)?(&self, $($arg: $ty),*) -> impl Future<Output = $ret> $(where $($w)*)? {
-      self.0.$name($($arg),*)
-    }
+  (fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty; $($rest:tt)*) => {
+    fn $name(&self, $($arg: $ty),*) -> impl Future<Output = $ret> { self.0.$name($($arg),*) }
+    fwd_obj_methods!($($rest)*);
+  };
+  ([$($g:ident),*] fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty where [$($w:tt)*]; $($rest:tt)*) => {
+    fn $name<$($g),*>(&self, $($arg: $ty),*) -> impl Future<Output = $ret> where $($w)* { self.0.$name($($arg),*) }
     fwd_obj_methods!($($rest)*);
   };
   () => {};
@@ -164,9 +166,9 @@ impl ObjStreamStore for IdentMemObj {
   type PinnedFile = UnsupportedPinned;
   fwd_obj_methods! {
     [F, Fut] fn put_stream(i: StreamPutInit, n: F) -> ObjResult<ObjMeta>
-      where F: FnMut() -> Fut, Fut: Future<Output = ObjResult<Option<Vec<u8>>>>;
+      where [F: FnMut() -> Fut, Fut: Future<Output = ObjResult<Option<Vec<u8>>>>];
     [F, Fut] fn get_stream(r: StreamGetReq, c: F) -> ObjResult<u64>
-      where F: FnMut(Vec<u8>) -> Fut, Fut: Future<Output = ObjResult<()>>;
+      where [F: FnMut(Vec<u8>) -> Fut, Fut: Future<Output = ObjResult<()>>];
   }
 }
 
@@ -638,16 +640,8 @@ async fn acq(mesh: &KvNodeMesh, shard_id: u64) -> TestRes<u64> {
     shard_id,
     reply: tx,
   };
-  mesh
-    .shard_ctrl_tx()
-    .send(cmd)
-    .await
-    .map_err(|_| "send Acquire")?;
-  Ok(
-    timeout(TIMEOUT, rx.recv())
-      .await?
-      .map_err(|_| "Acquire reply")??,
-  )
+  mesh.shard_ctrl_tx().send(cmd).await?;
+  Ok(timeout(TIMEOUT, rx.recv()).await???)
 }
 
 fn run_async(fut: impl Future<Output = TestRes>) -> TestRes {
