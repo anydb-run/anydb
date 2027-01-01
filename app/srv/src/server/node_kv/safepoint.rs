@@ -344,12 +344,6 @@ where
   } else if (cur_stamp.has_tombstones && lease_advanced)
     || ceiling.physical_ms >= prev_floor.physical_ms.saturating_add(step_ms)
   {
-    if dirty_until_ms.is_some_and(|until| ceiling.physical_ms >= until)
-      && !cur_stamp.has_tombstones
-      && cur_stamp.active_memtable_bytes == 0
-    {
-      dirty_until_ms = None;
-    }
     ceiling
   } else {
     prev_floor
@@ -506,6 +500,16 @@ where
         report.advanced_shard_cnt = report.advanced_shard_cnt.saturating_add(1);
         if let Some(mut track) = next_track {
           track.last_floor = proof.floor;
+          // Only retire `dirty_until_ms` once the committed floor (not just the ceiling)
+          // actually surpasses `until`, so active historical reader pins retain dirty state.
+          if track
+            .dirty_until_ms
+            .is_some_and(|until| proof.floor.physical_ms >= until)
+            && !track.stamp.has_tombstones
+            && track.stamp.active_memtable_bytes == 0
+          {
+            track.dirty_until_ms = None;
+          }
           update_idle_floor_tracker((mgr_addr, lease.shard_id), track);
         }
       }

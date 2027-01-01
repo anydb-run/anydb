@@ -164,23 +164,23 @@ pub async fn sweep_expired_usage_reports<O: ObjStore>(
         key: item.key,
         version: item.version,
       };
-      if retain_cnt == 0 {
-        deleted =
-          deleted.saturating_add(delete_usage_report(store, &entry.key, entry.version).await?);
+      let to_delete = if retain_cnt == 0 {
+        Some(entry)
       } else if retained.len() < retain_cnt {
         retained.push(Reverse(entry));
+        None
       } else if retained
         .peek()
         .is_some_and(|min| entry.job_id > min.0.job_id)
       {
-        if let Some(Reverse(evicted)) = retained.pop() {
-          deleted = deleted
-            .saturating_add(delete_usage_report(store, &evicted.key, evicted.version).await?);
-        }
+        let evicted = retained.pop().map(|Reverse(ev)| ev);
         retained.push(Reverse(entry));
+        evicted
       } else {
-        deleted =
-          deleted.saturating_add(delete_usage_report(store, &entry.key, entry.version).await?);
+        Some(entry)
+      };
+      if let Some(ev) = to_delete {
+        deleted = deleted.saturating_add(delete_usage_report(store, &ev.key, ev.version).await?);
       }
     }
     if !page.truncated {
@@ -298,17 +298,17 @@ async fn schedule_tiered_with_max_output<O: ObjStore>(
     ));
   }
   let state = store.load_state().await?;
-  let mut in_flight = BTreeSet::new();
-  for job in &state.job_li {
-    if matches!(
-      job.state,
-      CompactionJobState::Submitted | CompactionJobState::Running | CompactionJobState::Compacted
-    ) {
-      for &id in &job.input_sst_li {
-        in_flight.insert(id);
-      }
-    }
-  }
+  let in_flight: BTreeSet<_> = state
+    .job_li
+    .iter()
+    .filter(|job| {
+      matches!(
+        job.state,
+        CompactionJobState::Submitted | CompactionJobState::Running | CompactionJobState::Compacted
+      )
+    })
+    .flat_map(|job| job.input_sst_li.iter().copied())
+    .collect();
   let mut planner = CompactionPlanner::new(ctx.policy.sched, domain);
   planner.set_gc_safe_point(ctx.authorized_gc_floor);
   let Some((plan, tier_spec)) =
@@ -316,7 +316,7 @@ async fn schedule_tiered_with_max_output<O: ObjStore>(
   else {
     return Ok(None);
   };
-  let job = store
+  store
     .plan_job_at_safe_point(
       PlanJobOpts {
         shard: store.shard(),
@@ -332,8 +332,8 @@ async fn schedule_tiered_with_max_output<O: ObjStore>(
       },
       plan.gc_safe_point_ts,
     )
-    .await?;
-  Ok(Some(job))
+    .await
+    .map(Some)
 }
 
 async fn drive_shard_compaction_once_inner<O, D, C>(
@@ -370,15 +370,12 @@ where
     .await
     .map_err(|e| cerr("load_latest", e))?;
   let has_job = |want: CompactionJobState| pre_state.job_li.iter().any(|job| job.state == want);
-  let has_running = has_job(CompactionJobState::Running);
-  let has_compacted = has_job(CompactionJobState::Compacted);
   let sched = CompactionScheduler::new(store, policy.sched, engine.key_domain());
-  let sched = match authorized_gc_floor.filter(|&ts| ts > 0) {
-    Some(safe_point) => sched.with_gc_safe_point(safe_point),
-    None => sched,
-  };
+  let sched = authorized_gc_floor
+    .filter(|&ts| ts > 0)
+    .map_or(sched, |sp| sched.with_gc_safe_point(sp));
   let mut report = CompactRoundReport::default();
-  if has_running {
+  if has_job(CompactionJobState::Running) {
     let reclaimed = sched
       .reclaim_expired(now_ms, policy.lease_timeout_ms)
       .await
@@ -386,7 +383,7 @@ where
     report.reclaimed_jobs = reclaimed.len();
   }
   let mut committed = Vec::new();
-  if has_compacted {
+  if has_job(CompactionJobState::Compacted) {
     let scope_ref = scope.as_str();
     committed = sched
       .commit_ready(
@@ -402,10 +399,9 @@ where
         .map_err(|e| cerr("cleanup_output_stats", e))?;
     }
   }
+  let st = sched.store();
   let post_state = if report.reclaimed_jobs > 0 || report.committed_jobs > 0 {
-    sched
-      .store()
-      .load_latest()
+    st.load_latest()
       .await
       .map_err(|e| cerr("reload_state", e))?
   } else {
@@ -416,21 +412,22 @@ where
   let has_active_ckpt = post_snap
     .min_active_checkpoint_manifest_seq(now_ms)
     .is_some();
-  if !has_active_ckpt && post_snap.wal_flushed_seq > 0 && replay_start > post_snap.low_watermark_seq
-  {
-    match engine.advance_low_watermark(replay_start).await {
-      Ok(advanced_wm) if advanced_wm > post_snap.low_watermark_seq => {
-        post_snap = engine.manifest_snapshot();
-        report.watermark_advanced = true;
-      }
-      Ok(_) => {}
-      Err(err) => {
+  if !has_active_ckpt
+    && post_snap.wal_flushed_seq > 0
+    && replay_start > post_snap.low_watermark_seq
+    && let Ok(advanced_wm) = engine
+      .advance_low_watermark(replay_start)
+      .await
+      .inspect_err(|err| {
         log::debug!(
           "anydbd: shard wal low watermark advance failed shard={}: {err}",
           shard_id.0
         );
-      }
-    }
+      })
+    && advanced_wm > post_snap.low_watermark_seq
+  {
+    post_snap = engine.manifest_snapshot();
+    report.watermark_advanced = true;
   }
   let mut gc_swept = false;
   if post_state.version > 0 {
@@ -448,27 +445,20 @@ where
         .max(safe_manifest_floor),
     };
     if next_wm != post_state.watermark {
-      sched
-        .store()
-        .update_gc_watermark(next_wm)
+      st.update_gc_watermark(next_wm)
         .await
         .map_err(|e| cerr("update_gc_watermark", e))?;
       report.watermark_advanced = true;
     }
-    // Sweep when progress happened or the per-shard GC interval elapsed, keeping
-    // list scans bounded even while `TERMINAL_AUDIT_WINDOW` retains terminal jobs.
-    let round_progressed = report.reclaimed_jobs > 0 || report.committed_jobs > 0;
-    if allow_gc_sweep || round_progressed {
-      let _ = sched
-        .store()
+    if allow_gc_sweep || report.reclaimed_jobs > 0 || report.committed_jobs > 0 {
+      let _ = st
         .sweep_compactions_gc(now_ms, COMPACTIONS_GC_MIN_AGE_MS)
         .await
         .map_err(|e| cerr("sweep_compactions_gc", e))?;
-      let _ =
-        sweep_expired_usage_reports(sched.store(), &post_state.job_li, USAGE_REPORT_RETAIN_CNT)
-          .await
-          .map_err(|e| cerr("sweep_usage_reports", e))?;
-      sweep_stale_output_stats(sched.store(), &post_state.job_li)
+      let _ = sweep_expired_usage_reports(st, &post_state.job_li, USAGE_REPORT_RETAIN_CNT)
+        .await
+        .map_err(|e| cerr("sweep_usage_reports", e))?;
+      sweep_stale_output_stats(st, &post_state.job_li)
         .await
         .map_err(|e| cerr("sweep_output_stats", e))?;
       gc_swept = true;
@@ -479,34 +469,26 @@ where
       || post_snap.sst_li.len() >= policy.sched.l0_trigger_cnt
       || post_snap.sst_li.iter().any(|s| s.tombstone_cnt > 0))
   {
-    ensure_compaction_sst_floor(sched.store(), post_snap.next_sst_id)
+    ensure_compaction_sst_floor(st, post_snap.next_sst_id)
       .await
       .map_err(|e| cerr("ensure_sst_floor", e))?;
     // A concurrent flush may reserve a fresh SST ID batch after `post_snap` was captured.
     let stable_next = engine.stable_next_sst_id().await;
     if stable_next > post_snap.next_sst_id {
-      ensure_compaction_sst_floor(sched.store(), stable_next)
+      ensure_compaction_sst_floor(st, stable_next)
         .await
         .map_err(|e| cerr("ensure_sst_floor", e))?;
     }
-    let max_output_bytes = policy.clamp_max_output_bytes(obj, 0);
-    let level_snap = level_snapshot_from_manifest(&post_snap);
-    let scheduled = if max_output_bytes == 0 {
+    let max_out = policy.clamp_max_output_bytes(obj, 0);
+    let snap_lv = level_snapshot_from_manifest(&post_snap);
+    let scheduled = if max_out == 0 {
       sched
-        .maybe_schedule_tiered(&level_snap, &policy.tier, now_ms)
+        .maybe_schedule_tiered(&snap_lv, &policy.tier, now_ms)
         .await
-        .map_err(|e| cerr("maybe_schedule_tiered", e))?
     } else {
-      schedule_tiered_with_max_output(
-        sched.store(),
-        engine.key_domain(),
-        &level_snap,
-        ctx,
-        max_output_bytes,
-      )
-      .await
-      .map_err(|e| cerr("maybe_schedule_tiered", e))?
-    };
+      schedule_tiered_with_max_output(st, engine.key_domain(), &snap_lv, ctx, max_out).await
+    }
+    .map_err(|e| cerr("maybe_schedule_tiered", e))?;
     report.scheduled_job = scheduled.is_some();
   }
   let has_active_jobs = post_state.job_li.iter().any(|j| {
@@ -527,33 +509,29 @@ where
   D: 'static,
   C: BlockCache + Clone + 'static,
 {
-  let proof = match mgr.authorized_gc_floor(shard_id, epoch) {
-    Ok(Some(proof)) => proof,
-    Ok(None) => return None,
-    Err(err) => {
+  let proof = mgr
+    .authorized_gc_floor(shard_id, epoch)
+    .inspect_err(|err| {
       log::debug!(
         "anydbd: authorized gc floor check failed shard={} epoch={}: {err}",
         shard_id.0,
         epoch.0
       );
-      return None;
-    }
-  };
+    })
+    .ok()??;
   if proof.shard != shard_id || proof.epoch != epoch {
     return None;
   }
-  match hlc_to_tso_u64(proof.floor) {
-    Ok(ts) if ts > 0 => Some(ts),
-    Ok(_) => None,
-    Err(err) => {
+  hlc_to_tso_u64(proof.floor)
+    .inspect_err(|err| {
       log::warn!(
         "anydbd: authorized gc floor HLC conversion failed shard={} epoch={}: {err}",
         shard_id.0,
         epoch.0
       );
-      None
-    }
-  }
+    })
+    .ok()
+    .filter(|&ts| ts > 0)
 }
 fn held_shard_compaction_ctx<O, D, C>(
   mgr: &ShardMgr<O, D, C>,
@@ -565,17 +543,16 @@ where
   C: BlockCache + Clone + 'static,
 {
   let lease = mgr.lease(shard_id)?;
-  let engine = match mgr.engine_live(shard_id) {
-    Ok(engine) => engine,
-    Err(err) => {
+  let engine = mgr
+    .engine_live(shard_id)
+    .inspect_err(|err| {
       log::debug!(
         "anydbd: held shard compaction engine unavailable shard={} epoch={}: {err}",
         shard_id.0,
         lease.epoch.0
       );
-      return None;
-    }
-  };
+    })
+    .ok()?;
   (engine.epoch() == lease.epoch)
     .then(|| (engine, authorized_gc_safe_point(mgr, shard_id, lease.epoch)))
 }
@@ -640,8 +617,8 @@ where
 {
   let (engine, authorized_floor) = held_shard_compaction_ctx(mgr, shard_id)?;
   let snap = engine.manifest_snapshot();
-  let tombstone_cnt_sum: u64 = snap.sst_li.iter().map(|s| s.tombstone_cnt).sum();
-  let effective_floor = if !snap.sst_li.is_empty() || has_persisted_state {
+  let tombstone_sum: u64 = snap.sst_li.iter().map(|s| s.tombstone_cnt).sum();
+  let eff = if !snap.sst_li.is_empty() || has_persisted_state {
     authorized_floor
   } else {
     authorized_floor.map(|_| 1)
@@ -652,14 +629,30 @@ where
     snap.low_watermark_seq,
     snap.wal_flushed_seq,
     snap.sst_li.len(),
-    tombstone_cnt_sum,
-    effective_floor,
+    tombstone_sum,
+    eff,
   ))
 }
 async fn run_shard_compact_poller<O, D, C, F, Fut>(
   mgr: Rc<ShardMgr<O, D, C>>,
   policy: ShardCompactPolicy,
   stop: Shutdown,
+  drive_round: F,
+) where
+  O: ObjStore + Clone + 'static,
+  D: 'static,
+  C: BlockCache + Clone + 'static,
+  F: FnMut(ShardId, u64, bool) -> Fut,
+  Fut: Future<Output = Result<Option<(CompactRoundReport, bool, bool)>>>,
+{
+  run_shard_compact_poller_with_clock(mgr, policy, stop, now_wall_ms, drive_round).await;
+}
+
+async fn run_shard_compact_poller_with_clock<O, D, C, F, Fut>(
+  mgr: Rc<ShardMgr<O, D, C>>,
+  policy: ShardCompactPolicy,
+  stop: Shutdown,
+  mut now_fn: impl FnMut() -> u64,
   mut drive_round: F,
 ) where
   O: ObjStore + Clone + 'static,
@@ -679,9 +672,8 @@ async fn run_shard_compact_poller<O, D, C, F, Fut>(
     let held_li = mgr.held_shard_li();
     idle_shards.retain(|shard_id, _| held_li.iter().any(|lease| lease.shard_id == *shard_id));
     last_gc_sweep_ms.retain(|shard_id, _| held_li.iter().any(|lease| lease.shard_id == *shard_id));
-    let now_ms = now_wall_ms();
-    let mut any_progressed = false;
-    let mut any_active = false;
+    let now_ms = now_fn();
+    let (mut any_progressed, mut any_active) = (false, false);
     for lease in held_li {
       if stop.hit() {
         break;
@@ -710,14 +702,11 @@ async fn run_shard_compact_poller<O, D, C, F, Fut>(
             || report.scheduled_job
             || report.watermark_advanced;
           let has_state = gc_swept || last_gc_sweep_ms.contains_key(&lease.shard_id);
-          if progressed {
+          if progressed || active_jobs {
             idle_shards.remove(&lease.shard_id);
-            any_progressed = true;
-          } else if active_jobs {
-            // Active jobs without progress must keep polling, but stay on bounded backoff.
-            idle_shards.remove(&lease.shard_id);
+            any_progressed |= progressed;
           } else if let Some(fp_after) = shard_idle_fingerprint(&mgr, lease.shard_id, has_state) {
-            let next_sweep = if has_state && !allow_gc_sweep {
+            let next_sweep = if has_state {
               last_gc_sweep_ms
                 .get(&lease.shard_id)
                 .map(|&prev| prev.saturating_add(COMPACTIONS_GC_MIN_AGE_MS))
@@ -747,12 +736,42 @@ async fn run_shard_compact_poller<O, D, C, F, Fut>(
     } else {
       idle_backoff.next_equal_jitter()
     };
-    match select(stop.wait(), sleep(wait_dur)).await {
-      Either::Left(()) => break,
-      Either::Right(()) => {}
+    if matches!(select(stop.wait(), sleep(wait_dur)).await, Either::Left(())) {
+      break;
     }
   }
 }
+
+/// Spawns the shard compaction poller using an explicit millisecond wall clock.
+pub fn spawn_shard_compact_loop_with_clock<O, D, C, N>(
+  cfg: &DaemonCfg,
+  obj: O,
+  mgr: Rc<ShardMgr<O, D, C>>,
+  stop: &Shutdown,
+  now_fn: N,
+) -> Result<ListenerHandle>
+where
+  O: ObjStore + Clone + 'static,
+  D: 'static,
+  C: BlockCache + Clone + 'static,
+  N: FnMut() -> u64 + 'static,
+{
+  let policy = ShardCompactPolicy::from_cfg(cfg);
+  let (stop_wait, drive_mgr) = (stop.clone(), Rc::clone(&mgr));
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      run_shard_compact_poller_with_clock(mgr, policy, stop_wait, now_fn, move |sid, now, gc| {
+        let (obj, mgr) = (obj.clone(), Rc::clone(&drive_mgr));
+        async move { drive_held_shard_compaction_round(&obj, &mgr, sid, policy, now, gc).await }
+      })
+      .await;
+      Ok(())
+    }),
+  )
+  .map_err(spawn_coordinator_err)
+}
+
 pub fn spawn_shard_compact_loop<O, D, C>(
   cfg: &DaemonCfg,
   obj: O,
@@ -764,20 +783,5 @@ where
   D: 'static,
   C: BlockCache + Clone + 'static,
 {
-  let policy = ShardCompactPolicy::from_cfg(cfg);
-  let (stop_wait, drive_mgr) = (stop.clone(), Rc::clone(&mgr));
-  try_spawn_local_in(
-    BACKGROUND_GROUP,
-    cold_pin(move || async move {
-      run_shard_compact_poller(mgr, policy, stop_wait, move |shard_id, now_ms, allow_gc| {
-        let (obj, mgr) = (obj.clone(), Rc::clone(&drive_mgr));
-        async move {
-          drive_held_shard_compaction_round(&obj, &mgr, shard_id, policy, now_ms, allow_gc).await
-        }
-      })
-      .await;
-      Ok(())
-    }),
-  )
-  .map_err(spawn_coordinator_err)
+  spawn_shard_compact_loop_with_clock(cfg, obj, mgr, stop, now_wall_ms)
 }

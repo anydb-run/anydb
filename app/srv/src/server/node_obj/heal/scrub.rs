@@ -218,11 +218,6 @@ where
     if !self.prepare_list_page_io().await {
       return;
     }
-    if self.persisted_global_cursor.is_none()
-      && let Some(ref cur) = self.global_cursor
-    {
-      self.persisted_global_cursor = Some(cur.as_str().to_owned());
-    }
     let limit = self.scrub_page_limit.max(1);
     let req = ListPageReq {
       prefix: "".into(),

@@ -10,7 +10,7 @@ mod kv_idle {
     CoverageMember, CoverageRoster, HotCfg, LeaseAuthority, RemoteLeaseClient, ShardAuthView,
     ShardMgr,
   };
-  use anydb_kv_txn::{encode_mvcc_key, encode_mvcc_val};
+  use anydb_kv_txn::{encode_mvcc_key, encode_mvcc_put_owned, encode_mvcc_val};
   use anydb_mock_kv::spi::MockKvCluster;
   use anydb_mock_obj::MemObjStore;
   use anydb_net::Shutdown;
@@ -19,6 +19,7 @@ mod kv_idle {
     CacheStat,
   };
   use anydb_spi_cluster::{DriverErr, DriverResult, LeaseGrant, LeaseSpi};
+  use anydb_spi_compact::{CompactScheduler, GcWatermark};
   use anydb_spi_kv::WriteOp;
   use anydb_spi_obj::{
     DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore,
@@ -30,6 +31,7 @@ mod kv_idle {
     config::{FileCfg, build_cfg, configure_cmd},
     server::node_kv::{
       authorized_gc_safe_point,
+      compact_sched::spawn_shard_compact_loop_with_clock,
       safepoint::{SafepointFloorMode, drive_safepoint_round_with_step},
       scope_for_shard, spawn_shard_compact_loop,
     },
@@ -266,25 +268,27 @@ mod kv_idle {
     }
   }
 
-  #[test]
-  fn wave1_safepoint_idle_zero_read_guard_writes_and_keeps_auth_floor_alive() -> TestResult {
-    Runtime::new()?.block_on(Box::pin(async {
-      let obj = TrackKvObj::default();
-      let clock = Rc::new(Cell::new(1_000_000_u64));
-      let mgr: Rc<ShardMgr<TrackKvObj, PlatDriver, PassThroughCache>> = Rc::new(
-        ShardMgr::new_with_cache(
-          NodeId(1),
-          5_000_000,
-          obj.clone(),
-          PassThroughCache,
-          HotCfg::default(),
-        )?
-        .with_clock_ms(Rc::clone(&clock)),
-      );
-      let mut client =
-        RemoteLeaseClient::new(Rc::clone(&mgr), SimLeaseAuth::new(Rc::clone(&clock)));
-      let shard_id = ShardId(701);
-      let epoch = client.acquire(shard_id).await?.epoch;
+  type HeldMgr = ShardMgr<TrackKvObj, PlatDriver, PassThroughCache>;
+
+  async fn open_held_mgr(
+    obj: &TrackKvObj,
+    clock: &Rc<Cell<u64>>,
+    shard_id: ShardId,
+    with_roster: bool,
+  ) -> TestResult<(Rc<HeldMgr>, Epoch)> {
+    let mgr: Rc<HeldMgr> = Rc::new(
+      ShardMgr::new_with_cache(
+        NodeId(1),
+        5_000_000,
+        obj.clone(),
+        PassThroughCache,
+        HotCfg::default(),
+      )?
+      .with_clock_ms(Rc::clone(clock)),
+    );
+    let mut client = RemoteLeaseClient::new(Rc::clone(&mgr), SimLeaseAuth::new(Rc::clone(clock)));
+    let epoch = client.acquire(shard_id).await?.epoch;
+    if with_roster {
       mgr
         .set_coverage_roster(
           shard_id,
@@ -299,6 +303,17 @@ mod kv_idle {
           },
         )
         .await?;
+    }
+    Ok((mgr, epoch))
+  }
+
+  #[test]
+  fn wave1_safepoint_idle_zero_read_guard_writes_and_keeps_auth_floor_alive() -> TestResult {
+    Runtime::new()?.block_on(Box::pin(async {
+      let obj = TrackKvObj::default();
+      let clock = Rc::new(Cell::new(1_000_000_u64));
+      let shard_id = ShardId(701);
+      let (mgr, epoch) = open_held_mgr(&obj, &clock, shard_id, true).await?;
 
       let cluster = MockKvCluster::new();
       let codec = cluster.register_keyspace("wave1_sp")?;
@@ -380,20 +395,8 @@ mod kv_idle {
     Runtime::new()?.block_on(Box::pin(async {
       let obj = TrackKvObj::default();
       let clock = Rc::new(Cell::new(100_000_u64));
-      let mgr: Rc<ShardMgr<TrackKvObj, PlatDriver, PassThroughCache>> = Rc::new(
-        ShardMgr::new_with_cache(
-          NodeId(1),
-          5_000_000,
-          obj.clone(),
-          PassThroughCache,
-          HotCfg::default(),
-        )?
-        .with_clock_ms(Rc::clone(&clock)),
-      );
-      let mut client =
-        RemoteLeaseClient::new(Rc::clone(&mgr), SimLeaseAuth::new(Rc::clone(&clock)));
       let shard_id = ShardId(702);
-      let _ = client.acquire(shard_id).await?;
+      let (mgr, _epoch) = open_held_mgr(&obj, &clock, shard_id, false).await?;
 
       let matches = configure_cmd(Command::new("anydbd")).try_get_matches_from(["anydbd"])?;
       let mut cfg = build_cfg(&matches, FileCfg::default())?;
@@ -448,229 +451,147 @@ mod kv_idle {
       Ok(())
     }))
   }
-}
 
-#[cfg(feature = "role-obj")]
-mod obj_idle {
-  use core::{cell::Cell, error::Error as StdError, future::Future, time::Duration};
-  use std::{cell::RefCell, rc::Rc};
+  #[test]
+  fn wave1_safepoint_reader_pin_retains_dirty_until_floor_advances() -> TestResult {
+    Runtime::new()?.block_on(Box::pin(async {
+      let obj = TrackKvObj::default();
+      let clock = Rc::new(Cell::new(1_000_000_u64));
+      let shard_id = ShardId(703);
+      let (mgr, epoch) = open_held_mgr(&obj, &clock, shard_id, true).await?;
+      let cluster = MockKvCluster::new();
+      let kv = cluster.scoped(cluster.register_keyspace("wave1_pin")?);
 
-  use anydb_mock_obj::MemObjStore;
-  use anydb_net::Shutdown;
-  use anydb_obj_pool::{
-    ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, single_drive_profile,
-  };
-  use anydb_spi_obj::{
-    DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore,
-    ObjStreamStore, PutCond, RangeSpec, ReadPage, ReadPageReq, StreamGetReq, StreamPutInit,
-    UnsupportedPinned,
-  };
-  use anydb_spi_type::{Epoch, PoolId, SetId};
-  use anydb_srv::server::node_obj::{ObjHealLoopCfg, spawn_ec_heal_loop_with_cfg};
-  use hio::{Runtime, time::sleep};
+      let _ = drive_safepoint_round_with_step(
+        &mgr,
+        &kv,
+        SafepointFloorMode::PureKvFallback,
+        clock.get(),
+        60_000,
+      )
+      .await?;
+      let engine = mgr.engine_live(shard_id)?;
+      engine
+        .put(
+          encode_mvcc_key(b"w1-pin", HlcTs::new(clock.get(), 0)),
+          encode_mvcc_put_owned(b"val".to_vec(), 0),
+        )
+        .await?;
+      assert!(engine.flush().await?.is_some());
 
-  type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
-  type HeadStopHook = Option<(String, Shutdown, Rc<Cell<bool>>)>;
+      // Active reader pin clamps proof.floor below dirty_until_ms; dirty_until_ms must survive.
+      let guard = mgr.admit_read(shard_id, epoch, HlcTs::new(500_000, 0), clock.get())?;
+      clock.set(clock.get() + 700_000);
+      let _ = drive_safepoint_round_with_step(
+        &mgr,
+        &kv,
+        SafepointFloorMode::PureKvFallback,
+        clock.get(),
+        60_000,
+      )
+      .await?;
+      assert_eq!(mgr.read_floor(shard_id, epoch)?, HlcTs::new(500_000, 0));
 
-  const SCRUB_CURSOR_KEY: &str = "sys/heal/scrub_cursor/v1";
-  const PART_KEY_PREFIX: &str = "sys/heal/part/";
+      // Releasing the reader pin must allow floor advancement to resume past dirty_until_ms.
+      drop(guard);
+      clock.set(clock.get() + 100_000);
+      let _ = drive_safepoint_round_with_step(
+        &mgr,
+        &kv,
+        SafepointFloorMode::PureKvFallback,
+        clock.get(),
+        60_000,
+      )
+      .await?;
+      assert_eq!(mgr.read_floor(shard_id, epoch)?, HlcTs::new(1_200_000, 0));
+      assert!(authorized_gc_safe_point(&mgr, shard_id, epoch).is_some());
 
-  #[derive(Clone, Default)]
-  struct ScrubPutDrive {
-    inner: MemObjStore,
-    cursor_puts: Rc<Cell<usize>>,
-    part_puts: Rc<Cell<usize>>,
-    stop_on_head: Rc<RefCell<HeadStopHook>>,
-  }
-
-  impl ScrubPutDrive {
-    fn reset_puts(&self) {
-      self.cursor_puts.set(0);
-      self.part_puts.set(0);
-    }
-  }
-
-  impl ObjStore for ScrubPutDrive {
-    async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-      if key.as_str() == SCRUB_CURSOR_KEY {
-        self.cursor_puts.set(self.cursor_puts.get() + 1);
-      } else if key.as_str().starts_with(PART_KEY_PREFIX) {
-        self.part_puts.set(self.part_puts.get() + 1);
-      }
-      self.inner.put(key, data, cond).await
-    }
-
-    async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-      self.inner.get(key).await
-    }
-
-    async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-      self.inner.range_read(key, range).await
-    }
-
-    async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-      if let Some((pat, stop, hit)) = self.stop_on_head.borrow().as_ref()
-        && key.as_str().contains(pat.as_str())
-      {
-        hit.set(true);
-        stop.trigger();
-      }
-      self.inner.head(key).await
-    }
-
-    async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
-      self.inner.delete(key, cond).await
-    }
-
-    async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-      self.inner.list_page(req).await
-    }
-
-    async fn read_page(&self, req: ReadPageReq<'_>) -> ObjResult<ReadPage> {
-      self.inner.read_page(req).await
-    }
-
-    async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-      self.inner.fence_epoch(scope, epoch).await
-    }
-  }
-
-  impl ObjStreamStore for ScrubPutDrive {
-    type PinnedFile = UnsupportedPinned;
-
-    async fn put_stream<F: FnMut() -> Fut, Fut: Future<Output = ObjResult<Option<Vec<u8>>>>>(
-      &self,
-      init: StreamPutInit,
-      next_chunk: F,
-    ) -> ObjResult<ObjMeta> {
-      self.inner.put_stream(init, next_chunk).await
-    }
-
-    async fn get_stream<F: FnMut(Vec<u8>) -> Fut, Fut: Future<Output = ObjResult<()>>>(
-      &self,
-      req: StreamGetReq,
-      on_chunk: F,
-    ) -> ObjResult<u64> {
-      self.inner.get_stream(req, on_chunk).await
-    }
-  }
-
-  fn make_pool_cfg() -> (PoolCfg<ScrubPutDrive>, Vec<ScrubPutDrive>) {
-    let mut profile = single_drive_profile(4 * 4096);
-    profile.data_cnt = 4;
-    profile.parity_cnt = 2;
-    let drives: Vec<ScrubPutDrive> = (0..profile.total_cnt())
-      .map(|_| ScrubPutDrive::default())
-      .collect();
-    let drive_li = drives
-      .iter()
-      .enumerate()
-      .map(|(i, s)| DriveSpec::new(format!("w1-scrub-d{i}"), s.clone()))
-      .collect();
-    let cfg = PoolCfg::new(
-      PoolId(1),
-      profile,
-      1,
-      vec![ErasureSetCfg {
-        set_id: SetId(0),
-        drive_li,
-      }],
-    );
-    (cfg, drives)
+      obj.reset_counts();
+      clock.set(clock.get() + 100_000);
+      let _ = drive_safepoint_round_with_step(
+        &mgr,
+        &kv,
+        SafepointFloorMode::PureKvFallback,
+        clock.get(),
+        60_000,
+      )
+      .await?;
+      assert_eq!(obj.guard_puts.get(), 0);
+      Ok(())
+    }))
   }
 
   #[test]
-  fn wave1_ec_scrub_skips_none_to_none_and_clears_some_to_none() -> TestResult {
+  fn wave1_compact_sched_repeats_300s_sweep_after_first_sweep() -> TestResult {
     Runtime::new()?.block_on(Box::pin(async {
-      let meta = MemObjStore::new();
-      let (cfg, drives) = make_pool_cfg();
-      let pool = PoolCluster::open(meta.clone(), ClusterCfg::default(), vec![cfg.clone()]).await?;
+      let obj = TrackKvObj::default();
+      let clock = Rc::new(Cell::new(100_000_u64));
+      let shard_id = ShardId(704);
+      let (mgr, _epoch) = open_held_mgr(&obj, &clock, shard_id, false).await?;
+      let store = CompactionsStore::new(obj.clone(), scope_for_shard(shard_id))
+        .with_shard(shard_id)
+        .with_epoch(Epoch(1));
+      store
+        .update_gc_watermark(GcWatermark {
+          min_wal_seq: 1,
+          min_manifest_ver: 1,
+        })
+        .await?;
 
-      // Empty cluster + recovery sweep + multiple scrub rounds must produce 0 cursor/part writes.
-      let stop_empty = Shutdown::new();
-      let idle_cfg = ObjHealLoopCfg {
-        scrub_interval: Duration::from_millis(15),
-        startup_cooldown: Duration::ZERO,
-        scrub_batch: 16,
-        max_scrub_batch: 16,
-        ..ObjHealLoopCfg::default()
+      let matches = configure_cmd(Command::new("anydbd")).try_get_matches_from(["anydbd"])?;
+      let mut cfg = build_cfg(&matches, FileCfg::default())?;
+      cfg.node.compact_poll_ms = 10;
+      let sim_now = Rc::new(Cell::new(1_000_000_u64));
+      let stop = Shutdown::new();
+      let clock_fn = {
+        let sim = Rc::clone(&sim_now);
+        move || sim.get()
       };
-      let h_empty = spawn_ec_heal_loop_with_cfg(pool.clone(), &stop_empty, idle_cfg.clone())?;
-      pool.notify_recovery_sweep();
-      sleep(Duration::from_millis(100)).await;
-      stop_empty.trigger();
-      h_empty.await??;
+      let handle =
+        spawn_shard_compact_loop_with_clock(&cfg, obj.clone(), Rc::clone(&mgr), &stop, clock_fn)?;
 
-      let empty_cursor_puts: usize = drives.iter().map(|d| d.cursor_puts.get()).sum();
-      let empty_part_puts: usize = drives.iter().map(|d| d.part_puts.get()).sum();
-      assert_eq!(
-        empty_cursor_puts, 0,
-        "None -> None must skip scrub_cursor writes"
-      );
-      assert_eq!(empty_part_puts, 0, "empty cluster must skip part writes");
-
-      // Single-page healthy scrub must also produce 0 cursor/part writes.
-      let payload = vec![0x33_u8; 4 * 1024];
-      for idx in 0..6_u32 {
-        let key = ObjKey::parse(&format!("w1-scrub/item-{idx:02}"))?;
-        pool.put_ec(&key, &payload, PutCond::if_absent()).await?;
+      for _ in 0..40 {
+        sleep(Duration::from_millis(10)).await;
+        if obj.list_pages.get() > 0 {
+          break;
+        }
       }
-      for d in &drives {
-        d.reset_puts();
+      assert!(obj.list_pages.get() > 0, "initial 300s sweep must run");
+
+      obj.reset_counts();
+      sim_now.set(1_100_000);
+      sleep(Duration::from_millis(60)).await;
+      assert_eq!(obj.list_pages.get(), 0);
+      assert_eq!(obj.head_acmp_gets.get(), 0);
+
+      sim_now.set(1_300_001);
+      for _ in 0..80 {
+        sleep(Duration::from_millis(15)).await;
+        if obj.list_pages.get() > 0 {
+          break;
+        }
       }
-      let stop_one = Shutdown::new();
-      let h_one = spawn_ec_heal_loop_with_cfg(pool.clone(), &stop_one, idle_cfg.clone())?;
-      pool.notify_recovery_sweep();
-      sleep(Duration::from_millis(100)).await;
-      stop_one.trigger();
-      h_one.await??;
+      assert!(obj.list_pages.get() > 0, "second 300s sweep must run");
 
-      let one_cursor_puts: usize = drives.iter().map(|d| d.cursor_puts.get()).sum();
-      let one_part_puts: usize = drives.iter().map(|d| d.part_puts.get()).sum();
-      assert_eq!(
-        one_cursor_puts, 0,
-        "1-page healthy scrub (None -> None) must skip scrub_cursor writes"
-      );
-      assert_eq!(
-        one_part_puts, 0,
-        "1-page healthy scrub must skip part writes"
-      );
-
-      // Multi-page scrub paused mid-round persists Some(k), then clears Some(k) -> None on resume.
-      let pool2 =
-        PoolCluster::open_existing(meta.clone(), ClusterCfg::default(), vec![cfg.clone()]).await?;
-      let stop_mid = Shutdown::new();
-      let hit = Rc::new(Cell::new(false));
-      *drives[0].stop_on_head.borrow_mut() =
-        Some((String::from("item-02"), stop_mid.clone(), Rc::clone(&hit)));
-      let paged_cfg = ObjHealLoopCfg {
-        scrub_interval: Duration::from_millis(10),
-        scrub_batch: 2,
-        max_scrub_batch: 2,
-        ..ObjHealLoopCfg::default()
-      };
-      spawn_ec_heal_loop_with_cfg(pool2, &stop_mid, paged_cfg)?.await??;
-      *drives[0].stop_on_head.borrow_mut() = None;
-      assert!(hit.get(), "mid-round scrub must persist Some(cursor)");
-      let mid_cursor_puts: usize = drives.iter().map(|d| d.cursor_puts.get()).sum();
-      assert!(mid_cursor_puts > 0);
-
-      for d in &drives {
-        d.reset_puts();
+      obj.reset_counts();
+      sim_now.set(1_600_002);
+      for _ in 0..80 {
+        sleep(Duration::from_millis(15)).await;
+        if obj.list_pages.get() > 0 {
+          break;
+        }
       }
-      let pool3 = PoolCluster::open_existing(meta, ClusterCfg::default(), vec![cfg]).await?;
-      let stop_done = Shutdown::new();
-      let h_done = spawn_ec_heal_loop_with_cfg(pool3, &stop_done, idle_cfg)?;
-      sleep(Duration::from_millis(120)).await;
-      stop_done.trigger();
-      h_done.await??;
-
-      let clear_cursor_puts = drives[0].cursor_puts.get();
-      assert_eq!(
-        clear_cursor_puts, 1,
-        "Some(k) -> None must persist exactly once to clear scrub_cursor, then stay zero while idle"
+      stop.trigger();
+      let _ = handle.await;
+      assert!(
+        obj.list_pages.get() > 0,
+        "third 300s sweep must stay scheduled after prior 300s sweep"
       );
       Ok(())
     }))
   }
 }
+
+#[cfg(feature = "role-obj")]
+#[path = "wave1_idle_zero_write_test/obj_idle.rs"]
+mod obj_idle;
