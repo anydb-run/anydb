@@ -597,11 +597,19 @@ async fn maybe_compact_aborts_on_transient_drain_err_and_recovers() {
     sleep(Duration::from_millis(10)).await;
   }
   let lease_bytes = LeaseStateMachine::new().try_export_snapshot().unwrap();
-  let topo_bytes = vec![0x5A_u8; 128 * 1024];
+  // Use incompressible pattern so `icode::encode` stays > `max_snap_queue_bytes` (`32 KiB`).
+  let topo_bytes: Vec<u8> = (0usize..128 * 1024)
+    .map(|i| ((i.wrapping_mul(73) ^ (i >> 7).wrapping_mul(37)) & 0xFF) as u8)
+    .collect();
   let joint = icode::encode(&WireJointSnapshot {
     lease_bytes: lease_bytes.as_slice(),
     topo_bytes: topo_bytes.as_slice(),
   });
+  assert!(
+    joint.len() > 32 * 1024,
+    "encoded joint snapshot ({} B) must exceed inline budget to force spooling",
+    joint.len()
+  );
   n1.compact_through(Slot(64), joint.clone()).await.unwrap();
   n3.compact_through(Slot(64), joint).await.unwrap();
 
