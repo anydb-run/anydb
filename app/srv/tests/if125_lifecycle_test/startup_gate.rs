@@ -3,6 +3,7 @@ use core::time::Duration;
 use std::{
   env,
   os::fd::{FromRawFd, OwnedFd, RawFd},
+  thread::JoinHandle as ThreadJoinHandle,
 };
 use std::{
   error, fs,
@@ -11,7 +12,7 @@ use std::{
   os::unix::net::UnixStream as StdUnixStream,
   path::{Path, PathBuf},
   process,
-  thread::{Builder as ThreadBuilder, JoinHandle as ThreadJoinHandle, sleep as thread_sleep},
+  thread::{Builder as ThreadBuilder, sleep as thread_sleep},
   time::Instant,
 };
 
