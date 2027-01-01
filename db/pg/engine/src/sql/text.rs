@@ -4,6 +4,7 @@ use anydb_pg_parser::{
   AstArena, Distinct, Expr, Literal, Node, NodeList, SetExpr, Stmt, StmtId, TransactionKind,
 };
 use anydb_plan::{PlanIr, StmtKind};
+use pg_sql_lex::{Lexer, TokenKind};
 
 use super::*;
 
@@ -18,11 +19,19 @@ pub(super) fn strip_comment(sql: &str) -> Cow<'_, str> {
   anydb_pg_parser::strip_sql_comments(sql)
 }
 
+fn has_sql_tokens(text: &str) -> bool {
+  !text.is_empty()
+    && !matches!(
+      Lexer::new(text).next_token(),
+      Ok(token) if matches!(token.kind, TokenKind::Eof)
+    )
+}
+
 pub(super) fn split_statement(sql: &str) -> Vec<&str> {
   let mut out: Vec<&str> = util::split_top_level(sql, ';')
     .into_iter()
     .map(str::trim)
-    .filter(|text| !text.is_empty())
+    .filter(|text| has_sql_tokens(text))
     .collect();
   if out.is_empty() {
     out.push("");
@@ -371,4 +380,26 @@ pub(super) fn is_timeout_guc(key: &str) -> bool {
     key,
     GUC_STMT | GUC_TXN | GUC_LOCK | GUC_IDLE_SESSION | GUC_IDLE_TXN
   )
+}
+
+#[cfg(test)]
+mod tests {
+  use super::split_statement;
+
+  #[test]
+  fn split_statement_skips_comment_only_fragments() {
+    assert_eq!(split_statement(""), vec![""]);
+    assert_eq!(split_statement("   "), vec![""]);
+    assert_eq!(split_statement("-- only comment"), vec![""]);
+    assert_eq!(split_statement("/* only block */ ; -- line"), vec![""]);
+    assert_eq!(split_statement("SELECT 1; -- trailing"), vec!["SELECT 1"]);
+    assert_eq!(
+      split_statement("SELECT 1; /* c */ ; SELECT 2"),
+      vec!["SELECT 1", "SELECT 2"]
+    );
+    assert_eq!(
+      split_statement("SELECT 1; /* unterminated"),
+      vec!["SELECT 1", "/* unterminated"]
+    );
+  }
 }

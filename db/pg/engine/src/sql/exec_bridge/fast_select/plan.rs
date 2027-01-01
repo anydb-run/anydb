@@ -394,8 +394,7 @@ fn validate_pk_sort_keys(
       None => unwrap_same_family_col(ctx.plan, key.expr, ctx.meta, Some(ctx.projection))?,
     };
     let col_meta = ctx.meta.column(cid)?;
-    if !is_point_unique_key_type(col_meta.pg_type)
-      || !index_key_order_preserving(col_meta.pg_type)
+    if !is_point_unique_key_type(col_meta.pg_type) || !index_key_order_preserving(col_meta.pg_type)
     {
       return None;
     }
@@ -418,7 +417,12 @@ fn validate_pk_sort_keys(
     }
     sort_col_li.push(cid);
   }
-  if !ctx.pk_li.iter().take(sort_col_li.len()).eq(sort_col_li.iter()) {
+  if !ctx
+    .pk_li
+    .iter()
+    .take(sort_col_li.len())
+    .eq(sort_col_li.iter())
+  {
     return None;
   }
   first_desc

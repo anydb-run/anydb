@@ -181,7 +181,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
   ) -> PgResult<()> {
     let budget = req.budget;
     let abort = req.abort;
-    if let Err(diag) = pinned(|| self.acquire_statement_table_locks(parsed, stmt_id, budget)).await {
+    if let Err(diag) = pinned(|| self.acquire_statement_table_locks(parsed, stmt_id, budget)).await
+    {
       if self.txn.state == TransactionStatus::InTransaction {
         let _ = pinned(|| self.abort_statement()).await;
       }

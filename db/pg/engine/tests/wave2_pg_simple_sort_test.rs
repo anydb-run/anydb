@@ -160,7 +160,11 @@ fn simple_single_parse_weak_lock_skip_and_fallback_semantics() -> TestResult {
     )
     .await?;
     assert_eq!(
-      run_simple_tag(&mut sess, "INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, 'c')").await?,
+      run_simple_tag(
+        &mut sess,
+        "INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, 'c')"
+      )
+      .await?,
       "INSERT 0 3"
     );
     assert_eq!(
@@ -178,7 +182,8 @@ fn simple_single_parse_weak_lock_skip_and_fallback_semantics() -> TestResult {
     // table lock rows, and SYS_META_OBJ gets.
     metric.reset();
     for id in [1, 2, 3, 1] {
-      let rows = run_stream_rows(&mut sess, &format!("SELECT v FROM items WHERE id = {id}")).await?;
+      let rows =
+        run_stream_rows(&mut sess, &format!("SELECT v FROM items WHERE id = {id}")).await?;
       assert_eq!(rows.len(), 1);
     }
     assert_eq!(metric.begin_cnt.get(), 0);
@@ -193,7 +198,10 @@ fn simple_single_parse_weak_lock_skip_and_fallback_semantics() -> TestResult {
 
     // Single-statement GUC, transaction control, syntax error (42601), FailedTransaction (25P02),
     // and multi-statement execution remain intact.
-    assert_eq!(run_simple_tag(&mut sess, "SET TimeZone = 'UTC'").await?, "SET");
+    assert_eq!(
+      run_simple_tag(&mut sess, "SET TimeZone = 'UTC'").await?,
+      "SET"
+    );
     assert_eq!(
       run_stream_rows(&mut sess, "SHOW TimeZone").await?,
       vec![vec![String::from("UTC")]]
@@ -207,7 +215,9 @@ fn simple_single_parse_weak_lock_skip_and_fallback_semantics() -> TestResult {
     assert_eq!(syntax_err.sqlstate, "42601");
 
     assert_eq!(run_simple_tag(&mut sess, "BEGIN").await?, "BEGIN");
-    let _ = sess.execute_simple_stream("SELECT FROM", budget, &abort).await;
+    let _ = sess
+      .execute_simple_stream("SELECT FROM", budget, &abort)
+      .await;
     let failed_err = sess
       .execute_simple_stream("SELECT 1", budget, &abort)
       .await
@@ -218,10 +228,87 @@ fn simple_single_parse_weak_lock_skip_and_fallback_semantics() -> TestResult {
 
     let multi = map_pg(
       sess
-        .execute_simple("SELECT v FROM items WHERE id = 1; SELECT v FROM items WHERE id = 2", budget, &abort)
+        .execute_simple(
+          "SELECT v FROM items WHERE id = 1; SELECT v FROM items WHERE id = 2",
+          budget,
+          &abort,
+        )
         .await,
     )?;
     assert_eq!(multi.len(), 2);
+
+    // Trailing comment after semicolon must remain a single statement with no extra Command output.
+    let trailing_comment = map_pg(
+      sess
+        .execute_simple_stream("SELECT 1; -- trailing", budget, &abort)
+        .await,
+    )?;
+    match trailing_comment {
+      SimpleStreamStart::Buffered(out_li) => {
+        assert_eq!(out_li.len(), 1);
+        match &out_li[0] {
+          ExecOutput::RowSet(batch) => {
+            assert_eq!(batch.row_li.len(), 1);
+            assert_eq!(batch.row_li[0][0], Some(&b"1"[..]));
+          }
+          other => return Err(format!("expected RowSet, got {other:?}").into()),
+        }
+      }
+      SimpleStreamStart::Streaming { .. } => {
+        return Err("expected Buffered output for trailing comment query".into());
+      }
+    }
+
+    // Comment-only fragment between statements must be skipped without producing a blank Command.
+    let mid_comment = map_pg(
+      sess
+        .execute_simple_stream("SELECT 1; /* c */ ; SELECT 2", budget, &abort)
+        .await,
+    )?;
+    match mid_comment {
+      SimpleStreamStart::Buffered(out_li) => {
+        assert_eq!(out_li.len(), 2);
+        for (idx, expected) in [&b"1"[..], &b"2"[..]].into_iter().enumerate() {
+          match &out_li[idx] {
+            ExecOutput::RowSet(batch) => {
+              assert_eq!(batch.row_li.len(), 1);
+              assert_eq!(batch.row_li[0][0], Some(expected));
+            }
+            other => return Err(format!("expected RowSet[{idx}], got {other:?}").into()),
+          }
+        }
+      }
+      SimpleStreamStart::Streaming { .. } => {
+        return Err("expected Buffered output for multi-statement with comment".into());
+      }
+    }
+
+    // Comment-only input must resolve to a single empty command without syntax error.
+    let only_comment = map_pg(
+      sess
+        .execute_simple_stream("-- only comment", budget, &abort)
+        .await,
+    )?;
+    match only_comment {
+      SimpleStreamStart::Buffered(out_li) => {
+        assert_eq!(out_li.len(), 1);
+        match &out_li[0] {
+          ExecOutput::Command { cmd_tag } => assert!(cmd_tag.is_empty()),
+          other => return Err(format!("expected empty Command, got {other:?}").into()),
+        }
+      }
+      SimpleStreamStart::Streaming { .. } => {
+        return Err("expected Buffered output for comment-only query".into());
+      }
+    }
+
+    // Unterminated block comment after semicolon must not be dropped as trivia and must error 42601.
+    let unterminated_err = sess
+      .execute_simple_stream("SELECT 1; /* unterminated", budget, &abort)
+      .await
+      .err()
+      .ok_or("expected 42601 for unterminated block comment")?;
+    assert_eq!(unterminated_err.sqlstate, "42601");
 
     Ok(())
   }))

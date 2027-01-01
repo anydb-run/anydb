@@ -96,10 +96,17 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
 
   fn plan_scope_owned_with_epoch(&self, epoch: u64) -> PlanScope {
     let s = self.plan_scope_ref_with_epoch(epoch);
-    PlanScope::new(s.engine, s.epoch, s.org_id, s.db_id, s.role_id, s.bypass_rls)
-      .with_mode_bits(s.mode_bits)
-      .with_path(s.schema_path)
-      .with_time_zone(s.time_zone)
+    PlanScope::new(
+      s.engine,
+      s.epoch,
+      s.org_id,
+      s.db_id,
+      s.role_id,
+      s.bypass_rls,
+    )
+    .with_mode_bits(s.mode_bits)
+    .with_path(s.schema_path)
+    .with_time_zone(s.time_zone)
   }
 
   fn plan_key_with_epoch(
@@ -489,12 +496,17 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     req: PlanRunReq<'_>,
     literal_li_bound: bool,
   ) -> PgResult<()> {
-    let (sql, budget, abort, max_row, result_fmt_li) =
-      (req.sql, req.budget, req.abort, req.max_row, req.result_fmt_li);
+    let (sql, budget, abort, max_row, result_fmt_li) = (
+      req.sql,
+      req.budget,
+      req.abort,
+      req.max_row,
+      req.result_fmt_li,
+    );
     // Only an autocommit statement replays after a stale schema fence; an
     // explicit transaction must surface its own `40001`.
-    let retry_param_li =
-      (self.txn.state == TransactionStatus::Idle && !req.param_li.is_empty()).then(|| req.param_li.clone());
+    let retry_param_li = (self.txn.state == TransactionStatus::Idle && !req.param_li.is_empty())
+      .then(|| req.param_li.clone());
     let outcome = self.run_plan_cancellable(req).await;
     if outcome.is_err() && self.take_stale_schema_retry() {
       let catalog = pinned(|| self.refresh_stale_catalog(budget)).await?;
@@ -706,10 +718,15 @@ fn literal_param_type_allowed(literal_ty: SqlType, inferred_ty: SqlType) -> bool
       return false;
     };
     return match lit_elem {
-      T::Int8 => matches!(
-        elem_ty,
-        T::Int1 | T::Uint1 | T::Int2 | T::Uint2 | T::Int4 | T::Uint4 | T::Int8 | T::Uint8 | T::Oid | T::Float8 | T::Numeric
-      ),
+      T::Int8 => {
+        matches!(
+          elem_ty,
+          T::Int1 | T::Uint1 | T::Int2 | T::Uint2 | T::Int4 | T::Uint4
+        ) || matches!(
+          elem_ty,
+          T::Int8 | T::Uint8 | T::Oid | T::Float8 | T::Numeric
+        )
+      }
       T::Float8 => matches!(elem_ty, T::Float8 | T::Numeric),
       T::Text => elem_ty == T::Varchar || is_supported_literal_scalar(elem_ty),
       _ => false,
@@ -725,12 +742,16 @@ fn literal_param_type_allowed(literal_ty: SqlType, inferred_ty: SqlType) -> bool
 
 fn is_supported_literal_scalar(ty: SqlType) -> bool {
   use SqlType as T;
-  matches!(
+  let int = matches!(
     ty,
     T::Bool | T::Int1 | T::Uint1 | T::Int2 | T::Uint2 | T::Int4 | T::Uint4 | T::Int8 | T::Uint8
-      | T::Float4 | T::Float8 | T::Numeric | T::Text | T::Oid | T::Date | T::Timestamp
-      | T::TimestampTz | T::Time | T::TimeTz | T::Uuid
-  )
+  );
+  let num_txt = matches!(ty, T::Float4 | T::Float8 | T::Numeric | T::Text | T::Oid);
+  let dt_uuid = matches!(
+    ty,
+    T::Date | T::Timestamp | T::TimestampTz | T::Time | T::TimeTz | T::Uuid
+  );
+  int || num_txt || dt_uuid
 }
 
 /// Whether the live table layout adds, drops, renames or moves a table.

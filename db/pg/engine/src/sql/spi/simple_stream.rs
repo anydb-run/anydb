@@ -81,11 +81,7 @@ struct PreboundSimpleReq<'a> {
   abort: &'a AbortToken,
 }
 
-fn dml_target_could_be_view(
-  catalog: &EmbedCatalog,
-  arena: &AstArena<'_>,
-  stmt_id: StmtId,
-) -> bool {
+fn dml_target_could_be_view(catalog: &EmbedCatalog, arena: &AstArena<'_>, stmt_id: StmtId) -> bool {
   let relation = match arena.stmt(stmt_id) {
     Stmt::Insert(insert) => insert.relation,
     Stmt::Update(update) => update.relation,
@@ -375,7 +371,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     budget: TimeoutBudget,
   ) -> PgResult<ReboundPlan> {
     let catalog = pinned(|| self.refresh_stale_catalog(budget)).await?;
-    let (entry, literal_li) = self.bind_planned_parsed(&catalog, text, &[], Some((parsed, stmt_id)))?;
+    let (entry, literal_li) =
+      self.bind_planned_parsed(&catalog, text, &[], Some((parsed, stmt_id)))?;
     self.check_read_only_plan(&entry.plan)?;
     Ok((catalog, entry, literal_li))
   }
@@ -631,7 +628,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         Self::finish_execution(&engine, session_pid, timeout).await;
         return Err(self.remote_cancel_diag());
       }
-      let outcome = Box::pin(self.execute_simple_single_body(text, budget, abort, allow_stream)).await;
+      let outcome =
+        Box::pin(self.execute_simple_single_body(text, budget, abort, allow_stream)).await;
       match outcome {
         Ok(false) => {
           Self::finish_execution(&engine, session_pid, timeout).await;

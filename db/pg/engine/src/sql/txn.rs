@@ -123,10 +123,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       && prepared.can_fast_exec
       && self.engine.is_node_lease_live()
       && cached.as_ref().is_some_and(|entry| {
-        entry
-          .point_fast
-          .as_ref()
-          .is_some_and(|f| f.lock.is_none())
+        entry.point_fast.as_ref().is_some_and(|f| f.lock.is_none())
           && matches!(
             entry.plan.node(entry.plan.root()),
             Some(PlanNode::Project { .. } | PlanNode::Sort { .. } | PlanNode::Limit { .. })
