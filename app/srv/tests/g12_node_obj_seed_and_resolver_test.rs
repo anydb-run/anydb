@@ -25,7 +25,7 @@ use anydb_obj_disk::{DiskCfg, DiskObjStore};
 use anydb_obj_pool::{
   DriveLocator, PoolState, TopoDriveDesc, TopoPoolDesc, TopoSetDesc, single_drive_profile,
 };
-use anydb_obj_server::{ObjPeerConn, ObjRpcServer, PeerObjClient, PoolSlotHandle};
+use anydb_obj_server::{ObjPeerConn, ObjRpcServer, PeerObjClient, PoolSlotHandle, RemoteOnly};
 use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{
   EngineId, NetClass as SpiNetClass, NodeEndpoint, NodeEndpointSet, NodeId,
@@ -194,7 +194,7 @@ fn disconnected_peer_conn_from_endpoints_recovers_over_backup_bulk() -> TestRes 
     let conn = make_disconnected_peer_conn_from_endpoints(&eps, 0, None)?;
     assert!(conn.needs_reconnect() && conn.bulk_path_count() == 0 && conn.addr() == dead_primary);
 
-    let client: PeerObjClient<PlatDriver, _, PeerObjRpcConn> =
+    let client: PeerObjClient<PlatDriver, RemoteOnly, PeerObjRpcConn> =
       PeerObjClient::remote_conn_pool_reconnect(Rc::clone(&conn), Duration::from_secs(2));
     let key = ObjKey::parse("g12/disconn/k0").map_err(|err| err.to_string())?;
     assert!(
@@ -458,7 +458,7 @@ mod seed_and_topo_cases {
             .to_wire()
             .member_li
             .into_iter()
-            .map(WireTopoOp::UpsertMember)
+            .map(|entry| WireTopoOp::UpsertMember(entry.member))
             .collect();
           WireSyncResp::Deltas {
             ver,

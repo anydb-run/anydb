@@ -30,18 +30,9 @@ fn main() -> Result<()> {
   {
     // Bazel's `anydb_workerd_static` embeds Rust `std` (`rust_eh_personality`), and
     // Cargo does not propagate `rustc-link-arg` from dependency build scripts to downstream targets.
-    writeln!(
-      out,
-      "cargo:rustc-link-arg-bins=-Wl,--allow-multiple-definition"
-    )?;
-    writeln!(
-      out,
-      "cargo:rustc-link-arg-examples=-Wl,--allow-multiple-definition"
-    )?;
-    writeln!(
-      out,
-      "cargo:rustc-link-arg-tests=-Wl,--allow-multiple-definition"
-    )?;
+    // Use `cargo:rustc-link-arg` so `lib --test` unit test harnesses (not covered by
+    // `rustc-link-arg-tests`) as well as bins, examples, and integration tests all receive it.
+    writeln!(out, "cargo:rustc-link-arg=-Wl,--allow-multiple-definition")?;
   }
   if env::var_os("CARGO_FEATURE_WORKER_WORKERD").is_some() && target_os == Some(OsStr::new("macos"))
   {
