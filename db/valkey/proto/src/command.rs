@@ -101,7 +101,7 @@ impl<'a> CmdArgLi<'a> {
 
   /// Clears previous arguments and prepares slot storage for `expected` items.
   #[inline]
-  pub(crate) fn prepare_slots(&mut self, expected: usize) {
+  pub fn prepare_slots(&mut self, expected: usize) {
     self.clear();
     if expected > INLINE_SLOTS {
       let cap = expected.min(PREALLOC_CAP);
@@ -115,7 +115,7 @@ impl<'a> CmdArgLi<'a> {
   /// Appends one argument, spilling into the reusable overflow vector only when
   /// more than [`INLINE_SLOTS`] arguments are present.
   #[inline]
-  pub(crate) fn push(&mut self, arg: CmdArg<'a>) {
+  pub fn push(&mut self, arg: CmdArg<'a>) {
     if self.in_overflow {
       self.overflow.push(arg);
       return;

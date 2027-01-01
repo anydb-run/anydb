@@ -63,6 +63,35 @@ impl Session {
     sink: &mut ReplySink<'_>,
     abort: &AbortToken,
   ) -> proto::Result<PipelineOutcome> {
+    self
+      .exec_borrowed_argv_batch(
+        store,
+        meter,
+        argv_li.iter().map(|argv| argv.iter().map(Vec::as_slice)),
+        sink,
+        abort,
+      )
+      .await
+  }
+
+  /// Executes a batch of borrowed command argument sequences while reusing a single [`CmdArgLi`].
+  ///
+  /// Zero per-command `Vec<CmdArg<'_>>` allocations occur when each command fits within the
+  /// inline arity slots, and larger commands reuse the single overflow buffer retained by
+  /// [`CmdArgLi`].
+  pub async fn exec_borrowed_argv_batch<'a, K, const MANUAL: bool, I, A>(
+    &mut self,
+    store: &K,
+    meter: &Meter<MANUAL>,
+    argv_li: I,
+    sink: &mut ReplySink<'_>,
+    abort: &AbortToken,
+  ) -> proto::Result<PipelineOutcome>
+  where
+    K: KvStore,
+    I: IntoIterator<Item = A>,
+    A: IntoIterator<Item = &'a [u8]>,
+  {
     let start = sink.out.len();
     let now = if METERING_ENABLED { now_ms() } else { 0 };
     let mut batch_now = METERING_ENABLED.then_some(now);
@@ -73,22 +102,21 @@ impl Session {
     let limits = TxLimits::default();
     let mut read_bytes = 0_u64;
     let mut done_cnt = 0_usize;
+    let mut cmd = CmdArgLi::new();
 
     for argv in argv_li {
       if abort.check().is_err() {
         break;
       }
-      if argv.is_empty() {
+      let args_iter = argv.into_iter();
+      cmd.prepare_slots(args_iter.size_hint().0);
+      for arg in args_iter {
+        read_bytes = read_bytes.saturating_add(arg.len() as u64);
+        cmd.push(CmdArg::Borrowed(arg));
+      }
+      if cmd.is_empty() {
         continue;
       }
-      let borrowed: Vec<CmdArg<'_>> = argv
-        .iter()
-        .map(|arg| {
-          read_bytes = read_bytes.saturating_add(arg.len() as u64);
-          CmdArg::Borrowed(arg.as_slice())
-        })
-        .collect();
-      let cmd = CmdArgLi::from_arg_li(borrowed);
       let args = cmd.rest();
       let sub = args.first().map(CmdArg::as_bytes);
       let pre_resolved = match resolve_wire(cmd.name().unwrap_or_default(), sub, args.len()) {

@@ -1,8 +1,9 @@
 //! Object adapter builder, per-core generic worker host, and generic core wiring.
 
+#[cfg(feature = "role-sql")]
+use core::slice;
 use core::{
   cell::{Cell, RefCell},
-  slice,
   time::Duration,
 };
 use std::{
@@ -30,7 +31,7 @@ use ihash::{HashMap, HashMapExt};
 
 pub use super::gate::NoSqlHost;
 #[cfg(feature = "role-sql")]
-use super::valkey::{ValkeyCoreState, exec_valkey_pipeline};
+use super::valkey::{ValkeyCoreState, exec_valkey_pipeline, exec_valkey_raw_into};
 use super::{
   gate::{CommitTicket, HostOpGate, HostOpGuard, ScopedBindingGate, no_sql},
   s3_event::S3EventPayload,
@@ -519,6 +520,24 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ValkeyHost
     #[cfg(not(feature = "role-sql"))]
     {
       let _ = spec;
+      Err(WorkerErr::Db(Box::from("valkey binding requires role-sql")))
+    }
+  }
+
+  async fn valkey_exec_raw_into(
+    &self,
+    binding: &str,
+    req_frame: &[u8],
+    out: &mut Vec<u8>,
+  ) -> WorkerResult<()> {
+    let spec = self.active_valkey_map.borrow().resolve(binding)?.clone();
+    #[cfg(feature = "role-sql")]
+    {
+      exec_valkey_raw_into(&self.gate, &self.valkey_state, &spec, req_frame, out).await
+    }
+    #[cfg(not(feature = "role-sql"))]
+    {
+      let _ = (spec, req_frame, out);
       Err(WorkerErr::Db(Box::from("valkey binding requires role-sql")))
     }
   }

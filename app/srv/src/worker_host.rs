@@ -614,6 +614,18 @@ mod sql_host {
     ) -> WorkerResult<Vec<ValkeyValue>> {
       self.core.valkey_pipeline(binding, cmd_li).await
     }
+
+    async fn valkey_exec_raw_into(
+      &self,
+      binding: &str,
+      req_frame: &[u8],
+      out: &mut Vec<u8>,
+    ) -> WorkerResult<()> {
+      self
+        .core
+        .valkey_exec_raw_into(binding, req_frame, out)
+        .await
+    }
   }
 
   impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> EmailBinding
