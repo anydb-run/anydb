@@ -15,14 +15,14 @@ use hio::Runtime;
 
 use crate::common::{TestResult, test_ctx, test_err};
 
-pub(super) struct Client {
-  pub(super) rt: hio::Runtime,
+pub(crate) struct Client {
+  pub(crate) rt: hio::Runtime,
   stop: Shutdown,
   handle_li: Vec<ListenerHandle>,
 }
 
 impl Client {
-  pub(super) fn new(label: &str) -> TestResult<Self> {
+  pub(crate) fn new(label: &str) -> TestResult<Self> {
     let rt = Runtime::new().map_err(|err| test_err(label, err))?;
     Ok(Self {
       rt,
@@ -32,7 +32,7 @@ impl Client {
   }
 
   #[cfg(feature = "worker_workerd")]
-  pub(super) fn obj(&mut self, cfg: &DaemonCfg, roles: ResolvedRoles) -> TestResult<NodeObjStore> {
+  pub(crate) fn obj(&mut self, cfg: &DaemonCfg, roles: ResolvedRoles) -> TestResult<NodeObjStore> {
     let (obj, obj_li) = test_ctx(
       self
         .rt
@@ -46,7 +46,7 @@ impl Client {
     Ok(obj)
   }
 
-  pub(super) fn kv(
+  pub(crate) fn kv(
     &mut self,
     cfg: &DaemonCfg,
     roles: ResolvedRoles,
@@ -67,7 +67,7 @@ impl Client {
   }
 
   // Retain the stores until the last listener exits and release them on the same driver.
-  pub(super) fn drain<T>(self, stores: T) -> TestResult {
+  pub(crate) fn drain<T>(self, stores: T) -> TestResult {
     let Self {
       rt,
       stop,

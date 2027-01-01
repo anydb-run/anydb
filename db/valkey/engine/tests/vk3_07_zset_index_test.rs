@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, error::Error, rc::Rc};
 use anydb_base::{DatabaseId, OrgId, UserId, now_ms};
 use anydb_ddl::{VALKEY_SPACE_IDENTITY, ValkeyDbHead, valkey_gen_range, valkey_meta_key};
 use anydb_mock_kv::MemKvStore;
-use anydb_spi_kv::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp, push_unique_fence};
+use anydb_spi_kv::{KeyRange, KvBatch, KvStore, WriteCond, WriteItem, WriteOp, push_unique_fence};
 use anydb_valkey_engine::{
   Access, Meter, Session,
   replica::{GenerationTracker, Receiver, ReclaimCfg, reclaim_generation},
@@ -197,6 +197,32 @@ async fn seed_zset<K: KvStore>(store: &K, raw_key: &[u8], inst: u128, n: usize) 
   raw_put(store, mk, zset_head(0, inst, n as u64)).await
 }
 
+async fn scan_all<K: KvStore>(
+  store: &K,
+  mut lo: Vec<u8>,
+  hi: Vec<u8>,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Box<dyn Error>> {
+  let (mut out, mut batch) = (Vec::new(), KvBatch::new());
+  loop {
+    let range = KeyRange::forward(lo, hi.clone(), 1024);
+    let status = store.scan_into(&range, None, &mut batch, None).await?;
+    for (k, v) in batch.iter() {
+      out.push((k.to_vec(), v.to_vec()));
+    }
+    let Some((last, _)) = status
+      .has_more()
+      .then(|| batch.iter().next_back())
+      .flatten()
+    else {
+      return Ok(out);
+    };
+    lo = [last, &[0]].concat();
+    if !hi.is_empty() && lo >= hi {
+      return Ok(out);
+    }
+  }
+}
+
 async fn assert_bijection<K: KvStore>(store: &K, raw_key: &[u8]) -> TestResult {
   let mk = meta_key(raw_key);
   let Some(head_raw) = store.get(&mk, None, None).await? else {
@@ -210,29 +236,20 @@ async fn assert_bijection<K: KvStore>(store: &K, raw_key: &[u8]) -> TestResult {
   let len = u64::from_le_bytes(head_raw[25..33].try_into()?);
   let mp = subkey(&mk, ZSET_MEMBER_TAG, inst, &[]);
   let sp = subkey(&mk, ZSET_SCORE_TAG, inst, &[]);
-  let m_pairs = store
-    .scan(
-      &KeyRange::forward(mp.clone(), after_key(&mp), 10_000),
-      None,
-      None,
-    )
-    .await?;
-  let s_pairs = store
-    .scan(
-      &KeyRange::forward(sp.clone(), after_key(&sp), 10_000),
-      None,
-      None,
-    )
-    .await?;
+  let m_pairs = scan_all(store, mp.clone(), after_key(&mp)).await?;
+  let s_pairs = scan_all(store, sp.clone(), after_key(&sp)).await?;
   assert_eq!((m_pairs.len() as u64, s_pairs.len() as u64), (len, len));
   let mut want = Vec::with_capacity(m_pairs.len());
-  for pair in m_pairs {
-    let score = norm(f64::from_le_bytes(pair.val.as_slice().try_into()?));
+  for (m_key, m_val) in m_pairs {
+    let score = norm(f64::from_le_bytes(m_val.as_slice().try_into()?));
     assert!(!score.is_nan());
-    want.push(score_subkey(&mk, inst, score, &pair.key[mp.len()..]));
+    want.push(score_subkey(&mk, inst, score, &m_key[mp.len()..]));
   }
   want.sort();
-  assert_eq!(s_pairs.into_iter().map(|p| p.key).collect::<Vec<_>>(), want);
+  assert_eq!(
+    s_pairs.into_iter().map(|(k, _)| k).collect::<Vec<_>>(),
+    want
+  );
   TestResult::Ok(())
 }
 

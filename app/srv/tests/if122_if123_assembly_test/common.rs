@@ -65,7 +65,15 @@ pub(super) fn test_reject<T, E: Display>(res: Result<T, E>, what: &str) -> TestR
   }
 }
 
-#[cfg(feature = "role-consensus")]
+#[cfg(all(
+  feature = "role-obj",
+  feature = "role-kv",
+  feature = "role-consensus",
+  any(
+    feature = "worker_workerd",
+    all(feature = "role-sql", feature = "role-cron")
+  )
+))]
 pub(super) fn test_some<T>(opt: Option<T>, what: &str) -> TestResult<T> {
   opt.ok_or_else(|| test_err(what, "expected value"))
 }

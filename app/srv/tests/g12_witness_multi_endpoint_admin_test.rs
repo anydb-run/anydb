@@ -23,7 +23,7 @@ use anydb_net::Shutdown;
 use anydb_spi_type::{EngineId, MAX_NODE_ENDPOINTS};
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
-  error::Error as SrvError,
+  error::{Error as SrvError, Result as SrvResult},
   role::{CompiledRoleMask, NodeRole, validate_node_roles},
   server::{
     admin_uds::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse},
@@ -99,7 +99,7 @@ struct NodeCfgSpec<'a> {
 
 struct NodeProc {
   stop_tx: Option<CloseHandle<mpmc::Null>>,
-  handle: Option<JoinHandle<anydb_srv::error::Result<()>>>,
+  handle: Option<JoinHandle<SrvResult<()>>>,
 }
 
 impl NodeProc {
@@ -398,6 +398,8 @@ fn g12_http_and_uds_witness_multi_endpoint_status_validation_and_reconfig() -> T
     std_sleep(Duration::from_millis(50));
   }
   let http_st = http_st.ok_or("HTTP witness status did not become ready")?;
+  assert_eq!(http_st.self_id, 1);
+  assert!(!http_st.fenced);
   assert_eq!(http_st.local_addr, w1.to_string());
   assert_eq!(
     http_st.local_addr_li,
@@ -407,6 +409,8 @@ fn g12_http_and_uds_witness_multi_endpoint_status_validation_and_reconfig() -> T
   assert_eq!(http_st.member_epoch, 0);
 
   let uds_st1 = wait_uds_member(&d1.path().join("admin.sock"), &[1, 2, 3])?;
+  assert_eq!(uds_st1.self_id, 1);
+  assert!(!uds_st1.fenced);
   assert_eq!(uds_st1.local_addr, http_st.local_addr);
   assert_eq!(uds_st1.local_addr_li, http_st.local_addr_li);
   assert_eq!(uds_st1.term, http_st.term);
@@ -414,6 +418,8 @@ fn g12_http_and_uds_witness_multi_endpoint_status_validation_and_reconfig() -> T
   let _ = wait_uds_member(&d2.path().join("admin.sock"), &[1, 2, 3])?;
   let _ = wait_uds_member(&d3.path().join("admin.sock"), &[1, 2, 3])?;
   let uds_st4 = wait_uds_member(&d4.path().join("admin.sock"), &[1, 2, 3])?;
+  assert_eq!(uds_st4.self_id, 4);
+  assert!(!uds_st4.fenced);
   assert_eq!(uds_st4.local_addr_li, vec![w4.to_string()]);
 
   // Intercept empty, malformed, zero-id, and oversized HTTP payloads with 400.

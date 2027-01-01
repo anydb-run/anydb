@@ -109,6 +109,7 @@ pub(super) fn send_uds_init(sock: &Path) {
   assert!(resp.ok, "admin uds init failed: {:?}", resp.message);
 }
 
+#[cfg(all(feature = "role-obj", feature = "role-kv"))]
 pub(super) fn free_peer_port() -> u16 {
   use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 

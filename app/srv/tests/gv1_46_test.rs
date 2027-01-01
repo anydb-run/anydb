@@ -177,6 +177,14 @@ fn uds_roundtrip_wait(
   Ok((challenge, resp))
 }
 
+#[cfg(any(
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-worker",
+  feature = "role-cron",
+  feature = "dns",
+  feature = "mail_send"
+))]
 fn wait_uds_challenge_only(sock: &Path, handle: &JoinHandle<SrvResult<()>>) -> TestResult {
   let mut conn = None;
   for _ in 0..400 {

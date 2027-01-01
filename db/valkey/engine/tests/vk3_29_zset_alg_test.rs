@@ -3,7 +3,7 @@ use std::{error::Error, rc::Rc, str};
 use anydb_base::{DatabaseId, OrgId, UserId, now_ms};
 use anydb_ddl::{VALKEY_SPACE_IDENTITY, ValkeyDbHead, valkey_meta_key};
 use anydb_mock_kv::MemKvStore;
-use anydb_spi_kv::{KeyRange, KvPair, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_kv::{KeyRange, KvBatch, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_valkey_engine::{
   Access, Meter, Session,
   replica::{Checkpoint, Receiver},
@@ -218,6 +218,32 @@ fn sub_prefix(key: &[u8], tag: u8, instance: u128) -> Vec<u8> {
   p
 }
 
+async fn scan_all<K: KvStore>(
+  store: &K,
+  mut lo: Vec<u8>,
+  hi: Vec<u8>,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Box<dyn Error>> {
+  let (mut out, mut batch) = (Vec::new(), KvBatch::new());
+  loop {
+    let range = KeyRange::forward(lo, hi.clone(), 1024);
+    let status = store.scan_into(&range, None, &mut batch, None).await?;
+    for (k, v) in batch.iter() {
+      out.push((k.to_vec(), v.to_vec()));
+    }
+    let Some((last, _)) = status
+      .has_more()
+      .then(|| batch.iter().next_back())
+      .flatten()
+    else {
+      return Ok(out);
+    };
+    lo = [last, &[0]].concat();
+    if !hi.is_empty() && lo >= hi {
+      return Ok(out);
+    }
+  }
+}
+
 async fn assert_bijection<K: KvStore>(store: &K, raw_key: &[u8], expected_len: u64) -> TestResult {
   let key = meta_key(raw_key);
   let head = store.get(&key, None, None).await?.ok_or("missing head")?;
@@ -230,10 +256,9 @@ async fn assert_bijection<K: KvStore>(store: &K, raw_key: &[u8], expected_len: u
   );
 
   let mp = sub_prefix(&key, ZSET_MEMBER_TAG, instance);
-  let m_range = KeyRange::forward(mp.clone(), prefix_end(&mp), usize::MAX);
-  let m_rows = store.scan(&m_range, None, None).await?;
+  let m_rows = scan_all(store, mp.clone(), prefix_end(&mp)).await?;
   let mut scores: HashMap<Vec<u8>, u64> = HashMap::with_capacity(m_rows.len());
-  for KvPair { key: subkey, val } in m_rows {
+  for (subkey, val) in m_rows {
     let m = subkey.strip_prefix(mp.as_slice()).ok_or("bad mkey")?;
     let sc = f64::from_le_bytes(val.as_slice().try_into()?);
     assert!(!sc.is_nan() && !(sc == 0.0 && sc.is_sign_negative()));
@@ -241,13 +266,12 @@ async fn assert_bijection<K: KvStore>(store: &K, raw_key: &[u8], expected_len: u
   }
 
   let sp = sub_prefix(&key, ZSET_SCORE_TAG, instance);
-  let s_range = KeyRange::forward(sp.clone(), prefix_end(&sp), usize::MAX);
-  let s_rows = store.scan(&s_range, None, None).await?;
+  let s_rows = scan_all(store, sp.clone(), prefix_end(&sp)).await?;
   assert_eq!(
     (scores.len() as u64, s_rows.len() as u64),
     (expected_len, expected_len)
   );
-  for KvPair { key: subkey, val } in s_rows {
+  for (subkey, val) in s_rows {
     assert!(val.is_empty());
     let rest = subkey.strip_prefix(sp.as_slice()).ok_or("bad skey")?;
     let (sb, m) = rest.split_first_chunk::<8>().ok_or("short skey")?;
@@ -466,27 +490,20 @@ fn zintercard_early_stop_limit_and_errors() -> TestResult {
     zadd_many(&store, &mut s, b"p:a", &a).await?;
     sadd_many(&store, &mut s, b"p:s", &b).await?;
 
-    // Single unique source answers from header length with 0 scans.
-    stats.reset();
-    assert_cmds(&store, &mut s, &[("ZINTERCARD 1 p:a\r\n", ":50\r\n")]).await?;
-    assert_eq!((stats.metrics().scan_cnt, stats.metrics().get_cnt), (0, 1));
-    stats.reset();
-    assert_cmds(
-      &store,
-      &mut s,
-      &[("ZINTERCARD 2 p:a p:a LIMIT 3\r\n", ":3\r\n")],
-    )
-    .await?;
-    assert_eq!((stats.metrics().scan_cnt, stats.metrics().get_cnt), (0, 1));
-    // Mixed ZSET + SET stops early at LIMIT.
-    stats.reset();
-    assert_cmds(
-      &store,
-      &mut s,
-      &[("ZINTERCARD 2 p:a p:s LIMIT 3\r\n", ":3\r\n")],
-    )
-    .await?;
-    assert_eq!((stats.metrics().scan_cnt, stats.metrics().get_cnt), (1, 5));
+    // Single source reads header only (0 scans); mixed ZSET+SET stops at LIMIT.
+    for (cmd, want, exp) in [
+      ("ZINTERCARD 1 p:a\r\n", ":50\r\n", (0, 1)),
+      ("ZINTERCARD 2 p:a p:a LIMIT 3\r\n", ":3\r\n", (0, 1)),
+      ("ZINTERCARD 2 p:a p:s LIMIT 3\r\n", ":3\r\n", (1, 5)),
+    ] {
+      stats.reset();
+      assert_eq!(run(&store, &mut s, cmd).await?, want, "{cmd}");
+      assert_eq!(
+        (stats.metrics().scan_cnt, stats.metrics().get_cnt),
+        exp,
+        "{cmd}"
+      );
+    }
 
     assert_cmds(
       &store,
@@ -695,15 +712,10 @@ fn paged_scan_embedded_nul_resp3_and_replica_replay() -> TestResult {
 
     s.version = RespVersion::Resp3;
     run(&store, &mut s, "ZADD p:r1 1 x 2 y\r\nZADD p:r2 3 y\r\n").await?;
-    assert_cmds(
-      &store,
-      &mut s,
-      &[(
-        "ZINTER 2 p:r1 p:r2 WITHSCORES\r\n",
-        "*1\r\n*2\r\n$1\r\ny\r\n,5\r\n",
-      )],
-    )
-    .await?;
+    assert_eq!(
+      run(&store, &mut s, "ZINTER 2 p:r1 p:r2 WITHSCORES\r\n").await?,
+      "*1\r\n*2\r\n$1\r\ny\r\n,5\r\n"
+    );
 
     let org = OrgId::new(9);
     let mut rx = Receiver::open(&store, org).await?;
@@ -768,12 +780,10 @@ fn paged_scan_embedded_nul_resp3_and_replica_replay() -> TestResult {
         .is_err()
     );
     assert_eq!(Checkpoint::load(&store, org).await?, Some(committed));
-    assert_pairs(
-      &store,
-      &mut reader,
-      &[("ZRANGE u 0 -1 WITHSCORES\r\n", want_u)],
-    )
-    .await?;
+    assert_eq!(
+      run_pairs(&store, &mut reader, "ZRANGE u 0 -1 WITHSCORES\r\n").await?,
+      pair_strs(want_u)
+    );
     TestResult::Ok(())
   })
 }

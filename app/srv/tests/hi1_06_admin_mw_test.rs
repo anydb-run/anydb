@@ -3,6 +3,16 @@
 //! - route-differentiated `BearerAuthLayer` enforcement (`ADMIN` vs `DEPLOY` token);
 //! - direct `AbortToken` server shutdown with zero `ShutdownFlag` bridge tasks on bind failure.
 
+#![cfg(any(
+  feature = "role-sql",
+  feature = "role-kv",
+  feature = "role-s3",
+  feature = "role-worker",
+  feature = "role-cron",
+  feature = "dns",
+  feature = "mail_send"
+))]
+
 use core::{error::Error as CoreError, time::Duration};
 use std::{
   cell::RefCell,

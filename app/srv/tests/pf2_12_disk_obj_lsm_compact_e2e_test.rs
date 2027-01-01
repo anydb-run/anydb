@@ -30,7 +30,7 @@ use anydb_spi_cache::{
   AdmitDecision, BlockCache, BlockKey, BlockLoader, CacheHint, CachePayload, CacheResult, CacheStat,
 };
 use anydb_spi_cluster::{DriverErr, DriverResult, LeaseGrant, LeaseSpi};
-use anydb_spi_compact::{CompactScheduler, CompactionJobState, SstId};
+use anydb_spi_compact::{CompactionJobState, SstId};
 use anydb_spi_kv::WriteOp;
 use anydb_spi_obj::{ChecksumAlg, ObjErr, ObjStore};
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};

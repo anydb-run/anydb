@@ -1,5 +1,13 @@
 //! Regression tests for `GV1_48` Phase 2 splits and service config / witness wiring.
 
+#[cfg(any(
+  feature = "role-kv",
+  feature = "role-s3",
+  feature = "dns",
+  feature = "mail_send",
+  feature = "worker_workerd",
+  feature = "role-consensus"
+))]
 use std::{
   env, fs,
   path::{Path, PathBuf},
@@ -7,17 +15,34 @@ use std::{
   sync::atomic::{AtomicU64, Ordering},
 };
 
-use anydb_srv::{
-  config::{
-    CompactDirCfg, ConfDirCfg, ConfDirServicesCfg, CronDirCfg, ProtocolDirCfg, WorkerDirCfg,
-  },
-  service::PreloadedServices,
-};
-
+#[cfg(any(
+  feature = "role-kv",
+  feature = "role-s3",
+  feature = "dns",
+  feature = "mail_send",
+  feature = "worker_workerd",
+  feature = "role-consensus"
+))]
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(any(
+  feature = "role-kv",
+  feature = "role-s3",
+  feature = "dns",
+  feature = "mail_send",
+  feature = "worker_workerd",
+  feature = "role-consensus"
+))]
 struct TempDir(PathBuf);
 
+#[cfg(any(
+  feature = "role-kv",
+  feature = "role-s3",
+  feature = "dns",
+  feature = "mail_send",
+  feature = "worker_workerd",
+  feature = "role-consensus"
+))]
 impl TempDir {
   fn new(tag: &str) -> Self {
     let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -32,14 +57,35 @@ impl TempDir {
   }
 }
 
+#[cfg(any(
+  feature = "role-kv",
+  feature = "role-s3",
+  feature = "dns",
+  feature = "mail_send",
+  feature = "worker_workerd",
+  feature = "role-consensus"
+))]
 impl Drop for TempDir {
   fn drop(&mut self) {
     let _ = fs::remove_dir_all(&self.0);
   }
 }
 
+#[cfg(any(
+  feature = "role-kv",
+  feature = "role-s3",
+  feature = "dns",
+  feature = "mail_send",
+  feature = "worker_workerd"
+))]
 #[test]
 fn gv1_48_phase2_dir_types_and_preloaded_services_contracts() {
+  use anydb_srv::{
+    config::{
+      CompactDirCfg, ConfDirCfg, ConfDirServicesCfg, CronDirCfg, ProtocolDirCfg, WorkerDirCfg,
+    },
+    service::PreloadedServices,
+  };
   let tmp = TempDir::new("preloaded");
   let dir = tmp.path();
 

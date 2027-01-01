@@ -39,6 +39,7 @@ use anydb_spi_type::{
 };
 use anydb_srv::{
   config::{FileCfg, build_cfg, configure_cmd},
+  error::Result as SrvResult,
   role::{CompiledRoleMask, NodeRole, validate_node_roles},
   server::{
     ListenerHandle,
@@ -273,7 +274,7 @@ impl MockLeaseWitness {
   }
 
   async fn handle_topo(&self, method: u32, payload: &[u8]) -> RpcOut {
-    let enc_sync = |res: anydb_srv::error::Result<(u64, u32, TopoSnapshot)>, min_v: u64| match res {
+    let enc_sync = |res: SrvResult<(u64, u32, TopoSnapshot)>, min_v: u64| match res {
       Ok((ver, shard_count, _)) if min_v > 0 && ver <= min_v => {
         enc_msg(&WireSyncResp::Unchanged { ver, shard_count })
       }

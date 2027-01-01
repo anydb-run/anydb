@@ -2,28 +2,37 @@
 //! `dns.nt` / `mail.nt` / `forward_http_listen` cross-validation, implicit mail role
 //! handling, and zero leaked tasks when `bind_mail_http` fails to bind.
 
+use std::error;
+#[cfg(feature = "mail_send")]
 use std::{
-  env, error, fs,
+  env, fs,
   net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener},
   path::{Path, PathBuf},
   process,
   sync::atomic::{AtomicU64, Ordering},
 };
 
+#[cfg(feature = "mail_send")]
 use anydb_spi_type::EngineId;
+#[cfg(feature = "mail_send")]
+use anydb_srv::config::{DaemonCfg, build_cfg_from_dir};
+#[cfg(feature = "mail_send")]
+use anydb_srv::role::NodeRole;
 use anydb_srv::{
-  config::{DaemonCfg, FileCfg, build_cfg, build_cfg_from_dir, configure_cmd},
+  config::{FileCfg, build_cfg, configure_cmd},
   error::{Error, Result as SrvResult},
-  role::NodeRole,
 };
 use clap_args::clap::Command;
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 
+#[cfg(feature = "mail_send")]
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "mail_send")]
 struct TempDir(PathBuf);
 
+#[cfg(feature = "mail_send")]
 impl TempDir {
   fn new(tag: &str) -> TestResult<Self> {
     let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -38,12 +47,14 @@ impl TempDir {
   }
 }
 
+#[cfg(feature = "mail_send")]
 impl Drop for TempDir {
   fn drop(&mut self) {
     let _ = fs::remove_dir_all(&self.0);
   }
 }
 
+#[cfg(feature = "mail_send")]
 fn free_tcp_port() -> TestResult<u16> {
   let listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
   Ok(listener.local_addr()?.port())

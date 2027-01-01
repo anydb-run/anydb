@@ -48,6 +48,7 @@ use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 
 const TIMEOUT: Duration = Duration::from_secs(6);
 type TestRes = Result<(), Box<dyn Error>>;
+type SpawnedMemObjSrv = (SocketAddr, Rc<ObjRpcServer<PlatDriver, MemObjStore>>);
 
 thread_local! {
   static DIR_SEQ: Cell<u64> = const { Cell::new(0) };
@@ -110,7 +111,7 @@ fn spawn_mem_obj_srv(
   addr: SocketAddr,
   route: u8,
   backing: MemObjStore,
-) -> Result<(SocketAddr, Rc<ObjRpcServer<PlatDriver, MemObjStore>>), Box<dyn Error>> {
+) -> Result<SpawnedMemObjSrv, Box<dyn Error>> {
   let ep = server_ep(addr, route)?;
   let bound = ep.local_addr()?;
   let srv = Rc::new(ObjRpcServer::new(ep, backing));

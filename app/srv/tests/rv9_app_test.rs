@@ -653,6 +653,15 @@ fn rv9_04_pg_topology_cancel_plan_bounds_and_clean_sequential_error_recovery() {
   }
 }
 
+#[cfg(any(
+  feature = "role-sql",
+  feature = "role-kv",
+  feature = "role-s3",
+  feature = "role-worker",
+  feature = "role-cron",
+  feature = "dns",
+  feature = "mail_send"
+))]
 #[test]
 fn rv19_03_real_lease_plane_host_sweeps_disconnect_grace_on_idle_core() {
   use core::{
@@ -733,21 +742,18 @@ fn rv19_03_real_lease_plane_host_sweeps_disconnect_grace_on_idle_core() {
       .expect("acquire")
   }));
 
+  let poll_next = || exec.poll_step(64).expect("poll").next_user_deadline_ns;
   let stop = Shutdown::new();
   {
     let _enter = exec.enter();
     spawn_lease_renew_task(Rc::clone(&host), "pg", &stop);
   }
-  let step_idle = exec.poll_step(64).expect("poll idle");
-  assert_eq!(step_idle.next_user_deadline_ns, None);
+  assert_eq!(poll_next(), None);
   assert_eq!((host.lease_cnt(), host.pending_grace_cnt()), (1, 0));
 
   driver.advance_clock(Duration::from_secs(30));
   plane.set_lease_clock_ms(Some(31_000));
-  assert_eq!(
-    exec.poll_step(64).expect("poll 30s").next_user_deadline_ns,
-    None
-  );
+  assert_eq!(poll_next(), None);
   assert_eq!(host.lease_cnt(), 1);
 
   {
@@ -761,11 +767,7 @@ fn rv19_03_real_lease_plane_host_sweeps_disconnect_grace_on_idle_core() {
   }
   assert_eq!(host.pending_grace_cnt(), 1);
 
-  let grace_deadline = exec
-    .poll_step(64)
-    .expect("poll grace armed")
-    .next_user_deadline_ns
-    .expect("real LeasePlaneHost must wake on enqueue and arm grace sweep timer");
+  let grace_deadline = poll_next().expect("real LeasePlaneHost must wake on enqueue");
   assert!(
     (31_200_000_000..=31_350_000_000).contains(&grace_deadline),
     "unexpected 250ms grace sweep timer deadline: {grace_deadline}"
@@ -774,12 +776,12 @@ fn rv19_03_real_lease_plane_host_sweeps_disconnect_grace_on_idle_core() {
 
   driver.advance_clock(Duration::from_millis(250));
   plane.set_lease_clock_ms(Some(31_250));
-  let step_drained = exec.poll_step(64).expect("poll drained");
+  let drained = poll_next();
   assert_eq!((host.pending_grace_cnt(), host.lease_cnt()), (0, 0));
-  assert_eq!(step_drained.next_user_deadline_ns, None);
+  assert_eq!(drained, None);
 
   stop.trigger();
-  let _ = exec.poll_step(64).expect("poll stop");
+  let _ = poll_next();
 }
 
 #[cfg(feature = "role-sql")]

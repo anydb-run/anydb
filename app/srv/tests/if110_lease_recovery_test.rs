@@ -4,7 +4,12 @@ use anydb_spi_tenant::EngineHub;
 use anydb_spi_type::EngineId;
 use anydb_srv::server::engine_hub::node_engine_hub;
 
-#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
+#[cfg(all(
+  feature = "role-obj",
+  feature = "role-kv",
+  feature = "role-consensus",
+  any(feature = "role-sql", feature = "role-s3")
+))]
 mod shared {
   use std::{
     env, fs,

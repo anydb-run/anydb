@@ -2,6 +2,16 @@
 //! strict X.509 month-day/leap-year checks, zero task leaks on bind failure,
 //! and shared Bearer authentication across admin endpoints.
 
+#![cfg(any(
+  feature = "role-sql",
+  feature = "role-kv",
+  feature = "role-s3",
+  feature = "role-worker",
+  feature = "role-cron",
+  feature = "dns",
+  feature = "mail_send"
+))]
+
 use core::{cell::Cell, error::Error as CoreError, time::Duration};
 use std::{
   cell::RefCell,
