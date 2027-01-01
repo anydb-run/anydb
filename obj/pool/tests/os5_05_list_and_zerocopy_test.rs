@@ -759,6 +759,7 @@ fn os5_02_direct_vs_fallback_real_bytes_and_unlinked_pin_across_rounds() -> Test
       else {
         return Err("expected Direct probe on reopened 1+0 Raw".into());
       };
+      assert_eq!(len as usize, raw_96k.len());
       assert_eq!(
         read_pinned_std(&pinned, file_offset, 4096)?,
         raw_96k[..4096]
