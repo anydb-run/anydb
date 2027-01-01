@@ -340,7 +340,7 @@ mod scratch_reuse_tests {
     ))))
   }
 
-  fn coalesce_col_expr(col: u16, fallback: i64) -> Result<ScalarExpr, Box<dyn error::Error>> {
+  fn coalesce_col_expr(col: u32, fallback: i64) -> Result<ScalarExpr, Box<dyn error::Error>> {
     let int_ty = ExprTy {
       sql_type: SqlType::Int8,
       nullable: true,
@@ -367,8 +367,8 @@ mod scratch_reuse_tests {
   }
 
   fn residual_col_lt_expr(
-    left_col: u16,
-    right_col: u16,
+    left_col: u32,
+    right_col: u32,
   ) -> Result<Predicate, Box<dyn error::Error>> {
     let int_ty = ExprTy {
       sql_type: SqlType::Int8,
@@ -674,7 +674,7 @@ mod scratch_reuse_tests {
         JoinKind::Semi,
         many_build.clone(),
         vec![many_probe.clone()],
-        ty2,
+        ty2.clone(),
       )));
       assert_eq!(collect(&mut batched_semi).await?.len(), 550);
       let mut batched_left = PhysExec::HashJoin(Box::new(run_join(

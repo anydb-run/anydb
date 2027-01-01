@@ -488,9 +488,15 @@ fn deep_expression_preserves_col_slot_and_sys_bounds() -> TestResult {
 
   fn build_deep_plan(sys_at_top: bool) -> Result<(PlanIr, ExprId), Box<dyn error::Error>> {
     let mut plan = PlanIr::new();
-    plan.slot_li.push(Slot::Literal(BoundValue::Int8(1)));
-    plan.slot_li.push(Slot::Literal(BoundValue::Int8(2)));
-    plan.slot_li.push(Slot::Literal(BoundValue::Int8(3)));
+    plan
+      .slot_li
+      .push(Slot::Literal(BoundValue::Numeric(String::from("1"))));
+    plan
+      .slot_li
+      .push(Slot::Literal(BoundValue::Numeric(String::from("2"))));
+    plan
+      .slot_li
+      .push(Slot::Literal(BoundValue::Numeric(String::from("3"))));
     plan.slot_li.push(Slot::Param(0));
 
     let bool_ty = ExprTy {
