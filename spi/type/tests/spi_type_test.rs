@@ -401,6 +401,75 @@ fn keyspace_id_layout_and_codec_contracts() {
     Err(TypeErr::InvalidValue(_))
   ));
   assert_eq!(colocation_shard_slice(b"s\x05abc"), Err(TypeErr::Truncated));
+
+  // Valkey meta, collection subkey, and expiry index keys share the 8-byte hash anchor.
+  let hash8 = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+  let mut db_head = Vec::with_capacity(26);
+  db_head.push(b'v');
+  db_head.extend_from_slice(&42_u64.to_be_bytes());
+  db_head.extend_from_slice(&1_u64.to_be_bytes());
+  db_head.push(0);
+  db_head.extend_from_slice(&0_u64.to_be_bytes());
+
+  let mut meta_key = db_head.clone();
+  meta_key.push(b'M');
+  meta_key.extend_from_slice(&hash8);
+  meta_key.extend_from_slice(b"user:{1}:k");
+
+  let mut subkey = meta_key.clone();
+  subkey.push(b'H');
+  subkey.extend_from_slice(&99_u128.to_le_bytes());
+  subkey.extend_from_slice(b"field1");
+
+  let ts = 1_700_000_012_345_u64;
+  let bucket = ts / 1_000;
+  let mut index_key = db_head.clone();
+  index_key.push(b'X');
+  index_key.extend_from_slice(&bucket.to_be_bytes());
+  index_key.extend_from_slice(&ts.to_be_bytes());
+  index_key.extend_from_slice(&hash8);
+  index_key.extend_from_slice(b"user:{1}:k");
+
+  assert_eq!(colocation_shard_slice(&meta_key).expect("meta"), &hash8);
+  assert_eq!(colocation_shard_slice(&subkey).expect("subkey"), &hash8);
+  assert_eq!(colocation_shard_slice(&index_key).expect("index"), &hash8);
+
+  // Empty raw_key (`len == 0`) still aligns meta and expiry index keys.
+  let mut empty_meta = db_head.clone();
+  empty_meta.push(b'M');
+  empty_meta.extend_from_slice(&hash8);
+  let mut empty_idx = db_head.clone();
+  empty_idx.push(b'X');
+  empty_idx.extend_from_slice(&bucket.to_be_bytes());
+  empty_idx.extend_from_slice(&ts.to_be_bytes());
+  empty_idx.extend_from_slice(&hash8);
+  assert_eq!(
+    colocation_shard_slice(&empty_meta).expect("empty meta"),
+    &hash8
+  );
+  assert_eq!(
+    colocation_shard_slice(&empty_idx).expect("empty idx"),
+    &hash8
+  );
+
+  // Legacy/non-Valkey keys starting with b'v' fall back to full key slice without error.
+  assert_eq!(
+    colocation_shard_slice(b"valkey_legacy_short").expect("short"),
+    b"valkey_legacy_short"
+  );
+  let mut version_key = db_head.clone();
+  version_key.push(b'V');
+  version_key.extend_from_slice(&1_u64.to_be_bytes());
+  assert_eq!(
+    colocation_shard_slice(&version_key).expect("version"),
+    version_key.as_slice()
+  );
+  let mut bad_bucket_idx = index_key.clone();
+  bad_bucket_idx[27] ^= 0xff;
+  assert_eq!(
+    colocation_shard_slice(&bad_bucket_idx).expect("bad bucket fallback"),
+    bad_bucket_idx.as_slice()
+  );
 }
 
 #[test]

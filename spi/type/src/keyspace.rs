@@ -346,12 +346,79 @@ impl KeyspaceCodec {
 /// Tag byte marking a colocated shard-prefixed key (`b's' || u8(len) || shard || rest`).
 pub const COLOCATION_KEY_TAG: u8 = b's';
 
+const VALKEY_KEY_TAG: u8 = b'v';
+const VALKEY_DB_HEAD_LEN: usize = 26;
+const VALKEY_SPACE_IDENTITY: u8 = 0;
+const VALKEY_SPACE_ROTATION: u8 = 1;
+const VALKEY_META_TAG: u8 = b'M';
+const VALKEY_EXPIRE_INDEX_TAG: u8 = b'X';
+const VALKEY_HASH_LEN: usize = 8;
+const VALKEY_META_HASH_START: usize = VALKEY_DB_HEAD_LEN + 1;
+const VALKEY_META_HASH_END: usize = VALKEY_META_HASH_START + VALKEY_HASH_LEN;
+const VALKEY_EXPIRE_BUCKET_START: usize = VALKEY_DB_HEAD_LEN + 1;
+const VALKEY_EXPIRE_TS_START: usize = VALKEY_EXPIRE_BUCKET_START + 8;
+const VALKEY_EXPIRE_HASH_START: usize = VALKEY_EXPIRE_TS_START + 8;
+const VALKEY_EXPIRE_HASH_END: usize = VALKEY_EXPIRE_HASH_START + VALKEY_HASH_LEN;
+const VALKEY_EXPIRE_BUCKET_MS: u64 = 1_000;
+
+/// Extracts the shared `fnv1a64(raw_key)` routing anchor from Valkey metadata,
+/// collection subkey, and expiry index keys without changing physical key bytes.
+///
+/// Both `v{org}{gen}{space}{db}M{hash8}{raw_key}[subkey...]` and
+/// `v{org}{gen}{space}{db}X{bucket8}{expire_at_ms8}{hash8}{raw_key}` store the
+/// same 8-byte key hash, so colocating on that anchor keeps single-key TTL
+/// mutations and collection subkeys on one shard for 1PC while preserving the
+/// physical lexicographic order of `M..N` and `X..Y` range scans.
+///
+/// Returns `None` for non-Valkey or legacy keys that happen to start with `b'v'`.
+#[inline]
+fn valkey_colocation_shard_slice(key: &[u8]) -> Option<&[u8]> {
+  if key.len() < VALKEY_META_HASH_START || key[0] != VALKEY_KEY_TAG {
+    return None;
+  }
+  let org_bytes: [u8; 8] = key[1..9].try_into().ok()?;
+  if u64::from_be_bytes(org_bytes) == 0 {
+    return None;
+  }
+  let space = key[17];
+  if space != VALKEY_SPACE_IDENTITY && space != VALKEY_SPACE_ROTATION {
+    return None;
+  }
+  match key[VALKEY_DB_HEAD_LEN] {
+    VALKEY_META_TAG => key.get(VALKEY_META_HASH_START..VALKEY_META_HASH_END),
+    VALKEY_EXPIRE_INDEX_TAG => {
+      let hash = key.get(VALKEY_EXPIRE_HASH_START..VALKEY_EXPIRE_HASH_END)?;
+      let bucket_bytes: [u8; 8] = key[VALKEY_EXPIRE_BUCKET_START..VALKEY_EXPIRE_TS_START]
+        .try_into()
+        .ok()?;
+      let ts_bytes: [u8; 8] = key[VALKEY_EXPIRE_TS_START..VALKEY_EXPIRE_HASH_START]
+        .try_into()
+        .ok()?;
+      let bucket = u64::from_be_bytes(bucket_bytes);
+      let expire_at_ms = u64::from_be_bytes(ts_bytes);
+      if expire_at_ms == 0
+        || expire_at_ms > i64::MAX as u64
+        || bucket != expire_at_ms / VALKEY_EXPIRE_BUCKET_MS
+      {
+        return None;
+      }
+      Some(hash)
+    }
+    _ => None,
+  }
+}
+
 /// Extracts the routing slice from `key`.
 ///
 /// Keys starting with `b's'` follow `b's' || u8(len) || shard || rest` and route
-/// strictly by `&key[2..2 + len]`. All other keys route by the full key slice.
+/// strictly by `&key[2..2 + len]`. Valkey metadata, collection subkeys, and
+/// expiry index keys route by their shared `fnv1a64(raw_key)` anchor slice.
+/// All other keys route by the full key slice.
 #[inline]
 pub fn colocation_shard_slice(key: &[u8]) -> TypeResult<&[u8]> {
+  if let Some(valkey_anchor) = valkey_colocation_shard_slice(key) {
+    return Ok(valkey_anchor);
+  }
   if key.first() != Some(&COLOCATION_KEY_TAG) {
     return Ok(key);
   }

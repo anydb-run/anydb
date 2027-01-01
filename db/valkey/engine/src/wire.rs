@@ -15,13 +15,14 @@ use hio::{
   select,
   tcp::{TcpListener, TcpStream},
   time::sleep,
+  r#trait::ReclaimHook,
   try_spawn_local,
 };
 use hio_buf::{BufPool, LocalBufMut, PooledBuf, SizeClass};
 use hio_sync::{AbortToken, Semaphore};
 
 use crate::{
-  ExecIo, Meter, ReplySink, ScanCursors, Session,
+  ExecIo, Meter, OUTPUT_WATERMARK, ReplySink, ScanCursors, Session,
   blocking::WaiterHub,
   cmd::{
     ConnClass, ResolveErr, ResolvedCmd, WireRoute,
@@ -60,12 +61,40 @@ enum WireStep {
 const MAX_PENDING: usize = 16 * 1024 * 1024;
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 1024;
+const MAX_PIPELINE_BATCH: usize = 128;
+const MAX_RETAINED_BUF_CAP: usize = 64 * 1024;
 const REFRESH: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const OVERSIZE_ERR: &[u8] = b"ERR response exceeds output limit";
 
 thread_local! {
   static READ_POOL: BufPool = BufPool::new();
+}
+
+#[inline]
+fn shrink_vec_buf(buf: &mut Vec<u8>) {
+  if buf.capacity() > MAX_RETAINED_BUF_CAP && buf.len() <= MAX_RETAINED_BUF_CAP {
+    if buf.is_empty() {
+      *buf = Vec::new();
+    } else {
+      buf.shrink_to(MAX_RETAINED_BUF_CAP);
+    }
+  }
+}
+
+#[inline]
+fn shrink_out_buf(out: &mut LocalBufMut) {
+  if out.is_empty() && out.cap() > MAX_RETAINED_BUF_CAP {
+    *out = LocalBufMut::new();
+  }
+}
+
+pub(super) fn trim_read_pool(now_ns: u64) {
+  READ_POOL.with(|pool| pool.on_reclaim(now_ns));
+}
+
+pub(super) fn has_read_pool_reclaim() -> bool {
+  READ_POOL.with(ReclaimHook::has_reclaim)
 }
 
 /// Effective transport policy of one connection.
@@ -230,6 +259,7 @@ async fn flush_out<S: AsyncWriteRent>(
   };
   written.ok()?;
   out.clear();
+  shrink_out_buf(&mut out);
   Some(out)
 }
 
@@ -278,6 +308,7 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
   let mut out = LocalBufMut::new();
   let mut usage = MeteredUsage::new(&ctx.meter);
   let mut cursor = RequestCursor::new();
+  let mut pending_ready = false;
   loop {
     if !drain_pushes(login.as_ref(), &mut out, &mut usage) {
       usage.settle();
@@ -287,41 +318,49 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
       usage.settle();
       out = flush_out(&mut stream, out, ctx.io_timeout).await?;
     }
-    let read_res = match login.as_ref() {
-      Some(active) => match select(
-        read_chunk(&mut stream, input, ctx.io_timeout),
-        select(active.sub.notified(), active.tracking.notified()),
-      )
-      .await
-      {
-        Either::Left(res) => res,
-        Either::Right(_) => {
-          // `hio::select` drops the interrupted `read_chunk`; its `PooledBuf`
-          // returns to `READ_POOL` on drop/cancellation without freeing memory.
-          input = pool.alloc(SizeClass::K16);
-          continue;
-        }
-      },
-      None => read_chunk(&mut stream, input, ctx.io_timeout).await,
-    };
-    let (n, buf) = read_res?;
-    input = buf;
-    if n == 0 {
-      return Some(());
-    }
-    let raw = if pending.is_empty() {
-      &input[..n]
-    } else {
-      if pending.len() + n > MAX_PENDING {
-        return None;
-      }
-      pending.extend_from_slice(&input[..n]);
+    let mut n = 0_usize;
+    let raw = if pending_ready {
+      pending_ready = false;
       pending.as_slice()
+    } else {
+      let read_res = match login.as_ref() {
+        Some(active) => match select(
+          read_chunk(&mut stream, input, ctx.io_timeout),
+          select(active.sub.notified(), active.tracking.notified()),
+        )
+        .await
+        {
+          Either::Left(res) => res,
+          Either::Right(_) => {
+            // `hio::select` drops the interrupted `read_chunk`; its `PooledBuf`
+            // returns to `READ_POOL` on drop/cancellation without freeing memory.
+            input = pool.alloc(SizeClass::K16);
+            continue;
+          }
+        },
+        None => read_chunk(&mut stream, input, ctx.io_timeout).await,
+      };
+      let (read_n, buf) = read_res?;
+      input = buf;
+      if read_n == 0 {
+        return Some(());
+      }
+      n = read_n;
+      if pending.is_empty() {
+        &input[..n]
+      } else {
+        if pending.len() + n > MAX_PENDING {
+          return None;
+        }
+        pending.extend_from_slice(&input[..n]);
+        pending.as_slice()
+      }
     };
     let mut consumed = 0;
     let mut close_after_flush = false;
     let mut needs_maintain = true;
     let mut batch_now = None;
+    let mut frames_in_batch = 0_usize;
     {
       let mut decoder = RequestDecoder::new(raw);
       let mut cmd = CmdArgLi::new();
@@ -333,11 +372,9 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
           usage.settle();
           return None;
         }
-        if out.len() >= super::OUTPUT_WATERMARK {
-          usage.settle();
-          out = flush_out(&mut stream, out, ctx.io_timeout).await?;
-          needs_maintain = true;
-          batch_now = None;
+        if frames_in_batch >= MAX_PIPELINE_BATCH || out.len() >= OUTPUT_WATERMARK {
+          pending_ready = true;
+          break;
         }
         if needs_maintain || ctx.refresh.is_zero() {
           if !maintain_login(ctx, &mut login, &mut usage, policy).await {
@@ -362,6 +399,7 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
         }
         let end = decoder.position();
         consumed = end;
+        frames_in_batch += 1;
         let read_len = (end - start) as u64;
         if cmd.is_empty() {
           if let Some(current) = login.as_ref() {
@@ -534,6 +572,8 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
     } else {
       pending.drain(..pending.len() - remaining);
     }
+    shrink_vec_buf(&mut pending);
+    shrink_vec_buf(&mut key_scratch);
     if !out.is_empty() {
       out = flush_out(&mut stream, out, ctx.io_timeout).await?;
     }

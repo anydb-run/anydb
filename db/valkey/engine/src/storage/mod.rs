@@ -386,7 +386,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
   ) -> Result<Reply> {
     let op = StorageOp::from_id(desc.id).ok_or(UNSUPPORTED)?;
     let write = desc.flags.is_write();
-    if matches!(op, StorageOp::Mset) && !args.len().is_multiple_of(2) {
+    if matches!(op, StorageOp::Mset) && (args.is_empty() || !args.len().is_multiple_of(2)) {
       return Err(SYNTAX);
     }
     match desc.keys {

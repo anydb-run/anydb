@@ -27,6 +27,9 @@ use crate::{
   tracking::TrackingHandle,
 };
 
+#[path = "session_exec_fast_batch.rs"]
+mod batch;
+
 const META_KEY_HEADER_LEN: usize = VALKEY_META_PREFIX_LEN + 8;
 const KEY_STACK_CAP: usize = 256;
 const MAX_KEY_SCRATCH: usize = 4096;
@@ -119,6 +122,19 @@ fn write_meta_key(dst: &mut [u8], head: ValkeyDbHead, raw: &[u8]) -> Option<()> 
   hash_slot.copy_from_slice(&fnv1a64(raw).to_be_bytes());
   key_slot.get_mut(..raw.len())?.copy_from_slice(raw);
   Some(())
+}
+
+#[inline]
+fn write_meta_vec_append(scratch: &mut Vec<u8>, head: ValkeyDbHead, raw: &[u8]) -> Result<()> {
+  let total_len = META_KEY_HEADER_LEN
+    .checked_add(raw.len())
+    .ok_or(Failure::Storage)?;
+  scratch.reserve(total_len);
+  scratch.extend_from_slice(&head.encode());
+  scratch.push(VALKEY_META_TAG);
+  scratch.extend_from_slice(&fnv1a64(raw).to_be_bytes());
+  scratch.extend_from_slice(raw);
+  Ok(())
 }
 
 #[inline]
@@ -291,6 +307,11 @@ pub(super) async fn try_execute<K: KvStore>(
       exec_get(session, store, args, head, io).await?;
       Ok(FastOutcome::Done)
     }
+    CmdId::Mget => {
+      batch::exec_mget(session, store, args, head, io).await?;
+      Ok(FastOutcome::Done)
+    }
+    CmdId::Mset => batch::exec_mset(session, store, args, head, io).await,
     CmdId::Exists => match args {
       [key_arg] => {
         exec_exists(session, store, key_arg.as_bytes(), head, io).await?;

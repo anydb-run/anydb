@@ -10,10 +10,12 @@ use anydb_spi_type::EngineId;
 use anydb_usage::{KvUsageStore, boot_epoch_from, channel_pair};
 use anydb_usage_worker::FLUSH_INTERVAL_MS;
 use hio::{
-  Either,
+  Either, ReclaimId,
   buf::{AsyncReadRent, AsyncWriteRent},
   select,
-  time::sleep,
+  time::{sleep, try_now_ns},
+  r#trait::ReclaimHook,
+  try_register_reclaim, unregister_reclaim,
 };
 use hio_sync::{AbortSource, Semaphore};
 
@@ -64,6 +66,31 @@ impl Drop for MeteredUsage<'_> {
   }
 }
 
+struct ReadPoolReclaim;
+
+impl ReclaimHook for ReadPoolReclaim {
+  fn on_reclaim(&self, now_ns: u64) {
+    super::trim_read_pool(now_ns);
+  }
+
+  fn has_reclaim(&self) -> bool {
+    super::has_read_pool_reclaim()
+  }
+}
+
+struct ReclaimGuard(Option<ReclaimId>);
+
+impl Drop for ReclaimGuard {
+  fn drop(&mut self) {
+    if let Some(id) = self.0.take() {
+      let _ = unregister_reclaim(id);
+    }
+    if let Some(now_ns) = try_now_ns() {
+      super::trim_read_pool(now_ns);
+    }
+  }
+}
+
 pub(super) async fn run_serve<P, K, A, S>(setup: ServeSetup<P, K, A>) -> Result<(), String>
 where
   P: TenantPlaneSpi + 'static,
@@ -93,6 +120,7 @@ where
     return Err(String::from("max_output must be greater than zero"));
   }
   let max_connections = max_connections.min(hio_sync::MAX_PERMIT);
+  let _reclaim_guard = ReclaimGuard(try_register_reclaim(Rc::new(ReadPoolReclaim)).ok());
   let (tx, rx) = channel_pair(64);
   let epoch = boot_epoch_from(anydb_base::random_fill).map_err(|err| err.to_string())?;
   let mut collector = rx.into_collector_with_id(cfg.node_id, epoch, EngineId::VALKEY);
