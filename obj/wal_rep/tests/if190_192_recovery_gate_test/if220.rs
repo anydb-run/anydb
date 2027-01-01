@@ -56,17 +56,45 @@ async fn reads_only_the_local_commit_and_propagates_get_errors() {
     inspect(&backing[2], &key, None).await.unwrap(),
     ReplicaProbe::Empty
   );
-  for prefix in ["m/", "d/"] {
-    assert!(matches!(
-      inspect(&backing[0], &key, Some(prefix)).await,
-      Err(ObjErr::Cancelled)
-    ));
-  }
+  assert!(matches!(
+    inspect(&backing[0], &key, Some("m/")).await,
+    Err(ObjErr::Cancelled)
+  ));
   assert!(wal.delete(&key, DeleteCond::any()).await.unwrap());
   assert_eq!(
     inspect(&backing[0], &key, None).await.unwrap(),
     ReplicaProbe::Unresolved
   );
+
+  // External (> INLINE_META_MAX) payload reads both m/ and d/ and propagates get errors from each.
+  let ext_key = ObjKey::parse("sys/node/pool_layout_ext").unwrap();
+  let ext_data = vec![0x42_u8; INLINE_META_MAX + 1];
+  wal
+    .put(&ext_key, &ext_data, PutCond::if_absent())
+    .await
+    .unwrap();
+  assert_eq!(
+    inspect(&backing[0], &ext_key, None).await.unwrap(),
+    ReplicaProbe::Committed {
+      ver: WriteVer {
+        epoch: Epoch(0),
+        seq: 1,
+        writer_id: 71,
+        attempt_seq: 3,
+      },
+      data: ext_data,
+    }
+  );
+  assert_eq!(
+    inspect(&backing[2], &ext_key, None).await.unwrap(),
+    ReplicaProbe::Empty
+  );
+  for prefix in ["m/", "d/"] {
+    assert!(matches!(
+      inspect(&backing[0], &ext_key, Some(prefix)).await,
+      Err(ObjErr::Cancelled)
+    ));
+  }
 }
 
 #[hio::test]

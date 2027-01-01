@@ -340,7 +340,7 @@ async fn r2l5_08_attempt_seq_preserves_distinct_writer_id_namespace() {
     payloads.push(backing[0].get(&meta.key).await.unwrap().data);
   }
   payloads.sort();
-  assert_eq!(payloads, vec![p_w1_a0, p_w1_a1, p_w2_a0, p_w2_a1]);
+  assert_eq!(payloads, vec![p_w1_a0, p_w1_a1, p_w2_a0, p_w2_a1.clone()]);
   assert_eq!(w1.get(&key).await.unwrap().data, p_w2_a1);
 }
 

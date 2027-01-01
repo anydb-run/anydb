@@ -9,9 +9,9 @@ use anydb_obj_wal_rep::{
   INLINE_META_MAX, ReplicaNode, ReplicaProbe, WalGcCfg, WalRepStore, WriteVer, probe_replica,
 };
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey,
-  ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, ReadPage, ReadPageReq,
-  StreamClass, StreamGetReq, StreamPutInit, UnsupportedPinned,
+  Checksum, CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
+  ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, ReadPage, ReadPageReq, StreamClass,
+  StreamGetReq, StreamPutInit, UnsupportedPinned,
 };
 use anydb_spi_type::Epoch;
 use ihash::hash64;
@@ -289,6 +289,8 @@ async fn wave2_small_inline_roundtrip_and_exact_one_third_io_reduction() -> Test
     assert_eq!(sum_counts(&reps, |r| r.d_range_cnt.get()), 0);
     assert_eq!(sum_counts(&reps, |r| r.d_stream_get_cnt.get()), 0);
 
+    // Each iteration executes 3 mutating ops (initial put, v2 overwrite, delete).
+    let expected_attempt = (idx * 3) as u64;
     assert_eq!(
       probe_replica(&reps[0], &key).await?,
       ReplicaProbe::Committed {
@@ -296,7 +298,7 @@ async fn wave2_small_inline_roundtrip_and_exact_one_third_io_reduction() -> Test
           epoch: Epoch(0),
           seq: 1,
           writer_id: 11,
-          attempt_seq: idx as u64,
+          attempt_seq: expected_attempt,
         },
         data: payload.clone(),
       }
@@ -318,7 +320,7 @@ async fn wave2_small_inline_roundtrip_and_exact_one_third_io_reduction() -> Test
           epoch: Epoch(0),
           seq: 1,
           writer_id: 11,
-          attempt_seq: idx as u64,
+          attempt_seq: expected_attempt,
         },
         data: payload.clone(),
       }
