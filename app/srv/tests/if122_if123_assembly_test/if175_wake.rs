@@ -75,7 +75,7 @@ fn peer_offset(base: SocketAddr, off: u16) -> SocketAddr {
 
 fn s3_client_cfg(
   seed_dir: &Path,
-  node_id: u64,
+  node_id: u32,
   kv_peer_li: Vec<SocketAddr>,
   obj_peer_li: Vec<SocketAddr>,
 ) -> TestResult<(DaemonCfg, ResolvedRoles)> {
@@ -304,7 +304,7 @@ fn if175_local_kv_obj_worker_idle_wakes_on_client_commit_and_runs_earlier_first(
     || -> TestResult {
       let node_dir = unique_dir("if175_local_node")?;
       let unused_pg = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_tcp_port()?);
-      let mut cfg = node_cfg(
+      let cfg = node_cfg(
         &node_dir,
         vec![
           NodeRole::Obj,
