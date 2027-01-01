@@ -30,8 +30,7 @@ use crate::{
   codec::{FrameSpec, WalIdentity, encode_wal_frame},
   error::{DriverErr, DriverResult},
   spool::{
-    FsSnapSpoolStore, SNAP_TMP_DIR, SnapSpoolReader, SnapSpoolStore, cleanup_snap_tmp_dir,
-    finish_spool_cleanup,
+    FsSnapSpoolStore, SNAP_TMP_DIR, SnapSpoolStore, cleanup_snap_tmp_dir, finish_spool_cleanup,
   },
 };
 

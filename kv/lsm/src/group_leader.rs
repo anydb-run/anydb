@@ -203,6 +203,7 @@ impl<O, C> LeaderGuard<O, C> {
 
       if !dropping
         && io_err.is_none()
+        && !first_unwritten
         && let Some(staged) = self.staged_batch.as_ref()
       {
         set_wal_busy(&mut st, &self.inner, staged.batch_bytes);
@@ -444,13 +445,19 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
       if staged
         .waiters
         .iter()
-        .all(|w| matches!(*w.slot.borrow(), SyncSlotState::Cancelled))
+        .any(|w| matches!(*w.slot.borrow(), SyncSlotState::Cancelled))
       {
-        clear_wal_busy(&mut inner.state.borrow_mut());
-        drop(staged);
+        let mut dropped = Vec::new();
+        {
+          let mut st = inner.state.borrow_mut();
+          requeue_waiters_front(&mut st, staged.waiters, &mut dropped);
+          clear_wal_busy(&mut st);
+        }
+        drop(staged.prepared);
+        drop(dropped);
         inner.wal_io_notify.notify_waiter_li();
         inner.bp_notify.notify_waiter_li();
-        wal_guard = None;
+        drop(wal_guard.take());
         continue;
       }
       if wal_guard.is_none() {
@@ -462,7 +469,7 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
       guard.reset_progress();
       (staged.prepared, staged.batch_bytes)
     } else {
-      wal_guard = None;
+      drop(wal_guard.take());
       let mut dropped = Vec::new();
       let (is_empty, should_yield) = {
         let mut st = inner.state.borrow_mut();
@@ -506,26 +513,25 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore, C>(inner: &Rc<Inner<O, 
       }
     };
 
-    let progress = Rc::clone(&guard.progress);
-    let mut upload_fut = pin!(upload_prepared_wal_segments(
-      &inner.obj,
-      &inner.cfg,
-      slot_a_prepared,
-      |first_seq, last_seq| {
-        progress.borrow_mut().last_launch = Some((first_seq, last_seq));
-        invalidate_wal_cache(&mut inner.state.borrow_mut(), inner.cfg.shard_id, first_seq);
-      },
-      |first_seq, last_seq, key| {
-        invalidate_wal_cache(&mut inner.state.borrow_mut(), inner.cfg.shard_id, first_seq);
-        let mut p = progress.borrow_mut();
-        p.written_keys.push((first_seq, last_seq, key));
-        p.last_flushed = Some(last_seq);
-      },
-    ));
-
-    let io_err =
-      drive_slot_a_with_slot_b(inner, &mut guard, slot_a_bytes, upload_fut.as_mut()).await;
-    drop(upload_fut);
+    let io_err = {
+      let progress = Rc::clone(&guard.progress);
+      let mut upload_fut = pin!(upload_prepared_wal_segments(
+        &inner.obj,
+        &inner.cfg,
+        slot_a_prepared,
+        |first_seq, last_seq| {
+          progress.borrow_mut().last_launch = Some((first_seq, last_seq));
+          invalidate_wal_cache(&mut inner.state.borrow_mut(), inner.cfg.shard_id, first_seq);
+        },
+        |first_seq, last_seq, key| {
+          invalidate_wal_cache(&mut inner.state.borrow_mut(), inner.cfg.shard_id, first_seq);
+          let mut p = progress.borrow_mut();
+          p.written_keys.push((first_seq, last_seq, key));
+          p.last_flushed = Some(last_seq);
+        },
+      ));
+      drive_slot_a_with_slot_b(inner, &mut guard, slot_a_bytes, upload_fut.as_mut()).await
+    };
     guard.finalize_batch(io_err, false);
   }
 }

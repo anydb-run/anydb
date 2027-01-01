@@ -15,17 +15,17 @@ pub(super) const MAX_FRAME_LEN: usize = (1 << 22) - 1;
 const COMPACT_MIN_INDEX_LEN: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct KeyHash([u32; 2]);
+pub(super) struct KeyHash([u8; 8]);
 
 impl KeyHash {
   #[inline]
   pub(super) fn from_bytes(key: &[u8]) -> Self {
-    let h = hash64(key);
-    Self([h as u32, (h >> 32) as u32])
+    Self(hash64(key).to_le_bytes())
   }
 }
 
 #[derive(Clone, Copy)]
+#[repr(C, packed)]
 pub(super) struct Slot {
   off: u32,
   len_and_rid: u32,
@@ -33,7 +33,8 @@ pub(super) struct Slot {
   hits: u8,
 }
 
-const _: () = assert!(size_of::<Slot>() <= 16);
+const _: () = assert!(size_of::<Slot>() == 13);
+const _: () = assert!(size_of::<(KeyHash, Slot)>() == 21);
 
 impl Slot {
   #[inline]

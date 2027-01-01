@@ -2,11 +2,15 @@
 
 use std::{error, iter::repeat_n, rc::Rc};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OidMap, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_mock_tenant::MockTenantPlane;
-use anydb_pg_engine::{AnyDbConfig, EngineCtx, QueryOutcome, SessionHandle, auth::try_auth_lookup};
+use anydb_pg_engine::{
+  AnyDbConfig, BindParam, EngineCtx, QueryOutcome, SessionHandle, TypedQueryOutcome,
+  auth::try_auth_lookup,
+};
 use anydb_pg_proto::PgResult;
+use anydb_spi_type::SqlType;
 use hio::MockRuntime;
 use probe_store::{ProbeMetric, ProbeStore};
 
@@ -582,6 +586,180 @@ fn batch_point_get_order_by_pk_fastpath_and_fallback() -> TestResult {
       root_line.contains("(actual ") && root_line.contains("rows=2 "),
       "expected root actual row count on promoted root, got:\n{analyze_exp}"
     );
+    Ok(())
+  }))
+}
+
+fn typed_cell(res: &TypedQueryOutcome, row: usize, col: usize) -> String {
+  res.row_li[row][col].as_ref().map_or_else(
+    || String::from("NULL"),
+    |bytes| String::from_utf8_lossy(bytes).into_owned(),
+  )
+}
+
+async fn explain_params_text(
+  session: &mut SessionHandle<ProbeStore, MockTenantPlane>,
+  sql_text: &str,
+  param_li: &[BindParam<'_>],
+) -> Result<String, Box<dyn error::Error>> {
+  let res = sql(session.execute_params(sql_text, param_li).await)?;
+  Ok(
+    (0..res.row_li.len())
+      .map(|row| typed_cell(&res, row, 0))
+      .collect::<Vec<_>>()
+      .join("\n"),
+  )
+}
+
+#[test]
+fn repeated_fast_select_and_explain_preserve_params() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let (metric, mut session) = warm_probe_session().await?;
+    sql(
+      session
+        .execute("CREATE TABLE pf2_param_guard (id int4 PRIMARY KEY, ukey text UNIQUE NOT NULL, v int4 NOT NULL)")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("INSERT INTO pf2_param_guard VALUES (1, 'k1', 10), (2, 'k2', 20), (3, 'k3', 30)")
+        .await,
+    )?;
+
+    let int4_oid = OidMap::oid(SqlType::Int4);
+    let text_oid = OidMap::oid(SqlType::Text);
+    let p_int = |val: Option<&'static [u8]>| BindParam {
+      oid: int4_oid,
+      binary: false,
+      val,
+    };
+    let p_text = |val: Option<&'static [u8]>| BindParam {
+      oid: text_oid,
+      binary: false,
+      val,
+    };
+
+    // Repeated parameterized EXPLAIN & EXPLAIN ANALYZE keep param_li intact across every path.
+    for (id_b, v_b) in [(b"1".as_slice(), b"10".as_slice()), (b"2", b"20"), (b"3", b"30")] {
+      let exp = explain_params_text(
+        &mut session,
+        "EXPLAIN SELECT id, v FROM pf2_param_guard WHERE id = $1 AND v = $2",
+        &[p_int(Some(id_b)), p_int(Some(v_b))],
+      )
+      .await?;
+      assert!(exp.contains("PointGet on pf2_param_guard"), "got:\n{exp}");
+
+      let analyze = explain_params_text(
+        &mut session,
+        "EXPLAIN ANALYZE SELECT id, v FROM pf2_param_guard WHERE id = $1 AND v = $2",
+        &[p_int(Some(id_b)), p_int(Some(v_b))],
+      )
+      .await?;
+      assert!(
+        analyze.contains("PointGet on pf2_param_guard") && analyze.contains("rows=1 "),
+        "got:\n{analyze}"
+      );
+    }
+
+    for key_b in [b"k1".as_slice(), b"k2"] {
+      let uniq_exp = explain_params_text(
+        &mut session,
+        "EXPLAIN SELECT id, v FROM pf2_param_guard WHERE ukey = $1 FOR UPDATE",
+        &[p_text(Some(key_b))],
+      )
+      .await?;
+      assert!(
+        uniq_exp.contains("PointGet on pf2_param_guard using ") && uniq_exp.contains("(FOR UPDATE)"),
+        "got:\n{uniq_exp}"
+      );
+    }
+
+    let lim_sql = "SELECT id, v FROM pf2_param_guard WHERE id = $1 LIMIT $2";
+    let exp_lim_sql = "EXPLAIN SELECT id, v FROM pf2_param_guard WHERE id = $1 LIMIT $2";
+    let null_lim_exp =
+      explain_params_text(&mut session, exp_lim_sql, &[p_int(Some(b"1")), p_int(None)]).await?;
+    assert!(null_lim_exp.contains("PointGet on pf2_param_guard"), "got:\n{null_lim_exp}");
+    let neg_lim_exp = explain_params_text(
+      &mut session,
+      exp_lim_sql,
+      &[p_int(Some(b"1")), p_int(Some(b"-1"))],
+    )
+    .await?;
+    assert!(!neg_lim_exp.contains("PointGet"), "got:\n{neg_lim_exp}");
+    let null_key_exp =
+      explain_params_text(&mut session, exp_lim_sql, &[p_int(None), p_int(Some(b"1"))]).await?;
+    assert!(!null_key_exp.contains("PointGet"), "got:\n{null_key_exp}");
+
+    // Autocommit execute_params exercises execute_point_select_autocommit (hit + fallbacks).
+    let ac_pk_sql = "SELECT id, v FROM pf2_param_guard WHERE id = $1 AND v = $2";
+    metric.reset();
+    let ac_hit = sql(session.execute_params(ac_pk_sql, &[p_int(Some(b"2")), p_int(Some(b"20"))]).await)?;
+    assert_eq!((ac_hit.row_li.len(), typed_cell(&ac_hit, 0, 0).as_str(), typed_cell(&ac_hit, 0, 1).as_str()), (1, "2", "20"));
+    assert_eq!((metric.base_scan_cnt.get(), metric.base_get_key_cnt.get()), (0, 1));
+
+    let ac_null_lim = sql(session.execute_params(lim_sql, &[p_int(Some(b"1")), p_int(None)]).await)?;
+    assert_eq!((ac_null_lim.row_li.len(), typed_cell(&ac_null_lim, 0, 1).as_str()), (1, "10"));
+    let neg_lim_err = session
+      .execute_params(lim_sql, &[p_int(Some(b"1")), p_int(Some(b"-1"))])
+      .await
+      .unwrap_err();
+    assert!(neg_lim_err.message.contains("LIMIT must not be negative"));
+    let ac_null_key = sql(session.execute_params(lim_sql, &[p_int(None), p_int(Some(b"1"))]).await)?;
+    assert!(ac_null_key.row_li.is_empty());
+
+    metric.reset();
+    let ac_after = sql(session.execute_params(ac_pk_sql, &[p_int(Some(b"3")), p_int(Some(b"30"))]).await)?;
+    assert_eq!((ac_after.row_li.len(), typed_cell(&ac_after, 0, 0).as_str(), metric.base_scan_cnt.get()), (1, "3", 0));
+
+    // Repeated execute_point_select_fast calls via PREPARE/EXECUTE in BEGIN..COMMIT
+    // (including fast-path hits, residual miss, FOR UPDATE unique fallback, and NULL key).
+    sql(
+      session
+        .execute("PREPARE pf2_pk_sel (int4, int4) AS SELECT id, v FROM pf2_param_guard WHERE id = $1 AND v = $2")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("PREPARE pf2_uniq_lock (text, int4) AS SELECT id, v FROM pf2_param_guard WHERE ukey = $1 AND v = $2 FOR UPDATE")
+        .await,
+    )?;
+    sql(session.execute("BEGIN").await)?;
+    for (id, v) in [(1, 10), (2, 20), (3, 30)] {
+      metric.reset();
+      let res = sql(session.execute(&format!("EXECUTE pf2_pk_sel({id}, {v})")).await)?;
+      assert_eq!(res.row_li.len(), 1);
+      assert_eq!(cell(&res, 0, 0), id.to_string());
+      assert_eq!(cell(&res, 0, 1), v.to_string());
+      assert_eq!(metric.base_scan_cnt.get(), 0);
+      assert_eq!(metric.base_get_key_cnt.get(), 1);
+    }
+
+    metric.reset();
+    let miss_res = sql(session.execute("EXECUTE pf2_pk_sel(1, 999)").await)?;
+    assert!(miss_res.row_li.is_empty());
+    assert_eq!(metric.base_scan_cnt.get(), 0);
+
+    // Unique index FOR UPDATE residual miss returns Ok(None) and falls back with params intact.
+    let uniq_miss = sql(session.execute("EXECUTE pf2_uniq_lock('k2', 999)").await)?;
+    assert!(uniq_miss.row_li.is_empty());
+
+    metric.reset();
+    let uniq_hit = sql(session.execute("EXECUTE pf2_uniq_lock('k2', 20)").await)?;
+    assert_eq!(uniq_hit.row_li.len(), 1);
+    assert_eq!(cell(&uniq_hit, 0, 0), "2");
+    assert_eq!(cell(&uniq_hit, 0, 1), "20");
+    assert_eq!(metric.base_scan_cnt.get(), 0);
+
+    let null_res = sql(session.execute("EXECUTE pf2_pk_sel(NULL, 10)").await)?;
+    assert!(null_res.row_li.is_empty());
+
+    metric.reset();
+    let after_fallback = sql(session.execute("EXECUTE pf2_pk_sel(2, 20)").await)?;
+    assert_eq!(after_fallback.row_li.len(), 1);
+    assert_eq!(cell(&after_fallback, 0, 1), "20");
+    assert_eq!(metric.base_scan_cnt.get(), 0);
+    sql(session.execute("COMMIT").await)?;
     Ok(())
   }))
 }

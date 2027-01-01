@@ -13,8 +13,9 @@ use anydb_index::VectorMetric;
 use anydb_plan::{
   BindContext, BoundValue, CatalogSnapshotView, DmlSequencePlan, Error, ExprTy, HierarchyPlan,
   HnswAnnPlan, IndexMergePlan, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_ORG_ID, PlanIr,
-  PlanNode, RoleContext, SchemaMeta, SequenceCall, SequenceCallKind, SequencePlan,
-  TableSampleMethod, TableSamplePlan, TableSnapshot, shared::try_primary_key_slot,
+  PlanNode, RoleContext, SchemaMeta, SequenceCall, SequenceCallKind, SequencePlan, TableSnapshot,
+  ir::{TableSampleMethod, TableSamplePlan},
+  shared::try_primary_key_slot,
 };
 use anydb_spi_type::SqlType;
 use anydb_sql_dialect::{MariaDbDialect, OracleDialect, PgDialect, SqlDialect};

@@ -1,5 +1,8 @@
 use core::{cell::Cell, time::Duration};
-use std::{io::Error as StdIoError, rc::Rc};
+use std::{
+  io::{Error as StdIoError, ErrorKind as StdIoErrorKind},
+  rc::Rc,
+};
 
 use hio_mock::{MockDriver, MockFile, MockWake};
 use hio_trait::{
@@ -10,6 +13,7 @@ use hio_trait::{
 
 pub(super) struct ReclaimTrackDriver {
   inner: Rc<MockDriver>,
+  registered: Cell<bool>,
   pub(super) open_cnt: Cell<usize>,
   pub(super) open_tmp_cnt: Cell<usize>,
   pub(super) rename_cnt: Cell<usize>,
@@ -25,6 +29,7 @@ impl ReclaimTrackDriver {
       MockDriver::new(&DriverCfg::new()).map_err(|e| format!("mock driver init: {e}"))?;
     Ok(Rc::new(Self {
       inner,
+      registered: Cell::new(false),
       open_cnt: Cell::new(0),
       open_tmp_cnt: Cell::new(0),
       rename_cnt: Cell::new(0),
@@ -188,13 +193,19 @@ impl FsExtDriver for ReclaimTrackDriver {
   type RawHandle = u64;
 
   unsafe fn register_buf_li(&self, buf_li: &[IoSliceRaw]) -> IoResult<()> {
-    // SAFETY: delegated to inner `MockDriver`.
-    unsafe { self.inner.register_buf_li(buf_li) }
+    if self.registered.get() || buf_li.is_empty() {
+      return Err(HioIoError::from(StdIoError::new(
+        StdIoErrorKind::InvalidInput,
+        "bad register",
+      )));
+    }
+    self.registered.set(true);
+    Ok(())
   }
 
   unsafe fn unregister_buf_li(&self) -> IoResult<()> {
-    // SAFETY: delegated to inner `MockDriver`.
-    unsafe { self.inner.unregister_buf_li() }
+    self.registered.set(false);
+    Ok(())
   }
 
   unsafe fn file_from_raw(&self, raw: Self::RawHandle) -> IoResult<MockFile> {

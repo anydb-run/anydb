@@ -203,7 +203,7 @@ fn ca1_01_skewed_hot_reinsert_respects_budget_and_strict_reopen() {
 
     let cfg = RegionCfg::new(dir, 3, region_byte)
       .with_direct(false)
-      .with_write_buf_byte(64 * 1024)
+      .with_write_buf_byte(5 * align)
       .with_hot_hit_threshold(2)
       .with_reinsert_max_bytes(2 * align)
       .with_recover_mode(RecoverMode::Safe);

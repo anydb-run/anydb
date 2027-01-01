@@ -89,7 +89,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     // as long as the message exists. PostgreSQL only needs a `'K'` old tuple
     // when an `UPDATE` changes a replica-identity key; an unchanged key is
     // omitted, while `REPLICA IDENTITY FULL` always sends the whole old row.
-    let old_key_store: Option<Vec<pgoutput::EncodedCell>>;
+    let mut old_key_store: Option<Vec<pgoutput::EncodedCell>> = None;
     let message = match change.op {
       RowOp::Insert => PgOutputMsg::Insert {
         stream_xid: None,

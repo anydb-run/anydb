@@ -180,7 +180,12 @@ impl KvStore for CountKv {
     out: &mut KvBatch,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<ScanStatus> {
-    self.inner.scan_into(range, read_ts, out, deadline).await
+    let status = self.inner.scan_into(range, read_ts, out, deadline).await?;
+    self.scan_call.set(self.scan_call.get().saturating_add(1));
+    self
+      .scan_pair
+      .set(self.scan_pair.get().saturating_add(out.len() as u64));
+    Ok(status)
   }
 
   async fn write_batch(

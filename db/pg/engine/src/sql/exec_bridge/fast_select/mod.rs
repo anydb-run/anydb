@@ -371,6 +371,41 @@ async fn execute_unique_probe<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 
   decode_filter_project_batch(eval, keyspace_id, &row_ref_li, raw_li, fallback_on_miss)
 }
 
+/// Restores moved `param_li` back to the caller on every return or cancel path.
+pub(super) struct ParamSlotGuard<'a> {
+  pub(super) dst: &'a mut Vec<OwnedDatum>,
+  pub(super) slot: SlotValue,
+  pub(super) moved: bool,
+}
+
+impl<'a> ParamSlotGuard<'a> {
+  pub(super) fn new(
+    dst: &'a mut Vec<OwnedDatum>,
+    has_param: bool,
+    effect: Option<Rc<RefCell<EvalEffect>>>,
+  ) -> Self {
+    let moved = has_param && !dst.is_empty();
+    let param_li = if moved { take(dst) } else { Vec::new() };
+    Self {
+      dst,
+      slot: SlotValue {
+        param_li,
+        effect,
+        ..SlotValue::default()
+      },
+      moved,
+    }
+  }
+}
+
+impl Drop for ParamSlotGuard<'_> {
+  fn drop(&mut self) {
+    if self.moved {
+      *self.dst = take(&mut self.slot.param_li);
+    }
+  }
+}
+
 /// Executes a cached point select, or returns `None` when its parameters do
 /// not resolve to a primary-key or unique-index point set.
 pub(crate) async fn execute_point_select_fast<
@@ -397,21 +432,9 @@ pub(crate) async fn execute_point_select_fast<
     return Ok(Some(Vec::new()));
   }
   let plan_ref = PlanIr::as_ref(plan);
-  let param_vec = if fast.has_param && !param_li.is_empty() {
-    take(param_li)
-  } else {
-    Vec::new()
-  };
   let effect = fast.needs_effect.then(|| Rc::clone(&ctx.effect));
-  let slot = SlotValue {
-    param_li: param_vec,
-    effect,
-    ..SlotValue::default()
-  };
-  let Some(probe) = resolve_point_probe(&plan_ref, fast, &slot, ctx.stmt_now_micro) else {
-    if fast.has_param && !slot.param_li.is_empty() {
-      *param_li = slot.param_li;
-    }
+  let guard = ParamSlotGuard::new(param_li, fast.has_param, effect);
+  let Some(probe) = resolve_point_probe(&plan_ref, fast, &guard.slot, ctx.stmt_now_micro) else {
     return Ok(None);
   };
   let env: EvalEnv<'_, NoSysView> = EvalEnv {
@@ -420,21 +443,21 @@ pub(crate) async fn execute_point_select_fast<
     now_micro: Some(ctx.stmt_now_micro),
     effect: fast.needs_effect.then_some(ctx.effect.as_ref()),
   };
-  let eval = ProbeEvalCtx {
-    fast,
-    plan_ref,
-    slot: &slot,
-    env,
-    limit: resolved_limit,
+  let out = {
+    let eval = ProbeEvalCtx {
+      fast,
+      plan_ref,
+      slot: &guard.slot,
+      env,
+      limit: resolved_limit,
+    };
+    match probe {
+      PointProbe::Pk(keys) => execute_pk_probe(ctx, &eval, keys).await,
+      PointProbe::UniqueIndex { keys, .. } => execute_unique_probe(ctx, &eval, keys).await,
+    }
   };
-  let out = match probe {
-    PointProbe::Pk(keys) => execute_pk_probe(ctx, &eval, keys).await?,
-    PointProbe::UniqueIndex { keys, .. } => execute_unique_probe(ctx, &eval, keys).await?,
-  };
-  if out.is_none() && fast.has_param && !slot.param_li.is_empty() {
-    *param_li = slot.param_li;
-  }
-  Ok(out)
+  drop(guard);
+  out
 }
 
 fn lock_label(strength: StoreLockStrength) -> &'static str {
@@ -541,18 +564,9 @@ fn annotate_explain_point_access<B: KvStore + Clone + 'static, P: TenantPlaneSpi
     return rendered;
   }
   let plan_ref = PlanIr::as_ref(&inner_rc);
-  let param_vec = if fast.has_param && !param_li.is_empty() {
-    take(param_li)
-  } else {
-    Vec::new()
-  };
   let effect = fast.needs_effect.then(|| Rc::clone(&ctx.effect));
-  let slot = SlotValue {
-    param_li: param_vec,
-    effect,
-    ..SlotValue::default()
-  };
-  let Some(probe) = resolve_point_probe(&plan_ref, &fast, &slot, ctx.stmt_now_micro) else {
+  let guard = ParamSlotGuard::new(param_li, fast.has_param, effect);
+  let Some(probe) = resolve_point_probe(&plan_ref, &fast, &guard.slot, ctx.stmt_now_micro) else {
     return rendered;
   };
   let table = fast.store.meta().name.as_str();

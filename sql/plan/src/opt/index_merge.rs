@@ -20,7 +20,7 @@ use crate::{
   opt::{
     index::{
       AccessPath, AccessProbe, IndexMergeBranchChoice, IndexPredicate, IndexProbe, OrBranchProbe,
-      PredClass, primary_key_col_li, select_access_path, select_index_merge_path,
+      PredClass, select_access_path, select_index_merge_path,
     },
     pipeline::DEFAULT_POINT_SELECTIVITY,
   },

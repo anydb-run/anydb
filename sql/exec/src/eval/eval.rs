@@ -542,7 +542,7 @@ fn subtree_has_sys(plan: &PlanRef<'_>, id: ExprId) -> bool {
     if node_is_sys(plan, node) {
       return true;
     }
-    any_expr_child(ir, node, |child| {
+    any_expr_child(&ir, node, |child| {
       work.push(child);
       false
     });

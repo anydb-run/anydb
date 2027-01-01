@@ -3,8 +3,10 @@
 //! non-empty, multipart-active, and Object-Lock-enabled buckets.
 
 mod common;
-#[path = "common/gw_base.rs"]
-mod gw;
+#[path = "common/gw_err.rs"]
+mod gw_err;
+#[path = "common/gw_plane.rs"]
+mod gw_plane;
 
 use core::{cell::Cell, net::SocketAddr};
 use std::rc::Rc;
@@ -27,7 +29,8 @@ use anydb_spi_obj::{ListPageReq, ObjStore, ObjStreamStore};
 use anydb_spi_type::{DeadlineMs, EngineId, Epoch, HlcTs, TenantId};
 use anydb_tenant::TenantPlane;
 use common::{send_signed, setup_tenant_owner, xml_tag};
-use gw::{assert_s3_err, init_plane};
+use gw_err::assert_s3_err;
+use gw_plane::init_plane;
 use hio::{
   spawn_local,
   time::{try_reset_wall_clock, try_set_wall_clock_us},
@@ -267,11 +270,17 @@ async fn empty_bucket_delete_fastpath_skips_redundant_cleanup_and_isolates_recre
       .expect("get old marker")
       .is_some()
   );
+  assert_eq!(
+    send_signed((addr, &host), "HEAD", "/fast-bkt", creds, &[], b"")
+      .await
+      .status,
+    404
+  );
   assert_s3_err(
-    &send_signed((addr, &host), "HEAD", "/fast-bkt", creds, &[], b"").await,
+    &send_signed((addr, &host), "GET", "/fast-bkt", creds, &[], b"").await,
     404,
     "NoSuchBucket",
-    "deleted bucket head",
+    "deleted bucket get",
   );
 
   // Immediately recreate with the same name before background sweep runs.

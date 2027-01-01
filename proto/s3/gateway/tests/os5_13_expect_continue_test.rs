@@ -557,7 +557,7 @@ async fn late_body_cannot_bypass_tightened_quota() {
 async fn late_body_cannot_bypass_new_quota() {
   assert_eq!(
     check_late_publication(BucketChange::Enable).await,
-    (507, 404)
+    (503, 404)
   );
 }
 
@@ -665,9 +665,9 @@ async fn check_late_publication(change: BucketChange) -> (u16, u16) {
   } else if matches!(change, BucketChange::Enable) {
     assert_s3_err(
       &put,
-      507,
-      "QuotaExceeded",
-      "insufficient quota after streaming",
+      503,
+      "ServiceUnavailable",
+      "bucket quota changed during write",
     );
   } else {
     // Restoring the same limits still invalidates the original reservation.

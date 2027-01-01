@@ -8,7 +8,7 @@ use anydb_dns_server::{
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_kv::{CdcEvent, CdcOp};
-use anydb_spi_rel::{Handle, RelErr, RelRow, RelStaticTable, RelTxn, ShardKey};
+use anydb_spi_rel::{Handle, RelErr, RelRow, RelStaticTable, RelTable, RelTxn, ShardKey};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, SchemaId, TenantId};
 use anydb_store::KvRelEngine;

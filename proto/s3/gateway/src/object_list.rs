@@ -1,6 +1,6 @@
 //! S3 object listing (`ListObjects`, `ListObjectsV2`, `ListObjectVersions`) with `O(K log N)` delimiter skip-scan.
 
-use core::mem::take;
+use core::{mem::take, str::from_utf8};
 use std::borrow::Cow;
 
 use anydb_obj_s3::key::OBJ_PREFIX;
@@ -58,7 +58,7 @@ fn decode_version_list_parts_cow(raw: &[u8]) -> Option<BorrowedVersionListKey<'_
   let body = &raw[HEADER_BYTES..term_start];
   if raw[term_start..trailer_start] == [0, 0] && !body.contains(&0) {
     let bucket_id = u64::from_be_bytes(raw[2..10].try_into().ok()?);
-    let key = core::str::from_utf8(body).ok()?;
+    let key = from_utf8(body).ok()?;
     let trailer = &raw[trailer_start..];
     let hlc_ms = !u64::from_be_bytes(trailer[..8].try_into().ok()?);
     let hlc_logical = !u32::from_be_bytes(trailer[8..12].try_into().ok()?);

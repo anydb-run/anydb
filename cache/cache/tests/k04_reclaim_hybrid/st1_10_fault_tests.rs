@@ -39,6 +39,7 @@ fn parse_region_id(path: PathView<'_>) -> Option<usize> {
 struct TrackedFile {
   inner: MockFile,
   region_id: Option<usize>,
+  open_track_id: Option<usize>,
 }
 
 struct RegionFaultDriver {
@@ -114,12 +115,17 @@ impl FsDriver for RegionFaultDriver {
   type File = TrackedFile;
 
   async fn file_open(&self, path: PathView<'_>, opt: DriverOpenOpt) -> IoResult<TrackedFile> {
-    let region_id = (!path.as_bytes().ends_with(b".tmp"))
-      .then(|| parse_region_id(path))
+    let region_id = parse_region_id(path);
+    let open_track_id = (!path.as_bytes().ends_with(b".tmp"))
+      .then_some(region_id)
       .flatten();
     let inner = self.inner.file_open(path, opt).await?;
-    self.track_open(region_id, 1);
-    Ok(TrackedFile { inner, region_id })
+    self.track_open(open_track_id, 1);
+    Ok(TrackedFile {
+      inner,
+      region_id,
+      open_track_id,
+    })
   }
 
   async fn file_read_at<B: IoBufMut>(
@@ -183,12 +189,12 @@ impl FsDriver for RegionFaultDriver {
   }
 
   async fn file_close(&self, file: TrackedFile) -> IoResult<()> {
-    self.track_open(file.region_id, -1);
+    self.track_open(file.open_track_id, -1);
     self.inner.file_close(file.inner).await
   }
 
   fn file_drop(&self, file: TrackedFile) {
-    self.track_open(file.region_id, -1);
+    self.track_open(file.open_track_id, -1);
     self.inner.file_drop(file.inner);
   }
 
@@ -253,6 +259,7 @@ impl FsExtDriver for RegionFaultDriver {
     Ok(TrackedFile {
       inner,
       region_id: None,
+      open_track_id: None,
     })
   }
 
@@ -348,6 +355,21 @@ impl OriginMock {
   }
 }
 
+async fn open_disk(
+  driver: &Rc<RegionFaultDriver>,
+  dir: &str,
+  align_mult: usize,
+) -> RegionCache<RegionFaultDriver> {
+  let align = hio_buf::io_align();
+  let cfg = RegionCfg::new(dir, 2, (align_mult * align) as u64)
+    .with_direct(false)
+    .with_write_buf_byte(0)
+    .with_recover_mode(RecoverMode::None);
+  RegionCache::open(Rc::clone(driver), cfg)
+    .await
+    .expect("open")
+}
+
 async fn seed_two_regions(
   disk: &RegionCache<RegionFaultDriver>,
   k0: BlockKey,
@@ -379,13 +401,7 @@ fn st1_10_singleflight_evicted_read_eio_and_short_read_quarantines_bad_region() 
   let exec = Executor::with_driver_clock(Rc::clone(&driver));
   exec.block_on(hio_exec::cold_pin(|| async {
     let align = hio_buf::io_align();
-    let cfg = RegionCfg::new("/st1_10_sf_eio", 2, (4 * align) as u64)
-      .with_direct(false)
-      .with_write_buf_byte(0)
-      .with_recover_mode(RecoverMode::None);
-    let disk = RegionCache::open(Rc::clone(&driver), cfg)
-      .await
-      .expect("open");
+    let disk = open_disk(&driver, "/st1_10_sf_eio", 4).await;
     let cache = Rc::new(HybridCache::with_cfg(
       HybridCfg::new(4096).with_write_policy(WritePolicy::WriteThrough),
       disk,
@@ -484,13 +500,7 @@ fn st1_10_all_regions_quarantined_zero_disk_io_matches_nocache_and_closes_cleanl
   let exec = Executor::with_driver_clock(Rc::clone(&driver));
   exec.block_on(hio_exec::cold_pin(|| async {
     let align = hio_buf::io_align();
-    let cfg = RegionCfg::new("/st1_10_all_quarantined", 2, (4 * align) as u64)
-      .with_direct(false)
-      .with_write_buf_byte(0)
-      .with_recover_mode(RecoverMode::None);
-    let disk = RegionCache::open(Rc::clone(&driver), cfg)
-      .await
-      .expect("open");
+    let disk = open_disk(&driver, "/st1_10_all_quarantined", 4).await;
     let disk_handle = disk.clone();
     let cache = HybridCache::with_cfg(
       HybridCfg::new(1024).with_write_policy(WritePolicy::WriteOnEviction),
@@ -566,14 +576,7 @@ fn st1_10_double_fault_disk_io_and_origin_err_propagates_origin_once() {
   let driver = Rc::new(RegionFaultDriver::new());
   let exec = Executor::with_driver_clock(Rc::clone(&driver));
   exec.block_on(hio_exec::cold_pin(|| async {
-    let align = hio_buf::io_align();
-    let cfg = RegionCfg::new("/st1_10_double_fault", 2, (4 * align) as u64)
-      .with_direct(false)
-      .with_write_buf_byte(0)
-      .with_recover_mode(RecoverMode::None);
-    let disk = RegionCache::open(Rc::clone(&driver), cfg)
-      .await
-      .expect("open");
+    let disk = open_disk(&driver, "/st1_10_double_fault", 4).await;
     let cache = Rc::new(HybridCache::new(4096, disk));
 
     let k = mk_key(40, 0, 512);
@@ -631,13 +634,7 @@ fn st1_10_leader_cancel_during_disk_read_fault_100_waiters_no_hang() {
   let exec = Executor::with_driver_clock(Rc::clone(&driver));
   exec.block_on(hio_exec::cold_pin(|| async {
     let align = hio_buf::io_align();
-    let cfg = RegionCfg::new("/st1_10_cancel_100", 2, (4 * align) as u64)
-      .with_direct(false)
-      .with_write_buf_byte(0)
-      .with_recover_mode(RecoverMode::None);
-    let disk = RegionCache::open(Rc::clone(&driver), cfg)
-      .await
-      .expect("open");
+    let disk = open_disk(&driver, "/st1_10_cancel_100", 4).await;
     let cache = Rc::new(HybridCache::new(4096, disk));
 
     let k0 = mk_key(60, 0, 256);
@@ -739,13 +736,7 @@ fn st1_10_error_not_masked_on_non_io_errors() {
   let exec = Executor::with_driver_clock(Rc::clone(&driver));
   exec.block_on(hio_exec::cold_pin(|| async {
     let align = hio_buf::io_align();
-    let cfg = RegionCfg::new("/st1_10_no_mask", 2, (4 * align) as u64)
-      .with_direct(false)
-      .with_write_buf_byte(0)
-      .with_recover_mode(RecoverMode::None);
-    let disk = RegionCache::open(Rc::clone(&driver), cfg)
-      .await
-      .expect("open");
+    let disk = open_disk(&driver, "/st1_10_no_mask", 4).await;
     // Ensure EntryTooLarge is still surfaced by RegionCache and never masked.
     let err = disk
       .put(b"too-big", &vec![0xaa_u8; 8 * align])
@@ -769,11 +760,7 @@ fn st1_10_windows_path_parse_and_fresh_reclaim_closes_target_before_rename() {
   drv.reject_rename_while_open.set(true);
   Executor::with_driver_clock(Rc::clone(&drv)).block_on(hio_exec::cold_pin(|| async {
     let a = hio_buf::io_align();
-    let cfg = RegionCfg::new("/st1_10_win", 2, (8 * a) as u64)
-      .with_direct(false)
-      .with_write_buf_byte(0)
-      .with_recover_mode(RecoverMode::None);
-    let disk = RegionCache::open(Rc::clone(&drv), cfg).await.expect("open");
+    let disk = open_disk(&drv, "/st1_10_win", 8).await;
     let big = vec![0x33_u8; 6 * a];
     for (k, v) in [
       (b"k0".as_slice(), vec![0x11_u8; a / 2]),

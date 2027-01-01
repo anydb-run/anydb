@@ -509,6 +509,7 @@ fn stale_pooled_421_redials_fresh_and_tls_downgrade_is_never_pooled() -> TestRes
         let c_store = Rc::clone(&store);
         let c_tls_ok = Rc::clone(&tls_ok_srv);
         let c_mail = Rc::clone(&mail_srv);
+        let c_tok = tok.clone();
         tasks.push(spawn_local(async move {
           let mut conn = SrvConn::new(tcp, c_pool);
           if !conn.write_all(b"220 localhost ESMTP\r\n").await {
@@ -516,7 +517,12 @@ fn stale_pooled_421_redials_fresh_and_tls_downgrade_is_never_pooled() -> TestRes
           }
           let mut tls_active = false;
           let mut served_here = 0_usize;
-          while let Some(line) = conn.read_line().await {
+          loop {
+            let line = match hio_exec::select(c_tok.aborted(), conn.read_line()).await {
+              Either::Left(_) => return,
+              Either::Right(Some(line)) => line,
+              Either::Right(None) => return,
+            };
             let Some((verb, _)) = parse_cmd_line(&line) else {
               break;
             };
@@ -563,7 +569,12 @@ fn stale_pooled_421_redials_fresh_and_tls_downgrade_is_never_pooled() -> TestRes
                 if !conn.write_all(b"354 Go\r\n").await {
                   return;
                 }
-                while let Some(d) = conn.read_line().await {
+                loop {
+                  let d = match hio_exec::select(c_tok.aborted(), conn.read_line()).await {
+                    Either::Left(_) => return,
+                    Either::Right(Some(d)) => d,
+                    Either::Right(None) => break,
+                  };
                   if d == ".\r\n" {
                     break;
                   }
@@ -646,6 +657,7 @@ fn stale_pooled_421_redials_fresh_and_tls_downgrade_is_never_pooled() -> TestRes
     assert_eq!(mail_cnt.get(), 3);
     assert_eq!(conn_seq.get(), 4);
 
+    drop(client);
     stop.abort();
     let _ = srv_task.await;
     let _ = dns_task.await;

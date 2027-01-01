@@ -96,7 +96,7 @@ fn compute_sys_flag_li(plan: &PlanRef<'_>) -> Vec<bool> {
             stack.pop();
             continue;
           }
-          any_expr_child(ir, node, |child| {
+          any_expr_child(&ir, node, |child| {
             let child_idx = child.index();
             if child_idx < node_cnt && state_li[child_idx] == 0 {
               stack.push(child_idx);
@@ -106,7 +106,7 @@ fn compute_sys_flag_li(plan: &PlanRef<'_>) -> Vec<bool> {
         }
         1 => {
           let node = &node_li[index];
-          flag_li[index] = any_expr_child(ir, node, |child| {
+          flag_li[index] = any_expr_child(&ir, node, |child| {
             flag_li.get(child.index()).copied().unwrap_or(false)
           });
           state_li[index] = 2;

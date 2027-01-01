@@ -11,7 +11,7 @@ use anydb_spi_kv::{
   KeyRange, KvBatch, KvResult, KvStore, ScanStatus, ShardFence, VersionedVal, WriteItem,
 };
 use anydb_spi_tenant::{ApiTokenIssueReq, CapMask, TenantPlaneSpi, VALKEY_ALL, ValkeyOp};
-use anydb_spi_type::{DeadlineMs, Epoch, HlcTs, PrincipalId, TenantId};
+use anydb_spi_type::{DeadlineMs, EngineId, EngineMask, Epoch, HlcTs, PrincipalId, TenantId};
 use anydb_tenant::TenantPlane;
 use anydb_usage::channel_pair;
 use anydb_valkey_engine::{

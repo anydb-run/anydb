@@ -65,8 +65,19 @@ impl KvStore for PolicyCountKvStore {
     self.inner.get(key, ts, dl).await
   }
 
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    ts: Option<HlcTs>,
+    dl: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    if self.policy_key.borrow().as_deref() == Some(key) {
+      self.policy_get_cnt.set(self.policy_get_cnt.get() + 1);
+    }
+    self.inner.get_versioned(key, ts, dl).await
+  }
+
   fwd_kv! {
-    get_versioned(k: &[u8], ts: Option<HlcTs>, dl: Option<DeadlineMs>) -> KvResult<Option<VersionedVal>>;
     batch_get(ks: &[&[u8]], ts: Option<HlcTs>, dl: Option<DeadlineMs>) -> KvResult<Vec<Option<Vec<u8>>>>;
     scan(r: &KeyRange, ts: Option<HlcTs>, dl: Option<DeadlineMs>) -> KvResult<Vec<KvPair>>;
     scan_into(r: &KeyRange, ts: Option<HlcTs>, out: &mut KvBatch, dl: Option<DeadlineMs>) -> KvResult<ScanStatus>;

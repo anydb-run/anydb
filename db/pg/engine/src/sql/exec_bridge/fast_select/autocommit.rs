@@ -1,6 +1,6 @@
 //! Autocommit unlocked point-select fast path with direct flat encoding.
 
-use core::{cell::Cell, mem::take};
+use core::cell::Cell;
 use std::time::Instant;
 
 use anydb_base::{Datum, HandleKind, apply_numeric_scale, now_instant};
@@ -20,6 +20,7 @@ use anydb_tuple::{Error as TupleError, RowCell, RowKeyAad, RowV2, TupleBuf};
 use ordkey::encode_i64_arr;
 
 use super::{
+  ParamSlotGuard,
   plan::{PointProbe, PointSelectFastPlan, resolve_fast_limit, resolve_point_probe},
   probe_key::{PointKeySet, ProbeKeyBuf},
 };
@@ -610,21 +611,6 @@ async fn execute_autocommit_unique<B: KvStore + Clone + 'static>(
   Ok(Some(emitted))
 }
 
-/// Restores moved `param_li` back to the caller on every return or cancel path.
-struct ParamSlotGuard<'a> {
-  dst: &'a mut Vec<OwnedDatum>,
-  slot: SlotValue,
-  moved: bool,
-}
-
-impl Drop for ParamSlotGuard<'_> {
-  fn drop(&mut self) {
-    if self.moved {
-      *self.dst = take(&mut self.slot.param_li);
-    }
-  }
-}
-
 /// Encodes an unlocked point select directly into `out`. Only a unique-index
 /// lookup needs a transaction to keep both reads on the same snapshot.
 pub(crate) async fn execute_point_select_autocommit<
@@ -659,17 +645,7 @@ pub(crate) async fn execute_point_select_autocommit<
     effect.set_time_zone_name(time_zone);
     Rc::new(RefCell::new(effect))
   });
-  let moved = fast.has_param && !param_li.is_empty();
-  let param_vec = if moved { take(param_li) } else { Vec::new() };
-  let guard = ParamSlotGuard {
-    dst: param_li,
-    slot: SlotValue {
-      param_li: param_vec,
-      effect: effect_cell.clone(),
-      ..SlotValue::default()
-    },
-    moved,
-  };
+  let guard = ParamSlotGuard::new(param_li, fast.has_param, effect_cell.clone());
   let probe = resolve_point_probe(&PlanIr::as_ref(plan), fast, &guard.slot, stmt_now_micro);
   let Some(probe) = probe else {
     return Ok(None);

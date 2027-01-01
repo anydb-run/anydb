@@ -171,12 +171,20 @@ impl QueueDispatcher {
     }
   }
 
-  fn can_shed_slots(&self, shed_slots: &[usize]) -> bool {
-    let mut remaining = Vec::with_capacity(self.queues.len());
-    for (idx, q) in self.queues.iter().enumerate() {
-      if q.is_some() && !shed_slots.contains(&idx) {
-        remaining.push(idx);
+  fn can_shed_slots(&self, shed_slots: &[usize], remaining: &mut Vec<usize>) -> bool {
+    remaining.clear();
+    for (idx, q_opt) in self.queues.iter().enumerate() {
+      if shed_slots.contains(&idx) {
+        continue;
       }
+      let Some(cell) = q_opt.as_ref() else {
+        continue;
+      };
+      let q = cell.borrow();
+      if q.closed || q.aborted {
+        continue;
+      }
+      remaining.push(idx);
     }
     if remaining.len() < self.durability.needed {
       return false;
@@ -185,20 +193,24 @@ impl QueueDispatcher {
     verify_confirmed_fault_domain_budget(
       self.codec.profile(),
       &domains,
-      &remaining,
+      remaining,
       self.durability.fault_budget,
       self.durability.meta_fault_tolerance,
     )
     .is_ok()
   }
 
-  fn try_push_round(&mut self, pending: &mut Vec<(usize, Vec<u8>)>) {
-    let mut next_pending = Vec::new();
-    for (slot_idx, chunk) in mem::take(pending) {
+  fn try_push_round(
+    &mut self,
+    pending: &mut Vec<(usize, Vec<u8>)>,
+    next_pending: &mut Vec<(usize, Vec<u8>)>,
+  ) {
+    next_pending.clear();
+    for (slot_idx, chunk) in pending.drain(..) {
       let Some(queue) = self.queues.get(slot_idx).and_then(Option::as_ref) else {
         continue;
       };
-      let q = queue.borrow_mut();
+      let q = queue.borrow();
       if q.closed || q.aborted {
         drop(q);
         self.queues[slot_idx] = None;
@@ -221,59 +233,80 @@ impl QueueDispatcher {
         }
       }
     }
-    *pending = next_pending;
+    mem::swap(pending, next_pending);
   }
 
   pub(super) async fn push_round(&mut self, mut pending: Vec<(usize, Vec<u8>)>) {
+    let mut next_pending = Vec::new();
+    self.try_push_round(&mut pending, &mut next_pending);
+    if pending.is_empty() {
+      return;
+    }
+
+    let timer_ready = try_now_ns().is_ok();
+    let wake = Rc::clone(&self.space);
+    // Keep the lag deadline across unrelated `self.space` notifications from fast shards.
+    let mut lag_sleep = pin!(None::<Sleep>);
+    let mut blocked_slots = Vec::with_capacity(pending.len());
+    let mut remaining_slots = Vec::with_capacity(self.queues.len());
+
     loop {
-      self.try_push_round(&mut pending);
-      if pending.is_empty() {
-        return;
+      blocked_slots.clear();
+      blocked_slots.extend(pending.iter().map(|(idx, _)| *idx));
+      let mut can_shed = timer_ready && self.can_shed_slots(&blocked_slots, &mut remaining_slots);
+      if !can_shed {
+        lag_sleep.as_mut().set(None);
       }
-      let timer_ready = try_now_ns().is_ok();
-      let wake = Rc::clone(&self.space);
+
       let mut wake_fut = pin!(wake.notified());
-      let mut lag_sleep = pin!(None::<Sleep>);
-      let mut shed_slots = Vec::new();
       let mut any_ready = false;
+      let mut shed = false;
 
       poll_fn(|cx| {
-        if wake_fut.as_mut().poll(cx).is_ready() {
-          any_ready = true;
-          return Poll::Ready(());
-        }
         for &(slot_idx, _) in &pending {
           let Some(queue) = self.queues.get(slot_idx).and_then(Option::as_ref) else {
             any_ready = true;
             return Poll::Ready(());
           };
-          let q = queue.borrow();
-          if q.can_accept() {
+          if queue.borrow().can_accept() {
             any_ready = true;
             return Poll::Ready(());
           }
         }
 
-        let blocked_slots: Vec<usize> = pending.iter().map(|(idx, _)| *idx).collect();
-        if timer_ready && self.can_shed_slots(&blocked_slots) {
-          if lag_sleep.as_mut().as_pin_mut().is_none() {
-            lag_sleep.as_mut().set(Some(sleep(self.tail_window)));
+        if can_shed {
+          let timed_out = if self.tail_window.is_zero() {
+            true
+          } else {
+            if lag_sleep.as_mut().as_pin_mut().is_none() {
+              lag_sleep.as_mut().set(Some(sleep(self.tail_window)));
+            }
+            lag_sleep
+              .as_mut()
+              .as_pin_mut()
+              .is_some_and(|s| s.poll(cx).is_ready())
+          };
+          if timed_out {
+            if self.can_shed_slots(&blocked_slots, &mut remaining_slots) {
+              shed = true;
+              return Poll::Ready(());
+            }
+            can_shed = false;
+            lag_sleep.as_mut().set(None);
           }
-          if lag_sleep
-            .as_mut()
-            .as_pin_mut()
-            .is_some_and(|s| s.poll(cx).is_ready())
-          {
-            shed_slots = blocked_slots;
-            return Poll::Ready(());
-          }
+        }
+
+        if wake_fut.as_mut().poll(cx).is_ready() {
+          any_ready = true;
+          return Poll::Ready(());
         }
         Poll::Pending
       })
       .await;
 
-      if !any_ready && !shed_slots.is_empty() {
-        for slot_idx in shed_slots {
+      if !any_ready && shed {
+        lag_sleep.as_mut().set(None);
+        for &slot_idx in &blocked_slots {
           if let Some(queue) = self.queues[slot_idx].take() {
             let tx = {
               let mut q = queue.borrow_mut();
@@ -288,6 +321,12 @@ impl QueueDispatcher {
           }
         }
         pending.clear();
+        return;
+      }
+
+      self.try_push_round(&mut pending, &mut next_pending);
+      if pending.is_empty() {
+        lag_sleep.as_mut().set(None);
         return;
       }
     }

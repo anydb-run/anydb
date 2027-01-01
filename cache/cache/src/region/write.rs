@@ -9,7 +9,7 @@ use hio_trait::FsExtDriver;
 use super::{
   DiskCacheErr, DiskCacheResult, REGION_SCRATCH_HIGH_WATER_CAP, RegionCache,
   index::{CacheState, InflightDirect, KeyHash, MAX_FRAME_LEN, Slot},
-  io, map_io, round_up, trim_vec_cap,
+  io, round_up, trim_vec_cap,
 };
 use crate::{
   CacheBytes,
@@ -548,7 +548,13 @@ impl<D: FsExtDriver> RegionCache<D> {
     let mut reclaim_tries = 0_usize;
 
     loop {
-      self.reclaim_if_tainted_locked().await?;
+      // Drain tombstones staged while an earlier reclaim or flush was suspended
+      // before checking remaining capacity or appending `(key, val)`.
+      let had_tombstones = !self.state.borrow().pending_tombstones.is_empty();
+      self.drain_pending_tombstones_locked().await?;
+      if had_tombstones {
+        reclaim_tries = 0;
+      }
 
       let need_reclaim = {
         let state = self.state.borrow();

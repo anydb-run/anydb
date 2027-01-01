@@ -198,11 +198,11 @@ fn sync_gate_cdc_fails_closed_on_decode_kv_key_error_without_confirm() -> TestRe
     sleep(Duration::from_millis(20));
     assert!(remote.gate_is_stale());
 
-    // Inject a TENANT key with an unknown record kind tag (`b'x'`) so decode_kv_key errors.
+    // Inject a TENANT key with an unknown record kind tag (`b'z'`) so decode_kv_key errors.
     let bad_tag = colocated_key_with_shard(
       &TenantId::ROOT.get().to_be_bytes(),
       TenantRow::TABLE.get(),
-      b'x',
+      b'z',
       &[1],
     );
     let fence = kv.shard_fence(&bad_tag)?;

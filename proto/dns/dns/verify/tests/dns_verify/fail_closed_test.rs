@@ -1,8 +1,5 @@
 //! Regression tests for fail-closed `claim_global_domain`, domain normalization, and TXT decoding.
 
-#[path = "common/mod.rs"]
-mod common;
-
 use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -22,11 +19,12 @@ use anydb_spi_type::{
   DatabaseId, DeadlineMs, EngineId, Epoch, HlcTs, SchemaId, TenantId, cname_slug,
 };
 use anydb_store::KvRelEngine;
-use common::{
+use hio_dns::dns_wire::RData;
+
+use crate::common::{
   FakeLookup, TestCnameBaseRow, TestMailDomainRow, TestMailDomainRowKey, block_on, fixture,
   register_test_mail_schemas,
 };
-use hio_dns::dns_wire::RData;
 
 #[derive(Clone)]
 struct SlugRaceKvStore {

@@ -34,7 +34,7 @@ use hio_trait::{DriverCfg, IdleEvent, SignalKind};
 
 const CERT_DER: &[u8] = include_bytes!("../../../core/test/fixture/certs/localhost.der");
 const ALT_CERT_DER: &[u8] =
-  include_bytes!("../../../core/test/fixture/certs/expires_2027_01_01.der");
+  include_bytes!("../../../core/test/fixture/certs/expires_2050_01_01.der");
 const KEY_DER: &[u8] = include_bytes!("../../../core/test/fixture/certs/key.der");
 const CERT_PEM: &str = include_str!("../../../core/test/fixture/certs/localhost.pem");
 const KEY_PEM: &str = include_str!("../../../core/test/fixture/certs/key.pem");

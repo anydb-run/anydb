@@ -11,12 +11,12 @@ use anydb_expr::{BinaryOp, ExprId, ExprIr, ExprNode, FuncId};
 use anydb_index::{HnswKindConfig, VectorMetric, encode_expr, encode_hnsw_kind_raw};
 use anydb_plan::{
   BoundValue, Error, ExprTy, NoStatsCatalog, PlanIr, PlanNode, ProjectItem, ScanNode, Slot,
-  SortKey, StatsCatalog, StmtKind, SystemColumn, TableSnapshot,
+  SortKey, StatsCatalog, StatsCatalogSpi, StmtKind, SystemColumn, TableSnapshot,
   opt::{
-    AccessProbe, ColumnStat, IndexExprPredicate, IndexPredicate, IndexProbe, OptimizerPipeline,
-    OrBranchProbe, PredClass, TableStat,
+    AccessProbe, ColumnStat, IndexPredicate, IndexProbe, OptimizerPipeline, OrBranchProbe,
+    PredClass, TableStat,
     index::{
-      CoveringCheck, ExprProbe, build_covering_scan_plan, try_index_choice_li,
+      CoveringCheck, ExprProbe, IndexExprPredicate, build_covering_scan_plan, try_index_choice_li,
       try_index_expression_matches, try_pk_point_col_li, try_primary_key_col_li,
       try_select_access_path, try_select_index, try_select_index_merge_path,
       try_select_scan_access,
@@ -621,7 +621,7 @@ fn predicate_pushdown_keeps_unmapped_slots_above_project() -> TestResult {
     return Err("expected remaining upper filter for computed slot 0".into());
   };
   assert!(matches!(
-    plan.expr.node(*remain),
+    plan.expr_ir().node(*remain),
     Some(ExprNode::Binary { .. })
   ));
   let Some(PlanNode::Project { input: pushed, .. }) = plan.node(*top_in) else {

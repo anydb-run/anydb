@@ -1,7 +1,7 @@
 //! Focused regression tests for fail-closed config/handle validation, error surfacing,
 //! and hot read buffer reuse in `anydb_obj_disk`.
 
-use core::error::Error;
+use core::{cell::Cell, error::Error};
 #[cfg(unix)]
 use std::io::{Read, Seek, SeekFrom};
 use std::{
@@ -63,7 +63,17 @@ impl Drop for WitnessFsGuard {
   }
 }
 
-struct MissingDstWitnessFs;
+struct MissingDstWitnessFs {
+  skip_remaining: Cell<usize>,
+}
+
+impl MissingDstWitnessFs {
+  fn new(skip_calls: usize) -> Self {
+    Self {
+      skip_remaining: Cell::new(skip_calls),
+    }
+  }
+}
 
 impl WitnessFs for MissingDstWitnessFs {
   fn write_and_sync<'a>(
@@ -91,13 +101,19 @@ impl WitnessFs for MissingDstWitnessFs {
 
   fn write_atomic<'a>(
     &'a self,
-    _dst_path: &'a Path,
+    dst_path: &'a Path,
     _tmp_name: &'a str,
-    _bytes: Vec<u8>,
+    bytes: Vec<u8>,
     _sync_policy: SyncPolicy,
   ) -> WitnessIoFuture<'a> {
-    // Return Ok without creating dst_path so reopen in write_witness_slot must propagate NotFound.
-    Box::pin(async { Ok(()) })
+    let skip = self.skip_remaining.get();
+    if skip > 0 {
+      self.skip_remaining.set(skip - 1);
+      // Skip creating dst_path so reopen in write_witness_slot fails with NotFound.
+      return Box::pin(async { Ok(()) });
+    }
+    let res = fs::write(dst_path, &bytes).map_err(|err| ObjErr::Io(Box::new(err)));
+    Box::pin(async move { res })
   }
 }
 
@@ -288,7 +304,7 @@ fn witness_reopen_failure_propagates_instead_of_setting_synced() -> TestResult {
       checksum_alg: ChecksumAlg::Crc32c,
     };
     let store = DiskObjStore::open(cfg).await?;
-    let _guard = WitnessFsGuard::install(Rc::new(MissingDstWitnessFs));
+    let _guard = WitnessFsGuard::install(Rc::new(MissingDstWitnessFs::new(1)));
     let key = ObjKey::parse("witness/reopen-fail")?;
     let err = store
       .put(&key, b"payload", PutCond::if_absent())
@@ -297,6 +313,43 @@ fn witness_reopen_failure_propagates_instead_of_setting_synced() -> TestResult {
     assert!(
       matches!(err, Some(ObjErr::NotFound)),
       "expected NotFound propagated from missing witness reopen, got {err:?}"
+    );
+    assert!(matches!(
+      store.get(&key).await.err(),
+      Some(ObjErr::NotFound)
+    ));
+
+    // Double failure (initial publish + rollback publish) must fail closed and invalidate handle.
+    let dir2 = CleanDir(temp_root("witness-reopen-double-err"));
+    let cfg2 = DiskCfg {
+      root: dir2.0.clone(),
+      block_byte: 4096,
+      sync_policy: SyncPolicy::SyncData,
+      checksum_alg: ChecksumAlg::Crc32c,
+    };
+    let store2 = DiskObjStore::open(cfg2).await?;
+    let _guard2 = WitnessFsGuard::install(Rc::new(MissingDstWitnessFs::new(2)));
+    let err2 = store2
+      .put(&key, b"payload", PutCond::if_absent())
+      .await
+      .err();
+    assert!(
+      matches!(
+        err2,
+        Some(ObjErr::Backend(ref msg)) if msg.contains("wal rollback failed after")
+      ),
+      "expected Backend rollback error on double witness reopen failure, got {err2:?}"
+    );
+    let follow_err = store2
+      .put(&key, b"payload", PutCond::if_absent())
+      .await
+      .err();
+    assert!(
+      matches!(
+        follow_err,
+        Some(ObjErr::Backend(ref msg)) if msg.contains("invalidated")
+      ),
+      "expected invalidated handle error after failed witness reconcile, got {follow_err:?}"
     );
     Ok(())
   }))

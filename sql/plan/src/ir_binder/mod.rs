@@ -370,21 +370,6 @@ fn output_name<D: SqlDialect>(expr: &IrExpr) -> String {
   }
 }
 
-/// Whether the shared infix operator yields a boolean predicate.
-const fn is_predicate(op: BinaryOp) -> bool {
-  matches!(
-    op,
-    BinaryOp::Eq
-      | BinaryOp::NotEq
-      | BinaryOp::Lt
-      | BinaryOp::LtEq
-      | BinaryOp::Gt
-      | BinaryOp::GtEq
-      | BinaryOp::IsDistinctFrom
-      | BinaryOp::IsNotDistinctFrom
-  )
-}
-
 /// Maps a shared infix operator to the executor operator.
 const fn lower_binary_op(op: BinaryOp) -> PlanBinaryOp {
   match op {

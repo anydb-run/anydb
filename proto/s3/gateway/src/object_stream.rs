@@ -9,13 +9,14 @@ use anydb_spi_obj::{
   PutCond, StreamPutInit,
 };
 use anydb_spi_tenant::AuthSession;
+use anydb_spi_type::{EngineId, TenantId};
 use anydb_tenant::ResourceRecord;
 use chunk_aead::{ChunkCfg, ChunkCoalescer};
 use crc32c_simd::{Crc32cHasher, crc32c};
 use hio::srv::Ctx;
 
 use crate::{
-  auth::refresh_tenant_state,
+  auth::{check_gate_fresh_synced, refresh_tenant_state},
   bucket_cfg::BucketVersioningState,
   checksum::{
     SSEC_CHUNK_BYTE, SseCustomerKey, SseEnvScope, chunked_sealed_total_len, map_chunk_err,
@@ -150,6 +151,28 @@ impl<
   L: S3QuotaLeaseSpi + 'static,
 > S3Store<B, O, S, L>
 {
+  /// Refreshes tenant CDC state and enforces active S3 write-gate and tenant-quota rules.
+  pub(crate) async fn refresh_write_gate(&self, tenant_id: TenantId) -> S3Result<()> {
+    refresh_tenant_state(&self.plane, tenant_id).await?;
+    let gate = match self.plane.check_gate_fresh(tenant_id) {
+      Ok(gate) => gate,
+      Err(_) => check_gate_fresh_synced(&self.plane, tenant_id).await?,
+    };
+    if gate.suspended || !gate.engine_mask.contains(EngineId::S3) {
+      return Err(S3Error::new(
+        S3ErrCode::AccessDenied,
+        "S3 engine disabled or tenant suspended",
+      ));
+    }
+    if gate.quota_exceeded {
+      return Err(S3Error::new(
+        S3ErrCode::QuotaExceeded,
+        "tenant storage quota exceeded",
+      ));
+    }
+    Ok(())
+  }
+
   pub(crate) fn prepare_write_sse(
     &self,
     bucket_id: u64,
@@ -479,7 +502,7 @@ impl<
       PreflightQuota::QuotaUnconfigured => None,
       PreflightQuota::Unchecked => match &quota_ctx {
         Some(qctx) => {
-          if let Err(err) = refresh_tenant_state(&self.plane, session.tenant_id).await {
+          if let Err(err) = self.refresh_write_gate(session.tenant_id).await {
             self.reclaim_aborted_blob(Some(coord), Some(ok)).await;
             return Err(err);
           }

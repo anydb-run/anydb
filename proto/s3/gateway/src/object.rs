@@ -17,7 +17,7 @@ use hio::srv::{Ctx, Response, StatusCode};
 use hio_exec::try_join;
 
 use crate::{
-  auth::{CAP_S3_WRITE, QueryParams, now_ms, refresh_tenant_state},
+  auth::{CAP_S3_WRITE, QueryParams, now_ms},
   checksum::{apply_checksum_header, parse_http_or_iso_secs},
   epoch_alloc::{begin_locked_txn, jitter_backoff_sleep, should_retry_after_rollback},
   error::{S3ErrCode, S3Error, S3Result, is_retryable_kv_err, retry_s3_kv},
@@ -347,9 +347,9 @@ impl<
     let etag_str = format_etag_bytes(&etag, 0);
     let new_coord = blob_entry.as_ref().map(|entry| entry.blob_coord);
 
-    // Streaming >50ms payloads can outlive the 50ms CDC freshness window; refresh before event staging.
+    // Streaming >50ms payloads can outlive the 50ms CDC freshness window; refresh and verify tenant gate.
     if let Err(err) = retry_s3_kv(8, || async {
-      refresh_tenant_state(&self.plane, session.tenant_id).await
+      self.refresh_write_gate(session.tenant_id).await
     })
     .await
     {

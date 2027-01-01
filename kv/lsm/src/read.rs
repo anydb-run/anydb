@@ -434,9 +434,12 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     wave: &[&SstMeta],
     key: &[u8],
   ) -> LsmResult<Option<Option<Vec<u8>>>> {
-    type L0Slot = Option<LsmResult<Option<Option<Vec<u8>>>>>;
+    type L0Val = Option<Vec<u8>>;
+    type L0Slot = Option<LsmResult<Option<L0Val>>>;
+    type L0Outcome = LsmResult<L0Val>;
+    type L0Winner = Rc<RefCell<Option<L0Outcome>>>;
     let slots: Rc<RefCell<Vec<L0Slot>>> = Rc::new(RefCell::new(vec![None; wave.len()]));
-    let winner: Rc<RefCell<Option<LsmResult<Option<Vec<u8>>>>>> = Rc::new(RefCell::new(None));
+    let winner: L0Winner = Rc::new(RefCell::new(None));
     let futs = wave.iter().enumerate().map(|(idx, &meta)| {
       let (slots, winner) = (Rc::clone(&slots), Rc::clone(&winner));
       async move {

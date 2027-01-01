@@ -23,9 +23,9 @@ use anydb_mail_core::{
 use anydb_mail_core::{Error as MailCoreErr, OUTBOX_FAILED};
 use anydb_mail_route::{AttemptOutcome, MailOutboxScheduler, SchedulerCfg};
 use anydb_mail_server::{
-  Error, MailCertStore, MailServer, MailServerConfig, MailUsageDelta, MailUsagePoint,
-  MailUsageSink, OutboxAttemptCompleteReq, SubmitTxReq, fold_mail_usage_to_rollup,
-  query_mail_usage_subtree, resolve_quota_group_id,
+  Error, MailCertStore, MailServer, MailServerConfig, MailUsageDelta, MailUsageSink,
+  OutboxAttemptCompleteReq, SubmitTxReq, fold_mail_usage_to_rollup, query_mail_usage_subtree,
+  resolve_quota_group_id,
 };
 #[cfg(feature = "send")]
 use anydb_mail_server::{OutboxSendResultsReq, helo_for_source, try_helo_for_source};
@@ -528,44 +528,44 @@ fn dispatch_fails_closed_on_corrupt_outbox_raw_blob_ref() {
       .expect("auth")
       .expect("principal");
 
-    let mut tx = srv.begin_submit_tx(SubmitTxReq {
-      peer: peer_v6(),
-      helo: "c.example",
-      sender: "alice@example.com",
-      rcpt_li: vec!["dest@outside.example".to_owned()],
-      principal,
-      tls_used: true,
-    });
-    srv
-      .append_chunk(
-        &mut tx,
-        b"From: alice@example.com\r\nSubject: blob\r\n\r\nhi",
-      )
-      .expect("chunk");
-    let ob_id: u64 = srv
-      .commit_tx_at(tx, 200)
-      .await
-      .expect("commit")
-      .parse()
-      .expect("id");
-
-    // Corrupt `raw_blob_raw` on the persisted outbox record.
-    let mut corrupt_ob = srv
-      .plane()
-      .get_outbox(tid, ob_id)
-      .await
-      .expect("get")
-      .expect("ob");
-    corrupt_ob.raw_blob_raw = vec![0xff, 0xff, 0xff];
-    srv
-      .plane()
-      .put_outbox(tid, &corrupt_ob)
-      .await
-      .expect("put corrupt");
+    let submit_corrupt = |at_ms: u64, subject: &str| {
+      let mut tx = srv.begin_submit_tx(SubmitTxReq {
+        peer: peer_v6(),
+        helo: "c.example",
+        sender: "alice@example.com",
+        rcpt_li: vec!["dest@outside.example".to_owned()],
+        principal: principal.clone(),
+        tls_used: true,
+      });
+      let body = format!("From: alice@example.com\r\nSubject: {subject}\r\n\r\nhi");
+      srv.append_chunk(&mut tx, body.as_bytes()).expect("chunk");
+      async move {
+        let ob_id: u64 = srv
+          .commit_tx_at(tx, at_ms)
+          .await
+          .expect("commit")
+          .parse()
+          .expect("id");
+        let mut corrupt_ob = srv
+          .plane()
+          .get_outbox(tid, ob_id)
+          .await
+          .expect("get")
+          .expect("ob");
+        corrupt_ob.raw_blob_raw = vec![0xff, 0xff, 0xff];
+        srv
+          .plane()
+          .put_outbox(tid, &corrupt_ob)
+          .await
+          .expect("put corrupt");
+        (ob_id, corrupt_ob)
+      }
+    };
 
     // 1. `complete_outbox_attempt(Delivered)` rejects corrupt `raw_blob_raw` instead of metering 0 bytes.
+    let (_ob_id1, corrupt_ob1) = submit_corrupt(200, "blob1").await;
     let mut sched1 = MailOutboxScheduler::new(SchedulerCfg {
-      shard_bucket: corrupt_ob.shard_bucket,
+      shard_bucket: corrupt_ob1.shard_bucket,
       host_id: 1,
       lease_ms: 1_000,
       max_retry: 2,
@@ -601,17 +601,9 @@ fn dispatch_fails_closed_on_corrupt_outbox_raw_blob_ref() {
     assert!(sink.take().is_empty());
 
     // 2. `complete_outbox_send_results` (terminal PermFail -> OUTBOX_FAILED) rejects corrupt `raw_blob_raw`.
-    corrupt_ob.state = anydb_mail_core::OUTBOX_PENDING;
-    corrupt_ob.next_attempt_ms = 300;
-    corrupt_ob.lease_until_ms = 0;
-    corrupt_ob.attempt_cnt = 1;
-    srv
-      .plane()
-      .put_outbox(tid, &corrupt_ob)
-      .await
-      .expect("reset");
+    let (_ob_id2, corrupt_ob2) = submit_corrupt(300, "blob2").await;
     let mut sched2 = MailOutboxScheduler::new(SchedulerCfg {
-      shard_bucket: corrupt_ob.shard_bucket,
+      shard_bucket: corrupt_ob2.shard_bucket,
       host_id: 2,
       lease_ms: 1_000,
       max_retry: 2,
@@ -623,6 +615,7 @@ fn dispatch_fails_closed_on_corrupt_outbox_raw_blob_ref() {
       .tick_outbox_and_bounce(&mut sched2, tid, 300)
       .await
       .expect("tick2");
+    let _ = sink.take();
     let err2 = srv
       .complete_outbox_send_results(
         &mut sched2,
@@ -648,33 +641,32 @@ fn dispatch_fails_closed_on_corrupt_outbox_raw_blob_ref() {
     assert!(sink.take().is_empty());
 
     // 3. `tick_outbox_and_bounce` dead-lettering exhausted outbox rejects corrupt `raw_blob_raw`.
-    corrupt_ob.state = anydb_mail_core::OUTBOX_PENDING;
-    corrupt_ob.attempt_cnt = 2;
-    corrupt_ob.next_attempt_ms = 400;
-    corrupt_ob.lease_until_ms = 0;
-    srv
-      .plane()
-      .put_outbox(tid, &corrupt_ob)
-      .await
-      .expect("reset dead");
+    let (ob_id3, corrupt_ob3) = submit_corrupt(400, "blob3").await;
     let mut sched3 = MailOutboxScheduler::new(SchedulerCfg {
-      shard_bucket: corrupt_ob.shard_bucket,
+      shard_bucket: corrupt_ob3.shard_bucket,
       host_id: 3,
-      lease_ms: 1_000,
-      max_retry: 2,
+      lease_ms: 50,
+      max_retry: 1,
       base_backoff_ms: 10,
       max_backoff_ms: 50,
     });
     sched3.notify_due(400);
-    let err3 = srv
+    let tick3 = srv
       .tick_outbox_and_bounce(&mut sched3, tid, 400)
+      .await
+      .expect("claim before lease expiry");
+    assert_eq!(tick3.claimed.len(), 1);
+    let _ = sink.take();
+    sched3.notify_due(450);
+    let err3 = srv
+      .tick_outbox_and_bounce(&mut sched3, tid, 450)
       .await
       .expect_err("corrupt blob ref must fail dead-letter metering");
     assert!(matches!(err3, Error::Mail(MailCoreErr::InvalidRow(_))));
     assert!(sink.take().is_empty());
     let final_ob = srv
       .plane()
-      .get_outbox(tid, ob_id)
+      .get_outbox(tid, ob_id3)
       .await
       .expect("get final")
       .expect("final ob");

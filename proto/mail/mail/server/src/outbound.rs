@@ -360,10 +360,7 @@ pub fn try_helo_for_source(
 /// instead of falling back to `fallback_host` and breaking IPv6 FCrDNS.
 #[must_use]
 pub fn helo_for_source(src_ip: IpAddr, sender_domain: &str, fallback_host: &str) -> String {
-  match try_helo_for_source(src_ip, sender_domain, fallback_host) {
-    Ok(host) => host,
-    Err(_) => String::new(),
-  }
+  try_helo_for_source(src_ip, sender_domain, fallback_host).unwrap_or_default()
 }
 
 #[cfg(feature = "send")]

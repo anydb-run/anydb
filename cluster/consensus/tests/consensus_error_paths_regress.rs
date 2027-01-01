@@ -347,7 +347,7 @@ fn start_fs_cluster_node<F: FsDriver + 'static>(
   drv: WitnessDriver<HioFsDurableLog<F>>,
   net_cfg: WitnessNetCfg,
 ) -> WitnessNode<PlatDriver, HioFsDurableLog<F>> {
-  let route = DcidRoute::new(0, (drv.self_id().0 & 0xFF) as u8);
+  let route = DcidRoute::new(0, (drv.replica().self_id().0 & 0xFF) as u8);
   let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
   WitnessNode::<PlatDriver, HioFsDurableLog<F>>::start(
     drv,

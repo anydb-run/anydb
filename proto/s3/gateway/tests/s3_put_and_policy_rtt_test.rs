@@ -8,7 +8,6 @@ use core::cell::Cell;
 use std::rc::Rc;
 
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
-use anydb_mock_obj::MemObjStore;
 use anydb_obj_s3::{
   INLINE_MAX_BYTE, PACK_MAX_BYTE,
   key::{OBJ_EXTRA_META, OBJ_PREFIX, OBJ_WRITE_INTENT},
@@ -419,21 +418,42 @@ async fn put_skips_extra_meta_reads_and_overlaps_commit_checks() {
   );
 
   // Unconditional shrinking overwrite under tight bucket quota succeeds without reading ObjectExtraMeta.
+  assert_eq!(
+    send_signed(ep, "PUT", "/put-rtt-quota-bkt", creds, &[], b"")
+      .await
+      .status,
+    200
+  );
   let quota_xml = b"<QuotaConfiguration><MaxLogicalBytes>100</MaxLogicalBytes><MaxObjectCount>10</MaxObjectCount></QuotaConfiguration>";
   assert_eq!(
-    send_signed(ep, "PUT", "/put-rtt-bkt?quota", creds, &[], quota_xml)
+    send_signed(ep, "PUT", "/put-rtt-quota-bkt?quota", creds, &[], quota_xml)
       .await
       .status,
     200
   );
   assert_eq!(
-    send_signed(ep, "PUT", "/put-rtt-bkt/q.bin", creds, &[], &[0x11u8; 80])
-      .await
-      .status,
+    send_signed(
+      ep,
+      "PUT",
+      "/put-rtt-quota-bkt/q.bin",
+      creds,
+      &[],
+      &[0x11u8; 80]
+    )
+    .await
+    .status,
     200
   );
   metered.cnt.reset();
-  let shrink = send_signed(ep, "PUT", "/put-rtt-bkt/q.bin", creds, &[], &[0x22u8; 50]).await;
+  let shrink = send_signed(
+    ep,
+    "PUT",
+    "/put-rtt-quota-bkt/q.bin",
+    creds,
+    &[],
+    &[0x22u8; 50],
+  )
+  .await;
   assert_eq!(shrink.status, 200, "shrinking overwrite under quota failed");
   assert_eq!(
     metered.cnt.extra_meta_reads.get(),
@@ -441,7 +461,7 @@ async fn put_skips_extra_meta_reads_and_overlaps_commit_checks() {
     "quota overwrite must only read ObjectCurrentRecord"
   );
   assert_eq!(
-    send_signed(ep, "GET", "/put-rtt-bkt/q.bin", creds, &[], b"")
+    send_signed(ep, "GET", "/put-rtt-quota-bkt/q.bin", creds, &[], b"")
       .await
       .body,
     &[0x22u8; 50]

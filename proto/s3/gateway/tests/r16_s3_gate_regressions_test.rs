@@ -55,6 +55,11 @@ impl KvTxn for LockInjectTxn {
   }
 
   async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
+    if self.locked_lc
+      && let Some(err) = self.parent.txn_batch_get_fail_li.borrow_mut().pop_front()
+    {
+      return Err(err);
+    }
     self.inner.get(key, deadline).await
   }
 

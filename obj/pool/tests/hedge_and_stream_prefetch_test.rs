@@ -439,7 +439,7 @@ async fn get_stream_prefetch_bounds_concurrency_preserves_order_and_cancels_clea
     sleep(Duration::from_millis(5)).await;
   }
   assert_eq!(tc.cluster.active_extent_pin_cnt(), 1);
-  drop(drop_task);
+  drop_task.abort();
   yield_once().await;
   assert_eq!(tc.cluster.active_extent_pin_cnt(), 0);
   assert_eq!(tc.inflight.get(), 0);

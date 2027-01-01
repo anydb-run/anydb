@@ -98,6 +98,7 @@ fn reclaim_is_o1_without_reverse_index_and_evicts_stale_region() {
   let cfg = RegionCfg::new("/k04_rev", 4, region_byte)
     .with_direct(false)
     .with_write_buf_byte(payload)
+    .with_reclaim_invalid_ratio_pct(100)
     .with_recover_mode(RecoverMode::None);
 
   exec.block_on(hio_exec::cold_pin(|| async {

@@ -341,6 +341,9 @@ async fn inflight_abort_multiple_waiters_serialize_and_reuse_outcome() {
   let idem_key = 0x2002;
 
   let state1 = Rc::new(RefCell::new(StreamState::default()));
+  let stream1 = MockStream {
+    state: Rc::clone(&state1),
+  };
   let src1 = AbortSource::new();
   let ctx1 = call_ctx(idem_key, 5_000, &src1);
   let h1 = handler.clone();
@@ -348,9 +351,7 @@ async fn inflight_abort_multiple_waiters_serialize_and_reuse_outcome() {
     h1.handle(
       ctx1,
       put_request_frame(idem_key, b"k-multi", b"v-multi"),
-      MockStream {
-        state: Rc::clone(&state1),
-      },
+      stream1,
     )
     .await
   });
@@ -358,6 +359,9 @@ async fn inflight_abort_multiple_waiters_serialize_and_reuse_outcome() {
   time::sleep(Duration::from_millis(10)).await;
 
   let state2 = Rc::new(RefCell::new(StreamState::default()));
+  let stream2 = MockStream {
+    state: Rc::clone(&state2),
+  };
   let src2 = AbortSource::new();
   let ctx2 = call_ctx(idem_key, 5_000, &src2);
   let h2 = handler.clone();
@@ -365,14 +369,15 @@ async fn inflight_abort_multiple_waiters_serialize_and_reuse_outcome() {
     h2.handle(
       ctx2,
       put_request_frame(idem_key, b"k-multi", b"v-multi"),
-      MockStream {
-        state: Rc::clone(&state2),
-      },
+      stream2,
     )
     .await
   });
 
   let state3 = Rc::new(RefCell::new(StreamState::default()));
+  let stream3 = MockStream {
+    state: Rc::clone(&state3),
+  };
   let src3 = AbortSource::new();
   let ctx3 = call_ctx(idem_key, 5_000, &src3);
   let h3 = handler.clone();
@@ -380,9 +385,7 @@ async fn inflight_abort_multiple_waiters_serialize_and_reuse_outcome() {
     h3.handle(
       ctx3,
       put_request_frame(idem_key, b"k-multi", b"v-multi"),
-      MockStream {
-        state: Rc::clone(&state3),
-      },
+      stream3,
     )
     .await
   });
@@ -419,6 +422,9 @@ async fn inflight_abort_after_cancel_rechecks_ctx_before_reexecute() {
   };
 
   let state = Rc::new(RefCell::new(StreamState::default()));
+  let stream = MockStream {
+    state: Rc::clone(&state),
+  };
   let src = AbortSource::new();
   let ctx = CallCtx::new_ns(None, src.token(), Some(idem_key));
   let h = handler.clone();
@@ -426,9 +432,7 @@ async fn inflight_abort_after_cancel_rechecks_ctx_before_reexecute() {
     h.handle(
       ctx,
       put_request_frame(idem_key, b"k-cancel", b"v-cancel"),
-      MockStream {
-        state: Rc::clone(&state),
-      },
+      stream,
     )
     .await
   });

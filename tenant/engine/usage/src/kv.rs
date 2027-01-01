@@ -534,8 +534,8 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
   ) -> Result<()> {
     let backend = self.client(target)?;
     let scope = self.shared_scope(target)?;
-    let owner = scope.map_or_else(
-      || match target {
+    let owner = scope.map_or(
+      match target {
         UsageTarget::Sys => EngineId::SYS,
         UsageTarget::Engine(engine) => engine,
       },

@@ -7,6 +7,7 @@
 use core::{
   cell::RefCell,
   ffi::{c_char, c_int, c_void},
+  fmt::{Display, Formatter, Result as FmtResult},
   ptr::{copy_nonoverlapping, null_mut, write_bytes},
   slice,
 };
@@ -67,6 +68,12 @@ impl MemErr {
       Self::ProgramLimit(message) => raise_now(SQLSTATE_PROGRAM_LIMIT_EXCEEDED, message),
       Self::OutOfMemory => raise_now(SQLSTATE_OUT_OF_MEMORY, "out of memory"),
     }
+  }
+}
+
+impl Display for MemErr {
+  fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+    f.write_str(self.message())
   }
 }
 

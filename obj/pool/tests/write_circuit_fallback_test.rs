@@ -417,6 +417,7 @@ async fn read_falls_back_to_circuit_open_drives_when_active_drives_lack_shards()
       .await
       .unwrap();
   }
+  cluster.drain_write_tails().await;
   drives[4].put_delay_ms.set(0);
   drives[5].put_delay_ms.set(0);
   assert_eq!(cluster.drive_health("wcf-d4"), DriveHealth::CircuitOpen);
@@ -436,6 +437,7 @@ async fn read_falls_back_to_circuit_open_drives_when_active_drives_lack_shards()
       .await
       .unwrap();
   }
+  cluster.drain_write_tails().await;
   drives[4].put_delay_ms.set(0);
   drives[5].put_delay_ms.set(0);
   assert_eq!(cluster.drive_health("wcf-d4"), DriveHealth::CircuitOpen);
@@ -457,6 +459,7 @@ async fn read_falls_back_to_circuit_open_drives_when_active_drives_lack_shards()
       .await
       .unwrap();
   }
+  cluster.drain_write_tails().await;
   for d in &drives[3..6] {
     d.put_delay_ms.set(0);
   }

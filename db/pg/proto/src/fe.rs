@@ -5,7 +5,7 @@ mod body;
 use core::mem::size_of;
 
 pub use self::body::{
-  BindBody, BindMessage, BindParts, BindValueList, ParseBody, ParseMessage, decode_bind_into,
+  BindBody, BindMessage, BindValueList, ParseBody, ParseMessage, decode_bind_into,
   decode_parse_into,
 };
 use crate::{

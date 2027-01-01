@@ -5,11 +5,14 @@ mod common;
 #[path = "common/gw.rs"]
 mod gw;
 
-use core::cell::{Cell, RefCell};
+use core::{
+  cell::{Cell, RefCell},
+  net::SocketAddr,
+  str::from_utf8,
+};
 use std::rc::Rc;
 
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
-use anydb_mock_obj::MemObjStore;
 use anydb_obj_s3::{INLINE_MAX_BYTE, PACK_MAX_BYTE, key::OBJ_PREFIX};
 use anydb_s3_gateway::{
   SigV4SignReq,
@@ -23,7 +26,7 @@ use anydb_spi_kv::{
 };
 use anydb_spi_type::{DeadlineMs, EngineId, Epoch, HlcTs};
 use common::{HttpResp, read_http_resp, send_signed, setup_tenant_owner, write_all, xml_tag};
-use gw::{init_plane, ok_or_fail, start_gateway};
+use gw::{assert_s3_err, init_plane, ok_or_fail, start_gateway};
 use hio::{current_net_core, tcp::TcpStream, time::set_wall_clock_us};
 use hio_trait::AsyncReadRent;
 
@@ -271,7 +274,7 @@ async fn read_100_continue(stream: &mut TcpStream) {
   let mut raw = Vec::new();
   loop {
     if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-      let head = ok_or_fail(core::str::from_utf8(&raw[..end]), "utf8 100");
+      let head = ok_or_fail(from_utf8(&raw[..end]), "utf8 100");
       assert!(
         head.starts_with("HTTP/1.1 100"),
         "expected 100 Continue, got: {head}"
@@ -286,7 +289,7 @@ async fn read_100_continue(stream: &mut TcpStream) {
 }
 
 async fn start_expect_put(
-  addr: core::net::SocketAddr,
+  addr: SocketAddr,
   host: &str,
   creds: (&str, &[u8]),
   target: &str,
@@ -429,11 +432,11 @@ async fn unconfigured_quota_put_avoids_duplicate_kv_read_across_tiers() {
       200
     );
     let raced = finish_expect_put(paused, body).await;
-    assert_eq!(
-      raced.status,
+    assert_s3_err(
+      &raced,
       503,
-      "concurrent quota enable must reject in-flight {key}: {}",
-      raced.body_str()
+      "ServiceUnavailable",
+      &format!("concurrent quota enable must reject in-flight {key}"),
     );
   }
 

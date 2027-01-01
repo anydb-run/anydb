@@ -193,7 +193,8 @@ impl<T: KvTxn> KvTxn for FaultKvTxn<T> {
     deadline: Option<DeadlineMs>,
   ) -> KvResult<CommitRes> {
     self.commit_attempts.set(self.commit_attempts.get() + 1);
-    if let Some(err) = self.commit_errs.borrow_mut().pop_front() {
+    let err = self.commit_errs.borrow_mut().pop_front();
+    if let Some(err) = err {
       let _ = self.inner.rollback().await;
       return Err(err);
     }
@@ -543,6 +544,9 @@ fn service_loop_exits_on_unrecoverable_errors_and_survives_transient_lock() {
     let mut cx = Context::from_waker(Waker::noop());
     while up.as_mut().poll(&mut cx).is_pending() {}
   }
+  // `tick_at_inner` runs both `poll_expired_run` and `poll_due` with `defer_locked`,
+  // so inject `KeyLocked` for both phases' initial discovery scans on tick 1.
+  kv_lock.push_scan_err(KvErr::KeyLocked);
   kv_lock.push_scan_err(KvErr::KeyLocked);
   let target = RecordingTarget::default();
   let sched_lock =

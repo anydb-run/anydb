@@ -6,6 +6,8 @@ use anydb_valkey_proto::{
   MAX_BULK_LEN, RequestCursor, RequestDecoder, RespCmdCursor, RespDecoder, RespVersion,
 };
 
+type MalformedCase<'a> = (&'a [u8], fn(&Error) -> bool);
+
 /// Feeds `raw` in chunks of `step` bytes, compacting consumed prefixes after
 /// each complete command just like the connection read loop.
 fn decode_compacted(raw: &[u8], step: usize) -> Vec<Vec<Vec<u8>>> {
@@ -20,28 +22,19 @@ fn decode_compacted(raw: &[u8], step: usize) -> Vec<Vec<Vec<u8>>> {
     pending.extend_from_slice(&raw[offset..next]);
     offset = next;
 
-    let mut consumed = 0;
-    {
+    let consumed = {
       let mut decoder = RequestDecoder::new(&pending);
       let mut cmd = CmdArgLi::new();
       loop {
         match decoder.next_cmd_into(&mut cursor, &mut cmd) {
           Ok(true) => {
-            consumed = decoder.position();
             out.push(cmd.arg_li().iter().map(|a| a.as_bytes().to_vec()).collect());
           }
-          Ok(false) => {
-            consumed = decoder.position();
-            break;
-          }
-          Err(Error::Incomplete) => {
-            consumed = decoder.position();
-            break;
-          }
+          Ok(false) | Err(Error::Incomplete) => break decoder.position(),
           Err(err) => panic!("unexpected decode error at step {step}: {err:?}"),
         }
       }
-    }
+    };
     pending.drain(..consumed);
   }
   assert!(
@@ -239,7 +232,7 @@ fn malformed_lengths_and_frames_are_rejected_strictly() {
   let over_bulk_hdr = format!("*1\r\n${}", "0".repeat(INLINE_MAX_BYTES + 2));
   let over_inline = vec![b'a'; INLINE_MAX_BYTES + 1];
 
-  let cases: &[(&[u8], fn(&Error) -> bool)] = &[
+  let cases: &[MalformedCase<'_>] = &[
     (b"*-1\r\n", |e| matches!(e, Error::Command)),
     (b"*-2\r\n", |e| matches!(e, Error::Length)),
     (over_agg.as_bytes(), |e| matches!(e, Error::Length)),
@@ -268,6 +261,62 @@ fn malformed_lengths_and_frames_are_rejected_strictly() {
   assert!(dec.next_cmd_into(&mut cursor, &mut cmd).unwrap());
   assert!(cmd.is_empty());
   assert_eq!(dec.position(), 4);
+}
+
+#[test]
+fn oversized_simple_string_element_returns_length_error() {
+  let mut cursor = RequestCursor::new();
+  let mut cmd = CmdArgLi::new();
+
+  // Unterminated `+...` exceeding `INLINE_MAX_BYTES` must return `Error::Length`.
+  let mut unterminated = b"*2\r\n$3\r\nSET\r\n+".to_vec();
+  unterminated.resize(unterminated.len() + INLINE_MAX_BYTES + 1, b'a');
+  let mut dec = RequestDecoder::new(&unterminated);
+  assert!(matches!(
+    dec.next_cmd_into(&mut cursor, &mut cmd),
+    Err(Error::Length)
+  ));
+  assert!(cmd.is_empty());
+  assert_eq!(cursor.resp().remaining(), None);
+
+  // Terminated `+...\r\n` exceeding `INLINE_MAX_BYTES` must also clear `out` and return `Error::Length`.
+  let mut prior = RequestDecoder::new(b"*1\r\n$4\r\nPING\r\n");
+  assert!(prior.next_cmd_into(&mut cursor, &mut cmd).unwrap());
+  assert!(!cmd.is_empty());
+  let mut terminated = b"*2\r\n$3\r\nSET\r\n+".to_vec();
+  terminated.resize(terminated.len() + INLINE_MAX_BYTES + 1, b'a');
+  terminated.extend_from_slice(b"\r\n");
+  cursor.reset();
+  let mut dec = RequestDecoder::new(&terminated);
+  assert!(matches!(
+    dec.next_cmd_into(&mut cursor, &mut cmd),
+    Err(Error::Length)
+  ));
+  assert!(cmd.is_empty());
+  assert_eq!(cursor.resp().remaining(), None);
+
+  // Exact `INLINE_MAX_BYTES` simple string remains valid.
+  let mut exact = b"*1\r\n+".to_vec();
+  exact.resize(exact.len() + INLINE_MAX_BYTES, b'a');
+  exact.extend_from_slice(b"\r\n");
+  cursor.reset();
+  let mut dec = RequestDecoder::new(&exact);
+  assert!(dec.next_cmd_into(&mut cursor, &mut cmd).unwrap());
+  assert_eq!(cmd.arg_li().len(), 1);
+  assert_eq!(cmd.arg_li()[0].as_bytes().len(), INLINE_MAX_BYTES);
+
+  // Exact `INLINE_MAX_BYTES` simple string split between `\r` and `\n` resumes cleanly.
+  cursor.reset();
+  cmd.clear();
+  let mut split_dec = RequestDecoder::new(&exact[..exact.len() - 1]);
+  assert!(matches!(
+    split_dec.next_cmd_into(&mut cursor, &mut cmd),
+    Err(Error::Incomplete)
+  ));
+  let mut full_dec = RequestDecoder::new(&exact);
+  assert!(full_dec.next_cmd_into(&mut cursor, &mut cmd).unwrap());
+  assert_eq!(cmd.arg_li().len(), 1);
+  assert_eq!(cmd.arg_li()[0].as_bytes().len(), INLINE_MAX_BYTES);
 }
 
 #[test]

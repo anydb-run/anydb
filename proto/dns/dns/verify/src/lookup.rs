@@ -95,10 +95,7 @@ impl<D: UdpDriver + hio_trait::TcpDriver> LookupSpi for HioLookup<D> {
     self.transient_err.replace(false)
   }
   async fn txt(&self, name: &str) -> Vec<String> {
-    match decode_txt_rrset(self.query_rdata(name, QType::Txt).await) {
-      Some(li) => li,
-      None => Vec::new(),
-    }
+    decode_txt_rrset(self.query_rdata(name, QType::Txt).await).unwrap_or_default()
   }
 
   async fn cname(&self, name: &str) -> Option<String> {

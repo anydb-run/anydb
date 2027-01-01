@@ -345,7 +345,12 @@ fn typed_array_codecs_cover_mac_bit_and_fts() {
     let d_bit = dec.decode_text(SqlType::VarBit, bit_txt).unwrap();
     let mut bin_bit = Vec::new();
     encode_datum_binary(d_bit, &mut bin_bit).unwrap();
-    assert_eq!(dec.decode_binary(SqlType::VarBit, &bin_bit).unwrap(), d_bit);
+    let d_bit_owned = d_bit.into_owned();
+    let bin_bit_owned = dec
+      .decode_binary(SqlType::VarBit, &bin_bit)
+      .unwrap()
+      .into_owned();
+    assert_eq!(bin_bit_owned, d_bit_owned);
 
     let d_tsv = dec
       .decode_text(SqlType::TsVector, b"'alpha':1 'beta':2A")
@@ -360,12 +365,15 @@ fn typed_array_codecs_cover_mac_bit_and_fts() {
       &mut typed_bin,
     )
     .unwrap();
-    assert_eq!(
-      dec.decode_binary(SqlType::TsVector, &typed_bin).unwrap(),
-      dec
-        .decode_text(SqlType::TsVector, b"'alpha':1 'beta':2A")
-        .unwrap()
-    );
+    let bin_tsv = dec
+      .decode_binary(SqlType::TsVector, &typed_bin)
+      .unwrap()
+      .into_owned();
+    let txt_tsv = dec
+      .decode_text(SqlType::TsVector, b"'alpha':1 'beta':2A")
+      .unwrap()
+      .into_owned();
+    assert_eq!(bin_tsv, txt_tsv);
 
     typed_bin.clear();
     encode_datum_typed(
@@ -375,11 +383,14 @@ fn typed_array_codecs_cover_mac_bit_and_fts() {
       &mut typed_bin,
     )
     .unwrap();
-    assert_eq!(
-      dec.decode_binary(SqlType::TsQuery, &typed_bin).unwrap(),
-      dec
-        .decode_text(SqlType::TsQuery, b"'alpha' & 'beta'")
-        .unwrap()
-    );
+    let bin_tsq = dec
+      .decode_binary(SqlType::TsQuery, &typed_bin)
+      .unwrap()
+      .into_owned();
+    let txt_tsq = dec
+      .decode_text(SqlType::TsQuery, b"'alpha' & 'beta'")
+      .unwrap()
+      .into_owned();
+    assert_eq!(bin_tsq, txt_tsq);
   }
 }

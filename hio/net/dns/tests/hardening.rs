@@ -1,5 +1,6 @@
 //! Deterministic hardening tests for failover, truncation, CNAME bounds, TXT chunking, and IDNA.
 
+#[path = "common/base.rs"]
 mod common;
 
 use core::time::Duration;

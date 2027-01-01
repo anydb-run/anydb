@@ -69,7 +69,8 @@ impl RespCmdCursor {
 
 #[inline]
 fn find_crlf(raw: &[u8]) -> Option<usize> {
-  raw.windows(CRLF.len()).position(|win| win == CRLF)
+  let limit = raw.len().min(INLINE_MAX_BYTES + CRLF.len());
+  raw[..limit].windows(CRLF.len()).position(|win| win == CRLF)
 }
 
 fn parse_len_bytes(line: &[u8], limit: usize) -> Result<Option<usize>> {
@@ -181,8 +182,12 @@ pub(crate) fn parse_resp_cmd<'a>(
           other => Err(Error::TypeByte(other)),
         };
       }
-      let Some(rel_end) = rest.get(1..).and_then(find_crlf) else {
-        if rest.len() - 1 > INLINE_MAX_BYTES {
+      let after_tag = &rest[1..];
+      let Some(rel_end) = find_crlf(after_tag) else {
+        let pending = after_tag.len() - usize::from(after_tag.last() == Some(&b'\r'));
+        if pending > INLINE_MAX_BYTES {
+          out.clear();
+          cursor.reset();
           return Err(Error::Length);
         }
         return Err(Error::Incomplete);
@@ -271,7 +276,8 @@ pub(crate) fn parse_resp_cmd<'a>(
       b'$' => {
         let after_tag = rest.get(pos + 1..).unwrap_or(&[]);
         let Some(rel_end) = find_crlf(after_tag) else {
-          if after_tag.len() > INLINE_MAX_BYTES {
+          let pending = after_tag.len() - usize::from(after_tag.last() == Some(&b'\r'));
+          if pending > INLINE_MAX_BYTES {
             out.clear();
             cursor.reset();
             return Err(Error::Length);
@@ -311,6 +317,12 @@ pub(crate) fn parse_resp_cmd<'a>(
       b'+' => {
         let after_tag = rest.get(pos + 1..).unwrap_or(&[]);
         let Some(rel_end) = find_crlf(after_tag) else {
+          let pending = after_tag.len() - usize::from(after_tag.last() == Some(&b'\r'));
+          if pending > INLINE_MAX_BYTES {
+            out.clear();
+            cursor.reset();
+            return Err(Error::Length);
+          }
           save_incomplete(
             rest,
             cursor,
@@ -326,6 +338,11 @@ pub(crate) fn parse_resp_cmd<'a>(
           );
           return Err(Error::Incomplete);
         };
+        if rel_end > INLINE_MAX_BYTES {
+          out.clear();
+          cursor.reset();
+          return Err(Error::Length);
+        }
         let arg_start = pos + 1;
         let arg_end = arg_start + rel_end;
         pos = arg_end + CRLF.len();

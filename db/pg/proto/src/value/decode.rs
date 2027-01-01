@@ -1,6 +1,6 @@
 //! Scalar decoders that borrow the input or use [`DecodeBuf`] scratch.
 
-use core::str::FromStr;
+use core::{mem::size_of, str::FromStr};
 
 use anydb_int::ExtIntError;
 
@@ -476,7 +476,7 @@ fn parse_lsn(text: &str) -> Result<u64> {
 
 #[inline]
 fn cap_vec<T>(buf: &mut Vec<T>) {
-  let max_elems = MAX_TLS_SCRATCH_CAP / core::mem::size_of::<T>().max(1);
+  let max_elems = MAX_TLS_SCRATCH_CAP / size_of::<T>().max(1);
   if buf.capacity() > max_elems {
     buf.shrink_to(max_elems);
   }

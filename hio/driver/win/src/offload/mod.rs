@@ -43,6 +43,7 @@ mod quota;
 
 use future::OffloadFuture;
 use pipe::{JobPipe, worker_loop};
+#[cfg(all(feature = "fs", feature = "test-support"))]
 pub(crate) use quota::INFLIGHT_MAX;
 use quota::{CLOSE_INFLIGHT_MAX, JOB_INFLIGHT_MAX, PermitQuota, PermitWaiter, Quota};
 

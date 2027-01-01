@@ -43,7 +43,7 @@ pub struct FlatRowBatch<'a> {
 }
 
 #[inline]
-fn decode_cell_span<'a>(flat_buf: &'a [u8], pos: u32, len: u32) -> crate::Result<Option<&'a [u8]>> {
+fn decode_cell_span(flat_buf: &[u8], pos: u32, len: u32) -> crate::Result<Option<&[u8]>> {
   if pos == FLAT_NULL_START {
     return Ok(None);
   }

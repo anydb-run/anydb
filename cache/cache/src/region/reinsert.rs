@@ -111,13 +111,15 @@ impl<D: FsExtDriver> Drop for ReinsertGuard<'_, D> {
   }
 }
 
+type ReinsertPayload = (Box<[u8]>, Box<[u8]>);
+
 fn parse_victim_entry(
   slice: &[u8],
   delta: usize,
   flen: usize,
   slot: Slot,
   expected_epoch: u64,
-) -> Option<(Box<[u8]>, Box<[u8]>)> {
+) -> Option<ReinsertPayload> {
   let frame_end = delta.checked_add(flen)?;
   let frame = slice.get(delta..frame_end)?;
   let hdr = decode_entry_hdr(frame)?;
@@ -141,7 +143,7 @@ async fn read_verified_victim_entry<D: FsExtDriver>(
   align: usize,
   slot: Slot,
   expected_epoch: u64,
-) -> Option<(Box<[u8]>, Box<[u8]>)> {
+) -> Option<ReinsertPayload> {
   let flen = slot.frame_len() as usize;
   let slot_off = u64::from(slot.off());
   let mask = (align - 1) as u64;
@@ -476,22 +478,27 @@ impl<D: FsExtDriver> RegionCache<D> {
         // Prepare `.tmp` first so faults keep the existing region intact, then close local
         // handles to the target path before renaming (required by Windows `MoveFileExW`).
         let tmp_file = io::prepare_tmp_region(&self.driver, req).await?;
+        let mut quarantined = false;
         let old_rc = {
           let mut state = self.state.borrow_mut();
           if state.region_li[region_id].quarantined {
-            drop(state);
-            io::abort_tmp_region(&self.driver, req, tmp_file).await?;
-            return Err(all_quarantined_err());
+            quarantined = true;
+            None
+          } else {
+            reinsert_guard.arm_and_invalidate(
+              &mut state,
+              region_id,
+              new_gen,
+              self.align,
+              &mut reinserts,
+            );
+            state.region_li[region_id].file.take()
           }
-          reinsert_guard.arm_and_invalidate(
-            &mut state,
-            region_id,
-            new_gen,
-            self.align,
-            &mut reinserts,
-          );
-          state.region_li[region_id].file.take()
         };
+        if quarantined {
+          io::abort_tmp_region(&self.driver, req, tmp_file).await?;
+          return Err(all_quarantined_err());
+        }
         drop(file);
         if let Some(old_rc) = old_rc
           && let Ok(old_file) = Rc::try_unwrap(old_rc)

@@ -1,55 +1,25 @@
 //! Shared test helpers for DNS resolver integration suites.
 
+mod base;
+
 use std::{
-  cell::Cell,
-  net::{IpAddr, Ipv4Addr, SocketAddr},
+  net::{IpAddr, SocketAddr},
   num::NonZeroU8,
   rc::Rc,
   time::Duration,
 };
 
-use hio_buf::{LocalBuf, LocalBufMut};
-use hio_dns::{AddrList, AddrQType, DnsCache, DnsCfg, EDNS_OPT_LEN, MAX_PKT_LEN, Resolver};
-use hio_exec::{Executor, JoinHandle};
-use hio_mock::{MockDriver, MockSock};
+pub use base::*;
+use hio_dns::{AddrQType, DnsCache, DnsCfg, EDNS_OPT_LEN, Resolver};
+use hio_mock::MockDriver;
 use hio_net::NetCore;
-use hio_trait::{Domain, DriverCfg, SockCfg, SockType, UdpDriver};
 
-pub type MockExec = Executor<MockDriver, Rc<MockDriver>>;
-
-pub const TEST_ADDR: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
 pub const TEST_TTL: u32 = 60;
 pub const QNAME: &str = "example.com";
-
-#[inline]
-pub fn addr_list(addr_li: &[IpAddr]) -> AddrList {
-  addr_li.iter().copied().collect()
-}
 
 pub fn reply_flag(truncated: bool, rcode: u8) -> u16 {
   let base = 0x8000 | 0x0100 | 0x0080 | u16::from(rcode & 0x0F);
   if truncated { base | 0x0200 } else { base }
-}
-
-pub fn setup() -> (Rc<MockDriver>, MockExec, NetCore<MockDriver>) {
-  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
-  let exec = Executor::with_driver_clock(Rc::clone(&driver));
-  let core = NetCore::new(Rc::clone(&driver));
-  (driver, exec, core)
-}
-
-pub fn open_sock(core: &NetCore<MockDriver>, ty: SockType) -> MockSock {
-  let unbound = core
-    .open_unbound(Domain::V4, ty, &SockCfg::new())
-    .expect("open unbound socket");
-  unbound.adopt(core.driver()).expect("adopt socket")
-}
-
-pub fn bind_udp(core: &NetCore<MockDriver>, addr: SocketAddr) -> (MockSock, SocketAddr) {
-  let sock = open_sock(core, SockType::Dgram);
-  core.driver().udp_bind(&sock, addr).expect("bind datagram");
-  let local = core.driver().udp_local_addr(&sock).expect("local address");
-  (sock, local)
 }
 
 pub fn reply_pkt(query: &[u8], ip: IpAddr, ttl: u32, truncated: bool, rcode: u8) -> Vec<u8> {
@@ -90,34 +60,6 @@ pub fn push_question(pkt: &mut Vec<u8>, name: &str, qtype: AddrQType) {
   pkt.push(0);
   pkt.extend_from_slice(&qtype.code().to_be_bytes());
   pkt.extend_from_slice(&1u16.to_be_bytes());
-}
-
-pub fn spawn_udp_server<F>(
-  exec: &MockExec,
-  driver: Rc<MockDriver>,
-  sock: MockSock,
-  cnt: Rc<Cell<usize>>,
-  answer: F,
-) -> JoinHandle<()>
-where
-  F: Fn(&[u8]) -> Option<Vec<u8>> + 'static,
-{
-  exec.spawn(async move {
-    loop {
-      let (res, buf) = driver
-        .udp_recv_from(&sock, LocalBufMut::with_cap(MAX_PKT_LEN))
-        .await;
-      let Ok((n, src)) = res else {
-        continue;
-      };
-      cnt.set(cnt.get() + 1);
-      if let Some(pkt) = answer(&buf.as_slice()[..n]) {
-        let _ = driver
-          .udp_send_to(&sock, LocalBuf::copy_from_slice(&pkt), src)
-          .await;
-      }
-    }
-  })
 }
 
 pub fn resolver_at(

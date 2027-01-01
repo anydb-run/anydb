@@ -436,7 +436,10 @@ async fn kv1_01_pipeline_failure_and_cancel_preserve_wal_spans_and_next_seq() ->
   Ok(())
 }
 
-async fn seed_ten_overlapping_l0_ssts(shard_id: u64, obj: &ProbeObjStore) -> TestResult<Vec<u64>> {
+async fn seed_ten_overlapping_l0_ssts(
+  shard_id: u64,
+  obj: &ProbeObjStore,
+) -> Result<Vec<u64>, Box<dyn Error>> {
   let mut cfg = LsmCfg::new(shard_id, Epoch(1));
   cfg.durability = DurabilityMode::AsyncBatch;
   let engine = open_engine(cfg, obj.clone()).await?;
@@ -530,5 +533,122 @@ async fn kv1_01_multi_l0_concurrent_probe_tombstone_missing_and_deep_hit() -> Te
   assert_eq!(got_tomb, None);
 
   obj.state.borrow_mut().stall_sst_key = None;
+  Ok(())
+}
+
+#[hio::test]
+async fn kv1_01_staged_slot_b_partial_cancel_filters_cancelled_waiter() -> TestResult {
+  let obj = ProbeObjStore::new();
+  let mut cfg = LsmCfg::new(106, Epoch(1));
+  cfg.durability = DurabilityMode::SyncWal;
+  cfg.wal_group_max_records = 4;
+  let engine = open_engine(cfg, obj.clone()).await?;
+
+  let _gate = obj.arm_wal_gate(wal_key_str(106, 1));
+  let h1 = {
+    let eng = engine.clone();
+    spawn_local(async move { eng.put(b"k:1".to_vec(), b"v:1".to_vec()).await })
+  };
+  while !obj.state.borrow().wal_gate_entered {
+    yield_now().await;
+  }
+
+  let cancel_b1 = Rc::new(Notify::new());
+  let b1 = {
+    let eng = engine.clone();
+    let n = Rc::clone(&cancel_b1);
+    spawn_local(async move {
+      let mut notified = pin!(n.notified());
+      notified.as_mut().enable();
+      match select(eng.put(b"b:1".to_vec(), b"bv:1".to_vec()), notified).await {
+        Either::Left(res) => Some(res),
+        Either::Right(()) => None,
+      }
+    })
+  };
+  let b2 = {
+    let eng = engine.clone();
+    spawn_local(async move { eng.put(b"b:2".to_vec(), b"bv:2".to_vec()).await })
+  };
+  for _ in 0..4 {
+    yield_now().await;
+  }
+
+  // Cancel one staged Slot B waiter before Slot A finishes; only `b:2` should commit at seq 2.
+  cancel_b1.notify_waiter_li();
+  assert!(b1.await?.is_none());
+  obj.release_wal_gate();
+
+  assert_eq!(h1.await??, 1);
+  assert_eq!(b2.await??, 2);
+  assert_eq!(engine.durable_wal_seq(), 2);
+  assert_eq!(engine.next_seq(), 3);
+  assert_eq!(engine.get(b"b:1").await?, None);
+  assert_eq!(engine.get(b"b:2").await?, Some(b"bv:2".to_vec()));
+  engine.close().await?;
+
+  let reopened = open_engine(LsmCfg::new(106, Epoch(2)), obj).await?;
+  assert_eq!(reopened.next_seq(), 3);
+  assert_eq!(reopened.get(b"k:1").await?, Some(b"v:1".to_vec()));
+  assert_eq!(reopened.get(b"b:1").await?, None);
+  assert_eq!(reopened.get(b"b:2").await?, Some(b"bv:2".to_vec()));
+  Ok(())
+}
+
+#[hio::test]
+async fn kv1_01_slot_a_mid_batch_failure_with_staged_slot_b_leaves_no_seq_gap() -> TestResult {
+  let obj = ProbeObjStore::new();
+  let mut cfg = LsmCfg::new(107, Epoch(1));
+  cfg.durability = DurabilityMode::SyncWal;
+  cfg.wal_group_max_bytes = 40;
+  cfg.wal_group_max_records = 4;
+  let engine = open_engine(cfg, obj.clone()).await?;
+
+  // Seed one AsyncBatch record (seq 1, ~38B) so Slot A emits `wal/1` then `wal/2` (seq 2).
+  assert_eq!(
+    engine
+      .write_batch(
+        vec![anydb_kv_format::WalOp::put(b"a1".to_vec(), vec![b'x'; 20])],
+        Some(DurabilityMode::AsyncBatch),
+      )
+      .await?,
+    1
+  );
+
+  let _gate = obj.arm_wal_gate(wal_key_str(107, 2));
+  let a2 = {
+    let eng = engine.clone();
+    spawn_local(async move { eng.put(b"a2".to_vec(), vec![b'y'; 20]).await })
+  };
+  while !obj.state.borrow().wal_gate_entered {
+    yield_now().await;
+  }
+
+  let b1 = {
+    let eng = engine.clone();
+    spawn_local(async move { eng.put(b"b1".to_vec(), b"bv".to_vec()).await })
+  };
+  for _ in 0..4 {
+    yield_now().await;
+  }
+
+  obj.state.borrow_mut().fail_wal_key = Some(wal_key_str(107, 2));
+  obj.release_wal_gate();
+
+  assert!(matches!(a2.await?, Err(LsmErr::Obj(_))));
+  assert_eq!(b1.await?, Err(LsmErr::Uncertain));
+  assert_eq!(
+    obj.state.borrow().wal_put_keys,
+    vec![wal_key_str(107, 1), wal_key_str(107, 2)]
+  );
+  assert_eq!(engine.durable_wal_seq(), 1);
+  assert_eq!(engine.next_seq(), 2);
+  assert!(engine.needs_fenced_reopen());
+
+  let reopened = open_engine(LsmCfg::new(107, Epoch(2)), obj).await?;
+  assert_eq!(reopened.next_seq(), 2);
+  assert_eq!(reopened.get(b"a1").await?, Some(vec![b'x'; 20]));
+  assert_eq!(reopened.get(b"a2").await?, None);
+  assert_eq!(reopened.get(b"b1").await?, None);
   Ok(())
 }

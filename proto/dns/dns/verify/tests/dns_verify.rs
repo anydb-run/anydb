@@ -77,6 +77,8 @@ mod cname_base_scope;
 mod em1_01_dual_gate;
 #[path = "dns_verify/em1_08_verify_queue_test.rs"]
 mod em1_08_verify_queue_test;
+#[path = "dns_verify/fail_closed_test.rs"]
+mod fail_closed_test;
 #[path = "dns_verify/part1.rs"]
 mod part1;
 #[path = "dns_verify/part2.rs"]
