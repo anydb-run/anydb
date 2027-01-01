@@ -151,9 +151,9 @@ pub(super) fn boot_backends<'a>(
     if let Some(slot) = auth_plane_slot
       && let Some(backend) = node_kv.kv_backend()
     {
-      let plane = TenantPlane::new(backend.clone()).map_err(|err| {
-        crate::error::Error::Server(format!("admin auth tenant plane init failed: {err}"))
-      })?;
+      use crate::error::Error;
+      let plane = TenantPlane::new(backend.clone())
+        .map_err(|err| Error::Server(format!("admin auth tenant plane init failed: {err}")))?;
       slot.install(Rc::new(plane));
     }
     #[cfg(not(any(
@@ -245,8 +245,9 @@ pub(super) fn spawn_core_services<'a>(
     if let Some(secret_rx) = worker_secret_rx
       && let Some(backend) = node_kv.kv_backend()
     {
+      use crate::error::Error;
       let plane = TenantPlane::new(backend.clone())
-        .map_err(|err| crate::error::Error::Server(format!("tenant plane init failed: {err}")))?;
+        .map_err(|err| Error::Server(format!("tenant plane init failed: {err}")))?;
       let ring = load_worker_secret_keyring(boot.cfg)?;
       let secret_stop = boot.stop.clone();
       service_handles.push(
@@ -254,12 +255,10 @@ pub(super) fn spawn_core_services<'a>(
           BACKGROUND_GROUP,
           cold_pin(move || async move {
             serve_worker_secrets(plane, ring, secret_rx, secret_stop).await;
-            Ok::<(), crate::error::Error>(())
+            Ok::<(), Error>(())
           }),
         )
-        .map_err(|err| {
-          crate::error::Error::Server(format!("failed to spawn worker secret service: {err}"))
-        })?,
+        .map_err(|err| Error::Server(format!("failed to spawn worker secret service: {err}")))?,
       );
     }
     cold_pin(|| {
@@ -588,11 +587,12 @@ pub(super) fn run_drain_phase<'a>(
         feature = "mail_send"
       )))]
       let res = {
+        use crate::error::Error;
         let _ = (&drain_ctx, initialized, backend_stop);
         if service_ok {
           Ok(())
         } else {
-          Err(crate::error::Error::Server(flush_err))
+          Err(Error::Server(flush_err))
         }
       };
       backend_release_guard.release();

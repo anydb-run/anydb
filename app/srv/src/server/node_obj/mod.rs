@@ -1,5 +1,8 @@
 //! Per-core local `DiskObjStore`, Option A multi-drive mounting, persisted `PoolCluster`, and `ObjRpcServer` (`P02` + `IF131` + `IF184` + `IF187`).
 
+#[cfg(feature = "role-obj")]
+use std::rc::Rc;
+
 #[cfg(any(
   feature = "role-obj",
   feature = "role-kv",
@@ -152,7 +155,7 @@ pub enum EcInitStage {
 
 /// Deterministic barrier callback invoked at each EC pool init stage (`FD1_10`).
 #[cfg(feature = "role-obj")]
-pub type EcInitHook = std::rc::Rc<dyn Fn(EcInitStage)>;
+pub type EcInitHook = Rc<dyn Fn(EcInitStage)>;
 
 #[cfg(any(
   feature = "role-obj",

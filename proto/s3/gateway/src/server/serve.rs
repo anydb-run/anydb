@@ -12,6 +12,7 @@ use hio::{
   tcp::{TcpListener, TcpStream},
   time::sleep,
 };
+use hio_exec::cold_pin;
 use hio_trait::IoResult;
 
 use super::{
@@ -47,7 +48,14 @@ where
   DirectFileDuplicate<O>: DirectFileBody,
 {
   async fn call(&self, ctx: Ctx<S3Gateway<B, O, S, L>>) -> Response {
-    ctx.state().dispatch(&ctx).await
+    #[cfg(debug_assertions)]
+    {
+      cold_pin(|| ctx.state().dispatch(&ctx)).await
+    }
+    #[cfg(not(debug_assertions))]
+    {
+      ctx.state().dispatch(&ctx).await
+    }
   }
 }
 
@@ -86,7 +94,7 @@ where
     let sweep_task = self.gateway.cfg.cleanup_sweep_interval.map(|interval| {
       let sweep_store = Rc::clone(&self.gateway.store);
       let step = interval.max(Duration::from_millis(1));
-      spawn_local(async move {
+      spawn_local(cold_pin(move || async move {
         let should_stop = || task_stop.hit() || stop_sweep.hit();
         loop {
           if should_stop()
@@ -119,7 +127,7 @@ where
             sweep_store.obj.flush_stat_deltas().await;
           }
         }
-      })
+      }))
     });
     let shutdown_store = Rc::clone(&self.gateway.store);
     let router = Router::with_state(self.gateway).layer(S3Layer);

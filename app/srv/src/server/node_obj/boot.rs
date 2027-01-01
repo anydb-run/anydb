@@ -1,6 +1,6 @@
 //! Per-core local object-store and EC pool startup stages split into off-stack cold frames.
 
-use core::{future::Future, slice::from_ref};
+use core::{future::Future, mem, slice::from_ref};
 use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, time::Instant};
 
 use anydb_net::Shutdown;
@@ -260,11 +260,11 @@ fn boot_core0_ec_pool<'a>(
         opened.remote_cfg,
       ),
       Ok(_) => {
-        teardown(core::mem::take(handles)).await;
+        teardown(mem::take(handles)).await;
         return Err(Error::Stopped);
       }
       Err(err) => {
-        teardown(core::mem::take(handles)).await;
+        teardown(mem::take(handles)).await;
         return Err(err);
       }
     };
@@ -283,11 +283,11 @@ fn boot_core0_ec_pool<'a>(
     })
     .await
     {
-      teardown(core::mem::take(handles)).await;
+      teardown(mem::take(handles)).await;
       return Err(err);
     }
     if stop.hit() {
-      teardown(core::mem::take(handles)).await;
+      teardown(mem::take(handles)).await;
       return Err(Error::Stopped);
     }
     let heal_cfg = heal::ObjHealLoopCfg::production().with_io_budget(io_budget.clone());
@@ -301,7 +301,7 @@ fn boot_core0_ec_pool<'a>(
     match ec_pool::spawn_ec_gc_loop(cfg, meta_store.clone(), pool.clone(), stop) {
       Ok(gc_handle) => handles.push(gc_handle),
       Err(err) => {
-        teardown(core::mem::take(handles)).await;
+        teardown(mem::take(handles)).await;
         return Err(err);
       }
     }
@@ -309,7 +309,7 @@ fn boot_core0_ec_pool<'a>(
     {
       Ok(rebal_handle) => handles.push(rebal_handle),
       Err(err) => {
-        teardown(core::mem::take(handles)).await;
+        teardown(mem::take(handles)).await;
         return Err(err);
       }
     }
@@ -323,7 +323,7 @@ fn boot_core0_ec_pool<'a>(
     ) {
       Ok(stats_handle) => handles.push(stats_handle),
       Err(err) => {
-        teardown(core::mem::take(handles)).await;
+        teardown(mem::take(handles)).await;
         return Err(err);
       }
     }
@@ -343,7 +343,7 @@ fn boot_core0_ec_pool<'a>(
       if let Err(err) =
         hot_refresh::maybe_spawn_obj_hot_refresh(cfg, roles, core_idx, tracked, stop, handles)
       {
-        teardown(core::mem::take(handles)).await;
+        teardown(mem::take(handles)).await;
         return Err(err);
       }
     }

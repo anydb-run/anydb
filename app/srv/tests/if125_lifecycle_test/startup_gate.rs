@@ -1,6 +1,9 @@
 use core::time::Duration;
 #[cfg(target_os = "linux")]
-use std::env;
+use std::{
+  env,
+  os::fd::{FromRawFd, OwnedFd, RawFd},
+};
 use std::{
   error, fs,
   io::{Error as IoError, ErrorKind, Read, Write},
@@ -8,7 +11,7 @@ use std::{
   os::unix::net::UnixStream as StdUnixStream,
   path::{Path, PathBuf},
   process,
-  thread::{Builder as ThreadBuilder, sleep as thread_sleep},
+  thread::{Builder as ThreadBuilder, JoinHandle as ThreadJoinHandle, sleep as thread_sleep},
   time::Instant,
 };
 
@@ -30,6 +33,10 @@ use hio::{Runtime, spawn_blocking};
 use hio_chan::mpmc;
 #[cfg(target_os = "linux")]
 use hio_exec::sleep;
+#[cfg(target_os = "linux")]
+use libc::{
+  SIGKILL, WEXITSTATUS, WIFEXITED, WIFSIGNALED, WNOHANG, WTERMSIG, c_int, kill, pid_t, waitpid,
+};
 
 use crate::common::{TestResult, unique_dir};
 
@@ -441,6 +448,81 @@ fn startup_gate_s3_port_conflict_fails_closed_and_releases_listeners() -> TestRe
 }
 
 #[cfg(target_os = "linux")]
+fn drain_pipe_tail(name: &str, fd: Option<RawFd>) -> Option<ThreadJoinHandle<String>> {
+  let raw_fd = fd?;
+  // SAFETY: `raw_fd` was returned by `proc_spawn` with `StdioMode::Pipe` and has no other owner.
+  let mut file = fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+  ThreadBuilder::new()
+    .name(String::from(name))
+    .spawn(move || {
+      let (mut tail, mut buf) = (Vec::new(), [0_u8; 4096]);
+      loop {
+        match file.read(&mut buf) {
+          Ok(0) => break,
+          Ok(n) => {
+            tail.extend_from_slice(&buf[..n]);
+            if tail.len() > 4096 {
+              tail.drain(..tail.len() - 4096);
+            }
+          }
+          Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+          Err(_) => break,
+        }
+      }
+      String::from_utf8_lossy(&tail).into_owned()
+    })
+    .ok()
+}
+
+#[cfg(target_os = "linux")]
+fn take_pipe_tail(handle: Option<ThreadJoinHandle<String>>) -> String {
+  handle.and_then(|h| h.join().ok()).unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn try_wait_child(pid: u32, block: bool) -> Option<String> {
+  let raw_pid = pid_t::try_from(pid).ok()?;
+  let mut status: c_int = 0;
+  let flags = if block { 0 } else { WNOHANG };
+  loop {
+    // SAFETY: `raw_pid` is a live child pid of this process and `status` is writable.
+    let rc = unsafe { waitpid(raw_pid, &raw mut status, flags) };
+    if rc == 0 {
+      return None;
+    }
+    if rc == raw_pid {
+      return Some(if WIFSIGNALED(status) {
+        format!("signaled({})", WTERMSIG(status))
+      } else if WIFEXITED(status) {
+        format!("exited({})", WEXITSTATUS(status))
+      } else {
+        format!("status({status})")
+      });
+    }
+    let err = IoError::last_os_error();
+    if err.kind() != ErrorKind::Interrupted {
+      return Some(format!("waitpid_err({err})"));
+    }
+  }
+}
+
+#[cfg(target_os = "linux")]
+struct ChildReapGuard(Option<u32>);
+
+#[cfg(target_os = "linux")]
+impl Drop for ChildReapGuard {
+  fn drop(&mut self) {
+    if let Some(pid) = self.0.take()
+      && let Ok(raw_pid) = pid_t::try_from(pid)
+    {
+      // SAFETY: `raw_pid` is an unreaped child pid owned by this guard.
+      unsafe { kill(raw_pid, SIGKILL) };
+      let _ = try_wait_child(pid, true);
+    }
+  }
+}
+
+#[cfg(target_os = "linux")]
 fn spawn_notify_child_if_requested() -> Result<Option<TestResult>, TestError> {
   let (Some(dir_raw), Some(sock_raw), Some(done_raw)) = (
     env::var_os("ANYDB_IF125_NOTIFY_DIR"),
@@ -456,6 +538,7 @@ fn spawn_notify_child_if_requested() -> Result<Option<TestResult>, TestError> {
   ) else {
     return Ok(None);
   };
+  log_init::init();
   let dir = PathBuf::from(dir_raw);
   let sock = PathBuf::from(sock_raw);
   let done = PathBuf::from(done_raw);
@@ -473,10 +556,9 @@ fn spawn_notify_child_if_requested() -> Result<Option<TestResult>, TestError> {
     Ok(inner) => inner.map_err(|e| -> TestError { e.into() }),
     Err(_) => Err("notify child topology thread panicked".into()),
   };
-  let status = match &res {
-    Ok(()) => String::from("ok"),
-    Err(err) => err.to_string(),
-  };
+  let status = res
+    .as_ref()
+    .map_or_else(|err| err.to_string(), |()| String::from("ok"));
   let _ = fs::write(done, status);
   Ok(Some(res))
 }
@@ -522,43 +604,25 @@ fn uninit_node_with_admin_uds_emits_ready_once_before_init_and_opens_business_af
       ),
     ];
     let env_li = [
-      (
-        PathView::new(b"NOTIFY_SOCKET"),
-        PathView::from(notify_sock.as_path()),
-      ),
-      (
-        PathView::new(b"ANYDB_IF125_NOTIFY_DIR"),
-        PathView::from(dir.as_path()),
-      ),
-      (
-        PathView::new(b"ANYDB_IF125_NOTIFY_ADMIN_SOCK"),
-        PathView::from(sock.as_path()),
-      ),
-      (
-        PathView::new(b"ANYDB_IF125_NOTIFY_DONE"),
-        PathView::from(done_file.as_path()),
-      ),
-      (
-        PathView::new(b"ANYDB_IF125_NOTIFY_ADMIN_ADDR"),
-        PathView::new(admin_addr_str.as_bytes()),
-      ),
-      (
-        PathView::new(b"ANYDB_IF125_NOTIFY_S3_ADDR"),
-        PathView::new(s3_addr_str.as_bytes()),
-      ),
-      (
-        PathView::new(b"ANYDB_IF125_NOTIFY_PEER_ADDR"),
-        PathView::new(peer_addr_str.as_bytes()),
-      ),
+      (PathView::new(b"NOTIFY_SOCKET"), PathView::from(notify_sock.as_path())),
+      (PathView::new(b"ANYDB_IF125_NOTIFY_DIR"), PathView::from(dir.as_path())),
+      (PathView::new(b"ANYDB_IF125_NOTIFY_ADMIN_SOCK"), PathView::from(sock.as_path())),
+      (PathView::new(b"ANYDB_IF125_NOTIFY_DONE"), PathView::from(done_file.as_path())),
+      (PathView::new(b"ANYDB_IF125_NOTIFY_ADMIN_ADDR"), PathView::new(admin_addr_str.as_bytes())),
+      (PathView::new(b"ANYDB_IF125_NOTIFY_S3_ADDR"), PathView::new(s3_addr_str.as_bytes())),
+      (PathView::new(b"ANYDB_IF125_NOTIFY_PEER_ADDR"), PathView::new(peer_addr_str.as_bytes())),
     ];
     let opt = SpawnOpt::new()
       .with_arg_li(&arg_li)
       .with_env_li(&env_li)
       .with_stdin(StdioMode::Null)
-      .with_stdout(StdioMode::Null)
-      .with_stderr(StdioMode::Null);
+      .with_stdout(StdioMode::Pipe)
+      .with_stderr(StdioMode::Pipe);
     let driver = hio::current_driver();
     let child = driver.proc_spawn(PathView::from(exe.as_path()), &opt, &[])?;
+    let mut child_guard = ChildReapGuard(Some(child.pid));
+    let stdout_task = drain_pipe_tail("if125_child_stdout", child.stdout);
+    let stderr_task = drain_pipe_tail("if125_child_stderr", child.stderr);
 
     let mut ready_cnt = 0_u32;
     let mut status_li = Vec::new();
@@ -672,20 +736,16 @@ fn uninit_node_with_admin_uds_emits_ready_once_before_init_and_opens_business_af
     driver.proc_kill(child.pid, ProcSignal::Terminate)?;
     let mut exit_status = None;
     let mut exited_without_done = false;
+    let mut wait_detail = None;
     let exit_deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < exit_deadline {
       if let Ok(raw) = fs::read_to_string(&done_file) {
         exit_status = Some(raw);
         break;
       }
-      let proc_exited = match fs::read_to_string(format!("/proc/{}/stat", child.pid)) {
-        Ok(stat) => stat
-          .rsplit_once(')')
-          .and_then(|(_, rest)| rest.split_whitespace().next())
-          .is_some_and(|state| state == "Z" || state == "X"),
-        Err(err) => err.kind() == ErrorKind::NotFound,
-      };
-      if proc_exited {
+      if let Some(detail) = try_wait_child(child.pid, false) {
+        child_guard.0 = None;
+        wait_detail = Some(detail);
         if let Ok(raw) = fs::read_to_string(&done_file) {
           exit_status = Some(raw);
         } else {
@@ -698,10 +758,15 @@ fn uninit_node_with_admin_uds_emits_ready_once_before_init_and_opens_business_af
     if exit_status.is_none() && !exited_without_done {
       let _ = driver.proc_kill(child.pid, ProcSignal::Kill);
     }
+    if wait_detail.is_none() {
+      child_guard.0 = None;
+      wait_detail = try_wait_child(child.pid, true);
+    }
+    let (child_stdout, child_stderr) = (take_pipe_tail(stdout_task), take_pipe_tail(stderr_task));
     assert_eq!(
       exit_status.as_deref(),
       Some("ok"),
-      "notify child must exit cleanly on SIGTERM (exited_without_done={exited_without_done})"
+      "notify child must exit cleanly on SIGTERM (exited_without_done={exited_without_done}, wait={wait_detail:?}, stdout={child_stdout:?}, stderr={child_stderr:?})"
     );
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
