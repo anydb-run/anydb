@@ -525,13 +525,13 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
   }
 }
 
-struct KeepaliveRunningGuard<O, D> {
+struct KeepaliveRunningGuard<O, D: FsExtDriver> {
   mgr_weak: Weak<ShardMgr<O, D>>,
   shard: ShardId,
   epoch: Epoch,
 }
 
-impl<O, D> Drop for KeepaliveRunningGuard<O, D> {
+impl<O, D: FsExtDriver> Drop for KeepaliveRunningGuard<O, D> {
   fn drop(&mut self) {
     if let Some(mgr) = self.mgr_weak.upgrade() {
       mgr.clear_keepalive_running(self.shard, self.epoch);
