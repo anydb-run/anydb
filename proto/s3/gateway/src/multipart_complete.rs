@@ -1,8 +1,9 @@
 //! S3 multipart completion (`CompleteMultipartUpload`) and streaming part assembly.
 
 use core::cell::RefCell;
+use std::rc::Rc;
 
-use anydb_base::crypto::md5;
+use anydb_base::crypto::Md5;
 use anydb_obj_s3::{
   BlobRef, INLINE_MAX_BYTE, ObjectCurrentRecord, Placement,
   key::{cleanup_upload_key, object_current_key},
@@ -10,7 +11,8 @@ use anydb_obj_s3::{
 };
 use anydb_spi_kv::{CdcSource, KeyRange, KeyVersion, KvErr, KvStore, KvTxn, WriteCond};
 use anydb_spi_obj::{
-  ChecksumAlg, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjStore, ObjStreamStore, StreamPutInit,
+  ChecksumAlg, DEFAULT_CHUNK_BYTE, MAX_INFLIGHT_CHUNKS, ObjErr, ObjKey, ObjReadSession, ObjStore,
+  ObjStreamStore, StreamPutInit,
 };
 use anydb_spi_tenant::{AuthSession, CapMask};
 use chunk_aead::{CHUNK_HDR_LEN, CHUNK_MAGIC, PartSpan, encode_mp_header, encode_mp_index_trailer};
@@ -30,11 +32,11 @@ use crate::{
     format_upload_id, mp_part_key, mp_part_range, mp_upload_index_key, mp_upload_key,
     parse_upload_id, publication_error, push_unique_fence,
   },
-  multipart::{MAX_PART_NUMBER, apply_sse_headers},
+  multipart::{MAX_PART_NUMBER, apply_sse_headers, etag_matches_str},
   object::validate_object_key,
   object_stream::put_cond_for_payload,
   object_version::{WriteObjectOutcome, WriteObjectSpec},
-  ssec_mp::read_range_checked_with,
+  ssec_mp::{read_range_checked_with, read_range_checked_with_session},
   staged_stream::StagedChunkStream,
   usage_ops::{WriteQuotaReq, WriteUsageCommit},
   usage_quota::{QuotaReservation, S3QuotaLeaseSpi, S3UsageSink},
@@ -43,6 +45,19 @@ use crate::{
 
 const PART_SCAN_BATCH: usize = 256;
 const PART_HEAD_CONCURRENCY: usize = 16;
+const STAGED_WAVE_CHUNKS: usize = 16;
+
+enum WaveStageItem {
+  Inline(usize),
+  ReadChunk,
+}
+
+struct ChunkReadTask {
+  ok: ObjKey,
+  session: Option<Rc<ObjReadSession>>,
+  off: u64,
+  len: u32,
+}
 
 pub(crate) struct CompleteMultipartMaxBytesReq<'a> {
   pub(crate) bucket: &'a str,
@@ -60,6 +75,14 @@ struct MultipartStreamSpec<'a> {
   parts: &'a [(MultipartPartRecord, u64)],
   trailer_bytes: Vec<u8>,
   expected_len: u64,
+}
+
+struct AssemblyWave<'a> {
+  parts: &'a [(MultipartPartRecord, u64)],
+  items: Vec<WaveStageItem>,
+  reads: Vec<ChunkReadTask>,
+  hasher: Crc32cHasher,
+  staged: StagedChunkStream,
 }
 
 impl<
@@ -167,7 +190,7 @@ impl<
           ));
         }
         rec.check_scope(bucket_id, Some((upload_id, &last_key)))?;
-        if rec.etag_str() != target.etag.trim_matches('"') {
+        if !etag_matches_str(&rec.etag, &target.etag) {
           return Err(S3Error::new(
             S3ErrCode::InvalidPart,
             format!("part {} ETag mismatch", target.part_number),
@@ -232,14 +255,31 @@ impl<
       return Ok(());
     };
     let ok = coord.to_obj_key()?;
+    if stored_len <= DEFAULT_CHUNK_BYTE as u64 {
+      let len = u32::try_from(stored_len)
+        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "chunk read length overflow"))?;
+      if len > 0 {
+        let chunk = read_range_checked_with(
+          &self.obj,
+          &ok,
+          0,
+          len,
+          "short read assembling inline multipart object",
+        )
+        .await?;
+        out.extend_from_slice(&chunk);
+      }
+      return Ok(());
+    }
+    let session = self.obj.open_read_session(&ok).await?;
     let mut off = 0u64;
     while off < stored_len {
       let rem = (stored_len - off).min(DEFAULT_CHUNK_BYTE as u64);
       let len = u32::try_from(rem)
         .map_err(|_| S3Error::new(S3ErrCode::InternalError, "chunk read length overflow"))?;
-      let chunk = read_range_checked_with(
+      let chunk = read_range_checked_with_session(
         &self.obj,
-        &ok,
+        &session,
         off,
         len,
         "short read assembling inline multipart object",
@@ -247,6 +287,88 @@ impl<
       .await?;
       off = off.saturating_add(chunk.len() as u64);
       out.extend_from_slice(&chunk);
+    }
+    Ok(())
+  }
+
+  async fn flush_assembly_wave(&self, wave: &mut AssemblyWave<'_>) -> S3Result<()> {
+    if wave.items.is_empty() {
+      return Ok(());
+    }
+    let reads = core::mem::take(&mut wave.reads);
+    let read_results = if reads.is_empty() {
+      Vec::new()
+    } else if reads.len() == 1 {
+      let task = &reads[0];
+      let res = match &task.session {
+        Some(session) => {
+          read_range_checked_with_session(
+            &self.obj,
+            session,
+            task.off,
+            task.len,
+            "short read assembling multipart stream",
+          )
+          .await
+        }
+        None => {
+          read_range_checked_with(
+            &self.obj,
+            &task.ok,
+            task.off,
+            task.len,
+            "short read assembling multipart stream",
+          )
+          .await
+        }
+      };
+      vec![res]
+    } else {
+      join_wave(
+        reads.into_iter().map(|task| async move {
+          match task.session {
+            Some(session) => {
+              read_range_checked_with_session(
+                &self.obj,
+                &session,
+                task.off,
+                task.len,
+                "short read assembling multipart stream",
+              )
+              .await
+            }
+            None => {
+              read_range_checked_with(
+                &self.obj,
+                &task.ok,
+                task.off,
+                task.len,
+                "short read assembling multipart stream",
+              )
+              .await
+            }
+          }
+        }),
+        MAX_INFLIGHT_CHUNKS,
+      )
+      .await
+    };
+    let mut read_iter = read_results.into_iter();
+    for item in wave.items.drain(..) {
+      match item {
+        WaveStageItem::Inline(idx) => {
+          let data = &wave.parts[idx].0.inline_data;
+          wave.hasher.update(data);
+          wave.staged.push_slice(data)?;
+        }
+        WaveStageItem::ReadChunk => {
+          let chunk = read_iter
+            .next()
+            .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "missing staged wave chunk"))??;
+          wave.hasher.update(&chunk);
+          wave.staged.push_chunk(chunk)?;
+        }
+      }
     }
     Ok(())
   }
@@ -263,46 +385,58 @@ impl<
     } = spec;
     // Stage part reads into a bounded memory/spill queue BEFORE opening `put_stream`
     // so backends that hold a single-writer catalog gate across `put_stream` never deadlock on `range_read`.
-    let mut staged = StagedChunkStream::new();
-    let mut hasher = Crc32cHasher::new();
+    let mut wave = AssemblyWave {
+      parts,
+      items: Vec::with_capacity(STAGED_WAVE_CHUNKS),
+      reads: Vec::with_capacity(STAGED_WAVE_CHUNKS),
+      hasher: Crc32cHasher::new(),
+      staged: StagedChunkStream::new(),
+    };
     if !global_hdr.is_empty() {
-      hasher.update(&global_hdr);
-      staged.push_slice(&global_hdr)?;
+      wave.hasher.update(&global_hdr);
+      wave.staged.push_slice(&global_hdr)?;
     }
-    for (p, stored_len) in parts {
+
+    for (part_idx, (p, stored_len)) in parts.iter().enumerate() {
       if let Some(coord) = p.blob_coord {
-        let ok = coord.to_obj_key().map_err(|_| ObjErr::InvalidKey)?;
+        let ok = coord.to_obj_key()?;
+        let session = if *stored_len > DEFAULT_CHUNK_BYTE as u64 {
+          Some(Rc::new(self.obj.open_read_session(&ok).await?))
+        } else {
+          None
+        };
         let mut off = 0_u64;
         while off < *stored_len {
           let rem = (*stored_len - off).min(DEFAULT_CHUNK_BYTE as u64);
           let len = u32::try_from(rem)
-            .map_err(|_| ObjErr::InvalidArg("multipart chunk len overflow".into()))?;
-          let chunk = read_range_checked_with(
-            &self.obj,
-            &ok,
+            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "multipart chunk len overflow"))?;
+          wave.items.push(WaveStageItem::ReadChunk);
+          wave.reads.push(ChunkReadTask {
+            ok: ok.clone(),
+            session: session.clone(),
             off,
             len,
-            "short read assembling multipart stream",
-          )
-          .await?;
-          off = off.saturating_add(chunk.len() as u64);
-          hasher.update(&chunk);
-          staged.push_chunk(chunk)?;
+          });
+          off = off.saturating_add(u64::from(len));
+          if wave.reads.len() >= STAGED_WAVE_CHUNKS {
+            self.flush_assembly_wave(&mut wave).await?;
+          }
         }
       } else if !p.inline_data.is_empty() {
-        hasher.update(&p.inline_data);
-        staged.push_slice(&p.inline_data)?;
+        wave.items.push(WaveStageItem::Inline(part_idx));
       }
     }
+    self.flush_assembly_wave(&mut wave).await?;
+
     if !trailer_bytes.is_empty() {
-      hasher.update(&trailer_bytes);
-      staged.push_slice(&trailer_bytes)?;
+      wave.hasher.update(&trailer_bytes);
+      wave.staged.push_slice(&trailer_bytes)?;
     }
 
-    let crc = hasher.finalize();
+    let crc = wave.hasher.finalize();
     let cond = put_cond_for_payload(is_encrypted, content_type);
     let init = StreamPutInit::new(final_ok.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
-    let staged_cell = RefCell::new(staged);
+    let staged_cell = RefCell::new(wave.staged);
     let stage_err: RefCell<Option<S3Error>> = RefCell::new(None);
     let meta = match self
       .obj
@@ -380,13 +514,13 @@ impl<
     .await?;
 
     let mut total_size = 0u64;
-    let mut etag_input = Vec::with_capacity(selected_parts.len() * 16);
+    let mut etag_hasher = Md5::new();
     for (rec, _) in &selected_parts {
-      etag_input.extend_from_slice(&rec.etag);
+      etag_hasher.update(&rec.etag);
       total_size = total_size.saturating_add(rec.size_byte);
     }
 
-    let etag = md5(&etag_input);
+    let etag = etag_hasher.finalize();
     let part_cnt = u32::try_from(selected_parts.len()).map_err(|_| {
       S3Error::new(
         S3ErrCode::InvalidRequest,
@@ -424,8 +558,13 @@ impl<
       let mut data_off = hdr.len() as u64;
       let mut plain_off = 0u64;
       let mut entries = Vec::with_capacity(selected_parts.len());
+      let mut out_of_line_hdrs = Vec::new();
       for (p, stored_len) in &selected_parts {
-        self.verify_encrypted_part_header(p, *stored_len).await?;
+        if p.blob_coord.is_some() {
+          out_of_line_hdrs.push((p, *stored_len));
+        } else {
+          self.verify_encrypted_part_header(p, *stored_len).await?;
+        }
         entries.push(PartSpan {
           part_num: p.part_number,
           data_off,
@@ -435,6 +574,21 @@ impl<
         });
         data_off = data_off.saturating_add(*stored_len);
         plain_off = plain_off.saturating_add(p.size_byte);
+      }
+      if out_of_line_hdrs.len() == 1 {
+        let (p, slen) = out_of_line_hdrs[0];
+        self.verify_encrypted_part_header(p, slen).await?;
+      } else if out_of_line_hdrs.len() > 1 {
+        let hdr_results = join_wave(
+          out_of_line_hdrs
+            .into_iter()
+            .map(|(p, slen)| self.verify_encrypted_part_header(p, slen)),
+          PART_HEAD_CONCURRENCY,
+        )
+        .await;
+        for res in hdr_results {
+          res?;
+        }
       }
       let trailer = encode_mp_index_trailer(&hdr, &entries, data_off).map_err(map_chunk_err)?;
       let total_stored = data_off.saturating_add(trailer.len() as u64);
