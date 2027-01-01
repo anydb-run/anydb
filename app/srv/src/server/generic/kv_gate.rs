@@ -244,7 +244,7 @@ mod kv_imp {
   #[cfg(feature = "role-s3")]
   use super::super::s3_accept::SharedListener;
   #[cfg(feature = "worker_workerd")]
-  use super::super::worker::spawn_generic_worker_loop;
+  use super::super::worker::{GenericWorkerArgs, spawn_generic_worker_loop};
   use super::{
     super::{ModuleCoreCtx, RealModuleListener},
     AdminDeployHandle, CoreBootCtx, KvBootstrapArgs, KvServiceArgs, ObjHandle,
@@ -657,15 +657,42 @@ mod kv_imp {
         let _ = (deploy, preloaded);
         return Ok(());
       };
-      spawn_worker_or_cron(
-        &kv_backend,
-        obj,
-        boot,
-        deploy,
-        #[cfg(feature = "worker_workerd")]
-        outbox_probe,
-        handle_li,
-      )?;
+      #[cfg(feature = "worker_workerd")]
+      {
+        let mut deploy = deploy;
+        if boot.roles.worker {
+          let worker_obj = obj.inner.clone().ok_or_else(|| {
+            Error::Invalid(String::from(
+              "worker runtime requires a configured local or remote ObjStore",
+            ))
+          })?;
+          let commit_wake = kv_backend.commit_wake().ok_or_else(|| {
+            Error::Server(String::from(
+              "worker runtime requires a commit wake notifier",
+            ))
+          })?;
+          let wargs = GenericWorkerArgs {
+            deploy_rx: deploy.rx.take(),
+            commit_wake,
+            outbox_probe,
+            drain_gate: drain_gate.cloned(),
+          };
+          handle_li.extend(spawn_generic_worker_loop(
+            kv_backend.clone(),
+            worker_obj,
+            boot,
+            wargs,
+          )?);
+        } else {
+          let _ = (deploy.rx.take(), outbox_probe);
+          spawn_cron_if_enabled(&kv_backend, boot, handle_li)?;
+        }
+      }
+      #[cfg(not(feature = "worker_workerd"))]
+      {
+        let _ = deploy;
+        spawn_cron_if_enabled(&kv_backend, boot, handle_li)?;
+      }
       let module = RealModuleListener::with_mask(mask);
       #[cfg(any(feature = "dns", feature = "mail_send"))]
       let module = module.with_preloaded(preloaded.inner);
@@ -711,44 +738,11 @@ mod kv_imp {
     }
   }
 
-  fn spawn_worker_or_cron(
+  fn spawn_cron_if_enabled(
     kv_backend: &NodeKvBackend,
-    obj: &ObjHandle,
     boot: CoreBootCtx<'_>,
-    deploy: AdminDeployHandle,
-    #[cfg(feature = "worker_workerd")] outbox_probe: OutboxProbeSlot,
     handle_li: &mut Vec<ListenerHandle>,
   ) -> Result<()> {
-    #[cfg(feature = "worker_workerd")]
-    if boot.roles.worker {
-      let mut deploy = deploy;
-      let worker_obj = obj.inner.clone().ok_or_else(|| {
-        Error::Invalid(String::from(
-          "worker runtime requires a configured local or remote ObjStore",
-        ))
-      })?;
-      let commit_wake = kv_backend.commit_wake().ok_or_else(|| {
-        Error::Server(String::from(
-          "worker runtime requires a commit wake notifier",
-        ))
-      })?;
-      handle_li.push(spawn_generic_worker_loop(
-        kv_backend.clone(),
-        worker_obj,
-        boot,
-        deploy.rx.take(),
-        commit_wake,
-        outbox_probe,
-      )?);
-      return Ok(());
-    }
-    #[cfg(feature = "worker_workerd")]
-    {
-      let mut deploy = deploy;
-      let _ = (deploy.rx.take(), outbox_probe);
-    }
-    #[cfg(not(feature = "worker_workerd"))]
-    let _ = deploy;
     #[cfg(feature = "role-cron")]
     if boot.roles.cron && boot.core_idx == 0 {
       handle_li.push(node::spawn_generic_cron_loop(
@@ -760,7 +754,6 @@ mod kv_imp {
     }
     #[cfg(not(feature = "role-cron"))]
     let _ = (kv_backend, boot, handle_li);
-    let _ = obj;
     Ok(())
   }
 }

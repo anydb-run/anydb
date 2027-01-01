@@ -15,6 +15,8 @@ pub mod mail_cert_cdc;
 pub mod mail_http;
 #[cfg(any(feature = "dns", feature = "mail_send"))]
 mod systemd_socket;
+#[cfg(feature = "worker_workerd")]
+pub mod worker_http;
 
 #[cfg(any(feature = "dns", feature = "mail_send"))]
 use core::pin::pin;

@@ -263,6 +263,8 @@ pub struct NodeRoleCfg {
   pub s3_listen: Option<SocketAddr>,
   /// Explicit S3 enable toggle.
   pub s3_enabled: bool,
+  /// Optional HTTP `fetch` data-plane listen address when `NodeRole::Worker` is enabled.
+  pub worker_http_listen: Option<SocketAddr>,
   /// Explicit DNS service enable override (`None` checks `dns.nt` unless role list excludes DNS).
   pub dns_enabled: Option<bool>,
   /// Explicit mail service enable override (`None` checks `mail.nt` unless role list excludes Mail).
@@ -296,6 +298,7 @@ impl Default for NodeRoleCfg {
       peer_listen: None,
       s3_listen: None,
       s3_enabled: false,
+      worker_http_listen: None,
       dns_enabled: None,
       mail_enabled: None,
       kv_peer_li: Vec::new(),

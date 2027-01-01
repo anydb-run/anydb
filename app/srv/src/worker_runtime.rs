@@ -33,7 +33,7 @@ use self::{
   slot::CoreSlot,
 };
 pub use self::{
-  poll::next_wait,
+  poll::{FetchReply, FetchReq, FetchRx, FetchTx, fetch_channel, next_wait},
   slot::{CoreOpGate, SqlCoreFactory, WorkerCoreFactory, WorkerCoreRunner},
 };
 use crate::{

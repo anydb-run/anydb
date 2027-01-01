@@ -288,6 +288,10 @@ pub(super) fn resolve_compact_section(
 
 pub(super) fn resolve_worker_section(worker_opt: Option<&WorkerDirCfg>) -> Result<WorkerModuleCfg> {
   let raw = worker_opt.cloned().unwrap_or_default();
+  let listen = raw
+    .listen
+    .map(|addr| parse_addr(addr, "worker.nt listen"))
+    .transpose()?;
   let max_workers = raw.max_workers.unwrap_or(DEFAULT_WORKER_MAX_WORKERS);
   let mem_limit_mb = raw.mem_limit_mb.unwrap_or(DEFAULT_WORKER_MEM_LIMIT_MB);
   let timeout_ms = raw.timeout_ms.unwrap_or(DEFAULT_WORKER_TIMEOUT_MS);
@@ -301,6 +305,7 @@ pub(super) fn resolve_worker_section(worker_opt: Option<&WorkerDirCfg>) -> Resul
     return Err(invalid("worker.nt mem_limit_mb overflows byte limit"));
   }
   Ok(WorkerModuleCfg {
+    listen,
     max_workers,
     mem_limit_mb,
     timeout_ms,

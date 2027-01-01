@@ -23,12 +23,10 @@ use super::{
   cli::{parse_addr, parse_bool, text},
   dir_types::DEFAULT_ENDPOINT_WEIGHT,
 };
-#[cfg(any(feature = "dns", feature = "mail_send"))]
-use crate::role::NodeRole;
 use crate::{
   AnyDbConfig,
   error::{Error, Result},
-  role::NodeRoleCfg,
+  role::{NodeRole, NodeRoleCfg},
 };
 
 /// Returns the listener configuration of `kind`.
@@ -317,6 +315,15 @@ pub(super) fn validate_listener_li(
         .as_ref()
         .and_then(|s3| s3.tls_listen)
         .filter(|_| node.s3_enabled),
+    ),
+    (
+      "worker-http",
+      node
+        .enabled_role_li
+        .iter()
+        .any(|role| *role == NodeRole::Worker)
+        .then_some(node.worker_http_listen)
+        .flatten(),
     ),
   ] {
     if let Some(addr) = addr_opt {

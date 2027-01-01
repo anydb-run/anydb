@@ -12,10 +12,38 @@ use anydb_net::Shutdown;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::Epoch;
+use anydb_spi_worker::{WorkerReq, WorkerRes};
+use hio_chan::{MAsyncRx, MAsyncTx, mpmc, oneshot::OneshotTx};
 use hio_exec::{Either, select, sleep};
 
 use super::{WorkerCoreFactory, WorkerdRuntime};
 use crate::admin::http::{DeployReply, DeployReq, DeployRx};
+
+/// Reply returned for one cross-task HTTP worker `fetch` invocation.
+pub type FetchReply = Result<WorkerRes, String>;
+
+/// Cross-task HTTP `fetch` request handed to one per-core [`WorkerdRuntime`].
+pub struct FetchReq {
+  /// Target tenant identifier.
+  pub tenant_id: u64,
+  /// Target worker module name.
+  pub module: String,
+  /// Inbound HTTP request projected for the worker runtime.
+  pub req: WorkerReq,
+  /// Oneshot reply channel answered after `call_fetch` settles.
+  pub reply: OneshotTx<FetchReply>,
+}
+
+/// Sender half of the per-core HTTP worker `fetch` request channel.
+pub type FetchTx = MAsyncTx<mpmc::Ring<FetchReq>>;
+/// Receiver half of the per-core HTTP worker `fetch` request channel.
+pub type FetchRx = MAsyncRx<mpmc::Ring<FetchReq>>;
+
+/// Builds the bounded per-core HTTP worker `fetch` request channel.
+#[must_use]
+pub fn fetch_channel() -> (FetchTx, FetchRx) {
+  mpmc::bounded_async(64)
+}
 
 /// Computes the next poll wait duration from trigger, cron, and remote-scan deadlines.
 #[must_use]
@@ -99,6 +127,11 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
     ok
   }
 
+  async fn handle_fetch(&self, req: FetchReq) {
+    let res = self.call_fetch(req.tenant_id, &req.module, req.req).await;
+    let _ = req.reply.send(res);
+  }
+
   /// Runs the per-core worker loop until `stop` latches.
   pub async fn run(&self, stop: Shutdown, deploy_rx: Option<DeployRx>) {
     self.run_with_wake(stop, deploy_rx, None).await;
@@ -112,7 +145,20 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
     commit_wake: Option<Rc<hio_sync::Notify>>,
   ) {
     self
-      .run_loop::<EpochSecretSync>(stop, deploy_rx, commit_wake)
+      .run_loop::<EpochSecretSync>(stop, deploy_rx, None, commit_wake)
+      .await;
+  }
+
+  /// Runs the per-core worker loop with HTTP `fetch` channel dispatch and epoch secret sync.
+  pub async fn run_with_wake_and_fetch(
+    &self,
+    stop: Shutdown,
+    deploy_rx: Option<DeployRx>,
+    fetch_rx: Option<FetchRx>,
+    commit_wake: Option<Rc<hio_sync::Notify>>,
+  ) {
+    self
+      .run_loop::<EpochSecretSync>(stop, deploy_rx, fetch_rx, commit_wake)
       .await;
   }
 
@@ -126,7 +172,22 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
     B: CdcSource,
   {
     self
-      .run_loop::<CdcSecretSync>(stop, deploy_rx, commit_wake)
+      .run_loop::<CdcSecretSync>(stop, deploy_rx, None, commit_wake)
+      .await;
+  }
+
+  /// Runs the per-core worker loop with active `worker_secret` CDC hot-refresh and HTTP `fetch` channel dispatch.
+  pub async fn run_with_secret_cdc_and_fetch(
+    &self,
+    stop: Shutdown,
+    deploy_rx: Option<DeployRx>,
+    fetch_rx: Option<FetchRx>,
+    commit_wake: Option<Rc<hio_sync::Notify>>,
+  ) where
+    B: CdcSource,
+  {
+    self
+      .run_loop::<CdcSecretSync>(stop, deploy_rx, fetch_rx, commit_wake)
       .await;
   }
 
@@ -134,6 +195,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
     &self,
     stop: Shutdown,
     mut deploy_rx: Option<DeployRx>,
+    mut fetch_rx: Option<FetchRx>,
     commit_wake: Option<Rc<hio_sync::Notify>>,
   ) {
     let has_cron = self.cron.is_some();
@@ -158,6 +220,13 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       while let Some(rx) = deploy_rx.as_mut() {
         let Ok(req) = rx.try_recv() else { break };
         refresh |= self.handle_deploy(req).await;
+        if stop.hit() {
+          return;
+        }
+      }
+      while let Some(rx) = fetch_rx.as_mut() {
+        let Ok(req) = rx.try_recv() else { break };
+        self.handle_fetch(req).await;
         if stop.hit() {
           return;
         }
@@ -227,20 +296,30 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
           None => pending().await,
         }
       };
+      let fetch_fut = async {
+        match fetch_rx.as_mut() {
+          Some(rx) => rx.recv().await,
+          None => pending().await,
+        }
+      };
       match select(
         stop.wait(),
         select(
-          deploy_fut,
+          select(deploy_fut, fetch_fut),
           select(wait_wake(commit_wake.as_deref()), wait_timer(wait_dur)),
         ),
       )
       .await
       {
         Either::Left(()) => break,
-        Either::Right(Either::Left(Ok(req))) => {
+        Either::Right(Either::Left(Either::Left(Ok(req)))) => {
           refresh = self.handle_deploy(req).await;
         }
-        Either::Right(Either::Left(Err(_))) => deploy_rx = None,
+        Either::Right(Either::Left(Either::Left(Err(_)))) => deploy_rx = None,
+        Either::Right(Either::Left(Either::Right(Ok(req)))) => {
+          self.handle_fetch(req).await;
+        }
+        Either::Right(Either::Left(Either::Right(Err(_)))) => fetch_rx = None,
         Either::Right(Either::Right(Either::Left(()))) => {
           refresh = true;
         }

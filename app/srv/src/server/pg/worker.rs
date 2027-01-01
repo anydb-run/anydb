@@ -26,6 +26,7 @@ use hio_conn::{CoreStat as ServerStat, TlsMode, TlsSource};
 use hio_exec::{JoinHandle, cold_stack, timeout, try_spawn_local_in};
 #[cfg(feature = "worker_workerd")]
 use hio_sync::Notify;
+use sd_reload::DrainGate;
 
 #[cfg(feature = "worker_workerd")]
 use super::sched::BACKGROUND_GROUP;
@@ -48,8 +49,6 @@ use crate::server::cron_router::spawn_cron_loop_with_pg;
   feature = "mail_send"
 ))]
 use crate::server::obj_adapter::NodeObjStore;
-#[cfg(feature = "worker_workerd")]
-use crate::worker_runtime::{WorkerKv, WorkerdRuntime, load_worker_secret_keyring};
 use crate::{
   admin::http::DeployRx,
   config::DaemonCfg,
@@ -62,6 +61,11 @@ use crate::{
     generic::{ModuleCoreCtx, ModuleListener},
     scope::ModuleScope,
   },
+};
+#[cfg(feature = "worker_workerd")]
+use crate::{
+  service::worker_http::spawn_worker_http,
+  worker_runtime::{WorkerKv, WorkerdRuntime, fetch_channel, load_worker_secret_keyring},
 };
 
 #[path = "valkey_listen.rs"]
@@ -149,6 +153,22 @@ where
 
 /// Serves one SQL worker core's listeners.
 pub(super) async fn serve_worker<B, S, Op, M, O, H>(ctx: WorkerCtx<B, M, O, H>) -> Result<()>
+where
+  B: KvStore + CdcSource + Clone + 'static,
+  S: CdcFeedSpi + CdcOpen<B> + 'static,
+  Op: SessionOpenSpi + 'static,
+  M: ModuleListener,
+  O: Fn(Rc<EngineCtx<B, TenantPlane<B>>>) -> Result<Op>,
+  H: Fn(Rc<EngineCtx<B, TenantPlane<B>>>) -> EmbedClusterHook<B, TenantPlane<B>, S>,
+{
+  serve_worker_with_gate(ctx, None).await
+}
+
+/// Serves one SQL worker core's listeners with an optional reload drain gate.
+pub(super) async fn serve_worker_with_gate<B, S, Op, M, O, H>(
+  ctx: WorkerCtx<B, M, O, H>,
+  drain_gate: Option<DrainGate>,
+) -> Result<()>
 where
   B: KvStore + CdcSource + Clone + 'static,
   S: CdcFeedSpi + CdcOpen<B> + 'static,
@@ -288,17 +308,23 @@ where
       .with_refresh_ms(worker_refresh_ms(&cfg))
       .with_exec_timeout(timeout_ms)
       .with_secret_keyring(load_worker_secret_keyring(&cfg)?);
+      let (fetch_tx, fetch_rx) = cfg.node.worker_http_listen.map(|_| fetch_channel()).unzip();
+      if let (Some(addr), Some(tx)) = (cfg.node.worker_http_listen, fetch_tx)
+        && let Some(http_handle) = spawn_worker_http(addr, tx, timeout_ms, &stop, drain_gate)?
+      {
+        handle_li.push(http_handle);
+      }
       let worker_stop = stop.clone();
       let worker_handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
         worker_runtime
-          .run_with_secret_cdc(worker_stop, deploy_rx, commit_wake)
+          .run_with_secret_cdc_and_fetch(worker_stop, deploy_rx, fetch_rx, commit_wake)
           .await;
         Ok(())
       })
       .map_err(|err| Error::Server(format!("failed to spawn worker runtime: {err}")))?;
       handle_li.push(worker_handle);
     } else {
-      let _ = (deploy_rx, commit_wake);
+      let _ = (deploy_rx, commit_wake, drain_gate);
       #[cfg(feature = "role-cron")]
       if roles.cron && is_first {
         handle_li.push(spawn_cron_loop_with_pg(
@@ -322,7 +348,7 @@ where
           Some(Rc::clone(&engine)),
         )?);
       }
-      let _ = deploy_rx;
+      let _ = (deploy_rx, drain_gate);
     }
 
     handle_li.extend(valkey_listen::spawn(&cfg, &engine, is_first, worker_core_id, &stop).await?);

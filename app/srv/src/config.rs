@@ -515,6 +515,16 @@ pub(super) fn build_cfg_with_services_and_roles(
     // `role-s3` remains disabled by default until IF129 catalog/auth readiness is wired.
     None => node_file.s3_enabled.unwrap_or(false),
   };
+  let worker_http_listen = match text(matches, "worker-http-listen") {
+    Some(raw) => Some(parse_addr(raw, "worker-http-listen")?),
+    None => match env_nonempty("ANYDB_WORKER_HTTP_LISTEN")? {
+      Some(raw) => Some(parse_addr(raw, "ANYDB_WORKER_HTTP_LISTEN")?),
+      None => dir_services
+        .worker
+        .as_ref()
+        .and_then(|worker| worker.listen),
+    },
+  };
   let dns_enabled = match text(matches, "dns-enabled") {
     Some(raw) => Some(parse_bool(&raw, "dns-enabled")?),
     None => node_file.dns_enabled,
@@ -581,6 +591,7 @@ pub(super) fn build_cfg_with_services_and_roles(
     peer_listen,
     s3_listen,
     s3_enabled,
+    worker_http_listen,
     dns_enabled,
     mail_enabled,
     kv_peer_li,

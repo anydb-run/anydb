@@ -279,6 +279,8 @@ impl CompactDirCfg {
 pub struct WorkerDirCfg {
   /// Explicit toggle; defaults to `true` when `worker.nt` is present.
   pub enabled: Option<bool>,
+  /// Optional HTTP fetch data-plane listener address (e.g. `0.0.0.0:8787`).
+  pub listen: Option<String>,
   /// Maximum concurrent worker isolates per core.
   pub max_workers: Option<usize>,
   /// Per-isolate memory ceiling in MiB.

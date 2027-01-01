@@ -62,7 +62,7 @@ use crate::{
     pg::{
       sched::{BACKGROUND_GROUP, install_default_share},
       trigger::trigger_bridge,
-      worker::{PeerDbBus, WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
+      worker::{PeerDbBus, WorkerCtx, auth_of, net_cfg, serve_worker_with_gate, tls_listener_cfg},
       worker_bg::{PeerAuthInvalReq, PgAuthInvalCtrl},
     },
     scope::ModuleScope,
@@ -277,8 +277,8 @@ pub(super) async fn drive_sql_worker(
           )));
         }
         let mut module = CoreModuleListener::new(module).with_bound_flag(Rc::clone(&module_bound));
-        if let Some(gate) = drain_gate {
-          module = module.with_drain_gate(gate);
+        if let Some(gate) = drain_gate.as_ref() {
+          module = module.with_drain_gate(gate.clone());
         }
         let expected_pg_stat_cnt = usize::from(flags.pg_enabled)
           * (1 + usize::from(flags.tls_enabled) + usize::from(flags.uds_enabled && local == 0));
@@ -409,47 +409,50 @@ pub(super) async fn drive_sql_worker(
         let commit_wake = engine.backend.commit_wake();
         let backup_root = runtime_backup_root_from_env()?;
 
-        let worker_res = cold_stack(serve_worker(WorkerCtx {
-          cfg,
-          engine,
-          auth,
-          worker_core_id,
-          net_cfg: net,
-          tls_cfg: tls,
-          cancel,
-          registry,
-          scope: Rc::clone(&scope),
-          notify: true,
-          stop: stop.clone(),
-          stat_li: Rc::clone(boot.stat_li()),
-          inv: Some(inv),
-          auth_inval_rx,
-          peer_db,
-          is_first: local == 0,
-          stop_auth_on_exit: true,
-          opener: move |engine| {
-            Ok(BackupRootOpener::new(
-              KvOpener::<_, _, BackgroundCdcFeed>::new(engine),
-              backup_root.clone(),
-            ))
+        let worker_res = cold_stack(serve_worker_with_gate(
+          WorkerCtx {
+            cfg,
+            engine,
+            auth,
+            worker_core_id,
+            net_cfg: net,
+            tls_cfg: tls,
+            cancel,
+            registry,
+            scope: Rc::clone(&scope),
+            notify: true,
+            stop: stop.clone(),
+            stat_li: Rc::clone(boot.stat_li()),
+            inv: Some(inv),
+            auth_inval_rx,
+            peer_db,
+            is_first: local == 0,
+            stop_auth_on_exit: true,
+            opener: move |engine| {
+              Ok(BackupRootOpener::new(
+                KvOpener::<_, _, BackgroundCdcFeed>::new(engine),
+                backup_root.clone(),
+              ))
+            },
+            hook: |engine| EmbedClusterHook::new(engine),
+            module,
+            deploy_rx: worker_deploy_rx,
+            #[cfg(any(
+              feature = "role-obj",
+              feature = "role-kv",
+              feature = "role-s3",
+              feature = "role-worker",
+              feature = "role-compact",
+              feature = "mail_send"
+            ))]
+            obj: node_obj,
+            #[cfg(feature = "worker_workerd")]
+            commit_wake,
+            roles: flags.roles,
+            boot_gate,
           },
-          hook: |engine| EmbedClusterHook::new(engine),
-          module,
-          deploy_rx: worker_deploy_rx,
-          #[cfg(any(
-            feature = "role-obj",
-            feature = "role-kv",
-            feature = "role-s3",
-            feature = "role-worker",
-            feature = "role-compact",
-            feature = "mail_send"
-          ))]
-          obj: node_obj,
-          #[cfg(feature = "worker_workerd")]
-          commit_wake,
-          roles: flags.roles,
-          boot_gate,
-        }))
+          drain_gate,
+        ))
         .await;
         stop_engine.stop_all_subscription();
         if local == 0 {

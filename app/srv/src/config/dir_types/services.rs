@@ -153,6 +153,8 @@ pub struct S3ModuleCfg {
 /// Resolved serverless JS worker configuration produced from `worker.nt`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerModuleCfg {
+  /// Optional HTTP `fetch` data-plane listener address.
+  pub listen: Option<SocketAddr>,
   /// Maximum concurrent isolates.
   pub max_workers: usize,
   /// Per-isolate memory limit in MiB.

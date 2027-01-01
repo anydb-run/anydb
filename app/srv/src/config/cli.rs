@@ -129,6 +129,10 @@ fn daemon_arg_li() -> Vec<Arg> {
     text_arg("peer-listen", "internal QUIC peer RPC listener address"),
     text_arg("s3-listen", "HTTP S3 gateway listener address"),
     text_arg("s3-enabled", "enable the S3 HTTP gateway (true or false)"),
+    text_arg(
+      "worker-http-listen",
+      "HTTP worker fetch data-plane listener address",
+    ),
     text_arg("dns-enabled", "enable the DNS server (true or false)"),
     text_arg(
       "mail-enabled",

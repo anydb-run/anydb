@@ -674,6 +674,16 @@ fn validate_protocol_reload(
   Ok(())
 }
 
+fn check_role_toggle(role: &'static str, prev: bool, next: bool) -> Result<(), ReloadPolicyErr> {
+  if prev != next {
+    return Err(reject(
+      ImmutableField::RoleToggle(role),
+      format!("{prev} -> {next}"),
+    ));
+  }
+  Ok(())
+}
+
 /// Snapshot of parsed `--conf-dir` files used to validate SIGHUP reloads against a boot baseline.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfDirSnapshot {
@@ -742,46 +752,38 @@ impl ConfDirSnapshot {
     )?;
     validate_compact_reload(self.compact.as_ref(), next.compact.as_ref())?;
 
-    let prev_worker = self
-      .worker
-      .as_ref()
-      .is_some_and(|w| w.enabled.unwrap_or(true));
-    let next_worker = next
-      .worker
-      .as_ref()
-      .is_some_and(|w| w.enabled.unwrap_or(true));
-    if prev_worker != next_worker {
+    check_role_toggle(
+      "worker",
+      self
+        .worker
+        .as_ref()
+        .is_some_and(|w| w.enabled.unwrap_or(true)),
+      next
+        .worker
+        .as_ref()
+        .is_some_and(|w| w.enabled.unwrap_or(true)),
+    )?;
+    let prev_w_listen = self.worker.as_ref().and_then(|w| w.listen.as_deref());
+    let next_w_listen = next.worker.as_ref().and_then(|w| w.listen.as_deref());
+    if norm_opt(prev_w_listen) != norm_opt(next_w_listen) {
       return Err(reject(
-        ImmutableField::RoleToggle("worker"),
-        format!("{prev_worker} -> {next_worker}"),
+        ImmutableField::ModuleListener("worker.listen"),
+        format!("{prev_w_listen:?} -> {next_w_listen:?}"),
       ));
     }
-    let prev_cron = self
-      .cron
-      .as_ref()
-      .is_some_and(|c| c.enabled.unwrap_or(true));
-    let next_cron = next
-      .cron
-      .as_ref()
-      .is_some_and(|c| c.enabled.unwrap_or(true));
-    if prev_cron != next_cron {
-      return Err(reject(
-        ImmutableField::RoleToggle("cron"),
-        format!("{prev_cron} -> {next_cron}"),
-      ));
-    }
-    if self.has_dns != next.has_dns {
-      return Err(reject(
-        ImmutableField::RoleToggle("dns"),
-        format!("{} -> {}", self.has_dns, next.has_dns),
-      ));
-    }
-    if self.has_mail != next.has_mail {
-      return Err(reject(
-        ImmutableField::RoleToggle("mail"),
-        format!("{} -> {}", self.has_mail, next.has_mail),
-      ));
-    }
+    check_role_toggle(
+      "cron",
+      self
+        .cron
+        .as_ref()
+        .is_some_and(|c| c.enabled.unwrap_or(true)),
+      next
+        .cron
+        .as_ref()
+        .is_some_and(|c| c.enabled.unwrap_or(true)),
+    )?;
+    check_role_toggle("dns", self.has_dns, next.has_dns)?;
+    check_role_toggle("mail", self.has_mail, next.has_mail)?;
     Ok(())
   }
 }

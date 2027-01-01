@@ -20,7 +20,8 @@ pub mod server;
   feature = "role-kv",
   feature = "role-s3",
   feature = "dns",
-  feature = "mail_send"
+  feature = "mail_send",
+  feature = "worker_workerd"
 ))]
 pub mod service;
 #[cfg(feature = "role-worker")]

@@ -7,6 +7,7 @@ use anydb_spi_type::NodeId;
 use anydb_tenant::TenantPlane;
 use hio_exec::try_spawn_local_in;
 use hio_sync::Notify;
+use sd_reload::DrainGate;
 
 use super::kv_gate::CoreBootCtx;
 use crate::{
@@ -17,18 +18,24 @@ use crate::{
     bootstrap::ListenerHandle, kv_adapter::NodeKvBackend, sched::BACKGROUND_GROUP,
     stat::OutboxProbeSlot,
   },
+  service::worker_http::spawn_worker_http,
   worker_host::GenericCoreFactory,
-  worker_runtime::{WorkerKv, WorkerdRuntime, load_worker_secret_keyring},
+  worker_runtime::{WorkerKv, WorkerdRuntime, fetch_channel, load_worker_secret_keyring},
 };
+
+pub(super) struct GenericWorkerArgs {
+  pub(super) deploy_rx: Option<DeployRx>,
+  pub(super) commit_wake: Rc<Notify>,
+  pub(super) outbox_probe: OutboxProbeSlot,
+  pub(super) drain_gate: Option<DrainGate>,
+}
 
 pub(super) fn spawn_generic_worker_loop<O: ObjStore + Clone + 'static>(
   backend: NodeKvBackend,
   obj: O,
   boot: CoreBootCtx<'_>,
-  deploy_rx: Option<DeployRx>,
-  commit_wake: Rc<Notify>,
-  outbox_probe: OutboxProbeSlot,
-) -> Result<ListenerHandle> {
+  args: GenericWorkerArgs,
+) -> Result<Vec<ListenerHandle>> {
   let owner_node = NodeId::new(u64::from(boot.node_id.max(1)));
   let stop = boot.stop.clone();
   let first = boot.core_idx == 0;
@@ -48,12 +55,26 @@ pub(super) fn spawn_generic_worker_loop<O: ObjStore + Clone + 'static>(
   .with_refresh_ms(worker_refresh_ms(boot.cfg))
   .with_exec_timeout(timeout_ms)
   .with_secret_keyring(load_worker_secret_keyring(boot.cfg)?);
-  *outbox_probe.borrow_mut() = runtime.outbox_probe();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
+  *args.outbox_probe.borrow_mut() = runtime.outbox_probe();
+  let mut handle_li = Vec::with_capacity(2);
+  let (fetch_tx, fetch_rx) = boot
+    .cfg
+    .node
+    .worker_http_listen
+    .map(|_| fetch_channel())
+    .unzip();
+  if let (Some(addr), Some(tx)) = (boot.cfg.node.worker_http_listen, fetch_tx)
+    && let Some(http_handle) = spawn_worker_http(addr, tx, timeout_ms, boot.stop, args.drain_gate)?
+  {
+    handle_li.push(http_handle);
+  }
+  let worker_handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
     runtime
-      .run_with_secret_cdc(stop, deploy_rx, Some(commit_wake))
+      .run_with_secret_cdc_and_fetch(stop, args.deploy_rx, fetch_rx, Some(args.commit_wake))
       .await;
     Ok(())
   })
-  .map_err(|err| Error::Server(format!("failed to spawn generic worker loop: {err}")))
+  .map_err(|err| Error::Server(format!("failed to spawn generic worker loop: {err}")))?;
+  handle_li.push(worker_handle);
+  Ok(handle_li)
 }
