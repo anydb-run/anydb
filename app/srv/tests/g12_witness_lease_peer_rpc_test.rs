@@ -402,10 +402,11 @@ impl MockLeaseWitness {
     match method {
       M_TOPO_INIT_FORMAT => {
         let r: WireInitFormatReq = dec_msg(payload)?;
-        let mut sc = r.requested_shard_count;
-        if sc == 0 {
-          sc = 4;
-        }
+        let sc = if r.requested_shard_count == 0 {
+          4
+        } else {
+          r.requested_shard_count
+        };
         let _ = c.set_shard_format(sc, r.route_alg_ver).await;
         enc_msg(&WireInitFormatResp {
           ok: true,
@@ -547,19 +548,13 @@ impl WitnessEnv {
     let mut cfg = build_cfg(&matches, FileCfg::default())?;
     cfg.admin_listen = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     cfg.conf_dir = self.dir.0.clone();
-    let s = &mut cfg.engine.shared;
-    s.data_dir = Some(self.dir.0.clone());
-    s.worker_core_cnt = 1;
-    s.node_id = Some(1);
-    let n = &mut cfg.node;
-    n.enabled_role_li = vec![NodeRole::Kv];
-    n.peer_listen = Some(free_peer_block(v4_lo().ip())?);
-    n.consensus_peer_li = peers;
-    n.obj_peer_li = vec![obj_addr];
-    n.shard_count = Some(4);
-    n.init_shard_li = Some(vec![0]);
-    n.dns_enabled = Some(false);
-    n.mail_enabled = Some(false);
+    let (s, n) = (&mut cfg.engine.shared, &mut cfg.node);
+    (s.data_dir, s.worker_core_cnt, s.node_id) = (Some(self.dir.0.clone()), 1, Some(1));
+    (n.enabled_role_li, n.consensus_peer_li, n.obj_peer_li) =
+      (vec![NodeRole::Kv], peers, vec![obj_addr]);
+    (n.peer_listen, n.shard_count, n.init_shard_li) =
+      (Some(free_peer_block(v4_lo().ip())?), Some(4), Some(vec![0]));
+    (n.dns_enabled, n.mail_enabled) = (Some(false), Some(false));
     cfg.dir_services.lease_ttl_ms = Some(1_200);
     cfg
       .engine_li
@@ -585,10 +580,11 @@ impl WitnessEnv {
   }
 
   async fn hot_eps(&self, m: &KvNodeMesh, id: u64, inc: u64, eps: NodeEndpointSet) -> TestRes {
-    let c = &self.coord;
-    let (_, snap) = c.snapshot().await?;
+    let (_, snap) = self.coord.snapshot().await?;
     assert!(
-      c.update_member_endpoints(NodeId(id), inc, eps, snap.ver)
+      self
+        .coord
+        .update_member_endpoints(NodeId(id), inc, eps, snap.ver)
         .await?
     );
     wait_mesh_topo(m, |s| s.ver.0 > snap.ver.0).await
@@ -623,11 +619,7 @@ async fn wait_mesh_topo<F: Fn(&TopoSnapshot) -> bool>(mesh: &KvNodeMesh, pred: F
     if pred(&snap) {
       return Ok(());
     }
-    assert!(
-      Instant::now() < dl,
-      "mesh topo timeout (ver={})",
-      snap.ver.0
-    );
+    assert!(Instant::now() < dl, "mesh topo timeout");
     sleep(Duration::from_millis(15)).await;
   }
 }
@@ -668,8 +660,9 @@ fn update_endpoints_hot_ip_and_cross_family_lease_recovery() -> TestRes {
     wait_cond("renew on addr_a", || sa.borrow().renew_hits >= 1).await?;
 
     // Disjoint `UpdateEndpoints` replaces `addr_a` with `addr_b` (IPv6 `[::1]` when supported).
-    let ep_b = single_ep(addr_b, ctrl, 1)?;
-    env.hot_eps(&mesh, 10, inc10, ep_b).await?;
+    env
+      .hot_eps(&mesh, 10, inc10, single_ep(addr_b, ctrl, 1)?)
+      .await?;
 
     stop_one(&stop_a, h_a).await;
     let _ = acq(&mesh, 1).await?;
@@ -685,11 +678,8 @@ fn overlapping_expand_shrink_keeps_healthy_path_and_evicts_old_ip() -> TestRes {
   run_async(async {
     let (mut env, stop_b) = (WitnessEnv::new("overlap").await?, Shutdown::new());
     let lo = v4_lo().ip();
-    let (ba, bb, bc) = (
-      free_peer_block(lo)?,
-      free_peer_block(lo)?,
-      free_peer_block(lo)?,
-    );
+    let blk = || free_peer_block(lo);
+    let (ba, bb, bc) = (blk()?, blk()?, blk()?);
     let w_addr = |b: SocketAddr| SocketAddr::new(b.ip(), b.port() + 2);
     let (w_a, w_b, w_c) = (w_addr(ba), w_addr(bb), w_addr(bc));
     let (_, sa, _) = env.spawn_witness(w_a, 20, None).await?;
@@ -697,8 +687,8 @@ fn overlapping_expand_shrink_keeps_healthy_path_and_evicts_old_ip() -> TestRes {
     let (_, sc, _) = env.spawn_witness(w_c, 22, None).await?;
 
     // Co-located KV+Witness member advertises base `PlaneMask::ALL` endpoints (`+2` offset).
-    let dw = NodeRoleMask::DATA | NodeRoleMask::WITNESS;
-    let inc10 = env.reg(10, single_ep(ba, PlaneMask::ALL, 0)?, dw).await?;
+    let (all, dw) = (PlaneMask::ALL, NodeRoleMask::DATA | NodeRoleMask::WITNESS);
+    let inc10 = env.reg(10, single_ep(ba, all, 0)?, dw).await?;
     let mesh = env.boot_kv(23, vec![(10, w_a)]).await?;
     assert!(sa.borrow().lease_hits >= 2);
 
@@ -711,21 +701,32 @@ fn overlapping_expand_shrink_keeps_healthy_path_and_evicts_old_ip() -> TestRes {
     let b_hits = sb.borrow().lease_hits;
     assert!(b_hits >= 1);
 
-    // 2. Overlapping shrink+rotate `[ba, bb] -> [bb, bc]`: keeps `w_b`, evicts `w_a`.
+    // 2. Overlapping shrink+rotate `[ba, bb] -> [bb, bc]`: keeps `w_b`, evicts `w_a`,
+    // and cold-start probes newly dialed `w_c` under `SchedMode::LowestRtt`.
     let eps2 = all_pair((bb, 1, 300), (bc, 2, 100))?;
-    env.hot_eps(&mesh, 10, inc10, eps2).await?;
+    env.hot_eps(&mesh, 10, inc10, eps2.clone()).await?;
 
     let _ = acq(&mesh, 2).await?;
     let a_hits = sa.borrow().lease_hits;
     assert_eq!(conns(), 1, "healthy w_b must be reused");
-    assert!(sb.borrow().lease_hits > b_hits);
+    assert!(sc.borrow().lease_hits >= 1, "new w_c must be probed");
+    assert!(sb.borrow().lease_hits + sc.borrow().lease_hits > b_hits);
 
     // Subsequent RPC while `w_a` stays alive must not hit evicted `w_a`.
     let _ = acq(&mesh, 3).await?;
-    assert_eq!(sa.borrow().lease_hits, a_hits);
-    assert_eq!(conns(), 1);
+    assert_eq!((sa.borrow().lease_hits, conns()), (a_hits, 1));
 
-    // Stopping `w_b` fails over onto newly expanded backup `w_c` (`bc + 2`).
+    // Shrinking `[bb, bc] -> [bb]` proves the preserved `w_b` connection serves traffic directly.
+    env
+      .hot_eps(&mesh, 10, inc10, single_ep(bb, all, 1)?)
+      .await?;
+    let _ = acq(&mesh, 4).await?;
+    assert!(sb.borrow().lease_hits > b_hits);
+    assert_eq!((sa.borrow().lease_hits, conns()), (a_hits, 1));
+
+    // Re-expand `[bb] -> [bb, bc]` and stop `w_b`: fails over onto `w_c` (`bc + 2`).
+    env.hot_eps(&mesh, 10, inc10, eps2).await?;
+    let _ = acq(&mesh, 5).await?;
     stop_one(&stop_b, h_b).await;
     let c_before = sc.borrow().lease_hits;
     wait_cond("failover to w_c", || sc.borrow().lease_hits > c_before).await?;
