@@ -3,7 +3,7 @@
 use core::{cmp::Reverse, time::Duration};
 use std::time::Instant;
 
-use anydb_obj_heal::{HealDeduplicator, sweep_stale_stage};
+use anydb_obj_heal::{HealDeduplicator, IoPressureHook, sweep_stale_stage};
 use anydb_spi_obj::{ListCursor, ListPage, ListPageReq, ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_type::{PoolId, SetId};
 use hio_exec::{Either, join_wave, select, yield_now};

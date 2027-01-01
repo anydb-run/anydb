@@ -392,10 +392,6 @@ impl LeaseThenDdlCdcFeed {
 
 impl CdcFeedSpi for LeaseThenDdlCdcFeed {
   async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
-    if self.slot == KeyspaceSlot::Sys {
-      let _ = select(self.abort_tok.aborted(), pending::<()>()).await;
-      return Ok(None);
-    }
     match self.step {
       0 => {
         if !self.wait_key(b"__test_core1_ready").await {
