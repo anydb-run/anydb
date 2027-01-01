@@ -395,6 +395,7 @@ fn offload_burst_coalesces_wakes() {
     driver.fs_offload_wake_cnt() > wakes,
     "a completion after drain must claim a fresh wake"
   );
+  drop(futures);
   block_on(&driver, driver.file_close(file)).expect("close the file");
 }
 

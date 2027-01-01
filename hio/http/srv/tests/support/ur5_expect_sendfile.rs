@@ -16,10 +16,11 @@ use std::{
   process::id,
 };
 
-use hio_buf::LocalBufMut;
 #[cfg(unix)]
-use hio_exec::Executor;
-use hio_exec::{Either, select, sleep, spawn_local, yield_now};
+use hio_buf::LocalBufMut;
+use hio_exec::{Either, select, sleep, spawn_local};
+#[cfg(unix)]
+use hio_exec::{Executor, yield_now};
 use hio_http_base::vocab::StatusCode;
 use hio_mock::MockDriver;
 #[cfg(unix)]
@@ -27,7 +28,9 @@ use hio_net::NetCore;
 use hio_signal::ShutdownFlag;
 use hio_srv::{Ctx, Response, Router, Server, SrvCfg, SrvError};
 use hio_tcp::{TcpListener, TcpStream};
-use hio_trait::{AsyncReadRent, ErrorKind, SignalKind};
+use hio_trait::ErrorKind;
+#[cfg(unix)]
+use hio_trait::{AsyncReadRent, SignalKind};
 
 #[cfg(unix)]
 use super::TempFileGuard;
