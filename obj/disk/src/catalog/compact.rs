@@ -301,9 +301,9 @@ pub(crate) fn plan_compaction(
 
 fn has_same_level_overlap(segments: &[LsmSegment], target: &LsmSegment) -> bool {
   let range = KeyRange::from_seg(target);
-  segments
-    .iter()
-    .any(|seg| seg.level == target.level && seg.seg_gen != target.seg_gen && range.overlaps_seg(seg))
+  segments.iter().any(|seg| {
+    seg.level == target.level && seg.seg_gen != target.seg_gen && range.overlaps_seg(seg)
+  })
 }
 
 struct TombstoneCandidate<'a> {
@@ -495,6 +495,7 @@ pub(crate) struct ChunkedCompactJob<'a> {
   pub(crate) fences: &'a [(String, u64)],
   pub(crate) meta: CheckpointMeta,
   pub(crate) sync_policy: SyncPolicy,
+  pub(crate) abort_flag: Option<&'a Cell<bool>>,
 }
 
 /// Output segment staged under a handle/process-unique temp name awaiting locked Phase 3 publish.
@@ -657,6 +658,13 @@ pub(crate) async fn compact_segments_chunked(
   let mut processed = 0_usize;
 
   while let Some((winner_idx, _)) = tree.peek_winner() {
+    if job.abort_flag.is_some_and(Cell::get) {
+      if let Some(active) = cur_writer.take() {
+        active.writer.abort().await;
+      }
+      staged_guard.cleanup_async().await;
+      return Ok(Vec::new());
+    }
     let next_item = match readers[winner_idx].pop_next().await {
       Ok(v) => v,
       Err(err) => {
@@ -693,6 +701,13 @@ pub(crate) async fn compact_segments_chunked(
     if processed >= COMPACT_YIELD_EVERY {
       processed = 0;
       yield_now().await;
+      if job.abort_flag.is_some_and(Cell::get) {
+        if let Some(active) = cur_writer.take() {
+          active.writer.abort().await;
+        }
+        staged_guard.cleanup_async().await;
+        return Ok(Vec::new());
+      }
     }
 
     if job.drop_tombstones && matches!(winner_slot, CatalogSlot::Tombstone { .. }) {

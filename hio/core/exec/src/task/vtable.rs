@@ -3,7 +3,7 @@
 use alloc::boxed::Box;
 use core::{
   any::TypeId,
-  cell::{Cell, UnsafeCell},
+  cell::UnsafeCell,
   future::Future,
   hint::unreachable_unchecked,
   mem::{self, align_of, size_of},

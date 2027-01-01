@@ -64,6 +64,7 @@ impl Drop for ManifestCommitGuard<'_> {
 /// Shared single-core control block between `DiskObjStore` and its background catalog compactor.
 pub(crate) struct BgCompactState {
   notify: Notify,
+  done_notify: Notify,
   stopped: Cell<bool>,
   running: Cell<bool>,
   runs: Cell<u64>,
@@ -80,6 +81,7 @@ impl BgCompactState {
   pub(crate) fn new() -> Self {
     Self {
       notify: Notify::new(),
+      done_notify: Notify::new(),
       stopped: Cell::new(false),
       running: Cell::new(false),
       runs: Cell::new(0),
@@ -136,10 +138,20 @@ impl BgCompactState {
   }
 }
 
+struct RunningGuard<'a>(&'a BgCompactState);
+
+impl Drop for RunningGuard<'_> {
+  fn drop(&mut self) {
+    self.0.running.set(false);
+    self.0.done_notify.notify_waiter_li();
+  }
+}
+
 async fn bg_compact_loop<V: VolStore + 'static>(
   weak: Weak<DiskObjStore<V>>,
   state: Rc<BgCompactState>,
 ) {
+  let _running_guard = RunningGuard(&state);
   loop {
     state.notify.notified().await;
     if state.stopped.get() || weak.strong_count() == 0 {
@@ -155,11 +167,13 @@ async fn bg_compact_loop<V: VolStore + 'static>(
       if !store.catalog.borrow().lsm.needs_compaction() {
         break;
       }
-      let res = store.compact_catalog_step().await;
+      let res = store
+        .compact_catalog_step_inner(L1_TARGET_BYTES, Some(&state.stopped))
+        .await;
       let keep_going = match res {
         Ok(true) => {
           *state.last_err.borrow_mut() = None;
-          store.catalog.borrow().lsm.needs_compaction()
+          !state.stopped.get() && store.catalog.borrow().lsm.needs_compaction()
         }
         Ok(false) => false,
         Err(err) => {
@@ -178,7 +192,6 @@ async fn bg_compact_loop<V: VolStore + 'static>(
       break;
     }
   }
-  state.running.set(false);
 }
 
 fn map_compact_io(err: impl Into<StdIoError>) -> ObjErr {
@@ -218,6 +231,14 @@ impl<V: VolStore> DiskObjStore<V> {
   /// Signals the background catalog compactor task (if enabled) to exit cleanly.
   pub fn stop_bg_compactor(&self) {
     self.bg_compact.stop();
+  }
+
+  /// Signals the background catalog compactor task to exit and waits until it finishes.
+  pub async fn stop_bg_compactor_wait(&self) {
+    self.bg_compact.stop();
+    while self.bg_compact.running.get() {
+      self.bg_compact.done_notify.notified().await;
+    }
   }
 
   /// Returns how many catalog compaction steps completed and switched the manifest.
@@ -260,6 +281,14 @@ impl<V: VolStore> DiskObjStore<V> {
   /// Runs one bounded compaction step using an explicit target segment size for chunk splitting.
   #[doc(hidden)]
   pub async fn compact_catalog_step_with_target(&self, target_bytes: u64) -> ObjResult<bool> {
+    self.compact_catalog_step_inner(target_bytes, None).await
+  }
+
+  async fn compact_catalog_step_inner(
+    &self,
+    target_bytes: u64,
+    abort_flag: Option<&Cell<bool>>,
+  ) -> ObjResult<bool> {
     if self.bg_compact.in_flight.get() {
       return Ok(false);
     }
@@ -320,6 +349,7 @@ impl<V: VolStore> DiskObjStore<V> {
         fences: &fences,
         meta,
         sync_policy: self.cfg.sync_policy,
+        abort_flag,
       },
       &mut staged_guard,
       || {
@@ -334,6 +364,11 @@ impl<V: VolStore> DiskObjStore<V> {
       },
     )
     .await?;
+
+    if abort_flag.is_some_and(Cell::get) {
+      staged_guard.cleanup_async().await;
+      return Ok(false);
+    }
 
     // Phase 3 (locked): verify generation, publish staged files, switch manifest, release pins, unlink old.
     let guard = self.acquire_catalog_lock().await?;

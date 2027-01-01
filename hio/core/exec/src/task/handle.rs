@@ -2,7 +2,6 @@
 
 use core::{
   any::TypeId,
-  cell::Cell,
   future::Future,
   mem,
   ptr::NonNull,

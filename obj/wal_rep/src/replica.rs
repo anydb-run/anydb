@@ -9,6 +9,7 @@ use anydb_spi_obj::{
   Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjResult, ObjStore, PutCond,
 };
 use anydb_spi_type::Epoch;
+pub(crate) use extra::PayloadWrite;
 use hio_ctrl::KeyedCooldown;
 use hio_exec::{timeout, try_now_ns};
 use ihash::{HashSet, HashSetExt};

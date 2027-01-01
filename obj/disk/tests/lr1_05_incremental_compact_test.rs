@@ -281,7 +281,7 @@ fn bg_compaction_preserves_concurrent_l0_flushes_and_point_reads() -> TestResult
       "expected background compactor to run automatically, runs={}",
       store.bg_compact_runs()
     );
-    store.stop_bg_compactor();
+    store.stop_bg_compactor_wait().await;
     drop(store);
 
     for name in list_dir_names(&cat_dir)? {

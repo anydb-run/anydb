@@ -129,7 +129,7 @@ fn read_catalog_page_cache_hits_without_vol_reads_and_invalidates_on_mutations()
     }
     let _ = store.checkpoint_catalog().await?;
 
-    let req = ListPageReq::prefix("w2/cache/", 16);
+    let req = ListPageReq::prefix("w2/cache/", 32);
     vol.read_cnt.set(0);
     let page1 = store.read_page(ReadPageReq::Scan(&req)).await?;
     assert_eq!(page1.item_li.len(), 16);
