@@ -85,7 +85,7 @@ impl Drop for ReclaimGuard {
     if let Some(id) = self.0.take() {
       unregister_reclaim(id);
     }
-    if let Some(now_ns) = try_now_ns() {
+    if let Ok(now_ns) = try_now_ns() {
       super::trim_read_pool(now_ns);
     }
   }
