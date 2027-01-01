@@ -51,5 +51,5 @@ anydb_cluster_consensus.workspace = true
 anydb_kv_format.workspace = true
 anydb_mock_cluster.workspace = true
 anydb_mock_obj.workspace = true
-hio = { workspace = true, features = ["udp", "net", "macro", "fs", "ext"] }
+hio = { workspace = true, features = ["udp", "net", "macro", "fs", "ext", "sync"] }
 hio_cache.workspace = true

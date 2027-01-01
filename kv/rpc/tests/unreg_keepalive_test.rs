@@ -142,12 +142,14 @@ struct Rig {
   now: Rc<Cell<u64>>,
   mgr2: Rc<ShardMgr<KeepaliveObjStore, PlatDriver>>,
   grant2: LeaseGrant,
-  srv_task: JoinHandle<()>,
+  srv_task: Option<JoinHandle<()>>,
 }
 
 impl Drop for Rig {
   fn drop(&mut self) {
-    self.srv_task.abort();
+    if let Some(task) = self.srv_task.take() {
+      task.abort();
+    }
   }
 }
 
@@ -184,7 +186,7 @@ async fn setup_rig(tag: &str) -> TestResult<Rig> {
     now,
     mgr2,
     grant2,
-    srv_task,
+    srv_task: Some(srv_task),
   })
 }
 

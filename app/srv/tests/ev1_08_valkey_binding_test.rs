@@ -502,7 +502,8 @@ fn valkey_exec_raw_into_roundtrip_single_pipeline_types_and_bounds() {
       .valkey_exec_raw_into("CACHE", &set_big, &mut out)
       .await
       .expect("SET big");
-    let get_big_pipe = encode_raw_req(&[&[b"GET", b"app:big"]; 17]);
+    let get_big_cmd: &[&[u8]] = &[b"GET", b"app:big"];
+    let get_big_pipe = encode_raw_req(&[get_big_cmd; 17]);
     let oversize_err = host
       .valkey_exec_raw_into("CACHE", &get_big_pipe, &mut out)
       .await
