@@ -174,7 +174,12 @@ impl<
     }
     let vm_start = match stage {
       RetiredLockStage::Verified => return Ok(true),
-      RetiredLockStage::ObjectCurrent(_) => unreachable!(),
+      RetiredLockStage::ObjectCurrent(_) => {
+        return Err(S3Error::new(
+          S3ErrCode::InternalError,
+          "unexpected retired lock stage",
+        ));
+      }
       RetiredLockStage::ExtraMeta(start) => {
         if let Some(next) = self
           .scan_lock_range(

@@ -7,6 +7,7 @@ mod common;
 mod gw;
 
 use core::time::Duration;
+use std::net::SocketAddr;
 
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
@@ -71,6 +72,33 @@ fn assert_bucket_usage(resp: &HttpResp, exp_bytes: u64, exp_objs: u64, ctx: &str
     (exp_bytes, exp_objs),
     "{ctx}: unexpected BucketUsageResult {xml}"
   );
+}
+
+struct Gw {
+  addr: SocketAddr,
+  host: String,
+  ak: String,
+  sk: Vec<u8>,
+}
+
+impl Gw {
+  async fn req(&self, m: &str, p: &str, body: &[u8]) -> HttpResp {
+    send_signed(
+      (self.addr, &self.host),
+      m,
+      p,
+      (&self.ak, self.sk.as_slice()),
+      &[],
+      body,
+    )
+    .await
+  }
+
+  async fn put_ok(&self, p: &str, body: &[u8]) -> HttpResp {
+    let r = self.req("PUT", p, body).await;
+    assert_eq!(r.status, 200, "PUT {p}: {}", r.body_str());
+    r
+  }
 }
 
 #[hio::test]
@@ -473,14 +501,9 @@ async fn wave3_unversioned_to_enabled_delete_null_alone_locked_and_after_overwri
   let (tid, _sess, ak, sk) =
     setup_tenant_owner(&plane, "tr-en-del", "trend", b"tr-en-del-secret").await;
   let (addr, host, stop, srv) = start_gateway_with_obj(kv.clone(), obj.clone(), None).await;
-  let creds = (ak.as_str(), sk.as_slice());
+  let gw = Gw { addr, host, ak, sk };
 
-  assert_eq!(
-    send_signed((addr, &host), "PUT", "/tr-en", creds, &[], b"")
-      .await
-      .status,
-    200
-  );
+  gw.put_ok("/tr-en", b"").await;
   let bid = plane
     .resource_by_name(tid, "default", EngineId::S3.get(), "tr-en")
     .await
@@ -490,142 +513,55 @@ async fn wave3_unversioned_to_enabled_delete_null_alone_locked_and_after_overwri
 
   let solo_body = vec![b'N'; PACK_BLOB_LEN];
   let over_body = vec![b'M'; PACK_BLOB_LEN];
-  assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/tr-en/null-only.bin",
-      creds,
-      &[],
-      &solo_body
-    )
-    .await
-    .status,
-    200
-  );
-  assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/tr-en/overwrite.bin",
-      creds,
-      &[],
-      &over_body
-    )
-    .await
-    .status,
-    200
-  );
+  gw.put_ok("/tr-en/null-only.bin", &solo_body).await;
+  gw.put_ok("/tr-en/overwrite.bin", &over_body).await;
 
   // Switch Unversioned -> Enabled and enable Object Lock so lock enforcement on 2-key null is tested.
-  let en_xml = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
-  assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/tr-en?versioning",
-      creds,
-      &[],
-      en_xml
-    )
-    .await
-    .status,
-    200
-  );
-  let lock_xml =
-    b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>";
-  assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/tr-en?object-lock",
-      creds,
-      &[],
-      lock_xml
-    )
-    .await
-    .status,
-    200
-  );
+  gw.put_ok(
+    "/tr-en?versioning",
+    b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+  )
+  .await;
+  gw.put_ok("/tr-en?object-lock", b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>").await;
 
   // Case A: 2-key null object without 0x35 — Legal Hold blocks DELETE ?versionId=null.
-  assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/tr-en/null-only.bin?legal-hold&versionId=null",
-      creds,
-      &[],
-      b"<LegalHold><Status>ON</Status></LegalHold>"
-    )
-    .await
-    .status,
-    200
-  );
+  gw.put_ok(
+    "/tr-en/null-only.bin?legal-hold&versionId=null",
+    b"<LegalHold><Status>ON</Status></LegalHold>",
+  )
+  .await;
   assert_s3_err(
-    &send_signed(
-      (addr, &host),
-      "DELETE",
-      "/tr-en/null-only.bin?versionId=null",
-      creds,
-      &[],
-      b"",
-    )
-    .await,
+    &gw
+      .req("DELETE", "/tr-en/null-only.bin?versionId=null", b"")
+      .await,
     403,
     "AccessDenied",
     "locked 2-key null delete blocked",
   );
-  assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/tr-en/null-only.bin?legal-hold&versionId=null",
-      creds,
-      &[],
-      b"<LegalHold><Status>OFF</Status></LegalHold>"
-    )
-    .await
-    .status,
-    200
-  );
-
-  let d_solo = send_signed(
-    (addr, &host),
-    "DELETE",
-    "/tr-en/null-only.bin?versionId=null",
-    creds,
-    &[],
-    b"",
+  gw.put_ok(
+    "/tr-en/null-only.bin?legal-hold&versionId=null",
+    b"<LegalHold><Status>OFF</Status></LegalHold>",
   )
   .await;
-  assert_eq!(d_solo.status, 204);
-  assert_eq!(d_solo.header("x-amz-version-id"), Some("null"));
+
+  let d_solo = gw
+    .req("DELETE", "/tr-en/null-only.bin?versionId=null", b"")
+    .await;
+  assert_eq!(
+    (d_solo.status, d_solo.header("x-amz-version-id")),
+    (204, Some("null"))
+  );
   assert_eq!(scan_key_vl_cnt(&kv, bid, "null-only.bin").await, 0);
   assert_s3_err(
-    &send_signed(
-      (addr, &host),
-      "GET",
-      "/tr-en/null-only.bin",
-      creds,
-      &[],
-      b"",
-    )
-    .await,
+    &gw.req("GET", "/tr-en/null-only.bin", b"").await,
     404,
     "NoSuchKey",
     "solo null removed from current",
   );
   assert_s3_err(
-    &send_signed(
-      (addr, &host),
-      "GET",
-      "/tr-en/null-only.bin?versionId=null",
-      creds,
-      &[],
-      b"",
-    )
-    .await,
+    &gw
+      .req("GET", "/tr-en/null-only.bin?versionId=null", b"")
+      .await,
     404,
     "NoSuchVersion",
     "solo null version gone",
@@ -634,68 +570,42 @@ async fn wave3_unversioned_to_enabled_delete_null_alone_locked_and_after_overwri
 
   // Case B: overwrite 2-key null object with new version v2, then DELETE ?versionId=null.
   let v2_body = b"v2-after-unversioned-inline";
-  let put_v2 = send_signed(
-    (addr, &host),
-    "PUT",
-    "/tr-en/overwrite.bin",
-    creds,
-    &[],
-    v2_body,
-  )
-  .await;
-  assert_eq!(put_v2.status, 200);
+  let put_v2 = gw.put_ok("/tr-en/overwrite.bin", v2_body).await;
   let v2_vid = put_v2
     .header("x-amz-version-id")
     .expect("v2 version id")
     .to_owned();
   assert_ne!(v2_vid, "null");
 
-  let got_null_before = send_signed(
-    (addr, &host),
-    "GET",
-    "/tr-en/overwrite.bin?versionId=null",
-    creds,
-    &[],
-    b"",
-  )
-  .await;
-  assert_eq!(got_null_before.status, 200);
-  assert_eq!(got_null_before.body, over_body);
+  let got_null_before = gw
+    .req("GET", "/tr-en/overwrite.bin?versionId=null", b"")
+    .await;
+  assert_eq!(
+    (got_null_before.status, got_null_before.body.as_slice()),
+    (200, over_body.as_slice())
+  );
 
-  let d_over_null = send_signed(
-    (addr, &host),
-    "DELETE",
-    "/tr-en/overwrite.bin?versionId=null",
-    creds,
-    &[],
-    b"",
-  )
-  .await;
-  assert_eq!(d_over_null.status, 204);
-  assert_eq!(d_over_null.header("x-amz-version-id"), Some("null"));
+  let d_over_null = gw
+    .req("DELETE", "/tr-en/overwrite.bin?versionId=null", b"")
+    .await;
+  assert_eq!(
+    (d_over_null.status, d_over_null.header("x-amz-version-id")),
+    (204, Some("null"))
+  );
 
-  let got_cur = send_signed(
-    (addr, &host),
-    "GET",
-    "/tr-en/overwrite.bin",
-    creds,
-    &[],
-    b"",
-  )
-  .await;
-  assert_eq!(got_cur.status, 200);
-  assert_eq!(got_cur.header("x-amz-version-id"), Some(v2_vid.as_str()));
-  assert_eq!(got_cur.body, v2_body);
+  let got_cur = gw.req("GET", "/tr-en/overwrite.bin", b"").await;
+  assert_eq!(
+    (
+      got_cur.status,
+      got_cur.header("x-amz-version-id"),
+      got_cur.body.as_slice()
+    ),
+    (200, Some(v2_vid.as_str()), v2_body.as_slice())
+  );
   assert_s3_err(
-    &send_signed(
-      (addr, &host),
-      "GET",
-      "/tr-en/overwrite.bin?versionId=null",
-      creds,
-      &[],
-      b"",
-    )
-    .await,
+    &gw
+      .req("GET", "/tr-en/overwrite.bin?versionId=null", b"")
+      .await,
     404,
     "NoSuchVersion",
     "overwritten null version deleted",
@@ -703,17 +613,171 @@ async fn wave3_unversioned_to_enabled_delete_null_alone_locked_and_after_overwri
   assert_eq!(scan_key_vl_cnt(&kv, bid, "overwrite.bin").await, 1);
   assert_eq!(scan_global_sub_cnt(&kv, OBJ_BLOB_ENTRY).await, 0);
   assert_eq!(scan_global_sub_cnt(&kv, OBJ_PACK_CATALOG).await, 0);
-  assert_eq!(
+  assert!(
     obj
       .list_page(&ListPageReq::prefix("", 64))
       .await
       .expect("no pack blobs left")
       .item_li
-      .len(),
-    0
+      .is_empty()
   );
-  let u_final = send_signed((addr, &host), "GET", "/tr-en?usage", creds, &[], b"").await;
+  let u_final = gw.req("GET", "/tr-en?usage", b"").await;
   assert_bucket_usage(&u_final, v2_body.len() as u64, 1, "final enabled usage");
+
+  stop.trigger();
+  let _ = srv.await;
+}
+
+#[hio::test]
+async fn wave3_enabled_to_suspended_preserves_assigned_inline_versions() {
+  let kv = MemKvStore::new();
+  let obj = MemObjStore::new();
+  let plane = init_plane(kv.clone()).await;
+  let (_tid, _sess, ak, sk) =
+    setup_tenant_owner(&plane, "tr-en-susp", "trens", b"tr-en-susp-secret").await;
+  let stop = Shutdown::new();
+  let bound = bind_s3_gateway(
+    "127.0.0.1:0".parse().expect("addr"),
+    kv.clone(),
+    obj.clone(),
+    S3GatewayCfg {
+      max_skew_secs: None,
+      cleanup_sweep_interval: Some(Duration::from_millis(20)),
+      ..S3GatewayCfg::default()
+    },
+    stop.clone(),
+  )
+  .expect("bind");
+  let addr = bound.local_addr().expect("addr");
+  let gw = Gw {
+    addr,
+    host: addr.to_string(),
+    ak,
+    sk,
+  };
+  let srv = spawn_local(async move { bound.serve().await });
+
+  let en_xml = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+  let susp_xml = b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>";
+  gw.put_ok("/en-susp", b"").await;
+  gw.put_ok("/en-susp?versioning", en_xml).await;
+
+  let (b_put, b_del, b_lc, b_dbl1, b_dbl2) = (
+    b"assigned-inline-put-v1",
+    b"assigned-inline-del-v1",
+    b"assigned-inline-lc-v1",
+    b"assigned-inline-dbl-v1",
+    b"assigned-inline-dbl-v2",
+  );
+  let v_put = gw
+    .put_ok("/en-susp/put.txt", b_put)
+    .await
+    .header("x-amz-version-id")
+    .expect("v_put")
+    .to_owned();
+  let v_del = gw
+    .put_ok("/en-susp/del.txt", b_del)
+    .await
+    .header("x-amz-version-id")
+    .expect("v_del")
+    .to_owned();
+  let v_lc = gw
+    .put_ok("/en-susp/lc/exp.txt", b_lc)
+    .await
+    .header("x-amz-version-id")
+    .expect("v_lc")
+    .to_owned();
+  let v_dbl1 = gw
+    .put_ok("/en-susp/dbl.txt", b_dbl1)
+    .await
+    .header("x-amz-version-id")
+    .expect("v_dbl1")
+    .to_owned();
+
+  // Suspended Put/Delete/LifecycleExpire must preserve existing Assigned inline versions.
+  gw.put_ok("/en-susp?versioning", susp_xml).await;
+
+  let b_put2 = b"suspended-null-put-v2";
+  gw.put_ok("/en-susp/put.txt", b_put2).await;
+  let g_put1 = gw
+    .req("GET", &format!("/en-susp/put.txt?versionId={v_put}"), b"")
+    .await;
+  assert_eq!(
+    (g_put1.status, g_put1.body.as_slice()),
+    (200, b_put.as_slice())
+  );
+  let g_put2 = gw.req("GET", "/en-susp/put.txt", b"").await;
+  assert_eq!(
+    (g_put2.status, g_put2.body.as_slice()),
+    (200, b_put2.as_slice())
+  );
+  let lv_put = gw.req("GET", "/en-susp?versions&prefix=put.txt", b"").await;
+  assert!(
+    lv_put.body_str().contains(&v_put) && lv_put.body_str().contains("<VersionId>null</VersionId>")
+  );
+
+  let d_del = gw.req("DELETE", "/en-susp/del.txt", b"").await;
+  assert_eq!(d_del.status, 204);
+  assert_eq!(gw.req("GET", "/en-susp/del.txt", b"").await.status, 404);
+  let g_del1 = gw
+    .req("GET", &format!("/en-susp/del.txt?versionId={v_del}"), b"")
+    .await;
+  assert_eq!(
+    (g_del1.status, g_del1.body.as_slice()),
+    (200, b_del.as_slice())
+  );
+  let lv_del = gw.req("GET", "/en-susp?versions&prefix=del.txt", b"").await;
+  assert!(lv_del.body_str().contains(&v_del) && lv_del.body_str().contains("<DeleteMarker>"));
+
+  // Suspended Delete -> Enabled Put(v2) -> Suspended Delete must preserve both v1 and v2 inline payloads.
+  assert_eq!(gw.req("DELETE", "/en-susp/dbl.txt", b"").await.status, 204);
+  gw.put_ok("/en-susp?versioning", en_xml).await;
+  let v_dbl2 = gw
+    .put_ok("/en-susp/dbl.txt", b_dbl2)
+    .await
+    .header("x-amz-version-id")
+    .expect("v_dbl2")
+    .to_owned();
+  gw.put_ok("/en-susp?versioning", susp_xml).await;
+  assert_eq!(gw.req("DELETE", "/en-susp/dbl.txt", b"").await.status, 204);
+  let g_dbl1 = gw
+    .req("GET", &format!("/en-susp/dbl.txt?versionId={v_dbl1}"), b"")
+    .await;
+  let g_dbl2 = gw
+    .req("GET", &format!("/en-susp/dbl.txt?versionId={v_dbl2}"), b"")
+    .await;
+  assert_eq!(
+    (g_dbl1.status, g_dbl1.body.as_slice()),
+    (200, b_dbl1.as_slice())
+  );
+  assert_eq!(
+    (g_dbl2.status, g_dbl2.body.as_slice()),
+    (200, b_dbl2.as_slice())
+  );
+
+  // Lifecycle expiration under Suspended mode spills Assigned inline payload before clearing 0x10.
+  let lc_xml = br#"<LifecycleConfiguration><Rule><ID>exp-lc</ID><Filter><Prefix>lc/</Prefix></Filter><Status>Enabled</Status><Expiration><Date>2020-01-01T00:00:00.000Z</Date></Expiration></Rule></LifecycleConfiguration>"#;
+  gw.put_ok("/en-susp?lifecycle", lc_xml).await;
+  let mut lc_done = false;
+  for _ in 0..50 {
+    sleep(Duration::from_millis(20)).await;
+    if gw.req("GET", "/en-susp/lc/exp.txt", b"").await.status == 404 {
+      lc_done = true;
+      break;
+    }
+  }
+  assert!(lc_done, "lifecycle must expire lc/exp.txt under Suspended");
+  let g_lc = gw
+    .req("GET", &format!("/en-susp/lc/exp.txt?versionId={v_lc}"), b"")
+    .await;
+  assert_eq!((g_lc.status, g_lc.body.as_slice()), (200, b_lc.as_slice()));
+  let lv_lc = gw.req("GET", "/en-susp?versions&prefix=lc/", b"").await;
+  assert!(lv_lc.body_str().contains(&v_lc) && lv_lc.body_str().contains("<DeleteMarker>"));
+
+  let exp_bytes =
+    (b_put.len() + b_put2.len() + b_del.len() + b_lc.len() + b_dbl1.len() + b_dbl2.len()) as u64;
+  let u = gw.req("GET", "/en-susp?usage", b"").await;
+  assert_bucket_usage(&u, exp_bytes, 6, "enabled->suspended preserved usage");
 
   stop.trigger();
   let _ = srv.await;

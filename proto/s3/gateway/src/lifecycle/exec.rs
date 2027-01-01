@@ -391,11 +391,19 @@ impl<
       let mut orphan_li = Vec::new();
       let mut stat_delta = ObjStatDelta::default();
       let mut usage_delta = UsageDeltaSummary::default();
-      if versioning == BucketVersioningState::Enabled {
+      if versioning == BucketVersioningState::Enabled
+        || (versioning == BucketVersioningState::Suspended && !prev_is_null)
+      {
         let pvk = object_version_key(bucket_id, key, prev_hlc, prev_logical, expected_seq);
-        if let Some(cur_ex) = inline_ex.filter(|e| {
-          e.stored_version(cur.updated_ms, expected_seq) == StoredVersionId::Unversioned
-        }) && txn.get(&pvk, None).await?.is_none()
+        let cur_unv_ex = if versioning == BucketVersioningState::Enabled {
+          inline_ex.filter(|e| {
+            e.stored_version(cur.updated_ms, expected_seq) == StoredVersionId::Unversioned
+          })
+        } else {
+          None
+        };
+        if let Some(cur_ex) = cur_unv_ex
+          && txn.get(&pvk, None).await?.is_none()
         {
           let prev_ver = ObjectVersionRecord {
             size_byte: cur.size_byte,
@@ -434,8 +442,7 @@ impl<
             txn.put(pvk, icode::encode(&prev_ver))?;
           }
         }
-      }
-      if versioning == BucketVersioningState::Suspended && prev_is_null {
+      } else if versioning == BucketVersioningState::Suspended && prev_is_null {
         let old_vk = object_version_key(bucket_id, key, prev_hlc, prev_logical, expected_seq);
         if let Some(old_vraw) = txn.get(&old_vk, None).await? {
           let old_ver: ObjectVersionRecord = icode::decode(&old_vraw)

@@ -282,6 +282,23 @@ impl<
     let mut delta_logical_bytes = new_bytes;
     let mut delta_obj_cnt = 1i64;
 
+    let prev_cur_ex = match prev_cur {
+      Some(pc) if (pc.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0 => Some(
+        icode::decode::<ObjectExtraMeta>(&pc.http_meta_raw)
+          .map_err(|_| internal("corrupt ObjectExtraMeta"))?,
+      ),
+      _ => None,
+    };
+    let prev_is_unv_or_null = prev_cur.is_some_and(|pc| {
+      prev_cur_ex.as_ref().is_some_and(|ex| {
+        matches!(
+          ex.stored_version(pc.updated_ms, pc.version_seq),
+          StoredVersionId::Unversioned | StoredVersionId::Null
+        )
+      })
+    });
+    let mut replaced_prev = false;
+
     let stored_version = match versioning {
       BucketVersioningState::Unversioned | BucketVersioningState::Suspended => {
         // Replace any existing `"null"` version and release its blob if unreferenced.
@@ -295,6 +312,7 @@ impl<
           None
         };
         if let Some(raw_vm) = raw_vm_opt {
+          replaced_prev = true;
           let old_vm: ObjectVersionMeta =
             icode::decode(&raw_vm).map_err(|_| internal("corrupt ObjectVersionMeta"))?;
           if !old_vm.is_delete_marker() {
@@ -337,7 +355,10 @@ impl<
           txn.delete(old_vlk)?;
           push_unique_fence(kv, fence_li, &null_vm_key)?;
           txn.delete(null_vm_key)?;
-        } else if let Some(pc) = prev_cur {
+        } else if let Some(pc) = prev_cur
+          && (versioning == BucketVersioningState::Unversioned || prev_is_unv_or_null)
+        {
+          replaced_prev = true;
           let old_b = i64::try_from(pc.size_byte).unwrap_or(i64::MAX);
           delta_logical_bytes = new_bytes.saturating_sub(old_b);
           delta_obj_cnt = 0;
@@ -397,7 +418,8 @@ impl<
       );
     }
     let packed_ref = blob_ref.clone().filter(|bref| bref.packed);
-    if versioning == BucketVersioningState::Enabled
+    if versioning != BucketVersioningState::Unversioned
+      && !replaced_prev
       && let Some(pc) = prev_cur
     {
       let prev_hlc = if pc.hlc_physical_ms != 0 {
@@ -406,11 +428,10 @@ impl<
         pc.updated_ms
       };
       let pvk = object_version_key(bucket_id, key, prev_hlc, pc.hlc_logical, pc.version_seq);
-      let prev_unversioned_ex = if (pc.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0 {
-        let pc_ex: ObjectExtraMeta =
-          icode::decode(&pc.http_meta_raw).map_err(|_| internal("corrupt ObjectExtraMeta"))?;
-        (pc_ex.stored_version(pc.updated_ms, pc.version_seq) == StoredVersionId::Unversioned)
-          .then_some(pc_ex)
+      let prev_unversioned_ex = if versioning == BucketVersioningState::Enabled {
+        prev_cur_ex.filter(|ex| {
+          ex.stored_version(pc.updated_ms, pc.version_seq) == StoredVersionId::Unversioned
+        })
       } else {
         None
       };

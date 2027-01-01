@@ -244,12 +244,14 @@ impl<
       prev_logical = latest_vl.hlc_logical;
     }
     let mut handled_null_vm = false;
+    let mut deleted_null_coords: Option<(u64, u32, u64)> = None;
     if spec.versioning == BucketVersioningState::Suspended {
       let null_vm_key = version_meta_key(spec.bucket_id, spec.key, "null");
       if let Some(vm_raw) = txn.get(&null_vm_key, None).await? {
         handled_null_vm = true;
         let old_vm: ObjectVersionMeta = icode::decode(&vm_raw).map_err(|_| dec_vm_err())?;
         if !old_vm.is_delete_marker() {
+          deleted_null_coords = Some((old_vm.hlc_ms, old_vm.hlc_logical, old_vm.seq));
           enforce_delete_lock(spec.bypass_governance, old_vm.extra.as_ref(), spec.now)?;
         }
         let old_vk = object_version_key(
@@ -298,52 +300,57 @@ impl<
       let inline_extra = (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0;
       check_legacy_ex = !inline_extra;
       let cur_hlc = cur_hlc_ms(&cur);
-      if spec.versioning == BucketVersioningState::Suspended && !handled_null_vm {
-        let ex = if inline_extra {
-          Some(icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw).map_err(|_| dec_ex_err())?)
-        } else if let Some(eraw) = txn.get(&ex_key, None).await? {
-          Some(icode::decode::<ObjectExtraMeta>(&eraw).map_err(|_| dec_ex_err())?)
-        } else {
-          None
-        };
-        let is_unv_cur = ex.as_ref().is_none_or(|e| {
-          matches!(
-            e.stored_version(cur.updated_ms, cur.version_seq),
-            StoredVersionId::Unversioned | StoredVersionId::Null
-          )
-        });
-        if is_unv_cur {
-          enforce_delete_lock(spec.bypass_governance, ex.as_ref(), spec.now)?;
-          delta = usage_del_delta(spec.key, cur.size_byte);
-          let vctx = Some((spec.bucket_id, spec.key, cur.version_seq));
-          self
-            .dec_blob_push_orphan(
-              txn,
-              fences,
-              (orphan_li, &mut stat_delta),
-              cur.blob_ref.as_ref(),
-              vctx,
+      let pvk = object_version_key(
+        spec.bucket_id,
+        spec.key,
+        cur_hlc,
+        cur.hlc_logical,
+        cur.version_seq,
+      );
+      let mut spill_inline = false;
+      if spec.versioning == BucketVersioningState::Suspended {
+        if deleted_null_coords != Some((cur_hlc, cur.hlc_logical, cur.version_seq)) {
+          let ex = if inline_extra {
+            Some(icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw).map_err(|_| dec_ex_err())?)
+          } else if let Some(eraw) = txn.get(&ex_key, None).await? {
+            Some(icode::decode::<ObjectExtraMeta>(&eraw).map_err(|_| dec_ex_err())?)
+          } else {
+            None
+          };
+          let is_unv_cur = ex.as_ref().is_none_or(|e| {
+            matches!(
+              e.stored_version(cur.updated_ms, cur.version_seq),
+              StoredVersionId::Unversioned | StoredVersionId::Null
             )
-            .await?;
-          let old_vlk = version_list_key(
-            spec.bucket_id,
-            spec.key,
-            cur_hlc,
-            cur.hlc_logical,
-            cur.version_seq,
-          );
-          fences.push(kv, &old_vlk)?;
-          txn.delete(old_vlk.clone())?;
-          vcache.mark_deleted(spec.key, old_vlk);
+          });
+          if is_unv_cur && !handled_null_vm {
+            enforce_delete_lock(spec.bypass_governance, ex.as_ref(), spec.now)?;
+            delta = usage_del_delta(spec.key, cur.size_byte);
+            let vctx = Some((spec.bucket_id, spec.key, cur.version_seq));
+            self
+              .dec_blob_push_orphan(
+                txn,
+                fences,
+                (orphan_li, &mut stat_delta),
+                cur.blob_ref.as_ref(),
+                vctx,
+              )
+              .await?;
+            let old_vlk = version_list_key(
+              spec.bucket_id,
+              spec.key,
+              cur_hlc,
+              cur.hlc_logical,
+              cur.version_seq,
+            );
+            fences.push(kv, &old_vlk)?;
+            txn.delete(old_vlk.clone())?;
+            vcache.mark_deleted(spec.key, old_vlk);
+          } else if !is_unv_cur {
+            spill_inline = true;
+          }
         }
       } else if spec.versioning == BucketVersioningState::Enabled {
-        let pvk = object_version_key(
-          spec.bucket_id,
-          spec.key,
-          cur_hlc,
-          cur.hlc_logical,
-          cur.version_seq,
-        );
         let cur_unv_ex = if inline_extra {
           let ex: ObjectExtraMeta = icode::decode(&cur.http_meta_raw).map_err(|_| dec_ex_err())?;
           (ex.stored_version(cur.updated_ms, cur.version_seq) == StoredVersionId::Unversioned)
@@ -360,14 +367,14 @@ impl<
             multipart_parts: cur.multipart_parts,
             is_current: false,
             placement: cur.placement,
-            inline_data: cur.inline_data,
-            blob_ref: cur.blob_ref,
+            inline_data: cur.inline_data.clone(),
+            blob_ref: cur.blob_ref.clone(),
             hlc_physical_ms: cur_hlc,
             hlc_logical: cur.hlc_logical,
             ..ObjectVersionRecord::default()
           };
           fences.push(kv, &pvk)?;
-          txn.put(pvk, icode::encode(&prev_ver))?;
+          txn.put(pvk.clone(), icode::encode(&prev_ver))?;
           let mut prev_vm = ObjectVersionMeta {
             hlc_ms: cur_hlc,
             hlc_logical: cur.hlc_logical,
@@ -379,18 +386,21 @@ impl<
           let null_vmk = version_meta_key(spec.bucket_id, spec.key, "null");
           fences.push(kv, &null_vmk)?;
           txn.put(null_vmk, icode::encode(&prev_vm))?;
-        } else if cur.placement == Placement::Inline
-          && !cur.inline_data.is_empty()
-          && let Some(pvraw) = txn.get(&pvk, None).await?
-        {
-          let mut prev_ver: ObjectVersionRecord =
-            icode::decode(&pvraw).map_err(|_| dec_ver_err())?;
-          if prev_ver.inline_data.is_empty() {
-            prev_ver.inline_data = cur.inline_data;
-            prev_ver.is_current = false;
-            fences.push(kv, &pvk)?;
-            txn.put(pvk, icode::encode(&prev_ver))?;
-          }
+        } else {
+          spill_inline = true;
+        }
+      }
+      if spill_inline
+        && cur.placement == Placement::Inline
+        && !cur.inline_data.is_empty()
+        && let Some(pvraw) = txn.get(&pvk, None).await?
+      {
+        let mut prev_ver: ObjectVersionRecord = icode::decode(&pvraw).map_err(|_| dec_ver_err())?;
+        if prev_ver.inline_data.is_empty() {
+          prev_ver.inline_data = cur.inline_data;
+          prev_ver.is_current = false;
+          fences.push(kv, &pvk)?;
+          txn.put(pvk, icode::encode(&prev_ver))?;
         }
       }
       if cur.updated_ms > prev_hlc {

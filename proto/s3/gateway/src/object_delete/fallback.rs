@@ -69,8 +69,10 @@ impl<
     fences.push(kv, &cur_key)?;
     if clean_legacy_ex {
       let prev_legacy_ex = match txn.get(&cur_key, None).await? {
-        Some(raw) => icode::decode::<ObjectCurrentRecord>(&raw)
-          .is_ok_and(|c| (c.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0),
+        Some(raw) => {
+          let cur: ObjectCurrentRecord = icode::decode(&raw).map_err(|_| dec_cur_err())?;
+          (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0
+        }
         None => false,
       };
       if prev_legacy_ex && txn.get(&ex_key, None).await?.is_some() {
