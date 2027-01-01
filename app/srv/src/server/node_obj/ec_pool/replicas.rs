@@ -429,7 +429,7 @@ pub(super) async fn stagger_degraded_cold_start(
     }
   }
   let writer_hash = hash64(&writer_id.to_le_bytes());
-  let rank = self_rank.unwrap_or_else(|| (writer_hash as usize) % STAGGER_MAX_SLOTS);
+  let rank = self_rank.unwrap_or((writer_hash as usize) % STAGGER_MAX_SLOTS);
   let slot = u64::try_from(rank % STAGGER_MAX_SLOTS).unwrap_or(0);
   let wrap = u64::try_from((rank / STAGGER_MAX_SLOTS) % 4)
     .unwrap_or(0)

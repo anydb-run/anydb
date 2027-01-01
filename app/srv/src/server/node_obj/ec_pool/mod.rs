@@ -63,7 +63,7 @@ use crate::{
   server::obj_adapter::{LocalDiskObj, NodeObjDrive, NodePoolMetaStore},
 };
 
-pub(super) type ResolvedEcLayout = (
+type ResolvedEcLayout = (
   EcPoolLayout,
   Vec<ErasureSetCfg<NodeObjDrive>>,
   Vec<(Box<str>, DriveLocator)>,
@@ -93,7 +93,7 @@ pub(super) async fn has_local_ec_marker(local_drives: &[LocalDiskObj]) -> bool {
   false
 }
 
-pub(super) async fn resolve_or_persist_ec_layout(
+async fn resolve_or_persist_ec_layout(
   meta_store: &NodePoolMetaStore,
   host_drive_li: Vec<Vec<DriveSpec<SlotStore>>>,
   ec: (u8, u8),
@@ -336,13 +336,15 @@ mod topo_probe {
     }
   }
 
+  pub(in super::super::super) type PeerConnRef = Rc<ObjPeerConn<PlatDriver, PeerObjRpcConn>>;
+  pub(in super::super::super) type TrackedPeerGroup = (Vec<SocketAddr>, PeerConnRef);
+
   pub(in super::super::super) fn group_tracked_peer_conns(
-    peer_conns: Vec<(SocketAddr, Rc<ObjPeerConn<PlatDriver, PeerObjRpcConn>>)>,
+    peer_conns: Vec<(SocketAddr, PeerConnRef)>,
     peer_sets: &[(NodeId, NodeEndpointSet)],
-  ) -> Vec<(Vec<SocketAddr>, Rc<ObjPeerConn<PlatDriver, PeerObjRpcConn>>)> {
+  ) -> Vec<TrackedPeerGroup> {
     let mut by_ptr: HashMap<usize, usize> = HashMap::with_capacity(peer_conns.len());
-    let mut out: Vec<(Vec<SocketAddr>, Rc<ObjPeerConn<PlatDriver, PeerObjRpcConn>>)> =
-      Vec::with_capacity(peer_conns.len());
+    let mut out: Vec<TrackedPeerGroup> = Vec::with_capacity(peer_conns.len());
     let push_addr = |addrs: &mut Vec<SocketAddr>, addr: SocketAddr| {
       if !addrs.contains(&addr) {
         addrs.push(addr);

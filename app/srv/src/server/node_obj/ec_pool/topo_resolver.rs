@@ -1,6 +1,6 @@
 //! Persisted `PTOP` drive locator resolution and Core 0 background topology sync loop.
 
-use core::{cmp::Reverse, time::Duration};
+use core::{cmp::Reverse, fmt::Display, time::Duration};
 use std::{cell::RefCell, net::SocketAddr, path::PathBuf, rc::Rc, time::Instant};
 
 use anydb_net::Shutdown;
@@ -271,7 +271,7 @@ fn push_opt_err(msg: String) -> PoolErr {
   PoolErr::Obj(ObjErr::InvalidArg(msg.into()))
 }
 
-fn backend_err(msg: impl core::fmt::Display) -> PoolErr {
+fn backend_err(msg: impl Display) -> PoolErr {
   PoolErr::Obj(ObjErr::Backend(msg.to_string().into()))
 }
 

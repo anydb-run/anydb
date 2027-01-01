@@ -1,6 +1,6 @@
 //! Strict NestedText section probes for `dns.nt` and `mail.nt`.
 
-use core::fmt;
+use core::{fmt, result::Result as CoreResult};
 use std::net::SocketAddr;
 
 use byte_hex::decode_hex_array;
@@ -290,7 +290,7 @@ fn parse_mail_bool(raw: &str) -> Result<bool> {
 
 fn de_opt_u16_list<'de, D: Deserializer<'de>>(
   deserializer: D,
-) -> core::result::Result<Option<Vec<u16>>, D::Error> {
+) -> CoreResult<Option<Vec<u16>>, D::Error> {
   struct OptPortVisitor;
   impl<'de> Visitor<'de> for OptPortVisitor {
     type Value = Option<Vec<u16>>;
@@ -299,7 +299,7 @@ fn de_opt_u16_list<'de, D: Deserializer<'de>>(
       f.write_str("a u16 port or list of u16 ports")
     }
 
-    fn visit_str<E: de::Error>(self, val: &str) -> core::result::Result<Self::Value, E> {
+    fn visit_str<E: de::Error>(self, val: &str) -> CoreResult<Self::Value, E> {
       let trimmed = val.trim();
       if trimmed.is_empty() {
         return Ok(Some(Vec::new()));
@@ -308,10 +308,7 @@ fn de_opt_u16_list<'de, D: Deserializer<'de>>(
       Ok(Some(vec![port]))
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(
-      self,
-      mut seq: A,
-    ) -> core::result::Result<Self::Value, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> CoreResult<Self::Value, A::Error> {
       let mut out = Vec::new();
       while let Some(item) = seq.next_element::<String>()? {
         let port = item.trim().parse::<u16>().map_err(de::Error::custom)?;
@@ -325,7 +322,7 @@ fn de_opt_u16_list<'de, D: Deserializer<'de>>(
 
 fn de_opt_str_list<'de, D: Deserializer<'de>>(
   deserializer: D,
-) -> core::result::Result<Option<Vec<String>>, D::Error> {
+) -> CoreResult<Option<Vec<String>>, D::Error> {
   struct OptStrListVisitor;
   impl<'de> Visitor<'de> for OptStrListVisitor {
     type Value = Option<Vec<String>>;
@@ -334,7 +331,7 @@ fn de_opt_str_list<'de, D: Deserializer<'de>>(
       f.write_str("a comma-separated string or list of strings")
     }
 
-    fn visit_str<E: de::Error>(self, val: &str) -> core::result::Result<Self::Value, E> {
+    fn visit_str<E: de::Error>(self, val: &str) -> CoreResult<Self::Value, E> {
       Ok(Some(
         val
           .split(',')
@@ -344,10 +341,7 @@ fn de_opt_str_list<'de, D: Deserializer<'de>>(
       ))
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(
-      self,
-      mut seq: A,
-    ) -> core::result::Result<Self::Value, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> CoreResult<Self::Value, A::Error> {
       let mut out = Vec::new();
       while let Some(item) = seq.next_element::<String>()? {
         let norm = item.trim().to_ascii_lowercase();

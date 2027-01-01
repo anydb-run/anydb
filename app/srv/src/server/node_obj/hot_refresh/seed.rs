@@ -1,6 +1,6 @@
 //! Seed `SVC_TOPO` RPC multi-path cache and long-poll helpers for `node_obj` endpoint hot refresh.
 
-use core::{cmp::Reverse, result::Result as CoreResult, time::Duration};
+use core::{cmp::Reverse, fmt::Display, result::Result as CoreResult, time::Duration};
 use std::{
   net::{IpAddr, SocketAddr},
   rc::Rc,
@@ -52,6 +52,10 @@ const SEED_FAIL_COOLDOWN: Duration = Duration::from_millis(1_000);
 type SeedRpcConn = PeerRpcConn<PlatDriver>;
 #[cfg(not(feature = "quic-mtls"))]
 type SeedRpcConn = PlainConn<PlatDriver>;
+type SeedDialPlan = (
+  Option<Rc<MultiPathRpcClient<SeedRpcConn>>>,
+  Vec<(PathMeta, SeedDialer)>,
+);
 
 /// Logical key identifying a cached `SVC_TOPO` seed target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -262,7 +266,7 @@ fn build_or_update_mp(
   (added > 0).then_some(created)
 }
 
-fn dial_err(addr: SocketAddr, msg: impl core::fmt::Display) -> SeedDialErr {
+fn dial_err(addr: SocketAddr, msg: impl Display) -> SeedDialErr {
   SeedDialErr::Transient(format!("seed `{addr}` {msg}"))
 }
 
@@ -435,10 +439,7 @@ impl ObjSeedConnCache {
     core_idx: usize,
     target: &SeedTarget,
     now_ns: u64,
-  ) -> Result<(
-    Option<Rc<MultiPathRpcClient<SeedRpcConn>>>,
-    Vec<(PathMeta, SeedDialer)>,
-  )> {
+  ) -> Result<SeedDialPlan> {
     let (mut existing, mut missing) = (self.mp_map.get(&target.key).cloned(), target.metas.clone());
     if let Some(mp) = existing.as_ref() {
       let mut has_stale = false;
