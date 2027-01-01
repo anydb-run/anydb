@@ -282,6 +282,11 @@ impl SlotState {
         }
       });
       self.committed = Some(entry);
+    } else if self.committed == Some(entry)
+      && self.committed_data.is_none()
+      && inline_data.is_some()
+    {
+      self.committed_data = inline_data;
     }
     if let (Some(c), Some(p)) = (self.committed, self.prepared)
       && (p.ver <= c.ver || p.ver.seq <= c.ver.seq)

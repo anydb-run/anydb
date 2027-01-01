@@ -1,7 +1,7 @@
 //! Wave 2 integration tests: inline small metadata in `WalRepStore` `m/` slots,
 //! exact 1/3 put/get I/O reduction, >4 KiB external fallback, and legacy `bkey` compatibility.
 
-use core::error::Error;
+use core::{error::Error, future::Future, str::from_utf8};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use anydb_mock_obj::MemObjStore;
@@ -105,7 +105,7 @@ impl ObjStreamStore for CountingReplica {
   async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
   where
     F: FnMut() -> Fut,
-    Fut: core::future::Future<Output = ObjResult<Option<Vec<u8>>>>,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
   {
     self.inner.put_stream(init, next_chunk).await
   }
@@ -113,7 +113,7 @@ impl ObjStreamStore for CountingReplica {
   async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
   where
     F: FnMut(Vec<u8>) -> Fut,
-    Fut: core::future::Future<Output = ObjResult<()>>,
+    Fut: Future<Output = ObjResult<()>>,
   {
     if req.key.as_str().starts_with("d/") {
       self.d_stream_get_cnt.set(self.d_stream_get_cnt.get() + 1);
@@ -202,7 +202,7 @@ fn encode_legacy_blob_key(logical_key: &ObjKey, ver: WriteVer) -> ObjResult<ObjK
     }
     _ => {}
   }
-  let tok_str = core::str::from_utf8(&tok).unwrap();
+  let tok_str = from_utf8(&tok).unwrap();
   ObjKey::parse(&format!("d/{tok_str}/{}", logical_key.as_str()))
 }
 

@@ -348,7 +348,8 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       match read_slot_on(&peer_store, mkey).await {
         Ok(snap) => {
           self.record_replica_success(peer_idx);
-          if slot_holds_ver(snap.as_ref().map(|s| &s.state), ver) {
+          let ver_pair = snap.as_ref().map(|s| (s.state.committed, s.state.prepared));
+          if slot_holds_ver(ver_pair.as_ref(), ver) {
             return OrphanVerify::HeldByReplica;
           }
         }
