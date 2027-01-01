@@ -33,13 +33,13 @@ use {
 #[cfg(feature = "role-kv")]
 use super::node_kv_dispatch::MeshStopSignal;
 #[cfg(feature = "role-kv")]
-pub use super::node_kv_dispatch::{
-  CoreKvCmd, LeaseRenewArgs, NodeCoreKvDispatch, NodeShardMgr, spawn_lease_renew_loop,
-};
-#[cfg(feature = "role-kv")]
 #[doc(hidden)]
 pub use super::node_kv_dispatch::{
-  NotDrainedCache, __test_reply_pool, build_roster_members, install_shard_coverage_roster,
+  __test_reply_pool, NotDrainedCache, build_roster_members, install_shard_coverage_roster,
+};
+#[cfg(feature = "role-kv")]
+pub use super::node_kv_dispatch::{
+  CoreKvCmd, LeaseRenewArgs, NodeCoreKvDispatch, NodeShardMgr, spawn_lease_renew_loop,
 };
 use super::node_witness::{WitnessCtrlTx, WitnessRelayMesh};
 #[cfg(any(
@@ -67,6 +67,8 @@ use crate::{
   error::{Error, Result},
 };
 
+// Keep the unconfigured fallback at 15s so failover (<20s) and single-cycle
+// renew (<5.4s) bounds hold; production deployments can override via `consensus.lease_ttl_ms`.
 #[cfg(feature = "role-kv")]
 pub(super) const DEFAULT_LEASE_TTL_MS: u64 = 15_000;
 

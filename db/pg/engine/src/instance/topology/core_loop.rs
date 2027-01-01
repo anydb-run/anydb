@@ -273,14 +273,16 @@ const USAGE_SWEEP_INTERVAL_MS: u64 = HOUR_MS;
 /// Minimum window an idle catalog CDC feed stays parked so fresh rows stay fast.
 const CDC_IDLE_POLL_MIN_MS: u64 = 50;
 /// Maximum window reached by the idle catalog CDC exponential backoff.
-const CDC_IDLE_POLL_MAX_MS: u64 = 1_000;
+const CDC_IDLE_POLL_MAX_MS: u64 = 10_000;
+/// Maximum shift so `CDC_IDLE_POLL_MIN_MS << shift` reaches `CDC_IDLE_POLL_MAX_MS`.
+const CDC_IDLE_POLL_MAX_SHIFT: u8 = 8;
 /// Minimum interval between lease writes triggered solely by `active_oldest` drift.
 const ACTIVE_OLDEST_SYNC_MS: u64 = 1_000;
 
 /// Advances the idle CDC backoff shift and returns the next parking window in ms.
 pub(super) fn next_cdc_idle_delay_ms(shift: &mut u8) -> u64 {
-  let delay = CDC_IDLE_POLL_MIN_MS.saturating_mul(1_u64 << (*shift).min(5));
-  *shift = shift.saturating_add(1).min(5);
+  let delay = CDC_IDLE_POLL_MIN_MS.saturating_mul(1_u64 << (*shift).min(CDC_IDLE_POLL_MAX_SHIFT));
+  *shift = shift.saturating_add(1).min(CDC_IDLE_POLL_MAX_SHIFT);
   delay.min(CDC_IDLE_POLL_MAX_MS)
 }
 
@@ -488,5 +490,29 @@ where
       drop(route.infra_flushed_tx.take());
       finish_with_post_stop(0, Err(err), post_flush_stop).await
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{CDC_IDLE_POLL_MAX_MS, next_cdc_idle_delay_ms, next_cdc_idle_park_ms};
+
+  #[test]
+  fn cdc_idle_backoff_reaches_10s_ceiling_and_resets_when_busy() {
+    let mut shift = 0_u8;
+    let expected = [50, 100, 200, 400, 800, 1_600, 3_200, 6_400, 10_000, 10_000];
+    let got: Vec<u64> = (0..expected.len())
+      .map(|_| next_cdc_idle_delay_ms(&mut shift))
+      .collect();
+    assert_eq!(got, expected);
+    assert_eq!(CDC_IDLE_POLL_MAX_MS, 10_000);
+
+    let now_ms = 1_000_000;
+    assert_eq!(next_cdc_idle_park_ms(&mut shift, true, now_ms), 0);
+    assert_eq!(shift, 0);
+    assert_eq!(
+      next_cdc_idle_park_ms(&mut shift, false, now_ms),
+      now_ms + 50
+    );
   }
 }

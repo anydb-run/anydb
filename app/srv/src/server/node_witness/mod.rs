@@ -9,11 +9,17 @@ use core::{
   cell::{Cell, RefCell},
   time::Duration,
 };
+#[cfg(all(feature = "role-consensus", unix))]
+use std::{fs::File, os::fd::AsRawFd};
 #[cfg(feature = "role-consensus")]
-use std::{net::SocketAddr, rc::Rc, time::Instant};
+use std::{net::SocketAddr, path::Path, rc::Rc, time::Instant};
 
 #[cfg(all(feature = "role-consensus", not(feature = "quic-mtls")))]
 use hio::current_net_core;
+#[cfg(feature = "role-consensus")]
+use hio::fs::create_dir_all;
+#[cfg(all(feature = "role-consensus", unix))]
+use hio::fs::{open_opt, try_set_nocow_fd};
 #[cfg(all(feature = "role-consensus", feature = "role-kv"))]
 pub(in crate::server) use relay::WitnessLeaseOp;
 #[cfg(feature = "role-consensus")]
@@ -289,6 +295,65 @@ struct WitnessNodeSpec<'a> {
 }
 
 #[cfg(feature = "role-consensus")]
+const DEFAULT_WITNESS_TICK_MS: u64 = 100;
+#[cfg(feature = "role-consensus")]
+const DEFAULT_WITNESS_HEARTBEAT_TICKS: u64 = 20;
+#[cfg(feature = "role-consensus")]
+const DEFAULT_WITNESS_RETRANSMIT_TICKS: u64 = 10;
+
+#[cfg(feature = "role-consensus")]
+fn resolve_witness_timing(
+  heartbeat_ms: Option<u64>,
+  net_cfg: &mut WitnessNetCfg,
+) -> Result<(u64, u64)> {
+  match heartbeat_ms {
+    Some(0) => Err(Error::Invalid(String::from(
+      "consensus.heartbeat_ms must be greater than zero",
+    ))),
+    Some(hb_ms) => {
+      let tick_ms = (hb_ms / 2).clamp(1, 50);
+      net_cfg.tick_interval = Duration::from_millis(tick_ms);
+      let hb_ticks = (hb_ms / tick_ms).max(1);
+      Ok((hb_ticks, hb_ticks.saturating_mul(2)))
+    }
+    None => {
+      // Quiet default: 100 ms ticks, 2000 ms heartbeats (0 within the 1.6s quiesce
+      // window), and 1000 ms retransmit while active.
+      net_cfg.tick_interval = Duration::from_millis(DEFAULT_WITNESS_TICK_MS);
+      Ok((
+        DEFAULT_WITNESS_HEARTBEAT_TICKS,
+        DEFAULT_WITNESS_RETRANSMIT_TICKS,
+      ))
+    }
+  }
+}
+
+#[cfg(feature = "role-consensus")]
+fn try_set_dir_nocow(dir: &Path) {
+  #[cfg(unix)]
+  if let Ok(dir_file) = File::open(dir) {
+    let _ = try_set_nocow_fd(dir_file.as_raw_fd());
+  }
+  #[cfg(not(unix))]
+  let _ = dir;
+}
+
+#[cfg(feature = "role-consensus")]
+async fn try_set_empty_wal_nocow(wal_path: &Path) {
+  #[cfg(unix)]
+  if let Ok(wal_file) = open_opt().read(true).open(wal_path).await {
+    if let Ok(st) = wal_file.stat().await
+      && st.size == 0
+    {
+      let _ = try_set_nocow_fd(wal_file.as_raw_fd());
+    }
+    let _ = wal_file.close().await;
+  }
+  #[cfg(not(unix))]
+  let _ = wal_path;
+}
+
+#[cfg(feature = "role-consensus")]
 async fn start_witness_node(
   cfg: &DaemonCfg,
   spec: WitnessNodeSpec<'_>,
@@ -311,9 +376,12 @@ async fn start_witness_node(
     .as_ref()
     .ok_or_else(|| Error::Invalid(String::from("role-consensus requires data_dir")))?;
   let witness_dir = base_dir.join(format!("witness-node-{}", spec.node_id));
+  let _ = create_dir_all(&witness_dir).await;
+  try_set_dir_nocow(&witness_dir);
   let log = HioFsDurableLog::open_bound(hio::current_driver().clone(), witness_dir, identity)
     .await
     .map_err(|err| Error::Server(format!("witness log open failed: {err}")))?;
+  try_set_empty_wal_nocow(&log.wal_path()).await;
   let self_id = cluster_memento_node_id(spec.node_id)?;
   let mut member_li = if spec.learner_mode {
     Vec::new()
@@ -332,20 +400,8 @@ async fn start_witness_node(
     )));
   }
   let mut net_cfg = WitnessNetCfg::default();
-  let (heartbeat_tick, retransmit_tick) = match cfg.dir_services.heartbeat_ms {
-    Some(0) => {
-      return Err(Error::Invalid(String::from(
-        "consensus.heartbeat_ms must be greater than zero",
-      )));
-    }
-    Some(hb_ms) => {
-      let tick_ms = (hb_ms / 2).clamp(1, 50);
-      net_cfg.tick_interval = Duration::from_millis(tick_ms);
-      let hb_ticks = (hb_ms / tick_ms).max(1);
-      (hb_ticks, hb_ticks.saturating_mul(2))
-    }
-    None => (2_u64, 4_u64),
-  };
+  let (heartbeat_tick, retransmit_tick) =
+    resolve_witness_timing(cfg.dir_services.heartbeat_ms, &mut net_cfg)?;
   let endpoints = cfg.dir_services.advertise_endpoint_li.as_ref();
   let peer_mtls = cfg.dir_services.peer_mtls.as_ref();
   let endpoint_sets = witness_peer_endpoint_sets_with_endpoints(spec.node_id, peer_li, endpoints)?;
@@ -782,4 +838,42 @@ async fn boot_node_witness_inner(
     )
     .await?,
   ))
+}
+
+#[cfg(all(test, feature = "role-consensus"))]
+mod tests {
+  use core::{error::Error as CoreError, time::Duration};
+
+  use anydb_cluster_consensus::WitnessNetCfg;
+
+  use super::{
+    DEFAULT_WITNESS_HEARTBEAT_TICKS, DEFAULT_WITNESS_RETRANSMIT_TICKS, DEFAULT_WITNESS_TICK_MS,
+    resolve_witness_timing,
+  };
+
+  #[test]
+  fn witness_timing_uses_quiet_defaults_and_preserves_explicit_override()
+  -> Result<(), Box<dyn CoreError>> {
+    let mut cfg = WitnessNetCfg::default();
+    let (hb, retx) = resolve_witness_timing(None, &mut cfg)?;
+    assert_eq!(
+      cfg.tick_interval,
+      Duration::from_millis(DEFAULT_WITNESS_TICK_MS)
+    );
+    assert_eq!(
+      (hb, retx),
+      (
+        DEFAULT_WITNESS_HEARTBEAT_TICKS,
+        DEFAULT_WITNESS_RETRANSMIT_TICKS
+      )
+    );
+
+    let mut fast_cfg = WitnessNetCfg::default();
+    let (hb_fast, retx_fast) = resolve_witness_timing(Some(35), &mut fast_cfg)?;
+    assert_eq!(fast_cfg.tick_interval, Duration::from_millis(17));
+    assert_eq!((hb_fast, retx_fast), (2, 4));
+
+    assert!(resolve_witness_timing(Some(0), &mut cfg).is_err());
+    Ok(())
+  }
 }

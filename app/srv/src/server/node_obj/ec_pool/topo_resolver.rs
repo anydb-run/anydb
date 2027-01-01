@@ -46,6 +46,7 @@ pub use conn::make_disconnected_peer_conn_from_endpoints;
 use hio::PlatDriver;
 use hio_exec::{Either, cold_pin, select, spawn_blocking, spawn_local, timeout};
 use hio_rpc::{MAX_PATHS, NetClass as RpcNetClass, PathMeta, PlaneMask as RpcPlaneMask};
+use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt};
 use log::warn;
 
@@ -67,7 +68,9 @@ use crate::{
 };
 
 pub(super) const EC_DRIVE_RPC_TIMEOUT: Duration = Duration::from_secs(6);
-pub(super) const CORE0_TOPO_SYNC_INTERVAL: Duration = Duration::from_millis(500);
+// Low-frequency fallback reconciliation against persisted `sys/pool/topo/head`;
+// on-demand refresh still runs on unknown pools/drives during I/O.
+pub(super) const CORE0_TOPO_SYNC_INTERVAL: Duration = Duration::from_millis(15_000);
 
 pub(super) fn node_id_label(cfg: &DaemonCfg) -> Box<str> {
   cfg
@@ -700,15 +703,27 @@ impl PoolDriveResolver {
   }
 }
 
-/// Spawns Core 0's periodic topology sync loop against persisted `sys/pool/topo/head`.
-pub(super) fn spawn_core0_topo_sync_loop(
+async fn wait_topo_sync_tick(stop: &Shutdown, interval: Duration, wake: Option<&Notify>) -> bool {
+  match wake {
+    Some(notify) => match select(notify.notified(), sleep_stop(Some(stop), interval)).await {
+      Either::Left(()) => stop.hit(),
+      Either::Right(stopped) => stopped,
+    },
+    None => sleep_stop(Some(stop), interval).await,
+  }
+}
+
+/// Spawns Core 0's periodic topology sync loop with a configurable fallback interval and wake tap.
+pub(super) fn spawn_core0_topo_sync_loop_with(
   cluster: PoolCluster<NodeObjDrive, NodePoolMetaStore>,
   stop: &Shutdown,
+  interval: Duration,
+  wake: Option<Rc<Notify>>,
 ) {
   let task_stop = stop.clone();
   spawn_local(cold_pin(move || async move {
     loop {
-      if sleep_stop(Some(&task_stop), CORE0_TOPO_SYNC_INTERVAL).await {
+      if wait_topo_sync_tick(&task_stop, interval, wake.as_deref()).await {
         return;
       }
       if let Err(err) = cluster.sync_persisted_topo_if_configured().await {
@@ -716,4 +731,51 @@ pub(super) fn spawn_core0_topo_sync_loop(
       }
     }
   }));
+}
+
+/// Spawns Core 0's periodic topology sync loop against persisted `sys/pool/topo/head`.
+pub(super) fn spawn_core0_topo_sync_loop(
+  cluster: PoolCluster<NodeObjDrive, NodePoolMetaStore>,
+  stop: &Shutdown,
+) {
+  spawn_core0_topo_sync_loop_with(cluster, stop, CORE0_TOPO_SYNC_INTERVAL, None);
+}
+
+#[cfg(test)]
+mod tests {
+  use core::{error::Error as CoreError, time::Duration};
+  use std::rc::Rc;
+
+  use anydb_net::Shutdown;
+  use hio::mock::MockDriver;
+  use hio_exec::{Executor, spawn_local};
+  use hio_sync::Notify;
+
+  use super::{CORE0_TOPO_SYNC_INTERVAL, wait_topo_sync_tick};
+
+  #[test]
+  fn core0_topo_sync_defaults_to_15s_and_wakes_immediately_on_notify()
+  -> Result<(), Box<dyn CoreError>> {
+    assert_eq!(CORE0_TOPO_SYNC_INTERVAL, Duration::from_secs(15));
+    let (driver, _wake) = MockDriver::new(&Default::default())?;
+    let exec = Executor::with_driver_clock(Rc::clone(&driver));
+    let stop = Shutdown::new();
+    let wake = Rc::new(Notify::new());
+
+    let done = exec.block_on(async {
+      let wake_task = Rc::clone(&wake);
+      let stop_task = stop.clone();
+      let h = spawn_local(async move {
+        wait_topo_sync_tick(&stop_task, CORE0_TOPO_SYNC_INTERVAL, Some(&wake_task)).await
+      });
+      wake.notify_one();
+      let res = h.await.map_err(|err| format!("join failed: {err:?}"))?;
+      assert!(!res);
+
+      stop.trigger();
+      Ok::<bool, String>(wait_topo_sync_tick(&stop, CORE0_TOPO_SYNC_INTERVAL, Some(&wake)).await)
+    })?;
+    assert!(done);
+    Ok(())
+  }
 }

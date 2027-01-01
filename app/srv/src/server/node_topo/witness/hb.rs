@@ -88,13 +88,40 @@ fn next_compact_target(host: &WitnessTopoHost, gc: &mut CompactGcState) -> Optio
   Some(target.0)
 }
 
-async fn wait_sweep_tick(has_hb: bool, has_tomb: bool, wake: &Notify) {
-  if has_hb {
-    sleep(HEARTBEAT_SWEEP_INTERVAL).await;
-  } else if has_tomb {
-    let _ = select(wake.notified(), sleep(TOPO_GC_INTERVAL)).await;
-  } else {
-    wake.notified().await;
+fn next_sweep_wait(host: &WitnessTopoHost, now: Instant) -> Option<Duration> {
+  let tomb_cnt = host
+    .state
+    .view
+    .shard_tombstone_len()
+    .saturating_add(host.state.view.prefix_tombstone_len());
+  let best: Option<Duration> = (tomb_cnt > 0).then_some(TOPO_GC_INTERVAL);
+  if host.fenced || host.hb_map.is_empty() {
+    return best;
+  }
+  let mut hb_due = HEARTBEAT_TIMEOUT;
+  for entry in host.hb_map.values() {
+    let rem = if entry.state == MemberState::Joining || !entry.seen_hb {
+      // Cold-starting or unseen members switch to `HEARTBEAT_TIMEOUT` upon their
+      // first heartbeat without waking `hb_wake`, so cap wait at `HEARTBEAT_TIMEOUT`.
+      HEARTBEAT_TIMEOUT
+    } else {
+      entry
+        .last_at
+        .checked_add(HEARTBEAT_TIMEOUT)
+        .map_or(HEARTBEAT_TIMEOUT, |dl| dl.saturating_duration_since(now))
+    };
+    hb_due = hb_due.min(rem);
+  }
+  let capped_hb = hb_due.max(HEARTBEAT_SWEEP_INTERVAL);
+  Some(best.map_or(capped_hb, |gc| gc.min(capped_hb)))
+}
+
+async fn wait_sweep_tick(wait_dur: Option<Duration>, wake: &Notify) {
+  match wait_dur {
+    Some(dur) => {
+      let _ = select(wake.notified(), sleep(dur)).await;
+    }
+    None => wake.notified().await,
   }
 }
 
@@ -384,21 +411,9 @@ pub(in super::super) fn boot_witness_topo_impl(
         inflight: Rc::new(Cell::new(false)),
       };
       loop {
-        let (has_hb, has_tomb) = {
-          let h = sweep_host.borrow();
-          let tomb_cnt = h
-            .state
-            .view
-            .shard_tombstone_len()
-            .saturating_add(h.state.view.prefix_tombstone_len());
-          (!h.hb_map.is_empty(), tomb_cnt > 0)
-        };
+        let sweep_wait = next_sweep_wait(&sweep_host.borrow(), Instant::now());
         if matches!(
-          select(
-            sweep_stop.wait(),
-            wait_sweep_tick(has_hb, has_tomb, &sweep_wake),
-          )
-          .await,
+          select(sweep_stop.wait(), wait_sweep_tick(sweep_wait, &sweep_wake)).await,
           Either::Left(())
         ) {
           break;
@@ -449,4 +464,88 @@ pub(in super::super) fn boot_witness_topo_impl(
   )
   .map_err(|err| Error::Server(format!("failed to spawn witness topo cleanup: {err}")))?;
   Ok((hooks, topo_handle))
+}
+
+#[cfg(test)]
+mod tests {
+  use core::time::Duration;
+  use std::{rc::Rc, time::Instant};
+
+  use anydb_spi_cluster::MemberState;
+  use anydb_spi_type::NodeId;
+  use hio_sync::Notify;
+  use ihash::{HashMap, HashMapExt};
+
+  use super::{
+    super::{
+      DEFAULT_VIRTUAL_SHARD_CNT, HbEntry, WitnessTopoHost, drain_batch::DrainBatchMachine,
+      format::FormatGuard, state::TopoState,
+    },
+    HEARTBEAT_SWEEP_INTERVAL, HEARTBEAT_TIMEOUT, next_sweep_wait,
+  };
+  use crate::server::node_witness::WitnessRelayMesh;
+
+  fn dummy_host() -> WitnessTopoHost {
+    WitnessTopoHost {
+      node_id: 1,
+      state: TopoState::new(DEFAULT_VIRTUAL_SHARD_CNT),
+      format: FormatGuard::new(None),
+      relay: WitnessRelayMesh::new(1),
+      next_req_seq: 1,
+      pending_map: HashMap::new(),
+      key_req_map: HashMap::new(),
+      early_drop_map: HashMap::new(),
+      fenced: false,
+      committed_slot: None,
+      hb_map: HashMap::new(),
+      inflight_down_map: HashMap::new(),
+      hb_wake: Rc::new(Notify::new()),
+      drain_batch: DrainBatchMachine::new(),
+      drain_wake: Rc::new(Notify::new()),
+    }
+  }
+
+  #[test]
+  fn sweep_wait_scales_to_earliest_heartbeat_deadline() {
+    let mut host = dummy_host();
+    let now = Instant::now();
+    assert_eq!(next_sweep_wait(&host, now), None);
+
+    host.hb_map.insert(
+      NodeId(2),
+      HbEntry {
+        incarnation: 1,
+        state: MemberState::Active,
+        last_at: now - Duration::from_millis(100),
+        seen_hb: true,
+      },
+    );
+    assert_eq!(
+      next_sweep_wait(&host, now),
+      Some(HEARTBEAT_TIMEOUT - Duration::from_millis(100))
+    );
+
+    host.hb_map.insert(
+      NodeId(3),
+      HbEntry {
+        incarnation: 1,
+        state: MemberState::Active,
+        last_at: now - Duration::from_millis(3_950),
+        seen_hb: true,
+      },
+    );
+    assert_eq!(next_sweep_wait(&host, now), Some(HEARTBEAT_SWEEP_INTERVAL));
+
+    host.hb_map.clear();
+    host.hb_map.insert(
+      NodeId(4),
+      HbEntry {
+        incarnation: 1,
+        state: MemberState::Joining,
+        last_at: now,
+        seen_hb: false,
+      },
+    );
+    assert_eq!(next_sweep_wait(&host, now), Some(HEARTBEAT_TIMEOUT));
+  }
 }

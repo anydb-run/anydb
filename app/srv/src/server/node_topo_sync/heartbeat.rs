@@ -17,7 +17,9 @@ use crate::server::node_topo::{
   M_TOPO_HEARTBEAT, SVC_TOPO, WireHeartbeatReject, WireHeartbeatReq, WireHeartbeatResp,
 };
 
-pub(super) const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(400);
+// Keep below 750ms so 1.5s failure/debounce windows still observe >= 2 rounds
+// and stay well under Witness's 4s `HEARTBEAT_TIMEOUT`.
+pub(super) const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(600);
 const HEARTBEAT_RPC_TIMEOUT: Duration = Duration::from_millis(1_000);
 const HEARTBEAT_FAIL_COOLDOWN: Duration = Duration::from_millis(600);
 
