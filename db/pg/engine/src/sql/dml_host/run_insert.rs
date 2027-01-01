@@ -1,6 +1,6 @@
 // `INSERT ... [ON CONFLICT ...] [RETURNING ...]` through `InsertExec`.
 
-use hio_exec::cold_stack;
+use hio_exec::{cold_pin, cold_stack};
 
 use crate::sql::dml_host::host::{HostCfg, HostKind};
 
@@ -138,7 +138,7 @@ async fn run_insert<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
     }
   }
   expr_li.extend(expr_ref_li(plan_ref, insert.returning_li.clone())?);
-  let (stmt_slot, corr) = cold_stack(dml_statement_slot(&ctx, &expr_li)).await?;
+  let (stmt_slot, corr) = cold_pin(|| dml_statement_slot(&ctx, &expr_li)).await?;
   let ctx = DmlExecCtx {
     slot: &stmt_slot,
     ..ctx
@@ -175,14 +175,16 @@ async fn run_insert<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   let source_row_li = if stream_input {
     Vec::new()
   } else if let Some(source) = insert.source_plan {
-    cold_stack(execute_query_plan_with_cte(
-      bridge,
-      ctx.plan,
-      ctx.param_li.to_vec(),
-      Some(source),
-      None,
-      Some(ctx.cte_state),
-    ))
+    cold_pin(|| {
+      execute_query_plan_with_cte(
+        bridge,
+        ctx.plan,
+        ctx.param_li.to_vec(),
+        Some(source),
+        None,
+        Some(ctx.cte_state),
+      )
+    })
     .await?
   } else {
     cold_stack(super::util_bridge::value_row_li(
@@ -279,14 +281,16 @@ async fn run_insert<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
     let source = insert
       .source_plan
       .ok_or_else(|| internal("INSERT source plan is missing"))?;
-    cold_stack(compile_dml_input(
-      bridge,
-      ctx.plan,
-      source,
-      ctx.param_li,
-      ctx.cte_state,
-      ctx.sys_host.clone(),
-    ))
+    cold_pin(|| {
+      compile_dml_input(
+        bridge,
+        ctx.plan,
+        source,
+        ctx.param_li,
+        ctx.cte_state,
+        ctx.sys_host.clone(),
+      )
+    })
     .await?
   } else {
     values_exec(input_type_li(&table, &cfg_col_li), input_row_li)
