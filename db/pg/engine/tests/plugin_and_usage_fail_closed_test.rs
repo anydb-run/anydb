@@ -20,7 +20,7 @@ use anydb_pg_proto::SqlSessionSpi;
 #[cfg(feature = "pg_abi")]
 use anydb_plugin_core::PluginRegistry;
 use anydb_rel_sys::{PrincipalRow, TenantChildRow, UsageRollupRow};
-use anydb_spi_rel::{RelStaticTable, RelTxn};
+use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
 use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, SchemaId as SpiSchemaId, TenantId};
 use anydb_usage::{
   GRANULARITY_LIFETIME, HOUR_MS, SUBJECT_TENANT, SUBJECT_USER, UsageRow, UsageStore, UsageTarget,
