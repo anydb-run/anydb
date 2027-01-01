@@ -91,7 +91,7 @@ async fn direct_scan_page_latest(
       read_ts: LATEST,
       reverse: range.reverse,
       limit,
-      projection: ScanProjection::Full,
+      projection: ScanProjection::Values,
     };
     let (raw_pairs, shard_has_more, lock) = scan_shard_mvcc_window(&engine, window)
       .await

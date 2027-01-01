@@ -71,7 +71,10 @@ impl<S: KvLocalStore + 'static> KvClientHandle<S> {
     }
   }
 
-  pub(super) fn call_budget(&self, deadline: Option<DeadlineMs>) -> Result<CallBudget, KvRpcErr> {
+  pub(in crate::server) fn call_budget(
+    &self,
+    deadline: Option<DeadlineMs>,
+  ) -> Result<CallBudget, KvRpcErr> {
     match self {
       Self::Plain(c) => c.call_budget(deadline),
       #[cfg(feature = "quic-mtls")]
@@ -79,7 +82,7 @@ impl<S: KvLocalStore + 'static> KvClientHandle<S> {
     }
   }
 
-  pub(super) fn shard_count(&self) -> u32 {
+  pub(in crate::server) fn shard_count(&self) -> u32 {
     match self {
       Self::Plain(c) => c.shard_count(),
       #[cfg(feature = "quic-mtls")]
@@ -87,7 +90,11 @@ impl<S: KvLocalStore + 'static> KvClientHandle<S> {
     }
   }
 
-  pub(super) fn route_shard(&self, shard: ShardId, now_ms: u64) -> RouteResult<RouteTarget> {
+  pub(in crate::server) fn route_shard(
+    &self,
+    shard: ShardId,
+    now_ms: u64,
+  ) -> RouteResult<RouteTarget> {
     match self {
       Self::Plain(c) => c.route_shard(shard, now_ms),
       #[cfg(feature = "quic-mtls")]
@@ -124,7 +131,7 @@ impl<S: KvLocalStore + 'static> KvClientHandle<S> {
     }
   }
 
-  pub(super) fn has_live_peer(&self, node: NodeId) -> bool {
+  pub(in crate::server) fn has_live_peer(&self, node: NodeId) -> bool {
     match self {
       Self::Plain(c) => c.has_live_peer(node),
       #[cfg(feature = "quic-mtls")]
@@ -148,7 +155,7 @@ impl<S: KvLocalStore + 'static> KvClientHandle<S> {
     }
   }
 
-  pub(super) async fn poll_cdc_shard_with_budget(
+  pub(in crate::server) async fn poll_cdc_shard_with_budget(
     &self,
     target: RouteTarget,
     req: KvPollCdcReq,
@@ -186,7 +193,7 @@ impl<S: KvLocalStore + 'static> KvClientHandle<S> {
     })
   }
 
-  pub(super) async fn reader_report_safe_with_budget(
+  pub(in crate::server) async fn reader_report_safe_with_budget(
     &self,
     target: RouteTarget,
     req: KvMemberSafeReportReq,
@@ -244,7 +251,7 @@ impl<S: KvLocalStore + 'static> KvCoordHandle<S> {
     }
   }
 
-  pub(super) fn alloc_txn_id(&self) -> u64 {
+  pub(in crate::server) fn alloc_txn_id(&self) -> u64 {
     match self {
       Self::Plain(c) => c.alloc_txn_id(),
       #[cfg(feature = "quic-mtls")]
@@ -252,7 +259,10 @@ impl<S: KvLocalStore + 'static> KvCoordHandle<S> {
     }
   }
 
-  pub(super) async fn commit_items(&self, ctx: TxnCommitCtx) -> Result<CommitRes, KvRpcErr> {
+  pub(in crate::server) async fn commit_items(
+    &self,
+    ctx: TxnCommitCtx,
+  ) -> Result<CommitRes, KvRpcErr> {
     match self {
       Self::Plain(c) => c.commit_items(ctx).await,
       #[cfg(feature = "quic-mtls")]
@@ -261,7 +271,7 @@ impl<S: KvLocalStore + 'static> KvCoordHandle<S> {
   }
 
   #[cfg(feature = "role-kv")]
-  pub(super) async fn flush_pending_confirmations(
+  pub(in crate::server) async fn flush_pending_confirmations(
     &self,
     budget: CallBudget,
   ) -> Result<(), KvRpcErr> {
@@ -269,7 +279,7 @@ impl<S: KvLocalStore + 'static> KvCoordHandle<S> {
   }
 
   #[cfg(feature = "role-kv")]
-  pub(super) async fn cleanup_txns_on_shard(
+  pub(in crate::server) async fn cleanup_txns_on_shard(
     &self,
     shard: ShardId,
     safe_ts: HlcTs,

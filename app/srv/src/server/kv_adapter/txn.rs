@@ -128,9 +128,13 @@ impl KvTxn for NodeKvTxn {
     #[cfg(feature = "role-kv")]
     {
       if let Err(err) = check_remote_deadline(&self.0.store, deadline) {
-        let local_err = bypass::release_local_reader_leases(&self.0.store, &self.0.reader).await;
+        if let Some(release_err) =
+          bypass::release_local_reader_leases(&self.0.store, &self.0.reader).await
+        {
+          log::warn!("kv_adapter commit deadline reader lease release failed: {release_err}");
+        }
         let _ = self.0.rollback().await;
-        return Err(local_err.map_or(err, |_| err));
+        return Err(err);
       }
       if let Err(err) = bypass::check_local_fences(&self.0.store, fence_li) {
         let _ = bypass::release_local_reader_leases(&self.0.store, &self.0.reader).await;

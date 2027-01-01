@@ -1,6 +1,8 @@
 //! Remote KV RPC client, 2PC coordinator transaction, and bounded concurrent fanout (`P02`).
 
-use core::{future::Future, time::Duration};
+use core::future::Future;
+#[cfg(feature = "role-kv")]
+use core::time::Duration;
 use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
@@ -10,6 +12,7 @@ use std::{
 
 use anydb_kv_rpc::{ClusterTxnCoord, KvCoverageMember, KvLocalStore, KvRpcClient};
 use anydb_spi_kv::{KvErr, KvResult};
+#[cfg(feature = "role-kv")]
 use anydb_spi_type::ShardId;
 use hio::PlatDriver;
 #[cfg(feature = "role-kv")]
@@ -34,7 +37,7 @@ mod unlock_bg;
 pub(super) use fence::{
   check_remote_deadline, check_remote_fences, map_rpc_err_with_fences, remote_shard_fence,
 };
-use handle::{KvClientHandle, KvCoordHandle};
+pub(in crate::server) use handle::{KvClientHandle, KvCoordHandle};
 pub(super) use reader::{LATEST, ReaderLeaseSlot, finish_one_shot};
 pub(super) use scan::push_ordered_into_batch;
 pub use txn::RemoteKvTxn;
