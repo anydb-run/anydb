@@ -13,6 +13,13 @@ use crate::{
   slot::{SlotTarget, clear_prepared_on, commit_slot_on},
 };
 
+#[derive(Clone, Copy)]
+pub(crate) enum PayloadWrite<'a> {
+  None,
+  Inline(&'a [u8]),
+  External(&'a [u8]),
+}
+
 impl<B: Clone> WalRepStore<B> {
   pub(crate) async fn race_preferred_batches<T, Fut>(
     &self,
@@ -75,7 +82,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     key: &ObjKey,
     cond: &PutCond,
     entry: StateEntry,
-    data: Option<&[u8]>,
+    payload: PayloadWrite<'_>,
     targets: Option<Vec<(usize, B)>>,
   ) -> ObjResult<()> {
     let (quorum, online) = match targets {
@@ -86,7 +93,14 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       return Err(ObjErr::QuorumUnavailable("wal quorum unreachable"));
     }
     let mkey = meta_key(key)?;
-    let bkey = blob_key(key, entry.ver)?;
+    let external_bkey = match payload {
+      PayloadWrite::External(_) => Some(blob_key(key, entry.ver)?),
+      PayloadWrite::None | PayloadWrite::Inline(_) => None,
+    };
+    let inline_data = match payload {
+      PayloadWrite::Inline(bytes) => Some(bytes),
+      PayloadWrite::None | PayloadWrite::External(_) => None,
+    };
     let total = online.len();
     let mut done_cnt = 0_usize;
     let mut prepared: Vec<(usize, B)> = Vec::with_capacity(quorum);
@@ -103,12 +117,12 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       |_, (rep_idx, store)| {
         let rep_idx = *rep_idx;
         let mkey = &mkey;
-        let bkey = &bkey;
+        let bkey = external_bkey.as_ref();
         async move {
-          if let Some(payload) = data {
+          if let (PayloadWrite::External(bytes), Some(bkey)) = (payload, bkey) {
             let mut blob_cond = PutCond::if_absent().with_codec(CodecKind::Raw);
             blob_cond.fence = cond.fence.clone();
-            match store.put(bkey, payload, blob_cond).await {
+            match store.put(bkey, bytes, blob_cond).await {
               Ok(_) => {}
               Err(ObjErr::AlreadyExists) => {
                 let existing = store.get(bkey).await?;
@@ -127,6 +141,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
               },
               cond,
               entry,
+              inline_data,
             )
             .await
         }
@@ -174,8 +189,11 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
 
     if prep_ok != Some(true) {
       for (_, store) in &prepared {
-        if clear_prepared_on(store, &mkey, entry.ver).await && entry.kind == RecordKind::Live {
-          let _ = store.delete(&bkey, DeleteCond::any()).await;
+        if clear_prepared_on(store, &mkey, entry.ver).await
+          && let Some(bkey) = external_bkey.as_ref()
+          && entry.kind == RecordKind::Live
+        {
+          let _ = store.delete(bkey, DeleteCond::any()).await;
         }
       }
       // Best-effort bounded cleanup for replicas whose in-flight prepare RPCs were dropped
@@ -195,14 +213,17 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           cleanup_budget,
           |_, (_, store)| {
             let mkey = &mkey;
-            let bkey = &bkey;
+            let bkey = external_bkey.as_ref();
             async move {
               // `prep_ok != Some(true)` guarantees `entry.ver` cannot commit, and
               // `bkey` embeds `(epoch, seq, writer_id, attempt_seq)` so deleting it
               // cannot affect any committed or sibling write.
               let _ = clear_prepared_on(store, mkey, entry.ver).await;
               sleep(Duration::from_millis(5)).await;
-              if clear_prepared_on(store, mkey, entry.ver).await && entry.kind == RecordKind::Live {
+              if clear_prepared_on(store, mkey, entry.ver).await
+                && let Some(bkey) = bkey
+                && entry.kind == RecordKind::Live
+              {
                 let _ = store.delete(bkey, DeleteCond::any()).await;
               }
             }
@@ -334,14 +355,21 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     if best.kind == RecordKind::Tombstone {
       if disc.committed_holders.len() < self.quorum() {
         self
-          .repair_committed(key, best, &disc.committed_holders, None)
+          .repair_committed(key, best, &disc.committed_holders, None, false)
           .await?;
       }
       return Ok(None);
     }
     if disc.committed_holders.len() < self.quorum() {
+      let is_inline = disc.best_committed_data.is_some();
       self
-        .repair_committed(key, best, &disc.committed_holders, None)
+        .repair_committed(
+          key,
+          best,
+          &disc.committed_holders,
+          disc.best_committed_data.as_deref(),
+          is_inline,
+        )
         .await?;
     }
     Ok(Some(best.into_meta(key.clone())))

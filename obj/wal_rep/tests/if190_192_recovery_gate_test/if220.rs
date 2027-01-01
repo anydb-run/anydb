@@ -1,7 +1,7 @@
 //! Read-only inspection of real replica slots before rebuilding a quorum.
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_wal_rep::{ReplicaProbe, WriteVer, probe_replica};
+use anydb_obj_wal_rep::{INLINE_META_MAX, ReplicaProbe, WriteVer, probe_replica};
 use anydb_spi_obj::{DeleteCond, ListPageReq, ObjErr, ObjKey, ObjResult, ObjStore, PutCond};
 use anydb_spi_type::Epoch;
 
@@ -101,7 +101,11 @@ async fn bad_slot_and_missing_or_inconsistent_payload_never_look_empty() {
   let wal = make_writer(&backing, WriterHooks::none(), 71);
   assert!(wal.set_online("r2", false));
   let key = ObjKey::parse(KEY).unwrap();
-  wal.put(&key, DATA, PutCond::if_absent()).await.unwrap();
+  let ext_data = vec![0x42_u8; INLINE_META_MAX + 1];
+  wal
+    .put(&key, &ext_data, PutCond::if_absent())
+    .await
+    .unwrap();
   let store = &backing[0];
   let page = store
     .list_page(&ListPageReq::prefix("d/", 2))
@@ -122,7 +126,7 @@ async fn bad_slot_and_missing_or_inconsistent_payload_never_look_empty() {
   ));
   slot[ETAG_OFFSET] ^= 1;
   store.put(&mkey, &slot, PutCond::overwrite()).await.unwrap();
-  let mut bad = DATA.to_vec();
+  let mut bad = ext_data.clone();
   bad[0] ^= 1;
   store.put(blob, &bad, PutCond::overwrite()).await.unwrap();
   assert!(matches!(
@@ -153,6 +157,35 @@ async fn bad_slot_and_missing_or_inconsistent_payload_never_look_empty() {
     .unwrap();
   assert!(matches!(
     inspect(store, &key, None).await,
+    Err(ObjErr::Corrupt { .. })
+  ));
+
+  // Verify inline slot payload corruption and ETag tamper are also detected.
+  let inline_key = ObjKey::parse("sys/node/pool_layout_inline").unwrap();
+  wal
+    .put(&inline_key, DATA, PutCond::if_absent())
+    .await
+    .unwrap();
+  let inline_mkey = ObjKey::parse("m/sys/node/pool_layout_inline").unwrap();
+  let mut inline_slot = store.get(&inline_mkey).await.unwrap().data;
+  inline_slot[ETAG_OFFSET] ^= 1;
+  store
+    .put(&inline_mkey, &inline_slot, PutCond::overwrite())
+    .await
+    .unwrap();
+  assert!(matches!(
+    inspect(store, &inline_key, None).await,
+    Err(ObjErr::Protocol(_))
+  ));
+  inline_slot[ETAG_OFFSET] ^= 1;
+  let last = inline_slot.len() - 1;
+  inline_slot[last] ^= 1;
+  store
+    .put(&inline_mkey, &inline_slot, PutCond::overwrite())
+    .await
+    .unwrap();
+  assert!(matches!(
+    inspect(store, &inline_key, None).await,
     Err(ObjErr::Corrupt { .. })
   ));
 }

@@ -11,15 +11,20 @@ use anydb_spi_obj::{
 use anydb_spi_type::Epoch;
 use byte_b64::B64_ORD;
 
+/// Maximum payload size in bytes inlined directly into `m/{key}` slot records.
+pub const INLINE_META_MAX: usize = 4096;
+
 /// Compact 1-byte header: bit flags for present slots (no redundant WREP shell or outer CRC).
 const SLOT_HEADER_LEN: usize = 1;
 /// Fixed encoded byte length of one [`StateEntry`].
 const ENTRY_LEN: usize = 53;
-/// Maximum stack buffer size needed to encode any [`SlotState`].
-pub(crate) const MAX_SLOT_BYTES: usize = SLOT_HEADER_LEN + ENTRY_LEN * 2;
 
 const FLAG_COMMITTED: u8 = 1 << 0;
 const FLAG_PREPARED: u8 = 1 << 1;
+const FLAG_COMMITTED_INLINE: u8 = 1 << 2;
+const FLAG_PREPARED_INLINE: u8 = 1 << 3;
+const VALID_SLOT_FLAGS: u8 =
+  FLAG_COMMITTED | FLAG_PREPARED | FLAG_COMMITTED_INLINE | FLAG_PREPARED_INLINE;
 const FLAG_KIND_TOMBSTONE: u8 = 1 << 5;
 
 const META_PREFIX: &str = "m/";
@@ -230,12 +235,16 @@ impl StateEntry {
 }
 
 /// Monotonic two-slot state persisted for each logical key under `m/{key}`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SlotState {
   /// Highest quorum-committed entry (live or tombstone). Never overwritten by a prepare.
   pub(crate) committed: Option<StateEntry>,
+  /// Inline payload bytes for `committed` when stored directly inside `m/{key}`.
+  pub(crate) committed_data: Option<Vec<u8>>,
   /// Optional higher prepared entry awaiting commit proof.
   pub(crate) prepared: Option<StateEntry>,
+  /// Inline payload bytes for `prepared` when stored directly inside `m/{key}`.
+  pub(crate) prepared_data: Option<Vec<u8>>,
 }
 
 impl SlotState {
@@ -252,20 +261,33 @@ impl SlotState {
   }
 
   /// Records a verified prepared entry without ever altering `committed`.
-  pub(crate) fn with_prepare_exact(mut self, entry: StateEntry) -> Self {
+  pub(crate) fn with_prepare_exact(
+    mut self,
+    entry: StateEntry,
+    inline_data: Option<Vec<u8>>,
+  ) -> Self {
     self.prepared = Some(entry);
+    self.prepared_data = inline_data;
     self
   }
 
   /// Advances `committed` monotonically and drops any superseded `prepared` entry.
-  pub(crate) fn with_commit(mut self, entry: StateEntry) -> Self {
+  pub(crate) fn with_commit(mut self, entry: StateEntry, inline_data: Option<Vec<u8>>) -> Self {
     if self.committed.is_none_or(|cur| entry.ver > cur.ver) {
+      self.committed_data = inline_data.or_else(|| {
+        if self.prepared == Some(entry) {
+          self.prepared_data.take()
+        } else {
+          None
+        }
+      });
       self.committed = Some(entry);
     }
     if let (Some(c), Some(p)) = (self.committed, self.prepared)
       && (p.ver <= c.ver || p.ver.seq <= c.ver.seq)
     {
       self.prepared = None;
+      self.prepared_data = None;
     }
     self
   }
@@ -274,25 +296,56 @@ impl SlotState {
   pub(crate) fn clear_prepared_if(mut self, ver: WriteVer) -> Self {
     if self.prepared.is_some_and(|p| p.ver == ver) {
       self.prepared = None;
+      self.prepared_data = None;
     }
     self
   }
 
-  pub(crate) fn encode_into(&self, out: &mut [u8; MAX_SLOT_BYTES]) -> usize {
+  pub(crate) fn encode(&self) -> Vec<u8> {
     let mut flags = 0_u8;
+    let mut total = SLOT_HEADER_LEN;
+    let c_inline = if self.committed.is_some() {
+      flags |= FLAG_COMMITTED;
+      total += ENTRY_LEN;
+      self.committed_data.as_deref()
+    } else {
+      None
+    };
+    if let Some(data) = c_inline {
+      flags |= FLAG_COMMITTED_INLINE;
+      total += data.len();
+    }
+    let p_inline = if self.prepared.is_some() {
+      flags |= FLAG_PREPARED;
+      total += ENTRY_LEN;
+      self.prepared_data.as_deref()
+    } else {
+      None
+    };
+    if let Some(data) = p_inline {
+      flags |= FLAG_PREPARED_INLINE;
+      total += data.len();
+    }
+
+    let mut out = vec![0_u8; total];
+    out[0] = flags;
     let mut off = SLOT_HEADER_LEN;
     if let Some(c) = self.committed {
-      flags |= FLAG_COMMITTED;
       c.encode_into(&mut out[off..off + ENTRY_LEN]);
       off += ENTRY_LEN;
     }
     if let Some(p) = self.prepared {
-      flags |= FLAG_PREPARED;
       p.encode_into(&mut out[off..off + ENTRY_LEN]);
       off += ENTRY_LEN;
     }
-    out[0] = flags;
-    off
+    if let Some(data) = c_inline {
+      out[off..off + data.len()].copy_from_slice(data);
+      off += data.len();
+    }
+    if let Some(data) = p_inline {
+      out[off..off + data.len()].copy_from_slice(data);
+    }
+    out
   }
 
   pub(crate) fn decode(raw: &[u8]) -> ObjResult<Self> {
@@ -303,7 +356,7 @@ impl SlotState {
       });
     }
     let flags = raw[0];
-    if (flags & !(FLAG_COMMITTED | FLAG_PREPARED)) != 0 {
+    if (flags & !VALID_SLOT_FLAGS) != 0 {
       return Err(ObjErr::Corrupt {
         expected: 0,
         actual: u32::from(flags),
@@ -311,12 +364,19 @@ impl SlotState {
     }
     let has_c = (flags & FLAG_COMMITTED) != 0;
     let has_p = (flags & FLAG_PREPARED) != 0;
-    let expected_len =
-      SLOT_HEADER_LEN + usize::from(has_c) * ENTRY_LEN + usize::from(has_p) * ENTRY_LEN;
-    if raw.len() != expected_len {
+    let has_c_inline = (flags & FLAG_COMMITTED_INLINE) != 0;
+    let has_p_inline = (flags & FLAG_PREPARED_INLINE) != 0;
+    if (has_c_inline && !has_c) || (has_p_inline && !has_p) {
       return Err(ObjErr::Corrupt {
-        expected: expected_len as u32,
-        actual: raw.len() as u32,
+        expected: 0,
+        actual: u32::from(flags),
+      });
+    }
+    let hdr_len = SLOT_HEADER_LEN + usize::from(has_c) * ENTRY_LEN + usize::from(has_p) * ENTRY_LEN;
+    if raw.len() < hdr_len {
+      return Err(ObjErr::Corrupt {
+        expected: hdr_len as u32,
+        actual: len_u32(raw.len()),
       });
     }
     let mut off = SLOT_HEADER_LEN;
@@ -328,13 +388,85 @@ impl SlotState {
       None
     };
     let prepared = if has_p {
-      Some(StateEntry::decode(&raw[off..off + ENTRY_LEN])?)
+      let entry = StateEntry::decode(&raw[off..off + ENTRY_LEN])?;
+      off += ENTRY_LEN;
+      Some(entry)
     } else {
       None
     };
+
+    let c_inline_len = if has_c_inline {
+      let c = committed.ok_or(ObjErr::Corrupt {
+        expected: 0,
+        actual: u32::from(flags),
+      })?;
+      if c.kind != RecordKind::Live || c.size_byte > INLINE_META_MAX as u64 {
+        return Err(ObjErr::Corrupt {
+          expected: INLINE_META_MAX as u32,
+          actual: u32::try_from(c.size_byte).unwrap_or(u32::MAX),
+        });
+      }
+      c.size_byte as usize
+    } else {
+      0
+    };
+    let p_inline_len = if has_p_inline {
+      let p = prepared.ok_or(ObjErr::Corrupt {
+        expected: 0,
+        actual: u32::from(flags),
+      })?;
+      if p.kind != RecordKind::Live || p.size_byte > INLINE_META_MAX as u64 {
+        return Err(ObjErr::Corrupt {
+          expected: INLINE_META_MAX as u32,
+          actual: u32::try_from(p.size_byte).unwrap_or(u32::MAX),
+        });
+      }
+      p.size_byte as usize
+    } else {
+      0
+    };
+
+    let expected_len = hdr_len + c_inline_len + p_inline_len;
+    if raw.len() != expected_len {
+      return Err(ObjErr::Corrupt {
+        expected: len_u32(expected_len),
+        actual: len_u32(raw.len()),
+      });
+    }
+
+    let committed_data = if has_c_inline {
+      let bytes = &raw[off..off + c_inline_len];
+      committed
+        .ok_or(ObjErr::Corrupt {
+          expected: 0,
+          actual: u32::from(flags),
+        })?
+        .checksum
+        .verify(bytes)?;
+      off += c_inline_len;
+      Some(bytes.to_vec())
+    } else {
+      None
+    };
+    let prepared_data = if has_p_inline {
+      let bytes = &raw[off..off + p_inline_len];
+      prepared
+        .ok_or(ObjErr::Corrupt {
+          expected: 0,
+          actual: u32::from(flags),
+        })?
+        .checksum
+        .verify(bytes)?;
+      Some(bytes.to_vec())
+    } else {
+      None
+    };
+
     Ok(Self {
       committed,
+      committed_data,
       prepared,
+      prepared_data,
     })
   }
 }

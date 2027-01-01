@@ -8,7 +8,7 @@ use std::{
 };
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_wal_rep::{ReplicaNode, WalRepStore};
+use anydb_obj_wal_rep::{INLINE_META_MAX, ReplicaNode, WalRepStore};
 use anydb_spi_obj::{
   Checksum, DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore,
   ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit, UnsupportedPinned,
@@ -131,19 +131,25 @@ async fn if57_wal_rep_atomic_get_never_mixes_generation_across_100_rounds() {
   .unwrap();
 
   let key = ObjKey::parse("if57/wal-atomic").unwrap();
-  let same_payload = b"constant-content-new-version".to_vec();
+  let same_payload = vec![0x5A_u8; INLINE_META_MAX + 1];
 
   for round in 0..100_u32 {
     let mode = round % 3;
     let payload_a = if mode == 2 {
       same_payload.clone()
     } else {
-      format!("gen-a-{round:03}").into_bytes()
+      let mut buf = vec![b'a'; INLINE_META_MAX + 1];
+      let tag = format!("gen-a-{round:03}");
+      buf[..tag.len()].copy_from_slice(tag.as_bytes());
+      buf
     };
     let payload_b = if mode == 2 {
       same_payload.clone()
     } else {
-      format!("gen-b-{round:03}-longer").into_bytes()
+      let mut buf = vec![b'b'; INLINE_META_MAX + 16];
+      let tag = format!("gen-b-{round:03}-longer");
+      buf[..tag.len()].copy_from_slice(tag.as_bytes());
+      buf
     };
 
     let m_a = writer

@@ -6,10 +6,12 @@ use anydb_spi_obj::{DeleteCond, ListCursor, ListPageReq, ObjKey, ObjResult, ObjS
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  record::{SlotState, WriteVer, meta_key, parse_blob_key},
+  record::{StateEntry, WriteVer, meta_key, parse_blob_key},
   replica::WalRepStore,
   slot::read_slot_on,
 };
+
+type SlotVerPair = (Option<StateEntry>, Option<StateEntry>);
 
 const BLOB_LIST_PREFIX: &str = "d/";
 
@@ -91,7 +93,7 @@ struct ReplicaGcCtx<B> {
   deleted: usize,
   last_key: Option<String>,
   broke_early: bool,
-  slot_cache: HashMap<String, Option<SlotState>>,
+  slot_cache: HashMap<String, Option<SlotVerPair>>,
 }
 
 /// Per-replica pagination cursors and grace-period trackers kept separate from `WalRepState`.
@@ -198,15 +200,15 @@ impl WalGcState {
   }
 }
 
-fn slot_holds_ver(slot: Option<&SlotState>, ver: WriteVer) -> bool {
-  slot.is_some_and(|st| {
-    st.committed.is_some_and(|c| c.ver == ver) || st.prepared.is_some_and(|p| p.ver == ver)
+fn slot_holds_ver(slot: Option<&SlotVerPair>, ver: WriteVer) -> bool {
+  slot.is_some_and(|(committed, prepared)| {
+    committed.is_some_and(|c| c.ver == ver) || prepared.is_some_and(|p| p.ver == ver)
   })
 }
 
-fn is_locally_superseded(slot: Option<&SlotState>, ver: WriteVer) -> bool {
-  slot.is_some_and(|st| {
-    st.committed.is_some_and(|c| c.ver > ver) && st.prepared.is_none_or(|p| p.ver != ver)
+fn is_locally_superseded(slot: Option<&SlotVerPair>, ver: WriteVer) -> bool {
+  slot.is_some_and(|(committed, prepared)| {
+    committed.is_some_and(|c| c.ver > ver) && prepared.is_none_or(|p| p.ver != ver)
   })
 }
 
@@ -304,14 +306,14 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     rep_ctx: &mut ReplicaGcCtx<B>,
     logical_str: &str,
     mkey: &ObjKey,
-  ) -> Option<Option<SlotState>> {
+  ) -> Option<Option<SlotVerPair>> {
     if let Some(&cached) = rep_ctx.slot_cache.get(logical_str) {
       return Some(cached);
     }
     match read_slot_on(&rep_ctx.store, mkey).await {
       Ok(snap) => {
         self.record_replica_success(rep_ctx.rep_idx);
-        let slot = snap.map(|s| s.state);
+        let slot = snap.map(|s| (s.state.committed, s.state.prepared));
         rep_ctx.slot_cache.insert(logical_str.to_owned(), slot);
         Some(slot)
       }

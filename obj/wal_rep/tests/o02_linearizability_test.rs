@@ -9,7 +9,7 @@ use std::{
 };
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_wal_rep::{ReplicaNode, WalRepStore};
+use anydb_obj_wal_rep::{INLINE_META_MAX, ReplicaNode, WalRepStore};
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
   ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
@@ -330,15 +330,16 @@ async fn o02_slow_tail_does_not_block_confirmed_quorum() {
 #[hio::test]
 async fn o02_pagination_streaming_corrupt_fallback_and_cancel() {
   let (wal, stores) = make_fault_group(3);
-  // Corrupt blob reads on replica 0; reads must seamlessly verify and recover from healthy peers.
+  // Corrupt external blob reads on replica 0; reads must seamlessly verify and recover from healthy peers.
   let vec_key = ObjKey::parse("vec/123456789").unwrap();
+  let vec_payload = vec![b'7'; INLINE_META_MAX + 1];
   let meta = wal
-    .put(&vec_key, b"123456789", PutCond::if_absent())
+    .put(&vec_key, &vec_payload, PutCond::if_absent())
     .await
     .unwrap();
-  assert_eq!(meta.checksum, Checksum::crc32c(b"123456789"));
+  assert_eq!(meta.checksum, Checksum::crc32c(&vec_payload));
   stores[0].set_corrupt_gets(true);
-  assert_eq!(wal.get(&vec_key).await.unwrap().data, b"123456789");
+  assert_eq!(wal.get(&vec_key).await.unwrap().data, vec_payload);
   stores[0].set_corrupt_gets(false);
 
   // Mid-stream cancellation publishes zero metadata.

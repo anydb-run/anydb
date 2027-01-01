@@ -5,7 +5,7 @@ use core::error::Error;
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_wal_rep::{ReplicaNode, WalGcCfg, WalRepStore};
+use anydb_obj_wal_rep::{INLINE_META_MAX, ReplicaNode, WalGcCfg, WalRepStore};
 use anydb_spi_obj::{
   ChecksumAlg, CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
   ObjResult, ObjStore, PutCond, RangeSpec, StreamClass,
@@ -89,7 +89,7 @@ async fn run_compact_slot_and_flags() -> TestResult<Vec<(u64, u64)>> {
     cond.high_entropy_hint = high_entropy;
 
     let payload = format!("payload-{idx}");
-    let meta = wal.put(&key, payload.as_bytes(), cond).await?;
+    let meta = wal.put(&key, payload.as_bytes(), cond.clone()).await?;
     assert_eq!(meta.codec, codec);
     assert_eq!(meta.stream_class, stream_class);
     assert_eq!(meta.high_entropy_hint, high_entropy);
@@ -101,13 +101,28 @@ async fn run_compact_slot_and_flags() -> TestResult<Vec<(u64, u64)>> {
     assert_eq!(head_meta.high_entropy_hint, high_entropy);
     assert_eq!(head_meta.checksum.alg, alg);
 
-    // Single committed StateEntry fits inside 1B slot header + <= 53B wire entry = <= 54B.
+    // Inline small payload sits directly in m/{key}: 1B header + <= 53B entry + payload.
     let mkey = ObjKey::parse(&format!("m/{}", key.as_str()))?;
     let raw_meta = backing[0].head(&mkey).await?;
     assert!(
-      raw_meta.size_byte <= 54,
-      "single committed slot must stay <= 54B (1B header + <= 53B entry), got {}B",
+      raw_meta.size_byte <= 54 + payload.len() as u64,
+      "single inline committed slot must stay <= {}B, got {}B",
+      54 + payload.len(),
       raw_meta.size_byte
+    );
+
+    // External (> INLINE_META_MAX) StateEntry fits inside 1B slot header + <= 53B wire entry = <= 54B.
+    let ext_payload = vec![0x33_u8; INLINE_META_MAX + 1];
+    let ext_meta = wal.put(&key, &ext_payload, cond).await?;
+    assert_eq!(ext_meta.codec, codec);
+    assert_eq!(ext_meta.stream_class, stream_class);
+    assert_eq!(ext_meta.high_entropy_hint, high_entropy);
+    assert_eq!(ext_meta.checksum.alg, alg);
+    let ext_slot_meta = backing[0].head(&mkey).await?;
+    assert!(
+      ext_slot_meta.size_byte <= 54,
+      "single external committed slot must stay <= 54B (1B header + <= 53B entry), got {}B",
+      ext_slot_meta.size_byte
     );
 
     // Tombstone round-trip preserves packed Tombstone bit cleanly.
@@ -119,7 +134,7 @@ async fn run_compact_slot_and_flags() -> TestResult<Vec<(u64, u64)>> {
       "tombstone slot must stay <= 54B, got {}B",
       tomb_meta.size_byte
     );
-    slot_sizes.push((raw_meta.size_byte, tomb_meta.size_byte));
+    slot_sizes.push((ext_slot_meta.size_byte, tomb_meta.size_byte));
   }
   Ok(slot_sizes)
 }
@@ -159,16 +174,23 @@ async fn run_monotonic_blob_key_order() -> TestResult<Vec<String>> {
     u64::MAX,
   ];
 
+  let make_ext_body = |ep: u64, sub: usize| -> Vec<u8> {
+    let mut body = vec![b'x'; INLINE_META_MAX + 1];
+    let hdr = format!("ep-{ep}-sub-{sub}");
+    body[..hdr.len()].copy_from_slice(hdr.as_bytes());
+    body
+  };
+
   for &ep in &epochs {
     // Write two consecutive sequences inside each epoch to exercise both epoch and seq increments.
     for sub in 0..2 {
-      let body = format!("ep-{ep}-sub-{sub}");
+      let body = make_ext_body(ep, sub);
       let cond = if ep == 0 {
         PutCond::overwrite()
       } else {
         PutCond::fence("df1_19", Epoch(ep))
       };
-      wal.put(&key, body.as_bytes(), cond).await?;
+      wal.put(&key, &body, cond).await?;
     }
   }
 
@@ -214,10 +236,7 @@ async fn run_monotonic_blob_key_order() -> TestResult<Vec<String>> {
         .all(|m| m.key.as_str() == latest_key.as_str())
     );
   }
-  assert_eq!(
-    wal.get(&key).await?.data,
-    format!("ep-{}-sub-1", u64::MAX).as_bytes()
-  );
+  assert_eq!(wal.get(&key).await?.data, make_ext_body(u64::MAX, 1));
   Ok(listed_keys)
 }
 

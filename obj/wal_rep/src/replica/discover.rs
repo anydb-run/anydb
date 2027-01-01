@@ -415,14 +415,18 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     let mut max_seq = 0_u64;
     let mut max_epoch = Epoch(0);
     let mut best_committed: Option<StateEntry> = None;
-    for (_, slot_opt) in &responses {
+    let mut best_committed_data: Option<Vec<u8>> = None;
+    for (_, slot_opt) in &mut responses {
       if let Some(slot) = slot_opt {
         max_seq = max_seq.max(slot.max_seq());
         max_epoch = max_epoch.max(slot.max_epoch());
-        if let Some(c) = slot.committed
-          && best_committed.is_none_or(|cur| c.ver > cur.ver)
-        {
-          best_committed = Some(c);
+        if let Some(c) = slot.committed {
+          if best_committed.is_none_or(|cur| c.ver > cur.ver) {
+            best_committed = Some(c);
+            best_committed_data = slot.committed_data.take();
+          } else if best_committed == Some(c) && best_committed_data.is_none() {
+            best_committed_data = slot.committed_data.take();
+          }
         }
       }
     }
@@ -447,6 +451,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       max_seq,
       max_epoch,
       best_committed,
+      best_committed_data,
       committed_holders,
       lagging,
     })

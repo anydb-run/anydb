@@ -14,7 +14,7 @@ mod stream_page;
 use anydb_spi_obj::{ObjErr, ObjKey, ObjResult, ObjStore};
 pub use gc::{WalGcCfg, WalGcStats};
 pub(crate) use hio_ctrl::pin_inline_slots;
-pub use record::WriteVer;
+pub use record::{INLINE_META_MAX, WriteVer};
 use record::{RecordKind, blob_key, meta_key};
 pub use replica::{ReplicaNode, WalRepStore};
 use slot::read_slot_on;
@@ -56,10 +56,14 @@ pub async fn probe_replica<B: ObjStore>(store: &B, key: &ObjKey) -> ObjResult<Re
   if ver.seq == 0 || ver.writer_id == 0 {
     return Err(ObjErr::Protocol("invalid committed replica version".into()));
   }
-  let data = match store.get(&blob_key(key, ver)?).await {
-    Ok(obj) => obj.data,
-    Err(ObjErr::NotFound) => return Ok(ReplicaProbe::Unresolved),
-    Err(err) => return Err(err),
+  let data = if let Some(inline) = slot.state.committed_data {
+    inline
+  } else {
+    match store.get(&blob_key(key, ver)?).await {
+      Ok(obj) => obj.data,
+      Err(ObjErr::NotFound) => return Ok(ReplicaProbe::Unresolved),
+      Err(err) => return Err(err),
+    }
   };
   if data.len() as u64 != entry.size_byte {
     return Err(ObjErr::Protocol("replica payload size mismatch".into()));

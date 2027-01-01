@@ -7,7 +7,7 @@ use hio_ctrl::cas_backoff_wait;
 
 use crate::{
   quorum::{RaceBudgetOutcome, race_slice_budget},
-  record::{MAX_SLOT_BYTES, RecordKind, SlotState, StateEntry, WriteVer, blob_key},
+  record::{RecordKind, SlotState, StateEntry, WriteVer, blob_key},
   replica::{RepairOutcome, SlotSnapshot, WalRepStore},
 };
 
@@ -142,9 +142,11 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     target: &SlotTarget<'_, B>,
     entry: StateEntry,
     holder_li: &[usize],
+    inline_data: Option<&[u8]>,
   ) -> ObjResult<()> {
+    let is_inline = inline_data.is_some();
     let outcome = self
-      .repair_committed(target.key, entry, holder_li, None)
+      .repair_committed(target.key, entry, holder_li, inline_data, is_inline)
       .await?;
     if !holder_li.contains(&target.rep_idx) {
       if matches!(outcome, RepairOutcome::Superseded(_))
@@ -154,7 +156,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       {
         return Ok(());
       }
-      if entry.kind == RecordKind::Live {
+      if entry.kind == RecordKind::Live && !is_inline {
         let bkey = blob_key(target.key, entry.ver)?;
         if matches!(target.store.head(&bkey).await, Err(ObjErr::NotFound)) {
           let payload = self
@@ -178,7 +180,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           }
         }
       }
-      match repair_slot_on(target.store, target.mkey, entry).await? {
+      match repair_slot_on(target.store, target.mkey, entry, inline_data).await? {
         SlotRepair::Confirmed | SlotRepair::Superseded(_) => {}
         SlotRepair::Unconfirmed => {
           return Err(ObjErr::UnresolvedPrepare(
@@ -204,22 +206,19 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       if let Some(c) = snap.state.committed
         && c.ver >= p_ver
       {
-        Box::pin(self.finish_commit_on_replica(target, c, &[peer.rep_idx])).await?;
+        let c_data = snap.state.committed_data.clone();
+        Box::pin(self.finish_commit_on_replica(target, c, &[peer.rep_idx], c_data.as_deref()))
+          .await?;
         return Ok(ProbeOutcome::Committed);
       }
       if snap.state.prepared.is_none_or(|rp| rp.ver != p_ver) {
         return Ok(ProbeOutcome::Cleared);
       }
       let cleared = snap.state.clear_prepared_if(p_ver);
-      let mut buf = [0_u8; MAX_SLOT_BYTES];
-      let len = cleared.encode_into(&mut buf);
+      let buf = cleared.encode();
       match peer
         .store
-        .put(
-          target.mkey,
-          &buf[..len],
-          slot_put_cond(cond, Some(snap.slot_ver)),
-        )
+        .put(target.mkey, &buf, slot_put_cond(cond, Some(snap.slot_ver)))
         .await
       {
         Ok(_) => return Ok(ProbeOutcome::Cleared),
@@ -382,13 +381,18 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     }
 
     let mut best_c: Option<StateEntry> = None;
+    let mut best_data: Option<Vec<u8>> = None;
     for ps in &snap_li {
       if let Some(snap) = &ps.snap
         && let Some(c) = snap.state.committed
         && c.ver >= p_ver
-        && best_c.is_none_or(|cur| c.ver > cur.ver)
       {
-        best_c = Some(c);
+        if best_c.is_none_or(|cur| c.ver > cur.ver) {
+          best_c = Some(c);
+          best_data = snap.state.committed_data.clone();
+        } else if best_c == Some(c) && best_data.is_none() {
+          best_data = snap.state.committed_data.clone();
+        }
       }
     }
 
@@ -403,7 +407,8 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         })
         .map(|ps| ps.rep_idx)
         .collect();
-      Box::pin(self.finish_commit_on_replica(target, best, &holder_li)).await?;
+      Box::pin(self.finish_commit_on_replica(target, best, &holder_li, best_data.as_deref()))
+        .await?;
       return Ok(ProbeOutcome::Committed);
     }
 
@@ -459,6 +464,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     target: SlotTarget<'_, B>,
     cond: &PutCond,
     entry: StateEntry,
+    inline_data: Option<&[u8]>,
   ) -> ObjResult<SlotState> {
     for attempt in 0..MAX_SLOT_CAS_RETRY {
       let snap = read_slot_on(target.store, target.mkey).await?;
@@ -476,7 +482,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         });
       }
       check_prepare_precond(&cur, cond)?;
-      if cur.prepared == Some(entry) {
+      if cur.prepared == Some(entry) && cur.prepared_data.as_deref() == inline_data {
         return Ok(cur);
       }
       if let Some(c) = cur.committed
@@ -504,12 +510,11 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           continue;
         }
       }
-      let next = cur.with_prepare_exact(entry);
-      let mut buf = [0_u8; MAX_SLOT_BYTES];
-      let len = next.encode_into(&mut buf);
+      let next = cur.with_prepare_exact(entry, inline_data.map(<[u8]>::to_vec));
+      let buf = next.encode();
       match target
         .store
-        .put(target.mkey, &buf[..len], slot_put_cond(cond, slot_ver))
+        .put(target.mkey, &buf, slot_put_cond(cond, slot_ver))
         .await
       {
         Ok(_) => return Ok(next),
@@ -560,11 +565,10 @@ pub(crate) async fn commit_slot_on<B: ObjStore>(
         actual: c.ver.seq,
       });
     }
-    let next = cur.with_commit(entry);
-    let mut buf = [0_u8; MAX_SLOT_BYTES];
-    let len = next.encode_into(&mut buf);
+    let next = cur.with_commit(entry, None);
+    let buf = next.encode();
     match store
-      .put(mkey, &buf[..len], slot_put_cond(cond, Some(snap.slot_ver)))
+      .put(mkey, &buf, slot_put_cond(cond, Some(snap.slot_ver)))
       .await
     {
       Ok(_) => return Ok(next),
@@ -593,6 +597,7 @@ pub(crate) async fn repair_slot_on<B: ObjStore>(
   store: &B,
   mkey: &ObjKey,
   entry: StateEntry,
+  inline_data: Option<&[u8]>,
 ) -> ObjResult<SlotRepair> {
   for attempt in 0..MAX_SLOT_CAS_RETRY {
     let snap = read_slot_on(store, mkey).await?;
@@ -600,7 +605,10 @@ pub(crate) async fn repair_slot_on<B: ObjStore>(
       Some(s) => (s.state, Some(s.slot_ver)),
       None => (SlotState::default(), None),
     };
-    if cur.committed == Some(entry) && cur.prepared.is_none_or(|p| p.ver > entry.ver) {
+    if cur.committed == Some(entry)
+      && (inline_data.is_none() || cur.committed_data.as_deref() == inline_data)
+      && cur.prepared.is_none_or(|p| p.ver > entry.ver)
+    {
       return Ok(SlotRepair::Confirmed);
     }
     if let Some(c) = cur.committed
@@ -608,15 +616,10 @@ pub(crate) async fn repair_slot_on<B: ObjStore>(
     {
       return Ok(SlotRepair::Superseded(c));
     }
-    let next = cur.with_commit(entry);
-    let mut buf = [0_u8; MAX_SLOT_BYTES];
-    let len = next.encode_into(&mut buf);
+    let next = cur.with_commit(entry, inline_data.map(<[u8]>::to_vec));
+    let buf = next.encode();
     match store
-      .put(
-        mkey,
-        &buf[..len],
-        slot_put_cond(&PutCond::overwrite(), slot_ver),
-      )
+      .put(mkey, &buf, slot_put_cond(&PutCond::overwrite(), slot_ver))
       .await
     {
       Ok(_) => return Ok(SlotRepair::Confirmed),
@@ -642,16 +645,15 @@ pub(crate) async fn clear_prepared_on<B: ObjStore>(
       Ok(None) => return true,
       Ok(Some(snap)) => {
         let committed_matches = snap.state.committed.is_some_and(|c| c.ver == ver);
-        let next = snap.state.clear_prepared_if(ver);
+        let next = snap.state.clone().clear_prepared_if(ver);
         if next == snap.state {
           return !committed_matches;
         }
-        let mut buf = [0_u8; MAX_SLOT_BYTES];
-        let len = next.encode_into(&mut buf);
+        let buf = next.encode();
         match store
           .put(
             mkey,
-            &buf[..len],
+            &buf,
             PutCond::if_version(snap.slot_ver).with_codec(CodecKind::Raw),
           )
           .await

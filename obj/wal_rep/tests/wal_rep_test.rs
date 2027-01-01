@@ -9,7 +9,7 @@ use std::{
 };
 
 use anydb_mock_obj::{MemObjStore, conformance::verify_obj_store};
-use anydb_obj_wal_rep::{ReplicaNode, ReplicaProbe, WalRepStore, probe_replica};
+use anydb_obj_wal_rep::{INLINE_META_MAX, ReplicaNode, ReplicaProbe, WalRepStore, probe_replica};
 use anydb_spi_obj::{
   Checksum, DeleteCond, ListPageReq, ObjData, ObjErr, ObjKey, ObjResult, ObjStore, ObjStreamStore,
   PutCond, RangeSpec, ReadPageReq, StreamGetReq, StreamPutInit,
@@ -301,11 +301,20 @@ async fn r2l5_08_attempt_seq_preserves_distinct_writer_id_namespace() {
   let w1 = WalRepStore::with_writer_id(make_nodes(), 1).unwrap();
   let w2 = WalRepStore::with_writer_id(make_nodes(), 2).unwrap();
   let key = ObjKey::parse("r2l5_08/writer-seq").unwrap();
+  let ext = |tag: &str| {
+    let mut buf = vec![b'.'; INLINE_META_MAX + 1];
+    buf[..tag.len()].copy_from_slice(tag.as_bytes());
+    buf
+  };
+  let p_w1_a0 = ext("w1-a0");
+  let p_w1_a1 = ext("w1-a1");
+  let p_w2_a0 = ext("w2-a0");
+  let p_w2_a1 = ext("w2-a1");
 
-  w1.put(&key, b"w1-a0", PutCond::overwrite()).await.unwrap();
-  w1.put(&key, b"w1-a1", PutCond::overwrite()).await.unwrap();
-  w2.put(&key, b"w2-a0", PutCond::overwrite()).await.unwrap();
-  w2.put(&key, b"w2-a1", PutCond::overwrite()).await.unwrap();
+  w1.put(&key, &p_w1_a0, PutCond::overwrite()).await.unwrap();
+  w1.put(&key, &p_w1_a1, PutCond::overwrite()).await.unwrap();
+  w2.put(&key, &p_w2_a0, PutCond::overwrite()).await.unwrap();
+  w2.put(&key, &p_w2_a1, PutCond::overwrite()).await.unwrap();
 
   let page = backing[0]
     .list_page(&ListPageReq::prefix("d/", 64))
@@ -331,16 +340,8 @@ async fn r2l5_08_attempt_seq_preserves_distinct_writer_id_namespace() {
     payloads.push(backing[0].get(&meta.key).await.unwrap().data);
   }
   payloads.sort();
-  assert_eq!(
-    payloads,
-    vec![
-      b"w1-a0".to_vec(),
-      b"w1-a1".to_vec(),
-      b"w2-a0".to_vec(),
-      b"w2-a1".to_vec(),
-    ]
-  );
-  assert_eq!(w1.get(&key).await.unwrap().data, b"w2-a1");
+  assert_eq!(payloads, vec![p_w1_a0, p_w1_a1, p_w2_a0, p_w2_a1]);
+  assert_eq!(w1.get(&key).await.unwrap().data, p_w2_a1);
 }
 
 #[hio::test]
@@ -418,7 +419,7 @@ async fn st1_01_quorum_scan_batches_slot_and_payload_reads() -> ObjResult<()> {
     reps.iter().map(|r| r.scan_cnt.get()).sum::<usize>(),
     wal.quorum()
   );
-  assert_eq!(reps.iter().map(|r| r.batch_cnt.get()).sum::<usize>(), 1);
+  assert_eq!(reps.iter().map(|r| r.batch_cnt.get()).sum::<usize>(), 0);
   assert!(reps.iter().all(|r| r.get_cnt.get() == 0));
   Ok(())
 }
@@ -481,7 +482,7 @@ async fn st1_01_returning_replica_does_not_trigger_redundant_per_key_repair() ->
   assert_eq!(page.item_li, expected);
   assert!(reps.iter().all(|r| r.get_cnt.get() == 0));
   assert!(reps.iter().all(|r| r.scan_cnt.get() == 1));
-  assert_eq!(reps.iter().map(|r| r.batch_cnt.get()).sum::<usize>(), 1);
+  assert_eq!(reps.iter().map(|r| r.batch_cnt.get()).sum::<usize>(), 0);
   Ok(())
 }
 

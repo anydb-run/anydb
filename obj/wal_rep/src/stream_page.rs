@@ -22,7 +22,7 @@ use crate::{
   pin_inline_slots,
   quorum::{INLINE_QUORUM_SLOTS, pick_higher_stale, race_slice},
   record::{RecordKind, StateEntry, blob_key, meta_key, meta_prefix, strip_meta_key},
-  replica::{WalRepStore, next_write_ver},
+  replica::{PayloadWrite, WalRepStore, next_write_ver},
   slot::read_slot_on,
 };
 
@@ -573,7 +573,13 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
           stream_class: init.cond.stream_class,
         };
         self
-          .prepare_and_commit_meta(&init.key, &init.cond, entry, None, Some(verified))
+          .prepare_and_commit_meta(
+            &init.key,
+            &init.cond,
+            entry,
+            PayloadWrite::None,
+            Some(verified),
+          )
           .await?;
         Ok(entry.into_meta(init.key))
       })
@@ -595,17 +601,37 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
       if best.kind == RecordKind::Tombstone {
         if disc.committed_holders.len() < self.quorum() {
           self
-            .repair_committed(&req.key, best, &disc.committed_holders, None)
+            .repair_committed(&req.key, best, &disc.committed_holders, None, false)
             .await?;
         }
         return Err(ObjErr::NotFound);
       }
-      if let Some(range) = req.range {
-        let _ = range.resolve(best.size_byte)?;
+      let resolved_range = match req.range {
+        Some(range) => Some(range.resolve(best.size_byte)?),
+        None => None,
+      };
+      if let Some(inline) = disc.best_committed_data {
+        if inline.len() as u64 != best.size_byte {
+          return Err(ObjErr::Protocol("wal inline payload size mismatch".into()));
+        }
+        best.checksum.verify(&inline)?;
+        if disc.committed_holders.len() < self.quorum() {
+          self
+            .repair_committed(&req.key, best, &disc.committed_holders, Some(&inline), true)
+            .await?;
+        }
+        let (start, end) = match resolved_range {
+          Some((s, e)) => (s as usize, e as usize),
+          None => (0, inline.len()),
+        };
+        for chunk in inline[start..end].chunks(req.chunk_byte) {
+          on_chunk(chunk.to_vec()).await?;
+        }
+        return Ok((end - start) as u64);
       }
       if disc.committed_holders.len() < self.quorum()
         && let Err(err) = self
-          .repair_committed(&req.key, best, &disc.committed_holders, None)
+          .repair_committed(&req.key, best, &disc.committed_holders, None, false)
           .await
       {
         if matches!(err, ObjErr::QuorumUnavailable(_) | ObjErr::NotFound)

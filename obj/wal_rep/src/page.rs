@@ -1,6 +1,6 @@
 //! Ordered catalog scans over versioned quorum slots and immutable payload batches.
 
-use std::{collections::BTreeMap, ops::ControlFlow, slice, time::Duration};
+use std::{collections::BTreeMap, ops::ControlFlow, slice};
 
 use anydb_spi_obj::{
   ListCursor, ListPageReq, ObjData, ObjErr, ObjKey, ObjResult, ObjStore, PageBudget, ReadPage,
@@ -52,6 +52,7 @@ async fn slot_page(
 #[derive(Default)]
 struct Vote {
   best: Option<StateEntry>,
+  best_data: Option<Vec<u8>>,
   holder_li: Vec<usize>,
   prepared: Option<StateEntry>,
 }
@@ -68,13 +69,24 @@ impl Vote {
     };
     if self.best.is_none_or(|best| entry.ver > best.ver) {
       self.best = Some(entry);
+      self.best_data = slot.committed_data;
       self.holder_li.clear();
-    }
-    if self.best.is_some_and(|best| entry.ver == best.ver) {
+      self.holder_li.push(replica);
+    } else if self.best.is_some_and(|best| entry.ver == best.ver) {
       if self.best != Some(entry) {
         return Err(ObjErr::Protocol(
           "conflicting committed replica records".into(),
         ));
+      }
+      if let (Some(existing), Some(incoming)) = (&self.best_data, &slot.committed_data)
+        && existing != incoming
+      {
+        return Err(ObjErr::Protocol(
+          "conflicting committed inline replica payloads".into(),
+        ));
+      }
+      if self.best_data.is_none() && slot.committed_data.is_some() {
+        self.best_data = slot.committed_data;
       }
       self.holder_li.push(replica);
     }
@@ -93,6 +105,7 @@ struct Pending {
   entry: StateEntry,
   holder_li: Vec<usize>,
   data: Option<Vec<u8>>,
+  is_inline: bool,
 }
 
 // Each response is a subset in request order. A missing or damaged blob on one
@@ -101,15 +114,18 @@ async fn read_payload<B: ObjStore + Clone>(
   wal: &WalRepStore<B>,
   online: &[(usize, B)],
   keys: &[ObjKey],
+  external_idx: &[usize],
   pending: &mut [Pending],
-  budget: Duration,
 ) -> ObjResult<()> {
   if keys.is_empty() {
     return Ok(());
   }
-  let primary = online
-    .iter()
-    .find(|(idx, _)| pending.iter().all(|p| p.holder_li.contains(idx)));
+  let budget = wal.resolve_budget();
+  let primary = online.iter().find(|(idx, _)| {
+    external_idx
+      .iter()
+      .all(|&pi| pending[pi].holder_li.contains(idx))
+  });
   let mut remaining = keys.len();
   let mut accept = |wal: &WalRepStore<B>, rep_idx: usize, res: ObjResult<ReadPage>| {
     wal.record_replica_outcome(rep_idx, &res);
@@ -121,7 +137,10 @@ async fn read_payload<B: ObjStore + Clone>(
         while pos < keys.len() && keys[pos] != row.meta.key {
           pos += 1;
         }
-        let Some(target) = pending.get_mut(pos) else {
+        let Some(&pend_idx) = external_idx.get(pos) else {
+          break;
+        };
+        let Some(target) = pending.get_mut(pend_idx) else {
           break;
         };
         if target.data.is_none()
@@ -265,6 +284,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     let mut budget = PageBudget::default();
     let mut pending = Vec::with_capacity(limit);
     let mut keys = Vec::with_capacity(limit);
+    let mut external_idx = Vec::with_capacity(limit);
     let more = 'scan: loop {
       let page_li = self.slot_quorum(&online, &scan).await?;
       let all_replicas = page_li.len() == self.replica_cnt();
@@ -285,21 +305,23 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         }
       }
       for (key, vote) in votes {
-        let (mut entry, mut holder_li) = if !all_replicas && vote.unresolved() {
+        let (mut entry, mut inline_data, mut holder_li) = if !all_replicas && vote.unresolved() {
           let disc = self.discover_quorum(&key).await?;
           online_dirty = true;
           let Some(entry) = disc.best_committed else {
             continue;
           };
-          (entry, disc.committed_holders)
+          (entry, disc.best_committed_data, disc.committed_holders)
         } else {
           let Some(entry) = vote.best else { continue };
-          (entry, vote.holder_li)
+          (entry, vote.best_data, vote.holder_li)
         };
         if entry.kind == RecordKind::Tombstone
           && holder_li.len() < quorum
           && matches!(
-            self.repair_committed(&key, entry, &holder_li, None).await?,
+            self
+              .repair_committed(&key, entry, &holder_li, None, false)
+              .await?,
             RepairOutcome::Superseded(_)
           )
         {
@@ -311,9 +333,13 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
             continue;
           };
           entry = cur;
+          inline_data = disc.best_committed_data;
           holder_li = disc.committed_holders;
           if entry.kind == RecordKind::Tombstone && holder_li.len() < quorum {
-            match self.repair_committed(&key, entry, &holder_li, None).await? {
+            match self
+              .repair_committed(&key, entry, &holder_li, None, false)
+              .await?
+            {
               RepairOutcome::Confirmed | RepairOutcome::Superseded(_) => {}
             }
           }
@@ -331,17 +357,36 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         if pending.len() == limit {
           break 'scan true;
         }
-        let blob = blob_key(&key, entry.ver)?;
-        if !budget.reserve(&blob, entry.size_byte)? {
-          break 'scan true;
+        if let Some(bytes) = inline_data {
+          if bytes.len() as u64 != entry.size_byte {
+            return Err(ObjErr::Protocol("wal inline payload size mismatch".into()));
+          }
+          entry.checksum.verify(&bytes)?;
+          if !budget.reserve(&key, entry.size_byte)? {
+            break 'scan true;
+          }
+          pending.push(Pending {
+            key,
+            entry,
+            holder_li,
+            data: Some(bytes),
+            is_inline: true,
+          });
+        } else {
+          let blob = blob_key(&key, entry.ver)?;
+          if !budget.reserve(&blob, entry.size_byte)? {
+            break 'scan true;
+          }
+          keys.push(blob);
+          external_idx.push(pending.len());
+          pending.push(Pending {
+            key,
+            entry,
+            holder_li,
+            data: None,
+            is_inline: false,
+          });
         }
-        keys.push(blob);
-        pending.push(Pending {
-          key,
-          entry,
-          holder_li,
-          data: None,
-        });
       }
       let Some(cursor) = upper else { break false };
       if pending.len() == limit {
@@ -357,7 +402,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         online = refreshed;
       }
     }
-    read_payload(self, &online, &keys, &mut pending, self.resolve_budget()).await?;
+    read_payload(self, &online, &keys, &external_idx, &mut pending).await?;
     for row in pending {
       let data = row
         .data
@@ -366,7 +411,13 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         // If a concurrent write superseded `row.entry`, keep the already-verified payload
         // from this scan's linearization point without overwriting the newer slot.
         match self
-          .repair_committed(&row.key, row.entry, &row.holder_li, Some(&data))
+          .repair_committed(
+            &row.key,
+            row.entry,
+            &row.holder_li,
+            Some(&data),
+            row.is_inline,
+          )
           .await?
         {
           RepairOutcome::Confirmed | RepairOutcome::Superseded(_) => {}

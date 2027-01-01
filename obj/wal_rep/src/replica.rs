@@ -31,6 +31,7 @@ struct RepairCtx<'a> {
   bkey: &'a ObjKey,
   entry: StateEntry,
   data: Option<&'a [u8]>,
+  is_inline: bool,
   quorum: usize,
   need_quorum: bool,
   reserve_targets: usize,
@@ -93,6 +94,7 @@ pub(crate) struct DiscoverRes {
   pub(crate) max_seq: u64,
   pub(crate) max_epoch: Epoch,
   pub(crate) best_committed: Option<StateEntry>,
+  pub(crate) best_committed_data: Option<Vec<u8>>,
   pub(crate) committed_holders: Vec<usize>,
   pub(crate) lagging: Vec<usize>,
 }
@@ -366,9 +368,16 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     let disc = self.discover_quorum(key).await?;
     if let Some(entry) = disc.best_committed {
       let budget = self.resolve_budget().max(Duration::from_millis(250));
+      let is_inline = disc.best_committed_data.is_some();
       let _ = timeout(
         budget,
-        self.repair_committed(key, entry, &disc.committed_holders, None),
+        self.repair_committed(
+          key,
+          entry,
+          &disc.committed_holders,
+          disc.best_committed_data.as_deref(),
+          is_inline,
+        ),
       )
       .await;
     }
@@ -391,8 +400,9 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         let bkey = ctx.bkey;
         let entry = ctx.entry;
         let data = ctx.data;
+        let is_inline = ctx.is_inline;
         async move {
-          if let Some(bytes) = data {
+          if !is_inline && let Some(bytes) = data {
             match store
               .put(bkey, bytes, PutCond::if_absent().with_codec(CodecKind::Raw))
               .await
@@ -405,7 +415,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
               Err(err) => return Err(err),
             }
           }
-          repair_slot_on(store, mkey, entry).await
+          repair_slot_on(store, mkey, entry, is_inline.then_some(data).flatten()).await
         }
       },
       |idx, r| {
@@ -442,6 +452,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     entry: StateEntry,
     holders: &[usize],
     payload: Option<&[u8]>,
+    is_inline: bool,
   ) -> ObjResult<RepairOutcome> {
     let snap = self.snapshot_online_meta();
     let (quorum, online, skipped_cooled) = (snap.quorum, snap.online, snap.skipped_cooled);
@@ -475,7 +486,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         "wal quorum unreachable for repair",
       ));
     }
-    let fetched_payload = if entry.kind == RecordKind::Live && payload.is_none() {
+    let fetched_payload = if entry.kind == RecordKind::Live && payload.is_none() && !is_inline {
       Some(self.fetch_verified_blob(key, entry, holders).await?)
     } else {
       None
@@ -493,6 +504,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       bkey: &bkey,
       entry,
       data,
+      is_inline,
       quorum,
       need_quorum,
       reserve_targets: cooled.len(),

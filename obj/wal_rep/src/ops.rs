@@ -12,8 +12,8 @@ use ihash::hash64;
 
 use crate::{
   quorum::{pick_higher_stale, race_slice},
-  record::{RecordKind, StateEntry, blob_key, meta_key},
-  replica::{DiscoverRes, WalRepStore, next_write_ver},
+  record::{INLINE_META_MAX, RecordKind, StateEntry, blob_key, meta_key},
+  replica::{DiscoverRes, PayloadWrite, WalRepStore, next_write_ver},
 };
 
 /// Bounded convergence attempts for unconditional deletes racing with concurrent writers.
@@ -109,8 +109,15 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     if let Some(best) = disc.best_committed
       && disc.committed_holders.len() < self.quorum()
     {
+      let is_inline = disc.best_committed_data.is_some();
       self
-        .repair_committed(key, best, &disc.committed_holders, None)
+        .repair_committed(
+          key,
+          best,
+          &disc.committed_holders,
+          disc.best_committed_data.as_deref(),
+          is_inline,
+        )
         .await?;
     }
     match cond.match_cond {
@@ -166,7 +173,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
             self.verify_fence_quorum(key, cond.fence.as_ref()).await?;
             if disc.committed_holders.len() < self.quorum() {
               self
-                .repair_committed(key, best, &disc.committed_holders, None)
+                .repair_committed(key, best, &disc.committed_holders, None, false)
                 .await?;
             }
             return Ok(false);
@@ -174,8 +181,15 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           if expected_version.is_some_and(|want| best.ver.seq != want) {
             self.verify_fence_quorum(key, cond.fence.as_ref()).await?;
             if disc.committed_holders.len() < self.quorum() {
+              let is_inline = disc.best_committed_data.is_some();
               self
-                .repair_committed(key, best, &disc.committed_holders, None)
+                .repair_committed(
+                  key,
+                  best,
+                  &disc.committed_holders,
+                  disc.best_committed_data.as_deref(),
+                  is_inline,
+                )
                 .await?;
             }
             return Ok(false);
@@ -196,7 +210,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
             stream_class: best.stream_class,
           };
           match self
-            .prepare_and_commit_meta(key, &tomb_cond, tomb, None, None)
+            .prepare_and_commit_meta(key, &tomb_cond, tomb, PayloadWrite::None, None)
             .await
           {
             Ok(()) => return Ok(true),
@@ -254,8 +268,13 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
             high_entropy_hint: cond.high_entropy_hint,
             stream_class: cond.stream_class,
           };
+          let payload = if data.len() <= INLINE_META_MAX {
+            PayloadWrite::Inline(data)
+          } else {
+            PayloadWrite::External(data)
+          };
           self
-            .prepare_and_commit_meta(key, &cond, entry, Some(data), None)
+            .prepare_and_commit_meta(key, &cond, entry, payload, None)
             .await?;
           Ok(entry.into_meta(key.clone()))
         })
@@ -275,10 +294,25 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
         if best.kind == RecordKind::Tombstone {
           if disc.committed_holders.len() < self.quorum() {
             self
-              .repair_committed(key, best, &disc.committed_holders, None)
+              .repair_committed(key, best, &disc.committed_holders, None, false)
               .await?;
           }
           return Err(ObjErr::NotFound);
+        }
+        if let Some(inline) = disc.best_committed_data {
+          if inline.len() as u64 != best.size_byte {
+            return Err(ObjErr::Protocol("wal inline payload size mismatch".into()));
+          }
+          best.checksum.verify(&inline)?;
+          if disc.committed_holders.len() < self.quorum() || !disc.lagging.is_empty() {
+            self
+              .repair_committed(key, best, &disc.committed_holders, Some(&inline), true)
+              .await?;
+          }
+          return Ok(ObjData {
+            meta: best.into_meta(key.clone()),
+            data: inline,
+          });
         }
         let data = match self
           .fetch_verified_blob(key, best, &disc.committed_holders)
@@ -299,7 +333,7 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
         };
         if disc.committed_holders.len() < self.quorum() || !disc.lagging.is_empty() {
           self
-            .repair_committed(key, best, &disc.committed_holders, Some(&data))
+            .repair_committed(key, best, &disc.committed_holders, Some(&data), false)
             .await?;
         }
         return Ok(ObjData {
@@ -322,15 +356,27 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
         if best.kind == RecordKind::Tombstone {
           if disc.committed_holders.len() < self.quorum() {
             self
-              .repair_committed(key, best, &disc.committed_holders, None)
+              .repair_committed(key, best, &disc.committed_holders, None, false)
               .await?;
           }
           return Err(ObjErr::NotFound);
         }
-        let _ = range.resolve(best.size_byte)?;
+        let (start, end) = range.resolve(best.size_byte)?;
+        if let Some(inline) = disc.best_committed_data {
+          if inline.len() as u64 != best.size_byte {
+            return Err(ObjErr::Protocol("wal inline payload size mismatch".into()));
+          }
+          best.checksum.verify(&inline)?;
+          if disc.committed_holders.len() < self.quorum() {
+            self
+              .repair_committed(key, best, &disc.committed_holders, Some(&inline), true)
+              .await?;
+          }
+          return Ok(inline[start as usize..end as usize].to_vec());
+        }
         if disc.committed_holders.len() < self.quorum()
           && let Err(err) = self
-            .repair_committed(key, best, &disc.committed_holders, None)
+            .repair_committed(key, best, &disc.committed_holders, None, false)
             .await
         {
           if let ObjErr::QuorumUnavailable(_) = err

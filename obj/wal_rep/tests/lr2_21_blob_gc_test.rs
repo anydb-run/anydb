@@ -8,7 +8,7 @@ use std::{
 };
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_wal_rep::{ReplicaNode, WalGcCfg, WalRepStore};
+use anydb_obj_wal_rep::{INLINE_META_MAX, ReplicaNode, WalGcCfg, WalRepStore};
 use anydb_spi_obj::{
   DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
   ObjStreamStore, PutCond, PutMatch, RangeSpec, StreamGetReq, StreamPutInit, UnsupportedPinned,
@@ -149,6 +149,13 @@ fn zero_grace_cfg() -> WalGcCfg {
   }
 }
 
+fn ext_blob(tag: &str) -> Vec<u8> {
+  let mut buf = vec![b'.'; INLINE_META_MAX + 1];
+  let n = tag.len().min(buf.len());
+  buf[..n].copy_from_slice(&tag.as_bytes()[..n]);
+  buf
+}
+
 fn push_ord_u64(v: u64, dst: &mut Vec<u8>) {
   if v <= 240 {
     dst.push(v as u8);
@@ -228,7 +235,11 @@ async fn lr2_21_overwrites_respect_superseded_grace_and_paginate() {
   let key = ObjKey::parse("lr2_21/overwrite/log").unwrap();
   for i in 0..100_u32 {
     wal
-      .put(&key, format!("val-{i:03}").as_bytes(), PutCond::overwrite())
+      .put(
+        &key,
+        &ext_blob(&format!("val-{i:03}")),
+        PutCond::overwrite(),
+      )
       .await
       .unwrap();
   }
@@ -271,7 +282,7 @@ async fn lr2_21_overwrites_respect_superseded_grace_and_paginate() {
   for cnt in count_d_keys(&reps).await {
     assert!(cnt <= 1, "expected at most 1 live d/ blob, got {cnt}");
   }
-  assert_eq!(wal.get(&key).await.unwrap().data, b"val-099");
+  assert_eq!(wal.get(&key).await.unwrap().data, ext_blob("val-099"));
 }
 
 #[hio::test]
@@ -279,7 +290,11 @@ async fn lr2_21_delete_clears_blobs_while_preserving_tombstone_epoch_and_seq() {
   let (wal, reps) = make_group();
   let key = ObjKey::parse("lr2_21/tombstone/k").unwrap();
   let put_meta = wal
-    .put(&key, b"payload-v1", PutCond::fence("scope-t", Epoch(5)))
+    .put(
+      &key,
+      &ext_blob("payload-v1"),
+      PutCond::fence("scope-t", Epoch(5)),
+    )
     .await
     .unwrap();
   assert_eq!(put_meta.version, 1);
@@ -355,7 +370,7 @@ async fn lr2_21_orphan_deferred_when_replica_offline_or_prepared_and_cleaned_aft
   let prep_key = ObjKey::parse("lr2_21/orphan/prep").unwrap();
   assert!(
     wal2
-      .put(&prep_key, b"in-flight", PutCond::overwrite())
+      .put(&prep_key, &ext_blob("in-flight"), PutCond::overwrite())
       .await
       .is_err()
   );
@@ -415,7 +430,7 @@ async fn lr2_21_failed_prepare_cleanup_deletes_unreferenced_blob_immediately() {
   let key = ObjKey::parse("lr2_21/abort/cleanup").unwrap();
   assert!(
     wal
-      .put(&key, b"aborted", PutCond::overwrite())
+      .put(&key, &ext_blob("aborted"), PutCond::overwrite())
       .await
       .is_err()
   );
@@ -432,14 +447,14 @@ async fn lr2_21_read_retries_after_superseded_gc_and_preserves_missing_current_e
   let peer = make_peer(&reps, 2);
   let key = ObjKey::parse("lr2_21/retry/obj").unwrap();
   wal
-    .put(&key, b"v1-initial-data", PutCond::overwrite())
+    .put(&key, &ext_blob("v1-initial-data"), PutCond::overwrite())
     .await
     .unwrap();
 
   let arm_switch = |reps: &[FaultReplica; 3],
                     peer: &WalRepStore<FaultReplica>,
                     key: &ObjKey,
-                    next: Option<&'static [u8]>| {
+                    next: Option<Vec<u8>>| {
     let triggered = Rc::new(Cell::new(false));
     let done = Rc::new(Cell::new(false));
     for rep in reps {
@@ -447,15 +462,17 @@ async fn lr2_21_read_retries_after_superseded_gc_and_preserves_missing_current_e
       let key = key.clone();
       let triggered = Rc::clone(&triggered);
       let done = Rc::clone(&done);
+      let next = next.clone();
       *rep.on_blob_read.borrow_mut() = Some(Box::new(move || {
         if !triggered.replace(true) {
           let peer = peer.clone();
           let key = key.clone();
           let done_bg = Rc::clone(&done);
+          let next = next.clone();
           hio::spawn_local(async move {
             match next {
               Some(data) => {
-                let _ = peer.put(&key, data, PutCond::overwrite()).await;
+                let _ = peer.put(&key, &data, PutCond::overwrite()).await;
               }
               None => {
                 let _ = peer.delete(&key, DeleteCond::any()).await;
@@ -471,12 +488,18 @@ async fn lr2_21_read_retries_after_superseded_gc_and_preserves_missing_current_e
   };
 
   // get retries when v1 is GC'd after v2 commits.
-  arm_switch(&reps, &peer, &key, Some(b"v2-replacement-payload"));
+  let v2_data = ext_blob("v2-replacement-payload");
+  arm_switch(&reps, &peer, &key, Some(v2_data.clone()));
   let got = wal.get(&key).await.unwrap();
-  assert_eq!(got.data, b"v2-replacement-payload");
+  assert_eq!(got.data, v2_data);
 
   // range_read retries when v2 is GC'd after v3 commits and re-resolves range against v3.
-  arm_switch(&reps, &peer, &key, Some(b"v3-range-replacement-bytes"));
+  arm_switch(
+    &reps,
+    &peer,
+    &key,
+    Some(ext_blob("v3-range-replacement-bytes")),
+  );
   let slice = wal
     .range_read(&key, RangeSpec { off: 3, len: 5 })
     .await
@@ -484,7 +507,8 @@ async fn lr2_21_read_retries_after_superseded_gc_and_preserves_missing_current_e
   assert_eq!(slice, b"range");
 
   // get_stream retries before sending any byte when v3 is GC'd after v4 commits.
-  arm_switch(&reps, &peer, &key, Some(b"v4-stream-payload-ok"));
+  let v4_data = ext_blob("v4-stream-payload-ok");
+  arm_switch(&reps, &peer, &key, Some(v4_data.clone()));
   let mut out = Vec::new();
   let n = wal
     .get_stream(StreamGetReq::new(key.clone()), |chunk| {
@@ -494,12 +518,20 @@ async fn lr2_21_read_retries_after_superseded_gc_and_preserves_missing_current_e
     .await
     .unwrap();
   assert_eq!(n, out.len() as u64);
-  assert_eq!(out, b"v4-stream-payload-ok");
+  assert_eq!(out, v4_data);
 
   // range_read re-resolves against a shorter newly committed version and rejects InvalidRange.
-  arm_switch(&reps, &peer, &key, Some(b"tiny"));
+  arm_switch(&reps, &peer, &key, Some(ext_blob("tiny")));
   assert!(matches!(
-    wal.range_read(&key, RangeSpec { off: 10, len: 4 }).await,
+    wal
+      .range_read(
+        &key,
+        RangeSpec {
+          off: (INLINE_META_MAX + 10) as u64,
+          len: 4
+        }
+      )
+      .await,
     Err(ObjErr::InvalidRange)
   ));
 
@@ -509,7 +541,7 @@ async fn lr2_21_read_retries_after_superseded_gc_and_preserves_missing_current_e
 
   // Recreate a live version, then delete its current blob directly without advancing version.
   wal
-    .put(&key, b"current-missing", PutCond::overwrite())
+    .put(&key, &ext_blob("current-missing"), PutCond::overwrite())
     .await
     .unwrap();
   let d_page = reps[0]
@@ -615,11 +647,18 @@ async fn lr2_21_distinct_writer_attempt_seq_blobs_gc_to_latest() {
   let (w1, reps) = make_group();
   let w2 = make_peer(&reps, 2);
   let key = ObjKey::parse("lr2_21/attempt-seq").unwrap();
+  let w2_a1 = ext_blob("w2-a1");
 
-  w1.put(&key, b"w1-a0", PutCond::if_absent()).await.unwrap();
-  w1.put(&key, b"w1-a1", PutCond::overwrite()).await.unwrap();
-  w2.put(&key, b"w2-a0", PutCond::overwrite()).await.unwrap();
-  w2.put(&key, b"w2-a1", PutCond::overwrite()).await.unwrap();
+  w1.put(&key, &ext_blob("w1-a0"), PutCond::if_absent())
+    .await
+    .unwrap();
+  w1.put(&key, &ext_blob("w1-a1"), PutCond::overwrite())
+    .await
+    .unwrap();
+  w2.put(&key, &ext_blob("w2-a0"), PutCond::overwrite())
+    .await
+    .unwrap();
+  w2.put(&key, &w2_a1, PutCond::overwrite()).await.unwrap();
 
   let before = reps[0]
     .inner
@@ -643,7 +682,7 @@ async fn lr2_21_distinct_writer_attempt_seq_blobs_gc_to_latest() {
       .await
       .unwrap()
       .data,
-    b"w2-a1"
+    w2_a1
   );
-  assert_eq!(w1.get(&key).await.unwrap().data, b"w2-a1");
+  assert_eq!(w1.get(&key).await.unwrap().data, w2_a1);
 }

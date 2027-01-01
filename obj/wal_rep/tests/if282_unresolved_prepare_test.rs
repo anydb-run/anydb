@@ -362,23 +362,27 @@ fn has_prepared(raw: &[u8]) -> bool {
 
 fn inject_prepared(raw: &[u8], mutate: impl FnOnce(&mut [u8; SLOT_ENTRY_LEN])) -> Vec<u8> {
   let committed = &raw[SLOT_HEADER_LEN..SLOT_HEADER_LEN + SLOT_ENTRY_LEN];
+  let inline_tail = &raw[SLOT_HEADER_LEN + SLOT_ENTRY_LEN..];
   let mut prepared = [0_u8; SLOT_ENTRY_LEN];
   prepared.copy_from_slice(committed);
   mutate(&mut prepared);
-  let mut out = Vec::with_capacity(SLOT_HEADER_LEN + SLOT_ENTRY_LEN * 2);
-  out.push(0b01 | SLOT_HAS_PREPARED);
+  let mut out = Vec::with_capacity(SLOT_HEADER_LEN + SLOT_ENTRY_LEN * 2 + inline_tail.len());
+  out.push((raw[0] & 0b0101) | SLOT_HAS_PREPARED);
   out.extend_from_slice(committed);
   out.extend_from_slice(&prepared);
+  out.extend_from_slice(inline_tail);
   out
 }
 
 fn slot_with_prepared_entry(raw: &[u8], prepared_entry: &[u8]) -> Vec<u8> {
   let committed = &raw[SLOT_HEADER_LEN..SLOT_HEADER_LEN + SLOT_ENTRY_LEN];
+  let inline_tail = &raw[SLOT_HEADER_LEN + SLOT_ENTRY_LEN..];
   assert_eq!(prepared_entry.len(), SLOT_ENTRY_LEN);
-  let mut out = Vec::with_capacity(SLOT_HEADER_LEN + SLOT_ENTRY_LEN * 2);
-  out.push(0b01 | SLOT_HAS_PREPARED);
+  let mut out = Vec::with_capacity(SLOT_HEADER_LEN + SLOT_ENTRY_LEN * 2 + inline_tail.len());
+  out.push((raw[0] & 0b0101) | SLOT_HAS_PREPARED);
   out.extend_from_slice(committed);
   out.extend_from_slice(prepared_entry);
+  out.extend_from_slice(inline_tail);
   out
 }
 
