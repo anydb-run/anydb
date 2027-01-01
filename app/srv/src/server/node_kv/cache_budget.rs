@@ -14,7 +14,7 @@ use anydb_net::Shutdown;
 use hio::PlatDriver;
 use hio_cache::{AdmissionPicker, CacheStats};
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
-use hio_exec::{Either, select, timeout, try_spawn_local_in};
+use hio_exec::{Either, cold_pin, select, timeout, try_spawn_local_in};
 use serde::{Deserialize, Serialize};
 
 use super::super::{bootstrap::ListenerHandle, sched::BACKGROUND_GROUP};
@@ -693,28 +693,31 @@ pub(super) fn spawn_core_cache_ctrl_loop_inner<A: AdmissionPicker + 'static>(
   stop: &Shutdown,
 ) -> Result<ListenerHandle> {
   let stop_wait = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let mut cur_max_byte = initial_max_byte;
-    while let Either::Right(Ok(cmd)) = select(stop_wait.wait(), rx.recv()).await {
-      let snap = || CoreCacheSnapshot {
-        stats: cache.stats(),
-        disk_live_bytes: cache.disk().live_bytes(),
-      };
-      match cmd {
-        CoreCacheCtrlCmd::Stats { reply } => drop(reply.try_send(snap())),
-        CoreCacheCtrlCmd::SetMemMaxByte { max_byte, reply } => {
-          cur_max_byte = Some(max_byte);
-          cache.set_mem_max_byte(max_byte);
-          let _ = reply.try_send(snap());
-        }
-        CoreCacheCtrlCmd::SwapMemMaxByte { max_byte, reply } => {
-          let prev = cur_max_byte.replace(max_byte);
-          cache.set_mem_max_byte(max_byte);
-          let _ = reply.try_send((snap(), prev));
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let mut cur_max_byte = initial_max_byte;
+      while let Either::Right(Ok(cmd)) = select(stop_wait.wait(), rx.recv()).await {
+        let snap = || CoreCacheSnapshot {
+          stats: cache.stats(),
+          disk_live_bytes: cache.disk().live_bytes(),
+        };
+        match cmd {
+          CoreCacheCtrlCmd::Stats { reply } => drop(reply.try_send(snap())),
+          CoreCacheCtrlCmd::SetMemMaxByte { max_byte, reply } => {
+            cur_max_byte = Some(max_byte);
+            cache.set_mem_max_byte(max_byte);
+            let _ = reply.try_send(snap());
+          }
+          CoreCacheCtrlCmd::SwapMemMaxByte { max_byte, reply } => {
+            let prev = cur_max_byte.replace(max_byte);
+            cache.set_mem_max_byte(max_byte);
+            let _ = reply.try_send((snap(), prev));
+          }
         }
       }
-    }
-    Ok(())
-  })
+      Ok(())
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn cache control loop: {err}")))
 }

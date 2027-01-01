@@ -21,7 +21,9 @@ use anydb_spi_type::NetClass as SpiNetClass;
 use anydb_spi_type::{DeadlineMs, NodeEndpointSet, NodeId, ShardId, offset_peer_addr};
 use hio_chan::{CloseHandle, MAsyncRx, MAsyncTx, mpmc};
 use hio_ctrl::ExpBackoff;
-use hio_exec::{Deadline, Either, select, sleep, timeout_at, try_now_ns, try_spawn_local_in};
+use hio_exec::{
+  Deadline, Either, cold_pin, select, sleep, timeout_at, try_now_ns, try_spawn_local_in,
+};
 use hio_net::NetCore as DriverNetCore;
 #[cfg(not(feature = "quic-mtls"))]
 use hio_quic_plain::PlainEndpointSet;
@@ -227,25 +229,28 @@ fn dispatch_bounded_takeovers(
   };
   for _ in 0..spawn_cnt {
     let (t_mesh, t_stop, t_pool) = (mesh.clone(), stop.clone(), Rc::clone(pool));
-    if try_spawn_local_in(BACKGROUND_GROUP, async move {
-      let _wguard = TakeoverWorkerGuard {
-        pool: Rc::clone(&t_pool),
-      };
-      loop {
-        if t_stop.hit() {
-          break;
-        }
-        let next_sid = t_pool.borrow_mut().queue.pop_front();
-        let Some(sid) = next_sid else {
-          break;
-        };
-        let _sguard = InflightTakeoverGuard {
-          sid,
+    if try_spawn_local_in(
+      BACKGROUND_GROUP,
+      cold_pin(move || async move {
+        let _wguard = TakeoverWorkerGuard {
           pool: Rc::clone(&t_pool),
         };
-        attempt_takeover_shard(spi_node, &t_mesh, &t_stop, sid).await;
-      }
-    })
+        loop {
+          if t_stop.hit() {
+            break;
+          }
+          let next_sid = t_pool.borrow_mut().queue.pop_front();
+          let Some(sid) = next_sid else {
+            break;
+          };
+          let _sguard = InflightTakeoverGuard {
+            sid,
+            pool: Rc::clone(&t_pool),
+          };
+          attempt_takeover_shard(spi_node, &t_mesh, &t_stop, sid).await;
+        }
+      }),
+    )
     .is_err()
     {
       let mut p = pool.borrow_mut();
@@ -262,98 +267,102 @@ pub(super) fn spawn_orphan_takeover_watcher(
   stop: &Shutdown,
 ) -> Result<ListenerHandle> {
   let (w_stop, pool) = (stop.clone(), Rc::new(RefCell::new(TakeoverPool::default())));
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let mut last_ver = 0_u64;
-    let (mut known_active, mut down_set, mut last_owner, mut orphan_sids) = (
-      HashSet::new(),
-      HashSet::new(),
-      HashMap::<u64, NodeId>::new(),
-      BTreeSet::<u64>::new(),
-    );
-    let mut last_snap: Option<CachedRouteSnap> = None;
-    loop {
-      if w_stop.hit() {
-        break;
-      }
-      let wait_dur = if orphan_sids.is_empty() {
-        Duration::from_secs(30)
-      } else {
-        Duration::from_millis(500)
-      };
-      if matches!(
-        select(w_stop.wait(), mesh.topo.wait_for_update(last_ver, wait_dur)).await,
-        Either::Left(())
-      ) {
-        break;
-      }
-      let Ok((_, sc, snap)) = mesh.topo.build_snapshot().await else {
-        break;
-      };
-      if snap.ver.0 > last_ver {
-        last_ver = snap.ver.0;
-        for m in &snap.member_li {
-          if m.id == spi_node {
-            continue;
-          }
-          if matches!(m.state, MemberState::Down | MemberState::Draining) {
-            let _ = down_set.insert(m.id);
-            known_active.remove(&m.id);
-          } else {
-            down_set.remove(&m.id);
-            known_active.insert(m.id);
-          }
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let mut last_ver = 0_u64;
+      let (mut known_active, mut down_set, mut last_owner, mut orphan_sids) = (
+        HashSet::new(),
+        HashSet::new(),
+        HashMap::<u64, NodeId>::new(),
+        BTreeSet::<u64>::new(),
+      );
+      let mut last_snap: Option<CachedRouteSnap> = None;
+      loop {
+        if w_stop.hit() {
+          break;
         }
-        let mut cur_ov = HashMap::with_capacity(snap.shard_override_li.len());
-        for &(shard, ov, _) in &snap.shard_override_li {
-          cur_ov.insert(shard.0, ov.owner);
-          last_owner.insert(shard.0, ov.owner);
-          orphan_sids.remove(&shard.0);
+        let wait_dur = if orphan_sids.is_empty() {
+          Duration::from_secs(30)
+        } else {
+          Duration::from_millis(500)
+        };
+        if matches!(
+          select(w_stop.wait(), mesh.topo.wait_for_update(last_ver, wait_dur)).await,
+          Either::Left(())
+        ) {
+          break;
         }
-        let mut resolved = Vec::new();
-        for (&sid, &prev) in &last_owner {
-          if !cur_ov.contains_key(&sid)
-            && (prev == spi_node || down_set.contains(&prev) || !known_active.contains(&prev))
-          {
-            if prev != spi_node {
-              orphan_sids.insert(sid);
+        let Ok((_, sc, snap)) = mesh.topo.build_snapshot().await else {
+          break;
+        };
+        if snap.ver.0 > last_ver {
+          last_ver = snap.ver.0;
+          for m in &snap.member_li {
+            if m.id == spi_node {
+              continue;
             }
-            resolved.push(sid);
+            if matches!(m.state, MemberState::Down | MemberState::Draining) {
+              let _ = down_set.insert(m.id);
+              known_active.remove(&m.id);
+            } else {
+              down_set.remove(&m.id);
+              known_active.insert(m.id);
+            }
+          }
+          let mut cur_ov = HashMap::with_capacity(snap.shard_override_li.len());
+          for &(shard, ov, _) in &snap.shard_override_li {
+            cur_ov.insert(shard.0, ov.owner);
+            last_owner.insert(shard.0, ov.owner);
+            orphan_sids.remove(&shard.0);
+          }
+          let mut resolved = Vec::new();
+          for (&sid, &prev) in &last_owner {
+            if !cur_ov.contains_key(&sid)
+              && (prev == spi_node || down_set.contains(&prev) || !known_active.contains(&prev))
+            {
+              if prev != spi_node {
+                orphan_sids.insert(sid);
+              }
+              resolved.push(sid);
+            }
+          }
+          for sid in resolved {
+            last_owner.remove(&sid);
+          }
+          let self_active = snap.member_li.iter().any(|m| {
+            m.id == spi_node
+              && m.state == MemberState::Active
+              && m.is_role_routable(NodeRoleMask::DATA)
+          });
+          last_snap = Some((sc, cur_ov, snap, self_active));
+        }
+        let Some((sc, ref cur_ov, ref snap, self_active)) = last_snap else {
+          continue;
+        };
+        if !self_active || orphan_sids.is_empty() {
+          continue;
+        }
+        let mut owned = Vec::new();
+        for &sid in &orphan_sids {
+          if mesh.lookup_shard_owner(sid).await.is_some() {
+            owned.push(sid);
           }
         }
-        for sid in resolved {
-          last_owner.remove(&sid);
+        for sid in owned {
+          orphan_sids.remove(&sid);
         }
-        let self_active = snap.member_li.iter().any(|m| {
-          m.id == spi_node
-            && m.state == MemberState::Active
-            && m.is_role_routable(NodeRoleMask::DATA)
-        });
-        last_snap = Some((sc, cur_ov, snap, self_active));
-      }
-      let Some((sc, ref cur_ov, ref snap, self_active)) = last_snap else {
-        continue;
-      };
-      if !self_active || orphan_sids.is_empty() {
-        continue;
-      }
-      let mut owned = Vec::new();
-      for &sid in &orphan_sids {
-        if mesh.lookup_shard_owner(sid).await.is_some() {
-          owned.push(sid);
+        if orphan_sids.is_empty() {
+          continue;
         }
+        let candidates =
+          collect_local_takeover_candidates(spi_node, sc, snap, cur_ov, &orphan_sids);
+        dispatch_bounded_takeovers(spi_node, &mesh, &w_stop, &pool, candidates);
       }
-      for sid in owned {
-        orphan_sids.remove(&sid);
-      }
-      if orphan_sids.is_empty() {
-        continue;
-      }
-      let candidates = collect_local_takeover_candidates(spi_node, sc, snap, cur_ov, &orphan_sids);
-      dispatch_bounded_takeovers(spi_node, &mesh, &w_stop, &pool, candidates);
-    }
-    pool.borrow_mut().queue.clear();
-    Ok(())
-  })
+      pool.borrow_mut().queue.clear();
+      Ok(())
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn orphan takeover watcher: {err}")))
 }
 
@@ -398,8 +407,10 @@ async fn dispatch_drain_cmd(
 
 pub fn spawn_shard_ctrl_router(mesh: &KvNodeMesh, stop: &Shutdown) -> Result<ListenerHandle> {
   let (sc_rx, sc_mesh, sc_stop) = (mesh.shard_ctrl_rx.clone(), mesh.clone(), stop.clone());
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    while let Either::Right(Ok(cmd)) = select(sc_stop.wait(), sc_rx.recv()).await {
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      while let Either::Right(Ok(cmd)) = select(sc_stop.wait(), sc_rx.recv()).await {
       let on_demand = matches!(&cmd, NodeShardCtrlCmd::AcquireOnDemand { .. });
       match cmd {
         NodeShardCtrlCmd::Drain {
@@ -461,16 +472,19 @@ pub fn spawn_shard_ctrl_router(mesh: &KvNodeMesh, stop: &Shutdown) -> Result<Lis
               }
             } else {
               let reply_task = Rc::clone(&reply_slot);
-              if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-                let res = match acq_rx.await {
-                  Ok(Ok(ep)) => Ok(ep),
-                  Ok(Err(err)) => Err(Error::Server(err.to_string())),
-                  Err(_) => Err(Error::Server(String::from("shard acquire reply dropped"))),
-                };
-                if let Some(reply) = reply_task.borrow_mut().take() {
-                  let _ = reply.try_send(res);
-                }
-              }) && let Some(reply) = reply_slot.borrow_mut().take()
+              if let Err(err) = try_spawn_local_in(
+                BACKGROUND_GROUP,
+                cold_pin(move || async move {
+                  let res = match acq_rx.await {
+                    Ok(Ok(ep)) => Ok(ep),
+                    Ok(Err(err)) => Err(Error::Server(err.to_string())),
+                    Err(_) => Err(Error::Server(String::from("shard acquire reply dropped"))),
+                  };
+                  if let Some(reply) = reply_task.borrow_mut().take() {
+                    let _ = reply.try_send(res);
+                  }
+                }),
+              ) && let Some(reply) = reply_slot.borrow_mut().take()
               {
                 let _ = reply.try_send(Err(Error::Server(format!(
                   "failed to spawn shard acquire waiter: {err}"
@@ -489,7 +503,8 @@ pub fn spawn_shard_ctrl_router(mesh: &KvNodeMesh, stop: &Shutdown) -> Result<Lis
       drop(cmd);
     }
     Ok(())
-  })
+  }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn shard ctrl router: {err}")))
 }
 
@@ -614,21 +629,26 @@ pub(in crate::server) fn spawn_kv_rpc_server_multipath<'a, D: UdpDriver + 'stati
     })?;
     RpcSetServer::new(set)
   };
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let mut serve = pin!(srv.serve(handler));
-    match select(task_stop.wait(), &mut serve).await {
-      Either::Left(()) => {
-        srv.begin_drain();
-        serve
-          .await
-          .map_err(|err| Error::Server(format!("kv rpc serve failed: {err}")))?;
-        drain_rpc_server(&srv).await;
-        hio_exec::yield_now().await;
-        Ok(())
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let mut serve = pin!(srv.serve(handler));
+      match select(task_stop.wait(), &mut serve).await {
+        Either::Left(()) => {
+          srv.begin_drain();
+          serve
+            .await
+            .map_err(|err| Error::Server(format!("kv rpc serve failed: {err}")))?;
+          drain_rpc_server(&srv).await;
+          hio_exec::yield_now().await;
+          Ok(())
+        }
+        Either::Right(res) => {
+          res.map_err(|err| Error::Server(format!("kv rpc serve failed: {err}")))
+        }
       }
-      Either::Right(res) => res.map_err(|err| Error::Server(format!("kv rpc serve failed: {err}"))),
-    }
-  })
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn kv rpc server: {err}")))
 }
 
@@ -673,67 +693,70 @@ pub fn spawn_kv_mesh_actor(
   stop: &Shutdown,
 ) -> Result<ListenerHandle> {
   let actor_stop = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let _stop_guard = stopped_tx;
-    let (mut shard_core_li, mut drained_shard_li, mut ready_cores, mut lookup_cnt) =
-      (HashMap::new(), HashMap::new(), 0_usize, 0_u64);
-    let mut waiter_li: Vec<MAsyncTx<mpmc::One<()>>> = Vec::new();
-    while let Either::Right(Ok(cmd)) = select(actor_stop.wait(), rx.recv()).await {
-      match cmd {
-        KvMeshCmd::RegisterShard { shard_id, core_idx } => {
-          drained_shard_li.remove(&shard_id);
-          shard_core_li.insert(shard_id, core_idx);
-        }
-        KvMeshCmd::RemoveShard { shard_id } => {
-          shard_core_li.remove(&shard_id);
-        }
-        KvMeshCmd::RemoveShardIfCore { shard_id, core_idx } => {
-          if shard_core_li.get(&shard_id).copied() == Some(core_idx) {
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let _stop_guard = stopped_tx;
+      let (mut shard_core_li, mut drained_shard_li, mut ready_cores, mut lookup_cnt) =
+        (HashMap::new(), HashMap::new(), 0_usize, 0_u64);
+      let mut waiter_li: Vec<MAsyncTx<mpmc::One<()>>> = Vec::new();
+      while let Either::Right(Ok(cmd)) = select(actor_stop.wait(), rx.recv()).await {
+        match cmd {
+          KvMeshCmd::RegisterShard { shard_id, core_idx } => {
+            drained_shard_li.remove(&shard_id);
+            shard_core_li.insert(shard_id, core_idx);
+          }
+          KvMeshCmd::RemoveShard { shard_id } => {
             shard_core_li.remove(&shard_id);
           }
-        }
-        KvMeshCmd::MarkDrained { shard_id, epoch } => {
-          shard_core_li.remove(&shard_id);
-          drained_shard_li.insert(shard_id, epoch);
-        }
-        KvMeshCmd::IsDrained {
-          shard_id,
-          current_epoch,
-          reply,
-        } => {
-          let drained = drained_shard_li
-            .get(&shard_id)
-            .is_some_and(|&de| current_epoch.is_none_or(|ep| ep <= de));
-          let _ = reply.try_send(Ok(drained));
-        }
-        KvMeshCmd::LookupShard { shard_id, reply } => {
-          lookup_cnt = lookup_cnt.saturating_add(1);
-          let _ = reply.try_send(Ok(shard_core_li.get(&shard_id).copied()));
-        }
-        KvMeshCmd::LookupCount { reply } => {
-          let _ = reply.try_send(lookup_cnt);
-        }
-        KvMeshCmd::MarkCoreReady => {
-          ready_cores = ready_cores.saturating_add(1);
-          if ready_cores >= total_cores {
-            waiter_li.drain(..).for_each(|w| {
-              let _ = w.try_send(());
-            });
+          KvMeshCmd::RemoveShardIfCore { shard_id, core_idx } => {
+            if shard_core_li.get(&shard_id).copied() == Some(core_idx) {
+              shard_core_li.remove(&shard_id);
+            }
           }
-        }
-        KvMeshCmd::WaitAllReady { reply } => {
-          if ready_cores >= total_cores {
-            let _ = reply.try_send(());
-          } else {
-            waiter_li.push(reply);
+          KvMeshCmd::MarkDrained { shard_id, epoch } => {
+            shard_core_li.remove(&shard_id);
+            drained_shard_li.insert(shard_id, epoch);
+          }
+          KvMeshCmd::IsDrained {
+            shard_id,
+            current_epoch,
+            reply,
+          } => {
+            let drained = drained_shard_li
+              .get(&shard_id)
+              .is_some_and(|&de| current_epoch.is_none_or(|ep| ep <= de));
+            let _ = reply.try_send(Ok(drained));
+          }
+          KvMeshCmd::LookupShard { shard_id, reply } => {
+            lookup_cnt = lookup_cnt.saturating_add(1);
+            let _ = reply.try_send(Ok(shard_core_li.get(&shard_id).copied()));
+          }
+          KvMeshCmd::LookupCount { reply } => {
+            let _ = reply.try_send(lookup_cnt);
+          }
+          KvMeshCmd::MarkCoreReady => {
+            ready_cores = ready_cores.saturating_add(1);
+            if ready_cores >= total_cores {
+              waiter_li.drain(..).for_each(|w| {
+                let _ = w.try_send(());
+              });
+            }
+          }
+          KvMeshCmd::WaitAllReady { reply } => {
+            if ready_cores >= total_cores {
+              let _ = reply.try_send(());
+            } else {
+              waiter_li.push(reply);
+            }
           }
         }
       }
-    }
-    drop(_stop_guard);
-    while rx.try_recv().is_ok() {}
-    waiter_li.clear();
-    Ok(())
-  })
+      drop(_stop_guard);
+      while rx.try_recv().is_ok() {}
+      waiter_li.clear();
+      Ok(())
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn kv mesh actor: {err}")))
 }

@@ -24,7 +24,7 @@ use anydb_spi_cache::BlockCache;
 use anydb_spi_kv::{GcLeaseFloorState, KvStore, scan_gc_lease_floor_state};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{DeadlineMs, HlcTs, compose_tso_u64, tso_to_hlc_u64};
-use hio_exec::{Either, select, sleep, try_spawn_local_in, try_wall_clock_ms};
+use hio_exec::{Either, cold_pin, select, sleep, try_spawn_local_in, try_wall_clock_ms};
 pub use remote::{
   QuerySafepointReport, drive_query_safepoint_round, drive_query_safepoint_round_with_mode,
   spawn_query_safepoint_loop, spawn_query_safepoint_loop_with_mode,
@@ -350,9 +350,12 @@ where
 {
   let poll_ms = cfg.node.compact_poll_ms.max(MIN_POLL_MS);
   let stop_wait = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    run_safepoint_loop(mgr, backend, mode, poll_ms, stop_wait).await;
-    Ok(())
-  })
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      run_safepoint_loop(mgr, backend, mode, poll_ms, stop_wait).await;
+      Ok(())
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn safe-point coordinator: {err}")))
 }

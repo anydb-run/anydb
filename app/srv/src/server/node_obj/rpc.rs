@@ -12,9 +12,9 @@ use anydb_obj_server::{ObjPeerConn, PeerObjClient, RemoteOnly};
 use anydb_runtime_meta::ResolvedPeerMtlsCfg;
 use anydb_spi_type::{NetClass as SpiNetClass, NodeEndpointSet, offset_peer_addr};
 use hio::{PlatDriver, current_net_core};
-#[cfg(feature = "role-obj")]
-use hio_exec::spawn_local;
 use hio_exec::{Either, select};
+#[cfg(feature = "role-obj")]
+use hio_exec::{cold_pin, spawn_local};
 #[cfg(not(feature = "quic-mtls"))]
 use hio_quic_plain::PlainConn;
 #[cfg(all(feature = "role-obj", not(feature = "quic-mtls")))]
@@ -207,7 +207,7 @@ fn spawn_obj_serve_loop(
   handler: ObjRpcHandler<LocalDiskObj, LocalObjTarget>,
 ) -> ListenerHandle {
   let task_stop = stop.clone();
-  spawn_local(async move {
+  spawn_local(cold_pin(move || async move {
     let res = {
       let mut serve = pin!(srv.serve(handler));
       match select(task_stop.wait(), &mut serve).await {
@@ -225,7 +225,7 @@ fn spawn_obj_serve_loop(
     };
     hio_exec::yield_now().await;
     res
-  })
+  }))
 }
 
 #[cfg(feature = "role-obj")]

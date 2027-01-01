@@ -29,7 +29,7 @@ use anydb_spi_compact::{
 use anydb_spi_obj::{DeleteCond, ListPageReq, ObjKey, ObjStore};
 use anydb_spi_type::{Epoch, ShardId, hlc_to_tso_u64};
 use hio_ctrl::ExpBackoff;
-use hio_exec::{Either, select, sleep, try_spawn_local_in, try_wall_clock_ms};
+use hio_exec::{Either, cold_pin, select, sleep, try_spawn_local_in, try_wall_clock_ms};
 
 use self::sst_meta::{
   cleanup_committed_output_stats, ensure_compaction_sst_floor, inspect_output_sst_meta,
@@ -747,15 +747,18 @@ where
 {
   let policy = ShardCompactPolicy::from_cfg(cfg);
   let (stop_wait, drive_mgr) = (stop.clone(), Rc::clone(&mgr));
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    run_shard_compact_poller(mgr, policy, stop_wait, move |shard_id, now_ms, allow_gc| {
-      let (obj, mgr) = (obj.clone(), Rc::clone(&drive_mgr));
-      async move {
-        drive_held_shard_compaction_round(&obj, &mgr, shard_id, policy, now_ms, allow_gc).await
-      }
-    })
-    .await;
-    Ok(())
-  })
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      run_shard_compact_poller(mgr, policy, stop_wait, move |shard_id, now_ms, allow_gc| {
+        let (obj, mgr) = (obj.clone(), Rc::clone(&drive_mgr));
+        async move {
+          drive_held_shard_compaction_round(&obj, &mgr, shard_id, policy, now_ms, allow_gc).await
+        }
+      })
+      .await;
+      Ok(())
+    }),
+  )
   .map_err(spawn_coordinator_err)
 }

@@ -167,7 +167,7 @@ pub(super) mod tenant_boot {
     BootstrapCredential, BootstrapRootOutcome, Error as TenantError, TenantPlane,
   };
   use hio_ctrl::ExpBackoff;
-  use hio_exec::{Deadline, Either, cold_stack, select, sleep, timeout_at, try_spawn_local_in};
+  use hio_exec::{Deadline, Either, cold_pin, select, sleep, timeout_at, try_spawn_local_in};
 
   #[cfg(feature = "mail_send")]
   use super::AdminMailInitCfg;
@@ -309,33 +309,36 @@ pub(super) mod tenant_boot {
     let p = Rc::clone(plane);
     let gate = boot_gate.clone();
     let s = stop.clone();
-    try_spawn_local_in(BACKGROUND_GROUP, async move {
-      loop {
-        if gate.is_ready() || s.hit() {
-          break;
-        }
-        if !gate.is_local_init_inflight() {
-          match p.is_bootstrap_completed().await {
-            Ok(true) => {
-              if !gate.is_local_init_inflight() {
-                gate.mark_ready();
-                break;
+    try_spawn_local_in(
+      BACKGROUND_GROUP,
+      cold_pin(move || async move {
+        loop {
+          if gate.is_ready() || s.hit() {
+            break;
+          }
+          if !gate.is_local_init_inflight() {
+            match p.is_bootstrap_completed().await {
+              Ok(true) => {
+                if !gate.is_local_init_inflight() {
+                  gate.mark_ready();
+                  break;
+                }
+              }
+              Ok(false) => {}
+              Err(err) => {
+                log::debug!("anydbd: bootstrap poll check failed: {err}");
               }
             }
-            Ok(false) => {}
-            Err(err) => {
-              log::debug!("anydbd: bootstrap poll check failed: {err}");
-            }
+          }
+          if matches!(
+            select(s.wait(), sleep(Duration::from_millis(50))).await,
+            Either::Left(())
+          ) {
+            break;
           }
         }
-        if matches!(
-          select(s.wait(), sleep(Duration::from_millis(50))).await,
-          Either::Left(())
-        ) {
-          break;
-        }
-      }
-    })
+      }),
+    )
     .map(|_| ())
     .map_err(|err| Error::Server(format!("failed to spawn bootstrap watcher: {err}")))
   }
@@ -684,13 +687,8 @@ pub(super) mod tenant_boot {
     stop: &Shutdown,
   ) -> Result<bool> {
     // Keep bootstrap and all of its retries in a single cold frame for both server modes.
-    cold_stack(ensure_startup_bootstrap_wait_with(
-      plane,
-      multi_node,
-      BOOTSTRAP_WAIT_TIMEOUT,
-      stop,
-    ))
-    .await
+    cold_pin(|| ensure_startup_bootstrap_wait_with(plane, multi_node, BOOTSTRAP_WAIT_TIMEOUT, stop))
+      .await
   }
 
   /// Evaluates startup bootstrap using a structured retry deadline and bounded exponential backoff.

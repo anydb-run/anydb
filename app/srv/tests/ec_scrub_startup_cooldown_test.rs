@@ -26,6 +26,7 @@ use hio::{Runtime, time::sleep};
 
 type TestResult = Result<(), Box<dyn Error>>;
 type TestOut<T> = Result<T, Box<dyn Error>>;
+type HeadStopHook = Option<(String, Shutdown, Rc<Cell<bool>>)>;
 
 const OBJ_ENTRY_PREFIX: &str = "sys/pool/obj/";
 const HEAL_META_PREFIX: &str = "sys/heal/";
@@ -84,7 +85,7 @@ impl ObjStore for TrackMeta {
 struct TrackDrive {
   inner: MemObjStore,
   head_log: Rc<RefCell<Vec<String>>>,
-  stop_on_head: Rc<RefCell<Option<(String, Shutdown, Rc<Cell<bool>>)>>>,
+  stop_on_head: Rc<RefCell<HeadStopHook>>,
 }
 
 impl ObjStore for TrackDrive {

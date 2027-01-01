@@ -18,7 +18,7 @@ use hio::PlatDriver;
 #[cfg(feature = "quic-mtls")]
 use hio::current_net_core;
 use hio_ctrl::ExpBackoff;
-use hio_exec::{Either, select, sleep, timeout, try_spawn_local_in};
+use hio_exec::{Either, cold_pin, select, sleep, timeout, try_spawn_local_in};
 #[cfg(not(feature = "quic-mtls"))]
 use hio_quic_plain::PlainEndpoint;
 #[cfg(not(feature = "quic-mtls"))]
@@ -563,53 +563,56 @@ fn spawn_query_gateway_heartbeat(
   stop: &Shutdown,
 ) -> Result<ListenerHandle> {
   let hb_stop = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let mut pool = GatewaySeedPool::new(
-      cfg.seed_li.len(),
-      cfg.core_idx,
-      cfg.peer_mtls.as_ref(),
-      cfg.cfg_endpoints,
-      cfg.snap_classes,
-      QUERY_HB_TIMEOUT,
-    )?;
-    let mut cursor = 0_usize;
-    while !hb_stop.hit() {
-      let len = cfg.seed_li.len();
-      let start = cursor % len.max(1);
-      for off in 0..len {
-        let idx = (start + off) % len;
-        let (addr, port_offset) = cfg.seed_li[idx];
-        let Ok(rpc) = pool
-          .get_or_connect(idx, addr, port_offset, cfg.core_idx, QUERY_HB_TIMEOUT)
-          .await
-        else {
-          continue;
-        };
-        let req = WireHeartbeatReq {
-          node_id: cfg.node_id,
-          incarnation: cfg.incarnation,
-        };
-        let call = rpc.unary_with_opts::<WireHeartbeatReq, WireHeartbeatResp>(
-          SVC_TOPO,
-          M_TOPO_HEARTBEAT,
-          &req,
-          CallOpts::default().with_timeout(QUERY_HB_TIMEOUT),
-        );
-        if matches!(timeout(QUERY_HB_TIMEOUT, call).await, Ok(Ok(resp)) if resp.ok) {
-          cursor = idx;
-        } else {
-          pool.invalidate(idx);
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let mut pool = GatewaySeedPool::new(
+        cfg.seed_li.len(),
+        cfg.core_idx,
+        cfg.peer_mtls.as_ref(),
+        cfg.cfg_endpoints,
+        cfg.snap_classes,
+        QUERY_HB_TIMEOUT,
+      )?;
+      let mut cursor = 0_usize;
+      while !hb_stop.hit() {
+        let len = cfg.seed_li.len();
+        let start = cursor % len.max(1);
+        for off in 0..len {
+          let idx = (start + off) % len;
+          let (addr, port_offset) = cfg.seed_li[idx];
+          let Ok(rpc) = pool
+            .get_or_connect(idx, addr, port_offset, cfg.core_idx, QUERY_HB_TIMEOUT)
+            .await
+          else {
+            continue;
+          };
+          let req = WireHeartbeatReq {
+            node_id: cfg.node_id,
+            incarnation: cfg.incarnation,
+          };
+          let call = rpc.unary_with_opts::<WireHeartbeatReq, WireHeartbeatResp>(
+            SVC_TOPO,
+            M_TOPO_HEARTBEAT,
+            &req,
+            CallOpts::default().with_timeout(QUERY_HB_TIMEOUT),
+          );
+          if matches!(timeout(QUERY_HB_TIMEOUT, call).await, Ok(Ok(resp)) if resp.ok) {
+            cursor = idx;
+          } else {
+            pool.invalidate(idx);
+          }
+        }
+        if matches!(
+          select(hb_stop.wait(), sleep(QUERY_HB_INTERVAL)).await,
+          Either::Left(())
+        ) {
+          break;
         }
       }
-      if matches!(
-        select(hb_stop.wait(), sleep(QUERY_HB_INTERVAL)).await,
-        Either::Left(())
-      ) {
-        break;
-      }
-    }
-    Ok::<(), Error>(())
-  })
+      Ok::<(), Error>(())
+    }),
+  )
   .map_err(|err| {
     Error::Server(format!(
       "failed to spawn query gateway heartbeat loop: {err}"

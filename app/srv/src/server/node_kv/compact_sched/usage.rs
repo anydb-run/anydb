@@ -15,7 +15,7 @@ use anydb_spi_type::{EngineId, OrgId, ShardId};
 use anydb_usage::{
   BottommostStockEntry, BottommostStockReport, KvUsageStore, UsageCtx, UsageTarget,
 };
-use hio_exec::try_spawn_local_in;
+use hio_exec::{cold_pin, try_spawn_local_in};
 use hio_sync::{AbortSource, AbortToken};
 
 use super::{
@@ -212,37 +212,40 @@ where
 {
   let policy = ShardCompactPolicy::from_cfg(cfg);
   let (stop_wait, drive_mgr, drive_stop) = (stop.clone(), Rc::clone(&mgr), stop.clone());
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    run_shard_compact_poller(mgr, policy, stop_wait, move |shard_id, now_ms, allow_gc| {
-      let (obj, mgr) = (obj.clone(), Rc::clone(&drive_mgr));
-      let (stop, usage_store) = (drive_stop.clone(), usage_store.clone());
-      async move {
-        let dl = Instant::now() + Duration::from_secs(30);
-        let budget = TimeoutBudget::new(Some(dl), None, None);
-        let abort_src = AbortSource::new();
-        if stop.hit() {
-          abort_src.abort();
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      run_shard_compact_poller(mgr, policy, stop_wait, move |shard_id, now_ms, allow_gc| {
+        let (obj, mgr) = (obj.clone(), Rc::clone(&drive_mgr));
+        let (stop, usage_store) = (drive_stop.clone(), usage_store.clone());
+        async move {
+          let dl = Instant::now() + Duration::from_secs(30);
+          let budget = TimeoutBudget::new(Some(dl), None, None);
+          let abort_src = AbortSource::new();
+          if stop.hit() {
+            abort_src.abort();
+          }
+          let abort = abort_src.token();
+          let usage = usage_store
+            .as_deref()
+            .and_then(OnceCell::get)
+            .map(|usage_store| BottommostUsageReconcileCtx {
+              usage_store,
+              budget,
+              abort: &abort,
+            });
+          let req = CompactRoundUsageReq {
+            policy,
+            now_ms,
+            allow_gc_sweep: allow_gc,
+            usage,
+          };
+          drive_held_shard_compaction_round_with_usage(&obj, &mgr, shard_id, req).await
         }
-        let abort = abort_src.token();
-        let usage = usage_store
-          .as_deref()
-          .and_then(OnceCell::get)
-          .map(|usage_store| BottommostUsageReconcileCtx {
-            usage_store,
-            budget,
-            abort: &abort,
-          });
-        let req = CompactRoundUsageReq {
-          policy,
-          now_ms,
-          allow_gc_sweep: allow_gc,
-          usage,
-        };
-        drive_held_shard_compaction_round_with_usage(&obj, &mgr, shard_id, req).await
-      }
-    })
-    .await;
-    Ok(())
-  })
+      })
+      .await;
+      Ok(())
+    }),
+  )
   .map_err(spawn_coordinator_err)
 }

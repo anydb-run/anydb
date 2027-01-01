@@ -237,7 +237,7 @@ mod kv_imp {
     feature = "mail_send"
   ))]
   use anydb_tenant::TenantPlane;
-  use hio_exec::try_spawn_local_in;
+  use hio_exec::{cold_pin, try_spawn_local_in};
   #[cfg(feature = "worker_workerd")]
   use hio_sync::Notify;
 
@@ -467,18 +467,21 @@ mod kv_imp {
       let slot = Rc::new(RefCell::new(Some(admin_handle)));
       let task_slot = Rc::clone(&slot);
       let admin_stop = stop.clone();
-      let wrapped = try_spawn_local_in(BACKGROUND_GROUP, async move {
-        let Some(admin_handle) = task_slot.borrow_mut().take() else {
-          return Ok(());
-        };
-        match admin_handle.await {
-          Ok(()) if admin_stop.hit() => Ok(()),
-          Ok(()) => Err(Error::Server(String::from(
-            "admin uds listener stopped unexpectedly",
-          ))),
-          Err(err) => Err(Error::Server(format!("admin uds task failed: {err}"))),
-        }
-      })
+      let wrapped = try_spawn_local_in(
+        BACKGROUND_GROUP,
+        cold_pin(move || async move {
+          let Some(admin_handle) = task_slot.borrow_mut().take() else {
+            return Ok(());
+          };
+          match admin_handle.await {
+            Ok(()) if admin_stop.hit() => Ok(()),
+            Ok(()) => Err(Error::Server(String::from(
+              "admin uds listener stopped unexpectedly",
+            ))),
+            Err(err) => Err(Error::Server(format!("admin uds task failed: {err}"))),
+          }
+        }),
+      )
       .map_err(|err| {
         stop.trigger();
         if let Some(handle) = slot.borrow_mut().take() {
@@ -527,23 +530,28 @@ mod kv_imp {
               .map_err(|err| Error::Server(format!("tenant plane init failed: {err}")))?,
           );
           let admin_uds_handle = if let Some(admin_uds_path) = cfg.admin_uds.clone() {
+            let ctrl = AdminUdsCtrl {
+              stop,
+              witness_tx,
+              #[cfg(feature = "role-kv")]
+              cache_ctrl: self.cache_ctrl.clone(),
+              #[cfg(feature = "role-sql")]
+              pg_auth_inval: None,
+            };
+            #[cfg(feature = "mail_send")]
+            let mail_cfg = preloaded.admin_mail_init_cfg(obj.inner.clone());
             Some(
-              start_admin_uds_boot(
-                Rc::clone(&plane),
-                admin_uds_path,
-                cfg.node_key.clone(),
-                boot_gate.clone(),
-                #[cfg(feature = "mail_send")]
-                preloaded.admin_mail_init_cfg(obj.inner.clone()),
-                AdminUdsCtrl {
-                  stop,
-                  witness_tx,
-                  #[cfg(feature = "role-kv")]
-                  cache_ctrl: self.cache_ctrl.clone(),
-                  #[cfg(feature = "role-sql")]
-                  pg_auth_inval: None,
-                },
-              )
+              cold_pin(|| {
+                start_admin_uds_boot(
+                  Rc::clone(&plane),
+                  admin_uds_path,
+                  cfg.node_key.clone(),
+                  boot_gate.clone(),
+                  #[cfg(feature = "mail_send")]
+                  mail_cfg,
+                  ctrl,
+                )
+              })
               .await?,
             )
           } else {
@@ -558,9 +566,8 @@ mod kv_imp {
             }
             return Err(err);
           }
-          match ensure_startup_bootstrap_wait(&plane, !cfg.node.consensus_peer_li.is_empty(), stop)
-            .await
-          {
+          let multi_node = !cfg.node.consensus_peer_li.is_empty();
+          match cold_pin(|| ensure_startup_bootstrap_wait(&plane, multi_node, stop)).await {
             Ok(true) => boot_gate.mark_ready(),
             Ok(false) => {}
             Err(_) if stop.hit() => {}
@@ -589,7 +596,8 @@ mod kv_imp {
         if let Some(admin_uds_path) = cfg.admin_uds.clone()
           && let Some(witness_tx) = witness_tx
         {
-          let handle = start_witness_admin_uds_task(admin_uds_path, stop, witness_tx).await?;
+          let handle =
+            cold_pin(|| start_witness_admin_uds_task(admin_uds_path, stop, witness_tx)).await?;
           if stop.hit() {
             stop.trigger();
             let _ = handle.await;
@@ -718,9 +726,8 @@ mod kv_imp {
         feature = "role-compact",
         feature = "mail_send"
       ))]
-      let extra = module
-        .spawn_li_with_obj_gated(mctx, obj.inner.clone(), drain_gate)
-        .await?;
+      let extra =
+        cold_pin(|| module.spawn_li_with_obj_gated(mctx, obj.inner.clone(), drain_gate)).await?;
       #[cfg(not(any(
         feature = "role-obj",
         feature = "role-kv",
@@ -730,7 +737,7 @@ mod kv_imp {
         feature = "role-compact",
         feature = "mail_send"
       )))]
-      let extra = module.spawn_li_gated(mctx, drain_gate).await?;
+      let extra = cold_pin(|| module.spawn_li_gated(mctx, drain_gate)).await?;
       handle_li.extend(extra);
       Ok(())
     }

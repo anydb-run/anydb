@@ -8,7 +8,7 @@ use anydb_obj_pool::{GcBoundedOutcome, GcPassBudget, PoolCluster, PoolErr, PoolR
 use anydb_obj_wal_rep::{WalGcCfg, WalRepStore};
 use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjResult, ObjStore, PutCond};
 use hio_ctrl::{BackoffState, ExpBackoff};
-use hio_exec::{Either, now_instant, select, sleep, try_spawn_local_in, yield_now};
+use hio_exec::{Either, cold_pin, now_instant, select, sleep, try_spawn_local_in, yield_now};
 use hio_sync::Notify;
 use icode::{Decode, Encode};
 use log::{debug, warn};
@@ -599,11 +599,14 @@ pub(in super::super) fn spawn_ec_gc_loop(
   };
   let coord = default_cluster_coord(cfg, meta_store, GC_LEASE_KEY);
   let task_stop = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    GcLoopState::new(pool, task_stop, ObjGcLoopCfg::default(), coord, wal_gc)
-      .run()
-      .await
-  })
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      GcLoopState::new(pool, task_stop, ObjGcLoopCfg::default(), coord, wal_gc)
+        .run()
+        .await
+    }),
+  )
   .map_err(|err| Error::Server(format!("spawn ec gc loop failed: {err}")))
 }
 
@@ -618,11 +621,14 @@ where
   M: ObjStore + Clone + 'static,
 {
   let task_stop = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    GcLoopState::new(pool, task_stop, cfg, None, None)
-      .run()
-      .await
-  })
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      GcLoopState::new(pool, task_stop, cfg, None, None)
+        .run()
+        .await
+    }),
+  )
   .map_err(|err| Error::Server(format!("spawn ec gc loop failed: {err}")))
 }
 
@@ -638,10 +644,13 @@ where
   M: ObjStore + Clone + 'static,
 {
   let task_stop = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    GcLoopState::new(pool, task_stop, cfg, Some(coord), None)
-      .run()
-      .await
-  })
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      GcLoopState::new(pool, task_stop, cfg, Some(coord), None)
+        .run()
+        .await
+    }),
+  )
   .map_err(|err| Error::Server(format!("spawn ec gc loop failed: {err}")))
 }

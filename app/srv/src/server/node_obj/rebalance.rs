@@ -14,7 +14,7 @@ use anydb_obj_pool::{PoolCluster, PoolErr, PoolState};
 use anydb_spi_obj::{ObjKey, ObjStore};
 use anydb_spi_type::PoolId;
 use hio_ctrl::{BackoffState, ExpBackoff};
-use hio_exec::{Either, select, sleep, try_spawn_local_in, yield_now};
+use hio_exec::{Either, cold_pin, select, sleep, try_spawn_local_in, yield_now};
 use hio_sync::Notify;
 use log::{debug, warn};
 use serde::Serialize;
@@ -638,11 +638,14 @@ pub(super) fn spawn_ec_rebalance_loop(
   let coord = default_cluster_coord(cfg, meta_store.clone(), REBALANCE_LEASE_KEY);
   let loop_cfg = ObjRebalanceLoopCfg::default().with_io_budget(io_budget);
   let task_stop = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    RebalanceLoopState::new(pool, meta_store, task_stop, loop_cfg, coord)
-      .run()
-      .await
-  })
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      RebalanceLoopState::new(pool, meta_store, task_stop, loop_cfg, coord)
+        .run()
+        .await
+    }),
+  )
   .map_err(|err| Error::Server(format!("spawn ec rebalance loop failed: {err}")))
 }
 
@@ -658,11 +661,14 @@ where
   M: ObjStore + Clone + 'static,
 {
   let task_stop = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    RebalanceLoopState::new(pool, meta_store, task_stop, cfg, None)
-      .run()
-      .await
-  })
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      RebalanceLoopState::new(pool, meta_store, task_stop, cfg, None)
+        .run()
+        .await
+    }),
+  )
   .map_err(|err| Error::Server(format!("spawn ec rebalance loop failed: {err}")))
 }
 
@@ -679,10 +685,13 @@ where
   M: ObjStore + Clone + 'static,
 {
   let task_stop = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    RebalanceLoopState::new(pool, meta_store, task_stop, cfg, Some(coord))
-      .run()
-      .await
-  })
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      RebalanceLoopState::new(pool, meta_store, task_stop, cfg, Some(coord))
+        .run()
+        .await
+    }),
+  )
   .map_err(|err| Error::Server(format!("spawn ec rebalance loop failed: {err}")))
 }

@@ -18,7 +18,7 @@ use hio::{PlatDriver, current_driver};
 use hio_cache::{DatasetIdentity, HybridCfg, RecoverMode, RegionCfg};
 use hio_chan::{MAsyncRx, mpmc};
 use hio_ctrl::ExpBackoff;
-use hio_exec::{Either, select, sleep, try_spawn_local_in};
+use hio_exec::{Either, cold_pin, select, sleep, try_spawn_local_in};
 use hio_sync::Notify;
 
 use super::super::{
@@ -338,81 +338,84 @@ impl DeferredHandle {
 /// `stop` immediately so sibling tasks drain before the sole cache close runs,
 /// and propagates the first error.
 pub(super) fn spawn_cache_shutdown_drain(drain: CacheDrainHandles) -> Result<ListenerHandle> {
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let CacheDrainHandles {
-      cache,
-      stop,
-      ctrl_h,
-      mailbox_h,
-      lease_h,
-      compact_h,
-      safepoint_h,
-      rpc_h,
-    } = drain;
-    let mut task_li: Vec<(&'static str, ListenerHandle)> = [
-      rpc_h.map(|h| ("kv_rpc", h)),
-      mailbox_h.map(|h| ("kv_mailbox", h)),
-      Some(("kv_lease", lease_h)),
-      compact_h.map(|h| ("kv_compact", h)),
-      Some(("kv_cache_ctrl", ctrl_h)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    let mut safepoint_fut = Box::pin(safepoint_h.take(&stop));
-    let mut safepoint_done = false;
-    let mut first_err: Option<Error> = None;
-    poll_fn(|cx| {
-      if !safepoint_done && let Poll::Ready(handle) = safepoint_fut.as_mut().poll(cx) {
-        safepoint_done = true;
-        if let Some(handle) = handle {
-          task_li.push(("kv_safepoint", handle));
-        }
-      }
-      let mut idx = 0;
-      while idx < task_li.len() {
-        match Pin::new(&mut task_li[idx].1).poll(cx) {
-          Poll::Ready(outcome) => {
-            let (label, _) = task_li.swap_remove(idx);
-            let task_err = match outcome {
-              Ok(Ok(())) if stop.hit() => None,
-              Ok(Ok(())) => Some(Error::Server(format!(
-                "required KV service task `{label}` exited unexpectedly before shutdown"
-              ))),
-              Ok(Err(err)) => Some(err),
-              Err(err) => Some(Error::Server(format!(
-                "required KV service task `{label}` failed: {err}"
-              ))),
-            };
-            if let Some(err) = task_err {
-              first_err.get_or_insert(err);
-              stop.trigger();
-            }
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let CacheDrainHandles {
+        cache,
+        stop,
+        ctrl_h,
+        mailbox_h,
+        lease_h,
+        compact_h,
+        safepoint_h,
+        rpc_h,
+      } = drain;
+      let mut task_li: Vec<(&'static str, ListenerHandle)> = [
+        rpc_h.map(|h| ("kv_rpc", h)),
+        mailbox_h.map(|h| ("kv_mailbox", h)),
+        Some(("kv_lease", lease_h)),
+        compact_h.map(|h| ("kv_compact", h)),
+        Some(("kv_cache_ctrl", ctrl_h)),
+      ]
+      .into_iter()
+      .flatten()
+      .collect();
+      let mut safepoint_fut = Box::pin(safepoint_h.take(&stop));
+      let mut safepoint_done = false;
+      let mut first_err: Option<Error> = None;
+      poll_fn(|cx| {
+        if !safepoint_done && let Poll::Ready(handle) = safepoint_fut.as_mut().poll(cx) {
+          safepoint_done = true;
+          if let Some(handle) = handle {
+            task_li.push(("kv_safepoint", handle));
           }
-          Poll::Pending => idx += 1,
         }
-      }
-      if task_li.is_empty() && safepoint_done {
-        Poll::Ready(())
-      } else {
-        Poll::Pending
-      }
-    })
-    .await;
+        let mut idx = 0;
+        while idx < task_li.len() {
+          match Pin::new(&mut task_li[idx].1).poll(cx) {
+            Poll::Ready(outcome) => {
+              let (label, _) = task_li.swap_remove(idx);
+              let task_err = match outcome {
+                Ok(Ok(())) if stop.hit() => None,
+                Ok(Ok(())) => Some(Error::Server(format!(
+                  "required KV service task `{label}` exited unexpectedly before shutdown"
+                ))),
+                Ok(Err(err)) => Some(err),
+                Err(err) => Some(Error::Server(format!(
+                  "required KV service task `{label}` failed: {err}"
+                ))),
+              };
+              if let Some(err) = task_err {
+                first_err.get_or_insert(err);
+                stop.trigger();
+              }
+            }
+            Poll::Pending => idx += 1,
+          }
+        }
+        if task_li.is_empty() && safepoint_done {
+          Poll::Ready(())
+        } else {
+          Poll::Pending
+        }
+      })
+      .await;
 
-    let close_res = cache.close().await;
-    if let Some(err) = first_err {
-      if let Err(close_err) = close_res {
-        log::warn!("hybrid cache shutdown close failed after service error: {close_err}");
+      let close_res = cache.close().await;
+      if let Some(err) = first_err {
+        if let Err(close_err) = close_res {
+          log::warn!("hybrid cache shutdown close failed after service error: {close_err}");
+        }
+        return Err(err);
       }
-      return Err(err);
-    }
-    if let Err(close_err) = close_res {
-      return Err(Error::Server(format!(
-        "hybrid cache shutdown close failed: {close_err}"
-      )));
-    }
-    Ok(())
-  })
+      if let Err(close_err) = close_res {
+        return Err(Error::Server(format!(
+          "hybrid cache shutdown close failed: {close_err}"
+        )));
+      }
+      Ok(())
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn cache shutdown drain: {err}")))
 }

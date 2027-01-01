@@ -1,6 +1,13 @@
 #![cfg(feature = "worker_workerd")]
 
 use std::rc::Rc;
+#[cfg(feature = "role-obj")]
+use std::{
+  env, fs,
+  path::PathBuf,
+  process,
+  time::{SystemTime, UNIX_EPOCH},
+};
 
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_obj::MemObjStore;
@@ -121,27 +128,27 @@ async fn verify_large_stream_put_get<H: WorkerHost>(host: &H, binding: &str) {
 }
 
 #[cfg(feature = "role-obj")]
-struct CleanTempDir(std::path::PathBuf);
+struct CleanTempDir(PathBuf);
 
 #[cfg(feature = "role-obj")]
 impl Drop for CleanTempDir {
   fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.0);
+    let _ = fs::remove_dir_all(&self.0);
   }
 }
 
 #[cfg(feature = "role-obj")]
 fn disk_temp_dir(tag: &str) -> CleanTempDir {
-  let nanos = std::time::SystemTime::now()
-    .duration_since(std::time::UNIX_EPOCH)
+  let nanos = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
     .map(|d| d.as_nanos())
     .unwrap_or_default();
-  let dir = std::env::temp_dir().join(format!(
+  let dir = env::temp_dir().join(format!(
     "anydb-ev108-stream-{tag}-{}-{nanos}",
-    std::process::id()
+    process::id()
   ));
-  let _ = std::fs::remove_dir_all(&dir);
-  std::fs::create_dir_all(&dir).expect("create temp disk dir");
+  let _ = fs::remove_dir_all(&dir);
+  fs::create_dir_all(&dir).expect("create temp disk dir");
   CleanTempDir(dir)
 }
 

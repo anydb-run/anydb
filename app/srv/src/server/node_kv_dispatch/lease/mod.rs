@@ -28,7 +28,7 @@ use anydb_spi_cluster::{
 use anydb_spi_type::{Epoch, NodeId, ShardId};
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_ctrl::{ExpBackoff, KeyedCooldown, splitmix64};
-use hio_exec::{Either, select, sleep, try_now_ns, try_spawn_local_in};
+use hio_exec::{Either, cold_pin, select, sleep, try_now_ns, try_spawn_local_in};
 use hio_sync::{Notify, Semaphore};
 
 use self::{
@@ -514,267 +514,276 @@ pub fn spawn_lease_renew_loop<L: LeaseSpi + Clone + 'static>(
   let (core_idx, spi_node) = (args.core_idx, args.spi_node);
   let ctrl_rx = args.mesh.ctrl_rx_li[core_idx].clone();
   let mesh = args.mesh.clone();
-  let orphan_h = match core_idx {
-    0 => Some(spawn_orphan_takeover_watcher(spi_node, mesh, stop)?),
-    _ => None,
-  };
+  let orphan_h = (core_idx == 0)
+    .then(|| spawn_orphan_takeover_watcher(spi_node, mesh, stop))
+    .transpose()?;
   let (kv_done_tx, kv_done_rx) = mpmc::null_async();
   args.mesh.witness().register_kv_lease_loop(kv_done_rx);
   let renew_stop = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let (renew_step, ideal_remaining_ms) = renew_schedule(args.lease_ttl_ms);
-    args.mesh.topo.set_renew_step(renew_step).await;
-    let (done_tx, done_rx) = mpmc::bounded_async::<LoopDoneMsg>(1024);
-    let acq_sem = Rc::new(Semaphore::new(ACQ_MAX_CONCURRENCY));
-    let drain_sem = Rc::new(Semaphore::new(DRAIN_MAX_CONCURRENCY));
-    let (topo_sync_tx, topo_sync_h) = if args.renew_seed_li.is_empty() {
-      (None, None)
-    } else {
-      let (wake, rx) = mpmc::bounded_async(2);
-      let tx = GrantOutbox(PendingGrant::default(), wake);
-      let pending = Rc::clone(&tx.0);
-      let t_stop = renew_stop.clone();
-      let (t_mesh, seed_li) = (args.mesh.clone(), args.renew_seed_li.clone());
-      let h = try_spawn_local_in(BACKGROUND_GROUP, async move {
-        run_grant_sync(pending, rx, &seed_li, core_idx, &t_mesh, &t_stop).await;
-        Ok::<(), Error>(())
-      })
-      .map_err(|err| Error::Server(format!("failed to spawn shard topo sync loop: {err}")))?;
-      (Some(tx), Some(h))
-    };
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let (renew_step, ideal_remaining_ms) = renew_schedule(args.lease_ttl_ms);
+      args.mesh.topo.set_renew_step(renew_step).await;
+      let (done_tx, done_rx) = mpmc::bounded_async::<LoopDoneMsg>(1024);
+      let (topo_sync_tx, topo_sync_h) = if args.renew_seed_li.is_empty() {
+        (None, None)
+      } else {
+        let (wake, rx) = mpmc::bounded_async(2);
+        let tx = GrantOutbox(PendingGrant::default(), wake);
+        let pending = Rc::clone(&tx.0);
+        let t_stop = renew_stop.clone();
+        let (t_mesh, seed_li) = (args.mesh.clone(), args.renew_seed_li.clone());
+        let h = try_spawn_local_in(
+          BACKGROUND_GROUP,
+          cold_pin(move || async move {
+            run_grant_sync(pending, rx, &seed_li, core_idx, &t_mesh, &t_stop).await;
+            Ok::<(), Error>(())
+          }),
+        )
+        .map_err(|err| Error::Server(format!("failed to spawn shard topo sync loop: {err}")))?;
+        (Some(tx), Some(h))
+      };
 
-    let mut state = LeaseLoopState {
-      core_idx,
-      spi_node,
-      mesh: args.mesh,
-      mgr: args.mgr,
-      active_grant_li: args.grant_li,
-      lease_client: args.lease_client,
-      renew_seed_li: args.renew_seed_li,
-      next_renew_at: None,
-      lease_ttl_ms: args.lease_ttl_ms,
-      renew_step,
-      ideal_remaining_ms,
-      stop: renew_stop,
-      acq_sem,
-      drain_sem,
-      done_tx,
-      topo_sync_tx,
-      inflight_acq: BTreeMap::new(),
-      inflight_drain: BTreeMap::new(),
-      shard_gen: BTreeMap::new(),
-      kv_store_cell: args.kv_store_cell,
-      kv_store_ready: args.kv_store_ready,
-      recovery_tasks: BTreeMap::new(),
-      recovery_retry_li: BTreeMap::new(),
-      acq_cooldown: KeyedCooldown::new(),
-      roster_refresh: Rc::default(),
-      pending_reopen: BTreeSet::new(),
-      self_incarnation: None,
-    };
-    state.next_renew_at = state.compute_next_renew_at(false);
-    for shard in state.active_grant_li.keys().copied().collect::<Vec<u64>>() {
-      state.spawn_shard_recovery(shard);
-    }
-    state.fence_grants_if_self_fenced().await;
-    state.refresh_rosters_if_topo_changed().await;
-    let (topo_wake_tx, topo_wake_rx) = mpmc::bounded_async::<()>(1);
-    let watch_tx = topo_wake_tx.clone();
-    let (watch_mesh, watch_stop) = (state.mesh.clone(), state.stop.clone());
-    let topo_watch_h = try_spawn_local_in(BACKGROUND_GROUP, async move {
-      run_topo_roster_watcher(watch_mesh, watch_tx, watch_stop).await;
-      Ok::<(), Error>(())
-    })
-    .map_err(|err| Error::Server(format!("failed to spawn shard topo roster watcher: {err}")))?;
+      let mut state = LeaseLoopState {
+        core_idx,
+        spi_node,
+        mesh: args.mesh,
+        mgr: args.mgr,
+        active_grant_li: args.grant_li,
+        lease_client: args.lease_client,
+        renew_seed_li: args.renew_seed_li,
+        next_renew_at: None,
+        lease_ttl_ms: args.lease_ttl_ms,
+        renew_step,
+        ideal_remaining_ms,
+        stop: renew_stop,
+        acq_sem: Rc::new(Semaphore::new(ACQ_MAX_CONCURRENCY)),
+        drain_sem: Rc::new(Semaphore::new(DRAIN_MAX_CONCURRENCY)),
+        done_tx,
+        topo_sync_tx,
+        inflight_acq: BTreeMap::new(),
+        inflight_drain: BTreeMap::new(),
+        shard_gen: BTreeMap::new(),
+        kv_store_cell: args.kv_store_cell,
+        kv_store_ready: args.kv_store_ready,
+        recovery_tasks: BTreeMap::new(),
+        recovery_retry_li: BTreeMap::new(),
+        acq_cooldown: KeyedCooldown::new(),
+        roster_refresh: Rc::default(),
+        pending_reopen: BTreeSet::new(),
+        self_incarnation: None,
+      };
+      state.next_renew_at = state.compute_next_renew_at(false);
+      for shard in state.active_grant_li.keys().copied().collect::<Vec<u64>>() {
+        state.spawn_shard_recovery(shard);
+      }
+      state.fence_grants_if_self_fenced().await;
+      state.refresh_rosters_if_topo_changed().await;
+      let (topo_wake_tx, topo_wake_rx) = mpmc::bounded_async::<()>(1);
+      let watch_tx = topo_wake_tx.clone();
+      let (watch_mesh, watch_stop) = (state.mesh.clone(), state.stop.clone());
+      let topo_watch_h = try_spawn_local_in(
+        BACKGROUND_GROUP,
+        cold_pin(move || async move {
+          run_topo_roster_watcher(watch_mesh, watch_tx, watch_stop).await;
+          Ok::<(), Error>(())
+        }),
+      )
+      .map_err(|err| Error::Server(format!("failed to spawn shard topo roster watcher: {err}")))?;
 
-    loop {
-      let renew_due = state
-        .next_renew_at
-        .is_some_and(|dl| try_now_ns().is_ok_and(|now_ns| now_ns >= dl));
-      if !renew_due {
-        let ev = wait_lease_event(
-          &state.stop,
-          &ctrl_rx,
-          &done_rx,
-          &topo_wake_rx,
-          state.next_renew_at,
-          true,
-        );
-        match ev.await {
-          LeaseLoopEvent::Stop => break,
-          LeaseLoopEvent::RenewDue => {
-            state.refresh_rosters_if_topo_changed().await;
-          }
-          LeaseLoopEvent::TopoUpdate => {
-            state.fence_grants_if_self_fenced().await;
-            state.refresh_rosters_if_topo_changed().await;
-            continue;
-          }
-          LeaseLoopEvent::Done(msg) => {
-            state.handle_done_msg(msg).await;
-            continue;
-          }
-          LeaseLoopEvent::Ctrl(cmd) => {
-            state.exec_ctrl_cmd(cmd).await;
-            continue;
-          }
-        }
-      }
-      state.drain_msgs(&ctrl_rx, &done_rx, CTRL_BATCH_MAX).await;
-      state.retry_shard_recovery();
-      let mut key_li: Vec<(u64, u64)> = Vec::with_capacity(state.active_grant_li.len());
-      for &shard in state.active_grant_li.keys() {
-        if state.inflight_drain.contains_key(&shard) {
-          continue;
-        }
-        let lease = state.mgr.lease(ShardId::new(shard));
-        key_li.push((lease.map_or(0, |l| l.expire_ms), shard));
-      }
-      key_li.sort_unstable();
-      let (mut had_transient_err, mut consec_no_quorum) = (false, 0_u8);
-      for (_, shard) in key_li {
-        state.drain_msgs(&ctrl_rx, &done_rx, CTRL_SHARD_MAX).await;
-        if state.stop.hit() {
-          break;
-        }
-        if state.inflight_drain.contains_key(&shard) {
-          continue;
-        }
-        let Some(&cur) = state.active_grant_li.get(&shard) else {
-          continue;
-        };
-        let sid = ShardId::new(shard);
-        // Renewal doubles as the fallback wakeup for a shard stuck behind an uncertain floor.
-        if state.mgr.shard_needs_fenced_reopen(sid) {
-          state.request_fenced_reopen(shard).await;
-          continue;
-        }
-        let mut renew_client = state.lease_client.clone();
-        let mut renew_fut = pin!(renew_client.renew(cur));
-        let mut ctrl_cnt = 0_usize;
-        let renew_opt = loop {
-          let ctrl_open = ctrl_cnt < CTRL_BATCH_MAX;
-          let renew_ev = wait_lease_event(
+      loop {
+        let renew_due = state
+          .next_renew_at
+          .is_some_and(|dl| try_now_ns().is_ok_and(|now_ns| now_ns >= dl));
+        if !renew_due {
+          let ev = wait_lease_event(
             &state.stop,
             &ctrl_rx,
             &done_rx,
             &topo_wake_rx,
-            None,
-            ctrl_open,
+            state.next_renew_at,
+            true,
           );
-          match select(&mut renew_fut, renew_ev).await {
-            Either::Left(res) => break Some(res),
-            Either::Right(LeaseLoopEvent::Stop) => break None,
-            Either::Right(LeaseLoopEvent::Done(msg)) => state.handle_done_msg(msg).await,
-            Either::Right(LeaseLoopEvent::Ctrl(cmd)) => {
-              ctrl_cnt += 1;
-              state.exec_ctrl_cmd(cmd).await;
-            }
-            Either::Right(LeaseLoopEvent::RenewDue) => {}
-            Either::Right(LeaseLoopEvent::TopoUpdate) => {
-              state.fence_grants_if_self_fenced().await;
+          match ev.await {
+            LeaseLoopEvent::Stop => break,
+            LeaseLoopEvent::RenewDue => {
               state.refresh_rosters_if_topo_changed().await;
             }
+            LeaseLoopEvent::TopoUpdate => {
+              state.fence_grants_if_self_fenced().await;
+              state.refresh_rosters_if_topo_changed().await;
+              continue;
+            }
+            LeaseLoopEvent::Done(msg) => {
+              state.handle_done_msg(msg).await;
+              continue;
+            }
+            LeaseLoopEvent::Ctrl(cmd) => {
+              state.exec_ctrl_cmd(cmd).await;
+              continue;
+            }
           }
+        }
+        state.drain_msgs(&ctrl_rx, &done_rx, CTRL_BATCH_MAX).await;
+        state.retry_shard_recovery();
+        let mut key_li: Vec<(u64, u64)> = Vec::with_capacity(state.active_grant_li.len());
+        for &shard in state.active_grant_li.keys() {
+          if state.inflight_drain.contains_key(&shard) {
+            continue;
+          }
+          let lease = state.mgr.lease(ShardId::new(shard));
+          key_li.push((lease.map_or(0, |l| l.expire_ms), shard));
+        }
+        key_li.sort_unstable();
+        let (mut had_transient_err, mut consec_no_quorum) = (false, 0_u8);
+        for (_, shard) in key_li {
+          state.drain_msgs(&ctrl_rx, &done_rx, CTRL_SHARD_MAX).await;
           if state.stop.hit() {
-            break None;
+            break;
           }
-        };
-        let Some(renew_res) = renew_opt else { break };
-        let held = state.active_grant_li.get(&shard);
-        if state.inflight_drain.contains_key(&shard) || held.is_none_or(|g| g.epoch != cur.epoch) {
-          continue;
-        }
-        match renew_res {
-          Ok(next) => {
-            consec_no_quorum = 0;
-            if state.renew_seed_li.is_empty() {
-              let topo = &state.mesh.topo;
-              topo
-                .upsert_shard_grant(next.shard, next.owner, next.epoch)
-                .await;
+          if state.inflight_drain.contains_key(&shard) {
+            continue;
+          }
+          let Some(&cur) = state.active_grant_li.get(&shard) else {
+            continue;
+          };
+          let sid = ShardId::new(shard);
+          // Renewal doubles as the fallback wakeup for a shard stuck behind an uncertain floor.
+          if state.mgr.shard_needs_fenced_reopen(sid) {
+            state.request_fenced_reopen(shard).await;
+            continue;
+          }
+          let mut renew_client = state.lease_client.clone();
+          let mut renew_fut = pin!(renew_client.renew(cur));
+          let mut ctrl_cnt = 0_usize;
+          let renew_opt = loop {
+            let ctrl_open = ctrl_cnt < CTRL_BATCH_MAX;
+            let renew_ev = wait_lease_event(
+              &state.stop,
+              &ctrl_rx,
+              &done_rx,
+              &topo_wake_rx,
+              None,
+              ctrl_open,
+            );
+            match select(&mut renew_fut, renew_ev).await {
+              Either::Left(res) => break Some(res),
+              Either::Right(LeaseLoopEvent::Stop) => break None,
+              Either::Right(LeaseLoopEvent::Done(msg)) => state.handle_done_msg(msg).await,
+              Either::Right(LeaseLoopEvent::Ctrl(cmd)) => {
+                ctrl_cnt += 1;
+                state.exec_ctrl_cmd(cmd).await;
+              }
+              Either::Right(LeaseLoopEvent::RenewDue) => {}
+              Either::Right(LeaseLoopEvent::TopoUpdate) => {
+                state.fence_grants_if_self_fenced().await;
+                state.refresh_rosters_if_topo_changed().await;
+              }
             }
-            state.active_grant_li.insert(shard, next);
-            if next.epoch != cur.epoch {
-              state.notify_commit_wake();
+            if state.stop.hit() {
+              break None;
+            }
+          };
+          let Some(renew_res) = renew_opt else { break };
+          let held = state.active_grant_li.get(&shard);
+          if state.inflight_drain.contains_key(&shard) || held.is_none_or(|g| g.epoch != cur.epoch)
+          {
+            continue;
+          }
+          match renew_res {
+            Ok(next) => {
+              consec_no_quorum = 0;
+              if state.renew_seed_li.is_empty() {
+                let topo = &state.mesh.topo;
+                topo
+                  .upsert_shard_grant(next.shard, next.owner, next.epoch)
+                  .await;
+              }
+              state.active_grant_li.insert(shard, next);
+              if next.epoch != cur.epoch {
+                state.notify_commit_wake();
+              }
+            }
+            Err(ref err) if is_terminal_lease_err(err) => {
+              consec_no_quorum = 0;
+              state.retire_local_grant(shard, cur, err).await;
+            }
+            Err(DriverErr::NoQuorum) => {
+              had_transient_err = true;
+              consec_no_quorum = consec_no_quorum.saturating_add(1);
+              if consec_no_quorum >= 2 {
+                break;
+              }
+            }
+            Err(err @ (NotLeader { .. } | Partitioned(_) | NotRoutable(_) | Io(_))) => {
+              had_transient_err = true;
+              log::debug!("shard {sid} core {core_idx} transient lease renew error: {err}");
+            }
+            Err(err) => {
+              log::warn!("shard {sid} core {core_idx} unexpected lease renew error: {err}")
             }
           }
-          Err(ref err) if is_terminal_lease_err(err) => {
-            consec_no_quorum = 0;
-            state.retire_local_grant(shard, cur, err).await;
+        }
+        if state.stop.hit() {
+          break;
+        }
+        state.next_renew_at = state.compute_next_renew_at(had_transient_err);
+        state.retry_shard_recovery();
+      }
+      state.acq_sem.close();
+      state.drain_sem.close();
+      for (shard, waiters) in mem::take(&mut state.inflight_acq) {
+        reply_acq_waiters(waiters, &Err(acq_unavailable(shard, LOOP_STOPPED)));
+      }
+      for (_, (_, _, reply)) in mem::take(&mut state.inflight_drain) {
+        fail_grant_reply(Some(reply));
+      }
+      for (_, task) in mem::take(&mut state.recovery_tasks) {
+        task.abort.abort();
+        let _ = task.handle.await;
+      }
+      drop(state.topo_sync_tx.take());
+      topo_watch_h.cancel();
+      let _ = topo_watch_h.await;
+      drop(topo_wake_tx);
+      for h in [topo_sync_h, orphan_h].into_iter().flatten() {
+        let _ = h.await;
+      }
+      while let Ok(cmd) = ctrl_rx.try_recv() {
+        match cmd {
+          CoreLeaseCmd::Acquire { shard_id, reply }
+          | CoreLeaseCmd::AcquireOnDemand { shard_id, reply } => {
+            let _ = reply.try_send(Err(acq_unavailable(shard_id, LOOP_STOPPED)));
           }
-          Err(DriverErr::NoQuorum) => {
-            had_transient_err = true;
-            consec_no_quorum = consec_no_quorum.saturating_add(1);
-            if consec_no_quorum >= 2 {
-              break;
-            }
-          }
-          Err(err @ (NotLeader { .. } | Partitioned(_) | NotRoutable(_) | Io(_))) => {
-            had_transient_err = true;
-            log::debug!("shard {sid} core {core_idx} transient lease renew error: {err}");
-          }
-          Err(err) => log::warn!("shard {sid} core {core_idx} unexpected lease renew error: {err}"),
+          CoreLeaseCmd::Drain { reply, .. } => fail_grant_reply(Some(reply)),
+          CoreLeaseCmd::ReopenFenced { .. } => {}
         }
       }
-      if state.stop.hit() {
-        break;
-      }
-      state.next_renew_at = state.compute_next_renew_at(had_transient_err);
-      state.retry_shard_recovery();
-    }
-    state.acq_sem.close();
-    state.drain_sem.close();
-    for (shard, waiters) in mem::take(&mut state.inflight_acq) {
-      reply_acq_waiters(waiters, &Err(acq_unavailable(shard, LOOP_STOPPED)));
-    }
-    for (_, (_, _, reply)) in mem::take(&mut state.inflight_drain) {
-      fail_grant_reply(Some(reply));
-    }
-    for (_, task) in mem::take(&mut state.recovery_tasks) {
-      task.abort.abort();
-      let _ = task.handle.await;
-    }
-    drop(state.topo_sync_tx.take());
-    topo_watch_h.cancel();
-    let _ = topo_watch_h.await;
-    drop(topo_wake_tx);
-    for h in [topo_sync_h, orphan_h].into_iter().flatten() {
-      let _ = h.await;
-    }
-    while let Ok(cmd) = ctrl_rx.try_recv() {
-      match cmd {
-        CoreLeaseCmd::Acquire { shard_id, reply }
-        | CoreLeaseCmd::AcquireOnDemand { shard_id, reply } => {
-          let _ = reply.try_send(Err(acq_unavailable(shard_id, LOOP_STOPPED)));
+      while let Ok(msg) = done_rx.try_recv() {
+        if let LoopDoneMsg::Acq(shard, _, Ok(grant)) = msg {
+          state.active_grant_li.insert(shard, grant);
         }
-        CoreLeaseCmd::Drain { reply, .. } => fail_grant_reply(Some(reply)),
-        CoreLeaseCmd::ReopenFenced { .. } => {}
       }
-    }
-    while let Ok(msg) = done_rx.try_recv() {
-      if let LoopDoneMsg::Acq(shard, _, Ok(grant)) = msg {
-        state.active_grant_li.insert(shard, grant);
-      }
-    }
-    let store_snap = state.kv_store_cell.get().map(|s| match &*s.client {
-      KvClientHandle::Plain(c) => c.topo_snapshot(),
-      #[cfg(feature = "quic-mtls")]
-      KvClientHandle::Peer(c) => c.topo_snapshot(),
-    });
-    shutdown_leases_and_drain(ShutdownLeaseCtx {
-      core_idx,
-      spi_node,
-      mgr: &state.mgr,
-      mesh: &state.mesh,
-      lease_client: &state.lease_client,
-      grants: mem::take(&mut state.active_grant_li),
-      seed_li: &state.renew_seed_li,
-      store_snap,
-    })
-    .await;
-    drop(kv_done_tx);
-    Ok(())
-  })
+      let store_snap = state.kv_store_cell.get().map(|s| match &*s.client {
+        KvClientHandle::Plain(c) => c.topo_snapshot(),
+        #[cfg(feature = "quic-mtls")]
+        KvClientHandle::Peer(c) => c.topo_snapshot(),
+      });
+      shutdown_leases_and_drain(ShutdownLeaseCtx {
+        core_idx,
+        spi_node,
+        mgr: &state.mgr,
+        mesh: &state.mesh,
+        lease_client: &state.lease_client,
+        grants: mem::take(&mut state.active_grant_li),
+        seed_li: &state.renew_seed_li,
+        store_snap,
+      })
+      .await;
+      drop(kv_done_tx);
+      Ok(())
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn shard lease renew loop: {err}")))
 }

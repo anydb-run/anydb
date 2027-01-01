@@ -11,7 +11,7 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{DeadlineMs, Epoch, HlcTs, ShardId, tso_to_hlc_u64};
 use hio_chan::{MAsyncRx, MAsyncTx, TrySendErr, mpmc};
-use hio_exec::{Either, select, sleep, try_spawn_local_in, try_wall_clock_ms};
+use hio_exec::{Either, cold_pin, select, sleep, try_spawn_local_in, try_wall_clock_ms};
 use hio_rpc::CallBudget;
 use ihash::{HashMap, HashMapExt};
 
@@ -385,10 +385,13 @@ where
 {
   let poll_ms = cfg.node.compact_poll_ms.max(MIN_REMOTE_SAFEPOINT_POLL_MS);
   let stop_wait = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    run_query_safepoint_loop(backend, remote, mode, poll_ms, stop_wait).await;
-    Ok(())
-  })
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      run_query_safepoint_loop(backend, remote, mode, poll_ms, stop_wait).await;
+      Ok(())
+    }),
+  )
   .map_err(|err| Error::Server(format!("spawn query safe-point failed: {err}")))
 }
 
@@ -639,9 +642,12 @@ where
     coverage_cache: HashMap::new(),
   };
   let stop_wait = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    run_safepoint_loop_with_remote(mgr, ctx, poll_ms, stop_wait).await;
-    Ok(())
-  })
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      run_safepoint_loop_with_remote(mgr, ctx, poll_ms, stop_wait).await;
+      Ok(())
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn safe-point coordinator: {err}")))
 }

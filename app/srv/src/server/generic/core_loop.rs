@@ -10,7 +10,7 @@ use std::rc::Rc;
 use anydb_net::Shutdown;
 use hio::rt::CoreCtx;
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
-use hio_exec::{Either, cold_pin, select, try_spawn_local_in};
+use hio_exec::{Either, JoinHandle, cold_pin, select, try_spawn_local_in};
 use sd_reload::DrainGate;
 
 #[cfg(feature = "role-s3")]
@@ -18,7 +18,7 @@ use super::S3Handoff;
 use super::{
   ModuleServiceMask,
   coord::{ControlChannels, CoreCoordRoute},
-  kv_gate::{CoreBootCtx, KvBootstrapArgs, MeshHandle, ServicePreload, broadcast_boot},
+  kv_gate::{CoreBootCtx, MeshHandle, ServicePreload, broadcast_boot},
 };
 #[cfg(feature = "worker_workerd")]
 use crate::admin::http::{DeployRx, deploy_channel};
@@ -49,8 +49,8 @@ use crate::{
   server::{
     admin_uds::BootGate,
     bootstrap::{
-      ServerBootstrap, await_listener_li, finalize_core_outcome, prefer_primary_error,
-      spawn_signal_fanout, spawn_stop_bridge,
+      ListenerHandle, ServerBootstrap, await_listener_li, finalize_core_outcome,
+      prefer_primary_error, spawn_signal_fanout, spawn_stop_bridge,
     },
     sched::BACKGROUND_GROUP,
     scope::ModuleScope,
@@ -109,11 +109,11 @@ pub(super) struct GenericCoreArgs {
 /// Releases every sibling backend gate once when the coordinator core leaves the
 /// boot path, including early failures and unwinds, so siblings parked in
 /// `select(backend_stop.wait(), rx.recv())` are never left waiting forever.
-struct BackendReleaseGuard(Vec<MAsyncTx<mpmc::One<()>>>);
+pub(super) struct BackendReleaseGuard(pub(super) Vec<MAsyncTx<mpmc::One<()>>>);
 
 impl BackendReleaseGuard {
   /// Drains the retained senders, waking every listening sibling gate once.
-  fn release(&mut self) {
+  pub(super) fn release(&mut self) {
     for tx in self.0.drain(..) {
       let _ = tx.try_send(());
     }
@@ -126,22 +126,56 @@ impl Drop for BackendReleaseGuard {
   }
 }
 
-/// Returns whether any `ANYDB_INIT_*` password variable requests env-driven bootstrap.
-#[cfg(any(
-  feature = "role-kv",
-  feature = "role-sql",
-  feature = "role-s3",
-  feature = "role-compact",
-  feature = "role-cron",
-  feature = "role-worker",
-  feature = "dns",
-  feature = "mail_send"
-))]
-fn bootstrap_env_configured() -> bool {
-  use std::env::var_os;
+#[inline(never)]
+fn spawn_boot_shutdown_watch(
+  stop: &Shutdown,
+  backend_stop: &Shutdown,
+  early_boot_done: &Shutdown,
+) -> CoreResult<JoinHandle<()>, Error> {
+  let (early_stop, early_backend_stop, early_done) =
+    (stop.clone(), backend_stop.clone(), early_boot_done.clone());
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      if matches!(
+        select(early_stop.wait(), early_done.wait()).await,
+        Either::Left(())
+      ) {
+        early_backend_stop.trigger();
+      }
+    }),
+  )
+  .map_err(|err| Error::Server(format!("failed to spawn boot shutdown watcher: {err}")))
+}
 
-  let set = |k| var_os(k).is_some_and(|v| !v.is_empty());
-  set("ANYDB_INIT_PASSWORD_FILE") || set("ANYDB_INIT_PASSWORD") || set("ANYDB_INIT_ADMIN_PASSWORD")
+#[inline(never)]
+fn spawn_backend_listener_watch(
+  backend_stop: &Shutdown,
+  stop: &Shutdown,
+  backend_handles: Vec<ListenerHandle>,
+  backend_err: &Rc<RefCell<Option<Error>>>,
+) -> CoreResult<JoinHandle<()>, Error> {
+  let bstop = backend_stop.clone();
+  let sstop = stop.clone();
+  let berr = Rc::clone(backend_err);
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      if let Err(err) = await_listener_li(&bstop, backend_handles).await {
+        sstop.trigger();
+        bstop.trigger();
+        let mut slot = berr.borrow_mut();
+        if slot.is_none() {
+          *slot = Some(err);
+        }
+      }
+    }),
+  )
+  .map_err(|err| {
+    Error::Server(format!(
+      "failed to spawn generic backend listener watcher: {err}"
+    ))
+  })
 }
 
 pub(super) async fn drive_generic_core(
@@ -293,18 +327,9 @@ pub(super) async fn drive_generic_core(
     boot.stop(),
   );
   let result = cold_pin(|| async {
-    let (mut service_handles, mut backend_handles) = (Vec::new(), Vec::new());
+    let mut backend_handles = Vec::new();
     let (backend_stop, early_boot_done) = (Shutdown::new(), Shutdown::new());
-    let (early_stop, early_backend_stop, early_done) =
-      (stop.clone(), backend_stop.clone(), early_boot_done.clone());
-    let early_watch = match try_spawn_local_in(BACKGROUND_GROUP, async move {
-      if matches!(
-        select(early_stop.wait(), early_done.wait()).await,
-        Either::Left(())
-      ) {
-        early_backend_stop.trigger();
-      }
-    }) {
+    let early_watch = match spawn_boot_shutdown_watch(&stop, &backend_stop, &early_boot_done) {
       Ok(handle) => handle,
       Err(err) => {
         if ctx.core_idx == 0 {
@@ -313,9 +338,7 @@ pub(super) async fn drive_generic_core(
         } else if let Some(tx) = service_done_tx {
           let _ = tx.try_send(());
         }
-        return Err(Error::Server(format!(
-          "failed to spawn boot shutdown watcher: {err}"
-        )));
+        return Err(err);
       }
     };
 
@@ -348,7 +371,7 @@ pub(super) async fn drive_generic_core(
           broadcast_boot(&boot_tx_li, false);
         }
         backend_release_guard.release();
-        let _ = await_listener_li(&backend_stop, backend_handles).await;
+        let _ = cold_pin(|| await_listener_li(&backend_stop, backend_handles)).await;
         if let Some(tx) = service_done_tx {
           let _ = tx.try_send(());
         }
@@ -388,19 +411,7 @@ pub(super) async fn drive_generic_core(
     let backend_watch = if backend_handles.is_empty() {
       None
     } else {
-      let bstop = backend_stop.clone();
-      let sstop = stop.clone();
-      let berr = Rc::clone(&backend_err);
-      match try_spawn_local_in(BACKGROUND_GROUP, async move {
-        if let Err(err) = await_listener_li(&bstop, backend_handles).await {
-          sstop.trigger();
-          bstop.trigger();
-          let mut slot = berr.borrow_mut();
-          if slot.is_none() {
-            *slot = Some(err);
-          }
-        }
-      }) {
+      match spawn_backend_listener_watch(&backend_stop, &stop, backend_handles, &backend_err) {
         Ok(h) => Some(h),
         Err(err) => {
           early_boot_done.trigger();
@@ -413,75 +424,33 @@ pub(super) async fn drive_generic_core(
           if let Some(tx) = service_done_tx {
             let _ = tx.try_send(());
           }
-          return Err(Error::Server(format!(
-            "failed to spawn generic backend listener watcher: {err}"
-          )));
+          return Err(err);
         }
       }
     };
 
-    let initialized = if stop.hit() {
-      broadcast_boot(&boot_tx_li, false);
-      false
-    } else if ctx.core_idx == 0 {
-      let ok = match boot::wait_kv_bootstrap(
-        &node_kv,
-        KvBootstrapArgs {
-          cfg: &worker_cfg,
-          witness_tx: roles.consensus.then(|| mesh.witness_ctrl_tx()).flatten(),
-          boot_gate: &boot_gate,
-          stop: &stop,
-          reload_handle: reload_handle.as_ref(),
-          obj: &node_obj,
-          preloaded: &preloaded,
-          #[cfg(any(
-            feature = "role-kv",
-            feature = "role-sql",
-            feature = "role-s3",
-            feature = "role-compact",
-            feature = "role-cron",
-            feature = "role-worker",
-            feature = "dns",
-            feature = "mail_send"
-          ))]
-          needs_bootstrap: worker_cfg.admin_uds.is_some()
-            || roles.sql
-            || roles.s3
-            || roles.worker
-            || roles.cron
-            || roles.dns
-            || roles.mail
-            || (roles.kv
-              && (worker_cfg.node.consensus_peer_li.is_empty() || bootstrap_env_configured())),
-        },
-      )
-      .await
-      {
-        Ok(ok) => ok && !stop.hit(),
-        Err(err) => {
-          early_boot_done.trigger();
-          let _ = early_watch.await;
-          broadcast_boot(&boot_tx_li, false);
-          backend_release_guard.release();
-          backend_stop.trigger();
-          if let Some(w) = backend_watch {
-            let _ = w.await;
-          }
-          return Err(err);
-        }
-      };
-      // Publish every descriptor before waking any sibling. A failed fan-out
-      // must leave all workers gated, including those already holding a clone.
+    let boot_res = boot::run_bootstrap_phase(boot::BootstrapPhaseArgs {
+      cfg: &worker_cfg,
+      roles,
+      core_idx: ctx.core_idx,
+      node_kv: &node_kv,
+      node_obj: &node_obj,
+      mesh: &mesh,
+      boot_gate: &boot_gate,
+      boot_tx_li: &boot_tx_li,
+      boot_rx,
+      reload_handle: reload_handle.as_ref(),
+      preloaded: &preloaded,
+      stop: &stop,
       #[cfg(feature = "role-s3")]
-      if ok
-        && let Some(route) = &s3_handoff
-        && let Err(err) = route.publish(&worker_cfg)
-      {
-        early_boot_done.trigger();
-        let _ = early_watch.await;
-        broadcast_boot(&boot_tx_li, false);
-        stop.trigger();
-        node_kv.drain_admin_uds(&stop).await;
+      s3_handoff: s3_handoff.as_ref(),
+    })
+    .await;
+    early_boot_done.trigger();
+    let _ = early_watch.await;
+    let initialized = match boot_res {
+      Ok(ok) => ok,
+      Err(err) => {
         backend_release_guard.release();
         backend_stop.trigger();
         if let Some(w) = backend_watch {
@@ -489,174 +458,63 @@ pub(super) async fn drive_generic_core(
         }
         return Err(err);
       }
-      broadcast_boot(&boot_tx_li, ok);
-      ok
-    } else if let Some(rx) = boot_rx {
-      let ok = matches!(
-        select(stop.wait(), rx.recv()).await,
-        Either::Right(Ok(true))
-      );
-      if ok {
-        boot_gate.mark_ready();
-      }
-      ok
-    } else if !node_kv.has_kv() {
-      boot_gate.mark_ready();
-      true
-    } else {
-      false
     };
-    early_boot_done.trigger();
-    let _ = early_watch.await;
 
-    let service_res = if !initialized || stop.hit() {
-      #[cfg(feature = "role-s3")]
-      {
-        // Seal this core's empty handoff slot before leaving so a sibling still
-        // accepting falls back to local adoption instead of queueing into a
-        // core that will never serve.
-        if let Some(handoff) = s3_handoff.as_ref() {
-          let _ = handoff.route.seal();
-        }
-        drop(s3_handoff);
-      }
-      node_kv.drain_admin_uds(&stop).await;
-      Ok(())
-    } else {
-      let deploy = deploy_handle
-        .take()
-        .unwrap_or_else(AdminDeployHandle::empty);
-      let spawn_res = boot::spawn_core_services(
-        boot::CoreSpawnArgs {
-          boot: service_boot,
-          node_obj: &node_obj,
-          node_kv: &node_kv,
-          mask,
-          scope: &scope,
-          stat_li: boot.stat_li(),
-          drain_gate: drain_gate.as_ref(),
-          preloaded,
-          deploy,
-          #[cfg(feature = "role-s3")]
-          s3_handoff,
-          #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
-          worker_secret_rx: worker_secret_rx.take(),
-          #[cfg(feature = "worker_workerd")]
-          outbox_probe,
-        },
-        &mut service_handles,
-      )
-      .await;
-      if let Err(err) = spawn_res {
-        stop.trigger();
-        for tx in &signal_tx_li {
-          let _ = tx.try_send(());
-        }
-        node_kv.drain_admin_uds(&stop).await;
-        let _ = await_listener_li(&stop, service_handles).await;
-        Err(err)
-      } else {
-        if let Some(tx) = ready_tx {
-          let _ = tx.try_send(true);
-        }
-        if let Some(rh) = reload_handle.take() {
-          let mut all_ready = !stop.hit();
-          for rx in ready_rx_li {
-            if !matches!(
-              select(stop.wait(), rx.recv()).await,
-              Either::Right(Ok(true))
-            ) {
-              all_ready = false;
-              break;
-            }
-          }
-          if all_ready && !stop.hit() {
-            service_ready.set(true);
-            let _ = rh.notify_status_ready("ready");
-          }
-        }
-        if service_handles.is_empty() {
-          if backend_watch.is_some() {
-            stop.wait().await;
-          }
-          Ok(())
-        } else {
-          await_listener_li(&stop, service_handles).await
-        }
-      }
-    };
+    let deploy = deploy_handle
+      .take()
+      .unwrap_or_else(AdminDeployHandle::empty);
+    let service_res = boot::run_services_phase(boot::ServicesPhaseArgs {
+      initialized,
+      stop: &stop,
+      signal_tx_li: &signal_tx_li,
+      ready_tx,
+      ready_rx_li,
+      reload_handle: reload_handle.take(),
+      service_ready: &service_ready,
+      has_backend_watch: backend_watch.is_some(),
+      spawn_args: boot::CoreSpawnArgs {
+        boot: service_boot,
+        node_obj: &node_obj,
+        node_kv: &node_kv,
+        mask,
+        scope: &scope,
+        stat_li: boot.stat_li(),
+        drain_gate: drain_gate.as_ref(),
+        preloaded,
+        deploy,
+        #[cfg(feature = "role-s3")]
+        s3_handoff,
+        #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
+        worker_secret_rx: worker_secret_rx.take(),
+        #[cfg(feature = "worker_workerd")]
+        outbox_probe,
+      },
+    })
+    .await;
     if service_res.is_err() {
       stop.trigger();
       for tx in &signal_tx_li {
         let _ = tx.try_send(());
       }
     }
-    let cluster_drain_res = if ctx.core_idx == 0 {
-      if let Some(rx) = service_done_rx {
-        for _ in 0..actual_cnt.saturating_sub(1) {
-          if matches!(
-            select(backend_stop.wait(), rx.recv()).await,
-            Either::Left(()) | Either::Right(Err(_))
-          ) {
-            break;
-          }
-        }
-      }
-      let flush_err = service_res
-        .as_ref()
-        .err()
-        .map_or(String::new(), ToString::to_string);
-      #[cfg(any(
-        feature = "role-kv",
-        feature = "role-sql",
-        feature = "role-s3",
-        feature = "role-compact",
-        feature = "role-cron",
-        feature = "role-worker",
-        feature = "dns",
-        feature = "mail_send"
-      ))]
-      let res = if let Some(ref dctx) = drain_ctx
-        && initialized
-        && !backend_stop.hit()
-      {
-        dctx
-          .run_barrier(service_res.is_ok(), &flush_err, &backend_stop)
-          .await
-      } else {
-        Ok(())
-      };
-      #[cfg(not(any(
-        feature = "role-kv",
-        feature = "role-sql",
-        feature = "role-s3",
-        feature = "role-compact",
-        feature = "role-cron",
-        feature = "role-worker",
-        feature = "dns",
-        feature = "mail_send"
-      )))]
-      let res = {
-        let _ = (&drain_ctx, initialized, &backend_stop);
-        if service_res.is_ok() {
-          Ok(())
-        } else {
-          Err(Error::Server(flush_err))
-        }
-      };
-      backend_release_guard.release();
-      res
-    } else {
-      if let Some(tx) = service_done_tx {
-        let _ = tx.try_send(());
-      }
-      // A sibling that never finished booting must not wait for a coordinator
-      // release that this topology path will not drive.
-      if initialized && let Some(rx) = backend_release_rx {
-        let _ = select(backend_stop.wait(), rx.recv()).await;
-      }
-      Ok(())
-    };
+    let flush_err = service_res
+      .as_ref()
+      .err()
+      .map_or(String::new(), ToString::to_string);
+    let cluster_drain_res = boot::run_drain_phase(boot::DrainPhaseArgs {
+      core_idx: ctx.core_idx,
+      actual_cnt,
+      initialized,
+      service_ok: service_res.is_ok(),
+      flush_err,
+      backend_stop: &backend_stop,
+      service_done_tx,
+      service_done_rx,
+      backend_release_guard: &mut backend_release_guard,
+      backend_release_rx,
+      drain_ctx,
+    })
+    .await;
     backend_stop.trigger();
     let watch_res = match backend_watch {
       Some(watch) => watch.await.map_err(Error::from),
