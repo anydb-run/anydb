@@ -180,7 +180,7 @@ fn param_type_list_rejects_above_max_param() -> Result<(), Error> {
     Err(Error::InvalidParameter(_))
   ));
   assert!(matches!(
-    Binder::bind_sql_typed(&schema, ctx(), role(), "SELECT $extra", &at_limit),
+    Binder::bind_sql_typed(&schema, ctx(), role(), "SELECT :extra", &at_limit),
     Err(Error::InvalidParameter(_))
   ));
   Ok(())

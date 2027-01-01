@@ -572,6 +572,7 @@ fn annotate_explain_point_access<B: KvStore + Clone + 'static, P: TenantPlaneSpi
   let table = fast.store.meta().name.as_str();
   let suffix = fast.lock.map_or("", |(strength, _)| lock_label(strength));
   let replacement = match probe {
+    PointProbe::Pk(handle_li) if handle_li.is_empty() => return rendered,
     PointProbe::Pk(handle_li) if handle_li.len() > 1 => {
       format!(
         "BatchPointGet on {table} (keys={}){suffix}",
@@ -579,6 +580,7 @@ fn annotate_explain_point_access<B: KvStore + Clone + 'static, P: TenantPlaneSpi
       )
     }
     PointProbe::Pk(_) => format!("PointGet on {table}{suffix}"),
+    PointProbe::UniqueIndex { keys, .. } if keys.is_empty() => return rendered,
     PointProbe::UniqueIndex { index_name, .. } => {
       format!("PointGet on {table} using {index_name}{suffix}")
     }

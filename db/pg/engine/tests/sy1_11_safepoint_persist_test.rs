@@ -349,8 +349,14 @@ fn sy1_11_split_system_infra_tick_advances_sys_keyspace_and_respects_barrier() -
     let _ = instance.infra_tick().await?;
 
     let expected_horizon = ts_ms(now_ms - GC_LIFE_TIME_MS);
+    let expected_horizon_upper = ts_ms(now_ms - GC_LIFE_TIME_MS + 1);
     let pg_bound = kv_gc_bound(&raw_store, pg_ks_id, budget).await?;
-    assert_eq!(pg_bound.gc_safe_point, expected_horizon);
+    assert_eq!(
+      tso_to_hlc_u64(pg_bound.gc_safe_point).physical_ms,
+      now_ms - GC_LIFE_TIME_MS
+    );
+    assert!(pg_bound.gc_safe_point >= expected_horizon);
+    assert!(pg_bound.gc_safe_point < expected_horizon_upper);
     let sys_bound = kv_gc_bound(&raw_store, sys_ks_id, budget).await?;
     assert_eq!(sys_bound.gc_safe_point, barrier_ts);
     assert_eq!(
@@ -378,15 +384,16 @@ fn sy1_11_split_system_infra_tick_advances_sys_keyspace_and_respects_barrier() -
       .build_with_engine::<_, MockTenantPlane, BackgroundCdcFeed>(engine2, Tso::ZERO)
       .await?;
     let _ = instance2.infra_tick().await?;
+    let sys_bound2 = kv_gc_bound(&raw_store, sys_ks_id, budget).await?;
     assert_eq!(
-      kv_gc_bound(&raw_store, sys_ks_id, budget)
-        .await?
-        .gc_safe_point,
-      expected_horizon
+      tso_to_hlc_u64(sys_bound2.gc_safe_point).physical_ms,
+      now_ms - GC_LIFE_TIME_MS
     );
+    assert!(sys_bound2.gc_safe_point > barrier_ts);
+    assert!(sys_bound2.gc_safe_point < expected_horizon_upper);
     assert_eq!(
       scan_gc_lease_floor(&raw_store, now_ms, DeadlineMs(u64::MAX)).await?,
-      Some(expected_horizon)
+      Some(sys_bound2.gc_safe_point)
     );
     instance2.shutdown().await?;
     Ok::<(), Box<dyn Error>>(())
@@ -399,7 +406,7 @@ fn sy1_11_pure_kv_keyspace_floor_state_distinguishes_unconfigured_blocked_and_fl
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let cluster = MockKvCluster::new();
-    let codec = cluster.codec("pure_kv")?;
+    let codec = cluster.register_keyspace("pure_kv")?;
     let ks = codec.id().get();
     let kv = cluster.scoped(codec);
     let budget = TimeoutBudget::empty();

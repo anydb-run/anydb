@@ -86,7 +86,7 @@ pub(crate) fn cast_value_mod<'a>(
       wall.to_zoned_datetime(ctx.time_zone())?.timestamp(),
     ));
   }
-  if from == to && !text_mod {
+  if from == to && !text_mod && to != SqlType::Name {
     return Ok(value);
   }
   // A catalog vector is an array with zero-based subscripts; widening it to a
@@ -159,6 +159,9 @@ pub(crate) fn cast_value_mod<'a>(
         }
       };
       let Some(width) = CharacterWidth::from_typmod(type_mod).filter(|_| text_mod) else {
+        if to == SqlType::Name {
+          return Ok(Datum::Text(truncate_pg_name(raw)));
+        }
         return Ok(Datum::Text(raw));
       };
       if to == SqlType::Varchar {
@@ -717,4 +720,17 @@ pub(crate) fn cast_to_interval(value: Datum<'_>) -> Result<Datum<'static>> {
     })));
   };
   Ok(Datum::Interval(parse_interval_text(raw)?))
+}
+
+/// Truncates a PostgreSQL `name` value to `NAMEDATALEN - 1` (63) bytes on a UTF-8 boundary.
+fn truncate_pg_name(text: &str) -> &str {
+  const MAX_BYTES: usize = 63;
+  if text.len() <= MAX_BYTES {
+    return text;
+  }
+  let mut end = MAX_BYTES;
+  while end > 0 && !text.is_char_boundary(end) {
+    end -= 1;
+  }
+  &text[..end]
 }

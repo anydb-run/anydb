@@ -6,7 +6,7 @@ use anydb_base::DatabaseId;
 use anydb_exec::{EvalEnv, EvalScratch, eval_expr_with_env};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_partition::{BoundValue, PartPred, PartValue, PartitionDirectory};
-use anydb_plan::{CatalogView, Slot};
+use anydb_plan::{CatalogView, Slot, opt::keyrange::strip_lossless_cast};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_sql_dialect::NoSysView;
@@ -323,6 +323,42 @@ pub(super) fn validate_partition_boundary<
   Ok(())
 }
 
+fn is_static_dml_expr(plan: &PlanRef<'_>, id: ExprId) -> bool {
+  let Some(node) = plan.expr.node(id) else {
+    return false;
+  };
+  match node {
+    ExprNode::Param(s) => matches!(
+      plan.slot_li.get(*s as usize),
+      Some(Slot::Literal(_) | Slot::Param(_))
+    ),
+    ExprNode::Unary { arg, .. } => is_static_dml_expr(plan, *arg),
+    ExprNode::Cast { arg, type_mod, .. } => *type_mod < 0 && is_static_dml_expr(plan, *arg),
+    ExprNode::FuncCall {
+      id: FuncId::ArrayMake,
+      arg_li,
+    } => plan
+      .expr
+      .arg_slice(arg_li.clone())
+      .is_some_and(|args| args.iter().all(|child| is_static_dml_expr(plan, *child))),
+    n => {
+      matches!(
+        n,
+        ExprNode::Null | ExprNode::Bool(_) | ExprNode::Int1(_) | ExprNode::Uint1(_)
+      ) || matches!(
+        n,
+        ExprNode::Int2(_) | ExprNode::Uint2(_) | ExprNode::Int4(_) | ExprNode::Uint4(_)
+      ) || matches!(
+        n,
+        ExprNode::Int8(_) | ExprNode::Uint8(_) | ExprNode::Float4(_) | ExprNode::Float8(_)
+      ) || matches!(
+        n,
+        ExprNode::Text(_) | ExprNode::Bytea(_) | ExprNode::Uuid(_)
+      )
+    }
+  }
+}
+
 fn dml_part_cmp(
   plan: &PlanRef<'_>,
   expr: ExprId,
@@ -330,40 +366,15 @@ fn dml_part_cmp(
   slot: &SlotValue,
   now_micro: i64,
 ) -> Option<(ColId, BinaryOp, PartValue)> {
-  fn is_static(plan: &PlanRef<'_>, id: ExprId) -> bool {
-    let Some(node) = plan.expr.node(id) else {
-      return false;
-    };
-    match node {
-      ExprNode::Param(s) => matches!(
-        plan.slot_li.get(*s as usize),
-        Some(Slot::Literal(_) | Slot::Param(_))
-      ),
-      ExprNode::Unary { arg, .. } => is_static(plan, *arg),
-      ExprNode::Cast { arg, type_mod, .. } => *type_mod < 0 && is_static(plan, *arg),
-      n => {
-        matches!(
-          n,
-          ExprNode::Null | ExprNode::Bool(_) | ExprNode::Int1(_) | ExprNode::Uint1(_)
-        ) || matches!(
-          n,
-          ExprNode::Int2(_) | ExprNode::Uint2(_) | ExprNode::Int4(_) | ExprNode::Uint4(_)
-        ) || matches!(
-          n,
-          ExprNode::Int8(_) | ExprNode::Uint8(_) | ExprNode::Float4(_) | ExprNode::Float8(_)
-        ) || matches!(
-          n,
-          ExprNode::Text(_) | ExprNode::Bytea(_) | ExprNode::Uuid(_)
-        )
-      }
-    }
-  }
   let ExprNode::Binary { op, left, right } = plan.expr.node(expr)? else {
     return None;
   };
-  let col_at = |id| match plan.expr.node(id) {
-    Some(ExprNode::Column(s)) => proj.get(*s as usize).copied(),
-    _ => None,
+  let col_at = |id| {
+    let root = strip_lossless_cast(plan, id)?;
+    match plan.expr.node(root) {
+      Some(ExprNode::Column(s)) => proj.get(*s as usize).copied(),
+      _ => None,
+    }
   };
   let (col, norm_op, val_expr) = if let Some(c) = col_at(*left) {
     (c, *op, *right)
@@ -374,7 +385,7 @@ fn dml_part_cmp(
   if !matches!(
     norm_op,
     BinaryOp::Eq | BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Lt
-  ) || !is_static(plan, val_expr)
+  ) || !is_static_dml_expr(plan, val_expr)
   {
     return None;
   }
@@ -392,6 +403,60 @@ fn dml_part_cmp(
     Ok(val) => Some((col, norm_op, val)),
     Err(_) => None,
   }
+}
+
+fn dml_part_any_eq(
+  plan: &PlanRef<'_>,
+  expr: ExprId,
+  proj: &[ColId],
+  slot: &SlotValue,
+  now_micro: i64,
+) -> Option<(ColId, Vec<PartValue>)> {
+  let ExprNode::FuncCall { id, arg_li } = plan.expr.node(expr)? else {
+    return None;
+  };
+  let args = plan.expr.arg_slice(arg_li.clone())?;
+  let (left, array) = match *id {
+    FuncId::ArrayAnyOp if args.len() == 3 => {
+      if !matches!(plan.expr.node(args[2]), Some(ExprNode::Int4(0))) {
+        return None;
+      }
+      (args[0], args[1])
+    }
+    FuncId::ArrayAnyEq if args.len() == 2 => (args[0], args[1]),
+    _ => return None,
+  };
+  let root = strip_lossless_cast(plan, left)?;
+  let ExprNode::Column(col_slot) = plan.expr.node(root)? else {
+    return None;
+  };
+  let col = *proj.get(*col_slot as usize)?;
+  if !is_static_dml_expr(plan, array) {
+    return None;
+  }
+  let mut env = EvalEnv::<NoSysView>::pg();
+  env.now_micro = Some(now_micro);
+  env.effect = slot.effect.as_deref();
+  let datum = eval_expr_with_env(plan, array, &[], slot, &mut EvalScratch::new(plan), env).ok()?;
+  if datum.is_null() {
+    return Some((col, Vec::new()));
+  }
+  let OwnedDatum::Array(arr) = datum else {
+    return None;
+  };
+  let arr = arr.as_ref();
+  let mut vals = Vec::with_capacity(arr.len());
+  for idx in 0..arr.len() {
+    if arr.is_null(idx) {
+      continue;
+    }
+    let elem = arr.get_owned(idx)?;
+    if elem.is_null() {
+      continue;
+    }
+    vals.push(try_datum_to_part_value(&elem).ok()?);
+  }
+  Some((col, vals))
 }
 
 #[derive(Default)]
@@ -645,7 +710,13 @@ pub(super) fn prune_dml_store_li<B: KvStore + Clone + 'static, P: TenantPlaneSpi
         }
       }
       _ => {
-        if let Some((col, op, val)) = dml_part_cmp(plan_ref, id, &proj, slot, bridge.stmt_now_micro)
+        if let Some((col, vals)) = dml_part_any_eq(plan_ref, id, &proj, slot, bridge.stmt_now_micro)
+        {
+          if !cond.in_li.iter().any(|(c, _)| *c == col) {
+            cond.in_li.push((col, vals));
+          }
+        } else if let Some((col, op, val)) =
+          dml_part_cmp(plan_ref, id, &proj, slot, bridge.stmt_now_micro)
         {
           if op == BinaryOp::Eq && !cond.eq_li.iter().any(|(c, _)| *c == col) {
             cond.eq_li.push((col, val));

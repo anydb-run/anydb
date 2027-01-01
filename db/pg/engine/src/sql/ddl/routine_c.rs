@@ -106,14 +106,32 @@ pub(super) async fn exec_create_c_function<
           continue;
         }
         let ty = match arena.node(farg.type_name) {
-          Node::Type(tn) => column_type(arena, tn, Some(&reg))?.0,
+          Node::Type(tn) => {
+            let (base, elem, _) = column_type(arena, tn, Some(&reg))?;
+            if base == SqlType::AnyArray
+              && let Some(elem_ty) = elem
+            {
+              elem_ty.array_of()
+            } else {
+              base
+            }
+          }
           _ => SqlType::Unknown,
         };
         arg_ty_li.push(ty);
       }
     }
     let ret_ty = match def.return_type.map(|id| arena.node(id)) {
-      Some(Node::Type(tn)) => column_type(arena, tn, Some(&reg))?.0,
+      Some(Node::Type(tn)) => {
+        let (base, elem, _) = column_type(arena, tn, Some(&reg))?;
+        if base == SqlType::AnyArray
+          && let Some(elem_ty) = elem
+        {
+          elem_ty.array_of()
+        } else {
+          base
+        }
+      }
       _ => SqlType::Unknown,
     };
     (arg_ty_li, ret_ty)

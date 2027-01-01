@@ -364,7 +364,24 @@ impl SnapshotSource {
   }
 
   fn db_for_schema(&self, schema_id: SchemaId) -> Option<DatabaseId> {
-    self.schema_db_map.get(&schema_id.get()).copied()
+    if let Some(db_id) = self.schema_db_map.get(&schema_id.get()).copied() {
+      return Some(db_id);
+    }
+    if matches!(
+      schema_id,
+      crate::PG_CATALOG_SCHEMA_ID
+        | crate::INFORMATION_SCHEMA_ID
+        | crate::ANYDB_SCHEMA_ID
+        | crate::CRON_SCHEMA_ID
+    ) {
+      return self
+        .schema_li
+        .first()
+        .map(|schema| schema.db_id)
+        .or_else(|| self.table_li.first().map(|table| table.meta.db_id))
+        .or_else(|| self.db_li.first().map(|meta| meta.db_id));
+    }
+    None
   }
 
   /// Rebuilds the role OID and role id point indexes.

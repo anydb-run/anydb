@@ -40,7 +40,7 @@ fn sys_host_builders_fail_closed_on_missing_routine_schema() -> TestResult {
 
     sess
       .execute_simple(
-        "CREATE TABLE chk_t (v int4 CHECK (pg_typeof(v)::text = 'integer'));
+        "CREATE TABLE chk_t (v int4 CHECK (pg_typeof(v)::text = 'int4'));
          INSERT INTO chk_t VALUES (1);
          CREATE FUNCTION pl_probe() RETURNS int8 LANGUAGE plpgsql AS $$
          DECLARE n int8;

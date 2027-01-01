@@ -1,8 +1,9 @@
 //! Static partition-key pruning from one scan's direct filters.
 
-use core::cmp::Ordering;
+use core::{cmp::Ordering, ops::Range};
 
 use anydb_partition::{BoundValue, PartPred, PartValue, PartitionDirectory, PartitionScheme};
+use anydb_plan::opt::keyrange::strip_lossless_cast;
 
 use super::*;
 use crate::tier2::try_datum_to_part_value;
@@ -161,7 +162,8 @@ struct PartScanCtx<'a> {
 
 impl PartScanCtx<'_> {
   fn direct_col(&self, expr: ExprId) -> Option<ColId> {
-    let Some(ExprNode::Column(slot)) = self.plan.expr.node(expr) else {
+    let root = strip_lossless_cast(self.plan, expr)?;
+    let Some(ExprNode::Column(slot)) = self.plan.expr.node(root) else {
       return None;
     };
     self.projection.get(*slot as usize).copied()
@@ -271,6 +273,56 @@ impl PartScanCtx<'_> {
     }
   }
 
+  fn collect_any_eq(&self, id: FuncId, arg_li: Range<u32>, out: &mut PartKeyCond) {
+    let Some(args) = self.plan.expr.arg_slice(arg_li) else {
+      return;
+    };
+    let (left, array) = match id {
+      FuncId::ArrayAnyOp if args.len() == 3 => {
+        if !matches!(self.plan.expr.node(args[2]), Some(ExprNode::Int4(0))) {
+          return;
+        }
+        (args[0], args[1])
+      }
+      FuncId::ArrayAnyEq if args.len() == 2 => (args[0], args[1]),
+      _ => return,
+    };
+    let Some(col) = self.direct_col(left) else {
+      return;
+    };
+    if !expr_is_const(self.plan, array) {
+      return;
+    }
+    let Some(datum) = eval_const_expr(self.plan, array, self.slot, self.now_micro) else {
+      return;
+    };
+    if datum.is_null() {
+      out.add_in(col, Vec::new());
+      return;
+    }
+    let OwnedDatum::Array(arr) = datum else {
+      return;
+    };
+    let arr = arr.as_ref();
+    let mut val_li = Vec::with_capacity(arr.len());
+    for idx in 0..arr.len() {
+      if arr.is_null(idx) {
+        continue;
+      }
+      let Some(elem) = arr.get_owned(idx) else {
+        return;
+      };
+      if elem.is_null() {
+        continue;
+      }
+      let Ok(val) = try_datum_to_part_value(&elem) else {
+        return;
+      };
+      val_li.push(val);
+    }
+    out.add_in(col, val_li);
+  }
+
   fn collect_cond(&self, pred_li: &[ExprId]) -> PartKeyCond {
     let mut out = PartKeyCond::default();
     for expr in collect_conjunct_li(&self.plan.expr, pred_li) {
@@ -278,6 +330,9 @@ impl PartScanCtx<'_> {
         Some(ExprNode::Or(..)) => self.collect_or_eq(expr, &mut out),
         Some(ExprNode::Binary { op, left, right }) => {
           self.collect_binary(*op, *left, *right, &mut out);
+        }
+        Some(ExprNode::FuncCall { id, arg_li }) => {
+          self.collect_any_eq(*id, arg_li.clone(), &mut out);
         }
         _ => {}
       }
