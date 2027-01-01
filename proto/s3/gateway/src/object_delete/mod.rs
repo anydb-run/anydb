@@ -1,6 +1,7 @@
 //! S3 single and batch object deletion (`DeleteObject`, `DeleteObjects`) with versioning & Object Lock.
 
 mod cache;
+mod fallback;
 
 use anydb_obj_s3::{
   BucketEventReq, ObjectCurrentRecord, ObjectVersionRecord, Placement,
@@ -13,7 +14,7 @@ use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_tenant::ResourceRecord;
 use hio::srv::{Ctx, Response, StatusCode};
 
-use self::cache::{BatchVersionCache, VersionListRow};
+use self::cache::BatchVersionCache;
 use crate::{
   auth::{CAP_S3_DELETE, QueryParams, now_ms},
   bucket_cfg::BucketVersioningState,
@@ -95,32 +96,6 @@ impl<
   L: S3QuotaLeaseSpi + 'static,
 > S3Store<B, O, S, L>
 {
-  async fn load_promoted_version(
-    &self,
-    txn: &B::Txn,
-    bucket_id: u64,
-    key: &str,
-    row: &VersionListRow,
-  ) -> S3Result<Option<(ObjectVersionRecord, ObjectVersionMeta)>> {
-    let vid = row.version_id();
-    let vm_key = version_meta_key(bucket_id, key, &vid);
-    let vk = object_version_key(bucket_id, key, row.hlc_ms, row.hlc_logical, row.seq);
-    let vals = txn
-      .batch_get(&[vm_key.as_slice(), vk.as_slice()], None)
-      .await?;
-    let Some(vm_raw) = vals.first().and_then(Option::as_deref) else {
-      return Ok(None);
-    };
-    let vm: ObjectVersionMeta = icode::decode(vm_raw)
-      .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
-    let ver = match vals.get(1).and_then(Option::as_deref) {
-      Some(vraw) => icode::decode(vraw)
-        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionRecord"))?,
-      None => ObjectVersionRecord::default(),
-    };
-    Ok(Some((ver, vm)))
-  }
-
   async fn dec_blob_push_orphan(
     &self,
     txn: &mut B::Txn,
@@ -161,75 +136,6 @@ impl<
     Ok(())
   }
 
-  async fn delete_unversioned_current_in_txn(
-    &self,
-    txn: &mut B::Txn,
-    fences: &mut FenceSet,
-    vcache: &mut BatchVersionCache,
-    orphan_li: &mut Vec<OrphanBlob>,
-    spec: &DeleteCtx<'_>,
-  ) -> S3Result<DeleteOutcome> {
-    let kv = self.plane.store();
-    let cur_key = object_current_key(spec.bucket_id, spec.key);
-    let ex_key = extra_meta_key(spec.bucket_id, spec.key);
-    let Some(raw) = txn.get(&cur_key, None).await? else {
-      return Ok(DeleteOutcome::default());
-    };
-    let cur: ObjectCurrentRecord = icode::decode(&raw).map_err(|_| dec_cur_err())?;
-    let inline_extra = (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0;
-    let ex = if inline_extra {
-      Some(icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw).map_err(|_| dec_ex_err())?)
-    } else if let Some(eraw) = txn.get(&ex_key, None).await? {
-      Some(icode::decode::<ObjectExtraMeta>(&eraw).map_err(|_| dec_ex_err())?)
-    } else {
-      None
-    };
-    enforce_delete_lock(spec.bypass_governance, ex.as_ref(), spec.now)?;
-    let delta = usage_del_delta(spec.key, cur.size_byte);
-    let mut stat_delta = ObjStatDelta::default();
-    let vctx = Some((spec.bucket_id, spec.key, cur.version_seq));
-    self.dec_blob_push_orphan(txn, fences, (orphan_li, &mut stat_delta), cur.blob_ref.as_ref(), vctx).await?;
-    fences.push(kv, &cur_key)?;
-    txn.delete(cur_key)?;
-
-    let mut deleted_vl = false;
-    if !inline_extra {
-      if ex.is_some() {
-        fences.push(kv, &ex_key)?;
-        txn.delete(ex_key)?;
-      }
-      let null_vm_key = version_meta_key(spec.bucket_id, spec.key, "null");
-      if let Some(vm_raw) = txn.get(&null_vm_key, None).await? {
-        let vm: ObjectVersionMeta = icode::decode(&vm_raw).map_err(|_| dec_vm_err())?;
-        let vk = object_version_key(spec.bucket_id, spec.key, vm.hlc_ms, vm.hlc_logical, vm.seq);
-        fences.push(kv, &vk)?;
-        if txn.get(&vk, None).await?.is_some() {
-          txn.delete(vk)?;
-        }
-        let vlk = version_list_key(spec.bucket_id, spec.key, vm.hlc_ms, vm.hlc_logical, vm.seq);
-        fences.push(kv, &vlk)?;
-        txn.delete(vlk.clone())?;
-        vcache.mark_deleted(spec.key, vlk);
-        fences.push(kv, &null_vm_key)?;
-        txn.delete(null_vm_key)?;
-        deleted_vl = true;
-      }
-    }
-    if !deleted_vl {
-      let vlk = version_list_key(spec.bucket_id, spec.key, cur_hlc_ms(&cur), cur.hlc_logical, cur.version_seq);
-      fences.push(kv, &vlk)?;
-      txn.delete(vlk.clone())?;
-      vcache.mark_deleted(spec.key, vlk);
-    }
-    self.stage_delete_event(txn, fences, spec, ("delete", cur.size_byte, None))?;
-    Ok(DeleteOutcome {
-      deleted_version_id: spec.version_id.map(str::to_owned),
-      delta,
-      stat_delta,
-      ..DeleteOutcome::default()
-    })
-  }
-
   async fn delete_single_in_txn(
     &self,
     txn: &mut B::Txn,
@@ -245,7 +151,7 @@ impl<
     if let Some(vid) = spec.version_id {
       let vm_key = version_meta_key(spec.bucket_id, spec.key, vid);
       let Some(vm_raw) = txn.get(&vm_key, None).await? else {
-        if vid == "null" && spec.versioning == BucketVersioningState::Unversioned {
+        if vid == "null" {
           return self
             .delete_unversioned_current_in_txn(txn, fences, vcache, orphan_li, &spec)
             .await;
@@ -288,30 +194,7 @@ impl<
       txn.delete(vm_key)?;
 
       if was_latest {
-        let next_row = vcache.peek_latest(txn, spec.bucket_id, spec.key).await?;
-        fences.push(kv, &cur_key)?;
-        let prev_legacy_ex = match txn.get(&cur_key, None).await? {
-          Some(raw) => icode::decode::<ObjectCurrentRecord>(&raw)
-            .is_ok_and(|c| (c.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) == 0),
-          None => false,
-        };
-        if prev_legacy_ex && txn.get(&ex_key, None).await?.is_some() {
-          fences.push(kv, &ex_key)?;
-          txn.delete(ex_key)?;
-        }
-        if let Some(row) = next_row.filter(|r| !r.is_dm) {
-          if let Some((next_ver, mut next_vm)) =
-            self.load_promoted_version(txn, spec.bucket_id, spec.key, &row).await?
-          {
-            let next_extra = next_vm.take_hydrated_extra();
-            let mut promoted = ObjectCurrentRecord::from_version(next_vm.seq, next_vm.hlc_ms, next_ver);
-            promoted.flags |= ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA;
-            promoted.http_meta_raw = icode::encode(&next_extra);
-            txn.put(cur_key, icode::encode(&promoted))?;
-          }
-        } else if txn.get(&cur_key, None).await?.is_some() {
-          txn.delete(cur_key)?;
-        }
+        self.promote_or_clear_current(txn, fences, vcache, &spec, true).await?;
       }
 
       let event_vid = (!vm.is_null_version() || spec.versioning != BucketVersioningState::Unversioned)
@@ -347,9 +230,11 @@ impl<
       prev_hlc = latest_vl.hlc_ms;
       prev_logical = latest_vl.hlc_logical;
     }
+    let mut handled_null_vm = false;
     if spec.versioning == BucketVersioningState::Suspended {
       let null_vm_key = version_meta_key(spec.bucket_id, spec.key, "null");
       if let Some(vm_raw) = txn.get(&null_vm_key, None).await? {
+        handled_null_vm = true;
         let old_vm: ObjectVersionMeta = icode::decode(&vm_raw).map_err(|_| dec_vm_err())?;
         if !old_vm.is_delete_marker() {
           enforce_delete_lock(spec.bypass_governance, old_vm.extra.as_ref(), spec.now)?;
@@ -386,7 +271,31 @@ impl<
       let inline_extra = (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0;
       check_legacy_ex = !inline_extra;
       let cur_hlc = cur_hlc_ms(&cur);
-      if spec.versioning == BucketVersioningState::Enabled {
+      if spec.versioning == BucketVersioningState::Suspended && !handled_null_vm {
+        let ex = if inline_extra {
+          Some(icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw).map_err(|_| dec_ex_err())?)
+        } else if let Some(eraw) = txn.get(&ex_key, None).await? {
+          Some(icode::decode::<ObjectExtraMeta>(&eraw).map_err(|_| dec_ex_err())?)
+        } else {
+          None
+        };
+        let is_unv_cur = ex.as_ref().is_none_or(|e| {
+          matches!(
+            e.stored_version(cur.updated_ms, cur.version_seq),
+            StoredVersionId::Unversioned | StoredVersionId::Null
+          )
+        });
+        if is_unv_cur {
+          enforce_delete_lock(spec.bypass_governance, ex.as_ref(), spec.now)?;
+          delta = usage_del_delta(spec.key, cur.size_byte);
+          let vctx = Some((spec.bucket_id, spec.key, cur.version_seq));
+          self.dec_blob_push_orphan(txn, fences, (orphan_li, &mut stat_delta), cur.blob_ref.as_ref(), vctx).await?;
+          let old_vlk = version_list_key(spec.bucket_id, spec.key, cur_hlc, cur.hlc_logical, cur.version_seq);
+          fences.push(kv, &old_vlk)?;
+          txn.delete(old_vlk.clone())?;
+          vcache.mark_deleted(spec.key, old_vlk);
+        }
+      } else if spec.versioning == BucketVersioningState::Enabled {
         let pvk = object_version_key(spec.bucket_id, spec.key, cur_hlc, cur.hlc_logical, cur.version_seq);
         let cur_unv_ex = if inline_extra {
           let ex: ObjectExtraMeta = icode::decode(&cur.http_meta_raw).map_err(|_| dec_ex_err())?;

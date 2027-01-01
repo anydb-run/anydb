@@ -458,6 +458,24 @@ impl<
           }
           push_unique_fence(kv, &mut fence_li, &old_vk)?;
           txn.delete(old_vk)?;
+        } else {
+          // Pre-transition 2-key Unversioned object has no 0x11 record; release from cur (0x10).
+          if (cur.flags & ObjectVersionRecord::OBJECT_FLAG_IS_TOMBSTONE) == 0 {
+            usage_delta = delete_usage_delta(key, cur.size_byte);
+          }
+          let vctx = Some((bucket_id, key, expected_seq));
+          let (orphan, dec_delta) = self
+            .dec_blob_ref_for_version_in_txn(
+              &mut txn,
+              &mut fence_li,
+              cur.blob_ref.as_ref(),
+              vctx,
+            )
+            .await?;
+          stat_delta.merge(dec_delta);
+          if let Some(ok) = orphan {
+            orphan_li.push(ok);
+          }
         }
         let old_vlk = version_list_key(bucket_id, key, prev_hlc, prev_logical, expected_seq);
         push_unique_fence(kv, &mut fence_li, &old_vlk)?;
