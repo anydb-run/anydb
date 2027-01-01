@@ -211,6 +211,7 @@ shared: SharedEngineCfg {
     let boot_client = shared.clone();
     let plugin_set = PluginSet::new();
     let (stop_tx, stop_rx) = mpmc::null_async();
+    let core_stop = stop_rx.clone();
     let (hand_tx, hand_rx) = mpmc::bounded_async(1);
     hand_tx
       .try_send(stop_tx)
@@ -489,6 +490,7 @@ fn node_lease_invalidation_does_not_block_unsubscribed_worker_control_ts() -> Te
     let check_client = shared.clone();
     let plugin_set = PluginSet::new();
     let (stop_tx, stop_rx) = mpmc::null_async();
+    let core_stop = stop_rx.clone();
     let (hand_tx, hand_rx) = mpmc::bounded_async(1);
     hand_tx
       .try_send(stop_tx)
@@ -529,11 +531,17 @@ fn node_lease_invalidation_does_not_block_unsubscribed_worker_control_ts() -> Te
                 mut inv: InvalidationRx| {
             let hand_rx = hand_rx.clone();
             let check_client = check_client.clone();
+            let core2_stop = core_stop.clone();
             async move {
               if core == 2 {
-                // Keep core 2 unsubscribed from org 10 while draining broadcast events.
-                while let Ok(ev) = inv.recv().await {
-                  let _ = engine.apply_invalidation(ev);
+                // Keep core 2 unsubscribed from org 10 while draining broadcast events until stop closes.
+                loop {
+                  match select(core2_stop.recv(), inv.recv()).await {
+                    Either::Right(Ok(ev)) => {
+                      let _ = engine.apply_invalidation(ev);
+                    }
+                    _ => break,
+                  }
                 }
                 return Ok(());
               }
