@@ -1,5 +1,7 @@
 //! Embedded consensus witness host, authoritative core-0 lease/topo state machine, and `SVC_LEASE` RPC (`P03` + `IF51` + `IF145`).
 
+#[cfg(feature = "role-consensus")]
+mod ctrl;
 mod relay;
 #[cfg(feature = "role-consensus")]
 mod transport;
@@ -9,17 +11,13 @@ use core::{
   cell::{Cell, RefCell},
   time::Duration,
 };
-#[cfg(all(feature = "role-consensus", unix))]
-use std::{fs::File, os::fd::AsRawFd};
 #[cfg(feature = "role-consensus")]
-use std::{net::SocketAddr, path::Path, rc::Rc, time::Instant};
+use std::{net::SocketAddr, rc::Rc, time::Instant};
 
 #[cfg(all(feature = "role-consensus", not(feature = "quic-mtls")))]
 use hio::current_net_core;
 #[cfg(feature = "role-consensus")]
 use hio::fs::create_dir_all;
-#[cfg(all(feature = "role-consensus", unix))]
-use hio::fs::{open_opt, try_set_nocow_fd};
 #[cfg(all(feature = "role-consensus", feature = "role-kv"))]
 pub(in crate::server) use relay::WitnessLeaseOp;
 #[cfg(feature = "role-consensus")]
@@ -63,9 +61,12 @@ use {
 use {hio_rpc::PeerRpcConn, transport::PeerWitnessTransport};
 
 #[cfg(feature = "role-consensus")]
+use self::ctrl::{
+  exec_witness_ctrl, resolve_witness_timing, try_set_dir_nocow, try_set_empty_wal_nocow,
+};
+#[cfg(feature = "role-consensus")]
 use self::relay::{
-  RelayTopoSink, WitnessCoreExtHandler, build_control_endpoint_set,
-  witness_peer_endpoint_sets_with_endpoints,
+  RelayTopoSink, WitnessCoreExtHandler, witness_peer_endpoint_sets_with_endpoints,
 };
 #[cfg(all(feature = "role-consensus", not(feature = "quic-mtls")))]
 use super::node::plain_cfg;
@@ -91,163 +92,9 @@ type WitnessPeerConn = PlainConn<PlatDriver>;
 type ActiveWitnessNode = WitnessNode<PlatDriver, HioFsDurableLog<PlatDriver>, WitnessPeerConn>;
 
 #[cfg(feature = "role-consensus")]
-fn send_ctrl_reply<T: Send>(op: &str, reply: MAsyncTx<mpmc::One<T>>, val: T) {
-  if reply.try_send(val).is_err() {
-    log::debug!("witness ctrl `{op}` caller dropped reply channel");
-  }
-}
-
-#[cfg(feature = "role-consensus")]
 fn send_dispatch_reply<T: Send>(op: &str, reply: MAsyncTx<mpmc::One<T>>, val: T) {
   if reply.try_send(val).is_err() {
     log::warn!("witness `{op}` reply channel closed before completion");
-  }
-}
-
-#[cfg(feature = "role-consensus")]
-async fn exec_witness_ctrl(witness: &ActiveWitnessNode, cmd: WitnessCtrlCmd) {
-  match cmd {
-    WitnessCtrlCmd::Status { reply } => {
-      let st = WitnessStatus {
-        self_id: witness.self_id().0,
-        local_addr: witness.local_addr().to_string(),
-        member_li: witness.member_li().into_iter().map(|n| n.0).collect(),
-        comm_peer_li: witness.comm_peer_li().into_iter().map(|n| n.0).collect(),
-        fenced: witness.is_fenced(),
-        committed_slot: witness.committed_slot().map(|s| s.0),
-        term: witness.incarnation(),
-        member_epoch: witness.cfg_epoch(),
-        local_addr_li: witness
-          .local_addr_li()
-          .iter()
-          .map(ToString::to_string)
-          .collect(),
-      };
-      send_ctrl_reply("status", reply, Ok(st));
-    }
-    WitnessCtrlCmd::AddCandidate {
-      peer_id,
-      addr,
-      reply,
-    } => {
-      let res = cluster_memento_node_id(peer_id).and_then(|mid| {
-        witness
-          .add_candidate(mid, addr)
-          .map_err(|err| Error::Server(format!("witness add_candidate `{peer_id}` failed: {err}")))
-      });
-      send_ctrl_reply("add_candidate", reply, res);
-    }
-    WitnessCtrlCmd::AddCandidateEndpoints {
-      peer_id,
-      addr_li,
-      reply,
-    } => {
-      let res = (|| -> Result<()> {
-        let mid = cluster_memento_node_id(peer_id)?;
-        let ep_set = build_control_endpoint_set(addr_li, None)?;
-        witness.add_candidate_endpoints(mid, ep_set).map_err(|err| {
-          Error::Server(format!(
-            "witness add_candidate_endpoints `{peer_id}` failed: {err}"
-          ))
-        })
-      })();
-      send_ctrl_reply("add_candidate_endpoints", reply, res);
-    }
-    WitnessCtrlCmd::TrySetPeerAddr {
-      peer_id,
-      addr,
-      reply,
-    } => {
-      let res = cluster_memento_node_id(peer_id).and_then(|mid| {
-        witness.try_set_peer_addr(mid, addr).map_err(|err| {
-          Error::Server(format!(
-            "witness try_set_peer_addr `{peer_id}` failed: {err}"
-          ))
-        })
-      });
-      send_ctrl_reply("try_set_peer_addr", reply, res);
-    }
-    WitnessCtrlCmd::TrySetPeerEndpoints {
-      peer_id,
-      addr_li,
-      reply,
-    } => {
-      let res = (|| -> Result<()> {
-        let mid = cluster_memento_node_id(peer_id)?;
-        let ep_set = build_control_endpoint_set(addr_li, None)?;
-        witness.try_set_peer_endpoints(mid, ep_set).map_err(|err| {
-          Error::Server(format!(
-            "witness try_set_peer_endpoints `{peer_id}` failed: {err}"
-          ))
-        })
-      })();
-      send_ctrl_reply("try_set_peer_endpoints", reply, res);
-    }
-    WitnessCtrlCmd::BeginReconfig {
-      target_voters,
-      candidate_addrs,
-      reply,
-    } => {
-      let res = (|| -> Result<_> {
-        let voters = target_voters
-          .into_iter()
-          .map(cluster_memento_node_id)
-          .collect::<Result<Vec<_>>>()?;
-        let cands = candidate_addrs
-          .into_iter()
-          .map(|(id, addr)| cluster_memento_node_id(id).map(|mid| (mid, addr)))
-          .collect::<Result<Vec<_>>>()?;
-        Ok((voters, cands))
-      })();
-      let outcome = match res {
-        Ok((voters, cands)) => witness
-          .begin_reconfig(voters, cands)
-          .await
-          .map_err(|err| Error::Server(format!("witness begin_reconfig failed: {err}"))),
-        Err(err) => Err(err),
-      };
-      send_ctrl_reply("begin_reconfig", reply, outcome);
-    }
-    WitnessCtrlCmd::BeginReconfigEndpoints {
-      target_voter_li,
-      candidate_li,
-      reply,
-    } => {
-      let res = (|| -> Result<_> {
-        let voters = target_voter_li
-          .into_iter()
-          .map(cluster_memento_node_id)
-          .collect::<Result<Vec<_>>>()?;
-        let cands = candidate_li
-          .into_iter()
-          .map(|(id, addr_li)| {
-            Ok((
-              cluster_memento_node_id(id)?,
-              build_control_endpoint_set(addr_li, None)?,
-            ))
-          })
-          .collect::<Result<Vec<_>>>()?;
-        Ok((voters, cands))
-      })();
-      let outcome = match res {
-        Ok((voters, cands)) => witness
-          .begin_reconfig_endpoints(voters, cands)
-          .await
-          .map_err(|err| Error::Server(format!("witness begin_reconfig_endpoints failed: {err}"))),
-        Err(err) => Err(err),
-      };
-      send_ctrl_reply("begin_reconfig_endpoints", reply, outcome);
-    }
-    WitnessCtrlCmd::RemoveCandidate { peer_id, reply } => {
-      let res = cluster_memento_node_id(peer_id).and_then(|mid| {
-        witness.remove_candidate(mid).map_err(|err| {
-          Error::Server(format!(
-            "witness remove_candidate `{peer_id}` failed: {err}"
-          ))
-        })
-      });
-      send_ctrl_reply("remove_candidate", reply, res);
-    }
   }
 }
 
@@ -292,65 +139,6 @@ struct WitnessNodeSpec<'a> {
   core_idx: usize,
   listen_addrs: &'a [SocketAddr],
   learner_mode: bool,
-}
-
-#[cfg(feature = "role-consensus")]
-const DEFAULT_WITNESS_TICK_MS: u64 = 100;
-#[cfg(feature = "role-consensus")]
-const DEFAULT_WITNESS_HEARTBEAT_TICKS: u64 = 20;
-#[cfg(feature = "role-consensus")]
-const DEFAULT_WITNESS_RETRANSMIT_TICKS: u64 = 10;
-
-#[cfg(feature = "role-consensus")]
-fn resolve_witness_timing(
-  heartbeat_ms: Option<u64>,
-  net_cfg: &mut WitnessNetCfg,
-) -> Result<(u64, u64)> {
-  match heartbeat_ms {
-    Some(0) => Err(Error::Invalid(String::from(
-      "consensus.heartbeat_ms must be greater than zero",
-    ))),
-    Some(hb_ms) => {
-      let tick_ms = (hb_ms / 2).clamp(1, 50);
-      net_cfg.tick_interval = Duration::from_millis(tick_ms);
-      let hb_ticks = (hb_ms / tick_ms).max(1);
-      Ok((hb_ticks, hb_ticks.saturating_mul(2)))
-    }
-    None => {
-      // Quiet default: 100 ms ticks, 2000 ms heartbeats (0 within the 1.6s quiesce
-      // window), and 1000 ms retransmit while active.
-      net_cfg.tick_interval = Duration::from_millis(DEFAULT_WITNESS_TICK_MS);
-      Ok((
-        DEFAULT_WITNESS_HEARTBEAT_TICKS,
-        DEFAULT_WITNESS_RETRANSMIT_TICKS,
-      ))
-    }
-  }
-}
-
-#[cfg(feature = "role-consensus")]
-fn try_set_dir_nocow(dir: &Path) {
-  #[cfg(unix)]
-  if let Ok(dir_file) = File::open(dir) {
-    let _ = try_set_nocow_fd(dir_file.as_raw_fd());
-  }
-  #[cfg(not(unix))]
-  let _ = dir;
-}
-
-#[cfg(feature = "role-consensus")]
-async fn try_set_empty_wal_nocow(wal_path: &Path) {
-  #[cfg(unix)]
-  if let Ok(wal_file) = open_opt().read(true).open(wal_path).await {
-    if let Ok(st) = wal_file.stat().await
-      && st.size == 0
-    {
-      let _ = try_set_nocow_fd(wal_file.as_raw_fd());
-    }
-    let _ = wal_file.close().await;
-  }
-  #[cfg(not(unix))]
-  let _ = wal_path;
 }
 
 #[cfg(feature = "role-consensus")]
@@ -838,42 +626,4 @@ async fn boot_node_witness_inner(
     )
     .await?,
   ))
-}
-
-#[cfg(all(test, feature = "role-consensus"))]
-mod tests {
-  use core::{error::Error as CoreError, time::Duration};
-
-  use anydb_cluster_consensus::WitnessNetCfg;
-
-  use super::{
-    DEFAULT_WITNESS_HEARTBEAT_TICKS, DEFAULT_WITNESS_RETRANSMIT_TICKS, DEFAULT_WITNESS_TICK_MS,
-    resolve_witness_timing,
-  };
-
-  #[test]
-  fn witness_timing_uses_quiet_defaults_and_preserves_explicit_override()
-  -> Result<(), Box<dyn CoreError>> {
-    let mut cfg = WitnessNetCfg::default();
-    let (hb, retx) = resolve_witness_timing(None, &mut cfg)?;
-    assert_eq!(
-      cfg.tick_interval,
-      Duration::from_millis(DEFAULT_WITNESS_TICK_MS)
-    );
-    assert_eq!(
-      (hb, retx),
-      (
-        DEFAULT_WITNESS_HEARTBEAT_TICKS,
-        DEFAULT_WITNESS_RETRANSMIT_TICKS
-      )
-    );
-
-    let mut fast_cfg = WitnessNetCfg::default();
-    let (hb_fast, retx_fast) = resolve_witness_timing(Some(35), &mut fast_cfg)?;
-    assert_eq!(fast_cfg.tick_interval, Duration::from_millis(17));
-    assert_eq!((hb_fast, retx_fast), (2, 4));
-
-    assert!(resolve_witness_timing(Some(0), &mut cfg).is_err());
-    Ok(())
-  }
 }

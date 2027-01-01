@@ -5,9 +5,11 @@
 use core::{cell::Cell, error::Error as CoreError, time::Duration};
 use std::{
   env, fs,
-  net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
+  io::{Read, Write},
+  net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
   path::{Path, PathBuf},
   process,
+  thread::{Builder as ThreadBuilder, sleep as std_sleep},
   time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -15,8 +17,12 @@ use anydb_net::Shutdown;
 use anydb_spi_type::EngineId;
 use anydb_srv::{
   config::{DaemonCfg, FileCfg, build_cfg, configure_cmd},
+  error::Error as SrvError,
   role::{CompiledRoleMask, NodeRole, validate_node_roles},
-  server::node_witness::{WitnessCtrlCmd, WitnessRelayMesh, boot_node_witness_with_relay},
+  server::{
+    node_witness::{WitnessCtrlCmd, WitnessRelayMesh, boot_node_witness_with_relay},
+    run_generic_topology_until_unpinned,
+  },
 };
 use clap_args::clap::Command;
 use hio::{Runtime, fs::nocow_non_ignorable_err_count, time::timeout};
@@ -145,5 +151,78 @@ fn witness_boots_with_quiet_default_timing_and_best_effort_nocow_wal() -> TestRe
   }))?;
 
   assert_eq!(nocow_non_ignorable_err_count(), nocow_errs_before);
+  Ok(())
+}
+
+#[test]
+fn witness_rejects_zero_heartbeat_ms_in_config_and_boot() -> TestResult {
+  let dir = TempDir::new("witness_zero_hb")?;
+  let peer_base = free_peer_block()?;
+  let mut cfg = witness_cfg(dir.path(), 1, peer_base)?;
+  let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])?;
+  cfg.dir_services.heartbeat_ms = Some(0);
+  assert!(matches!(
+    validate_node_roles(&cfg, CompiledRoleMask::current(), &[]),
+    Err(SrvError::Invalid(_))
+  ));
+
+  let rt = Runtime::new()?;
+  let res = rt.block_on(Box::pin(async {
+    let stop = Shutdown::new();
+    boot_node_witness_with_relay(&cfg, roles, 1, 0, None, &stop).await
+  }));
+  assert!(matches!(res, Err(SrvError::Invalid(_))));
+  Ok(())
+}
+
+#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
+#[test]
+fn single_node_idle_topology_survives_reclaim_decay_and_shuts_down_cleanly() -> TestResult {
+  let dir = TempDir::new("idle_topo")?;
+  let peer_base = free_peer_block()?;
+  let mut cfg = witness_cfg(dir.path(), 1, peer_base)?;
+  cfg.node.enabled_role_li = vec![NodeRole::Obj, NodeRole::Kv, NodeRole::Consensus];
+  cfg.node.shard_count = Some(2);
+  cfg.node.init_shard_li = Some(vec![0, 1]);
+  cfg.admin_uds = None;
+  let admin = cfg.admin_listen;
+
+  let (stop_tx, stop_rx) = mpmc::null_async();
+  let handle = ThreadBuilder::new()
+    .stack_size(8 * 1024 * 1024)
+    .spawn(move || run_generic_topology_until_unpinned(cfg, stop_rx))?;
+
+  let req = format!("GET /healthz HTTP/1.1\r\nHost: {admin}\r\nConnection: close\r\n\r\n");
+  let mut ready = false;
+  for _ in 0..160 {
+    if handle.is_finished() {
+      break;
+    }
+    if let Ok(mut s) = TcpStream::connect(admin) {
+      let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+      let _ = s.write_all(req.as_bytes());
+      let mut resp = String::new();
+      if s.read_to_string(&mut resp).is_ok() && resp.starts_with("HTTP/1.1 200") {
+        ready = true;
+        break;
+      }
+    }
+    std_sleep(Duration::from_millis(50));
+  }
+  if !ready {
+    drop(stop_tx);
+    let _ = handle.join();
+    return Err("idle node /healthz never became ready".into());
+  }
+
+  // Let the idle core traverse the 1s+2s AllocReclaimGuard decay window into tickless sleep.
+  std_sleep(Duration::from_millis(2_500));
+  assert!(!handle.is_finished(), "idle node exited prematurely");
+
+  drop(stop_tx);
+  let outcome = handle
+    .join()
+    .map_err(|_| "idle node thread panicked".to_owned())?;
+  outcome?;
   Ok(())
 }

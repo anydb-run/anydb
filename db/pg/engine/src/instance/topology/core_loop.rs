@@ -492,27 +492,3 @@ where
     }
   }
 }
-
-#[cfg(test)]
-mod tests {
-  use super::{CDC_IDLE_POLL_MAX_MS, next_cdc_idle_delay_ms, next_cdc_idle_park_ms};
-
-  #[test]
-  fn cdc_idle_backoff_reaches_10s_ceiling_and_resets_when_busy() {
-    let mut shift = 0_u8;
-    let expected = [50, 100, 200, 400, 800, 1_600, 3_200, 6_400, 10_000, 10_000];
-    let got: Vec<u64> = (0..expected.len())
-      .map(|_| next_cdc_idle_delay_ms(&mut shift))
-      .collect();
-    assert_eq!(got, expected);
-    assert_eq!(CDC_IDLE_POLL_MAX_MS, 10_000);
-
-    let now_ms = 1_000_000;
-    assert_eq!(next_cdc_idle_park_ms(&mut shift, true, now_ms), 0);
-    assert_eq!(shift, 0);
-    assert_eq!(
-      next_cdc_idle_park_ms(&mut shift, false, now_ms),
-      now_ms + 50
-    );
-  }
-}

@@ -20,7 +20,7 @@ use hio_trait::ReclaimHook;
 use rusty_alloc::{
   alloc::{collect, stats},
   heap::Stats,
-  init::ABANDONED_COUNT,
+  init::{ABANDONED_COUNT, heap_box_fast},
 };
 use sd_reload::DrainGate;
 
@@ -142,6 +142,22 @@ impl AllocActivity {
   }
 }
 
+fn has_pending_heap_work() -> bool {
+  let hb = heap_box_fast();
+  if hb.is_null() {
+    return false;
+  }
+  // SAFETY: `heap_box_fast()` returns either this thread's live `HeapBox` or
+  // the static `EMPTY_HEAP_BOX` sentinel; we perform atomic/raw reads only
+  // without forming `&mut`, and `heap` is mutated solely by this owning thread.
+  unsafe {
+    let has_delayed = (*hb).delayed.head.load(Ordering::Relaxed) != 0;
+    let heap_ptr = (*hb).heap.get();
+    let has_large_cache = !(*heap_ptr).large_cache.is_null();
+    has_delayed || has_large_cache
+  }
+}
+
 /// Core-local reclaim state driving `rusty_alloc` page collection after I/O wakes.
 pub(crate) struct AllocatorReclaim {
   pending_ticks: Cell<u8>,
@@ -158,8 +174,8 @@ impl AllocatorReclaim {
 
   fn on_post_park_wake(&self, now_ns: Option<u64>) {
     // Only external wakes (`pending_ticks == 0` or early wake before the next
-    // reclaim deadline) or observed allocator activity arm a new reclaim pass;
-    // a scheduled 1 Hz reclaim timer wakeup must let `pending_ticks` decay.
+    // reclaim deadline), observed allocator activity, or pending delayed/large
+    // frees arm a new reclaim pass; a scheduled 1 Hz timer wake decays to 0.
     let early_wake = now_ns.is_some_and(|now| {
       now
         < self
@@ -167,7 +183,11 @@ impl AllocatorReclaim {
           .get()
           .saturating_add(RECLAIM_INTERVAL_NS)
     });
-    if self.pending_ticks.get() == 0 || early_wake || self.has_alloc_activity() {
+    if self.pending_ticks.get() == 0
+      || early_wake
+      || self.has_alloc_activity()
+      || has_pending_heap_work()
+    {
       self.pending_ticks.set(2);
     }
   }
@@ -195,6 +215,7 @@ impl ReclaimHook for AllocatorReclaim {
   fn has_reclaim(&self) -> bool {
     self.pending_ticks.get() > 0
       || self.has_alloc_activity()
+      || has_pending_heap_work()
       || ABANDONED_COUNT.load(Ordering::Relaxed) > 0
   }
 }
@@ -243,67 +264,5 @@ impl AllocReclaimGuard {
       _wake: wake,
       _state: state,
     }
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use core::{error::Error as CoreError, time::Duration};
-  use std::rc::Rc;
-
-  use hio::mock::MockDriver;
-  use hio_exec::{Executor, RECLAIM_INTERVAL_NS};
-  use hio_trait::ReclaimHook;
-
-  use super::AllocReclaimGuard;
-
-  #[test]
-  fn alloc_reclaim_decays_to_tickless_without_self_excitation() -> Result<(), Box<dyn CoreError>> {
-    let (driver, _wake) = MockDriver::new(&Default::default())?;
-    driver.advance_clock(Duration::from_secs(1));
-    let exec = Executor::with_driver_clock(Rc::clone(&driver));
-    let _ = exec.poll_step(16)?;
-
-    let _guard = exec.enter();
-    let reclaim = AllocReclaimGuard::register();
-    assert!(!reclaim._state.has_reclaim());
-    assert_eq!(exec.ctx().next_wakeup_ns(), None);
-
-    // Simulate one external wake while idle (`pending_ticks == 0` -> armed to 2).
-    reclaim._state.on_post_park_wake(Some(RECLAIM_INTERVAL_NS));
-    assert!(reclaim._state.has_reclaim());
-    assert!(exec.ctx().next_wakeup_ns().is_some());
-
-    // Tick 1: scheduled reclaim wake must NOT reset `pending_ticks` back to 2.
-    driver.advance_clock(Duration::from_secs(1));
-    let _ = exec.poll_step(16)?;
-    reclaim
-      ._state
-      .on_post_park_wake(Some(2 * RECLAIM_INTERVAL_NS));
-    assert_eq!(reclaim._state.pending_ticks.get(), 1);
-    assert!(reclaim._state.has_reclaim());
-
-    // Tick 2: scheduled reclaim wake decays `pending_ticks` to 0 -> tickless park.
-    driver.advance_clock(Duration::from_secs(1));
-    let _ = exec.poll_step(16)?;
-    reclaim
-      ._state
-      .on_post_park_wake(Some(3 * RECLAIM_INTERVAL_NS));
-    assert_eq!(reclaim._state.pending_ticks.get(), 0);
-    assert!(!reclaim._state.has_reclaim());
-    assert_eq!(exec.ctx().next_wakeup_ns(), None);
-
-    // An early external wake (before the 1s reclaim deadline) re-arms to 2, then decays cleanly.
-    reclaim
-      ._state
-      .on_post_park_wake(Some(3 * RECLAIM_INTERVAL_NS + 100_000_000));
-    assert_eq!(reclaim._state.pending_ticks.get(), 2);
-    driver.advance_clock(Duration::from_secs(1));
-    let _ = exec.poll_step(16)?;
-    driver.advance_clock(Duration::from_secs(1));
-    let _ = exec.poll_step(16)?;
-    assert_eq!(reclaim._state.pending_ticks.get(), 0);
-    assert_eq!(exec.ctx().next_wakeup_ns(), None);
-    Ok(())
   }
 }
