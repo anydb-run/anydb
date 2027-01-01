@@ -33,7 +33,7 @@ use super::{
   support::{
     CountingObjStore, FaultyKvStore, PrepBundle, assert_write_fault, count_obj, deploy_body,
     deploy_body_no_cron, engine_with_plane, now_ms_sec, pg_identity, s3_loop_body, scan_loop_error,
-    test_rt,
+    scan_loop_error_depth, test_rt,
   },
 };
 
@@ -206,7 +206,7 @@ fn run_pg_s3_loop_breaker(insert_sql: &str, want: usize) -> (usize, usize, bool,
     assert!(!scan_loop_error(&store, tenant_id).await);
     let (_, third) = runtime.run_once(now_sec, 8, 8).await.expect("loop");
     assert_eq!((third.polled, third.delivered), (want, want), "{third:?}");
-    let loop_err = scan_loop_error(&store, tenant_id).await;
+    let loop_err = scan_loop_error_depth(&store, tenant_id, 3).await;
     assert!(loop_err);
     let (_, fourth) = runtime.run_once(now_sec, 8, 8).await.expect("idle");
     assert_eq!((fourth.polled, fourth.delivered), (0, 0));
@@ -276,14 +276,8 @@ fn if116_cron_claim_failure_keeps_trigger_dispatching_and_diagnoses_dual_errors(
         "round {round}: {err}"
       );
       if round == 0 {
-        assert_eq!(
-          obj
-            .get(&ObjKey::parse("tenant/7/certs/evt-999.txt").expect("k"))
-            .await
-            .expect("evt")
-            .data,
-          b"if116-ok"
-        );
+        let key = ObjKey::parse("tenant/7/certs/evt-999.txt").expect("k");
+        assert_eq!(obj.get(&key).await.expect("evt").data, b"if116-ok");
       }
       assert_eq!(count_obj(&obj, "tenant/7/certs/evt-").await, 1);
     }
@@ -297,6 +291,9 @@ fn if116_cron_claim_failure_keeps_trigger_dispatching_and_diagnoses_dual_errors(
 
     fail_cron_claims.set(1);
     fail_trig_scans.set(1);
+    if let Some(hub) = runtime.outbox_hub() {
+      hub.notify_tenant_committed(t7);
+    }
     let dual_err = runtime.run_once(3600, 8, 8).await.expect_err("dual err");
     assert!(
       dual_err.contains("cron tick failed: ") && dual_err.contains("trigger dispatch failed: ")

@@ -18,20 +18,12 @@ use anydb_spi_type::{
   DatabaseId, EngineId, EngineMask, OwnedDatum, PrincipalId, SqlType, TenantId,
 };
 use anydb_spi_worker::{SqlHost, SqlStmt, SqlTx, WorkerErr};
+use anydb_srv::worker_host::{HostOpGate, ServerSqlBinding};
 use anydb_tenant::TenantPlane;
 use hio::{
   Either, Runtime, select,
   time::{sleep, timeout},
 };
-
-// Exercise the production binding and drain gate without linking the JS runtime.
-#[path = "../src/worker_host/gate.rs"]
-mod gate;
-#[path = "../src/worker_host/sql.rs"]
-mod sql;
-
-use gate::HostOpGate;
-use sql::ServerSqlBinding;
 
 type TestRes = Result<(), Box<dyn Error>>;
 

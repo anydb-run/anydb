@@ -606,11 +606,16 @@ pub struct ServerSqlBinding<
   B: KvStore + Clone + 'static,
   P: TenantPlaneSpi + 'static = TenantPlane<B>,
 > {
-  pub(super) engine: Rc<EngineCtx<B, P>>,
-  pub(super) identity: SessionIdentity,
-  pub(super) read_only: bool,
-  pub(super) op_gate: Rc<HostOpGate>,
-  pub(super) trigger_ctx: TriggerCtx,
+  /// Backing PostgreSQL engine context.
+  pub engine: Rc<EngineCtx<B, P>>,
+  /// Authenticated tenant/database identity bound to this handle.
+  pub identity: SessionIdentity,
+  /// Whether mutations are rejected at the host and SQL session layer.
+  pub read_only: bool,
+  /// Shared per-core drain and commit-unknown gate.
+  pub op_gate: Rc<HostOpGate>,
+  /// Causal trigger context propagated to nested SQL triggers.
+  pub trigger_ctx: TriggerCtx,
 }
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> Drop for ServerSqlBinding<B, P> {

@@ -189,23 +189,22 @@ fn if231_generic_worker_host_events_match_colocated_contract_and_surface_kv_fail
     let fail_read = Rc::new(Cell::new(false));
     let fail_write = Rc::new(Cell::new(false));
     let raw = MemKvStore::new();
+    let admin = TenantPlane::new(raw.clone()).expect("admin plane");
+    admin.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let child = admin
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "if231_fault", None)
+      .await
+      .expect("tenant");
+    let ftid = TenantId::new(child.tenant_id).expect("tid");
+    register_s3_rule(&admin, ftid, "s3/ASSETS/*#put", 2).await;
+
     let fault = FaultKv {
       inner: raw.clone(),
       fail_read: Rc::clone(&fail_read),
       fail_write: Rc::clone(&fail_write),
     };
-    let fault_plane = TenantPlane::new(fault).expect("fault plane");
-    fault_plane
-      .bootstrap_root(EngineMask::ALL)
-      .await
-      .expect("root");
-    let child = fault_plane
-      .create_tenant(TenantId::ROOT, TenantId::ROOT, "if231_fault", None)
-      .await
-      .expect("tenant");
-    let ftid = TenantId::new(child.tenant_id).expect("tid");
-    register_s3_rule(&fault_plane, ftid, "s3/ASSETS/*#put", 2).await;
-    let fhost = new_generic_host(&Rc::new(fault_plane), MemObjStore::new());
+    let fault_plane = Rc::new(TenantPlane::new(fault).expect("fault plane"));
+    let fhost = new_generic_host(&fault_plane, MemObjStore::new());
     fhost.prepare_bundle(&assets_bundle(ftid)).expect("bundle");
 
     fail_read.set(true);

@@ -258,6 +258,14 @@ pub(super) async fn count_obj(obj: &MemObjStore, scope: &str) -> usize {
 }
 
 pub(super) async fn scan_loop_error(store: &MemKvStore, tenant: TenantId) -> bool {
+  scan_loop_error_depth(store, tenant, 2).await
+}
+
+pub(super) async fn scan_loop_error_depth(
+  store: &MemKvStore,
+  tenant: TenantId,
+  expected_depth: u8,
+) -> bool {
   let plane = TenantPlane::new(store.clone()).expect("plane");
   let txn = plane
     .rel()
@@ -281,7 +289,7 @@ pub(super) async fn scan_loop_error(store: &MemKvStore, tenant: TenantId) -> boo
     for raw in batch.iter() {
       let rec = decode_trigger_error_row_buf(raw);
       if rec.code == ERR_LOOP_DEPTH_EXCEEDED {
-        assert_eq!(rec.hop_depth, 2);
+        assert_eq!(rec.hop_depth, expected_depth);
         assert!(rec.message.contains("LOOP_DEPTH_EXCEEDED"));
         let _ = txn.rollback().await;
         return true;

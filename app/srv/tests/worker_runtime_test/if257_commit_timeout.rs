@@ -6,6 +6,7 @@ use core::{
 use std::rc::Rc;
 
 use anydb_base::{OrgId, RoleId, TimeoutCeiling};
+use anydb_catalog::is_table_lock_key;
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_pg_engine::{AnyDbConfig, EngineCtx};
@@ -68,6 +69,7 @@ struct BlockCommitKv {
 struct BlockCommitTxn {
   inner: <MemKvStore as KvStore>::Txn,
   park: Rc<CommitPark>,
+  writes_data: bool,
 }
 
 impl KvTxn for BlockCommitTxn {
@@ -96,15 +98,19 @@ impl KvTxn for BlockCommitTxn {
     self.inner.scan_into(range, out, deadline).await
   }
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.writes_data |= !is_table_lock_key(&key);
     self.inner.put(key, val)
   }
   fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.writes_data |= !is_table_lock_key(&key);
     self.inner.put_cond(key, val, cond)
   }
   fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.writes_data |= !is_table_lock_key(&key);
     self.inner.delete(key)
   }
   fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.writes_data |= !is_table_lock_key(&key);
     self.inner.delete_cond(key, cond)
   }
   fn set_txn_source(&mut self, txn_source: u64) {
@@ -127,8 +133,12 @@ impl KvTxn for BlockCommitTxn {
     fence_li: &[ShardFence],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<CommitRes> {
-    let Self { inner, park } = self;
-    if park.armed.replace(false) {
+    let Self {
+      inner,
+      park,
+      writes_data,
+    } = self;
+    if writes_data && park.armed.replace(false) {
       park.commit_cnt.set(park.commit_cnt.get().saturating_add(1));
       park.entered.notify_one();
       park.release.notified().await;
@@ -223,6 +233,7 @@ impl KvStore for BlockCommitKv {
     Ok(BlockCommitTxn {
       inner: self.inner.begin(deadline).await?,
       park: Rc::clone(&self.park),
+      writes_data: false,
     })
   }
 }

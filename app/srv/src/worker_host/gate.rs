@@ -24,7 +24,7 @@ pub struct HostOpGate {
 impl HostOpGate {
   /// Returns the number of currently active host operations.
   #[inline]
-  pub(crate) fn active_cnt(&self) -> usize {
+  pub fn active_cnt(&self) -> usize {
     self.active_cnt.get()
   }
 
@@ -38,12 +38,12 @@ impl HostOpGate {
   /// Returns whether a cancelled invocation abandoned an in-flight commit on
   /// this gate, clearing the mark so it is reported only once.
   #[inline]
-  pub(crate) fn take_commit_unknown(&self) -> bool {
+  pub fn take_commit_unknown(&self) -> bool {
     self.commit_unknown.replace(false)
   }
 
   /// Waits until every active host operation on this gate has completed.
-  pub(crate) async fn wait_idle(&self) {
+  pub async fn wait_idle(&self) {
     while self.active_cnt.get() > 0 {
       self.idle.notified().await;
     }

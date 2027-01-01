@@ -218,12 +218,15 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static>
         .with_worker_invoker(rt.invoker.as_ref().map(Rc::clone))
         .with_outbox_hub(rt.outbox_probe.as_ref().map(KvTriggerOutbox::hub))
         .with_pg_engine(Some(pg_engine));
-      rt.cron = Some(ShardCronSched::routed(
-        owner_node,
-        KvCronStore::new(rt.backend.clone()),
-        build_cron_router(opts),
-        SysErrorSink::new(rt.backend.clone()),
-      ));
+      rt.cron = Some(
+        ShardCronSched::routed(
+          owner_node,
+          KvCronStore::new(rt.backend.clone()),
+          build_cron_router(opts),
+          SysErrorSink::new(rt.backend.clone()),
+        )
+        .with_max_concurrency(1),
+      );
     }
     Ok(rt)
   }
@@ -280,7 +283,8 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
         WorkerKv::Remote { .. } => outbox.with_worker_node(owner_node),
       };
       let target = RuntimeRef(Some(Rc::clone(&inv)));
-      let disp = TriggerDispatcher::new(outbox.clone(), target, SysErrorSink::new(backend.clone()));
+      let disp = TriggerDispatcher::new(outbox.clone(), target, SysErrorSink::new(backend.clone()))
+        .with_max_concurrency(1);
       (Some(inv), Some(disp), Some(outbox))
     } else {
       (None, None, None)
@@ -295,6 +299,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
         build_cron_router(opts),
         SysErrorSink::new(backend.clone()),
       )
+      .with_max_concurrency(1)
     });
     Ok(Self {
       backend,
