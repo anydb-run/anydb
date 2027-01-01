@@ -312,20 +312,22 @@ fn s14_pg_invoke_loop_cuts_off_at_default_max_depth() {
       );
     }
 
-    let seen = f.seen.borrow();
-    assert_eq!(seen.len(), usize::from(DEFAULT_MAX_DEPTH));
-    let trace_id = seen.first().expect("first delivered event").trace_id;
-    assert_ne!(trace_id, 0, "trace id must be assigned by the first hop");
-    for (idx, ev) in seen.iter().enumerate() {
-      assert_eq!(ev.trace_id, trace_id, "trace id must persist across hops");
-      assert_ne!(ev.event_id, 0, "outbox event id must be non-zero");
-      assert_eq!(
-        ev.hop_depth,
-        u8::try_from(idx + 1).expect("hop depth"),
-        "hop depths must advance from 1 to DEFAULT_MAX_DEPTH"
-      );
-    }
-    drop(seen);
+    let trace_id = {
+      let seen = f.seen.borrow();
+      assert_eq!(seen.len(), usize::from(DEFAULT_MAX_DEPTH));
+      let trace_id = seen.first().expect("first delivered event").trace_id;
+      assert_ne!(trace_id, 0, "trace id must be assigned by the first hop");
+      for (idx, ev) in seen.iter().enumerate() {
+        assert_eq!(ev.trace_id, trace_id, "trace id must persist across hops");
+        assert_ne!(ev.event_id, 0, "outbox event id must be non-zero");
+        assert_eq!(
+          ev.hop_depth,
+          u8::try_from(idx + 1).expect("hop depth"),
+          "hop depths must advance from 1 to DEFAULT_MAX_DEPTH"
+        );
+      }
+      trace_id
+    };
 
     let (_, idle) = f.runtime.run_once(f.now_sec, 8, 8).await.expect("run_once");
     assert_eq!(

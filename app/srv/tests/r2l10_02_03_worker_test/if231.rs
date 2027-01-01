@@ -363,6 +363,9 @@ impl KvStore for FaultKv {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
+    if self.fail_read.get() {
+      return Err(KvErr::Unavailable(Box::from("injected kv read failure")));
+    }
     self.inner.get(key, read_ts, deadline).await
   }
 
@@ -372,6 +375,9 @@ impl KvStore for FaultKv {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<VersionedVal>> {
+    if self.fail_read.get() {
+      return Err(KvErr::Unavailable(Box::from("injected kv read failure")));
+    }
     self.inner.get_versioned(key, read_ts, deadline).await
   }
 
@@ -381,6 +387,9 @@ impl KvStore for FaultKv {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    if self.fail_read.get() {
+      return Err(KvErr::Unavailable(Box::from("injected kv read failure")));
+    }
     self.inner.batch_get(key_li, read_ts, deadline).await
   }
 
@@ -390,6 +399,9 @@ impl KvStore for FaultKv {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
+    if self.fail_read.get() {
+      return Err(KvErr::Unavailable(Box::from("injected kv read failure")));
+    }
     self.inner.scan(range, read_ts, deadline).await
   }
 
@@ -400,6 +412,9 @@ impl KvStore for FaultKv {
     out: &mut KvBatch,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<ScanStatus> {
+    if self.fail_read.get() {
+      return Err(KvErr::Unavailable(Box::from("injected kv read failure")));
+    }
     self.inner.scan_into(range, read_ts, out, deadline).await
   }
 

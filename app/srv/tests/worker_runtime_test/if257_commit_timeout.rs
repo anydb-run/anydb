@@ -6,7 +6,7 @@ use core::{
 use std::rc::Rc;
 
 use anydb_base::{OrgId, RoleId, TimeoutCeiling};
-use anydb_catalog::is_table_lock_key;
+use anydb_catalog::{is_system_key, table_id_of};
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_pg_engine::{AnyDbConfig, EngineCtx};
@@ -72,6 +72,10 @@ struct BlockCommitTxn {
   writes_data: bool,
 }
 
+fn is_user_table_key(key: &[u8]) -> bool {
+  table_id_of(key).is_some() && !is_system_key(key)
+}
+
 impl KvTxn for BlockCommitTxn {
   fn start_ts(&self) -> HlcTs {
     self.inner.start_ts()
@@ -98,19 +102,19 @@ impl KvTxn for BlockCommitTxn {
     self.inner.scan_into(range, out, deadline).await
   }
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
-    self.writes_data |= !is_table_lock_key(&key);
+    self.writes_data |= is_user_table_key(&key);
     self.inner.put(key, val)
   }
   fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
-    self.writes_data |= !is_table_lock_key(&key);
+    self.writes_data |= is_user_table_key(&key);
     self.inner.put_cond(key, val, cond)
   }
   fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
-    self.writes_data |= !is_table_lock_key(&key);
+    self.writes_data |= is_user_table_key(&key);
     self.inner.delete(key)
   }
   fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
-    self.writes_data |= !is_table_lock_key(&key);
+    self.writes_data |= is_user_table_key(&key);
     self.inner.delete_cond(key, cond)
   }
   fn set_txn_source(&mut self, txn_source: u64) {
