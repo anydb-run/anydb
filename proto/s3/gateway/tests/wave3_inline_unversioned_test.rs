@@ -10,6 +10,7 @@ use core::{
   pin::pin,
   task::{Context, Poll, Waker},
 };
+use std::net::SocketAddr;
 
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
@@ -33,10 +34,47 @@ use anydb_s3_gateway::{
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_obj::{ListPageReq, ObjStore, PutCond};
 use anydb_spi_tenant::EngineHub;
-use anydb_spi_type::{EngineId, EngineMask};
-use common::{send_signed, setup_tenant_owner, xml_tag};
+use anydb_spi_type::{EngineId, EngineMask, TenantId};
+use anydb_tenant::TenantPlane;
+use common::{HttpResp, send_signed, setup_tenant_owner, xml_tag};
 use crc32c_simd::crc32c;
 use gw::{assert_s3_err, init_plane, start_gateway_with_obj};
+
+struct Gw {
+  addr: SocketAddr,
+  host: String,
+  ak: String,
+  sk: Vec<u8>,
+}
+
+impl Gw {
+  async fn req(&self, m: &str, p: &str, hdr: &[(&str, &str)], body: &[u8]) -> HttpResp {
+    send_signed(
+      (self.addr, &self.host),
+      m,
+      p,
+      (&self.ak, self.sk.as_slice()),
+      hdr,
+      body,
+    )
+    .await
+  }
+
+  async fn put_ok(&self, p: &str, body: &[u8]) -> HttpResp {
+    let r = self.req("PUT", p, &[], body).await;
+    assert_eq!(r.status, 200, "PUT {p}: {}", r.body_str());
+    r
+  }
+}
+
+async fn bucket_id(plane: &TenantPlane<MemKvStore>, tid: TenantId, bkt: &str) -> u64 {
+  plane
+    .resource_by_name(tid, DEFAULT_BUCKET_NS, EngineId::S3.get(), bkt)
+    .await
+    .expect("res")
+    .expect("bucket")
+    .resource_id
+}
 
 async fn scan_bucket_sub_cnt(kv: &MemKvStore, sub: u8, bucket_id: u64) -> usize {
   let mut start = vec![OBJ_PREFIX, sub];
@@ -59,6 +97,10 @@ async fn put_kv_row(kv: &MemKvStore, key: Vec<u8>, val: Vec<u8>) {
   txn.commit(&fences, None).await.expect("commit");
 }
 
+async fn kv_absent(kv: &MemKvStore, key: &[u8]) {
+  assert!(kv.get(key, None, None).await.expect("get").is_none());
+}
+
 #[hio::test]
 async fn unversioned_two_key_writes_and_overwrite_cleans_version_list() {
   let kv = MemKvStore::new();
@@ -66,20 +108,10 @@ async fn unversioned_two_key_writes_and_overwrite_cleans_version_list() {
   let plane = init_plane(kv.clone()).await;
   let (tid, _sess, ak, sk) = setup_tenant_owner(&plane, "w3-u2k", "w3u2k", b"w3-u2k-secret").await;
   let (addr, host, stop, srv) = start_gateway_with_obj(kv.clone(), obj.clone(), None).await;
-  let creds = (ak.as_str(), sk.as_slice());
+  let gw = Gw { addr, host, ak, sk };
 
-  assert_eq!(
-    send_signed((addr, &host), "PUT", "/u2k-bkt", creds, &[], b"")
-      .await
-      .status,
-    200
-  );
-  let bid = plane
-    .resource_by_name(tid, DEFAULT_BUCKET_NS, EngineId::S3.get(), "u2k-bkt")
-    .await
-    .expect("res")
-    .expect("bucket")
-    .resource_id;
+  gw.put_ok("/u2k-bkt", b"").await;
+  let bid = bucket_id(&plane, tid, "u2k-bkt").await;
 
   let inline_v1 = vec![0x11_u8; 1024];
   let pack_v1 = vec![0x22_u8; 32 * 1024];
@@ -89,59 +121,34 @@ async fn unversioned_two_key_writes_and_overwrite_cleans_version_list() {
     ("pk.bin", pack_v1.as_slice()),
     ("st.bin", strip_v1.as_slice()),
   ] {
-    let r = send_signed(
-      (addr, &host),
-      "PUT",
-      &format!("/u2k-bkt/{name}"),
-      creds,
-      &[],
-      body,
-    )
-    .await;
-    assert_eq!(r.status, 200);
+    let r = gw.put_ok(&format!("/u2k-bkt/{name}"), body).await;
     assert!(r.header("x-amz-version-id").is_none());
   }
 
   // Multipart upload in unversioned bucket also writes only 0x10 + 0x36.
-  let init = send_signed(
-    (addr, &host),
-    "POST",
-    "/u2k-bkt/mp.bin?uploads",
-    creds,
-    &[],
-    b"",
-  )
-  .await;
+  let init = gw.req("POST", "/u2k-bkt/mp.bin?uploads", &[], b"").await;
   assert_eq!(init.status, 200);
   let uid = xml_tag(init.body_str(), "UploadId").expect("uid");
   let part_body = vec![0x44_u8; 20 * 1024];
-  let up = send_signed(
-    (addr, &host),
-    "PUT",
-    &format!("/u2k-bkt/mp.bin?partNumber=1&uploadId={uid}"),
-    creds,
-    &[],
-    &part_body,
-  )
-  .await;
-  assert_eq!(up.status, 200);
+  let up = gw
+    .put_ok(
+      &format!("/u2k-bkt/mp.bin?partNumber=1&uploadId={uid}"),
+      &part_body,
+    )
+    .await;
   let et1 = up.header("etag").expect("etag").to_owned();
   let comp_xml = format!(
     "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{et1}</ETag></Part></CompleteMultipartUpload>"
   );
-  assert_eq!(
-    send_signed(
-      (addr, &host),
+  let comp = gw
+    .req(
       "POST",
       &format!("/u2k-bkt/mp.bin?uploadId={uid}"),
-      creds,
       &[],
       comp_xml.as_bytes(),
     )
-    .await
-    .status,
-    200
-  );
+    .await;
+  assert_eq!(comp.status, 200);
 
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_OBJECT_CURRENT, bid).await, 4);
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_VERSION_LIST, bid).await, 4);
@@ -163,32 +170,8 @@ async fn unversioned_two_key_writes_and_overwrite_cleans_version_list() {
   // Overwrite inline and packed objects; old 0x36 rows must be deleted without leaving ghosts.
   let inline_v2 = b"inline-v2".to_vec();
   let pack_v2 = vec![0x55_u8; 24 * 1024];
-  assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/u2k-bkt/in.bin",
-      creds,
-      &[],
-      &inline_v2
-    )
-    .await
-    .status,
-    200
-  );
-  assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/u2k-bkt/pk.bin",
-      creds,
-      &[],
-      &pack_v2
-    )
-    .await
-    .status,
-    200
-  );
+  gw.put_ok("/u2k-bkt/in.bin", &inline_v2).await;
+  gw.put_ok("/u2k-bkt/pk.bin", &pack_v2).await;
   for (name, expected) in [
     ("in.bin", inline_v2.as_slice()),
     ("pk.bin", pack_v2.as_slice()),
@@ -203,27 +186,10 @@ async fn unversioned_two_key_writes_and_overwrite_cleans_version_list() {
       1,
       "{name} must have exactly one 0x36 row after overwrite"
     );
-    let got = send_signed(
-      (addr, &host),
-      "GET",
-      &format!("/u2k-bkt/{name}"),
-      creds,
-      &[],
-      b"",
-    )
-    .await;
-    assert_eq!(got.status, 200);
-    assert_eq!(got.body, expected);
+    let got = gw.req("GET", &format!("/u2k-bkt/{name}"), &[], b"").await;
+    assert_eq!((got.status, got.body.as_slice()), (200, expected));
   }
-  let list_v2 = send_signed(
-    (addr, &host),
-    "GET",
-    "/u2k-bkt?list-type=2",
-    creds,
-    &[],
-    b"",
-  )
-  .await;
+  let list_v2 = gw.req("GET", "/u2k-bkt?list-type=2", &[], b"").await;
   assert_eq!(list_v2.status, 200);
   assert_eq!(list_v2.body_str().matches("<Contents>").count(), 4);
   assert!(list_v2.body_str().contains("<Size>9</Size>"));
@@ -234,44 +200,14 @@ async fn unversioned_two_key_writes_and_overwrite_cleans_version_list() {
   );
 
   // Suspended versioning still skips 0x30 while keeping 0x11 and 0x35.
-  assert_eq!(
-    send_signed((addr, &host), "PUT", "/sus-bkt", creds, &[], b"")
-      .await
-      .status,
-    200
-  );
-  assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/sus-bkt?versioning",
-      creds,
-      &[],
-      b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>",
-    )
-    .await
-    .status,
-    200
-  );
-  assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/sus-bkt/s.txt",
-      creds,
-      &[],
-      b"sus-v1"
-    )
-    .await
-    .status,
-    200
-  );
-  let sbid = plane
-    .resource_by_name(tid, DEFAULT_BUCKET_NS, EngineId::S3.get(), "sus-bkt")
-    .await
-    .expect("res")
-    .expect("sus")
-    .resource_id;
+  gw.put_ok("/sus-bkt", b"").await;
+  gw.put_ok(
+    "/sus-bkt?versioning",
+    b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>",
+  )
+  .await;
+  gw.put_ok("/sus-bkt/s.txt", b"sus-v1").await;
+  let sbid = bucket_id(&plane, tid, "sus-bkt").await;
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_EXTRA_META, sbid).await, 0);
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_OBJECT_VERSION, sbid).await, 1);
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_VERSION_META, sbid).await, 1);
@@ -470,38 +406,10 @@ async fn dual_mode_legacy_fallback_and_overwrite_cleanup() {
     .status,
     200
   );
-  assert!(
-    kv.get(&extra_meta_key(bid, "legacy.bin"), None, None)
-      .await
-      .expect("get ex")
-      .is_none()
-  );
-  assert!(
-    kv.get(&version_meta_key(bid, "legacy.bin", "null"), None, None)
-      .await
-      .expect("get vm")
-      .is_none()
-  );
-  assert!(
-    kv.get(
-      &object_version_key(bid, "legacy.bin", hlc_ms, 0, seq),
-      None,
-      None
-    )
-    .await
-    .expect("get vk")
-    .is_none()
-  );
-  assert!(
-    kv.get(
-      &version_list_key(bid, "legacy.bin", hlc_ms, 0, seq),
-      None,
-      None
-    )
-    .await
-    .expect("get old vl")
-    .is_none()
-  );
+  kv_absent(&kv, &extra_meta_key(bid, "legacy.bin")).await;
+  kv_absent(&kv, &version_meta_key(bid, "legacy.bin", "null")).await;
+  kv_absent(&kv, &object_version_key(bid, "legacy.bin", hlc_ms, 0, seq)).await;
+  kv_absent(&kv, &version_list_key(bid, "legacy.bin", hlc_ms, 0, seq)).await;
   assert_eq!(
     send_signed((addr, &host), "GET", "/leg-bkt/legacy.bin", creds, &[], b"")
       .await
@@ -520,133 +428,51 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
   let plane = init_plane(kv.clone()).await;
   let (tid, session, ak, sk) = setup_tenant_owner(&plane, "w3-bs", "w3bs", b"w3-bs-secret").await;
   let (addr, host, stop, srv) = start_gateway_with_obj(kv.clone(), obj.clone(), None).await;
-  let creds = (ak.as_str(), sk.as_slice());
+  let gw = Gw { addr, host, ak, sk };
 
-  assert_eq!(
-    send_signed((addr, &host), "PUT", "/bs-bkt", creds, &[], b"")
-      .await
-      .status,
-    200
-  );
-  let bid = plane
-    .resource_by_name(tid, DEFAULT_BUCKET_NS, EngineId::S3.get(), "bs-bkt")
-    .await
-    .expect("res")
-    .expect("bs")
-    .resource_id;
+  gw.put_ok("/bs-bkt", b"").await;
+  let bid = bucket_id(&plane, tid, "bs-bkt").await;
 
   // 1. Tagging on 2-key unversioned object updates inline http_meta_raw without NoSuchKey.
-  assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/bs-bkt/a-tag.txt",
-      creds,
-      &[],
-      b"tag-body"
-    )
-    .await
-    .status,
-    200
-  );
+  gw.put_ok("/bs-bkt/a-tag.txt", b"tag-body").await;
   let tag_xml = b"<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Tagging>";
-  assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/bs-bkt/a-tag.txt?tagging",
-      creds,
-      &[],
-      tag_xml
-    )
-    .await
-    .status,
-    200
-  );
-  let got_tag = send_signed(
-    (addr, &host),
-    "GET",
-    "/bs-bkt/a-tag.txt?tagging",
-    creds,
-    &[],
-    b"",
-  )
-  .await;
+  gw.put_ok("/bs-bkt/a-tag.txt?tagging", tag_xml).await;
+  let got_tag = gw.req("GET", "/bs-bkt/a-tag.txt?tagging", &[], b"").await;
   assert_eq!(got_tag.status, 200);
   assert!(got_tag.body_str().contains("<Value>v</Value>"));
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_EXTRA_META, bid).await, 0);
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_VERSION_META, bid).await, 0);
 
   // 2. ?versionId=null read and ListObjectVersions ?version-id-marker=null fallback to cur_key.
+  gw.put_ok("/bs-bkt/b-next.txt", b"next-body").await;
+  let get_null = gw
+    .req("GET", "/bs-bkt/a-tag.txt?versionId=null", &[], b"")
+    .await;
   assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/bs-bkt/b-next.txt",
-      creds,
-      &[],
-      b"next-body"
-    )
-    .await
-    .status,
-    200
+    (get_null.status, get_null.body.as_slice()),
+    (200, b"tag-body".as_slice())
   );
-  let get_null = send_signed(
-    (addr, &host),
-    "GET",
-    "/bs-bkt/a-tag.txt?versionId=null",
-    creds,
-    &[],
-    b"",
-  )
-  .await;
-  assert_eq!(get_null.status, 200);
-  assert_eq!(get_null.body, b"tag-body");
 
-  let paged = send_signed(
-    (addr, &host),
-    "GET",
-    "/bs-bkt?versions&key-marker=a-tag.txt&version-id-marker=null",
-    creds,
-    &[],
-    b"",
-  )
-  .await;
+  let paged = gw
+    .req(
+      "GET",
+      "/bs-bkt?versions&key-marker=a-tag.txt&version-id-marker=null",
+      &[],
+      b"",
+    )
+    .await;
   assert_eq!(paged.status, 200);
   assert!(paged.body_str().contains("<Key>b-next.txt</Key>"));
   assert!(!paged.body_str().contains("<Key>a-tag.txt</Key>"));
 
   // 3. DELETE ?versionId=null on unversioned 2-key object deletes 0x10, 0x36, and releases pack catalog.
-  let pack_body = vec![0x66_u8; 32 * 1024];
-  assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/bs-bkt/del-null.bin",
-      creds,
-      &[],
-      &pack_body
-    )
-    .await
-    .status,
-    200
-  );
-  let del_null = send_signed(
-    (addr, &host),
-    "DELETE",
-    "/bs-bkt/del-null.bin?versionId=null",
-    creds,
-    &[],
-    b"",
-  )
-  .await;
+  gw.put_ok("/bs-bkt/del-null.bin", &vec![0x66_u8; 32 * 1024])
+    .await;
+  let del_null = gw
+    .req("DELETE", "/bs-bkt/del-null.bin?versionId=null", &[], b"")
+    .await;
   assert_eq!(del_null.status, 204);
-  assert!(
-    kv.get(&object_current_key(bid, "del-null.bin"), None, None)
-      .await
-      .expect("get cur")
-      .is_none()
-  );
+  kv_absent(&kv, &object_current_key(bid, "del-null.bin")).await;
   let (vs, ve) = version_list_object_range(bid, "del-null.bin");
   assert!(
     kv.scan(&KeyRange::forward(vs, ve, 8), None, None)
@@ -668,101 +494,38 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
     .expect("scan pack catalog")
     .is_empty()
   );
-  let bad_marker = send_signed(
-    (addr, &host),
-    "GET",
-    "/bs-bkt?versions&key-marker=del-null.bin&version-id-marker=null",
-    creds,
-    &[],
-    b"",
-  )
-  .await;
+  let bad_marker = gw
+    .req(
+      "GET",
+      "/bs-bkt?versions&key-marker=del-null.bin&version-id-marker=null",
+      &[],
+      b"",
+    )
+    .await;
   assert_s3_err(&bad_marker, 400, "InvalidArgument", "deleted null marker");
 
   // 4. Transition Unversioned -> Enabled preserves pre-versioning object as ?versionId=null.
-  assert_eq!(
-    send_signed((addr, &host), "PUT", "/tr-bkt", creds, &[], b"")
-      .await
-      .status,
-    200
-  );
-  assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/tr-bkt/k.txt",
-      creds,
-      &[],
-      b"pre-ver-null"
-    )
-    .await
-    .status,
-    200
-  );
-  assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/tr-bkt?versioning",
-      creds,
-      &[],
-      b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
-    )
-    .await
-    .status,
-    200
-  );
-  assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/tr-bkt/k.txt",
-      creds,
-      &[],
-      b"enabled-v2"
-    )
-    .await
-    .status,
-    200
-  );
-  let read_old = send_signed(
-    (addr, &host),
-    "GET",
-    "/tr-bkt/k.txt?versionId=null",
-    creds,
-    &[],
-    b"",
+  gw.put_ok("/tr-bkt", b"").await;
+  gw.put_ok("/tr-bkt/k.txt", b"pre-ver-null").await;
+  gw.put_ok(
+    "/tr-bkt?versioning",
+    b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
   )
   .await;
-  assert_eq!(read_old.status, 200);
-  assert_eq!(read_old.body, b"pre-ver-null");
+  gw.put_ok("/tr-bkt/k.txt", b"enabled-v2").await;
+  let read_old = gw
+    .req("GET", "/tr-bkt/k.txt?versionId=null", &[], b"")
+    .await;
+  assert_eq!(
+    (read_old.status, read_old.body.as_slice()),
+    (200, b"pre-ver-null".as_slice())
+  );
 
   // 5. verify_retired_bucket_unlocked must catch Object Lock stored solely inside 0x10 http_meta_raw.
-  assert_eq!(
-    send_signed((addr, &host), "PUT", "/lock-inline", creds, &[], b"")
-      .await
-      .status,
-    200
-  );
-  assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/lock-inline/held.txt",
-      creds,
-      &[],
-      b"locked"
-    )
-    .await
-    .status,
-    200
-  );
-  let lres = plane
-    .resource_by_name(tid, DEFAULT_BUCKET_NS, EngineId::S3.get(), "lock-inline")
-    .await
-    .expect("res")
-    .expect("lock-inline");
-  let lkey = object_current_key(lres.resource_id, "held.txt");
+  gw.put_ok("/lock-inline", b"").await;
+  gw.put_ok("/lock-inline/held.txt", b"locked").await;
+  let lbid = bucket_id(&plane, tid, "lock-inline").await;
+  let lkey = object_current_key(lbid, "held.txt");
   let mut lcur: ObjectCurrentRecord =
     icode::decode(&kv.get(&lkey, None, None).await.expect("get").expect("cur"))
       .expect("decode cur");
@@ -774,14 +537,8 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
   });
   lcur.http_meta_raw = icode::encode(&lex);
   put_kv_row(&kv, lkey, icode::encode(&lcur)).await;
-  assert_eq!(
-    scan_bucket_sub_cnt(&kv, OBJ_EXTRA_META, lres.resource_id).await,
-    0
-  );
-  assert_eq!(
-    scan_bucket_sub_cnt(&kv, OBJ_VERSION_META, lres.resource_id).await,
-    0
-  );
+  assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_EXTRA_META, lbid).await, 0);
+  assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_VERSION_META, lbid).await, 0);
 
   let blobs_before = obj
     .list_page(&ListPageReq::prefix("", 16))
@@ -790,21 +547,16 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
     .item_li
     .len();
   plane
-    .retire_resource(
-      &EngineHub::new(S3BucketAdapter),
-      &session,
-      lres.resource_id,
-      true,
-    )
+    .retire_resource(&EngineHub::new(S3BucketAdapter), &session, lbid, true)
     .await
     .expect("retire");
   let store = S3Store::new(kv.clone(), obj.clone()).expect("store");
   let err = store
-    .sweep_pending_cleanups(Some(lres.resource_id))
+    .sweep_pending_cleanups(Some(lbid))
     .await
     .expect_err("inline lock must fail closed");
   assert_eq!(err.code(), S3ErrCode::AccessDenied);
-  let (cs, ce) = bucket_object_range(lres.resource_id);
+  let (cs, ce) = bucket_object_range(lbid);
   assert_eq!(
     kv.scan(&KeyRange::forward(cs, ce, 8), None, None)
       .await

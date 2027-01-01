@@ -4,7 +4,10 @@ mod common;
 #[path = "st1_23_snapshot_read/stream_cancel.rs"]
 mod stream_cancel;
 
-use core::cell::{Cell, RefCell};
+use core::{
+  cell::{Cell, RefCell},
+  mem,
+};
 use std::{net::SocketAddr, rc::Rc, time::Duration};
 
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
@@ -77,27 +80,9 @@ impl SnapshotProbeKv {
     }
   }
 
-  fn is_watched_cur(&self, key: &[u8]) -> bool {
-    self
-      .watch
-      .borrow()
-      .as_ref()
-      .is_some_and(|watched| key == watched.cur_key.as_slice())
-  }
-
-  fn is_watched_ex(&self, key: &[u8]) -> bool {
-    self
-      .watch
-      .borrow()
-      .as_ref()
-      .is_some_and(|watched| key == watched.ex_key.as_slice())
-  }
-
   fn is_watched_pair(&self, key_li: &[&[u8]]) -> bool {
-    self.watch.borrow().as_ref().is_some_and(|watched| {
-      key_li.len() == 2
-        && key_li[0] == watched.cur_key.as_slice()
-        && key_li[1] == watched.ex_key.as_slice()
+    self.watch.borrow().as_ref().is_some_and(|w| {
+      key_li.len() == 2 && key_li[0] == w.cur_key.as_slice() && key_li[1] == w.ex_key.as_slice()
     })
   }
 
@@ -133,12 +118,12 @@ impl KvStore for SnapshotProbeKv {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
-    if self.is_watched_cur(key) {
-      self
-        .cur_get_cnt
-        .set(self.cur_get_cnt.get().saturating_add(1));
-    } else if self.is_watched_ex(key) {
-      self.ex_get_cnt.set(self.ex_get_cnt.get().saturating_add(1));
+    if let Some(w) = self.watch.borrow().as_ref() {
+      if key == w.cur_key.as_slice() {
+        self.cur_get_cnt.set(self.cur_get_cnt.get() + 1);
+      } else if key == w.ex_key.as_slice() {
+        self.ex_get_cnt.set(self.ex_get_cnt.get() + 1);
+      }
     }
     self.inner.get(key, read_ts, deadline).await
   }
@@ -277,6 +262,18 @@ impl Harness {
     }
   }
 
+  async fn get(&self, path: &str) -> HttpResp {
+    self.call("GET", path, &[], b"").await
+  }
+
+  async fn get_hdr(&self, path: &str, k: &str, v: &str) -> HttpResp {
+    self.call("GET", path, &[(k, v)], b"").await
+  }
+
+  async fn put(&self, path: &str, body: &[u8]) -> HttpResp {
+    self.call("PUT", path, &[], body).await
+  }
+
   async fn call(&self, m: &str, path: &str, extra: &[(&str, &str)], body: &[u8]) -> HttpResp {
     send_signed(
       (self.addr, &self.host),
@@ -293,7 +290,7 @@ impl Harness {
     &self,
     m: &'static str,
     target: String,
-    extra: Vec<(String, String)>,
+    hdr: Option<(String, String)>,
     body: Vec<u8>,
   ) -> hio::JoinHandle<HttpResp> {
     let (addr, host, ak, sk) = (
@@ -303,16 +300,17 @@ impl Harness {
       self.sk.clone(),
     );
     spawn_local(async move {
-      let refs: Vec<(&str, &str)> = extra
-        .iter()
+      let extra: Vec<(&str, &str)> = hdr
+        .as_ref()
         .map(|(k, v)| (k.as_str(), v.as_str()))
+        .into_iter()
         .collect();
       send_signed(
         (addr, &host),
         m,
         &target,
         (&ak, sk.as_slice()),
-        &refs,
+        &extra,
         &body,
       )
       .await
@@ -375,7 +373,7 @@ impl Harness {
       .expect("cur");
     let mut cur: ObjectCurrentRecord = icode::decode(&raw).expect("decode cur");
     cur.flags &= !ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA;
-    let ex_raw = core::mem::take(&mut cur.http_meta_raw);
+    let ex_raw = mem::take(&mut cur.http_meta_raw);
     let cur_raw = icode::encode(&cur);
     let mut fences = Vec::new();
     push_unique_fence(&self.kv.inner, &mut fences, &cur_key).expect("f cur");
@@ -385,6 +383,55 @@ impl Harness {
     txn.put(ex_key, ex_raw.clone()).expect("put ex");
     txn.commit(&fences, None).await.expect("commit legacy");
     (cur_raw, ex_raw)
+  }
+
+  async fn check_round_set(
+    &self,
+    path: &str,
+    r: usize,
+    etags: (&str, &str),
+    bodies: (&[u8], &[u8]),
+  ) {
+    let a = [VerSpec {
+      etag: etags.0,
+      body: bodies.0,
+    }];
+    let b = [VerSpec {
+      etag: etags.1,
+      body: bodies.1,
+    }];
+    let ab = [a[0], b[0]];
+    check_round_reads(
+      self,
+      path,
+      &format!("r{r} A"),
+      etags,
+      &a,
+      (Some(&a), None, false),
+    )
+    .await;
+    let writer = self.spawn_call("PUT", path.to_owned(), None, bodies.1.to_vec());
+    check_round_reads(
+      self,
+      path,
+      &format!("r{r} mid"),
+      etags,
+      &ab,
+      (Some(&a), Some(&b), true),
+    )
+    .await;
+    let put_b = writer.await.expect("join put B");
+    assert_eq!(put_b.status, 200, "round {r}: put B");
+    assert_eq!(resp_etag(&put_b), etags.1, "round {r}: B ETag mismatch");
+    check_round_reads(
+      self,
+      path,
+      &format!("r{r} B"),
+      etags,
+      &b,
+      (None, Some(&b), false),
+    )
+    .await;
   }
 
   async fn stop(self) {
@@ -467,45 +514,44 @@ fn check_head(resp: &HttpResp, label: &str, ver_li: &[VerSpec<'_>]) {
   );
 }
 
-struct ReadCase<'a> {
-  label: &'a str,
-  etags: (&'a str, &'a str),
-  uncond: &'a [VerSpec<'a>],
-  if_a_ver: Option<&'a [VerSpec<'a>]>,
-  if_b_ver: Option<&'a [VerSpec<'a>]>,
-  allow_412: bool,
-}
-
-async fn check_round_reads(h: &Harness, path: &str, case: ReadCase<'_>) {
-  let ReadCase {
-    label,
-    etags,
+async fn check_round_reads(
+  h: &Harness,
+  path: &str,
+  label: &str,
+  etags: (&str, &str),
+  uncond: &[VerSpec<'_>],
+  cond: (Option<&[VerSpec<'_>]>, Option<&[VerSpec<'_>]>, bool),
+) {
+  let (if_a_ver, if_b_ver, allow_412) = cond;
+  let (get, range, head) = (
+    h.get(path).await,
+    h.get_hdr(path, "Range", "bytes=3-10").await,
+    h.call("HEAD", path, &[], b"").await,
+  );
+  check_body(&get, &format!("{label} GET"), uncond, false, None);
+  check_body(
+    &range,
+    &format!("{label} Range"),
     uncond,
-    if_a_ver,
-    if_b_ver,
-    allow_412,
-  } = case;
-  let get = h.call("GET", path, &[], b"").await;
-  let range = h.call("GET", path, &[("Range", "bytes=3-10")], b"").await;
-  let head = h.call("HEAD", path, &[], b"").await;
-  let (if_a_hdr, if_b_hdr) = (format!("\"{}\"", etags.0), format!("\"{}\"", etags.1));
+    false,
+    Some((3, 10)),
+  );
+  check_head(&head, &format!("{label} HEAD"), uncond);
   let if_a = h
-    .call("GET", path, &[("If-Match", if_a_hdr.as_str())], b"")
+    .get_hdr(path, "If-Match", &format!("\"{}\"", etags.0))
     .await;
   let if_b = h
-    .call("GET", path, &[("If-Match", if_b_hdr.as_str())], b"")
+    .get_hdr(path, "If-Match", &format!("\"{}\"", etags.1))
     .await;
-  check_body(&get, &format!("{label} GET"), uncond, false, None);
-  let r = Some((3, 10));
-  check_body(&range, &format!("{label} Range"), uncond, false, r);
-  check_head(&head, &format!("{label} HEAD"), uncond);
-  match if_a_ver {
-    Some(v) => check_body(&if_a, &format!("{label} If-Match A"), v, allow_412, None),
-    None => assert_eq!(if_a.status, 412, "{label}: If-Match A must 412"),
+  if let Some(v) = if_a_ver {
+    check_body(&if_a, &format!("{label} If-Match A"), v, allow_412, None);
+  } else {
+    assert_eq!(if_a.status, 412, "{label}: If-Match A must 412");
   }
-  match if_b_ver {
-    Some(v) => check_body(&if_b, &format!("{label} If-Match B"), v, allow_412, None),
-    None => assert_eq!(if_b.status, 412, "{label}: If-Match B must 412"),
+  if let Some(v) = if_b_ver {
+    check_body(&if_b, &format!("{label} If-Match B"), v, allow_412, None);
+  } else {
+    assert_eq!(if_b.status, 412, "{label}: If-Match B must 412");
   }
 }
 
@@ -532,70 +578,11 @@ async fn st1_23_snapshot_read_never_tears_current_and_extra() {
     h.watch_key(bid, &key);
     h.reset_counts();
 
-    let a_ver = [VerSpec {
-      etag: &etag_a,
-      body: &body_a,
-    }];
-    let b_ver = [VerSpec {
-      etag: &etag_b,
-      body: &body_b,
-    }];
-    let ab_ver = [a_ver[0], b_ver[0]];
-    let etags = (etag_a.as_str(), etag_b.as_str());
-
     let put_a = h.call("PUT", &path, &[], &body_a).await;
     assert_eq!(put_a.status, 200, "round {round}: put A");
     assert_eq!(resp_etag(&put_a), etag_a, "round {round}: A ETag mismatch");
-    let (lbl_a, lbl_m, lbl_b) = (
-      format!("r{round} A"),
-      format!("r{round} mid"),
-      format!("r{round} B"),
-    );
-    check_round_reads(
-      &h,
-      &path,
-      ReadCase {
-        label: &lbl_a,
-        etags,
-        uncond: &a_ver,
-        if_a_ver: Some(&a_ver),
-        if_b_ver: None,
-        allow_412: false,
-      },
-    )
-    .await;
-
-    let writer = h.spawn_call("PUT", path.clone(), Vec::new(), body_b.clone());
-    check_round_reads(
-      &h,
-      &path,
-      ReadCase {
-        label: &lbl_m,
-        etags,
-        uncond: &ab_ver,
-        if_a_ver: Some(&a_ver),
-        if_b_ver: Some(&b_ver),
-        allow_412: true,
-      },
-    )
-    .await;
-
-    let put_b = writer.await.expect("join put B");
-    assert_eq!(put_b.status, 200, "round {round}: put B");
-    assert_eq!(resp_etag(&put_b), etag_b, "round {round}: B ETag mismatch");
-    check_round_reads(
-      &h,
-      &path,
-      ReadCase {
-        label: &lbl_b,
-        etags,
-        uncond: &b_ver,
-        if_a_ver: None,
-        if_b_ver: Some(&b_ver),
-        allow_412: false,
-      },
-    )
-    .await;
+    h.check_round_set(&path, round, (&etag_a, &etag_b), (&body_a, &body_b))
+      .await;
     h.assert_inline_single_get(&format!("round {round}"));
   }
   h.stop().await;
@@ -627,22 +614,20 @@ async fn st1_23_torn_current_extra_fails_closed() {
     ex_key,
     val_li: vec![Some(cur_a), Some(ex_b)],
   });
-  let torn_get = h.call("GET", &path, &[], b"").await;
-  assert!(torn_get.status >= 500, "torn GET: {}", torn_get.status);
-  let torn_range = h.call("GET", &path, &[("Range", "bytes=3-10")], b"").await;
+  assert!(h.get(&path).await.status >= 500, "torn GET");
   assert!(
-    torn_range.status >= 500,
-    "torn Range: {}",
-    torn_range.status
+    h.get_hdr(&path, "Range", "bytes=3-10").await.status >= 500,
+    "torn Range"
   );
-  let torn_head = h.call("HEAD", &path, &[], b"").await;
-  assert!(torn_head.status >= 500, "torn HEAD: {}", torn_head.status);
+  assert!(
+    h.call("HEAD", &path, &[], b"").await.status >= 500,
+    "torn HEAD"
+  );
   assert!(h.kv.torn_hit_cnt.get() >= 3, "torn hits < 3");
 
   *h.kv.torn.borrow_mut() = None;
-  let ok = h.call("GET", &path, &[], b"").await;
-  assert_eq!(ok.status, 200);
-  assert_eq!(resp_etag(&ok), etag_b);
+  let ok = h.get(&path).await;
+  assert_eq!((ok.status, resp_etag(&ok).as_str()), (200, etag_b.as_str()));
   assert_eq!(ok.body, body_b);
   h.stop().await;
 }
@@ -650,25 +635,21 @@ async fn st1_23_torn_current_extra_fails_closed() {
 #[hio::test]
 async fn st1_23_tag_only_update_keeps_object_reads_intact() {
   let h = Harness::start("st123tag", b"st123-tag-secret").await;
-  let bucket = "st123-tag-bkt";
-  let key = "tagged.bin";
+  let (bucket, key) = ("st123-tag-bkt", "tagged.bin");
   let path = format!("/{bucket}/{key}");
   h.make_bucket(bucket).await;
   let bid = h.bucket_id(bucket).await;
   h.watch_key(bid, key);
 
-  let body: Vec<u8> = (0..64 * 1024).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
+  let body = pattern_buf(64 * 1024, 7, 3);
   let etag = payload_etag(&body);
-  let put = h.call("PUT", &path, &[], &body).await;
-  assert_eq!(put.status, 200);
-  assert_eq!(resp_etag(&put), etag);
+  let put = h.put(&path, &body).await;
+  assert_eq!((put.status, resp_etag(&put).as_str()), (200, etag.as_str()));
 
   let tagging = "<Tagging><TagSet><Tag><Key>env</Key><Value>prod</Value></Tag></TagSet></Tagging>";
-  let tagged = h
-    .call("PUT", &format!("{path}?tagging"), &[], tagging.as_bytes())
-    .await;
+  let tagged = h.put(&format!("{path}?tagging"), tagging.as_bytes()).await;
   assert_eq!(tagged.status, 200, "tagging update: {}", tagged.body_str());
-  let read_tagging = h.call("GET", &format!("{path}?tagging"), &[], b"").await;
+  let read_tagging = h.get(&format!("{path}?tagging")).await;
   assert_eq!(read_tagging.status, 200);
   assert!(read_tagging.body_str().contains("<Value>prod</Value>"));
 
@@ -677,14 +658,10 @@ async fn st1_23_tag_only_update_keeps_object_reads_intact() {
     etag: &etag,
     body: &body,
   }];
-  let get = h.call("GET", &path, &[], b"").await;
-  check_body(&get, "tag-only GET", &ver, false, None);
-  let range = h.call("GET", &path, &[("Range", "bytes=3-10")], b"").await;
+  check_body(&h.get(&path).await, "tag-only GET", &ver, false, None);
+  let range = h.get_hdr(&path, "Range", "bytes=3-10").await;
   check_body(&range, "tag-only Range", &ver, false, Some((3, 10)));
-  let if_match = format!("\"{etag}\"");
-  let cond = h
-    .call("GET", &path, &[("If-Match", if_match.as_str())], b"")
-    .await;
+  let cond = h.get_hdr(&path, "If-Match", &format!("\"{etag}\"")).await;
   check_body(&cond, "tag-only If-Match", &ver, false, None);
   h.assert_inline_single_get("tag-only");
   h.stop().await;
@@ -696,9 +673,7 @@ async fn st1_23_cross_shard_low_ts_late_arrival_comparison() {
   let bucket = "st123-cross-bkt";
   h.make_bucket(bucket).await;
   let ver_xml = b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
-  let ver_resp = h
-    .call("PUT", &format!("/{bucket}?versioning"), &[], ver_xml)
-    .await;
+  let ver_resp = h.put(&format!("/{bucket}?versioning"), ver_xml).await;
   assert_eq!(
     ver_resp.status,
     200,
@@ -709,8 +684,7 @@ async fn st1_23_cross_shard_low_ts_late_arrival_comparison() {
 
   let body_a = pattern_buf(64 * 1024, 7, 1);
   let body_b = pattern_buf(64 * 1024, 13, 9);
-  let etag_a = payload_etag(&body_a);
-  let etag_b = payload_etag(&body_b);
+  let (etag_a, etag_b) = (payload_etag(&body_a), payload_etag(&body_b));
   assert_ne!(etag_a, etag_b);
   let a_ver = [VerSpec {
     etag: &etag_a,
@@ -728,9 +702,7 @@ async fn st1_23_cross_shard_low_ts_late_arrival_comparison() {
   ];
 
   for (idx, (tag, hdr, range)) in cases.into_iter().enumerate() {
-    let extra: Vec<(String, String)> = hdr
-      .map(|(k, v)| vec![(k.to_owned(), v.to_owned())])
-      .unwrap_or_default();
+    let extra = hdr.map(|(k, v)| (k.to_owned(), v.to_owned()));
     for (mtag, mode) in [
       ("pin", LateShardMode::PinnedTs),
       ("unpin", LateShardMode::UnpinnedNone),
@@ -740,7 +712,7 @@ async fn st1_23_cross_shard_low_ts_late_arrival_comparison() {
       h.watch_key(bid, &key);
       h.reset_counts();
 
-      assert_eq!(h.call("PUT", &path, &[], &body_a).await.status, 200);
+      assert_eq!(h.put(&path, &body_a).await.status, 200);
       let _ = h.demote_to_legacy_dual_key(bid, &key).await;
       *h.kv.barrier.borrow_mut() = Some(CrossShardBarrier {
         mode,
@@ -756,21 +728,18 @@ async fn st1_23_cross_shard_low_ts_late_arrival_comparison() {
       }
       if !h.kv.cur_entered() {
         if reader.is_finished() {
-          match reader.await {
-            Ok(early) => panic!(
-              "{tag}/{mtag}: reader exited before barrier: status={} body={}",
-              early.status,
-              early.body_str()
-            ),
-            Err(err) => panic!("{tag}/{mtag}: reader task failed before barrier: {err:?}"),
-          }
+          panic!(
+            "{tag}/{mtag}: reader exited before barrier: {:?}",
+            reader.await.map(|r| r.status)
+          );
         }
         panic!("{tag}/{mtag}: reader timed out before entering barrier");
       }
-
-      let put_b = h.call("PUT", &path, &[], &body_b).await;
-      assert_eq!(put_b.status, 200, "{tag}/{mtag}: put B");
-      assert_eq!(resp_etag(&put_b), etag_b);
+      let put_b = h.put(&path, &body_b).await;
+      assert_eq!(
+        (put_b.status, resp_etag(&put_b).as_str()),
+        (200, etag_b.as_str())
+      );
       if let Some(b) = h.kv.barrier.borrow_mut().as_mut() {
         b.writer_done = true;
       }
@@ -779,29 +748,29 @@ async fn st1_23_cross_shard_low_ts_late_arrival_comparison() {
 
       if mode == LateShardMode::PinnedTs {
         check_body(&resp, &format!("{tag} pinned"), &a_ver, false, range);
-        let stale = h
-          .call("GET", &path, &[("If-Match", if_a_val.as_str())], b"")
-          .await;
-        assert_eq!(stale.status, 412, "{tag}: post-B If-Match A must 412");
+        assert_eq!(
+          h.get_hdr(&path, "If-Match", &if_a_val).await.status,
+          412,
+          "{tag}: post-B If-Match A"
+        );
       } else {
         assert!(resp.status >= 500, "{tag} unpinned status={}", resp.status);
       }
-      let latest = h.call("GET", &path, &[], b"").await;
       check_body(
-        &latest,
+        &h.get(&path).await,
         &format!("{tag}/{mtag} latest"),
         &b_ver,
         false,
         None,
       );
-      let legacy_ex = h
+      let ex_row = h
         .kv
         .inner
         .get(&extra_meta_key(bid, &key), None, None)
         .await
         .expect("check ex");
       assert!(
-        legacy_ex.is_none(),
+        ex_row.is_none(),
         "{tag}/{mtag}: overwriting legacy object must delete extra_meta_key"
       );
       h.assert_batch_only(&format!("{tag}/{mtag}"));

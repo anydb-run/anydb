@@ -105,10 +105,7 @@ impl MultipartPartRecord {
     if let Some((_, key)) = upload
       && decode_mp_part_num(key) != Some(self.part_number)
     {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "multipart part number does not match its key",
-      ));
+      return Err(internal_err("multipart part number does not match its key"));
     }
     if let Some(coord) = self.blob_coord
       && (coord.bucket_id != bucket_id
@@ -117,10 +114,7 @@ impl MultipartPartRecord {
           coord.key_hash != ScopedBlobCoord::part_hash(uid, self.part_number)
         }))
     {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
-        "multipart blob does not belong to this part",
-      ));
+      return Err(internal_err("multipart blob does not belong to this part"));
     }
     Ok(())
   }
@@ -228,6 +222,14 @@ pub struct BucketNotificationBinding {
   pub decl_li: Vec<BucketNotifyDecl>,
 }
 
+fn internal_err(msg: &'static str) -> S3Error {
+  S3Error::new(S3ErrCode::InternalError, msg)
+}
+
+fn decode_meta<'a, T: Decode<'a>>(raw: &'a [u8], msg: &'static str) -> S3Result<T> {
+  icode::decode(raw).map_err(|_| internal_err(msg))
+}
+
 /// Verifies payload placement invariants between a blob reference and its coordinate.
 pub(crate) fn validate_blob_placement(
   placement: Placement,
@@ -235,23 +237,21 @@ pub(crate) fn validate_blob_placement(
   blob_coord: Option<&ScopedBlobCoord>,
 ) -> S3Result<()> {
   if placement == Placement::Inline {
-    if blob_coord.is_some() {
-      return Err(S3Error::new(
-        S3ErrCode::InternalError,
+    return if blob_coord.is_some() {
+      Err(internal_err(
         "inline object carries out-of-line blob coordinate",
-      ));
-    }
-    return Ok(());
+      ))
+    } else {
+      Ok(())
+    };
   }
   let (Some(bref), Some(coord)) = (blob_ref, blob_coord) else {
-    return Err(S3Error::new(
-      S3ErrCode::InternalError,
+    return Err(internal_err(
       "out-of-line object missing blob reference or coordinate",
     ));
   };
   if bref.blob_id != coord.ver {
-    return Err(S3Error::new(
-      S3ErrCode::InternalError,
+    return Err(internal_err(
       "blob reference id does not match blob coordinate",
     ));
   }
@@ -270,8 +270,7 @@ pub fn validate_current_extra_pair(
       extra.blob_coord.as_ref(),
     ),
     None if cur.placement == Placement::Inline => Ok(()),
-    None => Err(S3Error::new(
-      S3ErrCode::InternalError,
+    None => Err(internal_err(
       "missing ObjectExtraMeta for out-of-line object",
     )),
   }
@@ -389,13 +388,10 @@ impl<
         Err(err) => return Err(err.into()),
       }
     }
-    match last_err {
-      Some(err) => Err(err.into()),
-      None => Err(S3Error::new(
-        S3ErrCode::ServiceUnavailable,
-        "global id allocation busy",
-      )),
-    }
+    Err(last_err.map_or_else(
+      || S3Error::new(S3ErrCode::ServiceUnavailable, "global id allocation busy"),
+      Into::into,
+    ))
   }
 
   /// Allocates a unique `s3_blob` identifier from the per-core epoch window.
@@ -520,16 +516,12 @@ impl<
       ));
     }
     if gate.quota_exceeded {
-      if (cap.raw() & CAP_S3_WRITE) != 0 {
-        return Err(S3Error::new(
-          S3ErrCode::QuotaExceeded,
-          "tenant storage quota exceeded",
-        ));
-      }
-      return Err(S3Error::new(
-        S3ErrCode::AccessDenied,
-        "tenant quota exceeded",
-      ));
+      let (code, msg) = if (cap.raw() & CAP_S3_WRITE) != 0 {
+        (S3ErrCode::QuotaExceeded, "tenant storage quota exceeded")
+      } else {
+        (S3ErrCode::AccessDenied, "tenant quota exceeded")
+      };
+      return Err(S3Error::new(code, msg));
     }
     let (rbac_ok, policy_ctx) = if caller.is_anonymous {
       (
@@ -537,11 +529,9 @@ impl<
         self.load_policy_ctx(session, res.resource_id, true).await?,
       )
     } else {
-      try_join(
-        self.has_bucket_grant(session, rid, cap),
-        self.load_policy_ctx(session, res.resource_id, false),
-      )
-      .await?
+      let g = self.has_bucket_grant(session, rid, cap);
+      let p = self.load_policy_ctx(session, res.resource_id, false);
+      try_join(g, p).await?
     };
     Ok(PreparedBucketAuth {
       res,
@@ -632,9 +622,8 @@ impl<
     action: &str,
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
-    let caller = CallerSession::signed(session);
     self
-      .authorize_bucket_action_caller(caller, bucket, action, cap)
+      .authorize_bucket_action_caller(CallerSession::signed(session), bucket, action, cap)
       .await
   }
 
@@ -646,14 +635,18 @@ impl<
     prefix: Option<&str>,
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
-    let target = BucketAuthTarget {
-      bucket,
-      key: None,
-      prefix,
-      actions: &[action],
-      cap,
-    };
-    self.authorize_bucket_target_actions(caller, target).await
+    self
+      .authorize_bucket_target_actions(
+        caller,
+        BucketAuthTarget {
+          bucket,
+          key: None,
+          prefix,
+          actions: &[action],
+          cap,
+        },
+      )
+      .await
   }
 
   pub(crate) async fn authorize_bucket_prefix(
@@ -664,9 +657,8 @@ impl<
     prefix: Option<&str>,
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
-    let caller = CallerSession::signed(session);
     self
-      .authorize_bucket_prefix_caller(caller, bucket, action, prefix, cap)
+      .authorize_bucket_prefix_caller(CallerSession::signed(session), bucket, action, prefix, cap)
       .await
   }
 
@@ -678,14 +670,18 @@ impl<
     action: &str,
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
-    let target = BucketAuthTarget {
-      bucket,
-      key: Some(key),
-      prefix: None,
-      actions: &[action],
-      cap,
-    };
-    self.authorize_bucket_target_actions(caller, target).await
+    self
+      .authorize_bucket_target_actions(
+        caller,
+        BucketAuthTarget {
+          bucket,
+          key: Some(key),
+          prefix: None,
+          actions: &[action],
+          cap,
+        },
+      )
+      .await
   }
 
   pub(crate) async fn authorize_object(
@@ -696,9 +692,8 @@ impl<
     action: &str,
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
-    let caller = CallerSession::signed(session);
     self
-      .authorize_object_caller(caller, bucket, key, action, cap)
+      .authorize_object_caller(CallerSession::signed(session), bucket, key, action, cap)
       .await
   }
 
@@ -747,11 +742,9 @@ impl<
     else {
       return Ok(None);
     };
-    let cur: ObjectCurrentRecord = icode::decode(&cur_raw)
-      .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
+    let cur: ObjectCurrentRecord = decode_meta(&cur_raw, "corrupt ObjectCurrentRecord")?;
     if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0 {
-      let ex: ObjectExtraMeta = icode::decode(&cur.http_meta_raw)
-        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?;
+      let ex: ObjectExtraMeta = decode_meta(&cur.http_meta_raw, "corrupt ObjectExtraMeta")?;
       validate_current_extra_pair(&cur, Some(&ex))?;
       return Ok(Some((cur, Some(ex))));
     }
@@ -765,21 +758,15 @@ impl<
     let Some(cur_raw) = val_li.first().and_then(Option::as_deref) else {
       return Ok(None);
     };
-    let cur: ObjectCurrentRecord = icode::decode(cur_raw)
-      .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
+    let cur: ObjectCurrentRecord = decode_meta(cur_raw, "corrupt ObjectCurrentRecord")?;
     let ex = if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0 {
-      Some(
-        icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw)
-          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?,
-      )
+      Some(decode_meta(&cur.http_meta_raw, "corrupt ObjectExtraMeta")?)
     } else {
-      match val_li.get(1).and_then(Option::as_deref) {
-        Some(raw) => Some(
-          icode::decode::<ObjectExtraMeta>(raw)
-            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?,
-        ),
-        None => None,
-      }
+      val_li
+        .get(1)
+        .and_then(Option::as_deref)
+        .map(|raw| decode_meta(raw, "corrupt ObjectExtraMeta"))
+        .transpose()?
     };
     validate_current_extra_pair(&cur, ex.as_ref())?;
     Ok(Some((cur, ex)))

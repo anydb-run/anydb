@@ -28,6 +28,17 @@ use hio::{
 
 const MS_PER_DAY: u64 = 86_400 * 1_000;
 
+async fn scan_sub_cnt(kv: &MemKvStore, sub: u8) -> usize {
+  kv.scan(
+    &KeyRange::forward(vec![OBJ_PREFIX, sub], vec![OBJ_PREFIX, sub + 1], 16),
+    None,
+    None,
+  )
+  .await
+  .expect("scan sub")
+  .len()
+}
+
 #[hio::test]
 async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() {
   let kv = MemKvStore::new();
@@ -138,69 +149,23 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
     (200, b"keep-me".as_slice())
   );
   // Unversioned objects omit 0x35/0x11 and expired objects must leave only keep/live.txt in 0x10/0x36.
-  let vm_rows = kv
-    .scan(
-      &KeyRange::forward(
-        vec![OBJ_PREFIX, OBJ_VERSION_META],
-        vec![OBJ_PREFIX, OBJ_VERSION_META + 1],
-        16,
-      ),
-      None,
-      None,
-    )
-    .await
-    .expect("scan version meta");
-  assert!(
-    vm_rows.is_empty(),
+  assert_eq!(
+    scan_sub_cnt(&kv, OBJ_VERSION_META).await,
+    0,
     "unversioned bucket must not leave version meta rows"
   );
-  let ver_rows = kv
-    .scan(
-      &KeyRange::forward(
-        vec![OBJ_PREFIX, OBJ_OBJECT_VERSION],
-        vec![OBJ_PREFIX, OBJ_OBJECT_VERSION + 1],
-        16,
-      ),
-      None,
-      None,
-    )
-    .await
-    .expect("scan object version");
-  assert!(
-    ver_rows.is_empty(),
+  assert_eq!(
+    scan_sub_cnt(&kv, OBJ_OBJECT_VERSION).await,
+    0,
     "unversioned bucket must not leave object version rows"
   );
-  let cur_rows = kv
-    .scan(
-      &KeyRange::forward(
-        vec![OBJ_PREFIX, OBJ_OBJECT_CURRENT],
-        vec![OBJ_PREFIX, OBJ_OBJECT_CURRENT + 1],
-        16,
-      ),
-      None,
-      None,
-    )
-    .await
-    .expect("scan current");
   assert_eq!(
-    cur_rows.len(),
+    scan_sub_cnt(&kv, OBJ_OBJECT_CURRENT).await,
     1,
     "only keep/live.txt current row may remain"
   );
-  let vl_rows = kv
-    .scan(
-      &KeyRange::forward(
-        vec![OBJ_PREFIX, OBJ_VERSION_LIST],
-        vec![OBJ_PREFIX, OBJ_VERSION_LIST + 1],
-        16,
-      ),
-      None,
-      None,
-    )
-    .await
-    .expect("scan version list");
   assert_eq!(
-    vl_rows.len(),
+    scan_sub_cnt(&kv, OBJ_VERSION_LIST).await,
     1,
     "only keep/live.txt version-list row may remain"
   );
