@@ -83,7 +83,7 @@ struct ReclaimGuard(Option<ReclaimId>);
 impl Drop for ReclaimGuard {
   fn drop(&mut self) {
     if let Some(id) = self.0.take() {
-      let _ = unregister_reclaim(id);
+      unregister_reclaim(id);
     }
     if let Some(now_ns) = try_now_ns() {
       super::trim_read_pool(now_ns);
@@ -120,7 +120,14 @@ where
     return Err(String::from("max_output must be greater than zero"));
   }
   let max_connections = max_connections.min(hio_sync::MAX_PERMIT);
-  let _reclaim_guard = ReclaimGuard(try_register_reclaim(Rc::new(ReadPoolReclaim)).ok());
+  let reclaim_id = match try_register_reclaim(Rc::new(ReadPoolReclaim)) {
+    Ok(id) => Some(id),
+    Err(err) => {
+      log::debug!("anydb: valkey failed to register read pool reclaim hook: {err}");
+      None
+    }
+  };
+  let _reclaim_guard = ReclaimGuard(reclaim_id);
   let (tx, rx) = channel_pair(64);
   let epoch = boot_epoch_from(anydb_base::random_fill).map_err(|err| err.to_string())?;
   let mut collector = rx.into_collector_with_id(cfg.node_id, epoch, EngineId::VALKEY);

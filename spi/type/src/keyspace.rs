@@ -347,18 +347,11 @@ impl KeyspaceCodec {
 pub const COLOCATION_KEY_TAG: u8 = b's';
 
 const VALKEY_KEY_TAG: u8 = b'v';
-const VALKEY_DB_HEAD_LEN: usize = 26;
 const VALKEY_SPACE_IDENTITY: u8 = 0;
 const VALKEY_SPACE_ROTATION: u8 = 1;
 const VALKEY_META_TAG: u8 = b'M';
 const VALKEY_EXPIRE_INDEX_TAG: u8 = b'X';
 const VALKEY_HASH_LEN: usize = 8;
-const VALKEY_META_HASH_START: usize = VALKEY_DB_HEAD_LEN + 1;
-const VALKEY_META_HASH_END: usize = VALKEY_META_HASH_START + VALKEY_HASH_LEN;
-const VALKEY_EXPIRE_BUCKET_START: usize = VALKEY_DB_HEAD_LEN + 1;
-const VALKEY_EXPIRE_TS_START: usize = VALKEY_EXPIRE_BUCKET_START + 8;
-const VALKEY_EXPIRE_HASH_START: usize = VALKEY_EXPIRE_TS_START + 8;
-const VALKEY_EXPIRE_HASH_END: usize = VALKEY_EXPIRE_HASH_START + VALKEY_HASH_LEN;
 const VALKEY_EXPIRE_BUCKET_MS: u64 = 1_000;
 
 /// Extracts the shared `fnv1a64(raw_key)` routing anchor from Valkey metadata,
@@ -373,27 +366,27 @@ const VALKEY_EXPIRE_BUCKET_MS: u64 = 1_000;
 /// Returns `None` for non-Valkey or legacy keys that happen to start with `b'v'`.
 #[inline]
 fn valkey_colocation_shard_slice(key: &[u8]) -> Option<&[u8]> {
-  if key.len() < VALKEY_META_HASH_START || key[0] != VALKEY_KEY_TAG {
+  let (&first, rest) = key.split_first()?;
+  if first != VALKEY_KEY_TAG {
     return None;
   }
-  let org_bytes: [u8; 8] = key[1..9].try_into().ok()?;
+  let (&org_bytes, rest) = rest.split_first_chunk::<8>()?;
   if u64::from_be_bytes(org_bytes) == 0 {
     return None;
   }
-  let space = key[17];
+  let (_gen_bytes, rest) = rest.split_first_chunk::<8>()?;
+  let (&space, rest) = rest.split_first()?;
   if space != VALKEY_SPACE_IDENTITY && space != VALKEY_SPACE_ROTATION {
     return None;
   }
-  match key[VALKEY_DB_HEAD_LEN] {
-    VALKEY_META_TAG => key.get(VALKEY_META_HASH_START..VALKEY_META_HASH_END),
+  let (_db_bytes, rest) = rest.split_first_chunk::<8>()?;
+  let (&tag, payload) = rest.split_first()?;
+  match tag {
+    VALKEY_META_TAG => payload.get(..VALKEY_HASH_LEN),
     VALKEY_EXPIRE_INDEX_TAG => {
-      let hash = key.get(VALKEY_EXPIRE_HASH_START..VALKEY_EXPIRE_HASH_END)?;
-      let bucket_bytes: [u8; 8] = key[VALKEY_EXPIRE_BUCKET_START..VALKEY_EXPIRE_TS_START]
-        .try_into()
-        .ok()?;
-      let ts_bytes: [u8; 8] = key[VALKEY_EXPIRE_TS_START..VALKEY_EXPIRE_HASH_START]
-        .try_into()
-        .ok()?;
+      let (&bucket_bytes, payload) = payload.split_first_chunk::<8>()?;
+      let (&ts_bytes, payload) = payload.split_first_chunk::<8>()?;
+      let hash = payload.get(..VALKEY_HASH_LEN)?;
       let bucket = u64::from_be_bytes(bucket_bytes);
       let expire_at_ms = u64::from_be_bytes(ts_bytes);
       if expire_at_ms == 0
