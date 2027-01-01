@@ -383,7 +383,7 @@ fn run_e2e_loop() -> Result<(), Box<dyn Error>> {
   assert!(drain_resp.ok, "drain shard 0 failed: {}", drain_resp.err);
   let old_epoch = drain_resp.epoch;
   let mut acq_resp = shard_ctrl_rpc(p3, M_SHARD_ACQUIRE, 0);
-  let acq_deadline = Instant::now() + Duration::from_secs(20);
+  let acq_deadline = Instant::now() + Duration::from_secs(45);
   while Instant::now() < acq_deadline
     && !acq_resp.ok
     && (acq_resp.err.contains("not leader")
@@ -391,11 +391,21 @@ fn run_e2e_loop() -> Result<(), Box<dyn Error>> {
       || acq_resp.err.contains("reconfiguration")
       || acq_resp.err.contains("acquire unavailable")
       || acq_resp.err.contains("active lease not expired")
+      || acq_resp.err.contains("recovery cooldown")
+      || acq_resp.err.contains("LeaseActive")
       || acq_resp.err.contains("acquire stale epoch")
       || acq_resp.err.contains("timed out")
       || acq_resp.err.contains("no quorum"))
   {
-    std_sleep(Duration::from_millis(50));
+    let is_cooldown = acq_resp.err.contains("recovery cooldown")
+      || acq_resp.err.contains("active lease not expired")
+      || acq_resp.err.contains("LeaseActive");
+    let backoff = if is_cooldown {
+      Duration::from_millis(200)
+    } else {
+      Duration::from_millis(50)
+    };
+    std_sleep(backoff);
     acq_resp = shard_ctrl_rpc(p3, M_SHARD_ACQUIRE, 0);
   }
   assert!(

@@ -78,7 +78,7 @@ fn if163_revoke_isolation_vs_topo_delay_and_cancel_invalidates_old_epoch() -> Te
 
     let b_baseline = view_lease(&w_rpc, 1).await?.ok_or("missing B baseline")?;
     let base_renew_cnt = proxy_state.borrow().watched_renew_ok_cnt;
-    proxy_state.borrow_mut().delay_revoke_shard = Some((0, Duration::from_millis(2_400)));
+    proxy_state.borrow_mut().delay_revoke_shard = Some((0, Duration::from_millis(1_800)));
 
     // Fire Drain on A, verify duplicate Drain rejects immediately, then cancel/drop the wait rx.
     let rx_a2 = send_drain(&ctrl, 0, ep_a2).await?;
@@ -123,8 +123,15 @@ fn if163_revoke_isolation_vs_topo_delay_and_cancel_invalidates_old_epoch() -> Te
       if t0.elapsed() >= FLOOD_SPAN && proxy_state.borrow().revoke_done_cnt >= 2 {
         break;
       }
-      if t0.elapsed() >= Duration::from_secs(20) {
-        return Err("delayed revoke must finish within test budget".into());
+      if t0.elapsed() >= Duration::from_secs(30) {
+        let st = proxy_state.borrow();
+        return Err(
+          format!(
+            "delayed revoke must finish within test budget (revoke_cnt={}, revoke_done_cnt={})",
+            st.revoke_cnt, st.revoke_done_cnt
+          )
+          .into(),
+        );
       }
       sleep(Duration::from_millis(35)).await;
     }

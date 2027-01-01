@@ -26,7 +26,7 @@ use anydb_srv::{
 };
 use clap_args::clap::Command;
 #[cfg(target_os = "linux")]
-use hio::Runtime;
+use hio::{Runtime, spawn_blocking};
 use hio_chan::mpmc;
 #[cfg(target_os = "linux")]
 use hio_exec::sleep;
@@ -601,18 +601,46 @@ fn uninit_node_with_admin_uds_emits_ready_once_before_init_and_opens_business_af
     send_uds_init(&sock, || !done_file.exists())?;
 
     let mut post_init_ok = false;
-    for _ in 0..400 {
+    let mut last_healthz: Option<String> = None;
+    let mut last_s3_err: Option<String> = None;
+    let post_init_deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < post_init_deadline {
       if let Ok(raw) = fs::read_to_string(&done_file) {
         return Err(format!("notify child exited before post-init convergence: {raw}").into());
       }
       drain_notify(&mut ready_cnt, &mut status_li);
-      if let Ok(resp) = http_roundtrip(
-        admin_addr,
-        &format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"),
-      ) && resp.starts_with("HTTP/1.1 200")
-        && TcpStream::connect(s3_addr).is_ok()
-        && status_li.iter().any(|s| s == "ready")
-      {
+      let (healthz_res, s3_res) = spawn_blocking(move || {
+        let req = format!("GET /healthz HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n");
+        let healthz = http_roundtrip(admin_addr, &req).map_err(|err| err.to_string());
+        let s3 = TcpStream::connect_timeout(&s3_addr, Duration::from_secs(3))
+          .map(|_| ())
+          .map_err(|err| err.to_string());
+        (healthz, s3)
+      })
+      .await?;
+      drain_notify(&mut ready_cnt, &mut status_li);
+      let healthz_ok = match healthz_res {
+        Ok(resp) => {
+          let ok = resp.starts_with("HTTP/1.1 200");
+          last_healthz = Some(resp);
+          ok
+        }
+        Err(err) => {
+          last_healthz = Some(format!("err: {err}"));
+          false
+        }
+      };
+      let s3_ok = match s3_res {
+        Ok(()) => {
+          last_s3_err = None;
+          true
+        }
+        Err(err) => {
+          last_s3_err = Some(err);
+          false
+        }
+      };
+      if healthz_ok && s3_ok && status_li.iter().any(|s| s == "ready") {
         post_init_ok = true;
         break;
       }
@@ -620,7 +648,7 @@ fn uninit_node_with_admin_uds_emits_ready_once_before_init_and_opens_business_af
     }
     assert!(
       post_init_ok,
-      "/healthz 200, S3 business port, and STATUS=ready must converge after admin UDS init; status_li={status_li:?}"
+      "/healthz 200, S3 business port, and STATUS=ready must converge after admin UDS init; status_li={status_li:?}, last_healthz={last_healthz:?}, last_s3_err={last_s3_err:?}"
     );
     sleep(Duration::from_millis(50)).await;
     drain_notify(&mut ready_cnt, &mut status_li);
