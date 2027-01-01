@@ -430,17 +430,19 @@ impl<B: KvStore> InsertExec<B> {
             .await?;
       } else {
         probed_remote = true;
-        let Some(prep) = cold_stack(self.prepare_delayed_row(
-          host,
-          ctx,
-          DelayedRowReq {
-            value_li: &mut value_li,
-            full_row,
-            eager_default_li: &eager_default_li,
-            deferred_default_li: &deferred_default_li,
-            auto_defer,
-          },
-        ))
+        let Some(prep) = hio_exec::cold_pin(|| {
+          self.prepare_delayed_row(
+            host,
+            ctx,
+            DelayedRowReq {
+              value_li: &mut value_li,
+              full_row,
+              eager_default_li: &eager_default_li,
+              deferred_default_li: &deferred_default_li,
+              auto_defer,
+            },
+          )
+        })
         .await?
         else {
           continue;
@@ -603,8 +605,8 @@ impl<B: KvStore> InsertExec<B> {
       self.before_update_fired = true;
       cold_stack(host.before_stmt(DmlEvent::Update)).await?;
     }
-    self
-      .apply_conflict(
+    hio_exec::cold_pin(|| {
+      self.apply_conflict(
         host,
         ConflictApply {
           hit: ConflictHit {
@@ -618,7 +620,8 @@ impl<B: KvStore> InsertExec<B> {
         out,
         ctx,
       )
-      .await
+    })
+    .await
   }
 
   /// Pairs the input row with the columns the statement actually supplied.

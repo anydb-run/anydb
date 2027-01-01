@@ -300,7 +300,7 @@ pub(super) async fn apply_incoming_fk_li<
         let shared_state = Rc::clone(cascade_state);
         bridge
           .trampoline
-          .run_boxed(Box::pin(async move {
+          .run_boxed(crate::sql::cold_boxed(move || async move {
             run_cascade_action(&owned.as_bridge(), action_spec, shared_state).await
           }))
           .await?;

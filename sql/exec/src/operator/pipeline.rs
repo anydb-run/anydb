@@ -102,6 +102,7 @@ pub enum PhysExec<B: KvStore> {
 /// still dispatches through `match self`. `ANALYZE` and the scan variants use
 /// the same hand-off because their debug-profile futures are several hundred
 /// kilobytes, which would otherwise exceed the default 2 MiB test stack.
+#[inline(never)]
 pub(crate) fn next_boxed<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   input: &'a mut PhysExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,

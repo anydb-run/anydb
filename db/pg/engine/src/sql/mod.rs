@@ -56,17 +56,15 @@ where
 /// Boxed dynamically-dispatched future returned by [`cold_boxed`].
 pub(crate) type ColdBoxFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 
-/// Boxes a trampoline sub-future while routing its construction through a
-/// transient frame in debug builds; release builds box the `cold_stack`
-/// wrapper once with no extra heap layer.
-#[cfg_attr(debug_assertions, inline(never))]
-#[cfg_attr(not(debug_assertions), inline)]
+/// Boxes a trampoline sub-future inside a non-inlined frame so callers never
+/// reserve stack space for the unboxed future before boxing.
+#[inline(never)]
 pub(crate) fn cold_boxed<F, Fut>(make: F) -> ColdBoxFuture<Fut::Output>
 where
   F: FnOnce() -> Fut,
   Fut: Future + 'static,
 {
-  Box::pin(hio_exec::cold_stack(make()))
+  Box::pin(make())
 }
 use anydb_base::{
   ColId, Datum, EffectiveTimeout, Oid, OidMap, OrgId, OwnedDatum, PgDiag, RoleId, SchemaId,

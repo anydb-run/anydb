@@ -465,7 +465,12 @@ pub(crate) async fn run_copy_from<'a, B: KvStore + Clone + 'static, P: TenantPla
   mailbox: Rc<CopyInMailbox>,
 ) -> PgResult<()> {
   let first = recv_copy_in_request(Rc::clone(&mailbox)).await;
-  let mut runner = match cold_stack(race_worker(bridge, CopyInRunner::new(bridge, payload))).await {
+  let mut runner = match cold_stack(race_worker(
+    bridge,
+    hio_exec::cold_pin(|| CopyInRunner::new(bridge, payload)),
+  ))
+  .await
+  {
     Ok(runner) => runner,
     Err(diag) => {
       let err_copy = diag.clone();
@@ -494,7 +499,12 @@ pub(crate) async fn run_copy_from<'a, B: KvStore + Clone + 'static, P: TenantPla
       CopyInRequest::Batch {
         row_li,
         intermediate,
-      } => match cold_stack(race_worker(bridge, runner.push_batch(row_li, intermediate))).await {
+      } => match cold_stack(race_worker(
+        bridge,
+        hio_exec::cold_pin(|| runner.push_batch(row_li, intermediate)),
+      ))
+      .await
+      {
         Ok(()) => mailbox.set_ack(Ok(())),
         Err(diag) => {
           let err_copy = diag.clone();
@@ -503,7 +513,11 @@ pub(crate) async fn run_copy_from<'a, B: KvStore + Clone + 'static, P: TenantPla
         }
       },
       CopyInRequest::Finish => {
-        let outcome = cold_stack(race_worker(bridge, runner.finish())).await;
+        let outcome = cold_stack(race_worker(
+          bridge,
+          hio_exec::cold_pin(move || runner.finish()),
+        ))
+        .await;
         mailbox.set_finish(outcome);
         return Ok(());
       }
