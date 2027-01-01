@@ -3,8 +3,8 @@
 use anydb_base::crypto::ct_eq;
 use anydb_obj_s3::key::cleanup_upload_key;
 use anydb_spi_kv::{
-  CdcSource, KeyRange, KeyVersion, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
-  WriteItem, WriteOp,
+  CdcSource, KeyVersion, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem,
+  WriteOp,
 };
 use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
@@ -23,8 +23,8 @@ use crate::{
     HttpStdHeaders, MultipartPartRecord, MultipartUploadRecord, ObjectExtraMeta, ObjectLockMeta,
     ObjectUserAttrs, OrphanBlob, S3Store, ScopedBlobCoord, SseAlg, SseCAlg, SseMeta,
     WriteIntentRecord, WriteIntentState, WriteIntentTarget, bucket_lifecycle_lock_key,
-    format_etag_bytes, format_upload_id, mp_part_key, mp_part_range, mp_upload_index_key,
-    mp_upload_key, parse_upload_id, push_unique_fence, write_intent_key,
+    format_etag_bytes, format_upload_id, mp_part_key, mp_upload_index_key, mp_upload_key,
+    parse_upload_id, push_unique_fence, write_intent_key,
   },
   multipart_complete::CompleteMultipartMaxBytesReq,
   multipart_copy::InflightBlobGuard,
@@ -37,7 +37,6 @@ use crate::{
 };
 
 pub(crate) const MAX_PART_NUMBER: u32 = 10_000;
-const MAX_BYTES_PART_SCAN_BATCH: usize = 256;
 
 #[inline]
 pub(crate) fn etag_matches_str(etag: &[u8; 16], raw: &str) -> bool {
@@ -328,88 +327,18 @@ impl<
         CapMask::from_raw(CAP_S3_WRITE),
       )
       .await?;
-    let _ = self.load_upload(res.resource_id, upload_id, key).await?;
+    self.load_upload(res.resource_id, upload_id, key).await?;
     let req_parts = parse_complete_multipart_xml(body)?;
-    let mut prev_num = 0u32;
-    for req_p in &req_parts {
-      if req_p.part_number == 0 || req_p.part_number > MAX_PART_NUMBER {
-        return Err(S3Error::new(S3ErrCode::InvalidPart, "invalid part number"));
-      }
-      if req_p.part_number <= prev_num {
-        return Err(S3Error::new(
-          S3ErrCode::InvalidPartOrder,
-          "parts must be ordered in strictly ascending partNumber",
-        ));
-      }
-      prev_num = req_p.part_number;
-    }
-    if req_parts.is_empty() {
-      return Ok(());
-    }
-    let kv = self.plane.store();
-    let (_, pe) = mp_part_range(res.resource_id, upload_id);
-    let mut lower = mp_part_key(res.resource_id, upload_id, req_parts[0].part_number);
-    let mut req_idx = 0usize;
     let mut total_size = 0u64;
-    while req_idx < req_parts.len() {
-      let pairs = kv
-        .scan(
-          &KeyRange::forward(lower.clone(), pe.clone(), MAX_BYTES_PART_SCAN_BATCH),
-          None,
-          None,
-        )
-        .await?;
-      if pairs.is_empty() {
-        return Err(S3Error::new(
-          S3ErrCode::InvalidPart,
-          format!("part {} does not exist", req_parts[req_idx].part_number),
-        ));
-      }
-      let batch_len = pairs.len();
-      let mut last_key = Vec::new();
-      for pair in pairs {
-        last_key = pair.key;
-        if req_idx >= req_parts.len() {
-          break;
-        }
-        let rec: MultipartPartRecord = icode::decode(&pair.val)
-          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt MultipartPartRecord"))?;
-        let req_p = &req_parts[req_idx];
-        if rec.part_number < req_p.part_number {
-          continue;
-        }
-        if rec.part_number > req_p.part_number {
-          return Err(S3Error::new(
-            S3ErrCode::InvalidPart,
-            format!("part {} does not exist", req_p.part_number),
-          ));
-        }
-        rec.check_scope(res.resource_id, Some((upload_id, &last_key)))?;
-        if !etag_matches_str(&rec.etag, &req_p.etag) {
-          return Err(S3Error::new(
-            S3ErrCode::InvalidPart,
-            format!("part {} ETag mismatch", req_p.part_number),
-          ));
-        }
+    self
+      .scan_complete_parts_checked(res.resource_id, upload_id, &req_parts, |rec| {
         total_size = total_size.saturating_add(rec.size_byte);
         if total_size > max_object_bytes {
           return Err(denied("multipart object exceeds scoped max_object_bytes"));
         }
-        req_idx += 1;
-      }
-      if req_idx >= req_parts.len() {
-        break;
-      }
-      if batch_len < MAX_BYTES_PART_SCAN_BATCH {
-        return Err(S3Error::new(
-          S3ErrCode::InvalidPart,
-          format!("part {} does not exist", req_parts[req_idx].part_number),
-        ));
-      }
-      last_key.push(0);
-      lower = last_key;
-    }
-    Ok(())
+        Ok(())
+      })
+      .await
   }
 
   /// `POST /{bucket}/{key}?uploads` — initiates a multipart upload.

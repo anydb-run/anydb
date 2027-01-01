@@ -28,8 +28,13 @@ struct SpillFile {
 
 impl Drop for SpillFile {
   fn drop(&mut self) {
-    if let Some(path) = self.path.take() {
-      let _ = remove_file(path);
+    if let Some(path) = self.path.take()
+      && let Err(err) = remove_file(&path)
+    {
+      log::warn!(
+        "failed removing staged stream temp file {}: {err}",
+        path.display()
+      );
     }
   }
 }
@@ -109,7 +114,12 @@ impl StagedChunkStream {
     let mut opened = None;
     for _ in 0..16_usize {
       let mut rnd = [0_u8; 8];
-      let _ = random_fill(&mut rnd);
+      random_fill(&mut rnd).map_err(|err| {
+        S3Error::new(
+          S3ErrCode::InternalError,
+          format!("failed generating staged temp file entropy: {err}"),
+        )
+      })?;
       let name = format!(
         "anydb-s3-stage-{}-{:016x}.tmp",
         process::id(),
