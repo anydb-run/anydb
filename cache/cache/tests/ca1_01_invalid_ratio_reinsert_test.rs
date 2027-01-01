@@ -20,7 +20,7 @@ use hio_trait::DriverCfg;
 
 type TestRes = Result<(), String>;
 
-pub(super) fn run_mock<F, Fut>(f: F)
+pub(crate) fn run_mock<F, Fut>(f: F)
 where
   F: FnOnce(Rc<MockDriver>) -> Fut,
   Fut: Future<Output = TestRes>,
@@ -35,7 +35,7 @@ where
   assert_eq!(res, Ok(()));
 }
 
-pub(super) fn run_gate<F, Fut>(f: F)
+pub(crate) fn run_gate<F, Fut>(f: F)
 where
   F: FnOnce(Rc<GateDriver>) -> Fut,
   Fut: Future<Output = TestRes>,

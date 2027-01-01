@@ -2,7 +2,7 @@
 
 use anydb_expr::CastContext;
 
-use super::{shared::common_type, *};
+use super::{expr::is_char_family, shared::common_type, *};
 use crate::TypeMismatchError;
 
 impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D, S> {

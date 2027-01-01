@@ -242,8 +242,7 @@ fn pinned_seg_file_clone_pinned_never_reopens_replaced_path() -> TestResult {
     vol.write_at(0, &orig).await?;
     vol.flush().await?;
 
-    let (pinned, off) = vol
-      .resolve_pinned_file_span(0, 4096)
+    let (pinned, off) = <DirSegVol as VolStore>::resolve_pinned_file_span(&vol, 0, 4096)
       .await?
       .ok_or("expected pinned span for segment 0")?;
     assert_eq!(off, 0);

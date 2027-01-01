@@ -17,7 +17,7 @@ mod error;
 mod frame;
 mod frame_cmd;
 mod inline;
-mod reply;
+pub mod reply;
 
 pub use command::{AuthArg, AuthPair, CmdArgLi, CoreCmd, HelloArg};
 pub use command_table::{

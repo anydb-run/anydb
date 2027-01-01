@@ -1,5 +1,6 @@
 //! Window call lowering over the shared IR binder.
 
+use anydb_expr::CastContext;
 use anydb_sql_ir::WindowFrameBound;
 
 use super::*;
@@ -69,7 +70,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     {
       let target = first_ty.sql_type;
       if target != SqlType::Unknown && value_ty.sql_type != target {
-        let (cast, ty) = self.coerce_operand(value, value_ty, target)?;
+        let (cast, ty) = self.coerce_operand(value, value_ty, target, CastContext::Assignment)?;
         default = Some((cast, ty));
       } else {
         default = Some((value, value_ty));
@@ -80,7 +81,8 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         return Err(undefined());
       };
       if offset_ty.sql_type == SqlType::Unknown {
-        let (cast, ty) = self.coerce_operand(offset_id, offset_ty, SqlType::Int4)?;
+        let (cast, ty) =
+          self.coerce_operand(offset_id, offset_ty, SqlType::Int4, CastContext::Assignment)?;
         offset = Some((cast, ty));
       } else if !offset_ty.sql_type.is_integer() {
         return Err(undefined());
@@ -92,13 +94,15 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           if let Some((value, value_ty)) = arg
             && value_ty.sql_type != SqlType::Text
           {
-            let (cast, ty) = self.coerce_operand(value, value_ty, SqlType::Text)?;
+            let (cast, ty) =
+              self.coerce_operand(value, value_ty, SqlType::Text, CastContext::Assignment)?;
             arg = Some((cast, ty));
           }
           if let Some((value, value_ty)) = offset
             && value_ty.sql_type != SqlType::Text
           {
-            let (cast, ty) = self.coerce_operand(value, value_ty, SqlType::Text)?;
+            let (cast, ty) =
+              self.coerce_operand(value, value_ty, SqlType::Text, CastContext::Assignment)?;
             offset = Some((cast, ty));
           }
         }
@@ -106,7 +110,8 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           if let Some((value, value_ty)) = arg
             && value_ty.sql_type != SqlType::Text
           {
-            let (cast, ty) = self.coerce_operand(value, value_ty, SqlType::Text)?;
+            let (cast, ty) =
+              self.coerce_operand(value, value_ty, SqlType::Text, CastContext::Assignment)?;
             arg = Some((cast, ty));
           }
         }

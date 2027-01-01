@@ -56,6 +56,27 @@ async fn send_flat_row_tail(
   Ok(())
 }
 
+/// Sends the single-column `RowDescription` when `name` names a `SHOW`
+/// statement without heap-allocating on non-`SHOW` commands.
+///
+/// Split out from `ActiveSession` so `do_describe` can borrow `conn`,
+/// `portals`, and `prep` independently of `session` while `field_li` is live.
+fn try_send_show_description(
+  conn: &mut Conn,
+  portals: &PortalTable,
+  prep: &PrepTable,
+  name: &str,
+  portal: bool,
+) -> Option<Result<Control>> {
+  let stmt = if portal {
+    portals.stmt_name(name)?
+  } else {
+    name
+  };
+  let entry = prep.get(stmt)?;
+  show_setting_key_with(&entry.sql, |key| send_show_description(conn, key))
+}
+
 /// Tracks portal-to-statement bindings, keeping the unnamed portal out of the map.
 #[derive(Default)]
 pub(super) struct PortalTable {
@@ -370,7 +391,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
               &BeMessage::ParameterDescription(Cow::Borrowed(&desc.param_oid_li)),
             )?;
             if field_li.is_empty()
-              && let Some(res) = self.try_send_show_description(name, false)
+              && let Some(res) =
+                try_send_show_description(&mut self.conn, &self.portals, &self.prep, name, false)
             {
               return res;
             }
@@ -382,7 +404,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       StatementOrPortal::Portal => match self.session.describe_portal(name).await {
         Ok(field_li) => {
           if field_li.is_empty()
-            && let Some(res) = self.try_send_show_description(name, true)
+            && let Some(res) =
+              try_send_show_description(&mut self.conn, &self.portals, &self.prep, name, true)
           {
             return res;
           }
@@ -391,24 +414,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         Err(diag) => pinned(|| self.pipeline_error(diag)).await,
       },
     }
-  }
-
-  /// Sends the single-column `RowDescription` when `name` names a `SHOW`
-  /// statement without heap-allocating on non-`SHOW` commands.
-  ///
-  /// Utility statements are not planned by the executor, so the embedded
-  /// session cannot describe them at `Parse` time. The wire front end supplies
-  /// the single text column PostgreSQL promises for `SHOW`, keeping the
-  /// extended-query flow valid for drivers that bind before describing.
-  fn try_send_show_description(&mut self, name: &str, portal: bool) -> Option<Result<Control>> {
-    let stmt = if portal {
-      self.portals.stmt_name(name)?
-    } else {
-      name
-    };
-    let entry = self.prep.get(stmt)?;
-    let conn = &mut self.conn;
-    show_setting_key_with(&entry.sql, |key| send_show_description(conn, key))
   }
 
   /// Handles `Execute`.

@@ -74,7 +74,8 @@ fn ca1_01_remove_old_active_during_reclaim_read_does_not_wipe_tombstone() {
 
     let cache_put = cache.clone();
     let trig_val = vec![0x55_u8; val_len];
-    let put_task = spawn_local(async move { cache_put.put(b"trigger", &trig_val).await });
+    let trig_put = trig_val.clone();
+    let put_task = spawn_local(async move { cache_put.put(b"trigger", &trig_put).await });
 
     // Pause inside `collect_hot_reinserts` while `active_id` is still region 1.
     IoGate::wait_entered(&driver.read_gate, 1).await;
@@ -219,7 +220,8 @@ fn ca1_01_remove_during_direct_reinsert_preserves_reserve_and_deletes() {
 
     let cache_put = cache.clone();
     let big_val = vec![0x9A_u8; big_val_len];
-    let put_task = spawn_local(async move { cache_put.put(b"k-trigger", &big_val).await });
+    let big_put = big_val.clone();
+    let put_task = spawn_local(async move { cache_put.put(b"k-trigger", &big_put).await });
 
     IoGate::wait_entered(&driver.write_gate, 1).await;
     assert!(cache.remove(b"r1-0"));

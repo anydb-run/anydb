@@ -76,7 +76,9 @@ impl RegionFaultDriver {
   }
 
   fn track_open(&self, rid: Option<usize>, delta: isize) {
-    if let Some(cnt) = rid.and_then(|id| self.open_region_cnt.borrow_mut().get_mut(id)) {
+    if let Some(id) = rid
+      && let Some(cnt) = self.open_region_cnt.borrow_mut().get_mut(id)
+    {
       *cnt = cnt.saturating_add_signed(delta);
     }
   }

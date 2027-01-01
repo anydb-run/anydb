@@ -229,8 +229,8 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     if sql_type == SqlType::Unknown {
       return Ok(());
     }
-    if let Some(ExprNode::Param(slot)) = self.plan.expr_node_li.get(expr.index()).copied()
-      && let Some(Slot::Param(index)) = self.plan.slot_li.get(slot as usize).copied()
+    if let Some(&ExprNode::Param(slot)) = self.plan.expr_node_li.get(expr.index())
+      && let Some(&Slot::Param(index)) = self.plan.slot_li.get(slot as usize)
     {
       self.constrain_param(index, sql_type);
       if let Some(ty) = self.plan.expr_ty_li.get_mut(expr.index())
@@ -331,7 +331,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
   }
 }
 
-const fn is_char_family(sql_type: SqlType) -> bool {
+pub(super) const fn is_char_family(sql_type: SqlType) -> bool {
   matches!(
     sql_type,
     SqlType::Text | SqlType::Varchar | SqlType::Char | SqlType::Bpchar | SqlType::Name

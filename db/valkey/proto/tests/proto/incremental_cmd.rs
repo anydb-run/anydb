@@ -11,9 +11,8 @@ use anydb_valkey_proto::{
 fn decode_compacted(raw: &[u8], step: usize) -> Vec<Vec<Vec<u8>>> {
   let mut pending = Vec::new();
   let mut cursor = RequestCursor::new();
-  let mut cmd = CmdArgLi::new();
   let mut out = Vec::new();
-  let initial_cap = cmd.capacity();
+  let initial_cap = CmdArgLi::new().capacity();
   let mut offset = 0;
 
   while offset < raw.len() {
@@ -24,6 +23,7 @@ fn decode_compacted(raw: &[u8], step: usize) -> Vec<Vec<Vec<u8>>> {
     let mut consumed = 0;
     {
       let mut decoder = RequestDecoder::new(&pending);
+      let mut cmd = CmdArgLi::new();
       loop {
         match decoder.next_cmd_into(&mut cursor, &mut cmd) {
           Ok(true) => {

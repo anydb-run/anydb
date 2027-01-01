@@ -4,9 +4,9 @@ use crate::{Failure, Result};
 
 /// Fixed collection header body: 16-byte instance id plus 8-byte element count.
 pub(super) const INSTANCE_HEAD_LEN: usize = 24;
-pub(super) const INSTANCE_ID_LEN: usize = 16;
+pub(crate) const INSTANCE_ID_LEN: usize = 16;
 /// Domain byte separating hash field subkeys from ordinary user keys.
-pub(super) const HASH_SUBKEY_TAG: u8 = b'H';
+pub(crate) const HASH_SUBKEY_TAG: u8 = b'H';
 /// High bit of the encoded `len` word marking hashes that may have `b'E'` field TTL sidecars.
 pub(super) const INSTANCE_FLAG_FIELD_TTL: u64 = 1_u64 << 63;
 /// Mask extracting the element count from the encoded `len` word.
@@ -80,7 +80,7 @@ pub(super) fn encode_instance_head(
 }
 
 /// Decodes the fixed-size instance header body, returning `(instance, len, has_field_ttl)`.
-pub(super) fn decode_instance_head_ext(body: &[u8]) -> Result<(u128, u64, bool)> {
+pub(crate) fn decode_instance_head_ext(body: &[u8]) -> Result<(u128, u64, bool)> {
   if body.len() != INSTANCE_HEAD_LEN {
     return Err(Failure::Storage);
   }

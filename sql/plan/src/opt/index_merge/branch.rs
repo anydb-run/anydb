@@ -222,7 +222,7 @@ fn build_pk_branch(req: &BranchBuildReq<'_>) -> Option<BranchBuild> {
   let int_handle = match meta.try_handle_kind() {
     Ok(HandleKind::IntHandle) => true,
     Ok(HandleKind::CommonHandle) => false,
-    Ok(HandleKind::RowId) | Err(_) => return None,
+    Err(_) => return None,
   };
 
   if int_handle {
