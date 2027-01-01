@@ -32,6 +32,15 @@ pub use catalog::{
   CheckpointMeta, STANDALONE_VOL_ID, prefix_upper_bound,
 };
 #[doc(hidden)]
+pub use catalog::CatalogPageCacheStats;
+#[doc(hidden)]
+pub fn catalog_cache_stats() -> (CatalogPageCacheStats, (usize, usize)) {
+  (
+    catalog::core_page_cache_stats(),
+    catalog::core_block_cache_usage(),
+  )
+}
+#[doc(hidden)]
 pub use catalog::{WitnessFile, WitnessFs, WitnessIoFuture, swap_witness_fs};
 #[doc(hidden)]
 pub use catalog_sync::SegIndexCheck;

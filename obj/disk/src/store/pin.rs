@@ -143,6 +143,7 @@ async fn bg_reclaim_loop<V: VolStore + 'static>(
 
 impl<V: VolStore> Drop for DiskObjStore<V> {
   fn drop(&mut self) {
+    self.invalidate_catalog_page_cache();
     self.bg_reclaim.stop();
     self.bg_compact.stop();
   }

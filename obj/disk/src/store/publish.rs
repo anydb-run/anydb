@@ -98,6 +98,7 @@ impl<V: VolStore> DiskObjStore<V> {
       state.overlay.len() >= AUTO_CHECKPOINT_OVERLAY_ENTRIES
         || state.synced_wal_len >= AUTO_CHECKPOINT_WAL_BYTES
     };
+    self.invalidate_catalog_page_cache();
     self.maybe_checkpoint_locked(need_checkpoint).await?;
 
     Ok(ObjMeta {
@@ -149,6 +150,7 @@ impl<V: VolStore> DiskObjStore<V> {
       state.overlay.len() >= AUTO_CHECKPOINT_OVERLAY_ENTRIES
         || state.synced_wal_len >= AUTO_CHECKPOINT_WAL_BYTES
     };
+    self.invalidate_catalog_page_cache();
     self.maybe_checkpoint_locked(need_checkpoint).await
   }
 

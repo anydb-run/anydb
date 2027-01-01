@@ -15,6 +15,7 @@ use super::state::{
 
 pub(super) const STAGE_SWEEP_BATCH_PER_DRIVE: usize = 128;
 const SCRUB_PERSIST_STRIDE: u32 = 4;
+const SCRUB_MAX_RAW_PAGES_PER_STEP: usize = 16;
 
 pub(super) fn logical_key_from_shard_key(key0: &str) -> Option<&str> {
   let (_, rest) = key0.split_once('/')?;
@@ -115,6 +116,27 @@ where
       .iter()
       .map(|m| m.key.as_str().len() as u64 + 64)
       .sum()
+  }
+
+  fn catalog_step_scan_bytes(page: &ListPage, raw_rows_scanned: usize) -> u64 {
+    Self::catalog_scan_bytes(page).max((raw_rows_scanned as u64).saturating_mul(64))
+  }
+
+  fn advance_global_cursor(&mut self, next: Option<&ListCursor>) -> bool {
+    let Some(cand) = next else {
+      return false;
+    };
+    if self
+      .global_cursor
+      .as_ref()
+      .is_none_or(|cur| cand.as_str() > cur.as_str())
+    {
+      self.global_cursor = Some(cand.clone());
+      self.global_dirty = true;
+      self.state_dirty = true;
+      return true;
+    }
+    false
   }
 
   async fn prepare_list_page_io(&mut self) -> bool {
@@ -226,31 +248,51 @@ where
     };
     let list_start = Instant::now();
     let fg_before = self.io_pressure_bps();
-    let page = match select(self.stop.wait(), self.pool.list_page_ec(&req)).await {
+    let max_dur = self.budget.remaining_time();
+    let step = match select(
+      self.stop.wait(),
+      self
+        .pool
+        .list_page_ec_step(&req, SCRUB_MAX_RAW_PAGES_PER_STEP, max_dur),
+    )
+    .await
+    {
       Either::Left(()) => return,
       Either::Right(Err(err)) => {
         warn!("ec scrub list_page failed: {err}");
         self.backoff_scrub();
         return;
       }
-      Either::Right(Ok(p)) => p,
+      Either::Right(Ok(s)) => s,
     };
     let list_elapsed = list_start.elapsed();
+    let page = step.page;
     if !page.valid_for(&req) {
       warn!("ec scrub list_page returned invalid page");
       self.backoff_scrub();
       return;
     }
     if page.item_li.is_empty() {
-      self.finish_scrub_round();
-      let _ = self.finish_list_page_io(0, list_elapsed, fg_before).await;
-      self.persist_if_progress(true).await;
-      if !self.stop.hit() {
-        self.sweep_stale_stages().await;
+      if !step.exhausted_budget {
+        self.finish_scrub_round();
+        let _ = self.finish_list_page_io(0, list_elapsed, fg_before).await;
+        self.persist_if_progress(true).await;
+        if !self.stop.hit() {
+          self.sweep_stale_stages().await;
+        }
+      } else {
+        let scan_bytes = Self::catalog_step_scan_bytes(&page, step.raw_rows_scanned);
+        let _ = self
+          .finish_list_page_io(scan_bytes, list_elapsed, fg_before)
+          .await;
+        let _ = self.advance_global_cursor(step.cursor_progress.as_ref());
+        if !self.stop.hit() {
+          self.end_exhausted_pass().await;
+        }
       }
       return;
     }
-    let scan_bytes = Self::catalog_scan_bytes(&page);
+    let scan_bytes = Self::catalog_step_scan_bytes(&page, step.raw_rows_scanned);
     let (stop_page_now, saw_fg) = self
       .finish_list_page_io(scan_bytes, list_elapsed, fg_before)
       .await;
@@ -353,13 +395,20 @@ where
       }
     }
     let fg_now = saw_fg || self.io_pressure_bps() > 0;
-    let round_done = !interrupted && !self.stop.hit() && cidx == len && !page.truncated;
+    let completed_step = !interrupted && !self.stop.hit() && cidx == len;
+    if completed_step
+      && !page.truncated
+      && self.advance_global_cursor(step.cursor_progress.as_ref())
+    {
+      progressed = true;
+    }
+    let round_done = completed_step && !page.truncated && !step.exhausted_budget;
     if round_done {
       self.finish_scrub_round();
       progressed = true;
-    } else if !interrupted
-      && !self.stop.hit()
+    } else if completed_step
       && page.truncated
+      && !step.exhausted_budget
       && !saw_defer
       && !fg_now
       && !self.budget.is_exhausted()
@@ -376,7 +425,10 @@ where
       }
     } else if !interrupted
       && !self.stop.hit()
-      && (fg_now || self.budget.is_exhausted() || self.budget.is_scan_exhausted())
+      && (step.exhausted_budget
+        || fg_now
+        || self.budget.is_exhausted()
+        || self.budget.is_scan_exhausted())
     {
       self.end_exhausted_pass().await;
     } else {
@@ -466,39 +518,74 @@ where
     };
     let list_start = Instant::now();
     let fg_before = self.io_pressure_bps();
-    let page = match select(self.stop.wait(), self.pool.list_page_ec(&req)).await {
+    let max_dur = self.budget.remaining_time();
+    let step = match select(
+      self.stop.wait(),
+      self
+        .pool
+        .list_page_ec_step(&req, SCRUB_MAX_RAW_PAGES_PER_STEP, max_dur),
+    )
+    .await
+    {
       Either::Left(()) => return false,
       Either::Right(Err(err)) => {
         warn!("ec scrub catchup list_page failed: {err}");
         self.backoff_scrub();
         return false;
       }
-      Either::Right(Ok(page)) => page,
+      Either::Right(Ok(step)) => step,
     };
     let list_elapsed = list_start.elapsed();
+    let page = step.page;
     if !page.valid_for(&req) {
       warn!("ec scrub catchup list_page returned invalid page");
       self.backoff_scrub();
       return false;
     }
     if page.item_li.is_empty() {
-      let (stop_page_now, saw_fg) = self.finish_list_page_io(0, list_elapsed, fg_before).await;
-      let part = self.partitions.entry(pid).or_default();
-      (part.last_key, part.degraded, part.dirty, self.state_dirty) =
-        (Some(lim.to_owned()), false, true, true);
+      let scan_bytes = Self::catalog_step_scan_bytes(&page, step.raw_rows_scanned);
+      let (stop_page_now, saw_fg) = self
+        .finish_list_page_io(scan_bytes, list_elapsed, fg_before)
+        .await;
       self.reset_scrub_batch();
+      if !step.exhausted_budget {
+        let part = self.partitions.entry(pid).or_default();
+        (part.last_key, part.degraded, part.dirty, self.state_dirty) =
+          (Some(lim.to_owned()), false, true, true);
+        if self.stop.hit() {
+          self.persist_state().await;
+          return false;
+        }
+        if stop_page_now || saw_fg || self.io_pressure_bps() > 0 {
+          self.end_exhausted_pass().await;
+          return false;
+        }
+        self.persist_state().await;
+        return true;
+      }
+      if step
+        .cursor_progress
+        .as_ref()
+        .is_some_and(|c| c.as_str() >= lim)
+      {
+        let part = self.partitions.entry(pid).or_default();
+        (part.last_key, part.degraded, part.dirty, self.state_dirty) =
+          (Some(lim.to_owned()), false, true, true);
+      } else {
+        if let Some(ref cur) = step.cursor_progress {
+          self.advance_part_last_key(pid, cur.as_str());
+        }
+        let part = self.partitions.entry(pid).or_default();
+        (part.degraded, part.dirty, self.state_dirty) = (true, true, true);
+      }
       if self.stop.hit() {
         self.persist_state().await;
         return false;
       }
-      if stop_page_now || saw_fg || self.io_pressure_bps() > 0 {
-        self.end_exhausted_pass().await;
-        return false;
-      }
-      self.persist_state().await;
-      return true;
+      self.end_exhausted_pass().await;
+      return false;
     }
-    let scan_bytes = Self::catalog_scan_bytes(&page);
+    let scan_bytes = Self::catalog_step_scan_bytes(&page, step.raw_rows_scanned);
     let (stop_page_now, saw_fg) = self
       .finish_list_page_io(scan_bytes, list_elapsed, fg_before)
       .await;
@@ -509,8 +596,13 @@ where
       self.end_exhausted_pass().await;
       return false;
     }
-    let (mut hit_limit, mut last_in_bounds, mut probe_indices) =
-      (!page.truncated, None, Vec::new());
+    let mut hit_limit = !page.truncated
+      && (!step.exhausted_budget
+        || step
+          .cursor_progress
+          .as_ref()
+          .is_some_and(|c| c.as_str() > lim));
+    let (mut last_in_bounds, mut probe_indices) = (None, Vec::new());
     for (idx, meta) in page.item_li.iter().enumerate() {
       let kstr = meta.key.as_str();
       if kstr > lim {
@@ -622,6 +714,11 @@ where
         .next_cursor
         .as_ref()
         .map(|c| c.as_str().to_owned())
+        .or_else(|| {
+          (!page.truncated && !saw_defer)
+            .then(|| step.cursor_progress.as_ref().map(|c| c.as_str().to_owned()))
+            .flatten()
+        })
         .or(last_in_bounds)
         .filter(|k| k.as_str() <= lim);
       if let Some(ref k) = next_cur {
@@ -631,6 +728,7 @@ where
       (part.degraded, part.dirty, self.state_dirty) = (true, true, true);
       if saw_defer
         || !page.truncated
+        || step.exhausted_budget
         || fg_now
         || self.budget.is_exhausted()
         || self.budget.is_scan_exhausted()
@@ -640,7 +738,11 @@ where
         self.grow_scrub_batch();
       }
     }
-    if fg_now || self.budget.is_exhausted() || self.budget.is_scan_exhausted() {
+    if step.exhausted_budget
+      || fg_now
+      || self.budget.is_exhausted()
+      || self.budget.is_scan_exhausted()
+    {
       self.end_exhausted_pass().await;
       return false;
     }

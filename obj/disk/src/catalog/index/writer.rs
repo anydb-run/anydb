@@ -38,6 +38,7 @@ struct FinishedSegment {
   footer: IdxFooter,
   offsets: EliasFano,
   bounds: Option<(Vec<u8>, Vec<u8>)>,
+  tombstone_entries: u64,
 }
 
 async fn write_aligned_block(
@@ -121,6 +122,7 @@ pub(crate) struct SortedSegmentWriter {
   leaf_first_key: Option<Vec<u8>>,
   next_block_id: u32,
   total_entries: u64,
+  tombstone_entries: u64,
   min_key: Option<Vec<u8>>,
   prev_key: Option<Vec<u8>>,
   scratch: Vec<u8>,
@@ -139,6 +141,7 @@ impl SortedSegmentWriter {
       leaf_first_key: None,
       next_block_id: 0,
       total_entries: 0,
+      tombstone_entries: 0,
       min_key: None,
       prev_key: None,
       scratch: Vec::with_capacity(12 * 1024),
@@ -191,6 +194,9 @@ impl SortedSegmentWriter {
       .map_err(|e| ObjErr::Backend(format!("prefix_block push failed: {e:?}").into()))?;
     self.leaf_rows.push(LeafRow::from_slot(slot)?);
     self.total_entries = self.total_entries.saturating_add(1);
+    if matches!(slot, CatalogSlot::Tombstone { .. }) {
+      self.tombstone_entries = self.tombstone_entries.saturating_add(1);
+    }
     self.prev_key = Some(key.to_vec());
 
     if self.leaf_rows.len() >= LEAF_MAX_ENTRIES {
@@ -327,6 +333,7 @@ impl SortedSegmentWriter {
       footer,
       offsets: ef,
       bounds,
+      tombstone_entries: self.tombstone_entries,
     })
   }
 
@@ -362,6 +369,7 @@ impl SortedSegmentWriter {
         offsets: finished.offsets,
         fences: Rc::new(fences.to_vec()),
         file_bytes,
+        tombstone_cnt: finished.tombstone_entries,
         block_cache: RefCell::new(BlockCache::new(BLOCK_CACHE_CAP)),
       },
       finished.bounds,
@@ -374,7 +382,7 @@ impl SortedSegmentWriter {
     fences: &[(String, u64)],
     meta: CheckpointMeta,
     sync_policy: SyncPolicy,
-  ) -> ObjResult<Option<(Vec<u8>, Vec<u8>)>> {
+  ) -> ObjResult<(Option<(Vec<u8>, Vec<u8>)>, u64)> {
     let finished = self.finish_to_file(fences, meta).await?;
     let sync_res = match sync_policy {
       SyncPolicy::Buffered => Ok(()),
@@ -386,6 +394,6 @@ impl SortedSegmentWriter {
       return Err(map_io(err));
     }
     finished.file.close().await.map_err(map_io)?;
-    Ok(finished.bounds)
+    Ok((finished.bounds, finished.tombstone_entries))
   }
 }

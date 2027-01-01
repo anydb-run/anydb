@@ -307,6 +307,8 @@ async fn commit_reclaim_ops_locked<V: VolStore>(
   drop(state);
   if reclaimed {
     store.bump_reclaim_epoch();
+  } else {
+    store.invalidate_catalog_page_cache();
   }
   Ok(())
 }

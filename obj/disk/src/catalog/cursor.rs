@@ -8,6 +8,9 @@ use std::{
 };
 
 use anydb_spi_obj::{ListCursor, ListPage, ListPageReq, ObjErr, ObjKey, ObjResult};
+use hio_exec::yield_now;
+
+const CURSOR_TOMBSTONE_YIELD_EVERY: usize = 512;
 
 use crate::catalog::{
   CatalogEntry, CatalogIndex, CatalogScanStats, DeltaOp, LsmSegment, format::CatalogSlot,
@@ -334,6 +337,7 @@ impl CatalogCursor {
 
   /// Yields the next live `(ObjKey, CatalogEntry)` in ascending order.
   pub async fn next_entry(&mut self) -> ObjResult<Option<(ObjKey, CatalogEntry)>> {
+    let mut skipped_tombstones = 0_usize;
     loop {
       let mem_next = self.next_mem_entry();
       let mut min_key: Option<&[u8]> = mem_next.map(|(k, _)| k.as_bytes());
@@ -382,11 +386,17 @@ impl CatalogCursor {
         let key_str = str::from_utf8(&target).map_err(|_| ObjErr::InvalidKey)?;
         return Ok(Some((ObjKey::parse(key_str)?, entry)));
       }
+      skipped_tombstones = skipped_tombstones.saturating_add(1);
+      if skipped_tombstones >= CURSOR_TOMBSTONE_YIELD_EVERY {
+        skipped_tombstones = 0;
+        yield_now().await;
+      }
     }
   }
 
   /// Yields the next live `(ObjKey, CatalogEntry)` in descending order.
   pub async fn prev_entry(&mut self) -> ObjResult<Option<(ObjKey, CatalogEntry)>> {
+    let mut skipped_tombstones = 0_usize;
     loop {
       let mem_prev = self.prev_mem_entry();
       let mut max_key: Option<&[u8]> = mem_prev.map(|(k, _)| k.as_bytes());
@@ -434,6 +444,11 @@ impl CatalogCursor {
       if let Some(CatalogSlot::Put(entry)) = winner {
         let key_str = str::from_utf8(&target).map_err(|_| ObjErr::InvalidKey)?;
         return Ok(Some((ObjKey::parse(key_str)?, entry)));
+      }
+      skipped_tombstones = skipped_tombstones.saturating_add(1);
+      if skipped_tombstones >= CURSOR_TOMBSTONE_YIELD_EVERY {
+        skipped_tombstones = 0;
+        yield_now().await;
       }
     }
   }

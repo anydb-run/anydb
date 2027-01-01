@@ -12,7 +12,7 @@ use std::{
 use anydb_spi_obj::{ObjErr, ObjResult};
 use hio_fs::{OpenOpt, read as hio_read, read_dir, remove_file, rename, sync_dir};
 use icode::{Decode, Encode};
-use ihash::HashSet;
+use ihash::{HashMap, HashSet};
 
 use crate::{
   catalog::{
@@ -53,6 +53,8 @@ struct ManifestBody {
   seg_log_crc: u32,
   #[icode(default)]
   pub active_boundary: Option<ActiveSegBoundary>,
+  #[icode(default)]
+  pub seg_tombstones: Vec<(u64, u64)>,
 }
 
 #[derive(Clone)]
@@ -61,10 +63,19 @@ pub(crate) struct LsmSegment {
   pub(crate) seg_gen: u64,
   pub(crate) min_key: Vec<u8>,
   pub(crate) max_key: Vec<u8>,
+  pub(crate) tombstone_cnt: u64,
   pub(crate) idx: Rc<CatalogIndex>,
 }
 
 impl LsmSegment {
+  #[inline]
+  pub(crate) fn live_entries(&self) -> u64 {
+    self
+      .idx
+      .checkpoint_stats()
+      .entry_cnt
+      .saturating_sub(self.tombstone_cnt)
+  }
   #[inline]
   pub(crate) fn has_unbounded_keys(&self) -> bool {
     self.min_key.is_empty() && self.max_key.is_empty()
@@ -364,15 +375,18 @@ impl CatalogLsm {
 
   pub(crate) async fn open(catalog_dir: &Path) -> ObjResult<Self> {
     if let Some(body) = Self::read_manifest(catalog_dir).await? {
+      let tomb_map: HashMap<u64, u64> = body.seg_tombstones.iter().copied().collect();
       let mut segments = Vec::with_capacity(body.segments.len());
       for s in &body.segments {
         let seg_path = catalog_dir.join(seg_file_name(s.seg_gen));
         let idx = CatalogIndex::open(seg_path).await?;
+        let tombstone_cnt = tomb_map.get(&s.seg_gen).copied().unwrap_or(0);
         segments.push(LsmSegment {
           level: s.level,
           seg_gen: s.seg_gen,
           min_key: s.min_key.clone(),
           max_key: s.max_key.clone(),
+          tombstone_cnt,
           idx: Rc::new(idx),
         });
       }
@@ -521,6 +535,11 @@ impl CatalogLsm {
       seg_snap_gen: seg_ref.snap_gen,
       seg_log_len: seg_ref.log_len,
       seg_log_crc: seg_ref.log_crc,
+      seg_tombstones: segments
+        .iter()
+        .filter(|s| s.tombstone_cnt > 0)
+        .map(|s| (s.seg_gen, s.tombstone_cnt))
+        .collect(),
     }
   }
 
@@ -576,6 +595,7 @@ impl CatalogLsm {
         live_entries = idx.checkpoint_stats().entry_cnt;
         exact_live_known = true;
       }
+      let tombstone_cnt = idx.tombstone_cnt();
       let new_level = if has_older { 0 } else { 1 };
       segments.insert(
         0,
@@ -584,6 +604,7 @@ impl CatalogLsm {
           seg_gen,
           min_key,
           max_key,
+          tombstone_cnt,
           idx: Rc::new(idx),
         },
       );

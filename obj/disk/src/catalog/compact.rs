@@ -33,6 +33,9 @@ pub(crate) const L1_TARGET_BYTES: u64 = 2 * 1024 * 1024;
 const LEVEL_SIZE_RATIO: u64 = 10;
 const MAX_COMPACTION_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 const COMPACT_YIELD_EVERY: usize = 256;
+const L0_TOMBSTONE_COMPACT_MIN: u64 = 16;
+const SMALL_SEG_COALESCE_MIN: usize = 4;
+const SMALL_SEG_COALESCE_MIN_TARGET: u64 = 64 * 1024;
 
 static NEXT_COMPACT_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -155,7 +158,18 @@ fn build_plan(
 
 fn plan_l0_compaction(segments: &[LsmSegment], target_bytes: u64) -> Option<CompactionPlan> {
   let mut l0_segs: Vec<&LsmSegment> = segments.iter().filter(|s| s.level == 0).collect();
-  if l0_segs.len() < L0_MAX_SEGMENTS {
+  if l0_segs.is_empty() {
+    return None;
+  }
+  let l0_tomb: u64 = l0_segs.iter().map(|s| s.tombstone_cnt).sum();
+  let l0_total: u64 = l0_segs
+    .iter()
+    .map(|s| s.idx.checkpoint_stats().entry_cnt)
+    .sum();
+  let l0_live = l0_total.saturating_sub(l0_tomb);
+  let high_tombstone =
+    l0_tomb > l0_live && (l0_tomb >= L0_TOMBSTONE_COMPACT_MIN || l0_segs.len() >= 2);
+  if l0_segs.len() < L0_MAX_SEGMENTS && !high_tombstone {
     return None;
   }
   // Pick from oldest L0 upward so any unpicked L0 remains strictly newer than picked L0.
@@ -272,6 +286,162 @@ pub(crate) fn plan_compaction(
       return Some(plan);
     }
   }
+  for level in 1..=max_level {
+    if let Some(plan) = plan_tombstone_level_compaction(segments, level, eff_target) {
+      return Some(plan);
+    }
+  }
+  for level in 1..=max_level {
+    if let Some(plan) = plan_small_segment_coalesce(segments, level, eff_target) {
+      return Some(plan);
+    }
+  }
+  None
+}
+
+fn has_same_level_overlap(segments: &[LsmSegment], target: &LsmSegment) -> bool {
+  let range = KeyRange::from_seg(target);
+  segments
+    .iter()
+    .any(|seg| seg.level == target.level && seg.seg_gen != target.seg_gen && range.overlaps_seg(seg))
+}
+
+struct TombstoneCandidate<'a> {
+  fits: bool,
+  tombstone_cnt: u64,
+  seg_gen: u64,
+  seg: &'a LsmSegment,
+  self_drop: bool,
+  overlapping: Vec<LsmSegment>,
+}
+
+fn plan_tombstone_level_compaction(
+  segments: &[LsmSegment],
+  level: u8,
+  target_bytes: u64,
+) -> Option<CompactionPlan> {
+  let level_segs: Vec<&LsmSegment> = segments.iter().filter(|s| s.level == level).collect();
+  if level_segs.is_empty() {
+    return None;
+  }
+  let next_level = level.saturating_add(1);
+  let next_segs: Vec<&LsmSegment> = segments.iter().filter(|s| s.level == next_level).collect();
+  let mut best: Option<TombstoneCandidate<'_>> = None;
+  for seg in level_segs {
+    let live = seg.live_entries();
+    if seg.tombstone_cnt == 0 || seg.tombstone_cnt <= live {
+      continue;
+    }
+    let range = KeyRange::from_seg(seg);
+    let self_drop =
+      !has_deeper_overlap(segments, level, &range) && !has_same_level_overlap(segments, seg);
+    let (fits, overlapping) = if self_drop {
+      (
+        seg.idx.file_bytes() <= MAX_COMPACTION_INPUT_BYTES,
+        Vec::new(),
+      )
+    } else {
+      let overlapping: Vec<LsmSegment> = next_segs
+        .iter()
+        .copied()
+        .filter(|t| range.overlaps_seg(t))
+        .cloned()
+        .collect();
+      let total_bytes = seg
+        .idx
+        .file_bytes()
+        .saturating_add(overlapping.iter().map(|t| t.idx.file_bytes()).sum::<u64>());
+      (total_bytes <= MAX_COMPACTION_INPUT_BYTES, overlapping)
+    };
+    let replace = match &best {
+      None => true,
+      Some(cur) => {
+        (fits, seg.tombstone_cnt) > (cur.fits, cur.tombstone_cnt)
+          || ((fits, seg.tombstone_cnt) == (cur.fits, cur.tombstone_cnt)
+            && seg.seg_gen < cur.seg_gen)
+      }
+    };
+    if replace {
+      best = Some(TombstoneCandidate {
+        fits,
+        tombstone_cnt: seg.tombstone_cnt,
+        seg_gen: seg.seg_gen,
+        seg,
+        self_drop,
+        overlapping,
+      });
+    }
+  }
+  let picked = best?;
+  if picked.self_drop {
+    return Some(build_plan(
+      segments,
+      level,
+      vec![picked.seg.clone()],
+      target_bytes,
+    ));
+  }
+  let mut inputs = Vec::with_capacity(1 + picked.overlapping.len());
+  inputs.push(picked.seg.clone());
+  inputs.extend(picked.overlapping);
+  Some(build_plan(segments, next_level, inputs, target_bytes))
+}
+
+fn plan_small_segment_coalesce(
+  segments: &[LsmSegment],
+  level: u8,
+  target_bytes: u64,
+) -> Option<CompactionPlan> {
+  if target_bytes < SMALL_SEG_COALESCE_MIN_TARGET {
+    return None;
+  }
+  let small_threshold = target_bytes / 2;
+  let mut level_segs: Vec<&LsmSegment> = segments.iter().filter(|s| s.level == level).collect();
+  if level_segs.len() < SMALL_SEG_COALESCE_MIN {
+    return None;
+  }
+  level_segs.sort_by(|a, b| match a.min_key.cmp(&b.min_key) {
+    Ordering::Equal => b.seg_gen.cmp(&a.seg_gen),
+    other => other,
+  });
+  let small_cnt = level_segs
+    .iter()
+    .filter(|s| s.idx.file_bytes() < small_threshold)
+    .count();
+  if small_cnt < SMALL_SEG_COALESCE_MIN {
+    return None;
+  }
+  let mut idx = 0_usize;
+  while idx < level_segs.len() {
+    if level_segs[idx].idx.file_bytes() >= small_threshold {
+      idx += 1;
+      continue;
+    }
+    let start = idx;
+    let mut total_bytes = 0_u64;
+    while idx < level_segs.len() && level_segs[idx].idx.file_bytes() < small_threshold {
+      let next_bytes = level_segs[idx].idx.file_bytes();
+      if idx > start && total_bytes.saturating_add(next_bytes) > MAX_COMPACTION_INPUT_BYTES {
+        break;
+      }
+      total_bytes = total_bytes.saturating_add(next_bytes);
+      idx += 1;
+    }
+    if idx - start >= 2 {
+      let inputs: Vec<LsmSegment> = level_segs[start..idx].iter().copied().cloned().collect();
+      let mut range = KeyRange::Empty;
+      for seg in &inputs {
+        range.union_with(seg);
+      }
+      let overlaps_other = level_segs
+        .iter()
+        .enumerate()
+        .any(|(pos, seg)| (pos < start || pos >= idx) && range.overlaps_seg(seg));
+      if !overlaps_other {
+        return Some(build_plan(segments, level, inputs, target_bytes));
+      }
+    }
+  }
   None
 }
 
@@ -333,6 +503,7 @@ pub(crate) struct StagedSegment {
   pub(crate) seg_gen: u64,
   pub(crate) min_key: Vec<u8>,
   pub(crate) max_key: Vec<u8>,
+  pub(crate) tombstone_cnt: u64,
   pub(crate) staged_path: PathBuf,
   pub(crate) final_path: PathBuf,
 }
@@ -420,7 +591,7 @@ async fn finish_staged_chunk(
     max_version: job.meta.max_version,
     idx_gen: active.seg_gen,
   };
-  let bounds = active
+  let (bounds, tombstone_cnt) = active
     .writer
     .finish_staged(job.fences, meta, job.sync_policy)
     .await?;
@@ -430,6 +601,7 @@ async fn finish_staged_chunk(
     seg_gen: active.seg_gen,
     min_key,
     max_key,
+    tombstone_cnt,
     staged_path: active.staged_path,
     final_path: active.final_path,
   })

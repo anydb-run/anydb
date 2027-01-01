@@ -25,6 +25,7 @@ pub use gc::{ExtentPinGuard, GcBoundedOutcome, GcPassBudget, GcPassStats};
 pub use heal_signal::{DEFAULT_REPAIR_MRF_CAP, DEFAULT_REPAIR_QUEUE_CAP};
 pub use health::{DriveHealth, HealthCfg};
 pub use io::PutEcOpts;
+pub use ops::ListPageStep;
 pub use pack::{
   DEFAULT_PACK_TARGET_BYTES, MAX_PACK_TARGET_BYTES, MAX_PACKED_ITEM_BYTES, MIN_PACKED_ITEM_BYTES,
   PackedNeedleRef, PackedSealMeta,

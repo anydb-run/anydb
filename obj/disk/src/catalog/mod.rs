@@ -6,11 +6,13 @@ mod cursor;
 pub(crate) mod format;
 mod index;
 mod lsm;
+mod page_cache;
 mod seg_log;
 mod wal;
 
 use anydb_spi_obj::{Checksum, CodecKind, ObjKey, ObjMeta, StreamClass};
 use anydb_spi_type::Epoch;
+pub(crate) use block_cache::core_block_cache_usage;
 pub(crate) use compact::{
   ChunkedCompactJob, L1_TARGET_BYTES, TempFilesGuard, compact_segments_chunked, plan_compaction,
 };
@@ -23,6 +25,11 @@ pub use index::{
 };
 pub(crate) use lsm::{
   ApplyCompactionReq, CATALOG_MAN_FILE, CatalogLsm, FlushReq, LsmSegment, clean_catalog_leftovers,
+};
+pub use page_cache::CatalogPageCacheStats;
+pub(crate) use page_cache::{
+  PageCacheKey, alloc_store_cache_id, core_page_cache_stats, insert_page_cache,
+  invalidate_store_pages, lookup_page_cache,
 };
 pub(crate) use seg_log::{
   SegTableRef, append_seg_log, remove_obsolete_seg_files, remove_seg_gen_files,

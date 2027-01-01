@@ -665,6 +665,7 @@ impl<V: VolStore> DiskObjStore<V> {
     self.vol_meta.borrow_mut().active_seg_off = active_seg_off;
     self.reset_staged_locked();
     if apply_res.is_ok() {
+      self.invalidate_catalog_page_cache();
       self
         .sync_group
         .commit_gen

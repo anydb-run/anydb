@@ -18,9 +18,10 @@ use hio_sync::MutexGuard;
 use crate::{
   catalog::{
     CATALOG_DIR, CATALOG_WAL_FILE, CatalogCheckpointStats, CatalogCursor, CatalogEntry,
-    CatalogScanStats, CommitOp, CommitRecord, DeltaOp, FlushReq, SegMetaEntry, append_seg_log,
-    list_page_with_cursor, remove_obsolete_seg_files, remove_seg_gen_files, run_checkpoint_hook,
-    should_roll_seg_log, write_seg_snapshot,
+    CatalogScanStats, CommitOp, CommitRecord, DeltaOp, FlushReq, PageCacheKey, SegMetaEntry,
+    append_seg_log, insert_page_cache, list_page_with_cursor, lookup_page_cache,
+    remove_obsolete_seg_files, remove_seg_gen_files, run_checkpoint_hook, should_roll_seg_log,
+    write_seg_snapshot,
   },
   cfg::{LockFileGuard, SyncPolicy, acquire_cached_lock_file},
   format::pack_meta_flags,
@@ -320,6 +321,7 @@ impl<V: VolStore> DiskObjStore<V> {
       state.synced_wal_len = 0;
     }
     self.sync_group.wal_tail_dirty.set(false);
+    self.invalidate_catalog_page_cache();
     run_checkpoint_hook("after_wal_commit").await?;
     ckpt_guard.completed.set(true);
     // Defer obsolete segment cleanup until manifest, witness, and WAL cutover all succeed.
@@ -435,6 +437,17 @@ impl<V: VolStore> DiskObjStore<V> {
     let mut budget = PageBudget::default();
     match req {
       ReadPageReq::Scan(scan) => {
+        let cache_key = PageCacheKey {
+          store_id: self.store_cache_id,
+          epoch: self.catalog_cache_epoch.get(),
+          prefix: Box::from(scan.prefix.as_ref()),
+          start_after: scan.start_after.as_ref().map(|c| Box::from(c.as_str())),
+          limit,
+        };
+        if let Some(hit) = lookup_page_cache(&cache_key) {
+          return Ok(hit);
+        }
+        let cache_epoch_before = cache_key.epoch;
         let epoch_before = self.reclaim_epoch.get();
         let mut cursor = {
           let state = self.catalog.borrow();
@@ -477,6 +490,11 @@ impl<V: VolStore> DiskObjStore<V> {
             meta: entry.into_meta(key),
             data,
           });
+        }
+        if self.catalog_cache_epoch.get() == cache_epoch_before
+          && self.reclaim_epoch.get() == epoch_before
+        {
+          insert_page_cache(cache_key, &out);
         }
       }
       ReadPageReq::KeyList(keys) => {

@@ -1,6 +1,7 @@
 //! Pool cluster deletion, epoch fencing, paginated listing, and [`ObjStore`] trait bridge.
 
-use std::rc::Rc;
+use core::time::Duration;
+use std::{rc::Rc, time::Instant};
 
 use anydb_spi_obj::{
   CodecKind, DeleteCond, DeleteMatch, ListCursor, ListPage, ListPageReq, ObjData, ObjErr, ObjKey,
@@ -8,6 +9,7 @@ use anydb_spi_obj::{
   PackedNeedleRef as SpiPackedNeedleRef, PutCond, PutMatch, RangeSpec, ReadPageReq,
 };
 use anydb_spi_type::Epoch;
+use hio_exec::yield_now;
 use ihash::hash128;
 
 use crate::{
@@ -50,6 +52,21 @@ fn to_spi_seal_result(sealed: PackedSealMeta) -> PackSealResult {
     live_bytes: sealed.live_bytes,
     needles: sealed.needles.into_iter().map(to_spi_needle).collect(),
   }
+}
+
+/// Bounded single-step catalog scan outcome returned by [`PoolCluster::list_page_ec_step`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPageStep {
+  /// Ordered live object metadata collected in this step (up to `req.limit`).
+  pub page: ListPage,
+  /// Furthest logical key scanned in this step (live or tombstone), safe as a resume cursor.
+  pub cursor_progress: Option<ListCursor>,
+  /// True when the scan stopped early due to `max_raw_pages` or `max_dur` before reaching `req.limit` or EOF.
+  pub exhausted_budget: bool,
+  /// Number of raw catalog pages read from `meta_store` during this step.
+  pub raw_pages_scanned: usize,
+  /// Number of raw catalog rows (live + tombstone) examined during this step.
+  pub raw_rows_scanned: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -375,15 +392,48 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   /// Project only the authoritative CAS records. Older auxiliary summaries may
   /// be missing or stale, including the final segment of a sealed WAL.
   pub async fn list_page_ec(&self, req: &ListPageReq) -> PoolResult<ListPage> {
+    self
+      .list_page_ec_inner(req, None, None)
+      .await
+      .map(|step| step.page)
+  }
+
+  /// Executes a bounded single-step catalog scan for background scrubbers, capping raw
+  /// metadata pages read (`max_raw_pages`) and elapsed time (`max_dur`) per call.
+  pub async fn list_page_ec_step(
+    &self,
+    req: &ListPageReq,
+    max_raw_pages: usize,
+    max_dur: Option<Duration>,
+  ) -> PoolResult<ListPageStep> {
+    self
+      .list_page_ec_inner(req, Some(max_raw_pages), max_dur)
+      .await
+  }
+
+  async fn list_page_ec_inner(
+    &self,
+    req: &ListPageReq,
+    max_raw_pages: Option<usize>,
+    max_dur: Option<Duration>,
+  ) -> PoolResult<ListPageStep> {
     if req.limit == 0 {
-      return Ok(ListPage {
-        item_li: Vec::new(),
-        next_cursor: None,
-        truncated: false,
+      return Ok(ListPageStep {
+        page: ListPage {
+          item_li: Vec::new(),
+          next_cursor: None,
+          truncated: false,
+        },
+        cursor_progress: req.start_after.clone(),
+        exhausted_budget: false,
+        raw_pages_scanned: 0,
+        raw_rows_scanned: 0,
       });
     }
     let meta = self.state.borrow().meta_store.clone();
     let want = req.limit.saturating_add(1);
+    let page_budget = max_raw_pages.map(|n| n.max(1));
+    let start_at = Instant::now();
     let mut scan = ListPageReq {
       prefix: format!("{OBJ_ENTRY_PREFIX}{}", req.prefix).into(),
       start_after: req
@@ -393,8 +443,17 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       limit: want.min(ReadPageReq::MAX_ITEM),
     };
     let mut item_li = Vec::with_capacity(scan.limit);
+    let mut raw_pages_scanned = 0_usize;
+    let mut raw_rows_scanned = 0_usize;
+    let mut last_raw_logical: Option<String> = None;
+    let mut exhausted_budget = false;
+
     while item_li.len() < want {
+      if raw_pages_scanned > 0 {
+        yield_now().await;
+      }
       let page = meta.read_page(ReadPageReq::Scan(&scan)).await?;
+      raw_pages_scanned = raw_pages_scanned.saturating_add(1);
       let mut prev = scan.start_after.as_ref().map(ListCursor::as_str);
       for row in &page.item_li {
         let raw = row.meta.key.as_str();
@@ -402,18 +461,30 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           return Err(ObjErr::Protocol("invalid catalog page order".into()).into());
         }
         prev = Some(raw);
+        raw_rows_scanned = raw_rows_scanned.saturating_add(1);
+        let logical_raw = &raw[OBJ_ENTRY_PREFIX.len()..];
         let entry = PersistedObjEntry::decode(&row.data)?;
         if entry.kind == EntryKind::Live {
-          let key = ObjKey::parse(&raw[OBJ_ENTRY_PREFIX.len()..])?;
+          let key = ObjKey::parse(logical_raw)?;
           item_li.push(loc_to_meta(key, entry.loc));
           if item_li.len() == want {
             break;
           }
         }
+        last_raw_logical = Some(logical_raw.to_owned());
+      }
+      if item_li.len() == want {
+        break;
       }
       let Some(next) = page.next_cursor else { break };
       if page.item_li.is_empty() || prev != Some(next.as_str()) {
         return Err(ObjErr::Protocol("invalid catalog page cursor".into()).into());
+      }
+      let hit_page_cap = page_budget.is_some_and(|cap| raw_pages_scanned >= cap);
+      let hit_dur_cap = max_dur.is_some_and(|dur| start_at.elapsed() >= dur);
+      if hit_page_cap || hit_dur_cap {
+        exhausted_budget = true;
+        break;
       }
       scan.start_after = Some(next);
       scan.limit = (want - item_li.len()).min(ReadPageReq::MAX_ITEM);
@@ -426,10 +497,21 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let next_cursor = truncated
       .then(|| item_li.last().map(|m| ListCursor::new(m.key.as_str())))
       .flatten();
-    Ok(ListPage {
-      item_li,
-      next_cursor,
-      truncated,
+    let cursor_progress = if truncated {
+      next_cursor.clone()
+    } else {
+      last_raw_logical.map(ListCursor::new)
+    };
+    Ok(ListPageStep {
+      page: ListPage {
+        item_li,
+        next_cursor,
+        truncated,
+      },
+      cursor_progress,
+      exhausted_budget,
+      raw_pages_scanned,
+      raw_rows_scanned,
     })
   }
 }

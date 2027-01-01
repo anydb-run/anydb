@@ -22,7 +22,8 @@ use tier_codec::LocalTierCodec;
 use crate::{
   catalog::{
     CATALOG_DIR, CATALOG_LOCK_FILE, CATALOG_MAN_FILE, CATALOG_WAL_FILE, CatalogEntry,
-    CatalogScanStats, DeltaOp, SegLifecycleState, WalWriter, clean_catalog_leftovers,
+    CatalogScanStats, DeltaOp, SegLifecycleState, WalWriter, alloc_store_cache_id,
+    clean_catalog_leftovers, invalidate_store_pages,
   },
   catalog_sync::{
     CatalogState, OpenTailCtx, collect_active_seg_entries, load_catalog_state,
@@ -154,6 +155,8 @@ pub struct DiskObjStore<V: VolStore = VolBackend> {
   pub(crate) catalog_gate: Mutex<()>,
   pub(crate) reload_gate: Mutex<()>,
   pub(crate) reclaim_epoch: Cell<u64>,
+  pub(crate) store_cache_id: u64,
+  pub(crate) catalog_cache_epoch: Cell<u64>,
   pub(crate) catalog: RefCell<CatalogState>,
   pub(crate) wal_writer: Mutex<WalWriter>,
   pub(crate) vol_meta: RefCell<VolRuntimeMeta>,
@@ -393,6 +396,8 @@ impl<V: VolStore> DiskObjStore<V> {
       catalog_gate: Mutex::new(()),
       reload_gate: Mutex::new(()),
       reclaim_epoch: Cell::new(0),
+      store_cache_id: alloc_store_cache_id(),
+      catalog_cache_epoch: Cell::new(1),
       catalog: RefCell::new(cat),
       wal_writer: Mutex::new(wal_writer),
       vol_meta: RefCell::new(vol_meta),
@@ -501,6 +506,16 @@ impl<V: VolStore> DiskObjStore<V> {
     self
       .reclaim_epoch
       .set(self.reclaim_epoch.get().wrapping_add(1));
+    self.invalidate_catalog_page_cache();
+  }
+
+  /// Bumps the store's catalog cache epoch and evicts any resident cached catalog pages for this store.
+  #[inline]
+  pub(crate) fn invalidate_catalog_page_cache(&self) {
+    self
+      .catalog_cache_epoch
+      .set(self.catalog_cache_epoch.get().wrapping_add(1).max(1));
+    invalidate_store_pages(self.store_cache_id);
   }
 
   /// Re-probes volume capacity after online device/LV expansion and updates superblock.

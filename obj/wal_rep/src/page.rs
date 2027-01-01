@@ -6,6 +6,7 @@ use anydb_spi_obj::{
   ListCursor, ListPageReq, ObjData, ObjErr, ObjKey, ObjResult, ObjStore, PageBudget, ReadPage,
   ReadPageReq,
 };
+use hio_exec::yield_now;
 
 use crate::{
   quorum::{RaceBudgetOutcome, race_slice, race_slice_budget},
@@ -347,6 +348,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         break true;
       }
       scan.start_after = Some(cursor);
+      yield_now().await;
     };
 
     if online_dirty {

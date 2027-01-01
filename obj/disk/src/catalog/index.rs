@@ -147,6 +147,7 @@ pub struct CatalogIndex {
   offsets: EliasFano,
   fences: Rc<Vec<(String, u64)>>,
   file_bytes: u64,
+  tombstone_cnt: u64,
   block_cache: RefCell<BlockCache>,
 }
 
@@ -196,6 +197,7 @@ impl CatalogIndex {
       offsets,
       fences: Rc::new(fences),
       file_bytes: stat.size,
+      tombstone_cnt: 0,
       block_cache: RefCell::new(BlockCache::new(BLOCK_CACHE_CAP)),
     })
   }
@@ -283,6 +285,11 @@ impl CatalogIndex {
   /// Returns the on-disk byte size of this index segment.
   pub const fn file_bytes(&self) -> u64 {
     self.file_bytes
+  }
+
+  /// Returns the number of tombstone entries recorded when writing this index segment.
+  pub(crate) const fn tombstone_cnt(&self) -> u64 {
+    self.tombstone_cnt
   }
 
   async fn read_block_raw(&self, block_id: u32) -> ObjResult<(Rc<[u8]>, usize)> {

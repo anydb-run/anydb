@@ -385,6 +385,7 @@ impl<V: VolStore> DiskObjStore<V> {
         seg_gen: staged.seg_gen,
         min_key: staged.min_key,
         max_key: staged.max_key,
+        tombstone_cnt: staged.tombstone_cnt,
         idx: Rc::new(idx),
       });
     }
