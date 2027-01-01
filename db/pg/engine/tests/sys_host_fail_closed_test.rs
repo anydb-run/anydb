@@ -4,7 +4,7 @@
 use core::fmt::Debug;
 use std::{error, rc::Rc};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{AnyDbConfig, auth::try_auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use hio::MockRuntime;
@@ -32,6 +32,8 @@ fn sys_host_builders_fail_closed_on_missing_routine_schema() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
+    let org_id = OrgId::new(org.tenant_id);
+    let db_id = db.db_id;
     let auth = try_auth_lookup(org, db, role).map_err(to_err)?.identity;
     let mut sess = support::MockSession::new(Rc::clone(&engine), auth);
     let abort = AbortSource::new();
@@ -70,8 +72,8 @@ fn sys_host_builders_fail_closed_on_missing_routine_schema() -> TestResult {
     engine
       .tier2
       .register_function(
-        org,
-        db,
+        org_id,
+        db_id,
         "CREATE FUNCTION missing_s.ghost_fn(x int4) RETURNS int4 LANGUAGE plpgsql AS $$ BEGIN RETURN x + 1; END $$",
         false,
       )

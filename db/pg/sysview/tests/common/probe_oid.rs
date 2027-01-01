@@ -68,10 +68,6 @@ impl ProbeSource {
       .copied()
       .unwrap_or(0)
   }
-
-  pub fn set_epoch(&self, db: DatabaseId, epoch: u64) {
-    self.epoch_by_db.borrow_mut().insert(db.get(), epoch);
-  }
 }
 
 impl MetaSource for ProbeSource {

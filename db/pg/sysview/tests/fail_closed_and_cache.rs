@@ -10,7 +10,7 @@ use anydb_catalog::{
   IndexMeta, ReplicaIdentity, TableMeta,
 };
 use anydb_pg_sysview::{
-  ANYDB_SCHEMA_ID, Error, Lookup, MetaSource, SessionAuth, SnapshotSource, SysContext, SysFuncEval,
+  ANYDB_SCHEMA_ID, Error, Lookup, SessionAuth, SnapshotSource, SysContext, SysFuncEval,
   VirtualSysTableScan, relation_in,
 };
 use anydb_plan::{ForeignKey, SchemaMeta, TableSnapshot, ViewColumn, ViewMeta};

@@ -324,6 +324,10 @@ fn pg3_02_pg_class_limit_10_skips_full_db_and_subsystem_oid_scans() {
   assert_eq!(probe.counters.enum_at_calls.get(), 0);
 }
 
+fn set_epoch(probe: &ProbeSource, db: DatabaseId, epoch: u64) {
+  probe.epoch_by_db.borrow_mut().insert(db.get(), epoch);
+}
+
 #[test]
 fn pg3_02_multi_db_isolation_keeps_other_db_cache_and_oids_stable() {
   let raw = SnapshotSource::new(
@@ -335,8 +339,8 @@ fn pg3_02_multi_db_isolation_keeps_other_db_cache_and_oids_stable() {
     Vec::new(),
   );
   let probe = ProbeSource::new(raw);
-  probe.set_epoch(DatabaseId::new(1), 1);
-  probe.set_epoch(DatabaseId::new(2), 1);
+  set_epoch(&probe, DatabaseId::new(1), 1);
+  set_epoch(&probe, DatabaseId::new(2), 1);
   let ctx = org_admin_ctx();
 
   let collect_db2_oids = |src: &ProbeSource| -> Vec<i64> {
@@ -378,7 +382,7 @@ fn pg3_02_multi_db_isolation_keeps_other_db_cache_and_oids_stable() {
       inner.push_table(rich_table(1, extra_id, &format!("extra_{extra_id}"), true));
     }
   }
-  probe.set_epoch(DatabaseId::new(1), 2);
+  set_epoch(&probe, DatabaseId::new(1), 2);
   probe.reset_counters();
 
   let attrdef_oid = u32::try_from(before_db2[0]).expect("u32 oid");
@@ -394,7 +398,7 @@ fn pg3_02_multi_db_isolation_keeps_other_db_cache_and_oids_stable() {
   );
   assert_eq!(probe.counters.table_by_oid_calls.get(), 1);
 
-  probe.set_epoch(DatabaseId::new(2), 2);
+  set_epoch(&probe, DatabaseId::new(2), 2);
   let after_db2 = collect_db2_oids(&probe);
   assert_eq!(after_db2, before_db2);
 }
