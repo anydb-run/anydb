@@ -104,7 +104,9 @@ impl<
     bref: Option<&anydb_obj_s3::BlobRef>,
     vctx: Option<(u64, &str, u64)>,
   ) -> S3Result<()> {
-    let (orphan, dec_delta) = self.dec_blob_ref_for_version_in_txn(txn, fences, bref, vctx).await?;
+    let (orphan, dec_delta) = self
+      .dec_blob_ref_for_version_in_txn(txn, fences, bref, vctx)
+      .await?;
     acc.1.merge(dec_delta);
     if let Some(ok) = orphan {
       acc.0.push(ok);
@@ -184,7 +186,15 @@ impl<
           deleted_size = ver.size_byte;
         }
         let vctx = Some((spec.bucket_id, spec.key, vm.seq));
-        self.dec_blob_push_orphan(txn, fences, (orphan_li, &mut stat_delta), ver.blob_ref.as_ref(), vctx).await?;
+        self
+          .dec_blob_push_orphan(
+            txn,
+            fences,
+            (orphan_li, &mut stat_delta),
+            ver.blob_ref.as_ref(),
+            vctx,
+          )
+          .await?;
         txn.delete(vk)?;
       }
       fences.push(kv, &vlk)?;
@@ -194,10 +204,13 @@ impl<
       txn.delete(vm_key)?;
 
       if was_latest {
-        self.promote_or_clear_current(txn, fences, vcache, &spec, true).await?;
+        self
+          .promote_or_clear_current(txn, fences, vcache, &spec, true)
+          .await?;
       }
 
-      let event_vid = (!vm.is_null_version() || spec.versioning != BucketVersioningState::Unversioned)
+      let event_vid = (!vm.is_null_version()
+        || spec.versioning != BucketVersioningState::Unversioned)
         .then_some(deleted_vid.as_str());
       self.stage_delete_event(txn, fences, &spec, ("delete", deleted_size, event_vid))?;
       let delta = if vm.is_delete_marker() {
@@ -253,10 +266,24 @@ impl<
             delta = usage_del_delta(spec.key, old_ver.size_byte);
           }
           let vctx = Some((spec.bucket_id, spec.key, old_vm.seq));
-          self.dec_blob_push_orphan(txn, fences, (orphan_li, &mut stat_delta), old_ver.blob_ref.as_ref(), vctx).await?;
+          self
+            .dec_blob_push_orphan(
+              txn,
+              fences,
+              (orphan_li, &mut stat_delta),
+              old_ver.blob_ref.as_ref(),
+              vctx,
+            )
+            .await?;
         }
         txn.delete(old_vk)?;
-        let old_vlk = version_list_key(spec.bucket_id, spec.key, old_vm.hlc_ms, old_vm.hlc_logical, old_vm.seq);
+        let old_vlk = version_list_key(
+          spec.bucket_id,
+          spec.key,
+          old_vm.hlc_ms,
+          old_vm.hlc_logical,
+          old_vm.seq,
+        );
         fences.push(kv, &old_vlk)?;
         txn.delete(old_vlk.clone())?;
         vcache.mark_deleted(spec.key, old_vlk);
@@ -289,14 +316,34 @@ impl<
           enforce_delete_lock(spec.bypass_governance, ex.as_ref(), spec.now)?;
           delta = usage_del_delta(spec.key, cur.size_byte);
           let vctx = Some((spec.bucket_id, spec.key, cur.version_seq));
-          self.dec_blob_push_orphan(txn, fences, (orphan_li, &mut stat_delta), cur.blob_ref.as_ref(), vctx).await?;
-          let old_vlk = version_list_key(spec.bucket_id, spec.key, cur_hlc, cur.hlc_logical, cur.version_seq);
+          self
+            .dec_blob_push_orphan(
+              txn,
+              fences,
+              (orphan_li, &mut stat_delta),
+              cur.blob_ref.as_ref(),
+              vctx,
+            )
+            .await?;
+          let old_vlk = version_list_key(
+            spec.bucket_id,
+            spec.key,
+            cur_hlc,
+            cur.hlc_logical,
+            cur.version_seq,
+          );
           fences.push(kv, &old_vlk)?;
           txn.delete(old_vlk.clone())?;
           vcache.mark_deleted(spec.key, old_vlk);
         }
       } else if spec.versioning == BucketVersioningState::Enabled {
-        let pvk = object_version_key(spec.bucket_id, spec.key, cur_hlc, cur.hlc_logical, cur.version_seq);
+        let pvk = object_version_key(
+          spec.bucket_id,
+          spec.key,
+          cur_hlc,
+          cur.hlc_logical,
+          cur.version_seq,
+        );
         let cur_unv_ex = if inline_extra {
           let ex: ObjectExtraMeta = icode::decode(&cur.http_meta_raw).map_err(|_| dec_ex_err())?;
           (ex.stored_version(cur.updated_ms, cur.version_seq) == StoredVersionId::Unversioned)
@@ -336,7 +383,8 @@ impl<
           && !cur.inline_data.is_empty()
           && let Some(pvraw) = txn.get(&pvk, None).await?
         {
-          let mut prev_ver: ObjectVersionRecord = icode::decode(&pvraw).map_err(|_| dec_ver_err())?;
+          let mut prev_ver: ObjectVersionRecord =
+            icode::decode(&pvraw).map_err(|_| dec_ver_err())?;
           if prev_ver.inline_data.is_empty() {
             prev_ver.inline_data = cur.inline_data;
             prev_ver.is_current = false;
@@ -393,7 +441,12 @@ impl<
     let dm_vm_key = version_meta_key(spec.bucket_id, spec.key, &dm_vid);
     fences.push(kv, &dm_vm_key)?;
     txn.put(dm_vm_key, icode::encode(&dm_vm))?;
-    self.stage_delete_event(txn, fences, &spec, ("delete_marker_created", 0, Some(&dm_vid)))?;
+    self.stage_delete_event(
+      txn,
+      fences,
+      &spec,
+      ("delete_marker_created", 0, Some(&dm_vid)),
+    )?;
     Ok(DeleteOutcome {
       delete_marker: true,
       delete_marker_version_id: Some(dm_vid),
@@ -490,7 +543,10 @@ impl<
     let mut orphan_li = Vec::new();
     let lock_key = bucket_lifecycle_lock_key(res.resource_id);
     for attempt in 0..16_usize {
-      let Some(mut txn) = self.begin_checked_delete_txn(session, &res, &lock_key, attempt).await? else {
+      let Some(mut txn) = self
+        .begin_checked_delete_txn(session, &res, &lock_key, attempt)
+        .await?
+      else {
         continue;
       };
       let (mut fences, mut vcache) = (FenceSet::default(), BatchVersionCache::default());
@@ -516,7 +572,10 @@ impl<
         }
       };
       let had_fences = !fences.is_empty();
-      match self.commit_delete_txn(txn, &fences, &mut orphan_li, attempt).await? {
+      match self
+        .commit_delete_txn(txn, &fences, &mut orphan_li, attempt)
+        .await?
+      {
         Some(ver) => {
           self.record_delete_usage(session.tenant_id, &res, ver, outcome.delta, now);
           self.apply_obj_stat_delta(outcome.stat_delta).await;
@@ -636,11 +695,13 @@ impl<
             .await
           {
             Ok(outcome) => {
-              total_delta.logical_bytes =
-                total_delta.logical_bytes.saturating_add(outcome.delta.logical_bytes);
+              total_delta.logical_bytes = total_delta
+                .logical_bytes
+                .saturating_add(outcome.delta.logical_bytes);
               total_delta.obj_cnt = total_delta.obj_cnt.saturating_add(outcome.delta.obj_cnt);
-              total_delta.meta_bytes =
-                total_delta.meta_bytes.saturating_add(outcome.delta.meta_bytes);
+              total_delta.meta_bytes = total_delta
+                .meta_bytes
+                .saturating_add(outcome.delta.meta_bytes);
               total_stat_delta.merge(outcome.stat_delta);
               deleted_li.push(DeletedXmlEntry {
                 key: target.key.clone(),

@@ -134,7 +134,9 @@ impl KvStore for SnapshotProbeKv {
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     if self.is_watched_cur(key) {
-      self.cur_get_cnt.set(self.cur_get_cnt.get().saturating_add(1));
+      self
+        .cur_get_cnt
+        .set(self.cur_get_cnt.get().saturating_add(1));
     } else if self.is_watched_ex(key) {
       self.ex_get_cnt.set(self.ex_get_cnt.get().saturating_add(1));
     }
@@ -349,7 +351,11 @@ impl Harness {
   fn assert_inline_single_get(&self, label: &str) {
     assert!(self.kv.cur_get_cnt.get() > 0, "{label}: no cur get()");
     assert_eq!(self.kv.ex_get_cnt.get(), 0, "{label}: unexpected ex get()");
-    assert_eq!(self.kv.pair_batch_cnt.get(), 0, "{label}: unexpected ex batch_get()");
+    assert_eq!(
+      self.kv.pair_batch_cnt.get(),
+      0,
+      "{label}: unexpected ex batch_get()"
+    );
   }
 
   fn assert_batch_only(&self, label: &str) {
@@ -360,7 +366,13 @@ impl Harness {
   async fn demote_to_legacy_dual_key(&self, bid: u64, key: &str) -> (Vec<u8>, Vec<u8>) {
     let cur_key = object_current_key(bid, key);
     let ex_key = extra_meta_key(bid, key);
-    let raw = self.kv.inner.get(&cur_key, None, None).await.expect("get cur").expect("cur");
+    let raw = self
+      .kv
+      .inner
+      .get(&cur_key, None, None)
+      .await
+      .expect("get cur")
+      .expect("cur");
     let mut cur: ObjectCurrentRecord = icode::decode(&raw).expect("decode cur");
     cur.flags &= !ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA;
     let ex_raw = core::mem::take(&mut cur.http_meta_raw);
@@ -775,9 +787,23 @@ async fn st1_23_cross_shard_low_ts_late_arrival_comparison() {
         assert!(resp.status >= 500, "{tag} unpinned status={}", resp.status);
       }
       let latest = h.call("GET", &path, &[], b"").await;
-      check_body(&latest, &format!("{tag}/{mtag} latest"), &b_ver, false, None);
-      let legacy_ex = h.kv.inner.get(&extra_meta_key(bid, &key), None, None).await.expect("check ex");
-      assert!(legacy_ex.is_none(), "{tag}/{mtag}: overwriting legacy object must delete extra_meta_key");
+      check_body(
+        &latest,
+        &format!("{tag}/{mtag} latest"),
+        &b_ver,
+        false,
+        None,
+      );
+      let legacy_ex = h
+        .kv
+        .inner
+        .get(&extra_meta_key(bid, &key), None, None)
+        .await
+        .expect("check ex");
+      assert!(
+        legacy_ex.is_none(),
+        "{tag}/{mtag}: overwriting legacy object must delete extra_meta_key"
+      );
       h.assert_batch_only(&format!("{tag}/{mtag}"));
     }
   }

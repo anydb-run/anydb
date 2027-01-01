@@ -147,7 +147,8 @@ async fn wave3_unversioned_to_suspended_delete_batch_and_null_vid_cleanup() {
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_EXTRA_META, bid).await, 0);
   assert_eq!(scan_global_sub_cnt(&kv, OBJ_BLOB_ENTRY).await, 3);
   assert_eq!(
-    obj.list_page(&ListPageReq::prefix("", 64))
+    obj
+      .list_page(&ListPageReq::prefix("", 64))
       .await
       .expect("list blobs")
       .item_li
@@ -259,7 +260,8 @@ async fn wave3_unversioned_to_suspended_delete_batch_and_null_vid_cleanup() {
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_OBJECT_CURRENT, bid).await, 0);
   assert_eq!(scan_global_sub_cnt(&kv, OBJ_BLOB_ENTRY).await, 0);
   assert_eq!(
-    obj.list_page(&ListPageReq::prefix("", 64))
+    obj
+      .list_page(&ListPageReq::prefix("", 64))
       .await
       .expect("list blobs empty")
       .item_li
@@ -354,7 +356,8 @@ async fn wave3_unversioned_to_suspended_lifecycle_expiration_reclaims_pack_and_s
   );
   assert_eq!(scan_global_sub_cnt(&kv, OBJ_BLOB_ENTRY).await, 2);
   assert_eq!(
-    obj.list_page(&ListPageReq::prefix("", 64))
+    obj
+      .list_page(&ListPageReq::prefix("", 64))
       .await
       .expect("list before lc")
       .item_li
@@ -386,24 +389,33 @@ async fn wave3_unversioned_to_suspended_lifecycle_expiration_reclaims_pack_and_s
     </Rule>
   </LifecycleConfiguration>"#;
   assert_eq!(
-    send_signed(
-      (addr, &host),
-      "PUT",
-      "/tr-lc?lifecycle",
-      creds,
-      &[],
-      lc_xml
-    )
-    .await
-    .status,
+    send_signed((addr, &host), "PUT", "/tr-lc?lifecycle", creds, &[], lc_xml)
+      .await
+      .status,
     200
   );
 
   let mut both_expired = false;
   for _ in 0..50 {
     sleep(Duration::from_millis(20)).await;
-    let r1 = send_signed((addr, &host), "GET", "/tr-lc/logs/pack.bin", creds, &[], b"").await;
-    let r2 = send_signed((addr, &host), "GET", "/tr-lc/logs/strip.bin", creds, &[], b"").await;
+    let r1 = send_signed(
+      (addr, &host),
+      "GET",
+      "/tr-lc/logs/pack.bin",
+      creds,
+      &[],
+      b"",
+    )
+    .await;
+    let r2 = send_signed(
+      (addr, &host),
+      "GET",
+      "/tr-lc/logs/strip.bin",
+      creds,
+      &[],
+      b"",
+    )
+    .await;
     let obj_empty = obj
       .list_page(&ListPageReq::prefix("", 64))
       .await
@@ -433,7 +445,8 @@ async fn wave3_unversioned_to_suspended_lifecycle_expiration_reclaims_pack_and_s
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_PACK_BACKREF, bid).await, 0);
   assert_eq!(scan_global_sub_cnt(&kv, OBJ_PACK_OBJ_REF).await, 0);
   assert_eq!(
-    obj.list_page(&ListPageReq::prefix("", 64))
+    obj
+      .list_page(&ListPageReq::prefix("", 64))
       .await
       .expect("list after lc")
       .item_li
@@ -556,7 +569,7 @@ async fn wave3_unversioned_to_enabled_delete_null_alone_locked_and_after_overwri
       "/tr-en/null-only.bin?versionId=null",
       creds,
       &[],
-      b""
+      b"",
     )
     .await,
     403,
@@ -691,7 +704,8 @@ async fn wave3_unversioned_to_enabled_delete_null_alone_locked_and_after_overwri
   assert_eq!(scan_global_sub_cnt(&kv, OBJ_BLOB_ENTRY).await, 0);
   assert_eq!(scan_global_sub_cnt(&kv, OBJ_PACK_CATALOG).await, 0);
   assert_eq!(
-    obj.list_page(&ListPageReq::prefix("", 64))
+    obj
+      .list_page(&ListPageReq::prefix("", 64))
       .await
       .expect("no pack blobs left")
       .item_li

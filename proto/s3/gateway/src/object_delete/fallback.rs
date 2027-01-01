@@ -79,8 +79,9 @@ impl<
       }
     }
     if let Some(row) = next_row.filter(|r| !r.is_dm) {
-      if let Some((next_ver, mut next_vm)) =
-        self.load_promoted_version(txn, spec.bucket_id, spec.key, &row).await?
+      if let Some((next_ver, mut next_vm)) = self
+        .load_promoted_version(txn, spec.bucket_id, spec.key, &row)
+        .await?
       {
         let next_extra = next_vm.take_hydrated_extra();
         let mut promoted = ObjectCurrentRecord::from_version(next_vm.seq, next_vm.hlc_ms, next_ver);
@@ -133,7 +134,13 @@ impl<
     let mut stat_delta = ObjStatDelta::default();
     let vctx = Some((spec.bucket_id, spec.key, cur.version_seq));
     self
-      .dec_blob_push_orphan(txn, fences, (orphan_li, &mut stat_delta), cur.blob_ref.as_ref(), vctx)
+      .dec_blob_push_orphan(
+        txn,
+        fences,
+        (orphan_li, &mut stat_delta),
+        cur.blob_ref.as_ref(),
+        vctx,
+      )
       .await?;
     if !inline_extra && ex.is_some() {
       fences.push(kv, &ex_key)?;
@@ -159,7 +166,13 @@ impl<
         deleted_vl = true;
       }
     }
-    let cur_vlk = version_list_key(spec.bucket_id, spec.key, cur_hlc_ms(&cur), cur.hlc_logical, cur.version_seq);
+    let cur_vlk = version_list_key(
+      spec.bucket_id,
+      spec.key,
+      cur_hlc_ms(&cur),
+      cur.hlc_logical,
+      cur.version_seq,
+    );
     let was_latest = if spec.versioning == BucketVersioningState::Unversioned {
       true
     } else {

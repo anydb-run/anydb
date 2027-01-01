@@ -16,9 +16,9 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
     OBJ_VERSION_LIST, ObjectVersionMeta, S3Store, StoredVersionId, VersionListEntry,
-    common_prefix_past_cursor, decode_version_list_parts, format_etag_bytes,
-    intersect_list_bounds, parse_version_id, version_list_bucket_range, version_list_key,
-    version_list_object_range, version_list_prefix_bounds, version_meta_key,
+    common_prefix_past_cursor, decode_version_list_parts, format_etag_bytes, intersect_list_bounds,
+    parse_version_id, version_list_bucket_range, version_list_key, version_list_object_range,
+    version_list_prefix_bounds, version_meta_key,
   },
   policy_eval::CallerSession,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -481,12 +481,10 @@ impl<
             } else if let Some((cur, ex_opt)) = self.load_current_object(bucket_id, km).await? {
               let is_unversioned = match ex_opt.as_ref() {
                 Some(ex) => {
-                  ex.stored_version(cur.updated_ms, cur.version_seq)
-                    == StoredVersionId::Unversioned
+                  ex.stored_version(cur.updated_ms, cur.version_seq) == StoredVersionId::Unversioned
                 }
                 None => {
-                  self.load_versioning_state(bucket_id).await?
-                    == BucketVersioningState::Unversioned
+                  self.load_versioning_state(bucket_id).await? == BucketVersioningState::Unversioned
                 }
               };
               if !is_unversioned {

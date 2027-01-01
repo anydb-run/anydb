@@ -69,7 +69,11 @@ fn is_intent_key(key: &[u8]) -> bool {
 fn is_publish_put(key: &[u8]) -> bool {
   matches!(
     key,
-    [OBJ_PREFIX, OBJ_OBJECT_CURRENT | OBJ_EXTRA_META | OBJ_MP_PART, ..]
+    [
+      OBJ_PREFIX,
+      OBJ_OBJECT_CURRENT | OBJ_EXTRA_META | OBJ_MP_PART,
+      ..
+    ]
   )
 }
 

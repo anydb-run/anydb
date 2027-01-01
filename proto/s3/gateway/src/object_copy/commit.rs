@@ -144,11 +144,9 @@ impl<
           continue;
         }
       };
-      if let Err(err) = check_current_write_preconditions(
-        prev_dst.as_ref(),
-        spec.dst_if_match,
-        spec.dst_if_none,
-      ) {
+      if let Err(err) =
+        check_current_write_preconditions(prev_dst.as_ref(), spec.dst_if_match, spec.dst_if_none)
+      {
         let _ = txn.rollback().await;
         return Err(err);
       }

@@ -11,7 +11,10 @@ use anydb_mock_kv::{MemKvStore, MemKvTxn};
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_s3::{
   ObjectCurrentRecord, S3BucketAdapter,
-  key::{OBJ_OBJECT_CURRENT, OBJ_PREFIX, cleanup_bucket_key, decode_cleanup_bucket_key, object_current_key},
+  key::{
+    OBJ_OBJECT_CURRENT, OBJ_PREFIX, cleanup_bucket_key, decode_cleanup_bucket_key,
+    object_current_key,
+  },
 };
 use anydb_s3_gateway::{
   S3Store,

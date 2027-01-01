@@ -64,8 +64,7 @@ async fn unversioned_two_key_writes_and_overwrite_cleans_version_list() {
   let kv = MemKvStore::new();
   let obj = MemObjStore::new();
   let plane = init_plane(kv.clone()).await;
-  let (tid, _sess, ak, sk) =
-    setup_tenant_owner(&plane, "w3-u2k", "w3u2k", b"w3-u2k-secret").await;
+  let (tid, _sess, ak, sk) = setup_tenant_owner(&plane, "w3-u2k", "w3u2k", b"w3-u2k-secret").await;
   let (addr, host, stop, srv) = start_gateway_with_obj(kv.clone(), obj.clone(), None).await;
   let creds = (ak.as_str(), sk.as_slice());
 
@@ -90,13 +89,29 @@ async fn unversioned_two_key_writes_and_overwrite_cleans_version_list() {
     ("pk.bin", pack_v1.as_slice()),
     ("st.bin", strip_v1.as_slice()),
   ] {
-    let r = send_signed((addr, &host), "PUT", &format!("/u2k-bkt/{name}"), creds, &[], body).await;
+    let r = send_signed(
+      (addr, &host),
+      "PUT",
+      &format!("/u2k-bkt/{name}"),
+      creds,
+      &[],
+      body,
+    )
+    .await;
     assert_eq!(r.status, 200);
     assert!(r.header("x-amz-version-id").is_none());
   }
 
   // Multipart upload in unversioned bucket also writes only 0x10 + 0x36.
-  let init = send_signed((addr, &host), "POST", "/u2k-bkt/mp.bin?uploads", creds, &[], b"").await;
+  let init = send_signed(
+    (addr, &host),
+    "POST",
+    "/u2k-bkt/mp.bin?uploads",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(init.status, 200);
   let uid = xml_tag(init.body_str(), "UploadId").expect("uid");
   let part_body = vec![0x44_u8; 20 * 1024];
@@ -149,33 +164,74 @@ async fn unversioned_two_key_writes_and_overwrite_cleans_version_list() {
   let inline_v2 = b"inline-v2".to_vec();
   let pack_v2 = vec![0x55_u8; 24 * 1024];
   assert_eq!(
-    send_signed((addr, &host), "PUT", "/u2k-bkt/in.bin", creds, &[], &inline_v2)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/u2k-bkt/in.bin",
+      creds,
+      &[],
+      &inline_v2
+    )
+    .await
+    .status,
     200
   );
   assert_eq!(
-    send_signed((addr, &host), "PUT", "/u2k-bkt/pk.bin", creds, &[], &pack_v2)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/u2k-bkt/pk.bin",
+      creds,
+      &[],
+      &pack_v2
+    )
+    .await
+    .status,
     200
   );
-  for (name, expected) in [("in.bin", inline_v2.as_slice()), ("pk.bin", pack_v2.as_slice())] {
+  for (name, expected) in [
+    ("in.bin", inline_v2.as_slice()),
+    ("pk.bin", pack_v2.as_slice()),
+  ] {
     let (vs, ve) = version_list_object_range(bid, name);
     let rows = kv
       .scan(&KeyRange::forward(vs, ve, 16), None, None)
       .await
       .expect("scan vl");
-    assert_eq!(rows.len(), 1, "{name} must have exactly one 0x36 row after overwrite");
-    let got = send_signed((addr, &host), "GET", &format!("/u2k-bkt/{name}"), creds, &[], b"").await;
+    assert_eq!(
+      rows.len(),
+      1,
+      "{name} must have exactly one 0x36 row after overwrite"
+    );
+    let got = send_signed(
+      (addr, &host),
+      "GET",
+      &format!("/u2k-bkt/{name}"),
+      creds,
+      &[],
+      b"",
+    )
+    .await;
     assert_eq!(got.status, 200);
     assert_eq!(got.body, expected);
   }
-  let list_v2 = send_signed((addr, &host), "GET", "/u2k-bkt?list-type=2", creds, &[], b"").await;
+  let list_v2 = send_signed(
+    (addr, &host),
+    "GET",
+    "/u2k-bkt?list-type=2",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(list_v2.status, 200);
   assert_eq!(list_v2.body_str().matches("<Contents>").count(), 4);
   assert!(list_v2.body_str().contains("<Size>9</Size>"));
-  assert!(list_v2.body_str().contains(&format!("<Size>{}</Size>", pack_v2.len())));
+  assert!(
+    list_v2
+      .body_str()
+      .contains(&format!("<Size>{}</Size>", pack_v2.len()))
+  );
 
   // Suspended versioning still skips 0x30 while keeping 0x11 and 0x35.
   assert_eq!(
@@ -198,9 +254,16 @@ async fn unversioned_two_key_writes_and_overwrite_cleans_version_list() {
     200
   );
   assert_eq!(
-    send_signed((addr, &host), "PUT", "/sus-bkt/s.txt", creds, &[], b"sus-v1")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/sus-bkt/s.txt",
+      creds,
+      &[],
+      b"sus-v1"
+    )
+    .await
+    .status,
     200
   );
   let sbid = plane
@@ -222,8 +285,7 @@ async fn dual_mode_legacy_fallback_and_overwrite_cleanup() {
   let kv = MemKvStore::new();
   let obj = MemObjStore::new();
   let plane = init_plane(kv.clone()).await;
-  let (tid, _sess, ak, sk) =
-    setup_tenant_owner(&plane, "w3-leg", "w3leg", b"w3-leg-secret").await;
+  let (tid, _sess, ak, sk) = setup_tenant_owner(&plane, "w3-leg", "w3leg", b"w3-leg-secret").await;
   let (addr, host, stop, srv) = start_gateway_with_obj(kv.clone(), obj.clone(), None).await;
   let creds = (ak.as_str(), sk.as_slice());
 
@@ -310,7 +372,12 @@ async fn dual_mode_legacy_fallback_and_overwrite_cleanup() {
   vm.set_stripped_extra(ex.clone());
 
   put_kv_row(&kv, blob_entry_key(blob_id), icode::encode(&entry)).await;
-  put_kv_row(&kv, object_current_key(bid, "legacy.bin"), icode::encode(&cur)).await;
+  put_kv_row(
+    &kv,
+    object_current_key(bid, "legacy.bin"),
+    icode::encode(&cur),
+  )
+  .await;
   put_kv_row(&kv, extra_meta_key(bid, "legacy.bin"), icode::encode(&ex)).await;
   put_kv_row(
     &kv,
@@ -318,8 +385,18 @@ async fn dual_mode_legacy_fallback_and_overwrite_cleanup() {
     icode::encode(&ver),
   )
   .await;
-  put_kv_row(&kv, version_list_key(bid, "legacy.bin", hlc_ms, 0, seq), icode::encode(&vl)).await;
-  put_kv_row(&kv, version_meta_key(bid, "legacy.bin", "null"), icode::encode(&vm)).await;
+  put_kv_row(
+    &kv,
+    version_list_key(bid, "legacy.bin", hlc_ms, 0, seq),
+    icode::encode(&vl),
+  )
+  .await;
+  put_kv_row(
+    &kv,
+    version_meta_key(bid, "legacy.bin", "null"),
+    icode::encode(&vm),
+  )
+  .await;
 
   // Legacy inline object without 0x30 row must remain readable via validate_current_extra_pair.
   let leg_in_body = b"legacy-inline-no-extra".to_vec();
@@ -341,7 +418,12 @@ async fn dual_mode_legacy_fallback_and_overwrite_cleanup() {
     etag: leg_in_etag,
     multipart_parts: 0,
   };
-  put_kv_row(&kv, object_current_key(bid, "leg-in.txt"), icode::encode(&leg_in_cur)).await;
+  put_kv_row(
+    &kv,
+    object_current_key(bid, "leg-in.txt"),
+    icode::encode(&leg_in_cur),
+  )
+  .await;
   put_kv_row(
     &kv,
     version_list_key(bid, "leg-in.txt", hlc_ms + 1, 0, 43),
@@ -376,9 +458,16 @@ async fn dual_mode_legacy_fallback_and_overwrite_cleanup() {
 
   // Overwriting legacy 5-key object cleans up 0x30, 0x11, 0x35, and old 0x36.
   assert_eq!(
-    send_signed((addr, &host), "PUT", "/leg-bkt/legacy.bin", creds, &[], b"new-inline")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/leg-bkt/legacy.bin",
+      creds,
+      &[],
+      b"new-inline"
+    )
+    .await
+    .status,
     200
   );
   assert!(
@@ -394,16 +483,24 @@ async fn dual_mode_legacy_fallback_and_overwrite_cleanup() {
       .is_none()
   );
   assert!(
-    kv.get(&object_version_key(bid, "legacy.bin", hlc_ms, 0, seq), None, None)
-      .await
-      .expect("get vk")
-      .is_none()
+    kv.get(
+      &object_version_key(bid, "legacy.bin", hlc_ms, 0, seq),
+      None,
+      None
+    )
+    .await
+    .expect("get vk")
+    .is_none()
   );
   assert!(
-    kv.get(&version_list_key(bid, "legacy.bin", hlc_ms, 0, seq), None, None)
-      .await
-      .expect("get old vl")
-      .is_none()
+    kv.get(
+      &version_list_key(bid, "legacy.bin", hlc_ms, 0, seq),
+      None,
+      None
+    )
+    .await
+    .expect("get old vl")
+    .is_none()
   );
   assert_eq!(
     send_signed((addr, &host), "GET", "/leg-bkt/legacy.bin", creds, &[], b"")
@@ -421,8 +518,7 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
   let kv = MemKvStore::new();
   let obj = MemObjStore::new();
   let plane = init_plane(kv.clone()).await;
-  let (tid, session, ak, sk) =
-    setup_tenant_owner(&plane, "w3-bs", "w3bs", b"w3-bs-secret").await;
+  let (tid, session, ak, sk) = setup_tenant_owner(&plane, "w3-bs", "w3bs", b"w3-bs-secret").await;
   let (addr, host, stop, srv) = start_gateway_with_obj(kv.clone(), obj.clone(), None).await;
   let creds = (ak.as_str(), sk.as_slice());
 
@@ -441,19 +537,41 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
 
   // 1. Tagging on 2-key unversioned object updates inline http_meta_raw without NoSuchKey.
   assert_eq!(
-    send_signed((addr, &host), "PUT", "/bs-bkt/a-tag.txt", creds, &[], b"tag-body")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/bs-bkt/a-tag.txt",
+      creds,
+      &[],
+      b"tag-body"
+    )
+    .await
+    .status,
     200
   );
   let tag_xml = b"<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Tagging>";
   assert_eq!(
-    send_signed((addr, &host), "PUT", "/bs-bkt/a-tag.txt?tagging", creds, &[], tag_xml)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/bs-bkt/a-tag.txt?tagging",
+      creds,
+      &[],
+      tag_xml
+    )
+    .await
+    .status,
     200
   );
-  let got_tag = send_signed((addr, &host), "GET", "/bs-bkt/a-tag.txt?tagging", creds, &[], b"").await;
+  let got_tag = send_signed(
+    (addr, &host),
+    "GET",
+    "/bs-bkt/a-tag.txt?tagging",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
   assert_eq!(got_tag.status, 200);
   assert!(got_tag.body_str().contains("<Value>v</Value>"));
   assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_EXTRA_META, bid).await, 0);
@@ -461,9 +579,16 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
 
   // 2. ?versionId=null read and ListObjectVersions ?version-id-marker=null fallback to cur_key.
   assert_eq!(
-    send_signed((addr, &host), "PUT", "/bs-bkt/b-next.txt", creds, &[], b"next-body")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/bs-bkt/b-next.txt",
+      creds,
+      &[],
+      b"next-body"
+    )
+    .await
+    .status,
     200
   );
   let get_null = send_signed(
@@ -494,9 +619,16 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
   // 3. DELETE ?versionId=null on unversioned 2-key object deletes 0x10, 0x36, and releases pack catalog.
   let pack_body = vec![0x66_u8; 32 * 1024];
   assert_eq!(
-    send_signed((addr, &host), "PUT", "/bs-bkt/del-null.bin", creds, &[], &pack_body)
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/bs-bkt/del-null.bin",
+      creds,
+      &[],
+      &pack_body
+    )
+    .await
+    .status,
     200
   );
   let del_null = send_signed(
@@ -555,9 +687,16 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
     200
   );
   assert_eq!(
-    send_signed((addr, &host), "PUT", "/tr-bkt/k.txt", creds, &[], b"pre-ver-null")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/tr-bkt/k.txt",
+      creds,
+      &[],
+      b"pre-ver-null"
+    )
+    .await
+    .status,
     200
   );
   assert_eq!(
@@ -574,9 +713,16 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
     200
   );
   assert_eq!(
-    send_signed((addr, &host), "PUT", "/tr-bkt/k.txt", creds, &[], b"enabled-v2")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/tr-bkt/k.txt",
+      creds,
+      &[],
+      b"enabled-v2"
+    )
+    .await
+    .status,
     200
   );
   let read_old = send_signed(
@@ -599,9 +745,16 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
     200
   );
   assert_eq!(
-    send_signed((addr, &host), "PUT", "/lock-inline/held.txt", creds, &[], b"locked")
-      .await
-      .status,
+    send_signed(
+      (addr, &host),
+      "PUT",
+      "/lock-inline/held.txt",
+      creds,
+      &[],
+      b"locked"
+    )
+    .await
+    .status,
     200
   );
   let lres = plane
@@ -610,10 +763,9 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
     .expect("res")
     .expect("lock-inline");
   let lkey = object_current_key(lres.resource_id, "held.txt");
-  let mut lcur: ObjectCurrentRecord = icode::decode(
-    &kv.get(&lkey, None, None).await.expect("get").expect("cur"),
-  )
-  .expect("decode cur");
+  let mut lcur: ObjectCurrentRecord =
+    icode::decode(&kv.get(&lkey, None, None).await.expect("get").expect("cur"))
+      .expect("decode cur");
   let mut lex: ObjectExtraMeta = icode::decode(&lcur.http_meta_raw).expect("decode ex");
   lex.set_lock(ObjectLockMeta {
     retention_mode: RETENTION_COMPLIANCE,
@@ -622,8 +774,14 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
   });
   lcur.http_meta_raw = icode::encode(&lex);
   put_kv_row(&kv, lkey, icode::encode(&lcur)).await;
-  assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_EXTRA_META, lres.resource_id).await, 0);
-  assert_eq!(scan_bucket_sub_cnt(&kv, OBJ_VERSION_META, lres.resource_id).await, 0);
+  assert_eq!(
+    scan_bucket_sub_cnt(&kv, OBJ_EXTRA_META, lres.resource_id).await,
+    0
+  );
+  assert_eq!(
+    scan_bucket_sub_cnt(&kv, OBJ_VERSION_META, lres.resource_id).await,
+    0
+  );
 
   let blobs_before = obj
     .list_page(&ListPageReq::prefix("", 16))
@@ -632,7 +790,12 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
     .item_li
     .len();
   plane
-    .retire_resource(&EngineHub::new(S3BucketAdapter), &session, lres.resource_id, true)
+    .retire_resource(
+      &EngineHub::new(S3BucketAdapter),
+      &session,
+      lres.resource_id,
+      true,
+    )
     .await
     .expect("retire");
   let store = S3Store::new(kv.clone(), obj.clone()).expect("store");
@@ -650,7 +813,12 @@ async fn unversioned_blind_spots_and_retired_inline_lock_verification() {
     1
   );
   assert_eq!(
-    obj.list_page(&ListPageReq::prefix("", 16)).await.expect("list").item_li.len(),
+    obj
+      .list_page(&ListPageReq::prefix("", 16))
+      .await
+      .expect("list")
+      .item_li
+      .len(),
     blobs_before
   );
 
@@ -676,8 +844,5 @@ async fn pack_solo_needle_seals_without_coalesce_delay() {
     }
     other => panic!("solo needle under default 2ms cfg must seal immediately, got {other:?}"),
   }
-  assert_ne!(
-    StoredVersionId::Unversioned,
-    StoredVersionId::Null
-  );
+  assert_ne!(StoredVersionId::Unversioned, StoredVersionId::Null);
 }

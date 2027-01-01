@@ -354,13 +354,8 @@ impl<
           } else {
             pc.updated_ms
           };
-          let old_vlk = version_list_key(
-            bucket_id,
-            key,
-            old_hlc_ms,
-            pc.hlc_logical,
-            pc.version_seq,
-          );
+          let old_vlk =
+            version_list_key(bucket_id, key, old_hlc_ms, pc.hlc_logical, pc.version_seq);
           push_unique_fence(kv, fence_li, &old_vlk)?;
           txn.delete(old_vlk)?;
         }
@@ -411,8 +406,7 @@ impl<
         pc.updated_ms
       };
       let pvk = object_version_key(bucket_id, key, prev_hlc, pc.hlc_logical, pc.version_seq);
-      let prev_unversioned_ex = if (pc.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0
-      {
+      let prev_unversioned_ex = if (pc.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0 {
         let pc_ex: ObjectExtraMeta =
           icode::decode(&pc.http_meta_raw).map_err(|_| internal("corrupt ObjectExtraMeta"))?;
         (pc_ex.stored_version(pc.updated_ms, pc.version_seq) == StoredVersionId::Unversioned)

@@ -182,7 +182,11 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
     )
     .await
     .expect("scan current");
-  assert_eq!(cur_rows.len(), 1, "only keep/live.txt current row may remain");
+  assert_eq!(
+    cur_rows.len(),
+    1,
+    "only keep/live.txt current row may remain"
+  );
   let vl_rows = kv
     .scan(
       &KeyRange::forward(
@@ -195,7 +199,11 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
     )
     .await
     .expect("scan version list");
-  assert_eq!(vl_rows.len(), 1, "only keep/live.txt version-list row may remain");
+  assert_eq!(
+    vl_rows.len(),
+    1,
+    "only keep/live.txt version-list row may remain"
+  );
 
   // 2. NoncurrentVersionExpiration + current-version protection + AbortIncompleteMultipartUpload + ObjectLock.
   assert_eq!(

@@ -100,9 +100,8 @@ impl<
         last_key = pair.key;
         match kind {
           LockScanKind::ObjectCurrent => {
-            let cur: ObjectCurrentRecord = icode::decode(&pair.val).map_err(|_| {
-              S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord")
-            })?;
+            let cur: ObjectCurrentRecord = icode::decode(&pair.val)
+              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
             if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0 {
               let ex: ObjectExtraMeta = icode::decode(&cur.http_meta_raw)
                 .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?;

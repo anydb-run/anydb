@@ -633,7 +633,9 @@ impl<
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
     let caller = CallerSession::signed(session);
-    self.authorize_bucket_action_caller(caller, bucket, action, cap).await
+    self
+      .authorize_bucket_action_caller(caller, bucket, action, cap)
+      .await
   }
 
   pub(crate) async fn authorize_bucket_prefix_caller(
@@ -644,7 +646,13 @@ impl<
     prefix: Option<&str>,
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
-    let target = BucketAuthTarget { bucket, key: None, prefix, actions: &[action], cap };
+    let target = BucketAuthTarget {
+      bucket,
+      key: None,
+      prefix,
+      actions: &[action],
+      cap,
+    };
     self.authorize_bucket_target_actions(caller, target).await
   }
 
@@ -657,7 +665,9 @@ impl<
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
     let caller = CallerSession::signed(session);
-    self.authorize_bucket_prefix_caller(caller, bucket, action, prefix, cap).await
+    self
+      .authorize_bucket_prefix_caller(caller, bucket, action, prefix, cap)
+      .await
   }
 
   pub(crate) async fn authorize_object_caller(
@@ -668,7 +678,13 @@ impl<
     action: &str,
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
-    let target = BucketAuthTarget { bucket, key: Some(key), prefix: None, actions: &[action], cap };
+    let target = BucketAuthTarget {
+      bucket,
+      key: Some(key),
+      prefix: None,
+      actions: &[action],
+      cap,
+    };
     self.authorize_bucket_target_actions(caller, target).await
   }
 
@@ -681,7 +697,9 @@ impl<
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
     let caller = CallerSession::signed(session);
-    self.authorize_object_caller(caller, bucket, key, action, cap).await
+    self
+      .authorize_object_caller(caller, bucket, key, action, cap)
+      .await
   }
 
   /// Best-effort cleanup of unreferenced `ObjStore` keys after transaction commit/abort.

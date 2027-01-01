@@ -393,9 +393,9 @@ impl<
       let mut usage_delta = UsageDeltaSummary::default();
       if versioning == BucketVersioningState::Enabled {
         let pvk = object_version_key(bucket_id, key, prev_hlc, prev_logical, expected_seq);
-        if let Some(cur_ex) = inline_ex
-          .filter(|e| e.stored_version(cur.updated_ms, expected_seq) == StoredVersionId::Unversioned)
-          && txn.get(&pvk, None).await?.is_none()
+        if let Some(cur_ex) = inline_ex.filter(|e| {
+          e.stored_version(cur.updated_ms, expected_seq) == StoredVersionId::Unversioned
+        }) && txn.get(&pvk, None).await?.is_none()
         {
           let prev_ver = ObjectVersionRecord {
             size_byte: cur.size_byte,
@@ -465,12 +465,7 @@ impl<
           }
           let vctx = Some((bucket_id, key, expected_seq));
           let (orphan, dec_delta) = self
-            .dec_blob_ref_for_version_in_txn(
-              &mut txn,
-              &mut fence_li,
-              cur.blob_ref.as_ref(),
-              vctx,
-            )
+            .dec_blob_ref_for_version_in_txn(&mut txn, &mut fence_li, cur.blob_ref.as_ref(), vctx)
             .await?;
           stat_delta.merge(dec_delta);
           if let Some(ok) = orphan {
