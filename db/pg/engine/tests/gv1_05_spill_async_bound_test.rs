@@ -7,6 +7,8 @@ use core::{
   str::from_utf8,
   task::{Context, Poll, Waker},
 };
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::{
   env, error, fs,
   path::{Path, PathBuf},
@@ -30,6 +32,12 @@ use anydb_pg_engine::{
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_trigger::{HostFailure, TransitionSpill};
 use hio::{MockRuntime, Runtime, join, try_spawn_local};
+#[cfg(unix)]
+use hio::{
+  current_driver,
+  proc::{ProcSpawnDriver, SpawnOpt},
+  watch::{ProcExitStatus, wait_proc_exit},
+};
 use hio_exec::sleep;
 use hio_sync::AbortSource;
 
@@ -199,24 +207,26 @@ fn gv1_05_spill_enforces_instance_tenant_and_core_quotas_without_leaks() -> Test
 
 /// Spawns and reaps a trivial helper child so its PID is guaranteed dead and valid.
 #[cfg(unix)]
-fn dead_child_pid() -> Result<u32, Box<dyn error::Error>> {
-  let mut child = process::Command::new("sh")
-    .args(["-c", "exit 0"])
-    .stdin(process::Stdio::null())
-    .stdout(process::Stdio::null())
-    .stderr(process::Stdio::null())
-    .spawn()?;
-  let pid = child.id();
-  let status = child.wait()?;
-  if !status.success() {
-    return Err(format!("dead helper exited with {status}").into());
-  }
-  Ok(pid)
+fn dead_child_pid(rt: &Runtime) -> Result<u32, Box<dyn error::Error>> {
+  rt.block_on(Box::pin(async {
+    let raw_args = [OsStr::new("-c"), OsStr::new("exit 0")];
+    let arg_li = raw_args
+      .iter()
+      .map(|arg| Path::new(arg).into())
+      .collect::<Vec<_>>();
+    let opt = SpawnOpt::new().with_arg_li(&arg_li);
+    let spawned = current_driver().proc_spawn(Path::new("sh").into(), &opt, &[])?;
+    let status = wait_proc_exit(spawned.pid).await?;
+    if status != ProcExitStatus::Exited(0) {
+      return Err(format!("dead helper exited with {status:?}").into());
+    }
+    Ok::<u32, Box<dyn error::Error>>(spawned.pid)
+  }))
 }
 
 /// Returns `0` on platforms where `probe_os_pid` treats only pid `0` as exited.
 #[cfg(not(unix))]
-fn dead_child_pid() -> Result<u32, Box<dyn error::Error>> {
+fn dead_child_pid(_rt: &Runtime) -> Result<u32, Box<dyn error::Error>> {
   Ok(0)
 }
 
@@ -225,7 +235,8 @@ fn gv1_05_startup_sweep_cleans_dead_pid_and_unowned_orphans_preserving_live() ->
   let explicit_dir = TempSpillDir::new("sweep-explicit")?;
   let auto_dir = TempSpillDir::new("sweep-auto")?;
   let count_dir = TempSpillDir::new("sweep-count")?;
-  let dead_pid = dead_child_pid()?;
+  let rt = Runtime::new()?;
+  let dead_pid = dead_child_pid(&rt)?;
   let dead_name_owned = format!("transition-{dead_pid}-ThreadId(1)-1-0.spill");
   let dead_name = dead_name_owned.as_str();
   let stale_same_pid_name = format!(
@@ -245,7 +256,6 @@ fn gv1_05_startup_sweep_cleans_dead_pid_and_unowned_orphans_preserving_live() ->
     b"count-same-pid-orphan",
   )?;
 
-  let rt = Runtime::new()?;
   let (removed_cnt, count_removed, live_payload, auto_orphan_exists) =
     rt.block_on(Box::pin(async {
       // Keep one live segment in `explicit_dir` to ensure orphan sweep preserves live files.
