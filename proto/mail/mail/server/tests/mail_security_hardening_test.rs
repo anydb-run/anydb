@@ -16,7 +16,7 @@ use core::{
   result::Result as StdResult,
   task::{Context, Poll, Waker},
 };
-use std::rc::Rc;
+use std::{net::Ipv4Addr, rc::Rc};
 
 use anydb_mail_core::{
   ACTION_FORWARD, ACTION_WORKER, CreateAccountReq, DkimKeyring, MailPlane, ROUTE_EXACT,
@@ -105,7 +105,7 @@ impl AuthDnsSpi for MockDns {
     }
   }
 
-  async fn lookup_a(&self, _name: &str) -> StdResult<Vec<std::net::Ipv4Addr>, AuthDnsErr> {
+  async fn lookup_a(&self, _name: &str) -> StdResult<Vec<Ipv4Addr>, AuthDnsErr> {
     Err(AuthDnsErr::NotFound)
   }
 

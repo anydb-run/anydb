@@ -529,12 +529,12 @@ fn dispatch_fails_closed_on_corrupt_outbox_raw_blob_ref() {
       .expect("principal");
 
     let srv_ref = &srv;
-    let submit_corrupt = |at_ms: u64, subject: &str| {
+    let submit_corrupt = |at_ms: u64, subject: &str, rcpt: &str| {
       let mut tx = srv_ref.begin_submit_tx(SubmitTxReq {
         peer: peer_v6(),
         helo: "c.example",
         sender: "alice@example.com",
-        rcpt_li: vec!["dest@outside.example".to_owned()],
+        rcpt_li: vec![rcpt.to_owned()],
         principal: principal.clone(),
         tls_used: true,
       });
@@ -566,7 +566,7 @@ fn dispatch_fails_closed_on_corrupt_outbox_raw_blob_ref() {
     };
 
     // 1. `complete_outbox_attempt(Delivered)` rejects corrupt `raw_blob_raw` instead of metering 0 bytes.
-    let (_ob_id1, corrupt_ob1) = submit_corrupt(200, "blob1").await;
+    let (_ob_id1, corrupt_ob1) = submit_corrupt(200, "blob1", "dest1@outside.example").await;
     let mut sched1 = MailOutboxScheduler::new(SchedulerCfg {
       shard_bucket: corrupt_ob1.shard_bucket,
       host_id: 1,
@@ -604,7 +604,7 @@ fn dispatch_fails_closed_on_corrupt_outbox_raw_blob_ref() {
     assert!(sink.take().is_empty());
 
     // 2. `complete_outbox_send_results` (terminal PermFail -> OUTBOX_FAILED) rejects corrupt `raw_blob_raw`.
-    let (_ob_id2, corrupt_ob2) = submit_corrupt(300, "blob2").await;
+    let (_ob_id2, corrupt_ob2) = submit_corrupt(300, "blob2", "dest2@outside.example").await;
     let mut sched2 = MailOutboxScheduler::new(SchedulerCfg {
       shard_bucket: corrupt_ob2.shard_bucket,
       host_id: 2,
@@ -626,7 +626,7 @@ fn dispatch_fails_closed_on_corrupt_outbox_raw_blob_ref() {
           tenant_id: tid,
           leased: &tick2.claimed[0],
           results: &[RcptSendResult {
-            rcpt: "dest@outside.example".to_owned(),
+            rcpt: "dest2@outside.example".to_owned(),
             outcome: SendOutcome::PermFail {
               mx_host: "mx.outside.example".to_owned(),
               src_ip: None,
@@ -644,7 +644,7 @@ fn dispatch_fails_closed_on_corrupt_outbox_raw_blob_ref() {
     assert!(sink.take().is_empty());
 
     // 3. `tick_outbox_and_bounce` dead-lettering exhausted outbox rejects corrupt `raw_blob_raw`.
-    let (ob_id3, corrupt_ob3) = submit_corrupt(400, "blob3").await;
+    let (ob_id3, corrupt_ob3) = submit_corrupt(400, "blob3", "dest3@outside.example").await;
     let mut sched3 = MailOutboxScheduler::new(SchedulerCfg {
       shard_bucket: corrupt_ob3.shard_bucket,
       host_id: 3,
