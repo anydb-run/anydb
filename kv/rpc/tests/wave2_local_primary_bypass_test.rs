@@ -193,6 +193,24 @@ fn find_key_for_shard(
   Err("no key found for shard".into())
 }
 
+fn find_colocated_range_for_shard(
+  client: &KvRpcClient<PlatDriver, Store>,
+  shard: ShardId,
+  now_ms: u64,
+) -> TestResult<(Vec<u8>, Vec<u8>)> {
+  for tag in 0..=u8::MAX {
+    let start = vec![COLOCATION_KEY_TAG, 1, tag, 0x01];
+    let end = vec![COLOCATION_KEY_TAG, 1, tag, 0x09];
+    if client
+      .route_key(&start, now_ms)
+      .is_ok_and(|t| t.shard == shard)
+    {
+      return Ok((start, end));
+    }
+  }
+  Err("no colocated key found for shard".into())
+}
+
 #[hio::test]
 async fn wave2_kv_rpc_local_primary_bypass_zero_rpc_and_mvcc_consistency() -> TestResult {
   let rig = setup_rig("bypass-mvcc").await?;
@@ -207,6 +225,7 @@ async fn wave2_kv_rpc_local_primary_bypass_zero_rpc_and_mvcc_consistency() -> Te
   let k0 = find_key_for_shard(&rig.client, b'a', LOCAL_SHARD_A, now_ms)?;
   let k1 = find_key_for_shard(&rig.client, b'b', LOCAL_SHARD_B, now_ms)?;
   let k2 = find_key_for_shard(&rig.client, b'c', REMOTE_SHARD, now_ms)?;
+  let (k_coloc, k_coloc_end) = find_colocated_range_for_shard(&rig.client, LOCAL_SHARD_A, now_ms)?;
 
   let f0 = ShardFence::new(LOCAL_SHARD_A, NodeId(1), rig.grants[0].epoch);
   let f1 = ShardFence::new(LOCAL_SHARD_B, NodeId(1), rig.grants[1].epoch);
@@ -288,14 +307,53 @@ async fn wave2_kv_rpc_local_primary_bypass_zero_rpc_and_mvcc_consistency() -> Te
   );
   assert_eq!(rig.client.remote_rpc_cnt(), rpc_before);
 
-  // Single-shard local scan bypasses remote RPC completely.
+  // Seed a colocated key on local shard A via single-bucket local fast path.
+  let _t_coloc = coord
+    .commit_items(anydb_kv_rpc::TxnCommitCtx {
+      txn_id: coord.alloc_txn_id(),
+      start_ts: rig.clock.now()?,
+      lock_ts_map: BTreeMap::new(),
+      fence_li: vec![f0],
+      item_li: vec![WriteItem {
+        key: k_coloc.clone(),
+        op: WriteOp::Put(b"v2-coloc".to_vec()),
+        cond: WriteCond::None,
+      }],
+      txn_source: 0,
+      deadline: None,
+    })
+    .await?
+    .commit_ts;
+
+  // Single-shard local colocated scan bypasses remote RPC completely.
   let rpc_before = rig.client.remote_rpc_cnt();
+  let local_before = rig.client.local_hit_cnt();
   let (pairs, has_more) = coord
-    .scan_page(&KeyRange::forward(k0.as_slice(), &[], 10), LATEST, None)
+    .scan_page(
+      &KeyRange::forward(k_coloc.as_slice(), k_coloc_end.as_slice(), 10),
+      LATEST,
+      None,
+    )
     .await?;
   assert!(!has_more);
-  assert!(pairs.iter().any(|p| p.key == k0 && p.val == b"v2-a"));
+  assert_eq!(pairs.len(), 1);
+  assert_eq!(pairs[0].key, k_coloc);
+  assert_eq!(pairs[0].val, b"v2-coloc");
   assert_eq!(rig.client.remote_rpc_cnt(), rpc_before);
+  assert_eq!(rig.client.local_hit_cnt(), local_before + 1);
+
+  // Unbounded non-colocated scan fans out across all shards (local bypass + 1 remote RPC).
+  let rpc_before = rig.client.remote_rpc_cnt();
+  let local_before = rig.client.local_hit_cnt();
+  let (all_pairs, has_more) = coord
+    .scan_page(&KeyRange::forward(k0.as_slice(), [], 10), LATEST, None)
+    .await?;
+  assert!(!has_more);
+  assert!(all_pairs.iter().any(|p| p.key == k0 && p.val == b"v2-a"));
+  assert!(all_pairs.iter().any(|p| p.key == k1 && p.val == b"v1-b"));
+  assert!(all_pairs.iter().any(|p| p.key == k2 && p.val == b"v2-c"));
+  assert_eq!(rig.client.remote_rpc_cnt(), rpc_before + 1);
+  assert!(rig.client.local_hit_cnt() >= local_before + 2);
 
   // Mixed local + remote batch only sends remote RPC for the remote shard.
   let rpc_before = rig.client.remote_rpc_cnt();
