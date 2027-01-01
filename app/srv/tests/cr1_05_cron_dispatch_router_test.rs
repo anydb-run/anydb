@@ -502,7 +502,7 @@ mod workerd_e2e {
   use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
   use anydb_spi_cron::{CronAction, CronJobMeta, CronService};
   use anydb_spi_obj::{ListPageReq, ObjKey, ObjStore};
-  use anydb_spi_type::TenantId;
+  use anydb_spi_type::{EngineMask, TenantId};
   use anydb_srv::worker_runtime::WorkerdRuntime;
   use anydb_tenant::TenantPlane;
   use hio::Runtime;
@@ -561,6 +561,7 @@ mod workerd_e2e {
       let store = MemKvStore::new();
       let obj = MemObjStore::new();
       let plane = Rc::new(TenantPlane::new(store.clone())?);
+      plane.bootstrap_root(EngineMask::ALL).await?;
       let engine = Rc::new(EngineCtx::from_backend_with_plane(
         store.clone(),
         plane,
