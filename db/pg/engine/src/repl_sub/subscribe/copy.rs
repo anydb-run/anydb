@@ -1,6 +1,6 @@
 //! Initial copy replay and slot snapshot re-alignment for subscription sessions.
 
-use hio_exec::cold_stack;
+use hio_exec::{cold_pin, cold_stack};
 use log::warn;
 
 use super::*;
@@ -60,12 +60,14 @@ pub(super) async fn run_initial_copy<B: KvStore + Clone + 'static, P: TenantPlan
   for published in &target_li {
     sink.guard.check()?;
     sink.begin_table_copy(&published.schema, &published.table);
-    if let Err(err) = cold_stack(sub.copy_initial_table(
-      &published.schema,
-      &published.table,
-      &published.row_filter,
-      &mut *sink,
-    ))
+    if let Err(err) = cold_pin(|| {
+      sub.copy_initial_table(
+        &published.schema,
+        &published.table,
+        &published.row_filter,
+        &mut *sink,
+      )
+    })
     .await
     {
       if snapshot_txn {
@@ -120,32 +122,34 @@ pub(super) async fn reset_and_pin_slot_snapshot<
     )));
   };
   cold_stack(sub.begin_imported_snapshot_txn(&snapshot_name)).await?;
-  let result: ReplResult<()> = cold_stack(async {
+  let sub_ref = &mut *sub;
+  let sink_ref = &mut *sink;
+  let snapshot_ref = snapshot_name.as_str();
+  let result: ReplResult<()> = cold_pin(move || async move {
     // Re-read the slot right after importing its snapshot and before touching
     // any local sync state: a slot recreated or advanced in between no longer
     // describes this cutover.
-    let (confirm_point, confirm_snapshot) = cold_stack(sub.read_slot_snapshot(&entry.slot_name))
-      .await
-      .map_err(|err| {
-        ReplError::Protocol(format!(
-          "replication slot \"{}\" cutover re-read failed: {err}",
-          entry.slot_name
-        ))
-      })?;
-    if confirm_point != consistent_point
-      || confirm_snapshot.as_deref() != Some(snapshot_name.as_str())
-    {
+    let (confirm_point, confirm_snapshot) =
+      cold_stack(sub_ref.read_slot_snapshot(&entry.slot_name))
+        .await
+        .map_err(|err| {
+          ReplError::Protocol(format!(
+            "replication slot \"{}\" cutover re-read failed: {err}",
+            entry.slot_name
+          ))
+        })?;
+    if confirm_point != consistent_point || confirm_snapshot.as_deref() != Some(snapshot_ref) {
       return Err(ReplError::Protocol(format!(
         "replication slot \"{}\" cutover changed while importing its snapshot",
         entry.slot_name
       )));
     }
-    sink.guard.check()?;
-    if sink.initial_copy_needs_reset() {
-      cold_stack(sink.reset_initial_copy()).await?;
+    sink_ref.guard.check()?;
+    if sink_ref.initial_copy_needs_reset() {
+      cold_pin(|| sink_ref.reset_initial_copy()).await?;
     }
-    sink.inner.set_applied_lsn(consistent_point);
-    cold_stack(sink.inner.persist_subscription_sync()).await?;
+    sink_ref.inner.set_applied_lsn(consistent_point);
+    cold_stack(sink_ref.inner.persist_subscription_sync()).await?;
     Ok(())
   })
   .await;

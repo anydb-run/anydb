@@ -1,6 +1,6 @@
 //! `RoutineHostSpi` implementation and SET CONSTRAINTS detection.
 
-use hio_exec::cold_stack;
+use hio_exec::{cold_pin, cold_stack};
 
 use super::*;
 #[cfg(feature = "cron")]
@@ -43,9 +43,9 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> RoutineHostSpi
     loop {
       let res = match self.lookup_handle(plan) {
         Some(CachedPlanKind::Bound(bound)) => {
-          cold_stack(self.execute_bound(bound, arg_li.to_vec())).await
+          cold_pin(|| self.execute_bound(bound, arg_li.to_vec())).await
         }
-        Some(CachedPlanKind::SqlText(sql)) => cold_stack(self.execute_sql(&sql, arg_li)).await,
+        Some(CachedPlanKind::SqlText(sql)) => cold_pin(|| self.execute_sql(&sql, arg_li)).await,
         None => Err(PlError::raise("XX000", "unknown prepared plan")),
       };
       match res {
@@ -81,10 +81,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> RoutineHostSpi
     loop {
       let res = match self.lookup_handle(&plan) {
         Some(CachedPlanKind::Bound(bound)) => {
-          cold_stack(self.open_cursor_for_plan(bound, arg_li.to_vec())).await
+          cold_pin(|| self.open_cursor_for_plan(bound, arg_li.to_vec())).await
         }
         Some(CachedPlanKind::SqlText(sql)) => {
-          cold_stack(self.open_query_cursor(&sql, arg_li)).await
+          cold_pin(|| self.open_query_cursor(&sql, arg_li)).await
         }
         None => Err(PlError::raise("XX000", "unknown prepared plan")),
       };
@@ -112,7 +112,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> RoutineHostSpi
     );
     let _eval_guard = self.engine.eval_guard(&self.sequence);
     loop {
-      match cold_stack(self.execute_sql(sql, arg_li)).await {
+      match cold_pin(|| self.execute_sql(sql, arg_li)).await {
         Ok(outcome) => return Ok(u64::try_from(outcome.row_count()).unwrap_or(u64::MAX)),
         Err(PlError::SequenceRefill) => cold_stack(self.refill_sequence_pending())
           .await
@@ -136,7 +136,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> RoutineHostSpi
     );
     let _eval_guard = self.engine.eval_guard(&self.sequence);
     loop {
-      match cold_stack(self.open_query_cursor(sql, arg_li)).await {
+      match cold_pin(|| self.open_query_cursor(sql, arg_li)).await {
         Ok(cursor) => return Ok(cursor),
         Err(PlError::SequenceRefill) => cold_stack(self.refill_sequence_pending())
           .await
@@ -164,7 +164,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> RoutineHostSpi
     );
     let _eval_guard = self.engine.eval_guard(&self.sequence);
     loop {
-      match cold_stack(self.eval_op(op, arg_li)).await {
+      match cold_pin(|| self.eval_op(op, arg_li)).await {
         Ok(val) => return Ok(val),
         Err(PlError::SequenceRefill) => cold_stack(self.refill_sequence_pending())
           .await

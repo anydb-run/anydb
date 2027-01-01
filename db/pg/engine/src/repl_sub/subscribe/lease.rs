@@ -9,7 +9,7 @@ use std::time::Instant;
 use anydb_base::LeaseOwnerId;
 use anydb_catalog::{Catalog, SubLease};
 use anydb_spi_tenant::TenantPlaneSpi;
-use hio_exec::cold_stack;
+use hio_exec::{cold_pin, cold_stack};
 use hio_sync::AbortSource;
 use log::warn;
 
@@ -153,11 +153,11 @@ impl<'a, B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> LeaseGatedSi
   pub(super) async fn reset_initial_copy(&mut self) -> ReplResult<()> {
     let fence = Some((u64::from(self.guard.pg_oid), self.guard.owner_id));
     let guard = &self.guard;
-    cold_stack(
+    cold_pin(|| {
       self
         .inner
-        .reset_initial_copy_with_fence(fence, || guard.check()),
-    )
+        .reset_initial_copy_with_fence(fence, || guard.check())
+    })
     .await
   }
 }
