@@ -75,10 +75,17 @@ enum ShardFault {
   LockFirstKey { txn_id: u64, primary_key: Vec<u8> },
 }
 
+#[derive(Clone)]
+struct BatchCall {
+  shard: ShardId,
+  keys: Vec<Vec<u8>>,
+  ts: (u64, u32),
+}
+
 #[derive(Default)]
 struct SpyState {
   data: BTreeMap<ShardId, BTreeMap<Vec<u8>, Vec<u8>>>,
-  batch_calls: Vec<(ShardId, Vec<Vec<u8>>, (u64, u32))>,
+  batch_calls: Vec<BatchCall>,
   faults: BTreeMap<ShardId, ShardFault>,
   unlocked_keys: Vec<(ShardId, Vec<Vec<u8>>)>,
 }
@@ -101,14 +108,14 @@ impl SpyNodeStore {
     self.0.borrow_mut().faults.insert(shard, fault);
   }
 
-  fn calls_for(&self, shard: ShardId) -> Vec<(Vec<Vec<u8>>, (u64, u32))> {
+  fn calls_for(&self, shard: ShardId) -> Vec<BatchCall> {
     self
       .0
       .borrow()
       .batch_calls
       .iter()
-      .filter(|(s, ..)| *s == shard)
-      .map(|(_, keys, ts)| (keys.clone(), *ts))
+      .filter(|call| call.shard == shard)
+      .cloned()
       .collect()
   }
 
@@ -232,8 +239,11 @@ impl KvLocalStore for SpyNodeStore {
     req: KvTxnBatchGetReq,
   ) -> Result<KvTxnBatchGetResp, KvRpcErr> {
     let mut st = self.0.borrow_mut();
-    st.batch_calls
-      .push((shard, req.key_li.clone(), (req.read_ms, req.read_log)));
+    st.batch_calls.push(BatchCall {
+      shard,
+      keys: req.key_li.clone(),
+      ts: (req.read_ms, req.read_log),
+    });
     if let Some(fault) = st.faults.remove(&shard) {
       match fault {
         ShardFault::StickyErr(err) => {
@@ -457,11 +467,19 @@ async fn wave2_multi_batch_server_validates_wire_bounds_dup_and_shard_err()
     .set_fault(ShardId(2), ShardFault::OneShotErr(KvRpcErr::SnapshotTooOld));
 
   let raw_cli = RpcClient::new(bind_ep(21)?.connect(rig.addr2).await?);
-  let mk_req = |wire_ver, shard_li| WireMultiBatchGetReq {
-    wire_ver,
-    read_ms: 100,
-    read_log: 0,
-    shard_li,
+  let call_multi = |wire_ver, shard_li| {
+    let req = WireMultiBatchGetReq {
+      wire_ver,
+      read_ms: 100,
+      read_log: 0,
+      shard_li,
+    };
+    let cli = &raw_cli;
+    async move {
+      cli
+        .unary::<_, WireMultiBatchGetResp>(SVC_KV, M_TXN_MULTI_BATCH_GET, &req, None)
+        .await
+    }
   };
   let mk_sub = |shard_id, key_li| WireShardBatchGet {
     shard_id,
@@ -470,67 +488,42 @@ async fn wave2_multi_batch_server_validates_wire_bounds_dup_and_shard_err()
   };
 
   // 1. Wire version mismatch rejected.
-  let bad_ver: Result<WireMultiBatchGetResp, RpcErr> = raw_cli
-    .unary(
-      SVC_KV,
-      M_TXN_MULTI_BATCH_GET,
-      &mk_req(KV_WIRE_VERSION + 1, vec![]),
-      None,
-    )
-    .await;
+  let bad_ver = call_multi(KV_WIRE_VERSION + 1, vec![]).await;
   assert!(matches!(bad_ver, Err(RpcErr::Status { .. })));
 
   // 2. Total keys > MAX_BATCH_GET_KEYS rejected.
-  let over_limit: Result<WireMultiBatchGetResp, RpcErr> = raw_cli
-    .unary(
-      SVC_KV,
-      M_TXN_MULTI_BATCH_GET,
-      &mk_req(
-        KV_WIRE_VERSION,
-        vec![
-          mk_sub(1, vec![b"a".to_vec(); 2049]),
-          mk_sub(2, vec![b"b".to_vec(); 2048]),
-        ],
-      ),
-      None,
-    )
-    .await;
+  let over_limit = call_multi(
+    KV_WIRE_VERSION,
+    vec![
+      mk_sub(1, vec![b"a".to_vec(); 2049]),
+      mk_sub(2, vec![b"b".to_vec(); 2048]),
+    ],
+  )
+  .await;
   assert!(matches!(over_limit, Err(RpcErr::Status { msg, .. }) if msg.contains("exceeds limit")));
 
   // 3. Duplicate shard_id rejected.
-  let dup_shard: Result<WireMultiBatchGetResp, RpcErr> = raw_cli
-    .unary(
-      SVC_KV,
-      M_TXN_MULTI_BATCH_GET,
-      &mk_req(
-        KV_WIRE_VERSION,
-        vec![
-          mk_sub(1, vec![b"k1".to_vec()]),
-          mk_sub(1, vec![b"k2".to_vec()]),
-        ],
-      ),
-      None,
-    )
-    .await;
+  let dup_shard = call_multi(
+    KV_WIRE_VERSION,
+    vec![
+      mk_sub(1, vec![b"k1".to_vec()]),
+      mk_sub(1, vec![b"k2".to_vec()]),
+    ],
+  )
+  .await;
   assert!(
     matches!(dup_shard, Err(RpcErr::Status { msg, .. }) if msg.contains("duplicate shard_id"))
   );
 
   // 4. Single-shard SnapshotTooOld stays isolated inside shard_li[1] without failing shard_li[0].
-  let resp: WireMultiBatchGetResp = raw_cli
-    .unary(
-      SVC_KV,
-      M_TXN_MULTI_BATCH_GET,
-      &mk_req(
-        KV_WIRE_VERSION,
-        vec![
-          mk_sub(1, vec![b"k1".to_vec()]),
-          mk_sub(2, vec![b"k2".to_vec()]),
-        ],
-      ),
-      None,
-    )
-    .await?;
+  let resp = call_multi(
+    KV_WIRE_VERSION,
+    vec![
+      mk_sub(1, vec![b"k1".to_vec()]),
+      mk_sub(2, vec![b"k2".to_vec()]),
+    ],
+  )
+  .await?;
   assert_eq!(resp.shard_li.len(), 2);
   assert_eq!(resp.shard_li[0].err_code, 0);
   assert_eq!(resp.shard_li[0].item_li.len(), 1);
@@ -555,11 +548,7 @@ async fn wave2_multi_shard_same_owner_packs_pins_ts_and_chunks() -> Result<(), B
     false,
   )
   .await?;
-  let coord = ClusterTxnCoord::new(
-    Rc::clone(&rig.client),
-    Rc::clone(&rig.clock),
-    Rc::clone(&rig.now),
-  );
+  let coord = rig.coord();
   let now_ms = rig.now.get();
   let k0 = find_shard_keys(&rig.client, ShardId(0), "k0", 1, now_ms)?[0].clone();
   let k1 = find_shard_keys(&rig.client, ShardId(1), "k1", 1, now_ms)?[0].clone();
@@ -592,7 +581,7 @@ async fn wave2_multi_shard_same_owner_packs_pins_ts_and_chunks() -> Result<(), B
   for sid in [1_u64, 2, 3] {
     let calls = rig.store2.calls_for(ShardId(sid));
     assert_eq!(calls.len(), 1);
-    assert_ne!(calls[0].1, (u64::MAX, u32::MAX));
+    assert_ne!(calls[0].ts, (u64::MAX, u32::MAX));
   }
 
   // 2. Single remote shard keeps M_TXN_BATCH_GET at LATEST.
@@ -601,7 +590,7 @@ async fn wave2_multi_shard_same_owner_packs_pins_ts_and_chunks() -> Result<(), B
   let single = coord.batch_get_at(&[&k1], LATEST, None).await?;
   assert_eq!(single, vec![Some(b"v1".to_vec())]);
   assert_eq!(rig.client.remote_rpc_cnt(), rpc_before + 1);
-  assert_eq!(rig.store2.calls_for(ShardId(1))[0].1, (u64::MAX, u32::MAX));
+  assert_eq!(rig.store2.calls_for(ShardId(1))[0].ts, (u64::MAX, u32::MAX));
 
   // 3. > MAX_BATCH_GET_KEYS across two shards on same owner chunks into 2 RPCs.
   rig.store2.reset_calls();
@@ -722,7 +711,7 @@ async fn wave2_partial_lock_resolves_only_pending_keys_and_snapshot_too_old_bubb
   assert_eq!(rig.store2.calls_for(ShardId(1)).len(), 1);
   let s2_calls = rig.store2.calls_for(ShardId(2));
   assert_eq!(s2_calls.len(), 2);
-  assert_eq!(s2_calls[1].0, vec![k2_lock.clone()]);
+  assert_eq!(s2_calls[1].keys, vec![k2_lock.clone()]);
 
   // KeyLocked on shard 2 backs off and retries only shard 2.
   rig.store2.reset_calls();

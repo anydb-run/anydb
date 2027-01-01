@@ -109,12 +109,14 @@ async fn ephemeral_read_advances_served_without_persisting_read_guard() -> TestR
     .await?;
 
   // LATEST and ZERO reads never advance served_through or persist read.guard.
-  let latest = mgr.admit_read(shard, epoch, HlcTs::new(u64::MAX, u32::MAX), clock.get())?;
-  assert!(mgr.try_reserve_ephemeral_read(&latest, MAX_DRIFT_MS)?);
-  let zero = mgr.admit_read(shard, epoch, HlcTs::ZERO, clock.get())?;
-  assert!(mgr.try_reserve_ephemeral_read(&zero, MAX_DRIFT_MS)?);
-  assert_eq!(mgr.served_through(shard, epoch)?, HlcTs::ZERO);
-  assert_eq!(store.get(&key).await?, initial_guard);
+  {
+    let latest = mgr.admit_read(shard, epoch, HlcTs::new(u64::MAX, u32::MAX), clock.get())?;
+    assert!(mgr.try_reserve_ephemeral_read(&latest, MAX_DRIFT_MS)?);
+    let zero = mgr.admit_read(shard, epoch, HlcTs::ZERO, clock.get())?;
+    assert!(mgr.try_reserve_ephemeral_read(&zero, MAX_DRIFT_MS)?);
+    assert_eq!(mgr.served_through(shard, epoch)?, HlcTs::ZERO);
+    assert_eq!(store.get(&key).await?, initial_guard);
+  }
 
   // Repeated ephemeral reads well past READ_RESERVE_MS keep read.guard untouched on ObjStore.
   let mut last_ts = HlcTs::ZERO;
@@ -200,20 +202,22 @@ async fn ephemeral_read_nonblocking_under_ceiling_and_fails_closed_on_loss_or_ex
   let ep1 = grant1.epoch;
   let g_durable = mgr.admit_read(shard1, ep1, HlcTs::new(clock.get(), 1), clock.get())?;
   obj.arm_put_hang();
-  let mut pending = pin!(mgr.reserve_read(&g_durable));
-  poll_fn(|cx| {
-    assert!(pending.as_mut().poll(cx).is_pending());
-    Poll::Ready(())
-  })
-  .await;
+  let g_eph = {
+    let mut pending = pin!(mgr.reserve_read(&g_durable));
+    poll_fn(|cx| {
+      assert!(pending.as_mut().poll(cx).is_pending());
+      Poll::Ready(())
+    })
+    .await;
 
-  let eph_ts = HlcTs::new(clock.get() + 50, 0);
-  let g_eph = mgr.admit_read(shard1, ep1, eph_ts, clock.get())?;
-  assert!(mgr.try_reserve_ephemeral_read(&g_eph, MAX_DRIFT_MS)?);
-  assert_eq!(mgr.served_through(shard1, ep1)?, eph_ts);
+    let eph_ts = HlcTs::new(clock.get() + 50, 0);
+    let g_eph = mgr.admit_read(shard1, ep1, eph_ts, clock.get())?;
+    assert!(mgr.try_reserve_ephemeral_read(&g_eph, MAX_DRIFT_MS)?);
+    assert_eq!(mgr.served_through(shard1, ep1)?, eph_ts);
+    g_eph
+  };
 
   // Cancelling the hung durable ceiling write poisons the epoch, and ephemeral reads fail closed.
-  drop(pending);
   obj.clear_faults();
   assert!(matches!(
     mgr.try_reserve_ephemeral_read(&g_eph, MAX_DRIFT_MS),

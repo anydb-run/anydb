@@ -24,7 +24,7 @@ use anydb_mock_cluster::MemConsensusCluster;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cluster::{LeaseGrant, LeaseSpi, NodeRoleMask};
 use anydb_spi_kv::{KeyRange, ShardFence, WriteCond, WriteItem, WriteOp};
-use anydb_spi_type::{COLOCATION_KEY_TAG, DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId};
+use anydb_spi_type::{COLOCATION_KEY_TAG, DeadlineMs, NetClass, NodeId, PlaneMask, ShardId};
 use cluster::{AutoPumpDriver, SharedWallClock};
 use dir::next_test_dir;
 use hio::{JoinHandle, PlatDriver, current_net_core, spawn_local};
@@ -291,7 +291,7 @@ async fn wave2_kv_rpc_local_primary_bypass_zero_rpc_and_mvcc_consistency() -> Te
   // Single-shard local scan bypasses remote RPC completely.
   let rpc_before = rig.client.remote_rpc_cnt();
   let (pairs, has_more) = coord
-    .scan_page(&KeyRange::forward(&k0, &[], 10), LATEST, None)
+    .scan_page(&KeyRange::forward(k0.as_slice(), &[], 10), LATEST, None)
     .await?;
   assert!(!has_more);
   assert!(pairs.iter().any(|p| p.key == k0 && p.val == b"v2-a"));
