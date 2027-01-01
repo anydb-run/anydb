@@ -185,7 +185,16 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedRoutineHost
     param_li: &[OwnedDatum],
   ) -> PlResult<OwnedDatum> {
     let sql = format!("SELECT {expr_sql}");
-    let outcome = Box::pin(self.execute_sql(&sql, param_li)).await?;
+    let mut host = self.clone_host();
+    let param_owned = param_li.to_vec();
+    let trampoline = self.trampoline.clone();
+    // Single heap boundary required by `RoutineTrampoline::run_boxed` (`Pin<Box<dyn Future>>`
+    // up to 256 nested frames); `cold_boxed` keeps the unboxed temporary off the frame.
+    let outcome = trampoline
+      .run_boxed(crate::sql::cold_boxed(move || async move {
+        host.execute_sql(&sql, &param_owned).await
+      }))
+      .await?;
     Ok(outcome.first_datum())
   }
 
@@ -403,7 +412,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedRoutineHost
       let stmt_owned_li: Vec<String> = body_stmt_li.into_iter().map(str::to_owned).collect();
       let trampoline = self.trampoline.clone();
       let outcome = trampoline
-        .run_boxed(Box::pin(async move {
+        .run_boxed(crate::sql::cold_boxed(move || async move {
           let mut last = SqlOutcome::tagged("SELECT 0");
           for stmt_sql in &stmt_owned_li {
             last = child.execute_sql(stmt_sql, &arg_val_li).await?;

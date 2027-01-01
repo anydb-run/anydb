@@ -1,6 +1,7 @@
 //! Trigger firing entry points for statement, row and deferred phases.
 
 use anydb_spi_tenant::TenantPlaneSpi;
+use hio_exec::cold_pin;
 
 use super::*;
 
@@ -106,7 +107,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
           if !matches!(err, Tier2Error::SequenceRefill) {
             return Err(err);
           }
-          if let Err(refill) = engine.refill_sequence_pending_for(&seq, budget).await {
+          if let Err(refill) = cold_pin(|| engine.refill_sequence_pending_for(&seq, budget)).await {
             return Err(Tier2Error::message(refill.to_string()));
           }
           engine.rollback_eval_cursor(&seq);
@@ -146,57 +147,65 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
         let Some(old_img) = old else {
           return Err(Tier2Error::message("DELETE requires an OLD row image"));
         };
-        let mut trig_host = TriggerHostImpl {
-          state: self,
-          host,
-          meta,
-          fired: 0,
-          transition_old: None,
-          transition_new: None,
-          phase_mounted: false,
-          abort: Some(abort.clone()),
-          budget,
-        };
-        let mut spill = HioSpill::default().with_tenant_id(meta.org_id.get());
-        let mut runner = TriggerRunner::<_, _, PgDialect>::new(
-          meta,
-          set,
-          &mut trig_host,
-          &mut spill,
-          &stack,
-          role,
-        )
-        .with_abort(abort.clone());
-        runner
-          .before_delete(old_img)
-          .await
-          .map_err(trigger_host_error)
+        let host_ref = &mut *host;
+        cold_pin(|| async {
+          let mut trig_host = TriggerHostImpl {
+            state: self,
+            host: host_ref,
+            meta,
+            fired: 0,
+            transition_old: None,
+            transition_new: None,
+            phase_mounted: false,
+            abort: Some(abort.clone()),
+            budget,
+          };
+          let mut spill = HioSpill::default().with_tenant_id(meta.org_id.get());
+          let mut runner = TriggerRunner::<_, _, PgDialect>::new(
+            meta,
+            set,
+            &mut trig_host,
+            &mut spill,
+            &stack,
+            role,
+          )
+          .with_abort(abort.clone());
+          runner
+            .before_delete(old_img)
+            .await
+            .map_err(trigger_host_error)
+        })
+        .await
       } else {
-        let mut trig_host = TriggerHostImpl {
-          state: self,
-          host,
-          meta,
-          fired: 0,
-          transition_old: None,
-          transition_new: None,
-          phase_mounted: false,
-          abort: Some(abort.clone()),
-          budget,
-        };
-        let mut spill = HioSpill::default().with_tenant_id(meta.org_id.get());
-        let mut runner = TriggerRunner::<_, _, PgDialect>::new(
-          meta,
-          set,
-          &mut trig_host,
-          &mut spill,
-          &stack,
-          role,
-        )
-        .with_abort(abort.clone());
-        runner
-          .before_row(event, old, new.clone(), target_col_li)
-          .await
-          .map_err(trigger_host_error)
+        let host_ref = &mut *host;
+        cold_pin(|| async {
+          let mut trig_host = TriggerHostImpl {
+            state: self,
+            host: host_ref,
+            meta,
+            fired: 0,
+            transition_old: None,
+            transition_new: None,
+            phase_mounted: false,
+            abort: Some(abort.clone()),
+            budget,
+          };
+          let mut spill = HioSpill::default().with_tenant_id(meta.org_id.get());
+          let mut runner = TriggerRunner::<_, _, PgDialect>::new(
+            meta,
+            set,
+            &mut trig_host,
+            &mut spill,
+            &stack,
+            role,
+          )
+          .with_abort(abort.clone());
+          runner
+            .before_row(event, old, new.clone(), target_col_li)
+            .await
+            .map_err(trigger_host_error)
+        })
+        .await
       };
       match attempt {
         Ok(action) => {
@@ -209,7 +218,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
           if !matches!(err, Tier2Error::SequenceRefill) {
             return Err(err);
           }
-          if let Err(refill) = engine.refill_sequence_pending_for(&seq, budget).await {
+          if let Err(refill) = cold_pin(|| engine.refill_sequence_pending_for(&seq, budget)).await {
             return Err(Tier2Error::message(refill.to_string()));
           }
           engine.rollback_eval_cursor(&seq);
@@ -274,7 +283,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
           if !matches!(err, Tier2Error::SequenceRefill) {
             return Err(err);
           }
-          if let Err(refill) = engine.refill_sequence_pending_for(&seq, budget).await {
+          if let Err(refill) = cold_pin(|| engine.refill_sequence_pending_for(&seq, budget)).await {
             return Err(Tier2Error::message(refill.to_string()));
           }
           engine.rollback_eval_cursor(&seq);
@@ -447,7 +456,8 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
             if !matches!(err, Tier2Error::SequenceRefill) {
               return Err(err);
             }
-            if let Err(refill) = engine.refill_sequence_pending_for(&seq, budget).await {
+            if let Err(refill) = cold_pin(|| engine.refill_sequence_pending_for(&seq, budget)).await
+            {
               return Err(Tier2Error::message(refill.to_string()));
             }
             engine.rollback_eval_cursor(&seq);
@@ -534,32 +544,36 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
                 continue;
               };
               fired_any = true;
-              let stack = session_stack(host.tier2_id);
-              let mut dummy_spill = HioSpill::new(None);
-              let mut trig_host = TriggerHostImpl {
-                state: self,
-                host,
-                meta: &scope.table_meta,
-                fired: 0,
-                transition_old: None,
-                transition_new: None,
-                phase_mounted: false,
-                abort: Some(abort.clone()),
-                budget,
-              };
-              let mut runner = TriggerRunner::<_, _, PgDialect>::new(
-                &scope.table_meta,
-                &scope.trigger_set,
-                &mut trig_host,
-                &mut dummy_spill,
-                &stack,
-                role,
-              )
-              .with_abort(abort.clone());
-              runner
-                .fire_single_after_row(&scope.trigger, ev.event, ev.old.as_ref(), ev.new.as_ref())
-                .await
-                .map_err(trigger_host_error)?;
+              let host_ref = &mut *host;
+              cold_pin(|| async {
+                let stack = session_stack(host_ref.tier2_id);
+                let mut dummy_spill = HioSpill::new(None);
+                let mut trig_host = TriggerHostImpl {
+                  state: self,
+                  host: host_ref,
+                  meta: &scope.table_meta,
+                  fired: 0,
+                  transition_old: None,
+                  transition_new: None,
+                  phase_mounted: false,
+                  abort: Some(abort.clone()),
+                  budget,
+                };
+                let mut runner = TriggerRunner::<_, _, PgDialect>::new(
+                  &scope.table_meta,
+                  &scope.trigger_set,
+                  &mut trig_host,
+                  &mut dummy_spill,
+                  &stack,
+                  role,
+                )
+                .with_abort(abort.clone());
+                runner
+                  .fire_single_after_row(&scope.trigger, ev.event, ev.old.as_ref(), ev.new.as_ref())
+                  .await
+                  .map_err(trigger_host_error)
+              })
+              .await?;
               after_trigger.borrow_mut().mark_event_fired(ev_idx);
             }
           }
@@ -585,7 +599,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
           if !matches!(err, Tier2Error::SequenceRefill) {
             return Err(err);
           }
-          if let Err(refill) = engine.refill_sequence_pending_for(&seq, budget).await {
+          if let Err(refill) = cold_pin(|| engine.refill_sequence_pending_for(&seq, budget)).await {
             return Err(Tier2Error::message(refill.to_string()));
           }
           engine.rollback_eval_cursor(&seq);

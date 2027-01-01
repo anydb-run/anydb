@@ -12,7 +12,7 @@ use anydb_spi_tenant::{TenantMeta, TenantPlaneSpi};
 use anydb_spi_type::{
   DatabaseId as AnydbSpiTypeDatabaseId, EngineId, RowScratch, SchemaId, TenantId,
 };
-use hio_exec::try_join;
+use hio_exec::{cold_pin, try_join};
 use hipstr::LocalHipStr;
 use ihash::HashMap;
 
@@ -178,56 +178,59 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
     let dirty = self.inval.org_cache.borrow().is_tenant_meta_dirty(org_id);
     let cached_meta = (!dirty).then(|| plane.cached_tenant(tenant_id)).flatten();
     let need_tenant_fetch = cached_meta.is_none();
-    let load_tenant = async {
-      if let Some(cached) = cached_meta {
-        Ok::<_, RuntimeError>(Some(cached))
-      } else {
-        Ok(
-          TenantRow::get(
-            &txn,
-            &TenantRowKey {
-              tenant_id: tenant_id.get(),
-            },
-          )
-          .await?
-          .map(tenant_meta_from_row),
-        )
-      }
-    };
     // Run the tenant metadata point read and all five `_sys` scans concurrently
     // on the same read-only snapshot so cold org loads finish in one roundtrip.
-    let ((org_meta, principal_li, pg_li), (raw_member_li, raw_grant_li, cred_li)) = match try_join(
-      async {
-        let ((org_meta, principal_li), pg_li) = try_join(
-          try_join(
-            load_tenant,
-            scan_tenant_table::<PrincipalRow, _>(&txn, tenant_id),
-          ),
-          scan_tenant_table::<PrincipalPgRow, _>(&txn, tenant_id),
+    let ((org_meta, principal_li, pg_li), (raw_member_li, raw_grant_li, cred_li)) =
+      match cold_pin(|| {
+        let load_tenant = async {
+          if let Some(cached) = cached_meta {
+            Ok::<_, RuntimeError>(Some(cached))
+          } else {
+            Ok(
+              TenantRow::get(
+                &txn,
+                &TenantRowKey {
+                  tenant_id: tenant_id.get(),
+                },
+              )
+              .await?
+              .map(tenant_meta_from_row),
+            )
+          }
+        };
+        try_join(
+          async {
+            let ((org_meta, principal_li), pg_li) = try_join(
+              try_join(
+                load_tenant,
+                scan_tenant_table::<PrincipalRow, _>(&txn, tenant_id),
+              ),
+              scan_tenant_table::<PrincipalPgRow, _>(&txn, tenant_id),
+            )
+            .await?;
+            Ok::<_, RuntimeError>((org_meta, principal_li, pg_li))
+          },
+          async {
+            let ((raw_member_li, raw_grant_li), cred_li) = try_join(
+              try_join(
+                scan_tenant_table::<anydb_rel_sys::PrincipalMemberRow, _>(&txn, tenant_id),
+                scan_tenant_table::<GrantRow, _>(&txn, tenant_id),
+              ),
+              scan_tenant_table::<CredentialRow, _>(&txn, tenant_id),
+            )
+            .await?;
+            Ok::<_, RuntimeError>((raw_member_li, raw_grant_li, cred_li))
+          },
         )
-        .await?;
-        Ok::<_, RuntimeError>((org_meta, principal_li, pg_li))
-      },
-      async {
-        let ((raw_member_li, raw_grant_li), cred_li) = try_join(
-          try_join(
-            scan_tenant_table::<anydb_rel_sys::PrincipalMemberRow, _>(&txn, tenant_id),
-            scan_tenant_table::<GrantRow, _>(&txn, tenant_id),
-          ),
-          scan_tenant_table::<CredentialRow, _>(&txn, tenant_id),
-        )
-        .await?;
-        Ok::<_, RuntimeError>((raw_member_li, raw_grant_li, cred_li))
-      },
-    )
-    .await
-    {
-      Ok(loaded) => loaded,
-      Err(err) => {
-        let _ = txn.rollback().await;
-        return Err(err);
-      }
-    };
+      })
+      .await
+      {
+        Ok(loaded) => loaded,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
     if need_tenant_fetch {
       self
         .inval

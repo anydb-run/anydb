@@ -4,7 +4,7 @@ use core::mem::size_of;
 
 use anydb_base::DatabaseId;
 use anydb_plan::PlanNode;
-use hio_exec::cold_stack;
+use hio_exec::cold_pin;
 
 use super::{spi::is_set_constraints_sql, *};
 #[cfg(feature = "cron")]
@@ -299,7 +299,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedRoutineHost
         DatabaseId::new(auth.db_id.get()),
       )
     };
-    let cold = cold_stack(self.engine.ensure_db_loaded(org_id, db_id, self.budget))
+    let cold = cold_pin(|| self.engine.ensure_db_loaded(org_id, db_id, self.budget))
       .await
       .map_err(|err| PlError::raise("XX000", err.to_string()))?;
     if cold {
@@ -330,17 +330,17 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedRoutineHost
     sql: &str,
     param_li: &[OwnedDatum],
   ) -> PlResult<SqlOutcome> {
-    cold_stack(self.ensure_live_catalog()).await?;
+    cold_pin(|| self.ensure_live_catalog()).await?;
     if let Some(plan) = self.cached_plan(sql) {
       return self.execute_bound(plan, param_li.to_vec()).await;
     }
     if is_set_constraints_sql(sql) {
-      return self.execute_set_constraints(sql.to_owned()).await;
+      return cold_pin(|| self.execute_set_constraints(sql.to_owned())).await;
     }
     if is_pl_utility_ddl(sql) {
-      return self.execute_ddl(sql.to_owned()).await;
+      return cold_pin(|| self.execute_ddl(sql.to_owned())).await;
     }
-    if let Some(outcome) = cold_stack(self.try_execute_nested_routine(sql, param_li)).await? {
+    if let Some(outcome) = cold_pin(|| self.try_execute_nested_routine(sql, param_li)).await? {
       return Ok(outcome);
     }
     #[cfg(feature = "cron")]
@@ -348,11 +348,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedRoutineHost
       let owned = self.owned_bridge();
       let ctx = owned.as_bridge();
       let catalog = Rc::clone(&self.catalog.borrow());
-      if let Some(outcome) = cold_stack(try_exec_pl_cron_run_details_delete(
-        self, &ctx, &catalog, sql, param_li,
-      ))
-      .await
-      .map_err(pl_diag)?
+      if let Some(outcome) =
+        cold_pin(|| try_exec_pl_cron_run_details_delete(self, &ctx, &catalog, sql, param_li))
+          .await
+          .map_err(pl_diag)?
       {
         return Ok(outcome);
       }
@@ -361,7 +360,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedRoutineHost
       let owned = self.owned_bridge();
       let ctx = owned.as_bridge();
       let catalog = Rc::clone(&self.catalog.borrow());
-      if let Some(outcome) = cold_stack(try_exec_pl_view_dml(self, &ctx, &catalog, sql, param_li))
+      if let Some(outcome) = cold_pin(|| try_exec_pl_view_dml(self, &ctx, &catalog, sql, param_li))
         .await
         .map_err(pl_diag)?
       {
@@ -602,12 +601,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedRoutineHost
     param_li: &[OwnedDatum],
   ) -> PlResult<EmbedCursor<B, P>> {
     let mut host = self.clone_host();
-    cold_stack(host.ensure_live_catalog()).await?;
+    cold_pin(|| host.ensure_live_catalog()).await?;
     if let Some(plan) = host.cached_plan(sql) {
       return host.open_cursor_for_plan(plan, param_li.to_vec()).await;
     }
     let param_owned = param_li.to_vec();
-    if let Some(outcome) = cold_stack(host.try_execute_nested_routine(sql, &param_owned)).await? {
+    if let Some(outcome) = cold_pin(|| host.try_execute_nested_routine(sql, &param_owned)).await? {
       return Ok(EmbedCursor::rows(outcome));
     }
     let (_, plan) = host.prepare_sql(sql)?;

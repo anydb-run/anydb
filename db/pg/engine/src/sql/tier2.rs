@@ -9,7 +9,7 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::SqlType;
 use anydb_store::{SqlTxnHandle, SqlTxnOwner};
-use hio_exec::cold_stack;
+use hio_exec::{cold_pin, cold_stack};
 
 use super::{param::datum_from_text, prelude::*, routine_arg::*, tier2_lit::*, *};
 use crate::{
@@ -532,13 +532,15 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     let (routine_auth, routine_bypass) = match &resolved_routine {
       Some((sig_key, compiled)) if compiled.security_definer => {
         let sig_text = sig_key.sig_text();
-        cold_stack(definer_identity(
-          &self.engine,
-          &self.identity.auth,
-          &sig_text,
-          self.env.stmt_now_micro,
-          budget,
-        ))
+        cold_pin(|| {
+          definer_identity(
+            &self.engine,
+            &self.identity.auth,
+            &sig_text,
+            self.env.stmt_now_micro,
+            budget,
+          )
+        })
         .await?
       }
       _ => (self.identity.auth.clone(), self.identity.bypass_rls),
@@ -570,27 +572,26 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     let call_res = loop {
       let res = match &resolved_routine {
         Some((_, compiled)) => {
-          self
-            .engine
-            .tier2
-            .invoke_compiled_with_host(compiled, &arg_li, &mut host, cfg)
-            .await
+          cold_pin(|| {
+            self
+              .engine
+              .tier2
+              .invoke_compiled_with_host(compiled, &arg_li, &mut host, cfg)
+          })
+          .await
         }
-        None => self
-          .engine
-          .tier2
-          .run_do_with_host(text, &mut host, cfg)
+        None => cold_pin(|| self.engine.tier2.run_do_with_host(text, &mut host, cfg))
           .await
           .map(|_| CallResult::default()),
       };
       match res {
         Ok(call_res) => break call_res,
         Err(Tier2Error::SequenceRefill) => {
-          if let Err(err) = cold_stack(
+          if let Err(err) = cold_pin(|| {
             self
               .engine
-              .refill_sequence_pending_for(&self.sequence, budget),
-          )
+              .refill_sequence_pending_for(&self.sequence, budget)
+          })
           .await
           {
             return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()));
@@ -628,7 +629,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       return Err(err);
     }
     if host_ended || !explicit {
-      cold_stack(
+      cold_pin(|| {
         self.finish_autocommit_txn(txn::control::AutocommitFinishReq {
           budget,
           abort,
@@ -636,8 +637,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           fence_armed: false,
           fast_committed: false,
           clear_cursors: true,
-        }),
-      )
+        })
+      })
       .await?;
     }
     Ok(call_res)

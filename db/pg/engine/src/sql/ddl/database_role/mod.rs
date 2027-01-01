@@ -11,7 +11,7 @@ use anydb_pg_proto::{ServerSecret, random_salt};
 use anydb_pg_sysview::{BackendSignal, BackendSignalKind};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{CAP_TENANT_ADMIN, CapMask, TenantPlaneSpi};
-use hio_exec::{Either, select};
+use hio_exec::{Either, cold_pin, select};
 pub use org_drop::PgTenantDestroy;
 pub(super) use org_drop::{drop_database_by_id, exec_drop_org};
 use rollback::rollback_created_database;
@@ -522,10 +522,9 @@ pub(super) async fn exec_create_role<B: KvStore + Clone + 'static, P: TenantPlan
 ) -> PgResult<()> {
   let org_id = OrgId::new(auth.tenant_id.get());
   let role_id = RoleId::new(auth.principal_id.get());
-  require_tenant_admin(engine, auth, "create role", budget).await?;
+  cold_pin(|| require_tenant_admin(engine, auth, "create role", budget)).await?;
   if !auth.is_superuser {
-    let creator = engine
-      .get_role(org_id, role_id, budget)
+    let creator = cold_pin(|| engine.get_role(org_id, role_id, budget))
       .await
       .map_err(engine_diag)?;
     if !creator.is_some_and(|role| role.can_create_role) {
@@ -559,7 +558,7 @@ pub(super) async fn exec_create_role<B: KvStore + Clone + 'static, P: TenantPlan
   };
   let name = node_list_name(arena, def.name)?;
   predefined_role::reject_role_ddl(&name, "create role")?;
-  pinned(|| {
+  cold_pin(|| {
     engine.create_role_budget(
       CreateRoleSpec {
         org_id,
