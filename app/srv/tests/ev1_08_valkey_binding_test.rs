@@ -665,6 +665,7 @@ fn valkey_tenant_resource_cache_invalidates_on_clear_sessions() {
     );
 
     // prepare_bundle() invokes clear_sessions(), invalidating cached tenant resource mode.
+    // Replica sessions reject writes and read from `VALKEY_SPACE_ROTATION` (empty here).
     host.prepare_bundle(&bundle).expect("refresh bundle");
     host
       .valkey_exec_raw_into(
@@ -684,7 +685,7 @@ fn valkey_tenant_resource_cache_invalidates_on_clear_sessions() {
       .expect("replica read");
     assert_eq!(
       decode_raw_replies(&out).expect("decode"),
-      vec![ValkeyValue::Bulk(b"2".to_vec())]
+      vec![ValkeyValue::Null]
     );
 
     plane
@@ -692,6 +693,14 @@ fn valkey_tenant_resource_cache_invalidates_on_clear_sessions() {
       .await
       .expect("replica rm");
     host.prepare_bundle(&bundle).expect("refresh bundle 2");
+    host
+      .valkey_exec_raw_into("CACHE", &encode_raw_req(&[&[b"GET", b"app:c"]]), &mut out)
+      .await
+      .expect("primary read after replica rm");
+    assert_eq!(
+      decode_raw_replies(&out).expect("decode"),
+      vec![ValkeyValue::Bulk(b"2".to_vec())]
+    );
     host
       .valkey_exec_raw_into(
         "CACHE",
