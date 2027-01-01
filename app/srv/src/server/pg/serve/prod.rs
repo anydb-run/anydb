@@ -14,7 +14,7 @@ use anydb_plugin_core::PluginSet;
 use anydb_spi_type::EngineId;
 use hio::{rt::PlatTopo, topo::pin_verify};
 use hio_chan::oneshot;
-use hio_exec::{Either, cold_stack, select, sleep, spawn_local, try_spawn_local_in};
+use hio_exec::{Either, cold_pin, select, sleep, spawn_local, try_spawn_local_in};
 use hio_sync::Notify;
 use hio_trait::{Placement, Topology};
 
@@ -70,9 +70,9 @@ pub(in crate::server) async fn serve_with_plugin_set(
   let driver = InstanceStop(stop.child());
   let stop = driver.0.clone();
   let (tx, rx) = oneshot::channel();
-  spawn_local(async move {
-    let _ = tx.send(cold_stack(serve_production(cfg, plugin_set, stop, drain)).await);
-  });
+  spawn_local(cold_pin(move || async move {
+    let _ = tx.send(cold_pin(move || serve_production(cfg, plugin_set, stop, drain)).await);
+  }));
   match rx.await {
     Ok(result) => result,
     Err(_) => Err(Error::Server("serve task exited unexpectedly".into())),
@@ -128,25 +128,30 @@ async fn serve_production(
   let early_stop = stop.clone();
   let early_backend_stop = backend_stop.clone();
   let early_done = early_boot_done.clone();
-  let early_watch = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    if let Either::Left(()) = select(early_stop.wait(), early_done.wait()).await {
-      early_backend_stop.trigger();
-    }
-  })
+  let early_watch = try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      if let Either::Left(()) = select(early_stop.wait(), early_done.wait()).await {
+        early_backend_stop.trigger();
+      }
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn boot shutdown watcher: {err}")))?;
 
   #[cfg(feature = "role-kv")]
   let cache_ctrl = roles.kv.then(|| kv_mesh.cache_ctrl());
   let witness_ctrl_tx = (roles.consensus || roles.kv).then(|| kv_mesh.witness_ctrl_tx());
   let raw_cache = RawDevCache::preload(&cfg.node.nvme_li);
-  let (kv_backend, extra_handles) = match boot_pg_core_backend(PgCoreBootCtx {
-    cfg: &cfg,
-    roles,
-    node_id,
-    core_idx: 0,
-    mesh: &kv_mesh,
-    raw_cache: &raw_cache,
-    stop: &backend_stop,
+  let (kv_backend, extra_handles) = match cold_pin(|| {
+    boot_pg_core_backend(PgCoreBootCtx {
+      cfg: &cfg,
+      roles,
+      node_id,
+      core_idx: 0,
+      mesh: &kv_mesh,
+      raw_cache: &raw_cache,
+      stop: &backend_stop,
+    })
   })
   .await
   {
@@ -165,13 +170,16 @@ async fn serve_production(
     let bstop = backend_stop.clone();
     let sstop = stop.clone();
     let berr = Rc::clone(&backend_err);
-    match try_spawn_local_in(BACKGROUND_GROUP, async move {
-      if let Err(err) = await_listener_li(&bstop, extra_handles).await {
-        sstop.trigger();
-        bstop.trigger();
-        record_failure(&berr, err);
-      }
-    }) {
+    match try_spawn_local_in(
+      BACKGROUND_GROUP,
+      cold_pin(move || async move {
+        if let Err(err) = await_listener_li(&bstop, extra_handles).await {
+          sstop.trigger();
+          bstop.trigger();
+          record_failure(&berr, err);
+        }
+      }),
+    ) {
       Ok(handle) => Some(handle),
       Err(err) => {
         early_boot_done.trigger();
@@ -201,19 +209,20 @@ async fn serve_production(
   let pg_cfg = pg_engine_cfg_for_daemon(&cfg)?;
   let lock_wake = Rc::new(MeshLockWake::new().map_err(|err| Error::Server(err.to_string()))?);
   let plane = Rc::new(Plane::new(kv_backend.clone()).map_err(|e| Error::Server(e.to_string()))?);
+  let seed = cfg.admin_uds.is_none();
   let build_res = async {
     let engine =
       EngineCtx::from_backend_with_wake_and_plane(kv_backend, plane, &pg_cfg, node_id, lock_wake)?;
     register_module_static_schemas(&engine);
-    cold_stack(
+    cold_pin(move || {
       AnyDbBuilder::new(pg_cfg)
         .with_plugin_set(plugin_set)
         // Production (`admin_uds.is_some()`) defers catalog creation until
         // bootstrap completes; `serve_instance_inner` then ensures
         // `DEFAULT_PG_DATABASE` under `TenantId::ROOT` before opening PG.
-        .with_seed(cfg.admin_uds.is_none())
-        .build_with_engine::<_, Plane<NodeKvBackend>, BackgroundCdcFeed>(engine, Tso::ZERO),
-    )
+        .with_seed(seed)
+        .build_with_engine::<_, Plane<NodeKvBackend>, BackgroundCdcFeed>(engine, Tso::ZERO)
+    })
     .await
     .map_err(Error::from)
   }
@@ -233,51 +242,56 @@ async fn serve_production(
       });
     }
   };
-  let drain_ctx = resolve_cluster_drain_ctx(&cfg, roles, node_id, &kv_mesh, boot_inc).await;
+  let drain_ctx =
+    cold_pin(|| resolve_cluster_drain_ctx(&cfg, roles, node_id, &kv_mesh, boot_inc)).await;
   let backup_root = runtime_backup_root_from_env()?;
-  let serve_res = cold_stack(serve_instance_inner(
-    cfg,
-    instance,
-    stop,
-    InstanceHooks {
-      opener: move |engine| {
-        Ok(BackupRootOpener::new(
-          KvOpener::<_, _, BackgroundCdcFeed>::new(engine),
-          backup_root.clone(),
-        ))
+  let serve_res = cold_pin(move || {
+    serve_instance_inner(
+      cfg,
+      instance,
+      stop,
+      InstanceHooks {
+        opener: move |engine| {
+          Ok(BackupRootOpener::new(
+            KvOpener::<_, _, BackgroundCdcFeed>::new(engine),
+            backup_root.clone(),
+          ))
+        },
+        hook: EmbedClusterHook::new,
+        module,
+        prod_roles: Some(roles),
+        witness_ctrl_tx,
+        #[cfg(feature = "role-kv")]
+        cache_ctrl,
+        #[cfg(any(
+          feature = "role-obj",
+          feature = "role-kv",
+          feature = "role-s3",
+          feature = "role-worker",
+          feature = "role-compact",
+          feature = "mail_send"
+        ))]
+        node_obj,
+        #[cfg(feature = "mail_send")]
+        mail_init,
+        #[cfg(feature = "role-s3")]
+        node_kv,
+        #[cfg(feature = "worker_workerd")]
+        commit_wake,
       },
-      hook: EmbedClusterHook::new,
-      module,
-      prod_roles: Some(roles),
-      witness_ctrl_tx,
-      #[cfg(feature = "role-kv")]
-      cache_ctrl,
-      #[cfg(any(
-        feature = "role-obj",
-        feature = "role-kv",
-        feature = "role-s3",
-        feature = "role-worker",
-        feature = "role-compact",
-        feature = "mail_send"
-      ))]
-      node_obj,
-      #[cfg(feature = "mail_send")]
-      mail_init,
-      #[cfg(feature = "role-s3")]
-      node_kv,
-      #[cfg(feature = "worker_workerd")]
-      commit_wake,
-    },
-  ))
+    )
+  })
   .await;
-  finish_serve_with_cluster_drain(
-    serve_res,
-    drain,
-    &drain_ctx,
-    &backend_stop,
-    backend_watch,
-    &backend_err,
-  )
+  cold_pin(|| {
+    finish_serve_with_cluster_drain(
+      serve_res,
+      drain,
+      &drain_ctx,
+      &backend_stop,
+      backend_watch,
+      &backend_err,
+    )
+  })
   .await
 }
 

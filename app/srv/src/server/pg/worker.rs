@@ -23,7 +23,7 @@ use anydb_tenant::TenantPlane;
 use hio::current_net_core;
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_conn::{CoreStat as ServerStat, TlsMode, TlsSource};
-use hio_exec::{JoinHandle, cold_stack, timeout, try_spawn_local_in};
+use hio_exec::{JoinHandle, cold_pin, timeout, try_spawn_local_in};
 #[cfg(feature = "worker_workerd")]
 use hio_sync::Notify;
 use sd_reload::DrainGate;
@@ -161,10 +161,11 @@ where
   O: Fn(Rc<EngineCtx<B, TenantPlane<B>>>) -> Result<Op>,
   H: Fn(Rc<EngineCtx<B, TenantPlane<B>>>) -> EmbedClusterHook<B, TenantPlane<B>, S>,
 {
-  serve_worker_with_gate(ctx, None).await
+  cold_pin(move || serve_worker_with_gate(ctx, None)).await
 }
 
 /// Serves one SQL worker core's listeners with an optional reload drain gate.
+#[inline(never)]
 pub(super) async fn serve_worker_with_gate<B, S, Op, M, O, H>(
   ctx: WorkerCtx<B, M, O, H>,
   drain_gate: Option<DrainGate>,
@@ -257,14 +258,16 @@ where
   }
   .await;
   if let Err(err) = bg_res {
-    return finish_worker_exit(
-      &stop,
-      task_li,
-      &auth,
-      stop_auth_on_exit,
-      worker_core_id,
-      Err(err),
-    )
+    return cold_pin(|| {
+      finish_worker_exit(
+        &stop,
+        task_li,
+        &auth,
+        stop_auth_on_exit,
+        worker_core_id,
+        Err(err),
+      )
+    })
     .await;
   }
   // Plain TCP, TLS TCP and the Unix socket share one worker core and one
@@ -274,20 +277,22 @@ where
   // wire pids of the three allocators disjoint.
 
   if !boot_gate.wait_ready(&stop).await {
-    return finish_worker_exit(
-      &stop,
-      task_li,
-      &auth,
-      stop_auth_on_exit,
-      worker_core_id,
-      Ok(()),
-    )
+    return cold_pin(|| {
+      finish_worker_exit(
+        &stop,
+        task_li,
+        &auth,
+        stop_auth_on_exit,
+        worker_core_id,
+        Ok(()),
+      )
+    })
     .await;
   }
   // Waiting on admin UDS bootstrap can exceed the 50ms CDC freshness window.
   engine.tenant_plane().confirm_cdc_sync();
 
-  let spawn_res: Result<()> = async {
+  let spawn_res: Result<()> = cold_pin(|| async {
     #[cfg(feature = "worker_workerd")]
     if roles.worker {
       let worker_obj = obj.clone().ok_or_else(|| {
@@ -315,12 +320,21 @@ where
         handle_li.push(http_handle);
       }
       let worker_stop = stop.clone();
-      let worker_handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
-        worker_runtime
-          .run_with_secret_cdc_and_fetch(worker_stop, deploy_rx, fetch_rx, commit_wake)
+      let worker_handle = try_spawn_local_in(
+        BACKGROUND_GROUP,
+        cold_pin(move || async move {
+          cold_pin(move || {
+            worker_runtime.run_with_secret_cdc_and_fetch(
+              worker_stop,
+              deploy_rx,
+              fetch_rx,
+              commit_wake,
+            )
+          })
           .await;
-        Ok(())
-      })
+          Ok(())
+        }),
+      )
       .map_err(|err| Error::Server(format!("failed to spawn worker runtime: {err}")))?;
       handle_li.push(worker_handle);
     } else {
@@ -351,7 +365,9 @@ where
       let _ = (deploy_rx, drain_gate);
     }
 
-    handle_li.extend(valkey_listen::spawn(&cfg, &engine, is_first, worker_core_id, &stop).await?);
+    handle_li.extend(
+      cold_pin(|| valkey_listen::spawn(&cfg, &engine, is_first, worker_core_id, &stop)).await?,
+    );
     if let (Some(mut net_cfg), Some(plain_cancel)) = (net_cfg, cancel.plain) {
       net_cfg.cancel = cancel.hub.clone();
       let pg_cfg = cfg
@@ -381,15 +397,18 @@ where
       let plain_opener = opener(Rc::clone(&engine))?;
       let plain_stop = stop.clone();
       let task_stop = stop.clone();
-      let plain_handle = try_spawn_local_in(OLTP_GROUP, async move {
-        let result = cold_stack(server.run(listener, plain_stop, plain_opener))
-          .await
-          .map_err(|err| Error::Server(err.to_string()));
-        if result.is_err() {
-          task_stop.trigger();
-        }
-        result
-      })
+      let plain_handle = try_spawn_local_in(
+        OLTP_GROUP,
+        cold_pin(move || async move {
+          let result = cold_pin(move || server.run(listener, plain_stop, plain_opener))
+            .await
+            .map_err(|err| Error::Server(err.to_string()));
+          if result.is_err() {
+            task_stop.trigger();
+          }
+          result
+        }),
+      )
       .map_err(|err| Error::Server(format!("failed to spawn pg plain listener: {err}")))?;
       handle_li.push(plain_handle);
     }
@@ -406,18 +425,20 @@ where
         feature = "mail_send"
       ))]
       {
-        cold_stack(module.spawn_li_with_obj(
-          ModuleCoreCtx {
-            cfg: &cfg,
-            backend: &engine.backend,
-            scope: &scope,
-            node_id: engine.node_id_wire(),
-            core_id: worker_core_id,
-            stop: &stop,
-            stat_li: &stat_li,
-          },
-          obj,
-        ))
+        cold_pin(|| {
+          module.spawn_li_with_obj(
+            ModuleCoreCtx {
+              cfg: &cfg,
+              backend: &engine.backend,
+              scope: &scope,
+              node_id: engine.node_id_wire(),
+              core_id: worker_core_id,
+              stop: &stop,
+              stat_li: &stat_li,
+            },
+            obj,
+          )
+        })
         .await
       }
       #[cfg(not(any(
@@ -429,15 +450,17 @@ where
         feature = "mail_send"
       )))]
       {
-        cold_stack(module.spawn_li(ModuleCoreCtx {
-          cfg: &cfg,
-          backend: &engine.backend,
-          scope: &scope,
-          node_id: engine.node_id_wire(),
-          core_id: worker_core_id,
-          stop: &stop,
-          stat_li: &stat_li,
-        }))
+        cold_pin(|| {
+          module.spawn_li(ModuleCoreCtx {
+            cfg: &cfg,
+            backend: &engine.backend,
+            scope: &scope,
+            node_id: engine.node_id_wire(),
+            core_id: worker_core_id,
+            stop: &stop,
+            stat_li: &stat_li,
+          })
+        })
         .await
       }
     };
@@ -466,15 +489,18 @@ where
       let tls_opener = opener(Rc::clone(&engine))?;
       let tls_stop = stop.clone();
       let task_stop = stop.clone();
-      let tls_handle = try_spawn_local_in(OLTP_GROUP, async move {
-        let result = cold_stack(tls_server.run(tls_listener, tls_stop, tls_opener))
-          .await
-          .map_err(|err| Error::Server(err.to_string()));
-        if result.is_err() {
-          task_stop.trigger();
-        }
-        result
-      })
+      let tls_handle = try_spawn_local_in(
+        OLTP_GROUP,
+        cold_pin(move || async move {
+          let result = cold_pin(move || tls_server.run(tls_listener, tls_stop, tls_opener))
+            .await
+            .map_err(|err| Error::Server(err.to_string()));
+          if result.is_err() {
+            task_stop.trigger();
+          }
+          result
+        }),
+      )
       .map_err(|err| Error::Server(format!("failed to spawn pg TLS listener: {err}")))?;
       handle_li.push(tls_handle);
     }
@@ -493,26 +519,31 @@ where
       let uds_opener = opener(Rc::clone(&engine))?;
       let uds_hook = hook(Rc::clone(&engine));
       let task_stop = stop.clone();
-      let uds_handle = try_spawn_local_in(OLTP_GROUP, async move {
-        let result = cold_stack(serve_uds(UdsCtx {
-          cfg: uds_cfg,
-          engine: uds_engine,
-          auth: uds_auth,
-          path,
-          stop: uds_stop,
-          stat_li: uds_stat,
-          cancel: uds_cancel,
-          registry: uds_registry,
-          idle_group: uds_idle_group,
-          opener: uds_opener,
-          hook: uds_hook,
-        }))
-        .await;
-        if result.is_err() {
-          task_stop.trigger();
-        }
-        result
-      })
+      let uds_handle = try_spawn_local_in(
+        OLTP_GROUP,
+        cold_pin(move || async move {
+          let result = cold_pin(move || {
+            serve_uds(UdsCtx {
+              cfg: uds_cfg,
+              engine: uds_engine,
+              auth: uds_auth,
+              path,
+              stop: uds_stop,
+              stat_li: uds_stat,
+              cancel: uds_cancel,
+              registry: uds_registry,
+              idle_group: uds_idle_group,
+              opener: uds_opener,
+              hook: uds_hook,
+            })
+          })
+          .await;
+          if result.is_err() {
+            task_stop.trigger();
+          }
+          result
+        }),
+      )
       .map_err(|err| Error::Server(format!("failed to spawn pg UDS listener: {err}")))?;
       handle_li.push(uds_handle);
     }
@@ -523,7 +554,7 @@ where
       );
     }
     Ok(())
-  }
+  })
   .await;
 
   let result = match spawn_res {
@@ -531,11 +562,12 @@ where
       stop.wait().await;
       Ok(())
     }
-    Ok(()) => await_listener_li(&stop, handle_li).await,
+    Ok(()) => cold_pin(|| await_listener_li(&stop, handle_li)).await,
     Err(err) => {
       stop.trigger();
       if !handle_li.is_empty() {
-        let _ = timeout(Duration::from_secs(2), await_listener_li(&stop, handle_li)).await;
+        let _ =
+          cold_pin(|| timeout(Duration::from_secs(2), await_listener_li(&stop, handle_li))).await;
       }
       Err(err)
     }
@@ -544,14 +576,16 @@ where
   // just observed, so the shared exit order notifies, drains them under a
   // bounded deadline and only then closes the tenant plane; closing it earlier
   // would pull the plane out from under a task still holding the engine.
-  finish_worker_exit(
-    &stop,
-    task_li,
-    &auth,
-    stop_auth_on_exit,
-    worker_core_id,
-    result,
-  )
+  cold_pin(|| {
+    finish_worker_exit(
+      &stop,
+      task_li,
+      &auth,
+      stop_auth_on_exit,
+      worker_core_id,
+      result,
+    )
+  })
   .await
 }
 
@@ -588,6 +622,7 @@ where
 }
 
 /// Serves the optional PostgreSQL Unix socket on its own server instance.
+#[inline(never)]
 async fn serve_uds<B, P, S, Op>(ctx: UdsCtx<B, P, S, Op>) -> Result<()>
 where
   B: KvStore + Clone + 'static,

@@ -27,7 +27,7 @@ use anydb_net::Shutdown;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_tenant::{Error as TenantError, TenantPlane};
 use hio_ctrl::ExpBackoff;
-use hio_exec::{Either, JoinHandle, select, sleep, spawn_local};
+use hio_exec::{Either, JoinHandle, cold_pin, select, sleep, spawn_local};
 use hio_sync::AbortSource;
 use hio_trait::SockCfg;
 use sd_reload::{DrainGate, DrainGuard};
@@ -181,28 +181,40 @@ fn spawn_authority_tasks<B: KvStore + CdcSource + Clone + 'static, D: DynamicZon
   let Some((udp_guard, tcp_guard)) = enter_listener_guards(gate.as_ref()) else {
     return Vec::new();
   };
+  let udp_authority = Rc::clone(&authority);
+  let udp_cfg = dns_cfg.clone();
+  let udp_stop = stop.clone();
+  let udp_gate = gate.clone();
+  let tcp_authority = Rc::clone(&authority);
+  let tcp_stop = stop.clone();
+  let tcp_gate = gate.clone();
+  let cdc_stop = stop.clone();
   vec![
-    spawn_local(serve_with_stop(
-      DnsListener::Udp(udp_sock),
-      Rc::clone(&authority),
-      dns_cfg.clone(),
-      ServeStopOpt {
-        stop: stop.clone(),
-        gate: gate.clone(),
-        drain_guard: udp_guard,
-      },
-    )),
-    spawn_local(serve_with_stop(
-      DnsListener::Tcp(tcp_listener),
-      Rc::clone(&authority),
-      dns_cfg,
-      ServeStopOpt {
-        stop: stop.clone(),
-        gate: gate.clone(),
-        drain_guard: tcp_guard,
-      },
-    )),
-    spawn_local(watch_cdc(authority, stop.clone(), gate)),
+    spawn_local(cold_pin(move || {
+      serve_with_stop(
+        DnsListener::Udp(udp_sock),
+        udp_authority,
+        udp_cfg,
+        ServeStopOpt {
+          stop: udp_stop,
+          gate: udp_gate,
+          drain_guard: udp_guard,
+        },
+      )
+    })),
+    spawn_local(cold_pin(move || {
+      serve_with_stop(
+        DnsListener::Tcp(tcp_listener),
+        tcp_authority,
+        dns_cfg,
+        ServeStopOpt {
+          stop: tcp_stop,
+          gate: tcp_gate,
+          drain_guard: tcp_guard,
+        },
+      )
+    })),
+    spawn_local(cold_pin(move || watch_cdc(authority, cdc_stop, gate))),
   ]
 }
 
@@ -544,7 +556,9 @@ pub(super) fn spawn_dns_verify_task<B: KvStore + CdcSource + Clone + 'static>(
     .map_err(|err| Error::Invalid(format!("tenant plane init failed: {err}")))?;
   let emitter = TenantPlaneEmitter(Rc::new(tenant_plane));
   let task_stop = stop.clone();
-  let handle = spawn_local(async move {
+  // Isolate the verify loop future on the heap inside `cold_pin` so neither
+  // `spawn_dns_verify_task` nor `take_output_task` reserves its frame size.
+  let handle = spawn_local(cold_pin(move || async move {
     let ctx = VerifyLoopCtx {
       plane: &plane,
       cols: &cols,
@@ -553,6 +567,6 @@ pub(super) fn spawn_dns_verify_task<B: KvStore + CdcSource + Clone + 'static>(
       verify_cfg: &verify_cfg,
     };
     run_dns_verify_loop(ctx, task_stop, gate).await
-  });
+  }));
   Ok(Some(handle))
 }

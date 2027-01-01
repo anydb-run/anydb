@@ -13,7 +13,7 @@ use hio::{
   tcp::{TcpStream, listen_reused},
 };
 use hio_conn::{IoStream, NetConn, TlsMode};
-use hio_exec::{cold_stack, try_spawn_local_in};
+use hio_exec::{cold_pin, try_spawn_local_in};
 
 use super::super::{
   sched::{BACKGROUND_GROUP, OLTP_GROUP},
@@ -35,6 +35,7 @@ const TLS_MATERIAL_ERR: &str = "Valkey TLS needs cert and key";
 /// Disabled Valkey configuration returns an empty handle list. A dedicated
 /// TLS listener rejects disabled or incomplete TLS configuration before any
 /// socket is bound.
+#[inline(never)]
 pub(super) async fn spawn<B>(
   cfg: &DaemonCfg,
   engine: &Rc<EngineCtx<B, TenantPlane<B>>>,
@@ -51,7 +52,7 @@ where
   let mut handle_li = Vec::new();
   if is_first {
     for &(tenant, addr) in &cfg.dir_services.valkey_source_li {
-      let link = valkey::follow(valkey::FollowArgs {
+      let args = valkey::FollowArgs {
         plane: Rc::clone(engine.tenant_plane()),
         kv: engine.kv_backend(),
         id: tenant,
@@ -59,8 +60,8 @@ where
         allowed: addr,
         local: vk.plain_listen,
         stop: stop.clone(),
-      });
-      let handle = try_spawn_local_in(BACKGROUND_GROUP, async move { cold_stack(link).await })
+      };
+      let handle = try_spawn_local_in(BACKGROUND_GROUP, cold_pin(move || valkey::follow(args)))
         .map_err(|e| Error::Server(e.to_string()))?;
       handle_li.push(handle);
     }
@@ -93,26 +94,33 @@ where
     .tls_listen
     .map(|addr| listen_reused(addr).map_err(|e| Error::Server(e.to_string())))
     .transpose()?;
-  let server = wire::serve_listeners::<_, _, _, IoStream<PlatDriver>>(
-    wire::Listeners::new(plain, tls, mode == TlsMode::Require, accept),
-    Rc::clone(engine.tenant_plane()),
-    engine.kv_backend(),
-    engine.sys_kv_backend(),
-    wire::ServeCfg::new(
-      u64::from(engine.node_id_wire()),
-      cfg.engine.shared.usage_flush_interval_ms,
-    )
-    .with_core(worker_core),
-    stop.abort_token(),
-  );
+  let listeners = wire::Listeners::new(plain, tls, mode == TlsMode::Require, accept);
+  let plane = Rc::clone(engine.tenant_plane());
+  let kv = engine.kv_backend();
+  let sys_kv = engine.sys_kv_backend();
+  let serve_cfg = wire::ServeCfg::new(
+    u64::from(engine.node_id_wire()),
+    cfg.engine.shared.usage_flush_interval_ms,
+  )
+  .with_core(worker_core);
+  let abort = stop.abort_token();
   let task_stop = stop.clone();
-  let handle = try_spawn_local_in(OLTP_GROUP, async move {
-    let result = cold_stack(server).await.map_err(Error::Server);
-    if result.is_err() {
-      task_stop.trigger();
-    }
-    result
-  })
+  let handle = try_spawn_local_in(
+    OLTP_GROUP,
+    cold_pin(move || async move {
+      let result = cold_pin(move || {
+        wire::serve_listeners::<_, _, _, IoStream<PlatDriver>>(
+          listeners, plane, kv, sys_kv, serve_cfg, abort,
+        )
+      })
+      .await
+      .map_err(Error::Server);
+      if result.is_err() {
+        task_stop.trigger();
+      }
+      result
+    }),
+  )
   .map_err(|e| Error::Server(e.to_string()))?;
   handle_li.push(handle);
   Ok(handle_li)

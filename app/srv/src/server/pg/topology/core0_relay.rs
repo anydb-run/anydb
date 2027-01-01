@@ -13,7 +13,7 @@ use anydb_pg_engine::Error as EngineError;
 use anydb_spi_type::EngineId;
 use hio_chan::{CloseHandle, MAsyncRx, MAsyncTx, mpmc};
 use hio_conn::CoreStat as ServerStat;
-use hio_exec::{Either, select, sleep, try_spawn_local_in};
+use hio_exec::{Either, cold_pin, select, sleep, try_spawn_local_in};
 
 use super::{
   NodeEngineCtx,
@@ -105,20 +105,23 @@ pub(super) fn spawn_core0_coord(
 ) {
   let coord_stop = core_stop.clone();
   let coord_grace = Duration::from_millis(shutdown_grace_ms).saturating_add(Duration::from_secs(5));
-  if try_spawn_local_in(BACKGROUND_GROUP, async move {
-    coord_stop.wait().await;
-    let mut deadline = pin!(sleep(coord_grace));
-    let mut done = 0_usize;
-    while done < worker_cnt {
-      match select(&mut deadline, worker_exit_rx.recv()).await {
-        Either::Left(()) | Either::Right(Err(_)) => break,
-        Either::Right(Ok(())) => done = done.saturating_add(1),
+  if try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      coord_stop.wait().await;
+      let mut deadline = pin!(sleep(coord_grace));
+      let mut done = 0_usize;
+      while done < worker_cnt {
+        match select(&mut deadline, worker_exit_rx.recv()).await {
+          Either::Left(()) | Either::Right(Err(_)) => break,
+          Either::Right(Ok(())) => done = done.saturating_add(1),
+        }
       }
-    }
-    // Worker core final usage flushes are awaited by the Infra drain path;
-    // closing the Infra stop handle needs no fixed delay.
-    drop(infra_stop_tx);
-  })
+      // Worker core final usage flushes are awaited by the Infra drain path;
+      // closing the Infra stop handle needs no fixed delay.
+      drop(infra_stop_tx);
+    }),
+  )
   .is_err()
   {
     core_stop.trigger();
@@ -138,14 +141,17 @@ pub(super) fn spawn_backend_stop_bridges(
   let (boot_ok_tx, boot_ok_rx) = mpmc::one_async::<()>();
   let boot_core_stop = core_stop.clone();
   let boot_backend_stop = backend_stop.clone();
-  if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    if !matches!(
-      select(boot_ok_rx.recv(), boot_core_stop.wait()).await,
-      Either::Left(Ok(()))
-    ) {
-      boot_backend_stop.trigger();
-    }
-  }) {
+  if let Err(err) = try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      if !matches!(
+        select(boot_ok_rx.recv(), boot_core_stop.wait()).await,
+        Either::Left(Ok(()))
+      ) {
+        boot_backend_stop.trigger();
+      }
+    }),
+  ) {
     core_stop.trigger();
     backend_stop.trigger();
     return Err(EngineError::Runtime(Box::new(format!(
@@ -154,10 +160,13 @@ pub(super) fn spawn_backend_stop_bridges(
   }
 
   let post_stop = backend_stop.clone();
-  if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let _ = select(post_stop.wait(), b_stop_rx.recv()).await;
-    post_stop.trigger();
-  }) {
+  if let Err(err) = try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let _ = select(post_stop.wait(), b_stop_rx.recv()).await;
+      post_stop.trigger();
+    }),
+  ) {
     core_stop.trigger();
     backend_stop.trigger();
     return Err(EngineError::Runtime(Box::new(format!(
@@ -183,27 +192,30 @@ pub(super) fn spawn_backend_extra_watcher(
   let watch_b_stop = backend_stop.clone();
   let watch_c_stop = core_stop.clone();
   let stop_tx_err = stop_tx_all.to_vec();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    match await_listener_li(&watch_b_stop, extra_handles).await {
-      Ok(()) => {
-        let _ = b_done_tx.try_send(Ok(()));
-      }
-      Err(err) => {
-        if !watch_b_stop.hit() {
-          watch_b_stop.trigger();
-          watch_c_stop.trigger();
-          send_stop_all(&stop_tx_err, false);
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      match await_listener_li(&watch_b_stop, extra_handles).await {
+        Ok(()) => {
+          let _ = b_done_tx.try_send(Ok(()));
         }
-        if let Some(err_tx) = core0_err_sender {
-          let msg = err.to_string();
-          let _ = err_tx.try_send(err);
-          let _ = b_done_tx.try_send(Err(Error::Server(msg)));
-        } else {
-          let _ = b_done_tx.try_send(Err(err));
+        Err(err) => {
+          if !watch_b_stop.hit() {
+            watch_b_stop.trigger();
+            watch_c_stop.trigger();
+            send_stop_all(&stop_tx_err, false);
+          }
+          if let Some(err_tx) = core0_err_sender {
+            let msg = err.to_string();
+            let _ = err_tx.try_send(err);
+            let _ = b_done_tx.try_send(Err(Error::Server(msg)));
+          } else {
+            let _ = b_done_tx.try_send(Err(err));
+          }
         }
       }
-    }
-  })
+    }),
+  )
   .map(|_| ())
   .map_err(|err| {
     core_stop.trigger();
@@ -223,20 +235,23 @@ pub(super) fn spawn_core_stop_relay(
   let (boot_stop_tx, boot_stop_rx) = mpmc::one_async::<()>();
   let (worker_stop_tx, worker_stop_rx) = mpmc::one_async::<()>();
   let relay_stop = core_stop.clone();
-  if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    match select(relay_stop.wait(), worker_stop_rx.recv()).await {
-      Either::Left(()) => {
-        let _ = boot_stop_tx.try_send(());
+  if let Err(err) = try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      match select(relay_stop.wait(), worker_stop_rx.recv()).await {
+        Either::Left(()) => {
+          let _ = boot_stop_tx.try_send(());
+        }
+        Either::Right(Ok(())) => {
+          relay_stop.trigger();
+        }
+        Either::Right(Err(_)) => {
+          relay_stop.wait().await;
+          let _ = boot_stop_tx.try_send(());
+        }
       }
-      Either::Right(Ok(())) => {
-        relay_stop.trigger();
-      }
-      Either::Right(Err(_)) => {
-        relay_stop.wait().await;
-        let _ = boot_stop_tx.try_send(());
-      }
-    }
-  }) {
+    }),
+  ) {
     core_stop.trigger();
     return Err(EngineError::Runtime(Box::new(format!(
       "failed to spawn worker stop relay: {err}"
@@ -260,20 +275,23 @@ pub(super) fn bridge_worker_shutdown(
     return Ok(());
   }
   let ws_stop = worker_stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    match select(ws_stop.wait(), boot_stop_rx.recv()).await {
-      Either::Left(()) => {
-        let _ = worker_stop_tx.try_send(());
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      match select(ws_stop.wait(), boot_stop_rx.recv()).await {
+        Either::Left(()) => {
+          let _ = worker_stop_tx.try_send(());
+        }
+        Either::Right(Ok(())) => {
+          ws_stop.trigger();
+        }
+        Either::Right(Err(_)) => {
+          ws_stop.wait().await;
+          let _ = worker_stop_tx.try_send(());
+        }
       }
-      Either::Right(Ok(())) => {
-        ws_stop.trigger();
-      }
-      Either::Right(Err(_)) => {
-        ws_stop.wait().await;
-        let _ = worker_stop_tx.try_send(());
-      }
-    }
-  })
+    }),
+  )
   .map_err(|err| {
     worker_stop.trigger();
     Error::Server(format!("failed to spawn worker shutdown bridge: {err}"))
@@ -316,35 +334,39 @@ pub(super) async fn init_worker_boot_gate(
     let mut admin_uds = None;
     if let Some(admin_uds_path) = cfg.admin_uds.clone() {
       #[cfg(feature = "mail_send")]
-      let listener = start_admin_uds_task_with_mail(
-        Rc::clone(engine.tenant_plane()),
-        admin_uds_path,
-        cfg.node_key.clone(),
-        init_gate.clone(),
-        module.admin_mail_init_cfg(engine.backend.obj()),
-        AdminUdsCtrl {
-          stop,
-          witness_tx,
-          #[cfg(feature = "role-kv")]
-          cache_ctrl,
-          pg_auth_inval,
-        },
-      )
+      let listener = cold_pin(|| {
+        start_admin_uds_task_with_mail(
+          Rc::clone(engine.tenant_plane()),
+          admin_uds_path,
+          cfg.node_key.clone(),
+          init_gate.clone(),
+          module.admin_mail_init_cfg(engine.backend.obj()),
+          AdminUdsCtrl {
+            stop,
+            witness_tx,
+            #[cfg(feature = "role-kv")]
+            cache_ctrl,
+            pg_auth_inval,
+          },
+        )
+      })
       .await?;
       #[cfg(not(feature = "mail_send"))]
-      let listener = start_admin_uds_task(
-        Rc::clone(engine.tenant_plane()),
-        admin_uds_path,
-        cfg.node_key.clone(),
-        init_gate.clone(),
-        AdminUdsCtrl {
-          stop,
-          witness_tx,
-          #[cfg(feature = "role-kv")]
-          cache_ctrl,
-          pg_auth_inval,
-        },
-      )
+      let listener = cold_pin(|| {
+        start_admin_uds_task(
+          Rc::clone(engine.tenant_plane()),
+          admin_uds_path,
+          cfg.node_key.clone(),
+          init_gate.clone(),
+          AdminUdsCtrl {
+            stop,
+            witness_tx,
+            #[cfg(feature = "role-kv")]
+            cache_ctrl,
+            pg_auth_inval,
+          },
+        )
+      })
       .await?;
       admin_uds = Some(listener);
     }
@@ -359,15 +381,18 @@ pub(super) async fn init_worker_boot_gate(
   let gate_share = gate.clone();
   let gate_plane = Rc::clone(engine.tenant_plane());
   let gate_stop = stop.clone();
-  if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    if matches!(
-      select(gate_stop.wait(), rx.recv()).await,
-      Either::Right(Ok(true))
-    ) {
-      gate_plane.confirm_cdc_sync();
-      gate_share.mark_ready();
-    }
-  }) {
+  if let Err(err) = try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      if matches!(
+        select(gate_stop.wait(), rx.recv()).await,
+        Either::Right(Ok(true))
+      ) {
+        gate_plane.confirm_cdc_sync();
+        gate_share.mark_ready();
+      }
+    }),
+  ) {
     stop.trigger();
     return Err(Error::Server(format!(
       "failed to spawn boot-gate waiter task: {err}"
@@ -402,7 +427,7 @@ fn resolve_shared_relay_obj(
 
 pub(super) fn spawn_core0_boot_relay(relay: Core0RelayCfg) -> Result<()> {
   let stop = relay.stop.clone();
-  let fut = async move {
+  let fut = cold_pin(move || async move {
     let mut boot_ready = relay.boot_ready;
     let mut reload_handle = relay.reload_handle;
     // Notify pre-init readiness before any bootstrap wait so systemd does not
@@ -414,17 +439,21 @@ pub(super) fn spawn_core0_boot_relay(relay: Core0RelayCfg) -> Result<()> {
         &relay.stop,
       );
     }
-    match ensure_startup_bootstrap_wait(
-      relay.engine.tenant_plane(),
-      !relay.cfg.node.consensus_peer_li.is_empty(),
-      &relay.stop,
-    )
+    match cold_pin(|| {
+      ensure_startup_bootstrap_wait(
+        relay.engine.tenant_plane(),
+        !relay.cfg.node.consensus_peer_li.is_empty(),
+        &relay.stop,
+      )
+    })
     .await
     {
       Ok(true) => {
         if relay.need_root_pg_db {
           relay.engine.tenant_plane().confirm_cdc_sync();
-          if let Err(err) = ensure_root_default_pg_database(&relay.engine, &relay.stop).await {
+          if let Err(err) =
+            cold_pin(|| ensure_root_default_pg_database(&relay.engine, &relay.stop)).await
+          {
             let mut slot = relay.failure.borrow_mut();
             if slot.is_none() {
               *slot = Some(err);
@@ -456,7 +485,9 @@ pub(super) fn spawn_core0_boot_relay(relay: Core0RelayCfg) -> Result<()> {
         }
         if relay.need_root_pg_db {
           relay.engine.tenant_plane().confirm_cdc_sync();
-          if let Err(err) = ensure_root_default_pg_database(&relay.engine, &relay.stop).await {
+          if let Err(err) =
+            cold_pin(|| ensure_root_default_pg_database(&relay.engine, &relay.stop)).await
+          {
             let mut slot = relay.failure.borrow_mut();
             if slot.is_none() {
               *slot = Some(err);
@@ -593,7 +624,7 @@ pub(super) fn spawn_core0_boot_relay(relay: Core0RelayCfg) -> Result<()> {
       }
     }
     if !bg_handles.is_empty()
-      && let Err(err) = await_listener_li(&relay.stop, bg_handles).await
+      && let Err(err) = cold_pin(|| await_listener_li(&relay.stop, bg_handles)).await
     {
       let mut slot = relay.failure.borrow_mut();
       if slot.is_none() {
@@ -605,7 +636,7 @@ pub(super) fn spawn_core0_boot_relay(relay: Core0RelayCfg) -> Result<()> {
     // handle, and receivers would otherwise treat a completed relay as an
     // aborted boot when the cancellation closes before readiness is observed.
     relay.stop.wait().await;
-  };
+  });
   try_spawn_local_in(BACKGROUND_GROUP, fut).map_err(|err| {
     stop.trigger();
     Error::Server(format!("failed to spawn boot-gate relay task: {err}"))

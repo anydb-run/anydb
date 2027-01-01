@@ -15,7 +15,7 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::TableId;
 use anydb_store::{SqlTxn, SqlTxnHandle, SqlTxnOwner};
-use hio_exec::try_spawn_local;
+use hio_exec::{cold_pin, try_spawn_local};
 use hio_sync::AbortSource;
 
 use super::{prelude::*, *};
@@ -264,7 +264,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     let time_zone = self.effective_time_zone();
     let effect = Rc::new(RefCell::new(EvalEffect::default()));
     effect.borrow_mut().set_time_zone_name(&time_zone);
-    let worker = try_spawn_local(async move {
+    let worker = try_spawn_local(cold_pin(move || async move {
       let bridge = BridgeCtx {
         engine: engine.as_ref(),
         engine_rc: Rc::clone(&engine),
@@ -299,8 +299,11 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         tier2_id,
         trampoline: RoutineTrampoline::default(),
       };
-      run_copy_from(&bridge, &payload, worker_mailbox).await
-    })
+      // Isolate `run_copy_from` in its own heap box so neither the spawned
+      // future nor `build_copy_in_stream` retains the `COPY FROM` state machine
+      // inline in `--profile perf`.
+      cold_pin(|| run_copy_from(&bridge, &payload, worker_mailbox)).await
+    }))
     .map_err(|err| {
       pg_error(
         SQLSTATE_INTERNAL_ERROR,

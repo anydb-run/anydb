@@ -20,8 +20,8 @@ use anydb_spi_type::{DatabaseId, DeadlineMs, RowScratch, SchemaId, TenantId};
 use anydb_tenant::TenantPlane;
 use hio_ctrl::ExpBackoff;
 use hio_exec::{
-  Either, ExecError, JoinHandle, select, sleep, try_now_ms, try_now_ns, try_spawn_local_in,
-  try_wall_clock_ms,
+  Either, ExecError, JoinHandle, cold_pin, select, sleep, try_now_ms, try_now_ns,
+  try_spawn_local_in, try_wall_clock_ms,
 };
 use ihash::HashSet;
 
@@ -103,17 +103,20 @@ where
     return false;
   };
   let stop = stop.clone();
-  if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let _guard = guard;
-    resume_org_destroy_loop(
-      plane,
-      engine,
-      &stop,
-      ORG_DESTROY_RESUME_BACKOFF_MIN,
-      ORG_DESTROY_RESUME_BACKOFF_MAX,
-    )
-    .await;
-  }) {
+  if let Err(err) = try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let _guard = guard;
+      resume_org_destroy_loop(
+        plane,
+        engine,
+        &stop,
+        ORG_DESTROY_RESUME_BACKOFF_MIN,
+        ORG_DESTROY_RESUME_BACKOFF_MAX,
+      )
+      .await;
+    }),
+  ) {
     log::debug!("tenant retire resume task could not start: {err}");
     return false;
   }
@@ -132,9 +135,12 @@ where
   B: KvStore + Clone + 'static,
 {
   let stop = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    gc_recovery_loop(engine, &stop).await;
-  })
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      gc_recovery_loop(engine, &stop).await;
+    }),
+  )
 }
 
 /// Converts a duration into nanoseconds without overflowing `u64`.
@@ -174,13 +180,15 @@ where
         .is_none_or(|(now, due)| now >= due);
       let run_res = now_ns.zip(res_due_ns).is_none_or(|(now, due)| now >= due);
       if run_tenant {
-        let pass = recover_pending_tenants(
-          engine.tenant_plane(),
-          Some(&engine),
-          stop,
-          &mut cursor,
-          ORG_RECOVERY_TASK_MAX,
-        )
+        let pass = cold_pin(|| {
+          recover_pending_tenants(
+            engine.tenant_plane(),
+            Some(&engine),
+            stop,
+            &mut cursor,
+            ORG_RECOVERY_TASK_MAX,
+          )
+        })
         .await;
         let tenant_delay = if pass.is_some_and(|(pending, _)| pending > 0) {
           idle_backoff.reset();
@@ -194,13 +202,15 @@ where
       }
       if run_res {
         let hub = node_engine_hub();
-        let res_pass = recover_control_plane_resources_pass(
-          engine.tenant_plane(),
-          &hub,
-          &mut res_cursor,
-          ORG_RECOVERY_TASK_MAX,
-          || stop.hit() || engine.gc_lease_held_summary() == Some(false),
-        )
+        let res_pass = cold_pin(|| {
+          recover_control_plane_resources_pass(
+            engine.tenant_plane(),
+            &hub,
+            &mut res_cursor,
+            ORG_RECOVERY_TASK_MAX,
+            || stop.hit() || engine.gc_lease_held_summary() == Some(false),
+          )
+        })
         .await;
         if res_pass.recovered > 0 {
           log::info!(
@@ -576,21 +586,25 @@ pub async fn resume_org_destroy_loop<B>(
   let mut res_cursor = ControlPlaneResourceCursor::default();
   let hub = node_engine_hub();
   while !stop.hit() {
-    let pending_res = recover_pending_tenants(
-      &plane,
-      engine.as_deref(),
-      stop,
-      &mut cursor,
-      ORG_RECOVERY_PAGE_ROWS,
-    )
+    let pending_res = cold_pin(|| {
+      recover_pending_tenants(
+        &plane,
+        engine.as_deref(),
+        stop,
+        &mut cursor,
+        ORG_RECOVERY_PAGE_ROWS,
+      )
+    })
     .await;
-    let res_pass = recover_control_plane_resources_pass(
-      &plane,
-      &hub,
-      &mut res_cursor,
-      ORG_RECOVERY_PAGE_ROWS,
-      || stop.hit(),
-    )
+    let res_pass = cold_pin(|| {
+      recover_control_plane_resources_pass(
+        &plane,
+        &hub,
+        &mut res_cursor,
+        ORG_RECOVERY_PAGE_ROWS,
+        || stop.hit(),
+      )
+    })
     .await;
     match pending_res {
       Some((0, _)) if res_pass.completed() && res_pass.recovered == 0 && !res_pass.has_deferred => {

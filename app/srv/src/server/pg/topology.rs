@@ -20,7 +20,7 @@ use anydb_spi_type::EngineId;
 use anydb_tenant::TenantPlane;
 use anydb_usage::TenantQuotaPolicy;
 use hio_chan::{MAsyncRx, mpmc};
-use hio_exec::{Either, select, try_spawn_local_in};
+use hio_exec::{Either, cold_pin, select, try_spawn_local_in};
 use hio_signal::ShutdownFlag;
 #[cfg(feature = "worker_workerd")]
 use hio_sync::Notify;
@@ -389,7 +389,7 @@ fn topology_until_impl(
       let core_boot_tx = core_idx
         .checked_sub(1)
         .and_then(|i| core_boot_tx_slots.get(i).cloned());
-      async move {
+      cold_pin(move || async move {
         let core_stop = Shutdown::new();
         let backend_stop = Shutdown::new();
         let c_rx = match c_rx {
@@ -444,14 +444,16 @@ fn topology_until_impl(
             &stop_tx_all,
           );
         }
-        let (kv_backend, extra_handles) = boot_pg_core_backend(PgCoreBootCtx {
-          cfg: &d_cfg,
-          roles,
-          node_id,
-          core_idx,
-          mesh: &core_mesh,
-          raw_cache: &raw_cache,
-          stop: &backend_stop,
+        let (kv_backend, extra_handles) = cold_pin(|| {
+          boot_pg_core_backend(PgCoreBootCtx {
+            cfg: &d_cfg,
+            roles,
+            node_id,
+            core_idx,
+            mesh: &core_mesh,
+            raw_cache: &raw_cache,
+            stop: &backend_stop,
+          })
         })
         .await
         .map_err(|err| {
@@ -465,7 +467,8 @@ fn topology_until_impl(
         })?;
         if let Some(drain_tx) = core0_drain_tx {
           let drain_ctx =
-            resolve_cluster_drain_ctx(&d_cfg, roles, node_id, &core_mesh, boot_inc).await;
+            cold_pin(|| resolve_cluster_drain_ctx(&d_cfg, roles, node_id, &core_mesh, boot_inc))
+              .await;
           let _ = drain_tx.try_send(drain_ctx);
         }
         if let Some(flag_watch) = core0_flag {
@@ -473,10 +476,13 @@ fn topology_until_impl(
           if b_stop_watch.hit() {
             flag_watch.set();
           } else {
-            let _ = try_spawn_local_in(BACKGROUND_GROUP, async move {
-              b_stop_watch.wait().await;
-              flag_watch.set();
-            });
+            let _ = try_spawn_local_in(
+              BACKGROUND_GROUP,
+              cold_pin(move || async move {
+                b_stop_watch.wait().await;
+                flag_watch.set();
+              }),
+            );
           }
         }
         let plane = match TenantPlane::new(kv_backend.clone()) {
@@ -530,7 +536,7 @@ fn topology_until_impl(
           }
         }
         Ok(engine_ctx)
-      }
+      })
     },
   };
 
@@ -600,7 +606,7 @@ fn topology_until_impl(
         mail_dkim_rx,
       })
     })();
-    async move {
+    cold_pin(move || async move {
       let inputs = match inputs_res {
         Ok(inputs) => inputs,
         Err(err) => {
@@ -608,8 +614,8 @@ fn topology_until_impl(
           return Err(err.to_string());
         }
       };
-      drive_sql_worker(idx, engine, inv, inputs).await
-    }
+      cold_pin(move || drive_sql_worker(idx, engine, inv, inputs)).await
+    })
   };
 
   let post_stop_slots = buses.backend_stop_slots;
@@ -625,25 +631,14 @@ fn topology_until_impl(
     let bstop_flag = (core_idx == 0).then(|| post_bstop_flag.clone());
     let worker_tx_li = (core_idx == 0).then(|| post_worker_drain_tx_li.clone());
     let worker_rx = post_worker_drain_rx_li.get(core_idx).cloned().flatten();
-    async move {
-      let Some(slot) = stop_slot else {
+    cold_pin(move || async move {
+      let Some((b_stop_tx, b_done_rx)) = stop_slot.and_then(|slot| slot.try_recv().ok()) else {
         if let Some(tx_li) = worker_tx_li {
           for tx in tx_li {
             let _ = tx.try_send(());
           }
         }
         return Ok(());
-      };
-      let (b_stop_tx, b_done_rx) = match slot.try_recv() {
-        Ok(pair) => pair,
-        Err(_) => {
-          if let Some(tx_li) = worker_tx_li {
-            for tx in tx_li {
-              let _ = tx.try_send(());
-            }
-          }
-          return Ok(());
-        }
       };
       let booted = booted_rx.is_some_and(|rx| rx.try_recv().is_ok());
       let mut cluster_err: Option<String> = None;
@@ -660,10 +655,13 @@ fn topology_until_impl(
             } else {
               let bf = flag.clone();
               let bs = local_bstop.clone();
-              let _ = try_spawn_local_in(BACKGROUND_GROUP, async move {
-                select(bs.wait(), bf.wait()).await;
-                bs.trigger();
-              });
+              let _ = try_spawn_local_in(
+                BACKGROUND_GROUP,
+                cold_pin(move || async move {
+                  select(bs.wait(), bf.wait()).await;
+                  bs.trigger();
+                }),
+              );
               true
             }
           } else {
@@ -704,7 +702,7 @@ fn topology_until_impl(
         },
         Ok(Err(err)) => Err(err.to_string()),
       }
-    }
+    })
   };
 
   let opts = match &plan {
@@ -754,9 +752,7 @@ pub(super) async fn finish_serve_with_cluster_drain(
     .err()
     .map_or(String::new(), ToString::to_string);
   let cluster_drain_res = if !backend_stop.hit() {
-    drain_ctx
-      .run_barrier(serve_res.is_ok(), &flush_err, backend_stop)
-      .await
+    cold_pin(|| drain_ctx.run_barrier(serve_res.is_ok(), &flush_err, backend_stop)).await
   } else {
     Ok(())
   };

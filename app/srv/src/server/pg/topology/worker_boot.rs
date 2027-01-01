@@ -12,7 +12,7 @@ use anydb_spi_type::EngineId;
 #[cfg(feature = "worker_workerd")]
 use anydb_tenant::TenantPlane;
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
-use hio_exec::{cold_stack, try_spawn_local_in};
+use hio_exec::{cold_pin, try_spawn_local_in};
 use sd_reload::DrainGate;
 
 use super::{
@@ -193,7 +193,7 @@ pub(super) async fn drive_sql_worker(
   let core_stop_tx_li = stop_tx_li.clone();
   let result = match local_opt {
     Some(local) => {
-      cold_stack(async move {
+      cold_pin(move || async move {
         engine.set_invalidation_tx(src_tx);
         let cancel = cancel.ok_or_else(|| {
           Error::Server(String::from(
@@ -245,30 +245,35 @@ pub(super) async fn drive_sql_worker(
         };
         let need_root_pg_db =
           cfg.admin_uds.is_some() && cfg.engine_cfg(EngineId::PG).is_some_and(|c| c.enabled);
-        let (init_gate, boot_gate, admin_uds) = init_worker_boot_gate(
-          &cfg,
-          &engine,
-          &module,
-          WorkerBootGateArgs {
-            local,
-            boot_rx,
-            witness_tx: (local == 0).then(|| witness_ctrl_tx.clone()).flatten(),
-            #[cfg(feature = "role-kv")]
-            cache_ctrl,
-            pg_auth_inval,
-            stop: &stop,
-          },
-        )
+        let (init_gate, boot_gate, admin_uds) = cold_pin(|| {
+          init_worker_boot_gate(
+            &cfg,
+            &engine,
+            &module,
+            WorkerBootGateArgs {
+              local,
+              boot_rx,
+              witness_tx: (local == 0).then(|| witness_ctrl_tx.clone()).flatten(),
+              #[cfg(feature = "role-kv")]
+              cache_ctrl,
+              pg_auth_inval,
+              stop: &stop,
+            },
+          )
+        })
         .await?;
         let lease_auth = Rc::new(auth_of(&engine));
         let lease_gate = boot_gate.clone();
         let lease_stop = stop.clone();
-        if try_spawn_local_in(BACKGROUND_GROUP, async move {
-          if !lease_gate.wait_ready(&lease_stop).await {
-            return;
-          }
-          spawn_lease_renew_task(lease_auth, "pg", &lease_stop);
-        })
+        if try_spawn_local_in(
+          BACKGROUND_GROUP,
+          cold_pin(move || async move {
+            if !lease_gate.wait_ready(&lease_stop).await {
+              return;
+            }
+            spawn_lease_renew_task(lease_auth, "pg", &lease_stop);
+          }),
+        )
         .is_err()
         {
           stop.trigger();
@@ -325,9 +330,10 @@ pub(super) async fn drive_sql_worker(
               .map_err(|err| Error::Server(format!("tenant plane init failed: {err}")))?;
             let ring = load_worker_secret_keyring(&cfg)?;
             let secret_stop = stop.clone();
-            let secret_handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
-              serve_worker_secrets(plane, ring, worker_secret_rx, secret_stop).await;
-            })
+            let secret_handle = try_spawn_local_in(
+              BACKGROUND_GROUP,
+              cold_pin(move || serve_worker_secrets(plane, ring, worker_secret_rx, secret_stop)),
+            )
             .map_err(|err| {
               Error::Server(format!("failed to spawn worker secret service: {err}"))
             })?;
@@ -370,14 +376,23 @@ pub(super) async fn drive_sql_worker(
             Rc::clone(boot.stat_li()),
             ready_tx,
           );
-          if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-            if wait_local_listeners_bound(&r_stop, &r_gate, &r_bound, &r_stat, expected_pg_stat_cnt)
+          if let Err(err) = try_spawn_local_in(
+            BACKGROUND_GROUP,
+            cold_pin(move || async move {
+              if wait_local_listeners_bound(
+                &r_stop,
+                &r_gate,
+                &r_bound,
+                &r_stat,
+                expected_pg_stat_cnt,
+              )
               .await
-              && let Some(tx) = r_tx
-            {
-              let _ = tx.try_send(true);
-            }
-          }) {
+                && let Some(tx) = r_tx
+              {
+                let _ = tx.try_send(true);
+              }
+            }),
+          ) {
             stop.trigger();
             return Err(Error::Server(format!(
               "failed to spawn listener readiness notifier: {err}"
@@ -409,56 +424,56 @@ pub(super) async fn drive_sql_worker(
         let commit_wake = engine.backend.commit_wake();
         let backup_root = runtime_backup_root_from_env()?;
 
-        let worker_res = cold_stack(serve_worker_with_gate(
-          WorkerCtx {
-            cfg,
-            engine,
-            auth,
-            worker_core_id,
-            net_cfg: net,
-            tls_cfg: tls,
-            cancel,
-            registry,
-            scope: Rc::clone(&scope),
-            notify: true,
-            stop: stop.clone(),
-            stat_li: Rc::clone(boot.stat_li()),
-            inv: Some(inv),
-            auth_inval_rx,
-            peer_db,
-            is_first: local == 0,
-            stop_auth_on_exit: true,
-            opener: move |engine| {
-              Ok(BackupRootOpener::new(
-                KvOpener::<_, _, BackgroundCdcFeed>::new(engine),
-                backup_root.clone(),
-              ))
+        let worker_res = cold_pin(move || {
+          serve_worker_with_gate(
+            WorkerCtx {
+              cfg,
+              engine,
+              auth,
+              worker_core_id,
+              net_cfg: net,
+              tls_cfg: tls,
+              cancel,
+              registry,
+              scope: Rc::clone(&scope),
+              notify: true,
+              stop: stop.clone(),
+              stat_li: Rc::clone(boot.stat_li()),
+              inv: Some(inv),
+              auth_inval_rx,
+              peer_db,
+              is_first: local == 0,
+              stop_auth_on_exit: true,
+              opener: move |engine| {
+                Ok(BackupRootOpener::new(
+                  KvOpener::<_, _, BackgroundCdcFeed>::new(engine),
+                  backup_root.clone(),
+                ))
+              },
+              hook: |engine| EmbedClusterHook::new(engine),
+              module,
+              deploy_rx: worker_deploy_rx,
+              #[cfg(any(
+                feature = "role-obj",
+                feature = "role-kv",
+                feature = "role-s3",
+                feature = "role-worker",
+                feature = "role-compact",
+                feature = "mail_send"
+              ))]
+              obj: node_obj,
+              #[cfg(feature = "worker_workerd")]
+              commit_wake,
+              roles: flags.roles,
+              boot_gate,
             },
-            hook: |engine| EmbedClusterHook::new(engine),
-            module,
-            deploy_rx: worker_deploy_rx,
-            #[cfg(any(
-              feature = "role-obj",
-              feature = "role-kv",
-              feature = "role-s3",
-              feature = "role-worker",
-              feature = "role-compact",
-              feature = "mail_send"
-            ))]
-            obj: node_obj,
-            #[cfg(feature = "worker_workerd")]
-            commit_wake,
-            roles: flags.roles,
-            boot_gate,
-          },
-          drain_gate,
-        ))
+            drain_gate,
+          )
+        })
         .await;
         stop_engine.stop_all_subscription();
         if local == 0 {
-          boot
-            .drain_under_grace(admin_uds.into_iter().collect())
-            .await;
+          cold_pin(|| boot.drain_under_grace(admin_uds.into_iter().collect())).await;
         }
         finalize_core_outcome(&boot, worker_res, &core_stop_tx_li)
       })

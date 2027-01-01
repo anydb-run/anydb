@@ -32,7 +32,7 @@ use anydb_spi_type::{DeadlineMs, EngineId, TenantId};
 use anydb_tenant::TenantPlane;
 use hio_chan::oneshot;
 use hio_ctrl::ExpBackoff;
-use hio_exec::{Either, cold_stack, select, sleep, spawn_local, timeout, try_spawn_local_in};
+use hio_exec::{Either, cold_pin, select, sleep, spawn_local, timeout, try_spawn_local_in};
 use hio_sync::{AbortSource, Notify};
 use prod::InstanceStop;
 pub(in crate::server) use prod::serve_with_plugin_set;
@@ -159,7 +159,7 @@ pub async fn ensure_root_default_pg_database<B: KvStore + Clone + 'static>(
         "default database bootstrap aborted on stop",
       )));
     }
-    match cold_stack(engine.ensure_database(org_id, DEFAULT_PG_DATABASE, owner_id)).await {
+    match cold_pin(|| engine.ensure_database(org_id, DEFAULT_PG_DATABASE, owner_id)).await {
       Ok(_) => return Ok(()),
       Err(err) if is_default_pg_db_conflict(&err) => {
         let delay = backoff.equal_jitter_delay(attempt);
@@ -266,39 +266,34 @@ where
   let driver = InstanceStop(stop.child());
   let stop = driver.0.clone();
   let (tx, rx) = oneshot::channel();
-  spawn_local(async move {
-    let result = cold_stack(serve_instance_inner(
-      cfg,
-      instance,
-      stop,
-      InstanceHooks {
-        opener,
-        hook,
-        module,
-        prod_roles: None,
-        witness_ctrl_tx: None,
-        #[cfg(feature = "role-kv")]
-        cache_ctrl: None,
-        #[cfg(any(
-          feature = "role-obj",
-          feature = "role-kv",
-          feature = "role-s3",
-          feature = "role-worker",
-          feature = "role-compact",
-          feature = "mail_send"
-        ))]
-        node_obj: None,
-        #[cfg(feature = "mail_send")]
-        mail_init: AdminMailInitCfg::default(),
-        #[cfg(feature = "role-s3")]
-        node_kv: None,
-        #[cfg(feature = "worker_workerd")]
-        commit_wake: None,
-      },
-    ))
-    .await;
+  spawn_local(cold_pin(move || async move {
+    let hooks = InstanceHooks {
+      opener,
+      hook,
+      module,
+      prod_roles: None,
+      witness_ctrl_tx: None,
+      #[cfg(feature = "role-kv")]
+      cache_ctrl: None,
+      #[cfg(any(
+        feature = "role-obj",
+        feature = "role-kv",
+        feature = "role-s3",
+        feature = "role-worker",
+        feature = "role-compact",
+        feature = "mail_send"
+      ))]
+      node_obj: None,
+      #[cfg(feature = "mail_send")]
+      mail_init: AdminMailInitCfg::default(),
+      #[cfg(feature = "role-s3")]
+      node_kv: None,
+      #[cfg(feature = "worker_workerd")]
+      commit_wake: None,
+    };
+    let result = cold_pin(move || serve_instance_inner(cfg, instance, stop, hooks)).await;
     let _ = tx.send(result);
-  });
+  }));
   match rx.await {
     Ok(result) => result,
     Err(_) => Err(Error::Server(String::from(
@@ -449,9 +444,10 @@ where
     let ring = load_worker_secret_keyring(&cfg)?;
     let secret_stop = boot.stop().clone();
     handle_li.push(
-      try_spawn_local_in(BACKGROUND_GROUP, async move {
-        serve_worker_secrets(plane, ring, worker_secret_rx, secret_stop).await;
-      })
+      try_spawn_local_in(
+        BACKGROUND_GROUP,
+        cold_pin(move || serve_worker_secrets(plane, ring, worker_secret_rx, secret_stop)),
+      )
       .map_err(|err| Error::Server(format!("failed to spawn worker secret service: {err}")))?,
     );
   }
@@ -518,18 +514,21 @@ where
       let gate_engine = Rc::clone(&engine);
       let gate_stop = boot.stop().clone();
       let gate_failure = Rc::clone(&failure);
-      let gate_watch = try_spawn_local_in(BACKGROUND_GROUP, async move {
-        if !gate_in.wait_ready(&gate_stop).await {
-          return;
-        }
-        gate_engine.tenant_plane().confirm_cdc_sync();
-        if let Err(err) = ensure_root_default_pg_database(&gate_engine, &gate_stop).await {
-          gate_stop.trigger();
-          record_failure(&gate_failure, err);
-          return;
-        }
-        gate_out.mark_ready();
-      })
+      let gate_watch = try_spawn_local_in(
+        BACKGROUND_GROUP,
+        cold_pin(move || async move {
+          if !gate_in.wait_ready(&gate_stop).await {
+            return;
+          }
+          gate_engine.tenant_plane().confirm_cdc_sync();
+          if let Err(err) = ensure_root_default_pg_database(&gate_engine, &gate_stop).await {
+            gate_stop.trigger();
+            record_failure(&gate_failure, err);
+            return;
+          }
+          gate_out.mark_ready();
+        }),
+      )
       .map_err(|err| {
         Error::Server(format!(
           "failed to spawn default database bootstrap watcher: {err}"
@@ -549,32 +548,35 @@ where
         let bg_gate = boot_gate.clone();
         let bg_stop = boot.stop().clone();
         let bg_failure = Rc::clone(&failure);
-        let bg_watch = try_spawn_local_in(BACKGROUND_GROUP, async move {
-          if !bg_gate.wait_ready(&bg_stop).await {
-            return;
-          }
-          let mut bg_handles = Vec::new();
-          let bg_fail = |err| {
-            bg_stop.trigger();
-            record_failure(&bg_failure, err);
-          };
-          #[cfg(feature = "role-compact")]
-          match node::spawn_compact_worker(&bg_cfg, roles, 0, bg_obj.clone(), &bg_stop) {
-            Ok(Some(ch)) => bg_handles.push(ch),
-            Ok(None) => {}
-            Err(err) => return bg_fail(err),
-          }
-          #[cfg(feature = "role-s3")]
-          match node::spawn_s3_gateway(&bg_cfg, roles, 0, bg_kv.as_ref(), bg_obj, &bg_stop) {
-            Ok(s3_li) => bg_handles.extend(s3_li),
-            Err(err) => return bg_fail(err),
-          }
-          if !bg_handles.is_empty()
-            && let Err(err) = await_listener_li(&bg_stop, bg_handles).await
-          {
-            bg_fail(err);
-          }
-        })
+        let bg_watch = try_spawn_local_in(
+          BACKGROUND_GROUP,
+          cold_pin(move || async move {
+            if !bg_gate.wait_ready(&bg_stop).await {
+              return;
+            }
+            let mut bg_handles = Vec::new();
+            let bg_fail = |err| {
+              bg_stop.trigger();
+              record_failure(&bg_failure, err);
+            };
+            #[cfg(feature = "role-compact")]
+            match node::spawn_compact_worker(&bg_cfg, roles, 0, bg_obj.clone(), &bg_stop) {
+              Ok(Some(ch)) => bg_handles.push(ch),
+              Ok(None) => {}
+              Err(err) => return bg_fail(err),
+            }
+            #[cfg(feature = "role-s3")]
+            match node::spawn_s3_gateway(&bg_cfg, roles, 0, bg_kv.as_ref(), bg_obj, &bg_stop) {
+              Ok(s3_li) => bg_handles.extend(s3_li),
+              Err(err) => return bg_fail(err),
+            }
+            if !bg_handles.is_empty()
+              && let Err(err) = await_listener_li(&bg_stop, bg_handles).await
+            {
+              bg_fail(err);
+            }
+          }),
+        )
         .map_err(|err| {
           Error::Server(format!("failed to spawn gated background services: {err}"))
         })?;
@@ -584,19 +586,6 @@ where
       let _ = roles;
     }
     for local in 0..boot.worker_cnt() {
-      let cancel = plan.for_worker(local);
-      let worker_cfg = cfg.clone();
-      let worker_engine = Rc::clone(&engine);
-      let worker_auth = auth_of(&worker_engine);
-      let worker_registry = registry.clone();
-      let worker_stop = boot.stop().clone();
-      let worker_stat = Rc::clone(&stat_li);
-      let worker_failure = Rc::clone(&failure);
-      let worker_scope = Rc::clone(&scope);
-      let worker_net = net.clone();
-      let worker_tls = tls_cfg.clone();
-      let worker_opener = opener.clone();
-      let worker_hook = hook.clone();
       #[cfg(feature = "mail_send")]
       let worker_module = {
         let mut m = module.clone();
@@ -607,63 +596,55 @@ where
       };
       #[cfg(not(feature = "mail_send"))]
       let worker_module = module.clone();
-      let worker_gate = boot_gate.clone();
-      #[cfg(any(
-        feature = "role-obj",
-        feature = "role-kv",
-        feature = "role-s3",
-        feature = "role-worker",
-        feature = "role-compact",
-        feature = "mail_send"
-      ))]
-      let worker_obj = node_obj.clone();
-      #[cfg(feature = "worker_workerd")]
-      let worker_commit_wake = commit_wake.clone();
-      let worker_deploy_rx = (local == 0).then(|| worker_deploy_rx.take()).flatten();
-      let worker_handle = try_spawn_local_in(OLTP_GROUP, async move {
-        let result = cold_stack(serve_worker(WorkerCtx {
-          cfg: worker_cfg,
-          engine: worker_engine,
-          auth: worker_auth,
-          worker_core_id: u32::try_from(local).unwrap_or(0),
-          net_cfg: worker_net,
-          tls_cfg: worker_tls,
-          cancel,
-          registry: worker_registry,
-          scope: worker_scope,
-          // All workers share one engine, so only the first owns the pipeline.
-          notify: local == 0,
-          stop: worker_stop.clone(),
-          stat_li: worker_stat,
-          inv: None,
-          auth_inval_rx: None,
-          peer_db: None,
-          is_first: local == 0,
-          stop_auth_on_exit: false,
-          opener: worker_opener,
-          hook: worker_hook,
-          module: worker_module,
-          deploy_rx: worker_deploy_rx,
-          #[cfg(any(
-            feature = "role-obj",
-            feature = "role-kv",
-            feature = "role-s3",
-            feature = "role-worker",
-            feature = "role-compact",
-            feature = "mail_send"
-          ))]
-          obj: worker_obj,
-          #[cfg(feature = "worker_workerd")]
-          commit_wake: worker_commit_wake,
-          roles: worker_roles,
-          boot_gate: worker_gate,
-        }))
-        .await;
-        if let Err(err) = result {
-          worker_stop.trigger();
-          record_failure(&worker_failure, err);
-        }
-      })
+      let worker_stop = boot.stop().clone();
+      let worker_failure = Rc::clone(&failure);
+      let worker_ctx = WorkerCtx {
+        cfg: cfg.clone(),
+        engine: Rc::clone(&engine),
+        auth: auth_of(&engine),
+        worker_core_id: u32::try_from(local).unwrap_or(0),
+        net_cfg: net.clone(),
+        tls_cfg: tls_cfg.clone(),
+        cancel: plan.for_worker(local),
+        registry: registry.clone(),
+        scope: Rc::clone(&scope),
+        // All workers share one engine, so only the first owns the pipeline.
+        notify: local == 0,
+        stop: worker_stop.clone(),
+        stat_li: Rc::clone(&stat_li),
+        inv: None,
+        auth_inval_rx: None,
+        peer_db: None,
+        is_first: local == 0,
+        stop_auth_on_exit: false,
+        opener: opener.clone(),
+        hook: hook.clone(),
+        module: worker_module,
+        deploy_rx: (local == 0).then(|| worker_deploy_rx.take()).flatten(),
+        #[cfg(any(
+          feature = "role-obj",
+          feature = "role-kv",
+          feature = "role-s3",
+          feature = "role-worker",
+          feature = "role-compact",
+          feature = "mail_send"
+        ))]
+        obj: node_obj.clone(),
+        #[cfg(feature = "worker_workerd")]
+        commit_wake: commit_wake.clone(),
+        roles: worker_roles,
+        boot_gate: boot_gate.clone(),
+      };
+      let worker_handle = try_spawn_local_in(
+        OLTP_GROUP,
+        cold_pin(move || async move {
+          let result = cold_pin(move || serve_worker(worker_ctx)).await;
+          if let Err(err) = result {
+            worker_stop.trigger();
+            record_failure(&worker_failure, err);
+          }
+        }),
+      )
       .map_err(|err| Error::Server(format!("failed to spawn worker task {local}: {err}")))?;
       handle_li.push(worker_handle);
     }
@@ -681,40 +662,43 @@ where
       boot.stop().clone(),
       Rc::clone(&failure),
     );
-    let tick_handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
-      struct TickExitGuard(Rc<Cell<bool>>, Rc<Notify>);
-      impl Drop for TickExitGuard {
-        fn drop(&mut self) {
-          self.0.set(true);
-          self.1.notify_one();
-        }
-      }
-      let _guard = TickExitGuard(tick_done_tx, Rc::clone(&tick_idle_tx));
-      anydb_base::update_wall_clock();
-      loop {
-        let Some(mut inst) = tick_inst.borrow_mut().take() else {
-          break;
-        };
-        let mut transient = false;
-        if let Err(err) = cold_stack(inst.infra_tick()).await {
-          transient = prod::is_transient_infra_err(&err);
-          if transient {
-            log::warn!("anydbd: transient infra_tick failed: {err}");
-          } else {
-            log::warn!("anydbd: infra_tick failed: {err}");
-            tick_stop.trigger();
-            record_failure(&tick_failure, err.into());
+    let tick_handle = try_spawn_local_in(
+      BACKGROUND_GROUP,
+      cold_pin(move || async move {
+        struct TickExitGuard(Rc<Cell<bool>>, Rc<Notify>);
+        impl Drop for TickExitGuard {
+          fn drop(&mut self) {
+            self.0.set(true);
+            self.1.notify_one();
           }
         }
+        let _guard = TickExitGuard(tick_done_tx, Rc::clone(&tick_idle_tx));
         anydb_base::update_wall_clock();
-        *tick_inst.borrow_mut() = Some(inst);
-        tick_idle_tx.notify_one();
-        // A quiet cluster wakes per lease heartbeat; committed batches wake immediately.
-        if prod::wait_next_infra_tick(&tick_stop, &infra_wake, INFRA_HEARTBEAT, transient).await {
-          break;
+        loop {
+          let Some(mut inst) = tick_inst.borrow_mut().take() else {
+            break;
+          };
+          let mut transient = false;
+          if let Err(err) = cold_pin(|| inst.infra_tick()).await {
+            transient = prod::is_transient_infra_err(&err);
+            if transient {
+              log::warn!("anydbd: transient infra_tick failed: {err}");
+            } else {
+              log::warn!("anydbd: infra_tick failed: {err}");
+              tick_stop.trigger();
+              record_failure(&tick_failure, err.into());
+            }
+          }
+          anydb_base::update_wall_clock();
+          *tick_inst.borrow_mut() = Some(inst);
+          tick_idle_tx.notify_one();
+          // A quiet cluster wakes per lease heartbeat; committed batches wake immediately.
+          if prod::wait_next_infra_tick(&tick_stop, &infra_wake, INFRA_HEARTBEAT, transient).await {
+            break;
+          }
         }
-      }
-    })
+      }),
+    )
     .map_err(|err| Error::Server(format!("failed to spawn infra_tick task: {err}")))?;
 
     spawn_lease_renew_task(Rc::new(auth_of(&engine)), "pg", boot.stop());
@@ -779,7 +763,7 @@ where
     None
   };
   let shutdown_res = if let Some(inst) = taken {
-    cold_stack(inst.shutdown()).await.map_err(Error::from)
+    cold_pin(move || inst.shutdown()).await.map_err(Error::from)
   } else {
     Ok(())
   };
