@@ -278,6 +278,8 @@ mod meta;
 mod table;
 mod table_lock;
 mod table_lock_cache;
+mod table_move;
+mod table_truncate;
 pub use table_lock_cache::decode_table_lock_guard_mask;
 
 impl<B: KvStore> Catalog<B> {

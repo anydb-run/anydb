@@ -39,7 +39,9 @@ use anydb_tuple::KeyBuf;
 use ihash::HashSet;
 use ordkey::next_key;
 
-pub(super) use self::validate::{RangeEpochSet, effective_scan_bounds, validate_range_epochs};
+pub(super) use self::validate::{
+  RangeEpochSet, effective_scan_bounds, read_set_version_conflict, validate_range_epochs,
+};
 use super::{
   SqlTxn,
   merge::PairLi,
@@ -438,29 +440,28 @@ impl<B: KvStore> SqlTxn<B> {
         other => Error::from(other),
       });
     }
-    let start_hlc = self
-      .read_hlc
-      .unwrap_or_else(|| tso_to_hlc_u64(self.start_ts()));
-    let at_start = self
-      .backend
-      .batch_get(&ref_li, Some(start_hlc), deadline)
-      .await?;
-    let at_latest = self.backend.batch_get(&ref_li, None, deadline).await?;
-    if at_start != at_latest {
+    let start_hlc = self.read_snapshot_hlc();
+    if read_set_version_conflict(&self.backend, &ref_li, start_hlc, deadline).await? {
       return Err(Error::Serialization("read set changed"));
     }
     Ok(())
   }
 
   /// Validates the predicate epochs and the point-read set against fresh data.
-  pub(super) async fn validate_ssi(&self, start_ts: u64) -> Result<()> {
-    if self.read_conflict(start_ts).await? {
+  pub(super) async fn validate_ssi(&self) -> Result<()> {
+    if self.read_conflict().await? {
       return Err(Error::Serialization("read set changed"));
     }
     if let Some(state) = self.write_ref()
       && !state.range_epoch_li.is_empty()
     {
-      validate_range_epochs(&self.backend, &state.range_epoch_li, start_ts, self.budget).await?;
+      validate_range_epochs(
+        &self.backend,
+        &state.range_epoch_li,
+        self.read_snapshot_hlc(),
+        self.budget,
+      )
+      .await?;
     }
     Ok(())
   }
@@ -522,14 +523,14 @@ impl<B: KvStore> SqlTxn<B> {
       .transpose()
       .map_err(|_| Error::Serialization("snapshot registration lost"))?
       .unwrap_or(0);
-    if safe_point > start_ts {
+    if safe_point > self.start_ts().min(start_ts) {
       return Err(Error::Serialization("snapshot below GC safe point"));
     }
     Ok(())
   }
 
-  /// Whether any unprotected read-set key changed after `start_ts`.
-  async fn read_conflict(&self, start_ts: u64) -> Result<bool> {
+  /// Whether any unprotected read-set key changed committed version after the snapshot HLC.
+  async fn read_conflict(&self) -> Result<bool> {
     let Some(state) = self.write_ref() else {
       return Ok(false);
     };
@@ -548,12 +549,7 @@ impl<B: KvStore> SqlTxn<B> {
       return Ok(false);
     }
     let deadline = self.budget.effective_deadline_checked()?;
-    let at_start = self
-      .backend
-      .batch_get(&ref_li, Some(tso_to_hlc_u64(start_ts)), deadline)
-      .await?;
-    let at_latest = self.backend.batch_get(&ref_li, None, deadline).await?;
-    Ok(at_start != at_latest)
+    read_set_version_conflict(&self.backend, &ref_li, self.read_snapshot_hlc(), deadline).await
   }
 
   /// Tracked SSI range intervals `(begin, end)` in `_s` key space.
@@ -761,25 +757,31 @@ impl<B: KvStore> SqlTxn<B> {
   }
 
   /// Validates SSI read/predicate sets before overlay staging.
-  pub(in super::super) async fn validate_commit_fences(&mut self, start_ts: u64) -> Result<()> {
+  pub(in super::super) async fn validate_commit_fences(&mut self) -> Result<()> {
     if self.isolation.is_serializable()
       && self
         .write_ref()
         .is_some_and(|state| !state.read_key_li.is_empty() || !state.range_epoch_li.is_empty())
     {
-      self.validate_ssi(start_ts).await?;
+      self.validate_ssi().await?;
     }
     Ok(())
   }
 
   /// Re-validates schema fences and predicate ranges right before `KvTxn::commit`.
-  pub(in super::super) async fn validate_staged_fences(&mut self, start_ts: u64) -> Result<()> {
+  pub(in super::super) async fn validate_staged_fences(&mut self) -> Result<()> {
     self.validate_schema_fence_li().await?;
     if self.isolation.is_serializable()
       && let Some(state) = self.write.as_deref()
       && !state.range_epoch_li.is_empty()
     {
-      validate_range_epochs(&self.backend, &state.range_epoch_li, start_ts, self.budget).await?;
+      validate_range_epochs(
+        &self.backend,
+        &state.range_epoch_li,
+        self.read_snapshot_hlc(),
+        self.budget,
+      )
+      .await?;
     }
     Ok(())
   }

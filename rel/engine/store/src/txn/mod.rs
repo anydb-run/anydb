@@ -219,6 +219,15 @@ impl<B: KvStore> SqlTxn<B> {
     self.start_ts
   }
 
+  /// Authoritative snapshot HLC observed by reads and SSI validation in this transaction.
+  #[inline]
+  pub(super) fn read_snapshot_hlc(&self) -> HlcTs {
+    self
+      .read_hlc
+      .or_else(|| self.txn.as_ref().map(KvTxn::start_ts))
+      .unwrap_or_else(|| tso_to_hlc_u64(self.start_ts))
+  }
+
   /// Resolved deadline budget.
   #[inline]
   pub const fn budget(&self) -> TimeoutBudget {

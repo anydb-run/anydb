@@ -129,7 +129,7 @@ impl<B: KvStore> SqlTxn<B> {
       ));
     }
     self.validate_ssi_snapshot_proof().await?;
-    self.validate_commit_fences(self.start_ts()).await?;
+    self.validate_commit_fences().await?;
     self.validate_schema_fence_li().await?;
     let Some(txn) = self.txn.take() else {
       return Err(Error::NotActive);
@@ -199,7 +199,7 @@ impl<B: KvStore> SqlTxn<B> {
       self.lifecycle = TxnLifecycle::Failed;
       return Err(err);
     }
-    if let Err(err) = self.validate_commit_fences(start_ts).await {
+    if let Err(err) = self.validate_commit_fences().await {
       self.lifecycle = TxnLifecycle::Failed;
       return Err(err);
     }
@@ -244,7 +244,7 @@ impl<B: KvStore> SqlTxn<B> {
       return Err(err);
     }
     if !ssi_done {
-      if let Err(err) = self.validate_commit_fences(start_ts).await {
+      if let Err(err) = self.validate_commit_fences().await {
         self.lifecycle = TxnLifecycle::Failed;
         return Err(err);
       }
@@ -287,7 +287,7 @@ impl<B: KvStore> SqlTxn<B> {
   /// Drives `KvTxn::commit` while guarding against cancelled commit attempts.
   async fn commit_staged(&mut self, cancelled: &Cell<bool>) -> Result<TxnOutcome> {
     self.end_stmt_snapshot().await;
-    if let Err(err) = self.validate_staged_fences(self.start_ts()).await {
+    if let Err(err) = self.validate_staged_fences().await {
       self.lifecycle = TxnLifecycle::Failed;
       if let Some(txn) = self.txn.take() {
         let _ = txn.rollback().await;

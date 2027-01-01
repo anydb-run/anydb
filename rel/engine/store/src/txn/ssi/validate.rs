@@ -2,8 +2,11 @@
 
 use std::{borrow::Cow, cell::OnceCell, cmp::Ordering, collections::BTreeMap, ops::Bound};
 
-use anydb_base::{TimeoutBudget, hlc_to_tso_u64, tso_to_hlc_u64};
+use anydb_base::TimeoutBudget;
 use anydb_spi_kv::{KeyRange, KvBatch, KvErr, KvStore, KvTxn};
+use anydb_spi_type::DeadlineMs;
+use hio_exec::join_all;
+use hlc_clock::HlcTs;
 use ordkey::next_key;
 use smallvec::SmallVec;
 
@@ -118,12 +121,50 @@ impl RangeEpochSet {
   }
 }
 
+/// Returns `true` if any key in `key_li` changed its committed [`anydb_spi_kv::KeyVersion`]
+/// between `start_hlc` and `LATEST`.
+pub(in crate::txn) async fn read_set_version_conflict<B: KvStore>(
+  backend: &B,
+  key_li: &[&[u8]],
+  start_hlc: HlcTs,
+  deadline: Option<DeadlineMs>,
+) -> Result<bool> {
+  if key_li.is_empty() {
+    return Ok(false);
+  }
+  if let [key] = key_li {
+    let at_start = backend
+      .get_versioned(key, Some(start_hlc), deadline)
+      .await?;
+    let at_latest = backend.get_versioned(key, None, deadline).await?;
+    return Ok(at_start.map(|v| v.version) != at_latest.map(|v| v.version));
+  }
+  let start_li = join_all(
+    key_li
+      .iter()
+      .map(|key| backend.get_versioned(key, Some(start_hlc), deadline)),
+  )
+  .await;
+  let latest_li = join_all(
+    key_li
+      .iter()
+      .map(|key| backend.get_versioned(key, None, deadline)),
+  )
+  .await;
+  for (at_start, at_latest) in start_li.into_iter().zip(latest_li) {
+    if at_start?.map(|v| v.version) != at_latest?.map(|v| v.version) {
+      return Ok(true);
+    }
+  }
+  Ok(false)
+}
+
 /// Compares the original snapshot with the validation snapshot in key order
 /// for every tracked SSI interval.
 pub(in crate::txn) async fn validate_range_epochs<B: KvStore>(
   backend: &B,
   range_epoch_li: &RangeEpochSet,
-  start_ts: u64,
+  start_hlc: HlcTs,
   budget: TimeoutBudget,
 ) -> Result<()> {
   if range_epoch_li.is_empty() {
@@ -131,9 +172,9 @@ pub(in crate::txn) async fn validate_range_epochs<B: KvStore>(
   }
   let deadline = budget.effective_deadline_checked()?;
   let probe = backend.begin(deadline).await?;
-  let latest_ts = hlc_to_tso_u64(probe.start_ts())?;
+  let latest_hlc = probe.start_ts();
   let _ = probe.rollback().await;
-  let mut compare = SnapshotCompare::new(backend, start_ts, latest_ts, budget);
+  let mut compare = SnapshotCompare::new(backend, start_hlc, latest_hlc, budget);
   for (begin, end) in range_epoch_li.iter() {
     compare.validate(begin, end).await?;
   }
@@ -147,10 +188,10 @@ struct SnapshotCompare<'a, B: KvStore> {
 }
 
 impl<'a, B: KvStore> SnapshotCompare<'a, B> {
-  fn new(backend: &'a B, start_ts: u64, latest_ts: u64, budget: TimeoutBudget) -> Self {
+  fn new(backend: &'a B, start_hlc: HlcTs, latest_hlc: HlcTs, budget: TimeoutBudget) -> Self {
     Self {
-      old_scan: PageScan::new(backend, start_ts, budget),
-      new_scan: PageScan::new(backend, latest_ts, budget),
+      old_scan: PageScan::new(backend, start_hlc, budget),
+      new_scan: PageScan::new(backend, latest_hlc, budget),
     }
   }
 
@@ -207,7 +248,7 @@ impl<'a, B: KvStore> SnapshotCompare<'a, B> {
 struct PageScan<'a, B: KvStore> {
   backend: &'a B,
   end: Vec<u8>,
-  ts: u64,
+  hlc: HlcTs,
   budget: TimeoutBudget,
   cursor: Vec<u8>,
   batch: KvBatch,
@@ -216,11 +257,11 @@ struct PageScan<'a, B: KvStore> {
 }
 
 impl<'a, B: KvStore> PageScan<'a, B> {
-  fn new(backend: &'a B, ts: u64, budget: TimeoutBudget) -> Self {
+  fn new(backend: &'a B, hlc: HlcTs, budget: TimeoutBudget) -> Self {
     Self {
       backend,
       end: Vec::new(),
-      ts,
+      hlc,
       budget,
       cursor: Vec::new(),
       batch: KvBatch::new(),
@@ -270,12 +311,7 @@ impl<'a, B: KvStore> PageScan<'a, B> {
     );
     let status = self
       .backend
-      .scan_into(
-        &range,
-        Some(tso_to_hlc_u64(self.ts)),
-        &mut self.batch,
-        deadline,
-      )
+      .scan_into(&range, Some(self.hlc), &mut self.batch, deadline)
       .await?;
     if self.batch.is_empty() {
       self.done = true;

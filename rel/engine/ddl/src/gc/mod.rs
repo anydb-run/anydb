@@ -28,14 +28,14 @@ use crate::error::{Error, Result, commit_ddl_mutations, commit_ddl_txn_mutations
 
 mod advance;
 mod drain;
+mod kv_coord;
 mod kv_plane;
 mod lock;
 mod task;
 mod usage;
 mod valkey;
-pub use kv_plane::{
-  KvSafePointPlane, kv_delete_barrier, kv_gc_bound, kv_gc_lease_floor, kv_set_barrier,
-};
+pub use kv_coord::KvSafePointPlane;
+pub use kv_plane::{kv_delete_barrier, kv_gc_bound, kv_gc_lease_floor, kv_set_barrier};
 pub use lock::{GcBound, GcLeaseStamp, SafePointFloorHook, SafePointPlane, SafePointSet};
 pub use task::{GcPrefix, GcTask, GcTaskCtx};
 pub use valkey::*;

@@ -1,7 +1,6 @@
 //! Authoritative KV-backed safe-point barrier and watermark persistence (`SYS_GC_LEASE`).
 
 use core::{future::Future, result::Result as CoreResult, str::from_utf8};
-use std::{rc::Rc, time::Instant};
 
 use anydb_base::{TimeoutBudget, hlc_to_tso_u64, tso_physical_ms};
 use anydb_catalog::{
@@ -15,8 +14,8 @@ use anydb_spi_kv::{
 use anydb_spi_type::DeadlineMs;
 use ordkey::next_key;
 
-use super::{GC_TASK_PAGE, GcBound, SafePointPlane, SafePointSet, gc_prefix_upper};
-use crate::error::{Error, Result, commit_ddl_mutations, commit_ddl_txn_mutations};
+use super::{GC_TASK_PAGE, GcBound, gc_prefix_upper};
+use crate::error::{Error, Result, commit_ddl_txn_mutations};
 
 /// Sub-row tag of durable GC safe-point barriers inside `SYS_GC_LEASE`.
 const KV_GC_BARRIER_ROW_TAG: u8 = b'b';
@@ -274,6 +273,33 @@ async fn read_latest_watermark<B: KvStore>(
   }
 }
 
+/// Acquires the per-keyspace watermark arbitration lock and reads the latest watermark state.
+///
+/// Returns `Ok(None)` when a retryable lock/CAS conflict occurs before the last attempt.
+async fn begin_watermark_arbiter<B: KvStore>(
+  backend: &B,
+  wm_key: &[u8],
+  deadline: Option<DeadlineMs>,
+  last_attempt: bool,
+) -> Result<Option<(B::Txn, GcBound, Option<KeyVersion>)>> {
+  let mut txn = backend.begin(deadline).await?;
+  if let Err(err) = lock_watermark_arbiter(&mut txn, wm_key, deadline).await {
+    let _ = txn.rollback().await;
+    if is_retryable_conflict(&err) && !last_attempt {
+      return Ok(None);
+    }
+    return Err(err.into());
+  }
+  let (bound, version) = match read_latest_watermark(backend, wm_key, deadline).await {
+    Ok(found) => found,
+    Err(err) => {
+      let _ = txn.rollback().await;
+      return Err(err);
+    }
+  };
+  Ok(Some((txn, bound, version)))
+}
+
 #[inline]
 pub(super) fn min_non_zero_floor(cur: Option<u64>, next: u64) -> Option<u64> {
   if next == 0 {
@@ -473,22 +499,11 @@ pub(super) async fn kv_advance_watermark<B: KvStore>(
   let deadline = budget.effective_deadline_checked()?;
   let key = kv_watermark_key(keyspace_id);
   for _ in 0..KV_SAFE_POINT_CAS_RETRY {
-    let mut txn = backend.begin(deadline).await?;
-    // Both watermark advancement and barrier installation arbitrate on `wm_key`,
-    // so holding this exclusive lock makes the barrier scan and the write atomic.
-    if let Err(err) = lock_watermark_arbiter(&mut txn, &key, deadline).await {
-      let _ = txn.rollback().await;
-      if is_retryable_conflict(&err) {
-        continue;
-      }
-      return Err(err.into());
-    }
-    let (prev, prev_version) = match read_latest_watermark(backend, &key, deadline).await {
-      Ok(found) => found,
-      Err(err) => {
-        let _ = txn.rollback().await;
-        return Err(err);
-      }
+    // Hold the exclusive arbitration lock across the barrier scan and write.
+    let Some((txn, prev, prev_version)) =
+      begin_watermark_arbiter(backend, &key, deadline, false).await?
+    else {
+      continue;
     };
     // Scan at `LATEST` under the exclusive lock: every `kv_set_barrier` committed
     // before the lock grant is visible and no concurrent `kv_set_barrier` can write
@@ -557,30 +572,19 @@ pub async fn kv_set_barrier<B: KvStore>(
   let key = kv_barrier_key(keyspace_id, barrier_id);
   let wm_key = kv_watermark_key(keyspace_id);
   for attempt in 0..KV_SAFE_POINT_CAS_RETRY {
-    let mut txn = backend.begin(deadline).await?;
+    let last_attempt = attempt + 1 >= KV_SAFE_POINT_CAS_RETRY;
     // The watermark lock serializes this barrier check and write against a
-    // concurrent watermark advance that would otherwise pass the barrier unseen.
-    if let Err(err) = lock_watermark_arbiter(&mut txn, &wm_key, deadline).await {
-      let _ = txn.rollback().await;
-      if is_retryable_conflict(&err) && attempt + 1 < KV_SAFE_POINT_CAS_RETRY {
-        continue;
-      }
-      return Err(err.into());
-    }
+    // concurrent watermark advance or barrier delete.
+    let Some((txn, durable_bound, wm_version)) =
+      begin_watermark_arbiter(backend, &wm_key, deadline, last_attempt).await?
+    else {
+      continue;
+    };
     let now_ts = match hlc_to_tso_u64(txn.start_ts()) {
       Ok(ts) => ts,
       Err(err) => {
         let _ = txn.rollback().await;
         return Err(err.into());
-      }
-    };
-    // Re-verify the latest committed watermark under the lock.
-    let (durable_bound, wm_version) = match read_latest_watermark(backend, &wm_key, deadline).await
-    {
-      Ok(found) => found,
-      Err(err) => {
-        let _ = txn.rollback().await;
-        return Err(err);
       }
     };
     if barrier_ts < durable_bound.txn_safe_point {
@@ -608,18 +612,16 @@ pub async fn kv_set_barrier<B: KvStore>(
     .await
     {
       Ok(_) => return Ok((barrier_ts, durable_bound)),
-      Err(Error::Kv(err))
-        if is_retryable_conflict(&err) && attempt + 1 < KV_SAFE_POINT_CAS_RETRY =>
-      {
-        continue;
-      }
+      Err(Error::Kv(err)) if is_retryable_conflict(&err) && !last_attempt => continue,
       Err(err) => return Err(err),
     }
   }
   Err(Error::Kv(KvErr::Conflict))
 }
 
-/// Removes a durable GC barrier from KV (`SYS_GC_LEASE`) and returns the remaining live KV floor.
+/// Removes a durable GC barrier from KV (`SYS_GC_LEASE`) under the per-keyspace
+/// watermark arbitration lock and `WriteCond::IfVersion`, returning the remaining
+/// live KV floor.
 pub async fn kv_delete_barrier<B: KvStore>(
   backend: &B,
   keyspace_id: u32,
@@ -627,16 +629,69 @@ pub async fn kv_delete_barrier<B: KvStore>(
   budget: TimeoutBudget,
 ) -> Result<Option<u64>> {
   SafePointRegistration::validate_service_id(keyspace_id, barrier_id)?;
+  let deadline = budget.effective_deadline_checked()?;
   let key = kv_barrier_key(keyspace_id, barrier_id);
-  for attempt in 0..KV_SAFE_POINT_CAS_RETRY {
-    match commit_ddl_mutations(backend, vec![CatalogMutation::delete(&key)], budget).await {
-      Ok(_) => break,
-      Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt + 1 < KV_SAFE_POINT_CAS_RETRY => {
+  let wm_key = kv_watermark_key(keyspace_id);
+
+  // Capture the observed barrier version before acquiring the arbitration lock so
+  // a concurrent renewal between entry and lock grant cannot be deleted.
+  if let Some(expected_ver) = backend.get_versioned(&key, None, deadline).await? {
+    let expected_version = expected_ver.version;
+    for attempt in 0..KV_SAFE_POINT_CAS_RETRY {
+      let last_attempt = attempt + 1 >= KV_SAFE_POINT_CAS_RETRY;
+      let Some((txn, _, wm_version)) =
+        begin_watermark_arbiter(backend, &wm_key, deadline, last_attempt).await?
+      else {
         continue;
+      };
+      match backend.get_versioned(&key, None, deadline).await {
+        Ok(Some(cur)) if cur.version == expected_version => {}
+        Ok(Some(_)) => {
+          let _ = txn.rollback().await;
+          return Err(Error::Kv(KvErr::VersionMismatch));
+        }
+        Ok(None) => {
+          let _ = txn.rollback().await;
+          break;
+        }
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err.into());
+        }
       }
-      Err(err) => return Err(err),
+      let cond = watermark_version_cond(wm_version);
+      match commit_ddl_txn_mutations(
+        backend,
+        txn,
+        vec![
+          CatalogMutation::lock(&wm_key).with_cond(cond),
+          CatalogMutation::delete(&key).with_cond(WriteCond::IfVersion(expected_version)),
+        ],
+        budget,
+      )
+      .await
+      {
+        Ok(_) => break,
+        Err(Error::Kv(KvErr::VersionMismatch)) => {
+          match backend.get_versioned(&key, None, deadline).await? {
+            None => break,
+            Some(cur) if cur.version == expected_version && !last_attempt => continue,
+            Some(_) => return Err(Error::Kv(KvErr::VersionMismatch)),
+          }
+        }
+        Err(Error::Kv(err)) if is_retryable_conflict(&err) && !last_attempt => continue,
+        Err(err) => return Err(err),
+      }
     }
   }
+  scan_remaining_barriers(backend, keyspace_id, budget).await
+}
+
+async fn scan_remaining_barriers<B: KvStore>(
+  backend: &B,
+  keyspace_id: u32,
+  budget: TimeoutBudget,
+) -> Result<Option<u64>> {
   let deadline = budget.effective_deadline_checked()?;
   let txn = backend.begin(deadline).await?;
   let now_ts = match hlc_to_tso_u64(txn.start_ts()) {
@@ -665,121 +720,4 @@ pub async fn kv_gc_bound<B: KvStore>(
   budget: TimeoutBudget,
 ) -> Result<GcBound> {
   kv_load_watermark(backend, keyspace_id, budget).await
-}
-
-/// Single authoritative KV-backed safe-point coordinator pairing a storage backend
-/// with an optional local floor-hook cache (`SafePointSet`).
-#[derive(Clone)]
-pub struct KvSafePointPlane<B: KvStore> {
-  backend: B,
-  cache: Rc<SafePointSet>,
-}
-
-impl<B: KvStore> KvSafePointPlane<B> {
-  /// Creates a KV-authoritative safe-point plane with a fresh local cache.
-  #[must_use]
-  pub fn new(backend: B) -> Self {
-    Self {
-      backend,
-      cache: Rc::new(SafePointSet::new()),
-    }
-  }
-
-  /// Wraps an existing floor-hook cache alongside the authoritative KV backend.
-  #[must_use]
-  pub fn with_cache(backend: B, cache: Rc<SafePointSet>) -> Self {
-    Self { backend, cache }
-  }
-
-  /// Backing storage backend holding durable `SYS_GC_LEASE` barriers and watermarks.
-  #[inline]
-  #[must_use]
-  pub const fn backend(&self) -> &B {
-    &self.backend
-  }
-
-  /// Local floor-hook cache synchronized from KV reads and barrier mutations.
-  #[inline]
-  #[must_use]
-  pub const fn cache(&self) -> &Rc<SafePointSet> {
-    &self.cache
-  }
-
-  /// Persists or renews one GC barrier in KV and updates the local floor-hook cache.
-  pub async fn set_kv_barrier(
-    &self,
-    keyspace_id: u32,
-    barrier_id: &str,
-    barrier_ts: u64,
-    ttl_s: i64,
-    budget: TimeoutBudget,
-  ) -> Result<u64> {
-    self
-      .cache
-      .set_kv_barrier(
-        &self.backend,
-        (keyspace_id, barrier_id),
-        barrier_ts,
-        ttl_s,
-        budget,
-      )
-      .await
-  }
-
-  /// Removes one GC barrier from KV and returns the merged remaining floor.
-  pub async fn delete_kv_barrier(
-    &self,
-    keyspace_id: u32,
-    barrier_id: &str,
-    budget: TimeoutBudget,
-  ) -> Result<Option<u64>> {
-    self
-      .cache
-      .delete_kv_barrier(&self.backend, keyspace_id, barrier_id, budget)
-      .await
-  }
-
-  /// Loads the persisted KV watermark merged with and synchronized into the local cache.
-  pub async fn kv_gc_bound(&self, keyspace_id: u32, budget: TimeoutBudget) -> Result<GcBound> {
-    self
-      .cache
-      .kv_gc_bound(&self.backend, keyspace_id, budget)
-      .await
-  }
-}
-
-impl<B: KvStore> SafePointPlane for KvSafePointPlane<B> {
-  fn gc_bound(&self, keyspace_id: u32) -> Result<GcBound> {
-    self.cache.gc_bound(keyspace_id)
-  }
-
-  fn advance_txn_safe_point(&self, keyspace_id: u32, target: u64, now: Instant) -> Result<u64> {
-    self.cache.advance_txn_safe_point(keyspace_id, target, now)
-  }
-
-  fn advance_gc_safe_point(&self, keyspace_id: u32, target: u64, now: Instant) -> Result<u64> {
-    self.cache.advance_gc_safe_point(keyspace_id, target, now)
-  }
-
-  fn set_barrier(
-    &self,
-    keyspace_id: u32,
-    barrier_id: &str,
-    barrier_ts: u64,
-    ttl_s: i64,
-    now: Instant,
-  ) -> Result<u64> {
-    self
-      .cache
-      .set_barrier(keyspace_id, barrier_id, barrier_ts, ttl_s, now)
-  }
-
-  fn delete_barrier(
-    &self,
-    keyspace_id: u32,
-    barrier_id: &str,
-    now: Instant,
-  ) -> Result<Option<u64>> {
-    self.cache.delete_barrier(keyspace_id, barrier_id, now)
-  }
 }
