@@ -10,10 +10,10 @@ pub(crate) use write::*;
 
 use crate::{
   bucket_cfg::{BucketEncryptionConfig, ObjectLockConfig},
-  checksum::{SseCustomerKey, parse_http_or_iso_secs, parse_sse_c_headers},
+  checksum::{SseCustomerKey, parse_sse_c_headers},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{ObjectExtraMeta, RETENTION_COMPLIANCE, RETENTION_GOVERNANCE, RETENTION_NONE, SseAlg},
-  xml_config::parse_tagging_header,
+  xml_config::{parse_retain_until_ms, parse_tagging_header},
 };
 
 const MAX_USER_META_BYTES: usize = 2048;
@@ -223,10 +223,7 @@ pub(crate) fn extract_object_attrs<A: AttrSource>(
         "COMPLIANCE" => RETENTION_COMPLIANCE,
         _ => return Err(invalid("invalid x-amz-object-lock-mode")),
       };
-      let secs = parse_http_or_iso_secs(dt)
-        .filter(|&s| s > 0)
-        .ok_or_else(|| invalid("invalid x-amz-object-lock-retain-until-date"))?;
-      let ms = (secs as u64) * 1_000;
+      let ms = parse_retain_until_ms(dt)?;
       if ms <= now {
         return Err(invalid("retain-until date must be in the future"));
       }

@@ -20,6 +20,25 @@ use crate::{
   },
 };
 
+fn parse_pos_u32(raw: &str, bad_msg: &'static str, zero_msg: &'static str) -> S3Result<u32> {
+  let val = raw
+    .parse::<u32>()
+    .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, bad_msg))?;
+  if val == 0 {
+    return Err(S3Error::new(S3ErrCode::InvalidArgument, zero_msg));
+  }
+  Ok(val)
+}
+
+/// Parses an Object Lock retain-until timestamp into epoch milliseconds without overflow.
+pub fn parse_retain_until_ms(raw: &str) -> S3Result<u64> {
+  parse_http_or_iso_secs(raw)
+    .and_then(|s| u64::try_from(s).ok())
+    .filter(|&s| s > 0)
+    .and_then(|s| s.checked_mul(1_000))
+    .ok_or_else(|| S3Error::new(S3ErrCode::InvalidArgument, "invalid RetainUntilDate"))
+}
+
 /// Parses `<CORSConfiguration>` XML.
 pub fn parse_cors_xml(raw: &[u8]) -> S3Result<CorsConfig> {
   let text = parse_xml_root(
@@ -403,16 +422,11 @@ pub fn parse_lifecycle_xml(raw: &[u8]) -> S3Result<LifecycleConfig> {
     let mut expired_object_delete_marker = false;
     if let Some(exp) = iter_tag_blocks(block, "Expiration")?.first() {
       if let Some(d_str) = first_tag_text(exp, "Days")? {
-        let d = d_str
-          .parse::<u32>()
-          .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid Expiration Days"))?;
-        if d == 0 {
-          return Err(S3Error::new(
-            S3ErrCode::InvalidArgument,
-            "Expiration Days must be >= 1",
-          ));
-        }
-        expiration_days = Some(d);
+        expiration_days = Some(parse_pos_u32(
+          &d_str,
+          "invalid Expiration Days",
+          "Expiration Days must be >= 1",
+        )?);
       }
       if let Some(date_str) = first_tag_text(exp, "Date")? {
         let secs = parse_http_or_iso_secs(&date_str)
@@ -433,16 +447,11 @@ pub fn parse_lifecycle_xml(raw: &[u8]) -> S3Result<LifecycleConfig> {
       if let Some(nc) = iter_tag_blocks(block, "NoncurrentVersionExpiration")?.first() {
         let d_str = first_tag_text(nc, "NoncurrentDays")?
           .ok_or_else(|| S3Error::new(S3ErrCode::MalformedXml, "missing NoncurrentDays"))?;
-        let d = d_str
-          .parse::<u32>()
-          .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid NoncurrentDays"))?;
-        if d == 0 {
-          return Err(S3Error::new(
-            S3ErrCode::InvalidArgument,
-            "NoncurrentDays must be >= 1",
-          ));
-        }
-        Some(d)
+        Some(parse_pos_u32(
+          &d_str,
+          "invalid NoncurrentDays",
+          "NoncurrentDays must be >= 1",
+        )?)
       } else {
         None
       };
@@ -450,16 +459,11 @@ pub fn parse_lifecycle_xml(raw: &[u8]) -> S3Result<LifecycleConfig> {
       if let Some(ab) = iter_tag_blocks(block, "AbortIncompleteMultipartUpload")?.first() {
         let d_str = first_tag_text(ab, "DaysAfterInitiation")?
           .ok_or_else(|| S3Error::new(S3ErrCode::MalformedXml, "missing DaysAfterInitiation"))?;
-        let d = d_str
-          .parse::<u32>()
-          .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid DaysAfterInitiation"))?;
-        if d == 0 {
-          return Err(S3Error::new(
-            S3ErrCode::InvalidArgument,
-            "DaysAfterInitiation must be >= 1",
-          ));
-        }
-        Some(d)
+        Some(parse_pos_u32(
+          &d_str,
+          "invalid DaysAfterInitiation",
+          "DaysAfterInitiation must be >= 1",
+        )?)
       } else {
         None
       };
@@ -614,28 +618,18 @@ pub fn parse_object_lock_xml(raw: &[u8]) -> S3Result<ObjectLockConfig> {
       }
     };
     if let Some(d_str) = first_tag_text(def, "Days")? {
-      let d = d_str
-        .parse::<u32>()
-        .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid retention Days"))?;
-      if d == 0 {
-        return Err(S3Error::new(
-          S3ErrCode::InvalidArgument,
-          "retention Days must be > 0",
-        ));
-      }
-      default_days = Some(d);
+      default_days = Some(parse_pos_u32(
+        &d_str,
+        "invalid retention Days",
+        "retention Days must be > 0",
+      )?);
     }
     if let Some(y_str) = first_tag_text(def, "Years")? {
-      let y = y_str
-        .parse::<u32>()
-        .map_err(|_| S3Error::new(S3ErrCode::InvalidArgument, "invalid retention Years"))?;
-      if y == 0 {
-        return Err(S3Error::new(
-          S3ErrCode::InvalidArgument,
-          "retention Years must be > 0",
-        ));
-      }
-      default_years = Some(y);
+      default_years = Some(parse_pos_u32(
+        &y_str,
+        "invalid retention Years",
+        "retention Years must be > 0",
+      )?);
     }
     if default_days.is_some() == default_years.is_some() {
       return Err(S3Error::new(
@@ -700,10 +694,7 @@ pub fn parse_retention_xml(raw: &[u8]) -> S3Result<(u8, u64)> {
   };
   let date_str = first_tag_text(text, "RetainUntilDate")?
     .ok_or_else(|| S3Error::new(S3ErrCode::MalformedXml, "missing RetainUntilDate"))?;
-  let secs = parse_http_or_iso_secs(&date_str)
-    .filter(|&s| s > 0)
-    .ok_or_else(|| S3Error::new(S3ErrCode::InvalidArgument, "invalid RetainUntilDate"))?;
-  Ok((mode, (secs as u64) * 1_000))
+  Ok((mode, parse_retain_until_ms(&date_str)?))
 }
 
 /// Renders `<Retention>` XML.
