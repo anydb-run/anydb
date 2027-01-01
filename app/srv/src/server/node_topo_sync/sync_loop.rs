@@ -2,6 +2,7 @@
 
 #[path = "sync_loop/peer_pool.rs"]
 mod peer_pool;
+#[cfg(feature = "role-kv")]
 #[path = "sync_loop/rejoin.rs"]
 mod rejoin;
 

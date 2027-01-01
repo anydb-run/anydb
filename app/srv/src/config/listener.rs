@@ -320,8 +320,7 @@ pub(super) fn validate_listener_li(
       "worker-http",
       node
         .enabled_role_li
-        .iter()
-        .any(|role| *role == NodeRole::Worker)
+        .contains(&NodeRole::Worker)
         .then_some(node.worker_http_listen)
         .flatten(),
     ),

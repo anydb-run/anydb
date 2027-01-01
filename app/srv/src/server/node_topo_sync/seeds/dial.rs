@@ -4,7 +4,9 @@ use core::{result::Result as CoreResult, time::Duration};
 use std::{net::SocketAddr, rc::Rc};
 
 use anydb_runtime_meta::ResolvedPeerMtlsCfg;
-use anydb_spi_type::{NetClass as SpiNetClass, NodeEndpointSet};
+#[cfg(any(not(feature = "quic-mtls"), feature = "role-kv"))]
+use anydb_spi_type::NetClass as SpiNetClass;
+use anydb_spi_type::NodeEndpointSet;
 use hio::PlatDriver;
 #[cfg(feature = "quic-mtls")]
 use hio::current_net_core;

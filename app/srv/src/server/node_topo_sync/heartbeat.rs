@@ -50,6 +50,7 @@ impl HeartbeatSummary {
   }
 
   /// Returns `true` when a majority of configured seed targets rejected this node as stale/down.
+  #[cfg(feature = "role-kv")]
   pub(super) const fn should_rejoin(self) -> bool {
     if self.target_cnt == 0 || self.stale_or_down_cnt == 0 {
       return false;

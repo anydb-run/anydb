@@ -247,7 +247,7 @@ mod kv_imp {
   use super::super::worker::{GenericWorkerArgs, spawn_generic_worker_loop};
   use super::{
     super::{ModuleCoreCtx, RealModuleListener},
-    AdminDeployHandle, CoreBootCtx, KvBootstrapArgs, KvServiceArgs, ObjHandle,
+    CoreBootCtx, KvBootstrapArgs, KvServiceArgs, ObjHandle,
   };
   #[cfg(feature = "role-consensus")]
   use crate::server::admin_uds::start_witness_admin_uds_task;
@@ -275,8 +275,6 @@ mod kv_imp {
   };
   #[cfg(feature = "role-kv")]
   use crate::server::node_kv::NodeCacheCtrl;
-  #[cfg(feature = "worker_workerd")]
-  use crate::server::stat::OutboxProbeSlot;
   use crate::{
     admin::http::AdminState,
     config::DaemonCfg,

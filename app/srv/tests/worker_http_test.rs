@@ -201,7 +201,7 @@ fn worker_nt_listen_config_cli_and_port_conflict_validation() -> TestResult {
   fs::write(
     dir.join("node.nt"),
     format!(
-      "node_id: 1\ndata_dir: {}\nadmin_listen: 127.0.0.1:{admin_port}\npg_enabled: false\n",
+      "node_id: 1\ndata_dir: {}\nadmin_listen: 127.0.0.1:{admin_port}\n",
       data_dir.display()
     ),
   )?;

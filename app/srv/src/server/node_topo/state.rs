@@ -390,6 +390,7 @@ impl TopoState {
       .map(|(o, e)| (o, Some(e)))
   }
 
+  #[cfg(feature = "role-consensus")]
   pub(super) fn compact_tombstones(&mut self, up_to: TopoVer) -> usize {
     self.view.compact_tombstones(up_to)
   }

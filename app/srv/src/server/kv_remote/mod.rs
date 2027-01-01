@@ -9,11 +9,12 @@ use std::{
 };
 
 use anydb_cluster_route::{RouteResult, RouteTarget};
+#[cfg(feature = "role-kv")]
+use anydb_kv_rpc::KvTxnCleanupResp;
 use anydb_kv_rpc::{
   ClusterTxnCoord, KvCoverageMember, KvLocalStore, KvMemberSafeReportReq, KvMemberSafeReportResp,
-  KvPollCdcReq, KvPollCdcResp, KvRpcClient, KvRpcErr, KvTxnCleanupResp, KvTxnLockReq,
-  KvTxnLockResp, KvTxnUnlockPessReq, ReaderLeaseSnapshot, ScanCursor, TxnCommitCtx,
-  map_rpc_to_kv_err,
+  KvPollCdcReq, KvPollCdcResp, KvRpcClient, KvRpcErr, KvTxnLockReq, KvTxnLockResp,
+  KvTxnUnlockPessReq, ReaderLeaseSnapshot, ScanCursor, TxnCommitCtx, map_rpc_to_kv_err,
 };
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvErr, KvPair, KvResult, ShardFence, VersionedVal, WriteItem,
@@ -393,6 +394,7 @@ impl<S: KvLocalStore + 'static> KvCoordHandle<S> {
     }
   }
 
+  #[cfg(feature = "role-kv")]
   pub(super) async fn flush_pending_confirmations(
     &self,
     budget: CallBudget,
@@ -400,6 +402,7 @@ impl<S: KvLocalStore + 'static> KvCoordHandle<S> {
     dispatch_handle!(self, |c| c.flush_pending_confirmations(budget).await)
   }
 
+  #[cfg(feature = "role-kv")]
   pub(super) async fn cleanup_txns_on_shard(
     &self,
     shard: ShardId,
