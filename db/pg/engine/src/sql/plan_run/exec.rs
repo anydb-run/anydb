@@ -7,7 +7,7 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::TableId;
 use anydb_store::SqlTxn;
-use hio_exec::cold_stack;
+use hio_exec::cold_pin;
 
 use super::{
   super::{prelude::*, *},
@@ -236,138 +236,155 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     // transaction, so the generic commit below must not run again.
     let fast_committed = Cell::new(false);
     let flat_encoded = Cell::new(false);
-    let exec_fut = async {
-      match plan.node(root) {
-        Some(PlanNode::Ddl(_)) => Ok((Vec::new(), 0usize, String::new(), 0u64, None, None, None)),
-        Some(PlanNode::Explain(node)) => {
-          let text = pinned(|| {
-            execute_explain(
-              &bridge,
-              &plan,
+    // An implicit extended-query pipeline sets `state = InTransaction` via
+    // `begin_simple_batch` while keeping `self.txn.explicit == false`. Only an
+    // explicit `BEGIN` block or a pipeline that already opened a transaction must
+    // lock rows and defer commit to `Sync` during `UPDATE`.
+    let locked_update =
+      self.txn.explicit || (self.txn.state == TransactionStatus::InTransaction && !fresh_txn);
+    let commit_cancelled = &self.txn.commit_cancelled;
+    let bridge_ref = &bridge;
+    let plan_ref = &plan;
+    let point_fast_ref = point_fast.as_ref();
+    let point_update_ref = point_update.as_ref();
+    let col_ty_li_ref = &col_ty_li;
+    let flat_fmt_li_ref = &flat_fmt_li;
+    let flat_buf_ref = &mut flat_buf;
+    let flat_span_li_ref = &mut flat_span_li;
+    let fast_committed_ref = &fast_committed;
+    let flat_encoded_ref = &flat_encoded;
+    let outcome = run_with_budget(
+      budget,
+      cold_pin(move || async move {
+        match plan_ref.node(root) {
+          Some(PlanNode::Ddl(_)) => Ok((Vec::new(), 0usize, String::new(), 0u64, None, None, None)),
+          Some(PlanNode::Explain(node)) => {
+            let text = pinned(|| {
+              execute_explain(
+                bridge_ref,
+                plan_ref,
+                &node.option_li,
+                node.input,
+                param_li.clone(),
+              )
+            })
+            .await?;
+            let text = PointSelectFastPlan::annotate_explain(
+              bridge_ref,
+              plan_ref,
               &node.option_li,
               node.input,
-              param_li.clone(),
-            )
-          })
-          .await?;
-          let text = PointSelectFastPlan::annotate_explain(
-            &bridge,
-            &plan,
-            &node.option_li,
-            node.input,
-            &mut param_li,
-            text,
-          );
-          Ok((
-            Vec::new(),
-            0usize,
-            String::from("EXPLAIN"),
-            0u64,
-            Some(text),
-            None,
-            None,
-          ))
-        }
-        Some(PlanNode::Update(_)) => {
-          // An implicit extended-query pipeline sets `state = InTransaction`
-          // via `begin_simple_batch` while keeping `self.txn.explicit == false`.
-          // Only an explicit `BEGIN` block or a pipeline that already opened
-          // a transaction must lock rows and defer commit to `Sync`.
-          let locked_update =
-            self.txn.explicit || (self.txn.state == TransactionStatus::InTransaction && !fresh_txn);
-          let fast_out = match point_update.as_ref() {
-            Some(fast) => {
-              execute_point_update_fast(
-                &bridge,
-                fast,
-                &plan,
-                &param_li,
-                locked_update,
-                FastCommit {
-                  cancelled: &self.txn.commit_cancelled,
-                  fence: schema_fence,
-                  armed: fence_armed,
-                },
-              )
-              .await?
-            }
-            None => None,
-          };
-          match fast_out {
-            Some(out) => {
-              fast_committed.set(out.committed);
-              Ok((
-                Vec::new(),
-                out.affected_cnt,
-                String::from("UPDATE"),
-                0u64,
-                None,
-                None,
-                None,
-              ))
-            }
-            None => {
-              let out = pinned(|| run_dml(&bridge, &plan, root, &param_li, defer_autoid)).await?;
-              Ok((
-                out.row_li,
-                out.affected_cnt,
-                out.tag,
-                out.auto_id_fetch_cnt,
-                None,
-                out.copy_out,
-                out.copy_in,
-              ))
-            }
+              &mut param_li,
+              text,
+            );
+            Ok((
+              Vec::new(),
+              0usize,
+              String::from("EXPLAIN"),
+              0u64,
+              Some(text),
+              None,
+              None,
+            ))
           }
-        }
-        Some(PlanNode::Insert(_))
-        | Some(PlanNode::Delete(_))
-        | Some(PlanNode::Merge(_))
-        | Some(PlanNode::Copy(_)) => {
-          let out = pinned(|| run_dml(&bridge, &plan, root, &param_li, defer_autoid)).await?;
-          Ok((
-            out.row_li,
-            out.affected_cnt,
-            out.tag,
-            out.auto_id_fetch_cnt,
-            None,
-            out.copy_out,
-            out.copy_in,
-          ))
-        }
-        _ => {
-          let fast_row_opt = match point_fast.as_ref() {
-            Some(fast) => execute_point_select_fast(&bridge, fast, &plan, &mut param_li).await?,
-            None => None,
-          };
-          if let Some(row_li) = fast_row_opt {
-            let cnt = row_li.len();
-            Ok((row_li, cnt, String::new(), 0u64, None, None, None))
-          } else {
-            let mut stream_out = exec_bridge::FlatStreamOut {
-              buf: &mut flat_buf,
-              span_li: &mut flat_span_li,
-              row_cnt: 0,
-              col_ty_li: &col_ty_li,
-              col_fmt_li: &flat_fmt_li,
-              time_zone: time_zone_spec,
+          Some(PlanNode::Update(_)) => {
+            let fast_out = match point_update_ref {
+              Some(fast) => {
+                execute_point_update_fast(
+                  bridge_ref,
+                  fast,
+                  plan_ref,
+                  &param_li,
+                  locked_update,
+                  FastCommit {
+                    cancelled: commit_cancelled,
+                    fence: schema_fence,
+                    armed: fence_armed,
+                  },
+                )
+                .await?
+              }
+              None => None,
             };
-            let (row_li, cnt, did_flat) = exec_bridge::execute_select_into_flat_or_rows(
-              &bridge,
-              &plan,
-              param_li,
-              stmt_kind,
-              &mut stream_out,
-            )
-            .await?;
-            flat_encoded.set(did_flat);
-            Ok((row_li, cnt, String::new(), 0u64, None, None, None))
+            match fast_out {
+              Some(out) => {
+                fast_committed_ref.set(out.committed);
+                Ok((
+                  Vec::new(),
+                  out.affected_cnt,
+                  String::from("UPDATE"),
+                  0u64,
+                  None,
+                  None,
+                  None,
+                ))
+              }
+              None => {
+                let out =
+                  pinned(|| run_dml(bridge_ref, plan_ref, root, &param_li, defer_autoid)).await?;
+                Ok((
+                  out.row_li,
+                  out.affected_cnt,
+                  out.tag,
+                  out.auto_id_fetch_cnt,
+                  None,
+                  out.copy_out,
+                  out.copy_in,
+                ))
+              }
+            }
+          }
+          Some(PlanNode::Insert(_))
+          | Some(PlanNode::Delete(_))
+          | Some(PlanNode::Merge(_))
+          | Some(PlanNode::Copy(_)) => {
+            let out =
+              pinned(|| run_dml(bridge_ref, plan_ref, root, &param_li, defer_autoid)).await?;
+            Ok((
+              out.row_li,
+              out.affected_cnt,
+              out.tag,
+              out.auto_id_fetch_cnt,
+              None,
+              out.copy_out,
+              out.copy_in,
+            ))
+          }
+          _ => {
+            let fast_row_opt = match point_fast_ref {
+              Some(fast) => {
+                execute_point_select_fast(bridge_ref, fast, plan_ref, &mut param_li).await?
+              }
+              None => None,
+            };
+            if let Some(row_li) = fast_row_opt {
+              let cnt = row_li.len();
+              Ok((row_li, cnt, String::new(), 0u64, None, None, None))
+            } else {
+              let mut stream_out = exec_bridge::FlatStreamOut {
+                buf: flat_buf_ref,
+                span_li: flat_span_li_ref,
+                row_cnt: 0,
+                col_ty_li: col_ty_li_ref,
+                col_fmt_li: flat_fmt_li_ref,
+                time_zone: time_zone_spec,
+              };
+              let (row_li, cnt, did_flat) = exec_bridge::execute_select_into_flat_or_rows(
+                bridge_ref,
+                plan_ref,
+                param_li,
+                stmt_kind,
+                &mut stream_out,
+              )
+              .await?;
+              flat_encoded_ref.set(did_flat);
+              Ok((row_li, cnt, String::new(), 0u64, None, None, None))
+            }
           }
         }
-      }
-    };
-
-    let outcome = run_with_budget(budget, cold_stack(exec_fut)).await;
+      }),
+    )
+    .await;
     // The fast update path reports its own commit fence hit through the
     // bridge; promote it to the session so an autocommit caller can replay.
     if bridge.stale_schema.get() {

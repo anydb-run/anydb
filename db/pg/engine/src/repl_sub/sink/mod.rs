@@ -7,7 +7,7 @@ use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::KeyspaceId;
 use anydb_store::SqlTxnOwner;
 use anydb_trigger::RowImage;
-use hio_exec::cold_stack;
+use hio_exec::cold_pin;
 
 use super::*;
 use crate::sql::dml_host::{HnswBuffer, ReplTriggerRunner};
@@ -265,17 +265,17 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> InboundSink
 {
   #[inline(never)]
   async fn begin(&mut self, txn_source: u64) -> ReplResult<()> {
-    cold_stack(self.begin_inbound(txn_source)).await
+    cold_pin(|| self.begin_inbound(txn_source)).await
   }
 
   #[inline(never)]
   async fn commit(&mut self, end_lsn: u64) -> ReplResult<()> {
-    cold_stack(self.commit_inbound(end_lsn)).await
+    cold_pin(|| self.commit_inbound(end_lsn)).await
   }
 
   #[inline(never)]
   async fn abort(&mut self) -> ReplResult<()> {
-    cold_stack(self.abort_inbound()).await
+    cold_pin(|| self.abort_inbound()).await
   }
 
   async fn relation(&mut self, relation: &InboundRelation) -> ReplResult<()> {
@@ -298,7 +298,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> InboundSink
       let _ = self.ensure_txn_handle().await?;
     }
     let mut runner = self.trigger.take();
-    let res = cold_stack(self.insert_inner(relation, row, &mut runner)).await;
+    let res = cold_pin(|| self.insert_inner(relation, row, &mut runner)).await;
     self.trigger = runner;
     if res.is_ok() {
       self.note_copy_row(relation);
@@ -317,7 +317,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> InboundSink
       let _ = self.ensure_txn_handle().await?;
     }
     let mut runner = self.trigger.take();
-    let res = cold_stack(self.update_inner(relation, old, row, &mut runner)).await;
+    let res = cold_pin(|| self.update_inner(relation, old, row, &mut runner)).await;
     self.trigger = runner;
     res
   }
@@ -328,7 +328,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> InboundSink
       let _ = self.ensure_txn_handle().await?;
     }
     let mut runner = self.trigger.take();
-    let res = cold_stack(self.delete_inner(relation, key, &mut runner)).await;
+    let res = cold_pin(|| self.delete_inner(relation, key, &mut runner)).await;
     self.trigger = runner;
     res
   }
@@ -352,7 +352,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> InboundSink
       let _ = self.ensure_txn_handle().await?;
     }
     let mut runner = self.trigger.take();
-    let res = cold_stack(self.truncate_inner(rel_id_li, &mut runner)).await;
+    let res = cold_pin(|| self.truncate_inner(rel_id_li, &mut runner)).await;
     self.trigger = runner;
     res
   }
@@ -363,7 +363,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> InboundSink
     relation: &InboundRelation,
     key: &InboundRow,
   ) -> ReplResult<Option<InboundRow>> {
-    cold_stack(self.read_row_inner(relation, key)).await
+    cold_pin(|| self.read_row_inner(relation, key)).await
   }
 
   async fn set_session_replication_role(&mut self, replica: bool) -> ReplResult<()> {
