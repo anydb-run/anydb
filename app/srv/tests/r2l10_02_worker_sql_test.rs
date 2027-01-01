@@ -1,4 +1,4 @@
-#![cfg(feature = "role-sql")]
+#![cfg(all(feature = "role-sql", feature = "worker_workerd"))]
 //! Regression tests for `R2L10_02`:
 //! 1. Host-enforced `force_read_only` on embedded PG sessions prevents `set_config`, `SET`,
 //!    `RESET`, `DISCARD ALL`, and transaction-mode escape vectors from writing.

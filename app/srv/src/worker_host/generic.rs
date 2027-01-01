@@ -16,8 +16,8 @@ use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, Proto
 use anydb_spi_tenant::{EventInputRef, TriggerCtx};
 use anydb_spi_type::{EngineId, Epoch, TenantId};
 use anydb_spi_worker::{
-  BucketBindingSpec, FetchHost, ObjChunkSource, ObjGetExRes, ObjGetOpt, ObjGetRes, ObjHost,
-  ObjListExOpt, ObjListExRes, ObjListOpt, ObjListRes, ObjPutExOpt, ObjPutOpt, ObjRichMeta,
+  BindingScope, BucketBindingSpec, FetchHost, ObjChunkSource, ObjGetExRes, ObjGetOpt, ObjGetRes,
+  ObjHost, ObjListExOpt, ObjListExRes, ObjListOpt, ObjListRes, ObjPutExOpt, ObjPutOpt, ObjRichMeta,
   ScheduledEvent, SocketHost, TriggerEvent, TriggerOutcome, ValkeyCmd, ValkeyHost, ValkeyValue,
   WorkerBundle, WorkerEngine, WorkerErr, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
 };
@@ -32,7 +32,7 @@ pub use super::gate::NoSqlHost;
 #[cfg(feature = "role-sql")]
 use super::valkey::{ValkeyCoreState, exec_valkey_pipeline};
 use super::{
-  gate::{HostOpGate, HostOpGuard, ScopedBindingGate, no_sql},
+  gate::{CommitTicket, HostOpGate, HostOpGuard, ScopedBindingGate, no_sql},
   s3_event::S3EventPayload,
 };
 use crate::{
@@ -40,7 +40,7 @@ use crate::{
   worker_runtime::{WorkerCoreFactory, WorkerCoreRunner},
 };
 
-type ObjMap<O> = HashMap<Box<str>, ObjHostAdapter<O>>;
+type ObjMap<O> = HashMap<Box<str>, (ObjHostAdapter<O>, bool)>;
 
 fn identity_adapter<O: ObjStore + Clone>(adapter: ObjHostAdapter<O>) -> ObjHostAdapter<O> {
   adapter
@@ -57,7 +57,7 @@ fn build_obj_adapters<O: ObjStore + Clone>(
   for spec in bucket_binding_li {
     let prefix = format!("tenant/{tenant_id}/{}", spec.prefix.trim_matches('/'));
     let adapter = ObjHostAdapter::scoped(obj.clone(), &prefix, spec.read_only)?;
-    out.insert(spec.binding.clone(), stream_wrap(adapter));
+    out.insert(spec.binding.clone(), (stream_wrap(adapter), spec.read_only));
   }
   Ok(out)
 }
@@ -322,40 +322,67 @@ pub struct GenericObjBinding<'a, B: KvStore + Clone + 'static, O: ObjStore + Clo
   host: &'a GenericWorkerHost<B, O>,
   binding: Box<str>,
   adapter: ObjHostAdapter<O>,
+  read_only: bool,
+}
+
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> GenericObjBinding<'_, B, O> {
+  async fn enter_s3(&self, is_write: bool) -> WorkerResult<CommitTicket> {
+    let tid = TenantId::new(self.host.active_tenant_raw())
+      .ok_or_else(|| WorkerErr::Obj(Box::from("no active tenant for object binding")))?;
+    let scope = BindingScope::new(self.binding.clone(), tid, self.read_only);
+    self
+      .host
+      .scoped_gate()
+      .enter_scope(&scope, EngineId::S3, is_write)
+      .await
+  }
 }
 
 impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ObjHost
   for GenericObjBinding<'_, B, O>
 {
   async fn head(&self, key: &str) -> WorkerResult<Option<ObjMeta>> {
-    let _guard = HostOpGuard::enter(self.host.op_gate());
-    self.adapter.head(key).await
+    let ticket = self.enter_s3(false).await?;
+    let res = self.adapter.head(key).await?;
+    ticket.meter(self.host.scoped_gate(), 1, 0);
+    Ok(res)
   }
 
   async fn get(&self, key: &str, opt: ObjGetOpt) -> WorkerResult<ObjGetRes> {
-    let _guard = HostOpGuard::enter(self.host.op_gate());
-    self.adapter.get(key, opt).await
+    let ticket = self.enter_s3(false).await?;
+    let res = self.adapter.get(key, opt).await?;
+    let bytes = match &res {
+      ObjGetRes::Body(body) => body.data.len() as u64,
+      _ => 0,
+    };
+    ticket.meter(self.host.scoped_gate(), 1, bytes);
+    Ok(res)
   }
 
   async fn put(&self, key: &str, data: &[u8], opt: ObjPutOpt) -> WorkerResult<Option<ObjMeta>> {
-    let _guard = HostOpGuard::enter(self.host.op_gate());
+    let ticket = self.enter_s3(true).await?;
     let res = self.adapter.put(key, data, opt).await?;
-    if res.is_some() {
-      let payload = S3EventPayload::put(data.len() as u64);
+    let bytes = if res.is_some() {
+      let len = data.len() as u64;
+      let payload = S3EventPayload::put(len);
       self
         .host
-        .emit_s3_event(self.host.active_tenant_raw(), &self.binding, key, &payload)
+        .emit_s3_event(ticket.tenant_id().get(), &self.binding, key, &payload)
         .await?;
-    }
+      len
+    } else {
+      0
+    };
+    ticket.meter(self.host.scoped_gate(), 1, bytes);
     Ok(res)
   }
 
   async fn delete_batch(&self, key_li: &[&str]) -> WorkerResult<usize> {
-    let _guard = HostOpGuard::enter(self.host.op_gate());
+    let ticket = self.enter_s3(true).await?;
     let deleted_idx_li = self.adapter.delete_batch_idx(key_li).await?;
     let deleted = deleted_idx_li.len();
     if deleted > 0 {
-      let tenant_id = self.host.active_tenant_raw();
+      let tenant_id = ticket.tenant_id().get();
       let payload = S3EventPayload::delete();
       for idx in deleted_idx_li {
         if let Some(key) = key_li.get(idx) {
@@ -366,27 +393,40 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ObjHost
         }
       }
     }
+    ticket.meter(self.host.scoped_gate(), deleted.max(1) as u64, 0);
     Ok(deleted)
   }
 
   async fn list(&self, opt: ObjListOpt) -> WorkerResult<ObjListRes> {
-    let _guard = HostOpGuard::enter(self.host.op_gate());
-    self.adapter.list(opt).await
+    let ticket = self.enter_s3(false).await?;
+    let res = self.adapter.list(opt).await?;
+    ticket.meter(self.host.scoped_gate(), 1, 0);
+    Ok(res)
   }
 
   async fn head_ex(&self, key: &str) -> WorkerResult<Option<ObjRichMeta>> {
-    let _guard = HostOpGuard::enter(self.host.op_gate());
-    self.adapter.head_ex(key).await
+    let ticket = self.enter_s3(false).await?;
+    let res = self.adapter.head_ex(key).await?;
+    ticket.meter(self.host.scoped_gate(), 1, 0);
+    Ok(res)
   }
 
   async fn get_ex(&self, key: &str, opt: ObjGetOpt) -> WorkerResult<ObjGetExRes> {
-    let _guard = HostOpGuard::enter(self.host.op_gate());
-    self.adapter.get_ex(key, opt).await
+    let ticket = self.enter_s3(false).await?;
+    let res = self.adapter.get_ex(key, opt).await?;
+    let bytes = match &res {
+      ObjGetExRes::Inline { data, .. } => data.len() as u64,
+      _ => 0,
+    };
+    ticket.meter(self.host.scoped_gate(), 1, bytes);
+    Ok(res)
   }
 
   async fn read_chunk(&self, key: &str, offset: u64, len: usize) -> WorkerResult<Vec<u8>> {
-    let _guard = HostOpGuard::enter(self.host.op_gate());
-    self.adapter.read_chunk(key, offset, len).await
+    let ticket = self.enter_s3(false).await?;
+    let res = self.adapter.read_chunk(key, offset, len).await?;
+    ticket.meter(self.host.scoped_gate(), 1, res.len() as u64);
+    Ok(res)
   }
 
   async fn put_ex(
@@ -395,15 +435,20 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ObjHost
     data: &[u8],
     opt: ObjPutExOpt,
   ) -> WorkerResult<Option<ObjRichMeta>> {
-    let _guard = HostOpGuard::enter(self.host.op_gate());
+    let ticket = self.enter_s3(true).await?;
     let res = self.adapter.put_ex(key, data, opt).await?;
-    if let Some(rich) = &res {
-      let payload = S3EventPayload::put(rich.meta.size_byte);
+    let bytes = if let Some(rich) = &res {
+      let len = rich.meta.size_byte;
+      let payload = S3EventPayload::put(len);
       self
         .host
-        .emit_s3_event(self.host.active_tenant_raw(), &self.binding, key, &payload)
+        .emit_s3_event(ticket.tenant_id().get(), &self.binding, key, &payload)
         .await?;
-    }
+      len
+    } else {
+      0
+    };
+    ticket.meter(self.host.scoped_gate(), 1, bytes);
     Ok(res)
   }
 
@@ -413,21 +458,28 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ObjHost
     opt: ObjPutExOpt,
     src: &mut S,
   ) -> WorkerResult<Option<ObjRichMeta>> {
-    let _guard = HostOpGuard::enter(self.host.op_gate());
+    let ticket = self.enter_s3(true).await?;
     let res = self.adapter.put_stream(key, opt, src).await?;
-    if let Some(rich) = &res {
-      let payload = S3EventPayload::put(rich.meta.size_byte);
+    let bytes = if let Some(rich) = &res {
+      let len = rich.meta.size_byte;
+      let payload = S3EventPayload::put(len);
       self
         .host
-        .emit_s3_event(self.host.active_tenant_raw(), &self.binding, key, &payload)
+        .emit_s3_event(ticket.tenant_id().get(), &self.binding, key, &payload)
         .await?;
-    }
+      len
+    } else {
+      0
+    };
+    ticket.meter(self.host.scoped_gate(), 1, bytes);
     Ok(res)
   }
 
   async fn list_ex(&self, opt: ObjListExOpt) -> WorkerResult<ObjListExRes> {
-    let _guard = HostOpGuard::enter(self.host.op_gate());
-    self.adapter.list_ex(opt).await
+    let ticket = self.enter_s3(false).await?;
+    let res = self.adapter.list_ex(opt).await?;
+    ticket.meter(self.host.scoped_gate(), 1, 0);
+    Ok(res)
   }
 }
 
@@ -519,7 +571,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerHost
   type Sql<'a> = NoSqlHost;
 
   fn obj_binding(&self, binding: &str) -> WorkerResult<Self::Obj<'_>> {
-    let adapter = self
+    let (adapter, read_only) = self
       .active_obj_map
       .borrow()
       .get(binding)
@@ -529,6 +581,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerHost
       host: self,
       binding: Box::from(binding),
       adapter,
+      read_only,
     })
   }
 

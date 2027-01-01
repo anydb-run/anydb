@@ -1,27 +1,21 @@
 //! Structured parameter binding, session pooling, and zero-copy `FlatRowSet` streaming.
 
 use core::{any::Any, cell::RefCell, fmt::Display, mem::take, str::from_utf8};
-use std::{
-  io::Write as _,
-  rc::{Rc, Weak},
-  time::Instant,
-};
+use std::{io::Write as _, rc::Rc, time::Instant};
 
 use anydb_base::{Oid, OidMap, SqlDiag};
 use anydb_pg_engine::{BindParam, EngineCtx, SessionHandle, decode_pg_bytea_text};
 use anydb_pg_proto::{ExecOutput, FLAT_NULL_START, FieldDescription, TransactionStatus};
 use anydb_spi_kv::KvStore;
-use anydb_spi_tenant::{SessionIdentity, TenantPlaneSpi, TriggerCtx};
-use anydb_spi_type::{Datum, EngineId, OwnedDatum, SqlType};
+use anydb_spi_tenant::{SessionIdentity, TenantErr, TenantPlaneSpi, TriggerCtx};
+use anydb_spi_type::{Datum, EngineId, OwnedDatum, SqlType, TenantId};
 use anydb_spi_worker::{
-  BindingScope, SqlFlatSink, SqlHost, SqlMeta, SqlRes, SqlStmt, SqlStmtRef, SqlTx, WorkerErr,
-  WorkerResult,
+  SqlFlatSink, SqlHost, SqlMeta, SqlRes, SqlStmt, SqlStmtRef, SqlTx, WorkerErr, WorkerResult,
 };
-use anydb_tenant::TenantPlane;
 use hio_exec::{JoinHandle, try_spawn_local};
 use ihash::{HashMap, HashMapExt};
 
-use super::gate::{CommitTicket, HostOpGate, HostOpGuard, ScopedBindingGate};
+use super::gate::{HostOpGate, HostOpGuard};
 
 const STACK_BIND_CAP: usize = 16;
 const MAX_CACHED_SESSIONS: usize = 8;
@@ -31,7 +25,6 @@ type SessionPool<B, P> = Vec<CachedSession<B, P>>;
 
 thread_local! {
   static SESSION_POOLS: RefCell<HashMap<usize, Box<dyn Any>>> = RefCell::new(HashMap::new());
-  static SCOPED_GATES: RefCell<HashMap<usize, Box<dyn Any>>> = RefCell::new(HashMap::new());
 }
 
 /// Drops all cached SQL sessions associated with `gate_key`.
@@ -43,32 +36,6 @@ fn drop_pool(gate: &Rc<HostOpGate>) {
   if Rc::strong_count(gate) == 1 {
     clear_session_pool(Rc::as_ptr(gate) as usize);
   }
-}
-
-/// Binds a per-core [`ScopedBindingGate`] to its [`HostOpGate`] key for policy and metering.
-pub(super) fn register_scoped_gate<B: KvStore + Clone + 'static>(gate: &Rc<ScopedBindingGate<B>>) {
-  let (k, w) = (Rc::as_ptr(gate.op_gate()) as usize, Rc::downgrade(gate));
-  let _ = SCOPED_GATES.try_with(|g| {
-    g.try_borrow_mut()
-      .ok()
-      .map(|mut m| m.insert(k, Box::new(w)))
-  });
-}
-
-fn take_scoped_gate<B: KvStore + Clone + 'static>(
-  gate: &Rc<HostOpGate>,
-) -> Option<Rc<ScopedBindingGate<B>>> {
-  let k = Rc::as_ptr(gate) as usize;
-  SCOPED_GATES
-    .try_with(|g| {
-      g.try_borrow_mut()
-        .ok()?
-        .get(&k)?
-        .downcast_ref::<Weak<ScopedBindingGate<B>>>()?
-        .upgrade()
-    })
-    .ok()
-    .flatten()
 }
 
 fn id_key(id: &SessionIdentity) -> (u64, u64, u64) {
@@ -123,17 +90,21 @@ fn return_pooled_session<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'stat
   });
 }
 
-enum ScopeLease<B: KvStore + Clone + 'static> {
-  Ticket(Rc<ScopedBindingGate<B>>, CommitTicket),
-  Guard { _guard: HostOpGuard },
-}
-
-impl<B: KvStore + Clone + 'static> ScopeLease<B> {
-  fn meter(&self, count: u64, bytes: u64) {
-    if let Self::Ticket(gate, ticket) = self {
-      ticket.meter(gate, count, bytes);
-    }
+async fn check_pg_gate<P: TenantPlaneSpi>(plane: &P, tenant_id: TenantId) -> WorkerResult<()> {
+  let blocked = match plane.cached_gate_if_present(tenant_id) {
+    Some(gate) => gate.blocks_engine(EngineId::PG),
+    None => match plane.load_gate(tenant_id).await {
+      Ok(gate) => gate.blocks_engine(EngineId::PG),
+      Err(TenantErr::NotFound) => false,
+      Err(err) => return Err(WorkerErr::Db(err.to_string().into())),
+    },
+  };
+  if blocked {
+    return Err(WorkerErr::Db(
+      format!("tenant {tenant_id} blocked for engine pg").into(),
+    ));
   }
+  Ok(())
 }
 
 // Armed while COMMIT is in flight: cancelling records unknown commit outcome.
@@ -625,37 +596,20 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> Drop for ServerS
 }
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> ServerSqlBinding<B, P> {
-  async fn open_session(&self) -> WorkerResult<(ScopeLease<B>, SessionHandle<B, P>)> {
+  async fn open_session(&self) -> WorkerResult<(HostOpGuard, SessionHandle<B, P>)> {
+    let guard = HostOpGuard::enter(&self.op_gate);
     let id = &self.identity;
-    let (lease, ctx) = match take_scoped_gate::<B>(&self.op_gate) {
-      Some(gate) => {
-        let scope = BindingScope::new(id.db_name.clone(), id.tenant_id, self.read_only);
-        let ticket = gate.enter_scope(&scope, EngineId::PG, false).await?;
-        let tc = ticket.trigger_ctx();
-        let c = if tc.trace_id != 0 {
-          tc
-        } else {
-          self.trigger_ctx
-        };
-        (ScopeLease::Ticket(gate, ticket), c)
-      }
-      None => (
-        ScopeLease::Guard {
-          _guard: HostOpGuard::enter(&self.op_gate),
-        },
-        self.trigger_ctx,
-      ),
-    };
+    check_pg_gate(self.engine.tenant_plane(), id.tenant_id).await?;
     let mut s = take_pooled_session(&self.op_gate, &self.engine, id, self.read_only)
       .unwrap_or_else(|| {
         SessionHandle::for_worker(Rc::clone(&self.engine), id.clone(), self.read_only)
       });
-    s.set_trigger_ctx(ctx);
-    Ok((lease, s))
+    s.set_trigger_ctx(self.trigger_ctx);
+    Ok((guard, s))
   }
 
-  async fn begin_session(&self) -> WorkerResult<(ScopeLease<B>, ServerSqlTx<B, P>)> {
-    let (lease, mut s) = self.open_session().await?;
+  async fn begin_session(&self) -> WorkerResult<(HostOpGuard, ServerSqlTx<B, P>)> {
+    let (guard, mut s) = self.open_session().await?;
     let cmd = if self.read_only {
       "BEGIN READ ONLY"
     } else {
@@ -668,7 +622,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> ServerSqlBinding
       session: Some(s),
       op_gate: Rc::clone(&self.op_gate),
     };
-    Ok((lease, tx))
+    Ok((guard, tx))
   }
 
   async fn run_autocommit<S: SqlFlatSink>(
@@ -678,15 +632,14 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> ServerSqlBinding
     keep_row: bool,
     sink: &mut S,
   ) -> WorkerResult<SqlMeta> {
-    let (lease, mut session) = self.open_session().await?;
+    let (_guard, mut session) = self.open_session().await?;
     let mut ticket = (!self.read_only).then(|| CancelTicket(&self.op_gate, true));
     let res = stream_flat_stmt_on_session(&mut session, sql, encoded, keep_row, sink).await;
     if let Some(t) = ticket.as_mut() {
       t.1 = false;
     }
-    let (meta, bytes) = res?;
+    let (meta, _) = res?;
     return_pooled_session(&self.op_gate, &self.engine, self.read_only, session);
-    lease.meter(1, bytes);
     Ok(meta)
   }
 
@@ -699,30 +652,25 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> ServerSqlBinding
     if count == 0 {
       return Ok(());
     }
-    let (lease, mut tx) = self.begin_session().await?;
+    let (_guard, mut tx) = self.begin_session().await?;
     tx.session_mut()?.set_host_batch(true);
     let mut batch = BatchGuard(None);
     let tx = batch.0.insert(tx);
-    let mut bytes = 0_u64;
     for (sql, enc) in items {
       let res = match enc {
         Ok(e) => stream_flat_stmt_on_session(tx.session_mut()?, sql, e, true, sink).await,
         Err(err) => Err(err),
       };
-      match res {
-        Ok((_, b)) => bytes = bytes.saturating_add(b),
-        Err(err) => {
-          if let Some(h) = batch.start_rollback() {
-            let _ = h.await;
-          }
-          return Err(err);
+      if let Err(err) = res {
+        if let Some(h) = batch.start_rollback() {
+          let _ = h.await;
         }
+        return Err(err);
       }
     }
     if let Some(done) = batch.0.take() {
       done.commit_session().await?;
     }
-    lease.meter(count as u64, bytes);
     Ok(())
   }
 }

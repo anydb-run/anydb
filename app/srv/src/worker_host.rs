@@ -8,7 +8,7 @@ mod sql;
 #[cfg(feature = "role-sql")]
 mod valkey;
 
-#[cfg(any(feature = "role-sql", feature = "mail_send"))]
+#[cfg(feature = "mail_send")]
 pub(crate) use self::gate::HostOpGuard;
 #[cfg(feature = "mail_send")]
 pub use self::mail_raw::{TransientEmailRawGuard, TransientEmailRawStore};
@@ -170,7 +170,11 @@ mod sql_host {
   use anydb_spi_kv::KvStore;
   use anydb_spi_obj::{ObjStore, ObjStreamStore};
   use anydb_spi_tenant::{SessionIdentity, TenantPlaneSpi, TriggerCtx};
-  use anydb_spi_type::{DatabaseId, EngineId, PrincipalId, TenantId};
+  #[cfg(feature = "mail_send")]
+  use anydb_spi_type::EngineId;
+  use anydb_spi_type::{DatabaseId, PrincipalId, TenantId};
+  #[cfg(feature = "mail_send")]
+  use anydb_spi_worker::BindingScope;
   use anydb_spi_worker::{
     BucketBindingSpec, DbBindingSpec, EmailBinding, EmailBindingSpec, EmailBlobRef, FetchHost,
     OutboundEmailReq, OutboundEmailRes, SocketHost, ValkeyCmd, ValkeyHost, ValkeyValue,
@@ -187,14 +191,14 @@ mod sql_host {
   #[cfg(feature = "mail_send")]
   use super::mail_raw::TransientEmailRawStore;
   use super::{
-    GenericObjBinding, GenericWorkerHost, HostOpGate, HostOpGuard, ServerSqlBinding,
-    sql::{clear_session_pool, register_scoped_gate},
+    GenericObjBinding, GenericWorkerHost, HostOpGate, ServerSqlBinding, sql::clear_session_pool,
   };
   #[cfg(feature = "mail_send")]
   use crate::service::mail_email_binding;
 
   /// SQL, bucket-spec, and email bindings resolved for the active bundle.
   struct SqlBindings {
+    #[cfg(feature = "mail_send")]
     tenant_id: TenantId,
     db: HashMap<Box<str>, DbBindingSpec>,
     resolved_id: RefCell<HashMap<Box<str>, SessionIdentity>>,
@@ -274,16 +278,20 @@ mod sql_host {
         bucket_binding_li,
         Rc::clone(&op_gate),
       )?;
-      register_scoped_gate(core.scoped_gate());
-      let active_sql = init_tid.map(|tid| SqlBindings {
-        tenant_id: tid,
-        db: db_binding_li
-          .iter()
-          .map(|s| (s.binding.clone(), s.clone()))
-          .collect(),
-        resolved_id: RefCell::new(HashMap::new()),
-        bucket_spec_li: bucket_binding_li.to_vec(),
-        email: HashMap::new(),
+      let active_sql = init_tid.map(|tid| {
+        #[cfg(not(feature = "mail_send"))]
+        let _ = tid;
+        SqlBindings {
+          #[cfg(feature = "mail_send")]
+          tenant_id: tid,
+          db: db_binding_li
+            .iter()
+            .map(|s| (s.binding.clone(), s.clone()))
+            .collect(),
+          resolved_id: RefCell::new(HashMap::new()),
+          bucket_spec_li: bucket_binding_li.to_vec(),
+          email: HashMap::new(),
+        }
       });
       let pool_drop = SessionPoolDrop(Rc::clone(&op_gate));
       Ok(Self {
@@ -333,10 +341,12 @@ mod sql_host {
 
     /// Atomically replaces the active bundle's SQL and object bindings (`O(1)` memory).
     pub fn prepare_bundle(&self, bundle: &WorkerBundle) -> WorkerResult<()> {
+      #[cfg(feature = "mail_send")]
       let tid = bundle.path.tenant_id;
       // Reject a bad object scope before publishing either half of the bundle.
       self.core.prepare_bundle(bundle)?;
       let next_sql = SqlBindings {
+        #[cfg(feature = "mail_send")]
         tenant_id: tid,
         db: bundle
           .db_binding_li
@@ -615,7 +625,6 @@ mod sql_host {
       req: OutboundEmailReq,
       ctx: TriggerCtx,
     ) -> WorkerResult<OutboundEmailRes> {
-      let _guard = HostOpGuard::enter(&self.op_gate);
       #[cfg(feature = "mail_send")]
       {
         let tenant = self
@@ -624,11 +633,20 @@ mod sql_host {
           .as_ref()
           .map(|b| b.tenant_id)
           .ok_or_else(|| WorkerErr::EmailDenied(Box::from("no active tenant for email binding")))?;
-        self
+        let scope = BindingScope::new(binding, tenant, false);
+        let ticket = self
+          .core
+          .scoped_gate()
+          .enter_scope(&scope, EngineId::MAIL, true)
+          .await?;
+        let bytes = req.body.len() as u64;
+        let res = self
           .resolve_mail_binding(tenant, Some(binding))
           .await?
           .send_email(binding, req, ctx)
-          .await
+          .await?;
+        ticket.meter(self.core.scoped_gate(), 1, bytes);
+        Ok(res)
       }
       #[cfg(not(feature = "mail_send"))]
       {
@@ -645,7 +663,6 @@ mod sql_host {
       offset: u64,
       len: usize,
     ) -> WorkerResult<Vec<u8>> {
-      let _guard = HostOpGuard::enter(&self.op_gate);
       #[cfg(feature = "mail_send")]
       {
         let active = self
@@ -659,14 +676,23 @@ mod sql_host {
             "email blob tenant mismatch",
           )));
         }
-        if TransientEmailRawStore::is_transient_key(&blob.object_key) {
-          return self.transient_raw.read_chunk(blob, offset, len);
-        }
-        self
-          .resolve_mail_binding(active, None)
-          .await?
-          .read_email_raw(blob, offset, len)
-          .await
+        let scope = BindingScope::new("email", active, false);
+        let ticket = self
+          .core
+          .scoped_gate()
+          .enter_scope(&scope, EngineId::MAIL, false)
+          .await?;
+        let bytes = if TransientEmailRawStore::is_transient_key(&blob.object_key) {
+          self.transient_raw.read_chunk(blob, offset, len)?
+        } else {
+          self
+            .resolve_mail_binding(active, None)
+            .await?
+            .read_email_raw(blob, offset, len)
+            .await?
+        };
+        ticket.meter(self.core.scoped_gate(), 1, bytes.len() as u64);
+        Ok(bytes)
       }
       #[cfg(not(feature = "mail_send"))]
       {
@@ -678,7 +704,6 @@ mod sql_host {
     }
 
     async fn create_account(&self, tenant_id: TenantId, address: &str) -> WorkerResult<u64> {
-      let _guard = HostOpGuard::enter(&self.op_gate);
       #[cfg(feature = "mail_send")]
       {
         let active = self
@@ -692,11 +717,19 @@ mod sql_host {
             "email account tenant mismatch",
           )));
         }
-        self
+        let scope = BindingScope::new("email", tenant_id, false);
+        let ticket = self
+          .core
+          .scoped_gate()
+          .enter_scope(&scope, EngineId::MAIL, true)
+          .await?;
+        let id = self
           .resolve_mail_binding(tenant_id, None)
           .await?
           .create_account(tenant_id, address)
-          .await
+          .await?;
+        ticket.meter(self.core.scoped_gate(), 1, address.len() as u64);
+        Ok(id)
       }
       #[cfg(not(feature = "mail_send"))]
       {
