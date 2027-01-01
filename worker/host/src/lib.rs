@@ -10,6 +10,7 @@ mod fetch;
 mod rt;
 mod secret;
 mod socket;
+mod valkey;
 
 pub use bridge::{KvErrorSink, ObjHostAdapter, ObjR2Meta};
 pub use chunk_aead::Zeroizing;
@@ -29,3 +30,4 @@ pub use secret::{
   seal_worker_secret, worker_secret_scope_key,
 };
 pub use socket::{HioSocketHost, HioSocketStream, interleave_addrs_rfc8305};
+pub use valkey::{ValkeyBindingTable, validate_valkey_cmd, validate_valkey_pipeline};

@@ -10,8 +10,8 @@ use anydb_spi_worker::{BundleLoader, EmailBindingSpec, FnPath};
 use anydb_worker_deploy::{
   BucketBundleBinding, BundleBinding, BundleChunk, BundleEnvVar, BundleManifest, ChunkEncoding,
   ChunkKind, CurrentPointer, DEFAULT_COMPAT_DATE, DeployErr, DeployJob, EmailBundleBinding,
-  JOB_MAGIC_VER, MANIFEST_MAGIC_VER, POINTER_MAGIC_VER, WorkerDeployer, chunk_crc32, decode_chunk,
-  encode_chunk,
+  JOB_MAGIC_VER, MANIFEST_MAGIC_VER, POINTER_MAGIC_VER, ValkeyBundleBinding, WorkerDeployer,
+  chunk_crc32, decode_chunk, encode_chunk,
 };
 use icode::{Decode, Encode};
 use tier_codec::with_local_tier_codec;
@@ -78,6 +78,7 @@ fn build_rich_manifest(tenant_id: u64, mut chunk0_bytes: Vec<u8>) -> BundleManif
     env_var_li: Vec::new(),
     email_li: Vec::new(),
     secret_key_li: Vec::new(),
+    valkey_binding_li: Vec::new(),
   }
 }
 
@@ -156,6 +157,7 @@ async fn tampered_chunk_triggers_chunk_mismatch_and_bad_magic_triggers_codec_err
     env_var_li: Vec::new(),
     email_li: Vec::new(),
     secret_key_li: Vec::new(),
+    valkey_binding_li: Vec::new(),
   };
   manifest.etag = manifest.compute_etag();
   let payload_li = vec![(String::from("index.js"), entry.clone())];
@@ -301,6 +303,7 @@ fn icode_default_supports_trailing_field_evolution_for_manifest_pointer_and_job(
     env_var_li: Vec<BundleEnvVar>,
     email_li: Vec<EmailBundleBinding>,
     secret_key_li: Vec<String>,
+    valkey_binding_li: Vec<ValkeyBundleBinding>,
     schema_note: String,
   }
 
@@ -330,6 +333,7 @@ fn icode_default_supports_trailing_field_evolution_for_manifest_pointer_and_job(
     env_var_li: cur.env_var_li.clone(),
     email_li: cur.email_li.clone(),
     secret_key_li: cur.secret_key_li.clone(),
+    valkey_binding_li: cur.valkey_binding_li.clone(),
     schema_note: String::from("future-field"),
   };
   let mut future_frame = Vec::from(MANIFEST_MAGIC_VER);
@@ -459,6 +463,7 @@ async fn interrupted_publish_repeats_three_rounds_without_switching_on_reopen() 
     env_var_li: Vec::new(),
     email_li: Vec::new(),
     secret_key_li: Vec::new(),
+    valkey_binding_li: Vec::new(),
   };
   v0.etag = v0.compute_etag();
   let deployed_v0 = deployer

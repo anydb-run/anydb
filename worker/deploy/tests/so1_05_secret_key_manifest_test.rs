@@ -53,6 +53,7 @@ fn base_manifest(entry_js: &[u8]) -> BundleManifest {
       max_send_per_call: 2,
     }],
     secret_key_li: Vec::new(),
+    valkey_binding_li: Vec::new(),
   }
 }
 

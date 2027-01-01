@@ -48,6 +48,7 @@ fn sample_bundle(tid: u64, module: &str) -> TestResult<WorkerBundle> {
     db_binding_li: Vec::new(),
     bucket_binding_li: Vec::new(),
     email_binding_li: Vec::new(),
+    valkey_binding_li: Vec::new(),
     env_var_li: vec![(Box::from("PUBLIC_VAR"), Box::from("public-val"))],
     quota: WorkerQuota::default(),
   })

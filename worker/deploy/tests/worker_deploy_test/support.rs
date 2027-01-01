@@ -59,6 +59,7 @@ pub(super) fn sample_manifest(name: &str, entry_js: &[u8], chunk_js: &[u8]) -> B
     env_var_li: Vec::new(),
     email_li: Vec::new(),
     secret_key_li: Vec::new(),
+    valkey_binding_li: Vec::new(),
   }
 }
 

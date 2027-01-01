@@ -14,7 +14,8 @@ use anydb_spi_type::TenantId;
 use anydb_spi_worker::{
   EmailBinding, EmailBlobRef, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes,
   ObjPutOpt, OutboundEmailReq, OutboundEmailRes, SocketHost, SocketStream, SqlHost, SqlMeta,
-  SqlRes, SqlStmt, SqlTx, WorkerErr, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
+  SqlRes, SqlStmt, SqlTx, ValkeyCmd, ValkeyHost, ValkeyValue, WorkerErr, WorkerHost, WorkerReq,
+  WorkerRes, WorkerResult,
 };
 
 /// Zero-allocation socket stub rejecting all outbound socket operations.
@@ -210,5 +211,19 @@ impl EmailBinding for NoopWorkerHost {
 
   async fn create_account(&self, _tenant_id: TenantId, _address: &str) -> WorkerResult<u64> {
     Err(WorkerErr::EmailDenied(Box::from("create_account disabled")))
+  }
+}
+
+impl ValkeyHost for NoopWorkerHost {
+  async fn valkey_exec(&self, _binding: &str, _cmd: &ValkeyCmd) -> WorkerResult<ValkeyValue> {
+    Err(WorkerErr::Db(Box::from("valkey binding disabled")))
+  }
+
+  async fn valkey_pipeline(
+    &self,
+    _binding: &str,
+    _cmd_li: &[ValkeyCmd],
+  ) -> WorkerResult<Vec<ValkeyValue>> {
+    Err(WorkerErr::Db(Box::from("valkey binding disabled")))
   }
 }

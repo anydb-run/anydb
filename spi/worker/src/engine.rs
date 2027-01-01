@@ -5,6 +5,7 @@ use std::future::Future;
 use anydb_spi_type::TenantId;
 
 use crate::{
+  binding::{WorkerBindingSpec, validate_binding_specs},
   email::EmailBindingSpec,
   error::WorkerResult,
   event::{TriggerEvent, TriggerOutcome},
@@ -17,6 +18,23 @@ use crate::{
 
 /// Plain string environment variable entry injected into `env.<KEY>`.
 pub type EnvVarPair = (Box<str>, Box<str>);
+
+/// In-process Valkey binding declared inside a [`WorkerBundle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValkeyBindingSpec {
+  /// Environment variable name exposed to the worker (e.g. `VALKEY` or `CACHE`).
+  pub binding: Box<str>,
+  /// Owning tenant identifier.
+  pub tenant_id: TenantId,
+  /// Logical database index (`0..16`).
+  pub db: u64,
+  /// Mandatory key prefix enforced on every command (empty allows all keys).
+  pub prefix: Box<str>,
+  /// Whether mutations are rejected.
+  pub read_only: bool,
+  /// Whether Lua scripting (`EVAL`, `EVALSHA`, `SCRIPT`) is permitted.
+  pub allow_script: bool,
+}
 
 /// Explicit media kind for one module chunk inside a [`WorkerBundle`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,10 +81,47 @@ pub struct WorkerBundle {
   pub bucket_binding_li: Vec<BucketBindingSpec>,
   /// In-process email bindings injected into `env.<BINDING>`.
   pub email_binding_li: Vec<EmailBindingSpec>,
+  /// In-process Valkey bindings injected into `env.<BINDING>`.
+  pub valkey_binding_li: Vec<ValkeyBindingSpec>,
   /// Plain string environment variables injected into `env.<NAME>`.
   pub env_var_li: Vec<EnvVarPair>,
   /// Per-invocation resource limits.
   pub quota: WorkerQuota,
+}
+
+impl WorkerBundle {
+  /// Projects all protocol-specific bindings into a unified [`WorkerBindingSpec`] list.
+  #[must_use]
+  pub fn all_bindings(&self) -> Vec<WorkerBindingSpec> {
+    let cap = self.db_binding_li.len()
+      + self.bucket_binding_li.len()
+      + self.valkey_binding_li.len()
+      + self.email_binding_li.len();
+    let mut out = Vec::with_capacity(cap);
+    for spec in &self.db_binding_li {
+      out.push(WorkerBindingSpec::Sql(spec.clone()));
+    }
+    for spec in &self.bucket_binding_li {
+      out.push(WorkerBindingSpec::Bucket(spec.clone()));
+    }
+    for spec in &self.valkey_binding_li {
+      out.push(WorkerBindingSpec::Valkey(spec.clone()));
+    }
+    for spec in &self.email_binding_li {
+      out.push(WorkerBindingSpec::Email {
+        tenant_id: self.path.tenant_id,
+        spec: spec.clone(),
+      });
+    }
+    out
+  }
+
+  /// Validates every declared binding across all protocols against the bundle tenant.
+  pub fn validate_bindings(&self) -> WorkerResult<Vec<WorkerBindingSpec>> {
+    let all = self.all_bindings();
+    validate_binding_specs(self.path.tenant_id, &all)?;
+    Ok(all)
+  }
 }
 
 /// Cron trigger descriptor passed to [`WorkerEngine::call_scheduled`].

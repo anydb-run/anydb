@@ -154,6 +154,7 @@ async fn deploy_and_load_chunk_roundtrip_for_each_encoding() {
     env_var_li: Vec::new(),
     email_li: Vec::new(),
     secret_key_li: Vec::new(),
+    valkey_binding_li: Vec::new(),
   };
   let payload_li = [
     ("index.js", ChunkKind::Esm, esm.clone()),

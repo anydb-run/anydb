@@ -1,131 +1,234 @@
-//! Structured parameter binding, host read-only enforcement, and OID-based row decoding.
+//! Structured parameter binding, session pooling, and zero-copy `FlatRowSet` streaming.
 
-use core::str::from_utf8;
-use std::{borrow::Cow, rc::Rc, time::Instant};
+use core::{any::Any, cell::RefCell, fmt::Display, mem::take, str::from_utf8};
+use std::{
+  io::Write as _,
+  rc::{Rc, Weak},
+  time::Instant,
+};
 
 use anydb_base::{Oid, OidMap, SqlDiag};
-use anydb_pg_engine::{
-  BindParam, EngineCtx, SessionHandle, TypedQueryOutcome, decode_pg_bytea_text,
-};
+use anydb_pg_engine::{BindParam, EngineCtx, SessionHandle, decode_pg_bytea_text};
+use anydb_pg_proto::{ExecOutput, FLAT_NULL_START, FieldDescription, TransactionStatus};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{SessionIdentity, TenantPlaneSpi, TriggerCtx};
-use anydb_spi_type::{OwnedDatum, SqlType};
-use anydb_spi_worker::{SqlHost, SqlMeta, SqlRes, SqlStmt, SqlTx, WorkerErr, WorkerResult};
+use anydb_spi_type::{Datum, EngineId, OwnedDatum, SqlType};
+use anydb_spi_worker::{
+  BindingScope, SqlFlatSink, SqlHost, SqlMeta, SqlRes, SqlStmt, SqlStmtRef, SqlTx, WorkerErr,
+  WorkerResult,
+};
 use anydb_tenant::TenantPlane;
 use hio_exec::{JoinHandle, try_spawn_local};
+use ihash::{HashMap, HashMapExt};
 
-use super::{HostOpGate, HostOpGuard};
+use super::gate::{CommitTicket, HostOpGate, HostOpGuard, ScopedBindingGate};
 
-// Armed while COMMIT is in flight: cancelling the owning future records that
-// the commit outcome is unknown instead of letting the caller replay it.
-struct CommitTicket<'a> {
-  gate: &'a HostOpGate,
-  armed: bool,
+const STACK_BIND_CAP: usize = 16;
+const MAX_CACHED_SESSIONS: usize = 8;
+
+type CachedSession<B, P> = (Rc<EngineCtx<B, P>>, bool, SessionHandle<B, P>);
+type SessionPool<B, P> = Vec<CachedSession<B, P>>;
+
+thread_local! {
+  static SESSION_POOLS: RefCell<HashMap<usize, Box<dyn Any>>> = RefCell::new(HashMap::new());
+  static SCOPED_GATES: RefCell<HashMap<usize, Box<dyn Any>>> = RefCell::new(HashMap::new());
 }
 
-impl<'a> CommitTicket<'a> {
-  fn arm(gate: &'a HostOpGate) -> Self {
-    Self { gate, armed: true }
-  }
+/// Drops all cached SQL sessions associated with `gate_key`.
+pub(super) fn clear_session_pool(gate_key: usize) {
+  let _ = SESSION_POOLS.try_with(|p| p.try_borrow_mut().ok().map(|mut m| m.remove(&gate_key)));
+}
 
-  fn disarm(&mut self) {
-    self.armed = false;
+fn drop_pool(gate: &Rc<HostOpGate>) {
+  if Rc::strong_count(gate) == 1 {
+    clear_session_pool(Rc::as_ptr(gate) as usize);
   }
 }
 
-impl Drop for CommitTicket<'_> {
+/// Binds a per-core [`ScopedBindingGate`] to its [`HostOpGate`] key for policy and metering.
+pub(super) fn register_scoped_gate<B: KvStore + Clone + 'static>(gate: &Rc<ScopedBindingGate<B>>) {
+  let (k, w) = (Rc::as_ptr(gate.op_gate()) as usize, Rc::downgrade(gate));
+  let _ = SCOPED_GATES.try_with(|g| {
+    g.try_borrow_mut()
+      .ok()
+      .map(|mut m| m.insert(k, Box::new(w)))
+  });
+}
+
+fn take_scoped_gate<B: KvStore + Clone + 'static>(
+  gate: &Rc<HostOpGate>,
+) -> Option<Rc<ScopedBindingGate<B>>> {
+  let k = Rc::as_ptr(gate) as usize;
+  SCOPED_GATES
+    .try_with(|g| {
+      g.try_borrow_mut()
+        .ok()?
+        .get(&k)?
+        .downcast_ref::<Weak<ScopedBindingGate<B>>>()?
+        .upgrade()
+    })
+    .ok()
+    .flatten()
+}
+
+fn id_key(id: &SessionIdentity) -> (u64, u64, u64) {
+  (id.tenant_id.get(), id.db_id.get(), id.principal_id.get())
+}
+
+fn take_pooled_session<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
+  gate: &Rc<HostOpGate>,
+  engine: &Rc<EngineCtx<B, P>>,
+  id: &SessionIdentity,
+  ro: bool,
+) -> Option<SessionHandle<B, P>> {
+  let (gk, k) = (Rc::as_ptr(gate) as usize, id_key(id));
+  SESSION_POOLS
+    .try_with(|p| {
+      let mut m = p.try_borrow_mut().ok()?;
+      let pool = m.get_mut(&gk)?.downcast_mut::<SessionPool<B, P>>()?;
+      let pos = pool
+        .iter()
+        .position(|e| Rc::ptr_eq(&e.0, engine) && e.1 == ro && id_key(e.2.auth()) == k)?;
+      Some(pool.swap_remove(pos).2)
+    })
+    .ok()
+    .flatten()
+}
+
+fn return_pooled_session<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
+  gate: &Rc<HostOpGate>,
+  engine: &Rc<EngineCtx<B, P>>,
+  ro: bool,
+  mut session: SessionHandle<B, P>,
+) {
+  if Rc::strong_count(gate) <= 1 || session.txn_status() != TransactionStatus::Idle {
+    return;
+  }
+  session.set_host_batch(false);
+  session.set_trigger_ctx(TriggerCtx::new(0));
+  let gk = Rc::as_ptr(gate) as usize;
+  let _ = SESSION_POOLS.try_with(|p| {
+    let Ok(mut m) = p.try_borrow_mut() else {
+      return;
+    };
+    let entry = m
+      .entry(gk)
+      .or_insert_with(|| Box::new(SessionPool::<B, P>::new()));
+    if let Some(pool) = entry.downcast_mut::<SessionPool<B, P>>() {
+      if pool.len() >= MAX_CACHED_SESSIONS {
+        pool.remove(0);
+      }
+      pool.push((Rc::clone(engine), ro, session));
+    }
+  });
+}
+
+enum ScopeLease<B: KvStore + Clone + 'static> {
+  Ticket(Rc<ScopedBindingGate<B>>, CommitTicket),
+  Guard(HostOpGuard),
+}
+
+impl<B: KvStore + Clone + 'static> ScopeLease<B> {
+  fn meter(&self, count: u64, bytes: u64) {
+    if let Self::Ticket(gate, ticket) = self {
+      ticket.meter(gate, count, bytes);
+    }
+  }
+}
+
+// Armed while COMMIT is in flight: cancelling records unknown commit outcome.
+struct CancelTicket<'a>(&'a HostOpGate, bool);
+
+impl Drop for CancelTicket<'_> {
   fn drop(&mut self) {
-    if self.armed {
-      self.gate.mark_commit_unknown();
+    if self.1 {
+      self.0.mark_commit_unknown();
     }
   }
 }
 
-struct EncodedParam<'a> {
-  oid: Oid,
-  binary: bool,
-  bytes: Option<Cow<'a, [u8]>>,
+#[inline]
+fn db_err(msg: &str) -> WorkerErr {
+  WorkerErr::Db(Box::from(msg))
 }
 
-impl<'a> EncodedParam<'a> {
-  fn text(ty: SqlType, bytes: impl Into<Cow<'a, [u8]>>) -> Self {
-    Self {
-      oid: OidMap::oid(ty),
-      binary: false,
-      bytes: Some(bytes.into()),
-    }
+enum PSlice<'a> {
+  Null,
+  Ref(&'a [u8]),
+  Buf(usize, usize),
+}
+
+struct EncodedParams<'a> {
+  buf: Vec<u8>,
+  spec_li: Vec<(Oid, bool, PSlice<'a>)>,
+}
+
+fn push_float(buf: &mut Vec<u8>, val: f64, ty: SqlType) -> SqlType {
+  match (val.is_nan(), val == f64::INFINITY, val == f64::NEG_INFINITY) {
+    (true, ..) => buf.extend_from_slice(b"NaN"),
+    (_, true, _) => buf.extend_from_slice(b"Infinity"),
+    (_, _, true) => buf.extend_from_slice(b"-Infinity"),
+    _ => drop(write!(buf, "{val}")),
   }
+  ty
 }
 
-fn fmt_pg_f64(val: f64) -> Cow<'static, [u8]> {
-  if val.is_nan() {
-    Cow::Borrowed(b"NaN")
-  } else if val == f64::INFINITY {
-    Cow::Borrowed(b"Infinity")
-  } else if val == f64::NEG_INFINITY {
-    Cow::Borrowed(b"-Infinity")
-  } else {
-    Cow::Owned(val.to_string().into_bytes())
-  }
+fn push_disp(buf: &mut Vec<u8>, ty: SqlType, val: impl Display) -> SqlType {
+  drop(write!(buf, "{val}"));
+  ty
 }
 
-fn encode_bind_params(param_li: &[OwnedDatum]) -> WorkerResult<Vec<EncodedParam<'_>>> {
-  let mut out = Vec::with_capacity(param_li.len());
-  for value in param_li {
-    let encoded = match value {
-      OwnedDatum::Null => EncodedParam {
-        oid: Oid::new(0),
-        binary: false,
-        bytes: None,
-      },
-      OwnedDatum::Bool(val) => {
-        let raw: &[u8] = if *val { b"t" } else { b"f" };
-        EncodedParam::text(SqlType::Bool, raw)
+fn encode_datum_iter<'a>(
+  cap: usize,
+  iter: impl Iterator<Item = Datum<'a>>,
+) -> WorkerResult<EncodedParams<'a>> {
+  let mut buf = Vec::new();
+  let mut spec_li = Vec::with_capacity(cap);
+  for value in iter {
+    let item = match value {
+      Datum::Null => (Oid::new(0), false, PSlice::Null),
+      Datum::Bool(v) => (
+        OidMap::oid(SqlType::Bool),
+        false,
+        PSlice::Ref(if v { b"t" } else { b"f" }),
+      ),
+      Datum::Text(v) if !v.contains('\0') => {
+        (OidMap::oid(SqlType::Text), false, PSlice::Ref(v.as_bytes()))
       }
-      OwnedDatum::Int1(val) => EncodedParam::text(SqlType::Int2, val.to_string().into_bytes()),
-      OwnedDatum::Int2(val) => EncodedParam::text(SqlType::Int2, val.to_string().into_bytes()),
-      OwnedDatum::Int4(val) => EncodedParam::text(SqlType::Int4, val.to_string().into_bytes()),
-      OwnedDatum::Int8(val) => EncodedParam::text(SqlType::Int8, val.to_string().into_bytes()),
-      OwnedDatum::Uint1(val) => EncodedParam::text(SqlType::Int2, val.to_string().into_bytes()),
-      OwnedDatum::Uint2(val) => EncodedParam::text(SqlType::Int4, val.to_string().into_bytes()),
-      OwnedDatum::Uint4(val) => EncodedParam::text(SqlType::Int8, val.to_string().into_bytes()),
-      OwnedDatum::Uint8(val) => {
-        let ty = if i64::try_from(*val).is_ok() {
-          SqlType::Int8
-        } else {
-          SqlType::Numeric
+      Datum::Text(_) => return Err(db_err("NUL byte in SQL string parameter")),
+      Datum::Bytea(b) => (OidMap::oid(SqlType::Bytea), true, PSlice::Ref(b)),
+      other => {
+        let start = buf.len();
+        let ty = match other {
+          Datum::Int1(v) => push_disp(&mut buf, SqlType::Int2, v),
+          Datum::Int2(v) => push_disp(&mut buf, SqlType::Int2, v),
+          Datum::Int4(v) => push_disp(&mut buf, SqlType::Int4, v),
+          Datum::Int8(v) => push_disp(&mut buf, SqlType::Int8, v),
+          Datum::Uint1(v) => push_disp(&mut buf, SqlType::Int2, v),
+          Datum::Uint2(v) => push_disp(&mut buf, SqlType::Int4, v),
+          Datum::Uint4(v) => push_disp(&mut buf, SqlType::Int8, v),
+          Datum::Uint8(v) if i64::try_from(v).is_ok() => push_disp(&mut buf, SqlType::Int8, v),
+          Datum::Uint8(v) => push_disp(&mut buf, SqlType::Numeric, v),
+          Datum::Int128(v) => push_disp(&mut buf, SqlType::Numeric, v.get()),
+          Datum::Uint128(v) => push_disp(&mut buf, SqlType::Numeric, v.get()),
+          Datum::Oid(v) => push_disp(&mut buf, SqlType::Oid, v),
+          Datum::Float4(v) => push_float(&mut buf, f64::from(v), SqlType::Float4),
+          Datum::Float8(v) => push_float(&mut buf, v, SqlType::Float8),
+          _ => return Err(db_err("unsupported Datum variant for worker SQL binding")),
         };
-        EncodedParam::text(ty, val.to_string().into_bytes())
-      }
-      OwnedDatum::Int128(val) => {
-        EncodedParam::text(SqlType::Numeric, val.get().to_string().into_bytes())
-      }
-      OwnedDatum::Uint128(val) => {
-        EncodedParam::text(SqlType::Numeric, val.get().to_string().into_bytes())
-      }
-      OwnedDatum::Oid(val) => EncodedParam::text(SqlType::Oid, val.to_string().into_bytes()),
-      OwnedDatum::Float4(val) => EncodedParam::text(SqlType::Float4, fmt_pg_f64(f64::from(*val))),
-      OwnedDatum::Float8(val) => EncodedParam::text(SqlType::Float8, fmt_pg_f64(*val)),
-      OwnedDatum::Text(val) => {
-        if val.contains('\0') {
-          return Err(WorkerErr::Db(Box::from("NUL byte in SQL string parameter")));
-        }
-        EncodedParam::text(SqlType::Text, val.as_bytes())
-      }
-      OwnedDatum::Bytea(bytes) => EncodedParam {
-        oid: OidMap::oid(SqlType::Bytea),
-        binary: true,
-        bytes: Some(Cow::Borrowed(bytes)),
-      },
-      _ => {
-        return Err(WorkerErr::Db(Box::from(
-          "unsupported OwnedDatum variant for worker SQL binding",
-        )));
+        (OidMap::oid(ty), false, PSlice::Buf(start, buf.len()))
       }
     };
-    out.push(encoded);
+    spec_li.push(item);
   }
-  Ok(out)
+  Ok(EncodedParams { buf, spec_li })
+}
+
+fn encode_stmt(stmt: &SqlStmt) -> WorkerResult<EncodedParams<'_>> {
+  encode_datum_iter(
+    stmt.param_li.len(),
+    stmt.param_li.iter().map(OwnedDatum::as_datum),
+  )
 }
 
 #[inline]
@@ -133,88 +236,60 @@ fn sql_diag_err(diag: Box<SqlDiag>) -> WorkerErr {
   WorkerErr::Db(format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 
-fn decode_cell(col_oid: Oid, cell: Option<&[u8]>) -> WorkerResult<OwnedDatum> {
+fn decode_cell(ty: SqlType, cell: Option<&[u8]>) -> WorkerResult<OwnedDatum> {
   let Some(bytes) = cell else {
     return Ok(OwnedDatum::Null);
   };
-  match col_oid.get() {
-    OidMap::BOOL => {
-      let text = from_utf8(bytes)
-        .map_err(|_| WorkerErr::Db(Box::from("invalid UTF-8 in boolean result")))?;
-      match text {
-        "t" | "true" | "1" => Ok(OwnedDatum::Bool(true)),
-        "f" | "false" | "0" => Ok(OwnedDatum::Bool(false)),
-        _ => Err(WorkerErr::Db(
-          format!("invalid boolean cell `{text}`").into(),
-        )),
-      }
-    }
-    OidMap::INT2 | OidMap::INT4 | OidMap::INT8 | OidMap::OID => {
-      let text = from_utf8(bytes)
-        .map_err(|_| WorkerErr::Db(Box::from("invalid UTF-8 in integer result")))?;
-      let val = text
-        .parse::<i64>()
-        .map_err(|err| WorkerErr::Db(format!("invalid integer cell `{text}`: {err}").into()))?;
-      Ok(OwnedDatum::Int8(val))
-    }
-    OidMap::FLOAT4 | OidMap::FLOAT8 => {
-      let text =
-        from_utf8(bytes).map_err(|_| WorkerErr::Db(Box::from("invalid UTF-8 in float result")))?;
-      let val = match text {
-        "NaN" | "nan" => f64::NAN,
-        "Infinity" | "infinity" | "inf" => f64::INFINITY,
-        "-Infinity" | "-infinity" | "-inf" => f64::NEG_INFINITY,
-        _ => text
-          .parse::<f64>()
-          .map_err(|err| WorkerErr::Db(format!("invalid float cell `{text}`: {err}").into()))?,
-      };
-      Ok(OwnedDatum::Float8(val))
-    }
-    OidMap::BYTEA => Ok(OwnedDatum::Bytea(
+  if ty == SqlType::Bytea {
+    return Ok(OwnedDatum::Bytea(
       decode_pg_bytea_text(bytes)
         .map_err(sql_diag_err)?
         .into_boxed_slice(),
-    )),
-    _ => {
-      let text = from_utf8(bytes).map_err(|_| {
-        WorkerErr::Db(format!("invalid UTF-8 in SQL column OID {}", col_oid.get()).into())
-      })?;
-      Ok(OwnedDatum::Text(Box::from(text)))
-    }
-  }
-}
-
-fn decode_row(col_oid_li: &[Oid], row: &[Option<Vec<u8>>]) -> WorkerResult<Vec<OwnedDatum>> {
-  if row.len() != col_oid_li.len() {
-    return Err(WorkerErr::Db(
-      format!(
-        "SQL row column count mismatch: expected {} OIDs, got {} cells",
-        col_oid_li.len(),
-        row.len()
-      )
-      .into(),
     ));
   }
-  col_oid_li
-    .iter()
-    .zip(row.iter())
-    .map(|(&col_oid, cell)| decode_cell(col_oid, cell.as_deref()))
-    .collect()
+  let text = from_utf8(bytes).map_err(|_| db_err("invalid UTF-8 in SQL column"))?;
+  match ty {
+    SqlType::Bool => match text {
+      "t" | "true" | "1" => Ok(OwnedDatum::Bool(true)),
+      "f" | "false" | "0" => Ok(OwnedDatum::Bool(false)),
+      _ => Err(WorkerErr::Db(
+        format!("invalid boolean cell `{text}`").into(),
+      )),
+    },
+    SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Oid => text
+      .parse()
+      .map(OwnedDatum::Int8)
+      .map_err(|e| WorkerErr::Db(format!("invalid int `{text}`: {e}").into())),
+    SqlType::Float4 | SqlType::Float8 => text
+      .parse()
+      .map(OwnedDatum::Float8)
+      .map_err(|e| WorkerErr::Db(format!("invalid float `{text}`: {e}").into())),
+    _ => Ok(OwnedDatum::Text(Box::from(text))),
+  }
 }
 
 /// Decodes typed SQL result rows using exact per-column `Oid` metadata.
-///
-/// # Errors
-///
-/// Returns [`WorkerErr::Db`] when any row's column count differs from `col_oid_li`
-/// or when a non-`BYTEA` cell contains invalid UTF-8 or malformed typed text.
 pub fn decode_rows(
   col_oid_li: &[Oid],
   row_li: &[Vec<Option<Vec<u8>>>],
 ) -> WorkerResult<Vec<Vec<OwnedDatum>>> {
   row_li
     .iter()
-    .map(|row| decode_row(col_oid_li, row))
+    .map(|row| {
+      if row.len() != col_oid_li.len() {
+        return Err(col_count_err(col_oid_li.len(), row.len()));
+      }
+      col_oid_li
+        .iter()
+        .zip(row)
+        .map(|(&oid, c)| {
+          decode_cell(
+            OidMap::from_oid(oid).unwrap_or(SqlType::Unknown),
+            c.as_deref(),
+          )
+        })
+        .collect()
+    })
     .collect()
 }
 
@@ -227,110 +302,279 @@ fn changes_from_tag(tag: &str) -> u64 {
     .unwrap_or(0)
 }
 
-struct StmtOutput {
-  out: TypedQueryOutcome,
-  meta: SqlMeta,
+fn col_count_err(expected: usize, got: usize) -> WorkerErr {
+  WorkerErr::Db(
+    format!("SQL row column count mismatch: expected {expected} cols, got {got} cells").into(),
+  )
 }
 
-impl StmtOutput {
-  fn into_result(self) -> WorkerResult<SqlRes> {
-    let row_li = decode_rows(&self.out.col_oid_li, &self.out.row_li)?;
-    Ok(SqlRes {
-      col_li: self.out.col_li.into_iter().map(Into::into).collect(),
-      row_li,
-      meta: self.meta,
-    })
+#[derive(Default)]
+struct SqlFlatResSink {
+  out: Vec<SqlRes>,
+  cur: SqlRes,
+  batch: bool,
+}
+
+impl SqlFlatSink for SqlFlatResSink {
+  fn begin_stmt(&mut self, col_li: &[(&str, SqlType)]) -> WorkerResult<()> {
+    if self.batch {
+      self.cur = SqlRes::default();
+    }
+    self
+      .cur
+      .col_li
+      .extend(col_li.iter().map(|&(n, _)| Box::from(n)));
+    Ok(())
+  }
+
+  fn push_flat_row(
+    &mut self,
+    buf: &[u8],
+    spans: &[(u32, u32)],
+    tys: &[SqlType],
+  ) -> WorkerResult<()> {
+    if spans.len() != tys.len() {
+      return Err(col_count_err(tys.len(), spans.len()));
+    }
+    let mut row = Vec::with_capacity(spans.len());
+    for (&(p, l), &ty) in spans.iter().zip(tys) {
+      let s = p as usize;
+      let err = || db_err("flat row span out of bounds");
+      let cell = if p == FLAT_NULL_START {
+        None
+      } else {
+        Some(buf.get(s..s.saturating_add(l as usize)).ok_or_else(err)?)
+      };
+      row.push(decode_cell(ty, cell)?);
+    }
+    self.cur.row_li.push(row);
+    Ok(())
+  }
+
+  fn push_slice_row(&mut self, cells: &[Option<&[u8]>], tys: &[SqlType]) -> WorkerResult<()> {
+    if cells.len() != tys.len() {
+      return Err(col_count_err(tys.len(), cells.len()));
+    }
+    let row = cells
+      .iter()
+      .zip(tys)
+      .map(|(&c, &t)| decode_cell(t, c))
+      .collect::<WorkerResult<Vec<_>>>()?;
+    self.cur.row_li.push(row);
+    Ok(())
+  }
+
+  fn push_datum_row(&mut self, row: &[Datum<'_>]) -> WorkerResult<()> {
+    self
+      .cur
+      .row_li
+      .push(row.iter().map(|&d| d.into_owned()).collect());
+    Ok(())
+  }
+
+  fn end_stmt(&mut self, meta: SqlMeta) -> WorkerResult<()> {
+    self.cur.meta = meta;
+    if self.batch {
+      self.out.push(take(&mut self.cur));
+    }
+    Ok(())
   }
 }
 
-async fn exec_stmt_on_session<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
+fn ensure_cols<S: SqlFlatSink>(
+  sink: &mut S,
+  tys: &mut Vec<SqlType>,
+  sent: &mut bool,
+  cols: &[FieldDescription<'_>],
+  fb: &[(String, Oid)],
+) -> WorkerResult<()> {
+  if *sent {
+    return Ok(());
+  }
+  *sent = true;
+  tys.clear();
+  let mut dst = Vec::with_capacity(if cols.is_empty() {
+    fb.len()
+  } else {
+    cols.len()
+  });
+  let mut push = |n, oid| {
+    let ty = OidMap::from_oid(oid).unwrap_or(SqlType::Unknown);
+    tys.push(ty);
+    dst.push((n, ty));
+  };
+  if cols.is_empty() {
+    fb.iter().for_each(|(n, o)| push(n.as_str(), *o));
+  } else {
+    cols.iter().for_each(|c| push(c.name.as_ref(), c.type_oid));
+  }
+  sink.begin_stmt(&dst)
+}
+
+async fn stream_flat_stmt_on_session<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+  S: SqlFlatSink,
+>(
   session: &mut SessionHandle<B, P>,
-  stmt: &SqlStmt,
+  sql: &str,
+  encoded: EncodedParams<'_>,
   keep_row: bool,
-) -> WorkerResult<StmtOutput> {
-  let encoded = encode_bind_params(&stmt.param_li)?;
-  let bind_li: Vec<BindParam<'_>> = encoded
-    .iter()
-    .map(|item| BindParam {
-      oid: item.oid,
-      binary: item.binary,
-      val: item.bytes.as_deref(),
-    })
-    .collect();
+  sink: &mut S,
+) -> WorkerResult<(SqlMeta, u64)> {
+  let empty = BindParam {
+    oid: Oid::new(0),
+    binary: false,
+    val: None,
+  };
+  let (mut stack, mut heap) = ([empty; STACK_BIND_CAP], Vec::new());
+  let n = encoded.spec_li.len();
+  let bind_li = if n <= STACK_BIND_CAP {
+    &mut stack[..n]
+  } else {
+    heap.resize(n, empty);
+    &mut heap[..]
+  };
+  for (dst, &(oid, binary, ref slice)) in bind_li.iter_mut().zip(&encoded.spec_li) {
+    let val = match *slice {
+      PSlice::Null => None,
+      PSlice::Ref(b) => Some(b),
+      PSlice::Buf(s, e) => Some(&encoded.buf[s..e]),
+    };
+    *dst = BindParam { oid, binary, val };
+  }
   let started = Instant::now();
-  let out = session
-    .execute_params_with_rows(&stmt.sql, &bind_li, keep_row)
+  let (mut tys, mut sent, mut changes, mut res_bytes) = (Vec::new(), false, 0_u64, 0_u64);
+  session
+    .execute_params_flat_with(sql, bind_li, keep_row, |out, fb| {
+      match out {
+        ExecOutput::FlatRowSet(b) => {
+          if keep_row {
+            ensure_cols(sink, &mut tys, &mut sent, &b.col_li, fb)?;
+            res_bytes = res_bytes.saturating_add(b.flat_buf.len() as u64);
+            for r in 0..b.row_cnt {
+              let sp = b
+                .row_spans(r)
+                .ok_or_else(|| db_err("flat row span out of bounds"))?;
+              sink.push_flat_row(b.flat_buf, sp, &tys)?;
+            }
+          }
+          changes = changes_from_tag(&b.cmd_tag);
+        }
+        ExecOutput::RowSet(b) => {
+          if keep_row {
+            ensure_cols(sink, &mut tys, &mut sent, &b.col_li, fb)?;
+            for row in &b.row_li {
+              res_bytes =
+                res_bytes.saturating_add(row.iter().flatten().map(|c| c.len() as u64).sum());
+              sink.push_slice_row(row, &tys)?;
+            }
+          }
+          changes = changes_from_tag(&b.cmd_tag);
+        }
+        ExecOutput::Command { cmd_tag } => {
+          if keep_row {
+            ensure_cols(sink, &mut tys, &mut sent, &[], fb)?;
+          }
+          changes = changes_from_tag(&cmd_tag);
+        }
+        ExecOutput::CopyIn { .. } | ExecOutput::CopyOut(_) => {}
+      }
+      Ok::<(), WorkerErr>(())
+    })
     .await
-    .map_err(sql_diag_err)?;
+    .map_err(sql_diag_err)??;
+  if !sent {
+    sink.begin_stmt(&[])?;
+  }
+  let dur = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
   let meta = SqlMeta {
-    duration_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-    changes: changes_from_tag(&out.tag),
+    duration_us: dur,
+    changes,
     last_row_id: None,
   };
-  Ok(StmtOutput { out, meta })
+  sink.end_stmt(meta)?;
+  Ok((
+    meta,
+    res_bytes.saturating_add((sql.len() + encoded.buf.len()) as u64),
+  ))
 }
 
 /// Transaction handle over one pinned embedded SQL session.
 pub struct ServerSqlTx<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static = TenantPlane<B>> {
-  session: SessionHandle<B, P>,
+  engine: Rc<EngineCtx<B, P>>,
+  read_only: bool,
+  session: Option<SessionHandle<B, P>>,
   op_gate: Rc<HostOpGate>,
 }
 
+impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> Drop for ServerSqlTx<B, P> {
+  fn drop(&mut self) {
+    drop_pool(&self.op_gate);
+  }
+}
+
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> ServerSqlTx<B, P> {
+  fn session_mut(&mut self) -> WorkerResult<&mut SessionHandle<B, P>> {
+    self
+      .session
+      .as_mut()
+      .ok_or_else(|| WorkerErr::InvalidState(Box::from("SQL tx closed")))
+  }
+
   async fn commit_session(mut self) -> WorkerResult<()> {
-    self.session.set_host_batch(false);
-    let mut ticket = CommitTicket::arm(&self.op_gate);
-    let out = self.session.execute("COMMIT").await;
-    ticket.disarm();
-    let out = out.map_err(sql_diag_err)?;
+    let mut session = self
+      .session
+      .take()
+      .ok_or_else(|| WorkerErr::InvalidState(Box::from("SQL tx closed")))?;
+    session.set_host_batch(false);
+    let mut ticket = CancelTicket(&self.op_gate, true);
+    let out = session.execute("COMMIT").await;
+    ticket.1 = false;
     // PostgreSQL reports a failed transaction's COMMIT as a successful ROLLBACK.
-    if out.tag != "COMMIT" {
-      return Err(WorkerErr::Db(Box::from("transaction was not committed")));
+    if out.map_err(sql_diag_err)?.tag != "COMMIT" {
+      return Err(db_err("transaction was not committed"));
     }
+    return_pooled_session(&self.op_gate, &self.engine, self.read_only, session);
     Ok(())
   }
 
   async fn rollback_session(&mut self) -> WorkerResult<()> {
-    self.session.set_host_batch(false);
-    self
-      .session
-      .execute("ROLLBACK")
+    let s = self.session_mut()?;
+    s.set_host_batch(false);
+    s.execute("ROLLBACK")
       .await
       .map(|_| ())
       .map_err(sql_diag_err)
+  }
+
+  async fn exec_stmt(&mut self, stmt: &SqlStmt, keep_row: bool) -> WorkerResult<SqlRes> {
+    let _g = HostOpGuard::enter(&self.op_gate);
+    let mut sink = SqlFlatResSink::default();
+    let enc = encode_stmt(stmt)?;
+    stream_flat_stmt_on_session(self.session_mut()?, &stmt.sql, enc, keep_row, &mut sink).await?;
+    Ok(sink.cur)
   }
 }
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlTx for ServerSqlTx<B, P> {
   async fn query_all(&mut self, stmt: &SqlStmt) -> WorkerResult<SqlRes> {
-    let _guard = HostOpGuard::enter(&self.op_gate);
-    exec_stmt_on_session(&mut self.session, stmt, true)
-      .await?
-      .into_result()
+    self.exec_stmt(stmt, true).await
   }
-
   async fn exec(&mut self, stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
-    let _guard = HostOpGuard::enter(&self.op_gate);
-    Ok(
-      exec_stmt_on_session(&mut self.session, stmt, false)
-        .await?
-        .meta,
-    )
+    Ok(self.exec_stmt(stmt, false).await?.meta)
   }
-
   async fn commit(self) -> WorkerResult<()> {
-    let _guard = HostOpGuard::enter(&self.op_gate);
+    let _g = HostOpGuard::enter(&self.op_gate);
     self.commit_session().await
   }
-
   async fn rollback(mut self) -> WorkerResult<()> {
-    let _guard = HostOpGuard::enter(&self.op_gate);
+    let _g = HostOpGuard::enter(&self.op_gate);
     self.rollback_session().await
   }
 }
 
-// A cancelled batch cannot await ROLLBACK in its caller. Keep the drain gate
-// held until the owner reactor has finished unwinding the transaction.
+// A cancelled batch cannot await ROLLBACK in its caller; keep the drain gate held.
 struct BatchGuard<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   Option<ServerSqlTx<B, P>>,
 );
@@ -339,8 +583,6 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> BatchGuard<B, P>
   fn start_rollback(&mut self) -> Option<JoinHandle<()>> {
     let mut tx = self.0.take()?;
     let guard = HostOpGuard::enter(&tx.op_gate);
-    // If the waiter goes away, only its join handle drops. The rollback keeps
-    // the original session and drain guard until storage finishes the abort.
     try_spawn_local(async move {
       let _guard = guard;
       if let Err(err) = tx.rollback_session().await {
@@ -353,13 +595,13 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> BatchGuard<B, P>
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> Drop for BatchGuard<B, P> {
   fn drop(&mut self) {
-    if let Some(handle) = self.start_rollback() {
-      handle.detach();
+    if let Some(h) = self.start_rollback() {
+      h.detach();
     }
   }
 }
 
-/// Per-binding SQL handle returned by [`super::ServerWorkerHost::sql_binding`].
+/// Per-binding SQL handle returned by `ServerWorkerHost::sql_binding`.
 pub struct ServerSqlBinding<
   B: KvStore + Clone + 'static,
   P: TenantPlaneSpi + 'static = TenantPlane<B>,
@@ -371,41 +613,110 @@ pub struct ServerSqlBinding<
   pub(super) trigger_ctx: TriggerCtx,
 }
 
+impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> Drop for ServerSqlBinding<B, P> {
+  fn drop(&mut self) {
+    drop_pool(&self.op_gate);
+  }
+}
+
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> ServerSqlBinding<B, P> {
-  fn session(&self) -> SessionHandle<B, P> {
-    let mut session = SessionHandle::for_worker(
-      Rc::clone(&self.engine),
-      self.identity.clone(),
-      self.read_only,
-    );
-    session.set_trigger_ctx(self.trigger_ctx);
-    session
+  async fn open_session(&self) -> WorkerResult<(ScopeLease<B>, SessionHandle<B, P>)> {
+    let id = &self.identity;
+    let (lease, ctx) = match take_scoped_gate::<B>(&self.op_gate) {
+      Some(gate) => {
+        let scope = BindingScope::new(&id.db_name, id.tenant_id, self.read_only);
+        let ticket = gate.enter_scope(&scope, EngineId::PG, false).await?;
+        let tc = ticket.trigger_ctx();
+        let c = if tc.trace_id != 0 {
+          tc
+        } else {
+          self.trigger_ctx
+        };
+        (ScopeLease::Ticket(gate, ticket), c)
+      }
+      None => (
+        ScopeLease::Guard(HostOpGuard::enter(&self.op_gate)),
+        self.trigger_ctx,
+      ),
+    };
+    let mut s = take_pooled_session(&self.op_gate, &self.engine, id, self.read_only)
+      .unwrap_or_else(|| {
+        SessionHandle::for_worker(Rc::clone(&self.engine), id.clone(), self.read_only)
+      });
+    s.set_trigger_ctx(ctx);
+    Ok((lease, s))
   }
 
-  async fn begin_session(&self) -> WorkerResult<ServerSqlTx<B, P>> {
-    let mut session = self.session();
-    let begin_sql = if self.read_only {
+  async fn begin_session(&self) -> WorkerResult<(ScopeLease<B>, ServerSqlTx<B, P>)> {
+    let (lease, mut s) = self.open_session().await?;
+    let cmd = if self.read_only {
       "BEGIN READ ONLY"
     } else {
       "BEGIN"
     };
-    session.execute(begin_sql).await.map_err(sql_diag_err)?;
-    Ok(ServerSqlTx {
-      session,
+    s.execute(cmd).await.map_err(sql_diag_err)?;
+    let tx = ServerSqlTx {
+      engine: Rc::clone(&self.engine),
+      read_only: self.read_only,
+      session: Some(s),
       op_gate: Rc::clone(&self.op_gate),
-    })
+    };
+    Ok((lease, tx))
   }
 
-  async fn autocommit(&self, stmt: &SqlStmt, keep_row: bool) -> WorkerResult<StmtOutput> {
-    let _guard = HostOpGuard::enter(&self.op_gate);
-    let mut session = self.session();
-    // Dropping a writable statement mid-flight leaves its commit outcome unknown.
-    let mut ticket = (!self.read_only).then(|| CommitTicket::arm(&self.op_gate));
-    let result = exec_stmt_on_session(&mut session, stmt, keep_row).await;
-    if let Some(ticket) = ticket.as_mut() {
-      ticket.disarm();
+  async fn run_autocommit<S: SqlFlatSink>(
+    &self,
+    sql: &str,
+    encoded: EncodedParams<'_>,
+    keep_row: bool,
+    sink: &mut S,
+  ) -> WorkerResult<SqlMeta> {
+    let (lease, mut session) = self.open_session().await?;
+    let mut ticket = (!self.read_only).then(|| CancelTicket(&self.op_gate, true));
+    let res = stream_flat_stmt_on_session(&mut session, sql, encoded, keep_row, sink).await;
+    if let Some(t) = ticket.as_mut() {
+      t.1 = false;
     }
-    result
+    let (meta, bytes) = res?;
+    return_pooled_session(&self.op_gate, &self.engine, self.read_only, session);
+    lease.meter(1, bytes);
+    Ok(meta)
+  }
+
+  async fn run_batch_iter<'a, S: SqlFlatSink>(
+    &self,
+    count: usize,
+    items: impl IntoIterator<Item = (&'a str, WorkerResult<EncodedParams<'a>>)>,
+    sink: &mut S,
+  ) -> WorkerResult<()> {
+    if count == 0 {
+      return Ok(());
+    }
+    let (lease, mut tx) = self.begin_session().await?;
+    tx.session_mut()?.set_host_batch(true);
+    let mut batch = BatchGuard(None);
+    let tx = batch.0.insert(tx);
+    let mut bytes = 0_u64;
+    for (sql, enc) in items {
+      let res = match enc {
+        Ok(e) => stream_flat_stmt_on_session(tx.session_mut()?, sql, e, true, sink).await,
+        Err(err) => Err(err),
+      };
+      match res {
+        Ok((_, b)) => bytes = bytes.saturating_add(b),
+        Err(err) => {
+          if let Some(h) = batch.start_rollback() {
+            let _ = h.await;
+          }
+          return Err(err);
+        }
+      }
+    }
+    if let Some(done) = batch.0.take() {
+      done.commit_session().await?;
+    }
+    lease.meter(count as u64, bytes);
+    Ok(())
   }
 }
 
@@ -413,48 +724,57 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlHost for Serv
   type Tx = ServerSqlTx<B, P>;
 
   async fn query_all(&self, stmt: &SqlStmt) -> WorkerResult<SqlRes> {
-    self.autocommit(stmt, true).await?.into_result()
+    let mut sink = SqlFlatResSink::default();
+    self
+      .run_autocommit(&stmt.sql, encode_stmt(stmt)?, true, &mut sink)
+      .await?;
+    Ok(sink.cur)
   }
 
   async fn exec(&self, stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
-    Ok(self.autocommit(stmt, false).await?.meta)
+    let mut sink = SqlFlatResSink::default();
+    self
+      .run_autocommit(&stmt.sql, encode_stmt(stmt)?, false, &mut sink)
+      .await
   }
 
   async fn batch(&self, stmt_li: &[SqlStmt]) -> WorkerResult<Vec<SqlRes>> {
-    if stmt_li.is_empty() {
-      return Ok(Vec::new());
-    }
-    let _guard = HostOpGuard::enter(&self.op_gate);
-    let mut tx = self.begin_session().await?;
-    tx.session.set_host_batch(true);
-    let mut batch = BatchGuard(None);
-    let tx = batch.0.insert(tx);
-    let mut out = Vec::with_capacity(stmt_li.len());
-    for stmt in stmt_li {
-      match exec_stmt_on_session(&mut tx.session, stmt, true)
-        .await
-        .and_then(StmtOutput::into_result)
-      {
-        Ok(res) => out.push(res),
-        Err(err) => {
-          if let Some(handle) = batch.start_rollback() {
-            let _ = handle.await;
-          }
-          return Err(err);
-        }
-      }
-    }
-    // Ownership passes to COMMIT exactly once. Its outcome may be unknown on cancellation.
-    let tx = batch
-      .0
-      .take()
-      .ok_or_else(|| WorkerErr::InvalidState(Box::from("batch transaction missing")))?;
-    tx.commit_session().await?;
-    Ok(out)
+    let mut sink = SqlFlatResSink {
+      out: Vec::with_capacity(stmt_li.len()),
+      cur: SqlRes::default(),
+      batch: true,
+    };
+    let it = stmt_li.iter().map(|s| (s.sql.as_str(), encode_stmt(s)));
+    self.run_batch_iter(stmt_li.len(), it, &mut sink).await?;
+    Ok(sink.out)
   }
 
   async fn begin_tx(&self) -> WorkerResult<Self::Tx> {
-    let _guard = HostOpGuard::enter(&self.op_gate);
-    self.begin_session().await
+    Ok(self.begin_session().await?.1)
+  }
+
+  async fn query_flat_into<S: SqlFlatSink>(
+    &self,
+    stmt: &SqlStmtRef<'_>,
+    keep_row: bool,
+    sink: &mut S,
+  ) -> WorkerResult<()> {
+    let enc = encode_datum_iter(stmt.param_li.len(), stmt.param_li.iter().copied())?;
+    self.run_autocommit(stmt.sql, enc, keep_row, sink).await?;
+    Ok(())
+  }
+
+  async fn batch_flat_into<S: SqlFlatSink>(
+    &self,
+    stmt_li: &[SqlStmtRef<'_>],
+    sink: &mut S,
+  ) -> WorkerResult<()> {
+    let it = stmt_li.iter().map(|s| {
+      (
+        s.sql,
+        encode_datum_iter(s.param_li.len(), s.param_li.iter().copied()),
+      )
+    });
+    self.run_batch_iter(stmt_li.len(), it, sink).await
   }
 }

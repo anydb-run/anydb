@@ -60,6 +60,7 @@ fn bundle_with(
     db_binding_li: db_li,
     bucket_binding_li: bucket_li,
     email_binding_li: email_li,
+    valkey_binding_li: Vec::new(),
     env_var_li: Vec::new(),
     quota: WorkerQuota::default(),
   }

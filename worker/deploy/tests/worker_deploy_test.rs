@@ -195,6 +195,7 @@ async fn text_compression_respects_ten_percent_threshold_and_never_sniffs_binary
     env_var_li: Vec::new(),
     email_li: Vec::new(),
     secret_key_li: Vec::new(),
+    valkey_binding_li: Vec::new(),
   };
   let payload_li = vec![
     (String::from("index.js"), compressible.clone()),

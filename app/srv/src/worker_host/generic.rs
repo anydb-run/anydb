@@ -2,6 +2,7 @@
 
 use core::{
   cell::{Cell, RefCell},
+  slice,
   time::Duration,
 };
 use std::{
@@ -10,24 +11,28 @@ use std::{
 };
 
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
-use anydb_spi_obj::{ObjMeta, ObjStore};
+use anydb_spi_obj::{ObjMeta, ObjStore, ObjStreamStore};
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_tenant::{EventInputRef, TriggerCtx};
 use anydb_spi_type::{EngineId, Epoch, TenantId};
 use anydb_spi_worker::{
-  BucketBindingSpec, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes, ObjPutOpt,
-  ScheduledEvent, SocketHost, SqlHost, SqlMeta, SqlRes, SqlStmt, SqlTx, TriggerEvent,
-  TriggerOutcome, WorkerBundle, WorkerEngine, WorkerErr, WorkerHost, WorkerReq, WorkerRes,
-  WorkerResult,
+  BucketBindingSpec, FetchHost, ObjChunkSource, ObjGetExRes, ObjGetOpt, ObjGetRes, ObjHost,
+  ObjListExOpt, ObjListExRes, ObjListOpt, ObjListRes, ObjPutExOpt, ObjPutOpt, ObjRichMeta,
+  ScheduledEvent, SocketHost, TriggerEvent, TriggerOutcome, ValkeyCmd, ValkeyHost, ValkeyValue,
+  WorkerBundle, WorkerEngine, WorkerErr, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
 };
 use anydb_tenant::{Error as TenantErr, TenantPlane};
 use anydb_worker_host::{
-  EgressPolicy, HioFetchHost, HioSocketHost, HioSocketStream, ObjHostAdapter,
+  EgressPolicy, HioFetchHost, HioSocketHost, HioSocketStream, ObjHostAdapter, ValkeyBindingTable,
+  validate_valkey_cmd, validate_valkey_pipeline,
 };
 use ihash::{HashMap, HashMapExt};
 
+pub use super::gate::{NoSqlHost, NoSqlTx};
+#[cfg(feature = "role-sql")]
+use super::valkey::{ValkeyCoreState, exec_valkey_pipeline};
 use super::{
-  gate::{HostOpGate, HostOpGuard},
+  gate::{HostOpGate, HostOpGuard, ScopedBindingGate},
   s3_event::S3EventPayload,
 };
 use crate::{
@@ -37,87 +42,42 @@ use crate::{
 
 type ObjMap<O> = HashMap<Box<str>, ObjHostAdapter<O>>;
 
+fn identity_adapter<O: ObjStore + Clone>(adapter: ObjHostAdapter<O>) -> ObjHostAdapter<O> {
+  adapter
+}
+
 /// Builds a fresh scoped object adapter map for one bundle deployment.
 fn build_obj_adapters<O: ObjStore + Clone>(
   obj: &O,
   tenant_id: TenantId,
   bucket_binding_li: &[BucketBindingSpec],
+  stream_wrap: fn(ObjHostAdapter<O>) -> ObjHostAdapter<O>,
 ) -> WorkerResult<ObjMap<O>> {
   let mut out = ObjMap::new();
   for spec in bucket_binding_li {
     let prefix = format!("tenant/{tenant_id}/{}", spec.prefix.trim_matches('/'));
-    out.insert(
-      spec.binding.clone(),
-      ObjHostAdapter::scoped(obj.clone(), &prefix, spec.read_only)?,
-    );
+    let adapter = ObjHostAdapter::scoped(obj.clone(), &prefix, spec.read_only)?;
+    out.insert(spec.binding.clone(), stream_wrap(adapter));
   }
   Ok(out)
 }
 
-/// Placeholder SQL transaction returned when `role-sql` is disabled.
-pub struct NoSqlTx;
-
-fn no_sql<T>() -> WorkerResult<T> {
-  Err(WorkerErr::Db(Box::from("sql binding requires role-sql")))
-}
-
-impl SqlTx for NoSqlTx {
-  async fn query_all(&mut self, _: &SqlStmt) -> WorkerResult<SqlRes> {
-    no_sql()
-  }
-
-  async fn exec(&mut self, _: &SqlStmt) -> WorkerResult<SqlMeta> {
-    no_sql()
-  }
-
-  async fn commit(self) -> WorkerResult<()> {
-    no_sql()
-  }
-
-  async fn rollback(self) -> WorkerResult<()> {
-    no_sql()
-  }
-}
-
-/// Placeholder SQL host returned when `role-sql` is disabled.
-pub struct NoSqlHost;
-
-impl SqlHost for NoSqlHost {
-  type Tx = NoSqlTx;
-
-  async fn query_all(&self, _: &SqlStmt) -> WorkerResult<SqlRes> {
-    no_sql()
-  }
-
-  async fn exec(&self, _: &SqlStmt) -> WorkerResult<SqlMeta> {
-    no_sql()
-  }
-
-  async fn batch(&self, _: &[SqlStmt]) -> WorkerResult<Vec<SqlRes>> {
-    no_sql()
-  }
-
-  async fn begin_tx(&self) -> WorkerResult<Self::Tx> {
-    no_sql()
-  }
-}
-
 /// Per-core `!Send` host shared by colocated SQL roles and standalone script roles.
 ///
-/// The host owns the per-core tenant plane view, the causal trigger context, and
-/// the transactional outbox write capability, so both role topologies stage the
-/// same object trigger events for the same bundle bindings.
+/// The host owns the per-core [`ScopedBindingGate`], causal trigger context, and
+/// transactional outbox write capability, so both role topologies stage the
+/// same object trigger events and enforce the same tenant/engine policy.
 pub struct GenericWorkerHost<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> {
-  plane: Rc<TenantPlane<B>>,
+  gate: Rc<ScopedBindingGate<B>>,
   obj: O,
+  stream_wrap: fn(ObjHostAdapter<O>) -> ObjHostAdapter<O>,
   fetch: HioFetchHost,
   socket: HioSocketHost,
   active_obj_map: RefCell<ObjMap<O>>,
-  active_tenant: Cell<u64>,
-  trigger_ctx: Cell<TriggerCtx>,
-  trigger_ts: Cell<u64>,
+  active_valkey_map: RefCell<ValkeyBindingTable>,
+  #[cfg(feature = "role-sql")]
+  valkey_state: ValkeyCoreState,
   event_seq: Cell<u64>,
-  op_gate: Rc<HostOpGate>,
 }
 
 impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> GenericWorkerHost<B, O> {
@@ -125,17 +85,32 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> GenericWorkerH
   pub fn new(plane: Rc<TenantPlane<B>>, obj: O, op_gate: Rc<HostOpGate>) -> WorkerResult<Self> {
     let egress = EgressPolicy::strict();
     Ok(Self {
-      plane,
+      gate: Rc::new(ScopedBindingGate::new(plane, op_gate)),
       obj,
+      stream_wrap: identity_adapter::<O>,
       fetch: HioFetchHost::new(egress.clone(), 4)?,
       socket: HioSocketHost::new(egress),
       active_obj_map: RefCell::new(HashMap::new()),
-      active_tenant: Cell::new(0),
-      trigger_ctx: Cell::new(TriggerCtx::new(0)),
-      trigger_ts: Cell::new(0),
+      active_valkey_map: RefCell::new(ValkeyBindingTable::default()),
+      #[cfg(feature = "role-sql")]
+      valkey_state: ValkeyCoreState::new(),
       event_seq: Cell::new(0),
-      op_gate,
     })
+  }
+
+  /// Enables chunked [`ObjStreamStore::put_stream`] support on adapters built by this host.
+  #[must_use]
+  pub fn with_stream_store(mut self) -> Self
+  where
+    O: ObjStreamStore + Clone + 'static,
+  {
+    self.stream_wrap = |adapter| adapter.with_stream_store();
+    self
+  }
+
+  #[inline]
+  pub(crate) fn set_stream_wrap(&mut self, wrap: fn(ObjHostAdapter<O>) -> ObjHostAdapter<O>) {
+    self.stream_wrap = wrap;
   }
 
   /// Builds a host that mounts its own per-core tenant plane over `backend`.
@@ -156,50 +131,65 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> GenericWorkerH
     let host = Self::new(plane, obj, op_gate)?;
     if let Some(tid) = init_tid {
       // Build every adapter before publishing the map so a rejected spec keeps prior bindings.
-      let next = build_obj_adapters(&host.obj, tid, bucket_binding_li)?;
-      host.install_bindings(tid, next);
+      let next = build_obj_adapters(&host.obj, tid, bucket_binding_li, host.stream_wrap)?;
+      host.install_bindings(tid, next, ValkeyBindingTable::default());
     }
     Ok(host)
   }
 
-  /// Replaces the active bundle's object bindings, revoking prior permissions and bounding memory.
+  /// Replaces the active bundle's object and Valkey bindings, revoking prior permissions.
   pub fn prepare_bundle(&self, bundle: &WorkerBundle) -> WorkerResult<()> {
+    let _ = bundle.validate_bindings()?;
     let tid = bundle.path.tenant_id;
-    // Build every adapter before publishing the map so a rejected spec keeps prior bindings.
-    let next = build_obj_adapters(&self.obj, tid, &bundle.bucket_binding_li)?;
-    self.install_bindings(tid, next);
+    // Build every binding table before publishing so a rejected spec keeps prior bindings.
+    let next_obj = build_obj_adapters(&self.obj, tid, &bundle.bucket_binding_li, self.stream_wrap)?;
+    let next_valkey = ValkeyBindingTable::build(tid, &bundle.valkey_binding_li)?;
+    self.install_bindings(tid, next_obj, next_valkey);
     Ok(())
   }
 
-  fn install_bindings(&self, tenant_id: TenantId, next: ObjMap<O>) {
-    *self.active_obj_map.borrow_mut() = next;
-    self.active_tenant.set(tenant_id.get());
+  fn install_bindings(
+    &self,
+    tenant_id: TenantId,
+    next_obj: ObjMap<O>,
+    next_valkey: ValkeyBindingTable,
+  ) {
+    *self.active_obj_map.borrow_mut() = next_obj;
+    *self.active_valkey_map.borrow_mut() = next_valkey;
+    #[cfg(feature = "role-sql")]
+    self.valkey_state.clear_sessions();
+    self.gate.set_active_tenant(tenant_id);
   }
 
-  /// Returns the count of object bindings currently active on this host.
+  /// Returns the count of object and Valkey bindings currently active on this host.
   #[inline]
   #[must_use]
   pub fn active_binding_cnt(&self) -> usize {
-    self.active_obj_map.borrow().len()
+    self.active_obj_map.borrow().len() + self.active_valkey_map.borrow().len()
   }
 
   /// Borrows the per-core tenant plane shared with the engine and host.
   #[inline]
   pub fn tenant_plane(&self) -> &Rc<TenantPlane<B>> {
-    &self.plane
+    self.gate.plane()
+  }
+
+  /// Borrows the unified per-core binding gate shared across protocols.
+  #[inline]
+  pub fn scoped_gate(&self) -> &Rc<ScopedBindingGate<B>> {
+    &self.gate
   }
 
   /// Sets the causal context and commit timestamp of the active invocation.
   pub fn set_trigger_ctx(&self, ctx: TriggerCtx, ts_ms: u64) {
-    self.trigger_ctx.set(ctx);
-    self.trigger_ts.set(ts_ms);
+    self.gate.set_trigger_ctx(ctx, ts_ms);
   }
 
   /// Returns the causal trigger context of the active invocation.
   #[inline]
   #[must_use]
   pub fn trigger_ctx(&self) -> TriggerCtx {
-    self.trigger_ctx.get()
+    self.gate.trigger_ctx()
   }
 
   /// Borrows the object backend shared by every scoped adapter on this host.
@@ -211,11 +201,11 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> GenericWorkerH
   /// Borrows the host operation gate shared with the owning core.
   #[inline]
   pub(crate) fn op_gate(&self) -> &Rc<HostOpGate> {
-    &self.op_gate
+    self.gate.op_gate()
   }
 
   fn active_tenant_raw(&self) -> u64 {
-    self.active_tenant.get()
+    self.gate.active_tenant_raw()
   }
 
   /// Stages one S3 outbox event for an object `put`/`delete` and commits it to KV.
@@ -255,7 +245,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> GenericWorkerH
       event_kind,
       payload: &payload,
     };
-    let occurred_ms = match self.trigger_ts.get() {
+    let occurred_ms = match self.gate.trigger_ts() {
       0 => SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)),
@@ -267,10 +257,10 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> GenericWorkerH
     let req = EventStageReq {
       origin_tenant_id: tenant,
       occurred_ms,
-      occurrence_id: self.trigger_ctx.get().trace_id ^ occ_seq,
+      occurrence_id: self.gate.trigger_ctx().trace_id ^ occ_seq,
       input,
     };
-    let ctx = self.trigger_ctx.get();
+    let ctx = self.gate.trigger_ctx();
     match plane.stage_in_txn(&mut sink, &ctx, &req) {
       Ok(_) => {}
       Err(ProtoErr::EmitFailed(_)) => {
@@ -382,6 +372,103 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ObjHost
   async fn list(&self, opt: ObjListOpt) -> WorkerResult<ObjListRes> {
     let _guard = HostOpGuard::enter(self.host.op_gate());
     self.adapter.list(opt).await
+  }
+
+  async fn head_ex(&self, key: &str) -> WorkerResult<Option<ObjRichMeta>> {
+    let _guard = HostOpGuard::enter(self.host.op_gate());
+    self.adapter.head_ex(key).await
+  }
+
+  async fn get_ex(&self, key: &str, opt: ObjGetOpt) -> WorkerResult<ObjGetExRes> {
+    let _guard = HostOpGuard::enter(self.host.op_gate());
+    self.adapter.get_ex(key, opt).await
+  }
+
+  async fn read_chunk(&self, key: &str, offset: u64, len: usize) -> WorkerResult<Vec<u8>> {
+    let _guard = HostOpGuard::enter(self.host.op_gate());
+    self.adapter.read_chunk(key, offset, len).await
+  }
+
+  async fn put_ex(
+    &self,
+    key: &str,
+    data: &[u8],
+    opt: ObjPutExOpt,
+  ) -> WorkerResult<Option<ObjRichMeta>> {
+    let _guard = HostOpGuard::enter(self.host.op_gate());
+    let res = self.adapter.put_ex(key, data, opt).await?;
+    if let Some(rich) = &res {
+      let payload = S3EventPayload::put(rich.meta.size_byte);
+      self
+        .host
+        .emit_s3_event(self.host.active_tenant_raw(), &self.binding, key, &payload)
+        .await?;
+    }
+    Ok(res)
+  }
+
+  async fn put_stream<S: ObjChunkSource>(
+    &self,
+    key: &str,
+    opt: ObjPutExOpt,
+    src: &mut S,
+  ) -> WorkerResult<Option<ObjRichMeta>> {
+    let _guard = HostOpGuard::enter(self.host.op_gate());
+    let res = self.adapter.put_stream(key, opt, src).await?;
+    if let Some(rich) = &res {
+      let payload = S3EventPayload::put(rich.meta.size_byte);
+      self
+        .host
+        .emit_s3_event(self.host.active_tenant_raw(), &self.binding, key, &payload)
+        .await?;
+    }
+    Ok(res)
+  }
+
+  async fn list_ex(&self, opt: ObjListExOpt) -> WorkerResult<ObjListExRes> {
+    let _guard = HostOpGuard::enter(self.host.op_gate());
+    self.adapter.list_ex(opt).await
+  }
+}
+
+impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ValkeyHost
+  for GenericWorkerHost<B, O>
+{
+  async fn valkey_exec(&self, binding: &str, cmd: &ValkeyCmd) -> WorkerResult<ValkeyValue> {
+    validate_valkey_cmd(cmd)?;
+    let spec = self.active_valkey_map.borrow().resolve(binding)?.clone();
+    #[cfg(feature = "role-sql")]
+    {
+      let replies =
+        exec_valkey_pipeline(&self.gate, &self.valkey_state, &spec, slice::from_ref(cmd)).await?;
+      replies
+        .into_iter()
+        .next()
+        .ok_or_else(|| WorkerErr::Db(Box::from("empty valkey reply")))
+    }
+    #[cfg(not(feature = "role-sql"))]
+    {
+      let _ = spec;
+      Err(WorkerErr::Db(Box::from("valkey binding requires role-sql")))
+    }
+  }
+
+  async fn valkey_pipeline(
+    &self,
+    binding: &str,
+    cmd_li: &[ValkeyCmd],
+  ) -> WorkerResult<Vec<ValkeyValue>> {
+    validate_valkey_pipeline(cmd_li)?;
+    let spec = self.active_valkey_map.borrow().resolve(binding)?.clone();
+    #[cfg(feature = "role-sql")]
+    {
+      exec_valkey_pipeline(&self.gate, &self.valkey_state, &spec, cmd_li).await
+    }
+    #[cfg(not(feature = "role-sql"))]
+    {
+      let _ = spec;
+      Err(WorkerErr::Db(Box::from("valkey binding requires role-sql")))
+    }
   }
 }
 
@@ -573,6 +660,7 @@ pub struct GenericCoreFactory<B: KvStore + Clone + 'static, O: ObjStore + Clone 
   obj: O,
   memory_budget: u64,
   max_workers: usize,
+  stream_wrap: fn(ObjHostAdapter<O>) -> ObjHostAdapter<O>,
 }
 
 impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> GenericCoreFactory<B, O> {
@@ -583,7 +671,18 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> GenericCoreFac
       obj,
       memory_budget,
       max_workers,
+      stream_wrap: identity_adapter::<O>,
     }
+  }
+
+  /// Enables [`ObjStreamStore::put_stream`] backing on built cores.
+  #[must_use]
+  pub fn with_stream_store(mut self) -> Self
+  where
+    O: ObjStreamStore + Clone + 'static,
+  {
+    self.stream_wrap = |adapter| adapter.with_stream_store();
+    self
   }
 }
 
@@ -595,12 +694,12 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> WorkerCoreFact
 
   fn build(&self) -> WorkerResult<(Self::Core, Rc<Self::Gate>)> {
     let gate = Rc::new(HostOpGate::default());
-    let host = Box::new(GenericWorkerHost::new(
-      Rc::clone(&self.plane),
-      self.obj.clone(),
-      Rc::clone(&gate),
-    )?);
-    let engine = WorkerdEngine::new(host.as_ref(), self.memory_budget, self.max_workers)?;
+    let mut host =
+      GenericWorkerHost::new(Rc::clone(&self.plane), self.obj.clone(), Rc::clone(&gate))?;
+    host.set_stream_wrap(self.stream_wrap);
+    let host = Box::new(host);
+    let engine =
+      WorkerdEngine::new_with_valkey(host.as_ref(), self.memory_budget, self.max_workers)?;
     Ok((GenericWorkerdCore { engine, host }, gate))
   }
 }

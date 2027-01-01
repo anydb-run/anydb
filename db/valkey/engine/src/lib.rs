@@ -13,13 +13,14 @@ mod storage;
 pub mod tracking;
 pub mod tx;
 pub mod wire;
+mod worker_exec;
 
 use core::{mem, result::Result as CoreResult};
 
 use anydb_base::{DatabaseId, OrgId, RawUsageDelta, UserId};
 use anydb_spi_kv::KvErr;
-use anydb_valkey_lua::ScriptStore;
-use anydb_valkey_proto::{self as proto, RespVersion};
+pub use anydb_valkey_lua::ScriptStore;
+pub use anydb_valkey_proto::{self as proto, RespVersion};
 use hio_buf::LocalBufMut;
 pub use meter::{METERING_ENABLED, Meter};
 use reply_len::fits_output_limit;
@@ -38,6 +39,7 @@ pub use storage::{
     reclaim_pending_dbs, reclaim_retired_db, resolve_db_head,
   },
 };
+pub use worker_exec::resolve_active_gen;
 
 /// Effective privileges after token and resource grants have been intersected.
 #[derive(Clone, Default)]

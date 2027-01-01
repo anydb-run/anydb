@@ -6,8 +6,8 @@ use anydb_spi_obj::ObjStore;
 use anydb_spi_worker::{BundleLoader, FnPath, WorkerBundle, WorkerResult};
 use anydb_worker_deploy::{
   BucketBundleBinding, BundleBinding, BundleChunk, BundleEnvVar, BundleManifest, ChunkEncoding,
-  ChunkKind, DEFAULT_COMPAT_DATE, EmailBundleBinding, WorkerDeployer, parse_chunk_encoding,
-  parse_chunk_kind,
+  ChunkKind, DEFAULT_COMPAT_DATE, EmailBundleBinding, ValkeyBundleBinding, WorkerDeployer,
+  parse_chunk_encoding, parse_chunk_kind,
 };
 use serde::Deserialize;
 
@@ -75,6 +75,25 @@ pub struct HttpEmailBundleBinding {
   pub max_send_per_call: u32,
 }
 
+/// In-process Valkey binding entry in an external HTTP JSON deploy manifest.
+#[derive(Deserialize)]
+pub struct HttpValkeyBundleBinding {
+  /// Environment variable name (e.g. `VALKEY`).
+  pub binding: String,
+  /// Logical database index (`0..16`).
+  #[serde(default)]
+  pub db: u64,
+  /// Optional key prefix enforced on every command.
+  #[serde(default)]
+  pub prefix: String,
+  /// Whether mutations are forbidden.
+  #[serde(default)]
+  pub read_only: bool,
+  /// Whether Lua scripting is allowed.
+  #[serde(default)]
+  pub allow_script: bool,
+}
+
 /// External HTTP JSON worker bundle manifest converted at the service boundary.
 #[derive(Deserialize)]
 pub struct HttpBundleManifest {
@@ -110,6 +129,9 @@ pub struct HttpBundleManifest {
   /// Secret variable key names resolved from encrypted `worker_secret` rows at runtime.
   #[serde(default)]
   pub secret_key_li: Vec<String>,
+  /// In-process Valkey bindings injected into `env.<VALKEY>`.
+  #[serde(default)]
+  pub valkey_li: Vec<HttpValkeyBundleBinding>,
 }
 
 impl HttpBundleManifest {
@@ -182,6 +204,17 @@ impl HttpBundleManifest {
         })
         .collect(),
       secret_key_li: self.secret_key_li,
+      valkey_binding_li: self
+        .valkey_li
+        .into_iter()
+        .map(|vk| ValkeyBundleBinding {
+          binding: vk.binding,
+          db: vk.db,
+          prefix: vk.prefix,
+          read_only: vk.read_only,
+          allow_script: vk.allow_script,
+        })
+        .collect(),
     })
   }
 }

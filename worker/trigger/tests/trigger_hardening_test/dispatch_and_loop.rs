@@ -230,6 +230,7 @@ async fn engine_invoker_loads_bundle_once_and_batches_events() {
     db_binding_li: Vec::new(),
     bucket_binding_li: Vec::new(),
     email_binding_li: Vec::new(),
+    valkey_binding_li: Vec::new(),
     env_var_li: Vec::new(),
     quota: WorkerQuota::default(),
   };
@@ -373,6 +374,7 @@ async fn engine_invoker_cancellation_propagates_and_restores_engine() {
     db_binding_li: Vec::new(),
     bucket_binding_li: Vec::new(),
     email_binding_li: Vec::new(),
+    valkey_binding_li: Vec::new(),
     env_var_li: Vec::new(),
     quota: WorkerQuota::default(),
   };

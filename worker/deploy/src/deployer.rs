@@ -4,8 +4,8 @@ use anydb_spi_cron::{CronAction, CronJobMeta, CronStore};
 use anydb_spi_obj::{DeleteCond, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{Epoch, JobId, TenantId};
 use anydb_spi_worker::{
-  BucketBindingSpec, BundleLoader, DbBindingSpec, EmailBindingSpec, FnPath, WorkerBundle,
-  WorkerChunk, WorkerErr, WorkerQuota, WorkerResult,
+  BucketBindingSpec, BundleLoader, DbBindingSpec, EmailBindingSpec, FnPath, ValkeyBindingSpec,
+  WorkerBundle, WorkerChunk, WorkerErr, WorkerQuota, WorkerResult,
 };
 use cron_tick::CronExpr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, hash64};
@@ -643,6 +643,18 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
             })
             .collect(),
           max_send_per_call: email.max_send_per_call,
+        })
+        .collect(),
+      valkey_binding_li: manifest
+        .valkey_binding_li
+        .iter()
+        .map(|vk| ValkeyBindingSpec {
+          binding: Box::from(vk.binding.as_str()),
+          tenant_id,
+          db: vk.db,
+          prefix: Box::from(vk.prefix.as_str()),
+          read_only: vk.read_only,
+          allow_script: vk.allow_script,
         })
         .collect(),
       env_var_li: manifest

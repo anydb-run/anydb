@@ -221,6 +221,7 @@ mod so1_05_http {
       db_binding_li: Vec::new(),
       bucket_binding_li: Vec::new(),
       email_binding_li: Vec::new(),
+      valkey_binding_li: Vec::new(),
       env_var_li: Vec::new(),
       quota: WorkerQuota::default(),
     }
@@ -717,7 +718,7 @@ mod so1_05_http {
       cache.inject_into_bundle(&mut empty_bundle)?;
       assert!(empty_bundle.env_var_li.is_empty());
 
-      stop.signal();
+      stop.trigger();
       let _ = admin_handle.await;
       let _ = secret_handle.await;
       let _ = deploy_handle.await;

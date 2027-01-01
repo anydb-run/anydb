@@ -52,6 +52,7 @@ fn build_manifest(name: &str, entry: &[u8], chunk: &[u8], cron_li: Vec<String>) 
     env_var_li: Vec::new(),
     email_li: Vec::new(),
     secret_key_li: Vec::new(),
+    valkey_binding_li: Vec::new(),
   };
   manifest.etag = manifest.compute_etag();
   let payloads = vec![

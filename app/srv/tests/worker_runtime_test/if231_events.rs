@@ -46,6 +46,7 @@ pub(super) fn assets_bundle(tid: TenantId) -> WorkerBundle {
       default_consistency: Default::default(),
     }],
     email_binding_li: Vec::new(),
+    valkey_binding_li: Vec::new(),
     env_var_li: Vec::new(),
     quota: WorkerQuota::default(),
   }

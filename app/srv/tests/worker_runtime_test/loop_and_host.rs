@@ -1,4 +1,4 @@
-use core::{cell::Cell, fmt};
+use core::cell::Cell;
 use std::rc::Rc;
 
 use anydb_mock_kv::spi::MemKvStore;
@@ -31,8 +31,9 @@ use hlc_clock::HlcTs;
 use super::{
   if231_events::{FailWriteBatchKv, assets_bundle},
   support::{
-    CountingObjStore, FaultyKvStore, count_obj, deploy_body, deploy_body_no_cron,
-    engine_with_plane, now_ms_sec, pg_identity, s3_loop_body, scan_loop_error, test_rt,
+    CountingObjStore, FaultyKvStore, PrepBundle, assert_write_fault, count_obj, deploy_body,
+    deploy_body_no_cron, engine_with_plane, now_ms_sec, pg_identity, s3_loop_body, scan_loop_error,
+    test_rt,
   },
 };
 
@@ -115,7 +116,7 @@ fn ops_outbox_item(
     target_path: FnPath::parse_single(tenant_id, "/ops", None).expect("path"),
     is_alert_rule: false,
     next_attempt_ms: 1000,
-    max_attempts,
+    max_attempts: u32::from(max_attempts),
     base_backoff_ms,
   }
 }
@@ -373,6 +374,7 @@ fn if178_host_dynamic_rules_exact_path_batch_delete_and_atomic_bindings() -> Res
         })
         .collect(),
       email_binding_li: Vec::new(),
+      valkey_binding_li: Vec::new(),
       env_var_li: Vec::new(),
       quota: WorkerQuota::default(),
     };
@@ -576,14 +578,14 @@ async fn if231_outbox(kv: &MemKvStore, tid: TenantId) -> Vec<OutboxItem> {
 }
 
 // Exact rules emit one put plus one real delete; missing, duplicate, disabled and max-hop paths emit none.
-async fn if231_host_event_contract<H: WorkerHost>(
+async fn if231_host_event_contract<H: WorkerHost + PrepBundle>(
   host: &H,
   plane: &TenantPlane<MemKvStore>,
   kv: &MemKvStore,
   tid: TenantId,
   set: impl Fn(TriggerCtx, u64),
 ) {
-  host.prepare_bundle(&assets_bundle(tid)).expect("bundle");
+  PrepBundle::prepare_bundle(host, &assets_bundle(tid)).expect("bundle");
   let put_rule = register_s3_rule(plane, tid, "s3/ASSETS/a#put").await;
   let del_rule = register_s3_rule(plane, tid, "s3/ASSETS/a#delete").await;
   plane.prepare_tenant(tid).await.expect("prepare");
@@ -689,11 +691,13 @@ async fn if231_runtime_trace_isolation<F: WorkerCoreFactory>(
     .await;
   assert_eq!(reverse, vec![TriggerOutcome::Ack, TriggerOutcome::Ack]);
   let ev_li = if231_outbox(kv, tid).await;
-  let row = |ev: &OutboxItem| {
-    let e = &ev.event;
-    (e.source_path.as_ref(), e.trace_id, e.hop_depth)
-  };
-  let mut got: Vec<(&str, u64, u8)> = ev_li.iter().map(row).collect();
+  let mut got: Vec<(&str, u64, u8)> = ev_li
+    .iter()
+    .map(|ev| {
+      let e = &ev.event;
+      (e.source_path.as_ref(), e.trace_id, e.hop_depth)
+    })
+    .collect();
   got.sort();
   let want = [
     ("s3/ASSETS/evt-1.txt", 101, 1),
@@ -737,21 +741,17 @@ fn if231_runtime_trigger_batches_isolate_traces_for_both_factories() {
   }));
 }
 
-// Outbox write failures must surface as `WorkerErr::Db` instead of a silent object mutation.
-fn if231_assert_write_fault<T: fmt::Debug>(res: WorkerResult<T>) {
-  assert!(
-    matches!(&res, Err(WorkerErr::Db(msg)) if msg.contains("kv write fault")),
-    "expected kv write fault, got {res:?}"
-  );
-}
-
-async fn if231_write_failure<H: WorkerHost>(host: &H, tid: TenantId, fail: &Rc<Cell<bool>>) {
-  host.prepare_bundle(&assets_bundle(tid)).expect("bundle");
+async fn if231_write_failure<H: WorkerHost + PrepBundle>(
+  host: &H,
+  tid: TenantId,
+  fail: &Rc<Cell<bool>>,
+) {
+  PrepBundle::prepare_bundle(host, &assets_bundle(tid)).expect("bundle");
   put_obj(host, "k", b"1").await.expect("seed put");
   fail.set(true);
-  if231_assert_write_fault(put_obj(host, "p", b"2").await);
+  assert_write_fault(put_obj(host, "p", b"2").await);
   let binding = host.obj_binding("ASSETS").expect("binding");
-  if231_assert_write_fault(binding.delete_batch(&["k"]).await);
+  assert_write_fault(binding.delete_batch(&["k"]).await);
 }
 
 #[test]
@@ -767,10 +767,10 @@ fn if231_write_batch_failure_surfaces_on_put_and_delete_for_both_hosts() {
       let tid = seed_tenant(&admin, "if231_fault").await;
       register_s3_rule(&admin, tid, "s3/ASSETS/*#put").await;
       register_s3_rule(&admin, tid, "s3/ASSETS/*#delete").await;
+      let obj = MemObjStore::new();
       if colocated {
-        let engine = engine_with_plane(kv.clone(), &AnyDbConfig::default());
-        let host =
-          ServerWorkerHost::new(Rc::clone(&engine), MemObjStore::new(), &[], &[]).expect("host");
+        let engine = engine_with_plane(kv, &AnyDbConfig::default());
+        let host = ServerWorkerHost::new(Rc::clone(&engine), obj, &[], &[]).expect("host");
         engine
           .tenant_plane()
           .prepare_tenant(tid)
@@ -779,8 +779,7 @@ fn if231_write_batch_failure_surfaces_on_put_and_delete_for_both_hosts() {
         if231_write_failure(&host, tid, &fail).await;
       } else {
         let host =
-          GenericWorkerHost::from_kv(kv, MemObjStore::new(), Rc::new(HostOpGate::default()))
-            .expect("host");
+          GenericWorkerHost::from_kv(kv, obj, Rc::new(HostOpGate::default())).expect("host");
         host.tenant_plane().prepare_tenant(tid).await.expect("warm");
         if231_write_failure(&host, tid, &fail).await;
       }

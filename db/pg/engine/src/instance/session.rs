@@ -1,18 +1,21 @@
 //! Embedded SQL session handle owned by one worker reactor.
 
-use core::{marker::PhantomData, result::Result as CoreResult};
-use std::rc::Rc;
+use core::{marker::PhantomData, result::Result as CoreResult, str::from_utf8};
+use std::{borrow::Cow, collections::VecDeque, rc::Rc};
 
-use anydb_base::{Datum, EffectiveTimeout, Oid, OidMap, now_instant};
+use anydb_base::{Datum, EffectiveTimeout, Oid, OidMap, TimeoutBudget, now_instant};
 use anydb_pg_proto::{
-  BindReq, CopyOutStep, DecodeBuf, ExecOutput, FLAT_NULL_START, FormatCode, PgResult,
-  SqlSessionSpi, TransactionStatus, pg_error,
+  BindReq, CopyOutStep, DecodeBuf, ExecOutput, FLAT_NULL_START, FieldDescription, FormatCode,
+  PgResult, RowBatch, SimpleStreamChunk, SimpleStreamStart, SqlSessionSpi, TransactionStatus,
+  pg_error,
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{SessionIdentity, TenantPlaneSpi, TriggerCtx};
 use anydb_spi_type::SqlType;
 use anydb_sql_dialect::{PgDialect, SqlDialect};
-use hio_sync::AbortSource;
+use hio_sync::{AbortSource, AbortToken};
+use ihash::{HashMap, HashMapExt};
+use itoa::Buffer as ItoaBuffer;
 
 use crate::{
   auth::SessionAdmission,
@@ -133,59 +136,40 @@ fn typed_output(out: ExecOutput<'_>, keep_row: bool) -> TypedQueryOutcome {
 
 /// Builds one owned query outcome from a borrowed executor output.
 pub fn own_output(out: ExecOutput<'_>) -> QueryOutcome {
+  let typed = typed_output(out, true);
+  QueryOutcome {
+    col_li: typed.col_li,
+    row_li: typed.row_li,
+    tag: typed.tag,
+    suspended: typed.suspended,
+  }
+}
+
+const MAX_CACHED_STMT: usize = 128;
+const STACK_PARAM_CAP: usize = 16;
+
+struct StmtCacheEntry {
+  id: u64,
+  oids: Box<[Oid]>,
+  required_cnt: usize,
+  col_li: Vec<(String, Oid)>,
+}
+
+fn format_stmt_name(id: u64, buf: &mut [u8; 28]) -> &str {
+  buf[..4].copy_from_slice(b"_wk_");
+  let mut ibuf = ItoaBuffer::new();
+  let digits = ibuf.format(id).as_bytes();
+  let end = 4 + digits.len();
+  buf[4..end].copy_from_slice(digits);
+  from_utf8(&buf[..end]).unwrap_or("_wk_0")
+}
+
+fn extract_cmd_tag(out: ExecOutput<'_>) -> String {
   match out {
-    ExecOutput::Command { cmd_tag } => QueryOutcome {
-      col_li: Vec::new(),
-      row_li: Vec::new(),
-      tag: cmd_tag.into_owned(),
-      suspended: false,
-    },
-    ExecOutput::RowSet(batch) => QueryOutcome {
-      col_li: batch.col_li.iter().map(|col| col.name.to_owned()).collect(),
-      row_li: batch
-        .row_li
-        .iter()
-        .map(|row| row.iter().map(|value| value.map(<[u8]>::to_vec)).collect())
-        .collect(),
-      tag: batch.cmd_tag.into_owned(),
-      suspended: batch.suspended,
-    },
-    ExecOutput::FlatRowSet(batch) => QueryOutcome {
-      col_li: batch.col_li.iter().map(|col| col.name.to_owned()).collect(),
-      row_li: (0..batch.row_cnt)
-        .filter_map(|idx| batch.row_spans(idx))
-        .map(|spans| {
-          spans
-            .iter()
-            .map(|&(pos, len)| {
-              (pos != FLAT_NULL_START)
-                .then(|| {
-                  let start = pos as usize;
-                  batch
-                    .flat_buf
-                    .get(start..start.saturating_add(len as usize))
-                    .map(<[u8]>::to_vec)
-                })
-                .flatten()
-            })
-            .collect()
-        })
-        .collect(),
-      tag: batch.cmd_tag.into_owned(),
-      suspended: batch.suspended,
-    },
-    ExecOutput::CopyIn { .. } => QueryOutcome {
-      col_li: vec![String::from("COPY")],
-      row_li: Vec::new(),
-      tag: String::from("COPY 0"),
-      suspended: false,
-    },
-    ExecOutput::CopyOut(_) => QueryOutcome {
-      col_li: vec![String::from("COPY")],
-      row_li: Vec::new(),
-      tag: String::from("COPY 0"),
-      suspended: false,
-    },
+    ExecOutput::Command { cmd_tag } => cmd_tag.into_owned(),
+    ExecOutput::RowSet(batch) => batch.cmd_tag.into_owned(),
+    ExecOutput::FlatRowSet(batch) => batch.cmd_tag.into_owned(),
+    ExecOutput::CopyIn { .. } | ExecOutput::CopyOut(_) => String::from("COPY 0"),
   }
 }
 
@@ -195,6 +179,10 @@ pub fn own_output(out: ExecOutput<'_>) -> QueryOutcome {
 /// never move to another core.
 pub struct SessionHandle<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> {
   session: EmbedSqlSession<B, P>,
+  stmt_map: HashMap<Box<str>, Vec<StmtCacheEntry>>,
+  stmt_order: VecDeque<(Box<str>, Box<[Oid]>)>,
+  stmt_cnt: usize,
+  next_stmt_id: u64,
   _not_send: PhantomData<Rc<()>>,
 }
 
@@ -204,6 +192,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SessionHandle<B,
   pub fn new(engine: Rc<EngineCtx<B, P>>, auth: SessionIdentity, bypass_rls: bool) -> Self {
     Self {
       session: EmbedSqlSession::new(engine, auth).with_bypass_rls(bypass_rls),
+      stmt_map: HashMap::new(),
+      stmt_order: VecDeque::new(),
+      stmt_cnt: 0,
+      next_stmt_id: 0,
       _not_send: PhantomData,
     }
   }
@@ -226,6 +218,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SessionHandle<B,
   ) -> Self {
     Self {
       session: EmbedSqlSession::admitted(engine, auth, admitted).with_bypass_rls(bypass_rls),
+      stmt_map: HashMap::new(),
+      stmt_order: VecDeque::new(),
+      stmt_cnt: 0,
+      next_stmt_id: 0,
       _not_send: PhantomData,
     }
   }
@@ -359,6 +355,364 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SessionHandle<B,
     .await
   }
 
+  async fn ensure_prepared_stmt(
+    &mut self,
+    sql: &str,
+    param_oid_li: &[Oid],
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<(u64, usize)> {
+    if let Some((stmt_id, required_cnt)) = self
+      .stmt_map
+      .get(sql)
+      .and_then(|li| li.iter().find(|entry| entry.oids.as_ref() == param_oid_li))
+      .map(|entry| (entry.id, entry.required_cnt))
+    {
+      let mut name_buf = [0_u8; 28];
+      let stmt_name = format_stmt_name(stmt_id, &mut name_buf);
+      self
+        .session
+        .parse(stmt_name, sql, param_oid_li, budget, abort)
+        .await?;
+      return Ok((stmt_id, required_cnt));
+    }
+
+    if self.stmt_cnt >= MAX_CACHED_STMT
+      && let Some((old_sql, old_oids)) = self.stmt_order.pop_front()
+    {
+      let mut old_id = None;
+      if let Some(li) = self.stmt_map.get_mut(old_sql.as_ref()) {
+        if let Some(pos) = li.iter().position(|e| e.oids == old_oids) {
+          old_id = Some(li.swap_remove(pos).id);
+          self.stmt_cnt = self.stmt_cnt.saturating_sub(1);
+        }
+        if li.is_empty() {
+          self.stmt_map.remove(old_sql.as_ref());
+        }
+      }
+      if let Some(id) = old_id {
+        let mut name_buf = [0_u8; 28];
+        let old_name = format_stmt_name(id, &mut name_buf);
+        let _ = self.session.close_stmt(old_name).await;
+      }
+    }
+
+    self.next_stmt_id = self.next_stmt_id.wrapping_add(1).max(1);
+    let stmt_id = self.next_stmt_id;
+    let mut name_buf = [0_u8; 28];
+    let stmt_name = format_stmt_name(stmt_id, &mut name_buf);
+    self
+      .session
+      .parse(stmt_name, sql, param_oid_li, budget, abort)
+      .await?;
+    let desc = match self.session.describe_stmt(stmt_name).await {
+      Ok(desc) => desc,
+      Err(err) => {
+        let _ = self.session.close_stmt(stmt_name).await;
+        return Err(err);
+      }
+    };
+    let required_cnt = desc.param_oid_li.len();
+    let col_li: Vec<(String, Oid)> = desc
+      .field_li
+      .iter()
+      .map(|col| (col.name.to_owned(), col.type_oid))
+      .collect();
+    let key_sql: Box<str> = Box::from(sql);
+    let key_oids: Box<[Oid]> = Box::from(param_oid_li);
+    self
+      .stmt_order
+      .push_back((key_sql.clone(), key_oids.clone()));
+    self
+      .stmt_map
+      .entry(key_sql)
+      .or_default()
+      .push(StmtCacheEntry {
+        id: stmt_id,
+        oids: key_oids,
+        required_cnt,
+        col_li,
+      });
+    self.stmt_cnt += 1;
+    Ok((stmt_id, required_cnt))
+  }
+
+  async fn drain_copy_out_with<E>(
+    &mut self,
+    binary: bool,
+    keep_row: bool,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+    visit: &mut impl FnMut(ExecOutput<'_>, &[(String, Oid)]) -> CoreResult<(), E>,
+  ) -> PgResult<CoreResult<(), E>> {
+    let col_ty = if binary {
+      SqlType::Bytea
+    } else {
+      SqlType::Text
+    };
+    let copy_col = [FieldDescription::new("COPY", col_ty, FormatCode::Text)];
+    let mut sent_col = false;
+    loop {
+      match self.session.next_copy_out(budget, abort).await {
+        Ok(CopyOutStep::Chunk(mut chunk)) => {
+          if keep_row {
+            if !binary && chunk.last() == Some(&b'\n') {
+              chunk.pop();
+            }
+            let col_li = if sent_col {
+              Vec::new()
+            } else {
+              sent_col = true;
+              copy_col.to_vec()
+            };
+            let batch = RowBatch {
+              col_li,
+              row_li: vec![Cow::Owned(vec![Some(chunk.as_slice())])],
+              cmd_tag: Cow::Borrowed(""),
+              suspended: true,
+            };
+            if let Err(err) = visit(ExecOutput::RowSet(batch), &[]) {
+              return Ok(Err(err));
+            }
+          }
+        }
+        Ok(CopyOutStep::Done(tag)) => {
+          let fallback = if keep_row && !sent_col {
+            vec![(String::from("COPY"), OidMap::oid(col_ty))]
+          } else {
+            Vec::new()
+          };
+          return Ok(visit(
+            ExecOutput::Command {
+              cmd_tag: Cow::Owned(tag),
+            },
+            &fallback,
+          ));
+        }
+        Err(err) => return Err(err),
+      }
+    }
+  }
+
+  async fn exec_simple_flat_with<E>(
+    &mut self,
+    sql: &str,
+    keep_row: bool,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+    visit: &mut impl FnMut(ExecOutput<'_>, &[(String, Oid)]) -> CoreResult<(), E>,
+  ) -> PgResult<CoreResult<(), E>> {
+    match self
+      .session
+      .execute_simple_stream_flat(sql, budget, abort)
+      .await?
+    {
+      SimpleStreamStart::Buffered(mut out_li) => {
+        let Some(last) = out_li.pop() else {
+          return Ok(visit(
+            ExecOutput::Command {
+              cmd_tag: Cow::Borrowed(""),
+            },
+            &[],
+          ));
+        };
+        if let ExecOutput::CopyOut(copy_start) = &last {
+          let binary = copy_start.binary;
+          drop(out_li);
+          return self
+            .drain_copy_out_with(binary, keep_row, budget, abort, visit)
+            .await;
+        }
+        if !keep_row {
+          let cmd_tag = extract_cmd_tag(last);
+          drop(out_li);
+          return Ok(visit(
+            ExecOutput::Command {
+              cmd_tag: Cow::Owned(cmd_tag),
+            },
+            &[],
+          ));
+        }
+        Ok(visit(last, &[]))
+      }
+      SimpleStreamStart::Streaming {
+        col_li,
+        first_row_li,
+      } => {
+        if keep_row {
+          let first = RowBatch {
+            col_li,
+            row_li: first_row_li,
+            cmd_tag: Cow::Borrowed(""),
+            suspended: true,
+          };
+          if let Err(err) = visit(ExecOutput::RowSet(first), &[]) {
+            self.session.abort_simple_stream().await;
+            return Ok(Err(err));
+          }
+        }
+        loop {
+          match self.session.next_simple_chunk(budget, abort).await? {
+            SimpleStreamChunk::Rows(row_li) if keep_row => {
+              let chunk = RowBatch {
+                col_li: Vec::new(),
+                row_li,
+                cmd_tag: Cow::Borrowed(""),
+                suspended: true,
+              };
+              if let Err(err) = visit(ExecOutput::RowSet(chunk), &[]) {
+                self.session.abort_simple_stream().await;
+                return Ok(Err(err));
+              }
+            }
+            SimpleStreamChunk::Rows(_) => {}
+            SimpleStreamChunk::End { row_li, cmd_tag } => {
+              let out = if keep_row {
+                ExecOutput::RowSet(RowBatch {
+                  col_li: Vec::new(),
+                  row_li,
+                  cmd_tag,
+                  suspended: false,
+                })
+              } else {
+                ExecOutput::Command { cmd_tag }
+              };
+              return Ok(visit(out, &[]));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// Executes one statement and streams zero-copy [`ExecOutput`] batches to
+  /// `visit`, preferring [`ExecOutput::FlatRowSet`] and retaining prepared
+  /// statements on this session across calls.
+  ///
+  /// # Errors
+  ///
+  /// Returns the PostgreSQL diagnostic of preparing, binding, or executing the
+  /// statement, or surfaces any sink error returned by `visit`.
+  pub async fn execute_params_flat_with<E>(
+    &mut self,
+    sql: &str,
+    param_li: &[BindParam<'_>],
+    keep_row: bool,
+    mut visit: impl FnMut(ExecOutput<'_>, &[(String, Oid)]) -> CoreResult<(), E>,
+  ) -> PgResult<CoreResult<(), E>> {
+    let budget = self.session.budget_at(now_instant());
+    let abort = AbortSource::new();
+    let token = abort.token();
+    if param_li.is_empty() {
+      return self
+        .exec_simple_flat_with(sql, keep_row, budget, &token, &mut visit)
+        .await;
+    }
+
+    let mut oid_stack = [Oid::new(0); STACK_PARAM_CAP];
+    let mut oid_heap = Vec::new();
+    let param_oid_li: &[Oid] = if param_li.len() <= STACK_PARAM_CAP {
+      for (dst, src) in oid_stack.iter_mut().zip(param_li) {
+        *dst = src.oid;
+      }
+      &oid_stack[..param_li.len()]
+    } else {
+      oid_heap.extend(param_li.iter().map(|p| p.oid));
+      &oid_heap
+    };
+
+    let (stmt_id, required_cnt) = self
+      .ensure_prepared_stmt(sql, param_oid_li, budget, &token)
+      .await?;
+    if param_li.len() != required_cnt {
+      return Err(pg_error(
+        "08P01",
+        format!(
+          "bind message supplies {} parameters, but prepared statement requires {required_cnt}",
+          param_li.len()
+        ),
+      ));
+    }
+
+    let fmt_of = |b| {
+      if b {
+        FormatCode::Binary
+      } else {
+        FormatCode::Text
+      }
+    };
+    let mut fmt_stack = [FormatCode::Text; STACK_PARAM_CAP];
+    let mut val_stack: [Option<&[u8]>; STACK_PARAM_CAP] = [None; STACK_PARAM_CAP];
+    let mut fmt_heap = Vec::new();
+    let mut val_heap = Vec::new();
+    let (param_format_li, param_val_li): (&[FormatCode], &[Option<&[u8]>]) =
+      if param_li.len() <= STACK_PARAM_CAP {
+        for (idx, p) in param_li.iter().enumerate() {
+          fmt_stack[idx] = fmt_of(p.binary);
+          val_stack[idx] = p.val;
+        }
+        (&fmt_stack[..param_li.len()], &val_stack[..param_li.len()])
+      } else {
+        for p in param_li {
+          fmt_heap.push(fmt_of(p.binary));
+          val_heap.push(p.val);
+        }
+        (&fmt_heap, &val_heap)
+      };
+
+    let mut name_buf = [0_u8; 28];
+    let stmt_name = format_stmt_name(stmt_id, &mut name_buf);
+    self
+      .session
+      .bind(BindReq {
+        portal: "",
+        stmt: stmt_name,
+        param_format_li,
+        param_val_li,
+        result_format_li: &[],
+      })
+      .await?;
+
+    let out = match self
+      .session
+      .execute_portal_flat("", 0, budget, &token)
+      .await
+    {
+      Ok(out) => out,
+      Err(err) => {
+        let _ = self.session.close_portal("").await;
+        return Err(err);
+      }
+    };
+    if let ExecOutput::CopyOut(copy_start) = &out {
+      let binary = copy_start.binary;
+      drop(out);
+      let res = self
+        .drain_copy_out_with(binary, keep_row, budget, &token, &mut visit)
+        .await;
+      let _ = self.session.close_portal("").await;
+      return res;
+    }
+    let res = if !keep_row {
+      let cmd_tag = extract_cmd_tag(out);
+      visit(
+        ExecOutput::Command {
+          cmd_tag: Cow::Owned(cmd_tag),
+        },
+        &[],
+      )
+    } else {
+      let fallback = self
+        .stmt_map
+        .get(sql)
+        .and_then(|li| li.iter().find(|entry| entry.oids.as_ref() == param_oid_li))
+        .map_or(&[][..], |entry| entry.col_li.as_slice());
+      visit(out, fallback)
+    };
+    let _ = self.session.close_portal("").await;
+    Ok(res)
+  }
+
   /// Executes one statement with structured parameter bindings and returns column OIDs.
   ///
   /// # Errors
@@ -384,129 +738,26 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SessionHandle<B,
     param_li: &[BindParam<'_>],
     keep_row: bool,
   ) -> PgResult<TypedQueryOutcome> {
-    Box::pin(async move {
-      let budget = self.session.budget_at(now_instant());
-      let abort = AbortSource::new();
-      let token = abort.token();
-      let mut fallback = None;
-      let result = if param_li.is_empty() {
-        self
-          .session
-          .execute_simple(sql, budget, &token)
-          .await
-          .map(|mut out| out.pop())
-      } else {
-        let param_oid_li: Vec<Oid> = param_li.iter().map(|p| p.oid).collect();
-        self
-          .session
-          .parse("", sql, &param_oid_li, budget, &token)
-          .await?;
-        let desc = match self.session.describe_stmt("").await {
-          Ok(desc) => desc,
-          Err(err) => {
-            let _ = self.session.close_stmt("").await;
-            return Err(err);
-          }
-        };
-        let required_cnt = desc.param_oid_li.len();
-        if param_li.len() != required_cnt {
-          let _ = self.session.close_stmt("").await;
-          return Err(pg_error(
-            "08P01",
-            format!(
-              "bind message supplies {} parameters, but prepared statement requires {required_cnt}",
-              param_li.len()
-            ),
-          ));
-        }
-        if keep_row && !desc.field_li.is_empty() {
-          fallback = Some(
-            desc
-              .field_li
-              .iter()
-              .map(|col| (col.name.to_owned(), col.type_oid))
-              .unzip(),
-          );
-        }
-        let (param_format_li, param_val_li): (Vec<_>, Vec<_>) = param_li
-          .iter()
-          .map(|p| {
-            (
-              if p.binary {
-                FormatCode::Binary
-              } else {
-                FormatCode::Text
-              },
-              p.val,
-            )
-          })
-          .unzip();
-        if let Err(err) = self
-          .session
-          .bind(BindReq {
-            portal: "",
-            stmt: "",
-            param_format_li: &param_format_li,
-            param_val_li: &param_val_li,
-            result_format_li: &[],
-          })
-          .await
-        {
-          let _ = self.session.close_stmt("").await;
-          return Err(err);
-        }
-        self
-          .session
-          .execute_portal("", 0, budget, &token)
-          .await
-          .map(Some)
-      };
-      let mut copy_binary = None;
-      let mut output = result.map(|out| match out {
-        Some(out) => {
-          if let ExecOutput::CopyOut(start) = &out {
-            copy_binary = Some(start.binary);
-          }
-          let mut output = typed_output(out, keep_row);
-          if output.col_li.is_empty()
-            && let Some(columns) = fallback
-          {
-            (output.col_li, output.col_oid_li) = columns;
-          }
-          output
-        }
-        None => TypedQueryOutcome::default(),
-      });
-      // Release the borrowed output before advancing COPY. A stream error
-      // must still close both objects on the extended execution path.
-      if let (Some(binary), Ok(out)) = (copy_binary, &mut output) {
-        loop {
-          match self.session.next_copy_out(budget, &token).await {
-            Ok(CopyOutStep::Chunk(mut chunk)) => {
-              if keep_row {
-                if !binary && chunk.last() == Some(&b'\n') {
-                  chunk.pop();
-                }
-                out.row_li.push(vec![Some(chunk)]);
-              }
-            }
-            Ok(CopyOutStep::Done(tag)) => {
-              out.tag = tag;
-              break;
-            }
-            Err(err) => {
-              output = Err(err);
-              break;
-            }
+    let mut out = TypedQueryOutcome::default();
+    let _ = self
+      .execute_params_flat_with(sql, param_li, keep_row, |exec_out, fallback| {
+        let mut chunk = typed_output(exec_out, keep_row);
+        if out.col_li.is_empty() {
+          if chunk.col_li.is_empty() && keep_row && !fallback.is_empty() {
+            (out.col_li, out.col_oid_li) = fallback.iter().cloned().unzip();
+          } else {
+            out.col_li = chunk.col_li;
+            out.col_oid_li = chunk.col_oid_li;
           }
         }
-      }
-      if !param_li.is_empty() {
-        let _ = self.session.close_portal("").await;
-        let _ = self.session.close_stmt("").await;
-      }
-      output
-    })
-    .await
+        out.row_li.append(&mut chunk.row_li);
+        if !chunk.tag.is_empty() {
+          out.tag = chunk.tag;
+        }
+        out.suspended = chunk.suspended;
+        Ok::<(), ()>(())
+      })
+      .await?;
+    Ok(out)
   }
 }

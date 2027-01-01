@@ -198,6 +198,22 @@ pub struct EmailBundleBinding {
   pub max_send_per_call: u32,
 }
 
+/// In-process Valkey binding declared by a worker bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
+#[icode(default)]
+pub struct ValkeyBundleBinding {
+  /// Environment variable name (e.g. `VALKEY` or `CACHE`).
+  pub binding: String,
+  /// Logical database index (`0..16`).
+  pub db: u64,
+  /// Mandatory key prefix enforced on every command (empty allows all keys).
+  pub prefix: String,
+  /// Whether mutations are rejected.
+  pub read_only: bool,
+  /// Whether Lua scripting (`EVAL`, `EVALSHA`, `SCRIPT`) is permitted.
+  pub allow_script: bool,
+}
+
 const MAX_SECRET_KEY_LEN: usize = 128;
 
 /// Returns `true` when `raw` is a valid worker secret environment key (`[A-Za-z_][A-Za-z0-9_]*`, `<= 128` bytes).
@@ -249,6 +265,9 @@ pub struct BundleManifest {
   /// (key names only; values and ciphertexts are never persisted in manifests).
   #[icode(default)]
   pub secret_key_li: Vec<String>,
+  /// In-process Valkey bindings injected into `env.<VALKEY>` (appended last for `icode` compatibility).
+  #[icode(default)]
+  pub valkey_binding_li: Vec<ValkeyBundleBinding>,
 }
 
 impl BundleManifest {
@@ -344,6 +363,29 @@ impl BundleManifest {
             "empty email allow_domain entry",
           )));
         }
+      }
+    }
+
+    for vk in &self.valkey_binding_li {
+      if vk.binding.trim().is_empty() {
+        return Err(DeployErr::InvalidManifest(Box::from(
+          "empty valkey binding name",
+        )));
+      }
+      if vk.db >= 16 {
+        return Err(DeployErr::InvalidManifest(
+          format!("valkey db {} out of range 0..16", vk.db).into(),
+        ));
+      }
+      if vk.prefix.len() > 1024 {
+        return Err(DeployErr::InvalidManifest(Box::from(
+          "valkey prefix exceeds 1024 bytes",
+        )));
+      }
+      if !seen_bind.insert(vk.binding.as_str()) {
+        return Err(DeployErr::InvalidManifest(
+          format!("duplicate binding `{}`", vk.binding).into(),
+        ));
       }
     }
 
@@ -477,6 +519,18 @@ impl BundleManifest {
       hash_len(&mut h, secrets.len());
       for key in secrets {
         hash_len_bytes(&mut h, key.as_bytes());
+      }
+    }
+
+    if !self.valkey_binding_li.is_empty() {
+      let mut vks: Vec<&ValkeyBundleBinding> = self.valkey_binding_li.iter().collect();
+      vks.sort_by(|a, b| a.binding.cmp(&b.binding));
+      hash_len(&mut h, vks.len());
+      for vk in vks {
+        hash_len_bytes(&mut h, vk.binding.as_bytes());
+        h.update(&vk.db.to_le_bytes());
+        hash_len_bytes(&mut h, vk.prefix.as_bytes());
+        h.update(&[u8::from(vk.read_only), u8::from(vk.allow_script)]);
       }
     }
 

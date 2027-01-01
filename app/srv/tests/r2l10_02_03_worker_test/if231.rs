@@ -4,7 +4,7 @@ use std::rc::Rc;
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{
-  KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, ScanStatus, ShardFence, VersionedVal,
+  KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, ScanStatus, ShardFence, VersionedVal,
   WriteItem,
 };
 use anydb_spi_obj::{

@@ -5,6 +5,8 @@ mod generic;
 mod s3_event;
 #[cfg(feature = "role-sql")]
 mod sql;
+#[cfg(feature = "role-sql")]
+mod valkey;
 
 #[cfg(any(feature = "role-sql", feature = "mail_send"))]
 pub(crate) use self::gate::HostOpGuard;
@@ -13,7 +15,9 @@ pub use self::mail_raw::{TransientEmailRawGuard, TransientEmailRawStore};
 #[cfg(feature = "role-sql")]
 pub use self::sql::{ServerSqlBinding, ServerSqlTx, decode_rows};
 pub use self::{
-  gate::HostOpGate,
+  gate::{
+    CommitTicket, HostOpGate, NoObjHost, NoSqlHost, NoSqlTx, NoValkeyHost, ScopedBindingGate,
+  },
   generic::{GenericCoreFactory, GenericObjBinding, GenericWorkerHost, GenericWorkerdCore},
   s3_event::{S3_EVENT_PAYLOAD_MAGIC, S3_EVENT_PAYLOAD_VERSION, S3EventKind, S3EventPayload},
 };
@@ -164,13 +168,13 @@ mod sql_host {
   use anydb_mail_core::MailEmailBinding;
   use anydb_pg_engine::EngineCtx;
   use anydb_spi_kv::KvStore;
-  use anydb_spi_obj::ObjStore;
+  use anydb_spi_obj::{ObjStore, ObjStreamStore};
   use anydb_spi_tenant::{SessionIdentity, TenantPlaneSpi, TriggerCtx};
   use anydb_spi_type::{DatabaseId, EngineId, PrincipalId, TenantId};
   use anydb_spi_worker::{
     BucketBindingSpec, DbBindingSpec, EmailBinding, EmailBindingSpec, EmailBlobRef, FetchHost,
-    OutboundEmailReq, OutboundEmailRes, SocketHost, WorkerBundle, WorkerErr, WorkerHost, WorkerReq,
-    WorkerRes, WorkerResult,
+    OutboundEmailReq, OutboundEmailRes, SocketHost, ValkeyCmd, ValkeyHost, ValkeyValue,
+    WorkerBundle, WorkerErr, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
   };
   #[cfg(feature = "mail_send")]
   use anydb_tenant::ResourceRecord;
@@ -182,7 +186,10 @@ mod sql_host {
 
   #[cfg(feature = "mail_send")]
   use super::mail_raw::TransientEmailRawStore;
-  use super::{GenericObjBinding, GenericWorkerHost, HostOpGate, HostOpGuard, ServerSqlBinding};
+  use super::{
+    GenericObjBinding, GenericWorkerHost, HostOpGate, HostOpGuard, ServerSqlBinding,
+    sql::{clear_session_pool, register_scoped_gate},
+  };
   #[cfg(feature = "mail_send")]
   use crate::service::mail_email_binding;
 
@@ -190,6 +197,7 @@ mod sql_host {
   struct SqlBindings {
     tenant_id: TenantId,
     db: HashMap<Box<str>, DbBindingSpec>,
+    resolved_id: RefCell<HashMap<Box<str>, SessionIdentity>>,
     bucket_spec_li: Vec<BucketBindingSpec>,
     email: HashMap<Box<str>, EmailBindingSpec>,
   }
@@ -206,6 +214,14 @@ mod sql_host {
     #[cfg(feature = "mail_send")]
     transient_raw: TransientEmailRawStore,
     op_gate: Rc<HostOpGate>,
+  }
+
+  impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, P: TenantPlaneSpi + 'static>
+    Drop for ServerWorkerHost<B, O, P>
+  {
+    fn drop(&mut self) {
+      clear_session_pool(Rc::as_ptr(&self.op_gate) as usize);
+    }
   }
 
   /// Per-binding object handle returned by [`ServerWorkerHost::obj_binding`].
@@ -257,12 +273,14 @@ mod sql_host {
         bucket_binding_li,
         Rc::clone(&op_gate),
       )?;
+      register_scoped_gate(core.scoped_gate());
       let active_sql = init_tid.map(|tid| SqlBindings {
         tenant_id: tid,
         db: db_binding_li
           .iter()
           .map(|s| (s.binding.clone(), s.clone()))
           .collect(),
+        resolved_id: RefCell::new(HashMap::new()),
         bucket_spec_li: bucket_binding_li.to_vec(),
         email: HashMap::new(),
       });
@@ -274,6 +292,23 @@ mod sql_host {
         transient_raw: TransientEmailRawStore::default(),
         op_gate,
       })
+    }
+
+    /// Enables [`ObjStreamStore::put_stream`] backing on object bindings of this host.
+    #[must_use]
+    pub fn with_stream_store(mut self) -> Self
+    where
+      O: ObjStreamStore + Clone + 'static,
+    {
+      self.core = self.core.with_stream_store();
+      self
+    }
+
+    /// Borrows the unified per-core binding gate shared with the generic core host.
+    #[inline]
+    #[must_use]
+    pub fn scoped_gate(&self) -> &Rc<super::ScopedBindingGate<B>> {
+      self.core.scoped_gate()
     }
 
     /// Returns the count of bindings stored for the currently active bundle.
@@ -305,6 +340,7 @@ mod sql_host {
           .iter()
           .map(|s| (s.binding.clone(), s.clone()))
           .collect(),
+        resolved_id: RefCell::new(HashMap::new()),
         bucket_spec_li: bundle.bucket_binding_li.clone(),
         email: bundle
           .email_binding_li
@@ -312,18 +348,37 @@ mod sql_host {
           .map(|s| (s.binding.clone(), s.clone()))
           .collect(),
       };
+      clear_session_pool(Rc::as_ptr(&self.op_gate) as usize);
       *self.active_sql.borrow_mut() = Some(next_sql);
       Ok(())
     }
 
-    fn db_spec(&self, binding: &str) -> WorkerResult<DbBindingSpec> {
-      self
-        .active_sql
-        .borrow()
-        .as_ref()
-        .and_then(|b| b.db.get(binding))
-        .cloned()
-        .ok_or_else(|| WorkerErr::Db(format!("unknown db binding `{binding}`").into()))
+    fn binding_identity(&self, binding: &str) -> WorkerResult<(bool, SessionIdentity)> {
+      let spec = {
+        let active = self.active_sql.borrow();
+        let Some(bindings) = active.as_ref() else {
+          return Err(WorkerErr::Db(
+            format!("unknown db binding `{binding}`").into(),
+          ));
+        };
+        let Some(spec) = bindings.db.get(binding) else {
+          return Err(WorkerErr::Db(
+            format!("unknown db binding `{binding}`").into(),
+          ));
+        };
+        if let Some(identity) = bindings.resolved_id.borrow().get(binding) {
+          return Ok((spec.read_only, identity.clone()));
+        }
+        spec.clone()
+      };
+      let identity = self.resolve_identity(&spec)?;
+      if let Some(bindings) = self.active_sql.borrow().as_ref() {
+        bindings
+          .resolved_id
+          .borrow_mut()
+          .insert(Box::from(binding), identity.clone());
+      }
+      Ok((spec.read_only, identity))
     }
 
     fn resolve_identity(&self, spec: &DbBindingSpec) -> WorkerResult<SessionIdentity> {
@@ -521,15 +576,30 @@ mod sql_host {
     }
 
     fn sql_binding(&self, binding: &str) -> WorkerResult<Self::Sql<'_>> {
-      let spec = self.db_spec(binding)?;
-      let identity = self.resolve_identity(&spec)?;
+      let (read_only, identity) = self.binding_identity(binding)?;
       Ok(ServerSqlBinding {
         engine: Rc::clone(&self.engine),
         identity,
-        read_only: spec.read_only,
+        read_only,
         op_gate: Rc::clone(&self.op_gate),
         trigger_ctx: self.core.trigger_ctx(),
       })
+    }
+  }
+
+  impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static> ValkeyHost
+    for ServerWorkerHost<B, O, TenantPlane<B>>
+  {
+    async fn valkey_exec(&self, binding: &str, cmd: &ValkeyCmd) -> WorkerResult<ValkeyValue> {
+      self.core.valkey_exec(binding, cmd).await
+    }
+
+    async fn valkey_pipeline(
+      &self,
+      binding: &str,
+      cmd_li: &[ValkeyCmd],
+    ) -> WorkerResult<Vec<ValkeyValue>> {
+      self.core.valkey_pipeline(binding, cmd_li).await
     }
   }
 

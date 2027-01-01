@@ -71,7 +71,8 @@ impl<B: anydb_spi_kv::KvStore + Clone + 'static, O: ObjStore + Clone + 'static> 
     op_gate: Rc<HostOpGate>,
   ) -> anydb_spi_worker::WorkerResult<Self> {
     let host = Box::new(ServerWorkerHost::with_gate(engine, obj, &[], &[], op_gate)?);
-    let engine = WorkerdEngine::new_with_email(host.as_ref(), memory_budget, max_workers)?;
+    let engine =
+      WorkerdEngine::new_with_email_and_valkey(host.as_ref(), memory_budget, max_workers)?;
     Ok(Self {
       engine,
       _host: host,

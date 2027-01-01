@@ -54,6 +54,7 @@ fn make_bundle(tid: TenantId, idx: u64, with_email: bool) -> WorkerBundle {
       default_consistency: Default::default(),
     }],
     email_binding_li: email_li,
+    valkey_binding_li: Vec::new(),
     env_var_li: Vec::new(),
     quota: WorkerQuota::default(),
   }

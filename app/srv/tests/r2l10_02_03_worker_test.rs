@@ -33,6 +33,7 @@ pub(crate) fn bundle_with_buckets(
     db_binding_li: Vec::new(),
     bucket_binding_li,
     email_binding_li: Vec::new(),
+    valkey_binding_li: Vec::new(),
     env_var_li: Vec::new(),
     quota: WorkerQuota::default(),
   }
@@ -199,6 +200,7 @@ mod sql_tests {
         db_binding_li,
         bucket_binding_li: Vec::new(),
         email_binding_li: Vec::new(),
+        valkey_binding_li: Vec::new(),
         env_var_li: Vec::new(),
         quota: WorkerQuota::default(),
       })

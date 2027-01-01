@@ -115,6 +115,7 @@ fn load_bundle_from_obj<O: ObjStore>(
       })
       .collect(),
     email_binding_li: Vec::new(),
+    valkey_binding_li: Vec::new(),
     env_var_li: default_env_vars(),
     quota: WorkerQuota::default(),
   })
@@ -275,6 +276,7 @@ impl<O: ObjStore + Clone + 'static> OpsCertDemo<O> {
         env_var_li: Vec::new(),
         email_li: Vec::new(),
         secret_key_li: Vec::new(),
+        valkey_binding_li: Vec::new(),
       };
       io.block_on(Box::pin(deployer.deploy(
         manifest,

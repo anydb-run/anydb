@@ -1,4 +1,4 @@
-use core::{cell::Cell, time::Duration};
+use core::{cell::Cell, fmt, time::Duration};
 use std::{
   net::{SocketAddr, TcpListener},
   rc::Rc,
@@ -24,9 +24,11 @@ use anydb_spi_rel::{
 };
 use anydb_spi_tenant::{CapMask, SessionIdentity, sys_table_id};
 use anydb_spi_type::{
-  DatabaseId, DeadlineMs, EngineId, Epoch, KeyspaceId, PrincipalId, RowCodec, RowScratch, SchemaId,
-  TableId, TenantId,
+  DatabaseId, DeadlineMs, EngineId, Epoch, KeyspaceId, PrincipalId, RowScratch, SchemaId, TableId,
+  TenantId,
 };
+use anydb_spi_worker::{WorkerBundle, WorkerErr, WorkerResult};
+use anydb_srv::worker_host::{GenericWorkerHost, ServerWorkerHost};
 use anydb_tenant::{ERR_LOOP_DEPTH_EXCEEDED, TenantPlane};
 use hio::{Runtime, current_net_core, tcp::TcpStream};
 use hio_buf::WriteRentExt;
@@ -229,8 +231,8 @@ pub(super) fn decode_trigger_error_row(kv_key: &[u8], raw: &[u8]) -> TriggerErro
   TriggerErrorRecord::decode(&decoded).expect("TriggerErrorRecord")
 }
 
-pub(super) fn decode_trigger_error_row_buf(raw: &anydb_spi_rel::RowBuf) -> TriggerErrorRecord {
-  let key = anydb_spi_rel::static_row_aad_key(TriggerErrorRecord::TABLE, raw.shard(), raw.handle())
+pub(super) fn decode_trigger_error_row_buf(raw: anydb_spi_rel::RawRow<'_>) -> TriggerErrorRecord {
+  let key = anydb_spi_rel::static_row_aad_key(TriggerErrorRecord::TABLE, raw.shard, raw.handle)
     .expect("trigger error key");
   decode_trigger_error_row(&key, raw.val)
 }
@@ -588,4 +590,27 @@ impl ObjStore for CountingObjStore {
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     self.inner.fence_epoch(scope, epoch).await
   }
+}
+
+pub(super) trait PrepBundle {
+  fn prepare_bundle(&self, bundle: &WorkerBundle) -> WorkerResult<()>;
+}
+
+impl<B: KvStore + Clone + 'static> PrepBundle for GenericWorkerHost<B, MemObjStore> {
+  fn prepare_bundle(&self, bundle: &WorkerBundle) -> WorkerResult<()> {
+    GenericWorkerHost::prepare_bundle(self, bundle)
+  }
+}
+
+impl<B: KvStore + Clone + 'static> PrepBundle for ServerWorkerHost<B, MemObjStore, TenantPlane<B>> {
+  fn prepare_bundle(&self, bundle: &WorkerBundle) -> WorkerResult<()> {
+    ServerWorkerHost::prepare_bundle(self, bundle)
+  }
+}
+
+pub(super) fn assert_write_fault<T: fmt::Debug>(res: WorkerResult<T>) {
+  assert!(
+    matches!(&res, Err(WorkerErr::Db(msg)) if msg.contains("kv write fault")),
+    "expected kv write fault, got {res:?}"
+  );
 }
