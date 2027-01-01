@@ -130,6 +130,7 @@ mod pg_storage {
   use anydb_tenant::TenantPlane;
   use hio::Runtime;
   use hio_chan::mpmc;
+  use hio_exec::cold_pin;
 
   use crate::{
     common::{
@@ -316,166 +317,185 @@ mod pg_storage {
     engine.alter_role(&role).await.expect("set scram password");
   }
 
-  #[test]
-  fn query_only_sql_node_serves_remote_write_read_restart_and_binds_zero_disabled_ports() {
-    let dir = unique_dir("trim_query_storage");
-    let sock_path = dir.join("admin.sock");
-    let _ = fs::remove_file(&sock_path);
-    let peer_base = free_peer_block();
-    let admin_addr = free_addr();
-    let mut cfg = base_cfg();
-    cfg.conf_dir = dir.clone();
-    cfg.admin_listen = admin_addr;
-    cfg.admin_uds = Some(sock_path.clone());
-    cfg.engine.shared.data_dir = Some(dir.clone());
-    cfg.engine.shared.worker_core_cnt = 1;
-    cfg.engine.shared.node_id = Some(1);
-    cfg.node.enabled_role_li = vec![NodeRole::Obj, NodeRole::Kv, NodeRole::Consensus];
-    cfg.node.peer_listen = Some(peer_base);
-    cfg.node.cluster_id = Some(1);
-    cfg.node.shard_count = Some(1);
-    cfg.node.init_shard_li = Some(vec![0]);
-    cfg.node.s3_enabled = false;
-    cfg.node.dns_enabled = Some(false);
-    cfg.node.mail_enabled = Some(false);
-    disable_pg(&mut cfg);
-    let (stop_tx, stop_rx) = mpmc::null_async();
+  // Libtest defaults to a 2 MiB main-thread stack; run heavy engine/client setup on 8 MiB.
+  fn run_with_8m_stack<F>(name: &str, f: F)
+  where
+    F: FnOnce() + Send + 'static,
+  {
     let handle = ThreadBuilder::new()
       .stack_size(8 * 1024 * 1024)
-      .name(String::from("w28_query_storage"))
-      .spawn(move || run_generic_topology_until_unpinned(cfg, stop_rx))
-      .expect("spawn backing storage");
-    assert!(
-      wait_healthz(admin_addr, "HTTP/1.1 503", 240),
-      "backing storage must reject before admin UDS init"
-    );
-    send_uds_init(&sock_path);
-    let _ = fs::remove_file(&sock_path);
-    let ready = wait_ready_or_exit(admin_addr, &[], &handle);
-    if !ready && handle.is_finished() {
-      let early = handle.join().expect("backing storage join");
-      panic!("backing storage exited before readiness: {early:?}");
+      .name(name.to_owned())
+      .spawn(f)
+      .expect("spawn 8 MiB test thread");
+    if let Err(payload) = handle.join() {
+      std::panic::resume_unwind(payload);
     }
-    assert!(
-      ready,
-      "backing storage must become ready after admin UDS init"
-    );
-    let seed_dir = unique_dir("trim_query_seed");
-    {
-      let cli_cfg = remote_cli_cfg(&seed_dir, peer_base, free_addr(), 99);
-      let roles =
-        validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("seed roles");
-      Runtime::new().expect("rt seed").block_on(Box::pin(async {
-        let stop = Shutdown::new();
-        let (kv_opt, hs) = boot_node_kv(&cli_cfg, roles, 99, 0, None, &stop)
-          .await
-          .expect("remote kv for seeding");
-        let kv = kv_opt.expect("remote kv backend");
-        let plane = Rc::new(TenantPlane::new(kv.clone()).expect("tenant plane"));
-        let engine = Rc::new(
-          EngineCtx::from_backend_with_plane(
-            kv,
-            plane,
-            &AnyDbConfig {
-              shared: SharedEngineCfg {
-                node_id: Some(99),
-                ..SharedEngineCfg::default()
-              },
-              ..AnyDbConfig::default()
-            },
-          )
-          .expect("engine ctx"),
+  }
+
+  #[test]
+  fn query_only_sql_node_serves_remote_write_read_restart_and_binds_zero_disabled_ports() {
+    run_with_8m_stack("w28_query_only_test", || {
+      let dir = unique_dir("trim_query_storage");
+      let sock_path = dir.join("admin.sock");
+      let _ = fs::remove_file(&sock_path);
+      let peer_base = free_peer_block();
+      let admin_addr = free_addr();
+      let mut cfg = base_cfg();
+      cfg.conf_dir = dir.clone();
+      cfg.admin_listen = admin_addr;
+      cfg.admin_uds = Some(sock_path.clone());
+      cfg.engine.shared.data_dir = Some(dir.clone());
+      cfg.engine.shared.worker_core_cnt = 1;
+      cfg.engine.shared.node_id = Some(1);
+      cfg.node.enabled_role_li = vec![NodeRole::Obj, NodeRole::Kv, NodeRole::Consensus];
+      cfg.node.peer_listen = Some(peer_base);
+      cfg.node.cluster_id = Some(1);
+      cfg.node.shard_count = Some(1);
+      cfg.node.init_shard_li = Some(vec![0]);
+      cfg.node.s3_enabled = false;
+      cfg.node.dns_enabled = Some(false);
+      cfg.node.mail_enabled = Some(false);
+      disable_pg(&mut cfg);
+      let (stop_tx, stop_rx) = mpmc::null_async();
+      let handle = ThreadBuilder::new()
+        .stack_size(8 * 1024 * 1024)
+        .name(String::from("w28_query_storage"))
+        .spawn(move || run_generic_topology_until_unpinned(cfg, stop_rx))
+        .expect("spawn backing storage");
+      assert!(
+        wait_healthz(admin_addr, "HTTP/1.1 503", 240),
+        "backing storage must reject before admin UDS init"
+      );
+      send_uds_init(&sock_path);
+      let _ = fs::remove_file(&sock_path);
+      let ready = wait_ready_or_exit(admin_addr, &[], &handle);
+      if !ready && handle.is_finished() {
+        let early = handle.join().expect("backing storage join");
+        panic!("backing storage exited before readiness: {early:?}");
+      }
+      assert!(
+        ready,
+        "backing storage must become ready after admin UDS init"
+      );
+      let seed_dir = unique_dir("trim_query_seed");
+      {
+        let cli_cfg = remote_cli_cfg(&seed_dir, peer_base, free_addr(), 99);
+        let roles =
+          validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("seed roles");
+        Runtime::new()
+          .expect("rt seed")
+          .block_on(cold_pin(|| async {
+            let stop = Shutdown::new();
+            let (kv_opt, hs) = boot_node_kv(&cli_cfg, roles, 99, 0, None, &stop)
+              .await
+              .expect("remote kv for seeding");
+            let kv = kv_opt.expect("remote kv backend");
+            let plane = Rc::new(TenantPlane::new(kv.clone()).expect("tenant plane"));
+            let engine = Rc::new(
+              EngineCtx::from_backend_with_plane(
+                kv,
+                plane,
+                &AnyDbConfig {
+                  shared: SharedEngineCfg {
+                    node_id: Some(99),
+                    ..SharedEngineCfg::default()
+                  },
+                  ..AnyDbConfig::default()
+                },
+              )
+              .expect("engine ctx"),
+            );
+            cold_pin(|| seed_remote_default_pg(&engine)).await;
+            stop.trigger();
+            for h in hs {
+              let _ = h.await;
+            }
+          }));
+      }
+      let _ = fs::remove_dir_all(&seed_dir);
+      let qdir = unique_dir("trim_query_conf");
+      let pg_addr = free_addr();
+      let q_admin = free_addr();
+      let q_cfg = query_only_cfg(&qdir, pg_addr, q_admin, peer_base);
+      let s3_unused = q_cfg.node.s3_listen.expect("unused s3 listener address");
+      let (q_stop, q_rx) = mpmc::null_async();
+      let q_handle = ThreadBuilder::new()
+        .stack_size(8 * 1024 * 1024)
+        .name(String::from("w28_query_only_1"))
+        .spawn(move || run_topology_until_unpinned(q_cfg, q_rx))
+        .expect("spawn query-only SQL node");
+      let ready = wait_ready_or_exit(q_admin, &[], &q_handle);
+      if q_handle.is_finished() {
+        let early = q_handle.join().expect("query-only join");
+        panic!("query-only SQL node exited before readiness: {early:?}");
+      }
+      assert!(ready, "query-only SQL node must become ready");
+      assert!(
+        !qdir.join("obj-core-0").exists() && !qdir.join("cache-core-0").exists(),
+        "query-only SQL node must open zero local disk stores"
+      );
+      assert_tcp_refused(&[s3_unused]);
+      let rt = Runtime::new().expect("rt sql");
+      rt.block_on(cold_pin(|| async {
+        pg_exec(
+          pg_addr.port(),
+          &[
+            "CREATE TABLE trimmed_items (id INT PRIMARY KEY, val TEXT)",
+            "INSERT INTO trimmed_items VALUES (1, 'persisted')",
+          ],
+        )
+        .await;
+        assert_eq!(
+          pg_first_val(pg_addr.port(), "SELECT val FROM trimmed_items ORDER BY id").await,
+          b"persisted".to_vec()
         );
-        seed_remote_default_pg(&engine).await;
-        stop.trigger();
-        for h in hs {
-          let _ = h.await;
-        }
       }));
-    }
-    let _ = fs::remove_dir_all(&seed_dir);
-    let qdir = unique_dir("trim_query_conf");
-    let pg_addr = free_addr();
-    let q_admin = free_addr();
-    let q_cfg = query_only_cfg(&qdir, pg_addr, q_admin, peer_base);
-    let s3_unused = q_cfg.node.s3_listen.expect("unused s3 listener address");
-    let (q_stop, q_rx) = mpmc::null_async();
-    let q_handle = ThreadBuilder::new()
-      .stack_size(8 * 1024 * 1024)
-      .name(String::from("w28_query_only_1"))
-      .spawn(move || run_topology_until_unpinned(q_cfg, q_rx))
-      .expect("spawn query-only SQL node");
-    let ready = wait_ready_or_exit(q_admin, &[], &q_handle);
-    if q_handle.is_finished() {
-      let early = q_handle.join().expect("query-only join");
-      panic!("query-only SQL node exited before readiness: {early:?}");
-    }
-    assert!(ready, "query-only SQL node must become ready");
-    assert!(
-      !qdir.join("obj-core-0").exists() && !qdir.join("cache-core-0").exists(),
-      "query-only SQL node must open zero local disk stores"
-    );
-    assert_tcp_refused(&[s3_unused]);
-    let rt = Runtime::new().expect("rt sql");
-    rt.block_on(Box::pin(async {
-      pg_exec(
-        pg_addr.port(),
-        &[
-          "CREATE TABLE trimmed_items (id INT PRIMARY KEY, val TEXT)",
-          "INSERT INTO trimmed_items VALUES (1, 'persisted')",
-        ],
-      )
-      .await;
-      assert_eq!(
-        pg_first_val(pg_addr.port(), "SELECT val FROM trimmed_items ORDER BY id").await,
-        b"persisted".to_vec()
+      drop(q_stop);
+      q_handle
+        .join()
+        .expect("query-only join")
+        .expect("clean query-only shutdown");
+      let pg_addr2 = free_addr();
+      let q_admin2 = free_addr();
+      let q_cfg2 = query_only_cfg(&qdir, pg_addr2, q_admin2, peer_base);
+      let s3_unused2 = q_cfg2.node.s3_listen.expect("unused s3 listener address");
+      let (q_stop2, q_rx2) = mpmc::null_async();
+      let q_handle2 = ThreadBuilder::new()
+        .stack_size(8 * 1024 * 1024)
+        .name(String::from("w28_query_only_2"))
+        .spawn(move || run_topology_until_unpinned(q_cfg2, q_rx2))
+        .expect("spawn restarted query-only SQL node");
+      let ready2 = wait_ready_or_exit(q_admin2, &[], &q_handle2);
+      if q_handle2.is_finished() {
+        let early = q_handle2.join().expect("restarted query-only join");
+        panic!("restarted query-only SQL node exited before readiness: {early:?}");
+      }
+      assert!(ready2, "restarted query-only SQL node must become ready");
+      assert!(
+        !qdir.join("obj-core-0").exists() && !qdir.join("cache-core-0").exists(),
+        "restarted query-only SQL node must open zero local disk stores"
       );
-    }));
-    drop(q_stop);
-    q_handle
-      .join()
-      .expect("query-only join")
-      .expect("clean query-only shutdown");
-    let pg_addr2 = free_addr();
-    let q_admin2 = free_addr();
-    let q_cfg2 = query_only_cfg(&qdir, pg_addr2, q_admin2, peer_base);
-    let s3_unused2 = q_cfg2.node.s3_listen.expect("unused s3 listener address");
-    let (q_stop2, q_rx2) = mpmc::null_async();
-    let q_handle2 = ThreadBuilder::new()
-      .stack_size(8 * 1024 * 1024)
-      .name(String::from("w28_query_only_2"))
-      .spawn(move || run_topology_until_unpinned(q_cfg2, q_rx2))
-      .expect("spawn restarted query-only SQL node");
-    let ready2 = wait_ready_or_exit(q_admin2, &[], &q_handle2);
-    if q_handle2.is_finished() {
-      let early = q_handle2.join().expect("restarted query-only join");
-      panic!("restarted query-only SQL node exited before readiness: {early:?}");
-    }
-    assert!(ready2, "restarted query-only SQL node must become ready");
-    assert!(
-      !qdir.join("obj-core-0").exists() && !qdir.join("cache-core-0").exists(),
-      "restarted query-only SQL node must open zero local disk stores"
-    );
-    assert_tcp_refused(&[s3_unused2]);
-    rt.block_on(Box::pin(async {
-      assert_eq!(
-        pg_first_val(pg_addr2.port(), "SELECT val FROM trimmed_items ORDER BY id").await,
-        b"persisted".to_vec()
-      );
-    }));
-    drop(q_stop2);
-    q_handle2
-      .join()
-      .expect("restarted query-only join")
-      .expect("clean restarted query-only shutdown");
-    drop(stop_tx);
-    handle
-      .join()
-      .expect("backing storage join")
-      .expect("clean backing storage shutdown");
-    let _ = fs::remove_file(&sock_path);
-    let _ = fs::remove_dir_all(&dir);
-    let _ = fs::remove_dir_all(&qdir);
+      assert_tcp_refused(&[s3_unused2]);
+      rt.block_on(cold_pin(|| async {
+        assert_eq!(
+          pg_first_val(pg_addr2.port(), "SELECT val FROM trimmed_items ORDER BY id").await,
+          b"persisted".to_vec()
+        );
+      }));
+      drop(q_stop2);
+      q_handle2
+        .join()
+        .expect("restarted query-only join")
+        .expect("clean restarted query-only shutdown");
+      drop(stop_tx);
+      handle
+        .join()
+        .expect("backing storage join")
+        .expect("clean backing storage shutdown");
+      let _ = fs::remove_file(&sock_path);
+      let _ = fs::remove_dir_all(&dir);
+      let _ = fs::remove_dir_all(&qdir);
+    });
   }
 
   #[cfg(all(feature = "role-s3", feature = "role-compact"))]
@@ -496,10 +516,11 @@ mod pg_storage {
     use clap_args::clap::Command;
     use hio::Runtime;
     use hio_chan::mpmc;
+    use hio_exec::cold_pin;
 
     use super::{
       assert_tcp_refused, free_addr, free_peer_block, pg_exec, pg_first_val, remote_cli_cfg,
-      seed_remote_default_pg, wait_healthz, wait_ready_or_exit,
+      run_with_8m_stack, seed_remote_default_pg, wait_healthz, wait_ready_or_exit,
     };
     use crate::common::{send_uds_init, unique_dir};
     fn write_nt(dir: &Path, name: &str, body: &str) {
@@ -557,197 +578,201 @@ mod pg_storage {
       let cli_cfg = remote_cli_cfg(conf_dir, peer_base, free_addr(), 99);
       let roles =
         validate_node_roles(&cli_cfg, CompiledRoleMask::current(), &[]).expect("seed roles");
-      Runtime::new().expect("rt seed").block_on(Box::pin(async {
-        let stop = Shutdown::new();
-        let (kv_opt, hs) = boot_node_kv(&cli_cfg, roles, 99, 0, None, &stop)
-          .await
-          .expect("remote kv for seeding");
-        let kv = kv_opt.expect("remote kv backend");
-        let plane = Rc::new(TenantPlane::new(kv.clone()).expect("tenant plane"));
-        let engine = Rc::new(
-          EngineCtx::from_backend_with_plane(
-            kv,
-            Rc::clone(&plane),
-            &AnyDbConfig {
-              shared: SharedEngineCfg {
-                node_id: Some(99),
-                ..SharedEngineCfg::default()
+      Runtime::new()
+        .expect("rt seed")
+        .block_on(cold_pin(|| async {
+          let stop = Shutdown::new();
+          let (kv_opt, hs) = boot_node_kv(&cli_cfg, roles, 99, 0, None, &stop)
+            .await
+            .expect("remote kv for seeding");
+          let kv = kv_opt.expect("remote kv backend");
+          let plane = Rc::new(TenantPlane::new(kv.clone()).expect("tenant plane"));
+          let engine = Rc::new(
+            EngineCtx::from_backend_with_plane(
+              kv,
+              Rc::clone(&plane),
+              &AnyDbConfig {
+                shared: SharedEngineCfg {
+                  node_id: Some(99),
+                  ..SharedEngineCfg::default()
+                },
+                ..AnyDbConfig::default()
               },
-              ..AnyDbConfig::default()
-            },
-          )
-          .expect("engine ctx"),
-        );
-        seed_remote_default_pg(&engine).await;
-        let meta = plane
-          .create_tenant(TenantId::ROOT, TenantId::ROOT, "w28", Some("w28"))
-          .await
-          .expect("create s3 tenant");
-        let tid = TenantId::new(meta.tenant_id).expect("tenant id");
-        let admin = AuthSession {
-          tenant_id: tid,
-          principal_id: PrincipalId::new(1).expect("principal id"),
-          engine_id: EngineId::S3,
-          cap_mask: CapMask::ALL,
-          trigger_ctx: TriggerCtx::new(0),
-          is_system: false,
-        };
-        let principal = plane
-          .create_principal(
-            &admin,
-            "w28-rw",
-            CapMask::from_raw(CAP_S3_READ | CAP_S3_WRITE),
-          )
-          .await
-          .expect("s3 principal");
-        let secret: &[u8] = b"w28-s3-secret";
-        let (ak, _) = provision_s3_credential(&*plane, &admin, principal.principal_id, secret)
-          .await
-          .expect("s3 credential");
-        stop.trigger();
-        for h in hs {
-          let _ = h.await;
-        }
-        (ak, secret.to_vec())
-      }))
+            )
+            .expect("engine ctx"),
+          );
+          cold_pin(|| seed_remote_default_pg(&engine)).await;
+          let meta = plane
+            .create_tenant(TenantId::ROOT, TenantId::ROOT, "w28", Some("w28"))
+            .await
+            .expect("create s3 tenant");
+          let tid = TenantId::new(meta.tenant_id).expect("tenant id");
+          let admin = AuthSession {
+            tenant_id: tid,
+            principal_id: PrincipalId::new(1).expect("principal id"),
+            engine_id: EngineId::S3,
+            cap_mask: CapMask::ALL,
+            trigger_ctx: TriggerCtx::new(0),
+            is_system: false,
+          };
+          let principal = plane
+            .create_principal(
+              &admin,
+              "w28-rw",
+              CapMask::from_raw(CAP_S3_READ | CAP_S3_WRITE),
+            )
+            .await
+            .expect("s3 principal");
+          let secret: &[u8] = b"w28-s3-secret";
+          let (ak, _) = provision_s3_credential(&*plane, &admin, principal.principal_id, secret)
+            .await
+            .expect("s3 credential");
+          stop.trigger();
+          for h in hs {
+            let _ = h.await;
+          }
+          (ak, secret.to_vec())
+        }))
     }
 
     #[test]
     fn colocated_multi_file_all_roles_boot_gates_read_write_and_reopens() {
-      use crate::s3_gateway::s3_sigv4_call;
+      run_with_8m_stack("w28_colocated_test", || {
+        use crate::s3_gateway::s3_sigv4_call;
 
-      let dir = unique_dir("trim_colocated");
-      let data_dir = dir.join("data");
-      fs::create_dir_all(&data_dir).expect("create colocated data dir");
-      let sock_path = dir.join("admin.sock");
-      let _ = fs::remove_file(&sock_path);
-      let peer_base = free_peer_block();
-      let (admin_addr, pg_addr, s3_addr) = (free_addr(), free_addr(), free_addr());
-      write_colocated_conf(ColocatedConf {
-        dir: &dir,
-        data_dir: &data_dir,
-        admin_uds: Some(&sock_path),
-        admin_addr,
-        peer_base,
-        pg_addr,
-        s3_addr,
-      });
-      let matches = configure_cmd(Command::new("anydbd"))
-        .try_get_matches_from(["anydbd"])
-        .expect("default matches");
-      let cfg = build_cfg_from_dir_with_mask(&matches, &dir, CompiledRoleMask::current())
-        .expect("build colocated multi-file daemon cfg");
-      assert_eq!(cfg.admin_uds.as_deref(), Some(sock_path.as_path()));
-      let (stop_tx, stop_rx) = mpmc::null_async();
-      let handle = ThreadBuilder::new()
-        .stack_size(8 * 1024 * 1024)
-        .name(String::from("w28_colocated"))
-        .spawn(move || run_topology_until_unpinned(cfg, stop_rx))
-        .expect("spawn colocated node");
-      assert!(
-        wait_healthz(admin_addr, "HTTP/1.1 503", 240),
-        "colocated node must reject before admin UDS init"
-      );
-      assert_tcp_refused(&[pg_addr, s3_addr]);
-      send_uds_init(&sock_path);
-      let ready = wait_ready_or_exit(admin_addr, &[pg_addr, s3_addr], &handle);
-      if handle.is_finished() {
-        let early = handle.join().expect("colocated join");
-        panic!("colocated node exited before readiness: {early:?}");
-      }
-      assert!(ready, "colocated node did not become ready after UDS init");
-      let (ak, sk) = seed_remote_pg_and_s3(&dir, peer_base);
-      let rt = Runtime::new().expect("rt sql");
-      rt.block_on(Box::pin(async {
-        pg_exec(
-          pg_addr.port(),
-          &[
-            "CREATE TABLE colocated_items (id INT PRIMARY KEY, val TEXT)",
-            "INSERT INTO colocated_items VALUES (1, 'colocated')",
-          ],
-        )
-        .await;
-        assert_eq!(
-          pg_first_val(
-            pg_addr.port(),
-            "SELECT val FROM colocated_items ORDER BY id"
-          )
-          .await,
-          b"colocated".to_vec()
-        );
-      }));
-      assert_eq!(
-        s3_sigv4_call(s3_addr, "PUT", "/colocated-bucket", &ak, &sk, b"").0,
-        200
-      );
-      assert_eq!(
-        s3_sigv4_call(
+        let dir = unique_dir("trim_colocated");
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).expect("create colocated data dir");
+        let sock_path = dir.join("admin.sock");
+        let _ = fs::remove_file(&sock_path);
+        let peer_base = free_peer_block();
+        let (admin_addr, pg_addr, s3_addr) = (free_addr(), free_addr(), free_addr());
+        write_colocated_conf(ColocatedConf {
+          dir: &dir,
+          data_dir: &data_dir,
+          admin_uds: Some(&sock_path),
+          admin_addr,
+          peer_base,
+          pg_addr,
           s3_addr,
-          "PUT",
-          "/colocated-bucket/obj.txt",
-          &ak,
-          &sk,
-          b"colocated-object"
-        )
-        .0,
-        200
-      );
-      assert_eq!(
-        s3_sigv4_call(s3_addr, "GET", "/colocated-bucket/obj.txt", &ak, &sk, b""),
-        (200, String::from("colocated-object"))
-      );
-      drop(stop_tx);
-      handle
-        .join()
-        .expect("colocated join")
-        .expect("clean colocated shutdown");
-      let _ = fs::remove_file(&sock_path);
-      let (admin_addr2, pg_addr2, s3_addr2) = (free_addr(), free_addr(), free_addr());
-      write_colocated_conf(ColocatedConf {
-        dir: &dir,
-        data_dir: &data_dir,
-        admin_uds: None,
-        admin_addr: admin_addr2,
-        peer_base: free_peer_block(),
-        pg_addr: pg_addr2,
-        s3_addr: s3_addr2,
-      });
-      let cfg2 = build_cfg_from_dir_with_mask(&matches, &dir, CompiledRoleMask::current())
-        .expect("build colocated reopen daemon cfg");
-      assert!(cfg2.admin_uds.is_none());
-      let (stop_tx2, stop_rx2) = mpmc::null_async();
-      let handle2 = ThreadBuilder::new()
-        .stack_size(8 * 1024 * 1024)
-        .name(String::from("w28_colocated_reopen"))
-        .spawn(move || run_topology_until_unpinned(cfg2, stop_rx2))
-        .expect("spawn reopened colocated node");
-      let ready2 = wait_ready_or_exit(admin_addr2, &[pg_addr2, s3_addr2], &handle2);
-      if handle2.is_finished() {
-        let early = handle2.join().expect("reopened colocated join");
-        panic!("reopened colocated node exited before readiness: {early:?}");
-      }
-      assert!(ready2, "reopened colocated node did not become ready");
-      rt.block_on(Box::pin(async {
-        assert_eq!(
-          pg_first_val(
-            pg_addr2.port(),
-            "SELECT val FROM colocated_items ORDER BY id"
-          )
-          .await,
-          b"colocated".to_vec()
+        });
+        let matches = configure_cmd(Command::new("anydbd"))
+          .try_get_matches_from(["anydbd"])
+          .expect("default matches");
+        let cfg = build_cfg_from_dir_with_mask(&matches, &dir, CompiledRoleMask::current())
+          .expect("build colocated multi-file daemon cfg");
+        assert_eq!(cfg.admin_uds.as_deref(), Some(sock_path.as_path()));
+        let (stop_tx, stop_rx) = mpmc::null_async();
+        let handle = ThreadBuilder::new()
+          .stack_size(8 * 1024 * 1024)
+          .name(String::from("w28_colocated"))
+          .spawn(move || run_topology_until_unpinned(cfg, stop_rx))
+          .expect("spawn colocated node");
+        assert!(
+          wait_healthz(admin_addr, "HTTP/1.1 503", 240),
+          "colocated node must reject before admin UDS init"
         );
-      }));
-      assert_eq!(
-        s3_sigv4_call(s3_addr2, "GET", "/colocated-bucket/obj.txt", &ak, &sk, b""),
-        (200, String::from("colocated-object"))
-      );
-      drop(stop_tx2);
-      handle2
-        .join()
-        .expect("reopened colocated join")
-        .expect("clean reopened colocated shutdown");
-      let _ = fs::remove_file(&sock_path);
-      let _ = fs::remove_dir_all(&dir);
+        assert_tcp_refused(&[pg_addr, s3_addr]);
+        send_uds_init(&sock_path);
+        let ready = wait_ready_or_exit(admin_addr, &[pg_addr, s3_addr], &handle);
+        if handle.is_finished() {
+          let early = handle.join().expect("colocated join");
+          panic!("colocated node exited before readiness: {early:?}");
+        }
+        assert!(ready, "colocated node did not become ready after UDS init");
+        let (ak, sk) = seed_remote_pg_and_s3(&dir, peer_base);
+        let rt = Runtime::new().expect("rt sql");
+        rt.block_on(cold_pin(|| async {
+          pg_exec(
+            pg_addr.port(),
+            &[
+              "CREATE TABLE colocated_items (id INT PRIMARY KEY, val TEXT)",
+              "INSERT INTO colocated_items VALUES (1, 'colocated')",
+            ],
+          )
+          .await;
+          assert_eq!(
+            pg_first_val(
+              pg_addr.port(),
+              "SELECT val FROM colocated_items ORDER BY id"
+            )
+            .await,
+            b"colocated".to_vec()
+          );
+        }));
+        assert_eq!(
+          s3_sigv4_call(s3_addr, "PUT", "/colocated-bucket", &ak, &sk, b"").0,
+          200
+        );
+        assert_eq!(
+          s3_sigv4_call(
+            s3_addr,
+            "PUT",
+            "/colocated-bucket/obj.txt",
+            &ak,
+            &sk,
+            b"colocated-object"
+          )
+          .0,
+          200
+        );
+        assert_eq!(
+          s3_sigv4_call(s3_addr, "GET", "/colocated-bucket/obj.txt", &ak, &sk, b""),
+          (200, String::from("colocated-object"))
+        );
+        drop(stop_tx);
+        handle
+          .join()
+          .expect("colocated join")
+          .expect("clean colocated shutdown");
+        let _ = fs::remove_file(&sock_path);
+        let (admin_addr2, pg_addr2, s3_addr2) = (free_addr(), free_addr(), free_addr());
+        write_colocated_conf(ColocatedConf {
+          dir: &dir,
+          data_dir: &data_dir,
+          admin_uds: None,
+          admin_addr: admin_addr2,
+          peer_base: free_peer_block(),
+          pg_addr: pg_addr2,
+          s3_addr: s3_addr2,
+        });
+        let cfg2 = build_cfg_from_dir_with_mask(&matches, &dir, CompiledRoleMask::current())
+          .expect("build colocated reopen daemon cfg");
+        assert!(cfg2.admin_uds.is_none());
+        let (stop_tx2, stop_rx2) = mpmc::null_async();
+        let handle2 = ThreadBuilder::new()
+          .stack_size(8 * 1024 * 1024)
+          .name(String::from("w28_colocated_reopen"))
+          .spawn(move || run_topology_until_unpinned(cfg2, stop_rx2))
+          .expect("spawn reopened colocated node");
+        let ready2 = wait_ready_or_exit(admin_addr2, &[pg_addr2, s3_addr2], &handle2);
+        if handle2.is_finished() {
+          let early = handle2.join().expect("reopened colocated join");
+          panic!("reopened colocated node exited before readiness: {early:?}");
+        }
+        assert!(ready2, "reopened colocated node did not become ready");
+        rt.block_on(cold_pin(|| async {
+          assert_eq!(
+            pg_first_val(
+              pg_addr2.port(),
+              "SELECT val FROM colocated_items ORDER BY id"
+            )
+            .await,
+            b"colocated".to_vec()
+          );
+        }));
+        assert_eq!(
+          s3_sigv4_call(s3_addr2, "GET", "/colocated-bucket/obj.txt", &ak, &sk, b""),
+          (200, String::from("colocated-object"))
+        );
+        drop(stop_tx2);
+        handle2
+          .join()
+          .expect("reopened colocated join")
+          .expect("clean reopened colocated shutdown");
+        let _ = fs::remove_file(&sock_path);
+        let _ = fs::remove_dir_all(&dir);
+      });
     }
   }
 }
