@@ -4,6 +4,7 @@ use core::cell::Cell;
 use std::rc::Rc;
 
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
+use anydb_obj_s3::key::OBJ_PREFIX;
 use anydb_spi_kv::{
   CdcCursor, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn,
   LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
@@ -36,6 +37,15 @@ impl CountKv {
   /// Total KV pairs returned by `scan` calls observed by this wrapper.
   pub(crate) fn scan_pair_cnt(&self) -> u64 {
     self.scan_pair.get()
+  }
+
+  fn record_scan(&self, range: &KeyRange, pair_cnt: usize) {
+    if range.start.starts_with(&[OBJ_PREFIX]) {
+      self.scan_call.set(self.scan_call.get().saturating_add(1));
+      self
+        .scan_pair
+        .set(self.scan_pair.get().saturating_add(pair_cnt as u64));
+    }
   }
 }
 
@@ -166,10 +176,7 @@ impl KvStore for CountKv {
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     let pair_li = self.inner.scan(range, read_ts, deadline).await?;
-    self.scan_call.set(self.scan_call.get().saturating_add(1));
-    self
-      .scan_pair
-      .set(self.scan_pair.get().saturating_add(pair_li.len() as u64));
+    self.record_scan(range, pair_li.len());
     Ok(pair_li)
   }
 
@@ -181,10 +188,7 @@ impl KvStore for CountKv {
     deadline: Option<DeadlineMs>,
   ) -> KvResult<ScanStatus> {
     let status = self.inner.scan_into(range, read_ts, out, deadline).await?;
-    self.scan_call.set(self.scan_call.get().saturating_add(1));
-    self
-      .scan_pair
-      .set(self.scan_pair.get().saturating_add(out.len() as u64));
+    self.record_scan(range, out.len());
     Ok(status)
   }
 
