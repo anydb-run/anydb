@@ -4,7 +4,7 @@ use core::cell::RefCell;
 
 use anydb_base::{DatabaseId, OrgId, UserId};
 use anydb_spi_kv::KvStore;
-use anydb_spi_type::EngineId;
+use anydb_spi_type::{EngineId, ResourceId};
 use anydb_spi_worker::{
   BindingScope, ValkeyBindingSpec, ValkeyCmd, ValkeyValue, WorkerErr, WorkerResult,
 };
@@ -16,7 +16,7 @@ use anydb_valkey_engine::{
   resolve_active_gen,
 };
 use hio_buf::LocalBufMut;
-use hio_sync::AbortToken;
+use hio_sync::AbortSource;
 use ihash::{HashMap, HashMapExt};
 
 use super::gate::ScopedBindingGate;
@@ -139,8 +139,14 @@ async fn resolve_resource_mode<B: KvStore + Clone + 'static>(
   spec: &ValkeyBindingSpec,
 ) -> WorkerResult<(u64, bool)> {
   let plane = gate.plane();
-  let resource_id = match plane.valkey_resource(spec.tenant_id).await {
-    Ok(Some(rid)) => rid.get(),
+  let resource_id = match plane
+    .resource_by_name(spec.tenant_id, "valkey", EngineId::VALKEY.get(), "default")
+    .await
+  {
+    Ok(Some(rec)) => match ResourceId::new(rec.resource_id) {
+      Some(rid) => rid.get(),
+      None => return Ok((1, false)),
+    },
     Ok(None) | Err(TenantErr::NotFound) => return Ok((1, false)),
     Err(err) => return Err(WorkerErr::Db(err.to_string().into())),
   };
@@ -201,12 +207,13 @@ pub(crate) async fn exec_valkey_pipeline<B: KvStore + Clone + 'static>(
     }
   };
   let argv_refs: Vec<&[Vec<u8>]> = cmd_li.iter().map(|cmd| cmd.arg_li.as_slice()).collect();
-  let mut buf = LocalBufMut::with_capacity(256);
+  let mut buf = LocalBufMut::with_cap(256);
   let mut sink = ReplySink {
     out: &mut buf,
     max_output: MAX_VALKEY_OUTPUT_BYTES,
   };
-  let abort = AbortToken::new();
+  let abort_src = AbortSource::new();
+  let abort = abort_src.token();
   let outcome = session
     .exec_argv_batch(store, &state.meter, &argv_refs, &mut sink, &abort)
     .await

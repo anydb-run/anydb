@@ -202,6 +202,14 @@ mod sql_host {
     email: HashMap<Box<str>, EmailBindingSpec>,
   }
 
+  struct SessionPoolDrop(Rc<HostOpGate>);
+
+  impl Drop for SessionPoolDrop {
+    fn drop(&mut self) {
+      clear_session_pool(Rc::as_ptr(&self.0) as usize);
+    }
+  }
+
   /// Per-core `!Send` host used by one server worker runtime.
   pub struct ServerWorkerHost<
     B: KvStore + Clone + 'static,
@@ -214,14 +222,7 @@ mod sql_host {
     #[cfg(feature = "mail_send")]
     transient_raw: TransientEmailRawStore,
     op_gate: Rc<HostOpGate>,
-  }
-
-  impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, P: TenantPlaneSpi + 'static>
-    Drop for ServerWorkerHost<B, O, P>
-  {
-    fn drop(&mut self) {
-      clear_session_pool(Rc::as_ptr(&self.op_gate) as usize);
-    }
+    _pool_drop: SessionPoolDrop,
   }
 
   /// Per-binding object handle returned by [`ServerWorkerHost::obj_binding`].
@@ -284,6 +285,7 @@ mod sql_host {
         bucket_spec_li: bucket_binding_li.to_vec(),
         email: HashMap::new(),
       });
+      let pool_drop = SessionPoolDrop(Rc::clone(&op_gate));
       Ok(Self {
         engine,
         core,
@@ -291,6 +293,7 @@ mod sql_host {
         #[cfg(feature = "mail_send")]
         transient_raw: TransientEmailRawStore::default(),
         op_gate,
+        _pool_drop: pool_drop,
       })
     }
 

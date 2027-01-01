@@ -368,7 +368,7 @@ impl SqlFlatSink for SqlFlatResSink {
     self
       .cur
       .row_li
-      .push(row.iter().map(|&d| d.into_owned()).collect());
+      .push(row.iter().map(Datum::to_owned).collect());
     Ok(())
   }
 
@@ -624,7 +624,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> ServerSqlBinding
     let id = &self.identity;
     let (lease, ctx) = match take_scoped_gate::<B>(&self.op_gate) {
       Some(gate) => {
-        let scope = BindingScope::new(&id.db_name, id.tenant_id, self.read_only);
+        let scope = BindingScope::new(id.db_name.clone(), id.tenant_id, self.read_only);
         let ticket = gate.enter_scope(&scope, EngineId::PG, false).await?;
         let tc = ticket.trigger_ctx();
         let c = if tc.trace_id != 0 {
@@ -744,7 +744,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlHost for Serv
       cur: SqlRes::default(),
       batch: true,
     };
-    let it = stmt_li.iter().map(|s| (s.sql.as_str(), encode_stmt(s)));
+    let it = stmt_li.iter().map(|s| (&*s.sql, encode_stmt(s)));
     self.run_batch_iter(stmt_li.len(), it, &mut sink).await?;
     Ok(sink.out)
   }

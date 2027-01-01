@@ -620,13 +620,19 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
     else {
       return Ok(None);
     };
-    let src_cell = Rc::new(RefCell::new(src));
+    let src_slot = Rc::new(RefCell::new(Some(src)));
     let res = self
       .put_stream_with_fields(key, cond, fields, || {
-        let src_cell = Rc::clone(&src_cell);
+        let src_slot = Rc::clone(&src_slot);
         async move {
-          let mut guard = src_cell.borrow_mut();
-          let chunk = guard.next_chunk().await?;
+          let Some(s) = src_slot.borrow_mut().take() else {
+            return Err(WorkerErr::Obj(Box::from(
+              "concurrent put_stream chunk read",
+            )));
+          };
+          let res = s.next_chunk().await;
+          *src_slot.borrow_mut() = Some(s);
+          let chunk = res?;
           Ok((!chunk.is_empty()).then_some(chunk))
         }
       })

@@ -32,7 +32,7 @@ pub use super::gate::{NoSqlHost, NoSqlTx};
 #[cfg(feature = "role-sql")]
 use super::valkey::{ValkeyCoreState, exec_valkey_pipeline};
 use super::{
-  gate::{HostOpGate, HostOpGuard, ScopedBindingGate},
+  gate::{HostOpGate, HostOpGuard, ScopedBindingGate, no_sql},
   s3_event::S3EventPayload,
 };
 use crate::{

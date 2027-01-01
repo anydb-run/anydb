@@ -95,7 +95,10 @@ fn read_only_error(engine: EngineId, binding: &str) -> WorkerErr {
 }
 
 fn gate_blocked_error(engine: EngineId, tenant_id: TenantId) -> WorkerErr {
-  let msg = format!("tenant {tenant_id} blocked for engine {}", engine.as_str());
+  let msg = format!(
+    "tenant {tenant_id} blocked for engine {}",
+    engine.as_str().unwrap_or("<none>")
+  );
   if engine == EngineId::S3 {
     WorkerErr::Obj(msg.into())
   } else {
@@ -316,7 +319,7 @@ impl<B: KvStore + Clone + 'static> ScopedBindingGate<B> {
 /// Placeholder SQL transaction returned when `role-sql` is disabled.
 pub struct NoSqlTx;
 
-fn no_sql<T>() -> WorkerResult<T> {
+pub(super) fn no_sql<T>() -> WorkerResult<T> {
   Err(WorkerErr::Db(Box::from("sql binding requires role-sql")))
 }
 

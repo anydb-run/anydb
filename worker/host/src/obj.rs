@@ -326,7 +326,10 @@ impl<S: ObjStreamStore + 'static> ObjStreamOps for S {
       <Self as ObjStreamStore>::put_stream(self, init, || {
         let reader = Rc::clone(&reader);
         async move {
-          let fut = (reader.borrow_mut())();
+          let fut = {
+            let mut guard = reader.borrow_mut();
+            guard()
+          };
           fut.await
         }
       })
