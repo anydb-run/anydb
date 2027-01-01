@@ -48,14 +48,7 @@ where
   DirectFileDuplicate<O>: DirectFileBody,
 {
   async fn call(&self, ctx: Ctx<S3Gateway<B, O, S, L>>) -> Response {
-    #[cfg(debug_assertions)]
-    {
-      cold_pin(|| ctx.state().dispatch(&ctx)).await
-    }
-    #[cfg(not(debug_assertions))]
-    {
-      ctx.state().dispatch(&ctx).await
-    }
+    cold_pin(|| ctx.state().dispatch(&ctx)).await
   }
 }
 
@@ -138,7 +131,7 @@ where
     {
       log::warn!("s3 background cleanup sweep task failed: {err}");
     }
-    shutdown_store.obj.flush_stat_deltas().await;
+    cold_pin(|| shutdown_store.obj.flush_stat_deltas()).await;
     res
   }
 }
