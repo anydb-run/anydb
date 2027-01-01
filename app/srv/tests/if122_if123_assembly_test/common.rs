@@ -264,6 +264,7 @@ fn child_marker_dir() -> TestResult<PathBuf> {
 #[cfg(feature = "role-consensus")]
 pub(super) fn unique_dir(_tag: &str) -> TestResult<PathBuf> {
   use core::sync::atomic::{AtomicU64, Ordering};
+  use std::io::ErrorKind;
 
   static NEXT_DIR_IDX: AtomicU64 = AtomicU64::new(0);
   let pid = process::id();
@@ -289,14 +290,14 @@ pub(super) fn unique_dir(_tag: &str) -> TestResult<PathBuf> {
     let dir = root.join(format!("ad122-{pid}-{idx}"));
     #[cfg(unix)]
     let created = {
-      use std::os::unix::fs::DirBuilderExt;
-      fs::DirBuilder::new().mode(0o700).create(&dir)
+      use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt};
+      DirBuilder::new().mode(0o700).create(&dir)
     };
     #[cfg(not(unix))]
     let created = fs::create_dir(&dir);
     match created {
       Ok(()) => return Ok(dir),
-      Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+      Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
       Err(err) => return Err(test_err("create fresh temp dir", err)),
     }
   }
