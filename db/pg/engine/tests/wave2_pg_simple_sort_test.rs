@@ -4,14 +4,12 @@
 use core::mem::size_of_val;
 use std::{error, rc::Rc};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::db_key;
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_mock_tenant::MockTenantPlane;
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::try_auth_lookup};
-use anydb_pg_proto::{
-  BindReq, ExecOutput, FormatCode, PgDiag, PgResult, SimpleStreamStart, SqlSessionSpi,
-};
+use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgResult, SimpleStreamStart, SqlSessionSpi};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 use hio::MockRuntime;
@@ -325,7 +323,7 @@ fn simple_single_parse_weak_lock_skip_and_fallback_semantics() -> TestResult {
 fn order_by_pk_limit_ro_point_positive_and_negative_cases() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let (cluster, cfg, _engine, metric, mut sess) =
+    let (_cluster, cfg, _engine, metric, mut sess) =
       setup_probe_session("wave2_sort_org", "wave2_sort_db").await?;
     let budget = TimeoutBudget::empty();
     let abort = AbortSource::new().token();
@@ -457,14 +455,21 @@ fn order_by_pk_limit_ro_point_positive_and_negative_cases() -> TestResult {
         })
         .await,
     )?;
-    let ext_out = map_pg(sess.execute_portal("p1", 0, budget, &abort).await)?;
-    map_pg(sess.sync(true).await)?;
-    let ExecOutput::RowSet(batch) = ext_out else {
-      return Err("expected RowSet for extended sort query".into());
+    let ext_rows: Vec<Vec<Option<Vec<u8>>>> = {
+      let ext_out = map_pg(sess.execute_portal("p1", 0, budget, &abort).await)?;
+      let ExecOutput::RowSet(batch) = ext_out else {
+        return Err("expected RowSet for extended sort query".into());
+      };
+      batch
+        .row_li
+        .iter()
+        .map(|row| row.iter().map(|cell| cell.map(|b| b.to_vec())).collect())
+        .collect()
     };
-    assert_eq!(batch.row_li.len(), 2);
-    assert_eq!(batch.row_li[0][0], Some(&b"v3"[..]));
-    assert_eq!(batch.row_li[1][0], Some(&b"v2"[..]));
+    map_pg(sess.sync(true).await)?;
+    assert_eq!(ext_rows.len(), 2);
+    assert_eq!(ext_rows[0][0].as_deref(), Some(&b"v3"[..]));
+    assert_eq!(ext_rows[1][0].as_deref(), Some(&b"v2"[..]));
     assert_eq!(metric.begin_cnt.get(), 0);
     assert_eq!(metric.user_scan_req_cnt.get(), 0);
 

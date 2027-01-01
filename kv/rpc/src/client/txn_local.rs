@@ -1,7 +1,7 @@
 //! Local-node multi-shard batch get short-circuit for [`super::KvRpcClient`].
 
 use anydb_spi_type::{Epoch, NodeId, ShardId};
-use hio_exec::join_all;
+use hio_exec::try_join_all;
 use hio_rpc::{CallBudget, CallOpts, RpcConn};
 use hio_trait::UdpDriver;
 
@@ -127,10 +127,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<
       }
       out
     } else {
-      run_with_budget(budget, async move {
-        Ok(join_all(req.shard_li.into_iter().map(exec_one)).await)
-      })
-      .await?
+      run_with_budget(budget, try_join_all(req.shard_li.into_iter().map(exec_one))).await?
     };
     Ok(KvTxnMultiBatchGetResp { shard_li })
   }

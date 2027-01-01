@@ -459,7 +459,12 @@ fn append_unique_handle_key(
   Ok(())
 }
 
-type UniqueManyRows = (Vec<u8>, Vec<(usize, usize)>, Vec<Option<Vec<u8>>>);
+struct UniqueRowKeys {
+  buf: Vec<u8>,
+  spans: Vec<(usize, usize)>,
+}
+
+type UniqueManyRows = (UniqueRowKeys, Vec<Option<Vec<u8>>>);
 
 fn build_one_row_key(fast: &PointSelectFastPlan, idx_val: &[u8]) -> PgResult<ProbeKeyBuf> {
   let prefix = fast.store.row_prefix();
@@ -472,7 +477,7 @@ fn build_one_row_key(fast: &PointSelectFastPlan, idx_val: &[u8]) -> PgResult<Pro
 fn build_unique_row_keys(
   fast: &PointSelectFastPlan,
   idx_val_li: Vec<Option<Vec<u8>>>,
-) -> PgResult<(Vec<u8>, Vec<(usize, usize)>)> {
+) -> PgResult<UniqueRowKeys> {
   let prefix = fast.store.row_prefix();
   let handle_kind = fast.store.handle_layout().handle_kind();
   let mut buf = Vec::with_capacity(idx_val_li.len().saturating_mul(16));
@@ -482,14 +487,16 @@ fn build_unique_row_keys(
     append_unique_handle_key(&mut buf, &prefix, &idx_val, handle_kind)?;
     spans.push((start, buf.len() - start));
   }
-  Ok((buf, spans))
+  Ok(UniqueRowKeys { buf, spans })
 }
 
-fn collect_unique_row_refs<'a>(buf: &'a [u8], spans: &[(usize, usize)]) -> PgResult<Vec<&'a [u8]>> {
-  spans
+fn collect_unique_row_refs(keys: &UniqueRowKeys) -> PgResult<Vec<&[u8]>> {
+  keys
+    .spans
     .iter()
     .map(|&(s, len)| {
-      buf
+      keys
+        .buf
         .get(s..s.saturating_add(len))
         .ok_or_else(|| internal("unique row key span missing"))
     })
@@ -539,16 +546,16 @@ async fn unique_many_txn<B: KvStore + Clone + 'static>(
   let txn = req.backend.begin(dl).await.map_err(kv_diag)?;
   let read: PgResult<_> = async {
     let idx_val_li = txn.batch_get(idx_ref_li, dl).await.map_err(kv_diag)?;
-    let (buf, spans) = build_unique_row_keys(req.fast, idx_val_li)?;
+    let keys = build_unique_row_keys(req.fast, idx_val_li)?;
     check_deadline(req.budget)?;
-    let row_ref_li = collect_unique_row_refs(&buf, &spans)?;
+    let row_ref_li = collect_unique_row_refs(&keys)?;
     let raw_li = match row_ref_li.as_slice() {
       [] => Vec::new(),
       [single] => vec![txn.get(single, dl).await.map_err(kv_diag)?],
       _ => txn.batch_get(&row_ref_li, dl).await.map_err(kv_diag)?,
     };
     drop(row_ref_li);
-    Ok((buf, spans, raw_li))
+    Ok((keys, raw_li))
   }
   .await;
   let release = txn.rollback().await;
@@ -574,13 +581,7 @@ async fn execute_autocommit_unique_one<B: KvStore + Clone + 'static>(
       if let Some(raw_li) =
         unpinned_or_stale(req.backend, &[row_key.as_slice()], read_ts, dl).await?
       {
-        hit_opt = Some(
-          raw_li
-            .into_iter()
-            .next()
-            .flatten()
-            .map(|raw| (row_key, raw)),
-        );
+        hit_opt = Some(raw_li.into_iter().next().flatten().map(|r| (row_key, r)));
       }
     } else {
       hit_opt = Some(None);
@@ -638,20 +639,20 @@ async fn execute_autocommit_unique<B: KvStore + Clone + 'static>(
   if let Some(read_ts) = req.backend.snapshot_ts().map_err(kv_diag)?
     && let Some(idx_val_li) = unpinned_or_stale(req.backend, &idx_ref_li, read_ts, dl).await?
   {
-    let (buf, spans) = build_unique_row_keys(req.fast, idx_val_li)?;
+    let keys = build_unique_row_keys(req.fast, idx_val_li)?;
     check_deadline(req.budget)?;
-    if spans.is_empty() {
-      rows_opt = Some((buf, spans, Vec::new()));
+    if keys.spans.is_empty() {
+      rows_opt = Some((keys, Vec::new()));
     } else {
-      let row_ref_li = collect_unique_row_refs(&buf, &spans)?;
+      let row_ref_li = collect_unique_row_refs(&keys)?;
       let raw_opt = unpinned_or_stale(req.backend, &row_ref_li, read_ts, dl).await?;
       drop(row_ref_li);
       if let Some(raw_li) = raw_opt {
-        rows_opt = Some((buf, spans, raw_li));
+        rows_opt = Some((keys, raw_li));
       }
     }
   }
-  let (row_key_buf, row_key_span_li, raw_li) = match rows_opt {
+  let (keys, raw_li) = match rows_opt {
     Some(rows) => rows,
     None => {
       check_deadline(req.budget)?;
@@ -666,13 +667,15 @@ async fn execute_autocommit_unique<B: KvStore + Clone + 'static>(
   );
   let plan_ref = PlanIr::as_ref(req.plan);
   let mut emitted = 0usize;
-  for ((start, len), raw) in row_key_span_li.into_iter().zip(raw_li) {
+  for ((start, len), raw) in keys.spans.into_iter().zip(raw_li) {
     if req.limit.is_some_and(|lim| emitted >= lim) {
       break;
     }
     let Some(raw) = raw else { continue };
-    let key = row_key_buf
-      .get(start..start.saturating_add(len))
+    let span = start..start.saturating_add(len);
+    let key = keys
+      .buf
+      .get(span)
       .ok_or_else(|| internal("unique row key span missing"))?;
     emitted += emit_autocommit_row(req.fast, &plan_ref, key, &raw, req.row_ctx(), out)?;
   }
