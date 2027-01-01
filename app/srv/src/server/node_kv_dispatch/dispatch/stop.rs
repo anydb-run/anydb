@@ -416,62 +416,57 @@ pub(super) async fn is_shard_drained_cached(
     .unwrap_or(true)
 }
 
-#[cfg(test)]
-mod tests {
-  use hio_exec::CoreContext;
-
+#[doc(hidden)]
+pub mod __test_reply_pool {
   use super::*;
 
-  #[derive(Debug)]
-  struct HotTag;
+  pub const HOT_CAP: usize = HOT_REPLY_POOL_CAP;
+  pub const COLD_CAP: usize = COLD_REPLY_POOL_CAP;
+  pub const HOT_IDLE_KEEP: usize = HOT_REPLY_IDLE_KEEP;
+  pub const COLD_IDLE_KEEP: usize = COLD_REPLY_IDLE_KEEP;
+  pub const DRAIN_NS: u64 = REPLY_POOL_DRAIN_NS;
 
-  #[derive(Debug)]
-  struct ColdTag;
-
-  #[test]
-  fn reply_pools_short_idle_trim_and_60s_drain_to_tickless() {
+  pub fn reset() {
     REPLY_POOLS.with(|cell| {
       *cell.borrow_mut() = None;
     });
-    let ctx = CoreContext::with_now_ns(RECLAIM_INTERVAL_NS);
-    let _guard = ctx.enter();
+  }
 
-    let hot_pairs: Vec<_> = (0..24)
-      .map(|_| pooled_oneshot_channel::<HotTag>(HOT_REPLY_POOL_CAP))
+  pub fn touch_and_recycle<P: Send + 'static>(cap: usize, cnt: usize)
+  where
+    P: Default,
+  {
+    let pairs: Vec<_> = (0..cnt)
+      .map(|_| pooled_oneshot_channel::<P>(cap))
       .collect();
-    for (tx, rx) in hot_pairs {
-      tx.send(HotTag).expect("send hot");
-      let _ = rx.recv().expect("recv hot");
+    for (tx, rx) in pairs {
+      let _ = tx.send(P::default());
+      let _ = rx.recv();
     }
+  }
 
-    let cold_pairs: Vec<_> = (0..8)
-      .map(|_| pooled_oneshot_channel::<ColdTag>(COLD_REPLY_POOL_CAP))
-      .collect();
-    for (tx, rx) in cold_pairs {
-      tx.send(ColdTag).expect("send cold");
-      let _ = rx.recv().expect("recv cold");
-    }
-
-    assert!(reply_pools_has_reclaim());
-
-    ctx.advance_time(2 * RECLAIM_INTERVAL_NS);
+  pub fn pool_len<P: Send + 'static>() -> Option<usize> {
     REPLY_POOLS.with(|cell| {
       let guard = cell.borrow();
-      let state = guard.as_ref().expect("state");
-      let hot = state.map.get(&TypeId::of::<HotTag>()).expect("hot entry");
-      assert_eq!((hot.cached_len)(&*hot.pool), HOT_REPLY_IDLE_KEEP);
-      let cold = state.map.get(&TypeId::of::<ColdTag>()).expect("cold entry");
-      assert_eq!((cold.cached_len)(&*cold.pool), COLD_REPLY_IDLE_KEEP);
-    });
-    assert!(reply_pools_has_reclaim());
+      let entry = guard.as_ref()?.map.get(&TypeId::of::<P>())?;
+      Some((entry.cached_len)(&*entry.pool))
+    })
+  }
 
-    ctx.advance_time(RECLAIM_INTERVAL_NS + REPLY_POOL_DRAIN_NS);
+  pub fn map_capacity() -> Option<usize> {
+    REPLY_POOLS.with(|cell| cell.borrow().as_ref().map(|state| state.map.capacity()))
+  }
+
+  pub fn is_map_empty() -> bool {
     REPLY_POOLS.with(|cell| {
-      let guard = cell.borrow();
-      let state = guard.as_ref().expect("state");
-      assert!(state.map.is_empty());
-      assert_eq!(state.map.capacity(), 0);
-    });
-    assert!(!reply_pools_has_reclaim());
+      cell
+        .borrow()
+        .as_ref()
+        .is_none_or(|state| state.map.is_empty())
+    })
+  }
+
+  pub fn has_reclaim() -> bool {
+    reply_pools_has_reclaim()
   }
 }

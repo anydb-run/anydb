@@ -70,6 +70,8 @@ mod router;
 mod server;
 mod write;
 mod write_file;
+#[doc(hidden)]
+pub use write_file::__test_file_scratch;
 
 /// ALPN token of HTTP/2, for `rustls::ServerConfig::alpn_protocols`.
 #[cfg(feature = "h2")]

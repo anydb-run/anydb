@@ -39,7 +39,7 @@ pub use super::node_kv_dispatch::{
 #[cfg(feature = "role-kv")]
 #[doc(hidden)]
 pub use super::node_kv_dispatch::{
-  NotDrainedCache, build_roster_members, install_shard_coverage_roster,
+  NotDrainedCache, __test_reply_pool, build_roster_members, install_shard_coverage_roster,
 };
 use super::node_witness::{WitnessCtrlTx, WitnessRelayMesh};
 #[cfg(any(

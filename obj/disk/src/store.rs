@@ -441,6 +441,36 @@ impl<V: VolStore> DiskObjStore<V> {
     self.last_wal_sync_ns.get()
   }
 
+  /// Returns whether any retained scratch buffer is still eligible for idle reclamation.
+  #[doc(hidden)]
+  #[must_use]
+  pub fn scratch_has_reclaim(&self) -> bool {
+    self.scratch_reclaim.has_reclaim()
+  }
+
+  /// Returns `(write_cap, read_cap, comp_cap)` of retained scratch buffers.
+  #[doc(hidden)]
+  #[must_use]
+  pub fn scratch_caps(&self) -> (usize, usize, usize) {
+    (
+      self.write_scratch.borrow().capacity(),
+      self.read_scratch.borrow().capacity(),
+      self.comp_scratch.borrow().capacity(),
+    )
+  }
+
+  /// Feeds a caller-owned buffer into `write_scratch` retention for tests.
+  #[doc(hidden)]
+  pub fn restore_write_scratch_for_test(&self, buf: Vec<u8>) {
+    restore_scratch(&self.write_scratch, buf);
+  }
+
+  /// Drives the store scratch reclaim hook at `now_ns` for tests.
+  #[doc(hidden)]
+  pub fn reclaim_scratch_at(&self, now_ns: u64) {
+    self.scratch_reclaim.on_reclaim(now_ns);
+  }
+
   /// Returns the bound volume UUID from the loaded superblock.
   #[must_use]
   pub fn vol_uuid(&self) -> [u8; 16] {
@@ -691,37 +721,5 @@ impl DiskObjStore<VolBackend> {
     keys: &[&ObjKey],
   ) -> ObjResult<Option<InspectedVolKeys>> {
     inspect_dir_readonly(cfg, keys).await
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use hio_exec::{CoreContext, RECLAIM_INTERVAL_NS};
-
-  use super::*;
-
-  #[test]
-  fn store_scratch_shrinks_burst_and_releases_after_60s() {
-    let ctx = CoreContext::with_now_ns(RECLAIM_INTERVAL_NS);
-    let _guard = ctx.enter();
-
-    let write = Rc::new(RefCell::new(Vec::new()));
-    let read = Rc::new(RefCell::new(Vec::new()));
-    let comp = Rc::new(RefCell::new(Vec::new()));
-    let reclaim = StoreScratchReclaim::new(&write, &read, &comp);
-    assert!(!reclaim.has_reclaim());
-
-    let burst = vec![1_u8; 256 * 1024];
-    restore_scratch(&write, burst);
-    assert!(write.borrow().capacity() <= SCRATCH_STEADY_CAP * 2);
-    assert!(reclaim.has_reclaim());
-
-    ctx.advance_time(2 * RECLAIM_INTERVAL_NS);
-    assert!(reclaim.has_reclaim());
-    assert_eq!(write.borrow().len(), 0);
-
-    ctx.advance_time(2 * RECLAIM_INTERVAL_NS + SCRATCH_IDLE_DROP_NS);
-    assert_eq!(write.borrow().capacity(), 0);
-    assert!(!reclaim.has_reclaim());
   }
 }

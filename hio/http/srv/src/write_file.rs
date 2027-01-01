@@ -611,14 +611,14 @@ where
   Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-  use hio_exec::{CoreContext, RECLAIM_INTERVAL_NS};
-
+#[doc(hidden)]
+pub mod __test_file_scratch {
   use super::*;
 
-  #[test]
-  fn file_scratch_pool_shrinks_oversized_and_drains_after_60s() {
+  pub const CHUNK_SIZE: usize = FILE_CHUNK_SIZE;
+  pub const IDLE_DROP_NS: u64 = FILE_SCRATCH_IDLE_DROP_NS;
+
+  pub fn reset() {
     FILE_SCRATCH_POOL.with(|cell| {
       *cell.borrow_mut() = FileScratchPool {
         bufs: Vec::new(),
@@ -626,29 +626,26 @@ mod tests {
         reclaim_armed: false,
       };
     });
-    let ctx = CoreContext::with_now_ns(RECLAIM_INTERVAL_NS);
-    let _guard = ctx.enter();
+  }
 
-    let mut g = ScratchBufGuard(Vec::with_capacity(FILE_CHUNK_SIZE * 4));
+  pub fn return_oversized_to_pool(cap: usize) {
+    let mut g = ScratchBufGuard(Vec::with_capacity(cap));
     g.ensure(FILE_CHUNK_SIZE);
     drop(g);
+  }
 
-    assert!(file_scratch_has_reclaim());
+  pub fn pool_snapshot() -> (usize, usize, usize) {
     FILE_SCRATCH_POOL.with(|cell| {
       let pool = cell.borrow();
-      assert_eq!(pool.bufs.len(), 1);
-      assert!(pool.bufs[0].capacity() <= FILE_CHUNK_SIZE * 2);
-    });
+      (
+        pool.bufs.len(),
+        pool.bufs.capacity(),
+        pool.bufs.first().map_or(0, Vec::capacity),
+      )
+    })
+  }
 
-    ctx.advance_time(2 * RECLAIM_INTERVAL_NS);
-    assert!(file_scratch_has_reclaim());
-
-    ctx.advance_time(RECLAIM_INTERVAL_NS + FILE_SCRATCH_IDLE_DROP_NS);
-    FILE_SCRATCH_POOL.with(|cell| {
-      let pool = cell.borrow();
-      assert!(pool.bufs.is_empty());
-      assert_eq!(pool.bufs.capacity(), 0);
-    });
-    assert!(!file_scratch_has_reclaim());
+  pub fn has_reclaim() -> bool {
+    file_scratch_has_reclaim()
   }
 }

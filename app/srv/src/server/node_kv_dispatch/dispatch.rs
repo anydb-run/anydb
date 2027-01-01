@@ -27,6 +27,8 @@ mod routing;
 mod stop;
 
 pub use routing::NotDrainedCache;
+#[doc(hidden)]
+pub use stop::__test_reply_pool;
 pub use stop::KvReply;
 pub(crate) use stop::{
   COLD_REPLY_POOL_CAP, HOT_REPLY_POOL_CAP, PooledReply, pooled_raw_reply_channel_with_cap,

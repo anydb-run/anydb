@@ -214,6 +214,29 @@ impl DirSegVol {
     self.dirty.borrow().dir_dirty_seq.is_some()
   }
 
+  /// Returns whether any retained scratch buffer is still eligible for idle reclamation.
+  #[doc(hidden)]
+  #[must_use]
+  pub fn scratch_has_reclaim(&self) -> bool {
+    self.scratch_reclaim.has_reclaim()
+  }
+
+  /// Returns `(read_cap, write_cap)` of retained aligned scratch buffers.
+  #[doc(hidden)]
+  #[must_use]
+  pub fn scratch_caps(&self) -> (usize, usize) {
+    (
+      self.read_scratch.borrow().as_ref().map_or(0, AlignedBuf::cap),
+      self.write_scratch.borrow().as_ref().map_or(0, AlignedBuf::cap),
+    )
+  }
+
+  /// Drives the volume scratch reclaim hook at `now_ns` for tests.
+  #[doc(hidden)]
+  pub fn reclaim_scratch_at(&self, now_ns: u64) {
+    self.scratch_reclaim.on_reclaim(now_ns);
+  }
+
   async fn evict_seg_fd(&self, seg_idx: u64) -> VolResult<()> {
     let taken = self.fd_cache.borrow_mut().take(seg_idx);
     if let Some(rc) = taken
@@ -761,29 +784,5 @@ impl VolStore for DirSegVol {
     let seg_path = seg_file_path(&self.dir, offset / self.seg_bytes);
     let pinned = PinnedDirectFile::new(Rc::new(PinnedSegFile::new(file, seg_path)));
     Ok(Some((pinned, off)))
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use hio_exec::{CoreContext, RECLAIM_INTERVAL_NS};
-
-  use super::*;
-
-  #[test]
-  fn dir_scratch_reclaim_releases_burst_and_idle_after_60s() {
-    let ctx = CoreContext::with_now_ns(RECLAIM_INTERVAL_NS);
-    let _guard = ctx.enter();
-    let (read, write) = (Rc::new(RefCell::new(None)), Rc::new(RefCell::new(None)));
-    let reclaim = DirScratchReclaim::new(&read, &write);
-    assert!(!reclaim.has_reclaim());
-    *read.borrow_mut() = Some(AlignedBuf::try_with_zeroed_align(128 * 1024, 4096).expect("buf"));
-    *write.borrow_mut() = Some(AlignedBuf::try_with_zeroed_align(32 * 1024, 4096).expect("buf"));
-    reclaim.mark_used(1);
-    assert!(reclaim.has_reclaim());
-    ctx.advance_time(2 * RECLAIM_INTERVAL_NS);
-    assert!(read.borrow().is_none() && write.borrow().is_some() && reclaim.has_reclaim());
-    ctx.advance_time(RECLAIM_INTERVAL_NS + SCRATCH_IDLE_DROP_NS);
-    assert!(write.borrow().is_none() && !reclaim.has_reclaim());
   }
 }

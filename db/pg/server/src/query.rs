@@ -231,6 +231,21 @@ impl PartialEq for PrepTable {
 impl Eq for PrepTable {}
 
 impl PrepTable {
+  /// Maximum prepared statement count per session (for integration tests).
+  #[doc(hidden)]
+  pub const CAP: usize = 1_024;
+  /// Maximum estimated retained prepared-statement bytes per session (`2 MiB`).
+  #[doc(hidden)]
+  pub const BYTE_CAP: usize = 2 * 1024 * 1024;
+
+  /// Returns the backing slot array length (for LRU slot-reuse tests).
+  #[doc(hidden)]
+  #[must_use]
+  #[inline]
+  pub fn slot_cap(&self) -> usize {
+    self.slots.len()
+  }
+
   /// Estimates the retained slot and heap footprint in bytes for one prepared entry.
   #[must_use]
   #[inline]
@@ -590,101 +605,5 @@ pub fn set_transaction_snapshot(sql: &str) -> Option<String> {
   match token.kind {
     TokenKind::String { value, .. } => Some(value.as_str().to_owned()),
     _ => None,
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn prep_table_lru_touch_evict_and_slot_reuse() {
-    let mut table = PrepTable::default();
-    assert!(table.is_empty());
-    assert_eq!(table.total_bytes(), 0);
-
-    table.insert("s1".into(), PrepEntry::new("SELECT 1".to_owned(), vec![]));
-    table.insert("s2".into(), PrepEntry::new("SELECT 2".to_owned(), vec![]));
-    table.insert("s3".into(), PrepEntry::new("SELECT 3".to_owned(), vec![]));
-    assert_eq!(table.len(), 3);
-
-    // Touching s1 promotes it to MRU so s2 becomes the coldest entry.
-    assert!(table.touch("s1"));
-    assert!(!table.touch("missing"));
-    assert_eq!(
-      table.get_touch("s2").map(|entry| entry.sql.as_str()),
-      Some("SELECT 2")
-    );
-    // Order is now s3 -> s1 -> s2.
-    let order: Vec<&str> = table.keys().map(LocalHipStr::as_str).collect();
-    assert_eq!(order, vec!["s3", "s1", "s2"]);
-
-    let (evicted_name, evicted_entry) = table.pop_lru().expect("evict s3");
-    assert_eq!(evicted_name.as_str(), "s3");
-    assert_eq!(evicted_entry.sql, "SELECT 3");
-    assert_eq!(table.len(), 2);
-
-    // Inserting s4 reuses the freed slot instead of growing slots.len().
-    table.insert("s4".into(), PrepEntry::new("SELECT 4".to_owned(), vec![]));
-    assert_eq!(table.slots.len(), 3);
-
-    // PartialEq ignores LRU order.
-    let mut reordered = PrepTable::default();
-    reordered.insert("s4".into(), PrepEntry::new("SELECT 4".to_owned(), vec![]));
-    reordered.insert("s2".into(), PrepEntry::new("SELECT 2".to_owned(), vec![]));
-    reordered.insert("s1".into(), PrepEntry::new("SELECT 1".to_owned(), vec![]));
-    assert_eq!(table, reordered);
-
-    assert!(table.remove("s1").is_some());
-    assert!(table.remove("s1").is_none());
-    assert_eq!(table.len(), 2);
-  }
-
-  #[test]
-  fn prep_table_upsert_shrinks_oversized_sql_and_tracks_bytes() {
-    let mut table = PrepTable::default();
-    let big_sql = "SELECT ".to_owned() + &"a".repeat(16 * 1024);
-    table.upsert("big", &big_sql, &[Oid::new(23); 128]);
-    let big_bytes = table.total_bytes();
-    assert!(big_bytes > 16 * 1024);
-
-    // Shrinking to a tiny statement must shrink capacity and reduce total_bytes.
-    table.upsert("big", "SELECT 1", &[Oid::new(23)]);
-    let small_bytes = table.total_bytes();
-    assert!(small_bytes < big_bytes / 2);
-    assert!(
-      table
-        .get("big")
-        .expect("entry")
-        .sql
-        .capacity()
-        <= 128
-    );
-
-    assert!(table.pop_lru().is_some());
-    assert!(table.is_empty());
-    assert_eq!(table.total_bytes(), 0);
-  }
-
-  #[test]
-  fn prep_table_byte_cap_evicts_coldest_entries() {
-    use crate::session::text::{PREP_BYTE_CAP, PREP_CAP};
-
-    let mut table = PrepTable::default();
-    let chunk_sql = "SELECT '".to_owned() + &"x".repeat(512 * 1024) + "'";
-    for idx in 0..8 {
-      let stmt = format!("s{idx}");
-      let need = PrepTable::estimate_bytes(stmt.len(), chunk_sql.len(), 0);
-      while !table.is_empty()
-        && (table.len() >= PREP_CAP || table.total_bytes().saturating_add(need) > PREP_BYTE_CAP)
-      {
-        table.pop_lru();
-      }
-      table.upsert(&stmt, &chunk_sql, &[]);
-    }
-    assert!(table.total_bytes() <= PREP_BYTE_CAP);
-    assert!(table.len() < 8);
-    assert!(!table.contains_key("s0"));
-    assert!(table.contains_key("s7"));
   }
 }

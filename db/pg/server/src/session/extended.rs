@@ -25,6 +25,12 @@ pub(super) async fn evict_prep_for_parse<S: SqlSessionSpi>(
   stmt: &str,
   incoming_bytes: usize,
 ) -> PgResult<()> {
+  if incoming_bytes > PREP_BYTE_CAP {
+    return Err(Box::new(PgDiag::new(
+      SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      "too many prepared statements in this session",
+    )));
+  }
   if prep.contains_key(stmt) {
     prep.touch(stmt);
     let old_bytes = prep.slot_bytes(stmt).unwrap_or(0);

@@ -24,6 +24,9 @@ pub(super) fn shard_owner_core(shard_id: u64, total_cores: usize) -> usize {
 }
 
 #[cfg(feature = "role-kv")]
+#[doc(hidden)]
+pub use dispatch::__test_reply_pool;
+#[cfg(feature = "role-kv")]
 pub use dispatch::{CoreKvCmd, NodeCoreKvDispatch, NodeShardMgr, NotDrainedCache};
 #[cfg(feature = "role-kv")]
 pub use lease::{LeaseRenewArgs, spawn_lease_renew_loop};
