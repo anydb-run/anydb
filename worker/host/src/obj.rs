@@ -10,6 +10,8 @@ use anydb_spi_worker::{
   ObjHttpMeta, ObjListOpt, ObjOnlyIf, ObjPutExOpt, ObjRichMeta, WorkerErr, WorkerResult,
   decode_magic_frame, encode_magic_frame, validate_rel_key,
 };
+use hio_exec::{RECLAIM_INTERVAL_NS, try_cached_now_ns, try_now_ns};
+use hio_trait::ReclaimHook;
 use ihash::{HashMap, HashSet, HashSetExt};
 
 /// Internal key prefix storing R2 HTTP/custom metadata sidecars.
@@ -17,7 +19,19 @@ pub(crate) const R2_META_PREFIX: &str = "~r2meta/";
 /// Fixed magic and format version header prefixing every persisted R2 sidecar value.
 const R2_META_MAGIC_VER: [u8; 4] = *b"R2M\x01";
 /// Maximum entries kept in the per-adapter metadata/sidecar presence cache.
-const META_CACHE_CAP: usize = 8192;
+pub(crate) const META_CACHE_CAP: usize = 8192;
+/// Maximum heap bytes retained by a single adapter metadata cache (4 MiB).
+pub(crate) const META_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Single sidecar entries larger than this threshold bypass the cache (64 KiB).
+pub(crate) const META_CACHE_ENTRY_MAX_BYTES: usize = 64 * 1024;
+/// Entries retained when soft-trimming an idle metadata cache.
+const META_CACHE_IDLE_KEEP: usize = 256;
+/// Byte budget retained when soft-trimming an idle metadata cache.
+const META_CACHE_IDLE_MAX_BYTES: usize = 256 * 1024;
+/// Idle duration before soft-trimming excess metadata cache entries (15s).
+const META_CACHE_SOFT_IDLE_NS: u64 = 15 * RECLAIM_INTERVAL_NS;
+/// Idle duration after which the metadata cache drains completely to release RSS (60s).
+const META_CACHE_DRAIN_NS: u64 = 60 * RECLAIM_INTERVAL_NS;
 
 /// Key/value custom metadata pair stored alongside an object.
 pub type ObjMetaPair = (Box<str>, Box<str>);
@@ -77,6 +91,25 @@ impl PutSidecarFields {
   #[inline]
   pub(crate) fn is_empty(&self) -> bool {
     self.http_meta.is_empty() && self.custom_meta.is_empty() && self.storage_class.is_none()
+  }
+
+  /// Conservative upper bound on the encoded sidecar frame size in bytes.
+  #[inline]
+  pub(crate) fn estimated_max_bytes(&self) -> usize {
+    let opt_len = |s: &Option<Box<str>>| s.as_ref().map_or(0, |b| b.len());
+    let custom_bytes: usize = self
+      .custom_meta
+      .iter()
+      .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(16))
+      .sum();
+    opt_len(&self.http_meta.content_type)
+      .saturating_add(opt_len(&self.http_meta.content_language))
+      .saturating_add(opt_len(&self.http_meta.content_disposition))
+      .saturating_add(opt_len(&self.http_meta.content_encoding))
+      .saturating_add(opt_len(&self.http_meta.cache_control))
+      .saturating_add(opt_len(&self.storage_class))
+      .saturating_add(custom_bytes)
+      .saturating_add(128)
   }
 
   pub(crate) fn from_put_ex(opt: &ObjPutExOpt) -> Self {
@@ -225,33 +258,53 @@ impl ResolvedSidecar {
     }
   }
 
-  pub(crate) fn into_r2_meta(self) -> ObjR2Meta {
+  pub(crate) fn heap_bytes(&self) -> usize {
+    let opt_len = |s: &Option<Box<str>>| s.as_ref().map_or(0, |b| b.len());
+    let custom: usize = self
+      .custom_meta
+      .iter()
+      .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(32))
+      .sum();
+    opt_len(&self.http_meta.content_type)
+      .saturating_add(opt_len(&self.http_meta.content_language))
+      .saturating_add(opt_len(&self.http_meta.content_disposition))
+      .saturating_add(opt_len(&self.http_meta.content_encoding))
+      .saturating_add(opt_len(&self.http_meta.cache_control))
+      .saturating_add(opt_len(&self.storage_class))
+      .saturating_add(custom)
+      .saturating_add(64)
+  }
+
+  pub(crate) fn to_r2_meta(&self) -> ObjR2Meta {
+    if !self.has_sidecar {
+      return ObjR2Meta::default();
+    }
     ObjR2Meta {
-      content_type: self.http_meta.content_type,
-      custom_meta: self.custom_meta,
+      content_type: self.http_meta.content_type.clone(),
+      custom_meta: self.custom_meta.clone(),
     }
   }
 
-  pub(crate) fn into_rich_meta(
-    self,
+  pub(crate) fn to_rich_meta(
+    &self,
     meta: ObjMeta,
     include_http: bool,
     include_custom: bool,
   ) -> ObjRichMeta {
-    let http_meta = if include_http {
+    let http_meta = if include_http && self.has_sidecar {
       ObjHttpMeta {
-        content_type: self.http_meta.content_type,
-        content_language: self.http_meta.content_language,
-        content_disposition: self.http_meta.content_disposition,
-        content_encoding: self.http_meta.content_encoding,
-        cache_control: self.http_meta.cache_control,
+        content_type: self.http_meta.content_type.clone(),
+        content_language: self.http_meta.content_language.clone(),
+        content_disposition: self.http_meta.content_disposition.clone(),
+        content_encoding: self.http_meta.content_encoding.clone(),
+        cache_control: self.http_meta.cache_control.clone(),
         cache_expiry_ms: self.http_meta.cache_expiry_ms,
       }
     } else {
       ObjHttpMeta::default()
     };
-    let custom_meta = if include_custom {
-      self.custom_meta
+    let custom_meta = if include_custom && self.has_sidecar {
+      self.custom_meta.clone()
     } else {
       Vec::new()
     };
@@ -264,40 +317,187 @@ impl ResolvedSidecar {
   }
 }
 
+#[inline]
+fn current_now_ns() -> u64 {
+  try_cached_now_ns()
+    .or_else(|| try_now_ns().ok())
+    .unwrap_or(0)
+}
+
+struct MetaCacheEntry {
+  entry_gen: u64,
+  bytes: usize,
+  sidecar: Rc<ResolvedSidecar>,
+}
+
 #[derive(Default)]
 pub(crate) struct MetaCache {
-  map: HashMap<Box<str>, ResolvedSidecar>,
-  order: VecDeque<Box<str>>,
+  map: HashMap<Rc<str>, MetaCacheEntry>,
+  order: VecDeque<(Rc<str>, u64)>,
+  next_gen: u64,
+  total_bytes: usize,
+  last_used_ns: u64,
 }
 
 impl MetaCache {
-  pub(crate) fn get(&self, full_key: &str, version: u64) -> Option<ResolvedSidecar> {
-    self
-      .map
-      .get(full_key)
-      .filter(|entry| entry.version == version)
-      .cloned()
+  #[inline]
+  pub(crate) fn is_empty(&self) -> bool {
+    self.map.is_empty()
   }
 
-  pub(crate) fn insert(&mut self, full_key: &str, entry: ResolvedSidecar) {
-    if let Some(slot) = self.map.get_mut(full_key) {
-      *slot = entry;
+  #[inline]
+  pub(crate) fn stats(&self) -> (usize, usize) {
+    (self.map.len(), self.total_bytes)
+  }
+
+  pub(crate) fn get_rc(&mut self, full_key: &str, version: u64) -> Option<Rc<ResolvedSidecar>> {
+    let sidecar = self
+      .map
+      .get(full_key)
+      .filter(|entry| entry.sidecar.version == version)
+      .map(|entry| Rc::clone(&entry.sidecar))?;
+    self.last_used_ns = current_now_ns();
+    Some(sidecar)
+  }
+
+  pub(crate) fn get_uploaded_ms(&mut self, full_key: &str, version: u64) -> Option<u64> {
+    let entry = self
+      .map
+      .get(full_key)
+      .filter(|entry| entry.sidecar.version == version)?;
+    self.last_used_ns = current_now_ns();
+    entry.sidecar.uploaded_ms
+  }
+
+  fn evict_one(&mut self) -> bool {
+    while let Some((evict_key, evict_gen)) = self.order.pop_front() {
+      if self
+        .map
+        .get(evict_key.as_ref())
+        .is_some_and(|entry| entry.entry_gen == evict_gen)
+        && let Some(removed) = self.map.remove(evict_key.as_ref())
+      {
+        self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        return true;
+      }
+    }
+    false
+  }
+
+  fn compact_order(&mut self) {
+    if self.order.len() <= META_CACHE_CAP.saturating_mul(2) {
       return;
     }
-    while self.map.len() >= META_CACHE_CAP {
-      let Some(evict) = self.order.pop_front() else {
-        self.map.clear();
-        break;
-      };
-      self.map.remove(evict.as_ref());
+    self.order.retain(|(key, entry_gen)| {
+      self
+        .map
+        .get(key.as_ref())
+        .is_some_and(|entry| entry.entry_gen == *entry_gen)
+    });
+    if self.order.capacity() > META_CACHE_CAP.saturating_mul(4) {
+      self.order.shrink_to(META_CACHE_CAP.saturating_mul(2));
     }
-    let key_box: Box<str> = Box::from(full_key);
-    self.order.push_back(key_box.clone());
-    self.map.insert(key_box, entry);
+  }
+
+  pub(crate) fn insert(&mut self, full_key: &str, sidecar: Rc<ResolvedSidecar>) -> bool {
+    let bytes = full_key.len().saturating_add(sidecar.heap_bytes());
+    if bytes > META_CACHE_ENTRY_MAX_BYTES {
+      self.remove(full_key);
+      return false;
+    }
+    self.last_used_ns = current_now_ns();
+    self.next_gen = self.next_gen.wrapping_add(1).max(1);
+    let entry_gen = self.next_gen;
+
+    let key_rc = if let Some((existing_key, _)) = self.map.get_key_value(full_key) {
+      let key_rc = Rc::clone(existing_key);
+      if let Some(prev) = self.map.remove(full_key) {
+        self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+      }
+      key_rc
+    } else {
+      Rc::from(full_key)
+    };
+
+    while self.map.len() >= META_CACHE_CAP
+      || self.total_bytes.saturating_add(bytes) > META_CACHE_MAX_BYTES
+    {
+      if !self.evict_one() {
+        self.map.clear();
+        self.total_bytes = 0;
+        break;
+      }
+    }
+    self.order.push_back((Rc::clone(&key_rc), entry_gen));
+    self.total_bytes = self.total_bytes.saturating_add(bytes);
+    self.map.insert(
+      key_rc,
+      MetaCacheEntry {
+        entry_gen,
+        bytes,
+        sidecar,
+      },
+    );
+    self.compact_order();
+    true
   }
 
   pub(crate) fn remove(&mut self, full_key: &str) {
-    self.map.remove(full_key);
+    if let Some(removed) = self.map.remove(full_key) {
+      self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+    }
+    if self.map.is_empty() {
+      self.order.clear();
+      self.order.shrink_to(0);
+      self.map.shrink_to(0);
+      self.total_bytes = 0;
+    }
+  }
+
+  pub(crate) fn clear(&mut self) {
+    self.map.clear();
+    self.order.clear();
+    self.order.shrink_to(0);
+    self.map.shrink_to(0);
+    self.total_bytes = 0;
+  }
+
+  pub(crate) fn reclaim_idle(&mut self, now_ns: u64) {
+    if self.map.is_empty() {
+      return;
+    }
+    let idle_ns = now_ns.saturating_sub(self.last_used_ns);
+    if idle_ns >= META_CACHE_DRAIN_NS {
+      self.clear();
+      return;
+    }
+    if idle_ns >= META_CACHE_SOFT_IDLE_NS {
+      while self.map.len() > META_CACHE_IDLE_KEEP || self.total_bytes > META_CACHE_IDLE_MAX_BYTES {
+        if !self.evict_one() {
+          break;
+        }
+      }
+      self.compact_order();
+      if self.map.is_empty() {
+        self.clear();
+      }
+    }
+  }
+}
+
+#[derive(Default)]
+pub(crate) struct MetaCacheCell(pub(crate) RefCell<MetaCache>);
+
+impl ReclaimHook for MetaCacheCell {
+  fn on_reclaim(&self, now_ns: u64) {
+    if let Ok(mut cache) = self.0.try_borrow_mut() {
+      cache.reclaim_idle(now_ns);
+    }
+  }
+
+  #[inline]
+  fn has_reclaim(&self) -> bool {
+    self.0.try_borrow().is_ok_and(|cache| !cache.is_empty())
   }
 }
 
@@ -375,38 +575,33 @@ pub(crate) fn validate_prefix_segments(raw: &str) -> WorkerResult<()> {
 }
 
 pub(crate) fn sidecar_key(obj_key: &ObjKey) -> WorkerResult<ObjKey> {
-  ObjKey::parse(&format!("{R2_META_PREFIX}{}", obj_key.as_str()))
-    .map_err(|e| WorkerErr::Obj(e.to_string().into()))
+  let raw = obj_key.as_str();
+  let mut full = String::with_capacity(R2_META_PREFIX.len() + raw.len());
+  full.push_str(R2_META_PREFIX);
+  full.push_str(raw);
+  ObjKey::parse(&full).map_err(|e| WorkerErr::Obj(e.to_string().into()))
 }
 
 pub(crate) async fn finish_put_sidecar<S: ObjStore>(
   store: &S,
-  meta_cache: &RefCell<MetaCache>,
   obj_key: &ObjKey,
   meta: &ObjMeta,
   uploaded_ms: u64,
   fields: PutSidecarFields,
-) -> WorkerResult<ResolvedSidecar> {
+) -> WorkerResult<(ResolvedSidecar, bool)> {
   if fields.is_empty() {
     let resolved = ResolvedSidecar::empty(meta.version, Some(uploaded_ms));
-    meta_cache
-      .borrow_mut()
-      .insert(obj_key.as_str(), resolved.clone());
-    return Ok(resolved);
+    return Ok((resolved, false));
   }
   let payload = encode_sidecar(&fields, uploaded_ms, Some(meta.version))?;
   let skey = sidecar_key(obj_key)?;
   if let Err(err) = store.put(&skey, &payload, PutCond::overwrite()).await {
     // Compensate on sidecar failure so the main object and metadata never diverge silently.
     let _ = store.delete(obj_key, DeleteCond::any()).await;
-    meta_cache.borrow_mut().remove(obj_key.as_str());
     return Err(WorkerErr::Obj(err.to_string().into()));
   }
   let resolved = ResolvedSidecar::from_fields(meta.version, true, Some(uploaded_ms), fields);
-  meta_cache
-    .borrow_mut()
-    .insert(obj_key.as_str(), resolved.clone());
-  Ok(resolved)
+  Ok((resolved, true))
 }
 
 pub(crate) async fn list_pages_raw<S: ObjStore>(
@@ -422,19 +617,32 @@ pub(crate) async fn list_pages_raw<S: ObjStore>(
     validate_prefix_segments(rel)?;
   }
   let scope = scope_prefix.unwrap_or("");
-  let full_prefix = format!("{scope}{rel}");
+  let mut full_prefix = String::with_capacity(scope.len() + rel.len());
+  full_prefix.push_str(scope);
+  full_prefix.push_str(rel);
+  let full_prefix_box = full_prefix.into_boxed_str();
   let mut cursor_full = match opt.cursor.as_deref() {
     Some(cursor) => {
       validate_rel_key(cursor)?;
-      Some(ListCursor::new(format!("{scope}{cursor}")))
+      let mut full_cursor = String::with_capacity(scope.len() + cursor.len());
+      full_cursor.push_str(scope);
+      full_cursor.push_str(cursor);
+      Some(ListCursor::new(full_cursor))
     }
     None => None,
   };
   let mut raw_meta_li = Vec::new();
   let mut delimited_prefix_li = Vec::new();
-  let mut seen_prefix: HashSet<String> = HashSet::new();
+  let delim = opt.delimiter.as_deref().filter(|d| !d.is_empty());
+  let mut seen_prefix: Option<HashSet<Box<str>>> = delim.map(|_| HashSet::new());
   let mut truncated = false;
-  let mut last_rel: Option<Box<str>> = opt.cursor.clone();
+  let mut last_rel_buf = String::new();
+  let mut has_last_rel = false;
+  if let Some(initial_cursor) = opt.cursor.as_deref() {
+    last_rel_buf.push_str(initial_cursor);
+    has_last_rel = true;
+  }
+  let mut page_last_full = String::new();
 
   loop {
     let remaining = opt
@@ -445,7 +653,7 @@ pub(crate) async fn list_pages_raw<S: ObjStore>(
     }
     let page = store
       .list_page(&ListPageReq {
-        prefix: full_prefix.clone().into_boxed_str(),
+        prefix: full_prefix_box.clone(),
         start_after: cursor_full,
         limit: remaining,
       })
@@ -456,37 +664,44 @@ pub(crate) async fn list_pages_raw<S: ObjStore>(
       break;
     }
     let mut stopped = false;
-    let mut page_last_full: Option<String> = None;
-    let mut page_last_rel: Option<Box<str>> = None;
+    page_last_full.clear();
     for meta in page.item_li {
-      if meta.key.as_str().starts_with(R2_META_PREFIX) {
-        page_last_full = Some(meta.key.as_str().to_owned());
+      let key_str = meta.key.as_str();
+      if key_str.starts_with(R2_META_PREFIX) {
+        page_last_full.clear();
+        page_last_full.push_str(key_str);
         continue;
       }
       let Some(stripped) = (match scope_prefix {
-        Some(prefix) => meta.key.as_str().strip_prefix(prefix),
-        None => Some(meta.key.as_str()),
+        Some(prefix) => key_str.strip_prefix(prefix),
+        None => Some(key_str),
       }) else {
         continue;
       };
-      page_last_full = Some(meta.key.as_str().to_owned());
-      page_last_rel = Some(Box::from(stripped));
-      if let Some(delim) = opt.delimiter.as_deref()
-        && !delim.is_empty()
+      page_last_full.clear();
+      page_last_full.push_str(key_str);
+      if let Some(delim) = delim
         && let Some(rest) = stripped.strip_prefix(rel)
         && let Some(pos) = rest.find(delim)
       {
-        let group = format!("{rel}{}", &rest[..pos + delim.len()]);
-        if !seen_prefix.contains(&group) {
+        let prefix_len = pos + delim.len();
+        let mut group = String::with_capacity(rel.len() + prefix_len);
+        group.push_str(rel);
+        group.push_str(&rest[..prefix_len]);
+        let seen = seen_prefix.get_or_insert_with(HashSet::new);
+        if !seen.contains(group.as_str()) {
           if raw_meta_li.len() + delimited_prefix_li.len() >= opt.limit {
             stopped = true;
             truncated = true;
             break;
           }
-          seen_prefix.insert(group.clone());
-          delimited_prefix_li.push(group.into_boxed_str());
+          let group_box = group.into_boxed_str();
+          seen.insert(group_box.clone());
+          delimited_prefix_li.push(group_box);
         }
-        last_rel = page_last_rel.clone();
+        last_rel_buf.clear();
+        last_rel_buf.push_str(stripped);
+        has_last_rel = true;
         continue;
       }
       if raw_meta_li.len() + delimited_prefix_li.len() >= opt.limit {
@@ -494,14 +709,13 @@ pub(crate) async fn list_pages_raw<S: ObjStore>(
         truncated = true;
         break;
       }
-      last_rel = page_last_rel.clone();
+      last_rel_buf.clear();
+      last_rel_buf.push_str(stripped);
+      has_last_rel = true;
       raw_meta_li.push(meta);
     }
     if stopped {
       break;
-    }
-    if let Some(last) = page_last_rel {
-      last_rel = Some(last);
     }
     if !page.truncated {
       break;
@@ -512,12 +726,12 @@ pub(crate) async fn list_pages_raw<S: ObjStore>(
     }
     cursor_full = page
       .next_cursor
-      .or_else(|| page_last_full.map(ListCursor::new));
+      .or_else(|| (!page_last_full.is_empty()).then(|| ListCursor::new(page_last_full.clone())));
     if cursor_full.is_none() || page_len == 0 {
       break;
     }
   }
 
-  let cursor = if truncated { last_rel } else { None };
+  let cursor = (truncated && has_last_rel).then(|| last_rel_buf.into_boxed_str());
   Ok((raw_meta_li, delimited_prefix_li, truncated, cursor))
 }

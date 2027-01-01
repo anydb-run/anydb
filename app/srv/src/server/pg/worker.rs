@@ -227,7 +227,6 @@ where
     )));
   }
   let _ = install_default_share();
-  let core = current_net_core();
   let mut handle_li = Vec::new();
   // Long-running tasks of this core live outside `handle_li`: they only leave
   // on the stop latch, so they are drained before the tenant plane closes
@@ -295,48 +294,20 @@ where
   let spawn_res: Result<()> = cold_pin(|| async {
     #[cfg(feature = "worker_workerd")]
     if roles.worker {
-      let worker_obj = obj.clone().ok_or_else(|| {
-        Error::Invalid(String::from(
-          "worker runtime requires a configured local or remote ObjStore",
-        ))
-      })?;
-      let (memory_budget, max_workers, timeout_ms) = worker_limits(&cfg)?;
-      let worker_runtime = WorkerdRuntime::with_node_roles(
-        Rc::clone(&engine),
-        Some(worker_obj),
-        memory_budget,
-        max_workers,
-        roles.cron && is_first,
-        Some(WorkerKv::for_node(&cfg, roles, is_first)),
-      )
-      .map_err(|err| Error::Server(err.to_string()))?
-      .with_refresh_ms(worker_refresh_ms(&cfg))
-      .with_exec_timeout(timeout_ms)
-      .with_secret_keyring(load_worker_secret_keyring(&cfg)?);
-      let (fetch_tx, fetch_rx) = cfg.node.worker_http_listen.map(|_| fetch_channel()).unzip();
-      if let (Some(addr), Some(tx)) = (cfg.node.worker_http_listen, fetch_tx)
-        && let Some(http_handle) = spawn_worker_http(addr, tx, timeout_ms, &stop, drain_gate)?
-      {
-        handle_li.push(http_handle);
-      }
-      let worker_stop = stop.clone();
-      let worker_handle = try_spawn_local_in(
-        BACKGROUND_GROUP,
-        cold_pin(move || async move {
-          cold_pin(|| {
-            worker_runtime.run_with_secret_cdc_and_fetch(
-              worker_stop,
-              deploy_rx,
-              fetch_rx,
-              commit_wake,
-            )
-          })
-          .await;
-          Ok(())
-        }),
-      )
-      .map_err(|err| Error::Server(format!("failed to spawn worker runtime: {err}")))?;
-      handle_li.push(worker_handle);
+      spawn_pg_worker_runtime(
+        PgWorkerRuntimeArgs {
+          cfg: &cfg,
+          engine: &engine,
+          obj: obj.clone(),
+          roles,
+          is_first,
+          stop: &stop,
+          deploy_rx,
+          commit_wake,
+          drain_gate,
+        },
+        &mut handle_li,
+      )?;
     } else {
       let _ = (deploy_rx, commit_wake, drain_gate);
       #[cfg(feature = "role-cron")]
@@ -370,11 +341,6 @@ where
     );
     if let (Some(mut net_cfg), Some(plain_cancel)) = (net_cfg, cancel.plain) {
       net_cfg.cancel = cancel.hub.clone();
-      let pg_cfg = cfg
-        .engine_cfg(EngineId::PG)
-        .ok_or_else(|| Error::Invalid(String::from("missing pg listener configuration")))?;
-      let listener =
-        Listener::bind_tcp(core.clone(), pg_cfg.plain_listen, net_cfg).map_err(Error::PgNet)?;
       let plain_hook = hook(Rc::clone(&engine));
       let plain_hook = match signal_rx.take() {
         Some(rx) => plain_hook
@@ -384,33 +350,19 @@ where
         None if is_first => plain_hook.without_notify(),
         None => plain_hook.without_notify().without_cancel(),
       };
-      let server = Server::new(
-        server_cfg(&cfg, engine.node_id_wire()),
-        auth_of(&engine),
-        Some(plain_cancel),
-        plain_hook,
-      )
-      .map_err(|err| Error::Server(err.to_string()))?
-      .with_cancel_registry(registry.clone())
-      .with_idle_group(idle_group.clone());
-      stat_li.borrow_mut().push(server.stat());
       let plain_opener = opener(Rc::clone(&engine))?;
-      let plain_stop = stop.clone();
-      let task_stop = stop.clone();
-      let plain_handle = try_spawn_local_in(
-        OLTP_GROUP,
-        cold_pin(move || async move {
-          let result = cold_pin(move || server.run(listener, plain_stop, plain_opener))
-            .await
-            .map_err(|err| Error::Server(err.to_string()));
-          if result.is_err() {
-            task_stop.trigger();
-          }
-          result
-        }),
-      )
-      .map_err(|err| Error::Server(format!("failed to spawn pg plain listener: {err}")))?;
-      handle_li.push(plain_handle);
+      handle_li.push(spawn_plain_pg_listener(PlainPgArgs {
+        cfg: &cfg,
+        engine: &engine,
+        net_cfg,
+        plain_cancel,
+        plain_hook,
+        plain_opener,
+        registry: &registry,
+        idle_group: &idle_group,
+        stat_li: &stat_li,
+        stop: &stop,
+      })?);
     }
 
     // Every other enabled engine shares this worker core's event loop and
@@ -468,84 +420,42 @@ where
     handle_li.extend(extra_res?);
     if let (Some((mut tls_net, tls_server_cfg)), Some(tls_cancel)) = (tls_cfg, cancel.tls) {
       tls_net.cancel = cancel.hub.clone();
-      let addr = cfg
-        .engine_cfg(EngineId::PG)
-        .and_then(|cfg| cfg.tls_listen)
-        .ok_or_else(|| Error::Invalid(String::from("missing pg TLS listener configuration")))?;
-      let tls_listener = Listener::bind_tcp(core, addr, tls_net).map_err(Error::PgNet)?;
-      let tls_server = Server::new(
-        ServerCfg {
-          tls_mode: TlsMode::Require,
-          ..tls_server_cfg
-        },
-        auth_of(&engine),
-        Some(tls_cancel),
-        hook(Rc::clone(&engine)).without_notify().without_cancel(),
-      )
-      .map_err(|err| Error::Server(err.to_string()))?
-      .with_cancel_registry(registry.clone())
-      .with_idle_group(idle_group.clone());
-      stat_li.borrow_mut().push(tls_server.stat());
       let tls_opener = opener(Rc::clone(&engine))?;
-      let tls_stop = stop.clone();
-      let task_stop = stop.clone();
-      let tls_handle = try_spawn_local_in(
-        OLTP_GROUP,
-        cold_pin(move || async move {
-          let result = cold_pin(move || tls_server.run(tls_listener, tls_stop, tls_opener))
-            .await
-            .map_err(|err| Error::Server(err.to_string()));
-          if result.is_err() {
-            task_stop.trigger();
-          }
-          result
-        }),
-      )
-      .map_err(|err| Error::Server(format!("failed to spawn pg TLS listener: {err}")))?;
-      handle_li.push(tls_handle);
+      let tls_hook = hook(Rc::clone(&engine)).without_notify().without_cancel();
+      handle_li.push(spawn_tls_pg_listener(TlsPgArgs {
+        cfg: &cfg,
+        engine: &engine,
+        tls_net,
+        tls_server_cfg,
+        tls_cancel,
+        tls_hook,
+        tls_opener,
+        registry: &registry,
+        idle_group: &idle_group,
+        stat_li: &stat_li,
+        stop: &stop,
+      })?);
     }
 
     if is_first
       && let Some(path) = cfg.uds_path()
       && let Some(uds_cancel) = cancel.uds
     {
-      let uds_engine = Rc::clone(&engine);
-      let uds_auth = auth_of(&engine);
-      let uds_cfg = cfg.clone();
-      let uds_stop = stop.clone();
-      let uds_stat = Rc::clone(&stat_li);
-      let uds_registry = registry.clone();
-      let uds_idle_group = idle_group.clone();
       let uds_opener = opener(Rc::clone(&engine))?;
       let uds_hook = hook(Rc::clone(&engine));
-      let task_stop = stop.clone();
-      let uds_handle = try_spawn_local_in(
-        OLTP_GROUP,
-        cold_pin(move || async move {
-          let result = cold_pin(move || {
-            serve_uds(UdsCtx {
-              cfg: uds_cfg,
-              engine: uds_engine,
-              auth: uds_auth,
-              path,
-              stop: uds_stop,
-              stat_li: uds_stat,
-              cancel: uds_cancel,
-              registry: uds_registry,
-              idle_group: uds_idle_group,
-              opener: uds_opener,
-              hook: uds_hook,
-            })
-          })
-          .await;
-          if result.is_err() {
-            task_stop.trigger();
-          }
-          result
-        }),
-      )
-      .map_err(|err| Error::Server(format!("failed to spawn pg UDS listener: {err}")))?;
-      handle_li.push(uds_handle);
+      handle_li.push(spawn_uds_pg_listener(UdsCtx {
+        cfg: cfg.clone(),
+        engine: Rc::clone(&engine),
+        auth: auth_of(&engine),
+        path,
+        stop: stop.clone(),
+        stat_li: Rc::clone(&stat_li),
+        cancel: uds_cancel,
+        registry: registry.clone(),
+        idle_group: idle_group.clone(),
+        opener: uds_opener,
+        hook: uds_hook,
+      })?);
     }
     if is_first {
       task_li.push(
@@ -587,6 +497,256 @@ where
     )
   })
   .await
+}
+
+#[cfg(feature = "worker_workerd")]
+struct PgWorkerRuntimeArgs<'a, B>
+where
+  B: KvStore + CdcSource + Clone + 'static,
+{
+  cfg: &'a DaemonCfg,
+  engine: &'a Rc<EngineCtx<B, TenantPlane<B>>>,
+  obj: Option<NodeObjStore>,
+  roles: ResolvedRoles,
+  is_first: bool,
+  stop: &'a Shutdown,
+  deploy_rx: Option<DeployRx>,
+  commit_wake: Option<Rc<Notify>>,
+  drain_gate: Option<DrainGate>,
+}
+
+/// Builds and spawns the per-core embedded worker runtime outside the async boot frame.
+#[cfg(feature = "worker_workerd")]
+#[inline(never)]
+fn spawn_pg_worker_runtime<B>(
+  args: PgWorkerRuntimeArgs<'_, B>,
+  handle_li: &mut Vec<JoinHandle<Result<()>>>,
+) -> Result<()>
+where
+  B: KvStore + CdcSource + Clone + 'static,
+{
+  let PgWorkerRuntimeArgs {
+    cfg,
+    engine,
+    obj,
+    roles,
+    is_first,
+    stop,
+    deploy_rx,
+    commit_wake,
+    drain_gate,
+  } = args;
+  let worker_obj = obj.ok_or_else(|| {
+    Error::Invalid(String::from(
+      "worker runtime requires a configured local or remote ObjStore",
+    ))
+  })?;
+  let (memory_budget, max_workers, timeout_ms) = worker_limits(cfg)?;
+  let worker_runtime = WorkerdRuntime::with_node_roles(
+    Rc::clone(engine),
+    Some(worker_obj),
+    memory_budget,
+    max_workers,
+    roles.cron && is_first,
+    Some(WorkerKv::for_node(cfg, roles, is_first)),
+  )
+  .map_err(|err| Error::Server(err.to_string()))?
+  .with_refresh_ms(worker_refresh_ms(cfg))
+  .with_exec_timeout(timeout_ms)
+  .with_secret_keyring(load_worker_secret_keyring(cfg)?);
+  let (fetch_tx, fetch_rx) = cfg.node.worker_http_listen.map(|_| fetch_channel()).unzip();
+  if let (Some(addr), Some(tx)) = (cfg.node.worker_http_listen, fetch_tx)
+    && let Some(http_handle) = spawn_worker_http(addr, tx, timeout_ms, stop, drain_gate)?
+  {
+    handle_li.push(http_handle);
+  }
+  let worker_stop = stop.clone();
+  // Run HTTP-fetch-serving runtimes at full OLTP share on the owning core so
+  // foreground `/w/...` traffic is not throttled behind background tasks.
+  let sched_group = if fetch_rx.is_some() {
+    OLTP_GROUP
+  } else {
+    BACKGROUND_GROUP
+  };
+  let worker_handle = try_spawn_local_in(
+    sched_group,
+    cold_pin(move || async move {
+      worker_runtime
+        .run_with_secret_cdc_and_fetch(worker_stop, deploy_rx, fetch_rx, commit_wake)
+        .await;
+      Ok(())
+    }),
+  )
+  .map_err(|err| Error::Server(format!("failed to spawn worker runtime: {err}")))?;
+  handle_li.push(worker_handle);
+  Ok(())
+}
+
+struct PlainPgArgs<'a, B, S, Op>
+where
+  B: KvStore + Clone + 'static,
+  S: CdcFeedSpi + CdcOpen<B> + 'static,
+  Op: SessionOpenSpi + 'static,
+{
+  cfg: &'a DaemonCfg,
+  engine: &'a Rc<EngineCtx<B, TenantPlane<B>>>,
+  net_cfg: NetCfg,
+  plain_cancel: CancelCfg,
+  plain_hook: EmbedClusterHook<B, TenantPlane<B>, S>,
+  plain_opener: Op,
+  registry: &'a CancelRegistry,
+  idle_group: &'a IdlePoolGroup,
+  stat_li: &'a Rc<RefCell<Vec<ServerStat>>>,
+  stop: &'a Shutdown,
+}
+
+#[inline(never)]
+fn spawn_plain_pg_listener<B, S, Op>(
+  args: PlainPgArgs<'_, B, S, Op>,
+) -> Result<JoinHandle<Result<()>>>
+where
+  B: KvStore + Clone + 'static,
+  S: CdcFeedSpi + CdcOpen<B> + 'static,
+  Op: SessionOpenSpi + 'static,
+{
+  let PlainPgArgs {
+    cfg,
+    engine,
+    net_cfg,
+    plain_cancel,
+    plain_hook,
+    plain_opener,
+    registry,
+    idle_group,
+    stat_li,
+    stop,
+  } = args;
+  let pg_cfg = cfg
+    .engine_cfg(EngineId::PG)
+    .ok_or_else(|| Error::Invalid(String::from("missing pg listener configuration")))?;
+  let listener =
+    Listener::bind_tcp(current_net_core(), pg_cfg.plain_listen, net_cfg).map_err(Error::PgNet)?;
+  let server = Server::new(
+    server_cfg(cfg, engine.node_id_wire()),
+    auth_of(engine),
+    Some(plain_cancel),
+    plain_hook,
+  )
+  .map_err(|err| Error::Server(err.to_string()))?
+  .with_cancel_registry(registry.clone())
+  .with_idle_group(idle_group.clone());
+  stat_li.borrow_mut().push(server.stat());
+  let plain_stop = stop.clone();
+  let task_stop = stop.clone();
+  try_spawn_local_in(
+    OLTP_GROUP,
+    cold_pin(move || async move {
+      let result = cold_pin(move || server.run(listener, plain_stop, plain_opener))
+        .await
+        .map_err(|err| Error::Server(err.to_string()));
+      if result.is_err() {
+        task_stop.trigger();
+      }
+      result
+    }),
+  )
+  .map_err(|err| Error::Server(format!("failed to spawn pg plain listener: {err}")))
+}
+
+struct TlsPgArgs<'a, B, S, Op>
+where
+  B: KvStore + Clone + 'static,
+  S: CdcFeedSpi + CdcOpen<B> + 'static,
+  Op: SessionOpenSpi + 'static,
+{
+  cfg: &'a DaemonCfg,
+  engine: &'a Rc<EngineCtx<B, TenantPlane<B>>>,
+  tls_net: NetCfg,
+  tls_server_cfg: ServerCfg,
+  tls_cancel: CancelCfg,
+  tls_hook: EmbedClusterHook<B, TenantPlane<B>, S>,
+  tls_opener: Op,
+  registry: &'a CancelRegistry,
+  idle_group: &'a IdlePoolGroup,
+  stat_li: &'a Rc<RefCell<Vec<ServerStat>>>,
+  stop: &'a Shutdown,
+}
+
+#[inline(never)]
+fn spawn_tls_pg_listener<B, S, Op>(args: TlsPgArgs<'_, B, S, Op>) -> Result<JoinHandle<Result<()>>>
+where
+  B: KvStore + Clone + 'static,
+  S: CdcFeedSpi + CdcOpen<B> + 'static,
+  Op: SessionOpenSpi + 'static,
+{
+  let TlsPgArgs {
+    cfg,
+    engine,
+    tls_net,
+    tls_server_cfg,
+    tls_cancel,
+    tls_hook,
+    tls_opener,
+    registry,
+    idle_group,
+    stat_li,
+    stop,
+  } = args;
+  let addr = cfg
+    .engine_cfg(EngineId::PG)
+    .and_then(|cfg| cfg.tls_listen)
+    .ok_or_else(|| Error::Invalid(String::from("missing pg TLS listener configuration")))?;
+  let tls_listener = Listener::bind_tcp(current_net_core(), addr, tls_net).map_err(Error::PgNet)?;
+  let tls_server = Server::new(
+    ServerCfg {
+      tls_mode: TlsMode::Require,
+      ..tls_server_cfg
+    },
+    auth_of(engine),
+    Some(tls_cancel),
+    tls_hook,
+  )
+  .map_err(|err| Error::Server(err.to_string()))?
+  .with_cancel_registry(registry.clone())
+  .with_idle_group(idle_group.clone());
+  stat_li.borrow_mut().push(tls_server.stat());
+  let tls_stop = stop.clone();
+  let task_stop = stop.clone();
+  try_spawn_local_in(
+    OLTP_GROUP,
+    cold_pin(move || async move {
+      let result = cold_pin(move || tls_server.run(tls_listener, tls_stop, tls_opener))
+        .await
+        .map_err(|err| Error::Server(err.to_string()));
+      if result.is_err() {
+        task_stop.trigger();
+      }
+      result
+    }),
+  )
+  .map_err(|err| Error::Server(format!("failed to spawn pg TLS listener: {err}")))
+}
+
+#[inline(never)]
+fn spawn_uds_pg_listener<B, P, S, Op>(ctx: UdsCtx<B, P, S, Op>) -> Result<JoinHandle<Result<()>>>
+where
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+  S: CdcFeedSpi + CdcOpen<B> + 'static,
+  Op: SessionOpenSpi + 'static,
+{
+  let task_stop = ctx.stop.clone();
+  try_spawn_local_in(
+    OLTP_GROUP,
+    cold_pin(move || async move {
+      let result = cold_pin(move || serve_uds(ctx)).await;
+      if result.is_err() {
+        task_stop.trigger();
+      }
+      result
+    }),
+  )
+  .map_err(|err| Error::Server(format!("failed to spawn pg UDS listener: {err}")))
 }
 
 /// Inputs of the optional PostgreSQL Unix-socket server.
