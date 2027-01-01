@@ -153,7 +153,6 @@ impl<V: VolStore> DiskObjStore<V> {
       let mut saw_seg_opened = false;
       let mut lsm_stats = CatalogScanStats::default();
       let mut reader = WalTailReader::open(&wal_path, synced_wal_len, false).await?;
-      let mut applied_any = false;
       while let Some(rec) = reader.next_record().await? {
         max_pending_lsn = max_pending_lsn.max(rec.lsn);
         let witnessed = policy == SyncPolicy::Buffered || rec.lsn <= w_commit_lsn;
@@ -164,7 +163,6 @@ impl<V: VolStore> DiskObjStore<V> {
         if !should_apply {
           continue;
         }
-        applied_any = true;
         if matches!(rec.op, CommitOp::SegOpened { .. }) {
           saw_seg_opened = true;
         }
@@ -193,10 +191,9 @@ impl<V: VolStore> DiskObjStore<V> {
         drop(state);
         if reclaimed {
           self.bump_reclaim_epoch();
+        } else {
+          self.invalidate_catalog_page_cache();
         }
-      }
-      if applied_any {
-        self.invalidate_catalog_page_cache();
       }
       let valid_len = reader.finish().await?;
       if valid_len < w_wal_len {

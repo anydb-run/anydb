@@ -297,20 +297,31 @@ async fn commit_reclaim_ops_locked<V: VolStore>(
 
   let mut state = store.catalog.borrow_mut();
   let mut reclaimed = false;
+  let mut applied_any = false;
+  let mut apply_res: ObjResult<()> = Ok(());
   for rec in records {
-    if matches!(rec.op, CommitOp::SegReclaimed { .. }) {
-      reclaimed = true;
+    let is_reclaim = matches!(rec.op, CommitOp::SegReclaimed { .. });
+    match apply_wal_record(&mut state, rec, None) {
+      Ok(()) => {
+        applied_any = true;
+        reclaimed |= is_reclaim;
+      }
+      Err(err) => {
+        apply_res = Err(err);
+        break;
+      }
     }
-    apply_wal_record(&mut state, rec, None)?;
   }
-  state.synced_wal_len = new_wal_len;
+  if apply_res.is_ok() {
+    state.synced_wal_len = new_wal_len;
+  }
   drop(state);
   if reclaimed {
     store.bump_reclaim_epoch();
-  } else {
+  } else if applied_any {
     store.invalidate_catalog_page_cache();
   }
-  Ok(())
+  apply_res
 }
 
 async fn rotate_dest_segment_locked<V: VolStore>(

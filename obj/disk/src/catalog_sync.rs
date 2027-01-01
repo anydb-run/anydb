@@ -698,12 +698,27 @@ impl<V: VolStore> DiskObjStore<V> {
         return Err(err);
       }
     };
-    let mut state = self.catalog.borrow_mut();
-    for rec in records {
-      apply_wal_record(&mut state, rec, None)?;
+    let mut applied_any = false;
+    let mut apply_res: ObjResult<()> = Ok(());
+    {
+      let mut state = self.catalog.borrow_mut();
+      for rec in records {
+        match apply_wal_record(&mut state, rec, None) {
+          Ok(()) => applied_any = true,
+          Err(err) => {
+            apply_res = Err(err);
+            break;
+          }
+        }
+      }
+      if apply_res.is_ok() {
+        state.synced_wal_len = new_wal_len;
+      }
     }
-    state.synced_wal_len = new_wal_len;
-    Ok(())
+    if applied_any {
+      self.invalidate_catalog_page_cache();
+    }
+    apply_res
   }
 
   pub(crate) async fn persist_superblock_state(&self, vm: &mut VolRuntimeMeta) -> ObjResult<()> {

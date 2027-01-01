@@ -638,6 +638,7 @@ impl<V: VolStore> DiskObjStore<V> {
       take(&mut staged.records)
     };
     let mut apply_res: ObjResult<()> = Ok(());
+    let mut applied_any = false;
     let mut need_cp = false;
     {
       let mut state = self.catalog.borrow_mut();
@@ -649,11 +650,12 @@ impl<V: VolStore> DiskObjStore<V> {
           }
           _ => None,
         };
-        if let Err(err) =
-          apply_wal_record_with_prev(&mut state, rec, cache.as_deref_mut(), prev_entry)
-        {
-          apply_res = Err(err);
-          break;
+        match apply_wal_record_with_prev(&mut state, rec, cache.as_deref_mut(), prev_entry) {
+          Ok(()) => applied_any = true,
+          Err(err) => {
+            apply_res = Err(err);
+            break;
+          }
         }
       }
       if apply_res.is_ok() {
@@ -664,8 +666,10 @@ impl<V: VolStore> DiskObjStore<V> {
     }
     self.vol_meta.borrow_mut().active_seg_off = active_seg_off;
     self.reset_staged_locked();
-    if apply_res.is_ok() {
+    if applied_any {
       self.invalidate_catalog_page_cache();
+    }
+    if apply_res.is_ok() {
       self
         .sync_group
         .commit_gen

@@ -380,3 +380,52 @@ fn small_lsm_segments_coalesce_and_terminate_cleanly() -> TestResult {
     Ok(())
   }))
 }
+
+#[test]
+fn shared_incremental_wal_reload_and_sync_group_commit_invalidate_page_cache() -> TestResult {
+  let dir = CleanDir(temp_root("shared-sync-invalidate"));
+  let cfg = DiskCfg {
+    root: dir.0.clone(),
+    block_byte: 4096,
+    sync_policy: SyncPolicy::SyncData,
+    checksum_alg: ChecksumAlg::Crc32c,
+  };
+
+  Runtime::new()?.block_on(Box::pin(async {
+    let writer = DiskObjStore::open(cfg.clone()).await?;
+    let reader = DiskObjStore::open(cfg).await?;
+    assert!(writer.is_catalog_shared());
+    assert!(reader.is_catalog_shared());
+
+    let k1 = ObjKey::parse("w2/sh/k1")?;
+    let k2 = ObjKey::parse("w2/sh/k2")?;
+    writer.put(&k1, b"v1", PutCond::if_absent()).await?;
+    let _ = writer.checkpoint_catalog().await?;
+
+    let req = ListPageReq::prefix("w2/sh/", 16);
+    let r1 = reader.read_page(ReadPageReq::Scan(&req)).await?;
+    assert_eq!(r1.item_li.len(), 1);
+    assert_eq!(r1.item_li[0].meta.key, k1);
+
+    let (stats_before, _) = catalog_cache_stats();
+    let r1_cached = reader.read_page(ReadPageReq::Scan(&req)).await?;
+    let (stats_after, _) = catalog_cache_stats();
+    assert_eq!(r1_cached, r1);
+    assert!(stats_after.hits > stats_before.hits);
+
+    // Mutate via sync_group (SyncData) on writer without checkpointing so reader replays WAL tail.
+    writer.put(&k2, b"v2", PutCond::if_absent()).await?;
+    assert!(writer.delete(&k1, DeleteCond::any()).await?);
+
+    // Writer's own sync-group commit must invalidate writer's cached page.
+    let w_page = writer.read_page(ReadPageReq::Scan(&req)).await?;
+    assert_eq!(w_page.item_li.len(), 1);
+    assert_eq!(w_page.item_li[0].meta.key, k2);
+
+    // Reader's incremental WAL reload must invalidate reader's cached page.
+    let r2 = reader.read_page(ReadPageReq::Scan(&req)).await?;
+    assert_eq!(r2.item_li.len(), 1);
+    assert_eq!(r2.item_li[0].meta.key, k2);
+    Ok(())
+  }))
+}
