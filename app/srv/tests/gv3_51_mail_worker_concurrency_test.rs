@@ -154,7 +154,8 @@ fn gv3_51_concurrent_inbound_worker_does_not_block_fast_peer() -> TestResult {
       .await?;
     let tid = TenantId::new(created.tenant_id).ok_or("invalid tenant id")?;
 
-    let mp = MailPlane::new(kv.clone(), obj.clone())?;
+    let keyring = DkimKeyring::with_key(1, [0x77_u8; 32]);
+    let mp = MailPlane::new(kv.clone(), obj.clone())?.with_dkim_keyring(keyring.clone());
     let pool = mp
       .create_ip_pool(TenantId::ROOT, "default", true, true, 1)
       .await?;
@@ -196,7 +197,6 @@ fn gv3_51_concurrent_inbound_worker_does_not_block_fast_peer() -> TestResult {
       bucket_resource_id: Some(1),
       ..MailServerConfig::default()
     };
-    let keyring = DkimKeyring::with_key(1, [0x77_u8; 32]);
     let handle = spawn_mail_listener_for_role(
       kv,
       obj,

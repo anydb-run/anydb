@@ -192,7 +192,8 @@ fn em1_05_mail_bridge_worker_reject_550_forward_raw_chunked_and_timeout_451() ->
       .await?;
     let tid = TenantId::new(created.tenant_id).ok_or("invalid tenant id")?;
 
-    let mp = MailPlane::new(kv.clone(), obj.clone())?;
+    let keyring = DkimKeyring::with_key(1, [0x66_u8; 32]);
+    let mp = MailPlane::new(kv.clone(), obj.clone())?.with_dkim_keyring(keyring.clone());
     let pool = mp
       .create_ip_pool(TenantId::ROOT, "default", true, true, 1)
       .await?;
@@ -244,7 +245,6 @@ fn em1_05_mail_bridge_worker_reject_550_forward_raw_chunked_and_timeout_451() ->
       bucket_resource_id: Some(1),
       ..MailServerConfig::default()
     };
-    let keyring = DkimKeyring::with_key(1, [0x66_u8; 32]);
     let handle = spawn_mail_listener_for_role(
       kv,
       obj.clone(),

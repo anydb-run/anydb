@@ -624,12 +624,13 @@ fn rl10_06_owner_node_filters_trigger_outbox_shards() {
     let store = TrackedKvStore::new(true);
     let obj = MemObjStore::new();
     let mk_rt = |node: u64| {
-      let factory = TestNoSqlFactory { obj: obj.clone() };
+      // Align the single-shard mock KV owner with the active node while keeping fence checks enabled.
+      store.inner.set_owner(NodeId::new(node));
       WorkerdRuntime::from_factory(
         store.clone(),
         NodeId::new(node),
         Some(obj.clone()),
-        Some(factory),
+        Some(TestNoSqlFactory { obj: obj.clone() }),
         false,
         true,
       )
@@ -703,7 +704,6 @@ fn rl10_06_owner_node_filters_trigger_outbox_shards() {
     );
     // WorkerdEngine binds one thread-local KJ EventLoop per thread; drop rt1 before rt2.
     drop(rt1);
-
     let rt2 = mk_rt(2);
     let (_, stats2) = rt2.run_once(100, 8, 8).await.expect("node2 dispatch");
     assert_eq!((stats2.polled, stats2.delivered), (1, 1));

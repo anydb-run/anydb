@@ -249,13 +249,13 @@ fn rl10_02_sql_lexing_identity_readonly_and_s3_icode() {
     engine.tenant_plane().sync_gate_cdc().await.expect("sync");
 
     let assets = host.obj_binding("ASSETS").expect("assets");
-    for invalid in ["a\\b", "a\0b"] {
+    for invalid in ["a\\b", "a\0b", "a\nb"] {
       assert!(matches!(
         assets.put(invalid, b"rejected", ObjPutOpt::default()).await,
         Err(WorkerErr::EgressDenied(_))
       ));
     }
-    let key = "a\"b\nc\u{1f680}";
+    let key = "a\"b c\u{1f680}";
     assets
       .put(key, b"hello", ObjPutOpt::default())
       .await
