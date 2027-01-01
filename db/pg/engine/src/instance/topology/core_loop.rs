@@ -11,7 +11,7 @@ use anydb_usage::{
 use hio_chan::{
   AsyncTx, CloseHandle, MAsyncRx, MAsyncTx, Mux, mpmc, mpsc, oneshot::OneshotTx, spsc,
 };
-use hio_exec::{CoreState, spawn_local, timeout};
+use hio_exec::{CoreState, cold_stack, spawn_local, timeout};
 use hio_sync::AbortSource;
 
 use super::{usage_batch::*, *};
@@ -176,47 +176,50 @@ where
       )),
     );
   }
-  let outcome = if role == CoreRole::Infra {
-    run_infra_core_entry::<B, P, S, _, _, _, _>(
-      run.cfg,
-      InfraRoute {
-        stop: run.stop,
-        source: run.source,
-        worker_cnt: run.worker_cnt,
-        wake_mux_rx: &bus.wake_mux_rx,
-        done_mux_rx: &bus.done_mux_rx,
-        usage_recv_rx: &bus.usage_recv_rx,
-        usage_batch_mux_rx: &bus.usage_batch_mux_rx,
-        report_recv_rx: &bus.report_recv_rx,
-        infra_flushed_tx: infra_flushed_tx.take(),
-        ctx: &ctx,
-        boot_ready: run.boot_ready,
-      },
-      run.boot,
-      run.post_flush_stop,
-    )
-    .await
-  } else {
-    run_sql_core_entry(
-      run.cfg,
-      run.plugin_set,
-      (run.worker, run.post_flush_stop),
-      SqlRoute {
-        usage: &bus.usage_sender,
-        usage_batch_slot_li: &bus.usage_batch_slot_li,
-        report: &bus.report_tx,
-        wake_slot_li: &bus.wake_slot_li,
-        done_slot_li: &bus.done_slot_li,
-        stop: run.stop,
-        infra_flushed: &bus.infra_flushed_rx,
-        seed: run.seed,
-        ctx: &ctx,
-        boot_ready: run.boot_ready,
-      },
-      run.boot,
-    )
-    .await
-  };
+  let outcome = cold_stack(async {
+    if role == CoreRole::Infra {
+      run_infra_core_entry::<B, P, S, _, _, _, _>(
+        run.cfg,
+        InfraRoute {
+          stop: run.stop,
+          source: run.source,
+          worker_cnt: run.worker_cnt,
+          wake_mux_rx: &bus.wake_mux_rx,
+          done_mux_rx: &bus.done_mux_rx,
+          usage_recv_rx: &bus.usage_recv_rx,
+          usage_batch_mux_rx: &bus.usage_batch_mux_rx,
+          report_recv_rx: &bus.report_recv_rx,
+          infra_flushed_tx: infra_flushed_tx.take(),
+          ctx: &ctx,
+          boot_ready: run.boot_ready,
+        },
+        run.boot,
+        run.post_flush_stop,
+      )
+      .await
+    } else {
+      run_sql_core_entry(
+        run.cfg,
+        run.plugin_set,
+        (run.worker, run.post_flush_stop),
+        SqlRoute {
+          usage: &bus.usage_sender,
+          usage_batch_slot_li: &bus.usage_batch_slot_li,
+          report: &bus.report_tx,
+          wake_slot_li: &bus.wake_slot_li,
+          done_slot_li: &bus.done_slot_li,
+          stop: run.stop,
+          infra_flushed: &bus.infra_flushed_rx,
+          seed: run.seed,
+          ctx: &ctx,
+          boot_ready: run.boot_ready,
+        },
+        run.boot,
+      )
+      .await
+    }
+  })
+  .await;
   (boot, outcome)
 }
 
