@@ -3,7 +3,7 @@
 //! The crate owns the byte-level dialect only: it decodes a receive buffer into
 //! borrowed [`RespFrame`] values, encodes replies into `hio_buf` buffers,
 //! splits inline command lines, recognizes the core connection commands,
-//! carries the generated Valkey 9.2.1 command catalogue and the official
+//! carries the generated Valkey 9.2.2 command catalogue and the official
 //! error replies. Command dispatch, storage and authentication live in
 //! `anydb_valkey_engine`.
 

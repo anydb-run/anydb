@@ -2,6 +2,7 @@
 
 use std::{
   error::Error,
+  process::id as process_id,
   str::from_utf8,
   time::{SystemTime, UNIX_EPOCH},
 };
@@ -166,12 +167,18 @@ fn section_titles(info: &str) -> Vec<&str> {
     .collect()
 }
 
+fn info_field<'a>(info: &'a str, key: &str) -> Result<&'a str, Box<dyn Error>> {
+  for line in info.split("\r\n") {
+    if let Some(rest) = line.strip_prefix(key).and_then(|s| s.strip_prefix(':')) {
+      return Ok(rest);
+    }
+  }
+  Err(format!("missing INFO field {key} in:\n{info}").into())
+}
+
 fn assert_no_host_or_secret_leaks(text: &str, forbidden: &[&str]) {
   let lower = text.to_ascii_lowercase();
   for key in [
-    "os:",
-    "arch_bits:",
-    "process_id:",
     "run_id:",
     "executable:",
     "config_file:",
@@ -201,32 +208,83 @@ fn vk3_42_info_sections_defaults_dedup_and_unknown() -> TestResult {
     let expected = decode_bulk_str(&run(&store, &mut sess, &resp_cmd(&[b"INFO"])).await?)?;
     assert_eq!(
       section_titles(&expected),
-      vec!["Server", "Clients", "Replication", "Keyspace"]
+      vec![
+        "Server",
+        "Clients",
+        "Memory",
+        "Replication",
+        "CPU",
+        "Keyspace"
+      ]
     );
     assert!(expected.contains("server:anydb\r\n"));
+    assert!(expected.contains("valkey_version:9.2.2\r\n"));
+    assert!(expected.contains("redis_version:9.2.2\r\n"));
+    assert!(expected.contains("redis_mode:standalone\r\n"));
+    assert!(!info_field(&expected, "os")?.is_empty());
+    assert_eq!(info_field(&expected, "arch_bits")?, usize::BITS.to_string());
+    assert_eq!(
+      info_field(&expected, "process_id")?,
+      process_id().to_string()
+    );
+    let _uptime: u64 = info_field(&expected, "uptime_in_seconds")?.parse()?;
     assert!(expected.contains("selected_db:3\r\n"));
     assert!(expected.contains("resp_version:3\r\n"));
     assert!(expected.contains("connected_clients:1\r\n"));
     assert!(expected.contains("blocked_clients:0\r\n"));
+    let used_memory: u64 = info_field(&expected, "used_memory")?.parse()?;
+    let used_rss: u64 = info_field(&expected, "used_memory_rss")?.parse()?;
+    let used_peak: u64 = info_field(&expected, "used_memory_peak")?.parse()?;
+    assert!(used_memory > 0 && used_rss > 0 && used_peak >= used_rss);
+    assert!(expected.contains("maxmemory:0\r\n"));
+    assert!(expected.contains("maxmemory_policy:noeviction\r\n"));
     assert!(expected.contains("role:master\r\n"));
     assert!(expected.contains("connected_slaves:0\r\n"));
     assert!(expected.contains("master_repl_offset:0\r\n"));
+    for cpu_key in ["used_cpu_sys", "used_cpu_user"] {
+      let raw = info_field(&expected, cpu_key)?;
+      let (whole, frac) = raw.split_once('.').ok_or("missing decimal in CPU metric")?;
+      assert!(!whole.is_empty() && whole.bytes().all(|b| b.is_ascii_digit()));
+      assert_eq!(frac.len(), 6);
+      assert!(frac.bytes().all(|b| b.is_ascii_digit()));
+      let val: f64 = raw.parse()?;
+      assert!(val.is_finite() && val >= 0.0);
+    }
     assert_no_host_or_secret_leaks(&expected, &["4201", "4202", "secret"]);
 
     for meta in [b"default".as_slice(), b"ALL", b"Everything"] {
       let body = decode_bulk_str(&run(&store, &mut sess, &resp_cmd(&[b"INFO", meta])).await?)?;
-      assert_eq!(body, expected);
+      assert_eq!(section_titles(&body), section_titles(&expected));
+      assert_eq!(
+        info_field(&body, "valkey_version")?,
+        info_field(&expected, "valkey_version")?
+      );
+      assert_eq!(
+        info_field(&body, "redis_version")?,
+        info_field(&expected, "redis_version")?
+      );
+      assert!(info_field(&body, "used_memory")?.parse::<u64>()? > 0);
     }
 
-    // Individual sections contain only their own heading.
+    // Individual sections contain only their own heading and expected fields.
     for (arg, title) in [
       (b"server".as_slice(), "Server"),
       (b"CLIENTS", "Clients"),
+      (b"MeMoRy", "Memory"),
       (b"Replication", "Replication"),
+      (b"cpu", "CPU"),
       (b"keyspace", "Keyspace"),
     ] {
       let body = decode_bulk_str(&run(&store, &mut sess, &resp_cmd(&[b"INFO", arg])).await?)?;
       assert_eq!(section_titles(&body), vec![title]);
+      if title == "Memory" {
+        assert!(info_field(&body, "used_memory")?.parse::<u64>()? > 0);
+        assert_eq!(info_field(&body, "maxmemory")?, "0");
+        assert_eq!(info_field(&body, "maxmemory_policy")?, "noeviction");
+      } else if title == "CPU" {
+        assert!(info_field(&body, "used_cpu_sys")?.parse::<f64>()? >= 0.0);
+        assert!(info_field(&body, "used_cpu_user")?.parse::<f64>()? >= 0.0);
+      }
     }
 
     // Repeated section groups are deduplicated in canonical order.
@@ -249,6 +307,16 @@ fn vk3_42_info_sections_defaults_dedup_and_unknown() -> TestResult {
       .await?,
     )?;
     assert_eq!(section_titles(&group_b), vec!["Clients", "Keyspace"]);
+
+    let group_c = decode_bulk_str(
+      &run(
+        &store,
+        &mut sess,
+        &resp_cmd(&[b"INFO", b"cpu", b"memory", b"MEMORY"]),
+      )
+      .await?,
+    )?;
+    assert_eq!(section_titles(&group_c), vec!["Memory", "CPU"]);
 
     // Unknown and node-level sections return empty bulk string without errors.
     for unknown in [

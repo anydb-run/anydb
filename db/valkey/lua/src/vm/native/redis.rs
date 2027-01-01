@@ -17,9 +17,9 @@ use crate::{
 };
 
 /// Lua version text reported to scripts.
-const SERVER_VERSION: &[u8] = b"9.2.1";
+const SERVER_VERSION: &[u8] = b"9.2.2";
 /// Numeric form of [`SERVER_VERSION`] as `0xMMmmpp`.
-const REDIS_VERSION_NUM: f64 = 0x0009_0201 as f64;
+const REDIS_VERSION_NUM: f64 = 0x0009_0202 as f64;
 
 /// Installs the `redis` library.
 pub(super) fn install(table: &TableRef) {
