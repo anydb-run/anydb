@@ -171,7 +171,9 @@ pub fn boot_node_kv_with_mesh<'a>(
   opts: NodeKvBootOpts,
   stop: &'a Shutdown,
 ) -> BoxBootKvFut<'a> {
-  cold_pin(move || boot_node_kv_with_net(cfg, roles, opts, current_net_core(), stop))
+  cold_pin(move || async move {
+    boot_node_kv_with_net(cfg, roles, opts, current_net_core(), stop).await
+  })
 }
 
 #[cfg(feature = "role-kv")]
