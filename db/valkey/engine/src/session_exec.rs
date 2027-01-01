@@ -20,7 +20,7 @@ use crate::{
   ScanCursors, Session,
   cmd::{
     self, CmdDesc, CmdId, ConnClass, EntryFlags, KeyExtract, ResolveErr, ResolvedCmd, WireRoute,
-    resolve_wire,
+    resolve_wire, server::record_command,
   },
   meter, script,
   storage::{self, Batch, blocking, key},
@@ -267,6 +267,7 @@ impl Session {
     pre_resolved: CoreResult<ResolvedCmd, ResolveErr>,
     io: &mut ExecIo<'_, '_>,
   ) -> proto::Result<bool> {
+    record_command();
     let before = io.sink.out.len();
     let failure = match self.execute(store, cmd, pre_resolved, io).await {
       Ok(()) => None,

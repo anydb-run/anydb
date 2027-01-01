@@ -21,6 +21,7 @@ use crate::{
   cmd::{
     ResolveErr,
     client::{ClientInfoCtx, ClientMeta, dispatch as client_dispatch},
+    server::record_command,
   },
   pubsub::{self, PubSubCmd, PubSubReply},
   tracking::{self, KeyScope, TrackingCmd},
@@ -356,6 +357,7 @@ pub(super) fn try_route_conn<P, K>(
     && active.sub.is_subscribed()
     && !pubsub::is_allowed_in_subscribed_mode(active.session.version, name)
   {
+    record_command();
     let msg = pubsub::subscribed_mode_err(name);
     let emitted = write_err(state.out, state.gate, &msg)?;
     state.usage.prepare(&active.session);
@@ -364,6 +366,7 @@ pub(super) fn try_route_conn<P, K>(
   }
   let before = state.out.len();
   if let Some(action) = exec_conn_cmd(cmd, state.login.is_some(), state.gate, state.out)? {
+    record_command();
     if let Some(active) = state.login.as_ref() {
       let emitted = state.out.len().saturating_sub(before);
       state.usage.prepare(&active.session);
@@ -376,6 +379,7 @@ pub(super) fn try_route_conn<P, K>(
   }
   let Some(active) = state.login.as_ref() else {
     if !name.eq_ignore_ascii_case(b"AUTH") && !name.eq_ignore_ascii_case(b"HELLO") {
+      record_command();
       if !state.gate.is_suppressed() {
         put_noauth(state.out)?;
       }
@@ -389,6 +393,7 @@ pub(super) fn try_route_conn<P, K>(
     state.usage.add_bytes(read_len, 0);
     return match route_client(ctx, active, state.client, cmd.rest(), state.gate, state.out)? {
       Ok(emitted) => {
+        record_command();
         state.usage.add_bytes(0, emitted as u64);
         Ok(RouteOutcome::Handled(ConnAction::Continue))
       }
@@ -400,6 +405,7 @@ pub(super) fn try_route_conn<P, K>(
     state.usage.add_bytes(read_len, 0);
     return match route_pubsub(ctx, active, cmd, state.gate, state.out)? {
       Ok(emitted) => {
+        record_command();
         state.usage.add_bytes(0, emitted as u64);
         Ok(RouteOutcome::Handled(ConnAction::Continue))
       }

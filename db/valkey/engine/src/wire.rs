@@ -23,7 +23,12 @@ use hio_sync::{AbortToken, Semaphore};
 use crate::{
   ExecIo, Meter, ReplySink, ScanCursors, Session,
   blocking::WaiterHub,
-  cmd::{ConnClass, WireRoute, client::ClientMeta, resolve_wire},
+  cmd::{
+    ConnClass, WireRoute,
+    client::ClientMeta,
+    resolve_wire,
+    server::{ClientConnGuard, record_command},
+  },
   decode, fits_output_limit,
   pubsub::{PubSubHub, SubHandle},
   replica::{ReaderBoard, ReaderPin},
@@ -252,6 +257,7 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
   mut stream: S,
   secure: bool,
 ) -> Option<()> {
+  let _conn_guard = ClientConnGuard::enter();
   let policy = Policy {
     secure,
     require_tls: ctx.require_tls,
@@ -474,6 +480,7 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
         }
         usage.settle();
         let before = out.len();
+        record_command();
         if control(ctx, &mut login, &mut client, &cmd, &mut out, policy)
           .await
           .is_err()

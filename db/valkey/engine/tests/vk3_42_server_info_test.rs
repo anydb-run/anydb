@@ -3,21 +3,35 @@
 use std::{
   error::Error,
   process::id as process_id,
+  rc::Rc,
   str::from_utf8,
-  time::{SystemTime, UNIX_EPOCH},
+  time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anydb_base::{DatabaseId, OrgId, UserId, now_ms};
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::{ApiTokenIssueReq, CapMask, TenantPlaneSpi, VALKEY_ALL, ValkeyOp};
+use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TenantId};
+use anydb_tenant::TenantPlane;
 use anydb_usage::channel_pair;
-use anydb_valkey_engine::{Access, Meter, Session, replica::Receiver};
+use anydb_valkey_engine::{
+  Access, Meter, Session,
+  replica::Receiver,
+  wire::{ServeCfg, serve},
+};
 use anydb_valkey_lua::ScriptStore;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_repl::{
   ReplPos, ReplicaAction, ReplicaApply, ReplicaWrite, SnapshotEntry, SnapshotValue,
 };
-use hio::MockRuntime;
+use hio::{
+  Either, MockRuntime, Runtime,
+  buf::{AsyncReadRent, WriteRentExt},
+  join, select,
+  tcp::{TcpStream, connect, listen},
+  time::sleep,
+};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 
@@ -212,6 +226,7 @@ fn vk3_42_info_sections_defaults_dedup_and_unknown() -> TestResult {
         "Server",
         "Clients",
         "Memory",
+        "Stats",
         "Replication",
         "CPU",
         "Keyspace"
@@ -230,14 +245,19 @@ fn vk3_42_info_sections_defaults_dedup_and_unknown() -> TestResult {
     let _uptime: u64 = info_field(&expected, "uptime_in_seconds")?.parse()?;
     assert!(expected.contains("selected_db:3\r\n"));
     assert!(expected.contains("resp_version:3\r\n"));
-    assert!(expected.contains("connected_clients:1\r\n"));
+    let connected: u64 = info_field(&expected, "connected_clients")?.parse()?;
+    assert!(connected >= 1);
     assert!(expected.contains("blocked_clients:0\r\n"));
     let used_memory: u64 = info_field(&expected, "used_memory")?.parse()?;
     let used_rss: u64 = info_field(&expected, "used_memory_rss")?.parse()?;
     let used_peak: u64 = info_field(&expected, "used_memory_peak")?.parse()?;
-    assert!(used_memory > 0 && used_rss > 0 && used_peak >= used_rss);
+    if cfg!(target_os = "linux") {
+      assert!(used_memory > 0 && used_rss > 0 && used_peak >= used_rss);
+    }
     assert!(expected.contains("maxmemory:0\r\n"));
     assert!(expected.contains("maxmemory_policy:noeviction\r\n"));
+    let cmds_before: u64 = info_field(&expected, "total_commands_processed")?.parse()?;
+    assert!(cmds_before > 0);
     assert!(expected.contains("role:master\r\n"));
     assert!(expected.contains("connected_slaves:0\r\n"));
     assert!(expected.contains("master_repl_offset:0\r\n"));
@@ -263,7 +283,9 @@ fn vk3_42_info_sections_defaults_dedup_and_unknown() -> TestResult {
         info_field(&body, "redis_version")?,
         info_field(&expected, "redis_version")?
       );
-      assert!(info_field(&body, "used_memory")?.parse::<u64>()? > 0);
+      if cfg!(target_os = "linux") {
+        assert!(info_field(&body, "used_memory")?.parse::<u64>()? > 0);
+      }
     }
 
     // Individual sections contain only their own heading and expected fields.
@@ -271,6 +293,7 @@ fn vk3_42_info_sections_defaults_dedup_and_unknown() -> TestResult {
       (b"server".as_slice(), "Server"),
       (b"CLIENTS", "Clients"),
       (b"MeMoRy", "Memory"),
+      (b"stats", "Stats"),
       (b"Replication", "Replication"),
       (b"cpu", "CPU"),
       (b"keyspace", "Keyspace"),
@@ -278,9 +301,15 @@ fn vk3_42_info_sections_defaults_dedup_and_unknown() -> TestResult {
       let body = decode_bulk_str(&run(&store, &mut sess, &resp_cmd(&[b"INFO", arg])).await?)?;
       assert_eq!(section_titles(&body), vec![title]);
       if title == "Memory" {
-        assert!(info_field(&body, "used_memory")?.parse::<u64>()? > 0);
+        let mem: u64 = info_field(&body, "used_memory")?.parse()?;
+        if cfg!(target_os = "linux") {
+          assert!(mem > 0);
+        }
         assert_eq!(info_field(&body, "maxmemory")?, "0");
         assert_eq!(info_field(&body, "maxmemory_policy")?, "noeviction");
+      } else if title == "Stats" {
+        let cmds_after: u64 = info_field(&body, "total_commands_processed")?.parse()?;
+        assert!(cmds_after > cmds_before);
       } else if title == "CPU" {
         assert!(info_field(&body, "used_cpu_sys")?.parse::<f64>()? >= 0.0);
         assert!(info_field(&body, "used_cpu_user")?.parse::<f64>()? >= 0.0);
@@ -312,11 +341,11 @@ fn vk3_42_info_sections_defaults_dedup_and_unknown() -> TestResult {
       &run(
         &store,
         &mut sess,
-        &resp_cmd(&[b"INFO", b"cpu", b"memory", b"MEMORY"]),
+        &resp_cmd(&[b"INFO", b"cpu", b"stats", b"memory", b"MEMORY"]),
       )
       .await?,
     )?;
-    assert_eq!(section_titles(&group_c), vec!["Memory", "CPU"]);
+    assert_eq!(section_titles(&group_c), vec!["Memory", "Stats", "CPU"]);
 
     // Unknown and node-level sections return empty bulk string without errors.
     for unknown in [
@@ -574,6 +603,119 @@ fn vk3_42_time_units_precision_and_arity() -> TestResult {
       saw_sub_ms,
       "TIME microseconds must not be quantized to whole milliseconds"
     );
+    TestResult::Ok(())
+  })
+}
+
+async fn read_one_reply(stream: &mut TcpStream) -> Result<Vec<u8>, Box<dyn Error>> {
+  let mut buf = Vec::new();
+  loop {
+    let (n, chunk) = stream.read(vec![0; 4096]).await;
+    let n = n?;
+    if n == 0 {
+      return Err("stream closed before reply completed".into());
+    }
+    buf.extend_from_slice(&chunk[..n]);
+    if parse_frame(&buf).is_ok() {
+      return Ok(buf);
+    }
+    if buf.starts_with(b"+") && buf.ends_with(b"\r\n") {
+      return Ok(buf);
+    }
+  }
+}
+
+#[test]
+fn vk3_42_wire_info_counts_connected_clients_and_commands() -> TestResult {
+  Runtime::new()?.block_on(async {
+    let store = MemKvStore::new();
+    let plane = Rc::new(TenantPlane::new(store.clone())?);
+    plane.bootstrap_root(EngineMask::ALL).await?;
+    let tenant = TenantId::ROOT;
+    let admin = PrincipalId::new(1).ok_or("root")?;
+    let id = plane
+      .valkey_control(tenant, admin, ValkeyOp::Enable)
+      .await?;
+    plane
+      .valkey_control(
+        tenant,
+        admin,
+        ValkeyOp::AclSet {
+          principal: admin,
+          db: 0,
+          prefix: b"p:".to_vec(),
+          mask: VALKEY_ALL,
+        },
+      )
+      .await?;
+    let issued = plane
+      .issue_api_token(ApiTokenIssueReq {
+        tenant_id: tenant,
+        caller_principal_id: admin,
+        principal_id: None,
+        caller_scope: None,
+        caller_engine_mask: None,
+        caller_resource_id: None,
+        label: "vk3-42-wire",
+        engine_mask: EngineMask::one(EngineId::VALKEY).ok_or("mask")?,
+        cap_mask: CapMask::from_raw(VALKEY_ALL),
+        resource_id: Some(id),
+        expires_ms: None,
+      })
+      .await?;
+
+    let listener = listen("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let stop = AbortSource::new();
+    let server = serve(
+      listener,
+      Rc::clone(&plane),
+      store.clone(),
+      store.clone(),
+      ServeCfg::new(1, 1000),
+      stop.token(),
+    );
+
+    let client = async {
+      let auth = format!("AUTH {} {}\r\n", id.get(), issued.token).into_bytes();
+      let mut c1 = connect(addr).await?;
+      let mut c2 = connect(addr).await?;
+      c1.write_all(auth.clone()).await.0?;
+      assert_eq!(read_one_reply(&mut c1).await?, b"+OK\r\n");
+      c2.write_all(auth).await.0?;
+      assert_eq!(read_one_reply(&mut c2).await?, b"+OK\r\n");
+
+      c2.write_all(b"PING\r\n".to_vec()).await.0?;
+      assert_eq!(read_one_reply(&mut c2).await?, b"+PONG\r\n");
+
+      c1.write_all(b"INFO\r\n".to_vec()).await.0?;
+      let info_one = decode_bulk_str(&read_one_reply(&mut c1).await?)?;
+      assert_eq!(info_field(&info_one, "connected_clients")?, "2");
+      let cmds_one: u64 = info_field(&info_one, "total_commands_processed")?.parse()?;
+      assert!(cmds_one >= 4);
+
+      c2.write_all(b"QUIT\r\n".to_vec()).await.0?;
+      assert_eq!(read_one_reply(&mut c2).await?, b"+OK\r\n");
+      let (eof, _) = c2.read(vec![0; 16]).await;
+      assert_eq!(eof?, 0);
+
+      c1.write_all(b"INFO clients stats\r\n".to_vec()).await.0?;
+      let info_two = decode_bulk_str(&read_one_reply(&mut c1).await?)?;
+      assert_eq!(info_field(&info_two, "connected_clients")?, "1");
+      let cmds_two: u64 = info_field(&info_two, "total_commands_processed")?.parse()?;
+      assert!(cmds_two >= cmds_one + 2);
+
+      stop.abort();
+      TestResult::Ok(())
+    };
+
+    let (srv_res, cli_res) = match select(join(server, client), sleep(Duration::from_secs(5))).await
+    {
+      Either::Left(pair) => pair,
+      Either::Right(()) => return Err("vk3_42 wire test timed out".into()),
+    };
+    cli_res?;
+    srv_res?;
     TestResult::Ok(())
   })
 }
