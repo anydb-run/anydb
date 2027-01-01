@@ -632,12 +632,21 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
       return Ok(());
     }
     let window = &guard.window;
-    let ms = guard
-      .read_ts
-      .physical_ms
+    let now_ms = self.try_current_now_ms()?;
+    let target_ms = now_ms
       .checked_add(READ_RESERVE_MS)
       .ok_or_else(|| window.invalid("read ceiling overflow"))?;
-    let target_upper = HlcTs::new(ms, 0);
+    let capped = HlcTs::new(target_ms, 0);
+    let target_upper = if guard.read_ts < capped {
+      capped
+    } else {
+      let next_ms = guard
+        .read_ts
+        .physical_ms
+        .checked_add(1)
+        .ok_or_else(|| window.invalid("read ceiling overflow"))?;
+      HlcTs::new(next_ms, 0)
+    };
     self
       .publish_reserved_ceiling(window, target_upper, Some(guard))
       .await

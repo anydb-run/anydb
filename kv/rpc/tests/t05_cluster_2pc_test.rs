@@ -390,7 +390,7 @@ async fn t05_3node_coordinator_crash_failover_100_rounds_per_stage_zero_partial_
       client2.apply_delta(&delta).unwrap();
 
       // Advance past lock TTL so Stage 1 (prewrite-only) locks expire and roll back cleanly.
-      now_cell.set(now_cell.get() + 200);
+      now_cell.set(hlc.now().unwrap().physical_ms.max(now_cell.get()) + 200);
 
       // Replacement coordinator on Node 2 resolves reads across all 3 keys.
       let coord_rec =

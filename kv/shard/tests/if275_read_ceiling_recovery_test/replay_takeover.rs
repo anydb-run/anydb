@@ -115,6 +115,7 @@ async fn if275_same_epoch_renew_replay_and_takeover_recovery() -> Result<(), Box
     );
 
     // Losing the ts2 ceiling receipt must keep the first loss and block same-epoch reuse.
+    h.clock_ms.set(t0 + READ_RESERVE_MS + 1);
     let ts2 = HlcTs::new(h.clock_ms.get(), 9);
     let ts2_guard = mgr1.admit_read(shard, epoch1, ts2, h.clock_ms.get())?;
     obj.guard_fault.set(Some(fault));

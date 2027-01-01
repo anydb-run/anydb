@@ -64,6 +64,29 @@ pub(crate) fn unary_pack_chunk_limit(codec: &PoolCodec) -> usize {
   limit.max(stripe)
 }
 
+impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
+  pub(crate) async fn verify_fence_precheck(
+    &self,
+    key: &ObjKey,
+    fence: &FenceReq,
+  ) -> PoolResult<()> {
+    let meta = self.state.borrow().meta_store.clone();
+    let ekey = obj_entry_key(key)?;
+    // Probe `meta_store` with `IfVersion(0)` so stale epochs fail before writing EC shards,
+    // without mutating existing catalog entries or advancing the stored fence epoch.
+    let _ = meta
+      .delete(
+        &ekey,
+        DeleteCond {
+          fence: Some(fence.clone()),
+          match_cond: DeleteMatch::IfVersion(0),
+        },
+      )
+      .await?;
+    Ok(())
+  }
+}
+
 impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B, M> {
   /// Writes `data` using the cluster's default checksum algorithm into any active pool.
   pub async fn put_ec(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> PoolResult<ObjMeta> {
@@ -128,27 +151,6 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
         },
       )
       .await
-  }
-
-  pub(crate) async fn verify_fence_precheck(
-    &self,
-    key: &ObjKey,
-    fence: &FenceReq,
-  ) -> PoolResult<()> {
-    let meta = self.state.borrow().meta_store.clone();
-    let ekey = obj_entry_key(key)?;
-    // Probe `meta_store` with `IfVersion(0)` so stale epochs fail before writing EC shards,
-    // without mutating existing catalog entries or advancing the stored fence epoch.
-    let _ = meta
-      .delete(
-        &ekey,
-        DeleteCond {
-          fence: Some(fence.clone()),
-          match_cond: DeleteMatch::IfVersion(0),
-        },
-      )
-      .await?;
-    Ok(())
   }
 
   async fn select_target_with_topo_sync(&self, tier: Option<&str>) -> PoolResult<WriteTarget> {

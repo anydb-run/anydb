@@ -332,10 +332,12 @@ async fn reserve_prefetch_claims_once_and_resets_on_error_and_cancel() -> TestRe
 
   // Cancellation mid-flight during prefetch also clears `reserve_prefetch_queued`.
   let cancel_epoch = rig.grant_cancel.epoch;
+  rig.now.set(t1);
   let gc0 = rig
     .mgr2
-    .admit_read(SHARD_CANCEL, cancel_epoch, HlcTs::new(t0, 1), t0)?;
+    .admit_read(SHARD_CANCEL, cancel_epoch, HlcTs::new(t1, 1), t1)?;
   rig.mgr2.reserve_read(&gc0).await?;
+  rig.now.set(t2);
   let gc1 = rig
     .mgr2
     .admit_read(SHARD_CANCEL, cancel_epoch, HlcTs::new(t2, 0), t2)?;
