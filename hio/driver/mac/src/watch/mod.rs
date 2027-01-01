@@ -34,7 +34,7 @@ use hio_trait::{
   RawPollReady, TXT_FOREIGN_WATCH, WatchDriver, WatchFilter, foreign_handle,
 };
 use libc::{
-  ENOENT, ESRCH, EV_ADD, EV_CLEAR, EV_DELETE, EV_ONESHOT, EV_UDATA_SPECIFIC, EVFILT_PROC,
+  ECHILD, ENOENT, ESRCH, EV_ADD, EV_CLEAR, EV_DELETE, EV_ONESHOT, EV_UDATA_SPECIFIC, EVFILT_PROC,
   EVFILT_READ, EVFILT_TIMER, EVFILT_VNODE, EVFILT_WRITE, NOTE_ATTRIB, NOTE_DELETE, NOTE_EXIT,
   NOTE_EXITSTATUS, NOTE_EXTEND, NOTE_RENAME, NOTE_USECONDS, NOTE_WRITE, O_CLOEXEC, O_EVTONLY,
   WNOHANG, c_int, kevent64_s, open, pid_t, waitpid,
@@ -432,7 +432,27 @@ impl WatchDriver for MacDriver {
     })
     .await?;
 
-    Ok(decode_proc_status(raw_res))
+    // Reap a direct child process so it does not linger as a zombie after
+    // `NOTE_EXIT`; non-child targets report `ECHILD` and keep the knote status.
+    let mut st: c_int = 0;
+    loop {
+      // SAFETY: `st` points to a local writable `c_int`, and `WNOHANG` never blocks.
+      let waited = unsafe { waitpid(pid as pid_t, &raw mut st, WNOHANG) };
+      if waited == pid as pid_t {
+        return Ok(decode_proc_status(i64::from(st)));
+      }
+      if waited == 0 {
+        return wait_pid_nonblock(self, pid, token).await;
+      }
+      let err = last_os_err();
+      if interrupted(&err) {
+        continue;
+      }
+      if err.raw_os_error() == Some(ECHILD) {
+        return Ok(decode_proc_status(raw_res));
+      }
+      return Err(err);
+    }
   }
 
   /// Waits for `kind` readiness on a raw non-socket `handle`.

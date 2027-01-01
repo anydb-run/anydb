@@ -197,12 +197,37 @@ fn gv1_05_spill_enforces_instance_tenant_and_core_quotas_without_leaks() -> Test
   Ok(())
 }
 
+/// Spawns and reaps a trivial helper child so its PID is guaranteed dead and valid.
+#[cfg(unix)]
+fn dead_child_pid() -> Result<u32, Box<dyn error::Error>> {
+  let mut child = process::Command::new("sh")
+    .args(["-c", "exit 0"])
+    .stdin(process::Stdio::null())
+    .stdout(process::Stdio::null())
+    .stderr(process::Stdio::null())
+    .spawn()?;
+  let pid = child.id();
+  let status = child.wait()?;
+  if !status.success() {
+    return Err(format!("dead helper exited with {status}").into());
+  }
+  Ok(pid)
+}
+
+/// Returns `0` on platforms where `probe_os_pid` treats only pid `0` as exited.
+#[cfg(not(unix))]
+fn dead_child_pid() -> Result<u32, Box<dyn error::Error>> {
+  Ok(0)
+}
+
 #[test]
 fn gv1_05_startup_sweep_cleans_dead_pid_and_unowned_orphans_preserving_live() -> TestResult {
   let explicit_dir = TempSpillDir::new("sweep-explicit")?;
   let auto_dir = TempSpillDir::new("sweep-auto")?;
   let count_dir = TempSpillDir::new("sweep-count")?;
-  let dead_name = "transition-4294967295-ThreadId(1)-1-0.spill";
+  let dead_pid = dead_child_pid()?;
+  let dead_name_owned = format!("transition-{dead_pid}-ThreadId(1)-1-0.spill");
+  let dead_name = dead_name_owned.as_str();
   let stale_same_pid_name = format!(
     "transition-{}-{:?}-999999-0.spill",
     process::id(),
