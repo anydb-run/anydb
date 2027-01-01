@@ -396,12 +396,16 @@ async fn unreg_batch_get_zero_read_guard_storm_preserves_linearizability() -> Te
     .put(k1.clone(), b"v1".to_vec(), mgr2.try_current_now_ms()?)
     .await?;
 
-  let latest = client
-    .txn_get(&k0, u64::MAX, u32::MAX, mgr2.try_current_now_ms()?)
-    .await?;
-  assert!(latest.found);
+  // Observe both keys' server-assigned commit versions so `sys_clock` is causally after both
+  // writes before sampling `snap1` (store2 uses an independent `HlcClock::system`).
   let sys_clock = Rc::new(HlcClock::system(DEFAULT_MAX_DRIFT_MS)?);
-  sys_clock.observe(HlcTs::new(latest.ver_ms, latest.ver_log))?;
+  for key in [&k0, &k1] {
+    let latest = client
+      .txn_get(key, u64::MAX, u32::MAX, mgr2.try_current_now_ms()?)
+      .await?;
+    assert!(latest.found);
+    sys_clock.observe(HlcTs::new(latest.ver_ms, latest.ver_log))?;
+  }
   let snap1 = sys_clock.now()?;
 
   let coord_now = Rc::new(Cell::new(mgr2.try_current_now_ms()?));
@@ -458,6 +462,15 @@ async fn unreg_batch_get_zero_read_guard_storm_preserves_linearizability() -> Te
       .await?,
     vec![Some(b"v1".to_vec()), Some(b"v1".to_vec())]
   );
+  // Advance `sys_clock` past both v2 commits before sampling `fresh_ts` so a millisecond tick
+  // between `put(k0)` and `put(k1)` cannot leave `fresh_ts` behind `k1`'s server commit HLC.
+  for key in [&k0, &k1] {
+    let latest = client
+      .txn_get(key, u64::MAX, u32::MAX, mgr2.try_current_now_ms()?)
+      .await?;
+    assert!(latest.found);
+    sys_clock.observe(HlcTs::new(latest.ver_ms, latest.ver_log))?;
+  }
   let fresh_ts = sys_clock.now()?;
   assert_eq!(
     coord
