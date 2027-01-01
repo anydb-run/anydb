@@ -494,8 +494,10 @@ async fn explicit_begin_sync_and_rollback_leaves_reconnected_session_clean() {
     let mut client2 = dial_logged_in(addr).await;
     let mut batch = Vec::new();
     batch.extend_from_slice(&parse_frame("u", "SELECT 1", &[]));
-    batch.extend_from_slice(&bind_frame("q", "u"));
-    batch.extend_from_slice(&execute_frame("q", 0));
+    batch.extend_from_slice(&bind_frame("q1", "u"));
+    batch.extend_from_slice(&execute_frame("q1", 0));
+    batch.extend_from_slice(&bind_frame("q2", "u"));
+    batch.extend_from_slice(&execute_frame("q2", 0));
     batch.extend_from_slice(&sync_frame());
     client2.write(&batch).await.expect("reconnected pipeline");
     let frames = client2
@@ -548,8 +550,10 @@ async fn pipeline_sync_commits_clean_series_and_rolls_back_failed_series() {
 
     let mut batch = Vec::new();
     batch.extend_from_slice(&parse_frame("s", "SELECT 1", &[]));
-    batch.extend_from_slice(&bind_frame("p", "s"));
-    batch.extend_from_slice(&execute_frame("p", 0));
+    batch.extend_from_slice(&bind_frame("p1", "s"));
+    batch.extend_from_slice(&execute_frame("p1", 0));
+    batch.extend_from_slice(&bind_frame("p2", "s"));
+    batch.extend_from_slice(&execute_frame("p2", 0));
     batch.extend_from_slice(&sync_frame());
     client.write(&batch).await.expect("clean pipeline");
     let frame_li = client.until_ready().await.expect("clean pipeline result");
@@ -558,6 +562,9 @@ async fn pipeline_sync_commits_clean_series_and_rolls_back_failed_series() {
     // A parse failure inside the series must roll the implicit transaction
     // back at `Sync`, not commit the earlier statement.
     let mut batch = Vec::new();
+    batch.extend_from_slice(&parse_frame("s2", "SELECT 1", &[]));
+    batch.extend_from_slice(&bind_frame("p3", "s2"));
+    batch.extend_from_slice(&execute_frame("p3", 0));
     batch.extend_from_slice(&parse_frame("bad", "bad sql", &[]));
     batch.extend_from_slice(&sync_frame());
     client.write(&batch).await.expect("failed pipeline");

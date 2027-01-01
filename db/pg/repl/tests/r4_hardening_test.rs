@@ -299,12 +299,8 @@ async fn copy_initial_table_rejects_corrupt_copy_out_and_missing_copy_done() -> 
   frame1.extend_from_slice(&1_i16.to_be_bytes());
   frame1.extend_from_slice(&1_i32.to_be_bytes());
   frame1.push(b'a');
-  let mut frame2 = Vec::new();
-  frame2.extend_from_slice(&1_i16.to_be_bytes());
-  frame2.extend_from_slice(&1_i32.to_be_bytes());
-  frame2.push(b'b');
-  let mut frame3 = Vec::new();
-  frame3.extend_from_slice(&(-1_i16).to_be_bytes());
+  let frame2 = [&1_i16.to_be_bytes()[..], &1_i32.to_be_bytes()[..], b"b"].concat();
+  let frame3 = (-1_i16).to_be_bytes().to_vec();
   let ok = run_copy_with_frames(
     true,
     vec![
@@ -327,6 +323,7 @@ struct FailBackendState {
   tso: u64,
   fail_get: bool,
   fail_write_atomic: bool,
+  fail_write_atomic_on_delete: bool,
   fail_safe_point: bool,
   fail_cas: bool,
 }
@@ -389,7 +386,12 @@ impl ReplBackend for FailBackend {
     write_li: &[ReplWrite],
   ) -> Result<bool> {
     let mut state = self.inner.borrow_mut();
-    if state.fail_write_atomic {
+    if state.fail_write_atomic
+      || (state.fail_write_atomic_on_delete
+        && write_li
+          .iter()
+          .any(|write| matches!(write, ReplWrite::Delete { .. })))
+    {
       return Err(Error::Backend("injected write_atomic failure".into()));
     }
     for (key, expected) in guard_li {
@@ -549,7 +551,12 @@ fn service_cleanup_and_create_rollback_propagate_errors() {
       Some(Error::Backend(msg)) if msg == "injected write_atomic failure"
     ));
 
-    backend.inner.borrow_mut().fail_safe_point = true;
+    {
+      let mut state = backend.inner.borrow_mut();
+      state.fail_write_atomic = false;
+      state.fail_write_atomic_on_delete = true;
+      state.fail_safe_point = true;
+    }
     let diag = service
       .handle_command(
         &sess,
@@ -572,14 +579,19 @@ fn failed_stream_setup_and_persist_finish_failure_release_lease() {
   let cfg = config();
   let key = slot_key(1, 1, "slot_leak");
 
+  let insert_leased = |name: &str| {
+    let mut slot = SlotState::try_new(name, "pgoutput", 0).expect("slot");
+    slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
+    backend
+      .inner
+      .borrow_mut()
+      .row_map
+      .insert(key.clone(), slot.encode().expect("encode"));
+    slot
+  };
+
   // 1. `PgReplStream::new` with invalid `start_lsn = 1` releases the KV lease on `finish()`.
-  let mut slot = SlotState::try_new("slot_leak", "pgoutput", 0).expect("slot");
-  slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
-  backend
-    .inner
-    .borrow_mut()
-    .row_map
-    .insert(key.clone(), slot.encode().expect("encode"));
+  let slot = insert_leased("slot_leak");
   let mut bad_setup = setup();
   bad_setup.start_lsn = 1;
   let mut stream = PgReplStream::new(
@@ -597,13 +609,7 @@ fn failed_stream_setup_and_persist_finish_failure_release_lease() {
   assert_eq!(released.lease_owner, 0);
 
   // 2. Dropping a failed `PgReplStream::new` without `finish()` also releases the KV lease.
-  let mut slot2 = SlotState::try_new("slot_leak", "pgoutput", 0).expect("slot");
-  slot2.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
-  backend
-    .inner
-    .borrow_mut()
-    .row_map
-    .insert(key.clone(), slot2.encode().expect("encode"));
+  let slot2 = insert_leased("slot_leak");
   let stream2 = PgReplStream::new(backend.clone(), cfg.clone(), slot2, bad_setup);
   runtime.block_on(Box::pin(async {
     drop(stream2);
@@ -615,13 +621,7 @@ fn failed_stream_setup_and_persist_finish_failure_release_lease() {
   assert_eq!(released2.lease_owner, 0);
 
   // 3. If `persist_finish` fails in `next_frame`, `stream.finish()` still cleans up.
-  let mut slot3 = SlotState::try_new("slot_leak", "pgoutput", 0).expect("slot");
-  slot3.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
-  backend
-    .inner
-    .borrow_mut()
-    .row_map
-    .insert(key.clone(), slot3.encode().expect("encode"));
+  let slot3 = insert_leased("slot_leak");
   let mut stream3 = PgReplStream::try_new(backend.clone(), cfg, slot3, setup()).expect("stream");
   runtime.block_on(Box::pin(async {
     let _ = stream3.next_frame(&abort).await.expect("CopyBothStart");
@@ -646,8 +646,9 @@ fn ensure_relation_overflow_preserves_type_announcer_and_strict_codecs() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = FailBackend::default();
   let mut cfg = config();
-  // Large enough for `Begin` (46) + `Relation` (69), too small for `Begin` + `Type` (44) + `Relation` (69).
-  cfg.max_buffer_len = 130;
+  // Large enough for `Keepalive` (18) + `Relation` (69) and `Type` (44) + `Relation` (69) + `Insert` (49),
+  // too small for `Keepalive` (18) + `Begin` (46) + `Type` (44) + `Relation` (69).
+  cfg.max_buffer_len = 170;
   let slot = SlotState::try_new("slot_rel", "pgoutput", 0).expect("slot");
   backend
     .inner
@@ -677,13 +678,15 @@ fn ensure_relation_overflow_preserves_type_announcer_and_strict_codecs() {
   };
 
   runtime.block_on(Box::pin(async {
+    assert!(sink.queue_keepalive().expect("keepalive"));
     sink.begin_txn(100, 10, false).expect("begin");
     let err = sink
       .apply_row(100, &change)
       .await
       .expect_err("overflow on Type+Relation must fail");
-    assert!(matches!(err, Error::BufferOverflow(130)), "got {err:?}");
-    // Drain the queued `Begin` frame so `Type` + `Relation` fit on retry.
+    assert!(matches!(err, Error::BufferOverflow(170)), "got {err:?}");
+    // Drain the queued `Keepalive` and `Begin` frames so `Type` + `Relation` + `Insert` fit on retry.
+    assert!(sink.pop_queued().is_some());
     assert!(sink.pop_queued().is_some());
     assert!(sink.pop_queued().is_none());
     sink.apply_row(100, &change).await.expect("retry succeeds");

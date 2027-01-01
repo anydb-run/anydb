@@ -5,11 +5,12 @@ use core::cell::Cell;
 use std::{rc::Rc, time::Duration};
 
 use anydb_base::{AuthCredential, SQLSTATE_INTERNAL_ERROR, TimeoutBudget};
+use anydb_pg_net::Error as NetError;
 use anydb_pg_proto::{
   AuthLookup, ClientExchange, FeMessage, PgResult, ReplFrame, ReplHandlerSpi, ReplOutcome,
   ReplStreamSpi, SaslInitialResponse, SaslResponse, pg_error,
 };
-use anydb_pg_server::{Incoming, Server, SessionOpenSpi, idle_deadline_ms};
+use anydb_pg_server::{Error as ServerError, Incoming, Server, SessionOpenSpi, idle_deadline_ms};
 use anydb_spi_tenant::{
   AuthSession, CapMask, ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity, TenantGate,
   TenantResult,
@@ -603,10 +604,21 @@ async fn repl_transport_error_runs_finish_and_preserves_primary_error() {
     };
     let abort = AbortSource::new();
     let mut open = DropOpen(srv_cnt);
-    server
+    let err = server
       .serve_conn(*conn, None, &abort.token(), &mut open)
       .await
-      .expect("eof closes cleanly");
+      .expect_err("truncated frame EOF must propagate primary transport error");
+    assert!(
+      !err.to_string().contains("finish failed on disconnect"),
+      "finish error must not mask primary transport error: {err}"
+    );
+    assert!(
+      matches!(
+        &err,
+        ServerError::Net(net) if matches!(net.as_ref(), NetError::UnexpectedEof)
+      ),
+      "expected UnexpectedEof primary error, got {err:?}"
+    );
   };
   let client_task = async move {
     let mut client = Client::dial(addr).await.expect("dial");

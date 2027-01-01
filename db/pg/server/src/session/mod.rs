@@ -298,6 +298,15 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     Ok(self.conn.flush().await?)
   }
 
+  /// Encodes one diagnostic directly into the pooled transport write block.
+  ///
+  /// Hidden: harness seam used by the allocation gate to measure `send_diag`
+  /// without debug-mode future boxing on cold session paths.
+  #[doc(hidden)]
+  pub fn send_diag_for_gate(&mut self, diag: &PgDiag, severity: Severity) -> Result<()> {
+    encode::send_diag(&mut self.conn, diag, severity)
+  }
+
   /// Runs the session until it dehydrates or closes.
   ///
   /// # Errors

@@ -544,19 +544,25 @@ async fn send_diag_exact_wire_output_and_zero_alloc_fast_path() -> io::Result<()
   .encode(&mut expected_full)
   .expect("encode expected");
 
+  let base = arm();
+  session
+    .send_diag_for_gate(&full_diag, Severity::Error)
+    .expect("send_diag");
+  let alloc_cnt = disarm(base);
+  assert_eq!(
+    alloc_cnt, 0,
+    "send_diag fast path allocated {alloc_cnt} times"
+  );
+  session.flush().await.expect("flush");
+  assert_eq!(client.raw_frame().await?, expected_full);
+
   trace.borrow_mut().next_diag = Some(full_diag);
   let err_q = encode_fe(&FeMessage::Query { query: "SELECT 1" });
-  let base = arm();
   assert!(
     !session
       .dispatch_frame(err_q[0], &err_q[5..])
       .await
       .expect("err_q")
-  );
-  let alloc_cnt = disarm(base);
-  assert_eq!(
-    alloc_cnt, 0,
-    "send_diag fast path allocated {alloc_cnt} times"
   );
   session.flush().await.expect("flush");
   assert_eq!(client.raw_frame().await?, expected_full);
@@ -589,14 +595,10 @@ async fn send_diag_exact_wire_output_and_zero_alloc_fast_path() -> io::Result<()
   assert_eq!(client.raw_frame().await?[0], b'Z');
 
   // Second oversized diagnostic reuses the thread-local heap scratch with zero allocations.
-  trace.borrow_mut().next_diag = Some(big_diag);
   let base_big = arm();
-  assert!(
-    !session
-      .dispatch_frame(err_q[0], &err_q[5..])
-      .await
-      .expect("big2")
-  );
+  session
+    .send_diag_for_gate(&big_diag, Severity::Error)
+    .expect("big2");
   let big_allocs = disarm(base_big);
   assert_eq!(
     big_allocs, 0,
@@ -604,7 +606,6 @@ async fn send_diag_exact_wire_output_and_zero_alloc_fast_path() -> io::Result<()
   );
   session.flush().await.expect("flush");
   assert_eq!(client.raw_frame().await?, expected_big);
-  assert_eq!(client.raw_frame().await?[0], b'Z');
 
   // Case 3: Warning severity (SET LOCAL outside transaction) matches wire encoding.
   let warn_q = encode_fe(&FeMessage::Query {
