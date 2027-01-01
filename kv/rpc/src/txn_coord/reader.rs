@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use anydb_cluster_route::RouteTarget;
 use anydb_spi_kv::{KeyRange, KvPair, VersionedVal};
 use anydb_spi_type::{DeadlineMs, NodeId, ShardId};
-use hio_exec::join_all;
+use hio_exec::{debug_cold_pin, join_all};
 use hio_quic_plain::PlainConn;
 use hio_rpc::{CallBudget, RpcConn};
 use hio_trait::UdpDriver;
@@ -289,19 +289,19 @@ impl<
         .map_err(route_err_to_kv)?;
       routed_li.push(target);
     }
-    self
-      .ensure_targets(routed_li.iter().copied(), budget, now_ms)
-      .await?;
+    debug_cold_pin(|| self.ensure_targets(routed_li.iter().copied(), budget, now_ms)).await?;
 
     let first_shard = routed_li[0].shard;
     if routed_li.iter().all(|target| target.shard == first_shard) {
       let (target, lease) = self.bound_lease(first_shard)?;
       let mode = BatchShardRead::Leased { target, lease };
-      let vals = self
-        .coord
-        .run_batch_group(&mode, &unique_key_li, budget, now_ms)
-        .await
-        .inspect_err(|_| self.invalidated = true)?;
+      let vals = debug_cold_pin(|| {
+        self
+          .coord
+          .run_batch_group(&mode, &unique_key_li, budget, now_ms)
+      })
+      .await
+      .inspect_err(|_| self.invalidated = true)?;
       if vals.len() != unique_key_li.len() {
         self.invalidated = true;
         return Err(KvRpcErr::Internal(Box::from(

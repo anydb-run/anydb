@@ -10,7 +10,7 @@ use anydb_spi_kv::{
 };
 use anydb_spi_type::{DeadlineMs, Epoch};
 use hio_ctrl::ExpBackoff;
-use hio_exec::{join_all, sleep};
+use hio_exec::{cold_pin, debug_cold_pin, join_all, sleep};
 use hio_rpc::{CallBudget, RpcConn};
 use hio_trait::UdpDriver;
 use hlc_clock::{HlcTs, WallClock};
@@ -190,10 +190,10 @@ impl<
     }
     if read_ts != LATEST {
       let mut reader = self.open_reader(read_ts, DEFAULT_ONE_SHOT_READER_TTL_MS)?;
-      let out = Box::pin(reader.batch_get(key_li, deadline)).await;
+      let out = cold_pin(|| reader.batch_get(key_li, deadline)).await;
       return release_one_shot(reader, out).await;
     }
-    self.batch_get_latest_at(key_li, read_ts, budget).await
+    debug_cold_pin(|| self.batch_get_latest_at(key_li, read_ts, budget)).await
   }
 
   /// Single-roundtrip unpinned snapshot batch read at `read_ts` across one or more shards.
@@ -210,7 +210,7 @@ impl<
     if key_li.is_empty() {
       return Ok(Vec::new());
     }
-    self.batch_get_latest_at(key_li, read_ts, budget).await
+    debug_cold_pin(|| self.batch_get_latest_at(key_li, read_ts, budget)).await
   }
 
   /// Snapshot logical MVCC scan across shards at `read_ts`, resolving intents and returning `(pairs, has_more)`.

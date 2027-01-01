@@ -3,7 +3,7 @@
 use std::{future::Future, net::SocketAddr};
 
 use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
-use hio_exec::{Either, join_all, select};
+use hio_exec::{Either, cold_pin, join_all, select};
 use hio_quic_plain::{PlainEndpoint, PlainEndpointSet, PlainStream};
 use hio_rpc::{
   CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, IdemBegin, IdemOutcome, IdemTable,
@@ -302,9 +302,9 @@ impl<St: RpcStream + 'static, S: KvLocalStore + Clone + 'static> StreamRpcHandle
   for KvRpcHandler<S>
 {
   async fn handle(&self, ctx: CallCtx, first: RpcFrame, stream: St) -> RpcResult<()> {
-    // Heap-box the per-request handler so `hio_rpc`'s `spawn_conn_task` / `select`
-    // state machines stay well below the 2 MiB default thread stack in debug builds.
-    Box::pin(self.handle_inner(ctx, first, stream)).await
+    // Heap-box the per-request handler outside the caller frame so `hio_rpc`'s
+    // `spawn_conn_task` / `select` state machines stay within the 512 KiB debug stack.
+    cold_pin(|| self.handle_inner(ctx, first, stream)).await
   }
 }
 

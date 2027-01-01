@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use anydb_cluster_route::RouteTarget;
 use anydb_spi_type::{NodeId, ShardId};
-use hio_exec::{join, join_all, sleep};
+use hio_exec::{debug_cold_pin, join, join_all, sleep};
 use hio_rpc::{CallBudget, RpcConn};
 use hio_trait::UdpDriver;
 use hlc_clock::{HlcTs, WallClock};
@@ -424,19 +424,13 @@ impl<
   ) -> Result<MultiShardSlotLi, KvRpcErr> {
     match unit {
       BatchDispatchUnit::Shard { target, key_group } => {
-        self
-          .run_batch_shard_latest(target, key_group, ctx, None)
-          .await
+        debug_cold_pin(|| self.run_batch_shard_latest(target, key_group, ctx, None)).await
       }
       BatchDispatchUnit::MultiOwner {
         owner,
         owner_shards,
         shards,
-      } => {
-        self
-          .run_multi_batch_packet(owner, &owner_shards, shards, ctx)
-          .await
-      }
+      } => debug_cold_pin(|| self.run_multi_batch_packet(owner, &owner_shards, shards, ctx)).await,
     }
   }
 
@@ -555,12 +549,13 @@ impl<
     let mut unique_val_li: Vec<Option<Option<Vec<u8>>>> = (0..unique_len).map(|_| None).collect();
     match (iter.next(), iter.next(), iter.next()) {
       (Some(u0), None, _) => {
-        apply_batch_shard_pairs(&mut unique_val_li, self.run_dispatch_unit(u0, ctx).await?)?;
+        let r0 = debug_cold_pin(|| self.run_dispatch_unit(u0, ctx)).await?;
+        apply_batch_shard_pairs(&mut unique_val_li, r0)?;
       }
       (Some(u0), Some(u1), None) => {
         let (r0, r1) = join(
-          self.run_dispatch_unit(u0, ctx),
-          self.run_dispatch_unit(u1, ctx),
+          debug_cold_pin(|| self.run_dispatch_unit(u0, ctx)),
+          debug_cold_pin(|| self.run_dispatch_unit(u1, ctx)),
         )
         .await;
         apply_batch_shard_pairs(&mut unique_val_li, r0?)?;
@@ -571,7 +566,7 @@ impl<
           [u0, u1, u2]
             .into_iter()
             .chain(iter)
-            .map(|u| self.run_dispatch_unit(u, ctx)),
+            .map(|u| debug_cold_pin(|| self.run_dispatch_unit(u, ctx))),
         )
         .await
         {
@@ -679,19 +674,14 @@ impl<
         let Some(&key) = keys.get(uid) else {
           return Err(batch_internal("batch_get key index out of range"));
         };
-        match self
-          .resolve_intent_lock_with_budget(
-            &IntentLockRef {
-              key,
-              txn_id: lock.txn_id,
-              start_ts: HlcTs::new(lock.start_ms, lock.start_log),
-              primary_key: &lock.primary_key,
-              expire_ms: lock.expire_ms,
-            },
-            budget,
-          )
-          .await
-        {
+        let lock_ref = IntentLockRef {
+          key,
+          txn_id: lock.txn_id,
+          start_ts: HlcTs::new(lock.start_ms, lock.start_log),
+          primary_key: &lock.primary_key,
+          expire_ms: lock.expire_ms,
+        };
+        match debug_cold_pin(|| self.resolve_intent_lock_with_budget(&lock_ref, budget)).await {
           Ok(()) => retry_li.push(uid),
           Err(KvRpcErr::KeyLocked) => {
             let Some(cnt) = backoff_li.get_mut(uid) else {
