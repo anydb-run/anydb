@@ -85,12 +85,14 @@ use crate::{
   error::{Error, Result},
 };
 
+mod dial_wait;
 pub(super) mod wait;
-pub(super) use wait::peer_handshake_timeout;
-use wait::{
+pub(super) use dial_wait::peer_handshake_timeout;
+use dial_wait::{
   CROSS_NODE_PEER_HANDSHAKE_TIMEOUT, LOOPBACK_PEER_HANDSHAKE_TIMEOUT, OBJ_POOL_RPC_TIMEOUT,
-  attempt_timeout, finish_timed, sleep_stop,
+  finish_timed,
 };
+use wait::{attempt_timeout, sleep_stop};
 
 #[cfg(feature = "quic-mtls")]
 pub type PeerObjRpcConn = PeerRpcConn<PlatDriver>;
