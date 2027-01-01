@@ -36,6 +36,7 @@ fn batch_internal(msg: &'static str) -> KvRpcErr {
 pub(super) type BatchKeyGroup<'a> = Vec<(usize, &'a [u8])>;
 type BatchLatestGroup<'a> = (RouteTarget, BatchKeyGroup<'a>);
 type InitialBatchResp = Result<(Vec<KvTxnBatchGetItem>, Vec<KvTxnBatchGetLock>), KvRpcErr>;
+type MultiShardSlotLi = Vec<(usize, Option<Vec<u8>>)>;
 
 enum BatchDispatchUnit<'a> {
   Shard {
@@ -175,7 +176,7 @@ fn mark_batch_slot(
 
 fn apply_batch_shard_pairs(
   unique_val_li: &mut [Option<Option<Vec<u8>>>],
-  pairs: Vec<(usize, Option<Vec<u8>>)>,
+  pairs: MultiShardSlotLi,
 ) -> Result<(), KvRpcErr> {
   for (uid, val) in pairs {
     let Some(slot) = unique_val_li.get_mut(uid) else {
@@ -192,7 +193,7 @@ fn apply_batch_shard_pairs(
 fn apply_multi_shard_ok(
   key_group: &BatchKeyGroup<'_>,
   item_li: Vec<KvTxnBatchGetItem>,
-) -> Result<Vec<(usize, Option<Vec<u8>>)>, KvRpcErr> {
+) -> Result<MultiShardSlotLi, KvRpcErr> {
   if item_li.len() != key_group.len() {
     return Err(batch_internal("batch_get response slot count mismatch"));
   }
@@ -335,7 +336,7 @@ impl<
     key_group: BatchKeyGroup<'_>,
     ctx: (HlcTs, CallBudget, u64),
     initial: Option<InitialBatchResp>,
-  ) -> Result<Vec<(usize, Option<Vec<u8>>)>, KvRpcErr> {
+  ) -> Result<MultiShardSlotLi, KvRpcErr> {
     let (read_ts, budget, now_ms) = ctx;
     let keys: Vec<&[u8]> = key_group.iter().map(|&(_, key)| key).collect();
     let mode = BatchShardRead::Latest { target, read_ts };
@@ -420,7 +421,7 @@ impl<
     &self,
     unit: BatchDispatchUnit<'_>,
     ctx: (HlcTs, CallBudget, u64),
-  ) -> Result<Vec<(usize, Option<Vec<u8>>)>, KvRpcErr> {
+  ) -> Result<MultiShardSlotLi, KvRpcErr> {
     match unit {
       BatchDispatchUnit::Shard { target, key_group } => {
         self
@@ -445,7 +446,7 @@ impl<
     owner_shards: &[ShardId],
     shards: Vec<BatchLatestGroup<'_>>,
     ctx: (HlcTs, CallBudget, u64),
-  ) -> Result<Vec<(usize, Option<Vec<u8>>)>, KvRpcErr> {
+  ) -> Result<MultiShardSlotLi, KvRpcErr> {
     let (read_ts, budget, now_ms) = ctx;
     if budget.is_expired() {
       return Err(KvRpcErr::Timeout);

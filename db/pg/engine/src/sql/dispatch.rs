@@ -547,7 +547,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
 
   /// Validates held table-lock guards before statement execution, retrying
   /// transient autocommit errors within the statement budget.
-  async fn guard_statement_table_locks_retry(
+  pub(super) async fn guard_statement_table_locks_retry(
     &mut self,
     budget: TimeoutBudget,
     abort: &AbortToken,

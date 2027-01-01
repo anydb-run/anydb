@@ -6,6 +6,7 @@
 //! remain unchanged. Larger result sets switch to streaming with bounded
 //! `O(chunk)` resident memory across `out_flat_buf` and `out_flat_span_li`.
 
+use anydb_exec::Error as ExecError;
 use anydb_pg_parser::AstArena;
 use anydb_pg_proto::{DataRowFieldList, SimpleStreamChunk, SimpleStreamStart};
 use anydb_spi_kv::KvStore;
@@ -309,7 +310,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           break;
         }
         Err(err) => {
-          if let Error::Store(ref store_err) = err
+          if let ExecError::Store(ref store_err) = err
             && is_schema_fence_err(store_err)
           {
             self.txn.stale_schema_hit = true;

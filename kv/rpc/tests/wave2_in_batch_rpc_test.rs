@@ -1,7 +1,5 @@
 //! Tests for `M_TXN_MULTI_BATCH_GET` wire validation, same-owner packing, and partial fallback.
 
-#[path = "support/cluster.rs"]
-mod cluster;
 #[path = "support/net.rs"]
 mod net;
 
@@ -19,17 +17,25 @@ use anydb_kv_rpc::{
   KvTxnBatchGetItem, KvTxnBatchGetLock, KvTxnBatchGetReq, KvTxnBatchGetResp, KvTxnCommitReq,
   KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp,
   KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp,
-  KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, MAX_BATCH_GET_KEYS, SVC_KV,
-  TXN_GET_OK, TXN_SCAN_OK, TXN_STATUS_COMMITTED, decode_err,
+  KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, SVC_KV, TXN_GET_OK,
+  TXN_SCAN_OK, TXN_STATUS_COMMITTED, decode_err,
 };
 use anydb_spi_cluster::NodeRoleMask;
-use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId};
-use cluster::SharedWallClock;
+use anydb_spi_type::{COLOCATION_KEY_TAG, DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId};
 use hio::{JoinHandle, PlatDriver, current_net_core, spawn_local};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::{RpcClient, RpcErr};
-use hlc_clock::{HlcClock, HlcTs};
+use hlc_clock::{HlcClock, HlcTs, WallClock};
 use net::loopback;
+
+#[derive(Clone)]
+struct SharedWallClock(Rc<Cell<u64>>);
+
+impl WallClock for SharedWallClock {
+  fn now_ms(&self) -> u64 {
+    self.0.get()
+  }
+}
 
 const M_TXN_MULTI_BATCH_GET: u32 = 28;
 const LATEST: HlcTs = HlcTs::new(u64::MAX, u32::MAX);
@@ -420,15 +426,21 @@ fn find_shard_keys(
   count: usize,
   now_ms: u64,
 ) -> Result<Vec<Vec<u8>>, Box<dyn Error>> {
+  // Keys starting with `COLOCATION_KEY_TAG` (`b's'`) require `b's' || u8(len) || shard || rest`
+  // framing, so plain text prefixes starting with `b's'` always fail colocation routing.
+  if prefix.as_bytes().first() == Some(&COLOCATION_KEY_TAG) {
+    return Err("prefix starting with b's' is reserved for COLOCATION_KEY_TAG".into());
+  }
   let mut out = Vec::with_capacity(count);
   let mut seq = 0_usize;
+  let max_attempts = count.saturating_mul(64).max(10_000);
   while out.len() < count {
+    if seq >= max_attempts {
+      return Err(format!("exhausted {max_attempts} attempts finding keys for {shard:?}").into());
+    }
     let key = format!("{prefix}-{seq:05}").into_bytes();
     seq += 1;
-    if client
-      .route_key(&key, now_ms)
-      .is_ok_and(|t| t.shard == shard)
-    {
+    if client.route_key(&key, now_ms)?.shard == shard {
       out.push(key);
     }
   }
@@ -549,10 +561,10 @@ async fn wave2_multi_shard_same_owner_packs_pins_ts_and_chunks() -> Result<(), B
     Rc::clone(&rig.now),
   );
   let now_ms = rig.now.get();
-  let k0 = find_shard_keys(&rig.client, ShardId(0), "s0", 1, now_ms)?[0].clone();
-  let k1 = find_shard_keys(&rig.client, ShardId(1), "s1", 1, now_ms)?[0].clone();
-  let k2 = find_shard_keys(&rig.client, ShardId(2), "s2", 1, now_ms)?[0].clone();
-  let k3 = find_shard_keys(&rig.client, ShardId(3), "s3", 1, now_ms)?[0].clone();
+  let k0 = find_shard_keys(&rig.client, ShardId(0), "k0", 1, now_ms)?[0].clone();
+  let k1 = find_shard_keys(&rig.client, ShardId(1), "k1", 1, now_ms)?[0].clone();
+  let k2 = find_shard_keys(&rig.client, ShardId(2), "k2", 1, now_ms)?[0].clone();
+  let k3 = find_shard_keys(&rig.client, ShardId(3), "k3", 1, now_ms)?[0].clone();
   rig.store1.seed(ShardId(0), &k0, b"v0");
   rig.store2.seed(ShardId(1), &k1, b"v1");
   rig.store2.seed(ShardId(2), &k2, b"v2");
