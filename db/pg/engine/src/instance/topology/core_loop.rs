@@ -11,7 +11,7 @@ use anydb_usage::{
 use hio_chan::{
   AsyncTx, CloseHandle, MAsyncRx, MAsyncTx, Mux, mpmc, mpsc, oneshot::OneshotTx, spsc,
 };
-use hio_exec::{CoreState, cold_stack, spawn_local, timeout};
+use hio_exec::{CoreState, cold_pin, spawn_local, timeout};
 use hio_sync::AbortSource;
 
 use super::{usage_batch::*, *};
@@ -176,7 +176,9 @@ where
       )),
     );
   }
-  let outcome = cold_stack(async {
+  // Move the role dispatch future out of `try_block_on`'s pinned stack frame
+  // and build it inside `#[inline(never)] cold_pin`'s transient frame.
+  let outcome = cold_pin(|| async {
     if role == CoreRole::Infra {
       run_infra_core_entry::<B, P, S, _, _, _, _>(
         run.cfg,
