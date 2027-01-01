@@ -364,6 +364,47 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       .await
   }
 
+  fn current_flat_row_li(&self) -> Vec<DataRowFieldList<'_>> {
+    build_flat_row_li(
+      &self.output.out_flat_buf,
+      &self.output.out_flat_span_li,
+      self.output.out_flat_row_cnt,
+      self.output.out_flat_col_cnt,
+    )
+  }
+
+  fn current_col_li(&self) -> Vec<FieldDescription<'_>> {
+    build_col_li(
+      self
+        .output
+        .col_name_li
+        .as_deref()
+        .map_or(&[][..], Vec::as_slice),
+      self
+        .output
+        .col_ty_li
+        .as_deref()
+        .map_or(&[][..], Vec::as_slice),
+      self
+        .output
+        .col_tymod_li
+        .as_deref()
+        .map_or(&[][..], Vec::as_slice),
+      &self.output.col_fmt_li,
+    )
+  }
+
+  async fn finish_simple_stream_err(&mut self, diag: Box<PgDiag>) -> Box<PgDiag> {
+    let res = self.abort_if_in_txn(Err(diag)).await;
+    match self
+      .finish_statement_locks(TimeoutBudget::empty(), res)
+      .await
+    {
+      Err(err) => err,
+      Ok(()) => internal("finish_statement_locks dropped error"),
+    }
+  }
+
   async fn rebind_simple_stream_stale(
     &mut self,
     text: &str,
@@ -371,11 +412,18 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     stmt_id: StmtId,
     budget: TimeoutBudget,
   ) -> PgResult<ReboundPlan> {
-    let catalog = pinned(|| self.refresh_stale_catalog(budget)).await?;
-    let (entry, literal_li) =
-      self.bind_planned_parsed(&catalog, text, &[], Some((parsed, stmt_id)))?;
-    self.check_read_only_plan(&entry.plan)?;
-    Ok((catalog, entry, literal_li))
+    let res: PgResult<ReboundPlan> = async {
+      let catalog = pinned(|| self.refresh_stale_catalog(budget)).await?;
+      let (entry, literal_li) =
+        self.bind_planned_parsed(&catalog, text, &[], Some((parsed, stmt_id)))?;
+      self.check_read_only_plan(&entry.plan)?;
+      Ok((catalog, entry, literal_li))
+    }
+    .await;
+    match res {
+      Ok(rebound) => Ok(rebound),
+      Err(diag) => Err(self.finish_simple_stream_err(diag).await),
+    }
   }
 
   async fn execute_simple_single_body(
@@ -400,9 +448,11 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         if self.txn.host_batch {
           self.check_host_batch_stmt(None)?;
         }
-        return Err(Box::new(
-          PgDiag::new(err.sqlstate(), err.message.clone()).with_position(err.char_pos),
-        ));
+        return self
+          .abort_if_in_txn(Err(Box::new(
+            PgDiag::new(err.sqlstate(), err.message.clone()).with_position(err.char_pos),
+          )))
+          .await;
       }
     };
     if self.txn.host_batch {
@@ -450,8 +500,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         },
       ));
     }
-    self.check_read_only_ast(&parsed, stmt_id)?;
-    let mut catalog = pinned(|| self.catalog_snapshot(budget)).await?;
+    self
+      .abort_if_in_txn(self.check_read_only_ast(&parsed, stmt_id))
+      .await?;
+    let mut catalog = self
+      .abort_if_in_txn(pinned(|| self.catalog_snapshot(budget)).await)
+      .await?;
     if dml_target_could_be_view(&catalog, &parsed.arena, stmt_id) {
       return run_cancellable_dispatch!(self.dispatch_parsed_locked(
         &parsed,
@@ -466,16 +520,23 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         },
       ));
     }
-    let (mut entry, mut literal_li) =
-      match self.bind_planned_parsed(&catalog, text, &[], Some((&parsed, stmt_id))) {
-        Ok(bound) => bound,
-        Err(diag) if self.stale_bind_retry(&diag) => {
-          catalog = pinned(|| self.refresh_stale_catalog(budget)).await?;
-          self.bind_planned_parsed(&catalog, text, &[], Some((&parsed, stmt_id)))?
+    let bound = match self.bind_planned_parsed(&catalog, text, &[], Some((&parsed, stmt_id))) {
+      Ok(bound) => Ok(bound),
+      Err(diag) if self.stale_bind_retry(&diag) => {
+        match pinned(|| self.refresh_stale_catalog(budget)).await {
+          Ok(refreshed) => {
+            catalog = refreshed;
+            self.bind_planned_parsed(&catalog, text, &[], Some((&parsed, stmt_id)))
+          }
+          Err(err) => Err(err),
         }
-        Err(diag) => return Err(diag),
-      };
-    self.check_read_only_plan(&entry.plan)?;
+      }
+      Err(diag) => Err(diag),
+    };
+    let (mut entry, mut literal_li) = self.abort_if_in_txn(bound).await?;
+    self
+      .abort_if_in_txn(self.check_read_only_plan(&entry.plan))
+      .await?;
     let mut literal_li_bound = literal_li.is_some();
     let mut retried_stale = false;
     loop {
@@ -498,7 +559,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       let _ = self
         .acquire_prebound_table_locks(&parsed, stmt_id, &entry, budget, abort)
         .await?;
-      let stream_res = self
+      let mut stream = match self
         .open_portal_stream(Self::entry_plan_run_req(
           &entry,
           catalog,
@@ -511,8 +572,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
             result_fmt_li: &[],
           },
         ))
-        .await;
-      let mut stream = match stream_res {
+        .await
+      {
         Ok(stream) => stream,
         Err(diag) => {
           if !retried_stale && self.take_stale_schema_retry() {
@@ -523,7 +584,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
             literal_li_bound = literal_li.is_some();
             continue;
           }
-          return Err(diag);
+          return Err(self.finish_simple_stream_err(diag).await);
         }
       };
       let eof = match self
@@ -550,11 +611,14 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
             literal_li_bound = literal_li.is_some();
             continue;
           }
-          return Err(diag);
+          return Err(self.finish_simple_stream_err(diag).await);
         }
       };
       if eof {
-        let tag = self.finish_portal_stream(stream).await?;
+        let tag = match self.finish_portal_stream(stream).await {
+          Ok(tag) => tag,
+          Err(diag) => return Err(self.finish_simple_stream_err(diag).await),
+        };
         if self.txn.state == TransactionStatus::Idle && self.has_session_table_locks() {
           let _ = self.finish_statement_locks(budget, Ok(())).await;
         }
@@ -562,15 +626,14 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         return Ok(false);
       }
       // Large result set: park the stream and emit the initial buffered chunk.
-      let portal = Portal {
-        active: true,
-        stream: Some(stream),
-        ..Default::default()
-      };
-      self
-        .plan
-        .portal
-        .insert(SIMPLE_STREAM_PORTAL.to_owned(), portal);
+      self.plan.portal.insert(
+        SIMPLE_STREAM_PORTAL.to_owned(),
+        Portal {
+          active: true,
+          stream: Some(stream),
+          ..Default::default()
+        },
+      );
       return Ok(true);
     }
   }
@@ -585,27 +648,21 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
   ) -> PgResult<SimpleStreamStart<'s>> {
     Box::pin(async move {
       self.reap_simple_stream().await?;
-      if self.txn.state == TransactionStatus::FailedTransaction
-        || self.output.copy_out_stream.is_some()
-        || self.output.copy_in_state.is_some()
-      {
-        return self
-          .execute_simple_mode_inner(sql, timeout, abort, flat)
-          .await
-          .map(SimpleStreamStart::Buffered);
-      }
       let stmt_li = split_statement(sql);
-      if stmt_li.len() != 1 {
-        return self
-          .execute_simple_mode_inner(sql, timeout, abort, flat)
-          .await
-          .map(SimpleStreamStart::Buffered);
-      }
-      let Some(&first_stmt) = stmt_li.first() else {
-        return self
-          .execute_simple_mode_inner(sql, timeout, abort, flat)
-          .await
-          .map(SimpleStreamStart::Buffered);
+      let first_stmt = match stmt_li.as_slice() {
+        [first_stmt]
+          if self.txn.state != TransactionStatus::FailedTransaction
+            && self.output.copy_out_stream.is_none()
+            && self.output.copy_in_state.is_none() =>
+        {
+          first_stmt
+        }
+        _ => {
+          return self
+            .execute_simple_mode_inner(sql, timeout, abort, flat)
+            .await
+            .map(SimpleStreamStart::Buffered);
+        }
       };
       let stripped = strip_comment(first_stmt);
       let text = stripped.trim().trim_end_matches(';').trim();
@@ -639,45 +696,11 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
             self.render_single_simple_output(flat),
           ))
         }
-        Ok(true) => {
-          let col_li = build_col_li(
-            self
-              .output
-              .col_name_li
-              .as_deref()
-              .map_or(&[][..], Vec::as_slice),
-            self
-              .output
-              .col_ty_li
-              .as_deref()
-              .map_or(&[][..], Vec::as_slice),
-            self
-              .output
-              .col_tymod_li
-              .as_deref()
-              .map_or(&[][..], Vec::as_slice),
-            &self.output.col_fmt_li,
-          );
-          let first_row_li = build_flat_row_li(
-            &self.output.out_flat_buf,
-            &self.output.out_flat_span_li,
-            self.output.out_flat_row_cnt,
-            self.output.out_flat_col_cnt,
-          );
-          Ok(SimpleStreamStart::Streaming {
-            col_li,
-            first_row_li,
-          })
-        }
+        Ok(true) => Ok(SimpleStreamStart::Streaming {
+          col_li: self.current_col_li(),
+          first_row_li: self.current_flat_row_li(),
+        }),
         Err(diag) => {
-          if self.txn.state == TransactionStatus::InTransaction {
-            let _ = pinned(|| self.abort_statement()).await;
-          }
-          if self.txn.state == TransactionStatus::Idle && self.has_session_table_locks() {
-            let _ = self
-              .finish_statement_locks(TimeoutBudget::empty(), Ok(()))
-              .await;
-          }
           Self::finish_execution(&engine, session_pid, timeout).await;
           self.reset_output();
           Err(diag)
@@ -749,14 +772,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         }
         Self::finish_execution(&engine, session_pid, budget).await;
         self.note_statement_done();
-        let row_li = build_flat_row_li(
-          &self.output.out_flat_buf,
-          &self.output.out_flat_span_li,
-          self.output.out_flat_row_cnt,
-          self.output.out_flat_col_cnt,
-        );
         return Ok(SimpleStreamChunk::End {
-          row_li,
+          row_li: self.current_flat_row_li(),
           cmd_tag: Cow::Owned(tag),
         });
       }
@@ -765,13 +782,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         .plan
         .portal
         .insert(SIMPLE_STREAM_PORTAL.to_owned(), portal);
-      let row_li = build_flat_row_li(
-        &self.output.out_flat_buf,
-        &self.output.out_flat_span_li,
-        self.output.out_flat_row_cnt,
-        self.output.out_flat_col_cnt,
-      );
-      Ok(SimpleStreamChunk::Rows(row_li))
+      Ok(SimpleStreamChunk::Rows(self.current_flat_row_li()))
     })
     .await
   }
