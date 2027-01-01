@@ -166,11 +166,14 @@ async fn rv24_04_put_stream_keeps_slow_healthy_replica_when_fast_replica_returns
 async fn rv24_04_get_stream_fails_over_on_holder_error_without_blind_nonholder_fallback() {
   let (wal, reps) = make_tracked_group();
   let key = ObjKey::parse("rv24/get/failover").unwrap();
-  let payload = b"holder-failover-stream-payload-verified";
+  // Use an external payload (> INLINE_META_MAX) so get_stream reads replica d/ blobs.
+  let payload: Vec<u8> = (0..(INLINE_META_MAX + 1))
+    .map(|i| ((i * 31 + 7) & 0xff) as u8)
+    .collect();
 
   // Commit with r2 offline so only r0 and r1 are committed holders.
   assert!(wal.set_online("r2", false));
-  wal.put(&key, payload, PutCond::if_absent()).await.unwrap();
+  wal.put(&key, &payload, PutCond::if_absent()).await.unwrap();
   assert!(wal.set_online("r2", true));
 
   // Inject pre-first-byte Corrupt error on r0; get_stream must fail over to r1.
@@ -184,7 +187,7 @@ async fn rv24_04_get_stream_fails_over_on_holder_error_without_blind_nonholder_f
     .await
     .unwrap();
   assert_eq!(n, payload.len() as u64);
-  assert_eq!(out.as_slice(), payload);
+  assert_eq!(out, payload);
 
   // If both committed holders (r0, r1) fail on get_stream while r2 (non-holder) stays online,
   // get_stream must fail explicitly instead of blindly falling back to non-holder r2.
