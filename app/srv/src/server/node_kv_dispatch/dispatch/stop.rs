@@ -19,7 +19,7 @@ use hio_exec::{
 };
 use hio_sync::Notify;
 use hio_trait::ReclaimHook;
-use ihash::{HashMap, HashMapExt};
+use ihash::HashMap;
 
 use super::super::auth::KvMeshCmd;
 
@@ -432,13 +432,8 @@ pub mod __test_reply_pool {
     });
   }
 
-  pub fn touch_and_recycle<P: Send + 'static>(cap: usize, cnt: usize)
-  where
-    P: Default,
-  {
-    let pairs: Vec<_> = (0..cnt)
-      .map(|_| pooled_oneshot_channel::<P>(cap))
-      .collect();
+  pub fn touch_and_recycle<P: Send + Default + 'static>(cap: usize, cnt: usize) {
+    let pairs: Vec<_> = (0..cnt).map(|_| pooled_oneshot_channel::<P>(cap)).collect();
     for (tx, rx) in pairs {
       let _ = tx.send(P::default());
       let _ = rx.recv();

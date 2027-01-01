@@ -13,9 +13,9 @@ use anydb_base::{Oid, PgDiag, TimeoutBudget, TimeoutCfg};
 use anydb_pg_net::{NetCfg, StreamCfg};
 use anydb_pg_proto::{
   BeMessage, BindMessage, BindReq, CopyOutStep, ErrorResponse, ExecOutput, ExecuteMessage,
-  FeMessage, FieldDescription, FormatCode, GucDelta, NotificationItem, PROTOCOL_VERSION_3,
-  ParseMessage, PgResult, ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, SqlSessionSpi,
-  StmtDescription, TransactionStatus,
+  FeMessage, FieldDescription, GucDelta, NotificationItem, PROTOCOL_VERSION_3, ParseMessage,
+  PgResult, ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, SqlSessionSpi, StmtDescription,
+  TransactionStatus,
 };
 use anydb_pg_server::{ActiveSession, Incoming, Listener, PrepEntry, PrepTable, prep_upsert};
 use anydb_spi_tenant::SessionIdentity;
@@ -382,7 +382,8 @@ fn prep_table_byte_cap_evicts_coldest_entries() {
 }
 
 #[hio::test]
-async fn oversized_single_parse_returns_54000_on_do_parse_without_clearing_cache() -> io::Result<()> {
+async fn oversized_single_parse_returns_54000_on_do_parse_without_clearing_cache() -> io::Result<()>
+{
   let (mut client, mut session, trace) = open_gate_pair().await?;
 
   let keep_parse = encode_fe(&FeMessage::Parse(

@@ -371,9 +371,11 @@ where
     .map_err(|e| cerr("load_latest", e))?;
   let has_job = |want: CompactionJobState| pre_state.job_li.iter().any(|job| job.state == want);
   let sched = CompactionScheduler::new(store, policy.sched, engine.key_domain());
-  let sched = authorized_gc_floor
-    .filter(|&ts| ts > 0)
-    .map_or(sched, |sp| sched.with_gc_safe_point(sp));
+  let sched = if let Some(sp) = authorized_gc_floor.filter(|&ts| ts > 0) {
+    sched.with_gc_safe_point(sp)
+  } else {
+    sched
+  };
   let mut report = CompactRoundReport::default();
   if has_job(CompactionJobState::Running) {
     let reclaimed = sched

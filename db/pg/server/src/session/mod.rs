@@ -246,7 +246,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Hidden: harness seam used by the allocation gate to drive decoded frames
   /// directly, without the idle-park overlay owned by the core driver.
   #[doc(hidden)]
-  pub fn for_gate(conn: Conn, auth: SessionIdentity, mut session: S) -> Result<Self> {
+  pub fn for_gate(mut conn: Conn, auth: SessionIdentity, mut session: S) -> Result<Self> {
+    // Lift the pre-authentication frame cap because the gate skips `AuthenticationOk`.
+    conn.mark_authenticated();
     let bypass_rls = auth.is_superuser;
     let foreign_key_checks = PgDialect::WIRE_FOREIGN_KEY_CHECKS;
     session.set_foreign_key_checks(foreign_key_checks);

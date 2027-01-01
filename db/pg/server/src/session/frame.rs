@@ -392,9 +392,15 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     }
     let incoming =
       PrepTable::estimate_bytes(g.0.statement.len(), g.0.query.len(), g.0.param_oid_li.len());
-    if let Err(diag) =
-      super::extended::evict_prep_for_parse(session, prep, pending_parse, portals, g.0.statement, incoming)
-        .await
+    if let Err(diag) = super::extended::evict_prep_for_parse(
+      session,
+      prep,
+      pending_parse,
+      portals,
+      g.0.statement,
+      incoming,
+    )
+    .await
     {
       return Ok(ParseAction::ExecErr(diag));
     }

@@ -360,6 +360,8 @@ dependencies = [
  "log",
  "log_init",
  "mapped_cidr",
+ "rusty_alloc",
+ "rusty_alloc-api",
  "sd_reload",
  "serde",
  "serde_nt",
@@ -1916,6 +1918,8 @@ dependencies = [
  "memento_hash",
  "quepaxa_io",
  "rel_derive",
+ "rusty_alloc",
+ "rusty_alloc-api",
  "sd_reload",
  "serde",
  "serde_nt",
@@ -4992,6 +4996,26 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "rusty_alloc"
+version = "2.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db5cff81a35e0067fb9a0814e5d0b06e3c85a00af0c9340d5db77b82df720597"
+dependencies = [
+ "libc",
+ "portable-atomic",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "rusty_alloc-api"
+version = "2.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "152e4fbecf123b2274b8f77e7ec95b5dcfb09eea0285650bb5687183cc65f976"
+dependencies = [
+ "rusty_alloc",
+]
 
 [[package]]
 name = "s3fifo"

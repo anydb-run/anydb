@@ -307,7 +307,7 @@ where
     return Some((shard_ceiling, false, None));
   };
 
-  let mut dirty_until_ms = match prev_track {
+  let dirty_until_ms = match prev_track {
     None => {
       if cur_stamp.is_empty_clean() {
         None
