@@ -12,12 +12,13 @@ use ihash::{HashSet, HashSetExt};
 
 use crate::{
   auth::{CAP_S3_READ, QueryParams},
+  bucket_cfg::BucketVersioningState,
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    OBJ_VERSION_LIST, ObjectVersionMeta, S3Store, VersionListEntry, common_prefix_past_cursor,
-    decode_version_list_parts, format_etag_bytes, intersect_list_bounds, parse_version_id,
-    version_list_bucket_range, version_list_key, version_list_object_range,
-    version_list_prefix_bounds, version_meta_key,
+    OBJ_VERSION_LIST, ObjectVersionMeta, S3Store, StoredVersionId, VersionListEntry,
+    common_prefix_past_cursor, decode_version_list_parts, format_etag_bytes,
+    intersect_list_bounds, parse_version_id, version_list_bucket_range, version_list_key,
+    version_list_object_range, version_list_prefix_bounds, version_meta_key,
   },
   policy_eval::CallerSession,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -461,27 +462,54 @@ impl<
         match version_id_marker {
           Some("null") => {
             let vm_key = version_meta_key(bucket_id, km, "null");
-            let Some(raw) = kv.get(&vm_key, None, None).await? else {
-              return Err(S3Error::new(
-                S3ErrCode::InvalidArgument,
-                "version-id-marker does not reference a null version",
-              ));
-            };
-            let vm: ObjectVersionMeta = icode::decode(&raw).map_err(|_| {
-              S3Error::new(
-                S3ErrCode::InvalidArgument,
-                "corrupt version-id-marker target",
-              )
-            })?;
-            if !vm.is_null_version() {
+            if let Some(raw) = kv.get(&vm_key, None, None).await? {
+              let vm: ObjectVersionMeta = icode::decode(&raw).map_err(|_| {
+                S3Error::new(
+                  S3ErrCode::InvalidArgument,
+                  "corrupt version-id-marker target",
+                )
+              })?;
+              if !vm.is_null_version() {
+                return Err(S3Error::new(
+                  S3ErrCode::InvalidArgument,
+                  "version-id-marker does not reference a null version",
+                ));
+              }
+              let mut bound = version_list_key(bucket_id, km, vm.hlc_ms, vm.hlc_logical, vm.seq);
+              bound.push(0);
+              Some(bound)
+            } else if let Some((cur, ex_opt)) = self.load_current_object(bucket_id, km).await? {
+              let is_unversioned = match ex_opt.as_ref() {
+                Some(ex) => {
+                  ex.stored_version(cur.updated_ms, cur.version_seq)
+                    == StoredVersionId::Unversioned
+                }
+                None => {
+                  self.load_versioning_state(bucket_id).await?
+                    == BucketVersioningState::Unversioned
+                }
+              };
+              if !is_unversioned {
+                return Err(S3Error::new(
+                  S3ErrCode::InvalidArgument,
+                  "version-id-marker does not reference a null version",
+                ));
+              }
+              let hlc_ms = if cur.hlc_physical_ms != 0 {
+                cur.hlc_physical_ms
+              } else {
+                cur.updated_ms
+              };
+              let mut bound =
+                version_list_key(bucket_id, km, hlc_ms, cur.hlc_logical, cur.version_seq);
+              bound.push(0);
+              Some(bound)
+            } else {
               return Err(S3Error::new(
                 S3ErrCode::InvalidArgument,
                 "version-id-marker does not reference a null version",
               ));
             }
-            let mut bound = version_list_key(bucket_id, km, vm.hlc_ms, vm.hlc_logical, vm.seq);
-            bound.push(0);
-            Some(bound)
           }
           Some(_) => {
             let Some((hlc_ms, hlc_logical, seq)) = vim_coords else {

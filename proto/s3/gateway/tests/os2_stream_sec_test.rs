@@ -13,10 +13,11 @@ use anydb_base::crypto::md5;
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
+use anydb_obj_s3::{ObjectCurrentRecord, key::object_current_key};
 use anydb_s3_gateway::{
   S3GatewayCfg, bind_s3_gateway,
   checksum::base64_encode,
-  meta::{ObjectExtraMeta, extra_meta_key, mp_part_range, mp_upload_key, parse_upload_id},
+  meta::{ObjectExtraMeta, mp_part_range, mp_upload_key, parse_upload_id},
   xml::utc_components_from_secs,
 };
 use anydb_spi_kv::{KeyRange, KvStore};
@@ -379,16 +380,17 @@ async fn os2_03_head_ssec_range_streaming_multipart_abort_race_and_integrity() {
     .status,
     200
   );
-  let ex_raw = kv
+  let cur_raw = kv
     .get(
-      &extra_meta_key(res.resource_id, "corrupt5m.bin"),
+      &object_current_key(res.resource_id, "corrupt5m.bin"),
       None,
       None,
     )
     .await
     .expect("get")
-    .expect("ex");
-  let ex: ObjectExtraMeta = icode::decode(&ex_raw).expect("decode");
+    .expect("cur");
+  let cur: ObjectCurrentRecord = icode::decode(&cur_raw).expect("decode cur");
+  let ex: ObjectExtraMeta = icode::decode(&cur.http_meta_raw).expect("decode");
   let ok = ex.blob_coord.expect("coord").to_obj_key().expect("ok");
   assert!(obj.delete(&ok, DeleteCond::any()).await.expect("del"));
   obj

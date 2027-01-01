@@ -12,7 +12,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
-use anydb_obj_s3::key::{OBJ_OBJECT_VERSION, OBJ_PREFIX, OBJ_VERSION_META};
+use anydb_obj_s3::key::{
+  OBJ_OBJECT_CURRENT, OBJ_OBJECT_VERSION, OBJ_PREFIX, OBJ_VERSION_LIST, OBJ_VERSION_META,
+};
 use anydb_s3_gateway::{S3GatewayCfg, S3Store, bind_s3_gateway};
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{ListPageReq, ObjStore};
@@ -135,7 +137,7 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
     (keep.status, keep.body.as_slice()),
     (200, b"keep-me".as_slice())
   );
-  // Expired unversioned objects must not leave `null` version meta or version rows behind.
+  // Unversioned objects omit 0x35/0x11 and expired objects must leave only keep/live.txt in 0x10/0x36.
   let vm_rows = kv
     .scan(
       &KeyRange::forward(
@@ -148,10 +150,9 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
     )
     .await
     .expect("scan version meta");
-  assert_eq!(
-    vm_rows.len(),
-    1,
-    "only keep/live.txt version meta may remain"
+  assert!(
+    vm_rows.is_empty(),
+    "unversioned bucket must not leave version meta rows"
   );
   let ver_rows = kv
     .scan(
@@ -165,11 +166,36 @@ async fn gv1_22_lifecycle_expiration_noncurrent_multipart_and_object_lock_e2e() 
     )
     .await
     .expect("scan object version");
-  assert_eq!(
-    ver_rows.len(),
-    1,
-    "only keep/live.txt version row may remain"
+  assert!(
+    ver_rows.is_empty(),
+    "unversioned bucket must not leave object version rows"
   );
+  let cur_rows = kv
+    .scan(
+      &KeyRange::forward(
+        vec![OBJ_PREFIX, OBJ_OBJECT_CURRENT],
+        vec![OBJ_PREFIX, OBJ_OBJECT_CURRENT + 1],
+        16,
+      ),
+      None,
+      None,
+    )
+    .await
+    .expect("scan current");
+  assert_eq!(cur_rows.len(), 1, "only keep/live.txt current row may remain");
+  let vl_rows = kv
+    .scan(
+      &KeyRange::forward(
+        vec![OBJ_PREFIX, OBJ_VERSION_LIST],
+        vec![OBJ_PREFIX, OBJ_VERSION_LIST + 1],
+        16,
+      ),
+      None,
+      None,
+    )
+    .await
+    .expect("scan version list");
+  assert_eq!(vl_rows.len(), 1, "only keep/live.txt version-list row may remain");
 
   // 2. NoncurrentVersionExpiration + current-version protection + AbortIncompleteMultipartUpload + ObjectLock.
   assert_eq!(

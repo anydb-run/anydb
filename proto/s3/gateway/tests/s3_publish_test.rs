@@ -10,15 +10,14 @@ use std::rc::Rc;
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_s3::{
-  S3BucketAdapter,
-  key::{OBJ_PREFIX, cleanup_bucket_key, decode_cleanup_bucket_key},
+  ObjectCurrentRecord, S3BucketAdapter,
+  key::{OBJ_OBJECT_CURRENT, OBJ_PREFIX, cleanup_bucket_key, decode_cleanup_bucket_key, object_current_key},
 };
 use anydb_s3_gateway::{
   S3Store,
   meta::{
     MultipartPartRecord, OBJ_BUCKET_CFG, OBJ_EXTRA_META, OBJ_MP_PART, ObjectExtraMeta,
-    bucket_cfg_range, bucket_lifecycle_lock_key, cors_route_key, extra_meta_key, mp_part_key,
-    parse_upload_id,
+    bucket_cfg_range, bucket_lifecycle_lock_key, cors_route_key, mp_part_key, parse_upload_id,
   },
 };
 use anydb_spi_kv::{
@@ -115,7 +114,7 @@ impl KvTxn for PublishTxn {
       k.as_slice(),
       [
         OBJ_PREFIX,
-        OBJ_EXTRA_META | OBJ_MP_PART | OBJ_BUCKET_CFG,
+        OBJ_OBJECT_CURRENT | OBJ_EXTRA_META | OBJ_MP_PART | OBJ_BUCKET_CFG,
         ..
       ]
     );
@@ -124,6 +123,14 @@ impl KvTxn for PublishTxn {
   }
 
   fn put_cond(&mut self, k: Vec<u8>, v: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.publishes |= matches!(
+      k.as_slice(),
+      [
+        OBJ_PREFIX,
+        OBJ_OBJECT_CURRENT | OBJ_EXTRA_META | OBJ_MP_PART | OBJ_BUCKET_CFG,
+        ..
+      ]
+    );
     self.publishes |= decode_cleanup_bucket_key(&k).is_some();
     self.inner.put_cond(k, v, cond)
   }

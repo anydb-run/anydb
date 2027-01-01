@@ -15,7 +15,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_obj_s3::{
   ObjectCurrentRecord,
-  key::{OBJ_EXTRA_META, OBJ_OBJECT_CURRENT, OBJ_PREFIX, object_current_key},
+  key::{OBJ_EXTRA_META, OBJ_OBJECT_CURRENT, OBJ_PREFIX, OBJ_VERSION_LIST, object_current_key},
 };
 use anydb_s3_gateway::{S3ErrCode, S3Error, S3GatewayCfg, bind_s3_gateway};
 use anydb_spi_kv::{
@@ -92,6 +92,8 @@ struct ContentionTxn {
   wrote_blob_alloc: bool,
   wrote_upload_alloc: bool,
   wrote_obj_cur: bool,
+  wrote_cur_via_put: bool,
+  wrote_ver_list: bool,
   wrote_extra_meta: bool,
 }
 
@@ -105,6 +107,8 @@ impl ContentionTxn {
     }
     if key.starts_with(&[OBJ_PREFIX, OBJ_OBJECT_CURRENT]) {
       self.wrote_obj_cur = true;
+    } else if key.starts_with(&[OBJ_PREFIX, OBJ_VERSION_LIST]) {
+      self.wrote_ver_list = true;
     } else if key.starts_with(&[OBJ_PREFIX, OBJ_EXTRA_META]) {
       self.wrote_extra_meta = true;
     }
@@ -147,6 +151,9 @@ impl KvTxn for ContentionTxn {
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    if key.starts_with(&[OBJ_PREFIX, OBJ_OBJECT_CURRENT]) {
+      self.wrote_cur_via_put = true;
+    }
     self.track_key(&key);
     self.inner.put(key, val)
   }
@@ -206,7 +213,9 @@ impl KvTxn for ContentionTxn {
         return Err(err);
       }
     }
-    if !self.wrote_obj_cur && self.wrote_extra_meta {
+    if (self.wrote_cur_via_put && !self.wrote_ver_list)
+      || (!self.wrote_obj_cur && self.wrote_extra_meta)
+    {
       let err = self.parent.meta_commit_fail_li.borrow_mut().pop_front();
       if let Some(err) = err {
         let _ = self.inner.rollback().await;
@@ -240,6 +249,8 @@ impl KvStore for ContentionKv {
       wrote_blob_alloc: false,
       wrote_upload_alloc: false,
       wrote_obj_cur: false,
+      wrote_cur_via_put: false,
+      wrote_ver_list: false,
       wrote_extra_meta: false,
     })
   }

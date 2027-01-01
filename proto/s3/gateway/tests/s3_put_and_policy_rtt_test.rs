@@ -10,7 +10,7 @@ use std::rc::Rc;
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
 use anydb_obj_s3::{
   INLINE_MAX_BYTE, PACK_MAX_BYTE,
-  key::{OBJ_EXTRA_META, OBJ_PREFIX, OBJ_WRITE_INTENT},
+  key::{OBJ_EXTRA_META, OBJ_OBJECT_VERSION, OBJ_PREFIX, OBJ_VERSION_META, OBJ_WRITE_INTENT},
 };
 use anydb_s3_gateway::{CAP_S3_READ, provision_s3_credential};
 use anydb_spi_kv::{
@@ -351,7 +351,36 @@ async fn put_skips_extra_meta_reads_and_overlaps_commit_checks() {
   }
   metered.cnt.yield_on_reads.set(false);
 
-  // Conditional PUTs (If-Match / If-None-Match) also skip ObjectExtraMeta reads while preserving ETag rules.
+  // Conditional PUTs (If-Match / If-None-Match) and inline GET/HEAD reads also skip ObjectExtraMeta reads.
+  for key in ["in.bin", "pk.bin", "st.bin"] {
+    metered.cnt.reset();
+    let get_r = send_signed(ep, "GET", &format!("/put-rtt-bkt/{key}"), creds, &[], b"").await;
+    assert_eq!(get_r.status, 200);
+    let head_r = send_signed(ep, "HEAD", &format!("/put-rtt-bkt/{key}"), creds, &[], b"").await;
+    assert_eq!(head_r.status, 200);
+    assert_eq!(
+      metered.cnt.extra_meta_reads.get(),
+      0,
+      "inline GET/HEAD {key} must not read ObjectExtraMeta"
+    );
+  }
+  for sub in [OBJ_EXTRA_META, OBJ_OBJECT_VERSION, OBJ_VERSION_META] {
+    let rows = ok_or_fail(
+      metered
+        .scan(
+          &KeyRange::forward(vec![OBJ_PREFIX, sub], vec![OBJ_PREFIX, sub + 1], 16),
+          None,
+          None,
+        )
+        .await,
+      "scan unversioned omitted subdomains",
+    );
+    assert!(
+      rows.is_empty(),
+      "unversioned bucket must omit subdomain 0x{sub:02x}, found {}",
+      rows.len()
+    );
+  }
   let head_in = send_signed(ep, "HEAD", "/put-rtt-bkt/in.bin", creds, &[], b"").await;
   assert_eq!(head_in.status, 200);
   let etag_in = ok_or_fail(head_in.header("etag").ok_or("etag"), "etag").to_owned();

@@ -60,6 +60,8 @@ pub(crate) struct PackBatchCfg {
   pub(crate) max_queue_items: usize,
   /// Maximum buffered wire bytes before rejecting new submissions with `503`.
   pub(crate) max_queue_bytes: usize,
+  /// Explicit non-default coalescing window configured by caller/tests.
+  pub(crate) explicit_coalesce: bool,
 }
 
 impl Default for PackBatchCfg {
@@ -69,6 +71,7 @@ impl Default for PackBatchCfg {
       coalesce_wait: Duration::from_millis(DEFAULT_PACK_COALESCE_MS),
       max_queue_items: DEFAULT_PACK_MAX_QUEUE_ITEMS,
       max_queue_bytes: DEFAULT_PACK_MAX_QUEUE_BYTES,
+      explicit_coalesce: false,
     }
   }
 }
@@ -395,6 +398,7 @@ where
     let mut st = self.pack_acc.borrow_mut();
     st.cfg.target_pack_bytes = target_pack_bytes.max(1);
     st.cfg.coalesce_wait = Duration::from_millis(coalesce_ms);
+    st.cfg.explicit_coalesce = coalesce_ms > DEFAULT_PACK_COALESCE_MS;
   }
 
   /// Reconfigures the queue item and byte backpressure limits for the per-core pack batcher.
@@ -458,14 +462,20 @@ where
   async fn run_pack_leader(&self, in_flight: &mut Vec<u64>) {
     self.flush_aborted_pack_releases().await;
     loop {
-      let wait = {
+      let (wait, seal_immediately) = {
         let st = self.pack_acc.borrow();
         if st.queue_head.is_none() {
           return;
         }
-        st.cfg.coalesce_wait
+        let target = st.cfg.target_pack_bytes.min(PACK_BATCH_MAX_BYTE);
+        // Seal solo needles immediately at default 2ms window when no concurrent batch/seal is active.
+        let solo = st.pending_payloads.len() <= 1
+          && st.active.len() <= 1
+          && in_flight.is_empty()
+          && !st.cfg.explicit_coalesce;
+        (st.cfg.coalesce_wait, solo || st.estimated_bytes >= target)
       };
-      if !wait.is_zero() {
+      if !wait.is_zero() && !seal_immediately {
         let full = poll_fn(|cx| {
           let mut st = self.pack_acc.borrow_mut();
           let target = st.cfg.target_pack_bytes.min(PACK_BATCH_MAX_BYTE);

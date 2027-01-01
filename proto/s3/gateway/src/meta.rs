@@ -632,9 +632,8 @@ impl<
     action: &str,
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
-    self
-      .authorize_bucket_action_caller(CallerSession::signed(session), bucket, action, cap)
-      .await
+    let caller = CallerSession::signed(session);
+    self.authorize_bucket_action_caller(caller, bucket, action, cap).await
   }
 
   pub(crate) async fn authorize_bucket_prefix_caller(
@@ -645,18 +644,8 @@ impl<
     prefix: Option<&str>,
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
-    self
-      .authorize_bucket_target_actions(
-        caller,
-        BucketAuthTarget {
-          bucket,
-          key: None,
-          prefix,
-          actions: &[action],
-          cap,
-        },
-      )
-      .await
+    let target = BucketAuthTarget { bucket, key: None, prefix, actions: &[action], cap };
+    self.authorize_bucket_target_actions(caller, target).await
   }
 
   pub(crate) async fn authorize_bucket_prefix(
@@ -667,9 +656,8 @@ impl<
     prefix: Option<&str>,
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
-    self
-      .authorize_bucket_prefix_caller(CallerSession::signed(session), bucket, action, prefix, cap)
-      .await
+    let caller = CallerSession::signed(session);
+    self.authorize_bucket_prefix_caller(caller, bucket, action, prefix, cap).await
   }
 
   pub(crate) async fn authorize_object_caller(
@@ -680,18 +668,8 @@ impl<
     action: &str,
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
-    self
-      .authorize_bucket_target_actions(
-        caller,
-        BucketAuthTarget {
-          bucket,
-          key: Some(key),
-          prefix: None,
-          actions: &[action],
-          cap,
-        },
-      )
-      .await
+    let target = BucketAuthTarget { bucket, key: Some(key), prefix: None, actions: &[action], cap };
+    self.authorize_bucket_target_actions(caller, target).await
   }
 
   pub(crate) async fn authorize_object(
@@ -702,9 +680,8 @@ impl<
     action: &str,
     cap: CapMask,
   ) -> S3Result<anydb_tenant::ResourceRecord> {
-    self
-      .authorize_object_caller(CallerSession::signed(session), bucket, key, action, cap)
-      .await
+    let caller = CallerSession::signed(session);
+    self.authorize_object_caller(caller, bucket, key, action, cap).await
   }
 
   /// Best-effort cleanup of unreferenced `ObjStore` keys after transaction commit/abort.
@@ -737,7 +714,7 @@ impl<
     }
   }
 
-  /// Loads `ObjectCurrentRecord` and optional `ObjectExtraMeta` at one snapshot timestamp.
+  /// Loads `ObjectCurrentRecord` and optional `ObjectExtraMeta` (inline `0x10` or legacy `0x30` fallback).
   pub(crate) async fn load_current_object(
     &self,
     bucket_id: u64,
@@ -745,6 +722,21 @@ impl<
   ) -> S3Result<Option<(ObjectCurrentRecord, Option<ObjectExtraMeta>)>> {
     let kv = self.plane.store();
     let cur_key = object_current_key(bucket_id, key);
+    let Some(cur_raw) = retry_s3_kv(8, || async {
+      kv.get(&cur_key, None, None).await.map_err(S3Error::from)
+    })
+    .await?
+    else {
+      return Ok(None);
+    };
+    let cur: ObjectCurrentRecord = icode::decode(&cur_raw)
+      .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
+    if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0 {
+      let ex: ObjectExtraMeta = icode::decode(&cur.http_meta_raw)
+        .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?;
+      validate_current_extra_pair(&cur, Some(&ex))?;
+      return Ok(Some((cur, Some(ex))));
+    }
     let ex_key = extra_meta_key(bucket_id, key);
     let val_li = retry_s3_kv(8, || async {
       kv.batch_get(&[cur_key.as_slice(), ex_key.as_slice()], None, None)
@@ -757,12 +749,19 @@ impl<
     };
     let cur: ObjectCurrentRecord = icode::decode(cur_raw)
       .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
-    let ex = match val_li.get(1).and_then(Option::as_deref) {
-      Some(raw) => Some(
-        icode::decode::<ObjectExtraMeta>(raw)
+    let ex = if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0 {
+      Some(
+        icode::decode::<ObjectExtraMeta>(&cur.http_meta_raw)
           .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?,
-      ),
-      None => None,
+      )
+    } else {
+      match val_li.get(1).and_then(Option::as_deref) {
+        Some(raw) => Some(
+          icode::decode::<ObjectExtraMeta>(raw)
+            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?,
+        ),
+        None => None,
+      }
     };
     validate_current_extra_pair(&cur, ex.as_ref())?;
     Ok(Some((cur, ex)))

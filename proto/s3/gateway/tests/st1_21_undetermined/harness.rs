@@ -6,12 +6,15 @@ use std::{net::SocketAddr, rc::Rc};
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
-use anydb_obj_s3::key::OBJ_PREFIX;
+use anydb_obj_s3::{
+  ObjectCurrentRecord,
+  key::{OBJ_OBJECT_CURRENT, OBJ_PREFIX, object_current_key},
+};
 use anydb_s3_gateway::{
   S3Store,
   meta::{
     MultipartPartRecord, OBJ_EXTRA_META, OBJ_MP_PART, OBJ_WRITE_INTENT, ObjectExtraMeta,
-    WriteIntentRecord, extra_meta_key, mp_part_key, parse_upload_id,
+    WriteIntentRecord, mp_part_key, parse_upload_id,
   },
 };
 use anydb_spi_kv::{
@@ -64,7 +67,10 @@ fn is_intent_key(key: &[u8]) -> bool {
 }
 
 fn is_publish_put(key: &[u8]) -> bool {
-  matches!(key, [OBJ_PREFIX, OBJ_EXTRA_META | OBJ_MP_PART, ..])
+  matches!(
+    key,
+    [OBJ_PREFIX, OBJ_OBJECT_CURRENT | OBJ_EXTRA_META | OBJ_MP_PART, ..]
+  )
 }
 
 /// One-shot publication faults.
@@ -482,11 +488,12 @@ pub(super) async fn intent_li(kv: &MemKvStore) -> Vec<WriteIntentRecord> {
 
 pub(super) async fn object_blob_key(kv: &MemKvStore, bucket_id: u64, key: &str) -> String {
   let raw = kv
-    .get(&extra_meta_key(bucket_id, key), None, None)
+    .get(&object_current_key(bucket_id, key), None, None)
     .await
     .expect("kv get")
-    .expect("object extra meta");
-  let extra: ObjectExtraMeta = icode::decode(&raw).expect("decode extra meta");
+    .expect("object current record");
+  let cur: ObjectCurrentRecord = icode::decode(&raw).expect("decode current record");
+  let extra: ObjectExtraMeta = icode::decode(&cur.http_meta_raw).expect("decode inline extra");
   extra
     .blob_coord
     .expect("out-of-line coord")

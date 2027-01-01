@@ -491,6 +491,13 @@ async fn batch_delete_rolls_back_staged_deletes_on_corrupt_version() {
   let creds = (ak.as_str(), sk.as_slice());
   let put = send_signed((addr, &host), "PUT", "/atomic", creds, &[], b"").await;
   assert_eq!(put.status, 200);
+  let sus = b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>";
+  assert_eq!(
+    send_signed((addr, &host), "PUT", "/atomic?versioning", creds, &[], sus)
+      .await
+      .status,
+    200
+  );
   let paths = ["/atomic/a", "/atomic/b"];
   let bodies = [vec![1; 65536], vec![2; 65536]];
   for (path, body) in paths.iter().zip(&bodies) {

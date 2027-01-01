@@ -358,6 +358,8 @@ macro_rules! object_metadata {
       pub const OBJECT_FLAG_IS_TOMBSTONE: u8 = 1 << 1;
       /// The payload is encrypted with an envelope DEK.
       pub const OBJECT_FLAG_IS_ENCRYPTED: u8 = 1 << 2;
+      /// `http_meta_raw` carries the inline encoded `ObjectExtraMeta` row.
+      pub const OBJECT_FLAG_INLINE_EXTRA: u8 = 1 << 3;
     }
   };
 }

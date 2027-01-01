@@ -10,24 +10,21 @@ use std::{net::SocketAddr, rc::Rc, time::Duration};
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
-use anydb_obj_s3::key::object_current_key;
+use anydb_obj_s3::{ObjectCurrentRecord, key::object_current_key};
 use anydb_s3_gateway::{
   S3GatewayCfg, bind_s3_gateway,
-  meta::{DEFAULT_BUCKET_NS, compute_etag_bytes, extra_meta_key, format_etag_bytes},
+  meta::{
+    DEFAULT_BUCKET_NS, compute_etag_bytes, extra_meta_key, format_etag_bytes, push_unique_fence,
+  },
 };
 use anydb_spi_kv::{
-  CdcCursor, CdcPage, CdcSource, KeyRange, KvBatch, KvPair, KvResult, KvStore, ScanStatus,
+  CdcCursor, CdcPage, CdcSource, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, ScanStatus,
   ShardFence, VersionedVal, WriteItem,
 };
 use anydb_spi_type::{DeadlineMs, EngineId, EngineMask, Epoch, HlcTs, TenantId};
 use anydb_tenant::TenantPlane;
 use common::{HttpResp, send_signed, setup_tenant_owner};
 use hio::{spawn_local, time::sleep};
-
-struct CapturedPair {
-  cur: Vec<u8>,
-  ex: Option<Vec<u8>>,
-}
 
 #[derive(Clone)]
 struct TornPair {
@@ -58,10 +55,10 @@ struct WatchedKeys {
 struct SnapshotProbeKv {
   inner: MemKvStore,
   watch: Rc<RefCell<Option<WatchedKeys>>>,
-  split_get_cnt: Rc<Cell<usize>>,
+  cur_get_cnt: Rc<Cell<usize>>,
+  ex_get_cnt: Rc<Cell<usize>>,
   pair_batch_cnt: Rc<Cell<usize>>,
   torn_hit_cnt: Rc<Cell<usize>>,
-  captured: Rc<RefCell<Option<CapturedPair>>>,
   torn: Rc<RefCell<Option<TornPair>>>,
   barrier: Rc<RefCell<Option<CrossShardBarrier>>>,
 }
@@ -71,21 +68,29 @@ impl SnapshotProbeKv {
     Self {
       inner: MemKvStore::new(),
       watch: Rc::new(RefCell::new(None)),
-      split_get_cnt: Rc::new(Cell::new(0)),
+      cur_get_cnt: Rc::new(Cell::new(0)),
+      ex_get_cnt: Rc::new(Cell::new(0)),
       pair_batch_cnt: Rc::new(Cell::new(0)),
       torn_hit_cnt: Rc::new(Cell::new(0)),
-      captured: Rc::new(RefCell::new(None)),
       torn: Rc::new(RefCell::new(None)),
       barrier: Rc::new(RefCell::new(None)),
     }
   }
 
-  fn is_watched_key(&self, key: &[u8]) -> bool {
+  fn is_watched_cur(&self, key: &[u8]) -> bool {
     self
       .watch
       .borrow()
       .as_ref()
-      .is_some_and(|watched| key == watched.cur_key.as_slice() || key == watched.ex_key.as_slice())
+      .is_some_and(|watched| key == watched.cur_key.as_slice())
+  }
+
+  fn is_watched_ex(&self, key: &[u8]) -> bool {
+    self
+      .watch
+      .borrow()
+      .as_ref()
+      .is_some_and(|watched| key == watched.ex_key.as_slice())
   }
 
   fn is_watched_pair(&self, key_li: &[&[u8]]) -> bool {
@@ -128,10 +133,10 @@ impl KvStore for SnapshotProbeKv {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
-    if self.is_watched_key(key) {
-      self
-        .split_get_cnt
-        .set(self.split_get_cnt.get().saturating_add(1));
+    if self.is_watched_cur(key) {
+      self.cur_get_cnt.set(self.cur_get_cnt.get().saturating_add(1));
+    } else if self.is_watched_ex(key) {
+      self.ex_get_cnt.set(self.ex_get_cnt.get().saturating_add(1));
     }
     self.inner.get(key, read_ts, deadline).await
   }
@@ -198,14 +203,7 @@ impl KvStore for SnapshotProbeKv {
         return Ok(torn.val_li);
       }
     }
-    let out = self.inner.batch_get(key_li, read_ts, deadline).await?;
-    if watched && let Some(Some(cur_raw)) = out.first() {
-      *self.captured.borrow_mut() = Some(CapturedPair {
-        cur: cur_raw.clone(),
-        ex: out.get(1).and_then(|v| v.clone()),
-      });
-    }
-    Ok(out)
+    self.inner.batch_get(key_li, read_ts, deadline).await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -342,14 +340,39 @@ impl Harness {
   }
 
   fn reset_counts(&self) {
-    self.kv.split_get_cnt.set(0);
+    self.kv.cur_get_cnt.set(0);
+    self.kv.ex_get_cnt.set(0);
     self.kv.pair_batch_cnt.set(0);
     self.kv.torn_hit_cnt.set(0);
   }
 
+  fn assert_inline_single_get(&self, label: &str) {
+    assert!(self.kv.cur_get_cnt.get() > 0, "{label}: no cur get()");
+    assert_eq!(self.kv.ex_get_cnt.get(), 0, "{label}: unexpected ex get()");
+    assert_eq!(self.kv.pair_batch_cnt.get(), 0, "{label}: unexpected ex batch_get()");
+  }
+
   fn assert_batch_only(&self, label: &str) {
-    assert_eq!(self.kv.split_get_cnt.get(), 0, "{label}: split get()");
+    assert_eq!(self.kv.ex_get_cnt.get(), 0, "{label}: split ex get()");
     assert!(self.kv.pair_batch_cnt.get() > 0, "{label}: no batch_get");
+  }
+
+  async fn demote_to_legacy_dual_key(&self, bid: u64, key: &str) -> (Vec<u8>, Vec<u8>) {
+    let cur_key = object_current_key(bid, key);
+    let ex_key = extra_meta_key(bid, key);
+    let raw = self.kv.inner.get(&cur_key, None, None).await.expect("get cur").expect("cur");
+    let mut cur: ObjectCurrentRecord = icode::decode(&raw).expect("decode cur");
+    cur.flags &= !ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA;
+    let ex_raw = core::mem::take(&mut cur.http_meta_raw);
+    let cur_raw = icode::encode(&cur);
+    let mut fences = Vec::new();
+    push_unique_fence(&self.kv.inner, &mut fences, &cur_key).expect("f cur");
+    push_unique_fence(&self.kv.inner, &mut fences, &ex_key).expect("f ex");
+    let mut txn = self.kv.inner.begin(None).await.expect("txn");
+    txn.put(cur_key, cur_raw.clone()).expect("put cur");
+    txn.put(ex_key, ex_raw.clone()).expect("put ex");
+    txn.commit(&fences, None).await.expect("commit legacy");
+    (cur_raw, ex_raw)
   }
 
   async fn stop(self) {
@@ -561,7 +584,7 @@ async fn st1_23_snapshot_read_never_tears_current_and_extra() {
       },
     )
     .await;
-    h.assert_batch_only(&format!("round {round}"));
+    h.assert_inline_single_get(&format!("round {round}"));
   }
   h.stop().await;
 }
@@ -582,19 +605,15 @@ async fn st1_23_torn_current_extra_fails_closed() {
   let body_b = vec![0xBBu8; 32 * 1024];
   let etag_b = payload_etag(&body_b);
   assert_eq!(h.call("PUT", &path, &[], &body_a).await.status, 200);
-  assert_eq!(h.call("GET", &path, &[], b"").await.status, 200);
-  let cap_a = h.kv.captured.borrow_mut().take().expect("captured A");
-  assert!(cap_a.ex.is_some(), "A must have extra metadata");
+  let (cur_a, _ex_a) = h.demote_to_legacy_dual_key(bid, key).await;
 
   assert_eq!(h.call("PUT", &path, &[], &body_b).await.status, 200);
-  assert_eq!(h.call("GET", &path, &[], b"").await.status, 200);
-  let cap_b = h.kv.captured.borrow_mut().take().expect("captured B");
-  assert!(cap_b.ex.is_some(), "B must have extra metadata");
+  let (_cur_b, ex_b) = h.demote_to_legacy_dual_key(bid, key).await;
 
   *h.kv.torn.borrow_mut() = Some(TornPair {
     cur_key,
     ex_key,
-    val_li: vec![Some(cap_a.cur), cap_b.ex],
+    val_li: vec![Some(cur_a), Some(ex_b)],
   });
   let torn_get = h.call("GET", &path, &[], b"").await;
   assert!(torn_get.status >= 500, "torn GET: {}", torn_get.status);
@@ -655,7 +674,7 @@ async fn st1_23_tag_only_update_keeps_object_reads_intact() {
     .call("GET", &path, &[("If-Match", if_match.as_str())], b"")
     .await;
   check_body(&cond, "tag-only If-Match", &ver, false, None);
-  h.assert_batch_only("tag-only");
+  h.assert_inline_single_get("tag-only");
   h.stop().await;
 }
 
@@ -710,6 +729,7 @@ async fn st1_23_cross_shard_low_ts_late_arrival_comparison() {
       h.reset_counts();
 
       assert_eq!(h.call("PUT", &path, &[], &body_a).await.status, 200);
+      let _ = h.demote_to_legacy_dual_key(bid, &key).await;
       *h.kv.barrier.borrow_mut() = Some(CrossShardBarrier {
         mode,
         cur_entered: false,
@@ -755,13 +775,9 @@ async fn st1_23_cross_shard_low_ts_late_arrival_comparison() {
         assert!(resp.status >= 500, "{tag} unpinned status={}", resp.status);
       }
       let latest = h.call("GET", &path, &[], b"").await;
-      check_body(
-        &latest,
-        &format!("{tag}/{mtag} latest"),
-        &b_ver,
-        false,
-        None,
-      );
+      check_body(&latest, &format!("{tag}/{mtag} latest"), &b_ver, false, None);
+      let legacy_ex = h.kv.inner.get(&extra_meta_key(bid, &key), None, None).await.expect("check ex");
+      assert!(legacy_ex.is_none(), "{tag}/{mtag}: overwriting legacy object must delete extra_meta_key");
       h.assert_batch_only(&format!("{tag}/{mtag}"));
     }
   }

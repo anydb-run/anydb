@@ -29,8 +29,16 @@ const RETIRE_TXN_CONFLICT_RETRIES: u8 = 8;
 type OrphanBlobItem = (OrphanBlob, Option<Vec<u8>>);
 type CleanupPrepResult = S3Result<Option<(FenceSet, Vec<OrphanBlobItem>, ObjStatDelta)>>;
 
+#[derive(Debug, Clone, Copy)]
+enum LockScanKind {
+  ObjectCurrent,
+  ExtraMeta,
+  VersionMeta,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum RetiredLockStage {
+  ObjectCurrent(Vec<u8>),
   ExtraMeta(Vec<u8>),
   VersionMeta(Vec<u8>),
   Verified,
@@ -47,7 +55,7 @@ struct LockScanSpec<'a, SFn> {
   end: Vec<u8>,
   should_stop: &'a SFn,
   rem_pages: &'a Cell<Option<usize>>,
-  is_version_meta: bool,
+  kind: LockScanKind,
   now: u64,
 }
 
@@ -67,7 +75,7 @@ impl<
       end,
       should_stop,
       rem_pages,
-      is_version_meta,
+      kind,
       now,
     } = spec;
     let kv = self.plane.store();
@@ -90,16 +98,29 @@ impl<
       let mut last_key = Vec::new();
       for pair in pairs {
         last_key = pair.key;
-        if is_version_meta {
-          let vm: ObjectVersionMeta = icode::decode(&pair.val)
-            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
-          if !vm.is_delete_marker() {
-            enforce_delete_lock(false, vm.extra.as_ref(), now)?;
+        match kind {
+          LockScanKind::ObjectCurrent => {
+            let cur: ObjectCurrentRecord = icode::decode(&pair.val).map_err(|_| {
+              S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord")
+            })?;
+            if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0 {
+              let ex: ObjectExtraMeta = icode::decode(&cur.http_meta_raw)
+                .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?;
+              enforce_delete_lock(false, Some(&ex), now)?;
+            }
           }
-        } else {
-          let ex: ObjectExtraMeta = icode::decode(&pair.val)
-            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?;
-          enforce_delete_lock(false, Some(&ex), now)?;
+          LockScanKind::ExtraMeta => {
+            let ex: ObjectExtraMeta = icode::decode(&pair.val)
+              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?;
+            enforce_delete_lock(false, Some(&ex), now)?;
+          }
+          LockScanKind::VersionMeta => {
+            let vm: ObjectVersionMeta = icode::decode(&pair.val)
+              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
+            if !vm.is_delete_marker() {
+              enforce_delete_lock(false, vm.extra.as_ref(), now)?;
+            }
+          }
         }
       }
       if batch_len < DELETE_BATCH_LIMIT {
@@ -120,17 +141,41 @@ impl<
     rem_pages: &Cell<Option<usize>>,
   ) -> S3Result<bool> {
     let now = now_ms();
+    let (cur_base, cur_end) = bucket_object_range(bucket_id);
     let (ex_base, ex_end) = extra_meta_bucket_range(bucket_id);
     let (vm_base, vm_end) = version_meta_bucket_range(bucket_id);
-    let stage = {
+    let mut stage = {
       let guard = self.retired_lock_state.borrow();
       match guard.as_ref() {
         Some(state) if state.bucket_id == bucket_id => state.stage.clone(),
-        _ => RetiredLockStage::ExtraMeta(ex_base),
+        _ => RetiredLockStage::ObjectCurrent(cur_base),
       }
     };
+    if let RetiredLockStage::ObjectCurrent(start) = stage {
+      if let Some(next) = self
+        .scan_lock_range(
+          start,
+          LockScanSpec {
+            end: cur_end,
+            should_stop,
+            rem_pages,
+            kind: LockScanKind::ObjectCurrent,
+            now,
+          },
+        )
+        .await?
+      {
+        *self.retired_lock_state.borrow_mut() = Some(RetiredLockCheck {
+          bucket_id,
+          stage: RetiredLockStage::ObjectCurrent(next),
+        });
+        return Ok(false);
+      }
+      stage = RetiredLockStage::ExtraMeta(ex_base);
+    }
     let vm_start = match stage {
       RetiredLockStage::Verified => return Ok(true),
+      RetiredLockStage::ObjectCurrent(_) => unreachable!(),
       RetiredLockStage::ExtraMeta(start) => {
         if let Some(next) = self
           .scan_lock_range(
@@ -139,7 +184,7 @@ impl<
               end: ex_end,
               should_stop,
               rem_pages,
-              is_version_meta: false,
+              kind: LockScanKind::ExtraMeta,
               now,
             },
           )
@@ -162,7 +207,7 @@ impl<
           end: vm_end,
           should_stop,
           rem_pages,
-          is_version_meta: true,
+          kind: LockScanKind::VersionMeta,
           now,
         },
       )

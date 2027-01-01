@@ -146,17 +146,15 @@ fn df1_12_sse_c_checksum_version_meta_bytes_reduced_over_45_percent() {
         Vec::new()
       }
     };
-    let ex_raw = match ok_or_fail(
-      kv.get(&extra_meta_key(bucket_id, key_name), None, None)
-        .await,
-      "get extra",
-    ) {
-      Some(v) => v,
-      None => {
-        assert_eq!(bucket_id, 0, "missing ObjectExtraMeta");
-        Vec::new()
-      }
-    };
+    assert!(
+      ok_or_fail(
+        kv.get(&extra_meta_key(bucket_id, key_name), None, None)
+          .await,
+        "get extra",
+      )
+      .is_none(),
+      "extra_meta_key must not be written when inlined into ObjectCurrentRecord"
+    );
     let vm_raw = match ok_or_fail(
       kv.get(&version_meta_key(bucket_id, key_name, &vid), None, None)
         .await,
@@ -170,7 +168,11 @@ fn df1_12_sse_c_checksum_version_meta_bytes_reduced_over_45_percent() {
     };
 
     let cur: ObjectCurrentRecord = ok_or_fail(icode::decode(&cur_raw), "decode cur");
-    let ex: ObjectExtraMeta = ok_or_fail(icode::decode(&ex_raw), "decode extra");
+    assert_ne!(
+      cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA,
+      0
+    );
+    let ex: ObjectExtraMeta = ok_or_fail(icode::decode(&cur.http_meta_raw), "decode extra");
     let vm: ObjectVersionMeta = ok_or_fail(icode::decode(&vm_raw), "decode vm");
     let ver_raw = match ok_or_fail(
       kv.get(
@@ -233,12 +235,12 @@ fn df1_12_sse_c_checksum_version_meta_bytes_reduced_over_45_percent() {
     ok_or_fail(coord.to_obj_key(), "coord to obj key");
     assert_eq!(icode::encode(&cur), cur_raw);
     assert_eq!(icode::encode(&ver), ver_raw);
-    assert_eq!(icode::encode(&ex), ex_raw);
+    assert_eq!(icode::encode(&ex), cur.http_meta_raw);
     assert_eq!(icode::encode(&vm), vm_raw);
     assert_eq!(icode::encode(&vl), vl_raw);
 
-    let pair_bytes = ex_raw.len() + vm_raw.len();
-    let total_bytes = pair_bytes + cur_raw.len() + ver_raw.len() + vl_raw.len();
+    let pair_bytes = cur.http_meta_raw.len() + vm_raw.len();
+    let total_bytes = cur_raw.len() + ver_raw.len() + vl_raw.len() + vm_raw.len();
     assert!(
       pair_bytes <= MAX_META_PAIR_BYTES,
       "metadata pair uses {pair_bytes} bytes, limit {MAX_META_PAIR_BYTES}"
@@ -329,7 +331,7 @@ fn df1_12_full_128bit_etag_without_extra_meta_and_icode_default_compat() {
       format!("{}-1", hex_lower(&md5(&md5(b"part-one-data"))))
     );
 
-    // Delete `extra_meta_key` explicitly; ObjectCurrentRecord must retain the full 128-bit ETag + part count.
+    // Strip inline extra metadata and ensure `extra_meta_key` is absent; ObjectCurrentRecord must retain 128-bit ETag + part count.
     let bucket_res = ok_or_fail(
       plane
         .resource_by_name(tid, DEFAULT_BUCKET_NS, EngineId::S3.get(), "etag-bkt")
@@ -344,11 +346,19 @@ fn df1_12_full_128bit_etag_without_extra_meta_and_icode_default_compat() {
       }
     };
     let ex_key = extra_meta_key(bucket_id, "mp.bin");
+    assert!(ok_or_fail(kv.get(&ex_key, None, None).await, "get ex").is_none());
+    let cur_key = object_current_key(bucket_id, "mp.bin");
+    let mut mp_cur: ObjectCurrentRecord = ok_or_fail(
+      icode::decode(&ok_or_fail(kv.get(&cur_key, None, None).await, "get cur").unwrap_or_default()),
+      "decode mp cur",
+    );
+    mp_cur.flags &= !ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA;
+    mp_cur.http_meta_raw.clear();
     let mut fences = Vec::new();
-    ok_or_fail(push_unique_fence(&kv, &mut fences, &ex_key), "fence ex");
-    let mut txn = ok_or_fail(kv.begin(None).await, "begin del ex");
-    ok_or_fail(txn.delete(ex_key), "delete ex");
-    ok_or_fail(txn.commit(&fences, None).await, "commit del ex");
+    ok_or_fail(push_unique_fence(&kv, &mut fences, &cur_key), "fence cur");
+    let mut txn = ok_or_fail(kv.begin(None).await, "begin strip cur");
+    ok_or_fail(txn.put(cur_key, icode::encode(&mp_cur)), "put stripped cur");
+    ok_or_fail(txn.commit(&fences, None).await, "commit stripped cur");
 
     let head = send_signed((addr, &host), "HEAD", "/etag-bkt/mp.bin", creds, &[], b"").await;
     assert_eq!(head.status, 200);

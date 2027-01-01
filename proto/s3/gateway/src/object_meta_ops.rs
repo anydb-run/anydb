@@ -15,8 +15,8 @@ use crate::{
   error::{S3ErrCode, S3Error, S3Result, is_retryable_kv_err},
   meta::{
     ObjectActionsReq, ObjectExtraMeta, ObjectVersionMeta, RETENTION_COMPLIANCE,
-    RETENTION_GOVERNANCE, RETENTION_NONE, S3Store, bucket_lifecycle_lock_key, extra_meta_key,
-    format_etag_bytes, push_unique_fence, version_meta_key,
+    RETENTION_GOVERNANCE, RETENTION_NONE, S3Store, StoredVersionId, bucket_lifecycle_lock_key,
+    extra_meta_key, format_etag_bytes, push_unique_fence, version_meta_key,
   },
   object::validate_object_key,
   usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
@@ -124,6 +124,8 @@ impl<
           ),
           None => None,
         };
+        let mut cur_inline_ex: Option<ObjectExtraMeta> = None;
+        let mut cur_legacy_ex: Option<ObjectExtraMeta> = None;
         let stored_vid = match version_id {
           Some(vid) => vid.to_owned(),
           None => {
@@ -139,61 +141,116 @@ impl<
               }
               return Err(S3Error::new(S3ErrCode::NoSuchKey, "object does not exist"));
             };
-            match txn.get(&ex_key, None).await? {
-              Some(raw) => {
-                let ex: ObjectExtraMeta = icode::decode(&raw)
-                  .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?;
-                ex.stored_version(cur.updated_ms, cur.version_seq)
-                  .storage_key_id()
+            if (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0 {
+              let ex: ObjectExtraMeta = icode::decode(&cur.http_meta_raw)
+                .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?;
+              let vid = ex
+                .stored_version(cur.updated_ms, cur.version_seq)
+                .storage_key_id();
+              cur_inline_ex = Some(ex);
+              vid
+            } else {
+              match txn.get(&ex_key, None).await? {
+                Some(raw) => {
+                  let ex: ObjectExtraMeta = icode::decode(&raw).map_err(|_| {
+                    S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta")
+                  })?;
+                  let vid = ex
+                    .stored_version(cur.updated_ms, cur.version_seq)
+                    .storage_key_id();
+                  cur_legacy_ex = Some(ex);
+                  vid
+                }
+                None => String::from("null"),
               }
-              None => String::from("null"),
             }
           }
         };
 
         let vm_key = version_meta_key(bucket_id, key, &stored_vid);
-        let Some(raw_vm) = txn.get(&vm_key, None).await? else {
-          return Err(if version_id.is_some() {
+        if let Some(raw_vm) = txn.get(&vm_key, None).await? {
+          let mut vm: ObjectVersionMeta = icode::decode(&raw_vm)
+            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
+          if let Some(vid) = version_id
+            && vm.stored_version().format_http().as_deref() != Some(vid)
+          {
+            return Err(S3Error::new(
+              S3ErrCode::AccessDenied,
+              "ObjectVersionMeta version identity mismatch",
+            ));
+          }
+          if vm.is_delete_marker() {
+            return Err(S3Error::new(
+              S3ErrCode::MethodNotAllowed,
+              "method not allowed against delete marker",
+            ));
+          }
+
+          let mut extra = vm.take_hydrated_extra();
+          f(&mut extra)?;
+          vm.set_stripped_extra(extra.clone());
+
+          push_unique_fence(kv, &mut fence_li, &vm_key)?;
+          txn.put(vm_key, icode::encode(&vm))?;
+          if let Some(mut cur) = cur_opt
+            && cur.version_seq == vm.seq
+            && cur.updated_ms == vm.hlc_ms
+          {
+            let had_inline = (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0;
+            cur.flags |= ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA;
+            cur.http_meta_raw = icode::encode(&extra);
+            push_unique_fence(kv, &mut fence_li, &cur_key)?;
+            txn.put(cur_key.clone(), icode::encode(&cur))?;
+            if !had_inline && txn.get(&ex_key, None).await?.is_some() {
+              push_unique_fence(kv, &mut fence_li, &ex_key)?;
+              txn.delete(ex_key.clone())?;
+            }
+          }
+          Ok((extra, vm.stored_version().format_http()))
+        } else if let Some(mut cur) = cur_opt
+          && (version_id.is_none() || version_id == Some("null"))
+        {
+          let had_inline = (cur.flags & ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA) != 0;
+          let mut extra = if let Some(ex) = cur_inline_ex {
+            ex
+          } else if let Some(ex) = cur_legacy_ex {
+            ex
+          } else if had_inline {
+            icode::decode(&cur.http_meta_raw)
+              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?
+          } else if let Some(raw) = txn.get(&ex_key, None).await? {
+            icode::decode(&raw)
+              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))?
+          } else {
+            ObjectExtraMeta::default()
+          };
+          if extra.stored_version(cur.updated_ms, cur.version_seq) != StoredVersionId::Unversioned {
+            return Err(S3Error::new(
+              S3ErrCode::NoSuchVersion,
+              "specified versionId does not exist",
+            ));
+          }
+          f(&mut extra)?;
+          cur.flags |= ObjectCurrentRecord::OBJECT_FLAG_INLINE_EXTRA;
+          cur.http_meta_raw = icode::encode(&extra);
+          push_unique_fence(kv, &mut fence_li, &cur_key)?;
+          txn.put(cur_key.clone(), icode::encode(&cur))?;
+          if !had_inline && txn.get(&ex_key, None).await?.is_some() {
+            push_unique_fence(kv, &mut fence_li, &ex_key)?;
+            txn.delete(ex_key.clone())?;
+          }
+          let out_vid = version_id.map(|_| String::from("null"));
+          Ok((extra, out_vid))
+        } else {
+          Err(if version_id.is_some() {
             S3Error::new(
               S3ErrCode::NoSuchVersion,
               "specified versionId does not exist",
             )
           } else {
             S3Error::new(S3ErrCode::NoSuchKey, "object does not exist")
-          });
-        };
-        let mut vm: ObjectVersionMeta = icode::decode(&raw_vm)
-          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectVersionMeta"))?;
-        if let Some(vid) = version_id
-          && vm.stored_version().format_http().as_deref() != Some(vid)
-        {
-          return Err(S3Error::new(
-            S3ErrCode::AccessDenied,
-            "ObjectVersionMeta version identity mismatch",
-          ));
+          })
         }
-        if vm.is_delete_marker() {
-          return Err(S3Error::new(
-            S3ErrCode::MethodNotAllowed,
-            "method not allowed against delete marker",
-          ));
-        }
-
-        let mut extra = vm.take_hydrated_extra();
-        f(&mut extra)?;
-        vm.set_stripped_extra(extra.clone());
-
-        push_unique_fence(kv, &mut fence_li, &vm_key)?;
-        txn.put(vm_key, icode::encode(&vm))?;
-        if let Some(cur) = cur_opt
-          && cur.version_seq == vm.seq
-          && cur.updated_ms == vm.hlc_ms
-        {
-          push_unique_fence(kv, &mut fence_li, &cur_key)?;
-          push_unique_fence(kv, &mut fence_li, &ex_key)?;
-          txn.put(ex_key.clone(), icode::encode(&extra))?;
-        }
-        Ok((extra, vm.stored_version().format_http()))
       }
       .await;
 

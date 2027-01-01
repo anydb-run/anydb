@@ -207,9 +207,10 @@ async fn replacing_or_completing_a_part_must_not_use_another_blob() {
     .await
     .unwrap()
     .unwrap();
-  let extra = extra_meta_key(bucket.resource_id, "keep");
-  let raw = kv.get(&extra, None, None).await.unwrap().unwrap();
-  let object: ObjectExtraMeta = icode::decode(&raw).unwrap();
+  let cur_key = object_current_key(bucket.resource_id, "keep");
+  let raw = kv.get(&cur_key, None, None).await.unwrap().unwrap();
+  let cur: ObjectCurrentRecord = icode::decode(&raw).unwrap();
+  let object: ObjectExtraMeta = icode::decode(&cur.http_meta_raw).unwrap();
   let key = mp_part_key(bucket.resource_id, parse_upload_id(&uid).unwrap(), 1);
   let raw = kv.get(&key, None, None).await.unwrap().unwrap();
   let mut part: MultipartPartRecord = icode::decode(&raw).unwrap();

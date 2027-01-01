@@ -13,10 +13,11 @@ use anydb_base::crypto::md5;
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
+use anydb_obj_s3::{ObjectCurrentRecord, key::object_current_key};
 use anydb_s3_gateway::{
   BoundS3Server, S3GatewayCfg, S3Store, bind_s3_gateway,
   checksum::{SseKeyProvider, base64_encode},
-  meta::{ObjectExtraMeta, extra_meta_key, mp_part_range, parse_upload_id},
+  meta::{ObjectExtraMeta, mp_part_range, parse_upload_id},
 };
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_obj::{
@@ -541,12 +542,13 @@ async fn rl5_05_ssec_multipart_binary_search_range_and_corrupt_guard() {
   );
 
   // Corrupt SSECMP01 blob (truncated < 38B / corrupt CRC) must return 500 InternalError without panic.
-  let meta_raw = kv
-    .get(&extra_meta_key(bucket_id, "big-ssec.bin"), None, None)
+  let cur_raw = kv
+    .get(&object_current_key(bucket_id, "big-ssec.bin"), None, None)
     .await
     .expect("kv get")
-    .expect("meta");
-  let meta: ObjectExtraMeta = icode::decode(&meta_raw).expect("decode meta");
+    .expect("cur");
+  let cur: ObjectCurrentRecord = icode::decode(&cur_raw).expect("decode cur");
+  let meta: ObjectExtraMeta = icode::decode(&cur.http_meta_raw).expect("decode meta");
   let ok = meta
     .blob_coord
     .expect("coord")

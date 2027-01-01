@@ -16,11 +16,11 @@ use crate::{
   meta::{
     BlobEntry, HttpStdHeaders, ObjectExtraMeta, ObjectLockMeta, ObjectUserAttrs, S3Store,
     ScopedBlobCoord, SseCAlg, SseMeta, WriteIntentRecord, WriteIntentState,
-    bucket_lifecycle_lock_key, extra_meta_key, format_etag_bytes, publication_error,
-    push_unique_fence, write_intent_key,
+    bucket_lifecycle_lock_key, format_etag_bytes, publication_error, push_unique_fence,
+    write_intent_key,
   },
   multipart_copy::{InflightBlobGuard, ReplacedBlobIntent, put_intent_version},
-  object::check_write_preconditions,
+  object::check_current_write_preconditions,
   object_version::{ExtractedHeaders, WriteObjectOutcome, WriteObjectSpec},
   usage_quota::{QuotaReservation, S3QuotaLeaseSpi, S3UsageSink},
 };
@@ -134,32 +134,21 @@ impl<
           }
         }
       }
-      let dst_ex_key = extra_meta_key(spec.dst_res.resource_id, spec.dst_key);
-      let batch_vals = match txn.batch_get(&[&dst_cur_key, &dst_ex_key], None).await {
-        Ok(vals) => vals,
+      let prev_dst = match txn.get(&dst_cur_key, None).await {
+        Ok(Some(raw)) => Some(icode::decode::<ObjectCurrentRecord>(&raw).map_err(|_| {
+          S3Error::new(S3ErrCode::InternalError, "corrupt dest ObjectCurrentRecord")
+        })?),
+        Ok(None) => None,
         Err(err) => {
           should_retry_after_rollback(txn, err.into(), attempt, 32).await?;
           continue;
         }
       };
-      let mut prev_vals = batch_vals.into_iter();
-      let prev_dst = match prev_vals.next().flatten() {
-        Some(raw) => Some(icode::decode::<ObjectCurrentRecord>(&raw).map_err(|_| {
-          S3Error::new(S3ErrCode::InternalError, "corrupt dest ObjectCurrentRecord")
-        })?),
-        None => None,
-      };
-      let prev_dst_ex = match prev_vals.next().flatten() {
-        Some(raw) => Some(
-          icode::decode::<ObjectExtraMeta>(&raw)
-            .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt dest ObjectExtraMeta"))?,
-        ),
-        None => None,
-      };
-      let prev_pair = prev_dst.as_ref().map(|c| (c.clone(), prev_dst_ex));
-      if let Err(err) =
-        check_write_preconditions(prev_pair.as_ref(), spec.dst_if_match, spec.dst_if_none)
-      {
+      if let Err(err) = check_current_write_preconditions(
+        prev_dst.as_ref(),
+        spec.dst_if_match,
+        spec.dst_if_none,
+      ) {
         let _ = txn.rollback().await;
         return Err(err);
       }

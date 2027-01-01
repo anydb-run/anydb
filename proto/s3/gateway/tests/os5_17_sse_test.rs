@@ -22,8 +22,8 @@ use anydb_s3_gateway::{
   S3GatewayCfg, bind_s3_gateway,
   checksum::SseKeyProvider,
   meta::{
-    DEFAULT_BUCKET_NS, ObjectExtraMeta, ObjectVersionMeta, SseMeta, extra_meta_key,
-    push_unique_fence, version_meta_key,
+    DEFAULT_BUCKET_NS, ObjectExtraMeta, ObjectVersionMeta, SseMeta, push_unique_fence,
+    version_meta_key,
   },
 };
 use anydb_spi_kv::{KvStore, KvTxn};
@@ -426,13 +426,15 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
         Some(kms_key)
       );
 
-      let ex_raw = ok_or_fail(
-        kv.get(&extra_meta_key(bucket_id, &format!("big-{sz}.bin")), None, None)
+      let big_cur_raw = ok_or_fail(
+        kv.get(&object_current_key(bucket_id, &format!("big-{sz}.bin")), None, None)
           .await,
-        "get big extra",
+        "get big cur",
       )
       .unwrap_or_default();
-      let ex: ObjectExtraMeta = ok_or_fail(icode_decode(&ex_raw), "decode big extra");
+      let big_cur: ObjectCurrentRecord = ok_or_fail(icode_decode(&big_cur_raw), "decode big cur");
+      let ex: ObjectExtraMeta =
+        ok_or_fail(icode_decode(&big_cur.http_meta_raw), "decode big extra");
       let ok = ok_or_fail(
         ex.blob_coord.unwrap_or_default().to_obj_key(),
         "big obj key",
@@ -522,13 +524,14 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
     assert_eq!(comp.status, 200);
     assert_eq!(comp.header("x-amz-server-side-encryption"), Some("aws:kms"));
 
-    let mp_ex_raw = ok_or_fail(
-      kv.get(&extra_meta_key(bucket_id, "mp-kms.bin"), None, None)
+    let mp_cur_raw = ok_or_fail(
+      kv.get(&object_current_key(bucket_id, "mp-kms.bin"), None, None)
         .await,
-      "get mp extra",
+      "get mp cur",
     )
     .unwrap_or_default();
-    let mp_ex: ObjectExtraMeta = ok_or_fail(icode_decode(&mp_ex_raw), "decode mp extra");
+    let mp_cur: ObjectCurrentRecord = ok_or_fail(icode_decode(&mp_cur_raw), "decode mp cur");
+    let mp_ex: ObjectExtraMeta = ok_or_fail(icode_decode(&mp_cur.http_meta_raw), "decode mp extra");
     let mp_ok = ok_or_fail(
       mp_ex.blob_coord.unwrap_or_default().to_obj_key(),
       "mp obj key",
@@ -570,21 +573,25 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
       send_signed((addr, &host), "GET", "/enc-bkt/inline-1k.csv", creds, &[], b"").await;
     assert!(fail_ct.status >= 400);
 
-    // 4b) Tamper wrapped_dek byte in ObjectExtraMeta of 512 KiB KMS object.
-    let big_512_ex_key = extra_meta_key(bucket_id, "big-524288.bin");
-    let orig_512_raw = ok_or_fail(kv.get(&big_512_ex_key, None, None).await, "get 512 ex")
+    // 4b) Tamper wrapped_dek byte in inline ObjectExtraMeta of 512 KiB KMS object.
+    let big_512_cur_key = object_current_key(bucket_id, "big-524288.bin");
+    let orig_512_cur_raw = ok_or_fail(kv.get(&big_512_cur_key, None, None).await, "get 512 cur")
       .unwrap_or_default();
+    let orig_512_cur: ObjectCurrentRecord =
+      ok_or_fail(icode_decode(&orig_512_cur_raw), "dec 512 cur");
     let mut tampered_dek_ex: ObjectExtraMeta =
-      ok_or_fail(icode_decode(&orig_512_raw), "dec 512 ex");
+      ok_or_fail(icode_decode(&orig_512_cur.http_meta_raw), "dec 512 ex");
     if let SseMeta::AwsKms { ref mut env, .. } = tampered_dek_ex.sse {
       let last = env.len() - 1;
       env[last] ^= 0x55;
     }
+    let mut tampered_dek_cur = orig_512_cur.clone();
+    tampered_dek_cur.http_meta_raw = icode_encode(&tampered_dek_ex);
     let mut f2 = Vec::new();
-    ok_or_fail(push_unique_fence(&kv, &mut f2, &big_512_ex_key), "f2");
+    ok_or_fail(push_unique_fence(&kv, &mut f2, &big_512_cur_key), "f2");
     let mut txn2 = ok_or_fail(kv.begin(None).await, "txn2");
     ok_or_fail(
-      txn2.put(big_512_ex_key.clone(), icode_encode(&tampered_dek_ex)),
+      txn2.put(big_512_cur_key.clone(), icode_encode(&tampered_dek_cur)),
       "put bad dek",
     );
     ok_or_fail(txn2.commit(&f2, None).await, "commit bad dek");
@@ -601,13 +608,15 @@ fn os5_17_sse_s3_and_kms_envelope_encryption_and_tamper_rejection() {
 
     // 4c) Restore wrapped_dek, tamper kms_key_id to another registered KMS key -> AAD mismatch fails.
     let mut wrong_kms_ex: ObjectExtraMeta =
-      ok_or_fail(icode_decode(&orig_512_raw), "dec 512 ex 2");
+      ok_or_fail(icode_decode(&orig_512_cur.http_meta_raw), "dec 512 ex 2");
     if let SseMeta::AwsKms { ref mut key_id, .. } = wrong_kms_ex.sse {
       *key_id = String::from(other_kms_key);
     }
+    let mut wrong_kms_cur = orig_512_cur;
+    wrong_kms_cur.http_meta_raw = icode_encode(&wrong_kms_ex);
     let mut txn3 = ok_or_fail(kv.begin(None).await, "txn3");
     ok_or_fail(
-      txn3.put(big_512_ex_key, icode_encode(&wrong_kms_ex)),
+      txn3.put(big_512_cur_key, icode_encode(&wrong_kms_cur)),
       "put bad kms id",
     );
     ok_or_fail(txn3.commit(&f2, None).await, "commit bad kms id");
