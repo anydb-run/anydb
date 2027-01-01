@@ -632,6 +632,11 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
       return Ok(());
     }
     let window = &guard.window;
+    let _ = guard
+      .read_ts
+      .physical_ms
+      .checked_add(READ_RESERVE_MS)
+      .ok_or_else(|| window.invalid("read ceiling overflow"))?;
     let now_ms = self.try_current_now_ms()?;
     let target_ms = now_ms
       .checked_add(READ_RESERVE_MS)
