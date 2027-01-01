@@ -1,4 +1,5 @@
-//! Regression tests for in-memory `reserve_ephemeral_read` without `read.guard` persistence.
+//! Regression tests for bounded in-memory `try_reserve_ephemeral_read`
+//! and durable fallback near lease expiry / across failover.
 
 pub mod common;
 
@@ -24,6 +25,8 @@ use anydb_spi_type::{HlcTs, NodeId, ShardId};
 use common::{FaultObjStore, GuardFault, make_mgr};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+const MAX_DRIFT_MS: u64 = 500;
 
 struct AutoPumpDriver {
   cluster: MemConsensusCluster,
@@ -107,9 +110,9 @@ async fn ephemeral_read_advances_served_without_persisting_read_guard() -> TestR
 
   // LATEST and ZERO reads never advance served_through or persist read.guard.
   let latest = mgr.admit_read(shard, epoch, HlcTs::new(u64::MAX, u32::MAX), clock.get())?;
-  mgr.reserve_ephemeral_read(&latest)?;
+  assert!(mgr.try_reserve_ephemeral_read(&latest, MAX_DRIFT_MS)?);
   let zero = mgr.admit_read(shard, epoch, HlcTs::ZERO, clock.get())?;
-  mgr.reserve_ephemeral_read(&zero)?;
+  assert!(mgr.try_reserve_ephemeral_read(&zero, MAX_DRIFT_MS)?);
   assert_eq!(mgr.served_through(shard, epoch)?, HlcTs::ZERO);
   assert_eq!(store.get(&key).await?, initial_guard);
 
@@ -120,7 +123,7 @@ async fn ephemeral_read_advances_served_without_persisting_read_guard() -> TestR
     clock.set(now);
     let ts = HlcTs::new(now, 1);
     let guard = mgr.admit_read(shard, epoch, ts, now)?;
-    mgr.reserve_ephemeral_read(&guard)?;
+    assert!(mgr.try_reserve_ephemeral_read(&guard, MAX_DRIFT_MS)?);
     last_ts = ts;
   }
   assert_eq!(mgr.served_through(shard, epoch)?, last_ts);
@@ -129,7 +132,7 @@ async fn ephemeral_read_advances_served_without_persisting_read_guard() -> TestR
   // Older timestamps do not regress served_through.
   let older_ts = HlcTs::new(10_050, 0);
   let older_guard = mgr.admit_read(shard, epoch, older_ts, clock.get())?;
-  mgr.reserve_ephemeral_read(&older_guard)?;
+  assert!(mgr.try_reserve_ephemeral_read(&older_guard, MAX_DRIFT_MS)?);
   assert_eq!(mgr.served_through(shard, epoch)?, last_ts);
 
   // Active ephemeral guard pins local_pin_map so advance_read_floor clamps at older_ts.
@@ -206,14 +209,14 @@ async fn ephemeral_read_nonblocking_under_ceiling_and_fails_closed_on_loss_or_ex
 
   let eph_ts = HlcTs::new(clock.get() + 50, 0);
   let g_eph = mgr.admit_read(shard1, ep1, eph_ts, clock.get())?;
-  mgr.reserve_ephemeral_read(&g_eph)?;
+  assert!(mgr.try_reserve_ephemeral_read(&g_eph, MAX_DRIFT_MS)?);
   assert_eq!(mgr.served_through(shard1, ep1)?, eph_ts);
 
   // Cancelling the hung durable ceiling write poisons the epoch, and ephemeral reads fail closed.
   drop(pending);
   obj.clear_faults();
   assert!(matches!(
-    mgr.reserve_ephemeral_read(&g_eph),
+    mgr.try_reserve_ephemeral_read(&g_eph, MAX_DRIFT_MS),
     Err(ShardErr::ReadProtection { .. })
   ));
 
@@ -229,7 +232,7 @@ async fn ephemeral_read_nonblocking_under_ceiling_and_fails_closed_on_loss_or_ex
     Err(ShardErr::ReadProtection { .. })
   ));
   assert!(matches!(
-    mgr.reserve_ephemeral_read(&g2_eph),
+    mgr.try_reserve_ephemeral_read(&g2_eph, MAX_DRIFT_MS),
     Err(ShardErr::ReadProtection { .. })
   ));
 
@@ -244,7 +247,7 @@ async fn ephemeral_read_nonblocking_under_ceiling_and_fails_closed_on_loss_or_ex
   )?;
   clock.set(grant3.expire_ms.0);
   assert_eq!(
-    mgr.reserve_ephemeral_read(&g3),
+    mgr.try_reserve_ephemeral_read(&g3, MAX_DRIFT_MS),
     Err(ShardErr::LeaseExpired(shard3))
   );
 
@@ -259,9 +262,95 @@ async fn ephemeral_read_nonblocking_under_ceiling_and_fails_closed_on_loss_or_ex
   )?;
   let _ = mgr.drain_shard(shard4).await;
   assert!(matches!(
-    mgr.reserve_ephemeral_read(&g4),
+    mgr.try_reserve_ephemeral_read(&g4, MAX_DRIFT_MS),
     Err(ShardErr::ShardNotHeld(_)) | Err(ShardErr::Fenced { .. })
   ));
   let _ = fs::remove_dir_all(dir);
+  Ok(())
+}
+
+#[hio::test]
+async fn ephemeral_read_falls_back_near_expiry_and_inherits_across_takeover() -> TestResult {
+  let store = MemObjStore::new();
+  let obj = FaultObjStore::new(store.clone());
+  let clock1 = Rc::new(Cell::new(20_000_u64));
+  let (dir1, mgr1) = make_mgr(
+    "ephemeral-takeover-n1",
+    NodeId(1),
+    5_000,
+    obj.clone(),
+    Rc::clone(&clock1),
+  )
+  .await;
+  let clock2 = Rc::new(Cell::new(24_800_u64));
+  let (dir2, mgr2) = make_mgr(
+    "ephemeral-takeover-n2",
+    NodeId(2),
+    5_000,
+    obj.clone(),
+    Rc::clone(&clock2),
+  )
+  .await;
+  let cluster = MemConsensusCluster::new(&[NodeId(1), NodeId(2), NodeId(3)]);
+  let driver = |id| -> Result<AutoPumpDriver, Box<dyn Error>> {
+    Ok(AutoPumpDriver {
+      cluster: cluster.clone(),
+      inner: cluster
+        .driver(NodeId(id))
+        .ok_or_else(|| format!("missing driver for node {id}"))?,
+    })
+  };
+  let mut c1 = ShardLeaseClient::new(Rc::clone(&mgr1), driver(1)?);
+  let mut c2 = ShardLeaseClient::new(Rc::clone(&mgr2), driver(2)?);
+
+  let shard = ShardId(2906);
+  let key = ObjKey::parse("shard/2906/read.guard")?;
+  let grant1 = c1.acquire(shard).await?;
+  let initial_guard = store.get(&key).await?;
+  let margin_ms = MAX_DRIFT_MS * 2 + 100;
+
+  // 1. With remaining_ms = margin_ms + 300 (1400ms), a read at wall + 300ms exceeds
+  // safe_wall_ceiling_ms (wall + 300ms) and must return Ok(false) without mutating state.
+  let t_edge = grant1.expire_ms.0 - (margin_ms + 300);
+  clock1.set(t_edge);
+  let g_over_ceiling = mgr1.admit_read(shard, grant1.epoch, HlcTs::new(t_edge + 300, 0), t_edge)?;
+  assert!(!mgr1.try_reserve_ephemeral_read(&g_over_ceiling, MAX_DRIFT_MS)?);
+  assert_eq!(mgr1.served_through(shard, grant1.epoch)?, HlcTs::ZERO);
+  assert_eq!(store.get(&key).await?, initial_guard);
+
+  // Within the safe ceiling (wall + 250ms < wall + 300ms), ephemeral path succeeds.
+  let g_within = mgr1.admit_read(shard, grant1.epoch, HlcTs::new(t_edge + 250, 0), t_edge)?;
+  assert!(mgr1.try_reserve_ephemeral_read(&g_within, MAX_DRIFT_MS)?);
+  assert_eq!(
+    mgr1.served_through(shard, grant1.epoch)?,
+    HlcTs::new(t_edge + 250, 0)
+  );
+  assert_eq!(store.get(&key).await?, initial_guard);
+
+  // 2. Near lease expiry (remaining_ms = 100ms <= margin_ms), even a non-drifted read
+  // returns Ok(false) and falls back to durable reserve_read before crash/takeover.
+  let t_near = grant1.expire_ms.0 - 100;
+  clock1.set(t_near);
+  let drifted_ts = HlcTs::new(t_near + 500, 0);
+  let g_near = mgr1.admit_read(shard, grant1.epoch, drifted_ts, t_near)?;
+  assert!(!mgr1.try_reserve_ephemeral_read(&g_near, MAX_DRIFT_MS)?);
+  mgr1.reserve_read(&g_near).await?;
+  assert_eq!(mgr1.served_through(shard, grant1.epoch)?, drifted_ts);
+
+  // Once durably covered by read.guard reserved, a read at <= reserved succeeds near expiry.
+  let covered_ts = HlcTs::new(t_near + 450, 0);
+  let g_covered = mgr1.admit_read(shard, grant1.epoch, covered_ts, t_near)?;
+  assert!(mgr1.try_reserve_ephemeral_read(&g_covered, MAX_DRIFT_MS)?);
+
+  // 3. Hand over to node 2 whose clock is still 500ms behind drifted_ts:
+  // ReadWindow::inherit enforces served_through > drifted_ts.
+  c1.revoke(grant1).await?;
+  clock2.set(t_near);
+  let grant2 = c2.acquire(shard).await?;
+  assert!(grant2.epoch > grant1.epoch);
+  assert!(mgr2.served_through(shard, grant2.epoch)? > drifted_ts);
+
+  let _ = fs::remove_dir_all(dir1);
+  let _ = fs::remove_dir_all(dir2);
   Ok(())
 }

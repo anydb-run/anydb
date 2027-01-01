@@ -545,16 +545,29 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     Ok(false)
   }
 
-  /// Validates `guard` synchronously and advances `served_through` in memory without
-  /// persisting a durable `read.guard` ceiling.
+  /// Validates `guard` synchronously and attempts to admit an unleased read
+  /// using in-memory `served_through` without persisting `read.guard`.
   ///
-  /// Used by short-lived unregistered single-RPC reads (`read_batch` /
-  /// `batch_get_unpinned_fast`) that pin `read_ts` locally only for the RPC
-  /// duration and never register a cross-RPC reader lease.
-  pub fn reserve_ephemeral_read(&self, guard: &ReadGuard) -> ShardResult<()> {
-    self.validate_read(guard, self.try_current_cached_now_ms()?)?;
+  /// Returns `Ok(true)` only when `read_ts` is `LATEST`/`ZERO`, already covered
+  /// by the durable `reserved` ceiling or `floor`, or strictly within the held
+  /// lease's remaining monotonic lifetime minus `2 * max_drift_ms + 100ms` so
+  /// a crash and successor takeover cannot commit at `<= read_ts`.
+  /// Returns `Ok(false)` when durable `read.guard` persistence is required.
+  pub fn try_reserve_ephemeral_read(
+    &self,
+    guard: &ReadGuard,
+    max_drift_ms: u64,
+  ) -> ShardResult<bool> {
+    let mono_now_ms = self.try_current_cached_now_ms()?;
+    let shard = guard.window.shard;
+    let lease_expire_ms = {
+      let map = self.held_map.borrow();
+      let held = map.get(&shard).ok_or(ShardErr::ShardNotHeld(shard))?;
+      guard.check(held, mono_now_ms)?;
+      held.lease.expire_ms
+    };
     if guard.read_ts == LATEST || guard.read_ts == HlcTs::ZERO {
-      return Ok(());
+      return Ok(true);
     }
     let window = &guard.window;
     if let Some(detail) = window.loss_detail() {
@@ -563,8 +576,23 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     if window.floor_uncertain.get() && !window.guard_in_flight() {
       return Err(window.transient("unconfirmed read floor"));
     }
-    window.served.set(window.served.get().max(guard.read_ts));
-    Ok(())
+    if guard.read_ts <= window.reserved.get() || guard.read_ts <= window.floor.get() {
+      window.served.set(window.served.get().max(guard.read_ts));
+      return Ok(true);
+    }
+    let wall_now_ms = self.try_current_wall_ms()?;
+    let remaining_ms = lease_expire_ms.saturating_sub(mono_now_ms);
+    let margin_ms = max_drift_ms.saturating_mul(2).saturating_add(100);
+    let Some(lease_wall_end_ms) = wall_now_ms.checked_add(remaining_ms) else {
+      return Ok(false);
+    };
+    if remaining_ms > margin_ms
+      && guard.read_ts.physical_ms < lease_wall_end_ms.saturating_sub(margin_ms)
+    {
+      window.served.set(window.served.get().max(guard.read_ts));
+      return Ok(true);
+    }
+    Ok(false)
   }
 
   async fn publish_reserved_ceiling(

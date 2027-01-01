@@ -164,9 +164,11 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
     Ok(guard)
   }
 
-  /// Admits an unleased single-RPC read using in-memory `served_through` and
-  /// local-pin protection without persisting `read.guard` or spawning keepalive loops.
-  pub(super) fn begin_ephemeral_snapshot(
+  /// Admits an unleased single-RPC read, using in-memory `served_through` and
+  /// local-pin protection while the held lease has enough remaining lifetime to
+  /// outlive drift and takeover skew, and falling back to durable `read.guard`
+  /// persistence near lease expiry or under short-TTL leases.
+  pub(super) async fn begin_ephemeral_snapshot(
     &self,
     shard: ShardId,
     epoch: Epoch,
@@ -183,10 +185,16 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
           .observe(read_ts)
           .map_err(|err| KvRpcErr::Internal(err.to_string().into()))?;
       }
-      self
+      if self
         .mgr
-        .reserve_ephemeral_read(&guard)
-        .map_err(|err| self.map_guard_err(shard, GuardErrCtx::Unregistered, err))?;
+        .try_reserve_ephemeral_read(&guard, self.clock().max_drift_ms())
+        .map_err(|err| self.map_guard_err(shard, GuardErrCtx::Unregistered, err))?
+      {
+        return Ok(guard);
+      }
+      return self
+        .prepare_snapshot_guard(shard, guard, read_ts, GuardErrCtx::Unregistered)
+        .await;
     }
     Ok(guard)
   }

@@ -183,10 +183,12 @@ async fn setup_rig(tag: &str) -> TestResult<Rig> {
   })
 }
 
-async fn make_live_mgr(
+async fn make_mgr_with_ttl(
   dir: &Path,
   node_id: u64,
+  ttl_ms: u64,
   obj: KeepaliveObjStore,
+  clock_ms: Option<Rc<Cell<u64>>>,
 ) -> TestResult<Rc<ShardMgr<KeepaliveObjStore, PlatDriver>>> {
   let driver = hio::try_current_driver().ok_or("active hio driver")?;
   let cache_dir = dir.join(format!("live-cache-n{node_id}"));
@@ -196,13 +198,19 @@ async fn make_live_mgr(
   )
   .await?;
   let cache = HybridCache::new(512 * 1024, disk);
-  Ok(Rc::new(ShardMgr::new(
-    NodeId(node_id),
-    1_000_000,
-    obj,
-    cache,
-    HotCfg::default(),
-  )?))
+  let mgr = ShardMgr::new(NodeId(node_id), ttl_ms, obj, cache, HotCfg::default())?;
+  Ok(Rc::new(match clock_ms {
+    Some(clock) => mgr.with_clock_ms(clock),
+    None => mgr,
+  }))
+}
+
+async fn make_live_mgr(
+  dir: &Path,
+  node_id: u64,
+  obj: KeepaliveObjStore,
+) -> TestResult<Rc<ShardMgr<KeepaliveObjStore, PlatDriver>>> {
+  make_mgr_with_ttl(dir, node_id, 1_000_000, obj, None).await
 }
 
 #[hio::test]
@@ -507,5 +515,181 @@ async fn unreg_batch_get_zero_read_guard_storm_preserves_linearizability() -> Te
   assert_eq!(stale_err, KvRpcErr::SnapshotTooOld);
 
   srv_task.abort();
+  Ok(())
+}
+
+#[hio::test]
+async fn unreg_batch_get_near_expiry_persists_guard_and_preserves_failover_linearizability()
+-> TestResult {
+  let dir = TempDir(next_test_dir("unreg-near-expiry-failover"));
+  let obj = KeepaliveObjStore::default();
+  let cluster = MemConsensusCluster::new(&[NodeId(1), NodeId(2), NodeId(3)]);
+  let drv = |id| -> TestResult<AutoPumpDriver> {
+    Ok(AutoPumpDriver {
+      cluster: cluster.clone(),
+      inner: cluster
+        .driver(NodeId(id))
+        .ok_or_else(|| format!("missing consensus peer {id}"))?,
+    })
+  };
+  let now1 = Rc::new(Cell::new(10_000_u64));
+  let now2 = Rc::new(Cell::new(10_000_u64));
+  let now3 = Rc::new(Cell::new(14_600_u64));
+  let clock1 = Rc::new(HlcClock::new(
+    SharedWallClock(Rc::clone(&now1)),
+    DEFAULT_MAX_DRIFT_MS,
+  )?);
+  let clock2 = Rc::new(HlcClock::new(
+    SharedWallClock(Rc::clone(&now2)),
+    DEFAULT_MAX_DRIFT_MS,
+  )?);
+  let clock3 = Rc::new(HlcClock::new(
+    SharedWallClock(Rc::clone(&now3)),
+    DEFAULT_MAX_DRIFT_MS,
+  )?);
+
+  let mgr1 = make_mgr_with_ttl(&dir.0, 1, 5_000, obj.clone(), Some(Rc::clone(&now1))).await?;
+  let mgr2 = make_mgr_with_ttl(&dir.0, 2, 5_000, obj.clone(), Some(Rc::clone(&now2))).await?;
+  let mgr3 = make_mgr_with_ttl(&dir.0, 3, 5_000, obj.clone(), Some(Rc::clone(&now3))).await?;
+  let mut lc2: LeaseCli = ShardLeaseClient::new(Rc::clone(&mgr2), drv(2)?);
+  let mut lc3: LeaseCli = ShardLeaseClient::new(Rc::clone(&mgr3), drv(3)?);
+  let grant2 = lc2.acquire(SHARD).await?;
+  install_test_roster(&mgr2, SHARD, grant2.epoch, &[1, 2, 3]).await;
+
+  let bind = |id| {
+    PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, id)).with_mode(PlainMode::Crc32c),
+    )
+  };
+  let ep2 = bind(51)?;
+  let addr2 = ep2.local_addr()?;
+  let ep3 = bind(52)?;
+  let addr3 = ep3.local_addr()?;
+
+  let mut topo = TopoView::default();
+  for (id, addr) in [
+    (NodeId(1), loopback()),
+    (NodeId(2), addr2),
+    (NodeId(3), addr3),
+  ] {
+    topo.join_member(
+      id,
+      1,
+      single_endpoint_set(addr, NetClass::Private, PlaneMask::ALL)?,
+      NodeRoleMask::DATA,
+      DeadlineMs(id.0),
+    )?;
+    topo.activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(id.0 + 10))?;
+  }
+  topo.set_shard_override_at_ver(
+    SHARD,
+    OwnerOverride {
+      owner: NodeId(2),
+      epoch: grant2.epoch,
+      expire_ms: None,
+      reason: OverrideReason::Failover,
+    },
+    topo.ver(),
+  )?;
+
+  let store2 = ShardKvStore::with_clock(Rc::clone(&mgr2), clock2, Rc::clone(&now2));
+  let srv2 = KvRpcServer::new(ep2, store2);
+  let srv2_task = spawn_local(async move {
+    let _ = srv2.serve().await;
+  });
+
+  let store1 = ShardKvStore::with_clock(Rc::clone(&mgr1), clock1, Rc::clone(&now1));
+  let client = KvRpcClient::new(
+    ClusterRouter::new(NodeId(1), 1, topo.clone())?,
+    store1,
+    Duration::from_secs(2),
+    1,
+  );
+  let cli_ep = bind(53)?;
+  client.add_peer(NodeId(2), RpcClient::new(cli_ep.connect(addr2).await?));
+  client.add_peer(NodeId(3), RpcClient::new(cli_ep.connect(addr3).await?));
+
+  // Advance node 2 near lease expiry (remaining = 450ms <= 1100ms) and send a drifted read.
+  now2.set(grant2.expire_ms.0 - 450);
+  let read_ts = HlcTs::new(now2.get() + 450, 0);
+  let target2 = client.route_shard(SHARD, now2.get())?;
+  let budget = CallBudget::from_timeout(Duration::from_secs(2));
+  let resp1 = client
+    .txn_batch_get_shard_with_budget(
+      target2,
+      KvTxnBatchGetReq {
+        wire_ver: KV_WIRE_VERSION,
+        shard_id: SHARD.0,
+        epoch: Some(grant2.epoch.0),
+        read_ms: read_ts.physical_ms,
+        read_log: read_ts.logical,
+        key_li: vec![b"k".to_vec()],
+      },
+      budget,
+      now2.get(),
+    )
+    .await?;
+  assert_eq!(resp1.item_li.len(), 1);
+  assert!(!resp1.item_li[0].found);
+  assert_eq!(obj.gate.ceiling_puts.get(), 1);
+
+  // Hand over to node 3 whose wall clock (14_600) is behind read_ts (14_900).
+  lc2.revoke(grant2).await?;
+  srv2_task.abort();
+  let grant3 = lc3.acquire(SHARD).await?;
+  assert!(grant3.epoch > grant2.epoch);
+  assert!(mgr3.served_through(SHARD, grant3.epoch)? > read_ts);
+
+  let ver = topo.ver();
+  let delta = topo.set_shard_override_at_ver(
+    SHARD,
+    OwnerOverride {
+      owner: NodeId(3),
+      epoch: grant3.epoch,
+      expire_ms: None,
+      reason: OverrideReason::Failover,
+    },
+    ver,
+  )?;
+  client.apply_delta(&delta)?;
+
+  let store3 = ShardKvStore::with_clock(Rc::clone(&mgr3), clock3, Rc::clone(&now3));
+  let srv3 = KvRpcServer::new(ep3, store3);
+  let srv3_task = spawn_local(async move {
+    let _ = srv3.serve().await;
+  });
+
+  // A subsequent write on node 3 must observe inherited served_through and commit > read_ts.
+  client
+    .put(b"k".to_vec(), b"after_takeover".to_vec(), now3.get())
+    .await?;
+  let latest = client.txn_get(b"k", u64::MAX, u32::MAX, now3.get()).await?;
+  assert!(latest.found);
+  assert_eq!(latest.val, b"after_takeover");
+  assert!(HlcTs::new(latest.ver_ms, latest.ver_log) > read_ts);
+
+  // Reading at read_ts on node 3 must remain immutable (still empty).
+  let target3 = client.route_shard(SHARD, now3.get())?;
+  let resp_after = client
+    .txn_batch_get_shard_with_budget(
+      target3,
+      KvTxnBatchGetReq {
+        wire_ver: KV_WIRE_VERSION,
+        shard_id: SHARD.0,
+        epoch: Some(grant3.epoch.0),
+        read_ms: read_ts.physical_ms,
+        read_log: read_ts.logical,
+        key_li: vec![b"k".to_vec()],
+      },
+      budget,
+      now3.get(),
+    )
+    .await?;
+  assert_eq!(resp_after.item_li.len(), 1);
+  assert!(!resp_after.item_li[0].found);
+
+  srv3_task.abort();
   Ok(())
 }
