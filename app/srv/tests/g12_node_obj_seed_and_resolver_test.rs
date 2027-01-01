@@ -462,6 +462,8 @@ mod seed_and_topo_cases {
   #[derive(Default)]
   struct MockTopoStats {
     wait_reqs: u64,
+    delta_resps: u64,
+    max_wait_min_ver: u64,
   }
 
   #[derive(Clone)]
@@ -487,7 +489,11 @@ mod seed_and_topo_cases {
       };
       let is_wait = first.method_id == M_TOPO_WAIT_UPDATE;
       if is_wait {
-        self.stats.borrow_mut().wait_reqs += 1;
+        {
+          let mut stats = self.stats.borrow_mut();
+          stats.wait_reqs += 1;
+          stats.max_wait_min_ver = stats.max_wait_min_ver.max(req.min_ver);
+        }
         let wait_dur = Duration::from_millis(req.wait_ms.clamp(10, 10_000));
         self.coord.wait_for_update(req.min_ver, wait_dur).await;
       }
@@ -496,6 +502,7 @@ mod seed_and_topo_cases {
           WireSyncResp::Unchanged { ver, shard_count }
         }
         Ok((ver, shard_count, snap)) if is_wait && req.min_ver > 0 && ver == req.min_ver + 1 => {
+          self.stats.borrow_mut().delta_resps += 1;
           let op_li = snap
             .to_wire()
             .member_li
@@ -621,7 +628,10 @@ mod seed_and_topo_cases {
     let peer_conn = Rc::new(ObjPeerConn::with_bulk_conns(cli_ep, vec![(meta, conn)])?);
     let refresher = ObjPeerHotRefresher::new(0, vec![(vec![addr_a], Rc::clone(&peer_conn))]);
     let refresh_h = spawn_obj_topo_refresh_loop(0, vec![ctrl_primary], refresher, stop)?;
-    wait_until("timed out waiting for initial poll", || primary_stats.borrow().wait_reqs > 0).await;
+    wait_until("timed out waiting for initial poll", || {
+      primary_stats.borrow().wait_reqs > 0 || backup_stats.borrow().wait_reqs > 0
+    })
+    .await;
     Ok(FailoverRig {
       addr_a,
       addr_b,
@@ -659,8 +669,19 @@ mod seed_and_topo_cases {
       ])?;
       assert!(rig.coord.update_member_endpoints(NodeId::new(1), rig.inc, eps_v3, rig.snap.ver).await?);
       let (_, snap_v3) = rig.coord.snapshot().await?;
-      let wait_before = rig.primary_stats.borrow().wait_reqs;
-      wait_until("timed out waiting for delta", || rig.primary_stats.borrow().wait_reqs > wait_before).await;
+      let (primary_wait_before, backup_wait_before) = (
+        rig.primary_stats.borrow().wait_reqs,
+        rig.backup_stats.borrow().wait_reqs,
+      );
+      // MultiPathRpcClient may send the post-delta long poll or cold probe to backup control.
+      wait_until("timed out waiting for delta", || {
+        let primary = rig.primary_stats.borrow();
+        let backup = rig.backup_stats.borrow();
+        primary.delta_resps > 0
+          && primary.max_wait_min_ver.max(backup.max_wait_min_ver) >= snap_v3.ver.0
+          && (primary.wait_reqs > primary_wait_before || backup.wait_reqs > backup_wait_before)
+      })
+      .await;
       rig.failover_to_b(snap_v3.ver, "timed out waiting for backup CONTROL failover").await?;
       let k1 = ObjKey::parse("g12/seed-delta/k1").map_err(|e| e.to_string())?;
       client.put(&k1, b"after-backup-ctrl-delta", PutCond::if_absent()).await?;
