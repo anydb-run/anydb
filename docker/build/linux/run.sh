@@ -17,7 +17,6 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
 else
   export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
 fi
-export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,--allow-multiple-definition"
 
 # Sync source trees into native Linux /work/src without modifying host checkouts.
 rsync -a --delete \
@@ -68,6 +67,18 @@ if ! rustup component list --installed 2>/dev/null | grep -q '^rust-src'; then
 fi
 
 target="$(rustc -vV | sed -n 's/^host: //p')"
+lld_flags="-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,--allow-multiple-definition"
+case "${target}" in
+  x86_64-unknown-linux-gnu)
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:+${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS} }-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+adx ${lld_flags}"
+    ;;
+  aarch64-unknown-linux-gnu)
+    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS:+${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS} }-C target-feature=+aes,+sha2,+neon ${lld_flags}"
+    ;;
+  *)
+    export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${lld_flags}"
+    ;;
+esac
 cargo build \
   --target "${target}" \
   --manifest-path /work/src/app/Cargo.toml \

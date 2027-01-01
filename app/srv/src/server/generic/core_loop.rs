@@ -52,6 +52,7 @@ use crate::{
       ListenerHandle, ServerBootstrap, await_listener_li, finalize_core_outcome,
       prefer_primary_error, spawn_signal_fanout, spawn_stop_bridge,
     },
+    hook::AllocReclaimGuard,
     sched::BACKGROUND_GROUP,
     scope::ModuleScope,
   },
@@ -234,6 +235,7 @@ pub(super) async fn drive_generic_core(
   }
   let boot = ServerBootstrap::new(&worker_cfg, Shutdown::new(), Rc::new(RuntimeMetric::new()))
     .with_worker_cnt(actual_cnt);
+  let _alloc_reclaim = AllocReclaimGuard::register();
   let scope = Rc::new(ModuleScope::new());
   let stop = boot.stop().clone();
   let boot_gate = BootGate::new(false);

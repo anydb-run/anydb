@@ -292,6 +292,8 @@ anydb_spi_proto.workspace = true
 anydb_spi_rel = { workspace = true, optional = true }
 ihash.workspace = true
 log_init.workspace = true
+rusty_alloc.workspace = true
+rusty_alloc-api.workspace = true
 sd_reload.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_nt.workspace = true

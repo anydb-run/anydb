@@ -20,6 +20,14 @@ rustflags = [
   "target-feature=+aes,+pclmulqdq,+ssse3,+avx,+avx2,+adx,+bmi2"
 ]
 
+[target.x86_64-unknown-linux-gnu]
+rustflags = [
+  "-C",
+  "target-cpu=x86-64-v3",
+  "-C",
+  "target-feature=+aes,+pclmulqdq,+adx"
+]
+
 # `pmull` has no standalone accepted rustc feature name: PMULL is implied by
 # `aes` (core::arch gates `vmull_p64` on `neon,aes`, and LLVM selects PMULL
 # under `HasAES`). Passing `+pmull` would only emit an "unknown and unstable

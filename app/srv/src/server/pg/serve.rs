@@ -86,6 +86,7 @@ use crate::{
     admin_uds::{BootGate, ensure_startup_bootstrap_wait, spawn_bootstrap_poll_watcher},
     bootstrap::{ServerBootstrap, await_listener_li, finish_serve, prefer_primary_error},
     generic::ModuleListener,
+    hook::AllocReclaimGuard,
     lease::spawn_lease_renew_task,
     node_witness::WitnessCtrlTx,
     pg::trigger::trigger_bridge,
@@ -344,6 +345,7 @@ where
     commit_wake,
   } = hooks;
   let engine = instance.engine_handle();
+  let _alloc_reclaim = AllocReclaimGuard::register();
   register_module_static_schemas(&engine);
   if !install_default_share() {
     log::debug!("anydbd: background scheduler default share unchanged outside hio runtime");

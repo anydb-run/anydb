@@ -500,6 +500,12 @@ version = "0.2.4"
 [workspace.dependencies.sonic-rs]
 version = "0.5.12"
 
+[workspace.dependencies.rusty_alloc]
+version = "2.8.0"
+
+[workspace.dependencies.rusty_alloc-api]
+version = "2.8.0"
+
 [profile.dev.package."*"]
 opt-level = 1
 
@@ -545,7 +551,7 @@ panic = "unwind"
 [profile.perf]
 inherits = "release"
 lto = "thin"
-codegen-units = 16
-incremental = true
+codegen-units = 1
+incremental = false
 debug = "line-tables-only"
 strip = "none"

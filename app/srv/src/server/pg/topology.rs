@@ -60,6 +60,7 @@ use crate::{
       ModuleServiceMask, RealModuleListener, cluster_node_id,
       coord::{slot_one, take_single, take_slot},
     },
+    hook::AllocReclaimGuard,
     kv_adapter::NodeKvBackend,
     node,
     node_kv::{KvNodeMesh, NodeKvBootOpts},
@@ -423,6 +424,14 @@ fn topology_until_impl(
         });
         spawn_stop_bridge(core_stop.clone(), Some(c_rx), e_rx);
         let boot_ok_tx = spawn_backend_stop_bridges(&core_stop, &backend_stop, b_stop_rx)?;
+        let reclaim_stop = backend_stop.clone();
+        let _ = try_spawn_local_in(
+          BACKGROUND_GROUP,
+          cold_pin(move || async move {
+            let _alloc_reclaim = AllocReclaimGuard::register();
+            reclaim_stop.wait().await;
+          }),
+        );
         if core_idx == 0
           && let (Some(i_stop_res), Some(w_exit_res)) = (i_stop_tx, w_exit_rx)
         {

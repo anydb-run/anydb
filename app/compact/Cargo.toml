@@ -42,6 +42,8 @@ ihash.workspace = true
 log.workspace = true
 log_init.workspace = true
 mapped_cidr.workspace = true
+rusty_alloc.workspace = true
+rusty_alloc-api.workspace = true
 sd_reload.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_nt.workspace = true

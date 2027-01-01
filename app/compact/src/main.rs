@@ -16,7 +16,11 @@ use anydb_compact::{
   run_service_loop_with_refresh,
 };
 use log::{error, warn};
+use rusty_alloc_api::RustyAlloc;
 use sd_reload::{Error as SdReloadError, GracefulReload, platform, resolve_reexec_bin};
+
+#[global_allocator]
+static ALLOC: RustyAlloc = RustyAlloc;
 
 const DEFAULT_BIN_PATH: &str = "/opt/bin/anydb-compactd";
 
