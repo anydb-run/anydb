@@ -10,7 +10,7 @@ use anydb_mock_kv::spi::MockKvCluster;
 use anydb_mock_tenant::MockTenantPlane;
 use anydb_pg_engine::{
   AnyDbBuilder, AnyDbConfig, BindParam, EmbedSqlSession, EngineCtx, SessionHandle,
-  auth::try_auth_lookup, cdc_feed::BackgroundCdcFeed,
+  auth::try_auth_lookup,
 };
 use anydb_pg_proto::{BindReq, ExecOutput, FLAT_NULL_START, SqlSessionSpi};
 use anydb_spi_kv::{KvErr, KvStore};
@@ -18,7 +18,7 @@ use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::{Epoch, SqlType};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
-use probe_store::{ProbeFault, ProbeStore};
+use probe_store::{ProbeCdcFeed, ProbeFault, ProbeStore};
 
 #[path = "support/probe_store.rs"]
 mod probe_store;
@@ -389,7 +389,7 @@ fn ro_point_autocommit_retry_preserves_params_and_scratch_capacity() -> TestResu
     let engine =
       EngineCtx::from_backend_with_keyspace_and_plane(store, keyspace, Rc::new(plane), &cfg)?;
     let instance = AnyDbBuilder::new(cfg)
-      .build_with_engine::<_, _, BackgroundCdcFeed>(engine, Tso::ZERO)
+      .build_with_engine::<_, _, ProbeCdcFeed>(engine, Tso::ZERO)
       .await?;
     let engine = instance.engine_handle();
     let (org, db, role) = engine
