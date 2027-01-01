@@ -45,7 +45,7 @@ const ORG_RECOVERY_PAGE_ROWS: usize = 64;
 pub const GC_RECOVERY_IDLE_MIN: Duration = Duration::from_secs(5);
 /// Ceiling of the exponential idle delay between empty recovery passes.
 pub const GC_RECOVERY_IDLE_MAX: Duration = Duration::from_secs(60);
-/// In-memory summary poll interval for a worker that is not the GC leader.
+/// Poll interval while a stale `Some(true)` summary catches up to lease loss.
 const GC_LEASE_SUMMARY_POLL: Duration = Duration::from_millis(200);
 
 /// Per-worker explicit ownership flag preventing duplicate tenant-retire resume tasks.
@@ -241,7 +241,7 @@ where
       res_cursor = ControlPlaneResourceCursor::default();
       tenant_due_ns = None;
       res_due_ns = None;
-      let delay = if summary.is_some() {
+      let delay = if summary == Some(true) {
         GC_LEASE_SUMMARY_POLL
       } else {
         local_backoff.next_equal_jitter()

@@ -387,7 +387,8 @@ pub(super) fn try_route_conn<P, K>(
     ConnClass::Session | ConnClass::Auth | ConnClass::Hello => Ok(RouteOutcome::PassThrough),
     ConnClass::Quit | ConnClass::Reset | ConnClass::Echo => {
       let before = state.out.len();
-      let Some(action) = exec_conn_cmd(cmd, state.login.is_some(), state.gate, state.out)? else {
+      let Some(action) = exec_conn_cmd(cmd, class, state.login.is_some(), state.gate, state.out)?
+      else {
         return Ok(RouteOutcome::PassThrough);
       };
       record_command();
@@ -403,7 +404,8 @@ pub(super) fn try_route_conn<P, K>(
     }
     ConnClass::Client => {
       let before = state.out.len();
-      if let Some(action) = exec_conn_cmd(cmd, state.login.is_some(), state.gate, state.out)? {
+      if let Some(action) = exec_conn_cmd(cmd, class, state.login.is_some(), state.gate, state.out)?
+      {
         record_command();
         if let Some(active) = state.login.as_ref() {
           let emitted = state.out.len().saturating_sub(before);

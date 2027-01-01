@@ -268,6 +268,22 @@ pub(crate) async fn retire_expired_orphans<S: KvStore + Clone>(
     ordkey::prefix_end(&prefix)
       .ok_or_else(|| CronErr::Store(Box::from("invalid orphan retire upper bound")))?
   };
+  // Skip opening a write transaction when no expired orphan is visible at LATEST.
+  let probe_li = range_run_state_lease_latest(
+    kv,
+    &IndexRange {
+      shard: shard.clone(),
+      start: start.clone(),
+      end: end.clone(),
+      reverse: false,
+      limit: batch_limit.min(1),
+    },
+  )
+  .await
+  .map_err(map_rel_err)?;
+  if probe_li.is_empty() {
+    return Ok(());
+  }
   let finished_sec = now_ms.saturating_div(1000).min(i64::MAX as u64) as i64;
   let mut conflict_attempt = 0usize;
   loop {

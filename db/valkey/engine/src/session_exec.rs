@@ -443,20 +443,27 @@ impl Session {
     pre_resolved: CoreResult<ResolvedCmd, ResolveErr>,
     io: &mut ExecIo<'_, '_>,
   ) -> Result<()> {
-    let mut dispatch_ctx = tx::DispatchCtx {
-      cmd,
-      sink: io.sink,
-      tracking: io.tracking,
-      abort: io.abort,
-      cpu: &mut io.usage.lua_cpu_ns,
-      limits: io.tx_limits,
-    };
-    let handled = tx::dispatch(self, io.tx, store, &mut dispatch_ctx).await;
-    if !matches!(handled, Ok(false)) {
-      *io.batch_now = None;
-    }
-    if handled? {
-      return Ok(());
+    let is_tx_cmd = matches!(
+      &pre_resolved,
+      Ok(resolved) if tx::TxCmd::from_cmd_id(resolved.desc.id).is_some()
+    );
+    if io.tx.in_multi() || is_tx_cmd {
+      let mut dispatch_ctx = tx::DispatchCtx {
+        cmd,
+        pre_resolved,
+        sink: io.sink,
+        tracking: io.tracking,
+        abort: io.abort,
+        cpu: &mut io.usage.lua_cpu_ns,
+        limits: io.tx_limits,
+      };
+      let handled = tx::dispatch(self, io.tx, store, &mut dispatch_ctx).await;
+      if !matches!(handled, Ok(false)) {
+        *io.batch_now = None;
+      }
+      if handled? {
+        return Ok(());
+      }
     }
     let args = cmd.rest();
     let resolved = pre_resolved?;

@@ -24,7 +24,7 @@ mod parse;
 mod queue;
 mod watch;
 
-use core::mem;
+use core::{mem, result::Result as CoreResult};
 
 use anydb_base::now_ms;
 use anydb_spi_kv::KvStore;
@@ -43,7 +43,7 @@ pub use watch::{
 
 use crate::{
   Failure, ReplySink, Result, Session,
-  cmd::{CmdId, Entry, resolve as resolve_cmd},
+  cmd::{CmdId, ResolveErr, ResolvedCmd},
   storage::OK,
   tracking::TrackingHandle,
 };
@@ -78,21 +78,17 @@ pub enum TxCmd {
 }
 
 impl TxCmd {
-  /// Matches a command name case-insensitively against the five transaction verbs.
+  /// Maps a pre-resolved [`CmdId`] to its transaction verb in O(1).
+  #[inline]
   #[must_use]
-  pub fn from_name(name: &[u8]) -> Option<Self> {
-    if name.eq_ignore_ascii_case(b"MULTI") {
-      Some(Self::Multi)
-    } else if name.eq_ignore_ascii_case(b"EXEC") {
-      Some(Self::Exec)
-    } else if name.eq_ignore_ascii_case(b"DISCARD") {
-      Some(Self::Discard)
-    } else if name.eq_ignore_ascii_case(b"WATCH") {
-      Some(Self::Watch)
-    } else if name.eq_ignore_ascii_case(b"UNWATCH") {
-      Some(Self::Unwatch)
-    } else {
-      None
+  pub const fn from_cmd_id(id: CmdId) -> Option<Self> {
+    match id {
+      CmdId::Multi => Some(Self::Multi),
+      CmdId::Exec => Some(Self::Exec),
+      CmdId::Discard => Some(Self::Discard),
+      CmdId::Watch => Some(Self::Watch),
+      CmdId::Unwatch => Some(Self::Unwatch),
+      _ => None,
     }
   }
 }
@@ -230,6 +226,7 @@ pub const fn is_queueable_cmd(id: CmdId) -> bool {
 /// Context passed into [`dispatch`] for one session command invocation.
 pub struct DispatchCtx<'a, 'b, 'c> {
   pub cmd: &'a CmdArgLi<'b>,
+  pub pre_resolved: CoreResult<ResolvedCmd, ResolveErr>,
   pub sink: &'a mut ReplySink<'c>,
   pub tracking: Option<&'a TrackingHandle>,
   pub abort: &'a AbortToken,
@@ -247,9 +244,10 @@ pub async fn dispatch<K: KvStore>(
   store: &K,
   ctx: &mut DispatchCtx<'_, '_, '_>,
 ) -> Result<bool> {
-  let name = ctx.cmd.name().unwrap_or_default();
   let args = ctx.cmd.rest();
-  if let Some(tx_cmd) = TxCmd::from_name(name) {
+  if let Ok(resolved) = ctx.pre_resolved
+    && let Some(tx_cmd) = TxCmd::from_cmd_id(resolved.desc.id)
+  {
     let reply = match tx_cmd {
       TxCmd::Multi => {
         run_multi(tx, args, ctx.sink, session.version)?;
@@ -278,7 +276,7 @@ pub async fn dispatch<K: KvStore>(
   if !tx.in_multi() {
     return Ok(false);
   }
-  let reply = queue_regular(tx, name, args, ctx.limits)?;
+  let reply = queue_regular(tx, ctx.pre_resolved, args, ctx.limits)?;
   ctx
     .sink
     .put_frame(&reply.as_frame(session.version), session.version)?;
@@ -368,12 +366,11 @@ async fn run_watch<K: KvStore>(
 
 fn queue_regular(
   tx: &mut TxState,
-  name: &[u8],
+  pre_resolved: CoreResult<ResolvedCmd, ResolveErr>,
   args: &[CmdArg<'_>],
   limits: &TxLimits,
 ) -> Result<Reply> {
-  let sub = args.first().map(CmdArg::as_bytes);
-  let resolved = match resolve_cmd(Entry::Session, name, sub, args.len()) {
+  let resolved = match pre_resolved {
     Ok(cmd) => cmd,
     Err(err) => {
       tx.queue.mark_dirty();

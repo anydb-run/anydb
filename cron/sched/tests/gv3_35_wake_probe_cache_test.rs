@@ -703,3 +703,73 @@ fn gv5_24_service_loop_refreshes_remote_tenant_and_stops() {
   stop_src.abort();
   assert!(matches!(poll_with_ctx(&ctx, &mut service), Poll::Ready(())));
 }
+
+#[test]
+fn idle_tick_skips_orphan_retire_txn_until_orphan_expires() {
+  block_on(box_fut(async {
+    let kv = CountingKvStore::new(1);
+    let tenant = TenantId::new(88).expect("tenant");
+    let orphan_job = JobId::new(1).expect("orphan job");
+    let store = KvCronStore::with_tenants(kv.clone(), vec![tenant]);
+    let sched = ShardCronSched::new(
+      1,
+      NodeId::new(1),
+      store.clone(),
+      RecordingTarget::default(),
+      RecordingErrorSink,
+    );
+
+    store
+      .upsert_job(job_meta(tenant, orphan_job.get(), 100))
+      .await
+      .expect("upsert orphan job");
+    let _ = store
+      .claim_due(CronClaimReq {
+        tenant_id: tenant,
+        job_id: orphan_job,
+        fire_sec: 100,
+        next_fire_sec: 160,
+        now_ms: 100_000,
+        lease_ms: 30_000,
+        owner_node: NodeId::new(1),
+        owner_epoch: Epoch::new(1),
+      })
+      .await
+      .expect("claim")
+      .expect("claimed");
+    assert!(store.remove_job(tenant, orphan_job).await.expect("remove"));
+    store
+      .upsert_job(job_meta(tenant, 2, 900))
+      .await
+      .expect("upsert future job");
+
+    kv.stats.reset();
+    let pre = sched.tick(120, 16).await.expect("unexpired idle tick");
+    assert_eq!(pre.polled, 0);
+    assert_eq!(
+      kv.stats.begin_cnt.get(),
+      0,
+      "unexpired orphan and future job must not open any transaction"
+    );
+
+    kv.stats.reset();
+    let due = sched.tick(130, 16).await.expect("orphan retire tick");
+    assert_eq!(due.polled, 0);
+    assert_eq!(kv.stats.begin_cnt.get(), 1);
+    let runs = store
+      .list_run(tenant, orphan_job, None, 4)
+      .await
+      .expect("runs");
+    assert_eq!(runs[0].status, CronRunStatus::Failed);
+    assert_eq!(runs[0].err_msg.as_deref(), Some("orphaned"));
+
+    kv.stats.reset();
+    let post = sched.tick(131, 16).await.expect("post-retire idle tick");
+    assert_eq!(post.polled, 0);
+    assert_eq!(
+      kv.stats.begin_cnt.get(),
+      0,
+      "retired orphan must not open transactions on subsequent idle ticks"
+    );
+  }));
+}

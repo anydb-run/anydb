@@ -10,7 +10,7 @@ use anydb_valkey_proto::{
 };
 use hio_buf::LocalBufMut;
 
-use crate::cmd::{ConnClass, conn_class};
+use crate::cmd::ConnClass;
 
 const ERR_SYNTAX: &[u8] = b"ERR syntax error";
 
@@ -212,16 +212,11 @@ fn parse_conn_by_class<'a>(
 /// before writing `+RESET\r\n`.
 pub(crate) fn exec_conn_cmd(
   cmd: &CmdArgLi<'_>,
+  class: ConnClass,
   authenticated: bool,
   gate: &mut ReplyGate,
   out: &mut LocalBufMut,
 ) -> proto::Result<Option<ConnAction>> {
-  let Some(name) = cmd.name() else {
-    return Ok(None);
-  };
-  let Some(class) = conn_class(name) else {
-    return Ok(None);
-  };
   if matches!(class, ConnClass::Client | ConnClass::Echo) && !authenticated {
     if !gate.is_suppressed() {
       put_noauth(out)?;
