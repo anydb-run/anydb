@@ -123,7 +123,7 @@ pub(crate) mod text;
 pub(crate) mod wire_mode;
 
 use frame::BatchEnd;
-use seed::{ActiveCancel, Control, LoopEnd, ReadOut, ReadWait, RunEnd, SessionSeed};
+use seed::{ActiveCancel, Control, LoopEnd, ReadOut, ReadWait, RunEnd, SessionSeed, pinned};
 use text::{
   PREP_CAP, is_set_local, output_syncs_guc, prep_upsert, send_field_list, send_show_description,
   show_setting_key_with, sql_is_batchable,
