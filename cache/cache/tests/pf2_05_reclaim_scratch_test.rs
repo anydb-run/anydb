@@ -454,15 +454,31 @@ fn pf2_05_batch_scratch_and_stage_buf_stay_bounded_across_cycles() -> Result<(),
   let region_byte = ((1024 * align) as u64).max(4 * 1024 * 1024);
 
   exec.block_on(hio_exec::cold_pin(|| async {
+    let scratch_dir = Path::new("/pf2_05_scratch_bound");
     let pool =
       FixedBufPool::new(Rc::clone(&driver), 4, 64 * 1024).map_err(|e| format!("pool: {e}"))?;
-    let cfg = RegionCfg::new("/pf2_05_scratch_bound", 2, region_byte)
+    let cfg = RegionCfg::new(scratch_dir, 2, region_byte)
       .with_direct(true)
       .with_write_buf_byte(16 * 1024)
       .with_recover_mode(RecoverMode::None);
     let disk = RegionCache::open_with_pool(Rc::clone(&driver), cfg, Some(pool))
       .await
       .map_err(|e| format!("open: {e}"))?;
+    // Pre-reserve the full region capacity on `MockInode` without changing file length so
+    // steady-state writes cannot cross a `Vec::try_reserve` doubling step on any page size.
+    let region0 = OpenOpt::new(Rc::clone(&driver))
+      .write(true)
+      .open(&scratch_dir.join("region_0000.acache"))
+      .await
+      .map_err(|e| format!("open region0 alloc: {e}"))?;
+    region0
+      .allocate(0, region_byte)
+      .await
+      .map_err(|e| format!("allocate region0: {e}"))?;
+    region0
+      .close()
+      .await
+      .map_err(|e| format!("close region0 alloc: {e}"))?;
     let cache = HybridCache::with_cfg(
       HybridCfg::new(0)
         .with_write_policy(WritePolicy::WriteOnEviction)
@@ -474,9 +490,8 @@ fn pf2_05_batch_scratch_and_stage_buf_stay_bounded_across_cycles() -> Result<(),
     let payload: Rc<[u8]> = Rc::from(vec![0x5c_u8; 1024]);
     let keys: Vec<_> = (0_u64..32).map(|i| mk_key(77, i * 1024, 1024)).collect();
 
-    // Warm up queue maps, region index, FixedBufPool, MockDriver inode capacity (past both the
-    // 2 MiB / 4 MiB doubling thresholds across 4 KiB and 16 KiB pages), and scratch.
-    for _ in 0..70 {
+    // Warm up queue maps, region index, FixedBufPool, and per-batch scratch.
+    for _ in 0..60 {
       for &k in &keys {
         cache.insert_admitted_bytes(k, CacheBytes::Slice(Rc::clone(&payload)), CacheHint::Normal);
       }

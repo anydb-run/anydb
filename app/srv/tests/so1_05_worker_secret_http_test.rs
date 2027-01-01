@@ -382,17 +382,12 @@ mod so1_05_http {
       ));
       let deploy_stop = stop.clone();
       let deploy_handle = spawn_local(async move {
-        loop {
-          match hio::select(deploy_rx.recv(), deploy_stop.wait()).await {
-            Either::Left(Ok(req)) => {
-              *forwarded_ref.borrow_mut() += 1;
-              let _ = req
-                .reply
-                .send(DeployReply::Ok(String::from("etag-v1")))
-                .await;
-            }
-            _ => break,
-          }
+        while let Either::Left(Ok(req)) = hio::select(deploy_rx.recv(), deploy_stop.wait()).await {
+          *forwarded_ref.borrow_mut() += 1;
+          let _ = req
+            .reply
+            .send(DeployReply::Ok(String::from("etag-v1")))
+            .await;
         }
       });
 
