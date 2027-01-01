@@ -4,7 +4,7 @@
 use core::cell::Cell;
 use std::{error, rc::Rc};
 
-use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget, compose_tso_u64};
+use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
 use anydb_catalog::{Catalog, GcLease, NodeLease, node_lease_key, node_lease_prefix};
 use anydb_ddl::{GcLeaseStamp, GcQueue};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
@@ -12,7 +12,7 @@ use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
   ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
 };
-use anydb_spi_type::DeadlineMs;
+use anydb_spi_type::{DeadlineMs, compose_tso_u64};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
 
@@ -82,7 +82,7 @@ impl SpySsiStore {
               &[fence],
               &[WriteItem {
                 key,
-                op: WriteOp::Put(GcLease::encode_counter(new_gen)),
+                op: WriteOp::Put(GcLease::encode_counter(new_gen).to_vec()),
                 cond: WriteCond::None,
               }],
               None,
