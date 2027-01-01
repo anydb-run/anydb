@@ -10,7 +10,7 @@ use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::AggFunc;
 use anydb_spi_type::SqlType;
 use anydb_sql_dialect::{NoSysView, PgDialect};
-use hio::MockRuntime;
+use hio::{MockRuntime, Runtime};
 use jiff::Timestamp;
 
 type TestResult<T> = Result<T, Box<dyn Error>>;
@@ -658,7 +658,7 @@ fn int_fast_bool_time_timestamp_and_signed_extremes_parity() -> TestResult<()> {
 
 #[test]
 fn int_fast_min_max_sparse_and_spill_handoff() -> TestResult<()> {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(Box::pin(async {
     let mut ctx =
       ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());

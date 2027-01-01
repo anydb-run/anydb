@@ -381,7 +381,9 @@ fn corrupt_pk_and_covering_missing_col_fail_closed() -> TestResult {
 
 #[test]
 fn like_keyrange_and_index_merge_malformed_meta_fail_closed() -> TestResult {
-  // Valid LIKE prefix still prunes cleanly through `try_like_column_range`.
+  // Valid LIKE prefix still prunes cleanly through `try_like_column_range`:
+  // a single trailing `%` yields an exact bound (`full == true`), whereas an
+  // interior wildcard keeps the residual filter (`full == false`).
   let mut like_plan = PlanIr::new();
   let t_col = expr(&mut like_plan, ExprNode::Column(0), SqlType::Text)?;
   let t_pat = expr(&mut like_plan, ExprNode::Text("abc%"), SqlType::Text)?;
@@ -396,7 +398,35 @@ fn like_keyrange_and_index_merge_malformed_meta_fail_closed() -> TestResult {
   )?;
   let pruned = prune_scan(&like_plan.as_ref(), Some(like_pred), 0)?;
   assert_eq!(pruned.range_li.len(), 1);
-  assert!(!pruned.full);
+  assert!(pruned.full);
+
+  let nec_pat = expr(&mut like_plan, ExprNode::Text("abc_%"), SqlType::Text)?;
+  let nec_pred = expr(
+    &mut like_plan,
+    ExprNode::Binary {
+      op: BinaryOp::Like,
+      left: t_col,
+      right: nec_pat,
+    },
+    SqlType::Bool,
+  )?;
+  let nec_pruned = prune_scan(&like_plan.as_ref(), Some(nec_pred), 0)?;
+  assert_eq!(nec_pruned.range_li.len(), 1);
+  assert!(!nec_pruned.full);
+
+  let unprunable_pat = expr(&mut like_plan, ExprNode::Text("%abc"), SqlType::Text)?;
+  let unprunable_pred = expr(
+    &mut like_plan,
+    ExprNode::Binary {
+      op: BinaryOp::Like,
+      left: t_col,
+      right: unprunable_pat,
+    },
+    SqlType::Bool,
+  )?;
+  let unprunable = prune_scan(&like_plan.as_ref(), Some(unprunable_pred), 0)?;
+  assert_eq!(unprunable.range_li.len(), 1);
+  assert!(!unprunable.full);
 
   // Malformed PK descriptor must not fall through into CommonHandle branch building.
   let mut meta = base_table_meta()?;
