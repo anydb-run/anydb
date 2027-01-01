@@ -118,10 +118,11 @@ where
     {
       prefetch_out = Some(hdr_res);
     }
-    if let Some(res) = stream_out.as_ref() {
-      if let Some(hdr_res) = prefetch_out.take() {
-        return Poll::Ready((*res, Some(hdr_res)));
-      }
+    if stream_out.is_some()
+      && prefetch_out.is_some()
+      && let (Some(res), Some(hdr_res)) = (stream_out.take(), prefetch_out.take())
+    {
+      return Poll::Ready((res, Some(hdr_res)));
     }
     Poll::Pending
   })
