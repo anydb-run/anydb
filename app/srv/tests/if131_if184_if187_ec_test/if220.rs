@@ -32,7 +32,7 @@ struct LayoutSnapshot {
   replica: [Uuid; 3],
   ver: WriteVer,
   data: Vec<u8>,
-  blob_key: BTreeSet<String>,
+  slot_bytes: BTreeSet<Vec<u8>>,
 }
 
 async fn snapshot(
@@ -43,10 +43,11 @@ async fn snapshot(
   ec_m: u8,
 ) -> LayoutSnapshot {
   let key = ObjKey::parse("sys/node/pool_layout").expect("layout key");
+  let mkey = ObjKey::parse("m/sys/node/pool_layout").expect("layout slot key");
   let mut mount = [[[0; 16]; 2]; 3];
   let mut replica = [[0; 16]; 3];
   let mut vote = BTreeMap::new();
-  let mut blob_key = BTreeSet::new();
+  let mut slot_bytes = BTreeSet::new();
   let timeout = Duration::from_secs(3);
   for (host, addr) in peer_li.into_iter().enumerate() {
     let rpc = RpcClient::new(ep.connect(obj_addr(addr)).await.expect("connect host"));
@@ -71,23 +72,26 @@ async fn snapshot(
         assert_eq!(probe, ReplicaProbe::Empty, "unexpected replica on {d:?}");
       } else if let ReplicaProbe::Committed { ver, data } = probe {
         *vote.entry((ver, data)).or_insert(0_usize) += 1;
+        let slot_obj = drive.get(&mkey).await.expect("inline layout slot");
+        slot_bytes.insert(slot_obj.data);
       }
 
-      // A repair can copy an existing version, but cannot create a new blob key.
+      // Small PECL layout is inlined into m/sys/node/pool_layout; no d/ layout blob should exist.
       let page = drive
         .list_page(&ListPageReq::prefix("d/", 512))
         .await
         .expect("list blobs");
       assert!(!page.truncated, "incomplete layout history");
       for item in page.item_li {
-        if item.key.as_str().ends_with("/sys/node/pool_layout") {
-          assert!(selected, "layout blob on another drive {d:?}");
-          blob_key.insert(item.key.as_str().to_owned());
-        }
+        assert!(
+          !item.key.as_str().ends_with("/sys/node/pool_layout"),
+          "unexpected external layout blob on {d:?}: {}",
+          item.key
+        );
       }
     }
   }
-  assert!(!blob_key.is_empty());
+  assert_eq!(slot_bytes.len(), 1);
   let ((ver, data), _) = vote
     .into_iter()
     .find(|(_, n)| *n >= 2)
@@ -106,7 +110,7 @@ async fn snapshot(
     replica,
     ver,
     data,
-    blob_key,
+    slot_bytes,
   }
 }
 

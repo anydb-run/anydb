@@ -13,7 +13,9 @@ use std::{
 
 use anydb_base::encode_hex;
 use anydb_obj_disk::{DiskCfg, DiskObjStore};
-use anydb_obj_wal_rep::{ReplicaNode, ReplicaProbe, WalRepStore, WriteVer, probe_replica};
+use anydb_obj_wal_rep::{
+  INLINE_META_MAX, ReplicaNode, ReplicaProbe, WalRepStore, WriteVer, probe_replica,
+};
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, CodecKind, DeleteCond, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond,
   StreamClass,
@@ -415,6 +417,14 @@ fn replace_meta_replica_two_phase_idempotent_and_3of3_reopen() -> TestResult {
       )
       .await?;
 
+    let read_guard_payload = vec![0x5A_u8; 56];
+    let inline_4k_payload: Vec<u8> = (0..INLINE_META_MAX)
+      .map(|i| ((i * 17 + 3) & 0xff) as u8)
+      .collect();
+    let ext_large_payload: Vec<u8> = (0..(INLINE_META_MAX + 1))
+      .map(|i| ((i * 29 + 11) & 0xff) as u8)
+      .collect();
+
     // Drop d2 offline and continue metadata writes on 2/3 surviving quorum.
     assert!(wal.set_online("d2", false));
     wal
@@ -438,18 +448,51 @@ fn replace_meta_replica_two_phase_idempotent_and_3of3_reopen() -> TestResult {
         PutCond::overwrite().with_codec(CodecKind::Raw),
       )
       .await?;
+    wal
+      .put(
+        &parse_key("meta/read.guard")?,
+        &read_guard_payload,
+        PutCond::overwrite().with_codec(CodecKind::Raw),
+      )
+      .await?;
+    wal
+      .put(
+        &parse_key("meta/inline_4k")?,
+        &inline_4k_payload,
+        PutCond::overwrite().with_codec(CodecKind::Raw),
+      )
+      .await?;
+    wal
+      .put(
+        &parse_key("meta/ext_large")?,
+        &ext_large_payload,
+        PutCond::overwrite().with_codec(CodecKind::Raw),
+      )
+      .await?;
     assert!(
       wal
         .delete(&parse_key("meta/to_delete")?, DeleteCond::any())
         .await?
     );
 
-    // Simulate partial Phase 1 copy on d3 (one slot + its blob, no PECL layout yet).
-    let slot_key = parse_key("m/meta/deg_1")?;
-    let deg_1_slot = s0.get(&slot_key).await?.data;
-    let blob_page = s0.list_page(&ListPageReq::prefix("d/", 64)).await?;
-    for item in blob_page.item_li {
-      if item.key.as_str().ends_with("/meta/deg_1") {
+    // Inline small keys must not materialize any d/ blob on surviving replicas.
+    let s0_blobs = s0.list_page(&ListPageReq::prefix("d/", 64)).await?;
+    assert!(
+      !s0_blobs
+        .item_li
+        .iter()
+        .any(|item| item.key.as_str().ends_with("/meta/deg_1")
+          || item.key.as_str().ends_with("/meta/read.guard")
+          || item.key.as_str().ends_with("/meta/inline_4k")),
+      "inline metadata keys must not emit d/ blobs"
+    );
+
+    // Simulate partial Phase 1 copy on d3 (external slot + its d/ blob, plus one inline slot).
+    let ext_slot_key = parse_key("m/meta/ext_large")?;
+    let ext_slot = s0.get(&ext_slot_key).await?.data;
+    let mut copied_ext_blob = false;
+    for item in s0_blobs.item_li {
+      if item.key.as_str().ends_with("/meta/ext_large") {
         let blob_data = s0.get(&item.key).await?.data;
         s3.put(
           &item.key,
@@ -457,10 +500,23 @@ fn replace_meta_replica_two_phase_idempotent_and_3of3_reopen() -> TestResult {
           PutCond::overwrite().with_codec(CodecKind::Raw),
         )
         .await?;
+        copied_ext_blob = true;
       }
     }
+    assert!(
+      copied_ext_blob,
+      "expected external d/ blob for >4 KiB payload"
+    );
     s3.put(
-      &slot_key,
+      &ext_slot_key,
+      &ext_slot,
+      PutCond::overwrite().with_codec(CodecKind::Raw),
+    )
+    .await?;
+    let deg_1_slot_key = parse_key("m/meta/deg_1")?;
+    let deg_1_slot = s0.get(&deg_1_slot_key).await?.data;
+    s3.put(
+      &deg_1_slot_key,
       &deg_1_slot,
       PutCond::overwrite().with_codec(CodecKind::Raw),
     )
@@ -528,6 +584,45 @@ fn replace_meta_replica_two_phase_idempotent_and_3of3_reopen() -> TestResult {
     let s0 = LocalDiskObj::new(DiskObjStore::open_dir(DiskCfg::new(d0.as_path())).await?);
     let s1 = LocalDiskObj::new(DiskObjStore::open_dir(DiskCfg::new(d1.as_path())).await?);
     let s4 = LocalDiskObj::new(DiskObjStore::open_dir(DiskCfg::new(d4.as_path())).await?);
+    let read_guard_payload = vec![0x5A_u8; 56];
+    let inline_4k_payload: Vec<u8> = (0..INLINE_META_MAX)
+      .map(|i| ((i * 17 + 3) & 0xff) as u8)
+      .collect();
+    let ext_large_payload: Vec<u8> = (0..(INLINE_META_MAX + 1))
+      .map(|i| ((i * 29 + 11) & 0xff) as u8)
+      .collect();
+
+    // Verify replacement drive d4 holds exact committed inline and external state locally.
+    assert!(matches!(
+      probe_replica(&s4, &parse_key("meta/read.guard")?).await?,
+      ReplicaProbe::Committed { data, .. } if data == read_guard_payload
+    ));
+    assert!(matches!(
+      probe_replica(&s4, &parse_key("meta/inline_4k")?).await?,
+      ReplicaProbe::Committed { data, .. } if data == inline_4k_payload
+    ));
+    assert!(matches!(
+      probe_replica(&s4, &parse_key("meta/ext_large")?).await?,
+      ReplicaProbe::Committed { data, .. } if data == ext_large_payload
+    ));
+    let d4_blobs = s4.list_page(&ListPageReq::prefix("d/", 64)).await?;
+    assert!(
+      d4_blobs
+        .item_li
+        .iter()
+        .any(|item| item.key.as_str().ends_with("/meta/ext_large")),
+      "replacement drive must retain external >4 KiB d/ blob"
+    );
+    assert!(
+      !d4_blobs
+        .item_li
+        .iter()
+        .any(|item| item.key.as_str().ends_with("/meta/read.guard")
+          || item.key.as_str().ends_with("/meta/inline_4k")
+          || item.key.as_str().ends_with("/meta/deg_1")),
+      "replacement drive must not materialize d/ blobs for inline records"
+    );
+
     let wal = WalRepStore::with_writer_id(
       vec![
         ReplicaNode::new("d0", s0),
@@ -547,6 +642,18 @@ fn replace_meta_replica_two_phase_idempotent_and_3of3_reopen() -> TestResult {
     assert_eq!(
       wal.get(&parse_key("meta/deg_2")?).await?.data,
       b"degraded-payload-2"
+    );
+    assert_eq!(
+      wal.get(&parse_key("meta/read.guard")?).await?.data,
+      read_guard_payload
+    );
+    assert_eq!(
+      wal.get(&parse_key("meta/inline_4k")?).await?.data,
+      inline_4k_payload
+    );
+    assert_eq!(
+      wal.get(&parse_key("meta/ext_large")?).await?.data,
+      ext_large_payload
     );
     assert!(matches!(
       wal.get(&parse_key("meta/to_delete")?).await,

@@ -2,7 +2,7 @@
 
 use core::{mem::take, str::from_utf8};
 
-use anydb_obj_wal_rep::WriteVer;
+use anydb_obj_wal_rep::{INLINE_META_MAX, WriteVer};
 use anydb_spi_obj::{Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjResult, StreamClass};
 use anydb_spi_type::Epoch;
 use byte_b64::B64_ORD;
@@ -23,6 +23,10 @@ const ENTRY_LEN: usize = 53;
 pub(super) const MAX_SLOT_BYTES: usize = SLOT_HEADER_LEN + ENTRY_LEN * 2;
 const FLAG_COMMITTED: u8 = 1 << 0;
 const FLAG_PREPARED: u8 = 1 << 1;
+const FLAG_COMMITTED_INLINE: u8 = 1 << 2;
+const FLAG_PREPARED_INLINE: u8 = 1 << 3;
+const VALID_SLOT_FLAGS: u8 =
+  FLAG_COMMITTED | FLAG_PREPARED | FLAG_COMMITTED_INLINE | FLAG_PREPARED_INLINE;
 const FLAG_KIND_TOMBSTONE: u8 = 1 << 5;
 const B64_INVALID: u8 = 0xFF;
 
@@ -114,6 +118,14 @@ pub(super) struct StateEntry {
 pub(super) struct SlotState {
   pub(super) committed: Option<StateEntry>,
   pub(super) prepared: Option<StateEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct SlotRecord {
+  pub(super) committed: Option<StateEntry>,
+  pub(super) committed_data: Option<Vec<u8>>,
+  pub(super) prepared: Option<StateEntry>,
+  pub(super) prepared_data: Option<Vec<u8>>,
 }
 
 #[inline]
@@ -241,6 +253,55 @@ impl SlotState {
     out[0] = flags;
     off
   }
+}
+
+impl SlotRecord {
+  pub(super) fn encode(&self) -> Vec<u8> {
+    let mut flags = 0_u8;
+    let mut total = SLOT_HEADER_LEN;
+    let c_inline = if self.committed.is_some() {
+      flags |= FLAG_COMMITTED;
+      total += ENTRY_LEN;
+      self.committed_data.as_deref()
+    } else {
+      None
+    };
+    if let Some(data) = c_inline {
+      flags |= FLAG_COMMITTED_INLINE;
+      total += data.len();
+    }
+    let p_inline = if self.prepared.is_some() {
+      flags |= FLAG_PREPARED;
+      total += ENTRY_LEN;
+      self.prepared_data.as_deref()
+    } else {
+      None
+    };
+    if let Some(data) = p_inline {
+      flags |= FLAG_PREPARED_INLINE;
+      total += data.len();
+    }
+
+    let mut out = vec![0_u8; total];
+    out[0] = flags;
+    let mut off = SLOT_HEADER_LEN;
+    if let Some(c) = self.committed {
+      c.encode_into(&mut out[off..off + ENTRY_LEN]);
+      off += ENTRY_LEN;
+    }
+    if let Some(p) = self.prepared {
+      p.encode_into(&mut out[off..off + ENTRY_LEN]);
+      off += ENTRY_LEN;
+    }
+    if let Some(data) = c_inline {
+      out[off..off + data.len()].copy_from_slice(data);
+      off += data.len();
+    }
+    if let Some(data) = p_inline {
+      out[off..off + data.len()].copy_from_slice(data);
+    }
+    out
+  }
 
   pub(super) fn decode(raw: &[u8]) -> ObjResult<Self> {
     if raw.is_empty() {
@@ -250,7 +311,7 @@ impl SlotState {
       });
     }
     let flags = raw[0];
-    if (flags & !(FLAG_COMMITTED | FLAG_PREPARED)) != 0 {
+    if (flags & !VALID_SLOT_FLAGS) != 0 {
       return Err(ObjErr::Corrupt {
         expected: 0,
         actual: u32::from(flags),
@@ -258,11 +319,18 @@ impl SlotState {
     }
     let has_c = (flags & FLAG_COMMITTED) != 0;
     let has_p = (flags & FLAG_PREPARED) != 0;
-    let expected =
-      SLOT_HEADER_LEN + usize::from(has_c) * ENTRY_LEN + usize::from(has_p) * ENTRY_LEN;
-    if raw.len() != expected {
+    let has_c_inline = (flags & FLAG_COMMITTED_INLINE) != 0;
+    let has_p_inline = (flags & FLAG_PREPARED_INLINE) != 0;
+    if (has_c_inline && !has_c) || (has_p_inline && !has_p) {
       return Err(ObjErr::Corrupt {
-        expected: expected as u32,
+        expected: 0,
+        actual: u32::from(flags),
+      });
+    }
+    let hdr_len = SLOT_HEADER_LEN + usize::from(has_c) * ENTRY_LEN + usize::from(has_p) * ENTRY_LEN;
+    if raw.len() < hdr_len {
+      return Err(ObjErr::Corrupt {
+        expected: hdr_len as u32,
         actual: u32::try_from(raw.len()).unwrap_or(u32::MAX),
       });
     }
@@ -275,31 +343,116 @@ impl SlotState {
       None
     };
     let prepared = if has_p {
-      Some(StateEntry::decode(&raw[off..off + ENTRY_LEN])?)
+      let entry = StateEntry::decode(&raw[off..off + ENTRY_LEN])?;
+      off += ENTRY_LEN;
+      Some(entry)
     } else {
       None
     };
+
+    let c_inline_len = if has_c_inline {
+      let c = committed.ok_or(ObjErr::Corrupt {
+        expected: 0,
+        actual: u32::from(flags),
+      })?;
+      if c.kind != RecordKind::Live || c.size_byte > INLINE_META_MAX as u64 {
+        return Err(ObjErr::Corrupt {
+          expected: INLINE_META_MAX as u32,
+          actual: u32::try_from(c.size_byte).unwrap_or(u32::MAX),
+        });
+      }
+      c.size_byte as usize
+    } else {
+      0
+    };
+    let p_inline_len = if has_p_inline {
+      let p = prepared.ok_or(ObjErr::Corrupt {
+        expected: 0,
+        actual: u32::from(flags),
+      })?;
+      if p.kind != RecordKind::Live || p.size_byte > INLINE_META_MAX as u64 {
+        return Err(ObjErr::Corrupt {
+          expected: INLINE_META_MAX as u32,
+          actual: u32::try_from(p.size_byte).unwrap_or(u32::MAX),
+        });
+      }
+      p.size_byte as usize
+    } else {
+      0
+    };
+
+    let expected = hdr_len + c_inline_len + p_inline_len;
+    if raw.len() != expected {
+      return Err(ObjErr::Corrupt {
+        expected: u32::try_from(expected).unwrap_or(u32::MAX),
+        actual: u32::try_from(raw.len()).unwrap_or(u32::MAX),
+      });
+    }
+
+    let committed_data = if has_c_inline {
+      let bytes = &raw[off..off + c_inline_len];
+      committed
+        .ok_or(ObjErr::Corrupt {
+          expected: 0,
+          actual: u32::from(flags),
+        })?
+        .checksum
+        .verify(bytes)?;
+      off += c_inline_len;
+      Some(bytes.to_vec())
+    } else {
+      None
+    };
+    let prepared_data = if has_p_inline {
+      let bytes = &raw[off..off + p_inline_len];
+      prepared
+        .ok_or(ObjErr::Corrupt {
+          expected: 0,
+          actual: u32::from(flags),
+        })?
+        .checksum
+        .verify(bytes)?;
+      Some(bytes.to_vec())
+    } else {
+      None
+    };
+
     Ok(Self {
       committed,
+      committed_data,
       prepared,
+      prepared_data,
     })
   }
 
   pub(super) fn merge_from(&mut self, other: Self) {
-    if let Some(c) = other.committed
-      && self.committed.is_none_or(|cur| c.ver > cur.ver)
-    {
-      self.committed = Some(c);
+    if let Some(c) = other.committed {
+      if self.committed.is_none_or(|cur| c.ver > cur.ver) {
+        self.committed = Some(c);
+        self.committed_data = other.committed_data;
+      } else if self.committed == Some(c)
+        && self.committed_data.is_none()
+        && other.committed_data.is_some()
+      {
+        self.committed_data = other.committed_data;
+      }
     }
-    if let Some(p) = other.prepared
-      && self.prepared.is_none_or(|cur| p.ver > cur.ver)
-    {
-      self.prepared = Some(p);
+    if let Some(p) = other.prepared {
+      if self.prepared.is_none_or(|cur| p.ver > cur.ver) {
+        self.prepared = Some(p);
+        self.prepared_data = other.prepared_data;
+      } else if self.prepared == Some(p)
+        && self.prepared_data.is_none()
+        && other.prepared_data.is_some()
+      {
+        self.prepared_data = other.prepared_data;
+      }
     }
     if let (Some(c), Some(p)) = (self.committed, self.prepared)
-      && p.ver <= c.ver
+      && (p.ver <= c.ver || p.ver.seq <= c.ver.seq)
     {
       self.prepared = None;
+      self.prepared_data = None;
     }
   }
 }

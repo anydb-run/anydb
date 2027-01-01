@@ -13,8 +13,8 @@ use super::{
   super::{EcPoolLayout, POOL_LAYOUT_KEY, layout::format_vol_endpoint},
   MPOOL_LAYOUT_KEY,
   codec::{
-    BLOB_PREFIX, MAX_SLOT_BYTES, RecordKind, SlotState, StateEntry, VOL_OWNER_KEY, VolOwnerStamp,
-    blob_key, decode_pevo, encode_pevo, parse_blob_key, parse_key,
+    BLOB_PREFIX, RecordKind, SlotRecord, StateEntry, VOL_OWNER_KEY, VolOwnerStamp, blob_key,
+    decode_pevo, encode_pevo, parse_blob_key, parse_key,
   },
 };
 use crate::error::{Error, Result};
@@ -229,12 +229,12 @@ pub(super) async fn phase1_sync_metadata<B: ReplicaFlush>(
       continue;
     };
     let mkey = parse_key(&raw_mkey)?;
-    let mut merged = SlotState::default();
+    let mut merged = SlotRecord::default();
     let mut saw_any = false;
     for src in surviving {
       match src.store.get(&mkey).await {
         Ok(obj) => {
-          let state = SlotState::decode(&obj.data).map_err(|err| {
+          let state = SlotRecord::decode(&obj.data).map_err(|err| {
             Error::Server(format!(
               "decode slot `{raw_mkey}` on surviving drive: {err}"
             ))
@@ -255,7 +255,7 @@ pub(super) async fn phase1_sync_metadata<B: ReplicaFlush>(
     }
     let existing_raw = match new_drive.store.get(&mkey).await {
       Ok(obj) => {
-        if let Ok(state) = SlotState::decode(&obj.data) {
+        if let Ok(state) = SlotRecord::decode(&obj.data) {
           merged.merge_from(state);
         }
         Some(obj.data)
@@ -268,23 +268,24 @@ pub(super) async fn phase1_sync_metadata<B: ReplicaFlush>(
       }
     };
     if let Some(c) = merged.committed
+      && merged.committed_data.is_none()
       && copy_entry_blob(surviving, new_drive, logical_key, c).await?
     {
       blobs_synced += 1;
     }
     if let Some(p) = merged.prepared
+      && merged.prepared_data.is_none()
       && copy_entry_blob(surviving, new_drive, logical_key, p).await?
     {
       blobs_synced += 1;
     }
-    let mut buf = [0_u8; MAX_SLOT_BYTES];
-    let len = merged.encode_into(&mut buf);
-    if existing_raw.as_deref() != Some(&buf[..len]) {
+    let encoded = merged.encode();
+    if existing_raw.as_deref() != Some(encoded.as_slice()) {
       new_drive
         .store
         .put(
           &mkey,
-          &buf[..len],
+          &encoded,
           PutCond::overwrite().with_codec(CodecKind::Raw),
         )
         .await
