@@ -5,15 +5,17 @@ use std::{cell::RefCell, collections::BTreeMap, path::Path};
 use anydb_spi_obj::{ObjErr, ObjKey, ObjResult, VolKind, VolStore};
 use tier_codec::LocalTierCodec;
 
-use super::{SEGMENTS_DIR, catalog_binding, check_manifest, path_exists_async, probe_dir_layout};
+use super::{
+  SEGMENTS_DIR, catalog_binding, check_manifest, default_dir_init_cap, path_exists_async,
+  probe_dir_layout,
+};
 use crate::{
   catalog::{CATALOG_DIR, CATALOG_WAL_FILE, CatalogEntry, CatalogScanStats, DeltaOp},
   catalog_sync::{CatalogState, load_catalog_state_readonly},
   cfg::{DiskCfg, SyncPolicy},
   read::{ReadVolCtx, read_entry_slice_readonly},
   seg_io::{check_volume_identity, map_vol_err, read_superblocks},
-  seg_proto::SUPERBLOCK_GUARD_SIZE,
-  vol::{DirCacheMode, DirSegVol, dir::DEFAULT_DIR_INIT_BYTES},
+  vol::{DirCacheMode, DirSegVol},
 };
 
 /// Snapshot of one bound volume collected through read-only catalog inspection.
@@ -114,7 +116,7 @@ pub(crate) async fn inspect_dir_keys_readonly(
   let layout = probe_dir_layout(&seg_dir).await?;
   let (seg_bytes, align) =
     layout.ok_or_else(|| ObjErr::Backend("directory volume superblock missing".into()))?;
-  let min_cap = DEFAULT_DIR_INIT_BYTES.max(SUPERBLOCK_GUARD_SIZE as u64 + seg_bytes);
+  let min_cap = default_dir_init_cap(seg_bytes);
   let vol = DirSegVol::open_with_cache_mode(
     &seg_dir,
     align,

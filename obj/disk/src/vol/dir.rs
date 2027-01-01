@@ -28,8 +28,10 @@ use crate::{
 
 /// Default uniform segment size for `DirSegVol` (4 MiB).
 pub const DEFAULT_DIR_SEG_BYTES: u64 = 4 * 1024 * 1024;
-/// Default initial logical capacity when opening an empty directory volume (64 MiB).
-pub const DEFAULT_DIR_INIT_BYTES: u64 = 64 * 1024 * 1024;
+/// Default initial logical capacity when opening an empty directory volume (256 MiB).
+pub const DEFAULT_DIR_INIT_BYTES: u64 = 256 * 1024 * 1024;
+/// Minimum initial usable segment count provisioned for directory-backed stores.
+pub const DEFAULT_DIR_INIT_SEGS: u64 = 16;
 /// Maximum number of open segment file descriptors retained by [`DirSegVol`].
 pub const DEFAULT_FD_CACHE_CAP: usize = 64;
 const SCRATCH_RETAIN_BYTES: usize = 1024 * 1024;

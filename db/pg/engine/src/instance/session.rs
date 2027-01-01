@@ -148,6 +148,9 @@ pub fn own_output(out: ExecOutput<'_>) -> QueryOutcome {
 const MAX_CACHED_STMT: usize = 128;
 const STACK_PARAM_CAP: usize = 16;
 
+type StmtCacheKey = (Box<str>, Box<[Oid]>);
+type RawParamSlice<'a> = (&'a [FormatCode], &'a [Option<&'a [u8]>]);
+
 struct StmtCacheEntry {
   id: u64,
   oids: Box<[Oid]>,
@@ -180,7 +183,7 @@ fn extract_cmd_tag(out: ExecOutput<'_>) -> String {
 pub struct SessionHandle<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> {
   session: EmbedSqlSession<B, P>,
   stmt_map: HashMap<Box<str>, Vec<StmtCacheEntry>>,
-  stmt_order: VecDeque<(Box<str>, Box<[Oid]>)>,
+  stmt_order: VecDeque<StmtCacheKey>,
   stmt_cnt: usize,
   next_stmt_id: u64,
   _not_send: PhantomData<Rc<()>>,
@@ -645,20 +648,19 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SessionHandle<B,
     let mut val_stack: [Option<&[u8]>; STACK_PARAM_CAP] = [None; STACK_PARAM_CAP];
     let mut fmt_heap = Vec::new();
     let mut val_heap = Vec::new();
-    let (param_format_li, param_val_li): (&[FormatCode], &[Option<&[u8]>]) =
-      if param_li.len() <= STACK_PARAM_CAP {
-        for (idx, p) in param_li.iter().enumerate() {
-          fmt_stack[idx] = fmt_of(p.binary);
-          val_stack[idx] = p.val;
-        }
-        (&fmt_stack[..param_li.len()], &val_stack[..param_li.len()])
-      } else {
-        for p in param_li {
-          fmt_heap.push(fmt_of(p.binary));
-          val_heap.push(p.val);
-        }
-        (&fmt_heap, &val_heap)
-      };
+    let (param_format_li, param_val_li): RawParamSlice<'_> = if param_li.len() <= STACK_PARAM_CAP {
+      for (idx, p) in param_li.iter().enumerate() {
+        fmt_stack[idx] = fmt_of(p.binary);
+        val_stack[idx] = p.val;
+      }
+      (&fmt_stack[..param_li.len()], &val_stack[..param_li.len()])
+    } else {
+      for p in param_li {
+        fmt_heap.push(fmt_of(p.binary));
+        val_heap.push(p.val);
+      }
+      (&fmt_heap, &val_heap)
+    };
 
     let mut name_buf = [0_u8; 28];
     let stmt_name = format_stmt_name(stmt_id, &mut name_buf);

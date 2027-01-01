@@ -29,7 +29,8 @@ use crate::{
   seg_proto::{SUPERBLOCK_GUARD_SIZE, SUPERBLOCK_SLOT_OFFSETS, Superblock, SuperblockQuorum},
   store::{DiskObjStore, map_io},
   vol::{
-    AlignedVolStore, DirCacheMode, DirSegVol, RawBlockVol, VolBackend, dir::DEFAULT_DIR_INIT_BYTES,
+    AlignedVolStore, DirCacheMode, DirSegVol, RawBlockVol, VolBackend,
+    dir::{DEFAULT_DIR_INIT_BYTES, DEFAULT_DIR_INIT_SEGS},
   },
 };
 
@@ -40,6 +41,16 @@ pub use group::PreparedRawVolumes;
 pub use inspect::InspectedVolKeys;
 pub(crate) use inspect::{inspect_dir_keys_readonly, inspect_vol_keys_readonly};
 pub use repair::{OfflineRepairReport, OfflineVolumeRepair, repair_raw_offline};
+
+pub(crate) const fn default_dir_init_cap(seg_bytes: u64) -> u64 {
+  let multi_seg =
+    (SUPERBLOCK_GUARD_SIZE as u64).saturating_add(seg_bytes.saturating_mul(DEFAULT_DIR_INIT_SEGS));
+  if multi_seg > DEFAULT_DIR_INIT_BYTES {
+    multi_seg
+  } else {
+    DEFAULT_DIR_INIT_BYTES
+  }
+}
 
 const SEGMENTS_DIR: &str = "segments";
 const BLOCK_ALIGN_FALLBACK: u32 = 4096;
@@ -645,7 +656,7 @@ impl DiskObjStore<VolBackend> {
           &seg_dir,
           align,
           probed_stride,
-          DEFAULT_DIR_INIT_BYTES.max(SUPERBLOCK_GUARD_SIZE as u64 + probed_stride),
+          default_dir_init_cap(probed_stride),
           dir_cache_mode,
         )
         .await
