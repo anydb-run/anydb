@@ -154,17 +154,31 @@ fn resp_decoder_next_cmd_into_resumes_incrementally() {
   let mut cursor = RespCmdCursor::new();
   let mut cmd = CmdArgLi::new();
 
+  // Mid-payload of element 0 (`GET`): both elements are still awaiting completion.
   let mut d1 = RespDecoder::new(&raw[..10]);
   assert!(matches!(
     d1.next_cmd_into(&mut cursor, &mut cmd),
     Err(Error::Incomplete)
   ));
   assert_eq!(d1.position(), 0);
-  assert_eq!(cursor.remaining(), Some(1));
+  assert_eq!(cursor.remaining(), Some(2));
+  assert_eq!(cursor.bulk_len(), Some(3));
+  assert_eq!(cursor.offset(), 8);
 
-  let mut d2 = RespDecoder::new(raw);
-  assert!(d2.next_cmd_into(&mut cursor, &mut cmd).unwrap());
-  assert_eq!(d2.position(), raw.len());
+  // Mid-header of element 1 (`$4`): element 0 completed, one element remains.
+  let mut d2 = RespDecoder::new(&raw[..15]);
+  assert!(matches!(
+    d2.next_cmd_into(&mut cursor, &mut cmd),
+    Err(Error::Incomplete)
+  ));
+  assert_eq!(d2.position(), 0);
+  assert_eq!(cursor.remaining(), Some(1));
+  assert_eq!(cursor.bulk_len(), None);
+  assert_eq!(cursor.offset(), 13);
+
+  let mut d3 = RespDecoder::new(raw);
+  assert!(d3.next_cmd_into(&mut cursor, &mut cmd).unwrap());
+  assert_eq!(d3.position(), raw.len());
   assert_eq!(cmd.name(), Some(b"GET".as_slice()));
   assert_eq!(cmd.rest()[0].as_bytes(), b"name");
 }

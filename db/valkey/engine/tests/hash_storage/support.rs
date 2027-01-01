@@ -5,7 +5,7 @@ use std::rc::Rc;
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, ScanStatus,
-  ShardFence, VersionedVal, WriteCond, WriteItem,
+  ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, HlcTs};
 
@@ -109,7 +109,15 @@ impl KvStore for CountingStore {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
-    self.inner.get(key, read_ts, deadline).await
+    if self.yield_reads {
+      hio::yield_now().await;
+    }
+    let res = self.inner.get(key, read_ts, deadline).await?;
+    if let Some(val) = &res {
+      TxnStats::add(&self.stats.read_byte, val.len() as u64);
+    }
+    TxnStats::add(&self.stats.get_cnt, 1);
+    Ok(res)
   }
 
   async fn get_versioned(
@@ -118,7 +126,15 @@ impl KvStore for CountingStore {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<VersionedVal>> {
-    self.inner.get_versioned(key, read_ts, deadline).await
+    if self.yield_reads {
+      hio::yield_now().await;
+    }
+    let res = self.inner.get_versioned(key, read_ts, deadline).await?;
+    if let Some(ver_val) = &res {
+      TxnStats::add(&self.stats.read_byte, ver_val.val.len() as u64);
+    }
+    TxnStats::add(&self.stats.get_cnt, 1);
+    Ok(res)
   }
 
   async fn batch_get(
@@ -127,7 +143,15 @@ impl KvStore for CountingStore {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.batch_get(key_li, read_ts, deadline).await
+    if self.yield_reads {
+      hio::yield_now().await;
+    }
+    let res = self.inner.batch_get(key_li, read_ts, deadline).await?;
+    for val in res.iter().flatten() {
+      TxnStats::add(&self.stats.read_byte, val.len() as u64);
+    }
+    TxnStats::add(&self.stats.get_cnt, key_li.len() as u64);
+    Ok(res)
   }
 
   async fn scan_into(
@@ -137,7 +161,17 @@ impl KvStore for CountingStore {
     out: &mut KvBatch,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<ScanStatus> {
-    self.inner.scan_into(range, read_ts, out, deadline).await
+    if self.yield_reads {
+      hio::yield_now().await;
+    }
+    if let Some(max_byte) = self.scan_max_byte {
+      out.set_max_byte(max_byte);
+    }
+    let res = self.inner.scan_into(range, read_ts, out, deadline).await?;
+    let bytes = out.iter().map(|(_, val)| val.len() as u64).sum::<u64>();
+    TxnStats::add(&self.stats.read_byte, bytes);
+    TxnStats::add(&self.stats.scan_cnt, 1);
+    Ok(res)
   }
 
   async fn write_batch(
@@ -146,7 +180,19 @@ impl KvStore for CountingStore {
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
-    self.inner.write_batch(fence_li, item_li, deadline).await
+    let ts = self.inner.write_batch(fence_li, item_li, deadline).await?;
+    for item in item_li {
+      match &item.op {
+        WriteOp::Put(val) => {
+          TxnStats::add(&self.stats.write_byte, val.len() as u64);
+          TxnStats::add(&self.stats.put_cnt, 1);
+        }
+        WriteOp::Delete => {
+          TxnStats::add(&self.stats.delete_cnt, 1);
+        }
+      }
+    }
+    Ok(ts)
   }
 
   async fn delete_range(
@@ -156,10 +202,12 @@ impl KvStore for CountingStore {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self
+    let deleted = self
       .inner
       .delete_range(fence_li, start, end, deadline)
-      .await
+      .await?;
+    TxnStats::add(&self.stats.delete_cnt, deleted);
+    Ok(deleted)
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
