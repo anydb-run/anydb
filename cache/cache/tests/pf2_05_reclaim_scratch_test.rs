@@ -449,7 +449,9 @@ fn pf2_05_batch_scratch_and_stage_buf_stay_bounded_across_cycles() -> Result<(),
   let driver = ReclaimTrackDriver::new()?;
   let exec = Executor::with_driver_clock(Rc::clone(&driver));
   let align = io_align();
-  let region_byte = 4 * 1024 * 1024_u64;
+  // Scale region capacity with `io_align()` so 4 KiB-page hosts keep 4 MiB and
+  // larger-page hosts (e.g. 16 KiB Apple Silicon) do not rotate mid-measurement.
+  let region_byte = ((1024 * align) as u64).max(4 * 1024 * 1024);
 
   exec.block_on(hio_exec::cold_pin(|| async {
     let pool =
@@ -472,8 +474,9 @@ fn pf2_05_batch_scratch_and_stage_buf_stay_bounded_across_cycles() -> Result<(),
     let payload: Rc<[u8]> = Rc::from(vec![0x5c_u8; 1024]);
     let keys: Vec<_> = (0_u64..32).map(|i| mk_key(77, i * 1024, 1024)).collect();
 
-    // Warm up queue maps, region index, FixedBufPool, MockDriver inode capacity (> 2 MiB), and scratch.
-    for _ in 0..60 {
+    // Warm up queue maps, region index, FixedBufPool, MockDriver inode capacity (past both the
+    // 2 MiB / 4 MiB doubling thresholds across 4 KiB and 16 KiB pages), and scratch.
+    for _ in 0..70 {
       for &k in &keys {
         cache.insert_admitted_bytes(k, CacheBytes::Slice(Rc::clone(&payload)), CacheHint::Normal);
       }
