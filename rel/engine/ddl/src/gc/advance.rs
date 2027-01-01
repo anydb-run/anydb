@@ -5,14 +5,14 @@ use std::time::Instant;
 use anydb_base::{LeaseOwnerId, TimeoutBudget, hlc_to_tso_u64, tso_physical_ms};
 use anydb_catalog::{Catalog, GcLease, NodeLease, node_lease_prefix};
 use anydb_spi_kv::{KvStore, KvTxn};
-use anydb_spi_type::{DeadlineMs, KeyspaceCodec};
+use anydb_spi_type::KeyspaceCodec;
+use hio_exec::join_all;
 
 use super::{
   GcBound, GcDrain, GcLeaseStamp, GcQueue, GcRoute, GcRun, GcTarget, SafePointPlane,
   kv_plane::{
-    LatestPageScan, TxnPageScan, kv_advance_watermark, kv_barrier_floor,
-    kv_barrier_floor_and_expired, kv_barrier_id_from_key, kv_prune_expired_barriers,
-    min_non_zero_floor, scan_prefix_pages,
+    LatestPageScan, kv_advance_watermark, kv_barrier_floor, kv_barrier_floor_and_expired,
+    kv_barrier_id_from_key, kv_prune_expired_barriers, min_non_zero_floor, scan_prefix_pages,
   },
 };
 use crate::error::Result;
@@ -89,9 +89,8 @@ impl GcQueue {
   ) -> Result<Option<u64>> {
     let keyspace_id = stamp.keyspace_id;
     let round_ts = sample_tso_ts(backend, budget).await?;
-    let deadline = budget.effective_deadline_checked()?;
     Self::verify_stamp(backend, keyspace_id, stamp, budget).await?;
-    let proof_li = collect_ssi_node_proof(backend, deadline).await?;
+    let proof_li = collect_ssi_node_proof(backend, budget).await?;
     let oldest = proof_li
       .iter()
       .filter(|proof| proof.oldest != 0)
@@ -110,7 +109,7 @@ impl GcQueue {
       return Ok(None);
     }
     Self::verify_stamp(backend, keyspace_id, stamp, budget).await?;
-    let after_li = collect_ssi_node_proof(backend, deadline).await?;
+    let after_li = collect_ssi_node_proof(backend, budget).await?;
     for before in &proof_li {
       let Some(after) = after_li
         .iter()
@@ -357,33 +356,29 @@ struct SsiNodeProof {
   oldest: u64,
 }
 
-/// Scans every live node lease and its incarnation generation at one snapshot.
+/// Scans every live node lease and its incarnation generation at `LATEST` without
+/// opening a snapshot transaction or registering shard read guards.
 async fn collect_ssi_node_proof<B: KvStore>(
   backend: &B,
-  deadline: Option<DeadlineMs>,
+  budget: TimeoutBudget,
 ) -> Result<Vec<SsiNodeProof>> {
-  let txn = backend.begin(deadline).await?;
-  let res = collect_ssi_node_proof_in_txn(&txn, deadline).await;
-  let _ = txn.rollback().await;
-  res
-}
-
-async fn collect_ssi_node_proof_in_txn<T: KvTxn>(
-  txn: &T,
-  deadline: Option<DeadlineMs>,
-) -> Result<Vec<SsiNodeProof>> {
-  let ts = hlc_to_tso_u64(txn.start_ts())?;
-  let now_ms = tso_physical_ms(ts);
+  let deadline = budget.effective_deadline_checked()?;
+  let now_ms = tso_physical_ms(sample_tso_ts(backend, budget).await?);
   let mut lease_li = Vec::new();
-  scan_prefix_pages(TxnPageScan(txn), node_lease_prefix(), deadline, |pair_li| {
-    for pair in pair_li {
-      let lease = NodeLease::decode(&pair.val)?;
-      if lease.is_live(now_ms) {
-        lease_li.push(lease);
+  scan_prefix_pages(
+    LatestPageScan(backend),
+    node_lease_prefix(),
+    deadline,
+    |pair_li| {
+      for pair in pair_li {
+        let lease = NodeLease::decode(&pair.val)?;
+        if lease.is_live(now_ms) {
+          lease_li.push(lease);
+        }
       }
-    }
-    Ok(())
-  })
+      Ok(())
+    },
+  )
   .await?;
   if lease_li.is_empty() {
     return Ok(Vec::new());
@@ -392,8 +387,15 @@ async fn collect_ssi_node_proof_in_txn<T: KvTxn>(
     .iter()
     .map(|lease| GcLease::node_generation_key(lease.node_id.get()))
     .collect();
-  let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
-  let generation_li = txn.batch_get(&key_ref_li, deadline).await?;
+  let generation_li = if let [single] = key_li.as_slice() {
+    vec![backend.get(single, None, deadline).await?]
+  } else {
+    let mut out = Vec::with_capacity(key_li.len());
+    for res in join_all(key_li.iter().map(|key| backend.get(key, None, deadline))).await {
+      out.push(res?);
+    }
+    out
+  };
   let mut proof_li = Vec::with_capacity(lease_li.len());
   for (lease, raw) in lease_li.into_iter().zip(generation_li) {
     let generation = raw

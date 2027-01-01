@@ -3,7 +3,7 @@
 use anydb_spi_type::DeadlineMs;
 use ihash::{HashMap, HashMapExt};
 
-use crate::{KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn};
+use crate::{KeyRange, KvErr, KvPair, KvResult, KvStore};
 
 /// Reserved table identifier of `SYS_GC_LEASE` in the catalog key space.
 pub const SYS_GC_LEASE_TABLE_ID: i64 = 73;
@@ -137,8 +137,8 @@ fn next_key(key: &[u8]) -> Option<Vec<u8>> {
   None
 }
 
-async fn scan_rows<T: KvTxn>(
-  txn: &T,
+async fn scan_rows<B: KvStore>(
+  backend: &B,
   now_ms: u64,
   deadline: DeadlineMs,
 ) -> KvResult<HashMap<u32, KeyspaceLease>> {
@@ -146,9 +146,10 @@ async fn scan_rows<T: KvTxn>(
   let mut cursor = SYS_GC_LEASE_PREFIX.to_vec();
   let mut state_map = HashMap::with_capacity(8);
   loop {
-    let pair_li = txn
+    let pair_li = backend
       .scan(
         &KeyRange::forward(cursor.clone(), end.clone(), LEASE_PAGE),
+        None,
         Some(deadline),
       )
       .await?;
@@ -173,12 +174,16 @@ async fn scan_rows<T: KvTxn>(
   Ok(state_map)
 }
 
-/// Loads the explicit GC floor state across one snapshot of `SYS_GC_LEASE`.
+/// Loads the explicit GC floor state across `SYS_GC_LEASE` at `LATEST`.
 ///
-/// The scan runs in a single read-only transaction over the whole table, ignores
-/// node generation rows and expired barriers, and folds every declared keyspace
-/// watermark with its unexpired barrier floor. Any unknown row tag or malformed
-/// payload rolls back and returns [`KvErr::Corrupt`]. Returns:
+/// The scan runs without opening a snapshot transaction or registering shard
+/// `read.guard` leases (`read_ts = None`), ignores node generation rows and
+/// expired barriers, and folds every declared keyspace watermark with its
+/// unexpired barrier floor. Because barrier installation and watermark
+/// advancement arbitrate under the per-keyspace watermark lock and watermarks
+/// advance monotonically, reading at `LATEST` never observes a floor ahead of
+/// any committed barrier. Any unknown row tag or malformed payload returns
+/// [`KvErr::Corrupt`]. Returns:
 /// - [`GcLeaseFloorState::Unconfigured`] when no SQL/DDL lease, SSI safe point,
 ///   watermark, or unexpired barrier row is present;
 /// - [`GcLeaseFloorState::Blocked`] when any declared keyspace or unexpired barrier
@@ -190,19 +195,7 @@ pub async fn scan_gc_lease_floor_state<B: KvStore>(
   now_ms: u64,
   deadline: DeadlineMs,
 ) -> KvResult<GcLeaseFloorState> {
-  let txn = backend.begin(Some(deadline)).await?;
-  let scan_res = scan_rows(&txn, now_ms, deadline).await;
-  let rollback_res = txn.rollback().await;
-  let state_map = match scan_res {
-    Ok(state_map) => {
-      rollback_res?;
-      state_map
-    }
-    Err(err) => {
-      let _ = rollback_res;
-      return Err(err);
-    }
-  };
+  let state_map = scan_rows(backend, now_ms, deadline).await?;
   if state_map.is_empty() {
     return Ok(GcLeaseFloorState::Unconfigured);
   }

@@ -555,6 +555,7 @@ async fn batch_get_unpinned_fast_reads_multi_shard_snapshot_without_lease() -> T
     .batch_get_unpinned_fast(&[k0.as_slice(), k1.as_slice()], snap1, None)
     .await?;
   assert_eq!(got, vec![Some(b"s0-v1".to_vec()), Some(b"s1-v1".to_vec())]);
+  assert_eq!(rig.obj.gate.ceiling_puts.get(), 0);
 
   // Below published floor still fails closed with SnapshotTooOld.
   let report_ts = HlcTs::new(rig.now.get(), 0);

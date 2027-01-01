@@ -545,6 +545,28 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     Ok(false)
   }
 
+  /// Validates `guard` synchronously and advances `served_through` in memory without
+  /// persisting a durable `read.guard` ceiling.
+  ///
+  /// Used by short-lived unregistered single-RPC reads (`read_batch` /
+  /// `batch_get_unpinned_fast`) that pin `read_ts` locally only for the RPC
+  /// duration and never register a cross-RPC reader lease.
+  pub fn reserve_ephemeral_read(&self, guard: &ReadGuard) -> ShardResult<()> {
+    self.validate_read(guard, self.try_current_cached_now_ms()?)?;
+    if guard.read_ts == LATEST || guard.read_ts == HlcTs::ZERO {
+      return Ok(());
+    }
+    let window = &guard.window;
+    if let Some(detail) = window.loss_detail() {
+      return Err(window.transient(&format!("unconfirmed read ceiling ({detail})")));
+    }
+    if window.floor_uncertain.get() && !window.guard_in_flight() {
+      return Err(window.transient("unconfirmed read floor"));
+    }
+    window.served.set(window.served.get().max(guard.read_ts));
+    Ok(())
+  }
+
   async fn publish_reserved_ceiling(
     &self,
     window: &Rc<ReadWindow>,

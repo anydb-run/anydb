@@ -155,7 +155,7 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
         lock_li: Vec::new(),
       });
     }
-    let guard = self.begin_snapshot(shard, engine.epoch(), read_ts).await?;
+    let guard = self.begin_ephemeral_snapshot(shard, engine.epoch(), read_ts)?;
     self
       .read_batch_with_guard(
         engine,
