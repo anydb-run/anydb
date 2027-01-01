@@ -27,6 +27,7 @@ use hio_quic_plain::{PlainConn, PlainEndpoint};
 #[cfg(feature = "quic-mtls")]
 use hio_rpc::PeerRpcConn;
 use hio_rpc::RpcConn;
+use hio_sync::Notify;
 #[cfg(feature = "quic-mtls")]
 pub(in crate::server) use peer_pool::build_remote_kv_client_with_mtls;
 #[cfg(all(feature = "quic-mtls", feature = "role-kv"))]
@@ -279,11 +280,21 @@ struct SyncLoopStart<S: KvLocalStore + 'static, C: RpcConn + 'static, E: PeerDia
   local_topo: Option<NodeTopoCoord>,
   peer_mtls: Option<ResolvedPeerMtlsCfg>,
   endpoints: Option<NodeEndpointSet>,
+  commit_wake: Option<Rc<Notify>>,
 }
 
 /// Spawns single-core serial topology refresh + long-poll subscriber reconciliation (`IF89` + `IF186`).
 pub fn spawn_topo_sync_loops<S: KvLocalStore + 'static>(
   args: TopoSyncArgs<S>,
+  stop: &Shutdown,
+) -> Result<Vec<ListenerHandle>> {
+  spawn_topo_sync_loops_with_wake(args, None, stop)
+}
+
+/// Spawns topology sync loops and notifies `commit_wake` once a client topology update installs.
+pub(in crate::server) fn spawn_topo_sync_loops_with_wake<S: KvLocalStore + 'static>(
+  args: TopoSyncArgs<S>,
+  commit_wake: Option<Rc<Notify>>,
   stop: &Shutdown,
 ) -> Result<Vec<ListenerHandle>> {
   spawn_topo_sync_loops_inner(
@@ -296,6 +307,7 @@ pub fn spawn_topo_sync_loops<S: KvLocalStore + 'static>(
       local_topo: args.local_topo,
       peer_mtls: None,
       endpoints: None,
+      commit_wake,
     },
     stop,
   )
@@ -308,6 +320,16 @@ pub(in crate::server) fn spawn_topo_sync_loops_with_mtls<S: KvLocalStore + 'stat
   args: PeerTopoSyncArgs<S>,
   stop: &Shutdown,
 ) -> Result<Vec<ListenerHandle>> {
+  spawn_topo_sync_loops_with_mtls_and_wake(args, None, stop)
+}
+
+/// Spawns mixed plaintext/mTLS topology sync loops and notifies `commit_wake` on client updates.
+#[cfg(feature = "quic-mtls")]
+pub(in crate::server) fn spawn_topo_sync_loops_with_mtls_and_wake<S: KvLocalStore + 'static>(
+  args: PeerTopoSyncArgs<S>,
+  commit_wake: Option<Rc<Notify>>,
+  stop: &Shutdown,
+) -> Result<Vec<ListenerHandle>> {
   spawn_topo_sync_loops_inner(
     SyncLoopStart::<S, PeerRpcConn<PlatDriver>, Rc<PeerClientEndpoint<PlatDriver>>> {
       client: args.client,
@@ -318,6 +340,7 @@ pub(in crate::server) fn spawn_topo_sync_loops_with_mtls<S: KvLocalStore + 'stat
       local_topo: args.local_topo,
       peer_mtls: args.peer_mtls,
       endpoints: args.endpoints,
+      commit_wake,
     },
     stop,
   )
@@ -333,7 +356,7 @@ fn spawn_topo_sync_loops_inner<
 ) -> Result<Vec<ListenerHandle>> {
   let (client, ep, self_node) = (args.client, args.ep, args.self_node);
   let (seed_addr_li, tracked, local_topo) = (args.seed_addrs, args.tracked, args.local_topo);
-  let (peer_mtls, endpoints) = (args.peer_mtls, args.endpoints);
+  let (peer_mtls, endpoints, commit_wake) = (args.peer_mtls, args.endpoints, args.commit_wake);
   if seed_addr_li.is_empty() && local_topo.is_none() {
     return Ok(Vec::new());
   }
@@ -474,6 +497,7 @@ fn spawn_topo_sync_loops_inner<
           Either::Right(Either::Right(Either::Right(Either::Right(())))) => StepAction::PeerResync,
         }
       };
+      let mut topo_updated = false;
       match step {
         StepAction::Stop => break,
         StepAction::Refresh(req_id) => {
@@ -486,6 +510,7 @@ fn spawn_topo_sync_loops_inner<
           };
           if let Some(ref snap) = snap_opt {
             seed_cache.observe_snapshot(snap);
+            topo_updated = true;
           }
           if !seed_addr_li.is_empty() {
             let now_ns = try_now_ns().unwrap_or_default();
@@ -517,6 +542,7 @@ fn spawn_topo_sync_loops_inner<
               Ok(applied) => {
                 remote_backoff.reset();
                 remote_next_poll_at = None;
+                topo_updated |= applied.is_some();
                 snap_opt = applied.or_else(|| snap_opt.or_else(|| Some(client.topo_snapshot())));
               }
               Err(err) => {
@@ -552,7 +578,9 @@ fn spawn_topo_sync_loops_inner<
                   remote_backoff.reset();
                   remote_next_poll_at = None;
                 }
-                if res.is_none() {
+                if res.is_some() {
+                  topo_updated = true;
+                } else {
                   log::debug!(
                     "sync_loop ignored stale/empty payload (from_remote={from_remote}, cur_ver={})",
                     client.topo_ver()
@@ -580,6 +608,10 @@ fn spawn_topo_sync_loops_inner<
       }
       if peer_pool_needs_sync(&client, self_node, &tracked) {
         sync_peer_pool_nonblocking(&client, &ep, self_node, &tracked, &client.topo_snapshot());
+      }
+      // Wake trigger/worker dispatch only after `client` and its peer pool observe the new owner.
+      if topo_updated && let Some(wake) = &commit_wake {
+        wake.notify_one();
       }
     }
     client.close_topo_refresh();

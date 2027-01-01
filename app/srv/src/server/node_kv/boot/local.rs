@@ -40,12 +40,14 @@ use ihash::{HashMap, HashMapExt};
 
 #[cfg(not(feature = "quic-mtls"))]
 use super::super::super::node_topo::{
-  TopoSyncArgs, TrackedPeers, bind_client_ep_for, spawn_topo_sync_loops, sync_peer_pool,
-  target_for_kv_client,
+  TopoSyncArgs, TrackedPeers, bind_client_ep_for, sync_peer_pool, target_for_kv_client,
 };
+#[cfg(not(feature = "quic-mtls"))]
+use super::super::super::node_topo_sync::spawn_topo_sync_loops_with_wake;
 #[cfg(feature = "quic-mtls")]
 use super::super::super::node_topo_sync::{
-  PeerTopoSyncArgs, TrackedPeers, spawn_topo_sync_loops_with_mtls, sync_peer_pool_with_mtls,
+  PeerTopoSyncArgs, TrackedPeers, spawn_topo_sync_loops_with_mtls_and_wake,
+  sync_peer_pool_with_mtls,
 };
 #[cfg(feature = "quic-mtls")]
 use super::super::super::peer_mtls::{DEFAULT_PEER_ALPN, PeerClientEndpoint, PeerTransportCfg};
@@ -552,7 +554,7 @@ pub(super) async fn boot_local_kv_inner<D: UdpDriver + 'static>(
     let cli_ep = Rc::new(PeerClientEndpoint::new(current_net_core(), transport));
     let tracked = Rc::new(RefCell::new(TrackedPeers::default()));
     sync_peer_pool_with_mtls(&client, &cli_ep, spi_node, &tracked, &snap).await;
-    handles.extend(spawn_topo_sync_loops_with_mtls(
+    handles.extend(spawn_topo_sync_loops_with_mtls_and_wake(
       PeerTopoSyncArgs {
         client: Rc::clone(&client),
         ep: cli_ep,
@@ -567,6 +569,7 @@ pub(super) async fn boot_local_kv_inner<D: UdpDriver + 'static>(
         peer_mtls: cfg.dir_services.peer_mtls.clone(),
         endpoints: cfg.dir_services.advertise_endpoint_li.clone(),
       },
+      commit_wake.clone(),
       stop,
     )?);
     if core_idx <= 1 {
@@ -624,7 +627,7 @@ pub(super) async fn boot_local_kv_inner<D: UdpDriver + 'static>(
     let cli_ep = bind_client_ep_for(core_idx, cli_target)?;
     let tracked = Rc::new(RefCell::new(TrackedPeers::default()));
     sync_peer_pool(&client, &cli_ep, spi_node, &tracked, &snap).await;
-    handles.extend(spawn_topo_sync_loops(
+    handles.extend(spawn_topo_sync_loops_with_wake(
       TopoSyncArgs {
         client: Rc::clone(&client),
         ep: cli_ep,
@@ -637,6 +640,7 @@ pub(super) async fn boot_local_kv_inner<D: UdpDriver + 'static>(
         tracked,
         local_topo: Some(mesh.topo.clone()),
       },
+      commit_wake.clone(),
       stop,
     )?);
     if core_idx <= 1 {

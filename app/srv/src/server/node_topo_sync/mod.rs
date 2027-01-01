@@ -159,6 +159,17 @@ pub(super) use seeds::{
 };
 #[cfg(feature = "role-kv")]
 pub(super) use seeds::{allocate_incarnation_from_seeds_with_mtls, announce_to_seeds_with_mtls};
+#[cfg(any(
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-compact",
+  feature = "role-cron",
+  feature = "role-worker",
+  feature = "dns",
+  feature = "mail_send"
+))]
+pub(in crate::server) use sync_loop::spawn_topo_sync_loops_with_wake;
 #[cfg(all(feature = "quic-mtls", feature = "role-kv"))]
 pub(super) use sync_loop::sync_peer_pool_with_mtls;
 #[cfg(all(
@@ -176,6 +187,7 @@ pub(super) use sync_loop::sync_peer_pool_with_mtls;
 ))]
 pub(super) use sync_loop::{
   PeerTopoSyncArgs, build_remote_kv_client_with_mtls, spawn_topo_sync_loops_with_mtls,
+  spawn_topo_sync_loops_with_mtls_and_wake,
 };
 #[cfg(any(
   feature = "role-kv",
