@@ -18,7 +18,7 @@ use anydb_spi_worker::{
   WorkerReq, WorkerRes, WorkerResult,
 };
 use anydb_worker_trigger::{WorkerInvoker, outcome_pad};
-use hio_exec::{ColdStack, cold_stack, timeout};
+use hio_exec::{ColdStack, cold_pin, cold_stack, timeout};
 
 use super::{
   secrets::WorkerSecretHolder,
@@ -249,7 +249,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
     path: &FnPath,
     event_li: &[TriggerEvent],
   ) -> Vec<TriggerOutcome> {
-    let (bundle, mut guard) = match cold_fut(|| self.prepare_guard(path)).await {
+    let (bundle, mut guard) = match cold_pin(|| self.prepare_guard(path)).await {
       Ok(pair) => pair,
       Err((code, msg)) => return retry_batch(code, msg, event_li.len()),
     };
@@ -257,7 +257,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
     let res = match guard.core.as_mut() {
       Some(core) => {
         self
-          .timed(cold_fut(|| core.call_trigger_batch(&bundle, event_li)))
+          .timed(cold_pin(|| core.call_trigger_batch(&bundle, event_li)))
           .await
       }
       None => Err(err_state("worker core missing")),
@@ -271,7 +271,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
   }
 
   pub(super) async fn fetch(&self, path: &FnPath, req: WorkerReq) -> Result<WorkerRes, String> {
-    let (bundle, mut guard) = cold_fut(|| self.prepare_guard(path))
+    let (bundle, mut guard) = cold_pin(|| self.prepare_guard(path))
       .await
       .map_err(|(_, e)| e)?;
     let res = match guard.core.as_mut() {
@@ -304,7 +304,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       .unwrap_or(module_part);
     let path = FnPath::parse_single(job.tenant_id, module, ver)
       .map_err(|err| CronErr::InvalidExpr(err.to_string().into()))?;
-    let (bundle, mut guard) = cold_fut(|| self.prepare_guard(&path))
+    let (bundle, mut guard) = cold_pin(|| self.prepare_guard(&path))
       .await
       .map_err(|(_, m)| CronErr::Target(m.into()))?;
     let event = ScheduledEvent {
@@ -315,7 +315,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
     let res = match guard.core.as_mut() {
       Some(core) => {
         self
-          .timed(cold_fut(|| core.call_scheduled(&bundle, &event)))
+          .timed(cold_pin(|| core.call_scheduled(&bundle, &event)))
           .await
       }
       None => Err(err_state("worker core missing")),
@@ -338,7 +338,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
   WorkerCronInvoker for Rc<WorkerdInvoker<B, O, F>>
 {
   async fn execute_worker(&self, job: &CronJobMeta, fire_sec: i64) -> CronResult<CronExecOutcome> {
-    cold_fut(|| self.scheduled(job, fire_sec)).await
+    cold_pin(|| self.scheduled(job, fire_sec)).await
   }
 }
 
@@ -371,7 +371,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
     event_li: &[TriggerEvent],
   ) -> Vec<TriggerOutcome> {
     match &self.0 {
-      Some(inv) => cold_fut(|| inv.trigger_batch(path, event_li)).await,
+      Some(inv) => cold_pin(|| inv.trigger_batch(path, event_li)).await,
       None => retry_batch("WORKER_DISABLED", "worker role disabled", event_li.len()),
     }
   }

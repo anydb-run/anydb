@@ -15,7 +15,7 @@ use anydb_spi_type::Epoch;
 use anydb_spi_worker::{WorkerReq, WorkerRes};
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc, oneshot::OneshotTx};
 use hio_ctrl::ExpBackoff;
-use hio_exec::{ColdStack, Either, cold_stack, select, sleep};
+use hio_exec::{ColdStack, Either, cold_pin, cold_stack, select, sleep};
 
 use super::{WorkerCoreFactory, WorkerdRuntime};
 use crate::admin::http::{DeployReply, DeployReq, DeployRx};
@@ -62,6 +62,7 @@ pub fn next_wait(
     .min()
 }
 
+// Box fast-path fetch futures only in debug builds to avoid heap allocation in perf profile.
 #[cfg_attr(debug_assertions, inline(never))]
 #[cfg_attr(not(debug_assertions), inline)]
 fn cold_fut<F, Fut>(make: F) -> ColdStack<Fut>
@@ -254,11 +255,11 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       }
       if initial_secret_sync {
         initial_secret_sync = false;
-        let _ = cold_fut(|| M::sync(self, self.backend.epoch())).await;
+        let _ = cold_pin(|| M::sync(self, self.backend.epoch())).await;
       }
       while let Some(rx) = deploy_rx.as_mut() {
         let Ok(req) = rx.try_recv() else { break };
-        refresh |= cold_fut(|| self.handle_deploy(req)).await;
+        refresh |= cold_pin(|| self.handle_deploy(req)).await;
         if stop.hit() {
           return;
         }
@@ -300,7 +301,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
         wake_refresh = false;
         pending_wake_refresh = false;
         pending_wake_discovery = false;
-        refresh_work |= cold_fut(|| M::sync(self, cur_epoch)).await > 0;
+        refresh_work |= cold_pin(|| M::sync(self, cur_epoch)).await > 0;
         if let Some(cron) = &self.cron {
           cron.refresh_tenants();
           cron_dirty = true;
@@ -313,7 +314,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
         wake_refresh = false;
         pending_wake_refresh = false;
         if did_wake_refresh {
-          refresh_work |= cold_fut(|| M::sync(self, cur_epoch)).await > 0;
+          refresh_work |= cold_pin(|| M::sync(self, cur_epoch)).await > 0;
         }
         if did_wake_discovery {
           pending_wake_discovery = false;
@@ -338,11 +339,11 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       if let Some(cron) = &self.cron
         && (cron_dirty || next_cron.is_some_and(|d| now_ms >= d))
       {
-        (cron_dirty, next_cron) = match cold_fut(|| cron.tick_at(now_ms, 16)).await {
+        (cron_dirty, next_cron) = match cold_pin(|| cron.tick_at(now_ms, 16)).await {
           Ok(tk) => {
             refresh_work |= tk.polled > 0 || tk.succeeded > 0;
             trig_dirty |= tk.succeeded > 0 && has_trig;
-            cold_fut(|| cron.next_wake_ms()).await.map_or_else(
+            cold_pin(|| cron.next_wake_ms()).await.map_or_else(
               |e| retry_due(e, now_ms, 1000),
               |d| (tk.polled >= 16 && d.is_some_and(|t| t <= now_ms), d),
             )
@@ -358,10 +359,10 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       if let Some(d) = &self.dispatcher
         && (trig_dirty || next_trig.is_some_and(|t| now_ms >= t))
       {
-        (trig_dirty, next_trig) = match cold_fut(|| d.dispatch_once(now_ms, 16)).await {
+        (trig_dirty, next_trig) = match cold_pin(|| d.dispatch_once(now_ms, 16)).await {
           Ok(ds) => {
             refresh_work |= ds.polled > 0;
-            cold_fut(|| d.next_due_ms()).await.map_or_else(
+            cold_pin(|| d.next_due_ms()).await.map_or_else(
               |e| retry_due(e, now_ms, 200),
               |due| (ds.polled > 0 && due.is_some_and(|t| t <= now_ms), due),
             )
@@ -432,7 +433,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       {
         Either::Left(()) => break,
         Either::Right(Either::Left(Either::Left(Ok(req)))) => {
-          refresh = cold_fut(|| self.handle_deploy(req)).await;
+          refresh = cold_pin(|| self.handle_deploy(req)).await;
         }
         Either::Right(Either::Left(Either::Left(Err(_)))) => deploy_rx = None,
         Either::Right(Either::Left(Either::Right(Ok(req)))) => {

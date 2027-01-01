@@ -52,9 +52,7 @@ use anydb_tenant::{Error as TenantErr, TenantPlane};
 #[cfg(feature = "role-kv")]
 use hio_ctrl::ExpBackoff;
 #[cfg(feature = "role-kv")]
-use hio_exec::cold_stack;
-#[cfg(feature = "role-kv")]
-use hio_exec::{Either, select, sleep};
+use hio_exec::{Either, cold_pin, select, sleep};
 #[cfg(feature = "role-kv")]
 use hio_sync::{AbortToken, Notify};
 #[cfg(feature = "role-kv")]
@@ -314,8 +312,8 @@ async fn recover_shard_pass<H: EngineChain>(
       if stop.hit() || abort.is_aborted() || mgr.engine_live(shard).is_err() {
         return ShardRecoveryStatus::Interrupted;
       }
-      // Bound the recovery frame without moving the abort token to a separate task.
-      match cold_stack(plane.recover_resources_with_abort(hub, tid, abort)).await {
+      // Bound the recovery frame on the heap without moving the abort token to a separate task.
+      match cold_pin(|| plane.recover_resources_with_abort(hub, tid, abort)).await {
         Ok((recovered, deferred)) => {
           unsettled |= deferred;
           if recovered > 0 {
