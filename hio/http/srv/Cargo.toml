@@ -175,6 +175,11 @@ path = "../../driver/mac"
 version = "0.2.3"
 features = ["tcp", "udp", "uds", "signal", "fs"]
 
+[target."cfg(target_os = \"windows\")".dev-dependencies.hio_win]
+path = "../../driver/win"
+version = "0.2.2"
+features = ["tcp", "udp", "uds", "signal", "fs"]
+
 [dev-dependencies.hio_mock]
 path = "../../core/mock"
 version = "0.2.2"

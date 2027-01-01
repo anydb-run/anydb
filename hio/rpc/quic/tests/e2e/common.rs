@@ -18,6 +18,8 @@ use hio_quic::{
 use hio_signal::ShutdownFlag;
 use hio_trait::{DriverCfg, IoResult};
 use hio_udp::UdpSock;
+#[cfg(target_os = "windows")]
+pub use hio_win::{WinDriver as PlatDriver, WinWake as PlatWake};
 use rustls::{
   CipherSuite, ClientConfig, RootCertStore, ServerConfig,
   pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},

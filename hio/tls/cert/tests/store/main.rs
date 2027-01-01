@@ -28,6 +28,8 @@ pub(crate) use hio_mac::{MacDriver as PlatDriver, MacWake as PlatWake};
 pub(crate) use hio_signal::ShutdownFlag;
 pub(crate) use hio_tls::SniResolve;
 pub(crate) use hio_trait::{DriverCfg, IoResult};
+#[cfg(target_os = "windows")]
+pub(crate) use hio_win::{WinDriver as PlatDriver, WinWake as PlatWake};
 pub(crate) use ihash::{HashMap, HashMapExt};
 
 struct CountingAlloc;

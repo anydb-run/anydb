@@ -103,3 +103,7 @@ version = "0.2.2"
 [target."cfg(target_os = \"macos\")".dev-dependencies.hio_mac]
 path = "../../driver/mac"
 version = "0.2.3"
+
+[target."cfg(target_os = \"windows\")".dev-dependencies.hio_win]
+path = "../../driver/win"
+version = "0.2.2"

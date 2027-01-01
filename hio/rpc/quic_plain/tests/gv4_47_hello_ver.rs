@@ -22,6 +22,8 @@ use hio_quic_dcid::DcidRoute;
 use hio_quic_plain::{PlainCfg, PlainEndpoint, PlainMode, PlainProtect};
 use hio_trait::DriverCfg;
 use hio_udp::UdpSock;
+#[cfg(target_os = "windows")]
+use hio_win::WinDriver as PlatDriver;
 
 const HELLO_MAGIC: u8 = 0x50;
 const HELLO_VER_LEGACY: u8 = 0;

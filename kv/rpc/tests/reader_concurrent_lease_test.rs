@@ -1,4 +1,5 @@
 //! Regression tests for concurrent `SnapshotReader` registration/release and cached read guards.
+#![recursion_limit = "256"]
 
 #[path = "support/cluster.rs"]
 mod cluster;

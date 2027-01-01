@@ -13,6 +13,8 @@ use hio_srv::{
   mw::{BodyLimit, Cors, CorsOrigin, RealIp, TraceLog},
 };
 use hio_trait::{DriverCfg, IoResult};
+#[cfg(target_os = "windows")]
+use hio_win::WinDriver as PlatDriver;
 
 fn main() -> IoResult<()> {
   let (driver, _wake) = PlatDriver::new(&DriverCfg::new())?;

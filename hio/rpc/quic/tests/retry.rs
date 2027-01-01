@@ -26,6 +26,8 @@ use hio_quic::{
 use hio_signal::ShutdownFlag;
 use hio_trait::{DriverCfg, IoResult};
 use hio_udp::UdpSock;
+#[cfg(target_os = "windows")]
+use hio_win::{WinDriver as PlatDriver, WinWake as PlatWake};
 
 thread_local! {
   static CURRENT_NET: RefCell<Option<NetCore<PlatDriver>>> = const { RefCell::new(None) };

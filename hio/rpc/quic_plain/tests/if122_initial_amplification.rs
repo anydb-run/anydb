@@ -26,6 +26,8 @@ use hio_trait::{
   NetDriver, SockCfg, SockType, UdpBatch, UdpBatchMut, UdpDriver, UdpPktMeta,
 };
 use hio_udp::UdpSock;
+#[cfg(target_os = "windows")]
+use hio_win::WinDriver as PlatDriver;
 
 const HELLO_MAGIC: u8 = 0x50;
 const HELLO_VER_PARAMS: u8 = 1;

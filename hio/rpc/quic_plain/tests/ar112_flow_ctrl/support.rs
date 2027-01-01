@@ -30,6 +30,8 @@ use hio_quic_dcid::DcidRoute;
 use hio_quic_plain::{PlainCfg, PlainConn, PlainEndpoint, PlainMode, PlainProtect, PlainStream};
 use hio_trait::DriverCfg;
 use hio_udp::UdpSock;
+#[cfg(target_os = "windows")]
+use hio_win::WinDriver as PlatDriver;
 
 thread_local! {
   static CURRENT_NET: RefCell<Option<NetCore<PlatDriver>>> = const { RefCell::new(None) };

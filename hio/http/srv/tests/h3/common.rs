@@ -24,6 +24,8 @@ use hio_signal::ShutdownFlag;
 use hio_srv::{H3Cfg, Response, Router, Server, Service, SrvCfg};
 use hio_trait::{DriverCfg, ErrorKind, IoResult};
 use hio_udp::UdpSock;
+#[cfg(target_os = "windows")]
+use hio_win::{WinDriver as PlatDriver, WinWake as PlatWake};
 use rustls::{
   ClientConfig, RootCertStore, ServerConfig,
   pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},

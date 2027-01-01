@@ -19,6 +19,8 @@ use hio_linux::LinuxDriver as PlatDriver;
 #[cfg(target_os = "macos")]
 use hio_mac::MacDriver as PlatDriver;
 use hio_trait::DriverCfg;
+#[cfg(target_os = "windows")]
+use hio_win::WinDriver as PlatDriver;
 
 fn main() -> Result<(), Box<dyn Error>> {
   let bundle = CertBundle::der(

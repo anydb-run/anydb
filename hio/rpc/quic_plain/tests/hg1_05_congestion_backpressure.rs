@@ -22,6 +22,8 @@ use hio_trait::{
   BufResult, Cap, Domain, DriverCfg, ErrorKind, IoBuf, IoBufMut, IoDriver, IoError, IoResult,
   NetDriver, SockCfg, SockType, UdpBatch, UdpBatchMut, UdpDriver, UdpPktMeta,
 };
+#[cfg(target_os = "windows")]
+use hio_win::WinDriver as PlatDriver;
 
 struct CongestionTxDriver {
   inner: Rc<PlatDriver>,

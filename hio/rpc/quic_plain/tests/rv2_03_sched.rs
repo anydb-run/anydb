@@ -15,6 +15,8 @@ use hio_mac::MacDriver as PlatDriver;
 use hio_net::NetCore;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint};
 use hio_trait::DriverCfg;
+#[cfg(target_os = "windows")]
+use hio_win::WinDriver as PlatDriver;
 
 #[test]
 fn idle_10000_conns_active_1_conn_1000_pkts_is_o_active() {

@@ -19,6 +19,8 @@ use hio_srv::{Response, Router, Server, SrvCfg};
 use hio_tcp::{TcpListener, TcpStream};
 use hio_test_http::{connect, listen};
 use hio_trait::{AsyncReadRent, DriverCfg, SignalKind};
+#[cfg(target_os = "windows")]
+use hio_win::WinDriver as PlatDriver;
 
 #[cfg(target_os = "linux")]
 #[expect(
@@ -300,6 +302,8 @@ mod h3_max_conn {
   use hio_tcp::TcpStream;
   use hio_trait::{AsyncReadRent, DriverCfg, ErrorKind};
   use hio_udp::UdpSock;
+  #[cfg(target_os = "windows")]
+  use hio_win::WinDriver as PlatDriver;
   use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},

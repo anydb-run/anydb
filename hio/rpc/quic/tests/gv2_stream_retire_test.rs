@@ -14,6 +14,8 @@ use hio_quic::{ClientCfg, Endpoint, EndpointCfg, Error as QuicErr, QuicConn, Ser
 use hio_quic_core::transport::DEFAULT_MAX_STREAMS;
 use hio_signal::ShutdownFlag;
 use hio_trait::DriverCfg;
+#[cfg(target_os = "windows")]
+use hio_win::WinDriver as PlatDriver;
 use rustls::{
   RootCertStore,
   pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},

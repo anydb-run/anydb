@@ -13,6 +13,8 @@ use hio_net::NetCore;
 use hio_signal::ShutdownFlag;
 use hio_srv::{Response, Router, Server};
 use hio_trait::{DriverCfg, IoResult};
+#[cfg(target_os = "windows")]
+use hio_win::WinDriver as PlatDriver;
 
 fn main() -> IoResult<()> {
   let (driver, _wake) = PlatDriver::new(&DriverCfg::new())?;
