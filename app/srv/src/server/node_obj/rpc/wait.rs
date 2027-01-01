@@ -26,7 +26,7 @@ pub(super) fn attempt_timeout(deadline: Instant, now: Instant) -> Duration {
     .min(Duration::from_secs(2))
 }
 
-pub(super) fn peer_handshake_timeout(addr: SocketAddr) -> Duration {
+pub(crate) fn peer_handshake_timeout(addr: SocketAddr) -> Duration {
   if addr.ip().is_loopback() {
     LOOPBACK_PEER_HANDSHAKE_TIMEOUT
   } else {

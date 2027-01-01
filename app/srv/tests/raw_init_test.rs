@@ -21,6 +21,7 @@ use clap_args::clap::Command;
 use hio::MockRuntime;
 
 #[cfg(feature = "role-obj")]
+#[allow(dead_code)]
 #[path = "../src/server/node_obj/rpc/wait.rs"]
 mod wait;
 

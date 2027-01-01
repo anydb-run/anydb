@@ -32,8 +32,8 @@ use hio_exec::{Either, select, timeout};
 use hio_rpc::PathMeta;
 use ihash::{HashSet, HashSetExt};
 pub use layout::{EcPoolLayout, decode_ec_pool_layout, sort_peer_addr_li};
-pub(super) use layout::{PeerHostGroup, fresh_group, peer_host_groups};
 use layout::{SlotStore, build_initial_ec_sets, encode_ec_layout, restore_ec_sets};
+pub(super) use layout::{fresh_group, peer_host_groups};
 pub(super) use open::{EcPoolOpenSpec, cold_start_backoff, open_persisted_ec_pool};
 #[cfg(any(
   feature = "role-consensus",

@@ -19,9 +19,9 @@ use anydb_obj_server::{ObjPeerConn, PeerObjClient, RemoteOnly};
 use anydb_runtime_meta::ResolvedPeerMtlsCfg;
 use anydb_spi_type::{NetClass as SpiNetClass, NodeEndpointSet, offset_peer_addr};
 use hio::{PlatDriver, current_net_core};
-use hio_exec::{Either, Sleep, select, sleep, timeout, yield_now};
+use hio_exec::{Either, Sleep, select, sleep};
 #[cfg(feature = "role-obj")]
-use hio_exec::{cold_pin, spawn_local};
+use hio_exec::{cold_pin, spawn_local, timeout, yield_now};
 #[cfg(not(feature = "quic-mtls"))]
 use hio_quic_plain::PlainConn;
 #[cfg(all(feature = "role-obj", not(feature = "quic-mtls")))]

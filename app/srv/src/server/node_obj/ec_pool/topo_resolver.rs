@@ -59,7 +59,6 @@ use super::{
 };
 use crate::{
   config::DaemonCfg,
-  error::{Error, Result},
   server::{
     local_stack::open_disk_obj,
     node::spi_to_rpc_net_class,
