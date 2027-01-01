@@ -629,7 +629,9 @@ pub unsafe fn pg_datum_to_owned(datum: PgDatum, isnull: bool, ty: SqlType) -> Re
         OwnedDatum::Text(format!("({x},{y})").into())
       }
     }
-    SqlType::AnyArray => {
+    other
+      if matches!(other, SqlType::AnyArray | SqlType::AnyCompatibleArray) || other.is_array() =>
+    {
       let ptr = datum as *const c_void;
       if ptr.is_null() {
         OwnedDatum::Null

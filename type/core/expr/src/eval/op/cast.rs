@@ -86,7 +86,7 @@ pub(crate) fn cast_value_mod<'a>(
       wall.to_zoned_datetime(ctx.time_zone())?.timestamp(),
     ));
   }
-  if from == to && !text_mod && to != SqlType::Name {
+  if from == to && !text_mod && !matches!(to, SqlType::Name | SqlType::Cstring) {
     return Ok(value);
   }
   // A catalog vector is an array with zero-based subscripts; widening it to a
@@ -158,6 +158,9 @@ pub(crate) fn cast_value_mod<'a>(
           ctx.alloc_text_owned(rendered)
         }
       };
+      if to == SqlType::Cstring && raw.as_bytes().contains(&0) {
+        return Err(Error::InvalidArgument("C string contains a NUL byte"));
+      }
       let Some(width) = CharacterWidth::from_typmod(type_mod).filter(|_| text_mod) else {
         if to == SqlType::Name {
           return Ok(Datum::Text(truncate_pg_name(raw)));
