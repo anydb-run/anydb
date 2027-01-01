@@ -17,6 +17,7 @@ mod support;
 
 type TestResult = Result<(), Box<dyn Error>>;
 type TestSession = EmbedSqlSession<ScopedMemKvStore, support::TestPlane>;
+type OwnedRow = Vec<Option<Vec<u8>>>;
 
 fn to_err<E: Debug>(err: E) -> Box<dyn Error> {
   format!("{err:?}").into()
@@ -36,7 +37,7 @@ async fn new_session() -> Result<TestSession, Box<dyn Error>> {
   Ok(EmbedSqlSession::new(engine, auth))
 }
 
-fn collect_rows(out: ExecOutput<'_>) -> Result<Vec<Vec<Option<Vec<u8>>>>, Box<dyn Error>> {
+fn collect_rows(out: ExecOutput<'_>) -> Result<Vec<OwnedRow>, Box<dyn Error>> {
   let batch = match out {
     ExecOutput::RowSet(batch) => batch,
     ExecOutput::FlatRowSet(batch) => batch.to_row_batch(),
@@ -46,20 +47,12 @@ fn collect_rows(out: ExecOutput<'_>) -> Result<Vec<Vec<Option<Vec<u8>>>>, Box<dy
     batch
       .row_li
       .into_iter()
-      .map(|row| {
-        row
-          .into_iter()
-          .map(|cell| cell.map(<[u8]>::to_vec))
-          .collect()
-      })
+      .map(|row| row.iter().map(|cell| cell.map(<[u8]>::to_vec)).collect())
       .collect(),
   )
 }
 
-async fn run_simple(
-  sess: &mut TestSession,
-  sql: &str,
-) -> Result<Vec<Vec<Option<Vec<u8>>>>, Box<dyn Error>> {
+async fn run_simple(sess: &mut TestSession, sql: &str) -> Result<Vec<OwnedRow>, Box<dyn Error>> {
   let budget = TimeoutBudget::empty();
   let abort = AbortSource::new().token();
   let out_li = sess

@@ -10,9 +10,9 @@ use anydb_mock_kv::spi::MockKvCluster;
 use anydb_mock_tenant::MockTenantPlane;
 use anydb_pg_engine::{
   AnyDbBuilder, AnyDbConfig, BindParam, EmbedSqlSession, EngineCtx, SessionHandle,
-  auth::try_auth_lookup,
+  auth::try_auth_lookup, cdc_feed::BackgroundCdcFeed,
 };
-use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
+use anydb_pg_proto::{BindReq, ExecOutput, FLAT_NULL_START, SqlSessionSpi};
 use anydb_spi_kv::{KvErr, KvStore};
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::{Epoch, SqlType};
@@ -26,6 +26,7 @@ mod probe_store;
 mod support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+type OwnedRow = Vec<Option<Vec<u8>>>;
 
 fn to_err<E: Debug>(err: E) -> Box<dyn error::Error> {
   format!("{err:?}").into()
@@ -34,7 +35,7 @@ fn to_err<E: Debug>(err: E) -> Box<dyn error::Error> {
 async fn run_sql<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   session: &mut EmbedSqlSession<B, P>,
   sql: &str,
-) -> Result<Vec<Vec<Option<Vec<u8>>>>, Box<dyn error::Error>> {
+) -> Result<Vec<OwnedRow>, Box<dyn error::Error>> {
   let abort = AbortSource::new();
   let out_li = session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -51,11 +52,7 @@ async fn run_sql<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   Ok(rows)
 }
 
-fn cell_text(
-  rows: &[Vec<Option<Vec<u8>>>],
-  row: usize,
-  col: usize,
-) -> Result<String, Box<dyn error::Error>> {
+fn cell_text(rows: &[OwnedRow], row: usize, col: usize) -> Result<String, Box<dyn error::Error>> {
   let cell = rows
     .get(row)
     .and_then(|r| r.get(col))
@@ -80,11 +77,20 @@ fn first_cell_of_exec_output(
     }
     ExecOutput::FlatRowSet(batch) => {
       let (start, len) = batch
-        .span_li
-        .get(col)
+        .row_spans(0)
+        .and_then(|spans| spans.get(col))
         .copied()
         .ok_or("missing FlatRowSet cell")?;
-      let bytes = &batch.buf[start as usize..start as usize + len as usize];
+      if start == FLAT_NULL_START {
+        return Err("unexpected NULL FlatRowSet cell".into());
+      }
+      let end = (start as usize)
+        .checked_add(len as usize)
+        .ok_or("FlatRowSet cell span overflow")?;
+      let bytes = batch
+        .flat_buf
+        .get(start as usize..end)
+        .ok_or("FlatRowSet cell out of bounds")?;
       Ok(String::from_utf8_lossy(bytes).into_owned())
     }
     other => Err(format!("expected RowSet/FlatRowSet, got {other:?}").into()),
@@ -383,7 +389,7 @@ fn ro_point_autocommit_retry_preserves_params_and_scratch_capacity() -> TestResu
     let engine =
       EngineCtx::from_backend_with_keyspace_and_plane(store, keyspace, Rc::new(plane), &cfg)?;
     let instance = AnyDbBuilder::new(cfg)
-      .build_with_engine(engine, Tso::ZERO)
+      .build_with_engine::<_, _, BackgroundCdcFeed>(engine, Tso::ZERO)
       .await?;
     let engine = instance.engine_handle();
     let (org, db, role) = engine
