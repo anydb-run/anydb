@@ -26,10 +26,13 @@ use crate::{
 };
 
 /// Duration in milliseconds added beyond a fixed read timestamp when persisting
-/// a durable reservation ceiling. Kept at `100ms` (well under
+/// a durable reservation ceiling. Kept at `400ms` (well under
 /// `HlcClock::DEFAULT_MAX_DRIFT_MS = 500ms`) so snapshot reads coalesce without
 /// triggering a durable EC read-guard write every few milliseconds.
-pub const READ_RESERVE_MS: u64 = 100;
+pub const READ_RESERVE_MS: u64 = 400;
+/// Remaining reservation margin in milliseconds at or below which a cached read
+/// triggers a background ceiling prefetch so subsequent reads avoid blocking.
+pub const READ_RESERVE_PREFETCH_LEAD_MS: u64 = 200;
 const LATEST: HlcTs = HlcTs::new(u64::MAX, u32::MAX);
 const MAX_RETIRED_READER: usize = 4096;
 
@@ -138,6 +141,14 @@ impl Drop for InFlightFloorGuard<'_> {
   }
 }
 
+struct ReservePrefetchGuard<'a>(&'a ReadWindow);
+
+impl Drop for ReservePrefetchGuard<'_> {
+  fn drop(&mut self) {
+    self.0.reserve_prefetch_queued.set(false);
+  }
+}
+
 /// A single read admitted under one local lease incarnation.
 /// Keep it across all awaits and validate it before returning the result.
 #[must_use]
@@ -176,6 +187,12 @@ impl Drop for ReadGuard {
 }
 
 impl ReadGuard {
+  /// Returns the shard ownership epoch bound to this guard.
+  #[must_use]
+  pub fn epoch(&self) -> Epoch {
+    self.window.epoch
+  }
+
   fn check<O, D, C>(&self, held: &HeldShard<O, D, C>, now_ms: u64) -> ShardResult<()> {
     held.check_active(now_ms)?;
     let shard = self.window.shard;
@@ -450,6 +467,36 @@ impl<O, D, C> ShardMgr<O, D, C> {
     let held = map.get(&shard).ok_or(ShardErr::ShardNotHeld(shard))?;
     guard.check(held, now_ms)
   }
+
+  /// Claims a one-shot background ceiling extension when `guard` hits the cached
+  /// fast path within [`READ_RESERVE_PREFETCH_LEAD_MS`] of `window.reserved`.
+  pub fn try_claim_reserve_prefetch(&self, guard: &ReadGuard) -> bool {
+    if guard.read_ts == LATEST || guard.read_ts == HlcTs::ZERO {
+      return false;
+    }
+    let window = &guard.window;
+    if window.reserve_prefetch_queued.get() || window.reserve_flight.borrow().is_some() {
+      return false;
+    }
+    let reserved = window.reserved.get();
+    if guard.read_ts > reserved {
+      return false;
+    }
+    if reserved
+      .physical_ms
+      .saturating_sub(guard.read_ts.physical_ms)
+      > READ_RESERVE_PREFETCH_LEAD_MS
+    {
+      return false;
+    }
+    window.reserve_prefetch_queued.set(true);
+    true
+  }
+
+  /// Clears the queued prefetch flag when spawning a claimed prefetch fails.
+  pub fn clear_reserve_prefetch_queued(&self, guard: &ReadGuard) {
+    guard.window.reserve_prefetch_queued.set(false);
+  }
 }
 
 #[derive(Debug)]
@@ -494,16 +541,22 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     Ok(false)
   }
 
-  /// Reserves a fixed timestamp before reading data. Latest reads never close
-  /// time. The caller must still validate the guard before returning the result.
-  /// Concurrent readers on one shard coalesce behind the single durable batch.
-  pub async fn reserve_read(&self, guard: &ReadGuard) -> ShardResult<()> {
-    if self.try_reserve_read_cached(guard)? {
-      return Ok(());
-    }
-    let window = &guard.window;
+  async fn publish_reserved_ceiling(
+    &self,
+    window: &Rc<ReadWindow>,
+    target_upper: HlcTs,
+    guard: Option<&ReadGuard>,
+  ) -> ShardResult<()> {
+    let is_satisfied = || -> ShardResult<bool> {
+      if let Some(g) = guard {
+        self.try_reserve_read_cached(g)
+      } else {
+        self.check_window_active(window, self.try_current_now_ms()?)?;
+        Ok(target_upper <= window.reserved.get())
+      }
+    };
     loop {
-      if self.try_reserve_read_cached(guard)? {
+      if is_satisfied()? {
         return Ok(());
       }
       let flight = { window.reserve_flight.borrow().clone() };
@@ -515,18 +568,12 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
         continue;
       }
       let _op = window.op_lock.lock().await;
-      if self.try_reserve_read_cached(guard)? {
+      if is_satisfied()? {
         return Ok(());
       }
       if window.reserve_flight.borrow().is_some() {
         continue;
       }
-      let ms = guard
-        .read_ts
-        .physical_ms
-        .checked_add(READ_RESERVE_MS)
-        .ok_or_else(|| window.invalid("read ceiling overflow"))?;
-      let upper = HlcTs::new(ms, 0);
       // Cancellation or an ambiguous receipt disables further expansion
       // until a new owner has fenced and inherited the durable generation.
       let previous = window.begin_guard_publish(GuardWritePhase::PublishCeiling, "read ceiling")?;
@@ -540,7 +587,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
         flight,
       };
       let next_state = GuardRecord {
-        reserved: upper,
+        reserved: target_upper,
         ..window.guard_record()
       };
       let publish = PublishGuard::new(window, GuardWritePhase::PublishCeiling);
@@ -557,13 +604,13 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
           // The confirmed receipt belongs to this window even if the requesting
           // reader expired during I/O. Only a valid reader may advance served.
           publish.confirm(current);
-          window.reserved.set(upper);
-          match self.validate_read(guard, self.try_current_now_ms()?) {
-            Ok(()) => {
-              window.served.set(window.served.get().max(guard.read_ts));
-              Ok(())
-            }
-            Err(err) => Err(err),
+          window.reserved.set(target_upper);
+          if let Some(g) = guard {
+            self.validate_read(g, self.try_current_now_ms()?).map(|()| {
+              window.served.set(window.served.get().max(g.read_ts));
+            })
+          } else {
+            Ok(())
           }
         }
         Err(err) => {
@@ -575,6 +622,52 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
       drop(flight_guard);
       return result;
     }
+  }
+
+  /// Reserves a fixed timestamp before reading data. Latest reads never close
+  /// time. The caller must still validate the guard before returning the result.
+  /// Concurrent readers on one shard coalesce behind the single durable batch.
+  pub async fn reserve_read(&self, guard: &ReadGuard) -> ShardResult<()> {
+    if self.try_reserve_read_cached(guard)? {
+      return Ok(());
+    }
+    let window = &guard.window;
+    let ms = guard
+      .read_ts
+      .physical_ms
+      .checked_add(READ_RESERVE_MS)
+      .ok_or_else(|| window.invalid("read ceiling overflow"))?;
+    let target_upper = HlcTs::new(ms, 0);
+    self
+      .publish_reserved_ceiling(window, target_upper, Some(guard))
+      .await
+  }
+
+  /// Extends the durable reservation ceiling in the background up to `ceiling_ms`
+  /// without advancing `served_through`.
+  pub async fn prefetch_reserve_read(
+    &self,
+    shard: ShardId,
+    epoch: Epoch,
+    ceiling_ms: u64,
+  ) -> ShardResult<()> {
+    let held_window = self.held_window(shard, epoch);
+    let _clear_guard = held_window.as_deref().map(ReservePrefetchGuard);
+    let now_ms = self.try_current_now_ms()?;
+    let window = self.window_for(shard, epoch, now_ms)?;
+    let max_ceiling_ms = now_ms
+      .checked_add(READ_RESERVE_MS)
+      .ok_or_else(|| window.invalid("read ceiling overflow"))?;
+    if ceiling_ms > max_ceiling_ms {
+      return Err(window.invalid("read ceiling exceeds reserve bound"));
+    }
+    let target_upper = HlcTs::new(ceiling_ms, 0);
+    if target_upper > window.reserved.get() {
+      self
+        .publish_reserved_ceiling(&window, target_upper, None)
+        .await?;
+    }
+    Ok(())
   }
 
   /// Inclusive write exclusion boundary for this shard incarnation.

@@ -55,6 +55,7 @@ pub(crate) struct ReadWindow {
   pub(super) local_pin_map: RefCell<HashMap<u64, HlcTs>>,
   pub(super) member_reports: RefCell<HashMap<CoverageMember, MemberSafeReport>>,
   pub(super) reserve_flight: RefCell<Option<Rc<ReserveFlight>>>,
+  pub(super) reserve_prefetch_queued: Cell<bool>,
   next_id: Cell<u64>,
 }
 
@@ -277,6 +278,7 @@ impl ReadWindow {
       local_pin_map: RefCell::new(HashMap::new()),
       member_reports: RefCell::new(HashMap::new()),
       reserve_flight: RefCell::new(None),
+      reserve_prefetch_queued: Cell::new(false),
       next_id: Cell::new(0),
     };
     let (previous, state) = match obj.get(&window.key).await {

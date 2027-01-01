@@ -400,7 +400,15 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         });
       match checked {
         Ok(base) => base,
-        Err(err) => {
+        Err(mut err) => {
+          if matches!(
+            err,
+            PoolErr::VersionConflict { .. } | PoolErr::Obj(ObjErr::AlreadyExists)
+          ) && let Some(fence) = input.cond.fence.as_ref()
+            && let Err(fence_err) = self.verify_fence_precheck(key, fence).await
+          {
+            err = fence_err;
+          }
           drop(key_guard);
           gc_guard.cancel_tail();
           if new_chunk_cnt > 0 {

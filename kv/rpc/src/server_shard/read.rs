@@ -4,7 +4,7 @@
 use std::{rc::Rc, time::Duration};
 
 use anydb_kv_lsm::{LsmEngine, ReadSpan};
-use anydb_kv_shard::{ReadGuard, ReadProtectionKind, ReaderRegReq, ShardErr};
+use anydb_kv_shard::{READ_RESERVE_MS, ReadGuard, ReadProtectionKind, ReaderRegReq, ShardErr};
 use anydb_kv_txn::{ScanProjection, ScanWindow, scan_shard_mvcc_window};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::{Epoch, ShardId};
@@ -110,6 +110,25 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
         .try_reserve_read_cached(&guard)
         .map_err(|err| self.map_guard_err(shard, ctx, err))?
       {
+        if self.mgr.try_claim_reserve_prefetch(&guard) {
+          let ceiling_ms = self
+            .live_now_ms()
+            .ok()
+            .and_then(|ms| ms.checked_add(READ_RESERVE_MS));
+          if let Some(ceiling_ms) = ceiling_ms {
+            let mgr = Rc::clone(&self.mgr);
+            let epoch = guard.epoch();
+            if let Ok(handle) = try_spawn_local(async move {
+              let _ = mgr.prefetch_reserve_read(shard, epoch, ceiling_ms).await;
+            }) {
+              handle.detach();
+            } else {
+              self.mgr.clear_reserve_prefetch_queued(&guard);
+            }
+          } else {
+            self.mgr.clear_reserve_prefetch_queued(&guard);
+          }
+        }
         return Ok(guard);
       }
       // Shield `reserve_read` on the single-core executor so RPC stream cancellation

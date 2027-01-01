@@ -9,12 +9,13 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::Epoch;
 use hio_exec::now_instant;
+use hio_sync::KeySlotGuard;
 use ihash::hash64;
 
 use super::tail::{TailHandoffReq, settle_write_quorum_outcome};
 use crate::{
   catalog::{make_chunk_shard_key, obj_entry_key},
-  cluster::PoolCluster,
+  cluster::{PoolCluster, WriteTarget},
   commit::CatalogBase,
   error::{PoolErr, PoolResult},
   hedged::{TailCancelToken, WriteQuorumCfg, join_writes_quorum_with_tail},
@@ -29,6 +30,14 @@ pub(super) struct ShardDispatchBatch {
   pub(super) chunk_idx: usize,
   pub(super) shard_li: Vec<Vec<u8>>,
   pub(super) shard_cond: PutCond,
+}
+
+pub(crate) struct PreparedInlineWrite {
+  epoch: Epoch,
+  base: CatalogBase,
+  slot: KeySlotGuard,
+  target: WriteTarget,
+  new_ver: u64,
 }
 
 pub(crate) fn shard_len_within_small_limit(codec: &PoolCodec, len: usize) -> bool {
@@ -121,7 +130,11 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       .await
   }
 
-  async fn verify_fence_precheck(&self, key: &ObjKey, fence: &FenceReq) -> PoolResult<()> {
+  pub(crate) async fn verify_fence_precheck(
+    &self,
+    key: &ObjKey,
+    fence: &FenceReq,
+  ) -> PoolResult<()> {
     let meta = self.state.borrow().meta_store.clone();
     let ekey = obj_entry_key(key)?;
     // Probe `meta_store` with `IfVersion(0)` so stale epochs fail before writing EC shards,
@@ -136,6 +149,62 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       )
       .await?;
     Ok(())
+  }
+
+  async fn select_target_with_topo_sync(&self, tier: Option<&str>) -> PoolResult<WriteTarget> {
+    match self.select_target(tier) {
+      Ok(target) => Ok(target),
+      Err(
+        err @ (PoolErr::UnknownPool(_)
+        | PoolErr::NoActivePool
+        | PoolErr::NoWritablePool
+        | PoolErr::NoMatchingTier(_)),
+      ) => {
+        if self.sync_persisted_topo_if_configured().await?.is_some() {
+          self.select_target(tier)
+        } else {
+          Err(err)
+        }
+      }
+      Err(err) => Err(err),
+    }
+  }
+
+  /// Prepares an inline catalog-only write, skipping the EC precheck round-trip
+  /// and shard drive selection because `commit_cas_entry` passes `cond.fence`
+  /// directly into `meta.put` with zero EC chunks.
+  async fn prepare_inline_cas_write(
+    &self,
+    key: &ObjKey,
+    cond: &PutCond,
+  ) -> PoolResult<PreparedInlineWrite> {
+    let epoch = cond.fence.as_ref().map_or(Epoch(0), |f| f.epoch);
+    // Register before the first read, without holding the lock during metadata I/O.
+    let slot = self
+      .state
+      .borrow()
+      .key_locks
+      .slot(Rc::<str>::from(key.as_str()));
+    let existing = self.load_latest_entry_with_meta_ver(key).await?;
+    let base = match CatalogBase::new(existing, cond.match_cond) {
+      Ok(base) => base,
+      Err(err @ (PoolErr::VersionConflict { .. } | PoolErr::Obj(ObjErr::AlreadyExists))) => {
+        if let Some(fence) = cond.fence.as_ref() {
+          self.verify_fence_precheck(key, fence).await?;
+        }
+        return Err(err);
+      }
+      Err(err) => return Err(err),
+    };
+    let target = self.select_target_with_topo_sync(None).await?;
+    let new_ver = self.allocate_version(base.version).await?;
+    Ok(PreparedInlineWrite {
+      epoch,
+      base,
+      slot,
+      target,
+      new_ver,
+    })
   }
 
   pub(crate) async fn prepare_cas_write(
@@ -159,22 +228,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       .slot(Rc::<str>::from(key.as_str()));
     let existing = self.load_latest_entry_with_meta_ver(key).await?;
     let base = CatalogBase::new(existing, cond.match_cond)?;
-    let target = match self.select_target(tier) {
-      Ok(target) => target,
-      Err(
-        err @ (PoolErr::UnknownPool(_)
-        | PoolErr::NoActivePool
-        | PoolErr::NoWritablePool
-        | PoolErr::NoMatchingTier(_)),
-      ) => {
-        if self.sync_persisted_topo_if_configured().await?.is_some() {
-          self.select_target(tier)?
-        } else {
-          return Err(err);
-        }
-      }
-      Err(err) => return Err(err),
-    };
+    let target = self.select_target_with_topo_sync(tier).await?;
     let (fault_budget, meta_fault_tolerance, domain_li) = {
       let st = self.state.borrow();
       let set = &st.pool_li[target.pool_idx].set_li[target.set_idx];
@@ -420,7 +474,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
     }
     let alg = self.state.borrow().cfg.checksum_alg;
     let checksum = Checksum::compute(alg, data);
-    let prep = self.prepare_cas_write(key, &cond, None).await?;
+    let prep = self.prepare_inline_cas_write(key, &cond).await?;
     let etag = hash64(data) ^ prep.new_ver;
     let obj_high_entropy = cond.high_entropy_hint;
     let gc_guard = self.new_noop_gc_guard(key);

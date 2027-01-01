@@ -1,7 +1,11 @@
 //! PF2_13 regression tests: pre-shard epoch fence precheck rejects stale writers
 //! before writing EC data shards, leaving zero orphan shard writes on drives.
 
-use core::future::Future;
+use core::{
+  future::{Future, poll_fn},
+  pin::pin,
+  task::{Poll, Waker},
+};
 use std::{
   cell::{Cell, RefCell},
   rc::Rc,
@@ -107,9 +111,24 @@ struct SpyMeta {
   inner: MemObjStore,
   fence_before_head_obj: FenceHook,
   fail_next_delete: Rc<Cell<bool>>,
+  delete_cnt: Rc<Cell<usize>>,
+  pause_next_obj_put: Rc<Cell<bool>>,
+  obj_put_released: Rc<Cell<bool>>,
+  obj_put_waker: Rc<RefCell<Option<Waker>>>,
 }
 
 impl SpyMeta {
+  fn reset_delete_cnt(&self) {
+    self.delete_cnt.set(0);
+  }
+
+  fn release_obj_put(&self) {
+    self.obj_put_released.set(true);
+    if let Some(w) = self.obj_put_waker.borrow_mut().take() {
+      w.wake();
+    }
+  }
+
   async fn count_prefix(&self, prefix: &str) -> usize {
     self
       .inner
@@ -131,6 +150,17 @@ impl ObjStore for SpyMeta {
     if let Some((scope, next_ep)) = taken {
       let _ = self.inner.fence_epoch(&scope, next_ep).await;
     }
+    if key.as_str().starts_with("sys/pool/obj/") && self.pause_next_obj_put.replace(false) {
+      poll_fn(|cx| {
+        if self.obj_put_released.get() {
+          Poll::Ready(())
+        } else {
+          *self.obj_put_waker.borrow_mut() = Some(cx.waker().clone());
+          Poll::Pending
+        }
+      })
+      .await;
+    }
     self.inner.put(key, data, cond).await
   }
 
@@ -147,6 +177,7 @@ impl ObjStore for SpyMeta {
   }
 
   async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.delete_cnt.set(self.delete_cnt.get() + 1);
     if self.fail_next_delete.replace(false) {
       return Err(ObjErr::Backend("injected meta delete error".into()));
     }
@@ -458,4 +489,173 @@ async fn pf2_13_concurrent_fence_advance_and_precheck_error_propagation() {
   assert!(total_drive_shards(&drives).await > 0);
   cluster.run_gc_pass(64).await.unwrap();
   assert_eq!(total_drive_shards(&drives).await, 0);
+}
+
+#[hio::test]
+async fn pf2_13_put_inline_fence_priority_and_zero_precheck() {
+  let (cluster, drives, meta) = make_cluster().await;
+  let live_key = ObjKey::parse("pf2_13/inline-live.bin").unwrap();
+  let new_key = ObjKey::parse("pf2_13/inline-new.bin").unwrap();
+  let race_key = ObjKey::parse("pf2_13/inline-race.bin").unwrap();
+
+  cluster
+    .fence_epoch_async("scope-inline", Epoch(2))
+    .await
+    .unwrap();
+  meta.reset_delete_cnt();
+  reset_drive_writes(&drives);
+
+  // Normal non-conflicting put_inline succeeds with zero precheck deletes and zero drive writes.
+  let m1 = cluster
+    .put_inline(
+      &live_key,
+      b"v1",
+      PutCond::if_absent().with_fence("scope-inline", Epoch(2)),
+    )
+    .await
+    .unwrap();
+  let m2 = cluster
+    .put_inline(
+      &live_key,
+      b"v2",
+      PutCond::if_version(m1.version).with_fence("scope-inline", Epoch(2)),
+    )
+    .await
+    .unwrap();
+  assert_eq!(meta.delete_cnt.get(), 0);
+  assert_eq!(total_drive_writes(&drives), 0);
+
+  // Advance fence epoch from 2 -> 5.
+  cluster
+    .fence_epoch_async("scope-inline", Epoch(5))
+    .await
+    .unwrap();
+
+  // Brand-new key with stale fence fails via meta.put directly (zero precheck deletes).
+  let err_new = cluster
+    .put_inline(
+      &new_key,
+      b"stale",
+      PutCond::if_absent().with_fence("scope-inline", Epoch(4)),
+    )
+    .await
+    .unwrap_err();
+  assert!(matches!(
+    err_new,
+    PoolErr::Obj(ObjErr::StaleEpoch {
+      expected: Epoch(5),
+      actual: Epoch(4),
+    })
+  ));
+  assert_eq!(meta.delete_cnt.get(), 0);
+
+  // Stale fence + IfAbsent conflict on existing key must prioritize StaleEpoch over AlreadyExists.
+  let err_if_absent = cluster
+    .put_inline(
+      &live_key,
+      b"stale-absent",
+      PutCond::if_absent().with_fence("scope-inline", Epoch(4)),
+    )
+    .await
+    .unwrap_err();
+  assert!(matches!(
+    err_if_absent,
+    PoolErr::Obj(ObjErr::StaleEpoch {
+      expected: Epoch(5),
+      actual: Epoch(4),
+    })
+  ));
+  assert_eq!(meta.delete_cnt.get(), 1);
+
+  // Stale fence + IfVersion conflict on existing key must prioritize StaleEpoch over VersionConflict.
+  let err_if_ver = cluster
+    .put_inline(
+      &live_key,
+      b"stale-ver",
+      PutCond::if_version(999).with_fence("scope-inline", Epoch(4)),
+    )
+    .await
+    .unwrap_err();
+  assert!(matches!(
+    err_if_ver,
+    PoolErr::Obj(ObjErr::StaleEpoch {
+      expected: Epoch(5),
+      actual: Epoch(4),
+    })
+  ));
+  assert_eq!(meta.delete_cnt.get(), 2);
+
+  // Current fence + match conflicts still surface AlreadyExists and VersionConflict.
+  let err_exists = cluster
+    .put_inline(
+      &live_key,
+      b"curr-absent",
+      PutCond::if_absent().with_fence("scope-inline", Epoch(5)),
+    )
+    .await
+    .unwrap_err();
+  assert!(matches!(err_exists, PoolErr::Obj(ObjErr::AlreadyExists)));
+  let err_conflict = cluster
+    .put_inline(
+      &live_key,
+      b"curr-ver",
+      PutCond::if_version(999).with_fence("scope-inline", Epoch(5)),
+    )
+    .await
+    .unwrap_err();
+  assert!(matches!(
+    err_conflict,
+    PoolErr::VersionConflict {
+      expected: 999,
+      actual,
+    } if actual == m2.version
+  ));
+  assert_eq!(cluster.get_ec(&live_key).await.unwrap(), b"v2");
+
+  // Concurrent put_inline hitting commit_cas_entry reused=true conflict also prioritizes StaleEpoch.
+  cluster
+    .fence_epoch_async("scope-inline-race", Epoch(2))
+    .await
+    .unwrap();
+  meta.pause_next_obj_put.set(true);
+  let mut fut1 = pin!(cluster.put_inline(
+    &race_key,
+    b"first",
+    PutCond::if_absent().with_fence("scope-inline-race", Epoch(2)),
+  ));
+  poll_fn(|cx| {
+    assert!(fut1.as_mut().poll(cx).is_pending());
+    Poll::Ready(())
+  })
+  .await;
+
+  let mut fut2 = pin!(cluster.put_inline(
+    &race_key,
+    b"second",
+    PutCond::if_absent().with_fence("scope-inline-race", Epoch(2)),
+  ));
+  poll_fn(|cx| {
+    assert!(fut2.as_mut().poll(cx).is_pending());
+    Poll::Ready(())
+  })
+  .await;
+
+  meta.release_obj_put();
+  fut1.await.unwrap();
+  cluster
+    .fence_epoch_async("scope-inline-race", Epoch(5))
+    .await
+    .unwrap();
+  let race_err = fut2.await.unwrap_err();
+  assert!(matches!(
+    race_err,
+    PoolErr::Obj(ObjErr::StaleEpoch {
+      expected: Epoch(5),
+      actual: Epoch(2),
+    })
+  ));
+  assert_eq!(cluster.get_ec(&race_key).await.unwrap(), b"first");
+  assert_eq!(total_drive_writes(&drives), 0);
+  assert_eq!(meta.count_prefix("sys/pool/gc/").await, 0);
+  assert_eq!(meta.count_prefix("sys/pool/handoff/").await, 0);
 }
