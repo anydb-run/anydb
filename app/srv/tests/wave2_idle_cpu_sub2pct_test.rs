@@ -144,9 +144,10 @@ fn witness_boots_with_quiet_default_timing_and_best_effort_nocow_wal() -> TestRe
     assert_eq!(st.self_id, 1);
 
     stop.trigger();
-    timeout(Duration::from_secs(5), handle.join())
+    let res = timeout(Duration::from_secs(5), handle)
       .await
       .map_err(|_| "witness shutdown timed out")??;
+    res?;
     Ok::<(), Box<dyn CoreError>>(())
   }))?;
 

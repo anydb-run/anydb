@@ -32,7 +32,7 @@ use anydb_spi_cluster::{
   ProposalTicket, Slot,
 };
 use anydb_spi_kv::{
-  KeyRange, KvBatch, KvErr, KvStore, KvTxn, ScanStatus, ShardFence, WriteCond, WriteItem, WriteOp,
+  KeyRange, KvBatch, KvErr, KvStore, KvTxn, ScanStatus, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_type::{COLOCATION_KEY_TAG, DeadlineMs, NetClass, NodeId, PlaneMask, ShardId};
 use anydb_srv::server::{
@@ -45,7 +45,6 @@ use hio::{JoinHandle, PlatDriver, current_driver, current_net_core, spawn_local}
 use hio_cache::{HybridCfg, RegionCfg};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::RpcClient;
-use hlc_clock::HlcTs;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type LeaseCli = ShardLeaseClient<NodeObjStore, PlatDriver, HybridCache<PlatDriver>, PumpDriver>;
@@ -302,6 +301,22 @@ impl BypassEnv {
     }
     Err("no key found for shard".into())
   }
+
+  fn find_colocated_range_for_shard(&self, shard: ShardId) -> TestResult<(Vec<u8>, Vec<u8>)> {
+    let now_ms = self.mgr1.try_current_now_ms()?;
+    for tag in 0..=u8::MAX {
+      let start = vec![COLOCATION_KEY_TAG, 1, tag, 0x01];
+      let end = vec![COLOCATION_KEY_TAG, 1, tag, 0x09];
+      if self
+        .client
+        .route_key(&start, now_ms)
+        .is_ok_and(|t| t.shard == shard)
+      {
+        return Ok((start, end));
+      }
+    }
+    Err("no colocated key found for shard".into())
+  }
 }
 
 #[hio::test]
@@ -413,27 +428,66 @@ async fn wave2_local_primary_bypass_reads_prewrite_checks_and_mvcc_visibility() 
   assert_eq!(env.client.remote_rpc_cnt(), rpc_before);
   assert!(env.client.local_hit_cnt() >= local_before + 4);
 
-  // 3. Single-shard unpinned latest scan / scan_into hit direct bypass with 0 RPCs.
+  // 3. Single-shard unpinned latest scan / scan_into hit direct bypass with 0 RPCs,
+  //    while unbounded non-colocated scan fans out across local + remote shards.
+  let (k_coloc, k_coloc_end) = env.find_colocated_range_for_shard(LOCAL_SHARD_A)?;
+  let _ = env
+    .backend
+    .write_batch(
+      &[f0],
+      &[WriteItem {
+        key: k_coloc.clone(),
+        op: WriteOp::Put(b"v2-coloc".to_vec()),
+        cond: WriteCond::None,
+      }],
+      None,
+    )
+    .await?;
+
   let rpc_before = env.client.remote_rpc_cnt();
   let local_before = env.client.local_hit_cnt();
   let scanned = env
     .backend
-    .scan(&KeyRange::forward(&k0, &[], 8), None, None)
+    .scan(
+      &KeyRange::forward(k_coloc.as_slice(), k_coloc_end.as_slice(), 8),
+      None,
+      None,
+    )
     .await?;
-  assert!(scanned.iter().any(|p| p.key == k0 && p.val == b"v2-k0"));
+  assert_eq!(scanned.len(), 1);
+  assert_eq!(scanned[0].key, k_coloc);
+  assert_eq!(scanned[0].val, b"v2-coloc");
   let mut batch = KvBatch::new();
   let status = env
     .backend
-    .scan_into(&KeyRange::forward(&k0, &[], 8), None, &mut batch, None)
+    .scan_into(
+      &KeyRange::forward(k_coloc.as_slice(), k_coloc_end.as_slice(), 8),
+      None,
+      &mut batch,
+      None,
+    )
     .await?;
   assert_eq!(status, ScanStatus::Exhausted);
+  assert_eq!(batch.len(), 1);
   assert!(
     batch
       .iter()
-      .any(|(k, v)| k == k0.as_slice() && v == b"v2-k0")
+      .any(|(k, v)| k == k_coloc.as_slice() && v == b"v2-coloc")
   );
   assert_eq!(env.client.remote_rpc_cnt(), rpc_before);
   assert_eq!(env.client.local_hit_cnt(), local_before + 2);
+
+  let rpc_before = env.client.remote_rpc_cnt();
+  let local_before = env.client.local_hit_cnt();
+  let all_scanned = env
+    .backend
+    .scan(&KeyRange::forward(k0.as_slice(), [], 8), None, None)
+    .await?;
+  assert!(all_scanned.iter().any(|p| p.key == k0 && p.val == b"v2-k0"));
+  assert!(all_scanned.iter().any(|p| p.key == k1 && p.val == b"v2-k1"));
+  assert!(all_scanned.iter().any(|p| p.key == k2 && p.val == b"v2-k2"));
+  assert_eq!(env.client.remote_rpc_cnt(), rpc_before + 1);
+  assert!(env.client.local_hit_cnt() >= local_before + 2);
 
   // 4. Historical leased point/batch reads and transaction pre-write checks on local primary
   //    stay 100% consistent with staged writes and execute with 0 RPCs.
