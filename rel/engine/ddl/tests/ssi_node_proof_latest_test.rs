@@ -293,7 +293,7 @@ fn ssi_gc_bound_scans_node_proof_at_latest_without_txn_scans() -> TestResult {
   rt.block_on(Box::pin(async {
     let cluster = MockKvCluster::new();
     cluster.store().set_clock(HlcTs::new(BASE_CLOCK_MS, 0));
-    let codec = cluster.codec("ssi_latest")?;
+    let codec = cluster.register_keyspace("ssi_latest")?;
     let ks = codec.id().get();
     let raw = cluster.scoped(codec);
     let (spy, m) = SpySsiStore::new(raw);
