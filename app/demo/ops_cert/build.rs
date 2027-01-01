@@ -20,6 +20,12 @@ fn main() -> Result<()> {
   writeln!(out, "cargo:rerun-if-changed=build.rs")?;
   let target_os = env::var_os("CARGO_CFG_TARGET_OS");
   let target_os = target_os.as_deref();
+  if env::var_os("CARGO_FEATURE_WORKER_WORKERD").is_some() && target_os == Some(OsStr::new("linux"))
+  {
+    // Bazel's `anydb_workerd_static` embeds Rust `std` (`rust_eh_personality`), and
+    // Cargo does not propagate `rustc-link-arg` from dependency build scripts.
+    writeln!(out, "cargo:rustc-link-arg=-Wl,--allow-multiple-definition")?;
+  }
   if env::var_os("CARGO_FEATURE_WORKER_WORKERD").is_some() && target_os == Some(OsStr::new("macos"))
   {
     writeln!(out, "cargo:rustc-link-lib=c++")?;
