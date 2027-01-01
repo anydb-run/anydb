@@ -18,7 +18,7 @@ use super::S3Handoff;
 use super::{
   ModuleServiceMask,
   coord::{ControlChannels, CoreCoordRoute},
-  kv_gate::{CoreBootCtx, KvBootstrapArgs, KvHandle, MeshHandle, ServicePreload, broadcast_boot},
+  kv_gate::{CoreBootCtx, KvBootstrapArgs, MeshHandle, ServicePreload, broadcast_boot},
 };
 #[cfg(feature = "worker_workerd")]
 use crate::admin::http::{DeployRx, deploy_channel};
@@ -43,7 +43,7 @@ use crate::{
   RuntimeMetric,
   admin::http::{AdminAuthPlaneSlot, AdminState},
   config::DaemonCfg,
-  error::{Error, Result},
+  error::Error,
   reload::{ReloadHandle, arm_reload_watcher, spawn_core_drain_agent},
   role::{RawDevCache, ResolvedRoles},
   server::{
@@ -210,46 +210,54 @@ pub(super) async fn drive_generic_core(
   #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
   let mut worker_secret_rx = None;
   let mut deploy_handle = None;
-  let mut auth_plane_slot: Option<AdminAuthPlaneSlot> = None;
-  let mut reload_handle: Option<ReloadHandle> = if ctx.core_idx == 0 {
-    spawn_signal_fanout(stop.clone(), signal_tx_li.clone());
-    let handle = arm_reload_watcher(
-      stop.clone(),
-      signal_tx_li.clone(),
-      drain_tx_li,
-      Duration::from_millis(worker_cfg.shutdown_grace_ms),
-      reexec,
-      Some(Rc::clone(boot.stat_li())),
-    );
-    let admin_state = AdminState::new(boot.snapshot(node_id, 0), None, None, Some(stat_rx))
-      .with_boot_ready(Rc::clone(&service_ready));
-    #[cfg(any(
-      feature = "role-sql",
-      feature = "role-kv",
-      feature = "role-s3",
-      feature = "role-worker",
-      feature = "role-cron",
-      feature = "dns",
-      feature = "mail_send"
-    ))]
-    let () = {
-      auth_plane_slot = Some(admin_state.auth_plane_slot());
+  let (mut reload_handle, auth_plane_slot): (Option<ReloadHandle>, Option<AdminAuthPlaneSlot>) =
+    if ctx.core_idx == 0 {
+      spawn_signal_fanout(stop.clone(), signal_tx_li.clone());
+      let handle = arm_reload_watcher(
+        stop.clone(),
+        signal_tx_li.clone(),
+        drain_tx_li,
+        Duration::from_millis(worker_cfg.shutdown_grace_ms),
+        reexec,
+        Some(Rc::clone(boot.stat_li())),
+      );
+      let admin_state = AdminState::new(boot.snapshot(node_id, 0), None, None, Some(stat_rx))
+        .with_boot_ready(Rc::clone(&service_ready));
+      #[cfg(any(
+        feature = "role-sql",
+        feature = "role-kv",
+        feature = "role-s3",
+        feature = "role-worker",
+        feature = "role-cron",
+        feature = "dns",
+        feature = "mail_send"
+      ))]
+      let slot = Some(admin_state.auth_plane_slot());
+      #[cfg(not(any(
+        feature = "role-sql",
+        feature = "role-kv",
+        feature = "role-s3",
+        feature = "role-worker",
+        feature = "role-cron",
+        feature = "dns",
+        feature = "mail_send"
+      )))]
+      let slot = None;
+      let admin_state = mesh.attach_witness(admin_state, roles);
+      #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
+      let admin_state = {
+        let (tx, rx) = worker_secret_channel();
+        worker_secret_rx = Some(rx);
+        admin_state.with_worker_secret(tx)
+      };
+      let (admin_state, deploy) = AdminDeployHandle::attach(admin_state, roles);
+      deploy_handle = Some(deploy);
+      boot.spawn_admin(worker_cfg.admin_listen, admin_state);
+      (Some(handle), slot)
+    } else {
+      drop(stat_rx);
+      (None, None)
     };
-    let admin_state = mesh.attach_witness(admin_state, roles);
-    #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
-    let admin_state = {
-      let (tx, rx) = worker_secret_channel();
-      worker_secret_rx = Some(rx);
-      admin_state.with_worker_secret(tx)
-    };
-    let (admin_state, deploy) = AdminDeployHandle::attach(admin_state, roles);
-    deploy_handle = Some(deploy);
-    boot.spawn_admin(worker_cfg.admin_listen, admin_state);
-    Some(handle)
-  } else {
-    drop(stat_rx);
-    None
-  };
   let drain_gate = reload_handle
     .as_ref()
     .map(|rh| rh.gate().clone())

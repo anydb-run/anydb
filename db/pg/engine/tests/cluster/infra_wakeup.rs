@@ -524,7 +524,9 @@ fn node_lease_invalidation_does_not_block_unsubscribed_worker_control_ts() -> Te
         &stop_rx,
         &source_rx,
         TopologyHooks::new(
-          move |core, engine: Rc<EngineCtx<SharedMockClient, MockTenantPlane>>, mut inv| {
+          move |core,
+                engine: Rc<EngineCtx<SharedMockClient, MockTenantPlane>>,
+                mut inv: InvalidationRx| {
             let hand_rx = hand_rx.clone();
             let check_client = check_client.clone();
             async move {
@@ -539,7 +541,7 @@ fn node_lease_invalidation_does_not_block_unsubscribed_worker_control_ts() -> Te
                 .ensure_org_dbs_loaded(OrgId::new(10), TimeoutBudget::empty())
                 .await
                 .map_err(|err| err.to_string())?;
-              write_marker(engine.kv_backend(), b"__test_core1_ready").await?;
+              write_marker(&engine.kv_backend(), b"__test_core1_ready").await?;
               timeout(Duration::from_secs(2), async {
                 loop {
                   let ev = inv.recv().await.map_err(|err| err.to_string())?;
@@ -552,7 +554,7 @@ fn node_lease_invalidation_does_not_block_unsubscribed_worker_control_ts() -> Te
               })
               .await
               .map_err(|_| String::from("timed out waiting for NodeLease invalidation"))??;
-              write_marker(engine.kv_backend(), b"__test_emit_ddl").await?;
+              write_marker(&engine.kv_backend(), b"__test_emit_ddl").await?;
               timeout(Duration::from_secs(2), async {
                 loop {
                   let ev = inv.recv().await.map_err(|err| err.to_string())?;
