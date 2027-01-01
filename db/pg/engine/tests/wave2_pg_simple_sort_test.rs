@@ -302,8 +302,11 @@ fn simple_single_parse_weak_lock_skip_and_fallback_semantics() -> TestResult {
       }
     }
 
-    // Syntax-error fragments after a semicolon must not be dropped as trivia and must error 42601.
+    // Syntax-error fragments and unterminated block comments must not be dropped as trivia and must error 42601.
     for bad_sql in [
+      "/* unterminated",
+      "SELECT /* unterminated",
+      "SELECT 1; /* unterminated",
       "SELECT 1; SELECT 'unterminated",
       "SELECT 1; SELECT /* unterminated",
     ] {

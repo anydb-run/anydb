@@ -4,7 +4,7 @@ use anydb_pg_parser::{
   AstArena, Distinct, Expr, Literal, Node, NodeList, SetExpr, Stmt, StmtId, TransactionKind,
 };
 use anydb_plan::{PlanIr, StmtKind};
-use pg_sql_lex::{Lexer, TokenKind};
+use pg_sql_lex::{ErrorKind, Lexer, TokenKind};
 
 use super::*;
 
@@ -13,9 +13,42 @@ mod read_only;
 use read_only::explain_analyzes;
 pub(super) use read_only::{ReadOnlyViolation, ast_read_only_violation, plan_read_only_violation};
 
+fn has_unterminated_block_comment(sql: &str) -> bool {
+  if !sql.contains("/*") {
+    return false;
+  }
+  let mut lexer = Lexer::new(sql);
+  loop {
+    match lexer.next_token() {
+      Ok(token) if matches!(token.kind, TokenKind::Eof) => return false,
+      Ok(_) => {}
+      Err(err) => {
+        if err.kind == ErrorKind::Limit
+          || (err.kind == ErrorKind::Unterminated && err.message.contains("/*"))
+        {
+          return true;
+        }
+        let pos = err.pos as usize;
+        if err.kind == ErrorKind::Syntax && pos < sql.len() {
+          let ch_len = sql[pos..].chars().next().map_or(1, char::len_utf8);
+          lexer = Lexer::at(sql, pos + ch_len);
+          continue;
+        }
+        return false;
+      }
+    }
+  }
+}
+
 /// Strips SQL line comments (`--`) and nested block comments (`/* ... */`)
 /// while preserving `'...'`, `"..."` and `$tag$...$tag$` literals intact.
+///
+/// Unterminated block comments are preserved untouched so downstream parsing
+/// surfaces the PostgreSQL `42601` syntax error rather than dropping them.
 pub(super) fn strip_comment(sql: &str) -> Cow<'_, str> {
+  if has_unterminated_block_comment(sql) {
+    return Cow::Borrowed(sql);
+  }
   anydb_pg_parser::strip_sql_comments(sql)
 }
 

@@ -378,7 +378,7 @@ fn validate_pk_sort_keys(
   ctx: &PkSortCheckCtx<'_>,
   key_li: &[SortKey],
   project_item_li: Option<&[ProjectItem]>,
-) -> Option<bool> {
+) -> Option<(usize, bool)> {
   if key_li.is_empty() || key_li.len() > ctx.pk_li.len() {
     return None;
   }
@@ -425,7 +425,7 @@ fn validate_pk_sort_keys(
   {
     return None;
   }
-  first_desc
+  first_desc.map(|desc| (sort_col_li.len(), desc))
 }
 
 pub(super) fn resolve_point_probe<'a>(
@@ -633,11 +633,8 @@ impl PointSelectFastPlan {
     {
       return None;
     }
-    if outer_sort_keys.is_some() && inner_limit.is_some() {
-      return None;
-    }
     let pk_li = pk_col_li(meta);
-    let outer_sort_desc = match outer_sort_keys {
+    let outer_sort = match outer_sort_keys {
       Some(range) => {
         let pk_li = pk_li?;
         let key_slice = plan
@@ -654,7 +651,7 @@ impl PointSelectFastPlan {
       }
       None => None,
     };
-    let inner_sort_desc = match inner_sort_keys {
+    let inner_sort = match inner_sort_keys {
       Some(range) => {
         let pk_li = pk_li?;
         let key_slice = plan
@@ -671,14 +668,25 @@ impl PointSelectFastPlan {
       }
       None => None,
     };
-    let pk_sort_desc = match (outer_sort_desc, inner_sort_desc) {
-      (Some(outer), Some(inner)) => {
+    // An inner LIMIT below an outer SORT is only equivalent to sorting before
+    // limiting when the inner side carries a matching-or-finer PK SORT.
+    if let Some((outer_len, outer_desc)) = outer_sort
+      && inner_limit.is_some()
+      && !matches!(
+        inner_sort,
+        Some((inner_len, inner_desc)) if inner_desc == outer_desc && inner_len >= outer_len
+      )
+    {
+      return None;
+    }
+    let pk_sort_desc = match (outer_sort, inner_sort) {
+      (Some((_, outer)), Some((_, inner))) => {
         if outer != inner {
           return None;
         }
         Some(outer)
       }
-      (Some(desc), None) | (None, Some(desc)) => Some(desc),
+      (Some((_, desc)), None) | (None, Some((_, desc))) => Some(desc),
       (None, None) => None,
     };
     let has_pk = pk_li.is_some();
