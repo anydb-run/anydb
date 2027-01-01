@@ -46,20 +46,21 @@ impl<
     let init = StreamPutInit::new(ok.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
 
     if declared_len.is_some_and(|d| d <= DEFAULT_CHUNK_BYTE as u64) {
-      let coalescer_cell = RefCell::new(PlainChunkCoalescer::new(
+      let coalescer_cell = RefCell::new(Some(PlainChunkCoalescer::new(
         head_buf,
         payload,
         digest_acc,
         declared_len,
-      ));
+      )));
       let err_cell: RefCell<Option<S3Error>> = RefCell::new(None);
       let put_res = self
         .obj
         .put_stream(init, || async {
-          let res = {
-            let mut co = coalescer_cell.borrow_mut();
-            co.next_chunk().await
+          let Some(mut co) = coalescer_cell.borrow_mut().take() else {
+            return Err(ObjErr::Cancelled);
           };
+          let res = co.next_chunk().await;
+          *coalescer_cell.borrow_mut() = Some(co);
           match res {
             Ok(chunk) => Ok(chunk),
             Err(err) => {
@@ -73,7 +74,10 @@ impl<
         return Err(err);
       }
       let meta = put_res?;
-      let stats = coalescer_cell.into_inner().finish()?;
+      let stats = coalescer_cell
+        .into_inner()
+        .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "missing plain chunk coalescer"))?
+        .finish()?;
       return verify_stream_meta_stats(&meta, stats);
     }
 
@@ -197,28 +201,27 @@ impl PlainChunkCoalescer {
 
   async fn next_chunk(&mut self) -> S3Result<Option<Vec<u8>>> {
     let mut out = Vec::new();
-    while self.head_off < self.head_buf.len() {
+    if self.head_off < self.head_buf.len() {
       if self.head_off == 0 && self.head_buf.len() <= DEFAULT_CHUNK_BYTE {
         out = mem::take(&mut self.head_buf);
         self.account_slice(&out)?;
         if out.len() == DEFAULT_CHUNK_BYTE {
           return Ok(Some(out));
         }
-        break;
+      } else {
+        let end = (self.head_off + DEFAULT_CHUNK_BYTE).min(self.head_buf.len());
+        let piece = self.head_buf[self.head_off..end].to_vec();
+        self.head_off = end;
+        if self.head_off >= self.head_buf.len() {
+          self.head_buf.clear();
+          self.head_off = 0;
+        }
+        self.account_slice(&piece)?;
+        if piece.len() == DEFAULT_CHUNK_BYTE {
+          return Ok(Some(piece));
+        }
+        out = piece;
       }
-      let end = (self.head_off + DEFAULT_CHUNK_BYTE).min(self.head_buf.len());
-      let piece = self.head_buf[self.head_off..end].to_vec();
-      self.head_off = end;
-      if self.head_off >= self.head_buf.len() {
-        self.head_buf.clear();
-        self.head_off = 0;
-      }
-      self.account_slice(&piece)?;
-      if piece.len() == DEFAULT_CHUNK_BYTE {
-        return Ok(Some(piece));
-      }
-      out = piece;
-      break;
     }
 
     if self.eof {

@@ -5,12 +5,12 @@
 //! - SSE-C multipart streaming GET with session-backed lookahead part header prefetch
 
 mod common;
-#[path = "common/gw_base.rs"]
-mod gw_base;
 
 use core::{
   cell::{Cell, RefCell},
+  fmt::Debug,
   future::Future,
+  hint::{black_box, spin_loop},
   str::from_utf8,
   time::Duration,
 };
@@ -32,10 +32,21 @@ use anydb_spi_obj::{
 use anydb_spi_type::{EngineMask, Epoch};
 use anydb_tenant::TenantPlane;
 use common::{send_signed, setup_tenant_owner, write_all, xml_tag};
-use gw_base::ok_or_fail;
 use hio::{Runtime, current_net_core, spawn_local, tcp::TcpStream, time::sleep};
 use hio_trait::AsyncReadRent;
 use sha2::{Digest, Sha256};
+
+fn ok_or_fail<T, E: Debug>(res: Result<T, E>, msg: &str) -> T {
+  match res {
+    Ok(val) => val,
+    Err(err) => {
+      assert!(black_box(false), "{msg}: {err:?}");
+      loop {
+        spin_loop();
+      }
+    }
+  }
+}
 
 #[derive(Clone)]
 struct LargeObjProbeStore {
