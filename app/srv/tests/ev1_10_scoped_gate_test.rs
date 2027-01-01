@@ -67,6 +67,18 @@ fn assert_obj_blocked(err: WorkerErr, needle: &str) {
   }
 }
 
+fn assert_obj_read_only(err: WorkerErr, needle: &str) {
+  match err {
+    WorkerErr::EgressDenied(msg) => {
+      assert!(
+        msg.contains(needle),
+        "expected egress denied error containing `{needle}`, got `{msg}`"
+      );
+    }
+    other => panic!("expected WorkerErr::EgressDenied containing `{needle}`, got {other:?}"),
+  }
+}
+
 #[test]
 fn ev1_10_s3_scoped_gate_enforces_readonly_mask_freeze_and_meters_usage() {
   Runtime::new().expect("runtime").block_on(Box::pin(async {
@@ -193,13 +205,13 @@ fn ev1_10_s3_scoped_gate_enforces_readonly_mask_freeze_and_meters_usage() {
       3
     );
 
-    assert_obj_blocked(
+    assert_obj_read_only(
       ro.put("blocked", b"x", ObjPutOpt::default())
         .await
         .expect_err("ro put"),
       "read-only",
     );
-    assert_obj_blocked(
+    assert_obj_read_only(
       ro.put_ex("blocked", b"x", ObjPutExOpt::default())
         .await
         .expect_err("ro put_ex"),
@@ -209,13 +221,13 @@ fn ev1_10_s3_scoped_gate_enforces_readonly_mask_freeze_and_meters_usage() {
       chunk_li: vec![b"x".to_vec()],
       idx: 0,
     };
-    assert_obj_blocked(
+    assert_obj_read_only(
       ro.put_stream("blocked", ObjPutExOpt::default(), &mut ro_chunks)
         .await
         .expect_err("ro put_stream"),
       "read-only",
     );
-    assert_obj_blocked(
+    assert_obj_read_only(
       ro.delete_batch(&["k1"]).await.expect_err("ro delete_batch"),
       "read-only",
     );

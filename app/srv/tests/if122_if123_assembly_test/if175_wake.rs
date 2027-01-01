@@ -520,7 +520,8 @@ fn if175_local_kv_obj_worker_handoff_zero_old_claims_and_reacquire_wakes() -> Te
 
       let (kv1, obj1, admin1, stop1, h1, tok1) = try_start_node(cfg1)?;
 
-      let mut cfg2 = node_cfg(&dir2, vec![NodeRole::Obj, NodeRole::Kv])?;
+      // Node 2 runs KV-only against node 1's Obj RPC store so drained shards stay shared across handoff.
+      let mut cfg2 = node_cfg(&dir2, vec![NodeRole::Kv])?;
       cfg2.engine.shared.node_id = Some(2);
       cfg2.node.consensus_peer_li = vec![(1, w1)];
       cfg2.node.kv_peer_li = vec![w1, p1];

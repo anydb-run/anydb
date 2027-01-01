@@ -88,7 +88,7 @@ fn engine_slot(engine: EngineId) -> usize {
 
 fn read_only_error(engine: EngineId, binding: &str) -> WorkerErr {
   if engine == EngineId::S3 {
-    WorkerErr::Obj(format!("bucket binding `{binding}` is read-only").into())
+    WorkerErr::EgressDenied(format!("bucket binding `{binding}` is read-only").into())
   } else {
     WorkerErr::Db(format!("binding `{binding}` is read-only").into())
   }

@@ -19,10 +19,10 @@ use anydb_kv_rpc::{KvLocalStore, KvRpcClient};
 use anydb_net::Shutdown;
 use anydb_runtime_meta::ResolvedPeerMtlsCfg;
 use anydb_spi_cluster::MemberState;
-use anydb_spi_type::{NodeEndpointSet, NodeId};
+use anydb_spi_type::{Epoch, NodeEndpointSet, NodeId, ShardId};
 use hio::PlatDriver;
 use hio_ctrl::{ExpBackoff, KeyedCooldown};
-use hio_exec::{Either, select, sleep, try_now_ns, try_spawn_local_in};
+use hio_exec::{Either, select, sleep, try_now_ms, try_now_ns, try_spawn_local_in};
 use hio_quic_plain::{PlainConn, PlainEndpoint};
 #[cfg(feature = "quic-mtls")]
 use hio_rpc::PeerRpcConn;
@@ -283,6 +283,48 @@ struct SyncLoopStart<S: KvLocalStore + 'static, C: RpcConn + 'static, E: PeerDia
   commit_wake: Option<Rc<Notify>>,
 }
 
+type LocalShardState = (bool, Option<Epoch>);
+
+fn capture_local_shards<S: KvLocalStore + 'static, C: RpcConn + 'static>(
+  client: &KvRpcClient<PlatDriver, S, C>,
+) -> Vec<LocalShardState> {
+  let shard_cnt = client.shard_count();
+  let now_ms = try_now_ms().unwrap_or(0);
+  let mut out = Vec::with_capacity(usize::try_from(shard_cnt).unwrap_or(0));
+  for sid in 0..shard_cnt {
+    let entry = client
+      .route_shard(ShardId(u64::from(sid)), now_ms)
+      .map_or((false, None), |t| (t.is_local, t.shard_epoch));
+    out.push(entry);
+  }
+  out
+}
+
+fn refresh_acquired_local_shards<S: KvLocalStore + 'static, C: RpcConn + 'static>(
+  client: &KvRpcClient<PlatDriver, S, C>,
+  prev: &mut Vec<LocalShardState>,
+) -> bool {
+  let shard_cnt = client.shard_count();
+  let target_len = usize::try_from(shard_cnt).unwrap_or(0);
+  if prev.len() != target_len {
+    prev.resize(target_len, (false, None));
+  }
+  let now_ms = try_now_ms().unwrap_or(0);
+  let mut acquired = false;
+  for sid in 0..shard_cnt {
+    let cur = client
+      .route_shard(ShardId(u64::from(sid)), now_ms)
+      .map_or((false, None), |t| (t.is_local, t.shard_epoch));
+    if let Some(slot) = prev.get_mut(usize::try_from(sid).unwrap_or(usize::MAX)) {
+      if cur.0 && cur != *slot {
+        acquired = true;
+      }
+      *slot = cur;
+    }
+  }
+  acquired
+}
+
 /// Spawns single-core serial topology refresh + long-poll subscriber reconciliation (`IF89` + `IF186`).
 pub fn spawn_topo_sync_loops<S: KvLocalStore + 'static>(
   args: TopoSyncArgs<S>,
@@ -375,6 +417,9 @@ fn spawn_topo_sync_loops_inner<
     let mut seed_cache = SeedConnCache::new().with_peer_mtls(peer_mtls, endpoints);
     seed_cache.set_self_node(self_node);
     seed_cache.observe_snapshot(&client.topo_snapshot());
+    let mut prev_local_shards = commit_wake
+      .is_some()
+      .then(|| capture_local_shards(&client));
     let mut remote_backoff = ExpBackoff::from_duration(
       Duration::from_millis(BASE_RETRY_BACKOFF_MS),
       Duration::from_millis(MAX_RETRY_BACKOFF_MS),
@@ -609,8 +654,13 @@ fn spawn_topo_sync_loops_inner<
       if peer_pool_needs_sync(&client, self_node, &tracked) {
         sync_peer_pool_nonblocking(&client, &ep, self_node, &tracked, &client.topo_snapshot());
       }
-      // Wake trigger/worker dispatch only after `client` and its peer pool observe the new owner.
-      if topo_updated && let Some(wake) = &commit_wake {
+      // Wake worker dispatch only when this node acquires or advances a local shard epoch.
+      if topo_updated
+        && let Some(wake) = &commit_wake
+        && prev_local_shards
+          .as_mut()
+          .is_some_and(|prev| refresh_acquired_local_shards(&client, prev))
+      {
         wake.notify_one();
       }
     }
