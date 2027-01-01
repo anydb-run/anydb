@@ -460,18 +460,22 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> super::TableLock
     let has_durable = {
       let mut guard = self.engine.cluster.table_locks.borrow_mut();
       guard.disconnect_tasks.retain(|h| !h.is_finished());
-      let Some(state) = guard.sessions.get_mut(&session) else {
-        return self.flush_pending_only(budget).await;
-      };
-      state.held.clear();
-      state.savepoints.clear();
-      state.weak_guard_li.clear();
-      state.orphan = false;
-      let durable = !state.durable.is_empty();
-      if !durable && state.epoch.is_empty() {
-        guard.sessions.remove(&session);
+      if let Some(state) = guard.sessions.get_mut(&session) {
+        state.held.clear();
+        state.savepoints.clear();
+        state.weak_guard_li.clear();
+        state.orphan = false;
+        let durable = !state.durable.is_empty();
+        if !durable && state.epoch.is_empty() {
+          guard.sessions.remove(&session);
+        }
+        Some(durable)
+      } else {
+        None
       }
-      durable
+    };
+    let Some(has_durable) = has_durable else {
+      return self.flush_pending_only(budget).await;
     };
     let owner = self.engine.cluster.advisory.owner_id();
     let kv = self.engine.catalog.kv.as_ref();

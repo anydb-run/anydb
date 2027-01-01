@@ -50,7 +50,7 @@ pub(super) struct LeafPlan<'a, B: KvStore, P: TenantPlaneSpi + 'static> {
 /// Precompiled non-materialized view entry keyed by its `ViewScan` node.
 enum ViewPrecompile<B: KvStore + Clone + 'static> {
   Ready {
-    exec: Option<PhysExec<B>>,
+    exec: Option<Box<PhysExec<B>>>,
     sub_plan: Rc<PlanIr>,
   },
   BindErr(&'static str),
@@ -310,7 +310,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
           static_scans: static_scans.clone(),
         },
       ) {
-        Ok(exec) => Some(exec),
+        Ok(exec) => Some(Box::new(exec)),
         Err(_err) => {
           needs_full_table_map = true;
           None

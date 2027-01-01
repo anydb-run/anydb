@@ -1,7 +1,5 @@
 //! `SqlSessionSpi` implementation for the embedded session.
 
-use core::future::Future;
-
 use anydb_base::DatabaseId;
 use anydb_pg_proto::{SimpleStreamChunk, SimpleStreamStart, point_stat::PointKind};
 use anydb_spi_kv::KvStore;

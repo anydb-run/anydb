@@ -114,11 +114,11 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       buf.clear();
       buf.push_str(portal);
     } else {
-      *slot = Some(
-        (!portal.is_empty())
-          .then(|| portal.to_owned())
-          .unwrap_or_default(),
-      );
+      *slot = Some(if portal.is_empty() {
+        String::new()
+      } else {
+        portal.to_owned()
+      });
     }
   }
 
@@ -468,7 +468,11 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       (0, total, stream_suspended)
     } else {
       let offset = bound.row_off;
-      let limit = (max_row == 0).then_some(total).unwrap_or(max_row as usize);
+      let limit = if max_row == 0 {
+        total
+      } else {
+        max_row as usize
+      };
       let end = offset.saturating_add(limit).min(total);
       (offset.min(total), end, end < total)
     };

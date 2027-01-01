@@ -179,7 +179,7 @@ pub(super) fn build_view_scan_exec<B: KvStore + Clone + 'static, P: TenantPlaneS
       Some(ViewPrecompile::Ready { exec, sub_plan }) => {
         if let Some(base_exec) = exec.take() {
           return Ok(Some(Box::new(wrap_view_filter(
-            base_exec,
+            *base_exec,
             view.filter,
             plan_for_leaf,
             shared_slot,

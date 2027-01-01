@@ -101,7 +101,7 @@ use anydb_pg_server::notify::{Notification, NotifyBuffer, NotifySender};
 use anydb_pg_sysview::{GucWrite, ReplicationSlotMeta, SequenceState};
 use anydb_plan::{
   BindContext, CatalogView, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta,
-  RoleContext, StmtKind, plan_cache::normalize_sql, resolve_role_member,
+  RoleContext, StmtKind, resolve_role_member,
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_plugin::PluginScope;

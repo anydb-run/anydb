@@ -1,5 +1,7 @@
 //! Timeout budget and diagnostic conversion helpers.
 
+use core::fmt::Display;
+
 use anydb_spi_kv::KvErr;
 
 use super::*;
@@ -59,7 +61,7 @@ pub(super) fn internal(message: &str) -> Box<PgDiag> {
 pub(crate) fn attach_secondary_detail(
   mut primary: Box<PgDiag>,
   label: &str,
-  secondary: impl core::fmt::Display,
+  secondary: impl Display,
 ) -> Box<PgDiag> {
   let note = format!("{label}: {secondary}");
   let detail = match primary.detail.take() {

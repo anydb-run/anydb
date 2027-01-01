@@ -35,12 +35,6 @@ pub(super) fn expand_format_code_li_into(
   Ok(())
 }
 
-pub(super) fn resolve_col_fmt_li(col_ty_li: &[SqlType], req: &[FormatCode]) -> Vec<FormatCode> {
-  let mut out = Vec::new();
-  resolve_col_fmt_li_into(col_ty_li, req, &mut out);
-  out
-}
-
 pub(super) fn resolve_col_fmt_li_into(
   col_ty_li: &[SqlType],
   req: &[FormatCode],

@@ -12,7 +12,7 @@ use anydb_pg_sysview::{
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 
-use super::{prelude::*, *};
+use super::*;
 use crate::{
   engine::{EngineCtx, ObjAclKind, PgRoleRecord, SysViewSnapKey},
   tier2::{execute_grantee_li, pl_ret_oid_cached},
@@ -95,7 +95,7 @@ impl SchemaOidMap {
 }
 
 /// Resolves the schema name for `schema_id` against system and catalog schemas.
-fn schema_name_of_id<'a>(catalog: &'a EmbedCatalog, schema_id: SchemaId) -> Option<&'a str> {
+fn schema_name_of_id(catalog: &EmbedCatalog, schema_id: SchemaId) -> Option<&str> {
   if schema_id == PG_CATALOG_SCHEMA_ID {
     return Some(PG_CATALOG);
   }

@@ -1,6 +1,6 @@
 //! Bound plan cache and plan lookup over the shared `anydb_plan` cache.
 
-use anydb_base::{DatabaseId, Oid, SchemaId, TableId};
+use anydb_base::{DatabaseId, SchemaId, TableId};
 use anydb_exec::dialect_policy;
 use anydb_expr::ExprNode;
 use anydb_pg_binder::Binder;

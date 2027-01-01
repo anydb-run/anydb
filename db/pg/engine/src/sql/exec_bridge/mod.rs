@@ -31,7 +31,7 @@ use anydb_gen::{
 use anydb_index::{Handle, IndexKeyBuf, index_prefix};
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{
-  PgErr, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
+  PgErr, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
   SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_plpgsql::{FunctionKind, RetKind, Volatility};

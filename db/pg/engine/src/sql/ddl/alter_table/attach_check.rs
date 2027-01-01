@@ -7,7 +7,7 @@ use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::KeyspaceSlot;
 
 use super::*;
-use crate::engine::OrgId;
+use crate::{engine::OrgId, sql::diag::attach_secondary_detail};
 
 pub(super) struct AttachBoundReq<'a> {
   pub(super) part_dir: &'a PartitionDirectory,
@@ -569,7 +569,7 @@ pub(super) async fn backfill_attached_child_index_li<
               "attach partition catalog reload failed after {}: {reload_err}",
               primary.message
             );
-            return Err(crate::sql::diag::attach_secondary_detail(
+            return Err(attach_secondary_detail(
               primary,
               "catalog reload failed",
               reload_err,

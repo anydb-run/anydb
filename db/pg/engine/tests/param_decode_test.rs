@@ -7,7 +7,7 @@ use anydb_base::{Oid, OidMap, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::try_auth_lookup};
 use anydb_pg_err::SQLSTATE_INVALID_PARAMETER_VALUE;
-use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgDiag, SqlSessionSpi};
+use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgResult, SqlSessionSpi};
 use anydb_spi_type::SqlType;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -75,12 +75,12 @@ async fn run_simple(
   Ok(rows)
 }
 
-async fn exec_portal_raw(
-  sess: &mut TestSession,
+async fn exec_portal_raw<'s>(
+  sess: &'s mut TestSession,
   stmt: &str,
   fmt_li: &[FormatCode],
   val_li: &[Option<&[u8]>],
-) -> Result<ExecOutput<'_>, Box<PgDiag>> {
+) -> PgResult<ExecOutput<'s>> {
   let budget = TimeoutBudget::empty();
   let abort = AbortSource::new().token();
   sess.begin_simple_batch(budget, &abort).await?;

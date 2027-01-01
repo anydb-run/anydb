@@ -220,10 +220,12 @@ pub(crate) fn build_sys_host_for_part<B: KvStore + Clone + 'static, P: TenantPla
   Ok(Rc::new(host))
 }
 
+type OptQueryHost<B, P> = Option<Rc<PgQueryHost<B, P>>>;
+
 pub(super) fn build_sys_host_with_pl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   ctx: &BridgeCtx<'_, B, P>,
   spi_cache: OptSpiCache<B, P>,
-) -> PgResult<Option<Rc<PgQueryHost<B, P>>>> {
+) -> PgResult<OptQueryHost<B, P>> {
   let org_id = OrgId::new(ctx.auth.tenant_id.get());
   let Some(catalog) = ctx.catalog.clone() else {
     return Ok(None);
@@ -312,7 +314,7 @@ pub(super) fn build_sys_host_if_needed_with_pl<
   ctx: &BridgeCtx<'_, B, P>,
   plan: &PlanRef<'_>,
   spi_cache: OptSpiCache<B, P>,
-) -> PgResult<Option<Rc<PgQueryHost<B, P>>>> {
+) -> PgResult<OptQueryHost<B, P>> {
   if !plan_needs_sys_host(plan) {
     return Ok(None);
   }
