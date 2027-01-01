@@ -351,7 +351,7 @@ impl Clock for CoreContext {
 
 impl LocalSpawn for CoreContext {
   fn spawn_boxed(&self, fut: Pin<Box<dyn Future<Output = ()>>>) {
-    spawn_detached_task_in(self.inner, sched_group(), fut);
+    spawn_detached_task_in(self.inner_ptr(), sched_group(), fut);
   }
 }
 
