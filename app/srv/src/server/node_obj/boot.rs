@@ -197,7 +197,7 @@ struct Core0EcBootArgs<'a> {
   cfg: &'a DaemonCfg,
   roles: ResolvedRoles,
   core_idx: usize,
-  ec: (usize, usize),
+  ec: (u8, u8),
   drive_li: &'a [LocalDiskObj],
   peer_listen_li: &'a [SocketAddr],
   io_budget: SharedIoBudget,

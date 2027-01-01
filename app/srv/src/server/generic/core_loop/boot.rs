@@ -440,7 +440,7 @@ pub(super) fn run_services_phase<'a>(
       mut reload_handle,
       service_ready,
       has_backend_watch,
-      mut spawn_args,
+      spawn_args,
     } = args;
     if !initialized || stop.hit() {
       #[cfg(feature = "role-s3")]
