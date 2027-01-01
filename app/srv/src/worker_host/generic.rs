@@ -28,7 +28,7 @@ use anydb_worker_host::{
 };
 use ihash::{HashMap, HashMapExt};
 
-pub use super::gate::{NoSqlHost, NoSqlTx};
+pub use super::gate::NoSqlHost;
 #[cfg(feature = "role-sql")]
 use super::valkey::{ValkeyCoreState, exec_valkey_pipeline};
 use super::{

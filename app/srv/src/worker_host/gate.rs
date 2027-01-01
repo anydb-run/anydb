@@ -233,13 +233,6 @@ impl<B: KvStore + Clone + 'static> ScopedBindingGate<B> {
     self.trigger_ts.get()
   }
 
-  /// Acquires an operation drain guard directly when caller-side policy was pre-checked.
-  #[inline]
-  #[must_use]
-  pub(crate) fn enter_op(&self) -> HostOpGuard {
-    HostOpGuard::enter(&self.op_gate)
-  }
-
   /// Validates `read_only` write restrictions and tenant/engine gate policy, then acquires
   /// a drain guard and returns a [`CommitTicket`].
   pub async fn enter_scope(

@@ -30,7 +30,7 @@ mod gate;
 #[path = "../src/worker_host/sql.rs"]
 mod sql;
 
-use gate::{HostOpGate, HostOpGuard};
+use gate::HostOpGate;
 use sql::ServerSqlBinding;
 
 type TestRes = Result<(), Box<dyn Error>>;

@@ -125,7 +125,7 @@ fn return_pooled_session<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'stat
 
 enum ScopeLease<B: KvStore + Clone + 'static> {
   Ticket(Rc<ScopedBindingGate<B>>, CommitTicket),
-  Guard(HostOpGuard),
+  Guard { _guard: HostOpGuard },
 }
 
 impl<B: KvStore + Clone + 'static> ScopeLease<B> {
@@ -406,7 +406,7 @@ fn ensure_cols<S: SqlFlatSink>(
   if cols.is_empty() {
     fb.iter().for_each(|(n, o)| push(n.as_str(), *o));
   } else {
-    cols.iter().for_each(|c| push(c.name.as_ref(), c.type_oid));
+    cols.iter().for_each(|c| push(c.name, c.type_oid));
   }
   sink.begin_stmt(&dst)
 }
@@ -635,7 +635,9 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> ServerSqlBinding
         (ScopeLease::Ticket(gate, ticket), c)
       }
       None => (
-        ScopeLease::Guard(HostOpGuard::enter(&self.op_gate)),
+        ScopeLease::Guard {
+          _guard: HostOpGuard::enter(&self.op_gate),
+        },
         self.trigger_ctx,
       ),
     };

@@ -133,7 +133,7 @@ fn in_process_valkey_zero_tcp_exec_pipeline_acl_readonly_and_gate() {
     let blocked_kv = MemKvStore::new();
     let blocked_plane = Rc::new(TenantPlane::new(blocked_kv).expect("blocked plane"));
     blocked_plane
-      .bootstrap_root(EngineMask::one(EngineId::PG))
+      .bootstrap_root(EngineMask::one(EngineId::PG).expect("pg bit"))
       .await
       .expect("pg-only root");
     let blocked_row = blocked_plane
