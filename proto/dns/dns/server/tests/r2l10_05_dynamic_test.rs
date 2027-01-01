@@ -2,6 +2,8 @@
 //! `RowScratch`/rollback hygiene, and single-call `DynamicZoneSpi` negative routing.
 
 mod common;
+#[path = "common/dkim.rs"]
+mod dkim;
 
 use core::cell::Cell;
 use std::rc::Rc;
@@ -17,9 +19,10 @@ use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, SchemaId, TenantId};
 use anydb_store::{KvRelEngine, decode_kv_key, rel_table_range};
 use common::{
-  TestCnameBaseRow, TestDkimKeyRow, TestHostIpRow, TestMailDomainRow, block_on, dkim_row, query,
-  register_mail_schemas, sealed_dkim, seed_global_mail_domain,
+  TestCnameBaseRow, TestDkimKeyRow, TestHostIpRow, TestMailDomainRow, block_on, query,
+  register_mail_schemas,
 };
+use dkim::{dkim_row, sealed_dkim, seed_global_mail_domain};
 use dns_wire::{QType, RCode, RData};
 use hio_dns::DnsZoneSpi;
 use hlc_clock::HlcTs;
