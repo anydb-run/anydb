@@ -298,7 +298,7 @@ fn ev1_10_sql_binding_blocks_frozen_and_masked_tenant() {
   use anydb_pg_engine::{AnyDbConfig, EngineCtx};
   use anydb_spi_type::DatabaseId;
   use anydb_spi_worker::{DbBindingSpec, SqlHost, SqlStmt};
-  use anydb_srv::worker_host::ServerWorkerHost;
+  use anydb_srv::worker_host::{ServerSqlBinding, ServerWorkerHost};
 
   Runtime::new().expect("runtime").block_on(Box::pin(async {
     let kv = MemKvStore::new();
@@ -376,7 +376,7 @@ fn ev1_10_sql_binding_blocks_frozen_and_masked_tenant() {
       .expect_err("masked sql must fail");
     assert!(masked_err.to_string().contains("blocked"));
 
-    let direct_sql = anydb_srv::worker_host::ServerSqlBinding {
+    let direct_sql = ServerSqlBinding {
       engine: Rc::clone(&engine),
       identity: sql.identity.clone(),
       read_only: false,
