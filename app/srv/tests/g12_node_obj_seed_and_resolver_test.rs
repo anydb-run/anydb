@@ -12,7 +12,7 @@ use core::{
 };
 use std::{
   env, fs,
-  net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
   path::{Path, PathBuf},
   process,
   rc::Rc,
@@ -289,13 +289,16 @@ fn pool_drive_resolver_dials_backup_bulk_and_shares_node_conn() -> TestRes {
       self_extra_bulk.to_string(),
     )));
     assert!(!resolver.is_local_owner(&remote_loc));
+    assert!(!resolver.is_local_owner(&mk_loc(
+      local_disk.vol_uuid(),
+      "2",
+      String::new(),
+      self_extra_bulk.to_string(),
+    )));
 
     let cand_paths = resolver.resolve_candidate_bulk_paths(&remote_loc)?;
     assert_eq!(cand_paths.len(), 2);
-    assert_eq!(
-      (cand_paths[0].addr, cand_paths[1].addr),
-      (dead_primary, live_backup)
-    );
+    assert_eq!((cand_paths[0].addr, cand_paths[1].addr), (dead_primary, live_backup));
 
     let mut profile = single_drive_profile(8192);
     (profile.data_cnt, profile.parity_cnt) = (2, 1);
@@ -338,29 +341,74 @@ fn pool_drive_resolver_dials_backup_bulk_and_shares_node_conn() -> TestRes {
     };
     assert!(Rc::ptr_eq(&c_node, &c_dead) && Rc::ptr_eq(&c_node, &c_live));
     assert_eq!(c_node.bulk_slot_views()[0].meta.addr, live_backup);
-
-    let k0 = ObjKey::parse("g12/resolver/d0").map_err(|e| e.to_string())?;
-    let k1 = ObjKey::parse("g12/resolver/d1").map_err(|e| e.to_string())?;
-    resolved.set_li[0].drive_li[1]
-      .store
-      .put(&k0, b"on-remote-disk0", PutCond::if_absent())
-      .await?;
-    resolved.set_li[0].drive_li[2]
-      .store
-      .put(&k1, b"on-remote-disk1", PutCond::if_absent())
-      .await?;
+    let (k0, k1) = (
+      ObjKey::parse("g12/resolver/d0").map_err(|e| e.to_string())?,
+      ObjKey::parse("g12/resolver/d1").map_err(|e| e.to_string())?,
+    );
+    resolved.set_li[0].drive_li[1].store.put(&k0, b"on-remote-disk0", PutCond::if_absent()).await?;
+    resolved.set_li[0].drive_li[2].store.put(&k1, b"on-remote-disk1", PutCond::if_absent()).await?;
     assert_eq!(remote_disk0.get(&k0).await?.data, b"on-remote-disk0");
     assert_eq!(remote_disk1.get(&k1).await?.data, b"on-remote-disk1");
-    assert!(matches!(
-      resolved.set_li[0].drive_li[0].store,
-      NodeObjDrive::Local(_)
-    ));
-
+    assert!(matches!(resolved.set_li[0].drive_li[0].store, NodeObjDrive::Local(_)));
     srv.begin_drain();
     stop.trigger();
     drop(srv_task);
     Ok::<(), Box<dyn Error>>(())
   }))
+}
+
+#[test]
+fn resolver_mixed_offset_is_local_owner_and_static_group_fallback() -> TestRes {
+  let dir = TempDir::new("resolver-mixed")?;
+  let unspec = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 19_000);
+  let mut cfg = base_cfg(&dir.0, 1, unspec)?;
+  let self_all = SocketAddr::new(IpAddr::V4("10.20.0.1".parse()?), 19_100);
+  let self_bulk = SocketAddr::new(IpAddr::V6("fd00:20::1".parse()?), 19_200);
+  let self_all_p1 = SocketAddr::new(self_all.ip(), 19_101);
+  let peer2_v4 = SocketAddr::new(IpAddr::V4("10.20.0.2".parse()?), 19_301);
+  let peer2_v6 = SocketAddr::new(IpAddr::V6("fd00:20::2".parse()?), 19_301);
+  cfg.dir_services.advertise_endpoint_li = Some(NodeEndpointSet::new([
+    NodeEndpoint::new(self_all, SpiNetClass::Private, SpiPlaneMask::ALL, 0, 200)?,
+    bulk_ep(self_bulk, 1, 100)?,
+  ])?);
+  cfg.node.obj_peer_li = vec![self_all_p1, peer2_v4, peer2_v6];
+  cfg.node.consensus_peer_li = vec![
+    (2, SocketAddr::new(peer2_v4.ip(), 19_302)),
+    (2, SocketAddr::new(peer2_v6.ip(), 19_302)),
+  ];
+
+  let stop = Shutdown::new();
+  let n2_all = SocketAddr::new(peer2_v4.ip(), 19_400);
+  let n2_all_p1 = SocketAddr::new(peer2_v4.ip(), 19_401);
+  let n2_ded_bulk = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xfd00, 0x20, 0, 0, 0, 0, 0, 0x22)), 19_500);
+  let resolver = PoolDriveResolver::new(&cfg, 0, &[], &[], &stop).with_peer_endpoint_sets([(
+    NodeId::new(3),
+    NodeEndpointSet::new([
+      NodeEndpoint::new(n2_all, SpiNetClass::Private, SpiPlaneMask::ALL, 0, 200)?,
+      bulk_ep(n2_ded_bulk, 1, 100)?,
+    ])?,
+  )]);
+  let mk_loc = |nid: &str, raddr: String| DriveLocator {
+    vol_uuid: [7_u8; 16],
+    node_id: Box::from(nid),
+    local_path: Box::from(""),
+    remote_addr: Box::from(raddr),
+  };
+
+  assert!(!resolver.is_local_owner(&mk_loc("", "0.0.0.0:19001".into())));
+  assert!(!resolver.is_local_owner(&mk_loc("2", self_all_p1.to_string())));
+  assert!(resolver.is_local_owner(&mk_loc("", self_all_p1.to_string())));
+  assert!(resolver.is_local_owner(&mk_loc("", self_bulk.to_string())));
+
+  let mixed = resolver.resolve_candidate_bulk_paths(&mk_loc("3", n2_ded_bulk.to_string()))?;
+  let mixed_addrs: Vec<SocketAddr> = mixed.iter().map(|m| m.addr).collect();
+  assert!(mixed_addrs.contains(&n2_ded_bulk) && mixed_addrs.contains(&n2_all_p1));
+  assert!(!mixed_addrs.contains(&n2_all));
+
+  let fallback = resolver.resolve_candidate_bulk_paths(&mk_loc("", peer2_v4.to_string()))?;
+  let fb_addrs: Vec<SocketAddr> = fallback.iter().map(|m| m.addr).collect();
+  assert_eq!(fb_addrs, vec![peer2_v4, peer2_v6]);
+  Ok(())
 }
 
 #[cfg(any(
@@ -432,14 +480,7 @@ mod seed_and_topo_cases {
       if first.service_id != SVC_TOPO
         || !matches!(first.method_id, M_TOPO_SNAPSHOT | M_TOPO_WAIT_UPDATE)
       {
-        return send_err(
-          &mut stream,
-          first.service_id,
-          first.method_id,
-          404,
-          "unknown",
-        )
-        .await;
+        return send_err(&mut stream, first.service_id, first.method_id, 404, "unknown").await;
       }
       let Ok(req) = decode_msg::<WireSnapReq>(&first.payload) else {
         return send_err(&mut stream, SVC_TOPO, first.method_id, 400, "bad req").await;
@@ -461,27 +502,14 @@ mod seed_and_topo_cases {
             .into_iter()
             .map(|entry| WireTopoOp::UpsertMember(entry.member))
             .collect();
-          WireSyncResp::Deltas {
-            ver,
-            shard_count,
-            delta_li: vec![WireTopoDelta { ver, op_li }],
-          }
+          WireSyncResp::Deltas { ver, shard_count, delta_li: vec![WireTopoDelta { ver, op_li }] }
         }
-        Ok((ver, shard_count, snap)) => WireSyncResp::Snapshot {
-          ver,
-          shard_count,
-          snap: snap.to_wire(),
-        },
-        Err(err) => WireSyncResp::Err {
-          message: err.to_string(),
-        },
+        Ok((ver, shard_count, snap)) => {
+          WireSyncResp::Snapshot { ver, shard_count, snap: snap.to_wire() }
+        }
+        Err(err) => WireSyncResp::Err { message: err.to_string() },
       };
-      let frame = RpcFrame::new(
-        MsgKind::RespOk,
-        SVC_TOPO,
-        first.method_id,
-        encode_msg(&resp)?,
-      );
+      let frame = RpcFrame::new(MsgKind::RespOk, SVC_TOPO, first.method_id, encode_msg(&resp)?);
       write_frame(&mut stream, &frame, true).await
     }
   }
@@ -499,10 +527,7 @@ mod seed_and_topo_cases {
     let handle = spawn_local(async move {
       let _ = hio::select(
         task_stop.wait(),
-        RpcServer::new(ep).serve(MockTopoHandler {
-          coord,
-          stats: h_stats,
-        }),
+        RpcServer::new(ep).serve(MockTopoHandler { coord, stats: h_stats }),
       )
       .await;
       Ok(())
@@ -549,12 +574,7 @@ mod seed_and_topo_cases {
         ctrl_ep(self.ctrls[1], 1, 100)?,
         bulk_ep(self.addr_b, 2, 200)?,
       ])?;
-      assert!(
-        self
-          .coord
-          .update_member_endpoints(NodeId::new(1), self.inc, eps, expected_ver)
-          .await?
-      );
+      assert!(self.coord.update_member_endpoints(NodeId::new(1), self.inc, eps, expected_ver).await?);
       self.srvs[0].begin_drain();
       wait_until(msg, || self.peer_conn.addr() == self.addr_b).await;
       assert!(self.backup_stats.borrow().wait_reqs >= 1);
@@ -597,16 +617,11 @@ mod seed_and_topo_cases {
       spawn_mock_topo_server(coord.clone(), ctrl_b, route_base + 3, stop).await?;
     let cli_ep = Rc::new(server_ep(v4_loopback(), route_base + 4)?);
     let conn = cli_ep.connect(addr_a).await?;
-    let meta = PathMeta::new(addr_a)
-      .with_planes(PlaneMask::BULK)
-      .with_weight(100);
+    let meta = PathMeta::new(addr_a).with_planes(PlaneMask::BULK).with_weight(100);
     let peer_conn = Rc::new(ObjPeerConn::with_bulk_conns(cli_ep, vec![(meta, conn)])?);
     let refresher = ObjPeerHotRefresher::new(0, vec![(vec![addr_a], Rc::clone(&peer_conn))]);
     let refresh_h = spawn_obj_topo_refresh_loop(0, vec![ctrl_primary], refresher, stop)?;
-    wait_until("timed out waiting for initial poll", || {
-      primary_stats.borrow().wait_reqs > 0
-    })
-    .await;
+    wait_until("timed out waiting for initial poll", || primary_stats.borrow().wait_reqs > 0).await;
     Ok(FailoverRig {
       addr_a,
       addr_b,
@@ -630,44 +645,25 @@ mod seed_and_topo_cases {
     runtime.block_on(Box::pin(async {
       let (stop, ctrl_a, ctrl_b) = (Shutdown::new(), free_udp_addr()?, free_udp_addr()?);
       let mut rig = start_failover_rig([ctrl_a, ctrl_b, v4_loopback()], 30, &stop, |addr_a| {
-        Ok(NodeEndpointSet::new([
-          ctrl_ep(ctrl_a, 0, 300)?,
-          bulk_ep(addr_a, 0, 100)?,
-        ])?)
+        Ok(NodeEndpointSet::new([ctrl_ep(ctrl_a, 0, 300)?, bulk_ep(addr_a, 0, 100)?])?)
       })
       .await?;
       let client: PeerObjClient<PlatDriver> =
         PeerObjClient::remote_pool_reconnect(Rc::clone(&rig.peer_conn), TIMEOUT);
       let k0 = ObjKey::parse("g12/seed-delta/k0").map_err(|e| e.to_string())?;
-      client
-        .put(&k0, b"before-ctrl-failover", PutCond::if_absent())
-        .await?;
-
+      client.put(&k0, b"before-ctrl-failover", PutCond::if_absent()).await?;
       let eps_v3 = NodeEndpointSet::new([
         ctrl_ep(rig.ctrls[0], 0, 300)?,
         ctrl_ep(rig.ctrls[1], 1, 100)?,
         bulk_ep(rig.addr_a, 0, 100)?,
       ])?;
-      assert!(
-        rig
-          .coord
-          .update_member_endpoints(NodeId::new(1), rig.inc, eps_v3, rig.snap.ver)
-          .await?
-      );
+      assert!(rig.coord.update_member_endpoints(NodeId::new(1), rig.inc, eps_v3, rig.snap.ver).await?);
       let (_, snap_v3) = rig.coord.snapshot().await?;
       let wait_before = rig.primary_stats.borrow().wait_reqs;
-      wait_until("timed out waiting for delta", || {
-        rig.primary_stats.borrow().wait_reqs > wait_before
-      })
-      .await;
-
-      rig
-        .failover_to_b(snap_v3.ver, "timed out waiting for backup CONTROL failover")
-        .await?;
+      wait_until("timed out waiting for delta", || rig.primary_stats.borrow().wait_reqs > wait_before).await;
+      rig.failover_to_b(snap_v3.ver, "timed out waiting for backup CONTROL failover").await?;
       let k1 = ObjKey::parse("g12/seed-delta/k1").map_err(|e| e.to_string())?;
-      client
-        .put(&k1, b"after-backup-ctrl-delta", PutCond::if_absent())
-        .await?;
+      client.put(&k1, b"after-backup-ctrl-delta", PutCond::if_absent()).await?;
       assert_eq!(client.get(&k0).await?.data, b"before-ctrl-failover");
       assert_eq!(client.get(&k1).await?.data, b"after-backup-ctrl-delta");
       rig.shutdown(&stop).await;
@@ -682,21 +678,14 @@ mod seed_and_topo_cases {
       let (base_a, base_b) = (free_peer_block()?, free_peer_block()?);
       let (ctrl_a, ctrl_b) = (offset_peer_addr(base_a, 2), offset_peer_addr(base_b, 2));
       let stop = Shutdown::new();
-      let mut rig = start_failover_rig(
-        [ctrl_a, ctrl_b, offset_peer_addr(base_a, 1)],
-        40,
-        &stop,
-        |_| {
-          Ok(NodeEndpointSet::new([
-            ctrl_or_bulk_ep(base_a, SpiPlaneMask::ALL, 0, 300)?,
-            ctrl_or_bulk_ep(base_b, SpiPlaneMask::ALL, 1, 100)?,
-          ])?)
-        },
-      )
+      let mut rig = start_failover_rig([ctrl_a, ctrl_b, offset_peer_addr(base_a, 1)], 40, &stop, |_| {
+        Ok(NodeEndpointSet::new([
+          ctrl_or_bulk_ep(base_a, SpiPlaneMask::ALL, 0, 300)?,
+          ctrl_or_bulk_ep(base_b, SpiPlaneMask::ALL, 1, 100)?,
+        ])?)
+      })
       .await?;
-      rig
-        .failover_to_b(rig.snap.ver, "timed out waiting for +2 backup failover")
-        .await?;
+      rig.failover_to_b(rig.snap.ver, "timed out waiting for +2 backup failover").await?;
       rig.shutdown(&stop).await;
 
       let dir = TempDir::new("resolver-snap")?;
@@ -722,14 +711,8 @@ mod seed_and_topo_cases {
       let eps_all_b = NodeEndpointSet::from_addr(base_b, SpiNetClass::Private, SpiPlaneMask::ALL)?;
       let resolver_stop = Shutdown::new();
       let resolver = Rc::new(
-        PoolDriveResolver::new(
-          &cfg,
-          0,
-          &[],
-          &[(base_a_p1, Rc::clone(&seed_conn))],
-          &resolver_stop,
-        )
-        .with_topo_snapshot(&snap_with(1, vec![mk_m(1, MemberState::Active, eps_all_a)])),
+        PoolDriveResolver::new(&cfg, 0, &[], &[(base_a_p1, Rc::clone(&seed_conn))], &resolver_stop)
+          .with_topo_snapshot(&snap_with(1, vec![mk_m(1, MemberState::Active, eps_all_a)])),
       );
       let loc = DriveLocator {
         vol_uuid: [1_u8; 16],
@@ -737,19 +720,10 @@ mod seed_and_topo_cases {
         local_path: Box::from(""),
         remote_addr: Box::from(base_a_p1.to_string()),
       };
-      assert_eq!(
-        resolver.cached_peer_conn(NodeId::new(2)).map(|c| c.addr()),
-        Some(base_a_p1)
-      );
+      assert_eq!(resolver.cached_peer_conn(NodeId::new(2)).map(|c| c.addr()), Some(base_a_p1));
 
-      resolver.sync_topo_snapshot(&snap_with(
-        2,
-        vec![mk_m(2, MemberState::Active, eps_all_b.clone())],
-      ));
-      assert_eq!(
-        resolver.resolve_candidate_bulk_paths(&loc)?[0].addr,
-        base_b_p1
-      );
+      resolver.sync_topo_snapshot(&snap_with(2, vec![mk_m(2, MemberState::Active, eps_all_b.clone())]));
+      assert_eq!(resolver.resolve_candidate_bulk_paths(&loc)?[0].addr, base_b_p1);
       assert_eq!(seed_conn.addr(), base_b_p1);
       assert!(resolver.cached_peer_conn_for_addr(base_a_p1).is_none());
       assert!(resolver.cached_peer_conn_for_addr(base_b_p1).is_some());
@@ -766,11 +740,7 @@ mod seed_and_topo_cases {
         tier: Box::from("default"),
         sets: vec![TopoSetDesc {
           set_id: SetId(0),
-          drives: vec![TopoDriveDesc {
-            endpoint: Box::from("pub-d0"),
-            online: true,
-            locator: loc.clone(),
-          }],
+          drives: vec![TopoDriveDesc { endpoint: Box::from("pub-d0"), online: true, locator: loc.clone() }],
         }],
       };
       assert!(Rc::clone(&resolver).resolve_pool(pub_desc).await.is_err());
@@ -778,10 +748,7 @@ mod seed_and_topo_cases {
       resolver.sync_topo_snapshot(&snap_with(4, vec![mk_m(4, MemberState::Down, eps_all_b)]));
       assert!(resolver.cached_peer_conn(NodeId::new(2)).is_none());
       assert!(resolver.cached_peer_conn_for_addr(base_b_p1).is_none());
-      assert_eq!(
-        resolver.resolve_candidate_bulk_paths(&loc)?[0].addr,
-        base_a_p1
-      );
+      assert_eq!(resolver.resolve_candidate_bulk_paths(&loc)?[0].addr, base_a_p1);
       Ok::<(), Box<dyn Error>>(())
     }))
   }

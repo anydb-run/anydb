@@ -12,8 +12,8 @@ use anydb_obj_server::{ObjPeerConn, PeerObjClient, RemoteOnly};
 use anydb_runtime_meta::ResolvedPeerMtlsCfg;
 use anydb_spi_obj::ObjErr;
 use anydb_spi_type::{
-  NetClass as SpiNetClass, NodeEndpoint, NodeEndpointSet, NodeId, PlaneMask as SpiPlaneMask,
-  offset_peer_addr,
+  MAX_NODE_ENDPOINTS, NetClass as SpiNetClass, NodeEndpoint, NodeEndpointSet, NodeId,
+  PlaneMask as SpiPlaneMask, offset_peer_addr,
 };
 use hio::PlatDriver;
 #[cfg(feature = "quic-mtls")]
@@ -29,11 +29,11 @@ use super::super::rpc::ec_pool_endpoint_for;
 use super::super::rpc::with_obj_rpc_streams;
 use super::{
   super::rpc::{
-    PeerConnectSpec, PeerObjRpcConn, PeerRpcSecurity, connect_peer_obj_rpc_paths,
-    peer_handshake_timeout, wait::sleep_stop,
+    PeerConnectSpec, PeerObjRpcConn, PeerRpcSecurity, bulk_meta, cap_bulk_paths_by_family,
+    connect_peer_obj_rpc_paths, peer_handshake_timeout, wait::sleep_stop,
   },
   control::validate_drive_path_li,
-  layout::self_obj_addrs,
+  layout::{PeerHostGroup, find_static_host_group, peer_host_groups, self_obj_addr_set},
 };
 #[cfg(feature = "quic-mtls")]
 use crate::server::{
@@ -45,7 +45,7 @@ use crate::{
   error::{Error, Result},
   server::{
     local_stack::open_disk_obj,
-    node::{resolve_net_class, spi_to_rpc_net_class},
+    node::spi_to_rpc_net_class,
     obj_adapter::{LocalDiskObj, NodeObjDrive, NodePoolMetaStore},
   },
 };
@@ -186,24 +186,27 @@ pub fn make_disconnected_peer_conn_from_endpoints(
 
 /// Builds a lazily reconnecting disconnected peer handle for degraded cold start.
 pub(super) fn make_disconnected_peer_conn(
-  addr: SocketAddr,
+  addrs: &[SocketAddr],
   core_idx: usize,
   sec: PeerRpcSecurity<'_>,
 ) -> Result<Rc<ObjPeerConn<PlatDriver, PeerObjRpcConn>>> {
-  let meta = bulk_path_meta_for_addr(addr, sec.endpoints);
-  let spi_nc = if meta.net_class == RpcNetClass::Public {
-    SpiNetClass::Public
-  } else {
-    SpiNetClass::Private
-  };
-  let ep = NodeEndpoint::new(addr, spi_nc, SpiPlaneMask::BULK, meta.nic_group, 100)
-    .map_err(|err| Error::Invalid(format!("invalid peer endpoint `{addr}`: {err}")))?;
-  make_disconnected_peer_conn_from_endpoints(
-    &NodeEndpointSet::single(ep)
-      .map_err(|err| Error::Invalid(format!("invalid peer endpoint set `{addr}`: {err}")))?,
-    core_idx,
-    sec.peer_mtls,
-  )
+  let mut eps = Vec::with_capacity(addrs.len());
+  for &addr in addrs {
+    let meta = bulk_meta(addr, sec);
+    let spi_nc = if meta.net_class == RpcNetClass::Public { SpiNetClass::Public } else { SpiNetClass::Private };
+    if !eps.iter().any(|seen: &NodeEndpoint| seen.addr == addr) {
+      eps.push(
+        NodeEndpoint::new(addr, spi_nc, SpiPlaneMask::BULK, meta.nic_group, 100)
+          .map_err(|err| Error::Invalid(format!("invalid peer endpoint `{addr}`: {err}")))?,
+      );
+    }
+    if eps.len() >= MAX_NODE_ENDPOINTS {
+      break;
+    }
+  }
+  let set = NodeEndpointSet::new(eps)
+    .map_err(|err| Error::Invalid(format!("invalid peer endpoint set `{addrs:?}`: {err}")))?;
+  make_disconnected_peer_conn_from_endpoints(&set, core_idx, sec.peer_mtls)
 }
 
 fn shifted_bulk_addr(ep: &NodeEndpoint) -> Option<SocketAddr> {
@@ -218,32 +221,10 @@ fn endpoint_set_matches_bulk_addr(set: &NodeEndpointSet, addr: SocketAddr) -> bo
     .any(|ep| ep.addr == addr || shifted_bulk_addr(ep) == Some(addr))
 }
 
-fn bulk_path_meta_for_addr(addr: SocketAddr, endpoints: Option<&NodeEndpointSet>) -> PathMeta {
-  let net_class = resolve_net_class(addr, endpoints, 1);
-  let nic_group = endpoints
-    .and_then(|eps| {
-      eps
-        .as_slice()
-        .iter()
-        .find(|ep| ep.addr == addr || offset_peer_addr(ep.addr, 1) == addr)
-        .map(|ep| ep.nic_group)
-    })
-    .unwrap_or_else(|| u8::from(net_class == SpiNetClass::Public));
-  PathMeta::new(addr)
-    .with_net_class(spi_to_rpc_net_class(net_class))
-    .with_planes(RpcPlaneMask::BULK)
-    .with_nic_group(nic_group)
-    .with_weight(100)
-}
-
 fn bulk_paths_from_endpoint_set(set: &NodeEndpointSet, use_offset: bool) -> Vec<PathMeta> {
   let mut metas = Vec::new();
   for ep in set.for_plane(SpiPlaneMask::BULK) {
-    let addr = if use_offset {
-      shifted_bulk_addr(ep).unwrap_or(ep.addr)
-    } else {
-      ep.addr
-    };
+    let addr = if use_offset { shifted_bulk_addr(ep).unwrap_or(ep.addr) } else { ep.addr };
     if !metas.iter().any(|seen: &PathMeta| seen.addr == addr) {
       metas.push(
         PathMeta::new(addr)
@@ -254,13 +235,7 @@ fn bulk_paths_from_endpoint_set(set: &NodeEndpointSet, use_offset: bool) -> Vec<
       );
     }
   }
-  metas.sort_unstable_by_key(|m| {
-    (
-      m.net_class == RpcNetClass::Public,
-      Reverse(m.weight),
-      m.addr,
-    )
-  });
+  metas.sort_unstable_by_key(|m| (m.net_class == RpcNetClass::Public, Reverse(m.weight), m.addr));
   metas.truncate(MAX_PATHS);
   metas
 }
@@ -319,7 +294,11 @@ impl PoolPeerCache {
     {
       return false;
     }
-    let exact = hint.is_some_and(|a| set.for_plane(SpiPlaneMask::BULK).any(|ep| ep.addr == a));
+    let exact = hint.is_some_and(|a| {
+      set
+        .for_plane(SpiPlaneMask::BULK)
+        .any(|ep| ep.plane.intersects(SpiPlaneMask::DATA | SpiPlaneMask::CONTROL) && ep.addr == a)
+    });
     let shifted = !exact && hint.is_some_and(|a| endpoint_set_matches_bulk_addr(set, a));
     let use_offset = !exact && (shifted || self.offsets.get(node_key).copied().unwrap_or(true));
     if !node_key.is_empty() {
@@ -336,6 +315,7 @@ pub struct PoolDriveResolver {
   allowed_root_li: Vec<PathBuf>,
   cache: RefCell<PoolPeerCache>,
   self_obj_addrs: Vec<SocketAddr>,
+  static_groups: Vec<PeerHostGroup>,
   self_node_id: Box<str>,
   core_idx: usize,
   peer_mtls: Option<ResolvedPeerMtlsCfg>,
@@ -365,7 +345,11 @@ impl PoolDriveResolver {
         conns: peer_conns.iter().map(|(a, c)| (*a, Rc::clone(c))).collect(),
         ..PoolPeerCache::default()
       }),
-      self_obj_addrs: self_obj_addrs(cfg),
+      self_obj_addrs: self_obj_addr_set(cfg),
+      static_groups: peer_host_groups(cfg, &[])
+        .into_iter()
+        .filter(|g| !g.is_self)
+        .collect(),
       self_node_id: node_id_label(cfg),
       core_idx,
       peer_mtls: cfg.dir_services.peer_mtls.clone(),
@@ -438,8 +422,8 @@ impl PoolDriveResolver {
   /// Returns `true` if `loc` refers to a drive owned by the local node across any `BULK` endpoint.
   #[must_use]
   pub fn is_local_owner(&self, loc: &DriveLocator) -> bool {
-    if !self.self_node_id.is_empty() && loc.node_id == self.self_node_id {
-      return true;
+    if !self.self_node_id.is_empty() && !loc.node_id.is_empty() {
+      return loc.node_id == self.self_node_id;
     }
     if loc.remote_addr.is_empty() {
       return loc.node_id.is_empty();
@@ -447,17 +431,21 @@ impl PoolDriveResolver {
     let Ok(addr) = loc.remote_addr.parse::<SocketAddr>() else {
       return false;
     };
+    if addr.ip().is_unspecified() || addr.port() == 0 {
+      return false;
+    }
     self.self_obj_addrs.contains(&addr)
       || self
         .endpoints
         .as_ref()
         .is_some_and(|eps| endpoint_set_matches_bulk_addr(eps, addr))
-      || self
-        .cache
-        .borrow()
-        .endpoints
-        .get(self.self_node_id.as_ref())
-        .is_some_and(|eps| endpoint_set_matches_bulk_addr(eps, addr))
+      || (!self.self_node_id.is_empty()
+        && self
+          .cache
+          .borrow()
+          .endpoints
+          .get(self.self_node_id.as_ref())
+          .is_some_and(|eps| endpoint_set_matches_bulk_addr(eps, addr)))
   }
 
   fn resolve_node_and_bulk_paths(
@@ -470,18 +458,13 @@ impl PoolDriveResolver {
       .map_err(|err| push_opt_err(format!("invalid remote_addr `{}`: {err}", loc.remote_addr)))?;
     let mut cache = self.cache.borrow_mut();
     let (resolved_node, ep_set) = if !loc.node_id.is_empty() {
-      (
-        Some(loc.node_id.clone()),
-        cache.endpoints.get(loc.node_id.as_ref()).cloned(),
-      )
+      (Some(loc.node_id.clone()), cache.endpoints.get(loc.node_id.as_ref()).cloned())
     } else if let Some(addr) = parsed_addr {
       cache
         .endpoints
         .iter()
         .find(|(_, set)| endpoint_set_matches_bulk_addr(set, addr))
-        .map_or((None, None), |(nid, s)| {
-          (Some(nid.clone()), Some(s.clone()))
-        })
+        .map_or((None, None), |(nid, s)| (Some(nid.clone()), Some(s.clone())))
     } else {
       (None, None)
     };
@@ -493,11 +476,27 @@ impl PoolDriveResolver {
         return Ok((resolved_node, metas));
       }
     }
+    drop(cache);
+    let sec = PeerRpcSecurity { endpoints: self.endpoints.as_ref(), peer_mtls: self.peer_mtls.as_ref() };
+    if let Some(group) = find_static_host_group(&self.static_groups, loc.node_id.as_ref(), parsed_addr)
+    {
+      let resolved_node = resolved_node.or_else(|| group.node_id.map(|id| Box::from(id.0.to_string())));
+      let mut metas = Vec::with_capacity(group.addrs.len() + 1);
+      if let Some(addr) = parsed_addr {
+        metas.push(bulk_meta(addr, sec));
+      }
+      for &addr in &group.addrs {
+        if !metas.iter().any(|m| m.addr == addr) {
+          metas.push(bulk_meta(addr, sec));
+        }
+      }
+      let metas = cap_bulk_paths_by_family(metas);
+      if !metas.is_empty() {
+        return Ok((resolved_node, metas));
+      }
+    }
     if let Some(addr) = parsed_addr {
-      return Ok((
-        resolved_node,
-        vec![bulk_path_meta_for_addr(addr, self.endpoints.as_ref())],
-      ));
+      return Ok((resolved_node, vec![bulk_meta(addr, sec)]));
     }
     Err(push_opt_err(String::from(
       "drive has no resolvable remote BULK endpoints in PTOP",
@@ -592,9 +591,7 @@ impl PoolDriveResolver {
         })
     };
     let peer_conn = if let Some(conn) = cached {
-      conn
-        .set_path_metas(candidate_paths.clone())
-        .map_err(backend_err)?;
+      conn.set_path_metas(candidate_paths.clone()).map_err(backend_err)?;
       conn
     } else {
       let deadline = Instant::now() + EC_DRIVE_RPC_TIMEOUT;
@@ -621,17 +618,11 @@ impl PoolDriveResolver {
         Either::Right(Ok(Ok(resp))) => resp,
         Either::Right(Ok(Err(err))) => return Err(backend_err(err)),
         Either::Right(Err(_)) => {
-          return Err(backend_err(format_args!(
-            "remote peer `{}` describe timed out",
-            candidate_paths[0].addr
-          )));
+          return Err(backend_err(format_args!("remote peer `{}` describe timed out", candidate_paths[0].addr)));
         }
       };
       if desc.locator.vol_uuid != [0; 16]
-        && !resp
-          .drive_li
-          .iter()
-          .any(|info| info.vol_uuid == desc.locator.vol_uuid)
+        && !resp.drive_li.iter().any(|info| info.vol_uuid == desc.locator.vol_uuid)
       {
         return Err(push_opt_err(format!(
           "remote peer `{}` missing vol_uuid for `{}`",

@@ -9,7 +9,7 @@ use anydb_obj_pool::{
 };
 use anydb_obj_server::{ObjPeerConn, PeerObjClient, RemoteOnly};
 use anydb_runtime_meta::ResolvedPeerMtlsCfg;
-use anydb_spi_type::{NodeEndpointSet, PoolId, SetId};
+use anydb_spi_type::{NodeEndpointSet, PlaneMask as SpiPlaneMask, PoolId, SetId, offset_peer_addr};
 use hio::PlatDriver;
 use hio_exec::spawn_blocking;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -87,6 +87,34 @@ pub struct RemoteExpandCfg {
   pub rpc_timeout: Duration,
   /// Optional shutdown latch propagated into peer RPC connect and probe operations.
   pub shutdown: Option<Shutdown>,
+}
+
+impl RemoteExpandCfg {
+  /// Returns deduplicated, non-unspecified, non-zero-port local `BULK` addresses
+  /// across `self_obj_addr` and `endpoints`.
+  #[must_use]
+  pub fn self_obj_addrs(&self) -> Vec<SocketAddr> {
+    let mut addrs = Vec::new();
+    let mut push = |addr: SocketAddr| {
+      if !addr.ip().is_unspecified() && addr.port() != 0 && !addrs.contains(&addr) {
+        addrs.push(addr);
+      }
+    };
+    if let Some(addr) = self.self_obj_addr {
+      push(addr);
+    }
+    if let Some(eps) = &self.endpoints {
+      for ep in eps.for_plane(SpiPlaneMask::BULK) {
+        let addr = if ep.plane.intersects(SpiPlaneMask::DATA | SpiPlaneMask::CONTROL) {
+          offset_peer_addr(ep.addr, 1)
+        } else {
+          ep.addr
+        };
+        push(addr);
+      }
+    }
+    addrs
+  }
 }
 
 impl Default for RemoteExpandCfg {
@@ -215,6 +243,7 @@ impl PoolControlPlane {
       .map_err(|err| err.to_string())?;
 
     let remote_cfg = self.remote_cfg.clone().unwrap_or_default();
+    let self_addrs = remote_cfg.self_obj_addrs();
     let mut seen_uuid: HashSet<[u8; 16]> = HashSet::new();
     let mut local_raw_paths = Vec::new();
     let mut remote_want_by_addr: HashMap<SocketAddr, Vec<(String, [u8; 16])>> = HashMap::new();
@@ -241,7 +270,7 @@ impl PoolControlPlane {
               .map_err(|err| format!("invalid remote_addr `{raw}` for `{}`: {err}", drv.endpoint))
           })
           .transpose()?;
-        let is_self_remote = remote_addr.is_some() && remote_addr == remote_cfg.self_obj_addr;
+        let is_self_remote = remote_addr.is_some_and(|addr| self_addrs.contains(&addr));
         if let Some(path) = drv.local_path.as_deref().filter(|s| !s.is_empty())
           && (remote_addr.is_none() || is_self_remote)
         {
@@ -312,7 +341,7 @@ impl PoolControlPlane {
               .map_err(|err| format!("invalid remote_addr `{raw}`: {err}"))
           })
           .transpose()?;
-        let is_self_remote = remote_addr.is_some() && remote_addr == remote_cfg.self_obj_addr;
+        let is_self_remote = remote_addr.is_some_and(|addr| self_addrs.contains(&addr));
         let has_local_path = drv.local_path.as_deref().is_some_and(|s| !s.is_empty());
 
         if has_local_path && (remote_addr.is_none() || is_self_remote) {

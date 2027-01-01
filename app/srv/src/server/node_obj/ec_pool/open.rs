@@ -22,7 +22,7 @@ use anydb_obj_pool::{
 };
 use anydb_obj_server::{ObjPeerConn, PeerObjClient};
 use anydb_spi_obj::{ObjErr, ObjKey};
-use anydb_spi_type::{NodeEndpointSet, NodeId, PoolId, offset_peer_addr};
+use anydb_spi_type::{NodeEndpointSet, NodeId, PoolId};
 use hio::PlatDriver;
 use hio_ctrl::equal_jitter_us;
 use hio_exec::{Either, select, spawn_local, timeout};
@@ -43,8 +43,9 @@ use super::{
   cluster_expand::RemoteExpandCfg,
   collect_peer_endpoint_sets, connect_and_describe_peer_multi, has_local_ec_marker,
   layout::{
-    EcPoolLayout, SlotStore, build_initial_ec_sets, decode_ec_pool_layout, format_vol_endpoint,
-    fresh_group, peer_addresses, register_drive_uuid, restore_ec_sets, self_obj_addrs,
+    EcPoolLayout, SlotStore, build_initial_ec_sets, collect_offline_peer_addrs,
+    decode_ec_pool_layout, format_vol_endpoint, fresh_group_from_groups, peer_host_groups,
+    register_drive_uuid, restore_ec_sets, self_obj_addr_set,
   },
   replicas, resolve_or_persist_ec_layout,
   topo_resolver::{
@@ -84,9 +85,10 @@ async fn gather_cluster_ec_drives(
       "peer_mtls requires the `quic-mtls` feature",
     )));
   }
-  let self_obj_addr_li = self_obj_addrs(cfg);
-  let host_addr_li = peer_addresses(cfg);
-  let single_local = host_addr_li.is_empty();
+  let self_obj_addr_li = self_obj_addr_set(cfg);
+  let host_groups = peer_host_groups(cfg, peer_sets);
+  let host_addr_li: Vec<SocketAddr> = host_groups.iter().map(|g| g.primary).collect();
+  let single_local = host_groups.is_empty();
   let self_node_id = node_id_label(cfg);
   let self_remote_addr: Box<str> = if single_local {
     Box::from("")
@@ -117,11 +119,7 @@ async fn gather_cluster_ec_drives(
     return Ok((vec![local_specs], Vec::new(), None));
   }
 
-  let remote_addrs: Vec<SocketAddr> = host_addr_li
-    .iter()
-    .copied()
-    .filter(|a| !self_obj_addr_li.contains(a))
-    .collect();
+  let remote_groups: Vec<_> = host_groups.iter().filter(|g| !g.is_self).collect();
   let connect_stop = stop.child();
   let deadline = if allow_degraded {
     Instant::now() + DEGRADED_PEER_CONNECT_TIMEOUT
@@ -131,35 +129,43 @@ async fn gather_cluster_ec_drives(
   let peer_mtls = cfg.dir_services.peer_mtls.clone();
   let endpoints = cfg.dir_services.advertise_endpoint_li.clone();
   let shared_sets: Rc<[(NodeId, NodeEndpointSet)]> = Rc::from(peer_sets.to_vec());
-  let peer_tasks: Vec<_> = remote_addrs
+  let peer_tasks: Vec<_> = remote_groups
     .iter()
-    .map(|&addr| {
+    .enumerate()
+    .map(|(gidx, group)| {
       let task_stop = connect_stop.clone();
       let task_mtls = peer_mtls.clone();
       let task_eps = endpoints.clone();
       let task_sets = Rc::clone(&shared_sets);
+      let task_addrs = group.addrs.clone();
       spawn_local(async move {
         let sec = PeerRpcSecurity {
           endpoints: task_eps.as_ref(),
           peer_mtls: task_mtls.as_ref(),
         };
-        let res =
-          connect_and_describe_peer_multi(addr, core_idx, sec, &task_sets, &task_stop, deadline)
-            .await;
+        let res = connect_and_describe_peer_multi(
+          &task_addrs,
+          core_idx,
+          sec,
+          &task_sets,
+          &task_stop,
+          deadline,
+        )
+        .await;
         if res.is_err() && !allow_degraded {
           task_stop.trigger();
         }
-        (addr, res)
+        (gidx, res)
       })
     })
     .collect();
 
-  let mut remote_map = HashMap::with_capacity(remote_addrs.len());
+  let mut remote_map = HashMap::with_capacity(remote_groups.len());
   let mut first_err = None;
   for task in peer_tasks {
     match task.await {
-      Ok((addr, Ok(info))) => {
-        remote_map.insert(addr, info);
+      Ok((gidx, Ok(info))) => {
+        remote_map.insert(gidx, info);
       }
       Ok((_, Err(err))) => {
         first_err.get_or_insert(err);
@@ -174,17 +180,12 @@ async fn gather_cluster_ec_drives(
     return Err(err);
   }
 
-  let mut host_drive_li = Vec::with_capacity(host_addr_li.len() + 1);
-  let mut remote_peer_conns = Vec::with_capacity(remote_addrs.len());
-  let mut local_slot = Some(local_specs);
-  for &peer_addr in &host_addr_li {
-    if self_obj_addr_li.contains(&peer_addr) {
-      if let Some(specs) = local_slot.take() {
-        host_drive_li.push(specs);
-      }
-      continue;
-    }
-    let Some((peer_conn, desc)) = remote_map.remove(&peer_addr) else {
+  let mut host_drive_li = Vec::with_capacity(remote_groups.len() + 1);
+  host_drive_li.push(local_specs);
+  let mut remote_peer_conns = Vec::with_capacity(remote_groups.len());
+  for (gidx, group) in remote_groups.into_iter().enumerate() {
+    let peer_addr = group.primary;
+    let Some((peer_conn, desc)) = remote_map.remove(&gidx) else {
       if allow_degraded {
         continue;
       }
@@ -197,9 +198,22 @@ async fn gather_cluster_ec_drives(
         "peer `{peer_addr}` reported zero drives"
       )));
     }
-    remote_peer_conns.push((peer_addr, Rc::clone(&peer_conn)));
-    let peer_node_id: Box<str> = replicas::find_peer_endpoint_set(peer_sets, "", Some(peer_addr))
-      .map(|(nid, _)| nid.0.to_string())
+    let conn_addr = peer_conn.addr();
+    remote_peer_conns.push((conn_addr, Rc::clone(&peer_conn)));
+    for &addr in &group.addrs {
+      if addr != conn_addr {
+        remote_peer_conns.push((addr, Rc::clone(&peer_conn)));
+      }
+    }
+    let peer_node_id: Box<str> = group
+      .node_id
+      .or_else(|| {
+        group
+          .addrs
+          .iter()
+          .find_map(|&a| replicas::find_peer_endpoint_set(peer_sets, "", Some(a)).map(|(nid, _)| nid))
+      })
+      .map(|nid| nid.0.to_string())
       .filter(|id| id.as_str() != self_node_id.as_ref())
       .map_or_else(|| Box::from(""), Box::from);
     let mut remote_specs = Vec::with_capacity(desc.drive_li.len());
@@ -207,7 +221,7 @@ async fn gather_cluster_ec_drives(
       let uuid = register_drive_uuid(
         &mut seen_uuid,
         info.vol_uuid,
-        &format!("peer#{peer_addr}-d{}", info.drive_id),
+        &format!("peer#{conn_addr}-d{}", info.drive_id),
       )?;
       let cli = Rc::new(PeerObjClient::remote_conn_reconnect(
         Rc::clone(&peer_conn),
@@ -227,15 +241,12 @@ async fn gather_cluster_ec_drives(
             vol_uuid: uuid,
             node_id: peer_node_id.clone(),
             local_path: Box::from(""),
-            remote_addr: Box::from(peer_addr.to_string()),
+            remote_addr: Box::from(conn_addr.to_string()),
           },
         },
       ));
     }
     host_drive_li.push(remote_specs);
-  }
-  if let Some(specs) = local_slot.take() {
-    host_drive_li.insert(0, specs);
   }
   if host_drive_li.len() > 1 {
     host_drive_li.sort_by(|a, b| {
@@ -446,13 +457,10 @@ pub(in super::super) async fn open_persisted_ec_pool(
     .map(|drive| (drive.store.uuid, drive.store.store.clone()))
     .collect();
   let is_degraded = peer_connect_err.is_some();
+  let host_groups = peer_host_groups(cfg, &peer_sets);
   let offline_peer_addrs: HashSet<SocketAddr> = if is_degraded {
-    let self_addrs = self_obj_addrs(cfg);
     let connected: HashSet<SocketAddr> = peer_conns.iter().map(|(a, _)| *a).collect();
-    peer_addresses(cfg)
-      .into_iter()
-      .filter(|a| !self_addrs.contains(a) && !connected.contains(a))
-      .collect()
+    collect_offline_peer_addrs(&host_groups, &connected, &peer_sets)
   } else {
     HashSet::new()
   };
@@ -466,7 +474,7 @@ pub(in super::super) async fn open_persisted_ec_pool(
     }
   }
   let writer_id = derive_meta_writer_id(cfg, &primary);
-  let group = fresh_group(cfg, ec_k, ec_m);
+  let group = fresh_group_from_groups(&host_groups, ec_k, ec_m);
   let discovery = async {
     if is_degraded {
       let mut dctx = replicas::DegradedResolveCtx {
@@ -707,19 +715,19 @@ pub(in super::super) async fn open_persisted_ec_pool(
         if stop.hit() {
           return Err(Error::Stopped);
         }
-        let host_addr_li = peer_addresses(cfg);
-        let non_zero_self_obj_li: Vec<SocketAddr> = cfg
+        let host_addr_li: Vec<SocketAddr> = host_groups.iter().map(|g| g.primary).collect();
+        let non_zero_self_obj_li = self_obj_addr_set(cfg);
+        let endpoints = cfg
           .dir_services
-          .effective_peer_listen_li(cfg.node.peer_listen)
-          .into_iter()
-          .filter(|b| b.port() != 0)
-          .map(|b| offset_peer_addr(b, 1))
-          .collect();
+          .effective_advertise_endpoints(cfg.node.peer_listen)
+          .ok()
+          .flatten()
+          .or_else(|| cfg.dir_services.advertise_endpoint_li.clone());
         let remote_cfg = RemoteExpandCfg {
           node_id: node_id_label(cfg),
           self_obj_addr: self_advertised_obj_addr(&host_addr_li, &non_zero_self_obj_li),
           core_idx,
-          endpoints: cfg.dir_services.advertise_endpoint_li.clone(),
+          endpoints,
           peer_mtls: cfg.dir_services.peer_mtls.clone(),
           connect_timeout: EC_DRIVE_RPC_TIMEOUT,
           rpc_timeout: EC_DRIVE_RPC_TIMEOUT,

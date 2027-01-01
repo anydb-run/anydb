@@ -7,7 +7,7 @@ use anydb_net::Shutdown;
 use anydb_obj_disk::{DiskCfg, PreparedRawVolumes};
 use anydb_obj_heal::SharedIoBudget;
 use anydb_obj_server::PoolSlotHandle;
-use anydb_spi_type::offset_peer_addr;
+use anydb_spi_type::{NetClass as SpiNetClass, offset_peer_addr};
 use hio_exec::cold_pin;
 use hio_rpc::{PathMeta, PlaneMask};
 
@@ -476,16 +476,32 @@ fn boot_sibling_obj<'a>(
       .map(|&base| offset_peer_addr(base, 1))
       .collect();
     let classes = resolve_listen_net_classes(&svc_addrs, sec.endpoints, 1);
-    let peer_paths: Vec<PathMeta> = peer_listen_li
-      .iter()
-      .copied()
-      .zip(classes)
-      .map(|(base, nc)| {
-        PathMeta::new(connect_local_service_addr(base, 1))
+    let mut peer_paths: Vec<PathMeta> = Vec::with_capacity(peer_listen_li.len());
+    for (base, nc) in peer_listen_li.iter().copied().zip(classes) {
+      let target = connect_local_service_addr(base, 1);
+      if peer_paths.iter().any(|p| p.addr == target) {
+        continue;
+      }
+      let matched_ep = sec.endpoints.and_then(|eps| {
+        eps.as_slice().iter().find(|ep| {
+          ep.addr == target
+            || ep.addr == base
+            || offset_peer_addr(ep.addr, 1) == target
+            || offset_peer_addr(ep.addr, 1) == offset_peer_addr(base, 1)
+        })
+      });
+      let (nic_group, weight) = matched_ep.map_or_else(
+        || (u8::from(nc == SpiNetClass::Public), 100),
+        |ep| (ep.nic_group, ep.weight),
+      );
+      peer_paths.push(
+        PathMeta::new(target)
           .with_net_class(spi_to_rpc_net_class(nc))
           .with_planes(PlaneMask::BULK)
-      })
-      .collect();
+          .with_nic_group(nic_group)
+          .with_weight(weight),
+      );
+    }
     let store = cold_pin(|| {
       rpc::connect_local_ec_pool_client_li(
         &peer_paths,

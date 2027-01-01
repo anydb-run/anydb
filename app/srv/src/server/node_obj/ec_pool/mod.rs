@@ -28,9 +28,10 @@ pub use gc::{
 };
 pub(super) use gc::{default_cluster_coord, spawn_ec_gc_loop};
 use hio::PlatDriver;
-use hio_exec::{Either, select};
+use hio_exec::{Either, select, timeout};
+use hio_rpc::PathMeta;
 use ihash::{HashSet, HashSetExt};
-pub(super) use layout::fresh_group;
+pub(super) use layout::{fresh_group, peer_host_groups};
 pub use layout::{EcPoolLayout, decode_ec_pool_layout, sort_peer_addr_li};
 use layout::{SlotStore, build_initial_ec_sets, encode_ec_layout, restore_ec_sets};
 pub(super) use open::{EcPoolOpenSpec, cold_start_backoff, open_persisted_ec_pool};
@@ -52,7 +53,7 @@ use super::{
   POOL_LAYOUT_KEY,
   init_intent::{PoolInitIntent, verify_layout_matches_intent},
   rpc::{
-    PeerConnectSpec, PeerObjRpcConn, PeerRpcSecurity, connect_and_describe_peer,
+    PeerConnectSpec, PeerObjRpcConn, PeerRpcSecurity, bulk_meta, cap_bulk_paths_by_family,
     connect_peer_obj_rpc_paths, peer_handshake_timeout, wait::sleep_stop,
   },
   vol_owner::VOL_OWNER_KEY,
@@ -212,8 +213,8 @@ pub(super) fn collect_peer_endpoint_sets(
   out
 }
 
-pub(super) async fn connect_and_describe_peer_multi(
-  addr: SocketAddr,
+pub(in super::super) async fn connect_and_describe_peer_multi(
+  addrs: &[SocketAddr],
   core_idx: usize,
   sec: PeerRpcSecurity<'_>,
   peer_sets: &[(NodeId, NodeEndpointSet)],
@@ -223,18 +224,28 @@ pub(super) async fn connect_and_describe_peer_multi(
   Rc<ObjPeerConn<PlatDriver, PeerObjRpcConn>>,
   DescribeDrivesResp,
 )> {
-  let paths = replicas::find_peer_endpoint_set(peer_sets, "", Some(addr))
-    .and_then(|(_, set)| replicas::mapped_bulk_endpoint_set(set, Some(addr)))
-    .and_then(|bulk| ObjPeerConn::<PlatDriver>::path_metas_from_endpoint_set(&bulk).ok())
-    .filter(|metas| metas.len() > 1);
-  let Some(paths) = paths else {
-    return connect_and_describe_peer(addr, core_idx, sec, stop, deadline).await;
-  };
+  let primary_addr = *addrs
+    .first()
+    .ok_or_else(|| Error::Invalid(String::from("obj peer connect requires at least one address")))?;
+  let mut paths: Vec<PathMeta> = addrs
+    .iter()
+    .find_map(|&addr| {
+      replicas::find_peer_endpoint_set(peer_sets, "", Some(addr))
+        .and_then(|(_, set)| replicas::mapped_bulk_endpoint_set(set, Some(addr)))
+        .and_then(|bulk| ObjPeerConn::<PlatDriver>::path_metas_from_endpoint_set(&bulk).ok())
+    })
+    .unwrap_or_default();
+  for &addr in addrs {
+    if !paths.iter().any(|m| m.addr == addr) {
+      paths.push(bulk_meta(addr, sec));
+    }
+  }
+  let paths = cap_bulk_paths_by_family(paths);
   let hs = paths
     .iter()
     .map(|m| peer_handshake_timeout(m.addr))
     .max()
-    .unwrap_or_else(|| peer_handshake_timeout(addr));
+    .unwrap_or_else(|| peer_handshake_timeout(primary_addr));
   let mut last_err = None;
   while Instant::now() < deadline {
     let peer_conn = connect_peer_obj_rpc_paths(PeerConnectSpec {
@@ -251,7 +262,7 @@ pub(super) async fn connect_and_describe_peer_multi(
     if rem.is_zero() {
       break;
     }
-    let probe = hio_exec::timeout(rem, peer_conn.mounted_drives(Duration::from_secs(2)));
+    let probe = timeout(rem, peer_conn.mounted_drives(Duration::from_secs(2)));
     match select(stop.wait(), probe).await {
       Either::Left(()) => return Err(Error::Stopped),
       Either::Right(Ok(Ok(resp))) => return Ok((peer_conn, resp)),
@@ -267,7 +278,7 @@ pub(super) async fn connect_and_describe_peer_multi(
     }
   }
   Err(Error::Server(format!(
-    "obj peer `{addr}` cold-start describe failed: {}",
+    "obj peer `{primary_addr}` cold-start describe failed: {}",
     last_err.unwrap_or_else(|| String::from("timeout"))
   )))
 }

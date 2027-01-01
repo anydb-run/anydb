@@ -22,7 +22,7 @@ use super::{
   },
   EcPoolLayout, LocalDiskObj, NodeObjDrive, NodePoolMetaStore, POOL_LAYOUT_KEY, SlotStore,
   build_initial_ec_sets, cold_start_backoff, decode_ec_pool_layout,
-  layout::{format_vol_endpoint, slot_groups_by_host},
+  layout::{find_static_host_group, format_vol_endpoint, peer_host_groups, slot_groups_by_host},
   topo_resolver::{
     EC_DRIVE_RPC_TIMEOUT, make_disconnected_peer_conn, make_disconnected_peer_conn_from_endpoints,
     wrap_remote_drive,
@@ -550,6 +550,7 @@ fn fill_degraded_hosts(
   ctx: &mut DegradedResolveCtx<'_>,
 ) -> Result<(Vec<Host>, Vec<Box<str>>)> {
   let sec = peer_security(ctx.cfg);
+  let static_groups = peer_host_groups(ctx.cfg, ctx.peer_endpoints);
   let mut conn_by_addr: HashMap<SocketAddr, Rc<ObjPeerConn<PlatDriver, PeerObjRpcConn>>> = ctx
     .peer_conns
     .iter()
@@ -590,11 +591,7 @@ fn fill_degraded_hosts(
         let existing = conn_by_node
           .get(&nid.0)
           .cloned()
-          .or_else(|| {
-            bulk_set
-              .iter()
-              .find_map(|ep| conn_by_addr.get(&ep.addr).cloned())
-          })
+          .or_else(|| bulk_set.iter().find_map(|ep| conn_by_addr.get(&ep.addr).cloned()))
           .or_else(|| raw_addr.and_then(|addr| conn_by_addr.get(&addr).cloned()));
         let conn = match existing {
           Some(conn) => conn,
@@ -621,18 +618,24 @@ fn fill_degraded_hosts(
         }
         conn
       } else {
-        let addr = raw_addr.ok_or_else(|| {
-          invalid(&format!(
-            "missing PTOP remote_addr for offline drive `{}`",
-            format_vol_endpoint(uuid)
-          ))
-        })?;
-        match conn_by_addr.get(&addr) {
-          Some(existing) => Rc::clone(existing),
+        let group_addrs = find_static_host_group(&static_groups, loc.node_id.as_ref(), raw_addr)
+          .map(|g| g.addrs.clone())
+          .unwrap_or_default();
+        let addrs: Vec<SocketAddr> = if !group_addrs.is_empty() {
+          group_addrs
+        } else if let Some(addr) = raw_addr {
+          vec![addr]
+        } else {
+          return Err(invalid(&format!("missing PTOP remote_addr for offline drive `{}`", format_vol_endpoint(uuid))));
+        };
+        match addrs.iter().find_map(|a| conn_by_addr.get(a).cloned()) {
+          Some(existing) => existing,
           None => {
-            let conn = make_disconnected_peer_conn(addr, ctx.core_idx, sec)?;
-            conn_by_addr.insert(addr, Rc::clone(&conn));
-            ctx.peer_conns.push((addr, Rc::clone(&conn)));
+            let conn = make_disconnected_peer_conn(&addrs, ctx.core_idx, sec)?;
+            for a in addrs {
+              conn_by_addr.insert(a, Rc::clone(&conn));
+              ctx.peer_conns.push((a, Rc::clone(&conn)));
+            }
             conn
           }
         }
@@ -683,7 +686,12 @@ pub(super) async fn resolve_degraded(
   let local_li = local_drive_li(ctx.hosts);
   verify_local_li(&local_li, &stored, None).await?;
 
-  let total_hosts = ctx.config.members.len();
+  let host_groups = peer_host_groups(ctx.cfg, ctx.peer_endpoints);
+  let total_hosts = if host_groups.is_empty() {
+    ctx.config.members.len()
+  } else {
+    host_groups.len()
+  };
   let host_slot_groups = slot_groups_by_host(total_hosts, stored.slots.len(), ec_k, ec_m)?;
   let orig_group = orig_group_uuids(&stored.slots, &host_slot_groups)?;
   if votes.iter().any(|id| !orig_group.contains(id)) {

@@ -8,12 +8,11 @@ use anydb_obj_disk::{DiskCfg, DiskObjStore, InspectedVolKeys, PreparedRawVolumes
 use anydb_obj_server::{PeerObjClient, RemoteOnly};
 use anydb_obj_wal_rep::{ReplicaProbe, probe_replica};
 use anydb_spi_obj::{DeleteCond, ObjErr, ObjKey, ObjStore, PutCond};
-use anydb_spi_type::offset_peer_addr;
 use crc32c_simd::{seal_tagged_frame, verify_tagged_frame};
 use hio::PlatDriver;
 
 use super::{
-  EcInitHook, EcInitStage, EcPoolLayout, POOL_LAYOUT_KEY, decode_ec_pool_layout,
+  EcInitHook, EcInitStage, EcPoolLayout, POOL_LAYOUT_KEY, decode_ec_pool_layout, ec_pool,
   init_intent::{
     MPOOL_INIT_INTENT_KEY, POOL_INIT_INTENT_KEY, PoolInitIntent, decode_pool_init_intent,
     layout_cluster_id, verify_intent_slots_match_drives, verify_layout_matches_intent,
@@ -315,36 +314,26 @@ async fn find_pool_layout(ctx: &EnsureVolOwnerCtx<'_>) -> Result<EcPoolLayout> {
   if let Ok(obj) = ctx.meta_store.get(&key).await {
     return decode_ec_pool_layout(&obj.data);
   }
-  let self_addrs: Vec<SocketAddr> = ctx
-    .cfg
-    .dir_services
-    .effective_peer_listen_li(ctx.cfg.node.peer_listen)
+  let remote_groups: Vec<_> = ec_pool::peer_host_groups(ctx.cfg, &[])
     .into_iter()
-    .map(|b| offset_peer_addr(b, 1))
-    .collect();
-  let remote_peers: Vec<SocketAddr> = ctx
-    .cfg
-    .node
-    .obj_peer_li
-    .iter()
-    .copied()
-    .filter(|addr| !self_addrs.contains(addr))
+    .filter(|g| !g.is_self)
     .collect();
   let sec = rpc::peer_security(ctx.cfg);
   let total_deadline = Instant::now() + Duration::from_secs(5);
   let per_peer = Duration::from_millis(1_500);
-  for (idx, addr) in remote_peers.iter().copied().enumerate() {
+  for (idx, group) in remote_groups.iter().enumerate() {
     let now = Instant::now();
     if now >= total_deadline {
       break;
     }
     let left = total_deadline.saturating_duration_since(now);
-    let share = left / u32::try_from(remote_peers.len() - idx).unwrap_or(1).max(1);
+    let share = left / u32::try_from(remote_groups.len() - idx).unwrap_or(1).max(1);
     let peer_deadline = now + share.min(per_peer);
-    let (conn, desc) = match rpc::connect_and_describe_peer(
-      addr,
+    let (conn, desc) = match ec_pool::connect_and_describe_peer_multi(
+      &group.addrs,
       ctx.core_idx,
       sec,
+      &[],
       ctx.stop,
       peer_deadline,
     )

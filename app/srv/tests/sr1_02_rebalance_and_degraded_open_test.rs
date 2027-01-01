@@ -7,7 +7,7 @@
 use core::{error::Error as CoreError, time::Duration};
 use std::{
   env, fs,
-  net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
   path::{Path, PathBuf},
   process,
   thread::sleep as std_sleep,
@@ -517,6 +517,133 @@ async fn sr1_02_rebalance_coord_uses_independent_lease_key() -> TestResult {
   assert!(meta.head(&parse_key("sys/pool/gc_lease")?).await.is_ok());
   sleep(Duration::from_millis(120)).await;
   assert!(rb1.try_acquire_or_renew().await? && !rb0.try_acquire_or_renew().await?);
+  Ok(())
+}
+
+fn alloc_peer_base_on(ip: IpAddr) -> TestResult<SocketAddr> {
+  for _ in 0..64 {
+    let base = UdpSocket::bind((ip, 0))?;
+    let port = base.local_addr()?.port();
+    if port < u16::MAX - 1
+      && UdpSocket::bind((ip, port + 1)).is_ok()
+      && UdpSocket::bind((ip, port + 2)).is_ok()
+    {
+      return Ok(SocketAddr::new(ip, port));
+    }
+  }
+  Err("unable to allocate contiguous UDP peer port triplet".into())
+}
+
+#[test]
+fn sr1_02_dualstack_cold_start_and_single_family_degraded_open() -> TestResult {
+  let root = temp_dir("dualstack-4-2")?;
+  let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+  let second_ip = if UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+    IpAddr::V6(Ipv6Addr::LOCALHOST)
+  } else {
+    v4
+  };
+  let mut bases: Vec<(SocketAddr, SocketAddr)> = Vec::with_capacity(3);
+  for _ in 0..3 {
+    let pa = loop {
+      let cand = alloc_peer_base_on(v4)?;
+      if !bases.iter().any(|&(a, b)| {
+        a.port().abs_diff(cand.port()) < 3 || (second_ip == v4 && b.port().abs_diff(cand.port()) < 3)
+      }) {
+        break cand;
+      }
+    };
+    let pb = loop {
+      let cand = alloc_peer_base_on(second_ip)?;
+      let overlap_a = second_ip == v4 && pa.port().abs_diff(cand.port()) < 3;
+      let overlap_prev = bases.iter().any(|&(a, b)| {
+        b.port().abs_diff(cand.port()) < 3 || (second_ip == v4 && a.port().abs_diff(cand.port()) < 3)
+      });
+      if !overlap_a && !overlap_prev {
+        break cand;
+      }
+    };
+    bases.push((pa, pb));
+  }
+  let mut obj_peers = Vec::with_capacity(6);
+  let mut cons_peers = Vec::with_capacity(6);
+  for (idx, &(pa, pb)) in bases.iter().enumerate() {
+    let nid = (idx + 1) as u32;
+    obj_peers.push(offset_peer_addr(pa, 1));
+    obj_peers.push(offset_peer_addr(pb, 1));
+    cons_peers.push((nid, offset_peer_addr(pa, 2)));
+    cons_peers.push((nid, offset_peer_addr(pb, 2)));
+  }
+  let mut dirs = Vec::with_capacity(3);
+  let mut cfgs = Vec::with_capacity(3);
+  for (idx, &(pa, pb)) in bases.iter().enumerate() {
+    let dir = root.0.join(format!("n{idx}"));
+    let mut cfg = make_node_cfg(&dir, (idx + 1) as u32, pa, &obj_peers, 2)?;
+    cfg.dir_services.peer_listen_li = vec![pa, pb];
+    cfg.node.consensus_peer_li = cons_peers.clone();
+    dirs.push(dir);
+    cfgs.push(cfg);
+  }
+
+  let mut booted =
+    spawn_obj_nodes_parallel(cfgs.iter().cloned().map(|c| (c, Vec::new())).collect())?;
+  let (n2, n1, n0) = (
+    booted.pop().ok_or("missing n2")?,
+    booted.pop().ok_or("missing n1")?,
+    booted.pop().ok_or("missing n0")?,
+  );
+  let (base_k, base_v) = ("sr1-02/ds-base", make_pattern(0x21, 32 * 1024));
+  n0.put(base_k, base_v.clone())?;
+  assert_eq!(n1.get(base_k)?, base_v);
+  assert_eq!(n2.get(base_k)?, base_v);
+
+  let (n1_eps, n2_eps) = Runtime::new()?.block_on(Box::pin(async {
+    Ok::<_, Box<dyn CoreError>>((
+      vec![
+        read_vol_uuid(&dirs[1].join("d0")).await?,
+        read_vol_uuid(&dirs[1].join("d1")).await?,
+      ],
+      vec![
+        read_vol_uuid(&dirs[2].join("d0")).await?,
+        read_vol_uuid(&dirs[2].join("d1")).await?,
+      ],
+    ))
+  }))?;
+  for n in [n0, n1, n2] {
+    n.stop()?;
+  }
+
+  // Restart with n2 down and n1 listening only on its second address family/channel (`pb`).
+  let mut n1_single_family = cfgs[1].clone();
+  n1_single_family.node.peer_listen = Some(bases[1].1);
+  n1_single_family.dir_services.peer_listen_li = vec![bases[1].1];
+  let n0_watch: Vec<String> = n1_eps.into_iter().chain(n2_eps.clone()).collect();
+  let mut deg = spawn_obj_nodes_parallel(vec![
+    (cfgs[0].clone(), n0_watch),
+    (n1_single_family, n2_eps),
+  ])?;
+  let (n1, n0) = (
+    deg.pop().ok_or("missing n1")?,
+    deg.pop().ok_or("missing n0")?,
+  );
+  let health = n0.health_li()?;
+  assert_eq!(health.len(), 4);
+  assert_eq!(health[0], DriveHealth::Healthy);
+  assert_eq!(health[1], DriveHealth::Healthy);
+  assert_eq!(health[2], DriveHealth::CircuitOpen);
+  assert_eq!(health[3], DriveHealth::CircuitOpen);
+  assert_eq!(n0.get(base_k)?, base_v);
+
+  let (deg_k, deg_v) = ("sr1-02/ds-degraded", make_pattern(0x63, 48 * 1024));
+  n0.put(deg_k, deg_v.clone())?;
+  assert_eq!(n1.get(deg_k)?, deg_v);
+
+  let n2 = spawn_obj_node(cfgs[2].clone(), Vec::new())?;
+  wait_healed(&n0, deg_k, "sr1-02/ds-probe", Duration::from_secs(20))?;
+  assert_eq!(n2.get(deg_k)?, deg_v);
+  for n in [n0, n1, n2] {
+    n.stop()?;
+  }
   Ok(())
 }
 

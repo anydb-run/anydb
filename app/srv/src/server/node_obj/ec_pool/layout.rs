@@ -5,9 +5,9 @@ use std::net::{IpAddr, SocketAddr};
 use anydb_base::encode_hex;
 use anydb_obj_pool::{DriveLocator, DriveSpec, ErasureSetCfg, host_interleaved_set};
 use anydb_obj_server::FreshGroup;
-use anydb_spi_type::{SetId, offset_peer_addr};
+use anydb_spi_type::{NodeEndpointSet, NodeId, PlaneMask, SetId, offset_peer_addr};
 use crc32c_simd::{TAG_TRAILER_LEN, seal_tagged_frame, verify_tagged_frame};
-use ihash::{HashMap, HashMapExt, HashSet};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::super::POOL_LAYOUT_KEY;
 use crate::{
@@ -278,51 +278,210 @@ pub(super) fn restore_ec_sets(
   Ok((sets, locator_li))
 }
 
-pub(super) fn self_obj_addrs(cfg: &DaemonCfg) -> Vec<SocketAddr> {
-  cfg
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PeerHostGroup {
+  pub(super) node_id: Option<NodeId>,
+  pub(super) is_self: bool,
+  pub(super) addrs: Vec<SocketAddr>,
+  pub(super) primary: SocketAddr,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostGroupKey {
+  SelfHost,
+  Node(u64),
+  Addr(SocketAddr),
+}
+
+fn addr_sort_key(a: SocketAddr) -> ((u8, u128), u16) {
+  let ip_key = match a.ip() {
+    IpAddr::V4(v4) => (0_u8, u128::from(u32::from(v4))),
+    IpAddr::V6(v6) => (1_u8, u128::from(v6)),
+  };
+  (ip_key, a.port())
+}
+
+/// Returns deduplicated non-unspecified local object RPC addresses merged from
+/// `effective_peer_listen_li` (`+1`) and `advertise_endpoint_li` `BULK` mappings.
+pub(super) fn self_obj_addr_set(cfg: &DaemonCfg) -> Vec<SocketAddr> {
+  let mut addrs = Vec::new();
+  let mut push = |addr: SocketAddr| {
+    if !addr.ip().is_unspecified() && addr.port() != 0 && !addrs.contains(&addr) {
+      addrs.push(addr);
+    }
+  };
+  for base in cfg
     .dir_services
     .effective_peer_listen_li(cfg.node.peer_listen)
-    .into_iter()
-    .map(|b| offset_peer_addr(b, 1))
-    .collect()
+  {
+    if !base.ip().is_unspecified() && base.port() != 0 {
+      push(offset_peer_addr(base, 1));
+    }
+  }
+  if let Some(eps) = &cfg.dir_services.advertise_endpoint_li {
+    for ep in eps.for_plane(PlaneMask::BULK) {
+      let addr = if ep.plane.intersects(PlaneMask::DATA | PlaneMask::CONTROL) {
+        offset_peer_addr(ep.addr, 1)
+      } else {
+        ep.addr
+      };
+      push(addr);
+    }
+  }
+  sort_peer_addr_li(&mut addrs);
+  addrs
+}
+
+pub(super) fn self_obj_addrs(cfg: &DaemonCfg) -> Vec<SocketAddr> {
+  self_obj_addr_set(cfg)
 }
 
 /// Sorts and deduplicates peer endpoints by binary IP order then port without heap allocation.
 pub fn sort_peer_addr_li(addr_li: &mut Vec<SocketAddr>) {
-  addr_li.sort_by_key(|a| {
-    let ip_key = match a.ip() {
-      IpAddr::V4(v4) => (0_u8, u128::from(u32::from(v4))),
-      IpAddr::V6(v6) => (1_u8, u128::from(v6)),
-    };
-    (ip_key, a.port())
-  });
+  addr_li.sort_by_key(|&a| addr_sort_key(a));
   addr_li.dedup();
 }
 
-pub(super) fn peer_addresses(cfg: &DaemonCfg) -> Vec<SocketAddr> {
-  let self_obj_addr_li = self_obj_addrs(cfg);
-  let mut host_addr_li = cfg.node.obj_peer_li.clone();
-  let single_local = host_addr_li.is_empty();
-  if !single_local
-    && !self_obj_addr_li.iter().any(|a| host_addr_li.contains(a))
-    && let Some(self_addr) = self_obj_addr_li
-      .into_iter()
-      .find(|a| !a.ip().is_unspecified())
-  {
-    host_addr_li.push(self_addr);
+/// Groups flat `obj_peer_li` addresses into logical hosts using `self_obj_addr_set`,
+/// `peer_sets`, and static `consensus_peer_li` hints, falling back to singleton groups.
+pub(super) fn peer_host_groups(
+  cfg: &DaemonCfg,
+  peer_sets: &[(NodeId, NodeEndpointSet)],
+) -> Vec<PeerHostGroup> {
+  if cfg.node.obj_peer_li.is_empty() {
+    return Vec::new();
   }
-  sort_peer_addr_li(&mut host_addr_li);
-
-  host_addr_li
+  let self_addrs = self_obj_addr_set(cfg);
+  let self_node_id = cfg
+    .engine
+    .shared
+    .node_id
+    .filter(|&id| id != 0)
+    .map(|id| NodeId::new(u64::from(id)));
+  let mut all_addrs = Vec::with_capacity(cfg.node.obj_peer_li.len() + 1);
+  for &addr in &cfg.node.obj_peer_li {
+    if !all_addrs.contains(&addr) {
+      all_addrs.push(addr);
+    }
+  }
+  if !self_addrs.iter().any(|a| all_addrs.contains(a))
+    && let Some(&self_addr) = self_addrs.first()
+  {
+    all_addrs.push(self_addr);
+  }
+  let mut keyed: Vec<(HostGroupKey, PeerHostGroup)> = Vec::with_capacity(all_addrs.len());
+  for addr in all_addrs {
+    let (key, node_id, is_self) = if self_addrs.contains(&addr) {
+      (HostGroupKey::SelfHost, self_node_id, true)
+    } else if let Some((nid, _)) = super::replicas::find_peer_endpoint_set(peer_sets, "", Some(addr))
+    {
+      if self_node_id == Some(nid) {
+        (HostGroupKey::SelfHost, self_node_id, true)
+      } else {
+        (HostGroupKey::Node(nid.0), Some(nid), false)
+      }
+    } else if let Some(&(cid, _)) = cfg
+      .node
+      .consensus_peer_li
+      .iter()
+      .find(|&&(cid, c_addr)| cid != 0 && addr.port() != 0 && c_addr == offset_peer_addr(addr, 1))
+    {
+      let nid = NodeId::new(u64::from(cid));
+      if self_node_id == Some(nid) {
+        (HostGroupKey::SelfHost, self_node_id, true)
+      } else {
+        (HostGroupKey::Node(nid.0), Some(nid), false)
+      }
+    } else {
+      (HostGroupKey::Addr(addr), None, false)
+    };
+    if let Some((_, group)) = keyed.iter_mut().find(|(k, _)| *k == key) {
+      group.addrs.push(addr);
+    } else {
+      keyed.push((
+        key,
+        PeerHostGroup {
+          node_id,
+          is_self,
+          addrs: vec![addr],
+          primary: addr,
+        },
+      ));
+    }
+  }
+  let mut groups: Vec<PeerHostGroup> = keyed
+    .into_iter()
+    .map(|(_, mut group)| {
+      sort_peer_addr_li(&mut group.addrs);
+      group.primary = group.addrs[0];
+      group
+    })
+    .collect();
+  groups.sort_by_key(|g| addr_sort_key(g.primary));
+  groups
 }
 
-pub(in super::super) fn fresh_group(cfg: &DaemonCfg, ec_k: u8, ec_m: u8) -> FreshGroup {
+pub(super) fn peer_addresses(cfg: &DaemonCfg) -> Vec<SocketAddr> {
+  peer_host_groups(cfg, &[])
+    .into_iter()
+    .map(|g| g.primary)
+    .collect()
+}
+
+pub(super) fn fresh_group_from_groups(
+  groups: &[PeerHostGroup],
+  ec_k: u8,
+  ec_m: u8,
+) -> FreshGroup {
   FreshGroup {
     ec_k,
     ec_m,
-    members: peer_addresses(cfg)
-      .iter()
-      .map(ToString::to_string)
-      .collect(),
+    members: groups.iter().map(|g| g.primary.to_string()).collect(),
   }
+}
+
+pub(in super::super) fn fresh_group(cfg: &DaemonCfg, ec_k: u8, ec_m: u8) -> FreshGroup {
+  fresh_group_from_groups(&peer_host_groups(cfg, &[]), ec_k, ec_m)
+}
+
+pub(super) fn find_static_host_group<'a>(
+  groups: &'a [PeerHostGroup],
+  node_id: &str,
+  addr: Option<SocketAddr>,
+) -> Option<&'a PeerHostGroup> {
+  if !node_id.is_empty()
+    && let Ok(raw_id) = node_id.parse::<u64>()
+    && let Some(g) = groups.iter().find(|g| g.node_id == Some(NodeId::new(raw_id)))
+  {
+    return Some(g);
+  }
+  addr.and_then(|a| groups.iter().find(|g| g.addrs.contains(&a)))
+}
+
+pub(super) fn collect_offline_peer_addrs(
+  groups: &[PeerHostGroup],
+  connected: &HashSet<SocketAddr>,
+  peer_sets: &[(NodeId, NodeEndpointSet)],
+) -> HashSet<SocketAddr> {
+  let mut offline = HashSet::new();
+  for g in groups.iter().filter(|g| !g.is_self) {
+    let mut group_addrs = g.addrs.clone();
+    let nid_s = g.node_id.map_or_else(String::new, |id| id.0.to_string());
+    if let Some((_, set)) = super::replicas::find_peer_endpoint_set(peer_sets, &nid_s, Some(g.primary))
+      && let Some(bulk) = super::replicas::mapped_bulk_endpoint_set(set, Some(g.primary))
+    {
+      for ep in bulk.iter() {
+        if !group_addrs.contains(&ep.addr) {
+          group_addrs.push(ep.addr);
+        }
+      }
+    }
+    if group_addrs.iter().any(|a| connected.contains(a)) {
+      continue;
+    }
+    for a in group_addrs {
+      offline.insert(a);
+    }
+  }
+  offline
 }

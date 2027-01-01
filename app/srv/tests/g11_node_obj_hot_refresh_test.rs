@@ -6,10 +6,11 @@
 #[path = "g11_node_obj_hot_refresh_test/support.rs"]
 mod support;
 
+use core::time::Duration;
 use std::{
   error::Error,
   fs,
-  net::{IpAddr, Ipv4Addr},
+  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
   rc::Rc,
 };
 
@@ -17,8 +18,11 @@ use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_obj_server::ObjRpcServer;
 use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
+use anydb_spi_type::{
+  NetClass as SpiNetClass, NodeEndpoint, NodeEndpointSet, PlaneMask as SpiPlaneMask,
+};
 use anydb_srv::{
-  role::{CompiledRoleMask, NodeRole, NvmeDeviceCfg, validate_node_roles},
+  role::{CompiledRoleMask, NodeRole, NvmeDeviceCfg, ResolvedRoles, validate_node_roles},
   server::node_obj::{boot_node_obj, local_ec_pool_mp_cfg},
 };
 use hio::{PlatDriver, Runtime, spawn_local, time::timeout};
@@ -99,6 +103,10 @@ fn local_ec_pool_mp_cfg_aligns_with_bulk_mp_cfg_and_multicore_boot() -> TestRes 
     node_cfg.node.enabled_role_li = vec![NodeRole::Obj];
     node_cfg.node.peer_listen = Some(p0);
     node_cfg.dir_services.peer_listen_li = vec![p0, p1];
+    node_cfg.dir_services.advertise_endpoint_li = Some(NodeEndpointSet::new([
+      NodeEndpoint::new(p0, SpiNetClass::Private, SpiPlaneMask::ALL, 1, 300)?,
+      NodeEndpoint::new(p1, SpiNetClass::Private, SpiPlaneMask::ALL, 2, 100)?,
+    ])?);
     node_cfg.node.nvme_li = vec![NvmeDeviceCfg {
       path: nvme0,
       io_budget_cost: 4096,
@@ -122,6 +130,61 @@ fn local_ec_pool_mp_cfg_aligns_with_bulk_mp_cfg_and_multicore_boot() -> TestRes 
 
     stop.trigger();
     for h in core1_handles.into_iter().chain(core0_handles) {
+      let _ = timeout(TIMEOUT, h).await;
+    }
+    Ok::<(), Box<dyn Error>>(())
+  }))
+}
+
+#[test]
+fn remote_obj_pool_races_dead_paths_and_balances_families_past_max_paths() -> TestRes {
+  let runtime = Runtime::new()?;
+  runtime.block_on(Box::pin(async {
+    let bind_addr = if UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+      SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)
+    } else {
+      v4_loopback()
+    };
+    let srv_ep = server_ep(bind_addr, 15)?;
+    let live_addr = srv_ep.local_addr()?;
+    let srv = Rc::new(ObjRpcServer::new(srv_ep, MemObjStore::new()));
+    let srv_run = Rc::clone(&srv);
+    let _srv_task = spawn_local(async move {
+      let _ = srv_run.serve().await;
+    });
+
+    let dead_cnt = if bind_addr.is_ipv6() { 8 } else { 7 };
+    let mut dead_socks = Vec::with_capacity(dead_cnt);
+    let mut peers = Vec::with_capacity(dead_cnt + 1);
+    for _ in 0..dead_cnt {
+      let sock = UdpSocket::bind(v4_loopback())?;
+      peers.push(sock.local_addr()?);
+      dead_socks.push(sock);
+    }
+    drop(dead_socks);
+    peers.push(live_addr);
+
+    let dir = TempDir::new("remote-race")?;
+    let mut cfg = base_cfg()?;
+    cfg.conf_dir = dir.path().to_path_buf();
+    cfg.engine.shared.data_dir = None;
+    cfg.engine.shared.node_id = Some(9);
+    cfg.node.obj_peer_li = peers;
+
+    let stop = Shutdown::new();
+    let (store_opt, handles) = timeout(
+      Duration::from_millis(900),
+      boot_node_obj(&cfg, ResolvedRoles::default(), 0, &stop),
+    )
+    .await??;
+    let store = store_opt.ok_or("remote obj store missing")?;
+    let key = ObjKey::parse("g11/race/k0").map_err(|err| err.to_string())?;
+    store.put(&key, b"raced-ok", PutCond::if_absent()).await?;
+    assert_eq!(store.get(&key).await?.data, b"raced-ok");
+
+    srv.begin_drain();
+    stop.trigger();
+    for h in handles {
       let _ = timeout(TIMEOUT, h).await;
     }
     Ok::<(), Box<dyn Error>>(())
@@ -347,13 +410,11 @@ mod hot_refresh_cases {
       let stop = Shutdown::new();
       let coord = NodeTopoCoord::new(16);
       let coord_h = coord.spawn_actor(&stop)?;
+      let eps_a = NodeEndpointSet::single(bulk_ep(addr_a, 0, 100)?)?;
       let inc = coord
         .allocate_incarnation(
           NodeId::new(1),
-          (
-            Locality::default(),
-            NodeEndpointSet::single(bulk_ep(addr_a, 0, 100)?)?,
-          ),
+          (Locality::default(), eps_a.clone()),
           NodeRoleMask::DATA,
           NodeRoleMask::DATA,
           true,
@@ -365,7 +426,7 @@ mod hot_refresh_cases {
             id: NodeId::new(1),
             incarnation: inc,
             locality: Locality::default(),
-            endpoint_li: NodeEndpointSet::single(bulk_ep(addr_a, 0, 100)?)?,
+            endpoint_li: eps_a,
             roles: NodeRoleMask::DATA,
             ready_roles: NodeRoleMask::DATA,
             active: true,
@@ -377,15 +438,8 @@ mod hot_refresh_cases {
 
       let cli_ep = Rc::new(server_ep(v4_loopback(), 32)?);
       let conn_a = cli_ep.connect(addr_a).await?;
-      let peer_conn = Rc::new(ObjPeerConn::with_bulk_conns(
-        Rc::clone(&cli_ep),
-        vec![(
-          PathMeta::new(addr_a)
-            .with_planes(PlaneMask::BULK)
-            .with_weight(100),
-          conn_a,
-        )],
-      )?);
+      let meta_a = PathMeta::new(addr_a).with_planes(PlaneMask::BULK).with_weight(100);
+      let peer_conn = Rc::new(ObjPeerConn::with_bulk_conns(Rc::clone(&cli_ep), vec![(meta_a, conn_a)])?);
       let client: PeerObjClient<PlatDriver> =
         PeerObjClient::remote_pool_reconnect(Rc::clone(&peer_conn), TIMEOUT);
 
@@ -393,30 +447,18 @@ mod hot_refresh_cases {
       let refresh_h = spawn_obj_topo_coord_refresh_loop(coord.clone(), refresher, &stop)?;
 
       let (_, snap) = coord.snapshot().await?;
-      let changed = coord
-        .update_member_endpoints(
-          NodeId::new(1),
-          inc,
-          NodeEndpointSet::single(bulk_ep(addr_b, 1, 200)?)?,
-          snap.ver,
-        )
-        .await?;
-      assert!(changed);
+      let eps_b = NodeEndpointSet::single(bulk_ep(addr_b, 1, 200)?)?;
+      assert!(coord.update_member_endpoints(NodeId::new(1), inc, eps_b, snap.ver).await?);
 
       let dl = Instant::now() + TIMEOUT;
       while peer_conn.addr() != addr_b {
-        assert!(
-          Instant::now() < dl,
-          "timed out waiting for coord hot refresh"
-        );
+        assert!(Instant::now() < dl, "timed out waiting for coord hot refresh");
         sleep(Duration::from_millis(10)).await;
       }
 
       srv_a.begin_drain();
       let key = ObjKey::parse("g11/coord-refresh/k0").map_err(|err| err.to_string())?;
-      client
-        .put(&key, b"via-coord-refresh", PutCond::if_absent())
-        .await?;
+      client.put(&key, b"via-coord-refresh", PutCond::if_absent()).await?;
       assert_eq!(client.get(&key).await?.data, b"via-coord-refresh");
       assert_eq!(peer_conn.bulk_slot_views()[0].meta.addr, addr_b);
 
@@ -452,13 +494,11 @@ mod hot_refresh_cases {
       let stop = Shutdown::new();
       let coord = NodeTopoCoord::new(16);
       let coord_h = coord.spawn_actor(&stop)?;
+      let eps_a = NodeEndpointSet::single(bulk_ep(addr_a, 0, 100)?)?;
       let inc = coord
         .allocate_incarnation(
           NodeId::new(1),
-          (
-            Locality::default(),
-            NodeEndpointSet::single(bulk_ep(addr_a, 0, 100)?)?,
-          ),
+          (Locality::default(), eps_a.clone()),
           NodeRoleMask::DATA,
           NodeRoleMask::DATA,
           true,
@@ -470,7 +510,7 @@ mod hot_refresh_cases {
             id: NodeId::new(1),
             incarnation: inc,
             locality: Locality::default(),
-            endpoint_li: NodeEndpointSet::single(bulk_ep(addr_a, 0, 100)?)?,
+            endpoint_li: eps_a,
             roles: NodeRoleMask::DATA,
             ready_roles: NodeRoleMask::DATA,
             active: true,
@@ -491,54 +531,29 @@ mod hot_refresh_cases {
       // The refresher binds its tracked members from the first snapshot it adopts, so wait
       // until that snapshot is installed before the member endpoints move.
       let dl_init = Instant::now() + TIMEOUT;
-      loop {
-        let installed = topo_stats.borrow().wait_reqs > 0;
-        if installed {
-          break;
-        }
-        assert!(
-          Instant::now() < dl_init,
-          "timed out waiting for initial obj hot refresh snapshot"
-        );
+      while topo_stats.borrow().wait_reqs == 0 {
+        assert!(Instant::now() < dl_init, "timed out waiting for initial obj hot refresh snapshot");
         sleep(Duration::from_millis(5)).await;
       }
 
       let k0 = ObjKey::parse("g11/boot-refresh/k0").map_err(|err| err.to_string())?;
-      obj_store
-        .put(&k0, b"before-boot-refresh", PutCond::if_absent())
-        .await?;
+      obj_store.put(&k0, b"before-boot-refresh", PutCond::if_absent()).await?;
       assert_eq!(obj_store.get(&k0).await?.data, b"before-boot-refresh");
 
       // Update member 1 endpoints in topology from [addr_a] -> [addr_b] and retire srv_a.
-      let changed = coord
-        .update_member_endpoints(
-          NodeId::new(1),
-          inc,
-          NodeEndpointSet::single(bulk_ep(addr_b, 1, 200)?)?,
-          snap.ver,
-        )
-        .await?;
-      assert!(changed);
+      let eps_b = NodeEndpointSet::single(bulk_ep(addr_b, 1, 200)?)?;
+      assert!(coord.update_member_endpoints(NodeId::new(1), inc, eps_b, snap.ver).await?);
       srv_a.begin_drain();
 
       let dl = Instant::now() + TIMEOUT;
       let k1 = ObjKey::parse("g11/boot-refresh/k1").map_err(|err| err.to_string())?;
       loop {
-        if obj_store
-          .get(&k0)
-          .await
-          .is_ok_and(|o| o.data == b"before-boot-refresh")
-          && obj_store
-            .put(&k1, b"after-boot-refresh", PutCond::if_absent())
-            .await
-            .is_ok()
+        if obj_store.get(&k0).await.is_ok_and(|o| o.data == b"before-boot-refresh")
+          && obj_store.put(&k1, b"after-boot-refresh", PutCond::if_absent()).await.is_ok()
         {
           break;
         }
-        assert!(
-          Instant::now() < dl,
-          "timed out waiting for boot_node_obj hot refresh"
-        );
+        assert!(Instant::now() < dl, "timed out waiting for boot_node_obj hot refresh");
         sleep(Duration::from_millis(20)).await;
       }
       assert_eq!(obj_store.get(&k1).await?.data, b"after-boot-refresh");
@@ -617,49 +632,27 @@ mod hot_refresh_cases {
       // The refresher derives its `peer_listen+1` binding from the first adopted snapshot,
       // so wait for that snapshot to be installed before moving the member to `p_b`.
       let dl_init = Instant::now() + TIMEOUT;
-      loop {
-        let installed = topo_stats.borrow().wait_reqs > 0;
-        if installed {
-          break;
-        }
-        assert!(
-          Instant::now() < dl_init,
-          "timed out waiting for initial obj hot refresh snapshot"
-        );
+      while topo_stats.borrow().wait_reqs == 0 {
+        assert!(Instant::now() < dl_init, "timed out waiting for initial obj hot refresh snapshot");
         sleep(Duration::from_millis(5)).await;
       }
 
       let k0 = ObjKey::parse("g11/offset-refresh/k0").map_err(|err| err.to_string())?;
-      obj_store
-        .put(&k0, b"via-offset-a", PutCond::if_absent())
-        .await?;
+      obj_store.put(&k0, b"via-offset-a", PutCond::if_absent()).await?;
 
       let ep_set_b = NodeEndpointSet::from_addr(p_b, SpiNetClass::Private, SpiPlaneMask::ALL)?;
-      assert!(
-        coord
-          .update_member_endpoints(NodeId::new(1), inc, ep_set_b, snap.ver)
-          .await?
-      );
+      assert!(coord.update_member_endpoints(NodeId::new(1), inc, ep_set_b, snap.ver).await?);
       srv_a.begin_drain();
 
       let dl = Instant::now() + TIMEOUT;
       let k1 = ObjKey::parse("g11/offset-refresh/k1").map_err(|err| err.to_string())?;
       loop {
-        if obj_store
-          .get(&k0)
-          .await
-          .is_ok_and(|o| o.data == b"via-offset-a")
-          && obj_store
-            .put(&k1, b"via-offset-b", PutCond::if_absent())
-            .await
-            .is_ok()
+        if obj_store.get(&k0).await.is_ok_and(|o| o.data == b"via-offset-a")
+          && obj_store.put(&k1, b"via-offset-b", PutCond::if_absent()).await.is_ok()
         {
           break;
         }
-        assert!(
-          Instant::now() < dl,
-          "timed out waiting for peer_listen+1 offset hot refresh"
-        );
+        assert!(Instant::now() < dl, "timed out waiting for peer_listen+1 offset hot refresh");
         sleep(Duration::from_millis(20)).await;
       }
       assert_eq!(obj_store.get(&k1).await?.data, b"via-offset-b");
@@ -699,77 +692,34 @@ mod hot_refresh_cases {
       let stop = Shutdown::new();
       let stale_coord = NodeTopoCoord::new(16);
       let stale_actor = stale_coord.spawn_actor(&stop)?;
-      stale_coord
-        .merge_snapshot(
-          16,
-          snap_with(
-            1,
-            vec![member_with(
-              1,
-              1,
-              NodeEndpointSet::single(bulk_ep(addr_a, 0, 100)?)?,
-            )],
-          ),
-        )
-        .await;
+      let eps_a = NodeEndpointSet::single(bulk_ep(addr_a, 0, 100)?)?;
+      stale_coord.merge_snapshot(16, snap_with(1, vec![member_with(1, 1, eps_a.clone())])).await;
       let (stale_addr, stale_h, stale_stats) =
         spawn_mock_topo_server(stale_coord.clone(), 62, &stop).await?;
 
       let fresh_coord = NodeTopoCoord::new(16);
       let fresh_actor = fresh_coord.spawn_actor(&stop)?;
-      fresh_coord
-        .merge_snapshot(
-          16,
-          snap_with(
-            5,
-            vec![member_with(
-              1,
-              5,
-              NodeEndpointSet::single(bulk_ep(addr_b, 1, 200)?)?,
-            )],
-          ),
-        )
-        .await;
+      let eps_b = NodeEndpointSet::single(bulk_ep(addr_b, 1, 200)?)?;
+      fresh_coord.merge_snapshot(16, snap_with(5, vec![member_with(1, 5, eps_b)])).await;
       let (fresh_addr, fresh_h, fresh_stats) =
         spawn_mock_topo_server(fresh_coord.clone(), 63, &stop).await?;
 
       let cli_ep = Rc::new(server_ep(v4_loopback(), 64)?);
       let conn_a = cli_ep.connect(addr_a).await?;
-      let peer_conn = Rc::new(ObjPeerConn::with_bulk_conns(
-        Rc::clone(&cli_ep),
-        vec![(
-          PathMeta::new(addr_a)
-            .with_planes(PlaneMask::BULK)
-            .with_weight(100),
-          conn_a,
-        )],
-      )?);
+      let meta_a = PathMeta::new(addr_a).with_planes(PlaneMask::BULK).with_weight(100);
+      let peer_conn = Rc::new(ObjPeerConn::with_bulk_conns(Rc::clone(&cli_ep), vec![(meta_a, conn_a)])?);
       let client: PeerObjClient<PlatDriver> =
         PeerObjClient::remote_pool_reconnect(Rc::clone(&peer_conn), TIMEOUT);
       let k0 = ObjKey::parse("g11/lag-seed/k0").map_err(|err| err.to_string())?;
-      client
-        .put(&k0, b"before-lag-failover", PutCond::if_absent())
-        .await?;
+      client.put(&k0, b"before-lag-failover", PutCond::if_absent()).await?;
 
       let mut refresher = ObjPeerHotRefresher::new(0, vec![(vec![addr_a], Rc::clone(&peer_conn))]);
-      let initial = snap_with(
-        3,
-        vec![member_with(
-          1,
-          3,
-          NodeEndpointSet::single(bulk_ep(addr_a, 0, 100)?)?,
-        )],
-      );
-      let _ = refresher.install_snapshot(&initial)?;
-      let refresh_h =
-        spawn_obj_topo_refresh_loop(0, vec![stale_addr, fresh_addr], refresher, &stop)?;
+      let _ = refresher.install_snapshot(&snap_with(3, vec![member_with(1, 3, eps_a)]))?;
+      let refresh_h = spawn_obj_topo_refresh_loop(0, vec![stale_addr, fresh_addr], refresher, &stop)?;
 
       let dl = Instant::now() + TIMEOUT;
       while peer_conn.addr() != addr_b {
-        assert!(
-          Instant::now() < dl,
-          "timed out waiting for obj hot refresh to fail over past lagging seed"
-        );
+        assert!(Instant::now() < dl, "timed out waiting for obj hot refresh to fail over past lagging seed");
         sleep(Duration::from_millis(10)).await;
       }
       assert!(stale_stats.borrow().wait_reqs >= 1);
