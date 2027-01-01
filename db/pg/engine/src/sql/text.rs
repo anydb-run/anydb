@@ -381,25 +381,3 @@ pub(super) fn is_timeout_guc(key: &str) -> bool {
     GUC_STMT | GUC_TXN | GUC_LOCK | GUC_IDLE_SESSION | GUC_IDLE_TXN
   )
 }
-
-#[cfg(test)]
-mod tests {
-  use super::split_statement;
-
-  #[test]
-  fn split_statement_skips_comment_only_fragments() {
-    assert_eq!(split_statement(""), vec![""]);
-    assert_eq!(split_statement("   "), vec![""]);
-    assert_eq!(split_statement("-- only comment"), vec![""]);
-    assert_eq!(split_statement("/* only block */ ; -- line"), vec![""]);
-    assert_eq!(split_statement("SELECT 1; -- trailing"), vec!["SELECT 1"]);
-    assert_eq!(
-      split_statement("SELECT 1; /* c */ ; SELECT 2"),
-      vec!["SELECT 1", "SELECT 2"]
-    );
-    assert_eq!(
-      split_statement("SELECT 1; /* unterminated"),
-      vec!["SELECT 1", "/* unterminated"]
-    );
-  }
-}

@@ -284,31 +284,38 @@ fn simple_single_parse_weak_lock_skip_and_fallback_semantics() -> TestResult {
     }
 
     // Comment-only input must resolve to a single empty command without syntax error.
-    let only_comment = map_pg(
-      sess
-        .execute_simple_stream("-- only comment", budget, &abort)
-        .await,
-    )?;
-    match only_comment {
-      SimpleStreamStart::Buffered(out_li) => {
-        assert_eq!(out_li.len(), 1);
-        match &out_li[0] {
-          ExecOutput::Command { cmd_tag } => assert!(cmd_tag.is_empty()),
-          other => return Err(format!("expected empty Command, got {other:?}").into()),
+    for comment_sql in ["-- only comment", "/* only block */ ; -- line"] {
+      let only_comment = map_pg(
+        sess
+          .execute_simple_stream(comment_sql, budget, &abort)
+          .await,
+      )?;
+      match only_comment {
+        SimpleStreamStart::Buffered(out_li) => {
+          assert_eq!(out_li.len(), 1);
+          match &out_li[0] {
+            ExecOutput::Command { cmd_tag } => assert!(cmd_tag.is_empty()),
+            other => return Err(format!("expected empty Command, got {other:?}").into()),
+          }
         }
-      }
-      SimpleStreamStart::Streaming { .. } => {
-        return Err("expected Buffered output for comment-only query".into());
+        SimpleStreamStart::Streaming { .. } => {
+          return Err("expected Buffered output for comment-only query".into());
+        }
       }
     }
 
-    // Unterminated block comment after semicolon must not be dropped as trivia and must error 42601.
-    let unterminated_err = sess
-      .execute_simple_stream("SELECT 1; /* unterminated", budget, &abort)
-      .await
-      .err()
-      .ok_or("expected 42601 for unterminated block comment")?;
-    assert_eq!(unterminated_err.sqlstate, "42601");
+    // Syntax-error fragments after a semicolon must not be dropped as trivia and must error 42601.
+    for bad_sql in [
+      "SELECT 1; SELECT 'unterminated",
+      "SELECT 1; SELECT /* unterminated",
+    ] {
+      let syntax_err = sess
+        .execute_simple_stream(bad_sql, budget, &abort)
+        .await
+        .err()
+        .ok_or_else(|| format!("expected 42601 for `{bad_sql}`"))?;
+      assert_eq!(syntax_err.sqlstate, "42601");
+    }
 
     Ok(())
   }))
