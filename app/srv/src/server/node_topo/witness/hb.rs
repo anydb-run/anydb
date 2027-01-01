@@ -12,7 +12,7 @@ use anydb_net::Shutdown;
 use anydb_spi_cluster::MemberState;
 use anydb_spi_type::{NodeId, TopoVer};
 use hio_chan::mpmc;
-use hio_exec::{Either, select, sleep, try_spawn_local_in};
+use hio_exec::{Either, cold_pin, select, sleep, try_spawn_local_in};
 use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt};
 
@@ -372,74 +372,80 @@ pub(in super::super) fn boot_witness_topo_impl(
     host: Rc::clone(&host),
   };
   let (sweep_host, sweep_stop, sweep_wake) = (Rc::clone(&host), stop.clone(), Rc::clone(&hb_wake));
-  let now = Instant::now();
-  let mut gc_state = CompactGcState {
-    prev_gc_ver: TopoVer(0),
-    last_gc_at: now,
-    last_pressure_at: now.checked_sub(TOMBSTONE_PRESSURE_COOLDOWN).unwrap_or(now),
-    inflight: Rc::new(Cell::new(false)),
-  };
-  let sweep_h = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    loop {
-      let (has_hb, has_tomb) = {
-        let h = sweep_host.borrow();
-        let tomb_cnt = h
-          .state
-          .view
-          .shard_tombstone_len()
-          .saturating_add(h.state.view.prefix_tombstone_len());
-        (!h.hb_map.is_empty(), tomb_cnt > 0)
+  let sweep_h = try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let now = Instant::now();
+      let mut gc_state = CompactGcState {
+        prev_gc_ver: TopoVer(0),
+        last_gc_at: now,
+        last_pressure_at: now.checked_sub(TOMBSTONE_PRESSURE_COOLDOWN).unwrap_or(now),
+        inflight: Rc::new(Cell::new(false)),
       };
-      if matches!(
-        select(
-          sweep_stop.wait(),
-          wait_sweep_tick(has_hb, has_tomb, &sweep_wake),
-        )
-        .await,
-        Either::Left(())
-      ) {
-        break;
-      }
-      for (nid, inc) in collect_expired_heartbeats(&sweep_host) {
-        let task = handle_expired_hb(Rc::clone(&sweep_host), nid, inc, sweep_stop.clone());
-        if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, task) {
-          log::warn!("witness hb mark_down spawn failed {}: {err}", nid.0);
-          let mut h = sweep_host.borrow_mut();
-          if h.inflight_down_map.get(&nid).copied() == Some(inc) {
-            h.inflight_down_map.remove(&nid);
+      loop {
+        let (has_hb, has_tomb) = {
+          let h = sweep_host.borrow();
+          let tomb_cnt = h
+            .state
+            .view
+            .shard_tombstone_len()
+            .saturating_add(h.state.view.prefix_tombstone_len());
+          (!h.hb_map.is_empty(), tomb_cnt > 0)
+        };
+        if matches!(
+          select(
+            sweep_stop.wait(),
+            wait_sweep_tick(has_hb, has_tomb, &sweep_wake),
+          )
+          .await,
+          Either::Left(())
+        ) {
+          break;
+        }
+        for (nid, inc) in collect_expired_heartbeats(&sweep_host) {
+          let task = handle_expired_hb(Rc::clone(&sweep_host), nid, inc, sweep_stop.clone());
+          if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, task) {
+            log::warn!("witness hb mark_down spawn failed {}: {err}", nid.0);
+            let mut h = sweep_host.borrow_mut();
+            if h.inflight_down_map.get(&nid).copied() == Some(inc) {
+              h.inflight_down_map.remove(&nid);
+            }
+          }
+        }
+        let compact_target = next_compact_target(&sweep_host.borrow(), &mut gc_state);
+        if let Some(up_to_ver) = compact_target {
+          gc_state.inflight.set(true);
+          let task = propose_compact_tombstones(
+            Rc::clone(&sweep_host),
+            up_to_ver,
+            Rc::clone(&gc_state.inflight),
+            sweep_stop.clone(),
+          );
+          if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, task) {
+            log::warn!("witness topo compact spawn failed up_to={up_to_ver}: {err}");
+            gc_state.inflight.set(false);
           }
         }
       }
-      let compact_target = next_compact_target(&sweep_host.borrow(), &mut gc_state);
-      if let Some(up_to_ver) = compact_target {
-        gc_state.inflight.set(true);
-        let task = propose_compact_tombstones(
-          Rc::clone(&sweep_host),
-          up_to_ver,
-          Rc::clone(&gc_state.inflight),
-          sweep_stop.clone(),
-        );
-        if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, task) {
-          log::warn!("witness topo compact spawn failed up_to={up_to_ver}: {err}");
-          gc_state.inflight.set(false);
-        }
-      }
-    }
-    Ok::<(), Error>(())
-  })
+      Ok::<(), Error>(())
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn witness hb sweep: {err}")))?;
   let loop_stop = stop.clone();
-  let topo_handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    loop_stop.wait().await;
-    hb_wake.notify_one();
-    if let Err(err) = sweep_h.await {
-      log::warn!("witness hb sweep task exited abnormally: {err}");
-    }
-    host
-      .borrow_mut()
-      .shutdown_pending("witness topology stopped");
-    Ok(())
-  })
+  let topo_handle = try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      loop_stop.wait().await;
+      hb_wake.notify_one();
+      if let Err(err) = sweep_h.await {
+        log::warn!("witness hb sweep task exited abnormally: {err}");
+      }
+      host
+        .borrow_mut()
+        .shutdown_pending("witness topology stopped");
+      Ok(())
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn witness topo cleanup: {err}")))?;
   Ok((hooks, topo_handle))
 }

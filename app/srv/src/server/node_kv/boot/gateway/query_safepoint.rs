@@ -8,7 +8,7 @@ use anydb_kv_rpc::{KvCoverageMember, KvMemberSafeReportReq, KvRpcErr};
 use anydb_net::Shutdown;
 use anydb_spi_kv::{GcLeaseFloorState, scan_gc_lease_floor_state};
 use anydb_spi_type::{DeadlineMs, Epoch, HlcTs, ShardId, compose_tso_u64, tso_to_hlc_u64};
-use hio_exec::{Either, select, sleep, try_spawn_local_in, try_wall_clock_ms};
+use hio_exec::{Either, cold_pin, select, sleep, try_spawn_local_in, try_wall_clock_ms};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -175,28 +175,31 @@ pub(in crate::server::node_kv::boot) fn spawn_query_safepoint_loop(
 ) -> Result<ListenerHandle> {
   let poll = Duration::from_millis(cfg.node.compact_poll_ms.max(15_000));
   let stop_wait = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let mut cache = HashMap::new();
-    while !stop_wait.hit() {
-      if let Ok(now_wall_ms) = try_wall_clock_ms() {
-        let round = drive_round(&backend, &remote, sql_enabled, now_wall_ms, &mut cache);
-        match select(stop_wait.wait(), round).await {
-          Either::Left(()) => break,
-          Either::Right(Err(err)) if !stop_wait.hit() => {
-            log::warn!("anydbd: query safe-point coordinator failed: {err}");
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let mut cache = HashMap::new();
+      while !stop_wait.hit() {
+        if let Ok(now_wall_ms) = try_wall_clock_ms() {
+          let round = drive_round(&backend, &remote, sql_enabled, now_wall_ms, &mut cache);
+          match select(stop_wait.wait(), round).await {
+            Either::Left(()) => break,
+            Either::Right(Err(err)) if !stop_wait.hit() => {
+              log::warn!("anydbd: query safe-point coordinator failed: {err}");
+            }
+            Either::Right(_) => {}
           }
-          Either::Right(_) => {}
+        }
+        if matches!(
+          select(stop_wait.wait(), sleep(poll)).await,
+          Either::Left(())
+        ) {
+          break;
         }
       }
-      if matches!(
-        select(stop_wait.wait(), sleep(poll)).await,
-        Either::Left(())
-      ) {
-        break;
-      }
-    }
-    Ok(())
-  })
+      Ok(())
+    }),
+  )
   .map_err(|err| {
     Error::Server(format!(
       "failed to spawn query safe-point coordinator: {err}"

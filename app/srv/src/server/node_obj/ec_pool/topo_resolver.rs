@@ -18,7 +18,7 @@ use anydb_spi_type::{
 use hio::PlatDriver;
 #[cfg(feature = "quic-mtls")]
 use hio::current_net_core;
-use hio_exec::{Either, select, spawn_blocking, spawn_local, timeout};
+use hio_exec::{Either, cold_pin, select, spawn_blocking, spawn_local, timeout};
 use hio_rpc::{MAX_PATHS, NetClass as RpcNetClass, PathMeta, PlaneMask as RpcPlaneMask};
 use ihash::{HashMap, HashMapExt};
 use log::warn;
@@ -770,7 +770,7 @@ pub(super) fn spawn_core0_topo_sync_loop(
   stop: &Shutdown,
 ) {
   let task_stop = stop.clone();
-  spawn_local(async move {
+  spawn_local(cold_pin(move || async move {
     loop {
       if sleep_stop(Some(&task_stop), CORE0_TOPO_SYNC_INTERVAL).await {
         return;
@@ -779,5 +779,5 @@ pub(super) fn spawn_core0_topo_sync_loop(
         warn!("core0 ec pool topology sync failed; will retry: {err}");
       }
     }
-  });
+  }));
 }

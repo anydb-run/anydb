@@ -14,7 +14,7 @@ use anydb_spi_type::{
 };
 use hio::PlatDriver;
 use hio_ctrl::ExpBackoff;
-use hio_exec::{Either, select, sleep, try_spawn_local_in};
+use hio_exec::{Either, cold_pin, select, sleep, try_spawn_local_in};
 #[cfg(any(
   not(feature = "quic-mtls"),
   feature = "role-consensus",
@@ -570,7 +570,7 @@ async fn backoff_or_stop(stop: &Shutdown) -> bool {
 pub fn spawn_obj_topo_refresh_loop(
   core_idx: usize,
   seed_addrs: Vec<SocketAddr>,
-  mut refresher: ObjPeerHotRefresher,
+  refresher: ObjPeerHotRefresher,
   stop: &Shutdown,
 ) -> Result<ListenerHandle> {
   ensure_refresh_mtls_allowed(refresher.peer_mtls.as_ref())?;
@@ -582,85 +582,89 @@ pub fn spawn_obj_topo_refresh_loop(
     })
     .map_err(|err| Error::Server(format!("failed to spawn idle obj refresh task: {err}")));
   }
-  let mut cache = ObjSeedConnCache::new(core_idx, refresher.peer_mtls.as_ref())?;
+  let cache = ObjSeedConnCache::new(core_idx, refresher.peer_mtls.as_ref())?;
   let loop_stop = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let mut backoff = ExpBackoff::from_duration(
-      Duration::from_millis(BASE_RETRY_BACKOFF_MS),
-      Duration::from_millis(MAX_RETRY_BACKOFF_MS),
-    )
-    .state();
-    let (mut seed_cursor, mut next_retry_at) = (0_usize, None::<Instant>);
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let (mut refresher, mut cache) = (refresher, cache);
+      let mut backoff = ExpBackoff::from_duration(
+        Duration::from_millis(BASE_RETRY_BACKOFF_MS),
+        Duration::from_millis(MAX_RETRY_BACKOFF_MS),
+      )
+      .state();
+      let (mut seed_cursor, mut next_retry_at) = (0_usize, None::<Instant>);
 
-    while !loop_stop.hit() {
-      if let Some(rem) = next_retry_at
-        .map(|dl| dl.saturating_duration_since(Instant::now()))
-        .filter(|r| !r.is_zero())
-        && wait_or_stop(&loop_stop, sleep(rem)).await.is_none()
-      {
-        break;
-      }
-      let (cur_ver, endpoints) = (refresher.topo_ver(), refresher.endpoints.clone());
-      let wait_ms = if cur_ver == 0 { 0 } else { LONG_POLL_WAIT_MS };
-      let mut next_cursor = seed_cursor;
-      let poll = poll_topo_seeds(
-        &mut cache,
-        TopoSeedPollReq {
-          core_idx,
-          endpoints: endpoints.as_ref(),
-          seed_addrs: &seed_addrs,
-          min_ver: cur_ver,
-          wait_ms,
-        },
-        &mut next_cursor,
-      );
-      let Some(poll_res) = wait_or_stop(&loop_stop, poll).await else {
-        break;
-      };
-      seed_cursor = next_cursor;
+      while !loop_stop.hit() {
+        if let Some(rem) = next_retry_at
+          .map(|dl| dl.saturating_duration_since(Instant::now()))
+          .filter(|r| !r.is_zero())
+          && wait_or_stop(&loop_stop, sleep(rem)).await.is_none()
+        {
+          break;
+        }
+        let (cur_ver, endpoints) = (refresher.topo_ver(), refresher.endpoints.clone());
+        let wait_ms = if cur_ver == 0 { 0 } else { LONG_POLL_WAIT_MS };
+        let mut next_cursor = seed_cursor;
+        let poll = poll_topo_seeds(
+          &mut cache,
+          TopoSeedPollReq {
+            core_idx,
+            endpoints: endpoints.as_ref(),
+            seed_addrs: &seed_addrs,
+            min_ver: cur_ver,
+            wait_ms,
+          },
+          &mut next_cursor,
+        );
+        let Some(poll_res) = wait_or_stop(&loop_stop, poll).await else {
+          break;
+        };
+        seed_cursor = next_cursor;
 
-      match poll_res {
-        Some(payload) => {
-          backoff.reset();
-          next_retry_at = None;
-          if !apply_sync_payload(&mut refresher, payload) {
-            let mut snap_cursor = seed_cursor;
-            let snap_fut = poll_topo_seeds(
-              &mut cache,
-              TopoSeedPollReq {
-                core_idx,
-                endpoints: endpoints.as_ref(),
-                seed_addrs: &seed_addrs,
-                min_ver: 0,
-                wait_ms: 0,
-              },
-              &mut snap_cursor,
-            );
-            let Some(res) = wait_or_stop(&loop_stop, snap_fut).await else {
-              break;
-            };
-            if let Some(TopoSyncPayload::Snapshot { snap, .. }) = res {
-              seed_cursor = snap_cursor;
-              if let Err(err) = refresher.install_snapshot(&snap) {
-                log::warn!("obj hot refresh catch-up snapshot failed: {err}");
+        match poll_res {
+          Some(payload) => {
+            backoff.reset();
+            next_retry_at = None;
+            if !apply_sync_payload(&mut refresher, payload) {
+              let mut snap_cursor = seed_cursor;
+              let snap_fut = poll_topo_seeds(
+                &mut cache,
+                TopoSeedPollReq {
+                  core_idx,
+                  endpoints: endpoints.as_ref(),
+                  seed_addrs: &seed_addrs,
+                  min_ver: 0,
+                  wait_ms: 0,
+                },
+                &mut snap_cursor,
+              );
+              let Some(res) = wait_or_stop(&loop_stop, snap_fut).await else {
+                break;
+              };
+              if let Some(TopoSyncPayload::Snapshot { snap, .. }) = res {
+                seed_cursor = snap_cursor;
+                if let Err(err) = refresher.install_snapshot(&snap) {
+                  log::warn!("obj hot refresh catch-up snapshot failed: {err}");
+                  seed_cursor = seed_cursor.wrapping_add(1);
+                  next_retry_at = Some(Instant::now() + backoff.next_delay());
+                }
+              } else {
                 seed_cursor = seed_cursor.wrapping_add(1);
                 next_retry_at = Some(Instant::now() + backoff.next_delay());
               }
-            } else {
-              seed_cursor = seed_cursor.wrapping_add(1);
-              next_retry_at = Some(Instant::now() + backoff.next_delay());
             }
           }
-        }
-        None => {
-          seed_cursor = seed_cursor.wrapping_add(1);
-          next_retry_at = Some(Instant::now() + backoff.next_delay());
+          None => {
+            seed_cursor = seed_cursor.wrapping_add(1);
+            next_retry_at = Some(Instant::now() + backoff.next_delay());
+          }
         }
       }
-    }
-    cache.clear();
-    Ok(())
-  })
+      cache.clear();
+      Ok(())
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn obj topo refresh loop: {err}")))
 }
 
@@ -689,58 +693,62 @@ async fn sync_coord_snapshot(
 /// Spawns a background task subscribing directly to a local [`NodeTopoCoord`] for `ObjPeerConn` hot refresh.
 pub fn spawn_obj_topo_coord_refresh_loop(
   coord: NodeTopoCoord,
-  mut refresher: ObjPeerHotRefresher,
+  refresher: ObjPeerHotRefresher,
   stop: &Shutdown,
 ) -> Result<ListenerHandle> {
   ensure_refresh_mtls_allowed(refresher.peer_mtls.as_ref())?;
   let loop_stop = stop.clone();
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let wait_dur = Duration::from_millis(LONG_POLL_WAIT_MS);
-    while !loop_stop.hit() {
-      if refresher.topo_ver() == 0 {
-        match sync_coord_snapshot(&coord, &mut refresher, &loop_stop, "initial").await {
-          None => break,
-          Some(false) if !backoff_or_stop(&loop_stop).await => break,
-          Some(false) => continue,
-          Some(true) => {}
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let mut refresher = refresher;
+      let wait_dur = Duration::from_millis(LONG_POLL_WAIT_MS);
+      while !loop_stop.hit() {
+        if refresher.topo_ver() == 0 {
+          match sync_coord_snapshot(&coord, &mut refresher, &loop_stop, "initial").await {
+            None => break,
+            Some(false) if !backoff_or_stop(&loop_stop).await => break,
+            Some(false) => continue,
+            Some(true) => {}
+          }
+        }
+        let Some(step) = wait_or_stop(
+          &loop_stop,
+          coord.wait_for_sync(refresher.topo_ver(), wait_dur),
+        )
+        .await
+        else {
+          break;
+        };
+        match step {
+          Ok(payload) => {
+            if !apply_sync_payload(&mut refresher, payload) {
+              match sync_coord_snapshot(&coord, &mut refresher, &loop_stop, "catch-up").await {
+                None => break,
+                Some(false) if !backoff_or_stop(&loop_stop).await => break,
+                Some(_) => {}
+              }
+            }
+          }
+          Err(_) if coord.is_stopped() => break,
+          Err(err) => {
+            match err {
+              TopoWaitErr::TooManyWaiters => {
+                log::debug!("obj hot refresh coord wait_for_sync: too many waiters");
+              }
+              TopoWaitErr::Other(err) => {
+                log::warn!("obj hot refresh coord wait_for_sync failed: {err}")
+              }
+            }
+            if !backoff_or_stop(&loop_stop).await {
+              break;
+            }
+          }
         }
       }
-      let Some(step) = wait_or_stop(
-        &loop_stop,
-        coord.wait_for_sync(refresher.topo_ver(), wait_dur),
-      )
-      .await
-      else {
-        break;
-      };
-      match step {
-        Ok(payload) => {
-          if !apply_sync_payload(&mut refresher, payload) {
-            match sync_coord_snapshot(&coord, &mut refresher, &loop_stop, "catch-up").await {
-              None => break,
-              Some(false) if !backoff_or_stop(&loop_stop).await => break,
-              Some(_) => {}
-            }
-          }
-        }
-        Err(_) if coord.is_stopped() => break,
-        Err(err) => {
-          match err {
-            TopoWaitErr::TooManyWaiters => {
-              log::debug!("obj hot refresh coord wait_for_sync: too many waiters");
-            }
-            TopoWaitErr::Other(err) => {
-              log::warn!("obj hot refresh coord wait_for_sync failed: {err}")
-            }
-          }
-          if !backoff_or_stop(&loop_stop).await {
-            break;
-          }
-        }
-      }
-    }
-    Ok(())
-  })
+      Ok(())
+    }),
+  )
   .map_err(|err| {
     Error::Server(format!(
       "failed to spawn obj topo coord refresh loop: {err}"

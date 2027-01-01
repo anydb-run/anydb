@@ -12,7 +12,7 @@ use std::rc::Rc;
 use anydb_net::Shutdown;
 use anydb_spi_tenant::{LeasePlaneHost, LeaseRenewSpi, TenantResult};
 use anydb_spi_type::DeadlineMs;
-use hio_exec::{Either, select, sleep, try_spawn_local_in};
+use hio_exec::{Either, cold_pin, select, sleep, try_spawn_local_in};
 use hio_sync::{AbortSource, AbortToken};
 
 use super::{hook::WakeTap, sched::BACKGROUND_GROUP};
@@ -115,43 +115,46 @@ pub fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
   let abort_src = AbortSource::new();
   let abort_tok = abort_src.token();
   let sweep_stop = stop.clone();
-  if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let mut tap: Option<WakeTap> = None;
-    loop {
-      let pending = auth.pending_grace_cnt() > 0;
-      let mut remain_pending = pending;
-      if pending {
-        let deadline = auth.sweep_deadline();
-        if let Err(err) = auth.flush_grace(deadline, &abort_tok).await {
-          log::debug!("anydbd: {engine} disconnect grace flush failed: {err}");
+  if let Err(err) = try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let mut tap: Option<WakeTap> = None;
+      loop {
+        let pending = auth.pending_grace_cnt() > 0;
+        let mut remain_pending = pending;
+        if pending {
+          let deadline = auth.sweep_deadline();
+          if let Err(err) = auth.flush_grace(deadline, &abort_tok).await {
+            log::debug!("anydbd: {engine} disconnect grace flush failed: {err}");
+          }
+          remain_pending = auth.pending_grace_cnt() > 0;
         }
-        remain_pending = auth.pending_grace_cnt() > 0;
+        let stop_hit = if remain_pending {
+          tap = None;
+          matches!(
+            select(sweep_stop.wait(), sleep(auth.grace_sweep_step())).await,
+            Either::Left(())
+          )
+        } else if auth.has_grace_notify() {
+          tap = None;
+          matches!(
+            select(sweep_stop.wait(), auth.wait_grace_enqueued()).await,
+            Either::Left(())
+          )
+        } else {
+          let idle_tap = tap.get_or_insert_with(WakeTap::register);
+          matches!(
+            select(sweep_stop.wait(), idle_tap.wait()).await,
+            Either::Left(())
+          )
+        };
+        if stop_hit {
+          abort_src.abort();
+          break;
+        }
       }
-      let stop_hit = if remain_pending {
-        tap = None;
-        matches!(
-          select(sweep_stop.wait(), sleep(auth.grace_sweep_step())).await,
-          Either::Left(())
-        )
-      } else if auth.has_grace_notify() {
-        tap = None;
-        matches!(
-          select(sweep_stop.wait(), auth.wait_grace_enqueued()).await,
-          Either::Left(())
-        )
-      } else {
-        let idle_tap = tap.get_or_insert_with(WakeTap::register);
-        matches!(
-          select(sweep_stop.wait(), idle_tap.wait()).await,
-          Either::Left(())
-        )
-      };
-      if stop_hit {
-        abort_src.abort();
-        break;
-      }
-    }
-  }) {
+    }),
+  ) {
     log::debug!("anydbd: failed to spawn {engine} lease sweep task: {err}");
   }
 }
