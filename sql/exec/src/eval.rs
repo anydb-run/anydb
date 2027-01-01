@@ -43,6 +43,8 @@ include!("eval/scratch.rs");
 
 include!("eval/eval.rs");
 
+include!("eval/sys_eval.rs");
+
 include!("eval/entry.rs");
 
 include!("eval/async_entry.rs");
