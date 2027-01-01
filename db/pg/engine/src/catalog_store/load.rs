@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
   Result,
-  engine::{ObjAclEntry, ObjAclKind, RoleDefaultRoleEntry, SubscriptionEntry},
+  engine::{ObjAclKind, ObjAclPayload, RoleDefaultPayload, SubscriptionEntry},
   plugin_host::{PersistedCFunc, PersistedExtension},
   sql::{EmbedTable, util::join_wave},
 };
@@ -215,7 +215,7 @@ struct LoadedDbParts {
   schema_rows: Vec<MetaObject>,
   table_rows: Vec<(TableMeta, TableExtList, u64)>,
   meta_rows: Vec<(MetaKind, MetaObject)>,
-  org_acl: (Vec<RoleDefaultRoleEntry>, Vec<ObjAclEntry>),
+  org_acl: (Vec<RoleDefaultPayload>, Vec<ObjAclPayload>),
 }
 
 #[inline(never)]
