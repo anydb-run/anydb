@@ -32,7 +32,10 @@ use anydb_cluster_consensus::{
 };
 use anydb_mock_cluster::{CrashPoint, CrashableMemLog, MemSnapReader, MemSnapSpoolStore};
 use fixture::{new_mock_runtime, start_single_witness};
-use hio::{PlatDriver, current_driver, current_net_core, time::sleep};
+use hio::{
+  PlatDriver, current_driver, current_net_core,
+  time::{sleep, timeout},
+};
 use hio_net::NetCore;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainEndpointSet, PlainMode};
 use hio_sync::AbortSource;
@@ -627,11 +630,12 @@ async fn maybe_compact_aborts_on_transient_drain_err_and_recovers() {
     topo_flag.set(true);
     Vec::new()
   });
-  let dl_err = Instant::now() + Duration::from_secs(5);
-  while host2.borrow().host_stats().compact_errs == 0 {
-    assert!(Instant::now() < dl_err, "transient drain abort timed out");
-    sleep(Duration::from_millis(10)).await;
-  }
+  timeout(
+    Duration::from_secs(15),
+    WitnessLeaseHost::wait_compact_idle(&host2),
+  )
+  .await
+  .expect("transient drain abort timed out");
   assert!(!topo_called.get());
   assert_eq!(host2.borrow().host_stats().transient_drain_errs, 1);
   assert_eq!(host2.borrow().host_stats().compact_errs, 1);
@@ -661,14 +665,16 @@ async fn maybe_compact_aborts_on_transient_drain_err_and_recovers() {
     topo_flag2.set(true);
     Vec::new()
   });
-  let dl_comp = Instant::now() + Duration::from_secs(5);
-  while n2
-    .last_snapshot_meta()
-    .is_none_or(|m| m.through_slot < Slot(128))
-  {
-    assert!(Instant::now() < dl_comp, "recovered compaction timed out");
-    sleep(Duration::from_millis(10)).await;
-  }
+  timeout(
+    Duration::from_secs(15),
+    WitnessLeaseHost::wait_compact_idle(&host2),
+  )
+  .await
+  .expect("recovered compaction timed out");
+  assert!(
+    n2.last_snapshot_meta()
+      .is_some_and(|m| m.through_slot >= Slot(128))
+  );
   assert!(topo_called.get());
   assert_eq!(host2.borrow().host_stats().compact_errs, 1);
 

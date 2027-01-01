@@ -229,6 +229,25 @@ impl<
     }
   }
 
+  /// Waits until any in-flight background compaction spawned by [`Self::maybe_compact`] settles.
+  pub async fn wait_compact_idle(host: &HostRef<D, L, S, C>) {
+    loop {
+      let done = {
+        let h = host.borrow();
+        if !h.compacting {
+          return;
+        }
+        Rc::clone(&h.compact_done)
+      };
+      let mut fut = pin!(done.notified());
+      fut.as_mut().enable();
+      if !host.borrow().compacting {
+        return;
+      }
+      fut.await;
+    }
+  }
+
   /// Spawns log compaction when enough uncompacted slots have accumulated.
   pub fn maybe_compact<F>(
     host: &Rc<RefCell<Self>>,
@@ -238,13 +257,13 @@ impl<
   ) where
     F: Fn() -> Vec<u8> + 'static,
   {
-    let witness = {
+    let (witness, compact_done) = {
       let mut h = host.borrow_mut();
       if h.compacting || h.compact_target_slot(has_topo_snap).is_none() {
         return;
       }
       h.compacting = true;
-      Rc::clone(&h.witness)
+      (Rc::clone(&h.witness), Rc::clone(&h.compact_done))
     };
     let h_ref = Rc::clone(host);
     let stop = stop_tok.clone();
@@ -254,7 +273,10 @@ impl<
         L: DurableLog + 'static,
         S: WitnessTopoSink + 'static,
         C: RpcConn + 'static,
-      >(HostRef<D, L, S, C>);
+      > {
+        host: HostRef<D, L, S, C>,
+        done: Rc<Notify>,
+      }
       impl<
         D: UdpDriver + 'static,
         L: DurableLog + 'static,
@@ -263,10 +285,14 @@ impl<
       > Drop for CompactGuard<D, L, S, C>
       {
         fn drop(&mut self) {
-          self.0.borrow_mut().compacting = false;
+          self.host.borrow_mut().compacting = false;
+          self.done.notify_waiter_li();
         }
       }
-      let _guard = CompactGuard(Rc::clone(&h_ref));
+      let _guard = CompactGuard {
+        host: Rc::clone(&h_ref),
+        done: compact_done,
+      };
       yield_now().await;
       match Self::drain_events_async_checked(&h_ref).await {
         DrainStatus::Ready => {}
