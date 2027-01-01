@@ -600,7 +600,14 @@ fn mget_and_mset_fastpaths_preserve_atomicity_ttl_watch_and_errors() -> TestResu
         OK
       );
       assert_eq!(store.begins.get(), 0);
-      assert_eq!(run_parts(&store, &mut other, &[b"EXEC"]).await?, b"*-1\r\n");
+      let expected_exec = match version {
+        RespVersion::Resp2 => b"*-1\r\n".as_slice(),
+        RespVersion::Resp3 => b"_\r\n".as_slice(),
+      };
+      assert_eq!(
+        run_parts(&store, &mut other, &[b"EXEC"]).await?,
+        expected_exec
+      );
       assert_eq!(
         run_parts(&store, &mut cs, &[b"GET", b"p:guard"]).await?,
         b"$-1\r\n"
