@@ -103,12 +103,7 @@ pub trait ObjHost {
 
   /// Reads extended metadata (`uploaded_ms`, `http_meta`, `custom_meta`) without payload bytes.
   fn head_ex(&self, key: &str) -> impl Future<Output = WorkerResult<Option<ObjRichMeta>>> {
-    async move {
-      Ok(self.head(key).await?.map(|meta| ObjRichMeta {
-        meta,
-        ..ObjRichMeta::default()
-      }))
-    }
+    async move { Ok(self.head(key).await?.map(ObjRichMeta::from_meta)) }
   }
 
   /// Reads an object with extended R2 metadata (`Inline` or `Stream`).
@@ -116,15 +111,11 @@ pub trait ObjHost {
     async move {
       match self.get(key, opt).await? {
         ObjGetRes::NotFound => Ok(ObjGetExRes::NotFound),
-        ObjGetRes::PreconditionFailed(meta) => Ok(ObjGetExRes::PreconditionFailed(ObjRichMeta {
-          meta,
-          ..ObjRichMeta::default()
-        })),
+        ObjGetRes::PreconditionFailed(meta) => Ok(ObjGetExRes::PreconditionFailed(
+          ObjRichMeta::from_meta(meta),
+        )),
         ObjGetRes::Body(body) => Ok(ObjGetExRes::Inline {
-          meta: ObjRichMeta {
-            meta: body.meta,
-            ..ObjRichMeta::default()
-          },
+          meta: ObjRichMeta::from_meta(body.meta),
           range: body.range,
           data: body.data,
         }),
@@ -213,10 +204,7 @@ pub trait ObjHost {
         object_li: res
           .object_li
           .into_iter()
-          .map(|meta| ObjRichMeta {
-            meta,
-            ..ObjRichMeta::default()
-          })
+          .map(ObjRichMeta::from_meta)
           .collect(),
         delimited_prefix_li: res.delimited_prefix_li,
         truncated: res.truncated,

@@ -152,7 +152,7 @@ pub struct ObjHttpMeta {
 }
 
 /// Extended R2-compatible object metadata including upload timestamp and HTTP/custom fields.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjRichMeta {
   /// Core object metadata.
   pub meta: ObjMeta,
@@ -162,6 +162,19 @@ pub struct ObjRichMeta {
   pub http_meta: ObjHttpMeta,
   /// Custom user metadata pairs (`customFields`).
   pub custom_meta: Vec<ObjMetaPair>,
+}
+
+impl ObjRichMeta {
+  /// Wraps core `ObjMeta` with empty R2 HTTP/custom metadata and zero upload timestamp.
+  #[must_use]
+  pub fn from_meta(meta: ObjMeta) -> Self {
+    Self {
+      meta,
+      uploaded_ms: 0,
+      http_meta: ObjHttpMeta::default(),
+      custom_meta: Vec::new(),
+    }
+  }
 }
 
 /// Extended put options carrying full R2 HTTP metadata and preconditions.
