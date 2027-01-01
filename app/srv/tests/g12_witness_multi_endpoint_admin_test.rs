@@ -2,7 +2,7 @@
 
 #![cfg(all(feature = "role-consensus", feature = "role-kv", feature = "role-obj"))]
 
-use core::{cell::Cell, time::Duration};
+use core::{cell::Cell, slice::from_mut, time::Duration};
 use std::{
   env,
   error::Error as StdError,
@@ -119,15 +119,23 @@ impl NodeProc {
   }
 
   fn stop(&mut self) -> TestRes {
-    drop(self.stop_tx.take());
-    if let Some(handle) = self.handle.take() {
+    stop_all(from_mut(self))
+  }
+}
+
+fn stop_all(nodes: &mut [NodeProc]) -> TestRes {
+  for node in nodes.iter_mut() {
+    drop(node.stop_tx.take());
+  }
+  for node in nodes.iter_mut() {
+    if let Some(handle) = node.handle.take() {
       match handle.join() {
         Ok(res) => res?,
         Err(_) => return Err("node thread panicked".into()),
       }
     }
-    Ok(())
   }
+  Ok(())
 }
 
 impl Drop for NodeProc {
@@ -560,9 +568,9 @@ fn g12_http_and_uds_witness_multi_endpoint_status_validation_and_reconfig() -> T
   let st4_after = wait_uds_member(&d4.path().join("admin.sock"), &[1, 2, 4])?;
   assert!(st4_after.committed_slot.is_some());
 
-  n1.stop()?;
-  n2.stop()?;
+  // Stop learner node 4 before quorum teardown so cluster drain probes reach live seeds.
   n4.stop()?;
+  stop_all(&mut [n1, n2])?;
   Ok(())
 }
 
@@ -576,18 +584,13 @@ fn g12_uds_multi_endpoint_single_addr_compat_and_try_set_peer_endpoints() -> Tes
     TempDir::new("ctrl")?,
   );
   let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
-  let (p1, p2, p3, p4) = (
+  let [p1, p2, p3, p4] = [
     free_peer_block(v4)?,
     free_peer_block(v4)?,
     free_peer_block(v4)?,
     free_peer_block(v4)?,
-  );
-  let (w1, w2, w3, w4) = (
-    witness_addr(p1),
-    witness_addr(p2),
-    witness_addr(p3),
-    witness_addr(p4),
-  );
+  ];
+  let [w1, w2, w3, w4] = [p1, p2, p3, p4].map(witness_addr);
   let peers_abc = vec![(1, w1), (2, w2), (3, w3)];
   let admin1 = free_tcp_addr()?;
 
@@ -687,10 +690,9 @@ fn g12_uds_multi_endpoint_single_addr_compat_and_try_set_peer_endpoints() -> Tes
   let st_after = wait_uds_member(&sock1, &[1, 2, 4])?;
   assert!(st_after.member_epoch > 0);
 
-  n1.stop()?;
-  n2.stop()?;
-  n3.stop()?;
+  // Stop learner node 4 before quorum teardown so cluster drain probes reach live seeds.
   n4.stop()?;
+  stop_all(&mut [n1, n2, n3])?;
 
   // Verify WitnessCtrlCmd::TrySetPeerEndpoints on a booted local WitnessNode.
   let (pc_a, pc_b) = (free_peer_block(v4)?, free_peer_block(v4)?);
@@ -715,12 +717,15 @@ fn g12_uds_multi_endpoint_single_addr_compat_and_try_set_peer_endpoints() -> Tes
       .await?
       .ok_or("missing witness handle")?;
 
-    let (st_tx, st_rx) = mpmc::one_async();
-    relay
-      .ctrl_tx()
-      .send(WitnessCtrlCmd::Status { reply: st_tx })
-      .await?;
-    let st: WitnessStatus = st_rx.recv().await??;
+    macro_rules! ctrl_call {
+      ($build:expr) => {{
+        let (tx, rx) = mpmc::one_async();
+        relay.ctrl_tx().send($build(tx)).await?;
+        rx.recv().await?
+      }};
+    }
+
+    let st: WitnessStatus = ctrl_call!(|reply| WitnessCtrlCmd::Status { reply })?;
     assert_eq!(
       st.local_addr_li,
       vec![
@@ -729,54 +734,33 @@ fn g12_uds_multi_endpoint_single_addr_compat_and_try_set_peer_endpoints() -> Tes
       ]
     );
 
-    let (unk_tx, unk_rx) = mpmc::one_async();
-    relay
-      .ctrl_tx()
-      .send(WitnessCtrlCmd::TrySetPeerEndpoints {
-        peer_id: 999,
-        addr_li: vec![dead_peer, live_peer],
-        reply: unk_tx,
-      })
-      .await?;
-    let unk_err = unk_rx.recv().await?;
+    let unk_err = ctrl_call!(|reply| WitnessCtrlCmd::TrySetPeerEndpoints {
+      peer_id: 999,
+      addr_li: vec![dead_peer, live_peer],
+      reply,
+    });
     assert!(
       matches!(&unk_err, Err(SrvError::Server(msg)) if msg.contains("999")),
       "expected unknown peer error, got {unk_err:?}"
     );
 
-    let (empty_tx, empty_rx) = mpmc::one_async();
-    relay
-      .ctrl_tx()
-      .send(WitnessCtrlCmd::TrySetPeerEndpoints {
-        peer_id: 1,
-        addr_li: Vec::new(),
-        reply: empty_tx,
-      })
-      .await?;
-    let empty_err = empty_rx.recv().await?;
+    let empty_err = ctrl_call!(|reply| WitnessCtrlCmd::TrySetPeerEndpoints {
+      peer_id: 1,
+      addr_li: Vec::new(),
+      reply,
+    });
     assert!(matches!(empty_err, Err(SrvError::Invalid(_))));
 
-    let (add_tx, add_rx) = mpmc::one_async();
-    relay
-      .ctrl_tx()
-      .send(WitnessCtrlCmd::AddCandidateEndpoints {
-        peer_id: 2,
-        addr_li: vec![dead_peer],
-        reply: add_tx,
-      })
-      .await?;
-    add_rx.recv().await??;
-
-    let (set_tx, set_rx) = mpmc::one_async();
-    relay
-      .ctrl_tx()
-      .send(WitnessCtrlCmd::TrySetPeerEndpoints {
-        peer_id: 2,
-        addr_li: vec![dead_peer, live_peer],
-        reply: set_tx,
-      })
-      .await?;
-    set_rx.recv().await??;
+    ctrl_call!(|reply| WitnessCtrlCmd::AddCandidateEndpoints {
+      peer_id: 2,
+      addr_li: vec![dead_peer],
+      reply,
+    })?;
+    ctrl_call!(|reply| WitnessCtrlCmd::TrySetPeerEndpoints {
+      peer_id: 2,
+      addr_li: vec![dead_peer, live_peer],
+      reply,
+    })?;
 
     stop.trigger();
     let _ = handle.await;

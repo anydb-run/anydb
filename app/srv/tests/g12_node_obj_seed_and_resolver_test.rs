@@ -571,14 +571,13 @@ mod seed_and_topo_cases {
   }
 
   async fn start_failover_rig(
-    ctrl_a: SocketAddr,
-    ctrl_b: SocketAddr,
+    [ctrl_a, ctrl_b, bind_a]: [SocketAddr; 3],
     route_base: u8,
     stop: &Shutdown,
     mk_init_eps: impl FnOnce(SocketAddr) -> Result<NodeEndpointSet, Box<dyn Error>>,
   ) -> Result<FailoverRig, Box<dyn Error>> {
     let backing = MemObjStore::new();
-    let (addr_a, srv_a) = spawn_mem_obj_srv(v4_loopback(), route_base, backing.clone())?;
+    let (addr_a, srv_a) = spawn_mem_obj_srv(bind_a, route_base, backing.clone())?;
     let (addr_b, srv_b) = spawn_mem_obj_srv(v4_loopback(), route_base + 1, backing)?;
     let primary_stop = stop.child();
     let coord = NodeTopoCoord::new(16);
@@ -630,7 +629,7 @@ mod seed_and_topo_cases {
     let runtime = Runtime::new()?;
     runtime.block_on(Box::pin(async {
       let (stop, ctrl_a, ctrl_b) = (Shutdown::new(), free_udp_addr()?, free_udp_addr()?);
-      let mut rig = start_failover_rig(ctrl_a, ctrl_b, 30, &stop, |addr_a| {
+      let mut rig = start_failover_rig([ctrl_a, ctrl_b, v4_loopback()], 30, &stop, |addr_a| {
         Ok(NodeEndpointSet::new([
           ctrl_ep(ctrl_a, 0, 300)?,
           bulk_ep(addr_a, 0, 100)?,
@@ -683,12 +682,17 @@ mod seed_and_topo_cases {
       let (base_a, base_b) = (free_peer_block()?, free_peer_block()?);
       let (ctrl_a, ctrl_b) = (offset_peer_addr(base_a, 2), offset_peer_addr(base_b, 2));
       let stop = Shutdown::new();
-      let mut rig = start_failover_rig(ctrl_a, ctrl_b, 40, &stop, |_| {
-        Ok(NodeEndpointSet::new([
-          ctrl_or_bulk_ep(base_a, SpiPlaneMask::ALL, 0, 300)?,
-          ctrl_or_bulk_ep(base_b, SpiPlaneMask::ALL, 1, 100)?,
-        ])?)
-      })
+      let mut rig = start_failover_rig(
+        [ctrl_a, ctrl_b, offset_peer_addr(base_a, 1)],
+        40,
+        &stop,
+        |_| {
+          Ok(NodeEndpointSet::new([
+            ctrl_or_bulk_ep(base_a, SpiPlaneMask::ALL, 0, 300)?,
+            ctrl_or_bulk_ep(base_b, SpiPlaneMask::ALL, 1, 100)?,
+          ])?)
+        },
+      )
       .await?;
       rig
         .failover_to_b(rig.snap.ver, "timed out waiting for +2 backup failover")

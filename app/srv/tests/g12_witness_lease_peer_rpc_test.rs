@@ -4,11 +4,7 @@
 
 #![cfg(feature = "role-kv")]
 
-use core::{
-  cell::{Cell, RefCell},
-  future::Future,
-  time::Duration,
-};
+use core::{cell::RefCell, future::Future, time::Duration};
 use std::{
   env,
   error::Error,
@@ -17,7 +13,8 @@ use std::{
   path::PathBuf,
   process,
   rc::Rc,
-  time::{Instant, SystemTime, UNIX_EPOCH},
+  sync::atomic::{AtomicU64, Ordering},
+  time::Instant,
 };
 
 use anydb_cluster_topo::{TopoSnapshot, from_wire_endpoint_li, from_wire_locality};
@@ -29,13 +26,14 @@ use anydb_kv_shard::lease_rpc::{
 use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
 use anydb_obj_server::{ObjRpcServer, PeerObjClient};
-use anydb_spi_cluster::NodeRoleMask;
+use anydb_spi_cluster::{MemberInfo, NodeRoleMask};
 use anydb_spi_obj::{
   DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStorageStats,
   ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit, UnsupportedPinned,
 };
 use anydb_spi_type::{
-  EngineId, Epoch, Locality, NetClass, NodeEndpoint, NodeEndpointSet, NodeId, PlaneMask,
+  EngineId, Epoch, Locality, NetClass, NodeEndpoint, NodeEndpointSet, NodeId, PlaneMask, ShardId,
+  TopoVer,
 };
 use anydb_srv::{
   config::{FileCfg, build_cfg, configure_cmd},
@@ -45,10 +43,12 @@ use anydb_srv::{
     ListenerHandle,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
     node_topo::{
-      M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_HEARTBEAT, M_TOPO_INIT_FORMAT, M_TOPO_SNAPSHOT,
-      M_TOPO_WAIT_UPDATE, MemberUpdate, NodeShardCtrlCmd, NodeTopoCoord, SVC_TOPO, WireAllocIncReq,
-      WireAllocIncResp, WireAnnounceReq, WireHeartbeatReject, WireHeartbeatResp, WireInitFormatReq,
-      WireInitFormatResp, WireSnapReq, WireSyncResp,
+      M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_HEARTBEAT, M_TOPO_INIT_FORMAT, M_TOPO_LIFECYCLE,
+      M_TOPO_REDIRECT_GRANT, M_TOPO_REMOVE_GRANT_AT_EPOCH, M_TOPO_SHARD_OP, M_TOPO_SNAPSHOT,
+      M_TOPO_UPDATE_ENDPOINTS, M_TOPO_WAIT_UPDATE, MemberUpdate, NodeShardCtrlCmd, NodeTopoCoord,
+      SVC_TOPO, WireAllocIncReq, WireAllocIncResp, WireAnnounceReq, WireHeartbeatResp,
+      WireInitFormatReq, WireInitFormatResp, WireLifecycleReq, WireRedirectGrantReq,
+      WireShardOpReq, WireSnapReq, WireSyncResp, WireUpdateEndpointsReq,
     },
     obj_adapter::NodeObjStore,
   },
@@ -69,12 +69,10 @@ use hio_rpc::{
 use ihash::HashMap;
 
 const TIMEOUT: Duration = Duration::from_secs(6);
-type TestRes = Result<(), Box<dyn Error>>;
+type TestRes<T = ()> = Result<T, Box<dyn Error>>;
 type RpcOut = Result<Vec<u8>, (u16, &'static str)>;
 
-thread_local! {
-  static DIR_SEQ: Cell<u64> = const { Cell::new(0) };
-}
+static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir(PathBuf);
 
@@ -96,7 +94,7 @@ fn alt_lo() -> SocketAddr {
   }
 }
 
-fn free_peer_block(ip: IpAddr) -> Result<SocketAddr, Box<dyn Error>> {
+fn free_peer_block(ip: IpAddr) -> TestRes<SocketAddr> {
   for _ in 0..64 {
     if let Ok(u0) = UdpSocket::bind(SocketAddr::new(ip, 0)) {
       let p = u0.local_addr()?.port();
@@ -111,47 +109,48 @@ fn free_peer_block(ip: IpAddr) -> Result<SocketAddr, Box<dyn Error>> {
   Err("failed to allocate 3 consecutive UDP ports".into())
 }
 
-fn server_ep(addr: SocketAddr, route: u8) -> Result<PlainEndpoint<PlatDriver>, Box<dyn Error>> {
+fn server_ep(addr: SocketAddr, route: u8) -> TestRes<PlainEndpoint<PlatDriver>> {
   let cfg = PlainCfg::new(DcidRoute::new(0, route)).with_mode(PlainMode::Crc32c);
   Ok(PlainEndpoint::bind(current_net_core(), addr, cfg)?)
 }
 
-fn ep(addr: SocketAddr, plane: PlaneMask, nic: u8, w: u16) -> Result<NodeEndpoint, Box<dyn Error>> {
+fn ep(addr: SocketAddr, plane: PlaneMask, nic: u8, w: u16) -> TestRes<NodeEndpoint> {
   Ok(NodeEndpoint::new(addr, NetClass::Private, plane, nic, w)?)
 }
 
-fn single_ep(
-  addr: SocketAddr,
-  plane: PlaneMask,
-  nic: u8,
-) -> Result<NodeEndpointSet, Box<dyn Error>> {
+fn single_ep(addr: SocketAddr, plane: PlaneMask, nic: u8) -> TestRes<NodeEndpointSet> {
   Ok(NodeEndpointSet::single(ep(addr, plane, nic, 200)?)?)
+}
+
+fn all_pair(a: (SocketAddr, u8, u16), b: (SocketAddr, u8, u16)) -> TestRes<NodeEndpointSet> {
+  Ok(NodeEndpointSet::new([
+    ep(a.0, PlaneMask::ALL, a.1, a.2)?,
+    ep(b.0, PlaneMask::ALL, b.1, b.2)?,
+  ])?)
 }
 
 #[derive(Clone)]
 struct IdentMemObj(MemObjStore, [u8; 16]);
 
+macro_rules! fwd_obj_methods {
+  ($([$($g:tt)*])? fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty $(where $($w:tt)*)?; $($rest:tt)*) => {
+    fn $name$(<$($g)*>)?(&self, $($arg: $ty),*) -> impl Future<Output = $ret> $(where $($w)*)? {
+      self.0.$name($($arg),*)
+    }
+    fwd_obj_methods!($($rest)*);
+  };
+  () => {};
+}
+
 impl ObjStore for IdentMemObj {
-  fn put(&self, k: &ObjKey, d: &[u8], c: PutCond) -> impl Future<Output = ObjResult<ObjMeta>> {
-    self.0.put(k, d, c)
-  }
-  fn get(&self, k: &ObjKey) -> impl Future<Output = ObjResult<ObjData>> {
-    self.0.get(k)
-  }
-  fn range_read(&self, k: &ObjKey, r: RangeSpec) -> impl Future<Output = ObjResult<Vec<u8>>> {
-    self.0.range_read(k, r)
-  }
-  fn head(&self, k: &ObjKey) -> impl Future<Output = ObjResult<ObjMeta>> {
-    self.0.head(k)
-  }
-  fn delete(&self, k: &ObjKey, c: DeleteCond) -> impl Future<Output = ObjResult<bool>> {
-    self.0.delete(k, c)
-  }
-  fn list_page(&self, r: &ListPageReq) -> impl Future<Output = ObjResult<ListPage>> {
-    self.0.list_page(r)
-  }
-  fn fence_epoch(&self, s: &str, e: Epoch) -> impl Future<Output = ObjResult<Epoch>> {
-    self.0.fence_epoch(s, e)
+  fwd_obj_methods! {
+    fn put(k: &ObjKey, d: &[u8], c: PutCond) -> ObjResult<ObjMeta>;
+    fn get(k: &ObjKey) -> ObjResult<ObjData>;
+    fn range_read(k: &ObjKey, r: RangeSpec) -> ObjResult<Vec<u8>>;
+    fn head(k: &ObjKey) -> ObjResult<ObjMeta>;
+    fn delete(k: &ObjKey, c: DeleteCond) -> ObjResult<bool>;
+    fn list_page(r: &ListPageReq) -> ObjResult<ListPage>;
+    fn fence_epoch(s: &str, e: Epoch) -> ObjResult<Epoch>;
   }
   fn cluster_identity(&self) -> Option<[u8; 16]> {
     Some(self.1)
@@ -163,19 +162,11 @@ impl ObjStore for IdentMemObj {
 
 impl ObjStreamStore for IdentMemObj {
   type PinnedFile = UnsupportedPinned;
-  fn put_stream<F, Fut>(&self, i: StreamPutInit, n: F) -> impl Future<Output = ObjResult<ObjMeta>>
-  where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
-  {
-    self.0.put_stream(i, n)
-  }
-  fn get_stream<F, Fut>(&self, r: StreamGetReq, c: F) -> impl Future<Output = ObjResult<u64>>
-  where
-    F: FnMut(Vec<u8>) -> Fut,
-    Fut: Future<Output = ObjResult<()>>,
-  {
-    self.0.get_stream(r, c)
+  fwd_obj_methods! {
+    [F, Fut] fn put_stream(i: StreamPutInit, n: F) -> ObjResult<ObjMeta>
+      where F: FnMut() -> Fut, Fut: Future<Output = ObjResult<Option<Vec<u8>>>>;
+    [F, Fut] fn get_stream(r: StreamGetReq, c: F) -> ObjResult<u64>
+      where F: FnMut(Vec<u8>) -> Fut, Fut: Future<Output = ObjResult<()>>;
   }
 }
 
@@ -200,8 +191,8 @@ struct MockLeaseWitness {
   stats: Rc<RefCell<WitnessMockStats>>,
 }
 
-type StatsRef = Rc<RefCell<WitnessMockStats>>;
-type WitnessSpawn = (SocketAddr, StatsRef, Option<ListenerHandle>);
+type StatsRc = Rc<RefCell<WitnessMockStats>>;
+type WitnessSpawn = (SocketAddr, StatsRc, Option<ListenerHandle>);
 
 fn enc_msg<T: icode::Encode>(v: &T) -> RpcOut {
   encode_msg(v).map_err(|_| (500_u16, "encode"))
@@ -209,6 +200,134 @@ fn enc_msg<T: icode::Encode>(v: &T) -> RpcOut {
 
 fn dec_msg<T: for<'a> icode::Decode<'a>>(p: &[u8]) -> Result<T, (u16, &'static str)> {
   decode_msg(p).map_err(|_| (400_u16, "bad req"))
+}
+
+fn enc_sync(res: SrvResult<(u64, u32, TopoSnapshot)>, min_v: u64) -> RpcOut {
+  match res {
+    Ok((ver, shard_count, _)) if min_v > 0 && ver <= min_v => {
+      enc_msg(&WireSyncResp::Unchanged { ver, shard_count })
+    }
+    Ok((ver, sc, s)) => enc_msg(&WireSyncResp::Snapshot {
+      ver,
+      shard_count: sc,
+      snap: s.to_wire(),
+    }),
+    Err(e) => enc_msg(&WireSyncResp::Err {
+      message: e.to_string(),
+    }),
+  }
+}
+
+async fn lc_ok(f: impl Future<Output = ()>) -> SrvResult<()> {
+  f.await;
+  Ok(())
+}
+
+async fn topo_alloc_inc(c: &NodeTopoCoord, payload: &[u8]) -> RpcOut {
+  let r: WireAllocIncReq = dec_msg(payload)?;
+  let loc = from_wire_locality(r.locality).map_err(|_| (400_u16, "bad net"))?;
+  let eps = from_wire_endpoint_li(r.endpoint_li).map_err(|_| (400_u16, "bad net"))?;
+  let (rl, rd) = (
+    NodeRoleMask::from_raw(r.roles),
+    NodeRoleMask::from_raw(r.ready_roles),
+  );
+  let res = c
+    .allocate_incarnation_with_snapshot(NodeId(r.id), (loc, eps), rl, rd, r.active)
+    .await;
+  enc_msg(&match res {
+    Ok((incarnation, ver, shard_count, snap)) => WireAllocIncResp {
+      ok: true,
+      incarnation,
+      ver,
+      shard_count,
+      snap: Some(snap.to_wire()),
+      err: String::new(),
+    },
+    Err(e) => WireAllocIncResp {
+      err: e.to_string(),
+      ..Default::default()
+    },
+  })
+}
+
+async fn topo_announce(c: &NodeTopoCoord, payload: &[u8]) -> RpcOut {
+  let r: WireAnnounceReq = dec_msg(payload)?;
+  let loc = from_wire_locality(r.locality).map_err(|_| (400_u16, "bad net"))?;
+  let eps = from_wire_endpoint_li(r.endpoint_li).map_err(|_| (400_u16, "bad net"))?;
+  let upd = MemberUpdate {
+    id: NodeId(r.id),
+    incarnation: r.incarnation,
+    locality: loc,
+    endpoint_li: eps,
+    roles: NodeRoleMask::from_raw(r.roles),
+    ready_roles: NodeRoleMask::from_raw(r.ready_roles),
+    active: r.active,
+  };
+  let res = c.authoritative_announce(upd, r.grant_li, 4).await;
+  enc_sync(res.map(|(sc, s)| (s.ver.0, sc, s)), 0)
+}
+
+async fn topo_mut(c: &NodeTopoCoord, method: u32, payload: &[u8]) -> RpcOut {
+  use WireLifecycleReq as L;
+  let (sid, oid, ep) = (ShardId::new, NodeId, Epoch::new);
+  let res = match method {
+    M_TOPO_UPDATE_ENDPOINTS => {
+      let r: WireUpdateEndpointsReq = dec_msg(payload)?;
+      let eps = from_wire_endpoint_li(r.endpoint_li).map_err(|_| (400_u16, "bad net"))?;
+      c.update_member_endpoints(oid(r.id), r.incarnation, eps, TopoVer(r.expected_ver))
+        .await
+        .map(|_| ())
+    }
+    M_TOPO_LIFECYCLE => match dec_msg::<L>(payload)? {
+      L::BeginDrain {
+        node_id: n,
+        incarnation: i,
+        ..
+      } => c.begin_drain_member(oid(n), i).await,
+      L::MarkDown {
+        node_id: n,
+        incarnation: i,
+        ..
+      } => c.mark_down_member(oid(n), i).await,
+      L::UpsertGrant {
+        shard_id: s,
+        owner: o,
+        epoch: e,
+      } => lc_ok(c.upsert_shard_grant(sid(s), oid(o), ep(e))).await,
+      L::RemoveGrant { .. } => return Err((400, "remove requires epoch")),
+      L::SetShardCount { shard_count: sc } => lc_ok(c.set_shard_count(sc)).await,
+    },
+    M_TOPO_SHARD_OP | M_TOPO_REMOVE_GRANT_AT_EPOCH => {
+      let r: WireShardOpReq = dec_msg(payload)?;
+      if r.epoch == 0 || (method != M_TOPO_SHARD_OP && !r.remove) {
+        return Err((400, "bad shard op"));
+      }
+      let g = (sid(r.shard_id), oid(r.owner), ep(r.epoch));
+      if r.remove {
+        c.remove_shard_grant_at_epoch(g.0, g.1, g.2).await;
+      } else {
+        c.upsert_shard_grant(g.0, g.1, g.2).await;
+      }
+      Ok(())
+    }
+    M_TOPO_REDIRECT_GRANT => {
+      let r: WireRedirectGrantReq = dec_msg(payload)?;
+      if r.owner == 0 || r.epoch == 0 {
+        return Err((400, "bad redirect grant"));
+      }
+      let tgt = (r.target_owner != 0).then_some(oid(r.target_owner));
+      c.redirect_shard_grant(sid(r.shard_id), oid(r.owner), ep(r.epoch), tgt)
+        .await
+        .map(|_| ())
+    }
+    _ => return Err((404, "unknown topo op")),
+  };
+  match res {
+    Ok(()) => enc_sync(c.build_snapshot().await, 0),
+    Err(e) => enc_msg(&WireSyncResp::Err {
+      message: e.to_string(),
+    }),
+  }
 }
 
 impl MockLeaseWitness {
@@ -229,7 +348,7 @@ impl MockLeaseWitness {
     match method_id {
       M_LEASE_BEGIN_HANDOFF => {
         let Ok(r) = decode_msg::<LeaseBeginHandoffReq>(payload) else {
-          return bad("bad handoff");
+          return bad("handoff");
         };
         let next = st.epoch_hwm.get(&r.shard).copied().unwrap_or(0) + 1;
         st.epoch_hwm.insert(r.shard, next);
@@ -237,7 +356,7 @@ impl MockLeaseWitness {
       }
       M_LEASE_PUBLISH => {
         let Ok(r) = decode_msg::<LeasePublishReq>(payload) else {
-          return bad("bad publish");
+          return bad("publish");
         };
         let v = WireLeaseView {
           fenced_epoch: r.epoch,
@@ -251,18 +370,17 @@ impl MockLeaseWitness {
       }
       M_LEASE_RENEW => {
         let Ok(r) = decode_msg::<LeaseRenewReq>(payload) else {
-          return bad("bad renew");
+          return bad("renew");
         };
         let Some(v) = st.leases.get_mut(&r.shard) else {
           return LeaseRpcResp::Err(WireLeaseErr::LeaseExpired);
         };
-        v.seq += 1;
-        v.ttl_ms = r.ttl_ms;
+        (v.seq, v.ttl_ms) = (v.seq + 1, r.ttl_ms);
         grant(r.owner, r.epoch, v.seq, r.ttl_ms)
       }
       M_LEASE_REVOKE => {
         let Ok(r) = decode_msg::<LeaseRevokeReq>(payload) else {
-          return bad("bad revoke");
+          return bad("revoke");
         };
         if let Some(v) = st.leases.get_mut(&r.shard) {
           (v.owner, v.seq) = (None, r.seq + 1);
@@ -274,19 +392,7 @@ impl MockLeaseWitness {
   }
 
   async fn handle_topo(&self, method: u32, payload: &[u8]) -> RpcOut {
-    let enc_sync = |res: SrvResult<(u64, u32, TopoSnapshot)>, min_v: u64| match res {
-      Ok((ver, shard_count, _)) if min_v > 0 && ver <= min_v => {
-        enc_msg(&WireSyncResp::Unchanged { ver, shard_count })
-      }
-      Ok((ver, shard_count, snap)) => enc_msg(&WireSyncResp::Snapshot {
-        ver,
-        shard_count,
-        snap: snap.to_wire(),
-      }),
-      Err(err) => enc_msg(&WireSyncResp::Err {
-        message: err.to_string(),
-      }),
-    };
+    let c = &self.coord;
     match method {
       M_TOPO_INIT_FORMAT => {
         let r: WireInitFormatReq = dec_msg(payload)?;
@@ -295,89 +401,29 @@ impl MockLeaseWitness {
         } else {
           r.requested_shard_count
         };
-        let _ = self.coord.set_shard_format(sc, r.route_alg_ver).await;
+        let _ = c.set_shard_format(sc, r.route_alg_ver).await;
         enc_msg(&WireInitFormatResp {
           ok: true,
-          conflict: false,
           shard_count: sc,
           route_alg_ver: r.route_alg_ver,
-          err: String::new(),
+          ..Default::default()
         })
       }
       M_TOPO_SNAPSHOT | M_TOPO_WAIT_UPDATE => {
         let r: WireSnapReq = dec_msg(payload)?;
         if method == M_TOPO_WAIT_UPDATE {
-          self
-            .coord
-            .wait_for_update(
-              r.min_ver,
-              Duration::from_millis(r.wait_ms.clamp(10, 10_000)),
-            )
-            .await;
+          let w = Duration::from_millis(r.wait_ms.clamp(10, 10_000));
+          c.wait_for_update(r.min_ver, w).await;
         }
-        enc_sync(self.coord.build_snapshot().await, r.min_ver)
+        enc_sync(c.build_snapshot().await, r.min_ver)
       }
-      M_TOPO_ALLOC_INC => {
-        let r: WireAllocIncReq = dec_msg(payload)?;
-        let (Ok(loc), Ok(eps)) = (
-          from_wire_locality(r.locality),
-          from_wire_endpoint_li(r.endpoint_li),
-        ) else {
-          return Err((400, "bad net"));
-        };
-        let (roles, ready) = (
-          NodeRoleMask::from_raw(r.roles),
-          NodeRoleMask::from_raw(r.ready_roles),
-        );
-        let resp = match self
-          .coord
-          .allocate_incarnation_with_snapshot(NodeId::new(r.id), (loc, eps), roles, ready, r.active)
-          .await
-        {
-          Ok((incarnation, ver, shard_count, snap)) => WireAllocIncResp {
-            ok: true,
-            incarnation,
-            ver,
-            shard_count,
-            snap: Some(snap.to_wire()),
-            err: String::new(),
-          },
-          Err(err) => WireAllocIncResp {
-            err: err.to_string(),
-            ..WireAllocIncResp::default()
-          },
-        };
-        enc_msg(&resp)
-      }
-      M_TOPO_ANNOUNCE => {
-        let r: WireAnnounceReq = dec_msg(payload)?;
-        let (Ok(locality), Ok(endpoint_li)) = (
-          from_wire_locality(r.locality),
-          from_wire_endpoint_li(r.endpoint_li),
-        ) else {
-          return Err((400, "bad net"));
-        };
-        let upd = MemberUpdate {
-          id: NodeId::new(r.id),
-          incarnation: r.incarnation,
-          locality,
-          endpoint_li,
-          roles: NodeRoleMask::from_raw(r.roles),
-          ready_roles: NodeRoleMask::from_raw(r.ready_roles),
-          active: r.active,
-        };
-        let res = self
-          .coord
-          .authoritative_announce(upd, r.grant_li, 4)
-          .await
-          .map(|(sc, snap)| (snap.ver.0, sc, snap));
-        enc_sync(res, 0)
-      }
+      M_TOPO_ALLOC_INC => topo_alloc_inc(c, payload).await,
+      M_TOPO_ANNOUNCE => topo_announce(c, payload).await,
       M_TOPO_HEARTBEAT => enc_msg(&WireHeartbeatResp {
         ok: true,
-        reason: WireHeartbeatReject::None,
+        ..Default::default()
       }),
-      _ => Err((404, "unknown topo op")),
+      _ => topo_mut(c, method, payload).await,
     }
   }
 }
@@ -390,31 +436,18 @@ impl StreamRpcHandler<PlainStream<PlatDriver>> for MockLeaseWitness {
     mut stream: PlainStream<PlatDriver>,
   ) -> RpcResult<()> {
     let (svc, m) = (first.service_id, first.method_id);
-    if svc == SVC_LEASE {
-      if self.stats.borrow().drop_lease {
-        return Ok(());
-      }
-      let p = encode_msg(&self.handle_lease(m, &first.payload))?;
-      return write_rpc_frame(
-        &mut stream,
-        &RpcFrame::new(MsgKind::RespOk, SVC_LEASE, m, p),
-        true,
-      )
-      .await;
-    }
-    if svc != SVC_TOPO {
-      return send_rpc_err(&mut stream, svc, m, 404, "bad svc").await;
-    }
-    match self.handle_topo(m, &first.payload).await {
+    let out = match svc {
+      SVC_LEASE if self.stats.borrow().drop_lease => return Ok(()),
+      SVC_LEASE => encode_msg(&self.handle_lease(m, &first.payload)).map_err(|_| (500_u16, "enc")),
+      SVC_TOPO => self.handle_topo(m, &first.payload).await,
+      _ => Err((404, "bad svc")),
+    };
+    match out {
       Ok(p) => {
-        write_rpc_frame(
-          &mut stream,
-          &RpcFrame::new(MsgKind::RespOk, SVC_TOPO, m, p),
-          true,
-        )
-        .await
+        let f = RpcFrame::new(MsgKind::RespOk, svc, m, p);
+        write_rpc_frame(&mut stream, &f, true).await
       }
-      Err((code, msg)) => send_rpc_err(&mut stream, SVC_TOPO, m, code, msg).await,
+      Err((code, msg)) => send_rpc_err(&mut stream, svc, m, code, msg).await,
     }
   }
 }
@@ -428,35 +461,29 @@ struct WitnessEnv {
 }
 
 impl WitnessEnv {
-  async fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
-    let seq = DIR_SEQ.with(|c| {
-      c.set(c.get() + 1);
-      c.get()
-    });
-    let nonce = SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .map_or(0, |d| d.as_nanos());
-    let path = env::temp_dir().join(format!("anydb-g12-{tag}-{}-{seq}-{nonce}", process::id()));
+  async fn new(tag: &str) -> TestRes<Self> {
+    let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = env::temp_dir().join(format!("anydb-g12-{tag}-{}-{seq}", process::id()));
     let _ = fs::remove_dir_all(&path);
     fs::create_dir_all(&path)?;
     let (stop, coord) = (Shutdown::new(), NodeTopoCoord::new(4));
-    let actor = coord.spawn_actor(&stop)?;
+    let handles = vec![coord.spawn_actor(&stop)?];
     Ok(Self {
       dir: TempDir(path),
       stop,
       coord,
-      leases: Rc::new(RefCell::new(LeaseState::default())),
-      handles: vec![actor],
+      leases: Rc::default(),
+      handles,
     })
   }
 
   async fn spawn_witness(
     &mut self,
-    bind_addr: SocketAddr,
+    bind: SocketAddr,
     route: u8,
-    w_stop: Option<&Shutdown>,
-  ) -> Result<WitnessSpawn, Box<dyn Error>> {
-    let endpoint = server_ep(bind_addr, route)?;
+    stop: Option<&Shutdown>,
+  ) -> TestRes<WitnessSpawn> {
+    let endpoint = server_ep(bind, route)?;
     let addr = endpoint.local_addr()?;
     let handler = MockLeaseWitness {
       coord: self.coord.clone(),
@@ -465,12 +492,11 @@ impl WitnessEnv {
     };
     let stats = Rc::clone(&handler.stats);
     let core = RpcServerCore::new(ServerLimits::default());
-    let task_stop = w_stop.unwrap_or(&self.stop).clone();
+    let task_stop = stop.unwrap_or(&self.stop).clone();
     let h = spawn_local(async move {
       loop {
-        let conn = match select(task_stop.wait(), endpoint.accept()).await {
-          Either::Left(()) | Either::Right(Err(_)) => break,
-          Either::Right(Ok(conn)) => conn,
+        let Either::Right(Ok(conn)) = select(task_stop.wait(), endpoint.accept()).await else {
+          break;
         };
         handler.stats.borrow_mut().accept_cnt += 1;
         core.spawn_conn(conn, handler.clone());
@@ -479,19 +505,16 @@ impl WitnessEnv {
       core.shutdown().await;
       Ok(())
     });
-    if w_stop.is_some() {
-      Ok((addr, stats, Some(h)))
+    let ret = if stop.is_some() {
+      Some(h)
     } else {
       self.handles.push(h);
-      Ok((addr, stats, None))
-    }
+      None
+    };
+    Ok((addr, stats, ret))
   }
 
-  async fn boot_kv(
-    &mut self,
-    route: u8,
-    peers: Vec<(u32, SocketAddr)>,
-  ) -> Result<KvNodeMesh, Box<dyn Error>> {
+  async fn boot_kv(&mut self, route: u8, peers: Vec<(u32, SocketAddr)>) -> TestRes<KvNodeMesh> {
     let obj_ep = server_ep(v4_lo(), route)?;
     let obj_addr = obj_ep.local_addr()?;
     let obj_srv = ObjRpcServer::new(obj_ep, IdentMemObj(MemObjStore::new(), [7_u8; 16]));
@@ -513,18 +536,20 @@ impl WitnessEnv {
     let mut cfg = build_cfg(&matches, FileCfg::default())?;
     cfg.admin_listen = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     cfg.conf_dir = self.dir.0.clone();
-    cfg.engine.shared.data_dir = Some(self.dir.0.clone());
-    cfg.engine.shared.worker_core_cnt = 1;
-    cfg.engine.shared.node_id = Some(1);
-    cfg.node.enabled_role_li = vec![NodeRole::Kv];
-    cfg.node.peer_listen = Some(free_peer_block(v4_lo().ip())?);
-    cfg.node.consensus_peer_li = peers;
-    cfg.node.obj_peer_li = vec![obj_addr];
-    cfg.node.shard_count = Some(4);
-    cfg.node.init_shard_li = Some(vec![0]);
+    let s = &mut cfg.engine.shared;
+    s.data_dir = Some(self.dir.0.clone());
+    s.worker_core_cnt = 1;
+    s.node_id = Some(1);
+    let n = &mut cfg.node;
+    n.enabled_role_li = vec![NodeRole::Kv];
+    n.peer_listen = Some(free_peer_block(v4_lo().ip())?);
+    n.consensus_peer_li = peers;
+    n.obj_peer_li = vec![obj_addr];
+    n.shard_count = Some(4);
+    n.init_shard_li = Some(vec![0]);
+    n.dns_enabled = Some(false);
+    n.mail_enabled = Some(false);
     cfg.dir_services.lease_ttl_ms = Some(1_200);
-    cfg.node.dns_enabled = Some(false);
-    cfg.node.mail_enabled = Some(false);
     if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
       pg.enabled = false;
     }
@@ -541,40 +566,30 @@ impl WitnessEnv {
     Ok(mesh)
   }
 
-  async fn reg(
-    &self,
-    id: u64,
-    eps: NodeEndpointSet,
-    r: NodeRoleMask,
-  ) -> Result<u64, Box<dyn Error>> {
-    Ok(
-      self
-        .coord
-        .allocate_incarnation(NodeId(id), (Locality::default(), eps), r, r, true)
-        .await?,
-    )
+  async fn reg(&self, id: u64, eps: NodeEndpointSet, r: NodeRoleMask) -> TestRes<u64> {
+    let net = (Locality::default(), eps);
+    let inc = self
+      .coord
+      .allocate_incarnation(NodeId(id), net, r, r, true)
+      .await?;
+    Ok(inc)
   }
 
   async fn hot_eps(&self, m: &KvNodeMesh, id: u64, inc: u64, eps: NodeEndpointSet) -> TestRes {
     let (_, snap) = self.coord.snapshot().await?;
-    assert!(
-      self
-        .coord
-        .update_member_endpoints(NodeId(id), inc, eps, snap.ver)
-        .await?
-    );
+    let changed = self
+      .coord
+      .update_member_endpoints(NodeId(id), inc, eps, snap.ver)
+      .await?;
+    assert!(changed);
     wait_mesh_topo(m, |s| s.ver.0 > snap.ver.0).await
   }
 
   async fn role(&self, m: &KvNodeMesh, id: u64, eps: NodeEndpointSet, r: NodeRoleMask) -> TestRes {
     let _ = self.reg(id, eps, r).await?;
-    wait_mesh_topo(m, |s| {
-      s.member_li.iter().any(|x| {
-        x.id == NodeId(id)
-          && x.roles.contains(NodeRoleMask::WITNESS) == r.contains(NodeRoleMask::WITNESS)
-      })
-    })
-    .await
+    let w = r.contains(NodeRoleMask::WITNESS);
+    let has = |x: &MemberInfo| x.id == NodeId(id) && x.roles.contains(NodeRoleMask::WITNESS) == w;
+    wait_mesh_topo(m, |s| s.member_li.iter().any(has)).await
   }
 
   async fn shutdown(self) {
@@ -617,38 +632,44 @@ async fn wait_cond<F: Fn() -> bool>(msg: &str, pred: F) -> TestRes {
   Ok(())
 }
 
-async fn acq(mesh: &KvNodeMesh, shard_id: u64) -> Result<u64, Box<dyn Error>> {
+async fn acq(mesh: &KvNodeMesh, shard_id: u64) -> TestRes<u64> {
   let (tx, rx) = mpmc::one_async();
+  let cmd = NodeShardCtrlCmd::Acquire {
+    shard_id,
+    reply: tx,
+  };
   mesh
     .shard_ctrl_tx()
-    .send(NodeShardCtrlCmd::Acquire {
-      shard_id,
-      reply: tx,
-    })
+    .send(cmd)
     .await
-    .map_err(|_| "send Acquire failed")?;
+    .map_err(|_| "send Acquire")?;
   Ok(
     timeout(TIMEOUT, rx.recv())
       .await?
-      .map_err(|_| "Acquire reply lost")??,
+      .map_err(|_| "Acquire reply")??,
   )
+}
+
+fn run_async(fut: impl Future<Output = TestRes>) -> TestRes {
+  Runtime::new()?.block_on(Box::pin(fut))
 }
 
 #[test]
 fn update_endpoints_hot_ip_and_cross_family_lease_recovery() -> TestRes {
-  Runtime::new()?.block_on(Box::pin(async {
+  run_async(async {
     let (mut env, stop_a) = (WitnessEnv::new("hot-ip").await?, Shutdown::new());
     let (addr_a, sa, h_a) = env.spawn_witness(v4_lo(), 10, Some(&stop_a)).await?;
     let (addr_b, sb, _) = env.spawn_witness(alt_lo(), 11, None).await?;
-    let ep_a = single_ep(addr_a, PlaneMask::CONTROL, 0)?;
-    let inc10 = env.reg(10, ep_a, NodeRoleMask::WITNESS).await?;
+    let (ctrl, w) = (PlaneMask::CONTROL, NodeRoleMask::WITNESS);
+    let inc10 = env.reg(10, single_ep(addr_a, ctrl, 0)?, w).await?;
 
     let mesh = env.boot_kv(12, vec![(10, addr_a)]).await?;
     wait_cond("renew on addr_a", || sa.borrow().renew_hits >= 1).await?;
 
     // Disjoint `UpdateEndpoints` replaces `addr_a` with `addr_b` (IPv6 `[::1]` when supported).
-    let ep_b = single_ep(addr_b, PlaneMask::CONTROL, 1)?;
-    env.hot_eps(&mesh, 10, inc10, ep_b).await?;
+    env
+      .hot_eps(&mesh, 10, inc10, single_ep(addr_b, ctrl, 1)?)
+      .await?;
 
     stop_one(&stop_a, h_a).await;
     let _ = acq(&mesh, 1).await?;
@@ -656,17 +677,18 @@ fn update_endpoints_hot_ip_and_cross_family_lease_recovery() -> TestRes {
     assert!(sb.borrow().lease_hits >= 2);
     env.shutdown().await;
     Ok(())
-  }))
+  })
 }
 
 #[test]
 fn overlapping_expand_shrink_keeps_healthy_path_and_evicts_old_ip() -> TestRes {
-  Runtime::new()?.block_on(Box::pin(async {
+  run_async(async {
     let (mut env, stop_b) = (WitnessEnv::new("overlap").await?, Shutdown::new());
+    let lo = v4_lo().ip();
     let (ba, bb, bc) = (
-      free_peer_block(v4_lo().ip())?,
-      free_peer_block(v4_lo().ip())?,
-      free_peer_block(v4_lo().ip())?,
+      free_peer_block(lo)?,
+      free_peer_block(lo)?,
+      free_peer_block(lo)?,
     );
     let w_addr = |b: SocketAddr| SocketAddr::new(b.ip(), b.port() + 2);
     let (w_a, w_b, w_c) = (w_addr(ba), w_addr(bb), w_addr(bc));
@@ -675,33 +697,24 @@ fn overlapping_expand_shrink_keeps_healthy_path_and_evicts_old_ip() -> TestRes {
     let (_, sc, _) = env.spawn_witness(w_c, 22, None).await?;
 
     // Co-located KV+Witness member advertises base `PlaneMask::ALL` endpoints (`+2` offset).
-    let inc10 = env
-      .reg(
-        10,
-        single_ep(ba, PlaneMask::ALL, 0)?,
-        NodeRoleMask::DATA | NodeRoleMask::WITNESS,
-      )
-      .await?;
+    let dw = NodeRoleMask::DATA | NodeRoleMask::WITNESS;
+    let inc10 = env.reg(10, single_ep(ba, PlaneMask::ALL, 0)?, dw).await?;
     let mesh = env.boot_kv(23, vec![(10, w_a)]).await?;
     assert!(sa.borrow().lease_hits >= 2);
 
     // 1. Overlapping expand `[ba(200)] -> [ba(200), bb(300)]`: dials `w_b`.
-    let exp_eps = NodeEndpointSet::new([
-      ep(ba, PlaneMask::ALL, 0, 200)?,
-      ep(bb, PlaneMask::ALL, 1, 300)?,
-    ])?;
-    env.hot_eps(&mesh, 10, inc10, exp_eps).await?;
+    env
+      .hot_eps(&mesh, 10, inc10, all_pair((ba, 0, 200), (bb, 1, 300))?)
+      .await?;
     let _ = acq(&mesh, 1).await?;
     assert_eq!(sb.borrow().accept_cnt, 1);
     let b_hits = sb.borrow().lease_hits;
     assert!(b_hits >= 1);
 
     // 2. Overlapping shrink+rotate `[ba, bb] -> [bb, bc]`: keeps `w_b`, evicts `w_a`.
-    let rot_eps = NodeEndpointSet::new([
-      ep(bb, PlaneMask::ALL, 1, 300)?,
-      ep(bc, PlaneMask::ALL, 2, 100)?,
-    ])?;
-    env.hot_eps(&mesh, 10, inc10, rot_eps).await?;
+    env
+      .hot_eps(&mesh, 10, inc10, all_pair((bb, 1, 300), (bc, 2, 100))?)
+      .await?;
 
     let _ = acq(&mesh, 2).await?;
     let a_hits = sa.borrow().lease_hits;
@@ -719,12 +732,12 @@ fn overlapping_expand_shrink_keeps_healthy_path_and_evicts_old_ip() -> TestRes {
     wait_cond("failover to w_c", || sc.borrow().lease_hits > c_before).await?;
     env.shutdown().await;
     Ok(())
-  }))
+  })
 }
 
 #[test]
 fn dynamic_witness_join_leave_and_fail_cooldown_key_stability() -> TestRes {
-  Runtime::new()?.block_on(Box::pin(async {
+  run_async(async {
     let (mut env, stop_30) = (WitnessEnv::new("dynamic").await?, Shutdown::new());
     let (w20, s20, _) = env.spawn_witness(v4_lo(), 30, None).await?;
     let (w10, s10, _) = env.spawn_witness(v4_lo(), 31, None).await?;
@@ -732,11 +745,8 @@ fn dynamic_witness_join_leave_and_fail_cooldown_key_stability() -> TestRes {
     let (w, e) = (NodeRoleMask::WITNESS, NodeRoleMask::EMPTY);
 
     // Node 20 reports WITNESS; static Node 10 reports EMPTY (no WITNESS role).
-    let (e20, e10, e30) = (
-      single_ep(w20, PlaneMask::CONTROL, 0)?,
-      single_ep(w10, PlaneMask::CONTROL, 0)?,
-      single_ep(w30, PlaneMask::CONTROL, 0)?,
-    );
+    let ctrl = |a| single_ep(a, PlaneMask::CONTROL, 0);
+    let (e20, e10, e30) = (ctrl(w20)?, ctrl(w10)?, ctrl(w30)?);
     let _ = env.reg(20, e20.clone(), w).await?;
     let _ = env.reg(10, e10, e).await?;
 
@@ -772,12 +782,9 @@ fn dynamic_witness_join_leave_and_fail_cooldown_key_stability() -> TestRes {
     env.role(&mesh, 20, e20, w).await?;
     s10.borrow_mut().drop_lease = true;
     let h20 = s20.borrow().lease_hits;
-    wait_cond("rejoined Node 20 clears cooldown", || {
-      s20.borrow().lease_hits > h20
-    })
-    .await?;
+    wait_cond("rejoined Node 20 ok", || s20.borrow().lease_hits > h20).await?;
 
     env.shutdown().await;
     Ok(())
-  }))
+  })
 }
