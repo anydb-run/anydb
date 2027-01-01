@@ -247,6 +247,18 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> ShardKvStore<O
       .now()
       .map_err(|e| KvRpcErr::Internal(e.to_string().into()))
   }
+
+  /// Advances this shard store's HLC clock to observe an incoming snapshot timestamp.
+  pub fn observe_read_ts(&self, read_ts: HlcTs) -> Result<(), KvRpcErr> {
+    const LATEST: HlcTs = HlcTs::new(u64::MAX, u32::MAX);
+    if read_ts != LATEST && read_ts != HlcTs::ZERO && self.clock().last() <= read_ts {
+      self
+        .clock()
+        .observe(read_ts)
+        .map_err(|err| KvRpcErr::Internal(err.to_string().into()))?;
+    }
+    Ok(())
+  }
 }
 
 impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallClock>

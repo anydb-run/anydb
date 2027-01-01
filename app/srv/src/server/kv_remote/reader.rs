@@ -208,15 +208,21 @@ impl ReaderLeaseSlot {
   }
 
   /// Attempts to claim the single-flight token synchronously for an in-process bypass read.
-  pub(in crate::server) fn try_enter_flight(&self) -> Option<LocalFlightGuard<'_>> {
+  pub(in crate::server) fn try_claim_flight(&self) -> bool {
     if self.in_flight.get() {
-      return None;
+      return false;
     }
     self.in_flight.set(true);
-    Some(LocalFlightGuard { slot: self })
+    true
   }
 
-  /// Borrows the underlying `ReaderLeaseSnapshot` mutably while holding [`LocalFlightGuard`].
+  /// Releases the single-flight token after [`Self::try_claim_flight`] and wakes waiters.
+  pub(in crate::server) fn release_flight(&self) {
+    self.in_flight.set(false);
+    self.wake.notify_waiter_li();
+  }
+
+  /// Borrows the underlying `ReaderLeaseSnapshot` mutably while single-flight is held.
   pub(in crate::server) fn snapshot_borrow_mut(&self) -> RefMut<'_, Option<ReaderLeaseSnapshot>> {
     self.snapshot.borrow_mut()
   }
@@ -481,18 +487,6 @@ impl ReaderLeaseSlot {
         Some(map_reader_err(err))
       }
     }
-  }
-}
-
-/// Releases [`ReaderLeaseSlot`] single-flight ownership when an in-process bypass future drops.
-pub(in crate::server) struct LocalFlightGuard<'s> {
-  slot: &'s ReaderLeaseSlot,
-}
-
-impl Drop for LocalFlightGuard<'_> {
-  fn drop(&mut self) {
-    self.slot.in_flight.set(false);
-    self.slot.wake.notify_waiter_li();
   }
 }
 

@@ -8,6 +8,7 @@ mod refresh;
 mod scan;
 mod txn;
 mod txn_fenced;
+mod txn_local;
 
 use std::{
   cell::{Cell, RefCell},
@@ -27,11 +28,11 @@ use anydb_cluster_topo::{ApplyOutcome, TopoDelta, TopoSnapshot};
 use anydb_spi_cluster::{MemberInfo, MemberState, NodeRoleMask};
 use anydb_spi_type::{DeadlineMs, NodeId, ShardId};
 pub(crate) use err::route_err_to_kv;
-use err::{ClientErr, deadline_err, map_rpc_err, timeout_err};
+use err::{ClientErr, deadline_err, timeout_err};
 use hio_ctrl::ExpBackoff;
 use hio_exec::salt::{instance_salt, splitmix64};
 use hio_quic_plain::PlainConn;
-use hio_rpc::{CallBudget, CallOpts, MultiPathRpcClient, Plane, RpcConn, RpcErr};
+use hio_rpc::{CallBudget, MultiPathRpcClient, RpcConn};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashMapExt};
 use refresh::{
@@ -42,10 +43,7 @@ use scan::{ScanTargetCache, scan_targets_in};
 use crate::{proto::KvRpcErr, server::KvLocalStore};
 
 const RETRY_BACKOFF_POLICY: ExpBackoff = ExpBackoff::new(25_000, 100_000, 2);
-const PROBE_RETRY_POLICY: ExpBackoff = ExpBackoff::new(110_000, 220_000, 2);
-const PROBE_RETRY_SLACK: Duration = Duration::from_millis(20);
 const MAX_OVERLOAD_RETRIES: u32 = 1;
-const OVERLOAD_WARN_INTERVAL_MS: u64 = 1_000;
 
 type PeerMap<C> = HashMap<NodeId, Rc<MultiPathRpcClient<C>>>;
 
@@ -102,22 +100,6 @@ impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<
     if let Some(hook) = self.warn_hook {
       hook(args);
     }
-  }
-
-  fn warn_call_peer_failed(&self, owner: NodeId, service_id: u32, method_id: u32, err: &RpcErr) {
-    if matches!(err, RpcErr::Overloaded | RpcErr::StreamLimit) {
-      let now = hio_exec::try_now_ms().unwrap_or(0);
-      let last = self.last_overload_warn_ms.get();
-      if now != 0 && last != 0 && now.saturating_sub(last) < OVERLOAD_WARN_INTERVAL_MS {
-        return;
-      }
-      if now != 0 {
-        self.last_overload_warn_ms.set(now);
-      }
-    }
-    self.warn(format_args!(
-      "kv_rpc call_peer_unary failed: owner={owner} svc={service_id} method={method_id} err={err}"
-    ));
   }
 
   /// Enables the async topology refresh queue on this client for `StaleEpoch` retries.
@@ -347,94 +329,6 @@ impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<
   /// Number of calls forwarded to remote peers via `hio_rpc`.
   pub fn remote_rpc_cnt(&self) -> u64 {
     self.remote_rpc_cnt.get()
-  }
-
-  pub(super) async fn call_peer_unary<Req: icode::Encode, Resp: for<'a> icode::Decode<'a>>(
-    &self,
-    owner: NodeId,
-    service_id: u32,
-    method_id: u32,
-    req: &Req,
-    opts: CallOpts,
-  ) -> Result<Resp, ClientErr> {
-    self
-      .call_peer_with_mode(owner, (service_id, method_id, false), req, opts)
-      .await
-  }
-
-  pub(super) async fn call_peer_read<Req: icode::Encode, Resp: for<'a> icode::Decode<'a>>(
-    &self,
-    owner: NodeId,
-    service_id: u32,
-    method_id: u32,
-    req: &Req,
-    opts: CallOpts,
-  ) -> Result<Resp, ClientErr> {
-    self
-      .call_peer_with_mode(owner, (service_id, method_id, true), req, opts)
-      .await
-  }
-
-  pub(super) async fn call_peer_with_mode<Req: icode::Encode, Resp: for<'a> icode::Decode<'a>>(
-    &self,
-    owner: NodeId,
-    rpc: (u32, u32, bool),
-    req: &Req,
-    opts: CallOpts,
-  ) -> Result<Resp, ClientErr> {
-    let (service_id, method_id, read_only) = rpc;
-    let mp = self.peer_client(owner).map_err(RouteRetryErr::Route)?;
-    let plan = Self::plan_for_peer(&mp, method_id, read_only);
-    let probed = Self::fast_failover_probe_budget(&mp, plan, method_id, &opts, read_only);
-    let first_opts = match probed {
-      Some(probe_budget) => opts.clone().with_budget(probe_budget),
-      None => opts.clone(),
-    };
-    let mut res = mp
-      .unary_with_plan(plan, service_id, method_id, req, first_opts)
-      .await;
-    if probed.is_some() && matches!(res, Err(RpcErr::Timeout)) {
-      let delay = PROBE_RETRY_POLICY.equal_jitter_delay(0);
-      if opts
-        .budget
-        .is_none_or(|b| b.remaining().is_some_and(|r| r > delay + PROBE_RETRY_SLACK))
-      {
-        // Allow transiently tripped path circuits from the short probe to half-open before retry.
-        hio_exec::sleep(delay).await;
-        res = mp
-          .unary_with_plan(plan, service_id, method_id, req, opts.clone())
-          .await;
-      }
-    }
-    if read_only || opts.idem_key.is_some() {
-      for attempt in 0..2_u32 {
-        if !matches!(res, Err(RpcErr::Closed)) || !mp.has_open_path(Plane::Data) {
-          break;
-        }
-        let delay = PROBE_RETRY_POLICY.equal_jitter_delay(attempt);
-        if opts
-          .budget
-          .is_some_and(|b| b.remaining().is_none_or(|r| r <= delay + PROBE_RETRY_SLACK))
-        {
-          break;
-        }
-        // Wait for transiently `CircuitOpen` paths on an open peer pool to half-open.
-        hio_exec::sleep(delay).await;
-        res = mp
-          .unary_with_plan(plan, service_id, method_id, req, opts.clone())
-          .await;
-      }
-    }
-    match res {
-      Ok(resp) => Ok(resp),
-      Err(err) => {
-        self.warn_call_peer_failed(owner, service_id, method_id, &err);
-        if !mp.has_open_path(Plane::Data) {
-          self.evict_peer_if_same(owner, &mp);
-        }
-        Err(map_rpc_err(err))
-      }
-    }
   }
 
   fn apply_topo_update(

@@ -1,4 +1,5 @@
 //! Integration tests for local-primary bypass in `KvRpcClient` and `ClusterTxnCoord`.
+#![cfg(feature = "server")]
 
 #[path = "support/cluster.rs"]
 mod cluster;
