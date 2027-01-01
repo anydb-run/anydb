@@ -65,6 +65,7 @@ use crate::{
     node_kv::{KvNodeMesh, NodeKvBootOpts},
     node_obj::{boot_node_obj_with_cache, core_io_ctx_cfg_for_core_with_cache},
     node_topo::{ClusterDrainCtx, DEFAULT_VIRTUAL_SHARD_CNT, resolve_cluster_drain_ctx},
+    platform_pinned_os,
   },
 };
 
@@ -214,7 +215,7 @@ pub(crate) fn topology_until_with_modules(
   stop_rx: MAsyncRx<mpmc::Null>,
 ) -> Result<()> {
   let roles = roles_for_module(&cfg, &module)?;
-  let pinned_os = crate::server::platform_pinned_os(&cfg);
+  let pinned_os = platform_pinned_os(&cfg);
   topology_until_impl(cfg, plugin_set, module, roles, stop_rx, pinned_os)
 }
 
@@ -225,7 +226,7 @@ pub(crate) fn topology_until_with_modules_and_roles(
   roles: ResolvedRoles,
   stop_rx: MAsyncRx<mpmc::Null>,
 ) -> Result<()> {
-  let pinned_os = crate::server::platform_pinned_os(&cfg);
+  let pinned_os = platform_pinned_os(&cfg);
   topology_until_impl(cfg, plugin_set, module, roles, stop_rx, pinned_os)
 }
 

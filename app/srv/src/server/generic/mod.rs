@@ -41,9 +41,9 @@ use super::node::s3_listen_addr;
 #[cfg(any(feature = "role-kv", feature = "role-consensus", feature = "role-sql"))]
 use super::node_topo::DEFAULT_VIRTUAL_SHARD_CNT;
 #[cfg(not(feature = "role-sql"))]
-use crate::role::CompiledRoleMask;
+use crate::role::{CompiledRoleMask, validate_node_roles};
 #[cfg(not(feature = "role-sql"))]
-use crate::role::validate_node_roles;
+use crate::server::platform_pinned_os;
 use crate::{
   config::DaemonCfg,
   error::{Error, Result},
@@ -333,6 +333,6 @@ pub(crate) fn topology_until_with_mask(
   stop_rx: MAsyncRx<mpmc::Null>,
 ) -> Result<()> {
   let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])?;
-  let pinned_os = crate::server::platform_pinned_os(&cfg);
+  let pinned_os = platform_pinned_os(&cfg);
   topology_until_with_roles(cfg, mask, roles, stop_rx, pinned_os)
 }
