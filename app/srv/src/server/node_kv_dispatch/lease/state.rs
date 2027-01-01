@@ -18,7 +18,7 @@ use anydb_spi_cluster::{
 };
 use anydb_spi_type::{Epoch, NodeId, ShardId};
 use hio_ctrl::{DeadlineNs, KeyedCooldown};
-use hio_exec::{Either, select, timeout, try_now_ns, try_spawn_local_in};
+use hio_exec::{Either, cold_pin, select, timeout, try_now_ns, try_spawn_local_in};
 use hio_sync::{AbortSource, Notify, Semaphore};
 
 pub(super) use super::topo_sync::{acq_unavailable, reply_acq_waiters};
@@ -267,33 +267,37 @@ impl<L: LeaseSpi + Clone + 'static> LeaseLoopState<L> {
     let mgr = Rc::clone(&self.mgr);
     let kv_cell = Rc::clone(&self.kv_store_cell);
     let kv_ready = Rc::clone(&self.kv_store_ready);
-    match try_spawn_local_in(BACKGROUND_GROUP, async move {
-      // Clears the running flag even when the task is dropped mid-recovery.
-      struct RecoveryRunningGuard(Rc<Cell<bool>>);
-      impl Drop for RecoveryRunningGuard {
-        fn drop(&mut self) {
-          self.0.set(false);
+    match try_spawn_local_in(
+      BACKGROUND_GROUP,
+      // Isolate the recovery future off the spawning frame under release/perf builds.
+      cold_pin(move || async move {
+        // Clears the running flag even when the task is dropped mid-recovery.
+        struct RecoveryRunningGuard(Rc<Cell<bool>>);
+        impl Drop for RecoveryRunningGuard {
+          fn drop(&mut self) {
+            self.0.set(false);
+          }
         }
-      }
-      let _guard = RecoveryRunningGuard(task_running);
-      loop {
-        task_rerun.set(false);
-        let args = ShardRecoveryArgs {
-          shard_id,
-          core_idx,
-          mgr: Rc::clone(&mgr),
-          kv_cell: Rc::clone(&kv_cell),
-          kv_ready: Rc::clone(&kv_ready),
-          stop: task_stop.clone(),
-          abort: task_abort.clone(),
-        };
-        let _ = recover_shard_resources(args).await;
-        if !task_rerun.get() || task_stop.hit() || task_abort.is_aborted() {
-          break;
+        let _guard = RecoveryRunningGuard(task_running);
+        loop {
+          task_rerun.set(false);
+          let args = ShardRecoveryArgs {
+            shard_id,
+            core_idx,
+            mgr: Rc::clone(&mgr),
+            kv_cell: Rc::clone(&kv_cell),
+            kv_ready: Rc::clone(&kv_ready),
+            stop: task_stop.clone(),
+            abort: task_abort.clone(),
+          };
+          let _ = recover_shard_resources(args).await;
+          if !task_rerun.get() || task_stop.hit() || task_abort.is_aborted() {
+            break;
+          }
         }
-      }
-      Ok(())
-    }) {
+        Ok(())
+      }),
+    ) {
       Ok(handle) => {
         self.recovery_retry_li.remove(&shard_id);
         self.recovery_tasks.insert(
