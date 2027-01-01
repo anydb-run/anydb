@@ -155,7 +155,7 @@ fn wire_pipeline_batch_cap_large_frames_and_pool_reclaim_work_cleanly() -> TestR
       // Burst open/close connections to exercise READ_POOL allocation + reclaim hook.
       for _ in 0..8 {
         let mut s = connect(addr).await?;
-        s.write_all(b"QUIT\r\n").await.0?;
+        s.write_all(b"QUIT\r\n".as_slice()).await.0?;
         let _ = read_exact(&mut s, 5).await?;
       }
       stop.abort();
