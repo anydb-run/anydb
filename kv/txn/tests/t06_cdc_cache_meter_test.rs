@@ -100,7 +100,7 @@ async fn t06_same_ts_merge_cache_and_wal_cache_invalidate_on_watermark_advance()
   let s0 = store.shard(0).unwrap();
   let meta1 = s0.list_wal_window_meta().await.unwrap();
   let mut s0_wm = None;
-  for (first_seq, key) in &meta1.sealed_seg_li {
+  for (first_seq, key) in meta1.sealed_seg_li.iter() {
     if let Some(seg) = s0.read_wal_segment(*first_seq, key).await.unwrap()
       && let Some(seq) = seg
         .iter()
@@ -156,7 +156,7 @@ async fn t06_same_ts_merge_cache_and_wal_cache_invalidate_on_watermark_advance()
   // Now truncate past ts2 on shard 0: SameTsMergeCache for mid_ts2_cursor must also be invalidated.
   let meta2 = s0.list_wal_window_meta().await.unwrap();
   let mut s0_wm3 = None;
-  for (first_seq, key) in &meta2.sealed_seg_li {
+  for (first_seq, key) in meta2.sealed_seg_li.iter() {
     if let Some(seg) = s0.read_wal_segment(*first_seq, key).await.unwrap()
       && let Some(seq) = seg
         .iter()

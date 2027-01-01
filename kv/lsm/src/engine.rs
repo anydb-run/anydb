@@ -188,6 +188,7 @@ impl<O: ObjStore + 'static, D, C: BlockCache + 'static> LsmEngine<O, D, C> {
           wal_seg_cache,
           wal_write_gen: 0,
           sealed_wal_index: BTreeMap::new(),
+          sealed_wal_snapshot: None,
           sealed_wal_seeded: false,
           wal_spans,
         }),

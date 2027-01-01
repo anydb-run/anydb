@@ -121,7 +121,7 @@ async fn sy1_34_100_shards_share_core_wal_cache_budget_without_linear_blowup() -
       )
       .await?;
     let meta = eng.list_wal_window_meta().await?;
-    for (first_seq, obj_key) in &meta.sealed_seg_li {
+    for (first_seq, obj_key) in meta.sealed_seg_li.iter() {
       let _ = eng
         .read_wal_segment(*first_seq, obj_key)
         .await?

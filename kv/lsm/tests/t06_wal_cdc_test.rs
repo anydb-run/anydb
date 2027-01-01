@@ -58,7 +58,7 @@ async fn collect_wal_records<O: ObjStore>(
   let meta = e.list_wal_window_meta().await.unwrap();
   let mut records = Vec::new();
   let mut last_seq = None;
-  for (first_seq, obj_key) in &meta.sealed_seg_li {
+  for (first_seq, obj_key) in meta.sealed_seg_li.iter() {
     if let Some(seg) = e.read_wal_segment(*first_seq, obj_key).await.unwrap() {
       for rec in seg.iter() {
         if rec.seq >= meta.min_retained_seq && last_seq.is_none_or(|p| rec.seq > p) {
@@ -319,7 +319,7 @@ async fn t06_wal_seg_cache_eviction_and_incremental_meta_listing() {
 
   obj.get_cnt.set(0);
   let mut first_rcs = Vec::with_capacity(68);
-  for (first_seq, obj_key) in &meta2.sealed_seg_li {
+  for (first_seq, obj_key) in meta2.sealed_seg_li.iter() {
     let rec_rc = e
       .read_wal_segment(*first_seq, obj_key)
       .await
@@ -377,6 +377,7 @@ async fn t06_sealed_wal_meta_stays_in_memory_after_seed() {
   assert_eq!(seeded.sealed_seg_li.len(), 4);
   assert_eq!(obj.list_cnt.get(), list_before);
   let polled = e.list_wal_window_meta().await.unwrap();
+  assert!(Rc::ptr_eq(&seeded.sealed_seg_li, &polled.sealed_seg_li));
   assert_eq!(
     polled
       .sealed_seg_li

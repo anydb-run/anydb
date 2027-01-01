@@ -199,7 +199,7 @@ async fn sy1_34_shared_wal_seg_cache_retains_by_shard_and_bounds_bytes() -> Test
 
   let m1 = e1.list_wal_window_meta().await?;
   let m2 = e2.list_wal_window_meta().await?;
-  for (first_seq, key) in &m1.sealed_seg_li {
+  for (first_seq, key) in m1.sealed_seg_li.iter() {
     let seg_a = e1
       .read_wal_segment(*first_seq, key)
       .await?
@@ -210,7 +210,7 @@ async fn sy1_34_shared_wal_seg_cache_retains_by_shard_and_bounds_bytes() -> Test
       .ok_or("missing cached e1 wal seg")?;
     assert!(Rc::ptr_eq(&seg_a, &seg_b));
   }
-  for (first_seq, key) in &m2.sealed_seg_li {
+  for (first_seq, key) in m2.sealed_seg_li.iter() {
     let _ = e2
       .read_wal_segment(*first_seq, key)
       .await?

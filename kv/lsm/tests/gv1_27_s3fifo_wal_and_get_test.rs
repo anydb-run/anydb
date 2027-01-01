@@ -215,7 +215,7 @@ async fn gv1_27_s3fifo_wal_evicts_under_budget_and_get_reads_without_cloning_met
 
   let win = eng.list_wal_window_meta().await?;
   assert_eq!(win.sealed_seg_li.len(), 12);
-  for (first_seq, key) in &win.sealed_seg_li {
+  for (first_seq, key) in win.sealed_seg_li.iter() {
     let _ = eng
       .read_wal_segment(*first_seq, key)
       .await?

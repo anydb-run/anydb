@@ -80,6 +80,7 @@ pub(crate) struct LsmState {
   pub(crate) wal_seg_cache: SharedWalSegCache,
   pub(crate) wal_write_gen: u64,
   pub(crate) sealed_wal_index: BTreeMap<u64, ObjKey>,
+  pub(crate) sealed_wal_snapshot: Option<Rc<[(u64, ObjKey)]>>,
   pub(crate) sealed_wal_seeded: bool,
   pub(crate) wal_spans: BTreeMap<u64, u64>,
 }
@@ -310,6 +311,7 @@ pub(crate) fn record_uploaded_wal_seg(
   record_wal_span(&mut st.wal_spans, first_seq, last_seq);
   if st.sealed_wal_seeded {
     st.sealed_wal_index.insert(first_seq, key);
+    st.sealed_wal_snapshot = None;
   }
 }
 

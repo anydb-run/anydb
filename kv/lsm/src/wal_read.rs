@@ -339,7 +339,7 @@ pub struct WalWindowMeta {
   /// `true` when records before the earliest retained segment are missing or evicted.
   pub has_prefix_gap: bool,
   /// Sorted `(first_seq, obj_key)` pairs of sealed WAL segments currently in `ObjStore`.
-  pub sealed_seg_li: Vec<(u64, ObjKey)>,
+  pub sealed_seg_li: Rc<[(u64, ObjKey)]>,
   /// In-memory unpersisted `pending_wal` records snapshot.
   pub pending_li: Vec<WalRecord>,
 }
@@ -358,11 +358,21 @@ fn validate_wal_seq_range(expected_start: u64, rec_li: &[WalRecord]) -> LsmResul
   Ok(())
 }
 
-fn sealed_index_snapshot(st: &LsmState) -> Vec<(u64, ObjKey)> {
-  st.sealed_wal_index
-    .iter()
-    .map(|(&seq, key)| (seq, key.clone()))
-    .collect()
+fn sealed_index_snapshot(st: &mut LsmState) -> Rc<[(u64, ObjKey)]> {
+  if let Some(snap) = st.sealed_wal_snapshot.as_ref() {
+    return Rc::clone(snap);
+  }
+  let snap: Rc<[(u64, ObjKey)]> = if st.sealed_wal_index.is_empty() {
+    Rc::from(Vec::new())
+  } else {
+    let mut items = Vec::with_capacity(st.sealed_wal_index.len());
+    for (&seq, key) in &st.sealed_wal_index {
+      items.push((seq, key.clone()));
+    }
+    Rc::from(items)
+  };
+  st.sealed_wal_snapshot = Some(Rc::clone(&snap));
+  snap
 }
 
 impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
@@ -467,7 +477,9 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
         let mut st = self.inner.state.borrow_mut();
         st.wal_seg_cache.remove(self.inner.cfg.shard_id, *first_seq);
         st.wal_write_gen = st.wal_write_gen.saturating_add(1);
-        st.sealed_wal_index.remove(first_seq);
+        if st.sealed_wal_index.remove(first_seq).is_some() {
+          st.sealed_wal_snapshot = None;
+        }
       }
     }
     Ok(deleted_cnt)
@@ -495,7 +507,11 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
   pub async fn list_wal_window_meta(&self) -> LsmResult<WalWindowMeta> {
     let (low_watermark_seq, wal_flushed_seq, durable_wal_seq, pending_li) = {
       let st = self.inner.state.borrow();
-      let pending: Vec<WalRecord> = st.pending_wal.iter().map(|(rec, _)| rec.clone()).collect();
+      let pending = if st.pending_wal.is_empty() {
+        Vec::new()
+      } else {
+        st.pending_wal.iter().map(|(rec, _)| rec.clone()).collect()
+      };
       (
         st.manifest_head.low_watermark_seq,
         st.manifest_head.wal_flushed_seq,
@@ -629,13 +645,13 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
     Ok(Some(seg.record_li))
   }
 
-  async fn list_sealed_wal_keys(&self) -> LsmResult<Vec<(u64, ObjKey)>> {
+  async fn list_sealed_wal_keys(&self) -> LsmResult<Rc<[(u64, ObjKey)]>> {
     let mut last_discovered = Vec::new();
     for _ in 0..SEALED_WAL_SCAN_RETRY_LIMIT {
       let gen_before = {
-        let st = self.inner.state.borrow();
+        let mut st = self.inner.state.borrow_mut();
         if st.sealed_wal_seeded {
-          return Ok(sealed_index_snapshot(&st));
+          return Ok(sealed_index_snapshot(&mut st));
         }
         st.wal_write_gen
       };
@@ -661,24 +677,26 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
 
       let mut st = self.inner.state.borrow_mut();
       if st.sealed_wal_seeded {
-        return Ok(sealed_index_snapshot(&st));
+        return Ok(sealed_index_snapshot(&mut st));
       }
       if st.wal_write_gen == gen_before {
         for (first_seq, key) in discovered {
           st.sealed_wal_index.insert(first_seq, key);
         }
+        st.sealed_wal_snapshot = None;
         st.sealed_wal_seeded = true;
-        return Ok(sealed_index_snapshot(&st));
+        return Ok(sealed_index_snapshot(&mut st));
       }
       last_discovered = discovered;
     }
     last_discovered.sort_by_key(|entry| entry.0);
-    Ok(last_discovered)
+    Ok(Rc::from(last_discovered))
   }
 
   fn invalidate_missing_sealed_wal_key(&self, first_seq: u64) {
     let mut st = self.inner.state.borrow_mut();
     if st.sealed_wal_index.remove(&first_seq).is_some() {
+      st.sealed_wal_snapshot = None;
       // Force one full re-list next time so stale keys never hide later segments.
       st.sealed_wal_seeded = false;
     }
