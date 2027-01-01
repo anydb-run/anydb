@@ -55,10 +55,7 @@ fn now_unix_ms() -> u64 {
   let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) else {
     return 0;
   };
-  match u64::try_from(elapsed.as_millis()) {
-    Ok(ms) => ms,
-    Err(_) => u64::MAX,
-  }
+  u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn outbox_probe_key(tid: TenantId) -> Vec<u8> {
@@ -561,7 +558,14 @@ fn if175_local_kv_obj_worker_handoff_zero_old_claims_and_reacquire_wakes() -> Te
       );
 
       // Hand off shard 0 from node 1 (with Worker) to node 2 (without Worker).
-      let ep1 = test_ctx(kv.shard_fence(&probe), "probe fence")?.epoch.0;
+      let ep1 = test_ctx(
+        client
+          .rt
+          .block_on(Box::pin(async { kv.shard_fence(&probe) })),
+        "probe fence",
+      )?
+      .epoch
+      .0;
       let ep2 = client
         .rt
         .block_on(Box::pin(handoff_shard(kv1, 1, ep1, kv2, 0)))?;
