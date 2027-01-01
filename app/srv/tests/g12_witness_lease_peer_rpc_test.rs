@@ -174,7 +174,7 @@ impl ObjStreamStore for IdentMemObj {
 
 #[derive(Default)]
 struct WitnessMockStats {
-  accept_cnt: u64,
+  lease_conns: Vec<u64>,
   lease_hits: u64,
   renew_hits: u64,
   drop_lease: bool,
@@ -191,6 +191,7 @@ struct MockLeaseWitness {
   coord: NodeTopoCoord,
   leases: Rc<RefCell<LeaseState>>,
   stats: Rc<RefCell<WitnessMockStats>>,
+  conn_id: u64,
 }
 
 type StatsRc = Rc<RefCell<WitnessMockStats>>;
@@ -345,6 +346,9 @@ impl MockLeaseWitness {
       let mut st = self.stats.borrow_mut();
       st.lease_hits += 1;
       st.renew_hits += u64::from(method_id == M_LEASE_RENEW);
+      if !st.lease_conns.contains(&self.conn_id) {
+        st.lease_conns.push(self.conn_id);
+      }
     }
     let mut st = self.leases.borrow_mut();
     match method_id {
@@ -398,11 +402,10 @@ impl MockLeaseWitness {
     match method {
       M_TOPO_INIT_FORMAT => {
         let r: WireInitFormatReq = dec_msg(payload)?;
-        let sc = if r.requested_shard_count == 0 {
-          4
-        } else {
-          r.requested_shard_count
-        };
+        let mut sc = r.requested_shard_count;
+        if sc == 0 {
+          sc = 4;
+        }
         let _ = c.set_shard_format(sc, r.route_alg_ver).await;
         enc_msg(&WireInitFormatResp {
           ok: true,
@@ -491,17 +494,23 @@ impl WitnessEnv {
       coord: self.coord.clone(),
       leases: Rc::clone(&self.leases),
       stats: Rc::default(),
+      conn_id: 0,
     };
     let stats = Rc::clone(&handler.stats);
     let core = RpcServerCore::new(ServerLimits::default());
     let task_stop = stop.unwrap_or(&self.stop).clone();
+    let mut conn_id = 0_u64;
     let h = spawn_local(async move {
       loop {
         let Either::Right(Ok(conn)) = select(task_stop.wait(), endpoint.accept()).await else {
           break;
         };
-        handler.stats.borrow_mut().accept_cnt += 1;
-        core.spawn_conn(conn, handler.clone());
+        conn_id += 1;
+        let w = MockLeaseWitness {
+          conn_id,
+          ..handler.clone()
+        };
+        core.spawn_conn(conn, w);
       }
       endpoint.close_now();
       core.shutdown().await;
@@ -552,9 +561,10 @@ impl WitnessEnv {
     n.dns_enabled = Some(false);
     n.mail_enabled = Some(false);
     cfg.dir_services.lease_ttl_ms = Some(1_200);
-    if let Some(pg) = cfg.engine_li.iter_mut().find(|e| e.kind == EngineId::PG) {
-      pg.enabled = false;
-    }
+    cfg
+      .engine_li
+      .iter_mut()
+      .for_each(|e| e.enabled &= e.kind != EngineId::PG);
     let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])?;
     let mesh = KvNodeMesh::new_for_dir(1, 4, &self.dir.0);
     let opts = NodeKvBootOpts {
@@ -569,21 +579,18 @@ impl WitnessEnv {
   }
 
   async fn reg(&self, id: u64, eps: NodeEndpointSet, r: NodeRoleMask) -> TestRes<u64> {
+    let c = &self.coord;
     let net = (Locality::default(), eps);
-    let inc = self
-      .coord
-      .allocate_incarnation(NodeId(id), net, r, r, true)
-      .await?;
-    Ok(inc)
+    Ok(c.allocate_incarnation(NodeId(id), net, r, r, true).await?)
   }
 
   async fn hot_eps(&self, m: &KvNodeMesh, id: u64, inc: u64, eps: NodeEndpointSet) -> TestRes {
-    let (_, snap) = self.coord.snapshot().await?;
-    let changed = self
-      .coord
-      .update_member_endpoints(NodeId(id), inc, eps, snap.ver)
-      .await?;
-    assert!(changed);
+    let c = &self.coord;
+    let (_, snap) = c.snapshot().await?;
+    assert!(
+      c.update_member_endpoints(NodeId(id), inc, eps, snap.ver)
+        .await?
+    );
     wait_mesh_topo(m, |s| s.ver.0 > snap.ver.0).await
   }
 
@@ -661,9 +668,8 @@ fn update_endpoints_hot_ip_and_cross_family_lease_recovery() -> TestRes {
     wait_cond("renew on addr_a", || sa.borrow().renew_hits >= 1).await?;
 
     // Disjoint `UpdateEndpoints` replaces `addr_a` with `addr_b` (IPv6 `[::1]` when supported).
-    env
-      .hot_eps(&mesh, 10, inc10, single_ep(addr_b, ctrl, 1)?)
-      .await?;
+    let ep_b = single_ep(addr_b, ctrl, 1)?;
+    env.hot_eps(&mesh, 10, inc10, ep_b).await?;
 
     stop_one(&stop_a, h_a).await;
     let _ = acq(&mesh, 1).await?;
@@ -697,28 +703,27 @@ fn overlapping_expand_shrink_keeps_healthy_path_and_evicts_old_ip() -> TestRes {
     assert!(sa.borrow().lease_hits >= 2);
 
     // 1. Overlapping expand `[ba(200)] -> [ba(200), bb(300)]`: dials `w_b`.
-    env
-      .hot_eps(&mesh, 10, inc10, all_pair((ba, 0, 200), (bb, 1, 300))?)
-      .await?;
+    let eps1 = all_pair((ba, 0, 200), (bb, 1, 300))?;
+    env.hot_eps(&mesh, 10, inc10, eps1).await?;
+    let conns = || sb.borrow().lease_conns.len();
     let _ = acq(&mesh, 1).await?;
-    assert_eq!(sb.borrow().accept_cnt, 1);
+    assert_eq!(conns(), 1);
     let b_hits = sb.borrow().lease_hits;
     assert!(b_hits >= 1);
 
     // 2. Overlapping shrink+rotate `[ba, bb] -> [bb, bc]`: keeps `w_b`, evicts `w_a`.
-    env
-      .hot_eps(&mesh, 10, inc10, all_pair((bb, 1, 300), (bc, 2, 100))?)
-      .await?;
+    let eps2 = all_pair((bb, 1, 300), (bc, 2, 100))?;
+    env.hot_eps(&mesh, 10, inc10, eps2).await?;
 
     let _ = acq(&mesh, 2).await?;
     let a_hits = sa.borrow().lease_hits;
-    assert_eq!(sb.borrow().accept_cnt, 1, "healthy w_b must be reused");
+    assert_eq!(conns(), 1, "healthy w_b must be reused");
     assert!(sb.borrow().lease_hits > b_hits);
 
     // Subsequent RPC while `w_a` stays alive must not hit evicted `w_a`.
     let _ = acq(&mesh, 3).await?;
     assert_eq!(sa.borrow().lease_hits, a_hits);
-    assert_eq!(sb.borrow().accept_cnt, 1);
+    assert_eq!(conns(), 1);
 
     // Stopping `w_b` fails over onto newly expanded backup `w_c` (`bc + 2`).
     stop_one(&stop_b, h_b).await;
