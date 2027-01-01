@@ -147,23 +147,38 @@ pub(crate) fn current_polled_task() -> Option<NonNull<TaskHdr>> {
 }
 
 /// Restores the previously polled task when a poll returns or unwinds.
-pub(super) struct CurTaskGuard {
+pub(super) struct CurTaskGuard<'a> {
+  /// Pre-fetched thread-local current-task cell on the drive fast path.
+  slot: Option<&'a Cell<Option<NonNull<TaskHdr>>>>,
   /// Task that was marked as current before this poll.
   prev: Option<NonNull<TaskHdr>>,
 }
 
-impl CurTaskGuard {
+impl<'a> CurTaskGuard<'a> {
   /// Marks `hdr` as the task currently polled on this thread.
-  pub(super) fn new(hdr: NonNull<TaskHdr>) -> Self {
-    let prev = tls::with_state(|state| state.cur_task().replace(Some(hdr))).flatten();
-    Self { prev }
+  #[inline]
+  pub(super) fn new(
+    hdr: NonNull<TaskHdr>,
+    slot: Option<&'a Cell<Option<NonNull<TaskHdr>>>>,
+  ) -> Self {
+    let prev = match slot {
+      Some(cell) => cell.replace(Some(hdr)),
+      None => tls::with_state(|state| state.cur_task().replace(Some(hdr))).flatten(),
+    };
+    Self { slot, prev }
   }
 }
 
-impl Drop for CurTaskGuard {
+impl Drop for CurTaskGuard<'_> {
+  #[inline]
   fn drop(&mut self) {
     let prev = self.prev;
-    let _ = tls::with_state(|state| state.cur_task().set(prev));
+    match self.slot {
+      Some(cell) => cell.set(prev),
+      None => {
+        let _ = tls::with_state(|state| state.cur_task().set(prev));
+      }
+    }
   }
 }
 
@@ -271,7 +286,7 @@ pub trait TaskSched: Clone + Send + Sync + 'static {
 /// keeps its pinned 56-byte layout.
 pub(crate) struct TaskVtable {
   /// Polls the future once, consuming the queue reference that scheduled it.
-  pub(crate) poll: unsafe fn(NonNull<TaskHdr>),
+  pub(crate) poll: unsafe fn(NonNull<TaskHdr>, Option<&Cell<Option<NonNull<TaskHdr>>>>),
   /// Requests cancellation of a not yet completed task.
   pub(crate) cancel: unsafe fn(NonNull<TaskHdr>),
   /// Drops every owner-thread value and frees when no remote reference is left.

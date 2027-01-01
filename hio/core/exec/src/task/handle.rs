@@ -2,6 +2,7 @@
 
 use core::{
   any::TypeId,
+  cell::Cell,
   future::Future,
   mem,
   ptr::NonNull,
@@ -57,9 +58,21 @@ impl RawTask {
     F: Future + 'static,
     S: TaskSched,
   {
+    Self::new_detached_on(fut, sched, current_owner_id())
+  }
+
+  /// Allocates a detached task owned by `owner_id` with no join reference.
+  ///
+  /// Callers that already resolved the owner thread skip the thread-local
+  /// probe and create only the single queue reference.
+  pub(crate) fn new_detached_on<F, S>(fut: F, sched: S, owner_id: u64) -> Self
+  where
+    F: Future + 'static,
+    S: TaskSched,
+  {
     let ctx_id = sched.core_ctx_id();
     Self {
-      hdr: TaskCell::<F, S>::alloc(fut, sched, current_owner_id(), ctx_id, 1, false),
+      hdr: TaskCell::<F, S>::alloc(fut, sched, owner_id, ctx_id, 1, false),
       join: false,
     }
   }
@@ -108,6 +121,12 @@ impl RawTask {
   /// Polls the task once, consuming the queue reference it owns.
   #[inline]
   pub fn poll_once(self) {
+    self.poll_once_with_cur(None);
+  }
+
+  /// Polls the task once using a pre-fetched thread-local `cur_task` slot.
+  #[inline]
+  pub(crate) fn poll_once_with_cur(self, cur_slot: Option<&Cell<Option<NonNull<TaskHdr>>>>) {
     if self.join {
       state_set(self.hdr, state_get(self.hdr) & !STATE_JOIN_ALIVE);
     }
@@ -115,7 +134,7 @@ impl RawTask {
     mem::forget(self);
     let vtable = vtable_of(hdr);
     // SAFETY: the handle transfers its queue reference to the poll.
-    unsafe { (vtable.poll)(hdr) };
+    unsafe { (vtable.poll)(hdr, cur_slot) };
   }
 
   /// Requests cancellation of the task.

@@ -12,18 +12,22 @@ use std::{
 
 use hio_exec::{
   CoreContext, Deadline, ExecError, Executor, TimerSlot, WakeHookId, now_instant, now_ms, now_ns,
-  register_wake_hook, reset_wall_clock, set_wall_clock_us, sleep, try_now_instant, try_now_ms,
-  try_now_ns, try_register_wake_hook, try_reset_wall_clock, try_set_wall_clock_us,
-  try_wall_clock_ms, try_wall_clock_us, unregister_wake_hook, wall_clock_ms, wall_clock_us,
+  register_wake_hook, reset_wall_clock, set_wall_clock_us, sleep, try_cached_now_instant,
+  try_cached_now_ms, try_cached_now_ns, try_now_instant, try_now_ms, try_now_ns,
+  try_register_wake_hook, try_reset_wall_clock, try_set_wall_clock_us, try_wall_clock_ms,
+  try_wall_clock_us, unregister_wake_hook, wall_clock_ms, wall_clock_us,
 };
 use hio_mock::MockDriver;
-use hio_trait::DriverCfg;
+use hio_trait::{Clock, DriverCfg};
 
 #[test]
 fn free_clock_and_wake_hook_fail_without_entered_context() {
   assert_eq!(try_now_ns(), Err(ExecError::NoExecutor));
   assert_eq!(try_now_ms(), Err(ExecError::NoExecutor));
   assert_eq!(try_now_instant(), Err(ExecError::NoExecutor));
+  assert_eq!(try_cached_now_ns(), None);
+  assert_eq!(try_cached_now_ms(), None);
+  assert_eq!(try_cached_now_instant(), None);
   assert_eq!(try_wall_clock_us(), Err(ExecError::NoExecutor));
   assert_eq!(try_wall_clock_ms(), Err(ExecError::NoExecutor));
   assert_eq!(try_set_wall_clock_us(100), Err(ExecError::NoExecutor));
@@ -231,4 +235,55 @@ fn executor_marks_wall_clock_stale_after_park() {
     #[cfg(not(miri))]
     assert!(wall_clock_us() > 1_000_000_000_000);
   });
+}
+
+#[test]
+fn cached_now_instant_and_ms_follow_anchor_and_poll_step() {
+  struct ManualClock(Rc<Cell<u64>>);
+  impl Clock for ManualClock {
+    fn now_ns(&self) -> u64 {
+      self.0.get()
+    }
+  }
+
+  assert_eq!(try_cached_now_ms(), None);
+  assert_eq!(try_cached_now_instant(), None);
+
+  let ctx = CoreContext::with_now_ns(1_000_000);
+  let anchor = Instant::now();
+  ctx.set_clock_anchor(anchor, 1_000_000);
+  {
+    let _enter = ctx.enter();
+    assert_eq!(try_cached_now_ns(), Some(1_000_000));
+    assert_eq!(try_cached_now_ms(), Some(1));
+    assert_eq!(try_cached_now_instant(), Some(anchor));
+    assert_eq!(now_instant(), anchor);
+
+    ctx.advance_time(26_000_000);
+    assert_eq!(try_cached_now_ns(), Some(27_000_000));
+    assert_eq!(try_cached_now_ms(), Some(27));
+    assert_eq!(
+      try_cached_now_instant(),
+      Some(anchor + Duration::from_millis(26))
+    );
+    assert_eq!(now_instant(), anchor + Duration::from_millis(26));
+  }
+  assert_eq!(try_cached_now_ms(), None);
+  assert_eq!(try_cached_now_instant(), None);
+
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let now = Rc::new(Cell::new(5_000_000_u64));
+  let exec = Executor::with_clock(driver, ManualClock(Rc::clone(&now)));
+  let step_anchor = Instant::now();
+  exec.ctx().set_clock_anchor(step_anchor, 5_000_000);
+
+  now.set(17_000_000);
+  exec.poll_step(4).expect("poll step refreshes cache");
+  let _enter = exec.enter();
+  assert_eq!(try_cached_now_ns(), Some(17_000_000));
+  assert_eq!(try_cached_now_ms(), Some(17));
+  assert_eq!(
+    try_cached_now_instant(),
+    Some(step_anchor + Duration::from_millis(12))
+  );
 }

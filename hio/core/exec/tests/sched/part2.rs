@@ -509,3 +509,58 @@ fn ring_fast_path_self_requeue_keeps_group0_vruntime_lead() {
   assert_eq!(aux_after_6, 2);
   drop((g0_join, aux_init));
 }
+
+#[test]
+fn spawn_local_detached_and_boxed_inherit_group_and_auto_enter() {
+  use hio_exec::{ExecError, spawn_local_detached, try_spawn_local_detached};
+  use hio_trait::LocalSpawn;
+
+  assert_eq!(
+    try_spawn_local_detached(async {}),
+    Err(ExecError::NoExecutor)
+  );
+
+  let exec = mock_exec();
+  let g3 = SchedGroup::from_raw(3).expect("group 3 is in range");
+  let seen_detached = Rc::new(Cell::new(None));
+  let seen_boxed = Rc::new(Cell::new(None));
+
+  let seen_detached_c = Rc::clone(&seen_detached);
+  let seen_boxed_c = Rc::clone(&seen_boxed);
+  exec.block_on(async move {
+    let parent = spawn_local_in(g3, async move {
+      spawn_local_detached(async move {
+        seen_detached_c.set(Some(sched_group()));
+      });
+      try_spawn_local_detached(async {}).expect("entered context accepts detached spawn");
+    });
+    parent.await.expect("parent join");
+  });
+  assert_eq!(seen_detached.get(), Some(g3));
+
+  // `LocalSpawn::spawn_boxed` outside an entered guard must auto-enter `CoreContext`.
+  LocalSpawn::spawn_boxed(
+    exec.ctx(),
+    Box::pin(async move {
+      seen_boxed_c.set(Some(sched_group()));
+    }),
+  );
+  exec.ctx().drive_until_idle();
+  assert_eq!(seen_boxed.get(), Some(SchedGroup::DEFAULT));
+
+  // `LocalSpawn::spawn_boxed` inside an auxiliary group must inherit that group.
+  let ctx = Rc::new(CoreContext::new());
+  let seen_boxed_g3 = Rc::new(Cell::new(None));
+  let ctx_c = Rc::clone(&ctx);
+  let seen_boxed_g3_c = Rc::clone(&seen_boxed_g3);
+  let _j = ctx.spawn_in(g3, async move {
+    LocalSpawn::spawn_boxed(
+      &*ctx_c,
+      Box::pin(async move {
+        seen_boxed_g3_c.set(Some(sched_group()));
+      }),
+    );
+  });
+  ctx.drive_until_idle();
+  assert_eq!(seen_boxed_g3.get(), Some(g3));
+}

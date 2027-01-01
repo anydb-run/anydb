@@ -367,6 +367,10 @@ impl<D: IoDriver, C: Clock> ExecutorWithClock<D, C> {
         // tick keeps its own gate, so a clean driver still reclaims nothing.
         let dirty = self.ctx.has_dirty_reclaim_cached() || self.driver.has_dirty_reclaim();
         self.advance_and_reclaim_at(dirty, false, now_before_park);
+        if let Some(now_ns) = now_before_park {
+          self.ctx.set_cached_now_ns(now_ns);
+          post_park_now_ns = Some(now_ns);
+        }
         ignore_interrupted(self.driver.flush_submit())?;
         continue;
       }

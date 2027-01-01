@@ -54,10 +54,12 @@ impl<D: IoDriver, C: Clock> ExecutorWithClock<D, C> {
 
     let dirty = self.ctx.has_dirty_reclaim() || self.driver.has_dirty_reclaim();
     // A clean step with no armed timer has nothing to advance, so it skips the
-    // clock read and leaves the cooperative slice armed by the last real reading.
-    // The clean path also anchors the reclaim clock so a later transition to
-    // dirty schedules its tick one interval ahead.
+    // wheel advance and leaves `time_stale` set while still refreshing the
+    // cached clock snapshot once at the top of the step.
     self.advance_and_reclaim(dirty, true);
+    if !dirty && self.ctx.next_deadline_ns().is_none() {
+      self.ctx.set_cached_now_ns(self.clock.now_ns());
+    }
 
     // The context was entered above and remote tickets were already drained
     // once this turn, so only the bounded poll runs here.
@@ -71,6 +73,7 @@ impl<D: IoDriver, C: Clock> ExecutorWithClock<D, C> {
       #[cfg(not(feature = "std"))]
       Err(err) => return Err(err),
     }
+    self.ctx.set_cached_now_ns(self.clock.now_ns());
 
     let has_more_work =
       self.ctx.has_queued() || self.ctx.wake_sink().has_pending() || stat.has_more;

@@ -150,6 +150,12 @@ pub fn try_cached_now_ns() -> Option<u64> {
   try_current_ctx_cached_now_ns()
 }
 
+/// Cached monotonic context clock in milliseconds with zero syscalls, or `None` if not entered.
+#[inline]
+pub fn try_cached_now_ms() -> Option<u64> {
+  try_cached_now_ns().map(|ns| ns / 1_000_000)
+}
+
 /// Cached monotonic context clock in nanoseconds with zero syscalls.
 ///
 /// # Panics

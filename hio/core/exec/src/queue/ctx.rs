@@ -1,6 +1,11 @@
 #[cfg(feature = "std")]
+use core::time::Duration;
+
+#[cfg(feature = "std")]
 pub(super) use super::ctx_wall::{set_wall_clock_us_inner, wall_clock_us_inner};
 use super::{sched::fresh_now_ns, spawn::spawn_task_in, *};
+#[cfg(feature = "std")]
+use crate::clock::sync_off_exec_on_exit;
 
 /// Per-context mutable runtime state, allocated once on the heap.
 ///
@@ -62,6 +67,9 @@ pub(crate) struct CoreInner {
   /// Anchor that maps an `Instant` deadline onto the wheel timeline.
   #[cfg(feature = "std")]
   pub(crate) clock_anchor: Cell<Option<(Instant, u64)>>,
+  /// Cached monotonic instant projected from [`Self::cached_now_ns`] when anchored.
+  #[cfg(feature = "std")]
+  pub(crate) cached_now_instant: Cell<Option<Instant>>,
   /// Clock of the executor driving this context, once one installed it.
   ///
   /// A relative deadline resolves against the wheel reading, so a turn that
@@ -107,15 +115,26 @@ pub(super) fn push_enter(inner: NonNull<CoreInner>) -> u64 {
 /// Removes one entry guard from the entry stack and refreshes the cache.
 pub(super) fn pop_enter(guard_id: u64) {
   let _ = tls::with_state(|state| {
-    {
+    let exited_ptr = {
       // The borrow ends before `sync_top` so the two accesses never overlap.
       let mut stack = state.entry_stack().borrow_mut();
-      if stack.last().is_some_and(|&(id, _)| id == guard_id) {
-        stack.pop();
+      let popped = if stack.last().is_some_and(|&(id, _)| id == guard_id) {
+        stack.pop().map(|(_, ptr)| ptr)
       } else if let Some(pos) = stack.iter().position(|&(id, _)| id == guard_id) {
-        stack.remove(pos);
-      }
+        Some(stack.remove(pos).1)
+      } else {
+        None
+      };
+      if stack.is_empty() { popped } else { None }
+    };
+    #[cfg(feature = "std")]
+    if let Some(ptr) = exited_ptr {
+      // SAFETY: `ptr` addresses a live `CoreInner` because `CoreGuard` borrows
+      // `CoreContext` and `CoreContext::drop` strips its entries first.
+      sync_off_exec_on_exit(unsafe { ptr.as_ref() });
     }
+    #[cfg(not(feature = "std"))]
+    let _ = exited_ptr;
     sync_top(state);
   });
 }
@@ -145,6 +164,19 @@ impl CoreInner {
   #[inline]
   pub(super) fn share(&self, group: SchedGroup) -> u32 {
     self.sched_group.borrow().share(group)
+  }
+
+  /// Updates the cached monotonic reading and projected instant monotonically.
+  #[inline]
+  pub(crate) fn set_cached_now_ns(&self, now_ns: u64) {
+    let next = self.cached_now_ns.get().max(now_ns);
+    self.cached_now_ns.set(next);
+    #[cfg(feature = "std")]
+    if let Some((anchor_inst, anchor_ns)) = self.clock_anchor.get() {
+      self
+        .cached_now_instant
+        .set(anchor_inst.checked_add(Duration::from_nanos(next.saturating_sub(anchor_ns))));
+    }
   }
 }
 
@@ -200,6 +232,8 @@ impl CoreContext {
       wall_pinned: Cell::new(false),
       #[cfg(feature = "std")]
       clock_anchor: Cell::new(None),
+      #[cfg(feature = "std")]
+      cached_now_instant: Cell::new(None),
       time_src: RefCell::new(None),
       time_stale: Cell::new(false),
       #[cfg(feature = "std")]
@@ -296,7 +330,7 @@ impl CoreContext {
   /// Updates the cached monotonic clock reading without touching the wheel.
   #[inline]
   pub(crate) fn set_cached_now_ns(&self, now_ns: u64) {
-    self.inner().cached_now_ns.set(now_ns);
+    self.inner().set_cached_now_ns(now_ns);
   }
 
   /// Reads the cached monotonic clock reading without refreshing from `time_src`.
@@ -342,7 +376,12 @@ impl CoreContext {
   /// deterministic timeline as every nanosecond deadline.
   #[cfg(feature = "std")]
   pub fn set_clock_anchor(&self, instant: Instant, now_ns: u64) {
-    self.inner().clock_anchor.set(Some((instant, now_ns)));
+    let inner = self.inner();
+    inner.clock_anchor.set(Some((instant, now_ns)));
+    let cur_ns = inner.cached_now_ns.get();
+    inner
+      .cached_now_instant
+      .set(instant.checked_add(Duration::from_nanos(cur_ns.saturating_sub(now_ns))));
   }
 
   /// Absolute nanosecond deadline of the next node the wheel will fire.
@@ -686,7 +725,7 @@ pub(crate) fn advance_inner_time(inner: &CoreInner, now_ns: u64) -> (usize, u64)
     // The wheel reading is the later of the supplied instant and its previous
     // one, so the reclaim cadence never steps backwards.
     let wheel_now = timer.now_ns();
-    inner.cached_now_ns.set(wheel_now);
+    inner.set_cached_now_ns(wheel_now);
     (fired, wheel_now)
   };
   for waker in waker_li.drain(..) {

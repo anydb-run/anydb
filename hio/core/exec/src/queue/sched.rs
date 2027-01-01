@@ -1,6 +1,6 @@
 use super::{
   guard::{current_ctx, lookup_ctx},
-  spawn::spawn_entered_in,
+  spawn::{spawn_detached_entered_in, spawn_entered_in},
   *,
 };
 
@@ -22,7 +22,7 @@ pub(super) fn fresh_now_ns(inner: &CoreInner) -> u64 {
   let mut timer = inner.timer.borrow_mut();
   if let Some(now_ns) = fresh {
     timer.sync_now(now_ns);
-    inner.cached_now_ns.set(timer.now_ns());
+    inner.set_cached_now_ns(timer.now_ns());
   }
   timer.now_ns()
 }
@@ -448,6 +448,40 @@ pub fn group_share(group: SchedGroup) -> u32 {
   match try_group_share(group) {
     Ok(share) => share,
     Err(err) => panic!("{err}"),
+  }
+}
+
+/// Spawns `fut` detached on the context entered on this thread, inheriting the
+/// current task's scheduling group or [`SchedGroup::DEFAULT`] on the root
+/// future, without creating a join reference.
+///
+/// Returns [`ExecError::NoExecutor`] instead of panicking when no context is
+/// entered.
+pub fn try_spawn_local_detached<F: Future + 'static>(fut: F) -> Result<(), ExecError> {
+  let found = tls::with_state(|state| {
+    state.core_ctx().get().map(|ptr| {
+      let group = inherited_group(state.cur_task().get());
+      (ptr, group)
+    })
+  })
+  .flatten();
+  let Some((ptr, group)) = found else {
+    return Err(ExecError::NoExecutor);
+  };
+  spawn_detached_entered_in(ptr, group, fut);
+  Ok(())
+}
+
+/// Spawns `fut` detached on the context entered on this thread without creating
+/// a join reference.
+///
+/// # Panics
+///
+/// Panics when no context is entered.
+#[track_caller]
+pub fn spawn_local_detached<F: Future + 'static>(fut: F) {
+  if let Err(err) = try_spawn_local_detached(fut) {
+    panic!("{err}");
   }
 }
 

@@ -86,8 +86,9 @@ pub(crate) use sched::{
   register_wake_hook_current, unregister_reclaim_owned, unregister_wake_hook_owned,
 };
 pub use sched::{
-  group_share, sched_group, set_group_share, spawn_local, spawn_local_in, try_group_share,
-  try_set_group_share, try_spawn_local, try_spawn_local_in, yield_now,
+  group_share, sched_group, set_group_share, spawn_local, spawn_local_detached, spawn_local_in,
+  try_group_share, try_set_group_share, try_spawn_local, try_spawn_local_detached,
+  try_spawn_local_in, yield_now,
 };
 #[cfg(feature = "std")]
 pub(crate) use sched::{spawn_blocking_current, spawn_blocking_current_cancellable};

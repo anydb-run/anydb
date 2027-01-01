@@ -171,6 +171,8 @@ impl ReclaimHook for HookSlot<dyn ReclaimHook> {
 struct WeakSlotStore<H: ?Sized> {
   slot_tbl: RefCell<GenSlab<Rc<HookSlot<H>>>>,
   hook_li: RefCell<WeakHookList<HookSlot<H>>>,
+  /// Cached count of live registered slots for O(1) empty and no-hook fast paths.
+  live_cnt: Cell<usize>,
   /// Nesting depth of the live snapshots held by a dispatch.
   drain_depth: Cell<usize>,
   /// Whether a removal during a snapshot still owes a compaction pass.
@@ -186,6 +188,7 @@ impl<H: ?Sized> WeakSlotStore<H> {
     Self {
       slot_tbl: RefCell::new(GenSlab::new()),
       hook_li: RefCell::new(WeakHookList::new()),
+      live_cnt: Cell::new(0),
       drain_depth: Cell::new(0),
       compact_pending: Cell::new(false),
       #[cfg(feature = "test-support")]
@@ -199,6 +202,7 @@ impl<H: ?Sized> WeakSlotStore<H> {
       hook,
     });
     let key = self.slot_tbl.borrow_mut().insert(Rc::clone(&slot));
+    self.live_cnt.set(self.live_cnt.get() + 1);
     slot.key.set(key);
     self.hook_li.borrow_mut().register_rc(&slot);
     key
@@ -207,6 +211,9 @@ impl<H: ?Sized> WeakSlotStore<H> {
   fn remove(&self, key: ReadyKey) -> bool {
     let removed = self.slot_tbl.borrow_mut().remove(key);
     let was_removed = removed.is_some();
+    if was_removed {
+      self.live_cnt.set(self.live_cnt.get().saturating_sub(1));
+    }
     // Drop the removed handle outside any borrow so a re-entrant `Drop`
     // cannot collide with `slot_tbl` or `hook_li`.
     drop(removed);
@@ -242,7 +249,7 @@ impl<H: ?Sized> WeakSlotStore<H> {
 
   #[inline]
   fn is_empty(&self) -> bool {
-    self.slot_tbl.borrow().is_empty()
+    self.live_cnt.get() == 0
   }
 
   #[cfg(feature = "test-support")]
@@ -276,6 +283,9 @@ impl<H: ?Sized> WeakSlotStore<H> {
       }
       if !visit(&slot.hook) {
         let dead = self.slot_tbl.borrow_mut().remove(key);
+        if dead.is_some() {
+          self.live_cnt.set(self.live_cnt.get().saturating_sub(1));
+        }
         drop(dead);
         // Deferred until the outermost snapshot release below.
         self.compact_sparse();
@@ -298,9 +308,11 @@ impl<H: ?Sized> WeakSlotStore<H> {
       {
         let mut slot_tbl = self.slot_tbl.borrow_mut();
         if slot_tbl.is_empty() {
+          self.live_cnt.set(0);
           break;
         }
         drop_li.extend(slot_tbl.drain().map(|(_, slot)| slot));
+        self.live_cnt.set(0);
       }
       self.hook_li.borrow_mut().clear();
       drop_li.clear();
@@ -328,6 +340,10 @@ impl<H: ?Sized> Drop for DrainGuard<'_, H> {
 impl WeakSlotStore<dyn ReclaimHook> {
   #[inline]
   fn has_reclaim(&self) -> bool {
+    // Short-circuit when no hooks are registered to avoid borrowing and scanning `hook_li`.
+    if self.live_cnt.get() == 0 {
+      return false;
+    }
     self.hook_li.borrow().has_reclaim()
   }
 }

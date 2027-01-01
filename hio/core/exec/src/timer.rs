@@ -23,7 +23,7 @@ mod wheel;
 
 pub use entry::{
   cached_now_ns, interval, now_ms, now_ns, register_reclaim, register_wake_hook, sleep,
-  sleep_until, timeout, timeout_at, try_cached_now_ns, try_now_ms, try_now_ns,
+  sleep_until, timeout, timeout_at, try_cached_now_ms, try_cached_now_ns, try_now_ms, try_now_ns,
   try_register_reclaim, try_register_wake_hook, unregister_reclaim, unregister_wake_hook,
 };
 #[cfg(feature = "std")]

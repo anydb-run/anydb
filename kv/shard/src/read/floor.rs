@@ -22,7 +22,7 @@ use crate::{
 impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
   /// Returns the current durable rejection floor for `shard` at `epoch`.
   pub fn read_floor(&self, shard: ShardId, epoch: Epoch) -> ShardResult<HlcTs> {
-    let now_ms = self.try_current_now_ms()?;
+    let now_ms = self.try_current_cached_now_ms()?;
     let window = self.window_for(shard, epoch, now_ms)?;
     Ok(window.floor.get())
   }
@@ -33,7 +33,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     shard: ShardId,
     epoch: Epoch,
   ) -> ShardResult<Option<(u64, u64)>> {
-    let now_ms = self.try_current_now_ms()?;
+    let now_ms = self.try_current_cached_now_ms()?;
     let window = self.window_for(shard, epoch, now_ms)?;
     let inherited_ver = window.inherited_coverage_ver.get();
     if inherited_ver == 0 {
@@ -44,7 +44,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
 
   /// Returns the active coverage roster version and digest for `shard` at `epoch`.
   pub fn active_coverage(&self, shard: ShardId, epoch: Epoch) -> ShardResult<Option<(u64, u64)>> {
-    let now_ms = self.try_current_now_ms()?;
+    let now_ms = self.try_current_cached_now_ms()?;
     let window = self.window_for(shard, epoch, now_ms)?;
     if !window.roster_ready() {
       return Ok(None);
@@ -66,7 +66,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     shard: ShardId,
     epoch: Epoch,
   ) -> ShardResult<Option<(u64, Vec<CoverageMember>)>> {
-    let now_ms = self.try_current_now_ms()?;
+    let now_ms = self.try_current_cached_now_ms()?;
     let window = self.window_for(shard, epoch, now_ms)?;
     if !window.roster_ready() {
       return Ok(None);
@@ -86,7 +86,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     shard: ShardId,
     epoch: Epoch,
   ) -> ShardResult<Option<GcFloorProof>> {
-    let now_ms = self.try_current_now_ms()?;
+    let now_ms = self.try_current_fresh_now_ms()?;
     let window = self.window_for(shard, epoch, now_ms)?;
     if window.floor_uncertain.get() || !window.guard_ready() || !window.roster_ready() {
       return Ok(None);
@@ -129,10 +129,10 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     roster: CoverageRoster,
   ) -> ShardResult<()> {
     let (member_li, digest) = roster.canonicalize(shard)?;
-    let now_ms = self.try_current_now_ms()?;
+    let now_ms = self.try_current_fresh_now_ms()?;
     let window = self.window_for(shard, epoch, now_ms)?;
     let _op = window.op_lock.lock().await;
-    self.check_window_active(&window, self.try_current_now_ms()?)?;
+    self.check_window_active(&window, self.try_current_fresh_now_ms()?)?;
     // A poisoned roster is reported before any monotonicity or digest check so
     // retries with lower versions still surface the unconfirmed receipt.
     if let Some(err) = window.roster_blocked_err("read roster") {
@@ -183,7 +183,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
       }
     };
     publish.confirm(version);
-    self.check_window_active(&window, self.try_current_now_ms()?)?;
+    self.check_window_active(&window, self.try_current_fresh_now_ms()?)?;
     window.roster_version.set(version);
     *window.active_roster.borrow_mut() = Some(ActiveRoster {
       coverage_ver: state.coverage_ver,
@@ -203,10 +203,10 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     epoch: Epoch,
     mut report: MemberSafeReport,
   ) -> ShardResult<()> {
-    let now_ms = self.try_current_now_ms()?;
+    let now_ms = self.try_current_fresh_now_ms()?;
     let window = self.window_for(shard, epoch, now_ms)?;
     let _op = window.op_lock.lock().await;
-    let cur_ms = self.try_current_now_ms()?;
+    let cur_ms = self.try_current_fresh_now_ms()?;
     self.check_window_active(&window, cur_ms)?;
     if let Some(err) = window.roster_blocked_err("read roster") {
       return Err(err);
@@ -242,7 +242,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     shard: ShardId,
     epoch: Epoch,
   ) -> ShardResult<Vec<MemberSafeReport>> {
-    let now_ms = self.try_current_now_ms()?;
+    let now_ms = self.try_current_fresh_now_ms()?;
     let window = self.window_for(shard, epoch, now_ms)?;
     if !window.roster_ready() {
       return Err(window.transient("unconfirmed read roster"));
@@ -276,10 +276,10 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
         "invalid reader registration parameters",
       ));
     }
-    let now_ms = self.try_current_now_ms()?;
+    let now_ms = self.try_current_fresh_now_ms()?;
     let window = self.window_for(req.shard, req.epoch, now_ms)?;
     let _op = window.op_lock.lock().await;
-    let cur_ms = self.try_current_now_ms()?;
+    let cur_ms = self.try_current_fresh_now_ms()?;
     self.check_window_active(&window, cur_ms)?;
     if let Some(err) = window.roster_blocked_err("read roster") {
       return Err(err);
@@ -338,7 +338,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
       },
     );
     // Re-verify floor and ownership after registration under the same epoch lock.
-    let post_ms = self.try_current_now_ms()?;
+    let post_ms = self.try_current_fresh_now_ms()?;
     let post_floor = window.effective_floor();
     if let Err(err) = self.check_window_active(&window, post_ms) {
       window.reader_map.borrow_mut().remove(&req.reader_id);
@@ -378,10 +378,10 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
         "reader ttl_ms must be > 0",
       ));
     }
-    let now_ms = self.try_current_now_ms()?;
+    let now_ms = self.try_current_fresh_now_ms()?;
     let window = self.window_for(lease.shard, lease.epoch, now_ms)?;
     let _op = window.op_lock.lock().await;
-    let cur_ms = self.try_current_now_ms()?;
+    let cur_ms = self.try_current_fresh_now_ms()?;
     self.check_window_active(&window, cur_ms)?;
     if let Some(err) = window.roster_blocked_err("read roster") {
       return Err(err);
@@ -444,10 +444,10 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
 
   /// Explicitly releases an active [`ReaderLease`], retiring it once all in-flight reads drop.
   pub async fn release_reader(&self, lease: &ReaderLease) -> ShardResult<()> {
-    let now_ms = self.try_current_now_ms()?;
+    let now_ms = self.try_current_fresh_now_ms()?;
     let window = self.window_for(lease.shard, lease.epoch, now_ms)?;
     let _op = window.op_lock.lock().await;
-    self.check_window_active(&window, self.try_current_now_ms()?)?;
+    self.check_window_active(&window, self.try_current_fresh_now_ms()?)?;
     let mut retire_now = false;
     {
       let mut map = window.reader_map.borrow_mut();
@@ -484,11 +484,11 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
         "expected_coverage_ver must be > 0",
       ));
     }
-    let now_ms = self.try_current_now_ms()?;
+    let now_ms = self.try_current_fresh_now_ms()?;
     let window = self.window_for(shard, epoch, now_ms)?;
     let _op = window.op_lock.lock().await;
     let _guard_write = window.guard_write_lock.lock().await;
-    let cur_ms = self.try_current_now_ms()?;
+    let cur_ms = self.try_current_fresh_now_ms()?;
     self.check_window_active(&window, cur_ms)?;
     if let Some(err) = window.guard_blocked_err("read guard") {
       return Err(err);
@@ -600,7 +600,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
       window.uncertain_floor_ceiling.set(HlcTs::ZERO);
       drop(_in_flight_guard);
 
-      let post_ms = self.try_current_now_ms()?;
+      let post_ms = self.try_current_fresh_now_ms()?;
       self.check_window_active(&window, post_ms)?;
       let still_same_cov = window
         .active_roster

@@ -81,7 +81,7 @@ pub use blocking::{
   try_spawn_blocking_cancellable,
 };
 #[cfg(feature = "std")]
-pub use clock::{now_instant, try_now_instant};
+pub use clock::{now_instant, try_cached_now_instant, try_now_instant};
 pub use cold::{ColdStack, cold_pin, cold_stack, debug_cold_pin};
 pub use comb::{Either, join, join_all, join_wave, select, try_join, try_join_all};
 #[cfg(feature = "std")]
@@ -104,8 +104,8 @@ pub use join::{ExecResult, JoinHandle, JoinResultExt};
 pub use queue::__test_queue;
 pub use queue::{
   COOP_BUDGET, CoreContext, CoreGuard, DriveStat, YieldNow, group_share, sched_group,
-  set_group_share, spawn_local, spawn_local_in, try_group_share, try_set_group_share,
-  try_spawn_local, try_spawn_local_in, yield_now,
+  set_group_share, spawn_local, spawn_local_detached, spawn_local_in, try_group_share,
+  try_set_group_share, try_spawn_local, try_spawn_local_detached, try_spawn_local_in, yield_now,
 };
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
@@ -128,8 +128,9 @@ pub use timer::{
   Deadline, Elapsed, Interval, NS_PER_TICK, NS_PER_TICK_NZ, RECLAIM_INTERVAL_NS, ReclaimId,
   ReclaimSlot, Sleep, Timeout, TimerNode, TimerSlot, TimerStat, TimerWheel, WakeHookId,
   WeakReclaim, cached_now_ns, interval, now_ms, now_ns, register_reclaim, register_wake_hook,
-  sleep, sleep_until, timeout, timeout_at, try_cached_now_ns, try_now_ms, try_now_ns,
-  try_register_reclaim, try_register_wake_hook, unregister_reclaim, unregister_wake_hook,
+  sleep, sleep_until, timeout, timeout_at, try_cached_now_ms, try_cached_now_ns, try_now_ms,
+  try_now_ns, try_register_reclaim, try_register_wake_hook, unregister_reclaim,
+  unregister_wake_hook,
 };
 #[cfg(feature = "std")]
 pub use timer::{

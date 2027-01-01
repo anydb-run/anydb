@@ -1,5 +1,27 @@
 use super::{guard::current_ctx, *};
 
+/// Attaches `run` to `this`'s active list and schedules it into `group`.
+#[inline]
+fn enqueue_new_task(this: &CoreInner, group: SchedGroup, run: RawTask) {
+  let hdr = run.hdr_ptr();
+  if group != SchedGroup::DEFAULT {
+    sched_group_set(hdr, group.as_u8());
+  }
+  this.attach_active(hdr);
+  // A fresh task in the default group on a context that runs no auxiliary group
+  // is enqueued directly: no state bit is pending, no context lookup is needed
+  // and the header already carries group zero. Anything else keeps the generic
+  // schedule path, which handles yield hints, group queues and shutdown.
+  if group == SchedGroup::DEFAULT && this.non_default_mask.get() == 0 && !this.shutting_down.get() {
+    state_or(hdr, STATE_SCHEDULED);
+    // SAFETY: `run` transfers its queue reference to the queue entry.
+    unsafe { this.ready.borrow_mut().push_lifo(hdr) };
+    forget(run);
+  } else {
+    run.schedule();
+  }
+}
+
 /// Allocates one task in `group` on `inner`, links it into its active list and
 /// schedules it.
 pub(super) fn spawn_task_in<F: Future + 'static>(
@@ -32,24 +54,42 @@ pub(super) fn spawn_entered_in<F: Future + 'static>(
     epoch: this.wake_sink.generation(),
   };
   let (run, join) = RawTask::new_on(fut, sched, this.owner_id);
-  let hdr = run.hdr_ptr();
-  if group != SchedGroup::DEFAULT {
-    sched_group_set(hdr, group.as_u8());
-  }
-  this.attach_active(hdr);
-  // A fresh task in the default group on a context that runs no auxiliary group
-  // is enqueued directly: no state bit is pending, no context lookup is needed
-  // and the header already carries group zero. Anything else keeps the generic
-  // schedule path, which handles yield hints, group queues and shutdown.
-  if group == SchedGroup::DEFAULT && this.non_default_mask.get() == 0 && !this.shutting_down.get() {
-    state_or(hdr, STATE_SCHEDULED);
-    // SAFETY: `run` transfers its queue reference to the queue entry.
-    unsafe { this.ready.borrow_mut().push_lifo(hdr) };
-    forget(run);
-  } else {
-    run.schedule();
-  }
+  enqueue_new_task(this, group, run);
   JoinHandle::new(join)
+}
+
+/// Allocates one detached task in `group` on `inner`, links it into its active
+/// list and schedules it without creating a join reference.
+pub(super) fn spawn_detached_task_in<F: Future + 'static>(
+  inner: NonNull<CoreInner>,
+  group: SchedGroup,
+  fut: F,
+) {
+  if current_ctx() == Some(inner) {
+    spawn_detached_entered_in(inner, group, fut);
+    return;
+  }
+  let _guard = CoreGuard::new(inner);
+  spawn_detached_entered_in(inner, group, fut);
+}
+
+/// Allocates one detached task in `group` on the entered context `inner`
+/// without creating a join reference.
+pub(super) fn spawn_detached_entered_in<F: Future + 'static>(
+  inner: NonNull<CoreInner>,
+  group: SchedGroup,
+  fut: F,
+) {
+  // SAFETY: the block stays live for the whole call, and the caller entered
+  // this context before touching its queue.
+  let this = unsafe { inner.as_ref() };
+  let sched = CoreSched {
+    ctx_id: this.ctx_id,
+    inbox: this.wake_sink.inbox(),
+    epoch: this.wake_sink.generation(),
+  };
+  let run = RawTask::new_detached_on(fut, sched, this.owner_id);
+  enqueue_new_task(this, group, run);
 }
 
 /// Restores `running_gid` when a task poll finishes or unwinds.
@@ -91,38 +131,49 @@ impl CoreInner {
   /// whenever no auxiliary scheduling group has queued work.
   pub(super) fn drive_budget(&self, budget: usize) -> DriveStat {
     if budget == 0 {
-      return self.finish_drive(0);
+      return self.finish_drive(0, false);
     }
-    let polled = tls::with_state(|state| {
+    let (polled, known_idle) = tls::with_state(|state| {
       let preempt = state.preempt();
       preempt.ensure_armed();
-      self.drive_budget_with(budget, Some(preempt))
+      self.drive_budget_with(budget, Some(preempt), Some(state.cur_task()))
     })
-    .unwrap_or_else(|| self.drive_budget_with(budget, None));
-    self.finish_drive(polled)
+    .unwrap_or_else(|| self.drive_budget_with(budget, None, None));
+    self.finish_drive(polled, known_idle)
   }
 
-  /// Drives ready tasks using a cached `PreemptState` reference to avoid per-poll TLS lookups.
-  fn drive_budget_with(&self, budget: usize, preempt: Option<&PreemptState>) -> usize {
+  /// Drives ready tasks using pre-fetched `PreemptState` and `cur_task` cells
+  /// to avoid per-poll TLS lookups.
+  ///
+  /// Returns `(polled, known_idle)` where `known_idle` is `true` only when the
+  /// loop observed all queues empty on exit (`pop() == None` or
+  /// `pick_wfq() == None`).
+  fn drive_budget_with(
+    &self,
+    budget: usize,
+    preempt: Option<&PreemptState>,
+    cur_slot: Option<&Cell<Option<NonNull<TaskHdr>>>>,
+  ) -> (usize, bool) {
+    // Hoist the `running_gid` guard out of the per-task loop; dropping it on
+    // return guarantees `running_gid` is restored before `finish_drive` runs
+    // `reset_vruntime_on_idle`.
+    let _gid = RunningGidGuard::enter(&self.running_gid, 0);
     let mut polled = 0;
     while polled < budget {
       if self.non_default_mask.get() != 0 {
-        return self.drive_wfq_budget(budget, polled, preempt);
+        return self.drive_wfq_budget(budget, polled, preempt, cur_slot);
       }
       let Some(hdr) = ({ self.ready.borrow_mut().pop() }) else {
-        break;
+        return (polled, true);
       };
-      {
-        let _gid = RunningGidGuard::enter(&self.running_gid, 0);
-        // SAFETY: the queue entry owns one reference and transfers it to the poll.
-        unsafe { RawTask::from_raw(hdr) }.poll_once();
-      }
+      // SAFETY: the queue entry owns one reference and transfers it to the poll.
+      unsafe { RawTask::from_raw(hdr) }.poll_once_with_cur(cur_slot);
       polled += 1;
       if preempt.is_some_and(PreemptState::take_trigger) {
-        break;
+        return (polled, false);
       }
     }
-    polled
+    (polled, false)
   }
 
   /// Polls remaining budget across active scheduling groups by minimum vruntime.
@@ -131,7 +182,8 @@ impl CoreInner {
     budget: usize,
     mut polled: usize,
     preempt: Option<&PreemptState>,
-  ) -> usize {
+    cur_slot: Option<&Cell<Option<NonNull<TaskHdr>>>>,
+  ) -> (usize, bool) {
     let slice_ns = preempt.map_or(DEFAULT_PREEMPT_SLICE_NS, PreemptState::slice_ns);
     let mut round_elapsed_ns: u64 = 0;
     #[cfg(feature = "std")]
@@ -139,7 +191,7 @@ impl CoreInner {
     while polled < budget {
       let g0_active = !self.ready.borrow().is_empty();
       let Some(gid) = ({ self.sched_group.borrow().pick_wfq(g0_active) }) else {
-        break;
+        return (polled, true);
       };
       let active_before = self.non_default_mask.get() | u8::from(g0_active);
       let hdr = if gid == 0 {
@@ -156,11 +208,9 @@ impl CoreInner {
       if active_before.count_ones() > 1 && last_sample.is_none() {
         last_sample = Some(Instant::now());
       }
-      {
-        let _gid = RunningGidGuard::enter(&self.running_gid, gid as u8);
-        // SAFETY: the queue entry owns one reference and transfers it to the poll.
-        unsafe { RawTask::from_raw(hdr) }.poll_once();
-      }
+      self.running_gid.set(Some(gid as u8));
+      // SAFETY: the queue entry owns one reference and transfers it to the poll.
+      unsafe { RawTask::from_raw(hdr) }.poll_once_with_cur(cur_slot);
       let g0_now = !self.ready.borrow().is_empty();
       let active_mask = self.non_default_mask.get() | u8::from(g0_now);
       let multi_active = (active_before | active_mask).count_ones() > 1;
@@ -196,15 +246,16 @@ impl CoreInner {
       if preempt.is_some_and(PreemptState::take_trigger)
         || (multi_active && slice_ns > 0 && round_elapsed_ns >= slice_ns)
       {
-        break;
+        return (polled, false);
       }
     }
-    polled
+    (polled, false)
   }
 
   /// Closes one drive round: reports what remains and drops idle vruntime debt.
-  fn finish_drive(&self, polled: usize) -> DriveStat {
-    let has_more = !self.ready.borrow().is_empty() || self.non_default_mask.get() != 0;
+  fn finish_drive(&self, polled: usize, known_idle: bool) -> DriveStat {
+    let has_more =
+      !known_idle && (!self.ready.borrow().is_empty() || self.non_default_mask.get() != 0);
     if !has_more {
       self.reset_vruntime_on_idle();
     }
@@ -227,9 +278,6 @@ impl CoreInner {
       return;
     }
     if self.running_gid.get().is_some() {
-      return;
-    }
-    if !self.ready.borrow().is_empty() || self.non_default_mask.get() != 0 {
       return;
     }
     self.sched_group.borrow_mut().reset_vruntime_on_idle();
@@ -303,7 +351,7 @@ impl Clock for CoreContext {
 
 impl LocalSpawn for CoreContext {
   fn spawn_boxed(&self, fut: Pin<Box<dyn Future<Output = ()>>>) {
-    self.spawn(fut).detach();
+    spawn_detached_task_in(self.inner, sched_group(), fut);
   }
 }
 

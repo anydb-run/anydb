@@ -16,7 +16,11 @@
 use core::{cell::Cell, time::Duration};
 use std::time::Instant;
 
-use crate::{ExecError, queue::try_current_ctx_clock_anchor, try_now_ns};
+use crate::{
+  ExecError,
+  queue::{CoreInner, try_current_ctx_clock_anchor},
+  tls, try_now_ns,
+};
 
 thread_local! {
   /// Host instant anchored to the executor timeline on the first reading.
@@ -30,6 +34,71 @@ thread_local! {
 #[inline]
 fn project_instant(anchor_inst: Instant, anchor_ns: u64, now_ns: u64) -> Instant {
   anchor_inst + Duration::from_nanos(now_ns.saturating_sub(anchor_ns))
+}
+
+/// Cached monotonic instant projected from the entered `hio_exec` clock,
+/// returning `None` when no context is entered.
+///
+/// Uses the per-tick cached reading (`cached_now_ns` / `cached_now_instant`)
+/// without issuing a host clock syscall when an anchor is installed.
+#[inline]
+pub fn try_cached_now_instant() -> Option<Instant> {
+  let ptr = tls::with_state(|state| state.core_ctx().get()).flatten()?;
+  // SAFETY: an entered context block stays live for the duration of this call.
+  let inner = unsafe { ptr.as_ref() };
+  if let Some(inst) = inner.cached_now_instant.get() {
+    return Some(inst);
+  }
+  let now_ns = inner.cached_now_ns.get();
+  if let Some((anchor_inst, anchor_ns)) = inner.clock_anchor.get() {
+    return anchor_inst.checked_add(Duration::from_nanos(now_ns.saturating_sub(anchor_ns)));
+  }
+  Some(EXEC_INSTANT_ANCHOR.with(|cell| {
+    let (anchor_inst, anchor_ns) = match cell.get() {
+      Some(pair) if now_ns >= pair.1 => pair,
+      _ => {
+        let pair = (Instant::now(), now_ns);
+        cell.set(Some(pair));
+        pair
+      }
+    };
+    project_instant(anchor_inst, anchor_ns, now_ns)
+  }))
+}
+
+/// Records the exiting context's projected instant into `OFF_EXEC_INSTANT`
+/// when the outermost `CoreGuard` leaves this thread, moving the host clock
+/// calibration off the hot in-executor `now_instant()` path.
+#[inline]
+pub(crate) fn sync_off_exec_on_exit(inner: &CoreInner) {
+  let projected = if let Some(inst) = inner.cached_now_instant.get() {
+    Some(inst)
+  } else if let Some((anchor_inst, anchor_ns)) = inner.clock_anchor.get() {
+    let now_ns = inner.cached_now_ns.get();
+    anchor_inst.checked_add(Duration::from_nanos(now_ns.saturating_sub(anchor_ns)))
+  } else {
+    let now_ns = inner.cached_now_ns.get();
+    EXEC_INSTANT_ANCHOR.with(|cell| match cell.get() {
+      Some((anchor_inst, anchor_ns)) if now_ns >= anchor_ns => {
+        anchor_inst.checked_add(Duration::from_nanos(now_ns - anchor_ns))
+      }
+      _ => None,
+    })
+  };
+  let Some(projected) = projected else {
+    return;
+  };
+  let host_now = Instant::now();
+  OFF_EXEC_INSTANT.with(|cell| {
+    let monotonic = match cell.get() {
+      Some((prev_host, prev_proj)) => {
+        let elapsed = host_now.saturating_duration_since(prev_host);
+        (prev_proj + elapsed).max(host_now)
+      }
+      None => host_now,
+    };
+    cell.set(Some((host_now, projected.max(monotonic))));
+  });
 }
 
 /// Current monotonic instant projected from the active `hio_exec` nanosecond
@@ -55,41 +124,28 @@ pub fn try_now_instant() -> Result<Instant, ExecError> {
   }))
 }
 
-/// Current monotonic instant projected from the active `hio_exec` nanosecond
-/// clock.
+/// Current monotonic instant projected from the active `hio_exec` cached
+/// nanosecond clock.
 ///
-/// The first reading anchors a host [`Instant`] to the executor timeline so
-/// virtual clocks stay deterministic while deadlines created from host instants
-/// remain in the same domain. Outside an executor the reading advances from the
-/// last projected instant by the elapsed host time, so sleep time is preserved
-/// instead of falling back to a smaller host `Instant::now()`.
+/// Inside an entered context this reads the per-tick cached instant with zero
+/// host clock syscalls; off-executor monotonicity across exit is synchronized on
+/// the outermost `CoreGuard` drop. Outside an executor the reading advances
+/// from the last projected instant by the elapsed host time.
 #[inline]
 pub fn now_instant() -> Instant {
-  let host_now = Instant::now();
-  match try_now_instant() {
-    Ok(projected) => {
-      OFF_EXEC_INSTANT.with(|cell| {
-        let monotonic = match cell.get() {
-          Some((prev_host, prev_proj)) => {
-            let elapsed = host_now.saturating_duration_since(prev_host);
-            (prev_proj + elapsed).max(host_now)
-          }
-          None => host_now,
-        };
-        cell.set(Some((host_now, projected.max(monotonic))));
-      });
-      projected
-    }
-    Err(_) => OFF_EXEC_INSTANT.with(|cell| {
-      let reading = match cell.get() {
-        Some((prev_host, prev_proj)) => {
-          let elapsed = host_now.saturating_duration_since(prev_host);
-          (prev_proj + elapsed).max(host_now)
-        }
-        None => host_now,
-      };
-      cell.set(Some((host_now, reading)));
-      reading
-    }),
+  if let Some(projected) = try_cached_now_instant() {
+    return projected;
   }
+  let host_now = Instant::now();
+  OFF_EXEC_INSTANT.with(|cell| {
+    let reading = match cell.get() {
+      Some((prev_host, prev_proj)) => {
+        let elapsed = host_now.saturating_duration_since(prev_host);
+        (prev_proj + elapsed).max(host_now)
+      }
+      None => host_now,
+    };
+    cell.set(Some((host_now, reading)));
+    reading
+  })
 }

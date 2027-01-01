@@ -3,7 +3,7 @@
 use alloc::boxed::Box;
 use core::{
   any::TypeId,
-  cell::UnsafeCell,
+  cell::{Cell, UnsafeCell},
   future::Future,
   hint::unreachable_unchecked,
   mem::{self, align_of, size_of},
@@ -210,7 +210,7 @@ fn complete_pending<F: Future + 'static, S>(hdr: NonNull<TaskHdr>) {
 ///
 /// Must run on the owner thread and owns the queue reference that scheduled the
 /// task.
-unsafe fn poll_task<F, S>(hdr: NonNull<TaskHdr>)
+unsafe fn poll_task<F, S>(hdr: NonNull<TaskHdr>, cur_slot: Option<&Cell<Option<NonNull<TaskHdr>>>>)
 where
   F: Future + 'static,
   S: TaskSched,
@@ -231,7 +231,7 @@ where
   }
   state_set(hdr, (state & !STATE_SCHEDULED) | STATE_RUNNING);
   let polled = guard_unwind(|| {
-    let _cur = CurTaskGuard::new(hdr);
+    let _cur = CurTaskGuard::new(hdr, cur_slot);
     let stage = stage_ptr::<F, S>(hdr);
     // SAFETY: `STATE_RUNNING` is set and the queue reference keeps
     // `local_ref >= 1`, so `release_local_last` cannot consume the stage; it

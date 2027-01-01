@@ -228,6 +228,22 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
       .map_err(|_| ShardErr::InvalidCfg(Box::from("active hio executor clock required")))
   }
 
+  /// Returns the fresh millisecond timestamp in the local monotonic clock domain for
+  /// lease and floor control-plane transitions, or the explicit test clock when configured.
+  pub fn try_current_fresh_now_ms(&self) -> ShardResult<u64> {
+    self.try_current_now_ms()
+  }
+
+  /// Returns the per-tick cached millisecond timestamp in the local monotonic clock domain
+  /// for hot-path read-only window checks, or the explicit test clock when configured.
+  pub fn try_current_cached_now_ms(&self) -> ShardResult<u64> {
+    if let Some(clock) = &self.clock_ms {
+      return Ok(clock.get());
+    }
+    hio_exec::try_cached_now_ms()
+      .ok_or_else(|| ShardErr::InvalidCfg(Box::from("active hio executor clock required")))
+  }
+
   /// Returns the live Unix epoch millisecond timestamp in the wall-clock domain, or the
   /// explicit test clock when configured via [`Self::with_clock_ms`].
   pub fn try_current_wall_ms(&self) -> ShardResult<u64> {

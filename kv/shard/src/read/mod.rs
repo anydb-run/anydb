@@ -533,7 +533,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
   /// the read timestamp is `LATEST` or already covered by `reserved`.
   /// Returns `Ok(false)` only when extending `reserved` requires durable async I/O.
   pub fn try_reserve_read_cached(&self, guard: &ReadGuard) -> ShardResult<bool> {
-    self.validate_read(guard, self.try_current_now_ms()?)?;
+    self.validate_read(guard, self.try_current_cached_now_ms()?)?;
     if guard.read_ts == LATEST {
       return Ok(true);
     }
@@ -555,7 +555,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
       if let Some(g) = guard {
         self.try_reserve_read_cached(g)
       } else {
-        self.check_window_active(window, self.try_current_now_ms()?)?;
+        self.check_window_active(window, self.try_current_fresh_now_ms()?)?;
         Ok(target_upper <= window.reserved.get())
       }
     };
@@ -610,9 +610,11 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
           publish.confirm(current);
           window.reserved.set(target_upper);
           if let Some(g) = guard {
-            self.validate_read(g, self.try_current_now_ms()?).map(|()| {
-              window.served.set(window.served.get().max(g.read_ts));
-            })
+            self
+              .validate_read(g, self.try_current_fresh_now_ms()?)
+              .map(|()| {
+                window.served.set(window.served.get().max(g.read_ts));
+              })
           } else {
             Ok(())
           }
@@ -671,7 +673,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
   ) -> ShardResult<()> {
     let held_window = self.held_window(shard, epoch);
     let _clear_guard = held_window.as_deref().map(ReservePrefetchGuard);
-    let now_ms = self.try_current_now_ms()?;
+    let now_ms = self.try_current_fresh_now_ms()?;
     let window = self.window_for(shard, epoch, now_ms)?;
     let wall_now_ms = self.try_current_wall_ms()?;
     let max_ceiling_ms = wall_now_ms
@@ -700,7 +702,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
         actual: epoch,
       });
     }
-    held.check_active(self.try_current_now_ms()?)?;
+    held.check_active(self.try_current_cached_now_ms()?)?;
     Ok(held.read.served.get())
   }
 }
