@@ -189,18 +189,28 @@ pub fn run_topology(cfg: DaemonCfg) -> Result<()> {
   run_generic_topology(cfg)
 }
 
+/// Returns whether worker threads should use hard OS CPU pinning.
+///
+/// macOS exposes no exclusive CPU pinning syscall (`MacTopo::pin_current` returns
+/// `Unsupported`), so default auto-placement runs unpinned there, while an explicit
+/// `pin_cpu_li` keeps `pinned_os = true` so unsupported pinning fails explicitly.
+pub(crate) fn platform_pinned_os(cfg: &DaemonCfg) -> bool {
+  !cfg!(target_os = "macos") || !cfg.engine.shared.pin_cpu_li.is_empty()
+}
+
 pub(crate) fn run_generic_topology_with_modules_and_roles<M: ServerModuleSet>(
   cfg: DaemonCfg,
   modules: &M,
   roles: ResolvedRoles,
 ) -> Result<()> {
   let (_stop_close, stop_rx) = mpmc::null_async();
+  let pinned_os = platform_pinned_os(&cfg);
   generic::topology_until_with_roles(
     cfg,
     ModuleServiceMask::from_set(modules),
     roles,
     stop_rx,
-    true,
+    pinned_os,
   )
 }
 
@@ -208,7 +218,14 @@ pub(crate) fn run_generic_topology_with_modules_and_roles<M: ServerModuleSet>(
 pub fn run_generic_topology(cfg: DaemonCfg) -> Result<()> {
   let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])?;
   let (_stop_close, stop_rx) = mpmc::null_async();
-  generic::topology_until_with_roles(cfg, ModuleServiceMask::all_compiled(), roles, stop_rx, true)
+  let pinned_os = platform_pinned_os(&cfg);
+  generic::topology_until_with_roles(
+    cfg,
+    ModuleServiceMask::all_compiled(),
+    roles,
+    stop_rx,
+    pinned_os,
+  )
 }
 
 /// Boots non-SQL roles using an unpinned topology until `stop_rx` closes (for tests/dev tools).

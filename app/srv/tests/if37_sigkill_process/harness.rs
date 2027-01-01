@@ -2,7 +2,7 @@
 
 use core::time::Duration;
 use std::{
-  fs,
+  fs::{self, File},
   io::{Error as IoError, Read, Result as IoResult, Write},
   net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
   os::unix::net::UnixStream as StdUnixStream,
@@ -30,17 +30,28 @@ impl Drop for TempDirGuard {
   }
 }
 
-pub(super) struct ChildGuard(&'static str, Option<Child>);
+pub(super) struct ChildGuard(&'static str, Option<Child>, PathBuf);
 impl ChildGuard {
   pub(super) fn spawn(label: &'static str, conf_dir: &Path, roles: &str) -> Self {
+    let log_path = conf_dir.join("anydbd.log");
+    // `log_init` writes daemon errors to stdout, so keep both stdout and stderr
+    // in a per-child log file instead of discarding them to `Stdio::null()`.
+    let stdout = File::options()
+      .create(true)
+      .append(true)
+      .open(&log_path)
+      .unwrap_or_else(|e| panic!("open {label} log failed: {e}"));
+    let stderr = stdout
+      .try_clone()
+      .unwrap_or_else(|e| panic!("clone {label} log failed: {e}"));
     let child = Command::new(env!("CARGO_BIN_EXE_anydbd"))
       .args(["--conf-dir", &conf_dir.to_string_lossy(), "--roles", roles])
       .stdin(Stdio::null())
-      .stdout(Stdio::null())
-      .stderr(Stdio::inherit())
+      .stdout(Stdio::from(stdout))
+      .stderr(Stdio::from(stderr))
       .spawn()
       .unwrap_or_else(|e| panic!("spawn {label} failed: {e}"));
-    Self(label, Some(child))
+    Self(label, Some(child), log_path)
   }
 
   pub(super) fn kill_sigkill(&mut self) -> ExitStatus {
@@ -53,7 +64,8 @@ impl ChildGuard {
     if let Some(c) = self.1.as_mut()
       && let Ok(Some(st)) = c.try_wait()
     {
-      panic!("{} exited early: {st}", self.0);
+      let log = fs::read_to_string(&self.2).unwrap_or_default();
+      panic!("{} exited early: {st}\n{log}", self.0);
     }
   }
 }

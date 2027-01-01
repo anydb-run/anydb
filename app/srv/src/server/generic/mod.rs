@@ -333,5 +333,6 @@ pub(crate) fn topology_until_with_mask(
   stop_rx: MAsyncRx<mpmc::Null>,
 ) -> Result<()> {
   let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[])?;
-  topology_until_with_roles(cfg, mask, roles, stop_rx, true)
+  let pinned_os = crate::server::platform_pinned_os(&cfg);
+  topology_until_with_roles(cfg, mask, roles, stop_rx, pinned_os)
 }

@@ -214,7 +214,8 @@ pub(crate) fn topology_until_with_modules(
   stop_rx: MAsyncRx<mpmc::Null>,
 ) -> Result<()> {
   let roles = roles_for_module(&cfg, &module)?;
-  topology_until_impl(cfg, plugin_set, module, roles, stop_rx, true)
+  let pinned_os = crate::server::platform_pinned_os(&cfg);
+  topology_until_impl(cfg, plugin_set, module, roles, stop_rx, pinned_os)
 }
 
 pub(crate) fn topology_until_with_modules_and_roles(
@@ -224,7 +225,8 @@ pub(crate) fn topology_until_with_modules_and_roles(
   roles: ResolvedRoles,
   stop_rx: MAsyncRx<mpmc::Null>,
 ) -> Result<()> {
-  topology_until_impl(cfg, plugin_set, module, roles, stop_rx, true)
+  let pinned_os = crate::server::platform_pinned_os(&cfg);
+  topology_until_impl(cfg, plugin_set, module, roles, stop_rx, pinned_os)
 }
 
 pub(crate) fn topology_until_with_modules_unpinned(
