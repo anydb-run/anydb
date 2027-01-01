@@ -22,7 +22,7 @@ use anydb_spi_obj::ObjErr;
 use anydb_spi_obj::{ListPageReq, ObjKey, ObjStore, PutCond};
 #[cfg(all(feature = "role-obj", feature = "mail_send"))]
 use anydb_spi_type::{EngineId, TenantId};
-#[cfg(feature = "role-s3")]
+#[cfg(all(feature = "role-obj", feature = "mail_send", feature = "role-s3"))]
 use anydb_srv::server::node::spawn_s3_gateway;
 use anydb_srv::worker_deploy::WorkerDeployService;
 #[cfg(all(feature = "role-obj", feature = "mail_send"))]
@@ -107,7 +107,7 @@ fn deploy_body(name: &str) -> String {
   )
 }
 
-#[cfg(feature = "mail_send")]
+#[cfg(all(feature = "role-obj", feature = "mail_send"))]
 async fn verify_mail_and_worker_roundtrip<O: ObjStore + Clone + 'static>(
   kv: &MemKvStore,
   obj: O,

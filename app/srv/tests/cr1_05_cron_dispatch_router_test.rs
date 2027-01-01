@@ -492,6 +492,7 @@ impl CronMetaExt for CronJobMeta {
 
 #[cfg(feature = "worker_workerd")]
 mod workerd_e2e {
+  use core::error::Error;
   use std::rc::Rc;
 
   use anydb_base::TimeoutCeiling;

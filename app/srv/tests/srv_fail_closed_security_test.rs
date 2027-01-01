@@ -311,7 +311,7 @@ mod mail_cert_cdc_fail_closed_tests {
         if left > 0 {
           self.commit_fail_left.set(left - 1);
           let _ = self.inner.rollback().await;
-          return Err(KvErr::Timeout);
+          return Err(KvErr::LockTimeout);
         }
       }
       self.inner.commit(fences, dl).await
