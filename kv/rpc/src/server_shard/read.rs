@@ -112,7 +112,8 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
       {
         if self.mgr.try_claim_reserve_prefetch(&guard) {
           let ceiling_ms = self
-            .live_now_ms()
+            .mgr
+            .try_current_wall_ms()
             .ok()
             .and_then(|ms| ms.checked_add(READ_RESERVE_MS));
           if let Some(ceiling_ms) = ceiling_ms {

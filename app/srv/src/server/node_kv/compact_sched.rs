@@ -50,7 +50,8 @@ use crate::{
   role::{DEFAULT_COMPACT_BOTTOMMOST_LEVEL, DEFAULT_COMPACT_LEASE_TIMEOUT_MS},
 };
 const MIN_COORDINATOR_POLL_MS: u64 = 10;
-const IDLE_POLL_CAP_MS: u64 = 5_000;
+const ACTIVE_POLL_CAP_MS: u64 = 5_000;
+const IDLE_POLL_CAP_MS: u64 = 30_000;
 const COMPACTIONS_GC_MIN_AGE_MS: u64 = 300_000;
 const USAGE_REPORT_RETAIN_CNT: usize = 2;
 const USAGE_LIST_LIMIT: usize = 256;
@@ -659,8 +660,9 @@ async fn run_shard_compact_poller<O, D, C, F, Fut>(
   Fut: Future<Output = Result<Option<(CompactRoundReport, bool, bool)>>>,
 {
   let poll_dur = Duration::from_millis(policy.poll_ms);
-  let max_dur = Duration::from_millis(policy.poll_ms.max(IDLE_POLL_CAP_MS));
-  let mut idle_backoff = ExpBackoff::from_duration(poll_dur, max_dur).state();
+  let active_max_dur = Duration::from_millis(policy.poll_ms.max(ACTIVE_POLL_CAP_MS));
+  let idle_max_dur = Duration::from_millis(policy.poll_ms.max(IDLE_POLL_CAP_MS));
+  let mut idle_backoff = ExpBackoff::from_duration(poll_dur, idle_max_dur).state();
   let mut idle_shards: BTreeMap<ShardId, (IdleShardFingerprint, u64)> = BTreeMap::new();
   let mut last_gc_sweep_ms: BTreeMap<ShardId, u64> = BTreeMap::new();
   loop {
@@ -669,6 +671,7 @@ async fn run_shard_compact_poller<O, D, C, F, Fut>(
     last_gc_sweep_ms.retain(|shard_id, _| held_li.iter().any(|lease| lease.shard_id == *shard_id));
     let now_ms = now_wall_ms();
     let mut any_progressed = false;
+    let mut any_active = false;
     for lease in held_li {
       if stop.hit() {
         break;
@@ -689,6 +692,7 @@ async fn run_shard_compact_poller<O, D, C, F, Fut>(
           if gc_swept {
             last_gc_sweep_ms.insert(lease.shard_id, now_ms);
           }
+          any_active |= active_jobs;
           let progressed = report.reclaimed_jobs > 0
             || report.committed_jobs > 0
             || report.reconciled_reports > 0
@@ -719,6 +723,8 @@ async fn run_shard_compact_poller<O, D, C, F, Fut>(
     let wait_dur = if any_progressed {
       idle_backoff.reset();
       poll_dur
+    } else if any_active {
+      idle_backoff.next_equal_jitter().min(active_max_dur)
     } else {
       idle_backoff.next_equal_jitter()
     };

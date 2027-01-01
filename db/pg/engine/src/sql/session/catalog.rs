@@ -2,6 +2,7 @@
 
 use anydb_base::{DatabaseId, OrgId, tso_physical_ms};
 use anydb_spi_tenant::TenantPlaneSpi;
+use hio_exec::try_join;
 
 use super::*;
 use crate::{engine, engine::RoleId, sql::diag::internal};
@@ -40,15 +41,21 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
   ) -> PgResult<Rc<EmbedCatalog>> {
     let org_id = engine::OrgId::new(self.identity.auth.tenant_id.get());
     let db_id = DatabaseId::new(self.identity.auth.db_id.get());
-    pinned(|| self.engine.ensure_db_loaded(org_id, db_id, budget))
-      .await
-      .map_err(engine_diag)?;
     let db_list_refreshed = if self.engine.catalog.dir.borrow().org_dbs_loaded(org_id) {
+      pinned(|| self.engine.ensure_db_loaded(org_id, db_id, budget))
+        .await
+        .map_err(engine_diag)?;
       false
     } else {
-      pinned(|| self.engine.ensure_org_dbs_loaded(org_id, budget))
-        .await
-        .map_err(engine_diag)?
+      let (_, refreshed) = pinned(|| {
+        try_join(
+          self.engine.ensure_db_loaded(org_id, db_id, budget),
+          self.engine.ensure_org_dbs_loaded(org_id, budget),
+        )
+      })
+      .await
+      .map_err(engine_diag)?;
+      refreshed
     };
     let epoch = self.engine.db_epoch(org_id, db_id);
     let org_epoch = self.engine.sys_org_epoch();

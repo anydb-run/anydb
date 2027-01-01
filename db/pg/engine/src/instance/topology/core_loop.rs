@@ -299,6 +299,12 @@ fn record_published_invalidation(
   key: InvalidationKey,
   ts: u64,
 ) {
+  // `invalidation.rs` skips `note_control_ts` + `report_applied_control_ts` for
+  // `NodeLease`, so tracking it as a broadcast dispatch would permanently trap
+  // unsubscribed worker cores below `last_dispatched_ts`.
+  if matches!(key, InvalidationKey::NodeLease) {
+    return;
+  }
   let mut coord = coordinator.borrow_mut();
   if let Some(org_id) = key.routing_org_id() {
     coord.advance_filtered_org_watermark(org_id, ts);

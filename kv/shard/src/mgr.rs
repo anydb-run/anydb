@@ -228,6 +228,16 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
       .map_err(|_| ShardErr::InvalidCfg(Box::from("active hio executor clock required")))
   }
 
+  /// Returns the live Unix epoch millisecond timestamp in the wall-clock domain, or the
+  /// explicit test clock when configured via [`Self::with_clock_ms`].
+  pub fn try_current_wall_ms(&self) -> ShardResult<u64> {
+    if let Some(clock) = &self.clock_ms {
+      return Ok(clock.get());
+    }
+    hio_exec::try_wall_clock_ms()
+      .map_err(|_| ShardErr::InvalidCfg(Box::from("active hio executor wall clock required")))
+  }
+
   pub(crate) fn commit_held_shard(
     &self,
     shard_id: ShardId,

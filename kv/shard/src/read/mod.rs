@@ -637,8 +637,8 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
       .physical_ms
       .checked_add(READ_RESERVE_MS)
       .ok_or_else(|| window.invalid("read ceiling overflow"))?;
-    let now_ms = self.try_current_now_ms()?;
-    let target_ms = now_ms
+    let wall_now_ms = self.try_current_wall_ms()?;
+    let target_ms = wall_now_ms
       .checked_add(READ_RESERVE_MS)
       .ok_or_else(|| window.invalid("read ceiling overflow"))?;
     let capped = HlcTs::new(target_ms, 0);
@@ -669,7 +669,8 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     let _clear_guard = held_window.as_deref().map(ReservePrefetchGuard);
     let now_ms = self.try_current_now_ms()?;
     let window = self.window_for(shard, epoch, now_ms)?;
-    let max_ceiling_ms = now_ms
+    let wall_now_ms = self.try_current_wall_ms()?;
+    let max_ceiling_ms = wall_now_ms
       .checked_add(READ_RESERVE_MS)
       .ok_or_else(|| window.invalid("read ceiling overflow"))?;
     if ceiling_ms > max_ceiling_ms {

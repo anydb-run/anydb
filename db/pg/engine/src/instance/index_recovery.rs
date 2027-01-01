@@ -18,9 +18,9 @@ use hio_sync::AbortToken;
 use crate::engine::EngineCtx;
 
 /// Initial pause between scans when the previous pass found no resumable job.
-const RECOVERY_IDLE_MIN_MS: u64 = 5_000;
+const RECOVERY_IDLE_MIN_MS: u64 = 15_000;
 /// Upper bound of the idle scan backoff.
-const RECOVERY_IDLE_MAX_MS: u64 = 10_000;
+const RECOVERY_IDLE_MAX_MS: u64 = 30_000;
 /// Deadline of one queue scan; a started job runs under its own abort, lease
 /// renewal and per-RPC timeout instead of this budget.
 const RECOVERY_SCAN_BUDGET_MS: u64 = 5_000;

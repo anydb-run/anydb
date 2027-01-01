@@ -12,6 +12,7 @@ use anydb_spi_tenant::{TenantMeta, TenantPlaneSpi};
 use anydb_spi_type::{
   DatabaseId as AnydbSpiTypeDatabaseId, EngineId, RowScratch, SchemaId, TenantId,
 };
+use hio_exec::try_join;
 use hipstr::LocalHipStr;
 use ihash::HashMap;
 
@@ -175,30 +176,65 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
       .await?;
     let read_tso = anydb_cdc::hlc_to_tso(txn.start_ts().get()).unwrap_or(Tso::ZERO);
     let dirty = self.inval.org_cache.borrow().is_tenant_meta_dirty(org_id);
-    let org_meta = if !dirty && let Some(cached) = plane.cached_tenant(tenant_id) {
-      Some(cached)
-    } else {
-      let loaded = TenantRow::get(
-        &txn,
-        &TenantRowKey {
-          tenant_id: tenant_id.get(),
-        },
-      )
-      .await?
-      .map(tenant_meta_from_row);
+    let cached_meta = (!dirty).then(|| plane.cached_tenant(tenant_id)).flatten();
+    let need_tenant_fetch = cached_meta.is_none();
+    let load_tenant = async {
+      if let Some(cached) = cached_meta {
+        Ok::<_, RuntimeError>(Some(cached))
+      } else {
+        Ok(
+          TenantRow::get(
+            &txn,
+            &TenantRowKey {
+              tenant_id: tenant_id.get(),
+            },
+          )
+          .await?
+          .map(tenant_meta_from_row),
+        )
+      }
+    };
+    // Run the tenant metadata point read and all five `_sys` scans concurrently
+    // on the same read-only snapshot so cold org loads finish in one roundtrip.
+    let ((org_meta, principal_li, pg_li), (raw_member_li, raw_grant_li, cred_li)) = match try_join(
+      async {
+        let ((org_meta, principal_li), pg_li) = try_join(
+          try_join(
+            load_tenant,
+            scan_tenant_table::<PrincipalRow, _>(&txn, tenant_id),
+          ),
+          scan_tenant_table::<PrincipalPgRow, _>(&txn, tenant_id),
+        )
+        .await?;
+        Ok::<_, RuntimeError>((org_meta, principal_li, pg_li))
+      },
+      async {
+        let ((raw_member_li, raw_grant_li), cred_li) = try_join(
+          try_join(
+            scan_tenant_table::<anydb_rel_sys::PrincipalMemberRow, _>(&txn, tenant_id),
+            scan_tenant_table::<GrantRow, _>(&txn, tenant_id),
+          ),
+          scan_tenant_table::<CredentialRow, _>(&txn, tenant_id),
+        )
+        .await?;
+        Ok::<_, RuntimeError>((raw_member_li, raw_grant_li, cred_li))
+      },
+    )
+    .await
+    {
+      Ok(loaded) => loaded,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
+    if need_tenant_fetch {
       self
         .inval
         .org_cache
         .borrow_mut()
         .mark_tenant_meta_clean(org_id);
-      loaded
-    };
-    let principal_li = scan_tenant_table::<PrincipalRow, _>(&txn, tenant_id).await?;
-    let pg_li = scan_tenant_table::<PrincipalPgRow, _>(&txn, tenant_id).await?;
-    let raw_member_li =
-      scan_tenant_table::<anydb_rel_sys::PrincipalMemberRow, _>(&txn, tenant_id).await?;
-    let raw_grant_li = scan_tenant_table::<GrantRow, _>(&txn, tenant_id).await?;
-    let cred_li = scan_tenant_table::<CredentialRow, _>(&txn, tenant_id).await?;
+    }
     let _ = txn.rollback().await;
 
     let pg_map: HashMap<u64, &PrincipalPgRow> =
@@ -371,20 +407,28 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
     let mut latest: Option<Rc<PgDbAuth>> = None;
     for _ in 0..AUTH_RELOAD_RETRY {
       let observed = self.inval.org_cache.borrow().observe_pg(org_id, 0);
-      let (meta_opt, read_ts) = match target {
+      let ((meta_opt, read_ts), acl_obj) = match target {
         DbLookupKey::Name(name) => {
-          self
+          let pair = self
             .catalog
             .kv
             .get_database_by_name_with_ts(org_id, name, budget)
-            .await?
+            .await?;
+          let acl_obj = if let Some(ref meta) = pair.0 {
+            let acl_key = db_obj_acl_meta_key(org_id, meta.db_id);
+            self.catalog.kv.get_meta_object(acl_key, budget).await?
+          } else {
+            None
+          };
+          (pair, acl_obj)
         }
         DbLookupKey::Id(db_id) => {
-          self
-            .catalog
-            .kv
-            .get_database_with_ts(org_id, db_id, budget)
-            .await?
+          let acl_key = db_obj_acl_meta_key(org_id, db_id);
+          try_join(
+            self.catalog.kv.get_database_with_ts(org_id, db_id, budget),
+            self.catalog.kv.get_meta_object(acl_key, budget),
+          )
+          .await?
         }
       };
       let Some(meta) = meta_opt else {
@@ -398,8 +442,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
         latest = None;
         continue;
       }
-      let acl_key = db_obj_acl_meta_key(org_id, meta.db_id);
-      let grant_li = match self.catalog.kv.get_meta_object(acl_key, budget).await? {
+      let grant_li = match acl_obj {
         Some(obj) => decode_db_obj_acl_payload(&obj)?,
         None => Vec::new(),
       };
@@ -425,15 +468,29 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> RuntimeResult<Option<(RoleId, LocalHipStr<'static>)>> {
-    let scoped = self
-      .resolve_one_role_default(org_id, role_id, Some(db_id), budget)
-      .await?;
-    if scoped.target.is_some() && scoped.search_path.is_some() {
-      return Ok(scoped.target);
+    let cur_gen = self.catalog.acl.borrow().role_default_gen(org_id);
+    if let Some(cached) =
+      self
+        .inval
+        .org_cache
+        .borrow_mut()
+        .get_pg_role_default(org_id, role_id, Some(db_id), cur_gen)
+      && cached.setting.target.is_some()
+      && cached.setting.search_path.is_some()
+    {
+      self.catalog.acl.borrow_mut().sync_role_setting(
+        org_id,
+        role_id,
+        Some(db_id),
+        cached.setting.clone(),
+      );
+      return Ok(cached.setting.target.clone());
     }
-    let global = self
-      .resolve_one_role_default(org_id, role_id, None, budget)
-      .await?;
+    let (scoped, global) = try_join(
+      self.resolve_one_role_default(org_id, role_id, Some(db_id), budget),
+      self.resolve_one_role_default(org_id, role_id, None, budget),
+    )
+    .await?;
     Ok(scoped.target.or(global.target))
   }
 

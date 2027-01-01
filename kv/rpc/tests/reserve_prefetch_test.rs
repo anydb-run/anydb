@@ -20,9 +20,13 @@ use core::{
   task::Poll,
   time::Duration,
 };
-use std::{fs, path::PathBuf, rc::Rc};
+use std::{
+  fs,
+  path::{Path, PathBuf},
+  rc::Rc,
+};
 
-use anydb_cache_hybrid::HybridCache;
+use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_cluster_route::ClusterRouter;
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView, single_endpoint_set};
 use anydb_kv_rpc::{
@@ -30,8 +34,8 @@ use anydb_kv_rpc::{
   KvRpcServer, KvTxnGetLeasedReq, ShardKvStore,
 };
 use anydb_kv_shard::{
-  CoverageMember, MemberSafeReport, READ_RESERVE_MS, READ_RESERVE_PREFETCH_LEAD_MS, ReadGuardState,
-  ShardErr, ShardLeaseClient, ShardMgr,
+  CoverageMember, HotCfg, MemberSafeReport, READ_RESERVE_MS, READ_RESERVE_PREFETCH_LEAD_MS,
+  ReadGuardState, ShardErr, ShardLeaseClient, ShardMgr,
 };
 use anydb_mock_cluster::MemConsensusCluster;
 use anydb_mock_obj::MemObjStore;
@@ -43,10 +47,12 @@ use anydb_spi_obj::{
 use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId};
 use cluster::{AutoPumpDriver, SharedWallClock};
 use dir::next_test_dir;
-use hio::{JoinHandle, PlatDriver, current_net_core, spawn_local, yield_now};
+use hio::{JoinHandle, PlatDriver, buf::io_align, current_net_core, spawn_local, yield_now};
+use hio_cache::RegionCfg;
+use hio_exec::sleep;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::{CallBudget, RpcClient};
-use hlc_clock::{HlcClock, HlcTs};
+use hlc_clock::{DEFAULT_MAX_DRIFT_MS, HlcClock, HlcTs};
 use net::loopback;
 use roster::install_test_roster;
 use shard::make_shard_mgr;
@@ -580,5 +586,197 @@ async fn batch_get_unpinned_fast_reads_multi_shard_snapshot_without_lease() -> T
     .await
     .unwrap_err();
   assert_eq!(err, KvRpcErr::SnapshotTooOld);
+  Ok(())
+}
+
+async fn make_live_mgr(
+  dir: &Path,
+  node_id: u64,
+  obj: PrefetchObjStore,
+) -> TestResult<Rc<ShardMgr<PrefetchObjStore, PlatDriver>>> {
+  let driver = hio::try_current_driver().ok_or("active hio driver")?;
+  let cache_dir = dir.join(format!("live-cache-n{node_id}"));
+  let disk = open_region_cache(
+    driver,
+    RegionCfg::new(&cache_dir, 2, (4 * io_align() as u64).max(256 * 1024)),
+  )
+  .await?;
+  let cache = HybridCache::new(512 * 1024, disk);
+  Ok(Rc::new(ShardMgr::new(
+    NodeId(node_id),
+    1_000_000,
+    obj,
+    cache,
+    HotCfg::default(),
+  )?))
+}
+
+#[hio::test]
+async fn sys_wall_clock_reserves_full_window_and_prefetches_without_clock_override() -> TestResult {
+  let dir = TempDir(next_test_dir("sys-wall-clock"));
+  let obj = PrefetchObjStore::default();
+  let cluster = MemConsensusCluster::new(&[NodeId(1), NodeId(2), NodeId(3)]);
+  let drv2 = AutoPumpDriver {
+    cluster: cluster.clone(),
+    inner: cluster
+      .driver(NodeId(2))
+      .ok_or("missing consensus peer 2")?,
+  };
+  let mgr1 = make_live_mgr(&dir.0, 1, obj.clone()).await?;
+  let mgr2 = make_live_mgr(&dir.0, 2, obj.clone()).await?;
+  let mono_ms = mgr2.try_current_now_ms()?;
+  let wall_ms = mgr2.try_current_wall_ms()?;
+  assert!(
+    wall_ms > mono_ms + 1_000_000_000,
+    "expected Unix wall clock ({wall_ms}) far above monotonic clock ({mono_ms})"
+  );
+
+  let mut lc2: LeaseCli = ShardLeaseClient::new(Rc::clone(&mgr2), drv2);
+  let grant2 = lc2.acquire(SHARD).await?;
+  install_test_roster(&mgr2, SHARD, grant2.epoch, &[1, 2]).await;
+
+  let bind = |id| {
+    PlainEndpoint::bind(
+      current_net_core(),
+      loopback(),
+      PlainCfg::new(DcidRoute::new(0, id)).with_mode(PlainMode::Crc32c),
+    )
+  };
+  let ep2 = bind(31)?;
+  let addr2 = ep2.local_addr()?;
+
+  let mut topo = TopoView::default();
+  for (id, addr) in [(NodeId(1), loopback()), (NodeId(2), addr2)] {
+    topo.join_member(
+      id,
+      1,
+      single_endpoint_set(addr, NetClass::Private, PlaneMask::ALL)?,
+      NodeRoleMask::DATA,
+      DeadlineMs(id.0),
+    )?;
+    topo.activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(id.0 + 10))?;
+  }
+  topo.set_shard_override_at_ver(
+    grant2.shard,
+    OwnerOverride {
+      owner: NodeId(2),
+      epoch: grant2.epoch,
+      expire_ms: None,
+      reason: OverrideReason::Failover,
+    },
+    topo.ver(),
+  )?;
+
+  let store2 = ShardKvStore::try_new(Rc::clone(&mgr2))?;
+  let srv2 = KvRpcServer::new(ep2, store2);
+  let srv_task = spawn_local(async move {
+    let _ = srv2.serve().await;
+  });
+
+  let store1 = ShardKvStore::try_new(Rc::clone(&mgr1))?;
+  let client = KvRpcClient::new(
+    ClusterRouter::new(NodeId(1), 1, topo)?,
+    store1,
+    Duration::from_secs(2),
+    1,
+  );
+  let cli_ep = bind(32)?;
+  client.add_peer(NodeId(2), RpcClient::new(cli_ep.connect(addr2).await?));
+
+  client
+    .put(b"k".to_vec(), b"v1".to_vec(), mgr2.try_current_now_ms()?)
+    .await?;
+
+  let sys_clock = HlcClock::system(DEFAULT_MAX_DRIFT_MS)?;
+  let snap1 = sys_clock.now()?;
+  let target = client.route_shard(SHARD, mgr2.try_current_now_ms()?)?;
+  let budget = CallBudget::from_timeout(Duration::from_secs(2));
+  let member = KvCoverageMember {
+    node_id: 1,
+    core_id: 0,
+    keyspace_id: 0,
+  };
+  let _lease1 = client
+    .reader_register_shard_with_budget(
+      target,
+      KvReaderRegReq {
+        wire_ver: KV_WIRE_VERSION,
+        shard_id: SHARD.0,
+        epoch: Some(grant2.epoch.0),
+        reader_id: 1,
+        member,
+        read_ms: snap1.physical_ms,
+        read_log: snap1.logical,
+        ttl_ms: READER_TTL_MS,
+      },
+      budget,
+      mgr2.try_current_now_ms()?,
+    )
+    .await?;
+  assert_eq!(obj.gate.ceiling_puts.get(), 1);
+
+  let guard_key = ObjKey::parse("shard/0/read.guard")?;
+  let ceiling1 = guard_ceiling_ms(&obj.get(&guard_key).await?.data)?;
+  assert!(
+    ceiling1 >= snap1.physical_ms + READ_RESERVE_MS - 50,
+    "expected full ~400ms reservation from wall clock, got {}ms",
+    ceiling1.saturating_sub(snap1.physical_ms)
+  );
+
+  // Subsequent reads within [snap1, ceiling1] hit the cached ceiling with 0 guard puts.
+  let snap_cached = HlcTs::new(snap1.physical_ms + 50, 0);
+  let g_cached = mgr2.admit_read(SHARD, grant2.epoch, snap_cached, mgr2.try_current_now_ms()?)?;
+  assert!(mgr2.try_reserve_read_cached(&g_cached)?);
+  assert_eq!(obj.gate.ceiling_puts.get(), 1);
+  drop(g_cached);
+
+  // After advancing wall time, a cached read inside the lead window triggers prefetch.
+  sleep(Duration::from_millis(25)).await;
+  let snap_lead = HlcTs::new(ceiling1 - READ_RESERVE_PREFETCH_LEAD_MS + 10, 0);
+  let lease2 = client
+    .reader_register_shard_with_budget(
+      target,
+      KvReaderRegReq {
+        wire_ver: KV_WIRE_VERSION,
+        shard_id: SHARD.0,
+        epoch: Some(grant2.epoch.0),
+        reader_id: 2,
+        member,
+        read_ms: snap_lead.physical_ms,
+        read_log: snap_lead.logical,
+        ttl_ms: READER_TTL_MS,
+      },
+      budget,
+      mgr2.try_current_now_ms()?,
+    )
+    .await?;
+  let got = client
+    .txn_get_leased_with_budget(
+      target,
+      KvTxnGetLeasedReq {
+        wire_ver: KV_WIRE_VERSION,
+        lease: lease2,
+        key: b"k".to_vec(),
+      },
+      budget,
+    )
+    .await?;
+  assert!(got.found);
+  assert_eq!(got.val, b"v1");
+
+  for _ in 0..16 {
+    if obj.gate.ceiling_puts.get() >= 2 {
+      break;
+    }
+    yield_now().await;
+  }
+  assert_eq!(obj.gate.ceiling_puts.get(), 2);
+  let ceiling2 = guard_ceiling_ms(&obj.get(&guard_key).await?.data)?;
+  assert!(
+    ceiling2 > ceiling1,
+    "expected background prefetch to advance wall-clock ceiling ({ceiling2} > {ceiling1})"
+  );
+
+  srv_task.abort();
   Ok(())
 }

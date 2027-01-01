@@ -60,7 +60,7 @@ use crate::{
 
 const BASE_RETRY_BACKOFF_MS: u64 = 100;
 const MAX_RETRY_BACKOFF_MS: u64 = 500;
-const LONG_POLL_WAIT_MS: u64 = 500;
+const LONG_POLL_WAIT_MS: u64 = 2_000;
 const PEER_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 fn self_incarnation_from_snap(snap: &TopoSnapshot, self_node: NodeId) -> Option<u64> {
