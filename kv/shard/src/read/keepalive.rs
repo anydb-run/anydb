@@ -1,5 +1,7 @@
 //! Demand-driven keepalive state machine for unregistered snapshot read ceilings.
 
+use anydb_spi_cache::BlockCache;
+use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{Epoch, HlcTs, ShardId};
 
 use super::{LATEST, READ_RESERVE_MS, READ_RESERVE_PREFETCH_LEAD_MS, ReadGuard};
@@ -62,7 +64,9 @@ impl<O, D, C> ShardMgr<O, D, C> {
       window.keepalive_running.set(false);
     }
   }
+}
 
+impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
   /// Computes the next step for the unregistered keepalive loop on `(shard, epoch)`.
   ///
   /// Window activity and idle expiration are checked in the monotonic `now_ms` domain,
