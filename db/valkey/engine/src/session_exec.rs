@@ -261,6 +261,7 @@ pub(crate) fn post_commit_tx(
 
 impl Session {
   /// Executes one decoded command with connection-scoped state and pre-resolved routing.
+  #[inline(never)]
   pub(crate) async fn execute_into_with<K: KvStore>(
     &mut self,
     store: &K,
@@ -457,7 +458,7 @@ impl Session {
         cpu: &mut io.usage.lua_cpu_ns,
         limits: io.tx_limits,
       };
-      let handled = tx::dispatch(self, io.tx, store, &mut dispatch_ctx).await;
+      let handled = hio::cold_pin(|| tx::dispatch(self, io.tx, store, &mut dispatch_ctx)).await;
       if !matches!(handled, Ok(false)) {
         *io.batch_now = None;
       }
@@ -500,7 +501,7 @@ impl Session {
         } else {
           0
         };
-        let res = cmd::server::run(self, store, id, args, now).await;
+        let res = hio::cold_pin(|| cmd::server::run(self, store, id, args, now)).await;
         *batch_now = None;
         res?
       }
@@ -528,7 +529,9 @@ impl Session {
         return Ok(());
       }
       CmdId::FlushDb => {
-        let res = storage::flush::exec_flush_db_session(store, self, args, None, abort).await;
+        let res =
+          hio::cold_pin(|| storage::flush::exec_flush_db_session(store, self, args, None, abort))
+            .await;
         *batch_now = None;
         let reply = res?;
         if let Some(handle) = tracking {
@@ -560,8 +563,10 @@ impl Session {
           }
           Ok(())
         };
-        let res =
-          storage::stream_read::exec_stream_read_blocking(&sr_ctx, access_fn, args, abort).await;
+        let res = hio::cold_pin(|| {
+          storage::stream_read::exec_stream_read_blocking(&sr_ctx, access_fn, args, abort)
+        })
+        .await;
         *batch_now = None;
         match res? {
           storage::stream_read::StreamWaitOutcome::Reply(reply) => {
@@ -590,9 +595,8 @@ impl Session {
         };
         let now = resolve_now(batch_now);
         let batch = Batch::begin(store, head, now).await?;
-        let res = batch
-          .key_scan_cmd(&self.access, scan_cmd, args, abort, cursors)
-          .await;
+        let res =
+          hio::cold_pin(|| batch.key_scan_cmd(&self.access, scan_cmd, args, abort, cursors)).await;
         *batch_now = None;
         batch.finish(false).await?;
         res?
@@ -616,7 +620,7 @@ impl Session {
         if !self.access.script {
           return Err(Failure::Command("NOPERM script access denied"));
         }
-        let res = script::manage(self, id, &args[1..], abort, cpu).await;
+        let res = hio::cold_pin(|| script::manage(self, id, &args[1..], abort, cpu)).await;
         *batch_now = None;
         res?
       }
@@ -632,7 +636,8 @@ impl Session {
         if !self.access.script {
           return Err(Failure::Command("NOPERM script access denied"));
         }
-        let res = script::manage_function(self, store, id, &args[1..], abort, cpu).await;
+        let res =
+          hio::cold_pin(|| script::manage_function(self, store, id, &args[1..], abort, cpu)).await;
         *batch_now = None;
         res?
       }
@@ -667,7 +672,7 @@ impl Session {
           client_id,
           abort,
         };
-        let res = blocking::run_blocking(store, &call, bcmd, args).await;
+        let res = hio::cold_pin(|| blocking::run_blocking(store, &call, bcmd, args)).await;
         *batch_now = None;
         let reply = res?;
         if !matches!(reply, Reply::Null | Reply::NullBulk | Reply::NullArray)
@@ -690,7 +695,9 @@ impl Session {
         }
         let now = resolve_now(batch_now);
         let mut batch = Batch::begin(store, head, now).await?;
-        let result = meter::cpu_time(script::run(self, &mut batch, id, args, abort), cpu).await;
+        let result =
+          hio::cold_pin(|| meter::cpu_time(script::run(self, &mut batch, id, args, abort), cpu))
+            .await;
         *batch_now = None;
         let reply = finish_batch(batch, result, sink, self.version).await?;
         if let Some(handle) = tracking {
@@ -704,9 +711,8 @@ impl Session {
       _ => {
         let now = resolve_now(batch_now);
         let mut batch = Batch::begin(store, head, now).await?;
-        let result = batch
-          .run_cmd(&self.access, resolved.desc, args, abort)
-          .await;
+        let result =
+          hio::cold_pin(|| batch.run_cmd(&self.access, resolved.desc, args, abort)).await;
         let reply = finish_batch(batch, result, sink, self.version).await?;
         if id == CmdId::Xadd
           && let Some(first) = args.first()

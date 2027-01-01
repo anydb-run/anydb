@@ -481,7 +481,16 @@ mod kv_idle {
 
       // Active reader pin clamps proof.floor below dirty_until_ms; dirty_until_ms must survive.
       let guard = mgr.admit_read(shard_id, epoch, HlcTs::new(500_000, 0), clock.get())?;
-      clock.set(clock.get() + 700_000);
+      clock.set(clock.get() + 60_000);
+      let _ = drive_safepoint_round_with_step(
+        &mgr,
+        &kv,
+        SafepointFloorMode::PureKvFallback,
+        clock.get(),
+        60_000,
+      )
+      .await?;
+      clock.set(clock.get() + 640_000);
       let _ = drive_safepoint_round_with_step(
         &mgr,
         &kv,

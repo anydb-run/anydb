@@ -298,24 +298,6 @@ pub(super) struct BootstrapPhaseArgs<'a> {
   pub(super) s3_handoff: Option<&'a S3Handoff>,
 }
 
-/// Returns whether any `ANYDB_INIT_*` password variable requests env-driven bootstrap.
-#[cfg(any(
-  feature = "role-kv",
-  feature = "role-sql",
-  feature = "role-s3",
-  feature = "role-compact",
-  feature = "role-cron",
-  feature = "role-worker",
-  feature = "dns",
-  feature = "mail_send"
-))]
-fn bootstrap_env_configured() -> bool {
-  use std::env::var_os;
-
-  let set = |k| var_os(k).is_some_and(|v| !v.is_empty());
-  set("ANYDB_INIT_PASSWORD_FILE") || set("ANYDB_INIT_PASSWORD") || set("ANYDB_INIT_ADMIN_PASSWORD")
-}
-
 /// Runs the core-0 bootstrap / sibling-wait phase in an isolated heap frame.
 #[inline(never)]
 pub(super) fn run_bootstrap_phase<'a>(
@@ -364,13 +346,13 @@ pub(super) fn run_bootstrap_phase<'a>(
             feature = "mail_send"
           ))]
           needs_bootstrap: cfg.admin_uds.is_some()
+            || roles.kv
             || roles.sql
             || roles.s3
             || roles.worker
             || roles.cron
             || roles.dns
-            || roles.mail
-            || (roles.kv && (cfg.node.consensus_peer_li.is_empty() || bootstrap_env_configured())),
+            || roles.mail,
         },
       )
       .await

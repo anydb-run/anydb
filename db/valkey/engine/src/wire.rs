@@ -503,7 +503,7 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
           client: &mut client,
           out: &mut out,
         };
-        if control(ctx, &mut target, &cmd, auth_class, policy)
+        if hio::cold_pin(|| control(ctx, &mut target, &cmd, auth_class, policy))
           .await
           .is_err()
         {
@@ -543,6 +543,46 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
   }
 }
 
+#[inline(never)]
+fn spawn_conn<P, K, A, S>(
+  stream: TcpStream,
+  tls: bool,
+  accept: &Rc<A>,
+  ctx: &Rc<ConnCtx<P, K>>,
+  permit: hio_sync::OwnedSemaphorePermit,
+  abort: &AbortToken,
+) -> hio::IoResult<()>
+where
+  P: TenantPlaneSpi + 'static,
+  K: KvStore + Clone + 'static,
+  A: Acceptor<S> + 'static,
+  S: AsyncReadRent + AsyncWriteRent + 'static,
+{
+  use hio::cold_pin;
+
+  let accept = Rc::clone(accept);
+  let ctx = Rc::clone(ctx);
+  let task_abort = abort.clone();
+  try_spawn_local(cold_pin(move || async move {
+    let _permit = permit;
+    let transport = match select(
+      cold_pin(|| accept.accept(stream, tls)),
+      task_abort.aborted(),
+    )
+    .await
+    {
+      Either::Left(Ok(stream)) => stream,
+      Either::Left(Err(_)) | Either::Right(()) => return,
+    };
+    let _ = select(
+      cold_pin(|| connection(&ctx, transport, tls)),
+      task_abort.aborted(),
+    )
+    .await;
+  }))?;
+  Ok(())
+}
+
 async fn accept_loop<P, K, A, S>(
   listener: TcpListener,
   tls: bool,
@@ -573,17 +613,7 @@ where
       drop(stream);
       continue;
     };
-    let accept = Rc::clone(&accept);
-    let ctx = Rc::clone(&ctx);
-    let task_abort = abort.clone();
-    try_spawn_local(async move {
-      let _permit = permit;
-      let transport = match select(accept.accept(stream, tls), task_abort.aborted()).await {
-        Either::Left(Ok(stream)) => stream,
-        Either::Left(Err(_)) | Either::Right(()) => return,
-      };
-      let _ = select(connection(&ctx, transport, tls), task_abort.aborted()).await;
-    })?;
+    spawn_conn(stream, tls, &accept, &ctx, permit, &abort)?;
   }
 }
 

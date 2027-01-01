@@ -115,14 +115,14 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + 'static> MailSmtpPr
       ServerRole::Inbound25 => {
         select(
           abort.aborted(),
-          self.smtp.serve_inbound_conn(tcp, peer, srv, srv),
+          cold_pin(|| self.smtp.serve_inbound_conn(tcp, peer, srv, srv)),
         )
         .await
       }
       _ => {
         select(
           abort.aborted(),
-          self.smtp.serve_submit_conn(tcp, peer, srv, srv),
+          cold_pin(|| self.smtp.serve_submit_conn(tcp, peer, srv, srv)),
         )
         .await
       }
@@ -505,6 +505,54 @@ struct MailPortSpawn<'a, B: KvStore + CdcSource + Clone + 'static, O: ObjStore> 
   with_reclaim: bool,
 }
 
+#[inline(never)]
+fn spawn_adopted_mail_server<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + 'static>(
+  adopted_listener: TcpListener,
+  proto: MailSmtpProtocol<B, O>,
+  gate: Option<DrainGate>,
+  stop: Shutdown,
+) -> (JoinHandle<Result<()>>, Option<AbortOnDrop>) {
+  let serve_abort = AbortSource::new();
+  let serve_tok = serve_abort.token();
+  let admission = Rc::new(AdoptedMailAdmission {
+    max_active_sessions: MAX_ACTIVE_MAIL_SESSIONS,
+    gate,
+    active_cnt: Rc::new(Cell::new(0)),
+  });
+  let proto = Rc::new(proto);
+  let handle = spawn_local(cold_pin(move || async move {
+    cold_pin(move || {
+      serve_adopted_mail_listener(adopted_listener, proto, admission, stop, serve_tok)
+    })
+    .await
+  }));
+  (handle, Some(AbortOnDrop(serve_abort)))
+}
+
+#[inline(never)]
+fn spawn_mail_core_server<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + 'static>(
+  listener: NetListener,
+  proto: MailSmtpProtocol<B, O>,
+  gate: Option<DrainGate>,
+  stop: Shutdown,
+  port: u16,
+) -> Result<(JoinHandle<Result<()>>, Option<AbortOnDrop>)> {
+  let hook = MailSmtpHook {
+    max_active_sessions: MAX_ACTIVE_MAIL_SESSIONS,
+    gate,
+    guard_map: RefCell::new(HashMap::new()),
+    active_cnt: Cell::new(0),
+  };
+  let core_srv = CoreServer::build(listener, proto, hook, CoreCfg::default(), stop)
+    .map_err(|err| Error::Invalid(format!("smtp port {port} server init failed: {err}")))?;
+  let handle = spawn_local(cold_pin(move || async move {
+    cold_pin(move || core_srv.run())
+      .await
+      .map_err(|err| Error::Invalid(format!("smtp port {port} serve failed: {err}")))
+  }));
+  Ok((handle, None))
+}
+
 fn spawn_mail_port_with_gate<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + 'static>(
   req: MailPortSpawn<'_, B, O>,
 ) -> Result<JoinHandle<Result<()>>> {
@@ -557,38 +605,12 @@ fn spawn_mail_port_with_gate<B: KvStore + CdcSource + Clone + 'static, O: ObjSto
     Some(std_listener) => {
       let adopted_listener = TcpListener::from_std(core.clone(), std_listener)
         .map_err(|err| Error::Invalid(format!("smtp adopt port {port} failed: {err}")))?;
-      let serve_abort = AbortSource::new();
-      let serve_stop = req.stop.clone();
-      let serve_tok = serve_abort.token();
-      let admission = Rc::new(AdoptedMailAdmission {
-        max_active_sessions: MAX_ACTIVE_MAIL_SESSIONS,
-        gate: req.gate,
-        active_cnt: Rc::new(Cell::new(0)),
-      });
-      let proto = Rc::new(proto);
-      let handle = spawn_local(cold_pin(move || async move {
-        serve_adopted_mail_listener(adopted_listener, proto, admission, serve_stop, serve_tok).await
-      }));
-      (handle, Some(AbortOnDrop(serve_abort)))
+      spawn_adopted_mail_server(adopted_listener, proto, req.gate, req.stop.clone())
     }
     None => {
       let listener = NetListener::bind_tcp(core, req.addr, ListenerCfg::default())
         .map_err(|err| Error::Invalid(format!("smtp bind port {port} failed: {err}")))?;
-      let hook = MailSmtpHook {
-        max_active_sessions: MAX_ACTIVE_MAIL_SESSIONS,
-        gate: req.gate,
-        guard_map: RefCell::new(HashMap::new()),
-        active_cnt: Cell::new(0),
-      };
-      let core_srv = CoreServer::build(listener, proto, hook, CoreCfg::default(), req.stop.clone())
-        .map_err(|err| Error::Invalid(format!("smtp port {port} server init failed: {err}")))?;
-      let handle = spawn_local(cold_pin(move || async move {
-        core_srv
-          .run()
-          .await
-          .map_err(|err| Error::Invalid(format!("smtp port {port} serve failed: {err}")))
-      }));
-      (handle, None)
+      spawn_mail_core_server(listener, proto, req.gate, req.stop.clone(), port)?
     }
   };
   Ok(spawn_local(async move {
