@@ -20,7 +20,7 @@ use anydb_usage::{
   UsageTarget, settleable_hour_from_ms,
 };
 use hio_chan::{LocalRx, LocalTx, mpsc};
-use hio_exec::{Either, JoinHandle, select, sleep, timeout};
+use hio_exec::{Either, JoinHandle, cold_pin, select, sleep, timeout};
 use hio_sync::{AbortSource, AbortToken};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
@@ -364,11 +364,11 @@ impl<B: KvStore + Clone + 'static> S3UsageCollector<B> {
     let fold_interval = self.init_fold_interval();
     while let Some(should_fold) = self.next_fold_wake(&stop, fold_interval).await {
       if should_fold {
-        self.fold_usage(false).await;
+        cold_pin(|| self.fold_usage(false)).await;
       }
     }
-    self.drain_pending().await;
-    self.fold_usage(true).await;
+    cold_pin(|| self.drain_pending()).await;
+    cold_pin(|| self.fold_usage(true)).await;
   }
 
   fn init_fold_interval(&mut self) -> Option<Duration> {
@@ -455,18 +455,9 @@ impl<B: KvStore + Clone + 'static> S3UsageCollector<B> {
     let budget = s3_usage_step_budget(self.step_timeout);
     let abort_src = AbortSource::new();
     let abort_tok = abort_src.token();
-    match timeout(
-      self.step_timeout,
-      retire_s3_bucket_once(
-        &self.kv,
-        (tenant_id, bucket_id, incarnation),
-        hour_ts,
-        budget,
-        &abort_tok,
-      ),
-    )
-    .await
-    {
+    let target = (tenant_id, bucket_id, incarnation);
+    let fut = cold_pin(|| retire_s3_bucket_once(&self.kv, target, hour_ts, budget, &abort_tok));
+    match timeout(self.step_timeout, fut).await {
       Ok(Ok(true)) => log::debug!(
         "s3 usage collector retired bucket bucket_id={bucket_id} incarnation={incarnation}"
       ),
@@ -535,11 +526,7 @@ impl<B: KvStore + Clone + 'static> S3UsageCollector<B> {
   }
 
   async fn drain_pending(&mut self) {
-    loop {
-      let next = self.event_rx.as_ref().and_then(|rx| rx.try_recv().ok());
-      let Some(event) = next else {
-        break;
-      };
+    while let Some(event) = self.event_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
       match event {
         S3UsageEvent::Batch(batch) => self.fold(batch),
         S3UsageEvent::RetireBucket {
@@ -554,11 +541,7 @@ impl<B: KvStore + Clone + 'static> S3UsageCollector<B> {
         }
       }
     }
-    loop {
-      let next = self.rx.as_ref().and_then(|rx| rx.try_recv().ok());
-      let Some(batch) = next else {
-        break;
-      };
+    while let Some(batch) = self.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
       self.fold(batch);
     }
     self.flush_dirty().await;
@@ -575,19 +558,35 @@ impl<B: KvStore + Clone + 'static> S3UsageCollector<B> {
     Some((fold_cfg, now))
   }
 
-  fn log_fold_statuses(removed: usize, status_li: &[QuotaGateStatus]) {
-    if removed > 0 {
-      log::debug!("s3 usage collector folded {removed} sealed rows");
-    }
-    for status in status_li {
-      if status.gate_updated {
-        log::info!(
-          "s3 usage tenant quota gate updated tenant_id={} total_bytes={} hard_byte_limit={} exceeded={}",
-          status.tenant_id.get(),
-          status.total_bytes,
-          status.hard_byte_limit,
-          status.exceeded
-        );
+  fn log_fold_outcome(
+    step_timeout: Duration,
+    res: CoreResult<CoreResult<(usize, Vec<QuotaGateStatus>), UsageError>, hio_exec::Elapsed>,
+  ) -> Option<Vec<QuotaGateStatus>> {
+    match res {
+      Ok(Ok((removed, status_li))) => {
+        if removed > 0 {
+          log::debug!("s3 usage collector folded {removed} sealed rows");
+        }
+        for status in &status_li {
+          if status.gate_updated {
+            log::info!(
+              "s3 usage tenant quota gate updated tenant_id={} total_bytes={} hard_byte_limit={} exceeded={}",
+              status.tenant_id.get(),
+              status.total_bytes,
+              status.hard_byte_limit,
+              status.exceeded
+            );
+          }
+        }
+        Some(status_li)
+      }
+      Ok(Err(err)) => {
+        log::warn!("s3 usage periodic fold failed: {err}");
+        None
+      }
+      Err(_) => {
+        log::warn!("s3 usage periodic fold timed out after {:?}", step_timeout);
+        None
       }
     }
   }
@@ -603,7 +602,7 @@ impl<B: KvStore + Clone + 'static> S3UsageCollector<B> {
     let budget = s3_usage_step_budget(self.step_timeout);
     match timeout(
       self.step_timeout,
-      reconcile_s3_buckets_once(&self.kv, now, budget, abort_tok),
+      cold_pin(|| reconcile_s3_buckets_once(&self.kv, now, budget, abort_tok)),
     )
     .await
     {
@@ -620,6 +619,21 @@ impl<B: KvStore + Clone + 'static> S3UsageCollector<B> {
     }
   }
 
+  async fn fold_sealed_once_step(
+    &self,
+    now: u64,
+    policy_li: &[TenantQuotaPolicy],
+    budget: TimeoutBudget,
+    abort_tok: &AbortToken,
+  ) -> Option<Vec<QuotaGateStatus>> {
+    let res = timeout(
+      self.step_timeout,
+      cold_pin(|| fold_s3_sealed_hours_once(&self.kv, now, policy_li, budget, abort_tok)),
+    )
+    .await;
+    Self::log_fold_outcome(self.step_timeout, res)
+  }
+
   /// Folds sealed usage when `force` is set or the configured interval elapsed.
   async fn fold_usage(&mut self, force: bool) {
     let Some((fold_cfg, now)) = self.take_due_fold_cfg(force) else {
@@ -629,32 +643,22 @@ impl<B: KvStore + Clone + 'static> S3UsageCollector<B> {
     let abort_tok = abort_src.token();
     if fold_cfg.fold_sealed_hours {
       let budget = s3_usage_step_budget(self.step_timeout);
-      match timeout(
-        self.step_timeout,
-        fold_s3_sealed_hours_once(&self.kv, now, &fold_cfg.policy_li, budget, &abort_tok),
-      )
-      .await
+      if let Some(status_li) = self
+        .fold_sealed_once_step(now, &fold_cfg.policy_li, budget, &abort_tok)
+        .await
+        && !status_li.is_empty()
+        && let Some(plane) = &self.tenant_plane
       {
-        Ok(Ok((removed, status_li))) => {
-          Self::log_fold_statuses(removed, &status_li);
-          if !status_li.is_empty()
-            && let Some(plane) = &self.tenant_plane
-          {
-            quota_event::emit_quota_events_timeout(
-              &self.kv,
-              plane,
-              &status_li,
-              now,
-              self.step_timeout,
-            )
-            .await;
-          }
-        }
-        Ok(Err(err)) => log::warn!("s3 usage periodic fold failed: {err}"),
-        Err(_) => log::warn!(
-          "s3 usage periodic fold timed out after {:?}",
-          self.step_timeout
-        ),
+        cold_pin(|| {
+          quota_event::emit_quota_events_timeout(
+            &self.kv,
+            plane,
+            &status_li,
+            now,
+            self.step_timeout,
+          )
+        })
+        .await;
       }
     }
     self.reconcile_buckets_step(force, now, &abort_tok).await;
@@ -668,11 +672,11 @@ impl<B: KvStore + CdcSource + Clone + 'static> S3UsageCollector<B> {
     let fold_interval = self.init_fold_interval();
     while let Some(should_fold) = self.next_fold_wake(&stop, fold_interval).await {
       if should_fold {
-        self.fold_usage_with_cdc(false).await;
+        cold_pin(|| self.fold_usage_with_cdc(false)).await;
       }
     }
-    self.drain_pending().await;
-    self.fold_usage_with_cdc(true).await;
+    cold_pin(|| self.drain_pending()).await;
+    cold_pin(|| self.fold_usage_with_cdc(true)).await;
   }
 
   async fn fold_usage_with_cdc(&mut self, force: bool) {
@@ -683,33 +687,17 @@ impl<B: KvStore + CdcSource + Clone + 'static> S3UsageCollector<B> {
     let abort_tok = abort_src.token();
     if fold_cfg.fold_sealed_hours {
       let budget = s3_usage_step_budget(self.step_timeout);
-      let fold_res = if let Some(plane) = &self.tenant_plane {
-        timeout(
-          self.step_timeout,
-          fold_s3_sealed_hours_with_plane(
-            &self.kv,
-            plane,
-            now,
-            &fold_cfg.policy_li,
-            budget,
-            &abort_tok,
-          ),
-        )
-        .await
+      if let Some(plane) = &self.tenant_plane {
+        let policies = &fold_cfg.policy_li;
+        let fut = cold_pin(|| {
+          fold_s3_sealed_hours_with_plane(&self.kv, plane, now, policies, budget, &abort_tok)
+        });
+        let fold_res = timeout(self.step_timeout, fut).await;
+        let _ = Self::log_fold_outcome(self.step_timeout, fold_res);
       } else {
-        timeout(
-          self.step_timeout,
-          fold_s3_sealed_hours_once(&self.kv, now, &fold_cfg.policy_li, budget, &abort_tok),
-        )
-        .await
-      };
-      match fold_res {
-        Ok(Ok((removed, status_li))) => Self::log_fold_statuses(removed, &status_li),
-        Ok(Err(err)) => log::warn!("s3 usage periodic fold failed: {err}"),
-        Err(_) => log::warn!(
-          "s3 usage periodic fold timed out after {:?}",
-          self.step_timeout
-        ),
+        let _ = self
+          .fold_sealed_once_step(now, &fold_cfg.policy_li, budget, &abort_tok)
+          .await;
       }
     }
     self.reconcile_buckets_step(force, now, &abort_tok).await;
@@ -733,9 +721,10 @@ pub(super) fn server_s3_hooks_with_collector_and_plane<B: KvStore + CdcSource + 
   let collector = S3UsageCollector::from_event_rx(kv.clone(), node_id, boot_epoch, event_rx)
     .with_fold_cfg(fold_cfg)
     .with_tenant_plane(tenant_plane);
-  let handle = match hio_exec::try_spawn_local(async move {
+  // Build and pin the cold collector future off-stack so core 0 avoids debug overflow.
+  let handle = match hio_exec::try_spawn_local(cold_pin(move || async move {
     collector.run_with_cdc(stop).await;
-  }) {
+  })) {
     Ok(handle) => Some(handle),
     Err(err) => {
       log::warn!("s3 usage collector spawn failed: {err}");

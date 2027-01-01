@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use anydb_spi_obj::ObjStore;
+use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::NodeId;
 use anydb_tenant::TenantPlane;
 use hio_exec::try_spawn_local_in;
@@ -30,7 +30,7 @@ pub(super) struct GenericWorkerArgs {
   pub(super) drain_gate: Option<DrainGate>,
 }
 
-pub(super) fn spawn_generic_worker_loop<O: ObjStore + Clone + 'static>(
+pub(super) fn spawn_generic_worker_loop<O: ObjStore + ObjStreamStore + Clone + 'static>(
   backend: NodeKvBackend,
   obj: O,
   boot: CoreBootCtx<'_>,
@@ -42,7 +42,8 @@ pub(super) fn spawn_generic_worker_loop<O: ObjStore + Clone + 'static>(
   let plane =
     Rc::new(TenantPlane::new(backend.clone()).map_err(|err| Error::Server(err.to_string()))?);
   let (memory_budget, max_workers, timeout_ms) = worker_limits(boot.cfg)?;
-  let factory = GenericCoreFactory::new(plane, obj.clone(), memory_budget, max_workers);
+  let factory =
+    GenericCoreFactory::new(plane, obj.clone(), memory_budget, max_workers).with_stream_store();
   let runtime = WorkerdRuntime::from_node(
     backend,
     owner_node,

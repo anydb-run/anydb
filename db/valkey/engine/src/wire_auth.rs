@@ -11,15 +11,18 @@ use anydb_spi_tenant::{
 use anydb_spi_type::{EngineId, ResourceId};
 use anydb_valkey_lua::ScriptStore;
 use anydb_valkey_proto::{
-  self as proto, CmdArgLi, CoreCmd, Error, RespVersion, put_bulk, put_error, put_integer,
-  put_map_len, put_noauth, put_noproto, put_ok,
+  self as proto, CmdArgLi, Error, RespVersion, put_bulk, put_error, put_integer, put_map_len,
+  put_noauth, put_noproto, put_ok,
 };
 use hio_buf::LocalBufMut;
 
 use super::{ConnCtx, Login, Policy};
 use crate::{
   Access, ScanCursors, Session,
-  cmd::client::{ClientMeta, prepare_hello_name},
+  cmd::{
+    ConnClass,
+    client::{ClientMeta, prepare_hello_name},
+  },
   pubsub::PubSubScope,
   replica::{Checkpoint, ReaderBoard, ReaderPin},
   tracking::{KeyScope, ResourceScope},
@@ -141,58 +144,75 @@ fn build_login<P, K>(
   })
 }
 
+pub(super) struct AuthTarget<'a> {
+  pub(super) login: &'a mut Option<Login>,
+  pub(super) client: &'a mut ClientMeta,
+  pub(super) out: &'a mut LocalBufMut,
+}
+
 pub(super) async fn control<P: TenantPlaneSpi, K: KvStore>(
   ctx: &ConnCtx<P, K>,
-  login: &mut Option<Login>,
-  client: &mut ClientMeta,
+  target: &mut AuthTarget<'_>,
   cmd: &CmdArgLi<'_>,
-  out: &mut LocalBufMut,
+  class: ConnClass,
   policy: Policy,
 ) -> proto::Result<()> {
-  let name = cmd.name().unwrap_or_default();
-  if !name.eq_ignore_ascii_case(b"AUTH") && !name.eq_ignore_ascii_case(b"HELLO") {
-    put_noauth(out)?;
+  if !matches!(class, ConnClass::Auth | ConnClass::Hello) {
+    put_noauth(target.out)?;
     return Ok(());
   }
   if policy.require_tls && !policy.secure {
-    *login = None;
-    client.reset_for_reauth();
-    put_noauth(out)?;
+    *target.login = None;
+    target.client.reset_for_reauth();
+    put_noauth(target.out)?;
     return Ok(());
   }
-  let parsed = cmd.parse_core();
-  let (credentials, hello, setname) = match parsed {
-    Ok(CoreCmd::Auth(args)) => (Some((args.user.unwrap_or_default(), args.pass)), None, None),
-    Ok(CoreCmd::Hello(args)) => (
-      args.auth.map(|a| (a.user, a.pass)),
-      Some(args.version),
-      args.setname,
-    ),
-    Err(Error::ProtoVersion) => {
-      *login = None;
-      client.reset_for_reauth();
-      put_noproto(out)?;
-      return Ok(());
-    }
+  let (credentials, hello, setname) = match class {
+    ConnClass::Auth => match cmd.parse_auth_args() {
+      Ok(args) => (Some((args.user.unwrap_or_default(), args.pass)), None, None),
+      Err(_) => {
+        *target.login = None;
+        target.client.reset_for_reauth();
+        put_error(target.out, b"ERR syntax error")?;
+        return Ok(());
+      }
+    },
+    ConnClass::Hello => match cmd.parse_hello_args() {
+      Ok(args) => (
+        args.auth.map(|a| (a.user, a.pass)),
+        Some(args.version),
+        args.setname,
+      ),
+      Err(Error::ProtoVersion) => {
+        *target.login = None;
+        target.client.reset_for_reauth();
+        put_noproto(target.out)?;
+        return Ok(());
+      }
+      Err(_) => {
+        *target.login = None;
+        target.client.reset_for_reauth();
+        put_error(target.out, b"ERR syntax error")?;
+        return Ok(());
+      }
+    },
     _ => {
-      *login = None;
-      client.reset_for_reauth();
-      put_error(out, b"ERR syntax error")?;
+      put_noauth(target.out)?;
       return Ok(());
     }
   };
   let prepared_name = match prepare_hello_name(setname) {
     Ok(name) => name,
     Err(err) => {
-      put_error(out, err.wire_bytes())?;
+      put_error(target.out, err.wire_bytes())?;
       return Ok(());
     }
   };
   if let Some((user, pass)) = credentials {
     // Drop the previous login first so its tracking handle releases client_id
     // before the new resource registers the same authoritative id.
-    *login = None;
-    client.reset_for_reauth();
+    *target.login = None;
+    target.client.reset_for_reauth();
     let resource = str::from_utf8(user)
       .ok()
       .and_then(|s| s.parse().ok())
@@ -202,39 +222,42 @@ pub(super) async fn control<P: TenantPlaneSpi, K: KvStore>(
       && let Some((session, source)) =
         verify(ctx.plane.as_ref(), &ctx.kv, resource, token, policy.secure).await
     {
-      match build_login(ctx, client.id(), session, token.to_owned(), source) {
+      match build_login(ctx, target.client.id(), session, token.to_owned(), source) {
         Ok(created) => {
-          *login = Some(created);
-          prepared_name.apply_to(client);
+          *target.login = Some(created);
+          prepared_name.apply_to(target.client);
         }
         Err(msg) => {
-          put_error(out, msg)?;
+          put_error(target.out, msg)?;
           return Ok(());
         }
       }
     } else {
-      put_error(out, b"WRONGPASS invalid resource or API token")?;
+      put_error(target.out, b"WRONGPASS invalid resource or API token")?;
       return Ok(());
     }
   }
   if let Some(version) = hello {
-    let Some(active) = login else {
-      put_noauth(out)?;
+    let Some(active) = target.login else {
+      put_noauth(target.out)?;
       return Ok(());
     };
     if credentials.is_none() {
-      prepared_name.apply_to(client);
+      prepared_name.apply_to(target.client);
     }
     let version = version.unwrap_or(active.session.version);
     active.session.version = version;
-    put_map_len(out, version, Some(3))?;
-    put_bulk(out, Some(b"server"))?;
-    put_bulk(out, Some(b"anydb"))?;
-    put_bulk(out, Some(b"proto"))?;
-    put_integer(out, if version == RespVersion::Resp3 { 3 } else { 2 })?;
-    put_bulk(out, Some(b"role"))?;
+    put_map_len(target.out, version, Some(3))?;
+    put_bulk(target.out, Some(b"server"))?;
+    put_bulk(target.out, Some(b"anydb"))?;
+    put_bulk(target.out, Some(b"proto"))?;
+    put_integer(
+      target.out,
+      if version == RespVersion::Resp3 { 3 } else { 2 },
+    )?;
+    put_bulk(target.out, Some(b"role"))?;
     put_bulk(
-      out,
+      target.out,
       Some(if active.session.access.replica {
         b"replica"
       } else {
@@ -242,7 +265,7 @@ pub(super) async fn control<P: TenantPlaneSpi, K: KvStore>(
       }),
     )?;
   } else {
-    put_ok(out)?;
+    put_ok(target.out)?;
   }
   Ok(())
 }

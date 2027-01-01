@@ -1,5 +1,5 @@
 //! RESP framing, authentication and worker-local usage handoff.
-use core::{future::Future, time::Duration};
+use core::{future::Future, result::Result as CoreResult, time::Duration};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{RawUsageDelta, now_ms};
@@ -24,7 +24,7 @@ use crate::{
   ExecIo, Meter, ReplySink, ScanCursors, Session,
   blocking::WaiterHub,
   cmd::{
-    ConnClass, WireRoute,
+    ConnClass, ResolveErr, ResolvedCmd, WireRoute,
     client::ClientMeta,
     resolve_wire,
     server::{ClientConnGuard, record_command},
@@ -46,11 +46,16 @@ mod wire_conn;
 mod wire_usage;
 
 use self::{
-  wire_auth::control,
+  wire_auth::{AuthTarget, control},
   wire_client::{ConnRoute, RouteOutcome, drain_pushes, maintain_login},
   wire_conn::{ConnAction, ReplyGate},
   wire_usage::MeteredUsage,
 };
+
+enum WireStep {
+  Auth(ConnClass),
+  Session(CoreResult<ResolvedCmd, ResolveErr>),
+}
 
 const MAX_PENDING: usize = 16 * 1024 * 1024;
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
@@ -372,7 +377,7 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
         let in_resp2_pubsub = login.as_ref().is_some_and(|active| {
           active.sub.is_subscribed() && active.session.version == RespVersion::Resp2
         });
-        let session_res = if in_resp2_pubsub
+        let step = if in_resp2_pubsub
           || matches!(
             routed,
             WireRoute::Conn(
@@ -390,7 +395,7 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
             out: &mut out,
             usage: &mut usage,
           };
-          match wire_client::try_route_conn(ctx, &cmd, read_len, &mut route) {
+          match wire_client::try_route_conn(ctx, &cmd, routed, read_len, &mut route) {
             Ok(RouteOutcome::Handled(ConnAction::Continue)) => continue,
             Ok(RouteOutcome::Handled(ConnAction::Reset)) => continue,
             Ok(RouteOutcome::Handled(ConnAction::Close)) => {
@@ -404,8 +409,10 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
                 .await;
             }
             Ok(RouteOutcome::PassThrough) => match routed {
-              WireRoute::Conn(ConnClass::Auth | ConnClass::Hello) => None,
-              WireRoute::Session(res) => Some(res),
+              WireRoute::Conn(class @ (ConnClass::Auth | ConnClass::Hello)) => {
+                WireStep::Auth(class)
+              }
+              WireRoute::Session(res) => WireStep::Session(res),
               WireRoute::Conn(_) => continue,
             },
             Err(_) => {
@@ -415,73 +422,88 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
           }
         } else {
           match routed {
-            WireRoute::Conn(ConnClass::Auth | ConnClass::Hello) => None,
+            WireRoute::Conn(class @ (ConnClass::Auth | ConnClass::Hello)) => WireStep::Auth(class),
             WireRoute::Conn(_) => continue,
-            WireRoute::Session(res) => Some(res),
+            WireRoute::Session(res) => WireStep::Session(res),
           }
         };
-        if let Some(pre_resolved) = session_res {
-          let Some(current) = login.as_mut() else {
-            if !gate.is_suppressed() && put_noauth(&mut out).is_err() {
-              usage.settle();
-              return None;
-            }
-            gate.finish_cmd();
-            continue;
-          };
-          let before = out.len();
-          let may_yield = pre_resolved.as_ref().is_ok_and(|r| r.desc.may_yield());
-          let outcome = {
-            usage.prepare(&current.session);
-            usage.add_bytes(read_len, 0);
-            let mut sink = ReplySink {
-              out: &mut out,
-              max_output: gate.sink_limit(ctx.max_output),
-            };
-            let mut io = ExecIo {
-              sink: &mut sink,
-              cursors: &mut current.cursors,
-              tx: &mut current.tx,
-              tx_limits: &tx_limits,
-              tracking: Some(&current.tracking),
-              client_id: client.id(),
-              abort: &ctx.abort,
-              usage: usage.delta_mut(),
-              batch_now: &mut batch_now,
-              key_scratch: &mut key_scratch,
-            };
-            current
-              .session
-              .execute_into_with(&ctx.kv, &cmd, pre_resolved, &mut io)
-              .await
-          };
-          if may_yield {
-            needs_maintain = true;
-            batch_now = None;
-          }
-          match outcome {
-            Ok(true) => {
-              let emitted = gate.finish_output(&mut out, before);
-              usage.add_bytes(0, emitted as u64);
+        let auth_class = match step {
+          WireStep::Session(pre_resolved) => {
+            let Some(current) = login.as_mut() else {
+              if !gate.is_suppressed() && put_noauth(&mut out).is_err() {
+                usage.settle();
+                return None;
+              }
+              gate.finish_cmd();
               continue;
+            };
+            let before = out.len();
+            let may_yield = pre_resolved.as_ref().is_ok_and(|r| r.desc.may_yield());
+            let outcome = {
+              usage.prepare(&current.session);
+              usage.add_bytes(read_len, 0);
+              let mut sink = ReplySink {
+                out: &mut out,
+                max_output: gate.sink_limit(ctx.max_output),
+              };
+              let mut io = ExecIo {
+                sink: &mut sink,
+                cursors: &mut current.cursors,
+                tx: &mut current.tx,
+                tx_limits: &tx_limits,
+                tracking: Some(&current.tracking),
+                client_id: client.id(),
+                abort: &ctx.abort,
+                usage: usage.delta_mut(),
+                batch_now: &mut batch_now,
+                key_scratch: &mut key_scratch,
+              };
+              current
+                .session
+                .execute_into_with(&ctx.kv, &cmd, pre_resolved, &mut io)
+                .await
+            };
+            if may_yield {
+              needs_maintain = true;
+              batch_now = None;
             }
-            Ok(false) => {
-              usage.settle();
-              let keep = out.len();
-              let session = Some(&current.session);
-              return reject_oversize(&mut stream, out, keep, &ctx.meter, session, ctx.io_timeout)
+            match outcome {
+              Ok(true) => {
+                let emitted = gate.finish_output(&mut out, before);
+                usage.add_bytes(0, emitted as u64);
+                continue;
+              }
+              Ok(false) => {
+                usage.settle();
+                let keep = out.len();
+                let session = Some(&current.session);
+                return reject_oversize(
+                  &mut stream,
+                  out,
+                  keep,
+                  &ctx.meter,
+                  session,
+                  ctx.io_timeout,
+                )
                 .await;
-            }
-            Err(_) => {
-              usage.settle();
-              return None;
+              }
+              Err(_) => {
+                usage.settle();
+                return None;
+              }
             }
           }
-        }
+          WireStep::Auth(auth_class) => auth_class,
+        };
         usage.settle();
         let before = out.len();
         record_command();
-        if control(ctx, &mut login, &mut client, &cmd, &mut out, policy)
+        let mut target = AuthTarget {
+          login: &mut login,
+          client: &mut client,
+          out: &mut out,
+        };
+        if control(ctx, &mut target, &cmd, auth_class, policy)
           .await
           .is_err()
         {

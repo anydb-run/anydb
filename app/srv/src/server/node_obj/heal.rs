@@ -35,6 +35,8 @@ const MAX_ADAPTIVE_BATCH: usize = 4096;
 pub struct ObjHealLoopCfg {
   /// Idle interval between completed cluster scrub rounds.
   pub scrub_interval: Duration,
+  /// Initial delay after loop startup before any background scrub step runs.
+  pub startup_cooldown: Duration,
   /// Quiet cooldown after each bounded scrub pass before starting the next pass.
   pub pass_cooldown: Duration,
   /// Maximum repair-queue keys drained in one burst before yielding to scrub/budget checks.
@@ -61,6 +63,7 @@ impl Default for ObjHealLoopCfg {
   fn default() -> Self {
     Self {
       scrub_interval: Duration::from_secs(60),
+      startup_cooldown: Duration::ZERO,
       pass_cooldown: Duration::ZERO,
       drain_batch: 128,
       scrub_batch: 256,
@@ -85,6 +88,7 @@ impl ObjHealLoopCfg {
   pub fn production() -> Self {
     Self {
       scrub_interval: Duration::from_secs(1800),
+      startup_cooldown: Duration::from_secs(60),
       pass_cooldown: Duration::from_millis(900),
       drain_batch: 64,
       scrub_batch: 16,
@@ -144,6 +148,7 @@ struct LoopState<B, M> {
   in_backoff: bool,
   need_pass_reset: bool,
   next_scrub_at: Instant,
+  startup_ready_at: Instant,
   scrub_page_limit: usize,
   drain_page_limit: usize,
   last_catchup_pid: Option<PartitionId>,
@@ -162,7 +167,9 @@ where
       .clone()
       .unwrap_or_else(|| SharedIoBudget::new(0));
     let budget = HealBudget::with_pressure(cfg.budget, pressure);
-    let next_scrub_at = Instant::now() + cfg.scrub_interval;
+    let now = Instant::now();
+    let startup_ready_at = now + cfg.startup_cooldown;
+    let next_scrub_at = (now + cfg.scrub_interval).max(startup_ready_at);
     let (scrub_page_limit, drain_page_limit) = (cfg.scrub_batch.max(1), cfg.drain_batch.max(1));
     Self {
       pool,
@@ -184,6 +191,7 @@ where
       in_backoff: false,
       need_pass_reset: false,
       next_scrub_at,
+      startup_ready_at,
       scrub_page_limit,
       drain_page_limit,
       last_catchup_pid: None,
@@ -230,11 +238,12 @@ where
   fn request_scrub_now(&mut self) {
     self.scrub_active = true;
     if !self.in_backoff {
-      self.next_scrub_at = Instant::now();
+      self.next_scrub_at = Instant::now().max(self.startup_ready_at);
     }
   }
   fn scrub_due(&self) -> bool {
-    Instant::now() >= self.next_scrub_at
+    let now = Instant::now();
+    now >= self.next_scrub_at && now >= self.startup_ready_at
   }
   fn reset_deferred_pass_on_wake(&mut self) {
     if self.need_pass_reset
@@ -267,6 +276,7 @@ where
       apply_persisted_part_snapshot(&mut self.seq, &mut self.partitions, st);
     }
     self.mark_scrub_if_active();
+    self.budget.reset_pass();
   }
   async fn persist_state(&mut self) {
     persist_scrub_snapshot(
@@ -624,7 +634,11 @@ where
         continue;
       }
       self.scrub_prefer_next = false;
-      let scrub_wait = self.next_scrub_at.saturating_duration_since(Instant::now());
+      let now = Instant::now();
+      let scrub_wait = self
+        .next_scrub_at
+        .max(self.startup_ready_at)
+        .saturating_duration_since(now);
       let wake = self
         .deferred
         .iter()
@@ -643,7 +657,7 @@ where
         )
         .min()
         .map_or(scrub_wait, |t| {
-          scrub_wait.min(t.saturating_duration_since(Instant::now()))
+          scrub_wait.min(t.saturating_duration_since(now))
         });
       if wake.is_zero() {
         yield_now().await;

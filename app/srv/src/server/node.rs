@@ -38,7 +38,7 @@ use anydb_spi_kv::KvStore;
 use anydb_tenant::TenantPlane;
 #[cfg(feature = "role-s3")]
 use anydb_usage::TenantQuotaPolicy;
-#[cfg(feature = "role-s3")]
+#[cfg(any(feature = "role-compact", feature = "role-s3"))]
 use hio_exec::cold_pin;
 #[cfg(any(feature = "role-compact", feature = "role-s3"))]
 use hio_exec::try_spawn_local_in;
@@ -394,33 +394,37 @@ pub fn spawn_compact_worker(
     loop_cfg.bottommost_level,
   );
   let task_stop = stop.clone();
-  let handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    run_worker_and_gc_loop(
-      obj_store,
-      &loop_cfg,
-      gc_cfg,
-      task_stop.wait(),
-      |event| match event {
-        WorkerLoopEvent::JobFailed { scope, job_id, err } => {
-          log::warn!("anydbd: compaction job failed scope={scope} job_id={job_id}: {err}");
-        }
-        WorkerLoopEvent::DiscoveryFailed { err } => {
-          log::warn!("anydbd: compaction scope discovery failed: {err}");
-        }
-        WorkerLoopEvent::ClaimFailed { scope, err } => {
-          log::warn!("anydbd: compaction claim/reclaim failed scope={scope}: {err}");
-        }
-        WorkerLoopEvent::GcScopeFailed { scope, err } => {
-          log::warn!("anydbd: compaction safe-gc failed scope={scope}: {err}");
-        }
-        WorkerLoopEvent::GcBatchFailed { err } => {
-          log::warn!("anydbd: compaction safe-gc batch discovery failed: {err}");
-        }
-      },
-    )
-    .await
-    .map_err(|err| Error::Server(format!("compact worker loop failed: {err}")))
-  })
+  // Isolate the core-0 compaction and GC worker future on the heap off-stack.
+  let handle = try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      run_worker_and_gc_loop(
+        obj_store,
+        &loop_cfg,
+        gc_cfg,
+        task_stop.wait(),
+        |event| match event {
+          WorkerLoopEvent::JobFailed { scope, job_id, err } => {
+            log::warn!("anydbd: compaction job failed scope={scope} job_id={job_id}: {err}");
+          }
+          WorkerLoopEvent::DiscoveryFailed { err } => {
+            log::warn!("anydbd: compaction scope discovery failed: {err}");
+          }
+          WorkerLoopEvent::ClaimFailed { scope, err } => {
+            log::warn!("anydbd: compaction claim/reclaim failed scope={scope}: {err}");
+          }
+          WorkerLoopEvent::GcScopeFailed { scope, err } => {
+            log::warn!("anydbd: compaction safe-gc failed scope={scope}: {err}");
+          }
+          WorkerLoopEvent::GcBatchFailed { err } => {
+            log::warn!("anydbd: compaction safe-gc batch discovery failed: {err}");
+          }
+        },
+      )
+      .await
+      .map_err(|err| Error::Server(format!("compact worker loop failed: {err}")))
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn compact worker: {err}")))?;
   Ok(Some(handle))
 }

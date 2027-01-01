@@ -201,6 +201,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       plan: PlanPlane {
         cached_epoch: 0,
         cached_org_epoch: 0,
+        cached_org_dbs_epoch: 0,
         cached_catalog: None,
         has_temp_table: false,
         prepared: HashMap::new(),

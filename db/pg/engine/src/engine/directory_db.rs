@@ -252,14 +252,28 @@ impl OrgCatalog {
     }
   }
 
+  fn org_db_list_matches(&self, org_id: OrgId, db_li: &[DatabaseMeta]) -> bool {
+    self.database_li(org_id).count() == db_li.len()
+      && db_li
+        .iter()
+        .all(|db| self.database_meta(org_id, db.db_id) == Some(db))
+  }
+
   /// Replaces the org's cached database list from an authoritative scan
   /// while keeping loaded per-database object rows resident.
-  pub(crate) fn apply_org_dbs(&mut self, org_id: OrgId, db_li: Vec<DatabaseMeta>) {
+  ///
+  /// Returns `true` when the resident database descriptors changed.
+  pub(crate) fn apply_org_dbs(&mut self, org_id: OrgId, db_li: Vec<DatabaseMeta>) -> bool {
+    let changed = !self.org_db_list_matches(org_id, &db_li);
     self.clear_org_db_index(org_id);
     for db in db_li {
-      self.insert_database_meta(org_id, db);
+      let _ = self.insert_database_meta_inner(org_id, db);
     }
     self.mark_org_dbs_loaded(org_id);
+    if changed {
+      self.bump_org_dbs_epoch(org_id);
+    }
+    changed
   }
 
   /// Whether this directory still holds the org database list or any database entry.

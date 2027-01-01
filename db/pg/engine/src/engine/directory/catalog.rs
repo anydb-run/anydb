@@ -61,13 +61,19 @@ impl OrgCatalog {
     self.org_name.get(&org_id).map(LocalHipStr::as_str)
   }
 
-  /// Records one database under its org.
-  pub fn insert_database(&mut self, org_id: OrgId, name: &str, db_id: DatabaseId) {
+  /// Records one database under its org, returning whether its name changed.
+  pub(crate) fn insert_database_inner(
+    &mut self,
+    org_id: OrgId,
+    name: &str,
+    db_id: DatabaseId,
+  ) -> bool {
     let next_name = LocalHipStr::from(name);
     let prev_name = self
       .db_map
       .get(&(org_id, db_id))
       .and_then(|domain| domain.name.clone());
+    let changed = prev_name.as_ref() != Some(&next_name);
     if let Some(prev) = prev_name
       && prev != next_name
     {
@@ -89,13 +95,30 @@ impl OrgCatalog {
         owner_role_id: RoleId::new(1),
       });
     }
+    changed
+  }
+
+  /// Records one database under its org.
+  pub fn insert_database(&mut self, org_id: OrgId, name: &str, db_id: DatabaseId) {
+    if self.insert_database_inner(org_id, name, db_id) {
+      self.bump_org_dbs_epoch(org_id);
+    }
+  }
+
+  /// Caches full database descriptor without bumping `org_dbs_epoch`.
+  pub(crate) fn insert_database_meta_inner(&mut self, org_id: OrgId, meta: DatabaseMeta) -> bool {
+    let db_id = meta.db_id;
+    let changed = self.database_meta(org_id, db_id) != Some(&meta);
+    let _ = self.insert_database_inner(org_id, meta.name.as_str(), db_id);
+    self.domain_mut(org_id, db_id).meta = Some(meta);
+    changed
   }
 
   /// Caches full database descriptor for `pg_database` visibility.
   pub fn insert_database_meta(&mut self, org_id: OrgId, meta: DatabaseMeta) {
-    let db_id = meta.db_id;
-    self.insert_database(org_id, meta.name.as_str(), db_id);
-    self.domain_mut(org_id, db_id).meta = Some(meta);
+    if self.insert_database_meta_inner(org_id, meta) {
+      self.bump_org_dbs_epoch(org_id);
+    }
   }
 
   /// Returns cached database descriptor if loaded.
@@ -206,6 +229,22 @@ impl OrgCatalog {
   #[inline]
   pub(crate) fn clear_all_org_dbs_loaded(&mut self) {
     self.org_dbs_loaded.clear();
+    for epoch in self.org_dbs_epoch.values_mut() {
+      *epoch = epoch.wrapping_add(1);
+    }
+  }
+
+  /// Monotonic generation of one org's cached database list and descriptors.
+  #[inline]
+  pub(crate) fn org_dbs_epoch(&self, org_id: OrgId) -> u64 {
+    self.org_dbs_epoch.get(&org_id).copied().unwrap_or(0)
+  }
+
+  /// Advances the cached database-list generation of one org.
+  #[inline]
+  pub(crate) fn bump_org_dbs_epoch(&mut self, org_id: OrgId) {
+    let entry = self.org_dbs_epoch.entry(org_id).or_insert(0);
+    *entry = entry.wrapping_add(1);
   }
 
   /// Removes one database and every directory object it owns.
@@ -219,6 +258,7 @@ impl OrgCatalog {
     db_id: DatabaseId,
   ) -> Option<LocalHipStr<'static>> {
     let domain = self.take_domain(org_id, db_id)?;
+    self.bump_org_dbs_epoch(org_id);
     for tid in domain.table_id_index.keys() {
       if self.table_org_db.get(tid) == Some(&(org_id, db_id)) {
         self.table_org_db.remove(tid);

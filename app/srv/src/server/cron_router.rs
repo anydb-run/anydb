@@ -27,7 +27,7 @@ use anydb_tenant::{Error as TenantErr, TenantPlane};
 use anydb_worker_trigger::SysErrorSink;
 use anydb_worker_trigger::{KvTriggerOutbox, OutboxItem, OutboxTenantHub, TriggerOutbox};
 #[cfg(feature = "role-cron")]
-use hio_exec::try_spawn_local_in;
+use hio_exec::{cold_pin, try_spawn_local_in};
 use hlc_clock::HlcTs;
 
 #[cfg(feature = "role-cron")]
@@ -483,28 +483,31 @@ fn spawn_cron_loop_inner<B: KvStore + Clone + 'static>(
   };
 
   let (kv, task_stop) = (backend.clone(), stop.clone());
-  try_spawn_local_in(BACKGROUND_GROUP, async move {
-    #[cfg(feature = "role-sql")]
-    let opts =
-      CronRouterOpts::<B, OutboxOnlyWorkerInvoker>::new(kv.clone()).with_pg_engine(pg_engine);
-    #[cfg(not(feature = "role-sql"))]
-    let opts = CronRouterOpts::<B, OutboxOnlyWorkerInvoker>::new(kv.clone());
-    let router = build_cron_router(opts);
-    let sched = ShardCronSched::routed(
-      NodeId::new(u64::from(node_id.max(1))),
-      KvCronStore::new(kv.clone()),
-      router,
-      SysErrorSink::new(kv.clone()),
-    );
-    // Remote commits do not push invalidations to this store handle; the service
-    // loop watches local epochs and refreshes remote discovery on its own deadline.
-    let stop_tok = task_stop.abort_token();
-    sched
-      .run_service_loop(&stop_tok, max_concurrent, tick_ms, refresh_ms, || {
-        kv.epoch().get()
-      })
-      .await;
-    Ok(())
-  })
+  try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      #[cfg(feature = "role-sql")]
+      let opts =
+        CronRouterOpts::<B, OutboxOnlyWorkerInvoker>::new(kv.clone()).with_pg_engine(pg_engine);
+      #[cfg(not(feature = "role-sql"))]
+      let opts = CronRouterOpts::<B, OutboxOnlyWorkerInvoker>::new(kv.clone());
+      let router = build_cron_router(opts);
+      let sched = ShardCronSched::routed(
+        NodeId::new(u64::from(node_id.max(1))),
+        KvCronStore::new(kv.clone()),
+        router,
+        SysErrorSink::new(kv.clone()),
+      );
+      // Remote commits do not push invalidations to this store handle; the service
+      // loop watches local epochs and refreshes remote discovery on its own deadline.
+      let stop_tok = task_stop.abort_token();
+      sched
+        .run_service_loop(&stop_tok, max_concurrent, tick_ms, refresh_ms, || {
+          kv.epoch().get()
+        })
+        .await;
+      Ok(())
+    }),
+  )
   .map_err(|err| Error::Server(format!("failed to spawn standalone cron loop: {err}")))
 }

@@ -96,7 +96,7 @@ pub(crate) use auth_lookup::{
   startup_role_diag, validate_startup_role,
 };
 pub use auth_lookup::{PgRoleMember, PgRoleRecord};
-pub(crate) use catalog_view::{EmbedCatalog, SysViewSnapKey};
+pub(crate) use catalog_view::{CatalogSnapKey, EmbedCatalog, SysViewSnapKey};
 use core_state::CoreState;
 use hio_chan::{MAsyncTx, mpmc};
 use hio_sync::{AbortSource, AbortToken, Notify};
@@ -380,6 +380,9 @@ pub struct OrgCatalog {
   /// that the org's whole list is resident, so the marker is the only sound
   /// signal for [`EngineCtx::ensure_org_dbs_loaded`].
   org_dbs_loaded: HashSet<OrgId>,
+  /// Monotonic generation per org bumped whenever its resident database
+  /// names or `DatabaseMeta` descriptors change.
+  org_dbs_epoch: HashMap<OrgId, u64>,
 }
 
 /// Catalog descriptor of one embedded `CREATE TABLE`.

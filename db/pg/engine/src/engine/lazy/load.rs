@@ -2,13 +2,6 @@
 
 use super::*;
 
-fn org_db_list_matches(dir: &OrgCatalog, org_id: OrgId, db_li: &[DatabaseMeta]) -> bool {
-  dir.database_li(org_id).count() == db_li.len()
-    && db_li
-      .iter()
-      .all(|db| dir.database_meta(org_id, db.db_id) == Some(db))
-}
-
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> {
   /// Loads one database on demand, returning whether it was cold.
   ///
@@ -146,18 +139,19 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
     let db_li = self.catalog.kv.list_database_li(org_id, budget).await?;
     let (changed, fresh) = {
       let mut dir = self.catalog.dir.borrow_mut();
-      let changed = !org_db_list_matches(&dir, org_id, &db_li);
-      dir.apply_org_dbs(org_id, db_li);
+      let changed = dir.apply_org_dbs(org_id, db_li);
       let fresh = self.inval.org_cache.borrow().is_pg_db_fresh(observed_pg);
       if !fresh {
         dir.clear_org_dbs_loaded(org_id);
+        dir.bump_org_dbs_epoch(org_id);
       }
       (changed, fresh)
     };
     if changed || !fresh {
+      self.catalog.catalog_snap_cache.evict_org(org_id);
       self.catalog.sysview_snap_cache.evict_org(org_id);
     }
-    Ok(changed || !fresh)
+    Ok(true)
   }
 
   /// Atomically replaces the resident view of one database with `loaded`.

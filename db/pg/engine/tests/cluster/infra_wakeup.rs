@@ -211,7 +211,6 @@ shared: SharedEngineCfg {
     let boot_client = shared.clone();
     let plugin_set = PluginSet::new();
     let (stop_tx, stop_rx) = mpmc::null_async();
-    let core_stop = stop_rx.clone();
     let (hand_tx, hand_rx) = mpmc::bounded_async(1);
     hand_tx
       .try_send(stop_tx)
@@ -310,6 +309,10 @@ shared: SharedEngineCfg {
             if core != 1 {
               return Ok(());
             }
+            let stop_tx = hand_rx
+              .recv()
+              .await
+              .map_err(|_| String::from("stop sender handoff closed"))?;
             let mut observed = None;
             for _ in 0..400 {
               let tenant_id = TenantId::new(10).ok_or_else(|| String::from("tenant id"))?;
@@ -349,10 +352,6 @@ shared: SharedEngineCfg {
             if consumed.is_some() {
               return Err(String::from("overdue usage delta row was not consumed"));
             }
-            let stop_tx = hand_rx
-              .recv()
-              .await
-              .map_err(|_| String::from("stop sender handoff closed"))?;
             drop(stop_tx);
             Ok(())
           }
@@ -399,10 +398,10 @@ impl CdcFeedSpi for LeaseThenDdlCdcFeed {
     }
     match self.step {
       0 => {
-        self.step = 1;
         if !self.wait_key(b"__test_core1_ready").await {
           return Ok(None);
         }
+        self.step = 1;
         let ts = Tso::new(500);
         Ok(Some(CdcChangeBatch {
           slot: self.slot,
@@ -416,10 +415,10 @@ impl CdcFeedSpi for LeaseThenDdlCdcFeed {
         }))
       }
       1 => {
-        self.step = 2;
         if !self.wait_key(b"__test_emit_ddl").await {
           return Ok(None);
         }
+        self.step = 2;
         let ts = Tso::new(900);
         Ok(Some(CdcChangeBatch {
           slot: self.slot,
@@ -534,17 +533,17 @@ fn node_lease_invalidation_does_not_block_unsubscribed_worker_control_ts() -> Te
             let core2_stop = core_stop.clone();
             async move {
               if core == 2 {
+                drop(hand_rx);
                 // Keep core 2 unsubscribed from org 10 while draining broadcast events until stop closes.
-                loop {
-                  match select(core2_stop.recv(), inv.recv()).await {
-                    Either::Right(Ok(ev)) => {
-                      let _ = engine.apply_invalidation(ev);
-                    }
-                    _ => break,
-                  }
+                while let Either::Right(Ok(ev)) = select(core2_stop.recv(), inv.recv()).await {
+                  let _ = engine.apply_invalidation(ev);
                 }
                 return Ok(());
               }
+              let stop_tx = hand_rx
+                .recv()
+                .await
+                .map_err(|_| String::from("stop sender handoff closed"))?;
               engine
                 .ensure_org_dbs_loaded(OrgId::new(10), TimeoutBudget::empty())
                 .await
@@ -597,10 +596,6 @@ fn node_lease_invalidation_does_not_block_unsubscribed_worker_control_ts() -> Te
                   "unsubscribed core 2 blocked node applied_control_ts convergence after NodeLease",
                 ));
               }
-              let stop_tx = hand_rx
-                .recv()
-                .await
-                .map_err(|_| String::from("stop sender handoff closed"))?;
               drop(stop_tx);
               Ok(())
             }

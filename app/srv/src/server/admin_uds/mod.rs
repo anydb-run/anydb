@@ -138,7 +138,7 @@ mod tenant_uds {
   use anydb_spi_type::{EngineId, PrincipalId};
   use anydb_spi_type::{EngineMask, TenantId};
   use anydb_tenant::TenantPlane;
-  use hio_exec::try_spawn_local_in;
+  use hio_exec::{cold_pin, try_spawn_local_in};
   use hio_trait::Shutdown as IoShutdown;
 
   type UnixStream = hio_uds::UnixStream<hio::PlatDriver>;
@@ -735,9 +735,12 @@ mod tenant_uds {
         .await
       }
     };
-    match try_spawn_local_in(BACKGROUND_GROUP, async move {
-      run_admin_uds_listener(listener, task_stop, socket_path, admin_handler).await;
-    }) {
+    match try_spawn_local_in(
+      BACKGROUND_GROUP,
+      cold_pin(move || async move {
+        run_admin_uds_listener(listener, task_stop, socket_path, admin_handler).await;
+      }),
+    ) {
       Ok(handle) => Ok(handle),
       Err(err) => {
         let _ = hio_fs::remove_file(&*hio::current_driver(), &cleanup_path).await;

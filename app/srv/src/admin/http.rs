@@ -21,7 +21,7 @@ use anydb_net::Shutdown;
 use anydb_spi_tenant::TenantPlaneSpi;
 use hio_chan::{MAsyncRx, mpmc};
 use hio_conn::CoreStat as ServerStat;
-use hio_exec::{JoinHandle, spawn_local, timeout};
+use hio_exec::{JoinHandle, cold_pin, spawn_local, timeout};
 use hio_http_base::vocab::StatusCode;
 use hio_srv::{Ctx, Layer, Response, Router, Server, Service, SrvCfg, mw::BodyLimit};
 use serde::Serialize;
@@ -540,7 +540,8 @@ impl<C> Layer<C> for NotFoundLayer {
 
 impl<S, C: Service<S>> Service<S> for NotFoundService<C> {
   async fn call(&self, ctx: Ctx<S>) -> Response {
-    let resp = self.inner.call(ctx).await;
+    // Box the inner 18-route dispatch future off-stack in this control-plane layer.
+    let resp = cold_pin(|| self.inner.call(ctx)).await;
     if resp.status() == StatusCode::NOT_FOUND {
       missing_response()
     } else {
@@ -647,31 +648,37 @@ pub async fn serve_with_report_and_usage(
       stop,
     )));
   }
-  let router = Router::with_state(state)
-    .get("/metrics", metrics)
-    .get("/healthz", healthz)
-    .get("/livez", livez)
-    .post("/api/v1/worker/deploy", worker_deploy)
-    .get("/api/v1/worker/secret", worker_secret_get)
-    .post("/api/v1/worker/secret", worker_secret_post)
-    .delete("/api/v1/worker/secret", worker_secret_delete)
-    .post("/api/v1/point-stats/reset", reset_point_stats)
-    .get("/api/v1/witness/status", witness_status)
-    .post("/api/v1/witness/add-candidate", witness_add_candidate)
-    .post("/api/v1/witness/begin-reconfig", witness_begin_reconfig)
-    .post("/api/v1/obj/pool/drain", obj_pool_drain)
-    .get("/api/v1/obj/pool/rebalance", obj_pool_rebalance)
-    .post("/api/v1/obj/pool/weight", obj_pool_weight)
-    .post("/api/v1/obj/pool/drive", obj_pool_drive)
-    .post(
-      "/api/v1/obj/pool/expand/preflight",
-      obj_pool_expand_preflight,
-    )
-    .post("/api/v1/obj/pool/expand", obj_pool_expand)
-    .layer(NotFoundLayer)
-    .layer(auth_layer)
-    .layer(BodyLimit::new(MAX_ADMIN_BODY_BYTES));
   let _guards = TaskLiAbortGuard(task_handles);
-  server.serve(router).await.map_err(Error::Hio)?;
+  // Construct the 18-route chained Router and 3 middleware Layers inside a
+  // transient cold frame so debug builds do not reserve it on the caller stack.
+  cold_pin(move || {
+    let router = Router::with_state(state)
+      .get("/metrics", metrics)
+      .get("/healthz", healthz)
+      .get("/livez", livez)
+      .post("/api/v1/worker/deploy", worker_deploy)
+      .get("/api/v1/worker/secret", worker_secret_get)
+      .post("/api/v1/worker/secret", worker_secret_post)
+      .delete("/api/v1/worker/secret", worker_secret_delete)
+      .post("/api/v1/point-stats/reset", reset_point_stats)
+      .get("/api/v1/witness/status", witness_status)
+      .post("/api/v1/witness/add-candidate", witness_add_candidate)
+      .post("/api/v1/witness/begin-reconfig", witness_begin_reconfig)
+      .post("/api/v1/obj/pool/drain", obj_pool_drain)
+      .get("/api/v1/obj/pool/rebalance", obj_pool_rebalance)
+      .post("/api/v1/obj/pool/weight", obj_pool_weight)
+      .post("/api/v1/obj/pool/drive", obj_pool_drive)
+      .post(
+        "/api/v1/obj/pool/expand/preflight",
+        obj_pool_expand_preflight,
+      )
+      .post("/api/v1/obj/pool/expand", obj_pool_expand)
+      .layer(NotFoundLayer)
+      .layer(auth_layer)
+      .layer(BodyLimit::new(MAX_ADMIN_BODY_BYTES));
+    server.serve(router)
+  })
+  .await
+  .map_err(Error::Hio)?;
   Ok(())
 }

@@ -53,6 +53,10 @@ fn base_kv_s3_cfg(
   cfg.engine.shared.data_dir = Some(dir.to_path_buf());
   cfg.engine.shared.worker_core_cnt = worker_cnt;
   cfg.engine.shared.node_id = Some(1);
+  cfg.shutdown_grace_ms = 2_000;
+  let shard_cnt = worker_cnt.clamp(1, 64) as u32;
+  cfg.node.shard_count = Some(shard_cnt);
+  cfg.node.init_shard_li = Some((0..u64::from(shard_cnt)).collect());
   cfg.node.enabled_role_li = vec![NodeRole::Obj, NodeRole::Kv, NodeRole::S3, NodeRole::Compact];
   let mut kv_port = None;
   for _ in 0..32 {
@@ -460,8 +464,15 @@ fn spawn_notify_child_if_requested() -> Result<Option<TestResult>, TestError> {
   cfg.node.s3_listen = Some(s3_raw.parse()?);
   cfg.node.peer_listen = Some(peer_raw.parse()?);
   let (_stop_tx, stop_rx) = mpmc::null_async();
-  let res =
-    run_generic_topology_until_unpinned(cfg, stop_rx).map_err(|e| -> TestError { e.into() });
+  let res = match ThreadBuilder::new()
+    .name(String::from("if125_notify_child"))
+    .stack_size(8 * 1024 * 1024)
+    .spawn(move || run_generic_topology_until_unpinned(cfg, stop_rx))?
+    .join()
+  {
+    Ok(inner) => inner.map_err(|e| -> TestError { e.into() }),
+    Err(_) => Err("notify child topology thread panicked".into()),
+  };
   let status = match &res {
     Ok(()) => String::from("ok"),
     Err(err) => err.to_string(),
@@ -660,17 +671,37 @@ fn uninit_node_with_admin_uds_emits_ready_once_before_init_and_opens_business_af
 
     driver.proc_kill(child.pid, ProcSignal::Terminate)?;
     let mut exit_status = None;
-    for _ in 0..200 {
+    let mut exited_without_done = false;
+    let exit_deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < exit_deadline {
       if let Ok(raw) = fs::read_to_string(&done_file) {
         exit_status = Some(raw);
         break;
       }
+      let proc_exited = match fs::read_to_string(format!("/proc/{}/stat", child.pid)) {
+        Ok(stat) => stat
+          .rsplit_once(')')
+          .and_then(|(_, rest)| rest.split_whitespace().next())
+          .is_some_and(|state| state == "Z" || state == "X"),
+        Err(err) => err.kind() == ErrorKind::NotFound,
+      };
+      if proc_exited {
+        if let Ok(raw) = fs::read_to_string(&done_file) {
+          exit_status = Some(raw);
+        } else {
+          exited_without_done = true;
+        }
+        break;
+      }
       sleep(Duration::from_millis(25)).await;
+    }
+    if exit_status.is_none() && !exited_without_done {
+      let _ = driver.proc_kill(child.pid, ProcSignal::Kill);
     }
     assert_eq!(
       exit_status.as_deref(),
       Some("ok"),
-      "notify child must exit cleanly on SIGTERM"
+      "notify child must exit cleanly on SIGTERM (exited_without_done={exited_without_done})"
     );
     Ok::<(), Box<dyn error::Error>>(())
   }))?;

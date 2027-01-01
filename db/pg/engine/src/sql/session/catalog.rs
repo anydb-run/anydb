@@ -41,13 +41,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
   ) -> PgResult<Rc<EmbedCatalog>> {
     let org_id = engine::OrgId::new(self.identity.auth.tenant_id.get());
     let db_id = DatabaseId::new(self.identity.auth.db_id.get());
-    let db_list_refreshed = if self.engine.catalog.dir.borrow().org_dbs_loaded(org_id) {
+    if self.engine.catalog.dir.borrow().org_dbs_loaded(org_id) {
       pinned(|| self.engine.ensure_db_loaded(org_id, db_id, budget))
         .await
         .map_err(engine_diag)?;
-      false
     } else {
-      let (_, refreshed) = pinned(|| {
+      pinned(|| {
         try_join(
           self.engine.ensure_db_loaded(org_id, db_id, budget),
           self.engine.ensure_org_dbs_loaded(org_id, budget),
@@ -55,27 +54,24 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       })
       .await
       .map_err(engine_diag)?;
-      refreshed
-    };
+    }
     let epoch = self.engine.db_epoch(org_id, db_id);
     let org_epoch = self.engine.sys_org_epoch();
+    let (org_dbs_epoch, org_dbs_loaded) = {
+      let dir = self.engine.catalog.dir.borrow();
+      (dir.org_dbs_epoch(org_id), dir.org_dbs_loaded(org_id))
+    };
     let reads_slots = self.active_statement_reads_replication_slots();
     let has_index_overlay = !self.txn.index_overlay.borrow().is_empty();
     if !reads_slots
       && !has_index_overlay
-      && !db_list_refreshed
+      && org_dbs_loaded
       && self.plan.cached_epoch == epoch
       && self.plan.cached_org_epoch == org_epoch
+      && self.plan.cached_org_dbs_epoch == org_dbs_epoch
       && let Some(cached) = &self.plan.cached_catalog
     {
       return Ok(Rc::clone(cached));
-    }
-    if db_list_refreshed {
-      self
-        .engine
-        .catalog
-        .catalog_snap_cache
-        .evict_db(org_id, db_id);
     }
     let temp_owner = u32::try_from(self.backend_pid())
       .ok()
@@ -92,12 +88,13 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     if !reads_slots
       && !has_temp
       && !has_index_overlay
-      && !db_list_refreshed
-      && let Some(shared) = self
-        .engine
-        .catalog
-        .catalog_snap_cache
-        .get(org_id, db_id, epoch)
+      && org_dbs_loaded
+      && let Some(shared) =
+        self
+          .engine
+          .catalog
+          .catalog_snap_cache
+          .get(org_id, db_id, epoch, org_dbs_epoch)
     {
       let layout_changed = self.plan.cached_catalog.as_ref().is_some_and(|prev| {
         super::super::plan_cache::table_layout_changed(
@@ -119,6 +116,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       });
       self.plan.cached_epoch = epoch;
       self.plan.cached_org_epoch = org_epoch;
+      self.plan.cached_org_dbs_epoch = org_dbs_epoch;
       self.plan.cached_catalog = Some(Rc::clone(&shared));
       if layout_changed {
         self.engine.invalidate_db_plan_cache(org_id, db_id);
@@ -162,6 +160,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         )
       })?;
     let built_org_epoch = self.engine.sys_org_epoch();
+    let built_org_dbs_epoch = self.engine.catalog.dir.borrow().org_dbs_epoch(org_id);
     let snapshot = self
       .engine
       .org_snapshot(org_id, budget)
@@ -222,10 +221,16 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     }
     built.install_roles(&snapshot);
     built.replication_slot_li = replication_slot_li;
-    // Do not republish an evicted role graph after an asynchronous catalog read.
+    // Do not republish an evicted role graph or stale database list after an
+    // asynchronous catalog read.
+    let dir_fresh = {
+      let dir = self.engine.catalog.dir.borrow();
+      dir.org_dbs_loaded(org_id) && dir.org_dbs_epoch(org_id) == built_org_dbs_epoch
+    };
     built.is_shared = !has_temp
       && !has_index_overlay
       && !reads_slots
+      && dir_fresh
       && self.engine.sys_org_epoch() == built_org_epoch;
     let layout_changed = self.plan.cached_catalog.as_ref().is_some_and(|prev| {
       super::super::plan_cache::table_layout_changed(
@@ -251,11 +256,20 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         .engine
         .catalog
         .catalog_snap_cache
-        .insert(org_id, db_id, built_epoch, Rc::clone(&built))
+        .insert(
+          engine::CatalogSnapKey {
+            org_id,
+            db_id,
+            epoch: built_epoch,
+            org_dbs_epoch: built_org_dbs_epoch,
+          },
+          Rc::clone(&built),
+        )
         .map_err(|err| internal(&err.to_string()))?;
     }
     self.plan.cached_epoch = built_epoch;
     self.plan.cached_org_epoch = built_org_epoch;
+    self.plan.cached_org_dbs_epoch = built_org_dbs_epoch;
     self.plan.cached_catalog = Some(Rc::clone(&built));
     if !has_index_overlay {
       if layout_changed {

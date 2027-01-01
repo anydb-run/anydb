@@ -373,6 +373,8 @@ pub(super) struct PlanPlane<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
   pub(super) cached_epoch: u64,
   /// `_sys` org/role epoch observed when `cached_catalog` was captured.
   pub(super) cached_org_epoch: u64,
+  /// Org database-list epoch observed when `cached_catalog` was captured.
+  pub(super) cached_org_dbs_epoch: u64,
   /// Resident catalog snapshot, rebuilt when `cached_epoch` falls behind.
   pub(super) cached_catalog: Option<Rc<EmbedCatalog>>,
   /// Whether this session currently owns at least one temporary table.

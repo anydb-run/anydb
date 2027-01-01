@@ -644,6 +644,7 @@ pub(super) async fn sync_shard_intents<O: ObjStore, D: FsExtDriver>(
       }
       let maybe_after = c
         .seg_summary_struct(*first_seq)
+        .or_else(|| c.staged_summary(*first_seq))
         .is_none_or(|s| s.last_seq > intent_seq);
       if maybe_after {
         missing_segs.push((*first_seq, obj_key.clone()));

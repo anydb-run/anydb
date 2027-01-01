@@ -388,7 +388,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<()> {
-    pinned(|| self.parse_inner(name, sql, param_oid_li, timeout, abort)).await
+    hio_exec::cold_pin(|| self.parse_inner(name, sql, param_oid_li, timeout, abort)).await
   }
 
   async fn bind(&mut self, req: BindReq<'_>) -> PgResult<()> {
@@ -549,7 +549,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
       && !self.txn.explicit
       && self.txn.state == TransactionStatus::Idle
     {
-      pinned(|| self.discard_idle_txn(budget)).await?;
+      hio_exec::cold_pin(|| self.discard_idle_txn(budget)).await?;
     }
     Ok(())
   }
@@ -564,7 +564,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
         let budget = stream.budget;
         drop(stream);
         if !explicit && !self.txn.explicit && self.txn.state == TransactionStatus::Idle {
-          pinned(|| self.discard_idle_txn(budget)).await?;
+          hio_exec::cold_pin(|| self.discard_idle_txn(budget)).await?;
         }
       }
     }
@@ -598,17 +598,24 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
   }
 
   async fn abort_and_rollback(&mut self) -> PgResult<()> {
-    self.plan.portal.clear();
-    self.plan.active_portal.replace(None);
-    self.output.copy_in_state = None;
-    self.output.copy_out_stream = None;
-    self.reset_output();
-    let reset = pinned(|| self.reset_txn_after_abort(TimeoutBudget::empty(), true)).await;
-    let release = pinned(|| self.release_table_locks_durable(TimeoutBudget::empty())).await;
-    if let Some(diag) = self.commit_cancel_diag() {
-      return Err(diag);
-    }
-    reset.and(release)
+    hio_exec::cold_pin(|| async move {
+      self.plan.portal.clear();
+      self.plan.active_portal.replace(None);
+      self.output.copy_in_state = None;
+      self.output.copy_out_stream = None;
+      self.reset_output();
+      let reset = self
+        .reset_txn_after_abort(TimeoutBudget::empty(), true)
+        .await;
+      let release = self
+        .release_table_locks_durable(TimeoutBudget::empty())
+        .await;
+      if let Some(diag) = self.commit_cancel_diag() {
+        return Err(diag);
+      }
+      reset.and(release)
+    })
+    .await
   }
 
   async fn mark_failed(&mut self) -> PgResult<()> {
@@ -643,36 +650,39 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<()> {
-    run_keyed!(self, async {
-      if abort.is_aborted() {
-        if let Some(mut state) = self.output.copy_in_state.take() {
-          self.copy_in_discard(&mut state.decoder).await;
-        }
-        return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling COPY stream"));
-      }
-      let Some(mut state) = self.output.copy_in_state.take() else {
-        return Err(pg_error(
-          SQLSTATE_PROTOCOL_VIOLATION,
-          "COPY data outside COPY FROM STDIN",
-        ));
-      };
-      let outcome = self
-        .copy_in_feed(&state.payload, &mut state.decoder, data, timeout, abort)
-        .await;
-      match outcome {
-        Ok(()) => {
-          self.output.copy_in_state = Some(state);
-          Ok(())
-        }
-        Err(diag) => {
-          self.copy_in_discard(&mut state.decoder).await;
-          if self.txn.state == TransactionStatus::InTransaction {
-            self.mark_failed().await?;
+    run_keyed!(
+      self,
+      hio_exec::cold_pin(|| async move {
+        if abort.is_aborted() {
+          if let Some(mut state) = self.output.copy_in_state.take() {
+            self.copy_in_discard(&mut state.decoder).await;
           }
-          Err(diag)
+          return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling COPY stream"));
         }
-      }
-    })
+        let Some(mut state) = self.output.copy_in_state.take() else {
+          return Err(pg_error(
+            SQLSTATE_PROTOCOL_VIOLATION,
+            "COPY data outside COPY FROM STDIN",
+          ));
+        };
+        let outcome = self
+          .copy_in_feed(&state.payload, &mut state.decoder, data, timeout, abort)
+          .await;
+        match outcome {
+          Ok(()) => {
+            self.output.copy_in_state = Some(state);
+            Ok(())
+          }
+          Err(diag) => {
+            self.copy_in_discard(&mut state.decoder).await;
+            if self.txn.state == TransactionStatus::InTransaction {
+              self.mark_failed().await?;
+            }
+            Err(diag)
+          }
+        }
+      })
+    )
   }
 
   async fn next_copy_out(
@@ -680,35 +690,38 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<CopyOutStep> {
-    run_keyed!(self, async {
-      if abort.is_aborted() {
-        self.discard_copy_out(timeout).await;
-        return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling COPY stream"));
-      }
-      let stepped = {
-        let Some(stream) = self.output.copy_out_stream.as_mut() else {
-          return Ok(CopyOutStep::Done(String::from("COPY 0")));
-        };
-        let now_micro = self.env.stmt_now_micro;
-        match stream.next(timeout, abort, now_micro).await {
-          Ok(Some(chunk)) => Ok(CopyOutStep::Chunk(chunk)),
-          Ok(None) => Ok(CopyOutStep::Done(command_tag("COPY", stream.row_cnt()))),
-          Err(diag) => Err(diag),
-        }
-      };
-      match stepped {
-        Ok(step) => {
-          if matches!(step, CopyOutStep::Done(_)) {
-            self.finish_copy_out(timeout).await?;
-          }
-          Ok(step)
-        }
-        Err(diag) => {
+    run_keyed!(
+      self,
+      hio_exec::cold_pin(|| async move {
+        if abort.is_aborted() {
           self.discard_copy_out(timeout).await;
-          Err(diag)
+          return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling COPY stream"));
         }
-      }
-    })
+        let stepped = {
+          let Some(stream) = self.output.copy_out_stream.as_mut() else {
+            return Ok(CopyOutStep::Done(String::from("COPY 0")));
+          };
+          let now_micro = self.env.stmt_now_micro;
+          match stream.next(timeout, abort, now_micro).await {
+            Ok(Some(chunk)) => Ok(CopyOutStep::Chunk(chunk)),
+            Ok(None) => Ok(CopyOutStep::Done(command_tag("COPY", stream.row_cnt()))),
+            Err(diag) => Err(diag),
+          }
+        };
+        match stepped {
+          Ok(step) => {
+            if matches!(step, CopyOutStep::Done(_)) {
+              self.finish_copy_out(timeout).await?;
+            }
+            Ok(step)
+          }
+          Err(diag) => {
+            self.discard_copy_out(timeout).await;
+            Err(diag)
+          }
+        }
+      })
+    )
   }
 
   async fn copy_in_finish(&mut self, timeout: TimeoutBudget, abort: &AbortToken) -> PgResult<u64> {

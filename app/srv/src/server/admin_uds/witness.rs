@@ -44,7 +44,7 @@ use anydb_tenant::TenantPlane;
 use hio_chan::{MAsyncTx, mpmc};
 use hio_exec::timeout;
 #[cfg(feature = "role-consensus")]
-use hio_exec::try_spawn_local_in;
+use hio_exec::{cold_pin, try_spawn_local_in};
 #[cfg(feature = "role-consensus")]
 use hio_trait::Shutdown as IoShutdown;
 
@@ -370,9 +370,12 @@ pub(in crate::server) async fn start_witness_admin_uds_task(
     let client_tx = witness_tx.clone();
     async move { handle_witness_uds_client(stream, client_tx).await }
   };
-  match try_spawn_local_in(BACKGROUND_GROUP, async move {
-    run_admin_uds_listener(listener, task_stop, socket_path, witness_handler).await;
-  }) {
+  match try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      run_admin_uds_listener(listener, task_stop, socket_path, witness_handler).await;
+    }),
+  ) {
     Ok(handle) => Ok(handle),
     Err(err) => {
       let _ = hio_fs::remove_file(&*hio::current_driver(), &cleanup_path).await;

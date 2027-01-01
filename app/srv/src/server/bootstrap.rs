@@ -18,7 +18,7 @@ use std::{io::Error as IoError, rc::Rc};
 use anydb_net::Shutdown;
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_conn::CoreStat as ServerStat;
-use hio_exec::{Either, JoinHandle, select, spawn_local, timeout};
+use hio_exec::{Either, JoinHandle, cold_pin, select, spawn_local, timeout};
 #[cfg(all(any(feature = "role-kv", feature = "role-obj"), feature = "quic-mtls"))]
 use hio_rpc::PeerRpcSetServer;
 #[cfg(any(feature = "role-kv", feature = "role-obj"))]
@@ -334,7 +334,8 @@ pub fn spawn_admin_task(
   stop: Shutdown,
   error: Rc<RefCell<Option<Error>>>,
 ) -> JoinHandle<()> {
-  spawn_local(async move {
+  // Isolate the 18-route admin HTTP server future on the heap off core 0's startup frame.
+  spawn_local(cold_pin(move || async move {
     if let Err(err) = serve_with_report_and_usage(addr, state, stop.clone()).await {
       {
         let mut slot = error.borrow_mut();
@@ -344,7 +345,7 @@ pub fn spawn_admin_task(
       }
       stop.trigger();
     }
-  })
+  }))
 }
 
 /// Arms one process signal watch and fans a real signal out to every worker.

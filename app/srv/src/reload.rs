@@ -23,9 +23,9 @@ use hio_chan::{
   oneshot::{self, OneshotRx, OneshotTx},
 };
 use hio_conn::{CoreStat as ServerStat, CoreStatZeroGuard};
-#[cfg(target_os = "linux")]
-use hio_exec::spawn_local;
 use hio_exec::{Deadline, Either, select, timeout, timeout_at, try_now_ns};
+#[cfg(target_os = "linux")]
+use hio_exec::{cold_pin, spawn_local};
 #[cfg(target_os = "linux")]
 use hio_signal::SignalError;
 use hio_signal::{Control, ControlEvent};
@@ -737,7 +737,7 @@ pub fn arm_reload_watcher(
   {
     Ok(sig_ctrl) => {
       let ctrl = Rc::clone(&controller);
-      spawn_local(async move {
+      spawn_local(cold_pin(move || async move {
         let ctx = ReloadWatcherCtx {
           stop: &stop,
           stop_tx_li: &stop_tx_li,
@@ -759,7 +759,7 @@ pub fn arm_reload_watcher(
           }
         })
         .await;
-      });
+      }));
     }
     Err(err) => warn!("anydbd: graceful reload signal watcher unavailable: {err}"),
   }

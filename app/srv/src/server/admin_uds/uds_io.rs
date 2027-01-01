@@ -15,7 +15,7 @@ use anydb_admin_proto::{UDS_FRAME_LEN_PREFIX_BYTE, decode_uds_frame_len, encode_
 use anydb_net::Shutdown;
 use hio::current_net_core;
 use hio_buf::{ReadRentExt, WriteRentExt};
-use hio_exec::{Either, select, spawn_blocking, try_spawn_local_in};
+use hio_exec::{Either, cold_pin, select, spawn_blocking, try_spawn_local_in};
 use hio_net::{AcceptBackoff, retry_accept_with};
 use hio_sync::{Gate, Semaphore};
 use hio_trait::{IoResult, UdsDriver};
@@ -68,30 +68,33 @@ pub(super) async fn run_admin_uds_listener<H, Fut>(
         let client_sock = socket_path.clone();
         let client_stop = stop.clone();
         let client_handler = on_conn.clone();
-        if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-          let _permit = permit;
-          let _guard = guard;
-          if let Err(err) = enforce_socket_mode_async(&client_sock).await {
-            log::warn!("anydbd: admin uds permission check failed: {err}");
-            let _ = stream.close().await;
-            return;
-          }
-          match select(
-            client_stop.wait(),
-            hio_exec::timeout(ADMIN_UDS_CONN_TIMEOUT, client_handler(stream)),
-          )
-          .await
-          {
-            Either::Left(()) => {}
-            Either::Right(Err(err)) => {
-              log::debug!("anydbd: admin uds request timed out: {err}");
+        if let Err(err) = try_spawn_local_in(
+          BACKGROUND_GROUP,
+          cold_pin(move || async move {
+            let _permit = permit;
+            let _guard = guard;
+            if let Err(err) = enforce_socket_mode_async(&client_sock).await {
+              log::warn!("anydbd: admin uds permission check failed: {err}");
+              let _ = stream.close().await;
+              return;
             }
-            Either::Right(Ok(Err(err))) => {
-              log::debug!("anydbd: admin uds client error: {err}");
+            match select(
+              client_stop.wait(),
+              hio_exec::timeout(ADMIN_UDS_CONN_TIMEOUT, client_handler(stream)),
+            )
+            .await
+            {
+              Either::Left(()) => {}
+              Either::Right(Err(err)) => {
+                log::debug!("anydbd: admin uds request timed out: {err}");
+              }
+              Either::Right(Ok(Err(err))) => {
+                log::debug!("anydbd: admin uds client error: {err}");
+              }
+              Either::Right(Ok(Ok(()))) => {}
             }
-            Either::Right(Ok(Ok(()))) => {}
-          }
-        }) {
+          }),
+        ) {
           log::debug!("anydbd: admin uds task spawn failed: {err}");
         }
       }

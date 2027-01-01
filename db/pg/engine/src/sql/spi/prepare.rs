@@ -95,7 +95,160 @@ fn prepared_params_match(slot: &Prepared, param_oid_li: &[Oid]) -> bool {
     })
 }
 
+/// Materialized slot payload written into `self.plan.prepared`.
+struct PreparedSlot<'a> {
+  name: &'a str,
+  trimmed_sql: Rc<str>,
+  can_fast_exec: bool,
+  needs_cluster_view: bool,
+  param_oid_li: Rc<Vec<u32>>,
+  param_type_slice: &'a [SqlType],
+  col_name_li: Rc<Vec<String>>,
+  col_ty_li: Rc<Vec<SqlType>>,
+  col_tymod_li: Rc<Vec<i32>>,
+  cached_plan: Option<CachedPlan>,
+}
+
+/// Inputs forwarded to the cold cache-miss branch of `parse_inner`.
+struct MissParseReq<'a> {
+  name: &'a str,
+  text: &'a str,
+  key_sql: &'a str,
+  needs_cluster_view: bool,
+  param_oid_li: &'a [u32],
+  param_type_slice: &'a [SqlType],
+  preloaded_catalog: Option<Rc<EmbedCatalog>>,
+  timeout: TimeoutBudget,
+}
+
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<B, P> {
+  fn try_reuse_session_prepared(
+    &mut self,
+    name: &str,
+    text: &str,
+    param_oid_li: &[Oid],
+    org_id: OrgId,
+    db_id: DatabaseId,
+  ) -> bool {
+    let hit = !self.txn.host_batch
+      && self.txn.state != TransactionStatus::FailedTransaction
+      && self.guc.map.get(SQL_MODE_VAR).is_none()
+      && self.plan.cached_catalog.is_some()
+      && self.plan.cached_epoch == self.engine.db_epoch(org_id, db_id)
+      && self.plan.cached_org_epoch == self.engine.sys_org_epoch()
+      && self.plan.cached_org_dbs_epoch == self.engine.catalog.dir.borrow().org_dbs_epoch(org_id)
+      && self.plan.prepared.get(name).is_some_and(|slot| {
+        slot.trimmed_sql.as_ref() == text
+          && prepared_params_match(slot, param_oid_li)
+          && self.cached_plan_entry(slot).is_some()
+      });
+    if hit && let Some(slot) = self.plan.prepared.get_mut(name) {
+      slot.from_sql = false;
+    }
+    hit
+  }
+
+  /// Parses `text` outside the async generator frame so `Parsed` never inflates
+  /// `parse_inner` or `parse_inner_miss`.
+  #[inline(never)]
+  fn analyze_miss_stmt(&self, text: &str, check_host_batch: bool) -> PgResult<bool> {
+    if text.is_empty() {
+      if check_host_batch {
+        self.check_host_batch_stmt(None)?;
+      }
+      return Ok(false);
+    }
+    let parsed = parse(text).map_err(|err| pg_error(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
+    if check_host_batch {
+      self.check_host_batch_stmt(Some(&parsed))?;
+    }
+    Ok(parsed.stmt_li.first().is_some_and(|&stmt_id| {
+      matches!(
+        parsed.stmt(stmt_id),
+        Stmt::Select(_)
+          | Stmt::Insert(_)
+          | Stmt::Update(_)
+          | Stmt::Delete(_)
+          | Stmt::Merge(_)
+          | Stmt::Copy(_)
+      )
+    }))
+  }
+
+  #[inline(never)]
+  fn probe_view_dml_describe(&self, catalog: &EmbedCatalog, text: &str) -> Option<(String, bool)> {
+    view_dml_describe_sql(
+      &self.engine,
+      catalog,
+      &self.identity.auth,
+      &self.guc.map,
+      text,
+    )
+  }
+
+  #[inline(never)]
+  fn probe_pl_select_describe(&self, text: &str) -> Option<PlSelectDesc> {
+    self.pl_select_describe(text)
+  }
+
+  #[inline(never)]
+  fn bind_cached_typed_cold(
+    &mut self,
+    catalog: &EmbedCatalog,
+    sql: &str,
+    param_type_li: &[SqlType],
+  ) -> PgResult<Rc<CachedPlanEntry>> {
+    self.bind_cached_typed(catalog, sql, param_type_li)
+  }
+
+  #[inline(never)]
+  async fn catalog_snapshot_cold(&mut self, timeout: TimeoutBudget) -> PgResult<Rc<EmbedCatalog>> {
+    hio_exec::cold_pin(|| self.catalog_snapshot(timeout)).await
+  }
+
+  #[inline(never)]
+  async fn refresh_stale_catalog_cold(
+    &mut self,
+    timeout: TimeoutBudget,
+  ) -> PgResult<Rc<EmbedCatalog>> {
+    hio_exec::cold_pin(|| self.refresh_stale_catalog(timeout)).await
+  }
+
+  #[inline(never)]
+  fn upsert_prepared_slot(&mut self, data: PreparedSlot<'_>) {
+    if let Some(slot) = self.plan.prepared.get_mut(data.name) {
+      slot.trimmed_sql = data.trimmed_sql;
+      slot.can_fast_exec = data.can_fast_exec;
+      slot.from_sql = false;
+      slot.needs_cluster_view = data.needs_cluster_view;
+      slot.param_oid_li = data.param_oid_li;
+      slot.cache_param_type_li.clear();
+      slot
+        .cache_param_type_li
+        .extend_from_slice(data.param_type_slice);
+      slot.col_name_li = data.col_name_li;
+      slot.col_ty_li = data.col_ty_li;
+      slot.col_tymod_li = data.col_tymod_li;
+      slot.cached_plan = data.cached_plan;
+    } else {
+      self.plan.prepared.insert(
+        data.name.to_owned(),
+        Prepared {
+          trimmed_sql: data.trimmed_sql,
+          can_fast_exec: data.can_fast_exec,
+          from_sql: false,
+          needs_cluster_view: data.needs_cluster_view,
+          param_oid_li: data.param_oid_li,
+          cache_param_type_li: data.param_type_slice.to_vec(),
+          col_name_li: data.col_name_li,
+          col_ty_li: data.col_ty_li,
+          col_tymod_li: data.col_tymod_li,
+          cached_plan: data.cached_plan,
+        },
+      );
+    }
+  }
+
   pub(super) async fn parse_inner(
     &mut self,
     name: &str,
@@ -124,21 +277,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       .await
       .map_err(engine_diag)?;
     diag::check_deadline(timeout)?;
-    if !self.txn.host_batch
-      && self.txn.state != TransactionStatus::FailedTransaction
-      && self.guc.map.get(SQL_MODE_VAR).is_none()
-      && self.plan.cached_catalog.is_some()
-      && self.plan.cached_epoch == self.engine.db_epoch(org_id, db_id)
-      && self.plan.cached_org_epoch == self.engine.sys_org_epoch()
-      && self.plan.prepared.get(name).is_some_and(|slot| {
-        slot.trimmed_sql.as_ref() == text
-          && prepared_params_match(slot, param_oid_li)
-          && self.cached_plan_entry(slot).is_some()
-      })
-    {
-      if let Some(slot) = self.plan.prepared.get_mut(name) {
-        slot.from_sql = false;
-      }
+    if self.try_reuse_session_prepared(name, text, param_oid_li, org_id, db_id) {
       return Ok(());
     }
     let mut stack_oid_li = [0_u32; STACK_OID_CAP];
@@ -150,8 +289,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     let has_custom_oid = param_oid_li
       .iter()
       .any(|&oid| oid != 0 && OidMap::from_oid(Oid::new(oid)).is_none());
-    let mut preloaded_catalog = if has_custom_oid {
-      Some(self.catalog_snapshot(timeout).await?)
+    let preloaded_catalog = if has_custom_oid {
+      Some(self.catalog_snapshot_cold(timeout).await?)
     } else {
       None
     };
@@ -169,86 +308,72 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       } else {
         (text, resolved_ty_li)
       };
-    let cached = self.lookup_plan_cache(key_sql, param_type_slice);
-    // Cached portals may execute directly without simple-statement dispatch.
-    let parsed_stmt = if text.is_empty() || (cached.is_some() && !self.txn.host_batch) {
-      None
-    } else {
-      Some(parse(text).map_err(|err| pg_error(SQLSTATE_SYNTAX_ERROR, err.to_string()))?)
-    };
-    if self.txn.host_batch {
-      self.check_host_batch_stmt(parsed_stmt.as_ref())?;
-    }
-    if let Some(entry) = cached {
+    if let Some(entry) = self.lookup_plan_cache(key_sql, param_type_slice) {
+      if self.txn.host_batch {
+        let _ = self.analyze_miss_stmt(text, true)?;
+      }
       let merged_param_oid_li = merge_param_oid_li(param_oid_li, &entry.inferred_param_li);
       let cached_plan = Some(self.make_cached_plan(Rc::clone(&entry)));
-      if let Some(slot) = self.plan.prepared.get_mut(name) {
-        slot.trimmed_sql = Rc::clone(&entry.trimmed_sql);
-        slot.can_fast_exec = entry.can_fast_exec;
-        slot.from_sql = false;
-        slot.needs_cluster_view = needs_cluster_view;
-        slot.param_oid_li = merged_param_oid_li;
-        slot.cache_param_type_li.clear();
-        slot.cache_param_type_li.extend_from_slice(param_type_slice);
-        slot.col_name_li = Rc::clone(&entry.col_name_li);
-        slot.col_ty_li = Rc::clone(&entry.col_ty_li);
-        slot.col_tymod_li = Rc::clone(&entry.col_tymod_li);
-        slot.cached_plan = cached_plan;
-      } else {
-        self.plan.prepared.insert(
-          name.to_owned(),
-          Prepared {
-            trimmed_sql: Rc::clone(&entry.trimmed_sql),
-            can_fast_exec: entry.can_fast_exec,
-            from_sql: false,
-            needs_cluster_view,
-            param_oid_li: merged_param_oid_li,
-            cache_param_type_li: param_type_slice.to_vec(),
-            col_name_li: Rc::clone(&entry.col_name_li),
-            col_ty_li: Rc::clone(&entry.col_ty_li),
-            col_tymod_li: Rc::clone(&entry.col_tymod_li),
-            cached_plan,
-          },
-        );
-      }
+      self.upsert_prepared_slot(PreparedSlot {
+        name,
+        trimmed_sql: Rc::clone(&entry.trimmed_sql),
+        can_fast_exec: entry.can_fast_exec,
+        needs_cluster_view,
+        param_oid_li: merged_param_oid_li,
+        param_type_slice,
+        col_name_li: Rc::clone(&entry.col_name_li),
+        col_ty_li: Rc::clone(&entry.col_ty_li),
+        col_tymod_li: Rc::clone(&entry.col_tymod_li),
+        cached_plan,
+      });
       return Ok(());
     }
-
-    let is_query_or_dml = parsed_stmt.as_ref().is_some_and(|parsed| {
-      parsed.stmt_li.first().is_some_and(|&stmt_id| {
-        matches!(
-          parsed.stmt(stmt_id),
-          Stmt::Select(_)
-            | Stmt::Insert(_)
-            | Stmt::Update(_)
-            | Stmt::Delete(_)
-            | Stmt::Merge(_)
-            | Stmt::Copy(_)
-        )
+    hio_exec::cold_pin(|| {
+      self.parse_inner_miss(MissParseReq {
+        name,
+        text,
+        key_sql,
+        needs_cluster_view,
+        param_oid_li,
+        param_type_slice,
+        preloaded_catalog,
+        timeout,
       })
-    });
-    let _ = needs_cluster_view;
+    })
+    .await
+  }
+
+  /// Cold path executed only when both the session prepared slot and the shared
+  /// core plan cache miss; isolated behind `cold_pin` and non-inlined helpers so
+  /// binder/parser state never inflates `parse_inner` or caller stacks.
+  #[inline(never)]
+  async fn parse_inner_miss(&mut self, req: MissParseReq<'_>) -> PgResult<()> {
+    let MissParseReq {
+      name,
+      text,
+      key_sql,
+      needs_cluster_view,
+      param_oid_li,
+      param_type_slice,
+      mut preloaded_catalog,
+      timeout,
+    } = req;
+    let is_query_or_dml = self.analyze_miss_stmt(text, self.txn.host_batch)?;
     let mut catalog = match preloaded_catalog.take() {
       Some(cat) => cat,
-      None => self.catalog_snapshot(timeout).await?,
+      None => self.catalog_snapshot_cold(timeout).await?,
     };
-    if let Some(desc) = self.pl_select_describe(text) {
+    if let Some(desc) = self.probe_pl_select_describe(text) {
       self.store_pl_select_prepared(name, text, needs_cluster_view, param_oid_li, desc);
       return Ok(());
     }
-    if let Some((describe_sql, has_returning)) = view_dml_describe_sql(
-      &self.engine,
-      &catalog,
-      &self.identity.auth,
-      &self.guc.map,
-      text,
-    ) {
-      let mut bind_res = self.bind_cached_typed(&catalog, &describe_sql, param_type_slice);
+    if let Some((describe_sql, has_returning)) = self.probe_view_dml_describe(&catalog, text) {
+      let mut bind_res = self.bind_cached_typed_cold(&catalog, &describe_sql, param_type_slice);
       if let Err(diag) = &bind_res
         && self.stale_bind_retry(diag)
       {
-        catalog = self.refresh_stale_catalog(timeout).await?;
-        bind_res = self.bind_cached_typed(&catalog, &describe_sql, param_type_slice);
+        catalog = self.refresh_stale_catalog_cold(timeout).await?;
+        bind_res = self.bind_cached_typed_cold(&catalog, &describe_sql, param_type_slice);
       }
       let entry = bind_res?;
       diag::check_deadline(timeout)?;
@@ -266,22 +391,21 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           Rc::new(Vec::new()),
         )
       };
-      let slot_data = Prepared {
+      self.upsert_prepared_slot(PreparedSlot {
+        name,
         trimmed_sql: Rc::from(text),
         can_fast_exec: false,
-        from_sql: false,
         needs_cluster_view,
         param_oid_li: merged_param_oid_li,
-        cache_param_type_li: param_type_slice.to_vec(),
+        param_type_slice,
         col_name_li,
         col_ty_li,
         col_tymod_li,
         cached_plan: None,
-      };
-      self.plan.prepared.insert(name.to_owned(), slot_data);
+      });
       return Ok(());
     }
-    let mut bind_res = self.bind_cached_typed(&catalog, key_sql, param_type_slice);
+    let mut bind_res = self.bind_cached_typed_cold(&catalog, key_sql, param_type_slice);
     // A plan cached before a remote DDL can name a dropped or newly created
     // object (including routines). The shared recovery marks the scope stale,
     // reloads it atomically and re-resolves the statement once.
@@ -289,12 +413,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       && self.stale_bind_retry(diag)
     {
       let undefined_function = diag.sqlstate == SQLSTATE_UNDEFINED_FUNCTION;
-      catalog = self.refresh_stale_catalog(timeout).await?;
-      if undefined_function && let Some(desc) = self.pl_select_describe(text) {
+      catalog = self.refresh_stale_catalog_cold(timeout).await?;
+      if undefined_function && let Some(desc) = self.probe_pl_select_describe(text) {
         self.store_pl_select_prepared(name, text, needs_cluster_view, param_oid_li, desc);
         return Ok(());
       }
-      bind_res = self.bind_cached_typed(&catalog, key_sql, param_type_slice);
+      bind_res = self.bind_cached_typed_cold(&catalog, key_sql, param_type_slice);
     }
     let (
       trimmed_sql,
@@ -330,35 +454,18 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     };
     diag::check_deadline(timeout)?;
     let merged_param_oid_li = merge_param_oid_li(param_oid_li, &inferred_param_li);
-    if let Some(slot) = self.plan.prepared.get_mut(name) {
-      slot.trimmed_sql = trimmed_sql;
-      slot.can_fast_exec = can_fast_exec;
-      slot.from_sql = false;
-      slot.needs_cluster_view = needs_cluster_view;
-      slot.param_oid_li = merged_param_oid_li;
-      slot.cache_param_type_li.clear();
-      slot.cache_param_type_li.extend_from_slice(param_type_slice);
-      slot.col_name_li = col_name_li;
-      slot.col_ty_li = col_ty_li;
-      slot.col_tymod_li = col_tymod_li;
-      slot.cached_plan = cached_plan;
-    } else {
-      self.plan.prepared.insert(
-        name.to_owned(),
-        Prepared {
-          trimmed_sql,
-          can_fast_exec,
-          from_sql: false,
-          needs_cluster_view,
-          param_oid_li: merged_param_oid_li,
-          cache_param_type_li: param_type_slice.to_vec(),
-          col_name_li,
-          col_ty_li,
-          col_tymod_li,
-          cached_plan,
-        },
-      );
-    }
+    self.upsert_prepared_slot(PreparedSlot {
+      name,
+      trimmed_sql,
+      can_fast_exec,
+      needs_cluster_view,
+      param_oid_li: merged_param_oid_li,
+      param_type_slice,
+      col_name_li,
+      col_ty_li,
+      col_tymod_li,
+      cached_plan,
+    });
     Ok(())
   }
 }

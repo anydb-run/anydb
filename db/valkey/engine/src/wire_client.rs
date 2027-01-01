@@ -19,7 +19,7 @@ use super::{
 use crate::{
   ReplySink, blocking,
   cmd::{
-    ResolveErr,
+    CmdId, ConnClass, ResolveErr, WireRoute,
     client::{ClientInfoCtx, ClientMeta, dispatch as client_dispatch},
     server::record_command,
   },
@@ -29,15 +29,6 @@ use crate::{
 
 const MAX_PUSH_DRAIN: usize = 64;
 const ERR_SYNTAX: &[u8] = b"ERR syntax error";
-
-fn is_pubsub_name(name: &[u8]) -> bool {
-  name.eq_ignore_ascii_case(b"SUBSCRIBE")
-    || name.eq_ignore_ascii_case(b"UNSUBSCRIBE")
-    || name.eq_ignore_ascii_case(b"PSUBSCRIBE")
-    || name.eq_ignore_ascii_case(b"PUNSUBSCRIBE")
-    || name.eq_ignore_ascii_case(b"PUBLISH")
-    || name.eq_ignore_ascii_case(b"PUBSUB")
-}
 
 /// Refreshes an expired login token and pins/renews replica reader leases.
 ///
@@ -295,7 +286,13 @@ fn route_pubsub<P, K>(
       return Ok(Ok(write_err(out, gate, resolve_err_msg(err))?));
     }
   };
-  let sub_args = if name.eq_ignore_ascii_case(b"PUBSUB") {
+  let sub_args = if matches!(
+    pcmd,
+    PubSubCmd::PubsubChannels
+      | PubSubCmd::PubsubHelp
+      | PubSubCmd::PubsubNumpat
+      | PubSubCmd::PubsubNumsub
+  ) {
     args.get(1..).unwrap_or(&[])
   } else {
     args
@@ -344,18 +341,36 @@ pub(super) struct ConnRoute<'a, 'm> {
   pub(super) usage: &'a mut MeteredUsage<'m>,
 }
 
+fn allowed_in_resp2_pubsub(routed: WireRoute, name: &[u8]) -> bool {
+  match routed {
+    WireRoute::Conn(ConnClass::Quit | ConnClass::Reset) => true,
+    WireRoute::Conn(ConnClass::PubSub) => {
+      pubsub::is_allowed_in_subscribed_mode(RespVersion::Resp2, name)
+    }
+    WireRoute::Conn(_) => false,
+    WireRoute::Session(Ok(r)) => r.desc.id == CmdId::Ping,
+    WireRoute::Session(Err(ResolveErr::Unsupported)) => {
+      pubsub::is_allowed_in_subscribed_mode(RespVersion::Resp2, name)
+    }
+    WireRoute::Session(Err(_)) => false,
+  }
+}
+
 /// Dispatches connection-level commands (`QUIT`/`RESET`/`ECHO`/`CLIENT`/`PUBSUB`)
-/// and enforces RESP2 subscribed-mode gating before `Session::execute`.
+/// using the pre-resolved [`WireRoute`] and enforces RESP2 subscribed-mode gating
+/// before `Session::execute`.
 pub(super) fn try_route_conn<P, K>(
   ctx: &ConnCtx<P, K>,
   cmd: &CmdArgLi<'_>,
+  routed: WireRoute,
   read_len: u64,
   state: &mut ConnRoute<'_, '_>,
 ) -> proto::Result<RouteOutcome> {
   let name = cmd.name().unwrap_or_default();
   if let Some(active) = state.login.as_ref()
     && active.sub.is_subscribed()
-    && !pubsub::is_allowed_in_subscribed_mode(active.session.version, name)
+    && active.session.version == RespVersion::Resp2
+    && !allowed_in_resp2_pubsub(routed, name)
   {
     record_command();
     let msg = pubsub::subscribed_mode_err(name);
@@ -364,53 +379,77 @@ pub(super) fn try_route_conn<P, K>(
     state.usage.add_bytes(read_len, emitted as u64);
     return Ok(RouteOutcome::Handled(ConnAction::Continue));
   }
-  let before = state.out.len();
-  if let Some(action) = exec_conn_cmd(cmd, state.login.is_some(), state.gate, state.out)? {
-    record_command();
-    if let Some(active) = state.login.as_ref() {
-      let emitted = state.out.len().saturating_sub(before);
-      state.usage.prepare(&active.session);
-      state.usage.add_bytes(read_len, emitted as u64);
-    }
-    if matches!(action, ConnAction::Reset) {
-      reset_login(state.login, state.client, state.usage);
-    }
-    return Ok(RouteOutcome::Handled(action));
-  }
-  let Some(active) = state.login.as_ref() else {
-    if !name.eq_ignore_ascii_case(b"AUTH") && !name.eq_ignore_ascii_case(b"HELLO") {
-      record_command();
-      if !state.gate.is_suppressed() {
-        put_noauth(state.out)?;
-      }
-      state.gate.finish_cmd();
-      return Ok(RouteOutcome::Handled(ConnAction::Continue));
-    }
-    return Ok(RouteOutcome::PassThrough);
+  let class = match routed {
+    WireRoute::Conn(class) => class,
+    WireRoute::Session(_) => ConnClass::Session,
   };
-  if name.eq_ignore_ascii_case(b"CLIENT") {
-    state.usage.prepare(&active.session);
-    state.usage.add_bytes(read_len, 0);
-    return match route_client(ctx, active, state.client, cmd.rest(), state.gate, state.out)? {
-      Ok(emitted) => {
-        record_command();
-        state.usage.add_bytes(0, emitted as u64);
-        Ok(RouteOutcome::Handled(ConnAction::Continue))
+  match class {
+    ConnClass::Session | ConnClass::Auth | ConnClass::Hello => Ok(RouteOutcome::PassThrough),
+    ConnClass::Quit | ConnClass::Reset | ConnClass::Echo => {
+      let before = state.out.len();
+      let Some(action) = exec_conn_cmd(cmd, state.login.is_some(), state.gate, state.out)? else {
+        return Ok(RouteOutcome::PassThrough);
+      };
+      record_command();
+      if let Some(active) = state.login.as_ref() {
+        let emitted = state.out.len().saturating_sub(before);
+        state.usage.prepare(&active.session);
+        state.usage.add_bytes(read_len, emitted as u64);
       }
-      Err(keep) => Ok(RouteOutcome::Oversize(keep)),
-    };
-  }
-  if is_pubsub_name(name) {
-    state.usage.prepare(&active.session);
-    state.usage.add_bytes(read_len, 0);
-    return match route_pubsub(ctx, active, cmd, state.gate, state.out)? {
-      Ok(emitted) => {
-        record_command();
-        state.usage.add_bytes(0, emitted as u64);
-        Ok(RouteOutcome::Handled(ConnAction::Continue))
+      if matches!(action, ConnAction::Reset) {
+        reset_login(state.login, state.client, state.usage);
       }
-      Err(keep) => Ok(RouteOutcome::Oversize(keep)),
-    };
+      Ok(RouteOutcome::Handled(action))
+    }
+    ConnClass::Client => {
+      let before = state.out.len();
+      if let Some(action) = exec_conn_cmd(cmd, state.login.is_some(), state.gate, state.out)? {
+        record_command();
+        if let Some(active) = state.login.as_ref() {
+          let emitted = state.out.len().saturating_sub(before);
+          state.usage.prepare(&active.session);
+          state.usage.add_bytes(read_len, emitted as u64);
+        }
+        return Ok(RouteOutcome::Handled(action));
+      }
+      let Some(active) = state.login.as_ref() else {
+        record_command();
+        if !state.gate.is_suppressed() {
+          put_noauth(state.out)?;
+        }
+        state.gate.finish_cmd();
+        return Ok(RouteOutcome::Handled(ConnAction::Continue));
+      };
+      state.usage.prepare(&active.session);
+      state.usage.add_bytes(read_len, 0);
+      match route_client(ctx, active, state.client, cmd.rest(), state.gate, state.out)? {
+        Ok(emitted) => {
+          record_command();
+          state.usage.add_bytes(0, emitted as u64);
+          Ok(RouteOutcome::Handled(ConnAction::Continue))
+        }
+        Err(keep) => Ok(RouteOutcome::Oversize(keep)),
+      }
+    }
+    ConnClass::PubSub => {
+      let Some(active) = state.login.as_ref() else {
+        record_command();
+        if !state.gate.is_suppressed() {
+          put_noauth(state.out)?;
+        }
+        state.gate.finish_cmd();
+        return Ok(RouteOutcome::Handled(ConnAction::Continue));
+      };
+      state.usage.prepare(&active.session);
+      state.usage.add_bytes(read_len, 0);
+      match route_pubsub(ctx, active, cmd, state.gate, state.out)? {
+        Ok(emitted) => {
+          record_command();
+          state.usage.add_bytes(0, emitted as u64);
+          Ok(RouteOutcome::Handled(ConnAction::Continue))
+        }
+        Err(keep) => Ok(RouteOutcome::Oversize(keep)),
+      }
+    }
   }
-  Ok(RouteOutcome::PassThrough)
 }

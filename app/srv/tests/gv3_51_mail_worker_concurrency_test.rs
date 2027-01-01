@@ -32,9 +32,11 @@ use hio_smtp::ServerRole;
 
 type TestResult<T = ()> = Result<T, Box<dyn CoreError>>;
 
+const SLOW_DELAY_MS: u64 = 500;
+
 const SLOW_SCRIPT: &[u8] = br#"export default {
   async email(message, env, ctx) {
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await new Promise((resolve) => setTimeout(resolve, 500));
     message.setReject('slow denied');
   },
 };
@@ -217,6 +219,17 @@ fn gv3_51_concurrent_inbound_worker_does_not_block_fast_peer() -> TestResult {
       "From: <sender@outside.test>\r\nTo: <fast@example.com>\r\nSubject: fast\r\n\r\nquick",
     );
 
+    // Warm up process-wide V8 startup and runtime caches before timing concurrent peers.
+    let warmup_raw = fast_raw.clone();
+    let warmup_res =
+      spawn_blocking(move || send_smtp_raw(addr, "fast@example.com", &warmup_raw)).await?;
+    let warmup_err = warmup_res.err().ok_or("warmup fast worker must reject")?;
+    assert!(
+      warmup_err.starts_with("550 5.7.1 fast denied"),
+      "unexpected warmup fast reply: {warmup_err}"
+    );
+
+    let slow_started = Instant::now();
     let slow_handle = spawn_blocking(move || send_smtp_raw(addr, "slow@example.com", &slow_raw));
     sleep(Duration::from_millis(100)).await;
     let started = Instant::now();
@@ -229,15 +242,28 @@ fn gv3_51_concurrent_inbound_worker_does_not_block_fast_peer() -> TestResult {
       "unexpected fast reply: {fast_err}"
     );
     assert!(
-      elapsed < Duration::from_millis(30),
+      !slow_handle.is_finished(),
+      "fast peer finished only after slow peer completed (elapsed={elapsed:?})"
+    );
+    assert!(
+      elapsed < Duration::from_millis(120),
       "fast peer took {elapsed:?} while slow peer was blocked"
     );
 
     let slow_res = slow_handle.await?;
+    let slow_elapsed = slow_started.elapsed();
     let slow_err = slow_res.err().ok_or("slow worker must reject")?;
     assert!(
       slow_err.starts_with("550 5.7.1 slow denied"),
       "unexpected slow reply: {slow_err}"
+    );
+    assert!(
+      slow_elapsed >= Duration::from_millis(SLOW_DELAY_MS.saturating_sub(50)),
+      "slow peer finished unexpectedly early in {slow_elapsed:?}"
+    );
+    assert!(
+      elapsed.saturating_mul(3) < slow_elapsed,
+      "fast peer ({elapsed:?}) did not stay well under slow peer duration ({slow_elapsed:?})"
     );
 
     stop.trigger();

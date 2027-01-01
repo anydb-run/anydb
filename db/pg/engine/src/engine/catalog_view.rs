@@ -194,6 +194,7 @@ pub(crate) struct CatalogSnapKey {
   pub(crate) org_id: OrgId,
   pub(crate) db_id: DatabaseId,
   pub(crate) epoch: u64,
+  pub(crate) org_dbs_epoch: u64,
 }
 
 /// Byte-weighted SIEVE sharing binder snapshots across sessions.
@@ -216,6 +217,7 @@ impl CatalogSnapCache {
     org_id: OrgId,
     db_id: DatabaseId,
     epoch: u64,
+    org_dbs_epoch: u64,
   ) -> Option<Rc<EmbedCatalog>> {
     self
       .cache
@@ -224,23 +226,17 @@ impl CatalogSnapCache {
         org_id,
         db_id,
         epoch,
+        org_dbs_epoch,
       })
       .cloned()
   }
 
   pub(crate) fn insert(
     &self,
-    org_id: OrgId,
-    db_id: DatabaseId,
-    epoch: u64,
+    key: CatalogSnapKey,
     catalog: Rc<EmbedCatalog>,
   ) -> CoreResult<(), wsieve::Error> {
     let weight = catalog.approx_bytes();
-    let key = CatalogSnapKey {
-      org_id,
-      db_id,
-      epoch,
-    };
     cache_insert(&mut self.cache.borrow_mut(), key, catalog, weight)
   }
 
