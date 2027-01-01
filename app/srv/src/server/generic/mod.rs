@@ -17,6 +17,7 @@ use hio::rt::{PlatTopo, run_each_resolved, run_each_unpinned_with};
 #[cfg(feature = "role-s3")]
 use hio_chan::MAsyncTx;
 use hio_chan::{MAsyncRx, mpmc};
+use hio_exec::cold_pin;
 use hio_net::NetBufPoolCfg;
 use hio_trait::{Placement, PollMode, Topology};
 
@@ -288,10 +289,10 @@ pub(crate) fn topology_until_with_roles(
       move |ctx| {
         let core_idx = ctx.core_idx;
         let args = make_args(core_idx);
-        async move {
+        cold_pin(move || async move {
           let args = args.map_err(|err| err.to_string())?;
           drive_generic_core(ctx, args).await
-        }
+        })
       },
     )
     .map_err(|err| Error::Server(format!("topology boot failed: {err}")))?
@@ -311,10 +312,10 @@ pub(crate) fn topology_until_with_roles(
       move |ctx| {
         let core_idx = ctx.core_idx;
         let args = make_args(core_idx);
-        async move {
+        cold_pin(move || async move {
           let args = args.map_err(|err| err.to_string())?;
           drive_generic_core(ctx, args).await
-        }
+        })
       },
     )
     .map_err(|err| Error::Server(format!("unpinned topology boot failed: {err}")))?

@@ -8,46 +8,22 @@ use core::{
 use std::rc::Rc;
 
 use anydb_net::Shutdown;
-#[cfg(any(
-  feature = "role-sql",
-  feature = "role-kv",
-  feature = "role-s3",
-  feature = "role-worker",
-  feature = "role-cron",
-  feature = "dns",
-  feature = "mail_send"
-))]
-use anydb_tenant::TenantPlane;
 use hio::rt::CoreCtx;
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
-use hio_exec::{Either, cold_stack, select, try_spawn_local_in};
+use hio_exec::{Either, cold_pin, select, try_spawn_local_in};
 use sd_reload::DrainGate;
 
 #[cfg(feature = "role-s3")]
 use super::S3Handoff;
-#[cfg(any(
-  feature = "role-kv",
-  feature = "role-sql",
-  feature = "role-s3",
-  feature = "role-compact",
-  feature = "role-cron",
-  feature = "role-worker",
-  feature = "dns",
-  feature = "mail_send"
-))]
-use super::boot_incarnation_now_ms;
 use super::{
   ModuleServiceMask,
   coord::{ControlChannels, CoreCoordRoute},
-  kv_gate::{
-    CoreBootCtx, KvBootstrapArgs, KvHandle, KvServiceArgs, MeshHandle, ObjHandle, ServicePreload,
-    broadcast_boot,
-  },
+  kv_gate::{CoreBootCtx, KvBootstrapArgs, KvHandle, MeshHandle, ServicePreload, broadcast_boot},
 };
 #[cfg(feature = "worker_workerd")]
 use crate::admin::http::{DeployRx, deploy_channel};
 #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
-use crate::admin::{serve_worker_secrets, worker_secret_channel};
+use crate::admin::worker_secret_channel;
 #[cfg(any(
   feature = "role-kv",
   feature = "role-sql",
@@ -58,16 +34,14 @@ use crate::admin::{serve_worker_secrets, worker_secret_channel};
   feature = "dns",
   feature = "mail_send"
 ))]
-use crate::server::node_topo::{ClusterDrainCtx, resolve_cluster_drain_ctx};
+use crate::server::node_topo::ClusterDrainCtx;
 #[cfg(not(feature = "worker_workerd"))]
 use crate::server::stat::spawn_stat_reporter;
 #[cfg(feature = "worker_workerd")]
 use crate::server::stat::{OutboxProbeSlot, spawn_stat_reporter_with_outbox};
-#[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
-use crate::worker_runtime::load_worker_secret_keyring;
 use crate::{
   RuntimeMetric,
-  admin::http::AdminState,
+  admin::http::{AdminAuthPlaneSlot, AdminState},
   config::DaemonCfg,
   error::{Error, Result},
   reload::{ReloadHandle, arm_reload_watcher, spawn_core_drain_agent},
@@ -82,6 +56,9 @@ use crate::{
     scope::ModuleScope,
   },
 };
+
+#[path = "core_loop/boot.rs"]
+mod boot;
 
 /// Optional per-core `workerd` deploy channel pair.
 pub(super) struct AdminDeployHandle {
@@ -233,16 +210,7 @@ pub(super) async fn drive_generic_core(
   #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
   let mut worker_secret_rx = None;
   let mut deploy_handle = None;
-  #[cfg(any(
-    feature = "role-sql",
-    feature = "role-kv",
-    feature = "role-s3",
-    feature = "role-worker",
-    feature = "role-cron",
-    feature = "dns",
-    feature = "mail_send"
-  ))]
-  let mut auth_plane_slot = None;
+  let mut auth_plane_slot: Option<AdminAuthPlaneSlot> = None;
   let mut reload_handle: Option<ReloadHandle> = if ctx.core_idx == 0 {
     spawn_signal_fanout(stop.clone(), signal_tx_li.clone());
     let handle = arm_reload_watcher(
@@ -316,7 +284,7 @@ pub(super) async fn drive_generic_core(
     stat_tx,
     boot.stop(),
   );
-  let result = cold_stack(async {
+  let result = cold_pin(|| async {
     let (mut service_handles, mut backend_handles) = (Vec::new(), Vec::new());
     let (backend_stop, early_boot_done) = (Shutdown::new(), Shutdown::new());
     let (early_stop, early_backend_stop, early_done) =
@@ -354,60 +322,13 @@ pub(super) async fn drive_generic_core(
       stop: &stop,
       ..backend_boot
     };
-    let backend_boot_res: Result<_> = Box::pin(async {
-      let node_obj =
-        ObjHandle::boot_with_cache(backend_boot, Some(&raw_dev_cache), &mut backend_handles)
-          .await?;
-      #[cfg(any(
-        feature = "role-obj",
-        feature = "role-kv",
-        feature = "role-sql",
-        feature = "role-s3",
-        feature = "role-worker",
-        feature = "role-compact",
-        feature = "mail_send"
-      ))]
-      let witness_cluster_identity = node_obj
-        .inner
-        .as_ref()
-        .and_then(|store| store.stable_cluster_identity());
-      #[cfg(not(any(
-        feature = "role-obj",
-        feature = "role-kv",
-        feature = "role-sql",
-        feature = "role-s3",
-        feature = "role-worker",
-        feature = "role-compact",
-        feature = "mail_send"
-      )))]
-      let witness_cluster_identity: Option<[u8; 16]> = None;
-      Box::pin(mesh.boot_witness(backend_boot, witness_cluster_identity, &mut backend_handles))
-        .await?;
-      let node_kv = Box::pin(KvHandle::boot(
-        backend_boot,
-        &node_obj,
-        &mesh,
-        &mut backend_handles,
-      ))
-      .await?;
-      #[cfg(any(
-        feature = "role-sql",
-        feature = "role-kv",
-        feature = "role-s3",
-        feature = "role-worker",
-        feature = "role-cron",
-        feature = "dns",
-        feature = "mail_send"
-      ))]
-      if let Some(slot) = auth_plane_slot.as_ref()
-        && let Some(backend) = node_kv.kv_backend()
-      {
-        let plane = TenantPlane::new(backend.clone())
-          .map_err(|err| Error::Server(format!("admin auth tenant plane init failed: {err}")))?;
-        slot.install(Rc::new(plane));
-      }
-      Ok((node_obj, node_kv))
-    })
+    let backend_boot_res = boot::boot_backends(
+      backend_boot,
+      &raw_dev_cache,
+      &mesh,
+      auth_plane_slot.as_ref(),
+      &mut backend_handles,
+    )
     .await;
     let (node_obj, node_kv) = match backend_boot_res {
       Ok(pair) => pair,
@@ -437,16 +358,7 @@ pub(super) async fn drive_generic_core(
       feature = "mail_send"
     ))]
     let drain_ctx: Option<ClusterDrainCtx> = if ctx.core_idx == 0 {
-      Some(
-        resolve_cluster_drain_ctx(
-          &worker_cfg,
-          roles,
-          node_id,
-          &mesh.kv_mesh,
-          boot_inc.max(boot_incarnation_now_ms()),
-        )
-        .await,
-      )
+      Some(boot::resolve_drain_ctx(&worker_cfg, roles, node_id, &mesh, boot_inc).await)
     } else {
       None
     };
@@ -504,8 +416,9 @@ pub(super) async fn drive_generic_core(
       broadcast_boot(&boot_tx_li, false);
       false
     } else if ctx.core_idx == 0 {
-      let ok = match node_kv
-        .wait_bootstrap(KvBootstrapArgs {
+      let ok = match boot::wait_kv_bootstrap(
+        &node_kv,
+        KvBootstrapArgs {
           cfg: &worker_cfg,
           witness_tx: roles.consensus.then(|| mesh.witness_ctrl_tx()).flatten(),
           boot_gate: &boot_gate,
@@ -532,8 +445,9 @@ pub(super) async fn drive_generic_core(
             || roles.mail
             || (roles.kv
               && (worker_cfg.node.consensus_peer_li.is_empty() || bootstrap_env_configured())),
-        })
-        .await
+        },
+      )
+      .await
       {
         Ok(ok) => ok && !stop.hit(),
         Err(err) => {
@@ -601,52 +515,29 @@ pub(super) async fn drive_generic_core(
       node_kv.drain_admin_uds(&stop).await;
       Ok(())
     } else {
-      let spawn_res: Result<()> = async {
-        node_obj.spawn_compact(service_boot, &mut service_handles)?;
-        node_kv.spawn_s3(
-          service_boot,
-          &node_obj,
-          &mut service_handles,
-          #[cfg(feature = "role-s3")]
-          s3_handoff.map(S3Handoff::take).transpose()?,
-        )?;
-        #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
-        if let Some(secret_rx) = worker_secret_rx.take()
-          && let Some(backend) = node_kv.kv_backend()
-        {
-          let plane = TenantPlane::new(backend.clone())
-            .map_err(|err| Error::Server(format!("tenant plane init failed: {err}")))?;
-          let ring = load_worker_secret_keyring(&worker_cfg)?;
-          let secret_stop = stop.clone();
-          service_handles.push(
-            try_spawn_local_in(BACKGROUND_GROUP, async move {
-              serve_worker_secrets(plane, ring, secret_rx, secret_stop).await;
-              Ok::<(), Error>(())
-            })
-            .map_err(|err| {
-              Error::Server(format!("failed to spawn worker secret service: {err}"))
-            })?,
-          );
-        }
-        let deploy = deploy_handle
-          .take()
-          .unwrap_or_else(AdminDeployHandle::empty);
-        Box::pin(node_kv.spawn_services(KvServiceArgs {
+      let deploy = deploy_handle
+        .take()
+        .unwrap_or_else(AdminDeployHandle::empty);
+      let spawn_res = boot::spawn_core_services(
+        boot::CoreSpawnArgs {
           boot: service_boot,
+          node_obj: &node_obj,
+          node_kv: &node_kv,
           mask,
           scope: &scope,
           stat_li: boot.stat_li(),
-          obj: &node_obj,
           drain_gate: drain_gate.as_ref(),
           preloaded,
           deploy,
+          #[cfg(feature = "role-s3")]
+          s3_handoff,
+          #[cfg(all(feature = "worker_workerd", feature = "role-sql"))]
+          worker_secret_rx: worker_secret_rx.take(),
           #[cfg(feature = "worker_workerd")]
           outbox_probe,
-          handle_li: &mut service_handles,
-        }))
-        .await?;
-        Ok(())
-      }
+        },
+        &mut service_handles,
+      )
       .await;
       if let Err(err) = spawn_res {
         stop.trigger();

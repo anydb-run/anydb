@@ -38,6 +38,8 @@ use anydb_spi_kv::KvStore;
 use anydb_tenant::TenantPlane;
 #[cfg(feature = "role-s3")]
 use anydb_usage::TenantQuotaPolicy;
+#[cfg(feature = "role-s3")]
+use hio_exec::cold_pin;
 #[cfg(any(feature = "role-compact", feature = "role-s3"))]
 use hio_exec::try_spawn_local_in;
 #[cfg(any(
@@ -563,22 +565,27 @@ pub(super) fn spawn_s3_gateway_on(
       Error::Server(format!("failed to bind S3 gateway on {listen_addr}: {err}"))
     })?;
   let spawn_collector_stop = collector_stop.clone();
-  let handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let serve_res = match route {
-      Some(mut route) => {
-        bound
-          .serve_with_accept(async move |listener, draining| route.accept(listener, draining).await)
-          .await
+  let handle = try_spawn_local_in(
+    BACKGROUND_GROUP,
+    cold_pin(move || async move {
+      let serve_res = match route {
+        Some(mut route) => {
+          bound
+            .serve_with_accept(async move |listener, draining| {
+              route.accept(listener, draining).await
+            })
+            .await
+        }
+        None => bound.serve().await,
+      };
+      usage_acc.flush();
+      collector_stop.trigger();
+      if let Some(collector) = collector_handle {
+        let _ = hio_exec::timeout(Duration::from_millis(drain_grace_ms), collector).await;
       }
-      None => bound.serve().await,
-    };
-    usage_acc.flush();
-    collector_stop.trigger();
-    if let Some(collector) = collector_handle {
-      let _ = hio_exec::timeout(Duration::from_millis(drain_grace_ms), collector).await;
-    }
-    serve_res.map_err(|err| Error::Server(format!("S3 gateway failed: {err}")))
-  })
+      serve_res.map_err(|err| Error::Server(format!("S3 gateway failed: {err}")))
+    }),
+  )
   .map_err(|err| {
     spawn_collector_stop.trigger();
     Error::Server(format!("failed to spawn S3 gateway: {err}"))
