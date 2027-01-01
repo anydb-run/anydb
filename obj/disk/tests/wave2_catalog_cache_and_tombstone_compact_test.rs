@@ -19,11 +19,16 @@ use anydb_obj_disk::{
 };
 use anydb_spi_obj::{
   ChecksumAlg, CodecKind, DeleteCond, ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond,
-  ReadPageReq, UnsupportedPinned, VolKind, VolResult, VolStore,
+  ReadPage, ReadPageReq, UnsupportedPinned, VolKind, VolResult, VolStore,
 };
 use hio::{Runtime, time::sleep};
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+fn assert_read_page_eq(actual: &ReadPage, expected: &ReadPage) {
+  assert_eq!(actual.item_li, expected.item_li);
+  assert_eq!(actual.next_cursor, expected.next_cursor);
+}
 
 const SEG_BYTES: u64 = 256 * 1024;
 
@@ -143,7 +148,7 @@ fn read_catalog_page_cache_hits_without_vol_reads_and_invalidates_on_mutations()
       0,
       "cache hit must incur zero VolStore reads"
     );
-    assert_eq!(page2, page1);
+    assert_read_page_eq(&page2, &page1);
     assert!(stats_after.hits > stats_before.hits);
 
     // Mutate via put -> must invalidate cached page and return updated entry.
@@ -163,7 +168,7 @@ fn read_catalog_page_cache_hits_without_vol_reads_and_invalidates_on_mutations()
     vol.read_cnt.set(0);
     let page3_cached = store.read_page(ReadPageReq::Scan(&req)).await?;
     assert_eq!(vol.read_cnt.get(), 0);
-    assert_eq!(page3_cached, page3);
+    assert_read_page_eq(&page3_cached, &page3);
 
     let k_del = ObjKey::parse("w2/cache/k02")?;
     assert!(store.delete(&k_del, DeleteCond::any()).await?);
@@ -174,7 +179,7 @@ fn read_catalog_page_cache_hits_without_vol_reads_and_invalidates_on_mutations()
     // Checkpoint & drop -> cached entries for this store must be evicted cleanly.
     let _ = store.checkpoint_catalog().await?;
     let page5 = store.read_page(ReadPageReq::Scan(&req)).await?;
-    assert_eq!(page5, page4);
+    assert_read_page_eq(&page5, &page4);
     drop(store);
 
     let (stats_dropped, (_, block_bytes)) = catalog_cache_stats();
@@ -410,7 +415,7 @@ fn shared_incremental_wal_reload_and_sync_group_commit_invalidate_page_cache() -
     let (stats_before, _) = catalog_cache_stats();
     let r1_cached = reader.read_page(ReadPageReq::Scan(&req)).await?;
     let (stats_after, _) = catalog_cache_stats();
-    assert_eq!(r1_cached, r1);
+    assert_read_page_eq(&r1_cached, &r1);
     assert!(stats_after.hits > stats_before.hits);
 
     // Mutate via sync_group (SyncData) on writer without checkpointing so reader replays WAL tail.

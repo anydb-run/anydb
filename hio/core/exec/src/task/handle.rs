@@ -12,8 +12,8 @@ use core::{
 use super::{
   access::{local_dec, local_inc, state_get, state_set, vtable_of, wake_consume_local_on_owner},
   tcb::{
-    STATE_CANCELLED, STATE_COMPLETED, STATE_JOIN_ALIVE, STATE_STAGE_ALIVE, TaskCell, TaskHdr,
-    TaskSched, current_owner_id,
+    CurTaskSlot, STATE_CANCELLED, STATE_COMPLETED, STATE_JOIN_ALIVE, STATE_STAGE_ALIVE, TaskCell,
+    TaskHdr, TaskSched, current_owner_id,
   },
 };
 use crate::{error::ExecError, waker::LOCAL_VTABLE};
@@ -126,7 +126,7 @@ impl RawTask {
 
   /// Polls the task once using a pre-fetched thread-local `cur_task` slot.
   #[inline]
-  pub(crate) fn poll_once_with_cur(self, cur_slot: Option<&Cell<Option<NonNull<TaskHdr>>>>) {
+  pub(crate) fn poll_once_with_cur(self, cur_slot: CurTaskSlot<'_>) {
     if self.join {
       state_set(self.hdr, state_get(self.hdr) & !STATE_JOIN_ALIVE);
     }

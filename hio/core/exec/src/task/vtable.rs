@@ -210,7 +210,7 @@ fn complete_pending<F: Future + 'static, S>(hdr: NonNull<TaskHdr>) {
 ///
 /// Must run on the owner thread and owns the queue reference that scheduled the
 /// task.
-unsafe fn poll_task<F, S>(hdr: NonNull<TaskHdr>, cur_slot: Option<&Cell<Option<NonNull<TaskHdr>>>>)
+unsafe fn poll_task<F, S>(hdr: NonNull<TaskHdr>, cur_slot: CurTaskSlot<'_>)
 where
   F: Future + 'static,
   S: TaskSched,

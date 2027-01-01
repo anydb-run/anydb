@@ -1,5 +1,10 @@
 use super::{guard::current_ctx, *};
 
+/// Thread-local cell holding the currently polled task header.
+type CurTaskCell = Cell<Option<NonNull<TaskHdr>>>;
+/// Borrowed thread-local slot holding the currently polled task header.
+type CurTaskSlot<'a> = Option<&'a CurTaskCell>;
+
 /// Attaches `run` to `this`'s active list and schedules it into `group`.
 #[inline]
 fn enqueue_new_task(this: &CoreInner, group: SchedGroup, run: RawTask) {
@@ -152,7 +157,7 @@ impl CoreInner {
     &self,
     budget: usize,
     preempt: Option<&PreemptState>,
-    cur_slot: Option<&Cell<Option<NonNull<TaskHdr>>>>,
+    cur_slot: CurTaskSlot<'_>,
   ) -> (usize, bool) {
     // Hoist the `running_gid` guard out of the per-task loop; dropping it on
     // return guarantees `running_gid` is restored before `finish_drive` runs
@@ -182,7 +187,7 @@ impl CoreInner {
     budget: usize,
     mut polled: usize,
     preempt: Option<&PreemptState>,
-    cur_slot: Option<&Cell<Option<NonNull<TaskHdr>>>>,
+    cur_slot: CurTaskSlot<'_>,
   ) -> (usize, bool) {
     let slice_ns = preempt.map_or(DEFAULT_PREEMPT_SLICE_NS, PreemptState::slice_ns);
     let mut round_elapsed_ns: u64 = 0;

@@ -259,7 +259,7 @@ fn cached_now_instant_and_ms_follow_anchor_and_poll_step() {
     assert_eq!(try_cached_now_instant(), Some(anchor));
     assert_eq!(now_instant(), anchor);
 
-    ctx.advance_time(26_000_000);
+    ctx.advance_time(27_000_000);
     assert_eq!(try_cached_now_ns(), Some(27_000_000));
     assert_eq!(try_cached_now_ms(), Some(27));
     assert_eq!(

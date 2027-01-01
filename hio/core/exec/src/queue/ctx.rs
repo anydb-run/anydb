@@ -120,10 +120,11 @@ pub(super) fn pop_enter(guard_id: u64) {
       let mut stack = state.entry_stack().borrow_mut();
       let popped = if stack.last().is_some_and(|&(id, _)| id == guard_id) {
         stack.pop().map(|(_, ptr)| ptr)
-      } else if let Some(pos) = stack.iter().position(|&(id, _)| id == guard_id) {
-        Some(stack.remove(pos).1)
       } else {
-        None
+        stack
+          .iter()
+          .position(|&(id, _)| id == guard_id)
+          .map(|pos| stack.remove(pos).1)
       };
       if stack.is_empty() { popped } else { None }
     };
