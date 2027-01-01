@@ -24,9 +24,7 @@ use obj::{
   DynChunkReader, MetaCache, ObjStreamOps, R2_META_PREFIX, decode_sidecar, encode_sidecar,
   finish_put_sidecar, list_pages_raw, needs_uploaded_ms, only_if_matches, sidecar_key,
 };
-pub use obj::{
-  HttpMetaFields, ObjMetaPair, ObjMetaPairList, ObjR2Meta, PutSidecarFields, ResolvedSidecar,
-};
+pub use obj::{HttpMetaFields, ObjR2Meta, PutSidecarFields, ResolvedSidecar};
 
 type UploadClock = Rc<dyn Fn() -> u64>;
 const INLINE_OBJ_BYTE: u64 = 16 * 1024;
@@ -596,13 +594,13 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
   ) -> WorkerResult<Option<ObjRichMeta>> {
     self.ensure_writable()?;
     let obj_key = self.resolve_key(key)?;
+    let fields = PutSidecarFields::from_put_ex(&opt);
     let Some(cond) = self
       .resolve_put_cond(&obj_key, opt.cond, opt.only_if)
       .await?
     else {
       return Ok(None);
     };
-    let fields = PutSidecarFields::from_put_ex(&opt);
     let res = self.put_with_fields(key, data, cond, fields).await?;
     Ok(res.map(|(meta, sidecar)| sidecar.into_rich_meta(meta, true, true)))
   }
@@ -615,13 +613,13 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
   ) -> WorkerResult<Option<ObjRichMeta>> {
     self.ensure_writable()?;
     let obj_key = self.resolve_key(key)?;
+    let fields = PutSidecarFields::from_put_ex(&opt);
     let Some(cond) = self
       .resolve_put_cond(&obj_key, opt.cond, opt.only_if)
       .await?
     else {
       return Ok(None);
     };
-    let fields = PutSidecarFields::from_put_ex(&opt);
     let src_cell = Rc::new(RefCell::new(src));
     let res = self
       .put_stream_with_fields(key, cond, fields, || {

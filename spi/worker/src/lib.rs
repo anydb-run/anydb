@@ -15,6 +15,7 @@ mod path;
 mod sql;
 mod valkey;
 
+pub use anydb_spi_obj::{PutCond, RangeSpec};
 pub use binding::{BindingScope, WorkerBindingSpec, validate_binding_specs};
 pub use email::{
   EMAIL_HDR_ENVELOPE_BCC, EMAIL_HDR_RAW_MIME, EmailBindingSpec, EmailBlobRef, InboundEmailAction,

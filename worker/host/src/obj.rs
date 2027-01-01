@@ -10,7 +10,7 @@ use anydb_spi_worker::{
   ObjHttpMeta, ObjListOpt, ObjOnlyIf, ObjPutExOpt, ObjRichMeta, WorkerErr, WorkerResult,
   decode_magic_frame, encode_magic_frame, validate_rel_key,
 };
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ihash::{HashMap, HashSet, HashSetExt};
 
 /// Internal key prefix storing R2 HTTP/custom metadata sidecars.
 pub(crate) const R2_META_PREFIX: &str = "~r2meta/";
