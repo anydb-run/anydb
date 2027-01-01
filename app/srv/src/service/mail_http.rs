@@ -16,7 +16,7 @@ use anydb_net::Shutdown;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::ObjStore;
 use anydb_tenant::TenantPlane;
-use hio_exec::{JoinHandle, spawn_local};
+use hio_exec::{JoinHandle, cold_pin, spawn_local};
 use hio_http_base::vocab::StatusCode;
 use hio_srv::{Ctx, MethodFilter, Response, Router, Server, SrvCfg};
 use sd_reload::DrainGate;
@@ -67,7 +67,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + 'static> MailHttpLi
     let router = Router::with_state(state)
       .route(FORWARD_CONFIRM_PATH, MethodFilter::Any, handle_forward_http)
       .route(FORWARD_OPTOUT_PATH, MethodFilter::Any, handle_forward_http);
-    spawn_local(async move {
+    spawn_local(cold_pin(move || async move {
       let mut gate_watch = None;
       let mut _stop_hook = None;
       if let (Some(local), Some(gate)) = (local_stop, drain_gate) {
@@ -92,7 +92,7 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + 'static> MailHttpLi
         handle.abort();
       }
       res
-    })
+    }))
   }
 }
 

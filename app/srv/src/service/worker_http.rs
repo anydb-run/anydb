@@ -9,7 +9,7 @@ use anydb_spi_type::validate_fn_module_path;
 use anydb_spi_worker::{HeaderItem, WorkerMethod, WorkerReq, WorkerRes};
 use hio::tcp::listen_reused;
 use hio_chan::oneshot;
-use hio_exec::{JoinHandle, spawn_local, timeout};
+use hio_exec::{JoinHandle, cold_pin, spawn_local, timeout};
 use hio_http_base::vocab::{Method, StatusCode};
 use hio_srv::{Ctx, Layer, Response, Router, Server, Service, SrvCfg};
 use sd_reload::DrainGate;
@@ -151,7 +151,7 @@ impl WorkerHttpListener {
     // `/w/<tenant_id>/<module>[/...]` is served; `/metrics`, `/healthz`,
     // `/livez`, and `/api/v1/*` are never reachable on this listener.
     let router = Router::with_state(state).layer(WorkerFetchLayer);
-    spawn_local(async move {
+    spawn_local(cold_pin(move || async move {
       let mut gate_watch = None;
       let mut _stop_hook = None;
       if let (Some(local), Some(gate)) = (local_stop, drain_gate) {
@@ -176,7 +176,7 @@ impl WorkerHttpListener {
         handle.abort();
       }
       res
-    })
+    }))
   }
 }
 

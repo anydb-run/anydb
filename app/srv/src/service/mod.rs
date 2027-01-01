@@ -60,7 +60,7 @@ use hio_exec::JoinHandle;
 #[cfg(any(feature = "dns", feature = "mail_send"))]
 use hio_exec::select;
 #[cfg(feature = "mail_send")]
-use hio_exec::spawn_local;
+use hio_exec::{cold_pin, spawn_local};
 #[cfg(feature = "mail_send")]
 pub use hio_smtp::{
   DirectTarget, DkimSignMaterial, ServerRole, SmtpClient, SmtpClientCfg, SmtpOutboundSpi,
@@ -303,12 +303,12 @@ pub fn spawn_core_services_preloaded_on_core<
         .with_dkim_keyring(keyring.clone());
       let dkim_stop = stop.clone();
       let dkim_gate = opt.gate.cloned();
-      handle_li.push(spawn_local(async move {
+      handle_li.push(spawn_local(cold_pin(move || async move {
         let mut serve = pin!(serve_mail_dkim_ensures(rx, plane));
         let mut halt = pin!(wait_stop_or_drain(&dkim_stop, dkim_gate.as_ref()));
         let _ = select(&mut halt, &mut serve).await;
         Ok(())
-      }));
+      })));
     }
     if let Some(http_handle) = mail_http::spawn_mail_http_for_core(
       backend.clone(),

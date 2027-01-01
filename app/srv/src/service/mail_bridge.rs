@@ -28,7 +28,7 @@ use anydb_spi_obj::ObjStore;
 use anydb_spi_type::TenantId;
 use anydb_tenant::TenantPlane;
 use hio_chan::{LocalRx, LocalTx, TrySendErr, spsc};
-use hio_exec::{Either, JoinHandle, select, sleep, spawn_local};
+use hio_exec::{Either, JoinHandle, cold_pin, select, sleep, spawn_local};
 use hio_smtp::{
   DeliverReply, EnvelopeVerdict, InboundMeta, RouteDecision, SmtpAuthSpi, SmtpDeliverSpi,
   SmtpRouteSpi, SubmitMeta,
@@ -399,9 +399,9 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + 'static> TenantMail
   ) -> Option<JoinHandle<()>> {
     let state = self.usage_state.borrow_mut().take()?;
     let task_stop = stop.clone();
-    Some(spawn_local(async move {
+    Some(spawn_local(cold_pin(move || async move {
       run_mail_usage_loop(state, task_stop, gate).await;
-    }))
+    })))
   }
 
   pub(super) fn spawn_outbound_task(
@@ -415,9 +415,9 @@ impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + 'static> TenantMail
     let bridge = Rc::clone(self);
     let backend = self.backend.clone();
     let task_stop = stop.clone();
-    Some(spawn_local(async move {
+    Some(spawn_local(cold_pin(move || async move {
       run_mail_outbound_loop(bridge, backend, ip_cfg, concurrency, task_stop, gate).await;
-    }))
+    })))
   }
 }
 

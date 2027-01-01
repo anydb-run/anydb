@@ -30,7 +30,7 @@ use anydb_spi_obj::ObjStore;
 use hio_cert::{CertStore, CertStoreCfg, SystemClock};
 use hio_conn::{CoreCfg, ListenerCfg};
 use hio_ctrl::ExpBackoff;
-use hio_exec::{Either, JoinHandle, select, sleep, spawn_local};
+use hio_exec::{Either, JoinHandle, cold_pin, select, sleep, spawn_local};
 use hio_net::{AcceptBackoff, retry_accept_with};
 use hio_smtp::{ServerRole, ServerTlsCfg, SmtpServer, SmtpServerCfg};
 use hio_sync::{AbortSource, AbortToken};
@@ -472,7 +472,7 @@ async fn run_mail_reclaim_loop<B: KvStore + CdcSource + Clone + 'static, O: ObjS
 fn spawn_mail_cert_watch_task<B: KvStore + CdcSource + Clone + 'static>(
   opt: MailCertWatchOpt<B>,
 ) -> JoinHandle<()> {
-  spawn_local(async move {
+  spawn_local(cold_pin(move || async move {
     if opt.stop.hit() || opt.gate.as_ref().is_some_and(DrainGate::is_draining) {
       return;
     }
@@ -489,7 +489,7 @@ fn spawn_mail_cert_watch_task<B: KvStore + CdcSource + Clone + 'static>(
     if warm_ok && let Err(err) = watch_mail_cert_cdc(opt).await {
       warn!("mail cert cdc watch stopped with error: {err}");
     }
-  })
+  }))
 }
 
 struct MailPortSpawn<'a, B: KvStore + CdcSource + Clone + 'static, O: ObjStore> {
@@ -515,12 +515,13 @@ fn spawn_mail_port_with_gate<B: KvStore + CdcSource + Clone + 'static, O: ObjSto
   let outbound_stop = req.stop.child();
   let (reclaim_guard, reclaim_handle, usage_handle, outbound_handle) = if req.with_reclaim {
     let r_abort = AbortSource::new();
-    let r_handle = spawn_local(run_mail_reclaim_loop(
-      req.bridge.plane_rc(),
-      req.stop.clone(),
-      req.gate.clone(),
-      r_abort.token(),
-    ));
+    let r_plane = req.bridge.plane_rc();
+    let r_stop = req.stop.clone();
+    let r_gate = req.gate.clone();
+    let r_tok = r_abort.token();
+    let r_handle = spawn_local(cold_pin(move || async move {
+      run_mail_reclaim_loop(r_plane, r_stop, r_gate, r_tok).await;
+    }));
     let u_handle = req.bridge.spawn_usage_task(&usage_stop, req.gate.clone());
     let o_handle =
       req
@@ -557,17 +558,17 @@ fn spawn_mail_port_with_gate<B: KvStore + CdcSource + Clone + 'static, O: ObjSto
       let adopted_listener = TcpListener::from_std(core.clone(), std_listener)
         .map_err(|err| Error::Invalid(format!("smtp adopt port {port} failed: {err}")))?;
       let serve_abort = AbortSource::new();
-      let handle = spawn_local(serve_adopted_mail_listener(
-        adopted_listener,
-        Rc::new(proto),
-        Rc::new(AdoptedMailAdmission {
-          max_active_sessions: MAX_ACTIVE_MAIL_SESSIONS,
-          gate: req.gate,
-          active_cnt: Rc::new(Cell::new(0)),
-        }),
-        req.stop.clone(),
-        serve_abort.token(),
-      ));
+      let serve_stop = req.stop.clone();
+      let serve_tok = serve_abort.token();
+      let admission = Rc::new(AdoptedMailAdmission {
+        max_active_sessions: MAX_ACTIVE_MAIL_SESSIONS,
+        gate: req.gate,
+        active_cnt: Rc::new(Cell::new(0)),
+      });
+      let proto = Rc::new(proto);
+      let handle = spawn_local(cold_pin(move || async move {
+        serve_adopted_mail_listener(adopted_listener, proto, admission, serve_stop, serve_tok).await
+      }));
       (handle, Some(AbortOnDrop(serve_abort)))
     }
     None => {
@@ -581,12 +582,12 @@ fn spawn_mail_port_with_gate<B: KvStore + CdcSource + Clone + 'static, O: ObjSto
       };
       let core_srv = CoreServer::build(listener, proto, hook, CoreCfg::default(), req.stop.clone())
         .map_err(|err| Error::Invalid(format!("smtp port {port} server init failed: {err}")))?;
-      let handle = spawn_local(async move {
+      let handle = spawn_local(cold_pin(move || async move {
         core_srv
           .run()
           .await
           .map_err(|err| Error::Invalid(format!("smtp port {port} serve failed: {err}")))
-      });
+      }));
       (handle, None)
     }
   };
