@@ -206,7 +206,7 @@ fn main() -> Result<(), Error<DemoError>> {
     &[ColId::new(2)],
   )))?;
   let mut out = stdout();
-  let fired = set.phase(Timing::Before, Level::Row, Event::Update).len();
+  let fired = set.phase(Timing::Before, Level::Row, Event::Update)?.len();
   let _ = writeln!(out, "fired {fired} BEFORE UPDATE row trigger");
   if let Action::Proceed(row) = action {
     let _ = writeln!(out, "new row: {:?}", row.val_li);

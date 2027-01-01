@@ -53,3 +53,19 @@ pub(crate) fn store_error_diag(err: StoreError) -> Box<PgDiag> {
 pub(super) fn internal(message: &str) -> Box<PgDiag> {
   pg_error(SQLSTATE_INTERNAL_ERROR, message)
 }
+
+/// Attaches a secondary cleanup/rollback failure onto `primary` without
+/// replacing its SQLSTATE or primary message.
+pub(crate) fn attach_secondary_detail(
+  mut primary: Box<PgDiag>,
+  label: &str,
+  secondary: impl core::fmt::Display,
+) -> Box<PgDiag> {
+  let note = format!("{label}: {secondary}");
+  let detail = match primary.detail.take() {
+    Some(prev) => format!("{prev}; {note}"),
+    None => note,
+  };
+  primary.detail = Some(LocalHipStr::from(detail));
+  primary
+}

@@ -16,8 +16,9 @@ use anydb_kv_rpc::{
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId};
 use hio::{
-  PlatDriver, RuntimeBuilder,
+  PlatDriver, RuntimeBuilder, spawn_local,
   time::{sleep, timeout},
+  yield_now,
 };
 use hio_exec::now_ns;
 use hio_rpc::CallBudget;
@@ -30,6 +31,7 @@ fn loopback() -> SocketAddr {
 #[derive(Clone, Default)]
 struct HangLocalKv {
   get_delay: Option<Duration>,
+  renew_delay: Option<Duration>,
 }
 
 impl KvLocalStore for HangLocalKv {
@@ -185,6 +187,10 @@ impl KvLocalStore for HangLocalKv {
     _epoch: Option<Epoch>,
     _req: KvReaderRenewReq,
   ) -> Result<KvReaderLease, KvRpcErr> {
+    if let Some(delay) = self.renew_delay {
+      sleep(delay).await;
+      return Ok(sample_lease());
+    }
     pending().await
   }
 
@@ -432,6 +438,7 @@ fn sub_millisecond_budget_deadline_is_not_rounded_up() {
   rt.block_on(async {
     let client = local_client(HangLocalKv {
       get_delay: Some(Duration::from_micros(800)),
+      renew_delay: None,
     });
     let deadline_ns = now_ns().saturating_add(450_000);
     let budget = CallBudget::from_deadline_ns(deadline_ns);
@@ -451,5 +458,74 @@ fn sub_millisecond_budget_deadline_is_not_rounded_up() {
       ),
       "sub-millisecond budget must not round up to one millisecond: {res:?}"
     );
+  });
+}
+
+#[test]
+fn cofired_expired_budget_wins_over_local_completion() {
+  let rt = RuntimeBuilder::new()
+    .tick_ns(NonZeroU64::new(10_000).unwrap())
+    .build()
+    .expect("sub-millisecond runtime");
+  rt.block_on(async {
+    let client = local_client(HangLocalKv {
+      get_delay: Some(Duration::from_micros(600)),
+      renew_delay: Some(Duration::from_micros(600)),
+    });
+    let target = client.route_key(b"key-cofire", 100).unwrap();
+
+    // Advance the wheel past both the 450 us budget and the 600 us local delay in one turn.
+    let stall_get = spawn_local(async {
+      yield_now().await;
+      std::thread::sleep(Duration::from_millis(2));
+    });
+    let budget_get = CallBudget::from_deadline_ns(now_ns().saturating_add(450_000));
+    let get_res = timeout(
+      Duration::from_secs(2),
+      client.get_with_budget(b"key-cofire", 100, budget_get),
+    )
+    .await
+    .expect("cofired get must time out instead of hanging");
+    assert!(
+      matches!(
+        get_res,
+        Err(RouteRetryErr::Route(RouteErr::Transport {
+          kind: TransportKind::Timeout,
+          ref detail,
+        })) if detail.as_ref() == "timeout"
+      ),
+      "expired budget must beat co-fired local get completion: {get_res:?}"
+    );
+    stall_get.await;
+
+    let lease = KvReaderLease {
+      shard_id: target.shard.0,
+      ..sample_lease()
+    };
+    let stall_renew = spawn_local(async {
+      yield_now().await;
+      std::thread::sleep(Duration::from_millis(2));
+    });
+    let budget_renew = CallBudget::from_deadline_ns(now_ns().saturating_add(450_000));
+    let renew_res = timeout(
+      Duration::from_secs(2),
+      client.reader_renew_with_budget(
+        target,
+        KvReaderRenewReq {
+          wire_ver: KV_WIRE_VERSION,
+          lease,
+          ttl_ms: 500,
+        },
+        budget_renew,
+      ),
+    )
+    .await
+    .expect("cofired reader_renew must time out instead of hanging");
+    assert_eq!(
+      renew_res,
+      Err(KvRpcErr::Timeout),
+      "expired budget must beat co-fired local reader_renew completion: {renew_res:?}"
+    );
+    stall_renew.await;
   });
 }

@@ -37,7 +37,7 @@ use crate::{
     INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, PG_CATALOG, PG_CATALOG_SCHEMA_ID, relation_by_oid,
     relation_in,
   },
-  scan::{GucWrite, Scope, SysContext, effective_index_li},
+  scan::{GucWrite, Scope, SysContext, require_view_definition, synthesized_pk_index},
   source::{ActivityMeta, BackendSignal, BackendSignalKind, MetaSource, schema_pg_oid},
   usage,
 };
@@ -541,7 +541,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       }
       "aclexplode" => {
         let row_li = eval_aclexplode(self.ctx, self.source, arg_li)?;
-        Ok(format_aclexplode_text_array(&row_li))
+        format_aclexplode_text_array(&row_li)
       }
       // `LISTEN` registration lives in the session host; the evaluator exposes
       // the channels that host attached to this context.

@@ -10,9 +10,9 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, TableId, TimeoutBudget, TimeoutCfg, Tso};
+use anydb_base::{DatabaseId, OwnedDatum, TableId, TimeoutBudget, TimeoutCfg, Tso};
 use anydb_catalog::{SchemaFence, TableMeta};
-use anydb_pg_proto::{FormatCode, TransactionStatus, point_stat::PointKind};
+use anydb_pg_proto::{FormatCode, TimeZoneSpec, TransactionStatus, point_stat::PointKind};
 use anydb_pg_server::notify::NotifyBuffer;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{SessionIdentity, TenantPlaneSpi};
@@ -363,6 +363,8 @@ pub(super) struct GucPlane {
   pub(super) savepoint_li: SavepointStack<usize>,
   /// Whether `ON CONFLICT` may defer an identity allocation.
   pub(super) defer_autoid: bool,
+  /// Cached `(timezone_name, parsed_spec)` avoiding `TimeZoneSpec::parse` per statement.
+  pub(super) tz_cache: Option<(String, TimeZoneSpec)>,
 }
 
 /// Catalog snapshots, prepared statements, portals and cursors.
@@ -385,6 +387,8 @@ pub(super) struct PlanPlane<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
   pub(super) portal: HashMap<String, Portal<B, P>>,
   /// Portal whose execution is currently driving the session, if any.
   pub(super) active_portal: RefCell<Option<String>>,
+  /// Reusable scratch vector for decoding portal parameters without per-Execute allocation.
+  pub(super) param_scratch: Vec<OwnedDatum>,
   /// SQL cursors opened by `DECLARE`.
   pub(super) cursor: HashMap<String, SqlCursor<B, P>>,
 }

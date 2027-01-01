@@ -11,7 +11,27 @@ use anydb_base::{Datum, MICRO_PER_DAY, OwnedDatum};
 use anydb_expr::{BinaryOp, EvalCtx, EvalPolicy, ExprId, ExprNode, FuncId, eval_row};
 use anydb_spi_type::SqlType;
 
-use crate::ir::{BoundValue, ExprTy, PlanIr, PlanRef, Slot};
+use crate::{
+  Error, Result,
+  ir::{BoundValue, ExprTy, PlanIr, PlanRef, Slot},
+};
+
+/// Folds deterministic constant expression subtrees in `plan` under the
+/// strict PostgreSQL expression policy, propagating corrupt literal metadata.
+pub fn try_fold_constants(plan: &mut PlanIr) -> Result<bool> {
+  try_fold_constants_with_policy(plan, EvalPolicy::PG)
+}
+
+/// Folds deterministic constant expression subtrees under `policy`, propagating
+/// corrupt literal metadata.
+pub fn try_fold_constants_with_policy(plan: &mut PlanIr, policy: EvalPolicy) -> Result<bool> {
+  if plan.expr_node_li.is_empty() {
+    return Ok(false);
+  }
+  let mut changed = try_apply_folded(plan, policy)?;
+  changed |= simplify_temporal_compare(plan);
+  Ok(changed)
+}
 
 /// Folds deterministic constant expression subtrees in `plan` under the
 /// strict PostgreSQL expression policy.
@@ -24,12 +44,7 @@ pub fn fold_constants(plan: &mut PlanIr) -> bool {
 /// Returns `true` when at least one expression node was replaced. The pass is
 /// idempotent: a second call on the rewritten plan reports no change.
 pub fn fold_constants_with_policy(plan: &mut PlanIr, policy: EvalPolicy) -> bool {
-  if plan.expr_node_li.is_empty() {
-    return false;
-  }
-  let mut changed = apply_folded(plan, policy);
-  changed |= simplify_temporal_compare(plan);
-  changed
+  matches!(try_fold_constants_with_policy(plan, policy), Ok(true))
 }
 
 /// One folded literal ready to be written back after evaluation finishes.
@@ -76,18 +91,23 @@ pub fn specialize_params(plan: &mut PlanIr, params: &[OwnedDatum]) {
   }
 }
 
-/// Evaluates every foldable node and applies the replacements in place.
-fn apply_folded(plan: &mut PlanIr, policy: EvalPolicy) -> bool {
+/// Evaluates every foldable node and applies the replacements in place,
+/// rejecting corrupt literal bound values instead of coercing them to `NULL`.
+fn try_apply_folded(plan: &mut PlanIr, policy: EvalPolicy) -> Result<bool> {
   let node_cnt = plan.expr_node_li.len();
   let foldable = foldable_li(plan);
-  let owned_slot_li: Vec<OwnedDatum> = plan
-    .slot_li
-    .iter()
-    .map(|slot| match slot {
-      Slot::Literal(value) => value.to_datum().unwrap_or(OwnedDatum::Null),
-      _ => OwnedDatum::Null,
-    })
-    .collect();
+  let mut owned_slot_li = Vec::with_capacity(plan.slot_li.len());
+  for slot in &plan.slot_li {
+    match slot {
+      Slot::Literal(value) => {
+        let datum = value
+          .to_datum()
+          .ok_or(Error::InvalidPlan("corrupt literal bound value"))?;
+        owned_slot_li.push(datum);
+      }
+      _ => owned_slot_li.push(OwnedDatum::Null),
+    }
+  }
   let datum_slot_li: Vec<Datum<'_>> = owned_slot_li.iter().map(OwnedDatum::as_datum).collect();
   let mut replace_li: Vec<Option<Folded>> = (0..node_cnt).map(|_| None).collect();
   {
@@ -134,7 +154,7 @@ fn apply_folded(plan: &mut PlanIr, policy: EvalPolicy) -> bool {
     }
     changed = true;
   }
-  changed
+  Ok(changed)
 }
 
 /// Maps one evaluated datum onto a plan literal that preserves its type.

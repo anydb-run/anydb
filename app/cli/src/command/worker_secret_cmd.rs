@@ -129,6 +129,8 @@ struct SecretEntryResp {
 
 #[derive(Deserialize)]
 struct SecretListResp {
+  #[serde(default)]
+  ok: Option<bool>,
   secret_li: Vec<SecretEntryResp>,
 }
 
@@ -174,7 +176,14 @@ async fn set<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> Re
       Some(reply.updated_ms.to_string()),
     ]],
   );
-  write_set(out, cfg.format, &set)
+  write_set(out, cfg.format, &set)?;
+  if !reply.ok {
+    return Err(redact_secret_error(
+      client.failed_reply(&resp, "worker secret set"),
+      &secret_value,
+    ));
+  }
+  Ok(())
 }
 
 async fn ls<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> Result<()> {
@@ -187,13 +196,18 @@ async fn ls<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> Res
   );
   let resp = client.request("GET", &path, None).await?;
   let listed: SecretListResp = admin_http::parse_json(&resp)?;
+  let list_ok = listed.ok;
   let row_li = listed
     .secret_li
     .into_iter()
     .map(|entry| vec![Some(entry.secret_key), Some(entry.updated_ms.to_string())])
     .collect();
   let set = ResultSet::from_text(&["secret_key", "updated_ms"], row_li);
-  write_set(out, cfg.format, &set)
+  write_set(out, cfg.format, &set)?;
+  if list_ok == Some(false) {
+    return Err(client.failed_reply(&resp, "worker secret ls"));
+  }
+  Ok(())
 }
 
 async fn rm<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> Result<()> {
@@ -229,7 +243,11 @@ async fn rm<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> Res
       Some(reply.deleted.to_string()),
     ]],
   );
-  write_set(out, cfg.format, &set)
+  write_set(out, cfg.format, &set)?;
+  if !reply.ok {
+    return Err(client.failed_reply(&resp, "worker secret rm"));
+  }
+  Ok(())
 }
 
 fn resolve_secret_value(matches: &ArgMatches) -> Result<String> {

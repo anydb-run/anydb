@@ -139,11 +139,11 @@ pub(super) fn trigger_row<S: MetaSource>(
   row_ctx: &TableRowCtx<'_, S>,
   table: &TableSnapshot,
   inner: usize,
-) -> Option<(Row, usize)> {
+) -> Result<Option<(Row, usize)>> {
   let fk_cnt = table.fk_li.len();
   if inner < fk_cnt {
     let fk = &table.fk_li[inner];
-    return Some((
+    return Ok(Some((
       vec![
         datum::oid(
           row_ctx
@@ -169,26 +169,35 @@ pub(super) fn trigger_row<S: MetaSource>(
         datum::boolean(false),
         datum::boolean(false),
         datum::int(0),
-        build_vector(SqlType::Int2, Vec::new()),
+        build_vector(SqlType::Int2, Vec::new())?,
         OwnedDatum::Bytea(Vec::new().into()),
         OwnedDatum::Null,
         OwnedDatum::Null,
         OwnedDatum::Null,
       ],
       inner + 1,
-    ));
+    )));
   }
   let slot = inner - fk_cnt;
-  let trigger = row_ctx
-    .source
-    .trigger_li_for_table(row_ctx.scope.org, row_ctx.scope.db, table.meta.pg_oid)
-    .into_iter()
-    .nth(slot)?;
-  Some((user_trigger_row(&trigger), inner + 1))
+  let owned_triggers;
+  let trigger_li = match row_ctx.triggers {
+    Some(cached) => cached,
+    None => {
+      owned_triggers =
+        row_ctx
+          .source
+          .trigger_li_for_table(row_ctx.scope.org, row_ctx.scope.db, table.meta.pg_oid);
+      &owned_triggers
+    }
+  };
+  let Some(trigger) = trigger_li.get(slot) else {
+    return Ok(None);
+  };
+  Ok(Some((user_trigger_row(trigger)?, inner + 1)))
 }
 
 /// One user-defined `pg_trigger` row.
-pub(super) fn user_trigger_row(trigger: &TriggerMeta) -> Row {
+pub(super) fn user_trigger_row(trigger: &TriggerMeta) -> Result<Row> {
   let tgattr = build_vector(
     SqlType::Int2,
     trigger
@@ -196,8 +205,8 @@ pub(super) fn user_trigger_row(trigger: &TriggerMeta) -> Row {
       .iter()
       .map(|&col| OwnedDatum::Int2(col))
       .collect(),
-  );
-  vec![
+  )?;
+  Ok(vec![
     datum::oid(trigger.oid),
     datum::oid(trigger.table_oid),
     datum::oid(0),
@@ -226,7 +235,7 @@ pub(super) fn user_trigger_row(trigger: &TriggerMeta) -> Row {
       .new_table
       .as_ref()
       .map_or(OwnedDatum::Null, |name| datum::text(name.as_str())),
-  ]
+  ])
 }
 
 /// Encodes trigger arguments as PostgreSQL's NUL-delimited `tgargs` bytea.

@@ -61,13 +61,13 @@ pub struct SqlArray;
 
 impl SqlArray {
   /// Empty zero-dimensional array for `elem_ty`.
-  #[must_use]
-  pub fn empty(elem_ty: SqlType) -> OwnedArray {
-    let elem_ty = if is_array_elem(elem_ty) {
-      elem_ty
-    } else {
-      SqlType::Text
-    };
+  pub fn try_empty(elem_ty: SqlType) -> PluginResult<OwnedArray> {
+    if !is_array_elem(elem_ty) {
+      return Err(plugin_err(
+        SQLSTATE_DATATYPE_MISMATCH,
+        format!("unsupported array element type {}", elem_ty.name()),
+      ));
+    }
     let fixed = fixed_elem_width(elem_ty);
     let mut flag = 0_u8;
     let elem_width = if let Some(w) = fixed {
@@ -81,7 +81,7 @@ impl SqlArray {
     if fixed.is_none() {
       out.extend_from_slice(&0_u32.to_le_bytes());
     }
-    OwnedArray::from(out)
+    Ok(OwnedArray::from(out))
   }
 
   /// Packs a slice of `&str` values into a flat text array.

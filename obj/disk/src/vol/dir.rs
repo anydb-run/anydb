@@ -200,7 +200,7 @@ impl DirSegVol {
         size_hint: st.size,
       },
     );
-    close_evicted_files(evicted).await;
+    close_evicted_files(evicted).await?;
     Ok(Some((rc, st.size)))
   }
 
@@ -265,7 +265,7 @@ impl DirSegVol {
         size_hint,
       },
     );
-    close_evicted_files(evicted).await;
+    close_evicted_files(evicted).await?;
     Ok((rc, size_hint, created))
   }
 

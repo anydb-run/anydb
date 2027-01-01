@@ -86,7 +86,9 @@ pub use mail_auth_core::{DmarcPolicyAction, SrsCodec};
 pub use module::MailServerModule;
 #[cfg(feature = "send")]
 pub use outbound::dkim_material_for;
-pub use outbound::{MailSourcePicker, SmtpBounceReportReq, SrcIpBounceReq, helo_for_source};
+pub use outbound::{
+  MailSourcePicker, SmtpBounceReportReq, SrcIpBounceReq, helo_for_source, try_helo_for_source,
+};
 pub use route::{MailRouteCtx, RouteAction, RouteOutcome, SRS_MAX_AGE_DAYS};
 use s3fifo::S3Fifo;
 pub use spool::{DeliverMode, DeliverTx, InboundTxReq, SubmitTxReq};
@@ -385,7 +387,7 @@ where
     tenant_id: TenantId,
     domain_id: u64,
     account_id: Option<u64>,
-  ) -> u64 {
+  ) -> Result<u64> {
     let now_ms = anydb_mail_core::current_ms();
     let key: QuotaGroupCacheKey = (tenant_id.get(), domain_id, account_id);
     let cached = {
@@ -400,25 +402,26 @@ where
       }
     };
     if let Some(qid) = cached {
-      return qid;
+      return Ok(qid);
     }
-    let qid = resolve_quota_group_id(&self.plane, tenant_id, domain_id, account_id).await;
+    let qid = resolve_quota_group_id(&self.plane, tenant_id, domain_id, account_id).await?;
     let exp_ms = now_ms.saturating_add(QUOTA_GROUP_CACHE_TTL_MS);
     let _ =
       self
         .quota_group_cache
         .borrow_mut()
         .insert(key, (qid, exp_ms), QUOTA_GROUP_CACHE_WEIGHT);
-    qid
+    Ok(qid)
   }
 
-  pub(crate) async fn emit_usage(&self, mut req: MailUsageEmitReq) {
+  pub(crate) async fn emit_usage(&self, mut req: MailUsageEmitReq) -> Result<()> {
     if req.quota_group_id == 0 {
       req.quota_group_id = self
         .resolve_cached_quota_group(req.tenant_id, req.domain_id, req.account_id)
-        .await;
+        .await?;
     }
     emit_resolved_usage_point(&self.usage, req);
+    Ok(())
   }
 
   pub(crate) async fn emit_dmarc_reject(
@@ -426,7 +429,7 @@ where
     routes: &[(String, &MailRouteCtx)],
     raw_bytes: u64,
     now_ms: u64,
-  ) {
+  ) -> Result<()> {
     let mut seen: IHashSet<(u64, u64)> = IHashSet::new();
     for (_, route) in routes {
       if seen.insert((route.tenant_id.get(), route.domain_id)) {
@@ -441,9 +444,10 @@ where
             byte_len: raw_bytes,
             now_ms,
           })
-          .await;
+          .await?;
       }
     }
+    Ok(())
   }
 
   pub(crate) async fn emit_inbound_accept(
@@ -452,7 +456,7 @@ where
     account_id: Option<u64>,
     raw_bytes: u64,
     now_ms: u64,
-  ) {
+  ) -> Result<()> {
     self
       .emit_usage(MailUsageEmitReq {
         tenant_id: route.tenant_id,
@@ -464,7 +468,7 @@ where
         byte_len: raw_bytes,
         now_ms,
       })
-      .await;
+      .await
   }
 
   /// Sets the owning resource bucket id used for raw object references.
@@ -610,7 +614,7 @@ where
             byte_len: 0,
             now_ms,
           })
-          .await;
+          .await?;
       }
       RouteOutcome::Accept(ref ctx) => {
         let acct_id = match ctx.action {
@@ -619,7 +623,7 @@ where
         };
         let _ = self
           .resolve_cached_quota_group(tenant_id, domain_id, acct_id)
-          .await;
+          .await?;
       }
       RouteOutcome::TempFail { .. } => {}
     }
@@ -693,7 +697,7 @@ where
         principal.domain_id,
         Some(principal.account_id),
       )
-      .await;
+      .await?;
     Ok(())
   }
 
@@ -701,6 +705,11 @@ where
   #[must_use]
   pub fn outbound_helo_host(&self, src_ip: IpAddr, sender_domain: &str) -> String {
     helo_for_source(src_ip, sender_domain, &self.cfg.hostname)
+  }
+
+  /// Returns the FCrDNS EHLO host name matching `src_ip`, failing closed on invalid inputs.
+  pub fn try_outbound_helo_host(&self, src_ip: IpAddr, sender_domain: &str) -> Result<String> {
+    try_helo_for_source(src_ip, sender_domain, &self.cfg.hostname)
   }
 
   /// Returns all active DKIM signing materials for a sender domain (`ML20`).

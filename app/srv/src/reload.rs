@@ -18,7 +18,6 @@ use std::{
 };
 
 use anydb_net::Shutdown;
-use clap_args::clap::Command;
 use hio_chan::{
   CloseHandle, MAsyncRx, MAsyncTx, TrySendErr, mpmc,
   oneshot::{self, OneshotRx, OneshotTx},
@@ -40,7 +39,6 @@ pub use reexec::{UnpinnedReexecClient, UnpinnedReexecGuard};
 
 pub use crate::config::ConfReloadGuard;
 use crate::{
-  config::{configure_cmd, resolve_conf_dir_from_args},
   role::CompiledRoleMask,
   server::{bootstrap::StopTx, hook::GateIdleWake},
 };
@@ -89,6 +87,7 @@ pub struct ReloadController<R: GracefulReload> {
   cfg: ReloadCfg,
   stat_li: Option<CoreStatLi>,
   conf_guard: Option<ConfReloadGuard>,
+  conf_guard_err: Option<String>,
 }
 
 impl<R: GracefulReload> ReloadController<R> {
@@ -100,6 +99,7 @@ impl<R: GracefulReload> ReloadController<R> {
       cfg,
       stat_li: None,
       conf_guard: None,
+      conf_guard_err: None,
     }
   }
 
@@ -107,7 +107,28 @@ impl<R: GracefulReload> ReloadController<R> {
   #[must_use]
   pub fn with_conf_reload_guard(mut self, guard: ConfReloadGuard) -> Self {
     self.conf_guard = Some(guard);
+    self.conf_guard_err = None;
     self
+  }
+
+  #[must_use]
+  fn with_conf_reload_error(mut self, err: String) -> Self {
+    self.conf_guard_err = Some(err);
+    self
+  }
+
+  fn check_conf_guard(&self) -> Option<ReloadOutcome> {
+    if let Some(reason) = &self.conf_guard_err {
+      warn!("anydbd: graceful reload rejected, staying online: {reason}");
+      return Some(ReloadOutcome::ReloadAborted(reason.as_str().into()));
+    }
+    if let Some(guard) = &self.conf_guard
+      && let Err(reason) = guard.validate_reload()
+    {
+      warn!("anydbd: graceful reload rejected, staying online: {reason}");
+      return Some(ReloadOutcome::ReloadAborted(reason.into()));
+    }
+    None
   }
 
   /// Attaches a per-core [`ServerStat`] list so zero-transitions wake the drain
@@ -148,11 +169,8 @@ impl<R: GracefulReload> ReloadController<R> {
     match self.backend.take_signal() {
       None => ReloadOutcome::Idle,
       Some(Signal::Reload) => {
-        if let Some(guard) = &self.conf_guard
-          && let Err(reason) = guard.validate_reload()
-        {
-          warn!("anydbd: graceful reload rejected, staying online: {reason}");
-          return ReloadOutcome::ReloadAborted(reason.into());
+        if let Some(aborted) = self.check_conf_guard() {
+          return aborted;
         }
         match self.backend.reload_with_drain(
           &self.gate,
@@ -258,11 +276,8 @@ impl<R: GracefulReload> ReloadController<R> {
       let _ = self.backend.shutdown_with_drain(&self.gate);
       return ReloadOutcome::Shutdown;
     }
-    if let Some(guard) = &self.conf_guard
-      && let Err(reason) = guard.validate_reload()
-    {
-      warn!("anydbd: graceful reload rejected, staying online: {reason}");
-      return ReloadOutcome::ReloadAborted(reason.into());
+    if let Some(aborted) = self.check_conf_guard() {
+      return aborted;
     }
     let _ = self.backend.notify_reloading();
     self.gate.begin_drain();
@@ -705,19 +720,12 @@ pub fn arm_reload_watcher(
 ) -> ReloadHandle {
   let reload_cfg = ReloadCfg::from_env(drain_timeout);
   let mut controller = ReloadController::for_platform(reload_cfg.clone());
-  let conf_dir = resolve_conf_dir_from_args(&reload_cfg.arg_li);
-  if conf_dir.join("node.nt").exists() {
-    let mut argv = Vec::with_capacity(reload_cfg.arg_li.len() + 1);
-    argv.push(OsString::from("anydbd"));
-    argv.extend(reload_cfg.arg_li.iter().cloned());
-    if configure_cmd(Command::new("anydbd"))
-      .try_get_matches_from(argv)
-      .is_ok()
-    {
-      match ConfReloadGuard::capture(conf_dir, reload_cfg.arg_li, CompiledRoleMask::current()) {
-        Ok(guard) => controller = controller.with_conf_reload_guard(guard),
-        Err(err) => warn!("anydbd: reload baseline capture failed: {err}"),
-      }
+  match ConfReloadGuard::capture_from_args(&reload_cfg.arg_li, CompiledRoleMask::current()) {
+    Ok(Some(guard)) => controller = controller.with_conf_reload_guard(guard),
+    Ok(None) => {}
+    Err(err) => {
+      warn!("anydbd: reload baseline capture failed: {err}");
+      controller = controller.with_conf_reload_error(err.to_string());
     }
   }
   let controller = Rc::new(controller);

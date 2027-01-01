@@ -103,17 +103,31 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
           // Compare only the replica-identity columns before materializing a
           // key tuple: an unchanged key needs no `'K'` message, and the check
           // itself allocates nothing.
-          let key_unchanged = relation
-            .key_index_li
-            .iter()
-            .all(|index| old_payload.get(*index) == new_payload.get(*index));
+          let mut key_unchanged = true;
+          for &index in &relation.key_index_li {
+            let old_cell = old_payload.get(index).ok_or_else(|| {
+              Error::Protocol(format!(
+                "replica-identity key index {index} out of bounds for {}-column old payload",
+                old_payload.len()
+              ))
+            })?;
+            let new_cell = new_payload.get(index).ok_or_else(|| {
+              Error::Protocol(format!(
+                "replica-identity key index {index} out of bounds for {}-column new payload",
+                new_payload.len()
+              ))
+            })?;
+            if old_cell != new_cell {
+              key_unchanged = false;
+              break;
+            }
+          }
           if key_unchanged {
             None
           } else {
-            old_key_store = Some(key_payload(&relation.key_index_li, &old_payload));
-            Some(OldTuple::Key(pgoutput::tuple_data_mixed(
-              old_key_store.as_deref().unwrap_or(&[]),
-            )))
+            let key_cells =
+              old_key_store.insert(key_payload(&relation.key_index_li, &old_payload)?);
+            Some(OldTuple::Key(pgoutput::tuple_data_mixed(key_cells)))
           }
         };
         PgOutputMsg::Update {
@@ -127,10 +141,8 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
         let old = if meta.replica_identity == ReplicaIdentity::Full {
           OldTuple::Full(pgoutput::tuple_data_mixed(&old_payload))
         } else {
-          old_key_store = Some(key_payload(&relation.key_index_li, &old_payload));
-          OldTuple::Key(pgoutput::tuple_data_mixed(
-            old_key_store.as_deref().unwrap_or(&[]),
-          ))
+          let key_cells = old_key_store.insert(key_payload(&relation.key_index_li, &old_payload)?);
+          OldTuple::Key(pgoutput::tuple_data_mixed(key_cells))
         };
         PgOutputMsg::Delete {
           stream_xid: None,
@@ -153,12 +165,19 @@ fn has_identity(meta: &TableMeta) -> bool {
 /// PostgreSQL 19 `logicalrep_read_tuple` requires a `'K'` tuple to carry one
 /// entry per relation column, with `'n'` on every non-key column, so the key
 /// payload keeps the full width instead of collapsing to the key columns.
-fn key_payload<T: Clone>(key_index_li: &[usize], payload_li: &[Option<T>]) -> Vec<Option<T>> {
+fn key_payload<T: Clone>(
+  key_index_li: &[usize],
+  payload_li: &[Option<T>],
+) -> Result<Vec<Option<T>>> {
   let mut out = vec![None; payload_li.len()];
-  for index in key_index_li {
-    if let Some(value) = payload_li.get(*index) {
-      out[*index] = value.clone();
-    }
+  for &index in key_index_li {
+    let value = payload_li.get(index).ok_or_else(|| {
+      Error::Protocol(format!(
+        "replica-identity key index {index} out of bounds for {}-column payload",
+        payload_li.len()
+      ))
+    })?;
+    out[index] = value.clone();
   }
-  out
+  Ok(out)
 }

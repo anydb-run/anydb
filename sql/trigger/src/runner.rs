@@ -104,11 +104,12 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     if !self.set.mask().has(timing, Level::Statement, event) {
       return Ok(());
     }
-    for &idx in self.set.phase(timing, Level::Statement, event) {
+    for &idx in self.set.phase(timing, Level::Statement, event)? {
       self.checkpoint().await?;
-      let Some(trigger) = self.set.trigger(idx) else {
-        continue;
-      };
+      let trigger = self
+        .set
+        .trigger(idx)
+        .ok_or(EngineError::CorruptDispatch("trigger index out of bounds"))?;
       if !self.enabled(trigger, event, target_col_li) {
         continue;
       }
@@ -187,11 +188,12 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     {
       return Ok(Action::Continue);
     }
-    for &idx in self.set.phase(Timing::Before, Level::Row, Event::Delete) {
+    for &idx in self.set.phase(Timing::Before, Level::Row, Event::Delete)? {
       self.checkpoint().await?;
-      let Some(trigger) = self.set.trigger(idx) else {
-        continue;
-      };
+      let trigger = self
+        .set
+        .trigger(idx)
+        .ok_or(EngineError::CorruptDispatch("trigger index out of bounds"))?;
       if !self.enabled(trigger, Event::Delete, &[]) {
         continue;
       }
@@ -277,11 +279,12 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     if !self.set.mask().has(Timing::After, Level::Row, event) {
       return Ok(deferred_li);
     }
-    for &idx in self.set.phase(Timing::After, Level::Row, event) {
+    for &idx in self.set.phase(Timing::After, Level::Row, event)? {
       self.checkpoint().await?;
-      let Some(trigger) = self.set.trigger(idx) else {
-        continue;
-      };
+      let trigger = self
+        .set
+        .trigger(idx)
+        .ok_or(EngineError::CorruptDispatch("trigger index out of bounds"))?;
       if !self.enabled(trigger, event, target_col_li) {
         continue;
       }
@@ -380,11 +383,12 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     }
     let mut new_row = new;
     if self.set.mask().has(Timing::InsteadOf, Level::Row, event) {
-      for &idx in self.set.phase(Timing::InsteadOf, Level::Row, event) {
+      for &idx in self.set.phase(Timing::InsteadOf, Level::Row, event)? {
         self.checkpoint().await?;
-        let Some(trigger) = self.set.trigger(idx) else {
-          continue;
-        };
+        let trigger = self
+          .set
+          .trigger(idx)
+          .ok_or(EngineError::CorruptDispatch("trigger index out of bounds"))?;
         if !self.enabled(trigger, event, &[]) {
           continue;
         }
@@ -476,11 +480,12 @@ impl<'a, H: TriggerHost, S: TransitionSpill<Error = H::Error>, D: SqlDialect>
     if !self.set.mask().has(Timing::Before, Level::Row, event) {
       return Ok(Some(new));
     }
-    for &idx in self.set.phase(Timing::Before, Level::Row, event) {
+    for &idx in self.set.phase(Timing::Before, Level::Row, event)? {
       self.checkpoint().await?;
-      let Some(trigger) = self.set.trigger(idx) else {
-        continue;
-      };
+      let trigger = self
+        .set
+        .trigger(idx)
+        .ok_or(EngineError::CorruptDispatch("trigger index out of bounds"))?;
       if !self.enabled(trigger, event, target_col_li) {
         continue;
       }

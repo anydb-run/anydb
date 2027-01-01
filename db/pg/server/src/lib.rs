@@ -71,6 +71,8 @@ pub use server::{PgHandler, Server, SessionOpenSpi};
 #[doc(hidden)]
 pub use session::ActiveSession;
 #[doc(hidden)]
+pub use session::finish::idle_deadline_ms;
+#[doc(hidden)]
 pub use session::text::prep_upsert;
 pub use session::text::show_setting_key;
 #[doc(hidden)]

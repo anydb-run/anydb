@@ -182,7 +182,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
   }
 
   pub(super) fn should_tick(&self) -> bool {
-    if self.closed.get() {
+    if self.closed.get() || self.replica.borrow().is_fenced() {
       return false;
     }
     if self.tick_idle_streak.get() < self.tick_quiesce_limit

@@ -8,6 +8,7 @@ use anydb_catalog::{ColumnMeta, TableMeta};
 use anydb_exec::{Error as ExecError, EvalEnv, SlotValue, dialect_policy, eval_expr_env};
 use anydb_pg_binder::bind_sql;
 use anydb_pg_plpgsql::{Error as PlError, Result as PlResult};
+use anydb_pg_proto::PgResult;
 use anydb_pg_sysview::SequenceState;
 use anydb_plan::{BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext};
 use anydb_spi_kv::KvStore;
@@ -22,7 +23,10 @@ use hipstr::LocalHipStr;
 use ihash::{HashMap, hash64};
 use wsieve::WSieve;
 
-use super::{EmbedRoutineHost, SqlUdfEval, SqlUdfReq, UdfHook, util::bind_context};
+use super::{
+  EmbedRoutineHost, SqlUdfEval, SqlUdfReq, UdfHook,
+  util::{bind_context, pl_diag},
+};
 use crate::{
   engine::{EmbedCatalog, EngineCtx},
   sql::exec_bridge::{
@@ -112,7 +116,7 @@ pub(crate) struct EmbedRowEval<B: KvStore + Clone + 'static, P: TenantPlaneSpi +
   auth: SessionIdentity,
   bind_ctx: BindContext<PgDialect>,
   role_ctx: RoleContext,
-  sys_host: Rc<PgHost<B, P>>,
+  sys_host: PgResult<Rc<PgHost<B, P>>>,
   now_micro: i64,
   /// Row expressions bound once per host, keyed by table, digest and shape.
   bind_cache: RefCell<Option<RowExprBindCache>>,
@@ -132,35 +136,38 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedRowEval<B, 
         CapMask::from_raw(0)
       },
     };
-    let udf_eval = SqlUdfEval::new(SqlUdfReq {
-      engine: Rc::clone(&req.engine),
-      auth: &req.auth,
-      outer_superuser: req.outer_superuser,
-      bypass_rls: req.bypass_rls,
-      catalog: Rc::clone(&req.catalog),
-      sequence: &req.sequence,
-      guc: &req.guc,
-      guc_update_li: req.guc_update_li.clone(),
-      listening_channel_li: &req.listening_channel_li,
-      backend_pid: req.backend_pid,
-      now_micro: req.now_micro,
-      abort: req.abort.clone(),
-    });
-    udf_eval.set_budget(req.budget);
-    let sys_host = build_sys_host_for_part(PartSysHostReq {
-      engine: &req.engine,
-      auth: &req.auth,
-      outer_superuser: req.outer_superuser,
-      catalog: req.catalog.as_ref(),
-      sequence: &req.sequence,
-      guc: &req.guc,
-      guc_update_li: req.guc_update_li.clone(),
-      backend_pid: req.backend_pid,
-      listening_channel_li: &req.listening_channel_li,
-      udf_eval: UdfHook::Strong(&udf_eval),
-      abort: req.abort,
-    });
-    sys_host.set_budget(req.budget);
+    let sys_host = (|| -> PgResult<Rc<PgHost<B, P>>> {
+      let udf_eval = SqlUdfEval::new(SqlUdfReq {
+        engine: Rc::clone(&req.engine),
+        auth: &req.auth,
+        outer_superuser: req.outer_superuser,
+        bypass_rls: req.bypass_rls,
+        catalog: Rc::clone(&req.catalog),
+        sequence: &req.sequence,
+        guc: &req.guc,
+        guc_update_li: req.guc_update_li.clone(),
+        listening_channel_li: &req.listening_channel_li,
+        backend_pid: req.backend_pid,
+        now_micro: req.now_micro,
+        abort: req.abort.clone(),
+      })?;
+      udf_eval.set_budget(req.budget);
+      let host = build_sys_host_for_part(PartSysHostReq {
+        engine: &req.engine,
+        auth: &req.auth,
+        outer_superuser: req.outer_superuser,
+        catalog: req.catalog.as_ref(),
+        sequence: &req.sequence,
+        guc: &req.guc,
+        guc_update_li: req.guc_update_li.clone(),
+        backend_pid: req.backend_pid,
+        listening_channel_li: &req.listening_channel_li,
+        udf_eval: UdfHook::Strong(&udf_eval),
+        abort: req.abort,
+      })?;
+      host.set_budget(req.budget);
+      Ok(host)
+    })();
     Self {
       catalog: req.catalog,
       auth: req.auth,
@@ -180,13 +187,17 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedRowEval<B, 
     old: Option<&RowImage>,
     new: Option<&RowImage>,
   ) -> PlResult<OwnedDatum> {
+    let sys_host = self
+      .sys_host
+      .as_ref()
+      .map_err(|diag| pl_diag(diag.clone()))?;
     let (entry, row, slot) = self.bind_row_expr(meta, expr_sql, old, new)?;
     let plan_ref = PlanIr::as_ref(&entry.plan);
     let env = EvalEnv {
-      host: Some(self.sys_host.as_ref()),
+      host: Some(sys_host.as_ref()),
       policy: dialect_policy::<PgDialect>(),
       now_micro: Some(self.now_micro),
-      effect: self.sys_host.effect(),
+      effect: sys_host.effect(),
     };
     let val_li = self.eval_row_plan(&plan_ref, entry.plan.root(), &row, &slot, env)?;
     val_li
@@ -543,12 +554,17 @@ pub(crate) async fn eval_host_op<B: KvStore + Clone + 'static, P: TenantPlaneSpi
 /// Expands the `%` placeholders of one runtime `RAISE` format.
 fn eval_format(arg_li: &[OwnedDatum]) -> PlResult<OwnedDatum> {
   let template = match arg_li.first() {
-    Some(OwnedDatum::Text(text)) => text.as_str().to_owned(),
-    _ => String::from("raised condition"),
+    Some(OwnedDatum::Text(text)) => text.as_str(),
+    Some(_) => {
+      return Err(PlError::TypeMismatch(String::from(
+        "RAISE format must be text",
+      )));
+    }
+    None => "raised condition",
   };
   let value_li = arg_li.get(1..).unwrap_or(&[]);
   let mut out = String::new();
-  let mut rest = template.as_str();
+  let mut rest = template;
   let mut index = 0usize;
   while let Some(position) = rest.find('%') {
     out.push_str(&rest[..position]);
@@ -565,9 +581,17 @@ fn eval_format(arg_li: &[OwnedDatum]) -> PlResult<OwnedDatum> {
       index += 1;
       rest = tail;
     } else {
-      out.push('%');
-      rest = tail;
+      return Err(PlError::raise(
+        "42601",
+        "too few parameters specified for RAISE",
+      ));
     }
+  }
+  if index != value_li.len() {
+    return Err(PlError::raise(
+      "42601",
+      "too many parameters specified for RAISE",
+    ));
   }
   out.push_str(rest);
   Ok(OwnedDatum::Text(LocalHipStr::from(out)))

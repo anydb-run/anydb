@@ -7,8 +7,15 @@ use core::{
 };
 use std::alloc::{alloc_zeroed, dealloc};
 
+use anydb_plugin_core::{
+  SQLSTATE_DATA_EXCEPTION, SQLSTATE_OUT_OF_MEMORY, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+};
+
 use crate::{
   abi_type::{FunctionCallInfoBaseData, PgOid},
+  err_table::PgDiag,
+  error::{AbiError, Result},
+  error_shim::raise_abi_error,
   ffi::ffi_guard,
   fmgr::DEFAULT_COLLATION_OID,
   oid_map::OidMap,
@@ -164,18 +171,39 @@ fn compact_attr_ptr(desc: *mut PgTupleDesc, idx: usize) -> *mut CompactAttribute
   with_exposed_provenance_mut(desc as usize + TUPLE_DESC_HEAD_LEN + idx * COMPACT_ATTR_LEN)
 }
 
+/// Validates and returns `(*desc).natts` as `usize`, failing closed on negative counts.
+///
+/// # Safety
+/// `desc` must point at a live `PgTupleDesc`.
 #[inline]
-pub(crate) fn form_attr_base(desc: *mut PgTupleDesc) -> *mut FormDataPgAttribute {
-  // SAFETY: `desc` points at a live tuple descriptor allocated by this module.
-  let natts = usize::try_from(unsafe { (*desc).natts }).unwrap_or(0);
-  // Form attributes follow the compact array in the same allocation.
-  with_exposed_provenance_mut(desc as usize + TUPLE_DESC_HEAD_LEN + natts * COMPACT_ATTR_LEN)
+pub(crate) unsafe fn checked_natts(desc: *const PgTupleDesc) -> Result<usize> {
+  // SAFETY: Caller guarantees `desc` points at a live tuple descriptor.
+  let natts = unsafe { (*desc).natts };
+  usize::try_from(natts).map_err(|_| {
+    AbiError::PgError(Box::new(PgDiag::new(
+      SQLSTATE_DATA_EXCEPTION,
+      format!("corrupt TupleDesc: negative natts {natts}"),
+    )))
+  })
 }
 
 #[inline]
-fn form_attr_ptr(desc: *mut PgTupleDesc, idx: usize) -> *mut FormDataPgAttribute {
+pub(crate) unsafe fn form_attr_base(desc: *mut PgTupleDesc) -> Result<*mut FormDataPgAttribute> {
+  // SAFETY: `desc` points at a live tuple descriptor allocated by this module.
+  let natts = unsafe { checked_natts(desc) }?;
+  // Form attributes follow the compact array in the same allocation.
+  Ok(with_exposed_provenance_mut(
+    desc as usize + TUPLE_DESC_HEAD_LEN + natts * COMPACT_ATTR_LEN,
+  ))
+}
+
+#[inline]
+fn form_attr_ptr(desc: *mut PgTupleDesc, natts: usize, idx: usize) -> *mut FormDataPgAttribute {
+  with_exposed_provenance_mut::<FormDataPgAttribute>(
+    desc as usize + TUPLE_DESC_HEAD_LEN + natts * COMPACT_ATTR_LEN,
+  )
   // SAFETY: `idx` is checked against `natts` by callers.
-  unsafe { form_attr_base(desc).add(idx) }
+  .wrapping_add(idx)
 }
 
 /// Frees a tuple descriptor allocated by `CreateTemplateTupleDesc`.
@@ -187,11 +215,66 @@ pub(crate) unsafe fn tuple_desc_free(desc: *mut PgTupleDesc) {
     return;
   }
   // SAFETY: `desc` was checked non-null and points at a live descriptor block.
-  let natts = usize::try_from(unsafe { (*desc).natts }).unwrap_or(0);
+  let Ok(natts) = usize::try_from(unsafe { (*desc).natts }) else {
+    return;
+  };
   if let Some(layout) = tuple_desc_layout(natts) {
     // SAFETY: Matches the `alloc_zeroed` call in `create_template_tuple_desc` with the same layout.
     unsafe { dealloc(desc.cast::<u8>(), layout) };
   }
+}
+
+/// Fallible `CreateTemplateTupleDesc` returning `Result` so callers with live `Drop` locals can
+/// clean up before unwinding across the C trampoline.
+///
+/// # Safety
+/// Must be called from an initialized host thread.
+pub(crate) unsafe fn try_create_template_tuple_desc(natts: c_int) -> Result<*mut PgTupleDesc> {
+  let Ok(n) = usize::try_from(natts) else {
+    return Err(AbiError::PgError(Box::new(PgDiag::new(
+      SQLSTATE_DATA_EXCEPTION,
+      "CreateTemplateTupleDesc: negative attribute count",
+    ))));
+  };
+  let Some(layout) = tuple_desc_layout(n) else {
+    return Err(AbiError::PgError(Box::new(PgDiag::new(
+      SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      "CreateTemplateTupleDesc: attribute count overflow",
+    ))));
+  };
+  // SAFETY: Allocates a zeroed contiguous descriptor block with the computed layout.
+  let raw = unsafe { alloc_zeroed(layout) };
+  let base = with_exposed_provenance_mut::<PgTupleDesc>(raw as usize);
+  if base.is_null() {
+    return Err(AbiError::PgError(Box::new(PgDiag::new(
+      SQLSTATE_OUT_OF_MEMORY,
+      "out of memory",
+    ))));
+  }
+  // SAFETY: `base` owns at least `TUPLE_DESC_HEAD_LEN` bytes.
+  unsafe {
+    (*base).natts = natts;
+    (*base).tdtypeid = 2249; // RECORDOID
+    (*base).tdtypmod = -1;
+    (*base).tdrefcount = 1;
+    (*base).first_non_cached_offset_attr = natts;
+    (*base).first_non_guaranteed_attr = 0;
+    (*base).constr = null_mut();
+    for idx in 0..n {
+      let compact = &mut *compact_attr_ptr(base, idx);
+      *compact = CompactAttribute {
+        attcacheoff: -1,
+        attlen: -1,
+        attbyval: false,
+        attalignby: 4,
+        flags: 0,
+        attnullability: b'f',
+      };
+      let attr = &mut *form_attr_ptr(base, n, idx);
+      *attr = FormDataPgAttribute::default();
+    }
+  }
+  Ok(base)
 }
 
 /// Exported PostgreSQL `CreateTemplateTupleDesc`.
@@ -201,41 +284,91 @@ pub(crate) unsafe fn tuple_desc_free(desc: *mut PgTupleDesc) {
 #[unsafe(export_name = "CreateTemplateTupleDesc")]
 pub unsafe extern "C" fn create_template_tuple_desc(natts: c_int) -> *mut PgTupleDesc {
   ffi_guard(null_mut(), || {
-    let n = usize::try_from(natts.max(0)).unwrap_or(0);
-    let Some(layout) = tuple_desc_layout(n) else {
-      return null_mut();
-    };
-    // SAFETY: Allocates a zeroed contiguous descriptor block with the computed layout.
-    let raw = unsafe { alloc_zeroed(layout) };
-    let base = with_exposed_provenance_mut::<PgTupleDesc>(raw as usize);
-    if base.is_null() {
-      return null_mut();
+    // SAFETY: Forwarded caller contract; no `Drop` locals remain if `raise_abi_error` unwinds.
+    match unsafe { try_create_template_tuple_desc(natts) } {
+      Ok(base) => base,
+      Err(err) => raise_abi_error(err),
     }
-    // SAFETY: `base` owns at least `TUPLE_DESC_HEAD_LEN` bytes.
-    unsafe {
-      (*base).natts = c_int::try_from(n).unwrap_or(0);
-      (*base).tdtypeid = 2249; // RECORDOID
-      (*base).tdtypmod = -1;
-      (*base).tdrefcount = 1;
-      (*base).first_non_cached_offset_attr = c_int::try_from(n).unwrap_or(0);
-      (*base).first_non_guaranteed_attr = 0;
-      (*base).constr = null_mut();
-      for idx in 0..n {
-        let compact = &mut *compact_attr_ptr(base, idx);
-        *compact = CompactAttribute {
-          attcacheoff: -1,
-          attlen: -1,
-          attbyval: false,
-          attalignby: 4,
-          flags: 0,
-          attnullability: b'f',
-        };
-        let attr = &mut *form_attr_ptr(base, idx);
-        *attr = FormDataPgAttribute::default();
-      }
-    }
-    base
   })
+}
+
+/// Fallible `TupleDescInitEntry` returning `Result` so callers with live `Drop` locals can clean
+/// up before unwinding across the C trampoline.
+///
+/// # Safety
+/// `desc` must come from `CreateTemplateTupleDesc` and `attribute_name` must be null or valid C string.
+pub(crate) unsafe fn try_tuple_desc_init_entry(
+  desc: *mut PgTupleDesc,
+  attribute_number: i16,
+  attribute_name: *const c_char,
+  oidtypeid: PgOid,
+  typmod: i32,
+  attdim: c_int,
+) -> Result<()> {
+  if desc.is_null() || attribute_number <= 0 {
+    return Ok(());
+  }
+  // SAFETY: `desc` was checked non-null and points at a live descriptor block.
+  let natts = unsafe { checked_natts(desc) }?;
+  let idx = (attribute_number - 1) as usize;
+  if idx >= natts {
+    return Ok(());
+  }
+  if attdim < 0 {
+    return Err(AbiError::PgError(Box::new(PgDiag::new(
+      SQLSTATE_DATA_EXCEPTION,
+      "TupleDescInitEntry: negative attdim",
+    ))));
+  }
+  let Ok(attndims) = i16::try_from(attdim) else {
+    return Err(AbiError::PgError(Box::new(PgDiag::new(
+      SQLSTATE_DATA_EXCEPTION,
+      "TupleDescInitEntry: attdim out of range",
+    ))));
+  };
+  let (typlen, typbyval, typalign, alignby, typstorage) = pg_type_layout(oidtypeid);
+  // SAFETY: `idx < natts`, so both trailing arrays have a slot for it.
+  unsafe {
+    let attr = &mut *form_attr_ptr(desc, natts, idx);
+    *attr = FormDataPgAttribute {
+      attrelid: 0,
+      attname: [0; 64],
+      atttypid: oidtypeid,
+      attlen: typlen,
+      attnum: attribute_number,
+      atttypmod: typmod,
+      attndims,
+      attbyval: typbyval,
+      attalign: typalign,
+      attstorage: typstorage,
+      attcompression: 0,
+      attnotnull: false,
+      atthasdef: false,
+      atthasmissing: false,
+      attidentity: 0,
+      attgenerated: 0,
+      attisdropped: false,
+      attislocal: true,
+      attinhcount: 0,
+      attcollation: DEFAULT_COLLATION_OID,
+    };
+    if !attribute_name.is_null() {
+      let bytes = CStr::from_ptr(attribute_name).to_bytes();
+      let copy_len = bytes.len().min(63);
+      attr.attname[..copy_len].copy_from_slice(&bytes[..copy_len]);
+      attr.attname[copy_len] = 0;
+    }
+    let compact = &mut *compact_attr_ptr(desc, idx);
+    *compact = CompactAttribute {
+      attcacheoff: -1,
+      attlen: typlen,
+      attbyval: typbyval,
+      attalignby: alignby,
+      flags: 0,
+      attnullability: b'f',
+    };
+  }
+  Ok(())
 }
 
 /// Exported PostgreSQL `TupleDescInitEntry`.
@@ -252,56 +385,18 @@ pub unsafe extern "C" fn tuple_desc_init_entry(
   attdim: c_int,
 ) {
   ffi_guard((), || {
-    if desc.is_null() || attribute_number <= 0 {
-      return;
-    }
-    // SAFETY: `desc` was checked non-null and points at a live descriptor block.
-    let natts = usize::try_from(unsafe { (*desc).natts }).unwrap_or(0);
-    let idx = (attribute_number - 1) as usize;
-    if idx >= natts {
-      return;
-    }
-    let (typlen, typbyval, typalign, alignby, typstorage) = pg_type_layout(oidtypeid);
-    // SAFETY: `idx < natts`, so both trailing arrays have a slot for it.
-    unsafe {
-      let attr = &mut *form_attr_ptr(desc, idx);
-      *attr = FormDataPgAttribute {
-        attrelid: 0,
-        attname: [0; 64],
-        atttypid: oidtypeid,
-        attlen: typlen,
-        attnum: attribute_number,
-        atttypmod: typmod,
-        attndims: i16::try_from(attdim).unwrap_or(0),
-        attbyval: typbyval,
-        attalign: typalign,
-        attstorage: typstorage,
-        attcompression: 0,
-        attnotnull: false,
-        atthasdef: false,
-        atthasmissing: false,
-        attidentity: 0,
-        attgenerated: 0,
-        attisdropped: false,
-        attislocal: true,
-        attinhcount: 0,
-        attcollation: DEFAULT_COLLATION_OID,
-      };
-      if !attribute_name.is_null() {
-        let bytes = CStr::from_ptr(attribute_name).to_bytes();
-        let copy_len = bytes.len().min(63);
-        attr.attname[..copy_len].copy_from_slice(&bytes[..copy_len]);
-        attr.attname[copy_len] = 0;
-      }
-      let compact = &mut *compact_attr_ptr(desc, idx);
-      *compact = CompactAttribute {
-        attcacheoff: -1,
-        attlen: typlen,
-        attbyval: typbyval,
-        attalignby: alignby,
-        flags: 0,
-        attnullability: b'f',
-      };
+    // SAFETY: Forwarded caller contract; no `Drop` locals remain if `raise_abi_error` unwinds.
+    if let Err(err) = unsafe {
+      try_tuple_desc_init_entry(
+        desc,
+        attribute_number,
+        attribute_name,
+        oidtypeid,
+        typmod,
+        attdim,
+      )
+    } {
+      raise_abi_error(err);
     }
   });
 }

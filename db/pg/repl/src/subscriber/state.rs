@@ -446,14 +446,14 @@ impl InboundState {
         relation.nspname, relation.relname
       ))
     })?;
-    if existing.value_li.len() != value_li.len() {
+    if existing.value_li.len() != value_li.len() || existing.binary_li.len() != value_li.len() {
       return Err(Error::Protocol("existing row width mismatch".into()));
     }
     for (index, value) in value_li.iter_mut().enumerate() {
       if matches!(value, InboundValue::Toast) {
         *value = match existing.value_li.get(index) {
           Some(Some(raw)) => InboundValue::Payload {
-            binary: existing.is_binary(index),
+            binary: existing.is_binary(index)?,
             data: raw.clone(),
           },
           _ => InboundValue::Null,

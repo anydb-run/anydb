@@ -1,6 +1,6 @@
 //! Witness RPC server front end that accepts connections over one socket or an endpoint set.
 
-use std::{future::Future, net::SocketAddr, pin::Pin};
+use std::{future::Future, net::SocketAddr, pin::Pin, time::Duration};
 
 use hio_quic_plain::{PlainConn, PlainEndpoint, PlainEndpointSet, PlainStream};
 use hio_rpc::{
@@ -217,6 +217,8 @@ impl<D: UdpDriver + 'static> WitnessTransport<PlainConn<D>> for PlainWitnessTran
   }
 }
 
+const SET_SHUTDOWN_DRAIN_BUDGET: Duration = Duration::from_millis(200);
+
 /// Server front end that accepts witness RPC connections from one socket or a multi-socket set.
 pub(super) enum WitnessServer<D: UdpDriver> {
   /// Single-socket RPC server bound to exactly one local address.
@@ -253,11 +255,14 @@ impl<D: UdpDriver + 'static> WitnessServer<D> {
     }
   }
 
-  /// Stops accepting connections and starts server-side draining.
+  /// Stops accepting connections and awaits server-side draining.
   pub(super) async fn shutdown(&self) {
     match self {
       Self::Single(s) => s.shutdown().await,
-      Self::Set(s) => s.begin_drain(),
+      Self::Set(s) => {
+        s.begin_drain();
+        s.wait_drained(SET_SHUTDOWN_DRAIN_BUDGET).await;
+      }
     }
   }
 }

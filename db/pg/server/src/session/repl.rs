@@ -1,12 +1,41 @@
 //! repl portion of the active session state machine.
 
-use core::{future::poll_fn, mem::take, str::from_utf8, task::Poll};
+use core::{future::poll_fn, mem::take, task::Poll};
 
+use anydb_pg_proto::ProtoError;
 use hio::yield_now;
 
 use super::*;
 
 impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+  /// Finishes a replication stream and logs any lease or GC cleanup failure.
+  async fn finish_repl_stream(&self, stream: &mut R::Stream, abort: &AbortToken, context: &str) {
+    if let Err(diag) = stream.finish(abort).await {
+      log::warn!(
+        "anydb_pg_server: replication stream finish failed ({context}) for pid {}: {} ({})",
+        self.pid,
+        diag.message,
+        diag.sqlstate
+      );
+    }
+  }
+
+  /// Rolls back any pending SQL session state after a replication abort or timeout.
+  async fn abort_sql_rollback(&mut self, context: &str) -> Option<Box<PgDiag>> {
+    match self.session.abort_and_rollback().await {
+      Ok(()) => None,
+      Err(diag) => {
+        log::warn!(
+          "anydb_pg_server: replication {context} rollback failed for pid {}: {} ({})",
+          self.pid,
+          diag.message,
+          diag.sqlstate
+        );
+        Some(diag)
+      }
+    }
+  }
+
   /// Runs one replication command.
   pub(super) async fn repl_query(&mut self, sql: &str) -> Result<Control> {
     let Some(mut repl) = self.repl.take() else {
@@ -49,24 +78,30 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         Ok(Control::StopBatch)
       }
       timeout::Race::Abort => {
-        let _ = self.session.abort_and_rollback().await;
+        let rollback_err = self.abort_sql_rollback("abort").await;
         if self.shutdown_terminate().await? {
           self.sync_txn();
           return Ok(Control::Close);
         }
         self.rearm_cancel();
-        encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
+        let diag = rollback_err
+          .filter(|err| err.sqlstate == SQLSTATE_TRANSACTION_RESOLUTION_UNKNOWN)
+          .map_or_else(timeout::cancel_diag, |err| *err);
+        encode::send_error(&mut self.conn, &diag)?;
         self.sync_txn();
         Ok(Control::StopBatch)
       }
       timeout::Race::Timeout(kind) => {
         self.registry.abort(self.pid);
-        let _ = self.session.abort_and_rollback().await;
-        encode::send_diag(
-          &mut self.conn,
-          &timeout::timeout_diag(kind),
-          timeout::timeout_severity(kind),
-        )?;
+        let rollback_err = self.abort_sql_rollback("timeout").await;
+        let diag = if kind.is_fatal() {
+          timeout::timeout_diag(kind)
+        } else {
+          rollback_err
+            .filter(|err| err.sqlstate == SQLSTATE_TRANSACTION_RESOLUTION_UNKNOWN)
+            .map_or_else(|| timeout::timeout_diag(kind), |err| *err)
+        };
+        encode::send_diag(&mut self.conn, &diag, timeout::timeout_severity(kind))?;
         self.sync_txn();
         if kind.is_fatal() {
           Ok(Control::Close)
@@ -104,7 +139,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           // The stream acquired its replication slot lease together with the
           // outcome; a session cancelled before the copy loop starts must
           // release that lease instead of dropping it until its TTL expires.
-          let _ = stream.finish(abort).await;
+          self
+            .finish_repl_stream(&mut stream, abort, "abort before stream")
+            .await;
           self.sync_txn();
           return Ok(Control::Close);
         }
@@ -133,8 +170,10 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let result = self.stream_loop_inner(stream, abort).await;
     if result.is_err() {
       // Any transport failure must still release the CDC stream, slot lease and
-      // GC safe point.
-      let _ = stream.finish(abort).await;
+      // GC safe point while preserving the primary transport error.
+      self
+        .finish_repl_stream(stream, abort, "transport failure")
+        .await;
     }
     result
   }
@@ -150,7 +189,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let mut force_inbound = false;
     loop {
       if abort.is_aborted() || self.driver_abort.is_aborted() {
-        let _ = stream.finish(abort).await;
+        self.finish_repl_stream(stream, abort, "aborted").await;
         return Ok(Control::Close);
       }
       // Inbound phase: drain already-buffered or previously notified frames
@@ -233,7 +272,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           }
           OutStep::End => {
             if abort.is_aborted() {
-              let _ = stream.finish(abort).await;
+              self
+                .finish_repl_stream(stream, abort, "aborted at stream end")
+                .await;
               return Ok(Control::Close);
             }
             return self.finish_copy(stream, abort).await;
@@ -241,11 +282,15 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           OutStep::Err(diag) => {
             encode::send_error(&mut self.conn, &diag)?;
             self.conn.flush().await?;
-            let _ = stream.finish(abort).await;
+            self
+              .finish_repl_stream(stream, abort, "outbound error")
+              .await;
             return Ok(Control::StopBatch);
           }
           OutStep::Abort => {
-            let _ = stream.finish(abort).await;
+            self
+              .finish_repl_stream(stream, abort, "outbound abort")
+              .await;
             return Ok(Control::Close);
           }
         }
@@ -268,7 +313,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           }
           Either::Right(Either::Left(())) => {}
           Either::Right(Either::Right(_)) => {
-            let _ = stream.finish(abort).await;
+            self
+              .finish_repl_stream(stream, abort, "outbound yield abort")
+              .await;
             return Ok(Control::Close);
           }
         }
@@ -290,7 +337,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       }),
       ReadWait::Frame(false) => None,
       ReadWait::Deadline | ReadWait::Abort => {
-        let _ = stream.finish(abort).await;
+        self
+          .finish_repl_stream(stream, abort, "inbound wait stop")
+          .await;
         return Ok(Some(Control::Close));
       }
     };
@@ -310,12 +359,16 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       Some(b'd') => {
         if let Err(diag) = stream.on_standby_status(&self.read_buf, abort).await {
           encode::send_error(&mut self.conn, &diag)?;
-          let _ = stream.finish(abort).await;
+          self
+            .finish_repl_stream(stream, abort, "standby status error")
+            .await;
           return Ok(Some(Control::StopBatch));
         }
       }
       Some(b'X') => {
-        let _ = stream.finish(abort).await;
+        self
+          .finish_repl_stream(stream, abort, "client terminate")
+          .await;
         return Ok(Some(Control::Close));
       }
       Some(b'c') => {
@@ -323,24 +376,51 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         return Ok(Some(control));
       }
       Some(b'f') => {
-        let _ = stream.finish(abort).await;
-        let raw = self.read_buf.strip_suffix(&[0]).unwrap_or(&self.read_buf);
-        let diag = match from_utf8(raw) {
-          Ok(reason) if !reason.is_empty() => {
-            PgDiag::new(SQLSTATE_QUERY_CANCELED, format!("COPY failed: {reason}"))
+        let diag = match encode::parse_fe_body(b'f', &self.read_buf, AuthKind::Password) {
+          Ok(FeMessage::CopyFail { message }) => {
+            let mut copy_diag = if message.is_empty() {
+              PgDiag::new(SQLSTATE_QUERY_CANCELED, "COPY failed")
+            } else {
+              PgDiag::new(SQLSTATE_QUERY_CANCELED, format!("COPY failed: {message}"))
+            };
+            if let Err(finish_diag) = stream.finish(abort).await {
+              log::warn!(
+                "anydb_pg_server: replication copy fail finish failed for pid {}: {} ({})",
+                self.pid,
+                finish_diag.message,
+                finish_diag.sqlstate
+              );
+              copy_diag = *finish_diag;
+            }
+            copy_diag
           }
-          Ok(_) => PgDiag::new(SQLSTATE_QUERY_CANCELED, "COPY failed"),
-          Err(_) => PgDiag::new(
-            SQLSTATE_PROTOCOL_VIOLATION,
-            "invalid UTF-8 in CopyFail message",
-          ),
+          Ok(_) => {
+            self
+              .finish_repl_stream(stream, abort, "unexpected CopyFail decode")
+              .await;
+            PgDiag::new(SQLSTATE_PROTOCOL_VIOLATION, "unexpected frontend message")
+          }
+          Err(err) => {
+            self
+              .finish_repl_stream(stream, abort, "malformed CopyFail")
+              .await;
+            match err {
+              Error::Proto(ProtoError::Utf8(_)) => PgDiag::new(
+                SQLSTATE_PROTOCOL_VIOLATION,
+                "invalid UTF-8 in CopyFail message",
+              ),
+              other => other.diag(),
+            }
+          }
         };
         encode::send_error(&mut self.conn, &diag)?;
         self.conn.flush().await?;
         return Ok(Some(Control::StopBatch));
       }
       Some(tag) => {
-        let _ = stream.finish(abort).await;
+        self
+          .finish_repl_stream(stream, abort, "unexpected frontend tag")
+          .await;
         let diag = PgDiag::new(
           SQLSTATE_PROTOCOL_VIOLATION,
           format!("unexpected frontend message 0x{tag:02x} during replication"),
@@ -350,7 +430,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         return Ok(Some(Control::Close));
       }
       None => {
-        let _ = stream.finish(abort).await;
+        self.finish_repl_stream(stream, abort, "inbound eof").await;
         return Ok(Some(Control::Close));
       }
     }

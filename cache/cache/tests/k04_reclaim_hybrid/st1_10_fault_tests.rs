@@ -30,7 +30,7 @@ const MAX_REGIONS: usize = 8;
 
 fn parse_region_id(path: PathView<'_>) -> Option<usize> {
   let text = from_utf8(path.as_bytes()).ok()?;
-  let tail = text.rsplit('/').next()?;
+  let tail = text.rsplit(['/', '\\']).next()?;
   let name = tail.strip_suffix(".tmp").unwrap_or(tail);
   let digits = name.strip_prefix("region_")?.strip_suffix(".acache")?;
   digits.parse::<usize>().ok()
@@ -48,6 +48,8 @@ struct RegionFaultDriver {
   read_gate: Rc<RefCell<IoGate>>,
   read_eio: RefCell<[bool; MAX_REGIONS]>,
   read_short: RefCell<[bool; MAX_REGIONS]>,
+  open_region_cnt: RefCell<[usize; MAX_REGIONS]>,
+  reject_rename_while_open: Cell<bool>,
 }
 
 impl RegionFaultDriver {
@@ -60,6 +62,8 @@ impl RegionFaultDriver {
       read_gate: IoGate::open(),
       read_eio: RefCell::new([false; MAX_REGIONS]),
       read_short: RefCell::new([false; MAX_REGIONS]),
+      open_region_cnt: RefCell::new([0; MAX_REGIONS]),
+      reject_rename_while_open: Cell::new(false),
     }
   }
 
@@ -69,6 +73,12 @@ impl RegionFaultDriver {
 
   fn set_read_short(&self, rid: usize, armed: bool) {
     self.read_short.borrow_mut()[rid] = armed;
+  }
+
+  fn track_open(&self, rid: Option<usize>, delta: isize) {
+    if let Some(cnt) = rid.and_then(|id| self.open_region_cnt.borrow_mut().get_mut(id)) {
+      *cnt = cnt.saturating_add_signed(delta);
+    }
   }
 }
 
@@ -102,8 +112,11 @@ impl FsDriver for RegionFaultDriver {
   type File = TrackedFile;
 
   async fn file_open(&self, path: PathView<'_>, opt: DriverOpenOpt) -> IoResult<TrackedFile> {
-    let region_id = parse_region_id(path);
+    let region_id = (!path.as_bytes().ends_with(b".tmp"))
+      .then(|| parse_region_id(path))
+      .flatten();
     let inner = self.inner.file_open(path, opt).await?;
+    self.track_open(region_id, 1);
     Ok(TrackedFile { inner, region_id })
   }
 
@@ -168,10 +181,12 @@ impl FsDriver for RegionFaultDriver {
   }
 
   async fn file_close(&self, file: TrackedFile) -> IoResult<()> {
+    self.track_open(file.region_id, -1);
     self.inner.file_close(file.inner).await
   }
 
   fn file_drop(&self, file: TrackedFile) {
+    self.track_open(file.region_id, -1);
     self.inner.file_drop(file.inner);
   }
 
@@ -196,6 +211,15 @@ impl FsDriver for RegionFaultDriver {
   }
 
   async fn fs_rename(&self, src: PathView<'_>, dst: PathView<'_>) -> IoResult<()> {
+    let busy = self.reject_rename_while_open.get()
+      && !dst.as_bytes().ends_with(b".tmp")
+      && parse_region_id(dst).is_some_and(|id| self.open_region_cnt.borrow().get(id) > Some(&0));
+    if busy {
+      return Err(HioIoError::from(IoError::new(
+        IoErrorKind::PermissionDenied,
+        "open",
+      )));
+    }
     self.inner.fs_rename(src, dst).await
   }
 
@@ -727,5 +751,38 @@ fn st1_10_error_not_masked_on_non_io_errors() {
       .expect_err("oversized entry must fail with EntryTooLarge");
     assert_eq!(err.to_string(), DiskCacheErr::EntryTooLarge.to_string());
     assert!(!IoErrorKind::UnexpectedEof.to_string().is_empty());
+  }));
+}
+
+#[test]
+fn st1_10_windows_path_parse_and_fresh_reclaim_closes_target_before_rename() {
+  for (p, id) in [
+    (b"/a/region_0002.acache".as_slice(), 2),
+    (b"C:\\a\\region_0003.acache", 3),
+    (b"D:\\a\\region_0004.acache.tmp", 4),
+  ] {
+    assert_eq!(parse_region_id(PathView::new(p)), Some(id));
+  }
+  let drv = Rc::new(RegionFaultDriver::new());
+  drv.reject_rename_while_open.set(true);
+  Executor::with_driver_clock(Rc::clone(&drv)).block_on(hio_exec::cold_pin(|| async {
+    let a = hio_buf::io_align();
+    let cfg = RegionCfg::new("/st1_10_win", 2, (8 * a) as u64)
+      .with_direct(false)
+      .with_write_buf_byte(0)
+      .with_recover_mode(RecoverMode::None);
+    let disk = RegionCache::open(Rc::clone(&drv), cfg).await.expect("open");
+    let big = vec![0x33_u8; 6 * a];
+    for (k, v) in [
+      (b"k0".as_slice(), vec![0x11_u8; a / 2]),
+      (b"k1", vec![0x22_u8; 6 * a]),
+      (b"k2", big.clone()),
+    ] {
+      disk.put(k, &v).await.expect("put");
+    }
+    assert!(disk.get_rc_checked(b"k0").await.expect("old").is_none());
+    let got = disk.get_rc_checked(b"k2").await.expect("new");
+    assert_eq!(got.as_deref(), Some(big.as_slice()));
+    disk.close().await.expect("close");
   }));
 }

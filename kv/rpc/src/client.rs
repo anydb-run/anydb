@@ -29,16 +29,14 @@ use anydb_spi_type::{DeadlineMs, NodeId, ShardId};
 pub(crate) use err::route_err_to_kv;
 use err::{ClientErr, deadline_err, map_rpc_err, timeout_err};
 use hio_ctrl::ExpBackoff;
-use hio_exec::{
-  Deadline,
-  salt::{instance_salt, splitmix64},
-  timeout_at,
-};
+use hio_exec::salt::{instance_salt, splitmix64};
 use hio_quic_plain::PlainConn;
 use hio_rpc::{CallBudget, CallOpts, MultiPathRpcClient, Plane, RpcConn, RpcErr};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashMapExt};
-use refresh::{TopoRefreshHub, TopoUpdate, budget_deadline_ns, check_budget_deadline};
+use refresh::{
+  TopoRefreshHub, TopoUpdate, budget_deadline_ns, check_budget_deadline, timeout_at_deadline,
+};
 use scan::{ScanTargetCache, scan_targets_in};
 
 use crate::{proto::KvRpcErr, server::KvLocalStore};
@@ -600,11 +598,11 @@ impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<
         Err(err) => break Err(RouteRetryErr::Route(err)),
       };
       last_target = Some(target);
-      let (next_carry, step_res) =
-        match timeout_at(Deadline::Ns(deadline_ns), exec(target, carry)).await {
-          Ok(res) => res,
-          Err(_) => break Err(timeout_err()),
-        };
+      let (next_carry, step_res) = match timeout_at_deadline(deadline_ns, exec(target, carry)).await
+      {
+        Ok(res) => res,
+        Err(err) => break Err(deadline_err(err)),
+      };
       carry = next_carry;
       match step_res {
         Ok(val) => break Ok(val),

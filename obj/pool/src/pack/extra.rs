@@ -35,7 +35,7 @@ fn next_compact_wave<'a>(
   &live_blob_ids[pos..end]
 }
 
-impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
+impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B, M> {
   async fn validate_compact_source(
     &self,
     old_pack_key: &ObjKey,

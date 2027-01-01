@@ -211,6 +211,9 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
   ) -> Result<(ExprId, ExprTy)> {
     match kind {
       LowerFuncKind::MariaIsNull => {
+        let arg = *arg_expr_li
+          .first()
+          .ok_or(Error::Internal("ISNULL missing argument"))?;
         let ty = ExprTy {
           sql_type: SqlType::Bool,
           nullable: false,
@@ -218,20 +221,23 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         let id = self.plan.push_expr(
           ExprNode::Unary {
             op: PlanUnaryOp::IsNull,
-            arg: arg_expr_li[0],
+            arg,
           },
           ty,
         )?;
         Ok((id, ty))
       }
       LowerFuncKind::MariaDate => {
+        let arg = *arg_expr_li
+          .first()
+          .ok_or(Error::Internal("DATE missing argument"))?;
         let ty = ExprTy {
           sql_type: SqlType::Date,
           nullable: true,
         };
         let id = self.plan.push_expr(
           ExprNode::Cast {
-            arg: arg_expr_li[0],
+            arg,
             to: SqlType::Date,
             type_mod: -1,
           },
@@ -240,13 +246,16 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         Ok((id, ty))
       }
       LowerFuncKind::MariaTimestamp => {
+        let arg = *arg_expr_li
+          .first()
+          .ok_or(Error::Internal("TIMESTAMP missing argument"))?;
         let ty = ExprTy {
           sql_type: SqlType::Timestamp,
           nullable: true,
         };
         let id = self.plan.push_expr(
           ExprNode::Cast {
-            arg: arg_expr_li[0],
+            arg,
             to: SqlType::Timestamp,
             type_mod: -1,
           },
@@ -256,14 +265,20 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       }
       LowerFuncKind::IfNull => self.lower_coalesce(&arg_expr_li),
       LowerFuncKind::NullIf => {
-        let first_ty = self.plan.expr_ty(arg_expr_li[0]);
+        let first_id = *arg_expr_li
+          .first()
+          .ok_or(Error::Internal("NULLIF missing left argument"))?;
+        let second_id = *arg_expr_li
+          .get(1)
+          .ok_or(Error::Internal("NULLIF missing right argument"))?;
+        let first_ty = self.plan.try_expr_ty(first_id)?;
         let ty = ExprTy {
           sql_type: first_ty.sql_type,
           nullable: true,
         };
         let id = self
           .plan
-          .push_expr(ExprNode::NullIf(arg_expr_li[0], arg_expr_li[1]), ty)?;
+          .push_expr(ExprNode::NullIf(first_id, second_id), ty)?;
         Ok((id, ty))
       }
       LowerFuncKind::IfCall => self.finish_if_call(&arg_expr_li),
@@ -272,21 +287,43 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         // later arguments must not be evaluated once an earlier one is
         // non-NULL.
         if func == FuncId::Coalesce {
+          if arg_expr_li.is_empty() {
+            return Err(self.undefined_func_error(func, &arg_expr_li)?);
+          }
           return self.lower_coalesce(&arg_expr_li);
         }
-        let arg_range = self.push_arg_range(&arg_expr_li)?;
         let sig = func.signature();
+        let (min_args, max_args) = func_arg_bounds(func, sig.arg_li.len(), sig.variadic);
+        let arg_cnt = arg_expr_li.len();
+        if arg_cnt < min_args || max_args.is_some_and(|max| arg_cnt > max) {
+          return Err(self.undefined_func_error(func, &arg_expr_li)?);
+        }
+        for (index, &arg_id) in arg_expr_li.iter().enumerate() {
+          if let Some(&param_ty) = sig.arg_li.get(index)
+            && !is_polymorphic_sql_type(param_ty)
+          {
+            self.constrain_param_expr(arg_id, param_ty)?;
+          }
+        }
+        let arg_range = self.push_arg_range(&arg_expr_li)?;
         // `ADD_MONTHS` preserves the calendar type of its first operand, so a
         // `date` stays a `date` and a `timestamp` stays a `timestamp`.
         // Numeric `TRUNC` always yields `float8`, matching `trunc_number`.
         let ret = if func == FuncId::AddMonths {
-          arg_expr_li
+          let first_id = *arg_expr_li
             .first()
-            .map_or(sig.ret, |expr| self.plan.expr_ty(*expr).sql_type)
+            .ok_or(Error::Internal("ADD_MONTHS missing first argument"))?;
+          let first = self.plan.try_expr_ty(first_id)?.sql_type;
+          if first == SqlType::Unknown {
+            sig.ret
+          } else {
+            first
+          }
         } else if func == FuncId::OracleTrunc {
-          let first = arg_expr_li
+          let first_id = *arg_expr_li
             .first()
-            .map_or(sig.ret, |expr| self.plan.expr_ty(*expr).sql_type);
+            .ok_or(Error::Internal("TRUNC missing first argument"))?;
+          let first = self.plan.try_expr_ty(first_id)?.sql_type;
           if first.is_numeric() {
             SqlType::Float8
           } else {
@@ -311,4 +348,57 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       }
     }
   }
+
+  fn undefined_func_error(&self, func: FuncId, arg_expr_li: &[ExprId]) -> Result<Error> {
+    let arg_names = arg_expr_li
+      .iter()
+      .map(|expr| self.plan.try_expr_ty(*expr).map(|ty| ty.sql_type.name()))
+      .collect::<Result<Vec<_>>>()?
+      .join(", ");
+    Ok(Error::UndefinedFunction(Box::new(
+      crate::UndefinedFunctionError {
+        name: func.sql_name().into(),
+        arg_li: arg_names.into(),
+      },
+    )))
+  }
+}
+
+/// Minimum and optional maximum argument count accepted by `func`.
+const fn func_arg_bounds(func: FuncId, fixed: usize, variadic: bool) -> (usize, Option<usize>) {
+  if !variadic {
+    return match func {
+      FuncId::OracleToNumber => (1, Some(2)),
+      FuncId::MakeInterval => (0, Some(7)),
+      _ => (fixed, Some(fixed)),
+    };
+  }
+  match func {
+    FuncId::ToChar | FuncId::OracleToChar => (1, None),
+    FuncId::JsonbStripNulls | FuncId::JsonStripNulls => (1, Some(2)),
+    FuncId::GenerateSeries => (2, Some(3)),
+    FuncId::OracleTrunc => (1, Some(2)),
+    FuncId::OracleDecode => (3, None),
+    FuncId::OracleRegexpReplace => (2, None),
+    FuncId::MatchAgainst => (3, None),
+    FuncId::JsonbBuildObject
+    | FuncId::JsonBuildObject
+    | FuncId::JsonbBuildArray
+    | FuncId::JsonBuildArray
+    | FuncId::ArrayMake => (0, None),
+    _ => (fixed, None),
+  }
+}
+
+/// Whether `ty` is a pseudo/polymorphic placeholder rather than a concrete SQL type.
+const fn is_polymorphic_sql_type(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Any
+      | SqlType::AnyElement
+      | SqlType::AnyArray
+      | SqlType::AnyNonArray
+      | SqlType::AnyCompatibleArray
+      | SqlType::Unknown
+  )
 }

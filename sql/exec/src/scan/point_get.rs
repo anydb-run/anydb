@@ -94,19 +94,14 @@ impl<B: KvStore> PointGetExec<B> {
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     if let Some((strength, policy)) = self.lock {
-      let key_li: Vec<Vec<u8>> = self
-        .handle_li
-        .iter()
-        .map(|handle| self.store.row_key(handle))
-        .collect();
       ctx.checkpoint().await?;
       let mut txn = self.txn.lease().map_err(Error::from)?;
       let meta = self.store.meta();
       let phys_table_id = meta.phys_table_id;
       // The pessimistic lock on every probed row already excludes a phantom of
-      // that primary key, and `batch_get_for_update` records the keys it did
-      // acquire in the serializable read set. Declaring the point shape keeps
-      // the predicate epoch out of the locking path entirely.
+      // that primary key, and `get_for_update` / `batch_get_for_update` record
+      // the keys actually acquired in the serializable read set. Declaring the
+      // point shape keeps the predicate epoch out of the locking path entirely.
       ctx
         .race(txn.track_read(self.shape, phys_table_id))
         .await?
@@ -121,6 +116,27 @@ impl<B: KvStore> PointGetExec<B> {
       // `SKIP LOCKED` yields `None` for a held key and the serializable read
       // set only keeps the keys actually acquired.
       let keyspace_id = txn.keyspace_id();
+      if let [handle] = self.handle_li.as_slice() {
+        let key = self.store.row_key(handle);
+        ctx.record_scan_request();
+        let Some(raw) = ctx
+          .race(txn.get_for_update(&key, strength, policy))
+          .await?
+          .map_err(Error::from)?
+        else {
+          return Ok(());
+        };
+        let aad = RowKeyAad::new(keyspace_id, &key);
+        if let Some(row) = decode_and_filter_row(&decode_spec, &raw, aad, 1, &[], ctx)? {
+          self.pending_row_li.push(row);
+        }
+        return Ok(());
+      }
+      let key_li: Vec<Vec<u8>> = self
+        .handle_li
+        .iter()
+        .map(|handle| self.store.row_key(handle))
+        .collect();
       if !key_li.is_empty() {
         ctx.record_scan_request();
       }
@@ -150,6 +166,63 @@ impl<B: KvStore> PointGetExec<B> {
     let meta = self.store.meta();
     let oid = meta.pg_oid;
     let phys_table_id = meta.phys_table_id;
+    if let [handle] = self.handle_li.as_slice() {
+      let row_opt = {
+        ctx.checkpoint().await?;
+        let mut txn = self.txn.lease().map_err(Error::from)?;
+        ctx
+          .race(txn.track_read(self.shape, phys_table_id))
+          .await?
+          .map_err(Error::from)?;
+        if self.sys_col_li.contains(&SystemColumn::Xmin) {
+          let key = self.store.row_key(handle);
+          let keyspace_id = txn.keyspace_id();
+          ctx.record_scan_request();
+          let raw = ctx.race(txn.get(&key)).await?.map_err(Error::from)?;
+          match raw {
+            Some(raw) => {
+              let (mut row, xmin) = self
+                .store
+                .decode_projected_with_xmin(
+                  &raw,
+                  &self.projection,
+                  RowKeyAad::new(keyspace_id, &key),
+                )
+                .map_err(Error::from)?;
+              append_sys_col(&mut row, &self.sys_col_li, oid, 1, xmin);
+              Some(row)
+            }
+            None => None,
+          }
+        } else {
+          ctx.record_scan_request();
+          let mut row_opt = ctx
+            .race(
+              self
+                .store
+                .get_projected_row(&mut txn, handle, &self.projection),
+            )
+            .await?
+            .map_err(Error::from)?;
+          if let Some(row) = row_opt.as_mut()
+            && !self.sys_col_li.is_empty()
+          {
+            append_sys_col(row, &self.sys_col_li, oid, 1, 0);
+          }
+          row_opt
+        }
+      };
+      if let Some(row) = row_opt {
+        if let Some(residual) = &self.residual {
+          let keep = eval_row_async(ctx, |ctx| residual.matches_in(&row, ctx)).await?;
+          if !keep {
+            return Ok(());
+          }
+        }
+        self.pending_row_li.push(row);
+      }
+      return Ok(());
+    }
     let value_li = {
       ctx.checkpoint().await?;
       let mut txn = self.txn.lease().map_err(Error::from)?;
@@ -209,21 +282,66 @@ impl<B: KvStore> PointGetExec<B> {
   }
 }
 
-fn append_sys_col(
+/// Values used to materialize implicit PostgreSQL system columns.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SysColVal {
+  pub(crate) table_oid: u32,
+  pub(crate) row_no: u64,
+  pub(crate) xmin: Option<u64>,
+  pub(crate) xmax: u64,
+}
+
+impl SysColVal {
+  /// Builds system-column values for a scanned row.
+  #[inline]
+  pub(crate) const fn scan(table_oid: u32, row_no: u64, xmin: u64) -> Self {
+    Self {
+      table_oid,
+      row_no,
+      xmin: Some(xmin),
+      xmax: 0,
+    }
+  }
+
+  /// Materializes one implicit PostgreSQL system column datum.
+  #[inline]
+  pub(crate) fn datum(self, sys: SystemColumn) -> OwnedDatum {
+    match sys {
+      SystemColumn::TableOid => OwnedDatum::Oid(self.table_oid),
+      SystemColumn::Xmin => self
+        .xmin
+        .map_or(OwnedDatum::Null, |xmin| OwnedDatum::Uint4(xmin as u32)),
+      SystemColumn::Xmax => OwnedDatum::Uint4(self.xmax as u32),
+      SystemColumn::Cmin | SystemColumn::Cmax => OwnedDatum::Uint4(0),
+      SystemColumn::Ctid => OwnedDatum::Text(ctid_text(self.row_no)),
+    }
+  }
+}
+
+/// Appends implicit PostgreSQL system columns, or fills `NULL` when `val` is `None`.
+pub(crate) fn append_sys_col_opt(
+  row: &mut Vec<OwnedDatum>,
+  sys_col_li: &[SystemColumn],
+  val: Option<SysColVal>,
+) {
+  let Some(val) = val else {
+    row.resize(row.len().saturating_add(sys_col_li.len()), OwnedDatum::Null);
+    return;
+  };
+  row.reserve(sys_col_li.len());
+  for &sys in sys_col_li {
+    row.push(val.datum(sys));
+  }
+}
+
+pub(crate) fn append_sys_col(
   row: &mut Vec<OwnedDatum>,
   sys_col_li: &[SystemColumn],
   oid: u32,
   row_no: u64,
   xmin: u64,
 ) {
-  for sys in sys_col_li {
-    row.push(match sys {
-      SystemColumn::TableOid => OwnedDatum::Oid(oid),
-      SystemColumn::Xmin => OwnedDatum::Uint4(xmin as u32),
-      SystemColumn::Xmax | SystemColumn::Cmin | SystemColumn::Cmax => OwnedDatum::Uint4(0),
-      SystemColumn::Ctid => OwnedDatum::Text(ctid_text(row_no)),
-    });
-  }
+  append_sys_col_opt(row, sys_col_li, Some(SysColVal::scan(oid, row_no, xmin)));
 }
 
 /// Projects stored columns in `projection` order without cloning when possible.

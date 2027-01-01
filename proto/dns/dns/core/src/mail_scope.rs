@@ -120,6 +120,12 @@ pub fn scope_allowed(
   }
 }
 
+fn checked_domain_tenant(tenant_id: u64) -> RelResult<Option<TenantId>> {
+  TenantId::new(tenant_id)
+    .map(Some)
+    .ok_or_else(|| RelErr::TypeMismatch(Box::from("corrupt global_name zero tenant_id")))
+}
+
 /// Resolves the owning tenant of a mail domain via the `global_name` (252) index in O(1).
 ///
 /// Probes the `cname_slug(domain_id)` key first so delegated CNAME bases also resolve
@@ -130,7 +136,9 @@ pub async fn lookup_mail_domain_tenant<S: KvStore + Clone>(
   base: &str,
 ) -> RelResult<Option<TenantId>> {
   if rel.static_schema(GlobalNameRow::TABLE).is_none() {
-    return Ok(None);
+    return Err(RelErr::Internal(Box::from(
+      "global_name static table is not registered",
+    )));
   }
   let txn = rel
     .begin(
@@ -147,7 +155,7 @@ pub async fn lookup_mail_domain_tenant<S: KvStore + Clone>(
   };
   let by_id = GlobalNameRow::get(&txn, &slug_key).await;
   let found = match by_id {
-    Ok(Some(row)) if row.subject_id == domain_id => Ok(TenantId::new(row.tenant_id)),
+    Ok(Some(row)) if row.subject_id == domain_id => checked_domain_tenant(row.tenant_id),
     Ok(_) => {
       let name_key = GlobalNameRowKey {
         kind: GLOBAL_NAME_KIND_MAIL_DOMAIN,
@@ -155,7 +163,7 @@ pub async fn lookup_mail_domain_tenant<S: KvStore + Clone>(
         name: base.to_owned(),
       };
       match GlobalNameRow::get(&txn, &name_key).await {
-        Ok(Some(row)) if row.subject_id == domain_id => Ok(TenantId::new(row.tenant_id)),
+        Ok(Some(row)) if row.subject_id == domain_id => checked_domain_tenant(row.tenant_id),
         Ok(_) => Ok(None),
         Err(err) => Err(err),
       }

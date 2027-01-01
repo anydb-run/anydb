@@ -189,7 +189,7 @@ pub(crate) fn format_acl_array_datum<S: MetaSource>(
   kind: AclBitKind,
   grant_li: &[TableAclGrantEntry],
   null_when_empty: bool,
-) -> OwnedDatum {
+) -> Result<OwnedDatum> {
   let mut sorted_li: Vec<(u32, u32, TableAclGrantEntry)> = grant_li
     .iter()
     .copied()
@@ -226,9 +226,9 @@ pub(crate) fn format_acl_array_datum<S: MetaSource>(
 
   if sorted_li.is_empty() {
     if null_when_empty {
-      return OwnedDatum::Null;
+      return Ok(OwnedDatum::Null);
     }
-    return OwnedDatum::Array(SqlArray::empty(SqlType::Text));
+    return Ok(OwnedDatum::Array(SqlArray::empty(SqlType::Text)));
   }
 
   sorted_li.sort_by_key(|(grantee_oid, grantor_oid, _)| (*grantee_oid, *grantor_oid));
@@ -272,19 +272,19 @@ pub(crate) fn format_acl_array_datum<S: MetaSource>(
 
   if item_li.is_empty() {
     if null_when_empty {
-      return OwnedDatum::Null;
+      return Ok(OwnedDatum::Null);
     }
-    return OwnedDatum::Array(SqlArray::empty(SqlType::Text));
+    return Ok(OwnedDatum::Array(SqlArray::empty(SqlType::Text)));
   }
 
   let ref_li: Vec<&str> = item_li.iter().map(String::as_str).collect();
-  SqlArray::from_text_slice(&ref_li).map_or(OwnedDatum::Null, OwnedDatum::Array)
+  Ok(OwnedDatum::Array(SqlArray::from_text_slice(&ref_li)?))
 }
 
 /// Formats `aclexplode` output rows as composite text records `(grantor,grantee,priv,grantable)`.
-pub(crate) fn format_aclexplode_text_array(row_li: &[AclExplodeRow]) -> OwnedDatum {
+pub(crate) fn format_aclexplode_text_array(row_li: &[AclExplodeRow]) -> Result<OwnedDatum> {
   if row_li.is_empty() {
-    return OwnedDatum::Array(SqlArray::empty(SqlType::Text));
+    return Ok(OwnedDatum::Array(SqlArray::empty(SqlType::Text)));
   }
   let mut item_li = Vec::with_capacity(row_li.len());
   for row in row_li {
@@ -300,7 +300,7 @@ pub(crate) fn format_aclexplode_text_array(row_li: &[AclExplodeRow]) -> OwnedDat
     item_li.push(text);
   }
   let ref_li: Vec<&str> = item_li.iter().map(String::as_str).collect();
-  SqlArray::from_text_slice(&ref_li).map_or(OwnedDatum::Null, OwnedDatum::Array)
+  Ok(OwnedDatum::Array(SqlArray::from_text_slice(&ref_li)?))
 }
 
 /// Evaluates `aclexplode(aclitem[])` against catalog role metadata.

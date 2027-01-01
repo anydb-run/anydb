@@ -571,9 +571,10 @@ impl TriggerSet {
       for event in trigger.event_set.iter() {
         let phase = phase_index(trigger.timing, trigger.level, event);
         let slot = cursor[phase];
-        if let Some(entry) = dispatch_li.get_mut(slot) {
-          *entry = idx;
-        }
+        let entry = dispatch_li
+          .get_mut(slot)
+          .ok_or(EngineError::CorruptDispatch("dispatch slot out of bounds"))?;
+        *entry = idx;
         cursor[phase] += 1;
       }
     }
@@ -601,11 +602,14 @@ impl TriggerSet {
   }
 
   /// Trigger indices of one phase in firing order.
-  pub fn phase(&self, timing: Timing, level: Level, event: Event) -> &[u16] {
+  pub fn phase(&self, timing: Timing, level: Level, event: Event) -> Result<&[u16], EngineError> {
     let index = phase_index(timing, level, event);
     let start = self.phase_off[index];
     let end = self.phase_off[index + 1];
-    self.dispatch_li.get(start..end).unwrap_or(&[])
+    self
+      .dispatch_li
+      .get(start..end)
+      .ok_or(EngineError::CorruptDispatch("phase offset out of bounds"))
   }
 
   /// Trigger at a dispatch index.
@@ -617,14 +621,14 @@ impl TriggerSet {
   }
 
   /// Transition relations the executor must capture for this event and role.
-  pub fn capture_needed(&self, event: Event, role: ReplRole) -> (bool, bool) {
+  pub fn capture_needed(&self, event: Event, role: ReplRole) -> Result<(bool, bool), EngineError> {
     let mut old = false;
     let mut new = false;
     for level in [Level::Row, Level::Statement] {
-      for &idx in self.phase(Timing::After, level, event) {
-        let Some(trigger) = self.trigger(idx) else {
-          continue;
-        };
+      for &idx in self.phase(Timing::After, level, event)? {
+        let trigger = self
+          .trigger(idx)
+          .ok_or(EngineError::CorruptDispatch("trigger index out of bounds"))?;
         if !trigger.enable.fires(role) {
           continue;
         }
@@ -632,7 +636,7 @@ impl TriggerSet {
         new |= trigger.transition.new.is_some();
       }
     }
-    (old, new)
+    Ok((old, new))
   }
 
   /// Issue 37 policy: refuse transition capture on `ON CONFLICT DO UPDATE`.
@@ -641,10 +645,10 @@ impl TriggerSet {
   pub fn check_on_conflict_update(&self, role: ReplRole) -> Result<(), EngineError> {
     for event in [Event::Insert, Event::Update] {
       for level in [Level::Row, Level::Statement] {
-        for &idx in self.phase(Timing::After, level, event) {
-          let Some(trigger) = self.trigger(idx) else {
-            continue;
-          };
+        for &idx in self.phase(Timing::After, level, event)? {
+          let trigger = self
+            .trigger(idx)
+            .ok_or(EngineError::CorruptDispatch("trigger index out of bounds"))?;
           if trigger.enable.fires(role) && trigger.transition.has_any() {
             return Err(EngineError::TransitionOnConflict);
           }

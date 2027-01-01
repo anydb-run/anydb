@@ -5,7 +5,7 @@ use hipstr::LocalHipStr;
 
 use super::{
   MAX_STATIC_PLAN_CACHE, RoutineVm,
-  frame::{CursorSlot, ForState, Frame, FrameId, LoopFrame, LoopState, Step},
+  frame::{CursorSlot, ForState, Frame, LoopFrame, LoopState, Step},
 };
 use crate::{
   Error, Result,
@@ -72,7 +72,6 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
     if self.cursor_is_open(open.name.as_str()) {
       return Err(Error::CursorAlreadyOpen(open.name.clone()));
     }
-    let cursor = self.open_cursor_stmt(open).await?;
     let owner = frame_li
       .iter()
       .rev()
@@ -80,7 +79,8 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
         Frame::Block(block) => Some(block.id),
         Frame::Loop(_) => None,
       })
-      .unwrap_or(FrameId(0));
+      .ok_or(Error::Internal("no active block frame for cursor"))?;
+    let cursor = self.open_cursor_stmt(open).await?;
     self.cursor_li.push(CursorSlot {
       name: open.name.clone(),
       owner,
@@ -304,20 +304,17 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
     } else if raise.format == RaiseFormat::Bare {
       return match self.diag_stack.last().cloned() {
         Some(diagnostic) => Err(Error::raised(diagnostic)),
-        None => Err(Error::raised(Diagnostic::new(
-          SqlState::UNKNOWN,
-          "no stacked diagnostic to re-raise",
-        ))),
+        None => Err(Error::StackedWithoutHandler),
       };
     } else {
       let message = match &raise.message {
         Some(expr) => {
           let template = match self.eval_value(expr).await? {
             OwnedDatum::Text(text) => text,
-            _ => LocalHipStr::from("raised condition"),
+            _ => return Err(Error::TypeMismatch),
           };
           let arg_li = self.eval_arg_li(&raise.arg_li).await?;
-          format_message(template.as_str(), &arg_li)
+          format_message(template.as_str(), &arg_li)?
         }
         None => LocalHipStr::from("raised condition"),
       };
@@ -504,7 +501,7 @@ fn parse_sqlstate(code: &str) -> Result<SqlState> {
 }
 
 /// Expands the `%` placeholders of one `RAISE` message.
-fn format_message(template: &str, arg_li: &[OwnedDatum]) -> LocalHipStr<'static> {
+fn format_message(template: &str, arg_li: &[OwnedDatum]) -> Result<LocalHipStr<'static>> {
   let mut out = LocalHipStr::from("");
   let mut rest = template;
   let mut index = 0;
@@ -519,12 +516,14 @@ fn format_message(template: &str, arg_li: &[OwnedDatum]) -> LocalHipStr<'static>
       index += 1;
       rest = tail;
     } else {
-      out.push_str("%");
-      rest = tail;
+      return Err(Error::InvalidRaiseFormat);
     }
   }
+  if index != arg_li.len() {
+    return Err(Error::InvalidRaiseFormat);
+  }
   out.push_str(rest);
-  out
+  Ok(out)
 }
 
 /// Appends the textual form of one `RAISE` argument.

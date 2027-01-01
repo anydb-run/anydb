@@ -1,7 +1,7 @@
 //! Segment pin accessors, locked reclamation, and single-core background high-water reclaimer.
 
 use std::{
-  cell::Cell,
+  cell::{Cell, RefCell},
   rc::{Rc, Weak},
 };
 
@@ -35,6 +35,8 @@ pub(crate) struct BgReclaimState {
   running: Cell<bool>,
   pub(crate) high_water: Cell<usize>,
   runs: Cell<u64>,
+  err_cnt: Cell<u64>,
+  last_err: RefCell<Option<String>>,
 }
 
 impl BgReclaimState {
@@ -46,6 +48,8 @@ impl BgReclaimState {
       running: Cell::new(false),
       high_water: Cell::new(high_water),
       runs: Cell::new(0),
+      err_cnt: Cell::new(0),
+      last_err: RefCell::new(None),
     }
   }
 
@@ -111,13 +115,18 @@ async fn bg_reclaim_loop<V: VolStore + 'static>(
         .seg_lsm
         .has_ready_pending_discard(&store.pin_table);
       let res = store.reclaim_segments(ReclaimBudget::default()).await;
-      state.runs.set(state.runs.get().saturating_add(1));
       let keep_going = match res {
         Ok(stats) => {
+          state.runs.set(state.runs.get().saturating_add(1));
+          *state.last_err.borrow_mut() = None;
           (stats.segments_reclaimed > 0 || stats.partial_evacuations > 0 || had_ready_discard)
             && has_ready_bg_victim(&store, &state, &empty_skipped)
         }
-        Err(_) => false,
+        Err(err) => {
+          state.err_cnt.set(state.err_cnt.get().saturating_add(1));
+          *state.last_err.borrow_mut() = Some(err.to_string());
+          false
+        }
       };
       drop(store);
       if !keep_going {
@@ -186,6 +195,18 @@ impl<V: VolStore> DiskObjStore<V> {
   #[must_use]
   pub fn bg_reclaim_runs(&self) -> u64 {
     self.bg_reclaim.runs.get()
+  }
+
+  /// Returns how many background segment reclamation passes failed.
+  #[must_use]
+  pub fn bg_reclaim_err_count(&self) -> u64 {
+    self.bg_reclaim.err_cnt.get()
+  }
+
+  /// Returns the most recent background segment reclamation error message, if any.
+  #[must_use]
+  pub fn bg_reclaim_last_err(&self) -> Option<String> {
+    self.bg_reclaim.last_err.borrow().clone()
   }
 
   /// Returns the current number of free segments (reusable `Free` plus tail slots).

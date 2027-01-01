@@ -102,18 +102,19 @@ fn enter_text_node<'a, N: ExplainName, S: ExplainStat>(
     });
   }
   let index = id.index();
-  if active.get(index).copied().unwrap_or(false) {
+  let slot = active
+    .get_mut(index)
+    .ok_or(Error::InvalidPlanNode { id: id.0 })?;
+  if *slot {
     write_indent(out, depth, true);
     out.push_str("WorkTable Scan (recursive reference)\n");
     return Ok(());
   }
-  if let Some(slot) = active.get_mut(index) {
-    *slot = true;
-  }
-  let label = node_type(view.plan, id, view.stat_src.join_kind(id));
+  *slot = true;
+  let label = node_type(view.plan, id, view.stat_src.join_kind(id))?;
   write_indent(out, depth, depth != 0);
   out.push_str(label);
-  if let Some(name) = relation_of(view.plan, id, view.name_src) {
+  if let Some(name) = relation_of(view.plan, id, view.name_src)? {
     out.push_str(" on ");
     out.push_str(&name.name);
   }
@@ -209,7 +210,7 @@ fn enter_text_node<'a, N: ExplainName, S: ExplainStat>(
   stack.push(ExplainTextFrame {
     index,
     depth,
-    child_li: child_iter(view.plan, id),
+    child_li: child_iter(view.plan, id)?,
   });
   Ok(())
 }

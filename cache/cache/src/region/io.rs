@@ -223,19 +223,50 @@ pub(super) async fn reclaim_region_in_place<D: FsExtDriver>(
   file.sync_data().await.map_err(map_io)
 }
 
+pub(super) async fn prepare_tmp_region<D: FsExtDriver>(
+  driver: &Rc<D>,
+  req: InitRegionReq<'_>,
+) -> DiskCacheResult<File<D>> {
+  let tmp_path = region_tmp_path(req.root, req.region_id as usize);
+  let file = open_region_file(driver, &tmp_path, true, req.direct).await?;
+  match write_tmp_sector(&file, req).await {
+    Ok(()) => Ok(file),
+    Err(err) => Err(cleanup_failed_tmp(driver, &tmp_path, file, err).await),
+  }
+}
+
+pub(super) async fn commit_tmp_region<D: FsExtDriver>(
+  driver: &Rc<D>,
+  req: InitRegionReq<'_>,
+  file: File<D>,
+) -> DiskCacheResult<File<D>> {
+  let path = region_path(req.root, req.region_id as usize);
+  let tmp_path = region_tmp_path(req.root, req.region_id as usize);
+  let res = rename_and_sync_dir(driver, &tmp_path, &path, req.root).await;
+  match res {
+    Ok(()) => Ok(file),
+    Err(err) => Err(cleanup_failed_tmp(driver, &tmp_path, file, err).await),
+  }
+}
+
+pub(super) async fn abort_tmp_region<D: FsExtDriver>(
+  driver: &Rc<D>,
+  req: InitRegionReq<'_>,
+  file: File<D>,
+) -> DiskCacheResult<()> {
+  let tmp_path = region_tmp_path(req.root, req.region_id as usize);
+  if file.close().await.is_err() {
+    return unlink_if_exists(driver, &tmp_path).await;
+  }
+  unlink_if_exists(driver, &tmp_path).await
+}
+
 pub(super) async fn init_region_fresh<D: FsExtDriver>(
   driver: &Rc<D>,
   req: InitRegionReq<'_>,
 ) -> DiskCacheResult<File<D>> {
-  let path = region_path(req.root, req.region_id as usize);
-  let tmp_path = region_tmp_path(req.root, req.region_id as usize);
-  match init_region_via_tmp(driver, &tmp_path, &path, req).await {
-    Ok(file) => Ok(file),
-    Err(err) => {
-      unlink_if_exists(driver, &tmp_path).await?;
-      Err(err)
-    }
-  }
+  let file = prepare_tmp_region(driver, req).await?;
+  commit_tmp_region(driver, req, file).await
 }
 
 pub(super) async fn init_region<D: FsExtDriver>(
@@ -271,10 +302,7 @@ pub(super) async fn init_region<D: FsExtDriver>(
   }
 }
 
-async fn populate_tmp_region<D: FsExtDriver>(
-  driver: &Rc<D>,
-  tmp_path: &Path,
-  path: &Path,
+async fn write_tmp_sector<D: FsExtDriver>(
   file: &File<D>,
   req: InitRegionReq<'_>,
 ) -> DiskCacheResult<()> {
@@ -282,7 +310,15 @@ async fn populate_tmp_region<D: FsExtDriver>(
   let view = Slice::new(aligned, 0, req.align).map_err(|_| DiskCacheErr::InvalidCfg)?;
   let (res, _) = file.write_all_at(view, 0).await;
   res.map_err(map_io)?;
-  file.sync_data().await.map_err(map_io)?;
+  file.sync_data().await.map_err(map_io)
+}
+
+async fn rename_and_sync_dir<D: FsExtDriver>(
+  driver: &Rc<D>,
+  tmp_path: &Path,
+  path: &Path,
+  root: &Path,
+) -> DiskCacheResult<()> {
   driver
     .fs_rename(
       PathView::new(tmp_path.as_os_str().as_encoded_bytes()),
@@ -290,24 +326,22 @@ async fn populate_tmp_region<D: FsExtDriver>(
     )
     .await
     .map_err(map_io)?;
-  sync_dir(&**driver, req.root).await.map_err(map_io)
+  sync_dir(&**driver, root).await.map_err(map_io)
 }
 
-async fn init_region_via_tmp<D: FsExtDriver>(
+async fn cleanup_failed_tmp<D: FsExtDriver>(
   driver: &Rc<D>,
   tmp_path: &Path,
-  path: &Path,
-  req: InitRegionReq<'_>,
-) -> DiskCacheResult<File<D>> {
-  let file = open_region_file(driver, tmp_path, true, req.direct).await?;
-  match populate_tmp_region(driver, tmp_path, path, &file, req).await {
-    Ok(()) => Ok(file),
-    Err(err) => {
-      if file.close().await.is_err() {
-        return Err(err);
-      }
-      Err(err)
-    }
+  file: File<D>,
+  err: DiskCacheErr,
+) -> DiskCacheErr {
+  if file.close().await.is_err() {
+    let _ = unlink_if_exists(driver, tmp_path).await;
+    return err;
+  }
+  match unlink_if_exists(driver, tmp_path).await {
+    Ok(()) => err,
+    Err(unlink_err) => unlink_err,
   }
 }
 

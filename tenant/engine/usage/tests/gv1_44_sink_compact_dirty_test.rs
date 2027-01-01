@@ -71,7 +71,9 @@ fn snapshot_keeps_insertion_order_without_full_sort() {
   for &item in &keys {
     assert!(batch.record(item, RawUsageDelta::new(1, 0, 0)));
   }
-  let snapshot = batch.snapshot_dirty_li();
+  let snapshot = batch
+    .try_snapshot_dirty_li()
+    .expect("dirty snapshot should succeed");
   let got: Vec<UsageBucketKey> = snapshot.iter().map(|(item, _)| *item).collect();
   assert_eq!(got, keys);
 }
@@ -84,7 +86,9 @@ fn evict_removes_only_clean_expired_hours() {
       assert!(batch.record(usage_key(1, 1, user, hour), RawUsageDelta::new(1, 0, 0)));
     }
   }
-  let snapshot = batch.snapshot_dirty_li();
+  let snapshot = batch
+    .try_snapshot_dirty_li()
+    .expect("dirty snapshot should succeed");
   batch.clear_dirty_li(&snapshot);
   assert!(batch.is_clean());
 
@@ -96,7 +100,9 @@ fn evict_removes_only_clean_expired_hours() {
   assert!(batch.get(usage_key(1, 1, 1, 1)).is_none());
   assert!(batch.get(usage_key(1, 1, 0, 2)).is_some());
 
-  let snapshot = batch.snapshot_dirty_li();
+  let snapshot = batch
+    .try_snapshot_dirty_li()
+    .expect("dirty snapshot should succeed");
   assert_eq!(snapshot.len(), 1);
   batch.clear_dirty_li(&snapshot);
   assert_eq!(batch.evict_clean_before(2), 1);
@@ -161,7 +167,9 @@ fn unified_snapshot_keeps_insertion_order_without_full_sort() {
   for &key in &keys {
     assert!(batch.record(key, MetaUsageDelta::new(1, 0, 0, 0)));
   }
-  let snapshot = batch.snapshot_dirty_li();
+  let snapshot = batch
+    .try_snapshot_dirty_li()
+    .expect("dirty snapshot should succeed");
   let got: Vec<LocalMetaUsageKey> = snapshot.iter().map(|(key, _)| *key).collect();
   assert_eq!(got, keys);
 }
@@ -177,7 +185,9 @@ fn unified_evict_removes_only_clean_expired_hours() {
       ));
     }
   }
-  let snapshot = batch.snapshot_dirty_li();
+  let snapshot = batch
+    .try_snapshot_dirty_li()
+    .expect("dirty snapshot should succeed");
   batch.clear_dirty_li(&snapshot);
   assert!(batch.is_clean());
 
@@ -192,7 +202,9 @@ fn unified_evict_removes_only_clean_expired_hours() {
   assert!(batch.get((OrgId::new(1), DatabaseId::new(1), 1)).is_none());
   assert!(batch.get((OrgId::new(1), DatabaseId::new(0), 2)).is_some());
 
-  let snapshot = batch.snapshot_dirty_li();
+  let snapshot = batch
+    .try_snapshot_dirty_li()
+    .expect("dirty snapshot should succeed");
   assert_eq!(snapshot.len(), 1);
   batch.clear_dirty_li(&snapshot);
   assert_eq!(batch.evict_clean_before(2), 1);

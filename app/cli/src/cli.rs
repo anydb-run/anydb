@@ -1,10 +1,10 @@
 //! Command-line grammar and global configuration resolution.
 
 use std::{
-  env,
+  env::{self, VarError},
   ffi::OsString,
   fs,
-  io::{self, Write as _},
+  io::{self, Write},
   path::Path,
 };
 
@@ -34,7 +34,24 @@ pub const PASSWORD_ENV: &str = "PGPASSWORD";
 
 /// Parses the process arguments, returning `None` after help or version.
 pub fn parse_arg() -> Option<ArgMatches> {
-  let arg_li = rewrite_usage_user_args(env::args_os());
+  parse_arg_checked().ok().flatten()
+}
+
+/// Parses the process arguments and propagates stdout write/flush errors from
+/// early `--help`, `--version`, or `--vv` handling.
+pub fn parse_arg_checked() -> Result<Option<ArgMatches>> {
+  let stdout = io::stdout();
+  let mut out = stdout.lock();
+  parse_arg_from(env::args_os(), &mut out)
+}
+
+/// Parses `arg_li` and writes early `--help`, `--version`, or `--vv` output to
+/// `out`, propagating stdout write and flush errors.
+pub fn parse_arg_from<W: Write>(
+  arg_li: impl IntoIterator<Item = OsString>,
+  out: &mut W,
+) -> Result<Option<ArgMatches>> {
+  let arg_li = rewrite_usage_user_args(arg_li);
   let cmd = configure_cmd(
     Command::new(PROJECT)
       .disable_version_flag(true)
@@ -59,27 +76,32 @@ pub fn parse_arg() -> Option<ArgMatches> {
     .try_get_matches_from(arg_li.clone())
   {
     if matches.get_flag("help") {
-      let _ = cmd.clone().print_help();
-      return None;
+      cmd.clone().write_help(out)?;
+      return Ok(None);
     }
     if matches.get_flag("version") {
-      write_version_line(&format!("{}.{}.{}", VERSION[0], VERSION[1], VERSION[2]));
-      return None;
+      write_version_line(
+        out,
+        &format!("{}.{}.{}", VERSION[0], VERSION[1], VERSION[2]),
+      )?;
+      return Ok(None);
     }
     if matches.get_flag("vv") {
-      write_version_line(&format!("ver:{}.{}.{}", VERSION[0], VERSION[1], VERSION[2]));
-      return None;
+      write_version_line(
+        out,
+        &format!("ver:{}.{}.{}", VERSION[0], VERSION[1], VERSION[2]),
+      )?;
+      return Ok(None);
     }
   }
   let matches = cmd.get_matches_from(arg_li);
-  Some(matches)
+  Ok(Some(matches))
 }
 
-fn write_version_line(line: &str) {
-  let mut out = io::stdout();
-  let _ = out.write_all(line.as_bytes());
-  let _ = out.write_all(b"\n");
-  let _ = out.flush();
+fn write_version_line<W: Write>(out: &mut W, line: &str) -> io::Result<()> {
+  out.write_all(line.as_bytes())?;
+  out.write_all(b"\n")?;
+  out.flush()
 }
 
 /// Rewrites `--user <id>` after `usage`/`billing` into the local filter flag.
@@ -182,10 +204,13 @@ pub fn build_cfg(matches: &ArgMatches, file: CliFileCfg) -> Result<GlobalCfg> {
   let user = cli_text(matches, "user")
     .or(file.user)
     .unwrap_or_else(|| String::from(DEFAULT_USER));
-  let password = cli_text(matches, "password")
-    .or_else(env_password)
-    .or(file.password)
-    .unwrap_or_default();
+  let password = match cli_text(matches, "password") {
+    Some(value) => value,
+    None => match env_password()? {
+      Some(value) => value,
+      None => file.password.unwrap_or_default(),
+    },
+  };
   let database = cli_text(matches, "database").or(file.database);
   let org = cli_text(matches, "org").or(file.org);
   let keyspace_value = cli_text(matches, "keyspace-prefix").or(file.keyspace_prefix);
@@ -224,10 +249,16 @@ pub fn build_cfg(matches: &ArgMatches, file: CliFileCfg) -> Result<GlobalCfg> {
   })
 }
 
-fn env_password() -> Option<String> {
-  env::var(PASSWORD_ENV)
-    .ok()
-    .filter(|value| !value.is_empty())
+fn env_password() -> Result<Option<String>> {
+  match env::var(PASSWORD_ENV) {
+    Ok(value) if value.is_empty() => Ok(None),
+    Ok(value) => Ok(Some(value)),
+    Err(VarError::NotPresent) => Ok(None),
+    // Never include the invalid bytes in the error message.
+    Err(VarError::NotUnicode(_)) => Err(Error::Invalid(format!(
+      "{PASSWORD_ENV} contains invalid UTF-8"
+    ))),
+  }
 }
 
 fn cli_text(matches: &ArgMatches, id: &str) -> Option<String> {

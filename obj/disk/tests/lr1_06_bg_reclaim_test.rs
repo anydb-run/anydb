@@ -7,13 +7,13 @@ use std::{
   path::PathBuf,
   process,
   rc::Rc,
-  time::{SystemTime, UNIX_EPOCH},
+  time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anydb_mock_obj::MemVolStore;
 use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy, seg_proto::SUPERBLOCK_GUARD_SIZE};
 use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjKey, ObjStore, PutCond};
-use hio::{Runtime, yield_now};
+use hio::{Runtime, time::sleep, yield_now};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -40,6 +40,16 @@ fn test_cfg(root: PathBuf) -> DiskCfg {
     block_byte: 4096,
     sync_policy: SyncPolicy::Buffered,
     checksum_alg: ChecksumAlg::Crc32c,
+  }
+}
+
+/// Polls with brief timer sleeps so the `hio` executor can harvest async `hio_fs` WAL I/O.
+async fn wait_for_bg_reclaim(store: &DiskObjStore<MemVolStore>, min_free: usize) {
+  for _ in 0..400_usize {
+    if store.bg_reclaim_runs() > 0 && store.free_seg_count() >= min_free {
+      break;
+    }
+    sleep(Duration::from_millis(5)).await;
   }
 }
 
@@ -75,12 +85,7 @@ fn bg_reclaimer_triggers_below_high_water_before_zero_free_segs() -> TestResult 
     // Active segment is 6 with slot 7 still unused, so foreground never hit zero free segments.
     assert_eq!(store.active_seg_id(), 6);
 
-    for _ in 0..64_usize {
-      if store.bg_reclaim_runs() > 0 && store.free_seg_count() >= 2 {
-        break;
-      }
-      yield_now().await;
-    }
+    wait_for_bg_reclaim(&store, 2).await;
 
     assert!(
       store.bg_reclaim_runs() > 0,
@@ -141,12 +146,7 @@ fn bg_reclaimer_scales_high_water_and_skips_pinned_only_without_spinning() -> Te
     assert_eq!(store.seal_active_segment().await?, 60);
     assert_eq!(store.active_seg_id(), 61);
 
-    for _ in 0..64_usize {
-      if store.bg_reclaim_runs() > 0 && store.free_seg_count() >= 3 {
-        break;
-      }
-      yield_now().await;
-    }
+    wait_for_bg_reclaim(&store, 3).await;
     assert!(store.bg_reclaim_runs() > 0);
     assert!(
       store.free_seg_count() >= 3,

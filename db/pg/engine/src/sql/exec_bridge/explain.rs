@@ -46,7 +46,7 @@ pub(crate) async fn execute_explain<B: KvStore + Clone + 'static, P: TenantPlane
     ) {
       inner_plan.stmt_kind = StmtKind::Select;
     }
-    let meta_map = stats::collect_table_meta_map(ctx, &inner_plan);
+    let meta_map = stats::collect_table_meta_map(ctx, &inner_plan)?;
     let stats_cat = stats::load_stats_catalog(ctx, &meta_map).await?;
     let reorder_report =
       stats::optimize_plan_with_stats(&mut inner_plan, &param_li, &stats_cat, &meta_map);
@@ -57,7 +57,7 @@ pub(crate) async fn execute_explain<B: KvStore + Clone + 'static, P: TenantPlane
     annotate_explain_index_scans(ctx, &mut explain_plan, &param_li, Some(&stats_cat));
     for node in &mut explain_plan.node_li {
       if let PlanNode::Scan(scan) = node
-        && let Ok(meta) = ctx.table_meta(scan.table_id)
+        && let Some(meta) = meta_map.get(&scan.table_id)
         && ctx
           .engine
           .tier2
@@ -129,7 +129,7 @@ pub(crate) async fn execute_explain<B: KvStore + Clone + 'static, P: TenantPlane
       &stat_src,
       option.scan.then_some(scan_explain.as_ref()).flatten(),
     )
-    .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err.to_string()))?;
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
     Ok(rendered)
   })
   .await

@@ -3,7 +3,10 @@
 use anydb_base::{DatabaseId, MetaUsageDelta, OrgId};
 use ihash::HashMap;
 
-use crate::table::{BoundedDeltaTable, HourKey, HourlyDeltaTable, UsageDelta};
+use crate::{
+  Result,
+  table::{BoundedDeltaTable, HourKey, HourlyDeltaTable, UsageDelta},
+};
 
 /// Default metadata entry threshold triggering an early worker handoff.
 pub const LOCAL_META_FLUSH_THRESHOLD: usize = 1_024;
@@ -225,8 +228,8 @@ impl UnifiedMetaUsageBatch {
     self.table.get(key)
   }
 
-  /// Snapshots every dirty metadata bucket in insertion order without sorting or clearing dirty tracking.
-  pub fn snapshot_dirty_li(&self) -> Vec<(LocalMetaUsageKey, MetaUsageDelta)> {
+  /// Snapshots every dirty metadata bucket in insertion order, failing closed on missing pending state.
+  pub fn try_snapshot_dirty_li(&self) -> Result<Vec<(LocalMetaUsageKey, MetaUsageDelta)>> {
     self.table.snapshot_dirty_li()
   }
 

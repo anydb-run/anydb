@@ -54,7 +54,10 @@ fn ordinary_commands_never_sample_thread_cpu() -> TestResult {
     );
     meter.flush();
     collector.drain();
-    let rows = collector.batch().snapshot_dirty_li();
+    let rows = collector
+      .batch()
+      .try_snapshot_dirty_li()
+      .expect("snapshot_dirty_li");
     if METERING_ENABLED {
       assert_eq!(rows.len(), 1);
       assert_eq!(rows[0].1.lua_cpu_ns, 0);

@@ -31,8 +31,7 @@ impl From<JsonbError> for BuildErr {
 
 macro_rules! api {
   ($($lt:lifetime),*) => {
-    $(pub fn jsonb_from_vec(raw: Vec<u8>) -> Option<OwnedJsonb> { JsonbDoc::from_vec_with_depth(raw, MAX_JSONB_DEPTH).ok().map(to_owned) }
-    pub fn try_jsonb_from_vec(raw: Vec<u8>) -> PluginResult<OwnedJsonb> { JsonbDoc::from_vec_with_depth(raw, MAX_JSONB_DEPTH).map(to_owned).map_err(jsonb_err) }
+    $(pub fn try_jsonb_from_vec(raw: Vec<u8>) -> PluginResult<OwnedJsonb> { JsonbDoc::from_vec_with_depth(raw, MAX_JSONB_DEPTH).map(to_owned).map_err(jsonb_err) }
     pub fn jsonb_from_json_str(raw: &str) -> PluginResult<OwnedJsonb> { JsonbDoc::from_json_str_with_depth(raw, MAX_JSONB_DEPTH).map(to_owned).map_err(jsonb_err) }
     pub fn try_jsonb_to_string(doc: JsonbRef<$lt>) -> PluginResult<String> { jsonb_doc::render_raw_to_string_with_depth(doc.as_bytes(), MAX_JSONB_DEPTH).map_err(jsonb_err) }
     pub fn jsonb_build_object(entry_li: &[(&str, Datum<$lt>)]) -> PluginResult<OwnedJsonb> { let pairs = entry_li.iter().map(|(key, datum)| (*key, *datum)); let doc = jsonb_doc::build_object_with_depth(pairs, MAX_JSONB_DEPTH, |datum, out, depth| write_entry(datum, out, depth).map_err(BuildErr)).map_err(|err| err.0)?; Ok(to_owned(doc)) })*

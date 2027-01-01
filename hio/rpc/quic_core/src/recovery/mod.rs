@@ -280,12 +280,16 @@ impl Recovery {
   #[must_use]
   pub fn telemetry(&self) -> PathTelemetry {
     let srtt_us = if self.rtt.has_sample {
-      u32::try_from(micro(self.rtt.srtt())).unwrap_or(u32::MAX)
+      u32::try_from(micro(self.rtt.srtt()))
+        .unwrap_or(u32::MAX)
+        .max(1)
     } else {
       0
     };
     let min_rtt_us = if self.rtt.has_sample {
-      u32::try_from(micro(self.rtt.min)).unwrap_or(u32::MAX)
+      u32::try_from(micro(self.rtt.min))
+        .unwrap_or(u32::MAX)
+        .max(1)
     } else {
       0
     };

@@ -28,7 +28,7 @@ use ihash::{HashMap, HashMapExt};
 
 use super::super::super::{
   node::{resolve_net_class, spi_to_rpc_net_class},
-  node_topo::{SVC_TOPO, TopoSyncPayload, WireSnapReq, WireSyncResp},
+  node_topo::{SVC_TOPO, TopoSyncPayload, WireSyncResp},
   node_topo_sync::{
     SeedRpcCallErr, SeedTargetCall, TopoSeedPollOutcome, TopoSeedPollReq, TopoSeedPollSource,
     poll_topo_seed_once,

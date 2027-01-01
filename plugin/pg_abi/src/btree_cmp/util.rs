@@ -9,9 +9,12 @@ use core::{
 };
 use std::net::IpAddr;
 
+use anydb_plugin_core::{SQLSTATE_DATA_EXCEPTION, SQLSTATE_INVALID_TEXT_REPRESENTATION};
+
 use crate::{
   abi_type::{FunctionCallInfoBaseData, NullableDatum, PgDatum},
-  varlena::{bytes_to_varlena, try_bytes_to_varlena, varlena_to_bytes},
+  error_shim::{raise_now, raise_pg_error_owned},
+  varlena::{try_bytes_to_varlena, varlena_to_bytes},
 };
 
 /// PostgreSQL microseconds per day (`USECS_PER_DAY`).
@@ -374,18 +377,30 @@ pub(super) unsafe fn numeric_value_cmp(a: *const c_void, b: *const c_void) -> i3
 /// # Safety
 /// Both pointers must be valid `varbit` varlena arguments.
 pub(super) unsafe fn varbit_cmp(a: *const c_void, b: *const c_void) -> i32 {
+  if a.is_null() || b.is_null() {
+    raise_now(SQLSTATE_DATA_EXCEPTION, "null varbit argument");
+  }
   // SAFETY: Both pointers are valid `varbit` varlena arguments.
   let (left, right) = unsafe { (varlena_payload(a), varlena_payload(b)) };
   if left.len() < 4 || right.len() < 4 {
-    return 0;
+    raise_now(SQLSTATE_DATA_EXCEPTION, "truncated varbit varlena header");
   }
   let left_bits = u32::from_ne_bytes([left[0], left[1], left[2], left[3]]) as usize;
   let right_bits = u32::from_ne_bytes([right[0], right[1], right[2], right[3]]) as usize;
+  let Some(left_need) = 4usize.checked_add(left_bits.div_ceil(8)) else {
+    raise_now(SQLSTATE_DATA_EXCEPTION, "varbit length overflow");
+  };
+  let Some(right_need) = 4usize.checked_add(right_bits.div_ceil(8)) else {
+    raise_now(SQLSTATE_DATA_EXCEPTION, "varbit length overflow");
+  };
+  if left.len() < left_need || right.len() < right_need {
+    raise_now(SQLSTATE_DATA_EXCEPTION, "truncated varbit varlena payload");
+  }
   for bit in 0..left_bits.min(right_bits) {
     let byte = 4 + bit / 8;
     let mask = 0x80u8 >> (bit % 8);
-    let l = left.get(byte).copied().unwrap_or(0) & mask;
-    let r = right.get(byte).copied().unwrap_or(0) & mask;
+    let l = left[byte] & mask;
+    let r = right[byte] & mask;
     if l != r {
       return if l == 0 { -1 } else { 1 };
     }
@@ -426,26 +441,14 @@ pub(super) unsafe fn varbit_from_cstring(text: *const c_char) -> PgDatum {
   }
 }
 
-/// Parses an `inet` literal (address plus optional `/prefix`).
-///
-/// # Safety
-/// `text` must be null or a NUL-terminated C string.
-pub(super) unsafe fn inet_from_cstring(text: *const c_char) -> PgDatum {
-  if text.is_null() {
-    return 0;
-  }
-  // SAFETY: `text` is a NUL-terminated C string supplied by the caller.
-  let raw = unsafe { CStr::from_ptr(text) }.to_bytes();
-  let Ok(text) = from_utf8(raw) else {
-    return 0;
-  };
+fn parse_inet_payload(text: &str) -> Result<[u8; 18], String> {
   let (addr_part, bits_part) = match text.split_once('/') {
     Some((addr, bits)) => (addr, Some(bits)),
     None => (text, None),
   };
-  let Ok(addr) = addr_part.parse::<IpAddr>() else {
-    return 0;
-  };
+  let addr = addr_part
+    .parse::<IpAddr>()
+    .map_err(|_| format!("invalid input syntax for type inet: {text:?}"))?;
   // PostgreSQL's `inet` payload is family, prefix bits, then 16 address bytes.
   let mut payload = [0u8; 18];
   let (family, max_bits) = match addr {
@@ -458,13 +461,55 @@ pub(super) unsafe fn inet_from_cstring(text: *const c_char) -> PgDatum {
       (PGSQL_AF_INET6, 128u8)
     }
   };
-  let bits = bits_part
-    .and_then(|bits| bits.parse::<u8>().ok())
-    .filter(|bits| *bits <= max_bits)
-    .unwrap_or(max_bits);
+  let bits = match bits_part {
+    Some(raw_bits) => {
+      if raw_bits.is_empty() || !raw_bits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid input syntax for type inet: {text:?}"));
+      }
+      raw_bits
+        .parse::<u8>()
+        .ok()
+        .filter(|bits| *bits <= max_bits)
+        .ok_or_else(|| format!("invalid input syntax for type inet: {text:?}"))?
+    }
+    None => max_bits,
+  };
   payload[0] = family;
   payload[1] = bits;
-  bytes_to_varlena(&payload) as PgDatum
+  Ok(payload)
+}
+
+/// Parses an `inet` literal (address plus optional `/prefix`).
+///
+/// # Safety
+/// `text` must be null or a NUL-terminated C string.
+pub(super) unsafe fn inet_from_cstring(text: *const c_char) -> PgDatum {
+  if text.is_null() {
+    raise_now(
+      SQLSTATE_INVALID_TEXT_REPRESENTATION,
+      "null input syntax for type inet",
+    );
+  }
+  // Drop any owned diagnostic string only after leaving the inner block via `raise_pg_error_owned`.
+  let parsed = {
+    // SAFETY: `text` is a NUL-terminated C string supplied by the caller.
+    let raw = unsafe { CStr::from_ptr(text) }.to_bytes();
+    match from_utf8(raw) {
+      Ok(text_str) => parse_inet_payload(text_str.trim()),
+      Err(_) => Err(String::from("invalid UTF-8 input syntax for type inet")),
+    }
+  };
+  let payload = match parsed {
+    Ok(payload) => payload,
+    Err(msg) => {
+      // SAFETY: Runs inside the active trampoline frame with no live `Drop` locals.
+      unsafe { raise_pg_error_owned(SQLSTATE_INVALID_TEXT_REPRESENTATION, msg) };
+    }
+  };
+  match try_bytes_to_varlena(&payload) {
+    Ok(ptr) => ptr as PgDatum,
+    Err(err) => err.raise(),
+  }
 }
 
 /// Compares the first `bits` bits of two equal-length network addresses (`bitncmp`).
@@ -472,8 +517,8 @@ fn bitncmp(left: &[u8], right: &[u8], bits: usize) -> i32 {
   for bit in 0..bits {
     let byte = bit >> 3;
     let mask = 0x80u8 >> (bit & 7);
-    let l = left.get(byte).copied().unwrap_or(0) & mask;
-    let r = right.get(byte).copied().unwrap_or(0) & mask;
+    let l = left[byte] & mask;
+    let r = right[byte] & mask;
     if l != r {
       return if l < r { -1 } else { 1 };
     }
@@ -481,31 +526,46 @@ fn bitncmp(left: &[u8], right: &[u8], bits: usize) -> i32 {
   0
 }
 
+fn decode_inet_payload(raw: &[u8]) -> Option<(u8, usize, usize, &[u8])> {
+  if raw.len() < 2 {
+    return None;
+  }
+  let family = raw[0];
+  let (addr_len, max_bits) = match family {
+    PGSQL_AF_INET => (4usize, 32usize),
+    PGSQL_AF_INET6 => (16usize, 128usize),
+    _ => return None,
+  };
+  if raw.len() < 2 + addr_len {
+    return None;
+  }
+  let bits = usize::from(raw[1]);
+  if bits > max_bits {
+    return None;
+  }
+  Some((family, bits, max_bits, &raw[2..2 + addr_len]))
+}
+
 /// Compares two `inet` values following `network_cmp_internal` ordering.
 ///
 /// # Safety
 /// Both pointers must be valid `inet` varlena arguments.
 pub(super) unsafe fn inet_cmp(a: *const c_void, b: *const c_void) -> i32 {
+  if a.is_null() || b.is_null() {
+    raise_now(SQLSTATE_DATA_EXCEPTION, "null inet argument");
+  }
   // SAFETY: Both pointers are valid `inet` varlena arguments.
   let (left, right) = unsafe { (varlena_payload(a), varlena_payload(b)) };
-  if left.len() < 2 || right.len() < 2 {
-    return 0;
-  }
-  if left[0] != right[0] {
-    return order_i32(left[0].cmp(&right[0]));
-  }
-  let (addr_len, max_bits) = match left[0] {
-    PGSQL_AF_INET => (4usize, 32usize),
-    PGSQL_AF_INET6 => (16usize, 128usize),
-    _ => return 0,
+  let (
+    Some((left_fam, left_bits, max_bits, left_addr)),
+    Some((right_fam, right_bits, _, right_addr)),
+  ) = (decode_inet_payload(left), decode_inet_payload(right))
+  else {
+    raise_now(SQLSTATE_DATA_EXCEPTION, "corrupt inet varlena payload");
   };
-  if left.len() < 2 + addr_len || right.len() < 2 + addr_len {
-    return 0;
+  if left_fam != right_fam {
+    return order_i32(left_fam.cmp(&right_fam));
   }
-  let left_addr = &left[2..2 + addr_len];
-  let right_addr = &right[2..2 + addr_len];
-  let left_bits = usize::from(left[1]).min(max_bits);
-  let right_bits = usize::from(right[1]).min(max_bits);
   let order = bitncmp(left_addr, right_addr, left_bits.min(right_bits));
   if order != 0 {
     return order;

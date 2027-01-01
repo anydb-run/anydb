@@ -8,13 +8,12 @@ use anydb_spi_cluster::{
   LeaseGrant, Slot as SpiSlot, ValueKey as SpiValueKey,
 };
 use anydb_spi_type::{Epoch, NodeId as SpiNodeId, ShardId};
-use hio_exec::{Either, select, spawn_local, timeout, try_now_ns, yield_now};
+use hio_exec::try_now_ns;
 use hio_quic_plain::PlainConn;
 use hio_rpc::{RpcConn, RpcResult, decode_msg};
 use hio_sync::{AbortToken, Notify};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashMapExt};
-use quepaxa_io::Slot;
 
 use super::{
   LeaseCmd, LeaseStateMachine, decode_cmd,
@@ -35,8 +34,8 @@ pub const TAG_TOPO: u8 = 0x02;
 pub(super) const LEASE_PROPOSE_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const MAX_IN_FLIGHT_PROPOSE: usize = 4096;
 const MAX_EARLY_OUTCOMES: usize = 256;
-const COMPACT_SLOT_STRIDE: u64 = 64;
-const COMPACT_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const COMPACT_SLOT_STRIDE: u64 = 64;
+pub(super) const COMPACT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Typed `icode` joint snapshot container unifying lease and topology state machines.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
@@ -339,6 +338,17 @@ impl EarlyOutcomeRing {
   }
 }
 
+/// Diagnostic error counters observed by [`WitnessLeaseHost`] background drain and compaction tasks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LeaseHostStats {
+  /// Number of transient event-drain failures (for example transient snapshot read I/O errors).
+  pub transient_drain_errs: u64,
+  /// Number of background compaction failures reported by `compact_through`.
+  pub compact_errs: u64,
+  /// Number of background compaction timeouts (`COMPACT_TIMEOUT`).
+  pub compact_timeouts: u64,
+}
+
 /// Single-core authoritative lease host driving [`LeaseStateMachine`] from [`WitnessNode`] events.
 pub struct WitnessLeaseHost<
   D: UdpDriver + 'static,
@@ -354,13 +364,16 @@ pub struct WitnessLeaseHost<
   pub(super) early_outcomes: EarlyOutcomeRing,
   pub(super) in_flight_propose: usize,
   pub(super) corrupt_err: Option<SpiDriverErr>,
-  topo_sink: S,
-  last_compacted_slot: Option<u64>,
-  compacting: bool,
+  pub(super) topo_sink: S,
+  pub(super) last_compacted_slot: Option<u64>,
+  pub(super) compacting: bool,
   seen_topo_commit: bool,
   pub(super) draining_async: bool,
   pub(super) drain_done: Rc<Notify>,
   pub(super) barrier: BarrierState,
+  pub(super) host_stats: LeaseHostStats,
+  pub(super) last_transient_drain_err: Option<WireLeaseErr>,
+  pub(super) last_compact_err: Option<WireLeaseErr>,
 }
 
 impl<
@@ -388,6 +401,9 @@ impl<
       draining_async: false,
       drain_done: Rc::new(Notify::new()),
       barrier: BarrierState::default(),
+      host_stats: LeaseHostStats::default(),
+      last_transient_drain_err: None,
+      last_compact_err: None,
     }
   }
 
@@ -395,6 +411,39 @@ impl<
   #[must_use]
   pub const fn read_barrier_stats(&self) -> (u64, u64) {
     (self.barrier.slotless_cnt, self.barrier.slot_cnt)
+  }
+
+  /// Returns diagnostic drain/compaction error counters recorded by this host.
+  #[must_use]
+  pub const fn host_stats(&self) -> LeaseHostStats {
+    self.host_stats
+  }
+
+  /// Returns the most recent transient drain error observed by this host, if any.
+  #[must_use]
+  pub fn last_transient_drain_err(&self) -> Option<&WireLeaseErr> {
+    self.last_transient_drain_err.as_ref()
+  }
+
+  /// Returns the most recent background compaction failure or timeout error, if any.
+  #[must_use]
+  pub fn last_compact_err(&self) -> Option<&WireLeaseErr> {
+    self.last_compact_err.as_ref()
+  }
+
+  pub(super) fn record_transient_drain_err(&mut self, err: WireLeaseErr) {
+    self.host_stats.transient_drain_errs = self.host_stats.transient_drain_errs.saturating_add(1);
+    self.last_transient_drain_err = Some(err);
+  }
+
+  pub(super) fn record_compact_err(&mut self, err: WireLeaseErr) {
+    self.host_stats.compact_errs = self.host_stats.compact_errs.saturating_add(1);
+    self.last_compact_err = Some(err);
+  }
+
+  pub(super) fn record_compact_timeout(&mut self) {
+    self.host_stats.compact_timeouts = self.host_stats.compact_timeouts.saturating_add(1);
+    self.record_compact_err(WireLeaseErr::NoQuorum);
   }
 
   pub(super) fn take_early_outcome(&mut self, key: SpiValueKey) -> Option<TicketOutcome> {
@@ -608,7 +657,7 @@ impl<
     LeaseRpcResp::View(self.lease_sm.wire_view(shard))
   }
 
-  fn compact_target_slot(&self, has_topo_snap: bool) -> Option<SpiSlot> {
+  pub(super) fn compact_target_slot(&self, has_topo_snap: bool) -> Option<SpiSlot> {
     if self.corrupt_err.is_some()
       || self.witness.is_fenced()
       || (self.seen_topo_commit && !has_topo_snap)
@@ -622,85 +671,6 @@ impl<
         cur_slot.0.saturating_sub(prev)
       });
     (uncompacted >= COMPACT_SLOT_STRIDE).then_some(cur_slot)
-  }
-
-  /// Spawns log compaction when enough uncompacted slots have accumulated.
-  pub fn maybe_compact<F>(
-    host: &Rc<RefCell<Self>>,
-    stop_tok: &AbortToken,
-    has_topo_snap: bool,
-    get_topo_snap: F,
-  ) where
-    F: Fn() -> Vec<u8> + 'static,
-  {
-    let witness = {
-      let mut h = host.borrow_mut();
-      if h.compacting || h.compact_target_slot(has_topo_snap).is_none() {
-        return;
-      }
-      h.compacting = true;
-      Rc::clone(&h.witness)
-    };
-    let h_ref = Rc::clone(host);
-    let stop = stop_tok.clone();
-    drop(spawn_local(async move {
-      struct CompactGuard<
-        D: UdpDriver + 'static,
-        L: DurableLog + 'static,
-        S: WitnessTopoSink + 'static,
-        C: RpcConn + 'static,
-      >(HostRef<D, L, S, C>);
-      impl<
-        D: UdpDriver + 'static,
-        L: DurableLog + 'static,
-        S: WitnessTopoSink + 'static,
-        C: RpcConn + 'static,
-      > Drop for CompactGuard<D, L, S, C>
-      {
-        fn drop(&mut self) {
-          self.0.borrow_mut().compacting = false;
-        }
-      }
-      let _guard = CompactGuard(Rc::clone(&h_ref));
-      yield_now().await;
-      Self::drain_events_async(&h_ref).await;
-      let (through, joint_snap) = {
-        let mut h = h_ref.borrow_mut();
-        let Some(through) = h.compact_target_slot(has_topo_snap) else {
-          return;
-        };
-        if h.last_compacted_slot.is_some_and(|prev| through.0 <= prev) {
-          return;
-        }
-        let lease_bytes = match h.lease_sm.try_export_snapshot() {
-          Ok(b) => b,
-          Err(err) => {
-            h.latch_drain_error(err);
-            return;
-          }
-        };
-        let topo_bytes = get_topo_snap();
-        let packed = icode::encode(&WireJointSnapshot {
-          lease_bytes: lease_bytes.as_slice(),
-          topo_bytes: topo_bytes.as_slice(),
-        });
-        (through, packed)
-      };
-      let comp_fut = timeout(
-        COMPACT_TIMEOUT,
-        witness.compact_through(Slot(through.0), joint_snap),
-      );
-      if matches!(
-        select(stop.aborted(), comp_fut).await,
-        Either::Right(Ok(Ok(_)))
-      ) {
-        let mut h = h_ref.borrow_mut();
-        h.last_compacted_slot = Some(
-          h.last_compacted_slot
-            .map_or(through.0, |p| p.max(through.0)),
-        );
-      }
-    }));
   }
 
   /// Executes one [`WitnessLeaseOp`] against `host`.

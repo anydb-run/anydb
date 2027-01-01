@@ -128,6 +128,8 @@ struct TokenInfoResp {
 
 #[derive(Deserialize)]
 struct TokenListResp {
+  #[serde(default)]
+  ok: Option<bool>,
   tokens: Vec<TokenInfoResp>,
 }
 
@@ -182,7 +184,11 @@ async fn new<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> Re
       Some(issued.token),
     ]],
   );
-  write_set(out, cfg.format, &set)
+  write_set(out, cfg.format, &set)?;
+  if !issued.ok {
+    return Err(Error::Invalid(String::from("token new failed")));
+  }
+  Ok(())
 }
 
 async fn ls<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> Result<()> {
@@ -191,6 +197,7 @@ async fn ls<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> Res
   let result = query_json::<TokenListResp>(&mut client, &statement).await;
   client.close().await;
   let listed = result?;
+  let list_ok = listed.ok;
   let row_li = listed
     .tokens
     .into_iter()
@@ -226,7 +233,11 @@ async fn ls<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> Res
     ],
     row_li,
   );
-  write_set(out, cfg.format, &set)
+  write_set(out, cfg.format, &set)?;
+  if list_ok == Some(false) {
+    return Err(Error::Invalid(String::from("token ls failed")));
+  }
+  Ok(())
 }
 
 async fn revoke<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> Result<()> {
@@ -247,7 +258,11 @@ async fn revoke<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) ->
       Some(reply.revoked.to_string()),
     ]],
   );
-  write_set(out, cfg.format, &set)
+  write_set(out, cfg.format, &set)?;
+  if !reply.ok {
+    return Err(Error::Invalid(String::from("token revoke failed")));
+  }
+  Ok(())
 }
 
 async fn connect_token(cfg: &GlobalCfg) -> Result<PgClient> {

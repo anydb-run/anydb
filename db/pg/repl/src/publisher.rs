@@ -19,7 +19,7 @@ use crate::{
   command::{Origin, StreamingMode},
   error::{Error, Result},
   lsn::LsnTsoCodec,
-  sink::{PgReplSink, RowChange},
+  sink::{PgReplSink, RowChange, SlotLeaseGuard},
   slot::SlotState,
 };
 
@@ -95,6 +95,7 @@ enum StreamSink<B: ReplBackend + 'static> {
     streaming: bool,
     two_phase: bool,
     logical_message: bool,
+    lease: Option<SlotLeaseGuard<B>>,
     error: Option<Error>,
   },
 }
@@ -144,14 +145,21 @@ impl<B: ReplBackend + 'static> PgReplStream<B> {
     let streaming = setup.streaming.is_streaming();
     let two_phase = setup.two_phase;
     let logical_message = setup.logical_message;
+    let lease = SlotLeaseGuard::for_slot(&backend, &cfg, &slot);
     match Self::try_new(backend, cfg, slot, setup) {
-      Ok(stream) => stream,
+      Ok(stream) => {
+        if let Some(mut guard) = lease {
+          guard.disarm();
+        }
+        stream
+      }
       Err(err) => Self {
         sink: StreamSink::Failed {
           slot: slot_fallback,
           streaming,
           two_phase,
           logical_message,
+          lease,
           error: Some(err),
         },
         heap: ResolvedHeap::new(),
@@ -392,13 +400,13 @@ impl<B: ReplBackend + 'static> ReplStreamSpi for PgReplStream<B> {
         return Ok(None);
       }
       if abort.is_aborted() {
-        self.finished = true;
         self
           .sink_mut()
           .map_err(|err| Box::new(PgDiag::from(err)))?
           .persist_finish()
           .await
           .map_err(|err| Box::new(PgDiag::from(err)))?;
+        self.finished = true;
         return Ok(None);
       }
       // Renew the lease and GC safe point even while one transaction streams
@@ -427,13 +435,13 @@ impl<B: ReplBackend + 'static> ReplStreamSpi for PgReplStream<B> {
         }
       };
       if !has_more {
-        self.finished = true;
         self
           .sink_mut()
           .map_err(|err| Box::new(PgDiag::from(err)))?
           .persist_finish()
           .await
           .map_err(|err| Box::new(PgDiag::from(err)))?;
+        self.finished = true;
         return Ok(None);
       }
       // A batch may only buffer events above the resolved watermark, or carry
@@ -464,13 +472,28 @@ impl<B: ReplBackend + 'static> ReplStreamSpi for PgReplStream<B> {
 
   async fn finish(&mut self, _abort: &AbortToken) -> PgResult<()> {
     if !self.finished {
-      self.finished = true;
-      self
-        .sink_mut()
-        .map_err(|err| Box::new(PgDiag::from(err)))?
-        .persist_finish()
-        .await
-        .map_err(|err| Box::new(PgDiag::from(err)))?;
+      match &mut self.sink {
+        StreamSink::Ready(sink) => {
+          sink
+            .persist_finish()
+            .await
+            .map_err(|err| Box::new(PgDiag::from(err)))?;
+          self.finished = true;
+        }
+        StreamSink::Failed { lease, error, .. } => {
+          if let Some(guard) = lease.as_mut() {
+            guard
+              .release_now()
+              .await
+              .map_err(|err| Box::new(PgDiag::from(err)))?;
+            *lease = None;
+          }
+          self.finished = true;
+          if let Some(err) = error.take() {
+            return Err(Box::new(PgDiag::from(err)));
+          }
+        }
+      }
     }
     Ok(())
   }

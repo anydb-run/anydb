@@ -40,17 +40,16 @@ pub(super) fn role_row_for<S: MetaSource>(
   name: &str,
   role: &PgRoleMeta,
   member_map: &HashMap<u32, Vec<u32>>,
-) -> Option<Row> {
+) -> Result<Option<Row>> {
   let valid_until = role
     .valid_until_us
     .map_or(OwnedDatum::Null, OwnedDatum::Int8);
-  let config = || role_global_config(source, role).unwrap_or(OwnedDatum::Null);
   let masked = || datum::text("********");
-  Some(match name {
+  Ok(Some(match name {
     "pg_group" if !role.can_login => vec![
       datum::text(&role.name),
       datum::oid(role.pg_oid),
-      composite_row::oid_array(member_map.get(&role.pg_oid).map_or(&[], Vec::as_slice), 1),
+      composite_row::oid_array(member_map.get(&role.pg_oid).map_or(&[], Vec::as_slice), 1)?,
     ],
     "pg_user" | "pg_shadow" if role.can_login => vec![
       datum::text(&role.name),
@@ -66,7 +65,7 @@ pub(super) fn role_row_for<S: MetaSource>(
         OwnedDatum::Null
       },
       valid_until,
-      config(),
+      role_global_config(source, role)?.unwrap_or(OwnedDatum::Null),
     ],
     "pg_roles" => vec![
       datum::text(&role.name),
@@ -80,7 +79,7 @@ pub(super) fn role_row_for<S: MetaSource>(
       masked(),
       valid_until,
       datum::boolean(role.bypass_rls),
-      config(),
+      role_global_config(source, role)?.unwrap_or(OwnedDatum::Null),
       datum::oid(role.pg_oid),
     ],
     "pg_authid" => vec![
@@ -97,15 +96,15 @@ pub(super) fn role_row_for<S: MetaSource>(
       OwnedDatum::Null,
       valid_until,
     ],
-    _ => return None,
-  })
+    _ => return Ok(None),
+  }))
 }
 
 /// Only the setdatabase = 0 settings participate in the public role views.
 pub(super) fn role_global_config<S: MetaSource>(
   source: &S,
   role: &PgRoleMeta,
-) -> Option<OwnedDatum> {
+) -> Result<Option<OwnedDatum>> {
   let ceiling = ceiling_setting_li(&role.timeout_ceiling);
   let global = source
     .role_config(role.org_id, role.role_id)
@@ -117,11 +116,11 @@ pub(super) fn role_global_config<S: MetaSource>(
     .map(String::as_str)
     .collect();
   if item_li.is_empty() {
-    return None;
+    return Ok(None);
   }
-  SqlArray::from_text_slice(&item_li)
-    .ok()
-    .map(OwnedDatum::Array)
+  Ok(Some(OwnedDatum::Array(SqlArray::from_text_slice(
+    &item_li,
+  )?)))
 }
 
 /// Renders the non-zero fields of one ceiling as a `pg_db_role_setting`

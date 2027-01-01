@@ -3,6 +3,7 @@
 mod command_table;
 mod command_view;
 mod frame_limit;
+mod incremental_cmd;
 mod inline_parse;
 mod reply_catalogue;
 mod reply_depth;

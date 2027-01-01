@@ -145,14 +145,14 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         input: plan,
         depth: 0,
       })?;
-      self.plan.push_sequence(
+      self.plan.try_push_sequence(
         carrier,
         SequencePlan {
           input: plan,
           call_li: seq_call_li.clone(),
           meta_li,
         },
-      );
+      )?;
       plan = carrier;
       self.seq_slot = Some(SequenceSlot {
         base: width,
@@ -336,11 +336,19 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       // column references there, so only parameters and literals bind.
       let empty = Scope::default();
       let limit = match &select.limit {
-        Some(expr) => Some(self.lower_expr(expr, &empty)?.0),
+        Some(expr) => {
+          let id = self.lower_expr(expr, &empty)?.0;
+          self.constrain_param_expr(id, SqlType::Int8)?;
+          Some(id)
+        }
         None => None,
       };
       let offset = match &select.offset {
-        Some(expr) => Some(self.lower_expr(expr, &empty)?.0),
+        Some(expr) => {
+          let id = self.lower_expr(expr, &empty)?.0;
+          self.constrain_param_expr(id, SqlType::Int8)?;
+          Some(id)
+        }
         None => None,
       };
       plan = self.plan.push_node(PlanNode::Limit {

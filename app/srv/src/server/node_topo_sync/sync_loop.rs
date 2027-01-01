@@ -108,24 +108,29 @@ impl<S: KvLocalStore + 'static, C: RpcConn + 'static, E: PeerDialEndpoint<C>>
       .set((snap.ver.0, self_incarnation_from_snap(snap, self.self_node)));
   }
 
-  fn install_snapshot(&self, snap: &TopoSnapshot) -> bool {
-    if matches!(self.client.install_snapshot(snap), Ok(true)) {
+  fn install_snapshot(&self, snap: &TopoSnapshot) -> Result<bool> {
+    let installed = self.client.install_snapshot(snap).map_err(|err| {
+      Error::Server(format!(
+        "sync_loop install_snapshot (ver={}): {err}",
+        snap.ver.0
+      ))
+    })?;
+    if installed {
       self.record_self_inc(snap);
       sync_peer_pool_nonblocking(self.client, self.ep, self.self_node, self.tracked, snap);
-      true
-    } else {
-      false
     }
+    Ok(installed)
   }
 
-  async fn local_install(&self) -> Option<TopoSnapshot> {
-    let (_, _, snap) = self
-      .local_topo?
+  async fn local_install(&self) -> Result<Option<TopoSnapshot>> {
+    let Some(lt) = self.local_topo else {
+      return Ok(None);
+    };
+    let (_, _, snap) = lt
       .build_snapshot()
       .await
-      .inspect_err(|e| log::warn!("sync_loop local build_snapshot: {e}"))
-      .ok()?;
-    self.install_snapshot(&snap).then_some(snap)
+      .map_err(|err| Error::Server(format!("sync_loop local build_snapshot: {err}")))?;
+    Ok(self.install_snapshot(&snap)?.then_some(snap))
   }
 
   async fn apply_sync_payload(
@@ -134,15 +139,35 @@ impl<S: KvLocalStore + 'static, C: RpcConn + 'static, E: PeerDialEndpoint<C>>
     core_idx: usize,
     payload: TopoSyncPayload,
     from_local: bool,
-  ) -> Option<TopoSnapshot> {
+  ) -> Result<Option<TopoSnapshot>> {
     match payload {
-      TopoSyncPayload::Unchanged { .. } => None,
-      TopoSyncPayload::Deltas { delta_li, .. } => {
+      TopoSyncPayload::Unchanged { .. } => Ok(None),
+      TopoSyncPayload::Deltas { ver, delta_li, .. } => {
         let (mut adopted, mut need_snapshot) = (false, false);
+        let mut delta_err: Option<Error> = None;
         for delta in delta_li {
+          let dver = delta.ver.0;
           match self.client.apply_ordered(delta) {
             Ok(ApplyOutcome::Applied(li)) if !li.is_empty() => adopted = true,
-            Ok(ApplyOutcome::BufferedGap { .. }) | Err(_) => {
+            Ok(ApplyOutcome::BufferedGap {
+              missing_from,
+              missing_to,
+            }) => {
+              log::debug!(
+                "sync_loop delta gap at ver={dver} (missing {}..={}); fetching snapshot",
+                missing_from.0,
+                missing_to.0
+              );
+              need_snapshot = true;
+              break;
+            }
+            Err(err) => {
+              log::warn!(
+                "sync_loop apply_ordered failed (ver={dver}, from_local={from_local}): {err}"
+              );
+              delta_err = Some(Error::Server(format!(
+                "sync_loop apply_ordered (ver={dver}): {err}"
+              )));
               need_snapshot = true;
               break;
             }
@@ -150,12 +175,12 @@ impl<S: KvLocalStore + 'static, C: RpcConn + 'static, E: PeerDialEndpoint<C>>
           }
         }
         if need_snapshot {
-          if from_local && let Some(s) = self.local_install().await {
+          if from_local && let Some(s) = self.local_install().await? {
             seed_cache.observe_snapshot(&s);
-            return Some(s);
+            return Ok(Some(s));
           }
           let mut snap_cursor = 0_usize;
-          if let TopoSeedPollOutcome::Payload(box_p) = poll_topo_seed_once(
+          let outcome = poll_topo_seed_once(
             seed_cache,
             TopoSeedPollReq {
               core_idx,
@@ -166,23 +191,32 @@ impl<S: KvLocalStore + 'static, C: RpcConn + 'static, E: PeerDialEndpoint<C>>
             },
             &mut snap_cursor,
           )
-          .await
+          .await;
+          if let TopoSeedPollOutcome::Payload(box_p) = outcome
             && let TopoSyncPayload::Snapshot {
               shard_count, snap, ..
             } = *box_p
           {
+            let installed = self.install_snapshot(&snap)?;
             seed_cache.observe_snapshot(&snap);
-            let installed = self.install_snapshot(&snap);
             if let Some(lt) = self.local_topo {
               lt.merge_snapshot(shard_count, snap.clone()).await;
             }
             if installed {
-              return Some(snap);
+              return Ok(Some(snap));
             }
           }
-          if !from_local && let Some(s) = self.local_install().await {
+          if !from_local && let Some(s) = self.local_install().await? {
             seed_cache.observe_snapshot(&s);
-            return Some(s);
+            return Ok(Some(s));
+          }
+          if let Some(err) = delta_err {
+            return Err(err);
+          }
+          if matches!(outcome, TopoSeedPollOutcome::Failed) && !self.seed_addr_li.is_empty() {
+            return Err(Error::Server(format!(
+              "sync_loop failed to fetch recovery snapshot for delta payload ver={ver}"
+            )));
           }
         }
         if adopted {
@@ -193,19 +227,19 @@ impl<S: KvLocalStore + 'static, C: RpcConn + 'static, E: PeerDialEndpoint<C>>
             lt.merge_snapshot(0, snap.clone()).await;
           }
           sync_peer_pool_nonblocking(self.client, self.ep, self.self_node, self.tracked, &snap);
-          return Some(snap);
+          return Ok(Some(snap));
         }
-        None
+        Ok(None)
       }
       TopoSyncPayload::Snapshot {
         shard_count, snap, ..
       } => {
+        let installed = self.install_snapshot(&snap)?;
         seed_cache.observe_snapshot(&snap);
-        let installed = self.install_snapshot(&snap);
         if !from_local && let Some(lt) = self.local_topo {
           lt.merge_snapshot(shard_count, snap.clone()).await;
         }
-        installed.then_some(snap)
+        Ok(installed.then_some(snap))
       }
     }
   }
@@ -441,7 +475,13 @@ fn spawn_topo_sync_loops_inner<
       match step {
         StepAction::Stop => break,
         StepAction::Refresh(req_id) => {
-          let mut snap_opt = apply_ctx.local_install().await;
+          let mut snap_opt = match apply_ctx.local_install().await {
+            Ok(snap) => snap,
+            Err(err) => {
+              log::warn!("sync_loop refresh local_install failed: {err}");
+              None
+            }
+          };
           if let Some(ref snap) = snap_opt {
             seed_cache.observe_snapshot(snap);
           }
@@ -468,12 +508,22 @@ fn spawn_topo_sync_loops_inner<
             )
             .await
           {
-            remote_backoff.reset();
-            remote_next_poll_at = None;
-            snap_opt = apply_ctx
+            match apply_ctx
               .apply_sync_payload(&mut seed_cache, core_idx, *payload, false)
               .await
-              .or_else(|| snap_opt.or_else(|| Some(client.topo_snapshot())));
+            {
+              Ok(applied) => {
+                remote_backoff.reset();
+                remote_next_poll_at = None;
+                snap_opt = applied.or_else(|| snap_opt.or_else(|| Some(client.topo_snapshot())));
+              }
+              Err(err) => {
+                log::warn!("sync_loop refresh apply_sync_payload failed: {err}");
+                seed_cursor = seed_cursor.wrapping_add(1);
+                remote_next_poll_at = Some(Instant::now() + remote_backoff.next_delay());
+                snap_opt = snap_opt.or_else(|| Some(client.topo_snapshot()));
+              }
+            }
           }
           if peer_pool_needs_sync(&client, self_node, &tracked)
             || tracked.borrow().has_reconnect_pending()
@@ -485,14 +535,39 @@ fn spawn_topo_sync_loops_inner<
           client.finish_topo_refresh_snapshot(req_id, snap_opt);
         }
         StepAction::Payload(from_remote, payload) => {
-          if from_remote {
-            remote_backoff.reset();
-            remote_next_poll_at = None;
-          }
-          if !matches!(&*payload, TopoSyncPayload::Unchanged { .. }) {
-            let _ = apply_ctx
+          if matches!(&*payload, TopoSyncPayload::Unchanged { .. }) {
+            if from_remote {
+              remote_backoff.reset();
+              remote_next_poll_at = None;
+            }
+          } else {
+            match apply_ctx
               .apply_sync_payload(&mut seed_cache, core_idx, *payload, !from_remote)
-              .await;
+              .await
+            {
+              Ok(res) => {
+                if from_remote {
+                  remote_backoff.reset();
+                  remote_next_poll_at = None;
+                }
+                if res.is_none() {
+                  log::debug!(
+                    "sync_loop ignored stale/empty payload (from_remote={from_remote}, cur_ver={})",
+                    client.topo_ver()
+                  );
+                }
+              }
+              Err(err) => {
+                log::warn!(
+                  "sync_loop apply_sync_payload failed (from_remote={from_remote}, cur_ver={}): {err}",
+                  client.topo_ver()
+                );
+                if from_remote {
+                  seed_cursor = seed_cursor.wrapping_add(1);
+                  remote_next_poll_at = Some(Instant::now() + remote_backoff.next_delay());
+                }
+              }
+            }
           }
         }
         StepAction::RemoteFailed => {

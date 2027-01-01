@@ -8,11 +8,12 @@ use core::{
   ptr::{null_mut, read_unaligned},
 };
 
-use anydb_plugin_core::{SqlArray, SqlArrayRef};
+use anydb_plugin_core::{SQLSTATE_DATA_EXCEPTION, SqlArray, SqlArrayRef};
 use anydb_spi_type::{ArrayRef, OwnedArray, OwnedDatum, SqlType};
 
 use crate::{
   abi_type::{PgDatum, PgOid},
+  err_table::PgDiag,
   error::{AbiError, Result},
   oid_map::{Oid, OidMap},
   varlena::{owned_to_pg_datum, pg_datum_to_owned},
@@ -152,24 +153,20 @@ pub fn pg_array_from_view(arr: ArrayRef<'_>) -> Result<*mut c_void> {
       null_li.push(true);
     }
   }
+  let nelems = c_int::try_from(len)
+    .map_err(|_| AbiError::Memory(String::from("array length exceeds c_int::MAX")))?;
   // SAFETY: Passes valid temporary arrays of datums and null flags to the internal builder.
-  let arr = unsafe {
+  unsafe {
     build::construct_array_inner(&build::ArraySpec {
       elems: datum_li.as_ptr(),
       nulls: null_li.as_ptr(),
-      nelems: len as c_int,
+      nelems,
       elmtype: elem_oid,
       elmlen,
       elmbyval,
       elmalign,
     })
-  };
-  if arr.is_null() {
-    return Err(AbiError::UnsupportedType(String::from(
-      "array allocation exceeded PostgreSQL MaxAllocSize",
-    )));
   }
-  Ok(arr)
 }
 
 /// Converts a PostgreSQL `ArrayType*` pointer into [`OwnedArray`].
@@ -178,17 +175,33 @@ pub fn pg_array_from_view(arr: ArrayRef<'_>) -> Result<*mut c_void> {
 /// `ptr` must point to a valid PG `ArrayType`.
 pub unsafe fn owned_from_pg_array(ptr: *const c_void) -> Result<OwnedArray> {
   if ptr.is_null() {
-    return Ok(SqlArray::empty(SqlType::Text));
+    return SqlArray::try_empty(SqlType::Text)
+      .map_err(|e| AbiError::UnsupportedType(e.to_string()));
   }
   // SAFETY: Reads fixed PG `ArrayType` header.
   let hdr = unsafe { read_unaligned(ptr.cast::<PgArrayHeader>()) };
   let elem_oid = hdr.elemtype;
   let elem_ty = OidMap::from_oid(Oid(elem_oid))
     .ok_or_else(|| AbiError::UnsupportedType(format!("unknown array element OID {elem_oid}")))?;
-  if hdr.ndim <= 0 {
-    return Ok(SqlArray::empty(elem_ty));
+  if hdr.ndim < 0 {
+    return Err(AbiError::PgError(Box::new(PgDiag::new(
+      SQLSTATE_DATA_EXCEPTION,
+      format!("corrupt PG ArrayType: negative ndim {}", hdr.ndim),
+    ))));
   }
   let (elmlen, elmbyval, elmalign) = builtin_elem_layout(elem_oid)?;
+  if hdr.ndim == 0 {
+    if hdr.dataoffset != 0 {
+      return Err(AbiError::PgError(Box::new(PgDiag::new(
+        SQLSTATE_DATA_EXCEPTION,
+        format!(
+          "corrupt PG ArrayType: zero-dimensional array has non-zero dataoffset {}",
+          hdr.dataoffset
+        ),
+      ))));
+    }
+    return SqlArray::try_empty(elem_ty).map_err(|e| AbiError::UnsupportedType(e.to_string()));
+  }
   let mut elems_ptr: *mut PgDatum = null_mut();
   let mut nulls_ptr: *mut bool = null_mut();
   let mut nelems: c_int = 0;
@@ -203,10 +216,24 @@ pub unsafe fn owned_from_pg_array(ptr: *const c_void) -> Result<OwnedArray> {
     nelemsp: &raw mut nelems,
   };
   // SAFETY: Extracts flat element arrays using `deconstruct_array_impl`.
-  unsafe { scan::deconstruct_array_impl(&req) };
-  let count = usize::try_from(nelems).unwrap_or(0);
-  if count == 0 || elems_ptr.is_null() {
-    return Ok(SqlArray::empty(elem_ty));
+  unsafe { scan::deconstruct_array_impl(&req) }?;
+  let Ok(count) = usize::try_from(nelems) else {
+    return Err(AbiError::PgError(Box::new(PgDiag::new(
+      SQLSTATE_DATA_EXCEPTION,
+      format!("corrupt PG ArrayType: negative element count {nelems}"),
+    ))));
+  };
+  if count == 0 {
+    return Err(AbiError::PgError(Box::new(PgDiag::new(
+      SQLSTATE_DATA_EXCEPTION,
+      String::from("corrupt PG ArrayType: non-zero ndim produced zero elements"),
+    ))));
+  }
+  if elems_ptr.is_null() {
+    return Err(AbiError::PgError(Box::new(PgDiag::new(
+      SQLSTATE_DATA_EXCEPTION,
+      String::from("corrupt PG ArrayType: null element buffer for non-empty array"),
+    ))));
   }
   let mut owned_li = Vec::with_capacity(count);
   for i in 0..count {

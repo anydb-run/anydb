@@ -39,7 +39,7 @@ use {
     DriverErr as SpiDriverErr, DriverResult as SpiDriverResult, ProposalTicket, Slot as SpiSlot,
     ValueKey as SpiValueKey,
   },
-  anydb_spi_type::{NodeEndpointSet, NodeId as SpiNodeId},
+  anydb_spi_type::NodeId as SpiNodeId,
   hio::PlatDriver,
   hio_chan::{MAsyncTx, mpmc},
   hio_ctrl::ExpBackoff,

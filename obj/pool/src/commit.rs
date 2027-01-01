@@ -137,6 +137,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     abandoned_inflight: bool,
     write_err: PoolErr,
   ) -> PoolErr {
+    gc_guard.cancel_tail();
     let handoff = gc_guard.to_handoff(GcHandoffKind::unpublished(abandoned_inflight));
     if handoff.chunk_cnt == 0 {
       gc_guard.disarm();
@@ -316,6 +317,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     cause: &ObjErr,
     gc_guard: &mut UnpublishedExtentGuard,
   ) -> PoolResult<()> {
+    gc_guard.cancel_tail();
     if orphan_ref.chunk_cnt == 0 {
       gc_guard.disarm();
       return Ok(());
@@ -400,6 +402,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         Ok(base) => base,
         Err(err) => {
           drop(key_guard);
+          gc_guard.cancel_tail();
           if new_chunk_cnt > 0 {
             let orphan = PersistedGcHandoff::from_loc(
               GcHandoffKind::unpublished(abandoned_inflight),
@@ -441,6 +444,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       && let Err(err) = self.persist_gc_handoff(key, handoff).await
     {
       drop(key_guard);
+      gc_guard.cancel_tail();
       if new_chunk_cnt > 0 {
         let orphan = PersistedGcHandoff::from_loc(
           GcHandoffKind::unpublished(abandoned_inflight),

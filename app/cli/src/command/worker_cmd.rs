@@ -71,5 +71,9 @@ async fn deploy<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) ->
       Some(reply.etag),
     ]],
   );
-  write_set(out, cfg.format, &set)
+  write_set(out, cfg.format, &set)?;
+  if !reply.ok {
+    return Err(client.failed_reply(&resp, "worker deploy"));
+  }
+  Ok(())
 }

@@ -237,15 +237,11 @@ impl<T: KvTxn> KvRelScan<'_, T> {
         };
         if self.reverse {
           self.end = last_key.to_vec();
-          if self.end <= self.start {
-            self.has_more = false;
-          }
+          self.has_more = self.end > self.start;
         } else {
           self.start = last_key.to_vec();
           self.start.push(0);
-          if !self.end.is_empty() && self.start >= self.end {
-            self.has_more = false;
-          }
+          self.has_more = self.end.is_empty() || self.start < self.end;
         }
       }
     }
@@ -288,14 +284,8 @@ impl<T: KvTxn> RelScan for KvRelScan<'_, T> {
             batch_pushed += 1;
             written += 1;
           }
-          Err(RowBatchPushErr::BatchFull) => {
-            paused = true;
-            break;
-          }
-          Err(RowBatchPushErr::RowTooLarge) => {
-            if written == 0 {
-              return Err(RelErr::RowTooLarge);
-            }
+          Err(RowBatchPushErr::RowTooLarge) if written == 0 => return Err(RelErr::RowTooLarge),
+          Err(RowBatchPushErr::BatchFull | RowBatchPushErr::RowTooLarge) => {
             paused = true;
             break;
           }
@@ -407,6 +397,17 @@ impl<S: KvStore> Target<'_, S> {
     }
   }
 
+  async fn batch_get(&mut self, keys: &[&[u8]]) -> RelResult<Vec<Option<Vec<u8>>>> {
+    match self {
+      Self::Kv { txn, deadline, .. } => Ok(txn.batch_get(keys, *deadline).await?),
+      Self::Sql(txn) => txn
+        .system_view()
+        .batch_get_slices(keys)
+        .await
+        .map_err(rel_error),
+    }
+  }
+
   fn stage(
     &mut self,
     meta: &TableMeta,
@@ -426,14 +427,10 @@ impl<S: KvStore> Target<'_, S> {
         Ok(())
       }
       Self::Sql(txn) => {
-        txn.stage_system(key.as_slice(), value).map_err(rel_error)?;
+        let k = key.as_slice();
+        txn.stage_system(k, value).map_err(rel_error)?;
         txn
-          .note_system_rel_write(
-            meta.is_colocated(),
-            shard.as_slice(),
-            meta.table_id,
-            key.as_slice(),
-          )
+          .note_system_rel_write(meta.is_colocated(), shard.as_slice(), meta.table_id, k)
           .map_err(rel_error)
       }
     }
@@ -517,44 +514,52 @@ impl IndexScratch {
     row: RowBytes<'_>,
     mode: PutMode,
   ) -> RelResult<()> {
-    let table = meta.table_id;
-    let rkey = row_key(meta.is_colocated(), shard.as_slice(), table, row.handle)?;
-    let old = target.get(rkey.as_slice()).await?;
-    match (mode, &old) {
-      (PutMode::Insert, Some(_)) => {
-        return Err(RelErr::AlreadyExists(
-          format!("row handle already exists in table {table}").into(),
-        ));
-      }
-      (PutMode::Update, None) => {
-        return Err(RelErr::NotFound(
-          format!("row handle missing in table {table}").into(),
-        ));
-      }
-      _ => {}
-    }
-    // Validate the stored row before probing new unique keys. A collision
-    // must not mask corruption, and neither error may stage an index delete.
-    let deletes = match old {
-      Some(old) => self.prepare_old_index_deletes(meta, shard.as_slice(), row.handle, &old)?,
-      None => SmallVec::new(),
-    };
+    let (coloc, table, s) = (meta.is_colocated(), meta.table_id, shard.as_slice());
+    let rkey = row_key(coloc, s, table, row.handle)?;
     let mut probes: UniqueProbeLi = SmallVec::new();
     let mut entries: IndexStageLi = SmallVec::new();
-    let ctx = IndexKeyCtx::new(meta, shard.as_slice(), row.handle);
+    let ctx = IndexKeyCtx::new(meta, s, row.handle);
     self.collect_index_keys(meta, ctx, row.val, false, |idx, entry_key, is_unique| {
       if is_unique {
         probes.push((idx.index_id, entries.len()));
       }
       entries.push((entry_key, is_unique));
     })?;
-    for (idx_id, entry_idx) in probes {
-      let Some((ukey, _)) = entries.get(entry_idx) else {
-        continue;
-      };
-      if let Some(existing) = target.get(ukey.as_slice()).await?
-        && existing.as_slice() != row.handle
-      {
+    let mut batch_vals = Vec::new();
+    let old = if probes.is_empty() {
+      target.get(rkey.as_slice()).await?
+    } else {
+      let mut probe_keys: SmallVec<[&[u8]; 5]> = SmallVec::with_capacity(1 + probes.len());
+      probe_keys.push(rkey.as_slice());
+      for &(_, idx) in &probes {
+        if let Some((ukey, _)) = entries.get(idx) {
+          probe_keys.push(ukey.as_slice());
+        }
+      }
+      batch_vals = target.batch_get(&probe_keys).await?;
+      if batch_vals.len() != probe_keys.len() {
+        return Err(RelErr::Internal(Box::from("batch_get length mismatch")));
+      }
+      batch_vals.first_mut().and_then(Option::take)
+    };
+    if mode == PutMode::Insert && old.is_some() {
+      return Err(RelErr::AlreadyExists(
+        format!("row handle already exists in table {table}").into(),
+      ));
+    }
+    if mode == PutMode::Update && old.is_none() {
+      return Err(RelErr::NotFound(
+        format!("row handle missing in table {table}").into(),
+      ));
+    }
+    // Validate the stored row before probing new unique keys. A collision
+    // must not mask corruption, and neither error may stage an index delete.
+    let deletes = match old {
+      Some(old) => self.prepare_old_index_deletes(meta, s, row.handle, &old)?,
+      None => SmallVec::new(),
+    };
+    for (&(idx_id, _), existing) in probes.iter().zip(batch_vals.iter().skip(1)) {
+      if existing.as_deref().is_some_and(|h| h != row.handle) {
         return Err(RelErr::UniqueViolation { index: idx_id });
       }
     }
@@ -562,12 +567,8 @@ impl IndexScratch {
       target.stage(meta, shard, key, None)?;
     }
     for (key, unique) in entries {
-      target.stage(
-        meta,
-        shard,
-        key,
-        Some(if unique { row.handle } else { &[] }),
-      )?;
+      let val = if unique { row.handle } else { &[] };
+      target.stage(meta, shard, key, Some(val))?;
     }
     target.stage(meta, shard, rkey, Some(row.val))
   }

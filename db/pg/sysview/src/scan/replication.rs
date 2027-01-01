@@ -116,6 +116,15 @@ pub(super) fn depend_row_li<S: MetaSource>(
     let mut scope_oid_map: Option<Rc<DerivedOidMap>> = None;
     let mut table_index = 0;
     while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
+      let has_key_constraint = table
+        .meta
+        .constraint_li
+        .iter()
+        .any(|c| matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique));
+      if !has_key_constraint {
+        table_index += 1;
+        continue;
+      }
       let oid_ref = if missing_pk_constraint(&table).is_some() {
         scope_oid_map.get_or_insert_with(|| cached_db_oid_map(ctx, source, scope.org, scope.db));
         scope_oid_map.as_deref().unwrap_or(&empty)

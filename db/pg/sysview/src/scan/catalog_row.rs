@@ -50,51 +50,66 @@ pub(super) fn spec_attribute_row_li(spec: &RelationSpec) -> Vec<Row> {
     .collect()
 }
 
+/// Synthesizes a virtual primary-key index entry when `table.meta.index_li` omits it.
+pub(crate) fn synthesized_pk_index(
+  table: &TableSnapshot,
+  oid_map: &DerivedOidMap,
+) -> Option<IndexMeta> {
+  let pk = missing_pk_constraint(table)?;
+  let pk_oid = oid_map
+    .pk_index(table.meta.org_id, table.meta.db_id, table.meta.pg_oid)
+    .unwrap_or(0);
+  let mut idx = IndexMeta::new(
+    IndexId::new(u64::from(pk_oid)),
+    pk.name.as_str(),
+    pk_oid,
+    pk.col_li.clone(),
+  );
+  idx.unique = true;
+  Some(idx)
+}
+
+/// Whether `index` backs the primary-key constraint of `table`.
+pub(super) fn is_pk_index(table: &TableMeta, index: &IndexMeta) -> bool {
+  table
+    .constraint_li
+    .iter()
+    .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
+    .is_some_and(|pk| index.name.as_str() == pk.name.as_str())
+}
+
 /// Indexes exposed for a table, synthesizing a virtual PK index entry if `index_li` omits it.
 pub(crate) fn effective_index_li(
   table: &TableSnapshot,
   oid_map: &DerivedOidMap,
 ) -> Vec<(IndexMeta, bool)> {
-  let pk = table
+  let pk_name = table
     .meta
     .constraint_li
     .iter()
-    .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey);
+    .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
+    .map(|pk| pk.name.as_str());
   // The primary-key index shares the constraint name. A separate unique index
   // over the same columns is a distinct relation in PostgreSQL and must not be
   // mistaken for the primary key.
-  let matches_pk = |idx: &IndexMeta| pk.is_some_and(|pk| idx.name.as_str() == pk.name.as_str());
   let mut out: Vec<(IndexMeta, bool)> = table
     .meta
     .index_li
     .iter()
-    .map(|idx| (idx.clone(), matches_pk(idx)))
+    .map(|idx| (idx.clone(), pk_name == Some(idx.name.as_str())))
     .collect();
-  if let Some(pk) = pk
-    && !out.iter().any(|(_, is_pk)| *is_pk)
-  {
-    let pk_oid = oid_map
-      .pk_index(table.meta.org_id, table.meta.db_id, table.meta.pg_oid)
-      .unwrap_or(0);
-    let mut idx = IndexMeta::new(
-      IndexId::new(u64::from(pk_oid)),
-      pk.name.as_str(),
-      pk_oid,
-      pk.col_li.clone(),
-    );
-    idx.unique = true;
+  if let Some(idx) = synthesized_pk_index(table, oid_map) {
     out.push((idx, true));
   }
   out
 }
 
-pub(super) fn index_row(
-  table: &TableSnapshot,
+pub(super) fn index_row_entry(
+  table: &TableMeta,
+  index: &IndexMeta,
+  is_primary: bool,
   inner: usize,
-  oid_map: &DerivedOidMap,
-) -> Option<(Row, usize)> {
-  let idx_li = effective_index_li(table, oid_map);
-  let (index, is_primary) = idx_li.get(inner)?;
+) -> Result<(Row, usize)> {
   let key_cnt = index.key_col_li.len();
   // `indkey`, `indcollation`, `indclass` and `indoption` are zero-based
   // catalog vectors; emitting real array datums lets `unnest` and
@@ -107,37 +122,35 @@ pub(super) fn index_row(
         .iter()
         .chain(index.include_col_li.iter())
         .map(|col| col.get()),
-    ),
-  );
+    )?,
+  )?;
   let indcollation = build_vector(
     SqlType::Oid,
     (0..key_cnt).map(|_| OwnedDatum::Oid(0)).collect(),
-  );
+  )?;
   let indclass = build_vector(
     SqlType::Oid,
     (0..key_cnt).map(|_| OwnedDatum::Oid(0)).collect(),
-  );
+  )?;
   let indoption = build_vector(
     SqlType::Int2,
     (0..key_cnt).map(|_| OwnedDatum::Int2(0)).collect(),
-  );
-  // The binder records a partial-index predicate as its source SQL bytes;
-  // both stored forms render through `index_expr_text`, and a byte string
-  // in neither form has no predicate text to report.
-  let indpred = index
-    .pred_raw
-    .as_deref()
-    .and_then(|raw| index_expr_text(&table.meta, raw).ok())
-    .map_or(OwnedDatum::Null, datum::text);
-  Some((
+  )?;
+  // Both stored predicate forms render through `index_expr_text`; corrupt
+  // predicate bytes fail closed instead of collapsing to NULL.
+  let indpred = match index.pred_raw.as_deref() {
+    Some(raw) => datum::text(index_expr_text(table, raw)?),
+    None => OwnedDatum::Null,
+  };
+  Ok((
     vec![
       datum::oid(index.pg_oid),
-      datum::oid(table.meta.pg_oid),
+      datum::oid(table.pg_oid),
       datum::int((index.key_col_li.len() + index.include_col_li.len()) as i64),
       datum::int(index.key_col_li.len() as i64),
       datum::boolean(index.unique),
       datum::boolean(index.nulls_not_distinct),
-      datum::boolean(*is_primary),
+      datum::boolean(is_primary),
       datum::boolean(false),
       datum::boolean(true),
       datum::boolean(false),
@@ -157,24 +170,36 @@ pub(super) fn index_row(
   ))
 }
 
+pub(super) fn index_row(
+  table: &TableMeta,
+  index_li: &[(IndexMeta, bool)],
+  inner: usize,
+) -> Result<Option<(Row, usize)>> {
+  let Some((index, is_primary)) = index_li.get(inner) else {
+    return Ok(None);
+  };
+  index_row_entry(table, index, *is_primary, inner).map(Some)
+}
+
 pub(super) fn constraint_row<S: MetaSource>(
-  source: &S,
-  scope: Scope,
+  row_ctx: &TableRowCtx<'_, S>,
   table: &TableSnapshot,
   inner: usize,
-  oid_map: &DerivedOidMap,
-) -> Option<(Row, usize)> {
-  let constraint = table.meta.constraint_li.get(inner)?;
+) -> Result<Option<(Row, usize)>> {
+  let Some(constraint) = table.meta.constraint_li.get(inner) else {
+    return Ok(None);
+  };
   // `conkey`/`confkey` are real `int2[]` datums so array functions and the
   // wire encoder both observe the declared type.
-  let col_value = int2_array_datum(&constraint.col_li);
+  let col_value = int2_array_datum(&constraint.col_li)?;
   let fk = table
     .meta
     .foreign_key_li
     .iter()
     .find(|key| key.pg_oid == constraint.pg_oid.get());
   let parent_oid = fk.and_then(|key| key.parent_oid);
-  let referenced = fk.and_then(|key| fk_parent(source, scope, table, key));
+  let referenced =
+    fk.and_then(|key| fk_parent(row_ctx.ctx, row_ctx.source, row_ctx.scope, table, key));
   let conindid = if matches!(
     constraint.kind,
     ConstraintKind::PrimaryKey | ConstraintKind::Unique
@@ -187,12 +212,16 @@ pub(super) fn constraint_row<S: MetaSource>(
       .map(|idx| idx.pg_oid)
       .or_else(|| {
         (constraint.kind == ConstraintKind::PrimaryKey)
-          .then(|| oid_map.pk_index(table.meta.org_id, table.meta.db_id, table.meta.pg_oid))
+          .then(|| {
+            row_ctx
+              .oid_map
+              .pk_index(table.meta.org_id, table.meta.db_id, table.meta.pg_oid)
+          })
           .flatten()
       })
       .unwrap_or(0)
   } else if constraint.kind == ConstraintKind::ForeignKey {
-    match source.fk_conindid(
+    match row_ctx.source.fk_conindid(
       table.meta.org_id,
       table.meta.db_id,
       table.meta.table_id,
@@ -204,7 +233,7 @@ pub(super) fn constraint_row<S: MetaSource>(
         } else if is_pk {
           referenced
             .as_ref()
-            .map_or(0, |parent| fk_pk_index_oid(parent, oid_map))
+            .map_or(0, |parent| fk_pk_index_oid(parent, row_ctx.oid_map))
         } else {
           0
         }
@@ -218,7 +247,10 @@ pub(super) fn constraint_row<S: MetaSource>(
     (key.deferrable, key.initially_deferred)
   });
   let confrelid = referenced.as_ref().map_or(0, |parent| parent.meta.pg_oid);
-  let confkey_value = fk.map_or(OwnedDatum::Null, |key| int2_array_datum(&key.ref_col_li));
+  let confkey_value = match fk {
+    Some(key) => int2_array_datum(&key.ref_col_li)?,
+    None => OwnedDatum::Null,
+  };
   let confupdtype = fk.map_or(FkAction::NoAction, |fk| fk.on_update).as_char();
   let confdeltype = fk.map_or(FkAction::NoAction, |fk| fk.on_delete).as_char();
   let confmatchtype = fk_match_char(fk.map_or(FkMatch::Simple, |fk| fk.match_type));
@@ -226,7 +258,7 @@ pub(super) fn constraint_row<S: MetaSource>(
     .expr_raw
     .as_deref()
     .map(|raw| String::from_utf8_lossy(raw).into_owned());
-  Some((
+  Ok(Some((
     vec![
       datum::oid(constraint.pg_oid.get()),
       datum::text(constraint.name.as_str()),
@@ -266,7 +298,7 @@ pub(super) fn constraint_row<S: MetaSource>(
       datum::int(0),
     ],
     inner + 1,
-  ))
+  )))
 }
 
 /// OID of the referenced primary-key index reported for one foreign key.
@@ -275,9 +307,13 @@ pub(super) fn constraint_row<S: MetaSource>(
 /// key without a materialized index uses the derived primary-key index OID;
 /// both paths resolve through the same effective index list as `pg_index`.
 fn fk_pk_index_oid(parent: &TableSnapshot, oid_map: &DerivedOidMap) -> u32 {
-  effective_index_li(parent, oid_map)
-    .into_iter()
-    .find_map(|(index, is_primary)| is_primary.then_some(index.pg_oid))
+  parent
+    .meta
+    .index_li
+    .iter()
+    .find(|index| is_pk_index(&parent.meta, index))
+    .map(|index| index.pg_oid)
+    .or_else(|| synthesized_pk_index(parent, oid_map).map(|index| index.pg_oid))
     .unwrap_or(0)
 }
 
@@ -291,6 +327,7 @@ fn fk_match_char(kind: FkMatch) -> char {
 }
 
 pub(super) fn fk_parent<S: MetaSource>(
+  ctx: &SysContext,
   source: &S,
   scope: Scope,
   table: &TableSnapshot,
@@ -307,47 +344,50 @@ pub(super) fn fk_parent<S: MetaSource>(
   if by_name.is_some() {
     return by_name;
   }
-  // A renamed referenced relation has a stale stored name; resolve it by the
-  // referenced object id instead of by name.
-  let count = source.table_count(scope.org, scope.db);
-  (0..count).find_map(|index| {
-    let slot = usize::try_from(index).ok()?;
-    source
-      .table_at(scope.org, scope.db, slot)
-      .filter(|parent| parent.meta.table_id == key.ref_table_id)
-  })
+  // A renamed referenced relation has a stale stored name; resolve it via
+  // the cached `table_id -> pg_oid` map in O(1) instead of rescanning tables.
+  let table_oid_map = cached_db_table_oid_map(ctx, source, scope.org, scope.db);
+  let pg_oid = table_oid_map.get(&key.ref_table_id.get()).copied()?;
+  source
+    .table_by_oid(scope.org, scope.db, pg_oid)
+    .filter(|parent| parent.meta.table_id == key.ref_table_id)
 }
 
 /// Builds one `int2[]` datum from column ids.
-fn int2_array_datum(col_li: &[ColId]) -> OwnedDatum {
-  let item_li: Vec<OwnedDatum> = int2_item_li(col_li.iter().map(|col| col.get()));
-  SqlArray::from_owned_slice(SqlType::Int2, &item_li).map_or(OwnedDatum::Null, OwnedDatum::Array)
+fn int2_array_datum(col_li: &[ColId]) -> Result<OwnedDatum> {
+  let item_li = int2_item_li(col_li.iter().map(|col| col.get()))?;
+  Ok(OwnedDatum::Array(SqlArray::from_owned_slice(
+    SqlType::Int2,
+    &item_li,
+  )?))
 }
 
 /// Converts raw column ids into `int2` array items.
 ///
 /// A PostgreSQL relation cannot exceed 1600 columns, so every catalog column
 /// id is an `int2` attribute number.
-fn int2_item_li(value_li: impl Iterator<Item = u32>) -> Vec<OwnedDatum> {
+fn int2_item_li(value_li: impl Iterator<Item = u32>) -> Result<Vec<OwnedDatum>> {
   value_li
-    .map(|value| OwnedDatum::Int2(value as i16))
+    .map(|value| {
+      i16::try_from(value)
+        .map(OwnedDatum::Int2)
+        .map_err(|_| Error::Base(anydb_base::Error::NumericOutOfRange("int2")))
+    })
     .collect()
 }
 
 /// Builds one zero-based catalog vector, matching `int2vector`/`oidvector`.
-pub(super) fn build_vector(elem_ty: SqlType, item_li: Vec<OwnedDatum>) -> OwnedDatum {
-  let Ok(len) = i32::try_from(item_li.len()) else {
-    return OwnedDatum::Null;
-  };
-  let Ok(mut builder) = SqlArrayBuilder::with_dim_li(elem_ty, &[len], &[0], false, 0) else {
-    return OwnedDatum::Null;
-  };
+pub(super) fn build_vector(elem_ty: SqlType, item_li: Vec<OwnedDatum>) -> Result<OwnedDatum> {
+  let len = i32::try_from(item_li.len()).map_err(|_| {
+    Error::Base(anydb_base::Error::LimitExceeded(
+      "vector element count overflow",
+    ))
+  })?;
+  let mut builder = SqlArrayBuilder::with_dim_li(elem_ty, &[len], &[0], false, 0)?;
   for item in item_li {
-    if builder.push_datum(item.as_datum()).is_err() {
-      return OwnedDatum::Null;
-    }
+    builder.push_datum(item.as_datum())?;
   }
-  builder.finish().map_or(OwnedDatum::Null, OwnedDatum::Array)
+  Ok(OwnedDatum::Array(builder.finish()?))
 }
 
 pub(super) fn attrdef_row(

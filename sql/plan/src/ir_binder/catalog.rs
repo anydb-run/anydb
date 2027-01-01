@@ -7,7 +7,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
   pub(super) fn scan_table(&mut self, table: &TableSnapshot) -> Result<PlanId> {
     table.meta.pk_col_li()?;
     let col_start = self.plan.mark_col_ref();
-    for col in table.active_col_li().chain(hidden_pk_col_li::<D>(table)) {
+    for col in table.active_col_li().chain(hidden_pk_col_li::<D>(table)?) {
       self.plan.push_col_ref(col.col_id)?;
     }
     let col_li = self.plan.col_range_tail(col_start)?;
@@ -16,7 +16,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
       col_li,
-      key_slot: primary_key_slot(table),
+      key_slot: try_primary_key_slot(table)?,
       sys_col_li: system_col_li::<D>(table),
       filter: None,
       tier_policy: table.meta.tier_policy,

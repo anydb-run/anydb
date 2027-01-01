@@ -9,7 +9,8 @@ use core::time::Duration;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
-  env, fs,
+  env::{self, VarError},
+  fs,
   io::{self, Read},
   path::Path,
 };
@@ -154,6 +155,16 @@ impl AdminClient {
     Err(Error::Admin(format!("{message}{suffix}")))
   }
 
+  /// Returns a redacted error for a 2xx JSON reply whose `ok` field is `false`.
+  pub fn failed_reply(&self, resp: &HttpResponse, operation: &str) -> Error {
+    let detail = self.redact(&error_detail(&resp.body));
+    if detail.is_empty() {
+      Error::Admin(format!("{operation} failed"))
+    } else {
+      Error::Admin(format!("{operation} failed: {detail}"))
+    }
+  }
+
   /// Replaces any accidental echo of the bearer token in server text.
   fn redact(&self, text: &str) -> String {
     text.replace(&self.token, "[redacted]")
@@ -185,14 +196,26 @@ fn malformed_token() -> Error {
   Error::Invalid(String::from("adb1 API token is malformed"))
 }
 
+/// Reads an environment variable, failing explicitly on invalid UTF-8 without
+/// exposing the raw bytes.
+fn read_env_var(name: &str) -> Result<Option<String>> {
+  match env::var(name) {
+    Ok(value) => Ok(Some(value)),
+    Err(VarError::NotPresent) => Ok(None),
+    Err(VarError::NotUnicode(_)) => Err(Error::Invalid(format!("{name} contains invalid UTF-8"))),
+  }
+}
+
 /// Resolves the management endpoint from arguments, environment, or default.
 fn resolve_addr(matches: &ArgMatches) -> Result<(String, u16)> {
-  let raw = matches
-    .get_one::<String>("admin-addr")
-    .cloned()
-    .or_else(|| env::var(ADMIN_ADDR_ENV).ok())
-    .filter(|value| !value.trim().is_empty())
-    .unwrap_or_else(|| String::from(DEFAULT_ADMIN_ADDR));
+  let raw = match matches.get_one::<String>("admin-addr").cloned() {
+    Some(value) if !value.trim().is_empty() => value,
+    Some(_) => String::from(DEFAULT_ADMIN_ADDR),
+    None => match read_env_var(ADMIN_ADDR_ENV)? {
+      Some(value) if !value.trim().is_empty() => value,
+      _ => String::from(DEFAULT_ADMIN_ADDR),
+    },
+  };
   parse_addr(&raw)
 }
 
@@ -226,7 +249,12 @@ fn parse_addr(raw: &str) -> Result<(String, u16)> {
 
 /// Resolves the API token from the process environment when no flag is given.
 pub fn resolve_token(matches: &ArgMatches) -> Result<String> {
-  let env_value = env::var(TOKEN_ENV).ok();
+  let env_value =
+    if matches.get_flag("token-stdin") || matches.get_one::<String>("token-file").is_some() {
+      None
+    } else {
+      read_env_var(TOKEN_ENV)?
+    };
   resolve_token_with_env(matches, env_value.as_deref())
 }
 

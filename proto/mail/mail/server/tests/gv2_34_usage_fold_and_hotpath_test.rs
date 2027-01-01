@@ -511,7 +511,9 @@ fn hotpath_settlement_resolves_once_and_caches_with_zero_extra_kv_txns() {
       .expect("bind");
 
     let _ = kv.take_stats();
-    let resolved = resolve_quota_group_id(&plane, tid, dom.domain_id, Some(acct.account_id)).await;
+    let resolved = resolve_quota_group_id(&plane, tid, dom.domain_id, Some(acct.account_id))
+      .await
+      .expect("resolve quota group");
     assert_eq!(resolved, grp.group_id);
     assert_eq!(kv.take_stats().begin_cnt, 1);
 

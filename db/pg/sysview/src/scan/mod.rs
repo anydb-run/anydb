@@ -34,7 +34,10 @@ use crate::{
   dict::{self, DictRowList, PROC_LI, type_by_oid},
   error::{Error, Result},
   guc::GucState,
-  oid::{DbOidCache, DerivedOidMap, cached_db_oid_map, missing_pk_constraint},
+  oid::{
+    DbOidCache, DbTableIdCache, DerivedOidMap, cached_db_oid_map, cached_db_table_oid_map,
+    missing_pk_constraint,
+  },
   relation::{
     ANYDB_SCHEMA, ANYDB_SCHEMA_ID, BillingKind, CRON_SCHEMA, CRON_SCHEMA_ID, CatalogKind, DictKind,
     FIRST_NORMAL_OBJECT_ID, INFORMATION_SCHEMA, InfoKind, PG_CATALOG, RELATION_LI, RelKind,
@@ -103,6 +106,8 @@ pub struct SysContext {
   pub listening_channel_li: Vec<String>,
   /// Derived-OID maps cached per `(org_id, db_id)` and catalog epoch.
   pub(crate) oid_cache: RefCell<DbOidCache>,
+  /// `table_id -> table pg_oid` maps cached per `(org_id, db_id)` and catalog epoch.
+  pub(crate) table_id_cache: RefCell<DbTableIdCache>,
 }
 
 impl SysContext {
@@ -169,6 +174,7 @@ impl SysContext {
       role_member_li: Vec::new(),
       listening_channel_li: Vec::new(),
       oid_cache: RefCell::new(HashMap::default()),
+      table_id_cache: RefCell::new(HashMap::default()),
     }
   }
 
@@ -423,6 +429,25 @@ pub(crate) struct BillingCursor {
   pub(crate) scope_set: HashSet<(u64, u64)>,
 }
 
+/// Cached per-table scan state avoiding redundant per-row index/schema/trigger rebuilds.
+#[derive(Debug, Clone)]
+pub(crate) struct TableRowState {
+  pub(crate) table: TableSnapshot,
+  pub(crate) schema: String,
+  pub(crate) index_li: Vec<(IndexMeta, bool)>,
+  pub(crate) triggers: Option<Vec<TriggerMeta>>,
+}
+
+/// Cursor of table-backed catalog scans (`pg_index`, `pg_constraint`, etc.).
+#[derive(Debug, Clone)]
+pub(crate) struct TableCursor {
+  pub(crate) kind: CatalogKind,
+  pub(crate) scope: usize,
+  pub(crate) index: usize,
+  pub(crate) inner: usize,
+  pub(crate) state: Option<Box<TableRowState>>,
+}
+
 /// Cursor of `pg_class` streaming relations on demand.
 #[derive(Debug, Clone)]
 pub(crate) struct ClassCursor {
@@ -465,14 +490,8 @@ enum State {
   Database { org_index: usize, db_index: usize },
   /// Schema enumeration.
   Schema { scope: usize, index: usize },
-  /// Table enumeration with an inner row index.
-  Table {
-    kind: CatalogKind,
-    scope: usize,
-    index: usize,
-    table: Option<Box<TableSnapshot>>,
-    inner: usize,
-  },
+  /// Table enumeration with an inner row index and per-table cached state.
+  Table(Box<TableCursor>),
   /// View enumeration.
   View {
     kind: CatalogKind,
@@ -652,19 +671,10 @@ impl State {
         cursor.scope = scope;
         Self::InfoRoleGrant(cursor)
       }
-      Self::Table {
-        kind,
-        index,
-        table,
-        inner,
-        ..
-      } => Self::Table {
-        kind,
-        scope,
-        index,
-        table,
-        inner,
-      },
+      Self::Table(mut cursor) => {
+        cursor.scope = scope;
+        Self::Table(cursor)
+      }
       Self::Info {
         kind,
         index,
@@ -726,7 +736,11 @@ use self::{
   info_row::*, oid_state::*, policy_row::*, replication::*, role_member::*, role_row::*,
   stream_billing::*, type_row::*,
 };
-pub(crate) use self::{catalog_row::effective_index_li, stream::owned_exec_error};
+pub(crate) use self::{
+  catalog_row::{effective_index_li, synthesized_pk_index},
+  oid_state::require_view_definition,
+  stream::owned_exec_error,
+};
 pub use self::{
   info_row::{billing_scan, count_row},
   stream::OwnedVirtualSysTableScan,

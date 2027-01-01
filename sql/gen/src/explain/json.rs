@@ -113,17 +113,18 @@ fn enter_json_node<'a, N: ExplainName, S: ExplainStat>(
     });
   }
   let index = id.index();
-  if active.get(index).copied().unwrap_or(false) {
+  let slot = active
+    .get_mut(index)
+    .ok_or(Error::InvalidPlanNode { id: id.0 })?;
+  if *slot {
     out.push_str("{ \"Node Type\": \"WorkTable Scan\" }");
     return Ok(());
   }
-  if let Some(slot) = active.get_mut(index) {
-    *slot = true;
-  }
-  let label = node_type(view.plan, id, view.stat_src.join_kind(id));
+  *slot = true;
+  let label = node_type(view.plan, id, view.stat_src.join_kind(id))?;
   out.push_str("{ \"Node Type\": ");
   write_escaped_json_str(label, out);
-  if let Some(name) = relation_of(view.plan, id, view.name_src) {
+  if let Some(name) = relation_of(view.plan, id, view.name_src)? {
     out.push_str(", \"Relation Name\": ");
     write_escaped_json_str(&name.name, out);
     out.push_str(", \"Schema\": ");
@@ -223,7 +224,7 @@ fn enter_json_node<'a, N: ExplainName, S: ExplainStat>(
     out.push_str(", \"ScanStats\": ");
     write_scan(scan, out);
   }
-  let mut child_li = child_iter(view.plan, id).peekable();
+  let mut child_li = child_iter(view.plan, id)?.peekable();
   if child_li.peek().is_some() {
     out.push_str(", \"Plans\": [");
     stack.push(ExplainJsonFrame {

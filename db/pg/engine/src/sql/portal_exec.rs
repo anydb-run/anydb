@@ -1,12 +1,6 @@
 //! Extended-query portal execution.
 
-use core::pin::pin;
-
-use anydb_base::{
-  DatabaseId, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_IO_ERROR, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-  SQLSTATE_SERIALIZATION_FAILURE,
-};
-use anydb_catalog::CancelReason;
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 
@@ -17,19 +11,8 @@ use super::{
 };
 use crate::{engine::OrgId, sql::dml_host::view_dml_describe_sql};
 
+mod ro_point;
 mod stream;
-
-fn is_retryable_ro_point_diag(d: &PgDiag) -> bool {
-  let m = &d.message;
-  matches!(
-    d.sqlstate,
-    SQLSTATE_SERIALIZATION_FAILURE | SQLSTATE_DEADLOCK_DETECTED
-  ) || (d.sqlstate == SQLSTATE_PROGRAM_LIMIT_EXCEEDED && m.contains("retry attempts exhausted"))
-    || (d.sqlstate == SQLSTATE_IO_ERROR
-      && (m.starts_with("region error:")
-        || m.starts_with("stale epoch:")
-        || m.starts_with("storage unavailable: unconfirmed read floor")))
-}
 
 /// Prepared metadata shared by fast and slow portal execution arms.
 struct PortalExecCtx<'a> {
@@ -63,8 +46,13 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     sql: &str,
     budget: TimeoutBudget,
   ) -> PgResult<()> {
-    let Ok(parsed) = parse(sql) else {
-      return Ok(());
+    let parsed = match parse(sql) {
+      Ok(parsed) => parsed,
+      Err(err) => {
+        return self
+          .abort_if_in_txn(Err(pg_error(SQLSTATE_SYNTAX_ERROR, err.to_string())))
+          .await;
+      }
     };
     let Some(&stmt_id) = parsed.stmt_li.first() else {
       return Ok(());
@@ -85,7 +73,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     if (self.txn.state == TransactionStatus::Idle || implicit_read)
       && !matches!(parsed.stmt(stmt_id), Stmt::Copy(_))
     {
-      pinned(|| self.guard_statement_table_locks(budget)).await?;
+      let guarded = pinned(|| self.guard_statement_table_locks(budget)).await;
+      self.abort_if_in_txn(guarded).await?;
     }
     Ok(())
   }
@@ -149,27 +138,59 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     param_oid_li: &[u32],
     param_fmt_li: &[FormatCode],
   ) -> PgResult<Vec<OwnedDatum>> {
-    self.decode_params(portal, catalog, plan, param_oid_li, Some(param_fmt_li))
-  }
-
-  fn decode_params(
-    &self,
-    portal: &str,
-    catalog: &EmbedCatalog,
-    plan: Option<&PlanIr>,
-    param_oid_li: &[u32],
-    param_fmt_override: Option<&[FormatCode]>,
-  ) -> PgResult<Vec<OwnedDatum>> {
     let bound = self.active_portal_ref(portal)?;
     if bound.param_span_li.is_empty() {
       return Ok(Vec::new());
     }
-    let fmt_li = param_fmt_override.unwrap_or(&bound.param_format_li);
     let (buf, span_li) = (&bound.param_buf, &bound.param_span_li);
     match plan {
-      Some(plan) => Self::decode_param_li(catalog, plan, param_oid_li, fmt_li, buf, span_li),
-      None => Self::decode_param_li_oid(catalog, param_oid_li, fmt_li, buf, span_li),
+      Some(plan) => Self::decode_param_li(catalog, plan, param_oid_li, param_fmt_li, buf, span_li),
+      None => Self::decode_param_li_oid(catalog, param_oid_li, param_fmt_li, buf, span_li),
     }
+  }
+
+  /// Decodes a portal's flat-buffered parameters into `out` without allocating
+  /// a fresh vector when `out` retains capacity.
+  fn decode_portal_params_into(
+    &self,
+    portal: &str,
+    catalog: &EmbedCatalog,
+    plan: &PlanIr,
+    param_oid_li: &[u32],
+    out: &mut Vec<OwnedDatum>,
+  ) -> PgResult<()> {
+    out.clear();
+    let bound = self.active_portal_ref(portal)?;
+    if bound.param_span_li.is_empty() {
+      return Ok(());
+    }
+    let wire = ParamWire {
+      buf: &bound.param_buf,
+      span_li: &bound.param_span_li,
+    };
+    Self::decode_param_li_into(
+      catalog,
+      Some(plan),
+      param_oid_li,
+      &bound.param_format_li,
+      wire,
+      out,
+    )
+  }
+
+  /// Recycles `param_li`'s heap allocation back into the session scratch slot.
+  #[inline]
+  fn recycle_param_scratch(&mut self, mut param_li: Vec<OwnedDatum>) {
+    param_li.clear();
+    if param_li.capacity() > self.plan.param_scratch.capacity() {
+      self.plan.param_scratch = param_li;
+    }
+  }
+
+  /// Returns the retained capacity of the session parameter scratch buffer.
+  #[must_use]
+  pub fn param_scratch_capacity(&self) -> usize {
+    self.plan.param_scratch.capacity()
   }
 
   /// Stores the session's materialized output buffers into the portal cache.
@@ -242,7 +263,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       .rebind_stale_portal(ctx.portal, ctx.trimmed_sql, ctx.param_oid_li, ctx.budget)
       .await?;
     // Reload durable table-lock assertions before replaying in the new txn.
-    pinned(|| self.guard_statement_table_locks(ctx.budget)).await?;
+    let guarded = pinned(|| self.guard_statement_table_locks(ctx.budget)).await;
+    self.abort_if_in_txn(guarded).await?;
     let e = rebind.entry;
     self
       .run_plan_cancellable(PlanRunReq {
@@ -281,13 +303,27 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         .ok()
         .map(|e| Rc::clone(&e.plan))
     });
-    let decoded = self.decode_params(
-      ctx.portal,
-      ctx.catalog,
-      bound_entry.as_deref(),
-      ctx.param_oid_li,
-      None,
-    );
+    let decoded = match self.active_portal_ref(ctx.portal) {
+      Ok(bound) if bound.param_span_li.is_empty() => Ok(Vec::new()),
+      Ok(bound) => match bound_entry.as_deref() {
+        Some(plan) => Self::decode_param_li(
+          ctx.catalog,
+          plan,
+          ctx.param_oid_li,
+          &bound.param_format_li,
+          &bound.param_buf,
+          &bound.param_span_li,
+        ),
+        None => Self::decode_param_li_oid(
+          ctx.catalog,
+          ctx.param_oid_li,
+          &bound.param_format_li,
+          &bound.param_buf,
+          &bound.param_span_li,
+        ),
+      },
+      Err(diag) => Err(diag),
+    };
     let param_li = self.abort_if_in_txn(decoded).await?;
     let req = DispatchReq {
       sql: ctx.trimmed_sql,
@@ -463,8 +499,18 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     let plan = Rc::clone(&entry.plan);
     let point_fast = entry.point_fast.clone();
     let point_update = entry.point_update.clone();
-    let decoded = self.decode_params(ctx.portal, ctx.catalog, Some(&plan), ctx.param_oid_li, None);
-    let mut param_li = self.abort_if_in_txn(decoded).await?;
+    let mut param_li = take(&mut self.plan.param_scratch);
+    let decoded = self.decode_portal_params_into(
+      ctx.portal,
+      ctx.catalog,
+      &plan,
+      ctx.param_oid_li,
+      &mut param_li,
+    );
+    if let Err(diag) = decoded {
+      self.recycle_param_scratch(param_li);
+      return self.abort_if_in_txn(Err(diag)).await;
+    }
     let mut skip_finish_locks = false;
     let lock_res = match self.try_acquire_cached_weak_locks(
       &entry.table_locks,
@@ -480,8 +526,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       None => pinned(|| self.acquire_sql_table_locks(ctx.trimmed_sql, ctx.budget)).await,
     };
     if let Err(diag) = lock_res {
+      self.recycle_param_scratch(param_li);
+      let err = self.abort_if_in_txn(Err(diag)).await;
       return self
-        .finish_statement_locks(TimeoutBudget::empty(), Err(diag))
+        .finish_statement_locks(TimeoutBudget::empty(), err)
         .await
         .map(|()| None);
     }
@@ -528,26 +576,33 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           Ok(true) => Ok(Some(true)),
           Ok(false) => {
             if !skip_finish_locks || self.has_session_table_locks() {
-              self.finish_statement_locks(ctx.budget, Ok(())).await?;
+              let lock_res = self.finish_statement_locks(ctx.budget, Ok(())).await;
+              self.abort_if_in_txn(lock_res).await?;
             }
             Ok(Some(false))
           }
-          Err(diag) => self
-            .finish_statement_locks(TimeoutBudget::empty(), Err(diag))
-            .await
-            .map(|()| Some(false)),
+          Err(diag) => {
+            let err = self.abort_if_in_txn(Err(diag)).await;
+            self
+              .finish_statement_locks(TimeoutBudget::empty(), err)
+              .await
+              .map(|()| Some(false))
+          }
         };
       }
       outcome = self.run_plan_cancellable(req).await;
       if outcome.is_err() && self.take_stale_schema_retry() {
         outcome = pinned(|| self.rebind_and_run_plan(ctx)).await;
       }
+    } else {
+      self.recycle_param_scratch(param_li);
     }
     if outcome.is_err() && self.txn.state == TransactionStatus::InTransaction {
       let _ = pinned(|| self.abort_statement()).await;
     }
     if !skip_finish_locks || outcome.is_err() || self.has_session_table_locks() {
-      self.finish_statement_locks(ctx.budget, outcome).await?;
+      let lock_res = self.finish_statement_locks(ctx.budget, outcome).await;
+      self.abort_if_in_txn(lock_res).await?;
     }
     self.store_portal_cache(ctx.portal);
     Ok(None)
@@ -567,171 +622,6 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
             .trim(),
         )
       })
-  }
-
-  /// Executes an unlocked autocommit point select directly into session flat buffers.
-  async fn run_ro_point_autocommit(
-    &mut self,
-    ctx: &PortalExecCtx<'_>,
-    plan: &Rc<PlanIr>,
-    fast: &PointSelectFastPlan,
-    param_li: &mut Vec<OwnedDatum>,
-    cols: &PortalColMeta<'_>,
-  ) -> PgResult<bool> {
-    check_plan_table_priv(
-      &self.engine,
-      &self.identity.auth,
-      Some(ctx.catalog.as_ref()),
-      plan,
-      self.backend_pid(),
-    )?;
-    self.env.point_kind.set(None);
-    self.txn.stale_schema_hit = false;
-    resolve_col_fmt_li_into(cols.ty_li, ctx.result_fmt_li, &mut self.output.col_fmt_li);
-    let need_tz = output::result_needs_time_zone(cols.ty_li, &self.output.col_fmt_li);
-    let tz = if fast.needs_effect || need_tz {
-      self
-        .guc
-        .map
-        .get("timezone")
-        .map_or(TIME_ZONE, String::as_str)
-    } else {
-      ""
-    };
-    let tz_spec = need_tz.then(|| TimeZoneSpec::parse(tz));
-    let cancel = self.cancel_token();
-    self.output.out_flat_buf.clear();
-    self.output.out_flat_span_li.clear();
-    let outcome = {
-      let mut flat_out = FastFlatOut {
-        buf: &mut self.output.out_flat_buf,
-        span_li: &mut self.output.out_flat_span_li,
-        col_ty_li: cols.ty_li,
-        col_fmt_li: &self.output.col_fmt_li,
-        time_zone: tz_spec.as_ref(),
-      };
-      let sctx = AutocommitSelectCtx {
-        engine: &self.engine,
-        time_zone: tz,
-        point_kind: Some(&self.env.point_kind),
-      };
-      let exec = execute_point_select_autocommit(
-        sctx,
-        fast,
-        plan,
-        param_li,
-        (self.env.stmt_now_micro, ctx.budget),
-        &mut flat_out,
-      );
-      let timed = async {
-        match ctx.budget.effective_deadline() {
-          Some(dl) => timeout_at(dl, exec).await.unwrap_or_else(|_| {
-            let k = ctx
-              .budget
-              .expired_kind_now()
-              .unwrap_or(TimeoutKind::Statement);
-            Err(pg_error(k.sqlstate(), k.message()))
-          }),
-          None => exec.await,
-        }
-      };
-      match cancel {
-        Some(tok) => match select(pin!(timed), tok.aborted()).await {
-          Either::Left(res) => Some(res),
-          Either::Right(()) => None,
-        },
-        None => Some(timed.await),
-      }
-    };
-    let Some(outcome) = outcome else {
-      let _ = pinned(|| self.abort_statement()).await;
-      return Err(self.remote_cancel_diag());
-    };
-    match outcome {
-      Ok(Some(cnt)) => {
-        self.env.metric.record_request();
-        self.output.col_name_li = Some(Rc::clone(cols.name_li));
-        self.output.col_ty_li = Some(Rc::clone(cols.ty_li));
-        self.output.col_tymod_li = Some(Rc::clone(cols.tymod_li));
-        self.output.out_flat_row_cnt = cnt;
-        self.output.out_flat_col_cnt = cols.ty_li.len();
-        self.output.out_tag.clear();
-        self.output.out_tag.push_str("SELECT ");
-        self.output.out_tag.push_str(ItoaBuffer::new().format(cnt));
-        Ok(true)
-      }
-      Ok(None) => Ok(false),
-      Err(d) if self.txn.state == TransactionStatus::Idle && is_retryable_ro_point_diag(&d) => {
-        Ok(false)
-      }
-      Err(d) => Err(d),
-    }
-  }
-
-  /// Begins portal execution, skipping `activity_map` writes on cached read-only point selects.
-  async fn begin_portal_exec(
-    &mut self,
-    session_pid: u32,
-    meta: txn::PortalExecMeta,
-    timeout: TimeoutBudget,
-  ) -> PgResult<bool> {
-    let org_id = OrgId::new(self.identity.login_auth.tenant_id.get());
-    if meta.ro_point
-      && !meta.needs_cluster_view
-      && let Some(snapshot) = self.engine.cached_org_snapshot(org_id)
-    {
-      let role_id = RoleId::new(self.identity.login_auth.principal_id.get());
-      self.txn.commit_cancelled.set(false);
-      self.plan.active_portal.replace(None);
-      if self
-        .env
-        .cancel
-        .as_mut()
-        .is_some_and(|c| c.take_cancelled(&self.engine, session_pid))
-        || self.is_terminated()
-      {
-        return Err(self.remote_cancel_diag());
-      }
-      if snapshot
-        .pg_role_of(role_id)
-        .is_some_and(|r| r.org_id == org_id && (r.disabled || r.frozen))
-      {
-        let _ = self
-          .engine
-          .cancel_backend_with(session_pid, CancelReason::Terminate);
-        return Err(self.remote_cancel_diag());
-      }
-      if let Some(k) = timeout
-        .effective_deadline()
-        .and_then(|_| timeout.expired_kind_now())
-      {
-        return Err(pg_error(k.sqlstate(), k.message()));
-      }
-      if let Some(app) = self.guc.map.get("application_name") {
-        self.engine.sync_session_app_name(session_pid, app);
-      }
-      return Ok(true);
-    }
-    let (sql, view, ro) = (meta.sql, meta.needs_cluster_view, meta.ro_point);
-    match self.try_begin_execution_fast(session_pid, sql, view, timeout, ro) {
-      Ok(res) => res.map(|()| false),
-      Err(sql) => pinned(|| self.begin_execution_inner(session_pid, sql, view, timeout, ro))
-        .await
-        .map(|()| false),
-    }
-  }
-
-  async fn finish_portal_exec(
-    engine: &EngineCtx<B, P>,
-    session_pid: u32,
-    timeout: TimeoutBudget,
-    ro_skipped_activity: bool,
-  ) {
-    if !ro_skipped_activity {
-      Self::finish_execution(engine, session_pid, timeout).await;
-    } else if !engine.cluster.signal_li.borrow().is_empty() {
-      let _ = pinned(|| engine.flush_cancel_signal_li(timeout)).await;
-    }
   }
 
   /// Runs one extended-protocol portal under the statement budget.

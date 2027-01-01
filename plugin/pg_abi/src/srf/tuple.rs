@@ -13,7 +13,7 @@ use crate::{
   error_shim::raise_abi_error,
   ffi::ffi_guard,
   oid_map::{Oid, OidMap},
-  srf::desc::{PgTupleDesc, form_attr_base},
+  srf::desc::{PgTupleDesc, checked_natts, form_attr_base},
   varlena::{owned_to_pg_datum, pg_datum_to_owned},
 };
 
@@ -91,8 +91,8 @@ unsafe fn form_tuple_checked(
   }
   // SAFETY: Reads `tupdesc` columns and materializes `OwnedDatum` entries.
   unsafe {
-    let n = usize::try_from((*tupdesc).natts).unwrap_or(0);
-    let base = form_attr_base(tupdesc);
+    let n = checked_natts(tupdesc)?;
+    let base = form_attr_base(tupdesc)?;
     let mut col_li = Vec::with_capacity(n);
     let mut ty_li = Vec::with_capacity(n);
     for i in 0..n {

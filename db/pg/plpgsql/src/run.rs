@@ -452,9 +452,6 @@ pub(crate) fn map_vm_error(error: VmError) -> Error {
       if code == "25P04" && diag.message.as_str() == "sequence refill required" {
         return Error::SequenceRefill;
       }
-      if code == "XX000" && diag.message.as_str() == "no stacked diagnostic to re-raise" {
-        return Error::raise("P0001", "no exception to re-raise");
-      }
       Error::from_diag(*diag)
     }
     other => {

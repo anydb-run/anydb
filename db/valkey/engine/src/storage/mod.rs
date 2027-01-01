@@ -9,9 +9,10 @@ use expire_index::IndexTarget;
 use hash_ttl::HASH_TTL_SUBKEY_TAG;
 use hio_sync::AbortToken;
 use ihash::fnv1a64;
+pub(crate) use instance::{HASH_SUBKEY_TAG, INSTANCE_ID_LEN, decode_instance_head_ext};
 use instance::{
-  HASH_SUBKEY_TAG, INSTANCE_ID_LEN, InstanceHead, decode_instance_head, decode_instance_head_ext,
-  encode_instance_head, instance_subkey, instance_subkey_prefix, prefix_end,
+  InstanceHead, decode_instance_head, encode_instance_head, instance_subkey,
+  instance_subkey_prefix, prefix_end,
 };
 use op::{MultiOp, StorageOp};
 use pathhash::TAG_PATHHASH;
@@ -26,12 +27,12 @@ mod bit;
 pub mod blocking;
 mod collection;
 mod dump;
-mod expire;
+pub(crate) mod expire;
 pub(crate) mod expire_index;
 pub(crate) mod flush;
 mod geo;
 mod hash;
-mod hash_ttl;
+pub(crate) mod hash_ttl;
 mod hll;
 mod incr;
 mod instance;
@@ -52,7 +53,7 @@ mod sort;
 mod stream;
 mod stream_group;
 pub(crate) mod stream_read;
-mod string_cond;
+pub(crate) mod string_cond;
 mod string_range;
 mod zset;
 mod zset_alg;
@@ -60,17 +61,17 @@ mod zset_ops;
 mod zset_range;
 
 pub(crate) const SYNTAX: Failure = Failure::Command("ERR syntax error");
-pub(super) const INTEGER: Failure = Failure::Command("ERR value is not an integer or out of range");
+pub(crate) const INTEGER: Failure = Failure::Command("ERR value is not an integer or out of range");
 const DENIED: Failure = Failure::Command("NOPERM access denied");
 const READ_ONLY: Failure =
   Failure::Command("READONLY You can't write against a read only replica.");
 const UNSUPPORTED: Failure = Failure::Command("ERR unsupported command");
-pub(super) const WRONGTYPE: Failure =
+pub(crate) const WRONGTYPE: Failure =
   Failure::Command("WRONGTYPE Operation against a key holding the wrong kind of value");
 pub(super) const FLOAT: Failure = Failure::Command("ERR value is not a valid float");
 pub(super) const NAN: Failure = Failure::Command("ERR resulting score is not a number (NaN)");
-pub(super) const TAG_STRING: u8 = 0;
-pub(super) const TAG_HASH: u8 = 1;
+pub(crate) const TAG_STRING: u8 = 0;
+pub(crate) const TAG_HASH: u8 = 1;
 pub(super) const TAG_LIST: u8 = 2;
 pub(super) const TAG_SET: u8 = 3;
 pub(super) const TAG_ZSET: u8 = 4;

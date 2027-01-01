@@ -139,11 +139,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       if col.hidden {
         continue;
       }
-      let name = self
-        .plan
-        .name_li
-        .get(col.name_id as usize)
-        .map_or_else(String::new, |name| name.as_str().to_owned());
+      let name = self.plan.try_name(col.name_id)?.to_owned();
       let slot =
         u32::try_from(slot).map_err(|_| Error::Internal("projection width exceeds u32"))?;
       scope.col_li.push(ScopeCol {
@@ -193,7 +189,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       FromItem::Table { name, alias } => {
         let relation = self.resolve_relation_source(name)?;
         let alias = alias_of::<D>(alias.as_ref(), &relation.table);
-        let scope = self.scope_of_table(&relation.table, alias);
+        let scope = self.scope_of_table(&relation.table, alias)?;
         let plan = self.scan_relation(&relation)?;
         Ok((plan, scope))
       }
@@ -207,11 +203,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           if col.hidden {
             continue;
           }
-          let name = self
-            .plan
-            .name_li
-            .get(col.name_id as usize)
-            .map_or_else(String::new, |name| name.as_str().to_owned());
+          let name = self.plan.try_name(col.name_id)?.to_owned();
           let slot =
             u32::try_from(slot).map_err(|_| Error::Internal("projection width exceeds u32"))?;
           scope.col_li.push(ScopeCol {
@@ -340,7 +332,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     Ok(Some(acc))
   }
 
-  pub(super) fn scope_of_table(&self, table: &TableSnapshot, alias: String) -> Scope {
+  pub(super) fn scope_of_table(&self, table: &TableSnapshot, alias: String) -> Result<Scope> {
     let mut scope = Scope::default();
     let mut slot = 0u32;
     for col in table.active_col_li() {
@@ -357,7 +349,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     }
     // Hidden row-identifier columns are addressable for data-modification
     // statements but never appear in `*` expansion.
-    for col in hidden_pk_col_li::<D>(table) {
+    for col in hidden_pk_col_li::<D>(table)? {
       scope.col_li.push(ScopeCol {
         name: fold_name::<D>(col.name.as_str()),
         alias: alias.clone(),
@@ -384,7 +376,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       });
       slot = slot.saturating_add(1);
     }
-    scope
+    Ok(scope)
   }
 
   /// Builds the `existing || proposed` scope pair of one conflict clause.
@@ -417,7 +409,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       return Err(Error::Internal("table width exceeds u32"));
     };
     table.meta.pk_col_li()?;
-    let hidden_pk = hidden_pk_col_li::<D>(table);
+    let hidden_pk = hidden_pk_col_li::<D>(table)?;
     let mut existing = Scope::default();
     let mut proposed = Scope::default();
     let mut slot = 0u32;

@@ -216,8 +216,15 @@ where
     .await
     {
       Ok(Startup::Done(Ok(()))) => {}
-      Ok(Startup::Done(Err(_))) => {
-        reject(&mut conn, &auth::auth_failure(facts.user.as_str())).await?;
+      Ok(Startup::Done(Err(err))) => {
+        if matches!(err, auth::HandshakeErr::Internal(_)) {
+          log::warn!(
+            "anydb_pg_server: SCRAM internal error for user {:?}: {err:?}",
+            facts.user
+          );
+        }
+        let diag = err.into_diag(facts.user.as_str())?;
+        reject(&mut conn, &diag).await?;
         return Ok(None);
       }
       Ok(Startup::Cancelled) => return Ok(None),

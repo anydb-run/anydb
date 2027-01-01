@@ -6,6 +6,7 @@ use core::{
   mem,
   pin::pin,
   task::Poll,
+  time::Duration,
 };
 use std::rc::Rc;
 
@@ -22,7 +23,8 @@ use super::{
     QueueDispatcher, ShardQueue, ShardRxGuard, StripeStreamEncoder, abort_all_queues,
     recv_shard_chunk,
   },
-  write::{WRITE_TAIL_WINDOW, settle_write_quorum_outcome, shard_len_within_small_limit},
+  tail::{TailHandoffReq, settle_write_quorum_outcome},
+  write::shard_len_within_small_limit,
 };
 use crate::{
   catalog::make_chunk_shard_key,
@@ -66,6 +68,7 @@ enum SinkMode {
 pub(crate) struct PackByteSink<B> {
   key: ObjKey,
   prep: Rc<PreparedCasWrite<B>>,
+  tail_window: Duration,
   mode: SinkMode,
   total_len: u64,
   checksum_hasher: ChecksumHasher,
@@ -123,6 +126,7 @@ impl<B: Clone> PackByteSink<B> {
       self.prep.durability.clone(),
       queues,
       space,
+      self.tail_window,
     );
     self.mode = SinkMode::Streaming { encoder, disp };
     Ok(())
@@ -220,7 +224,9 @@ impl<B: Clone> PackByteSink<B> {
   }
 }
 
-impl<B: ObjStore + ObjStreamStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
+impl<B: ObjStore + ObjStreamStore + Clone + 'static, M: ObjStore + Clone + 'static>
+  PoolCluster<B, M>
+{
   /// Drives a bounded streaming pack write (`chunk_idx = 0`) concurrently with `feed`,
   /// committing the CAS catalog entry upon quorum confirmation.
   pub(crate) async fn run_packed_stream_commit<F, Fut, T>(
@@ -256,6 +262,7 @@ impl<B: ObjStore + ObjStreamStore + Clone, M: ObjStore + Clone> PoolCluster<B, M
   {
     cond.codec = CodecKind::Raw;
     let alg = self.state.borrow().cfg.checksum_alg;
+    let tail_window = self.adaptive_write_tail_window(&prep.drive_li);
     let prep = Rc::new(prep);
     let start_slot: Rc<RefCell<Option<PackStartPayload<B>>>> = Rc::new(RefCell::new(None));
     let start_notify = Rc::new(Notify::new());
@@ -265,6 +272,7 @@ impl<B: ObjStore + ObjStreamStore + Clone, M: ObjStore + Clone> PoolCluster<B, M
     let sink = PackByteSink {
       key: key.clone(),
       prep: Rc::clone(&prep),
+      tail_window,
       mode: SinkMode::Buffering {
         buf: Vec::with_capacity(unary_cap.min(DEFAULT_CHUNK_BYTE)),
         unary_cap,
@@ -280,6 +288,7 @@ impl<B: ObjStore + ObjStreamStore + Clone, M: ObjStore + Clone> PoolCluster<B, M
 
     let mut gc_guard =
       self.new_unpublished_guard(key, prep.target.pool_id, prep.target.set_id, prep.new_ver);
+    gc_guard.attach_tail_cancel(Rc::clone(&prep.tail_cancel));
     let cond_ref = &cond;
     let prep_ref = prep.as_ref();
     let runner = async {
@@ -317,18 +326,18 @@ impl<B: ObjStore + ObjStreamStore + Clone, M: ObjStore + Clone> PoolCluster<B, M
             .with_stream_class(cond_ref.stream_class);
           let attempted_all = jobs.len() == prep_ref.drive_li.len();
           let profile = prep_ref.target.codec.profile();
-          let saw_cancelled = Cell::new(false);
+          let saw_cancelled = Rc::new(Cell::new(false));
           let outcome = join_writes_quorum_with_tail(
             WriteQuorumCfg {
               needed: prep_ref.durability.needed,
-              tail_window: WRITE_TAIL_WINDOW,
+              tail_window,
             },
             jobs.iter().map(|job| {
               let drive = job.drive.clone();
               let skey = job.shard_key.clone();
               let sc = shard_cond.clone();
               let queue = Rc::clone(&job.queue);
-              let saw_cancelled = &saw_cancelled;
+              let saw_cancelled = Rc::clone(&saw_cancelled);
               (job.shard_idx, job.endpoint.as_ref(), async move {
                 let _guard = ShardRxGuard(Rc::clone(&queue));
                 let init = StreamPutInit::new(skey, sc);
@@ -362,14 +371,32 @@ impl<B: ObjStore + ObjStreamStore + Clone, M: ObjStore + Clone> PoolCluster<B, M
             |ep| self.record_drive_slow(ep),
           )
           .await;
-          let (all_written, _margin, abandoned_inflight) = settle_write_quorum_outcome(
+          let settled = settle_write_quorum_outcome(
             outcome,
             profile,
             &prep_ref.durability,
             attempted_all,
             saw_cancelled.get(),
           )?;
-          Ok((all_written, abandoned_inflight))
+          if settled.tail_writes.is_empty() {
+            Ok((settled.sync_ok, settled.sync_abandoned))
+          } else {
+            let handed_off = self.handoff_write_tails(
+              TailHandoffReq {
+                key: key.clone(),
+                pool_id: prep_ref.target.pool_id,
+                set_id: prep_ref.target.set_id,
+                version: prep_ref.new_ver,
+                tail_cancel: Rc::clone(&prep_ref.tail_cancel),
+              },
+              settled.tail_writes,
+            );
+            if handed_off {
+              Ok((settled.sync_ok, true))
+            } else {
+              Ok((false, true))
+            }
+          }
         }
       }
     };
@@ -461,6 +488,7 @@ impl<B: ObjStore + ObjStreamStore + Clone, M: ObjStore + Clone> PoolCluster<B, M
     };
     let obj_high_entropy = cond.high_entropy_hint;
     let etag = u64::from(digest.value).rotate_left(32) ^ orig_len ^ prep_owned.new_ver;
+    let tail_cancel = Rc::clone(&prep_owned.tail_cancel);
     let meta = self
       .commit_cas_entry(
         key,
@@ -484,7 +512,7 @@ impl<B: ObjStore + ObjStreamStore + Clone, M: ObjStore + Clone> PoolCluster<B, M
         gc_guard,
       )
       .await?;
-    if !all_written || any_lag_shed {
+    if !all_written || any_lag_shed || tail_cancel.has_failed() {
       self.enqueue_repair_durable_or_mem(key).await;
     }
     Ok((meta, user_out))

@@ -565,6 +565,7 @@ impl DiskObjStore<VolBackend> {
     expected_cluster_uuid: Option<[u8; 16]>,
     dir_cache_mode: DirCacheMode,
   ) -> ObjResult<Self> {
+    cfg.validate()?;
     let seg_dir = cfg.root.join(SEGMENTS_DIR);
     let catalog_dir = cfg.root.join(CATALOG_DIR);
     let existing_bind = catalog_binding(&catalog_dir).await?;

@@ -112,8 +112,8 @@ pub(super) fn operator_row(row: &dict::PgOperatorRow) -> Row {
   ]
 }
 
-pub(super) fn proc_row(row: &dict::PgProcRow) -> Row {
-  vec![
+pub(super) fn proc_row(row: &dict::PgProcRow) -> Result<Row> {
+  Ok(vec![
     datum::oid(row.oid),
     datum::text(row.name),
     datum::oid(11),
@@ -133,31 +133,31 @@ pub(super) fn proc_row(row: &dict::PgProcRow) -> Row {
     datum::int(row.arg_li.len() as i64),
     datum::int(i64::from(row.narg_defaults)),
     datum::oid(row.rettype),
-    oid_array(row.arg_li, 0),
-    all_arg_array(row.all_arg_li),
-    mode_array(row.arg_mode_li),
+    oid_array(row.arg_li, 0)?,
+    all_arg_array(row.all_arg_li)?,
+    mode_array(row.arg_mode_li)?,
     if row.arg_name_li.is_empty() {
       OwnedDatum::Null
     } else {
-      SqlArray::from_text_slice(row.arg_name_li).map_or(OwnedDatum::Null, OwnedDatum::Array)
+      OwnedDatum::Array(SqlArray::from_text_slice(row.arg_name_li)?)
     },
     row.default_node.map_or(OwnedDatum::Null, datum::text),
     OwnedDatum::Null,
     datum::text(row.src),
     OwnedDatum::Null,
     OwnedDatum::Null,
-    name_array(&config_string_li(row.config_li)),
+    name_array(&config_string_li(row.config_li))?,
     OwnedDatum::Null,
-  ]
+  ])
 }
 
-pub(super) fn routine_row(row: &RoutineMeta) -> Row {
+pub(super) fn routine_row(row: &RoutineMeta) -> Result<Row> {
   let namespace_oid = if row.namespace_oid == 0 {
     2_200
   } else {
     row.namespace_oid
   };
-  vec![
+  Ok(vec![
     datum::oid(row.oid),
     datum::text(row.name.as_str()),
     datum::oid(namespace_oid),
@@ -177,49 +177,43 @@ pub(super) fn routine_row(row: &RoutineMeta) -> Row {
     datum::int(row.arg_ty_li.len() as i64),
     datum::int(i64::from(row.narg_defaults)),
     datum::oid(row.rettype),
-    oid_array(&row.arg_ty_li, 0),
+    oid_array(&row.arg_ty_li, 0)?,
     if row.all_arg_ty_li.is_empty() {
       OwnedDatum::Null
     } else {
-      oid_array(&row.all_arg_ty_li, 1)
+      oid_array(&row.all_arg_ty_li, 1)?
     },
-    mode_array(&row.arg_mode_li),
-    name_array(&row.arg_name_li),
+    mode_array(&row.arg_mode_li)?,
+    name_array(&row.arg_name_li)?,
     default_tree(&row.arg_default_li),
     OwnedDatum::Null,
     datum::text(row.src.as_str()),
     OwnedDatum::Null,
     OwnedDatum::Null,
-    name_array(&row.config_li),
+    name_array(&row.config_li)?,
     OwnedDatum::Null,
-  ]
+  ])
 }
 
 pub(super) struct TableRowCtx<'a, S: MetaSource> {
   pub(super) kind: CatalogKind,
+  pub(super) ctx: &'a SysContext,
   pub(super) source: &'a S,
   pub(super) scope: Scope,
   pub(super) oid_map: &'a DerivedOidMap,
+  pub(super) index_li: &'a [(IndexMeta, bool)],
+  pub(super) triggers: Option<&'a [TriggerMeta]>,
 }
 
-/// Dispatches one table-derived row and its next inner cursor.
-pub(super) fn table_row<S: MetaSource>(
-  scan: &VirtualSysTableScan<'_, S>,
-  kind: CatalogKind,
-  scope: Scope,
-  table: &TableSnapshot,
-  inner: usize,
-) -> Option<(Row, usize)> {
-  let schema = scan.schema_name(scope, table.meta.schema_id);
-  let oid_map = needs_derived_oid(kind).then(|| scan.oid_map_for(scope));
-  let empty = DerivedOidMap::default();
-  let row_ctx = TableRowCtx {
+/// Whether a table-backed catalog renders index rows.
+pub(super) const fn needs_index_li(kind: CatalogKind) -> bool {
+  matches!(
     kind,
-    source: scan.source,
-    scope,
-    oid_map: oid_map.as_deref().unwrap_or(&empty),
-  };
-  table_row_as(&row_ctx, table, inner, &schema)
+    CatalogKind::Index
+      | CatalogKind::IndexView
+      | CatalogKind::StatAllIndex
+      | CatalogKind::StatioAllIndex
+  )
 }
 
 pub(super) fn table_row_as<S: MetaSource>(
@@ -227,38 +221,39 @@ pub(super) fn table_row_as<S: MetaSource>(
   table: &TableSnapshot,
   inner: usize,
   schema: &str,
-) -> Option<(Row, usize)> {
+) -> Result<Option<(Row, usize)>> {
   match row_ctx.kind {
-    CatalogKind::Class => (inner == 0).then(|| {
+    CatalogKind::Class => {
+      if inner != 0 {
+        return Ok(None);
+      }
       let rel_type = derived_rel_type(table.meta.pg_oid);
-      (
-        class_row(row_ctx.source, row_ctx.scope.org, table, rel_type),
+      Ok(Some((
+        class_row(row_ctx.source, row_ctx.scope.org, table, rel_type)?,
         1,
-      )
-    }),
-    CatalogKind::Attribute => attribute_row(row_ctx.source, row_ctx.scope, table, inner),
-    CatalogKind::Index => index_row(table, inner, row_ctx.oid_map),
+      )))
+    }
+    CatalogKind::Attribute => Ok(attribute_row(row_ctx.source, row_ctx.scope, table, inner)),
+    CatalogKind::Index => index_row(&table.meta, row_ctx.index_li, inner),
     CatalogKind::IndexView => {
-      let idx_li = effective_index_li(table, row_ctx.oid_map);
-      idx_li.get(inner).map(|(index, _)| {
-        let def = pg_get_indexdef(schema, &table.meta, index, 0, false).unwrap_or_default();
-        (
-          vec![
-            datum::text(schema),
-            datum::text(table.meta.name.as_str()),
-            datum::text(index.name.as_str()),
-            OwnedDatum::Null,
-            datum::text(def),
-          ],
-          inner + 1,
-        )
-      })
+      let Some((index, _)) = row_ctx.index_li.get(inner) else {
+        return Ok(None);
+      };
+      let def = pg_get_indexdef(schema, &table.meta, index, 0, false)?;
+      Ok(Some((
+        vec![
+          datum::text(schema),
+          datum::text(table.meta.name.as_str()),
+          datum::text(index.name.as_str()),
+          OwnedDatum::Null,
+          datum::text(def),
+        ],
+        inner + 1,
+      )))
     }
-    CatalogKind::Constraint => {
-      constraint_row(row_ctx.source, row_ctx.scope, table, inner, row_ctx.oid_map)
-    }
-    CatalogKind::AttrDef => attrdef_row(table, inner, row_ctx.oid_map),
-    CatalogKind::TableView => (inner == 0).then(|| {
+    CatalogKind::Constraint => constraint_row(row_ctx, table, inner),
+    CatalogKind::AttrDef => Ok(attrdef_row(table, inner, row_ctx.oid_map)),
+    CatalogKind::TableView => Ok((inner == 0).then(|| {
       (
         vec![
           datum::text(schema),
@@ -283,60 +278,54 @@ pub(super) fn table_row_as<S: MetaSource>(
         ],
         1,
       )
-    }),
-    CatalogKind::Policy => policy_row(
+    })),
+    CatalogKind::Policy => Ok(policy_row(
       row_ctx.source,
       table,
       inner,
       &row_ctx.scope,
       row_ctx.oid_map,
-    ),
-    CatalogKind::PolicyView => policy_view_row(table, inner, schema),
+    )),
+    CatalogKind::PolicyView => Ok(policy_view_row(table, inner, schema)),
     CatalogKind::Trigger => trigger_row(row_ctx, table, inner),
     CatalogKind::StatAllTable | CatalogKind::StatUserTable => {
-      (inner == 0).then(|| (stat_table_row(schema, &table.meta), 1))
+      Ok((inner == 0).then(|| (stat_table_row(schema, &table.meta), 1)))
     }
-    CatalogKind::StatioAllTable => (inner == 0).then(|| (statio_table_row(schema, &table.meta), 1)),
-    CatalogKind::StatAllIndex => {
-      effective_index_li(table, row_ctx.oid_map)
-        .get(inner)
-        .map(|(index, _)| {
-          (
-            vec![
-              datum::oid(table.meta.pg_oid),
-              datum::oid(index.pg_oid),
-              datum::text(schema),
-              datum::text(table.meta.name.as_str()),
-              datum::text(index.name.as_str()),
-              datum::int(0),
-              OwnedDatum::Null,
-              datum::int(0),
-              datum::int(0),
-            ],
-            inner + 1,
-          )
-        })
+    CatalogKind::StatioAllTable => {
+      Ok((inner == 0).then(|| (statio_table_row(schema, &table.meta), 1)))
     }
-    CatalogKind::StatioAllIndex => {
-      effective_index_li(table, row_ctx.oid_map)
-        .get(inner)
-        .map(|(index, _)| {
-          (
-            vec![
-              datum::oid(table.meta.pg_oid),
-              datum::oid(index.pg_oid),
-              datum::text(schema),
-              datum::text(table.meta.name.as_str()),
-              datum::text(index.name.as_str()),
-              datum::int(0),
-              datum::int(0),
-            ],
-            inner + 1,
-          )
-        })
-    }
-    CatalogKind::StatioAllSequence | CatalogKind::StatView => None,
-    _ => None,
+    CatalogKind::StatAllIndex => Ok(row_ctx.index_li.get(inner).map(|(index, _)| {
+      (
+        vec![
+          datum::oid(table.meta.pg_oid),
+          datum::oid(index.pg_oid),
+          datum::text(schema),
+          datum::text(table.meta.name.as_str()),
+          datum::text(index.name.as_str()),
+          datum::int(0),
+          OwnedDatum::Null,
+          datum::int(0),
+          datum::int(0),
+        ],
+        inner + 1,
+      )
+    })),
+    CatalogKind::StatioAllIndex => Ok(row_ctx.index_li.get(inner).map(|(index, _)| {
+      (
+        vec![
+          datum::oid(table.meta.pg_oid),
+          datum::oid(index.pg_oid),
+          datum::text(schema),
+          datum::text(table.meta.name.as_str()),
+          datum::text(index.name.as_str()),
+          datum::int(0),
+          datum::int(0),
+        ],
+        inner + 1,
+      )
+    })),
+    CatalogKind::StatioAllSequence | CatalogKind::StatView => Ok(None),
+    _ => Ok(None),
   }
 }
 
@@ -349,11 +338,11 @@ pub(super) fn lookup_non_table_class_by_oid<S: MetaSource>(
   ctx: &SysContext,
   scope_li: &[Scope],
   oid: u32,
-) -> Option<Row> {
+) -> Result<Option<Row>> {
   for scope in scope_li {
     if let Some(view) = source.view_by_oid(scope.org, scope.db, oid) {
       let rel_type = derived_rel_type(view.view_id);
-      return Some(view_class_row(source, *scope, &view, rel_type));
+      return view_class_row(source, *scope, &view, rel_type).map(Some);
     }
   }
   for scope in scope_li {
@@ -361,16 +350,15 @@ pub(super) fn lookup_non_table_class_by_oid<S: MetaSource>(
     let mut index = 0;
     while let Some(table) = source.table_at(scope.org, scope.db, index) {
       if let Some(idx) = table.meta.index_li.iter().find(|idx| idx.pg_oid == oid) {
-        return Some(index_class_row(source, scope.org, &table.meta, idx));
+        return Ok(Some(index_class_row(source, scope.org, &table.meta, idx)));
       }
       if missing_pk_constraint(&table).is_some() {
         let oid_map =
           scope_oid_map.get_or_insert_with(|| cached_db_oid_map(ctx, source, scope.org, scope.db));
-        if let Some((idx, _)) = effective_index_li(&table, oid_map)
-          .into_iter()
-          .find(|(idx, _)| idx.pg_oid == oid)
+        if let Some(idx) = synthesized_pk_index(&table, oid_map)
+          && idx.pg_oid == oid
         {
-          return Some(index_class_row(source, scope.org, &table.meta, &idx));
+          return Ok(Some(index_class_row(source, scope.org, &table.meta, &idx)));
         }
       }
       index += 1;
@@ -380,15 +368,17 @@ pub(super) fn lookup_non_table_class_by_oid<S: MetaSource>(
     let mut index = 0;
     while let Some(sequence) = source.sequence_at(scope.org, scope.db, index) {
       if sequence_oid(&sequence) == oid {
-        return Some(sequence_class_row(source, *scope, &sequence, oid));
+        return sequence_class_row(source, *scope, &sequence, oid).map(Some);
       }
       index += 1;
     }
   }
-  RELATION_LI
-    .iter()
-    .find(|spec| spec.oid == oid)
-    .map(system_class_row)
+  Ok(
+    RELATION_LI
+      .iter()
+      .find(|spec| spec.oid == oid)
+      .map(system_class_row),
+  )
 }
 
 pub(super) fn lookup_non_table_class_by_name<S: MetaSource>(
@@ -397,13 +387,13 @@ pub(super) fn lookup_non_table_class_by_name<S: MetaSource>(
   scope_li: &[Scope],
   schema_id: SchemaId,
   name: &str,
-) -> Option<Row> {
+) -> Result<Option<Row>> {
   for scope in scope_li {
     let mut index = 0;
     while let Some(view) = source.view_at(scope.org, scope.db, index) {
       if view.schema_id == schema_id && view.name.as_str() == name {
         let rel_type = derived_rel_type(view.view_id);
-        return Some(view_class_row(source, *scope, &view, rel_type));
+        return view_class_row(source, *scope, &view, rel_type).map(Some);
       }
       index += 1;
     }
@@ -419,16 +409,15 @@ pub(super) fn lookup_non_table_class_by_name<S: MetaSource>(
           .iter()
           .find(|idx| idx.name.as_str() == name)
         {
-          return Some(index_class_row(source, scope.org, &table.meta, idx));
+          return Ok(Some(index_class_row(source, scope.org, &table.meta, idx)));
         }
         if missing_pk_constraint(&table).is_some() {
           let oid_map = scope_oid_map
             .get_or_insert_with(|| cached_db_oid_map(ctx, source, scope.org, scope.db));
-          if let Some((idx, _)) = effective_index_li(&table, oid_map)
-            .into_iter()
-            .find(|(idx, _)| idx.name.as_str() == name)
+          if let Some(idx) = synthesized_pk_index(&table, oid_map)
+            && idx.name.as_str() == name
           {
-            return Some(index_class_row(source, scope.org, &table.meta, &idx));
+            return Ok(Some(index_class_row(source, scope.org, &table.meta, &idx)));
           }
         }
       }
@@ -440,31 +429,33 @@ pub(super) fn lookup_non_table_class_by_name<S: MetaSource>(
     while let Some(sequence) = source.sequence_at(scope.org, scope.db, index) {
       if sequence.schema_id == schema_id && sequence.name.as_str() == name {
         let oid = sequence_oid(&sequence);
-        return Some(sequence_class_row(source, *scope, &sequence, oid));
+        return sequence_class_row(source, *scope, &sequence, oid).map(Some);
       }
       index += 1;
     }
   }
-  let system_schema = match schema_id.get() {
+  let Some(system_schema) = (match schema_id.get() {
     0 => Some(PG_CATALOG),
     u64::MAX => Some(INFORMATION_SCHEMA),
     val if val == ANYDB_SCHEMA_ID.get() => Some(ANYDB_SCHEMA),
     val if val == CRON_SCHEMA_ID.get() => Some(CRON_SCHEMA),
     _ => None,
-  }?;
-  relation_in(system_schema, name).map(system_class_row)
+  }) else {
+    return Ok(None);
+  };
+  Ok(relation_in(system_schema, name).map(system_class_row))
 }
 
 impl<S: MetaSource> VirtualSysTableScan<'_, S> {
   /// Advances one streaming `pg_class` scan without eager OID pre-scans.
-  pub(super) fn step_class(&self, mut cursor: ClassCursor) -> (Option<Row>, State) {
+  pub(super) fn step_class(&self, cursor: &mut ClassCursor) -> Result<Option<Row>> {
     loop {
       if cursor.phase == 3 {
         let Some(spec) = RELATION_LI.get(cursor.index) else {
-          return (None, State::Done);
+          return Ok(None);
         };
         cursor.index += 1;
-        return (Some(system_class_row(spec)), State::Class(Box::new(cursor)));
+        return Ok(Some(system_class_row(spec)));
       }
       let Some(pos) = self.scope_li.get(cursor.scope).copied() else {
         cursor.phase = 3;
@@ -480,24 +471,16 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
               let row = index_class_row(self.source, pos.org, &table.meta, idx);
               cursor.inner += 1;
               cursor.table = Some(table);
-              return (Some(row), State::Class(Box::new(cursor)));
+              return Ok(Some(row));
             }
-            if let Some(pk) = missing_pk_constraint(&table) {
+            if missing_pk_constraint(&table).is_some() {
               let oid_map = self.oid_map_for(pos);
-              let pk_oid = oid_map
-                .pk_index(table.meta.org_id, table.meta.db_id, table.meta.pg_oid)
-                .unwrap_or(0);
-              let mut idx = IndexMeta::new(
-                IndexId::new(u64::from(pk_oid)),
-                pk.name.as_str(),
-                pk_oid,
-                pk.col_li.clone(),
-              );
-              idx.unique = true;
-              let row = index_class_row(self.source, pos.org, &table.meta, &idx);
-              cursor.index += 1;
-              cursor.inner = 0;
-              return (Some(row), State::Class(Box::new(cursor)));
+              if let Some(idx) = synthesized_pk_index(&table, &oid_map) {
+                let row = index_class_row(self.source, pos.org, &table.meta, &idx);
+                cursor.index += 1;
+                cursor.inner = 0;
+                return Ok(Some(row));
+              }
             }
             cursor.index += 1;
             cursor.inner = 0;
@@ -505,7 +488,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
           }
           if let Some(table) = self.source.table_at(pos.org, pos.db, cursor.index) {
             let rel_type = derived_rel_type(table.meta.pg_oid);
-            let row = class_row(self.source, pos.org, &table, rel_type);
+            let row = class_row(self.source, pos.org, &table, rel_type)?;
             if !table.meta.index_li.is_empty() || missing_pk_constraint(&table).is_some() {
               cursor.table = Some(Box::new(table));
               cursor.inner = 0;
@@ -513,7 +496,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
               cursor.index += 1;
               cursor.inner = 0;
             }
-            return (Some(row), State::Class(Box::new(cursor)));
+            return Ok(Some(row));
           }
           cursor.phase = 1;
           cursor.index = 0;
@@ -521,9 +504,9 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
         1 => {
           if let Some(view) = self.source.view_at(pos.org, pos.db, cursor.index) {
             let rel_type = derived_rel_type(view.view_id);
-            let row = view_class_row(self.source, pos, &view, rel_type);
+            let row = view_class_row(self.source, pos, &view, rel_type)?;
             cursor.index += 1;
-            return (Some(row), State::Class(Box::new(cursor)));
+            return Ok(Some(row));
           }
           cursor.phase = 2;
           cursor.index = 0;
@@ -531,9 +514,9 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
         _ => {
           if let Some(sequence) = self.source.sequence_at(pos.org, pos.db, cursor.index) {
             let oid = sequence_oid(&sequence);
-            let row = sequence_class_row(self.source, pos, &sequence, oid);
+            let row = sequence_class_row(self.source, pos, &sequence, oid)?;
             cursor.index += 1;
-            return (Some(row), State::Class(Box::new(cursor)));
+            return Ok(Some(row));
           }
           cursor.scope += 1;
           cursor.phase = 0;
@@ -668,9 +651,9 @@ pub(super) fn attribute_row<S: MetaSource>(
 
 /// `proallargtypes` cell: a one-based array when at least one non-`IN` argument
 /// exists, otherwise SQL NULL like PostgreSQL.
-fn all_arg_array(all_arg_li: &[u32]) -> OwnedDatum {
+fn all_arg_array(all_arg_li: &[u32]) -> Result<OwnedDatum> {
   if all_arg_li.is_empty() {
-    OwnedDatum::Null
+    Ok(OwnedDatum::Null)
   } else {
     oid_array(all_arg_li, 1)
   }

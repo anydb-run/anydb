@@ -307,9 +307,13 @@ impl<C: CatalogView> Binder<'_, C> {
     let mut col_li = Vec::with_capacity(col_len);
     for index in 0..col_len {
       let name_id = self.make_name(&format!("column{}", index + 1))?;
+      let sql_type = common_li
+        .get(index)
+        .copied()
+        .ok_or(Error::Internal("VALUES column type missing"))?;
       col_li.push(OutCol {
         name_id,
-        sql_type: common_li.get(index).copied().unwrap_or(SqlType::Text),
+        sql_type,
         typmod: -1,
         nullable: true,
         elem_type: None,

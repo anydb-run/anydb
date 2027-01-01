@@ -16,7 +16,7 @@ use crate::{
   catalog::make_chunk_shard_key,
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
-  health::{DriveHealth, DriveHealthTracker},
+  health::DriveHealth,
   hedged::{
     CONCURRENT_BATCH_MAX, HedgeCandidate, HedgeOpts, merge_shard_slots, read_quorum_hedged,
   },
@@ -80,10 +80,11 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   pub(super) async fn fetch_shard_candidates(
     &self,
     req: ShardReadReq<'_>,
-    opts: HedgeOpts,
+    mut opts: HedgeOpts,
     candidates: &[HedgeCandidate<'_, &B>],
     tried: Option<&RefCell<Vec<bool>>>,
   ) -> Vec<Option<Vec<u8>>> {
+    opts.hedge_delay = self.resolve_candidate_hedge_delay(opts, candidates);
     read_quorum_hedged(
       opts,
       candidates,
@@ -180,8 +181,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     };
     let (read_timeout, hedge_delay, slow_threshold) = self.read_timings();
 
-    // Prioritize Healthy drives ahead of Degraded (and any fallback CircuitOpen) drives
-    // while preserving original shard order within each health tier.
+    // Prioritize Healthy and transient-Degraded drives ahead of corrupt-Degraded
+    // (and any fallback CircuitOpen) drives while preserving shard order per tier.
     let mut candidates = Vec::with_capacity(total_slots);
     let mut degraded = Vec::new();
     let mut circuit_open = Vec::new();
@@ -196,14 +197,12 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           endpoint: ep.as_ref(),
           ctx,
         };
-        match st
-          .health_map
-          .get(ep.as_ref())
-          .map_or(DriveHealth::Healthy, DriveHealthTracker::health)
-        {
-          DriveHealth::Healthy => candidates.push(cand),
-          DriveHealth::Degraded => degraded.push(cand),
-          DriveHealth::CircuitOpen => circuit_open.push(cand),
+        match st.health_map.get(ep.as_ref()) {
+          Some(tracker) if tracker.health() == DriveHealth::CircuitOpen => {
+            circuit_open.push(cand);
+          }
+          Some(tracker) if tracker.is_corrupt_degraded() => degraded.push(cand),
+          _ => candidates.push(cand),
         }
       }
     }

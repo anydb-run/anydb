@@ -109,7 +109,9 @@ pub(crate) fn write_tsvector_text(out: &mut Vec<u8>, tsvec: TsVectorRef<'_>) -> 
 /// Parses PostgreSQL `tsvector` text into compact `fts_kernel` wire bytes.
 pub(crate) fn parse_tsvector_text(text: &str, out: &mut Vec<u8>) -> Result<()> {
   let vec = TsVector::parse(text).map_err(|_| ProtoError::BadValue("tsvector"))?;
-  *out = vec.encode().map_err(|_| ProtoError::BadValue("tsvector"))?;
+  let encoded = vec.encode().map_err(|_| ProtoError::BadValue("tsvector"))?;
+  out.clear();
+  out.extend_from_slice(&encoded);
   Ok(())
 }
 
@@ -122,7 +124,9 @@ pub(crate) fn write_tsquery_text(out: &mut Vec<u8>, tsq: TsQueryRef<'_>) -> Resu
 /// Parses PostgreSQL `tsquery` text into compact `fts_kernel` wire bytes.
 pub(crate) fn parse_tsquery_text(text: &str, out: &mut Vec<u8>) -> Result<()> {
   let query = TsQuery::parse(text).map_err(|_| ProtoError::BadValue("tsquery"))?;
-  *out = query.encode();
+  let encoded = query.encode();
+  out.clear();
+  out.extend_from_slice(&encoded);
   Ok(())
 }
 

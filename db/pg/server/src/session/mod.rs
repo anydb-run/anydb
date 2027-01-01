@@ -114,7 +114,7 @@ pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
 
 mod copy;
 mod extended;
-mod finish;
+pub(crate) mod finish;
 mod frame;
 mod repl;
 pub(crate) mod seed;
@@ -126,7 +126,7 @@ use frame::BatchEnd;
 use seed::{ActiveCancel, Control, LoopEnd, ReadOut, ReadWait, RunEnd, SessionSeed, pinned};
 use text::{
   PREP_CAP, is_set_local, output_syncs_guc, prep_upsert, send_field_list, send_show_description,
-  show_setting_key, sql_is_batchable,
+  show_setting_key_with, sql_is_batchable,
 };
 use wire_mode::WireMode;
 

@@ -246,7 +246,7 @@ pub(super) fn reorder_component<S: StatsCatalogSpi + ?Sized>(
     for &leaf_root in &materialized_leaf_li {
       let row_cnt = estimate_subtree_row_cnt(&plan_ref, leaf_root, ctx.stats);
       rel_li.push(RelStat::new(row_cnt, row_cnt.max(1.0) as u64, false));
-      leaf_src_li.push(col_source_li(&plan_ref, leaf_root, &mut src_memo));
+      leaf_src_li.push(col_source_li(&plan_ref, leaf_root, &mut src_memo)?);
     }
   }
 

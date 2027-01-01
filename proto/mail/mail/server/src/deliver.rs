@@ -334,7 +334,7 @@ where
     if auth_report.dmarc_action == DmarcPolicyAction::Reject {
       self
         .emit_dmarc_reject(&unique_routes, raw.len() as u64, ctx.now_ms)
-        .await;
+        .await?;
       return Err(Error::DmarcRejected);
     }
     let is_quarantined = auth_report.dmarc_action == DmarcPolicyAction::Quarantine;
@@ -466,7 +466,7 @@ where
         RouteAction::Discard => {
           self
             .emit_inbound_accept(route, None, raw.len() as u64, ctx.now_ms)
-            .await;
+            .await?;
         }
         RouteAction::Mailbox { account_id } => {
           if !seen_mailboxes.insert((route.tenant_id.get(), *account_id)) {
@@ -512,7 +512,7 @@ where
           });
           let quota_group_id = self
             .resolve_cached_quota_group(tenant_id, domain_id, None)
-            .await;
+            .await?;
           let outbox = dispatch_forward_with_quota(
             &self.plane,
             &self.emitter,

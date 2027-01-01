@@ -1,91 +1,199 @@
-//! Single-core `!Send` per-drive read timeout and hedged quorum reconstruction helpers.
+//! Single-core `!Send` per-drive read timeout, adaptive windowing, and hedged quorum helpers.
 
 use core::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   future::{Future, poll_fn},
   mem,
   pin::{Pin, pin},
   task::Poll,
   time::Duration,
 };
+use std::rc::Rc;
 
 use anydb_obj_common::next_k_subset;
 use anydb_spi_obj::{ObjErr, ObjMeta, ObjResult};
 use hio_exec::{Sleep, sleep, timeout, try_now_ns};
+use hio_sync::Notify;
 
 const INLINE_SLOTS: usize = 16;
-const ADAPTIVE_WINDOW_LEN: usize = 64;
-const MIN_ADAPTIVE_SAMPLES: usize = 8;
 const MIN_ADAPTIVE_HEDGE: Duration = Duration::from_millis(8);
 const ADAPTIVE_DEFAULT_CEIL: Duration = Duration::from_millis(25);
 const MIN_HEDGE_STAGGER: Duration = Duration::from_millis(2);
+const MIN_WRITE_TAIL_WINDOW: Duration = Duration::from_millis(15);
+const DEFAULT_COLD_WRITE_TAIL_WINDOW: Duration = Duration::from_millis(50);
+const MAX_WRITE_TAIL_WINDOW: Duration = Duration::from_millis(200);
+pub(crate) const DEFAULT_WRITE_TAIL_HARD_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const MAX_WRITE_TAIL_HARD_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const MAX_INFLIGHT_WRITE_TAILS: usize = 256;
 
-/// Bounded per-core latency tracker computing a P95-derived adaptive hedge delay.
-pub(crate) struct AdaptiveHedgeWindow {
-  samples_ns: [u64; ADAPTIVE_WINDOW_LEN],
-  cursor: usize,
-  len: usize,
+#[inline]
+fn median_p95_ns(p95_li: &mut [u64]) -> Option<u64> {
+  if p95_li.is_empty() {
+    return None;
+  }
+  p95_li.sort_unstable();
+  Some(p95_li[(p95_li.len() - 1) / 2])
 }
 
-impl AdaptiveHedgeWindow {
-  pub(crate) const fn new() -> Self {
+/// Resolves an adaptive read hedge delay from target healthy drives' per-drive P95 samples.
+pub(crate) fn resolve_hedge_delay_from_p95(
+  p95_li: &mut [u64],
+  hedge_delay: Duration,
+  slow_threshold: Duration,
+) -> Duration {
+  if hedge_delay.is_zero() {
+    return Duration::ZERO;
+  }
+  let Some(p95_ns) = median_p95_ns(p95_li) else {
+    return hedge_delay;
+  };
+  let target = Duration::from_nanos(p95_ns.saturating_mul(2));
+  if hedge_delay == ADAPTIVE_DEFAULT_CEIL {
+    let floor = MIN_ADAPTIVE_HEDGE.min(hedge_delay);
+    target.max(floor).min(hedge_delay)
+  } else if hedge_delay >= slow_threshold {
+    target.max(slow_threshold).min(hedge_delay)
+  } else {
+    hedge_delay
+  }
+}
+
+/// Resolves an adaptive write tail window from target healthy drives' per-drive P95 samples.
+pub(crate) fn resolve_write_tail_from_p95(p95_li: &mut [u64], hard_timeout: Duration) -> Duration {
+  let Some(p95_ns) = median_p95_ns(p95_li) else {
+    return DEFAULT_COLD_WRITE_TAIL_WINDOW.min(hard_timeout);
+  };
+  let target = Duration::from_nanos(p95_ns.saturating_mul(2));
+  target
+    .clamp(MIN_WRITE_TAIL_WINDOW, MAX_WRITE_TAIL_WINDOW)
+    .min(hard_timeout)
+}
+
+/// Single-write cancellation and completion signal shared with async tail tasks.
+pub(crate) struct TailCancelToken {
+  cancelled: Cell<bool>,
+  committed: Cell<bool>,
+  any_failed: Cell<bool>,
+  notify: Notify,
+}
+
+impl TailCancelToken {
+  pub(crate) fn new() -> Self {
     Self {
-      samples_ns: [0; ADAPTIVE_WINDOW_LEN],
-      cursor: 0,
-      len: 0,
+      cancelled: Cell::new(false),
+      committed: Cell::new(false),
+      any_failed: Cell::new(false),
+      notify: Notify::new(),
     }
   }
 
-  pub(crate) fn record_ok(&mut self, elapsed: Duration) {
-    let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-    self.samples_ns[self.cursor] = ns;
-    self.cursor = (self.cursor + 1) % ADAPTIVE_WINDOW_LEN;
-    if self.len < ADAPTIVE_WINDOW_LEN {
-      self.len += 1;
+  pub(crate) fn cancel(&self) {
+    self.cancelled.set(true);
+    self.notify.notify_waiter_li();
+  }
+
+  #[inline]
+  pub(crate) const fn is_cancelled(&self) -> bool {
+    self.cancelled.get()
+  }
+
+  #[inline]
+  pub(crate) fn mark_committed(&self) {
+    self.committed.set(true);
+  }
+
+  #[inline]
+  pub(crate) const fn is_committed(&self) -> bool {
+    self.committed.get()
+  }
+
+  #[inline]
+  pub(crate) fn mark_failed(&self) {
+    self.any_failed.set(true);
+  }
+
+  #[inline]
+  pub(crate) const fn has_failed(&self) -> bool {
+    self.any_failed.get()
+  }
+
+  pub(crate) async fn notified(&self) {
+    self.notify.notified().await;
+  }
+}
+
+/// Bounded per-cluster registry tracking in-flight async write tail tasks for shutdown and draining.
+pub(crate) struct WriteTailGate {
+  pub(crate) inflight_writes: usize,
+  pub(crate) closed: bool,
+  pub(crate) shutdown_notify: Rc<Notify>,
+  pub(crate) idle_notify: Rc<Notify>,
+}
+
+impl WriteTailGate {
+  pub(crate) fn new() -> Self {
+    Self {
+      inflight_writes: 0,
+      closed: false,
+      shutdown_notify: Rc::new(Notify::new()),
+      idle_notify: Rc::new(Notify::new()),
     }
   }
 
-  pub(crate) fn p95_ns(&self) -> Option<u64> {
-    if self.len < MIN_ADAPTIVE_SAMPLES {
+  pub(crate) fn shutdown(&mut self) {
+    self.closed = true;
+    self.shutdown_notify.notify_waiter_li();
+  }
+}
+
+/// RAII guard decrementing [`WriteTailGate::inflight_writes`] and waking drain waiters on drop.
+pub(crate) struct WriteTailTaskGuard {
+  gate: Rc<RefCell<WriteTailGate>>,
+  count: usize,
+}
+
+impl WriteTailTaskGuard {
+  pub(crate) fn try_acquire(
+    gate: &Rc<RefCell<WriteTailGate>>,
+    count: usize,
+  ) -> Option<(Self, Rc<Notify>)> {
+    let mut g = gate.borrow_mut();
+    if g.closed || g.inflight_writes.saturating_add(count) > MAX_INFLIGHT_WRITE_TAILS {
       return None;
     }
-    let mut scratch = self.samples_ns;
-    let valid = &mut scratch[..self.len];
-    let idx = (valid.len() * 95) / 100;
-    let pos = idx.min(valid.len() - 1);
-    let (_, val, _) = valid.select_nth_unstable(pos);
-    Some(*val)
+    g.inflight_writes += count;
+    let shutdown_notify = Rc::clone(&g.shutdown_notify);
+    drop(g);
+    Some((
+      Self {
+        gate: Rc::clone(gate),
+        count,
+      },
+      shutdown_notify,
+    ))
   }
+}
 
-  pub(crate) fn resolve_delay(&self, opts: HedgeOpts) -> Duration {
-    if opts.hedge_delay.is_zero() {
-      return Duration::ZERO;
+impl Drop for WriteTailTaskGuard {
+  fn drop(&mut self) {
+    if self.count == 0 {
+      return;
     }
-    let Some(p95_ns) = self.p95_ns() else {
-      return opts.hedge_delay;
+    let idle_notify = {
+      let mut g = self.gate.borrow_mut();
+      g.inflight_writes = g.inflight_writes.saturating_sub(self.count);
+      (g.inflight_writes == 0).then(|| Rc::clone(&g.idle_notify))
     };
-    let target = Duration::from_nanos(p95_ns.saturating_mul(2));
-    if opts.hedge_delay >= opts.slow_threshold {
-      target.max(opts.slow_threshold).min(opts.hedge_delay)
-    } else if opts.hedge_delay == ADAPTIVE_DEFAULT_CEIL {
-      let floor = MIN_ADAPTIVE_HEDGE.min(opts.hedge_delay);
-      target.max(floor).min(opts.hedge_delay)
-    } else {
-      opts.hedge_delay
+    if let Some(notify) = idle_notify {
+      notify.notify_waiter_li();
     }
   }
 }
 
-thread_local! {
-  static CORE_HEDGE_WINDOW: RefCell<AdaptiveHedgeWindow> = const { RefCell::new(AdaptiveHedgeWindow::new()) };
-}
-
-fn record_adaptive_sample(elapsed: Duration) {
-  CORE_HEDGE_WINDOW.with(|win| win.borrow_mut().record_ok(elapsed));
-}
-
-fn resolve_adaptive_hedge(opts: HedgeOpts) -> Duration {
-  CORE_HEDGE_WINDOW.with(|win| win.borrow().resolve_delay(opts))
+pub(crate) struct InFlightTailWrite<Fut> {
+  pub(crate) endpoint: Box<str>,
+  pub(crate) started: ClockMark,
+  pub(crate) fut: Pin<Box<Fut>>,
 }
 
 #[derive(Clone, Copy)]
@@ -271,7 +379,7 @@ where
     launch_next(&mut next_cand, &mut futs, &mut metas, &mut active_cnt);
   }
 
-  let effective_hedge = resolve_adaptive_hedge(opts);
+  let effective_hedge = opts.hedge_delay;
   let timer_ready = try_now_ns().is_ok();
   let mut hedge_sleep = pin!(None::<Sleep>);
   if next_cand < candidates.len() && timer_ready {
@@ -306,9 +414,6 @@ where
         let elapsed = meta.started.elapsed(now);
         match out {
           DriveOut::Ok(buf) => {
-            if timer_ready && !opts.hedge_delay.is_zero() {
-              record_adaptive_sample(elapsed);
-            }
             on_ok(meta.endpoint, elapsed);
             if results[meta.shard_idx].is_none() {
               results[meta.shard_idx] = Some(buf);
@@ -431,11 +536,11 @@ pub(crate) fn find_valid_k_subset<T, E>(
 
 pub(crate) const CONCURRENT_BATCH_MAX: usize = INLINE_SLOTS;
 
-pub(crate) enum WriteQuorumOutcome {
+pub(crate) enum WriteQuorumOutcome<Fut> {
   Confirmed {
     confirmed_slots: Vec<usize>,
-    complete: bool,
-    abandoned_inflight: bool,
+    sync_failed: bool,
+    tail_writes: Vec<InFlightTailWrite<Fut>>,
   },
   Fatal {
     err: ObjErr,
@@ -454,8 +559,9 @@ pub(crate) struct WriteQuorumCfg {
   pub(crate) tail_window: Duration,
 }
 
-/// Concurrently executes shard writes, finishing after `cfg.tail_window` once `cfg.needed`
-/// succeed (or immediately on fatal error / impossible quorum) without hanging on stalled drives.
+/// Concurrently executes shard writes, returning immediately after `cfg.tail_window` once
+/// `cfg.needed` + durability succeed and yielding any still-in-flight tail futures for
+/// bounded async completion.
 pub(crate) async fn join_writes_quorum_with_tail<'a, Fut>(
   cfg: WriteQuorumCfg,
   jobs: impl IntoIterator<Item = (usize, &'a str, Fut)>,
@@ -463,7 +569,7 @@ pub(crate) async fn join_writes_quorum_with_tail<'a, Fut>(
   mut on_ok: impl FnMut(&str, Duration),
   mut on_err: impl FnMut(&str),
   mut on_tail_timeout: impl FnMut(&str),
-) -> WriteQuorumOutcome
+) -> WriteQuorumOutcome<Fut>
 where
   Fut: Future<Output = ObjResult<ObjMeta>>,
 {
@@ -474,8 +580,8 @@ where
   if needed == 0 {
     return WriteQuorumOutcome::Confirmed {
       confirmed_slots: Vec::new(),
-      complete: true,
-      abandoned_inflight: false,
+      sync_failed: false,
+      tail_writes: Vec::new(),
     };
   }
 
@@ -552,8 +658,8 @@ where
       return if confirmed_slots.len() >= needed && is_durable(&confirmed_slots) {
         Poll::Ready(WriteQuorumOutcome::Confirmed {
           confirmed_slots: mem::take(&mut confirmed_slots),
-          complete: ok_cnt == total,
-          abandoned_inflight: false,
+          sync_failed: had_err,
+          tail_writes: Vec::new(),
         })
       } else {
         Poll::Ready(WriteQuorumOutcome::QuorumImpossible {
@@ -597,6 +703,25 @@ where
           .is_some_and(|s| s.poll(cx).is_ready())
       };
       if timed_out {
+        if ok_cnt >= needed && is_durable(&confirmed_slots) {
+          let mut tail_writes = Vec::with_capacity(remaining);
+          for (i, slot) in metas.iter_mut().enumerate() {
+            if let Some(m) = slot.take()
+              && let Some(fut) = futs[i].take()
+            {
+              tail_writes.push(InFlightTailWrite {
+                endpoint: Box::from(m.endpoint),
+                started: m.started,
+                fut,
+              });
+            }
+          }
+          return Poll::Ready(WriteQuorumOutcome::Confirmed {
+            confirmed_slots: mem::take(&mut confirmed_slots),
+            sync_failed: had_err,
+            tail_writes,
+          });
+        }
         let mut abandoned_inflight = false;
         for (i, slot) in metas.iter_mut().enumerate() {
           if let Some(m) = slot.take() {
@@ -605,18 +730,10 @@ where
             on_tail_timeout(m.endpoint);
           }
         }
-        return Poll::Ready(if ok_cnt >= needed && is_durable(&confirmed_slots) {
-          WriteQuorumOutcome::Confirmed {
-            confirmed_slots: mem::take(&mut confirmed_slots),
-            complete: ok_cnt == total,
-            abandoned_inflight,
-          }
-        } else {
-          WriteQuorumOutcome::QuorumImpossible {
-            succeeded: ok_cnt,
-            confirmed_slots: mem::take(&mut confirmed_slots),
-            abandoned_inflight,
-          }
+        return Poll::Ready(WriteQuorumOutcome::QuorumImpossible {
+          succeeded: ok_cnt,
+          confirmed_slots: mem::take(&mut confirmed_slots),
+          abandoned_inflight,
         });
       }
     }

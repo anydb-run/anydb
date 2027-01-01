@@ -68,17 +68,17 @@ pub(super) fn trigger_oid_state<S: MetaSource>(
   ctx: &SysContext,
   scope_li: &[Scope],
   oid: u32,
-) -> State {
+) -> Result<State> {
   for scope in scope_li {
     if let Some(trigger) = source
       .trigger_li(scope.org, scope.db)
       .into_iter()
       .find(|trigger| trigger.oid == oid)
     {
-      return State::Buffer {
-        row_li: vec![user_trigger_row(&trigger)],
+      return Ok(State::Buffer {
+        row_li: vec![user_trigger_row(&trigger)?],
         next: 0,
-      };
+      });
     }
     if oid < crate::OID_START {
       continue;
@@ -92,18 +92,21 @@ pub(super) fn trigger_oid_state<S: MetaSource>(
     };
     let row_ctx = TableRowCtx {
       kind: CatalogKind::Trigger,
+      ctx,
       source,
       scope: *scope,
       oid_map: &oid_map,
+      index_li: &[],
+      triggers: None,
     };
-    if let Some((row, _)) = trigger_row(&row_ctx, &table, slot as usize) {
-      return State::Buffer {
+    if let Some((row, _)) = trigger_row(&row_ctx, &table, slot as usize)? {
+      return Ok(State::Buffer {
         row_li: vec![row],
         next: 0,
-      };
+      });
     }
   }
-  State::Done
+  Ok(State::Done)
 }
 
 fn table_needs_derived_oid(kind: CatalogKind, table: &TableSnapshot) -> bool {
@@ -129,7 +132,7 @@ pub(super) fn point_table_state<S: MetaSource>(
   table: TableSnapshot,
   source: &S,
   ctx: &SysContext,
-) -> State {
+) -> Result<State> {
   let scope = Scope {
     org: table.meta.org_id,
     db: table.meta.db_id,
@@ -142,19 +145,29 @@ pub(super) fn point_table_state<S: MetaSource>(
   } else {
     Rc::new(DerivedOidMap::default())
   };
+  let index_li = if needs_index_li(kind) {
+    effective_index_li(&table, &oid_map)
+  } else {
+    Vec::new()
+  };
+  let triggers = (kind == CatalogKind::Trigger)
+    .then(|| source.trigger_li_for_table(scope.org, scope.db, table.meta.pg_oid));
   let row_ctx = TableRowCtx {
     kind,
+    ctx,
     source,
     scope,
     oid_map: &oid_map,
+    index_li: &index_li,
+    triggers: triggers.as_deref(),
   };
   let mut row_li = Vec::new();
   let mut inner = 0;
-  while let Some((row, next_inner)) = table_row_as(&row_ctx, &table, inner, &schema) {
+  while let Some((row, next_inner)) = table_row_as(&row_ctx, &table, inner, &schema)? {
     row_li.push(row);
     inner = next_inner;
   }
-  State::Buffer { row_li, next: 0 }
+  Ok(State::Buffer { row_li, next: 0 })
 }
 
 pub(super) fn schema_id_from_pg_oid(oid: u32) -> Option<SchemaId> {
@@ -188,18 +201,37 @@ pub(super) fn schema_name_for<S: MetaSource>(
     })
 }
 
+/// Resolves a view's SQL definition, failing closed when a user view lacks one.
+pub(crate) fn require_view_definition<S: MetaSource>(
+  source: &S,
+  scope: Scope,
+  view: &ViewMeta,
+) -> Result<String> {
+  if let Some(definition) = source.view_definition(scope.org, scope.db, view.view_id) {
+    return Ok(definition);
+  }
+  if matches!(
+    view.schema_id,
+    crate::PG_CATALOG_SCHEMA_ID
+      | crate::INFORMATION_SCHEMA_ID
+      | crate::ANYDB_SCHEMA_ID
+      | crate::CRON_SCHEMA_ID
+  ) {
+    return Ok(String::new());
+  }
+  Err(Error::NotFound(format!("view {} definition", view.view_id)))
+}
+
 pub(super) fn view_row_for<S: MetaSource>(
   kind: CatalogKind,
   source: &S,
   scope: Scope,
   view: &ViewMeta,
-) -> Row {
+) -> Result<Row> {
   let schema = schema_name_for(source, scope, view.schema_id);
   let owner = owner_role_name(source, scope, view.schema_id);
-  let definition = source
-    .view_definition(scope.org, scope.db, view.view_id)
-    .unwrap_or_default();
-  match kind {
+  let definition = require_view_definition(source, scope, view)?;
+  Ok(match kind {
     CatalogKind::View => vec![
       datum::text(schema),
       datum::text(view.name.as_str()),
@@ -216,7 +248,7 @@ pub(super) fn view_row_for<S: MetaSource>(
       datum::text(definition),
     ],
     _ => Vec::new(),
-  }
+  })
 }
 
 pub(super) fn sequence_row_for<S: MetaSource>(
@@ -265,8 +297,8 @@ pub(super) fn database_row<S: MetaSource>(
   source: &S,
   scope: Scope,
   db: &anydb_catalog::DatabaseMeta,
-) -> Row {
-  vec![
+) -> Result<Row> {
+  Ok(vec![
     datum::oid(db.pg_oid),
     datum::text(db.name.as_str()),
     datum::oid(role_pg_oid(source, scope.org, db.owner_role_id)),
@@ -295,12 +327,16 @@ pub(super) fn database_row<S: MetaSource>(
       AclBitKind::Database,
       source.obj_acl_grant_li(scope.org, db.db_id, OBJ_ACL_DB, db.db_id.get()),
       true,
-    ),
-  ]
+    )?,
+  ])
 }
 
-pub(super) fn namespace_row<S: MetaSource>(source: &S, scope: Scope, schema: &SchemaMeta) -> Row {
-  vec![
+pub(super) fn namespace_row<S: MetaSource>(
+  source: &S,
+  scope: Scope,
+  schema: &SchemaMeta,
+) -> Result<Row> {
+  Ok(vec![
     datum::oid(schema_pg_oid(schema.schema_id)),
     datum::text(schema.name.as_str()),
     datum::oid(role_pg_oid(source, scope.org, schema.owner_role_id)),
@@ -311,12 +347,15 @@ pub(super) fn namespace_row<S: MetaSource>(source: &S, scope: Scope, schema: &Sc
       AclBitKind::Schema,
       source.obj_acl_grant_li(scope.org, scope.db, OBJ_ACL_SCHEMA, schema.schema_id.get()),
       true,
-    ),
-  ]
+    )?,
+  ])
 }
 
 /// Builds `pg_default_acl` rows grouped by `(owner, schema, obj_kind)`.
-pub(super) fn default_acl_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row> {
+pub(super) fn default_acl_row_li<S: MetaSource>(
+  source: &S,
+  scope_li: &[Scope],
+) -> Result<Vec<Row>> {
   let mut out = Vec::new();
   for scope in scope_li {
     let mut entry_li: Vec<DefaultAclMeta> = source
@@ -357,7 +396,7 @@ pub(super) fn default_acl_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) 
         _ => (AclBitKind::Relation, "T"),
       };
       let defaclacl =
-        format_acl_array_datum(source, scope.org, head.owner_id, bit_kind, &grant_li, false);
+        format_acl_array_datum(source, scope.org, head.owner_id, bit_kind, &grant_li, false)?;
       if !matches!(&defaclacl, OwnedDatum::Array(arr) if arr.as_ref().is_empty()) {
         let oid = FIRST_NORMAL_OBJECT_ID.saturating_add(out.len() as u32);
         out.push(vec![
@@ -370,7 +409,7 @@ pub(super) fn default_acl_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) 
       }
     }
   }
-  out
+  Ok(out)
 }
 
 pub(super) fn setting_row(name: &str, value: &str) -> Row {
@@ -395,11 +434,11 @@ pub(super) fn setting_row(name: &str, value: &str) -> Row {
   ]
 }
 
-pub(super) fn dict_row(row_li: DictRowList, index: usize) -> Option<Row> {
-  match row_li {
+pub(super) fn dict_row(row_li: DictRowList, index: usize) -> Result<Option<Row>> {
+  Ok(match row_li {
     DictRowList::Type(row_li) => row_li.get(index).map(type_row),
     DictRowList::Operator(row_li) => row_li.get(index).map(operator_row),
-    DictRowList::Proc(row_li) => row_li.get(index).map(proc_row),
+    DictRowList::Proc(row_li) => row_li.get(index).map(proc_row).transpose()?,
     DictRowList::Am(row_li) => row_li.get(index).map(|row| {
       vec![
         datum::oid(row.oid),
@@ -457,7 +496,7 @@ pub(super) fn dict_row(row_li: DictRowList, index: usize) -> Option<Row> {
       ]
     }),
     DictRowList::Aggregate(row_li) => row_li.get(index).map(|row| {
-      let out = vec![
+      vec![
         datum::oid(row.func),
         datum::text(String::from(row.kind)),
         datum::int(i64::from(row.direct_arg_cnt)),
@@ -480,8 +519,7 @@ pub(super) fn dict_row(row_li: DictRowList, index: usize) -> Option<Row> {
         datum::int(0),
         OwnedDatum::Null,
         OwnedDatum::Null,
-      ];
-      out
+      ]
     }),
     DictRowList::Opclass(row_li) => row_li.get(index).map(|row| {
       vec![
@@ -528,7 +566,7 @@ pub(super) fn dict_row(row_li: DictRowList, index: usize) -> Option<Row> {
         datum::oid(row.func),
       ]
     }),
-  }
+  })
 }
 
 pub(super) fn type_row(row: &dict::PgTypeRow) -> Row {
@@ -574,14 +612,10 @@ pub(super) fn type_row(row: &dict::PgTypeRow) -> Row {
 
 /// Static `pg_type` dictionary rows materialized into generic rows.
 pub(super) fn static_type_row_li() -> Vec<Row> {
-  let list = dict::dict_row_li(DictKind::Type);
-  let mut out = Vec::with_capacity(list.len());
-  for index in 0..list.len() {
-    if let Some(row) = dict_row(list, index) {
-      out.push(row);
-    }
-  }
-  out
+  let DictRowList::Type(list) = dict::dict_row_li(DictKind::Type) else {
+    return Vec::new();
+  };
+  list.iter().map(type_row).collect()
 }
 
 /// Resolves the `relowner` of a view or sequence through its schema owner,

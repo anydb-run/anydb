@@ -68,7 +68,11 @@ impl ObjStore for SegBoundedObjStore {
         actual: data.len(),
       });
     }
-    if let Some(cap) = self.state.borrow().stream_cap
+    let key_str = key.as_str();
+    let is_wal = key_str.contains("/wal/");
+    let is_manifest = key_str.contains("/manifest");
+    if !is_manifest
+      && let Some(cap) = self.state.borrow().stream_cap
       && (data.len() as u64) > cap
     {
       return Err(ObjErr::PayloadTooLarge {
@@ -76,10 +80,6 @@ impl ObjStore for SegBoundedObjStore {
         actual: data.len(),
       });
     }
-
-    let key_str = key.as_str();
-    let is_wal = key_str.contains("/wal/");
-    let is_manifest = key_str.contains("/manifest");
     let commit_then_fail = {
       let mut st = self.state.borrow_mut();
       if is_wal {

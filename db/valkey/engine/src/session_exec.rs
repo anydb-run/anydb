@@ -1,93 +1,49 @@
 //! Session command execution, pipeline helpers, and post-commit hooks.
 
+#[path = "session_exec_fast.rs"]
+mod fast;
+
+use core::result::Result as CoreResult;
+
 use anydb_base::{RawUsageDelta, now_ms};
-use anydb_ddl::{
-  VALKEY_DB_HEAD_LEN, VALKEY_META_PREFIX_LEN, VALKEY_META_TAG, VALKEY_SPACE_IDENTITY,
-  VALKEY_SPACE_ROTATION, ValkeyDbHead,
-};
+use anydb_ddl::{VALKEY_SPACE_IDENTITY, VALKEY_SPACE_ROTATION, ValkeyDbHead};
 use anydb_spi_kv::KvStore;
 use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::{
-  self as proto, CmdArg, CmdArgLi, Error, Request, RequestDecoder, RespFrame, RespVersion,
+  self as proto, CmdArg, CmdArgLi, Error, RequestCursor, RequestDecoder, RespFrame, RespVersion,
 };
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
-use ihash::fnv1a64;
 
 use crate::{
   Failure, METERING_ENABLED, Meter, OUTPUT_WATERMARK, PipelineOutcome, ReplySink, Result,
   ScanCursors, Session,
   cmd::{
-    self, CmdDesc, CmdId, Entry, EntryFlags, KeyExtract, is_control_cmd, resolve as resolve_cmd,
+    self, CmdDesc, CmdId, ConnClass, EntryFlags, KeyExtract, ResolveErr, ResolvedCmd, WireRoute,
+    resolve_wire,
   },
   meter, script,
-  storage::{self, Batch, blocking, key, live_string},
+  storage::{self, Batch, blocking, key},
   tracking::{CommitInvalidator, KeyScope, TrackingHandle},
   tx,
 };
 
-pub(crate) fn decode<'a>(decoder: &mut RequestDecoder<'a>) -> proto::Result<Option<CmdArgLi<'a>>> {
-  match decoder.next_request() {
-    Ok(Some(Request::Frame(frame))) => CmdArgLi::from_frame(&frame).map(Some),
-    Ok(Some(Request::Inline(args))) => Ok(Some(CmdArgLi::from_arg_li(args))),
-    Ok(None) | Err(Error::Incomplete) => Ok(None),
+pub(crate) fn decode<'a>(
+  decoder: &mut RequestDecoder<'a>,
+  cursor: &mut RequestCursor,
+  out: &mut CmdArgLi<'a>,
+) -> proto::Result<bool> {
+  match decoder.next_cmd_into(cursor, out) {
+    Ok(done) => Ok(done),
+    Err(Error::Incomplete) => Ok(false),
     Err(e) => Err(e),
   }
 }
 
-const GET_KEY_HEADER_LEN: usize = VALKEY_META_PREFIX_LEN + 8;
-const GET_KEY_STACK_CAP: usize = 256;
-const MAX_GET_KEY_SCRATCH: usize = 4096;
-
 /// Resolves the cached batch timestamp or reads `now_ms()` once for the batch.
 #[inline]
-fn resolve_now(batch_now: &mut Option<u64>) -> u64 {
+pub(super) fn resolve_now(batch_now: &mut Option<u64>) -> u64 {
   *batch_now.get_or_insert_with(now_ms)
-}
-
-#[inline]
-fn write_meta_key(dst: &mut [u8], head: ValkeyDbHead, raw: &[u8]) -> Option<()> {
-  let (prefix, rest) = dst.split_at_mut_checked(VALKEY_DB_HEAD_LEN)?;
-  prefix.copy_from_slice(&head.encode());
-  let (tag, rest) = rest.split_first_mut()?;
-  *tag = VALKEY_META_TAG;
-  let (hash_slot, key_slot) = rest.split_at_mut_checked(8)?;
-  hash_slot.copy_from_slice(&fnv1a64(raw).to_be_bytes());
-  key_slot.get_mut(..raw.len())?.copy_from_slice(raw);
-  Some(())
-}
-
-async fn load_get_value<K: KvStore>(
-  store: &K,
-  head: ValkeyDbHead,
-  raw: &[u8],
-  scratch: &mut Vec<u8>,
-) -> Result<Option<Vec<u8>>> {
-  let total_len = GET_KEY_HEADER_LEN
-    .checked_add(raw.len())
-    .ok_or(Failure::Storage)?;
-  if total_len <= GET_KEY_STACK_CAP {
-    let mut stack = [0_u8; GET_KEY_STACK_CAP];
-    let slot = stack.get_mut(..total_len).ok_or(Failure::Storage)?;
-    write_meta_key(slot, head, raw).ok_or(Failure::Storage)?;
-    return Ok(store.get(slot, None, None).await?);
-  }
-  scratch.clear();
-  scratch.reserve(total_len);
-  scratch.extend_from_slice(&head.encode());
-  scratch.push(VALKEY_META_TAG);
-  scratch.extend_from_slice(&fnv1a64(raw).to_be_bytes());
-  scratch.extend_from_slice(raw);
-  let value = store.get(scratch.as_slice(), None, None).await?;
-  if scratch.capacity() > MAX_GET_KEY_SCRATCH {
-    *scratch = Vec::new();
-  }
-  Ok(value)
-}
-
-/// Builds the borrowed `GET` reply frame for one stored value.
-fn get_frame(value: Option<&[u8]>, now: u64) -> Result<RespFrame<'_>> {
-  Ok(RespFrame::Bulk(live_string(value, now)?))
 }
 
 /// Per-command execution I/O and connection-scoped state passed outside `Session`.
@@ -198,18 +154,16 @@ pub(crate) fn record_write_tracking(
     CmdId::FlushDb | CmdId::Eval | CmdId::EvalSha | CmdId::Fcall => {
       inv.record_flush_scope();
     }
-    CmdId::Copy | CmdId::Rename | CmdId::RenameNx => {
-      if let Some(src) = args.first()
-        && desc.id != CmdId::Copy
+    CmdId::Copy
+    | CmdId::Rename
+    | CmdId::RenameNx
+    | CmdId::Lmove
+    | CmdId::Rpoplpush
+    | CmdId::Blmove
+    | CmdId::Brpoplpush => {
+      if desc.id != CmdId::Copy
+        && let Some(src) = args.first()
       {
-        inv.record_key(src.as_bytes());
-      }
-      if let Some(dst) = args.get(1) {
-        inv.record_key(dst.as_bytes());
-      }
-    }
-    CmdId::Lmove | CmdId::Rpoplpush | CmdId::Blmove | CmdId::Brpoplpush => {
-      if let Some(src) = args.first() {
         inv.record_key(src.as_bytes());
       }
       if let Some(dst) = args.get(1) {
@@ -255,15 +209,14 @@ pub(crate) fn record_write_tracking(
 /// Records read keys and consumes one-shot `CLIENT CACHING` flags for all
 /// queued commands of a committed or verified read-only `EXEC`.
 pub(crate) fn record_tx_reads(handle: &TrackingHandle, head: ValkeyDbHead, taken: &tx::TxState) {
+  let mut borrowed = Vec::new();
   for item in taken.queue.iter() {
     let tx::QueuedItem::Cmd { desc, args } = item else {
       handle.consume_caching_flag();
       continue;
     };
-    let borrowed: Vec<CmdArg<'_>> = args
-      .iter()
-      .map(|a| CmdArg::Borrowed(a.as_slice()))
-      .collect();
+    borrowed.clear();
+    borrowed.extend(args.iter().map(|a| CmdArg::Borrowed(a.as_slice())));
     record_read_tracking(handle, head, desc, &borrowed);
   }
 }
@@ -280,6 +233,7 @@ pub(crate) fn post_commit_tx(
     record_tx_reads(handle, head, taken);
   }
   let mut invalidator = tracking.map(TrackingHandle::begin_commit);
+  let mut borrowed = Vec::new();
   for (item, reply) in taken.queue.iter().zip(replies.iter()) {
     let tx::QueuedItem::Cmd { desc, args } = item else {
       continue;
@@ -287,10 +241,8 @@ pub(crate) fn post_commit_tx(
     if matches!(reply, Reply::Error(_)) {
       continue;
     }
-    let borrowed: Vec<CmdArg<'_>> = args
-      .iter()
-      .map(|a| CmdArg::Borrowed(a.as_slice()))
-      .collect();
+    borrowed.clear();
+    borrowed.extend(args.iter().map(|a| CmdArg::Borrowed(a.as_slice())));
     if desc.id == CmdId::Xadd
       && let Some(first) = borrowed.first()
     {
@@ -307,15 +259,16 @@ pub(crate) fn post_commit_tx(
 }
 
 impl Session {
-  /// Executes one decoded command with connection-scoped state.
+  /// Executes one decoded command with connection-scoped state and pre-resolved routing.
   pub(crate) async fn execute_into_with<K: KvStore>(
     &mut self,
     store: &K,
     cmd: &CmdArgLi<'_>,
+    pre_resolved: CoreResult<ResolvedCmd, ResolveErr>,
     io: &mut ExecIo<'_, '_>,
   ) -> proto::Result<bool> {
     let before = io.sink.out.len();
-    let failure = match self.execute(store, cmd, io).await {
+    let failure = match self.execute(store, cmd, pre_resolved, io).await {
       Ok(()) => None,
       Err(err) => {
         io.sink.out.truncate(before);
@@ -350,6 +303,8 @@ impl Session {
     state: &mut PipelineState<'_>,
   ) -> proto::Result<PipelineOutcome> {
     let mut decoder = RequestDecoder::new(raw);
+    let mut cursor = RequestCursor::new();
+    let mut cmd = CmdArgLi::new();
     let mut consumed = 0;
     let start = sink.out.len();
     let now = if METERING_ENABLED { now_ms() } else { 0 };
@@ -357,12 +312,20 @@ impl Session {
     let mut key_scratch = Vec::new();
     let mut delta = RawUsageDelta::default();
     let result = async {
-      while let Some(cmd) = decode(&mut decoder)? {
-        if !cmd.is_empty() && is_control_cmd(cmd.name().unwrap_or_default()) {
-          break;
-        }
+      while decode(&mut decoder, &mut cursor, &mut cmd)? {
+        let pre_resolved = if cmd.is_empty() {
+          None
+        } else {
+          let args = cmd.rest();
+          let sub = args.first().map(CmdArg::as_bytes);
+          match resolve_wire(cmd.name().unwrap_or_default(), sub, args.len()) {
+            WireRoute::Conn(ConnClass::Auth | ConnClass::Hello) => break,
+            WireRoute::Conn(_) => Some(Err(ResolveErr::Unsupported)),
+            WireRoute::Session(res) => Some(res),
+          }
+        };
         consumed = decoder.position();
-        if !cmd.is_empty() {
+        if let Some(pre_resolved) = pre_resolved {
           let mut io = ExecIo {
             sink,
             cursors: state.cursors,
@@ -375,7 +338,10 @@ impl Session {
             batch_now: &mut batch_now,
             key_scratch: &mut key_scratch,
           };
-          if !self.execute_into_with(store, &cmd, &mut io).await? {
+          if !self
+            .execute_into_with(store, &cmd, pre_resolved, &mut io)
+            .await?
+          {
             return Ok(PipelineOutcome::Oversize);
           }
         }
@@ -472,6 +438,7 @@ impl Session {
     &mut self,
     store: &K,
     cmd: &CmdArgLi<'_>,
+    pre_resolved: CoreResult<ResolvedCmd, ResolveErr>,
     io: &mut ExecIo<'_, '_>,
   ) -> Result<()> {
     let mut dispatch_ctx = tx::DispatchCtx {
@@ -489,21 +456,8 @@ impl Session {
     if handled? {
       return Ok(());
     }
-    let sink = &mut *io.sink;
-    let cursors = &mut *io.cursors;
-    let cpu = &mut io.usage.lua_cpu_ns;
-    let abort = io.abort;
-    let tracking = io.tracking;
-    let batch_now = &mut *io.batch_now;
-    let key_scratch = &mut *io.key_scratch;
     let args = cmd.rest();
-    let sub = args.first().map(CmdArg::as_bytes);
-    let resolved = resolve_cmd(
-      Entry::Session,
-      cmd.name().unwrap_or_default(),
-      sub,
-      args.len(),
-    )?;
+    let resolved = pre_resolved?;
     let id = resolved.desc.id;
     let head = ValkeyDbHead::new(
       self.org,
@@ -515,9 +469,21 @@ impl Session {
       },
       self.db,
     );
-    if let Some(handle) = tracking {
+    if let Some(handle) = io.tracking {
       record_read_tracking(handle, head, resolved.desc, args);
     }
+    if matches!(
+      fast::try_execute(self, store, id, args, head, io).await?,
+      fast::FastOutcome::Done
+    ) {
+      return Ok(());
+    }
+    let sink = &mut *io.sink;
+    let cursors = &mut *io.cursors;
+    let cpu = &mut io.usage.lua_cpu_ns;
+    let abort = io.abort;
+    let tracking = io.tracking;
+    let batch_now = &mut *io.batch_now;
     let reply = match id {
       CmdId::Info | CmdId::Role | CmdId::Time => {
         let now = if id == CmdId::Info {
@@ -560,12 +526,7 @@ impl Session {
           let mut inv = handle.begin_commit();
           inv.record_flush_scope();
           inv.commit();
-          handle.update_scope(KeyScope::from_head(ValkeyDbHead::new(
-            self.org,
-            self.generation,
-            head.space,
-            self.db,
-          )));
+          handle.update_scope(KeyScope::from_head(head));
         }
         reply
       }
@@ -633,15 +594,6 @@ impl Session {
         } else {
           return Err(Failure::Command("NOPERM database not granted"));
         }
-      }
-      CmdId::Get => {
-        let raw = args[0].as_bytes();
-        self.access.check(raw, false)?;
-        let value = load_get_value(store, head, raw, key_scratch).await?;
-        let now = value.as_ref().map_or(0, |_| resolve_now(batch_now));
-        let frame = get_frame(value.as_deref(), now)?;
-        sink.put_frame(&frame, self.version)?;
-        return Ok(());
       }
       CmdId::ScriptExists
       | CmdId::ScriptFlush

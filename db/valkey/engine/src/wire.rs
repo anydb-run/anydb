@@ -5,7 +5,9 @@ use std::{rc::Rc, time::Instant};
 use anydb_base::{RawUsageDelta, now_ms};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
-use anydb_valkey_proto::{RequestDecoder, put_error};
+use anydb_valkey_proto::{
+  CmdArg, CmdArgLi, RequestCursor, RequestDecoder, RespVersion, put_error, put_noauth,
+};
 use hio::{
   Either,
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
@@ -21,7 +23,7 @@ use hio_sync::{AbortToken, Semaphore};
 use crate::{
   ExecIo, Meter, ReplySink, ScanCursors, Session,
   blocking::WaiterHub,
-  cmd::client::ClientMeta,
+  cmd::{ConnClass, WireRoute, client::ClientMeta, resolve_wire},
   decode, fits_output_limit,
   pubsub::{PubSubHub, SubHandle},
   replica::{ReaderBoard, ReaderPin},
@@ -207,60 +209,6 @@ async fn read_chunk<S: AsyncReadRent>(
   Some((read.ok()?, buf))
 }
 
-#[inline]
-fn may_yield_cmd(name: &[u8]) -> bool {
-  matches!(
-    name.first(),
-    Some(
-      b'B'
-        | b'b'
-        | b'D'
-        | b'd'
-        | b'E'
-        | b'e'
-        | b'F'
-        | b'f'
-        | b'I'
-        | b'i'
-        | b'K'
-        | b'k'
-        | b'R'
-        | b'r'
-        | b'S'
-        | b's'
-        | b'W'
-        | b'w'
-        | b'X'
-        | b'x'
-    )
-  ) && (name.eq_ignore_ascii_case(b"BLPOP")
-    || name.eq_ignore_ascii_case(b"BRPOP")
-    || name.eq_ignore_ascii_case(b"BLMOVE")
-    || name.eq_ignore_ascii_case(b"BRPOPLPUSH")
-    || name.eq_ignore_ascii_case(b"BLMPOP")
-    || name.eq_ignore_ascii_case(b"BZPOPMIN")
-    || name.eq_ignore_ascii_case(b"BZPOPMAX")
-    || name.eq_ignore_ascii_case(b"BZMPOP")
-    || name.eq_ignore_ascii_case(b"XREAD")
-    || name.eq_ignore_ascii_case(b"XREADGROUP")
-    || name.eq_ignore_ascii_case(b"EVAL")
-    || name.eq_ignore_ascii_case(b"EVAL_RO")
-    || name.eq_ignore_ascii_case(b"EVALSHA")
-    || name.eq_ignore_ascii_case(b"EVALSHA_RO")
-    || name.eq_ignore_ascii_case(b"FCALL")
-    || name.eq_ignore_ascii_case(b"FCALL_RO")
-    || name.eq_ignore_ascii_case(b"EXEC")
-    || name.eq_ignore_ascii_case(b"FLUSHDB")
-    || name.eq_ignore_ascii_case(b"SCAN")
-    || name.eq_ignore_ascii_case(b"KEYS")
-    || name.eq_ignore_ascii_case(b"DBSIZE")
-    || name.eq_ignore_ascii_case(b"RANDOMKEY")
-    || name.eq_ignore_ascii_case(b"INFO")
-    || name.eq_ignore_ascii_case(b"SCRIPT")
-    || name.eq_ignore_ascii_case(b"FUNCTION")
-    || name.eq_ignore_ascii_case(b"WATCH"))
-}
-
 async fn flush_out<S: AsyncWriteRent>(
   stream: &mut S,
   out: LocalBufMut,
@@ -318,6 +266,7 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
   let mut key_scratch = Vec::new();
   let mut out = LocalBufMut::new();
   let mut usage = MeteredUsage::new(&ctx.meter);
+  let mut cursor = RequestCursor::new();
   loop {
     if !drain_pushes(login.as_ref(), &mut out, &mut usage) {
       usage.settle();
@@ -364,6 +313,7 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
     let mut batch_now = None;
     {
       let mut decoder = RequestDecoder::new(raw);
+      let mut cmd = CmdArgLi::new();
       loop {
         if decoder.is_empty() {
           break;
@@ -388,14 +338,17 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
           needs_maintain = false;
         }
         let start = decoder.position();
-        let cmd = match decode(&mut decoder) {
-          Ok(Some(cmd)) => cmd,
-          Ok(None) => break,
+        match decode(&mut decoder, &mut cursor, &mut cmd) {
+          Ok(true) => {}
+          Ok(false) => {
+            consumed = decoder.position();
+            break;
+          }
           Err(_) => {
             usage.settle();
             return None;
           }
-        };
+        }
         let end = decoder.position();
         consumed = end;
         let read_len = (end - start) as u64;
@@ -406,36 +359,72 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
           usage.add_bytes(read_len, 0);
           continue;
         }
-        let mut route = ConnRoute {
-          login: &mut login,
-          client: &mut client,
-          gate: &mut gate,
-          out: &mut out,
-          usage: &mut usage,
-        };
-        match wire_client::try_route_conn(ctx, &cmd, read_len, &mut route) {
-          Ok(RouteOutcome::Handled(ConnAction::Continue)) => continue,
-          Ok(RouteOutcome::Handled(ConnAction::Reset)) => continue,
-          Ok(RouteOutcome::Handled(ConnAction::Close)) => {
-            close_after_flush = true;
-            break;
-          }
-          Ok(RouteOutcome::Oversize(keep)) => {
-            usage.settle();
-            let session = login.as_ref().map(|current| &current.session);
-            return reject_oversize(&mut stream, out, keep, &ctx.meter, session, ctx.io_timeout)
-              .await;
-          }
-          Ok(RouteOutcome::PassThrough) => {}
-          Err(_) => {
-            usage.settle();
-            return None;
-          }
-        }
+        let args = cmd.rest();
         let name = cmd.name().unwrap_or_default();
-        let control_cmd = name.eq_ignore_ascii_case(b"AUTH") || name.eq_ignore_ascii_case(b"HELLO");
-        if !control_cmd && let Some(current) = login.as_mut() {
+        let sub = args.first().map(CmdArg::as_bytes);
+        let routed = resolve_wire(name, sub, args.len());
+        let in_resp2_pubsub = login.as_ref().is_some_and(|active| {
+          active.sub.is_subscribed() && active.session.version == RespVersion::Resp2
+        });
+        let session_res = if in_resp2_pubsub
+          || matches!(
+            routed,
+            WireRoute::Conn(
+              ConnClass::Quit
+                | ConnClass::Reset
+                | ConnClass::Echo
+                | ConnClass::Client
+                | ConnClass::PubSub,
+            )
+          ) {
+          let mut route = ConnRoute {
+            login: &mut login,
+            client: &mut client,
+            gate: &mut gate,
+            out: &mut out,
+            usage: &mut usage,
+          };
+          match wire_client::try_route_conn(ctx, &cmd, read_len, &mut route) {
+            Ok(RouteOutcome::Handled(ConnAction::Continue)) => continue,
+            Ok(RouteOutcome::Handled(ConnAction::Reset)) => continue,
+            Ok(RouteOutcome::Handled(ConnAction::Close)) => {
+              close_after_flush = true;
+              break;
+            }
+            Ok(RouteOutcome::Oversize(keep)) => {
+              usage.settle();
+              let session = login.as_ref().map(|current| &current.session);
+              return reject_oversize(&mut stream, out, keep, &ctx.meter, session, ctx.io_timeout)
+                .await;
+            }
+            Ok(RouteOutcome::PassThrough) => match routed {
+              WireRoute::Conn(ConnClass::Auth | ConnClass::Hello) => None,
+              WireRoute::Session(res) => Some(res),
+              WireRoute::Conn(_) => continue,
+            },
+            Err(_) => {
+              usage.settle();
+              return None;
+            }
+          }
+        } else {
+          match routed {
+            WireRoute::Conn(ConnClass::Auth | ConnClass::Hello) => None,
+            WireRoute::Conn(_) => continue,
+            WireRoute::Session(res) => Some(res),
+          }
+        };
+        if let Some(pre_resolved) = session_res {
+          let Some(current) = login.as_mut() else {
+            if !gate.is_suppressed() && put_noauth(&mut out).is_err() {
+              usage.settle();
+              return None;
+            }
+            gate.finish_cmd();
+            continue;
+          };
           let before = out.len();
+          let may_yield = pre_resolved.as_ref().is_ok_and(|r| r.desc.may_yield());
           let outcome = {
             usage.prepare(&current.session);
             usage.add_bytes(read_len, 0);
@@ -457,10 +446,10 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
             };
             current
               .session
-              .execute_into_with(&ctx.kv, &cmd, &mut io)
+              .execute_into_with(&ctx.kv, &cmd, pre_resolved, &mut io)
               .await
           };
-          if may_yield_cmd(name) {
+          if may_yield {
             needs_maintain = true;
             batch_now = None;
           }

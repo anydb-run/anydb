@@ -228,3 +228,118 @@ fn scalar_regtype_to_text_uses_host_rendering() {
   let rendered = cast(&mut plan, reg, SqlType::Text);
   assert_eq!(eval(&plan, rendered), OwnedDatum::Text("pg_class".into()));
 }
+
+#[test]
+fn deep_sys_cast_preserves_col_slot_and_sys_flag() {
+  use anydb_exec::{EvalScratch, eval_expr_with_env};
+  use anydb_expr::BinaryOp;
+
+  let mut plan = PlanIr::new();
+  let text = text_slot(&mut plan, "pg_class");
+  let reg = cast(&mut plan, text, SqlType::Regtype);
+  let rendered = cast(&mut plan, reg, SqlType::Text);
+  let expected_text = text_slot(&mut plan, "pg_class");
+
+  plan.slot_li.push(Slot::Literal(BoundValue::Int8(1)));
+  plan.slot_li.push(Slot::Param(0));
+  let param_slot = u32::try_from(plan.slot_li.len() - 1).unwrap_or(0);
+  let bool_ty = ExprTy {
+    sql_type: SqlType::Bool,
+    nullable: false,
+  };
+  let int_ty = ExprTy {
+    sql_type: SqlType::Int8,
+    nullable: true,
+  };
+
+  let col = plan.push_expr(ExprNode::Column(4), int_ty).expect("column");
+  let param = plan
+    .push_expr(ExprNode::Param(param_slot), int_ty)
+    .expect("param");
+  let col_match = plan
+    .push_expr(
+      ExprNode::IsDistinct {
+        left: col,
+        right: param,
+        negated: true,
+      },
+      bool_ty,
+    )
+    .expect("is not distinct");
+  let reg_match = plan
+    .push_expr(
+      ExprNode::Binary {
+        op: BinaryOp::Eq,
+        left: rendered,
+        right: expected_text,
+      },
+      bool_ty,
+    )
+    .expect("eq");
+  let mut cur = plan
+    .push_expr(ExprNode::And(col_match, reg_match), bool_ty)
+    .expect("and");
+  let true_node = plan.push_expr(ExprNode::Bool(true), bool_ty).expect("true");
+
+  for _ in 0..530 {
+    cur = plan
+      .push_expr(ExprNode::And(true_node, cur), bool_ty)
+      .expect("nested and");
+  }
+
+  let row = vec![
+    OwnedDatum::Int8(0),
+    OwnedDatum::Int8(1),
+    OwnedDatum::Int8(2),
+    OwnedDatum::Int8(3),
+    OwnedDatum::Int8(42),
+  ];
+  let host = SysEvalHost::new(RegProvider);
+  let plan_ref = PlanIr::as_ref(&plan);
+  let mut scratch = EvalScratch::new(&plan_ref);
+
+  let ok_slot = SlotValue {
+    param_li: vec![OwnedDatum::Int8(42)],
+    ..SlotValue::default()
+  };
+  assert_eq!(
+    eval_expr_with_env(
+      &plan_ref,
+      cur,
+      &row,
+      &ok_slot,
+      &mut scratch,
+      EvalEnv::pg().with_host(&host),
+    )
+    .expect("evaluated deep sys expr"),
+    OwnedDatum::Bool(true)
+  );
+  assert_eq!(
+    eval_expr_env(
+      &plan_ref,
+      cur,
+      &row,
+      &ok_slot,
+      EvalEnv::pg().with_host(&host),
+    )
+    .expect("evaluated deep sys expr without scratch"),
+    OwnedDatum::Bool(true)
+  );
+
+  let bad_slot = SlotValue {
+    param_li: vec![OwnedDatum::Int8(99)],
+    ..SlotValue::default()
+  };
+  assert_eq!(
+    eval_expr_with_env(
+      &plan_ref,
+      cur,
+      &row,
+      &bad_slot,
+      &mut scratch,
+      EvalEnv::pg().with_host(&host),
+    )
+    .expect("evaluated mismatch deep sys expr"),
+    OwnedDatum::Bool(false)
+  );
+}

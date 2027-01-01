@@ -31,7 +31,13 @@ use anydb_spi_obj::{ObjKey, PutCond};
 use anydb_spi_type::{
   NetClass as SpiNetClass, NodeEndpoint, NodeEndpointSet, PlaneMask as SpiPlaneMask,
 };
-use hio::{PlatDriver, Runtime, current_net_core, spawn_local, time::sleep};
+use hio::{
+  PlatDriver, Runtime, current_driver, current_net_core,
+  proc::{ProcSpawnDriver, SpawnOpt, StdioMode},
+  spawn_local,
+  time::sleep,
+  watch::{ProcExitStatus, wait_proc_exit},
+};
 #[cfg(feature = "quic-mtls")]
 use hio_quic::{EndpointCfg, QuicEndpointSet, ServerCfg};
 #[cfg(feature = "quic-mtls")]
@@ -463,4 +469,46 @@ consensus:
     srv_task.abort();
     Ok::<(), Box<dyn Error>>(())
   }))
+}
+
+#[cfg(unix)]
+#[test]
+fn compactd_check_exits_nonzero_when_stdout_fails_on_dev_full() -> TestResult {
+  use hio_trait::PathView;
+
+  if !Path::new("/dev/full").exists() {
+    return Ok(());
+  }
+  let dir = temp_dir("devfull")?;
+  fs::write(
+    dir.join("node.nt"),
+    "node_id: compact-full\npeer_listen: 127.0.0.1:19101\nconsensus:\n  seed_li:\n    - 127.0.0.1:19001\n",
+  )?;
+  fs::write(dir.join("compact.nt"), COMPACT_NT)?;
+  let dir_str = dir.display().to_string();
+  let bin = env!("CARGO_BIN_EXE_anydb-compactd");
+
+  let rt = Runtime::new()?;
+  let exit = rt.block_on(Box::pin(async {
+    let args = [
+      PathView::new(b"-c"),
+      PathView::new(br#""$1" --conf-dir "$2" --check >/dev/full"#),
+      PathView::new(b"sh"),
+      PathView::from(Path::new(bin)),
+      PathView::new(dir_str.as_bytes()),
+    ];
+    let opt = SpawnOpt::new()
+      .with_arg_li(&args)
+      .with_stdin(StdioMode::Null)
+      .with_stdout(StdioMode::Null)
+      .with_stderr(StdioMode::Null);
+    let child = current_driver().proc_spawn(PathView::new(b"/bin/sh"), &opt, &[])?;
+    wait_proc_exit(child.pid).await
+  }))?;
+  let _ = fs::remove_dir_all(&dir);
+  assert!(
+    matches!(exit, ProcExitStatus::Exited(1)),
+    "--check to /dev/full must exit 1, got {exit:?}"
+  );
+  Ok(())
 }

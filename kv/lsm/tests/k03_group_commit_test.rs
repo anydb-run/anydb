@@ -307,16 +307,16 @@ async fn k03_byte_and_time_batch_cutting() {
   }
   assert!(obj.wal_puts() >= 5, "expected byte cap to split batches");
 
-  // Time window flushes a single small write promptly without waiting for byte cap.
+  // Idle single writer skips the coalesce timer and persists immediately.
   let obj2 = CountingObjStore::new(0);
   let mut cfg2 = LsmCfg::new(3, Epoch(1));
   cfg2.durability = DurabilityMode::SyncWal;
   cfg2.wal_group_max_bytes = 64 * 1024;
-  cfg2.wal_group_flush_interval_ms = 15;
+  cfg2.wal_group_flush_interval_ms = 150;
   let (dir2, e2) = open_with_cfg("cut2", cfg2, obj2.clone()).await;
   let start = Instant::now();
   assert_eq!(e2.put(b"single".to_vec(), b"ok".to_vec()).await.unwrap(), 1);
-  assert!(start.elapsed() >= Duration::from_millis(10));
+  assert!(start.elapsed() < Duration::from_millis(100));
   assert_eq!(obj2.wal_puts(), 1);
 
   let _ = fs::remove_dir_all(dir1);
@@ -460,7 +460,6 @@ async fn k03_leader_cancel_hands_off_to_remaining_waiters() {
   let obj = CountingObjStore::new(0);
   let mut cfg = LsmCfg::new(7, Epoch(1));
   cfg.durability = DurabilityMode::SyncWal;
-  // Use a non-zero coalesce window so poll 1 pauses before `on_launch` even under `Waker::noop`.
   cfg.wal_group_flush_interval_ms = 50;
   let (dir1, e1) = open_with_cfg("handoff1", cfg, obj.clone()).await;
 
@@ -479,11 +478,12 @@ async fn k03_leader_cancel_hands_off_to_remaining_waiters() {
   // Leader cancels after 1 poll (during yield_now() coalescing, before on_launch sets
   // guard.last_launch) so leadership hands off cleanly to the remaining waiter.
   {
-    let leader_fut = e1.put(b"leader".to_vec(), b"cancel".to_vec());
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
-    let mut pinned = pin!(leader_fut);
-    assert!(pinned.as_mut().poll(&mut cx).is_pending());
+    let mut leader_fut = pin!(e1.put(b"leader".to_vec(), b"cancel".to_vec()));
+    poll_fn(|cx| {
+      assert!(leader_fut.as_mut().poll(cx).is_pending());
+      Poll::Ready(())
+    })
+    .await;
   }
   obj.reset_wal_puts();
 

@@ -1,7 +1,7 @@
 //! R03 `KvRelEngine` mounting, static-table helpers, and global allocator categories.
 
 use anydb_rel_sys::{
-  CONTROL_PLANE_SCHEMA_LI, OUTBOX_SCHEMA, OutboxEntryKey, ResourceRow, TenantChildRow,
+  CONTROL_PLANE_SCHEMA_LI, OUTBOX_SCHEMA, OutboxEntryKey, ResourceRow, TenantChildRow, TenantRow,
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
@@ -113,13 +113,29 @@ pub(crate) fn tenant_colocation_range(tenant_id: TenantId) -> Result<KeyBounds> 
 }
 
 /// Parses `(tenant_id, table_id)` from an R03 colocated row key via `anydb_store::decode_kv_key`.
-pub(crate) fn parse_colocated_row_key(key: &[u8]) -> Option<(TenantId, TableId)> {
-  let Ok(Some(DecodedKey::Row { table, shard, .. })) = decode_kv_key(key) else {
-    return None;
+pub(crate) fn parse_colocated_row_key(key: &[u8]) -> Result<Option<(TenantId, TableId)>> {
+  let Some(decoded) = decode_kv_key(key)? else {
+    return Ok(None);
   };
-  let tenant_raw: [u8; 8] = shard.try_into().ok()?;
-  let tenant_id = TenantId::new(u64::from_be_bytes(tenant_raw))?;
-  Some((tenant_id, table))
+  let DecodedKey::Row { table, shard, .. } = decoded else {
+    if decoded.table() == TenantRow::TABLE {
+      return Err(Error::InvalidRow("invalid tenant record kind"));
+    }
+    return Ok(None);
+  };
+  let Ok(tenant_raw) = <[u8; 8]>::try_from(shard) else {
+    if table == TenantRow::TABLE {
+      return Err(Error::InvalidRow("invalid tenant shard length"));
+    }
+    return Ok(None);
+  };
+  let Some(tenant_id) = TenantId::new(u64::from_be_bytes(tenant_raw)) else {
+    if table == TenantRow::TABLE {
+      return Err(Error::InvalidRow("zero tenant id in row key"));
+    }
+    return Ok(None);
+  };
+  Ok(Some((tenant_id, table)))
 }
 
 /// Builds the R03 colocated KV row key for an `outbox` (table 99) entry.

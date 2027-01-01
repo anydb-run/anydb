@@ -20,18 +20,25 @@ impl PlanIr {
 
   /// Records that `setop` is the `UNION` of recursive CTE `reference`.
   pub fn mark_recursive_cte(&mut self, setop: PlanId, reference: PlanId) {
+    let _ = self.try_mark_recursive_cte(setop, reference);
+  }
+
+  /// Records that `setop` is the `UNION` of recursive CTE `reference`, failing on overflow.
+  pub fn try_mark_recursive_cte(&mut self, setop: PlanId, reference: PlanId) -> Result<()> {
     if self.recursive_cte_li.contains(&(setop, reference)) {
-      return;
+      return Ok(());
     }
-    let slot = u32::try_from(self.recursive_cte_li.len()).ok();
+    let slot = u32::try_from(self.recursive_cte_li.len())
+      .map_err(|_| Error::Internal("recursive CTE count exceeds u32"))?;
     self.recursive_cte_li.push((setop, reference));
     if self
       .recursive_cte_index
       .get(setop.index())
       .is_none_or(Option::is_none)
     {
-      Self::set_side_index(&mut self.recursive_cte_index, setop, slot);
+      Self::set_side_index(&mut self.recursive_cte_index, setop, Some(slot));
     }
+    Ok(())
   }
 
   /// Appends one non-recursive CTE definition and returns its table index.
@@ -44,88 +51,149 @@ impl PlanIr {
 
   /// Records one hierarchical plan on its carrier node.
   pub fn push_hierarchy(&mut self, carrier: PlanId, plan: HierarchyPlan) {
-    let slot = u32::try_from(self.hierarchy_li.len()).ok();
+    let _ = self.try_push_hierarchy(carrier, plan);
+  }
+
+  /// Records one hierarchical plan on its carrier node, failing on overflow.
+  pub fn try_push_hierarchy(&mut self, carrier: PlanId, plan: HierarchyPlan) -> Result<()> {
+    let slot = u32::try_from(self.hierarchy_li.len())
+      .map_err(|_| Error::Internal("hierarchy plan count exceeds u32"))?;
     self.hierarchy_li.push((carrier, plan));
     if self
       .hierarchy_index
       .get(carrier.index())
       .is_none_or(Option::is_none)
     {
-      Self::set_side_index(&mut self.hierarchy_index, carrier, slot);
+      Self::set_side_index(&mut self.hierarchy_index, carrier, Some(slot));
     }
+    Ok(())
   }
 
   /// Records one sequence projection on its carrier node.
   pub fn push_sequence(&mut self, carrier: PlanId, plan: SequencePlan) {
-    let slot = u32::try_from(self.sequence_li.len()).ok();
+    let _ = self.try_push_sequence(carrier, plan);
+  }
+
+  /// Records one sequence projection on its carrier node, failing on overflow.
+  pub fn try_push_sequence(&mut self, carrier: PlanId, plan: SequencePlan) -> Result<()> {
+    let slot = u32::try_from(self.sequence_li.len())
+      .map_err(|_| Error::Internal("sequence plan count exceeds u32"))?;
     self.sequence_li.push((carrier, plan));
     if self
       .sequence_index
       .get(carrier.index())
       .is_none_or(Option::is_none)
     {
-      Self::set_side_index(&mut self.sequence_index, carrier, slot);
+      Self::set_side_index(&mut self.sequence_index, carrier, Some(slot));
     }
+    Ok(())
   }
 
   /// Records one multi-index `OR` union plan on its carrier scan node.
   pub fn push_index_merge(&mut self, carrier: PlanId, plan: IndexMergePlan) {
-    let slot = u32::try_from(self.index_merge_li.len()).ok();
+    let _ = self.try_push_index_merge(carrier, plan);
+  }
+
+  /// Records one multi-index `OR` union plan on its carrier scan node, failing on overflow.
+  pub fn try_push_index_merge(&mut self, carrier: PlanId, plan: IndexMergePlan) -> Result<()> {
+    let slot = u32::try_from(self.index_merge_li.len())
+      .map_err(|_| Error::Internal("index merge plan count exceeds u32"))?;
     self.index_merge_li.push((carrier, plan));
-    Self::set_side_index(&mut self.index_merge_index, carrier, slot);
+    Self::set_side_index(&mut self.index_merge_index, carrier, Some(slot));
+    Ok(())
   }
 
   /// Records one HNSW ANN plan on its carrier index scan node.
   pub fn push_hnsw_ann(&mut self, carrier: PlanId, plan: HnswAnnPlan) {
-    let slot = u32::try_from(self.hnsw_li.len()).ok();
+    let _ = self.try_push_hnsw_ann(carrier, plan);
+  }
+
+  /// Records one HNSW ANN plan on its carrier index scan node, failing on overflow.
+  pub fn try_push_hnsw_ann(&mut self, carrier: PlanId, plan: HnswAnnPlan) -> Result<()> {
+    let slot = u32::try_from(self.hnsw_li.len())
+      .map_err(|_| Error::Internal("HNSW plan count exceeds u32"))?;
     self.hnsw_li.push((carrier, plan));
-    Self::set_side_index(&mut self.hnsw_index, carrier, slot);
+    Self::set_side_index(&mut self.hnsw_index, carrier, Some(slot));
+    Ok(())
   }
 
   /// Records one `TABLESAMPLE` plan on its carrier scan node.
   pub fn push_sample(&mut self, carrier: PlanId, plan: TableSamplePlan) {
-    let slot = u32::try_from(self.sample_li.len()).ok();
+    let _ = self.try_push_sample(carrier, plan);
+  }
+
+  /// Records one `TABLESAMPLE` plan on its carrier scan node, failing on overflow.
+  pub fn try_push_sample(&mut self, carrier: PlanId, plan: TableSamplePlan) -> Result<()> {
+    let slot = u32::try_from(self.sample_li.len())
+      .map_err(|_| Error::Internal("TABLESAMPLE plan count exceeds u32"))?;
     self.sample_li.push((carrier, plan));
-    Self::set_side_index(&mut self.sample_index, carrier, slot);
+    Self::set_side_index(&mut self.sample_index, carrier, Some(slot));
+    Ok(())
   }
 
   /// Records the sequence pseudocolumns of one DML node.
   pub fn push_dml_sequence(&mut self, node: PlanId, plan: DmlSequencePlan) {
-    let slot = u32::try_from(self.dml_sequence_li.len()).ok();
+    let _ = self.try_push_dml_sequence(node, plan);
+  }
+
+  /// Records the sequence pseudocolumns of one DML node, failing on overflow.
+  pub fn try_push_dml_sequence(&mut self, node: PlanId, plan: DmlSequencePlan) -> Result<()> {
+    let slot = u32::try_from(self.dml_sequence_li.len())
+      .map_err(|_| Error::Internal("DML sequence plan count exceeds u32"))?;
     self.dml_sequence_li.push((node, plan));
     if self
       .dml_sequence_index
       .get(node.index())
       .is_none_or(Option::is_none)
     {
-      Self::set_side_index(&mut self.dml_sequence_index, node, slot);
+      Self::set_side_index(&mut self.dml_sequence_index, node, Some(slot));
     }
+    Ok(())
   }
 
   /// Records the post-update `DELETE WHERE` predicate of one `MERGE` arm.
   pub fn push_merge_delete_where(&mut self, node: PlanId, when_index: u32, expr: ExprId) {
+    let _ = self.try_push_merge_delete_where(node, when_index, expr);
+  }
+
+  /// Records the post-update `DELETE WHERE` predicate of one `MERGE` arm, failing on overflow.
+  pub fn try_push_merge_delete_where(
+    &mut self,
+    node: PlanId,
+    when_index: u32,
+    expr: ExprId,
+  ) -> Result<()> {
     let prev = self
       .merge_delete_where_index
       .get(node.index())
       .copied()
       .flatten();
-    let slot = u32::try_from(self.merge_delete_where_li.len()).ok();
+    let slot = u32::try_from(self.merge_delete_where_li.len())
+      .map_err(|_| Error::Internal("MERGE DELETE WHERE count exceeds u32"))?;
     self.merge_delete_where_li.push((node, when_index, expr));
     self.merge_delete_where_chain_li.push(prev);
-    Self::set_side_index(&mut self.merge_delete_where_index, node, slot);
+    Self::set_side_index(&mut self.merge_delete_where_index, node, Some(slot));
+    Ok(())
   }
 
   /// Records the `ROWNUM` row limit of one `UPDATE` or `DELETE`.
   pub fn push_dml_rownum_limit(&mut self, node: PlanId, limit: u64) {
-    let slot = u32::try_from(self.dml_rownum_limit_li.len()).ok();
+    let _ = self.try_push_dml_rownum_limit(node, limit);
+  }
+
+  /// Records the `ROWNUM` row limit of one `UPDATE` or `DELETE`, failing on overflow.
+  pub fn try_push_dml_rownum_limit(&mut self, node: PlanId, limit: u64) -> Result<()> {
+    let slot = u32::try_from(self.dml_rownum_limit_li.len())
+      .map_err(|_| Error::Internal("DML ROWNUM limit count exceeds u32"))?;
     self.dml_rownum_limit_li.push((node, limit));
     if self
       .dml_rownum_limit_index
       .get(node.index())
       .is_none_or(Option::is_none)
     {
-      Self::set_side_index(&mut self.dml_rownum_limit_index, node, slot);
+      Self::set_side_index(&mut self.dml_rownum_limit_index, node, Some(slot));
     }
+    Ok(())
   }
 
   /// Records one row-locking request.

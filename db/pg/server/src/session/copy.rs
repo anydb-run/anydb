@@ -1,10 +1,51 @@
 //! copy portion of the active session state machine.
 
+use core::str::from_utf8;
+
 use anydb_pg_proto::CopyOutStep;
 
 use super::*;
 
+/// Formats `COPY {row_cnt}` into a stack buffer without heap allocation.
+fn format_copy_tag(row_cnt: u64, buf: &mut [u8; 32]) -> &str {
+  buf[..5].copy_from_slice(b"COPY ");
+  let mut n = row_cnt;
+  let mut digits = [0_u8; 20];
+  let mut pos = digits.len();
+  loop {
+    pos = pos.saturating_sub(1);
+    if let Some(slot) = digits.get_mut(pos) {
+      *slot = b'0' + (n % 10) as u8;
+    }
+    n /= 10;
+    if n == 0 || pos == 0 {
+      break;
+    }
+  }
+  let tail = &digits[pos..];
+  let end = 5 + tail.len();
+  buf[5..end].copy_from_slice(tail);
+  from_utf8(&buf[..end]).unwrap_or("COPY 0")
+}
+
 impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+  /// Aborts an open `COPY FROM STDIN` stream while preserving `08007` near commit boundaries.
+  async fn abort_copy_in(&mut self, fallback: PgDiag) -> Box<PgDiag> {
+    match self.session.copy_in_abort().await {
+      Ok(()) => Box::new(fallback),
+      Err(err) if err.sqlstate == SQLSTATE_TRANSACTION_RESOLUTION_UNKNOWN => err,
+      Err(err) => {
+        log::warn!(
+          "anydb_pg_server: copy_in_abort failed for pid {}: {} ({})",
+          self.pid,
+          err.message,
+          err.sqlstate
+        );
+        Box::new(fallback)
+      }
+    }
+  }
+
   /// Handles one frontend frame of an open `COPY FROM STDIN` stream.
   pub(super) async fn handle_copy_in_frame(&mut self, message: FeMessage<'_>) -> Result<Control> {
     let extended = self.mode.copy_in_extended().unwrap_or(false);
@@ -40,8 +81,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           timeout::Race::Done(Ok(row_cnt)) => {
             self.mode.leave_copy_in(false);
             self.copy_budget = None;
-            let tag = format!("COPY {row_cnt}");
-            encode::send_command(&mut self.conn, &tag)?;
+            let mut tag_buf = [0_u8; 32];
+            let tag = format_copy_tag(row_cnt, &mut tag_buf);
+            encode::send_command(&mut self.conn, tag)?;
             self.refresh_timeout();
             self.sync_txn();
             if extended {
@@ -57,12 +99,13 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         }
       }
       FeMessage::CopyFail { message } => {
-        let _ = self.session.copy_in_abort().await;
-        let diag = PgDiag::new(
-          SQLSTATE_QUERY_CANCELED,
-          format!("COPY from stdin failed: {message}"),
-        );
-        self.copy_in_failed(Box::new(diag), extended).await
+        let diag = self
+          .abort_copy_in(PgDiag::new(
+            SQLSTATE_QUERY_CANCELED,
+            format!("COPY from stdin failed: {message}"),
+          ))
+          .await;
+        self.copy_in_failed(diag, extended).await
       }
       FeMessage::Flush => {
         self.conn.flush().await?;
@@ -71,12 +114,13 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       FeMessage::Sync => Ok(Control::Continue),
       FeMessage::Terminate => Ok(Control::Close),
       _ => {
-        let _ = self.session.copy_in_abort().await;
-        let diag = PgDiag::new(
-          SQLSTATE_PROTOCOL_VIOLATION,
-          "unexpected frontend message during COPY FROM STDIN",
-        );
-        self.copy_in_failed(Box::new(diag), extended).await
+        let diag = self
+          .abort_copy_in(PgDiag::new(
+            SQLSTATE_PROTOCOL_VIOLATION,
+            "unexpected frontend message during COPY FROM STDIN",
+          ))
+          .await;
+        self.copy_in_failed(diag, extended).await
       }
     }
   }
@@ -113,12 +157,16 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Reports one `COPY FROM STDIN` failure and restores the protocol state.
   pub(super) async fn copy_in_failed(
     &mut self,
-    diag: Box<PgDiag>,
+    mut diag: Box<PgDiag>,
     extended: bool,
   ) -> Result<Control> {
     self.copy_budget = None;
     if self.txn != TransactionStatus::Idle {
-      self.mark_failed().await;
+      match self.session.mark_failed().await {
+        Ok(()) => {}
+        Err(err) if err.sqlstate == SQLSTATE_TRANSACTION_RESOLUTION_UNKNOWN => diag = err,
+        Err(err) => log::debug!("anydb_pg_server: mark_failed failed: {err:?}"),
+      }
     }
     encode::send_error(&mut self.conn, &diag)?;
     self.sync_txn();

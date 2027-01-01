@@ -78,13 +78,17 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
             } else {
               match i64::try_from(state.current) {
                 Ok(value) => {
-                  self
+                  if let Err(err) = self
                     .scope
-                    .assign_slot(state.slot, VarValue::Scalar(OwnedDatum::Int8(value)));
-                  body = Some(state.body);
-                  match state.current.checked_add(state.step) {
-                    Some(next) => state.current = next,
-                    None => state.finished = true,
+                    .assign_slot(state.slot, VarValue::Scalar(OwnedDatum::Int8(value)))
+                  {
+                    outcome = Err(err);
+                  } else {
+                    body = Some(state.body);
+                    match state.current.checked_add(state.step) {
+                      Some(next) => state.current = next,
+                      None => state.finished = true,
+                    }
                   }
                 }
                 Err(_) => outcome = Err(Error::ValueOutOfRange),

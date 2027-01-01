@@ -268,19 +268,24 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SpiCache<B, P> {
         affected_row_cnt: 0,
       });
     }
-    let sys_host = plan_needs_sys_host(&plan_ref).then(|| {
-      build_spi_sys_host(SpiSysHostReq {
-        engine: &self.engine,
-        auth: &self.auth,
-        outer_superuser: self.outer_superuser,
-        login_role_name: &self.login_role_name,
-        catalog: self.catalog.as_ref(),
-        guc: &self.guc,
-        guc_update_li: Some(Rc::clone(&self.guc_update_li)),
-        now_sec: now_us() / 1_000_000,
-        backend_pid: self.backend_pid,
-      })
-    });
+    let sys_host = if plan_needs_sys_host(&plan_ref) {
+      Some(
+        build_spi_sys_host(SpiSysHostReq {
+          engine: &self.engine,
+          auth: &self.auth,
+          outer_superuser: self.outer_superuser,
+          login_role_name: &self.login_role_name,
+          catalog: self.catalog.as_ref(),
+          guc: &self.guc,
+          guc_update_li: Some(Rc::clone(&self.guc_update_li)),
+          now_sec: now_us() / 1_000_000,
+          backend_pid: self.backend_pid,
+        })
+        .map_err(|diag| plugin_err(diag.sqlstate, diag.message.to_string()))?,
+      )
+    } else {
+      None
+    };
     let mut slot = SlotValue::default();
     self.fill_subquery_slot(&plan_ref, &mut slot, sys_host.as_ref())?;
     let mut row_li = self.eval_node(&plan_ref, plan.root(), &slot, sys_host.as_ref())?;

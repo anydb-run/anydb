@@ -30,7 +30,7 @@ pub const TSO_ORDER_MASK: u64 = u64::MAX >> 1;
 
 /// Restore-side environment a reader can satisfy while replaying one root.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(deny_unknown_fields)]
 pub struct RestoreEnv {
   /// Reader version performing the restore.
   pub reader_ver: u16,
@@ -67,7 +67,7 @@ pub struct RestorePlan {
 
 /// Serde view of one logical replication slot pin.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(deny_unknown_fields)]
 struct BackupSlotPinJson {
   name: String,
   confirmed_flush_lsn: u64,
@@ -96,7 +96,7 @@ impl From<BackupSlotPinJson> for BackupSlotPin {
 
 /// Serde view of one shard backup span.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(deny_unknown_fields)]
 struct ShardBackupSpanJson {
   shard_id: u64,
   manifest_seq: u64,
@@ -134,7 +134,7 @@ impl From<ShardBackupSpanJson> for ShardBackupSpan {
 
 /// Serde view of the catalog watermark.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(deny_unknown_fields)]
 struct CatalogWatermarkJson {
   next_phys_table_id: i64,
   next_phys_index_id: i64,
@@ -172,7 +172,7 @@ impl From<CatalogWatermarkJson> for CatalogWatermark {
 
 /// Serde view of one complete backup root manifest.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(deny_unknown_fields)]
 struct BackupRootManifestJson {
   format_ver: u16,
   min_reader_ver: u16,
@@ -233,7 +233,7 @@ impl From<BackupRootManifestJson> for BackupRootManifest {
 
 /// Serde view of one validated restore plan.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(deny_unknown_fields)]
 struct RestorePlanJson {
   format_ver: u16,
   cap_mask: u64,
@@ -585,6 +585,9 @@ pub fn load_env(path: Option<&Path>) -> Result<RestoreEnv> {
     ))
   })?;
   let trimmed = text.trim_start();
+  if trimmed.is_empty() {
+    return Err(invalid("restore env is empty"));
+  }
   if trimmed.starts_with('{') {
     return sonic_rs::from_str::<RestoreEnv>(trimmed)
       .map_err(|err| invalid(format!("restore env JSON is invalid: {err}")));

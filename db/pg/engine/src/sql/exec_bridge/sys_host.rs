@@ -12,9 +12,8 @@ use anydb_spi_tenant::{CAP_TENANT_ADMIN, CapMask, SessionIdentity, TenantPlaneSp
 use hio_sync::AbortToken;
 
 use super::{
-  host::{
-    EngineClusterRuntime, build_plugin_reg_for_query, cached_snapshot_source, plan_needs_sys_host,
-  },
+  host::{EngineClusterRuntime, build_plugin_reg_for_query, plan_needs_sys_host},
+  host_snap::cached_snapshot_source,
   prelude::*,
   row::build_usage_snapshot,
   *,
@@ -61,7 +60,7 @@ pub(crate) struct SpiSysHostReq<'a, B: KvStore + Clone + 'static, P: TenantPlane
 /// Builds the system-view host used by SPI expressions that call system functions.
 pub(crate) fn build_spi_sys_host<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   req: SpiSysHostReq<'_, B, P>,
-) -> SysEvalHost<PgSysViewProvider> {
+) -> PgResult<SysEvalHost<PgSysViewProvider>> {
   let SpiSysHostReq {
     engine,
     auth,
@@ -118,15 +117,15 @@ pub(crate) fn build_spi_sys_host<B: KvStore + Clone + 'static, P: TenantPlaneSpi
     Some(sink) => sys_ctx.with_guc_sink(sink),
     None => sys_ctx,
   };
-  let source = cached_snapshot_source(engine.as_ref(), auth, catalog);
+  let source = cached_snapshot_source(engine.as_ref(), auth, catalog)?;
   let provider = PgSysViewProvider::new(sys_ctx, source)
     .with_cluster(Rc::new(EngineClusterRuntime::<B, P>(Rc::clone(engine))));
-  SysEvalHost::new(provider)
+  Ok(SysEvalHost::new(provider))
 }
 
 pub(crate) fn build_sys_host_for_part<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   req: PartSysHostReq<'_, B, P>,
-) -> Rc<PgHost<B, P>> {
+) -> PgResult<Rc<PgHost<B, P>>> {
   let PartSysHostReq {
     engine,
     auth,
@@ -147,7 +146,7 @@ pub(crate) fn build_sys_host_for_part<B: KvStore + Clone + 'static, P: TenantPla
   } else {
     CapMask::from_raw(0)
   };
-  let source = cached_snapshot_source(engine.as_ref(), auth, catalog);
+  let source = cached_snapshot_source(engine.as_ref(), auth, catalog)?;
   let sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
     org_id,
     DatabaseId::new(auth.db_id.get()),
@@ -218,16 +217,18 @@ pub(crate) fn build_sys_host_for_part<B: KvStore + Clone + 'static, P: TenantPla
   if let Some(abort) = abort {
     host = host.with_abort(abort);
   }
-  Rc::new(host)
+  Ok(Rc::new(host))
 }
 
 pub(super) fn build_sys_host_with_pl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   ctx: &BridgeCtx<'_, B, P>,
   spi_cache: OptSpiCache<B, P>,
-) -> Option<Rc<PgQueryHost<B, P>>> {
+) -> PgResult<Option<Rc<PgQueryHost<B, P>>>> {
   let org_id = OrgId::new(ctx.auth.tenant_id.get());
-  let catalog = ctx.catalog.clone()?;
-  let source = cached_snapshot_source(ctx.engine, ctx.auth, catalog.as_ref());
+  let Some(catalog) = ctx.catalog.clone() else {
+    return Ok(None);
+  };
+  let source = cached_snapshot_source(ctx.engine, ctx.auth, catalog.as_ref())?;
   let udf_eval = SqlUdfEval::<B, P>::new(SqlUdfReq {
     engine: Rc::clone(&ctx.engine_rc),
     auth: ctx.auth,
@@ -241,7 +242,7 @@ pub(super) fn build_sys_host_with_pl<B: KvStore + Clone + 'static, P: TenantPlan
     backend_pid: ctx.backend_pid,
     now_micro: ctx.stmt_now_micro,
     abort: Some(ctx.abort.clone()),
-  });
+  })?;
   let plugin_reg = build_plugin_reg_for_query(
     ctx.engine,
     ctx.auth.tenant_id,
@@ -301,7 +302,7 @@ pub(super) fn build_sys_host_with_pl<B: KvStore + Clone + 'static, P: TenantPlan
     .with_plugin_reg(plugin_reg)
     .with_abort(ctx.abort.clone())
     .with_effect(Rc::clone(&ctx.effect));
-  Some(Rc::new(host))
+  Ok(Some(Rc::new(host)))
 }
 
 pub(super) fn build_sys_host_if_needed_with_pl<
@@ -311,9 +312,9 @@ pub(super) fn build_sys_host_if_needed_with_pl<
   ctx: &BridgeCtx<'_, B, P>,
   plan: &PlanRef<'_>,
   spi_cache: OptSpiCache<B, P>,
-) -> Option<Rc<PgQueryHost<B, P>>> {
-  let host = plan_needs_sys_host(plan)
-    .then(|| build_sys_host_with_pl(ctx, spi_cache))
-    .flatten()?;
-  Some(host)
+) -> PgResult<Option<Rc<PgQueryHost<B, P>>>> {
+  if !plan_needs_sys_host(plan) {
+    return Ok(None);
+  }
+  build_sys_host_with_pl(ctx, spi_cache)
 }

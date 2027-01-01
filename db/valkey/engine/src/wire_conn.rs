@@ -6,9 +6,11 @@
 use core::result::Result as CoreResult;
 
 use anydb_valkey_proto::{
-  self as proto, CmdArgLi, put_bulk, put_error, put_noauth, put_ok, put_simple,
+  self as proto, CmdArg, CmdArgLi, put_bulk, put_error, put_noauth, put_ok, put_simple,
 };
 use hio_buf::LocalBufMut;
+
+use crate::cmd::{ConnClass, conn_class};
 
 const ERR_SYNTAX: &[u8] = b"ERR syntax error";
 
@@ -155,59 +157,51 @@ pub(crate) enum ConnAction {
   Close,
 }
 
-/// Parses `QUIT`, `RESET`, `CLIENT REPLY`, or `ECHO` without allocating.
-///
-/// Returns `Ok(None)` for any other command name.
-pub(crate) fn parse_conn_cmd<'a>(
-  cmd: &'a CmdArgLi<'_>,
+fn parse_conn_by_class<'a>(
+  class: ConnClass,
+  args: &'a [CmdArg<'_>],
 ) -> CoreResult<Option<ConnCmd<'a>>, ConnErr> {
-  let Some(name) = cmd.name() else {
-    return Ok(None);
-  };
-  let args = cmd.rest();
-  if name.eq_ignore_ascii_case(b"QUIT") {
+  match class {
     // Valkey defines QUIT with arity -1 and ignores any extra arguments.
-    return Ok(Some(ConnCmd::Quit));
-  }
-  if name.eq_ignore_ascii_case(b"RESET") {
-    return if args.is_empty() {
-      Ok(Some(ConnCmd::Reset))
-    } else {
-      Err(ConnErr::Syntax)
-    };
-  }
-  if name.eq_ignore_ascii_case(b"CLIENT") {
-    let Some(sub) = args.first() else {
-      return Ok(None);
-    };
-    if !sub.as_bytes().eq_ignore_ascii_case(b"REPLY") {
-      return Ok(None);
+    ConnClass::Quit => Ok(Some(ConnCmd::Quit)),
+    ConnClass::Reset => {
+      if args.is_empty() {
+        Ok(Some(ConnCmd::Reset))
+      } else {
+        Err(ConnErr::Syntax)
+      }
     }
-    let Some(mode) = args.get(1) else {
-      return Err(ConnErr::Syntax);
-    };
-    if args.len() != 2 {
-      return Err(ConnErr::Syntax);
+    ConnClass::Client => {
+      let Some(sub) = args.first() else {
+        return Ok(None);
+      };
+      if !sub.as_bytes().eq_ignore_ascii_case(b"REPLY") {
+        return Ok(None);
+      }
+      let Some(mode) = args.get(1) else {
+        return Err(ConnErr::Syntax);
+      };
+      if args.len() != 2 {
+        return Err(ConnErr::Syntax);
+      }
+      let raw = mode.as_bytes();
+      let op = if raw.eq_ignore_ascii_case(b"ON") {
+        ClientReplyOp::On
+      } else if raw.eq_ignore_ascii_case(b"OFF") {
+        ClientReplyOp::Off
+      } else if raw.eq_ignore_ascii_case(b"SKIP") {
+        ClientReplyOp::Skip
+      } else {
+        return Err(ConnErr::Syntax);
+      };
+      Ok(Some(ConnCmd::ClientReply(op)))
     }
-    let raw = mode.as_bytes();
-    let op = if raw.eq_ignore_ascii_case(b"ON") {
-      ClientReplyOp::On
-    } else if raw.eq_ignore_ascii_case(b"OFF") {
-      ClientReplyOp::Off
-    } else if raw.eq_ignore_ascii_case(b"SKIP") {
-      ClientReplyOp::Skip
-    } else {
-      return Err(ConnErr::Syntax);
-    };
-    return Ok(Some(ConnCmd::ClientReply(op)));
-  }
-  if name.eq_ignore_ascii_case(b"ECHO") {
-    return match args {
+    ConnClass::Echo => match args {
       [msg] => Ok(Some(ConnCmd::Echo(msg.as_bytes()))),
       _ => Err(ConnErr::Syntax),
-    };
+    },
+    ConnClass::Auth | ConnClass::Hello | ConnClass::PubSub | ConnClass::Session => Ok(None),
   }
-  Ok(None)
 }
 
 /// Executes `QUIT`, `RESET`, `CLIENT REPLY`, or `ECHO` against `gate` and `out`.
@@ -225,15 +219,17 @@ pub(crate) fn exec_conn_cmd(
   let Some(name) = cmd.name() else {
     return Ok(None);
   };
-  let requires_auth = name.eq_ignore_ascii_case(b"CLIENT") || name.eq_ignore_ascii_case(b"ECHO");
-  if requires_auth && !authenticated {
+  let Some(class) = conn_class(name) else {
+    return Ok(None);
+  };
+  if matches!(class, ConnClass::Client | ConnClass::Echo) && !authenticated {
     if !gate.is_suppressed() {
       put_noauth(out)?;
     }
     gate.finish_cmd();
     return Ok(Some(ConnAction::Continue));
   }
-  let parsed = match parse_conn_cmd(cmd) {
+  let parsed = match parse_conn_by_class(class, cmd.rest()) {
     Ok(Some(parsed)) => parsed,
     Ok(None) => return Ok(None),
     Err(ConnErr::Syntax) => {

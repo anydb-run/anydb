@@ -291,6 +291,20 @@ pub(super) fn result_needs_time_zone(col_ty_li: &[SqlType], col_fmt_li: &[Format
 }
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<B, P> {
+  /// Returns the parsed `TimeZoneSpec` for the active session time zone,
+  /// reusing the cached spec when the setting has not changed.
+  pub(super) fn effective_time_zone_spec(&mut self) -> TimeZoneSpec {
+    let tz = self.effective_time_zone_str();
+    if let Some((cached_name, cached_spec)) = &self.guc.tz_cache
+      && cached_name == tz
+    {
+      return cached_spec.clone();
+    }
+    let spec = TimeZoneSpec::parse(tz);
+    self.guc.tz_cache = Some((tz.to_owned(), spec.clone()));
+    spec
+  }
+
   /// Flat-encodes statement rows into the output buffers.
   ///
   /// Shared by the generic execution tail and the zero-transaction point
@@ -304,9 +318,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     result_fmt_li: &[FormatCode],
   ) -> PgResult<()> {
     let out_col_cnt = col_ty_li.len();
-    let col_fmt_li = resolve_col_fmt_li(&col_ty_li, result_fmt_li);
-    let time_zone = result_needs_time_zone(&col_ty_li, &col_fmt_li)
-      .then(|| TimeZoneSpec::parse(self.effective_time_zone_str()));
+    let mut col_fmt_li = take(&mut self.output.col_fmt_li);
+    resolve_col_fmt_li_into(&col_ty_li, result_fmt_li, &mut col_fmt_li);
+    let time_zone =
+      result_needs_time_zone(&col_ty_li, &col_fmt_li).then(|| self.effective_time_zone_spec());
     self.output.col_name_li = Some(name_li);
     self.output.out_flat_buf.clear();
     self.output.out_flat_span_li.clear();
@@ -355,9 +370,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     result_fmt_li: &[FormatCode],
   ) -> (Vec<FormatCode>, Option<TimeZoneSpec>) {
     let out_col_cnt = col_ty_li.len();
-    let col_fmt_li = resolve_col_fmt_li(&col_ty_li, result_fmt_li);
-    let time_zone = result_needs_time_zone(&col_ty_li, &col_fmt_li)
-      .then(|| TimeZoneSpec::parse(self.effective_time_zone_str()));
+    let mut col_fmt_li = take(&mut self.output.col_fmt_li);
+    resolve_col_fmt_li_into(&col_ty_li, result_fmt_li, &mut col_fmt_li);
+    let time_zone =
+      result_needs_time_zone(&col_ty_li, &col_fmt_li).then(|| self.effective_time_zone_spec());
     self.output.col_name_li = Some(name_li);
     self.output.out_flat_buf.clear();
     self.output.out_flat_span_li.clear();

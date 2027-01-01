@@ -17,7 +17,7 @@ use anydb_spi_cache::{
 };
 use anydb_spi_obj::{ObjKey, ObjStore, RangeSpec};
 use anydb_spi_type::ShardId;
-use hio_exec::try_now_ns;
+use hio_exec::{try_join_all, try_now_ns};
 
 use crate::{
   config::TierStatSnapshot,
@@ -382,6 +382,8 @@ impl<O: ObjStore, C: BlockCache> BlockLoader for TailFooterLoader<'_, O, C> {
   }
 }
 
+const L0_PROBE_CONCURRENCY: usize = 16;
+
 impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
   /// Point read traversing `active -> imm_li -> L0(newest..oldest) -> L1 -> L2 -> ...`.
   pub async fn get(&self, key: &[u8]) -> LsmResult<Option<Vec<u8>>> {
@@ -398,13 +400,71 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       Rc::clone(&st.level_view)
     };
     let mut cands = Vec::new();
-    level_view.point_candidates(key, &mut cands);
-    for meta in cands {
+    let l0_cnt = level_view.point_candidates(key, &mut cands);
+    let (l0_cands, sorted_cands) = cands.split_at(l0_cnt);
+    if let Some(val_opt) = self.get_in_l0_cands(l0_cands, key).await? {
+      return Ok(val_opt);
+    }
+    for &meta in sorted_cands {
       if let Some(val_opt) = self.get_in_sst(meta, key).await? {
         return Ok(val_opt);
       }
     }
     Ok(None)
+  }
+
+  async fn get_in_l0_cands(
+    &self,
+    l0_cands: &[&SstMeta],
+    key: &[u8],
+  ) -> LsmResult<Option<Option<Vec<u8>>>> {
+    if let [only] = l0_cands {
+      return self.get_in_sst(only, key).await;
+    }
+    for wave in l0_cands.chunks(L0_PROBE_CONCURRENCY) {
+      if let Some(val_opt) = self.probe_l0_wave(wave, key).await? {
+        return Ok(Some(val_opt));
+      }
+    }
+    Ok(None)
+  }
+
+  async fn probe_l0_wave(
+    &self,
+    wave: &[&SstMeta],
+    key: &[u8],
+  ) -> LsmResult<Option<Option<Vec<u8>>>> {
+    type L0Slot = Option<LsmResult<Option<Option<Vec<u8>>>>>;
+    let slots: Rc<RefCell<Vec<L0Slot>>> = Rc::new(RefCell::new(vec![None; wave.len()]));
+    let winner: Rc<RefCell<Option<LsmResult<Option<Vec<u8>>>>>> = Rc::new(RefCell::new(None));
+    let futs = wave.iter().enumerate().map(|(idx, &meta)| {
+      let (slots, winner) = (Rc::clone(&slots), Rc::clone(&winner));
+      async move {
+        let res = self.get_in_sst(meta, key).await;
+        let mut table = slots.borrow_mut();
+        table[idx] = Some(res);
+        for slot in table.iter_mut() {
+          match slot {
+            None => return Ok(()),
+            Some(Ok(None)) => {}
+            Some(Ok(Some(_))) | Some(Err(_)) => {
+              let decided = match slot.take() {
+                Some(Ok(Some(val_opt))) => Ok(val_opt),
+                Some(Err(err)) => Err(err),
+                _ => return Ok(()),
+              };
+              *winner.borrow_mut() = Some(decided);
+              return Err(());
+            }
+          }
+        }
+        Ok(())
+      }
+    });
+    match try_join_all(futs).await {
+      Ok(_) => Ok(None),
+      Err(()) => winner.borrow_mut().take().transpose(),
+    }
   }
 
   pub(crate) async fn get_in_sst(

@@ -65,6 +65,7 @@ impl DirSegVol {
 pub struct PinnedSegFile {
   #[cfg(unix)]
   file: Rc<File>,
+  #[cfg(not(unix))]
   seg_path: PathBuf,
 }
 
@@ -72,7 +73,8 @@ impl PinnedSegFile {
   pub(super) fn new(file: Rc<File>, seg_path: PathBuf) -> Self {
     #[cfg(unix)]
     {
-      Self { file, seg_path }
+      let _ = seg_path;
+      Self { file }
     }
     #[cfg(not(unix))]
     {
@@ -97,10 +99,7 @@ impl PinnedSource for PinnedSegFile {
       } else {
         format!("/dev/fd/{raw_fd}")
       };
-      OpenOptions::new()
-        .read(true)
-        .open(&fd_path)
-        .or_else(|_| OpenOptions::new().read(true).open(&self.seg_path))
+      OpenOptions::new().read(true).open(&fd_path)
     };
     #[cfg(not(unix))]
     let cloned = OpenOptions::new().read(true).open(&self.seg_path);

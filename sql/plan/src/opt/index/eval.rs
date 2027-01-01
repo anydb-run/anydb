@@ -13,7 +13,7 @@ use super::{
   expr::{PlanExprView, compile_index_expr, expr_equal, query_entails_pred},
   is_index_usable,
 };
-use crate::opt::order::index_order_col_li;
+use crate::{Result, opt::order::index_order_col_li};
 
 /// Shared proven facts and worst-case bounds for any access-path candidate.
 #[derive(Debug, Clone, Copy)]
@@ -151,18 +151,18 @@ pub(super) fn evaluate_index_facts<'a>(
   index: &'a IndexMeta,
   probe: &IndexProbe<'_>,
   limit: Option<u64>,
-) -> Option<IndexEvalFacts<'a>> {
+) -> Result<Option<IndexEvalFacts<'a>>> {
   if !is_index_usable(index) {
-    return None;
+    return Ok(None);
   }
   if let Some(pred_raw) = index.pred_raw.as_deref() {
-    let pred_plan = compile_index_expr(pred_raw, meta)?;
+    let pred_plan = compile_index_expr(index, pred_raw, meta)?;
     if !query_entails_pred(&pred_plan, probe.conj_li) {
-      return None;
+      return Ok(None);
     }
   }
   let (eq, range, expr_plan) = if let Some(expr_raw) = index.expr_raw.as_deref() {
-    let plan = compile_index_expr(expr_raw, meta)?;
+    let plan = compile_index_expr(index, expr_raw, meta)?;
     let mut eq = false;
     let mut range = false;
     for pred in probe.expr_pred_li {
@@ -236,7 +236,7 @@ pub(super) fn evaluate_index_facts<'a>(
       ordered,
     },
   );
-  Some(IndexEvalFacts { index, metrics })
+  Ok(Some(IndexEvalFacts { index, metrics }))
 }
 
 pub(super) struct CandidateSpec<'a> {
@@ -617,8 +617,11 @@ fn index_covers(
     && is_index_usable(index)
     && used_slot_li.is_none_or(|slot_li| slot_li.iter().all(|&slot| slot < projection_li.len()))
     && projection_li.iter().enumerate().all(|(slot, col_id)| {
-      used_slot_li.is_some_and(|slot_li| !slot_li.contains(&slot))
-        || covering_source(meta, index, *col_id).is_some()
+      if used_slot_li.is_some_and(|slot_li| !slot_li.contains(&slot)) {
+        meta.column(*col_id).is_some_and(|col| !col.dropped)
+      } else {
+        covering_source(meta, index, *col_id).is_some()
+      }
     })
 }
 

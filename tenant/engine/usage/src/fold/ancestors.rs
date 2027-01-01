@@ -16,8 +16,8 @@ use crate::{
   kv::TxnMutation,
   ops::{
     GRANULARITY_META_EXTRA, SubjectScope, TxnBatchMap, decode_opt_rollup,
-    month_summary_from_rollups, org_space_from_rollups, push_month_summary_mutations,
-    push_org_space_mutations, read_many_txn,
+    month_summary_from_rollups, push_month_summary_mutations, push_org_space_mutations,
+    read_many_txn, try_org_space_from_rollups,
   },
   summary::{MonthSummary, OrgSpaceSummary, apply_signed_count, month_chain, settle_idle_month},
 };
@@ -113,14 +113,14 @@ pub(super) async fn prepare_org_rollups<T: KvTxn>(
       base_key.as_slice(),
       fetched.get(base_key.as_slice()).and_then(Option::as_deref),
     )? {
-      Some(base) => org_space_from_rollups(
+      Some(base) => try_org_space_from_rollups(
         &base,
         decode_opt_rollup(
           extra_key.as_slice(),
           fetched.get(extra_key.as_slice()).and_then(Option::as_deref),
         )?
         .as_ref(),
-      ),
+      )?,
       None => OrgSpaceSummary::default(),
     };
     let init_from = space.as_of_hour;

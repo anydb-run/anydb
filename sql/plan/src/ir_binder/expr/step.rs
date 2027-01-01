@@ -200,7 +200,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           .first()
           .ok_or_else(|| Error::Unsupported("subquery without an output column"))?;
         let id = emit_scalar_subquery(self, out.plan, col.sql_type)?;
-        let ty = self.plan.expr_ty(id);
+        let ty = self.plan.try_expr_ty(id)?;
         Ok(StepNext::Done((id, ty)))
       }
       IrExpr::InSubquery {
@@ -217,7 +217,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       IrExpr::Exists { query, negated } => {
         let out = self.bind_subquery(query, scope)?;
         let id = emit_exists_subquery(self, out.plan, *negated)?;
-        let bool_ty = self.plan.expr_ty(id);
+        let bool_ty = self.plan.try_expr_ty(id)?;
         Ok(StepNext::Done((id, bool_ty)))
       }
       IrExpr::Array { .. } | IrExpr::Row { .. } | IrExpr::SystemVar { .. } | IrExpr::UserVar(_) => {
@@ -238,9 +238,13 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
   ) -> Result<StepNext<'e>> {
     match frame {
       BindExprFrame::Unary { op } => {
-        let (arg, ty) = val;
+        let (arg, mut ty) = val;
         if matches!(op, UnaryOp::Plus) {
           return Ok(StepNext::Done((arg, ty)));
+        }
+        if matches!(op, UnaryOp::Not) && ty.sql_type == SqlType::Unknown {
+          self.constrain_param_expr(arg, SqlType::Bool)?;
+          ty.sql_type = SqlType::Bool;
         }
         let (op, out_ty) = match op {
           UnaryOp::Plus => (PlanUnaryOp::Abs, ty),
@@ -273,17 +277,6 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           return Ok(StepNext::Child(right, depth));
         };
         let (mut right, mut right_ty) = val;
-        // MariaDB coerces mixed operand types to the common comparison or
-        // arithmetic domain before evaluating the operator. A text column in
-        // `i + s` therefore enters the integer operator as a number.
-        let target = match op {
-          BinaryOp::Concat => SqlType::Text,
-          BinaryOp::And | BinaryOp::Or => SqlType::Bool,
-          _ if left_ty.sql_type == SqlType::Bpchar || right_ty.sql_type == SqlType::Bpchar => {
-            SqlType::Text
-          }
-          _ => common_numeric_type(left_ty.sql_type, right_ty.sql_type),
-        };
         if matches!(
           op,
           BinaryOp::Eq
@@ -305,8 +298,85 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
             right_ty.sql_type = SqlType::Text;
           }
         }
-        (left, left_ty) = self.coerce_operand(left, left_ty, target)?;
-        (right, right_ty) = self.coerce_operand(right, right_ty, target)?;
+        let result_ty = match op {
+          BinaryOp::Concat => {
+            (left, left_ty) =
+              self.coerce_operand(left, left_ty, SqlType::Text, CastContext::Assignment)?;
+            (right, right_ty) =
+              self.coerce_operand(right, right_ty, SqlType::Text, CastContext::Assignment)?;
+            SqlType::Text
+          }
+          BinaryOp::And | BinaryOp::Or => {
+            let ctx = if D::INT_AS_BOOL {
+              CastContext::Explicit
+            } else {
+              CastContext::Implicit
+            };
+            (left, left_ty) = self.coerce_operand(left, left_ty, SqlType::Bool, ctx)?;
+            (right, right_ty) = self.coerce_operand(right, right_ty, SqlType::Bool, ctx)?;
+            SqlType::Bool
+          }
+          BinaryOp::Add | BinaryOp::Sub
+            if let Some(temporal) =
+              temporal_binary_type(op, left_ty.sql_type, right_ty.sql_type) =>
+          {
+            temporal
+          }
+          BinaryOp::Mul | BinaryOp::Div
+            if left_ty.sql_type == SqlType::Interval || right_ty.sql_type == SqlType::Interval =>
+          {
+            let valid = match op {
+              BinaryOp::Mul => {
+                left_ty.sql_type == SqlType::Interval || right_ty.sql_type == SqlType::Interval
+              }
+              _ => {
+                left_ty.sql_type == SqlType::Interval
+                  && (right_ty.sql_type.is_numeric() || right_ty.sql_type == SqlType::Unknown)
+              }
+            };
+            let other = if left_ty.sql_type == SqlType::Interval {
+              right_ty.sql_type
+            } else {
+              left_ty.sql_type
+            };
+            if !valid || (!other.is_numeric() && other != SqlType::Unknown) {
+              return Err(Error::TypeMismatch(Box::new(TypeMismatchError {
+                from: other.name(),
+                to: SqlType::Numeric.name(),
+              })));
+            }
+            if left_ty.sql_type == SqlType::Unknown {
+              (left, left_ty) =
+                self.coerce_operand(left, left_ty, SqlType::Float8, CastContext::Implicit)?;
+            }
+            if right_ty.sql_type == SqlType::Unknown {
+              (right, right_ty) =
+                self.coerce_operand(right, right_ty, SqlType::Float8, CastContext::Implicit)?;
+            }
+            SqlType::Interval
+          }
+          BinaryOp::Add
+          | BinaryOp::Sub
+          | BinaryOp::Mul
+          | BinaryOp::Div
+          | BinaryOp::Rem
+          | BinaryOp::BitAnd
+          | BinaryOp::BitOr
+          | BinaryOp::BitXor => {
+            let bitwise = matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor);
+            let (target, ctx) =
+              self.binary_arith_target(left_ty.sql_type, right_ty.sql_type, bitwise)?;
+            (left, left_ty) = self.coerce_operand(left, left_ty, target, ctx)?;
+            (right, right_ty) = self.coerce_operand(right, right_ty, target, ctx)?;
+            target
+          }
+          _ => {
+            let (target, ctx) = self.binary_cmp_target(left_ty.sql_type, right_ty.sql_type)?;
+            (left, left_ty) = self.coerce_operand(left, left_ty, target, ctx)?;
+            (right, right_ty) = self.coerce_operand(right, right_ty, target, ctx)?;
+            SqlType::Bool
+          }
+        };
         let nullable = left_ty.nullable || right_ty.nullable;
         let node = match op {
           BinaryOp::And => ExprNode::And(left, right),
@@ -333,19 +403,9 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
             sql_type: SqlType::Bool,
             nullable: false,
           }
-        } else if is_predicate(op) || matches!(op, BinaryOp::And | BinaryOp::Or) {
-          ExprTy {
-            sql_type: SqlType::Bool,
-            nullable,
-          }
-        } else if matches!(op, BinaryOp::Concat) {
-          ExprTy {
-            sql_type: SqlType::Text,
-            nullable,
-          }
         } else {
           ExprTy {
-            sql_type: common_numeric_type(left_ty.sql_type, right_ty.sql_type),
+            sql_type: result_ty,
             nullable,
           }
         };
@@ -367,6 +427,8 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           });
           return Ok(StepNext::Child(pattern, depth));
         };
+        self.constrain_param_expr(left, SqlType::Text)?;
+        self.constrain_param_expr(val.0, SqlType::Text)?;
         let left = emit_bpchar_text(self, left)?;
         let right = emit_bpchar_text(self, val.0)?;
         let bool_ty = ExprTy {
@@ -394,6 +456,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       }
       BindExprFrame::Cast { to } => {
         let (mut arg, arg_ty) = val;
+        self.constrain_param_expr(arg, to)?;
         if D::KIND == EngineId::MARIADB
           && let Some(res) = self.lower_mariadb_bytes_cast(arg, arg_ty.sql_type, to)?
         {
@@ -477,6 +540,20 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           return Ok(StepNext::Child(high, depth));
         };
         let high_val = val.0;
+        let subject_ty = self.plan.try_expr_ty(subject)?.sql_type;
+        let low_ty = self.plan.try_expr_ty(low_val)?.sql_type;
+        let high_ty = val.1.sql_type;
+        if subject_ty != SqlType::Unknown {
+          self.constrain_param_expr(low_val, subject_ty)?;
+          self.constrain_param_expr(high_val, subject_ty)?;
+        } else {
+          let bound_ty = if low_ty != SqlType::Unknown {
+            low_ty
+          } else {
+            high_ty
+          };
+          self.constrain_param_expr(subject, bound_ty)?;
+        }
         let id = emit_between(
           self,
           BetweenExpr {
@@ -488,7 +565,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
             symmetric,
           },
         )?;
-        let bool_ty = self.plan.expr_ty(id);
+        let bool_ty = self.plan.try_expr_ty(id)?;
         Ok(StepNext::Done((id, bool_ty)))
       }
       BindExprFrame::InList {
@@ -501,6 +578,12 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       } => {
         let subject = match subject {
           Some(subject) => {
+            let subject_ty = self.plan.try_expr_ty(subject)?.sql_type;
+            if subject_ty != SqlType::Unknown {
+              self.constrain_param_expr(val.0, subject_ty)?;
+            } else if val.1.sql_type != SqlType::Unknown {
+              self.constrain_param_expr(subject, val.1.sql_type)?;
+            }
             let eq = emit_bool_binary(self, PlanBinaryOp::Eq, subject, val.0)?;
             acc = Some(match acc {
               Some(prev) => emit_or(self, prev, eq)?,
@@ -530,7 +613,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         if negated {
           out = emit_not(self, out, true)?;
         }
-        let bool_ty = self.plan.expr_ty(out);
+        let bool_ty = self.plan.try_expr_ty(out)?;
         Ok(StepNext::Done((out, bool_ty)))
       }
       BindExprFrame::InSubquery { query, negated } => {
@@ -541,7 +624,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           .first()
           .ok_or_else(|| Error::Unsupported("IN subquery without an output column"))?;
         let id = emit_in_subquery(self, left, out.plan, col.sql_type, negated)?;
-        let bool_ty = self.plan.expr_ty(id);
+        let bool_ty = self.plan.try_expr_ty(id)?;
         Ok(StepNext::Done((id, bool_ty)))
       }
       BindExprFrame::Case(mut case) => match case.stage {

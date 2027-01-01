@@ -59,7 +59,6 @@ pub(super) async fn save_resume_on_pause<S: ObjStore>(
     resume.scan_crc_state
   };
   let save_bad = persisted_bad_mask(resume.cur_bad, resume.prev_bad, resume.offline_mask);
-  req.resume_shard_off = save_off;
   persist_resume_state(
     req.drive_li,
     ResumeWrite {
@@ -72,7 +71,28 @@ pub(super) async fn save_resume_on_pause<S: ObjStore>(
       scan_crc_state,
     },
   )
-  .await
+  .await?;
+  req.resume_shard_off = save_off;
+  Ok(())
+}
+
+pub(super) fn combine_stage_err(primary: HealErr, ctx: &str, secondary: HealErr) -> HealErr {
+  if matches!(primary, HealErr::Unrecoverable) {
+    primary
+  } else {
+    HealErr::Obj(format!("{primary}; {ctx}: {secondary}").into())
+  }
+}
+
+pub(super) async fn save_resume_or_combine<S: ObjStore>(
+  req: &mut WindowHealReq<'_, S>,
+  err: HealErr,
+  resume: PauseResume<'_>,
+) -> HealErr {
+  match save_resume_on_pause(req, resume).await {
+    Ok(()) => err,
+    Err(save_err) => combine_stage_err(err, "resume checkpoint save failed", save_err),
+  }
 }
 
 pub(super) async fn finish_unrecoverable_stage<S: ObjStore>(
@@ -88,20 +108,24 @@ pub(super) async fn finish_unrecoverable_stage<S: ObjStore>(
 pub(super) async fn abort_or_save_stage<S: ObjStore>(
   healer: &BitrotHealer,
   req: &mut WindowHealReq<'_, S>,
-  err: &HealErr,
+  err: HealErr,
   resume: PauseResume<'_>,
-) {
+) -> HealErr {
   if matches!(err, HealErr::Unrecoverable) || matches!(healer.check_extent_live().await, Ok(false))
   {
-    let _ = purge_obj_stage(
+    match purge_obj_stage(
       req.drive_li,
       resume.offline_mask,
       req.generation,
       &req.shard_key_li[0],
     )
-    .await;
+    .await
+    {
+      Ok(()) => err,
+      Err(purge_err) => combine_stage_err(err, "stage purge failed", purge_err),
+    }
   } else {
-    let _ = save_resume_on_pause(req, resume).await;
+    save_resume_or_combine(req, err, resume).await
   }
 }
 

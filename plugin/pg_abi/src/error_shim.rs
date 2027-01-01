@@ -155,14 +155,19 @@ fn known_sqlstate(raw: &[u8; 5]) -> &'static str {
 /// Callers must run inside an active `anydb_abi_call_v1` trampoline frame; the
 /// function never returns normally.
 pub(crate) fn raise_abi_error(err: AbiError) -> ! {
-  let sqlstate = match &err {
-    AbiError::PgError(diag) => diag.sqlstate,
-    AbiError::UnsupportedType(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
-    AbiError::Memory(_) => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-    _ => SQLSTATE_DATA_EXCEPTION,
+  let (sqlstate, msg) = {
+    let sqlstate = match &err {
+      AbiError::PgError(diag) => diag.sqlstate,
+      AbiError::UnsupportedType(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
+      AbiError::Memory(_) => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      _ => SQLSTATE_DATA_EXCEPTION,
+    };
+    let msg = err.to_string();
+    drop(err);
+    (sqlstate, msg)
   };
-  // SAFETY: The caller contract above guarantees an enclosing trampoline frame.
-  unsafe { raise_pg_error_owned(sqlstate, err.to_string()) }
+  // SAFETY: `err` is dropped above; `msg` moves into TLS `ERR_STATE` before `siglongjmp`.
+  unsafe { raise_pg_error_owned(sqlstate, msg) }
 }
 
 /// Unpacks PostgreSQL `MAKE_SQLSTATE(c1,c2,c3,c4,c5)` integer back to 5 ASCII bytes.

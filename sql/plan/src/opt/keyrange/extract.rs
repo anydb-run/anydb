@@ -7,7 +7,7 @@ use anydb_expr::{BinaryOp, ExprId, ExprNode, ParamValue};
 
 use super::{
   ColumnRange, LikeRange, OR_CHAIN_LIMIT, commute_comparison, comparison_column_range,
-  intersect_list, is_text_type, like_column_range, max_lower, min_upper, normalize,
+  intersect_list, is_text_type, max_lower, min_upper, normalize, try_like_column_range,
   value::{RangeValue, empty_range, encode_col, literal_value},
 };
 use crate::{Result, ir::PlanRef};
@@ -190,11 +190,9 @@ fn comparison_range(
     let Some(pattern) = value.as_text() else {
       return Ok(None);
     };
-    let (begin, end, exact) = match like_column_range(pattern, |raw| {
+    let (begin, end, exact) = match try_like_column_range(pattern, |raw| {
       encode_col(col_ty, &RangeValue::Raw(raw.to_vec()))
-        .ok()
-        .flatten()
-    }) {
+    })? {
       LikeRange::Exact { begin, end } => (begin, end, true),
       LikeRange::Necessary { begin, end } => (begin, end, false),
       LikeRange::Unprunable => return Ok(None),

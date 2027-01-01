@@ -333,4 +333,53 @@ fn typed_array_codecs_cover_mac_bit_and_fts() {
     decode_array_text(SqlType::TsQuery, &buf).unwrap(),
     [OwnedDatum::TsQuery(tsq)]
   );
+
+  // Repeated DecodeBuf & typed-encode cycles preserve reuse and reject bad payloads cleanly.
+  let mut dec = DecodeBuf::new();
+  for idx in 0..4_u8 {
+    let bit_txt = if idx % 2 == 0 {
+      b"1010101010101010".as_slice()
+    } else {
+      b"110".as_slice()
+    };
+    let d_bit = dec.decode_text(SqlType::VarBit, bit_txt).unwrap();
+    let mut bin_bit = Vec::new();
+    encode_datum_binary(d_bit, &mut bin_bit).unwrap();
+    assert_eq!(dec.decode_binary(SqlType::VarBit, &bin_bit).unwrap(), d_bit);
+
+    let d_tsv = dec
+      .decode_text(SqlType::TsVector, b"'alpha':1 'beta':2A")
+      .unwrap();
+    assert!(matches!(d_tsv, Datum::TsVector(_)));
+
+    let mut typed_bin = Vec::new();
+    encode_datum_typed(
+      SqlType::TsVector,
+      Datum::Text("'alpha':1 'beta':2A"),
+      FormatCode::Binary,
+      &mut typed_bin,
+    )
+    .unwrap();
+    assert_eq!(
+      dec.decode_binary(SqlType::TsVector, &typed_bin).unwrap(),
+      dec
+        .decode_text(SqlType::TsVector, b"'alpha':1 'beta':2A")
+        .unwrap()
+    );
+
+    typed_bin.clear();
+    encode_datum_typed(
+      SqlType::TsQuery,
+      Datum::Text("'alpha' & 'beta'"),
+      FormatCode::Binary,
+      &mut typed_bin,
+    )
+    .unwrap();
+    assert_eq!(
+      dec.decode_binary(SqlType::TsQuery, &typed_bin).unwrap(),
+      dec
+        .decode_text(SqlType::TsQuery, b"'alpha' & 'beta'")
+        .unwrap()
+    );
+  }
 }

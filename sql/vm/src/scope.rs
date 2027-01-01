@@ -200,8 +200,16 @@ impl VarScope {
     if not_null && value.is_null() {
       return Err(Error::NullValueNotAllowed(name));
     }
-    let base = self.frame_base_li.last().copied().unwrap_or(0);
-    if self.slot_li[base..].iter().any(|slot| slot.name == name) {
+    let base = self
+      .frame_base_li
+      .last()
+      .copied()
+      .ok_or(Error::Internal("no active variable scope frame"))?;
+    let frame_slots = self
+      .slot_li
+      .get(base..)
+      .ok_or(Error::Internal("variable scope frame base out of bounds"))?;
+    if frame_slots.iter().any(|slot| slot.name == name) {
       return Err(Error::DuplicateVar(name));
     }
     let index = self.slot_li.len();
@@ -269,10 +277,19 @@ impl VarScope {
   }
 
   /// Overwrites the value of an already validated slot.
-  pub(crate) fn assign_slot(&mut self, index: usize, value: VarValue) {
-    if let Some(slot) = self.slot_li.get_mut(index) {
-      slot.value = value;
+  pub(crate) fn assign_slot(&mut self, index: usize, value: VarValue) -> Result<()> {
+    let slot = self
+      .slot_li
+      .get_mut(index)
+      .ok_or(Error::Internal("variable slot index out of bounds"))?;
+    if slot.constant {
+      return Err(Error::ConstantVar(slot.name.clone()));
     }
+    if slot.not_null && value.is_null() {
+      return Err(Error::NullValueNotAllowed(slot.name.clone()));
+    }
+    slot.value = value;
+    Ok(())
   }
 
   /// Whether any active frame declares `name`.

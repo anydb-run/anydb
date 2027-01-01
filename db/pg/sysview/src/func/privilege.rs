@@ -102,7 +102,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       return Ok(OwnedDatum::Int4(0));
     };
     let scope = Scope { org, db };
-    let definition = self.view_definition(view.view_id).unwrap_or_default();
+    let definition = require_view_definition(self.source, scope, &view)?;
     let mut bits = if view_base_table(self.source, scope, &definition).is_some() {
       UPDATABLE_ALL
     } else {

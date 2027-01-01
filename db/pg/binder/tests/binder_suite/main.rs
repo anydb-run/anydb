@@ -8,6 +8,7 @@ mod cte_materialized;
 mod ddl_fk_action;
 mod ddl_fk_polish;
 mod ddl_modify;
+mod fail_closed_inference_test;
 mod gv1_38_operator_semantics;
 mod issue06_expr_test;
 mod issue07_expr_test;

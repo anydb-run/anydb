@@ -600,6 +600,7 @@ pub(crate) async fn claim_global_domain<T: RelTxn>(
     engine_id: EngineId::MAIL.get(),
     name: cname_slug(domain_id),
   };
+  let mut inserted_name = false;
   let claimed = if let Some(existing) = GlobalNameRow::get(txn, &key).await? {
     existing.tenant_id == tenant_id.get() && existing.subject_id == domain_id
   } else {
@@ -627,7 +628,10 @@ pub(crate) async fn claim_global_domain<T: RelTxn>(
       )
       .await
     {
-      Ok(()) => true,
+      Ok(()) => {
+        inserted_name = true;
+        true
+      }
       Err(RelErr::AlreadyExists(_)) => {
         if let Some(existing) = GlobalNameRow::get(txn, &key).await? {
           existing.tenant_id == tenant_id.get() && existing.subject_id == domain_id
@@ -641,7 +645,9 @@ pub(crate) async fn claim_global_domain<T: RelTxn>(
   if !claimed {
     return Ok(false);
   }
-  if GlobalNameRow::get(txn, &slug_key).await?.is_none() {
+  let slug_claimed = if let Some(existing) = GlobalNameRow::get(txn, &slug_key).await? {
+    existing.tenant_id == tenant_id.get() && existing.subject_id == domain_id
+  } else {
     let id_row = GlobalNameRow {
       kind: GLOBAL_NAME_KIND_MAIL_DOMAIN_ID,
       engine_id: EngineId::MAIL.get(),
@@ -665,9 +671,22 @@ pub(crate) async fn claim_global_domain<T: RelTxn>(
       )
       .await
     {
-      Ok(()) | Err(RelErr::AlreadyExists(_)) => {}
+      Ok(()) => true,
+      Err(RelErr::AlreadyExists(_)) => {
+        if let Some(existing) = GlobalNameRow::get(txn, &slug_key).await? {
+          existing.tenant_id == tenant_id.get() && existing.subject_id == domain_id
+        } else {
+          false
+        }
+      }
       Err(err) => return Err(err.into()),
     }
+  };
+  if !slug_claimed {
+    if inserted_name {
+      GlobalNameRow::remove(txn, &key).await?;
+    }
+    return Ok(false);
   }
   Ok(true)
 }

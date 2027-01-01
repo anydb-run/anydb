@@ -26,7 +26,7 @@ use super::{
 };
 
 /// Domain byte separating hash field expiry sidecar subkeys from field values (`b'H'`).
-pub(super) const HASH_TTL_SUBKEY_TAG: u8 = b'E';
+pub(crate) const HASH_TTL_SUBKEY_TAG: u8 = b'E';
 
 type ExpiredField = (Vec<u8>, Vec<u8>);
 const FIELD_EXPIRY_LEN: usize = 8;
@@ -87,7 +87,7 @@ fn encode_field_expiry(expire_at_ms: u64) -> Vec<u8> {
 }
 
 /// Decodes and validates a stored 8-byte millisecond field deadline.
-pub(super) fn decode_field_expiry(raw: &[u8]) -> Result<u64> {
+pub(crate) fn decode_field_expiry(raw: &[u8]) -> Result<u64> {
   let bytes: [u8; FIELD_EXPIRY_LEN] = raw.try_into().map_err(|_| Failure::Storage)?;
   let ts = u64::from_le_bytes(bytes);
   if ts == 0 || ts > i64::MAX as u64 {

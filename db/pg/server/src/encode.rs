@@ -263,7 +263,7 @@ pub async fn send_flat_row_stream(
   let threshold = conn.stream.cfg().flush_threshold;
   for row_idx in start_row..batch.row_cnt {
     let Some(spans) = batch.row_spans(row_idx) else {
-      break;
+      return Err(Error::State("flat row batch spans out of bounds"));
     };
     send_flat_data_row(conn, batch.flat_buf, spans)?;
     if conn.stream.pending_out() >= threshold {

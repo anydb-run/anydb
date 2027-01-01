@@ -1,18 +1,6 @@
 //! Unified per-core storage, consensus, routing, S3, and compaction assembly (`P02` + `P03`).
 
-#[cfg(any(
-  feature = "quic-mtls",
-  feature = "role-obj",
-  feature = "role-consensus",
-  feature = "role-kv",
-  feature = "role-sql",
-  feature = "role-s3",
-  feature = "role-compact",
-  feature = "role-cron",
-  feature = "role-worker",
-  feature = "dns",
-  feature = "mail_send"
-))]
+#[cfg(any(feature = "quic-mtls", feature = "role-obj"))]
 use core::cmp::Reverse;
 #[cfg(any(
   feature = "quic-mtls",
@@ -222,19 +210,7 @@ pub(super) fn resolve_net_class(
 
 /// Resolves network classes for a listener list, applying 1:1 NAT/EIP/proxy positional
 /// fallback when neither address matches any entry exactly or by `port_offset`.
-#[cfg(any(
-  feature = "quic-mtls",
-  feature = "role-obj",
-  feature = "role-consensus",
-  feature = "role-kv",
-  feature = "role-sql",
-  feature = "role-s3",
-  feature = "role-compact",
-  feature = "role-cron",
-  feature = "role-worker",
-  feature = "dns",
-  feature = "mail_send"
-))]
+#[cfg(any(feature = "quic-mtls", feature = "role-obj"))]
 #[must_use]
 pub(super) fn resolve_listen_net_classes(
   listen_addrs: &[SocketAddr],

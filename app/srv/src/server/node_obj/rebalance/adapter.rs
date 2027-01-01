@@ -132,7 +132,9 @@ pub(super) struct PoolRebalanceDst<B, M> {
   pub(super) pass_state: Rc<RefCell<RelocatePassState>>,
 }
 
-impl<B: ObjStore + Clone, M: ObjStore + Clone> ObjStore for PoolRebalanceDst<B, M> {
+impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> ObjStore
+  for PoolRebalanceDst<B, M>
+{
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     let meta = self
       .pool
@@ -199,7 +201,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> ObjStore for PoolRebalanceDst<B, 
   }
 }
 
-impl<B: ObjStore + Clone, M: ObjStore + Clone> ObjStreamStore for PoolRebalanceDst<B, M> {
+impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> ObjStreamStore
+  for PoolRebalanceDst<B, M>
+{
   type PinnedFile = UnsupportedPinned;
 
   async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>

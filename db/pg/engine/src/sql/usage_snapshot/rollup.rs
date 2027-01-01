@@ -9,7 +9,7 @@ use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::{DatabaseId as AnydbSpiTypeDatabaseId, RowScratch, SchemaId, TenantId};
 use anydb_usage::{
   GRANULARITY_LIFETIME, GRANULARITY_MONTH, UsageCtx, month_end_hour, month_summary_from_rollups,
-  org_space_from_rollups, user_space_from_rollups,
+  try_org_space_from_rollups, try_user_space_from_rollups,
 };
 use ihash::{HashMap, HashSet};
 
@@ -188,7 +188,9 @@ pub(super) fn finish_org_summaries<B: KvStore + Clone + 'static, P: TenantPlaneS
         let space = slot
           .space_base
           .as_ref()
-          .map(|base| org_space_from_rollups(base, slot.space_extra.as_ref()));
+          .map(|base| try_org_space_from_rollups(base, slot.space_extra.as_ref()))
+          .transpose()
+          .map_err(usage_diag)?;
         let mut month_summary = slot
           .month_base
           .as_ref()
@@ -353,7 +355,9 @@ pub(super) fn finish_user_summaries<B: KvStore + Clone + 'static, P: TenantPlane
         let space = slot
           .space_base
           .as_ref()
-          .map(|base| user_space_from_rollups(base, slot.space_extra.as_ref()));
+          .map(|base| try_user_space_from_rollups(base, slot.space_extra.as_ref()))
+          .transpose()
+          .map_err(usage_diag)?;
         let mut month_summary = slot
           .month_base
           .as_ref()

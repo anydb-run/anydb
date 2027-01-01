@@ -148,7 +148,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     cond: PutCond,
   ) -> PoolResult<ObjMeta>
   where
-    B: ObjStreamStore,
+    B: ObjStreamStore + 'static,
+    M: 'static,
   {
     self
       .put_ec_packed_batch_with_refs(pack_key, pack_id, items, cond)
@@ -166,7 +167,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     mut cond: PutCond,
   ) -> PoolResult<PackedSealMeta>
   where
-    B: ObjStreamStore,
+    B: ObjStreamStore + 'static,
+    M: 'static,
   {
     let (footer, live_bytes, needles, total_bytes) =
       plan_pack_from_lens(pack_id, items.iter().map(|(id, data)| (*id, data.len())))?;
@@ -249,7 +251,11 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     pack_id: u64,
     items: &[PackWriteItem<'_>],
     mut cond: PutCond,
-  ) -> PoolResult<PackedSealMeta> {
+  ) -> PoolResult<PackedSealMeta>
+  where
+    B: 'static,
+    M: 'static,
+  {
     let (footer, live_bytes, needles, _) =
       plan_pack_from_lens(pack_id, items.iter().map(|it| (it.blob_id, it.data.len())))?;
     cond.codec = CodecKind::Raw;
@@ -547,7 +553,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     cond: PutCond,
   ) -> PoolResult<Option<ObjMeta>>
   where
-    B: ObjStreamStore,
+    B: ObjStreamStore + 'static,
+    M: 'static,
   {
     self
       .compact_packed_volume_with_refs(old_pack_key, new_pack_key, new_pack_id, live_blob_ids, cond)
@@ -566,7 +573,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     cond: PutCond,
   ) -> PoolResult<Option<PackedSealMeta>>
   where
-    B: ObjStreamStore,
+    B: ObjStreamStore + 'static,
+    M: 'static,
   {
     self
       .compact_packed_volume_stream(old_pack_key, new_pack_key, new_pack_id, live_blob_ids, cond)

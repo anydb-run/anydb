@@ -89,6 +89,7 @@ mod fast_select;
 mod fast_update;
 mod gin;
 mod host;
+mod host_snap;
 mod index_scan;
 mod leaf;
 mod leaf_sub;

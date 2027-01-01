@@ -192,13 +192,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let quorum = usize::from(profile.data_cnt);
     let total_slots = target.drive_li.len();
     let avail_drives = target.drive_li.iter().filter(|(_, d)| d.is_some()).count();
-    let slice_timeout = if avail_drives > quorum && !hedge_delay.is_zero() {
-      hedge_delay.min(read_timeout)
+    let slice_hedge = self.resolve_set_hedge_delay(&target.drive_li, hedge_delay, slow_threshold);
+    let slice_timeout = if avail_drives > quorum && !slice_hedge.is_zero() {
+      slice_hedge.min(read_timeout)
     } else {
       read_timeout
     };
     let is_hedge_slice =
-      avail_drives > quorum && !hedge_delay.is_zero() && slice_timeout < read_timeout;
+      avail_drives > quorum && !slice_hedge.is_zero() && slice_timeout < read_timeout;
     let mut out = vec![0_u8; range.len as usize];
     let mut chunk_failed = vec![false; total_slots];
     let spans = merge_shard_spans(&plan_li);

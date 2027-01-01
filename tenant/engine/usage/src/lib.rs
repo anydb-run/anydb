@@ -40,8 +40,8 @@ pub use meta::{
   LocalMetaUsageMap, META_HARD_CAP, META_HIGH_WATER_CAP, META_ROTATE_CAP, UnifiedMetaUsageBatch,
 };
 pub use ops::{
-  UsageCtx, month_summary_from_rollups, normalize_quota_policies, org_space_from_rollups,
-  user_space_from_rollups,
+  UsageCtx, month_summary_from_rollups, normalize_quota_policies, try_org_space_from_rollups,
+  try_user_space_from_rollups,
 };
 pub use progress::{SETTLE_GRACE_MS, settleable_hour_from_ms};
 pub use reconcile::{

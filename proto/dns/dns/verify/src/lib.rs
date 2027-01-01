@@ -16,7 +16,7 @@ pub use anydb_rel_sys::{
 };
 pub use config::{VerifyConfig, load_verify_config, parse_verify_config};
 pub use error::{Error, Result};
-pub use lookup::{HioLookup, LookupSpi};
+pub use lookup::{HioLookup, LookupSpi, decode_txt_rrset};
 pub use mail_auth_core::DkimKeyring;
 pub use mail_rel::{
   MailVerifyCols, TRIGGER_KIND_BINDING, TRIGGER_KIND_FOLLOWUP, TRIGGER_KIND_MANUAL,

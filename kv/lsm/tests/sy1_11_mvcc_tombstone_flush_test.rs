@@ -151,7 +151,7 @@ async fn multi_sst_split_flush_accounts_mvcc_tombstones_per_sst() -> TestResult 
     } else if idx % 3 == 0 {
       vec![0x04, 0x02]
     } else {
-      encode_mvcc_put(&[b'x'; 400], 0)
+      encode_mvcc_put(&[b'x'; 1024], 0)
     };
     batch.push(WalOp::put(key, val));
   }

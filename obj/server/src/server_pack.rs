@@ -210,94 +210,112 @@ pub(crate) async fn handle_put_packed_stream<
   let cond = init.cond.to_cond()?;
   let (store, idem) = handler.resolve_slot(init.drive_id)?;
 
-  match idem.begin(init.idem_key) {
-    IdemBegin::Cached(IdemOutcome::Ok(payload)) => send_stream_ok(ctx, stream_cell, payload).await,
-    IdemBegin::Cached(IdemOutcome::Err { code, msg }) => Err(decode_obj_err(code, &msg).into()),
-    IdemBegin::InFlight(waiter) => match waiter.wait_cancellable(ctx).await {
-      Ok(Some(IdemOutcome::Ok(payload))) => send_stream_ok(ctx, stream_cell, payload).await,
-      Ok(Some(IdemOutcome::Err { code, msg })) => Err(decode_obj_err(code, &msg).into()),
-      Ok(None) => Err(ObjErr::Backend("in-flight aborted".into()).into()),
-      Err(err) => {
-        let (code, msg) = idem_wait_error(err);
-        Err(PackStreamErr::Wire(code, msg))
+  loop {
+    if let Err(err) = ctx.check() {
+      let (code, msg) = idem_wait_error(err);
+      return Err(PackStreamErr::Wire(code, msg));
+    }
+    match idem.begin(init.idem_key) {
+      IdemBegin::Cached(IdemOutcome::Ok(payload)) => {
+        return send_stream_ok(ctx, stream_cell, payload).await;
       }
-    },
-    IdemBegin::Full => Err(ObjErr::Backend("idempotency table full".into()).into()),
-    IdemBegin::Execute(guard) => {
-      let cap = (init.item_cnt as usize).min(1024);
-      let mut items: Vec<(u64, Vec<u8>)> = Vec::with_capacity(cap);
-      for expected_seq in 0..init.item_cnt {
-        let mut s = stream_cell
-          .take()
-          .ok_or_else(|| ObjErr::Protocol("put_packed_stream missing stream handle".into()))?;
-        let frame_res = read_frame_ctx(&mut s, ctx).await;
-        stream_cell.set(Some(s));
-        let Some(frame) = frame_res? else {
-          return Err(ObjErr::Protocol("put_packed_stream truncated before end".into()).into());
-        };
-        match frame.kind {
-          MsgKind::Cancel => return Err(ObjErr::Cancelled.into()),
-          MsgKind::StreamItem => {
-            let item: PutPackedStreamItemMsg = decode_msg(&frame.payload).map_err(map_rpc_err)?;
-            if item.seq != expected_seq {
-              return Err(
-                ObjErr::Protocol(
-                  format!(
-                    "put_packed_stream seq mismatch: expected {expected_seq}, got {}",
-                    item.seq
+      IdemBegin::Cached(IdemOutcome::Err { code, msg }) => {
+        return Err(decode_obj_err(code, &msg).into());
+      }
+      IdemBegin::InFlight(waiter) => match waiter.wait_cancellable(ctx).await {
+        Ok(Some(IdemOutcome::Ok(payload))) => {
+          return send_stream_ok(ctx, stream_cell, payload).await;
+        }
+        Ok(Some(IdemOutcome::Err { code, msg })) => {
+          return Err(decode_obj_err(code, &msg).into());
+        }
+        // Prior executor aborted without committing; re-check budget and re-acquire slot.
+        Ok(None) => continue,
+        Err(err) => {
+          let (code, msg) = idem_wait_error(err);
+          return Err(PackStreamErr::Wire(code, msg));
+        }
+      },
+      IdemBegin::Full => return Err(ObjErr::Backend("idempotency table full".into()).into()),
+      IdemBegin::Execute(guard) => {
+        let cap = (init.item_cnt as usize).min(1024);
+        let mut items: Vec<(u64, Vec<u8>)> = Vec::with_capacity(cap);
+        for expected_seq in 0..init.item_cnt {
+          let mut s = stream_cell
+            .take()
+            .ok_or_else(|| ObjErr::Protocol("put_packed_stream missing stream handle".into()))?;
+          let frame_res = read_frame_ctx(&mut s, ctx).await;
+          stream_cell.set(Some(s));
+          let Some(frame) = frame_res? else {
+            return Err(ObjErr::Protocol("put_packed_stream truncated before end".into()).into());
+          };
+          match frame.kind {
+            MsgKind::Cancel => return Err(ObjErr::Cancelled.into()),
+            MsgKind::StreamItem => {
+              let item: PutPackedStreamItemMsg = decode_msg(&frame.payload).map_err(map_rpc_err)?;
+              if item.seq != expected_seq {
+                return Err(
+                  ObjErr::Protocol(
+                    format!(
+                      "put_packed_stream seq mismatch: expected {expected_seq}, got {}",
+                      item.seq
+                    )
+                    .into(),
                   )
                   .into(),
-                )
-                .into(),
-              );
+                );
+              }
+              if item.data.len() > MAX_SMALL_OBJ_BYTE {
+                return Err(
+                  ObjErr::PayloadTooLarge {
+                    limit: MAX_SMALL_OBJ_BYTE,
+                    actual: item.data.len(),
+                  }
+                  .into(),
+                );
+              }
+              items.push((item.blob_id, item.data));
             }
-            if item.data.len() > MAX_SMALL_OBJ_BYTE {
+            _ => {
               return Err(
-                ObjErr::PayloadTooLarge {
-                  limit: MAX_SMALL_OBJ_BYTE,
-                  actual: item.data.len(),
-                }
-                .into(),
+                ObjErr::Protocol("unexpected frame kind in put_packed_stream".into()).into(),
               );
             }
-            items.push((item.blob_id, item.data));
-          }
-          _ => {
-            return Err(
-              ObjErr::Protocol("unexpected frame kind in put_packed_stream".into()).into(),
-            );
           }
         }
-      }
-      ctx.check().map_err(map_rpc_err)?;
-      let refs: Vec<PackWriteItem<'_>> = items
-        .iter()
-        .map(|(blob_id, data)| PackWriteItem {
-          blob_id: *blob_id,
-          data: data.as_slice(),
-        })
-        .collect();
-      let res = store
-        .put_packed_batch(&pack_key, init.pack_id, &refs, cond)
-        .await;
-      match res {
-        Ok(sealed) => {
-          let payload = encode_msg(&PackSealResp::from_result(&sealed)).map_err(map_rpc_err)?;
-          guard.commit(IdemOutcome::Ok(payload.clone()));
-          send_stream_ok(ctx, stream_cell, payload).await
+        if let Err(err) = ctx.check() {
+          let (code, msg) = idem_wait_error(err);
+          return Err(PackStreamErr::Wire(code, msg));
         }
-        Err(err) if super::server::is_non_cacheable_idem_err(&err) => {
-          drop(guard);
-          Err(err.into())
-        }
-        Err(err) => {
-          let (code, msg) = encode_obj_err(&err);
-          guard.commit(IdemOutcome::Err {
-            code,
-            msg: msg.into_boxed_str(),
-          });
-          Err(err.into())
-        }
+        let refs: Vec<PackWriteItem<'_>> = items
+          .iter()
+          .map(|(blob_id, data)| PackWriteItem {
+            blob_id: *blob_id,
+            data: data.as_slice(),
+          })
+          .collect();
+        let res = store
+          .put_packed_batch(&pack_key, init.pack_id, &refs, cond)
+          .await;
+        return match res {
+          Ok(sealed) => {
+            let payload = encode_msg(&PackSealResp::from_result(&sealed)).map_err(map_rpc_err)?;
+            guard.commit(IdemOutcome::Ok(payload.clone()));
+            send_stream_ok(ctx, stream_cell, payload).await
+          }
+          Err(err) if super::server::is_non_cacheable_idem_err(&err) => {
+            drop(guard);
+            Err(err.into())
+          }
+          Err(err) => {
+            let (code, msg) = encode_obj_err(&err);
+            guard.commit(IdemOutcome::Err {
+              code,
+              msg: msg.into_boxed_str(),
+            });
+            Err(err.into())
+          }
+        };
       }
     }
   }

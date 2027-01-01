@@ -13,8 +13,10 @@ use hio_buf::LocalBuf;
 
 use crate::{
   INLINE_MAX_BYTES,
+  command::CmdArgLi,
   error::{Error, Result},
-  frame::{RespDecoder, RespFrame},
+  frame::{RespCmdCursor, RespDecoder, RespFrame},
+  frame_cmd::parse_resp_cmd,
 };
 
 /// One command argument, borrowed from the request buffer or unescaped inline.
@@ -55,11 +57,22 @@ pub enum Request<'a> {
 /// quotes fail with [`Error::Inline`] and a line longer than
 /// [`INLINE_MAX_BYTES`] fails with [`Error::InlineTooLong`].
 pub fn parse_inline(line: &[u8]) -> Result<Vec<CmdArg<'_>>> {
+  let mut arg_li = Vec::new();
+  parse_inline_with(line, |arg| arg_li.push(arg))?;
+  Ok(arg_li)
+}
+
+/// Splits one inline command line directly into a reusable [`CmdArgLi`] buffer.
+pub(crate) fn parse_inline_into<'a>(line: &'a [u8], out: &mut CmdArgLi<'a>) -> Result<()> {
+  out.clear();
+  parse_inline_with(line, |arg| out.push(arg))
+}
+
+fn parse_inline_with<'a>(line: &'a [u8], mut push: impl FnMut(CmdArg<'a>)) -> Result<()> {
   let line = strip_terminator(line);
   if line.len() > INLINE_MAX_BYTES {
     return Err(Error::InlineTooLong);
   }
-  let mut arg_li = Vec::new();
   let mut idx = 0;
   while idx < line.len() {
     while idx < line.len() && is_blank(line[idx]) {
@@ -69,10 +82,10 @@ pub fn parse_inline(line: &[u8]) -> Result<Vec<CmdArg<'_>>> {
       break;
     }
     let (arg, next) = parse_token(line, idx)?;
-    arg_li.push(arg);
+    push(arg);
     idx = next;
   }
-  Ok(arg_li)
+  Ok(())
 }
 
 /// Parses one token starting at `start`, returning it and the next byte index.
@@ -216,6 +229,53 @@ const fn unescape(byte: u8) -> u8 {
   }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum CursorMode {
+  #[default]
+  Idle,
+  Inline {
+    scanned: usize,
+  },
+  Multibulk,
+}
+
+/// Connection-scoped incremental parse cursor persisted across
+/// [`Error::Incomplete`] reads for both RESP multibulk and inline commands.
+#[derive(Debug, Clone, Default)]
+pub struct RequestCursor {
+  leading_skip: usize,
+  mode: CursorMode,
+  resp: RespCmdCursor,
+}
+
+impl RequestCursor {
+  /// Creates an idle cursor ready for the next request.
+  #[inline]
+  #[must_use]
+  pub const fn new() -> Self {
+    Self {
+      leading_skip: 0,
+      mode: CursorMode::Idle,
+      resp: RespCmdCursor::new(),
+    }
+  }
+
+  /// Resets the cursor to idle while preserving allocated span capacity.
+  #[inline]
+  pub fn reset(&mut self) {
+    self.leading_skip = 0;
+    self.mode = CursorMode::Idle;
+    self.resp.reset();
+  }
+
+  /// Returns the inner RESP multibulk cursor for diagnostics and testing.
+  #[inline]
+  #[must_use]
+  pub const fn resp(&self) -> &RespCmdCursor {
+    &self.resp
+  }
+}
+
 /// Decodes a pipelined stream of RESP arrays and inline command lines.
 ///
 /// A partial request leaves [`Self::position`] unchanged and returns
@@ -305,6 +365,120 @@ impl<'a> RequestDecoder<'a> {
         continue;
       }
       return Ok(Some(Request::Inline(arg_li)));
+    }
+  }
+
+  /// Decodes the next command directly into a reusable [`CmdArgLi`] slot buffer,
+  /// persisting incremental progress in `cursor` across [`Error::Incomplete`].
+  ///
+  /// Returns `Ok(true)` when a command was decoded into `out`, or `Ok(false)` at
+  /// buffer end. Blank inline lines are skipped. On [`Error::Incomplete`],
+  /// [`Self::position`] stays at the start of the incomplete request while
+  /// `cursor` records the resume state relative to that offset.
+  pub fn next_cmd_into(
+    &mut self,
+    cursor: &mut RequestCursor,
+    out: &mut CmdArgLi<'a>,
+  ) -> Result<bool> {
+    let start = self.pos;
+    let mut off = start
+      .checked_add(cursor.leading_skip)
+      .ok_or(Error::Length)?;
+    loop {
+      let Some(rest) = self.raw.get(off..) else {
+        self.pos = off.min(self.raw.len());
+        cursor.reset();
+        return Ok(false);
+      };
+      if rest.is_empty() {
+        self.pos = off;
+        cursor.reset();
+        return Ok(false);
+      }
+      match cursor.mode {
+        CursorMode::Idle => {
+          if rest[0] == b'*' {
+            cursor.resp.reset();
+            match parse_resp_cmd(rest, &mut cursor.resp, out) {
+              Ok(used) => {
+                self.pos = off + used;
+                cursor.reset();
+                return Ok(true);
+              }
+              Err(Error::Incomplete) => {
+                cursor.leading_skip = off - start;
+                cursor.mode = CursorMode::Multibulk;
+                self.pos = start;
+                return Err(Error::Incomplete);
+              }
+              Err(err) => {
+                cursor.reset();
+                return Err(err);
+              }
+            }
+          }
+          let Some(nl) = rest.iter().position(|&byte| byte == b'\n') else {
+            let pending = rest.len() - usize::from(rest.last() == Some(&b'\r'));
+            if pending > INLINE_MAX_BYTES {
+              cursor.reset();
+              return Err(Error::InlineTooLong);
+            }
+            cursor.leading_skip = off - start;
+            cursor.mode = CursorMode::Inline {
+              scanned: rest.len(),
+            };
+            self.pos = start;
+            return Err(Error::Incomplete);
+          };
+          parse_inline_into(&rest[..=nl], out).inspect_err(|_| cursor.reset())?;
+          off += nl + 1;
+          if !out.is_empty() {
+            self.pos = off;
+            cursor.reset();
+            return Ok(true);
+          }
+        }
+        CursorMode::Inline { scanned } => {
+          let search_from = scanned.min(rest.len());
+          let Some(rel_nl) = rest[search_from..].iter().position(|&byte| byte == b'\n') else {
+            let pending = rest.len() - usize::from(rest.last() == Some(&b'\r'));
+            if pending > INLINE_MAX_BYTES {
+              cursor.reset();
+              return Err(Error::InlineTooLong);
+            }
+            cursor.mode = CursorMode::Inline {
+              scanned: rest.len(),
+            };
+            self.pos = start;
+            return Err(Error::Incomplete);
+          };
+          let nl = search_from + rel_nl;
+          parse_inline_into(&rest[..=nl], out).inspect_err(|_| cursor.reset())?;
+          off += nl + 1;
+          cursor.leading_skip = off - start;
+          cursor.mode = CursorMode::Idle;
+          if !out.is_empty() {
+            self.pos = off;
+            cursor.reset();
+            return Ok(true);
+          }
+        }
+        CursorMode::Multibulk => match parse_resp_cmd(rest, &mut cursor.resp, out) {
+          Ok(used) => {
+            self.pos = off + used;
+            cursor.reset();
+            return Ok(true);
+          }
+          Err(Error::Incomplete) => {
+            self.pos = start;
+            return Err(Error::Incomplete);
+          }
+          Err(err) => {
+            cursor.reset();
+            return Err(err);
+          }
+        },
+      }
     }
   }
 }

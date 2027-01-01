@@ -148,13 +148,10 @@ enum QueryAction {
   None,
   Fallback,
   DecodeErr(PgDiag),
-  Exec(
-    std::result::Result<SimpleStreamStart, Box<PgDiag>>,
-    bool,
-    TimeoutBudget,
-    AbortToken,
-    u32,
-  ),
+  CopyIn(TimeoutBudget),
+  BufferedDone(bool, bool, TimeoutBudget, AbortToken),
+  StreamTail(TimeoutBudget, AbortToken, u32),
+  ExecErr(Box<PgDiag>, u32),
   Stop(Option<TimeoutKind>),
 }
 
@@ -481,22 +478,15 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         self.finish_buffered_stop(kind, false).await?,
         Control::Close
       ),
-      QueryAction::Exec(Ok(SimpleStreamStart::Buffered(out_li)), mut guc, budget, abort, _) => {
-        let mut copy_out = false;
-        for out in &out_li {
-          guc |= output_syncs_guc(out);
-          encode::send_output(&mut self.conn, out).await?;
-          if let ExecOutput::CopyIn { .. } = out {
-            self.mode.enter_copy_in(false);
-            self.copy_budget = Some(budget);
-            self.conn.flush().await?;
-            self.refresh_timeout();
-            self.sync_txn();
-            return Ok((b'Q', self.finish_frame(Control::StopBatch).await?));
-          }
-          copy_out |= matches!(out, ExecOutput::CopyOut(_));
-        }
-        drop(out_li);
+      QueryAction::CopyIn(budget) => {
+        self.mode.enter_copy_in(false);
+        self.copy_budget = Some(budget);
+        self.conn.flush().await?;
+        self.refresh_timeout();
+        self.sync_txn();
+        return Ok((b'Q', self.finish_frame(Control::StopBatch).await?));
+      }
+      QueryAction::BufferedDone(guc, copy_out, budget, abort) => {
         let closed = copy_out
           && matches!(
             self.stream_copy_out(budget, &abort, false).await?,
@@ -508,12 +498,12 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         }
         closed
       }
-      QueryAction::Exec(Ok(start), _, budget, abort, char_base) => {
+      QueryAction::StreamTail(budget, abort, char_base) => {
         self
-          .finish_buffered_stream(start, budget, &abort, char_base)
+          .finish_buffered_stream(budget, &abort, char_base)
           .await?
       }
-      QueryAction::Exec(Err(diag), _, _, _, char_base) => {
+      QueryAction::ExecErr(diag, char_base) => {
         self.send_buffered_query_err(*diag, char_base).await?
       }
     };
@@ -530,29 +520,10 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   #[cold]
   async fn finish_buffered_stream(
     &mut self,
-    start: SimpleStreamStart,
     budget: TimeoutBudget,
     abort: &AbortToken,
     char_base: u32,
   ) -> Result<bool> {
-    let SimpleStreamStart::Streaming {
-      col_li,
-      first_row_li,
-    } = start
-    else {
-      return Ok(false);
-    };
-    let s1 = encode::send_row_description(&mut self.conn, &col_li);
-    drop(col_li);
-    let s2 = match s1 {
-      Ok(()) => encode::send_row_stream(&mut self.conn, &first_row_li).await,
-      Err(e) => Err(e),
-    };
-    drop(first_row_li);
-    if let Err(err) = s2 {
-      self.session.abort_simple_stream().await;
-      return Err(err);
-    }
     let stop_kind = loop {
       match timeout::race(self.session.next_simple_chunk(budget, abort), budget, abort).await {
         timeout::Race::Done(Ok(SimpleStreamChunk::Rows(r))) => {
@@ -636,7 +607,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       }
     };
     let (sql, char_base) = (first.text, first.char_base);
-    let syncs_guc = text::contains_set_config(sql);
+    let mut syncs_guc = text::contains_set_config(sql);
     let budget = timeout.statement_budget_now();
     let abort = cancel.token.clone();
     match timeout::race(
@@ -646,7 +617,39 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     )
     .await
     {
-      timeout::Race::Done(res) => Ok(QueryAction::Exec(res, syncs_guc, budget, abort, char_base)),
+      timeout::Race::Done(Ok(SimpleStreamStart::Buffered(out_li))) => {
+        let mut copy_out = false;
+        for out in &out_li {
+          syncs_guc |= output_syncs_guc(out);
+          encode::send_output(conn, out).await?;
+          if let ExecOutput::CopyIn { .. } = out {
+            return Ok(QueryAction::CopyIn(budget));
+          }
+          copy_out |= matches!(out, ExecOutput::CopyOut(_));
+        }
+        drop(out_li);
+        Ok(QueryAction::BufferedDone(
+          syncs_guc, copy_out, budget, abort,
+        ))
+      }
+      timeout::Race::Done(Ok(SimpleStreamStart::Streaming {
+        col_li,
+        first_row_li,
+      })) => {
+        let s1 = encode::send_row_description(conn, &col_li);
+        drop(col_li);
+        let s2 = match s1 {
+          Ok(()) => encode::send_row_stream(conn, &first_row_li).await,
+          Err(e) => Err(e),
+        };
+        drop(first_row_li);
+        if let Err(err) = s2 {
+          session.abort_simple_stream().await;
+          return Err(err);
+        }
+        Ok(QueryAction::StreamTail(budget, abort, char_base))
+      }
+      timeout::Race::Done(Err(diag)) => Ok(QueryAction::ExecErr(diag, char_base)),
       timeout::Race::Abort => Ok(QueryAction::Stop(None)),
       timeout::Race::Timeout(kind) => Ok(QueryAction::Stop(Some(kind))),
     }

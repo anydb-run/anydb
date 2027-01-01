@@ -10,7 +10,10 @@ use tier_codec::LocalTierCodec;
 use crate::{
   catalog::CatalogEntry,
   format::{raw_expected_stored_len, to_tier_codec},
-  seg_io::{FRAME_HEADER_LEN, FrameSpan, read_frame_into_buf, read_vol_exact, seg_base_offset},
+  seg_io::{
+    FRAME_HEADER_LEN, FrameSpan, read_frame_into_buf, read_vol_exact, read_vol_exact_into,
+    seg_base_offset,
+  },
   seg_pin::SegPinGuard,
   seg_proto::{BITROT_BLOCK_BYTES, FrameHeader},
   store::{DiskObjStore, restore_scratch},
@@ -53,8 +56,9 @@ pub(crate) fn decode_verified_frame_with(
   entry: &CatalogEntry,
   buf: &mut Vec<u8>,
   meta: (FrameHeader, usize, usize),
-  range: Option<(usize, usize)>,
+  range_and_retain: (Option<(usize, usize)>, bool),
 ) -> ObjResult<Option<Vec<u8>>> {
+  let (range, retain_scratch) = range_and_retain;
   let (hdr, key_start, payload_start) = meta;
   let key_slice = &buf[key_start..payload_start];
   if key_slice != key.as_str().as_bytes() {
@@ -91,10 +95,12 @@ pub(crate) fn decode_verified_frame_with(
       Some((r_off, r_end)) => (payload_start + r_off, payload_start + r_end, r_end - r_off),
       None => (payload_start, payload_start + raw_len, raw_len),
     };
-    if range.is_some() && out_len <= 4096 {
+    if retain_scratch && (out_len <= 4096 || buf.capacity() > out_len.saturating_mul(2).max(8192)) {
       return Ok(Some(buf[copy_start..copy_end].to_vec()));
     }
-    buf.copy_within(copy_start..copy_end, 0);
+    if copy_start > 0 {
+      buf.copy_within(copy_start..copy_end, 0);
+    }
     buf.truncate(out_len);
     return Ok(None);
   }
@@ -117,8 +123,45 @@ pub(crate) fn decode_verified_frame_with(
   }))
 }
 
+fn validate_bitrot_hdr_and_key(
+  hdr_and_key: &[u8],
+  key: &ObjKey,
+  entry: &CatalogEntry,
+) -> ObjResult<()> {
+  let hdr = FrameHeader::decode(&hdr_and_key[..FRAME_HEADER_LEN as usize]).map_err(|_| {
+    ObjErr::Corrupt {
+      expected: 1,
+      actual: 0,
+    }
+  })?;
+  let hdr_codec = hdr.codec_kind().map_err(|_| ObjErr::Corrupt {
+    expected: u32::from(CodecKind::Raw.tag()),
+    actual: u32::from(hdr.codec),
+  })?;
+  if !hdr.has_block_crc32c()
+    || hdr_codec != CodecKind::Raw
+    || hdr.key_len.get() != entry.key_len
+    || hdr.stored_len.get() != entry.stored_len
+    || u64::from(hdr.raw_len.get()) != entry.size_byte
+  {
+    return Err(ObjErr::Corrupt {
+      expected: entry.stored_len,
+      actual: hdr.stored_len.get(),
+    });
+  }
+  let key_slice = &hdr_and_key[FRAME_HEADER_LEN as usize..];
+  if key_slice != key.as_str().as_bytes() {
+    return Err(ObjErr::Corrupt {
+      expected: crc32c(key.as_str().as_bytes()),
+      actual: crc32c(key_slice),
+    });
+  }
+  Ok(())
+}
+
 async fn read_raw_bitrot_range_with<V: VolStore>(
   ctx: &ReadVolCtx<'_, V>,
+  scratch: Option<&RefCell<Vec<u8>>>,
   key: &ObjKey,
   entry: &CatalogEntry,
   range: (usize, usize),
@@ -148,35 +191,18 @@ async fn read_raw_bitrot_range_with<V: VolStore>(
     .checked_add(klen)
     .ok_or_else(|| ObjErr::Backend("frame header length overflow".into()))?;
 
-  let hdr_and_key = read_vol_exact(ctx.vol, frame_abs, hdr_key_len).await?;
-  let hdr = FrameHeader::decode(&hdr_and_key[..FRAME_HEADER_LEN as usize]).map_err(|_| {
-    ObjErr::Corrupt {
-      expected: 1,
-      actual: 0,
-    }
-  })?;
-  let hdr_codec = hdr.codec_kind().map_err(|_| ObjErr::Corrupt {
-    expected: u32::from(CodecKind::Raw.tag()),
-    actual: u32::from(hdr.codec),
-  })?;
-  if !hdr.has_block_crc32c()
-    || hdr_codec != CodecKind::Raw
-    || hdr.key_len.get() != entry.key_len
-    || hdr.stored_len.get() != entry.stored_len
-    || u64::from(hdr.raw_len.get()) != entry.size_byte
-  {
-    return Err(ObjErr::Corrupt {
-      expected: entry.stored_len,
-      actual: hdr.stored_len.get(),
-    });
+  let mut hdr_buf = match scratch {
+    Some(slot) => take(&mut *slot.borrow_mut()),
+    None => Vec::new(),
+  };
+  let hdr_res = match read_vol_exact_into(ctx.vol, frame_abs, hdr_key_len, &mut hdr_buf).await {
+    Ok(hdr_and_key) => validate_bitrot_hdr_and_key(hdr_and_key, key, entry),
+    Err(err) => Err(err),
+  };
+  if let Some(slot) = scratch {
+    restore_scratch(slot, hdr_buf);
   }
-  let key_slice = &hdr_and_key[FRAME_HEADER_LEN as usize..];
-  if key_slice != key.as_str().as_bytes() {
-    return Err(ObjErr::Corrupt {
-      expected: crc32c(key.as_str().as_bytes()),
-      actual: crc32c(key_slice),
-    });
-  }
+  hdr_res?;
 
   let first_blk = r_off / BITROT_BLOCK_BYTES;
   let last_blk = (r_end - 1) / BITROT_BLOCK_BYTES;
@@ -196,7 +222,7 @@ async fn read_raw_bitrot_range_with<V: VolStore>(
     .ok_or_else(|| ObjErr::Backend("block payload offset overflow".into()))?;
   let data_len = blk_end - blk_start;
   // Issue block payload and CRC32C trailer reads concurrently to eliminate one disk RTT.
-  let (blocks_buf, crc_buf) = try_join(
+  let (mut blocks_buf, crc_buf) = try_join(
     read_vol_exact(ctx.vol, data_off, data_len),
     fetch_bitrot_crcs(ctx.vol, trailer_base, first_blk, blk_cnt),
   )
@@ -221,7 +247,12 @@ async fn read_raw_bitrot_range_with<V: VolStore>(
 
   let slice_start = r_off - blk_start;
   let slice_end = r_end - blk_start;
-  Ok(blocks_buf[slice_start..slice_end].to_vec())
+  let out_len = slice_end - slice_start;
+  if slice_start > 0 {
+    blocks_buf.copy_within(slice_start..slice_end, 0);
+  }
+  blocks_buf.truncate(out_len);
+  Ok(blocks_buf)
 }
 
 async fn read_entry_slice_with<V: VolStore>(
@@ -241,7 +272,7 @@ async fn read_entry_slice_with<V: VolStore>(
     && entry.codec == CodecKind::Raw
     && u64::from(entry.stored_len) > entry.size_byte
   {
-    return read_raw_bitrot_range_with(ctx, key, entry, (r_off, r_end)).await;
+    return read_raw_bitrot_range_with(ctx, scratch, key, entry, (r_off, r_end)).await;
   }
   let seg_id = entry.vol_id - 1;
   let span = FrameSpan {
@@ -263,7 +294,7 @@ async fn read_entry_slice_with<V: VolStore>(
       entry,
       &mut buf,
       meta,
-      range,
+      (range, scratch.is_some()),
     ),
     Err(err) => Err(err),
   };

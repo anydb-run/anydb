@@ -371,7 +371,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let mut changed_set = HashSet::new();
     let mut changed = Vec::new();
     for key in key_li {
-      if let Some((tenant_id, table_id)) = parse_colocated_row_key(key)
+      if let Some((tenant_id, table_id)) = parse_colocated_row_key(key)?
         && table_id == sys_table_id::TENANT
         && changed_set.insert(tenant_id)
       {
@@ -406,12 +406,14 @@ impl<S: KvStore + Clone + CdcSource> TenantPlane<S> {
         let mut seen_set = HashSet::new();
         let mut seen = Vec::new();
         for change in &batch.row_li {
-          if change.table == TenantRow::TABLE
-            && let Ok(bytes) = <[u8; 8]>::try_from(change.shard)
-            && let Some(tenant_id) = TenantId::new(u64::from_be_bytes(bytes))
-            && seen_set.insert(tenant_id)
-          {
-            seen.push(tenant_id);
+          if change.table == TenantRow::TABLE {
+            let bytes = <[u8; 8]>::try_from(change.shard)
+              .map_err(|_| Error::InvalidRow("invalid tenant shard length"))?;
+            let tenant_id = TenantId::new(u64::from_be_bytes(bytes))
+              .ok_or(Error::InvalidRow("zero tenant id in cdc row"))?;
+            if seen_set.insert(tenant_id) {
+              seen.push(tenant_id);
+            }
           }
         }
         if !seen.is_empty() {

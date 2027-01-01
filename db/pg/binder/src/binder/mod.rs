@@ -520,9 +520,17 @@ impl<C: CatalogView> Binder<'_, C> {
       .stmt_li
       .first()
       .ok_or(Error::InvalidParameter("empty SQL text"))?;
+    let param_cnt = u32::try_from(param_type_li.len())
+      .map_err(|_| Error::InvalidParameter("parameter number exceeds the protocol limit"))?;
+    if param_cnt > MAX_PARAM {
+      return Err(Error::InvalidParameter(
+        "parameter number exceeds the protocol limit",
+      ));
+    }
     let mut binder = Binder::new(catalog, ctx, role);
     for (index, ty) in param_type_li.iter().enumerate() {
-      let id = u32::try_from(index).map_err(|_| Error::InvalidParameter("too many parameters"))?;
+      let id = u32::try_from(index)
+        .map_err(|_| Error::InvalidParameter("parameter number exceeds the protocol limit"))?;
       binder.plan.param_li.push(ParamInfo {
         id,
         name_id: None,
@@ -530,7 +538,7 @@ impl<C: CatalogView> Binder<'_, C> {
         nullable: true,
       });
     }
-    binder.next_param = u32::try_from(param_type_li.len()).unwrap_or(u32::MAX);
+    binder.next_param = param_cnt;
     binder.param_limit = declared_cnt;
     binder.require_param_type = require_param_type;
     binder.bind(&parsed.arena, stmt)

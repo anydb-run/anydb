@@ -32,7 +32,7 @@ pub(super) fn parse_pg_array_text(elem_ty: SqlType, raw: &str) -> PluginResult<O
     ));
   }
   if elem_li.is_empty() {
-    return Ok(SqlArray::empty(elem_ty));
+    return SqlArray::try_empty(elem_ty);
   }
   let lbound_li = vec![1_i32; dim_li.len()];
   let has_null = elem_li.iter().any(Option::is_none);

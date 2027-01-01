@@ -36,6 +36,59 @@ pub fn command_spec(name: &[u8]) -> Option<&'static CommandSpec> {
     .map(|idx| &COMMAND_SPEC_TABLE[idx])
 }
 
+/// Const-evaluatable ASCII case-insensitive lookup over [`COMMAND_SPEC_TABLE`].
+#[must_use]
+pub const fn command_spec_const(name: &[u8]) -> Option<&'static CommandSpec> {
+  let mut lo = 0;
+  let mut hi = data::SPEC_SLICE.len();
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2;
+    let spec = &data::SPEC_SLICE[mid];
+    match cmp_ascii_upper(spec.name, name) {
+      Ordering::Less => lo = mid + 1,
+      Ordering::Greater => hi = mid,
+      Ordering::Equal => return Some(spec),
+    }
+  }
+  None
+}
+
+#[inline]
+const fn upper_byte(byte: u8) -> u8 {
+  if byte >= b'a' && byte <= b'z' {
+    byte - 32
+  } else {
+    byte
+  }
+}
+
+const fn cmp_ascii_upper(table_name: &[u8], query: &[u8]) -> Ordering {
+  let min_len = if table_name.len() < query.len() {
+    table_name.len()
+  } else {
+    query.len()
+  };
+  let mut idx = 0;
+  while idx < min_len {
+    let a = table_name[idx];
+    let b = upper_byte(query[idx]);
+    if a < b {
+      return Ordering::Less;
+    }
+    if a > b {
+      return Ordering::Greater;
+    }
+    idx += 1;
+  }
+  if table_name.len() < query.len() {
+    Ordering::Less
+  } else if table_name.len() > query.len() {
+    Ordering::Greater
+  } else {
+    Ordering::Equal
+  }
+}
+
 /// Looks up a container subcommand from its container and subcommand names.
 ///
 /// `command_spec_sub(b"acl", b"help")` and `command_spec(b"ACL|HELP")` return

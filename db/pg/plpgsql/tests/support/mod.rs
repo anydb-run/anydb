@@ -331,7 +331,7 @@ impl RoutineHostSpi for MockHost {
         out.push_str(&format_datum(&right));
         Ok(OwnedDatum::Text(LocalHipStr::from(out)))
       }
-      HostOp::Format => Ok(eval_format(arg_li)),
+      HostOp::Format => eval_format(arg_li).map_err(vm_error),
       HostOp::RecordGet(field) => {
         if let Some(OwnedDatum::Bool(true)) = arg_li.first() {
           Ok(arg_li.get(1).cloned().unwrap_or(OwnedDatum::Null))
@@ -401,14 +401,19 @@ impl RoutineHostSpi for MockHost {
 const ARRAY_ELEM_CAP: usize = 1_048_576;
 
 /// Expands the `%` placeholders of one runtime `RAISE` format.
-fn eval_format(arg_li: &[OwnedDatum]) -> OwnedDatum {
+fn eval_format(arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
   let template = match arg_li.first() {
-    Some(OwnedDatum::Text(text)) => text.as_str().to_owned(),
-    _ => String::from("raised condition"),
+    Some(OwnedDatum::Text(text)) => text.as_str(),
+    Some(_) => {
+      return Err(Error::TypeMismatch(String::from(
+        "RAISE format must be text",
+      )));
+    }
+    None => "raised condition",
   };
   let value_li = arg_li.get(1..).unwrap_or(&[]);
   let mut out = String::new();
-  let mut rest = template.as_str();
+  let mut rest = template;
   let mut index = 0usize;
   while let Some(position) = rest.find('%') {
     out.push_str(&rest[..position]);
@@ -425,12 +430,20 @@ fn eval_format(arg_li: &[OwnedDatum]) -> OwnedDatum {
       index += 1;
       rest = tail;
     } else {
-      out.push('%');
-      rest = tail;
+      return Err(Error::raise(
+        "42601",
+        "too few parameters specified for RAISE",
+      ));
     }
   }
+  if index != value_li.len() {
+    return Err(Error::raise(
+      "42601",
+      "too many parameters specified for RAISE",
+    ));
+  }
   out.push_str(rest);
-  OwnedDatum::Text(LocalHipStr::from(out))
+  Ok(OwnedDatum::Text(LocalHipStr::from(out)))
 }
 
 /// Reads one one-based array element, returning `NULL` outside the bounds.

@@ -9,7 +9,9 @@ use core::{
   slice,
 };
 
-use anydb_plugin_core::{SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_STATEMENT_TOO_COMPLEX};
+use anydb_plugin_core::{
+  SQLSTATE_DATA_EXCEPTION, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_STATEMENT_TOO_COMPLEX,
+};
 use crc32c_simd::CRC32_IEEE_TABLE;
 
 use crate::{
@@ -107,8 +109,17 @@ pub unsafe extern "C" fn repalloc_mul(ptr: *mut c_void, s1: usize, s2: usize) ->
 #[unsafe(export_name = "ArrayGetNItems")]
 pub unsafe extern "C" fn array_get_n_items(ndim: c_int, dims: *const u8) -> c_int {
   ffi_guard(0, || {
-    if ndim <= 0 || dims.is_null() {
+    if ndim < 0 {
+      raise_now(
+        SQLSTATE_DATA_EXCEPTION,
+        "invalid negative array dimension count",
+      );
+    }
+    if ndim == 0 {
       return 0;
+    }
+    if dims.is_null() {
+      raise_now(SQLSTATE_DATA_EXCEPTION, "null array dimensions pointer");
     }
     let base = dims;
     let mut total = 1i64;
@@ -118,9 +129,24 @@ pub unsafe extern "C" fn array_get_n_items(ndim: c_int, dims: *const u8) -> c_in
       // an alignment assertion on the packed `ArrayType` layout.
       unsafe { copy_nonoverlapping(base.add(idx * 4), raw.as_mut_ptr(), 4) };
       let dim = i32::from_ne_bytes(raw);
-      total = total.saturating_mul(i64::from(dim).max(0));
+      if dim < 0 {
+        raise_now(SQLSTATE_DATA_EXCEPTION, "invalid negative array dimension");
+      }
+      let Some(next) = total.checked_mul(i64::from(dim)) else {
+        raise_now(
+          SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+          "array size exceeds maximum",
+        );
+      };
+      total = next;
     }
-    c_int::try_from(total).unwrap_or(c_int::MAX).max(0)
+    let Ok(count) = c_int::try_from(total) else {
+      raise_now(
+        SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+        "array size exceeds maximum",
+      );
+    };
+    count
   })
 }
 
@@ -136,7 +162,19 @@ pub unsafe extern "C" fn array_contains_nulls(array: *const c_void) -> bool {
     }
     // SAFETY: Caller guarantees a valid `ArrayType` header.
     let header = unsafe { read_unaligned(array.cast::<PgArrayHeader>()) };
-    if header.ndim <= 0 || header.dataoffset <= 0 {
+    if header.ndim < 0 {
+      raise_now(
+        SQLSTATE_DATA_EXCEPTION,
+        "corrupt ArrayType header: negative ndim",
+      );
+    }
+    if header.dataoffset < 0 {
+      raise_now(
+        SQLSTATE_DATA_EXCEPTION,
+        "corrupt ArrayType header: negative dataoffset",
+      );
+    }
+    if header.ndim == 0 || header.dataoffset == 0 {
       return false;
     }
     // SAFETY: Dimension vector follows the fixed header inside the same allocation.

@@ -26,6 +26,7 @@ use crate::{
   error::{Error, Result},
   lsn::{LsnTsoCodec, lsn_text, system_id},
   publisher::{PgReplStream, StreamSetup},
+  sink::SlotLeaseGuard,
   slot::{SlotIdentity, SlotState, safe_point, service_id, slot_key, validate_ident},
   snapshot::{SnapshotAction, SnapshotRecord},
 };
@@ -44,6 +45,8 @@ pub struct PgReplService<B: ReplBackend + 'static> {
   backup_root: Option<BackupRootManifest>,
   /// Root the active backup root was incrementally derived from.
   prev_backup_root: Option<BackupRootManifest>,
+  /// First error observed during connection-close temporary slot cleanup.
+  last_cleanup_err: Option<Error>,
 }
 
 impl<B: ReplBackend + 'static> PgReplService<B> {
@@ -57,6 +60,7 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
       temporary_slot_li: Vec::new(),
       backup_root: None,
       prev_backup_root: None,
+      last_cleanup_err: None,
     }
   }
 
@@ -125,12 +129,27 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     Ok(next)
   }
 
-  /// Drops every temporary slot this connection created.
-  pub async fn cleanup_temporary_slot_li(&mut self) {
+  /// Drops every temporary slot this connection created, returning the first failure.
+  pub async fn cleanup_temporary_slot_li(&mut self) -> Result<()> {
     let identity_li = take(&mut self.temporary_slot_li);
+    let mut first_err: Option<Error> = None;
     for identity in identity_li {
-      let _ = self.delete_temporary_slot(&identity).await;
+      if let Err(err) = self.delete_temporary_slot(&identity).await
+        && first_err.is_none()
+      {
+        first_err = Some(err);
+      }
     }
+    match first_err {
+      Some(err) => Err(err),
+      None => Ok(()),
+    }
+  }
+
+  /// Last error recorded by [`ReplHandlerSpi::cleanup`], if any.
+  #[must_use]
+  pub const fn last_cleanup_error(&self) -> Option<&Error> {
+    self.last_cleanup_err.as_ref()
   }
 
   /// Deletes one temporary slot only while its saved creation identity lives.
@@ -323,10 +342,13 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
           key: snapshot_key_val,
         });
       }
-      let _ = self
+      if let Err(rollback_err) = self
         .backend
         .write_atomic(&rollback_guard_li, &rollback_write_li)
-        .await;
+        .await
+      {
+        return Err(Error::with_abort(err, Err(rollback_err)));
+      }
       return Err(err);
     }
     if req.temporary {
@@ -506,6 +528,7 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     }
     let state =
       acquired.ok_or_else(|| Error::Backend("replication slot lease contention".into()))?;
+    let mut lease_guard = SlotLeaseGuard::for_slot(&self.backend, &self.cfg, &state);
     let setup = StreamSetup {
       version,
       origin: req.option.origin,
@@ -518,12 +541,21 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
       // subscriber's requested seek position.
       start_lsn: LsnTsoCodec::commit_lsn(state.confirmed_commit_ts.max(start_ts)),
     };
-    Ok(PgReplStream::new(
-      self.backend.clone(),
-      self.cfg.clone(),
-      state,
-      setup,
-    ))
+    match PgReplStream::try_new(self.backend.clone(), self.cfg.clone(), state, setup) {
+      Ok(stream) => {
+        if let Some(guard) = lease_guard.as_mut() {
+          guard.disarm();
+        }
+        Ok(stream)
+      }
+      Err(err) => {
+        let release_res = match lease_guard.as_mut() {
+          Some(guard) => guard.release_now().await,
+          None => Ok(()),
+        };
+        Err(Error::with_abort(err, release_res))
+      }
+    }
   }
 
   /// Handles `BASE_BACKUP` from the configured backup root manifest.
@@ -609,7 +641,7 @@ impl<B: ReplBackend + 'static> ReplHandlerSpi for PgReplService<B> {
   type Stream = PgReplStream<B>;
 
   async fn cleanup(&mut self) {
-    self.cleanup_temporary_slot_li().await;
+    self.last_cleanup_err = self.cleanup_temporary_slot_li().await.err();
   }
 
   fn has_temporary_slot(&self) -> bool {

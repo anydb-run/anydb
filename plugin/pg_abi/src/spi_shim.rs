@@ -11,14 +11,18 @@ use core::{
 };
 
 use anydb_base::write_mac;
-use anydb_plugin_core::{PluginAbort, SQLSTATE_INTERNAL_ERROR, err_sqlstate, try_jsonb_to_string};
+use anydb_plugin_core::{
+  PluginAbort, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_PROGRAM_LIMIT_EXCEEDED, try_jsonb_to_string,
+};
 use anydb_spi_plugin::{PluginErr, PluginHost, PluginSqlResult};
 use anydb_spi_type::{OwnedDatum, SqlType};
 
 pub use crate::spi_status::spi_result_code_string;
 use crate::{
   abi_type::{PgDatum, PgOid},
-  error::AbiError,
+  err_table::PgDiag,
+  error::{AbiError, Result as AbiResult},
   error_shim::{raise_abi_error, raise_pg_error_owned},
   ffi::ffi_guard,
   memctx::{MemErr, palloc, pfree, try_palloc},
@@ -28,8 +32,8 @@ use crate::{
   },
   srf::{
     desc::{
-      PgTupleDesc, create_template_tuple_desc, form_attr_base, tuple_desc_free,
-      tuple_desc_init_entry,
+      PgTupleDesc, checked_natts, form_attr_base, try_create_template_tuple_desc,
+      try_tuple_desc_init_entry, tuple_desc_free,
     },
     tuple::PgHeapTuple,
   },
@@ -267,6 +271,110 @@ pub unsafe extern "C" fn spi_finish() -> c_int {
   })
 }
 
+/// Runs `SPI_execute` returning `AbiResult` so every `Drop` local (`sql`, `sql_res`, `cname`) is
+/// released before [`spi_execute`] unwinds through `raise_abi_error`.
+///
+/// # Safety
+/// `src` must be a valid NUL-terminated SQL query string when non-null.
+unsafe fn spi_execute_checked(src: *const c_char, read_only: bool, count: i64) -> AbiResult<c_int> {
+  if src.is_null() {
+    return Err(AbiError::PgError(Box::new(PgDiag::new(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "SPI_execute: null query string",
+    ))));
+  }
+  let exec_pair = SPI_CTX.with(|cell| {
+    let borrow = cell.borrow();
+    borrow
+      .as_ref()
+      .filter(|st| st.connected && !st.host_ptr.is_null())
+      .map(|st| (st.host_ptr, st.vtable_exec))
+  });
+  let Some((host_ptr, exec_fn)) = exec_pair else {
+    return Ok(SPI_ERROR_UNCONNECTED);
+  };
+  // SAFETY: Validates non-null C string before reading UTF-8 query text.
+  let sql = unsafe { CStr::from_ptr(src) }
+    .to_string_lossy()
+    .into_owned();
+  let max_row = u64::try_from(count).unwrap_or(0);
+  // SAFETY: `SpiHostGuard` keeps `host_ptr` valid on current stack throughout this call.
+  let sql_res = unsafe { exec_fn(host_ptr, &sql, read_only, max_row) }?;
+
+  let ncol_i16 = i16::try_from(sql_res.col_name_li.len()).map_err(|_| {
+    AbiError::PgError(Box::new(PgDiag::new(
+      SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      "SPI_execute: column count exceeds i16::MAX",
+    )))
+  })?;
+  // SAFETY: Allocates a contiguous `PgTupleDesc` matching `sql_res` schema.
+  let tupdesc = unsafe { try_create_template_tuple_desc(c_int::from(ncol_i16)) }?;
+  for (i, name) in sql_res.col_name_li.iter().enumerate() {
+    let oid = sql_res
+      .col_ty_li
+      .get(i)
+      .map_or(25, |t| OidMap::oid(*t).get());
+    let mut cname = name.as_bytes().to_vec();
+    cname.push(0);
+    // SAFETY: Initializes entry `i + 1` in `tupdesc`, freeing `tupdesc` if initialization fails.
+    if let Err(err) = unsafe {
+      try_tuple_desc_init_entry(
+        tupdesc,
+        (i + 1) as i16,
+        cname.as_ptr().cast::<c_char>(),
+        oid,
+        -1,
+        0,
+      )
+    } {
+      // SAFETY: `tupdesc` is owned locally and has not been published to `PgSpiTupTable` yet.
+      unsafe { tuple_desc_free(tupdesc) };
+      return Err(err);
+    }
+  }
+
+  let mut row_box_li = Vec::with_capacity(sql_res.row_li.len());
+  for row in sql_res.row_li {
+    let ht = PgHeapTuple::new(row.value_li, sql_res.col_ty_li.clone());
+    row_box_li.push(ht);
+  }
+  let mut val_ptr_li = row_box_li.clone();
+  let vals_ptr = if val_ptr_li.is_empty() {
+    null_mut()
+  } else {
+    val_ptr_li.as_mut_ptr()
+  };
+
+  let processed = if !row_box_li.is_empty() {
+    row_box_li.len() as u64
+  } else {
+    sql_res.affected_row_cnt
+  };
+  let row_box_li_len = row_box_li.len();
+  let tuptable = Box::into_raw(Box::new(PgSpiTupTable {
+    tupdesc,
+    vals: vals_ptr,
+    numvals: row_box_li_len as u64,
+    col_name_li: sql_res.col_name_li.into_iter().map(String::from).collect(),
+    col_ty_li: sql_res.col_ty_li,
+    row_box_li,
+    val_ptr_li,
+  }));
+
+  let status = spi_status_code(&sql, row_box_li_len, processed);
+  SPI_CTX.with(|cell| {
+    if let Some(st) = cell.borrow_mut().as_mut() {
+      st.last_tuptable = tuptable;
+      st.last_processed = processed;
+      st.last_result = status;
+      st.tuptable_li.push(tuptable);
+    }
+  });
+  // SAFETY: Publishes `SPI_processed`, `SPI_tuptable`, and `SPI_result` C globals.
+  unsafe { anydb_abi_set_spi_state(processed, tuptable.cast::<c_void>(), status) };
+  Ok(status)
+}
+
 /// Exported PostgreSQL `SPI_execute`.
 ///
 /// # Safety
@@ -274,103 +382,11 @@ pub unsafe extern "C" fn spi_finish() -> c_int {
 #[unsafe(export_name = "SPI_execute")]
 pub unsafe extern "C" fn spi_execute(src: *const c_char, read_only: bool, count: i64) -> c_int {
   ffi_guard(SPI_ERROR_CONNECT, || {
-    if src.is_null() {
-      // SAFETY: Raised inside the enclosing C trampoline frame.
-      unsafe { raise_pg_error_owned("22023", String::from("SPI_execute: null query string")) };
+    // SAFETY: All `Drop` locals inside `spi_execute_checked` are dropped before `raise_abi_error`.
+    match unsafe { spi_execute_checked(src, read_only, count) } {
+      Ok(status) => status,
+      Err(err) => raise_abi_error(err),
     }
-    // SAFETY: Validates non-null C string before reading UTF-8 query text.
-    let sql = unsafe { CStr::from_ptr(src) }
-      .to_string_lossy()
-      .into_owned();
-    let exec_pair = SPI_CTX.with(|cell| {
-      let borrow = cell.borrow();
-      borrow
-        .as_ref()
-        .filter(|st| st.connected && !st.host_ptr.is_null())
-        .map(|st| (st.host_ptr, st.vtable_exec))
-    });
-    let Some((host_ptr, exec_fn)) = exec_pair else {
-      return SPI_ERROR_UNCONNECTED;
-    };
-    let max_row = u64::try_from(count).unwrap_or(0);
-    // SAFETY: `SpiHostGuard` keeps `host_ptr` valid on current stack throughout this call.
-    let res = unsafe { exec_fn(host_ptr, &sql, read_only, max_row) };
-    let sql_res = match res {
-      Ok(result) => result,
-      Err(err) => {
-        let sqlstate = err_sqlstate(&err);
-        let message = err.to_string();
-        drop(err);
-        // Drop every heap local before the `siglongjmp` unwinds this Rust frame.
-        drop(sql);
-        // SAFETY: A failed internal statement must abort the caller instead of continuing.
-        unsafe { raise_pg_error_owned(sqlstate, message) };
-      }
-    };
-
-    let ncol = sql_res.col_name_li.len();
-    // SAFETY: Builds `PgTupleDesc` matching `sql_res` schema.
-    let tupdesc = unsafe { create_template_tuple_desc(ncol as c_int) };
-    for (i, name) in sql_res.col_name_li.iter().enumerate() {
-      let oid = sql_res
-        .col_ty_li
-        .get(i)
-        .map_or(25, |t| OidMap::oid(*t).get());
-      let mut cname = name.as_bytes().to_vec();
-      cname.push(0);
-      // SAFETY: Initializes entry `i + 1` in `tupdesc`.
-      unsafe {
-        tuple_desc_init_entry(
-          tupdesc,
-          (i + 1) as i16,
-          cname.as_ptr().cast::<c_char>(),
-          oid,
-          -1,
-          0,
-        );
-      }
-    }
-
-    let mut row_box_li = Vec::with_capacity(sql_res.row_li.len());
-    for row in sql_res.row_li {
-      let ht = PgHeapTuple::new(row.value_li, sql_res.col_ty_li.clone());
-      row_box_li.push(ht);
-    }
-    let mut val_ptr_li = row_box_li.clone();
-    let vals_ptr = if val_ptr_li.is_empty() {
-      null_mut()
-    } else {
-      val_ptr_li.as_mut_ptr()
-    };
-
-    let processed = if !row_box_li.is_empty() {
-      row_box_li.len() as u64
-    } else {
-      sql_res.affected_row_cnt
-    };
-    let row_box_li_len = row_box_li.len();
-    let tuptable = Box::into_raw(Box::new(PgSpiTupTable {
-      tupdesc,
-      vals: vals_ptr,
-      numvals: row_box_li_len as u64,
-      col_name_li: sql_res.col_name_li.into_iter().map(String::from).collect(),
-      col_ty_li: sql_res.col_ty_li,
-      row_box_li,
-      val_ptr_li,
-    }));
-
-    let status = spi_status_code(&sql, row_box_li_len, processed);
-    SPI_CTX.with(|cell| {
-      if let Some(st) = cell.borrow_mut().as_mut() {
-        st.last_tuptable = tuptable;
-        st.last_processed = processed;
-        st.last_result = status;
-        st.tuptable_li.push(tuptable);
-      }
-    });
-    // SAFETY: Publishes `SPI_processed`, `SPI_tuptable`, and `SPI_result` C globals.
-    unsafe { anydb_abi_set_spi_state(processed, tuptable.cast::<c_void>(), status) };
-    status
   })
 }
 
@@ -546,9 +562,15 @@ pub unsafe extern "C" fn spi_fnumber(tupdesc: *mut PgTupleDesc, fname: *const c_
     }
     // SAFETY: Matches column name case-insensitively inside `tupdesc`.
     unsafe {
+      let natts = match checked_natts(tupdesc) {
+        Ok(n) => n,
+        Err(err) => raise_abi_error(err),
+      };
+      let base = match form_attr_base(tupdesc) {
+        Ok(ptr) => ptr,
+        Err(err) => raise_abi_error(err),
+      };
       let target = CStr::from_ptr(fname).to_string_lossy();
-      let natts = usize::try_from((*tupdesc).natts).unwrap_or(0);
-      let base = form_attr_base(tupdesc);
       for idx in 0..natts {
         let attr = &*base.add(idx);
         let end = attr
@@ -578,12 +600,19 @@ pub unsafe extern "C" fn spi_gettypeid(tupdesc: *mut PgTupleDesc, fnumber: c_int
     }
     // SAFETY: Reads `atttypid` at `fnumber - 1`.
     unsafe {
-      let natts = usize::try_from((*tupdesc).natts).unwrap_or(0);
+      let natts = match checked_natts(tupdesc) {
+        Ok(n) => n,
+        Err(err) => raise_abi_error(err),
+      };
       let idx = (fnumber - 1) as usize;
       if idx >= natts {
         return 0;
       }
-      (*form_attr_base(tupdesc).add(idx)).atttypid
+      let base = match form_attr_base(tupdesc) {
+        Ok(ptr) => ptr,
+        Err(err) => raise_abi_error(err),
+      };
+      (*base.add(idx)).atttypid
     }
   })
 }

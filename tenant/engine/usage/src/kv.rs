@@ -12,7 +12,7 @@ use anydb_rel_sys::{
   UsagePubRowKey, UsageRollupRow, UsageRollupRowKey,
 };
 use anydb_spi_kv::{KeyRange as SpiKeyRange, KvErr, KvStore, KvTxn, ShardFence, WriteCond};
-use anydb_spi_rel::{RelKey, RelRow};
+use anydb_spi_rel::{DecodedKey, RelKey, RelRow, decode_kv_key};
 use anydb_spi_type::{EngineId, KeyBuf, TableId};
 use hio_exec::{join_all, sleep, yield_now};
 use hio_sync::AbortToken;
@@ -491,11 +491,17 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
             .last()
             .map(|pair| pair.key.clone())
             .ok_or(Error::CorruptValue)?;
-          let mutation_li: Vec<TxnMutation> = pair_li
-            .iter()
-            .filter(|pair| deletion_before_watermark(&pair.key, engine, owner, watermark))
-            .map(|pair| TxnMutation::delete(&pair.key))
-            .collect();
+          let mut mutation_li = Vec::new();
+          for pair in &pair_li {
+            match deletion_before_watermark(&pair.key, engine, owner, watermark) {
+              Ok(true) => mutation_li.push(TxnMutation::delete(&pair.key)),
+              Ok(false) => {}
+              Err(err) => {
+                let _ = txn.rollback().await;
+                return Err(err);
+              }
+            }
+          }
           if mutation_li.is_empty() {
             let _ = txn.rollback().await;
             return Ok(CasAttempt::Done(Some((page_cnt, last_key))));
@@ -528,6 +534,13 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
   ) -> Result<()> {
     let backend = self.client(target)?;
     let scope = self.shared_scope(target)?;
+    let owner = scope.map_or_else(
+      || match target {
+        UsageTarget::Sys => EngineId::SYS,
+        UsageTarget::Engine(engine) => engine,
+      },
+      |(_, owner)| owner,
+    );
     cold_fut(|| {
       race(budget, abort, async {
         let Some((mut cursor, end)) = range.try_to_kv_bounds() else {
@@ -552,9 +565,8 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
             .filter(|_| pair_li.len() == SCAN_PAGE_CNT)
             .map(|pair| next_key(&pair.key));
           for pair in pair_li {
-            if let Some((engine, owner)) = scope
-              && let Some((_, table, handle)) = split_row_key(&pair.key)
-              && let Some((id, _)) = usage_scope(table, handle, owner)
+            if let Some((id, _)) = usage_row_scope(&pair.key, owner)?
+              && let Some((engine, _)) = scope
               && id != engine
             {
               continue;
@@ -637,23 +649,60 @@ impl<B: KvStore + 'static> UsageStore for KvUsageStore<B> {
   }
 }
 
+#[inline]
+fn is_usage_table(table: TableId) -> bool {
+  table == UsageDeltaRow::TABLE
+    || table == UsageMetaDeltaRow::TABLE
+    || table == UsageRollupRow::TABLE
+    || table == UsagePubRow::TABLE
+}
+
 /// Resolve the logical owner from a physical key. Only hourly deltas expire.
-fn usage_scope(table: TableId, handle: &[u8], owner: EngineId) -> Option<(EngineId, Option<u64>)> {
+fn usage_scope(
+  table: TableId,
+  handle: &[u8],
+  owner: EngineId,
+) -> Result<Option<(EngineId, Option<u64>)>> {
   if table == UsageDeltaRow::TABLE {
-    let pk = UsageDeltaRowKey::decode(handle).ok()?;
-    Some((EngineId::new(pk.engine_id), Some(pk.hour_ts)))
+    let pk = UsageDeltaRowKey::decode(handle).map_err(|_| Error::CorruptValue)?;
+    Ok(Some((EngineId::new(pk.engine_id), Some(pk.hour_ts))))
   } else if table == UsageMetaDeltaRow::TABLE {
-    let pk = UsageMetaDeltaRowKey::decode(handle).ok()?;
-    Some((owner, Some(pk.hour_ts)))
+    let pk = UsageMetaDeltaRowKey::decode(handle).map_err(|_| Error::CorruptValue)?;
+    Ok(Some((owner, Some(pk.hour_ts))))
   } else if table == UsageRollupRow::TABLE {
-    let pk = UsageRollupRowKey::decode(handle).ok()?;
-    Some((EngineId::new(pk.engine_id), None))
+    let pk = UsageRollupRowKey::decode(handle).map_err(|_| Error::CorruptValue)?;
+    Ok(Some((EngineId::new(pk.engine_id), None)))
   } else if table == UsagePubRow::TABLE {
-    let pk = UsagePubRowKey::decode(handle).ok()?;
-    Some((EngineId::new(pk.engine_id), None))
+    let pk = UsagePubRowKey::decode(handle).map_err(|_| Error::CorruptValue)?;
+    Ok(Some((EngineId::new(pk.engine_id), None)))
   } else {
-    None
+    Ok(None)
   }
+}
+
+/// Validates R03 physical key layout on usage tables and resolves `(engine_id, hour_ts)`.
+fn usage_row_scope(key: &[u8], owner: EngineId) -> Result<Option<(EngineId, Option<u64>)>> {
+  let Some(decoded) = decode_kv_key(key).map_err(|_| Error::CorruptValue)? else {
+    return Ok(None);
+  };
+  let DecodedKey::Row {
+    table,
+    shard,
+    handle,
+  } = decoded
+  else {
+    if is_usage_table(decoded.table()) {
+      return Err(Error::CorruptValue);
+    }
+    return Ok(None);
+  };
+  if !is_usage_table(table) {
+    return Ok(None);
+  }
+  if shard.len() != 8 {
+    return Err(Error::CorruptValue);
+  }
+  usage_scope(table, handle, owner)
 }
 
 fn deletion_before_watermark(
@@ -661,18 +710,18 @@ fn deletion_before_watermark(
   engine: EngineId,
   owner: EngineId,
   watermark: u64,
-) -> bool {
-  let Some((_, table, handle)) = split_row_key(key) else {
-    return false;
+) -> Result<bool> {
+  let Some((id, Some(hour))) = usage_row_scope(key, owner)? else {
+    return Ok(false);
   };
-  matches!(usage_scope(table,handle,owner), Some((id, Some(hour))) if id == engine && hour < watermark)
+  Ok(id == engine && hour < watermark)
 }
 
 /// Validates R03 key and `SROW` value encoding before issuing a blind overwrite.
 fn validate_write_row(scope: Option<(EngineId, EngineId)>, row: &UsageRow) -> Result<()> {
   let (_, table_id, handle) = split_row_key(row.key.as_slice()).ok_or(Error::InvalidUsage)?;
   let owner = scope.map_or(EngineId::SYS, |(_, owner)| owner);
-  let (id, _) = usage_scope(table_id, handle, owner).ok_or(Error::InvalidUsage)?;
+  let (id, _) = usage_scope(table_id, handle, owner)?.ok_or(Error::InvalidUsage)?;
   if scope.is_some_and(|(engine, _)| id != engine) {
     return Err(Error::InvalidUsage);
   }

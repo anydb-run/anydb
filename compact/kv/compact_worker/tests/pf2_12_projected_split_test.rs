@@ -283,9 +283,14 @@ fn pf2_12_sched_defaults_and_stream_cap_clamping() -> TestResult {
     let over_sched = sub_sched.with_max_output_bytes(cap * 8);
     assert_eq!(over_sched.max_output_bytes(), cap);
 
+    // Use distinct SST IDs from `job_default` so in-flight exclusion does not skip scheduling.
+    let sub_sst_li = [
+      mk_sst_meta(SstId(3), 0, 10_000, 10, b"a".to_vec(), b"m".to_vec()),
+      mk_sst_meta(SstId(4), 0, 10_000, 10, b"n".to_vec(), b"z".to_vec()),
+    ];
     let (_, sub_jobs) = over_sched
       .schedule_subcompactions(
-        &snap.sst_li,
+        &sub_sst_li,
         SubcompactCfg {
           target_subjob_cnt: 2,
           min_subcompaction_bytes: 1_024,

@@ -431,65 +431,59 @@ impl<
     let res = if decoded.is_mutation()
       && let Some(idem_key) = ctx.idem_key()
     {
-      match idem.begin(idem_key) {
-        IdemBegin::Cached(IdemOutcome::Ok(payload)) => Ok(payload),
-        IdemBegin::Cached(IdemOutcome::Err { code, msg }) => {
-          return send_rpc_err(&mut stream, SVC_OBJ, first.method_id, code, &msg).await;
+      loop {
+        if let Err(err) = ctx.check() {
+          let (code, msg) = match err {
+            RpcErr::Timeout => (ERR_DEADLINE_EXCEEDED, "deadline exceeded"),
+            _ => (ERR_CANCELED, "request canceled"),
+          };
+          return send_rpc_err(&mut stream, SVC_OBJ, first.method_id, code, msg).await;
         }
-        IdemBegin::InFlight(waiter) => match waiter.wait_cancellable(&ctx).await {
-          Ok(Some(IdemOutcome::Ok(payload))) => Ok(payload),
-          Ok(Some(IdemOutcome::Err { code, msg })) => {
+        match idem.begin(idem_key) {
+          IdemBegin::Cached(IdemOutcome::Ok(payload)) => break Ok(payload),
+          IdemBegin::Cached(IdemOutcome::Err { code, msg }) => {
             return send_rpc_err(&mut stream, SVC_OBJ, first.method_id, code, &msg).await;
           }
-          Ok(None) => {
+          IdemBegin::InFlight(waiter) => match waiter.wait_cancellable(&ctx).await {
+            Ok(Some(IdemOutcome::Ok(payload))) => break Ok(payload),
+            Ok(Some(IdemOutcome::Err { code, msg })) => {
+              return send_rpc_err(&mut stream, SVC_OBJ, first.method_id, code, &msg).await;
+            }
+            // Prior executor aborted without committing; re-check budget and re-acquire slot.
+            Ok(None) => continue,
+            Err(err) => {
+              let (code, msg) = idem_wait_error(err);
+              return send_rpc_err(&mut stream, SVC_OBJ, first.method_id, code, msg).await;
+            }
+          },
+          IdemBegin::Execute(guard) => {
+            let out = Box::pin(execute_unary(&store, decoded)).await;
+            match &out {
+              Ok(payload) => guard.commit(IdemOutcome::Ok(payload.clone())),
+              Err(err) if is_non_cacheable_idem_err(err) => {
+                // Do not cache transient fencing, CAS, quorum, or RPC transport errors.
+                drop(guard);
+              }
+              Err(err) => {
+                let (code, msg) = encode_obj_err(err);
+                guard.commit(IdemOutcome::Err {
+                  code,
+                  msg: msg.into_boxed_str(),
+                });
+              }
+            }
+            break out;
+          }
+          IdemBegin::Full => {
             return send_rpc_err(
               &mut stream,
               SVC_OBJ,
               first.method_id,
               ERR_BACKEND,
-              "in-flight aborted",
+              "idempotency table full",
             )
             .await;
           }
-          Err(err) => {
-            let (code, msg) = idem_wait_error(err);
-            return send_rpc_err(&mut stream, SVC_OBJ, first.method_id, code, msg).await;
-          }
-        },
-        IdemBegin::Execute(guard) => {
-          if let Err(err) = ctx.check() {
-            let (code, msg) = match err {
-              RpcErr::Timeout => (ERR_DEADLINE_EXCEEDED, "deadline exceeded"),
-              _ => (ERR_CANCELED, "request canceled"),
-            };
-            return send_rpc_err(&mut stream, SVC_OBJ, first.method_id, code, msg).await;
-          }
-          let out = Box::pin(execute_unary(&store, decoded)).await;
-          match &out {
-            Ok(payload) => guard.commit(IdemOutcome::Ok(payload.clone())),
-            Err(err) if is_non_cacheable_idem_err(err) => {
-              // Do not cache transient fencing, CAS, quorum, or RPC transport errors.
-              drop(guard);
-            }
-            Err(err) => {
-              let (code, msg) = encode_obj_err(err);
-              guard.commit(IdemOutcome::Err {
-                code,
-                msg: msg.into_boxed_str(),
-              });
-            }
-          }
-          out
-        }
-        IdemBegin::Full => {
-          return send_rpc_err(
-            &mut stream,
-            SVC_OBJ,
-            first.method_id,
-            ERR_BACKEND,
-            "idempotency table full",
-          )
-          .await;
         }
       }
     } else {

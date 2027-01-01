@@ -127,6 +127,8 @@ pub struct HashJoinExec<B: ExecBackend> {
   residual: Option<Box<Predicate>>,
   /// Expression columns read by `residual`, computed once after it is attached.
   residual_col_li: Option<Vec<usize>>,
+  /// Reusable scratch buffers for batched residual probe evaluation.
+  residual_scratch: Option<Box<ResidualProbeScratch>>,
   collation_is_binary: bool,
   work_mem: usize,
   build_chunk_li: Vec<DataChunk>,

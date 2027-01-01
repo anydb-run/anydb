@@ -7,7 +7,7 @@ use ihash::{HashMap, HashSet, HashSetExt};
 
 use super::{
   super::expr_remap::push_expr_copy,
-  remap::{RemapTarget, push_child_expr_li, range_usize, remap_expr_node},
+  remap::{RemapColMap, RemapTarget, push_child_expr_li, range_usize, remap_expr_node},
 };
 use crate::ir::{PlanId, PlanIr, PlanNode, ProjectItem, Slot, SortKey};
 
@@ -253,7 +253,7 @@ fn remap_outer_expr_opt(
           let mut dummy = HashSet::new();
           let empty_map = HashMap::default();
           let mut target = RemapTarget {
-            col_map: &identity,
+            col_map: RemapColMap::Exact(&identity),
             sub_root_map: &empty_map,
             remapped_outer: &mut dummy,
             memo: &memo,

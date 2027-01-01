@@ -28,7 +28,9 @@ pub(crate) use rollup::{
   push_db_summary_with_incarnation, push_month_summary_mutations, push_org_space_mutations,
   push_user_space_mutations, settle_space_months, subtract_db_from_org, subtract_db_from_user,
 };
-pub use rollup::{month_summary_from_rollups, org_space_from_rollups, user_space_from_rollups};
+pub use rollup::{
+  month_summary_from_rollups, try_org_space_from_rollups, try_user_space_from_rollups,
+};
 
 /// Secondary granularity slot storing metadata bytes & table count alongside lifetime rollups.
 pub(crate) const GRANULARITY_META_EXTRA: u8 = 4;
@@ -127,7 +129,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       .and_then(Option::as_deref)
       .map(|raw| decode_usage_rollup_row(extra_key.as_slice(), raw))
       .transpose()?;
-    Ok(Some(db_summary_from_rollups(&base, extra.as_ref())))
+    Ok(Some(db_summary_from_rollups(&base, extra.as_ref())?))
   }
 
   /// Reads one visible database summary in O(1).
@@ -187,7 +189,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       .and_then(Option::as_deref)
       .map(|raw| decode_usage_rollup_row(extra_key.as_slice(), raw))
       .transpose()?;
-    Ok(Some(user_space_from_rollups(&base, extra.as_ref())))
+    Ok(Some(try_user_space_from_rollups(&base, extra.as_ref())?))
   }
 
   /// Reads one organization real-time space summary in O(1).
@@ -231,7 +233,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       .and_then(Option::as_deref)
       .map(|raw| decode_usage_rollup_row(extra_key.as_slice(), raw))
       .transpose()?;
-    Ok(Some(org_space_from_rollups(&base, extra.as_ref())))
+    Ok(Some(try_org_space_from_rollups(&base, extra.as_ref())?))
   }
 
   /// Reads one user monthly summary with lazy idle-hour accrual up to `as_of_hour`.

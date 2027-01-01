@@ -565,7 +565,9 @@ impl LevelView {
 
   /// Collects SST candidates covering `key` in strict read priority order:
   /// L0 (newest -> oldest), followed by L1, L2, ... via O(log M) binary search when disjoint.
-  pub(crate) fn point_candidates<'a>(&'a self, key: &[u8], out: &mut Vec<&'a SstMeta>) {
+  ///
+  /// Returns the number of L0 candidates placed at the front of `out`.
+  pub(crate) fn point_candidates<'a>(&'a self, key: &[u8], out: &mut Vec<&'a SstMeta>) -> usize {
     out.clear();
     let domain = self.domain;
     for meta in self.l0_li.iter() {
@@ -575,6 +577,7 @@ impl LevelView {
         out.push(meta.as_ref());
       }
     }
+    let l0_cnt = out.len();
     for lvl in &self.levels {
       if lvl.non_overlapping {
         let idx = lvl
@@ -599,6 +602,7 @@ impl LevelView {
         out[base..].sort_by_key(|a| Reverse(a.sst_id));
       }
     }
+    l0_cnt
   }
 
   /// Collects SST candidates overlapping `[eff_start, eff_end)` in strict read priority order.

@@ -73,6 +73,19 @@ impl<D: UdpDriver + hio_trait::TcpDriver> HioLookup<D> {
   }
 }
 
+/// Decodes UTF-8 TXT records from an RRset, rejecting the RRset on non-UTF-8 bytes.
+#[must_use]
+pub fn decode_txt_rrset(rdata_li: impl IntoIterator<Item = RData>) -> Option<Vec<String>> {
+  let mut out = Vec::new();
+  for rdata in rdata_li {
+    if let RData::Txt(bytes) = rdata {
+      let text = String::from_utf8(bytes).ok()?;
+      out.push(text);
+    }
+  }
+  Some(out)
+}
+
 impl<D: UdpDriver + hio_trait::TcpDriver> LookupSpi for HioLookup<D> {
   fn clear_transient_err(&self) {
     self.transient_err.set(false);
@@ -82,15 +95,10 @@ impl<D: UdpDriver + hio_trait::TcpDriver> LookupSpi for HioLookup<D> {
     self.transient_err.replace(false)
   }
   async fn txt(&self, name: &str) -> Vec<String> {
-    self
-      .query_rdata(name, QType::Txt)
-      .await
-      .into_iter()
-      .filter_map(|rdata| match rdata {
-        RData::Txt(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-        _ => None,
-      })
-      .collect()
+    match decode_txt_rrset(self.query_rdata(name, QType::Txt).await) {
+      Some(li) => li,
+      None => Vec::new(),
+    }
   }
 
   async fn cname(&self, name: &str) -> Option<String> {

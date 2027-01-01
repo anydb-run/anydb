@@ -8,7 +8,10 @@ use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, SchemaId, TenantId, cname_slug};
 use anydb_store::KvRelEngine;
 use hio_dns::dns_wire::normalize_name;
-use mail_auth_core::{DkimKeyring, SPF_MAX_DNS_LOOKUP, dkim_aad, open_dkim_secret};
+use hio_exec::join;
+use mail_auth_core::{
+  DkimKeyring, DmarcPolicy, SPF_MAX_DNS_LOOKUP, dkim_aad, open_dkim_secret, select_dmarc_txt,
+};
 use v6pool::Prefix64;
 
 use crate::{
@@ -35,9 +38,9 @@ pub fn reverse_name(addr: Ipv6Addr) -> String {
   v6pool::encode_ip6_arpa(addr, &mut buf).to_owned()
 }
 
-/// Normalizes one host name, falling back to a trimmed lowercase copy of malformed input.
-pub(crate) fn norm_host(raw: &str) -> String {
-  normalize_name(raw).unwrap_or_else(|_| raw.trim_end_matches('.').to_ascii_lowercase())
+/// Normalizes one host name, returning `None` for empty or malformed names.
+pub(crate) fn norm_host(raw: &str) -> Option<String> {
+  normalize_name(raw).ok().filter(|norm| !norm.is_empty())
 }
 
 fn count_spf_record_lookups(
@@ -103,7 +106,15 @@ pub(crate) async fn check_spf<L: LookupSpi>(
     return (false, 0);
   }
 
-  let required_include = cname_base_norm.map(|base| format!("_spf.{}", norm_host(base)));
+  let required_include = match cname_base_norm {
+    Some(base) => {
+      let Some(norm) = norm_host(base) else {
+        return (false, 0);
+      };
+      Some(format!("_spf.{norm}"))
+    }
+    None => None,
+  };
   let mut base_ref = required_include.is_none();
   let mut total_lookups = 0u8;
   let mut queue = vec![root_li[0].clone()];
@@ -116,12 +127,15 @@ pub(crate) async fn check_spf<L: LookupSpi>(
       return (false, total_lookups);
     }
     for inc in include_li {
+      let Some(norm_inc) = norm_host(&inc) else {
+        return (false, total_lookups);
+      };
       if let Some(required) = required_include.as_deref()
-        && norm_host(&inc) == required
+        && norm_inc == required
       {
         base_ref = true;
       }
-      let sub_li = lookup.txt(&inc).await;
+      let sub_li = lookup.txt(&norm_inc).await;
       if let Some(sub) = sub_li.into_iter().find(|txt| {
         let lower = txt.trim_start().to_ascii_lowercase();
         lower == "v=spf1" || lower.starts_with("v=spf1 ")
@@ -130,7 +144,10 @@ pub(crate) async fn check_spf<L: LookupSpi>(
       }
     }
     if let Some(red) = redirect {
-      let sub_li = lookup.txt(&red).await;
+      let Some(norm_red) = norm_host(&red) else {
+        return (false, total_lookups);
+      };
+      let sub_li = lookup.txt(&norm_red).await;
       if let Some(sub) = sub_li.into_iter().find(|txt| {
         let lower = txt.trim_start().to_ascii_lowercase();
         lower == "v=spf1" || lower.starts_with("v=spf1 ")
@@ -188,10 +205,17 @@ pub(crate) async fn prepare_dkim_target<T: RelTxn>(
   let expected_txt = dkim_public_txt_from_secret(&plain)?;
   let slug = cname_slug(params.req.domain_id);
   let selector = format!("s{}", u16::from(params.slot) + 1);
-  let qname = format!("{selector}._domainkey.{}", norm_host(params.domain_norm));
+  let domain_norm =
+    norm_host(params.domain_norm).ok_or(Error::Config("invalid mail_domain domain_norm"))?;
+  let qname = format!("{selector}._domainkey.{domain_norm}");
   let required_cname = params
     .cname_base_norm
-    .map(|base| format!("{selector}.{slug}.dkim.{}", norm_host(base)));
+    .map(|base| {
+      norm_host(base)
+        .map(|norm| format!("{selector}.{slug}.dkim.{norm}"))
+        .ok_or(Error::Config("invalid mail_cname_base base_domain_norm"))
+    })
+    .transpose()?;
   Ok(Some(PreparedDkimTarget {
     qname,
     required_cname,
@@ -212,17 +236,128 @@ pub(crate) async fn verify_dkim_target<L: LookupSpi>(
       let Some(found) = resolved else {
         return (true, false);
       };
-      let norm = norm_host(&found);
+      let Some(norm) = norm_host(&found) else {
+        return (true, false);
+      };
       if norm != *required {
         return (true, false);
       }
       norm
     }
-    None => resolved.unwrap_or_else(|| target.qname.clone()),
+    None => match resolved {
+      Some(found) => {
+        let Some(norm) = norm_host(&found) else {
+          return (true, false);
+        };
+        norm
+      }
+      None => target.qname.clone(),
+    },
   };
   let txt_li = lookup.txt(&txt_name).await;
   let passed = txt_li.iter().any(|txt| txt.trim() == target.expected_txt);
   (true, passed)
+}
+
+#[derive(Default)]
+pub(crate) struct SendDnsOutcome {
+  pub(crate) dkim_s1_ok: bool,
+  pub(crate) dkim_s2_ok: bool,
+  pub(crate) dkim_ok: bool,
+  pub(crate) rp_ok: bool,
+  pub(crate) spf_ok: bool,
+  pub(crate) spf_lookup_cnt: u8,
+  pub(crate) dmarc_ok: bool,
+  pub(crate) err_parts: Vec<String>,
+}
+
+pub(crate) async fn probe_send_dns<L: LookupSpi>(
+  lookup: &L,
+  domain_id: u64,
+  domain_norm: &str,
+  cname_base_norm: Option<&str>,
+  s1_target: Option<&PreparedDkimTarget>,
+  s2_target: Option<&PreparedDkimTarget>,
+) -> SendDnsOutcome {
+  let rp_host = format!("b.{domain_norm}");
+  let dmarc_host = format!("_dmarc.{domain_norm}");
+  let (
+    ((s1_active, dkim_s1_ok), (s2_active, dkim_s2_ok)),
+    (rp_found, ((spf_ok, spf_lookup_cnt), dmarc_txt_li)),
+  ) = join(
+    join(
+      verify_dkim_target(lookup, s1_target),
+      verify_dkim_target(lookup, s2_target),
+    ),
+    join(
+      lookup.cname(&rp_host),
+      join(
+        check_spf(lookup, domain_norm, cname_base_norm),
+        lookup.txt(&dmarc_host),
+      ),
+    ),
+  )
+  .await;
+
+  let mut err_parts = Vec::new();
+  let dkim_ok = (!s1_active || dkim_s1_ok) && (!s2_active || dkim_s2_ok);
+  if !dkim_ok {
+    err_parts.push(format!(
+      "DKIM {domain_norm}: s1_ok={dkim_s1_ok} s2_ok={dkim_s2_ok}"
+    ));
+  }
+
+  let slug = cname_slug(domain_id);
+  // The customer publishes `b.<domain>` delegating to `<slug>.rp.<base>`.
+  let rp_ok = match cname_base_norm {
+    Some(base) => {
+      let required = norm_host(base).map(|b| format!("{slug}.rp.{b}"));
+      let ok = required
+        .as_deref()
+        .is_some_and(|req_rp| rp_found.as_deref().and_then(norm_host).as_deref() == Some(req_rp));
+      if !ok {
+        err_parts.push(format!(
+          "CNAME {rp_host}: expected {}, got {}",
+          required.as_deref().unwrap_or("<invalid>"),
+          rp_found.as_deref().unwrap_or("missing")
+        ));
+      }
+      ok
+    }
+    None => {
+      let ok = rp_found.as_deref().and_then(norm_host).is_some();
+      if !ok {
+        err_parts.push(format!("CNAME {rp_host}: missing"));
+      }
+      ok
+    }
+  };
+
+  if !spf_ok {
+    err_parts.push(format!(
+      "SPF {domain_norm}: invalid or lookups={spf_lookup_cnt}"
+    ));
+  }
+
+  let dmarc_refs: Vec<&str> = dmarc_txt_li.iter().map(String::as_str).collect();
+  let dmarc_ok = matches!(
+    select_dmarc_txt(&dmarc_refs),
+    Ok(Some(txt)) if DmarcPolicy::parse(txt).is_ok()
+  );
+  if !dmarc_ok {
+    err_parts.push(format!("TXT {dmarc_host}: missing or invalid DMARC1"));
+  }
+
+  SendDnsOutcome {
+    dkim_s1_ok,
+    dkim_s2_ok,
+    dkim_ok,
+    rp_ok,
+    spf_ok,
+    spf_lookup_cnt,
+    dmarc_ok,
+    err_parts,
+  }
 }
 
 /// Checks IPv6 FCrDNS PTR/AAAA consistency for configured mail egress hosts.

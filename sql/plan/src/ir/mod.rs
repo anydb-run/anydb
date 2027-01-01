@@ -10,6 +10,8 @@ use anydb_base::ColId;
 use anydb_expr::{ExprId, ExprIr, ExprNode, FuncId};
 use anydb_spi_type::SqlType;
 
+use crate::{Error, Result};
+
 mod agg;
 mod builder;
 mod dml;
@@ -314,6 +316,26 @@ impl PlanIr {
       .get(id.index())
       .copied()
       .unwrap_or(ExprTy::UNKNOWN)
+  }
+
+  /// Static type recorded for an expression, rejecting out-of-bounds ids.
+  #[inline]
+  pub fn try_expr_ty(&self, id: ExprId) -> Result<ExprTy> {
+    self
+      .expr_ty_li
+      .get(id.index())
+      .copied()
+      .ok_or(Error::InvalidPlan("expression id out of bounds"))
+  }
+
+  /// Resolves a name table entry, rejecting out-of-bounds ids.
+  #[inline]
+  pub fn try_name(&self, name_id: u32) -> Result<&str> {
+    self
+      .name_li
+      .get(name_id as usize)
+      .map(Name::as_str)
+      .ok_or(Error::InvalidPlan("name id out of bounds"))
   }
 
   /// Builds the borrowed expression IR.
@@ -681,6 +703,16 @@ impl<'a> PlanRef<'a> {
       .unwrap_or(ExprTy::UNKNOWN)
   }
 
+  /// Static type recorded for an expression, rejecting out-of-bounds ids.
+  #[inline]
+  pub fn try_expr_ty(&self, id: ExprId) -> Result<ExprTy> {
+    self
+      .expr_ty_li
+      .get(id.index())
+      .copied()
+      .ok_or(Error::InvalidPlan("expression id out of bounds"))
+  }
+
   /// Resolves an output column name.
   #[inline]
   pub fn output_name(&self, index: usize) -> Option<&'a str> {
@@ -696,6 +728,16 @@ impl<'a> PlanRef<'a> {
       .get(name_id as usize)
       .map(Name::as_str)
       .unwrap_or("")
+  }
+
+  /// Resolves a name table entry, rejecting out-of-bounds ids.
+  #[inline]
+  pub fn try_name(&self, name_id: u32) -> Result<&'a str> {
+    self
+      .name_li
+      .get(name_id as usize)
+      .map(Name::as_str)
+      .ok_or(Error::InvalidPlan("name id out of bounds"))
   }
 
   /// Canonical name recorded for a function call expression.

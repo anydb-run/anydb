@@ -84,16 +84,17 @@ fn build_col_li<'a>(
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<B, P> {
   /// Releases any previously parked simple-query stream without leaking its txn.
-  pub(super) async fn reap_simple_stream(&mut self) {
+  pub(super) async fn reap_simple_stream(&mut self) -> PgResult<()> {
     let Some(mut removed) = self.plan.portal.remove(SIMPLE_STREAM_PORTAL) else {
-      return;
+      return Ok(());
     };
+    let mut reset_res = Ok(());
     if let Some(stream) = removed.stream.take() {
       let explicit = stream.explicit;
       let budget = stream.budget;
       drop(stream);
       if !explicit && !self.txn.explicit {
-        self.discard_idle_txn(budget).await;
+        reset_res = self.discard_idle_txn(budget).await;
       } else if explicit {
         self.txn.state = TransactionStatus::FailedTransaction;
       }
@@ -102,6 +103,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       Self::finish_execution(&engine, session_pid, budget).await;
     }
     self.reset_output();
+    reset_res
   }
 
   /// Checks whether a cached single-statement plan may stream over the simple wire path.
@@ -218,7 +220,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     flat: bool,
   ) -> PgResult<SimpleStreamStart<'s>> {
     Box::pin(async move {
-      self.reap_simple_stream().await;
+      self.reap_simple_stream().await?;
       if self.txn.state == TransactionStatus::FailedTransaction {
         return self
           .execute_simple_mode(sql, timeout, abort, flat)
@@ -387,11 +389,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           let explicit = stream.explicit;
           let stale = self.take_stale_schema_retry();
           drop(stream);
-          if explicit {
+          let diag = if explicit {
             self.txn.state = TransactionStatus::FailedTransaction;
+            diag
           } else {
-            self.discard_idle_txn(budget).await;
-          }
+            self.discard_idle_txn_with_primary(budget, diag).await
+          };
           Self::finish_execution(&engine, session_pid, budget).await;
           self.reset_output();
           if stale {
@@ -519,11 +522,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         Err(diag) => {
           let explicit = stream.explicit;
           drop(stream);
-          if explicit {
+          let diag = if explicit {
             self.txn.state = TransactionStatus::FailedTransaction;
+            diag
           } else {
-            self.discard_idle_txn(budget).await;
-          }
+            self.discard_idle_txn_with_primary(budget, diag).await
+          };
           Self::finish_execution(&engine, session_pid, budget).await;
           self.reset_output();
           return Err(diag);

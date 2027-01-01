@@ -148,12 +148,12 @@ fn reset_supersedes_a_pending_local_value() {
 #[test]
 fn mariadb_sql_mode_is_typed_and_drives_division_policy() {
   let mut vars = store();
-  assert!(vars.sql_mode().is_none());
-  assert_eq!(vars.div_by_zero_mode(), DivByZeroMode::NullWarning);
+  assert_eq!(vars.sql_mode(), Ok(None));
+  assert_eq!(vars.div_by_zero_mode(), Ok(DivByZeroMode::NullWarning));
 
   vars.set_sql_mode(MariaDbSqlMode::DEFAULT);
-  assert_eq!(vars.sql_mode(), Some(MariaDbSqlMode::DEFAULT));
-  assert_eq!(vars.div_by_zero_mode(), DivByZeroMode::Error);
+  assert_eq!(vars.sql_mode(), Ok(Some(MariaDbSqlMode::DEFAULT)));
+  assert_eq!(vars.div_by_zero_mode(), Ok(DivByZeroMode::Error));
   assert_eq!(
     vars.get(SQL_MODE_VAR),
     Some(&VarValue::SqlMode(MariaDbSqlMode::DEFAULT))
@@ -164,10 +164,27 @@ fn mariadb_sql_mode_is_typed_and_drives_division_policy() {
     SQL_MODE_VAR,
     VarValue::from("STRICT_ALL_TABLES,NO_ZERO_DATE"),
   );
-  let mode = vars.sql_mode().expect("parsed sql_mode");
+  let mode = vars
+    .sql_mode()
+    .expect("valid sql_mode text")
+    .expect("parsed sql_mode");
   assert!(mode.is_strict());
   assert!(mode.no_zero_date());
   assert!(!mode.pipes_as_concat());
+
+  vars.set_session(
+    SQL_MODE_VAR,
+    VarValue::TextList(vec![
+      "STRICT_TRANS_TABLES".to_owned(),
+      "ERROR_FOR_DIVISION_BY_ZERO".to_owned(),
+    ]),
+  );
+  let list_mode = vars
+    .sql_mode()
+    .expect("valid sql_mode text list")
+    .expect("parsed sql_mode list");
+  assert_eq!(list_mode, MariaDbSqlMode::DEFAULT);
+  assert_eq!(vars.div_by_zero_mode(), Ok(DivByZeroMode::Error));
 }
 
 #[test]
@@ -179,14 +196,47 @@ fn set_sql_mode_text_rejects_unknown_flags_and_keeps_the_previous_mode() {
     .expect_err("unknown flag is rejected at the write boundary");
   assert_eq!(err.name(), "NOT_A_REAL_MODE");
   assert_eq!(err.to_string(), "unknown sql_mode flag `NOT_A_REAL_MODE`");
-  assert_eq!(vars.sql_mode(), Some(MariaDbSqlMode::DEFAULT));
+  assert_eq!(vars.sql_mode(), Ok(Some(MariaDbSqlMode::DEFAULT)));
 
   let mode = vars
     .set_sql_mode_text("STRICT_ALL_TABLES,NO_ZERO_DATE")
     .expect("modelled flags are accepted");
   assert!(mode.is_strict());
   assert!(mode.no_zero_date());
-  assert_eq!(vars.sql_mode(), Some(mode));
+  assert_eq!(vars.sql_mode(), Ok(Some(mode)));
+}
+
+#[test]
+fn sql_mode_rejects_unknown_flags_in_text_and_text_list() {
+  let mut vars = store();
+  vars.set_session(
+    SQL_MODE_VAR,
+    VarValue::from("STRICT_ALL_TABLES,UNKNOWN_TEXT_FLAG"),
+  );
+  let text_err = vars
+    .sql_mode()
+    .expect_err("unknown text flag must fail closed");
+  assert_eq!(text_err.name(), "UNKNOWN_TEXT_FLAG");
+  let div_err = vars
+    .div_by_zero_mode()
+    .expect_err("div_by_zero_mode must propagate unknown sql_mode");
+  assert_eq!(div_err.name(), "UNKNOWN_TEXT_FLAG");
+
+  vars.set_session(
+    SQL_MODE_VAR,
+    VarValue::TextList(vec![
+      "STRICT_ALL_TABLES".to_owned(),
+      "UNKNOWN_LIST_FLAG".to_owned(),
+    ]),
+  );
+  let list_err = vars
+    .sql_mode()
+    .expect_err("unknown text list flag must fail closed");
+  assert_eq!(list_err.name(), "UNKNOWN_LIST_FLAG");
+  let div_list_err = vars
+    .div_by_zero_mode()
+    .expect_err("div_by_zero_mode must propagate unknown text list flag");
+  assert_eq!(div_list_err.name(), "UNKNOWN_LIST_FLAG");
 }
 
 #[test]

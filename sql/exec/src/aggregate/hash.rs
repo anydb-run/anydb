@@ -440,7 +440,7 @@ impl<B: KvStore> AggregateExec<B> {
           IntFoldOutcome::SpillFrom(start) => {
             if let Some(finished_fast) = int_table.take() {
               table.byte = finished_fast.byte();
-              table.group_li = finished_fast.into_group_value_li();
+              table.group_li = finished_fast.into_group_value_li()?;
             }
             spill_from = Some(start);
           }

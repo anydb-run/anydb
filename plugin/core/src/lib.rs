@@ -31,8 +31,8 @@ pub use def::{
 };
 pub use host::{LocalPluginCallCtx, PluginAbort};
 pub use jsonb::{
-  MAX_JSONB_DEPTH, is_json_number, jsonb_build_object, jsonb_from_json_str, jsonb_from_vec,
-  try_jsonb_from_vec, try_jsonb_to_string, write_datum_json,
+  MAX_JSONB_DEPTH, is_json_number, jsonb_build_object, jsonb_from_json_str, try_jsonb_from_vec,
+  try_jsonb_to_string, write_datum_json,
 };
 pub use name::{ExtName, INLINE_CAP, NameFold};
 pub use registry::{

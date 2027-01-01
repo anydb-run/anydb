@@ -262,16 +262,18 @@ pub(super) fn materialize_index_pick(
     && bound.range_li.is_empty()
     && conjuncts_all_covered_by_key(ctx, &index.key_col_li, covered_len, false);
   // The physical index path orders by its key columns followed by the
-  // primary-key handle tail, so order pushdown must match the same sequence
-  // the plan advertises for this index.
-  let order_col_li =
-    index_order_col_li(ctx.meta, index).unwrap_or_else(|| index.key_col_li.clone());
+  // primary-key handle tail. When `index_order_col_li` returns `None`, the
+  // index provides no SQL sort order (e.g. non-order-preserving key type), so
+  // pass `&[]` instead of falling back to `key_col_li` and never push a sort.
   let (reverse, limit_opt, _matches_sort) = if !ctx.pred_ctx.crossed_join {
-    resolve_scan_order_limit(
-      ctx,
-      &order_col_li,
-      bound.eq_prefix_len.min(index.key_col_li.len()),
-    )
+    match index_order_col_li(ctx.meta, index) {
+      Some(order_col_li) => resolve_scan_order_limit(
+        ctx,
+        &order_col_li,
+        bound.eq_prefix_len.min(index.key_col_li.len()),
+      ),
+      None => resolve_scan_order_limit(ctx, &[], 0),
+    }
   } else {
     (false, None, false)
   };

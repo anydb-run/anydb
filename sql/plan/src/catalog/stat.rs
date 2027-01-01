@@ -172,19 +172,33 @@ impl StatsCatalog {
             decoded_col,
             Some(col_meta),
             lead_pk == Some(col_meta.col_id),
-          ));
+          )?);
         }
       }
     }
     for col_id in order {
       if let Some(decoded_col) = columns.remove(&col_id) {
-        let col_meta = meta.and_then(|m| m.column(col_id));
-        ordered_id_li.push(col_id);
-        stat_col_li.push(build_column_stat(
-          decoded_col,
-          col_meta,
-          lead_pk == Some(col_id),
-        ));
+        if let Some(m) = meta {
+          let col_meta = m.column(col_id).ok_or(Error::InvalidPlan(
+            "SYS_STATS column missing from table metadata",
+          ))?;
+          if col_meta.dropped {
+            continue;
+          }
+          ordered_id_li.push(col_id);
+          stat_col_li.push(build_column_stat(
+            decoded_col,
+            Some(col_meta),
+            lead_pk == Some(col_id),
+          )?);
+        } else {
+          ordered_id_li.push(col_id);
+          stat_col_li.push(build_column_stat(
+            decoded_col,
+            None,
+            lead_pk == Some(col_id),
+          )?);
+        }
       }
     }
 
@@ -274,7 +288,7 @@ fn build_column_stat(
   col: AnalyzeColumnResp,
   col_meta: Option<&ColumnMeta>,
   is_lead_pk: bool,
-) -> ColumnStat {
+) -> Result<ColumnStat> {
   let kind = col_meta.map_or(SqlType::Unknown, |meta| meta.pg_type);
   let (numeric_prec, numeric_scale) = if kind == SqlType::Numeric {
     col_meta
@@ -297,14 +311,18 @@ fn build_column_stat(
       (None, KeyHistogram::from_counts(&counts, limit), error != 0)
     }
   };
+  let non_null = col
+    .row_cnt
+    .checked_sub(col.null_cnt)
+    .ok_or(Error::InvalidPlan("invalid SYS_STATS row counts"))?;
   let top_n = if col.mcv_li.is_empty() && !range_only {
     None
   } else {
-    let mut top = TopN::from_count_li(col.mcv_li, TOP_N_K, col.row_cnt - col.null_cnt);
+    let mut top = TopN::from_count_li(col.mcv_li, TOP_N_K, non_null);
     top.range_only = range_only;
     Some(top)
   };
-  ColumnStat {
+  Ok(ColumnStat {
     kind,
     numeric_prec,
     numeric_scale,
@@ -315,5 +333,5 @@ fn build_column_stat(
     top_n,
     correlation: if is_lead_pk { 1.0 } else { 0.0 },
     sketch,
-  }
+  })
 }

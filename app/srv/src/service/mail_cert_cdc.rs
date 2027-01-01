@@ -26,7 +26,7 @@ use log::{debug, warn};
 use sd_reload::DrainGate;
 
 use super::wait_stop_or_drain;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 const CERT_CDC_BATCH_LIMIT: usize = 256;
 const CERT_SCAN_PAGE_LIMIT: usize = 256;
@@ -266,16 +266,29 @@ struct SyncCertCdcOutcome {
   refreshed_cnt: usize,
 }
 
-fn cert_cdc_cursor_key() -> Option<Vec<u8>> {
+enum CursorSyncErr {
+  Corrupt(String),
+  Transient(String),
+}
+
+impl CursorSyncErr {
+  fn as_str(&self) -> &str {
+    match self {
+      Self::Corrupt(msg) | Self::Transient(msg) => msg,
+    }
+  }
+}
+
+fn cert_cdc_cursor_key() -> CoreResult<Vec<u8>, String> {
   let mut key = table_prefix(
     true,
     &TenantId::ROOT.get().to_be_bytes(),
     TLS_CERT_STORE_TABLE_ID,
   )
-  .ok()?;
+  .map_err(|err| format!("failed encoding mail cert cdc cursor key: {err}"))?;
   key.push(CERT_CDC_CURSOR_AUX_TAG);
   key.extend_from_slice(CERT_CDC_CURSOR_KEY_SUFFIX);
-  Some(key)
+  Ok(key)
 }
 
 fn encode_cdc_cursor(cursor: CdcCursor) -> [u8; 20] {
@@ -287,72 +300,112 @@ fn encode_cdc_cursor(cursor: CdcCursor) -> [u8; 20] {
   out
 }
 
-fn decode_cdc_cursor(raw: &[u8]) -> Option<CdcCursor> {
-  if raw.len() != 20 {
-    return None;
-  }
-  let magic = u32::from_be_bytes(raw[0..4].try_into().ok()?);
+fn decode_cdc_cursor(raw: &[u8]) -> CoreResult<CdcCursor, String> {
+  let [
+    a0,
+    a1,
+    a2,
+    a3,
+    p0,
+    p1,
+    p2,
+    p3,
+    p4,
+    p5,
+    p6,
+    p7,
+    l0,
+    l1,
+    l2,
+    l3,
+    s0,
+    s1,
+    s2,
+    s3,
+  ] = *raw
+  else {
+    return Err(format!(
+      "corrupt mail cert cdc cursor: expected 20 bytes, got {}",
+      raw.len()
+    ));
+  };
+  let magic = u32::from_be_bytes([a0, a1, a2, a3]);
   if magic != CERT_CDC_CURSOR_MAGIC {
-    return None;
+    return Err(format!(
+      "corrupt mail cert cdc cursor: unexpected magic {magic}"
+    ));
   }
-  let physical_ms = u64::from_be_bytes(raw[4..12].try_into().ok()?);
-  let logical = u32::from_be_bytes(raw[12..16].try_into().ok()?);
-  let seq = u32::from_be_bytes(raw[16..20].try_into().ok()?);
-  Some(CdcCursor::new(HlcTs::new(physical_ms, logical), seq))
+  let physical_ms = u64::from_be_bytes([p0, p1, p2, p3, p4, p5, p6, p7]);
+  let logical = u32::from_be_bytes([l0, l1, l2, l3]);
+  let seq = u32::from_be_bytes([s0, s1, s2, s3]);
+  Ok(CdcCursor::new(HlcTs::new(physical_ms, logical), seq))
 }
 
-async fn load_cert_cdc_cursor<B: KvStore>(backend: &B) -> CdcCursor {
-  let Some(key) = cert_cdc_cursor_key() else {
-    return CdcCursor::ZERO;
-  };
+async fn load_cert_cdc_cursor<B: KvStore>(backend: &B) -> Result<CdcCursor> {
+  let key = cert_cdc_cursor_key().map_err(Error::Server)?;
   match backend.get(&key, None, None).await {
-    Ok(Some(raw)) => decode_cdc_cursor(&raw).unwrap_or(CdcCursor::ZERO),
-    Ok(None) => CdcCursor::ZERO,
+    Ok(Some(raw)) => decode_cdc_cursor(&raw).map_err(|msg| {
+      warn!("corrupt mail cert cdc cursor watermark; halting watcher: {msg}");
+      Error::Server(msg)
+    }),
+    Ok(None) => Ok(CdcCursor::ZERO),
     Err(err) => {
       warn!("failed loading mail cert cdc cursor watermark: {err}");
-      CdcCursor::ZERO
+      Err(Error::Kv(err))
     }
   }
 }
 
-async fn save_cert_cdc_cursor<B: KvStore>(backend: &B, cursor: CdcCursor) {
+async fn save_cert_cdc_cursor<B: KvStore>(
+  backend: &B,
+  cursor: CdcCursor,
+) -> CoreResult<(), CursorSyncErr> {
   if cursor == CdcCursor::ZERO {
-    return;
+    return Ok(());
   }
-  let Some(key) = cert_cdc_cursor_key() else {
-    return;
-  };
-  let Ok(fence) = backend.shard_fence(&key) else {
-    return;
-  };
-  let Ok(mut txn) = backend.begin(None).await else {
-    return;
-  };
+  let key = cert_cdc_cursor_key().map_err(CursorSyncErr::Transient)?;
+  let fence = backend
+    .shard_fence(&key)
+    .map_err(|err| CursorSyncErr::Transient(format!("mail cert cdc cursor fence failed: {err}")))?;
+  let mut txn = backend
+    .begin(None)
+    .await
+    .map_err(|err| CursorSyncErr::Transient(format!("mail cert cdc cursor begin failed: {err}")))?;
   let existing = match txn.get(&key, None).await {
-    Ok(Some(raw)) => decode_cdc_cursor(&raw),
+    Ok(Some(raw)) => match decode_cdc_cursor(&raw) {
+      Ok(prev) => Some(prev),
+      Err(msg) => {
+        let _ = txn.rollback().await;
+        return Err(CursorSyncErr::Corrupt(msg));
+      }
+    },
     Ok(None) => None,
-    Err(_) => {
+    Err(err) => {
       let _ = txn.rollback().await;
-      return;
+      return Err(CursorSyncErr::Transient(format!(
+        "mail cert cdc cursor read failed: {err}"
+      )));
     }
   };
   if existing.is_some_and(|prev| prev >= cursor) {
     let _ = txn.rollback().await;
-    return;
+    return Ok(());
   }
   let cond = if existing.is_some() {
     WriteCond::None
   } else {
     WriteCond::IfAbsent
   };
-  if txn
-    .put_cond(key, encode_cdc_cursor(cursor).to_vec(), cond)
-    .is_err()
-  {
+  if let Err(err) = txn.put_cond(key, encode_cdc_cursor(cursor).to_vec(), cond) {
     let _ = txn.rollback().await;
-    return;
+    return Err(CursorSyncErr::Transient(format!(
+      "mail cert cdc cursor put failed: {err}"
+    )));
   }
-  let _ = txn.commit(&[fence], None).await;
+  txn.commit(&[fence], None).await.map_err(|err| {
+    CursorSyncErr::Transient(format!("mail cert cdc cursor commit failed: {err}"))
+  })?;
+  Ok(())
 }
 
 /// Matches a colocated `tls_cert_store` primary row key with a non-empty shard and handle.
@@ -368,7 +421,8 @@ fn cert_row_match(key: &[u8]) -> Option<(&[u8], &[u8])> {
 async fn sync_cert_cdc_once<B: KvStore + CdcSource + Clone + 'static>(
   opt: &MailCertWatchOpt<B>,
   cursor: &mut CdcCursor,
-) -> CoreResult<SyncCertCdcOutcome, String> {
+  cursor_dirty: &mut bool,
+) -> CoreResult<SyncCertCdcOutcome, CursorSyncErr> {
   let mut outcome = SyncCertCdcOutcome::default();
   loop {
     // `poll_cdc` comes from a logical keyspace view, so events carry unprefixed R03 keys.
@@ -385,10 +439,12 @@ async fn sync_cert_cdc_once<B: KvStore + CdcSource + Clone + 'static>(
         warm_load_all_tenant_certs(&opt.backend, &opt.keyring, &opt.mail_store, &opt.tls_store)
           .await;
         *cursor = *earliest;
-        save_cert_cdc_cursor(&opt.backend, *cursor).await;
+        *cursor_dirty = true;
+        save_cert_cdc_cursor(&opt.backend, *cursor).await?;
+        *cursor_dirty = false;
         return Ok(outcome);
       }
-      Err(err) => return Err(err.to_string()),
+      Err(err) => return Err(CursorSyncErr::Transient(err.to_string())),
     };
     outcome.event_cnt = outcome.event_cnt.saturating_add(page.event_li.len());
     let now_ms = current_unix_ms();
@@ -426,7 +482,9 @@ async fn sync_cert_cdc_once<B: KvStore + CdcSource + Clone + 'static>(
             remove_tls_cert_tenant_index_if_empty(&opt.backend, tenant_id)
               .await
               .map_err(|err| {
-                format!("failed removing tls_cert tenant index for tenant={tenant_id}: {err}")
+                CursorSyncErr::Transient(format!(
+                  "failed removing tls_cert tenant index for tenant={tenant_id}: {err}"
+                ))
               })?;
           }
         }
@@ -441,7 +499,11 @@ async fn sync_cert_cdc_once<B: KvStore + CdcSource + Clone + 'static>(
     }
     if !page.has_more || page.event_li.is_empty() {
       if outcome.cert_event_cnt > 0 {
-        save_cert_cdc_cursor(&opt.backend, *cursor).await;
+        *cursor_dirty = true;
+      }
+      if *cursor_dirty {
+        save_cert_cdc_cursor(&opt.backend, *cursor).await?;
+        *cursor_dirty = false;
       }
       return Ok(outcome);
     }
@@ -453,7 +515,8 @@ pub async fn watch_mail_cert_cdc<B: KvStore + CdcSource + Clone + 'static>(
   mut opt: MailCertWatchOpt<B>,
 ) -> Result<()> {
   warm_load_all_tenant_certs(&opt.backend, &opt.keyring, &opt.mail_store, &opt.tls_store).await;
-  let mut cursor = load_cert_cdc_cursor(&opt.backend).await;
+  let mut cursor = load_cert_cdc_cursor(&opt.backend).await?;
+  let mut cursor_dirty = false;
   let mut err_backoff = ExpBackoff::from_duration(CERT_CDC_ERR_MIN, CERT_CDC_ERR_MAX).state();
   let mut idle_backoff = ExpBackoff::from_duration(CERT_CDC_IDLE_MIN, CERT_CDC_IDLE_MAX).state();
   let mut halt_wait = pin!(wait_stop_or_drain(&opt.stop, opt.gate.as_ref()));
@@ -461,7 +524,7 @@ pub async fn watch_mail_cert_cdc<B: KvStore + CdcSource + Clone + 'static>(
     if opt.stop.hit() || opt.gate.as_ref().is_some_and(DrainGate::is_draining) {
       break;
     }
-    let delay = match sync_cert_cdc_once(&opt, &mut cursor).await {
+    let delay = match sync_cert_cdc_once(&opt, &mut cursor, &mut cursor_dirty).await {
       Ok(outcome) => {
         err_backoff.reset();
         if outcome.refreshed_cnt > 0 {
@@ -475,8 +538,12 @@ pub async fn watch_mail_cert_cdc<B: KvStore + CdcSource + Clone + 'static>(
         }
         idle_backoff.next_equal_jitter()
       }
-      Err(err) => {
-        debug!("mail cert cdc poll failed: {err}");
+      Err(CursorSyncErr::Corrupt(msg)) => {
+        warn!("halting mail cert cdc watcher on corrupt persisted cursor: {msg}");
+        return Err(Error::Server(msg));
+      }
+      Err(err @ CursorSyncErr::Transient(_)) => {
+        warn!("mail cert cdc sync failed (retrying): {}", err.as_str());
         idle_backoff.reset();
         err_backoff.next_equal_jitter()
       }

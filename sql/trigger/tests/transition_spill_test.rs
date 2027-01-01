@@ -36,7 +36,7 @@ fn statement_transition_capture_streams_spilled_row() {
   trigger.transition = transition_alias(None, Some("new_rows"));
   let set = TriggerSet::for_dialect::<PgDialect>(vec![trigger]).unwrap();
   assert_eq!(
-    set.capture_needed(Event::Insert, ReplRole::Origin),
+    set.capture_needed(Event::Insert, ReplRole::Origin).unwrap(),
     (false, true)
   );
   let meta = table_meta(vec![
@@ -77,7 +77,7 @@ fn row_transition_table_is_visible_at_statement_end() {
   trigger.transition = transition_alias(Some("old_rows"), Some("new_rows"));
   let set = TriggerSet::for_dialect::<PgDialect>(vec![trigger]).unwrap();
   assert_eq!(
-    set.capture_needed(Event::Update, ReplRole::Origin),
+    set.capture_needed(Event::Update, ReplRole::Origin).unwrap(),
     (true, true)
   );
   let mut fx = Fixture::new(table_meta(vec![col(1, "id", SqlType::Int4)]), set);

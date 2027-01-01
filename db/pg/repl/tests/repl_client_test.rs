@@ -378,3 +378,233 @@ async fn invalid_backend_key_secret_length_is_rejected() -> io::Result<()> {
   );
   Ok(())
 }
+
+async fn run_wire_rejection<F, Fut>(server_fn: F, require_scram: bool) -> io::Result<Error>
+where
+  F: FnOnce(anydb_pg_net::Conn) -> Fut,
+  Fut: core::future::Future<Output = anydb_pg_net::Result<()>>,
+{
+  let listener = Listener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    NetCfg::default(),
+  )?;
+  let addr = listener.tcp_addr()?;
+
+  let server = async move {
+    let conn = match listener.accept().await {
+      Ok(Incoming::Conn(conn)) => conn,
+      _ => return Err(fail("expected a replication session")),
+    };
+    server_fn(*conn).await
+  };
+
+  let client = async move {
+    let cfg = ReplCfg::new("127.0.0.1", addr.port(), USER, DATABASE, PASSWORD)
+      .with_require_scram(require_scram);
+    match PgReplClient::connect(cfg).await {
+      Err(err) => Ok(err),
+      Ok(_) => Err(fail("malformed server response was accepted")),
+    }
+  };
+
+  let ((), client_err) = timeout(Duration::from_secs(15), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("wire rejection test timed out"))?
+  .map_err(|err| io::Error::other(err.to_string()))?;
+  Ok(client_err)
+}
+
+#[hio::test]
+async fn require_scram_rejects_authentication_ok_in_init() -> io::Result<()> {
+  let err = run_wire_rejection(
+    |mut conn| async move {
+      conn.read_startup().await?;
+      conn.write_frame(b'R', &auth_body(0, &[])).await?;
+      conn.write_frame(b'Z', b"I").await?;
+      conn.flush().await?;
+      Ok(())
+    },
+    true,
+  )
+  .await?;
+  assert!(
+    matches!(
+      err,
+      Error::ReplRejected(ref msg) if msg == "server sent AuthenticationOk without SCRAM authentication"
+    ),
+    "expected SCRAM requirement rejection, got {err:?}"
+  );
+  Ok(())
+}
+
+#[hio::test]
+async fn ready_for_query_rejects_invalid_body() -> io::Result<()> {
+  for bad_ready in [b"".as_slice(), b"II".as_slice(), b"X".as_slice()] {
+    let err = run_wire_rejection(
+      |mut conn| async move {
+        conn.read_startup().await?;
+        conn.write_frame(b'R', &auth_body(0, &[])).await?;
+        conn.write_frame(b'Z', bad_ready).await?;
+        conn.flush().await?;
+        Ok(())
+      },
+      false,
+    )
+    .await?;
+    assert!(
+      matches!(err, Error::Proto(_)),
+      "expected ReadyForQuery proto error for {bad_ready:?}, got {err:?}"
+    );
+  }
+  Ok(())
+}
+
+#[hio::test]
+async fn sasl_method_list_rejects_malformed_frames() -> io::Result<()> {
+  for bad_methods in [
+    b"\xff\0\0".as_slice(),
+    b"SCRAM-SHA-256\0".as_slice(),
+    b"SCRAM-SHA-256\0\0trailing".as_slice(),
+  ] {
+    let err = run_wire_rejection(
+      |mut conn| async move {
+        conn.read_startup().await?;
+        conn.write_frame(b'R', &auth_body(10, bad_methods)).await?;
+        conn.flush().await?;
+        Ok(())
+      },
+      true,
+    )
+    .await?;
+    assert!(
+      matches!(err, Error::Proto(_)),
+      "expected SASL method proto error for {bad_methods:?}, got {err:?}"
+    );
+  }
+  Ok(())
+}
+
+#[hio::test]
+async fn error_response_rejects_truncated_non_utf8_and_missing_m() -> io::Result<()> {
+  for bad_err in [
+    b"".as_slice(),
+    b"SERROR\0M\xff\0\0".as_slice(),
+    b"SERROR\0C42000\0\0".as_slice(),
+  ] {
+    let err = run_wire_rejection(
+      |mut conn| async move {
+        conn.read_startup().await?;
+        conn.write_frame(b'E', bad_err).await?;
+        conn.flush().await?;
+        Ok(())
+      },
+      false,
+    )
+    .await?;
+    assert!(
+      matches!(err, Error::Proto(_)),
+      "expected ErrorResponse proto error for {bad_err:?}, got {err:?}"
+    );
+  }
+  Ok(())
+}
+
+#[hio::test]
+async fn start_replication_and_recv_reject_corrupt_wire_and_eof() -> io::Result<()> {
+  for bad_copy_both in [b"".as_slice(), &[2, 0, 0], &[0, 0, 1], &[0, 0, 0, 99]] {
+    let listener = Listener::bind_tcp(
+      current_net_core(),
+      (Ipv4Addr::LOCALHOST, 0),
+      NetCfg::default(),
+    )?;
+    let addr = listener.tcp_addr()?;
+    let server = async move {
+      let Incoming::Conn(mut conn) = listener.accept().await? else {
+        return Err(fail("expected connection"));
+      };
+      conn.read_startup().await?;
+      conn.write_frame(b'R', &auth_body(0, &[])).await?;
+      conn.write_frame(b'Z', b"I").await?;
+      conn.flush().await?;
+      let _ = conn.read_frame().await?;
+      conn.write_frame(b'W', bad_copy_both).await?;
+      conn.flush().await?;
+      Ok::<(), Error>(())
+    };
+    let client = async move {
+      let cfg = ReplCfg::new("127.0.0.1", addr.port(), USER, DATABASE, PASSWORD);
+      let mut client = PgReplClient::connect(cfg).await?;
+      Ok::<Error, Error>(
+        client
+          .start_replication("START_REPLICATION SLOT slot LOGICAL 0/0")
+          .await
+          .expect_err("corrupt CopyBothResponse must fail"),
+      )
+    };
+    let ((), err) = timeout(Duration::from_secs(15), async {
+      hio::try_join(server, client).await
+    })
+    .await
+    .map_err(|_| io::Error::other("CopyBothResponse test timed out"))?
+    .map_err(|err| io::Error::other(err.to_string()))?;
+    assert!(
+      matches!(err, Error::Proto(_)),
+      "expected CopyBothResponse proto error for {bad_copy_both:?}, got {err:?}"
+    );
+  }
+
+  // Verify `recv` distinguishes clean `CopyDone` from unexpected EOF and corrupt `CopyDone`.
+  for (send_frame, expect_eof) in [
+    (None, true),
+    (Some(b"junk".as_slice()), false),
+    (Some(b"".as_slice()), false),
+  ] {
+    let listener = Listener::bind_tcp(
+      current_net_core(),
+      (Ipv4Addr::LOCALHOST, 0),
+      NetCfg::default(),
+    )?;
+    let addr = listener.tcp_addr()?;
+    let server = async move {
+      let Incoming::Conn(mut conn) = listener.accept().await? else {
+        return Err(fail("expected connection"));
+      };
+      conn.read_startup().await?;
+      conn.write_frame(b'R', &auth_body(0, &[])).await?;
+      conn.write_frame(b'Z', b"I").await?;
+      conn.flush().await?;
+      let _ = conn.read_frame().await?;
+      conn.write_frame(b'W', &[0, 0, 0]).await?;
+      if let Some(body) = send_frame {
+        conn.write_frame(b'c', body).await?;
+      }
+      conn.flush().await?;
+      Ok::<(), Error>(())
+    };
+    let client = async move {
+      let cfg = ReplCfg::new("127.0.0.1", addr.port(), USER, DATABASE, PASSWORD);
+      let mut client = PgReplClient::connect(cfg).await?;
+      client
+        .start_replication("START_REPLICATION SLOT slot LOGICAL 0/0")
+        .await?;
+      let res = client.recv().await.map(|opt| opt.is_none());
+      Ok::<anydb_pg_net::Result<bool>, Error>(res)
+    };
+    let ((), res) = timeout(Duration::from_secs(15), async {
+      hio::try_join(server, client).await
+    })
+    .await
+    .map_err(|_| io::Error::other("recv EOF vs CopyDone test timed out"))?
+    .map_err(|err| io::Error::other(err.to_string()))?;
+    match (send_frame, expect_eof) {
+      (None, true) => assert!(matches!(res, Err(Error::UnexpectedEof)), "got {res:?}"),
+      (Some(b""), false) => assert!(matches!(res, Ok(true)), "got {res:?}"),
+      (Some(_), false) => assert!(matches!(res, Err(Error::Proto(_))), "got {res:?}"),
+      _ => {}
+    }
+  }
+  Ok(())
+}

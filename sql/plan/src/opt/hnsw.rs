@@ -7,8 +7,11 @@ use anydb_spi_type::SqlType;
 use anydb_sql_ir::{NullOrder, SortDir};
 
 use super::{expr_util::literal_u64, index_merge::TableMetaLookup};
-use crate::ir::{
-  ExprTy, HnswAnnPlan, IndexScanNode, PlanId, PlanIr, PlanNode, PlanRef, ScanNode, Slot, StmtKind,
+use crate::{
+  CorruptIndexMetaError, Error, Result,
+  ir::{
+    ExprTy, HnswAnnPlan, IndexScanNode, PlanId, PlanIr, PlanNode, PlanRef, ScanNode, Slot, StmtKind,
+  },
 };
 
 /// One recognized Limit -> Sort -> Project -> Filter* -> Scan chain.
@@ -20,10 +23,11 @@ struct Candidate {
 }
 
 /// Rewrites matching `ORDER BY vector_distance(col, query) LIMIT k` scans into
-/// HNSW index scans when a published matching HNSW index exists.
-pub fn plan_hnsw_ann(plan: &mut PlanIr, catalog: &impl TableMetaLookup) -> bool {
+/// HNSW index scans when a published matching HNSW index exists, propagating
+/// corrupt HNSW index metadata as [`Error::CorruptIndexMeta`].
+pub fn try_plan_hnsw_ann(plan: &mut PlanIr, catalog: &impl TableMetaLookup) -> Result<bool> {
   if plan.node_li.is_empty() || plan.stmt_kind != StmtKind::Select {
-    return false;
+    return Ok(false);
   }
   let node_cnt = plan.node_li.len();
   let mut candidate_li = Vec::new();
@@ -31,7 +35,7 @@ pub fn plan_hnsw_ann(plan: &mut PlanIr, catalog: &impl TableMetaLookup) -> bool 
     let Ok(raw) = u32::try_from(idx) else {
       continue;
     };
-    let Some(candidate) = match_limit(plan, PlanId(raw), catalog) else {
+    let Some(candidate) = match_limit(plan, PlanId(raw), catalog)? else {
       continue;
     };
     if candidate_li
@@ -46,65 +50,87 @@ pub fn plan_hnsw_ann(plan: &mut PlanIr, catalog: &impl TableMetaLookup) -> bool 
   for candidate in candidate_li {
     changed |= apply_candidate(plan, candidate);
   }
-  changed
+  Ok(changed)
+}
+
+/// Rewrites matching `ORDER BY vector_distance(col, query) LIMIT k` scans into
+/// HNSW index scans when a published matching HNSW index exists.
+pub fn plan_hnsw_ann(plan: &mut PlanIr, catalog: &impl TableMetaLookup) -> bool {
+  matches!(try_plan_hnsw_ann(plan, catalog), Ok(true))
 }
 
 fn match_limit(
   plan: &PlanIr,
   limit_id: PlanId,
   catalog: &impl TableMetaLookup,
-) -> Option<Candidate> {
+) -> Result<Option<Candidate>> {
   let plan_ref = plan.as_ref();
-  let PlanNode::Limit {
+  let Some(PlanNode::Limit {
     input: sort_id,
     limit: Some(limit_expr),
     offset,
     ties: None,
-  } = plan.node(limit_id)?
+  }) = plan.node(limit_id)
   else {
-    return None;
+    return Ok(None);
   };
-  let limit = literal_u64(&plan_ref, *limit_expr)?;
+  let Some(limit) = literal_u64(&plan_ref, *limit_expr) else {
+    return Ok(None);
+  };
   let offset = match offset {
-    Some(expr) => literal_u64(&plan_ref, *expr)?,
+    Some(expr) => match literal_u64(&plan_ref, *expr) {
+      Some(val) => val,
+      None => return Ok(None),
+    },
     None => 0,
   };
-  let PlanNode::Sort {
+  let Some(PlanNode::Sort {
     input: project_id,
     key_li,
-  } = plan.node(*sort_id)?
+  }) = plan.node(*sort_id)
   else {
-    return None;
+    return Ok(None);
   };
-  let keys = plan_ref
+  let Some(keys) = plan_ref
     .sort_key_li
-    .get(key_li.start as usize..key_li.end as usize)?;
+    .get(key_li.start as usize..key_li.end as usize)
+  else {
+    return Ok(None);
+  };
   if keys.len() != 1 {
-    return None;
+    return Ok(None);
   }
   let key = keys[0];
   if !matches!(key.dir, SortDir::Default | SortDir::Asc)
     || matches!(key.null_order, NullOrder::First)
   {
-    return None;
+    return Ok(None);
   }
-  let PlanNode::Project {
+  let Some(PlanNode::Project {
     input: project_input,
     item_li,
-  } = plan.node(*project_id)?
+  }) = plan.node(*project_id)
   else {
-    return None;
+    return Ok(None);
   };
-  let distance_expr = match plan_ref.expr.node(key.expr)? {
+  let Some(node) = plan_ref.expr.node(key.expr) else {
+    return Ok(None);
+  };
+  let distance_expr = match node {
     ExprNode::Column(slot) => {
-      let item = plan_ref
+      let Some(item) = plan_ref
         .project_item_li
-        .get(item_li.start as usize + *slot as usize)?;
+        .get(item_li.start as usize + *slot as usize)
+      else {
+        return Ok(None);
+      };
       item.expr
     }
-    _ => return None,
+    _ => return Ok(None),
   };
-  let (metric, col_slot, query_expr) = match_distance_expr(&plan_ref, distance_expr)?;
+  let Some((metric, col_slot, query_expr)) = match_distance_expr(&plan_ref, distance_expr) else {
+    return Ok(None);
+  };
   let mut cur = *project_input;
   if let Some(PlanNode::Limit {
     input: inner_sort,
@@ -125,22 +151,32 @@ fn match_limit(
   while let Some(PlanNode::Filter { input, pred }) = plan.node(cur) {
     filter_li.push(*pred);
     if filter_li.len() > 8 {
-      return None;
+      return Ok(None);
     }
     cur = *input;
   }
-  let PlanNode::Scan(scan) = plan.node(cur)? else {
-    return None;
+  let Some(PlanNode::Scan(scan)) = plan.node(cur) else {
+    return Ok(None);
   };
   let scan_id = cur;
   if !scan.sys_col_li.is_empty() || plan_ref.lock_li.iter().any(|spec| spec.plan == scan_id) {
-    return None;
+    return Ok(None);
   }
-  let projection = scan_projection(&plan_ref, scan)?;
-  let vector_col = *projection.get(col_slot)?;
-  let vector_slot = u32::try_from(col_slot).ok()?;
-  let meta = catalog.table_meta(scan.table_id)?;
-  let index = match_hnsw_index(&meta.index_li, vector_col, metric)?;
+  let Some(projection) = scan_projection(&plan_ref, scan) else {
+    return Ok(None);
+  };
+  let Some(&vector_col) = projection.get(col_slot) else {
+    return Ok(None);
+  };
+  let Ok(vector_slot) = u32::try_from(col_slot) else {
+    return Ok(None);
+  };
+  let Some(meta) = catalog.table_meta(scan.table_id) else {
+    return Ok(None);
+  };
+  let Some(index) = match_hnsw_index(&meta.index_li, vector_col, metric)? else {
+    return Ok(None);
+  };
   let ann = HnswAnnPlan {
     index_id: index.index_id,
     vector_col,
@@ -150,12 +186,12 @@ fn match_limit(
     limit,
     offset,
   };
-  Some(Candidate {
+  Ok(Some(Candidate {
     project_id: *project_id,
     scan_id,
     filter_li,
     ann,
-  })
+  }))
 }
 
 fn apply_candidate(plan: &mut PlanIr, candidate: Candidate) -> bool {
@@ -245,21 +281,29 @@ fn match_hnsw_index(
   index_li: &[IndexMeta],
   vector_col: anydb_base::ColId,
   metric: VectorMetric,
-) -> Option<&IndexMeta> {
-  index_li.iter().find(|index| {
+) -> Result<Option<&IndexMeta>> {
+  for index in index_li {
     if !index.state.is_public()
       || index.key_col_li.as_slice() != [vector_col]
       || index.expr_raw.is_some()
       || index.pred_raw.is_some()
     {
-      return false;
+      continue;
     }
     let IndexKind::Hnsw { raw } = &index.kind else {
-      return false;
+      continue;
     };
-    decode_hnsw_kind_raw(raw)
-      .is_ok_and(|decoded| decoded.registrable && decoded.config.metric == metric)
-  })
+    let decoded = decode_hnsw_kind_raw(raw).map_err(|err| {
+      Error::CorruptIndexMeta(Box::new(CorruptIndexMetaError {
+        index: Box::from(index.name.as_str()),
+        reason: Box::from(err.to_string()),
+      }))
+    })?;
+    if decoded.registrable && decoded.config.metric == metric {
+      return Ok(Some(index));
+    }
+  }
+  Ok(None)
 }
 
 fn match_distance_expr(plan: &PlanRef<'_>, expr: ExprId) -> Option<(VectorMetric, usize, ExprId)> {

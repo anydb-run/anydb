@@ -610,6 +610,21 @@ async fn execute_autocommit_unique<B: KvStore + Clone + 'static>(
   Ok(Some(emitted))
 }
 
+/// Restores moved `param_li` back to the caller on every return or cancel path.
+struct ParamSlotGuard<'a> {
+  dst: &'a mut Vec<OwnedDatum>,
+  slot: SlotValue,
+  moved: bool,
+}
+
+impl Drop for ParamSlotGuard<'_> {
+  fn drop(&mut self) {
+    if self.moved {
+      *self.dst = take(&mut self.slot.param_li);
+    }
+  }
+}
+
 /// Encodes an unlocked point select directly into `out`. Only a unique-index
 /// lookup needs a transaction to keep both reads on the same snapshot.
 pub(crate) async fn execute_point_select_autocommit<
@@ -644,21 +659,19 @@ pub(crate) async fn execute_point_select_autocommit<
     effect.set_time_zone_name(time_zone);
     Rc::new(RefCell::new(effect))
   });
-  let param_vec = if fast.has_param && !param_li.is_empty() {
-    take(param_li)
-  } else {
-    Vec::new()
+  let moved = fast.has_param && !param_li.is_empty();
+  let param_vec = if moved { take(param_li) } else { Vec::new() };
+  let guard = ParamSlotGuard {
+    dst: param_li,
+    slot: SlotValue {
+      param_li: param_vec,
+      effect: effect_cell.clone(),
+      ..SlotValue::default()
+    },
+    moved,
   };
-  let slot = SlotValue {
-    param_li: param_vec,
-    effect: effect_cell.clone(),
-    ..SlotValue::default()
-  };
-  let probe = resolve_point_probe(&PlanIr::as_ref(plan), fast, &slot, stmt_now_micro);
+  let probe = resolve_point_probe(&PlanIr::as_ref(plan), fast, &guard.slot, stmt_now_micro);
   let Some(probe) = probe else {
-    if fast.has_param && !slot.param_li.is_empty() {
-      *param_li = slot.param_li;
-    }
     return Ok(None);
   };
   let kind = match &probe {
@@ -681,12 +694,11 @@ pub(crate) async fn execute_point_select_autocommit<
   }
   let backend = engine.kv_backend();
   let keyspace_id = engine.store.keyspace.id();
-  match probe {
+  let res = match probe {
     PointProbe::Pk(keys) => {
       if keys.is_empty() {
-        return Ok(Some(0));
-      }
-      if keys.len() == 1 {
+        Ok(Some(0))
+      } else if keys.len() == 1 {
         let key = keys
           .get(0)
           .ok_or_else(|| internal("point probe key missing"))?;
@@ -694,42 +706,44 @@ pub(crate) async fn execute_point_select_autocommit<
         let raw = autocommit_get_one(&backend, key, budget).await?;
         let kv_end = now_instant();
         record_point_stage(kind, PointStage::KvRouteRpc, stage_micros(kv_start, kv_end));
-        let Some(raw) = raw else {
-          return Ok(Some(0));
-        };
-        let encode_start = kv_end;
-        let one = OneRowCtx {
+        if let Some(raw) = raw {
+          let encode_start = kv_end;
+          let one = OneRowCtx {
+            keyspace_id,
+            slot: &guard.slot,
+            now_micro: stmt_now_micro,
+            effect: effect_cell.as_deref(),
+            covered: fast.pred_covered_by_pk,
+          };
+          let emitted = emit_autocommit_row(fast, &PlanIr::as_ref(plan), key, &raw, one, out)?;
+          record_point_stage(kind, PointStage::RowEncode, elapsed_micros(encode_start));
+          Ok(Some(emitted))
+        } else {
+          Ok(Some(0))
+        }
+      } else {
+        let req = AutocommitManyReq {
+          backend: &backend,
+          fast,
+          plan,
+          slot: &guard.slot,
           keyspace_id,
-          slot: &slot,
-          now_micro: stmt_now_micro,
+          stmt_now_micro,
           effect: effect_cell.as_deref(),
+          budget,
+          limit: resolved_limit,
           covered: fast.pred_covered_by_pk,
+          kind,
         };
-        let emitted = emit_autocommit_row(fast, &PlanIr::as_ref(plan), key, &raw, one, out)?;
-        record_point_stage(kind, PointStage::RowEncode, elapsed_micros(encode_start));
-        return Ok(Some(emitted));
+        execute_autocommit_many(req, &keys, out).await
       }
-      let req = AutocommitManyReq {
-        backend: &backend,
-        fast,
-        plan,
-        slot: &slot,
-        keyspace_id,
-        stmt_now_micro,
-        effect: effect_cell.as_deref(),
-        budget,
-        limit: resolved_limit,
-        covered: fast.pred_covered_by_pk,
-        kind,
-      };
-      execute_autocommit_many(req, &keys, out).await
     }
     PointProbe::UniqueIndex { keys, covered, .. } => {
       let req = AutocommitManyReq {
         backend: &backend,
         fast,
         plan,
-        slot: &slot,
+        slot: &guard.slot,
         keyspace_id,
         stmt_now_micro,
         effect: effect_cell.as_deref(),
@@ -740,5 +754,7 @@ pub(crate) async fn execute_point_select_autocommit<
       };
       execute_autocommit_unique(req, &keys, out).await
     }
-  }
+  };
+  drop(guard);
+  res
 }

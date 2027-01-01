@@ -253,7 +253,8 @@ async fn put_degraded_with_stalled_5s_drives_completes_within_tail_window_and_tr
     assert_eq!(cluster.get(&key).await.unwrap().data, payload);
   }
 
-  // Tail timeout recorded drive slowness and tripped stalled drives after trip_threshold (3).
+  // Bounded async tail tasks finish at hard tail timeout and trip stalled drives after trip_threshold (3).
+  cluster.drain_write_tails().await;
   assert_eq!(cluster.drive_health("wcf-d4"), DriveHealth::CircuitOpen);
   assert_eq!(cluster.drive_health("wcf-d5"), DriveHealth::CircuitOpen);
 
@@ -290,7 +291,7 @@ async fn put_aborts_immediately_when_remaining_drives_cannot_reach_quorum() {
     .await;
   assert!(
     t0.elapsed() < Duration::from_millis(1_800),
-    "impossible quorum waited {:?} instead of bounding 5s stall by WRITE_TAIL_WINDOW (800ms)",
+    "impossible quorum waited {:?} instead of bounding 5s stall by adaptive write tail window",
     t0.elapsed()
   );
   assert!(matches!(
@@ -332,7 +333,7 @@ async fn wan_250ms_burst_lands_all_6_shards_without_false_circuit_trip() {
   let ticket = cluster.preflight_expand(pool_cfg).unwrap();
   cluster.commit_expand_persisted(ticket).await.unwrap();
 
-  // Simulate WAN fsync bursts (250ms < 300ms slow_threshold, < 800ms WRITE_TAIL_WINDOW).
+  // Simulate WAN fsync bursts (250ms < 300ms slow_threshold, < hard tail ceiling).
   drives[4].put_delay_ms.set(250);
   drives[5].put_delay_ms.set(250);
 
@@ -347,6 +348,7 @@ async fn wan_250ms_burst_lands_all_6_shards_without_false_circuit_trip() {
       .unwrap();
     assert_eq!(cluster.get(&key).await.unwrap().data, payload);
   }
+  cluster.drain_write_tails().await;
 
   for (idx, d) in drives.iter().enumerate() {
     assert_eq!(

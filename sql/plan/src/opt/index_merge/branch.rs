@@ -19,7 +19,7 @@ fn non_empty_range_li(range: KeyRange) -> Option<Vec<KeyRange>> {
 fn range_col_order_preserving(meta: &TableMeta, range_col: ColId) -> bool {
   meta
     .column(range_col)
-    .is_none_or(|col| index_key_order_preserving(col.pg_type))
+    .is_some_and(|col| !col.dropped && index_key_order_preserving(col.pg_type))
 }
 
 pub(super) struct OrPlanCtx<'a, S: StatsCatalogSpi + ?Sized> {
@@ -213,13 +213,17 @@ fn build_pk_branch(req: &BranchBuildReq<'_>) -> Option<BranchBuild> {
     selectivity,
     ..
   } = *req;
-  let pk_cols = primary_key_col_li(meta)?;
+  let pk_cols = meta.pk_col_li().ok()??;
   let matched_len = eq_prefix_len + usize::from(range_after_prefix);
   let key_col_li = pk_cols[..matched_len.min(pk_cols.len())].to_vec();
   // `TableStore::row_span` prepends `cached_row_prefix`, so PK branch bounds
   // stay bare handle bounds. A malformed primary-key descriptor has no
   // trustworthy key layout, so the branch is skipped rather than guessed.
-  let int_handle = matches!(meta.try_handle_kind(), Ok(HandleKind::IntHandle));
+  let int_handle = match meta.try_handle_kind() {
+    Ok(HandleKind::IntHandle) => true,
+    Ok(HandleKind::CommonHandle) => false,
+    Ok(HandleKind::RowId) | Err(_) => return None,
+  };
 
   if int_handle {
     // IntHandle table keys use raw big-endian `encode_i64` without type tags.

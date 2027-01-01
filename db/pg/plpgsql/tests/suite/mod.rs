@@ -11,5 +11,6 @@ mod fix;
 mod param;
 mod parse_error;
 mod r3l9_02_type_classify;
+mod raise_format;
 mod txn;
 mod vm;

@@ -69,7 +69,7 @@ pub(super) fn class_row<S: MetaSource>(
   org: OrgId,
   table: &TableSnapshot,
   rel_type: u32,
-) -> Row {
+) -> Result<Row> {
   let meta = &table.meta;
   let live_col_cnt = meta
     .column_li
@@ -81,7 +81,7 @@ pub(super) fn class_row<S: MetaSource>(
     .iter()
     .filter(|constraint| matches!(constraint.kind, ConstraintKind::Check))
     .count();
-  build_class_row(ClassEntry {
+  Ok(build_class_row(ClassEntry {
     oid: meta.pg_oid,
     name: meta.name.as_str(),
     schema_id: meta.schema_id,
@@ -115,8 +115,8 @@ pub(super) fn class_row<S: MetaSource>(
       AclBitKind::Relation,
       source.table_acl_grant_li(org, meta.db_id, meta.table_id),
       true,
-    ),
-  })
+    )?,
+  }))
 }
 
 pub(super) fn index_class_row<S: MetaSource>(
@@ -165,7 +165,7 @@ pub(super) fn view_class_row<S: MetaSource>(
   scope: Scope,
   view: &ViewMeta,
   rel_type: u32,
-) -> Row {
+) -> Result<Row> {
   let fallback_owner = non_table_owner_id(
     source,
     scope,
@@ -173,7 +173,7 @@ pub(super) fn view_class_row<S: MetaSource>(
     u64::from(view.view_id),
     view.schema_id,
   );
-  build_class_row(ClassEntry {
+  Ok(build_class_row(ClassEntry {
     oid: view.view_id,
     name: view.name.as_str(),
     schema_id: view.schema_id,
@@ -197,8 +197,8 @@ pub(super) fn view_class_row<S: MetaSource>(
       AclBitKind::Relation,
       source.obj_acl_grant_li(scope.org, scope.db, OBJ_ACL_VIEW, u64::from(view.view_id)),
       true,
-    ),
-  })
+    )?,
+  }))
 }
 
 pub(super) fn sequence_class_row<S: MetaSource>(
@@ -206,7 +206,7 @@ pub(super) fn sequence_class_row<S: MetaSource>(
   scope: Scope,
   sequence: &SequenceMeta,
   oid: u32,
-) -> Row {
+) -> Result<Row> {
   let fallback_owner = non_table_owner_id(
     source,
     scope,
@@ -214,7 +214,7 @@ pub(super) fn sequence_class_row<S: MetaSource>(
     u64::from(oid),
     sequence.schema_id,
   );
-  build_class_row(ClassEntry {
+  Ok(build_class_row(ClassEntry {
     oid,
     name: sequence.name.as_str(),
     schema_id: sequence.schema_id,
@@ -238,8 +238,8 @@ pub(super) fn sequence_class_row<S: MetaSource>(
       AclBitKind::Sequence,
       source.obj_acl_grant_li(scope.org, scope.db, OBJ_ACL_SEQUENCE, u64::from(oid)),
       true,
-    ),
-  })
+    )?,
+  }))
 }
 
 fn non_table_owner_id<S: MetaSource>(

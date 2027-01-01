@@ -51,8 +51,10 @@ fn corrupt_slow_and_ok_transitions_recover_cleanly() {
 
   tracker.record_corrupt(t0, &cfg);
   assert_eq!(tracker.health(), DriveHealth::Degraded);
+  assert!(tracker.is_corrupt_degraded());
   assert!(tracker.record_ok(Duration::from_millis(10), t0, &cfg));
   assert_eq!(tracker.health(), DriveHealth::Healthy);
+  assert!(!tracker.is_corrupt_degraded());
 
   tracker.record_slow(t0, &cfg);
   assert!(!tracker.record_ok(Duration::from_millis(150), t0, &cfg));
@@ -64,4 +66,14 @@ fn corrupt_slow_and_ok_transitions_recover_cleanly() {
   assert_eq!(tracker.health(), DriveHealth::CircuitOpen);
   assert!(tracker.is_circuit_open(t0 + Duration::from_secs(1), &cfg));
   assert!(HealthCfg::default().slow_threshold <= Duration::from_millis(30));
+
+  let mut lat_tracker = DriveHealthTracker::default();
+  assert_eq!(lat_tracker.p95_ns(), None);
+  for ms in [1_u64, 2, 3, 4, 5, 6, 7, 20] {
+    lat_tracker.record_ok(Duration::from_millis(ms), t0, &cfg);
+  }
+  assert_eq!(
+    lat_tracker.p95_ns(),
+    Some(Duration::from_millis(20).as_nanos() as u64)
+  );
 }

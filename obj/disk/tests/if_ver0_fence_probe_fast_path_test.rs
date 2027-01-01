@@ -341,6 +341,8 @@ fn sync_group_if_version0_bypasses_paused_write_queue_and_reads_staged_fence() -
     };
     yield_now().await;
     assert!(!queued_done.get());
+    let stats_before_probes = store.lock_and_probe_stats();
+    assert_eq!(stats_before_probes, (stats_before.0 + 1, stats_before.1));
 
     // Fast-path probes must resolve immediately without blocking on the paused SyncGroup.
     let stale_live = timeout(
@@ -394,7 +396,7 @@ fn sync_group_if_version0_bypasses_paused_write_queue_and_reads_staged_fence() -
     // No extra flushes, witness publishes, or flock/stat probes were issued by the probes.
     assert_eq!(hook_vol.flush_cnt.get(), flush_before + 1);
     assert_eq!(store.witness_publish_count(), witness_before);
-    assert_eq!(store.lock_and_probe_stats(), stats_before);
+    assert_eq!(store.lock_and_probe_stats(), stats_before_probes);
     assert!(!queued_done.get());
 
     flush_release.notify_one();

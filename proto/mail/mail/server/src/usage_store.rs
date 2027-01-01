@@ -242,8 +242,10 @@ async fn fold_page_in_txn<B: KvStore>(
   let mut agg: HashMap<(u8, u64), MailUsageCounters> = HashMap::new();
   let mut delete_keys = Vec::new();
   for pair in pairs {
-    if !matches!(decode_kv_key(&pair.key), Ok(Some(DecodedKey::Row { table, .. })) if table == sys_table_id::USAGE_DELTA)
-    {
+    if !matches!(
+      decode_kv_key(&pair.key)?,
+      Some(DecodedKey::Row { table, .. }) if table == sys_table_id::USAGE_DELTA
+    ) {
       continue;
     }
     let row = decode_rel_row::<UsageDeltaRow>(&pair.key, &pair.val)?;

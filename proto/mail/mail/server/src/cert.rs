@@ -291,11 +291,11 @@ impl MailCertStore {
     event: &CdcEvent,
     now_ms: u64,
   ) -> Result<Option<String>> {
-    let Ok(Some(DecodedKey::Row {
+    let Some(DecodedKey::Row {
       table,
       shard: _,
       handle,
-    })) = decode_kv_key(&event.key)
+    }) = decode_kv_key(&event.key)?
     else {
       return Ok(None);
     };

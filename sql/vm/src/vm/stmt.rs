@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
   Error, Result,
-  diagnostic::{Diagnostic, SqlState},
+  diagnostic::SqlState,
   expr::{as_i64, one_based_index},
   host::RoutineHostSpi,
   scope::{RecordValue, RoutinePlace, VarValue},
@@ -229,10 +229,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
       RoutineStmt::Raise(raise) => cold_stack(self.exec_raise(raise)).await,
       RoutineStmt::Rethrow => match self.diag_stack.last().cloned() {
         Some(diagnostic) => Err(Error::raised(diagnostic)),
-        None => Err(Error::raised(Diagnostic::new(
-          SqlState::UNKNOWN,
-          "no stacked diagnostic to re-raise",
-        ))),
+        None => Err(Error::StackedWithoutHandler),
       },
       RoutineStmt::Execute(execute) => cold_stack(self.exec_execute(execute)).await,
       RoutineStmt::OpenCursor(open) => cold_stack(self.exec_open_cursor(frame_li, open)).await,

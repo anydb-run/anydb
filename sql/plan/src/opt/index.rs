@@ -15,7 +15,10 @@ use anydb_expr::{BinaryOp, ExprId, ExprIr, UnaryOp};
 use anydb_index::{ScalarValue, index_key_order_preserving};
 use anydb_spi_type::SqlType;
 
-use crate::ir::{CoveringColSpec, CoveringScanPlan, CoveringSource, SystemColumn};
+use crate::{
+  Result,
+  ir::{CoveringColSpec, CoveringScanPlan, CoveringSource, SystemColumn},
+};
 
 mod cost;
 mod eval;
@@ -23,13 +26,13 @@ mod expr;
 
 pub use cost::{
   AccessCost, AccessPath, AccessProbe, IndexMergeBranchChoice, IndexMergeChoice, OrBranchProbe,
-  select_access_path, select_index_merge_path,
+  select_access_path, select_index_merge_path, try_select_access_path, try_select_index_merge_path,
 };
 use eval::{
   AccessEvalFacts, CandidateSpec, IndexEvalFacts, choose_best_facts, evaluate_candidate,
   evaluate_index_facts, index_orders, index_orders_rich,
 };
-pub use expr::index_expression_matches;
+pub use expr::{index_expression_matches, try_index_expression_matches};
 
 /// Predicate class one column exposes to index matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,12 +345,39 @@ pub struct AccessChoice<'a> {
   pub bound: AccessBound,
 }
 
+/// Primary-key columns of `meta` in declaration order, propagating malformed
+/// primary-key descriptor errors.
+pub fn try_primary_key_col_li(meta: &TableMeta) -> Result<Option<&[ColId]>> {
+  Ok(meta.pk_col_li()?)
+}
+
 /// Primary-key columns of `meta` in declaration order.
 ///
 /// Returns `None` when the table has no primary key or one of its columns was
 /// dropped, because such a handle can no longer address a stored row.
 pub fn primary_key_col_li(meta: &TableMeta) -> Option<&[ColId]> {
   meta.pk_col_li().ok().flatten()
+}
+
+/// Whether `pred_li` pins every primary-key column to one equality value,
+/// propagating malformed primary-key descriptor errors.
+pub fn try_pk_point_col_li<'a>(
+  meta: &'a TableMeta,
+  pred_li: &[IndexPredicate],
+) -> Result<Option<&'a [ColId]>> {
+  let Some(key_col_li) = try_primary_key_col_li(meta)? else {
+    return Ok(None);
+  };
+  Ok(
+    key_col_li
+      .iter()
+      .all(|col_id| {
+        pred_li
+          .iter()
+          .any(|pred| pred.col_id == *col_id && pred.class == PredClass::Eq)
+      })
+      .then_some(key_col_li),
+  )
 }
 
 /// Whether `pred_li` pins every primary-key column to one equality value.
@@ -382,6 +412,31 @@ pub fn is_plain_btree(index: &IndexMeta) -> bool {
   is_index_usable(index) && index.pred_raw.is_none() && index.expr_raw.is_none()
 }
 
+/// Evaluates every usable secondary index of `meta` with proven bounds,
+/// propagating corrupt index metadata errors.
+pub fn try_index_choice_li<'a>(
+  meta: &'a TableMeta,
+  probe: &IndexProbe<'_>,
+) -> Result<Vec<IndexChoice<'a>>> {
+  try_index_choice_li_with_limit(meta, probe, None)
+}
+
+/// Evaluates every usable secondary index with an explicit scan limit,
+/// propagating corrupt index metadata errors.
+pub fn try_index_choice_li_with_limit<'a>(
+  meta: &'a TableMeta,
+  probe: &IndexProbe<'_>,
+  limit: Option<u64>,
+) -> Result<Vec<IndexChoice<'a>>> {
+  let mut out = Vec::new();
+  for index in &meta.index_li {
+    if let Some(facts) = evaluate_index_facts(meta, index, probe, limit)? {
+      out.push(facts.into_choice());
+    }
+  }
+  Ok(out)
+}
+
 /// Evaluates every usable secondary index of `meta` with proven bounds.
 ///
 /// A candidate is only kept when its partial-index predicate is entailed by the
@@ -390,7 +445,11 @@ pub fn index_choice_li<'a>(meta: &'a TableMeta, probe: &IndexProbe<'_>) -> Vec<I
   meta
     .index_li
     .iter()
-    .filter_map(|index| evaluate_index_facts(meta, index, probe, None))
+    .filter_map(|index| {
+      evaluate_index_facts(meta, index, probe, None)
+        .ok()
+        .flatten()
+    })
     .map(IndexEvalFacts::into_choice)
     .collect()
 }
@@ -404,9 +463,30 @@ pub fn index_choice_li_with_limit<'a>(
   meta
     .index_li
     .iter()
-    .filter_map(|index| evaluate_index_facts(meta, index, probe, limit))
+    .filter_map(|index| {
+      evaluate_index_facts(meta, index, probe, limit)
+        .ok()
+        .flatten()
+    })
     .map(IndexEvalFacts::into_choice)
     .collect()
+}
+
+/// Selects the best usable secondary index of `meta` by proven dominance,
+/// propagating corrupt index metadata errors.
+pub fn try_select_index<'a>(
+  meta: &'a TableMeta,
+  probe: &IndexProbe<'_>,
+) -> Result<Option<IndexChoice<'a>>> {
+  let mut facts_li: Vec<IndexEvalFacts<'a>> = Vec::new();
+  for index in &meta.index_li {
+    if let Some(facts) = evaluate_index_facts(meta, index, probe, None)?
+      && facts.is_match()
+    {
+      facts_li.push(facts);
+    }
+  }
+  Ok(choose_best_facts(&facts_li).map(IndexEvalFacts::into_choice))
 }
 
 /// Selects the best usable secondary index of `meta` by proven dominance.
@@ -419,10 +499,86 @@ pub fn select_index<'a>(meta: &'a TableMeta, probe: &IndexProbe<'_>) -> Option<I
   let facts_li: Vec<IndexEvalFacts<'a>> = meta
     .index_li
     .iter()
-    .filter_map(|index| evaluate_index_facts(meta, index, probe, None))
+    .filter_map(|index| {
+      evaluate_index_facts(meta, index, probe, None)
+        .ok()
+        .flatten()
+    })
     .filter(|facts| facts.is_match())
     .collect();
   choose_best_facts(&facts_li).map(IndexEvalFacts::into_choice)
+}
+
+/// Selects the best candidate across the primary-key/table path and all usable
+/// secondary indexes of `meta`, propagating corrupt metadata errors.
+pub fn try_select_scan_access<'a>(
+  meta: &'a TableMeta,
+  probe: &IndexProbe<'_>,
+) -> Result<Option<AccessChoice<'a>>> {
+  try_select_scan_access_with_limit(meta, probe, None)
+}
+
+/// Selects the best candidate across the primary-key/table path and all usable
+/// secondary indexes with an explicit limit, propagating corrupt metadata
+/// errors.
+pub fn try_select_scan_access_with_limit<'a>(
+  meta: &'a TableMeta,
+  probe: &IndexProbe<'_>,
+  limit: Option<u64>,
+) -> Result<Option<AccessChoice<'a>>> {
+  let pk_opt = try_primary_key_col_li(meta)?;
+  let mut facts_li: Vec<AccessEvalFacts<'a>> = Vec::new();
+  facts_li.push(pk_access_facts(meta, probe, limit, pk_opt));
+  for index in &meta.index_li {
+    if let Some(facts) = evaluate_index_facts(meta, index, probe, limit)?
+      && facts.is_match()
+    {
+      facts_li.push(facts.into_access_facts());
+    }
+  }
+  Ok(choose_best_facts(&facts_li).map(AccessEvalFacts::into_choice))
+}
+
+fn pk_access_facts<'a>(
+  meta: &'a TableMeta,
+  probe: &IndexProbe<'_>,
+  limit: Option<u64>,
+  pk_opt: Option<&'a [ColId]>,
+) -> AccessEvalFacts<'a> {
+  let (source, pk_col_li, unique) = match pk_opt {
+    Some(pk_col_li) => (AccessSource::PrimaryKey, pk_col_li, true),
+    None => (AccessSource::TableScan, &[][..], false),
+  };
+  let pk_ordered = !pk_col_li.is_empty()
+    && pk_col_li.iter().all(|col_id| {
+      meta
+        .column(*col_id)
+        .is_some_and(|col| index_key_order_preserving(col.pg_type))
+    })
+    && if probe.sort_key_li.is_empty() {
+      index_orders(pk_col_li, probe.order_col_li, 0)
+    } else {
+      index_orders_rich(pk_col_li, probe.sort_key_li, 0)
+    };
+  AccessEvalFacts::new(
+    source,
+    evaluate_candidate(
+      meta,
+      probe,
+      limit,
+      CandidateSpec {
+        no_lookup_source: BoundSource::PRIMARY_KEY_PATH,
+        key_col_li: pk_col_li,
+        unique,
+        is_expr: false,
+        expr_class: None,
+        expr_match: None,
+        covering: true,
+        no_lookup: true,
+        ordered: pk_ordered,
+      },
+    ),
+  )
 }
 
 /// Selects the best candidate across the primary-key/table path and all usable
@@ -444,45 +600,17 @@ pub fn select_scan_access_with_limit<'a>(
   probe: &IndexProbe<'_>,
   limit: Option<u64>,
 ) -> Option<AccessChoice<'a>> {
+  let pk_opt = meta.pk_col_li().ok()?;
   let mut facts_li: Vec<AccessEvalFacts<'a>> = Vec::new();
-  let (source, pk_col_li, unique) = match primary_key_col_li(meta) {
-    Some(pk_col_li) => (AccessSource::PrimaryKey, pk_col_li, true),
-    None => (AccessSource::TableScan, &[][..], false),
-  };
-  let pk_ordered = !pk_col_li.is_empty()
-    && pk_col_li.iter().all(|col_id| {
-      meta
-        .column(*col_id)
-        .is_some_and(|col| index_key_order_preserving(col.pg_type))
-    })
-    && if probe.sort_key_li.is_empty() {
-      index_orders(pk_col_li, probe.order_col_li, 0)
-    } else {
-      index_orders_rich(pk_col_li, probe.sort_key_li, 0)
-    };
-  facts_li.push(AccessEvalFacts::new(
-    source,
-    evaluate_candidate(
-      meta,
-      probe,
-      limit,
-      CandidateSpec {
-        no_lookup_source: BoundSource::PRIMARY_KEY_PATH,
-        key_col_li: pk_col_li,
-        unique,
-        is_expr: false,
-        expr_class: None,
-        expr_match: None,
-        covering: true,
-        no_lookup: true,
-        ordered: pk_ordered,
-      },
-    ),
-  ));
+  facts_li.push(pk_access_facts(meta, probe, limit, pk_opt));
   for facts in meta
     .index_li
     .iter()
-    .filter_map(|index| evaluate_index_facts(meta, index, probe, limit))
+    .filter_map(|index| {
+      evaluate_index_facts(meta, index, probe, limit)
+        .ok()
+        .flatten()
+    })
     .filter(|facts| facts.is_match())
   {
     facts_li.push(facts.into_access_facts());
@@ -557,11 +685,11 @@ pub fn build_covering_scan_plan(req: &CoveringCheck<'_>) -> Option<CoveringScanP
   let mut need_include_pos_li: Vec<usize> = Vec::new();
   for (slot, &col_id) in req.projection_li.iter().enumerate() {
     if used_slot_li.is_some_and(|slot_li| !slot_li.contains(&slot)) {
-      let sql_type = req
-        .table
-        .column(col_id)
-        .map_or(SqlType::Unknown, |col| col.pg_type);
-      raw_li.push((col_id, sql_type, None));
+      let col = req.table.column(col_id)?;
+      if col.dropped {
+        return None;
+      }
+      raw_li.push((col_id, col.pg_type, None));
       continue;
     }
     let (sql_type, pos, is_key) = covering_source(req.table, req.index, col_id)?;

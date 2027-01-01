@@ -10,10 +10,10 @@ mod driver;
 mod fault;
 
 use core::{
-  alloc::{GlobalAlloc, Layout, System},
+  alloc::{GlobalAlloc, Layout},
   cell::Cell,
 };
-use std::{path::Path, rc::Rc};
+use std::{alloc::System, path::Path, rc::Rc};
 
 use common::mk_key;
 use driver::ReclaimTrackDriver;
@@ -100,8 +100,6 @@ static GLOBAL_ALLOC: CountAlloc = CountAlloc;
 struct AllocStats {
   alloc_cnt: usize,
   alloc_byte: usize,
-  dealloc_byte: usize,
-  max_alloc_byte: usize,
 }
 
 fn alloc_in<T>(body: impl FnOnce() -> T) -> (T, AllocStats) {
@@ -117,8 +115,6 @@ fn alloc_in<T>(body: impl FnOnce() -> T) -> (T, AllocStats) {
     AllocStats {
       alloc_cnt: ALLOC_CNT.with(Cell::get),
       alloc_byte: ALLOC_BYTE.with(Cell::get),
-      dealloc_byte: DEALLOC_BYTE.with(Cell::get),
-      max_alloc_byte: MAX_ALLOC_BYTE.with(Cell::get),
     },
   )
 }
@@ -564,8 +560,8 @@ fn pf2_05_batch_scratch_and_stage_buf_stay_bounded_across_cycles() -> Result<(),
     )
     .await
     .map_err(|e| format!("open stage: {e}"))?;
-    let small = vec![0x11_u8; 64];
-    let huge = vec![0x22_u8; 192 * 1024];
+    let small = [0x11_u8; 64];
+    let huge = vec![0x22_u8; 192 * 1024].into_boxed_slice();
     // Pre-grow MockInode capacity above 1 MiB via direct write without touching stage_buf.
     cache
       .put(b"warm-direct", &vec![0x33_u8; 600 * 1024])

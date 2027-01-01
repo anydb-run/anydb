@@ -23,7 +23,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
   }
 
   /// Advances one streaming role or `pg_authid` scan using precomputed `org_li`.
-  pub(in crate::scan) fn step_role(&self, mut cursor: RoleCursor) -> (Option<Row>, State) {
+  pub(in crate::scan) fn step_role(&self, mut cursor: RoleCursor) -> Result<(Option<Row>, State)> {
     while let Some(&org) = cursor.org_li.get(cursor.org_index) {
       if cursor.index == 0 && self.spec.name == "pg_group" {
         cursor.member_map.clear();
@@ -48,22 +48,22 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
       };
       if let Some(role) = role {
         cursor.index += 1;
-        if let Some(row) = role_row_for(self.source, self.spec.name, role, &cursor.member_map) {
-          return (Some(row), State::Role(Box::new(cursor)));
+        if let Some(row) = role_row_for(self.source, self.spec.name, role, &cursor.member_map)? {
+          return Ok((Some(row), State::Role(Box::new(cursor))));
         }
         continue;
       }
       cursor.org_index += 1;
       cursor.index = 0;
     }
-    (None, State::Done)
+    Ok((None, State::Done))
   }
 
   /// Advances one streaming `pg_db_role_setting` scan using precomputed org lists.
   pub(in crate::scan) fn step_db_role_setting(
     &self,
     mut cursor: DbRoleSettingCursor,
-  ) -> (Option<Row>, State) {
+  ) -> Result<(Option<Row>, State)> {
     if !cursor.in_roles {
       loop {
         let Some(&org) = cursor.db_org_li.get(cursor.org_index) else {
@@ -80,9 +80,9 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
             let row = vec![
               datum::oid(db.pg_oid),
               datum::oid(0),
-              composite_row::name_array(&setting_li),
+              composite_row::name_array(&setting_li)?,
             ];
-            return (Some(row), State::DbRoleSetting(Box::new(cursor)));
+            return Ok((Some(row), State::DbRoleSetting(Box::new(cursor))));
           }
           continue;
         }
@@ -92,14 +92,14 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
     }
     loop {
       let Some(&org) = cursor.role_org_li.get(cursor.org_index) else {
-        return (None, State::Done);
+        return Ok((None, State::Done));
       };
       if let Some(role) = self.source.role_li(org).get(cursor.index) {
         if cursor.setting_index == 0 {
           cursor.setting_index = 1;
-          if let Some(config) = role_global_config(self.source, role) {
+          if let Some(config) = role_global_config(self.source, role)? {
             let row = vec![datum::oid(0), datum::oid(role.pg_oid), config];
-            return (Some(row), State::DbRoleSetting(Box::new(cursor)));
+            return Ok((Some(row), State::DbRoleSetting(Box::new(cursor))));
           }
         }
         if let Some(config) = self.source.role_config(org, role.role_id) {
@@ -111,9 +111,9 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
               let row = vec![
                 datum::oid(db.pg_oid),
                 datum::oid(role.pg_oid),
-                composite_row::name_array(item_li),
+                composite_row::name_array(item_li)?,
               ];
-              return (Some(row), State::DbRoleSetting(Box::new(cursor)));
+              return Ok((Some(row), State::DbRoleSetting(Box::new(cursor))));
             }
           }
         }

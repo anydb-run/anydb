@@ -434,7 +434,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   }
 }
 
-impl<B: ObjStore + Clone, M: ObjStore + Clone> ObjStore for PoolCluster<B, M> {
+impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> ObjStore for PoolCluster<B, M> {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
     Box::pin(self.put_tiered(key, data, cond))
       .await

@@ -15,6 +15,7 @@ use super::{
   selectivity::{estimate_join_on_selectivity, estimate_pred_selectivity, plan_child_li},
 };
 use crate::{
+  Error, Result,
   catalog::StatsCatalogSpi,
   ir::{PlanId, PlanNode, PlanRef},
   opt::{
@@ -45,7 +46,33 @@ struct CostEstimator<'a, S: StatsCatalogSpi + ?Sized> {
   join_kind_map: Option<&'a HashMap<PlanId, JoinKindPlan>>,
   memo: HashMap<PlanId, PlanCost>,
   visiting: HashSet<PlanId>,
-  src_memo: HashMap<PlanId, Vec<ColSource>>,
+  src_memo: HashMap<PlanId, Option<Vec<ColSource>>>,
+}
+
+/// Estimates `PlanCost` for every node reachable in `plan` using `stats`,
+/// propagating out-of-bounds IR range errors.
+pub fn try_estimate_plan_cost<S: StatsCatalogSpi + ?Sized>(
+  plan: &PlanRef<'_>,
+  _root: PlanId,
+  stats: &S,
+  join_kind_map: Option<&HashMap<PlanId, JoinKindPlan>>,
+) -> Result<HashMap<PlanId, PlanCost>> {
+  let mut est = CostEstimator {
+    plan,
+    stats,
+    join_kind_map,
+    memo: HashMap::new(),
+    visiting: HashSet::new(),
+    src_memo: HashMap::new(),
+  };
+  for index in 0..plan.node_li.len() {
+    if let Ok(raw) = u32::try_from(index) {
+      let id = PlanId(raw);
+      try_populate_col_source_li(plan, id, &mut est.src_memo)?;
+      let _ = est.node_cost(id);
+    }
+  }
+  Ok(est.memo)
 }
 
 /// Estimates `PlanCost` for every node reachable in `plan` using `stats`.
@@ -139,10 +166,12 @@ impl<S: StatsCatalogSpi + ?Sized> CostEstimator<'_, S> {
           let base = self.stats.table_row_cnt(scan.table_id);
           let rows = match scan.filter {
             None => base,
-            Some(pred) => {
-              let src_li = col_source_slice(self.plan, id, &mut self.src_memo);
-              (base * estimate_pred_selectivity(self.plan, pred, src_li, self.stats)).max(1.0)
-            }
+            Some(pred) => match col_source_slice(self.plan, id, &mut self.src_memo) {
+              Some(src_li) => {
+                (base * estimate_pred_selectivity(self.plan, pred, src_li, self.stats)).max(1.0)
+              }
+              None => base,
+            },
           };
           let width = f64::from(scan.col_li.end.saturating_sub(scan.col_li.start).max(1)) * 8.0;
           let io = (base * width / 16_384.0).max(1.0);
@@ -154,10 +183,12 @@ impl<S: StatsCatalogSpi + ?Sized> CostEstimator<'_, S> {
         let base = self.stats.table_row_cnt(scan.table_id);
         let rows = match scan.filter {
           None => (base * DEFAULT_POINT_SELECTIVITY).max(1.0),
-          Some(pred) => {
-            let src_li = col_source_slice(self.plan, id, &mut self.src_memo);
-            (base * estimate_pred_selectivity(self.plan, pred, src_li, self.stats)).max(1.0)
-          }
+          Some(pred) => match col_source_slice(self.plan, id, &mut self.src_memo) {
+            Some(src_li) => {
+              (base * estimate_pred_selectivity(self.plan, pred, src_li, self.stats)).max(1.0)
+            }
+            None => base,
+          },
         };
         let width = f64::from(scan.col_li.end.saturating_sub(scan.col_li.start).max(1)) * 8.0;
         let idx_io = (rows * 16.0 / 16_384.0).max(1.0);
@@ -176,8 +207,10 @@ impl<S: StatsCatalogSpi + ?Sized> CostEstimator<'_, S> {
       }
       PlanNode::ViewScan(view) => {
         let rows = if view.filter.is_some() {
-          let src_li = col_source_slice(self.plan, id, &mut self.src_memo);
-          fallback_scan_rows(self.plan, view.filter, src_li, self.stats)
+          match col_source_slice(self.plan, id, &mut self.src_memo) {
+            Some(src_li) => fallback_scan_rows(self.plan, view.filter, src_li, self.stats),
+            None => DEFAULT_ROW_CNT,
+          }
         } else {
           DEFAULT_ROW_CNT
         };
@@ -191,8 +224,10 @@ impl<S: StatsCatalogSpi + ?Sized> CostEstimator<'_, S> {
       }
       PlanNode::SysViewScan(view) => {
         let rows = if view.filter.is_some() {
-          let src_li = col_source_slice(self.plan, id, &mut self.src_memo);
-          fallback_scan_rows(self.plan, view.filter, src_li, self.stats)
+          match col_source_slice(self.plan, id, &mut self.src_memo) {
+            Some(src_li) => fallback_scan_rows(self.plan, view.filter, src_li, self.stats),
+            None => DEFAULT_ROW_CNT,
+          }
         } else {
           DEFAULT_ROW_CNT
         };
@@ -212,8 +247,10 @@ impl<S: StatsCatalogSpi + ?Sized> CostEstimator<'_, S> {
         f64::from(tf.col_len.max(1)) * 8.0,
       ),
       PlanNode::Filter { input, pred } => {
-        let src_li = col_source_slice(self.plan, *input, &mut self.src_memo);
-        let sel = estimate_pred_selectivity(self.plan, *pred, src_li, self.stats);
+        let sel = match col_source_slice(self.plan, *input, &mut self.src_memo) {
+          Some(src_li) => estimate_pred_selectivity(self.plan, *pred, src_li, self.stats),
+          None => 1.0,
+        };
         let rows = (child_row * sel).max(1.0);
         (rows, rows.mul_add(0.01, 0.1), 0.0, 0.0, 8.0)
       }
@@ -228,14 +265,15 @@ impl<S: StatsCatalogSpi + ?Sized> CostEstimator<'_, S> {
         let groups = agg.group_li.end.saturating_sub(agg.group_li.start);
         let rows = if groups == 0 {
           1.0
-        } else {
-          let src_li = col_source_slice(self.plan, agg.input, &mut self.src_memo);
+        } else if let Some(src_li) = col_source_slice(self.plan, agg.input, &mut self.src_memo) {
           let group_slice = self
             .plan
             .expr_ref_li
             .get(range_usize(agg.group_li.clone()))
             .unwrap_or(&[]);
           estimate_group_expr_rows(self.plan, child_row, group_slice, src_li, self.stats)
+        } else {
+          child_row
         };
         (rows, rows.mul_add(0.01, 0.1), 0.0, 0.0, 8.0)
       }
@@ -251,41 +289,46 @@ impl<S: StatsCatalogSpi + ?Sized> CostEstimator<'_, S> {
         (rows, rows.mul_add(0.01, 0.1), 0.0, 0.0, 8.0)
       }
       PlanNode::Distinct { input, on_li } => {
-        let src_li = col_source_slice(self.plan, *input, &mut self.src_memo);
-        let rows = if on_li.start == on_li.end {
-          // Plain `DISTINCT` deduplicates the full input row.
-          if src_li.is_empty() {
-            child_row.max(1.0)
+        let rows = if let Some(src_li) = col_source_slice(self.plan, *input, &mut self.src_memo) {
+          if on_li.start == on_li.end {
+            // Plain `DISTINCT` deduplicates the full input row.
+            if src_li.is_empty() {
+              child_row.max(1.0)
+            } else {
+              estimate_group_slots(child_row, 0..src_li.len(), src_li, self.stats)
+                .unwrap_or_else(|| child_row.max(1.0))
+            }
           } else {
-            estimate_group_slots(child_row, 0..src_li.len(), src_li, self.stats)
-              .unwrap_or_else(|| child_row.max(1.0))
+            let on_slice = self
+              .plan
+              .expr_ref_li
+              .get(range_usize(on_li.clone()))
+              .unwrap_or(&[]);
+            estimate_group_expr_rows(self.plan, child_row, on_slice, src_li, self.stats)
           }
         } else {
-          let on_slice = self
-            .plan
-            .expr_ref_li
-            .get(range_usize(on_li.clone()))
-            .unwrap_or(&[]);
-          estimate_group_expr_rows(self.plan, child_row, on_slice, src_li, self.stats)
+          child_row.max(1.0)
         };
         (rows, rows.mul_add(0.01, 0.1), 0.0, 0.0, 8.0)
       }
       PlanNode::Join(join) => {
         let left_rows = self.node_cost(join.left).row_cnt.max(1.0);
         let right_rows = self.node_cost(join.right).row_cnt.max(1.0);
-        populate_col_source_li(self.plan, join.left, &mut self.src_memo);
-        populate_col_source_li(self.plan, join.right, &mut self.src_memo);
-        let left_src_li = self
-          .src_memo
-          .get(&join.left)
-          .map_or([].as_slice(), Vec::as_slice);
-        let right_src_li = self
-          .src_memo
-          .get(&join.right)
-          .map_or([].as_slice(), Vec::as_slice);
-        let sel = join.on.map_or(1.0, |on| {
-          estimate_join_on_selectivity(self.plan, on, left_src_li, right_src_li, self.stats)
-        });
+        let left_ok = try_populate_col_source_li(self.plan, join.left, &mut self.src_memo).is_ok();
+        let right_ok =
+          try_populate_col_source_li(self.plan, join.right, &mut self.src_memo).is_ok();
+        let left_src_li = left_ok
+          .then(|| self.src_memo.get(&join.left).and_then(Option::as_deref))
+          .flatten();
+        let right_src_li = right_ok
+          .then(|| self.src_memo.get(&join.right).and_then(Option::as_deref))
+          .flatten();
+        let sel = match (join.on, left_src_li, right_src_li) {
+          (Some(on), Some(l_src), Some(r_src)) => {
+            estimate_join_on_selectivity(self.plan, on, l_src, r_src, self.stats)
+          }
+          _ => 1.0,
+        };
         let base_rows = (left_rows * right_rows * sel).max(1.0);
         let rows = match join.kind {
           JoinKind::Inner | JoinKind::Cross => base_rows,
@@ -299,9 +342,8 @@ impl<S: StatsCatalogSpi + ?Sized> CostEstimator<'_, S> {
           .join_kind_map
           .and_then(|map| map.get(&id).copied())
           .unwrap_or_else(|| {
-            if join
-              .on
-              .is_some_and(|on| has_equi_conjunct(self.plan, on, left_src_li.len()))
+            if let (Some(on), Some(l_src)) = (join.on, left_src_li)
+              && has_equi_conjunct(self.plan, on, l_src.len())
             {
               JoinKindPlan::HashJoin
             } else {
@@ -465,138 +507,172 @@ pub(super) fn estimate_group_cnt<S: StatsCatalogSpi + ?Sized>(
   estimate_group_slots(child_rows, group_slot_li.iter().copied(), src_li, stats)
 }
 
-fn populate_col_source_li(
+fn try_populate_col_source_li(
   plan: &PlanRef<'_>,
   id: PlanId,
-  memo: &mut HashMap<PlanId, Vec<ColSource>>,
-) {
-  if memo.contains_key(&id) {
-    return;
+  memo: &mut HashMap<PlanId, Option<Vec<ColSource>>>,
+) -> Result<()> {
+  if let Some(entry) = memo.get(&id) {
+    return match entry {
+      Some(_) => Ok(()),
+      None => Err(Error::InvalidPlan("out-of-bounds plan IR range")),
+    };
   }
   // Insert placeholder before recursing so recursive CTE cycles stay finite.
-  memo.insert(id, Vec::new());
-  let out = match plan.node(id) {
-    Some(PlanNode::Scan(scan)) => {
-      let mut li: Vec<ColSource> = plan
+  memo.insert(id, Some(Vec::new()));
+  match build_col_source_li(plan, id, memo) {
+    Ok(out) => {
+      memo.insert(id, Some(out));
+      Ok(())
+    }
+    Err(err) => {
+      memo.insert(id, None);
+      Err(err)
+    }
+  }
+}
+
+fn build_col_source_li(
+  plan: &PlanRef<'_>,
+  id: PlanId,
+  memo: &mut HashMap<PlanId, Option<Vec<ColSource>>>,
+) -> Result<Vec<ColSource>> {
+  let Some(node) = plan.node(id) else {
+    return Err(Error::InvalidPlan("missing plan node"));
+  };
+  match node {
+    PlanNode::Scan(scan) => {
+      let slice = plan
         .col_ref_li
         .get(range_usize(scan.col_li.clone()))
-        .map(|slice| {
-          slice
-            .iter()
-            .map(|&cid| Some((scan.table_id, cid)))
-            .collect()
-        })
-        .unwrap_or_default();
+        .ok_or(Error::InvalidPlan("scan col_li out of bounds"))?;
+      let mut li: Vec<ColSource> = slice
+        .iter()
+        .map(|&cid| Some((scan.table_id, cid)))
+        .collect();
       li.resize(li.len() + scan.sys_col_li.len(), None);
-      li
+      Ok(li)
     }
-    Some(PlanNode::IndexScan(scan)) => {
-      let mut li: Vec<ColSource> = plan
+    PlanNode::IndexScan(scan) => {
+      let slice = plan
         .col_ref_li
         .get(range_usize(scan.col_li.clone()))
-        .map(|slice| {
-          slice
-            .iter()
-            .map(|&cid| Some((scan.table_id, cid)))
-            .collect()
-        })
-        .unwrap_or_default();
+        .ok_or(Error::InvalidPlan("index scan col_li out of bounds"))?;
+      let mut li: Vec<ColSource> = slice
+        .iter()
+        .map(|&cid| Some((scan.table_id, cid)))
+        .collect();
       li.resize(li.len() + scan.sys_col_li.len(), None);
-      li
+      Ok(li)
     }
-    Some(PlanNode::Values(v)) => vec![None; v.col_len as usize],
-    Some(PlanNode::TableFunc(tf)) => vec![None; tf.col_len as usize],
-    Some(
-      PlanNode::Filter { input, .. }
-      | PlanNode::Sort { input, .. }
-      | PlanNode::Limit { input, .. }
-      | PlanNode::Distinct { input, .. }
-      | PlanNode::Lateral { input, .. }
-      | PlanNode::CteRef(input),
-    ) => {
-      populate_col_source_li(plan, *input, memo);
-      memo.get(input).cloned().unwrap_or_default()
+    PlanNode::Values(v) => Ok(vec![None; v.col_len as usize]),
+    PlanNode::TableFunc(tf) => Ok(vec![None; tf.col_len as usize]),
+    PlanNode::Filter { input, .. }
+    | PlanNode::Sort { input, .. }
+    | PlanNode::Limit { input, .. }
+    | PlanNode::Distinct { input, .. }
+    | PlanNode::Lateral { input, .. }
+    | PlanNode::CteRef(input) => {
+      try_populate_col_source_li(plan, *input, memo)?;
+      Ok(memo.get(input).and_then(Option::clone).unwrap_or_default())
     }
-    Some(PlanNode::Project { input, item_li }) => {
-      populate_col_source_li(plan, *input, memo);
-      let in_li = memo.get(input).map_or([].as_slice(), Vec::as_slice);
-      plan
+    PlanNode::Project { input, item_li } => {
+      try_populate_col_source_li(plan, *input, memo)?;
+      let in_li = memo.get(input).and_then(Option::as_deref).unwrap_or(&[]);
+      let slice = plan
         .project_item_li
         .get(range_usize(item_li.clone()))
-        .map(|slice| {
-          slice
-            .iter()
-            .map(|item| match plan.expr.node(item.expr) {
-              Some(ExprNode::Column(slot)) => in_li.get(*slot as usize).copied().flatten(),
-              _ => None,
-            })
-            .collect()
-        })
-        .unwrap_or_default()
+        .ok_or(Error::InvalidPlan("project item_li out of bounds"))?;
+      Ok(
+        slice
+          .iter()
+          .map(|item| match plan.expr.node(item.expr) {
+            Some(ExprNode::Column(slot)) => in_li.get(*slot as usize).copied().flatten(),
+            _ => None,
+          })
+          .collect(),
+      )
     }
-    Some(PlanNode::Aggregate(agg)) => {
-      populate_col_source_li(plan, agg.input, memo);
-      let in_li = memo.get(&agg.input).map_or([].as_slice(), Vec::as_slice);
-      let mut out = plan
+    PlanNode::Aggregate(agg) => {
+      try_populate_col_source_li(plan, agg.input, memo)?;
+      let in_li = memo
+        .get(&agg.input)
+        .and_then(Option::as_deref)
+        .unwrap_or(&[]);
+      let group_slice = plan
         .expr_ref_li
         .get(range_usize(agg.group_li.clone()))
-        .map(|slice| {
-          slice
-            .iter()
-            .map(|&expr| match plan.expr.node(expr) {
-              Some(ExprNode::Column(slot)) => in_li.get(*slot as usize).copied().flatten(),
-              _ => None,
-            })
-            .collect::<Vec<ColSource>>()
+        .ok_or(Error::InvalidPlan("aggregate group_li out of bounds"))?;
+      let agg_slice = plan
+        .agg_ref_li
+        .get(range_usize(agg.agg_li.clone()))
+        .ok_or(Error::InvalidPlan("aggregate agg_li out of bounds"))?;
+      let mut out: Vec<ColSource> = group_slice
+        .iter()
+        .map(|&expr| match plan.expr.node(expr) {
+          Some(ExprNode::Column(slot)) => in_li.get(*slot as usize).copied().flatten(),
+          _ => None,
         })
-        .unwrap_or_default();
-      let agg_cnt = agg.agg_li.end.saturating_sub(agg.agg_li.start) as usize;
-      out.resize(out.len() + agg_cnt, None);
-      out
+        .collect();
+      out.resize(out.len() + agg_slice.len(), None);
+      Ok(out)
     }
-    Some(PlanNode::Join(join)) => {
-      populate_col_source_li(plan, join.left, memo);
+    PlanNode::Join(join) => {
+      try_populate_col_source_li(plan, join.left, memo)?;
       match join.kind {
-        JoinKind::Semi | JoinKind::AntiSemi => memo.get(&join.left).cloned().unwrap_or_default(),
+        JoinKind::Semi | JoinKind::AntiSemi => Ok(
+          memo
+            .get(&join.left)
+            .and_then(Option::clone)
+            .unwrap_or_default(),
+        ),
         JoinKind::LeftOuterSemi | JoinKind::AntiLeftOuterSemi => {
-          let mut left = memo.get(&join.left).cloned().unwrap_or_default();
+          let mut left = memo
+            .get(&join.left)
+            .and_then(Option::clone)
+            .unwrap_or_default();
           left.push(None);
-          left
+          Ok(left)
         }
         _ => {
-          populate_col_source_li(plan, join.right, memo);
-          let left_li = memo.get(&join.left).map_or([].as_slice(), Vec::as_slice);
-          let right_li = memo.get(&join.right).map_or([].as_slice(), Vec::as_slice);
+          try_populate_col_source_li(plan, join.right, memo)?;
+          let left_li = memo
+            .get(&join.left)
+            .and_then(Option::as_deref)
+            .unwrap_or(&[]);
+          let right_li = memo
+            .get(&join.right)
+            .and_then(Option::as_deref)
+            .unwrap_or(&[]);
           let mut out = Vec::with_capacity(left_li.len() + right_li.len());
           out.extend_from_slice(left_li);
           out.extend_from_slice(right_li);
-          out
+          Ok(out)
         }
       }
     }
-    Some(PlanNode::SetOp { left, .. }) => {
-      populate_col_source_li(plan, *left, memo);
-      memo.get(left).cloned().unwrap_or_default()
+    PlanNode::SetOp { left, .. } => {
+      try_populate_col_source_li(plan, *left, memo)?;
+      Ok(memo.get(left).and_then(Option::clone).unwrap_or_default())
     }
-    _ => Vec::new(),
-  };
-  memo.insert(id, out);
+    _ => Ok(Vec::new()),
+  }
 }
 
 fn col_source_slice<'m>(
   plan: &PlanRef<'_>,
   id: PlanId,
-  memo: &'m mut HashMap<PlanId, Vec<ColSource>>,
-) -> &'m [ColSource] {
-  populate_col_source_li(plan, id, memo);
-  memo.get(&id).map_or([].as_slice(), Vec::as_slice)
+  memo: &'m mut HashMap<PlanId, Option<Vec<ColSource>>>,
+) -> Option<&'m [ColSource]> {
+  try_populate_col_source_li(plan, id, memo).ok()?;
+  memo.get(&id).and_then(Option::as_deref)
 }
 
 /// Resolves the provenance `(TableId, ColId)` of every output slot of `id`.
 pub(super) fn col_source_li(
   plan: &PlanRef<'_>,
   id: PlanId,
-  memo: &mut HashMap<PlanId, Vec<ColSource>>,
-) -> Vec<ColSource> {
-  col_source_slice(plan, id, memo).to_vec()
+  memo: &mut HashMap<PlanId, Option<Vec<ColSource>>>,
+) -> Option<Vec<ColSource>> {
+  col_source_slice(plan, id, memo).map(<[ColSource]>::to_vec)
 }

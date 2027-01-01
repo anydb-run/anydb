@@ -30,6 +30,7 @@ pub(super) struct Slot {
   off: u32,
   len_and_rid: u32,
   epoch_lo: u32,
+  hits: u8,
 }
 
 const _: () = assert!(size_of::<Slot>() <= 16);
@@ -44,6 +45,7 @@ impl Slot {
       off,
       len_and_rid: (frame_len as u32) | (region_id << 22),
       epoch_lo: epoch as u32,
+      hits: 0,
     })
   }
 
@@ -65,6 +67,23 @@ impl Slot {
   #[inline]
   pub(super) const fn epoch_lo(self) -> u32 {
     self.epoch_lo
+  }
+
+  #[inline]
+  pub(super) const fn hits(self) -> u8 {
+    self.hits
+  }
+
+  #[inline]
+  pub(super) fn bump_hit(&mut self) {
+    self.hits = self.hits.saturating_add(1);
+  }
+
+  #[inline]
+  pub(super) const fn same_entry(self, other: Self) -> bool {
+    self.region_id() == other.region_id()
+      && self.epoch_lo() == other.epoch_lo()
+      && self.off() == other.off()
   }
 }
 
@@ -101,6 +120,11 @@ pub(super) struct InflightDirect {
   pub(super) removed: bool,
 }
 
+pub(super) struct InflightReinsert {
+  pub(super) kh: KeyHash,
+  pub(super) removed: bool,
+}
+
 pub(super) struct CacheState<D: FsExtDriver> {
   pub(super) region_li: Vec<RegionMeta<D>>,
   pub(super) index: HashMap<KeyHash, Slot>,
@@ -111,6 +135,8 @@ pub(super) struct CacheState<D: FsExtDriver> {
   pub(super) total_live_entries: u64,
   pub(super) evicted_region_cnt: u64,
   pub(super) evicted_entry_cnt: u64,
+  pub(super) reinserted_entry_cnt: u64,
+  pub(super) reinserted_bytes: u64,
   pub(super) recover_corrupt_region_cnt: u64,
   pub(super) last_recover_peak_bytes: usize,
   pub(super) stage_base_off: u64,
@@ -118,8 +144,10 @@ pub(super) struct CacheState<D: FsExtDriver> {
   pub(super) stage_entry_cnt: u32,
   pub(super) dirty_stage: bool,
   pub(super) flushing_stage: bool,
+  pub(super) reclaiming: bool,
   pub(super) active_tainted: bool,
   pub(super) inflight_direct: Vec<InflightDirect>,
+  pub(super) reinsert_inflight: Vec<InflightReinsert>,
   pub(super) unconfirmed_direct: Vec<(KeyHash, usize, u64)>,
   pub(super) pending_tombstones: VecDeque<Box<[u8]>>,
   pub(super) direct_active: bool,
@@ -131,17 +159,56 @@ impl<D: FsExtDriver> CacheState<D> {
     self.region_li.iter().all(|meta| meta.quarantined)
   }
 
-  #[inline]
-  pub(super) fn next_writable_region(&self) -> Option<usize> {
+  pub(super) fn next_writable_region(&self, align: usize, invalid_ratio_pct: u8) -> Option<usize> {
     let cnt = self.region_li.len();
-    (1..=cnt)
-      .map(|step| (self.active_id + step) % cnt)
-      .find(|&rid| {
-        self
-          .region_li
-          .get(rid)
-          .is_some_and(|meta| !meta.quarantined)
-      })
+    let threshold = u128::from(invalid_ratio_pct);
+    let align_u64 = align as u64;
+    let mut fallback: Option<usize> = None;
+    let mut best_rid: Option<usize> = None;
+    let mut best_invalid = 0_u128;
+    let mut best_written = 1_u128;
+
+    for step in 1..cnt {
+      let rid = (self.active_id + step) % cnt;
+      let Some(meta) = self.region_li.get(rid) else {
+        continue;
+      };
+      if meta.quarantined {
+        continue;
+      }
+      if fallback.is_none() {
+        fallback = Some(rid);
+      }
+      let (invalid, written) = if meta.epoch == 0 || meta.write_off <= align_u64 {
+        (1_u128, 1_u128)
+      } else {
+        let written = meta.write_off.saturating_sub(align_u64);
+        let invalid = written.saturating_sub(meta.live_bytes);
+        (u128::from(invalid), u128::from(written))
+      };
+      if invalid.saturating_mul(100) < written.saturating_mul(threshold) {
+        continue;
+      }
+      if best_rid.is_none()
+        || invalid.saturating_mul(best_written) > best_invalid.saturating_mul(written)
+      {
+        best_rid = Some(rid);
+        best_invalid = invalid;
+        best_written = written;
+      }
+    }
+
+    if let Some(rid) = best_rid {
+      return Some(rid);
+    }
+    if let Some(rid) = fallback {
+      return Some(rid);
+    }
+    self
+      .region_li
+      .get(self.active_id)
+      .filter(|meta| !meta.quarantined)
+      .map(|_| self.active_id)
   }
 
   #[inline]
@@ -188,11 +255,21 @@ impl<D: FsExtDriver> CacheState<D> {
     }
   }
 
+  pub(super) fn bump_hit_if_same(&mut self, kh: KeyHash, expected: Slot) {
+    if let Some(cur) = self.index.get_mut(&kh)
+      && cur.same_entry(expected)
+    {
+      let rid = cur.region_id();
+      let epoch = self.region_li[rid].epoch;
+      if epoch != 0 && (epoch as u32) == cur.epoch_lo() {
+        cur.bump_hit();
+      }
+    }
+  }
+
   pub(super) fn remove_if_same(&mut self, kh: KeyHash, expected: Slot) {
     if let Some(&cur) = self.index.get(&kh)
-      && cur.region_id() == expected.region_id()
-      && cur.epoch_lo() == expected.epoch_lo()
-      && cur.off() == expected.off()
+      && cur.same_entry(expected)
     {
       self.remove_live(kh);
     }
@@ -200,13 +277,47 @@ impl<D: FsExtDriver> CacheState<D> {
 
   pub(super) fn evict_stale_if_same(&mut self, kh: KeyHash, expected: Slot) {
     if let Some(&cur) = self.index.get(&kh)
-      && cur.region_id() == expected.region_id()
-      && cur.epoch_lo() == expected.epoch_lo()
-      && cur.off() == expected.off()
+      && cur.same_entry(expected)
       && !self.is_slot_live(cur)
     {
       self.index.remove(&kh);
     }
+  }
+
+  pub(super) fn invalidate_region_for_reclaim(
+    &mut self,
+    region_id: usize,
+    new_gen: u64,
+    align: usize,
+    deferred_evict_cnt: u64,
+  ) {
+    let meta = &mut self.region_li[region_id];
+    if meta.epoch > 0 {
+      self.total_live_bytes = self.total_live_bytes.saturating_sub(meta.live_bytes);
+      self.total_live_entries = self.total_live_entries.saturating_sub(meta.live_entries);
+      self.evicted_entry_cnt = self
+        .evicted_entry_cnt
+        .saturating_add(meta.live_entries.saturating_sub(deferred_evict_cnt));
+      self.evicted_region_cnt = self.evicted_region_cnt.saturating_add(1);
+    }
+    let quarantined = meta.quarantined;
+    let existing = meta.file.take();
+    *meta = RegionMeta {
+      file: existing,
+      quarantined,
+      ..RegionMeta::empty(align as u64)
+    };
+    if region_id == self.active_id {
+      self.active_tainted = true;
+      self.stage_base_off = align as u64;
+      self.stage_buf.clear();
+      self.stage_entry_cnt = 0;
+      self.dirty_stage = false;
+    }
+    self.purge_before_epoch_wrap(region_id, new_gen);
+    self
+      .unconfirmed_direct
+      .retain(|&(_, rid, _)| rid != region_id);
   }
 
   pub(super) fn purge_before_epoch_wrap(&mut self, reclaiming_rid: usize, new_gen: u64) {
@@ -247,6 +358,7 @@ impl<D: FsExtDriver> CacheState<D> {
     }
     if self.flushing_stage
       || self.active_tainted
+      || self.reclaiming
       || self.region_li[self.active_id].recover_quarantined
     {
       self.pending_tombstones.push_back(Box::from(key));

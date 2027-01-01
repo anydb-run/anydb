@@ -4,7 +4,7 @@
 use anydb_base::{ColId, Error as BaseError, TimeoutBudget, TimeoutKind, hlc_to_tso_u64};
 use anydb_catalog::IndexMeta;
 use anydb_index::{
-  Error as IndexError, IndexEntry, IndexSpec, KvMutation, Maintainer, Row, write_reorg_batch_txn,
+  Error as IndexError, IndexSpec, KvMutation, Maintainer, Row, write_reorg_batch_txn,
 };
 use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn};
 use anydb_spi_type::{DeadlineMs, KeyspaceId};
@@ -561,22 +561,20 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
       return Ok(Vec::new());
     }
     let mut handle_li = Vec::with_capacity(chunk.len());
+    let mut key_li = Vec::with_capacity(chunk.len());
     for mutation in chunk {
       let Some(value) = mutation.value.as_deref() else {
         return Err(Error::InvalidTable(
           "backfill produced a delete mutation for a put-only path",
         ));
       };
-      let entry = IndexEntry {
-        key: mutation.key.clone(),
-        value: value.to_vec(),
-      };
-      handle_li.push(ctx.spec.decode(&entry)?.handle);
+      let handle = ctx
+        .spec
+        .decode_handle_ref(&mutation.key, value)?
+        .to_owned_handle();
+      key_li.push(ctx.store.row_key(&handle));
+      handle_li.push(handle);
     }
-    let key_li: Vec<Vec<u8>> = handle_li
-      .iter()
-      .map(|handle| ctx.store.row_key(handle))
-      .collect();
     let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
     let keyspace_id = self.keyspace().id();
     let raw_li = txn.batch_get(&key_ref_li, deadline).await?;

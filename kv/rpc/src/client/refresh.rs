@@ -3,13 +3,14 @@
 use core::{
   cell::{Cell, RefCell},
   future::{Future, poll_fn},
+  pin::pin,
   task::{Poll, Waker},
 };
 use std::{collections::VecDeque, rc::Rc};
 
 use anydb_cluster_topo::{TopoDelta, TopoSnapshot};
 use anydb_spi_type::ShardId;
-use hio_exec::{Deadline, timeout_at, try_now_ns};
+use hio_exec::{Deadline, sleep_until, try_now_ns};
 use hio_rpc::CallBudget;
 use ihash::HashMap;
 
@@ -295,10 +296,7 @@ impl TopoRefreshHub {
       Poll::Pending
     });
 
-    match timeout_at(Deadline::Ns(deadline_ns), wait_fut).await {
-      Ok(res) => res,
-      Err(_) => Err(KvRpcErr::Timeout),
-    }
+    timeout_at_deadline(deadline_ns, wait_fut).await?
   }
 }
 
@@ -324,13 +322,42 @@ pub(super) fn check_budget_deadline(deadline_ns: u64) -> Result<(), KvRpcErr> {
   Ok(())
 }
 
+/// Races `fut` against `Deadline::Ns(deadline_ns)`, checking the deadline first once armed.
+///
+/// Ready fast paths finish on the first poll without arming the timer wheel. Once `fut`
+/// suspends and arms the deadline timer, subsequent polls check `sleep` before polling `fut`
+/// so a co-fired operation never succeeds past an expired budget.
+pub(super) async fn timeout_at_deadline<T, F: Future<Output = T>>(
+  deadline_ns: u64,
+  fut: F,
+) -> Result<T, KvRpcErr> {
+  check_budget_deadline(deadline_ns)?;
+  let mut fut = pin!(fut);
+  let mut sleep = pin!(sleep_until(Deadline::Ns(deadline_ns)));
+  let mut armed = false;
+  poll_fn(|cx| {
+    if armed && sleep.as_mut().poll(cx).is_ready() {
+      return Poll::Ready(Err(KvRpcErr::Timeout));
+    }
+    if let Poll::Ready(val) = fut.as_mut().poll(cx) {
+      sleep.cancel();
+      return Poll::Ready(Ok(val));
+    }
+    if !armed {
+      if sleep.as_mut().poll(cx).is_ready() {
+        return Poll::Ready(Err(KvRpcErr::Timeout));
+      }
+      armed = true;
+    }
+    Poll::Pending
+  })
+  .await
+}
+
 pub(super) async fn run_with_budget<T, Fut: Future<Output = Result<T, KvRpcErr>>>(
   budget: CallBudget,
   fut: Fut,
 ) -> Result<T, KvRpcErr> {
   let deadline_ns = budget_deadline_ns(budget)?;
-  match timeout_at(Deadline::Ns(deadline_ns), fut).await {
-    Ok(res) => res,
-    Err(_) => Err(KvRpcErr::Timeout),
-  }
+  timeout_at_deadline(deadline_ns, fut).await?
 }

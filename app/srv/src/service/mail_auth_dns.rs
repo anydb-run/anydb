@@ -432,6 +432,10 @@ fn build_outbound_smtp_client<B: KvStore + Clone + 'static, O: ObjStore + 'stati
 ) -> Result<SmtpClient<hio::PlatDriver, BridgeOutboundSpi<B, O>>> {
   let mut dns_cfg = DnsCfg::new();
   load_system_cfg(&mut dns_cfg);
+  // `hio_dns::load_system_cfg` intentionally populates `FALLBACK_NAMESERVER`
+  // (`127.0.0.1:53`) when `/etc/resolv.conf` is absent or empty (e.g. Windows
+  // or sandboxed runs); keep the same fallback without `.unwrap()` when picking
+  // the single `SocketAddr` required by `SmtpClientCfg::new`.
   let dns_server = dns_cfg
     .nameserver_li
     .first()

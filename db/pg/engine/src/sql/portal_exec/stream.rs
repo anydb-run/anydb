@@ -76,12 +76,9 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         drop(stream);
         if explicit {
           self.txn.state = TransactionStatus::FailedTransaction;
-        } else {
-          self.discard_idle_txn(budget).await;
-        }
-        if explicit {
           return Err(diag);
         }
+        let diag = self.discard_idle_txn_with_primary(budget, diag).await;
         return self
           .finish_statement_locks(TimeoutBudget::empty(), Err(diag))
           .await
@@ -94,13 +91,15 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       let tag = match self.finish_portal_stream(stream).await {
         Ok(tag) => tag,
         Err(diag) => {
+          let err = self.abort_if_in_txn(Err(diag)).await;
           return self
-            .finish_statement_locks(TimeoutBudget::empty(), Err(diag))
+            .finish_statement_locks(TimeoutBudget::empty(), err)
             .await
             .map(|()| false);
         }
       };
-      self.finish_statement_locks(budget, Ok(())).await?;
+      let lock_res = self.finish_statement_locks(budget, Ok(())).await;
+      self.abort_if_in_txn(lock_res).await?;
       (tag, None)
     };
     let built = self.build_stream_cache(tag);
@@ -112,7 +111,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           self.txn.state = TransactionStatus::FailedTransaction;
           return Err(diag);
         }
-        self.discard_idle_txn(budget).await;
+        let diag = self.discard_idle_txn_with_primary(budget, diag).await;
         return self
           .finish_statement_locks(TimeoutBudget::empty(), Err(diag))
           .await
@@ -203,11 +202,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         Err(diag) => {
           let explicit = stream.explicit;
           drop(stream);
-          if explicit {
+          let diag = if explicit {
             self.txn.state = TransactionStatus::FailedTransaction;
+            diag
           } else {
-            self.discard_idle_txn(budget).await;
-          }
+            self.discard_idle_txn_with_primary(budget, diag).await
+          };
           Err(diag)
         }
       }
@@ -249,11 +249,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           Err(err) => {
             let explicit = retry_stream.explicit;
             drop(retry_stream);
-            if explicit {
+            let err = if explicit {
               self.txn.state = TransactionStatus::FailedTransaction;
+              err
             } else {
-              self.discard_idle_txn(budget).await;
-            }
+              self.discard_idle_txn_with_primary(budget, err).await
+            };
             return Err(err);
           }
         };
@@ -274,7 +275,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           self.txn.state = TransactionStatus::FailedTransaction;
           return Err(diag);
         }
-        self.discard_idle_txn(budget).await;
+        let diag = self.discard_idle_txn_with_primary(budget, diag).await;
         return self
           .finish_statement_locks(TimeoutBudget::empty(), Err(diag))
           .await

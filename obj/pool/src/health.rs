@@ -1,6 +1,54 @@
-//! Per-drive slow-response and consecutive-fault circuit breaker.
+//! Per-drive latency window, slow-response tracking, and consecutive-fault circuit breaker.
 
 use std::time::{Duration, Instant};
+
+const ADAPTIVE_WINDOW_LEN: usize = 64;
+const MIN_ADAPTIVE_SAMPLES: usize = 8;
+
+/// Bounded per-drive latency tracker computing a P95-derived adaptive delay.
+#[derive(Debug, Clone)]
+pub(crate) struct AdaptiveHedgeWindow {
+  samples_ns: [u64; ADAPTIVE_WINDOW_LEN],
+  cursor: usize,
+  len: usize,
+}
+
+impl Default for AdaptiveHedgeWindow {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl AdaptiveHedgeWindow {
+  pub(crate) const fn new() -> Self {
+    Self {
+      samples_ns: [0; ADAPTIVE_WINDOW_LEN],
+      cursor: 0,
+      len: 0,
+    }
+  }
+
+  pub(crate) fn record_ok(&mut self, elapsed: Duration) {
+    let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+    self.samples_ns[self.cursor] = ns;
+    self.cursor = (self.cursor + 1) % ADAPTIVE_WINDOW_LEN;
+    if self.len < ADAPTIVE_WINDOW_LEN {
+      self.len += 1;
+    }
+  }
+
+  pub(crate) fn p95_ns(&self) -> Option<u64> {
+    if self.len < MIN_ADAPTIVE_SAMPLES {
+      return None;
+    }
+    let mut scratch = self.samples_ns;
+    let valid = &mut scratch[..self.len];
+    let idx = (valid.len() * 95) / 100;
+    let pos = idx.min(valid.len() - 1);
+    let (_, val, _) = valid.select_nth_unstable(pos);
+    Some(*val)
+  }
+}
 
 /// Health state tracked per drive endpoint inside an erasure set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,10 +93,12 @@ impl Default for HealthCfg {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DriveHealthTracker {
   health: DriveHealth,
+  corrupt: bool,
   consecutive_faults: u32,
   consecutive_slow: u32,
   opened_at: Option<Instant>,
   skipped_cnt: u64,
+  latency_window: AdaptiveHedgeWindow,
 }
 
 impl DriveHealthTracker {
@@ -58,10 +108,22 @@ impl DriveHealthTracker {
     self.health
   }
 
+  /// Returns `true` when the drive was degraded by proven silent data corruption.
+  #[inline]
+  pub(crate) const fn is_corrupt_degraded(&self) -> bool {
+    matches!(self.health, DriveHealth::Degraded) && self.corrupt
+  }
+
   /// Total number of I/O attempts skipped while the circuit was open.
   #[inline]
   pub(crate) const fn skipped_cnt(&self) -> u64 {
     self.skipped_cnt
+  }
+
+  /// Returns the bounded P95 latency in nanoseconds once enough samples are recorded.
+  #[inline]
+  pub(crate) fn p95_ns(&self) -> Option<u64> {
+    self.latency_window.p95_ns()
   }
 
   /// Returns `true` while the circuit breaker is open and cooldown has not elapsed yet.
@@ -86,6 +148,7 @@ impl DriveHealthTracker {
     }
     // Cooldown elapsed: allow a half-open probe with clean fault counters.
     self.health = DriveHealth::Degraded;
+    self.corrupt = false;
     self.consecutive_faults = 0;
     self.consecutive_slow = 0;
     self.opened_at = None;
@@ -94,6 +157,7 @@ impl DriveHealthTracker {
 
   /// Records a completed I/O with its elapsed duration and returns `true` when health recovers to `Healthy`.
   pub(crate) fn record_ok(&mut self, elapsed: Duration, now: Instant, cfg: &HealthCfg) -> bool {
+    self.latency_window.record_ok(elapsed);
     if elapsed >= cfg.slow_threshold {
       self.consecutive_slow = self.consecutive_slow.saturating_add(1);
       let pressure = self.consecutive_slow.max(self.consecutive_faults);
@@ -101,6 +165,7 @@ impl DriveHealthTracker {
       false
     } else {
       let recovered = self.health != DriveHealth::Healthy;
+      self.corrupt = false;
       self.consecutive_faults = 0;
       self.consecutive_slow = 0;
       self.health = DriveHealth::Healthy;
@@ -125,6 +190,7 @@ impl DriveHealthTracker {
   /// Records proven silent data corruption, moving `Healthy` drives directly to `Degraded`.
   pub(crate) fn record_corrupt(&mut self, now: Instant, cfg: &HealthCfg) {
     let min_degraded = cfg.degraded_threshold.max(1);
+    self.corrupt = true;
     self.consecutive_faults = self.consecutive_faults.saturating_add(1).max(min_degraded);
     let pressure = self.consecutive_faults.max(self.consecutive_slow);
     self.update_state(pressure, now, cfg);

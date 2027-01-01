@@ -3,6 +3,8 @@
 mod cancel;
 mod cluster;
 mod copy;
+mod fail_closed_copy_batch;
+mod fail_closed_hardening;
 mod gv1_37_protocol_and_negotiation_test;
 mod idle;
 mod idle_scope;

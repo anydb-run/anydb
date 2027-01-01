@@ -4,41 +4,43 @@ use anydb_base::{Datum, OwnedDatum, SchemaId, SqlArray, SqlArrayBuilder};
 use anydb_spi_type::SqlType;
 
 use super::{MetaSource, Row, Scope, SysContext};
-use crate::{datum, oid::derived_rel_type, source::schema_pg_oid};
+use crate::{
+  datum,
+  error::{Error, Result},
+  oid::derived_rel_type,
+  source::schema_pg_oid,
+};
 
 /// Packs one OID list as an array with an explicit lower bound.
 ///
 /// `pg_proc.proargtypes` is synthesized as the `oidvector` text form, while the
 /// one-based `proallargtypes` / `protrftypes` arrays keep `lbound = 1`.
-pub(super) fn oid_array(item_li: &[u32], lbound: i32) -> OwnedDatum {
-  let Ok(len) = i32::try_from(item_li.len()) else {
-    return OwnedDatum::Null;
-  };
-  let Ok(mut builder) = SqlArrayBuilder::with_dim_li(SqlType::Oid, &[len], &[lbound], false, 0)
-  else {
-    return OwnedDatum::Null;
-  };
+pub(super) fn oid_array(item_li: &[u32], lbound: i32) -> Result<OwnedDatum> {
+  let len = i32::try_from(item_li.len()).map_err(|_| {
+    Error::Base(anydb_base::Error::LimitExceeded(
+      "array element count overflow",
+    ))
+  })?;
+  let mut builder = SqlArrayBuilder::with_dim_li(SqlType::Oid, &[len], &[lbound], false, 0)?;
   for oid in item_li {
-    if builder.push_datum(Datum::Oid(*oid)).is_err() {
-      return OwnedDatum::Null;
-    }
+    builder.push_datum(Datum::Oid(*oid))?;
   }
-  builder.finish().map_or(OwnedDatum::Null, OwnedDatum::Array)
+  Ok(OwnedDatum::Array(builder.finish()?))
 }
 
 /// Packs one text-name list, returning SQL NULL when no name is present.
-pub(super) fn name_array(item_li: &[String]) -> OwnedDatum {
+pub(super) fn name_array(item_li: &[String]) -> Result<OwnedDatum> {
   if item_li.is_empty() {
-    return OwnedDatum::Null;
+    return Ok(OwnedDatum::Null);
   }
   let ref_li: Vec<&str> = item_li.iter().map(String::as_str).collect();
-  SqlArray::from_text_slice(&ref_li).map_or(OwnedDatum::Null, OwnedDatum::Array)
+  Ok(OwnedDatum::Array(SqlArray::from_text_slice(&ref_li)?))
 }
 
 /// Packs one argument-mode list as a single-character array.
-pub(super) fn mode_array(mode_li: &[char]) -> OwnedDatum {
+pub(super) fn mode_array(mode_li: &[char]) -> Result<OwnedDatum> {
   if mode_li.is_empty() {
-    return OwnedDatum::Null;
+    return Ok(OwnedDatum::Null);
   }
   let item_li: Vec<String> = mode_li.iter().map(char::to_string).collect();
   name_array(&item_li)

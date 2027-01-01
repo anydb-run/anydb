@@ -147,10 +147,19 @@ impl<C: CatalogView> Binder<'_, C> {
       // a real array so subscripts behave like any other array.
       SqlType::AnyArray
     } else if is_any(signature.ret) {
-      arg_id_li
-        .first()
-        .map(|expr| self.ty_of(*expr).sql_type)
-        .unwrap_or(SqlType::Text)
+      let first = arg_id_li.first().ok_or(Error::Internal(
+        "polymorphic system function missing argument",
+      ))?;
+      let arg_ty = self.ty_of(*first).sql_type;
+      if arg_ty == SqlType::Unknown {
+        return Err(Error::TypeMismatch(Box::new(
+          anydb_plan::TypeMismatchError {
+            from: arg_ty.name(),
+            to: signature.ret.name(),
+          },
+        )));
+      }
+      arg_ty
     } else {
       signature.ret
     };

@@ -1,7 +1,9 @@
 use anydb_base::{ColId, IndexId, TableId, TierPolicy};
-use anydb_gen::{ExplainOption, NamedExplain, RelationName, RuntimeExplain, ScanExplain, explain};
+use anydb_gen::{
+  Error, ExplainOption, NamedExplain, RelationName, RuntimeExplain, ScanExplain, explain,
+};
 use anydb_plan::{
-  JoinNode, PlanIr, PlanNode, ScanNode,
+  DeleteNode, JoinNode, PlanId, PlanIr, PlanNode, ScanNode, UpdateNode,
   opt::{JoinKindPlan, PlanCost},
 };
 use anydb_sql_dialect::PgDialect;
@@ -347,5 +349,115 @@ fn empty_scan_pushdown_is_omitted_from_text_and_json() {
     .expect("explain");
     assert!(!rendered.contains("ScanStats"), "{fmt}: {rendered}");
     assert!(!rendered.contains("ScanPushdown"), "{fmt}: {rendered}");
+  }
+}
+
+#[test]
+fn invalid_plan_id_and_plan_ref_range_fail_closed() {
+  let empty = PlanIr::new();
+  for fmt in ["text", "json"] {
+    let err = explain(
+      &empty.as_ref(),
+      &explain_option(&[("format", fmt)]),
+      &(),
+      &(),
+      None,
+    )
+    .expect_err("empty plan root must fail");
+    assert_eq!(err, Error::InvalidPlanNode { id: 0 });
+    assert_eq!(err.sqlstate(), "XX000");
+  }
+
+  let mut bad_child = PlanIr::new();
+  let limit = bad_child
+    .push_node(PlanNode::Limit {
+      input: PlanId(99),
+      limit: None,
+      offset: None,
+      ties: None,
+    })
+    .expect("limit node");
+  let bad_child = bad_child.with_root(limit);
+  for fmt in ["text", "json"] {
+    let err = explain(
+      &bad_child.as_ref(),
+      &explain_option(&[("format", fmt)]),
+      &(),
+      &(),
+      None,
+    )
+    .expect_err("invalid child PlanId must fail");
+    assert_eq!(err, Error::InvalidPlanNode { id: 99 });
+    assert_eq!(err.sqlstate(), "XX000");
+  }
+
+  let mut bad_ref_upd = PlanIr::new();
+  let upd = bad_ref_upd
+    .push_node(PlanNode::Update(Box::new(UpdateNode {
+      table_id: TableId::new(1),
+      schema_sig: 1,
+      assignment_li: 0..0,
+      from_plan_li: 0..2,
+      filter: None,
+      check: None,
+      returning_li: 0..0,
+      returning_into_li: Vec::new(),
+      returning_old_new: None,
+      sys_col_li: Vec::new(),
+    })))
+    .expect("update node");
+  let bad_ref_upd = bad_ref_upd.with_root(upd);
+  for fmt in ["text", "json"] {
+    let err = explain(
+      &bad_ref_upd.as_ref(),
+      &explain_option(&[("format", fmt)]),
+      &(),
+      &(),
+      None,
+    )
+    .expect_err("out-of-bounds update plan_ref_li must fail");
+    assert_eq!(
+      err,
+      Error::InvalidPlanRefRange {
+        start: 0,
+        end: 2,
+        len: 0,
+      }
+    );
+    assert_eq!(err.sqlstate(), "XX000");
+  }
+
+  let mut bad_ref_del = PlanIr::new();
+  let del = bad_ref_del
+    .push_node(PlanNode::Delete(Box::new(DeleteNode {
+      table_id: TableId::new(1),
+      schema_sig: 1,
+      using_plan_li: 2..1,
+      filter: None,
+      returning_li: 0..0,
+      returning_into_li: Vec::new(),
+      returning_old_new: None,
+      sys_col_li: Vec::new(),
+    })))
+    .expect("delete node");
+  let bad_ref_del = bad_ref_del.with_root(del);
+  for fmt in ["text", "json"] {
+    let err = explain(
+      &bad_ref_del.as_ref(),
+      &explain_option(&[("format", fmt)]),
+      &(),
+      &(),
+      None,
+    )
+    .expect_err("inverted delete plan_ref_li must fail");
+    assert_eq!(
+      err,
+      Error::InvalidPlanRefRange {
+        start: 2,
+        end: 1,
+        len: 0,
+      }
+    );
+    assert_eq!(err.sqlstate(), "XX000");
   }
 }

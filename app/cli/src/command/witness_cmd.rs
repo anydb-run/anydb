@@ -224,7 +224,11 @@ async fn add_candidate<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mu
     .request("POST", "/api/v1/witness/add-candidate", Some(&body))
     .await?;
   let reply: OkReply = admin_http::parse_json(&resp)?;
-  write_ok(out, cfg, "witness add-candidate", reply.ok)
+  write_ok(out, cfg, "witness add-candidate", reply.ok)?;
+  if !reply.ok {
+    return Err(client.failed_reply(&resp, "witness add-candidate"));
+  }
+  Ok(())
 }
 
 async fn begin_reconfig<W: Write>(
@@ -256,12 +260,16 @@ async fn begin_reconfig<W: Write>(
     .request("POST", "/api/v1/witness/begin-reconfig", Some(&body))
     .await?;
   let reply: OkReply = admin_http::parse_json(&resp)?;
-  write_ok(out, cfg, "witness begin-reconfig", reply.ok)
+  write_ok(out, cfg, "witness begin-reconfig", reply.ok)?;
+  if !reply.ok {
+    return Err(client.failed_reply(&resp, "witness begin-reconfig"));
+  }
+  Ok(())
 }
 
 fn build_uds_add_candidate(candidate: ParsedCandidate) -> AdminUdsRequest {
   if candidate.single_legacy
-    && let Some(addr) = candidate.addr_li.into_iter().next()
+    && let Some(addr) = candidate.addr_li.first().cloned()
   {
     return AdminUdsRequest::WitnessAddCandidate {
       node_id: candidate.node_id,
@@ -307,7 +315,7 @@ fn build_uds_begin_reconfig(
 
 fn candidate_to_body(candidate: ParsedCandidate) -> CandidateBody {
   if candidate.single_legacy
-    && let Some(addr) = candidate.addr_li.into_iter().next()
+    && let Some(addr) = candidate.addr_li.first().cloned()
   {
     return CandidateBody {
       node_id: candidate.node_id,

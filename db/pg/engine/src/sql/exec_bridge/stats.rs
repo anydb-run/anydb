@@ -11,8 +11,10 @@ use anydb_plan::{
 };
 use anydb_spi_kv::{KvErr, KvStore, KvTxn};
 use anydb_spi_tenant::TenantPlaneSpi;
+use anydb_spi_type::TableId as SpiTableId;
 
 use super::{prelude::*, *};
+use crate::{engine::StatsCache, sql::diag::attach_secondary_detail};
 
 /// Only tables with a decoded cache miss can request extra column payloads.
 struct PendingStats<'a> {
@@ -66,52 +68,19 @@ fn kv_diag(err: KvErr) -> Box<PgDiag> {
   pg_error(anydb_spi_kv::kv_err_sqlstate(&err), err.to_string())
 }
 
-/// Loads persisted `ANALYZE` statistics from `SYS_STATS` into a query-local
-/// view, reusing decoded per-table catalogs from the core-local cache.
-///
-/// A missing `SYS_STATS` row is normal and leaves default optimizer estimates;
-/// a storage failure or malformed payload fails planning instead of silently
-/// falling back. The latest table-level payload plus catalog table version is
-/// the per-table statistics generation used to validate each cache entry.
-pub(super) async fn load_stats_catalog<
-  B: KvStore + Clone + 'static,
-  P: TenantPlaneSpi + 'static,
->(
-  ctx: &BridgeCtx<'_, B, P>,
-  meta_map: &HashMap<TableId, TableMeta>,
-) -> PgResult<LoadedStats> {
-  if meta_map.is_empty() {
-    return Ok(LoadedStats::default());
-  }
-  let stats_cache = &ctx.engine.catalog.stats_cache;
-  let lease_live = ctx.engine.is_node_lease_live();
-  let mut loaded = LoadedStats::default();
-  let mut misses = Vec::new();
-  for meta in meta_map.values() {
-    if lease_live && let Some(stats_opt) = stats_cache.lookup(meta, None) {
-      if let Some(stats) = stats_opt {
-        loaded.table_catalog_map.insert(meta.table_id, stats);
-      }
-      continue;
-    }
-    misses.push((
-      meta,
-      stats_key(meta.org_id, meta.db_id, meta.phys_table_id, TABLE_STAT_COL),
-    ));
-  }
-  if misses.is_empty() {
-    return Ok(loaded);
-  }
+type StatsRowsOut<'a> = (
+  Vec<PendingStats<'a>>,
+  Vec<(&'a TableMeta, Option<Vec<u8>>, Option<Rc<StatsCatalog>>)>,
+);
 
-  // Load from an independent snapshot instead of the user transaction so a
-  // cached catalog never inherits an older isolation snapshot or its overlay.
-  let generation = stats_cache.generation();
-  let backend = ctx.engine.kv_backend();
-  let deadline = ctx
-    .budget
-    .effective_deadline_checked()
-    .map_err(|err| Box::new(err.to_diag()))?;
-  let txn = backend.begin(deadline).await.map_err(kv_diag)?;
+/// Reads `SYS_STATS` table and column rows within `txn` before rollback.
+async fn load_stats_rows<'a, T: KvTxn>(
+  txn: &T,
+  deadline: anydb_base::Deadline,
+  stats_cache: &StatsCache,
+  misses: Vec<(&'a TableMeta, Vec<u8>)>,
+  loaded: &mut LoadedStats,
+) -> PgResult<StatsRowsOut<'a>> {
   let keys: Vec<_> = misses.iter().map(|(_, key)| key.as_slice()).collect();
   let raw_li = txn.batch_get(&keys, deadline).await.map_err(kv_diag)?;
   if raw_li.len() != misses.len() {
@@ -169,7 +138,73 @@ pub(super) async fn load_stats_catalog<
       }
     }
   }
-  txn.rollback().await.map_err(kv_diag)?;
+  Ok((pending, updates))
+}
+
+/// Loads persisted `ANALYZE` statistics from `SYS_STATS` into a query-local
+/// view, reusing decoded per-table catalogs from the core-local cache.
+///
+/// A missing `SYS_STATS` row is normal and leaves default optimizer estimates;
+/// a storage failure or malformed payload fails planning instead of silently
+/// falling back. The latest table-level payload plus catalog table version is
+/// the per-table statistics generation used to validate each cache entry.
+pub(super) async fn load_stats_catalog<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  ctx: &BridgeCtx<'_, B, P>,
+  meta_map: &HashMap<TableId, TableMeta>,
+) -> PgResult<LoadedStats> {
+  if meta_map.is_empty() {
+    return Ok(LoadedStats::default());
+  }
+  let stats_cache = &ctx.engine.catalog.stats_cache;
+  let lease_live = ctx.engine.is_node_lease_live();
+  let mut loaded = LoadedStats::default();
+  let mut misses = Vec::new();
+  for meta in meta_map.values() {
+    if lease_live && let Some(stats_opt) = stats_cache.lookup(meta, None) {
+      if let Some(stats) = stats_opt {
+        loaded.table_catalog_map.insert(meta.table_id, stats);
+      }
+      continue;
+    }
+    misses.push((
+      meta,
+      stats_key(meta.org_id, meta.db_id, meta.phys_table_id, TABLE_STAT_COL),
+    ));
+  }
+  if misses.is_empty() {
+    return Ok(loaded);
+  }
+
+  // Load from an independent snapshot instead of the user transaction so a
+  // cached catalog never inherits an older isolation snapshot or its overlay.
+  let generation = stats_cache.generation();
+  let backend = ctx.engine.kv_backend();
+  let deadline = ctx
+    .budget
+    .effective_deadline_checked()
+    .map_err(|err| Box::new(err.to_diag()))?;
+  let txn = backend.begin(deadline).await.map_err(kv_diag)?;
+  let read_res = load_stats_rows(&txn, deadline, stats_cache, misses, &mut loaded).await;
+  let rb_res = txn.rollback().await.map_err(kv_diag);
+  let (pending, mut updates) = match (read_res, rb_res) {
+    (Ok(data), Ok(())) => data,
+    (Ok(_), Err(rb_err)) => return Err(rb_err),
+    (Err(primary), Ok(())) => return Err(primary),
+    (Err(primary), Err(rb_err)) => {
+      log::warn!(
+        "SYS_STATS read rollback failed after {}: {rb_err:?}",
+        primary.message
+      );
+      return Err(attach_secondary_detail(
+        primary,
+        "rollback failed",
+        rb_err.message,
+      ));
+    }
+  };
 
   // Publish only after every table has decoded successfully.
   for PendingStats { meta, raw, sample } in pending {
@@ -198,7 +233,7 @@ pub(super) async fn load_stats_catalog<
 pub(super) fn collect_table_meta_map<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   ctx: &BridgeCtx<'_, B, P>,
   plan: &PlanIr,
-) -> HashMap<TableId, TableMeta> {
+) -> PgResult<HashMap<TableId, TableMeta>> {
   let mut meta_map: HashMap<TableId, TableMeta> = HashMap::new();
   for node in &plan.node_li {
     let table_id = match node {
@@ -206,14 +241,25 @@ pub(super) fn collect_table_meta_map<B: KvStore + Clone + 'static, P: TenantPlan
       PlanNode::IndexScan(scan) => Some(scan.table_id),
       _ => None,
     };
-    if let Some(table_id) = table_id
-      && !meta_map.contains_key(&table_id)
-      && let Ok(meta) = ctx.table_meta(table_id)
-    {
-      meta_map.insert(table_id, meta);
+    let Some(table_id) = table_id else {
+      continue;
+    };
+    if meta_map.contains_key(&table_id) {
+      continue;
     }
+    // Trigger transition tables and native static control-plane tables are
+    // valid scan targets without resident catalog entries.
+    if ctx
+      .transition_table_map
+      .as_ref()
+      .is_some_and(|map| map.contains_key(&table_id))
+      || (table_id.get() <= SpiTableId::STATIC_MAX && ctx.engine.static_schema(table_id).is_some())
+    {
+      continue;
+    }
+    meta_map.insert(table_id, ctx.table_meta(table_id)?);
   }
-  meta_map
+  Ok(meta_map)
 }
 
 /// Runs the unified logical + stats-aware optimization pipeline on `plan`
@@ -266,7 +312,7 @@ pub(super) async fn optimize_query_plan<
     return Ok((plan_rc, ReorderReport::default(), None));
   }
   let meta_map = if has_or || has_scan {
-    collect_table_meta_map(ctx, &plan_rc)
+    collect_table_meta_map(ctx, &plan_rc)?
   } else {
     HashMap::new()
   };

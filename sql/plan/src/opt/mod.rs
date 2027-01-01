@@ -27,14 +27,19 @@ pub use cost::PlanCost;
 pub use decorrelate::decorrelate_subqueries;
 pub use elide::elide_conjunct;
 pub use expr_util::{conjunct_li, expr_eq, supports_probe_runtime_filter};
-pub use fold::{fold_constants, fold_constants_with_policy};
-pub use hnsw::plan_hnsw_ann;
+pub use fold::{
+  fold_constants, fold_constants_with_policy, try_fold_constants, try_fold_constants_with_policy,
+};
+pub use hnsw::{plan_hnsw_ann, try_plan_hnsw_ann};
 pub use index::{
   AccessBound, AccessChoice, AccessCost, AccessPath, AccessProbe, AccessSource, BoundCount,
   BoundSource, IndexChoice, IndexMergeBranchChoice, IndexMergeChoice, IndexPredicate, IndexProbe,
   MissingInfo, OrBranchProbe, PredClass, index_choice_li, index_choice_li_with_limit,
   is_plain_btree, pk_point_col_li, primary_key_col_li, select_access_path, select_index,
-  select_index_merge_path, select_scan_access, select_scan_access_with_limit,
+  select_index_merge_path, select_scan_access, select_scan_access_with_limit, try_index_choice_li,
+  try_index_choice_li_with_limit, try_pk_point_col_li, try_primary_key_col_li,
+  try_select_access_path, try_select_index, try_select_index_merge_path, try_select_scan_access,
+  try_select_scan_access_with_limit,
 };
 pub use index_merge::{TableMetaLookup, plan_index_merge};
 pub use join::{
@@ -47,5 +52,5 @@ pub use or_factor::factor_or_predicates;
 pub use pipeline::{DEFAULT_POINT_SELECTIVITY, DEFAULT_ROW_CNT, OptimizerPipeline};
 pub use predicate_pushdown::push_predicate_down;
 pub use prune::{ColumnTyLookup, prune_columns, prune_columns_narrow_filters};
-pub use reorder::{ReorderReport, estimate_plan_cost, reorder_join};
+pub use reorder::{ReorderReport, estimate_plan_cost, reorder_join, try_estimate_plan_cost};
 pub use stat::{ColumnStat, TOP_N_K, TableStat, TopN};

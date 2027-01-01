@@ -1,38 +1,65 @@
-/// Native integer/date grouping key family for the single-column fast path.
+use jiff::Timestamp;
+
+/// Native fixed-width scalar grouping key family for the single-column fast path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IntKeyKind {
-  /// `int4` column stored as `i32`.
+  Bool,
+  Int1,
+  Int2,
   Int4,
-  /// `int8` column stored as `i64`.
   Int8,
-  /// `date` column stored as Unix epoch day `i32`.
+  Uint1,
+  Uint2,
+  Uint4,
+  Uint8,
+  Oid,
   Date,
+  Time,
+  Timestamp,
 }
 
 impl IntKeyKind {
   fn from_sql_type(ty: SqlType) -> Option<Self> {
     match ty {
+      SqlType::Bool => Some(Self::Bool),
+      SqlType::Int1 => Some(Self::Int1),
+      SqlType::Int2 => Some(Self::Int2),
       SqlType::Int4 => Some(Self::Int4),
       SqlType::Int8 => Some(Self::Int8),
+      SqlType::Uint1 => Some(Self::Uint1),
+      SqlType::Uint2 => Some(Self::Uint2),
+      SqlType::Uint4 => Some(Self::Uint4),
+      SqlType::Uint8 => Some(Self::Uint8),
+      SqlType::Oid => Some(Self::Oid),
       SqlType::Date => Some(Self::Date),
+      SqlType::Time => Some(Self::Time),
+      SqlType::Timestamp | SqlType::TimestampTz => Some(Self::Timestamp),
       _ => None,
     }
   }
 
-  fn to_owned_datum(self, raw: i64) -> OwnedDatum {
-    match self {
-      Self::Int4 => OwnedDatum::Int4(raw as i32),
-      Self::Int8 => OwnedDatum::Int8(raw),
-      Self::Date => OwnedDatum::Date(raw as i32),
-    }
+  fn to_owned_datum(self, raw: u64) -> Result<OwnedDatum> {
+    self.to_datum(raw).map(Datum::into_owned)
   }
 
-  fn to_datum(self, raw: i64) -> Datum<'static> {
-    match self {
+  fn to_datum(self, raw: u64) -> Result<Datum<'static>> {
+    Ok(match self {
+      Self::Bool => Datum::Bool(raw != 0),
+      Self::Int1 => Datum::Int1(raw as i8),
+      Self::Int2 => Datum::Int2(raw as i16),
       Self::Int4 => Datum::Int4(raw as i32),
-      Self::Int8 => Datum::Int8(raw),
+      Self::Int8 => Datum::Int8(raw as i64),
+      Self::Uint1 => Datum::Uint1(raw as u8),
+      Self::Uint2 => Datum::Uint2(raw as u16),
+      Self::Uint4 => Datum::Uint4(raw as u32),
+      Self::Uint8 => Datum::Uint8(raw),
+      Self::Oid => Datum::Oid(raw as u32),
       Self::Date => Datum::Date(raw as i32),
-    }
+      Self::Time => Datum::Time(raw as i64),
+      Self::Timestamp => Timestamp::from_microsecond(raw as i64)
+        .map(Datum::Timestamp)
+        .map_err(|_| Error::Invalid("timestamp key out of range"))?,
+    })
   }
 }
 
@@ -43,9 +70,30 @@ enum IntFastAgg {
   CountCol(usize),
   SumCol(usize),
   AvgCol(usize),
+  MinCol(usize),
+  MaxCol(usize),
 }
 
-/// Pre-validated plan for single-integer-key hash aggregation.
+const fn is_fast_sum_avg_type(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Int1
+      | SqlType::Int2
+      | SqlType::Int4
+      | SqlType::Int8
+      | SqlType::Uint1
+      | SqlType::Uint2
+      | SqlType::Uint4
+      | SqlType::Uint8
+      | SqlType::Oid
+      | SqlType::Float4
+      | SqlType::Float8
+      | SqlType::Numeric
+      | SqlType::Money
+  )
+}
+
+/// Pre-validated plan for single-scalar-key hash aggregation.
 pub(crate) struct IntFastPlan {
   pub(crate) group_col: usize,
   pub(crate) key_kind: IntKeyKind,
@@ -76,8 +124,9 @@ fn resolve_bare_col(expr: &ScalarExpr) -> Option<usize> {
 }
 
 impl IntFastPlan {
-  /// Returns a fast plan when `set` is one native integer/date column and every
-  /// aggregate is a simple `COUNT(*)`, `COUNT(col)`, `SUM(col)`, or `AVG(col)`.
+  /// Returns a fast plan when `set` is one supported fixed-width scalar column
+  /// and every aggregate is a simple `COUNT(*)`, `COUNT(col)`, `SUM(col)`,
+  /// `AVG(col)`, `MIN(col)`, or `MAX(col)`.
   pub(crate) fn try_new(
     set: &[usize],
     agg_li: &[AggSpec],
@@ -105,8 +154,28 @@ impl IntFastPlan {
           None => IntFastAgg::CountStar,
           Some(arg) => IntFastAgg::CountCol(resolve_bare_col(arg)?),
         },
-        AggFunc::Sum => IntFastAgg::SumCol(resolve_bare_col(agg.arg.as_ref()?)?),
-        AggFunc::Avg => IntFastAgg::AvgCol(resolve_bare_col(agg.arg.as_ref()?)?),
+        AggFunc::Sum | AggFunc::Avg => {
+          let col = resolve_bare_col(agg.arg.as_ref()?)?;
+          if !is_fast_sum_avg_type(*input_out_ty.get(col)?) {
+            return None;
+          }
+          if agg.func == AggFunc::Sum {
+            IntFastAgg::SumCol(col)
+          } else {
+            IntFastAgg::AvgCol(col)
+          }
+        }
+        AggFunc::Min | AggFunc::Max => {
+          let col = resolve_bare_col(agg.arg.as_ref()?)?;
+          if IntKeyKind::from_sql_type(*input_out_ty.get(col)?).is_none() {
+            return None;
+          }
+          if agg.func == AggFunc::Min {
+            IntFastAgg::MinCol(col)
+          } else {
+            IntFastAgg::MaxCol(col)
+          }
+        }
         _ => return None,
       };
       agg_op_li.push(op);
@@ -133,51 +202,99 @@ pub(crate) enum IntFoldOutcome {
 
 /// Borrowed native key lane for one chunk.
 enum KeyLane<'a> {
+  Bool(&'a ColumnVec),
+  I8(&'a [i8], Option<&'a [u64]>),
+  I16(&'a [i16], Option<&'a [u64]>),
   I32(&'a [i32], Option<&'a [u64]>),
   I64(&'a [i64], Option<&'a [u64]>),
+  U8(&'a [u8], Option<&'a [u64]>),
+  U16(&'a [u16], Option<&'a [u64]>),
+  U32(&'a [u32], Option<&'a [u64]>),
+  U64(&'a [u64], Option<&'a [u64]>),
+  Timestamp(&'a [Timestamp], Option<&'a [u64]>),
 }
 
 impl KeyLane<'_> {
   fn resolve(key_kind: IntKeyKind, key_col_vec: &ColumnVec) -> Option<KeyLane<'_>> {
     let key_null = key_col_vec.null_word_li();
-    match key_kind {
-      IntKeyKind::Int4 => Some(KeyLane::I32(key_col_vec.i32_lane()?, key_null)),
-      IntKeyKind::Int8 => Some(KeyLane::I64(key_col_vec.i64_lane()?, key_null)),
-      IntKeyKind::Date => Some(KeyLane::I32(key_col_vec.date_lane()?, key_null)),
+    match (key_kind, key_col_vec) {
+      (IntKeyKind::Bool, ColumnVec::Bool(_)) => Some(KeyLane::Bool(key_col_vec)),
+      (IntKeyKind::Int1, ColumnVec::Int1(buf)) => Some(KeyLane::I8(&buf.value_li, key_null)),
+      (IntKeyKind::Int2, ColumnVec::Int2(buf)) => Some(KeyLane::I16(&buf.value_li, key_null)),
+      (IntKeyKind::Int4, ColumnVec::Int4(buf)) => Some(KeyLane::I32(&buf.value_li, key_null)),
+      (IntKeyKind::Int8, ColumnVec::Int8(buf)) => Some(KeyLane::I64(&buf.value_li, key_null)),
+      (IntKeyKind::Uint1, ColumnVec::Uint1(buf)) => Some(KeyLane::U8(&buf.value_li, key_null)),
+      (IntKeyKind::Uint2, ColumnVec::Uint2(buf)) => Some(KeyLane::U16(&buf.value_li, key_null)),
+      (IntKeyKind::Uint4, ColumnVec::Uint4(buf)) => Some(KeyLane::U32(&buf.value_li, key_null)),
+      (IntKeyKind::Uint8, ColumnVec::Uint8(buf)) => Some(KeyLane::U64(&buf.value_li, key_null)),
+      (IntKeyKind::Oid, ColumnVec::Oid(buf)) => Some(KeyLane::U32(&buf.value_li, key_null)),
+      (IntKeyKind::Date, ColumnVec::Date(buf)) => Some(KeyLane::I32(&buf.value_li, key_null)),
+      (IntKeyKind::Time, ColumnVec::Time(buf)) => Some(KeyLane::I64(&buf.value_li, key_null)),
+      (IntKeyKind::Timestamp, ColumnVec::Timestamp(buf)) => {
+        // Sub-microsecond timestamps require 96-bit equality in generic GroupTable.
+        if buf
+          .value_li
+          .iter()
+          .enumerate()
+          .any(|(idx, ts)| !is_null_bit(key_null, idx) && ts.subsec_nanosecond() % 1_000 != 0)
+        {
+          None
+        } else {
+          Some(KeyLane::Timestamp(&buf.value_li, key_null))
+        }
+      }
+      _ => None,
     }
   }
 
   #[inline]
-  fn get(&self, phys: usize) -> Option<i64> {
+  fn get(&self, phys: usize) -> Option<u64> {
     match self {
-      Self::I32(slice, null) => {
-        if is_null_bit(*null, phys) {
-          None
-        } else {
-          slice.get(phys).map(|&v| i64::from(v))
-        }
-      }
-      Self::I64(slice, null) => {
-        if is_null_bit(*null, phys) {
-          None
-        } else {
-          slice.get(phys).copied()
-        }
-      }
+      Self::Bool(col_vec) => (!col_vec.is_null(phys))
+        .then(|| col_vec.bool_at(phys).map(u64::from))
+        .flatten(),
+      Self::I8(s, n) => get_fixed(s, *n, phys, |v| i64::from(v) as u64),
+      Self::I16(s, n) => get_fixed(s, *n, phys, |v| i64::from(v) as u64),
+      Self::I32(s, n) => get_fixed(s, *n, phys, |v| i64::from(v) as u64),
+      Self::I64(s, n) => get_fixed(s, *n, phys, |v| v as u64),
+      Self::U8(s, n) => get_fixed(s, *n, phys, u64::from),
+      Self::U16(s, n) => get_fixed(s, *n, phys, u64::from),
+      Self::U32(s, n) => get_fixed(s, *n, phys, u64::from),
+      Self::U64(s, n) => get_fixed(s, *n, phys, |v| v),
+      Self::Timestamp(s, n) => get_fixed(s, *n, phys, |ts| ts.as_microsecond() as u64),
     }
   }
 }
 
-/// Borrowed native value lane for one `SUM`/`AVG` or `COUNT(col)` argument.
+/// Borrowed native value lane for one `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` argument.
 enum AggLane<'a> {
   CountStar,
   CountAny(&'a ColumnVec),
+  SumI8(&'a [i8], Option<&'a [u64]>),
+  SumI16(&'a [i16], Option<&'a [u64]>),
   SumI32(&'a [i32], Option<&'a [u64]>),
   SumI64(&'a [i64], Option<&'a [u64]>),
+  SumU8(&'a [u8], Option<&'a [u64]>),
+  SumU16(&'a [u16], Option<&'a [u64]>),
+  SumU32(&'a [u32], Option<&'a [u64]>),
+  SumU64(&'a [u64], Option<&'a [u64]>),
   SumF32(&'a [f32], Option<&'a [u64]>),
   SumF64(&'a [f64], Option<&'a [u64]>),
   SumDec64(&'a [i64], i16, Option<&'a [u64]>),
   SumDec128(&'a [i128], i16, Option<&'a [u64]>),
+  ExtremeBool(&'a ColumnVec),
+  ExtremeI8(&'a [i8], Option<&'a [u64]>),
+  ExtremeI16(&'a [i16], Option<&'a [u64]>),
+  ExtremeI32(&'a [i32], Option<&'a [u64]>),
+  ExtremeI64(&'a [i64], Option<&'a [u64]>),
+  ExtremeU8(&'a [u8], Option<&'a [u64]>),
+  ExtremeU16(&'a [u16], Option<&'a [u64]>),
+  ExtremeU32(&'a [u32], Option<&'a [u64]>),
+  ExtremeU64(&'a [u64], Option<&'a [u64]>),
+  ExtremeOid(&'a [u32], Option<&'a [u64]>),
+  ExtremeDate(&'a [i32], Option<&'a [u64]>),
+  ExtremeTime(&'a [i64], Option<&'a [u64]>),
+  ExtremeTimestamp(&'a [Timestamp], Option<&'a [u64]>),
 }
 
 impl AggLane<'_> {
@@ -188,23 +305,128 @@ impl AggLane<'_> {
       IntFastAgg::SumCol(col) | IntFastAgg::AvgCol(col) => {
         let lane = chunk.lane(col)?;
         let null = lane.null_word_li();
-        if let Some(s) = lane.i32_lane() {
-          Some(AggLane::SumI32(s, null))
-        } else if let Some(s) = lane.i64_lane() {
-          Some(AggLane::SumI64(s, null))
-        } else if let Some(s) = lane.f32_lane() {
-          Some(AggLane::SumF32(s, null))
-        } else if let Some(s) = lane.f64_lane() {
-          Some(AggLane::SumF64(s, null))
-        } else if let Some((s, sc)) = lane.decimal64_lane() {
-          Some(AggLane::SumDec64(s, sc, null))
-        } else {
-          lane
-            .decimal128_lane()
-            .map(|(s, sc)| AggLane::SumDec128(s, sc, null))
+        match lane {
+          ColumnVec::Int1(buf) => Some(AggLane::SumI8(&buf.value_li, null)),
+          ColumnVec::Int2(buf) => Some(AggLane::SumI16(&buf.value_li, null)),
+          ColumnVec::Int4(buf) => Some(AggLane::SumI32(&buf.value_li, null)),
+          ColumnVec::Int8(buf) => Some(AggLane::SumI64(&buf.value_li, null)),
+          ColumnVec::Uint1(buf) => Some(AggLane::SumU8(&buf.value_li, null)),
+          ColumnVec::Uint2(buf) => Some(AggLane::SumU16(&buf.value_li, null)),
+          ColumnVec::Uint4(buf) | ColumnVec::Oid(buf) => Some(AggLane::SumU32(&buf.value_li, null)),
+          ColumnVec::Uint8(buf) => Some(AggLane::SumU64(&buf.value_li, null)),
+          ColumnVec::Float4(buf) => Some(AggLane::SumF32(&buf.value_li, null)),
+          ColumnVec::Float8(buf) => Some(AggLane::SumF64(&buf.value_li, null)),
+          ColumnVec::Decimal64 { buf, scale, .. } => {
+            Some(AggLane::SumDec64(&buf.value_li, *scale, null))
+          }
+          ColumnVec::Decimal128 { buf, scale, .. } => {
+            Some(AggLane::SumDec128(&buf.value_li, *scale, null))
+          }
+          _ => None,
+        }
+      }
+      IntFastAgg::MinCol(col) | IntFastAgg::MaxCol(col) => {
+        let lane = chunk.lane(col)?;
+        let null = lane.null_word_li();
+        match lane {
+          ColumnVec::Bool(_) => Some(AggLane::ExtremeBool(lane)),
+          ColumnVec::Int1(buf) => Some(AggLane::ExtremeI8(&buf.value_li, null)),
+          ColumnVec::Int2(buf) => Some(AggLane::ExtremeI16(&buf.value_li, null)),
+          ColumnVec::Int4(buf) => Some(AggLane::ExtremeI32(&buf.value_li, null)),
+          ColumnVec::Int8(buf) => Some(AggLane::ExtremeI64(&buf.value_li, null)),
+          ColumnVec::Uint1(buf) => Some(AggLane::ExtremeU8(&buf.value_li, null)),
+          ColumnVec::Uint2(buf) => Some(AggLane::ExtremeU16(&buf.value_li, null)),
+          ColumnVec::Uint4(buf) => Some(AggLane::ExtremeU32(&buf.value_li, null)),
+          ColumnVec::Uint8(buf) => Some(AggLane::ExtremeU64(&buf.value_li, null)),
+          ColumnVec::Oid(buf) => Some(AggLane::ExtremeOid(&buf.value_li, null)),
+          ColumnVec::Date(buf) => Some(AggLane::ExtremeDate(&buf.value_li, null)),
+          ColumnVec::Time(buf) => Some(AggLane::ExtremeTime(&buf.value_li, null)),
+          ColumnVec::Timestamp(buf) => Some(AggLane::ExtremeTimestamp(&buf.value_li, null)),
+          _ => None,
         }
       }
     }
+  }
+
+  #[inline]
+  fn feed(&self, state: &mut AggState, phys: usize) -> usize {
+    macro_rules! on_valid {
+      ($slice:expr, $null:expr, $f:expr) => {
+        if !is_null_bit($null, phys)
+          && let Some(&v) = $slice.get(phys)
+        {
+          $f(v)
+        }
+      };
+    }
+    macro_rules! ext {
+      ($val:expr, $variant:ident) => {
+        state.feed_extreme_fast(
+          $val,
+          |d| match d {
+            OwnedDatum::$variant(c) => Some(*c),
+            _ => None,
+          },
+          OwnedDatum::$variant,
+        )
+      };
+    }
+    let mut delta = 0;
+    match self {
+      Self::CountStar => state.feed_count_borrowed(false),
+      Self::CountAny(col_vec) => state.feed_count_borrowed(col_vec.is_null(phys)),
+      Self::SumI8(s, n) => on_valid!(s, *n, |v| delta = state.feed_sum_i128_fast(i128::from(v))),
+      Self::SumI16(s, n) => on_valid!(s, *n, |v| delta = state.feed_sum_i128_fast(i128::from(v))),
+      Self::SumI32(s, n) => on_valid!(s, *n, |v| delta = state.feed_sum_i128_fast(i128::from(v))),
+      Self::SumI64(s, n) => on_valid!(s, *n, |v| delta = state.feed_sum_i128_fast(i128::from(v))),
+      Self::SumU8(s, n) => on_valid!(s, *n, |v| delta = state.feed_sum_i128_fast(i128::from(v))),
+      Self::SumU16(s, n) => on_valid!(s, *n, |v| delta = state.feed_sum_i128_fast(i128::from(v))),
+      Self::SumU32(s, n) => on_valid!(s, *n, |v| delta = state.feed_sum_i128_fast(i128::from(v))),
+      Self::SumU64(s, n) => on_valid!(s, *n, |v| delta = state.feed_sum_i128_fast(i128::from(v))),
+      Self::SumF32(s, n) => on_valid!(s, *n, |v| state.feed_sum_f64_fast(f64::from(v))),
+      Self::SumF64(s, n) => on_valid!(s, *n, |v| state.feed_sum_f64_fast(v)),
+      Self::SumDec64(s, sc, n) => {
+        on_valid!(s, *n, |v| delta =
+          state.feed_sum_dec_small_fast(i128::from(v), *sc));
+      }
+      Self::SumDec128(s, sc, n) => {
+        on_valid!(s, *n, |v| delta = state.feed_sum_dec_small_fast(v, *sc));
+      }
+      Self::ExtremeBool(cv) => {
+        if !cv.is_null(phys)
+          && let Some(v) = cv.bool_at(phys)
+        {
+          ext!(v, Bool);
+        }
+      }
+      Self::ExtremeI8(s, n) => on_valid!(s, *n, |v| ext!(v, Int1)),
+      Self::ExtremeI16(s, n) => on_valid!(s, *n, |v| ext!(v, Int2)),
+      Self::ExtremeI32(s, n) => on_valid!(s, *n, |v| ext!(v, Int4)),
+      Self::ExtremeI64(s, n) => on_valid!(s, *n, |v| ext!(v, Int8)),
+      Self::ExtremeU8(s, n) => on_valid!(s, *n, |v| ext!(v, Uint1)),
+      Self::ExtremeU16(s, n) => on_valid!(s, *n, |v| ext!(v, Uint2)),
+      Self::ExtremeU32(s, n) => on_valid!(s, *n, |v| ext!(v, Uint4)),
+      Self::ExtremeU64(s, n) => on_valid!(s, *n, |v| ext!(v, Uint8)),
+      Self::ExtremeOid(s, n) => on_valid!(s, *n, |v| ext!(v, Oid)),
+      Self::ExtremeDate(s, n) => on_valid!(s, *n, |v| ext!(v, Date)),
+      Self::ExtremeTime(s, n) => on_valid!(s, *n, |v| ext!(v, Time)),
+      Self::ExtremeTimestamp(s, n) => on_valid!(s, *n, |v| ext!(v, Timestamp)),
+    }
+    delta
+  }
+}
+
+#[inline]
+fn get_fixed<T: Copy>(
+  slice: &[T],
+  null: Option<&[u64]>,
+  phys: usize,
+  conv: fn(T) -> u64,
+) -> Option<u64> {
+  if is_null_bit(null, phys) {
+    None
+  } else {
+    slice.get(phys).copied().map(conv)
   }
 }
 
@@ -215,7 +437,7 @@ fn is_null_bit(null: Option<&[u64]>, phys: usize) -> bool {
 
 use flat_ht::FlatGroupTable;
 
-/// Flat single-integer-key hash group table backed by SIMD `FlatGroupTable`,
+/// Flat single-scalar-key hash group table backed by SIMD `FlatGroupTable`,
 /// avoiding byte-key encoding and per-group `Vec` allocations.
 pub(crate) struct IntGroupTable {
   pub(crate) group_col: usize,
@@ -223,7 +445,7 @@ pub(crate) struct IntGroupTable {
   pub(crate) agg_cnt: usize,
   pub(crate) table: FlatGroupTable,
   pub(crate) null_agg_li: Option<Vec<AggState>>,
-  pub(crate) key_li: Vec<i64>,
+  pub(crate) key_li: Vec<u64>,
   pub(crate) agg_state_li: Vec<AggState>,
   pub(crate) entry_byte: usize,
 }
@@ -255,7 +477,7 @@ impl IntGroupTable {
   /// Bytes accounted per newly inserted non-null group entry outside `FlatGroupTable`.
   #[inline]
   fn entry_overhead(agg_cnt: usize) -> usize {
-    size_of::<i64>().saturating_add(agg_cnt.saturating_mul(size_of::<AggState>()))
+    size_of::<u64>().saturating_add(agg_cnt.saturating_mul(size_of::<AggState>()))
   }
 
   /// Bytes accounted when materializing the optional `NULL` group.
@@ -338,56 +560,8 @@ impl IntGroupTable {
         }
       };
       for (state, lane) in state_slice.iter_mut().zip(agg_lane_li.iter()) {
-        match lane {
-          AggLane::CountStar => state.feed_count_borrowed(false),
-          AggLane::CountAny(col_vec) => state.feed_count_borrowed(col_vec.is_null(phys)),
-          AggLane::SumI32(slice, null) => {
-            if !is_null_bit(*null, phys)
-              && let Some(&v) = slice.get(phys)
-            {
-              let delta = state.feed_sum_i64_fast(i64::from(v));
-              self.entry_byte = self.entry_byte.saturating_add(delta);
-            }
-          }
-          AggLane::SumI64(slice, null) => {
-            if !is_null_bit(*null, phys)
-              && let Some(&v) = slice.get(phys)
-            {
-              let delta = state.feed_sum_i64_fast(v);
-              self.entry_byte = self.entry_byte.saturating_add(delta);
-            }
-          }
-          AggLane::SumF32(slice, null) => {
-            if !is_null_bit(*null, phys)
-              && let Some(&v) = slice.get(phys)
-            {
-              state.feed_sum_f64_fast(f64::from(v));
-            }
-          }
-          AggLane::SumF64(slice, null) => {
-            if !is_null_bit(*null, phys)
-              && let Some(&v) = slice.get(phys)
-            {
-              state.feed_sum_f64_fast(v);
-            }
-          }
-          AggLane::SumDec64(slice, scale, null) => {
-            if !is_null_bit(*null, phys)
-              && let Some(&v) = slice.get(phys)
-            {
-              let delta = state.feed_sum_dec_small_fast(i128::from(v), *scale);
-              self.entry_byte = self.entry_byte.saturating_add(delta);
-            }
-          }
-          AggLane::SumDec128(slice, scale, null) => {
-            if !is_null_bit(*null, phys)
-              && let Some(&v) = slice.get(phys)
-            {
-              let delta = state.feed_sum_dec_small_fast(v, *scale);
-              self.entry_byte = self.entry_byte.saturating_add(delta);
-            }
-          }
-        }
+        let delta = lane.feed(state, phys);
+        self.entry_byte = self.entry_byte.saturating_add(delta);
       }
       if self.byte() > work_mem || ctx.mem_pressure().should_spill() {
         return Ok(IntFoldOutcome::SpillFrom(row.saturating_add(1)));
@@ -418,7 +592,7 @@ impl IntGroupTable {
     for offset in 0..row_cnt {
       ctx.tick(offset)?;
       let g_idx = cursor + offset;
-      let (key_opt, state_slice): (Option<i64>, &[AggState]) = if g_idx < non_null_len {
+      let (key_opt, state_slice): (Option<u64>, &[AggState]) = if g_idx < non_null_len {
         let base = g_idx * agg_cnt;
         let Some(state_slice) = self.agg_state_li.get(base..base + agg_cnt) else {
           return Err(Error::RowWidth);
@@ -431,8 +605,10 @@ impl IntGroupTable {
         (None, state_slice)
       };
       for (out_col, col) in group_col_li.iter().enumerate() {
-        let datum = if *col == self.group_col {
-          key_opt.map_or(Datum::Null, |v| self.key_kind.to_datum(v))
+        let datum = if *col == self.group_col
+          && let Some(v) = key_opt
+        {
+          self.key_kind.to_datum(v)?
         } else {
           Datum::Null
         };
@@ -460,11 +636,11 @@ impl IntGroupTable {
   }
 
   /// Converts accumulated state into the generic [`GroupValueLi`] for spilling.
-  pub(crate) fn into_group_value_li(self) -> GroupValueLi {
+  pub(crate) fn into_group_value_li(self) -> Result<GroupValueLi> {
     let mut out = Vec::with_capacity(self.group_len());
     let mut iter = self.agg_state_li.into_iter();
     for key in self.key_li {
-      let key_val = self.key_kind.to_owned_datum(key);
+      let key_val = self.key_kind.to_owned_datum(key)?;
       let mut state_li = Vec::with_capacity(self.agg_cnt);
       for _ in 0..self.agg_cnt {
         if let Some(state) = iter.next() {
@@ -476,38 +652,23 @@ impl IntGroupTable {
     if let Some(state_li) = self.null_agg_li {
       out.push((vec![OwnedDatum::Null], GroupState::from_state_li(state_li)));
     }
-    out
+    Ok(out)
   }
 
   /// Converts accumulated state into a generic [`GroupTable`] on lane fallback.
   pub(crate) fn into_group_table(self) -> Result<GroupTable> {
-    let key_kind = self.key_kind;
-    let agg_cnt = self.agg_cnt;
-    let mut table = GroupTable::with_capacity(self.group_len());
+    let group_li = self.into_group_value_li()?;
+    let mut table = GroupTable::with_capacity(group_li.len());
     let mut key_buf: SmallVec<[u8; 32]> = SmallVec::new();
     let mut raw_buf: SmallVec<[u8; 64]> = SmallVec::new();
-    let mut iter = self.agg_state_li.into_iter();
-    let mut push_group = |key_opt: Option<i64>, state_li: Vec<AggState>| -> Result<()> {
-      let key_owned = key_opt.map_or(OwnedDatum::Null, |v| key_kind.to_owned_datum(v));
-      let key_datum = key_owned.as_datum();
-      let col_slice = [key_datum];
-      encode_group_key_into_small(&col_slice, &[0], &mut key_buf, &mut raw_buf)?;
-      let index = table.group_li.len();
-      table.map.insert(key_buf.clone(), index);
-      table.push_group(vec![key_owned], GroupState::from_state_li(state_li));
-      Ok(())
-    };
-    for key in self.key_li {
-      let mut state_li = Vec::with_capacity(agg_cnt);
-      for _ in 0..agg_cnt {
-        if let Some(state) = iter.next() {
-          state_li.push(state);
-        }
+    for (key_vec, state) in group_li {
+      if let [key_owned] = key_vec.as_slice() {
+        let col_slice = [key_owned.as_datum()];
+        encode_group_key_into_small(&col_slice, &[0], &mut key_buf, &mut raw_buf)?;
+        let index = table.group_li.len();
+        table.map.insert(key_buf.clone(), index);
       }
-      push_group(Some(key), state_li)?;
-    }
-    if let Some(state_li) = self.null_agg_li {
-      push_group(None, state_li)?;
+      table.push_group(key_vec, state);
     }
     Ok(table)
   }
@@ -544,15 +705,15 @@ impl AggState {
     }
   }
 
-  /// Direct primitive `i64` accumulation for `SUM`/`AVG`.
+  /// Direct primitive `i128` accumulation for `SUM`/`AVG`.
   ///
   /// Returns the heap byte delta when an inline decimal spills to `BigDecimal`.
   #[inline]
-  pub(crate) fn feed_sum_i64_fast(&mut self, raw: i64) -> usize {
+  pub(crate) fn feed_sum_i128_fast(&mut self, raw: i128) -> usize {
     let Some((int, dec, float, mode, cnt)) = self.sum_parts_mut() else {
       return 0;
     };
-    let delta = sum_add_int(int, dec, float, mode, i128::from(raw));
+    let delta = sum_add_int(int, dec, float, mode, raw);
     *cnt = cnt.saturating_add(1);
     delta
   }
@@ -578,5 +739,33 @@ impl AggState {
     let delta = sum_add_small(int, dec, float, mode, coef, scale);
     *cnt = cnt.saturating_add(1);
     delta
+  }
+
+  /// Direct primitive accumulation for `MIN`/`MAX` over fixed-width scalar lanes.
+  #[inline]
+  pub(crate) fn feed_extreme_fast<T: Copy + Ord>(
+    &mut self,
+    val: T,
+    extract: fn(&OwnedDatum) -> Option<T>,
+    wrap: fn(T) -> OwnedDatum,
+  ) {
+    let (slot, is_min) = match self {
+      Self::Min(slot) => (slot, true),
+      Self::Max(slot) => (slot, false),
+      _ => return,
+    };
+    let replace = match slot.as_ref().and_then(extract) {
+      None => true,
+      Some(cur) => {
+        if is_min {
+          val < cur
+        } else {
+          val > cur
+        }
+      }
+    };
+    if replace {
+      *slot = Some(wrap(val));
+    }
   }
 }

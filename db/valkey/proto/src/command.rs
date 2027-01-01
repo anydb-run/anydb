@@ -5,81 +5,230 @@
 //! [`CmdArgLi::parse_core`] then recognizes the connection commands the
 //! session dispatches before the per-database command table.
 
+use core::{fmt, mem};
+
 use crate::{
   RespVersion,
   error::{Error, Result},
-  frame::RespFrame,
-  inline::{CmdArg, parse_inline},
+  frame::{PREALLOC_CAP, RespFrame},
+  inline::{CmdArg, parse_inline_into},
 };
 
-/// Argument list of one command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+const INLINE_SLOTS: usize = 8;
+
+/// Argument list of one command with inline small-arity slots and reusable
+/// overflow capacity across [`Self::clear`] calls.
+#[derive(Clone)]
 pub struct CmdArgLi<'a> {
-  arg_li: Vec<CmdArg<'a>>,
+  inline: [CmdArg<'a>; INLINE_SLOTS],
+  inline_len: usize,
+  overflow: Vec<CmdArg<'a>>,
+  in_overflow: bool,
+}
+
+impl fmt::Debug for CmdArgLi<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("CmdArgLi")
+      .field("arg_li", &self.arg_li())
+      .finish()
+  }
+}
+
+impl PartialEq for CmdArgLi<'_> {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.arg_li() == other.arg_li()
+  }
+}
+
+impl Eq for CmdArgLi<'_> {}
+
+impl Default for CmdArgLi<'_> {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
 }
 
 impl<'a> CmdArgLi<'a> {
+  /// Creates an empty reusable argument buffer with zero heap allocations.
+  #[inline]
+  #[must_use]
+  pub const fn new() -> Self {
+    Self {
+      inline: [const { CmdArg::Borrowed(b"") }; INLINE_SLOTS],
+      inline_len: 0,
+      overflow: Vec::new(),
+      in_overflow: false,
+    }
+  }
+
+  /// Creates an empty buffer preallocated for at least `cap` arguments.
+  #[must_use]
+  pub fn with_capacity(cap: usize) -> Self {
+    if cap <= INLINE_SLOTS {
+      Self::new()
+    } else {
+      Self {
+        inline: [const { CmdArg::Borrowed(b"") }; INLINE_SLOTS],
+        inline_len: 0,
+        overflow: Vec::with_capacity(cap),
+        in_overflow: true,
+      }
+    }
+  }
+
+  /// Number of argument slots available without reallocating.
+  #[inline]
+  #[must_use]
+  pub fn capacity(&self) -> usize {
+    INLINE_SLOTS.max(self.overflow.capacity())
+  }
+
+  /// Clears all arguments while retaining any allocated overflow capacity.
+  #[inline]
+  pub fn clear(&mut self) {
+    if self.in_overflow {
+      self.overflow.clear();
+      self.in_overflow = false;
+    } else {
+      for slot in &mut self.inline[..self.inline_len] {
+        *slot = CmdArg::Borrowed(b"");
+      }
+      self.inline_len = 0;
+    }
+  }
+
+  /// Clears previous arguments and prepares slot storage for `expected` items.
+  #[inline]
+  pub(crate) fn prepare_slots(&mut self, expected: usize) {
+    self.clear();
+    if expected > INLINE_SLOTS {
+      let cap = expected.min(PREALLOC_CAP);
+      if self.overflow.capacity() < cap {
+        self.overflow.reserve(cap);
+      }
+      self.in_overflow = true;
+    }
+  }
+
+  /// Appends one argument, spilling into the reusable overflow vector only when
+  /// more than [`INLINE_SLOTS`] arguments are present.
+  #[inline]
+  pub(crate) fn push(&mut self, arg: CmdArg<'a>) {
+    if self.in_overflow {
+      self.overflow.push(arg);
+      return;
+    }
+    if self.inline_len < INLINE_SLOTS {
+      self.inline[self.inline_len] = arg;
+      self.inline_len += 1;
+      return;
+    }
+    self.overflow.clear();
+    self.overflow.reserve(INLINE_SLOTS + 1);
+    for slot in &mut self.inline {
+      self
+        .overflow
+        .push(mem::replace(slot, CmdArg::Borrowed(b"")));
+    }
+    self.inline_len = 0;
+    self.in_overflow = true;
+    self.overflow.push(arg);
+  }
+
   /// Slices a RESP array of bulk or simple strings into command arguments.
   pub fn from_frame(frame: &RespFrame<'a>) -> Result<Self> {
     let RespFrame::Array(Some(item_li)) = frame else {
       return Err(Error::Command);
     };
-    let mut arg_li = Vec::with_capacity(item_li.len());
+    let mut out = Self::with_capacity(item_li.len());
     for item in item_li {
       match item {
         RespFrame::Bulk(Some(raw)) | RespFrame::Simple(raw) => {
-          arg_li.push(CmdArg::Borrowed(raw));
+          out.push(CmdArg::Borrowed(raw));
         }
         _ => return Err(Error::Command),
       }
     }
-    Ok(Self { arg_li })
+    Ok(out)
   }
 
   /// Splits an inline line into command arguments.
   pub fn from_inline(line: &'a [u8]) -> Result<Self> {
-    Ok(Self::from_arg_li(parse_inline(line)?))
+    let mut out = Self::new();
+    parse_inline_into(line, &mut out)?;
+    Ok(out)
   }
 
   /// Wraps an already decoded argument list.
   #[must_use]
   pub fn from_arg_li(arg_li: Vec<CmdArg<'a>>) -> Self {
-    Self { arg_li }
+    if arg_li.is_empty() {
+      Self::new()
+    } else {
+      Self {
+        inline: [const { CmdArg::Borrowed(b"") }; INLINE_SLOTS],
+        inline_len: 0,
+        overflow: arg_li,
+        in_overflow: true,
+      }
+    }
   }
 
   /// Command name, or `None` for an empty request.
   #[inline]
   #[must_use]
   pub fn name(&self) -> Option<&[u8]> {
-    self.arg_li.first().map(CmdArg::as_bytes)
+    self.arg_li().first().map(CmdArg::as_bytes)
   }
 
   /// Every argument including the command name.
   #[inline]
   #[must_use]
   pub fn arg_li(&self) -> &[CmdArg<'a>] {
-    &self.arg_li
+    if self.in_overflow {
+      &self.overflow
+    } else {
+      &self.inline[..self.inline_len]
+    }
   }
 
   /// Arguments after the command name.
   #[inline]
   #[must_use]
   pub fn rest(&self) -> &[CmdArg<'a>] {
-    self.arg_li.get(1..).unwrap_or(&[])
+    self.arg_li().get(1..).unwrap_or(&[])
   }
 
   /// Number of arguments including the command name.
   #[inline]
   #[must_use]
   pub fn len(&self) -> usize {
-    self.arg_li.len()
+    if self.in_overflow {
+      self.overflow.len()
+    } else {
+      self.inline_len
+    }
   }
 
   /// Whether no argument is present.
   #[inline]
   #[must_use]
   pub fn is_empty(&self) -> bool {
-    self.arg_li.is_empty()
+    self.len() == 0
+  }
+
+  /// Parses arguments of a `HELLO` command without re-checking the command name.
+  #[inline]
+  pub fn parse_hello_args(&self) -> Result<HelloArg<'_>> {
+    parse_hello(self.rest())
+  }
+
+  /// Parses arguments of an `AUTH` command without re-checking the command name.
+  #[inline]
+  pub fn parse_auth_args(&self) -> Result<AuthArg<'_>> {
+    parse_auth(self.rest())
   }
 
   /// Recognizes one core connection command.
@@ -88,11 +237,10 @@ impl<'a> CmdArgLi<'a> {
   /// table. A known name with a malformed argument list fails; any other name
   /// yields [`CoreCmd::Other`] so the caller can consult its command table.
   pub fn parse_core(&self) -> Result<CoreCmd<'_>> {
-    let Some(name) = self.arg_li.first() else {
+    let Some(name) = self.name() else {
       return Ok(CoreCmd::Other);
     };
-    let rest = &self.arg_li[1..];
-    let name = name.as_bytes();
+    let rest = self.rest();
     if name.eq_ignore_ascii_case(b"HELLO") {
       Ok(CoreCmd::Hello(parse_hello(rest)?))
     } else if name.eq_ignore_ascii_case(b"AUTH") {

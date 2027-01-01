@@ -60,9 +60,8 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       if missing_pk_constraint(&table).is_some() {
         let oid_map =
           scope_oid_map.get_or_insert_with(|| cached_db_oid_map(self.ctx, self.source, org, db));
-        if let Some((idx, _)) = effective_index_li(&table, oid_map)
-          .into_iter()
-          .find(|(idx, _)| idx.pg_oid == oid)
+        if let Some(idx) = synthesized_pk_index(&table, oid_map)
+          && idx.pg_oid == oid
         {
           return Some((table.meta.schema_id, idx.name.to_string()));
         }
@@ -309,9 +308,8 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         if missing_pk_constraint(&table).is_some() {
           let oid_map =
             scope_oid_map.get_or_insert_with(|| cached_db_oid_map(self.ctx, self.source, org, db));
-          if let Some((idx, _)) = effective_index_li(&table, oid_map)
-            .into_iter()
-            .find(|(idx, _)| idx.name.as_str() == rel_name)
+          if let Some(idx) = synthesized_pk_index(&table, oid_map)
+            && idx.name.as_str() == rel_name
           {
             return Some(idx.pg_oid);
           }

@@ -86,15 +86,11 @@ pub trait SnapPayloadStore: Clone + 'static {
   }
 
   /// Removes obsolete external snapshot files except `keep_epoch` and any `pinned_epochs`.
-  ///
-  /// Stores without separate external snapshot files may inherit this no-op default.
   fn prune_snapshots(
     &self,
-    _keep_epoch: Option<u64>,
-    _pinned_epochs: &[u64],
-  ) -> impl Future<Output = DriverResult<()>> {
-    async { Ok(()) }
-  }
+    keep_epoch: Option<u64>,
+    pinned_epochs: &[u64],
+  ) -> impl Future<Output = DriverResult<()>>;
 }
 
 async fn stream_snapshot_payload_with<S, F>(

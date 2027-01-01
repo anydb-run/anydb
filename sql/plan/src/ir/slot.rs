@@ -62,7 +62,9 @@ impl BoundValue {
       Self::Bytea(raw) => String::from_utf8_lossy(raw).into_owned(),
       Self::Date(day) => {
         let mut text = String::with_capacity(16);
-        let _ = write_date(&mut text, *day);
+        if write_date(&mut text, *day).is_err() {
+          return day.to_string();
+        }
         text
       }
       Self::Timestamp(micro) => {

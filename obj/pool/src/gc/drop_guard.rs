@@ -12,6 +12,7 @@ use crate::{
   catalog::{GcHandoffKind, PersistedGcHandoff},
   cluster::PoolCluster,
   error::PoolResult,
+  hedged::TailCancelToken,
 };
 
 const MAX_DROP_GC_QUEUE: usize = 4096;
@@ -138,6 +139,7 @@ pub(crate) struct UnpublishedExtentGuard {
   chunk_cnt: u32,
   kind: GcHandoffKind,
   armed: bool,
+  tail_cancel: Option<Rc<TailCancelToken>>,
 }
 
 impl UnpublishedExtentGuard {
@@ -157,6 +159,7 @@ impl UnpublishedExtentGuard {
       chunk_cnt: 0,
       kind: GcHandoffKind::UnpublishedInflight,
       armed: true,
+      tail_cancel: None,
     }
   }
 
@@ -170,6 +173,17 @@ impl UnpublishedExtentGuard {
       chunk_cnt: 0,
       kind: GcHandoffKind::Unpublished,
       armed: false,
+      tail_cancel: None,
+    }
+  }
+
+  pub(crate) fn attach_tail_cancel(&mut self, token: Rc<TailCancelToken>) {
+    self.tail_cancel = Some(token);
+  }
+
+  pub(crate) fn cancel_tail(&self) {
+    if let Some(ref token) = self.tail_cancel {
+      token.cancel();
     }
   }
 
@@ -193,6 +207,11 @@ impl UnpublishedExtentGuard {
 
   pub(crate) fn disarm(&mut self) {
     self.armed = false;
+    if let Some(ref token) = self.tail_cancel
+      && !token.is_cancelled()
+    {
+      token.mark_committed();
+    }
   }
 
   pub(crate) fn to_handoff(&self, kind: GcHandoffKind) -> PersistedGcHandoff {
@@ -214,16 +233,19 @@ impl UnpublishedExtentGuard {
 
 impl Drop for UnpublishedExtentGuard {
   fn drop(&mut self) {
-    if self.armed && self.chunk_cnt > 0 {
-      let handoff = PersistedGcHandoff {
-        kind: self.kind,
-        pool_id: self.pool_id,
-        set_id: self.set_id,
-        version: self.version,
-        chunk_cnt: self.chunk_cnt,
-        key: self.key.as_str().to_owned(),
-      };
-      self.queue.borrow_mut().push(handoff);
+    if self.armed {
+      self.cancel_tail();
+      if self.chunk_cnt > 0 {
+        let handoff = PersistedGcHandoff {
+          kind: self.kind,
+          pool_id: self.pool_id,
+          set_id: self.set_id,
+          version: self.version,
+          chunk_cnt: self.chunk_cnt,
+          key: self.key.as_str().to_owned(),
+        };
+        self.queue.borrow_mut().push(handoff);
+      }
     }
   }
 }

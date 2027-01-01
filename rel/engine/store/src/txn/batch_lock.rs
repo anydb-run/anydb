@@ -270,7 +270,13 @@ impl<B: KvStore> SqlTxn<B> {
 }
 
 /// Deduplicates `key_li`, returning each unique slice and the slot of every input.
-fn dedup_key_slices<'a>(key_li: &[&'a [u8]]) -> (Vec<&'a [u8]>, Vec<usize>) {
+pub(super) fn dedup_key_slices<'a>(key_li: &[&'a [u8]]) -> (Vec<&'a [u8]>, Vec<usize>) {
+  if key_li.is_empty() {
+    return (Vec::new(), Vec::new());
+  }
+  if let [only] = key_li {
+    return (vec![*only], vec![0]);
+  }
   let mut slot_of: HashMap<&'a [u8], usize> = HashMap::with_capacity(key_li.len());
   let mut unique_li: Vec<&'a [u8]> = Vec::with_capacity(key_li.len());
   let mut input_slot_li: Vec<usize> = Vec::with_capacity(key_li.len());
@@ -290,7 +296,10 @@ fn dedup_key_slices<'a>(key_li: &[&'a [u8]]) -> (Vec<&'a [u8]>, Vec<usize>) {
 }
 
 /// Expands one unique result per input position.
-fn expand_out(unique_out: &[Option<Vec<u8>>], input_slot_li: &[usize]) -> Vec<Option<Vec<u8>>> {
+pub(super) fn expand_out(
+  unique_out: &[Option<Vec<u8>>],
+  input_slot_li: &[usize],
+) -> Vec<Option<Vec<u8>>> {
   input_slot_li
     .iter()
     .map(|&slot| unique_out.get(slot).cloned().flatten())

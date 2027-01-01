@@ -602,8 +602,8 @@ impl UsageCollector {
   ) -> Result<(usize, bool)> {
     self.drain();
     ensure_live(budget, abort)?;
-    let dirty_li = self.batch.snapshot_dirty_li();
-    let meta_dirty_li = self.meta_batch.snapshot_dirty_li();
+    let dirty_li = self.batch.try_snapshot_dirty_li()?;
+    let meta_dirty_li = self.meta_batch.try_snapshot_dirty_li()?;
     if dirty_li.is_empty() && meta_dirty_li.is_empty() && self.pending_ack_li.is_empty() {
       return Ok((0, false));
     }

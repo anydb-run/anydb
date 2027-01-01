@@ -1,0 +1,330 @@
+//! Fail-closed regression tests for usage key scanning, watermark deletion,
+//! negative rollup decoding, and dirty batch snapshot consistency.
+
+use core::{
+  future::Future,
+  hint::spin_loop,
+  pin::Pin,
+  task::{Context, Poll, Waker},
+};
+use std::error::Error as StdError;
+
+use anydb_base::{DatabaseId, MetaUsageDelta, OrgId, RawUsageDelta, TimeoutBudget, UserId};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_rel_sys::{USAGE_DELTA_SCHEMA, UsageDeltaRow, UsageRollupRow};
+use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_rel::RelRow;
+use anydb_spi_type::EngineId;
+use anydb_usage::{
+  Error, GRANULARITY_LIFETIME, KvUsageStore, SUBJECT_DB, SUBJECT_TENANT, SUBJECT_USER,
+  UnifiedMetaUsageBatch, UnifiedUsageBatch, UsageStore, UsageTarget, all_colocated_range,
+  delta_to_usage_row, encode_usage_delta_row, encode_usage_rollup_row, tenant_table_range,
+  try_org_space_from_rollups, try_user_space_from_rollups, usage_delta_key, usage_rollup_key,
+};
+use hio_sync::AbortSource;
+
+type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
+
+fn block_on<F: Future>(mut fut: Pin<Box<F>>) -> F::Output {
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+      return out;
+    }
+    spin_loop();
+  }
+}
+
+fn colocated_custom_key(shard: &[u8], table_id: u64, tag: u8, handle: &[u8]) -> Vec<u8> {
+  let mut key = Vec::with_capacity(11 + shard.len() + handle.len());
+  key.push(b's');
+  key.push(shard.len() as u8);
+  key.extend_from_slice(shard);
+  key.extend_from_slice(&table_id.to_be_bytes());
+  key.push(tag);
+  key.extend_from_slice(handle);
+  key
+}
+
+async fn put_raw(kv: &impl KvStore, key: Vec<u8>, val: Vec<u8>) -> TestResult {
+  let fence = kv.shard_fence(&key)?;
+  kv.write_batch(
+    &[fence],
+    &[WriteItem {
+      key,
+      op: WriteOp::Put(val),
+      cond: WriteCond::None,
+    }],
+    None,
+  )
+  .await?;
+  Ok(())
+}
+
+#[test]
+fn scan_stream_and_deletion_fail_closed_on_corrupt_usage_primary_keys() -> TestResult {
+  block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let sys = cluster.scoped_by_name("anydb")?;
+    let pg = cluster.scoped_by_name("anydb_pg")?;
+    let store = KvUsageStore::new(sys)
+      .with_engine(EngineId::PG, pg.clone())
+      .with_shared_engine(EngineId::VALKEY, EngineId::PG);
+    let abort = AbortSource::new().token();
+    let budget = TimeoutBudget::empty();
+    let pg_target = UsageTarget::Engine(EngineId::PG);
+    let vk_target = UsageTarget::Engine(EngineId::VALKEY);
+
+    // Non-usage colocated tables and auxiliary tags must remain skippable without error.
+    let custom_table_key = colocated_custom_key(&1_u64.to_be_bytes(), 100, b'r', b"ok");
+    let aux_quota_key =
+      colocated_custom_key(&1_u64.to_be_bytes(), UsageDeltaRow::TABLE.get(), b'q', &[1]);
+    put_raw(&pg, custom_table_key, vec![1, 2]).await?;
+    put_raw(&pg, aux_quota_key, vec![3, 4]).await?;
+    assert_eq!(
+      store
+        .scan_range(vk_target, &all_colocated_range(), budget, &abort)
+        .await?
+        .len(),
+      2
+    );
+
+    // Advance folded watermark for PG before testing deletion_before_watermark.
+    assert_eq!(
+      store
+        .fold_sealed_hours([pg_target], 10, budget, &abort)
+        .await?,
+      0
+    );
+
+    // Corrupt primary key handle in usage_delta (table 6) must fail closed on scan and delete.
+    let corrupt_pk_key = colocated_custom_key(
+      &2_u64.to_be_bytes(),
+      UsageDeltaRow::TABLE.get(),
+      b'r',
+      b"short",
+    );
+    put_raw(&pg, corrupt_pk_key.clone(), vec![9, 9]).await?;
+
+    let vk_scan = store
+      .scan_range(vk_target, &all_colocated_range(), budget, &abort)
+      .await;
+    assert!(matches!(vk_scan, Err(Error::CorruptValue)));
+
+    let pg_scan = store
+      .scan_range(pg_target, &all_colocated_range(), budget, &abort)
+      .await;
+    assert!(matches!(pg_scan, Err(Error::CorruptValue)));
+
+    let del_res = store
+      .delete_range(pg_target, &all_colocated_range(), budget, &abort)
+      .await;
+    assert!(matches!(del_res, Err(Error::CorruptValue)));
+
+    // Clean up the corrupt key and verify non-8-byte usage shard also fails closed.
+    let fence = pg.shard_fence(&corrupt_pk_key)?;
+    pg.delete_range(
+      &[fence],
+      &corrupt_pk_key,
+      &[b's', 8, 0, 0, 0, 0, 0, 0, 0, 3],
+      None,
+    )
+    .await?;
+    let bad_shard_usage =
+      colocated_custom_key(&[1, 2, 3, 4], UsageRollupRow::TABLE.get(), b'r', &[0; 24]);
+    put_raw(&pg, bad_shard_usage, vec![7]).await?;
+    let bad_shard_scan = store
+      .scan_range(pg_target, &all_colocated_range(), budget, &abort)
+      .await;
+    assert!(matches!(bad_shard_scan, Err(Error::CorruptValue)));
+    Ok(())
+  }))
+}
+
+#[test]
+fn rollup_decoding_and_store_reads_reject_negative_signed_counts() -> TestResult {
+  let valid_row = UsageRollupRow {
+    tenant_id: 1,
+    subject_kind: SUBJECT_TENANT,
+    subject_id: 1,
+    engine_id: EngineId::PG.get(),
+    granularity: GRANULARITY_LIFETIME,
+    period_ts: 0,
+    obj_cnt: 3,
+    byte_cnt: 42,
+    req_cnt: 1,
+    in_byte: 5,
+    out_byte: u64::MAX,
+    lua_cpu_ns: 0,
+  };
+  let mut neg_base_bytes = valid_row.clone();
+  neg_base_bytes.byte_cnt = -1;
+  assert!(matches!(
+    try_user_space_from_rollups(&neg_base_bytes, None),
+    Err(Error::CorruptValue)
+  ));
+  assert!(matches!(
+    try_org_space_from_rollups(&neg_base_bytes, None),
+    Err(Error::CorruptValue)
+  ));
+
+  let mut neg_extra_obj = valid_row.clone();
+  neg_extra_obj.obj_cnt = -7;
+  assert!(matches!(
+    try_user_space_from_rollups(&valid_row, Some(&neg_extra_obj)),
+    Err(Error::CorruptValue)
+  ));
+  assert!(matches!(
+    try_org_space_from_rollups(&valid_row, Some(&neg_extra_obj)),
+    Err(Error::CorruptValue)
+  ));
+
+  block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let sys = cluster.scoped_by_name("anydb")?;
+    let pg = cluster.scoped_by_name("anydb_pg")?;
+    let store = KvUsageStore::new(sys).with_engine(EngineId::PG, pg.clone());
+    let abort = AbortSource::new().token();
+    let budget = TimeoutBudget::empty();
+    let target = UsageTarget::Engine(EngineId::PG);
+
+    // Seed negative DB, user, and org rollup rows and verify reads and folding reject them.
+    let db_key = usage_rollup_key(
+      1,
+      SUBJECT_DB,
+      10,
+      EngineId::PG.get(),
+      GRANULARITY_LIFETIME,
+      0,
+    );
+    let db_row = UsageRollupRow {
+      tenant_id: 1,
+      subject_kind: SUBJECT_DB,
+      subject_id: 10,
+      engine_id: EngineId::PG.get(),
+      granularity: GRANULARITY_LIFETIME,
+      period_ts: 0,
+      obj_cnt: 0,
+      byte_cnt: -100,
+      req_cnt: 1,
+      in_byte: 1,
+      out_byte: u64::MAX,
+      lua_cpu_ns: 0,
+    };
+    put_raw(
+      &pg,
+      db_key.into_vec(),
+      encode_usage_rollup_row(&db_row)?.into_vec(),
+    )
+    .await?;
+    assert!(matches!(
+      store
+        .read_db_summary(target, OrgId::new(1), DatabaseId::new(10), budget, &abort)
+        .await,
+      Err(Error::CorruptValue)
+    ));
+
+    let user_key = usage_rollup_key(
+      1,
+      SUBJECT_USER,
+      1,
+      EngineId::PG.get(),
+      GRANULARITY_LIFETIME,
+      0,
+    );
+    let mut user_row = db_row.clone();
+    user_row.subject_kind = SUBJECT_USER;
+    user_row.subject_id = 1;
+    put_raw(
+      &pg,
+      user_key.into_vec(),
+      encode_usage_rollup_row(&user_row)?.into_vec(),
+    )
+    .await?;
+    assert!(matches!(
+      store
+        .read_user_space(target, OrgId::new(1), UserId::new(1), budget, &abort)
+        .await,
+      Err(Error::CorruptValue)
+    ));
+
+    let org_key = usage_rollup_key(
+      1,
+      SUBJECT_TENANT,
+      1,
+      EngineId::PG.get(),
+      GRANULARITY_LIFETIME,
+      0,
+    );
+    let mut org_row = db_row;
+    org_row.subject_kind = SUBJECT_TENANT;
+    org_row.subject_id = 1;
+    put_raw(
+      &pg,
+      org_key.into_vec(),
+      encode_usage_rollup_row(&org_row)?.into_vec(),
+    )
+    .await?;
+    assert!(matches!(
+      store
+        .read_org_space(target, OrgId::new(1), budget, &abort)
+        .await,
+      Err(Error::CorruptValue)
+    ));
+
+    // Folding a sealed delta against a corrupt negative DB rollup must also fail closed.
+    let delta_key = usage_delta_key(1, SUBJECT_DB, 10, EngineId::PG.get(), 5);
+    let delta_val = encode_usage_delta_row(&delta_to_usage_row(
+      1,
+      SUBJECT_DB,
+      10,
+      EngineId::PG,
+      5,
+      RawUsageDelta::new(1, 0, 10),
+    ))?;
+    put_raw(&pg, delta_key.into_vec(), delta_val.into_vec()).await?;
+    assert!(matches!(
+      store.fold_sealed_hours([target], 10, budget, &abort).await,
+      Err(Error::CorruptValue)
+    ));
+
+    // Verify scan on single-table range stays clean when valid delta row is present.
+    assert_eq!(
+      store
+        .scan_range(
+          target,
+          &tenant_table_range(1, &USAGE_DELTA_SCHEMA),
+          budget,
+          &abort
+        )
+        .await?
+        .len(),
+      1
+    );
+    Ok(())
+  }))
+}
+
+#[test]
+fn try_snapshot_dirty_li_preserves_cancelled_zero_buckets() -> TestResult {
+  let mut raw = UnifiedUsageBatch::with_limits(8, 16, 16);
+  let raw_k = (OrgId::new(1), DatabaseId::new(2), UserId::new(3), 40);
+  assert!(raw.record(raw_k, RawUsageDelta::new(0, 0, 12)));
+  assert!(raw.record(raw_k, RawUsageDelta::new(0, 0, -12)));
+  let raw_snap = raw.try_snapshot_dirty_li()?;
+  assert_eq!(raw_snap, vec![(raw_k, RawUsageDelta::default())]);
+  raw.clear_dirty_li(&raw_snap);
+  assert!(raw.try_snapshot_dirty_li()?.is_empty());
+  assert!(raw.clear_if_clean());
+
+  let mut meta = UnifiedMetaUsageBatch::with_limits(8, 16, 16);
+  let meta_k = (OrgId::new(1), DatabaseId::new(2), 41);
+  assert!(meta.record(meta_k, MetaUsageDelta::new(8, 0, 0, 0)));
+  assert!(meta.record(meta_k, MetaUsageDelta::new(-8, 0, 0, 0)));
+  let meta_snap = meta.try_snapshot_dirty_li()?;
+  assert_eq!(meta_snap, vec![(meta_k, MetaUsageDelta::default())]);
+  meta.clear_dirty_li(&meta_snap);
+  assert!(meta.try_snapshot_dirty_li()?.is_empty());
+  assert!(meta.clear_if_clean());
+  Ok(())
+}

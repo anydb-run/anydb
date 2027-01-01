@@ -479,3 +479,145 @@ fn mixed_width_float_comparison_follows_query_order() {
     Ordering::Less
   );
 }
+
+#[test]
+fn deep_expression_preserves_col_slot_and_sys_bounds() -> TestResult {
+  use anydb_exec::{EvalScratch, SlotValue, eval_expr, eval_expr_with};
+  use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
+  use anydb_plan::{BoundValue, ExprTy, PlanIr, Slot};
+
+  fn build_deep_plan(sys_at_top: bool) -> Result<(PlanIr, ExprId), Box<dyn error::Error>> {
+    let mut plan = PlanIr::new();
+    plan.slot_li.push(Slot::Literal(BoundValue::Int8(1)));
+    plan.slot_li.push(Slot::Literal(BoundValue::Int8(2)));
+    plan.slot_li.push(Slot::Literal(BoundValue::Int8(3)));
+    plan.slot_li.push(Slot::Param(0));
+
+    let bool_ty = ExprTy {
+      sql_type: SqlType::Bool,
+      nullable: false,
+    };
+    let int_ty = ExprTy {
+      sql_type: SqlType::Int8,
+      nullable: true,
+    };
+    let col = plan.push_expr(ExprNode::Column(4), int_ty)?;
+    let param = plan.push_expr(ExprNode::Param(3), int_ty)?;
+    let eq_node = plan.push_expr(
+      ExprNode::IsDistinct {
+        left: col,
+        right: param,
+        negated: true,
+      },
+      bool_ty,
+    )?;
+
+    let rand_node = plan.push_expr(
+      ExprNode::FuncCall {
+        id: FuncId::Random,
+        arg_li: 0..0,
+      },
+      ExprTy {
+        sql_type: SqlType::Float8,
+        nullable: false,
+      },
+    )?;
+    let zero = plan.push_expr(
+      ExprNode::Float8(0.0),
+      ExprTy {
+        sql_type: SqlType::Float8,
+        nullable: false,
+      },
+    )?;
+    let rand_ok = plan.push_expr(
+      ExprNode::Binary {
+        op: BinaryOp::Ge,
+        left: rand_node,
+        right: zero,
+      },
+      bool_ty,
+    )?;
+
+    let mut cur = if sys_at_top {
+      eq_node
+    } else {
+      plan.push_expr(ExprNode::And(eq_node, rand_ok), bool_ty)?
+    };
+    let true_node = plan.push_expr(ExprNode::Bool(true), bool_ty)?;
+    let false_node = plan.push_expr(ExprNode::Bool(false), bool_ty)?;
+    let null_bool = plan.push_expr(
+      ExprNode::Null,
+      ExprTy {
+        sql_type: SqlType::Bool,
+        nullable: true,
+      },
+    )?;
+
+    for depth in 0..530_usize {
+      cur = match depth % 4 {
+        0 => plan.push_expr(ExprNode::And(true_node, cur), bool_ty)?,
+        1 => plan.push_expr(ExprNode::Or(false_node, cur), bool_ty)?,
+        2 => {
+          let arg_start = plan.push_expr_arg(null_bool)?;
+          let arg_end = plan.push_expr_arg(cur)?.saturating_add(1);
+          plan.push_expr(ExprNode::Coalesce(arg_start..arg_end), bool_ty)?
+        }
+        _ => {
+          let when_start = plan.push_expr_arg(false_node)?;
+          let when_end = plan.push_expr_arg(false_node)?.saturating_add(1);
+          plan.push_expr(
+            ExprNode::Case {
+              when_li: when_start..when_end,
+              default: cur,
+            },
+            bool_ty,
+          )?
+        }
+      };
+    }
+
+    if sys_at_top {
+      cur = plan.push_expr(ExprNode::And(rand_ok, cur), bool_ty)?;
+    }
+    Ok((plan, cur))
+  }
+
+  let row = vec![
+    OwnedDatum::Int8(10),
+    OwnedDatum::Int8(20),
+    OwnedDatum::Int8(30),
+    OwnedDatum::Int8(40),
+    OwnedDatum::Int8(42),
+  ];
+  let matching_slot = SlotValue {
+    param_li: vec![OwnedDatum::Int8(42)],
+    ..SlotValue::default()
+  };
+  let mismatch_slot = SlotValue {
+    param_li: vec![OwnedDatum::Int8(99)],
+    ..SlotValue::default()
+  };
+
+  for sys_at_top in [false, true] {
+    let (plan, root) = build_deep_plan(sys_at_top)?;
+    let plan_ref = PlanIr::as_ref(&plan);
+    let mut scratch = EvalScratch::new(&plan_ref);
+    assert_eq!(
+      eval_expr_with(&plan_ref, root, &row, &matching_slot, &mut scratch)?,
+      OwnedDatum::Bool(true)
+    );
+    assert_eq!(
+      eval_expr_with(&plan_ref, root, &row, &mismatch_slot, &mut scratch)?,
+      OwnedDatum::Bool(false)
+    );
+    assert_eq!(
+      eval_expr(&plan_ref, root, &row, &matching_slot)?,
+      OwnedDatum::Bool(true)
+    );
+    assert_eq!(
+      eval_expr(&plan_ref, root, &row, &mismatch_slot)?,
+      OwnedDatum::Bool(false)
+    );
+  }
+  Ok(())
+}

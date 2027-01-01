@@ -314,7 +314,7 @@ fn unchanged_toast_column_keeps_the_stored_value() {
     let mut sink = RecordingSink {
       existing: Some(InboundRow {
         value_li: vec![Some(b"1".to_vec()), Some(b"stored".to_vec())],
-        binary_li: Vec::new(),
+        binary_li: vec![false, false],
       }),
       ..RecordingSink::default()
     };

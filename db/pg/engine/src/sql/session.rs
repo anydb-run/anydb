@@ -196,6 +196,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         undo_li: Vec::new(),
         savepoint_li: SavepointStack::default(),
         defer_autoid,
+        tz_cache: None,
       },
       plan: PlanPlane {
         cached_epoch: 0,
@@ -205,6 +206,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         prepared: HashMap::new(),
         portal: HashMap::new(),
         active_portal: RefCell::new(None),
+        param_scratch: Vec::new(),
         cursor: HashMap::new(),
       },
       output: OutputPlane {

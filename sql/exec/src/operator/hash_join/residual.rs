@@ -28,15 +28,58 @@ struct ResidualCandidate {
   handle: RowHandle,
 }
 
-/// Sparse columnar view over gathered candidate columns in `probe || build` order.
-struct ResidualJoinView {
-  row_cnt: usize,
-  col_len: usize,
-  lane_map: Vec<Option<usize>>,
-  lane_li: Vec<ColumnVec>,
+/// Probe-row span over one contiguous slice of `ResidualProbeScratch::cand_li`.
+#[derive(Clone, Copy)]
+struct ResidualProbeSpan {
+  probe_row: usize,
+  probe_phys_u32: u32,
+  cand_start: usize,
+  cand_end: usize,
+  initial_found: bool,
+  completed: bool,
+  end_cursor: ChainCursor,
 }
 
-impl ResidualJoinView {
+/// Persistent scratch buffers reused across batched residual probe calls.
+#[derive(Default)]
+struct ResidualProbeScratch {
+  cand_li: Vec<ResidualCandidate>,
+  probe_phys_li: Vec<u32>,
+  span_li: Vec<ResidualProbeSpan>,
+  lane_map: Vec<Option<usize>>,
+  lane_li: Vec<ColumnVec>,
+  hit_li: Vec<Option<(u32, u32)>>,
+  mask: Vec<u64>,
+}
+
+impl ResidualProbeScratch {
+  fn clear_batch(&mut self) {
+    self.cand_li.clear();
+    self.probe_phys_li.clear();
+    self.span_li.clear();
+    self.hit_li.clear();
+    self.mask.clear();
+    for lane in &mut self.lane_li {
+      lane.truncate(0);
+    }
+  }
+
+  fn reset(&mut self) {
+    self.clear_batch();
+    self.lane_map.clear();
+    self.lane_li.clear();
+  }
+}
+
+/// Sparse columnar view over gathered candidate columns in `probe || build` order.
+struct ResidualJoinView<'a> {
+  row_cnt: usize,
+  col_len: usize,
+  lane_map: &'a [Option<usize>],
+  lane_li: &'a [ColumnVec],
+}
+
+impl ResidualJoinView<'_> {
   fn lane(&self, col: usize) -> Option<&ColumnVec> {
     self
       .lane_map
@@ -54,7 +97,7 @@ impl ResidualJoinView {
   }
 }
 
-impl ColumnView for ResidualJoinView {
+impl ColumnView for ResidualJoinView<'_> {
   fn row_len(&self) -> usize {
     self.row_cnt
   }

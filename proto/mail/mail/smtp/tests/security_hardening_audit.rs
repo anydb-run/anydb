@@ -5,7 +5,7 @@
 #![cfg(all(feature = "recv", feature = "send"))]
 
 use core::{
-  cell::{Cell, RefCell},
+  cell::Cell,
   error::Error as StdError,
   net::{IpAddr, SocketAddr},
   time::Duration,
@@ -432,7 +432,7 @@ fn client_caps_unbounded_multiline_smtp_replies() -> TestResult {
     let listener = TcpListener::bind(core.clone(), "127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let srv_task = spawn_local(async move {
-      let Ok((tcp, _)) = listener.accept().await else {
+      let Ok((mut tcp, _)) = listener.accept().await else {
         return;
       };
       for _ in 0..80_u8 {

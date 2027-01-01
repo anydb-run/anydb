@@ -21,8 +21,26 @@ use plan::{apply_assignments, mark_non_finite_numeric_if_needed};
 use super::{prelude::*, *};
 use crate::{
   engine::{PRIV_SELECT, PRIV_UPDATE},
-  sql::diag::{check_deadline, store_error_diag},
+  sql::diag::{attach_secondary_detail, check_deadline, store_error_diag},
 };
+
+/// Rolls back `txn` after a terminal error, preserving `primary` and attaching
+/// any rollback failure to its detail line instead of swallowing it.
+async fn rollback_with_primary<B: KvStore + Clone + 'static>(
+  txn: &mut SqlTxn<B>,
+  primary: Box<PgDiag>,
+) -> Box<PgDiag> {
+  match txn.rollback().await {
+    Ok(()) => primary,
+    Err(rb_err) => {
+      log::warn!(
+        "fast update rollback failed after {}: {rb_err}",
+        primary.message
+      );
+      attach_secondary_detail(primary, "rollback failed", rb_err)
+    }
+  }
+}
 
 /// Shared execution facts used by both bridge-backed and autocommit point updates.
 pub(super) struct UpdateExecCtx<'a, 'b, B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> {
@@ -210,20 +228,17 @@ pub(super) async fn finish_optimistic_update<
   if let Some(version) = expected_version
     && let Err(err) = txn.put_with_cond(key, &[], WriteCond::IfVersion(version))
   {
-    let _ = txn.rollback().await;
-    return Err(store_error_diag(err));
+    return Err(rollback_with_primary(txn, store_error_diag(err)).await);
   }
   if let Err(err) = apply_store_update(&fast.store, txn, handle, new_value_li, raw).await {
-    let _ = txn.rollback().await;
-    return if is_fast_update_retryable(&err) {
-      Ok(None)
-    } else {
-      Err(store_error_diag(err))
-    };
+    if is_fast_update_retryable(&err) {
+      txn.rollback().await.map_err(store_error_diag)?;
+      return Ok(None);
+    }
+    return Err(rollback_with_primary(txn, store_error_diag(err)).await);
   }
   if let Err(err) = check_abort(exec_ctx.abort).and_then(|()| check_deadline(exec_ctx.budget)) {
-    let _ = txn.rollback().await;
-    return Err(err);
+    return Err(rollback_with_primary(txn, err).await);
   }
   match txn.commit_observed(exec_ctx.cancelled).await {
     Ok(outcome) => {
@@ -243,15 +258,14 @@ pub(super) async fn finish_optimistic_update<
           && fast.store.has_maintained_indexes()
           && matches!(err, StoreError::Kv(KvErr::AlreadyExists))) =>
     {
-      let _ = txn.rollback().await;
+      txn.rollback().await.map_err(store_error_diag)?;
       Ok(None)
     }
     Err(err) => {
-      let _ = txn.rollback().await;
       if is_schema_fence_err(&err) {
         exec_ctx.stale_schema.set(true);
       }
-      Err(store_error_diag(err))
+      Err(rollback_with_primary(txn, store_error_diag(err)).await)
     }
   }
 }
@@ -379,7 +393,7 @@ async fn execute_update_optimistic<B: KvStore + Clone + 'static, P: TenantPlaneS
   let raw = match txn.get(&key).await {
     Ok(raw) => raw,
     Err(err) if is_fast_update_retryable(&err) => {
-      let _ = txn.rollback().await;
+      txn.rollback().await.map_err(store_error_diag)?;
       drop(txn);
       return execute_update_pessimistic(
         exec_ctx,
@@ -463,58 +477,53 @@ pub(super) async fn execute_update_pessimistic<
     {
       Ok(Some(raw)) => raw,
       Ok(None) => {
-        let _ = txn.rollback().await;
+        txn.rollback().await.map_err(store_error_diag)?;
         return Ok(Some(PointUpdateOutcome::none(true)));
       }
       Err(err) if is_fast_update_retryable(&err) && attempt < MAX_FAST_UPDATE_RETRY => {
-        let _ = txn.rollback().await;
+        txn.rollback().await.map_err(store_error_diag)?;
         wait_fast_update_retry(&mut backoff, retry_budget).await?;
         attempt += 1;
         continue;
       }
       Err(err) => {
-        let _ = txn.rollback().await;
-        return Err(store_error_diag(err));
+        return Err(rollback_with_primary(&mut txn, store_error_diag(err)).await);
       }
     };
     let aad = RowKeyAad::new(txn.keyspace_id(), key);
     let row_val_li = match fast.store.decode_projected(&raw, &fast.projection, aad) {
       Ok(row_val_li) => row_val_li,
       Err(err) => {
-        let _ = txn.rollback().await;
-        return Err(store_error_diag(err));
+        return Err(rollback_with_primary(&mut txn, store_error_diag(err)).await);
       }
     };
     let new_value_li = match apply_assignments(ctx, fast, plan_ref, slot, row_val_li) {
       Ok(Some(new_value_li)) => new_value_li,
       Ok(None) => {
-        let _ = txn.rollback().await;
+        txn.rollback().await.map_err(store_error_diag)?;
         return Ok(Some(PointUpdateOutcome::none(true)));
       }
       Err(err) => {
-        let _ = txn.rollback().await;
-        return Err(err);
+        return Err(rollback_with_primary(&mut txn, err).await);
       }
     };
     if let Err(err) =
       mark_non_finite_numeric_if_needed(ctx.engine, fast.store.meta(), &new_value_li, ctx.budget)
         .await
     {
-      let _ = txn.rollback().await;
-      return Err(err);
+      return Err(rollback_with_primary(&mut txn, err).await);
     }
     if let Err(err) = apply_store_update(&fast.store, &mut txn, handle, &new_value_li, &raw).await {
-      let _ = txn.rollback().await;
       if is_fast_update_retryable(&err) && attempt < MAX_FAST_UPDATE_RETRY {
+        txn.rollback().await.map_err(store_error_diag)?;
         wait_fast_update_retry(&mut backoff, retry_budget).await?;
         attempt += 1;
         continue;
       }
-      return Err(store_error_diag(err));
+      return Err(rollback_with_primary(&mut txn, store_error_diag(err)).await);
     }
     if let Err(err) = check_abort(ctx.abort).and_then(|()| check_deadline(ctx.budget)) {
-      let _ = txn.rollback().await;
-      return Err(err);
+      return Err(rollback_with_primary(&mut txn, err).await);
     }
     match txn.commit_observed(ctx.cancelled).await {
       Ok(outcome) => {
@@ -529,17 +538,16 @@ pub(super) async fn execute_update_pessimistic<
         return Ok(Some(PointUpdateOutcome::one(true)));
       }
       Err(err) if is_fast_update_retryable(&err) && attempt < MAX_FAST_UPDATE_RETRY => {
-        let _ = txn.rollback().await;
+        txn.rollback().await.map_err(store_error_diag)?;
         wait_fast_update_retry(&mut backoff, retry_budget).await?;
         attempt += 1;
         continue;
       }
       Err(err) => {
-        let _ = txn.rollback().await;
         if is_schema_fence_err(&err) {
           ctx.stale_schema.set(true);
         }
-        return Err(store_error_diag(err));
+        return Err(rollback_with_primary(&mut txn, store_error_diag(err)).await);
       }
     }
   }

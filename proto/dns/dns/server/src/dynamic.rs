@@ -372,6 +372,9 @@ impl<S: KvStore + Clone> MailDynamic<S> {
       }
       base.to_owned()
     };
+    if base.is_empty() {
+      return Ok(SynthOutcome::default());
+    }
     let mut ipv4_li = Vec::new();
     let mut prefix_li = Vec::new();
     for host in self.host_ip_li().await? {
@@ -383,9 +386,8 @@ impl<S: KvStore + Clone> MailDynamic<S> {
     if ipv4_li.is_empty() && prefix_li.is_empty() {
       return Ok(SynthOutcome::default());
     }
-    let Ok(spf) = synth_spf(&base, &ipv4_li, &prefix_li) else {
-      return Ok(SynthOutcome::default());
-    };
+    let spf = synth_spf(&base, &ipv4_li, &prefix_li)
+      .map_err(|err| RelErr::Internal(format!("synth spf failed: {err}").into()))?;
     let mut out = SynthOutcome::default();
     for record in iter::once(spf.top).chain(spf.split_li) {
       if record.owner_norm == owner_norm {
@@ -567,25 +569,26 @@ impl<S: KvStore + Clone> MailDynamic<S> {
       let upper: [u8; 8] = ((bits >> 64) as u64).to_be_bytes();
       let iid = bits as u64;
       for host in &host_li {
-        if host.v6_prefix == Some(upper)
-          && let Ok(synth) = synth_fcrdns(
+        if host.v6_prefix == Some(upper) {
+          let synth = synth_fcrdns(
             Prefix64::from_octets(upper),
             iid,
             &host.host_name,
             &self.root_base,
           )
-          && synth.ptr.owner_norm == owner_norm
-        {
-          if qtype_u16 == 12 || qtype_u16 == 255 {
+          .map_err(|err| RelErr::Internal(format!("synth fcrdns failed: {err}").into()))?;
+          if synth.ptr.owner_norm == owner_norm {
+            if qtype_u16 == 12 || qtype_u16 == 255 {
+              return Ok(SynthOutcome {
+                records: vec![synth.ptr],
+                ..SynthOutcome::default()
+              });
+            }
             return Ok(SynthOutcome {
-              records: vec![synth.ptr],
+              has_other_types: true,
               ..SynthOutcome::default()
             });
           }
-          return Ok(SynthOutcome {
-            has_other_types: true,
-            ..SynthOutcome::default()
-          });
         }
       }
       return Ok(SynthOutcome::default());
@@ -595,24 +598,26 @@ impl<S: KvStore + Clone> MailDynamic<S> {
       for host in &host_li {
         if host.host_name.eq_ignore_ascii_case(&host_label)
           && let Some(prefix) = host.v6_prefix
-          && let Ok(synth) = synth_fcrdns(
+        {
+          let synth = synth_fcrdns(
             Prefix64::from_octets(prefix),
             iid,
             &host.host_name,
             &self.root_base,
           )
-          && synth.aaaa.owner_norm == owner_norm
-        {
-          if qtype_u16 == 28 || qtype_u16 == 255 {
+          .map_err(|err| RelErr::Internal(format!("synth fcrdns failed: {err}").into()))?;
+          if synth.aaaa.owner_norm == owner_norm {
+            if qtype_u16 == 28 || qtype_u16 == 255 {
+              return Ok(SynthOutcome {
+                records: vec![synth.aaaa],
+                ..SynthOutcome::default()
+              });
+            }
             return Ok(SynthOutcome {
-              records: vec![synth.aaaa],
+              has_other_types: true,
               ..SynthOutcome::default()
             });
           }
-          return Ok(SynthOutcome {
-            has_other_types: true,
-            ..SynthOutcome::default()
-          });
         }
       }
     }

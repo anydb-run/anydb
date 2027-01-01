@@ -466,6 +466,15 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
     (Some(slot.id), cnt)
   }
 
+  fn record_cold_probe_by_id(&self, id: PathId) {
+    let mut inner = self.inner.borrow_mut();
+    if let Some(slot) = inner.slots.iter_mut().find(|s| s.id == id)
+      && slot.state == PathState::Standby
+    {
+      slot.cold_probes = slot.cold_probes.saturating_add(1);
+    }
+  }
+
   async fn resolve_hedged_second(
     &self,
     first_path: PathId,
@@ -540,9 +549,10 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
       return Ok(HedgeOutcome::Skipped);
     };
 
-    tried.insert(primary);
     let p_cand_cnt = if has_fallback_slots { 3 } else { 2 };
     let p_opts = cap_attempt_opts(call.opts, call.plane, p_cand_cnt, now)?;
+    tried.insert(primary);
+    self.record_cold_probe_by_id(primary);
     let p_payload = call.payload.as_ref().map_or_else(Vec::new, Vec::clone);
     let mut p_fut =
       pin!(self.exec_on_path(primary, call.service_id, call.method_id, p_payload, p_opts));
@@ -568,12 +578,13 @@ impl<C: RpcConn, S: PathSelector> MultiPathRpcClient<C, S> {
       Either::Right(()) => {}
     }
 
-    tried.insert(hedge_path);
     let h_opts = if has_fallback_slots {
       cap_attempt_opts(call.opts, call.plane, 2, ExecClock.now_ns())?
     } else {
       call.opts.clone()
     };
+    tried.insert(hedge_path);
+    self.record_cold_probe_by_id(hedge_path);
     let h_payload = if has_fallback_slots {
       call.payload.as_ref().map_or_else(Vec::new, Vec::clone)
     } else {

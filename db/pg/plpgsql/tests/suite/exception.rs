@@ -589,7 +589,7 @@ fn handler_only_constructs_outside_a_handler_are_errors() {
     END;
     $$;
     "#,
-      sqlstate: "P0001",
+      sqlstate: "0Z002",
     },
     Case {
       name: "stacked_diagnostics_outside_a_handler_is_an_error",

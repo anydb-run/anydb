@@ -216,7 +216,7 @@ async fn revalidate_read_extent<B: ObjStore + Clone, M: ObjStore + Clone>(
   Ok(())
 }
 
-impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> ObjStreamStore
+impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> ObjStreamStore
   for PoolCluster<B, M>
 {
   type PinnedFile = UnsupportedPinned;
@@ -245,6 +245,7 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
       prep.target.set_id,
       prep.new_ver,
     );
+    gc_guard.attach_tail_cancel(Rc::clone(&prep.tail_cancel));
 
     let mut chunk_metas: Vec<ChunkMeta> = Vec::new();
     let mut any_compressed_codec = None;
@@ -359,6 +360,7 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
       high_entropy_hint: obj_high_entropy,
       stream_class: init.cond.stream_class,
     };
+    let tail_cancel = Rc::clone(&prep.tail_cancel);
     let meta = self
       .commit_cas_entry(
         &init.key,
@@ -383,7 +385,7 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
       )
       .await
       .map_err(ObjErr::from)?;
-    if any_partial_write {
+    if any_partial_write || tail_cancel.has_failed() {
       self.enqueue_repair_durable_or_mem(&init.key).await;
     }
     Ok(meta)
@@ -401,7 +403,7 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
       .map_err(ObjErr::from)?;
     let _read_pin = self.pin_read_target(&req.key, &target);
     let revalidate_every = read_revalidate_interval(self.state.borrow().cfg.gc_grace);
-    let mut last_verified_at = now_instant();
+    let last_verified_at = now_instant();
     let (req_start, req_end) = match req.range {
       Some(range) => range.resolve(target.loc.orig_len)?,
       None => (0, target.loc.orig_len),
@@ -494,6 +496,43 @@ impl<B: anydb_spi_obj::ObjStore + Clone, M: anydb_spi_obj::ObjStore + Clone> Obj
   }
 }
 
+fn build_raw_range_windows(
+  chunks: &[ChunkMeta],
+  req_start: u64,
+  req_end: u64,
+  win_size: u64,
+) -> Vec<RangeSpec> {
+  let mut windows = Vec::new();
+  let mut pos = req_start;
+  let mut chunk_off = 0_u64;
+  let mut chunk_idx = 0_usize;
+  while pos < req_end {
+    while chunk_idx < chunks.len()
+      && chunk_off.saturating_add(u64::from(chunks[chunk_idx].raw_len)) <= pos
+    {
+      chunk_off = chunk_off.saturating_add(u64::from(chunks[chunk_idx].raw_len));
+      chunk_idx += 1;
+    }
+    let max_end = pos.saturating_add(win_size).min(req_end);
+    let end = if let Some(chunk) = chunks.get(chunk_idx) {
+      let chunk_end = chunk_off.saturating_add(u64::from(chunk.raw_len));
+      if chunk_end > pos {
+        max_end.min(chunk_end)
+      } else {
+        max_end
+      }
+    } else {
+      max_end
+    };
+    windows.push(RangeSpec {
+      off: pos,
+      len: (end - pos) as u32,
+    });
+    pos = end;
+  }
+  windows
+}
+
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   async fn stream_raw_range<F, Fut>(
     &self,
@@ -508,15 +547,12 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let win_size = (ctx.chunk_byte as u64)
       .max(stripe_unit)
       .min(MAX_RANGE_WINDOW_BYTES as u64);
-    let total_windows = (ctx.req_end - ctx.req_start).div_ceil(win_size) as usize;
+    let windows = build_raw_range_windows(&ctx.target.chunks, ctx.req_start, ctx.req_end, win_size);
+    let total_windows = windows.len();
     let mut total = 0_u64;
 
-    let (key, target, req_start, req_end) = (ctx.key, ctx.target, ctx.req_start, ctx.req_end);
-    let mut make_win = |w_idx: usize| {
-      let off = req_start + (w_idx as u64) * win_size;
-      let len = (req_end - off).min(win_size) as u32;
-      self.range_read_pinned(key, target, RangeSpec { off, len })
-    };
+    let (key, target) = (ctx.key, ctx.target);
+    let mut make_win = |w_idx: usize| self.range_read_pinned(key, target, windows[w_idx]);
     // Fetch and deliver window 0 first so early client abort avoids speculative reads.
     let mut ring = PrefetchRing::new(1, total_windows);
     for w_idx in 0..total_windows {

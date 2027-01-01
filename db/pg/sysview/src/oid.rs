@@ -17,7 +17,7 @@ use std::rc::Rc;
 use anydb_base::{DatabaseId, OrgId};
 use anydb_catalog::{ConstraintKind, ConstraintMeta};
 use anydb_plan::TableSnapshot;
-use ihash::{HashMap, HashSet, HashSetExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
   scan::SysContext,
@@ -36,6 +36,9 @@ type TableKey = (u64, u64, u32);
 
 /// Per-database derived OID cache keyed by `(org_id, db_id)` and storing `(catalog_epoch, map)`.
 pub(crate) type DbOidCache = HashMap<(u64, u64), (u64, Rc<DerivedOidMap>)>;
+
+/// Per-database `table_id -> table pg_oid` cache keyed by `(org_id, db_id)` and storing `(catalog_epoch, map)`.
+pub(crate) type DbTableIdCache = HashMap<(u64, u64), (u64, Rc<HashMap<u64, u32>>)>;
 
 /// Derived OIDs keyed by their full entity identity.
 #[derive(Debug, Clone, Default)]
@@ -145,8 +148,11 @@ pub(crate) fn build_db_oid_map<S: MetaSource>(
   org: OrgId,
   db: DatabaseId,
 ) -> DerivedOidMap {
-  let mut used: HashSet<u32> = HashSet::new();
+  let table_cnt = usize::try_from(source.table_count(org, db)).unwrap_or(0);
+  let mut used: HashSet<u32> = HashSet::with_capacity(table_cnt.saturating_mul(3));
   let mut pending = Vec::new();
+  let (mut attr_cnt, mut policy_cnt, mut trigger_cnt, mut pk_cnt) =
+    (0_usize, 0_usize, 0_usize, 0_usize);
   let mut table_index = 0;
   while let Some(table) = source.table_at(org, db, table_index) {
     let table_oid = table.meta.pg_oid;
@@ -159,6 +165,7 @@ pub(crate) fn build_db_oid_map<S: MetaSource>(
     }
     for column in &table.meta.column_li {
       if !column.dropped && column.state.is_public() && column.default_val.is_some() {
+        attr_cnt += 1;
         pending.push(PendingOid::Attr {
           table_oid,
           col_id: column.col_id.get(),
@@ -166,18 +173,21 @@ pub(crate) fn build_db_oid_map<S: MetaSource>(
       }
     }
     for (slot, _) in table.policy_li.iter().enumerate() {
+      policy_cnt += 1;
       pending.push(PendingOid::Policy {
         table_oid,
         slot: slot as u32,
       });
     }
     for (slot, _) in table.fk_li.iter().enumerate() {
+      trigger_cnt += 1;
       pending.push(PendingOid::Trigger {
         table_oid,
         slot: slot as u32,
       });
     }
     if missing_pk_constraint(&table).is_some() {
+      pk_cnt += 1;
       pending.push(PendingOid::PkIndex { table_oid });
     }
     table_index += 1;
@@ -188,7 +198,15 @@ pub(crate) fn build_db_oid_map<S: MetaSource>(
   reserve_db_non_table_oids(source, org, db, &mut used);
   let org_raw = org.get();
   let db_raw = db.get();
-  let mut out = DerivedOidMap::default();
+  let mut out = DerivedOidMap {
+    attr: HashMap::with_capacity(attr_cnt),
+    policy: HashMap::with_capacity(policy_cnt),
+    trigger: HashMap::with_capacity(trigger_cnt),
+    pk_index: HashMap::with_capacity(pk_cnt),
+    attr_by_oid: HashMap::with_capacity(attr_cnt),
+    policy_by_oid: HashMap::with_capacity(policy_cnt),
+    trigger_by_oid: HashMap::with_capacity(trigger_cnt),
+  };
   for item in pending {
     match item {
       PendingOid::Attr { table_oid, col_id } => {
@@ -247,6 +265,35 @@ pub(crate) fn cached_db_oid_map<S: MetaSource>(
   let map = Rc::new(build_db_oid_map(source, org, db));
   ctx
     .oid_cache
+    .borrow_mut()
+    .insert(cache_key, (epoch, Rc::clone(&map)));
+  map
+}
+
+/// Returns the `table_id -> table pg_oid` map of `(org, db)` for its current catalog epoch.
+pub(crate) fn cached_db_table_oid_map<S: MetaSource>(
+  ctx: &SysContext,
+  source: &S,
+  org: OrgId,
+  db: DatabaseId,
+) -> Rc<HashMap<u64, u32>> {
+  let epoch = source.catalog_epoch(org, db);
+  let cache_key = (org.get(), db.get());
+  if let Some((cached_epoch, map)) = ctx.table_id_cache.borrow().get(&cache_key)
+    && *cached_epoch == epoch
+  {
+    return Rc::clone(map);
+  }
+  let table_cnt = usize::try_from(source.table_count(org, db)).unwrap_or(0);
+  let mut by_id = HashMap::with_capacity(table_cnt);
+  let mut index = 0;
+  while let Some(table) = source.table_at(org, db, index) {
+    by_id.insert(table.meta.table_id.get(), table.meta.pg_oid);
+    index += 1;
+  }
+  let map = Rc::new(by_id);
+  ctx
+    .table_id_cache
     .borrow_mut()
     .insert(cache_key, (epoch, Rc::clone(&map)));
   map

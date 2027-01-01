@@ -250,7 +250,7 @@ where
           now_ms,
         })
         .await?;
-      let size_byte = dead.raw_blob_ref().map_or(0, |b| b.size_byte);
+      let size_byte = dead.raw_blob_ref()?.size_byte;
       self
         .emit_usage(MailUsageEmitReq {
           tenant_id,
@@ -262,7 +262,7 @@ where
           byte_len: size_byte,
           now_ms,
         })
-        .await;
+        .await?;
       dead_letter_dsn_li.push(dsn);
     }
     Ok(OutboxTickOutcome {
@@ -351,7 +351,7 @@ where
           now_ms: req.now_ms,
         })
         .await?;
-      let size_byte = complete.record.raw_blob_ref().map_or(0, |b| b.size_byte);
+      let size_byte = complete.record.raw_blob_ref()?.size_byte;
       self
         .emit_usage(MailUsageEmitReq {
           tenant_id: req.tenant_id,
@@ -363,13 +363,13 @@ where
           byte_len: size_byte,
           now_ms: req.now_ms,
         })
-        .await;
+        .await?;
       Some(outcome_dsn)
     } else {
       if matches!(req.outcome, AttemptOutcome::Delivered)
         && complete.record.state == OUTBOX_DELIVERED
       {
-        let size_byte = complete.record.raw_blob_ref().map_or(0, |b| b.size_byte);
+        let size_byte = complete.record.raw_blob_ref()?.size_byte;
         self
           .emit_usage(MailUsageEmitReq {
             tenant_id: req.tenant_id,
@@ -381,7 +381,7 @@ where
             byte_len: size_byte,
             now_ms: req.now_ms,
           })
-          .await;
+          .await?;
       }
       None
     };
@@ -483,8 +483,8 @@ where
     outbox: &OutboxRecord,
     bounce_cnt: usize,
     now_ms: u64,
-  ) {
-    let size_byte = outbox.raw_blob_ref().map_or(0, |b| b.size_byte);
+  ) -> Result<()> {
+    let size_byte = outbox.raw_blob_ref()?.size_byte;
     for _ in 0..bounce_cnt {
       self
         .emit_usage(MailUsageEmitReq {
@@ -497,8 +497,9 @@ where
           byte_len: size_byte,
           now_ms,
         })
-        .await;
+        .await?;
     }
+    Ok(())
   }
 
   /// Aggregates per-recipient [`RcptSendResult`] outcomes returned by `hio_smtp::SmtpClient`
@@ -635,7 +636,7 @@ where
       };
       self
         .emit_outbound_bounce_usage(req.tenant_id, &complete.record, bounce_cnt, req.now_ms)
-        .await;
+        .await?;
       return Ok(OutboxDispatchOutcome {
         outbox: complete.record,
         bounce: complete.bounce,
@@ -687,7 +688,7 @@ where
       if bounce_cnt > 0 && out.outbox.state != OUTBOX_FAILED {
         self
           .emit_outbound_bounce_usage(req.tenant_id, &out.outbox, bounce_cnt, req.now_ms)
-          .await;
+          .await?;
       }
       if out.dsn.is_none() {
         out.dsn = partial_dsn;
@@ -719,7 +720,7 @@ where
     if bounce_cnt > 0 && out.outbox.state != OUTBOX_FAILED {
       self
         .emit_outbound_bounce_usage(req.tenant_id, &out.outbox, bounce_cnt, req.now_ms)
-        .await;
+        .await?;
     }
     if out.dsn.is_none() {
       out.dsn = partial_dsn;

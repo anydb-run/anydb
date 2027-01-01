@@ -10,7 +10,12 @@ use core::str;
 use hio_buf::{LocalBuf, LocalBufMut};
 use zmij::Buffer as ZmijBuffer;
 
-use crate::error::{Error, Result};
+pub use crate::frame_cmd::RespCmdCursor;
+use crate::{
+  command::CmdArgLi,
+  error::{Error, Result},
+  frame_cmd::parse_resp_cmd,
+};
 
 /// Maximum nesting depth accepted by the decoder and encoder.
 pub const MAX_DEPTH: usize = 32;
@@ -29,7 +34,7 @@ pub const MAX_BULK_LEN: usize = 512 * 1024 * 1024;
 ///
 /// The decoder grows the vector as elements decode, so a truncated frame never
 /// pins memory proportional to a hostile declared count.
-const PREALLOC_CAP: usize = 64;
+pub(crate) const PREALLOC_CAP: usize = 64;
 
 /// Line terminator of every RESP frame.
 pub const CRLF: &[u8; 2] = b"\r\n";
@@ -433,6 +438,35 @@ impl<'a> RespDecoder<'a> {
     }
   }
 
+  /// Decodes the next RESP command array directly into `out`, persisting
+  /// incremental progress in `cursor` across [`Error::Incomplete`] half-packets.
+  pub fn next_cmd_into(
+    &mut self,
+    cursor: &mut RespCmdCursor,
+    out: &mut CmdArgLi<'a>,
+  ) -> Result<bool> {
+    let Some(rest) = self.raw.get(self.pos..) else {
+      cursor.reset();
+      return Ok(false);
+    };
+    if rest.is_empty() {
+      cursor.reset();
+      return Ok(false);
+    }
+    match parse_resp_cmd(rest, cursor, out) {
+      Ok(used) => {
+        self.pos += used;
+        cursor.reset();
+        Ok(true)
+      }
+      Err(Error::Incomplete) => Err(Error::Incomplete),
+      Err(err) => {
+        cursor.reset();
+        Err(err)
+      }
+    }
+  }
+
   fn parse(&mut self, depth: usize) -> Result<RespFrame<'a>> {
     if depth > MAX_DEPTH {
       return Err(Error::Depth);
@@ -613,7 +647,7 @@ impl<'a> RespDecoder<'a> {
 }
 
 /// Parses a strict decimal `i64`; RESP does not allow a leading plus sign.
-fn parse_i64(raw: &[u8]) -> Result<i64> {
+pub(crate) fn parse_i64(raw: &[u8]) -> Result<i64> {
   let (negative, digits) = match raw.split_first() {
     Some((b'-', rest)) => (true, rest),
     Some((b'+', _)) => return Err(Error::Integer),

@@ -15,20 +15,22 @@ mod command;
 mod command_table;
 mod error;
 mod frame;
+mod frame_cmd;
 mod inline;
 mod reply;
 
 pub use command::{AuthArg, AuthPair, CmdArgLi, CoreCmd, HelloArg};
 pub use command_table::{
   AclCatFlags, COMMAND_SPEC_TABLE, ChannelFlags, ChannelSpec, CmdFlags, CommandSpec, DbIdArgs,
-  KeyBeginSearch, KeyFind, KeySpec, KeySpecFlags, command_spec, command_spec_sub,
+  KeyBeginSearch, KeyFind, KeySpec, KeySpecFlags, command_spec, command_spec_const,
+  command_spec_sub,
 };
 pub use error::{Error, Result};
 pub use frame::{
-  CRLF, MAX_AGGREGATE_LEN, MAX_BULK_LEN, MAX_DEPTH, RespArray, RespDecoder, RespFrame, RespMap,
-  RespMapEntry, RespVersion, encode, encode_vec,
+  CRLF, MAX_AGGREGATE_LEN, MAX_BULK_LEN, MAX_DEPTH, RespArray, RespCmdCursor, RespDecoder,
+  RespFrame, RespMap, RespMapEntry, RespVersion, encode, encode_vec,
 };
-pub use inline::{CmdArg, Request, RequestDecoder, parse_inline};
+pub use inline::{CmdArg, Request, RequestCursor, RequestDecoder, parse_inline};
 pub use reply::{
   ErrReply, put_array_len, put_attribute_len, put_bignum, put_blob_error, put_bool, put_bulk,
   put_busy, put_busygroup, put_busykey, put_double, put_err_code, put_err_msg, put_err_reply,

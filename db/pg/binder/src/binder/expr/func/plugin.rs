@@ -57,10 +57,25 @@ impl<C: CatalogView> Binder<'_, C> {
         .get(index)
         .copied()
         .unwrap_or(CastContext::Implicit);
-      if let Some(expr) = arg_id_li.get_mut(index)
-        && !is_any(target)
-      {
-        *expr = self.cast_expr(*expr, target, context)?;
+      if let Some(expr) = arg_id_li.get_mut(index) {
+        let arg_ty = self.ty_of(*expr).sql_type;
+        if matches!(target, SqlType::AnyArray | SqlType::AnyCompatibleArray)
+          && !arg_ty.is_array()
+          && !matches!(
+            arg_ty,
+            SqlType::AnyArray | SqlType::AnyCompatibleArray | SqlType::Unknown
+          )
+        {
+          return Err(Error::TypeMismatch(Box::new(
+            anydb_plan::TypeMismatchError {
+              from: arg_ty.name(),
+              to: target.name(),
+            },
+          )));
+        }
+        if !is_any(target) {
+          *expr = self.cast_expr(*expr, target, context)?;
+        }
       }
     }
     let raw_ret_ty = plugin_fn.ret_ty;
@@ -69,10 +84,7 @@ impl<C: CatalogView> Binder<'_, C> {
     } else if plugin_fn.out_col_li.len() == 1 && raw_ret_ty != SqlType::Record {
       plugin_fn.out_col_li[0].ty
     } else if is_any(raw_ret_ty) {
-      arg_id_li
-        .first()
-        .map(|expr| self.ty_of(*expr).sql_type)
-        .unwrap_or(SqlType::Text)
+      self.resolve_polymorphic_ret(&plugin_fn.arg_ty_li, raw_ret_ty, &mut arg_id_li, false)?
     } else {
       raw_ret_ty
     };

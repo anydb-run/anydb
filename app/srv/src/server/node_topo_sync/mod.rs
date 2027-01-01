@@ -27,6 +27,7 @@ use anydb_cluster_topo::TopoDelta;
 ))]
 use anydb_cluster_topo::TopoSnapshot;
 #[cfg(any(
+  feature = "role-consensus",
   feature = "role-kv",
   feature = "role-sql",
   feature = "role-s3",
@@ -39,6 +40,7 @@ use anydb_cluster_topo::TopoSnapshot;
 use hio_rpc::{MsgKind, RpcFrame, RpcResult, RpcStream, write_rpc_frame};
 
 #[cfg(any(
+  feature = "role-consensus",
   feature = "role-kv",
   feature = "role-sql",
   feature = "role-s3",
@@ -51,6 +53,7 @@ use hio_rpc::{MsgKind, RpcFrame, RpcResult, RpcStream, write_rpc_frame};
 use super::node_topo::SVC_TOPO;
 use super::node_topo::{TopoSyncPayload, WireSyncResp};
 #[cfg(any(
+  feature = "role-consensus",
   feature = "role-kv",
   feature = "role-sql",
   feature = "role-s3",
@@ -198,6 +201,7 @@ pub use {
 };
 
 #[cfg(any(
+  feature = "role-consensus",
   feature = "role-kv",
   feature = "role-sql",
   feature = "role-s3",
@@ -237,6 +241,7 @@ pub(super) fn sync_payload_to_wire(payload: Result<TopoSyncPayload>) -> WireSync
 }
 
 #[cfg(any(
+  feature = "role-consensus",
   feature = "role-kv",
   feature = "role-sql",
   feature = "role-s3",

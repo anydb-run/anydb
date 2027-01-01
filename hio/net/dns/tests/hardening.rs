@@ -31,8 +31,6 @@ use hio_exec::spawn_local;
 #[cfg(feature = "tcp")]
 use hio_tcp::TcpListener;
 #[cfg(feature = "tcp")]
-use hio_trait::UdpDriver;
-#[cfg(feature = "tcp")]
 use hio_udp::UdpSock;
 
 fn reply_header(id: u16, rcode: RCode, tc: bool) -> Header {
@@ -304,7 +302,7 @@ fn codec_validates_owner_and_cname_chains_loops_and_depth() {
         name: "target.example".to_owned(),
         rclass: CLASS_IN,
         ttl: 120,
-        rdata: RData::Txt([b"v=DKIM1; ", b"p=ABC"].concat()),
+        rdata: RData::Txt([b"v=DKIM1; ".as_slice(), b"p=ABC"].concat()),
       },
     ],
   )

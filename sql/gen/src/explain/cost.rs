@@ -5,7 +5,11 @@ use core::{ops::Range, slice};
 use anydb_plan::{PlanId, PlanNode, PlanRef, opt::JoinKindPlan};
 use anydb_sql_ir::{JoinKind, SetOpKind};
 
-use super::name::{ExplainName, RelationName};
+use super::{
+  MAX_RENDER_DEPTH,
+  name::{ExplainName, RelationName},
+};
+use crate::error::{Error, Result};
 
 /// Zero-allocation child iterator for one plan node.
 pub enum ChildIter<'a> {
@@ -38,11 +42,9 @@ impl Iterator for ChildIter<'_> {
 }
 
 /// Children of `id` in execution order.
-pub fn child_iter<'a>(plan: &'a PlanRef<'a>, id: PlanId) -> ChildIter<'a> {
-  let Some(node) = plan.node(id) else {
-    return ChildIter::None;
-  };
-  match node {
+pub fn child_iter<'a>(plan: &'a PlanRef<'a>, id: PlanId) -> Result<ChildIter<'a>> {
+  let node = plan.node(id).ok_or(Error::InvalidPlanNode { id: id.0 })?;
+  Ok(match node {
     PlanNode::Filter { input, .. }
     | PlanNode::Project { input, .. }
     | PlanNode::Sort { input, .. }
@@ -61,37 +63,67 @@ pub fn child_iter<'a>(plan: &'a PlanRef<'a>, id: PlanId) -> ChildIter<'a> {
       right: Some(*right),
     },
     PlanNode::Insert(insert) => ChildIter::One(insert.source_plan),
-    PlanNode::Update(update) => plan_ref_iter(plan, update.from_plan_li.clone()),
-    PlanNode::Delete(delete) => plan_ref_iter(plan, delete.using_plan_li.clone()),
+    PlanNode::Update(update) => return plan_ref_iter(plan, update.from_plan_li.clone()),
+    PlanNode::Delete(delete) => return plan_ref_iter(plan, delete.using_plan_li.clone()),
     PlanNode::Merge(merge) => ChildIter::One(Some(merge.source)),
     PlanNode::Copy(copy) => ChildIter::One(copy.query),
     PlanNode::Explain(explain) => ChildIter::One(Some(explain.input)),
     _ => ChildIter::None,
-  }
+  })
 }
 
-fn plan_ref_iter<'a>(plan: &'a PlanRef<'a>, range: Range<u32>) -> ChildIter<'a> {
+fn plan_ref_iter<'a>(plan: &'a PlanRef<'a>, range: Range<u32>) -> Result<ChildIter<'a>> {
   let start = range.start as usize;
-  let end = (range.end as usize).min(plan.plan_ref_li.len());
-  match plan.plan_ref_li.get(start..end) {
-    Some(li) => ChildIter::Slice(li.iter()),
-    None => ChildIter::None,
-  }
+  let end = range.end as usize;
+  let li = plan
+    .plan_ref_li
+    .get(start..end)
+    .ok_or(Error::InvalidPlanRefRange {
+      start: range.start,
+      end: range.end,
+      len: plan.plan_ref_li.len(),
+    })?;
+  Ok(ChildIter::Slice(li.iter()))
 }
 
 /// Node type label PostgreSQL prints.
 ///
 /// `join_kind` is the physical algorithm chosen by the CBO. A logical join
 /// without one renders as `Join` rather than guessing from its join kind.
-pub fn node_type(plan: &PlanRef<'_>, id: PlanId, join_kind: Option<JoinKindPlan>) -> &'static str {
-  if plan.recursive_cte_ref(id).is_some() {
-    return "Recursive Union";
+pub fn node_type(
+  plan: &PlanRef<'_>,
+  id: PlanId,
+  join_kind: Option<JoinKindPlan>,
+) -> Result<&'static str> {
+  let mut cur = id;
+  let mut depth = 0usize;
+  loop {
+    if depth >= MAX_RENDER_DEPTH {
+      return Err(Error::PlanDepthLimit {
+        limit: MAX_RENDER_DEPTH,
+      });
+    }
+    if plan.recursive_cte_ref(cur).is_some() {
+      return Ok("Recursive Union");
+    }
+    let node = plan.node(cur).ok_or(Error::InvalidPlanNode { id: cur.0 })?;
+    if let PlanNode::Explain(explain) = node {
+      cur = explain.input;
+      depth += 1;
+      continue;
+    }
+    return Ok(non_explain_node_type(plan, cur, node, join_kind));
   }
-  let Some(node) = plan.node(id) else {
-    return "Result";
-  };
+}
+
+fn non_explain_node_type(
+  plan: &PlanRef<'_>,
+  id: PlanId,
+  node: &PlanNode,
+  join_kind: Option<JoinKindPlan>,
+) -> &'static str {
   match node {
-    PlanNode::SingleRow => "Result",
+    PlanNode::SingleRow | PlanNode::Explain(_) => "Result",
     PlanNode::Scan(_) if plan.index_merge_of(id).is_some() => "Index Merge",
     PlanNode::Scan(_) => "Seq Scan",
     PlanNode::IndexScan(scan) => {
@@ -146,7 +178,6 @@ pub fn node_type(plan: &PlanRef<'_>, id: PlanId, join_kind: Option<JoinKindPlan>
     PlanNode::Merge(_) => "Merge",
     PlanNode::Copy(_) => "Copy",
     PlanNode::Ddl(_) => "DDL",
-    PlanNode::Explain(explain) => node_type(plan, explain.input, join_kind),
     PlanNode::Lateral { .. } => "Nested Loop",
     PlanNode::CteRef(_) => "CTE Scan",
   }
@@ -166,8 +197,9 @@ pub fn relation_of<'a, N: ExplainName>(
   plan: &PlanRef<'_>,
   id: PlanId,
   name_src: &'a N,
-) -> Option<&'a RelationName> {
-  match plan.node(id)? {
+) -> Result<Option<&'a RelationName>> {
+  let node = plan.node(id).ok_or(Error::InvalidPlanNode { id: id.0 })?;
+  Ok(match node {
     PlanNode::Scan(scan) => name_src.relation(scan.table_id),
     PlanNode::IndexScan(scan) => name_src.relation(scan.table_id),
     PlanNode::SysViewScan(scan) => name_src.view(scan.view_id),
@@ -180,5 +212,5 @@ pub fn relation_of<'a, N: ExplainName>(
       .table_id
       .and_then(|table_id| name_src.relation(table_id)),
     _ => None,
-  }
+  })
 }

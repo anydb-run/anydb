@@ -365,56 +365,50 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         match self.session.describe_stmt(name).await {
           Ok(desc) => {
             let field_li = desc.field_li;
-            let show_key = if field_li.is_empty() {
-              self.show_key_for(name, false)
-            } else {
-              None
-            };
             encode::send_be(
               &mut self.conn,
               &BeMessage::ParameterDescription(Cow::Borrowed(&desc.param_oid_li)),
             )?;
-            if let Some(key) = show_key {
-              send_show_description(&mut self.conn, &key)
-            } else {
-              send_field_list(&mut self.conn, &field_li)
+            if field_li.is_empty()
+              && let Some(res) = self.try_send_show_description(name, false)
+            {
+              return res;
             }
+            send_field_list(&mut self.conn, &field_li)
           }
           Err(diag) => pinned(|| self.pipeline_error(diag)).await,
         }
       }
       StatementOrPortal::Portal => match self.session.describe_portal(name).await {
         Ok(field_li) => {
-          let show_key = if field_li.is_empty() {
-            self.show_key_for(name, true)
-          } else {
-            None
-          };
-          if let Some(key) = show_key {
-            send_show_description(&mut self.conn, &key)
-          } else {
-            send_field_list(&mut self.conn, &field_li)
+          if field_li.is_empty()
+            && let Some(res) = self.try_send_show_description(name, true)
+          {
+            return res;
           }
+          send_field_list(&mut self.conn, &field_li)
         }
         Err(diag) => pinned(|| self.pipeline_error(diag)).await,
       },
     }
   }
 
-  /// Returns the setting name when `name` refers to a `SHOW` statement.
+  /// Sends the single-column `RowDescription` when `name` names a `SHOW`
+  /// statement without heap-allocating on non-`SHOW` commands.
   ///
   /// Utility statements are not planned by the executor, so the embedded
   /// session cannot describe them at `Parse` time. The wire front end supplies
   /// the single text column PostgreSQL promises for `SHOW`, keeping the
   /// extended-query flow valid for drivers that bind before describing.
-  pub(super) fn show_key_for(&self, name: &str, portal: bool) -> Option<String> {
+  fn try_send_show_description(&mut self, name: &str, portal: bool) -> Option<Result<Control>> {
     let stmt = if portal {
       self.portals.stmt_name(name)?
     } else {
       name
     };
     let entry = self.prep.get(stmt)?;
-    show_setting_key(&entry.sql)
+    let conn = &mut self.conn;
+    show_setting_key_with(&entry.sql, |key| send_show_description(conn, key))
   }
 
   /// Handles `Execute`.
@@ -484,7 +478,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
             let mut flushed = false;
             for row_idx in 0..batch.row_cnt {
               let Some(spans) = batch.row_spans(row_idx) else {
-                break;
+                return Err(Error::State("flat row batch spans out of bounds"));
               };
               encode::send_flat_data_row(&mut self.conn, batch.flat_buf, spans)?;
               if self.conn.stream.pending_out() >= threshold {

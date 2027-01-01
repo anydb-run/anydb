@@ -29,7 +29,7 @@ use hio_sync::{AbortSource, Notify, Semaphore};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, IBuildHasher};
 use memento_hash::NodeId;
-use quepaxa_io::{Slot, Snapshot, SnapshotMeta, ValueKey, VoterConfig};
+use quepaxa_io::{ConsensusErr, Slot, Snapshot, SnapshotMeta, ValueKey, VoterConfig};
 
 use self::{
   burst::peer_sender_loop,
@@ -267,7 +267,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Witn
     let tick_interval = tick_inner.cfg.tick_interval;
     let tick_task = spawn_local(async move {
       loop {
-        if tick_inner.closed.get() {
+        if tick_inner.closed.get() || tick_inner.replica.borrow().is_fenced() {
           break;
         }
         if !tick_inner.should_tick() {
@@ -279,7 +279,14 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Witn
         match select(sleep(tick_interval), tick_inner.wait_shutdown()).await {
           Either::Left(()) => {
             if !tick_inner.closed.get() {
-              let _ = tick_inner.step_tick_once();
+              match tick_inner.step_tick_once() {
+                Ok(()) => {}
+                Err(DriverErr::Consensus(ConsensusErr::Fenced)) => break,
+                Err(err) => {
+                  tick_inner.fence_and_notify(err);
+                  break;
+                }
+              }
             }
           }
           Either::Right(()) => break,

@@ -6,16 +6,24 @@ use core::{
   slice,
 };
 
+use anydb_plugin_core::SQLSTATE_DATA_EXCEPTION;
+
 use crate::{
   abi_type::{MAXIMUM_ALIGNOF, PgDatum, PgOid},
   array::{
     ARR_HDR_LEN, MAX_ALLOC_SIZE, PgArrayHeader, align_up, builtin_elem_layout, pg_align_byte,
   },
+  err_table::PgDiag,
+  error::{AbiError, Result},
   error_shim::raise_abi_error,
   ffi::ffi_guard,
   memctx::{palloc0, try_palloc0},
-  varlena::{VARHDRSZ, varlena_to_bytes},
+  varlena::{VARHDRSZ, try_varlena_to_bytes},
 };
+
+fn array_data_err(msg: impl Into<String>) -> AbiError {
+  AbiError::PgError(Box::new(PgDiag::new(SQLSTATE_DATA_EXCEPTION, msg)))
+}
 
 /// Inputs for a one-dimensional `ArrayType` construction.
 #[derive(Clone, Copy)]
@@ -37,24 +45,29 @@ pub(super) struct ArraySpec {
 /// # Safety
 /// A varlena datum must point to a valid `varlena`; a cstring datum must point
 /// to a NUL-terminated C string.
-unsafe fn element_span(elmlen: i16, datum: PgDatum) -> Option<usize> {
+unsafe fn element_span(elmlen: i16, datum: PgDatum) -> Result<usize> {
   match elmlen {
-    len if len > 0 => usize::try_from(len).ok(),
+    len if len > 0 => usize::try_from(len)
+      .map_err(|_| array_data_err(format!("invalid array element length {len}"))),
     -1 => {
       // SAFETY: Caller guarantees a live `varlena` pointer for `-1` elements.
-      let raw = unsafe { varlena_to_bytes(datum as *const c_void) };
-      VARHDRSZ.checked_add(raw.len())
+      let raw = unsafe { try_varlena_to_bytes(datum as *const c_void) }?;
+      VARHDRSZ
+        .checked_add(raw.len())
+        .ok_or_else(|| AbiError::Memory(String::from("varlena element size overflow")))
     }
     -2 => {
       if datum == 0 {
         // A null datum has no string; treat it as the empty cstring.
-        return Some(1);
+        return Ok(1);
       }
       // SAFETY: Caller guarantees a NUL-terminated `cstring` for `-2` elements.
       let cstr = unsafe { CStr::from_ptr(datum as *const c_char) };
-      Some(cstr.to_bytes_with_nul().len())
+      Ok(cstr.to_bytes_with_nul().len())
     }
-    _ => None,
+    other => Err(array_data_err(format!(
+      "invalid array element length {other}"
+    ))),
   }
 }
 
@@ -69,9 +82,10 @@ unsafe fn write_element(
   elmlen: i16,
   elmbyval: bool,
   datum: PgDatum,
-) -> Option<usize> {
+) -> Result<usize> {
   if elmlen > 0 {
-    let size = usize::try_from(elmlen).ok()?;
+    let size = usize::try_from(elmlen)
+      .map_err(|_| array_data_err(format!("invalid array element length {elmlen}")))?;
     if elmbyval {
       let bytes = datum.to_le_bytes();
       // SAFETY: `base` has at least `size` writable bytes at `cursor`.
@@ -86,11 +100,15 @@ unsafe fn write_element(
       // SAFETY: Caller guarantees `datum` points at `size` readable bytes.
       unsafe { copy_nonoverlapping(datum as *const u8, base.add(cursor), size) };
     }
-    Some(cursor.checked_add(size)?)
+    cursor
+      .checked_add(size)
+      .ok_or_else(|| AbiError::Memory(String::from("array element cursor overflow")))
   } else if elmlen == -1 {
     // SAFETY: Caller guarantees a live varlena pointer.
-    let raw = unsafe { varlena_to_bytes(datum as *const c_void) };
-    let vlen = VARHDRSZ.checked_add(raw.len())?;
+    let raw = unsafe { try_varlena_to_bytes(datum as *const c_void) }?;
+    let vlen = VARHDRSZ
+      .checked_add(raw.len())
+      .ok_or_else(|| AbiError::Memory(String::from("varlena element size overflow")))?;
     let header = ((vlen as u32) << 2).to_le_bytes();
     // SAFETY: `base` has at least `vlen` writable bytes at `cursor`.
     unsafe {
@@ -99,21 +117,29 @@ unsafe fn write_element(
         copy_nonoverlapping(raw.as_ptr(), base.add(cursor + VARHDRSZ), raw.len());
       }
     }
-    Some(cursor.checked_add(vlen)?)
+    cursor
+      .checked_add(vlen)
+      .ok_or_else(|| AbiError::Memory(String::from("array element cursor overflow")))
   } else if elmlen == -2 {
     if datum == 0 {
       // A null datum has no string; write the empty cstring terminator.
       // SAFETY: The payload length pass reserved one byte for the empty cstring.
       unsafe { *base.add(cursor) = 0 };
-      return cursor.checked_add(1);
+      return cursor
+        .checked_add(1)
+        .ok_or_else(|| AbiError::Memory(String::from("array element cursor overflow")));
     }
     // SAFETY: Caller guarantees a NUL-terminated C string.
     let bytes = unsafe { CStr::from_ptr(datum as *const c_char) }.to_bytes_with_nul();
     // SAFETY: The payload length pass reserved exactly `bytes.len()` bytes.
     unsafe { copy_nonoverlapping(bytes.as_ptr(), base.add(cursor), bytes.len()) };
-    Some(cursor.checked_add(bytes.len())?)
+    cursor
+      .checked_add(bytes.len())
+      .ok_or_else(|| AbiError::Memory(String::from("array element cursor overflow")))
   } else {
-    None
+    Err(array_data_err(format!(
+      "invalid array element length {elmlen}"
+    )))
   }
 }
 
@@ -139,7 +165,7 @@ unsafe fn any_null(nulls: *const bool, n: usize) -> bool {
 /// # Safety
 /// `spec.elems` must reference `spec.nelems` datums; `spec.nulls` may be null or reference the
 /// same number of flags.
-pub(super) unsafe fn construct_array_inner(spec: &ArraySpec) -> *mut c_void {
+pub(super) unsafe fn construct_array_inner(spec: &ArraySpec) -> Result<*mut c_void> {
   let ArraySpec {
     elems,
     nulls,
@@ -149,26 +175,40 @@ pub(super) unsafe fn construct_array_inner(spec: &ArraySpec) -> *mut c_void {
     elmbyval,
     elmalign,
   } = *spec;
-  let n = usize::try_from(nelems).unwrap_or(0);
+  let Ok(n) = usize::try_from(nelems) else {
+    return Err(array_data_err(format!(
+      "invalid negative array element count: {nelems}"
+    )));
+  };
   if n == 0 {
     // SAFETY: Returns empty 0-D array for zero elements.
-    return unsafe { construct_empty_array(elmtype) };
+    let empty = unsafe { construct_empty_array(elmtype) };
+    if empty.is_null() {
+      return Err(AbiError::Memory(String::from(
+        "out of memory constructing empty array",
+      )));
+    }
+    return Ok(empty);
+  }
+  if elems.is_null() {
+    return Err(array_data_err(String::from(
+      "null elements pointer for non-empty array",
+    )));
   }
   let align = pg_align_byte(elmalign);
   // SAFETY: Caller guarantees `nulls` has `n` entries when non-null.
   let has_null = unsafe { any_null(nulls, n) };
   let dims_offset = ARR_HDR_LEN;
-  let Some(bitmap_offset) = dims_offset.checked_add(8) else {
-    return null_mut();
-  };
+  let bitmap_offset = dims_offset
+    .checked_add(8)
+    .ok_or_else(|| AbiError::Memory(String::from("array bitmap offset overflow")))?;
   let bitmap_bytes = if has_null { n.div_ceil(8) } else { 0 };
-  let Some(bitmap_end) = bitmap_offset.checked_add(bitmap_bytes) else {
-    return null_mut();
-  };
+  let bitmap_end = bitmap_offset
+    .checked_add(bitmap_bytes)
+    .ok_or_else(|| AbiError::Memory(String::from("array bitmap size overflow")))?;
   // Array payload always starts on a MAXALIGN boundary (`utils/array.h`).
-  let Some(data_start) = align_up(bitmap_end, MAXIMUM_ALIGNOF) else {
-    return null_mut();
-  };
+  let data_start = align_up(bitmap_end, MAXIMUM_ALIGNOF)
+    .ok_or_else(|| AbiError::Memory(String::from("array data start overflow")))?;
 
   let mut payload_len = 0usize;
   for i in 0..n {
@@ -177,29 +217,26 @@ pub(super) unsafe fn construct_array_inner(spec: &ArraySpec) -> *mut c_void {
     if isnull {
       continue;
     }
-    let Some(aligned) = align_up(payload_len, align) else {
-      return null_mut();
-    };
+    let aligned = align_up(payload_len, align)
+      .ok_or_else(|| AbiError::Memory(String::from("array payload alignment overflow")))?;
     // SAFETY: `elems` holds `n` datums.
-    let Some(span) = (unsafe { element_span(elmlen, *elems.add(i)) }) else {
-      return null_mut();
-    };
-    let Some(next) = aligned.checked_add(span) else {
-      return null_mut();
-    };
-    payload_len = next;
+    let span = unsafe { element_span(elmlen, *elems.add(i)) }?;
+    payload_len = aligned
+      .checked_add(span)
+      .ok_or_else(|| AbiError::Memory(String::from("array payload size overflow")))?;
   }
 
-  let Some(total) = data_start.checked_add(payload_len) else {
-    return null_mut();
-  };
+  let total = data_start
+    .checked_add(payload_len)
+    .ok_or_else(|| AbiError::Memory(String::from("array total size overflow")))?;
   if total > MAX_ALLOC_SIZE {
-    return null_mut();
+    return Err(AbiError::Memory(String::from(
+      "array allocation exceeds PostgreSQL MaxAllocSize",
+    )));
   }
-  let Ok(base) = try_palloc0(total) else {
-    return null_mut();
-  };
-  let base = base.cast::<u8>();
+  let base = try_palloc0(total)
+    .map_err(|err| AbiError::Memory(err.to_string()))?
+    .cast::<u8>();
   let hdr = PgArrayHeader {
     vl_len_: ((total as i32) << 2),
     ndim: 1,
@@ -226,16 +263,12 @@ pub(super) unsafe fn construct_array_inner(spec: &ArraySpec) -> *mut c_void {
       if isnull {
         continue;
       }
-      let Some(aligned) = align_up(cursor, align) else {
-        return null_mut();
-      };
-      let Some(next) = write_element(base, aligned, elmlen, elmbyval, *elems.add(i)) else {
-        return null_mut();
-      };
-      cursor = next;
+      let aligned = align_up(cursor, align)
+        .ok_or_else(|| AbiError::Memory(String::from("array cursor alignment overflow")))?;
+      cursor = write_element(base, aligned, elmlen, elmbyval, *elems.add(i))?;
     }
   }
-  base.cast::<c_void>()
+  Ok(base.cast::<c_void>())
 }
 
 /// C ABI argument struct for the `construct_array` trampoline.
@@ -267,28 +300,62 @@ pub struct CConstructMdArrayReq {
 ///
 /// # Safety
 /// `dims`/`lbs` must reference `ndims` values; `elems`/`nulls` must hold the product of `dims`.
-unsafe fn construct_md_array_inner(req: &CConstructMdArrayReq) -> *mut c_void {
-  let ndims = usize::try_from(req.ndims).unwrap_or(0);
+unsafe fn construct_md_array_inner(req: &CConstructMdArrayReq) -> Result<*mut c_void> {
+  let Ok(ndims) = usize::try_from(req.ndims) else {
+    return Err(array_data_err(format!(
+      "invalid negative array dimension count: {}",
+      req.ndims
+    )));
+  };
   if ndims == 0 {
     // SAFETY: Empty-array construction only touches the current MemoryContext.
-    return unsafe { construct_empty_array(req.elmtype) };
+    let empty = unsafe { construct_empty_array(req.elmtype) };
+    if empty.is_null() {
+      return Err(AbiError::Memory(String::from(
+        "out of memory constructing empty array",
+      )));
+    }
+    return Ok(empty);
+  }
+  if req.dims.is_null() || req.lbs.is_null() {
+    return Err(array_data_err(String::from(
+      "null dimension or lower-bound pointer for multi-dimensional array",
+    )));
   }
   let mut nelem_cnt = 1usize;
   for idx in 0..ndims {
     // SAFETY: `req.dims` references `ndims` readable values.
     let dim = unsafe { *req.dims.add(idx) };
     let Ok(dim) = usize::try_from(dim) else {
-      return null_mut();
+      return Err(array_data_err(format!(
+        "invalid negative array dimension: {dim}"
+      )));
     };
     let Some(next) = nelem_cnt.checked_mul(dim) else {
-      return null_mut();
+      return Err(AbiError::Memory(String::from(
+        "array element count overflow",
+      )));
     };
     nelem_cnt = next;
   }
+  if nelem_cnt == 0 {
+    // SAFETY: Empty-array construction only touches the current MemoryContext.
+    let empty = unsafe { construct_empty_array(req.elmtype) };
+    if empty.is_null() {
+      return Err(AbiError::Memory(String::from(
+        "out of memory constructing empty array",
+      )));
+    }
+    return Ok(empty);
+  }
+  if req.elems.is_null() {
+    return Err(array_data_err(String::from(
+      "null elements pointer for non-empty multi-dimensional array",
+    )));
+  }
   if ndims == 1 {
-    let Ok(nelems) = c_int::try_from(nelem_cnt) else {
-      return null_mut();
-    };
+    let nelems = c_int::try_from(nelem_cnt)
+      .map_err(|_| AbiError::Memory(String::from("array element count exceeds c_int::MAX")))?;
     // SAFETY: `req.elems`/`req.nulls` hold the product of `dims`.
     return unsafe {
       construct_array_inner(&ArraySpec {
@@ -306,23 +373,22 @@ unsafe fn construct_md_array_inner(req: &CConstructMdArrayReq) -> *mut c_void {
   let align = pg_align_byte(req.elmalign);
   // SAFETY: The null bitmap references `nelem_cnt` flags when present.
   let has_null = unsafe { any_null(req.nulls, nelem_cnt) };
-  let Some(ndim_bytes) = ndims.checked_mul(4) else {
-    return null_mut();
-  };
+  let ndim_bytes = ndims
+    .checked_mul(4)
+    .ok_or_else(|| AbiError::Memory(String::from("array dimension table overflow")))?;
   let dims_offset = ARR_HDR_LEN;
-  let Some(lbs_offset) = dims_offset.checked_add(ndim_bytes) else {
-    return null_mut();
-  };
-  let Some(bitmap_offset) = lbs_offset.checked_add(ndim_bytes) else {
-    return null_mut();
-  };
+  let lbs_offset = dims_offset
+    .checked_add(ndim_bytes)
+    .ok_or_else(|| AbiError::Memory(String::from("array lower-bound offset overflow")))?;
+  let bitmap_offset = lbs_offset
+    .checked_add(ndim_bytes)
+    .ok_or_else(|| AbiError::Memory(String::from("array bitmap offset overflow")))?;
   let bitmap_bytes = if has_null { nelem_cnt.div_ceil(8) } else { 0 };
-  let Some(bitmap_end) = bitmap_offset.checked_add(bitmap_bytes) else {
-    return null_mut();
-  };
-  let Some(data_start) = align_up(bitmap_end, MAXIMUM_ALIGNOF) else {
-    return null_mut();
-  };
+  let bitmap_end = bitmap_offset
+    .checked_add(bitmap_bytes)
+    .ok_or_else(|| AbiError::Memory(String::from("array bitmap size overflow")))?;
+  let data_start = align_up(bitmap_end, MAXIMUM_ALIGNOF)
+    .ok_or_else(|| AbiError::Memory(String::from("array data start overflow")))?;
   let mut payload_len = 0usize;
   for i in 0..nelem_cnt {
     // SAFETY: The null bitmap references `nelem_cnt` flags when present.
@@ -330,28 +396,25 @@ unsafe fn construct_md_array_inner(req: &CConstructMdArrayReq) -> *mut c_void {
     if isnull {
       continue;
     }
-    let Some(aligned) = align_up(payload_len, align) else {
-      return null_mut();
-    };
+    let aligned = align_up(payload_len, align)
+      .ok_or_else(|| AbiError::Memory(String::from("array payload alignment overflow")))?;
     // SAFETY: `elems` holds `nelem_cnt` datums.
-    let Some(span) = (unsafe { element_span(req.elmlen, *req.elems.add(i)) }) else {
-      return null_mut();
-    };
-    let Some(next) = aligned.checked_add(span) else {
-      return null_mut();
-    };
-    payload_len = next;
+    let span = unsafe { element_span(req.elmlen, *req.elems.add(i)) }?;
+    payload_len = aligned
+      .checked_add(span)
+      .ok_or_else(|| AbiError::Memory(String::from("array payload size overflow")))?;
   }
-  let Some(total) = data_start.checked_add(payload_len) else {
-    return null_mut();
-  };
+  let total = data_start
+    .checked_add(payload_len)
+    .ok_or_else(|| AbiError::Memory(String::from("array total size overflow")))?;
   if total > MAX_ALLOC_SIZE {
-    return null_mut();
+    return Err(AbiError::Memory(String::from(
+      "array allocation exceeds PostgreSQL MaxAllocSize",
+    )));
   }
-  let Ok(base) = try_palloc0(total) else {
-    return null_mut();
-  };
-  let base = base.cast::<u8>();
+  let base = try_palloc0(total)
+    .map_err(|err| AbiError::Memory(err.to_string()))?
+    .cast::<u8>();
   // SAFETY: Writes the header/dims/lbs/bitmap/payload inside `total` bytes.
   unsafe {
     write_unaligned(
@@ -380,17 +443,12 @@ unsafe fn construct_md_array_inner(req: &CConstructMdArrayReq) -> *mut c_void {
       if isnull {
         continue;
       }
-      let Some(aligned) = align_up(cursor, align) else {
-        return null_mut();
-      };
-      let Some(next) = write_element(base, aligned, req.elmlen, req.elmbyval, *req.elems.add(i))
-      else {
-        return null_mut();
-      };
-      cursor = next;
+      let aligned = align_up(cursor, align)
+        .ok_or_else(|| AbiError::Memory(String::from("array cursor alignment overflow")))?;
+      cursor = write_element(base, aligned, req.elmlen, req.elmbyval, *req.elems.add(i))?;
     }
   }
-  base.cast::<c_void>()
+  Ok(base.cast::<c_void>())
 }
 
 /// Exported PostgreSQL `construct_empty_array`.
@@ -434,7 +492,7 @@ pub unsafe extern "C" fn anydb_abi_construct_array(req: *const CConstructArrayRe
     // SAFETY: Validated non-null `CConstructArrayReq`.
     let r = unsafe { &*req };
     // SAFETY: The C request carries `nelems` datums and no null bitmap.
-    unsafe {
+    match unsafe {
       construct_array_inner(&ArraySpec {
         elems: r.elems,
         nulls: null(),
@@ -444,6 +502,9 @@ pub unsafe extern "C" fn anydb_abi_construct_array(req: *const CConstructArrayRe
         elmbyval: r.elmbyval,
         elmalign: r.elmalign,
       })
+    } {
+      Ok(arr) => arr,
+      Err(err) => raise_abi_error(err),
     }
   })
 }
@@ -461,7 +522,10 @@ pub unsafe extern "C" fn anydb_abi_construct_md_array(
       return null_mut();
     }
     // SAFETY: Validated non-null `CConstructMdArrayReq`.
-    unsafe { construct_md_array_inner(&*req) }
+    match unsafe { construct_md_array_inner(&*req) } {
+      Ok(arr) => arr,
+      Err(err) => raise_abi_error(err),
+    }
   })
 }
 
@@ -482,7 +546,7 @@ pub unsafe extern "C" fn construct_array_builtin(
       Err(err) => raise_abi_error(err),
     };
     // SAFETY: Constructs PG array from caller-supplied elements and no null bitmap.
-    unsafe {
+    match unsafe {
       construct_array_inner(&ArraySpec {
         elems,
         nulls: null(),
@@ -492,6 +556,9 @@ pub unsafe extern "C" fn construct_array_builtin(
         elmbyval,
         elmalign,
       })
+    } {
+      Ok(arr) => arr,
+      Err(err) => raise_abi_error(err),
     }
   })
 }

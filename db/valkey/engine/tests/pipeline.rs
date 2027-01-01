@@ -1,8 +1,12 @@
+use core::cell::Cell;
 use std::error::Error;
 
 use anydb_base::{DatabaseId, OrgId, UserId};
-use anydb_mock_kv::MemKvStore;
-use anydb_spi_type::EngineId;
+use anydb_mock_kv::{MemKvStore, MemKvTxn};
+use anydb_spi_kv::{
+  KeyRange, KvBatch, KvResult, KvStore, ScanStatus, ShardFence, VersionedVal, WriteItem,
+};
+use anydb_spi_type::{DeadlineMs, EngineId, Epoch, HlcTs};
 use anydb_usage::channel_pair;
 use anydb_valkey_engine::{Access, METERING_ENABLED, Meter, PipelineOutcome, ReplySink, Session};
 use anydb_valkey_lua::ScriptStore;
@@ -11,6 +15,91 @@ use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+struct WriteCountStore {
+  inner: MemKvStore,
+  write_batches: Cell<u64>,
+}
+
+impl WriteCountStore {
+  fn new() -> Self {
+    Self {
+      inner: MemKvStore::new(),
+      write_batches: Cell::new(0),
+    }
+  }
+
+  fn write_batch_cnt(&self) -> u64 {
+    self.write_batches.get()
+  }
+}
+
+impl KvStore for WriteCountStore {
+  type Txn = MemKvTxn;
+  fn epoch(&self) -> Epoch {
+    self.inner.epoch()
+  }
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    self.inner.get_versioned(key, read_ts, deadline).await
+  }
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+  async fn write_batch(
+    &self,
+    fence_li: &[ShardFence],
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    self.write_batches.set(self.write_batches.get() + 1);
+    self.inner.write_batch(fence_li, item_li, deadline).await
+  }
+  async fn delete_range(
+    &self,
+    fence_li: &[ShardFence],
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
+  }
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
+    self.inner.begin(deadline).await
+  }
+}
 
 fn session() -> Session {
   Session {
@@ -53,7 +142,10 @@ fn bytes_follow_complete_frames_and_lua_shares_the_transaction() -> TestResult {
     assert_eq!(collector.drain(), 0);
     meter.flush();
     collector.drain();
-    let (_, delta) = collector.batch().snapshot_dirty_li()[0];
+    let (_, delta) = collector
+      .batch()
+      .try_snapshot_dirty_li()
+      .expect("snapshot_dirty_li")[0];
     assert_eq!(
       (delta.read_byte, delta.write_byte, delta.lua_cpu_ns),
       (n as u64, out.len() as u64, 0)
@@ -69,7 +161,10 @@ fn bytes_follow_complete_frames_and_lua_shares_the_transaction() -> TestResult {
     assert_eq!(&out.as_slice()[start..], b"$5\r\nhello\r\n$5\r\nhello\r\n");
     meter.shutdown().await?;
     collector.drain();
-    let all = collector.batch().snapshot_dirty_li();
+    let all = collector
+      .batch()
+      .try_snapshot_dirty_li()
+      .expect("snapshot_dirty_li");
     assert_eq!(
       all.iter().map(|(_, d)| d.read_byte).sum::<u64>(),
       (n + raw.len()) as u64
@@ -114,7 +209,7 @@ fn denied_multikey_and_nested_writes_never_escape_scope() -> TestResult {
 #[test]
 fn repeated_hot_key_traffic_needs_no_metering_io() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let kv = MemKvStore::new();
+    let kv = WriteCountStore::new();
     let (tx, rx) = channel_pair(1);
     let meter = Meter::new(tx.sink());
     let mut collector = rx.into_collector_with_id(1, 2, EngineId::VALKEY);
@@ -131,10 +226,11 @@ fn repeated_hot_key_traffic_needs_no_metering_io() -> TestResult {
       );
       assert_eq!(out.as_slice(), b"+OK\r\n$1\r\n1\r\n");
     }
-    assert_eq!(kv.lookup_cnt(), 1024);
-    assert_eq!(kv.mutation_cnt(), 1024);
-    assert_eq!(kv.begin_cnt(), 1024);
-    assert_eq!(kv.scan_call_cnt(), 0);
+    assert_eq!(kv.inner.lookup_cnt(), 1024);
+    assert_eq!(kv.inner.mutation_cnt(), 1024);
+    assert_eq!(kv.write_batch_cnt(), 1024);
+    assert_eq!(kv.inner.begin_cnt(), 0);
+    assert_eq!(kv.inner.scan_call_cnt(), 0);
     if !METERING_ENABLED {
       assert_eq!(meter.pending_cnt(), 0);
       assert_eq!(meter.flush_cnt(), 0);
@@ -143,7 +239,10 @@ fn repeated_hot_key_traffic_needs_no_metering_io() -> TestResult {
     assert_eq!(collector.drain(), 0);
     meter.flush();
     collector.drain();
-    let rows = collector.batch().snapshot_dirty_li();
+    let rows = collector
+      .batch()
+      .try_snapshot_dirty_li()
+      .expect("snapshot_dirty_li");
     assert_eq!(
       rows.iter().map(|(_, d)| d.read_byte).sum::<u64>(),
       1024 * raw.len() as u64
@@ -159,7 +258,8 @@ fn repeated_hot_key_traffic_needs_no_metering_io() -> TestResult {
       .await?;
     assert!(out.as_slice().starts_with(b"$40\r\n"));
     assert!(out.as_slice().ends_with(b"+OK\r\n"));
-    assert_eq!(kv.begin_cnt(), 1024);
+    assert_eq!(kv.inner.begin_cnt(), 0);
+    assert_eq!(kv.write_batch_cnt(), 1024);
     TestResult::Ok(())
   })
 }
@@ -167,7 +267,7 @@ fn repeated_hot_key_traffic_needs_no_metering_io() -> TestResult {
 #[test]
 fn limited_pipeline_breaks_at_watermark_and_executes_frames_once() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let kv = MemKvStore::new();
+    let kv = WriteCountStore::new();
     let (tx, _rx) = channel_pair(8);
     let meter = Meter::new(tx.sink());
     let mut s = session();
@@ -201,8 +301,9 @@ fn limited_pipeline_breaks_at_watermark_and_executes_frames_once() -> TestResult
       flush_cnt += 1;
     }
     assert!(flush_cnt > 1, "watermark break was not exercised");
-    assert_eq!(kv.begin_cnt(), 50_000);
-    assert_eq!(kv.mutation_cnt(), 50_000);
+    assert_eq!(kv.inner.begin_cnt(), 0);
+    assert_eq!(kv.write_batch_cnt(), 50_000);
+    assert_eq!(kv.inner.mutation_cnt(), 50_000);
     let raw = b"GET p:i\r\n";
     assert_eq!(
       s.pipeline(&kv, &meter, raw, &mut out, &abort.token())

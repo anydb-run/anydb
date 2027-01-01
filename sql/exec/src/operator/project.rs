@@ -293,6 +293,41 @@ fn lane_error(_: Error) -> ExprError {
   }))
 }
 
+/// Persistent scratch buffers reused across `ProjectExec::project_sparse` batches.
+#[derive(Default)]
+struct ProjectSparseScratch {
+  out_slot_li: Vec<Option<ColumnVec>>,
+  fallback_li: Vec<(usize, SqlType)>,
+  cached_fallback_cols: Vec<usize>,
+  used_col_li: Vec<usize>,
+  used_cols_valid: bool,
+  full_row: bool,
+  any_needs_row: bool,
+  all_needs_row: bool,
+  all_pure: bool,
+  active_li: Vec<bool>,
+  expanded_li: Vec<OwnedDatum>,
+  lane_li: Vec<ColumnVec>,
+  value_li: Vec<OwnedDatum>,
+  row_val_li: Vec<OwnedDatum>,
+  input_slot_li: Vec<Option<ColumnVec>>,
+  last_use: Vec<usize>,
+}
+
+impl ProjectSparseScratch {
+  fn clear_transient(&mut self) {
+    self.out_slot_li.clear();
+    self.fallback_li.clear();
+    self.active_li.clear();
+    self.expanded_li.clear();
+    self.lane_li.clear();
+    self.value_li.clear();
+    self.row_val_li.clear();
+    self.input_slot_li.clear();
+    self.last_use.clear();
+  }
+}
+
 /// Projection.
 pub struct ProjectExec<B: KvStore> {
   out_ty: Vec<SqlType>,
@@ -300,6 +335,7 @@ pub struct ProjectExec<B: KvStore> {
   item_li: Vec<ScalarExpr>,
   has_unnest: bool,
   scratch: BatchScratch,
+  sparse_scratch: Option<Box<ProjectSparseScratch>>,
 }
 
 impl<B: KvStore> ProjectExec<B> {
@@ -312,6 +348,7 @@ impl<B: KvStore> ProjectExec<B> {
       item_li,
       has_unnest,
       scratch: BatchScratch::new(),
+      sparse_scratch: None,
     }
   }
 
@@ -327,7 +364,14 @@ impl<B: KvStore> ProjectExec<B> {
       return Err(Error::RowWidth);
     }
     if !self.has_unnest && self.all_identity_lane(&chunk) {
-      return Ok(Some(self.project_identity(chunk)?));
+      let sparse = self.sparse_scratch.get_or_insert_with(Default::default);
+      sparse.out_slot_li.clear();
+      return Ok(Some(assemble_projected_chunk(
+        &self.out_ty,
+        &self.item_li,
+        chunk,
+        sparse,
+      )?));
     }
     if self.has_unnest {
       return self.project_unnest(chunk, ctx).await.map(Some);
@@ -347,8 +391,10 @@ impl<B: KvStore> ProjectExec<B> {
   ) -> Result<DataChunk> {
     let physical_row_cnt = chunk.physical_row_len();
     let sel_row_li = chunk.sel_row_li();
-    let mut out_slot_li: Vec<Option<ColumnVec>> = vec![None; self.item_li.len()];
-    let mut fallback_li: Vec<(usize, SqlType, &ScalarExpr)> = Vec::new();
+    let sparse = self.sparse_scratch.get_or_insert_with(Default::default);
+    sparse.out_slot_li.clear();
+    sparse.out_slot_li.resize_with(self.item_li.len(), || None);
+    sparse.fallback_li.clear();
     for (out_col, item) in self.item_li.iter().enumerate() {
       let ty = self.out_ty.get(out_col).copied().ok_or(Error::RowWidth)?;
       if let ScalarExpr::Col(col) = item
@@ -357,18 +403,13 @@ impl<B: KvStore> ProjectExec<B> {
         continue;
       }
       if let ScalarExpr::Bound(bound) = item
-        && let BoundScalar { plan, expr, slot } = &**bound
-        && slot.outer_li.is_empty()
-        && slot.subquery_li.is_empty()
-        && slot.subquery_shared.is_none()
-        && slot.outer_shared.is_none()
-        && slot.col_map.is_none()
+        && bound.slot.col_map.is_none()
+        && pure_bound_item(item)
       {
+        let BoundScalar { plan, expr, slot } = &**bound;
         let plan_ref = PlanIr::as_ref(plan);
-        let mut expanded_li = Vec::new();
         if plan_ref.expr_ty(*expr).sql_type == ty
-          && anydb_expr::is_pure_vectorizable(&plan_ref.expr, *expr)
-          && let Some(param_li) = slot_aligned_param_li(slot, &plan_ref, &mut expanded_li)
+          && let Some(param_li) = slot_aligned_param_li(slot, &plan_ref, &mut sparse.expanded_li)
         {
           if sel_row_li.is_none() && vector_result_matches(&plan_ref, *expr, &chunk, ty) {
             let mut lane = ColumnVec::with_capacity(ty, physical_row_cnt);
@@ -381,7 +422,7 @@ impl<B: KvStore> ProjectExec<B> {
               ctx.policy(),
               &mut sink,
             )? {
-              if let Some(slot_out) = out_slot_li.get_mut(out_col) {
+              if let Some(slot_out) = sparse.out_slot_li.get_mut(out_col) {
                 *slot_out = Some(lane);
               }
               continue;
@@ -401,118 +442,84 @@ impl<B: KvStore> ProjectExec<B> {
             sel_row_li,
             &mut self.scratch,
           ) {
-            if let Some(slot_out) = out_slot_li.get_mut(out_col) {
+            if let Some(slot_out) = sparse.out_slot_li.get_mut(out_col) {
               *slot_out = Some(lane);
             }
             continue;
           }
         }
       }
-      fallback_li.push((out_col, ty, item));
+      sparse.fallback_li.push((out_col, ty));
     }
-    if !fallback_li.is_empty() {
-      let active_li = match sel_row_li {
-        None => vec![true; physical_row_cnt],
-        Some(sel) => {
-          let mut active_li = vec![false; physical_row_cnt];
-          for (index, &row) in sel.iter().enumerate() {
-            ctx.tick(index)?;
-            if let Some(active) = active_li.get_mut(row as usize) {
-              *active = true;
-            }
+    sparse.expanded_li.clear();
+    if !sparse.fallback_li.is_empty() {
+      if let Some(sel) = sel_row_li {
+        sparse.active_li.clear();
+        sparse.active_li.resize(physical_row_cnt, false);
+        for (index, &row) in sel.iter().enumerate() {
+          ctx.tick(index)?;
+          if let Some(active) = sparse.active_li.get_mut(row as usize) {
+            *active = true;
           }
-          active_li
-        }
-      };
-      let mut used_col_li: Vec<usize> = Vec::new();
-      let mut full_row = false;
-      for &(_, _, item) in &fallback_li {
-        if item.needs_row() || !collect_item_used_cols(item, &mut used_col_li) {
-          full_row = true;
-          break;
         }
       }
-      let any_needs_row = fallback_li.iter().any(|&(_, _, item)| item.needs_row());
-      let all_pure = fallback_li
-        .iter()
-        .all(|&(_, _, item)| pure_bound_item(item));
-      let mut lane_li: Vec<ColumnVec> = fallback_li
-        .iter()
-        .map(|&(_, ty, _)| ColumnVec::with_capacity(ty, physical_row_cnt))
-        .collect();
-      let mut datum_li = vec![Datum::Null; chunk.col_len()];
-      let mut value_li = if any_needs_row {
-        vec![OwnedDatum::Null; chunk.col_len()]
+      prepare_fallback_cols(&self.item_li, sparse);
+      sparse.lane_li.clear();
+      for &(_, ty) in &sparse.fallback_li {
+        sparse
+          .lane_li
+          .push(ColumnVec::with_capacity(ty, physical_row_cnt));
+      }
+      if sparse.all_pure {
+        project_sparse_pure(&chunk, &self.item_li, sel_row_li, sparse, ctx)?;
       } else {
-        Vec::new()
-      };
-      if all_pure {
-        for physical in 0..physical_row_cnt {
-          ctx.tick(physical)?;
-          if !active_li.get(physical).copied().unwrap_or(false) {
-            for lane in &mut lane_li {
-              lane.push_null()?;
-            }
-            continue;
-          }
-          if full_row {
-            chunk.physical_datum_li_into(physical, &mut datum_li)?;
-          } else {
-            for &col in &used_col_li {
-              if let Some(slot) = datum_li.get_mut(col) {
-                *slot = chunk
-                  .lane(col)
-                  .and_then(|l| l.datum(physical))
-                  .unwrap_or(Datum::Null);
-              }
-            }
-          }
-          for (idx, &(_, _, item)) in fallback_li.iter().enumerate() {
-            let value = item.eval_with_col_li_in(&[], &datum_li, ctx)?;
-            if let Some(lane) = lane_li.get_mut(idx) {
-              lane.push_datum(value.as_datum())?;
-            }
-          }
+        let col_len = chunk.col_len();
+        let mut datum_li: SmallVec<[Datum<'_>; 16]> = SmallVec::with_capacity(col_len);
+        datum_li.resize(col_len, Datum::Null);
+        let (full_row, any_needs_row, all_needs_row) =
+          (sparse.full_row, sparse.any_needs_row, sparse.all_needs_row);
+        if any_needs_row {
+          sparse.value_li.clear();
+          sparse.value_li.resize(col_len, OwnedDatum::Null);
         }
-      } else {
-        let mut row_val_li = vec![OwnedDatum::Null; fallback_li.len()];
+        sparse.row_val_li.clear();
+        sparse
+          .row_val_li
+          .resize(sparse.fallback_li.len(), OwnedDatum::Null);
+        let item_li = &self.item_li;
+        let (fallback_li, used_col_li, active_li) =
+          (&sparse.fallback_li, &sparse.used_col_li, &sparse.active_li);
+        let (lane_li, value_li, row_val_li) = (
+          &mut sparse.lane_li,
+          &mut sparse.value_li,
+          &mut sparse.row_val_li,
+        );
         eval_batch_async(ctx, physical_row_cnt, |ctx, physical| {
-          if !active_li.get(physical).copied().unwrap_or(false) {
-            for lane in &mut lane_li {
+          let active = sel_row_li.is_none() || active_li.get(physical).copied().unwrap_or(false);
+          if !active {
+            for lane in lane_li.iter_mut() {
               lane.push_null()?;
             }
             return Ok(());
           }
           if any_needs_row {
             value_li.fill(OwnedDatum::Null);
-            for col in 0..value_li.len() {
-              if let Some(value) = chunk.physical_owned(physical, col)
-                && let Some(slot) = value_li.get_mut(col)
-              {
+            for (col, slot) in value_li.iter_mut().enumerate() {
+              if let Some(value) = chunk.physical_owned(physical, col) {
                 *slot = value;
               }
             }
           }
-          if !fallback_li.iter().all(|&(_, _, item)| item.needs_row()) {
-            if full_row {
-              chunk.physical_datum_li_into(physical, &mut datum_li)?;
-            } else {
-              for &col in &used_col_li {
-                if let Some(slot) = datum_li.get_mut(col) {
-                  *slot = chunk
-                    .lane(col)
-                    .and_then(|l| l.datum(physical))
-                    .unwrap_or(Datum::Null);
-                }
-              }
-            }
+          if !all_needs_row {
+            fill_physical_datum_li(&chunk, physical, full_row, used_col_li, &mut datum_li)?;
           }
           // Evaluate every fallback column into a row buffer before mutating
           // `lane_li`, so a cooperative replay on `SequenceRefill` or
           // `AdvisoryLockWait` never double-pushes earlier columns.
-          for (idx, &(_, _, item)) in fallback_li.iter().enumerate() {
+          for (idx, &(out_col, _)) in fallback_li.iter().enumerate() {
+            let item = item_li.get(out_col).ok_or(Error::RowWidth)?;
             let value = if item.needs_row() {
-              item.eval_in(&value_li, ctx)?
+              item.eval_in(value_li, ctx)?
             } else {
               item.eval_with_col_li_in(&[], &datum_li, ctx)?
             };
@@ -520,47 +527,22 @@ impl<B: KvStore> ProjectExec<B> {
               *slot = value;
             }
           }
-          for (lane, value) in lane_li.iter_mut().zip(&row_val_li) {
+          for (lane, value) in lane_li.iter_mut().zip(row_val_li.iter()) {
             lane.push_datum(value.as_datum())?;
           }
           Ok(())
         })
         .await?;
+        value_li.clear();
+        row_val_li.clear();
       }
-      for ((out_col, ..), lane) in fallback_li.into_iter().zip(lane_li) {
-        if let Some(slot_out) = out_slot_li.get_mut(out_col) {
+      for (&(out_col, _), lane) in sparse.fallback_li.iter().zip(sparse.lane_li.drain(..)) {
+        if let Some(slot_out) = sparse.out_slot_li.get_mut(out_col) {
           *slot_out = Some(lane);
         }
       }
     }
-    let (lane_li, row_cnt, sel_row_li) = chunk.take_lane_li();
-    let mut input_slot_li: Vec<Option<ColumnVec>> = lane_li.into_iter().map(Some).collect();
-    let mut last_use = vec![0usize; input_slot_li.len()];
-    for (index, item) in self.item_li.iter().enumerate() {
-      if let ScalarExpr::Col(col) = item
-        && let Some(slot) = last_use.get_mut(*col)
-      {
-        *slot = index;
-      }
-    }
-    let mut out_lane_li = Vec::with_capacity(self.out_ty.len());
-    for (out_col, item) in self.item_li.iter().enumerate() {
-      if let Some(lane) = out_slot_li.get_mut(out_col).and_then(Option::take) {
-        out_lane_li.push(lane);
-        continue;
-      }
-      let ScalarExpr::Col(col) = item else {
-        return Err(Error::Invalid("projection slot is missing its lane"));
-      };
-      let slot = input_slot_li.get_mut(*col).ok_or(Error::RowWidth)?;
-      let lane = if last_use.get(*col).copied() == Some(out_col) {
-        slot.take().ok_or(Error::RowWidth)?
-      } else {
-        slot.as_ref().ok_or(Error::RowWidth)?.clone()
-      };
-      out_lane_li.push(lane);
-    }
-    DataChunk::from_lane_li(self.out_ty.clone(), out_lane_li, row_cnt, sel_row_li)
+    assemble_projected_chunk(&self.out_ty, &self.item_li, chunk, sparse)
   }
 
   /// Expands set-returning items row by row into a dense output batch.
@@ -580,10 +562,8 @@ impl<B: KvStore> ProjectExec<B> {
       chunk.datum_li_into(row, &mut datum_li)?;
       if needs_row {
         value_li.fill(OwnedDatum::Null);
-        for col in 0..value_li.len() {
-          if let Some(value) = chunk.owned(row, col)
-            && let Some(slot) = value_li.get_mut(col)
-          {
+        for (col, slot) in value_li.iter_mut().enumerate() {
+          if let Some(value) = chunk.owned(row, col) {
             *slot = value;
           }
         }
@@ -644,41 +624,157 @@ impl<B: KvStore> ProjectExec<B> {
       })
   }
 
-  /// Reuses the input lanes for an identity projection without copying values.
-  fn project_identity(&self, chunk: DataChunk) -> Result<DataChunk> {
-    let (lane_li, row_cnt, sel_row_li) = chunk.take_lane_li();
-    let mut slot_li: Vec<Option<ColumnVec>> = lane_li.into_iter().map(Some).collect();
-    let mut last_use = vec![0usize; slot_li.len()];
-    for (index, item) in self.item_li.iter().enumerate() {
-      if let ScalarExpr::Col(col) = item
-        && let Some(slot) = last_use.get_mut(*col)
-      {
-        *slot = index;
-      }
-    }
-    let mut out_lane_li = Vec::with_capacity(self.out_ty.len());
-    for (index, item) in self.item_li.iter().enumerate() {
-      let ScalarExpr::Col(col) = item else {
-        return Err(Error::Invalid("identity projection requires column items"));
-      };
-      if *col >= slot_li.len() {
-        return Err(Error::RowWidth);
-      }
-      let slot = slot_li.get_mut(*col).ok_or(Error::RowWidth)?;
-      let lane = if last_use.get(*col).copied() == Some(index) {
-        slot.take().ok_or(Error::RowWidth)?
-      } else {
-        slot.as_ref().ok_or(Error::RowWidth)?.clone()
-      };
-      out_lane_li.push(lane);
-    }
-    DataChunk::from_lane_li(self.out_ty.clone(), out_lane_li, row_cnt, sel_row_li)
-  }
-
   /// Restarts the input scan.
   pub fn reset(&mut self) -> Result<()> {
+    if let Some(sparse) = self.sparse_scratch.as_mut() {
+      sparse.clear_transient();
+    }
     self.input.reset()
   }
+}
+
+/// Assembles the output batch by taking computed slots and moving or cloning identity lanes.
+fn assemble_projected_chunk(
+  out_ty: &[SqlType],
+  item_li: &[ScalarExpr],
+  chunk: DataChunk,
+  sparse: &mut ProjectSparseScratch,
+) -> Result<DataChunk> {
+  let (lane_li, row_cnt, sel_row_li) = chunk.take_lane_li();
+  sparse.input_slot_li.clear();
+  sparse.input_slot_li.extend(lane_li.into_iter().map(Some));
+  sparse.last_use.clear();
+  sparse.last_use.resize(sparse.input_slot_li.len(), 0);
+  for (index, item) in item_li.iter().enumerate() {
+    if let ScalarExpr::Col(col) = item
+      && let Some(slot) = sparse.last_use.get_mut(*col)
+    {
+      *slot = index;
+    }
+  }
+  let mut out_lane_li = Vec::with_capacity(out_ty.len());
+  for (out_col, item) in item_li.iter().enumerate() {
+    if let Some(lane) = sparse.out_slot_li.get_mut(out_col).and_then(Option::take) {
+      out_lane_li.push(lane);
+      continue;
+    }
+    let ScalarExpr::Col(col) = item else {
+      return Err(Error::Invalid("projection slot is missing its lane"));
+    };
+    let slot = sparse.input_slot_li.get_mut(*col).ok_or(Error::RowWidth)?;
+    let lane = if sparse.last_use.get(*col).copied() == Some(out_col) {
+      slot.take().ok_or(Error::RowWidth)?
+    } else {
+      slot.as_ref().ok_or(Error::RowWidth)?.clone()
+    };
+    out_lane_li.push(lane);
+  }
+  sparse.input_slot_li.clear();
+  DataChunk::from_lane_li(out_ty.to_vec(), out_lane_li, row_cnt, sel_row_li)
+}
+
+/// Precomputes referenced fallback columns and evaluation mode when the fallback
+/// item list changes.
+fn prepare_fallback_cols(item_li: &[ScalarExpr], sparse: &mut ProjectSparseScratch) {
+  if sparse.used_cols_valid
+    && sparse
+      .cached_fallback_cols
+      .iter()
+      .copied()
+      .eq(sparse.fallback_li.iter().map(|&(out_col, _)| out_col))
+  {
+    return;
+  }
+  sparse.cached_fallback_cols.clear();
+  sparse.used_col_li.clear();
+  sparse.full_row = false;
+  sparse.any_needs_row = false;
+  sparse.all_needs_row = true;
+  sparse.all_pure = true;
+  for &(out_col, _) in &sparse.fallback_li {
+    sparse.cached_fallback_cols.push(out_col);
+    let Some(item) = item_li.get(out_col) else {
+      sparse.full_row = true;
+      sparse.all_needs_row = false;
+      sparse.all_pure = false;
+      continue;
+    };
+    let needs_row = item.needs_row();
+    sparse.any_needs_row |= needs_row;
+    sparse.all_needs_row &= needs_row;
+    sparse.all_pure &= pure_bound_item(item);
+    if !sparse.full_row && (needs_row || !collect_item_used_cols(item, &mut sparse.used_col_li)) {
+      sparse.full_row = true;
+    }
+  }
+  sparse.used_cols_valid = true;
+}
+
+/// Populates `datum_li` for one physical row using either all columns or `used_col_li`.
+fn fill_physical_datum_li<'a>(
+  chunk: &'a DataChunk,
+  physical: usize,
+  full_row: bool,
+  used_col_li: &[usize],
+  datum_li: &mut SmallVec<[Datum<'a>; 16]>,
+) -> Result<()> {
+  if full_row {
+    datum_li.clear();
+    for col in 0..chunk.col_len() {
+      datum_li.push(
+        chunk
+          .lane(col)
+          .and_then(|l| l.datum(physical))
+          .ok_or(Error::RowWidth)?,
+      );
+    }
+    return Ok(());
+  }
+  for &col in used_col_li {
+    if let (Some(slot), Some(lane)) = (datum_li.get_mut(col), chunk.lane(col)) {
+      *slot = lane.datum(physical).unwrap_or(Datum::Null);
+    }
+  }
+  Ok(())
+}
+
+/// Synchronous physical-row loop for pure bound fallback projections.
+fn project_sparse_pure<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+  chunk: &DataChunk,
+  item_li: &[ScalarExpr],
+  sel_row_li: Option<&[u32]>,
+  sparse: &mut ProjectSparseScratch,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<()> {
+  let physical_row_cnt = chunk.physical_row_len();
+  let col_len = chunk.col_len();
+  let mut datum_li: SmallVec<[Datum<'_>; 16]> = SmallVec::with_capacity(col_len);
+  datum_li.resize(col_len, Datum::Null);
+  for physical in 0..physical_row_cnt {
+    ctx.tick(physical)?;
+    let active = sel_row_li.is_none() || sparse.active_li.get(physical).copied().unwrap_or(false);
+    if !active {
+      for lane in &mut sparse.lane_li {
+        lane.push_null()?;
+      }
+      continue;
+    }
+    fill_physical_datum_li(
+      chunk,
+      physical,
+      sparse.full_row,
+      &sparse.used_col_li,
+      &mut datum_li,
+    )?;
+    for (idx, &(out_col, _)) in sparse.fallback_li.iter().enumerate() {
+      let item = item_li.get(out_col).ok_or(Error::RowWidth)?;
+      let value = item.eval_with_col_li_in(&[], &datum_li, ctx)?;
+      if let Some(lane) = sparse.lane_li.get_mut(idx) {
+        lane.push_datum(value.as_datum())?;
+      }
+    }
+  }
+  Ok(())
 }
 
 impl<B: KvStore> ExecutorMeta for ProjectExec<B> {

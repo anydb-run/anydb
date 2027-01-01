@@ -5,7 +5,7 @@ use anydb_spi_type::EngineId;
 
 use super::{GRANULARITY_META_EXTRA, SubjectScope, TxnBatchMap};
 use crate::{
-  Result,
+  Error, Result,
   key::{
     GRANULARITY_LIFETIME, GRANULARITY_MONTH, SUBJECT_DB, SUBJECT_TENANT, SUBJECT_USER,
     decode_usage_rollup_row, encode_usage_rollup_row, usage_rollup_key,
@@ -16,35 +16,41 @@ use crate::{
   },
 };
 
+#[inline]
+fn decode_non_negative_i64(value: i64) -> Result<u64> {
+  u64::try_from(value).map_err(|_| Error::CorruptValue)
+}
+
 pub(crate) fn db_summary_from_rollups(
   base: &UsageRollupRow,
   extra: Option<&UsageRollupRow>,
-) -> DbSummary {
-  let (meta_byte, table_cnt) = extra.map_or((0, 0), |row| {
-    (
-      u64::try_from(row.byte_cnt.max(0)).unwrap_or(0),
-      u64::try_from(row.obj_cnt.max(0)).unwrap_or(0),
-    )
-  });
-  DbSummary {
+) -> Result<DbSummary> {
+  let (meta_byte, table_cnt) = match extra {
+    Some(row) => (
+      decode_non_negative_i64(row.byte_cnt)?,
+      decode_non_negative_i64(row.obj_cnt)?,
+    ),
+    None => (0, 0),
+  };
+  Ok(DbSummary {
     owner_user_id: base.in_byte,
     as_of_hour: base.req_cnt,
-    data_byte: u64::try_from(base.byte_cnt.max(0)).unwrap_or(0),
+    data_byte: decode_non_negative_i64(base.byte_cnt)?,
     meta_byte,
     table_cnt,
-    obj_cnt: u64::try_from(base.obj_cnt.max(0)).unwrap_or(0),
+    obj_cnt: decode_non_negative_i64(base.obj_cnt)?,
     retired_at_hour: (base.out_byte != u64::MAX).then_some(base.out_byte),
-  }
+  })
 }
 
 pub(crate) fn db_summary_with_incarnation(
   base: &UsageRollupRow,
   extra: Option<&UsageRollupRow>,
-) -> (DbSummary, u64) {
-  (
-    db_summary_from_rollups(base, extra),
+) -> Result<(DbSummary, u64)> {
+  Ok((
+    db_summary_from_rollups(base, extra)?,
     extra.map_or(0, |row| row.req_cnt),
-  )
+  ))
 }
 
 pub(crate) fn push_db_summary_with_incarnation(
@@ -107,25 +113,27 @@ pub(crate) fn push_db_summary_with_incarnation(
   Ok(())
 }
 
-/// Converts lifetime and meta-extra rollup rows into a [`UserSpaceSummary`].
-pub fn user_space_from_rollups(
+/// Converts lifetime and meta-extra rollup rows into a [`UserSpaceSummary`],
+/// failing closed on negative signed counters.
+pub fn try_user_space_from_rollups(
   base: &UsageRollupRow,
   extra: Option<&UsageRollupRow>,
-) -> UserSpaceSummary {
-  let (meta_byte, table_cnt) = extra.map_or((0, 0), |row| {
-    (
-      u64::try_from(row.byte_cnt.max(0)).unwrap_or(0),
-      u64::try_from(row.obj_cnt.max(0)).unwrap_or(0),
-    )
-  });
-  UserSpaceSummary {
+) -> Result<UserSpaceSummary> {
+  let (meta_byte, table_cnt) = match extra {
+    Some(row) => (
+      decode_non_negative_i64(row.byte_cnt)?,
+      decode_non_negative_i64(row.obj_cnt)?,
+    ),
+    None => (0, 0),
+  };
+  Ok(UserSpaceSummary {
     as_of_hour: base.in_byte,
-    data_byte: u64::try_from(base.byte_cnt.max(0)).unwrap_or(0),
+    data_byte: decode_non_negative_i64(base.byte_cnt)?,
     meta_byte,
     db_cnt: base.req_cnt,
     table_cnt,
-    obj_cnt: u64::try_from(base.obj_cnt.max(0)).unwrap_or(0),
-  }
+    obj_cnt: decode_non_negative_i64(base.obj_cnt)?,
+  })
 }
 
 pub(crate) fn push_user_space_mutations(
@@ -187,27 +195,29 @@ pub(crate) fn push_user_space_mutations(
   Ok(())
 }
 
-/// Converts lifetime and meta-extra rollup rows into an [`OrgSpaceSummary`].
-pub fn org_space_from_rollups(
+/// Converts lifetime and meta-extra rollup rows into an [`OrgSpaceSummary`],
+/// failing closed on negative signed counters.
+pub fn try_org_space_from_rollups(
   base: &UsageRollupRow,
   extra: Option<&UsageRollupRow>,
-) -> OrgSpaceSummary {
-  let (meta_byte, org_meta_byte, table_cnt) = extra.map_or((0, 0, 0), |row| {
-    (
-      u64::try_from(row.byte_cnt.max(0)).unwrap_or(0),
+) -> Result<OrgSpaceSummary> {
+  let (meta_byte, org_meta_byte, table_cnt) = match extra {
+    Some(row) => (
+      decode_non_negative_i64(row.byte_cnt)?,
       row.in_byte,
-      u64::try_from(row.obj_cnt.max(0)).unwrap_or(0),
-    )
-  });
-  OrgSpaceSummary {
+      decode_non_negative_i64(row.obj_cnt)?,
+    ),
+    None => (0, 0, 0),
+  };
+  Ok(OrgSpaceSummary {
     as_of_hour: base.in_byte,
-    data_byte: u64::try_from(base.byte_cnt.max(0)).unwrap_or(0),
+    data_byte: decode_non_negative_i64(base.byte_cnt)?,
     meta_byte,
     org_meta_byte,
     db_cnt: base.req_cnt,
     table_cnt,
-    obj_cnt: u64::try_from(base.obj_cnt.max(0)).unwrap_or(0),
-  }
+    obj_cnt: decode_non_negative_i64(base.obj_cnt)?,
+  })
 }
 
 pub(crate) fn push_org_space_mutations(
@@ -369,7 +379,7 @@ pub(crate) fn decode_opt_rollup(
 pub(crate) fn decode_rollup_pair<T>(
   fetched: &TxnBatchMap,
   pair: &(Vec<u8>, Vec<u8>),
-  build: impl FnOnce(&UsageRollupRow, Option<&UsageRollupRow>) -> T,
+  build: impl FnOnce(&UsageRollupRow, Option<&UsageRollupRow>) -> Result<T>,
 ) -> Result<Option<T>> {
   let Some(base) = decode_opt_rollup(
     pair.0.as_slice(),
@@ -382,7 +392,7 @@ pub(crate) fn decode_rollup_pair<T>(
     pair.1.as_slice(),
     fetched.get(pair.1.as_slice()).and_then(Option::as_deref),
   )?;
-  Ok(Some(build(&base, extra.as_ref())))
+  Ok(Some(build(&base, extra.as_ref())?))
 }
 
 /// Subtracts one retired database summary from a user space summary.

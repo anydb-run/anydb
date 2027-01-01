@@ -7,8 +7,9 @@
 use core::result::Result as CoreResult;
 
 use anydb_base::{
-  Error as BaseError, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_SYNTAX_ERROR, SqlDiag,
+  Error as BaseError, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_SYNTAX_ERROR,
+  SqlDiag,
 };
 use anydb_sql_dialect::{DialectDiag, SqlDialect};
 use thiserror::Error;
@@ -45,6 +46,22 @@ pub enum Error {
     /// Maximum renderer depth.
     limit: usize,
   },
+  /// A plan node identifier is outside `PlanRef::node_li`.
+  #[error("EXPLAIN plan references invalid node {id}")]
+  InvalidPlanNode {
+    /// Invalid node identifier.
+    id: u32,
+  },
+  /// A plan reference slice range is outside `PlanRef::plan_ref_li` or inverted.
+  #[error("EXPLAIN plan reference range {start}..{end} is invalid for length {len}")]
+  InvalidPlanRefRange {
+    /// Range start offset.
+    start: u32,
+    /// Range end offset.
+    end: u32,
+    /// Length of `plan_ref_li`.
+    len: usize,
+  },
 }
 
 impl Error {
@@ -57,6 +74,7 @@ impl Error {
       }
       Self::UnsupportedFormat(_) | Self::UnsupportedOption(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
       Self::PlanDepthLimit { .. } => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+      Self::InvalidPlanNode { .. } | Self::InvalidPlanRefRange { .. } => SQLSTATE_INTERNAL_ERROR,
     }
   }
 
@@ -71,6 +89,9 @@ impl Error {
       Self::UnsupportedFormat(_) => BaseError::Unsupported("EXPLAIN output format"),
       Self::UnsupportedOption(_) => BaseError::Unsupported("EXPLAIN option"),
       Self::PlanDepthLimit { .. } => BaseError::LimitExceeded("EXPLAIN plan depth"),
+      Self::InvalidPlanNode { .. } | Self::InvalidPlanRefRange { .. } => {
+        BaseError::Internal("invalid EXPLAIN plan")
+      }
       Self::UnknownOption(_) => BaseError::Sql("unrecognized EXPLAIN option"),
       Self::ExplainOption { .. } | Self::ExplainFormat(_) | Self::SerializeMode(_) => {
         BaseError::InvalidParameter("EXPLAIN option")

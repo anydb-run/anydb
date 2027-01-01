@@ -22,7 +22,7 @@ use intent::{IntentSyncCtx, MAX_WAL_SEG_SUMMARIES, WalSegSummary, sync_shard_int
 pub use intent::{ShardWalCdcCache, resolved_ts_from_bounds};
 pub use merge::merge_shard_cdc_pages;
 use merge::{
-  CdcPollFilter, count_ordered_events_before, drain_ordered_events, merge_decoded_seg_into_grouped,
+  CdcPollFilter, SettledCount, drain_ordered_events, merge_decoded_seg_into_grouped,
   try_emit_decoded_seg_direct,
 };
 use wave::{WaveReadCtx, WaveReadOut, check_seg_continuity, read_missing_wal_wave};
@@ -647,6 +647,7 @@ pub async fn poll_shard_cdc_cached<O: ObjStore, D: FsExtDriver>(
   };
 
   let needed_plus_one = limit.saturating_add(1);
+  let mut settled = SettledCount::new(needed_plus_one);
   for (cand_pos, &(_, first_seq, idx)) in cands.iter().enumerate() {
     let cached_hit = cache.borrow().get_decoded(first_seq, meta.min_retained_seq);
     let decoded_li = match cached_hit {
@@ -689,15 +690,14 @@ pub async fn poll_shard_cdc_cached<O: ObjStore, D: FsExtDriver>(
       &decoded_li,
       &mut grouped,
       &mut filter,
-      needed_plus_one,
+      &mut settled,
       next_seg_min_ts,
     ) {
       break;
     }
 
     if let Some(next_min_ts) = next_seg_min_ts
-      && count_ordered_events_before(&grouped, &filter, needed_plus_one, next_min_ts)
-        >= needed_plus_one
+      && settled.count_before(&grouped, &filter, next_min_ts, Some(next_min_ts)) >= needed_plus_one
     {
       break;
     }

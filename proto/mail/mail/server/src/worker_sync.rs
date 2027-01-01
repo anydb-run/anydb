@@ -221,7 +221,7 @@ where
       .await?;
     self
       .emit_inbound_accept(route, Some(account_id), req.raw_len, req.now_ms)
-      .await;
+      .await?;
     Ok(record.message_id)
   }
 
@@ -242,7 +242,7 @@ where
         byte_len: raw_len,
         now_ms,
       })
-      .await;
+      .await?;
     Err(Error::DmarcRejected)
   }
 
@@ -314,7 +314,7 @@ where
     if should_suppress_auto_reply(req.sender, req.raw_eml) {
       self
         .emit_inbound_accept(req.route, None, req.raw_eml.len() as u64, req.now_ms)
-        .await;
+        .await?;
       return Ok(0);
     }
     let next_hop = req.hop_depth.saturating_add(1);
@@ -329,7 +329,7 @@ where
     let Some((_, reply_domain)) = split_mailbox_norm(clean_rcpt) else {
       self
         .emit_inbound_accept(req.route, None, req.raw_eml.len() as u64, req.now_ms)
-        .await;
+        .await?;
       return Ok(0);
     };
     let reply_rcpt = clean_rcpt.to_ascii_lowercase();
@@ -340,7 +340,7 @@ where
     {
       self
         .emit_inbound_accept(req.route, None, req.raw_eml.len() as u64, req.now_ms)
-        .await;
+        .await?;
       return Ok(0);
     }
 
@@ -404,7 +404,7 @@ where
     };
     self
       .emit_inbound_accept(req.route, None, req.raw_eml.len() as u64, req.now_ms)
-      .await;
+      .await?;
     Ok(outbox.outbox_id)
   }
 
@@ -456,7 +456,7 @@ where
             byte_len: req.raw_eml.len() as u64,
             now_ms: req.now_ms,
           })
-          .await;
+          .await?;
         return Err(Error::WorkerRejected(reason.into_string()));
       }
       Err(other) => return Err(Error::Event(format!("worker failed: {other}"))),
@@ -505,7 +505,7 @@ where
         .await?;
         self
           .emit_inbound_accept(req.route, None, req.raw_eml.len() as u64, req.now_ms)
-          .await;
+          .await?;
         Ok(msg_id)
       }
       Some(InboundEmailAction::Reject { reason }) => {
@@ -520,7 +520,7 @@ where
             byte_len: req.raw_eml.len() as u64,
             now_ms: req.now_ms,
           })
-          .await;
+          .await?;
         Err(Error::WorkerRejected(reason.into_string()))
       }
       Some(InboundEmailAction::Forward { to, header_li }) => {

@@ -127,6 +127,8 @@ pub fn multi_db_source() -> SnapshotSource {
     vec![view_meta(1, 101, "v_alpha"), view_meta(2, 102, "v_beta")],
     Vec::new(),
   )
+  .with_view_definition_for(DatabaseId::new(1), 101, "SELECT id FROM public.orders")
+  .with_view_definition_for(DatabaseId::new(2), 102, "SELECT id FROM public.customers")
 }
 
 pub fn org_admin_ctx() -> SysContext {

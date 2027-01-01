@@ -52,6 +52,20 @@ impl SetPlan<'_> {
   }
 }
 
+/// Parses `SET` options after `[key, value]`, returning `Some(expiry_ms)` when
+/// the command is unconditional and requires no pre-read, or `None` when the
+/// caller must fall back to a transactional read-modify-write `Batch`.
+pub(crate) fn parse_unconditional_set_expiry(opts: &[CmdArg<'_>], now: u64) -> Result<Option<u64>> {
+  let plan = parse_set_plan(opts, now)?;
+  if plan.needs_read() {
+    return Ok(None);
+  }
+  Ok(Some(match plan.expiry {
+    SetExpiry::At(ts) => ts,
+    SetExpiry::None | SetExpiry::KeepTtl => 0,
+  }))
+}
+
 enum GetExAction {
   Keep,
   Persist,

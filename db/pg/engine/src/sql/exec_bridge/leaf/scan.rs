@@ -242,14 +242,7 @@ pub(super) fn build_view_scan_exec<B: KvStore + Clone + 'static, P: TenantPlaneS
       let store = TableStore::new(backing_meta.clone(), handle_col(&backing_meta))
         .map_err(ExecError::from)?;
       let projection = store.full_projection();
-      let col_ty: Vec<SqlType> = projection
-        .iter()
-        .map(|cid| {
-          backing_meta
-            .column(*cid)
-            .map_or(SqlType::Unknown, |c| c.pg_type)
-        })
-        .collect();
+      let col_ty = super::scan_out_ty(&backing_meta, &projection, &[])?;
       PhysExec::Scan(Box::new(ScanExec::Table(TableScanExec::new(
         store, txn, projection, col_ty,
       ))))

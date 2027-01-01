@@ -36,7 +36,7 @@ mod lease;
 mod relation;
 mod row;
 
-use lease::SlotLeaseGuard;
+pub(crate) use lease::SlotLeaseGuard;
 use relation::CachedRelation;
 
 /// Upper bound of every per-stream descriptor cache.

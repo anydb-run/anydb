@@ -8,7 +8,7 @@ use ihash::{HashMap, HashSet, HashSetExt};
 
 use super::{
   super::expr_remap::{push_expr_copy, remap_arg_range},
-  outer_remap::remap_outer_ref_in_plan,
+  outer_remap::{remap_outer_ref_in_plan, remap_outer_ref_in_plan_opt},
 };
 use crate::ir::{AggItem, ExprTy, PlanId, PlanIr, Slot, SubqueryRef, WindowItem};
 
@@ -25,6 +25,28 @@ pub(crate) struct ExprRemapper {
   touched: Vec<usize>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RemapColMap<'a> {
+  Exact(&'a [u32]),
+  Opt(&'a [Option<u32>]),
+}
+
+impl RemapColMap<'_> {
+  fn is_empty(self) -> bool {
+    match self {
+      Self::Exact(map) => map.is_empty(),
+      Self::Opt(map) => map.is_empty(),
+    }
+  }
+
+  fn map_slot(self, old: u32) -> Option<u32> {
+    match self {
+      Self::Exact(map) => map.get(old as usize).copied(),
+      Self::Opt(map) => map.get(old as usize).copied().flatten(),
+    }
+  }
+}
+
 impl ExprRemapper {
   /// Rewrites `root` using `col_map` (old slot -> new slot) and `sub_root_map`.
   pub(crate) fn remap(
@@ -32,6 +54,41 @@ impl ExprRemapper {
     plan: &mut PlanIr,
     root: ExprId,
     col_map: &[u32],
+    sub_root_map: &HashMap<PlanId, PlanId>,
+    remapped_outer: &mut HashSet<PlanId>,
+  ) -> Option<ExprId> {
+    self.remap_with_map(
+      plan,
+      root,
+      RemapColMap::Exact(col_map),
+      sub_root_map,
+      remapped_outer,
+    )
+  }
+
+  /// Rewrites `root` using an optional slot map, failing closed on any unmapped slot.
+  pub(crate) fn remap_opt(
+    &mut self,
+    plan: &mut PlanIr,
+    root: ExprId,
+    col_map: &[Option<u32>],
+    sub_root_map: &HashMap<PlanId, PlanId>,
+    remapped_outer: &mut HashSet<PlanId>,
+  ) -> Option<ExprId> {
+    self.remap_with_map(
+      plan,
+      root,
+      RemapColMap::Opt(col_map),
+      sub_root_map,
+      remapped_outer,
+    )
+  }
+
+  fn remap_with_map(
+    &mut self,
+    plan: &mut PlanIr,
+    root: ExprId,
+    col_map: RemapColMap<'_>,
     sub_root_map: &HashMap<PlanId, PlanId>,
     remapped_outer: &mut HashSet<PlanId>,
   ) -> Option<ExprId> {
@@ -54,7 +111,7 @@ impl ExprRemapper {
     &mut self,
     plan: &mut PlanIr,
     root: ExprId,
-    col_map: &[u32],
+    col_map: RemapColMap<'_>,
     sub_root_map: &HashMap<PlanId, PlanId>,
     remapped_outer: &mut HashSet<PlanId>,
   ) -> Option<ExprId> {
@@ -121,7 +178,7 @@ pub(super) fn push_child_expr_li(plan: &PlanIr, node: &ExprNode, stack: &mut Vec
 }
 
 pub(super) struct RemapTarget<'a> {
-  pub(super) col_map: &'a [u32],
+  pub(super) col_map: RemapColMap<'a>,
   pub(super) sub_root_map: &'a HashMap<PlanId, PlanId>,
   pub(super) remapped_outer: &'a mut HashSet<PlanId>,
   pub(super) memo: &'a [Option<ExprId>],
@@ -139,7 +196,7 @@ pub(super) fn remap_expr_node(
       if target.col_map.is_empty() {
         return Some(orig);
       }
-      let new_slot = *target.col_map.get(old as usize)?;
+      let new_slot = target.col_map.map_slot(old)?;
       if new_slot == old {
         Some(orig)
       } else {
@@ -310,7 +367,7 @@ pub(super) fn remap_expr_node(
 fn remap_subquery_ref(
   plan: &mut PlanIr,
   mut sub_ref: SubqueryRef,
-  col_map: &[u32],
+  col_map: RemapColMap<'_>,
   sub_root_map: &HashMap<PlanId, PlanId>,
   remapped_outer: &mut HashSet<PlanId>,
 ) -> Option<SubqueryRef> {
@@ -326,7 +383,7 @@ fn remap_subquery_ref(
     let mut changed = false;
     let mut inner = ExprRemapper::default();
     for expr in old_left_li {
-      let remapped = inner.remap(plan, expr, col_map, sub_root_map, remapped_outer)?;
+      let remapped = inner.remap_with_map(plan, expr, col_map, sub_root_map, remapped_outer)?;
       changed |= remapped != expr;
       new_left_li.push(remapped);
     }
@@ -338,7 +395,10 @@ fn remap_subquery_ref(
     }
   }
   if !col_map.is_empty() && remapped_outer.insert(sub_ref.plan) {
-    remap_outer_ref_in_plan(plan, sub_ref.plan, 1, col_map);
+    match col_map {
+      RemapColMap::Exact(map) => remap_outer_ref_in_plan(plan, sub_ref.plan, 1, map),
+      RemapColMap::Opt(map) => remap_outer_ref_in_plan_opt(plan, sub_ref.plan, 1, map),
+    }
   }
   Some(sub_ref)
 }
@@ -521,7 +581,7 @@ pub(super) fn subst_expr_columns(
           let empty_map = HashMap::default();
           let mut dummy = HashSet::new();
           let mut target = RemapTarget {
-            col_map: &identity,
+            col_map: RemapColMap::Exact(&identity),
             sub_root_map: &empty_map,
             remapped_outer: &mut dummy,
             memo: &memo,

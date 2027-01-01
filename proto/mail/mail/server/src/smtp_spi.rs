@@ -142,17 +142,16 @@ where
     principal: &Self::Principal,
     sender: &str,
   ) -> StdResult<hio_smtp::EnvelopeVerdict, Self::Err> {
-    if self
-      .verify_submit_sender_addr(principal, sender)
-      .await
-      .is_err()
-    {
-      return Ok(hio_smtp::EnvelopeVerdict::PermFail {
-        code: 553,
-        msg: "5.7.1 Sender address not owned by authenticated user".to_owned(),
-      });
+    match self.verify_submit_sender_addr(principal, sender).await {
+      Ok(()) => Ok(hio_smtp::EnvelopeVerdict::Accept),
+      Err(Error::PermissionDenied | Error::Mail(MailCoreErr::PermissionDenied)) => {
+        Ok(hio_smtp::EnvelopeVerdict::PermFail {
+          code: 553,
+          msg: "5.7.1 Sender address not owned by authenticated user".to_owned(),
+        })
+      }
+      Err(err) => Err(err),
     }
-    Ok(hio_smtp::EnvelopeVerdict::Accept)
   }
 
   async fn write_chunk(&self, tx: &mut Self::Tx, chunk: &[u8]) -> StdResult<(), Self::Err> {
@@ -217,7 +216,7 @@ where
   }
 
   async fn helo_host(&self, src_ip: IpAddr, sender_domain: &str) -> StdResult<String, Self::Err> {
-    Ok(self.outbound_helo_host(src_ip, sender_domain))
+    self.try_outbound_helo_host(src_ip, sender_domain)
   }
 
   async fn dkim_key(

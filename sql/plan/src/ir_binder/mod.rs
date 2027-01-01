@@ -25,7 +25,7 @@ use shared::{
   BetweenExpr, agg_arg_bounds, agg_result_type, column_id_by_name, common_numeric_type,
   conflict_constraint, emit_between, emit_bool_binary, emit_bpchar_text, emit_case,
   emit_column_ref, emit_exists_subquery, emit_in_subquery, emit_not, emit_or, emit_scalar_subquery,
-  primary_key_slot, push_assignment, push_table_source, system_column_of_name,
+  push_assignment, push_table_source, system_column_of_name, try_primary_key_slot,
 };
 
 use crate::{
@@ -288,11 +288,6 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       }
       self.plan.push_output(col);
     }
-    for info in &mut self.plan.param_li {
-      if info.sql_type == SqlType::Unknown {
-        info.sql_type = SqlType::Text;
-      }
-    }
     Ok(self.plan)
   }
 }
@@ -319,23 +314,20 @@ fn system_col_li<D: SqlDialect>(table: &TableSnapshot) -> Vec<SystemColumn> {
 /// implicit `_rowid` column whose lifecycle state is `Absent`. Data-modification
 /// statements still need to read and project that slot, so the binder exposes
 /// it as a star-hidden column while leaving user-visible queries unchanged.
-fn hidden_pk_col_li<D: SqlDialect>(table: &TableSnapshot) -> Vec<&ColumnMeta> {
+fn hidden_pk_col_li<D: SqlDialect>(table: &TableSnapshot) -> Result<Vec<&ColumnMeta>> {
   if !D::HAS_HIDDEN_ROWID_PK {
-    return Vec::new();
+    return Ok(Vec::new());
   }
-  table
-    .meta
-    .pk_col_li()
-    .ok()
-    .flatten()
-    .map(|pk_li| {
-      pk_li
-        .iter()
-        .filter_map(|col_id| table.meta.column(*col_id))
-        .filter(|col| !col.dropped && !col.state.is_public())
-        .collect()
-    })
-    .unwrap_or_default()
+  let Some(pk_li) = table.meta.pk_col_li()? else {
+    return Ok(Vec::new());
+  };
+  Ok(
+    pk_li
+      .iter()
+      .filter_map(|col_id| table.meta.column(*col_id))
+      .filter(|col| !col.dropped && !col.state.is_public())
+      .collect(),
+  )
 }
 
 /// Folds one identifier with the dialect rules.

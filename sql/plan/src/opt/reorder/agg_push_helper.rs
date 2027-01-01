@@ -39,8 +39,12 @@ pub(super) fn join_child_survivals<S: StatsCatalogSpi + ?Sized>(
     return (parent_survival, parent_survival);
   }
   let mut src_memo = HashMap::new();
-  let left_src_li = col_source_li(plan, join.left, &mut src_memo);
-  let right_src_li = col_source_li(plan, join.right, &mut src_memo);
+  let (Some(left_src_li), Some(right_src_li)) = (
+    col_source_li(plan, join.left, &mut src_memo),
+    col_source_li(plan, join.right, &mut src_memo),
+  ) else {
+    return (parent_survival, parent_survival);
+  };
   let join_sel = join.on.map_or(1.0, |on| {
     estimate_join_on_selectivity(plan, on, &left_src_li, &right_src_li, stats)
   });
@@ -101,7 +105,7 @@ pub(super) fn try_place_partial_agg<S: StatsCatalogSpi + ?Sized>(
       }
     } else {
       let mut src_memo = HashMap::new();
-      let src_li = col_source_li(&plan_ref, target_id, &mut src_memo);
+      let src_li = col_source_li(&plan_ref, target_id, &mut src_memo)?;
       let slot_usize: Vec<usize> = req_gby_cols.iter().map(|&s| s as usize).collect();
       let est_groups = estimate_group_cnt(child_rows, &slot_usize, &src_li, ctx.stats)?;
       let out_width = req_gby_cols.len() + agg_items.len();

@@ -1,11 +1,14 @@
 //! Expression lowering for the shared IR binder.
 
+use anydb_expr::{CastContext, can_cast};
+
 use super::{
   agg::resolve_agg_func,
   oracle::{is_oracle, pseudo_fn_slot, sequence_call},
   oracle_func::{SessionValue, oracle_func_id, session_value},
   *,
 };
+use crate::TypeMismatchError;
 
 enum CaseStage {
   Operand,
@@ -192,12 +195,51 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         nullable: true,
       });
     }
+    let known_ty = self
+      .plan
+      .param_li
+      .get(slot_index as usize)
+      .map_or(SqlType::Unknown, |info| info.sql_type);
     let slot = self.plan.push_slot(Slot::Param(slot_index))?;
     let ty = ExprTy {
-      sql_type: SqlType::Unknown,
+      sql_type: known_ty,
       nullable: true,
     };
     Ok((self.plan.push_expr(ExprNode::Param(slot), ty)?, ty))
+  }
+
+  /// Records a more specific inferred type for positional parameter `index`.
+  pub(super) fn constrain_param(&mut self, index: u32, sql_type: SqlType) {
+    if sql_type == SqlType::Unknown {
+      return;
+    }
+    let Some(info) = self.plan.param_li.get_mut(index as usize) else {
+      return;
+    };
+    if info.sql_type == SqlType::Unknown
+      || info.sql_type == sql_type
+      || can_cast(info.sql_type, sql_type, CastContext::Implicit)
+    {
+      info.sql_type = sql_type;
+    }
+  }
+
+  /// Constrains the parameter behind `expr`, if `expr` is a direct parameter leaf.
+  pub(super) fn constrain_param_expr(&mut self, expr: ExprId, sql_type: SqlType) -> Result<()> {
+    if sql_type == SqlType::Unknown {
+      return Ok(());
+    }
+    if let Some(ExprNode::Param(slot)) = self.plan.expr_node_li.get(expr.index()).copied()
+      && let Some(Slot::Param(index)) = self.plan.slot_li.get(slot as usize).copied()
+    {
+      self.constrain_param(index, sql_type);
+      if let Some(ty) = self.plan.expr_ty_li.get_mut(expr.index())
+        && ty.sql_type == SqlType::Unknown
+      {
+        ty.sql_type = sql_type;
+      }
+    }
+    Ok(())
   }
 
   /// Casts one operand to the common operator type when they differ.
@@ -206,9 +248,27 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     expr: ExprId,
     ty: ExprTy,
     target: SqlType,
+    context: CastContext,
   ) -> Result<(ExprId, ExprTy)> {
-    if ty.sql_type == target || target == SqlType::Unknown || ty.sql_type == SqlType::Unknown {
+    if target == SqlType::Unknown {
       return Ok((expr, ty));
+    }
+    if ty.sql_type == SqlType::Unknown {
+      self.constrain_param_expr(expr, target)?;
+      let out = ExprTy {
+        sql_type: target,
+        nullable: ty.nullable,
+      };
+      return Ok((expr, out));
+    }
+    if ty.sql_type == target {
+      return Ok((expr, ty));
+    }
+    if !can_cast(ty.sql_type, target, context) {
+      return Err(Error::TypeMismatch(Box::new(TypeMismatchError {
+        from: ty.sql_type.name(),
+        to: target.name(),
+      })));
     }
     let out = ExprTy {
       sql_type: target,

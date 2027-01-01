@@ -18,7 +18,7 @@ use crate::{
     blob_entry_key,
   },
   multipart_copy::InflightBlobGuard,
-  object_stream::IngestedPayload,
+  object_stream::{IngestedPayload, PreflightQuota},
   pack::PackSubmitResult,
   sha256_stream::PayloadDigestAcc,
   sigv4_chunked::ReqPayloadStream,
@@ -114,7 +114,7 @@ where
         "Your proposed upload exceeds the maximum allowed size",
       ));
     }
-    let mut quota_guard = self
+    let quota_state = match self
       .reserve_object_write_quota(WriteQuotaReq {
         session,
         res,
@@ -123,7 +123,11 @@ where
         known_prev,
         new_size: declared_plain_len,
       })
-      .await?;
+      .await?
+    {
+      Some(guard) => PreflightQuota::Reserved(guard),
+      None => PreflightQuota::QuotaUnconfigured,
+    };
     ctx.send_continue().await.map_err(|err| {
       S3Error::new(
         S3ErrCode::InvalidRequest,
@@ -142,19 +146,23 @@ where
     }
     digest_acc.update(&plain);
     let (etag, checksum) = digest_acc.finish()?;
-    if quota_guard.is_none() {
-      refresh_tenant_state(&self.plane, session.tenant_id).await?;
-      quota_guard = self
-        .reserve_object_write_quota(WriteQuotaReq {
-          session,
-          res,
-          versioning,
-          key,
-          known_prev,
-          new_size: declared_plain_len,
-        })
-        .await?;
-    }
+    let quota_guard = match quota_state {
+      PreflightQuota::Reserved(guard) => Some(guard),
+      PreflightQuota::QuotaUnconfigured => None,
+      PreflightQuota::Unchecked => {
+        refresh_tenant_state(&self.plane, session.tenant_id).await?;
+        self
+          .reserve_object_write_quota(WriteQuotaReq {
+            session,
+            res,
+            versioning,
+            key,
+            known_prev,
+            new_size: declared_plain_len,
+          })
+          .await?
+      }
+    };
     let stored = match cipher {
       Some((enc_key, aad)) => seal_sse_c_chunked(enc_key, aad, &plain)?,
       None => plain,

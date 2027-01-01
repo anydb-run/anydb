@@ -302,7 +302,7 @@ async fn open_meta_cluster(
   Ok(PoolCluster::open(meta.clone(), ClusterCfg::default(), vec![pool]).await?)
 }
 
-async fn collect_stream_chunks<B: ObjStore + Clone, M: ObjStore + Clone>(
+async fn collect_stream_chunks<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static>(
   cluster: &PoolCluster<B, M>,
   req: StreamGetReq,
 ) -> Result<(u64, Vec<Vec<u8>>), Box<dyn Error>> {
@@ -602,7 +602,7 @@ impl ObjStreamStore for TrackedDiskDrive {
   }
 }
 
-async fn assert_stream_eq<B: ObjStore + Clone, M: ObjStore + Clone>(
+async fn assert_stream_eq<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static>(
   cluster: &PoolCluster<B, M>,
   key: &ObjKey,
   expected: &[u8],

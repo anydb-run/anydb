@@ -5,7 +5,13 @@ use core::mem::size_of;
 use anydb_catalog::TableMeta;
 
 use super::*;
-use crate::opt::index::{AccessSource, select_scan_access};
+use crate::{
+  Result,
+  opt::index::{
+    AccessSource, select_scan_access, try_index_choice_li, try_primary_key_col_li,
+    try_select_scan_access,
+  },
+};
 
 /// Physical access path the executor can build for one scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +159,34 @@ fn cost_table_scan(probe: &AccessProbe<'_>) -> AccessCost {
   }
 }
 
+/// Chooses the cheapest access path from statistics, propagating corrupt
+/// index metadata errors.
+pub fn try_select_access_path<'a>(
+  meta: &'a TableMeta,
+  probe: &AccessProbe<'_>,
+) -> Result<(AccessPath, Option<IndexChoice<'a>>, AccessCost)> {
+  let mut best_path = AccessPath::TableScan;
+  let mut best_choice = None;
+  let mut best_cost = cost_table_scan(probe);
+  for choice in try_index_choice_li(meta, &probe.probe)? {
+    if !choice.is_match() {
+      continue;
+    }
+    let (index_only, lookup) = cost_index(&choice, probe);
+    let (path, cost) = if choice.covering {
+      (AccessPath::IndexOnly, index_only)
+    } else {
+      (AccessPath::IndexLookUp, lookup)
+    };
+    if cost.total_cost < best_cost.total_cost {
+      best_path = path;
+      best_choice = Some(choice);
+      best_cost = cost;
+    }
+  }
+  Ok((best_path, best_choice, best_cost))
+}
+
 /// Chooses the cheapest access path from statistics instead of a fixed score.
 ///
 /// The full table scan is always a candidate, so a low-selectivity index on a
@@ -226,6 +260,54 @@ pub struct IndexMergeChoice<'a> {
   pub cost: AccessCost,
 }
 
+fn try_select_or_branch<'a>(
+  meta: &'a TableMeta,
+  pred_li: &[IndexPredicate],
+) -> Result<Option<(IndexMergeBranchChoice<'a>, usize)>> {
+  let probe = IndexProbe {
+    pred_li,
+    ..IndexProbe::default()
+  };
+  let Some(choice) = try_select_scan_access(meta, &probe)? else {
+    return Ok(None);
+  };
+  match choice.source {
+    AccessSource::Index(index) => {
+      if choice.eq_prefix_len == 0 && !choice.range_after_prefix {
+        return Ok(None);
+      }
+      let width = index.key_col_li.len() + index.include_col_li.len();
+      Ok(Some((
+        IndexMergeBranchChoice::Index(IndexChoice {
+          index,
+          eq_prefix_len: choice.eq_prefix_len,
+          range_after_prefix: choice.range_after_prefix,
+          covering: choice.covering,
+          ordered: choice.ordered,
+          bound: choice.bound,
+        }),
+        width,
+      )))
+    }
+    AccessSource::PrimaryKey => {
+      if choice.eq_prefix_len == 0 && !choice.range_after_prefix {
+        return Ok(None);
+      }
+      let Some(pk_cols) = try_primary_key_col_li(meta)? else {
+        return Ok(None);
+      };
+      Ok(Some((
+        IndexMergeBranchChoice::PrimaryKey {
+          eq_prefix_len: choice.eq_prefix_len,
+          range_after_prefix: choice.range_after_prefix,
+        },
+        pk_cols.len(),
+      )))
+    }
+    AccessSource::TableScan => Ok(None),
+  }
+}
+
 fn select_or_branch<'a>(
   meta: &'a TableMeta,
   pred_li: &[IndexPredicate],
@@ -271,21 +353,37 @@ fn select_or_branch<'a>(
 }
 
 /// Evaluates whether an `IndexMerge` union across `branch_li` is feasible and
-/// cheaper than a full `TableScan`.
-///
-/// Every disjunctive branch must match a usable secondary index or primary-key
-/// prefix/range. The estimated cost includes per-branch index I/O and CPU,
-/// handle sort/deduplication, and sorted `batch_get` base-table lookups.
-pub fn select_index_merge_path<'a>(
+/// cheaper than a full `TableScan`, propagating corrupt metadata errors.
+pub fn try_select_index_merge_path<'a>(
   meta: &'a TableMeta,
   branch_li: &[OrBranchProbe<'_>],
   table_row_cnt: f64,
   row_width: f64,
-) -> Option<IndexMergeChoice<'a>> {
+) -> Result<Option<IndexMergeChoice<'a>>> {
   if branch_li.len() < 2 || branch_li.len() > MAX_INDEX_MERGE_BRANCH {
-    return None;
+    return Ok(None);
   }
+  let mut resolved = Vec::with_capacity(branch_li.len());
+  for branch in branch_li {
+    let Some(picked) = try_select_or_branch(meta, branch.pred_li)? else {
+      return Ok(None);
+    };
+    resolved.push((branch, picked));
+  }
+  Ok(finish_index_merge_choice(
+    branch_li,
+    &resolved,
+    table_row_cnt,
+    row_width,
+  ))
+}
 
+fn finish_index_merge_choice<'a>(
+  branch_li: &[OrBranchProbe<'_>],
+  resolved: &[(&OrBranchProbe<'_>, (IndexMergeBranchChoice<'a>, usize))],
+  table_row_cnt: f64,
+  row_width: f64,
+) -> Option<IndexMergeChoice<'a>> {
   let table_rows = table_row_cnt.max(1.0);
   let row_bytes = row_width.max(1.0);
   let table_page_cnt = (table_rows * row_bytes / PAGE_BYTES).max(1.0);
@@ -297,8 +395,7 @@ pub fn select_index_merge_path<'a>(
   let mut complement_prod = 1.0_f64;
   let mut corr_sum = 0.0_f64;
 
-  for branch in branch_li {
-    let (choice, key_width) = select_or_branch(meta, branch.pred_li)?;
+  for &(branch, (choice, key_width)) in resolved {
     let sel = if branch.selectivity.is_finite() {
       branch.selectivity.clamp(0.0, 1.0)
     } else {
@@ -361,4 +458,27 @@ pub fn select_index_merge_path<'a>(
     combined_selectivity,
     cost: merge_cost,
   })
+}
+
+/// Evaluates whether an `IndexMerge` union across `branch_li` is feasible and
+/// cheaper than a full `TableScan`.
+///
+/// Every disjunctive branch must match a usable secondary index or primary-key
+/// prefix/range. The estimated cost includes per-branch index I/O and CPU,
+/// handle sort/deduplication, and sorted `batch_get` base-table lookups.
+pub fn select_index_merge_path<'a>(
+  meta: &'a TableMeta,
+  branch_li: &[OrBranchProbe<'_>],
+  table_row_cnt: f64,
+  row_width: f64,
+) -> Option<IndexMergeChoice<'a>> {
+  if branch_li.len() < 2 || branch_li.len() > MAX_INDEX_MERGE_BRANCH {
+    return None;
+  }
+  let mut resolved = Vec::with_capacity(branch_li.len());
+  for branch in branch_li {
+    let picked = select_or_branch(meta, branch.pred_li)?;
+    resolved.push((branch, picked));
+  }
+  finish_index_merge_choice(branch_li, &resolved, table_row_cnt, row_width)
 }

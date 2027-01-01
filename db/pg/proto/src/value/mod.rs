@@ -15,6 +15,7 @@ mod record;
 mod temporal;
 
 use core::{
+  cell::RefCell,
   fmt::{self, Write as _},
   result::Result as StdResult,
   str,
@@ -30,12 +31,13 @@ use anydb_hash::{Hash16, Hash32};
 use anydb_int::{
   ExtInt, Int8, Int16, Int32, Int64, Int128, Uint8, Uint16, Uint32, Uint64, Uint128,
 };
-use anydb_spi_type::{BitRef, SqlType, TsQueryRef, TsVectorRef, encode_bit_wire};
+use anydb_spi_type::{BitRef, SqlType, TsQueryRef, TsVectorRef};
 pub use array::{
   decode_array_binary, decode_array_text, decode_pg_array_binary, decode_pg_array_binary_with,
   decode_pg_array_binary_with_limit, decode_pg_array_text, encode_array_binary, encode_array_text,
   write_pg_array_binary, write_pg_array_binary_oid,
 };
+use array::{decode_pg_array_binary_with_buf, decode_pg_array_text_with_buf};
 use fts::{
   decode_tsvector_binary, parse_tsquery_text, parse_tsvector_text, write_tsquery_text,
   write_tsvector_binary, write_tsvector_text,
@@ -366,18 +368,16 @@ pub fn encode_datum_typed_tz(
       out.extend_from_slice(parsed.as_bytes());
       Ok(())
     }
-    (SqlType::TsVector, FormatCode::Binary, Datum::Text(text)) => {
-      let mut wire = Vec::new();
-      parse_tsvector_text(text, &mut wire)?;
-      let tsvec = TsVectorRef::from_wire(&wire).map_err(|_| ProtoError::BadValue("tsvector"))?;
+    (SqlType::TsVector, FormatCode::Binary, Datum::Text(text)) => with_fts_wire_scratch(|wire| {
+      parse_tsvector_text(text, wire)?;
+      let tsvec = TsVectorRef::from_wire(wire).map_err(|_| ProtoError::BadValue("tsvector"))?;
       write_tsvector_binary(out, tsvec)
-    }
-    (SqlType::TsQuery, FormatCode::Binary, Datum::Text(text)) => {
-      let mut wire = Vec::new();
-      parse_tsquery_text(text, &mut wire)?;
-      let tsq = TsQueryRef::from_wire(&wire).map_err(|_| ProtoError::BadValue("tsquery"))?;
+    }),
+    (SqlType::TsQuery, FormatCode::Binary, Datum::Text(text)) => with_fts_wire_scratch(|wire| {
+      parse_tsquery_text(text, wire)?;
+      let tsq = TsQueryRef::from_wire(wire).map_err(|_| ProtoError::BadValue("tsquery"))?;
       write_tsquery_binary(out, tsq)
-    }
+    }),
     (SqlType::PgLsn, FormatCode::Text, Datum::Uint8(raw)) => {
       write!(VecWriter(out), "{}", PgLsn(raw)).map_err(|_| ProtoError::BadValue("pg lsn"))
     }
@@ -487,6 +487,29 @@ fn typed_array_elem(declared: SqlType, actual: SqlType) -> Option<SqlType> {
 
 /// Maximum array dimensionality, mirroring the storage codec.
 const MAX_ARRAY_NDIM: usize = 6;
+/// Maximum scratch capacity retained in thread-local buffers.
+const MAX_TLS_SCRATCH_CAP: usize = 64 * 1024;
+
+/// Runs `f` with a reusable bounded thread-local wire scratch buffer.
+fn with_fts_wire_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> Result<R>) -> Result<R> {
+  thread_local! {
+    static FTS_WIRE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+  }
+  FTS_WIRE_SCRATCH.with(|cell| {
+    if let Ok(mut guard) = cell.try_borrow_mut() {
+      guard.clear();
+      let res = f(&mut guard);
+      guard.clear();
+      if guard.capacity() > MAX_TLS_SCRATCH_CAP {
+        guard.shrink_to(MAX_TLS_SCRATCH_CAP);
+      }
+      res
+    } else {
+      let mut local = Vec::new();
+      f(&mut local)
+    }
+  })
+}
 
 /// Renders an array whose elements need the typed scalar codec.
 ///
@@ -500,22 +523,40 @@ fn write_typed_array_text(
   let Some(elem_type) = elem_type else {
     return encode_datum(Datum::Array(arr), FormatCode::Text, out);
   };
-  let ndim = arr.ndim();
-  if ndim == 0 || arr.is_empty() {
+  let len = arr.len();
+  if len == 0 {
     out.extend_from_slice(b"{}");
     return Ok(());
   }
-  let mut dim_li = [0_usize; MAX_ARRAY_NDIM];
-  for (index, slot) in dim_li.iter_mut().enumerate().take(ndim) {
-    *slot = usize::try_from(arr.dim_len(index).unwrap_or(0)).unwrap_or(0);
+  let ndim = arr.ndim();
+  if ndim == 0 || ndim > MAX_ARRAY_NDIM {
+    return Err(ProtoError::BadValue("array dims"));
   }
+  let mut dim_li = [0_usize; MAX_ARRAY_NDIM];
+  let mut total = 1_usize;
+  for (index, slot) in dim_li.iter_mut().enumerate().take(ndim) {
+    let raw_dim = arr
+      .dim_len(index)
+      .ok_or(ProtoError::BadValue("array dims"))?;
+    let dim_len = usize::try_from(raw_dim).map_err(|_| ProtoError::BadValue("array dims"))?;
+    *slot = dim_len;
+    total = total.checked_mul(dim_len).ok_or(ProtoError::TooLarge)?;
+  }
+  if total != len {
+    return Err(ProtoError::BadValue("array dims"));
+  }
+  let start = out.len();
   let mut flat = 0_usize;
   let mut writer = TypedArrayText {
     out,
     time_zone,
     scratch: Vec::new(),
   };
-  writer.dim(arr, &dim_li[..ndim], &mut flat, elem_type)
+  let res = writer.dim(arr, &dim_li[..ndim], &mut flat, elem_type);
+  if res.is_err() {
+    out.truncate(start);
+  }
+  res
 }
 
 /// Nested typed-array text writer with one reusable element buffer.
@@ -544,11 +585,9 @@ impl TypedArrayText<'_> {
         self.dim(arr, &dim_li[1..], flat, elem_type)?;
         continue;
       }
-      let Some(value) = arr.get_owned(*flat) else {
-        self.out.extend_from_slice(b"NULL");
-        *flat += 1;
-        continue;
-      };
+      let value = arr
+        .get_owned(*flat)
+        .ok_or(ProtoError::BadValue("array element"))?;
       *flat += 1;
       if matches!(value, OwnedDatum::Null) {
         self.out.extend_from_slice(b"NULL");

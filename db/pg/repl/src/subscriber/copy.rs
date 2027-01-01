@@ -4,7 +4,7 @@
 //! and retain consumed-byte cursors so records split across chunks are scanned
 //! once.
 
-use core::mem::take;
+use core::mem::{self, ManuallyDrop, take};
 
 use pg_copy_wire::{BinaryReader, TextCopyDecoder, TextCopyOpt, TextRowBuf};
 
@@ -121,10 +121,56 @@ impl CopyBatch {
   }
 }
 
+/// Reuses a `'static`-typed scratch vector across calls with shorter slice lifetimes.
+struct ScratchCols<'a, 'b> {
+  slot: &'b mut Vec<Option<&'static [u8]>>,
+  buf: ManuallyDrop<Vec<Option<&'a [u8]>>>,
+}
+
+impl<'a, 'b> ScratchCols<'a, 'b> {
+  fn take(slot: &'b mut Vec<Option<&'static [u8]>>, expected_col_cnt: usize) -> Self {
+    let mut owned = take(slot);
+    owned.clear();
+    if owned.capacity() < expected_col_cnt {
+      owned.reserve(expected_col_cnt);
+    }
+    let cap = owned.capacity();
+    let buf = if cap == 0 {
+      Vec::new()
+    } else {
+      let ptr = owned.as_mut_ptr().cast::<Option<&'a [u8]>>();
+      mem::forget(owned);
+      // SAFETY: `owned` was cleared (`len == 0`) and forgotten, and
+      // `Option<&'static [u8]>` and `Option<&'a [u8]>` have identical layout.
+      unsafe { Vec::from_raw_parts(ptr, 0, cap) }
+    };
+    Self {
+      slot,
+      buf: ManuallyDrop::new(buf),
+    }
+  }
+}
+
+impl Drop for ScratchCols<'_, '_> {
+  fn drop(&mut self) {
+    self.buf.clear();
+    let cap = self.buf.capacity();
+    if cap == 0 {
+      return;
+    }
+    let ptr = self.buf.as_mut_ptr().cast::<Option<&'static [u8]>>();
+    // SAFETY: `self.buf` is wrapped in `ManuallyDrop` so it will not be dropped,
+    // `len` is `0` after `clear()`, and `Option<&'a [u8]>` and
+    // `Option<&'static [u8]>` share identical layout.
+    *self.slot = unsafe { Vec::from_raw_parts(ptr, 0, cap) };
+  }
+}
+
 /// Incremental binary `COPY` parser backed by [`BinaryReader`].
 pub(crate) struct BinaryCopyParser {
   reader: BinaryReader,
   row_buf: CopyRowBuf,
+  col_li: Vec<Option<&'static [u8]>>,
   trailing_after_eof: bool,
 }
 
@@ -134,6 +180,7 @@ impl BinaryCopyParser {
     Self {
       reader: BinaryReader::new(),
       row_buf: CopyRowBuf::new(true),
+      col_li: Vec::new(),
       trailing_after_eof: false,
     }
   }
@@ -167,23 +214,28 @@ impl BinaryCopyParser {
       return Ok(0);
     }
     let mut applied = 0_u64;
-    let mut col_li = Vec::with_capacity(expected_col_cnt);
-    while !self.reader.is_complete() {
-      let row_start = self.reader.consumed();
-      let got = self
-        .reader
-        .next_row_into(buf, expected_col_cnt, &mut col_li)
-        .map_err(|err| Error::Protocol(err.to_string()))?;
-      if !got {
-        break;
+    {
+      let mut col_li = ScratchCols::take(&mut self.col_li, expected_col_cnt);
+      while !self.reader.is_complete() {
+        let row_start = self.reader.consumed();
+        let got = self
+          .reader
+          .next_row_into(buf, expected_col_cnt, &mut col_li.buf)
+          .map_err(|err| Error::Protocol(err.to_string()))?;
+        if !got {
+          break;
+        }
+        let row_bytes = self.reader.consumed().saturating_sub(row_start);
+        self
+          .row_buf
+          .fill(expected_col_cnt, col_li.buf.iter().copied());
+        col_li.buf.clear();
+        sink.insert(relation, &self.row_buf.row).await?;
+        // Account the wire bytes of this row instead of a fixed estimate, so a
+        // batch of very large binary values rotates at the real size bound.
+        batch.account(sink, row_bytes).await?;
+        applied += 1;
       }
-      let row_bytes = self.reader.consumed().saturating_sub(row_start);
-      self.row_buf.fill(expected_col_cnt, col_li.iter().copied());
-      sink.insert(relation, &self.row_buf.row).await?;
-      // Account the wire bytes of this row instead of a fixed estimate, so a
-      // batch of very large binary values rotates at the real size bound.
-      batch.account(sink, row_bytes).await?;
-      applied += 1;
     }
     self.reader.drain_consumed(buf);
     if self.reader.is_complete() && !buf.is_empty() {

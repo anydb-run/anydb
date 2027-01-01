@@ -49,6 +49,9 @@ impl<B: KvStore> HashJoinExec<B> {
     self.null_build_idx_li.clear();
     self.pending_probe = None;
     self.grace_probe_pending = None;
+    if let Some(scratch) = self.residual_scratch.as_mut() {
+      scratch.reset();
+    }
     *self.grace_state = GraceState::default();
     *self.parallel = ParallelState::default();
     Ok(())

@@ -73,7 +73,7 @@ pub(super) enum ExpireQueryCmd {
 }
 
 /// Converts milliseconds to seconds using Valkey's half-up rounding without overflowing.
-pub(super) const fn ms_to_rounded_secs(ms: u64) -> i64 {
+pub(crate) const fn ms_to_rounded_secs(ms: u64) -> i64 {
   ((ms / 1000) + (ms % 1000 >= 500) as u64) as i64
 }
 

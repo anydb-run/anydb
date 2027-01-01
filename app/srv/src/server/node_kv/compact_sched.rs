@@ -24,9 +24,9 @@ use anydb_net::Shutdown;
 use anydb_spi_cache::BlockCache;
 use anydb_spi_compact::{
   CompactErr, CompactResult, CompactScheduler, CompactionJob, CompactionJobState, GcWatermark,
-  PublishedManifestProof, SstId,
+  PublishedManifestProof,
 };
-use anydb_spi_obj::{DeleteCond, ListPageReq, ObjErr, ObjKey, ObjStore};
+use anydb_spi_obj::{DeleteCond, ListPageReq, ObjKey, ObjStore};
 use anydb_spi_type::{Epoch, ShardId, hlc_to_tso_u64};
 use hio_ctrl::ExpBackoff;
 use hio_exec::{Either, select, sleep, try_spawn_local_in, try_wall_clock_ms};

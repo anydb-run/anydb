@@ -37,7 +37,11 @@ impl EvalScratch {
     self.slot_cnt = plan.slot_li.len();
     self.root = plan.root.0;
     self.has_sys_expr = node_li.iter().any(|node| node_is_sys(plan, node));
-    self.sys_flag_li = compute_sys_flag_li(plan);
+    self.sys_flag_li = if self.has_sys_expr {
+      compute_sys_flag_li(plan)
+    } else {
+      vec![false; node_li.len()]
+    };
     self.meta_map.clear();
     // Every cached literal belongs to the previous plan, so always rebuild it.
     self.literal_li.clear();
@@ -70,78 +74,51 @@ impl EvalScratch {
 }
 
 fn compute_sys_flag_li(plan: &PlanRef<'_>) -> Vec<bool> {
-  let node_cnt = plan.expr.node_li().len();
+  let ir = plan.expr;
+  let node_li = ir.node_li();
+  let node_cnt = node_li.len();
   let mut flag_li = vec![false; node_cnt];
   let mut state_li = vec![0_u8; node_cnt];
-  for index in 0..node_cnt {
-    if let Ok(raw) = u32::try_from(index) {
-      compute_sys_flag(plan, ExprId(raw), &mut flag_li, &mut state_li, 0);
+  let mut stack: Vec<usize> = Vec::new();
+  for start in 0..node_cnt {
+    if state_li[start] != 0 {
+      continue;
+    }
+    stack.push(start);
+    while let Some(&index) = stack.last() {
+      match state_li[index] {
+        0 => {
+          state_li[index] = 1;
+          let node = &node_li[index];
+          if node_is_sys(plan, node) {
+            flag_li[index] = true;
+            state_li[index] = 2;
+            stack.pop();
+            continue;
+          }
+          any_expr_child(ir, node, |child| {
+            let child_idx = child.index();
+            if child_idx < node_cnt && state_li[child_idx] == 0 {
+              stack.push(child_idx);
+            }
+            false
+          });
+        }
+        1 => {
+          let node = &node_li[index];
+          flag_li[index] = any_expr_child(ir, node, |child| {
+            flag_li.get(child.index()).copied().unwrap_or(false)
+          });
+          state_li[index] = 2;
+          stack.pop();
+        }
+        _ => {
+          stack.pop();
+        }
+      }
     }
   }
   flag_li
-}
-
-fn compute_sys_flag(
-  plan: &PlanRef<'_>,
-  id: ExprId,
-  flag_li: &mut [bool],
-  state_li: &mut [u8],
-  depth: usize,
-) -> bool {
-  let index = id.index();
-  if index >= flag_li.len() || depth > EXPR_MAX_DEPTH {
-    return false;
-  }
-  match state_li.get(index).copied().unwrap_or(2) {
-    2 => return flag_li.get(index).copied().unwrap_or(false),
-    1 => return false,
-    _ => {}
-  }
-  if let Some(state) = state_li.get_mut(index) {
-    *state = 1;
-  }
-  let ir = plan.expr;
-  let Some(node) = ir.node(id) else {
-    if let Some(state) = state_li.get_mut(index) {
-      *state = 2;
-    }
-    return false;
-  };
-  let next = depth.saturating_add(1);
-  let mut child_any = |child_li: &[ExprId]| {
-    child_li
-      .iter()
-      .any(|child| compute_sys_flag(plan, *child, flag_li, state_li, next))
-  };
-  let result = node_is_sys(plan, node)
-    || match node {
-      ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
-        compute_sys_flag(plan, *arg, flag_li, state_li, next)
-      }
-      ExprNode::Binary { left, right, .. }
-      | ExprNode::And(left, right)
-      | ExprNode::Or(left, right)
-      | ExprNode::IsDistinct { left, right, .. }
-      | ExprNode::NullIf(left, right) => {
-        compute_sys_flag(plan, *left, flag_li, state_li, next)
-          || compute_sys_flag(plan, *right, flag_li, state_li, next)
-      }
-      ExprNode::Case { when_li, default } => {
-        ir.arg_slice(when_li.clone()).is_some_and(&mut child_any)
-          || compute_sys_flag(plan, *default, flag_li, state_li, next)
-      }
-      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
-        ir.arg_slice(range.clone()).is_some_and(&mut child_any)
-      }
-      _ => false,
-    };
-  if let Some(flag) = flag_li.get_mut(index) {
-    *flag = result;
-  }
-  if let Some(state) = state_li.get_mut(index) {
-    *state = 2;
-  }
-  result
 }
 
 /// Whether `node` needs the session-aware evaluator.

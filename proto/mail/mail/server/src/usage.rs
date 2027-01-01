@@ -315,7 +315,7 @@ async fn scan_table_pages<T: KvTxn, F: FnMut(&[u8], &[u8]) -> Result<()>>(
     let Some(last) = pairs.last() else { break };
     let next = (pairs.len() == SCAN_PAGE_CNT).then(|| [last.key.as_slice(), &[0]].concat());
     for pair in pairs {
-      if matches!(decode_kv_key(&pair.key), Ok(Some(DecodedKey::Row { .. }))) {
+      if matches!(decode_kv_key(&pair.key)?, Some(DecodedKey::Row { .. })) {
         on_val(&pair.key, &pair.val)?;
       }
     }

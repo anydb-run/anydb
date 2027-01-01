@@ -384,6 +384,14 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead> PgStream<S> {
   /// Returns [`Error::FrameTooLarge`] when the encoded frame exceeds the
   /// configured ceiling, and [`Error::Cancelled`] after a cancelled transfer.
   pub fn push_frame(&mut self, tag: u8, body: &[u8]) -> Result<()> {
+    let max = self.frame_limit();
+    let total = body
+      .len()
+      .checked_add(FRAME_HEADER_LEN)
+      .ok_or(Error::FrameTooLarge(usize::MAX, max))?;
+    if total > max {
+      return Err(Error::FrameTooLarge(total, max));
+    }
     if self.unauth && tag == AUTH_TAG && body == [0, 0, 0, 0] {
       // Every authentication request uses tag `R`; only `AuthenticationOk`
       // carries the four-byte code zero. That message ends the password
@@ -515,7 +523,7 @@ impl PgStream<IoStream<PlatDriver>> {
   /// back here, so the resumed session decodes the complete request before the
   /// next transport read.
   pub fn from_idle_prefixed(idle: IdleState, prefix: &[u8]) -> Self {
-    let base = idle.cfg;
+    let base = idle.cfg.normalized();
     Self {
       inner: FramedStream::from_idle_prefixed(
         IdleFramed {

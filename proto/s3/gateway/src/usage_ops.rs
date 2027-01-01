@@ -1,21 +1,23 @@
 //! `S3Store` quota enforcement, snapshot-consistent seeding fence, and `?quota`/`?usage` endpoints.
 
 use anydb_base::{MetaUsageDelta, RawUsageDelta};
-use anydb_obj_s3::ObjectCurrentRecord;
-use anydb_spi_kv::{CdcSource, KeyRange, KeyVersion, KvStore, KvTxn};
+use anydb_obj_s3::{ObjectCurrentRecord, key::object_current_key};
+use anydb_spi_kv::{CdcSource, KeyRange, KeyVersion, KvStore, KvTxn, ShardFence, WriteCond};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::TenantId;
 use anydb_tenant::ResourceRecord;
 use hio::srv::{Response, StatusCode};
+use hio_exec::try_join;
 
 use crate::{
   auth::{CAP_S3_ADMIN, CAP_S3_READ, check_gate_fresh_synced},
   bucket_cfg::{BucketVersioningState, CFG_QUOTA, CFG_VERSIONING},
-  error::{S3ErrCode, S3Error, S3Result},
+  error::{S3ErrCode, S3Error, S3Result, retry_s3_kv},
   meta::{
-    S3Store, VersionListEntry, bucket_cfg_key, decode_version_list_key, version_list_bucket_range,
-    version_list_object_range,
+    S3Store, ScopedBlobCoord, VersionListEntry, WriteIntentRecord, WriteIntentState,
+    bucket_cfg_key, decode_version_list_key, push_unique_fence, version_list_bucket_range,
+    version_list_object_range, write_intent_key,
   },
   usage_quota::{
     QuotaReservation, QuotaScopeKey, S3BucketQuotaCfg, S3QuotaLeaseSpi, S3UsageAccumulator,
@@ -54,6 +56,23 @@ pub(crate) struct WriteUsageCommit<'a> {
   pub ingress_bytes: u64,
   pub now_ms: u64,
   pub had_quota_guard: bool,
+}
+
+/// Inputs for parallel publication validation and pre-write KV fetch inside `PutObject` commit.
+pub(crate) struct PutCommitFetchReq<'a, L: S3QuotaLeaseSpi + 'static> {
+  pub session: &'a AuthSession,
+  pub res: &'a ResourceRecord,
+  pub quota_guard: Option<&'a QuotaReservation<L>>,
+  pub cur_key: &'a [u8],
+  pub new_coord: Option<ScopedBlobCoord>,
+  pub intent_key: Option<&'a [u8]>,
+}
+
+/// Outcome of `fetch_put_commit_state` inside a `PutObject` commit transaction.
+pub(crate) enum PutCommitFetchOutcome {
+  Ready(Option<ObjectCurrentRecord>),
+  Retry(S3Error),
+  IntentBlocked,
 }
 
 /// Scans live logical usage for `bucket_id` under one MVCC read transaction snapshot
@@ -172,6 +191,97 @@ impl<
     Ok((cfg.incarnation == incarnation).then_some((cfg, versioned.version)))
   }
 
+  /// Loads only `ObjectCurrentRecord` without fetching or decoding `ObjectExtraMeta`.
+  pub(crate) async fn load_current_record_only(
+    &self,
+    bucket_id: u64,
+    key: &str,
+  ) -> S3Result<Option<ObjectCurrentRecord>> {
+    let kv = self.plane.store();
+    let cur_key = object_current_key(bucket_id, key);
+    let Some(raw) = retry_s3_kv(8, || async {
+      kv.get(cur_key.as_slice(), None, None)
+        .await
+        .map_err(S3Error::from)
+    })
+    .await?
+    else {
+      return Ok(None);
+    };
+    let cur: ObjectCurrentRecord = icode::decode(&raw)
+      .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))?;
+    Ok(Some(cur))
+  }
+
+  /// Validates and consumes a pre-fetched write-intent row inside `txn`.
+  pub(crate) fn consume_fetched_write_intent_in_txn(
+    &self,
+    txn: &mut B::Txn,
+    fence_li: &mut Vec<ShardFence>,
+    coord: ScopedBlobCoord,
+    raw: Option<&[u8]>,
+  ) -> S3Result<bool> {
+    let Some(bytes) = raw else {
+      return Ok(false);
+    };
+    let Ok(rec) = icode::decode::<WriteIntentRecord>(bytes) else {
+      return Ok(false);
+    };
+    if rec.state != WriteIntentState::Armed || rec.coord != coord {
+      return Ok(false);
+    }
+    let key = write_intent_key(&coord);
+    push_unique_fence(self.plane.store(), fence_li, &key)?;
+    txn.delete_cond(key, WriteCond::IfPresent)?;
+    Ok(true)
+  }
+
+  /// Parallelizes `check_publication` with transactional `cur_key` / write-intent reads.
+  pub(crate) async fn fetch_put_commit_state(
+    &self,
+    txn: &mut B::Txn,
+    fence_li: &mut Vec<ShardFence>,
+    req: PutCommitFetchReq<'_, L>,
+  ) -> S3Result<PutCommitFetchOutcome> {
+    let ((), cur_and_intent) = match try_join(
+      self.check_publication(req.session, req.res, req.quota_guard),
+      async {
+        if let Some(ikey) = req.intent_key {
+          txn
+            .batch_get(&[req.cur_key, ikey], None)
+            .await
+            .map_err(S3Error::from)
+        } else {
+          Ok(vec![
+            txn.get(req.cur_key, None).await.map_err(S3Error::from)?,
+          ])
+        }
+      },
+    )
+    .await
+    {
+      Ok(res) => res,
+      Err(err) => return Ok(PutCommitFetchOutcome::Retry(err)),
+    };
+    let mut vals = cur_and_intent.into_iter();
+    let prev_cur_raw = vals.next().flatten();
+    if let Some(coord) = req.new_coord {
+      let intent_raw = vals.next().flatten();
+      match self.consume_fetched_write_intent_in_txn(txn, fence_li, coord, intent_raw.as_deref()) {
+        Ok(true) => {}
+        Ok(false) => return Ok(PutCommitFetchOutcome::IntentBlocked),
+        Err(err) => return Ok(PutCommitFetchOutcome::Retry(err)),
+      }
+    }
+    let prev_cur = prev_cur_raw
+      .map(|raw| {
+        icode::decode::<ObjectCurrentRecord>(&raw)
+          .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))
+      })
+      .transpose()?;
+    Ok(PutCommitFetchOutcome::Ready(prev_cur))
+  }
+
   /// Read policy under the publication lock. The pre-body reservation may have
   /// been made before a concurrent enable, update or removal of the quota.
   pub(crate) async fn check_publication(
@@ -180,10 +290,11 @@ impl<
     res: &ResourceRecord,
     guard: Option<&QuotaReservation<L>>,
   ) -> S3Result<()> {
-    self.check_locked_bucket(session, res).await?;
-    let loaded = self
-      .load_quota_cfg_versioned(res.resource_id, res.incarnation)
-      .await?;
+    let ((), loaded) = try_join(
+      self.check_locked_bucket(session, res),
+      self.load_quota_cfg_versioned(res.resource_id, res.incarnation),
+    )
+    .await?;
     let cfg = loaded.as_ref().map(|(cfg, _)| *cfg);
     let cfg_ver = loaded.as_ref().map(|(_, ver)| *ver);
     // A committed DELETE may have lost its response. Retire the old ledger
@@ -316,9 +427,22 @@ impl<
       incarnation: req.res.incarnation,
     };
     let _ = self.quota.sync_cfg_version(scope_key, cfg_ver);
-    let Some((active_cfg, active_ver)) =
-      self.ensure_quota_seeded(scope_key, (cfg, cfg_ver)).await?
-    else {
+    let needs_prev_size =
+      req.versioning == BucketVersioningState::Unversioned && req.known_prev.is_none();
+    let (active_cfg_opt, prefetched_prev) = if needs_prev_size && !self.quota.is_seeded(scope_key) {
+      let (seeded, prev_cur) = try_join(
+        self.ensure_quota_seeded(scope_key, (cfg, cfg_ver)),
+        self.load_current_record_only(req.res.resource_id, req.key),
+      )
+      .await?;
+      (seeded, Some(prev_cur.map(|cur| cur.size_byte)))
+    } else {
+      (
+        self.ensure_quota_seeded(scope_key, (cfg, cfg_ver)).await?,
+        None,
+      )
+    };
+    let Some((active_cfg, active_ver)) = active_cfg_opt else {
       return Ok(None);
     };
 
@@ -326,10 +450,13 @@ impl<
       let prev_size = match req.known_prev {
         Some(Some(cur)) => Some(cur.size_byte),
         Some(None) => None,
-        None => self
-          .load_current_object(req.res.resource_id, req.key)
-          .await?
-          .map(|(cur, _)| cur.size_byte),
+        None => match prefetched_prev {
+          Some(sz) => sz,
+          None => self
+            .load_current_record_only(req.res.resource_id, req.key)
+            .await?
+            .map(|cur| cur.size_byte),
+        },
       };
       match prev_size {
         Some(old) => (req.new_size.saturating_sub(old), 0),

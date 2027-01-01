@@ -114,7 +114,9 @@ pub(in crate::server) struct AdminUdsCtrl<'a> {
   feature = "mail_send"
 ))]
 mod tenant_uds {
-  use core::{result::Result as CoreResult, time::Duration};
+  #[cfg(feature = "role-sql")]
+  use core::result::Result as CoreResult;
+  use core::time::Duration;
   use std::{
     path::{Path, PathBuf},
     rc::Rc,
@@ -130,8 +132,11 @@ mod tenant_uds {
   use anydb_spi_kv::KvStore;
   #[cfg(feature = "mail_send")]
   use anydb_spi_obj::ObjStore;
+  #[cfg(feature = "role-sql")]
   use anydb_spi_tenant::{ApiTokenListReq, ApiTokenRevokeReq};
-  use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TenantId};
+  #[cfg(feature = "role-sql")]
+  use anydb_spi_type::{EngineId, PrincipalId};
+  use anydb_spi_type::{EngineMask, TenantId};
   use anydb_tenant::TenantPlane;
   use hio_exec::try_spawn_local_in;
   use hio_trait::Shutdown as IoShutdown;
@@ -164,6 +169,7 @@ mod tenant_uds {
     server::node_witness::WitnessCtrlTx,
   };
 
+  #[cfg(feature = "role-sql")]
   async fn revoke_root_api_tokens<B: KvStore + Clone>(
     plane: &TenantPlane<B>,
   ) -> CoreResult<(), String> {
@@ -406,68 +412,77 @@ mod tenant_uds {
           }
         }
         #[cfg(feature = "role-sql")]
-        let pg_verifier: Option<Vec<u8>> = match encode_pg_verifier(new_password.as_bytes()) {
-          Ok(verifier) => Some(verifier),
-          Err(message) => {
-            log::warn!(
-              "anydbd audit: recover-root credential encode failed for `{admin_user}`: {message}"
-            );
-            return fail_resp(message);
-          }
-        };
-        #[cfg(not(feature = "role-sql"))]
-        let pg_verifier: Option<Vec<u8>> = None;
-        let verifier = pg_verifier.as_deref().unwrap_or(new_password.as_bytes());
-        match plane.reset_root_credential(EngineId::PG, 1, verifier).await {
-          Ok(()) => {
-            log::warn!(
-              "anydbd audit: recover-root rotated root credential for `{admin_user}` at ts_ms={ts_ms}"
-            );
-            if let Err(err) = revoke_root_api_tokens(plane).await {
-              return fail_resp(format!(
-                "root credential rotated but api token revocation failed: {err}"
-              ));
+        {
+          let pg_verifier = match encode_pg_verifier(new_password.as_bytes()) {
+            Ok(verifier) => verifier,
+            Err(message) => {
+              log::warn!(
+                "anydbd audit: recover-root credential encode failed for `{admin_user}`: {message}"
+              );
+              return fail_resp(message);
             }
-            let api_token = match issue_root_api_token_bounded(
-              plane,
-              EngineMask::ALL,
-              "recover-root",
-              Duration::from_millis(30_000),
-            )
+          };
+          match plane
+            .reset_root_credential(EngineId::PG, 1, &pg_verifier)
             .await
-            {
-              Ok(token) => token,
-              Err(err) => {
+          {
+            Ok(()) => {
+              log::warn!(
+                "anydbd audit: recover-root rotated root credential for `{admin_user}` at ts_ms={ts_ms}"
+              );
+              if let Err(err) = revoke_root_api_tokens(plane).await {
                 return fail_resp(format!(
-                  "root credential rotated but api token issuance failed: {err}"
+                  "root credential rotated but api token revocation failed: {err}"
                 ));
               }
-            };
-            #[cfg(feature = "role-sql")]
-            if let Some(ctrl) = pg_auth_inval
-              && let Err(err) = ctrl
-                .invalidate_org_auth(OrgId::new(TenantId::ROOT.get()))
-                .await
-            {
-              return fail_resp(format!(
-                "root credential rotated but pg auth cache invalidation failed: {err}"
-              ));
+              let api_token = match issue_root_api_token_bounded(
+                plane,
+                EngineMask::ALL,
+                "recover-root",
+                Duration::from_millis(30_000),
+              )
+              .await
+              {
+                Ok(token) => token,
+                Err(err) => {
+                  return fail_resp(format!(
+                    "root credential rotated but api token issuance failed: {err}"
+                  ));
+                }
+              };
+              if let Some(ctrl) = pg_auth_inval
+                && let Err(err) = ctrl
+                  .invalidate_org_auth(OrgId::new(TenantId::ROOT.get()))
+                  .await
+              {
+                return fail_resp(format!(
+                  "root credential rotated but pg auth cache invalidation failed: {err}"
+                ));
+              }
+              (
+                AdminUdsResponse {
+                  ok: true,
+                  message: format!("rotated root credential for `{admin_user}`"),
+                  api_token: Some(api_token),
+                },
+                false,
+              )
             }
-            (
-              AdminUdsResponse {
-                ok: true,
-                message: format!("rotated root credential for `{admin_user}`"),
-                api_token: Some(api_token),
-              },
-              false,
-            )
+            Err(err) => {
+              log::warn!(
+                "anydbd audit: recover-root storage update failed for `{admin_user}`: {err}"
+              );
+              fail_resp(format!("recover-root failed: {err}"))
+            }
           }
-          Err(err) => {
-            log::warn!(
-              "anydbd audit: recover-root storage update failed for `{admin_user}`: {err}"
-            );
-            fail_resp(format!("recover-root failed: {err}"))
-          }
+        }
+        #[cfg(not(feature = "role-sql"))]
+        {
+          // Never persist raw plaintext password bytes when the PG verifier encoder is absent.
+          log::warn!(
+            "anydbd audit: recover-root rejected for `{admin_user}`: PG verifier builder requires `role-sql`"
+          );
+          fail_resp("recover-root requires `role-sql` feature to encode PostgreSQL credentials")
         }
       }
       AdminUdsRequest::CacheStats => {
@@ -746,19 +761,9 @@ mod tenant_uds {
 pub use self::tenant_uds::spawn_admin_uds_task;
 #[cfg(feature = "mail_send")]
 pub use self::tenant_uds::spawn_admin_uds_task_with_mail;
-#[cfg(all(
-  not(feature = "mail_send"),
-  any(
-    feature = "role-kv",
-    feature = "role-sql",
-    feature = "role-s3",
-    feature = "role-worker",
-    feature = "role-cron",
-    feature = "dns"
-  )
-))]
+#[cfg(all(feature = "role-sql", not(feature = "mail_send")))]
 pub(super) use self::tenant_uds::start_admin_uds_task;
-#[cfg(feature = "mail_send")]
+#[cfg(all(feature = "role-sql", feature = "mail_send"))]
 pub(super) use self::tenant_uds::start_admin_uds_task_with_mail;
 #[cfg(feature = "role-consensus")]
 pub(super) use self::witness::start_witness_admin_uds_task;

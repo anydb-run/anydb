@@ -114,7 +114,13 @@ impl RawBlockVol {
         None => VolErr::Unsupported(Box::from("block device requires O_DIRECT")),
       });
     }
-    let sector = probe_sector_align(&file).await;
+    let sector = match probe_sector_align(&file).await {
+      Ok(sz) => sz,
+      Err(err) => {
+        let _ = file.close().await;
+        return Err(err);
+      }
+    };
     let align = sector.max(ALIGN_4K as u32);
     let align_u64 = u64::from(align);
     let usable_cap = (cap / align_u64) * align_u64;
@@ -126,7 +132,7 @@ impl RawBlockVol {
       });
     }
 
-    Self::from_open_file(path_buf, file, align, usable_cap, direct_io, is_block_dev)
+    Self::from_open_file(path_buf, file, align, usable_cap, direct_io, is_block_dev).await
   }
 
   /// Opens strictly with `O_DIRECT` without silent buffered fallback (production Linux LV guard).
@@ -139,12 +145,31 @@ impl RawBlockVol {
       .open(&path_buf)
       .await
       .map_err(map_vol_io)?;
-    let (cap, is_block_dev) = probe_capacity(&file).await?;
-    let sector = probe_sector_align(&file).await;
+    let (cap, is_block_dev) = match probe_capacity(&file).await {
+      Ok(v) => v,
+      Err(err) => {
+        let _ = file.close().await;
+        return Err(err);
+      }
+    };
+    let sector = match probe_sector_align(&file).await {
+      Ok(sz) => sz,
+      Err(err) => {
+        let _ = file.close().await;
+        return Err(err);
+      }
+    };
     let align = sector.max(ALIGN_16K as u32);
     let align_u64 = u64::from(align);
     let usable_cap = (cap / align_u64) * align_u64;
-    Self::from_open_file(path_buf, file, align, usable_cap, true, is_block_dev)
+    if usable_cap < align_u64.saturating_mul(2) {
+      let _ = file.close().await;
+      return Err(VolErr::OutOfBounds {
+        end: align_u64.saturating_mul(2),
+        capacity: usable_cap,
+      });
+    }
+    Self::from_open_file(path_buf, file, align, usable_cap, true, is_block_dev).await
   }
 
   // A new device must never use the buffered or regular-file fallback. Keep the
@@ -154,19 +179,32 @@ impl RawBlockVol {
     let driver = hio::current_driver();
     let raw = driver.open_block_exclusive(path, dev).map_err(map_vol_io)?;
     let file = File::from_raw(driver, raw);
-    let sector = file.logical_sector_byte().await.map_err(map_vol_io)?;
+    let sector = match file.logical_sector_byte().await {
+      Ok(sz) => sz,
+      Err(err) => {
+        let _ = file.close().await;
+        return Err(map_vol_io(err));
+      }
+    };
     if !sector.is_power_of_two() || !(512..=ALIGN_16K as u32).contains(&sector) {
+      let _ = file.close().await;
       return Err(VolErr::Unsupported(
         "invalid block device sector size".into(),
       ));
     }
     let align = sector.max(ALIGN_4K as u32);
-    if !capacity.is_multiple_of(u64::from(align))
-      || file.block_size_byte().await.map_err(map_vol_io)? != capacity
-    {
+    let blk_cap = match file.block_size_byte().await {
+      Ok(b) => b,
+      Err(err) => {
+        let _ = file.close().await;
+        return Err(map_vol_io(err));
+      }
+    };
+    if !capacity.is_multiple_of(u64::from(align)) || blk_cap != capacity {
+      let _ = file.close().await;
       return Err(VolErr::Backend("unexpected block device capacity".into()));
     }
-    Self::from_open_file(path.to_path_buf(), file, align, capacity, true, true)
+    Self::from_open_file(path.to_path_buf(), file, align, capacity, true, true).await
   }
 
   #[cfg(not(target_os = "linux"))]
@@ -199,7 +237,7 @@ impl RawBlockVol {
     ))
   }
 
-  fn from_open_file(
+  async fn from_open_file(
     path: PathBuf,
     file: File,
     align: u32,
@@ -207,11 +245,25 @@ impl RawBlockVol {
     direct_io: bool,
     is_block_dev: bool,
   ) -> VolResult<Self> {
+    let read_pool = match alloc_16k_pool() {
+      Ok(pool) => RefCell::new(pool),
+      Err(err) => {
+        let _ = file.close().await;
+        return Err(err);
+      }
+    };
+    let write_pool = match alloc_16k_pool() {
+      Ok(pool) => RefCell::new(pool),
+      Err(err) => {
+        let _ = file.close().await;
+        return Err(err);
+      }
+    };
     Ok(Self {
       path,
       file,
-      read_pool: RefCell::new(alloc_16k_pool()?),
-      write_pool: RefCell::new(alloc_16k_pool()?),
+      read_pool,
+      write_pool,
       align,
       cap: Cell::new(capacity),
       direct_io,
@@ -552,9 +604,12 @@ async fn probe_capacity(file: &File) -> VolResult<(u64, bool)> {
   Ok((bytes, true))
 }
 
-async fn probe_sector_align(file: &File) -> u32 {
-  match file.logical_sector_byte().await {
-    Ok(sz) if sz > 0 && sz.is_power_of_two() => sz.clamp(ALIGN_4K as u32, ALIGN_16K as u32),
-    _ => ALIGN_16K as u32,
+async fn probe_sector_align(file: &File) -> VolResult<u32> {
+  let sz = file.logical_sector_byte().await.map_err(map_vol_io)?;
+  if sz == 0 || !sz.is_power_of_two() {
+    return Err(VolErr::Unsupported(
+      "invalid block device sector size".into(),
+    ));
   }
+  Ok(sz.clamp(ALIGN_4K as u32, ALIGN_16K as u32))
 }

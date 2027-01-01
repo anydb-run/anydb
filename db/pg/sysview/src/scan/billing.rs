@@ -9,16 +9,16 @@ pub(super) fn resolve_state<S: MetaSource>(
   ctx: &SysContext,
   scope_li: &[Scope],
   lookup: &Lookup,
-) -> State {
-  match spec.source {
+) -> Result<State> {
+  Ok(match spec.source {
     RelSource::Dictionary(kind) => {
-      if let Some(state) = super::dict_state::dict_state(source, ctx, scope_li, lookup, kind) {
-        return state;
+      if let Some(state) = super::dict_state::dict_state(source, ctx, scope_li, lookup, kind)? {
+        return Ok(state);
       }
       let row_li = dict::dict_row_li(kind);
       match lookup.oid {
         Some(oid) => match row_li.index_of(oid) {
-          Some(index) => match dict_row(row_li, index) {
+          Some(index) => match dict_row(row_li, index)? {
             Some(row) => State::Buffer {
               row_li: vec![row],
               next: 0,
@@ -61,7 +61,7 @@ pub(super) fn resolve_state<S: MetaSource>(
         index: 0,
       }))
     }
-    RelSource::Catalog(kind) => resolve_catalog_state(kind, source, ctx, scope_li, lookup),
+    RelSource::Catalog(kind) => resolve_catalog_state(kind, source, ctx, scope_li, lookup)?,
     RelSource::Information(kind) => match kind {
       InfoKind::Schema => State::InfoSchema { scope: 0, index: 0 },
       InfoKind::View => State::InfoView { scope: 0, index: 0 },
@@ -176,7 +176,7 @@ pub(super) fn resolve_state<S: MetaSource>(
         scope_set,
       }))
     }
-  }
+  })
 }
 
 /// Resolves a catalog point lookup across every visible scope.
@@ -186,7 +186,7 @@ pub(super) fn resolve_catalog_state<S: MetaSource>(
   ctx: &SysContext,
   scope_li: &[Scope],
   lookup: &Lookup,
-) -> State {
+) -> Result<State> {
   if let Some(oid) = lookup.oid {
     return catalog_oid_state(kind, source, ctx, scope_li, oid);
   }
@@ -199,38 +199,37 @@ pub(super) fn resolve_catalog_state<S: MetaSource>(
     if kind == CatalogKind::Attribute {
       for scope in scope_li {
         if let Some(view) = source.view_by_oid(scope.org, scope.db, attrelid) {
-          return State::Buffer {
+          return Ok(State::Buffer {
             row_li: view_attribute_row_li(&view),
             next: 0,
-          };
+          });
         }
       }
     }
     if kind == CatalogKind::Trigger {
       for scope in scope_li {
         if let Some(view) = source.view_by_oid(scope.org, scope.db, attrelid) {
-          let row_li = source
-            .trigger_li_for_table(scope.org, scope.db, view.view_id)
-            .iter()
-            .map(user_trigger_row)
-            .collect();
-          return State::Buffer { row_li, next: 0 };
+          let mut row_li = Vec::new();
+          for trigger in source.trigger_li_for_table(scope.org, scope.db, view.view_id) {
+            row_li.push(user_trigger_row(&trigger)?);
+          }
+          return Ok(State::Buffer { row_li, next: 0 });
         }
       }
     }
     if kind == CatalogKind::Attribute
       && let Some(spec) = relation_by_oid(attrelid)
     {
-      return State::Buffer {
+      return Ok(State::Buffer {
         row_li: spec_attribute_row_li(spec),
         next: 0,
-      };
+      });
     }
-    return State::Done;
+    return Ok(State::Done);
   }
   if let (Some(name), Some(namespace)) = (&lookup.relname, lookup.relnamespace) {
     let Some(schema_id) = schema_id_from_pg_oid(namespace) else {
-      return State::Done;
+      return Ok(State::Done);
     };
     for scope in scope_li {
       if let Some(table) = source.table_by_name(scope.org, scope.db, schema_id, name) {
@@ -238,14 +237,14 @@ pub(super) fn resolve_catalog_state<S: MetaSource>(
       }
     }
     if kind == CatalogKind::Class
-      && let Some(row) = lookup_non_table_class_by_name(source, ctx, scope_li, schema_id, name)
+      && let Some(row) = lookup_non_table_class_by_name(source, ctx, scope_li, schema_id, name)?
     {
-      return State::Buffer {
+      return Ok(State::Buffer {
         row_li: vec![row],
         next: 0,
-      };
+      });
     }
-    return State::Done;
+    return Ok(State::Done);
   }
   enumeration_state(kind, source, ctx, scope_li)
 }
@@ -270,28 +269,28 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
   ctx: &SysContext,
   scope_li: &[Scope],
   oid: u32,
-) -> State {
+) -> Result<State> {
   let local_scope_li: Vec<Scope> = scope_li
     .iter()
     .copied()
     .filter(|scope| scope.org == ctx.session.org_id && scope.db == ctx.session.db_id)
     .collect();
-  match kind {
+  Ok(match kind {
     CatalogKind::Class => {
       for scope in scope_li {
         if let Some(table) = source.table_by_oid(scope.org, scope.db, oid) {
           let rel_type = derived_rel_type(table.meta.pg_oid);
-          return State::Buffer {
-            row_li: vec![class_row(source, scope.org, &table, rel_type)],
+          return Ok(State::Buffer {
+            row_li: vec![class_row(source, scope.org, &table, rel_type)?],
             next: 0,
-          };
+          });
         }
       }
-      if let Some(row) = lookup_non_table_class_by_oid(source, ctx, scope_li, oid) {
-        return State::Buffer {
+      if let Some(row) = lookup_non_table_class_by_oid(source, ctx, scope_li, oid)? {
+        return Ok(State::Buffer {
           row_li: vec![row],
           next: 0,
-        };
+        });
       }
       State::Done
     }
@@ -303,20 +302,20 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
         13_209 => 3,
         _ => usize::MAX,
       }) {
-        return State::Buffer {
+        return Ok(State::Buffer {
           row_li: vec![row],
           next: 0,
-        };
+        });
       }
       let Some(schema_id) = schema_id_from_pg_oid(oid) else {
-        return State::Done;
+        return Ok(State::Done);
       };
       for scope in scope_li {
         if let Some(schema) = source.schema_by_id(scope.org, scope.db, schema_id) {
-          return State::Buffer {
-            row_li: vec![namespace_row(source, *scope, &schema)],
+          return Ok(State::Buffer {
+            row_li: vec![namespace_row(source, *scope, &schema)?],
             next: 0,
-          };
+          });
         }
       }
       State::Done
@@ -326,10 +325,10 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
         let mut index = 0;
         while let Some(db) = source.database_at(scope.org, index) {
           if db.pg_oid == oid && ctx.session.admits(scope.org, db.db_id) {
-            return State::Buffer {
-              row_li: vec![database_row(source, *scope, &db)],
+            return Ok(State::Buffer {
+              row_li: vec![database_row(source, *scope, &db)?],
               next: 0,
-            };
+            });
           }
           index += 1;
         }
@@ -339,10 +338,10 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
     CatalogKind::View | CatalogKind::MatView => {
       for scope in scope_li {
         if let Some(view) = source.view_by_oid(scope.org, scope.db, oid) {
-          return State::Buffer {
-            row_li: vec![view_row_for(kind, source, *scope, &view)],
+          return Ok(State::Buffer {
+            row_li: vec![view_row_for(kind, source, *scope, &view)?],
             next: 0,
-          };
+          });
         }
       }
       State::Done
@@ -352,21 +351,21 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
         let mut index = 0;
         while let Some(sequence) = source.sequence_at(scope.org, scope.db, index) {
           if sequence_oid(&sequence) == oid {
-            return State::Buffer {
+            return Ok(State::Buffer {
               row_li: vec![sequence_row_for(kind, source, *scope, &sequence, oid)],
               next: 0,
-            };
+            });
           }
           index += 1;
         }
       }
       State::Done
     }
-    CatalogKind::Index => index_oid_state(source, ctx, scope_li, oid),
-    CatalogKind::Constraint => constraint_oid_state(source, ctx, scope_li, oid),
+    CatalogKind::Index => return index_oid_state(source, ctx, scope_li, oid),
+    CatalogKind::Constraint => return constraint_oid_state(source, ctx, scope_li, oid),
     CatalogKind::AttrDef => attrdef_oid_state(source, ctx, scope_li, oid),
     CatalogKind::Policy | CatalogKind::PolicyView => policy_oid_state(source, ctx, scope_li, oid),
-    CatalogKind::Trigger => trigger_oid_state(source, ctx, scope_li, oid),
+    CatalogKind::Trigger => return trigger_oid_state(source, ctx, scope_li, oid),
     kind if is_table_oid_catalog(kind) => {
       for scope in scope_li {
         if let Some(table) = source.table_by_oid(scope.org, scope.db, oid) {
@@ -380,10 +379,10 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
         let mut index = 0;
         while let Some(item) = source.enum_at(scope.org, scope.db, index) {
           if let Some(label) = item.label_li.iter().find(|label| label.pg_oid == oid) {
-            return State::Buffer {
+            return Ok(State::Buffer {
               row_li: vec![enum_label_row(label, &item)],
               next: 0,
-            };
+            });
           }
           index += 1;
         }
@@ -426,14 +425,14 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
       next: 0,
     },
     CatalogKind::DefaultAcl => State::Buffer {
-      row_li: default_acl_row_li(source, &local_scope_li)
+      row_li: default_acl_row_li(source, &local_scope_li)?
         .into_iter()
         .filter(|row| matches!(row.first(), Some(OwnedDatum::Oid(value)) if *value == oid))
         .collect(),
       next: 0,
     },
     _ => State::Done,
-  }
+  })
 }
 
 pub(super) fn enumeration_state<S: MetaSource>(
@@ -441,13 +440,13 @@ pub(super) fn enumeration_state<S: MetaSource>(
   source: &S,
   ctx: &SysContext,
   scope_li: &[Scope],
-) -> State {
+) -> Result<State> {
   let local_scope_li: Vec<Scope> = scope_li
     .iter()
     .copied()
     .filter(|scope| scope.org == ctx.session.org_id && scope.db == ctx.session.db_id)
     .collect();
-  match kind {
+  Ok(match kind {
     CatalogKind::Class => State::Class(Box::new(ClassCursor {
       scope: 0,
       phase: if scope_li.is_empty() { 3 } else { 0 },
@@ -614,18 +613,18 @@ pub(super) fn enumeration_state<S: MetaSource>(
       State::Buffer { row_li, next: 0 }
     }
     CatalogKind::DefaultAcl => State::Buffer {
-      row_li: default_acl_row_li(source, &local_scope_li),
+      row_li: default_acl_row_li(source, &local_scope_li)?,
       next: 0,
     },
-    kind if is_table_catalog(kind) => State::Table {
+    kind if is_table_catalog(kind) => State::Table(Box::new(TableCursor {
       kind,
       scope: 0,
       index: 0,
-      table: None,
       inner: 0,
-    },
+      state: None,
+    })),
     _ => State::Done,
-  }
+  })
 }
 
 /// Whether a catalog derives OIDs for its rows instead of reading stored ones.
@@ -683,35 +682,41 @@ pub(super) fn index_oid_state<S: MetaSource>(
   ctx: &SysContext,
   scope_li: &[Scope],
   oid: u32,
-) -> State {
-  let empty = DerivedOidMap::default();
+) -> Result<State> {
   for scope in scope_li {
     let mut scope_oid_map: Option<Rc<DerivedOidMap>> = None;
     let mut table_index = 0;
     while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
-      if let Some(slot) = table.meta.index_li.iter().position(|idx| idx.pg_oid == oid) {
-        if let Some((row, _)) = index_row(&table, slot, &empty) {
-          return State::Buffer {
-            row_li: vec![row],
-            next: 0,
-          };
-        }
-      } else if missing_pk_constraint(&table).is_some() {
+      if let Some((slot, idx)) = table
+        .meta
+        .index_li
+        .iter()
+        .enumerate()
+        .find(|(_, idx)| idx.pg_oid == oid)
+      {
+        let (row, _) = index_row_entry(&table.meta, idx, is_pk_index(&table.meta, idx), slot)?;
+        return Ok(State::Buffer {
+          row_li: vec![row],
+          next: 0,
+        });
+      }
+      if missing_pk_constraint(&table).is_some() {
         let oid_map =
           scope_oid_map.get_or_insert_with(|| cached_db_oid_map(ctx, source, scope.org, scope.db));
         if oid_map.pk_index(scope.org, scope.db, table.meta.pg_oid) == Some(oid)
-          && let Some((row, _)) = index_row(&table, table.meta.index_li.len(), oid_map)
+          && let Some(idx) = synthesized_pk_index(&table, oid_map)
         {
-          return State::Buffer {
+          let (row, _) = index_row_entry(&table.meta, &idx, true, table.meta.index_li.len())?;
+          return Ok(State::Buffer {
             row_li: vec![row],
             next: 0,
-          };
+          });
         }
       }
       table_index += 1;
     }
   }
-  State::Done
+  Ok(State::Done)
 }
 
 /// Point lookup of one constraint by its stored PostgreSQL OID.
@@ -720,7 +725,7 @@ pub(super) fn constraint_oid_state<S: MetaSource>(
   ctx: &SysContext,
   scope_li: &[Scope],
   oid: u32,
-) -> State {
+) -> Result<State> {
   let empty = DerivedOidMap::default();
   for scope in scope_li {
     let mut table_index = 0;
@@ -736,16 +741,24 @@ pub(super) fn constraint_oid_state<S: MetaSource>(
         } else {
           None
         };
-        let oid_ref = oid_map.as_deref().unwrap_or(&empty);
-        if let Some((row, _)) = constraint_row(source, *scope, &table, slot, oid_ref) {
-          return State::Buffer {
+        let row_ctx = TableRowCtx {
+          kind: CatalogKind::Constraint,
+          ctx,
+          source,
+          scope: *scope,
+          oid_map: oid_map.as_deref().unwrap_or(&empty),
+          index_li: &[],
+          triggers: None,
+        };
+        if let Some((row, _)) = constraint_row(&row_ctx, &table, slot)? {
+          return Ok(State::Buffer {
             row_li: vec![row],
             next: 0,
-          };
+          });
         }
       }
       table_index += 1;
     }
   }
-  State::Done
+  Ok(State::Done)
 }

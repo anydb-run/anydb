@@ -12,6 +12,7 @@ use ordkey::next_key;
 
 use super::{
   SqlTxn,
+  batch_lock::{dedup_key_slices, expand_out},
   merge::{self, MergeOut, PairLi, fill_value_li, scan_limit},
   types::{RC_RETRY_MAX, ScanScope, SsiRange, TxnLifecycle},
 };
@@ -314,24 +315,32 @@ impl<B: KvStore> SqlTxn<B> {
   /// Reads a batch of key slices through the overlay and the transaction snapshot.
   pub async fn batch_get_slices(&mut self, key_li: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
     self.guard()?;
-    let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(key_li.len());
-    let mut missing_pos_li = Vec::with_capacity(key_li.len());
-    for (position, &key) in key_li.iter().enumerate() {
+    if key_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let (unique_key_li, input_slot_li) = dedup_key_slices(key_li);
+    let mut unique_out: Vec<Option<Vec<u8>>> = Vec::with_capacity(unique_key_li.len());
+    let mut missing_slot_li = Vec::with_capacity(unique_key_li.len());
+    for (slot, &key) in unique_key_li.iter().enumerate() {
       if let Some(stack) = self.write_ref().and_then(|state| state.overlay.get(key)) {
-        out.push(stack.last().and_then(|entry| entry.value.clone()));
+        unique_out.push(stack.last().and_then(|entry| entry.value.clone()));
       } else if let Some((value, _)) = self.write_ref().and_then(|state| state.flushed.get(key)) {
-        out.push(value.clone());
+        unique_out.push(value.clone());
       } else {
-        out.push(None);
-        missing_pos_li.push(position);
+        unique_out.push(None);
+        missing_slot_li.push(slot);
       }
     }
-    if missing_pos_li.is_empty() {
-      return Ok(out);
+    if missing_slot_li.is_empty() {
+      return Ok(if unique_key_li.len() == key_li.len() {
+        unique_out
+      } else {
+        expand_out(&unique_out, &input_slot_li)
+      });
     }
-    let mut sub_li: Vec<&[u8]> = Vec::with_capacity(missing_pos_li.len());
-    for &position in &missing_pos_li {
-      if let Some(&key) = key_li.get(position) {
+    let mut sub_li: Vec<&[u8]> = Vec::with_capacity(missing_slot_li.len());
+    for &slot in &missing_slot_li {
+      if let Some(&key) = unique_key_li.get(slot) {
         if let Err(err) = self.observe_key_fence(key) {
           return self.settle(Err(err));
         }
@@ -359,20 +368,22 @@ impl<B: KvStore> SqlTxn<B> {
       self.settle(result)?
     };
     self.record_read(
-      missing_pos_li
+      sub_li
         .iter()
         .zip(&value_li)
-        .filter_map(|(&pos, value)| Some((*key_li.get(pos)?, value.as_deref()?))),
+        .filter_map(|(&key, value)| Some((key, value.as_deref()?))),
     );
-    fill_value_li(&mut out, &missing_pos_li, value_li);
+    fill_value_li(&mut unique_out, &missing_slot_li, value_li);
     if self.isolation.is_serializable() {
-      for &position in &missing_pos_li {
-        if let Some(&key) = key_li.get(position) {
-          self.write().read_key_li.insert(KeyBuf::from_slice(key));
-        }
+      for &key in &sub_li {
+        self.write().read_key_li.insert(KeyBuf::from_slice(key));
       }
     }
-    Ok(out)
+    Ok(if unique_key_li.len() == key_li.len() {
+      unique_out
+    } else {
+      expand_out(&unique_out, &input_slot_li)
+    })
   }
   async fn rc_batch_get(&mut self, key_li: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>> {
     let mut ts = self.read_ts().await?;

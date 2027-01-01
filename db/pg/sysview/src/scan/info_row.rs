@@ -80,7 +80,7 @@ pub(super) fn info_referential_row<S: MetaSource>(
     .foreign_key_li
     .iter()
     .find(|key| key.name == fk.name)?;
-  let ref_table = fk_parent(source, scope, table, key)?;
+  let ref_table = fk_parent(ctx, source, scope, table, key)?;
   let ref_schema = schema_name_for(source, scope, ref_table.meta.schema_id);
   let unique = ref_table
     .meta

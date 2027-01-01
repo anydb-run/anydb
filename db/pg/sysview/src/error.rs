@@ -71,6 +71,9 @@ pub enum Error {
   /// A catalog model failure.
   #[error(transparent)]
   Catalog(#[from] anydb_catalog::Error),
+  /// A core datum or array encoding failure.
+  #[error(transparent)]
+  Base(#[from] anydb_base::Error),
 }
 
 impl Error {
@@ -91,6 +94,7 @@ impl Error {
       Self::Gen(err) => err.sqlstate(),
       Self::PgGen(err) => err.sqlstate(),
       Self::Catalog(err) => err.sqlstate(),
+      Self::Base(err) => err.sqlstate(),
     }
   }
 }

@@ -38,7 +38,7 @@ pub fn explain(
   scan: Option<&ScanExplain>,
 ) -> Result<String> {
   option.validate()?;
-  let root = resolve_root(plan);
+  let root = resolve_root(plan)?;
   let view = View {
     plan,
     option,
@@ -55,10 +55,11 @@ pub fn explain(
 }
 
 /// Skips the `EXPLAIN` wrapper node.
-fn resolve_root(plan: &PlanRef) -> PlanId {
+fn resolve_root(plan: &PlanRef) -> Result<PlanId> {
   match plan.node(plan.root) {
-    Some(PlanNode::Explain(node)) => node.input,
-    _ => plan.root,
+    Some(PlanNode::Explain(node)) => Ok(node.input),
+    Some(_) => Ok(plan.root),
+    None => Err(Error::InvalidPlanNode { id: plan.root.0 }),
   }
 }
 

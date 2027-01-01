@@ -8,6 +8,7 @@ use anydb_expr::{ExprId, ExprNode};
 use anydb_index::{ExprPlan, compile_expr};
 
 use super::*;
+use crate::{CorruptIndexMetaError, Error, Result};
 
 /// Maps active table column positions to column identifiers.
 fn active_col_li(meta: &TableMeta) -> Vec<ColId> {
@@ -19,8 +20,37 @@ fn active_col_li(meta: &TableMeta) -> Vec<ColId> {
     .collect()
 }
 
-pub(super) fn compile_index_expr(raw: &[u8], meta: &TableMeta) -> Option<ExprPlan> {
-  compile_expr(raw, active_col_li(meta)).ok()
+pub(super) fn compile_index_expr(
+  index: &IndexMeta,
+  raw: &[u8],
+  meta: &TableMeta,
+) -> Result<ExprPlan> {
+  compile_expr(raw, active_col_li(meta)).map_err(|err| {
+    Error::CorruptIndexMeta(Box::new(CorruptIndexMetaError {
+      index: Box::from(index.name.as_str()),
+      reason: Box::from(err.to_string()),
+    }))
+  })
+}
+
+/// Whether `index` expression key structurally equals `expr`, propagating
+/// corrupt index expression metadata as [`Error::CorruptIndexMeta`].
+pub fn try_index_expression_matches(
+  index: &IndexMeta,
+  table: &TableMeta,
+  expr: &ExprProbe<'_>,
+) -> Result<bool> {
+  let Some(raw) = index.expr_raw.as_deref() else {
+    return Ok(false);
+  };
+  let plan = compile_index_expr(index, raw, table)?;
+  Ok(expr_equal(
+    &PlanExprView { plan: &plan },
+    plan.root(),
+    expr,
+    expr.root,
+    0,
+  ))
 }
 
 /// Whether `index` expression key structurally equals `expr`.
@@ -29,19 +59,7 @@ pub fn index_expression_matches(
   table: &TableMeta,
   expr: &ExprProbe<'_>,
 ) -> bool {
-  let Some(raw) = index.expr_raw.as_deref() else {
-    return false;
-  };
-  let Some(plan) = compile_index_expr(raw, table) else {
-    return false;
-  };
-  expr_equal(
-    &PlanExprView { plan: &plan },
-    plan.root(),
-    expr,
-    expr.root,
-    0,
-  )
+  matches!(try_index_expression_matches(index, table, expr), Ok(true))
 }
 
 pub(super) trait ExprSource {

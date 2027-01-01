@@ -382,12 +382,13 @@ impl WalWriter {
     fs.write_atomic(dst_path, &tmp_name, bytes, sync_policy)
       .await?;
     if sync_policy != SyncPolicy::Buffered {
-      self.witness_files[slot] = OpenOpt::new(hio::current_driver())
+      let reopened = OpenOpt::new(hio::current_driver())
         .read(true)
         .write(true)
         .open(dst_path)
         .await
-        .ok();
+        .map_err(map_io)?;
+      self.witness_files[slot] = Some(reopened);
       self.witness_dir_synced[slot] = true;
     }
     Ok(())

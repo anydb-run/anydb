@@ -1,7 +1,13 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::{
+  cell::Cell,
+  net::{IpAddr, Ipv4Addr, SocketAddr},
+};
 
+use anydb_cluster_consensus::{
+  DriverErr as ConsensusDriverErr, DurableLog, SnapPayloadReader, SnapPayloadStore, SnapSpoolStore,
+};
 use anydb_mock_cluster::{
-  MemConsensusCluster, MemConsensusDriver, MemLeaseAuthority, MemTopoRouter,
+  CrashableMemLog, MemConsensusCluster, MemConsensusDriver, MemLeaseAuthority, MemTopoRouter,
   conformance::{self, ConsensusTestCtrl, LeaseTestCtrl},
   topo_conformance::{self, TopoRouteCase},
 };
@@ -14,6 +20,7 @@ use anydb_spi_type::{
   DeadlineMs, Epoch, Locality, NetClass, NodeEndpointSet, NodeId, PlaneMask, ShardId, TopoVer,
 };
 use hio_test_support::block_on_once as poll_ready;
+use quepaxa_io::{PersistRecord, Slot as QSlot, SnapshotMeta, crc32};
 
 fn ep(last_octet: u8, port: u16) -> NodeEndpointSet {
   let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last_octet)), port);
@@ -592,4 +599,85 @@ fn r2l3_05_asymmetric_edge_links_do_not_starve_valid_quorum_clique() {
   assert_eq!(r3.committed_slot(), None);
   assert_eq!(r4.committed_slot(), None);
   assert_eq!(r5.committed_slot(), None);
+}
+
+fn spool_external_snapshot(
+  log: &mut CrashableMemLog,
+  through_slot: u64,
+  payload: &[u8],
+) -> SnapshotMeta {
+  let spool = log.snap_spool();
+  let mut file = poll_ready(spool.create_spool(payload.len())).unwrap();
+  poll_ready(spool.write_chunk(&mut file, payload.to_vec())).unwrap();
+  let reader = spool.open_reader(file).unwrap();
+  let meta = SnapshotMeta {
+    through_slot: QSlot(through_slot),
+    total_bytes: payload.len() as u64,
+    crc32: crc32(payload),
+    voter_cfg: None,
+    pending_cfg: None,
+    origin_watermarks: Vec::new(),
+  };
+  let records = [PersistRecord::SnapshotMeta(meta.clone())];
+  let cleanup_errs = Cell::new(0);
+  poll_ready(log.replace_checkpoint_spooled(&records, reader, &cleanup_errs)).unwrap();
+  assert_eq!(cleanup_errs.get(), 0);
+  meta
+}
+
+#[test]
+fn mem_snap_store_prunes_obsolete_and_preserves_kept_or_pinned_epochs() {
+  let mut log = CrashableMemLog::new();
+  poll_ready(log.load()).unwrap();
+
+  let p1 = b"snap-epoch-1".to_vec();
+  let p2 = b"snap-epoch-2".to_vec();
+  let p3 = b"snap-epoch-3".to_vec();
+  let m1 = spool_external_snapshot(&mut log, 1, &p1);
+  let _m2 = spool_external_snapshot(&mut log, 2, &p2);
+  let m3 = spool_external_snapshot(&mut log, 3, &p3);
+  assert_eq!(DurableLog::epoch(&log), 3);
+
+  let store = log.snap_store();
+  poll_ready(store.prune_snapshots(Some(3), &[1])).unwrap();
+
+  assert_eq!(
+    poll_ready(store.read_snapshot_async(1, &m1))
+      .unwrap()
+      .state_byte,
+    p1
+  );
+  assert!(matches!(
+    poll_ready(store.open_reader(2)),
+    Err(ConsensusDriverErr::CorruptSnapshot)
+  ));
+  assert_eq!(
+    poll_ready(store.read_snapshot_async(3, &m3))
+      .unwrap()
+      .state_byte,
+    p3
+  );
+
+  poll_ready(store.prune_snapshots(None, &[])).unwrap();
+  assert!(matches!(
+    poll_ready(store.open_reader(1)),
+    Err(ConsensusDriverErr::CorruptSnapshot)
+  ));
+  assert!(matches!(
+    poll_ready(store.open_reader(3)),
+    Err(ConsensusDriverErr::CorruptSnapshot)
+  ));
+
+  let p4 = b"snap-epoch-4".to_vec();
+  let _m4 = spool_external_snapshot(&mut log, 4, &p4);
+  poll_ready(log.replace_checkpoint(&[PersistRecord::Seq { next_seq: 1 }])).unwrap();
+  let r4 = poll_ready(store.open_reader(4)).unwrap();
+  poll_ready(r4.close());
+
+  let mut rebooted = log.reboot();
+  poll_ready(rebooted.load()).unwrap();
+  assert!(matches!(
+    poll_ready(store.open_reader(4)),
+    Err(ConsensusDriverErr::CorruptSnapshot)
+  ));
 }

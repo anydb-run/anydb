@@ -10,7 +10,7 @@ use crate::{
   kv::TxnMutation,
   ops::{
     GRANULARITY_META_EXTRA, SubjectScope, TxnBatchMap, decode_rollup_pair, month_keys_for_range,
-    org_space_from_rollups, push_org_space_mutations, settle_space_months,
+    push_org_space_mutations, settle_space_months, try_org_space_from_rollups,
   },
   summary::{DbSummary, OrgSpaceSummary},
 };
@@ -220,7 +220,7 @@ pub(super) fn decode_ancestor_spaces(
 ) -> Result<Vec<(u64, OrgSpaceSummary)>> {
   let mut out = Vec::with_capacity(pairs.len());
   for (ancestor_id, pair) in pairs {
-    let space = decode_rollup_pair(fetched, pair, org_space_from_rollups)?.unwrap_or_default();
+    let space = decode_rollup_pair(fetched, pair, try_org_space_from_rollups)?.unwrap_or_default();
     out.push((*ancestor_id, space));
   }
   Ok(out)

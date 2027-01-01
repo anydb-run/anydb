@@ -646,8 +646,16 @@ fn config_hardening_rdata_strictness_and_cname_cycle_bounds() {
     "max_udp_payload: 65535\n",
     "cache_max_byte: 0\n",
     "cache_max_byte: 512\n",
+    "soa_mname:\n",
     "soa_mname: \"\"\n",
+    "soa_mname: host_master.example.com\n",
+    "soa_mname: -bad.example\n",
+    "soa_mname: *.bad.example\n",
+    "soa_rname:\n",
+    "soa_rname: \"\"\n",
     "soa_rname: bad..name\n",
+    "soa_rname: -bad.example\n",
+    "soa_rname: *.bad.example\n",
     "soa_minimum: 2147483648\n",
     "root_base: \"\"\n",
     "root_base: \" . \"\n",
@@ -659,10 +667,17 @@ fn config_hardening_rdata_strictness_and_cname_cycle_bounds() {
     );
   }
 
-  let normalized =
-    parse_dns_config("listen_addr: 127.0.0.1:5353\nroot_base:\n  >   My-Base.Example.  \n")
-      .expect("normalized config");
+  let normalized = parse_dns_config(
+    "listen_addr: 127.0.0.1:5353\nsoa_mname:   NS1.Example.COM.  \nsoa_rname: Host-Master.Example.ORG.\nroot_base:\n  >   My-Base.Example.  \n",
+  )
+  .expect("normalized config");
+  assert_eq!(normalized.soa.mname, "ns1.example.com");
+  assert_eq!(normalized.soa.rname, "host-master.example.org");
   assert_eq!(normalized.root_base.as_deref(), Some("my-base.example"));
+
+  let underscore_rname =
+    parse_dns_config("soa_rname: host_master.example.com\n").expect("underscore rname config");
+  assert_eq!(underscore_rname.soa.rname, "host_master.example.com");
 
   for (rtype, wire) in [
     (2_u16, vec![3, b'n', b's', b'1', 0, 99]),

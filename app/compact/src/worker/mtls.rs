@@ -24,6 +24,8 @@ use hio_rpc::{
 #[cfg(feature = "quic-mtls")]
 use hio_sync::AbortSource;
 use ihash::IBuildHasher;
+#[cfg(feature = "quic-mtls")]
+use log::warn;
 use mapped_cidr::classify_ip;
 
 use super::WorkerErr;
@@ -262,7 +264,9 @@ impl CompactTransportPool {
     let abort_tok = abort.token();
     let exited_run = Rc::clone(&exited);
     let task = spawn_local(async move {
-      let _ = ep_run.run_with_abort(&abort_tok).await;
+      if let Err(err) = ep_run.run_with_abort(&abort_tok).await {
+        warn!("mTLS client endpoint {bind_addr} exited with error: {err}");
+      }
       exited_run.set(true);
       ep_run.begin_drain();
     });

@@ -247,7 +247,9 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
   }
 
   async fn abort_simple_stream(&mut self) {
-    self.reap_simple_stream().await;
+    if let Err(err) = self.reap_simple_stream().await {
+      log::warn!("abort simple stream cleanup failed: {err:?}");
+    }
   }
 
   async fn begin_simple_batch(
@@ -549,7 +551,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
       && !self.txn.explicit
       && self.txn.state == TransactionStatus::Idle
     {
-      pinned(|| self.discard_idle_txn(budget)).await;
+      pinned(|| self.discard_idle_txn(budget)).await?;
     }
     Ok(())
   }
@@ -564,7 +566,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
         let budget = stream.budget;
         drop(stream);
         if !explicit && !self.txn.explicit && self.txn.state == TransactionStatus::Idle {
-          pinned(|| self.discard_idle_txn(budget)).await;
+          pinned(|| self.discard_idle_txn(budget)).await?;
         }
       }
     }

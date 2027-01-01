@@ -54,8 +54,11 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         } else {
           let start = self.plan.mark_expr_ref();
           for row in row_li {
-            for expr in row {
+            for (col_id, expr) in target_col_li.iter().zip(row.iter()) {
               let id = self.lower_expr(expr, &Scope::default())?.0;
+              if let Some(col) = table.meta.column(*col_id) {
+                self.constrain_param_expr(id, col.pg_type)?;
+              }
               self.plan.push_expr_ref(id)?;
             }
           }
@@ -225,14 +228,14 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           depth: 0,
         })?;
         let meta_li = self.sequence_meta_li(&call_li);
-        self.plan.push_sequence(
+        self.plan.try_push_sequence(
           carrier,
           SequencePlan {
             input: base,
             call_li: call_li.clone(),
             meta_li,
           },
-        );
+        )?;
         self.seq_slot = Some(SequenceSlot {
           base: 0,
           call_li,
@@ -278,7 +281,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     let (returning_li, out_li) =
       self.bind_returning(&table, alias.clone(), &update.returning_li)?;
     self.check_returning_into(update.returning_li.len(), &update.returning_into_li)?;
-    let scope = self.scope_of_table(&table, alias);
+    let scope = self.scope_of_table(&table, alias)?;
     let oracle = is_oracle::<D>();
     let base = scope.width();
     let (where_clause, rownum_limit) = if oracle {
@@ -315,14 +318,10 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     let assign_start = self.plan.mark_assignment();
     for assignment in &update.set_li {
       let name = fold::<D>(&assignment.target);
+      let col = shared::column_by_name(&table, &name, D::COLUMN_CASE_SENSITIVE)?;
       let (value, _) = self.lower_expr(&assignment.value, &scope)?;
-      push_assignment(
-        &mut self.plan,
-        &table,
-        &name,
-        value,
-        D::COLUMN_CASE_SENSITIVE,
-      )?;
+      self.constrain_param_expr(value, col.pg_type)?;
+      shared::push_assignment_col(&mut self.plan, col.col_id, value)?;
     }
     let assignment_li = self.plan.assignment_range_tail(assign_start)?;
     let filter = match &where_clause {
@@ -346,10 +345,10 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     if !call_li.is_empty() {
       self
         .plan
-        .push_dml_sequence(node, DmlSequencePlan { base, call_li });
+        .try_push_dml_sequence(node, DmlSequencePlan { base, call_li })?;
     }
     if let Some(limit) = rownum_limit {
-      self.plan.push_dml_rownum_limit(node, limit);
+      self.plan.try_push_dml_rownum_limit(node, limit)?;
     }
     Ok(SelectOut {
       plan: node,
@@ -369,7 +368,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     let (returning_li, out_li) =
       self.bind_returning(&table, alias.clone(), &delete.returning_li)?;
     self.check_returning_into(delete.returning_li.len(), &delete.returning_into_li)?;
-    let scope = self.scope_of_table(&table, alias);
+    let scope = self.scope_of_table(&table, alias)?;
     let oracle = is_oracle::<D>();
     let base = scope.width();
     let (where_clause, rownum_limit) = if oracle {
@@ -418,10 +417,10 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     if !call_li.is_empty() {
       self
         .plan
-        .push_dml_sequence(node, DmlSequencePlan { base, call_li });
+        .try_push_dml_sequence(node, DmlSequencePlan { base, call_li })?;
     }
     if let Some(limit) = rownum_limit {
-      self.plan.push_dml_rownum_limit(node, limit);
+      self.plan.try_push_dml_rownum_limit(node, limit)?;
     }
     Ok(SelectOut {
       plan: node,
@@ -435,7 +434,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     }
     let table = self.resolve_base_table(&merge.target.name)?;
     let alias = alias_of::<D>(merge.target.alias.as_ref(), &table);
-    let target_scope = self.scope_of_table(&table, alias.clone());
+    let target_scope = self.scope_of_table(&table, alias.clone())?;
     let source_item = match &merge.source {
       MergeSource::Table(TableRef { name, alias }) => FromItem::Table {
         name: name.clone(),
@@ -515,17 +514,17 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       if let Some(expr) = delete_where {
         let index =
           u32::try_from(index).map_err(|_| Error::Internal("MERGE arm count exceeds u32"))?;
-        self.plan.push_merge_delete_where(node, index, expr);
+        self.plan.try_push_merge_delete_where(node, index, expr)?;
       }
     }
     if !call_li.is_empty() {
-      self.plan.push_dml_sequence(
+      self.plan.try_push_dml_sequence(
         node,
         DmlSequencePlan {
           base: combined.width(),
           call_li,
         },
-      );
+      )?;
     }
     Ok(SelectOut {
       plan: node,
@@ -633,7 +632,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     if returning_li.is_empty() {
       return Ok((0..0, Vec::new()));
     }
-    let scope = self.scope_of_table(table, alias);
+    let scope = self.scope_of_table(table, alias)?;
     let (project_li, out_li) = self.bind_target_li(returning_li, &scope)?;
     let start = self.plan.mark_project_item();
     for item in project_li {

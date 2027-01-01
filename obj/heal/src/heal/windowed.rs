@@ -11,8 +11,8 @@ use anydb_spi_obj::{
 };
 use crc32c_simd::Crc32cHasher;
 use stream::{
-  PauseResume, StageAbortCtx, abort_or_save_stage, finish_unrecoverable_stage,
-  reconstruct_shard_window, save_resume_on_pause,
+  PauseResume, StageAbortCtx, abort_or_save_stage, combine_stage_err, finish_unrecoverable_stage,
+  reconstruct_shard_window, save_resume_on_pause, save_resume_or_combine,
 };
 use verify::{
   AmbiguousResolveCtx, WindowCheck, WindowCheckOpt, resolve_ambiguous_with_crc,
@@ -494,22 +494,24 @@ impl BitrotHealer {
       && budget.max_byte_per_pass() > 0
       && budget.max_byte_per_pass() < min_unit
     {
-      let _ = save_resume_on_pause(
-        req,
-        PauseResume {
-          seq: next_seq,
-          scan_off: off,
-          cur_bad: &observed_bad,
-          prev_bad: &bad_snapshot,
-          offline_mask: &offline_mask,
-          scan_crc_state: post_scan_crc_state,
-        },
-      )
-      .await;
-      return Err(HealErr::BudgetExceeded {
-        limit: budget.max_byte_per_pass(),
-        actual: min_unit,
-      });
+      return Err(
+        save_resume_or_combine(
+          req,
+          HealErr::BudgetExceeded {
+            limit: budget.max_byte_per_pass(),
+            actual: min_unit,
+          },
+          PauseResume {
+            seq: next_seq,
+            scan_off: off,
+            cur_bad: &observed_bad,
+            prev_bad: &bad_snapshot,
+            offline_mask: &offline_mask,
+            scan_crc_state: post_scan_crc_state,
+          },
+        )
+        .await,
+      );
     }
 
     let rebuild_alg = src_checksum_alg.unwrap_or_default();
@@ -550,21 +552,22 @@ impl BitrotHealer {
         merge_bad(&mut observed_bad, &bad_set.borrow());
         if let Err(err) = res {
           let cur_bad = bad_set.borrow().clone();
-          abort_or_save_stage(
-            self,
-            req,
-            &err,
-            PauseResume {
-              seq: next_seq,
-              scan_off: off,
-              cur_bad: &cur_bad,
-              prev_bad: &bad_snapshot,
-              offline_mask: &offline_mask,
-              scan_crc_state: post_scan_crc_state,
-            },
-          )
-          .await;
-          return Err(err);
+          return Err(
+            abort_or_save_stage(
+              self,
+              req,
+              err,
+              PauseResume {
+                seq: next_seq,
+                scan_off: off,
+                cur_bad: &cur_bad,
+                prev_bad: &bad_snapshot,
+                offline_mask: &offline_mask,
+                scan_crc_state: post_scan_crc_state,
+              },
+            )
+            .await,
+          );
         }
         let del_res = delete_staged_parts(drive_li, &offline_mask, staged_parts).await;
         stage_cleanup_err = stage_cleanup_err.or(del_res.err());
@@ -613,44 +616,52 @@ impl BitrotHealer {
             Ok(c) => c,
             Err(err) => {
               let cur_bad = bad_set.borrow().clone();
-              abort_or_save_stage(
-                self,
-                req,
-                &err,
-                PauseResume {
-                  seq: next_seq,
-                  scan_off: off,
-                  cur_bad: &cur_bad,
-                  prev_bad: &bad_snapshot,
-                  offline_mask: &offline_mask,
-                  scan_crc_state: post_scan_crc_state,
-                },
-              )
-              .await;
-              return Err(err);
+              return Err(
+                abort_or_save_stage(
+                  self,
+                  req,
+                  err,
+                  PauseResume {
+                    seq: next_seq,
+                    scan_off: off,
+                    cur_bad: &cur_bad,
+                    prev_bad: &bad_snapshot,
+                    offline_mask: &offline_mask,
+                    scan_crc_state: post_scan_crc_state,
+                  },
+                )
+                .await,
+              );
             }
           };
           let cur_bad = bad_set.borrow().clone();
           match self.check_extent_live().await {
             Ok(true) => {}
             Ok(false) => {
-              let _ = purge_obj_stage(drive_li, &offline_mask, generation, &key_li[0]).await;
-              return Err(HealErr::Obj("extent no longer live".into()));
+              let live_err = HealErr::Obj("extent no longer live".into());
+              return Err(
+                match purge_obj_stage(drive_li, &offline_mask, generation, &key_li[0]).await {
+                  Ok(()) => live_err,
+                  Err(purge_err) => combine_stage_err(live_err, "stage purge failed", purge_err),
+                },
+              );
             }
             Err(err) => {
-              let _ = save_resume_on_pause(
-                req,
-                PauseResume {
-                  seq: next_seq,
-                  scan_off: off,
-                  cur_bad: &cur_bad,
-                  prev_bad: &bad_snapshot,
-                  offline_mask: &offline_mask,
-                  scan_crc_state: post_scan_crc_state,
-                },
-              )
-              .await;
-              return Err(err);
+              return Err(
+                save_resume_or_combine(
+                  req,
+                  err,
+                  PauseResume {
+                    seq: next_seq,
+                    scan_off: off,
+                    cur_bad: &cur_bad,
+                    prev_bad: &bad_snapshot,
+                    offline_mask: &offline_mask,
+                    scan_crc_state: post_scan_crc_state,
+                  },
+                )
+                .await,
+              );
             }
           }
           let key = stage_key(req.generation, target_idx, &req.shard_key_li[0], cur_off)?;
@@ -667,21 +678,22 @@ impl BitrotHealer {
           {
             Ok(used_spare) => preferred_spare = Some(used_spare),
             Err(err) => {
-              abort_or_save_stage(
-                self,
-                req,
-                &err,
-                PauseResume {
-                  seq: next_seq,
-                  scan_off: off,
-                  cur_bad: &cur_bad,
-                  prev_bad: &bad_snapshot,
-                  offline_mask: &offline_mask,
-                  scan_crc_state: post_scan_crc_state,
-                },
-              )
-              .await;
-              return Err(err);
+              return Err(
+                abort_or_save_stage(
+                  self,
+                  req,
+                  err,
+                  PauseResume {
+                    seq: next_seq,
+                    scan_off: off,
+                    cur_bad: &cur_bad,
+                    prev_bad: &bad_snapshot,
+                    offline_mask: &offline_mask,
+                    scan_crc_state: post_scan_crc_state,
+                  },
+                )
+                .await,
+              );
             }
           }
           cur_off = cur_off.saturating_add(win_len);

@@ -491,3 +491,78 @@ fn numeric_array_budget_preserves_nulls_scale_and_low_weights() {
       .is_null(0)
   );
 }
+
+#[test]
+fn array_decode_verifies_element_type_and_reuses_decode_buf() {
+  use anydb_base::SqlArray;
+  use uuid::Uuid;
+
+  let text_arr = SqlArray::from_text_slice(&["a", "b"]).unwrap();
+  let mut text_bin = Vec::new();
+  encode_datum_binary(Datum::Array(text_arr.as_ref()), &mut text_bin).unwrap();
+
+  let mut buf = DecodeBuf::new();
+  assert!(matches!(
+    buf.decode_binary(SqlType::Int4Array, &text_bin),
+    Err(ProtoError::BadValue("array element type"))
+  ));
+
+  let u1 = Uuid::from_bytes([1; 16]);
+  let u2 = Uuid::from_bytes([2; 16]);
+  let uuid_arr =
+    SqlArray::from_owned_slice(SqlType::Uuid, &[OwnedDatum::Uuid(u1), OwnedDatum::Uuid(u2)])
+      .unwrap();
+  let mut uuid_bin = Vec::new();
+  encode_datum_binary(Datum::Array(uuid_arr.as_ref()), &mut uuid_bin).unwrap();
+  let mut uuid_txt = Vec::new();
+  encode_datum_text(Datum::Array(uuid_arr.as_ref()), &mut uuid_txt).unwrap();
+
+  for _ in 0..3 {
+    assert_eq!(
+      buf.decode_binary(SqlType::UuidArray, &uuid_bin).unwrap(),
+      Datum::Array(uuid_arr.as_ref())
+    );
+    assert_eq!(
+      buf.decode_text(SqlType::UuidArray, &uuid_txt).unwrap(),
+      Datum::Array(uuid_arr.as_ref())
+    );
+  }
+}
+
+#[test]
+fn corrupt_packed_array_element_fails_closed_on_binary_and_text_encode() {
+  use anydb_base::SqlArrayBuilder;
+  use anydb_pg_proto::write_pg_array_binary_oid;
+
+  // Non-canonical varint (`0x80, 0x00`) inside a packed Bit array makes `get_owned` return `None`.
+  let mut builder = SqlArrayBuilder::with_dim_li(SqlType::Bit, &[1], &[1], false, 2).unwrap();
+  builder.push_varlen_bytes(&[0x80, 0x00]).unwrap();
+  let bad_bit_arr = builder.finish().unwrap();
+
+  let mut out = Vec::from(b"prefix".as_slice());
+  assert!(matches!(
+    write_pg_array_binary_oid(
+      bad_bit_arr.as_ref(),
+      OidMap::oid(SqlType::Bit).get(),
+      &mut out
+    ),
+    Err(ProtoError::BadValue("array element"))
+  ));
+  assert_eq!(out, b"prefix");
+
+  // Invalid UTF-8 in TsVector array fails closed in typed array text encoding too.
+  let mut ts_builder =
+    SqlArrayBuilder::with_dim_li(SqlType::TsVector, &[1], &[1], false, 2).unwrap();
+  ts_builder.push_varlen_bytes(&[0xff, 0xff]).unwrap();
+  let bad_ts_arr = ts_builder.finish().unwrap();
+  assert!(matches!(
+    encode_datum_typed(
+      SqlType::AnyArray,
+      Datum::Array(bad_ts_arr.as_ref()),
+      FormatCode::Text,
+      &mut out,
+    ),
+    Err(ProtoError::BadValue("array element"))
+  ));
+  assert_eq!(out, b"prefix");
+}

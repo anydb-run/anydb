@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use flat_ht::FlatGroupTable;
 use ihash::{HashMap, HashSet};
 
+use crate::{Error, Result};
+
 /// Delta arithmetic required by [`BoundedDeltaTable`] and [`HourlyDeltaTable`].
 pub(crate) trait UsageDelta: Copy + Default {
   /// Whether every counter is zero.
@@ -223,6 +225,7 @@ pub(crate) struct HourlyDeltaTable<K, D> {
   pending: BTreeMap<u64, HashMap<K, D>>,
   dirty: HashSet<K>,
   dirty_li: Vec<K>,
+  zero_dirty: HashSet<K>,
   pending_cnt: usize,
   high_water_cap: usize,
   rotate_cap: usize,
@@ -239,6 +242,7 @@ impl<K, D> HourlyDeltaTable<K, D> {
       pending: BTreeMap::new(),
       dirty: HashSet::default(),
       dirty_li: Vec::new(),
+      zero_dirty: HashSet::default(),
       pending_cnt: 0,
       high_water_cap: high,
       rotate_cap: rotate,
@@ -257,21 +261,22 @@ impl<K: HourKey, D: UsageDelta> HourlyDeltaTable<K, D> {
     }
     let hour = key.hour();
     let base_cnt = self.pending_cnt;
-    let (accepted, next_cnt) = {
+    let (accepted, next_cnt, zeroed) = {
       let bucket = self.pending.entry(hour).or_default();
       if let Some(entry) = bucket.get_mut(&key) {
         entry.add(delta);
         let mut cnt = base_cnt;
-        if entry.is_zero() {
+        let zeroed = entry.is_zero();
+        if zeroed {
           bucket.remove(&key);
           cnt = cnt.saturating_sub(1);
         }
-        (true, cnt)
+        (true, cnt, zeroed)
       } else if base_cnt < self.hard_cap {
         bucket.insert(key, delta);
-        (true, base_cnt.saturating_add(1))
+        (true, base_cnt.saturating_add(1), false)
       } else {
-        (false, base_cnt)
+        (false, base_cnt, false)
       }
     };
     self.pending_cnt = next_cnt;
@@ -282,8 +287,15 @@ impl<K: HourKey, D: UsageDelta> HourlyDeltaTable<K, D> {
     {
       self.pending.remove(&hour);
     }
-    if accepted && self.dirty.insert(key) {
-      self.dirty_li.push(key);
+    if accepted {
+      if zeroed {
+        self.zero_dirty.insert(key);
+      } else {
+        self.zero_dirty.remove(&key);
+      }
+      if self.dirty.insert(key) {
+        self.dirty_li.push(key);
+      }
     }
     accepted
   }
@@ -359,18 +371,25 @@ impl<K: HourKey, D: UsageDelta> HourlyDeltaTable<K, D> {
   }
 
   /// Snapshots every dirty bucket in insertion order without clearing dirty tracking.
-  pub(crate) fn snapshot_dirty_li(&self) -> Vec<(K, D)> {
-    self
-      .dirty_li
-      .iter()
-      .map(|&key| (key, self.get(key).unwrap_or_default()))
-      .collect()
+  pub(crate) fn snapshot_dirty_li(&self) -> Result<Vec<(K, D)>> {
+    let mut out = Vec::with_capacity(self.dirty_li.len());
+    for &key in &self.dirty_li {
+      if let Some(delta) = self.get(key) {
+        out.push((key, delta));
+      } else if self.zero_dirty.contains(&key) {
+        out.push((key, D::default()));
+      } else {
+        return Err(Error::CorruptValue);
+      }
+    }
+    Ok(out)
   }
 
   /// Clears persisted dirty keys after a durable write succeeds.
   pub(crate) fn clear_dirty_li(&mut self, written_li: &[(K, D)]) {
     for (key, _) in written_li {
       self.dirty.remove(key);
+      self.zero_dirty.remove(key);
     }
     let dirty = &self.dirty;
     self.dirty_li.retain(|key| dirty.contains(key));
@@ -385,6 +404,7 @@ impl<K: HourKey, D: UsageDelta> HourlyDeltaTable<K, D> {
     self.pending_cnt = 0;
     self.dirty_li.clear();
     self.dirty_li.shrink_to_fit();
+    self.zero_dirty.clear();
     true
   }
 

@@ -15,7 +15,6 @@ pub(super) struct ReclaimTrackDriver {
   pub(super) rename_cnt: Cell<usize>,
   pub(super) sync_dir_cnt: Cell<usize>,
   pub(super) sync_data_cnt: Cell<usize>,
-  pub(super) set_len_cnt: Cell<usize>,
   pub(super) fail_write_on: Cell<usize>,
   pub(super) fail_sync_on: Cell<usize>,
 }
@@ -31,7 +30,6 @@ impl ReclaimTrackDriver {
       rename_cnt: Cell::new(0),
       sync_dir_cnt: Cell::new(0),
       sync_data_cnt: Cell::new(0),
-      set_len_cnt: Cell::new(0),
       fail_write_on: Cell::new(0),
       fail_sync_on: Cell::new(0),
     }))
@@ -43,7 +41,6 @@ impl ReclaimTrackDriver {
     self.rename_cnt.set(0);
     self.sync_dir_cnt.set(0);
     self.sync_data_cnt.set(0);
-    self.set_len_cnt.set(0);
     self.fail_write_on.set(0);
     self.fail_sync_on.set(0);
   }
@@ -129,7 +126,6 @@ impl FsDriver for ReclaimTrackDriver {
   }
 
   async fn file_set_len(&self, file: &MockFile, len: u64) -> IoResult<()> {
-    self.set_len_cnt.set(self.set_len_cnt.get() + 1);
     self.inner.file_set_len(file, len).await
   }
 

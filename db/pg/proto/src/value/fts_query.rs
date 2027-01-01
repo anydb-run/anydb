@@ -461,9 +461,10 @@ pub(crate) fn decode_tsquery_binary(raw: &[u8], out: &mut Vec<u8>) -> Result<()>
   out.clear();
   if cnt == 0 {
     r.finish()?;
-    *out = TsQuery::parse("")
+    let encoded = TsQuery::parse("")
       .map_err(|_| ProtoError::BadValue("tsquery"))?
       .encode();
+    out.extend_from_slice(&encoded);
     return Ok(());
   }
   if cnt > MAX_QUERY_NODE || cnt > r.remaining() / 2 {

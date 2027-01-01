@@ -2,10 +2,9 @@
 
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
-  AssignStmt, DeclareStmt, Diagnostic, ExceptionWhen, ExecuteStmt, HostOp, IfBranch, IfStmt,
-  LogicalOp, LoopStmt, RaiseFormat, RaiseLevel, RaiseOption, RaiseStmt, ReturnNextStmt,
-  ReturnQueryStmt, RoutineBlock, RoutineExpr, RoutineStmt, SqlClass, SqlSource, SqlState,
-  TriggerImage, TruthValue,
+  AssignStmt, DeclareStmt, ExceptionWhen, ExecuteStmt, HostOp, IfBranch, IfStmt, LogicalOp,
+  LoopStmt, ReturnNextStmt, ReturnQueryStmt, RoutineBlock, RoutineExpr, RoutineStmt, SqlClass,
+  SqlSource, SqlState, TriggerImage, TruthValue,
 };
 use hipstr::LocalHipStr;
 
@@ -15,15 +14,11 @@ use super::{
   equal_expr,
   expr::{StagedExpr, host_expr},
   for_loop::{ForQuerySpec, ForRangeSpec},
-  raise::{map_errcode, static_raise_message},
   raise_diag,
   scope::Ty,
 };
 use crate::{
-  ast::{
-    CaseBranch, ExprAst, ExprKind, FunctionKind, QueryAst, RaiseAst, RaiseLevel as AstRaiseLevel,
-    RaiseOption as AstRaiseOption, Stmt, Target,
-  },
+  ast::{CaseBranch, ExprAst, ExprKind, FunctionKind, QueryAst, Stmt, Target},
   error::{Error, Result, condition_sqlstate},
   parse::infer_dynamic_out_col_li,
 };
@@ -574,126 +569,6 @@ impl Compiler {
     }
   }
 
-  fn lower_raise(
-    &mut self,
-    raise: &RaiseAst,
-    body: &mut Vec<RoutineStmt>,
-    temp_li: &mut Vec<DeclareStmt>,
-  ) -> Result<()> {
-    if let Some(sqlstate) = &raise.sqlstate
-      && (sqlstate.len() != 5 || !sqlstate.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-    {
-      return Err(Error::InvalidParam(format!(
-        "invalid SQLSTATE \"{sqlstate}\""
-      )));
-    }
-    if raise.rethrow {
-      body.push(RoutineStmt::Rethrow);
-      return Ok(());
-    }
-    let level = raise_level(raise.level);
-    let using_li = self.lower_raise_option_li(raise, body, temp_li)?;
-    if raise.level == AstRaiseLevel::Exception {
-      if let Some(message) = static_raise_message(&raise.format, &raise.arg_li) {
-        let sqlstate = raise
-          .sqlstate
-          .clone()
-          .map_or(Ok(SqlState::RAISE_EXCEPTION), |code| {
-            SqlState::new(&code)
-              .ok_or_else(|| Error::InvalidParam(format!("invalid SQLSTATE \"{code}\"")))
-          })?;
-        let context = format!("PL/pgSQL function {}", self.display_name());
-        let condition = Diagnostic::new(sqlstate, message).with_context(context);
-        body.push(RoutineStmt::Raise(Box::new(RaiseStmt {
-          level,
-          format: RaiseFormat::Condition,
-          condition: Some(condition),
-          message: None,
-          arg_li: Vec::new(),
-          using_li,
-        })));
-        return Ok(());
-      }
-      // A runtime format cannot be folded, so expand it through the host
-      // adapter and keep the condition's context line.
-      let format_expr = match &raise.format {
-        Some(format) => self.lower_expr(format, body, temp_li)?,
-        None => RoutineExpr::Constant(OwnedDatum::Text(LocalHipStr::from("raised condition"))),
-      };
-      let mut marker_arg_li = Vec::with_capacity(raise.arg_li.len().saturating_add(1));
-      marker_arg_li.push(format_expr);
-      marker_arg_li.extend(self.lower_expr_li(&raise.arg_li, body, temp_li)?);
-      let message = host_expr(HostOp::Format, marker_arg_li);
-      let sqlstate = raise
-        .sqlstate
-        .clone()
-        .map_or(Ok(SqlState::RAISE_EXCEPTION), |code| {
-          SqlState::new(&code)
-            .ok_or_else(|| Error::InvalidParam(format!("invalid SQLSTATE \"{code}\"")))
-        })?;
-      let context = format!("PL/pgSQL function {}", self.display_name());
-      let condition = Diagnostic::new(sqlstate, "raised condition").with_context(context);
-      let mut using_li = using_li;
-      // `USING MESSAGE` still wins because it is applied after this entry.
-      using_li.insert(0, (RaiseOption::Message, message));
-      body.push(RoutineStmt::Raise(Box::new(RaiseStmt {
-        level,
-        format: RaiseFormat::Condition,
-        condition: Some(condition),
-        message: None,
-        arg_li: Vec::new(),
-        using_li,
-      })));
-      return Ok(());
-    }
-    let message = match &raise.format {
-      Some(format) => Some(self.lower_expr(format, body, temp_li)?),
-      None => None,
-    };
-    let arg_li = self.lower_expr_li(&raise.arg_li, body, temp_li)?;
-    let mut using_li = using_li;
-    using_li.push((
-      RaiseOption::Errcode,
-      RoutineExpr::Constant(OwnedDatum::Text(LocalHipStr::from(level_code(raise.level)))),
-    ));
-    body.push(RoutineStmt::Raise(Box::new(RaiseStmt {
-      level,
-      format: RaiseFormat::Message,
-      condition: None,
-      message,
-      arg_li,
-      using_li,
-    })));
-    Ok(())
-  }
-
-  fn lower_raise_option_li(
-    &mut self,
-    raise: &RaiseAst,
-    body: &mut Vec<RoutineStmt>,
-    temp_li: &mut Vec<DeclareStmt>,
-  ) -> Result<Vec<(RaiseOption, RoutineExpr)>> {
-    let mut option_li = Vec::with_capacity(raise.option_li.len());
-    for (option, expr) in &raise.option_li {
-      let value = self.lower_expr(expr, body, temp_li)?;
-      let value = if *option == AstRaiseOption::Errcode {
-        map_errcode(value)
-      } else {
-        value
-      };
-      option_li.push((raise_option(*option), value));
-    }
-    Ok(option_li)
-  }
-
-  fn display_name(&self) -> &str {
-    if self.name.is_empty() {
-      "DO block"
-    } else {
-      self.name.as_str()
-    }
-  }
-
   pub(super) fn lower_expr_li(
     &mut self,
     expr_li: &[ExprAst],
@@ -750,41 +625,5 @@ fn handler_cond(name: &str) -> Result<ExceptionWhen> {
       "42704",
       format!("unrecognized exception condition \"{name}\""),
     )),
-  }
-}
-
-fn raise_level(level: AstRaiseLevel) -> RaiseLevel {
-  match level {
-    AstRaiseLevel::Debug => RaiseLevel::Debug,
-    AstRaiseLevel::Log => RaiseLevel::Log,
-    AstRaiseLevel::Info => RaiseLevel::Info,
-    AstRaiseLevel::Notice => RaiseLevel::Notice,
-    AstRaiseLevel::Warning => RaiseLevel::Warning,
-    AstRaiseLevel::Exception => RaiseLevel::Exception,
-  }
-}
-
-fn level_code(level: AstRaiseLevel) -> &'static str {
-  match level {
-    AstRaiseLevel::Debug => "D0001",
-    AstRaiseLevel::Log => "L0001",
-    AstRaiseLevel::Info => "I0001",
-    AstRaiseLevel::Notice => "N0001",
-    AstRaiseLevel::Warning => "W0001",
-    AstRaiseLevel::Exception => "P0001",
-  }
-}
-
-fn raise_option(option: AstRaiseOption) -> RaiseOption {
-  match option {
-    AstRaiseOption::Message => RaiseOption::Message,
-    AstRaiseOption::Detail => RaiseOption::Detail,
-    AstRaiseOption::Hint => RaiseOption::Hint,
-    AstRaiseOption::Errcode => RaiseOption::Errcode,
-    AstRaiseOption::Column => RaiseOption::Column,
-    AstRaiseOption::Constraint => RaiseOption::Constraint,
-    AstRaiseOption::Datatype => RaiseOption::Datatype,
-    AstRaiseOption::Table => RaiseOption::Table,
-    AstRaiseOption::Schema => RaiseOption::Schema,
   }
 }

@@ -1,7 +1,7 @@
 //! Dictionary relations that synthesize extra rows beyond the static table.
 
 use super::{
-  DictKind, DictRowList, Lookup, MetaSource, Row, Scope, State, SysContext, enum_type_row,
+  DictKind, DictRowList, Lookup, MetaSource, Result, Row, Scope, State, SysContext, enum_type_row,
   enum_type_row_li, proc_row, routine_row, static_type_row_li, type_row,
 };
 use crate::dict::{PROC_LI, dict_row_li};
@@ -17,7 +17,7 @@ pub(super) fn dict_state<S: MetaSource>(
   scope_li: &[Scope],
   lookup: &Lookup,
   kind: DictKind,
-) -> Option<State> {
+) -> Result<Option<State>> {
   let target = lookup.oid;
   let row_li: Vec<Row> = match kind {
     DictKind::Type => {
@@ -29,25 +29,27 @@ pub(super) fn dict_state<S: MetaSource>(
       row_li
     }
     DictKind::Proc => {
-      let mut row_li: Vec<Row> = PROC_LI
+      let mut row_li = Vec::new();
+      for row in PROC_LI
         .iter()
         .filter(|row| target.is_none_or(|oid| oid == row.oid))
-        .map(proc_row)
-        .collect();
+      {
+        row_li.push(proc_row(row)?);
+      }
       for scope in scope_li {
-        row_li.extend(
-          source
-            .routine_li(scope.org, scope.db)
-            .iter()
-            .filter(|routine| target.is_none_or(|oid| oid == routine.oid))
-            .map(routine_row),
-        );
+        for routine in source
+          .routine_li(scope.org, scope.db)
+          .iter()
+          .filter(|routine| target.is_none_or(|oid| oid == routine.oid))
+        {
+          row_li.push(routine_row(routine)?);
+        }
       }
       row_li
     }
-    _ => return None,
+    _ => return Ok(None),
   };
-  Some(State::Buffer { row_li, next: 0 })
+  Ok(Some(State::Buffer { row_li, next: 0 }))
 }
 
 /// Static `pg_type` rows whose OID matches `target`, or every row when

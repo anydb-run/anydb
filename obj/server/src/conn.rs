@@ -96,6 +96,8 @@ impl From<ObjErr> for EstablishErr {
   }
 }
 
+type BulkEstablished<C> = (BulkClient<C>, Option<DriveTable>, bool);
+
 /// Per-path connection dialer used by [`ObjPeerConn`] during initial connect and reconnect.
 pub trait PeerDialer<C: RpcConn> {
   /// Dials a peer connection to `addr` honoring `net_class`.
@@ -233,7 +235,7 @@ impl<C: RpcConn> PeerConnState<C> {
 
   fn finish_establish(
     &mut self,
-    res: Result<Option<(BulkClient<C>, Option<DriveTable>, bool)>, EstablishErr>,
+    res: Result<Option<BulkEstablished<C>>, EstablishErr>,
     start_ep_gen: u64,
   ) -> Option<ObjResult<(u64, BulkClient<C>)>> {
     self.connecting = false;
@@ -580,7 +582,7 @@ impl<D: UdpDriver + 'static, C: RpcConn + 'static> ObjPeerConn<D, C> {
     current: Option<BulkClient<C>>,
     physical: Option<Duration>,
     start_ep_gen: u64,
-  ) -> Result<Option<(BulkClient<C>, Option<DriveTable>, bool)>, EstablishErr> {
+  ) -> Result<Option<BulkEstablished<C>>, EstablishErr> {
     let path_metas = self.inner.borrow().path_metas.clone();
     let mut paths = Vec::with_capacity(path_metas.len().min(MAX_PATHS));
     let mut fresh_addrs = Vec::new();

@@ -129,27 +129,15 @@ pub(crate) struct ReturningSys {
   pub xmax: u64,
 }
 
-/// Appends the implicit system columns of one returned row.
-///
-/// An absent side fills its system columns with `NULL` instead of copying the
-/// opposite side's transaction identifiers.
-fn append_sys_col(
-  row: &mut Vec<OwnedDatum>,
-  sys_col_li: &[SystemColumn],
-  sys: Option<ReturningSys>,
-) {
-  let Some(sys) = sys else {
-    row.resize(row.len().saturating_add(sys_col_li.len()), OwnedDatum::Null);
-    return;
-  };
-  for entry in sys_col_li {
-    row.push(match entry {
-      SystemColumn::TableOid => OwnedDatum::Oid(sys.table_oid),
-      SystemColumn::Xmin => OwnedDatum::Uint4(sys.xmin as u32),
-      SystemColumn::Xmax => OwnedDatum::Uint4(sys.xmax as u32),
-      SystemColumn::Cmin | SystemColumn::Cmax => OwnedDatum::Uint4(0),
-      SystemColumn::Ctid => OwnedDatum::Text("(0,0)".into()),
-    });
+impl ReturningSys {
+  #[inline]
+  const fn into_sys_col(self) -> crate::scan::SysColVal {
+    crate::scan::SysColVal {
+      table_oid: self.table_oid,
+      row_no: 0,
+      xmin: Some(self.xmin),
+      xmax: self.xmax,
+    }
   }
 }
 
@@ -182,9 +170,17 @@ async fn push_returning_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     let mut combined =
       Vec::with_capacity(old_row.len() + new_row.len() + sys_len.saturating_mul(2));
     combined.extend_from_slice(old_row);
-    append_sys_col(&mut combined, &returning.sys_col_li, tail.old_sys);
+    crate::scan::append_sys_col_opt(
+      &mut combined,
+      &returning.sys_col_li,
+      tail.old_sys.map(ReturningSys::into_sys_col),
+    );
     combined.extend_from_slice(new_row);
-    append_sys_col(&mut combined, &returning.sys_col_li, tail.new_sys);
+    crate::scan::append_sys_col_opt(
+      &mut combined,
+      &returning.sys_col_li,
+      tail.new_sys.map(ReturningSys::into_sys_col),
+    );
     for item in item_li {
       row.push(eval_row_async(ctx, |ctx| item.eval_in(&combined, ctx)).await?);
     }
@@ -200,7 +196,11 @@ async fn push_returning_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
         .saturating_add(tail.extra.len()),
     );
     source.extend_from_slice(side);
-    append_sys_col(&mut source, &returning.sys_col_li, sys);
+    crate::scan::append_sys_col_opt(
+      &mut source,
+      &returning.sys_col_li,
+      sys.map(ReturningSys::into_sys_col),
+    );
     source.extend_from_slice(tail.extra);
     for item in item_li {
       row.push(eval_row_async(ctx, |ctx| item.eval_in(&source, ctx)).await?);

@@ -4,12 +4,10 @@ use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_spi_proto::{EventEmitSpi, EventStageReq, EventTxnSink, ProtoErr, ProtoResult};
 use anydb_spi_rel::RelTxn;
 use anydb_spi_tenant::{EventInputRef, TriggerCtx, sys_table_id};
-use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId, cname_slug};
+use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId};
 use anydb_store::{KvRelEngine, KvRelTxn};
 use byte_hex::encode_hex;
-use hio_dns::dns_wire::normalize_name;
 use hio_exec::join;
-use mail_auth_core::{DmarcPolicy, select_dmarc_txt};
 use serde::Serialize;
 
 use crate::{
@@ -22,10 +20,7 @@ use crate::{
     claim_global_domain, read_cname_base_domain, read_domain, read_domain_check,
     write_domain_check,
   },
-  probe::{
-    DkimTargetReq, PreparedDkimTarget, check_spf, norm_host, prepare_dkim_target,
-    verify_dkim_target,
-  },
+  probe::{DkimTargetReq, SendDnsOutcome, norm_host, prepare_dkim_target, probe_send_dns},
   queue::{
     GateEvalReq, GateOutcome, GateTransition, advance_gate_state, claim_manual_refresh_slot,
     followup_next_ms, sync_verify_queue_in_txn,
@@ -128,108 +123,6 @@ struct VerifyRunOpts {
   req: VerifyReq,
   trigger_kind: u8,
   cold: bool,
-}
-
-#[derive(Default)]
-struct SendDnsOutcome {
-  dkim_s1_ok: bool,
-  dkim_s2_ok: bool,
-  dkim_ok: bool,
-  rp_ok: bool,
-  spf_ok: bool,
-  spf_lookup_cnt: u8,
-  dmarc_ok: bool,
-  err_parts: Vec<String>,
-}
-
-async fn probe_send_dns<L: LookupSpi>(
-  lookup: &L,
-  domain_id: u64,
-  domain_norm: &str,
-  cname_base_norm: Option<&str>,
-  s1_target: Option<&PreparedDkimTarget>,
-  s2_target: Option<&PreparedDkimTarget>,
-) -> SendDnsOutcome {
-  let rp_host = format!("b.{domain_norm}");
-  let dmarc_host = format!("_dmarc.{domain_norm}");
-  let (
-    ((s1_active, dkim_s1_ok), (s2_active, dkim_s2_ok)),
-    (rp_found, ((spf_ok, spf_lookup_cnt), dmarc_txt_li)),
-  ) = join(
-    join(
-      verify_dkim_target(lookup, s1_target),
-      verify_dkim_target(lookup, s2_target),
-    ),
-    join(
-      lookup.cname(&rp_host),
-      join(
-        check_spf(lookup, domain_norm, cname_base_norm),
-        lookup.txt(&dmarc_host),
-      ),
-    ),
-  )
-  .await;
-
-  let mut err_parts = Vec::new();
-  let dkim_ok = (!s1_active || dkim_s1_ok) && (!s2_active || dkim_s2_ok);
-  if !dkim_ok {
-    err_parts.push(format!(
-      "DKIM {domain_norm}: s1_ok={dkim_s1_ok} s2_ok={dkim_s2_ok}"
-    ));
-  }
-
-  let slug = cname_slug(domain_id);
-  // The customer publishes `b.<domain>` delegating to `<slug>.rp.<base>`.
-  let rp_ok = match cname_base_norm {
-    Some(base) => {
-      let required = format!("{slug}.rp.{}", norm_host(base));
-      let ok = rp_found
-        .as_deref()
-        .is_some_and(|target| norm_host(target) == required);
-      if !ok {
-        err_parts.push(format!(
-          "CNAME {rp_host}: expected {required}, got {}",
-          rp_found.as_deref().unwrap_or("missing")
-        ));
-      }
-      ok
-    }
-    None => {
-      let ok = rp_found
-        .as_deref()
-        .is_some_and(|target| normalize_name(target).is_ok_and(|norm| !norm.is_empty()));
-      if !ok {
-        err_parts.push(format!("CNAME {rp_host}: missing"));
-      }
-      ok
-    }
-  };
-
-  if !spf_ok {
-    err_parts.push(format!(
-      "SPF {domain_norm}: invalid or lookups={spf_lookup_cnt}"
-    ));
-  }
-
-  let dmarc_refs: Vec<&str> = dmarc_txt_li.iter().map(String::as_str).collect();
-  let dmarc_ok = matches!(
-    select_dmarc_txt(&dmarc_refs),
-    Ok(Some(txt)) if DmarcPolicy::parse(txt).is_ok()
-  );
-  if !dmarc_ok {
-    err_parts.push(format!("TXT {dmarc_host}: missing or invalid DMARC1"));
-  }
-
-  SendDnsOutcome {
-    dkim_s1_ok,
-    dkim_s2_ok,
-    dkim_ok,
-    rp_ok,
-    spf_ok,
-    spf_lookup_cnt,
-    dmarc_ok,
-    err_parts,
-  }
 }
 
 /// Runs scheduled/patrol DNS verification (`TRIGGER_KIND_SCHEDULED`) for a domain.
@@ -373,9 +266,14 @@ where
       sys_table_id::MAIL_DOMAIN,
     )
     .await?;
-  let domain = read_domain(&read_txn, &cols.domain, req.tenant_id, req.domain_id)
+  let mut domain = read_domain(&read_txn, &cols.domain, req.tenant_id, req.domain_id)
     .await?
     .ok_or(Error::NotFound)?;
+  let Some(domain_norm) = norm_host(&domain.domain_norm) else {
+    let _ = read_txn.rollback().await;
+    return Err(Error::Config("invalid mail_domain domain_norm"));
+  };
+  domain.domain_norm = domain_norm;
   let check_recv = matches!(domain.bind_mode, BIND_MODE_RECV_ONLY | BIND_MODE_BOTH);
   let check_send = matches!(domain.bind_mode, BIND_MODE_SEND_ONLY | BIND_MODE_BOTH);
   if !check_recv && !check_send {
@@ -385,19 +283,23 @@ where
   let cname_base_norm = if domain.cname_base_id == 0 {
     None
   } else {
-    let base_domain = read_cname_base_domain(
+    let Some(base_domain) = read_cname_base_domain(
       rel,
       &read_txn,
       &cols.cname_base,
       req.tenant_id,
       domain.cname_base_id,
     )
-    .await?;
-    let Some(base_domain) = base_domain else {
+    .await?
+    else {
       let _ = read_txn.rollback().await;
       return Err(Error::Config("missing delegated mail_cname_base"));
     };
-    Some(base_domain)
+    let Some(base_norm) = norm_host(&base_domain) else {
+      let _ = read_txn.rollback().await;
+      return Err(Error::Config("invalid mail_cname_base base_domain_norm"));
+    };
+    Some(base_norm)
   };
   let (s1_target, s2_target) = if check_send {
     let s1 = prepare_dkim_target(
@@ -480,23 +382,30 @@ where
   let mx_ok = if check_recv {
     match cname_base_norm.as_deref() {
       Some(base) => {
-        let required = format!("mx.{}", norm_host(base));
-        let hit = mx_exchange_li
-          .iter()
-          .any(|exchange| norm_host(exchange) == required);
+        let required = norm_host(base).map(|b| format!("mx.{b}"));
+        let hit = required.as_deref().is_some_and(|req_mx| {
+          mx_exchange_li
+            .iter()
+            .any(|exchange| norm_host(exchange).as_deref() == Some(req_mx))
+        });
         if !hit {
           err_parts.push(format!(
-            "MX {}: expected {required}, got {:?}",
-            domain.domain_norm, mx_exchange_li
+            "MX {}: expected {}, got {:?}",
+            domain.domain_norm,
+            required.as_deref().unwrap_or("<invalid>"),
+            mx_exchange_li
           ));
         }
         hit
       }
       None => {
-        if mx_exchange_li.is_empty() {
+        let hit = mx_exchange_li
+          .iter()
+          .any(|exchange| norm_host(exchange).is_some());
+        if !hit {
           err_parts.push(format!("MX {}: missing", domain.domain_norm));
         }
-        !mx_exchange_li.is_empty()
+        hit
       }
     }
   } else {

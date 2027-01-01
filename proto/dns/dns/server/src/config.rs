@@ -125,6 +125,24 @@ pub fn load_dns_config(path: &Path) -> Result<DnsServerConfig> {
   }
 }
 
+fn is_valid_hostname_label(label: &str) -> bool {
+  !label.is_empty()
+    && !label.starts_with('-')
+    && !label.ends_with('-')
+    && label
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_valid_rname_label(label: &str) -> bool {
+  !label.is_empty()
+    && !label.starts_with('-')
+    && !label.ends_with('-')
+    && label
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn normalize_soa_name(raw: &str, field: &'static str) -> Result<String> {
   let err = || {
     if field == "soa_mname" {
@@ -134,7 +152,12 @@ fn normalize_soa_name(raw: &str, field: &'static str) -> Result<String> {
     }
   };
   let norm = dns_wire::normalize_name(raw.trim()).map_err(|_| err())?;
-  if norm.is_empty() || norm.split('.').any(|label| label.contains('*')) {
+  let label_ok = if field == "soa_mname" {
+    is_valid_hostname_label
+  } else {
+    is_valid_rname_label
+  };
+  if norm.is_empty() || !norm.split('.').all(label_ok) {
     return Err(err());
   }
   Ok(norm)
@@ -146,15 +169,8 @@ fn normalize_root_base(raw: &str) -> Result<String> {
   if norm.is_empty() {
     return Err(Error::Config("empty root_base"));
   }
-  for label in norm.split('.') {
-    if label.starts_with('-')
-      || label.ends_with('-')
-      || label
-        .bytes()
-        .any(|b| !(b.is_ascii_alphanumeric() || b == b'-'))
-    {
-      return Err(Error::Config("invalid root_base label"));
-    }
+  if !norm.split('.').all(is_valid_hostname_label) {
+    return Err(Error::Config("invalid root_base label"));
   }
   Ok(norm)
 }

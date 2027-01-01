@@ -164,11 +164,19 @@ pub(crate) async fn write_file_aligned_all(
   }
 }
 
-pub(crate) async fn close_evicted_files(files: Vec<Rc<File>>) {
+pub(crate) async fn close_evicted_files(files: Vec<Rc<File>>) -> VolResult<()> {
+  let mut first_err: Option<VolErr> = None;
   for rc in files {
-    if let Ok(file) = Rc::try_unwrap(rc) {
-      let _ = file.close().await;
+    if let Ok(file) = Rc::try_unwrap(rc)
+      && let Err(err) = file.close().await
+      && first_err.is_none()
+    {
+      first_err = Some(map_vol_io(err));
     }
+  }
+  match first_err {
+    Some(err) => Err(err),
+    None => Ok(()),
   }
 }
 
@@ -578,11 +586,12 @@ pub(crate) fn validate_dir_vol_open(
   min_cap_bytes: u64,
   cache_mode: DirCacheMode,
 ) -> VolResult<(u32, bool)> {
-  let align = if align == 0 || !align.is_power_of_two() {
-    hio_buf::ALIGN_4K as u32
-  } else {
-    align
-  };
+  if align == 0 || !align.is_power_of_two() {
+    return Err(VolErr::Unaligned {
+      offset: u64::from(align),
+      align,
+    });
+  }
   let align_u64 = u64::from(align);
   if seg_bytes == 0 || !seg_bytes.is_multiple_of(align_u64) {
     return Err(VolErr::Unaligned {

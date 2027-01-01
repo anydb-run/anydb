@@ -37,7 +37,7 @@ fn same_phase_dispatch_uses_the_engine_order() {
       trg("a_last", Timing::After, Level::Row, EventSet::INSERT),
     ])
     .unwrap();
-    let phase = set.phase(Timing::After, Level::Row, Event::Insert);
+    let phase = set.phase(Timing::After, Level::Row, Event::Insert).unwrap();
     set.trigger(phase[0]).unwrap().name.to_string()
   }
 
@@ -60,7 +60,9 @@ fn dispatch_orders_by_name_and_masks_phase() {
     .map(|trigger| trigger.name.as_str())
     .collect();
   assert_eq!(name_li, vec!["a_trg", "b_trg", "c_trg"]);
-  let phase = set.phase(Timing::Before, Level::Row, Event::Insert);
+  let phase = set
+    .phase(Timing::Before, Level::Row, Event::Insert)
+    .unwrap();
   assert_eq!(phase.len(), 1);
   assert_eq!(set.trigger(phase[0]).unwrap().name.as_str(), "a_trg");
   assert!(set.mask().has(Timing::Before, Level::Row, Event::Insert));
@@ -225,7 +227,9 @@ fn metadata_rejects_invalid_trigger_shape() {
   row_transition.transition = transition_alias(Some("old_rows"), None);
   let row_set = TriggerSet::for_dialect::<PgDialect>(vec![row_transition]).unwrap();
   assert_eq!(
-    row_set.capture_needed(Event::Update, ReplRole::Origin),
+    row_set
+      .capture_needed(Event::Update, ReplRole::Origin)
+      .unwrap(),
     (true, false)
   );
 
@@ -434,11 +438,13 @@ fn transition_capture_respects_role_and_on_conflict() {
   trigger.transition = transition_alias(None, Some("new_rows"));
   let set = TriggerSet::for_dialect::<PgDialect>(vec![trigger]).unwrap();
   assert_eq!(
-    set.capture_needed(Event::Insert, ReplRole::Origin),
+    set.capture_needed(Event::Insert, ReplRole::Origin).unwrap(),
     (false, false)
   );
   assert_eq!(
-    set.capture_needed(Event::Insert, ReplRole::Replica),
+    set
+      .capture_needed(Event::Insert, ReplRole::Replica)
+      .unwrap(),
     (false, true)
   );
   // A trigger inactive under the current role must not reject the statement.

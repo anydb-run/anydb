@@ -2,15 +2,38 @@
 
 pub mod client;
 pub(crate) mod info;
+mod route;
 pub(crate) mod server;
 mod table;
 
-use core::{cmp::Ordering, iter::once, result::Result as CoreResult};
+use core::result::Result as CoreResult;
 
-use anydb_valkey_proto::{CommandSpec, command_spec};
+use anydb_valkey_proto::CommandSpec;
+pub use route::{WireRoute, conn_class, resolve_wire};
 use table::CMD_TABLE;
 
 use crate::Failure;
+
+/// Connection-level routing class for a command name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnClass {
+  /// Regular engine command executed through `Session`.
+  Session,
+  /// `AUTH` connection authentication command.
+  Auth,
+  /// `HELLO` protocol negotiation and optional authentication command.
+  Hello,
+  /// `QUIT` connection close command.
+  Quit,
+  /// `RESET` connection reset command.
+  Reset,
+  /// `ECHO` connection-layer echo command.
+  Echo,
+  /// `CLIENT` container (subcommand routed between reply gate, tracking, unblock, and metadata).
+  Client,
+  /// Pub/Sub command (`SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`, `PUBSUB`).
+  PubSub,
+}
 
 /// Typed identifier for every command or subcommand executable by the engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -305,6 +328,8 @@ impl EntryFlags {
   pub const WRITE: Self = Self(1 << 4);
   /// Session execution avoids opening an outer `Batch::begin` transaction.
   pub const NO_TXN: Self = Self(1 << 5);
+  /// Session execution may yield across async I/O or blocking waits.
+  pub const MAY_YIELD: Self = Self(1 << 6);
 
   /// Raw bit mask.
   #[inline]
@@ -340,6 +365,13 @@ impl EntryFlags {
   pub const fn is_no_txn(self) -> bool {
     self.contains(Self::NO_TXN)
   }
+
+  /// Whether session execution may yield across async waits.
+  #[inline]
+  #[must_use]
+  pub const fn may_yield(self) -> bool {
+    self.contains(Self::MAY_YIELD)
+  }
 }
 
 /// Declarative key extraction rule matching the engine's current execution.
@@ -355,20 +387,24 @@ pub enum KeyExtract {
   NumKeys { count_idx: u8, first_key: u8 },
 }
 
-/// Static descriptor binding an engine capability to its proto command key.
+/// Static descriptor binding an engine capability, connection class, and proto spec.
 ///
-/// Arity and protocol flags stay in [`CommandSpec`] inside `anydb_valkey_proto`
-/// rather than being duplicated here.
+/// Protocol metadata from [`CommandSpec`] is bound at compile time rather than
+/// requiring a second lookup at dispatch time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CmdDesc {
   /// Uppercase protocol catalogue key; subcommands use `CONTAINER|SUBCOMMAND`.
   pub name: &'static [u8],
   /// Typed dispatch identifier.
   pub id: CmdId,
-  /// Allowed entry points, read/write attribute and outer transaction flag.
+  /// Allowed entry points, read/write attribute, yield and outer transaction flag.
   pub flags: EntryFlags,
   /// Key extraction rule used for access checks and command introspection.
   pub keys: KeyExtract,
+  /// Connection routing class for unified wire dispatch.
+  pub conn_class: ConnClass,
+  /// Pre-bound static protocol metadata from `anydb_valkey_proto`.
+  pub(crate) spec: Option<&'static CommandSpec>,
 }
 
 impl CmdDesc {
@@ -379,6 +415,20 @@ impl CmdDesc {
     self.flags.contains(entry.flag())
   }
 
+  /// Returns the connection routing class bound to this descriptor.
+  #[inline]
+  #[must_use]
+  pub const fn conn_class(self) -> ConnClass {
+    self.conn_class
+  }
+
+  /// Whether session execution may yield across async waits.
+  #[inline]
+  #[must_use]
+  pub const fn may_yield(self) -> bool {
+    self.flags.may_yield()
+  }
+
   /// Returns the subcommand name after `|`, if this entry is a subcommand.
   #[must_use]
   pub fn sub(&self) -> Option<&'static [u8]> {
@@ -386,10 +436,11 @@ impl CmdDesc {
     Some(&self.name[pos + 1..])
   }
 
-  /// Looks up the corresponding protocol metadata in `anydb_valkey_proto`.
+  /// Returns the pre-bound protocol metadata in `anydb_valkey_proto` in O(1).
+  #[inline]
   #[must_use]
-  pub fn spec(&self) -> Option<&'static CommandSpec> {
-    command_spec(self.name)
+  pub const fn spec(&self) -> Option<&'static CommandSpec> {
+    self.spec
   }
 }
 
@@ -429,62 +480,16 @@ pub fn commands() -> impl ExactSizeIterator<Item = &'static CmdDesc> {
 #[inline]
 #[must_use]
 pub fn is_control_cmd(name: &[u8]) -> bool {
-  name.eq_ignore_ascii_case(b"AUTH") || name.eq_ignore_ascii_case(b"HELLO")
+  matches!(conn_class(name), Some(ConnClass::Auth | ConnClass::Hello))
 }
 
 /// Returns whether `name` names a supported container command with subcommands.
 #[inline]
 pub(crate) fn is_container(name: &[u8]) -> bool {
-  name.eq_ignore_ascii_case(b"SCRIPT")
-    || name.eq_ignore_ascii_case(b"FUNCTION")
-    || name.eq_ignore_ascii_case(b"XGROUP")
-    || name.eq_ignore_ascii_case(b"XINFO")
+  route::is_script_container(name)
 }
 
-fn cmp_upper_ci(table_name: &[u8], mut query: impl Iterator<Item = u8>) -> Ordering {
-  for &stored in table_name {
-    let Some(byte) = query.next() else {
-      return Ordering::Greater;
-    };
-    let ord = stored.cmp(&byte.to_ascii_uppercase());
-    if ord != Ordering::Equal {
-      return ord;
-    }
-  }
-  if query.next().is_some() {
-    Ordering::Less
-  } else {
-    Ordering::Equal
-  }
-}
-
-fn lookup(name: &[u8]) -> Option<&'static CmdDesc> {
-  if name.contains(&b'|') {
-    return None;
-  }
-  CMD_TABLE
-    .binary_search_by(|desc| cmp_upper_ci(desc.name, name.iter().copied()))
-    .ok()
-    .map(|idx| &CMD_TABLE[idx])
-}
-
-fn lookup_sub(container: &[u8], sub: &[u8]) -> Option<&'static CmdDesc> {
-  CMD_TABLE
-    .binary_search_by(|desc| {
-      cmp_upper_ci(
-        desc.name,
-        container
-          .iter()
-          .copied()
-          .chain(once(b'|'))
-          .chain(sub.iter().copied()),
-      )
-    })
-    .ok()
-    .map(|idx| &CMD_TABLE[idx])
-}
-
-/// Resolves and validates a command or container subcommand without allocating.
+/// Resolves and validates a command or container subcommand in a single lookup.
 ///
 /// `arg_cnt` is the number of arguments after the command name (including the
 /// subcommand token when `name` is a container such as `SCRIPT` or `FUNCTION`).
@@ -494,50 +499,5 @@ pub fn resolve(
   sub: Option<&[u8]>,
   arg_cnt: usize,
 ) -> CoreResult<ResolvedCmd, ResolveErr> {
-  if name.eq_ignore_ascii_case(b"COMMAND") {
-    if !matches!(entry, Entry::Session) {
-      return Err(ResolveErr::NotAllowed);
-    }
-    let desc = match sub {
-      None => lookup(name).ok_or(ResolveErr::Unsupported)?,
-      Some(sub_name) => lookup_sub(name, sub_name).ok_or(ResolveErr::Syntax)?,
-    };
-    if !desc.allows(entry) {
-      return Err(ResolveErr::NotAllowed);
-    }
-    let spec = desc.spec().ok_or(ResolveErr::Unsupported)?;
-    if !spec.accepts_arg_cnt(arg_cnt + 1) {
-      return Err(ResolveErr::Syntax);
-    }
-    return Ok(ResolvedCmd { desc, spec });
-  }
-  if is_container(name) {
-    let allow_non_session = (matches!(entry, Entry::Script) && name.eq_ignore_ascii_case(b"XINFO"))
-      || (matches!(entry, Entry::Script | Entry::Replica) && name.eq_ignore_ascii_case(b"XGROUP"));
-    if !matches!(entry, Entry::Session) && !allow_non_session {
-      return Err(ResolveErr::NotAllowed);
-    }
-    let sub_name = sub.ok_or(ResolveErr::Syntax)?;
-    let desc = lookup_sub(name, sub_name).ok_or(ResolveErr::Syntax)?;
-    if !desc.allows(entry) {
-      return Err(ResolveErr::NotAllowed);
-    }
-    let spec = desc.spec().ok_or(ResolveErr::Unsupported)?;
-    if !spec.accepts_arg_cnt(arg_cnt + 1) {
-      return Err(ResolveErr::Syntax);
-    }
-    return Ok(ResolvedCmd { desc, spec });
-  }
-  let desc = lookup(name).ok_or(ResolveErr::Unsupported)?;
-  if !desc.allows(entry) {
-    return Err(ResolveErr::NotAllowed);
-  }
-  let spec = desc.spec().ok_or(ResolveErr::Unsupported)?;
-  if !spec.accepts_arg_cnt(arg_cnt + 1) {
-    return Err(ResolveErr::Syntax);
-  }
-  if matches!(desc.id, CmdId::Ping) && arg_cnt > 1 {
-    return Err(ResolveErr::Unsupported);
-  }
-  Ok(ResolvedCmd { desc, spec })
+  route::resolve_entry(entry, name, sub, arg_cnt)
 }

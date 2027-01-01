@@ -125,10 +125,11 @@ pub trait SnapSpoolStore: Clone + 'static {
           }
         }
       }
+      let before = cleanup_errs.get();
       let close_res = reader.finish(cleanup_errs).await;
       if let Err(err) = read_res {
-        if close_res.is_err() {
-          cleanup_errs.set(cleanup_errs.get().saturating_add(1));
+        if close_res.is_err() && cleanup_errs.get() == before {
+          cleanup_errs.set(before.saturating_add(1));
         }
         return Err(err);
       }
@@ -237,18 +238,30 @@ impl<D: FsDriver + 'static> SnapSpoolReader for FsSnapSpoolReader<D> {
   }
 
   async fn finish(mut self, cleanup_errs: &Cell<u64>) -> DriverResult<()> {
+    let mut err_cnt = 0_u64;
     let close_res = match self.file.take() {
       Some(h) => self.driver.file_close(h).await.map_err(map_io),
       None => Ok(()),
     };
-    let unlink_err = match self.path.take() {
-      Some(guard) => guard.unlink_on(&*self.driver).await,
-      None => 0,
-    };
-    if unlink_err > 0 {
-      cleanup_errs.set(cleanup_errs.get().saturating_add(unlink_err));
+    if close_res.is_err() {
+      err_cnt = err_cnt.saturating_add(1);
+    }
+    if let Some(guard) = self.path.take() {
+      err_cnt = err_cnt.saturating_add(guard.unlink_on(&*self.driver).await);
+    }
+    if err_cnt > 0 {
+      cleanup_errs.set(cleanup_errs.get().saturating_add(err_cnt));
     }
     close_res
+  }
+}
+
+/// Closes and unlinks `reader` on a fallback or post-commit cleanup path, ensuring any
+/// close or unlink error is counted in `cleanup_errs` without double-counting.
+pub(crate) async fn finish_spool_cleanup<R: SnapSpoolReader>(reader: R, cleanup_errs: &Cell<u64>) {
+  let before = cleanup_errs.get();
+  if reader.finish(cleanup_errs).await.is_err() && cleanup_errs.get() == before {
+    cleanup_errs.set(before.saturating_add(1));
   }
 }
 

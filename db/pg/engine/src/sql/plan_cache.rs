@@ -583,14 +583,6 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
   }
 }
 
-/// Maps client-declared parameter OIDs into the plan cache's type list.
-pub(super) fn param_type_li_from_oid_li(param_oid_li: &[u32]) -> Vec<SqlType> {
-  param_oid_li
-    .iter()
-    .map(|oid| OidMap::from_oid(Oid::new(*oid)).unwrap_or(SqlType::Unknown))
-    .collect()
-}
-
 /// Whether `plan` is a single-row `SELECT fn(...)` routine projection whose
 /// execution may be intercepted on the Tier-2 path.
 fn is_single_row_routine_call_plan(plan: &PlanIr) -> bool {

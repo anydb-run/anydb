@@ -195,9 +195,9 @@ impl PgAbiHost {
     }
   }
 
-  /// Discovers all `.control` manifests currently visible on configured search directories.
-  #[must_use]
-  pub fn available_control_li(&self) -> Vec<PgControl> {
+  /// Discovers all `.control` manifests currently visible on configured search directories,
+  /// failing closed on unreadable or malformed `.control` files.
+  pub fn try_available_control_li(&self) -> Result<Vec<PgControl>> {
     PgControl::discover_li(&self.control_dir_li)
   }
 

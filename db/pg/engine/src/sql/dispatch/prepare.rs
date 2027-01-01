@@ -9,7 +9,7 @@ use anydb_pg_parser::{AstArena, NodeId};
 use anydb_spi_tenant::TenantPlaneSpi;
 
 use super::{
-  super::{PREPARED_CAP, plan_cache::param_type_li_from_oid_li, sql_type},
+  super::{PREPARED_CAP, param::param_type_li_from_oid_li, sql_type},
   *,
 };
 use crate::sql::dml_host::view_dml_describe_sql;
@@ -346,7 +346,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       None
     };
     if let Some((trimmed_sql, param_oid_li)) = view_dml_sql {
-      let expected_li = param_type_li_from_oid_li(&param_oid_li);
+      let expected_li = param_type_li_from_oid_li(&param_oid_li, Some(&catalog))?;
       let param_li = Self::coerce_param_types(&catalog, &expected_li, arg_datum_li)?;
       return Box::pin(self.dispatch(DispatchReq {
         sql: &trimmed_sql,
@@ -440,7 +440,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
   }
 
   /// Drops the named portal entries and any streaming cursors they hold.
-  async fn close_portal_li(&mut self, portal_key_li: Vec<String>) {
+  async fn close_portal_li(&mut self, portal_key_li: Vec<String>) -> PgResult<()> {
     let mut drop_budget = None;
     for key in portal_key_li {
       if let Some(mut removed) = self.plan.portal.remove(&key)
@@ -456,14 +456,15 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       && !self.txn.explicit
       && self.txn.state == TransactionStatus::Idle
     {
-      self.discard_idle_txn(budget).await;
-      let _ = self
-        .finish_statement_locks(
-          TimeoutBudget::empty(),
-          Err(pg_error("57014", "portal closed")),
-        )
-        .await;
+      let reset_res = self.discard_idle_txn(budget).await;
+      let lock_budget = if reset_res.is_ok() {
+        budget
+      } else {
+        TimeoutBudget::empty()
+      };
+      self.finish_statement_locks(lock_budget, reset_res).await?;
     }
+    Ok(())
   }
 
   /// Removes one or all SQL `PREPARE` entries from the session.
@@ -517,7 +518,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         portal_key_li
       }
     };
-    self.close_portal_li(portal_key_li).await;
+    self.close_portal_li(portal_key_li).await?;
     self.output.out_tag = String::from("DEALLOCATE");
     Ok(())
   }

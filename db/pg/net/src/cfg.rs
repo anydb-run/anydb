@@ -19,6 +19,8 @@ pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 pub const FRAME_HEADER_LEN: usize = 5;
 /// Width of a frame or startup length field.
 pub const LEN_FIELD_LEN: usize = 4;
+/// Largest frame `PgStream` accepts or encodes so `body_len + LEN_FIELD_LEN` fits in `u32`.
+pub const MAX_PG_FRAME_LEN: usize = u32::MAX as usize - LEN_FIELD_LEN;
 /// Bytes of a startup packet prefix: its length field and protocol code.
 pub const STARTUP_HEAD_LEN: usize = 8;
 /// Smallest value a frame length field may carry; it covers itself.
@@ -53,9 +55,17 @@ impl Default for StreamCfg {
 }
 
 impl StreamCfg {
-  /// Normalizes zero fields to the smallest value that still makes progress.
+  /// Normalizes zero fields to the smallest value that still makes progress,
+  /// and clamps `max_frame` to [`MAX_PG_FRAME_LEN`].
   #[must_use]
   pub const fn normalized(self) -> Self {
+    let max_frame = if self.max_frame < FRAME_HEADER_LEN {
+      FRAME_HEADER_LEN
+    } else if self.max_frame > MAX_PG_FRAME_LEN {
+      MAX_PG_FRAME_LEN
+    } else {
+      self.max_frame
+    };
     Self {
       read_chunk: if self.read_chunk == 0 {
         1
@@ -67,11 +77,7 @@ impl StreamCfg {
       } else {
         self.flush_threshold
       },
-      max_frame: if self.max_frame < FRAME_HEADER_LEN {
-        FRAME_HEADER_LEN
-      } else {
-        self.max_frame
-      },
+      max_frame,
       idle_timeout: self.idle_timeout,
     }
   }

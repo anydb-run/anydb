@@ -23,7 +23,7 @@ mod sel_const;
 mod selectivity;
 mod tree;
 
-pub use cost::estimate_plan_cost;
+pub use cost::{estimate_plan_cost, try_estimate_plan_cost};
 use graph::{is_component_entry, reorder_component};
 use remap::{ExprRemapper, range_usize, remap_expr_ref_range, remap_sort_range};
 use tree::{

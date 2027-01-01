@@ -262,9 +262,7 @@ pub(super) async fn put_forward_rate_in_txn<S: KvStore>(
   tenant_id: TenantId,
   row: &MailForwardDestRecord,
 ) -> Result<()> {
-  let Ok(base_key) = normalize_forward_rate_key(&row.dest_norm) else {
-    return Ok(());
-  };
+  let base_key = normalize_forward_rate_key(&row.dest_norm)?;
   let mut token_hash = forward_rate_prefix(tenant_id, &base_key);
   token_hash.extend_from_slice(row.dest_norm.as_bytes());
   let payload = format!("{}\t{}", row.dest_norm, row.optout_cooldown_until_ms);

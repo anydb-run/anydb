@@ -6,6 +6,7 @@ use core::{
   mem,
   pin::{Pin, pin},
   task::Poll,
+  time::Duration,
 };
 use std::rc::Rc;
 
@@ -13,7 +14,6 @@ use anydb_spi_obj::{DEFAULT_CHUNK_BYTE, ObjErr, ObjResult};
 use hio_exec::{Sleep, sleep, try_now_ns};
 use hio_sync::{Notify, TrySendError, mpsc};
 
-use super::write::WRITE_TAIL_WINDOW;
 use crate::{
   error::PoolResult,
   types::{PoolCodec, WriteDurabilityPlan, verify_confirmed_fault_domain_budget},
@@ -149,6 +149,7 @@ pub(super) struct QueueDispatcher {
   pub(super) durability: WriteDurabilityPlan,
   pub(super) queues: Vec<Option<Rc<RefCell<ShardQueue>>>>,
   space: Rc<Notify>,
+  tail_window: Duration,
   pub(super) any_lag_shed: bool,
 }
 
@@ -158,12 +159,14 @@ impl QueueDispatcher {
     durability: WriteDurabilityPlan,
     queues: Vec<Option<Rc<RefCell<ShardQueue>>>>,
     space: Rc<Notify>,
+    tail_window: Duration,
   ) -> Self {
     Self {
       codec,
       durability,
       queues,
       space,
+      tail_window,
       any_lag_shed: false,
     }
   }
@@ -254,7 +257,7 @@ impl QueueDispatcher {
         let blocked_slots: Vec<usize> = pending.iter().map(|(idx, _)| *idx).collect();
         if timer_ready && self.can_shed_slots(&blocked_slots) {
           if lag_sleep.as_mut().as_pin_mut().is_none() {
-            lag_sleep.as_mut().set(Some(sleep(WRITE_TAIL_WINDOW)));
+            lag_sleep.as_mut().set(Some(sleep(self.tail_window)));
           }
           if lag_sleep
             .as_mut()

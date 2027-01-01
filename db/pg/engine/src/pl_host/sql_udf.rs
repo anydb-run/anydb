@@ -18,6 +18,7 @@ use anydb_exec::{
   jsonb_each_col_li_tick, jsonb_object_key_li_tick,
 };
 use anydb_pg_binder::bind_sql;
+use anydb_pg_proto::PgResult;
 use anydb_pg_sysview::SequenceState;
 use anydb_plan::{AggFunc, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, TableFunc};
 use anydb_plugin_core::{PluginFuncDef, plugin_err};
@@ -128,7 +129,7 @@ pub(crate) struct SqlUdfEval<B: KvStore + Clone + 'static, P: TenantPlaneSpi + '
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlUdfEval<B, P> {
   /// Binds every registered SQL routine and builds its base system host.
-  pub(crate) fn new(req: SqlUdfReq<'_, B, P>) -> Rc<Self> {
+  pub(crate) fn new(req: SqlUdfReq<'_, B, P>) -> PgResult<Rc<Self>> {
     let SqlUdfReq {
       engine,
       auth,
@@ -170,7 +171,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlUdfEval<B, P>
       listening_channel_li,
       udf_eval: UdfHook::Weak(Rc::clone(&udf_slot)),
       abort: abort.clone(),
-    });
+    })?;
     let host_src = UdfHostSrc {
       outer_superuser,
       engine: Rc::clone(&engine),
@@ -259,7 +260,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlUdfEval<B, P>
       definer_host_map: RefCell::new(HashMap::default()),
     });
     *udf_slot.borrow_mut() = Some(Rc::downgrade(&eval));
-    eval
+    Ok(eval)
   }
 
   /// Publishes the explicit statement deadline to every hosted callback.
@@ -293,7 +294,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlUdfEval<B, P>
       listening_channel_li: &self.host_src.listening_channel_li,
       udf_eval: UdfHook::Weak(self_weak),
       abort: self.host_src.abort.clone(),
-    });
+    })
+    .map_err(|diag| plugin_err(diag.sqlstate, diag.message.to_string()))?;
     if let Some(budget) = self.budget.get() {
       host.set_budget(budget);
     }

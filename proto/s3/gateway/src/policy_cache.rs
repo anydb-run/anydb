@@ -230,6 +230,21 @@ impl<
     self.policy_cache.evict(bucket_id);
   }
 
+  async fn load_policy_key_versioned(
+    &self,
+    policy_key: &[u8],
+  ) -> S3Result<Option<anydb_spi_kv::VersionedVal>> {
+    retry_s3_kv(32, || async {
+      self
+        .plane
+        .store()
+        .get_versioned(policy_key, None, None)
+        .await
+        .map_err(S3Error::from)
+    })
+    .await
+  }
+
   async fn load_pab_versioned(
     &self,
     pab_key: &[u8],
@@ -262,28 +277,51 @@ impl<
     }
     let policy_key = bucket_cfg_key(bucket_id, CFG_POLICY);
     let pab_key = bucket_cfg_key(bucket_id, CFG_PAB);
+    let mut prefetched_principal: Option<Option<String>> = None;
 
     let (compiled, pab) = match self.policy_cache.probe(bucket_id) {
       Some(hit) if hit.compiled.is_public => {
-        let (policy_vv, pab_vv) = try_join(
-          retry_s3_kv(32, || async {
-            self
-              .plane
-              .store()
-              .get_versioned(&policy_key, None, None)
-              .await
-              .map_err(S3Error::from)
-          }),
-          retry_s3_kv(32, || async {
-            self
-              .plane
-              .store()
-              .get_versioned(&pab_key, None, None)
-              .await
-              .map_err(S3Error::from)
-          }),
-        )
-        .await?;
+        let fetch_principal = hit.compiled.needs_principal_name && !is_anonymous;
+        let (policy_vv, pab_vv, principal_res) = if fetch_principal {
+          let ((p_vv, pab_vv), p_name) = try_join(
+            try_join(
+              self.load_policy_key_versioned(&policy_key),
+              retry_s3_kv(32, || async {
+                self
+                  .plane
+                  .store()
+                  .get_versioned(&pab_key, None, None)
+                  .await
+                  .map_err(S3Error::from)
+              }),
+            ),
+            async {
+              self
+                .plane
+                .get_principal(session.tenant_id, session.principal_id.get())
+                .await
+                .map(|p| p.map(|rec| rec.name))
+                .map_err(S3Error::from)
+            },
+          )
+          .await?;
+          (p_vv, pab_vv, Some(p_name))
+        } else {
+          let (p_vv, pab_vv) = try_join(
+            self.load_policy_key_versioned(&policy_key),
+            retry_s3_kv(32, || async {
+              self
+                .plane
+                .store()
+                .get_versioned(&pab_key, None, None)
+                .await
+                .map_err(S3Error::from)
+            }),
+          )
+          .await?;
+          (p_vv, pab_vv, None)
+        };
+        prefetched_principal = principal_res;
         let Some(vv) = policy_vv else {
           self.policy_cache.evict(bucket_id);
           return Ok(None);
@@ -318,6 +356,15 @@ impl<
           )?;
           let pab = if compiled.is_public {
             match pab_vv {
+              Some(pv) if hit.pab_version == Some(pv.version) && hit.pab.is_some() => {
+                self.policy_cache.update_versions(
+                  bucket_id,
+                  Some(vv.version),
+                  Some(pv.version),
+                  hit.pab,
+                );
+                hit.pab
+              }
               Some(pv) => {
                 let cfg = decode_pab_config(&pv.val)?;
                 self.policy_cache.update_versions(
@@ -342,16 +389,23 @@ impl<
         }
       }
       Some(hit) => {
-        let Some(vv) = retry_s3_kv(32, || async {
-          self
-            .plane
-            .store()
-            .get_versioned(&policy_key, None, None)
-            .await
-            .map_err(S3Error::from)
-        })
-        .await?
-        else {
+        let fetch_principal = hit.compiled.needs_principal_name && !is_anonymous;
+        let (policy_vv, principal_res) = if fetch_principal {
+          let (p_vv, p_name) = try_join(self.load_policy_key_versioned(&policy_key), async {
+            self
+              .plane
+              .get_principal(session.tenant_id, session.principal_id.get())
+              .await
+              .map(|p| p.map(|rec| rec.name))
+              .map_err(S3Error::from)
+          })
+          .await?;
+          (p_vv, Some(p_name))
+        } else {
+          (self.load_policy_key_versioned(&policy_key).await?, None)
+        };
+        prefetched_principal = principal_res;
+        let Some(vv) = policy_vv else {
           self.policy_cache.evict(bucket_id);
           return Ok(None);
         };
@@ -378,16 +432,7 @@ impl<
         }
       }
       None => {
-        let Some(vv) = retry_s3_kv(32, || async {
-          self
-            .plane
-            .store()
-            .get_versioned(&policy_key, None, None)
-            .await
-            .map_err(S3Error::from)
-        })
-        .await?
-        else {
+        let Some(vv) = self.load_policy_key_versioned(&policy_key).await? else {
           return Ok(None);
         };
         let rec = decode_policy_record(&vv.val)?;
@@ -411,11 +456,14 @@ impl<
     };
 
     let principal_name = if compiled.needs_principal_name && !is_anonymous {
-      self
-        .plane
-        .get_principal(session.tenant_id, session.principal_id.get())
-        .await?
-        .map(|p| p.name)
+      match prefetched_principal {
+        Some(name) => name,
+        None => self
+          .plane
+          .get_principal(session.tenant_id, session.principal_id.get())
+          .await?
+          .map(|p| p.name),
+      }
     } else {
       None
     };

@@ -1,7 +1,9 @@
 //! S3 object listing (`ListObjects`, `ListObjectsV2`, `ListObjectVersions`) with `O(K log N)` delimiter skip-scan.
 
 use core::mem::take;
+use std::borrow::Cow;
 
+use anydb_obj_s3::key::OBJ_PREFIX;
 use anydb_spi_kv::{CdcSource, KeyRange, KvBatch, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
@@ -12,9 +14,9 @@ use crate::{
   auth::{CAP_S3_READ, QueryParams},
   error::{S3ErrCode, S3Error, S3Result},
   meta::{
-    ObjectVersionMeta, S3Store, VersionListEntry, common_prefix_past_cursor,
-    decode_version_list_key, decode_version_list_parts, format_etag_bytes, intersect_list_bounds,
-    parse_version_id, version_list_bucket_range, version_list_key, version_list_object_range,
+    OBJ_VERSION_LIST, ObjectVersionMeta, S3Store, VersionListEntry, common_prefix_past_cursor,
+    decode_version_list_parts, format_etag_bytes, intersect_list_bounds, parse_version_id,
+    version_list_bucket_range, version_list_key, version_list_object_range,
     version_list_prefix_bounds, version_meta_key,
   },
   policy_eval::CallerSession,
@@ -32,6 +34,77 @@ const VERSION_LIST_TRAILER_BYTES: usize = 20;
 enum LastListCursor {
   Item,
   Common,
+}
+
+struct BorrowedVersionListKey<'a> {
+  bucket_id: u64,
+  key: Cow<'a, str>,
+  hlc_ms: u64,
+  hlc_logical: u32,
+  seq: u64,
+}
+
+fn decode_version_list_parts_cow(raw: &[u8]) -> Option<BorrowedVersionListKey<'_>> {
+  const HEADER_BYTES: usize = 2 + 8;
+  const TERM_BYTES: usize = 2;
+  if raw.len() < HEADER_BYTES + TERM_BYTES + VERSION_LIST_TRAILER_BYTES
+    || raw[0] != OBJ_PREFIX
+    || raw[1] != OBJ_VERSION_LIST
+  {
+    return None;
+  }
+  let trailer_start = raw.len() - VERSION_LIST_TRAILER_BYTES;
+  let term_start = trailer_start - TERM_BYTES;
+  let body = &raw[HEADER_BYTES..term_start];
+  if raw[term_start..trailer_start] == [0, 0] && !body.contains(&0) {
+    let bucket_id = u64::from_be_bytes(raw[2..10].try_into().ok()?);
+    let key = core::str::from_utf8(body).ok()?;
+    let trailer = &raw[trailer_start..];
+    let hlc_ms = !u64::from_be_bytes(trailer[..8].try_into().ok()?);
+    let hlc_logical = !u32::from_be_bytes(trailer[8..12].try_into().ok()?);
+    let seq = !u64::from_be_bytes(trailer[12..20].try_into().ok()?);
+    return Some(BorrowedVersionListKey {
+      bucket_id,
+      key: Cow::Borrowed(key),
+      hlc_ms,
+      hlc_logical,
+      seq,
+    });
+  }
+  let (bucket_id, key, hlc_ms, hlc_logical, seq) = decode_version_list_parts(raw)?;
+  Some(BorrowedVersionListKey {
+    bucket_id,
+    key: Cow::Owned(key),
+    hlc_ms,
+    hlc_logical,
+    seq,
+  })
+}
+
+fn version_list_prefix_bounds_checked(
+  bucket_id: u64,
+  prefix: &str,
+) -> S3Result<(Vec<u8>, Vec<u8>)> {
+  version_list_prefix_bounds(bucket_id, prefix)
+    .filter(|(_, end)| !end.is_empty())
+    .ok_or_else(|| {
+      S3Error::new(
+        S3ErrCode::InternalError,
+        "failed to compute VersionList prefix bounds",
+      )
+    })
+}
+
+fn version_list_prefix_range(bucket_id: u64, prefix: &str) -> S3Result<Option<(Vec<u8>, Vec<u8>)>> {
+  if prefix.is_empty() {
+    return Ok(None);
+  }
+  Ok(Some(version_list_prefix_bounds_checked(bucket_id, prefix)?))
+}
+
+fn version_list_prefix_end(bucket_id: u64, prefix: &str) -> S3Result<Vec<u8>> {
+  let (_, end) = version_list_prefix_bounds_checked(bucket_id, prefix)?;
+  Ok(end)
 }
 
 /// Encodes a listing cursor as an opaque continuation token.
@@ -145,11 +218,10 @@ impl<
       let cursor_lower = cursor_decoded
         .as_deref()
         .map(|cur| version_list_object_range(bucket_id, cur).1);
+      let prefix_bounds = version_list_prefix_range(bucket_id, prefix)?;
       let (mut lower, upper) = intersect_list_bounds(
         version_list_bucket_range(bucket_id),
-        (!prefix.is_empty())
-          .then(|| version_list_prefix_bounds(bucket_id, prefix))
-          .flatten(),
+        prefix_bounds,
         cursor_lower,
       );
       let mut prev_obj_key = String::new();
@@ -207,17 +279,17 @@ impl<
             break;
           }
 
-          let Some((row_bid, key, hlc_ms, ..)) = decode_version_list_parts(raw_key) else {
+          let Some(parts) = decode_version_list_parts_cow(raw_key) else {
             return Err(S3Error::new(
               S3ErrCode::InternalError,
               "corrupt VersionList key",
             ));
           };
-          if row_bid != bucket_id || !key.starts_with(prefix) {
+          if parts.bucket_id != bucket_id || !parts.key.starts_with(prefix) {
             break 'outer;
           }
           prev_obj_key.clear();
-          prev_obj_key.push_str(&key);
+          prev_obj_key.push_str(&parts.key);
           prev_obj_prefix.clear();
           if raw_key.len() > VERSION_LIST_TRAILER_BYTES {
             prev_obj_prefix
@@ -228,7 +300,7 @@ impl<
           let entry: VersionListEntry = icode::decode(raw_val)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt VersionListEntry"))?;
           if entry.is_delete_marker() {
-            let skip = version_list_object_range(bucket_id, &key).1;
+            let skip = version_list_object_range(bucket_id, &parts.key).1;
             if skip >= upper {
               break 'outer;
             }
@@ -245,14 +317,13 @@ impl<
           }
 
           if let Some(delim) = delimiter {
-            let rest = &key[prefix.len()..];
+            let rest = &parts.key[prefix.len()..];
             if let Some(pos) = rest.find(delim) {
               let mut common = String::with_capacity(prefix.len() + pos + delim.len());
               common.push_str(prefix);
               common.push_str(&rest[..pos]);
               common.push_str(delim);
-              let skip = version_list_prefix_bounds(bucket_id, &common)
-                .map_or_else(Vec::new, |(_, end)| end);
+              let skip = version_list_prefix_end(bucket_id, &common)?;
               let past_cursor = common_prefix_past_cursor(&common, cursor_decoded.as_deref());
               if past_cursor && !common_seen.contains(common.as_str()) {
                 if item_li.len() + common_li.len() >= max_keys {
@@ -263,7 +334,7 @@ impl<
                 common_li.push(common);
                 last_cursor_kind = Some(LastListCursor::Common);
               }
-              if skip.is_empty() || skip >= upper {
+              if skip >= upper {
                 break 'outer;
               }
               // Continue scanning past the collapsed prefix instead of probing 1 raw key so
@@ -287,8 +358,8 @@ impl<
           let etag = format_etag_bytes(&entry.etag, entry.multipart_parts);
           last_cursor_kind = Some(LastListCursor::Item);
           item_li.push(ObjectXmlEntry {
-            key,
-            updated_ms: hlc_ms,
+            key: parts.key.into_owned(),
+            updated_ms: parts.hlc_ms,
             etag,
             size_byte: entry.size_byte,
           });
@@ -428,11 +499,10 @@ impl<
       } else {
         None
       };
+      let prefix_bounds = version_list_prefix_range(bucket_id, prefix)?;
       let (mut lower, upper) = intersect_list_bounds(
         version_list_bucket_range(bucket_id),
-        (!prefix.is_empty())
-          .then(|| version_list_prefix_bounds(bucket_id, prefix))
-          .flatten(),
+        prefix_bounds,
         cursor_lower,
       );
 
@@ -471,30 +541,27 @@ impl<
             }
             skip_floor = None;
           }
-          let Some((row_bid, key, hlc_ms, hlc_logical, seq)) = decode_version_list_parts(raw_key)
-          else {
+          let Some(parts) = decode_version_list_parts_cow(raw_key) else {
             return Err(S3Error::new(
               S3ErrCode::InternalError,
               "corrupt VersionList key",
             ));
           };
-          if row_bid != bucket_id || !key.starts_with(prefix) {
+          if parts.bucket_id != bucket_id || !parts.key.starts_with(prefix) {
             break 'outer;
           }
 
           let entry: VersionListEntry = icode::decode(raw_val)
             .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt VersionListEntry"))?;
-          let vid_str = entry.version_id_str(hlc_ms, hlc_logical, seq);
 
           if let Some(delim) = delimiter {
-            let rest = &key[prefix.len()..];
+            let rest = &parts.key[prefix.len()..];
             if let Some(pos) = rest.find(delim) {
               let mut common = String::with_capacity(prefix.len() + pos + delim.len());
               common.push_str(prefix);
               common.push_str(&rest[..pos]);
               common.push_str(delim);
-              let skip = version_list_prefix_bounds(bucket_id, &common)
-                .map_or_else(Vec::new, |(_, end)| end);
+              let skip = version_list_prefix_end(bucket_id, &common)?;
               let past_cursor = common_prefix_past_cursor(&common, key_marker);
               if past_cursor && !common_seen.contains(common.as_str()) {
                 if item_li.len() + common_li.len() >= max_keys {
@@ -505,7 +572,7 @@ impl<
                 common_li.push(common);
                 last_cursor_kind = Some(LastListCursor::Common);
               }
-              if skip.is_empty() || skip >= upper {
+              if skip >= upper {
                 break 'outer;
               }
               if past_cursor && item_li.len() + common_li.len() >= max_keys {
@@ -514,8 +581,8 @@ impl<
                   .await?;
                 is_truncated = probe.into_iter().any(|p| {
                   matches!(
-                    decode_version_list_key(&p.key),
-                    Some((b, k)) if b == bucket_id && k.starts_with(prefix)
+                    decode_version_list_parts_cow(&p.key),
+                    Some(parts) if parts.bucket_id == bucket_id && parts.key.starts_with(prefix)
                   )
                 });
                 break 'outer;
@@ -534,6 +601,8 @@ impl<
             is_truncated = true;
             break 'outer;
           }
+          let vid_str = entry.version_id_str(parts.hlc_ms, parts.hlc_logical, parts.seq);
+          let key = parts.key.into_owned();
           let mut is_latest = !has_cur_key || cur_key.as_str() != key.as_str();
           if is_latest {
             cur_key.clear();
@@ -567,7 +636,7 @@ impl<
             key,
             version_id: vid_str,
             is_latest,
-            updated_ms: hlc_ms,
+            updated_ms: parts.hlc_ms,
             etag,
             size_byte: entry.size_byte,
             is_delete_marker: entry.is_delete_marker(),

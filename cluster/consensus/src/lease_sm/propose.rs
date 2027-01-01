@@ -1,6 +1,6 @@
 //! Proposal submission, ticket wait loop, and cancellation guards for [`WitnessLeaseHost`].
 
-use core::{future::poll_fn, pin::pin, task::Poll, time::Duration};
+use core::{cell::RefCell, future::poll_fn, pin::pin, task::Poll, time::Duration};
 use std::rc::Rc;
 
 use anydb_spi_cluster::{
@@ -9,7 +9,9 @@ use anydb_spi_cluster::{
 };
 use anydb_spi_type::{Epoch, NodeId as SpiNodeId, ShardId};
 use hio_ctrl::{BackoffState, ExpBackoff};
-use hio_exec::{Deadline, Either, select, sleep, timeout_at, try_now_ns};
+use hio_exec::{
+  Deadline, Either, select, sleep, spawn_local, timeout, timeout_at, try_now_ns, yield_now,
+};
 use hio_rpc::RpcConn;
 use hio_sync::{AbortToken, Notify};
 use hio_trait::UdpDriver;
@@ -20,8 +22,8 @@ use super::{
   codec::MAX_LEASE_CMD_BYTES,
   encode_cmd_into,
   host::{
-    HostRef, LEASE_PROPOSE_TIMEOUT, MAX_IN_FLIGHT_PROPOSE, TAG_LEASE, TicketOutcome, TicketSlot,
-    WitnessLeaseHost, WitnessTopoSink,
+    COMPACT_TIMEOUT, HostRef, LEASE_PROPOSE_TIMEOUT, MAX_IN_FLIGHT_PROPOSE, TAG_LEASE,
+    TicketOutcome, TicketSlot, WireJointSnapshot, WitnessLeaseHost, WitnessTopoSink,
   },
   not_found,
   rpc::{LeaseRpcResp, WireLeaseErr},
@@ -135,13 +137,16 @@ impl<
   }
 
   /// Drains all queued consensus events asynchronously (including external snapshots)
-  /// into [`LeaseStateMachine`] and `topo_sink`, latching any disk read error.
+  /// into [`LeaseStateMachine`] and `topo_sink`, latching fatal errors and recording
+  /// transient failures in host diagnostics.
   pub async fn drain_events_async(host: &HostRef<D, L, S, C>) {
-    let _ = Self::drain_events_async_checked(host).await;
+    match Self::drain_events_async_checked(host).await {
+      DrainStatus::Ready | DrainStatus::Transient(_) | DrainStatus::Latched(_) => {}
+    }
   }
 
   /// Drains queued consensus events asynchronously, returning explicit readiness,
-  /// transient retryable errors, or latched fatal errors.
+  /// transient retryable errors (recorded in host diagnostics), or latched fatal errors.
   pub(super) async fn drain_events_async_checked(host: &HostRef<D, L, S, C>) -> DrainStatus {
     struct AsyncDrainGuard<
       D: UdpDriver + 'static,
@@ -178,7 +183,9 @@ impl<
             Ok(ms) => ms,
             Err(err) => {
               // Check clock before dequeuing so transient failures never drop committed events.
-              return DrainStatus::Transient(WireLeaseErr::from(&err));
+              let wire = WireLeaseErr::from(&err);
+              h.record_transient_drain_err(wire.clone());
+              return DrainStatus::Transient(wire);
             }
           };
           h.draining_async = true;
@@ -208,7 +215,11 @@ impl<
         }
       }
       // Transient snapshot I/O failures leave events queued via DrainRestoreGuard for retry.
-      Err(ConsensusDriverErr::Io(msg)) => DrainStatus::Transient(WireLeaseErr::Io(msg.to_string())),
+      Err(ConsensusDriverErr::Io(msg)) => {
+        let wire = WireLeaseErr::Io(msg.to_string());
+        host.borrow_mut().record_transient_drain_err(wire.clone());
+        DrainStatus::Transient(wire)
+      }
       Err(err) => {
         let spi = SpiDriverErr::from(err);
         let wire = WireLeaseErr::from(&spi);
@@ -216,6 +227,115 @@ impl<
         DrainStatus::Latched(wire)
       }
     }
+  }
+
+  /// Spawns log compaction when enough uncompacted slots have accumulated.
+  pub fn maybe_compact<F>(
+    host: &Rc<RefCell<Self>>,
+    stop_tok: &AbortToken,
+    has_topo_snap: bool,
+    get_topo_snap: F,
+  ) where
+    F: Fn() -> Vec<u8> + 'static,
+  {
+    let witness = {
+      let mut h = host.borrow_mut();
+      if h.compacting || h.compact_target_slot(has_topo_snap).is_none() {
+        return;
+      }
+      h.compacting = true;
+      Rc::clone(&h.witness)
+    };
+    let h_ref = Rc::clone(host);
+    let stop = stop_tok.clone();
+    drop(spawn_local(async move {
+      struct CompactGuard<
+        D: UdpDriver + 'static,
+        L: DurableLog + 'static,
+        S: WitnessTopoSink + 'static,
+        C: RpcConn + 'static,
+      >(HostRef<D, L, S, C>);
+      impl<
+        D: UdpDriver + 'static,
+        L: DurableLog + 'static,
+        S: WitnessTopoSink + 'static,
+        C: RpcConn + 'static,
+      > Drop for CompactGuard<D, L, S, C>
+      {
+        fn drop(&mut self) {
+          self.0.borrow_mut().compacting = false;
+        }
+      }
+      let _guard = CompactGuard(Rc::clone(&h_ref));
+      yield_now().await;
+      match Self::drain_events_async_checked(&h_ref).await {
+        DrainStatus::Ready => {}
+        DrainStatus::Transient(err) | DrainStatus::Latched(err) => {
+          h_ref.borrow_mut().record_compact_err(err);
+          return;
+        }
+      }
+      let (through, joint_snap) = {
+        let mut h = h_ref.borrow_mut();
+        let Some(through) = h.compact_target_slot(has_topo_snap) else {
+          return;
+        };
+        if h.last_compacted_slot.is_some_and(|prev| through.0 <= prev) {
+          return;
+        }
+        let lease_bytes = match h.lease_sm.try_export_snapshot() {
+          Ok(b) => b,
+          Err(err) => {
+            h.latch_drain_error(err);
+            return;
+          }
+        };
+        let topo_bytes = get_topo_snap();
+        let packed = icode::encode(&WireJointSnapshot {
+          lease_bytes: lease_bytes.as_slice(),
+          topo_bytes: topo_bytes.as_slice(),
+        });
+        (through, packed)
+      };
+      let comp_fut = timeout(
+        COMPACT_TIMEOUT,
+        witness.compact_through(Slot(through.0), joint_snap),
+      );
+      match select(stop.aborted(), comp_fut).await {
+        Either::Left(()) => {}
+        Either::Right(Ok(Ok(_))) => {
+          let mut h = h_ref.borrow_mut();
+          h.last_compacted_slot = Some(
+            h.last_compacted_slot
+              .map_or(through.0, |p| p.max(through.0)),
+          );
+        }
+        Either::Right(Ok(Err(err))) => {
+          let mut h = h_ref.borrow_mut();
+          let spi = SpiDriverErr::from(err.clone());
+          h.record_compact_err(WireLeaseErr::from(&spi));
+          match err {
+            ConsensusDriverErr::CorruptSnapshot
+            | ConsensusDriverErr::CorruptRecord(_)
+            | ConsensusDriverErr::Codec(_) => {
+              h.latch_drain_error(spi);
+            }
+            ConsensusDriverErr::Consensus(ConsensusErr::Fenced) => {
+              h.topo_sink.on_state(None, true);
+            }
+            ConsensusDriverErr::Closed
+            | ConsensusDriverErr::Consensus(ConsensusErr::StaleSnapshot { .. }) => {}
+            _ if h.witness.is_fenced() => {
+              h.topo_sink.on_state(None, true);
+            }
+            _ => {}
+          }
+        }
+        Either::Right(Err(_)) => {
+          h_ref.borrow_mut().record_compact_timeout();
+        }
+      }
+    }));
   }
 }
 
@@ -319,7 +439,10 @@ pub(super) async fn propose_cmd_and_wait<
     };
 
     match WitnessLeaseHost::drain_events_async_checked(host).await {
-      DrainStatus::Ready | DrainStatus::Transient(_) => {}
+      DrainStatus::Ready => {}
+      DrainStatus::Transient(_) => {
+        // Transient failure is recorded in host diagnostics; the wait loop below retries drain.
+      }
       DrainStatus::Latched(err) => return Err(SpiDriverErr::from(err)),
     }
     let immediate = {
@@ -394,12 +517,20 @@ pub(super) async fn propose_cmd_and_wait<
           if h.witness.is_drain_in_flight() {
             return Poll::Ready(Ok(WaitStep::WaitDrainIdle));
           }
-          let Ok(now) = h.now_ms() else {
-            return Poll::Ready(Ok(WaitStep::Transient));
+          let now = match h.now_ms() {
+            Ok(ms) => ms,
+            Err(err) => {
+              h.record_transient_drain_err(WireLeaseErr::from(&err));
+              return Poll::Ready(Ok(WaitStep::Transient));
+            }
           };
           match h.witness.try_drain_events() {
             Ok(evs) => h.apply_drained_events(evs, now),
-            Err(_) => return Poll::Ready(Ok(WaitStep::Transient)),
+            Err(err) => {
+              let spi = SpiDriverErr::from(err);
+              h.record_transient_drain_err(WireLeaseErr::from(&spi));
+              return Poll::Ready(Ok(WaitStep::Transient));
+            }
           }
           if let Some(err) = h.corrupt_err.clone() {
             return Poll::Ready(Err(err));

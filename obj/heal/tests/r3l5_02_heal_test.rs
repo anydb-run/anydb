@@ -22,10 +22,12 @@ use ec_stripe::{EcCodec, EcProfile};
 struct FaultStageDrive {
   inner: SpyMemStore,
   reject_stage_put: Rc<Cell<bool>>,
+  reject_state_put: Rc<Cell<bool>>,
   stage_put_attempts: Rc<Cell<usize>>,
   stage_read_err: Rc<Cell<u8>>,
   stage_delete_err: Rc<Cell<bool>>,
   data_range_reads: Rc<Cell<usize>>,
+  corrupt_data_after_reads: Rc<Cell<Option<usize>>>,
 }
 
 impl FaultStageDrive {
@@ -33,22 +35,30 @@ impl FaultStageDrive {
     Self {
       inner: SpyMemStore::new(),
       reject_stage_put: Rc::new(Cell::new(false)),
+      reject_state_put: Rc::new(Cell::new(false)),
       stage_put_attempts: Rc::new(Cell::new(0)),
       stage_read_err: Rc::new(Cell::new(0)),
       stage_delete_err: Rc::new(Cell::new(false)),
       data_range_reads: Rc::new(Cell::new(0)),
+      corrupt_data_after_reads: Rc::new(Cell::new(None)),
     }
   }
 }
 
 impl ObjStore for FaultStageDrive {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    if key.as_str().starts_with("sys/heal/stage/") && !key.as_str().ends_with("/state") {
-      self
-        .stage_put_attempts
-        .set(self.stage_put_attempts.get() + 1);
-      if self.reject_stage_put.get() {
-        return Err(ObjErr::Backend("OutOfSpace".into()));
+    if key.as_str().starts_with("sys/heal/stage/") {
+      if key.as_str().ends_with("/state") {
+        if self.reject_state_put.get() {
+          return Err(ObjErr::Backend("StatePersistErr".into()));
+        }
+      } else {
+        self
+          .stage_put_attempts
+          .set(self.stage_put_attempts.get() + 1);
+        if self.reject_stage_put.get() {
+          return Err(ObjErr::Backend("OutOfSpace".into()));
+        }
       }
     }
     self.inner.put(key, data, cond).await
@@ -76,7 +86,18 @@ impl ObjStore for FaultStageDrive {
         _ => {}
       }
     } else {
-      self.data_range_reads.set(self.data_range_reads.get() + 1);
+      let n = self.data_range_reads.get() + 1;
+      self.data_range_reads.set(n);
+      if self
+        .corrupt_data_after_reads
+        .get()
+        .is_some_and(|limit| n > limit)
+      {
+        return Err(ObjErr::Corrupt {
+          expected: 0xDEAD_BEEF,
+          actual: 0xBAD0_C0DE,
+        });
+      }
     }
     self.inner.range_read(key, range).await
   }
@@ -469,4 +490,137 @@ async fn r3l5_02_stage_cleanup_error_preserves_remaining_bad_drive_progress() {
     pass2_reads, 4,
     "pass 2 must not rescan after cleanup error: pass2_reads={pass2_reads}"
   );
+}
+
+#[hio::test]
+async fn r3l5_02_save_resume_failure_preserves_cursor_and_surfaces_error() {
+  let profile = EcProfile::new(4, 2, 1024).unwrap();
+  let codec = EcCodec::new(profile).unwrap();
+  let orig_len = 16384;
+  let total_shard_len = profile.shard_len(orig_len as u64);
+
+  // Case 1: budget-pause checkpoint persistence fails -> cursor remains 0 and error surfaces.
+  let (_, drives_pause, keys_pause) =
+    setup_fault_drives(&codec, "r3l5_02/save_pause_err", orig_len).await;
+  drives_pause[0]
+    .delete(&keys_pause[0], DeleteCond::any())
+    .await
+    .unwrap();
+  drives_pause[1]
+    .delete(&keys_pause[1], DeleteCond::any())
+    .await
+    .unwrap();
+  for d in &drives_pause {
+    d.reject_state_put.set(true);
+  }
+  let healer = BitrotHealer::new(codec.clone(), HealCfg::default());
+  let mut dedup = HealDeduplicator::new(8);
+  let mut req_pause = WindowHealReq {
+    drive_li: &drives_pause,
+    shard_key_li: &keys_pause,
+    orig_len: orig_len as u64,
+    stored_crc32c: None,
+    generation: 601,
+    resume_shard_off: 0,
+  };
+  let err_pause = healer
+    .heal_object_windowed(
+      &mut req_pause,
+      WindowHealCfg {
+        stripe_window_byte: 2048,
+        max_inflight: 2,
+        max_byte_per_pass: total_shard_len,
+      },
+      &mut dedup,
+    )
+    .await
+    .unwrap_err();
+  assert!(
+    matches!(err_pause, HealErr::Obj(ref msg) if msg.contains("StatePersistErr")),
+    "expected StatePersistErr, got {err_pause:?}"
+  );
+  assert_eq!(req_pause.resume_shard_off, 0);
+
+  // Case 2: stage put fails -> abort_or_save_stage surfaces save_resume_on_pause failure too.
+  let (_, drives_abort, keys_abort) =
+    setup_fault_drives(&codec, "r3l5_02/abort_save_err", orig_len).await;
+  drives_abort[0]
+    .delete(&keys_abort[0], DeleteCond::any())
+    .await
+    .unwrap();
+  for d in &drives_abort {
+    d.reject_stage_put.set(true);
+    d.reject_state_put.set(true);
+  }
+  let mut req_abort = WindowHealReq {
+    drive_li: &drives_abort,
+    shard_key_li: &keys_abort,
+    orig_len: orig_len as u64,
+    stored_crc32c: None,
+    generation: 602,
+    resume_shard_off: 0,
+  };
+  let err_abort = healer
+    .heal_object_windowed(
+      &mut req_abort,
+      WindowHealCfg {
+        stripe_window_byte: 2048,
+        max_inflight: 2,
+        max_byte_per_pass: total_shard_len / 2,
+      },
+      &mut dedup,
+    )
+    .await
+    .unwrap_err();
+  assert!(
+    matches!(
+      err_abort,
+      HealErr::Obj(ref msg)
+        if msg.contains("OutOfSpace") && msg.contains("resume checkpoint save failed")
+    ),
+    "expected combined OutOfSpace + resume checkpoint save error, got {err_abort:?}"
+  );
+  assert_eq!(req_abort.resume_shard_off, 0);
+
+  // Case 3: Unrecoverable during partial rebuild keeps HealErr::Unrecoverable priority even if purge fails.
+  let (shards_unrec, drives_unrec, keys_unrec) =
+    setup_fault_drives(&codec, "r3l5_02/unrec_prio", orig_len).await;
+  drives_unrec[0]
+    .delete(&keys_unrec[0], DeleteCond::any())
+    .await
+    .unwrap();
+  let staged_key =
+    ObjKey::parse("sys/heal/stage/000000000000025b/obj/r3l5_02/unrec_prio/s0/0/0000000000000000")
+      .unwrap();
+  drives_unrec[1]
+    .inner
+    .put(&staged_key, &shards_unrec[0][..512], PutCond::overwrite())
+    .await
+    .unwrap();
+  drives_unrec[1].stage_delete_err.set(true);
+  // Scan reads 8 windows (stripe_window_byte=2048 => 512B/shard); corrupt 2 more shards on rebuild.
+  drives_unrec[2].corrupt_data_after_reads.set(Some(8));
+  drives_unrec[3].corrupt_data_after_reads.set(Some(8));
+  let mut req_unrec = WindowHealReq {
+    drive_li: &drives_unrec,
+    shard_key_li: &keys_unrec,
+    orig_len: orig_len as u64,
+    stored_crc32c: None,
+    generation: 0x25b,
+    resume_shard_off: 0,
+  };
+  let err_unrec = healer
+    .heal_object_windowed(
+      &mut req_unrec,
+      WindowHealCfg {
+        stripe_window_byte: 2048,
+        max_inflight: 2,
+        max_byte_per_pass: total_shard_len / 2,
+      },
+      &mut dedup,
+    )
+    .await
+    .unwrap_err();
+  assert_eq!(err_unrec, HealErr::Unrecoverable);
+  assert_eq!(req_unrec.resume_shard_off, 0);
 }

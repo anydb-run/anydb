@@ -107,6 +107,15 @@ impl DiskCfg {
       checksum_alg: ChecksumAlg::default(),
     }
   }
+
+  pub(crate) fn validate(&self) -> ObjResult<()> {
+    if self.block_byte == 0 {
+      return Err(ObjErr::InvalidArg(
+        "disk config block_byte must be non-zero".into(),
+      ));
+    }
+    Ok(())
+  }
 }
 
 /// Non-blocking exclusive advisory lock guard referencing an open `catalog.lock` descriptor.

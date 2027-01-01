@@ -503,7 +503,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     self.hier_out = prev_hier;
     self.path_li = prev_path;
     let carrier = self.plan.push_node(PlanNode::Lateral { input, depth: 0 })?;
-    self.plan.push_hierarchy(
+    self.plan.try_push_hierarchy(
       carrier,
       HierarchyPlan {
         input,
@@ -516,7 +516,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         max_depth: MAX_HIER_DEPTH,
         uses_prior,
       },
-    );
+    )?;
     let out_base = base_width.saturating_mul(2);
     let out_path_li: Vec<u32> = (0..path_li.len())
       .map(|index| out_base.saturating_add(3).saturating_add(index as u32))

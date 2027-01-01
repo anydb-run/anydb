@@ -27,6 +27,7 @@ mod cfg;
 mod index;
 mod io;
 mod recover;
+mod reinsert;
 mod write;
 
 pub use cfg::{DatasetIdentity, DiskCacheErr, DiskCacheResult, RecoverMode, RegionCfg};
@@ -130,12 +131,16 @@ impl<D: FsExtDriver> RegionCache<D> {
     injected_pool: Option<FixedBufPool<D>>,
   ) -> DiskCacheResult<Self> {
     let align = hio_buf::io_align();
+    let payload_cap = cfg::payload_capacity(cfg.region_byte, align);
     if cfg.region_cnt < MIN_REGION_CNT
       || cfg.region_cnt > MAX_REGION_CNT
       || cfg.region_byte < (align as u64).saturating_mul(2)
       || cfg.region_byte > u64::from(u32::MAX)
       || !cfg.region_byte.is_multiple_of(align as u64)
-      || cfg.write_buf_byte as u64 > cfg::payload_capacity(cfg.region_byte, align)
+      || cfg.write_buf_byte as u64 > payload_cap
+      || cfg.reclaim_invalid_ratio_pct > 100
+      || cfg.reinsert_max_bytes as u64 > payload_cap
+      || cfg.hot_hit_threshold == 0
       || align < io::MIN_HEADER_ALIGN
       || cfg.dataset_id.as_ref().is_some_and(|id| !id.is_valid())
     {
@@ -246,6 +251,18 @@ impl<D: FsExtDriver> RegionCache<D> {
     self.state.borrow().evicted_entry_cnt
   }
 
+  /// Total live entries preserved across region reclamation via hot-block reinsertion.
+  #[must_use]
+  pub fn reinserted_entry_cnt(&self) -> u64 {
+    self.state.borrow().reinserted_entry_cnt
+  }
+
+  /// Total entry frame bytes preserved across region reclamation via hot-block reinsertion.
+  #[must_use]
+  pub fn reinserted_bytes(&self) -> u64 {
+    self.state.borrow().reinserted_bytes
+  }
+
   /// Number of regions truncated and quarantined during startup `Safe` recovery.
   #[must_use]
   pub fn recover_corrupt_region_cnt(&self) -> u64 {
@@ -287,6 +304,16 @@ impl<D: FsExtDriver> RegionCache<D> {
       }
     }
     if inflight_hit {
+      return true;
+    }
+    let mut reinsert_hit = false;
+    for inflight in state.reinsert_inflight.iter_mut() {
+      if inflight.kh == kh && !inflight.removed {
+        inflight.removed = true;
+        reinsert_hit = true;
+      }
+    }
+    if reinsert_hit {
       return true;
     }
     let mut unconfirmed_hit = false;
@@ -642,7 +669,12 @@ impl<D: FsExtDriver> RegionCache<D> {
         let flen = slot.frame_len() as usize;
         if let Some(frame) = state.stage_buf.get(rel..rel + flen) {
           return match verify_entry_frame(frame, rid as u32, cur_epoch, key) {
-            EntryVerify::Hit(val) => (Ok(Some(Rc::<[u8]>::from(val))), Some(rid)),
+            EntryVerify::Hit(val) => {
+              let out = Rc::<[u8]>::from(val);
+              drop(state);
+              self.state.borrow_mut().bump_hit_if_same(kh, slot);
+              (Ok(Some(out)), Some(rid))
+            }
             EntryVerify::KeyMismatch => (Ok(None), Some(rid)),
             EntryVerify::Corrupt => {
               drop(state);
@@ -691,25 +723,24 @@ impl<D: FsExtDriver> RegionCache<D> {
     if used_fixed {
       self.fixed_read_cnt.set(self.fixed_read_cnt.get() + 1);
     }
-    let still_live = {
-      let state = self.state.borrow();
-      !state.region_li[rid].quarantined
-        && state.is_slot_live(slot)
-        && state.index.get(&kh).is_some_and(|cur| {
-          cur.region_id() == rid && cur.epoch_lo() == slot.epoch_lo() && cur.off() == slot.off()
-        })
-    };
+    let mut state = self.state.borrow_mut();
+    let still_live = !state.region_li[rid].quarantined
+      && state.is_slot_live(slot)
+      && state.index.get(&kh).is_some_and(|cur| cur.same_entry(slot));
     if !still_live {
       return (Ok(None), None);
     }
     match outcome {
-      io::ReadOutcome::Hit(val) => (Ok(Some(val)), Some(rid)),
+      io::ReadOutcome::Hit(val) => {
+        state.bump_hit_if_same(kh, slot);
+        (Ok(Some(val)), Some(rid))
+      }
       io::ReadOutcome::KeyMismatch => (Ok(None), Some(rid)),
       io::ReadOutcome::Corrupt => {
         self
           .corrupt_cnt
           .set(self.corrupt_cnt.get().saturating_add(1));
-        self.state.borrow_mut().remove_if_same(kh, slot);
+        state.remove_if_same(kh, slot);
         (Err(DiskCacheErr::Corrupt), Some(rid))
       }
       io::ReadOutcome::IoErr(err) => (Err(map_io(err)), Some(rid)),

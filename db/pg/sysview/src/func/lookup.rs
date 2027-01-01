@@ -15,10 +15,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         } else if missing_pk_constraint(&table).is_some() {
           let oid_map =
             scope_oid_map.get_or_insert_with(|| cached_db_oid_map(self.ctx, self.source, org, db));
-          effective_index_li(&table, oid_map)
-            .into_iter()
-            .find(|(item, _)| item.pg_oid == oid)
-            .map(|(item, _)| item)
+          synthesized_pk_index(&table, oid_map).filter(|item| item.pg_oid == oid)
         } else {
           None
         };

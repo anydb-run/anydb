@@ -2,7 +2,7 @@
 
 use core::str::FromStr;
 
-use anydb_pg_proto::{DynamicOidMap, PgLsn, PgOutputVersion, ReplMsg, quote_ident};
+use anydb_pg_proto::{BeMessage, DynamicOidMap, PgLsn, PgOutputVersion, ReplMsg, quote_ident};
 use hio_exec::{Either, select};
 use hio_sync::AbortToken;
 
@@ -343,7 +343,7 @@ impl PgReplSubscriber {
       let message = match self.client.recv().await {
         Ok(Some(message)) => message,
         Ok(None) => {
-          let _ = self.send_status().await;
+          self.send_status().await?;
           return Ok(());
         }
         Err(err) => return Err(Error::Backend(err.to_string())),
@@ -434,8 +434,10 @@ impl PgReplSubscriber {
       };
       match frame.tag {
         b'D' if err_msg.is_none() => row_li.push(parse_data_row(frame.body)?),
-        b'E' => err_msg = Some(error_text(frame.body)),
+        b'E' => err_msg = Some(error_text(frame.body)?),
         b'Z' => {
+          BeMessage::parse_body(b'Z', frame.body)
+            .map_err(|err| Error::Protocol(err.to_string()))?;
           return match err_msg {
             Some(msg) => Err(Error::Protocol(msg)),
             None => Ok(row_li),

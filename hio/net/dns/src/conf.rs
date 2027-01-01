@@ -369,8 +369,6 @@ fn encode_punycode_label(label: &str, out: &mut String) -> Option<()> {
   const BASE: u32 = 36;
   const TMIN: u32 = 1;
   const TMAX: u32 = 26;
-  const SKEW: u32 = 38;
-  const DAMP: u32 = 700;
   const INITIAL_BIAS: u32 = 72;
   const INITIAL_N: u32 = 0x80;
 

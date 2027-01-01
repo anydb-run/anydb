@@ -19,6 +19,7 @@ use super::{
   scalar::order_named_arg,
 };
 mod plugin;
+mod poly;
 mod row_json;
 
 use crate::binder::{
@@ -441,17 +442,21 @@ impl<C: CatalogView> Binder<'_, C> {
         {
           common = SqlType::Numeric;
         }
-        if common != SqlType::Unknown {
-          for expr in &mut arg_id_li {
-            let context = if self.is_text_literal(*expr) {
-              CastContext::Explicit
-            } else if common == SqlType::Numeric && self.is_float_literal(*expr) {
-              CastContext::Assignment
-            } else {
-              CastContext::Implicit
-            };
-            *expr = self.cast_expr(*expr, common, context)?;
-          }
+        // PostgreSQL's `select_common_type` resolves all-`unknown` inputs
+        // (such as `greatest('a', 'b')` or `greatest(NULL, NULL)`) to `text`
+        // and coerces every argument to that common type.
+        if common == SqlType::Unknown {
+          common = SqlType::Text;
+        }
+        for expr in &mut arg_id_li {
+          let context = if self.is_text_literal(*expr) {
+            CastContext::Explicit
+          } else if common == SqlType::Numeric && self.is_float_literal(*expr) {
+            CastContext::Assignment
+          } else {
+            CastContext::Implicit
+          };
+          *expr = self.cast_expr(*expr, common, context)?;
         }
         extremum_ty = common;
       }
@@ -570,10 +575,16 @@ impl<C: CatalogView> Binder<'_, C> {
     } else if func == FuncId::Unnest {
       // `unnest` is a set-returning function whose result type is the array
       // element type. The projection executor expands the rows.
-      arg_id_li
+      let arg = arg_id_li
         .first()
-        .and_then(|expr| self.ty_of(*expr).sql_type.array_element())
-        .unwrap_or(SqlType::Text)
+        .ok_or(Error::Internal("unnest missing argument"))?;
+      let arg_ty = self.ty_of(*arg).sql_type;
+      arg_ty.array_element().ok_or_else(|| {
+        Error::TypeMismatch(Box::new(anydb_plan::TypeMismatchError {
+          from: arg_ty.name(),
+          to: SqlType::AnyArray.name(),
+        }))
+      })?
     } else if func == FuncId::GenerateSubscripts {
       // A target-list call yields one integer row per array subscript; the
       // projection executor expands the array this call returns.
@@ -584,15 +595,10 @@ impl<C: CatalogView> Binder<'_, C> {
       SqlType::Int4
     } else if matches!(func, FuncId::Greatest | FuncId::Least) {
       // The result follows the common supertype of every argument.
-      if extremum_ty != SqlType::Unknown {
-        extremum_ty
-      } else {
-        arg_id_li
-          .iter()
-          .map(|expr| self.ty_of(*expr).sql_type)
-          .find(|ty| *ty != SqlType::Unknown)
-          .unwrap_or(SqlType::Text)
+      if extremum_ty == SqlType::Unknown {
+        return Err(Error::Internal("greatest/least missing common type"));
       }
+      extremum_ty
     } else if matches!(func, FuncId::JsonbArrayElements | FuncId::JsonArrayElements) {
       // A set-returning call in a target list yields one element per row;
       // the projection executor expands the array the runtime returns.
@@ -612,10 +618,12 @@ impl<C: CatalogView> Binder<'_, C> {
     } else if numeric_math {
       SqlType::Numeric
     } else if is_any(signature.ret) {
-      arg_id_li
-        .first()
-        .map(|expr| self.ty_of(*expr).sql_type)
-        .unwrap_or(SqlType::Text)
+      self.resolve_polymorphic_ret(
+        signature.arg_li,
+        signature.ret,
+        &mut arg_id_li,
+        matches!(func, FuncId::Nvl | FuncId::Nvl2 | FuncId::OracleDecode),
+      )?
     } else {
       signature.ret
     };

@@ -426,14 +426,22 @@ impl EmbedPluginHost {
   }
 
   /// Available extensions merged across built-in Rust plugins and discovered `.control` manifests.
-  pub fn available_extension_li(&self, registry: &PluginRegistry) -> Vec<AvailableExtension> {
+  pub fn available_extension_li(
+    &self,
+    registry: &PluginRegistry,
+  ) -> PgResult<Vec<AvailableExtension>> {
     #[cfg(feature = "pg_abi")]
     let mut out = registry.available_li();
     #[cfg(not(feature = "pg_abi"))]
     let out = registry.available_li();
     #[cfg(feature = "pg_abi")]
     if self.native_abi_enabled() {
-      for ctrl in self.abi.borrow().available_control_li() {
+      let ctrl_li = self
+        .abi
+        .borrow()
+        .try_available_control_li()
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      for ctrl in ctrl_li {
         let cname = normalize_ext_name(&ctrl.name);
         if !out.iter().any(|existing| existing.name == cname) {
           let installed_version = registry.installed(&cname).map(|ext| ext.version.clone());
@@ -447,7 +455,7 @@ impl EmbedPluginHost {
       }
       out.sort_by(|a, b| a.name.cmp(&b.name));
     }
-    out
+    Ok(out)
   }
 
   /// Records `(schema_id, object_id)` of a persisted extension.

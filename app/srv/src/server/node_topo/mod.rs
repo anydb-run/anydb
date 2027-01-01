@@ -83,6 +83,7 @@ mod witness_rpc;
 
 pub use coord::NodeTopoCoord;
 #[cfg(any(
+  all(feature = "role-obj", feature = "role-consensus"),
   feature = "role-kv",
   feature = "role-sql",
   feature = "role-s3",

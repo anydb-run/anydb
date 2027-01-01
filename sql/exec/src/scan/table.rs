@@ -604,18 +604,17 @@ impl<B: KvStore> TableScanExec<B> {
           let row_no = self.row_seq;
           if !self.sys_col_li.is_empty() {
             row.resize(total_len, OwnedDatum::Null);
-            for (sys_idx, sys) in self.sys_col_li.iter().enumerate() {
+            let sys_val = SysColVal {
+              table_oid: oid,
+              row_no,
+              // `xmin` requests never take this sparse path.
+              xmin: None,
+              xmax: 0,
+            };
+            for (sys_idx, &sys) in self.sys_col_li.iter().enumerate() {
               let slot = user_len.saturating_add(sys_idx);
               if slot_li.contains(&slot) {
-                row[slot] = match sys {
-                  SystemColumn::TableOid => OwnedDatum::Oid(oid),
-                  // `xmin` requests never take this sparse path.
-                  SystemColumn::Xmin => OwnedDatum::Null,
-                  SystemColumn::Xmax | SystemColumn::Cmin | SystemColumn::Cmax => {
-                    OwnedDatum::Uint4(0)
-                  }
-                  SystemColumn::Ctid => OwnedDatum::Text(ctid_text(row_no)),
-                };
+                row[slot] = sys_val.datum(sys);
               }
             }
           }
@@ -742,17 +741,11 @@ impl<B: KvStore> TableScanExec<B> {
               }
             }
           }
-          for (sys_idx, sys) in self.sys_col_li.iter().enumerate() {
+          let sys_val = SysColVal::scan(oid, row_no, xmin);
+          for (sys_idx, &sys) in self.sys_col_li.iter().enumerate() {
             let slot = user_len.saturating_add(sys_idx);
             if slot_li.contains(&slot) {
-              sparse[slot] = match sys {
-                SystemColumn::TableOid => OwnedDatum::Oid(oid),
-                SystemColumn::Xmin => OwnedDatum::Uint4(xmin as u32),
-                SystemColumn::Xmax | SystemColumn::Cmin | SystemColumn::Cmax => {
-                  OwnedDatum::Uint4(0)
-                }
-                SystemColumn::Ctid => OwnedDatum::Text(ctid_text(row_no)),
-              };
+              sparse[slot] = sys_val.datum(sys);
             }
           }
           sparse

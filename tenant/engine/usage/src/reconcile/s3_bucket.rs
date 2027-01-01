@@ -24,9 +24,9 @@ use crate::{
   kv::{CasAttempt, cas_commit_result, commit_txn_mutations, map_kv_err, retry_cas},
   ops::{
     UsageCtx, db_summary_with_incarnation, decode_rollup_pair, month_keys_for_range,
-    org_space_from_rollups, push_db_summary_with_incarnation, push_org_space_mutations,
-    push_user_space_mutations, read_many_txn, settle_space_months, subtract_db_from_org,
-    subtract_db_from_user, target_engine_id, user_space_from_rollups,
+    push_db_summary_with_incarnation, push_org_space_mutations, push_user_space_mutations,
+    read_many_txn, settle_space_months, subtract_db_from_org, subtract_db_from_user,
+    target_engine_id, try_org_space_from_rollups, try_user_space_from_rollups,
   },
   summary::{DbSummary, OrgSpaceSummary, UserSpaceSummary},
 };
@@ -146,12 +146,13 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       let space_fetched = read_many_txn(&txn, &space_keys, budget).await?;
       let mut user_space = match &user_pair {
         Some(pair) => {
-          decode_rollup_pair(&space_fetched, pair, user_space_from_rollups)?.unwrap_or_default()
+          decode_rollup_pair(&space_fetched, pair, try_user_space_from_rollups)?.unwrap_or_default()
         }
         None => UserSpaceSummary::default(),
       };
       let mut org_space =
-        decode_rollup_pair(&space_fetched, &org_pair, org_space_from_rollups)?.unwrap_or_default();
+        decode_rollup_pair(&space_fetched, &org_pair, try_org_space_from_rollups)?
+          .unwrap_or_default();
       let ancestor_spaces = decode_ancestor_spaces(&space_fetched, &ancestor_pairs)?;
 
       let mut month_keys = Vec::new();
@@ -313,12 +314,13 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       let space_fetched = read_many_txn(&txn, &space_keys, budget).await?;
       let mut user_space = match &user_pair {
         Some(pair) => {
-          decode_rollup_pair(&space_fetched, pair, user_space_from_rollups)?.unwrap_or_default()
+          decode_rollup_pair(&space_fetched, pair, try_user_space_from_rollups)?.unwrap_or_default()
         }
         None => UserSpaceSummary::default(),
       };
       let mut org_space =
-        decode_rollup_pair(&space_fetched, &org_keys, org_space_from_rollups)?.unwrap_or_default();
+        decode_rollup_pair(&space_fetched, &org_keys, try_org_space_from_rollups)?
+          .unwrap_or_default();
       let ancestor_spaces = decode_ancestor_spaces(&space_fetched, &ancestor_pairs)?;
 
       let settle_to = at_hour.max(db_summary.as_of_hour);

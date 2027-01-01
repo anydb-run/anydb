@@ -318,7 +318,10 @@ fn function_subcalls_do_not_double_count_usage() -> TestResult {
     assert_eq!(out.as_slice(), b"$5\r\nhello\r\n");
     meter.flush();
     collector.drain();
-    let rows = collector.batch().snapshot_dirty_li();
+    let rows = collector
+      .batch()
+      .try_snapshot_dirty_li()
+      .expect("snapshot_dirty_li");
     assert_eq!(rows.len(), 1);
     let delta: RawUsageDelta = rows[0].1;
     assert_eq!(delta.read_byte, raw.len() as u64);

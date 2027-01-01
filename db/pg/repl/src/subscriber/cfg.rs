@@ -108,6 +108,8 @@ pub struct SubscriberCfg {
   pub publication_li: Vec<String>,
   /// Whether `START_REPLICATION` and initial `COPY` negotiate binary format.
   pub binary: bool,
+  /// Require `SCRAM-SHA-256` instead of accepting `AuthenticationOk` in `Init`.
+  pub require_scram: bool,
 }
 
 impl SubscriberCfg {
@@ -135,6 +137,7 @@ impl SubscriberCfg {
       proto_version: PgOutputVersion::V4,
       publication_li: Vec::new(),
       binary: false,
+      require_scram: false,
     }
   }
 
@@ -202,6 +205,7 @@ impl SubscriberCfg {
     if let Some(name) = self.server_name.as_deref() {
       cfg = cfg.with_server_name(name);
     }
+    cfg = cfg.with_require_scram(self.require_scram);
     Ok(cfg)
   }
 }

@@ -235,23 +235,27 @@ impl<
     let kv = self.plane.store();
     let mut orphan_blobs = Vec::new();
     let mut stat_delta = ObjStatDelta::default();
-    let mut prev_hlc = prev_cur.map_or(0, |c| c.updated_ms);
-    let mut prev_logical = 0u32;
+    let mut prev_hlc = prev_cur.map_or(0, |c| c.updated_ms.max(c.hlc_physical_ms));
+    let mut prev_logical = prev_cur.map_or(0, |c| c.hlc_logical);
 
-    // Inspect latest committed VersionListEntry at LATEST without pulling 16 KiB inline_data
-    // or triggering a txn-leased scan across shards; `txn` has no prior VersionList writes here.
-    let (vs, ve) = version_list_object_range(bucket_id, key);
-    let latest_pairs = kv.scan(&KeyRange::forward(vs, ve, 1), None, None).await?;
-    if let Some(first) = latest_pairs.first() {
-      let Some((_, _, hlc_physical_ms, hlc_logical, _)) = decode_version_list_parts(&first.key)
-      else {
-        return Err(internal("corrupt VersionList key"));
-      };
-      if hlc_physical_ms > prev_hlc {
-        prev_hlc = hlc_physical_ms;
-        prev_logical = hlc_logical;
-      } else if hlc_physical_ms == prev_hlc {
-        prev_logical = prev_logical.max(hlc_logical);
+    // Unversioned buckets cannot regress from Enabled/Suspended (xml_config.rs) and hold at
+    // most one current "null" row whose HLC coordinates are already present on `prev_cur`.
+    if versioning != BucketVersioningState::Unversioned {
+      // Inspect latest committed VersionListEntry at LATEST without pulling 16 KiB inline_data
+      // or triggering a txn-leased scan across shards; `txn` has no prior VersionList writes here.
+      let (vs, ve) = version_list_object_range(bucket_id, key);
+      let latest_pairs = kv.scan(&KeyRange::forward(vs, ve, 1), None, None).await?;
+      if let Some(first) = latest_pairs.first() {
+        let Some((_, _, hlc_physical_ms, hlc_logical, _)) = decode_version_list_parts(&first.key)
+        else {
+          return Err(internal("corrupt VersionList key"));
+        };
+        if hlc_physical_ms > prev_hlc {
+          prev_hlc = hlc_physical_ms;
+          prev_logical = hlc_logical;
+        } else if hlc_physical_ms == prev_hlc {
+          prev_logical = prev_logical.max(hlc_logical);
+        }
       }
     }
 

@@ -115,6 +115,8 @@ pub struct WitnessNetStats {
   pub snap_install_err: u64,
   /// Failed asynchronous snapshot spool file cleanup operations.
   pub snap_spool_cleanup_err: u64,
+  /// Failed external snapshot pruning operations.
+  pub snap_prune_err: u64,
   /// Peak simultaneously queued outbound bytes across peers.
   pub peak_outbox_bytes: usize,
   /// Current reserved snapshot queue bytes.
@@ -514,7 +516,16 @@ pub(super) async fn persist_loop<
         }
         let keep_epoch = inner.current_keep_snap_epoch();
         let pinned = inner.collect_pinned_snap_epochs();
-        let _ = log.snap_store().prune_snapshots(keep_epoch, &pinned).await;
+        if log
+          .snap_store()
+          .prune_snapshots(keep_epoch, &pinned)
+          .await
+          .is_err()
+        {
+          inner.update_stats(|s| {
+            s.snap_prune_err = s.snap_prune_err.saturating_add(1);
+          });
+        }
         continue;
       }
       PersistWork::Jobs(batch) => batch,

@@ -204,7 +204,11 @@ async fn weight<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) ->
     .await?;
   let reply: PoolGenerationReply = admin_http::parse_json(&resp)?;
   let set = generation_set("pool weight", reply.ok, reply.generation);
-  write_set(out, cfg.format, &set)
+  write_set(out, cfg.format, &set)?;
+  if !reply.ok {
+    return Err(client.failed_reply(&resp, "pool weight"));
+  }
+  Ok(())
 }
 
 async fn drain<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> Result<()> {
@@ -216,7 +220,11 @@ async fn drain<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> 
     .await?;
   let reply: PoolGenerationReply = admin_http::parse_json(&resp)?;
   let set = generation_set("pool drain", reply.ok, reply.generation);
-  write_set(out, cfg.format, &set)
+  write_set(out, cfg.format, &set)?;
+  if !reply.ok {
+    return Err(client.failed_reply(&resp, "pool drain"));
+  }
+  Ok(())
 }
 
 async fn drive<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> Result<()> {
@@ -238,7 +246,11 @@ async fn drive<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> 
       Some(reply.generation.to_string()),
     ]],
   );
-  write_set(out, cfg.format, &set)
+  write_set(out, cfg.format, &set)?;
+  if !reply.ok {
+    return Err(client.failed_reply(&resp, "pool drive"));
+  }
+  Ok(())
 }
 
 async fn rebalance<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) -> Result<()> {
@@ -280,13 +292,20 @@ async fn rebalance<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W)
       Some(reply.cleaned_up.to_string()),
       Some(reply.decommissioned_pools.to_string()),
       Some(reply.errors.to_string()),
-      reply.last_error,
+      reply.last_error.clone(),
       Some(reply.batch_cnt.to_string()),
       Some(reply.completed.to_string()),
       Some(reply.stopped.to_string()),
     ]],
   );
-  write_set(out, cfg.format, &set)
+  write_set(out, cfg.format, &set)?;
+  if !reply.ok {
+    return Err(match reply.last_error.as_deref() {
+      Some(err) if !err.trim().is_empty() => Error::Admin(format!("pool rebalance failed: {err}")),
+      _ => client.failed_reply(&resp, "pool rebalance"),
+    });
+  }
+  Ok(())
 }
 
 fn join_u32(value_li: &[u32]) -> String {
@@ -305,21 +324,31 @@ async fn expand<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut W) ->
   };
   let client = AdminClient::from_matches(matches)?;
   let resp = client.request("POST", path, Some(&body)).await?;
-  let set = if preflight {
+  let (set, ok) = if preflight {
     let reply: PoolPreflightReply = admin_http::parse_json(&resp)?;
     let status = if reply.ok { "ok" } else { "error" };
-    ResultSet::from_text(
-      &["operation", "status"],
-      vec![vec![
-        Some(String::from(operation)),
-        Some(String::from(status)),
-      ]],
+    (
+      ResultSet::from_text(
+        &["operation", "status"],
+        vec![vec![
+          Some(String::from(operation)),
+          Some(String::from(status)),
+        ]],
+      ),
+      reply.ok,
     )
   } else {
     let reply: PoolGenerationReply = admin_http::parse_json(&resp)?;
-    generation_set(operation, reply.ok, reply.generation)
+    (
+      generation_set(operation, reply.ok, reply.generation),
+      reply.ok,
+    )
   };
-  write_set(out, cfg.format, &set)
+  write_set(out, cfg.format, &set)?;
+  if !ok {
+    return Err(client.failed_reply(&resp, operation));
+  }
+  Ok(())
 }
 
 fn generation_set(operation: &str, ok: bool, generation: u64) -> ResultSet {

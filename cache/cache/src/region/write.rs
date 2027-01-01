@@ -8,7 +8,7 @@ use hio_trait::FsExtDriver;
 
 use super::{
   DiskCacheErr, DiskCacheResult, REGION_SCRATCH_HIGH_WATER_CAP, RegionCache,
-  index::{CacheState, InflightDirect, KeyHash, MAX_FRAME_LEN, RegionMeta, Slot},
+  index::{CacheState, InflightDirect, KeyHash, MAX_FRAME_LEN, Slot},
   io, map_io, round_up, trim_vec_cap,
 };
 use crate::{
@@ -28,7 +28,11 @@ pub(super) struct DirectGuardSlot {
 }
 
 #[inline]
-fn clear_stage_buf<D: FsExtDriver>(state: &mut CacheState<D>, write_buf_byte: usize, align: usize) {
+pub(super) fn clear_stage_buf<D: FsExtDriver>(
+  state: &mut CacheState<D>,
+  write_buf_byte: usize,
+  align: usize,
+) {
   state.stage_buf.clear();
   trim_vec_cap(
     &mut state.stage_buf,
@@ -184,41 +188,8 @@ impl<D: FsExtDriver> Drop for FlushFlagGuard<'_, D> {
   }
 }
 
-fn all_quarantined_err() -> DiskCacheErr {
+pub(super) fn all_quarantined_err() -> DiskCacheErr {
   DiskCacheErr::Io(Box::new(StdIoError::other("all cache regions quarantined")))
-}
-
-fn invalidate_region_for_reclaim<D: FsExtDriver>(
-  state: &mut CacheState<D>,
-  region_id: usize,
-  new_gen: u64,
-  align: usize,
-) {
-  let meta = &mut state.region_li[region_id];
-  if meta.epoch > 0 {
-    state.total_live_bytes = state.total_live_bytes.saturating_sub(meta.live_bytes);
-    state.total_live_entries = state.total_live_entries.saturating_sub(meta.live_entries);
-    state.evicted_entry_cnt = state.evicted_entry_cnt.saturating_add(meta.live_entries);
-    state.evicted_region_cnt = state.evicted_region_cnt.saturating_add(1);
-  }
-  let quarantined = meta.quarantined;
-  let existing = meta.file.take();
-  *meta = RegionMeta {
-    file: existing,
-    quarantined,
-    ..RegionMeta::empty(align as u64)
-  };
-  if region_id == state.active_id {
-    state.active_tainted = true;
-    state.stage_base_off = align as u64;
-    state.stage_buf.clear();
-    state.stage_entry_cnt = 0;
-    state.dirty_stage = false;
-  }
-  state.purge_before_epoch_wrap(region_id, new_gen);
-  state
-    .unconfirmed_direct
-    .retain(|&(_, rid, _)| rid != region_id);
 }
 
 fn checked_entry_frame_len(key: &[u8], val: &[u8]) -> DiskCacheResult<usize> {
@@ -299,7 +270,7 @@ impl<D: FsExtDriver> RegionCache<D> {
   fn next_reclaim_target(&self) -> DiskCacheResult<(usize, u64)> {
     let state = self.state.borrow();
     let next_id = state
-      .next_writable_region()
+      .next_writable_region(self.align, self.cfg.reclaim_invalid_ratio_pct)
       .ok_or_else(all_quarantined_err)?;
     Ok((next_id, state.next_gen))
   }
@@ -318,7 +289,9 @@ impl<D: FsExtDriver> RegionCache<D> {
         return Ok(());
       }
       let (next_id, next_gen) = self.next_reclaim_target()?;
-      self.reclaim_region_locked(next_id, next_gen).await?;
+      self
+        .reclaim_region_locked(next_id, next_gen, self.align)
+        .await?;
     }
   }
 
@@ -326,7 +299,7 @@ impl<D: FsExtDriver> RegionCache<D> {
     enum TombstoneStep {
       DropFront,
       FlushOnly,
-      FlushAndReclaim,
+      FlushAndReclaim(usize),
       Append,
     }
 
@@ -361,9 +334,10 @@ impl<D: FsExtDriver> RegionCache<D> {
           } else if state.stage_base_off.saturating_add(needed_aligned as u64)
             > self.effective_region_byte
           {
+            let reserve = round_up(BATCH_HDR_LEN + frame_len + BATCH_TAIL_LEN, self.align);
             state
-              .next_writable_region()
-              .map(|_| TombstoneStep::FlushAndReclaim)
+              .next_writable_region(self.align, self.cfg.reclaim_invalid_ratio_pct)
+              .map(|_| TombstoneStep::FlushAndReclaim(reserve))
               .ok_or_else(all_quarantined_err)
           } else {
             Ok(TombstoneStep::Append)
@@ -375,10 +349,12 @@ impl<D: FsExtDriver> RegionCache<D> {
       match step? {
         TombstoneStep::DropFront => drop(self.state.borrow_mut().pending_tombstones.pop_front()),
         TombstoneStep::FlushOnly => self.flush_stage_locked().await?,
-        TombstoneStep::FlushAndReclaim => {
+        TombstoneStep::FlushAndReclaim(reserve) => {
           self.flush_stage_locked().await?;
           let (next_id, next_gen) = self.next_reclaim_target()?;
-          self.reclaim_region_locked(next_id, next_gen).await?;
+          self
+            .reclaim_region_locked(next_id, next_gen, reserve)
+            .await?;
         }
         TombstoneStep::Append => {
           let should_flush = {
@@ -567,26 +543,37 @@ impl<D: FsExtDriver> RegionCache<D> {
 
   pub(super) async fn put_one_locked(&self, key: &[u8], val: &[u8]) -> DiskCacheResult<()> {
     let frame_len = checked_entry_frame_len(key, val)?;
-    let _ = self.direct_write_len(self.align as u64, frame_len)?;
+    let reserve_bytes = self.direct_write_len(self.align as u64, frame_len)?;
+    let max_reclaims = self.cfg.region_cnt.saturating_add(1);
+    let mut reclaim_tries = 0_usize;
 
-    self.reclaim_if_tainted_locked().await?;
+    loop {
+      self.reclaim_if_tainted_locked().await?;
 
-    let need_reclaim = {
-      let state = self.state.borrow();
-      let cur_prefix = if state.stage_buf.is_empty() {
-        BATCH_HDR_LEN
-      } else {
-        state.stage_buf.len()
+      let need_reclaim = {
+        let state = self.state.borrow();
+        let cur_prefix = if state.stage_buf.is_empty() {
+          BATCH_HDR_LEN
+        } else {
+          state.stage_buf.len()
+        };
+        let needed_aligned = round_up(cur_prefix + frame_len + BATCH_TAIL_LEN, self.align);
+        state.stage_base_off.saturating_add(needed_aligned as u64) > self.effective_region_byte
       };
-      let needed_aligned = round_up(cur_prefix + frame_len + BATCH_TAIL_LEN, self.align);
-      state.stage_base_off.saturating_add(needed_aligned as u64) > self.effective_region_byte
-    };
 
-    if need_reclaim {
+      if !need_reclaim {
+        break;
+      }
+      if reclaim_tries >= max_reclaims {
+        return Err(DiskCacheErr::EntryTooLarge);
+      }
+      reclaim_tries = reclaim_tries.saturating_add(1);
       let _ = self.next_reclaim_target()?;
       self.flush_stage_locked().await?;
       let (next_id, next_gen) = self.next_reclaim_target()?;
-      self.reclaim_region_locked(next_id, next_gen).await?;
+      self
+        .reclaim_region_locked(next_id, next_gen, reserve_bytes)
+        .await?;
     }
 
     let direct_batch = {
@@ -683,74 +670,6 @@ impl<D: FsExtDriver> RegionCache<D> {
       state.stage_base_off = state.stage_base_off.saturating_add(write_len as u64);
       state.region_li[ctx.active_id].write_off = state.stage_base_off;
       state.region_li[ctx.active_id].last_batch_crc = batch.batch_crc;
-    }
-    Ok(())
-  }
-
-  async fn reclaim_region_locked(&self, region_id: usize, new_gen: u64) -> DiskCacheResult<()> {
-    if new_gen == 0 {
-      return Err(DiskCacheErr::InvalidCfg);
-    }
-    let (direct_req, existing_file) = {
-      let state = self.state.borrow();
-      if state.region_li[region_id].quarantined {
-        return Err(all_quarantined_err());
-      }
-      (
-        state.direct_active,
-        state.region_li[region_id].file.as_ref().map(Rc::clone),
-      )
-    };
-    let next_gen = new_gen.checked_add(1).ok_or(DiskCacheErr::InvalidCfg)?;
-    let req = io::InitRegionReq {
-      root: &self.cfg.root,
-      region_id: region_id as u32,
-      epoch: new_gen,
-      region_byte: self.effective_region_byte,
-      direct: direct_req,
-      align: self.align,
-      dataset_id: self.cfg.dataset_id.as_ref(),
-    };
-    let new_file = if let Some(file) = existing_file {
-      if file.stat().await.map_err(map_io)?.size == self.effective_region_byte {
-        {
-          let mut state = self.state.borrow_mut();
-          if state.region_li[region_id].quarantined {
-            return Err(all_quarantined_err());
-          }
-          invalidate_region_for_reclaim(&mut state, region_id, new_gen, self.align);
-        }
-        io::reclaim_region_in_place(&file, req).await?;
-        None
-      } else {
-        Some(io::init_region_fresh(&self.driver, req).await?)
-      }
-    } else {
-      Some(io::init_region(&self.driver, req).await?)
-    };
-
-    let rejected_file = {
-      let mut state = self.state.borrow_mut();
-      if state.region_li[region_id].quarantined {
-        new_file
-      } else {
-        if let Some(file) = new_file {
-          invalidate_region_for_reclaim(&mut state, region_id, new_gen, self.align);
-          state.region_li[region_id].file = Some(Rc::new(file));
-        }
-        state.next_gen = next_gen;
-        state.region_li[region_id].epoch = new_gen;
-        state.active_id = region_id;
-        state.active_tainted = false;
-        state.compact_if_oversized();
-        state.stage_base_off = self.align as u64;
-        clear_stage_buf(&mut state, self.cfg.write_buf_byte, self.align);
-        None
-      }
-    };
-    if let Some(rejected) = rejected_file {
-      let _ = rejected.close().await;
-      return Err(all_quarantined_err());
     }
     Ok(())
   }

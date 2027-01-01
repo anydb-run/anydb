@@ -17,17 +17,17 @@ use icode::{Decode, Encode};
 
 use crate::{
   proto::{
-    CONFIRM_ALL_CONFIRMED, ERR_UNAVAILABLE, KV_WIRE_VERSION, KvAck, KvDeleteReq, KvGetReq,
-    KvGetResp, KvIdemQueryReq, KvIdemQueryResp, KvPutReq, KvRpcErr, KvScanItem, KvScanReq,
-    KvScanResp, KvTxnAbortReq, KvTxnBatchGetReq, KvTxnBatchGetResp, KvTxnCleanupReq,
-    KvTxnCleanupResp, KvTxnCommitReq, KvTxnCommitResp, KvTxnConfirmShardsReq,
-    KvTxnConfirmShardsResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp,
-    KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnRegisterShardsReq,
-    KvTxnScanReq, KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq,
-    KvTxnUnlockReq, M_DELETE, M_GET, M_POLL_CDC, M_PUT, M_QUERY_IDEM, M_READER_REGISTER,
-    M_READER_RELEASE, M_READER_RENEW, M_READER_REPORT_SAFE, M_SCAN, M_TXN_ABORT, M_TXN_BATCH_GET,
-    M_TXN_BATCH_GET_LEASED, M_TXN_CLEANUP, M_TXN_COMMIT, M_TXN_CONFIRM_SHARDS, M_TXN_DELETE_RANGE,
-    M_TXN_GET, M_TXN_GET_LEASED, M_TXN_LOCK, M_TXN_PREPARE, M_TXN_REGISTER_SHARDS, M_TXN_SCAN,
+    CONFIRM_ALL_CONFIRMED, KV_WIRE_VERSION, KvAck, KvDeleteReq, KvGetReq, KvGetResp,
+    KvIdemQueryReq, KvIdemQueryResp, KvPutReq, KvRpcErr, KvScanItem, KvScanReq, KvScanResp,
+    KvTxnAbortReq, KvTxnBatchGetReq, KvTxnBatchGetResp, KvTxnCleanupReq, KvTxnCleanupResp,
+    KvTxnCommitReq, KvTxnCommitResp, KvTxnConfirmShardsReq, KvTxnConfirmShardsResp,
+    KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq,
+    KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnRegisterShardsReq, KvTxnScanReq,
+    KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, M_DELETE,
+    M_GET, M_POLL_CDC, M_PUT, M_QUERY_IDEM, M_READER_REGISTER, M_READER_RELEASE, M_READER_RENEW,
+    M_READER_REPORT_SAFE, M_SCAN, M_TXN_ABORT, M_TXN_BATCH_GET, M_TXN_BATCH_GET_LEASED,
+    M_TXN_CLEANUP, M_TXN_COMMIT, M_TXN_CONFIRM_SHARDS, M_TXN_DELETE_RANGE, M_TXN_GET,
+    M_TXN_GET_LEASED, M_TXN_LOCK, M_TXN_PREPARE, M_TXN_REGISTER_SHARDS, M_TXN_SCAN,
     M_TXN_SCAN_LEASED, M_TXN_STATUS, M_TXN_UNLOCK, M_TXN_UNLOCK_PESS, SVC_KV, encode_err,
   },
   proto_cdc::{KvPollCdcReq, KvPollCdcResp},
@@ -374,43 +374,35 @@ impl<S: KvLocalStore + Clone + 'static> KvRpcHandler<S> {
         | M_TXN_CONFIRM_SHARDS
     );
     let idem_guard = if is_mutation && let Some(idem_key) = ctx.idem_key() {
-      match self.idem.begin(idem_key) {
-        IdemBegin::Cached(outcome) => {
-          return send_idem_outcome(&mut stream, first.method_id, outcome).await;
+      loop {
+        if let Err(err) = ctx.check() {
+          return send_ctx_err(&mut stream, first.method_id, matches!(err, RpcErr::Timeout)).await;
         }
-        IdemBegin::InFlight(waiter) => match waiter.wait_cancellable(&ctx).await {
-          Ok(Some(outcome)) => {
+        match self.idem.begin(idem_key) {
+          IdemBegin::Cached(outcome) => {
             return send_idem_outcome(&mut stream, first.method_id, outcome).await;
           }
-          Ok(None) => {
+          IdemBegin::InFlight(waiter) => match waiter.wait_cancellable(&ctx).await {
+            Ok(Some(outcome)) => {
+              return send_idem_outcome(&mut stream, first.method_id, outcome).await;
+            }
+            // Prior executor aborted without committing; re-check budget and re-acquire slot.
+            Ok(None) => continue,
+            Err(err) => {
+              let (code, msg) = idem_wait_error(err);
+              return send_kv_err(&mut stream, first.method_id, code, msg).await;
+            }
+          },
+          IdemBegin::Execute(guard) => break Some(guard),
+          IdemBegin::Full => {
             return send_kv_err(
               &mut stream,
               first.method_id,
-              ERR_UNAVAILABLE,
-              "in-flight aborted",
+              ERR_OVERLOADED,
+              "idempotency table full",
             )
             .await;
           }
-          Err(err) => {
-            let (code, msg) = idem_wait_error(err);
-            return send_kv_err(&mut stream, first.method_id, code, msg).await;
-          }
-        },
-        IdemBegin::Execute(guard) => {
-          if let Err(err) = ctx.check() {
-            return send_ctx_err(&mut stream, first.method_id, matches!(err, RpcErr::Timeout))
-              .await;
-          }
-          Some(guard)
-        }
-        IdemBegin::Full => {
-          return send_kv_err(
-            &mut stream,
-            first.method_id,
-            ERR_OVERLOADED,
-            "idempotency table full",
-          )
-          .await;
         }
       }
     } else {

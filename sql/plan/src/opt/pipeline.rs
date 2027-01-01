@@ -21,17 +21,18 @@ use crate::{
     cost::PlanCost,
     decorrelate::decorrelate_subqueries,
     factor_or_predicates, fold,
-    hnsw::plan_hnsw_ann,
+    hnsw::{plan_hnsw_ann, try_plan_hnsw_ann},
     index::{
       AccessChoice, IndexChoice, IndexPredicate, IndexProbe, pk_point_col_li, select_index,
-      select_scan_access, select_scan_access_with_limit,
+      select_scan_access, select_scan_access_with_limit, try_pk_point_col_li, try_select_index,
+      try_select_scan_access, try_select_scan_access_with_limit,
     },
     index_merge::{TableMetaLookup, plan_index_merge},
     join::JoinKindPlan,
     keyrange::{PruneResult, prune_scan},
     limit_pushdown, predicate_pushdown,
     prune::prune_columns,
-    reorder::{ReorderReport, estimate_plan_cost, reorder_join},
+    reorder::{ReorderReport, estimate_plan_cost, reorder_join, try_estimate_plan_cost},
   },
 };
 
@@ -90,6 +91,15 @@ impl OptimizerPipeline {
     prune_scan(plan, filter, key_slot)
   }
 
+  /// Recognizes a composite primary-key point lookup, propagating malformed
+  /// primary-key descriptor errors.
+  pub fn try_pk_point_col_li<'m>(
+    meta: &'m TableMeta,
+    pred_li: &[IndexPredicate],
+  ) -> Result<Option<&'m [ColId]>> {
+    try_pk_point_col_li(meta, pred_li)
+  }
+
   /// Recognizes a composite primary-key point lookup.
   ///
   /// Returns the primary-key columns when every one of them is pinned by an
@@ -102,9 +112,27 @@ impl OptimizerPipeline {
     pk_point_col_li(meta, pred_li)
   }
 
+  /// Chooses the dominating usable secondary index for one scan, propagating
+  /// corrupt index metadata errors.
+  pub fn try_select_index<'m>(
+    meta: &'m TableMeta,
+    probe: &IndexProbe<'_>,
+  ) -> Result<Option<IndexChoice<'m>>> {
+    try_select_index(meta, probe)
+  }
+
   /// Chooses the dominating usable secondary index for one scan.
   pub fn select_index<'m>(meta: &'m TableMeta, probe: &IndexProbe<'_>) -> Option<IndexChoice<'m>> {
     select_index(meta, probe)
+  }
+
+  /// Chooses the dominating access path across the primary-key and secondary
+  /// index candidates, propagating corrupt metadata errors.
+  pub fn try_select_scan_access<'m>(
+    meta: &'m TableMeta,
+    probe: &IndexProbe<'_>,
+  ) -> Result<Option<AccessChoice<'m>>> {
+    try_select_scan_access(meta, probe)
   }
 
   /// Chooses the dominating access path across the primary-key and secondary
@@ -114,6 +142,16 @@ impl OptimizerPipeline {
     probe: &IndexProbe<'_>,
   ) -> Option<AccessChoice<'m>> {
     select_scan_access(meta, probe)
+  }
+
+  /// Chooses the dominating access path with an explicit scan limit bound,
+  /// propagating corrupt metadata errors.
+  pub fn try_select_scan_access_with_limit<'m>(
+    meta: &'m TableMeta,
+    probe: &IndexProbe<'_>,
+    limit: Option<u64>,
+  ) -> Result<Option<AccessChoice<'m>>> {
+    try_select_scan_access_with_limit(meta, probe, limit)
   }
 
   /// Chooses the dominating access path with an explicit scan limit bound.
@@ -135,9 +173,21 @@ impl OptimizerPipeline {
     factor_or_predicates(plan)
   }
 
+  /// Folds deterministic constant expression subtrees under PostgreSQL rules,
+  /// propagating corrupt literal metadata.
+  pub fn try_fold_constants(plan: &mut PlanIr) -> Result<bool> {
+    fold::try_fold_constants(plan)
+  }
+
   /// Folds deterministic constant expression subtrees under PostgreSQL rules.
   pub fn fold_constants(plan: &mut PlanIr) -> bool {
     fold::fold_constants(plan)
+  }
+
+  /// Folds deterministic constant expression subtrees under `policy`,
+  /// propagating corrupt literal metadata.
+  pub fn try_fold_constants_with_policy(plan: &mut PlanIr, policy: EvalPolicy) -> Result<bool> {
+    fold::try_fold_constants_with_policy(plan, policy)
   }
 
   /// Folds deterministic constant expression subtrees under `policy`.
@@ -169,6 +219,23 @@ impl OptimizerPipeline {
     stats: &S,
   ) -> bool {
     plan_index_merge(plan, catalog, stats)
+  }
+
+  /// Rewrites matching `ORDER BY vector_distance(col, query) LIMIT k` scans into
+  /// HNSW index scans, propagating corrupt HNSW metadata.
+  pub fn try_plan_hnsw_ann(plan: &mut PlanIr, catalog: &impl TableMetaLookup) -> Result<bool> {
+    try_plan_hnsw_ann(plan, catalog)
+  }
+
+  /// Estimates cost and row counts for every plan node using `stats`,
+  /// propagating out-of-bounds IR range errors.
+  pub fn try_estimate_cost<S: StatsCatalogSpi + ?Sized>(
+    plan: &PlanRef<'_>,
+    root: PlanId,
+    stats: &S,
+    join_kind_map: Option<&HashMap<PlanId, JoinKindPlan>>,
+  ) -> Result<HashMap<PlanId, PlanCost>> {
+    try_estimate_plan_cost(plan, root, stats, join_kind_map)
   }
 
   /// Estimates cost and row counts for every plan node using `stats`.

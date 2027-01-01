@@ -104,7 +104,7 @@ pub(crate) async fn prepare_exec_host<B: KvStore + Clone + 'static, P: TenantPla
   let static_scans = pinned(|| prepare_static_scans(ctx, plan, param_li))
     .await?
     .map(Rc::new);
-  let sys_host = build_sys_host_if_needed_with_pl(ctx, plan, spi_cache.clone());
+  let sys_host = build_sys_host_if_needed_with_pl(ctx, plan, spi_cache.clone())?;
   Ok((sys_host, spi_cache, static_scans))
 }
 /// Compiles and pulls a shared query plan without cloning [`PlanIr`].
@@ -153,7 +153,7 @@ pub(crate) struct FlatStreamOut<'a> {
   pub(crate) row_cnt: usize,
   pub(crate) col_ty_li: &'a [SqlType],
   pub(crate) col_fmt_li: &'a [FormatCode],
-  pub(crate) time_zone: TimeZoneSpec,
+  pub(crate) time_zone: Option<TimeZoneSpec>,
 }
 
 /// Flat-encodes one [`DataChunk`] directly into `out`, returning the added heap bytes.
@@ -184,7 +184,7 @@ pub(crate) fn encode_chunk_into_flat(
         .copied()
         .ok_or_else(|| internal("flat column format missing"))?;
       let start = out.buf.len();
-      encode_row_cell_into(out.buf, val, ty, fmt, Some(&out.time_zone))?;
+      encode_row_cell_into(out.buf, val, ty, fmt, out.time_zone.as_ref())?;
       let len = out.buf.len() - start;
       let start = u32::try_from(start)
         .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat result exceeds 4 GiB"))?;

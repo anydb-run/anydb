@@ -6,6 +6,7 @@ use hio_quic_core::recovery::PathTelemetry;
 
 const DEFAULT_COLD_PROBE_INTERVAL: u32 = 16;
 const DEFAULT_STALE_PENALTY_US: u64 = 500;
+const DEFAULT_STALE_REFRESH_AGE_MS: u64 = 500;
 const DEFAULT_BLEST_SKEW_NUM: u64 = 3;
 const DEFAULT_BLEST_SKEW_DEN: u64 = 1;
 const UNKNOWN_RTT_US: u64 = 5_000;
@@ -410,22 +411,70 @@ impl EcfBlestPathSelector {
       .all(|c| c.inflight_rpcs == 0 && c.queued_bytes == 0 && Self::path_rtt_us(c) <= rtt_bound)
   }
 
-  /// Picks the candidate owning `seq` in a `weight`-proportional rotation.
-  fn weighted_pick(candidates: &[PathSlotView], seq: u64) -> Option<usize> {
-    let total: u64 = candidates
-      .iter()
-      .map(|c| u64::from(c.meta.weight.max(1)))
-      .sum();
+  /// Picks a candidate matching `pred` in a `weight`-proportional rotation.
+  fn weighted_pick_matching(
+    candidates: &[PathSlotView],
+    seq: u64,
+    mut pred: impl FnMut(&PathSlotView) -> bool,
+  ) -> Option<usize> {
+    let mut total = 0_u64;
+    let mut last_idx = None;
+    for cand in candidates {
+      if pred(cand) {
+        total = total.saturating_add(u64::from(cand.meta.weight.max(1)));
+        last_idx = Some(cand.index);
+      }
+    }
+    if total == 0 {
+      return None;
+    }
     let phase = seq.wrapping_mul(SPREAD_STEP) % SPREAD_SCALE;
     let mut offset = phase.saturating_mul(total) / SPREAD_SCALE;
     for cand in candidates {
+      if !pred(cand) {
+        continue;
+      }
       let weight = u64::from(cand.meta.weight.max(1));
       if offset < weight {
         return Some(cand.index);
       }
       offset -= weight;
     }
-    candidates.last().map(|c| c.index)
+    last_idx
+  }
+
+  /// Picks the candidate owning `seq` in a `weight`-proportional rotation.
+  fn weighted_pick(candidates: &[PathSlotView], seq: u64) -> Option<usize> {
+    Self::weighted_pick_matching(candidates, seq, |_| true)
+  }
+
+  /// Bounds starvation for idle higher-weight paths when unordered bulk has no HoL risk.
+  fn high_weight_probe(
+    &self,
+    candidates: &[PathSlotView],
+    fast: &PathSlotView,
+    seq: u64,
+  ) -> Option<usize> {
+    let is_cand = |c: &PathSlotView| {
+      c.index != fast.index
+        && c.inflight_rpcs == 0
+        && c.queued_bytes == 0
+        && c.telemetry.loss_ppm == 0
+        && c.meta.weight > fast.meta.weight
+    };
+    let max_weight = candidates
+      .iter()
+      .filter(|c| is_cand(c))
+      .map(|c| c.meta.weight)
+      .max()?;
+    let fast_weight = u64::from(fast.meta.weight.max(1));
+    let ratio = (u64::from(max_weight) / fast_weight).max(2);
+    let stride = (u64::from(self.cold_probe_interval) / ratio).max(2);
+    let next_seq = seq.wrapping_add(1);
+    if !next_seq.is_multiple_of(stride) {
+      return None;
+    }
+    Self::weighted_pick_matching(candidates, next_seq / stride, is_cand)
   }
 }
 
@@ -456,10 +505,13 @@ impl PathSelector for EcfBlestPathSelector {
       return Some(unprobed.index);
     }
 
-    // Periodic refresh probe for standby, stale, or recovering-loss paths.
+    // Periodic refresh probe for standby, stale, aged, or recovering-loss paths.
     if seq.is_multiple_of(u64::from(self.cold_probe_interval))
       && let Some(probe) = candidates.iter().find(|c| {
-        (matches!(c.state, PathState::Standby | PathState::ActiveStale) || c.telemetry.loss_ppm > 0)
+        (matches!(c.state, PathState::Standby | PathState::ActiveStale)
+          || c.telemetry.loss_ppm > 0
+          || (c.last_sample_age_ms != u64::MAX
+            && c.last_sample_age_ms >= DEFAULT_STALE_REFRESH_AGE_MS))
           && c.inflight_rpcs == 0
       })
     {
@@ -485,6 +537,16 @@ impl PathSelector for EcfBlestPathSelector {
           && let Some(picked) = Self::weighted_pick(candidates, seq)
         {
           return Some(picked);
+        }
+
+        // Unordered bulk streams carry no BLEST HoL blocking risk, so idle higher-weight
+        // paths still receive bounded weighted turns when `fast` is also idle.
+        if !ordered_bulk
+          && fast.inflight_rpcs == 0
+          && fast.queued_bytes == 0
+          && let Some(probe) = self.high_weight_probe(candidates, fast, seq)
+        {
+          return Some(probe);
         }
 
         let mut best_idx = fast.index;

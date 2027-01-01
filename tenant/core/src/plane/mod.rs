@@ -263,8 +263,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     true
   }
 
+  /// Returns whether the tenant has a locally retired gate tombstone.
   #[inline]
-  pub(crate) fn is_retired_gate(&self, tenant_id: TenantId) -> bool {
+  pub fn is_retired_gate(&self, tenant_id: TenantId) -> bool {
     self
       .retired_gate_cache
       .borrow()

@@ -411,6 +411,14 @@ impl DurableLog for FailCreateSpoolLog {
   fn snap_store(&self) -> Self::SnapStore {
     self.0.snap_store()
   }
+
+  fn epoch(&self) -> u64 {
+    self.0.epoch()
+  }
+
+  fn identity(&self) -> anydb_cluster_consensus::WalIdentity {
+    self.0.identity()
+  }
 }
 
 #[derive(Clone)]

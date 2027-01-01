@@ -14,6 +14,7 @@ use anydb_cluster_consensus::{
   SnapSpoolReader, SnapSpoolStore, WalIdentity, decode_checkpoint_with, decode_wal_stream_with,
   encode_wal_frame,
 };
+use ihash::HashMap;
 use quepaxa_io::{ConsensusErr, PersistRecord, crc32};
 
 /// Per-chunk allocation hint cap for in-memory snapshot spools.
@@ -66,7 +67,7 @@ struct MemState {
   checkpoint: Vec<u8>,
   wal: Vec<u8>,
   epoch: u64,
-  snapshot: Option<(u64, Vec<u8>)>,
+  snapshots: HashMap<u64, Vec<u8>>,
 }
 
 /// Deterministic async in-memory durable log supporting power-loss and suspension injection.
@@ -254,13 +255,18 @@ impl DurableLog for CrashableMemLog {
     }
     let mut records = Vec::new();
     let mut st = self.state.borrow_mut();
-    let ckpt_epoch = if st.checkpoint.is_empty() {
-      0
+    let (ckpt_epoch, has_ext_meta) = if st.checkpoint.is_empty() {
+      (0, false)
     } else {
       let (epoch, ckpt_recs) = decode_checkpoint_with(&st.checkpoint, self.identity)?;
+      let has_ext = ckpt_recs
+        .iter()
+        .any(|rec| matches!(rec, PersistRecord::SnapshotMeta(_)));
       records.extend(ckpt_recs);
-      epoch
+      (epoch, has_ext)
     };
+    st.snapshots
+      .retain(|&ep, _| has_ext_meta && ep == ckpt_epoch);
     st.epoch = ckpt_epoch;
     self.epoch = ckpt_epoch;
     if st.wal.is_empty() {
@@ -343,7 +349,6 @@ impl DurableLog for CrashableMemLog {
       let mut st = self.state.borrow_mut();
       st.checkpoint = frame;
       st.epoch = next_epoch;
-      st.snapshot = None;
     }
     if self.take_crash(CrashPoint::AfterSnapRenameBeforeWalTruncate) {
       self.fenced = true;
@@ -418,7 +423,7 @@ impl DurableLog for CrashableMemLog {
       let mut st = self.state.borrow_mut();
       st.checkpoint = frame;
       st.epoch = next_epoch;
-      st.snapshot = Some((next_epoch, payload));
+      st.snapshots.insert(next_epoch, payload);
     }
     if self.take_crash(CrashPoint::AfterSnapRenameBeforeWalTruncate) {
       self.fenced = true;
@@ -525,12 +530,20 @@ impl SnapPayloadStore for MemSnapStore {
 
   async fn open_reader(&self, epoch: u64) -> DriverResult<Self::Reader> {
     let st = self.0.borrow();
-    let Some((ep, bytes)) = st.snapshot.as_ref() else {
+    let Some(bytes) = st.snapshots.get(&epoch) else {
       return Err(DriverErr::CorruptSnapshot);
     };
-    if *ep != epoch {
-      return Err(DriverErr::CorruptSnapshot);
-    }
     Ok(MemSnapReader(bytes.clone()))
+  }
+
+  async fn prune_snapshots(
+    &self,
+    keep_epoch: Option<u64>,
+    pinned_epochs: &[u64],
+  ) -> DriverResult<()> {
+    let mut st = self.0.borrow_mut();
+    st.snapshots
+      .retain(|&ep, _| keep_epoch.is_some_and(|keep| ep == keep) || pinned_epochs.contains(&ep));
+    Ok(())
   }
 }

@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
   snap::{PulledSnapshot, SnapPullCtx, fetch_snap_stream},
-  spool::{SnapSpoolReader, SnapSpoolStore},
+  spool::{SnapSpoolStore, finish_spool_cleanup},
   store::DurableLog,
 };
 
@@ -197,13 +197,13 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
       };
       if inner.closed.get() || link.is_removed() {
         if let PulledSnapshot::Spooled { reader, .. } = pulled {
-          let _ = reader.finish(&inner.snap_spool_cleanup_errs).await;
+          finish_spool_cleanup(reader, &inner.snap_spool_cleanup_errs).await;
         }
         return;
       }
       let Ok(permit) = inner.acquire_persist_permit().await else {
         if let PulledSnapshot::Spooled { reader, .. } = pulled {
-          let _ = reader.finish(&inner.snap_spool_cleanup_errs).await;
+          finish_spool_cleanup(reader, &inner.snap_spool_cleanup_errs).await;
         }
         return;
       };
@@ -236,12 +236,12 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
           match step_res {
             Ok(acts) => inner.apply_actions_with_spool(acts, vec![permit], Some(reader)),
             Err(ConsensusErr::StaleSnapshot { .. }) => {
-              let _ = reader.finish(&inner.snap_spool_cleanup_errs).await;
+              finish_spool_cleanup(reader, &inner.snap_spool_cleanup_errs).await;
               let _ = inner.snap_backoff.borrow_mut().remove(&peer);
               return;
             }
             Err(_) => {
-              let _ = reader.finish(&inner.snap_spool_cleanup_errs).await;
+              finish_spool_cleanup(reader, &inner.snap_spool_cleanup_errs).await;
               inner.update_stats(|s| {
                 s.snap_install_err = s.snap_install_err.saturating_add(1);
               });

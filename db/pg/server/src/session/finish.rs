@@ -43,6 +43,14 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     if let Some(mut repl) = self.repl.take() {
       repl.cleanup().await;
     }
+    let idle_timeout_ms = self.timeout.effective.idle_session_ms;
+    let deadline_ms = match idle_deadline_ms(idle_timeout_ms) {
+      Ok(deadline_ms) => deadline_ms,
+      Err(err) => {
+        self.cleanup_closed().await;
+        return Err(err);
+      }
+    };
     let Self {
       conn,
       auth,
@@ -53,7 +61,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       conn_epoch,
       proto_ver,
       cancel,
-      timeout,
       guc,
       prep,
       deep_idle,
@@ -79,7 +86,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let guc = (!guc_delta.setting_li.is_empty()).then(|| Box::new(guc_delta));
     let prep = (!prep.is_empty()).then(|| Box::new(prep));
     let pending = (guc.is_some() || prep.is_some()).then(|| Box::new(PendingOverlay { guc, prep }));
-    let idle_timeout_ms = timeout.effective.idle_session_ms;
     let tenant_id = Some(auth.tenant_id);
     let session = PgIdleSession {
       pid,
@@ -101,13 +107,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       IdleTls::Ktls => SpiIdleTls::Ktls,
       IdleTls::UserTls(state) => SpiIdleTls::UserTls(state),
     };
-    let deadline_ms = (idle_timeout_ms > 0)
-      .then(|| {
-        hio_exec::try_now_ms()
-          .ok()
-          .map(|now| DeadlineMs::new(now.saturating_add(idle_timeout_ms)))
-      })
-      .flatten();
     Ok(RunEnd::Idle(Box::new(SpiIdleParkReq {
       io: NetTcpStream::new(io),
       tls,
@@ -250,6 +249,20 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       TimeoutCeiling::default(),
     );
   }
+}
+
+/// Computes the absolute idle deadline when `idle_timeout_ms` is active.
+///
+/// Propagates executor clock failure instead of silently disabling
+/// `idle_session_timeout`.
+#[doc(hidden)]
+pub fn idle_deadline_ms(idle_timeout_ms: u64) -> Result<Option<DeadlineMs>> {
+  if idle_timeout_ms == 0 {
+    return Ok(None);
+  }
+  let now =
+    hio_exec::try_now_ms().map_err(|_| Error::State("executor monotonic clock unavailable"))?;
+  Ok(Some(DeadlineMs::new(now.saturating_add(idle_timeout_ms))))
 }
 
 pub(super) fn identity_ceiling(ms: u64) -> TimeoutCeiling {

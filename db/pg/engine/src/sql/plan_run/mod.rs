@@ -199,8 +199,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         let col_cnt = col_ty_li.len();
         resolve_col_fmt_li_into(&col_ty_li, req.result_fmt_li, &mut self.output.col_fmt_li);
         let need_tz = output::result_needs_time_zone(&col_ty_li, &self.output.col_fmt_li);
-        let tz_name = (fast.needs_effect || need_tz).then(|| self.effective_time_zone());
-        let tz_spec = need_tz.then(|| TimeZoneSpec::parse(tz_name.as_deref().unwrap_or("")));
+        let tz_spec = need_tz.then(|| self.effective_time_zone_spec());
+        let tz_name = if fast.needs_effect || need_tz {
+          self.effective_time_zone_str()
+        } else {
+          ""
+        };
         self.output.out_flat_buf.clear();
         self.output.out_flat_span_li.clear();
         let mut flat_out = FastFlatOut {
@@ -214,7 +218,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         let exec = execute_point_select_autocommit(
           AutocommitSelectCtx {
             engine: &self.engine,
-            time_zone: tz_name.as_deref().unwrap_or(""),
+            time_zone: tz_name,
             point_kind: Some(&point_kind),
           },
           fast,

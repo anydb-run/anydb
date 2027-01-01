@@ -161,11 +161,15 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       self.recycle(rel_body);
       return Err(Error::BufferOverflow(self.cfg.max_buffer_len));
     }
-    let announce_li = self.type_cache.announce_table(&relation.meta);
+    let announce_li = self.type_cache.collect_unseen_table(&relation.meta);
+    let mut oid_li = Vec::with_capacity(announce_li.len());
     let mut body_li = Vec::with_capacity(announce_li.len().saturating_add(1));
-    for message in announce_li {
+    for (oid, message) in announce_li {
       match self.encode_msg_body(commit_ts, message) {
-        Ok(body) => body_li.push(body),
+        Ok(body) => {
+          oid_li.push(oid);
+          body_li.push(body);
+        }
         Err(err) => {
           self.recycle(rel_body);
           for body in body_li {
@@ -177,6 +181,9 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     }
     body_li.push(rel_body);
     self.push_body_atomic(body_li)?;
+    for oid in oid_li {
+      self.type_cache.mark_seen(oid);
+    }
     let weight = size_of::<i64>();
     if weight <= self.relation_sent.max_weight() {
       self

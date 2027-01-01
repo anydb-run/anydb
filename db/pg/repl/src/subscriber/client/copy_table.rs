@@ -5,7 +5,7 @@ use core::{
   str::{FromStr, from_utf8},
 };
 
-use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, PgLsn, quote_ident};
+use anydb_pg_proto::{BeMessage, COLUMN_FLAG_PART_OF_KEY, FormatCode, PgLsn, quote_ident};
 use hio_exec::cold_stack;
 use ihash::{HashSet, HashSetExt};
 
@@ -350,7 +350,8 @@ impl PgReplSubscriber {
     body.push(0);
 
     let mut applied_cnt = 0_u64;
-    let mut is_binary_stream = self.cfg.binary;
+    let mut is_binary_stream: Option<bool> = None;
+    let mut copy_done = false;
     let mut bin_parser = BinaryCopyParser::new();
     let mut bin_buf = Vec::new();
     let mut text_parser = TextCopyParser::new();
@@ -382,12 +383,39 @@ impl PgReplSubscriber {
         };
         match frame.tag {
           b'H' if err_msg.is_none() => {
-            if let Some(&mode) = frame.body.first() {
-              is_binary_stream = mode != 0;
+            if is_binary_stream.is_some() {
+              return Err(Error::Protocol(
+                "duplicate CopyOutResponse during COPY".into(),
+              ));
             }
+            let BeMessage::CopyOutResponse(resp) = BeMessage::parse_body(b'H', frame.body)
+              .map_err(|err| Error::Protocol(err.to_string()))?
+            else {
+              return Err(Error::Protocol(
+                "unexpected message for CopyOutResponse".into(),
+              ));
+            };
+            if resp
+              .column_format_li
+              .iter()
+              .any(|fmt| (*fmt == FormatCode::Binary) != resp.binary)
+            {
+              return Err(Error::Protocol(
+                "CopyOutResponse column format disagrees with stream format".into(),
+              ));
+            }
+            is_binary_stream = Some(resp.binary);
           }
           b'd' if err_msg.is_none() => {
-            if is_binary_stream {
+            if copy_done {
+              return Err(Error::Protocol("COPY data received after CopyDone".into()));
+            }
+            let Some(is_binary) = is_binary_stream else {
+              return Err(Error::Protocol(
+                "COPY data received before CopyOutResponse".into(),
+              ));
+            };
+            if is_binary {
               bin_buf.extend_from_slice(frame.body);
               applied_cnt = applied_cnt.saturating_add(
                 bin_parser
@@ -404,7 +432,18 @@ impl PgReplSubscriber {
             }
           }
           b'c' if err_msg.is_none() => {
-            if is_binary_stream {
+            BeMessage::parse_body(b'c', frame.body)
+              .map_err(|err| Error::Protocol(err.to_string()))?;
+            let Some(is_binary) = is_binary_stream else {
+              return Err(Error::Protocol(
+                "CopyDone received before CopyOutResponse".into(),
+              ));
+            };
+            if copy_done {
+              return Err(Error::Protocol("duplicate CopyDone during COPY".into()));
+            }
+            copy_done = true;
+            if is_binary {
               if !bin_parser.is_complete() || !bin_buf.is_empty() {
                 return Err(Error::Protocol("truncated binary COPY stream".into()));
               }
@@ -414,16 +453,39 @@ impl PgReplSubscriber {
                   .finish_line(&mut text_buf, col_cnt, &relation, sink, &mut batch)
                   .await?,
               );
+              if !text_buf.is_empty() {
+                return Err(Error::Protocol("truncated text COPY stream".into()));
+              }
             }
           }
           b'C' | b'T' | b'N' | b'S' | b'A' => {}
           b'Z' => {
+            BeMessage::parse_body(b'Z', frame.body)
+              .map_err(|err| Error::Protocol(err.to_string()))?;
             return match err_msg {
               Some(msg) => Err(Error::Protocol(msg)),
-              None => Ok(()),
+              None => {
+                if !copy_done {
+                  return Err(Error::Protocol("COPY stream ended before CopyDone".into()));
+                }
+                let Some(is_binary) = is_binary_stream else {
+                  return Err(Error::Protocol(
+                    "COPY stream ended before CopyOutResponse".into(),
+                  ));
+                };
+                if (is_binary && !bin_parser.is_complete())
+                  || !bin_buf.is_empty()
+                  || !text_buf.is_empty()
+                {
+                  return Err(Error::Protocol(
+                    "incomplete COPY stream at ReadyForQuery".into(),
+                  ));
+                }
+                Ok(())
+              }
             };
           }
-          b'E' => err_msg = Some(error_text(frame.body)),
+          b'E' => err_msg = Some(error_text(frame.body)?),
           // CopyOutResponse, CopyDone and the row/command trailers may still
           // arrive after the publisher reported an error.
           b'H' | b'c' => {}

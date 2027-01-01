@@ -131,7 +131,7 @@ pub(crate) fn fn_akeys(arg_li: &[Datum<'_>]) -> PluginResult<OwnedDatum> {
     blob_hint += key.len();
   }
   if count == 0 {
-    return Ok(OwnedDatum::Array(SqlArray::empty(SqlType::Text)));
+    return Ok(OwnedDatum::Array(SqlArray::try_empty(SqlType::Text)?));
   }
   let mut builder = SqlArrayBuilder::with_capacity(SqlType::Text, count, false, blob_hint)?;
   let mut view = HstoreView::new(raw);
@@ -155,7 +155,7 @@ pub(crate) fn fn_avals(arg_li: &[Datum<'_>]) -> PluginResult<OwnedDatum> {
     blob_hint += value.as_ref().map_or(0, |val| val.len());
   }
   if count == 0 {
-    return Ok(OwnedDatum::Array(SqlArray::empty(SqlType::Text)));
+    return Ok(OwnedDatum::Array(SqlArray::try_empty(SqlType::Text)?));
   }
   let mut builder = SqlArrayBuilder::with_capacity(SqlType::Text, count, has_null, blob_hint)?;
   let mut view = HstoreView::new(raw);
@@ -243,7 +243,7 @@ fn pair_array(raw: &str, ndim: usize) -> PluginResult<OwnedArray> {
     blob_hint += key.len() + value.as_ref().map_or(0, |val| val.len());
   }
   if count == 0 {
-    return Ok(SqlArray::empty(SqlType::Text));
+    return SqlArray::try_empty(SqlType::Text);
   }
   let mut builder = if ndim == 1 {
     SqlArrayBuilder::with_capacity(SqlType::Text, count * 2, has_null, blob_hint)?

@@ -143,28 +143,76 @@ impl TypeAnnouncer {
     })
   }
 
-  /// Returns every not-yet-announced extension type (scalar and array) of `meta`.
-  pub fn announce_table(&mut self, meta: &TableMeta) -> Vec<PgOutputMsg<'static>> {
+  /// Collects not-yet-announced extension types (scalar and array) of `meta`
+  /// alongside their OIDs without mutating `self.seen`.
+  pub fn collect_unseen_table(&self, meta: &TableMeta) -> Vec<(u32, PgOutputMsg<'static>)> {
     let mut out = Vec::new();
+    let mut pending = HashSet::new();
     for column in &meta.column_li {
       if column.dropped {
         continue;
       }
       if OidMap::is_extension(column.pg_type) {
-        if let Some(msg) = self.announce(column.pg_type) {
-          out.push(msg);
+        let oid = OidMap::oid(column.pg_type).0;
+        if !self.seen.contains(&oid) && pending.insert(oid) {
+          out.push((
+            oid,
+            PgOutputMsg::Type {
+              remote_oid: oid,
+              nspname: EXTENSION_NAMESPACE,
+              typname: column.pg_type.name(),
+              stream_xid: None,
+            },
+          ));
         }
       } else if column.pg_type == SqlType::AnyArray
         && let Some(elem_ty) = column.elem_type
         && OidMap::is_extension(elem_ty)
       {
-        if let Some(msg) = self.announce(elem_ty) {
-          out.push(msg);
+        let elem_oid = OidMap::oid(elem_ty).0;
+        if !self.seen.contains(&elem_oid) && pending.insert(elem_oid) {
+          out.push((
+            elem_oid,
+            PgOutputMsg::Type {
+              remote_oid: elem_oid,
+              nspname: EXTENSION_NAMESPACE,
+              typname: elem_ty.name(),
+              stream_xid: None,
+            },
+          ));
         }
-        if let Some(msg) = self.announce_array(elem_ty) {
-          out.push(msg);
+        if let Some(arr_oid) = OidMap::array_oid(elem_ty).map(|oid| oid.0)
+          && let Some(typname) = OidMap::extension_array_name(elem_ty)
+          && !self.seen.contains(&arr_oid)
+          && pending.insert(arr_oid)
+        {
+          out.push((
+            arr_oid,
+            PgOutputMsg::Type {
+              remote_oid: arr_oid,
+              nspname: EXTENSION_NAMESPACE,
+              typname,
+              stream_xid: None,
+            },
+          ));
         }
       }
+    }
+    out
+  }
+
+  /// Marks `oid` as announced after its `Type ('Y')` frame was queued.
+  pub fn mark_seen(&mut self, oid: u32) {
+    self.seen.insert(oid);
+  }
+
+  /// Returns every not-yet-announced extension type (scalar and array) of `meta`.
+  pub fn announce_table(&mut self, meta: &TableMeta) -> Vec<PgOutputMsg<'static>> {
+    let unseen = self.collect_unseen_table(meta);
+    let mut out = Vec::with_capacity(unseen.len());
+    for (oid, msg) in unseen {
+      self.seen.insert(oid);
+      out.push(msg);
     }
     out
   }
@@ -206,6 +254,13 @@ pub fn encode_value_li(
   type_li: &[SqlType],
   binary: bool,
 ) -> Result<Vec<EncodedValue>> {
+  if value_li.len() != type_li.len() {
+    return Err(Error::Protocol(format!(
+      "row value count {} does not match column type count {}",
+      value_li.len(),
+      type_li.len()
+    )));
+  }
   let mut out = Vec::with_capacity(value_li.len());
   // One scratch buffer encodes every cell; the inline small vector is then a
   // plain copy, so the per-cell heap allocation disappears for common scalars.
@@ -214,7 +269,7 @@ pub fn encode_value_li(
     match value {
       OwnedDatum::Null => out.push(None),
       _ => {
-        let sql_type = type_li.get(index).copied().unwrap_or(SqlType::Text);
+        let sql_type = type_li[index];
         let format = if binary {
           FormatCode::Binary
         } else {
@@ -254,22 +309,18 @@ pub fn encode_row_cell_li(
   let mut ext_array_li = Vec::with_capacity(value_li.len());
   let mut type_li = Vec::with_capacity(value_li.len());
   for (col_id, value) in value_li {
-    let column = meta.column(*col_id);
+    let Some(column) = meta.column(*col_id) else {
+      return Err(Error::Protocol(format!(
+        "unknown column id {} in table {}",
+        col_id.get(),
+        meta.name
+      )));
+    };
     ext_array_li.push(
       matches!(value, OwnedDatum::Array(arr) if OidMap::is_extension(arr.as_ref().elem_type()))
-        || column
-          .and_then(|col| col.elem_type)
-          .is_some_and(OidMap::is_extension),
+        || column.elem_type.is_some_and(OidMap::is_extension),
     );
-    type_li.push(column.map_or_else(
-      || match value {
-        OwnedDatum::Array(arr) => {
-          column_enc_type(SqlType::AnyArray, Some(arr.as_ref().elem_type()))
-        }
-        _ => SqlType::Text,
-      },
-      |col| column_enc_type(col.pg_type, col.elem_type),
-    ));
+    type_li.push(column_enc_type(column.pg_type, column.elem_type));
   }
   encode_row_cell_with(value_li, &type_li, binary, &ext_array_li)
 }
@@ -282,15 +333,23 @@ pub fn encode_row_cell_with(
   binary: bool,
   ext_array_li: &[bool],
 ) -> Result<Vec<EncodedCell>> {
+  if value_li.len() != type_li.len() || value_li.len() != ext_array_li.len() {
+    return Err(Error::Protocol(format!(
+      "row value count {} does not match type ({}) / ext-array ({}) metadata",
+      value_li.len(),
+      type_li.len(),
+      ext_array_li.len()
+    )));
+  }
   let mut out = Vec::with_capacity(value_li.len());
   let mut scratch = Vec::new();
   for (index, (_, value)) in value_li.iter().enumerate() {
     match value {
       OwnedDatum::Null => out.push(None),
       _ => {
-        let is_ext_array = ext_array_li.get(index).copied().unwrap_or(false);
+        let is_ext_array = ext_array_li[index];
         let use_binary = binary && !is_ext_array;
-        let sql_type = type_li.get(index).copied().unwrap_or(SqlType::Text);
+        let sql_type = type_li[index];
         let format = if use_binary {
           FormatCode::Binary
         } else {

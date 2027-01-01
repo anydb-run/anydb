@@ -29,7 +29,6 @@ use crate::{
   cfg::{
     CatalogHandleLease, DiskCfg, SyncGroup, SyncPolicy, acquire_cached_lock_file, open_lock_file,
   },
-  format::DEFAULT_BLOCK_BYTE,
   seg_io::{DEFAULT_SEG_BYTES, SEGMENT_HEADER_LEN, TailPageBuf, map_vol_err, usable_seg_count},
   seg_pin::SegPinTable,
   seg_proto::Superblock,
@@ -144,13 +143,11 @@ impl<V: VolStore> DiskObjStore<V> {
   }
 
   pub(crate) async fn open_with_vol_and_seg_inner(
-    mut cfg: DiskCfg,
+    cfg: DiskCfg,
     vol: V,
     mut ident: BindIdentity,
   ) -> ObjResult<Self> {
-    if cfg.block_byte == 0 {
-      cfg.block_byte = DEFAULT_BLOCK_BYTE;
-    }
+    cfg.validate()?;
     let catalog_dir = cfg.root.join(CATALOG_DIR);
     preflight_mount(&catalog_dir, &vol, &mut ident).await?;
     create_dir_all(&*hio::current_driver(), &catalog_dir)
@@ -555,13 +552,11 @@ impl<V: VolStore> DiskObjStore<V> {
 
 impl<V: AlignedVolStore> DiskObjStore<V> {
   pub(crate) async fn open_with_aligned_vol_inner(
-    mut cfg: DiskCfg,
+    cfg: DiskCfg,
     vol: V,
     mut ident: BindIdentity,
   ) -> ObjResult<Self> {
-    if cfg.block_byte == 0 {
-      cfg.block_byte = DEFAULT_BLOCK_BYTE;
-    }
+    cfg.validate()?;
     let catalog_dir = cfg.root.join(CATALOG_DIR);
     preflight_mount_aligned(&catalog_dir, &vol, &mut ident).await?;
     create_dir_all(&*hio::current_driver(), &catalog_dir)

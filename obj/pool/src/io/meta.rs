@@ -7,8 +7,13 @@ use hio_exec::now_instant;
 
 use crate::{
   catalog::{EntryKind, PersistedObjEntry, obj_entry_key},
-  cluster::PoolCluster,
+  cluster::{DriveSnapshot, PoolCluster},
   error::{PoolErr, PoolResult},
+  health::DriveHealth,
+  hedged::{
+    DEFAULT_WRITE_TAIL_HARD_TIMEOUT, HedgeCandidate, HedgeOpts, MAX_WRITE_TAIL_HARD_TIMEOUT,
+    resolve_hedge_delay_from_p95, resolve_write_tail_from_p95,
+  },
   io::ReadTarget,
   types::{ChunkMeta, PoolState},
 };
@@ -107,6 +112,67 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let cfg = &self.state.borrow().cfg;
     let hedge_delay = cfg.hedge_delay.unwrap_or(cfg.health.slow_threshold);
     (cfg.read_timeout, hedge_delay, cfg.health.slow_threshold)
+  }
+
+  fn collect_healthy_p95s<'a>(&self, endpoints: impl Iterator<Item = &'a str>) -> Vec<u64> {
+    let st = self.state.borrow();
+    let mut p95_li = Vec::new();
+    for ep in endpoints {
+      if let Some(tracker) = st.health_map.get(ep)
+        && tracker.health() == DriveHealth::Healthy
+        && let Some(p95) = tracker.p95_ns()
+      {
+        p95_li.push(p95);
+      }
+    }
+    p95_li
+  }
+
+  pub(crate) fn resolve_candidate_hedge_delay<C>(
+    &self,
+    opts: HedgeOpts,
+    candidates: &[HedgeCandidate<'_, C>],
+  ) -> Duration {
+    if opts.hedge_delay.is_zero() {
+      return Duration::ZERO;
+    }
+    let mut p95_li = self.collect_healthy_p95s(candidates.iter().map(|c| c.endpoint));
+    resolve_hedge_delay_from_p95(&mut p95_li, opts.hedge_delay, opts.slow_threshold)
+  }
+
+  pub(crate) fn resolve_set_hedge_delay(
+    &self,
+    drive_li: &DriveSnapshot<B>,
+    hedge_delay: Duration,
+    slow_threshold: Duration,
+  ) -> Duration {
+    if hedge_delay.is_zero() {
+      return Duration::ZERO;
+    }
+    let mut p95_li = self.collect_healthy_p95s(
+      drive_li
+        .iter()
+        .filter_map(|(ep, d)| d.is_some().then_some(ep.as_ref())),
+    );
+    resolve_hedge_delay_from_p95(&mut p95_li, hedge_delay, slow_threshold)
+  }
+
+  pub(crate) fn write_tail_hard_timeout(&self) -> Duration {
+    let rt = self.state.borrow().cfg.read_timeout;
+    if rt.is_zero() {
+      DEFAULT_WRITE_TAIL_HARD_TIMEOUT
+    } else {
+      rt.min(MAX_WRITE_TAIL_HARD_TIMEOUT)
+    }
+  }
+
+  pub(crate) fn adaptive_write_tail_window(&self, drive_li: &DriveSnapshot<B>) -> Duration {
+    let mut p95_li = self.collect_healthy_p95s(
+      drive_li
+        .iter()
+        .filter_map(|(ep, d)| d.is_some().then_some(ep.as_ref())),
+    );
+    resolve_write_tail_from_p95(&mut p95_li, self.write_tail_hard_timeout())
   }
 
   pub(crate) async fn resolve_for_read(&self, key: &ObjKey) -> PoolResult<ReadTarget<B>> {

@@ -259,9 +259,9 @@ fn validate_fast_update_row_direct<B: KvStore + Clone + 'static, P: TenantPlaneS
     .any(|col| col.enum_type_oid.is_some());
   let dir = has_enum.then(|| engine.catalog.dir.borrow());
   for (col_id, value) in row {
-    let Some(column) = table.column(*col_id) else {
-      continue;
-    };
+    let column = table
+      .column(*col_id)
+      .ok_or_else(|| internal("validated column is missing from table metadata"))?;
     if column.dropped {
       continue;
     }
@@ -294,13 +294,17 @@ fn validate_fast_update_row_direct<B: KvStore + Clone + 'static, P: TenantPlaneS
       continue;
     }
     for cid in &constraint.col_li {
-      let Some((_, value)) = row.iter().find(|(col, _)| col == cid) else {
+      let column = table
+        .column(*cid)
+        .ok_or_else(|| internal("not-null constraint column is missing from table metadata"))?;
+      if column.dropped {
         continue;
-      };
-      let Some(column) = table.column(*cid) else {
-        continue;
-      };
-      if !column.dropped && value.is_null() {
+      }
+      let (_, value) = row
+        .iter()
+        .find(|(col, _)| col == cid)
+        .ok_or_else(|| internal("not-null constraint column is missing from update row"))?;
+      if value.is_null() {
         return Err(Box::new(
           PgDiag::new(
             SQLSTATE_NOT_NULL_VIOLATION,

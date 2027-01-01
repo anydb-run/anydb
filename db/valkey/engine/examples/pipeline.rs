@@ -42,7 +42,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(out.as_slice(), b"+OK\r\n:42\r\n$2\r\n42\r\n");
     meter.flush();
     collector.drain();
-    let rows = collector.batch().snapshot_dirty_li();
+    let rows = collector.batch().try_snapshot_dirty_li()?;
     let (_, delta) = rows.first().ok_or("missing usage")?;
     assert_eq!(delta.read_byte, used as u64);
     assert_eq!(delta.write_byte, out.len() as u64);

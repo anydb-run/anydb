@@ -181,8 +181,14 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
 
   /// Applies one committed KV CDC event, returning whether the cache was invalidated.
   pub fn apply_cdc_event(&self, event: &CdcEvent) -> bool {
-    let Ok(Some(decoded)) = decode_kv_key(&event.key) else {
-      return false;
+    let decoded = match decode_kv_key(&event.key) {
+      Ok(Some(decoded)) => decoded,
+      Ok(None) => return false,
+      Err(_) => {
+        // Corrupt relational CDC key: fail closed instead of leaving stale cache entries.
+        self.clear_cache();
+        return true;
+      }
     };
     let table_raw = decoded.table().get();
     if table_raw == sys_table_id::MAIL_HOST_IP.get() {
@@ -204,61 +210,47 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
     {
       return false;
     }
-    let Ok(shard_bytes) = <[u8; 8]>::try_from(decoded.shard()) else {
-      return false;
-    };
-    let Some(tenant_id) = TenantId::new(u64::from_be_bytes(shard_bytes)) else {
-      return false;
+    let Some(tenant_id) = <[u8; 8]>::try_from(decoded.shard())
+      .ok()
+      .map(u64::from_be_bytes)
+      .and_then(TenantId::new)
+    else {
+      self.clear_cache();
+      return true;
     };
     if table_raw == sys_table_id::DNS_ZONE.get() {
       // Secondary index writes always accompany the primary Row event in the same commit;
       // falling through to `invalidate_tenant` would spuriously flush the whole tenant cache.
-      if !matches!(decoded, DecodedKey::Row { .. }) {
+      let DecodedKey::Row { shard, handle, .. } = decoded else {
         return false;
-      }
-      let zone_id = decoded_handle_u64(&decoded, table_raw);
-      let zone_row = match decoded {
-        DecodedKey::Row { shard, handle, .. } => event.val.as_deref().and_then(|val| {
-          decode_static_row_at::<ZoneRecord>(
-            sys_table_id::DNS_ZONE,
-            shard,
-            handle,
-            val,
-            &mut RowScratch::new(),
-          )
-          .ok()
-        }),
-        _ => None,
       };
-      if let Some(zone_id) = zone_id {
-        self.invalidate_zone(zone_id);
-        let _ = self.zone_cache.borrow_mut().remove(&zone_id);
-      } else {
-        self.invalidate_tenant(tenant_id);
-      }
-      if let Some(zone) = zone_row {
-        self.invalidate_zone_name(&zone.zone_norm);
+      let Some(zone_id) = decoded_handle_u64(&decoded, table_raw) else {
+        self.clear_cache();
+        return true;
+      };
+      let cached_name = self
+        .zone_cache
+        .borrow_mut()
+        .get(&zone_id)
+        .map(|entry| entry.zone.zone_norm.clone());
+      let Ok(zone_opt) = decode_cdc_row::<ZoneRecord>(shard, handle, event.val.as_deref()) else {
+        // Corrupt ZoneRecord payload: fail closed so stale suffix_gen cannot survive.
+        self.clear_cache();
+        return true;
+      };
+      self.invalidate_zone(zone_id);
+      let _ = self.zone_cache.borrow_mut().remove(&zone_id);
+      match zone_opt.map(|zone| zone.zone_norm).or(cached_name) {
+        Some(name) => self.invalidate_zone_name(&name),
+        None => self.clear_cache(),
       }
       return true;
     }
     if table_raw == sys_table_id::DNS_RECORD.get() {
-      if !matches!(decoded, DecodedKey::Row { .. }) {
+      let DecodedKey::Row { shard, handle, .. } = decoded else {
         return false;
-      }
-      let decoded_row = match decoded {
-        DecodedKey::Row { shard, handle, .. } => event.val.as_deref().and_then(|val| {
-          decode_static_row_at::<RecordRecord>(
-            sys_table_id::DNS_RECORD,
-            shard,
-            handle,
-            val,
-            &mut RowScratch::new(),
-          )
-          .ok()
-        }),
-        _ => None,
       };
-      if let Some(row) = decoded_row {
+      if let Ok(Some(row)) = decode_cdc_row::<RecordRecord>(shard, handle, event.val.as_deref()) {
         self.invalidate_owner(row.zone_id, &row.owner_norm);
       } else {
         self.invalidate_tenant(tenant_id);
@@ -747,6 +739,16 @@ fn is_within_zone(name: &str, zone_norm: &str) -> bool {
 
 fn current_ms() -> u64 {
   anydb_base::now_ms()
+}
+
+fn decode_cdc_row<R: anydb_spi_rel::RelRow>(
+  shard: &[u8],
+  handle: &[u8],
+  val: Option<&[u8]>,
+) -> anydb_spi_rel::RelResult<Option<R>> {
+  val
+    .map(|bytes| decode_static_row_at::<R>(R::TABLE, shard, handle, bytes, &mut RowScratch::new()))
+    .transpose()
 }
 
 fn decoded_handle_u64(decoded: &DecodedKey<'_>, table_raw: u64) -> Option<u64> {

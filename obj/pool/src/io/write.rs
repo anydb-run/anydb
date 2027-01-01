@@ -1,31 +1,29 @@
 //! Compress -> CRC32C -> EC write pipeline, shard fan-out, and CAS catalog commit.
 
 use core::cell::Cell;
-use std::{rc::Rc, time::Duration};
+use std::rc::Rc;
 
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, CodecKind, DeleteCond, DeleteMatch, FenceReq, MAX_SMALL_OBJ_BYTE, ObjErr,
   ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
 };
 use anydb_spi_type::Epoch;
-use ec_stripe::EcProfile;
 use hio_exec::now_instant;
 use ihash::hash64;
 
+use super::tail::{TailHandoffReq, settle_write_quorum_outcome};
 use crate::{
   catalog::{make_chunk_shard_key, obj_entry_key},
   cluster::PoolCluster,
   commit::CatalogBase,
   error::{PoolErr, PoolResult},
-  hedged::{WriteQuorumCfg, WriteQuorumOutcome, join_writes_quorum_with_tail},
+  hedged::{TailCancelToken, WriteQuorumCfg, join_writes_quorum_with_tail},
   io::{CasCommitInput, ChunkWriteOut, ChunkWriteReq, PreparedCasWrite, PutEcOpts},
   types::{
     ChunkMeta, MAX_INLINE_ITEM_BYTES, PoolCodec, WriteDurabilityPlan, chunk_limit_for_profile,
     drive_fault_domain, validate_cluster_fault_domain, verify_confirmed_fault_domain_budget,
   },
 };
-
-pub(super) const WRITE_TAIL_WINDOW: Duration = Duration::from_millis(800);
 
 pub(super) struct ShardDispatchBatch {
   pub(super) chunk_idx: usize,
@@ -57,62 +55,7 @@ pub(crate) fn unary_pack_chunk_limit(codec: &PoolCodec) -> usize {
   limit.max(stripe)
 }
 
-pub(super) fn settle_write_quorum_outcome(
-  outcome: WriteQuorumOutcome,
-  profile: EcProfile,
-  durability: &WriteDurabilityPlan,
-  attempted_all: bool,
-  saw_cancelled: bool,
-) -> Result<(bool, u8, bool), (PoolErr, bool)> {
-  let domains: Vec<&str> = durability.domain_li.iter().map(Box::as_ref).collect();
-  match outcome {
-    WriteQuorumOutcome::Confirmed {
-      confirmed_slots,
-      complete,
-      abandoned_inflight,
-    } => {
-      let abandoned_inflight = abandoned_inflight || saw_cancelled;
-      let margin = verify_confirmed_fault_domain_budget(
-        profile,
-        &domains,
-        &confirmed_slots,
-        durability.fault_budget,
-        durability.meta_fault_tolerance,
-      )
-      .map_err(|err| (err, abandoned_inflight))?;
-      Ok((attempted_all && complete, margin, abandoned_inflight))
-    }
-    WriteQuorumOutcome::Fatal {
-      err,
-      abandoned_inflight,
-    } => {
-      let abandoned_inflight =
-        abandoned_inflight || saw_cancelled || matches!(err, ObjErr::Cancelled);
-      Err((PoolErr::Obj(err), abandoned_inflight))
-    }
-    WriteQuorumOutcome::QuorumImpossible {
-      succeeded,
-      confirmed_slots,
-      abandoned_inflight,
-    } => {
-      let _ = &confirmed_slots;
-      let abandoned_inflight = abandoned_inflight || saw_cancelled;
-      let needed = durability.needed;
-      let refined = if succeeded >= needed {
-        succeeded.saturating_add(1).min(durability.domain_li.len())
-      } else {
-        needed
-      };
-      let err = PoolErr::WriteQuorumFailed {
-        needed: needed.max(refined),
-        succeeded,
-      };
-      Err((err, abandoned_inflight))
-    }
-  }
-}
-
-impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
+impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B, M> {
   /// Writes `data` using the cluster's default checksum algorithm into any active pool.
   pub async fn put_ec(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> PoolResult<ObjMeta> {
     let alg = self.state.borrow().cfg.checksum_alg;
@@ -286,6 +229,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         domain_li,
       },
       drive_li,
+      tail_cancel: Rc::new(TailCancelToken::new()),
     })
   }
 
@@ -309,7 +253,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       .await
   }
 
-  pub(super) async fn dispatch_shard_bufs<Fut: Future<Output = ObjResult<ObjMeta>>>(
+  pub(super) async fn dispatch_shard_bufs<Fut: Future<Output = ObjResult<ObjMeta>> + 'static>(
     &self,
     key: &ObjKey,
     prep: &PreparedCasWrite<B>,
@@ -350,17 +294,18 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let profile = prep.target.codec.profile();
     let domains: Vec<&str> = prep.durability.domain_li.iter().map(Box::as_ref).collect();
     let durability = &prep.durability;
-    let saw_cancelled = Cell::new(false);
+    let tail_window = self.adaptive_write_tail_window(&prep.drive_li);
+    let saw_cancelled = Rc::new(Cell::new(false));
     let outcome = join_writes_quorum_with_tail(
       WriteQuorumCfg {
         needed: durability.needed,
-        tail_window: WRITE_TAIL_WINDOW,
+        tail_window,
       },
       put_jobs
         .into_iter()
         .map(|(shard_idx, ep, drive, shard_key, shard_buf, shard_cond)| {
           let fut = put(drive, shard_key, shard_buf, shard_cond);
-          let saw_cancelled = &saw_cancelled;
+          let saw_cancelled = Rc::clone(&saw_cancelled);
           (shard_idx, ep, async move {
             let res = fut.await;
             if matches!(res, Err(ObjErr::Cancelled)) {
@@ -385,16 +330,36 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     )
     .await;
 
-    settle_write_quorum_outcome(
+    let settled = settle_write_quorum_outcome(
       outcome,
       profile,
       durability,
       attempted_all,
       saw_cancelled.get(),
-    )
+    )?;
+    if settled.tail_writes.is_empty() {
+      return Ok((settled.sync_ok, settled.margin, settled.sync_abandoned));
+    }
+    let handed_off = self.handoff_write_tails(
+      TailHandoffReq {
+        key: key.clone(),
+        pool_id: prep.target.pool_id,
+        set_id: prep.target.set_id,
+        version: prep.new_ver,
+        tail_cancel: Rc::clone(&prep.tail_cancel),
+      },
+      settled.tail_writes,
+    );
+    if handed_off {
+      Ok((settled.sync_ok, settled.margin, true))
+    } else {
+      Ok((false, settled.margin, true))
+    }
   }
 
-  pub(super) async fn write_chunk_shards_margin_pool<Fut: Future<Output = ObjResult<ObjMeta>>>(
+  pub(super) async fn write_chunk_shards_margin_pool<
+    Fut: Future<Output = ObjResult<ObjMeta>> + 'static,
+  >(
     &self,
     key: &ObjKey,
     prep: &PreparedCasWrite<B>,
@@ -551,6 +516,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
 
     let mut gc_guard =
       self.new_unpublished_guard(key, prep.target.pool_id, prep.target.set_id, prep.new_ver);
+    gc_guard.attach_tail_cancel(Rc::clone(&prep.tail_cancel));
 
     for (chunk_idx, raw_chunk) in raw_slices.iter().enumerate() {
       let attempted = u32::try_from(chunk_idx.saturating_add(1))
@@ -597,6 +563,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let obj_codec = any_compressed_codec.unwrap_or(CodecKind::Raw);
     let obj_high_entropy = cond.high_entropy_hint || all_high_entropy;
     let etag = hash64(data) ^ prep.new_ver;
+    let tail_cancel = Rc::clone(&prep.tail_cancel);
     let meta = self
       .commit_cas_entry(
         key,
@@ -620,7 +587,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         gc_guard,
       )
       .await?;
-    if any_partial_write {
+    if any_partial_write || tail_cancel.has_failed() {
       self.enqueue_repair_durable_or_mem(key).await;
     }
     Ok((meta, if min_margin == u8::MAX { 0 } else { min_margin }))

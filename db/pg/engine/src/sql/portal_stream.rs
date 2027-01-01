@@ -173,12 +173,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     let (overlay_empty, stmt_read_ts) = match snap_res {
       Ok(pair) => pair,
       Err(err) => {
+        let diag = store_error_diag(err);
         if explicit {
           self.txn.state = TransactionStatus::FailedTransaction;
-        } else {
-          pinned(|| self.discard_idle_txn(budget)).await;
+          return Err(diag);
         }
-        return Err(store_error_diag(err));
+        return Err(pinned(|| self.discard_idle_txn_with_primary(budget, diag)).await);
       }
     };
     let gin_pushdown_ok = !explicit && self.engine.tier2.gin_snapshot_ready(stmt_read_ts);
@@ -252,10 +252,9 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         }
         if explicit {
           self.txn.state = TransactionStatus::FailedTransaction;
-        } else {
-          pinned(|| self.discard_idle_txn(budget)).await;
+          return Err(diag);
         }
-        Err(diag)
+        return Err(pinned(|| self.discard_idle_txn_with_primary(budget, diag)).await);
       }
     }
   }
@@ -449,10 +448,9 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     if let Err(err) = pre_commit_res {
       if explicit {
         self.txn.state = TransactionStatus::FailedTransaction;
-      } else {
-        pinned(|| self.discard_idle_txn(budget)).await;
+        return Err(err);
       }
-      return Err(err);
+      return Err(pinned(|| self.discard_idle_txn_with_primary(budget, err)).await);
     }
     let mut guc_write_li = guc_update_li.borrow_mut().drain(..).collect::<Vec<_>>();
     if !explicit {
@@ -460,8 +458,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       if !guc_write_li.is_empty()
         && let Err(err) = pinned(|| self.apply_guc_write_li(guc_write_li, budget)).await
       {
-        pinned(|| self.discard_idle_txn(budget)).await;
-        return Err(err);
+        return Err(pinned(|| self.discard_idle_txn_with_primary(budget, err)).await);
       }
       pinned(|| {
         self.finish_autocommit_txn(txn::control::AutocommitFinishReq {
@@ -485,9 +482,26 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
   }
 
   /// Drops an idle autocommit transaction after stream error or early portal close.
-  pub(super) async fn discard_idle_txn(&mut self, budget: TimeoutBudget) {
-    if let Err(err) = self.reset_txn_after_abort(budget, false).await {
-      log::debug!("discarding idle transaction reported: {err:?}");
+  pub(super) async fn discard_idle_txn(&mut self, budget: TimeoutBudget) -> PgResult<()> {
+    self.reset_txn_after_abort(budget, false).await
+  }
+
+  /// Drops an idle autocommit transaction during error cleanup, preserving
+  /// `primary` and attaching any rollback failure in its detail.
+  pub(super) async fn discard_idle_txn_with_primary(
+    &mut self,
+    budget: TimeoutBudget,
+    primary: Box<PgDiag>,
+  ) -> Box<PgDiag> {
+    match self.reset_txn_after_abort(budget, false).await {
+      Ok(()) => primary,
+      Err(cleanup_err) => {
+        log::warn!(
+          "discarding idle transaction failed after {}: {cleanup_err:?}",
+          primary.message
+        );
+        diag::attach_secondary_detail(primary, "rollback failed", cleanup_err.message)
+      }
     }
   }
 }
@@ -590,7 +604,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       let budget = stream.budget;
       drop(stream);
       if !explicit && !self.txn.explicit && self.txn.state == TransactionStatus::Idle {
-        pinned(|| self.discard_idle_txn(budget)).await;
+        pinned(|| self.discard_idle_txn(budget)).await?;
       }
     }
     Ok(())

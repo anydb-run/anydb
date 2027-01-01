@@ -12,11 +12,10 @@ use super::{
   ov::{OvWrite, read_ov_at, write_ov_at},
   *,
 };
+#[cfg(feature = "test-support")]
+use crate::offload::INFLIGHT_MAX;
 use crate::{
-  fs_bulk::read_dir_entry_wide,
-  iocp::WinDriver,
-  key::SLOT_COMPLETION_KEY,
-  offload::{INFLIGHT_MAX, OffloadHandle},
+  fs_bulk::read_dir_entry_wide, iocp::WinDriver, key::SLOT_COMPLETION_KEY, offload::OffloadHandle,
   path::path_view_to_wide,
 };
 

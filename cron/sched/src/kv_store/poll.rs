@@ -507,7 +507,6 @@ impl<S: KvStore + Clone> KvCronStore<S> {
             conflict_attempt += 1;
             continue;
           }
-          Err(err) if is_lease_conflict(&err) => return Ok(Vec::new()),
           Err(err) => return Err(map_rel_err(err)),
         }
       } else {

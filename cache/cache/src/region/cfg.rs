@@ -10,6 +10,9 @@ const DEFAULT_WRITE_BUF_BYTE: usize = 64 * 1024;
 const DEFAULT_RECOVER_WINDOW_BYTE: usize = 64 * 1024;
 const DEFAULT_FIXED_SLOTS: usize = 8;
 const DEFAULT_FIXED_BLOCK_SIZE: usize = 64 * 1024;
+const DEFAULT_RECLAIM_INVALID_RATIO_PCT: u8 = 50;
+const DEFAULT_REINSERT_MAX_BYTE: usize = 64 * 1024;
+const DEFAULT_HOT_HIT_THRESHOLD: u8 = 2;
 
 /// Startup recovery mode when opening existing region files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -123,6 +126,12 @@ pub struct RegionCfg {
   pub io_sched: Option<Rc<IoSched>>,
   /// Optional cluster + dataset history generation bound to every region superblock.
   pub dataset_id: Option<DatasetIdentity>,
+  /// Minimum invalid-bytes percentage (`0..=100`) for invalid-ratio victim selection.
+  pub reclaim_invalid_ratio_pct: u8,
+  /// Per-reclaim hot-block reinsertion byte budget (`0` disables hot-block reinsertion).
+  pub reinsert_max_bytes: usize,
+  /// Minimum read hits (`>= 1`) required for a live entry to qualify for reinsertion.
+  pub hot_hit_threshold: u8,
 }
 
 /// The first sector is reserved for the region header.
@@ -133,8 +142,9 @@ pub(super) fn payload_capacity(region_byte: u64, align: usize) -> u64 {
 impl RegionCfg {
   /// Builds a configuration with Foyer-aligned defaults checked on [`super::RegionCache::open`].
   pub fn new(root: impl Into<PathBuf>, region_cnt: usize, region_byte: u64) -> Self {
-    let default_write_buf =
-      payload_capacity(region_byte, io_align()).min(DEFAULT_WRITE_BUF_BYTE as u64) as usize;
+    let payload_cap = payload_capacity(region_byte, io_align());
+    let default_write_buf = payload_cap.min(DEFAULT_WRITE_BUF_BYTE as u64) as usize;
+    let default_reinsert_max = (payload_cap / 2).min(DEFAULT_REINSERT_MAX_BYTE as u64) as usize;
     Self {
       root: root.into(),
       region_cnt,
@@ -147,6 +157,9 @@ impl RegionCfg {
       recover_mode: RecoverMode::Safe,
       io_sched: None,
       dataset_id: None,
+      reclaim_invalid_ratio_pct: DEFAULT_RECLAIM_INVALID_RATIO_PCT,
+      reinsert_max_bytes: default_reinsert_max,
+      hot_hit_threshold: DEFAULT_HOT_HIT_THRESHOLD,
     }
   }
 
@@ -197,6 +210,27 @@ impl RegionCfg {
   #[must_use]
   pub fn with_dataset_id(mut self, dataset_id: DatasetIdentity) -> Self {
     self.dataset_id = Some(dataset_id);
+    self
+  }
+
+  /// Sets the minimum invalid-bytes percentage (`0..=100`) for invalid-ratio victim selection.
+  #[must_use]
+  pub fn with_reclaim_invalid_ratio_pct(mut self, reclaim_invalid_ratio_pct: u8) -> Self {
+    self.reclaim_invalid_ratio_pct = reclaim_invalid_ratio_pct;
+    self
+  }
+
+  /// Sets the per-reclaim hot-block reinsertion byte budget (`0` disables reinsertion).
+  #[must_use]
+  pub fn with_reinsert_max_bytes(mut self, reinsert_max_bytes: usize) -> Self {
+    self.reinsert_max_bytes = reinsert_max_bytes;
+    self
+  }
+
+  /// Sets the minimum read-hit threshold (`>= 1`) required for hot-block reinsertion.
+  #[must_use]
+  pub fn with_hot_hit_threshold(mut self, hot_hit_threshold: u8) -> Self {
+    self.hot_hit_threshold = hot_hit_threshold;
     self
   }
 }

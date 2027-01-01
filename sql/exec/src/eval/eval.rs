@@ -93,115 +93,86 @@ fn eval_leaf_fast(
   Ok(Some(out))
 }
 
-/// Recursion bound of one composite expression walk.
-///
-/// Plan IR is a flat arena, but a malformed or self-referential child chain
-/// would still recurse without bound. The guard keeps a corrupt arena from
-/// exhausting the worker stack.
-pub(crate) const EXPR_MAX_DEPTH: usize = 512;
-
-fn expr_max_slot(ir: &ExprIr<'_>, id: ExprId) -> Option<usize> {
-  expr_max_slot_at(ir, id, 0)
-}
-
-fn expr_max_slot_at(ir: &ExprIr<'_>, id: ExprId, depth: usize) -> Option<usize> {
-  if depth > EXPR_MAX_DEPTH {
-    return None;
-  }
-  let node = ir.node(id)?;
-  let next = depth.saturating_add(1);
+#[inline]
+fn any_expr_child(ir: &ExprIr<'_>, node: &ExprNode, mut f: impl FnMut(ExprId) -> bool) -> bool {
   match node {
-    ExprNode::Param(slot_idx) => Some(*slot_idx as usize),
-    ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
-      expr_max_slot_at(ir, *arg, next)
-    }
+    ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => f(*arg),
     ExprNode::Binary { left, right, .. }
     | ExprNode::And(left, right)
     | ExprNode::Or(left, right)
     | ExprNode::IsDistinct { left, right, .. }
-    | ExprNode::NullIf(left, right) => match (
-      expr_max_slot_at(ir, *left, next),
-      expr_max_slot_at(ir, *right, next),
-    ) {
-      (Some(a), Some(b)) => Some(a.max(b)),
-      (a, b) => a.or(b),
-    },
+    | ExprNode::NullIf(left, right) => f(*left) || f(*right),
     ExprNode::Case { when_li, default } => {
-      let mut best = expr_max_slot_at(ir, *default, next);
-      if let Some(arg_li) = ir.arg_slice(when_li.clone()) {
-        for child in arg_li {
-          if let Some(idx) = expr_max_slot_at(ir, *child, next) {
-            best = Some(best.map_or(idx, |prev| prev.max(idx)));
-          }
-        }
-      }
-      best
+      ir.arg_slice(when_li.clone())
+        .is_some_and(|arg_li| arg_li.iter().copied().any(&mut f))
+        || f(*default)
     }
-    ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
-      let mut best: Option<usize> = None;
-      if let Some(arg_li) = ir.arg_slice(range.clone()) {
-        for child in arg_li {
-          if let Some(idx) = expr_max_slot_at(ir, *child, next) {
-            best = Some(best.map_or(idx, |prev| prev.max(idx)));
-          }
-        }
-      }
-      best
-    }
-    _ => None,
+    ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => ir
+      .arg_slice(range.clone())
+      .is_some_and(|arg_li| arg_li.iter().copied().any(&mut f)),
+    _ => false,
   }
+}
+
+#[inline]
+fn mark_visited(visited: &mut [u64], id: ExprId) -> bool {
+  let idx = id.index();
+  let Some(word) = visited.get_mut(idx >> 6) else {
+    return false;
+  };
+  let mask = 1_u64 << (idx & 63);
+  if (*word & mask) != 0 {
+    return false;
+  }
+  *word |= mask;
+  true
+}
+
+fn expr_max_index(
+  ir: &ExprIr<'_>,
+  id: ExprId,
+  extract: fn(&ExprNode) -> Option<usize>,
+) -> Option<usize> {
+  let root = ir.node(id)?;
+  if let Some(idx) = extract(root) {
+    return Some(idx);
+  }
+  let mut visited: SmallVec<[u64; 8]> = SmallVec::new();
+  visited.resize(ir.node_li().len().div_ceil(64), 0);
+  let mut work: SmallVec<[ExprId; 64]> = SmallVec::new();
+  work.push(id);
+  let mut best: Option<usize> = None;
+  while let Some(cur) = work.pop() {
+    if !mark_visited(&mut visited, cur) {
+      continue;
+    }
+    let Some(node) = ir.node(cur) else {
+      continue;
+    };
+    if let Some(idx) = extract(node) {
+      best = Some(best.map_or(idx, |prev| prev.max(idx)));
+      continue;
+    }
+    any_expr_child(ir, node, |child| {
+      work.push(child);
+      false
+    });
+  }
+  best
+}
+
+fn expr_max_slot(ir: &ExprIr<'_>, id: ExprId) -> Option<usize> {
+  expr_max_index(ir, id, |node| match node {
+    ExprNode::Param(slot_idx) => Some(*slot_idx as usize),
+    _ => None,
+  })
 }
 
 fn expr_max_col(ir: &ExprIr<'_>, id: ExprId) -> Option<usize> {
-  expr_max_col_at(ir, id, 0)
-}
-
-fn expr_max_col_at(ir: &ExprIr<'_>, id: ExprId, depth: usize) -> Option<usize> {
-  if depth > EXPR_MAX_DEPTH {
-    return None;
-  }
-  let node = ir.node(id)?;
-  let next = depth.saturating_add(1);
-  match node {
+  expr_max_index(ir, id, |node| match node {
     ExprNode::Column(col_idx) => Some(*col_idx as usize),
-    ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
-      expr_max_col_at(ir, *arg, next)
-    }
-    ExprNode::Binary { left, right, .. }
-    | ExprNode::And(left, right)
-    | ExprNode::Or(left, right)
-    | ExprNode::IsDistinct { left, right, .. }
-    | ExprNode::NullIf(left, right) => match (
-      expr_max_col_at(ir, *left, next),
-      expr_max_col_at(ir, *right, next),
-    ) {
-      (Some(a), Some(b)) => Some(a.max(b)),
-      (a, b) => a.or(b),
-    },
-    ExprNode::Case { when_li, default } => {
-      let mut best = expr_max_col_at(ir, *default, next);
-      if let Some(arg_li) = ir.arg_slice(when_li.clone()) {
-        for child in arg_li {
-          if let Some(idx) = expr_max_col_at(ir, *child, next) {
-            best = Some(best.map_or(idx, |prev| prev.max(idx)));
-          }
-        }
-      }
-      best
-    }
-    ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
-      let mut best: Option<usize> = None;
-      if let Some(arg_li) = ir.arg_slice(range.clone()) {
-        for child in arg_li {
-          if let Some(idx) = expr_max_col_at(ir, *child, next) {
-            best = Some(best.map_or(idx, |prev| prev.max(idx)));
-          }
-        }
-      }
-      best
-    }
     _ => None,
-  }
+  })
 }
 
 /// Binds an optional session effect collector to a newly built context.
@@ -550,48 +521,33 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
 }
 
 fn subtree_has_sys(plan: &PlanRef<'_>, id: ExprId) -> bool {
-  subtree_has_sys_at(plan, id, 0)
-}
-
-fn subtree_has_sys_at(plan: &PlanRef<'_>, id: ExprId, depth: usize) -> bool {
-  if depth > EXPR_MAX_DEPTH {
-    return false;
-  }
   let ir = plan.expr;
-  let Some(node) = ir.node(id) else {
+  let Some(root) = ir.node(id) else {
     return false;
   };
-  if node_is_sys(plan, node) {
+  if node_is_sys(plan, root) {
     return true;
   }
-  let next = depth.saturating_add(1);
-  match node {
-    ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
-      subtree_has_sys_at(plan, *arg, next)
+  let mut visited: SmallVec<[u64; 8]> = SmallVec::new();
+  visited.resize(ir.node_li().len().div_ceil(64), 0);
+  let mut work: SmallVec<[ExprId; 64]> = SmallVec::new();
+  work.push(id);
+  while let Some(cur) = work.pop() {
+    if !mark_visited(&mut visited, cur) {
+      continue;
     }
-    ExprNode::Binary { left, right, .. }
-    | ExprNode::And(left, right)
-    | ExprNode::Or(left, right)
-    | ExprNode::IsDistinct { left, right, .. }
-    | ExprNode::NullIf(left, right) => {
-      subtree_has_sys_at(plan, *left, next) || subtree_has_sys_at(plan, *right, next)
+    let Some(node) = ir.node(cur) else {
+      continue;
+    };
+    if node_is_sys(plan, node) {
+      return true;
     }
-    ExprNode::Case { when_li, default } => {
-      ir.arg_slice(when_li.clone()).is_some_and(|arg_li| {
-        arg_li
-          .iter()
-          .any(|child| subtree_has_sys_at(plan, *child, next))
-      }) || subtree_has_sys_at(plan, *default, next)
-    }
-    ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
-      ir.arg_slice(range.clone()).is_some_and(|arg_li| {
-        arg_li
-          .iter()
-          .any(|child| subtree_has_sys_at(plan, *child, next))
-      })
-    }
-    _ => false,
+    any_expr_child(ir, node, |child| {
+      work.push(child);
+      false
+    });
   }
+  false
 }
 
 fn datum_bool_opt(datum: &OwnedDatum) -> Result<Option<bool>> {

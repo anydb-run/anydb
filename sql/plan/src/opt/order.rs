@@ -55,7 +55,7 @@ pub fn index_order_col_li(meta: &TableMeta, index: &IndexMeta) -> Option<Vec<Col
     return None;
   }
   let mut col_li = index.key_col_li.clone();
-  if let Some(pk_li) = primary_key_col_li(meta)
+  if let Some(pk_li) = meta.pk_col_li().ok()?
     && ok(pk_li)
   {
     col_li.extend_from_slice(pk_li);

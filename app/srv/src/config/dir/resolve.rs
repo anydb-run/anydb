@@ -17,7 +17,7 @@ use super::super::{
     CompactDirCfg, CompactModuleCfg, CronDirCfg, CronModuleCfg, NodeDirCfg, ResolvedTlsCfg,
     S3DirCfg, S3ModuleCfg, TlsSectionCfg, ValkeyDirCfg, WorkerDirCfg, WorkerModuleCfg,
   },
-  listener::split_section_enabled,
+  listener::probe_section_enabled,
   rt_to_invalid,
 };
 use crate::{
@@ -39,11 +39,21 @@ pub(super) fn invalid(msg: impl Into<String>) -> Error {
 /// # Errors
 ///
 /// Returns [`Error::Invalid`] for every read failure other than `NotFound`,
-/// including invalid UTF-8 and directory paths.
+/// including dangling symlinks, invalid UTF-8, and directory paths.
 pub fn read_optional_nt_text(path: &Path, label: &str) -> Result<Option<String>> {
   match fs::read_to_string(path) {
     Ok(text) => Ok(Some(text)),
-    Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+    Err(err) if err.kind() == ErrorKind::NotFound => match fs::symlink_metadata(path) {
+      Ok(_) => Err(Error::Invalid(format!(
+        "{label}: failed to read `{}`: dangling symlink",
+        path.display()
+      ))),
+      Err(sym_err) if sym_err.kind() == ErrorKind::NotFound => Ok(None),
+      Err(sym_err) => Err(Error::Invalid(format!(
+        "{label}: failed to inspect `{}`: {sym_err}",
+        path.display()
+      ))),
+    },
     Err(err) => Err(Error::Invalid(format!(
       "{label}: failed to read `{}`: {err}",
       path.display()
@@ -64,34 +74,78 @@ pub(super) fn read_optional_nt<T: DeserializeOwned>(path: &Path, label: &str) ->
 }
 
 pub(super) fn check_dns_nt_text(text: &str) -> Result<bool> {
-  let (enabled, stripped) = split_section_enabled(text, "dns.nt")?;
+  let (enabled, has_fields, stripped) = probe_section_enabled(text, "dns.nt")?;
   #[cfg(feature = "dns")]
   let _ = anydb_dns_server::parse_dns_config(&stripped)
     .map_err(|err| invalid(format!("dns.nt: {err}")))?;
   #[cfg(not(feature = "dns"))]
   let _ = stripped;
-  Ok(is_section_enabled(enabled))
+  Ok(is_configured_section_enabled(enabled, has_fields))
 }
 
 pub(super) fn check_mail_nt_text(text: &str) -> Result<bool> {
-  let (enabled, stripped) = split_section_enabled(text, "mail.nt")?;
+  let (enabled, has_fields, stripped) = probe_section_enabled(text, "mail.nt")?;
   #[cfg(feature = "mail_send")]
   let _ = anydb_mail_server::parse_server_config(&stripped)
     .map_err(|err| invalid(format!("mail.nt: {err}")))?;
   #[cfg(not(feature = "mail_send"))]
   let _ = stripped;
-  Ok(is_section_enabled(enabled))
+  Ok(is_configured_section_enabled(enabled, has_fields))
 }
 
-pub(super) fn read_nt_file<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T> {
-  let text = fs::read_to_string(path).map_err(|err| {
-    Error::Invalid(format!(
-      "{label}: failed to read `{}`: {err}",
-      path.display()
-    ))
-  })?;
-  serde_nt::from_str(&text)
-    .map_err(|err| Error::Invalid(format!("{label}: invalid NestedText config: {err}")))
+pub(in crate::config) fn check_optional_section_text(text: &str, label: &str) -> Result<bool> {
+  match label {
+    "dns.nt" => check_dns_nt_text(text),
+    "mail.nt" => check_mail_nt_text(text),
+    _ => {
+      let (enabled, has_fields, _) = probe_section_enabled(text, label)?;
+      Ok(is_configured_section_enabled(enabled, has_fields))
+    }
+  }
+}
+
+pub(super) fn read_required_nt_file<T: DeserializeOwned>(
+  path: &Path,
+  conf_dir: &Path,
+  label: &str,
+) -> Result<T> {
+  let text = match fs::read_to_string(path) {
+    Ok(text) => text,
+    Err(err) if err.kind() == ErrorKind::NotFound => match fs::symlink_metadata(path) {
+      Ok(_) => {
+        return Err(Error::Invalid(format!(
+          "{label}: failed to read `{}`: dangling symlink",
+          path.display()
+        )));
+      }
+      Err(sym_err) if sym_err.kind() == ErrorKind::NotFound => {
+        return Err(Error::Invalid(format!(
+          "missing required `{label}` in configuration directory `{}`",
+          conf_dir.display()
+        )));
+      }
+      Err(sym_err) => {
+        return Err(Error::Invalid(format!(
+          "{label}: failed to inspect `{}`: {sym_err}",
+          path.display()
+        )));
+      }
+    },
+    Err(err) => {
+      return Err(Error::Invalid(format!(
+        "{label}: failed to read `{}`: {err}",
+        path.display()
+      )));
+    }
+  };
+  parse_nt_text(&text, label)
+}
+
+pub(super) const fn is_configured_section_enabled(enabled: Option<bool>, has_fields: bool) -> bool {
+  match enabled {
+    Some(flag) => flag,
+    None => has_fields,
+  }
 }
 
 pub(super) fn is_section_enabled(enabled: Option<bool>) -> bool {

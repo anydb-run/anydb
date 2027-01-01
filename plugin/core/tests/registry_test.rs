@@ -4,9 +4,9 @@ use std::rc::Rc;
 
 use anydb_plugin_core::{
   ExtName, FuncSig, InstallExtOpt, InstalledExtension, LocalPluginCallCtx, Md5, NameFold,
-  PluginFuncDef, PluginRegistry, PluginSet, SQLSTATE_FEATURE_NOT_SUPPORTED, Sha1, SqlArray,
-  SqlArrayRef, err_sqlstate, hmac_sha1, jsonb_build_object, jsonb_from_json_str, md5, sha1,
-  try_jsonb_to_string,
+  PluginFuncDef, PluginRegistry, PluginSet, SQLSTATE_DATATYPE_MISMATCH,
+  SQLSTATE_FEATURE_NOT_SUPPORTED, Sha1, SqlArray, SqlArrayRef, err_sqlstate, hmac_sha1,
+  jsonb_build_object, jsonb_from_json_str, md5, sha1, try_jsonb_to_string,
 };
 use anydb_spi_plugin::{
   PgPlugin, PluginCatalogView, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost,
@@ -202,13 +202,21 @@ fn local_call_ctx_and_func_invoke() {
 
 #[test]
 fn array_jsonb_and_crypto_roundtrip() {
-  let empty = SqlArray::empty(SqlType::Text);
+  let empty = SqlArray::try_empty(SqlType::Text).expect("empty text array");
   let empty_view = SqlArrayRef::from_ref(empty.as_view()).expect("empty array view");
   assert_eq!(empty_view.ndim(), 0);
   assert_eq!(empty_view.dim_len(0), None);
   assert_eq!(empty_view.lbound(0), None);
   assert!(empty_view.dim_li().is_empty());
   assert!(empty_view.lbound_li().is_empty());
+
+  for bad_ty in [SqlType::Void, SqlType::Record, SqlType::AnyArray] {
+    let err = SqlArray::try_empty(bad_ty).expect_err("pseudo-type empty array must fail");
+    assert_eq!(err_sqlstate(&err), SQLSTATE_DATATYPE_MISMATCH);
+    let parse_err =
+      SqlArray::parse_pg_text(bad_ty, b"{}").expect_err("pseudo-type empty text array must fail");
+    assert_eq!(err_sqlstate(&parse_err), SQLSTATE_DATATYPE_MISMATCH);
+  }
 
   let arr = SqlArray::from_text_slice(&["alpha", "beta"]).expect("text array");
   let view = SqlArrayRef::from_ref(arr.as_view()).expect("array view");

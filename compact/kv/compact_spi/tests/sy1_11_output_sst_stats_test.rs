@@ -59,7 +59,7 @@ fn output_sst_stats_roundtrip_validation_and_fencing() -> TestResult {
     let mut raw = obj.get(&key10).await?.data;
     let last_idx = raw.len().saturating_sub(1);
     raw[last_idx] ^= 0x01;
-    obj.put(&key10, &raw, PutCond::unconditional()).await?;
+    obj.put(&key10, &raw, PutCond::overwrite()).await?;
     assert!(matches!(
       store.load_output_sst_stats(SstId(10)).await,
       Err(CompactErr::CorruptFormat)
@@ -69,7 +69,7 @@ fn output_sst_stats_roundtrip_validation_and_fencing() -> TestResult {
     store.save_output_sst_stats(SstId(10), 50, 12, 10).await?;
     let valid10 = obj.get(&key10).await?.data;
     let key11 = store.output_sst_stats_key(SstId(11))?;
-    obj.put(&key11, &valid10, PutCond::unconditional()).await?;
+    obj.put(&key11, &valid10, PutCond::overwrite()).await?;
     assert!(matches!(
       store.load_output_sst_stats(SstId(11)).await,
       Err(CompactErr::CorruptFormat)

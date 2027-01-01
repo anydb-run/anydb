@@ -15,7 +15,7 @@ use crate::{
   error::{Error, Result},
   lsn::LsnTsoCodec,
   sink::{NS_PER_MS, PgReplSink, ReplBackend, mono_now_ns},
-  slot::{SlotIdentity, SlotState, safe_point},
+  slot::{SlotIdentity, SlotState, safe_point, service_id, slot_key},
 };
 
 impl<B: ReplBackend + 'static> PgReplSink<B> {
@@ -83,10 +83,8 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
 
   /// Builds a fencing error from the freshly persisted epoch.
   async fn fenced_error(&self) -> Result<()> {
-    let persisted_epoch = match self.backend.get(&self.slot_key).await? {
-      Some(raw) => SlotState::decode(&raw).map_or(0, |state| state.lease_epoch),
-      None => 0,
-    };
+    let persisted_epoch =
+      read_persisted_epoch(&self.backend, &self.slot_key, &self.slot.name).await?;
     Err(Error::LeaseFenced(
       self.slot.name.clone(),
       self.slot.lease_epoch,
@@ -220,13 +218,125 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
   }
 }
 
+/// Reads the persisted fencing epoch of a slot row, failing closed on missing or corrupt state.
+async fn read_persisted_epoch<B: ReplBackend>(
+  backend: &B,
+  key: &[u8],
+  slot_name: &str,
+) -> Result<u64> {
+  match backend.get(key).await? {
+    Some(raw) => Ok(SlotState::decode(&raw)?.lease_epoch),
+    None => Err(Error::SlotMissing(slot_name.to_owned())),
+  }
+}
+
+/// Owned snapshot of the slot lease fields needed for an asynchronous release.
+struct LeaseReleaseTarget<B: ReplBackend + 'static> {
+  backend: B,
+  key: Vec<u8>,
+  identity: SlotIdentity,
+  lease_epoch: u64,
+  lease_owner: u64,
+  service_id: String,
+  snapshot: Option<Vec<u8>>,
+}
+
+/// Outcomes of attempting to release a guarded slot lease.
+enum ReleaseOutcome {
+  /// The slot was released, or another owner already replaced it (disarm drop).
+  Done(Result<()>),
+  /// A transient backend error occurred before the slot row changed (keep drop armed).
+  Retryable(Error),
+}
+
+/// Performs the fenced release or temporary-slot deletion against the KV backend.
+async fn release_lease_target<B: ReplBackend + 'static>(
+  target: LeaseReleaseTarget<B>,
+) -> ReleaseOutcome {
+  let raw = match target.backend.get(&target.key).await {
+    Ok(Some(raw)) => raw,
+    Ok(None) => return ReleaseOutcome::Done(Ok(())),
+    Err(err) => return ReleaseOutcome::Retryable(err),
+  };
+  let persisted = match SlotState::decode(&raw) {
+    Ok(persisted) => persisted,
+    Err(err) => return ReleaseOutcome::Done(Err(err)),
+  };
+  if !target.identity.matches(&persisted)
+    || persisted.lease_epoch != target.lease_epoch
+    || persisted.lease_owner != target.lease_owner
+  {
+    return ReleaseOutcome::Done(Ok(()));
+  }
+  if let Some(snapshot) = target.snapshot {
+    let write_li = [
+      ReplWrite::Delete {
+        key: target.key.clone(),
+      },
+      ReplWrite::Delete { key: snapshot },
+    ];
+    let guard_li = [(target.key.clone(), Some(raw))];
+    match target.backend.write_atomic(&guard_li, &write_li).await {
+      Ok(true) => {
+        let safe_res = target
+          .backend
+          .delete_service_safe_point(&target.service_id)
+          .await;
+        ReleaseOutcome::Done(safe_res)
+      }
+      Ok(false) => {
+        let epoch_res =
+          read_persisted_epoch(&target.backend, &target.key, &target.identity.name).await;
+        ReleaseOutcome::Done(match epoch_res {
+          Ok(persisted_epoch) => Err(Error::LeaseFenced(
+            target.identity.name,
+            target.lease_epoch,
+            persisted_epoch,
+          )),
+          Err(err) => Err(err),
+        })
+      }
+      Err(err) => ReleaseOutcome::Retryable(err),
+    }
+  } else {
+    // Release the freshest persisted row so a confirmed position advanced
+    // by this stream is preserved instead of reverting to the stream start.
+    let mut released = persisted;
+    released.release();
+    let encoded = match released.encode() {
+      Ok(encoded) => encoded,
+      Err(err) => return ReleaseOutcome::Done(Err(err)),
+    };
+    match target
+      .backend
+      .compare_and_put(&target.key, Some(&raw), &encoded)
+      .await
+    {
+      Ok(true) => ReleaseOutcome::Done(Ok(())),
+      Ok(false) => {
+        let epoch_res =
+          read_persisted_epoch(&target.backend, &target.key, &target.identity.name).await;
+        ReleaseOutcome::Done(match epoch_res {
+          Ok(persisted_epoch) => Err(Error::LeaseFenced(
+            target.identity.name,
+            target.lease_epoch,
+            persisted_epoch,
+          )),
+          Err(err) => Err(err),
+        })
+      }
+      Err(err) => ReleaseOutcome::Retryable(err),
+    }
+  }
+}
+
 /// RAII ownership of one replication slot lease.
 ///
 /// The guard releases the lease with the same fenced compare-and-put the
 /// stream used before, so a cancelled `START_REPLICATION` can never leave the
 /// slot owned until its TTL expires. `disarm` marks an explicit release so the
 /// drop stays allocation- and RPC-free on the normal path.
-pub(super) struct SlotLeaseGuard<B: ReplBackend + 'static> {
+pub(crate) struct SlotLeaseGuard<B: ReplBackend + 'static> {
   backend: B,
   slot_key: Vec<u8>,
   identity: SlotIdentity,
@@ -260,9 +370,49 @@ impl<B: ReplBackend + 'static> SlotLeaseGuard<B> {
     })
   }
 
+  /// Builds the guard directly from a slot state, deriving its catalog and service keys.
+  pub(crate) fn for_slot(backend: &B, cfg: &ReplConfig, slot: &SlotState) -> Option<Self> {
+    let key = slot_key(cfg.org_id.get(), cfg.db_id.get(), &slot.name);
+    let service = service_id(
+      backend.keyspace_id(),
+      cfg.org_id.get(),
+      cfg.db_id.get(),
+      slot.slot_id,
+      slot.creation_gen,
+    );
+    Self::new(backend, cfg, slot, &key, &service)
+  }
+
   /// Disarms the guard once the caller released the lease explicitly.
-  pub(super) fn disarm(&mut self) {
+  pub(crate) fn disarm(&mut self) {
     self.armed = false;
+  }
+
+  /// Builds an owned target snapshot for asynchronous cleanup.
+  fn release_target(&self) -> LeaseReleaseTarget<B> {
+    LeaseReleaseTarget {
+      backend: self.backend.clone(),
+      key: self.slot_key.clone(),
+      identity: self.identity.clone(),
+      lease_epoch: self.lease_epoch,
+      lease_owner: self.lease_owner,
+      service_id: self.service_id.clone(),
+      snapshot: self.snapshot.clone(),
+    }
+  }
+
+  /// Explicitly releases the guarded slot lease and returns any failure.
+  pub(crate) async fn release_now(&mut self) -> Result<()> {
+    if !self.armed {
+      return Ok(());
+    }
+    match release_lease_target(self.release_target()).await {
+      ReleaseOutcome::Done(res) => {
+        self.armed = false;
+        res
+      }
+      ReleaseOutcome::Retryable(err) => Err(err),
+    }
   }
 }
 
@@ -277,45 +427,9 @@ impl<B: ReplBackend + 'static> Drop for SlotLeaseGuard<B> {
     if !self.armed {
       return;
     }
-    let backend = self.backend.clone();
-    let key = self.slot_key.clone();
-    let identity = self.identity.clone();
-    let lease_epoch = self.lease_epoch;
-    let lease_owner = self.lease_owner;
-    let service_id = self.service_id.clone();
-    let snapshot = self.snapshot.clone();
+    let target = self.release_target();
     let _ = try_spawn_local(async move {
-      let Ok(Some(raw)) = backend.get(&key).await else {
-        return;
-      };
-      let Ok(persisted) = SlotState::decode(&raw) else {
-        return;
-      };
-      if !identity.matches(&persisted)
-        || persisted.lease_epoch != lease_epoch
-        || persisted.lease_owner != lease_owner
-      {
-        return;
-      }
-      if let Some(snapshot) = snapshot {
-        let write_li = [
-          ReplWrite::Delete { key: key.clone() },
-          ReplWrite::Delete { key: snapshot },
-        ];
-        let guard_li = [(key, Some(raw))];
-        let Ok(true) = backend.write_atomic(&guard_li, &write_li).await else {
-          return;
-        };
-        let _ = backend.delete_service_safe_point(&service_id).await;
-      } else {
-        // Release the freshest persisted row so a confirmed position advanced
-        // by this stream is preserved instead of reverting to the stream start.
-        let mut released = persisted;
-        released.release();
-        if let Ok(encoded) = released.encode() {
-          let _ = backend.compare_and_put(&key, Some(&raw), &encoded).await;
-        }
-      }
+      let _ = release_lease_target(target).await;
     });
   }
 }

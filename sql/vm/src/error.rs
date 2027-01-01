@@ -91,8 +91,8 @@ pub enum Error {
   /// A named condition is not declared in the routine.
   #[error("undefined condition `{0}`")]
   UndefinedCondition(LocalHipStr<'static>),
-  /// `GET STACKED DIAGNOSTICS` ran outside an active exception handler.
-  #[error("GET STACKED DIAGNOSTICS cannot be used outside an exception handler")]
+  /// `GET STACKED DIAGNOSTICS` or bare `RAISE` ran outside an active exception handler.
+  #[error("stacked diagnostics or bare RAISE cannot be used outside an exception handler")]
   StackedWithoutHandler,
   /// A `NOT NULL` variable was assigned SQL `NULL`.
   #[error("null value not allowed in variable `{0}`")]
@@ -100,6 +100,12 @@ pub enum Error {
   /// A `RAISE ... USING ERRCODE` value is not a five-character SQLSTATE.
   #[error("invalid SQLSTATE `{0}`")]
   InvalidSqlState(LocalHipStr<'static>),
+  /// A `RAISE` format string placeholder count does not match its argument count.
+  #[error("RAISE format placeholder count does not match argument count")]
+  InvalidRaiseFormat,
+  /// An internal VM invariant failed.
+  #[error("internal VM error: {0}")]
+  Internal(&'static str),
 }
 
 impl Error {
@@ -128,6 +134,8 @@ impl Error {
       Self::StackedWithoutHandler => SqlState::STACKED_DIAGNOSTICS_ACCESSED_WITHOUT_ACTIVE_HANDLER,
       Self::NullValueNotAllowed(_) => SqlState::NULL_VALUE_NOT_ALLOWED,
       Self::InvalidSqlState(_) => SqlState::INVALID_PARAMETER_VALUE,
+      Self::InvalidRaiseFormat => SqlState::SYNTAX_ERROR,
+      Self::Internal(_) => SqlState::UNKNOWN,
     })
   }
 

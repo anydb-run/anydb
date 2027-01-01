@@ -31,7 +31,7 @@ mod x;
 mod z;
 
 #[rustfmt::skip]
-pub static COMMAND_SPEC_TABLE: &[CommandSpec] = &[
+pub(crate) const SPEC_SLICE: &[CommandSpec] = &[
   a::SPEC[0],
   a::SPEC[1],
   a::SPEC[2],
@@ -524,3 +524,5 @@ pub static COMMAND_SPEC_TABLE: &[CommandSpec] = &[
   z::SPEC[30],
   z::SPEC[31],
 ];
+
+pub static COMMAND_SPEC_TABLE: &[CommandSpec] = SPEC_SLICE;

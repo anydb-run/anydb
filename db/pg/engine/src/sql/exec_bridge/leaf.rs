@@ -73,6 +73,26 @@ fn build_scan_residual(
   })
 }
 
+/// Resolves projected user and system column types, failing closed if a
+/// projected `ColId` is absent from `meta`.
+pub(super) fn scan_out_ty(
+  meta: &TableMeta,
+  projection: &[ColId],
+  sys_col_li: &[SystemColumn],
+) -> ExecResult<Vec<SqlType>> {
+  let mut out_ty = Vec::with_capacity(projection.len().saturating_add(sys_col_li.len()));
+  for cid in projection {
+    let col = meta.column(*cid).ok_or(ExecError::Invalid(
+      "scanned column is missing from table metadata",
+    ))?;
+    out_ty.push(col.pg_type);
+  }
+  for sys in sys_col_li {
+    out_ty.push(sys.sql_type());
+  }
+  Ok(out_ty)
+}
+
 pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   ctx: &BridgeCtx<'_, B, P>,
   leaf_plan: LeafPlan<'_, B, P>,
@@ -368,17 +388,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
             return Err(ExecError::Invalid("scanned relation is not in catalog"));
           };
           let projection = extract_col_ref_li(plan, scan.col_li.clone())?;
-          let mut out_ty: Vec<SqlType> = projection
-            .iter()
-            .map(|cid| {
-              meta
-                .column(*cid)
-                .map_or(SqlType::Unknown, |col| col.pg_type)
-            })
-            .collect();
-          for sys in &scan.sys_col_li {
-            out_ty.push(sys.sql_type());
-          }
+          let out_ty = scan_out_ty(&meta, &projection, &scan.sys_col_li)?;
           let pred_ctx = collect_scan_context_pred(&ScanPredReq {
             plan,
             scan_id: id,
@@ -568,17 +578,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
           let handle = handle_col(&meta);
           let store = TableStore::new(meta.clone(), handle).map_err(ExecError::from)?;
           let projection = extract_col_ref_li(plan, scan.col_li.clone())?;
-          let mut out_ty: Vec<SqlType> = projection
-            .iter()
-            .map(|cid| {
-              meta
-                .column(*cid)
-                .map_or(SqlType::Unknown, |col| col.pg_type)
-            })
-            .collect();
-          for sys in &scan.sys_col_li {
-            out_ty.push(sys.sql_type());
-          }
+          let out_ty = scan_out_ty(&meta, &projection, &scan.sys_col_li)?;
           if let Some(child_meta_li) = part_child_map.get(&scan.table_id) {
             let table_scan = build_base_table_scan_exec(BaseTableScanReq {
               plan,

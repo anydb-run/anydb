@@ -6,9 +6,9 @@ use anydb_spi_type::EngineId;
 
 use super::{
   GRANULARITY_META_EXTRA, SubjectScope, UsageCtx, db_summary_with_incarnation, decode_rollup_pair,
-  month_keys_for_range, org_space_from_rollups, push_db_summary_with_incarnation,
-  push_org_space_mutations, push_user_space_mutations, read_many_txn, settle_space_months,
-  subtract_db_from_org, subtract_db_from_user, target_engine_id, user_space_from_rollups,
+  month_keys_for_range, push_db_summary_with_incarnation, push_org_space_mutations,
+  push_user_space_mutations, read_many_txn, settle_space_months, subtract_db_from_org,
+  subtract_db_from_user, target_engine_id, try_org_space_from_rollups, try_user_space_from_rollups,
 };
 use crate::{
   Error, KvUsageStore, Result,
@@ -125,7 +125,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       }
 
       let mut user_space =
-        decode_rollup_pair(&fetched, &user_keys, user_space_from_rollups)?.unwrap_or_default();
+        decode_rollup_pair(&fetched, &user_keys, try_user_space_from_rollups)?.unwrap_or_default();
       if let Some(summary) = existing_summary {
         user_space.data_byte = user_space.data_byte.saturating_add(summary.data_byte);
         user_space.meta_byte = user_space.meta_byte.saturating_add(summary.meta_byte);
@@ -133,7 +133,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
         user_space.obj_cnt = user_space.obj_cnt.saturating_add(summary.obj_cnt);
       }
       let mut org_space =
-        decode_rollup_pair(&fetched, &org_keys, org_space_from_rollups)?.unwrap_or_default();
+        decode_rollup_pair(&fetched, &org_keys, try_org_space_from_rollups)?.unwrap_or_default();
 
       user_space.db_cnt = apply_signed_count(user_space.db_cnt, 1)?;
       user_space.as_of_hour = user_space.as_of_hour.max(at_hour);
@@ -225,16 +225,17 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       let fetched = read_many_txn(&txn, &key_li, budget).await?;
       let mut user_space = match user_keys.as_ref() {
         Some(pair) => {
-          decode_rollup_pair(&fetched, pair, user_space_from_rollups)?.unwrap_or_default()
+          decode_rollup_pair(&fetched, pair, try_user_space_from_rollups)?.unwrap_or_default()
         }
         None => UserSpaceSummary::default(),
       };
       let mut org_space =
-        decode_rollup_pair(&fetched, &org_keys, org_space_from_rollups)?.unwrap_or_default();
+        decode_rollup_pair(&fetched, &org_keys, try_org_space_from_rollups)?.unwrap_or_default();
       let mut ancestor_spaces: Vec<(u64, OrgSpaceSummary)> =
         Vec::with_capacity(ancestor_pairs.len());
       for (ancestor_id, pair) in &ancestor_pairs {
-        let space = decode_rollup_pair(&fetched, pair, org_space_from_rollups)?.unwrap_or_default();
+        let space =
+          decode_rollup_pair(&fetched, pair, try_org_space_from_rollups)?.unwrap_or_default();
         ancestor_spaces.push((*ancestor_id, space));
       }
 
@@ -396,9 +397,9 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       let settle_to = at_hour.max(db_summary.as_of_hour);
       let mut mutation_li = Vec::new();
       let mut new_space =
-        decode_rollup_pair(&fetched, &new_keys, user_space_from_rollups)?.unwrap_or_default();
+        decode_rollup_pair(&fetched, &new_keys, try_user_space_from_rollups)?.unwrap_or_default();
       let old_user_opt = if old_owner != 0 {
-        decode_rollup_pair(&fetched, &old_keys, user_space_from_rollups)?
+        decode_rollup_pair(&fetched, &old_keys, try_user_space_from_rollups)?
       } else {
         None
       };
@@ -443,7 +444,7 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
         push_user_space_mutations(org_id.get(), old_owner, engine, old_space, &mut mutation_li)?;
       } else {
         let mut org_space =
-          decode_rollup_pair(&fetched, &old_keys, org_space_from_rollups)?.unwrap_or_default();
+          decode_rollup_pair(&fetched, &old_keys, try_org_space_from_rollups)?.unwrap_or_default();
         org_space.db_cnt = org_space.db_cnt.saturating_add(1);
         org_space.as_of_hour = org_space.as_of_hour.max(settle_to);
         push_org_space_mutations(org_id.get(), engine, org_space, &mut mutation_li)?;

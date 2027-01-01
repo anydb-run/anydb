@@ -67,6 +67,8 @@ pub(crate) struct BgCompactState {
   stopped: Cell<bool>,
   running: Cell<bool>,
   runs: Cell<u64>,
+  err_cnt: Cell<u64>,
+  last_err: RefCell<Option<String>>,
   in_flight: Cell<bool>,
   manifest_stale: Cell<bool>,
   pinned_gens: RefCell<HashSet<u64>>,
@@ -81,6 +83,8 @@ impl BgCompactState {
       stopped: Cell::new(false),
       running: Cell::new(false),
       runs: Cell::new(0),
+      err_cnt: Cell::new(0),
+      last_err: RefCell::new(None),
       in_flight: Cell::new(false),
       manifest_stale: Cell::new(false),
       pinned_gens: RefCell::new(HashSet::default()),
@@ -153,8 +157,16 @@ async fn bg_compact_loop<V: VolStore + 'static>(
       }
       let res = store.compact_catalog_step().await;
       let keep_going = match res {
-        Ok(true) => store.catalog.borrow().lsm.needs_compaction(),
-        Ok(false) | Err(_) => false,
+        Ok(true) => {
+          *state.last_err.borrow_mut() = None;
+          store.catalog.borrow().lsm.needs_compaction()
+        }
+        Ok(false) => false,
+        Err(err) => {
+          state.err_cnt.set(state.err_cnt.get().saturating_add(1));
+          *state.last_err.borrow_mut() = Some(err.to_string());
+          false
+        }
       };
       drop(store);
       if !keep_going {
@@ -212,6 +224,18 @@ impl<V: VolStore> DiskObjStore<V> {
   #[must_use]
   pub fn bg_compact_runs(&self) -> u64 {
     self.bg_compact.runs.get()
+  }
+
+  /// Returns how many background catalog compaction attempts failed.
+  #[must_use]
+  pub fn bg_compact_err_count(&self) -> u64 {
+    self.bg_compact.err_cnt.get()
+  }
+
+  /// Returns the most recent background catalog compaction error message, if any.
+  #[must_use]
+  pub fn bg_compact_last_err(&self) -> Option<String> {
+    self.bg_compact.last_err.borrow().clone()
   }
 
   /// Wakes the background catalog compactor when compaction work is queued.

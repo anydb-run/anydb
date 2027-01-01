@@ -44,6 +44,16 @@ impl DecodeBuf {
     self.hash32 = None;
   }
 
+  /// Clears every scratch slot and caps retained heap capacity for TLS reuse.
+  #[inline]
+  pub(super) fn reset_bounded(&mut self) {
+    self.reset();
+    cap_vec(&mut self.bytea);
+    cap_vec(&mut self.vector);
+    cap_vec(&mut self.bit);
+    cap_vec(&mut self.ts_wire);
+  }
+
   /// Decodes one non-NULL value in text format.
   pub fn decode_text<'a>(&'a mut self, sql_type: SqlType, raw: &'a [u8]) -> Result<Datum<'a>> {
     self.reset();
@@ -183,8 +193,15 @@ impl DecodeBuf {
         }
       }
       other if other.is_array() => {
-        let elem_ty = other.array_element().unwrap_or(SqlType::Text);
-        self.array = Some(decode_pg_array_text(elem_ty, raw)?);
+        let elem_ty = other
+          .array_element()
+          .ok_or(ProtoError::BadValue("array element type"))?;
+        let arr = if elem_ty.is_array() {
+          decode_pg_array_text(elem_ty, raw)?
+        } else {
+          decode_pg_array_text_with_buf(elem_ty, raw, self)?
+        };
+        self.array = Some(arr);
         match self.array.as_ref() {
           Some(arr) => Ok(Datum::Array(arr.as_ref())),
           None => Err(ProtoError::BadValue("array")),
@@ -306,17 +323,19 @@ impl DecodeBuf {
         }
       }
       SqlType::AnyArray => {
-        self.array = Some(decode_pg_array_binary(raw)?);
+        let arr = decode_pg_array_binary_with_buf(raw, self)?;
+        self.array = Some(arr);
         match self.array.as_ref() {
           Some(arr) => Ok(Datum::Array(arr.as_ref())),
           None => Err(ProtoError::BadValue("array")),
         }
       }
       other if other.is_array() => {
-        let arr = decode_pg_array_binary(raw)?;
-        if let Some(expected_elem) = other.array_element()
-          && !array_elem_compatible(expected_elem, arr.as_ref().elem_type())
-        {
+        let expected_elem = other
+          .array_element()
+          .ok_or(ProtoError::BadValue("array element type"))?;
+        let arr = decode_pg_array_binary_with_buf(raw, self)?;
+        if !array_elem_compatible(expected_elem, arr.as_ref().elem_type()) {
           return Err(ProtoError::BadValue("array element type"));
         }
         self.array = Some(arr);
@@ -455,29 +474,51 @@ fn parse_lsn(text: &str) -> Result<u64> {
   Ok(PgLsn::from_str(text.trim_ascii())?.as_u64())
 }
 
+#[inline]
+fn cap_vec<T>(buf: &mut Vec<T>) {
+  let max_elems = MAX_TLS_SCRATCH_CAP / core::mem::size_of::<T>().max(1);
+  if buf.capacity() > max_elems {
+    buf.shrink_to(max_elems);
+  }
+}
+
+#[inline]
+fn push_bit_var_u64(out: &mut Vec<u8>, mut value: u64) {
+  while value > 0x7f {
+    out.push(((value as u8) & 0x7f) | 0x80);
+    value >>= 7;
+  }
+  out.push(value as u8);
+}
+
 /// Packs a `'0'`/`'1'` text bit string into compact [`BitRef`] wire bytes.
 fn encode_bit_text(bits: &str, out: &mut Vec<u8>) -> Result<()> {
   let bit_cnt = u64::try_from(bits.len()).map_err(|_| ProtoError::BadValue("varbit"))?;
-  let mut packed = Vec::with_capacity(bits.len().div_ceil(8));
+  let byte_cnt = bits.len().div_ceil(8);
+  out.clear();
+  out.reserve(10 + byte_cnt);
+  push_bit_var_u64(out, bit_cnt);
   let mut byte = 0_u8;
   let mut used = 0_u8;
   for bit in bits.bytes() {
     match bit {
       b'0' => byte <<= 1,
       b'1' => byte = (byte << 1) | 1,
-      _ => return Err(ProtoError::BadValue("varbit")),
+      _ => {
+        out.clear();
+        return Err(ProtoError::BadValue("varbit"));
+      }
     }
     used += 1;
     if used == 8 {
-      packed.push(byte);
+      out.push(byte);
       byte = 0;
       used = 0;
     }
   }
   if used > 0 {
-    packed.push(byte << (8 - used));
+    out.push(byte << (8 - used));
   }
-  *out = encode_bit_wire(bit_cnt, &packed).map_err(|_| ProtoError::BadValue("varbit"))?;
   Ok(())
 }
 
@@ -490,14 +531,16 @@ fn decode_var_bit_wire(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
   let byte_cnt = bit_cnt.div_ceil(8);
   let byte_li = r.take(byte_cnt)?;
   r.finish()?;
-  let mut packed = byte_li.to_vec();
+  out.clear();
+  out.reserve(10 + byte_cnt);
+  push_bit_var_u64(out, bit_cnt as u64);
+  out.extend_from_slice(byte_li);
   let rem = bit_cnt % 8;
   if rem != 0
-    && let Some(last) = packed.last_mut()
+    && let Some(last) = out.last_mut()
   {
     *last &= !((1_u8 << (8 - rem)) - 1);
   }
-  *out = encode_bit_wire(bit_cnt as u64, &packed).map_err(|_| ProtoError::BadValue("varbit"))?;
   Ok(())
 }
 

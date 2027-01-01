@@ -19,7 +19,7 @@ use anydb_spi_type::{
   ColId, DatabaseId, Datum, DeadlineMs, DecodedRow, Epoch, IndexId, KeyspaceId, OrgId, OwnedDatum,
   SchemaId, SchemaVer, SqlType, TableId, TenantId,
 };
-use anydb_store::KvRelEngine;
+use anydb_store::{DecodedKey, KvRelEngine, decode_kv_key};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
 
@@ -67,20 +67,27 @@ struct PagedCountingTxn {
   counters: Rc<RefCell<KvCounters>>,
 }
 
+fn count_key_read(counters: &Rc<RefCell<KvCounters>>, key: &[u8]) {
+  let mut c = counters.borrow_mut();
+  match decode_kv_key(key) {
+    Ok(Some(DecodedKey::Index { .. } | DecodedKey::Fts { .. })) => c.idx_get_cnt += 1,
+    Ok(Some(DecodedKey::Row { .. })) => c.row_get_cnt += 1,
+    Ok(None) | Err(_)
+      if key.windows(2).any(|w| w == b"i\x00") || key.contains(&b'i') && key.len() > 20 =>
+    {
+      c.idx_get_cnt += 1;
+    }
+    Ok(None) | Err(_) => c.row_get_cnt += 1,
+  }
+}
+
 impl KvTxn for PagedCountingTxn {
   fn start_ts(&self) -> HlcTs {
     self.inner.start_ts()
   }
 
   async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
-    {
-      let mut c = self.counters.borrow_mut();
-      if key.windows(2).any(|w| w == b"i\x00") || key.contains(&b'i') && key.len() > 20 {
-        c.idx_get_cnt += 1;
-      } else {
-        c.row_get_cnt += 1;
-      }
-    }
+    count_key_read(&self.counters, key);
     self.inner.get(key, deadline).await
   }
 
@@ -89,6 +96,9 @@ impl KvTxn for PagedCountingTxn {
     key_li: &[&[u8]],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    for &key in key_li {
+      count_key_read(&self.counters, key);
+    }
     self.inner.batch_get(key_li, deadline).await
   }
 

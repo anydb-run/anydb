@@ -110,7 +110,10 @@ fn pipeline_crossing_hour_boundary_splits_buckets() -> TestResult {
 
     meter.flush();
     collector.drain();
-    let rows = collector.batch().snapshot_dirty_li();
+    let rows = collector
+      .batch()
+      .try_snapshot_dirty_li()
+      .expect("snapshot_dirty_li");
     assert_eq!(rows.len(), 2);
     let first_row = rows.iter().find(|(k, _)| k.3 == 100).ok_or("hour 100")?;
     assert_eq!(
@@ -150,7 +153,10 @@ fn partial_frame_bytes_are_never_counted_twice() -> TestResult {
     let first_out = out.len();
     meter.flush();
     collector.drain();
-    let rows = collector.batch().snapshot_dirty_li();
+    let rows = collector
+      .batch()
+      .try_snapshot_dirty_li()
+      .expect("snapshot_dirty_li");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].1.read_byte, consumed as u64);
 
@@ -165,7 +171,10 @@ fn partial_frame_bytes_are_never_counted_twice() -> TestResult {
     let second_out = out.len();
     meter.flush();
     collector.drain();
-    let rows = collector.batch().snapshot_dirty_li();
+    let rows = collector
+      .batch()
+      .try_snapshot_dirty_li()
+      .expect("snapshot_dirty_li");
     assert_eq!(rows.len(), 1);
     let total = &rows[0].1;
     assert_eq!(total.read_byte, (consumed + rest) as u64);
@@ -203,7 +212,10 @@ fn error_replies_charge_their_exact_encoded_length() -> TestResult {
     assert_eq!(out.as_slice(), expected);
     meter.flush();
     collector.drain();
-    let rows = collector.batch().snapshot_dirty_li();
+    let rows = collector
+      .batch()
+      .try_snapshot_dirty_li()
+      .expect("snapshot_dirty_li");
     assert_eq!(rows.len(), 1);
     let delta = &rows[0].1;
     assert_eq!(delta.read_byte, raw.len() as u64);
@@ -436,7 +448,10 @@ fn suspended_lua_wait_is_excluded_from_lua_cpu_ns() -> TestResult {
   assert_eq!(used, raw.len());
   meter.flush();
   collector.drain();
-  let rows = collector.batch().snapshot_dirty_li();
+  let rows = collector
+    .batch()
+    .try_snapshot_dirty_li()
+    .expect("snapshot_dirty_li");
   assert_eq!(rows.len(), 1);
   let lua_ns = rows[0].1.lua_cpu_ns;
   assert!(lua_ns > 0);

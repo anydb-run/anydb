@@ -18,6 +18,92 @@ pub(super) struct CdcPollFilter {
   pub(super) after_ts_seq_base: u32,
 }
 
+#[inline]
+fn entry_event_cnt(commit_ts: HlcTs, key_cnt: usize, filter: &CdcPollFilter) -> usize {
+  if commit_ts > filter.resolved_ts
+    || filter.strict_lt_ts.is_some_and(|b| commit_ts >= b)
+    || commit_ts < filter.after.commit_ts
+  {
+    return 0;
+  }
+  if filter.include_same_ts || commit_ts > filter.after.commit_ts {
+    return key_cnt;
+  }
+  if filter.after.seq == u32::MAX {
+    return 0;
+  }
+  let skip = filter.after.seq.saturating_sub(filter.after_ts_seq_base) as usize;
+  key_cnt.saturating_sub(skip)
+}
+
+pub(super) struct SettledCount {
+  target_cnt: usize,
+  settled_before: Option<HlcTs>,
+  settled_cnt: usize,
+}
+
+impl SettledCount {
+  pub(super) const fn new(target_cnt: usize) -> Self {
+    Self {
+      target_cnt,
+      settled_before: None,
+      settled_cnt: 0,
+    }
+  }
+
+  pub(super) fn count_before(
+    &mut self,
+    grouped: &MvccGroupedMap,
+    filter: &CdcPollFilter,
+    bound_ts: HlcTs,
+    safe_ts: Option<HlcTs>,
+  ) -> usize {
+    if self.settled_before.is_some_and(|prev| prev > bound_ts) {
+      return count_ordered_events_before(grouped, filter, self.target_cnt, bound_ts);
+    }
+    if self.settled_cnt >= self.target_cnt {
+      return self.settled_cnt;
+    }
+    let settle_lim = safe_ts.map_or(bound_ts, |s| s.min(bound_ts));
+    if self.settled_before.is_none_or(|prev| prev < settle_lim) {
+      let mut hit_ceil = false;
+      for (&commit_ts, key_map) in match self.settled_before {
+        Some(prev) => grouped.range(prev..settle_lim),
+        None => grouped.range(..settle_lim),
+      } {
+        if commit_ts > filter.resolved_ts || filter.strict_lt_ts.is_some_and(|b| commit_ts >= b) {
+          hit_ceil = true;
+          break;
+        }
+        let add = entry_event_cnt(commit_ts, key_map.len(), filter);
+        self.settled_cnt = self.settled_cnt.saturating_add(add);
+        if self.settled_cnt >= self.target_cnt {
+          return self.settled_cnt;
+        }
+      }
+      self.settled_before = Some(settle_lim);
+      if hit_ceil {
+        return self.settled_cnt;
+      }
+    }
+    if self.settled_cnt >= self.target_cnt || settle_lim >= bound_ts {
+      return self.settled_cnt;
+    }
+    let mut cnt = self.settled_cnt;
+    let tail_start = self.settled_before.unwrap_or(settle_lim);
+    for (&commit_ts, key_map) in grouped.range(tail_start..bound_ts) {
+      if commit_ts > filter.resolved_ts || filter.strict_lt_ts.is_some_and(|b| commit_ts >= b) {
+        break;
+      }
+      cnt = cnt.saturating_add(entry_event_cnt(commit_ts, key_map.len(), filter));
+      if cnt >= self.target_cnt {
+        return cnt;
+      }
+    }
+    cnt
+  }
+}
+
 pub(super) fn count_ordered_events_before(
   grouped: &MvccGroupedMap,
   filter: &CdcPollFilter,
@@ -25,34 +111,13 @@ pub(super) fn count_ordered_events_before(
   next_min_ts: HlcTs,
 ) -> usize {
   let mut cnt = 0_usize;
-  for (&commit_ts, key_map) in grouped {
+  for (&commit_ts, key_map) in grouped.range(..next_min_ts) {
     if commit_ts > filter.resolved_ts || filter.strict_lt_ts.is_some_and(|b| commit_ts >= b) {
       break;
     }
-    if commit_ts >= next_min_ts {
-      break;
-    }
-    if commit_ts < filter.after.commit_ts {
-      continue;
-    }
-    let seq_base = if commit_ts == filter.after.commit_ts {
-      filter.after_ts_seq_base
-    } else {
-      0
-    };
-    for idx in 0..key_map.len() {
-      let seq = seq_base.saturating_add(u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX));
-      let include = if filter.include_same_ts {
-        commit_ts >= filter.after.commit_ts
-      } else {
-        CdcCursor::new(commit_ts, seq) > filter.after
-      };
-      if include {
-        cnt += 1;
-        if cnt >= target_cnt {
-          return cnt;
-        }
-      }
+    cnt = cnt.saturating_add(entry_event_cnt(commit_ts, key_map.len(), filter));
+    if cnt >= target_cnt {
+      return cnt;
     }
   }
   cnt
@@ -160,9 +225,10 @@ pub(super) fn merge_decoded_seg_into_grouped(
   decoded: &CachedDecodedSeg,
   grouped: &mut MvccGroupedMap,
   filter: &mut CdcPollFilter,
-  needed_plus_one: usize,
+  settled: &mut SettledCount,
   next_seg_min_ts: Option<HlcTs>,
 ) -> bool {
+  let target_cnt = settled.target_cnt;
   let mut pos = decoded
     .entries
     .partition_point(|e| e.commit_ts < filter.after.commit_ts);
@@ -173,9 +239,10 @@ pub(super) fn merge_decoded_seg_into_grouped(
     }
     let run_len = decoded.entries[pos..].partition_point(|e| e.commit_ts == commit_ts);
     let run_end = pos + run_len;
+    let safe_ts = Some(next_seg_min_ts.map_or(commit_ts, |nm| nm.min(commit_ts)));
 
     if next_seg_min_ts.is_none_or(|nm| nm >= commit_ts)
-      && count_ordered_events_before(grouped, filter, needed_plus_one, commit_ts) >= needed_plus_one
+      && settled.count_before(grouped, filter, commit_ts, safe_ts) >= target_cnt
     {
       return true;
     }
@@ -183,8 +250,8 @@ pub(super) fn merge_decoded_seg_into_grouped(
     let exclusive_ts =
       !grouped.contains_key(&commit_ts) && next_seg_min_ts.is_none_or(|nm| nm > commit_ts);
     let (slice_start, slice_end, hit_limit_at_ts) = if exclusive_ts {
-      let prior_cnt = count_ordered_events_before(grouped, filter, needed_plus_one, commit_ts);
-      let remaining_needed = needed_plus_one.saturating_sub(prior_cnt);
+      let prior_cnt = settled.count_before(grouped, filter, commit_ts, safe_ts);
+      let remaining_needed = target_cnt.saturating_sub(prior_cnt);
       if remaining_needed == 0 {
         return true;
       }

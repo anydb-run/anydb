@@ -157,6 +157,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
       key_ty_li,
       residual: None,
       residual_col_li: None,
+      residual_scratch: None,
       collation_is_binary: true,
       work_mem: 64 * 1024 * 1024,
       build_chunk_li: Vec::new(),
@@ -271,6 +272,7 @@ impl<B: ExecBackend> HashJoinExec<B> {
     self.probe_key_li.clear();
     self.residual = None;
     self.residual_col_li = None;
+    self.residual_scratch = None;
     self.out_ty.clear();
     self.build_proj_ty.clear();
     self.key_ty_li.clear();

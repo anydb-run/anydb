@@ -43,17 +43,7 @@ pub(super) fn build_sub_leaf<B: KvStore + Clone + 'static, P: TenantPlaneSpi + '
           return Err(ExecError::Invalid("scanned relation is not in catalog"));
         };
         let projection = extract_col_ref_li(plan, scan.col_li.clone())?;
-        let mut out_ty: Vec<SqlType> = projection
-          .iter()
-          .map(|cid| {
-            meta
-              .column(*cid)
-              .map_or(SqlType::Unknown, |col| col.pg_type)
-          })
-          .collect();
-        for sys in &scan.sys_col_li {
-          out_ty.push(sys.sql_type());
-        }
+        let out_ty = super::leaf::scan_out_ty(&meta, &projection, &scan.sys_col_li)?;
         if scan.table_id.get() <= SpiTableId::STATIC_MAX
           && let Some(schema) = engine_rc.static_schema(scan.table_id)
         {

@@ -6,17 +6,52 @@ use anydb_base::TableId;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
 
-use crate::{
-  model::TableKey,
-  scope_index::{ScopeIndex, remove_bucket_key},
-};
+use crate::{model::TableKey, scope_index::ScopeIndex};
 
+/// Per-database scope key `(org_id, db_id)`.
+type DbScope = (u64, u64);
 /// Per-schema scope key `(org_id, db_id, schema_id)`.
 pub(super) type NameScope = (u64, u64, u64);
 /// Per-table-in-db scope key `(org_id, db_id, table_id)`.
 type TableScope = (u64, u64, u64);
 /// Per-table-in-schema scope key `(org_id, db_id, schema_id, table_id)`.
 type TableSchemaScope = (u64, u64, u64, u64);
+
+/// Generic scope-bucket set removing empty buckets automatically on deletion.
+struct ScopeMap<K, V>(HashMap<K, HashSet<V>>);
+
+impl<K, V> Default for ScopeMap<K, V> {
+  fn default() -> Self {
+    Self(HashMap::default())
+  }
+}
+
+impl<K: Eq + Hash, V: Eq + Hash> ScopeMap<K, V> {
+  #[inline]
+  fn insert(&mut self, scope: K, val: V) {
+    self.0.entry(scope).or_default().insert(val);
+  }
+
+  #[inline]
+  fn remove(&mut self, scope: &K, val: &V) {
+    if let Some(set) = self.0.get_mut(scope) {
+      set.remove(val);
+      if set.is_empty() {
+        self.0.remove(scope);
+      }
+    }
+  }
+
+  #[inline]
+  fn take(&mut self, scope: &K) -> Option<HashSet<V>> {
+    self.0.remove(scope)
+  }
+
+  #[inline]
+  fn clear(&mut self) {
+    self.0.clear();
+  }
+}
 
 /// Key inside the bounded table-name hint LRU.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +85,7 @@ impl Hash for NameKey {
 #[derive(Default)]
 pub(super) struct EntryIndex {
   scopes: ScopeIndex,
-  table: HashMap<TableScope, HashSet<TableKey>>,
+  table: ScopeMap<TableScope, TableKey>,
 }
 
 impl EntryIndex {
@@ -58,18 +93,14 @@ impl EntryIndex {
     self.scopes.track(key);
     self
       .table
-      .entry((key.org_id, key.db_id, key.table_id))
-      .or_default()
-      .insert(key);
+      .insert((key.org_id, key.db_id, key.table_id), key);
   }
 
   pub(super) fn untrack(&mut self, key: TableKey) {
     self.scopes.untrack(key);
-    remove_bucket_key(
-      &mut self.table,
-      &(key.org_id, key.db_id, key.table_id),
-      &key,
-    );
+    self
+      .table
+      .remove(&(key.org_id, key.db_id, key.table_id), &key);
   }
 
   pub(super) fn take_schema(
@@ -81,7 +112,7 @@ impl EntryIndex {
   ) {
     let table = &mut self.table;
     self.scopes.take_schema(org_id, db_id, schema_id, |key| {
-      remove_bucket_key(table, &(key.org_id, key.db_id, key.table_id), &key);
+      table.remove(&(key.org_id, key.db_id, key.table_id), &key);
       on_key(key);
     });
   }
@@ -89,7 +120,7 @@ impl EntryIndex {
   pub(super) fn take_db(&mut self, org_id: u64, db_id: u64, mut on_key: impl FnMut(TableKey)) {
     let table = &mut self.table;
     self.scopes.take_db(org_id, db_id, |key| {
-      remove_bucket_key(table, &(key.org_id, key.db_id, key.table_id), &key);
+      table.remove(&(key.org_id, key.db_id, key.table_id), &key);
       on_key(key);
     });
   }
@@ -97,7 +128,7 @@ impl EntryIndex {
   pub(super) fn take_org(&mut self, org_id: u64, mut on_key: impl FnMut(TableKey)) {
     let table = &mut self.table;
     self.scopes.take_org(org_id, |key| {
-      remove_bucket_key(table, &(key.org_id, key.db_id, key.table_id), &key);
+      table.remove(&(key.org_id, key.db_id, key.table_id), &key);
       on_key(key);
     });
   }
@@ -109,7 +140,7 @@ impl EntryIndex {
     table_id: u64,
     mut on_key: impl FnMut(TableKey),
   ) {
-    let Some(keys) = self.table.remove(&(org_id, db_id, table_id)) else {
+    let Some(keys) = self.table.take(&(org_id, db_id, table_id)) else {
       return;
     };
     for key in keys {
@@ -124,152 +155,231 @@ impl EntryIndex {
   }
 }
 
-/// Secondary indexes mapping org/db/schema/table scopes to resident `NameKey`s.
-#[derive(Default)]
-pub(super) struct NameIndex {
-  org: HashMap<u64, HashSet<NameKey>>,
-  db: HashMap<(u64, u64), HashSet<NameKey>>,
-  schema: HashMap<NameScope, HashSet<NameKey>>,
-  table_schema: HashMap<TableSchemaScope, HashSet<NameKey>>,
-  table_db: HashMap<TableScope, HashSet<NameKey>>,
-  absent_schema: HashMap<NameScope, HashSet<NameKey>>,
-  absent_db: HashMap<(u64, u64), HashSet<NameKey>>,
+/// Slot payload pairing one tracked `NameKey` with its active kind state.
+struct NameSlot {
+  key: NameKey,
+  kind: Option<Option<TableId>>,
 }
 
-impl NameIndex {
-  pub(super) fn track(&mut self, key: &NameKey, hint: Option<TableId>) {
-    self.org.entry(key.org_id).or_default().insert(key.clone());
-    self
-      .db
-      .entry((key.org_id, key.db_id))
-      .or_default()
-      .insert(key.clone());
-    self
-      .schema
-      .entry((key.org_id, key.db_id, key.schema_id))
-      .or_default()
-      .insert(key.clone());
-    self.track_kind(key, hint);
+#[inline]
+const fn slot_table_key(key: &NameKey, slot_id: u64) -> TableKey {
+  TableKey {
+    org_id: key.org_id,
+    db_id: key.db_id,
+    schema_id: key.schema_id,
+    table_id: slot_id,
+  }
+}
+
+/// Hint-specific buckets and slot ownership shared between eviction and invalidation.
+#[derive(Default)]
+struct NameEntries {
+  slots: Vec<Option<NameSlot>>,
+  free: Vec<usize>,
+  by_key: HashMap<NameKey, u64>,
+  table_schema: ScopeMap<TableSchemaScope, u64>,
+  table_db: ScopeMap<TableScope, u64>,
+  absent_schema: ScopeMap<NameScope, u64>,
+  absent_db: ScopeMap<DbScope, u64>,
+}
+
+impl NameEntries {
+  fn alloc_slot(&mut self, key: &NameKey, hint: Option<TableId>) -> u64 {
+    let slot = NameSlot {
+      key: key.clone(),
+      kind: Some(hint),
+    };
+    let idx = if let Some(idx) = self.free.pop() {
+      if let Some(entry) = self.slots.get_mut(idx) {
+        *entry = Some(slot);
+      }
+      idx
+    } else {
+      let idx = self.slots.len();
+      self.slots.push(Some(slot));
+      idx
+    };
+    let slot_id = idx as u64;
+    self.by_key.insert(key.clone(), slot_id);
+    slot_id
   }
 
-  pub(super) fn track_kind(&mut self, key: &NameKey, hint: Option<TableId>) {
+  fn slot_mut(&mut self, slot_id: u64) -> Option<&mut NameSlot> {
+    let idx = usize::try_from(slot_id).ok()?;
+    self.slots.get_mut(idx)?.as_mut()
+  }
+
+  fn track_kind_slot(&mut self, slot_id: u64, key: &NameKey, hint: Option<TableId>) {
     match hint {
       Some(id) => {
         self
           .table_schema
-          .entry((key.org_id, key.db_id, key.schema_id, id.get()))
-          .or_default()
-          .insert(key.clone());
+          .insert((key.org_id, key.db_id, key.schema_id, id.get()), slot_id);
         self
           .table_db
-          .entry((key.org_id, key.db_id, id.get()))
-          .or_default()
-          .insert(key.clone());
+          .insert((key.org_id, key.db_id, id.get()), slot_id);
       }
       None => {
         self
           .absent_schema
-          .entry((key.org_id, key.db_id, key.schema_id))
-          .or_default()
-          .insert(key.clone());
-        self
-          .absent_db
-          .entry((key.org_id, key.db_id))
-          .or_default()
-          .insert(key.clone());
+          .insert((key.org_id, key.db_id, key.schema_id), slot_id);
+        self.absent_db.insert((key.org_id, key.db_id), slot_id);
       }
     }
   }
 
-  pub(super) fn untrack(&mut self, key: &NameKey, hint: Option<TableId>) {
-    if let Some(set) = self.org.get_mut(&key.org_id) {
-      set.remove(key);
-      if set.is_empty() {
-        self.org.remove(&key.org_id);
+  fn untrack_kind_slot(&mut self, slot_id: u64, key: &NameKey, hint: Option<TableId>) {
+    match hint {
+      Some(id) => {
+        self
+          .table_schema
+          .remove(&(key.org_id, key.db_id, key.schema_id, id.get()), &slot_id);
+        self
+          .table_db
+          .remove(&(key.org_id, key.db_id, id.get()), &slot_id);
+      }
+      None => {
+        self
+          .absent_schema
+          .remove(&(key.org_id, key.db_id, key.schema_id), &slot_id);
+        self.absent_db.remove(&(key.org_id, key.db_id), &slot_id);
       }
     }
-    if let Some(set) = self.db.get_mut(&(key.org_id, key.db_id)) {
-      set.remove(key);
-      if set.is_empty() {
-        self.db.remove(&(key.org_id, key.db_id));
+  }
+
+  fn set_kind_slot(&mut self, slot_id: u64, key: &NameKey, hint: Option<TableId>) {
+    let Some(slot) = self.slot_mut(slot_id) else {
+      return;
+    };
+    let prev = slot.kind;
+    if prev == Some(hint) {
+      return;
+    }
+    slot.kind = Some(hint);
+    if let Some(old_hint) = prev {
+      self.untrack_kind_slot(slot_id, key, old_hint);
+    }
+    self.track_kind_slot(slot_id, key, hint);
+  }
+
+  fn clear_kind_slot(&mut self, slot_id: u64, key: &NameKey, hint: Option<TableId>) {
+    let Some(slot) = self.slot_mut(slot_id) else {
+      return;
+    };
+    let tracked = slot.kind.take().unwrap_or(hint);
+    self.untrack_kind_slot(slot_id, key, tracked);
+  }
+
+  fn take_slot_inner(&mut self, slot_id: u64) -> Option<NameKey> {
+    let idx = usize::try_from(slot_id).ok()?;
+    let slot = self.slots.get_mut(idx)?.take()?;
+    self.free.push(idx);
+    self.by_key.remove(&slot.key);
+    if let Some(hint) = slot.kind {
+      self.untrack_kind_slot(slot_id, &slot.key, hint);
+    }
+    Some(slot.key)
+  }
+
+  fn drain_slots(
+    &mut self,
+    scopes: &mut ScopeIndex,
+    ids: Option<HashSet<u64>>,
+    out: &mut Vec<NameKey>,
+  ) {
+    let Some(ids) = ids else {
+      return;
+    };
+    for slot_id in ids {
+      if let Some(key) = self.take_slot_inner(slot_id) {
+        scopes.untrack(slot_table_key(&key, slot_id));
+        out.push(key);
       }
     }
-    if let Some(set) = self.schema.get_mut(&(key.org_id, key.db_id, key.schema_id)) {
-      set.remove(key);
-      if set.is_empty() {
-        self.schema.remove(&(key.org_id, key.db_id, key.schema_id));
-      }
+  }
+
+  fn clear(&mut self) {
+    self.slots.clear();
+    self.free.clear();
+    self.by_key.clear();
+    self.table_schema.clear();
+    self.table_db.clear();
+    self.absent_schema.clear();
+    self.absent_db.clear();
+  }
+}
+
+/// Secondary indexes mapping org/db/schema/table scopes to resident `NameKey`s.
+#[derive(Default)]
+pub(super) struct NameIndex {
+  scopes: ScopeIndex,
+  entries: NameEntries,
+}
+
+impl NameIndex {
+  pub(super) fn track(&mut self, key: &NameKey, hint: Option<TableId>) {
+    if let Some(&slot_id) = self.entries.by_key.get(key) {
+      self.entries.set_kind_slot(slot_id, key, hint);
+      return;
     }
-    self.untrack_kind(key, hint);
+    let slot_id = self.entries.alloc_slot(key, hint);
+    self.scopes.track(slot_table_key(key, slot_id));
+    self.entries.track_kind_slot(slot_id, key, hint);
+  }
+
+  pub(super) fn track_kind(&mut self, key: &NameKey, hint: Option<TableId>) {
+    let Some(&slot_id) = self.entries.by_key.get(key) else {
+      return;
+    };
+    self.entries.set_kind_slot(slot_id, key, hint);
+  }
+
+  pub(super) fn untrack(&mut self, key: &NameKey, _hint: Option<TableId>) {
+    let Some(&slot_id) = self.entries.by_key.get(key) else {
+      return;
+    };
+    if let Some(removed) = self.entries.take_slot_inner(slot_id) {
+      self.scopes.untrack(slot_table_key(&removed, slot_id));
+    }
   }
 
   pub(super) fn untrack_kind(&mut self, key: &NameKey, hint: Option<TableId>) {
-    match hint {
-      Some(id) => {
-        let ts_key = (key.org_id, key.db_id, key.schema_id, id.get());
-        if let Some(set) = self.table_schema.get_mut(&ts_key) {
-          set.remove(key);
-          if set.is_empty() {
-            self.table_schema.remove(&ts_key);
-          }
-        }
-        let td_key = (key.org_id, key.db_id, id.get());
-        if let Some(set) = self.table_db.get_mut(&td_key) {
-          set.remove(key);
-          if set.is_empty() {
-            self.table_db.remove(&td_key);
-          }
-        }
-      }
-      None => {
-        let as_key = (key.org_id, key.db_id, key.schema_id);
-        if let Some(set) = self.absent_schema.get_mut(&as_key) {
-          set.remove(key);
-          if set.is_empty() {
-            self.absent_schema.remove(&as_key);
-          }
-        }
-        let ad_key = (key.org_id, key.db_id);
-        if let Some(set) = self.absent_db.get_mut(&ad_key) {
-          set.remove(key);
-          if set.is_empty() {
-            self.absent_db.remove(&ad_key);
-          }
-        }
-      }
-    }
+    let Some(&slot_id) = self.entries.by_key.get(key) else {
+      return;
+    };
+    self.entries.clear_kind_slot(slot_id, key, hint);
   }
 
   pub(super) fn take_schema(&mut self, org_id: u64, db_id: u64, schema_id: u64) -> Vec<NameKey> {
-    let Some(keys) = self.schema.remove(&(org_id, db_id, schema_id)) else {
-      return Vec::new();
-    };
-    let out: Vec<NameKey> = keys.into_iter().collect();
-    for key in &out {
-      self.untrack_all_hints(key);
-    }
+    let mut out = Vec::new();
+    let entries = &mut self.entries;
+    self.scopes.take_schema(org_id, db_id, schema_id, |tk| {
+      if let Some(key) = entries.take_slot_inner(tk.table_id) {
+        out.push(key);
+      }
+    });
     out
   }
 
   pub(super) fn take_db(&mut self, org_id: u64, db_id: u64) -> Vec<NameKey> {
-    let Some(keys) = self.db.remove(&(org_id, db_id)) else {
-      return Vec::new();
-    };
-    let out: Vec<NameKey> = keys.into_iter().collect();
-    for key in &out {
-      self.untrack_all_hints(key);
-    }
+    let mut out = Vec::new();
+    let entries = &mut self.entries;
+    self.scopes.take_db(org_id, db_id, |tk| {
+      if let Some(key) = entries.take_slot_inner(tk.table_id) {
+        out.push(key);
+      }
+    });
     out
   }
 
   pub(super) fn take_org(&mut self, org_id: u64) -> Vec<NameKey> {
-    let Some(keys) = self.org.remove(&org_id) else {
-      return Vec::new();
-    };
-    let out: Vec<NameKey> = keys.into_iter().collect();
-    for key in &out {
-      self.untrack_all_hints(key);
-    }
+    let mut out = Vec::new();
+    let entries = &mut self.entries;
+    self.scopes.take_org(org_id, |tk| {
+      if let Some(key) = entries.take_slot_inner(tk.table_id) {
+        out.push(key);
+      }
+    });
     out
   }
 
@@ -281,21 +391,17 @@ impl NameIndex {
     table_id: u64,
   ) -> Vec<NameKey> {
     let mut out = Vec::new();
-    if let Some(keys) = self
+    let table_ids = self
+      .entries
       .table_schema
-      .remove(&(org_id, db_id, schema_id, table_id))
-    {
-      for key in keys {
-        self.untrack(&key, Some(TableId::new(table_id)));
-        out.push(key);
-      }
-    }
-    if let Some(absent) = self.absent_schema.remove(&(org_id, db_id, schema_id)) {
-      for key in absent {
-        self.untrack(&key, None);
-        out.push(key);
-      }
-    }
+      .take(&(org_id, db_id, schema_id, table_id));
+    self
+      .entries
+      .drain_slots(&mut self.scopes, table_ids, &mut out);
+    let absent_ids = self.entries.absent_schema.take(&(org_id, db_id, schema_id));
+    self
+      .entries
+      .drain_slots(&mut self.scopes, absent_ids, &mut out);
     out
   }
 
@@ -306,58 +412,15 @@ impl NameIndex {
     table_id: u64,
   ) -> Vec<NameKey> {
     let mut out = Vec::new();
-    if let Some(keys) = self.table_db.remove(&(org_id, db_id, table_id)) {
-      for key in keys {
-        self.untrack(&key, Some(TableId::new(table_id)));
-        out.push(key);
-      }
-    }
-    if let Some(absent) = self.absent_db.remove(&(org_id, db_id)) {
-      for key in absent {
-        self.untrack(&key, None);
-        out.push(key);
-      }
-    }
+    let table_ids = self.entries.table_db.take(&(org_id, db_id, table_id));
+    self
+      .entries
+      .drain_slots(&mut self.scopes, table_ids, &mut out);
+    let absent_ids = self.entries.absent_db.take(&(org_id, db_id));
+    self
+      .entries
+      .drain_slots(&mut self.scopes, absent_ids, &mut out);
     out
-  }
-
-  fn untrack_all_hints(&mut self, key: &NameKey) {
-    if let Some(set) = self.org.get_mut(&key.org_id) {
-      set.remove(key);
-      if set.is_empty() {
-        self.org.remove(&key.org_id);
-      }
-    }
-    if let Some(set) = self.db.get_mut(&(key.org_id, key.db_id)) {
-      set.remove(key);
-      if set.is_empty() {
-        self.db.remove(&(key.org_id, key.db_id));
-      }
-    }
-    if let Some(set) = self.schema.get_mut(&(key.org_id, key.db_id, key.schema_id)) {
-      set.remove(key);
-      if set.is_empty() {
-        self.schema.remove(&(key.org_id, key.db_id, key.schema_id));
-      }
-    }
-    if let Some(set) = self
-      .absent_schema
-      .get_mut(&(key.org_id, key.db_id, key.schema_id))
-    {
-      set.remove(key);
-      if set.is_empty() {
-        self
-          .absent_schema
-          .remove(&(key.org_id, key.db_id, key.schema_id));
-      }
-    }
-    if let Some(set) = self.absent_db.get_mut(&(key.org_id, key.db_id)) {
-      set.remove(key);
-      if set.is_empty() {
-        self.absent_db.remove(&(key.org_id, key.db_id));
-      }
-    }
-    // Caller removes the exact entry from `name_lru`; sweep table indexes only when known.
   }
 
   pub(super) fn untrack_with_hint(&mut self, key: &NameKey, hint: Option<TableId>) {
@@ -365,12 +428,7 @@ impl NameIndex {
   }
 
   pub(super) fn clear(&mut self) {
-    self.org.clear();
-    self.db.clear();
-    self.schema.clear();
-    self.table_schema.clear();
-    self.table_db.clear();
-    self.absent_schema.clear();
-    self.absent_db.clear();
+    self.scopes.clear();
+    self.entries.clear();
   }
 }

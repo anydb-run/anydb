@@ -3,12 +3,48 @@
 use anydb_base::{DatabaseId, SQLSTATE_PROGRAM_LIMIT_EXCEEDED};
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_sql_dialect::SQL_MODE_VAR;
+use pg_sql_lex::{ErrorKind, Lexer, TokenKind};
 
-use super::{super::plan_cache::param_type_li_from_oid_li, *};
+use super::{
+  super::param::{STACK_OID_CAP, resolve_param_type_li_into},
+  *,
+};
 use crate::{engine::OrgId, sql::dml_host::view_dml_describe_sql};
 
-/// Stack capacity for raw parameter OID conversion without heap allocation.
-const STACK_OID_CAP: usize = 16;
+/// Whether `normalize_sql(sql).text == sql`, checked without heap allocation.
+fn is_normal_sql_unchanged(sql: &str) -> bool {
+  if !sql.as_bytes().contains(&b'\'') {
+    return true;
+  }
+  let mut saw_quoted_str = false;
+  let mut lexer = Lexer::new(sql);
+  loop {
+    let token = match lexer.next_token() {
+      Ok(token) => token,
+      Err(err) => {
+        let pos = err.pos as usize;
+        if err.kind == ErrorKind::Syntax && pos < sql.len() {
+          let ch_len = sql[pos..].chars().next().map_or(1, char::len_utf8);
+          lexer = Lexer::at(sql, pos + ch_len);
+          continue;
+        }
+        break;
+      }
+    };
+    match token.kind {
+      TokenKind::Eof => break,
+      TokenKind::Param(_) => return true,
+      TokenKind::String { .. } => {
+        let start = token.span.0 as usize;
+        if !sql[start..].starts_with('$') {
+          saw_quoted_str = true;
+        }
+      }
+      _ => {}
+    }
+  }
+  !saw_quoted_str
+}
 
 /// Copies `param_oid_li` into a stack buffer for typical parameter counts.
 fn copy_raw_oid_li<'a>(
@@ -48,7 +84,13 @@ fn prepared_params_match(slot: &Prepared, param_oid_li: &[Oid]) -> bool {
     .enumerate()
     .all(|(idx, (oid, &cached_ty))| {
       let raw = oid.get();
-      let ty = OidMap::from_oid(*oid).unwrap_or(SqlType::Unknown);
+      let Some(ty) = (if raw == 0 {
+        Some(SqlType::Unknown)
+      } else {
+        OidMap::from_oid(*oid)
+      }) else {
+        return false;
+      };
       ty == cached_ty && (raw == 0 || slot.param_oid_li.get(idx).copied() == Some(raw))
     })
 }
@@ -105,14 +147,29 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     // Decide once, at prepare time, whether execution must refresh the cluster
     // view; every later `Execute` reuses the flag instead of rescanning the SQL.
     let needs_cluster_view = Self::needs_cluster_view(text);
-    let (key_sql, param_type_li) = if param_oid_li.is_empty() {
-      (text, Vec::new())
-    } else if normalize_sql(text).text == text {
-      (text, param_type_li_from_oid_li(param_oid_li))
+    let has_custom_oid = param_oid_li
+      .iter()
+      .any(|&oid| oid != 0 && OidMap::from_oid(Oid::new(oid)).is_none());
+    let mut preloaded_catalog = if has_custom_oid {
+      Some(self.catalog_snapshot(timeout).await?)
     } else {
-      (text, Vec::new())
+      None
     };
-    let cached = self.lookup_plan_cache(key_sql, &param_type_li);
+    let mut stack_ty_li = [SqlType::Unknown; STACK_OID_CAP];
+    let mut heap_ty_li = Vec::new();
+    let resolved_ty_li = resolve_param_type_li_into(
+      param_oid_li,
+      preloaded_catalog.as_deref(),
+      &mut stack_ty_li,
+      &mut heap_ty_li,
+    )?;
+    let (key_sql, param_type_slice): (&str, &[SqlType]) =
+      if resolved_ty_li.is_empty() || !is_normal_sql_unchanged(text) {
+        (text, &[])
+      } else {
+        (text, resolved_ty_li)
+      };
+    let cached = self.lookup_plan_cache(key_sql, param_type_slice);
     // Cached portals may execute directly without simple-statement dispatch.
     let parsed_stmt = if text.is_empty() || (cached.is_some() && !self.txn.host_batch) {
       None
@@ -131,7 +188,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         slot.from_sql = false;
         slot.needs_cluster_view = needs_cluster_view;
         slot.param_oid_li = merged_param_oid_li;
-        slot.cache_param_type_li = param_type_li;
+        slot.cache_param_type_li.clear();
+        slot.cache_param_type_li.extend_from_slice(param_type_slice);
         slot.col_name_li = Rc::clone(&entry.col_name_li);
         slot.col_ty_li = Rc::clone(&entry.col_ty_li);
         slot.col_tymod_li = Rc::clone(&entry.col_tymod_li);
@@ -145,7 +203,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
             from_sql: false,
             needs_cluster_view,
             param_oid_li: merged_param_oid_li,
-            cache_param_type_li: param_type_li,
+            cache_param_type_li: param_type_slice.to_vec(),
             col_name_li: Rc::clone(&entry.col_name_li),
             col_ty_li: Rc::clone(&entry.col_ty_li),
             col_tymod_li: Rc::clone(&entry.col_tymod_li),
@@ -170,7 +228,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       })
     });
     let _ = needs_cluster_view;
-    let mut catalog = self.catalog_snapshot(timeout).await?;
+    let mut catalog = match preloaded_catalog.take() {
+      Some(cat) => cat,
+      None => self.catalog_snapshot(timeout).await?,
+    };
     if let Some(desc) = self.pl_select_describe(text) {
       self.store_pl_select_prepared(name, text, needs_cluster_view, param_oid_li, desc);
       return Ok(());
@@ -182,12 +243,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       &self.guc.map,
       text,
     ) {
-      let mut bind_res = self.bind_cached_typed(&catalog, &describe_sql, &param_type_li);
+      let mut bind_res = self.bind_cached_typed(&catalog, &describe_sql, param_type_slice);
       if let Err(diag) = &bind_res
         && self.stale_bind_retry(diag)
       {
         catalog = self.refresh_stale_catalog(timeout).await?;
-        bind_res = self.bind_cached_typed(&catalog, &describe_sql, &param_type_li);
+        bind_res = self.bind_cached_typed(&catalog, &describe_sql, param_type_slice);
       }
       let entry = bind_res?;
       diag::check_deadline(timeout)?;
@@ -211,7 +272,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         from_sql: false,
         needs_cluster_view,
         param_oid_li: merged_param_oid_li,
-        cache_param_type_li: param_type_li,
+        cache_param_type_li: param_type_slice.to_vec(),
         col_name_li,
         col_ty_li,
         col_tymod_li,
@@ -220,7 +281,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       self.plan.prepared.insert(name.to_owned(), slot_data);
       return Ok(());
     }
-    let mut bind_res = self.bind_cached_typed(&catalog, key_sql, &param_type_li);
+    let mut bind_res = self.bind_cached_typed(&catalog, key_sql, param_type_slice);
     // A plan cached before a remote DDL can name a dropped or newly created
     // object (including routines). The shared recovery marks the scope stale,
     // reloads it atomically and re-resolves the statement once.
@@ -233,7 +294,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         self.store_pl_select_prepared(name, text, needs_cluster_view, param_oid_li, desc);
         return Ok(());
       }
-      bind_res = self.bind_cached_typed(&catalog, key_sql, &param_type_li);
+      bind_res = self.bind_cached_typed(&catalog, key_sql, param_type_slice);
     }
     let (
       trimmed_sql,
@@ -275,7 +336,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       slot.from_sql = false;
       slot.needs_cluster_view = needs_cluster_view;
       slot.param_oid_li = merged_param_oid_li;
-      slot.cache_param_type_li = param_type_li;
+      slot.cache_param_type_li.clear();
+      slot.cache_param_type_li.extend_from_slice(param_type_slice);
       slot.col_name_li = col_name_li;
       slot.col_ty_li = col_ty_li;
       slot.col_tymod_li = col_tymod_li;
@@ -289,7 +351,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           from_sql: false,
           needs_cluster_view,
           param_oid_li: merged_param_oid_li,
-          cache_param_type_li: param_type_li,
+          cache_param_type_li: param_type_slice.to_vec(),
           col_name_li,
           col_ty_li,
           col_tymod_li,

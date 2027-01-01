@@ -5,8 +5,9 @@ mod resolve;
 
 use core::result::Result as CoreResult;
 use std::{
-  env,
   ffi::OsString,
+  fs,
+  io::ErrorKind,
   net::SocketAddr,
   path::{Path, PathBuf},
 };
@@ -15,10 +16,11 @@ use anydb_runtime_meta::ConfDirSnapshot;
 #[cfg(not(feature = "quic-mtls"))]
 use anydb_spi_type::NetClass;
 use clap_args::clap::{ArgMatches, Command};
+pub(in crate::config) use resolve::check_optional_section_text;
 pub use resolve::read_optional_nt_text;
 use resolve::{
-  check_dns_nt_text, check_mail_nt_text, cli_bool, invalid, is_section_enabled, read_nt_file,
-  read_optional_nt, resolve_compact_section, resolve_cron_section, resolve_node_tls,
+  check_dns_nt_text, check_mail_nt_text, cli_bool, invalid, is_section_enabled, read_optional_nt,
+  read_required_nt_file, resolve_compact_section, resolve_cron_section, resolve_node_tls,
   resolve_s3_section, resolve_section_tls, resolve_worker_section, valkey_dir_to_file,
 };
 
@@ -42,34 +44,51 @@ pub fn resolve_conf_dir_from(cli: Option<&str>, env_val: Option<&str>) -> PathBu
 }
 
 /// Resolves the active configuration directory using `CLI > ANYDB_CONF_DIR > /etc/anydb`.
-#[must_use]
-pub fn resolve_conf_dir(matches: &ArgMatches) -> PathBuf {
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] if `--conf-dir` is empty or `ANYDB_CONF_DIR` contains invalid UTF-8.
+pub fn resolve_conf_dir(matches: &ArgMatches) -> Result<PathBuf> {
   let cli = text(matches, "conf-dir");
-  let env_val = env::var("ANYDB_CONF_DIR").ok();
-  resolve_conf_dir_from(cli.as_deref(), env_val.as_deref())
+  if let Some(raw) = cli.as_deref()
+    && raw.trim().is_empty()
+  {
+    return Err(invalid("--conf-dir must not be empty"));
+  }
+  let env_val = env_nonempty(anydb_runtime_meta::ENV_CONF_DIR)?;
+  Ok(resolve_conf_dir_from(cli.as_deref(), env_val.as_deref()))
 }
 
 /// Loads `node.nt` (required) and all optional role `.nt` files from `conf_dir`.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Invalid`] if `conf_dir` is missing/not a directory, `node.nt`
-/// is absent, or any `.nt` file fails schema validation (`deny_unknown_fields`).
+/// Returns [`Error::Invalid`] if `conf_dir` is missing/not a directory/unreadable,
+/// `node.nt` is absent or unreadable, or any `.nt` file fails schema validation (`deny_unknown_fields`).
 pub fn load_dir_cfg(conf_dir: &Path) -> Result<ConfDirCfg> {
-  if !conf_dir.exists() || !conf_dir.is_dir() {
-    return Err(Error::Invalid(format!(
-      "configuration directory `{}` does not exist or is not a directory",
-      conf_dir.display()
-    )));
+  match fs::metadata(conf_dir) {
+    Ok(meta) if meta.is_dir() => {}
+    Ok(_) => {
+      return Err(Error::Invalid(format!(
+        "configuration directory `{}` is not a directory",
+        conf_dir.display()
+      )));
+    }
+    Err(err) if err.kind() == ErrorKind::NotFound => {
+      return Err(Error::Invalid(format!(
+        "configuration directory `{}` does not exist",
+        conf_dir.display()
+      )));
+    }
+    Err(err) => {
+      return Err(Error::Invalid(format!(
+        "failed to inspect configuration directory `{}`: {err}",
+        conf_dir.display()
+      )));
+    }
   }
   let node_path = conf_dir.join("node.nt");
-  if !node_path.exists() {
-    return Err(Error::Invalid(format!(
-      "missing required `node.nt` in configuration directory `{}`",
-      conf_dir.display()
-    )));
-  }
-  let node: NodeDirCfg = read_nt_file(&node_path, "node.nt")?;
+  let node: NodeDirCfg = read_required_nt_file(&node_path, conf_dir, "node.nt")?;
   let dns_nt = read_optional_nt_text(&conf_dir.join("dns.nt"), "dns.nt")?;
   let mail_nt = read_optional_nt_text(&conf_dir.join("mail.nt"), "mail.nt")?;
   let has_dns = match dns_nt.as_deref() {
@@ -105,13 +124,7 @@ pub fn load_dir_cfg(conf_dir: &Path) -> Result<ConfDirCfg> {
 ///
 /// Returns configuration, schema, EC/TLS, role-compilation, or listener validation failures.
 pub fn load_conf_dir(matches: &ArgMatches) -> Result<DaemonCfg> {
-  let cli = text(matches, "conf-dir");
-  let env_val = if cli.as_deref().is_some_and(|s| !s.is_empty()) {
-    None
-  } else {
-    env_nonempty("ANYDB_CONF_DIR")?
-  };
-  let conf_dir = resolve_conf_dir_from(cli.as_deref(), env_val.as_deref());
+  let conf_dir = resolve_conf_dir(matches)?;
   build_cfg_from_dir(matches, &conf_dir)
 }
 
@@ -330,7 +343,6 @@ pub(crate) fn assemble_dir_cfg(
       "node.nt consensus.lease_ttl_ms must exceed consensus.heartbeat_ms",
     ));
   }
-  let mut consensus_peer_li = consensus.consensus_peer_li.unwrap_or_default();
   let seed_li = consensus.seed_li.unwrap_or_default();
   let witness_li = consensus.witness_li.unwrap_or_default();
   for entry in &witness_li {
@@ -343,20 +355,38 @@ pub(crate) fn assemble_dir_cfg(
       )));
     }
   }
-  if consensus_peer_li.is_empty() {
-    consensus_peer_li.clone_from(&witness_li);
-  } else if !witness_li.is_empty() && consensus_peer_li != witness_li {
-    return Err(invalid(
-      "node.nt specifies conflicting consensus_peer_li and witness_li",
-    ));
-  }
+  let consensus_peer_li = match consensus.consensus_peer_li {
+    Some(explicit) => {
+      if !witness_li.is_empty() && explicit != witness_li {
+        return Err(invalid(
+          "node.nt specifies conflicting consensus_peer_li and witness_li",
+        ));
+      }
+      explicit
+    }
+    None => witness_li.clone(),
+  };
 
   let storage_peers = raw
     .node
     .storage
     .as_ref()
     .and_then(|storage| storage.peer_endpoint_li.clone());
-  let explicit_peers = raw.node.peer_endpoint_li.or(storage_peers);
+  let explicit_peers = match (raw.node.peer_endpoint_li, storage_peers) {
+    (Some(top), Some(storage)) => {
+      let top_items: Vec<&str> = split_csv(&top).collect();
+      let storage_items: Vec<&str> = split_csv(&storage).collect();
+      if top_items != storage_items {
+        return Err(invalid(
+          "node.nt specifies conflicting peer_endpoint_li and storage.peer_endpoint_li",
+        ));
+      }
+      Some(top)
+    }
+    (Some(top), None) => Some(top),
+    (None, Some(storage)) => Some(storage),
+    (None, None) => None,
+  };
   let peer_endpoint_li = match (explicit_peers, seed_li.is_empty()) {
     (Some(explicit), false) => {
       let joined = seed_li.join(",");
@@ -512,6 +542,61 @@ impl ConfReloadGuard {
     })
   }
 
+  /// Resolves `--conf-dir` / `ANYDB_CONF_DIR` from `arg_li` and captures the baseline guard
+  /// when `node.nt` exists (`Ok(None)` only when `node.nt` is genuinely absent).
+  ///
+  /// # Errors
+  ///
+  /// Returns an error on invalid `--conf-dir` / `ANYDB_CONF_DIR`, non-`NotFound` metadata
+  /// failures, invalid CLI flags, or baseline config load failures.
+  pub fn capture_from_args(arg_li: &[OsString], mask: CompiledRoleMask) -> Result<Option<Self>> {
+    let conf_dir = resolve_conf_dir_from_args(arg_li)?;
+    let node_path = conf_dir.join("node.nt");
+    match fs::metadata(&node_path) {
+      Ok(_) => {}
+      Err(err) if err.kind() == ErrorKind::NotFound => match fs::symlink_metadata(&node_path) {
+        Ok(_) => {
+          return Err(Error::Invalid(format!(
+            "node.nt: failed to read `{}`: dangling symlink",
+            node_path.display()
+          )));
+        }
+        Err(sym_err) if sym_err.kind() == ErrorKind::NotFound => {
+          if fs::symlink_metadata(&conf_dir).is_ok()
+            && fs::metadata(&conf_dir)
+              .err()
+              .is_some_and(|dir_err| dir_err.kind() == ErrorKind::NotFound)
+          {
+            return Err(Error::Invalid(format!(
+              "configuration directory `{}` is a dangling symlink",
+              conf_dir.display()
+            )));
+          }
+          return Ok(None);
+        }
+        Err(sym_err) => {
+          return Err(Error::Invalid(format!(
+            "failed to inspect `{}`: {sym_err}",
+            node_path.display()
+          )));
+        }
+      },
+      Err(err) => {
+        return Err(Error::Invalid(format!(
+          "failed to inspect `{}`: {err}",
+          node_path.display()
+        )));
+      }
+    }
+    let mut argv = Vec::with_capacity(arg_li.len() + 1);
+    argv.push(OsString::from("anydbd"));
+    argv.extend(arg_li.iter().cloned());
+    super::configure_cmd(Command::new("anydbd"))
+      .try_get_matches_from(argv)
+      .map_err(|err| Error::Invalid(err.to_string()))?;
+    Self::capture(conf_dir, arg_li.to_vec(), mask).map(Some)
+  }
+
   /// Builds a guard from an explicit baseline snapshot.
   #[must_use]
   pub fn from_snapshot(
@@ -551,23 +636,40 @@ impl ConfReloadGuard {
 }
 
 /// Resolves `--conf-dir` / `--config-dir` from `arg_li`, `ANYDB_CONF_DIR`, or `/etc/anydb`.
-#[must_use]
-pub fn resolve_conf_dir_from_args(arg_li: &[OsString]) -> PathBuf {
+///
+/// # Errors
+///
+/// Returns [`Error::Invalid`] if `--conf-dir` / `--config-dir` has a missing, empty, or
+/// non-UTF-8 value, or if `ANYDB_CONF_DIR` contains invalid UTF-8.
+pub fn resolve_conf_dir_from_args(arg_li: &[OsString]) -> Result<PathBuf> {
   let mut cli: Option<String> = None;
   let mut iter = arg_li.iter();
   while let Some(arg) = iter.next() {
-    let raw = arg.to_string_lossy();
-    if raw == "--conf-dir" || raw == "--config-dir" {
-      if let Some(val) = iter.next() {
-        cli = Some(val.to_string_lossy().into_owned());
+    let bytes = arg.as_encoded_bytes();
+    if bytes.starts_with(b"--conf-dir=") || bytes.starts_with(b"--config-dir=") {
+      let raw = arg
+        .to_str()
+        .ok_or_else(|| invalid("--conf-dir contains invalid UTF-8"))?;
+      let val = raw.split_once('=').map_or("", |(_, val)| val);
+      if val.trim().is_empty() {
+        return Err(invalid("--conf-dir must not be empty"));
       }
-    } else if let Some(val) = raw
-      .strip_prefix("--conf-dir=")
-      .or_else(|| raw.strip_prefix("--config-dir="))
-    {
       cli = Some(val.to_owned());
+      continue;
+    }
+    if bytes == b"--conf-dir" || bytes == b"--config-dir" {
+      let val = iter
+        .next()
+        .ok_or_else(|| invalid("--conf-dir requires a directory path"))?;
+      let val_str = val
+        .to_str()
+        .ok_or_else(|| invalid("--conf-dir contains invalid UTF-8"))?;
+      if val_str.trim().is_empty() {
+        return Err(invalid("--conf-dir must not be empty"));
+      }
+      cli = Some(val_str.to_owned());
     }
   }
-  let env_val = env::var(anydb_runtime_meta::ENV_CONF_DIR).ok();
-  resolve_conf_dir_from(cli.as_deref(), env_val.as_deref())
+  let env_val = env_nonempty(anydb_runtime_meta::ENV_CONF_DIR)?;
+  Ok(resolve_conf_dir_from(cli.as_deref(), env_val.as_deref()))
 }

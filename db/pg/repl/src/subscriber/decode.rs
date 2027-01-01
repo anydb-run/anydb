@@ -4,8 +4,8 @@ use core::future::Future;
 
 use anydb_base::{Oid, OidMap, OwnedDatum};
 use anydb_pg_proto::{
-  COLUMN_FLAG_PART_OF_KEY, DecodeBuf, DynamicOidMap, PgOutputColumn, TupleData, TupleValue,
-  buf::Reader, decode_pg_array_binary_with, decode_pg_array_text,
+  BeMessage, COLUMN_FLAG_PART_OF_KEY, DecodeBuf, DynamicOidMap, PgOutputColumn, TupleData,
+  TupleValue, buf::Reader, decode_pg_array_binary_with, decode_pg_array_text,
 };
 use anydb_spi_type::SqlType;
 use pg_copy_wire::{TextCopyDecoder, TextCopyOpt, TextRowBuf};
@@ -93,10 +93,16 @@ pub struct InboundRow {
 }
 
 impl InboundRow {
-  /// Whether column `index` carries wire binary bytes (`false` = text).
+  /// Whether column `index` carries wire binary bytes.
   #[inline]
-  pub fn is_binary(&self, index: usize) -> bool {
-    self.binary_li.get(index).copied().unwrap_or(false)
+  pub fn is_binary(&self, index: usize) -> Result<bool> {
+    self.binary_li.get(index).copied().ok_or_else(|| {
+      Error::Protocol(format!(
+        "column {index} missing binary format flag (binary_li len {}, value_li len {})",
+        self.binary_li.len(),
+        self.value_li.len()
+      ))
+    })
   }
 }
 
@@ -300,7 +306,7 @@ pub(crate) fn key_row_from_row(relation: &InboundRelation, row: &InboundRow) -> 
       .get(index)
       .ok_or_else(|| Error::Protocol("key tuple width mismatch".into()))?;
     key_li.push(value.clone());
-    binary_li.push(row.is_binary(index));
+    binary_li.push(row.is_binary(index)?);
   }
   Ok(InboundRow {
     value_li: key_li,
@@ -330,6 +336,15 @@ pub fn decode_inbound_row(
   row: &InboundRow,
   oid_map: &DynamicOidMap,
 ) -> Result<Vec<OwnedDatum>> {
+  if row.value_li.len() != relation.col_li.len() || row.binary_li.len() != relation.col_li.len() {
+    return Err(Error::Protocol(format!(
+      "inbound row width ({}/{}) does not match relation {} ({} columns)",
+      row.value_li.len(),
+      row.binary_li.len(),
+      relation.rel_id,
+      relation.col_li.len()
+    )));
+  }
   let mut out = Vec::with_capacity(relation.col_li.len());
   let mut buf = DecodeBuf::new();
   for (index, col) in relation.col_li.iter().enumerate() {
@@ -353,7 +368,7 @@ pub fn decode_inbound_row(
       out.push(OwnedDatum::Null);
       continue;
     };
-    let is_bin = row.is_binary(index);
+    let is_bin = row.is_binary(index)?;
     let datum = if let Some(elem_ty) = elem_type {
       let arr = if is_bin {
         decode_pg_array_binary_with(raw, |elem_oid| {
@@ -454,27 +469,18 @@ fn data_row_error() -> Error {
 }
 
 /// Extracts the primary message of an `ErrorResponse`.
-pub(crate) fn error_text(raw: &[u8]) -> String {
-  let mut pos = 0;
-  let mut message = String::from("replication error");
-  while pos < raw.len() {
-    let tag = raw[pos];
-    pos += 1;
-    if tag == 0 {
-      break;
-    }
-    let end = raw[pos..]
-      .iter()
-      .position(|byte| *byte == 0)
-      .map_or(raw.len(), |offset| pos + offset);
-    if tag == b'M'
-      && let Some(slice) = raw.get(pos..end)
-    {
-      message = String::from_utf8_lossy(slice).into_owned();
-    }
-    pos = end.saturating_add(1);
+pub(crate) fn error_text(raw: &[u8]) -> Result<String> {
+  let BeMessage::ErrorResponse(err) =
+    BeMessage::parse_body(b'E', raw).map_err(|err| Error::Protocol(err.to_string()))?
+  else {
+    return Err(Error::Protocol(
+      "unexpected message for ErrorResponse".into(),
+    ));
+  };
+  if err.message.is_empty() {
+    return Err(Error::Protocol("ErrorResponse is missing M field".into()));
   }
-  message
+  Ok(err.message.to_owned())
 }
 
 /// Reads the optional text column `what`.

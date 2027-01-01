@@ -18,7 +18,7 @@ use crate::{
   types::{ChunkMeta, MAX_INLINE_ITEM_BYTES, ObjLocator, chunk_limit_for_profile},
 };
 
-impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
+impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B, M> {
   /// Streams a migrated copy of `init.key` onto an active pool other than `exclude_pool_id`
   /// without updating the live catalog entry; finalize with [`Self::commit_relocate_cas`] or
   /// abort with [`Self::discard_staged_relocate`].
@@ -74,10 +74,12 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       prep.target.set_id,
       prep.new_ver,
     );
+    gc_guard.attach_tail_cancel(Rc::clone(&prep.tail_cancel));
 
     let mut chunk_metas: Vec<ChunkMeta> = Vec::new();
     let mut any_compressed_codec = None;
     let mut all_high_entropy = true;
+    let mut any_partial_write = false;
     let mut any_abandoned_inflight = false;
     let mut attempted = 0_u32;
 
@@ -107,6 +109,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
             return Err(err);
           }
         };
+        any_partial_write |= !out.all_written;
         any_abandoned_inflight |= out.abandoned_inflight;
         all_high_entropy &= out.meta.high_entropy_hint;
         if out.meta.codec != CodecKind::Raw && any_compressed_codec.is_none() {
@@ -214,8 +217,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       chunks: chunk_metas,
       inline_data,
       abandoned_inflight: any_abandoned_inflight,
+      needs_repair: any_partial_write,
       must_obsolete: false,
       gc_guard,
+      tail_cancel: Rc::clone(&prep.tail_cancel),
     };
     self.state.borrow_mut().staged_relocates.insert(
       (init.key.as_str().into(), staged_obj.loc.version),

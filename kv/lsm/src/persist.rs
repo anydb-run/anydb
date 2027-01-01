@@ -29,6 +29,8 @@ pub(crate) type WalSegment = (u64, u64, Vec<u8>);
 type PreparedWalSeg = Option<(u64, u64, ObjKey, Vec<u8>)>;
 type WalUploadItem = (u64, u64, ObjKey);
 
+pub(crate) struct PreparedWalUpload(Vec<PreparedWalSeg>);
+
 pub(crate) struct LoadedManifest {
   pub(crate) manifest: Manifest,
   pub(crate) ckpt_ver: Option<u64>,
@@ -256,6 +258,43 @@ where
   Ok(())
 }
 
+/// Pre-parses sealed WAL segment object keys for pipelined dual-slot upload staging.
+pub(crate) fn prepare_wal_upload(
+  cfg: &LsmCfg,
+  segments: Vec<WalSegment>,
+) -> LsmResult<PreparedWalUpload> {
+  let mut prepared: Vec<PreparedWalSeg> = Vec::with_capacity(segments.len());
+  for (first_seq, last_seq, payload) in segments {
+    let key = wal_key(cfg.shard_id, first_seq)?;
+    prepared.push(Some((first_seq, last_seq, key, payload)));
+  }
+  Ok(PreparedWalUpload(prepared))
+}
+
+/// Uploads pre-encoded WAL segments strictly sequentially in ascending order while invoking
+/// `on_prefix_commit` after each durable segment. Any failure aborts all subsequent segments.
+pub(crate) async fn upload_prepared_wal_segments<O: ObjStore>(
+  obj: &O,
+  cfg: &LsmCfg,
+  mut prepared: PreparedWalUpload,
+  on_launch: impl FnMut(u64, u64),
+  on_prefix_commit: impl FnMut(u64, u64, ObjKey),
+) -> LsmResult<()> {
+  if prepared.0.is_empty() {
+    return Ok(());
+  }
+  drive_wal_upload_window(
+    &mut prepared.0,
+    on_launch,
+    on_prefix_commit,
+    |first_seq, last_seq, key, payload| async move {
+      let _ = write_wal_segment_once(obj, cfg, &key, &payload, first_seq).await?;
+      Ok((first_seq, last_seq, key))
+    },
+  )
+  .await
+}
+
 /// Uploads sealed WAL segments strictly sequentially in ascending order while invoking
 /// `on_prefix_commit` after each durable segment. Any failure aborts all subsequent segments.
 pub(crate) async fn upload_wal_segments<O: ObjStore>(
@@ -268,22 +307,8 @@ pub(crate) async fn upload_wal_segments<O: ObjStore>(
   if segments.is_empty() {
     return Ok(());
   }
-  let mut prepared: Vec<PreparedWalSeg> = Vec::with_capacity(segments.len());
-  for (first_seq, last_seq, payload) in segments {
-    let key = wal_key(cfg.shard_id, first_seq)?;
-    prepared.push(Some((first_seq, last_seq, key, payload)));
-  }
-
-  drive_wal_upload_window(
-    &mut prepared,
-    on_launch,
-    on_prefix_commit,
-    |first_seq, last_seq, key, payload| async move {
-      let _ = write_wal_segment_once(obj, cfg, &key, &payload, first_seq).await?;
-      Ok((first_seq, last_seq, key))
-    },
-  )
-  .await
+  let prepared = prepare_wal_upload(cfg, segments)?;
+  upload_prepared_wal_segments(obj, cfg, prepared, on_launch, on_prefix_commit).await
 }
 
 /// Publishes a sealed WAL segment with `PutMatch::IfAbsent`, allowing only verified strictly-longer

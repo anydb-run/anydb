@@ -479,7 +479,6 @@ fn map_push(
   require_column: bool,
 ) -> Option<MappedPush> {
   let mut flags = vec![false; conj_li.len()];
-  let col_map: Vec<u32> = slot_map.iter().map(|slot| slot.unwrap_or(0)).collect();
   let empty_map: HashMap<PlanId, PlanId> = HashMap::default();
   let mut remapped_outer = HashSet::default();
   let mut remapper = ExprRemapper::default();
@@ -495,7 +494,8 @@ fn map_push(
     if !eligible {
       continue;
     }
-    let Some(mapped) = remapper.remap(plan, conj, &col_map, &empty_map, &mut remapped_outer) else {
+    let Some(mapped) = remapper.remap_opt(plan, conj, slot_map, &empty_map, &mut remapped_outer)
+    else {
       continue;
     };
     flags[index] = true;
@@ -511,17 +511,47 @@ fn conjunct_columns_mapped(
   slot_map: &[Option<u32>],
   require_column: bool,
 ) -> bool {
-  let mut ok = true;
   let mut has_column = false;
-  visit_expr(plan, expr, &mut |_, node| {
-    if let ExprNode::Column(slot) = node {
-      has_column = true;
-      if !slot_map.get(*slot as usize).is_some_and(Option::is_some) {
-        ok = false;
+  let mut stack = vec![expr];
+  while let Some(id) = stack.pop() {
+    let Some(node) = plan.expr.node(id) else {
+      return false;
+    };
+    match node {
+      ExprNode::Column(slot) => {
+        has_column = true;
+        if !slot_map.get(*slot as usize).is_some_and(Option::is_some) {
+          return false;
+        }
       }
+      ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
+        stack.push(*arg);
+      }
+      ExprNode::Binary { left, right, .. }
+      | ExprNode::And(left, right)
+      | ExprNode::Or(left, right)
+      | ExprNode::IsDistinct { left, right, .. }
+      | ExprNode::NullIf(left, right) => {
+        stack.push(*left);
+        stack.push(*right);
+      }
+      ExprNode::Case { when_li, default } => {
+        stack.push(*default);
+        let Some(arg_li) = plan.expr.arg_slice(when_li.clone()) else {
+          return false;
+        };
+        stack.extend(arg_li.iter().rev().copied());
+      }
+      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+        let Some(arg_li) = plan.expr.arg_slice(range.clone()) else {
+          return false;
+        };
+        stack.extend(arg_li.iter().rev().copied());
+      }
+      _ => {}
     }
-  });
-  ok && (!require_column || has_column)
+  }
+  !require_column || has_column
 }
 
 fn common_partition_li(plan: &PlanRef<'_>, win: &WindowNode) -> Option<Vec<u32>> {

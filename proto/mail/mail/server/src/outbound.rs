@@ -331,15 +331,38 @@ impl<S: KvStore + Clone, O: ObjStore> SourceIpPickerSpi for MailSourcePicker<S, 
   }
 }
 
-/// Derives the FCrDNS EHLO host name matching one selected source address.
-pub fn helo_for_source(src_ip: IpAddr, sender_domain: &str, fallback_host: &str) -> String {
+/// Derives the FCrDNS EHLO host name matching one selected source address, failing closed on invalid inputs.
+pub fn try_helo_for_source(
+  src_ip: IpAddr,
+  sender_domain: &str,
+  fallback_host: &str,
+) -> Result<String> {
   match src_ip {
     IpAddr::V6(addr) => {
       let [.., a, b, c, d, e, f, g, h] = addr.octets();
       let iid = u64::from_be_bytes([a, b, c, d, e, f, g, h]);
-      v6pool::encode_fcrdns(iid, "mail", sender_domain).unwrap_or_else(|_| fallback_host.to_owned())
+      v6pool::encode_fcrdns(iid, "mail", sender_domain)
+        .map_err(|_| Error::Config("invalid sender domain for FCrDNS EHLO"))
     }
-    IpAddr::V4(_) => fallback_host.to_owned(),
+    IpAddr::V4(_) => {
+      let trimmed = fallback_host.trim();
+      if trimmed.is_empty() {
+        return Err(Error::Config("empty fallback EHLO host"));
+      }
+      Ok(trimmed.to_owned())
+    }
+  }
+}
+
+/// Derives the FCrDNS EHLO host name matching one selected source address.
+///
+/// Returns an empty string on invalid `sender_domain` so callers fail closed
+/// instead of falling back to `fallback_host` and breaking IPv6 FCrDNS.
+#[must_use]
+pub fn helo_for_source(src_ip: IpAddr, sender_domain: &str, fallback_host: &str) -> String {
+  match try_helo_for_source(src_ip, sender_domain, fallback_host) {
+    Ok(host) => host,
+    Err(_) => String::new(),
   }
 }
 

@@ -34,6 +34,10 @@ pub const NDV_EXACT_LIMIT: usize = 512;
 /// UltraLogLog precision used for high-cardinality NDV estimation.
 pub const NDV_PRECISION: u8 = 10;
 
+const _: () = assert!(
+  NDV_PRECISION >= ultra_loglog::MIN_PRECISION && NDV_PRECISION <= ultra_loglog::MAX_PRECISION
+);
+
 #[derive(icode::Encode, icode::Decode)]
 struct StatsWire {
   table_id: i64,
@@ -124,21 +128,23 @@ impl Default for NdvSketch {
 }
 
 impl NdvSketch {
-  fn from_hashes(hashes: &[u64]) -> Option<Self> {
-    let mut sketch = UltraLogLog::new(NDV_PRECISION).ok()?;
+  fn from_hashes(hashes: &[u64]) -> Result<Self> {
+    let mut sketch = UltraLogLog::new(NDV_PRECISION)
+      .map_err(|_| Error::InvalidPlan("invalid ultra loglog precision"))?;
     sketch.add_hash_batch(hashes);
-    Some(Self::Ultra(sketch))
+    Ok(Self::Ultra(sketch))
   }
 
-  /// Add one stable 64-bit hash, promoting to UltraLogLog past the threshold.
-  pub fn insert(&mut self, hash: u64) {
+  /// Add one stable 64-bit hash, promoting to UltraLogLog past the threshold
+  /// and propagating UltraLogLog initialization failures.
+  pub fn try_insert(&mut self, hash: u64) -> Result<()> {
     let mut promoted = None;
     match self {
       Self::Sample(sketch) => {
         sketch.insert(hash);
         if sketch.mask() == 0 && sketch.sample().len() > NDV_EXACT_LIMIT {
           let hashes: Vec<u64> = sketch.sample().collect();
-          promoted = Self::from_hashes(&hashes);
+          promoted = Some(Self::from_hashes(&hashes)?);
         }
       }
       Self::Ultra(sketch) => sketch.add_hash(hash),
@@ -146,6 +152,12 @@ impl NdvSketch {
     if let Some(promoted) = promoted {
       *self = promoted;
     }
+    Ok(())
+  }
+
+  /// Add one stable 64-bit hash, promoting to UltraLogLog past the threshold.
+  pub fn insert(&mut self, hash: u64) {
+    let _ = self.try_insert(hash);
   }
 
   /// Union another partition sketch for the same column.
@@ -161,9 +173,9 @@ impl NdvSketch {
       _ => None,
     };
     if let Some(hashes) = fold_union {
-      // `insert` may replace `self` with an `UltraLogLog` sketch mid-loop.
+      // `try_insert` may replace `self` with an `UltraLogLog` sketch mid-loop.
       for hash in hashes {
-        self.insert(hash);
+        self.try_insert(hash)?;
       }
       return Ok(());
     }

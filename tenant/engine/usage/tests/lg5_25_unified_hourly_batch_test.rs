@@ -32,7 +32,9 @@ fn raw_batch_capacity_two_keeps_cross_hour_dirty_buckets_until_confirmed() {
   assert_eq!(batch.dirty_cnt(), 2);
 
   // Confirming only the first hour must keep the second hour dirty.
-  let snapshot = batch.snapshot_dirty_li();
+  let snapshot = batch
+    .try_snapshot_dirty_li()
+    .expect("raw dirty snapshot should succeed");
   assert_eq!(snapshot.len(), 2);
   let first_only: Vec<_> = snapshot
     .iter()
@@ -51,7 +53,9 @@ fn raw_batch_capacity_two_keeps_cross_hour_dirty_buckets_until_confirmed() {
   assert!(batch.get(first).is_none());
   assert_eq!(batch.get(second), Some(RawUsageDelta::new(2, 0, 0)));
 
-  let remaining = batch.snapshot_dirty_li();
+  let remaining = batch
+    .try_snapshot_dirty_li()
+    .expect("remaining raw dirty snapshot should succeed");
   assert_eq!(remaining.len(), 1);
   batch.clear_dirty_li(&remaining);
   assert!(batch.is_clean());
@@ -80,7 +84,9 @@ fn meta_batch_capacity_two_keeps_cross_hour_dirty_buckets_until_confirmed() {
   assert_eq!(batch.dirty_cnt(), 2);
 
   // Confirming only the first hour must keep the second hour dirty.
-  let snapshot = batch.snapshot_dirty_li();
+  let snapshot = batch
+    .try_snapshot_dirty_li()
+    .expect("meta dirty snapshot should succeed");
   assert_eq!(snapshot.len(), 2);
   let first_only: Vec<_> = snapshot
     .iter()
@@ -99,7 +105,9 @@ fn meta_batch_capacity_two_keeps_cross_hour_dirty_buckets_until_confirmed() {
   assert!(batch.get(first).is_none());
   assert_eq!(batch.get(second), Some(MetaUsageDelta::new(2, 0, 0, 0)));
 
-  let remaining = batch.snapshot_dirty_li();
+  let remaining = batch
+    .try_snapshot_dirty_li()
+    .expect("remaining meta dirty snapshot should succeed");
   assert_eq!(remaining.len(), 1);
   batch.clear_dirty_li(&remaining);
   assert!(batch.is_clean());
@@ -116,9 +124,17 @@ fn merged_zero_bucket_stays_dirty_until_confirmed() {
   assert_eq!(raw.len(), 0);
   assert!(raw.is_empty());
   assert_eq!(raw.dirty_cnt(), 1);
-  assert_eq!(raw.snapshot_dirty_li()[0].1, RawUsageDelta::new(0, 0, 0));
+  assert_eq!(
+    raw
+      .try_snapshot_dirty_li()
+      .expect("zeroed raw dirty snapshot should succeed")[0]
+      .1,
+    RawUsageDelta::new(0, 0, 0)
+  );
   assert!(!raw.clear_if_clean());
-  let snapshot = raw.snapshot_dirty_li();
+  let snapshot = raw
+    .try_snapshot_dirty_li()
+    .expect("raw dirty snapshot should succeed");
   raw.clear_dirty_li(&snapshot);
   assert!(raw.clear_if_clean());
 
@@ -130,11 +146,16 @@ fn merged_zero_bucket_stays_dirty_until_confirmed() {
   assert!(meta.is_empty());
   assert_eq!(meta.dirty_cnt(), 1);
   assert_eq!(
-    meta.snapshot_dirty_li()[0].1,
+    meta
+      .try_snapshot_dirty_li()
+      .expect("zeroed meta dirty snapshot should succeed")[0]
+      .1,
     MetaUsageDelta::new(0, 0, 0, 0)
   );
   assert!(!meta.clear_if_clean());
-  let snapshot = meta.snapshot_dirty_li();
+  let snapshot = meta
+    .try_snapshot_dirty_li()
+    .expect("meta dirty snapshot should succeed");
   meta.clear_dirty_li(&snapshot);
   assert!(meta.clear_if_clean());
 }

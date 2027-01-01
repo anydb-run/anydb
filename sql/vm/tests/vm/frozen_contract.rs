@@ -515,3 +515,89 @@ fn for_loop_rejects_non_positive_step() {
     );
   }
 }
+
+#[test]
+fn bare_raise_and_rethrow_outside_handler_return_0z002() {
+  let bare = block(vec![RoutineStmt::Raise(Box::new(RaiseStmt {
+    level: RaiseLevel::Exception,
+    format: RaiseFormat::Bare,
+    condition: None,
+    message: None,
+    arg_li: Vec::new(),
+    using_li: Vec::new(),
+  }))]);
+  let mut vm = RoutineVm::new(TestHost::default());
+  let err = block_on(Box::pin(vm.run(&bare))).expect_err("bare RAISE needs an active handler");
+  assert_eq!(err, Error::StackedWithoutHandler);
+  assert_eq!(
+    err.to_string(),
+    "stacked diagnostics or bare RAISE cannot be used outside an exception handler"
+  );
+  assert_eq!(
+    err.sqlstate(),
+    Some(SqlState::STACKED_DIAGNOSTICS_ACCESSED_WITHOUT_ACTIVE_HANDLER)
+  );
+
+  let rethrow = block(vec![RoutineStmt::Rethrow]);
+  let mut vm = RoutineVm::new(TestHost::default());
+  let err = block_on(Box::pin(vm.run(&rethrow))).expect_err("Rethrow needs an active handler");
+  assert_eq!(err, Error::StackedWithoutHandler);
+  assert_eq!(
+    err.sqlstate(),
+    Some(SqlState::STACKED_DIAGNOSTICS_ACCESSED_WITHOUT_ACTIVE_HANDLER)
+  );
+}
+
+#[test]
+fn raise_non_text_message_fails_closed() {
+  for value in [
+    RoutineExpr::Constant(OwnedDatum::Null),
+    int(42),
+    RoutineExpr::Constant(OwnedDatum::Bool(true)),
+  ] {
+    let body = block(vec![RoutineStmt::Raise(Box::new(RaiseStmt {
+      level: RaiseLevel::Exception,
+      format: RaiseFormat::Message,
+      condition: None,
+      message: Some(value),
+      arg_li: Vec::new(),
+      using_li: Vec::new(),
+    }))]);
+    let mut vm = RoutineVm::new(TestHost::default());
+    let err = block_on(Box::pin(vm.run(&body))).expect_err("non-text RAISE message must fail");
+    assert_eq!(err, Error::TypeMismatch);
+  }
+}
+
+#[test]
+fn raise_format_placeholder_mismatch_fails_closed() {
+  let too_many_placeholders = block(vec![RoutineStmt::Raise(Box::new(RaiseStmt {
+    level: RaiseLevel::Notice,
+    format: RaiseFormat::Message,
+    condition: None,
+    message: Some(text("value % and %")),
+    arg_li: vec![int(1)],
+    using_li: Vec::new(),
+  }))]);
+  let mut vm = RoutineVm::new(TestHost::default());
+  assert_eq!(
+    block_on(Box::pin(vm.run(&too_many_placeholders)))
+      .expect_err("missing RAISE format argument must fail"),
+    Error::InvalidRaiseFormat
+  );
+
+  let too_few_placeholders = block(vec![RoutineStmt::Raise(Box::new(RaiseStmt {
+    level: RaiseLevel::Notice,
+    format: RaiseFormat::Message,
+    condition: None,
+    message: Some(text("100%% done")),
+    arg_li: vec![int(1)],
+    using_li: Vec::new(),
+  }))]);
+  let mut vm = RoutineVm::new(TestHost::default());
+  assert_eq!(
+    block_on(Box::pin(vm.run(&too_few_placeholders)))
+      .expect_err("extra RAISE format argument must fail"),
+    Error::InvalidRaiseFormat
+  );
+}

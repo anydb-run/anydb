@@ -108,6 +108,9 @@ pub enum EngineError {
   /// A relation has too many triggers for the compact dispatch table.
   #[error("too many triggers on one relation")]
   TriggerLimitExceeded,
+  /// The trigger dispatch table bounds or trigger indices are corrupt.
+  #[error("corrupt trigger dispatch table: {0}")]
+  CorruptDispatch(&'static str),
   /// `anydb.invoke()` was given an invalid argument or path literal.
   #[error("{0}")]
   InvalidInvokePath(&'static str),
@@ -143,7 +146,10 @@ impl EngineError {
       | Self::TransitionTruncate
       | Self::TransitionColumnList
       | Self::TransitionOnConflict => SQLSTATE_FEATURE_NOT_SUPPORTED,
-      Self::TransitionMissing | Self::SpillCodec(_) | Self::RowEvent(_) => SQLSTATE_INTERNAL_ERROR,
+      Self::TransitionMissing
+      | Self::SpillCodec(_)
+      | Self::RowEvent(_)
+      | Self::CorruptDispatch(_) => SQLSTATE_INTERNAL_ERROR,
       Self::RowShape(_) => SQLSTATE_DATATYPE_MISMATCH,
       Self::TriggerLimitExceeded => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
     }

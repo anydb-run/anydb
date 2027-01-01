@@ -41,6 +41,9 @@ mod listener_role;
 #[path = "p07_config_dir_test/reload_policy.rs"]
 mod reload_policy;
 
+#[path = "p07_config_dir_test/fail_closed.rs"]
+mod fail_closed;
+
 /// Result alias for the test cases.
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -200,9 +203,9 @@ fn resolve_conf_dir_precedence_cli_env_default() -> TestResult {
     Path::new(DEFAULT_CONF_DIR)
   );
   let m = cli_parse(&["anydbd", "--conf-dir", "/tmp/anydb-multi"])?;
-  assert_eq!(resolve_conf_dir(&m), Path::new("/tmp/anydb-multi"));
+  assert_eq!(resolve_conf_dir(&m)?, Path::new("/tmp/anydb-multi"));
   let m_alias = cli_parse(&["anydbd", "--config-dir", "/tmp/anydb-alias"])?;
-  assert_eq!(resolve_conf_dir(&m_alias), Path::new("/tmp/anydb-alias"));
+  assert_eq!(resolve_conf_dir(&m_alias)?, Path::new("/tmp/anydb-alias"));
   Ok(())
 }
 
@@ -755,8 +758,17 @@ fn dns_and_mail_nt_validate_unknown_fields_and_support_enabled_false() -> TestRe
   assert_eq!(disabled.node.dns_enabled, Some(false));
   assert_eq!(disabled.node.mail_enabled, Some(false));
 
-  // Empty or explicitly enabled files activate DNS and Mail roles.
+  // 0-byte or comment-only `dns.nt` and `mail.nt` must stay disabled.
   write_nt(dir, "dns.nt", "")?;
+  write_nt(dir, "mail.nt", "# comment-only placeholder\n  \n")?;
+  let empty_cfg = build_cfg_from_dir_with_mask(&empty_matches()?, dir, full_mask())?;
+  assert!(!empty_cfg.node.enabled_role_li.contains(&NodeRole::Dns));
+  assert!(!empty_cfg.node.enabled_role_li.contains(&NodeRole::Mail));
+  assert_eq!(empty_cfg.node.dns_enabled, Some(false));
+  assert_eq!(empty_cfg.node.mail_enabled, Some(false));
+
+  // Explicitly configured `dns.nt` and `mail.nt` activate DNS and Mail roles.
+  write_nt(dir, "dns.nt", "listen_port: 5353\n")?;
   write_nt(
     dir,
     "mail.nt",

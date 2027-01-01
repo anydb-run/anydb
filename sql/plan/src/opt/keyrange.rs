@@ -396,25 +396,40 @@ pub fn like_prefix(pattern: &str) -> LikePrefix<'_> {
   }
 }
 
-/// Builds canonical `LIKE` prefix bounds by mapping raw text bytes through
-/// `encode` into one key column.
-pub fn like_column_range(pattern: &str, encode: impl Fn(&[u8]) -> Option<Vec<u8>>) -> LikeRange {
+/// Builds canonical `LIKE` prefix bounds by mapping raw text bytes through a
+/// fallible `encode` callback into one key column.
+pub(super) fn try_like_column_range(
+  pattern: &str,
+  encode: impl Fn(&[u8]) -> Result<Option<Vec<u8>>>,
+) -> Result<LikeRange> {
   let (prefix, exact) = match like_prefix(pattern) {
     LikePrefix::Exact(prefix) => (prefix, true),
     LikePrefix::Necessary(prefix) => (prefix, false),
-    LikePrefix::Unprunable => return LikeRange::Unprunable,
+    LikePrefix::Unprunable => return Ok(LikeRange::Unprunable),
   };
-  let Some(lower) = encode(prefix.as_bytes()) else {
-    return LikeRange::Unprunable;
+  let Some(lower) = encode(prefix.as_bytes())? else {
+    return Ok(LikeRange::Unprunable);
   };
-  let upper = prefix_end(prefix.as_bytes()).and_then(|next| encode(&next));
+  let upper = match prefix_end(prefix.as_bytes()) {
+    Some(next) => encode(&next)?,
+    None => None,
+  };
   let exact = exact && upper.is_some();
   let begin = KeyBound::Included(lower);
   let end = upper.map_or(KeyBound::Unbounded, KeyBound::Excluded);
-  if exact {
+  Ok(if exact {
     LikeRange::Exact { begin, end }
   } else {
     LikeRange::Necessary { begin, end }
+  })
+}
+
+/// Builds canonical `LIKE` prefix bounds by mapping raw text bytes through
+/// `encode` into one key column.
+pub fn like_column_range(pattern: &str, encode: impl Fn(&[u8]) -> Option<Vec<u8>>) -> LikeRange {
+  match try_like_column_range(pattern, |raw| Ok(encode(raw))) {
+    Ok(range) => range,
+    Err(_) => LikeRange::Unprunable,
   }
 }
 

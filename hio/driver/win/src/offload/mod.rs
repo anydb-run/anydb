@@ -74,6 +74,7 @@ impl OffloadHandle {
   }
 
   /// Wraps a raw handle whose owner keeps it open through the job.
+  #[cfg(feature = "tcp")]
   #[inline]
   pub(crate) fn from_raw(handle: HANDLE) -> Self {
     Self(handle)

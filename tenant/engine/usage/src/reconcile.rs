@@ -29,9 +29,9 @@ use crate::{
   },
   ops::{
     UsageCtx, db_summary_with_incarnation, decode_opt_rollup, decode_rollup_pair,
-    org_space_from_rollups, push_db_summary_with_incarnation, push_org_space_mutations,
-    push_user_space_mutations, read_many_txn, settle_space_months, target_engine_id,
-    user_space_from_rollups,
+    push_db_summary_with_incarnation, push_org_space_mutations, push_user_space_mutations,
+    read_many_txn, settle_space_months, target_engine_id, try_org_space_from_rollups,
+    try_user_space_from_rollups,
   },
   summary::{DbSummary, UserSpaceSummary},
 };
@@ -258,12 +258,13 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       let mut user_map: HashMap<u64, UserSpaceSummary> = HashMap::default();
       for &owner in &owner_set {
         let pair = space_pair_keys(tenant_id, SUBJECT_USER, owner, engine);
-        let space =
-          decode_rollup_pair(&space_fetched, &pair, user_space_from_rollups)?.unwrap_or_default();
+        let space = decode_rollup_pair(&space_fetched, &pair, try_user_space_from_rollups)?
+          .unwrap_or_default();
         user_map.insert(owner, space);
       }
       let mut org_space =
-        decode_rollup_pair(&space_fetched, &org_pair, org_space_from_rollups)?.unwrap_or_default();
+        decode_rollup_pair(&space_fetched, &org_pair, try_org_space_from_rollups)?
+          .unwrap_or_default();
       let ancestor_spaces = decode_ancestor_spaces(&space_fetched, &ancestor_pairs)?;
 
       let mut owner_delta: HashMap<u64, StockDelta> = HashMap::default();
@@ -541,12 +542,13 @@ impl<B: KvStore + 'static> KvUsageStore<B> {
       let space_fetched = read_many_txn(&txn, &space_keys, budget).await?;
       let mut user_space = match &user_pair {
         Some(pair) => {
-          decode_rollup_pair(&space_fetched, pair, user_space_from_rollups)?.unwrap_or_default()
+          decode_rollup_pair(&space_fetched, pair, try_user_space_from_rollups)?.unwrap_or_default()
         }
         None => UserSpaceSummary::default(),
       };
       let mut org_space =
-        decode_rollup_pair(&space_fetched, &org_pair, org_space_from_rollups)?.unwrap_or_default();
+        decode_rollup_pair(&space_fetched, &org_pair, try_org_space_from_rollups)?
+          .unwrap_or_default();
       let ancestor_spaces = decode_ancestor_spaces(&space_fetched, &ancestor_pairs)?;
 
       let data_delta = signed_diff(data_byte, db_summary.data_byte);

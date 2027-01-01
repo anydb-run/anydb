@@ -1,5 +1,8 @@
 //! Protocol engine, peer listener, and advertised endpoint resolution and validation.
 
+#[path = "listener/probe.rs"]
+mod probe;
+
 use std::net::SocketAddr;
 
 use anydb_runtime_meta::infer_net_class;
@@ -9,6 +12,10 @@ use anydb_spi_type::{EngineId, NodeEndpoint, NodeEndpointSet, PlaneMask, offset_
 use clap_args::clap::ArgMatches;
 use hio_conn::TlsMode;
 use ihash::{HashSet, HashSetExt};
+pub(crate) use probe::probe_section_enabled;
+#[cfg(any(feature = "dns", feature = "mail_send"))]
+pub(crate) use probe::split_section_enabled;
+#[cfg(feature = "dns")]
 use serde::Deserialize;
 
 use super::{
@@ -60,11 +67,16 @@ impl ConfDirServicesCfg {
       .enumerate()
     {
       let class = infer_net_class(addr.ip());
+      let nic_group = u8::try_from(idx).map_err(|_| {
+        Error::Invalid(format!(
+          "advertised endpoint index {idx} exceeds u8 nic_group limit"
+        ))
+      })?;
       let ep = NodeEndpoint::new(
         addr,
         class,
         PlaneMask::ALL,
-        idx as u8,
+        nic_group,
         DEFAULT_ENDPOINT_WEIGHT,
       )
       .map_err(|err| Error::Invalid(format!("invalid advertised endpoint: {err}")))?;
@@ -354,30 +366,6 @@ fn is_service_active(
     Some(flag) => flag,
     None => enabled_role_li.contains(&role),
   }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct SectionEnabledProbe {
-  enabled: Option<bool>,
-}
-
-pub(crate) fn split_section_enabled(raw: &str, label: &str) -> Result<(Option<bool>, String)> {
-  let probe = serde_nt::from_str::<Option<SectionEnabledProbe>>(raw)
-    .map_err(|err| Error::Invalid(format!("{label}: invalid NestedText config: {err}")))?
-    .unwrap_or_default();
-  let mut stripped = String::with_capacity(raw.len());
-  for line in raw.lines() {
-    let is_top_enabled = !line.starts_with([' ', '\t'])
-      && line
-        .split_once(':')
-        .is_some_and(|(key, _)| key.trim() == "enabled");
-    if !is_top_enabled {
-      stripped.push_str(line);
-      stripped.push('\n');
-    }
-  }
-  Ok((probe.enabled, stripped))
 }
 
 #[cfg(feature = "dns")]

@@ -96,6 +96,34 @@ fn prepare_remote_round(remote: &RemoteKvStore) -> Result<(DeadlineMs, u64, Call
   Ok((deadline, now_ms, budget))
 }
 
+#[derive(Default)]
+struct RemoteSafePushSummary {
+  accepted_cnt: usize,
+  failed_cnt: usize,
+  budget_expired: bool,
+  last_err: Option<String>,
+}
+
+fn log_remote_push_outcome(role: &str, push: &RemoteSafePushSummary) {
+  if push.failed_cnt > 0 || push.budget_expired {
+    let err_suffix = push
+      .last_err
+      .as_deref()
+      .map_or_else(String::new, |err| format!(" last_err={err}"));
+    log::warn!(
+      "anydbd: {role} safe-point remote push failed accepted={} failed={} budget_expired={}{err_suffix}",
+      push.accepted_cnt,
+      push.failed_cnt,
+      push.budget_expired
+    );
+  } else if push.accepted_cnt > 0 {
+    log::debug!(
+      "anydbd: {role} safe-point pushed {} remote reports",
+      push.accepted_cnt
+    );
+  }
+}
+
 /// Pushes this node's clamped safe-point observation to remote shard owners.
 ///
 /// Only shards owned by a live remote peer with a known epoch receive a report; locally owned
@@ -107,7 +135,7 @@ async fn push_remote_safe_reports(
   now_ms: u64,
   budget: CallBudget,
   coverage_cache: &mut HashMap<(ShardId, Epoch), u64>,
-) -> usize {
+) -> RemoteSafePushSummary {
   let self_node = remote.client.self_node();
   let self_member = KvCoverageMember {
     node_id: self_node.0,
@@ -118,15 +146,18 @@ async fn push_remote_safe_reports(
     Some(ts) => (true, ts.physical_ms, ts.logical),
     None => (false, 0, 0),
   };
-  let mut accepted_cnt = 0_usize;
+  let mut summary = RemoteSafePushSummary::default();
   for sid in 0..remote.client.shard_count() {
     if budget.is_expired() {
+      summary.budget_expired = true;
       break;
     }
     let shard = ShardId(u64::from(sid));
     let target = match remote.client.route_shard(shard, now_ms) {
       Ok(target) => target,
       Err(err) => {
+        summary.failed_cnt = summary.failed_cnt.saturating_add(1);
+        summary.last_err = Some(format!("route shard={sid}: {err}"));
         log::debug!("anydbd: remote safe-point route failed shard={sid}: {err}");
         continue;
       }
@@ -166,7 +197,7 @@ async fn push_remote_safe_reports(
           if resp.coverage_ver > 0 {
             cache_coverage_ver(coverage_cache, shard, epoch, resp.coverage_ver);
           }
-          accepted_cnt = accepted_cnt.saturating_add(1);
+          summary.accepted_cnt = summary.accepted_cnt.saturating_add(1);
           break;
         }
         Ok(resp) if resp.coverage_ver > 0 && resp.coverage_ver != req.coverage_ver => {
@@ -177,12 +208,24 @@ async fn push_remote_safe_reports(
             req.coverage_ver = active;
             continue;
           }
+          if budget.is_expired() {
+            summary.budget_expired = true;
+          }
+          summary.failed_cnt = summary.failed_cnt.saturating_add(1);
+          summary.last_err = Some(format!(
+            "coverage mismatch shard={sid} owner={owner} epoch={ep} sent={sent} active={active}"
+          ));
           log::debug!(
             "anydbd: remote safe-point coverage mismatch shard={sid} owner={owner} epoch={ep} sent={sent} active={active}"
           );
           break;
         }
         Ok(_) => {
+          summary.failed_cnt = summary.failed_cnt.saturating_add(1);
+          summary.last_err = Some(format!(
+            "rejected shard={sid} owner={owner} epoch={ep} ver={}",
+            req.coverage_ver
+          ));
           log::debug!(
             "anydbd: remote safe-point rejected shard={sid} owner={owner} epoch={ep} ver={}",
             req.coverage_ver
@@ -193,6 +236,8 @@ async fn push_remote_safe_reports(
           if matches!(err, KvRpcErr::StaleEpoch { .. } | KvRpcErr::NotHeld(_)) {
             coverage_cache.remove(&key);
           }
+          summary.failed_cnt = summary.failed_cnt.saturating_add(1);
+          summary.last_err = Some(format!("rpc shard={sid} owner={owner} epoch={ep}: {err}"));
           log::debug!(
             "anydbd: remote safe-point report failed shard={sid} owner={owner} epoch={ep}: {err}"
           );
@@ -201,7 +246,7 @@ async fn push_remote_safe_reports(
       }
     }
   }
-  accepted_cnt
+  summary
 }
 
 async fn scan_remote_ceiling<B: KvStore>(
@@ -262,7 +307,7 @@ pub async fn drive_query_safepoint_round_with_mode<B: KvStore>(
   else {
     return Ok(QuerySafepointReport::default());
   };
-  let accepted_shard_cnt = push_remote_safe_reports(
+  let push = push_remote_safe_reports(
     remote,
     (ceiling, oldest_active_ts),
     now_ms,
@@ -270,10 +315,11 @@ pub async fn drive_query_safepoint_round_with_mode<B: KvStore>(
     coverage_cache,
   )
   .await;
+  log_remote_push_outcome("query", &push);
   Ok(QuerySafepointReport {
     lease_floor_ts,
     reported_bound: oldest_active_ts.map_or(ceiling, |ts| ts.min(ceiling)),
-    accepted_shard_cnt,
+    accepted_shard_cnt: push.accepted_cnt,
   })
 }
 
@@ -502,7 +548,7 @@ async fn drive_safepoint_maintenance_round<O, D, C, B>(
           );
         }
         if has_remote_live_shard(&ctx.remote, now_ms) {
-          let _ = push_remote_safe_reports(
+          let push = push_remote_safe_reports(
             &ctx.remote,
             (ceiling, None),
             now_ms,
@@ -510,6 +556,7 @@ async fn drive_safepoint_maintenance_round<O, D, C, B>(
             &mut ctx.coverage_cache,
           )
           .await;
+          log_remote_push_outcome("leader", &push);
         }
       }
       Ok(None) => ctx.role.clear(),

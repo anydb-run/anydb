@@ -343,52 +343,72 @@ async fn pf2_05_single_commit_batch_preread_parity() -> TestResult {
   assert_eq!(batch_log, single_log);
 
   // 2. Verify error parity on IfAbsent, IfPresent, IfVersion, stale conflict_ts, and KeyLocked.
-  let ts_ok = clk_b.now()?;
-  let _ = clk_s.now()?;
-  let err_cases: Vec<(Vec<PrepareItem>, KvErr)> = vec![
+  let sync_ts = || -> TestResult<HlcTs> {
+    let ts = clk_s.now()?.max(clk_b.now()?);
+    let _ = clk_s.observe(ts)?;
+    let _ = clk_b.observe(ts)?;
+    Ok(ts)
+  };
+  let ts1 = sync_ts()?;
+  let ts2 = sync_ts()?;
+  let ts3 = sync_ts()?;
+  let ts4 = sync_ts()?;
+  let ts5 = sync_ts()?;
+  let err_cases: Vec<(bool, Vec<PrepareItem>, KvErr)> = vec![
     (
+      false,
       vec![
-        put_item(b"", b"x", WriteCond::IfAbsent, ts_ok),
-        put_item(b"z:new", b"y", WriteCond::None, ts_ok),
+        put_item(b"", b"x", WriteCond::IfAbsent, ts1),
+        put_item(b"z:new", b"y", WriteCond::None, ts1),
       ],
       KvErr::AlreadyExists,
     ),
     (
+      true,
       vec![
-        put_item(b"a", b"x", WriteCond::None, ts_ok),
-        put_item(b"t:tomb", b"y", WriteCond::IfPresent, ts_ok),
+        put_item(b"a", b"x", WriteCond::None, ts2),
+        put_item(b"t:tomb", b"y", WriteCond::IfPresent, ts2),
       ],
       KvErr::KeyNotFound,
     ),
     (
+      true,
       vec![
-        put_item(b"a", b"x", WriteCond::None, ts_ok),
+        put_item(b"a", b"x", WriteCond::None, ts3),
         put_item(
           b"a\x01",
           b"y",
           WriteCond::IfVersion(KeyVersion::from_hlc(c2_b)),
-          ts_ok,
+          ts3,
         ),
       ],
       KvErr::VersionMismatch,
     ),
     (
+      false,
       vec![
-        put_item(b"z:new2", b"x", WriteCond::None, ts_ok),
+        put_item(b"z:new2", b"x", WriteCond::None, ts4),
         put_item(b"m:mem", b"y", WriteCond::None, c2_b),
       ],
       KvErr::Conflict,
     ),
     (
+      true,
       vec![
-        put_item(b"a", b"x", WriteCond::None, ts_ok),
-        put_item(b"t:locked", b"y", WriteCond::None, ts_ok),
+        put_item(b"a", b"x", WriteCond::None, ts5),
+        put_item(b"t:locked", b"y", WriteCond::None, ts5),
       ],
       KvErr::KeyLocked,
     ),
   ];
 
-  for (case_items, expected_err) in err_cases {
+  for (sync_before_case, mut case_items, expected_err) in err_cases {
+    if sync_before_case {
+      let fresh = sync_ts()?;
+      for it in &mut case_items {
+        it.conflict_ts = fresh;
+      }
+    }
     let mut s_err_log = Vec::new();
     let s_err =
       run_single_commits_observed(&eng_s, &clk_s, &gate_s, case_items.clone(), &mut s_err_log)
@@ -453,10 +473,15 @@ async fn pf2_05_participant_prepare_and_resolve_metered_batch_parity() -> TestRe
   let single_commit_ts = clk_s.now()?;
   for (idx, it) in items.iter().enumerate() {
     let tid = 100 + idx as u64;
+    let pk = if it.key.is_empty() {
+      b"t:live".as_slice()
+    } else {
+      it.key.as_slice()
+    };
     participant_prepare_with_gate(
       &eng_s,
       &clk_s,
-      prep_req(tid, prep_ts, &it.key, true, vec![it.clone()]),
+      prep_req(tid, prep_ts, pk, true, vec![it.clone()]),
       &gate_s,
     )
     .await?;

@@ -112,6 +112,13 @@ struct SsecStreamWriteReq<'a> {
 
 pub(crate) type StreamWriteParts = (u32, u64, u64, [u8; 16], Option<ChecksumDigest>);
 
+/// Tracks whether preflight already checked bucket `CFG_QUOTA` and confirmed it unconfigured.
+pub(crate) enum PreflightQuota<L: S3QuotaLeaseSpi + 'static> {
+  Unchecked,
+  QuotaUnconfigured,
+  Reserved(QuotaReservation<L>),
+}
+
 pub(crate) enum IngestedPayload<L: S3QuotaLeaseSpi + 'static> {
   Inline {
     data: Vec<u8>,
@@ -286,9 +293,12 @@ impl<
       ));
     }
     // Reserve declared-length quota before confirming `100 Continue` or reading body bytes.
-    let mut pre_quota_guard = match (&quota_ctx, declared_len) {
-      (Some(qctx), Some(d)) => self.reserve_stream_quota(qctx, d).await?,
-      _ => None,
+    let pre_quota = match (&quota_ctx, declared_len) {
+      (Some(qctx), Some(d)) => match self.reserve_stream_quota(qctx, d).await? {
+        Some(guard) => PreflightQuota::Reserved(guard),
+        None => PreflightQuota::QuotaUnconfigured,
+      },
+      _ => PreflightQuota::Unchecked,
     };
     ctx.send_continue().await.map_err(|err| {
       S3Error::new(
@@ -323,12 +333,13 @@ impl<
       }
       digest_acc.update(&head_buf);
       let (etag, checksum) = digest_acc.finish()?;
-      let quota_guard = if pre_quota_guard.is_some() {
-        pre_quota_guard.take()
-      } else if let Some(qctx) = &quota_ctx {
-        self.reserve_stream_quota(qctx, plain_size).await?
-      } else {
-        None
+      let quota_guard = match pre_quota {
+        PreflightQuota::Reserved(guard) => Some(guard),
+        PreflightQuota::QuotaUnconfigured => None,
+        PreflightQuota::Unchecked => match &quota_ctx {
+          Some(qctx) => self.reserve_stream_quota(qctx, plain_size).await?,
+          None => None,
+        },
       };
 
       if let Some((enc_key, aad)) = cipher {
@@ -463,22 +474,25 @@ impl<
       }
     };
 
-    let quota_guard = if pre_quota_guard.is_some() {
-      pre_quota_guard
-    } else if let Some(qctx) = &quota_ctx {
-      if let Err(err) = refresh_tenant_state(&self.plane, session.tenant_id).await {
-        self.reclaim_aborted_blob(Some(coord), Some(ok)).await;
-        return Err(err);
-      }
-      match self.reserve_stream_quota(qctx, plain_size).await {
-        Ok(guard) => guard,
-        Err(err) => {
-          self.reclaim_aborted_blob(Some(coord), Some(ok)).await;
-          return Err(err);
+    let quota_guard = match pre_quota {
+      PreflightQuota::Reserved(guard) => Some(guard),
+      PreflightQuota::QuotaUnconfigured => None,
+      PreflightQuota::Unchecked => match &quota_ctx {
+        Some(qctx) => {
+          if let Err(err) = refresh_tenant_state(&self.plane, session.tenant_id).await {
+            self.reclaim_aborted_blob(Some(coord), Some(ok)).await;
+            return Err(err);
+          }
+          match self.reserve_stream_quota(qctx, plain_size).await {
+            Ok(guard) => guard,
+            Err(err) => {
+              self.reclaim_aborted_blob(Some(coord), Some(ok)).await;
+              return Err(err);
+            }
+          }
         }
-      }
-    } else {
-      None
+        None => None,
+      },
     };
 
     Ok(IngestedPayload::OutOfLine {

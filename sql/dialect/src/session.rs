@@ -228,6 +228,15 @@ impl UnknownSqlMode {
   }
 }
 
+/// Parses a comma-separated `sql_mode` string and fails on the first unknown flag.
+fn parse_sql_mode_str(raw: &str) -> Result<MariaDbSqlMode, UnknownSqlMode> {
+  let (mode, unknown_li) = MariaDbSqlMode::parse(raw);
+  if let Some(name) = unknown_li.first() {
+    return Err(UnknownSqlMode((*name).to_owned()));
+  }
+  Ok(mode)
+}
+
 /// Name of the typed MariaDB mode variable.
 pub const SQL_MODE_VAR: &str = "sql_mode";
 /// Name of the typed transaction-setting variable.
@@ -501,21 +510,29 @@ impl<D: SqlDialect> SessionVarStore<D> {
   /// Typed MariaDB `sql_mode` resolved through every layer.
   ///
   /// Text values are parsed on demand; a typed value set by
-  /// [`SessionVarStore::set_sql_mode`] is returned directly.
-  pub fn sql_mode(&self) -> Option<MariaDbSqlMode> {
-    match self.get(SQL_MODE_VAR)? {
-      VarValue::SqlMode(mode) => Some(*mode),
-      VarValue::Text(text) => Some(MariaDbSqlMode::parse(text).0),
+  /// [`SessionVarStore::set_sql_mode`] is returned directly. Returns an error
+  /// if a text or text-list entry names an unmodelled flag.
+  pub fn sql_mode(&self) -> Result<Option<MariaDbSqlMode>, UnknownSqlMode> {
+    let Some(value) = self.get(SQL_MODE_VAR) else {
+      return Ok(None);
+    };
+    match value {
+      VarValue::SqlMode(mode) => Ok(Some(*mode)),
+      VarValue::Text(text) => parse_sql_mode_str(text).map(Some),
       VarValue::TextList(part_li) => {
         let mut mode = MariaDbSqlMode::EMPTY;
         for part in part_li {
-          if let Some(flag) = MariaDbSqlMode::from_name(part) {
-            mode = mode.union(flag);
+          let name = part.trim();
+          if name.is_empty() {
+            continue;
           }
+          let flag =
+            MariaDbSqlMode::from_name(name).ok_or_else(|| UnknownSqlMode(name.to_owned()))?;
+          mode = mode.union(flag);
         }
-        Some(mode)
+        Ok(Some(mode))
       }
-      _ => None,
+      _ => Ok(None),
     }
   }
 
@@ -529,10 +546,7 @@ impl<D: SqlDialect> SessionVarStore<D> {
   /// A name outside the modelled flag set is rejected instead of being
   /// silently dropped, so `SET sql_mode` cannot turn into a partial mode.
   pub fn set_sql_mode_text(&mut self, raw: &str) -> Result<MariaDbSqlMode, UnknownSqlMode> {
-    let (mode, unknown_li) = MariaDbSqlMode::parse(raw);
-    if let Some(name) = unknown_li.first() {
-      return Err(UnknownSqlMode((*name).to_owned()));
-    }
+    let mode = parse_sql_mode_str(raw)?;
     self.set_sql_mode(mode);
     Ok(mode)
   }
@@ -540,10 +554,12 @@ impl<D: SqlDialect> SessionVarStore<D> {
   /// Division-by-zero policy under the current `sql_mode`.
   ///
   /// A store without a `sql_mode` keeps the dialect default.
-  pub fn div_by_zero_mode(&self) -> DivByZeroMode {
-    self
-      .sql_mode()
-      .map_or(D::DIV_BY_ZERO, MariaDbSqlMode::div_by_zero_mode)
+  pub fn div_by_zero_mode(&self) -> Result<DivByZeroMode, UnknownSqlMode> {
+    Ok(
+      self
+        .sql_mode()?
+        .map_or(D::DIV_BY_ZERO, MariaDbSqlMode::div_by_zero_mode),
+    )
   }
 
   /// Portable transaction settings resolved through every layer.

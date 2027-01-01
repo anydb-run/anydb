@@ -24,6 +24,7 @@ use crate::{
   commit::CatalogBase,
   error::{PoolErr, PoolResult},
   gc::UnpublishedExtentGuard,
+  hedged::TailCancelToken,
   io::{CasCommitInput, ChunkWriteReq, PreparedCasWrite, PutEcOpts, loc_to_meta},
   stats::EntryMetrics,
   types::{
@@ -39,8 +40,10 @@ pub(crate) struct StagedPoolObj {
   pub(crate) chunks: Vec<ChunkMeta>,
   pub(crate) inline_data: Option<Vec<u8>>,
   pub(crate) abandoned_inflight: bool,
+  pub(crate) needs_repair: bool,
   pub(crate) must_obsolete: bool,
   pub(crate) gc_guard: UnpublishedExtentGuard,
+  pub(crate) tail_cancel: Rc<TailCancelToken>,
 }
 
 impl<B, M> PoolCluster<B, M> {
@@ -145,7 +148,7 @@ impl<B, M> PoolCluster<B, M> {
   }
 }
 
-impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
+impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B, M> {
   async fn prepare_targeted_write(
     &self,
     key: &ObjKey,
@@ -224,6 +227,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         domain_li,
       },
       drive_li,
+      tail_cancel: Rc::new(TailCancelToken::new()),
     })
   }
 
@@ -255,8 +259,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         chunks: Vec::new(),
         inline_data: Some(data.to_vec()),
         abandoned_inflight: false,
+        needs_repair: false,
         must_obsolete: false,
         gc_guard: self.new_noop_gc_guard(key),
+        tail_cancel: Rc::clone(&prep.tail_cancel),
       });
     }
 
@@ -265,12 +271,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let mut chunk_metas = Vec::with_capacity(raw_slices.len());
     let mut all_high_entropy = !raw_slices.is_empty();
     let mut any_compressed_codec = None;
+    let mut any_partial_write = false;
     let mut any_abandoned_inflight = false;
     let single_chunk_crc32c =
       (raw_slices.len() == 1 && checksum.alg == ChecksumAlg::Crc32c).then_some(checksum.value);
 
     let mut gc_guard =
       self.new_unpublished_guard(key, prep.target.pool_id, prep.target.set_id, prep.new_ver);
+    gc_guard.attach_tail_cancel(Rc::clone(&prep.tail_cancel));
 
     for (chunk_idx, raw_chunk) in raw_slices.iter().enumerate() {
       let attempted = u32::try_from(chunk_idx.saturating_add(1))
@@ -299,6 +307,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           );
         }
       };
+      any_partial_write |= !out.all_written;
       any_abandoned_inflight |= out.abandoned_inflight;
       all_high_entropy &= out.meta.high_entropy_hint;
       if out.meta.codec != CodecKind::Raw && any_compressed_codec.is_none() {
@@ -326,8 +335,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       chunks: chunk_metas,
       inline_data: None,
       abandoned_inflight: any_abandoned_inflight,
+      needs_repair: any_partial_write,
       must_obsolete: false,
       gc_guard,
+      tail_cancel: Rc::clone(&prep.tail_cancel),
     })
   }
 
@@ -345,7 +356,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let staged = self
       .write_staged_obj(key, data, &opts.cond, &prep, opts.checksum)
       .await?;
-    self
+    let tail_cancel = staged.tail_cancel;
+    let needs_repair = staged.needs_repair;
+    let meta = self
       .commit_cas_entry(
         key,
         CasCommitInput {
@@ -367,7 +380,11 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         },
         staged.gc_guard,
       )
-      .await
+      .await?;
+    if needs_repair || tail_cancel.has_failed() {
+      self.enqueue_repair_durable_or_mem(key).await;
+    }
+    Ok(meta)
   }
 
   /// Stages a migrated copy of `key` on an active pool other than `exclude_pool_id` without
@@ -420,7 +437,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       .insert((key.as_str().into(), staged.loc.version), staged);
     Ok(meta)
   }
+}
 
+impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   /// Atomically switches `key`'s catalog entry from `(src_pool_id, src_version)` to the staged
   /// destination version and enqueues the old pool's shards into GC.
   ///
@@ -512,6 +531,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     match meta.put(&ekey, &encoded, put_cond).await {
       Ok(_) => {
         staged.gc_guard.disarm();
+        if staged.needs_repair || staged.tail_cancel.has_failed() {
+          self.enqueue_repair_durable_or_mem(key).await;
+        }
         self.finish_relocate_stats(Some(prev_metrics), next_metrics);
         let gc_res = self.replay_key_gc_handoff(key, Some(new_loc.version)).await;
         drop(key_guard);
@@ -535,6 +557,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         {
           // A peer may have committed our CAS before the transport returned an error.
           staged.gc_guard.disarm();
+          if staged.needs_repair || staged.tail_cancel.has_failed() {
+            self.enqueue_repair_durable_or_mem(key).await;
+          }
           self.finish_relocate_stats(Some(prev_metrics), next_metrics);
           let gc_res = self.replay_key_gc_handoff(key, Some(new_loc.version)).await;
           drop(key_guard);
@@ -583,6 +608,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   }
 
   async fn release_staged_orphan(&self, key: &ObjKey, mut staged: StagedPoolObj, obsolete: bool) {
+    staged.gc_guard.cancel_tail();
     if self.enqueue_staged_orphan(key, &staged, obsolete).await {
       staged.gc_guard.disarm();
     } else {

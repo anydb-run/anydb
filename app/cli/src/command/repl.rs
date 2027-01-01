@@ -178,13 +178,68 @@ async fn compare_table(
   const BEGIN: &str = "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY";
   source.execute(BEGIN).await?;
   if let Err(error) = target.execute(BEGIN).await {
-    let _ = source.execute("ROLLBACK").await;
-    return Err(error);
+    return Err(match source.execute("ROLLBACK").await {
+      Ok(_) => error,
+      Err(rb_err) => attach_rollback_error(error, &[("source", rb_err)]),
+    });
   }
   let outcome = compare(source, target, table, pk_li, chunk).await;
-  let _ = source.execute("ROLLBACK").await;
-  let _ = target.execute("ROLLBACK").await;
-  outcome
+  let source_rb = source.execute("ROLLBACK").await;
+  let target_rb = target.execute("ROLLBACK").await;
+  match outcome {
+    Ok(value) => {
+      finish_rollbacks(source_rb, target_rb)?;
+      Ok(value)
+    }
+    Err(error) => {
+      let mut rb_errs = Vec::new();
+      if let Err(err) = source_rb {
+        rb_errs.push(("source", err));
+      }
+      if let Err(err) = target_rb {
+        rb_errs.push(("target", err));
+      }
+      if rb_errs.is_empty() {
+        Err(error)
+      } else {
+        Err(attach_rollback_error(error, &rb_errs))
+      }
+    }
+  }
+}
+
+fn finish_rollbacks(
+  source_rb: Result<Option<String>>,
+  target_rb: Result<Option<String>>,
+) -> Result<()> {
+  match (source_rb, target_rb) {
+    (Ok(_), Ok(_)) => Ok(()),
+    (Err(err), Ok(_)) => Err(err),
+    (Ok(_), Err(err)) => Err(err),
+    (Err(src_err), Err(tgt_err)) => Err(attach_rollback_error(src_err, &[("target", tgt_err)])),
+  }
+}
+
+fn attach_rollback_error(primary: Error, rb_errs: &[(&str, Error)]) -> Error {
+  let rb_detail = rb_errs
+    .iter()
+    .map(|(side, err)| format!("{side} rollback failed: {err}"))
+    .collect::<Vec<_>>()
+    .join("; ");
+  match primary {
+    Error::Server(mut server) => {
+      server.detail = Some(match server.detail.take() {
+        Some(existing) if !existing.is_empty() => format!("{existing}; {rb_detail}"),
+        _ => rb_detail,
+      });
+      Error::Server(server)
+    }
+    Error::SyncMismatch(msg) => Error::SyncMismatch(format!("{msg}; {rb_detail}")),
+    Error::Wire(msg) => Error::Wire(format!("{msg}; {rb_detail}")),
+    Error::Invalid(msg) => Error::Invalid(format!("{msg}; {rb_detail}")),
+    Error::Connect(msg) => Error::Connect(format!("{msg}; {rb_detail}")),
+    other => Error::Wire(format!("{other}; {rb_detail}")),
+  }
 }
 
 fn target_cfg(matches: &ArgMatches, cfg: &GlobalCfg, target: &Target) -> Result<ClientCfg> {

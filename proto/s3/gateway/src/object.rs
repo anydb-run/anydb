@@ -14,6 +14,7 @@ use anydb_spi_obj::{
 use anydb_spi_tenant::{AuthSession, CapMask};
 use crc32c_simd::crc32c;
 use hio::srv::{Ctx, Response, StatusCode};
+use hio_exec::try_join;
 
 use crate::{
   auth::{CAP_S3_WRITE, QueryParams, now_ms, refresh_tenant_state},
@@ -23,7 +24,7 @@ use crate::{
   meta::{
     HttpStdHeaders, ObjectExtraMeta, ObjectLockMeta, ObjectUserAttrs, RETENTION_COMPLIANCE,
     RETENTION_NONE, S3Store, SseAlg, SseCAlg, SseMeta, bucket_lifecycle_lock_key,
-    etag_header_matches, extra_meta_key, format_etag_bytes, publication_error,
+    etag_header_matches, format_etag_bytes, publication_error, write_intent_key,
   },
   multipart::apply_sse_headers,
   object_stream::{IngestStreamReq, StreamBlobTarget, StreamQuotaCtx, put_cond_for_payload},
@@ -33,7 +34,7 @@ use crate::{
   },
   pack::{PackPutReq, PutIngestOutcome, into_stream_outcome, pack_put_target},
   sigv4_chunked::ReqPayloadStream,
-  usage_ops::WriteUsageCommit,
+  usage_ops::{PutCommitFetchOutcome, PutCommitFetchReq, WriteUsageCommit},
   usage_quota::{QuotaReservation, S3QuotaLeaseSpi, S3UsageSink},
   xml::{format_http_date_ms, format_iso8601_ms},
 };
@@ -192,16 +193,20 @@ impl<
     let if_match = ctx.header("if-match");
     let if_none_match = ctx.header("if-none-match");
 
-    let existing = if if_match.is_some() || if_none_match.is_some() {
-      let loaded = self.load_current_object(bucket_id, key).await?;
-      check_write_preconditions(loaded.as_ref(), if_match, if_none_match)?;
-      Some(loaded)
+    let (existing, (versioning, lock_cfg, enc_cfg)) = if if_match.is_some()
+      || if_none_match.is_some()
+    {
+      let (loaded, cfgs) = try_join(
+        self.load_current_record_only(bucket_id, key),
+        retry_s3_kv(8, || async { self.load_bucket_write_cfgs(bucket_id).await }),
+      )
+      .await?;
+      check_current_write_preconditions(loaded.as_ref(), if_match, if_none_match)?;
+      (Some(loaded.map(|c| (c, None))), cfgs)
     } else {
-      None
+      let cfgs = retry_s3_kv(8, || async { self.load_bucket_write_cfgs(bucket_id).await }).await?;
+      (None, cfgs)
     };
-
-    let (versioning, lock_cfg, enc_cfg) =
-      retry_s3_kv(8, || async { self.load_bucket_write_cfgs(bucket_id).await }).await?;
     let now = now_ms();
     let hdrs = extract_put_headers(ctx, lock_cfg.as_ref(), enc_cfg.as_ref(), now)?;
     let out = self
@@ -357,7 +362,7 @@ impl<
 
     let kv = self.plane.store();
     let cur_key = object_current_key(bucket_id, key);
-    let ex_key = extra_meta_key(bucket_id, key);
+    let intent_key = new_coord.as_ref().map(write_intent_key);
     let lock_key = bucket_lifecycle_lock_key(bucket_id);
     let sse_alg = hdrs.sse_alg;
     // Build retry-invariant metadata and blob reference templates once outside the retry loop.
@@ -423,62 +428,45 @@ impl<
           }
           Err(err) => return Err(err),
         };
-        if let Err(err) = self
-          .check_publication(session, res, quota_guard.as_ref())
+        let mut fence_li = Vec::new();
+        let prev_cur = match self
+          .fetch_put_commit_state(
+            &mut txn,
+            &mut fence_li,
+            PutCommitFetchReq {
+              session,
+              res,
+              quota_guard: quota_guard.as_ref(),
+              cur_key: &cur_key,
+              new_coord,
+              intent_key: intent_key.as_deref(),
+            },
+          )
           .await
         {
-          should_retry_after_rollback(txn, err, attempt, PUT_RETRY_LIMIT).await?;
-          continue;
-        }
-        let mut fence_li = Vec::new();
-        if let Some(coord) = new_coord {
-          match self
-            .consume_write_intent_in_txn(&mut txn, &mut fence_li, coord)
-            .await
-          {
-            Ok(true) => {}
-            Ok(false) => {
-              let _ = txn.rollback().await;
-              new_obj_key = None;
-              return Err(Self::write_intent_blocked_error());
-            }
-            Err(err) => {
-              should_retry_after_rollback(txn, err, attempt, PUT_RETRY_LIMIT).await?;
-              continue;
-            }
-          }
-        }
-        let batch_res = match txn.batch_get(&[&cur_key, &ex_key], None).await {
-          Ok(vals) => vals,
-          Err(err) => {
-            should_retry_after_rollback(txn, err.into(), attempt, PUT_RETRY_LIMIT).await?;
+          Ok(PutCommitFetchOutcome::Ready(cur)) => cur,
+          Ok(PutCommitFetchOutcome::Retry(err)) => {
+            should_retry_after_rollback(txn, err, attempt, PUT_RETRY_LIMIT).await?;
             continue;
           }
+          Ok(PutCommitFetchOutcome::IntentBlocked) => {
+            let _ = txn.rollback().await;
+            new_obj_key = None;
+            return Err(Self::write_intent_blocked_error());
+          }
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(err);
+          }
         };
-        let mut prev_vals = batch_res.into_iter();
-        let prev_cur = prev_vals
-          .next()
-          .flatten()
-          .map(|raw| {
-            icode::decode::<ObjectCurrentRecord>(&raw)
-              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectCurrentRecord"))
-          })
-          .transpose()?;
-        let prev_ex = prev_vals
-          .next()
-          .flatten()
-          .map(|raw| {
-            icode::decode::<ObjectExtraMeta>(&raw)
-              .map_err(|_| S3Error::new(S3ErrCode::InternalError, "corrupt ObjectExtraMeta"))
-          })
-          .transpose()?;
-        let prev_pair = prev_cur.as_ref().map(|c| (c.clone(), prev_ex));
-        if let Err(err) = check_write_preconditions(prev_pair.as_ref(), if_match, if_none_match) {
+        if let Err(err) =
+          check_current_write_preconditions(prev_cur.as_ref(), if_match, if_none_match)
+        {
           let _ = txn.rollback().await;
           return Err(err);
         }
 
-        let cond = if if_none_match.is_some_and(|v| v.trim() == "*") && prev_pair.is_none() {
+        let cond = if if_none_match.is_some_and(|v| v.trim() == "*") && prev_cur.is_none() {
           WriteCond::IfAbsent
         } else {
           WriteCond::None
@@ -604,13 +592,13 @@ impl<
   }
 }
 
-pub(crate) fn check_write_preconditions(
-  existing: Option<&(ObjectCurrentRecord, Option<ObjectExtraMeta>)>,
+pub(crate) fn check_current_write_preconditions(
+  cur: Option<&ObjectCurrentRecord>,
   if_match: Option<&str>,
   if_none_match: Option<&str>,
 ) -> S3Result<()> {
   if let Some(m) = if_match {
-    let Some((cur, _ex)) = existing else {
+    let Some(cur) = cur else {
       return Err(S3Error::new(
         S3ErrCode::PreconditionFailed,
         "If-Match target object does not exist",
@@ -625,7 +613,7 @@ pub(crate) fn check_write_preconditions(
     }
   }
   if let Some(nm) = if_none_match
-    && let Some((cur, _ex)) = existing
+    && let Some(cur) = cur
   {
     let etag = format_etag_bytes(&cur.etag, cur.multipart_parts);
     if etag_header_matches(nm, &etag) {
@@ -636,6 +624,14 @@ pub(crate) fn check_write_preconditions(
     }
   }
   Ok(())
+}
+
+pub(crate) fn check_write_preconditions(
+  existing: Option<&(ObjectCurrentRecord, Option<ObjectExtraMeta>)>,
+  if_match: Option<&str>,
+  if_none_match: Option<&str>,
+) -> S3Result<()> {
+  check_current_write_preconditions(existing.map(|(cur, _)| cur), if_match, if_none_match)
 }
 
 pub(crate) fn apply_object_headers(

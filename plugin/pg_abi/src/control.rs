@@ -2,6 +2,7 @@
 
 use std::{
   fs::{read_dir, read_to_string},
+  io::ErrorKind,
   path::{Path, PathBuf},
 };
 
@@ -107,31 +108,35 @@ impl PgControl {
   }
 
   /// Locates all `.control` files across `search_dir_li` in priority order.
-  #[must_use]
-  pub fn discover_li(search_dir_li: &[PathBuf]) -> Vec<Self> {
+  pub fn discover_li(search_dir_li: &[PathBuf]) -> Result<Vec<Self>> {
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for dir in search_dir_li {
-      let Ok(entry_li) = read_dir(dir) else {
-        continue;
+      let entry_li = match read_dir(dir) {
+        Ok(li) => li,
+        Err(err) if err.kind() == ErrorKind::NotFound => continue,
+        Err(err) => return Err(AbiError::Io(err)),
       };
-      for entry in entry_li.flatten() {
+      for entry_res in entry_li {
+        let entry = entry_res?;
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) != Some("control") {
           continue;
         }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-          continue;
-        };
-        if let Ok(raw) = read_to_string(&path)
-          && let Ok(ctrl) = Self::parse(stem, dir.clone(), &raw)
-          && seen.insert(ctrl.name.clone())
-        {
+        let stem = path.file_stem().and_then(|s| s.to_str()).ok_or_else(|| {
+          AbiError::ControlParse(format!(
+            "invalid extension control filename: {}",
+            path.display()
+          ))
+        })?;
+        let raw = read_to_string(&path)?;
+        let ctrl = Self::parse(stem, dir.clone(), &raw)?;
+        if seen.insert(ctrl.name.clone()) {
           out.push(ctrl);
         }
       }
     }
-    out
+    Ok(out)
   }
 
   /// Loads `<name>.control` from the first matching directory in `search_dir_li`.

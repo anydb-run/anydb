@@ -44,21 +44,21 @@ async fn member_group_in_txn<T: RelTxn>(
   tenant_id: TenantId,
   member_kind: u8,
   member_id: u64,
-) -> Option<u64> {
+) -> Result<Option<u64>> {
   if member_id == 0 {
-    return None;
+    return Ok(None);
   }
   let key = MailQuotaGroupMemberRecordKey {
     tenant_id: tenant_id.get(),
     member_kind,
     member_id,
   };
-  MailQuotaGroupMemberRecord::get(txn, &key)
-    .await
-    .ok()
-    .flatten()
-    .map(|rec| rec.group_id)
-    .filter(|&id| id > 0)
+  Ok(
+    MailQuotaGroupMemberRecord::get(txn, &key)
+      .await?
+      .map(|rec| rec.group_id)
+      .filter(|&id| id > 0),
+  )
 }
 
 /// Resolves the effective mail quota group id in a single snapshot transaction (`0` if none).
@@ -67,8 +67,8 @@ pub async fn resolve_quota_group_id<S: KvStore + Clone, O: ObjStore>(
   tenant_id: TenantId,
   domain_id: u64,
   account_id: Option<u64>,
-) -> u64 {
-  let Ok(txn) = plane
+) -> Result<u64> {
+  let txn = plane
     .rel()
     .begin(
       tenant_id,
@@ -76,39 +76,39 @@ pub async fn resolve_quota_group_id<S: KvStore + Clone, O: ObjStore>(
       SchemaId::new(1),
       MailQuotaGroupMemberRecord::TABLE,
     )
-    .await
-  else {
-    return 0;
-  };
-  let qid = async {
+    .await?;
+  let res: Result<u64> = async {
     if let Some(aid) = account_id
-      && let Some(gid) = member_group_in_txn(&txn, tenant_id, QUOTA_MEMBER_ACCOUNT, aid).await
+      && let Some(gid) = member_group_in_txn(&txn, tenant_id, QUOTA_MEMBER_ACCOUNT, aid).await?
     {
-      return gid;
+      return Ok(gid);
     }
     if domain_id > 0 {
-      if let Some(gid) = member_group_in_txn(&txn, tenant_id, QUOTA_MEMBER_DOMAIN, domain_id).await
+      if let Some(gid) =
+        member_group_in_txn(&txn, tenant_id, QUOTA_MEMBER_DOMAIN, domain_id).await?
       {
-        return gid;
+        return Ok(gid);
       }
       let probe = MailDomainRecord {
         domain_id,
         tenant_id: tenant_id.get(),
         ..MailDomainRecord::default()
       };
-      if let Ok(Some(domain)) = MailDomainRecord::get(&txn, &probe.key()).await
+      if let Some(domain) = MailDomainRecord::get(&txn, &probe.key()).await?
         && domain.quota_group_id > 0
       {
-        return domain.quota_group_id;
+        return Ok(domain.quota_group_id);
       }
     }
-    member_group_in_txn(&txn, tenant_id, QUOTA_MEMBER_TENANT, tenant_id.get())
-      .await
-      .unwrap_or(0)
+    Ok(
+      member_group_in_txn(&txn, tenant_id, QUOTA_MEMBER_TENANT, tenant_id.get())
+        .await?
+        .unwrap_or(0),
+    )
   }
   .await;
   let _ = txn.rollback().await;
-  qid
+  res
 }
 
 #[inline]
@@ -181,7 +181,7 @@ where
   E: EventEmitSpi,
   U: MailUsageSink,
 {
-  let quota_group_id = resolve_quota_group_id(plane, req.tenant_id, req.domain_id, None).await;
+  let quota_group_id = resolve_quota_group_id(plane, req.tenant_id, req.domain_id, None).await?;
   dispatch_forward_with_quota(plane, emitter, usage, req, quota_group_id).await
 }
 

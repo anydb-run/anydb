@@ -13,7 +13,11 @@ use anydb_runtime_meta::{
 };
 use anydb_spi_type::NodeEndpointSet;
 
-use super::{NodeDirCfg, ObjDirCfg, PgDirCfg, S3DirCfg, ValkeyDirCfg};
+use super::{
+  super::dir::{check_optional_section_text, read_optional_nt_text},
+  NodeDirCfg, ObjDirCfg, PgDirCfg, S3DirCfg, ValkeyDirCfg,
+};
+use crate::error::Result;
 
 /// State of an optional NestedText configuration file relative to a snapshot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -38,14 +42,34 @@ impl<'a> OptionalNtText<'a> {
     }
   }
 
-  /// Returns whether the optional file is present, probing `path` only when unread.
+  /// Checks whether the optional file is present and enabled, distinguishing
+  /// missing files from I/O or validation errors.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`crate::error::Error::Invalid`] if reading `path` fails (except `NotFound`)
+  /// or if the configuration text fails schema validation.
+  pub fn try_is_present(self, path: &Path, label: &str) -> Result<bool> {
+    match self {
+      Self::Text(text) => check_optional_section_text(text, label),
+      Self::Missing => Ok(false),
+      Self::Unread => match read_optional_nt_text(path, label)? {
+        Some(text) => check_optional_section_text(&text, label),
+        None => Ok(false),
+      },
+    }
+  }
+
+  /// Returns whether the optional file is present and enabled, probing `path` only when unread.
+  ///
+  /// Fails closed (`true`) if `path` cannot be read (other than `NotFound`) or fails validation.
   #[must_use]
   pub fn is_present(self, path: &Path) -> bool {
-    match self {
-      Self::Text(_) => true,
-      Self::Missing => false,
-      Self::Unread => path.exists(),
-    }
+    let label = path
+      .file_name()
+      .and_then(|name| name.to_str())
+      .unwrap_or("section.nt");
+    self.try_is_present(path, label).unwrap_or(true)
   }
 }
 

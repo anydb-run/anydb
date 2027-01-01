@@ -5,7 +5,10 @@ mod meta;
 mod pack_stream;
 mod pack_unary;
 mod stripe_queue;
+mod tail;
 mod write;
+
+use std::rc::Rc;
 
 use anydb_spi_obj::{Checksum, CodecKind, ObjKey, ObjMeta, PutCond};
 use anydb_spi_type::Epoch;
@@ -19,6 +22,7 @@ pub(crate) use write::shard_len_within_small_limit;
 use crate::{
   cluster::{DriveSnapshot, WriteTarget},
   commit::CatalogBase,
+  hedged::TailCancelToken,
   types::{ChunkMeta, ObjLocator, PoolCodec, WriteDurabilityPlan},
 };
 
@@ -30,6 +34,7 @@ pub(crate) struct PreparedCasWrite<B> {
   pub(crate) new_ver: u64,
   pub(crate) durability: WriteDurabilityPlan,
   pub(crate) drive_li: DriveSnapshot<B>,
+  pub(crate) tail_cancel: Rc<TailCancelToken>,
 }
 
 pub(crate) struct CasCommitInput {

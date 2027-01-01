@@ -1,23 +1,34 @@
 //! Strictly ASCII-sorted capability table for every command executable by the engine.
 
-use super::{CmdDesc, CmdId, EntryFlags, KeyExtract};
+use anydb_valkey_proto::command_spec_const;
+
+use super::{CmdDesc, CmdId, ConnClass, EntryFlags, KeyExtract};
 
 const READ_DATA: EntryFlags = EntryFlags::SESSION
   .union(EntryFlags::SCRIPT)
   .union(EntryFlags::READ);
+const READ_YIELD: EntryFlags = READ_DATA.union(EntryFlags::MAY_YIELD);
 const GET_DATA: EntryFlags = READ_DATA.union(EntryFlags::NO_TXN);
 const WRITE_DATA: EntryFlags = EntryFlags::SESSION
   .union(EntryFlags::SCRIPT)
   .union(EntryFlags::REPLICA)
   .union(EntryFlags::WRITE);
-const SCRIPT_RW: EntryFlags = EntryFlags::SESSION.union(EntryFlags::WRITE);
-const SCRIPT_RO: EntryFlags = EntryFlags::SESSION.union(EntryFlags::READ);
+const WRITE_NO_TXN: EntryFlags = WRITE_DATA.union(EntryFlags::NO_TXN);
+const WRITE_YIELD: EntryFlags = WRITE_DATA.union(EntryFlags::MAY_YIELD);
+const SCRIPT_RW: EntryFlags = EntryFlags::SESSION
+  .union(EntryFlags::WRITE)
+  .union(EntryFlags::MAY_YIELD);
+const SCRIPT_RO: EntryFlags = EntryFlags::SESSION
+  .union(EntryFlags::READ)
+  .union(EntryFlags::MAY_YIELD);
 const MGMT_RO: EntryFlags = EntryFlags::SESSION
   .union(EntryFlags::READ)
   .union(EntryFlags::NO_TXN);
+const MGMT_RO_YIELD: EntryFlags = MGMT_RO.union(EntryFlags::MAY_YIELD);
 const MGMT_RW: EntryFlags = EntryFlags::SESSION
   .union(EntryFlags::WRITE)
   .union(EntryFlags::NO_TXN);
+const MGMT_RW_YIELD: EntryFlags = MGMT_RW.union(EntryFlags::MAY_YIELD);
 const PING_FLAGS: EntryFlags = EntryFlags::SESSION
   .union(EntryFlags::READ)
   .union(EntryFlags::NO_TXN);
@@ -37,11 +48,13 @@ const fn entry(name: &'static [u8], id: CmdId, flags: EntryFlags, keys: KeyExtra
     id,
     flags,
     keys,
+    conn_class: ConnClass::Session,
+    spec: command_spec_const(name),
   }
 }
 
 /// Strictly ASCII-sorted table of every command and subcommand the engine runs.
-pub(super) static CMD_TABLE: &[CmdDesc] = &[
+pub(super) const CMD_TABLE_DATA: &[CmdDesc] = &[
   entry(b"APPEND", CmdId::Append, WRITE_DATA, KeyExtract::First),
   entry(b"BITCOUNT", CmdId::BitCount, READ_DATA, KeyExtract::First),
   entry(b"BITFIELD", CmdId::BitField, WRITE_DATA, KeyExtract::First),
@@ -53,19 +66,19 @@ pub(super) static CMD_TABLE: &[CmdDesc] = &[
   ),
   entry(b"BITOP", CmdId::BitOp, WRITE_DATA, KeyExtract::None),
   entry(b"BITPOS", CmdId::BitPos, READ_DATA, KeyExtract::First),
-  entry(b"BLMOVE", CmdId::Blmove, WRITE_DATA, KeyExtract::None),
-  entry(b"BLMPOP", CmdId::Blmpop, WRITE_DATA, KeyExtract::None),
-  entry(b"BLPOP", CmdId::Blpop, WRITE_DATA, KeyExtract::None),
-  entry(b"BRPOP", CmdId::Brpop, WRITE_DATA, KeyExtract::None),
+  entry(b"BLMOVE", CmdId::Blmove, WRITE_YIELD, KeyExtract::None),
+  entry(b"BLMPOP", CmdId::Blmpop, WRITE_YIELD, KeyExtract::None),
+  entry(b"BLPOP", CmdId::Blpop, WRITE_YIELD, KeyExtract::None),
+  entry(b"BRPOP", CmdId::Brpop, WRITE_YIELD, KeyExtract::None),
   entry(
     b"BRPOPLPUSH",
     CmdId::Brpoplpush,
-    WRITE_DATA,
+    WRITE_YIELD,
     KeyExtract::None,
   ),
-  entry(b"BZMPOP", CmdId::Bzmpop, WRITE_DATA, KeyExtract::None),
-  entry(b"BZPOPMAX", CmdId::Bzpopmax, WRITE_DATA, KeyExtract::None),
-  entry(b"BZPOPMIN", CmdId::Bzpopmin, WRITE_DATA, KeyExtract::None),
+  entry(b"BZMPOP", CmdId::Bzmpop, WRITE_YIELD, KeyExtract::None),
+  entry(b"BZPOPMAX", CmdId::Bzpopmax, WRITE_YIELD, KeyExtract::None),
+  entry(b"BZPOPMIN", CmdId::Bzpopmin, WRITE_YIELD, KeyExtract::None),
   entry(b"COMMAND", CmdId::Command, MGMT_RO, KeyExtract::None),
   entry(
     b"COMMAND|COUNT",
@@ -110,9 +123,9 @@ pub(super) static CMD_TABLE: &[CmdDesc] = &[
     KeyExtract::None,
   ),
   entry(b"COPY", CmdId::Copy, WRITE_DATA, KeyExtract::None),
-  entry(b"DBSIZE", CmdId::DbSize, READ_DATA, KeyExtract::None),
-  entry(b"DECR", CmdId::Decr, WRITE_DATA, KeyExtract::First),
-  entry(b"DECRBY", CmdId::DecrBy, WRITE_DATA, KeyExtract::First),
+  entry(b"DBSIZE", CmdId::DbSize, READ_YIELD, KeyExtract::None),
+  entry(b"DECR", CmdId::Decr, WRITE_NO_TXN, KeyExtract::First),
+  entry(b"DECRBY", CmdId::DecrBy, WRITE_NO_TXN, KeyExtract::First),
   entry(b"DEL", CmdId::Del, WRITE_DATA, KeyExtract::All { step: 1 }),
   entry(b"DELEX", CmdId::DelEx, WRITE_DATA, KeyExtract::First),
   entry(b"DELIFEQ", CmdId::DelIfEq, WRITE_DATA, KeyExtract::First),
@@ -122,7 +135,7 @@ pub(super) static CMD_TABLE: &[CmdDesc] = &[
   entry(b"EVALSHA", CmdId::EvalSha, SCRIPT_RW, NUM_KEYS_SPEC),
   entry(b"EVALSHA_RO", CmdId::EvalShaRo, SCRIPT_RO, NUM_KEYS_SPEC),
   entry(b"EVAL_RO", CmdId::EvalRo, SCRIPT_RO, NUM_KEYS_SPEC),
-  entry(b"EXEC", CmdId::Exec, MGMT_RW, KeyExtract::None),
+  entry(b"EXEC", CmdId::Exec, MGMT_RW_YIELD, KeyExtract::None),
   entry(
     b"EXISTS",
     CmdId::Exists,
@@ -134,64 +147,64 @@ pub(super) static CMD_TABLE: &[CmdDesc] = &[
   entry(
     b"EXPIRETIME",
     CmdId::ExpireTime,
-    READ_DATA,
+    GET_DATA,
     KeyExtract::First,
   ),
   entry(b"FCALL", CmdId::Fcall, SCRIPT_RW, NUM_KEYS_SPEC),
   entry(b"FCALL_RO", CmdId::FcallRo, SCRIPT_RO, NUM_KEYS_SPEC),
-  entry(b"FLUSHDB", CmdId::FlushDb, WRITE_DATA, KeyExtract::None),
+  entry(b"FLUSHDB", CmdId::FlushDb, WRITE_YIELD, KeyExtract::None),
   entry(
     b"FUNCTION|DELETE",
     CmdId::FunctionDelete,
-    MGMT_RW,
+    MGMT_RW_YIELD,
     KeyExtract::None,
   ),
   entry(
     b"FUNCTION|DUMP",
     CmdId::FunctionDump,
-    MGMT_RO,
+    MGMT_RO_YIELD,
     KeyExtract::None,
   ),
   entry(
     b"FUNCTION|FLUSH",
     CmdId::FunctionFlush,
-    MGMT_RW,
+    MGMT_RW_YIELD,
     KeyExtract::None,
   ),
   entry(
     b"FUNCTION|HELP",
     CmdId::FunctionHelp,
-    MGMT_RO,
+    MGMT_RO_YIELD,
     KeyExtract::None,
   ),
   entry(
     b"FUNCTION|KILL",
     CmdId::FunctionKill,
-    MGMT_RO,
+    MGMT_RO_YIELD,
     KeyExtract::None,
   ),
   entry(
     b"FUNCTION|LIST",
     CmdId::FunctionList,
-    MGMT_RO,
+    MGMT_RO_YIELD,
     KeyExtract::None,
   ),
   entry(
     b"FUNCTION|LOAD",
     CmdId::FunctionLoad,
-    MGMT_RW,
+    MGMT_RW_YIELD,
     KeyExtract::None,
   ),
   entry(
     b"FUNCTION|RESTORE",
     CmdId::FunctionRestore,
-    MGMT_RW,
+    MGMT_RW_YIELD,
     KeyExtract::None,
   ),
   entry(
     b"FUNCTION|STATS",
     CmdId::FunctionStats,
-    MGMT_RO,
+    MGMT_RO_YIELD,
     KeyExtract::None,
   ),
   entry(b"GEOADD", CmdId::GeoAdd, WRITE_DATA, KeyExtract::First),
@@ -245,7 +258,7 @@ pub(super) static CMD_TABLE: &[CmdDesc] = &[
     READ_DATA,
     KeyExtract::First,
   ),
-  entry(b"HGET", CmdId::Hget, READ_DATA, KeyExtract::First),
+  entry(b"HGET", CmdId::Hget, GET_DATA, KeyExtract::First),
   entry(b"HGETALL", CmdId::Hgetall, READ_DATA, KeyExtract::First),
   entry(b"HGETDEL", CmdId::Hgetdel, WRITE_DATA, KeyExtract::First),
   entry(b"HGETEX", CmdId::HgetEx, WRITE_DATA, KeyExtract::First),
@@ -288,8 +301,8 @@ pub(super) static CMD_TABLE: &[CmdDesc] = &[
   entry(b"HSTRLEN", CmdId::Hstrlen, READ_DATA, KeyExtract::First),
   entry(b"HTTL", CmdId::Httl, READ_DATA, KeyExtract::First),
   entry(b"HVALS", CmdId::Hvals, READ_DATA, KeyExtract::First),
-  entry(b"INCR", CmdId::Incr, WRITE_DATA, KeyExtract::First),
-  entry(b"INCRBY", CmdId::IncrBy, WRITE_DATA, KeyExtract::First),
+  entry(b"INCR", CmdId::Incr, WRITE_NO_TXN, KeyExtract::First),
+  entry(b"INCRBY", CmdId::IncrBy, WRITE_NO_TXN, KeyExtract::First),
   entry(
     b"INCRBYFLOAT",
     CmdId::IncrByFloat,
@@ -297,8 +310,8 @@ pub(super) static CMD_TABLE: &[CmdDesc] = &[
     KeyExtract::First,
   ),
   entry(b"INCREX", CmdId::IncrEx, WRITE_DATA, KeyExtract::First),
-  entry(b"INFO", CmdId::Info, MGMT_RO, KeyExtract::None),
-  entry(b"KEYS", CmdId::Keys, READ_DATA, KeyExtract::None),
+  entry(b"INFO", CmdId::Info, MGMT_RO_YIELD, KeyExtract::None),
+  entry(b"KEYS", CmdId::Keys, READ_YIELD, KeyExtract::None),
   entry(b"LCS", CmdId::Lcs, READ_DATA, KeyExtract::None),
   entry(b"LINDEX", CmdId::Lindex, READ_DATA, KeyExtract::First),
   entry(b"LINSERT", CmdId::Linsert, WRITE_DATA, KeyExtract::First),
@@ -334,7 +347,7 @@ pub(super) static CMD_TABLE: &[CmdDesc] = &[
   entry(
     b"PEXPIRETIME",
     CmdId::PexpireTime,
-    READ_DATA,
+    GET_DATA,
     KeyExtract::First,
   ),
   entry(b"PFADD", CmdId::Pfadd, WRITE_DATA, KeyExtract::First),
@@ -384,8 +397,8 @@ pub(super) static CMD_TABLE: &[CmdDesc] = &[
   entry(b"PHSET", CmdId::Phset, WRITE_DATA, KeyExtract::First),
   entry(b"PING", CmdId::Ping, PING_FLAGS, KeyExtract::None),
   entry(b"PSETEX", CmdId::PsetEx, WRITE_DATA, KeyExtract::First),
-  entry(b"PTTL", CmdId::Pttl, READ_DATA, KeyExtract::First),
-  entry(b"RANDOMKEY", CmdId::RandomKey, READ_DATA, KeyExtract::None),
+  entry(b"PTTL", CmdId::Pttl, GET_DATA, KeyExtract::First),
+  entry(b"RANDOMKEY", CmdId::RandomKey, READ_YIELD, KeyExtract::None),
   entry(b"RENAME", CmdId::Rename, WRITE_DATA, KeyExtract::None),
   entry(b"RENAMENX", CmdId::RenameNx, WRITE_DATA, KeyExtract::None),
   entry(b"RESTORE", CmdId::Restore, WRITE_DATA, KeyExtract::First),
@@ -395,24 +408,44 @@ pub(super) static CMD_TABLE: &[CmdDesc] = &[
   entry(b"RPUSH", CmdId::Rpush, WRITE_DATA, KeyExtract::First),
   entry(b"RPUSHX", CmdId::RpushX, WRITE_DATA, KeyExtract::First),
   entry(b"SADD", CmdId::Sadd, WRITE_DATA, KeyExtract::First),
-  entry(b"SCAN", CmdId::Scan, READ_DATA, KeyExtract::None),
+  entry(b"SCAN", CmdId::Scan, READ_YIELD, KeyExtract::None),
   entry(b"SCARD", CmdId::Scard, READ_DATA, KeyExtract::First),
   entry(
     b"SCRIPT|EXISTS",
     CmdId::ScriptExists,
-    MGMT_RO,
+    MGMT_RO_YIELD,
     KeyExtract::None,
   ),
   entry(
     b"SCRIPT|FLUSH",
     CmdId::ScriptFlush,
-    MGMT_RW,
+    MGMT_RW_YIELD,
     KeyExtract::None,
   ),
-  entry(b"SCRIPT|HELP", CmdId::ScriptHelp, MGMT_RO, KeyExtract::None),
-  entry(b"SCRIPT|KILL", CmdId::ScriptKill, MGMT_RO, KeyExtract::None),
-  entry(b"SCRIPT|LOAD", CmdId::ScriptLoad, MGMT_RW, KeyExtract::None),
-  entry(b"SCRIPT|SHOW", CmdId::ScriptShow, MGMT_RO, KeyExtract::None),
+  entry(
+    b"SCRIPT|HELP",
+    CmdId::ScriptHelp,
+    MGMT_RO_YIELD,
+    KeyExtract::None,
+  ),
+  entry(
+    b"SCRIPT|KILL",
+    CmdId::ScriptKill,
+    MGMT_RO_YIELD,
+    KeyExtract::None,
+  ),
+  entry(
+    b"SCRIPT|LOAD",
+    CmdId::ScriptLoad,
+    MGMT_RW_YIELD,
+    KeyExtract::None,
+  ),
+  entry(
+    b"SCRIPT|SHOW",
+    CmdId::ScriptShow,
+    MGMT_RO_YIELD,
+    KeyExtract::None,
+  ),
   entry(b"SDIFF", CmdId::Sdiff, READ_DATA, KeyExtract::None),
   entry(
     b"SDIFFSTORE",
@@ -469,7 +502,7 @@ pub(super) static CMD_TABLE: &[CmdDesc] = &[
     KeyExtract::None,
   ),
   entry(b"TIME", CmdId::Time, MGMT_RO, KeyExtract::None),
-  entry(b"TTL", CmdId::Ttl, READ_DATA, KeyExtract::First),
+  entry(b"TTL", CmdId::Ttl, GET_DATA, KeyExtract::First),
   entry(b"TYPE", CmdId::Type, READ_DATA, KeyExtract::First),
   entry(
     b"UNLINK",
@@ -478,7 +511,12 @@ pub(super) static CMD_TABLE: &[CmdDesc] = &[
     KeyExtract::All { step: 1 },
   ),
   entry(b"UNWATCH", CmdId::Unwatch, MGMT_RO, KeyExtract::None),
-  entry(b"WATCH", CmdId::Watch, MGMT_RO, KeyExtract::All { step: 1 }),
+  entry(
+    b"WATCH",
+    CmdId::Watch,
+    MGMT_RO_YIELD,
+    KeyExtract::All { step: 1 },
+  ),
   entry(b"XACK", CmdId::Xack, WRITE_DATA, KeyExtract::None),
   entry(b"XACKDEL", CmdId::XackDel, WRITE_DATA, KeyExtract::None),
   entry(b"XADD", CmdId::Xadd, WRITE_DATA, KeyExtract::First),
@@ -549,11 +587,11 @@ pub(super) static CMD_TABLE: &[CmdDesc] = &[
   entry(b"XLEN", CmdId::Xlen, READ_DATA, KeyExtract::First),
   entry(b"XPENDING", CmdId::Xpending, READ_DATA, KeyExtract::None),
   entry(b"XRANGE", CmdId::Xrange, READ_DATA, KeyExtract::First),
-  entry(b"XREAD", CmdId::Xread, READ_DATA, KeyExtract::None),
+  entry(b"XREAD", CmdId::Xread, READ_YIELD, KeyExtract::None),
   entry(
     b"XREADGROUP",
     CmdId::XreadGroup,
-    WRITE_DATA,
+    WRITE_YIELD,
     KeyExtract::None,
   ),
   entry(b"XREVRANGE", CmdId::XrevRange, READ_DATA, KeyExtract::First),
@@ -665,3 +703,5 @@ pub(super) static CMD_TABLE: &[CmdDesc] = &[
     KeyExtract::None,
   ),
 ];
+
+pub(super) static CMD_TABLE: &[CmdDesc] = CMD_TABLE_DATA;

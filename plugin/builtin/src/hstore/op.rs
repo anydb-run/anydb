@@ -108,7 +108,7 @@ pub(crate) fn fn_slice_array(arg_li: &[Datum<'_>]) -> PluginResult<OwnedDatum> {
   let raw = text(raw)?;
   let array = text_array(key_list)?;
   if array.is_empty() {
-    return Ok(OwnedDatum::Array(SqlArray::empty(SqlType::Text)));
+    return Ok(OwnedDatum::Array(SqlArray::try_empty(SqlType::Text)?));
   }
   let dim_li = array.dim_li();
   let lbound_li = array.lbound_li();

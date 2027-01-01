@@ -27,6 +27,7 @@ use crate::{
   gc::{DropGcQueue, ExtentPinTable, GcSeenTable},
   heal_signal::RepairQueue,
   health::{DriveHealth, DriveHealthTracker},
+  hedged::WriteTailGate,
   stats::StatsDelta,
   types::{
     ClusterCfg, ErasureSetCfg, ExpandTicket, PoolCfg, PoolCodec, PoolLayout, PoolState,
@@ -94,6 +95,7 @@ pub(crate) struct ClusterState<B, M> {
   pub(crate) last_stats_flush_err: Option<Box<str>>,
   pub(crate) key_locks: KeyGate,
   pub(crate) repair_queue: RepairQueue,
+  pub(crate) write_tails: Rc<RefCell<WriteTailGate>>,
   pub(crate) staged_relocates: HashMap<(Box<str>, u64), rebalance_api::StagedPoolObj>,
 }
 
@@ -101,6 +103,9 @@ impl<B, M> Drop for ClusterState<B, M> {
   fn drop(&mut self) {
     if let Ok(queue) = self.drop_gc_queue.try_borrow() {
       queue.notify_one();
+    }
+    if let Ok(mut gate) = self.write_tails.try_borrow_mut() {
+      gate.shutdown();
     }
   }
 }
@@ -145,6 +150,7 @@ impl<B, M> PoolCluster<B, M> {
         last_stats_flush_err: None,
         key_locks: KeyGate::default(),
         repair_queue: RepairQueue::default(),
+        write_tails: Rc::new(RefCell::new(WriteTailGate::new())),
         staged_relocates: HashMap::new(),
       })),
     }

@@ -556,14 +556,26 @@ pub(super) async fn backfill_attached_child_index_li<
             0,
             None,
           );
-          let _ = engine
+          let primary = pg_error(err.sqlstate(), err.to_string());
+          if let Err(reload_err) = engine
             .ensure_db_loaded(
               OrgId::new(auth.tenant_id.get()),
               DatabaseId::new(auth.db_id.get()),
               budget,
             )
-            .await;
-          return Err(pg_error(err.sqlstate(), err.to_string()));
+            .await
+          {
+            log::warn!(
+              "attach partition catalog reload failed after {}: {reload_err}",
+              primary.message
+            );
+            return Err(crate::sql::diag::attach_secondary_detail(
+              primary,
+              "catalog reload failed",
+              reload_err,
+            ));
+          }
+          return Err(primary);
         }
       };
       child_embed.meta = report.meta;

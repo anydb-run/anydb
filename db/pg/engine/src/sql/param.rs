@@ -14,6 +14,73 @@ use crate::static_rel::spi_to_base_datum;
 /// Maximum byte length of PostgreSQL `name` (`NAMEDATALEN - 1`).
 const PG_NAME_MAX_BYTES: usize = 63;
 
+/// Stack capacity for parameter OID / type resolution without heap allocation.
+pub(super) const STACK_OID_CAP: usize = 16;
+
+/// Resolves one client-declared parameter OID against built-in and catalog enum types.
+///
+/// OID `0` means unspecified/inferable (`SqlType::Unknown`); any non-zero OID
+/// outside the built-in and catalog enum tables fails closed with `42704`.
+pub(super) fn resolve_param_type_oid(
+  oid: u32,
+  catalog: Option<&EmbedCatalog>,
+) -> PgResult<SqlType> {
+  if oid == 0 {
+    return Ok(SqlType::Unknown);
+  }
+  if let Some(ty) = OidMap::from_oid(Oid::new(oid)) {
+    return Ok(ty);
+  }
+  if let Some(cat) = catalog {
+    if cat.enum_li.iter().any(|item| item.array_oid == oid) {
+      return Ok(SqlType::AnyArray);
+    }
+    if cat.enum_li.iter().any(|item| item.pg_oid == oid) {
+      return Ok(SqlType::Text);
+    }
+  }
+  Err(pg_error(
+    SQLSTATE_UNDEFINED_OBJECT,
+    format!("type with OID {oid} does not exist"),
+  ))
+}
+
+/// Resolves `param_oid_li` into `stack` when it fits, or `heap` otherwise.
+pub(super) fn resolve_param_type_li_into<'a>(
+  param_oid_li: &[u32],
+  catalog: Option<&EmbedCatalog>,
+  stack: &'a mut [SqlType; STACK_OID_CAP],
+  heap: &'a mut Vec<SqlType>,
+) -> PgResult<&'a [SqlType]> {
+  if param_oid_li.is_empty() {
+    return Ok(&[]);
+  }
+  if param_oid_li.len() <= stack.len() {
+    for (dst, &oid) in stack.iter_mut().zip(param_oid_li) {
+      *dst = resolve_param_type_oid(oid, catalog)?;
+    }
+    return Ok(&stack[..param_oid_li.len()]);
+  }
+  heap.clear();
+  heap.reserve(param_oid_li.len());
+  for &oid in param_oid_li {
+    heap.push(resolve_param_type_oid(oid, catalog)?);
+  }
+  Ok(heap.as_slice())
+}
+
+/// Maps client-declared parameter OIDs into the plan cache's type list.
+pub(super) fn param_type_li_from_oid_li(
+  param_oid_li: &[u32],
+  catalog: Option<&EmbedCatalog>,
+) -> PgResult<Vec<SqlType>> {
+  let mut out = Vec::with_capacity(param_oid_li.len());
+  for &oid in param_oid_li {
+    out.push(resolve_param_type_oid(oid, catalog)?);
+  }
+  Ok(out)
+}
+
 /// Wire parameter payload slices passed to [`EmbedSqlSession::decode_param_li_into`].
 #[derive(Clone, Copy)]
 pub(super) struct ParamWire<'a> {
@@ -274,27 +341,22 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       let plan_ty = plan_param_li
         .and_then(|li| li.get(index))
         .map(|info| info.sql_type);
-      let direct_ty = (raw_oid != 0)
-        .then(|| OidMap::from_oid(Oid::new(raw_oid)))
-        .flatten();
-      let enum_array_elem = if raw_oid != 0 && direct_ty.is_none() {
-        Self::enum_array_elem(catalog, raw_oid)
+      // OID `0` is an unspecified/inferable slot (`InvalidOid`). Any non-zero
+      // OID must resolve to a built-in type or a catalog enum instead of
+      // falling back silently to `Text`.
+      let (raw_ty, enum_array_elem) = if raw_oid == 0 {
+        (plan_ty.unwrap_or(SqlType::Text), None)
+      } else if let Some(direct_ty) = OidMap::from_oid(Oid::new(raw_oid)) {
+        (direct_ty, None)
+      } else if let Some(elem_ty) = Self::enum_array_elem(catalog, raw_oid) {
+        (SqlType::AnyArray, Some(elem_ty))
+      } else if let Some(scalar_ty) = Self::enum_scalar_ty(catalog, raw_oid) {
+        (scalar_ty, None)
       } else {
-        None
-      };
-      // Keep known built-in array types (`direct_ty`) intact so binary element
-      // checks remain active instead of collapsing into `AnyArray`.
-      let raw_ty = if enum_array_elem.is_some() {
-        SqlType::AnyArray
-      } else {
-        direct_ty
-          .or_else(|| {
-            (raw_oid != 0)
-              .then(|| Self::enum_scalar_ty(catalog, raw_oid))
-              .flatten()
-          })
-          .or(plan_ty)
-          .unwrap_or(SqlType::Text)
+        return Err(pg_error(
+          SQLSTATE_UNDEFINED_OBJECT,
+          format!("type with OID {raw_oid} does not exist"),
+        ));
       };
       let text_array_elem = enum_array_elem.or_else(|| {
         is_unpacked_array_ty(raw_ty)

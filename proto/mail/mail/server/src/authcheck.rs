@@ -415,19 +415,29 @@ impl<D: AuthDnsSpi> DnsAuthVerifier<D> {
             .with_reason("dns lookup temporary error"),
         );
       } else {
-        let arc_status = arc_res.unwrap_or(ArcChainStatus::Fail);
-        report.arc_status = arc_status;
-        let arc_auth_status = match arc_status {
-          ArcChainStatus::None => AuthResStatus::None,
-          ArcChainStatus::Pass => {
-            report.mask |= AUTH_MASK_ARC_PASS;
-            AuthResStatus::Pass
+        match arc_res {
+          Ok(arc_status) => {
+            report.arc_status = arc_status;
+            let arc_auth_status = match arc_status {
+              ArcChainStatus::None => AuthResStatus::None,
+              ArcChainStatus::Pass => {
+                report.mask |= AUTH_MASK_ARC_PASS;
+                AuthResStatus::Pass
+              }
+              ArcChainStatus::Fail => AuthResStatus::Fail,
+            };
+            report
+              .entries
+              .push(AuthResEntry::new(AuthResMethod::Arc, arc_auth_status));
           }
-          ArcChainStatus::Fail => AuthResStatus::Fail,
-        };
-        report
-          .entries
-          .push(AuthResEntry::new(AuthResMethod::Arc, arc_auth_status));
+          Err(err) => {
+            report.arc_status = ArcChainStatus::Fail;
+            report.entries.push(
+              AuthResEntry::new(AuthResMethod::Arc, AuthResStatus::PermError)
+                .with_reason(err.to_string()),
+            );
+          }
+        }
       }
     }
 

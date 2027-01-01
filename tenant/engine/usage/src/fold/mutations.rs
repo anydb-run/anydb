@@ -21,7 +21,7 @@ use crate::{
   ops::{
     GRANULARITY_META_EXTRA, SubjectScope, db_summary_with_incarnation, decode_opt_rollup,
     push_db_summary_with_incarnation, push_month_summary_mutations, push_user_space_mutations,
-    read_many_txn, user_space_from_rollups,
+    read_many_txn, try_user_space_from_rollups,
   },
   summary::{
     DbSummary, MonthSummary, UserSpaceSummary, apply_signed_count, month_chain, settle_idle_month,
@@ -165,7 +165,7 @@ pub(super) async fn fold_org_hours_mutations<T: KvTxn>(
           .get(extra_k.as_slice())
           .and_then(Option::as_deref),
       )?;
-      db_map.insert(db_id, db_summary_with_incarnation(&base, extra.as_ref()));
+      db_map.insert(db_id, db_summary_with_incarnation(&base, extra.as_ref())?);
     }
   }
 
@@ -292,7 +292,7 @@ pub(super) async fn fold_org_hours_mutations<T: KvTxn>(
         .get(base_k.as_slice())
         .and_then(Option::as_deref),
     )? {
-      Some(b) => user_space_from_rollups(
+      Some(b) => try_user_space_from_rollups(
         &b,
         decode_opt_rollup(
           extra_k.as_slice(),
@@ -301,7 +301,7 @@ pub(super) async fn fold_org_hours_mutations<T: KvTxn>(
             .and_then(Option::as_deref),
         )?
         .as_ref(),
-      ),
+      )?,
       None => UserSpaceSummary::default(),
     };
     let init_from = space.as_of_hour;

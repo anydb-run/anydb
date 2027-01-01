@@ -124,6 +124,36 @@ fn compile_create_rejections_report_sqlstates() {
       sql: "CREATE FUNCTION f(x text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE k CONSTANT text := upper(x); BEGIN k := 'y'; RETURN k; END; $$;",
       sqlstate: "42601",
     },
+    Case {
+      name: "raise_exception_too_few_args_is_rejected",
+      sql: "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'boom % and %', 1; END; $$;",
+      sqlstate: "42601",
+    },
+    Case {
+      name: "raise_exception_too_many_args_is_rejected",
+      sql: "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'boom %', 1, 2; END; $$;",
+      sqlstate: "42601",
+    },
+    Case {
+      name: "raise_exception_escaped_percent_consumes_no_arg",
+      sql: "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '100%% done', 1; END; $$;",
+      sqlstate: "42601",
+    },
+    Case {
+      name: "raise_exception_trailing_percent_requires_arg",
+      sql: "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'trailing %'; END; $$;",
+      sqlstate: "42601",
+    },
+    Case {
+      name: "raise_exception_static_template_with_dynamic_arg_mismatch_is_rejected",
+      sql: "CREATE FUNCTION f(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'boom % and %', x; END; $$;",
+      sqlstate: "42601",
+    },
+    Case {
+      name: "raise_notice_too_many_args_is_rejected",
+      sql: "CREATE FUNCTION f(x int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'notice %', x, 2; RETURN x; END; $$;",
+      sqlstate: "42601",
+    },
   ];
 
   for case in cases {

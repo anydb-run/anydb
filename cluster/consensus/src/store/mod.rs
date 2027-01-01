@@ -29,7 +29,10 @@ use self::{
 use crate::{
   codec::{FrameSpec, WalIdentity, encode_wal_frame},
   error::{DriverErr, DriverResult},
-  spool::{FsSnapSpoolStore, SNAP_TMP_DIR, SnapSpoolReader, SnapSpoolStore, cleanup_snap_tmp_dir},
+  spool::{
+    FsSnapSpoolStore, SNAP_TMP_DIR, SnapSpoolReader, SnapSpoolStore, cleanup_snap_tmp_dir,
+    finish_spool_cleanup,
+  },
 };
 
 const CKPT_FILE: &str = "checkpoint.bin";
@@ -72,14 +75,10 @@ pub trait DurableLog {
   fn snap_store(&self) -> Self::SnapStore;
 
   /// Returns the current checkpoint epoch tag.
-  fn epoch(&self) -> u64 {
-    0
-  }
+  fn epoch(&self) -> u64;
 
   /// Returns the cluster and replica identity bound to this durable log.
-  fn identity(&self) -> WalIdentity {
-    WalIdentity::default()
-  }
+  fn identity(&self) -> WalIdentity;
 }
 
 /// Validates every embedded snapshot checksum or metadata header before writing to durable storage.
@@ -537,18 +536,18 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
       None
     };
     if let Some(err) = pre_err {
-      let _ = reader.finish(cleanup_errs).await;
+      finish_spool_cleanup(reader, cleanup_errs).await;
       return Err(err);
     }
     if let Err(err) = verify_records_snapshots(records) {
-      let _ = reader.finish(cleanup_errs).await;
+      finish_spool_cleanup(reader, cleanup_errs).await;
       return Err(err);
     }
     let Some(meta) = records.iter().find_map(|rec| match rec {
       PersistRecord::SnapshotMeta(m) => Some(m.clone()),
       _ => None,
     }) else {
-      let _ = reader.finish(cleanup_errs).await;
+      finish_spool_cleanup(reader, cleanup_errs).await;
       return Err(DriverErr::InvalidState(
         "spooled checkpoint missing SnapshotMeta".into(),
       ));
@@ -566,7 +565,7 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
     ) {
       Ok(encoded) => encoded,
       Err(err) => {
-        let _ = reader.finish(cleanup_errs).await;
+        finish_spool_cleanup(reader, cleanup_errs).await;
         return Err(err);
       }
     };
@@ -582,13 +581,11 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
     };
     if let Err(err) = stream_res {
       self.fenced = true;
-      let _ = reader.finish(cleanup_errs).await;
+      finish_spool_cleanup(reader, cleanup_errs).await;
       return Err(err);
     }
     let commit_res = self.commit_checkpoint_frame(next_epoch, frame).await;
-    if reader.finish(cleanup_errs).await.is_err() {
-      cleanup_errs.set(cleanup_errs.get().saturating_add(1));
-    }
+    finish_spool_cleanup(reader, cleanup_errs).await;
     commit_res?;
     Ok(())
   }

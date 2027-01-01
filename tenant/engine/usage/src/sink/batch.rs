@@ -4,7 +4,10 @@ use anydb_base::{DatabaseId, OrgId, RawUsageDelta, UserId};
 use ihash::HashSet;
 
 use super::LocalUsageBatch;
-use crate::table::{HourKey, HourlyDeltaTable};
+use crate::{
+  Result,
+  table::{HourKey, HourlyDeltaTable},
+};
 
 /// High-water ceiling for pending billing buckets before backpressure.
 pub const BILLING_HIGH_WATER_CAP: usize = 524_288;
@@ -128,8 +131,8 @@ impl UnifiedUsageBatch {
     self.table.visit_clean(hours, visit);
   }
 
-  /// Snapshots every dirty bucket in insertion order without sorting or clearing dirty tracking.
-  pub fn snapshot_dirty_li(&self) -> Vec<(UsageBucketKey, RawUsageDelta)> {
+  /// Snapshots every dirty bucket in insertion order, failing closed on missing pending state.
+  pub fn try_snapshot_dirty_li(&self) -> Result<Vec<(UsageBucketKey, RawUsageDelta)>> {
     self.table.snapshot_dirty_li()
   }
 

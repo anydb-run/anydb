@@ -1,5 +1,7 @@
 //! Bounded-buffer unary pack chunking and pre-encoded shard dispatch for non-streaming stores.
 
+use std::rc::Rc;
+
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, ChecksumHasher, CodecKind, DEFAULT_CHUNK_BYTE, ObjErr, ObjKey, ObjMeta,
   ObjStore, PutCond,
@@ -116,7 +118,7 @@ pub(crate) struct UnaryPackChunkWriter<'a, B> {
   gc_guard: Option<UnpublishedExtentGuard>,
 }
 
-impl<'a, B: ObjStore + Clone> UnaryPackChunkWriter<'a, B> {
+impl<'a, B: ObjStore + Clone + 'static> UnaryPackChunkWriter<'a, B> {
   pub(crate) fn new(
     key: &'a ObjKey,
     prep: PreparedCasWrite<B>,
@@ -142,7 +144,7 @@ impl<'a, B: ObjStore + Clone> UnaryPackChunkWriter<'a, B> {
     }
   }
 
-  async fn flush_chunk<M: ObjStore + Clone>(
+  async fn flush_chunk<M: ObjStore + Clone + 'static>(
     &mut self,
     cluster: &PoolCluster<B, M>,
   ) -> PoolResult<()> {
@@ -150,13 +152,16 @@ impl<'a, B: ObjStore + Clone> UnaryPackChunkWriter<'a, B> {
       .attempted
       .checked_add(1)
       .ok_or_else(|| PoolErr::Obj(ObjErr::InvalidArg("chunk count overflow".into())))?;
+    let tail_cancel = Rc::clone(&self.prep.tail_cancel);
     let guard = self.gc_guard.get_or_insert_with(|| {
-      cluster.new_unpublished_guard(
+      let mut g = cluster.new_unpublished_guard(
         self.key,
         self.prep.target.pool_id,
         self.prep.target.set_id,
         self.prep.new_ver,
-      )
+      );
+      g.attach_tail_cancel(tail_cancel);
+      g
     });
     guard.record_chunk(self.attempted);
     let res = cluster
@@ -187,7 +192,7 @@ impl<'a, B: ObjStore + Clone> UnaryPackChunkWriter<'a, B> {
     }
   }
 
-  pub(crate) async fn write_all<M: ObjStore + Clone>(
+  pub(crate) async fn write_all<M: ObjStore + Clone + 'static>(
     &mut self,
     cluster: &PoolCluster<B, M>,
     mut data: &[u8],
@@ -206,19 +211,21 @@ impl<'a, B: ObjStore + Clone> UnaryPackChunkWriter<'a, B> {
     Ok(())
   }
 
-  pub(crate) async fn abort_with_gc<M: ObjStore + Clone>(
+  pub(crate) async fn abort_with_gc<M: ObjStore + Clone + 'static>(
     mut self,
     cluster: &PoolCluster<B, M>,
     err: PoolErr,
   ) -> PoolErr {
     if self.attempted > 0 {
       let mut guard = self.gc_guard.take().unwrap_or_else(|| {
-        cluster.new_unpublished_guard(
+        let mut g = cluster.new_unpublished_guard(
           self.key,
           self.prep.target.pool_id,
           self.prep.target.set_id,
           self.prep.new_ver,
-        )
+        );
+        g.attach_tail_cancel(Rc::clone(&self.prep.tail_cancel));
+        g
       });
       guard.record_chunk(self.attempted);
       return cluster
@@ -228,7 +235,7 @@ impl<'a, B: ObjStore + Clone> UnaryPackChunkWriter<'a, B> {
     err
   }
 
-  pub(crate) async fn finish_and_commit<M: ObjStore + Clone>(
+  pub(crate) async fn finish_and_commit<M: ObjStore + Clone + 'static>(
     mut self,
     cluster: &PoolCluster<B, M>,
     needle_bytes: u64,
@@ -241,6 +248,7 @@ impl<'a, B: ObjStore + Clone> UnaryPackChunkWriter<'a, B> {
     let checksum = self.checksum_hasher.finalize();
     let obj_high_entropy = self.cond.high_entropy_hint;
     let etag = u64::from(checksum.value).rotate_left(32) ^ self.orig_len ^ self.prep.new_ver;
+    let tail_cancel = Rc::clone(&self.prep.tail_cancel);
     let gc_guard = self
       .gc_guard
       .take()
@@ -268,14 +276,14 @@ impl<'a, B: ObjStore + Clone> UnaryPackChunkWriter<'a, B> {
         gc_guard,
       )
       .await?;
-    if self.any_partial_write {
+    if self.any_partial_write || tail_cancel.has_failed() {
       cluster.enqueue_repair_durable_or_mem(self.key).await;
     }
     Ok(meta)
   }
 }
 
-impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
+impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B, M> {
   pub(crate) async fn write_preencoded_pack_shards(
     &self,
     key: &ObjKey,
@@ -296,6 +304,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       .with_stream_class(cond.stream_class);
     let mut gc_guard =
       self.new_unpublished_guard(key, prep.target.pool_id, prep.target.set_id, prep.new_ver);
+    gc_guard.attach_tail_cancel(Rc::clone(&prep.tail_cancel));
     gc_guard.record_chunk(1);
     let (all_written, _margin, abandoned_inflight) = match self
       .dispatch_shard_bufs(
@@ -321,6 +330,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     };
     let obj_high_entropy = cond.high_entropy_hint;
     let etag = u64::from(pack.checksum.value).rotate_left(32) ^ pack.orig_len ^ prep.new_ver;
+    let tail_cancel = Rc::clone(&prep.tail_cancel);
     let meta = self
       .commit_cas_entry(
         key,
@@ -352,7 +362,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         gc_guard,
       )
       .await?;
-    if !all_written {
+    if !all_written || tail_cancel.has_failed() {
       self.enqueue_repair_durable_or_mem(key).await;
     }
     Ok(meta)

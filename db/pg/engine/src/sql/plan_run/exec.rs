@@ -25,12 +25,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     diag::check_deadline(req.budget)?;
     let fence_li = plan_schema_fence_li(&req.plan, req.catalog.as_ref());
     let fence_armed = self.should_arm_fence(in_txn, &fence_li);
-    let time_zone = fast.needs_effect.then(|| self.effective_time_zone());
+    let time_zone = fast.needs_effect.then(|| self.effective_time_zone_str());
     let stale_schema = Cell::new(false);
     let exec = fast.execute_autocommit(
       AutocommitSelectCtx {
         engine: &self.engine,
-        time_zone: time_zone.as_deref().unwrap_or(""),
+        time_zone: time_zone.unwrap_or(""),
         point_kind: None,
       },
       (
@@ -183,7 +183,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     let eval_effect = Rc::new(RefCell::new(EvalEffect::default()));
     eval_effect
       .borrow_mut()
-      .set_time_zone_name(&self.effective_time_zone());
+      .set_time_zone_name(self.effective_time_zone_str());
     let guc_update_li = Rc::new(RefCell::new(Vec::new()));
     let bridge = BridgeCtx {
       engine: self.engine.as_ref(),
@@ -230,8 +230,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     // transaction, so the generic commit below must not run again.
     let fast_committed = Cell::new(false);
     let flat_encoded = Cell::new(false);
-    let time_zone_spec = TimeZoneSpec::parse(&self.effective_time_zone());
-    let flat_fmt_li = resolve_col_fmt_li(&col_ty_li, result_fmt_li);
+    let mut flat_fmt_li = take(&mut self.output.col_fmt_li);
+    resolve_col_fmt_li_into(&col_ty_li, result_fmt_li, &mut flat_fmt_li);
+    let time_zone_spec = output::result_needs_time_zone(&col_ty_li, &flat_fmt_li)
+      .then(|| self.effective_time_zone_spec());
     let mut flat_buf = take(&mut self.output.out_flat_buf);
     let mut flat_span_li = take(&mut self.output.out_flat_span_li);
     let exec_fut = async {
@@ -466,6 +468,9 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           .auto_id_fetch_cnt
           .saturating_add(auto_id_fetch_cnt);
         if let Some(copy) = copy_out {
+          self.output.out_flat_buf = flat_buf;
+          self.output.out_flat_span_li = flat_span_li;
+          self.output.col_fmt_li = flat_fmt_li;
           self.output.copy_out_stream = Some(copy.stream);
           self.output.out_copy = Some(copy.payload);
           self.output.out_tag = tag;
@@ -473,6 +478,9 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           return Ok(());
         }
         if let Some(copy) = copy_in {
+          self.output.out_flat_buf = flat_buf;
+          self.output.out_flat_span_li = flat_span_li;
+          self.output.col_fmt_li = flat_fmt_li;
           self.output.copy_in_state = Some(CopyInState {
             decoder: copy_stream::CopyInDecoder::new(
               copy.col_ty_li.clone(),
@@ -498,6 +506,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           };
           self.output.out_flat_buf = flat_buf;
           self.output.out_flat_span_li = flat_span_li;
+          self.output.col_fmt_li = flat_fmt_li;
           if single {
             self.set_single_column_flat("QUERY PLAN", ty, [text.as_str()])?;
           } else {
@@ -536,9 +545,15 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           self.output.col_tymod_li = Some(col_tymod_li);
           self.output.col_fmt_li = flat_fmt_li;
         } else if !col_ty_li.is_empty() {
+          self.output.out_flat_buf = flat_buf;
+          self.output.out_flat_span_li = flat_span_li;
+          self.output.col_fmt_li = flat_fmt_li;
           self.encode_flat_row_li(&mut row_li, name_li, col_ty_li, col_tymod_li, result_fmt_li)?;
           diag::check_deadline(budget)?;
         } else {
+          self.output.out_flat_buf = flat_buf;
+          self.output.out_flat_span_li = flat_span_li;
+          self.output.col_fmt_li = flat_fmt_li;
           self.clear_flat_rows();
           self.output.col_tymod_li = None;
           self.output.col_fmt_li.clear();
@@ -558,6 +573,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         Ok(())
       }
       Err(diag) => {
+        flat_buf.clear();
+        flat_span_li.clear();
+        flat_fmt_li.clear();
+        self.output.out_flat_buf = flat_buf;
+        self.output.out_flat_span_li = flat_span_li;
+        self.output.col_fmt_li = flat_fmt_li;
         // Keep explicit transactions alive in Failed state so ROLLBACK TO SAVEPOINT works.
         if explicit {
           self.txn.state = TransactionStatus::FailedTransaction;
