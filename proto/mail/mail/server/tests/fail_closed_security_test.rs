@@ -528,8 +528,9 @@ fn dispatch_fails_closed_on_corrupt_outbox_raw_blob_ref() {
       .expect("auth")
       .expect("principal");
 
+    let srv_ref = &srv;
     let submit_corrupt = |at_ms: u64, subject: &str| {
-      let mut tx = srv.begin_submit_tx(SubmitTxReq {
+      let mut tx = srv_ref.begin_submit_tx(SubmitTxReq {
         peer: peer_v6(),
         helo: "c.example",
         sender: "alice@example.com",
@@ -538,22 +539,24 @@ fn dispatch_fails_closed_on_corrupt_outbox_raw_blob_ref() {
         tls_used: true,
       });
       let body = format!("From: alice@example.com\r\nSubject: {subject}\r\n\r\nhi");
-      srv.append_chunk(&mut tx, body.as_bytes()).expect("chunk");
+      srv_ref
+        .append_chunk(&mut tx, body.as_bytes())
+        .expect("chunk");
       async move {
-        let ob_id: u64 = srv
+        let ob_id: u64 = srv_ref
           .commit_tx_at(tx, at_ms)
           .await
           .expect("commit")
           .parse()
           .expect("id");
-        let mut corrupt_ob = srv
+        let mut corrupt_ob = srv_ref
           .plane()
           .get_outbox(tid, ob_id)
           .await
           .expect("get")
           .expect("ob");
         corrupt_ob.raw_blob_raw = vec![0xff, 0xff, 0xff];
-        srv
+        srv_ref
           .plane()
           .put_outbox(tid, &corrupt_ob)
           .await
