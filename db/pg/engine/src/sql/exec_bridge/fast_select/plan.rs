@@ -2,6 +2,7 @@
 
 use anydb_catalog::IndexMeta;
 use anydb_exec::default_null_order;
+use anydb_index::index_key_order_preserving;
 use anydb_plan::{BoundValue, CatalogView, ProjectItem, SortKey, StmtKind};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::IndexState;
@@ -358,15 +359,27 @@ pub(super) enum PointProbe<'a> {
   },
 }
 
+struct PkSortCheckCtx<'a> {
+  plan: &'a PlanRef<'a>,
+  catalog: &'a EmbedCatalog,
+  meta: &'a TableMeta,
+  projection: &'a [ColId],
+  pk_li: &'a [ColId],
+}
+
+fn is_binary_compatible_collation(collate: &str) -> bool {
+  collate.is_empty()
+    || collate.eq_ignore_ascii_case("C")
+    || collate.eq_ignore_ascii_case("POSIX")
+    || collate.eq_ignore_ascii_case("default")
+}
+
 fn validate_pk_sort_keys(
-  plan: &PlanRef<'_>,
-  meta: &TableMeta,
-  projection: &[ColId],
-  pk_li: &[ColId],
+  ctx: &PkSortCheckCtx<'_>,
   key_li: &[SortKey],
   project_item_li: Option<&[ProjectItem]>,
 ) -> Option<bool> {
-  if key_li.is_empty() || key_li.len() > pk_li.len() {
+  if key_li.is_empty() || key_li.len() > ctx.pk_li.len() {
     return None;
   }
   let mut first_desc: Option<bool> = None;
@@ -374,15 +387,25 @@ fn validate_pk_sort_keys(
   for key in key_li {
     let cid = match project_item_li {
       Some(item_li) => {
-        let (slot, _) = unwrap_same_family_slot(plan, key.expr)?;
+        let (slot, _) = unwrap_same_family_slot(ctx.plan, key.expr)?;
         let item = item_li.get(slot)?;
-        unwrap_same_family_col(plan, item.expr, meta, Some(projection))?
+        unwrap_same_family_col(ctx.plan, item.expr, ctx.meta, Some(ctx.projection))?
       }
-      None => unwrap_same_family_col(plan, key.expr, meta, Some(projection))?,
+      None => unwrap_same_family_col(ctx.plan, key.expr, ctx.meta, Some(ctx.projection))?,
     };
-    let col_meta = meta.column(cid)?;
-    if !col_meta.not_null
-      && key.null_order != NullOrder::Default
+    let col_meta = ctx.meta.column(cid)?;
+    if !is_point_unique_key_type(col_meta.pg_type)
+      || !index_key_order_preserving(col_meta.pg_type)
+    {
+      return None;
+    }
+    if matches!(col_meta.pg_type, SqlType::Text | SqlType::Varchar) {
+      let db_meta = ctx.catalog.database_by_id(ctx.meta.db_id)?;
+      if !is_binary_compatible_collation(db_meta.collate.as_str()) {
+        return None;
+      }
+    }
+    if key.null_order != NullOrder::Default
       && key.null_order != default_null_order::<PgDialect>(key.dir)
     {
       return None;
@@ -395,7 +418,7 @@ fn validate_pk_sort_keys(
     }
     sort_col_li.push(cid);
   }
-  if !pk_li.iter().take(sort_col_li.len()).eq(sort_col_li.iter()) {
+  if !ctx.pk_li.iter().take(sort_col_li.len()).eq(sort_col_li.iter()) {
     return None;
   }
   first_desc
@@ -606,6 +629,9 @@ impl PointSelectFastPlan {
     {
       return None;
     }
+    if outer_sort_keys.is_some() && inner_limit.is_some() {
+      return None;
+    }
     let pk_li = pk_col_li(meta);
     let outer_sort_desc = match outer_sort_keys {
       Some(range) => {
@@ -613,14 +639,14 @@ impl PointSelectFastPlan {
         let key_slice = plan
           .sort_key_li
           .get(range.start as usize..range.end as usize)?;
-        Some(validate_pk_sort_keys(
-          &plan_ref,
+        let sort_ctx = PkSortCheckCtx {
+          plan: &plan_ref,
+          catalog,
           meta,
-          &projection,
+          projection: &projection,
           pk_li,
-          key_slice,
-          Some(item_li),
-        )?)
+        };
+        Some(validate_pk_sort_keys(&sort_ctx, key_slice, Some(item_li))?)
       }
       None => None,
     };
@@ -630,14 +656,14 @@ impl PointSelectFastPlan {
         let key_slice = plan
           .sort_key_li
           .get(range.start as usize..range.end as usize)?;
-        Some(validate_pk_sort_keys(
-          &plan_ref,
+        let sort_ctx = PkSortCheckCtx {
+          plan: &plan_ref,
+          catalog,
           meta,
-          &projection,
+          projection: &projection,
           pk_li,
-          key_slice,
-          None,
-        )?)
+        };
+        Some(validate_pk_sort_keys(&sort_ctx, key_slice, None)?)
       }
       None => None,
     };

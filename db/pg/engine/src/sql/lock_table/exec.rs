@@ -55,19 +55,28 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     let Ok(parsed) = parse(sql) else {
       return CachedTableLockMeta::default();
     };
-    if parsed.stmt_li.len() != 1 {
-      return CachedTableLockMeta::default();
-    }
     let Some(&stmt_id) = parsed.stmt_li.first() else {
       return CachedTableLockMeta::default();
     };
-    if select_has_into(&parsed, stmt_id)
+    self.build_cached_table_lock_meta_parsed(&parsed, stmt_id)
+  }
+
+  /// Precomputes static table-lock requirements from an already-parsed AST.
+  pub(in crate::sql) fn build_cached_table_lock_meta_parsed(
+    &self,
+    parsed: &Parsed<'_>,
+    stmt_id: StmtId,
+  ) -> CachedTableLockMeta {
+    if parsed.stmt_li.len() != 1 {
+      return CachedTableLockMeta::default();
+    }
+    if select_has_into(parsed, stmt_id)
       || is_ddl_stmt(parsed.stmt(stmt_id))
       || matches!(parsed.stmt(stmt_id), Stmt::Copy(_))
     {
       return CachedTableLockMeta::default();
     }
-    let is_write = ast_writes(&parsed, stmt_id);
+    let is_write = ast_writes(parsed, stmt_id);
     let mut raw_li = Vec::new();
     statement_lock_reqs(&parsed.arena, stmt_id, &mut raw_li);
     if raw_li.is_empty() {

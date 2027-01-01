@@ -19,20 +19,6 @@ pub(super) fn strip_comment(sql: &str) -> Cow<'_, str> {
 }
 
 pub(super) fn split_statement(sql: &str) -> Vec<&str> {
-  if let Ok(parsed) = parse(sql)
-    && !parsed.stmt_li.is_empty()
-  {
-    let mut out: Vec<&str> = parsed
-      .stmt_li
-      .iter()
-      .map(|id| parsed.stmt(*id).span().slice(sql).trim())
-      .filter(|text| !text.is_empty())
-      .collect();
-    if out.is_empty() {
-      out.push("");
-    }
-    return out;
-  }
   let mut out: Vec<&str> = util::split_top_level(sql, ';')
     .into_iter()
     .map(str::trim)

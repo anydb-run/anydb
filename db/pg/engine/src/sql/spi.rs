@@ -98,42 +98,40 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     }
   }
 
-  pub(super) async fn execute_simple_mode<'s>(
+  pub(super) async fn execute_simple_mode_inner<'s>(
     &'s mut self,
     sql: &str,
     timeout: TimeoutBudget,
     abort: &AbortToken,
     flat: bool,
   ) -> PgResult<Vec<ExecOutput<'s>>> {
-    run_keyed!(
-      self,
-      Box::pin(async move {
-        self.env.stmt_now_micro = now_us();
-        let metric = Rc::clone(&self.env.metric);
-        let _active = metric.enter_active();
-        let engine = Rc::clone(&self.engine);
-        let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
-        // A new statement supersedes any `COPY TO STDOUT` cursor the client
-        // left unread, whose scan and autocommit transaction must end first.
-        self.reap_copy_out(timeout).await;
-        let prep = self
-          .begin_execution(session_pid, sql, Self::needs_cluster_view(sql), timeout)
-          .await;
-        if let Err(diag) = prep {
-          let _ = pinned(|| self.abort_statement()).await;
-          Self::finish_execution(&engine, session_pid, timeout).await;
-          return Err(diag);
-        }
-        if abort.is_aborted() {
-          let _ = pinned(|| self.abort_statement()).await;
-          Self::finish_execution(&engine, session_pid, timeout).await;
-          return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
-        }
-        let result = Box::pin(self.execute_simple_inner(sql, timeout, abort, flat)).await;
+    Box::pin(async move {
+      self.env.stmt_now_micro = now_us();
+      let metric = Rc::clone(&self.env.metric);
+      let _active = metric.enter_active();
+      let engine = Rc::clone(&self.engine);
+      let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+      // A new statement supersedes any `COPY TO STDOUT` cursor the client
+      // left unread, whose scan and autocommit transaction must end first.
+      self.reap_copy_out(timeout).await;
+      let prep = self
+        .begin_execution(session_pid, sql, Self::needs_cluster_view(sql), timeout)
+        .await;
+      if let Err(diag) = prep {
+        let _ = pinned(|| self.abort_statement()).await;
         Self::finish_execution(&engine, session_pid, timeout).await;
-        result
-      })
-    )
+        return Err(diag);
+      }
+      if abort.is_aborted() {
+        let _ = pinned(|| self.abort_statement()).await;
+        Self::finish_execution(&engine, session_pid, timeout).await;
+        return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
+      }
+      let result = Box::pin(self.execute_simple_inner(sql, timeout, abort, flat)).await;
+      Self::finish_execution(&engine, session_pid, timeout).await;
+      result
+    })
+    .await
   }
 }
 
@@ -209,7 +207,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<Vec<ExecOutput<'s>>> {
-    self.execute_simple_mode(sql, timeout, abort, false).await
+    run_keyed!(
+      self,
+      self.execute_simple_buffered_inner(sql, timeout, abort)
+    )
   }
 
   async fn execute_simple_stream<'s>(

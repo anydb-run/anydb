@@ -338,14 +338,17 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     }
     let this = &mut *self;
     let outcome = pinned(move || {
-      this.exec_planned(DispatchReq {
-        sql: text,
-        budget,
-        abort,
-        max_row,
-        param_li,
-        result_fmt_li,
-      })
+      this.exec_planned_parsed(
+        stmt,
+        DispatchReq {
+          sql: text,
+          budget,
+          abort,
+          max_row,
+          param_li,
+          result_fmt_li,
+        },
+      )
     })
     .await;
     if outcome.is_err() && self.txn.state == TransactionStatus::InTransaction {

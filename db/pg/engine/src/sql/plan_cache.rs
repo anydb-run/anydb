@@ -95,18 +95,11 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
   }
 
   fn plan_scope_owned_with_epoch(&self, epoch: u64) -> PlanScope {
-    let scope = self.plan_scope_ref_with_epoch(epoch);
-    PlanScope::new(
-      scope.engine,
-      scope.epoch,
-      scope.org_id,
-      scope.db_id,
-      scope.role_id,
-      scope.bypass_rls,
-    )
-    .with_mode_bits(scope.mode_bits)
-    .with_path(scope.schema_path)
-    .with_time_zone(scope.time_zone)
+    let s = self.plan_scope_ref_with_epoch(epoch);
+    PlanScope::new(s.engine, s.epoch, s.org_id, s.db_id, s.role_id, s.bypass_rls)
+      .with_mode_bits(s.mode_bits)
+      .with_path(s.schema_path)
+      .with_time_zone(s.time_zone)
   }
 
   fn plan_key_with_epoch(
@@ -116,12 +109,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     table_ver_li: &[(TableId, u64)],
     epoch: u64,
   ) -> PlanKey {
-    PlanKey::new(
-      self.plan_scope_owned_with_epoch(epoch),
-      param_type_li.to_vec(),
-      sql,
-    )
-    .with_table_ver_li(table_ver_li.iter().copied())
+    let scope = self.plan_scope_owned_with_epoch(epoch);
+    PlanKey::new(scope, param_type_li.to_vec(), sql).with_table_ver_li(table_ver_li.iter().copied())
   }
 
   /// Whether `entry`'s scoped generations and pinned table versions are fresh.
@@ -212,6 +201,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     plan: Rc<PlanIr>,
     can_fast_exec: bool,
     catalog: &EmbedCatalog,
+    parsed: Option<(&Parsed<'_>, StmtId)>,
   ) -> Rc<CachedPlanEntry> {
     let point_fast = PointSelectFastPlan::build(&plan, catalog, &self.engine);
     let point_update =
@@ -248,7 +238,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     table_ver_li.sort_unstable_by_key(|(table_id, _)| table_id.get());
     table_ver_li.dedup_by_key(|(table_id, _)| table_id.get());
     let table_locks = if can_fast_exec {
-      self.build_cached_table_lock_meta(sql)
+      match parsed {
+        Some((parsed, stmt_id)) => self.build_cached_table_lock_meta_parsed(parsed, stmt_id),
+        None => self.build_cached_table_lock_meta(sql),
+      }
     } else {
       lock_table::CachedTableLockMeta::default()
     };
@@ -278,40 +271,11 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     catalog: &EmbedCatalog,
     bind_text: &str,
     original_sql: &str,
+    parsed: Option<(&Parsed<'_>, StmtId)>,
   ) -> PgResult<Rc<CachedPlanEntry>> {
     let (ctx, role) = self.binder_inputs();
     let raw_plan = bind_sql(catalog, ctx, role, bind_text).map_err(plan_diag)?;
-    Ok(self.finish_bind_plan(catalog, original_sql, raw_plan))
-  }
-
-  /// Binds one statement with client-declared parameter types.
-  fn bind_plan_typed(
-    &self,
-    catalog: &EmbedCatalog,
-    bind_text: &str,
-    original_sql: &str,
-    param_type_li: &[SqlType],
-  ) -> PgResult<Rc<CachedPlanEntry>> {
-    let (ctx, role) = self.binder_inputs();
-    let raw_plan =
-      Binder::bind_sql_typed(catalog, ctx, role, bind_text, param_type_li).map_err(plan_diag)?;
-    Ok(self.finish_bind_plan(catalog, original_sql, raw_plan))
-  }
-
-  /// Binds one SQL `PREPARE` statement with its declared parameter types.
-  fn bind_plan_prepared(
-    &self,
-    catalog: &EmbedCatalog,
-    bind_text: &str,
-    original_sql: &str,
-    param_type_li: &[SqlType],
-    declared_cnt: Option<usize>,
-  ) -> PgResult<Rc<CachedPlanEntry>> {
-    let (ctx, role) = self.binder_inputs();
-    let raw_plan =
-      Binder::bind_sql_prepared(catalog, ctx, role, bind_text, param_type_li, declared_cnt)
-        .map_err(plan_diag)?;
-    Ok(self.finish_bind_plan(catalog, original_sql, raw_plan))
+    Ok(self.finish_bind_plan(catalog, original_sql, raw_plan, parsed))
   }
 
   /// Builds the binder context and role snapshot of this session.
@@ -347,6 +311,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     catalog: &EmbedCatalog,
     original_sql: &str,
     mut raw_plan: PlanIr,
+    parsed: Option<(&Parsed<'_>, StmtId)>,
   ) -> Rc<CachedPlanEntry> {
     let _ = OptimizerPipeline::optimize_logical(&mut raw_plan, dialect_policy::<PgDialect>());
     let plan = Rc::new(raw_plan);
@@ -354,7 +319,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       plan.stmt_kind() == StmtKind::Select && super::repl_pub::is_repl_pub_candidate(original_sql);
     let can_fast_exec =
       is_query_or_dml_plan(&plan) && !is_single_row_routine_call_plan(&plan) && !repl_candidate;
-    self.build_cached_entry(original_sql, plan, can_fast_exec, catalog)
+    self.build_cached_entry(original_sql, plan, can_fast_exec, catalog, parsed)
   }
 
   fn cache_insert_with_epoch(
@@ -390,9 +355,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       return Ok(hit);
     }
     let entry = if param_type_li.is_empty() {
-      self.bind_plan(catalog, sql, sql)?
+      self.bind_plan(catalog, sql, sql, None)?
     } else {
-      self.bind_plan_typed(catalog, sql, sql, param_type_li)?
+      let (ctx, role) = self.binder_inputs();
+      let raw_plan =
+        Binder::bind_sql_typed(catalog, ctx, role, sql, param_type_li).map_err(plan_diag)?;
+      self.finish_bind_plan(catalog, sql, raw_plan, None)
     };
     self.cache_insert(sql, param_type_li, &entry);
     Ok(entry)
@@ -419,22 +387,32 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         return Ok(hit);
       }
     }
-    let entry = self.bind_plan_prepared(catalog, sql, sql, param_type_li, declared_cnt)?;
+    let (ctx, role) = self.binder_inputs();
+    let raw_plan = Binder::bind_sql_prepared(catalog, ctx, role, sql, param_type_li, declared_cnt)
+      .map_err(plan_diag)?;
+    let entry = self.finish_bind_plan(catalog, sql, raw_plan, None);
     self.cache_insert(sql, param_type_li, &entry);
     Ok(entry)
   }
 
   /// Binds a statement for execution, auto-parameterizing literal-only SQL
   /// when the bound plan can run entirely from the extracted literal values.
-  ///
-  /// Returns the cached entry and the extracted literal parameters when the
-  /// statement was parameterized; callers then execute the plan with those
-  /// values in placeholder order.
   pub(super) fn bind_planned(
     &mut self,
     catalog: &EmbedCatalog,
     sql: &str,
     param_li: &[OwnedDatum],
+  ) -> PgResult<PlannedEntry> {
+    self.bind_planned_parsed(catalog, sql, param_li, None)
+  }
+
+  /// Binds a statement for execution while reusing a caller-parsed AST on miss.
+  pub(super) fn bind_planned_parsed(
+    &mut self,
+    catalog: &EmbedCatalog,
+    sql: &str,
+    param_li: &[OwnedDatum],
+    parsed: Option<(&Parsed<'_>, StmtId)>,
   ) -> PgResult<PlannedEntry> {
     if param_li.is_empty() {
       let mut checked_raw = false;
@@ -453,7 +431,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           if let Some(hit) = self.lookup_plan_cache(sql, &[]) {
             return Ok((hit, None));
           }
-          if let Ok(entry) = self.bind_plan(catalog, &key_normalized.text, sql)
+          if let Ok(entry) = self.bind_plan(catalog, &key_normalized.text, sql, parsed)
             && entry.plan.stmt_kind() != StmtKind::Explain
             && let Some(literal_li) = literal_param_li(&key_normalized, &entry.plan)
           {
@@ -470,7 +448,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       if !checked_raw && let Some(hit) = self.lookup_plan_cache(sql, &[]) {
         return Ok((hit, None));
       }
-      let entry = self.bind_plan(catalog, sql, sql)?;
+      let entry = self.bind_plan(catalog, sql, sql, parsed)?;
       self.cache_insert(sql, &[], &entry);
       return Ok((entry, None));
     }
@@ -478,79 +456,46 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     if let Some(hit) = self.lookup_plan_cache(sql, &param_type_li) {
       return Ok((hit, None));
     }
-    let entry = self.bind_plan(catalog, sql, sql)?;
+    let entry = self.bind_plan(catalog, sql, sql, parsed)?;
     self.cache_insert(sql, &param_type_li, &entry);
     Ok((entry, None))
   }
 
-  pub(super) async fn exec_planned(&mut self, req: DispatchReq<'_>) -> PgResult<()> {
-    let DispatchReq {
-      sql,
-      budget,
-      abort,
-      max_row,
-      param_li,
-      result_fmt_li,
-    } = req;
-    let mut param_li = param_li;
-    let mut literal_li_bound = false;
-    let mut catalog = pinned(|| self.catalog_snapshot(budget)).await?;
-    let entry = match self.bind_planned(&catalog, sql, &param_li) {
-      Ok((entry, literal_li)) => {
-        if let Some(literal_li) = literal_li {
-          param_li = literal_li;
-          literal_li_bound = true;
-        }
-        entry
-      }
-      Err(diag) if self.stale_bind_retry(&diag) => {
-        let undefined_function = diag.sqlstate == SQLSTATE_UNDEFINED_FUNCTION;
-        catalog = pinned(|| self.refresh_stale_catalog(budget)).await?;
-        if undefined_function
-          && is_tier2_candidate(sql)
-          && pinned(|| {
-            self.exec_tier2(Tier2ExecReq {
-              text: sql,
-              budget,
-              abort,
-              param_li: &param_li,
-              result_fmt_li,
-            })
-          })
-          .await?
-        {
-          return Ok(());
-        }
-        let (entry, literal_li) = self.bind_planned(&catalog, sql, &param_li)?;
-        if let Some(literal_li) = literal_li {
-          param_li = literal_li;
-          literal_li_bound = true;
-        }
-        entry
-      }
-      Err(diag) => return Err(diag),
-    };
+  pub(super) fn entry_plan_run_req<'a>(
+    entry: &CachedPlanEntry,
+    catalog: Rc<EmbedCatalog>,
+    req: DispatchReq<'a>,
+  ) -> PlanRunReq<'a> {
+    PlanRunReq {
+      sql: req.sql,
+      plan: Rc::clone(&entry.plan),
+      point_fast: entry.point_fast.clone(),
+      point_update: entry.point_update.clone(),
+      col_name_li: Some(Rc::clone(&entry.col_name_li)),
+      col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
+      col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
+      budget: req.budget,
+      abort: req.abort,
+      max_row: req.max_row,
+      param_li: req.param_li,
+      result_fmt_li: req.result_fmt_li,
+      catalog,
+    }
+  }
+
+  /// Runs a prebound plan and replays once on a stale-schema fence hit.
+  pub(super) async fn run_prebound_planned(
+    &mut self,
+    req: PlanRunReq<'_>,
+    literal_li_bound: bool,
+  ) -> PgResult<()> {
+    let (sql, budget, abort, max_row, result_fmt_li) =
+      (req.sql, req.budget, req.abort, req.max_row, req.result_fmt_li);
     // Only an autocommit statement replays after a stale schema fence; an
     // explicit transaction must surface its own `40001`.
     let retry_param_li =
-      (self.txn.state == TransactionStatus::Idle && !param_li.is_empty()).then(|| param_li.clone());
-    let outcome = self
-      .run_plan(PlanRunReq {
-        sql,
-        plan: Rc::clone(&entry.plan),
-        point_fast: entry.point_fast.clone(),
-        point_update: entry.point_update.clone(),
-        col_name_li: Some(Rc::clone(&entry.col_name_li)),
-        col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
-        col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
-        budget,
-        abort,
-        max_row,
-        param_li,
-        result_fmt_li,
-        catalog: Rc::clone(&catalog),
-      })
-      .await;
+      (self.txn.state == TransactionStatus::Idle && !req.param_li.is_empty()).then(|| req.param_li.clone());
+    let outcome = self.run_plan_cancellable(req).await;
     if outcome.is_err() && self.take_stale_schema_retry() {
       let catalog = pinned(|| self.refresh_stale_catalog(budget)).await?;
       let retry_input = if literal_li_bound {
@@ -562,24 +507,90 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       let retry_param_li = literal_li.or(retry_param_li).unwrap_or_default();
       self.reset_output();
       return self
-        .run_plan(PlanRunReq {
-          sql,
-          plan: Rc::clone(&entry.plan),
-          point_fast: entry.point_fast.clone(),
-          point_update: entry.point_update.clone(),
-          col_name_li: Some(Rc::clone(&entry.col_name_li)),
-          col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
-          col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
-          budget,
-          abort,
-          max_row,
-          param_li: retry_param_li,
-          result_fmt_li,
+        .run_plan_cancellable(Self::entry_plan_run_req(
+          &entry,
           catalog,
-        })
+          DispatchReq {
+            sql,
+            budget,
+            abort,
+            max_row,
+            param_li: retry_param_li,
+            result_fmt_li,
+          },
+        ))
         .await;
     }
     outcome
+  }
+
+  pub(super) async fn exec_planned_parsed(
+    &mut self,
+    parsed: Option<(&Parsed<'_>, StmtId)>,
+    req: DispatchReq<'_>,
+  ) -> PgResult<()> {
+    let DispatchReq {
+      sql,
+      budget,
+      abort,
+      max_row,
+      mut param_li,
+      result_fmt_li,
+    } = req;
+    let mut literal_li_bound = false;
+    let mut catalog = pinned(|| self.catalog_snapshot(budget)).await?;
+    let entry = match self.bind_planned_parsed(&catalog, sql, &param_li, parsed) {
+      Ok((entry, literal_li)) => {
+        if let Some(literal_li) = literal_li {
+          param_li = literal_li;
+          literal_li_bound = true;
+        }
+        entry
+      }
+      Err(diag) if self.stale_bind_retry(&diag) => {
+        let undefined_function = diag.sqlstate == SQLSTATE_UNDEFINED_FUNCTION;
+        catalog = pinned(|| self.refresh_stale_catalog(budget)).await?;
+        if undefined_function {
+          let tier2_req = Tier2ExecReq {
+            text: sql,
+            budget,
+            abort,
+            param_li: &param_li,
+            result_fmt_li,
+          };
+          let ran = match parsed {
+            Some((ast, id)) if is_tier2_stmt(ast, id, sql) => {
+              pinned(|| self.exec_tier2_parsed(ast, id, tier2_req)).await?
+            }
+            None if is_tier2_candidate(sql) => pinned(|| self.exec_tier2(tier2_req)).await?,
+            _ => false,
+          };
+          if ran {
+            return Ok(());
+          }
+        }
+        let (entry, literal_li) = self.bind_planned_parsed(&catalog, sql, &param_li, parsed)?;
+        if let Some(literal_li) = literal_li {
+          param_li = literal_li;
+          literal_li_bound = true;
+        }
+        entry
+      }
+      Err(diag) => return Err(diag),
+    };
+    let run_req = Self::entry_plan_run_req(
+      &entry,
+      catalog,
+      DispatchReq {
+        sql,
+        budget,
+        abort,
+        max_row,
+        param_li,
+        result_fmt_li,
+      },
+    );
+    self.run_prebound_planned(run_req, literal_li_bound).await
   }
 }
 
@@ -688,28 +699,19 @@ fn literal_float_in_range(ty: SqlType, literal_ty: SqlType, raw: &str) -> bool {
 /// Whether `literal_ty` produced by `normalize_sql_key` can be safely decoded
 /// as `inferred_ty` without changing comparison or overload semantics.
 fn literal_param_type_allowed(literal_ty: SqlType, inferred_ty: SqlType) -> bool {
-  const INT_COMPAT: &[SqlType] = &[
-    SqlType::Int1,
-    SqlType::Uint1,
-    SqlType::Int2,
-    SqlType::Uint2,
-    SqlType::Int4,
-    SqlType::Uint4,
-    SqlType::Int8,
-    SqlType::Uint8,
-    SqlType::Oid,
-    SqlType::Float8,
-    SqlType::Numeric,
-  ];
+  use SqlType as T;
   if inferred_ty.is_array() {
     let (Some(lit_elem), Some(elem_ty)) = (literal_ty.array_element(), inferred_ty.array_element())
     else {
       return false;
     };
     return match lit_elem {
-      SqlType::Int8 => INT_COMPAT.contains(&elem_ty),
-      SqlType::Float8 => matches!(elem_ty, SqlType::Float8 | SqlType::Numeric),
-      SqlType::Text => elem_ty == SqlType::Varchar || is_supported_literal_scalar(elem_ty),
+      T::Int8 => matches!(
+        elem_ty,
+        T::Int1 | T::Uint1 | T::Int2 | T::Uint2 | T::Int4 | T::Uint4 | T::Int8 | T::Uint8 | T::Oid | T::Float8 | T::Numeric
+      ),
+      T::Float8 => matches!(elem_ty, T::Float8 | T::Numeric),
+      T::Text => elem_ty == T::Varchar || is_supported_literal_scalar(elem_ty),
       _ => false,
     };
   }
@@ -718,34 +720,17 @@ fn literal_param_type_allowed(literal_ty: SqlType, inferred_ty: SqlType) -> bool
   }
   // A numeric literal bound to a `numeric` or `text` slot changes overload or
   // arithmetic typing, so fall back to binding the original SQL.
-  !(matches!(literal_ty, SqlType::Int8 | SqlType::Float8)
-    && matches!(inferred_ty, SqlType::Numeric | SqlType::Text))
+  !(matches!(literal_ty, T::Int8 | T::Float8) && matches!(inferred_ty, T::Numeric | T::Text))
 }
 
 fn is_supported_literal_scalar(ty: SqlType) -> bool {
-  const SCALARS: &[SqlType] = &[
-    SqlType::Bool,
-    SqlType::Int1,
-    SqlType::Uint1,
-    SqlType::Int2,
-    SqlType::Uint2,
-    SqlType::Int4,
-    SqlType::Uint4,
-    SqlType::Int8,
-    SqlType::Uint8,
-    SqlType::Float4,
-    SqlType::Float8,
-    SqlType::Numeric,
-    SqlType::Text,
-    SqlType::Oid,
-    SqlType::Date,
-    SqlType::Timestamp,
-    SqlType::TimestampTz,
-    SqlType::Time,
-    SqlType::TimeTz,
-    SqlType::Uuid,
-  ];
-  SCALARS.contains(&ty)
+  use SqlType as T;
+  matches!(
+    ty,
+    T::Bool | T::Int1 | T::Uint1 | T::Int2 | T::Uint2 | T::Int4 | T::Uint4 | T::Int8 | T::Uint8
+      | T::Float4 | T::Float8 | T::Numeric | T::Text | T::Oid | T::Date | T::Timestamp
+      | T::TimestampTz | T::Time | T::TimeTz | T::Uuid
+  )
 }
 
 /// Whether the live table layout adds, drops, renames or moves a table.

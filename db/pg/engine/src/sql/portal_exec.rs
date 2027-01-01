@@ -555,7 +555,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       && let Some(fast) = point_fast.as_deref().filter(|f| f.lock.is_none())
       && matches!(
         plan.node(plan.root()),
-        Some(PlanNode::Project { .. } | PlanNode::Limit { .. })
+        Some(PlanNode::Project { .. } | PlanNode::Sort { .. } | PlanNode::Limit { .. })
       )
     {
       match self
