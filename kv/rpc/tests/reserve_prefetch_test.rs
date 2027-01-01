@@ -26,12 +26,12 @@ use anydb_cache_hybrid::HybridCache;
 use anydb_cluster_route::ClusterRouter;
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView, single_endpoint_set};
 use anydb_kv_rpc::{
-  KV_WIRE_VERSION, KvCoverageMember, KvReaderRegReq, KvRpcClient, KvRpcServer, KvTxnGetLeasedReq,
-  ShardKvStore,
+  ClusterTxnCoord, KV_WIRE_VERSION, KvCoverageMember, KvReaderRegReq, KvRpcClient, KvRpcErr,
+  KvRpcServer, KvTxnGetLeasedReq, ShardKvStore,
 };
 use anydb_kv_shard::{
-  READ_RESERVE_MS, READ_RESERVE_PREFETCH_LEAD_MS, ReadGuardState, ShardErr, ShardLeaseClient,
-  ShardMgr,
+  CoverageMember, MemberSafeReport, READ_RESERVE_MS, READ_RESERVE_PREFETCH_LEAD_MS, ReadGuardState,
+  ShardErr, ShardLeaseClient, ShardMgr,
 };
 use anydb_mock_cluster::MemConsensusCluster;
 use anydb_mock_obj::MemObjStore;
@@ -153,7 +153,7 @@ struct Rig {
   mgr2: Rc<ShardMgr<PrefetchObjStore, PlatDriver>>,
   grant2: LeaseGrant,
   grant_cancel: LeaseGrant,
-  client: KvRpcClient<PlatDriver, Store>,
+  client: Rc<KvRpcClient<PlatDriver, Store>>,
   srv_tasks: Vec<JoinHandle<()>>,
 }
 
@@ -209,16 +209,18 @@ async fn setup_rig(tag: &str) -> TestResult<Rig> {
     )?;
     topo.activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(id.0 + 10))?;
   }
-  topo.set_shard_override_at_ver(
-    SHARD,
-    OwnerOverride {
-      owner: NodeId(2),
-      epoch: grant2.epoch,
-      expire_ms: None,
-      reason: OverrideReason::Failover,
-    },
-    topo.ver(),
-  )?;
+  for shard in [grant2, grant_cancel] {
+    topo.set_shard_override_at_ver(
+      shard.shard,
+      OwnerOverride {
+        owner: NodeId(2),
+        epoch: shard.epoch,
+        expire_ms: None,
+        reason: OverrideReason::Failover,
+      },
+      topo.ver(),
+    )?;
+  }
 
   let store2 = ShardKvStore::with_clock(Rc::clone(&mgr2), Rc::clone(&clock), Rc::clone(&now));
   let srv2 = KvRpcServer::new(ep2, store2);
@@ -227,12 +229,12 @@ async fn setup_rig(tag: &str) -> TestResult<Rig> {
   })];
 
   let store1 = ShardKvStore::with_clock(Rc::clone(&mgr1), Rc::clone(&clock), Rc::clone(&now));
-  let client = KvRpcClient::new(
-    ClusterRouter::new(NodeId(1), 1, topo)?,
+  let client = Rc::new(KvRpcClient::new(
+    ClusterRouter::new(NodeId(1), 2, topo)?,
     store1,
     Duration::from_secs(2),
     1,
-  );
+  ));
   let cli_ep = bind(21)?;
   client.add_peer(NodeId(2), RpcClient::new(cli_ep.connect(addr2).await?));
 
@@ -497,5 +499,82 @@ async fn prepare_snapshot_guard_prefetches_ceiling_in_background() -> TestResult
     rig.mgr2.read_guard_state(SHARD, rig.grant2.epoch),
     Some(ReadGuardState::Ready)
   );
+  Ok(())
+}
+
+#[hio::test]
+async fn batch_get_unpinned_fast_reads_multi_shard_snapshot_without_lease() -> TestResult {
+  let rig = setup_rig("unpinned-fast-batch").await?;
+  let find_key = |shard: ShardId| -> TestResult<Vec<u8>> {
+    for i in 0..256_u32 {
+      let key = format!("uf:{i:03}").into_bytes();
+      if rig.client.route_key(&key, rig.now.get())?.shard == shard {
+        return Ok(key);
+      }
+    }
+    Err(format!("missing key for shard {shard}").into())
+  };
+  let k0 = find_key(SHARD)?;
+  let k1 = find_key(SHARD_CANCEL)?;
+
+  rig
+    .client
+    .put(k0.clone(), b"s0-v1".to_vec(), rig.now.get())
+    .await?;
+  rig
+    .client
+    .put(k1.clone(), b"s1-v1".to_vec(), rig.now.get())
+    .await?;
+  let snap1 = rig.clock.now()?;
+  rig.now.set(rig.now.get() + 20);
+  rig
+    .client
+    .put(k0.clone(), b"s0-v2".to_vec(), rig.now.get())
+    .await?;
+  rig
+    .client
+    .put(k1.clone(), b"s1-v2".to_vec(), rig.now.get())
+    .await?;
+
+  let coord = ClusterTxnCoord::new(
+    Rc::clone(&rig.client),
+    Rc::clone(&rig.clock),
+    Rc::clone(&rig.now),
+  );
+  let got = coord
+    .batch_get_unpinned_fast(&[k0.as_slice(), k1.as_slice()], snap1, None)
+    .await?;
+  assert_eq!(got, vec![Some(b"s0-v1".to_vec()), Some(b"s1-v1".to_vec())]);
+
+  // Below published floor still fails closed with SnapshotTooOld.
+  let report_ts = HlcTs::new(rig.now.get(), 0);
+  let m1 = CoverageMember {
+    node_id: NodeId(1),
+    core_id: 0,
+    keyspace_id: 0,
+  };
+  let m2 = CoverageMember {
+    node_id: NodeId(2),
+    core_id: 0,
+    keyspace_id: 0,
+  };
+  let mk_report = |member| MemberSafeReport {
+    member,
+    owner_epoch: rig.grant2.epoch,
+    coverage_ver: 1,
+    oldest_active_ts: None,
+    safe_upper_ts: report_ts,
+    observed_at_ms: rig.now.get(),
+    ttl_ms: 5_000,
+  };
+  rig
+    .mgr2
+    .advance_read_floor(SHARD, rig.grant2.epoch, 1, &[mk_report(m1), mk_report(m2)])
+    .await?;
+  let err = coord
+    .batch_get_unpinned_fast(&[k0.as_slice(), k1.as_slice()], snap1, None)
+    .await
+    .unwrap_err();
+  assert_eq!(err, KvRpcErr::SnapshotTooOld);
   Ok(())
 }

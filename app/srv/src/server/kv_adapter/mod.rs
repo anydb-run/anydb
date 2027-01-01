@@ -3,7 +3,7 @@
 use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 
 use anydb_cluster_route::{RouteErr, TransportKind};
-use anydb_kv_rpc::TxnCommitCtx;
+use anydb_kv_rpc::{KvRpcErr, TxnCommitCtx, map_rpc_to_kv_err};
 use anydb_spi_kv::{
   FenceSet, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, ScanStatus, ShardFence,
   VersionedVal, WriteCond, WriteItem, WriteOp,
@@ -20,8 +20,8 @@ pub use local::NodeLocalKv;
 pub use txn::NodeKvTxn;
 
 use super::kv_remote::{
-  LATEST, ReaderLeaseSlot, check_remote_deadline, check_remote_fences, finish_one_shot,
-  map_rpc_err_with_fences, push_ordered_into_batch, remote_shard_fence,
+  KvCoordHandle, LATEST, ReaderLeaseSlot, check_remote_deadline, check_remote_fences,
+  finish_one_shot, map_rpc_err_with_fences, push_ordered_into_batch, remote_shard_fence,
 };
 #[cfg(feature = "role-sql")]
 use super::obj_adapter::NodeObjStore;
@@ -344,6 +344,34 @@ impl KvStore for NodeKvBackend {
       .await;
     let release_err = lease.release().await;
     finish_one_shot(res, release_err).map_err(|err| log_kv_err("batch_get", err))
+  }
+
+  async fn batch_get_unpinned_fast(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    check_remote_deadline(&self.inner, deadline)
+      .map_err(|err| log_kv_err("batch_get_unpinned_fast", err))?;
+    if key_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let ts = self
+      .resolve_unpinned_batch_ts(key_li)
+      .map_err(|err| log_kv_err("batch_get_unpinned_fast", err))?;
+    let res = match &*self.inner.coord {
+      KvCoordHandle::Plain(c) => c.batch_get_unpinned_fast(key_li, ts, deadline).await,
+      #[cfg(feature = "quic-mtls")]
+      KvCoordHandle::Peer(c) => c.batch_get_unpinned_fast(key_li, ts, deadline).await,
+    };
+    match res {
+      Ok(vals) => Ok(vals),
+      Err(KvRpcErr::SnapshotTooOld) if ts != LATEST => self.batch_get(key_li, None, deadline).await,
+      Err(err) => Err(log_kv_err(
+        "batch_get_unpinned_fast",
+        map_rpc_to_kv_err(err, Epoch::new(0)),
+      )),
+    }
   }
 
   async fn scan(

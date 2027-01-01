@@ -37,6 +37,8 @@ const USAGE_RING_CAPACITY: usize = 1_024;
 const S3_USAGE_FLUSH_CHUNK: usize = 32;
 /// Bounded timeout applied to each background retire, fold, or reconcile step.
 const S3_USAGE_STEP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Minimum interval between periodic full S3 bucket reconciliations.
+const S3_BUCKET_RECONCILE_INTERVAL_MS: u64 = 60_000;
 
 fn s3_usage_step_budget(step_timeout: Duration) -> TimeoutBudget {
   TimeoutBudget::new(Instant::now().checked_add(step_timeout), None, None)
@@ -240,6 +242,7 @@ pub struct S3UsageCollector<B: KvStore + Clone + 'static> {
   tenant_plane: Option<Rc<TenantPlane<B>>>,
   step_timeout: Duration,
   last_fold_ms: u64,
+  last_reconcile_ms: u64,
 }
 
 enum CollectorWake {
@@ -295,22 +298,33 @@ async fn wait_collector_wake(
 }
 
 impl<B: KvStore + Clone + 'static> S3UsageCollector<B> {
-  /// Creates a collector reading batches from `rx` for the current node boot epoch.
-  #[must_use]
-  pub fn new(kv: B, node_id: u64, boot_epoch: u64, rx: LocalRx<S3UsageBatchRing>) -> Self {
+  fn with_channels(
+    kv: B,
+    node_id: u64,
+    boot_epoch: u64,
+    rx: Option<LocalRx<S3UsageBatchRing>>,
+    event_rx: Option<LocalRx<S3UsageEventRing>>,
+  ) -> Self {
     Self {
       kv,
       node_id,
       boot_epoch,
       pending: HashMap::new(),
       dirty: HashSet::new(),
-      rx: Some(rx),
-      event_rx: None,
+      rx,
+      event_rx,
       fold_cfg: None,
       tenant_plane: None,
       step_timeout: S3_USAGE_STEP_TIMEOUT,
       last_fold_ms: 0,
+      last_reconcile_ms: 0,
     }
+  }
+
+  /// Creates a collector reading batches from `rx` for the current node boot epoch.
+  #[must_use]
+  pub fn new(kv: B, node_id: u64, boot_epoch: u64, rx: LocalRx<S3UsageBatchRing>) -> Self {
+    Self::with_channels(kv, node_id, boot_epoch, Some(rx), None)
   }
 
   /// Creates a collector reading usage and retirement events from `rx`.
@@ -321,19 +335,7 @@ impl<B: KvStore + Clone + 'static> S3UsageCollector<B> {
     boot_epoch: u64,
     rx: LocalRx<S3UsageEventRing>,
   ) -> Self {
-    Self {
-      kv,
-      node_id,
-      boot_epoch,
-      pending: HashMap::new(),
-      dirty: HashSet::new(),
-      rx: None,
-      event_rx: Some(rx),
-      fold_cfg: None,
-      tenant_plane: None,
-      step_timeout: S3_USAGE_STEP_TIMEOUT,
-      last_fold_ms: 0,
-    }
+    Self::with_channels(kv, node_id, boot_epoch, None, Some(rx))
   }
 
   /// Attaches periodic fold configuration to this collector.
@@ -590,7 +592,14 @@ impl<B: KvStore + Clone + 'static> S3UsageCollector<B> {
     }
   }
 
-  async fn reconcile_buckets_step(&self, now: u64, abort_tok: &AbortToken) {
+  async fn reconcile_buckets_step(&mut self, force: bool, now: u64, abort_tok: &AbortToken) {
+    if !force
+      && self.last_reconcile_ms != 0
+      && now.saturating_sub(self.last_reconcile_ms) < S3_BUCKET_RECONCILE_INTERVAL_MS
+    {
+      return;
+    }
+    self.last_reconcile_ms = now;
     let budget = s3_usage_step_budget(self.step_timeout);
     match timeout(
       self.step_timeout,
@@ -648,7 +657,7 @@ impl<B: KvStore + Clone + 'static> S3UsageCollector<B> {
         ),
       }
     }
-    self.reconcile_buckets_step(now, &abort_tok).await;
+    self.reconcile_buckets_step(force, now, &abort_tok).await;
   }
 }
 
@@ -703,7 +712,7 @@ impl<B: KvStore + CdcSource + Clone + 'static> S3UsageCollector<B> {
         ),
       }
     }
-    self.reconcile_buckets_step(now, &abort_tok).await;
+    self.reconcile_buckets_step(force, now, &abort_tok).await;
   }
 }
 

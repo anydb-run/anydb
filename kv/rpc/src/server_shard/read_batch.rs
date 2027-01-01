@@ -13,7 +13,7 @@ use hlc_clock::{HlcTs, WallClock};
 
 use super::{
   ShardKvStore,
-  read::{SNAPSHOT_BLOCK_WAIT, fence_ts, finish_read_attempt, require_latest_read},
+  read::{SNAPSHOT_BLOCK_WAIT, fence_ts, finish_read_attempt},
   read_err::GuardErrCtx,
 };
 use crate::{
@@ -148,7 +148,6 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
   ) -> Result<KvTxnBatchGetResp, KvRpcErr> {
     validate_batch_get_len(req.key_li.len())?;
     let read_ts = HlcTs::new(req.read_ms, req.read_log);
-    require_latest_read(read_ts)?;
     let engine = self.engine_for(shard, epoch)?;
     if req.key_li.is_empty() {
       return Ok(KvTxnBatchGetResp {

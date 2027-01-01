@@ -372,7 +372,7 @@ async fn autocommit_get_many<B: KvStore + Clone + 'static>(
 ) -> PgResult<Vec<Option<Vec<u8>>>> {
   let deadline = budget_deadline(budget)?;
   backend
-    .batch_get(key_ref_li, None, deadline)
+    .batch_get_unpinned_fast(key_ref_li, deadline)
     .await
     .map_err(|err| store_error_diag(err.into()))
 }

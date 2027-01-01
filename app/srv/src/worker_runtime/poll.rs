@@ -90,9 +90,15 @@ async fn wait_timer(dur: Option<Duration>) {
   }
 }
 
+/// Cooldown applied after an idle `commit_wake` refresh finds no worker work.
+const COMMIT_WAKE_COALESCE: Duration = Duration::from_millis(250);
+
 trait SecretSync<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreFactory>
 {
-  fn sync<'a>(rt: &'a WorkerdRuntime<B, O, F>, cur_epoch: Epoch) -> impl Future<Output = ()> + 'a;
+  fn sync<'a>(
+    rt: &'a WorkerdRuntime<B, O, F>,
+    cur_epoch: Epoch,
+  ) -> impl Future<Output = usize> + 'a;
 }
 
 struct EpochSecretSync;
@@ -100,11 +106,16 @@ struct EpochSecretSync;
 impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreFactory>
   SecretSync<B, O, F> for EpochSecretSync
 {
-  async fn sync(rt: &WorkerdRuntime<B, O, F>, cur_epoch: Epoch) {
-    if let Some(inv) = &rt.invoker
-      && let Err(err) = inv.sync_secrets_on_epoch(cur_epoch).await
-    {
-      log::debug!("anydbd: worker secret epoch refresh failed: {err}");
+  async fn sync(rt: &WorkerdRuntime<B, O, F>, cur_epoch: Epoch) -> usize {
+    let Some(inv) = &rt.invoker else {
+      return 0;
+    };
+    match inv.sync_secrets_on_epoch(cur_epoch).await {
+      Ok(changed) => changed,
+      Err(err) => {
+        log::debug!("anydbd: worker secret epoch refresh failed: {err}");
+        0
+      }
     }
   }
 }
@@ -114,11 +125,16 @@ struct CdcSecretSync;
 impl<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreFactory>
   SecretSync<B, O, F> for CdcSecretSync
 {
-  async fn sync(rt: &WorkerdRuntime<B, O, F>, _cur_epoch: Epoch) {
-    if let Some(inv) = &rt.invoker
-      && let Err(err) = inv.poll_secret_cdc().await
-    {
-      log::debug!("anydbd: worker secret cdc refresh failed: {err}");
+  async fn sync(rt: &WorkerdRuntime<B, O, F>, _cur_epoch: Epoch) -> usize {
+    let Some(inv) = &rt.invoker else {
+      return 0;
+    };
+    match inv.poll_secret_cdc().await {
+      Ok(changed) => changed,
+      Err(err) => {
+        log::debug!("anydbd: worker secret cdc refresh failed: {err}");
+        0
+      }
     }
   }
 }
@@ -217,6 +233,9 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       .remote_probe
       .then(|| Instant::now() + self.remote_refresh);
     let mut refresh = false;
+    let mut wake_refresh = false;
+    let mut pending_wake_refresh = false;
+    let mut last_idle_wake_at: Option<Instant> = None;
     let mut initial_secret_sync = true;
 
     loop {
@@ -225,7 +244,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       }
       if initial_secret_sync {
         initial_secret_sync = false;
-        cold_fut(|| M::sync(self, self.backend.epoch())).await;
+        let _ = cold_fut(|| M::sync(self, self.backend.epoch())).await;
       }
       while let Some(rx) = deploy_rx.as_mut() {
         let Ok(req) = rx.try_recv() else { break };
@@ -242,12 +261,21 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
         }
       }
       let now_ms = wall_ms();
+      let now = Instant::now();
       let cur_epoch = self.backend.epoch();
-      let periodic = scan_at.is_some_and(|at| Instant::now() >= at);
-      if periodic || refresh || cur_epoch != last_epoch {
+      let periodic = scan_at.is_some_and(|at| now >= at);
+      let wake_due = pending_wake_refresh
+        && last_idle_wake_at
+          .is_some_and(|at| now.saturating_duration_since(at) >= COMMIT_WAKE_COALESCE);
+      let did_wake_refresh = wake_refresh || wake_due;
+      let did_refresh = periodic || refresh || did_wake_refresh || cur_epoch != last_epoch;
+      let mut refresh_work = false;
+      if did_refresh {
         last_epoch = cur_epoch;
         refresh = false;
-        cold_fut(|| M::sync(self, cur_epoch)).await;
+        wake_refresh = false;
+        pending_wake_refresh = false;
+        refresh_work |= cold_fut(|| M::sync(self, cur_epoch)).await > 0;
         if let Some(cron) = &self.cron {
           cron.refresh_tenants();
           cron_dirty = true;
@@ -262,6 +290,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       {
         (cron_dirty, next_cron) = match cold_fut(|| cron.tick_at(now_ms, 16)).await {
           Ok(tk) => {
+            refresh_work |= tk.polled > 0 || tk.succeeded > 0;
             trig_dirty |= tk.succeeded > 0 && has_trig;
             cold_fut(|| cron.next_wake_ms()).await.map_or_else(
               |e| retry_due(e, now_ms, 1000),
@@ -280,12 +309,20 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
         && (trig_dirty || next_trig.is_some_and(|t| now_ms >= t))
       {
         (trig_dirty, next_trig) = match cold_fut(|| d.dispatch_once(now_ms, 16)).await {
-          Ok(ds) => cold_fut(|| d.next_due_ms()).await.map_or_else(
-            |e| retry_due(e, now_ms, 200),
-            |due| (ds.polled > 0 && due.is_some_and(|t| t <= now_ms), due),
-          ),
+          Ok(ds) => {
+            refresh_work |= ds.polled > 0;
+            cold_fut(|| d.next_due_ms()).await.map_or_else(
+              |e| retry_due(e, now_ms, 200),
+              |due| (ds.polled > 0 && due.is_some_and(|t| t <= now_ms), due),
+            )
+          }
           Err(e) => retry_due(e, now_ms, 200),
         };
+      }
+      if refresh_work {
+        last_idle_wake_at = None;
+      } else if did_wake_refresh {
+        last_idle_wake_at = Some(Instant::now());
       }
       if periodic {
         // Schedule after completion so a slow scan cannot create a busy loop.
@@ -294,12 +331,18 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       if cron_dirty || trig_dirty {
         continue;
       }
-      let wait_dur = next_wait(
-        next_trig,
-        next_cron,
-        wall_ms(),
-        scan_at.map(|at| at.saturating_duration_since(Instant::now())),
-      );
+      let now = Instant::now();
+      let scan_wait = scan_at.map(|at| at.saturating_duration_since(now));
+      let wake_wait = pending_wake_refresh
+        .then(|| {
+          last_idle_wake_at.map(|at| (at + COMMIT_WAKE_COALESCE).saturating_duration_since(now))
+        })
+        .flatten();
+      let extra_wait = match (scan_wait, wake_wait) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+      };
+      let wait_dur = next_wait(next_trig, next_cron, wall_ms(), extra_wait);
       let deploy_fut = async {
         match deploy_rx.as_mut() {
           Some(rx) => rx.recv().await,
@@ -331,7 +374,13 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
         }
         Either::Right(Either::Left(Either::Right(Err(_)))) => fetch_rx = None,
         Either::Right(Either::Right(Either::Left(()))) => {
-          refresh = true;
+          let coalescing = last_idle_wake_at
+            .is_some_and(|at| Instant::now().saturating_duration_since(at) < COMMIT_WAKE_COALESCE);
+          if coalescing {
+            pending_wake_refresh = true;
+          } else {
+            wake_refresh = true;
+          }
         }
         Either::Right(Either::Right(Either::Right(()))) => {}
       }

@@ -487,6 +487,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     let now_ms = self.try_current_now_ms()?;
     let window = self.window_for(shard, epoch, now_ms)?;
     let _op = window.op_lock.lock().await;
+    let _guard_write = window.guard_write_lock.lock().await;
     let cur_ms = self.try_current_now_ms()?;
     self.check_window_active(&window, cur_ms)?;
     if let Some(err) = window.guard_blocked_err("read guard") {

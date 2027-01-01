@@ -567,7 +567,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
         }
         continue;
       }
-      let _op = window.op_lock.lock().await;
+      let _guard_write = window.guard_write_lock.lock().await;
       if is_satisfied()? {
         return Ok(());
       }
@@ -618,7 +618,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
           Err(err)
         }
       };
-      drop(_op);
+      drop(_guard_write);
       drop(flight_guard);
       return result;
     }

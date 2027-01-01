@@ -13,7 +13,7 @@ use ihash::{HashMap, HashMapExt};
 use super::{
   ClusterTxnCoord, INTENT_RESOLVE_MAX_RETRY, IntentLockRef,
   read_scan::{
-    LOCK_BACKOFF_GUARD, LOCK_BACKOFF_POLICY, LOCK_BACKOFF_RETRY_MAX, backoff_key_locked,
+    LATEST, LOCK_BACKOFF_GUARD, LOCK_BACKOFF_POLICY, LOCK_BACKOFF_RETRY_MAX, backoff_key_locked,
   },
 };
 use crate::{
@@ -473,7 +473,7 @@ impl<
         pending.clear();
         break;
       }
-      if matches!(mode, BatchShardRead::Latest { .. }) {
+      if matches!(mode, BatchShardRead::Latest { read_ts, .. } if *read_ts == LATEST) {
         // Latest reads have no pinned read_ts; resend the whole chunk to avoid
         // mixing pre-lock and post-lock values from different snapshots.
         results.fill(None);

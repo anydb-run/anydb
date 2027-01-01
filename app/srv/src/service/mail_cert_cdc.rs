@@ -32,10 +32,9 @@ const CERT_CDC_BATCH_LIMIT: usize = 256;
 const CERT_SCAN_PAGE_LIMIT: usize = 256;
 const CERT_CDC_ERR_MIN: Duration = Duration::from_millis(50);
 const CERT_CDC_ERR_MAX: Duration = Duration::from_secs(5);
-const CERT_CDC_IDLE_MIN: Duration = Duration::from_millis(25);
-// Keep idle polling responsive enough for CDC hot-refresh callers; a 5s ceiling
-// outlives short readiness windows once a watcher has gone quiet.
-const CERT_CDC_IDLE_MAX: Duration = Duration::from_millis(500);
+const CERT_CDC_IDLE_MIN: Duration = Duration::from_millis(50);
+// Bound equal-jitter idle sleep to 0.5s..1.0s so quiet watchers stay well inside 5s READY_DEADLINE windows.
+const CERT_CDC_IDLE_MAX: Duration = Duration::from_secs(1);
 const CERT_CDC_CURSOR_AUX_TAG: u8 = b'c';
 const CERT_CDC_CURSOR_KEY_SUFFIX: &[u8] = b"mail_cert_cdc_cursor";
 const CERT_CDC_CURSOR_MAGIC: u32 = 1;

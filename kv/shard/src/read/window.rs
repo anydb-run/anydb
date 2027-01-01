@@ -34,6 +34,7 @@ pub(crate) struct ReadWindow {
   pub(super) roster_key: ObjKey,
   pub(super) scope: Box<str>,
   pub(super) op_lock: Mutex<()>,
+  pub(super) guard_write_lock: Mutex<()>,
   pub(super) publish_state: RefCell<GuardPublishState>,
   pub(super) roster_publish_state: RefCell<RosterPublishState>,
   pub(super) floor: Cell<HlcTs>,
@@ -255,6 +256,7 @@ impl ReadWindow {
       roster_key,
       scope,
       op_lock: Mutex::new(()),
+      guard_write_lock: Mutex::new(()),
       publish_state: RefCell::new(GuardPublishState::InFlight {
         phase: GuardWritePhase::Inherit,
       }),

@@ -196,6 +196,23 @@ impl<
     self.batch_get_latest_at(key_li, read_ts, budget).await
   }
 
+  /// Single-roundtrip unpinned snapshot batch read at `read_ts` across one or more shards.
+  ///
+  /// Each shard admits and pins `read_ts` locally for the duration of its RPC without
+  /// registering or releasing a cross-RPC reader lease.
+  pub async fn batch_get_unpinned_fast(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: HlcTs,
+    deadline: Option<DeadlineMs>,
+  ) -> Result<Vec<Option<Vec<u8>>>, KvRpcErr> {
+    let budget = self.client.call_budget(deadline)?;
+    if key_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    self.batch_get_latest_at(key_li, read_ts, budget).await
+  }
+
   /// Snapshot logical MVCC scan across shards at `read_ts`, resolving intents and returning `(pairs, has_more)`.
   pub async fn scan_page(
     &self,

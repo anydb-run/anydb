@@ -15,11 +15,11 @@ use crate::{CdcChangeBatch, CdcPipeline, Error, PipelineCfg, Result};
 /// Depth of the poller-to-consumer ready ring.
 const CDC_READY_CAP: usize = 4;
 /// Smallest idle backoff ceiling, in microseconds.
-const IDLE_BACKOFF_MIN_US: u64 = 2_000;
+const IDLE_BACKOFF_MIN_US: u64 = 50_000;
 /// Largest idle backoff ceiling, in microseconds.
-const IDLE_BACKOFF_MAX_US: u64 = 500_000;
+const IDLE_BACKOFF_MAX_US: u64 = 1_500_000;
 /// Idle polls that yield instead of sleeping before the backoff takes over.
-const IDLE_YIELD_POLLS: u32 = 2;
+const IDLE_YIELD_POLLS: u32 = 1;
 
 /// One result produced by the background poller.
 type CdcReady = Result<CdcChangeBatch>;
@@ -171,7 +171,7 @@ impl CdcFeedSpi for BackgroundCdcFeed {
 /// Waits one idle `ReadyOnly` pause between empty polls.
 ///
 /// The first `IDLE_YIELD_POLLS` idle polls yield so a freshly drained feed still
-/// catches a burst immediately; later polls sleep for a fully jittered
+/// catches a burst immediately; later polls sleep for an equal-jittered
 /// exponential delay. Only cancellation ends the pause early: a consumer that
 /// keeps calling `next()` must not shortcut the sleep, otherwise an advancing
 /// watermark turns the idle poller back into a spin loop that floods every
@@ -182,7 +182,7 @@ async fn idle_wait(streak: u32, backoff: &mut BackoffState, token: &AbortToken) 
   let paused = if streak < IDLE_YIELD_POLLS {
     select(yield_now(), token.aborted()).await
   } else {
-    select(sleep(backoff.next_delay()), token.aborted()).await
+    select(sleep(backoff.next_equal_jitter()), token.aborted()).await
   };
   matches!(paused, Either::Left(()))
 }

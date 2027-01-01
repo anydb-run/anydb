@@ -149,6 +149,15 @@ pub trait KvStore {
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>>;
 
+  /// Single-roundtrip unpinned batch read across one or more shards without a cross-RPC lease.
+  fn batch_get_unpinned_fast(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
+    self.batch_get(key_li, None, deadline)
+  }
+
   /// Bounded forward or reverse range scan at `read_ts`.
   fn scan(
     &self,
