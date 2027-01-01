@@ -106,6 +106,7 @@ mod pg_storage {
     fs,
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
+    panic::resume_unwind,
     path::Path,
     rc::Rc,
     thread::{Builder as ThreadBuilder, JoinHandle, sleep},
@@ -328,7 +329,7 @@ mod pg_storage {
       .spawn(f)
       .expect("spawn 8 MiB test thread");
     if let Err(payload) = handle.join() {
-      std::panic::resume_unwind(payload);
+      resume_unwind(payload);
     }
   }
 
