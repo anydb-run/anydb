@@ -523,27 +523,27 @@ pub fn token_new(option: &TokenCreateOption<'_>) -> String {
     vec![
       principal_id.to_string(),
       quote_literal(label),
-      engine_mask.to_string(),
-      cap_mask.to_string(),
+      mask_i64_literal(engine_mask),
+      mask_i64_literal(cap_mask),
       optional_u64(resource_id),
       optional_u64(expires_ms),
     ]
   } else if resource_id.is_some() || expires_ms.is_some() {
     vec![
       quote_literal(label),
-      engine_mask.to_string(),
-      cap_mask.to_string(),
+      mask_i64_literal(engine_mask),
+      mask_i64_literal(cap_mask),
       optional_u64(resource_id),
       optional_u64(expires_ms),
     ]
   } else if option.engine_mask.is_some() {
     vec![
       quote_literal(label),
-      engine_mask.to_string(),
-      cap_mask.to_string(),
+      mask_i64_literal(engine_mask),
+      mask_i64_literal(cap_mask),
     ]
   } else if option.cap_mask.is_some() {
-    vec![quote_literal(label), cap_mask.to_string()]
+    vec![quote_literal(label), mask_i64_literal(cap_mask)]
   } else if option.label.is_some() {
     vec![quote_literal(label)]
   } else {
@@ -570,6 +570,24 @@ fn optional_u64(value: Option<u64>) -> String {
     Some(value) => value.to_string(),
     None => String::from("NULL"),
   }
+}
+
+/// Formats a 64-bit bitmask as a signed SQL `bigint` expression without losing bit 63.
+///
+/// Negative signed bit patterns (such as `CAP_TENANT_ADMIN = 1 << 63` or
+/// `u64::MAX`) parenthesize the unary minus before `::bigint` because PG's `::`
+/// binds tighter than `-`, preventing `-9223372036854775808::bigint` overflow.
+fn mask_i64_literal(value: u64) -> String {
+  let signed = value as i64;
+  let mut out = String::new();
+  if signed >= 0 {
+    push_i64(&mut out, signed);
+  } else {
+    out.push('(');
+    push_i64(&mut out, signed);
+    out.push_str(")::bigint");
+  }
+  out
 }
 
 /// Maps one `--reset` value to an option name.
