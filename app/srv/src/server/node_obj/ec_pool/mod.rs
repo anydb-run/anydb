@@ -31,8 +31,8 @@ use hio::PlatDriver;
 use hio_exec::{Either, select, timeout};
 use hio_rpc::PathMeta;
 use ihash::{HashSet, HashSetExt};
-pub(super) use layout::{fresh_group, peer_host_groups};
 pub use layout::{EcPoolLayout, decode_ec_pool_layout, sort_peer_addr_li};
+pub(super) use layout::{PeerHostGroup, fresh_group, peer_host_groups};
 use layout::{SlotStore, build_initial_ec_sets, encode_ec_layout, restore_ec_sets};
 pub(super) use open::{EcPoolOpenSpec, cold_start_backoff, open_persisted_ec_pool};
 #[cfg(any(
@@ -224,9 +224,11 @@ pub(in super::super) async fn connect_and_describe_peer_multi(
   Rc<ObjPeerConn<PlatDriver, PeerObjRpcConn>>,
   DescribeDrivesResp,
 )> {
-  let primary_addr = *addrs
-    .first()
-    .ok_or_else(|| Error::Invalid(String::from("obj peer connect requires at least one address")))?;
+  let primary_addr = *addrs.first().ok_or_else(|| {
+    Error::Invalid(String::from(
+      "obj peer connect requires at least one address",
+    ))
+  })?;
   let mut paths: Vec<PathMeta> = addrs
     .iter()
     .find_map(|&addr| {

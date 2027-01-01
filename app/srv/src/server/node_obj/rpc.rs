@@ -86,7 +86,11 @@ use crate::{
 };
 
 pub(super) mod wait;
-use wait::{attempt_timeout, sleep_stop};
+pub(super) use wait::peer_handshake_timeout;
+use wait::{
+  CROSS_NODE_PEER_HANDSHAKE_TIMEOUT, LOOPBACK_PEER_HANDSHAKE_TIMEOUT, OBJ_POOL_RPC_TIMEOUT,
+  attempt_timeout, finish_timed, sleep_stop,
+};
 
 #[cfg(feature = "quic-mtls")]
 pub type PeerObjRpcConn = PeerRpcConn<PlatDriver>;
@@ -244,9 +248,6 @@ pub(super) async fn teardown_listeners(stop: &Shutdown, handle_li: Vec<ListenerH
   yield_now().await;
 }
 
-const LOOPBACK_PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1_500);
-const CROSS_NODE_PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(3_500);
-const OBJ_POOL_RPC_TIMEOUT: Duration = Duration::from_secs(45);
 /// QUIC stream concurrency limit aligned with `ServerLimits::with_max_inflight_streams(4096)`.
 const OBJ_RPC_MAX_STREAMS: u64 = 4096;
 
@@ -276,29 +277,6 @@ pub(super) fn with_obj_rpc_streams(mut transport: PeerTransportCfg) -> PeerTrans
 ))]
 fn obj_plain_cfg(core_idx: usize) -> PlainCfg {
   plain_cfg(core_idx).with_max_streams_bidi(OBJ_RPC_MAX_STREAMS)
-}
-
-pub(super) fn peer_handshake_timeout(addr: SocketAddr) -> Duration {
-  if addr.ip().is_loopback() {
-    LOOPBACK_PEER_HANDSHAKE_TIMEOUT
-  } else {
-    CROSS_NODE_PEER_HANDSHAKE_TIMEOUT
-  }
-}
-
-async fn finish_timed<Fut, E>(cap: Option<Duration>, fut: Fut) -> CoreResult<PeerObjRpcConn, String>
-where
-  Fut: Future<Output = CoreResult<PeerObjRpcConn, E>>,
-  E: Display,
-{
-  match cap {
-    Some(c) if c.is_zero() => Err(String::from("connect attempt timeout")),
-    Some(c) => timeout(c, fut).await.map_or_else(
-      |_| Err(String::from("connect attempt timeout")),
-      |r| r.map_err(|e| e.to_string()),
-    ),
-    None => fut.await.map_err(|e| e.to_string()),
-  }
 }
 
 enum ObjDialState {
@@ -360,13 +338,24 @@ impl ObjDialState {
           "NetClass::Public peer endpoints require the `quic-mtls` feature",
         )));
       }
-      Ok(Self::Plain { core_idx, handshake_timeout, v4: None, v6: None })
+      Ok(Self::Plain {
+        core_idx,
+        handshake_timeout,
+        v4: None,
+        v6: None,
+      })
     }
   }
 
   #[cfg(not(feature = "quic-mtls"))]
   fn ensure_endpoints(&mut self, paths: &[PathMeta]) -> Result<()> {
-    if let Self::Plain { core_idx, handshake_timeout, v4, v6 } = self {
+    if let Self::Plain {
+      core_idx,
+      handshake_timeout,
+      v4,
+      v6,
+    } = self
+    {
       for meta in paths {
         ec_pool_endpoint_for(meta.addr, *core_idx, *handshake_timeout, v4, v6)?;
       }
@@ -445,12 +434,11 @@ impl ObjDialState {
       }
       Poll::Pending
     });
-    if let Some(s) = stop
-      && matches!(select(s.wait(), race).await, Either::Left(()))
-    {
-      return Err(Error::Stopped);
-    }
-    if stop.is_none() {
+    if let Some(s) = stop {
+      if matches!(select(s.wait(), race).await, Either::Left(())) {
+        return Err(Error::Stopped);
+      }
+    } else {
       race.await;
     }
     let conns: Vec<(PathMeta, PeerObjRpcConn)> = paths
@@ -486,7 +474,11 @@ impl ObjDialState {
         let first = conns
           .first()
           .ok_or_else(|| Error::Server(String::from("obj client connection missing")))?;
-        let (ep, alt) = if first.0.addr.is_ipv6() { (v6.take(), v4.take()) } else { (v4.take(), v6.take()) };
+        let (ep, alt) = if first.0.addr.is_ipv6() {
+          (v6.take(), v4.take())
+        } else {
+          (v4.take(), v6.take())
+        };
         let ep = ep.ok_or_else(|| Error::Server(String::from("obj client endpoint missing")))?;
         let mut conn = ObjPeerConn::with_bulk_conns(ep, conns).map_err(|e| srv_err(&ctx, e))?;
         if let Some(alt_ep) = alt {
@@ -520,24 +512,25 @@ pub(super) fn cap_bulk_paths_by_family(paths: Vec<PathMeta>) -> Vec<PathMeta> {
   if deduped.len() <= MAX_PATHS {
     return deduped;
   }
-  let (v4, v6): (Vec<PathMeta>, Vec<PathMeta>) = deduped.into_iter().partition(|m| m.addr.is_ipv4());
-    let (mut i4, mut i6) = (v4.into_iter(), v6.into_iter());
-    let mut out = Vec::with_capacity(MAX_PATHS);
-    while out.len() < MAX_PATHS {
-      let pushed4 = i4.next().is_some_and(|m| {
+  let (v4, v6): (Vec<PathMeta>, Vec<PathMeta>) =
+    deduped.into_iter().partition(|m| m.addr.is_ipv4());
+  let (mut i4, mut i6) = (v4.into_iter(), v6.into_iter());
+  let mut out = Vec::with_capacity(MAX_PATHS);
+  while out.len() < MAX_PATHS {
+    let pushed4 = i4.next().is_some_and(|m| {
+      out.push(m);
+      true
+    });
+    let pushed6 = out.len() < MAX_PATHS
+      && i6.next().is_some_and(|m| {
         out.push(m);
         true
       });
-      let pushed6 = out.len() < MAX_PATHS
-        && i6.next().is_some_and(|m| {
-          out.push(m);
-          true
-        });
-      if !pushed4 && !pushed6 {
-        break;
-      }
+    if !pushed4 && !pushed6 {
+      break;
     }
-    out
+  }
+  out
 }
 
 /// Connects one peer object RPC handle over up to `MAX_PATHS` bulk paths.
@@ -554,7 +547,11 @@ pub(super) async fn connect_peer_obj_rpc_paths(
   );
   let primary_addr = bulk_paths
     .first()
-    .ok_or_else(|| Error::Invalid(String::from("obj peer connect requires at least one BULK path")))?
+    .ok_or_else(|| {
+      Error::Invalid(String::from(
+        "obj peer connect requires at least one BULK path",
+      ))
+    })?
     .addr;
   let mut dial = ObjDialState::new(
     &bulk_paths,
@@ -562,7 +559,7 @@ pub(super) async fn connect_peer_obj_rpc_paths(
     spec.peer_mtls,
     spec.handshake_timeout,
   )?;
-  let mut last_err = String::from("connect attempt timeout");
+  let mut last_err;
   loop {
     let cap = spec.deadline.map(|dl| {
       let now = Instant::now();
@@ -579,7 +576,9 @@ pub(super) async fn connect_peer_obj_rpc_paths(
     };
     if sleep_stop(
       spec.stop,
-      spec.retry_pause.min(dl.saturating_duration_since(Instant::now())),
+      spec
+        .retry_pause
+        .min(dl.saturating_duration_since(Instant::now())),
     )
     .await
     {
@@ -654,8 +653,7 @@ pub(super) async fn connect_and_describe_peer(
   Rc<ObjPeerConn<PlatDriver, PeerObjRpcConn>>,
   DescribeDrivesResp,
 )> {
-  super::ec_pool::connect_and_describe_peer_multi(&[addr], core_idx, sec, &[], stop, deadline)
-    .await
+  super::ec_pool::connect_and_describe_peer_multi(&[addr], core_idx, sec, &[], stop, deadline).await
 }
 
 /// Connects the local EC pool client on one or more peer listen addresses.
@@ -687,8 +685,12 @@ pub(super) async fn connect_local_ec_pool_client_li(
         retry_pause: Duration::from_millis(10),
       })
       .await
-      .map(|c| Rc::new(PeerObjClient::remote_conn_pool_reconnect(c, OBJ_POOL_RPC_TIMEOUT)))
-      {
+      .map(|c| {
+        Rc::new(PeerObjClient::remote_conn_pool_reconnect(
+          c,
+          OBJ_POOL_RPC_TIMEOUT,
+        ))
+      }) {
         Ok(cli) if !wait_pool_ready => return Ok(wrap_remote_obj_store(cli)),
         Ok(cli) => Some(cli),
         Err(err @ Error::Invalid(_)) => return Err(err),

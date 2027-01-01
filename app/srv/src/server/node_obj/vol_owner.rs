@@ -1,7 +1,7 @@
 //! EC volume ownership stamps and pre-open read-only EC marker inspection.
 
 use core::time::Duration;
-use std::{net::SocketAddr, path::PathBuf, rc::Rc, time::Instant};
+use std::{path::PathBuf, rc::Rc, time::Instant};
 
 use anydb_net::Shutdown;
 use anydb_obj_disk::{DiskCfg, DiskObjStore, InspectedVolKeys, PreparedRawVolumes};

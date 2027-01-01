@@ -9,7 +9,10 @@ use anydb_spi_type::{NodeEndpointSet, NodeId, PlaneMask, SetId, offset_peer_addr
 use crc32c_simd::{TAG_TRAILER_LEN, seal_tagged_frame, verify_tagged_frame};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::super::POOL_LAYOUT_KEY;
+use super::{
+  super::POOL_LAYOUT_KEY,
+  replicas::{find_peer_endpoint_set, mapped_bulk_endpoint_set},
+};
 use crate::{
   config::DaemonCfg,
   error::{Error, Result},
@@ -279,11 +282,11 @@ pub(super) fn restore_ec_sets(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PeerHostGroup {
-  pub(super) node_id: Option<NodeId>,
-  pub(super) is_self: bool,
-  pub(super) addrs: Vec<SocketAddr>,
-  pub(super) primary: SocketAddr,
+pub(in super::super) struct PeerHostGroup {
+  pub(in super::super) node_id: Option<NodeId>,
+  pub(in super::super) is_self: bool,
+  pub(in super::super) addrs: Vec<SocketAddr>,
+  pub(in super::super) primary: SocketAddr,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -344,7 +347,7 @@ pub fn sort_peer_addr_li(addr_li: &mut Vec<SocketAddr>) {
 
 /// Groups flat `obj_peer_li` addresses into logical hosts using `self_obj_addr_set`,
 /// `peer_sets`, and static `consensus_peer_li` hints, falling back to singleton groups.
-pub(super) fn peer_host_groups(
+pub(in super::super) fn peer_host_groups(
   cfg: &DaemonCfg,
   peer_sets: &[(NodeId, NodeEndpointSet)],
 ) -> Vec<PeerHostGroup> {
@@ -373,8 +376,7 @@ pub(super) fn peer_host_groups(
   for addr in all_addrs {
     let (key, node_id, is_self) = if self_addrs.contains(&addr) {
       (HostGroupKey::SelfHost, self_node_id, true)
-    } else if let Some((nid, _)) = super::replicas::find_peer_endpoint_set(peer_sets, "", Some(addr))
-    {
+    } else if let Some((nid, _)) = find_peer_endpoint_set(peer_sets, "", Some(addr)) {
       if self_node_id == Some(nid) {
         (HostGroupKey::SelfHost, self_node_id, true)
       } else {
@@ -428,11 +430,7 @@ pub(super) fn peer_addresses(cfg: &DaemonCfg) -> Vec<SocketAddr> {
     .collect()
 }
 
-pub(super) fn fresh_group_from_groups(
-  groups: &[PeerHostGroup],
-  ec_k: u8,
-  ec_m: u8,
-) -> FreshGroup {
+pub(super) fn fresh_group_from_groups(groups: &[PeerHostGroup], ec_k: u8, ec_m: u8) -> FreshGroup {
   FreshGroup {
     ec_k,
     ec_m,
@@ -451,7 +449,9 @@ pub(super) fn find_static_host_group<'a>(
 ) -> Option<&'a PeerHostGroup> {
   if !node_id.is_empty()
     && let Ok(raw_id) = node_id.parse::<u64>()
-    && let Some(g) = groups.iter().find(|g| g.node_id == Some(NodeId::new(raw_id)))
+    && let Some(g) = groups
+      .iter()
+      .find(|g| g.node_id == Some(NodeId::new(raw_id)))
   {
     return Some(g);
   }
@@ -467,8 +467,8 @@ pub(super) fn collect_offline_peer_addrs(
   for g in groups.iter().filter(|g| !g.is_self) {
     let mut group_addrs = g.addrs.clone();
     let nid_s = g.node_id.map_or_else(String::new, |id| id.0.to_string());
-    if let Some((_, set)) = super::replicas::find_peer_endpoint_set(peer_sets, &nid_s, Some(g.primary))
-      && let Some(bulk) = super::replicas::mapped_bulk_endpoint_set(set, Some(g.primary))
+    if let Some((_, set)) = find_peer_endpoint_set(peer_sets, &nid_s, Some(g.primary))
+      && let Some(bulk) = mapped_bulk_endpoint_set(set, Some(g.primary))
     {
       for ep in bulk.iter() {
         if !group_addrs.contains(&ep.addr) {
