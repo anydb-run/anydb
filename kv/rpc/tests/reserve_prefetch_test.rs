@@ -166,6 +166,10 @@ impl Drop for Rig {
 }
 
 async fn setup_rig(tag: &str) -> TestResult<Rig> {
+  setup_rig_with_shards(tag, 1).await
+}
+
+async fn setup_rig_with_shards(tag: &str, shard_cnt: u32) -> TestResult<Rig> {
   let dir = TempDir(next_test_dir(tag));
   let now = Rc::new(Cell::new(10_000));
   let clock = Rc::new(HlcClock::new(SharedWallClock(Rc::clone(&now)), 500)?);
@@ -230,7 +234,7 @@ async fn setup_rig(tag: &str) -> TestResult<Rig> {
 
   let store1 = ShardKvStore::with_clock(Rc::clone(&mgr1), Rc::clone(&clock), Rc::clone(&now));
   let client = Rc::new(KvRpcClient::new(
-    ClusterRouter::new(NodeId(1), 2, topo)?,
+    ClusterRouter::new(NodeId(1), shard_cnt, topo)?,
     store1,
     Duration::from_secs(2),
     1,
@@ -504,7 +508,7 @@ async fn prepare_snapshot_guard_prefetches_ceiling_in_background() -> TestResult
 
 #[hio::test]
 async fn batch_get_unpinned_fast_reads_multi_shard_snapshot_without_lease() -> TestResult {
-  let rig = setup_rig("unpinned-fast-batch").await?;
+  let rig = setup_rig_with_shards("unpinned-fast-batch", 2).await?;
   let find_key = |shard: ShardId| -> TestResult<Vec<u8>> {
     for i in 0..256_u32 {
       let key = format!("uf:{i:03}").into_bytes();
