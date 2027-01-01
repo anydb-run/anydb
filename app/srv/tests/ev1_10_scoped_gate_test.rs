@@ -362,7 +362,7 @@ fn ev1_10_sql_binding_blocks_frozen_and_masked_tenant() {
     assert!(frozen_err.to_string().contains("blocked"));
 
     // Tenant whose EngineMask omits EngineId::PG also fails closed via both host and direct binding.
-    let s3_only_mask = EngineMask::one(EngineId::S3).expect("s3 mask").bits();
+    let s3_only_mask = EngineMask::one(EngineId::S3).expect("s3 mask").raw();
     plane
       .mutate_tenant(TenantId::ROOT, tid, |meta| {
         meta.suspended = false;
