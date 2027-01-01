@@ -323,7 +323,7 @@ where
       let worker_handle = try_spawn_local_in(
         BACKGROUND_GROUP,
         cold_pin(move || async move {
-          cold_pin(move || {
+          cold_pin(|| {
             worker_runtime.run_with_secret_cdc_and_fetch(
               worker_stop,
               deploy_rx,
