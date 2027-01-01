@@ -424,6 +424,7 @@ pub(super) async fn drive_sql_worker(
         let commit_wake = engine.backend.commit_wake();
         let backup_root = runtime_backup_root_from_env()?;
 
+        let stat_li = Rc::clone(boot.stat_li());
         let worker_res = cold_pin(move || {
           serve_worker_with_gate(
             WorkerCtx {
@@ -438,7 +439,7 @@ pub(super) async fn drive_sql_worker(
               scope: Rc::clone(&scope),
               notify: true,
               stop: stop.clone(),
-              stat_li: Rc::clone(boot.stat_li()),
+              stat_li,
               inv: Some(inv),
               auth_inval_rx,
               peer_db,
