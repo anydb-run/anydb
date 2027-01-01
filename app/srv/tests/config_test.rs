@@ -13,8 +13,29 @@ use anydb_srv::{
 use clap_args::clap::{ArgMatches, Command};
 use hio_conn::TlsMode;
 
+#[cfg(feature = "quic-mtls")]
 #[path = "config_test/ul1_44.rs"]
 mod ul1_44;
+
+#[cfg(not(feature = "quic-mtls"))]
+#[test]
+fn ul1_44_fixtures_require_quic_mtls_when_peer_mtls_is_configured() {
+  for fixture in ["witness", "non_voter"] {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+      .join("tests/fixtures/ul1_44")
+      .join(fixture);
+    let err = config::load_conf_dir(&matches(&[
+      "anydbd",
+      "--conf-dir",
+      dir.to_str().expect("fixture path"),
+    ]))
+    .expect_err("peer mTLS fixture must fail closed without quic-mtls");
+    assert!(
+      matches!(&err, SrvError::Invalid(msg) if msg.contains("quic-mtls")),
+      "{fixture}: {err}"
+    );
+  }
+}
 
 fn matches(arg_li: &[&str]) -> ArgMatches {
   configure_cmd(Command::new("anydbd"))

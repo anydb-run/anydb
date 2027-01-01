@@ -275,7 +275,7 @@ fn member_for(node_id: u64) -> CoverageMember {
 fn mock_kv(name: &str) -> TestResult<(MockKvCluster, u32, ScopedMemKvStore)> {
   let cluster = MockKvCluster::new();
   cluster.store().set_clock(HlcTs::new(WALL_NOW_MS, 0));
-  let codec = cluster.codec(name)?;
+  let codec = cluster.register_keyspace(name)?;
   let ks = codec.id().get();
   let kv = cluster.scoped(codec);
   Ok((cluster, ks, kv))

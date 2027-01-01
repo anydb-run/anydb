@@ -3,12 +3,16 @@
 #![cfg(all(feature = "role-obj", feature = "role-kv"))]
 #![recursion_limit = "256"]
 
-use core::cell::{Cell, OnceCell};
+use core::{
+  cell::{Cell, OnceCell},
+  future::Future,
+};
 use std::{
   collections::BTreeMap,
   env,
   error::Error,
   fs,
+  net::{IpAddr, Ipv4Addr, SocketAddr},
   path::{Path, PathBuf},
   process,
   rc::Rc,
@@ -25,19 +29,26 @@ use anydb_kv_shard::{
   CoverageMember, CoverageRoster, HotCfg, LeaseAuthority, RemoteLeaseClient, ShardAuthView,
   ShardMgr,
 };
+use anydb_mock_obj::MemObjStore;
 use anydb_net::Shutdown;
-use anydb_obj_disk::{DiskCfg, DiskObjStore};
+use anydb_obj_server::{ObjPeerConn, ObjRpcServer, PeerObjClient};
 use anydb_spi_cluster::{DriverErr, DriverResult, LeaseGrant, LeaseSpi};
-use anydb_spi_obj::MAX_SMALL_OBJ_BYTE;
+use anydb_spi_obj::{
+  DeleteCond, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjErr, ObjKey, ObjMeta,
+  ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, ReadPage, ReadPageReq, StreamGetReq,
+  StreamPutInit,
+};
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 use anydb_srv::server::{
   kv_adapter::RemoteKvStore,
   node_kv::{KvNodeMesh, LeaseRenewArgs, NodeCoreKvDispatch, NodeShardMgr, spawn_lease_renew_loop},
-  obj_adapter::{LocalDiskObj, NodeObjStore},
+  obj_adapter::NodeObjStore,
 };
-use hio::{Runtime, current_driver};
+use hio::{JoinHandle, Runtime, current_driver, current_net_core, spawn_local};
 use hio_cache::{HybridCfg, RegionCfg};
 use hio_exec::sleep;
+use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
+use hio_rpc::RpcClient;
 use hio_sync::Notify;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -181,11 +192,106 @@ impl LeaseAuthority for TestLeaseAuthority {
   }
 }
 
-async fn make_shard_mgr(dir: &Path, clock_ms: Rc<Cell<u64>>) -> TestResult<NodeShardMgr> {
-  let disk = DiskObjStore::open(DiskCfg::new(dir.join("obj")))
-    .await
-    .map_err(|err| format!("open disk obj failed: {err}"))?;
-  let obj_store = NodeObjStore::Local(LocalDiskObj::new(disk), None);
+#[derive(Clone)]
+struct FaultWalObjStore {
+  inner: MemObjStore,
+  fail_next_wal: Rc<Cell<bool>>,
+}
+
+impl ObjStore for FaultWalObjStore {
+  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    if key.as_str().contains("/wal/") && self.fail_next_wal.replace(false) {
+      return Err(ObjErr::Backend("injected WAL upload failure".into()));
+    }
+    self.inner.put(key, data, cond).await
+  }
+
+  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    self.inner.get(key).await
+  }
+
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self.inner.range_read(key, range).await
+  }
+
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.inner.head(key).await
+  }
+
+  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    self.inner.delete(key, cond).await
+  }
+
+  async fn read_page(&self, req: ReadPageReq<'_>) -> ObjResult<ReadPage> {
+    self.inner.read_page(req).await
+  }
+
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    self.inner.list_page(req).await
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self.inner.fence_epoch(scope, epoch).await
+  }
+}
+
+impl ObjStreamStore for FaultWalObjStore {
+  type PinnedFile = <MemObjStore as ObjStreamStore>::PinnedFile;
+
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    self.inner.put_stream(init, next_chunk).await
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    self.inner.get_stream(req, on_chunk).await
+  }
+}
+
+async fn make_shard_mgr(
+  dir: &Path,
+  clock_ms: Rc<Cell<u64>>,
+  fail_next_wal: Rc<Cell<bool>>,
+) -> TestResult<(NodeShardMgr, JoinHandle<()>)> {
+  let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+  let srv_ep = PlainEndpoint::bind(
+    current_net_core(),
+    loopback,
+    PlainCfg::new(DcidRoute::new(0, 0)).with_mode(PlainMode::Crc32c),
+  )?;
+  let addr = srv_ep.local_addr()?;
+  let srv = ObjRpcServer::new(
+    srv_ep,
+    FaultWalObjStore {
+      inner: MemObjStore::new(),
+      fail_next_wal,
+    },
+  );
+  let srv_task = spawn_local(async move {
+    let _ = srv.serve().await;
+  });
+  let cli_ep = Rc::new(PlainEndpoint::bind(
+    current_net_core(),
+    loopback,
+    PlainCfg::new(DcidRoute::new(0, 1)).with_mode(PlainMode::Crc32c),
+  )?);
+  let conn = cli_ep.connect(addr).await?;
+  let peer_conn = Rc::new(ObjPeerConn::new(
+    Rc::clone(&cli_ep),
+    addr,
+    RpcClient::new(conn),
+  ));
+  let obj_store = NodeObjStore::Remote(Rc::new(PeerObjClient::remote_pool_reconnect(
+    peer_conn,
+    Duration::from_secs(5),
+  )));
   let mut region_cfg = RegionCfg::new(dir.join("cache"), 4, 4 * 1024 * 1024);
   region_cfg.direct = false;
   region_cfg.fixed_buf_slots = 16;
@@ -199,7 +305,7 @@ async fn make_shard_mgr(dir: &Path, clock_ms: Rc<Cell<u64>>) -> TestResult<NodeS
   );
   let mgr = ShardMgr::new(SPI_NODE, LEASE_TTL_MS, obj_store, cache, HotCfg::default())?
     .with_clock_ms(clock_ms);
-  Ok(Rc::new(mgr))
+  Ok((Rc::new(mgr), srv_task))
 }
 
 fn coverage_member() -> CoverageMember {
@@ -218,32 +324,16 @@ fn wire_member() -> KvCoverageMember {
   }
 }
 
-fn incompressible_bytes(len: usize, seed: u64) -> Vec<u8> {
-  // SplitMix64 output avoids Lz4Fast shrinking the WAL frame below MAX_SMALL_OBJ_BYTE.
-  let mut state = seed;
-  let mut out = Vec::with_capacity(len.saturating_add(7));
-  while out.len() < len {
-    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^= z >> 31;
-    out.extend_from_slice(&z.to_le_bytes());
-  }
-  out.truncate(len);
-  out
-}
-
-/// Writes one oversized registered batch so the WAL object exceeds the small-object limit.
-///
-/// The upload is rejected, the oversized batch keeps no retry segment, and the commit
-/// timestamp floor blocks every snapshot read until a fenced reopen clears it.
-async fn poison_with_oversized_commit(mgr: &NodeShardMgr, ts_ms: u64) -> TestResult {
+/// Writes one compressible batch whose uncompressed weight exceeds `MAX_SMALL_OBJ_BYTE` and
+/// fails the WAL RPC upload after launch, leaving no retry segment until fenced reopen.
+async fn poison_with_oversized_commit(
+  mgr: &NodeShardMgr,
+  fail_next_wal: &Rc<Cell<bool>>,
+  ts_ms: u64,
+) -> TestResult {
   let engine = mgr.engine_live(SHARD)?;
-  let oversized_val = incompressible_bytes(
-    MAX_SMALL_OBJ_BYTE.saturating_add(4096),
-    0x4756_3336_305f_3031 ^ ts_ms,
-  );
+  let oversized_val = vec![7_u8; MAX_SMALL_OBJ_BYTE.saturating_add(4096)];
+  fail_next_wal.set(true);
   let res = engine
     .write_registered_sync(
       vec![WalOp::put(b"gv3_60".to_vec(), oversized_val)],
@@ -251,6 +341,7 @@ async fn poison_with_oversized_commit(mgr: &NodeShardMgr, ts_ms: u64) -> TestRes
       Vec::new(),
     )
     .await;
+  fail_next_wal.set(false);
   assert!(res.is_err(), "oversized WAL object must be rejected");
   assert!(mgr.shard_needs_fenced_reopen(SHARD));
   Ok(())
@@ -319,7 +410,9 @@ fn gv3_60_uncertain_commit_self_heals_through_fenced_reopen() -> TestResult {
     let topo_h = mesh.topo().spawn_actor(&stop)?;
     let mesh_h = mesh.spawn_mesh_actor(&stop)?;
     let clock = Rc::new(Cell::new(CLOCK_MS));
-    let mgr = make_shard_mgr(&dir, Rc::clone(&clock)).await?;
+    let fail_next_wal = Rc::new(Cell::new(false));
+    let (mgr, obj_srv_task) =
+      make_shard_mgr(&dir, Rc::clone(&clock), Rc::clone(&fail_next_wal)).await?;
     let authority = TestLeaseAuthority::new(Rc::clone(&clock));
     let mut client = RemoteLeaseClient::new(Rc::clone(&mgr), authority);
     let grant = client.acquire(SHARD).await?;
@@ -370,7 +463,7 @@ fn gv3_60_uncertain_commit_self_heals_through_fenced_reopen() -> TestResult {
     assert!(!first.found);
 
     // 2. An oversized commit poisons the floor: the same snapshot read fails with KeyLocked.
-    poison_with_oversized_commit(&mgr, 2_000).await?;
+    poison_with_oversized_commit(&mgr, &fail_next_wal, 2_000).await?;
     let lease = register_reader(&dispatch, grant.epoch, 2).await?;
     let blocked = dispatch
       .txn_get_leased(
@@ -406,7 +499,7 @@ fn gv3_60_uncertain_commit_self_heals_through_fenced_reopen() -> TestResult {
     assert!(!healed.found);
 
     // 4. The renewal inspection is the fallback wakeup when no request observes the failure.
-    poison_with_oversized_commit(&mgr, 2_500).await?;
+    poison_with_oversized_commit(&mgr, &fail_next_wal, 2_500).await?;
     wait_for_epoch(&mgr, Epoch(3)).await?;
     assert!(!mgr.shard_needs_fenced_reopen(SHARD));
     let lease = register_reader(&dispatch, Epoch(3), 4).await?;
@@ -430,6 +523,7 @@ fn gv3_60_uncertain_commit_self_heals_through_fenced_reopen() -> TestResult {
     );
 
     stop.trigger();
+    obj_srv_task.abort();
     let _ = lease_h.await;
     let _ = topo_h.await;
     let _ = mesh_h.await;

@@ -177,14 +177,6 @@ fn uds_roundtrip_wait(
   Ok((challenge, resp))
 }
 
-#[cfg(any(
-  feature = "role-sql",
-  feature = "role-s3",
-  feature = "role-worker",
-  feature = "role-cron",
-  feature = "dns",
-  feature = "mail_send"
-))]
 fn wait_uds_challenge_only(sock: &Path, handle: &JoinHandle<SrvResult<()>>) -> TestResult {
   let mut conn = None;
   for _ in 0..400 {
@@ -225,28 +217,11 @@ fn gv1_46_kv_gate_initialized_admin_uds_joins_and_unlinks_socket_on_stop() -> Te
     .stack_size(8 * 1024 * 1024)
     .spawn(move || run_generic_topology_until_unpinned(cfg, stop_rx))?;
 
-  #[cfg(any(
-    feature = "role-sql",
-    feature = "role-s3",
-    feature = "role-worker",
-    feature = "role-cron",
-    feature = "dns",
-    feature = "mail_send"
-  ))]
   let req = AdminUdsRequest::Init {
     admin_user: String::from("admin"),
     password: String::from("Gv146Passw0rd!"),
     engine_mask: u64::MAX,
   };
-  #[cfg(not(any(
-    feature = "role-sql",
-    feature = "role-s3",
-    feature = "role-worker",
-    feature = "role-cron",
-    feature = "dns",
-    feature = "mail_send"
-  )))]
-  let req = AdminUdsRequest::CacheStats;
 
   let (challenge, resp) = uds_roundtrip_wait(&sock, &req, &handle)?;
   assert_ne!(challenge.nonce, [0u8; ADMIN_CHALLENGE_NONCE_LEN]);
@@ -264,14 +239,6 @@ fn gv1_46_kv_gate_initialized_admin_uds_joins_and_unlinks_socket_on_stop() -> Te
   Ok(())
 }
 
-#[cfg(any(
-  feature = "role-sql",
-  feature = "role-s3",
-  feature = "role-worker",
-  feature = "role-cron",
-  feature = "dns",
-  feature = "mail_send"
-))]
 #[test]
 fn gv1_46_kv_gate_uninit_stop_joins_admin_uds_and_unlinks_socket() -> TestResult {
   let dir = CleanDir(unique_dir("kv-uds-uninit"));

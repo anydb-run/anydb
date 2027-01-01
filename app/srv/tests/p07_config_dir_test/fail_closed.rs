@@ -220,7 +220,8 @@ fn assemble_dir_cfg_rejects_peer_endpoint_and_empty_consensus_peer_conflicts() -
     ]
   );
 
-  // Explicit empty `consensus_peer_li: []` combined with non-empty `witness_li` must fail.
+  // Explicit empty `consensus_peer_li` (`[]` on its own indented line in NestedText)
+  // combined with non-empty `witness_li` must fail.
   write_nt(
     dir,
     "node.nt",
@@ -228,7 +229,8 @@ fn assemble_dir_cfg_rejects_peer_endpoint_and_empty_consensus_peer_conflicts() -
       "node_id: 1\n",
       "consensus:\n",
       "  cluster_id: 1\n",
-      "  consensus_peer_li: []\n",
+      "  consensus_peer_li:\n",
+      "    []\n",
       "  witness_li:\n",
       "    - 1@127.0.0.1:19002\n",
     ),
