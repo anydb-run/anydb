@@ -435,6 +435,13 @@ pub(in crate::server::kv_adapter) async fn direct_get_latest(
   }
 }
 
+pub(super) struct ShardKeyGroup<'a> {
+  pub(super) target: RouteTarget,
+  pub(super) keys: Vec<(usize, &'a [u8])>,
+}
+
+pub(super) type ShardGroupMap<'a> = BTreeMap<(NodeId, ShardId), ShardKeyGroup<'a>>;
+
 /// Zero-copy same-core direct bypass for unpinned single-shard or multi-shard batch reads.
 pub(in crate::server::kv_adapter) async fn direct_batch_get_unpinned(
   store: &RemoteKvStore,
@@ -483,16 +490,18 @@ pub(in crate::server::kv_adapter) async fn direct_batch_get_unpinned(
   }
 
   let (slot_uid, unique_keys) = dedup_slices(key_li);
-  let mut group_map: BTreeMap<(NodeId, ShardId), (RouteTarget, Vec<(usize, &[u8])>)> =
-    BTreeMap::new();
+  let mut group_map: ShardGroupMap<'_> = BTreeMap::new();
   for (uid, &key) in unique_keys.iter().enumerate() {
     let Ok(target) = store.client.route_key(key, route_now_ms) else {
       return Ok(None);
     };
     group_map
       .entry((target.owner, target.shard))
-      .or_insert((target, Vec::new()))
-      .1
+      .or_insert_with(|| ShardKeyGroup {
+        target,
+        keys: Vec::new(),
+      })
+      .keys
       .push((uid, key));
   }
 
@@ -508,7 +517,14 @@ pub(in crate::server::kv_adapter) async fn direct_batch_get_unpinned(
 
   let mut local_groups = Vec::new();
   let mut remote_groups = Vec::new();
-  for (_, (target, key_group)) in group_map {
+  for (
+    _,
+    ShardKeyGroup {
+      target,
+      keys: key_group,
+    },
+  ) in group_map
+  {
     if let Some((engine, guard)) =
       admit_unregistered_local(store, dispatch, target, ts, mgr_now_ms)?
     {

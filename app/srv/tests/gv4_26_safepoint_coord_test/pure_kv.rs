@@ -2,6 +2,7 @@ use anydb_srv::server::node_kv::safepoint::{
   PURE_KV_GC_LIFE_TIME_MS, SafepointFloorMode, drive_query_safepoint_round_with_mode,
   drive_safepoint_round_with_mode,
 };
+use hio::debug_cold_pin;
 
 use super::*;
 
@@ -162,119 +163,128 @@ fn sy1_11_pure_kv_unconfigured_uses_bounded_window_and_blocks_on_declared_sql_st
   }))
 }
 
+async fn verify_pure_kv_query_gateway_round() -> TestResult {
+  let rig = debug_cold_pin(|| QueryGatewayRig::start("pure-kv-query")).await?;
+  let wall_now_ms = try_wall_clock_ms()?;
+  let expected_floor_ms = wall_now_ms.saturating_sub(PURE_KV_GC_LIFE_TIME_MS);
+  let expected_floor_ts = expected_floor_ms << TSO_LOGICAL_BIT;
+  let pin_ms = expected_floor_ms.saturating_sub(50_000);
+  let mut cache = HashMap::new();
+  let (b, r) = (&rig.query_backend, &rig.query_remote);
+
+  // SQL mode remains fail-closed when `SYS_GC_LEASE` is `Unconfigured`.
+  let sql_empty = drive_query_safepoint_round_with_mode(
+    b,
+    r,
+    SafepointFloorMode::SqlRequired,
+    wall_now_ms,
+    None,
+    &mut cache,
+  )
+  .await?;
+  assert_eq!(
+    (sql_empty.lease_floor_ts, sql_empty.accepted_shard_cnt),
+    (0, 0)
+  );
+
+  // Pure-KV mode reports the bounded 10-minute safe window clamped by `oldest_active_ts`.
+  let pinned = drive_query_safepoint_round_with_mode(
+    b,
+    r,
+    SafepointFloorMode::PureKvFallback,
+    wall_now_ms,
+    Some(HlcTs::new(pin_ms, 0)),
+    &mut cache,
+  )
+  .await?;
+  assert_eq!(pinned.lease_floor_ts, expected_floor_ts);
+  assert_eq!(pinned.reported_bound, HlcTs::new(pin_ms, 0));
+  assert_eq!(pinned.accepted_shard_cnt, 1);
+
+  let adv_pin =
+    drive_safepoint_round_with_mode(&rig.mgr, b, SafepointFloorMode::PureKvFallback, wall_now_ms)
+      .await?;
+  assert_eq!(adv_pin.advanced_shard_cnt, 1);
+  assert_eq!(
+    authorized_gc_safe_point(&rig.mgr, ShardId(0), rig.epoch),
+    Some(pin_ms << TSO_LOGICAL_BIT)
+  );
+
+  // Releasing the active pin allows advancing up to `wall_now_ms - PURE_KV_GC_LIFE_TIME_MS`.
+  let unpinned = drive_query_safepoint_round_with_mode(
+    b,
+    r,
+    SafepointFloorMode::PureKvFallback,
+    wall_now_ms,
+    None,
+    &mut cache,
+  )
+  .await?;
+  assert_eq!(unpinned.lease_floor_ts, expected_floor_ts);
+  assert_eq!(unpinned.reported_bound, HlcTs::new(expected_floor_ms, 0));
+  assert_eq!(unpinned.accepted_shard_cnt, 1);
+
+  let adv_full =
+    drive_safepoint_round_with_mode(&rig.mgr, b, SafepointFloorMode::PureKvFallback, wall_now_ms)
+      .await?;
+  assert_eq!(adv_full.advanced_shard_cnt, 1);
+  assert_eq!(
+    authorized_gc_safe_point(&rig.mgr, ShardId(0), rig.epoch),
+    Some(expected_floor_ts)
+  );
+  Ok(())
+}
+
+async fn verify_pure_kv_query_gateway_blocked() -> TestResult {
+  // A declared `SYS_GC_LEASE` barrier without watermark (`Blocked`) must fail-closed even under
+  // `PureKvFallback` on both query gateway and shard owner.
+  let wall_now_ms = try_wall_clock_ms()?;
+  let blocked_rig = debug_cold_pin(|| QueryGatewayRig::start("pure-kv-blocked")).await?;
+  let mut blocked_cache = HashMap::new();
+  let (bb, br) = (&blocked_rig.query_backend, &blocked_rig.query_remote);
+  seed_barrier(
+    bb,
+    1,
+    "unwatermarked",
+    1_000 << TSO_LOGICAL_BIT,
+    wall_now_ms.saturating_add(60_000),
+  )
+  .await?;
+  let q_blocked = drive_query_safepoint_round_with_mode(
+    bb,
+    br,
+    SafepointFloorMode::PureKvFallback,
+    wall_now_ms,
+    None,
+    &mut blocked_cache,
+  )
+  .await?;
+  assert_eq!(
+    (q_blocked.lease_floor_ts, q_blocked.accepted_shard_cnt),
+    (0, 0)
+  );
+  let s_blocked = drive_safepoint_round_with_mode(
+    &blocked_rig.mgr,
+    bb,
+    SafepointFloorMode::PureKvFallback,
+    wall_now_ms,
+  )
+  .await?;
+  assert_eq!(
+    (s_blocked.lease_floor_ts, s_blocked.advanced_shard_cnt),
+    (0, 0)
+  );
+  assert_eq!(
+    authorized_gc_safe_point(&blocked_rig.mgr, ShardId(0), blocked_rig.epoch),
+    None
+  );
+  Ok(())
+}
+
 #[test]
 fn sy1_11_pure_kv_query_gateway_safepoint_respects_sql_vs_pure_kv_and_blocked() -> TestResult {
   Runtime::new()?.block_on(Box::pin(async {
-    let rig = QueryGatewayRig::start("pure-kv-query").await?;
-    let wall_now_ms = try_wall_clock_ms()?;
-    let expected_floor_ms = wall_now_ms.saturating_sub(PURE_KV_GC_LIFE_TIME_MS);
-    let expected_floor_ts = expected_floor_ms << TSO_LOGICAL_BIT;
-    let pin_ms = expected_floor_ms.saturating_sub(50_000);
-    let mut cache = HashMap::new();
-    let (b, r) = (&rig.query_backend, &rig.query_remote);
-
-    // SQL mode remains fail-closed when `SYS_GC_LEASE` is `Unconfigured`.
-    let sql_empty = drive_query_safepoint_round_with_mode(
-      b,
-      r,
-      SafepointFloorMode::SqlRequired,
-      wall_now_ms,
-      None,
-      &mut cache,
-    )
-    .await?;
-    assert_eq!(
-      (sql_empty.lease_floor_ts, sql_empty.accepted_shard_cnt),
-      (0, 0)
-    );
-
-    // Pure-KV mode reports the bounded 10-minute safe window clamped by `oldest_active_ts`.
-    let pinned = drive_query_safepoint_round_with_mode(
-      b,
-      r,
-      SafepointFloorMode::PureKvFallback,
-      wall_now_ms,
-      Some(HlcTs::new(pin_ms, 0)),
-      &mut cache,
-    )
-    .await?;
-    assert_eq!(pinned.lease_floor_ts, expected_floor_ts);
-    assert_eq!(pinned.reported_bound, HlcTs::new(pin_ms, 0));
-    assert_eq!(pinned.accepted_shard_cnt, 1);
-
-    let adv_pin =
-      drive_safepoint_round_with_mode(&rig.mgr, b, SafepointFloorMode::PureKvFallback, wall_now_ms)
-        .await?;
-    assert_eq!(adv_pin.advanced_shard_cnt, 1);
-    assert_eq!(
-      authorized_gc_safe_point(&rig.mgr, ShardId(0), rig.epoch),
-      Some(pin_ms << TSO_LOGICAL_BIT)
-    );
-
-    // Releasing the active pin allows advancing up to `wall_now_ms - PURE_KV_GC_LIFE_TIME_MS`.
-    let unpinned = drive_query_safepoint_round_with_mode(
-      b,
-      r,
-      SafepointFloorMode::PureKvFallback,
-      wall_now_ms,
-      None,
-      &mut cache,
-    )
-    .await?;
-    assert_eq!(unpinned.lease_floor_ts, expected_floor_ts);
-    assert_eq!(unpinned.reported_bound, HlcTs::new(expected_floor_ms, 0));
-    assert_eq!(unpinned.accepted_shard_cnt, 1);
-
-    let adv_full =
-      drive_safepoint_round_with_mode(&rig.mgr, b, SafepointFloorMode::PureKvFallback, wall_now_ms)
-        .await?;
-    assert_eq!(adv_full.advanced_shard_cnt, 1);
-    assert_eq!(
-      authorized_gc_safe_point(&rig.mgr, ShardId(0), rig.epoch),
-      Some(expected_floor_ts)
-    );
-
-    // A declared `SYS_GC_LEASE` barrier without watermark (`Blocked`) must fail-closed even under
-    // `PureKvFallback` on both query gateway and shard owner.
-    let blocked_rig = QueryGatewayRig::start("pure-kv-blocked").await?;
-    let mut blocked_cache = HashMap::new();
-    let (bb, br) = (&blocked_rig.query_backend, &blocked_rig.query_remote);
-    seed_barrier(
-      bb,
-      1,
-      "unwatermarked",
-      1_000 << TSO_LOGICAL_BIT,
-      wall_now_ms.saturating_add(60_000),
-    )
-    .await?;
-    let q_blocked = drive_query_safepoint_round_with_mode(
-      bb,
-      br,
-      SafepointFloorMode::PureKvFallback,
-      wall_now_ms,
-      None,
-      &mut blocked_cache,
-    )
-    .await?;
-    assert_eq!(
-      (q_blocked.lease_floor_ts, q_blocked.accepted_shard_cnt),
-      (0, 0)
-    );
-    let s_blocked = drive_safepoint_round_with_mode(
-      &blocked_rig.mgr,
-      bb,
-      SafepointFloorMode::PureKvFallback,
-      wall_now_ms,
-    )
-    .await?;
-    assert_eq!(
-      (s_blocked.lease_floor_ts, s_blocked.advanced_shard_cnt),
-      (0, 0)
-    );
-    assert_eq!(
-      authorized_gc_safe_point(&blocked_rig.mgr, ShardId(0), blocked_rig.epoch),
-      None
-    );
-    Ok(())
+    debug_cold_pin(verify_pure_kv_query_gateway_round).await?;
+    debug_cold_pin(verify_pure_kv_query_gateway_blocked).await
   }))
 }

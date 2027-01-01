@@ -1,4 +1,5 @@
 #![cfg(all(feature = "role-kv", feature = "role-compact"))]
+#![recursion_limit = "256"]
 
 use core::cell::Cell;
 use std::{
@@ -258,8 +259,7 @@ async fn held_mgr(shard_id: ShardId) -> TestResult<(MemObjStore, Rc<HeldMgr>, Ep
     )?
     .with_clock_ms(Rc::clone(&clock)),
   );
-  let auth = HeldLeaseAuthority::new(clock);
-  let mut client = RemoteLeaseClient::new(Rc::clone(&mgr), auth);
+  let mut client = RemoteLeaseClient::new(Rc::clone(&mgr), HeldLeaseAuthority::new(clock));
   let grant = client.acquire(shard_id).await?;
   Ok((obj, mgr, grant.epoch))
 }
@@ -615,13 +615,12 @@ impl QueryGatewayRig {
     rcfg.fixed_buf_slots = 16;
     let cache = HybridCache::new(512 * 1024, open_region_cache(driver, rcfg).await?);
     let obj = MemObjStore::new();
-    let hot = HotCfg::default();
     let mgr = Rc::new(ShardMgr::new(
       NodeId(1),
       LEASE_TTL_MS,
       obj.clone(),
       cache,
-      hot,
+      HotCfg::default(),
     )?);
     let clock = Rc::new(Cell::new(try_now_ms()?));
     let mut lease_cli = RemoteLeaseClient::new(Rc::clone(&mgr), HeldLeaseAuthority::new(clock));
@@ -646,12 +645,11 @@ impl QueryGatewayRig {
       let _ = topo.join_member(NodeId(id), 1, ep_set, role, DeadlineMs(1))?;
       let _ = topo.activate_member(NodeId(id), 1, role, DeadlineMs(2))?;
     }
-    let reason = OverrideReason::Failover;
     let ov = OwnerOverride {
       owner: NodeId(1),
       epoch,
       expire_ms: None,
-      reason,
+      reason: OverrideReason::Failover,
     };
     let _ = topo.set_shard_override_at_ver(ShardId(0), ov, topo.ver())?;
 

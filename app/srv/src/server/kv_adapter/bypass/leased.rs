@@ -6,7 +6,7 @@ use anydb_cluster_route::RouteTarget;
 use anydb_kv_rpc::{KvReaderLease, KvRpcErr, ReaderLeaseSnapshot, map_rpc_to_kv_err};
 use anydb_kv_shard::{ReadGuard, ReaderRegReq, ShardErr};
 use anydb_spi_kv::{KvErr, KvResult, VersionedVal, WriteItem, WriteOp};
-use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
+use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
 use hio_exec::join_all;
 use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt};
@@ -18,7 +18,10 @@ use super::{
     map_registered_shard_err,
   },
   local_dispatch,
-  read::{BatchReadStep, PointReadStep, read_batch_with_guard, read_point_with_guard},
+  read::{
+    BatchReadStep, PointReadStep, ShardGroupMap, ShardKeyGroup, read_batch_with_guard,
+    read_point_with_guard,
+  },
   spawn_reserve_prefetch,
 };
 use crate::server::{
@@ -466,23 +469,32 @@ async fn direct_leased_batch_get_inner(
       let Some(mut snap_guard) = prepare_local_slot(store, slot, route_now_ms)? else {
         return Ok(None);
       };
-      let mut group_map: BTreeMap<(NodeId, ShardId), (RouteTarget, Vec<(usize, &[u8])>)> =
-        BTreeMap::new();
+      let mut group_map: ShardGroupMap<'_> = BTreeMap::new();
       for (uid, &key) in unique_keys.iter().enumerate() {
         let Ok(target) = store.client.route_key(key, route_now_ms) else {
           return Ok(None);
         };
         group_map
           .entry((target.owner, target.shard))
-          .or_insert((target, Vec::new()))
-          .1
+          .or_insert_with(|| ShardKeyGroup {
+            target,
+            keys: Vec::new(),
+          })
+          .keys
           .push((uid, key));
       }
 
       let snapshot = snap_guard.snapshot_mut()?;
       let read_ts = snapshot.read_ts;
       let mut local_ran = false;
-      for (_, (target, key_group)) in group_map {
+      for (
+        _,
+        ShardKeyGroup {
+          target,
+          keys: key_group,
+        },
+      ) in group_map
+      {
         let Some((_, kv_lease)) = ensure_local_lease_on_core(
           store,
           dispatch,
