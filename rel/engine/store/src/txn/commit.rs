@@ -238,7 +238,6 @@ impl<B: KvStore> SqlTxn<B> {
       return Err(undetermined_err());
     }
     self.check_deadline()?;
-    let start_ts = self.start_ts();
     if let Err(err) = self.validate_ssi_snapshot_proof().await {
       self.lifecycle = TxnLifecycle::Failed;
       return Err(err);
