@@ -303,7 +303,7 @@ fn sy1_42_cron_nt_lease_ttl_ms_and_heartbeat_ms_affect_runtime() -> TestResult {
        worker_core_cnt: 1\n\
        data_dir: {l_data_disp}\n\
        peer_listen: {l_peer}\n\
-       consensus:\n  cluster_id: 1\n  lease_ttl_ms: 900\n  heartbeat_ms: 35\n",
+       consensus:\n  cluster_id: 1\n  shard_count: 2\n  lease_ttl_ms: 900\n  heartbeat_ms: 35\n",
     ),
   )?;
   write_nt(&l_dir, "obj.nt", "enabled: true\n")?;

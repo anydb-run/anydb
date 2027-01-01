@@ -222,11 +222,14 @@ fn sy1_11_delete_range_tombstone_lifecycle_with_gc_floor() -> TestResult {
     )?;
     let fence = [kv.shard_fence(b"a_anchor")?];
 
+    // Keep 5 live keys alongside the 2 tombstones so out1 stays at 28% (< 30% tombstone_pct)
+    // until Step 2 advances the GC floor to 4500.
     clock_ms.set(1_000);
     let mut txn = kv.begin(None).await?;
     txn.put(b"a_anchor".to_vec(), b"v_anchor".to_vec())?;
     txn.put(b"b_del1".to_vec(), b"v1_old".to_vec())?;
     txn.put(b"c_del2".to_vec(), b"v2_old".to_vec())?;
+    txn.put(b"y_anchor".to_vec(), b"v_y".to_vec())?;
     txn.put(b"z_anchor".to_vec(), b"v_z".to_vec())?;
     txn.commit(&fence, None).await?;
 
@@ -370,14 +373,14 @@ fn sy1_11_delete_range_tombstone_lifecycle_with_gc_floor() -> TestResult {
       .count();
     // Late floor 4500 reclaims both tombstones and every shadowed version.
     assert_eq!((b_left, c_left), (0, 0));
-    let anchors: [&[u8]; 3] = [b"a_anchor", b"d_after", b"z_anchor"];
+    let anchors: [&[u8]; 4] = [b"a_anchor", b"d_after", b"y_anchor", b"z_anchor"];
     for anchor in anchors {
       assert_eq!(
         keys2.iter().filter(|key| key.starts_with(anchor)).count(),
         1
       );
     }
-    assert_eq!(keys2.len(), 3);
+    assert_eq!(keys2.len(), 4);
     assert_eq!(kv.get(b"b_del1", None, None).await?, None);
     assert_eq!(kv.get(b"b_del1", Some(snap_before_del), None).await?, None);
     assert_eq!(kv.get(b"c_del2", None, None).await?, None);
@@ -388,6 +391,10 @@ fn sy1_11_delete_range_tombstone_lifecycle_with_gc_floor() -> TestResult {
     assert_eq!(
       kv.get(b"d_after", None, None).await?,
       Some(b"v_after".to_vec())
+    );
+    assert_eq!(
+      kv.get(b"y_anchor", None, None).await?,
+      Some(b"v_y".to_vec())
     );
     assert_eq!(
       kv.get(b"z_anchor", None, None).await?,
