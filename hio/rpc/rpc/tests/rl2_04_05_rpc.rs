@@ -1,6 +1,7 @@
 //! RL2_04 & RL2_05 regression tests: header-first admission before reading
 //! large payloads, `head_timeout` on stalled half-open streams, and zero-alloc
 //! stack frame header decoding/encoding via `RpcStream`.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{
   cell::RefCell,

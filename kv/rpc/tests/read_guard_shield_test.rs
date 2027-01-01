@@ -1,5 +1,6 @@
 //! Regression tests ensuring `fast_failover_probe_budget` skips `reserve_read`
 //! RPCs and server-side `reserve_read` shielding prevents `PublishGuard::drop` poisoning.
+#![recursion_limit = "256"]
 
 #[path = "support/cluster.rs"]
 mod cluster;

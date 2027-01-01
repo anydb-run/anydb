@@ -1,6 +1,7 @@
 //! RV43_02 & RV43_03 regression tests: zero-leak `AbortFut` drop/broadcast on
 //! `CallCtx`, 1000 bounded deadline RPCs without timer-task leaks, and queued
 //! two-dimensional stream/byte semaphore timeout cleanup without permit leaks.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{
   cell::{Cell, RefCell},

@@ -64,6 +64,7 @@ use hio_rpc::RpcClient;
 use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt};
 
+#[path = "gv4_26_safepoint_coord_test/pure_kv.rs"]
 mod pure_kv;
 
 type TestResult<T = ()> = Result<T, Box<dyn StdError>>;

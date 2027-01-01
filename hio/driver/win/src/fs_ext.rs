@@ -89,10 +89,7 @@ impl PageTable {
       let Ok(mut pool) = pool.try_borrow_mut() else {
         return Vec::new();
       };
-      match pool.pop() {
-        Some(elem_li) => elem_li,
-        None => Vec::new(),
-      }
+      pool.pop().unwrap_or_default()
     });
     Self { elem_li }
   }

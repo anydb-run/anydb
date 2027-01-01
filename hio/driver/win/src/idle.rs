@@ -446,9 +446,7 @@ fn arm_slot<T>(
     wake_page_li,
     wake,
   } = set;
-  let Some(entry) = slab.get_mut(key) else {
-    return None;
-  };
+  let entry = slab.get_mut(key)?;
   let waker = WinIdleSet::<T>::make_slot_waker(wake, wake_page_li, key);
   let probe =
     probe_slot.map(|slot_key| ZeroRecvProbe::from_slot(driver, &entry.handle.sock, slot_key));

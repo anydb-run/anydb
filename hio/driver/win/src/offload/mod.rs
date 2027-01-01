@@ -91,6 +91,9 @@ impl OffloadHandle {
 /// Result one offload job produced on the worker.
 type JobOutcome = Result<Box<dyn Any + Send>, IoError>;
 
+/// Outcome, displaced waker, and inherited permit waker returned by [`OffloadState::abandon`].
+type AbandonOutcome = (Option<JobOutcome>, Option<Waker>, Option<Waker>);
+
 /// Worker-side body of one offload job.
 type JobRun = Box<dyn FnOnce() -> JobOutcome + Send>;
 
@@ -295,11 +298,7 @@ impl OffloadState {
   /// return values are the waker the cancellation displaced, which only has to
   /// drop, and the waker of the submitter that inherited the released permit,
   /// which has to be woken; both leave the borrow with the caller.
-  fn abandon<O: 'static>(
-    &mut self,
-    id: usize,
-    owner: O,
-  ) -> (Option<JobOutcome>, Option<Waker>, Option<Waker>) {
+  fn abandon<O: 'static>(&mut self, id: usize, owner: O) -> AbandonOutcome {
     let Some(slot) = self.slot_li.get_mut(id).and_then(Option::as_mut) else {
       return (None, None, None);
     };
