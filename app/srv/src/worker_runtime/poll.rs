@@ -14,7 +14,7 @@ use anydb_spi_obj::ObjStore;
 use anydb_spi_type::Epoch;
 use anydb_spi_worker::{WorkerReq, WorkerRes};
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc, oneshot::OneshotTx};
-use hio_exec::{Either, select, sleep};
+use hio_exec::{ColdStack, Either, cold_stack, select, sleep};
 
 use super::{WorkerCoreFactory, WorkerdRuntime};
 use crate::admin::http::{DeployReply, DeployReq, DeployRx};
@@ -59,6 +59,16 @@ pub fn next_wait(
     .map(|due| Duration::from_millis(due.saturating_sub(now_ms)))
     .chain(remote_wait)
     .min()
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline)]
+fn cold_fut<F, Fut>(make: F) -> ColdStack<Fut>
+where
+  F: FnOnce() -> Fut,
+  Fut: Future,
+{
+  cold_stack(make())
 }
 
 fn retry_due(err: impl Display, now_ms: u64, delay_ms: u64) -> (bool, Option<u64>) {
@@ -215,18 +225,18 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       }
       if initial_secret_sync {
         initial_secret_sync = false;
-        M::sync(self, self.backend.epoch()).await;
+        cold_fut(|| M::sync(self, self.backend.epoch())).await;
       }
       while let Some(rx) = deploy_rx.as_mut() {
         let Ok(req) = rx.try_recv() else { break };
-        refresh |= self.handle_deploy(req).await;
+        refresh |= cold_fut(|| self.handle_deploy(req)).await;
         if stop.hit() {
           return;
         }
       }
       while let Some(rx) = fetch_rx.as_mut() {
         let Ok(req) = rx.try_recv() else { break };
-        self.handle_fetch(req).await;
+        cold_fut(|| self.handle_fetch(req)).await;
         if stop.hit() {
           return;
         }
@@ -237,7 +247,7 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       if periodic || refresh || cur_epoch != last_epoch {
         last_epoch = cur_epoch;
         refresh = false;
-        M::sync(self, cur_epoch).await;
+        cold_fut(|| M::sync(self, cur_epoch)).await;
         if let Some(cron) = &self.cron {
           cron.refresh_tenants();
           cron_dirty = true;
@@ -250,10 +260,10 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       if let Some(cron) = &self.cron
         && (cron_dirty || next_cron.is_some_and(|d| now_ms >= d))
       {
-        (cron_dirty, next_cron) = match cron.tick_at(now_ms, 16).await {
+        (cron_dirty, next_cron) = match cold_fut(|| cron.tick_at(now_ms, 16)).await {
           Ok(tk) => {
             trig_dirty |= tk.succeeded > 0 && has_trig;
-            cron.next_wake_ms().await.map_or_else(
+            cold_fut(|| cron.next_wake_ms()).await.map_or_else(
               |e| retry_due(e, now_ms, 1000),
               |d| (tk.polled >= 16 && d.is_some_and(|t| t <= now_ms), d),
             )
@@ -269,8 +279,8 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       if let Some(d) = &self.dispatcher
         && (trig_dirty || next_trig.is_some_and(|t| now_ms >= t))
       {
-        (trig_dirty, next_trig) = match d.dispatch_once(now_ms, 16).await {
-          Ok(ds) => d.next_due_ms().await.map_or_else(
+        (trig_dirty, next_trig) = match cold_fut(|| d.dispatch_once(now_ms, 16)).await {
+          Ok(ds) => cold_fut(|| d.next_due_ms()).await.map_or_else(
             |e| retry_due(e, now_ms, 200),
             |due| (ds.polled > 0 && due.is_some_and(|t| t <= now_ms), due),
           ),
@@ -313,11 +323,11 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       {
         Either::Left(()) => break,
         Either::Right(Either::Left(Either::Left(Ok(req)))) => {
-          refresh = self.handle_deploy(req).await;
+          refresh = cold_fut(|| self.handle_deploy(req)).await;
         }
         Either::Right(Either::Left(Either::Left(Err(_)))) => deploy_rx = None,
         Either::Right(Either::Left(Either::Right(Ok(req)))) => {
-          self.handle_fetch(req).await;
+          cold_fut(|| self.handle_fetch(req)).await;
         }
         Either::Right(Either::Left(Either::Right(Err(_)))) => fetch_rx = None,
         Either::Right(Either::Right(Either::Left(()))) => {
