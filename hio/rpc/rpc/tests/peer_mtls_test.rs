@@ -30,6 +30,8 @@ use hio_rpc::{
 use hio_signal::ShutdownFlag;
 use hio_trait::DriverCfg;
 use hio_udp::UdpSock;
+#[cfg(target_os = "windows")]
+use hio_win::WinDriver as PlatDriver;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 thread_local! {

@@ -25,6 +25,8 @@ use hio_rpc::{
   RpcResult, RpcStream, SchedMode, encode_msg,
 };
 use hio_trait::DriverCfg;
+#[cfg(target_os = "windows")]
+use hio_win::WinDriver as PlatDriver;
 
 const SVC: u32 = 88;
 const M_ECHO: u32 = 1;

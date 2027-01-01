@@ -23,6 +23,8 @@ use hio_rpc::{
   RpcFrame, RpcHandler, RpcResult, RpcServer, write_frame,
 };
 use hio_trait::{Clock, DriverCfg, UdpDriver};
+#[cfg(target_os = "windows")]
+use hio_win::WinDriver as PlatDriver;
 
 thread_local! {
   static CURRENT_NET: RefCell<Option<NetCore<PlatDriver>>> = const { RefCell::new(None) };

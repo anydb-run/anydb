@@ -27,6 +27,8 @@ pub(crate) use hio_rpc::{
 };
 pub(crate) use hio_trait::{DriverCfg, UdpDriver};
 pub(crate) use hio_udp::UdpSock;
+#[cfg(target_os = "windows")]
+pub(crate) use hio_win::WinDriver as PlatDriver;
 
 thread_local! {
   pub(crate) static CURRENT_NET: RefCell<Option<NetCore<PlatDriver>>> = const { RefCell::new(None) };

@@ -1,7 +1,6 @@
 //! RL2_04 & RL2_05 regression tests: header-first admission before reading
 //! large payloads, `head_timeout` on stalled half-open streams, and zero-alloc
 //! stack frame header decoding/encoding via `RpcStream`.
-#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{
   cell::RefCell,
@@ -25,6 +24,8 @@ use hio_rpc::{
   read_rpc_frame_head, write_frame, write_rpc_frame,
 };
 use hio_trait::{DriverCfg, UdpDriver};
+#[cfg(target_os = "windows")]
+use hio_win::WinDriver as PlatDriver;
 
 thread_local! {
   static CURRENT_NET: RefCell<Option<NetCore<PlatDriver>>> = const { RefCell::new(None) };

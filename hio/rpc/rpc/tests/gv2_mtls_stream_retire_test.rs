@@ -24,6 +24,8 @@ use hio_rpc::{
 };
 use hio_signal::ShutdownFlag;
 use hio_trait::DriverCfg;
+#[cfg(target_os = "windows")]
+use hio_win::WinDriver as PlatDriver;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 type TestRes = Result<(), String>;

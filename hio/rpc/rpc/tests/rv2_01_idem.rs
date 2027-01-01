@@ -19,6 +19,8 @@ use hio_linux::LinuxDriver as PlatDriver;
 use hio_mac::MacDriver as PlatDriver;
 use hio_rpc::{IdemBegin, IdemOutcome, IdemState, IdemTable};
 use hio_trait::DriverCfg;
+#[cfg(target_os = "windows")]
+use hio_win::WinDriver as PlatDriver;
 
 struct TrackingAlloc;
 

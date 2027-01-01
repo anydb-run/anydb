@@ -138,3 +138,8 @@ features = ["udp"]
 path = "../../driver/mac"
 version = "0.2.3"
 features = ["udp"]
+
+[target."cfg(target_os = \"windows\")".dev-dependencies.hio_win]
+path = "../../driver/win"
+version = "0.2.2"
+features = ["udp"]
