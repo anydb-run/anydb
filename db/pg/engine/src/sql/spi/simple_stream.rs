@@ -503,9 +503,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     self
       .abort_if_in_txn(self.check_read_only_ast(&parsed, stmt_id))
       .await?;
-    let mut catalog = self
-      .abort_if_in_txn(pinned(|| self.catalog_snapshot(budget)).await)
-      .await?;
+    let cat_res = pinned(|| self.catalog_snapshot(budget)).await;
+    let mut catalog = self.abort_if_in_txn(cat_res).await?;
     if dml_target_could_be_view(&catalog, &parsed.arena, stmt_id) {
       return run_cancellable_dispatch!(self.dispatch_parsed_locked(
         &parsed,
