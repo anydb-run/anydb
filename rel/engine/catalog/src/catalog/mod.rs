@@ -15,7 +15,7 @@ use anydb_base::{
 };
 use anydb_spi_kv::{KeyRange, KvBatch, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
 use anydb_tuple::{ID_LEN, PREFIX_LEN};
-use hio_exec::cold_stack;
+use hio_exec::{cold_pin, maybe_yield};
 use ordkey::{next_key, prefix_end};
 
 use crate::{
@@ -482,7 +482,7 @@ impl<B: KvStore> Catalog<B> {
         Ok(_) => return Ok(()),
         Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < UPDATE_CONFLICT_RETRY_MAX => {
           attempt = attempt.saturating_add(1);
-          hio_exec::maybe_yield().await;
+          maybe_yield().await;
         }
         Err(err) => return Err(E::from(err)),
       }
@@ -496,6 +496,7 @@ impl<B: KvStore> Catalog<B> {
   }
 
   /// Commits mutations read at `txn`'s snapshot.
+  #[inline(never)]
   async fn commit_txn(
     &self,
     txn: B::Txn,
@@ -552,8 +553,8 @@ impl<B: KvStore> Catalog<B> {
     } else {
       Vec::new()
     };
-    let fut = commit_txn_mutations(&self.backend, txn, mutation_li, budget);
-    let commit_ts = cold_stack(fut).await?;
+    let commit_ts =
+      cold_pin(|| commit_txn_mutations(&self.backend, txn, mutation_li, budget)).await?;
     if let Some(meta_usage) = &self.meta_usage {
       for (org_id, db_id, delta) in delta_li {
         meta_usage.record(org_id, db_id, delta);
@@ -602,7 +603,7 @@ impl<B: KvStore> Catalog<B> {
       if let Some(kind) = budget.expired_kind_now() {
         return Err(timeout_err(kind));
       }
-      hio_exec::maybe_yield().await;
+      maybe_yield().await;
     }
     Ok(out)
   }

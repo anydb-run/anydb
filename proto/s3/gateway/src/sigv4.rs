@@ -14,6 +14,7 @@ use aws_sigv4::{
 };
 use byte_hex::{encode_hex, encode_hex_32};
 use hio::srv::{Ctx, Method};
+use hio_exec::cold::debug_cold_pin;
 use hio_http_base::grammar::split_port;
 use icode::{Decode, Encode};
 
@@ -369,12 +370,14 @@ async fn verify_hdr_payload_sha256<G>(
         .any(|p| p.trim().eq_ignore_ascii_case("100-continue"))
     });
     if !expect_continue && ctx.body_len_hint().is_some_and(|n| n <= 64 * 1024) {
-      let buf = ctx.read_body(64 * 1024).await.map_err(|err| {
-        S3Error::new(
-          S3ErrCode::InvalidRequest,
-          format!("failed reading request payload: {err}"),
-        )
-      })?;
+      let buf = debug_cold_pin(|| ctx.read_body(64 * 1024))
+        .await
+        .map_err(|err| {
+          S3Error::new(
+            S3ErrCode::InvalidRequest,
+            format!("failed reading request payload: {err}"),
+          )
+        })?;
       let computed = encode_hex_32(&sha256(buf.as_slice()));
       if !hdr_sha256_eq(hdr_hash, &computed) {
         return Err(S3Error::new(S3ErrCode::ContentSha256Mismatch, SHA_MISMATCH));
@@ -441,24 +444,28 @@ pub(crate) async fn authenticate_sigv4_stream_or_anon<G, S: KvStore + CdcSource 
         PayloadSha256::Static(UNSIGNED_PAYLOAD)
       }
       Some(hdr_hash) => {
-        verify_hdr_payload_sha256(
-          ctx,
-          hdr_hash,
-          &mut streaming,
-          &mut stream_sha256,
-          &mut prebuffered_body,
-        )
+        debug_cold_pin(|| {
+          verify_hdr_payload_sha256(
+            ctx,
+            hdr_hash,
+            &mut streaming,
+            &mut stream_sha256,
+            &mut prebuffered_body,
+          )
+        })
         .await?
       }
     }
   } else if let Some(hdr_hash) = ctx.header("x-amz-content-sha256") {
-    verify_hdr_payload_sha256(
-      ctx,
-      hdr_hash,
-      &mut streaming,
-      &mut stream_sha256,
-      &mut prebuffered_body,
-    )
+    debug_cold_pin(|| {
+      verify_hdr_payload_sha256(
+        ctx,
+        hdr_hash,
+        &mut streaming,
+        &mut stream_sha256,
+        &mut prebuffered_body,
+      )
+    })
     .await?
   } else if ctx.has_stream_body() {
     return Err(S3Error::new(
@@ -484,8 +491,10 @@ pub(crate) async fn authenticate_sigv4_stream_or_anon<G, S: KvStore + CdcSource 
   };
 
   let access_key = parsed.access_key();
-  let resolved = retry_s3_kv(8, || async {
-    resolve_s3_auth_credential(plane, access_key).await
+  let resolved = debug_cold_pin(|| {
+    retry_s3_kv(8, || async {
+      resolve_s3_auth_credential(plane, access_key).await
+    })
   })
   .await?;
   let (tenant_id, principal, secret, scope) = match &resolved {
@@ -687,9 +696,8 @@ pub async fn provision_s3_scoped_credential<S: KvStore + Clone>(
       "write-capable scoped credential needs max_object_bytes",
     ));
   }
-  let Some(principal) = plane
-    .get_principal(caller.tenant_id, req.principal_id)
-    .await?
+  let Some(principal) =
+    debug_cold_pin(|| plane.get_principal(caller.tenant_id, req.principal_id)).await?
   else {
     return Err(S3Error::new(
       S3ErrCode::InvalidAccessKeyId,
@@ -704,7 +712,7 @@ pub async fn provision_s3_scoped_credential<S: KvStore + Clone>(
       "principal lacks capabilities requested by the scoped credential",
     ));
   }
-  let cred_id = plane.alloc_global(b"credential_id").await?;
+  let cred_id = debug_cold_pin(|| plane.alloc_global(b"credential_id")).await?;
   let access_key = encode_s3_access_key_u64(caller.tenant_id, cred_id)?;
   let now = now_ms();
   let expires_ms = now.saturating_add(req.ttl_secs.saturating_mul(1000));
@@ -741,7 +749,7 @@ pub async fn provision_s3_scoped_credential<S: KvStore + Clone>(
     created_ms: now,
     expires_ms: Some(expires_ms),
   };
-  plane.save_credential(&record, &access_key).await?;
+  debug_cold_pin(|| plane.save_credential(&record, &access_key)).await?;
   Ok(S3ScopedCred {
     credential_id: cred_id,
     access_key,
@@ -763,9 +771,5 @@ pub async fn revoke_s3_credential<S: KvStore + Clone>(
   if caller.cap_mask.raw() & CAP_TENANT_ADMIN == 0 {
     return Err(denied("tenant admin capability required"));
   }
-  Ok(
-    plane
-      .revoke_credential(caller.tenant_id, EngineId::S3, access_key)
-      .await?,
-  )
+  Ok(debug_cold_pin(|| plane.revoke_credential(caller.tenant_id, EngineId::S3, access_key)).await?)
 }

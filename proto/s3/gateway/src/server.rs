@@ -14,7 +14,7 @@ use hio::{
   tcp::TcpListener,
   time::timeout,
 };
-use hio_exec::cold_pin;
+use hio_exec::{cold::debug_cold_pin, cold_pin};
 use hio_trait::IoResult;
 
 pub use crate::checksum::SseKeyProvider;
@@ -313,17 +313,19 @@ impl<
         self.cfg.base_domain.as_deref(),
       )?,
     };
-    let auth_opt = authenticate_sigv4_stream_or_anon(
-      ctx,
-      &query,
-      self.store.plane(),
-      SigV4AuthOpts {
-        max_skew_secs: self.cfg.max_skew_secs,
-        trace_id,
-        base_domain: self.cfg.base_domain.as_deref(),
-        route: &route,
-      },
-    )
+    let auth_opt = debug_cold_pin(|| {
+      authenticate_sigv4_stream_or_anon(
+        ctx,
+        &query,
+        self.store.plane(),
+        SigV4AuthOpts {
+          max_skew_secs: self.cfg.max_skew_secs,
+          trace_id,
+          base_domain: self.cfg.base_domain.as_deref(),
+          route: &route,
+        },
+      )
+    })
     .await?;
     let explicit_tid = if ctx.header("x-anydb-tenant").is_some_and(|s| !s.is_empty())
       || route.tenant_slug.is_some()
@@ -398,7 +400,7 @@ impl<
     } else {
       (
         None,
-        payload_stream.collect_bounded(MAX_CTRL_BODY_LEN).await?,
+        debug_cold_pin(|| payload_stream.collect_bounded(MAX_CTRL_BODY_LEN)).await?,
       )
     };
     let body_slice = ctrl_body.as_slice();
@@ -418,15 +420,16 @@ impl<
         let stream = payload_opt
           .take()
           .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "missing streaming upload body"))?;
-        store
-          .put_object_stream(
+        debug_cold_pin(|| {
+          store.put_object_stream(
             ctx,
             &session,
             PutStreamTarget { bucket: b, key: k },
             max_body,
             stream,
           )
-          .await
+        })
+        .await
       }
       (m @ (Method::Get | Method::Head), Some(b), Some(k))
         if m == Method::Head
@@ -436,8 +439,8 @@ impl<
             && !query.has("attributes")
             && query.get("uploadId").is_none()) =>
       {
-        store
-          .get_or_head_object_caller(ObjectGetReq {
+        debug_cold_pin(|| {
+          store.get_or_head_object_caller(ObjectGetReq {
             ctx,
             caller,
             bucket: b,
@@ -445,12 +448,13 @@ impl<
             query: &query,
             is_head: m == Method::Head,
           })
-          .await
+        })
+        .await
       }
       (Method::Delete, Some(b), Some(k))
         if !query.has("tagging") && query.get("uploadId").is_none() =>
       {
-        store.delete_object(ctx, &session, b, k, &query).await
+        debug_cold_pin(|| store.delete_object(ctx, &session, b, k, &query)).await
       }
       _ => {
         cold_pin(|| {

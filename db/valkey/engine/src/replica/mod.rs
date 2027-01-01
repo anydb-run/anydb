@@ -6,6 +6,7 @@ use anydb_valkey_proto::{CmdArg, RespVersion};
 use anydb_valkey_repl::{
   Error, MAX_REPLICA_BUFFER_BYTES, ReplPos, ReplicaAction as Action, ReplicaApply, Result,
 };
+use hio::cold_pin;
 use hio_sync::AbortSource;
 
 use crate::{
@@ -458,9 +459,10 @@ impl<'a, K: KvStore> Receiver<'a, K> {
               db_id: entry.db_id,
               ..head
             };
-            let stored = match batch
-              .put_snapshot_value(key(head, &entry.key), &entry.value, expiry)
-              .await
+            let stored = match cold_pin(|| {
+              batch.put_snapshot_value(key(head, &entry.key), &entry.value, expiry)
+            })
+            .await
             {
               Ok(stored) => stored,
               Err(err) => return Err(snapshot_err(err)),
@@ -476,20 +478,21 @@ impl<'a, K: KvStore> Receiver<'a, K> {
               batch.head.db_id = state.db;
             } else if matches!(desc.id, CmdId::XreadGroup) {
               let args = args.iter().map(|v| CmdArg::Borrowed(v)).collect::<Vec<_>>();
-              batch
-                .stream_read_script(
+              cold_pin(|| {
+                batch.stream_read_script(
                   StreamReadCmd::XreadGroup,
                   &access,
                   &args,
                   RespVersion::Resp2,
                 )
-                .await
-                .map_err(|_| Error::Link("failed to apply replicated command"))?;
+              })
+              .await
+              .map_err(|_| Error::Link("failed to apply replicated command"))?;
             } else {
               let args = args.iter().map(|v| CmdArg::Borrowed(v)).collect::<Vec<_>>();
               let abort = AbortSource::new();
-              batch
-                .run_cmd(&access, desc, &args, &abort.token())
+              let abort_token = abort.token();
+              cold_pin(|| batch.run_cmd(&access, desc, &args, &abort_token))
                 .await
                 .map_err(|_| Error::Link("failed to apply replicated command"))?;
             }
@@ -651,13 +654,15 @@ impl<K: KvStore> ReplicaApply for Receiver<'_, K> {
     }
     // An error or cancelled commit must be recovered from durable state.
     self.failed = true;
-    let result = self.receive(action_li, offset).await;
+    let result = cold_pin(|| self.receive(action_li, offset)).await;
     if result.is_err() {
       // A failed receiver can never publish its staged generation again.
       self.staging_lease = None;
       if let Some(generation) = self.staged {
-        let _ =
-          clear_staging_if_owned(self.store, self.org, self.resource, generation, self.lease).await;
+        let _ = cold_pin(|| {
+          clear_staging_if_owned(self.store, self.org, self.resource, generation, self.lease)
+        })
+        .await;
       }
     } else if let Ok(Some(ack)) = &result {
       self.acked = Some(*ack);

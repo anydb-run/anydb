@@ -102,6 +102,7 @@ fn now_ms() -> u64 {
     .map_or(0, |dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
 }
 
+#[inline(never)]
 fn into_hio_response(resp: ForwardHttpResp) -> Response {
   let mut out = Response::from_vec(StatusCode::from_u16(resp.status), resp.body)
     .header("content-type", resp.content_type);
@@ -111,6 +112,7 @@ fn into_hio_response(resp: ForwardHttpResp) -> Response {
   out
 }
 
+#[cold]
 async fn handle_forward_http<B: KvStore + CdcSource + Clone + 'static, O: ObjStore + 'static>(
   ctx: Ctx<MailHttpState<B, O>>,
 ) -> Response {
@@ -133,7 +135,7 @@ async fn handle_forward_http<B: KvStore + CdcSource + Clone + 'static, O: ObjSto
     trust_proxy_ip: ctx.state().trust_proxy_ip,
     now_ms: now_ms(),
   };
-  match dispatch_forward_http(&ctx.state().plane, &ctx.state().emitter, &req).await {
+  match cold_pin(|| dispatch_forward_http(&ctx.state().plane, &ctx.state().emitter, &req)).await {
     Some(resp) => into_hio_response(resp),
     None => Response::text(StatusCode::NOT_FOUND, "not found\n"),
   }

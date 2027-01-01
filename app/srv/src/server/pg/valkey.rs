@@ -15,7 +15,7 @@ use anydb_valkey_engine::{
   replica_connect, replicaof_run,
 };
 use hio_ctrl::ExpBackoff;
-use hio_exec::{Either, select, sleep};
+use hio_exec::{Either, cold_pin, select, sleep};
 
 use crate::error::{Error, Result};
 
@@ -70,7 +70,7 @@ async fn reclaim_loop<B: KvStore>(kv: B, org: OrgId, tracker: GenerationTracker,
     if stop.hit() {
       return;
     }
-    match reclaim_generations(&kv, org, &tracker, ReclaimCfg::default()).await {
+    match cold_pin(|| reclaim_generations(&kv, org, &tracker, ReclaimCfg::default())).await {
       Ok(outcome_li) => {
         for outcome in outcome_li {
           if outcome.deleted > 0 {
@@ -197,7 +197,7 @@ pub(super) async fn follow<B: KvStore + Clone + 'static>(args: FollowArgs<B>) ->
         .map(|a| (a.credential_id, a.user.clone(), a.fingerprint));
       let conn = abort.child();
       let conn_abort = conn.token();
-      let connected = async {
+      let connected = cold_pin(|| async {
         let rx = Receiver::open_for_tracked(&kv, org, resource_id, &source, tracker.clone())
           .await?
           .with_lease(token);
@@ -210,8 +210,8 @@ pub(super) async fn follow<B: KvStore + Clone + 'static>(args: FollowArgs<B>) ->
         }
         cfg.checkpoint = rx.checkpoint().map(|c| c.pos);
         let stream = replica_connect(&cfg, &conn_abort).await?;
-        replicaof_run(cfg, stream, rx, &conn_abort).await
-      };
+        cold_pin(|| replicaof_run(cfg, stream, rx, &conn_abort)).await
+      });
       let changed = async {
         loop {
           sleep(CHECK_INTERVAL).await;
@@ -280,7 +280,11 @@ pub(super) async fn follow<B: KvStore + Clone + 'static>(args: FollowArgs<B>) ->
       }
     }
   };
-  let reclaim = reclaim_loop(kv.clone(), OrgId::new(id), tracker.clone(), stop.clone());
+  let reclaim_kv = kv.clone();
+  let reclaim_tracker = tracker.clone();
+  let reclaim_stop = stop.clone();
+  let reclaim =
+    cold_pin(move || reclaim_loop(reclaim_kv, OrgId::new(id), reclaim_tracker, reclaim_stop));
   let _ = select(run, reclaim).await;
   Ok(())
 }

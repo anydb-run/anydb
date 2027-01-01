@@ -55,9 +55,31 @@ where
   Box::pin(make())
 }
 
+/// Builds and boxes one lazily created future only in debug builds.
+///
+/// Debug builds route construction and storage through a non-inlined heap box so
+/// large async branches cannot blow the default 2 MiB thread stack, while
+/// release and perf builds inline and poll [`ColdStack`] in place with zero
+/// heap allocation or indirect dispatch.
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline)]
+pub fn debug_cold_pin<F, Fut>(make: F) -> ColdStack<Fut>
+where
+  F: FnOnce() -> Fut,
+  Fut: Future,
+{
+  ColdStack {
+    #[cfg(debug_assertions)]
+    inner: Box::pin(make()),
+    #[cfg(not(debug_assertions))]
+    inner: make(),
+  }
+}
+
 impl<F: Future> Future for ColdStack<F> {
   type Output = F::Output;
 
+  #[cfg_attr(not(debug_assertions), inline)]
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     #[cfg(debug_assertions)]
     {

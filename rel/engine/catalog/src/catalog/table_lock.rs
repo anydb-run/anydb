@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use anydb_base::{LeaseOwnerId, TimeoutBudget, now_ms, tso_physical_ms};
 use anydb_spi_kv::WriteCond;
+use hio_exec::{cold_pin, maybe_yield};
 
 pub(super) use super::table_lock_cache::TableLockCache;
 use super::{
@@ -345,10 +346,10 @@ impl<B: KvStore> Catalog<B> {
           self.table_lock_empty.remove_pending(pending.req_id);
           drop(pending_guard);
           cas_attempt = cas_attempt.saturating_add(1);
-          hio_exec::maybe_yield().await;
+          maybe_yield().await;
         }
         Err(err) => {
-          return match self.reconcile_table_lock_pending(pending, budget).await {
+          return match cold_pin(|| self.reconcile_table_lock_pending(pending, budget)).await {
             Ok(()) => Err(err),
             Err(cleanup_err) => Err(cleanup_err),
           };
@@ -361,6 +362,7 @@ impl<B: KvStore> Catalog<B> {
   ///
   /// A recheck failure or an expired node lease reconciles the same pending
   /// record against storage, releasing only a mode this request added.
+  #[inline(never)]
   async fn confirm_table_lock_pending(
     &self,
     pending: TableLockPending,
@@ -369,7 +371,7 @@ impl<B: KvStore> Catalog<B> {
     let check_ms = match self.store_now_ms(budget).await {
       Ok(ms) => ms,
       Err(err) => {
-        self.reconcile_table_lock_pending(pending, budget).await?;
+        cold_pin(|| self.reconcile_table_lock_pending(pending, budget)).await?;
         return Err(err);
       }
     };
@@ -384,12 +386,12 @@ impl<B: KvStore> Catalog<B> {
     {
       Ok(gone) => gone,
       Err(err) => {
-        self.reconcile_table_lock_pending(pending, budget).await?;
+        cold_pin(|| self.reconcile_table_lock_pending(pending, budget)).await?;
         return Err(err);
       }
     };
     if gone {
-      self.reconcile_table_lock_pending(pending, budget).await?;
+      cold_pin(|| self.reconcile_table_lock_pending(pending, budget)).await?;
       return Ok(TableLockAcquire::Conflict);
     }
     self.table_lock_empty.remove_pending(pending.req_id);
@@ -428,22 +430,40 @@ impl<B: KvStore> Catalog<B> {
   /// mode set, so pre-existing modes of the same holder are never released.
   /// Success proves no row from this request remains; failure leaves the
   /// pending record for the cleanup queue to retry.
+  #[cold]
+  #[inline(never)]
   async fn reconcile_table_lock_pending(
     &self,
     pending: TableLockPending,
     budget: TimeoutBudget,
   ) -> Result<()> {
     if pending.old_mask & (1_u8 << pending.mode) == 0 {
-      self
-        .release_table_lock_inner(pending.scope, pending.holder, pending.mode, budget)
-        .await?;
+      cold_pin(|| {
+        self.release_table_lock_inner(pending.scope, pending.holder, pending.mode, budget)
+      })
+      .await?;
     }
     self.table_lock_empty.remove_pending(pending.req_id);
     Ok(())
   }
 
   /// Retries cleanup queue entries targeting `scope` before a new transition.
+  #[inline]
   async fn drain_table_lock_pending_scope(
+    &self,
+    scope: TableLockScope,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    if !self.table_lock_empty.has_pending_scope(scope) {
+      return Ok(());
+    }
+    cold_pin(|| self.drain_table_lock_pending_scope_slow(scope, budget)).await
+  }
+
+  /// Drains pending cleanup entries for `scope` on the cold recovery path.
+  #[cold]
+  #[inline(never)]
+  async fn drain_table_lock_pending_scope_slow(
     &self,
     scope: TableLockScope,
     budget: TimeoutBudget,
@@ -633,7 +653,7 @@ impl<B: KvStore> Catalog<B> {
         }
         Err(Error::Kv(err)) if is_cas_conflict(&err) && cas_attempt < UPDATE_CONFLICT_RETRY_MAX => {
           cas_attempt = cas_attempt.saturating_add(1);
-          hio_exec::maybe_yield().await;
+          maybe_yield().await;
         }
         Err(err) => return Err(err),
       }

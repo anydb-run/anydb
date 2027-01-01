@@ -12,7 +12,7 @@ mod shutdown;
 use core::{net::SocketAddr, pin::pin, time::Duration};
 use std::rc::Rc;
 
-use hio_exec::{Either, now_ns, select, spawn_local, timeout_at, yield_now};
+use hio_exec::{Either, cold_pin, now_ns, select, spawn_local, timeout_at, yield_now};
 use hio_net::{AcceptBackoff, NetCore, ToSockAddr};
 use hio_signal::ShutdownFlag;
 use hio_sync::{
@@ -601,14 +601,14 @@ impl<D: TcpDriver> Server<D> {
       };
       #[cfg(feature = "tls")]
       let tls = tls.clone();
-      spawn_local(async move {
+      spawn_local(cold_pin(move || async move {
         let _guard = guard;
         let _permits = permits;
         #[cfg(feature = "tls")]
         let _ = serve_one(stream, peer, env, tls).await;
         #[cfg(not(feature = "tls"))]
         let _ = serve_one(stream, peer, env).await;
-      })
+      }))
       .detach();
       true
     };

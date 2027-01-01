@@ -25,6 +25,7 @@ use anydb_spi_tenant::{
 use anydb_spi_type::{
   DatabaseId as AnydbSpiTypeDatabaseId, DeadlineMs, EngineId, PrincipalId, ResourceId, TenantId,
 };
+use hio_exec::cold_pin;
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 use ihash::HashSet;
@@ -140,8 +141,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
           format!("database \"{}\" does not exist", auth.db_name),
         )
       })?;
-    let snapshot = self
-      .pg_role_snapshot(org_id, role_id, budget)
+    let snapshot = cold_pin(|| self.pg_role_snapshot(org_id, role_id, budget))
       .await
       .map_err(engine_diag)?
       .ok_or_else(|| {
@@ -168,8 +168,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
         ),
       ));
     }
-    if self
-      .is_account_frozen(org_id, auth.principal_name.as_ref(), budget)
+    if cold_pin(|| self.is_account_frozen(org_id, auth.principal_name.as_ref(), budget))
       .await
       .map_err(engine_diag)?
     {
@@ -217,8 +216,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
         "must be superuser or replication role to start replication",
       ));
     }
-    let startup_role = self
-      .resolve_pg_role_default(org_id, role_id, db_id, budget)
+    let startup_role = cold_pin(|| self.resolve_pg_role_default(org_id, role_id, db_id, budget))
       .await
       .map_err(engine_diag)?;
     match validate_startup_role(
@@ -230,8 +228,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
       Ok(()) => {}
       Err(StartupRoleReject::Missing(name)) => {
         let target_exists = match startup_role.as_ref() {
-          Some((target_id, _)) => self
-            .pg_role_exists(org_id, *target_id, budget)
+          Some((target_id, _)) => cold_pin(|| self.pg_role_exists(org_id, *target_id, budget))
             .await
             .map_err(engine_diag)?,
           None => false,

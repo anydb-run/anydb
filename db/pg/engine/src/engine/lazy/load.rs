@@ -1,5 +1,7 @@
 //! On-demand database loading and snapshot publication.
 
+use hio_exec::{cold_pin, yield_now};
+
 use super::*;
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> {
@@ -9,6 +11,26 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
   /// replaced only after the full snapshot has been read, so concurrent tasks of
   /// this core never observe an empty directory mid-load.
   pub async fn ensure_db_loaded(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<bool> {
+    let org_key = (org_id, DatabaseId::new(0));
+    let acl_pending = {
+      let state = self.inval.db_state.borrow();
+      state
+        .get(&org_key)
+        .is_some_and(|entry| !entry.needs_full && entry.pending_schema.contains(&SchemaId::new(0)))
+    };
+    if !acl_pending && self.db_loaded(org_id, db_id) {
+      return Ok(false);
+    }
+    cold_pin(|| self.ensure_db_loaded_cold(org_id, db_id, budget)).await
+  }
+
+  #[cold]
+  async fn ensure_db_loaded_cold(
     &self,
     org_id: OrgId,
     db_id: DatabaseId,
@@ -25,16 +47,14 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
       return Ok(false);
     }
     if let Some(plan) = self.begin_incremental_refresh(org_id, db_id) {
-      let outcome = match self
-        .apply_incremental_refresh(org_id, db_id, plan, budget)
-        .await
-      {
-        Ok(outcome) => outcome,
-        Err(err) => {
-          self.mark_db_stale(org_id, db_id, 0, None);
-          return Err(err);
-        }
-      };
+      let outcome =
+        match cold_pin(|| self.apply_incremental_refresh(org_id, db_id, plan, budget)).await {
+          Ok(outcome) => outcome,
+          Err(err) => {
+            self.mark_db_stale(org_id, db_id, 0, None);
+            return Err(err);
+          }
+        };
       match outcome {
         IncrementalOutcome::Applied => return Ok(true),
         IncrementalOutcome::NeedsFull => {
@@ -43,28 +63,33 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
       }
     }
     let start_inv_gen = self.begin_db_load(org_id, db_id);
-    let (loaded, read_ts) =
-      match catalog_store::load_database(&self.catalog.kv, org_id, db_id, budget).await {
-        Ok(value) => value,
-        Err(err) => {
-          self.mark_db_stale(org_id, db_id, 0, None);
-          return Err(err);
-        }
-      };
+    let (loaded, read_ts) = match cold_pin(|| {
+      catalog_store::load_database(&self.catalog.kv, org_id, db_id, budget)
+    })
+    .await
+    {
+      Ok(value) => value,
+      Err(err) => {
+        self.mark_db_stale(org_id, db_id, 0, None);
+        return Err(err);
+      }
+    };
     // Hand the core to concurrent tasks before publishing: an invalidation
     // delivered while this snapshot was in flight must be observed by the
     // generation fence instead of being overwritten by the stale read.
-    hio_exec::yield_now().await;
+    yield_now().await;
     let Some(loaded) = loaded else {
       self.finish_missing_db(org_id, db_id, start_inv_gen, read_ts);
       return Ok(false);
     };
     let has_hnsw = !loaded.hnsw_li.is_empty();
     self.apply_loaded_db(org_id, db_id, loaded, start_inv_gen)?;
-    if let Err(err) = sweep_stale_temp_tables(self, org_id, db_id, budget).await {
+    if let Err(err) = cold_pin(|| sweep_stale_temp_tables(self, org_id, db_id, budget)).await {
       log::warn!("temporary table sweep failed: {}", err.message);
     }
-    if has_hnsw && let Err(err) = replay_hnsw_intent_li(self, org_id, db_id, budget).await {
+    if has_hnsw
+      && let Err(err) = cold_pin(|| replay_hnsw_intent_li(self, org_id, db_id, budget)).await
+    {
       // The scope is usable without a replayed batch, and the surviving intent
       // rows make the next cold load retry instead of losing the mutation.
       log::warn!("hnsw intent replay failed: {}", err.message);
@@ -82,22 +107,27 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let _interest = self.begin_org_load(org_id).await?;
-    let start_inv_gen = self.begin_db_load(org_id, db_id);
-    let (loaded, read_ts) =
-      match catalog_store::load_database(&self.catalog.kv, org_id, db_id, budget).await {
-        Ok(value) => value,
-        Err(err) => {
-          self.mark_db_stale(org_id, db_id, 0, None);
-          return Err(err);
-        }
+    cold_pin(|| async {
+      let _interest = self.begin_org_load(org_id).await?;
+      let start_inv_gen = self.begin_db_load(org_id, db_id);
+      let (loaded, read_ts) =
+        match cold_pin(|| catalog_store::load_database(&self.catalog.kv, org_id, db_id, budget))
+          .await
+        {
+          Ok(value) => value,
+          Err(err) => {
+            self.mark_db_stale(org_id, db_id, 0, None);
+            return Err(err);
+          }
+        };
+      let Some(loaded) = loaded else {
+        self.finish_missing_db(org_id, db_id, start_inv_gen, read_ts);
+        return Ok(false);
       };
-    let Some(loaded) = loaded else {
-      self.finish_missing_db(org_id, db_id, start_inv_gen, read_ts);
-      return Ok(false);
-    };
-    self.apply_loaded_db(org_id, db_id, loaded, start_inv_gen)?;
-    Ok(true)
+      self.apply_loaded_db(org_id, db_id, loaded, start_inv_gen)?;
+      Ok(true)
+    })
+    .await
   }
 
   /// Evicts a scope whose storage read found no database row.
@@ -134,24 +164,27 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
     if self.catalog.dir.borrow().org_dbs_loaded(org_id) {
       return Ok(false);
     }
-    let _interest = self.begin_org_load(org_id).await?;
-    let observed_pg = self.inval.org_cache.borrow().observe_pg(org_id, 0);
-    let db_li = self.catalog.kv.list_database_li(org_id, budget).await?;
-    let (changed, fresh) = {
-      let mut dir = self.catalog.dir.borrow_mut();
-      let changed = dir.apply_org_dbs(org_id, db_li);
-      let fresh = self.inval.org_cache.borrow().is_pg_db_fresh(observed_pg);
-      if !fresh {
-        dir.clear_org_dbs_loaded(org_id);
-        dir.bump_org_dbs_epoch(org_id);
+    cold_pin(|| async {
+      let _interest = self.begin_org_load(org_id).await?;
+      let observed_pg = self.inval.org_cache.borrow().observe_pg(org_id, 0);
+      let db_li = self.catalog.kv.list_database_li(org_id, budget).await?;
+      let (changed, fresh) = {
+        let mut dir = self.catalog.dir.borrow_mut();
+        let changed = dir.apply_org_dbs(org_id, db_li);
+        let fresh = self.inval.org_cache.borrow().is_pg_db_fresh(observed_pg);
+        if !fresh {
+          dir.clear_org_dbs_loaded(org_id);
+          dir.bump_org_dbs_epoch(org_id);
+        }
+        (changed, fresh)
+      };
+      if changed || !fresh {
+        self.catalog.catalog_snap_cache.evict_org(org_id);
+        self.catalog.sysview_snap_cache.evict_org(org_id);
       }
-      (changed, fresh)
-    };
-    if changed || !fresh {
-      self.catalog.catalog_snap_cache.evict_org(org_id);
-      self.catalog.sysview_snap_cache.evict_org(org_id);
-    }
-    Ok(true)
+      Ok(true)
+    })
+    .await
   }
 
   /// Atomically replaces the resident view of one database with `loaded`.

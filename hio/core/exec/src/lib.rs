@@ -48,7 +48,7 @@ mod blocking;
 mod blocking_job;
 #[cfg(feature = "std")]
 mod clock;
-mod cold;
+pub mod cold;
 mod cold_mutex;
 mod comb;
 #[cfg(feature = "std")]
@@ -82,7 +82,7 @@ pub use blocking::{
 };
 #[cfg(feature = "std")]
 pub use clock::{now_instant, try_now_instant};
-pub use cold::{ColdStack, cold_pin, cold_stack};
+pub use cold::{ColdStack, cold_pin, cold_stack, debug_cold_pin};
 pub use comb::{Either, join, join_all, join_wave, select, try_join, try_join_all};
 #[cfg(feature = "std")]
 pub use current_driver::{swap_current_driver, try_current_driver};

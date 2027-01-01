@@ -1,6 +1,7 @@
 //! Session teardown and idle dehydration.
 
 use anydb_pg_err::SQLSTATE_ADMIN_SHUTDOWN;
+use hio_exec::{cold_pin, try_now_ms};
 
 use super::{wire_mode::WireMode, *};
 use crate::{ADMIN_SHUTDOWN_MSG, idle::PendingOverlay};
@@ -160,7 +161,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     {
       return Ok(false);
     }
-    pinned(|| self.shutdown_terminate_slow()).await
+    cold_pin(|| self.shutdown_terminate_slow()).await
   }
 
   #[cold]
@@ -260,8 +261,7 @@ pub fn idle_deadline_ms(idle_timeout_ms: u64) -> Result<Option<DeadlineMs>> {
   if idle_timeout_ms == 0 {
     return Ok(None);
   }
-  let now =
-    hio_exec::try_now_ms().map_err(|_| Error::State("executor monotonic clock unavailable"))?;
+  let now = try_now_ms().map_err(|_| Error::State("executor monotonic clock unavailable"))?;
   Ok(Some(DeadlineMs::new(now.saturating_add(idle_timeout_ms))))
 }
 

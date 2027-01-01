@@ -30,7 +30,7 @@ use anydb_spi_tenant::SessionIdentity;
 use anydb_spi_type::{DeadlineMs, SqlType};
 use anydb_sql_dialect::{PgDialect, SessionVarStore, SqlDialect};
 use hio::{Either, select};
-use hio_exec::{sleep_until, timeout};
+use hio_exec::{cold_pin, sleep_until, timeout};
 use hio_sync::{AbortSource, AbortToken};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
@@ -123,7 +123,7 @@ pub(crate) mod text;
 pub(crate) mod wire_mode;
 
 use frame::BatchEnd;
-use seed::{ActiveCancel, Control, LoopEnd, ReadOut, ReadWait, RunEnd, SessionSeed, pinned};
+use seed::{ActiveCancel, Control, LoopEnd, ReadOut, ReadWait, RunEnd, SessionSeed};
 use text::{
   PREP_CAP, is_set_local, output_syncs_guc, prep_upsert, send_field_list, send_show_description,
   show_setting_key_with, sql_is_batchable,
@@ -314,12 +314,12 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Returns a transport or protocol failure that ends the connection.
   pub async fn run(mut self) -> Result<RunEnd> {
     match self.run_loop().await {
-      Ok(LoopEnd::Idle) => pinned(|| self.finish_idle()).await,
-      Ok(LoopEnd::Closed) => pinned(|| self.finish_closed()).await,
+      Ok(LoopEnd::Idle) => cold_pin(|| self.finish_idle()).await,
+      Ok(LoopEnd::Closed) => cold_pin(|| self.finish_closed()).await,
       Err(err) => {
         // Any error leaves the loop without running the normal close path;
         // clean up here so no KV lock or connection quota leaks.
-        pinned(|| self.cleanup_closed()).await;
+        cold_pin(|| self.cleanup_closed()).await;
         Err(err)
       }
     }

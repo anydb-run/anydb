@@ -9,6 +9,7 @@ use anydb_spi_tenant::{EngineLoginReq, TenantErr};
 use anydb_spi_type::{DeadlineMs, EngineId};
 use anydb_sql_dialect::{PgDialect, SessionVarStore, SqlDialect};
 use hio::{Either, current_net_core, select};
+use hio_exec::cold_pin;
 use ihash::HashSet;
 
 use super::*;
@@ -635,18 +636,21 @@ where
   /// The backend pid lease is returned before the transport reports the
   /// cancellation, so a shutdown storm of resumed connections cannot exhaust
   /// the org quota.
-  async fn cancel_resume(&self, pid: u32, conn: &mut Conn) -> Error {
-    // Only an administrator terminate or a shutdown aborts a parked source, so
-    // the connection reports the PostgreSQL admin-shutdown diagnostic instead
-    // of a query-cancel one before it closes.
-    let diag = PgDiag::new(SQLSTATE_ADMIN_SHUTDOWN, ADMIN_SHUTDOWN_MSG);
-    if let Err(err) = encode::send_error(conn, &diag) {
-      log::debug!("anydb_pg_server: cancelled resume diagnostic failed: {err:?}");
-    }
-    let _ = conn.flush().await;
-    let _ = conn.shutdown().await;
-    self.release_pid(pid).await;
-    Error::State("idle connection cancelled")
+  #[cold]
+  fn cancel_resume<'a>(&'a self, pid: u32, conn: &'a mut Conn) -> impl Future<Output = Error> + 'a {
+    cold_pin(move || async move {
+      // Only an administrator terminate or a shutdown aborts a parked source, so
+      // the connection reports the PostgreSQL admin-shutdown diagnostic instead
+      // of a query-cancel one before it closes.
+      let diag = PgDiag::new(SQLSTATE_ADMIN_SHUTDOWN, ADMIN_SHUTDOWN_MSG);
+      if let Err(err) = encode::send_error(conn, &diag) {
+        log::debug!("anydb_pg_server: cancelled resume diagnostic failed: {err:?}");
+      }
+      let _ = conn.flush().await;
+      let _ = conn.shutdown().await;
+      self.release_pid(pid).await;
+      Error::State("idle connection cancelled")
+    })
   }
 }
 

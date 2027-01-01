@@ -2,13 +2,13 @@
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget, Tso, tso_to_hlc_u64};
 use anydb_catalog::{
-  Catalog, Error as CatalogError, MetaKind, MetaObject, TableExtList, TableMeta,
+  Catalog, DatabaseMeta, Error as CatalogError, MetaKind, MetaObject, TableExtList, TableMeta,
   meta_object_db_prefix, meta_object_schema_prefix, obj_db_prefix, obj_key, parse_meta_object_key,
   parse_obj_key, parse_schema_key, schema_db_prefix, schema_key, table_id_of,
 };
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_type::DeadlineMs;
-use hio_exec::try_join;
+use hio_exec::{cold_pin, try_join};
 use ihash::HashMap;
 use ordkey::prefix_end;
 
@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
   Result,
-  engine::{ObjAclKind, SubscriptionEntry},
+  engine::{ObjAclEntry, ObjAclKind, RoleDefaultRoleEntry, SubscriptionEntry},
   plugin_host::{PersistedCFunc, PersistedExtension},
   sql::{EmbedTable, util::join_wave},
 };
@@ -209,24 +209,25 @@ async fn load_db_meta_objects_at<B: KvStore + Clone + 'static>(
   Ok(out)
 }
 
-/// Loads exactly one database and every object it owns.
-///
-/// The scan is bounded by `(org_id, db_id)`, so a cold database costs one
-/// metadata pass over its own rows and never enumerates the cluster. Every
-/// sub-scan reuses the database row's `read_ts`, so a concurrent DDL can never
-/// tear the snapshot across two TSOs.
-pub(crate) async fn load_database<B: KvStore + Clone + 'static>(
-  catalog: &Catalog<B>,
-  org_id: OrgId,
-  db_id: DatabaseId,
-  budget: TimeoutBudget,
-) -> Result<(Option<LoadedDb>, Tso)> {
-  catalog.cache().disable_payload_cache();
-  let (db, read_ts) = catalog.get_database_with_ts(org_id, db_id, budget).await?;
-  let Some(db) = db else {
-    return Ok((None, read_ts));
-  };
-  let deadline = budget.effective_deadline_checked()?;
+struct LoadedDbParts {
+  db: DatabaseMeta,
+  read_ts: Tso,
+  schema_rows: Vec<MetaObject>,
+  table_rows: Vec<(TableMeta, TableExtList, u64)>,
+  meta_rows: Vec<(MetaKind, MetaObject)>,
+  org_acl: (Vec<RoleDefaultRoleEntry>, Vec<ObjAclEntry>),
+}
+
+#[inline(never)]
+fn assemble_loaded_db(org_id: OrgId, db_id: DatabaseId, parts: LoadedDbParts) -> Result<LoadedDb> {
+  let LoadedDbParts {
+    db,
+    read_ts,
+    schema_rows,
+    table_rows,
+    meta_rows,
+    org_acl,
+  } = parts;
   let mut loaded = LoadedDb {
     db,
     read_ts,
@@ -248,20 +249,6 @@ pub(crate) async fn load_database<B: KvStore + Clone + 'static>(
     c_func_li: Vec::new(),
     acl: LoadedAclState::default(),
   };
-
-  // Issue 4 concurrent single-pass scans at the shared snapshot:
-  // schemas, tables, the 8 MetaKind tables (View..=Extension), and org ACLs.
-  let ((schema_rows, table_rows), (meta_rows, org_acl)) = try_join(
-    try_join(
-      load_db_schemas_at(catalog, org_id, db_id, read_ts, deadline),
-      load_db_tables_at(catalog, org_id, db_id, read_ts, deadline),
-    ),
-    try_join(
-      load_db_meta_objects_at(catalog, org_id, db_id, read_ts, deadline),
-      load_org_acl_li_at(catalog, org_id, read_ts, budget),
-    ),
-  )
-  .await?;
 
   loaded.schema_li.reserve(schema_rows.len());
   for obj in schema_rows {
@@ -359,6 +346,54 @@ pub(crate) async fn load_database<B: KvStore + Clone + 'static>(
       .obj_acl_li
       .push((org_id, DatabaseId::new(entry.obj_id), entry));
   }
+  Ok(loaded)
+}
+
+/// Loads exactly one database and every object it owns.
+///
+/// The scan is bounded by `(org_id, db_id)`, so a cold database costs one
+/// metadata pass over its own rows and never enumerates the cluster. Every
+/// sub-scan reuses the database row's `read_ts`, so a concurrent DDL can never
+/// tear the snapshot across two TSOs.
+pub(crate) async fn load_database<B: KvStore + Clone + 'static>(
+  catalog: &Catalog<B>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  budget: TimeoutBudget,
+) -> Result<(Option<LoadedDb>, Tso)> {
+  catalog.cache().disable_payload_cache();
+  let (db, read_ts) = catalog.get_database_with_ts(org_id, db_id, budget).await?;
+  let Some(db) = db else {
+    return Ok((None, read_ts));
+  };
+  let deadline = budget.effective_deadline_checked()?;
+
+  // Issue 4 concurrent single-pass scans at the shared snapshot:
+  // schemas, tables, the 8 MetaKind tables (View..=Extension), and org ACLs.
+  let ((schema_rows, table_rows), (meta_rows, org_acl)) = try_join(
+    try_join(
+      cold_pin(|| load_db_schemas_at(catalog, org_id, db_id, read_ts, deadline)),
+      cold_pin(|| load_db_tables_at(catalog, org_id, db_id, read_ts, deadline)),
+    ),
+    try_join(
+      cold_pin(|| load_db_meta_objects_at(catalog, org_id, db_id, read_ts, deadline)),
+      cold_pin(|| load_org_acl_li_at(catalog, org_id, read_ts, budget)),
+    ),
+  )
+  .await?;
+
+  let loaded = assemble_loaded_db(
+    org_id,
+    db_id,
+    LoadedDbParts {
+      db,
+      read_ts,
+      schema_rows,
+      table_rows,
+      meta_rows,
+      org_acl,
+    },
+  )?;
   Ok((Some(loaded), read_ts))
 }
 
@@ -519,46 +554,87 @@ pub(crate) async fn load_schema_point<B: KvStore + Clone + 'static>(
     return Ok(loaded);
   }
 
-  let ((schema_raw, (view_rows, seq_rows)), (enum_rows, policy_rows)) = try_join(
+  let ((schema_raw, (view_rows, seq_rows)), (enum_rows, policy_rows)) = cold_pin(|| {
     try_join(
-      txn_get_meta(&txn, &key, deadline),
       try_join(
-        scan_txn_meta(&txn, MetaKind::View, scope, deadline),
-        scan_txn_meta(&txn, MetaKind::Sequence, scope, deadline),
+        txn_get_meta(&txn, &key, deadline),
+        try_join(
+          scan_txn_meta(&txn, MetaKind::View, scope, deadline),
+          scan_txn_meta(&txn, MetaKind::Sequence, scope, deadline),
+        ),
       ),
-    ),
-    try_join(
-      scan_txn_meta(&txn, MetaKind::Enum, scope, deadline),
-      scan_txn_meta(&txn, MetaKind::Policy, scope, deadline),
-    ),
-  )
+      try_join(
+        scan_txn_meta(&txn, MetaKind::Enum, scope, deadline),
+        scan_txn_meta(&txn, MetaKind::Policy, scope, deadline),
+      ),
+    )
+  })
   .await?;
-  let ((trigger_rows, pub_rows), (sub_rows, ext_rows)) = try_join(
+  let ((trigger_rows, pub_rows), (sub_rows, ext_rows)) = cold_pin(|| {
     try_join(
-      scan_txn_meta(&txn, MetaKind::Trigger, scope, deadline),
-      scan_txn_meta(&txn, MetaKind::Publication, scope, deadline),
-    ),
-    try_join(
-      scan_txn_meta(&txn, MetaKind::Subscription, scope, deadline),
-      scan_txn_meta(&txn, MetaKind::Extension, scope, deadline),
-    ),
-  )
+      try_join(
+        scan_txn_meta(&txn, MetaKind::Trigger, scope, deadline),
+        scan_txn_meta(&txn, MetaKind::Publication, scope, deadline),
+      ),
+      try_join(
+        scan_txn_meta(&txn, MetaKind::Subscription, scope, deadline),
+        scan_txn_meta(&txn, MetaKind::Extension, scope, deadline),
+      ),
+    )
+  })
   .await?;
 
-  if let Some(raw) = schema_raw {
+  assemble_loaded_schema(
+    org_id,
+    db_id,
+    loaded,
+    SchemaPointParts {
+      schema_raw,
+      view_rows,
+      seq_rows,
+      enum_rows,
+      policy_rows,
+      trigger_rows,
+      pub_rows,
+      sub_rows,
+      ext_rows,
+    },
+  )
+}
+
+struct SchemaPointParts {
+  schema_raw: Option<Vec<u8>>,
+  view_rows: Vec<MetaObject>,
+  seq_rows: Vec<MetaObject>,
+  enum_rows: Vec<MetaObject>,
+  policy_rows: Vec<MetaObject>,
+  trigger_rows: Vec<MetaObject>,
+  pub_rows: Vec<MetaObject>,
+  sub_rows: Vec<MetaObject>,
+  ext_rows: Vec<MetaObject>,
+}
+
+#[inline(never)]
+fn assemble_loaded_schema(
+  org_id: OrgId,
+  db_id: DatabaseId,
+  mut loaded: LoadedSchema,
+  parts: SchemaPointParts,
+) -> Result<LoadedSchema> {
+  if let Some(raw) = parts.schema_raw {
     let obj = MetaObject::decode(&raw)?;
     loaded.schema = Some(decode_schema_meta(&obj)?);
   }
-  for obj in view_rows {
+  for obj in parts.view_rows {
     loaded.view_li.push(decode_view_entry(&obj)?);
   }
-  for obj in seq_rows {
+  for obj in parts.seq_rows {
     loaded.sequence_li.push(decode_seq_entry(&obj)?);
   }
-  for obj in enum_rows {
+  for obj in parts.enum_rows {
     loaded.enum_li.push(decode_enum_meta(&obj)?);
   }
-  for obj in policy_rows {
+  for obj in parts.policy_rows {
     let DecodedPolicy {
       policy_meta,
       rls_policy,
@@ -573,7 +649,7 @@ pub(crate) async fn load_schema_point<B: KvStore + Clone + 'static>(
       rls_policy,
     });
   }
-  for obj in trigger_rows {
+  for obj in parts.trigger_rows {
     let DecodedTrigger { table_id, meta } = decode_trigger(&obj)?;
     loaded.trigger_li.push(LoadedTrigger {
       object_id: obj.object_id,
@@ -581,10 +657,10 @@ pub(crate) async fn load_schema_point<B: KvStore + Clone + 'static>(
       meta,
     });
   }
-  for obj in pub_rows {
+  for obj in parts.pub_rows {
     loaded.pub_li.push(decode_publication_entry(&obj)?);
   }
-  for obj in sub_rows {
+  for obj in parts.sub_rows {
     loaded.sub_li.push(decode_subscription_entry(&obj)?);
   }
   {
@@ -595,7 +671,7 @@ pub(crate) async fn load_schema_point<B: KvStore + Clone + 'static>(
       c_func_li: &mut loaded.c_func_li,
       routine_li: &mut loaded.routine_li,
     };
-    for obj in ext_rows {
+    for obj in parts.ext_rows {
       push_extension_row(&obj, org_id, db_id, &mut ext_out)?;
     }
   }

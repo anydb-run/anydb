@@ -341,10 +341,11 @@ pub use hio_exec::{
   try_spawn_blocking_cancellable,
 };
 pub use hio_exec::{
-  Either, JoinHandle, MaybeYield, ReclaimId, ReplayBuffer, Trampoline, WakeHookId, join,
-  maybe_yield, need_preempt, register_reclaim, register_wake_hook, select, spawn_local,
-  spawn_local_in, trampoline, try_join, try_register_reclaim, try_register_wake_hook,
-  try_spawn_local, try_spawn_local_in, unregister_reclaim, unregister_wake_hook, yield_now,
+  ColdStack, Either, JoinHandle, MaybeYield, ReclaimId, ReplayBuffer, Trampoline, WakeHookId,
+  cold_pin, cold_stack, debug_cold_pin, join, maybe_yield, need_preempt, register_reclaim,
+  register_wake_hook, select, spawn_local, spawn_local_in, trampoline, try_join,
+  try_register_reclaim, try_register_wake_hook, try_spawn_local, try_spawn_local_in,
+  unregister_reclaim, unregister_wake_hook, yield_now,
 };
 pub use hio_trait::{Cap, ErrorKind, HardwareProfile, IoError, IoResult, ProfilePreset};
 #[cfg(not(target_os = "none"))]

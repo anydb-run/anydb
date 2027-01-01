@@ -2,6 +2,7 @@
 
 use anydb_base::SQLSTATE_NO_ACTIVE_SQL_TRANSACTION;
 use anydb_pg_proto::{SimpleStreamChunk, SimpleStreamStart};
+use hio_exec::cold_pin;
 
 use super::*;
 
@@ -40,7 +41,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       Err(diag) => return self.split_error(diag).await,
     };
     if second.is_none() && self.repl.is_some() && R::is_repl_cmd(first.text) {
-      let control = pinned(|| self.repl_query(first.text)).await?;
+      let control = cold_pin(|| self.repl_query(first.text)).await?;
       if matches!(control, Control::Close) {
         return Ok(Control::Close);
       }
@@ -235,7 +236,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       return Ok(Control::StopBatch);
     }
     if self.repl.is_some() && R::is_repl_cmd(sql) {
-      return pinned(|| self.repl_query(sql)).await;
+      return cold_pin(|| self.repl_query(sql)).await;
     }
     // PostgreSQL warns when `SET LOCAL` runs outside a transaction block. The
     // executor still treats it as a no-op.
