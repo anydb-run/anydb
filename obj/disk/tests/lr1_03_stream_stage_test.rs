@@ -21,7 +21,6 @@ use anydb_spi_obj::{
 use hio::{
   Runtime, spawn_local,
   time::{now_ns, sleep, timeout},
-  yield_now,
 };
 use hio_sync::Notify;
 
@@ -142,10 +141,12 @@ fn lr1_03_paused_stream_chunk_does_not_block_reads_or_writes() -> TestResult {
     }
 
     let emitted = Rc::new(Cell::new(0_usize));
+    let paused = Rc::new(Notify::new());
     let release = Rc::new(Notify::new());
     let slow_task = {
       let store = Rc::clone(&store);
       let emitted = Rc::clone(&emitted);
+      let paused = Rc::clone(&paused);
       let release = Rc::clone(&release);
       spawn_local(async move {
         let key = ObjKey::parse("lr1_03/paused").unwrap();
@@ -158,9 +159,11 @@ fn lr1_03_paused_stream_chunk_does_not_block_reads_or_writes() -> TestResult {
             || {
               let call = emitted.get();
               emitted.set(call + 1);
+              let paused = Rc::clone(&paused);
               let release = Rc::clone(&release);
               async move {
                 if call == 1 {
+                  paused.notify_one();
                   release.notified().await;
                 }
                 if call < 4 {
@@ -175,12 +178,13 @@ fn lr1_03_paused_stream_chunk_does_not_block_reads_or_writes() -> TestResult {
       })
     };
 
-    for _ in 0..10_000 {
-      if emitted.get() >= 2 {
-        break;
+    timeout(Duration::from_secs(10), async {
+      while emitted.get() < 2 {
+        paused.notified().await;
       }
-      yield_now().await;
-    }
+    })
+    .await
+    .map_err(|_| "slow stream did not pause between staged chunks")?;
     assert!(
       emitted.get() >= 2,
       "slow stream must be paused between staged chunks"
@@ -361,11 +365,13 @@ fn lr1_03_stage_total_quota_caps_concurrent_spills() -> TestResult {
   rt.block_on(Box::pin(async {
     let store = Rc::new(DiskObjStore::open_with_vol_and_seg(cfg, mem, seg_bytes).await?);
     let staged = Rc::new(Cell::new(0_usize));
+    let all_staged = Rc::new(Notify::new());
     let releases: Vec<Rc<Notify>> = (0..8).map(|_| Rc::new(Notify::new())).collect();
     let mut tasks = Vec::new();
     for (slot, release) in releases.iter().enumerate() {
       let store = Rc::clone(&store);
       let staged = Rc::clone(&staged);
+      let all_staged = Rc::clone(&all_staged);
       let release = Rc::clone(release);
       tasks.push(spawn_local(async move {
         let key = ObjKey::parse(&format!("lr1_03/quota/{slot}")).unwrap();
@@ -380,12 +386,17 @@ fn lr1_03_stage_total_quota_caps_concurrent_spills() -> TestResult {
               let call = emitted.get();
               emitted.set(call + 1);
               let staged = Rc::clone(&staged);
+              let all_staged = Rc::clone(&all_staged);
               let release = Rc::clone(&release);
               async move {
                 match call {
                   0..=2 => Ok(Some(vec![0x3C_u8; CHUNK_BYTE])),
                   3 => {
-                    staged.set(staged.get() + 1);
+                    let done = staged.get() + 1;
+                    staged.set(done);
+                    if done >= 8 {
+                      all_staged.notify_one();
+                    }
                     release.notified().await;
                     Ok(None)
                   }
@@ -398,12 +409,13 @@ fn lr1_03_stage_total_quota_caps_concurrent_spills() -> TestResult {
       }));
     }
 
-    for _ in 0..20_000 {
-      if staged.get() >= 8 {
-        break;
+    timeout(Duration::from_secs(10), async {
+      while staged.get() < 8 {
+        all_staged.notified().await;
       }
-      yield_now().await;
-    }
+    })
+    .await
+    .map_err(|_| "eight uploads did not pause after staging")?;
     assert_eq!(
       staged.get(),
       8,

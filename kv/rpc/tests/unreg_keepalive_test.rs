@@ -374,7 +374,13 @@ async fn unreg_keepalive_live_batch_get_extends_ceiling_past_reserve_ms() -> Tes
     .put(b"k".to_vec(), b"v1".to_vec(), mgr2.try_current_now_ms()?)
     .await?;
 
+  // Advance the independent client clock past the committed version so same-ms reads see `v1`.
+  let latest = client
+    .txn_get(b"k", u64::MAX, u32::MAX, mgr2.try_current_now_ms()?)
+    .await?;
+  assert!(latest.found);
   let sys_clock = HlcClock::system(DEFAULT_MAX_DRIFT_MS)?;
+  sys_clock.observe(HlcTs::new(latest.ver_ms, latest.ver_log))?;
   let snap1 = sys_clock.now()?;
   let target = client.route_shard(SHARD, mgr2.try_current_now_ms()?)?;
   let budget = CallBudget::from_timeout(Duration::from_secs(2));

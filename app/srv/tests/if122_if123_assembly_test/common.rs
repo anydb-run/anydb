@@ -41,9 +41,6 @@ use hio_chan::{CloseHandle, mpmc};
 
 #[path = "../support/port_window.rs"]
 mod port_window;
-#[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
-#[path = "../support/socket_dir.rs"]
-mod socket_dir;
 
 use port_window::{cursor_for, port_free};
 
@@ -186,7 +183,7 @@ where
   }
 
   let exe = env::current_exe().map_err(|err| test_err("current_exe", err))?;
-  let dir = unique_dir("child")?;
+  let dir = child_marker_dir()?;
   let Some(name) = dir.file_name().map(|name| name.as_encoded_bytes()) else {
     return Err(test_err("child directory", "missing file name"));
   };
@@ -249,7 +246,7 @@ where
 }
 
 #[cfg(feature = "role-consensus")]
-pub(super) fn unique_dir(tag: &str) -> TestResult<PathBuf> {
+fn child_marker_dir() -> TestResult<PathBuf> {
   use std::time::{SystemTime, UNIX_EPOCH};
 
   let seq = free_tcp_port()?;
@@ -257,11 +254,52 @@ pub(super) fn unique_dir(tag: &str) -> TestResult<PathBuf> {
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
   let dir = env::temp_dir().join(format!(
-    "anydb-if122-123-{tag}-{}-{nonce}-{seq}",
+    "anydb-if122-123-child-{}-{nonce}-{seq}",
     process::id()
   ));
-  fs::create_dir(&dir).map_err(|err| test_err("create fresh temp dir", err))?;
+  fs::create_dir(&dir).map_err(|err| test_err("create child temp dir", err))?;
   Ok(dir)
+}
+
+#[cfg(feature = "role-consensus")]
+pub(super) fn unique_dir(_tag: &str) -> TestResult<PathBuf> {
+  use core::sync::atomic::{AtomicU64, Ordering};
+
+  static NEXT_DIR_IDX: AtomicU64 = AtomicU64::new(0);
+  let pid = process::id();
+  let tmp = env::temp_dir();
+  // Keep Unix socket paths (`<dir>/admin.sock`) <= 96 bytes across macOS and Linux.
+  #[cfg(unix)]
+  let root = if tmp.as_os_str().len() > 24
+    || tmp
+      .join(format!("ad122-{pid}-999999/admin.sock"))
+      .as_os_str()
+      .len()
+      > 96
+  {
+    PathBuf::from("/tmp")
+  } else {
+    tmp
+  };
+  #[cfg(not(unix))]
+  let root = tmp;
+
+  loop {
+    let idx = NEXT_DIR_IDX.fetch_add(1, Ordering::Relaxed);
+    let dir = root.join(format!("ad122-{pid}-{idx}"));
+    #[cfg(unix)]
+    let created = {
+      use std::os::unix::fs::DirBuilderExt;
+      fs::DirBuilder::new().mode(0o700).create(&dir)
+    };
+    #[cfg(not(unix))]
+    let created = fs::create_dir(&dir);
+    match created {
+      Ok(()) => return Ok(dir),
+      Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+      Err(err) => return Err(test_err("create fresh temp dir", err)),
+    }
+  }
 }
 
 #[cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
@@ -416,7 +454,7 @@ pub(super) fn try_start_node(mut cfg: DaemonCfg) -> SrvResult<StorageNodeHandle>
   let obj_addr = SocketAddr::new(peer_base.ip(), peer_base.port() + 1);
   let admin = cfg.admin_listen;
   // Keep the Unix socket path short without unlinking an existing test's files.
-  let sock_dir = socket_dir::unique_dir("if122");
+  let sock_dir = unique_dir("if122").map_err(|err| SrvError::Server(err.to_string()))?;
   let sock_path = sock_dir.join("admin.sock");
   cfg.admin_uds = Some(sock_path.clone());
   let (stop_tx, stop_rx) = mpmc::null_async();

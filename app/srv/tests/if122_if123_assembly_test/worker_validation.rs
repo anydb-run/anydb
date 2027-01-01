@@ -174,18 +174,33 @@ fn if122_pure_consensus_mounts_witness_http_status() -> TestResult {
       use std::{
         fs,
         net::{Shutdown as StdShutdown, TcpStream},
+        path::PathBuf,
         thread::{Builder as ThreadBuilder, sleep as std_sleep},
       };
 
       use anydb_srv::server::run_generic_topology_until_unpinned;
       use hio_chan::mpmc;
 
-      let dir = unique_dir("pure_consensus")?;
+      struct DirGuard(PathBuf);
+      impl Drop for DirGuard {
+        fn drop(&mut self) {
+          let _ = fs::remove_dir_all(&self.0);
+        }
+      }
+
+      let dir_guard = DirGuard(unique_dir("pure_consensus")?);
+      let dir = dir_guard.0.clone();
       let mut cfg = base_cfg_without_dir(vec![NodeRole::Consensus])?;
       cfg.conf_dir = dir.clone();
-      cfg.engine.shared.data_dir = Some(dir.clone());
+      cfg.engine.shared.data_dir = Some(dir);
       cfg.node.peer_listen = Some(free_peer_block()?);
-      let sock = dir.join("admin.sock");
+      let sock = dir_guard.0.join("admin.sock");
+      #[cfg(unix)]
+      assert!(
+        sock.as_os_str().len() <= 96,
+        "admin UDS path exceeds 96 bytes: {}",
+        sock.display()
+      );
       cfg.admin_uds = Some(sock.clone());
       let admin = cfg.admin_listen;
       let (stop_tx, stop_rx) = mpmc::null_async();
@@ -270,7 +285,7 @@ fn if122_pure_consensus_mounts_witness_http_status() -> TestResult {
       );
       drop(stop_tx);
       join_thread(h, "join consensus node")??;
-      let _ = fs::remove_dir_all(&dir);
+      drop(dir_guard);
       Ok(())
     },
   )
