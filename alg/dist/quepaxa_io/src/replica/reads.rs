@@ -168,6 +168,11 @@ impl ReadsState {
   }
 
   #[inline]
+  pub(super) fn bump_finished_seq(&mut self) {
+    self.finished_seq = self.finished_seq.wrapping_add(1);
+  }
+
+  #[inline]
   pub(super) fn take_result(&mut self, read_id: ReadId) -> Option<ConsensusResult<Slot>> {
     self.finished.remove(&read_id)
   }
@@ -349,7 +354,7 @@ impl Replica {
   /// Incorporates a voter's [`ReadReply`] into the in-flight round and returns new transitions.
   pub fn on_read_reply(&mut self, from: NodeId, reply: ReadReply) -> Vec<ReadAction> {
     if self.fenced {
-      return self.fence_pending_reads();
+      return Vec::new();
     }
     if reply.reader_incarnation != self.incarnation {
       return Vec::new();
@@ -390,11 +395,10 @@ impl Replica {
 
   /// Re-checks the in-flight slotless read round after durable commit progress or fencing.
   pub fn poll_read_barriers(&mut self) -> Vec<ReadAction> {
-    if self.fenced {
-      return self.fence_pending_reads();
-    }
     let mut act_li: Vec<ReadAction> = take(&mut self.reads.signals).into_values().collect();
-    self.pump_read_rounds(&mut act_li);
+    if !self.fenced {
+      self.pump_read_rounds(&mut act_li);
+    }
     act_li
   }
 

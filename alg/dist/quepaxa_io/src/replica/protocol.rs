@@ -277,7 +277,9 @@ impl Replica {
     proposal: &SharedProposal,
     buf: &mut StepBuf,
   ) -> Result<bool, ()> {
-    if self.snap_through.is_some_and(|s| slot <= s) {
+    if self.snap_through.is_some_and(|s| slot <= s)
+      || self.pending_install_through.is_some_and(|s| slot <= s)
+    {
       return Ok(false);
     }
     if let Some(existing) = self.decided_map.get(&slot) {
@@ -361,6 +363,9 @@ impl Replica {
   }
 
   pub(super) fn drain_commit(&mut self, buf: &mut StepBuf) {
+    if self.pending_install_through.is_some() {
+      return;
+    }
     let before = self.next_commit_slot;
     while let Some(prop) = self.decided_map.get(&Slot(self.next_commit_slot)) {
       let slot = Slot(self.next_commit_slot);

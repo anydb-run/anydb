@@ -372,37 +372,26 @@ where
       return Err(err);
     }
     self.inner.replica.borrow().validate_compact_slot(slot)?;
-    let (snap, waiter) = loop {
-      let wait_fut = self.inner.wait_persist_drained();
-      match deadline {
-        Some(dl) => match timeout_at(dl, wait_fut).await {
-          Ok(res) => res?,
-          Err(_) => return Ok(None),
-        },
-        None => wait_fut.await?,
-      }
-      self.inner.replica.borrow().validate_compact_slot(slot)?;
-      let permit = match deadline {
-        Some(dl) => match timeout_at(dl, self.inner.acquire_persist_permit()).await {
-          Ok(res) => res?,
-          Err(_) => return Ok(None),
-        },
-        None => self.inner.acquire_persist_permit().await?,
-      };
-      if self.inner.has_queued_or_inflight_persist()
-        || self.inner.replica.borrow().has_pending_persist()
-      {
-        drop(permit);
-        continue;
-      }
-      let (snap, action) = self
-        .inner
-        .replica
-        .borrow_mut()
-        .compact_through(slot, state_byte)?;
-      let waiter = self.inner.apply_actions(vec![action], vec![permit]);
-      break (snap, waiter);
+    let Some(permit) = self
+      .inner
+      .acquire_drained_persist_permit_at(deadline, || {
+        self
+          .inner
+          .replica
+          .borrow()
+          .validate_compact_slot(slot)
+          .map_err(DriverErr::from)
+      })
+      .await?
+    else {
+      return Ok(None);
     };
+    let (snap, action) = self
+      .inner
+      .replica
+      .borrow_mut()
+      .compact_through(slot, state_byte)?;
+    let waiter = self.inner.apply_actions(vec![action], vec![permit]);
     self.inner.wake_tick();
     if let Some(w) = waiter {
       match deadline {
@@ -530,12 +519,8 @@ where
         }
         let (pending, fenced) = {
           let mut rep = self.inner.replica.borrow_mut();
-          let mut pending = rep.take_read_barrier_result(read_id);
+          let pending = rep.take_read_barrier_result(read_id);
           let fenced = pending.is_none() && rep.is_fenced();
-          if pending.is_none() && fenced {
-            let _ = rep.poll_read_barriers();
-            pending = rep.take_read_barrier_result(read_id);
-          }
           (pending, fenced)
         };
         if let Some(res) = pending {

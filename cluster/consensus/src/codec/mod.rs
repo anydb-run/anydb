@@ -194,7 +194,6 @@ pub(crate) struct FrameExpect {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WalHeaderInfo {
   pub(crate) frame_seq: u64,
-  pub(crate) parent_crc: u32,
   pub(crate) is_checkpoint: bool,
   pub(crate) cluster_id: u64,
   pub(crate) replica_id: u64,
@@ -268,6 +267,18 @@ fn check_stream_header(hdr: &WalFrameHeader, expect: FrameExpect) -> DriverResul
   Ok(())
 }
 
+#[inline]
+pub(crate) const fn is_same_wal_later_frame(
+  identity: WalIdentity,
+  next_seq: u64,
+  info: &WalHeaderInfo,
+) -> bool {
+  info.cluster_id == identity.cluster_id
+    && info.replica_id == identity.replica_id
+    && !info.is_checkpoint
+    && info.frame_seq >= next_seq
+}
+
 pub(crate) fn probe_frame_header(bytes: &[u8]) -> Option<WalHeaderInfo> {
   if bytes.len() < WAL_FRAME_HEADER_LEN {
     return None;
@@ -275,7 +286,6 @@ pub(crate) fn probe_frame_header(bytes: &[u8]) -> Option<WalHeaderInfo> {
   let hdr = parse_verified_header(bytes).ok()?;
   Some(WalHeaderInfo {
     frame_seq: hdr.frame_seq.get(),
-    parent_crc: hdr.parent_crc.get(),
     is_checkpoint: (hdr.flags & FLAG_CHECKPOINT) != 0,
     cluster_id: hdr.cluster_id.get(),
     replica_id: hdr.replica_id.get(),
@@ -576,11 +586,8 @@ pub fn decode_wal_stream_with(
     let step = match try_decode_wal_frame(&bytes[off..], expect) {
       Ok(step) => step,
       Err(err) => {
-        if find_valid_header(&bytes[off..], 0, |info| {
-          info.cluster_id == expected_id.cluster_id
-            && info.replica_id == expected_id.replica_id
-            && !info.is_checkpoint
-            && info.frame_seq == next_seq.saturating_add(1)
+        if find_valid_header(&bytes[off..], 1, |info| {
+          is_same_wal_later_frame(expected_id, next_seq, info)
         }) {
           return Err(err);
         }
@@ -597,11 +604,8 @@ pub fn decode_wal_stream_with(
           saw_zero_tail = true;
           break;
         }
-        if find_valid_header(rem, 0, |info| {
-          info.cluster_id == expected_id.cluster_id
-            && info.replica_id == expected_id.replica_id
-            && !info.is_checkpoint
-            && info.frame_seq == next_seq.saturating_add(1)
+        if find_valid_header(rem, 1, |info| {
+          is_same_wal_later_frame(expected_id, next_seq, info)
         }) {
           return Err(DriverErr::CorruptRecord(
             "wal frame after truncated tail".into(),
@@ -613,14 +617,16 @@ pub fn decode_wal_stream_with(
         return Err(DriverErr::CorruptRecord("truncated frame header".into()));
       }
       FrameStep::ZeroTail => {
-        if find_valid_header(&bytes[off..], 0, |info| {
-          info.cluster_id == expected_id.cluster_id
-            && info.replica_id == expected_id.replica_id
-            && !info.is_checkpoint
-            && info.frame_seq == next_seq
-            && info.parent_crc == tail_crc
+        let rem = &bytes[off..];
+        if find_valid_header(rem, WAL_FRAME_HEADER_LEN, |info| {
+          is_same_wal_later_frame(expected_id, next_seq, info)
         }) {
           return Err(DriverErr::CorruptRecord("wal frame after zero tail".into()));
+        }
+        if rem[WAL_FRAME_HEADER_LEN..].iter().any(|&b| b != 0) {
+          return Err(DriverErr::CorruptRecord(
+            "non-zero bytes after zero tail".into(),
+          ));
         }
         saw_zero_tail = true;
         break;

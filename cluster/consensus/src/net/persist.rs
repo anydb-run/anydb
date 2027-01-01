@@ -9,7 +9,7 @@ use std::{
   time::Duration,
 };
 
-use hio_exec::{Either, select};
+use hio_exec::{Deadline, Either, select, timeout_at};
 use hio_rpc::{RpcConn, ServerLimits};
 use hio_sync::{Notify, Semaphore};
 use hio_trait::UdpDriver;
@@ -20,7 +20,7 @@ use crate::{
   driver::StoredSnapshot,
   error::{DriverErr, DriverResult},
   snap::SnapStreamCfg,
-  spool::SnapSpoolStore,
+  spool::{SnapSpoolStore, finish_spool_cleanup},
   store::{DurableLog, SnapPayloadStore},
 };
 
@@ -350,7 +350,10 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
 
   pub(super) async fn next_persist_batch(&self) -> Option<PersistWork<L>> {
     loop {
-      if self.closed.get() {
+      if self.closed.get()
+        || self.replica.borrow().is_fenced()
+        || self.persist_queue.borrow().failed.is_some()
+      {
         return None;
       }
       {
@@ -441,6 +444,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
       }
       Rc::clone(&pq.drained_notify)
     };
+    self.persist_notify.notify_one();
     notify.notify_waiter_li();
   }
 
@@ -498,6 +502,39 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
     }
     Ok(guard)
   }
+
+  /// Waits until all queued/in-flight persistence settles and acquires a fresh permit,
+  /// re-running `check` before and after permit acquisition.
+  pub(super) async fn acquire_drained_persist_permit_at(
+    &self,
+    deadline: Option<Deadline>,
+    mut check: impl FnMut() -> DriverResult<()>,
+  ) -> DriverResult<Option<PersistPermit>> {
+    loop {
+      let wait_fut = self.wait_persist_drained();
+      match deadline {
+        Some(dl) => match timeout_at(dl, wait_fut).await {
+          Ok(res) => res?,
+          Err(_) => return Ok(None),
+        },
+        None => wait_fut.await?,
+      }
+      check()?;
+      let permit = match deadline {
+        Some(dl) => match timeout_at(dl, self.acquire_persist_permit()).await {
+          Ok(res) => res?,
+          Err(_) => return Ok(None),
+        },
+        None => self.acquire_persist_permit().await?,
+      };
+      if self.has_queued_or_inflight_persist() || self.replica.borrow().has_pending_persist() {
+        drop(permit);
+        continue;
+      }
+      check()?;
+      return Ok(Some(permit));
+    }
+  }
 }
 
 pub(super) async fn persist_loop<
@@ -508,7 +545,7 @@ pub(super) async fn persist_loop<
   inner: Rc<NodeInner<D, L, C>>,
   mut log: L,
 ) {
-  while let Some(work) = inner.next_persist_batch().await {
+  'persist: while let Some(work) = inner.next_persist_batch().await {
     let batch = match work {
       PersistWork::PruneSnapshots => {
         if inner.closed.get() {
@@ -561,19 +598,40 @@ pub(super) async fn persist_loop<
           })
         };
         if let Some((meta_next, local_next)) = stale_replace {
-          Err(DriverErr::Consensus(ConsensusErr::StaleSnapshot {
+          if let Some(reader) = guard.slots[0].spool_reader.take() {
+            finish_spool_cleanup(reader, &inner.snap_spool_cleanup_errs).await;
+          }
+          let id = guard.slots[0].id;
+          let permit = guard.slots[0].permit.take();
+          if inner.replica.borrow().is_fenced() {
+            drop(permit);
+            let fenced_err = DriverErr::Consensus(ConsensusErr::Fenced);
+            inner.fail_all_persist(fenced_err.clone());
+            guard.finish_all(Err(fenced_err));
+            inner.wake_tick();
+            inner.sync_read_barrier_wake();
+            break 'persist;
+          }
+          let follow = inner.replica.borrow_mut().abort_stale_replace(id);
+          let _ = inner.apply_actions(follow, permit.into_iter().collect());
+          guard.finish_all(Err(DriverErr::Consensus(ConsensusErr::StaleSnapshot {
             snap_slot: Slot(meta_next),
             local_slot: local_next,
-          }))
-        } else {
-          match guard.slots[0].spool_reader.take() {
-            Some(reader) => {
-              log
-                .replace_checkpoint_spooled(&records_li[0], reader, &inner.snap_spool_cleanup_errs)
-                .await
-            }
-            None => log.replace_checkpoint(&records_li[0]).await,
+          })));
+          inner.wake_tick();
+          inner.sync_read_barrier_wake();
+          if inner.replica.borrow().is_fenced() {
+            break 'persist;
           }
+          continue 'persist;
+        }
+        match guard.slots[0].spool_reader.take() {
+          Some(reader) => {
+            log
+              .replace_checkpoint_spooled(&records_li[0], reader, &inner.snap_spool_cleanup_errs)
+              .await
+          }
+          None => log.replace_checkpoint(&records_li[0]).await,
         }
       }
     };
@@ -615,6 +673,14 @@ pub(super) async fn persist_loop<
         }
         let total = guard.slots.len();
         for idx in 0..total {
+          if inner.replica.borrow().is_fenced() {
+            let fenced_err = DriverErr::Consensus(ConsensusErr::Fenced);
+            inner.fail_all_persist(fenced_err.clone());
+            guard.finish_all(Err(fenced_err));
+            inner.wake_tick();
+            inner.sync_read_barrier_wake();
+            break 'persist;
+          }
           let then = take(&mut guard.slots[idx].then);
           let id = guard.slots[idx].id;
           inner.send_envelopes(then);
@@ -646,15 +712,22 @@ pub(super) async fn persist_loop<
             Ok(follow) => {
               let _ = inner.apply_actions(follow, permits);
               inner.wake_tick();
+              if inner.replica.borrow().is_fenced() {
+                guard.finish_all(Err(DriverErr::Consensus(ConsensusErr::Fenced)));
+                break 'persist;
+              }
               if let Some(w) = guard.slots[idx].waiter.take() {
                 w.finish(Ok(()));
               }
             }
             Err(err) => {
               drop(permits);
-              guard.finish_all(Err(DriverErr::from(err)));
+              let drv_err = DriverErr::from(err);
+              inner.fail_all_persist(drv_err.clone());
+              guard.finish_all(Err(drv_err));
               inner.wake_tick();
-              break;
+              inner.sync_read_barrier_wake();
+              break 'persist;
             }
           }
         }
@@ -666,7 +739,7 @@ pub(super) async fn persist_loop<
       Err(err) => {
         inner.fence_and_notify(err.clone());
         guard.finish_all(Err(err));
-        break;
+        break 'persist;
       }
     }
   }

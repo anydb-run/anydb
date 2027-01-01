@@ -180,6 +180,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Witn
       IDLE_QUIESCE_TICKS
     };
 
+    let fenced_notified = Cell::new(replica.is_fenced());
     let event_bytes: usize = events.iter().map(event_size_bytes).sum();
     let inner = Rc::new(NodeInner {
       self_id,
@@ -187,6 +188,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Witn
       local_addrs,
       cfg,
       replica: RefCell::new(replica),
+      fenced_notified,
       last_cfg_epoch: Cell::new(init_cfg_epoch),
       last_persisted_epoch: Cell::new(log_epoch),
       last_snapshot: RefCell::new(last_snapshot),

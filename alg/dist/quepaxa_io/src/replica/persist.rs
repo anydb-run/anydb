@@ -13,6 +13,70 @@ use crate::{
 };
 
 impl Replica {
+  fn release_unpersisted_slots(&mut self, slots: &[Slot]) -> Vec<Slot> {
+    let mut cleared_slots = Vec::new();
+    for slot in slots {
+      if let Some(count) = self.unpersisted_slots.get_mut(slot) {
+        if *count <= 1 {
+          self.unpersisted_slots.remove(slot);
+          cleared_slots.push(*slot);
+        } else {
+          *count -= 1;
+        }
+      }
+    }
+    cleared_slots
+  }
+
+  /// Aborts an unexecuted stale `Replace` job without fencing, releasing its
+  /// pending persistence bookkeeping and resuming commit/read progress.
+  pub fn abort_stale_replace(&mut self, id: PersistId) -> Vec<Action> {
+    if self.fenced {
+      return Vec::new();
+    }
+    let Some(pending) = self.pending_persist.remove(&id) else {
+      return Vec::new();
+    };
+    let _ = self.release_unpersisted_slots(&pending.slots);
+    let mut cleared_install = false;
+    for effect in pending.effects {
+      match effect {
+        PersistEffect::InstallSnapshot(snap) => {
+          if self.pending_install_through == Some(snap.through_slot) {
+            self.pending_install_through = None;
+            cleared_install = true;
+          }
+        }
+        PersistEffect::InstallSnapshotMeta(meta) => {
+          if self.pending_install_through == Some(meta.through_slot) {
+            self.pending_install_through = None;
+            cleared_install = true;
+          }
+        }
+        PersistEffect::Compact { through } => {
+          if self.pending_compact_through == Some(through) {
+            self.pending_compact_through = None;
+          }
+        }
+        PersistEffect::Incarnation(_) | PersistEffect::Commits { .. } => {}
+      }
+    }
+    let mut out = Vec::new();
+    if cleared_install {
+      let mut buf = StepBuf::new(self.next_commit_slot);
+      self.drain_commit(&mut buf);
+      self.flush_step_buf(buf, &mut out);
+      if !self.fenced && self.pending_read_barrier_count() > 0 {
+        let mut read_acts = Vec::new();
+        self.pump_read_rounds(&mut read_acts);
+        if !read_acts.is_empty() {
+          self.emit_internal_read_actions(read_acts, &mut out);
+        }
+      }
+    }
+    out
+  }
+
   pub(super) fn on_persisted_inner(
     &mut self,
     id: PersistId,
@@ -22,17 +86,7 @@ impl Replica {
     let Some(pending) = self.pending_persist.remove(&id) else {
       return;
     };
-    let mut cleared_slots = Vec::new();
-    for slot in pending.slots {
-      if let Some(count) = self.unpersisted_slots.get_mut(&slot) {
-        if *count <= 1 {
-          self.unpersisted_slots.remove(&slot);
-          cleared_slots.push(slot);
-        } else {
-          *count -= 1;
-        }
-      }
-    }
+    let cleared_slots = self.release_unpersisted_slots(&pending.slots);
     let mut check_drain = false;
     let mut check_reconfig = false;
     for effect in pending.effects {

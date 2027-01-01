@@ -89,6 +89,12 @@ impl Replica {
       }
       let shared = self.intern_proposal(prop);
       if self.record_decision(slot, &shared, &mut buf).is_err() {
+        out.extend(
+          buf
+            .pre_act
+            .into_iter()
+            .filter(|a| matches!(a, Action::Dropped { .. })),
+        );
         out.extend(self.fence());
         return;
       }

@@ -137,7 +137,7 @@ async fn lr1_08_eof_last_frame_sector_tears_recover_without_last_record() {
 }
 
 #[hio::test]
-async fn lr1_08_zero_region_with_old_residual_truncates_and_appends_cleanly() {
+async fn lr1_08_zero_region_with_old_residual_rejects_and_pure_zero_truncates() {
   let dir = make_tmp_dir("zero_residual");
   let id = WalIdentity::new(82, 1).unwrap();
   let (f0, crc0) = encode_frame(id, 0, 0, &[PersistRecord::Seq { next_seq: 1 }]);
@@ -152,6 +152,18 @@ async fn lr1_08_zero_region_with_old_residual_truncates_and_appends_cleanly() {
   bytes.extend_from_slice(&old_residual);
   write_wal(&dir, &bytes);
 
+  let mut log = FsDurableLog::open_current(dir.clone())
+    .await
+    .unwrap()
+    .with_identity(id);
+  // CS1_01: higher-seq / non-zero dirty tail after zero region must fail closed without truncation.
+  assert!(matches!(log.load().await, Err(DriverErr::CorruptRecord(_))));
+  log.close().await.unwrap();
+  assert_eq!(wal_len(&dir), bytes.len() as u64);
+
+  let mut pure_zero = f0.clone();
+  pure_zero.extend_from_slice(&vec![0_u8; 8192]);
+  write_wal(&dir, &pure_zero);
   let mut log = FsDurableLog::open_current(dir.clone())
     .await
     .unwrap()

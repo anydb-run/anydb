@@ -140,36 +140,52 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
       .set(self.event_bytes.get().saturating_add(sz));
   }
 
-  /// Permanently fences the replica, retains `ProposalDropped` events for waiting
-  /// proposers, fails all pending persist jobs, and wakes tick/read/event waiters.
-  pub(super) fn fence_and_notify(&self, err: DriverErr) {
-    let fence_acts = self.replica.borrow_mut().fence();
-    self.clear_events();
-    {
-      let mut queue = self.events.borrow_mut();
-      let mut bytes = self.event_bytes.get();
-      for act in fence_acts {
-        if let Action::Dropped { key, slot, reason } = act {
-          // Bypass `push_event`'s `is_fenced()` guard so waiting proposers see `ProposalDropped`.
-          let ev = NodeEvent::Ready(ConsensusEvent::ProposalDropped {
-            key: SpiValueKey {
-              origin: SpiNodeId(key.origin.0),
-              incarnation: key.incarnation,
-              seq: key.seq,
-            },
-            slot: slot.map(|s| SpiSlot(s.0)),
-            reason: map_drop_reason(reason),
-          });
-          bytes = bytes.saturating_add(event_size_bytes(&ev));
-          queue.push_back(ev);
-        }
+  pub(super) fn push_dropped_events(&self, actions: &[Action]) -> bool {
+    let mut queue = self.events.borrow_mut();
+    let mut bytes = self.event_bytes.get();
+    let mut pushed = false;
+    for act in actions {
+      if let Action::Dropped { key, slot, reason } = act {
+        // Bypass `push_event`'s `is_fenced()` guard so waiting proposers see `ProposalDropped`.
+        let ev = NodeEvent::Ready(ConsensusEvent::ProposalDropped {
+          key: SpiValueKey {
+            origin: SpiNodeId(key.origin.0),
+            incarnation: key.incarnation,
+            seq: key.seq,
+          },
+          slot: slot.map(|s| SpiSlot(s.0)),
+          reason: map_drop_reason(*reason),
+        });
+        bytes = bytes.saturating_add(event_size_bytes(&ev));
+        queue.push_back(ev);
+        pushed = true;
       }
-      self.event_bytes.set(bytes);
     }
+    self.event_bytes.set(bytes);
+    pushed
+  }
+
+  /// Finalizes terminal fence cleanup by clearing pre-fence queued events, preserving
+  /// `ProposalDropped` notifications, failing queued persistence jobs, and waking all waiters.
+  pub(super) fn finish_fence(&self, dropped_acts: &[Action], err: DriverErr) {
+    self.fenced_notified.set(true);
+    self.clear_events();
+    let _ = self.push_dropped_events(dropped_acts);
     self.fail_all_persist(err);
     self.wake_tick();
     self.sync_read_barrier_wake();
     self.event_notify.notify_waiter_li();
+  }
+
+  /// Permanently fences the replica, retains `ProposalDropped` events for waiting
+  /// proposers, fails all pending persist jobs, and wakes tick/read/event waiters.
+  pub(super) fn fence_and_notify(&self, err: DriverErr) {
+    let fence_acts = self.replica.borrow_mut().fence();
+    if self.fenced_notified.get() && fence_acts.is_empty() {
+      self.fail_all_persist(err);
+      return;
+    }
+    self.finish_fence(&fence_acts, err);
   }
 
   pub(super) fn record_event(&self, ev: NodeEvent, pushed: &mut bool) -> bool {
@@ -178,7 +194,12 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
         *pushed = true;
         true
       }
-      PushEventStatus::Fenced => true,
+      PushEventStatus::Fenced => {
+        if !self.fenced_notified.get() {
+          self.finish_fence(&[], DriverErr::Consensus(ConsensusErr::Fenced));
+        }
+        false
+      }
       PushEventStatus::Overflow => {
         self.fence_and_notify(DriverErr::Consensus(ConsensusErr::Fenced));
         false

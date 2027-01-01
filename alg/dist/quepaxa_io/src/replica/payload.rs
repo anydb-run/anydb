@@ -188,7 +188,9 @@ impl Replica {
       }
       return Ok(Some(out));
     }
-    if self.snap_through.is_some_and(|s| meta.slot <= s) {
+    if self.snap_through.is_some_and(|s| meta.slot <= s)
+      || self.pending_install_through.is_some_and(|s| meta.slot <= s)
+    {
       return Ok(Some(Vec::new()));
     }
     let Some(payload) = self.lookup_local_payload(meta.slot, meta.key) else {

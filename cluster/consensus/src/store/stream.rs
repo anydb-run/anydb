@@ -8,7 +8,7 @@ use super::{STREAM_READ_WINDOW_BYTE, map_io};
 use crate::{
   codec::{
     FRAME_MAGIC, FrameExpect, FrameStep, WAL_FRAME_HEADER_LEN, WalHeaderInfo, WalIdentity,
-    is_torn_frame_tail, probe_frame_header, try_decode_wal_frame,
+    is_same_wal_later_frame, is_torn_frame_tail, probe_frame_header, try_decode_wal_frame,
   },
   error::{DriverErr, DriverResult},
 };
@@ -152,13 +152,10 @@ pub(super) async fn read_stream_aligned<D: FsDriver>(
           if is_checkpoint {
             return Err(err);
           }
-          // Do not filter by a corrupted frame's own stored hdr_crc; a flipped hdr_crc
-          // would hide valid subsequent frames and cause premature tail truncation.
-          let tail = scan_wal_tail(driver, file, &buf[pos..], file_off, eof, |info| {
-            info.cluster_id == identity.cluster_id
-              && info.replica_id == identity.replica_id
-              && !info.is_checkpoint
-              && info.frame_seq == next_seq.saturating_add(1)
+          // Skip byte 0 of `&buf[pos..]` so a sector-torn final frame's own intact header
+          // does not mask itself as a later valid frame; scan every later byte through EOF.
+          let tail = scan_wal_tail(driver, file, &buf[pos + 1..], file_off, eof, |info| {
+            is_same_wal_later_frame(identity, next_seq, info)
           })
           .await?;
           if tail.has_later || !tail.disk_tail_all_zero {
@@ -185,11 +182,8 @@ pub(super) async fn read_stream_aligned<D: FsDriver>(
             stopped = true;
             break;
           }
-          let tail = scan_wal_tail(driver, file, rem, file_off, eof, |info| {
-            info.cluster_id == identity.cluster_id
-              && info.replica_id == identity.replica_id
-              && !info.is_checkpoint
-              && info.frame_seq == next_seq.saturating_add(1)
+          let tail = scan_wal_tail(driver, file, &rem[1..], file_off, eof, |info| {
+            is_same_wal_later_frame(identity, next_seq, info)
           })
           .await?;
           if tail.has_later {
@@ -209,16 +203,23 @@ pub(super) async fn read_stream_aligned<D: FsDriver>(
               "truncated checkpoint frame".into(),
             ));
           }
-          let tail = scan_wal_tail(driver, file, &buf[pos..], file_off, eof, |info| {
-            info.cluster_id == identity.cluster_id
-              && info.replica_id == identity.replica_id
-              && !info.is_checkpoint
-              && info.frame_seq == next_seq
-              && info.parent_crc == tail_crc
-          })
+          let rem = &buf[pos..];
+          let tail = scan_wal_tail(
+            driver,
+            file,
+            &rem[WAL_FRAME_HEADER_LEN..],
+            file_off,
+            eof,
+            |info| is_same_wal_later_frame(identity, next_seq, info),
+          )
           .await?;
           if tail.has_later {
             return Err(DriverErr::CorruptRecord("wal frame after zero tail".into()));
+          }
+          if rem[WAL_FRAME_HEADER_LEN..].iter().any(|&b| b != 0) || !tail.disk_tail_all_zero {
+            return Err(DriverErr::CorruptRecord(
+              "non-zero bytes after zero tail".into(),
+            ));
           }
           stopped = true;
           break;

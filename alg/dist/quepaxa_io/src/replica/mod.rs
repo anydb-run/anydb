@@ -297,7 +297,8 @@ impl Replica {
         .is_some_and(|&s| s.0 >= self.next_commit_slot)
   }
 
-  /// Permanently fences this replica and emits [`Action::Dropped`] for unfinished local proposals.
+  /// Permanently fences this replica, fails pending read barriers, and emits
+  /// [`Action::Dropped`] for unfinished local proposals.
   pub fn fence(&mut self) -> Vec<Action> {
     if self.fenced {
       return Vec::new();
@@ -309,6 +310,13 @@ impl Replica {
     self.unpersisted_slots.clear();
     self.pending_gap_slots.clear();
     self.proposer_map.clear();
+    let read_acts = self.fence_pending_reads();
+    if read_acts.is_empty() {
+      self.reads.bump_finished_seq();
+    } else {
+      let mut ignored = Vec::new();
+      self.emit_internal_read_actions(read_acts, &mut ignored);
+    }
     let mut dropped: Vec<(ValueKey, Option<Slot>)> = self.live_proposals.drain().collect();
     dropped.sort_unstable_by_key(|(key, _)| *key);
     dropped

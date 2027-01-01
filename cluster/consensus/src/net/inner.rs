@@ -65,6 +65,7 @@ pub(super) struct NodeInner<D: UdpDriver, L: DurableLog, C: RpcConn = PlainConn<
   pub(super) local_addrs: Vec<SocketAddr>,
   pub(super) cfg: WitnessNetCfg,
   pub(super) replica: RefCell<Replica>,
+  pub(super) fenced_notified: Cell<bool>,
   pub(super) last_cfg_epoch: Cell<u64>,
   pub(super) last_persisted_epoch: Cell<u64>,
   pub(super) last_snapshot: RefCell<Option<StoredSnapshot>>,
@@ -125,14 +126,8 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
   }
 
   pub(super) fn sync_read_barrier_wake(&self) {
-    let (seq, fenced_pending) = {
-      let rep = self.replica.borrow();
-      (
-        rep.read_barrier_finished_seq(),
-        rep.is_fenced() && rep.pending_read_barrier_count() > 0,
-      )
-    };
-    if seq != self.read_barrier_seq.get() || fenced_pending {
+    let seq = self.replica.borrow().read_barrier_finished_seq();
+    if seq != self.read_barrier_seq.get() {
       self.read_barrier_seq.set(seq);
       self.read_barrier_wake.notify_waiter_li();
     }
@@ -460,6 +455,15 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
     permits: Vec<PersistPermit>,
     mut spool_reader: Option<<L::Spool as SnapSpoolStore>::Reader>,
   ) -> Option<PersistWaiter> {
+    if self.replica.borrow().is_fenced() {
+      drop(permits);
+      drop(spool_reader);
+      if !self.fenced_notified.get() {
+        self.finish_fence(&actions, DriverErr::Consensus(ConsensusErr::Fenced));
+      }
+      return None;
+    }
+
     let mut permit_iter = permits.into_iter();
     let mut immediate_env = Vec::new();
     let mut need_snaps = Vec::new();
