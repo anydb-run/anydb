@@ -15,13 +15,14 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use ec_stripe::EcProfile;
-use hio::time::sleep;
+use hio::{time::sleep, yield_now};
 
 #[derive(Clone, Default)]
 struct StaggeredStreamDrive {
   inner: MemObjStore,
   chunk_delays_ms: Rc<RefCell<Vec<u64>>>,
   stream_chunks: Rc<Cell<usize>>,
+  chunk1_at: Rc<Cell<Option<Instant>>>,
   chunk4_at: Rc<Cell<Option<Instant>>>,
 }
 
@@ -34,6 +35,7 @@ impl StaggeredStreamDrive {
 
   fn reset_stream_stats(&self) {
     self.stream_chunks.set(0);
+    self.chunk1_at.set(None);
     self.chunk4_at.set(None);
   }
 }
@@ -84,6 +86,7 @@ impl ObjStreamStore for StaggeredStreamDrive {
         let idx = Rc::clone(&idx);
         let delays = Rc::clone(&self.chunk_delays_ms);
         let stream_chunks = Rc::clone(&self.stream_chunks);
+        let chunk1_at = Rc::clone(&self.chunk1_at);
         let chunk4_at = Rc::clone(&self.chunk4_at);
         async move {
           let piece = chunk_fut.await?;
@@ -91,6 +94,9 @@ impl ObjStreamStore for StaggeredStreamDrive {
             let cur = idx.get();
             idx.set(cur + 1);
             stream_chunks.set(cur + 1);
+            if cur == 1 && chunk1_at.get().is_none() {
+              chunk1_at.set(Some(Instant::now()));
+            }
             if cur == 4 && chunk4_at.get().is_none() {
               chunk4_at.set(Some(Instant::now()));
             }
@@ -154,11 +160,18 @@ async fn make_4p2_cluster(
 }
 
 fn make_pack_items(count: usize, item_len: usize, seed: u8) -> Vec<Vec<u8>> {
+  let mut page = [0_u8; 4096];
   (0..count)
     .map(|idx| {
-      (0..item_len)
-        .map(|off| seed.wrapping_add(((idx * 17 + off) & 0xff) as u8))
-        .collect()
+      for (off, byte) in page.iter_mut().enumerate() {
+        *byte = seed.wrapping_add(((idx * 17 + off) & 0xff) as u8);
+      }
+      let mut out = Vec::with_capacity(item_len);
+      while out.len() < item_len {
+        let take = (item_len - out.len()).min(page.len());
+        out.extend_from_slice(&page[..take]);
+      }
+      out
     })
     .collect()
 }
@@ -201,20 +214,26 @@ async fn fast_shard_notify_does_not_reset_slow_shard_shed_deadline() {
     .collect();
   let pack_key = ObjKey::parse("sq/lag-shed-fast-notify").unwrap();
 
-  let started = Instant::now();
+  // Yield after synchronous buffer allocation so the executor refreshes its wheel clock
+  // before chunk delays and `lag_sleep` are armed.
+  yield_now().await;
   let sealed = cluster
     .put_ec_packed_batch_with_refs(&pack_key, 101, &items, PutCond::if_absent())
     .await
     .unwrap();
 
-  let chunk4_elapsed = drives[0]
+  let chunk1_at = drives[0]
+    .chunk1_at
+    .get()
+    .expect("drive 0 must receive streamed chunk 1");
+  let shed_elapsed = drives[0]
     .chunk4_at
     .get()
     .expect("drive 0 must receive streamed chunk 4")
-    .saturating_duration_since(started);
+    .saturating_duration_since(chunk1_at);
   assert!(
-    chunk4_elapsed < Duration::from_millis(55),
-    "chunk 4 delayed to {chunk4_elapsed:?}; fast-shard notify reset lag_sleep"
+    shed_elapsed < Duration::from_millis(45),
+    "chunk 4 delayed to {shed_elapsed:?} after chunk 1; fast-shard notify reset lag_sleep"
   );
   assert_eq!(
     drives[5].stream_chunks.get(),
@@ -256,19 +275,27 @@ async fn recovered_slot_keeps_remaining_budget_and_quorum_blocks_premature_shed(
     .collect();
   let key_recover = ObjKey::parse("sq/partial-recover").unwrap();
 
-  let started = Instant::now();
+  yield_now().await;
   let sealed = cluster
     .put_ec_packed_batch_with_refs(&key_recover, 202, &items, PutCond::if_absent())
     .await
     .unwrap();
-  let chunk4_elapsed = drives[0]
+  let chunk1_at = drives[0]
+    .chunk1_at
+    .get()
+    .expect("drive 0 must receive streamed chunk 1");
+  let shed_elapsed = drives[0]
     .chunk4_at
     .get()
     .expect("drive 0 must receive streamed chunk 4")
-    .saturating_duration_since(started);
+    .saturating_duration_since(chunk1_at);
   assert!(
-    chunk4_elapsed < Duration::from_millis(70),
-    "drive 5 shed waited {chunk4_elapsed:?} instead of keeping original 50ms window"
+    shed_elapsed >= Duration::from_millis(45),
+    "drive 5 shed fired too early ({shed_elapsed:?}) before original 50ms window"
+  );
+  assert!(
+    shed_elapsed < Duration::from_millis(70),
+    "drive 5 shed waited {shed_elapsed:?} after chunk 1 instead of keeping original 50ms window"
   );
   assert!(
     drives[4].stream_chunks.get() > 4,
@@ -305,6 +332,7 @@ async fn recovered_slot_keeps_remaining_budget_and_quorum_blocks_premature_shed(
     .map(|(i, b)| (i as u64 + 1, b.as_slice()))
     .collect();
   let key_quorum = ObjKey::parse("sq/quorum-hold").unwrap();
+  yield_now().await;
   let q_sealed = q_cluster
     .put_ec_packed_batch_with_refs(&key_quorum, 303, &q_items, PutCond::if_absent())
     .await
