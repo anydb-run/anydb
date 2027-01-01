@@ -11,6 +11,7 @@ use anydb_spi_kv::KvStore;
 use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::{
   self as proto, CmdArg, CmdArgLi, Error, RequestCursor, RequestDecoder, RespFrame, RespVersion,
+  put_ok,
 };
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
@@ -590,11 +591,14 @@ impl Session {
         res?
       }
       CmdId::Select => {
-        if storage::number::<u64>(args[0].as_bytes())? == self.db {
-          Reply::status(b"OK")
-        } else {
+        if storage::number::<u64>(args[0].as_bytes())? != self.db {
           return Err(Failure::Command("NOPERM database not granted"));
         }
+        if !sink.fits(5) {
+          return Err(Failure::Oversize);
+        }
+        put_ok(sink.out)?;
+        return Ok(());
       }
       CmdId::ScriptExists
       | CmdId::ScriptFlush

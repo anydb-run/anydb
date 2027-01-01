@@ -2,6 +2,7 @@
 
 mod codec;
 mod floor;
+mod keepalive;
 mod publish;
 mod window;
 
@@ -12,10 +13,13 @@ use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{Epoch, HlcTs, ShardId};
 use hio_sync::Notify;
 
-pub use self::codec::{
-  CoverageMember, CoverageRoster, GcFloorProof, MemberSafeReport, ReaderLease, ReaderRegReq,
-};
 pub(crate) use self::window::ReadWindow;
+pub use self::{
+  codec::{
+    CoverageMember, CoverageRoster, GcFloorProof, MemberSafeReport, ReaderLease, ReaderRegReq,
+  },
+  keepalive::KeepaliveStep,
+};
 use self::{
   codec::{GuardRecord, publish_guard_record, read_protection_err},
   publish::{GuardPublishState, GuardWritePhase, PublishGuard},

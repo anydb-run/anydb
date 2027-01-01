@@ -1,14 +1,20 @@
 //! Admission covers the complete request, including intent lookups and empty results.
 //! Separate RPCs have no shared reader identity and do not authorize history reclamation.
 
-use std::{rc::Rc, time::Duration};
+use std::{
+  rc::{Rc, Weak},
+  time::Duration,
+};
 
 use anydb_kv_lsm::{LsmEngine, ReadSpan};
-use anydb_kv_shard::{READ_RESERVE_MS, ReadGuard, ReadProtectionKind, ReaderRegReq, ShardErr};
+use anydb_kv_shard::{
+  KeepaliveStep, READ_RESERVE_MS, READ_RESERVE_PREFETCH_LEAD_MS, ReadGuard, ReadProtectionKind,
+  ReaderRegReq, ShardErr, ShardMgr,
+};
 use anydb_kv_txn::{ScanProjection, ScanWindow, scan_shard_mvcc_window};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::{Epoch, ShardId};
-use hio_exec::try_spawn_local;
+use hio_exec::{sleep, try_spawn_local};
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
 
@@ -130,6 +136,7 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
             self.mgr.clear_reserve_prefetch_queued(&guard);
           }
         }
+        self.maybe_spawn_unregistered_keepalive(shard, &guard, ctx)?;
         return Ok(guard);
       }
       // Shield `reserve_read` on the single-core executor so RPC stream cancellation
@@ -159,9 +166,32 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
         .mgr
         .validate_read(&guard, self.live_now_ms()?)
         .map_err(|err| self.map_guard_err(shard, ctx, err))?;
+      self.maybe_spawn_unregistered_keepalive(shard, &guard, ctx)?;
       return Ok(guard);
     }
     Ok(guard)
+  }
+
+  fn maybe_spawn_unregistered_keepalive(
+    &self,
+    shard: ShardId,
+    guard: &ReadGuard,
+    ctx: GuardErrCtx,
+  ) -> Result<(), KvRpcErr> {
+    if !matches!(ctx, GuardErrCtx::Unregistered) || self.clock_override.is_some() {
+      return Ok(());
+    }
+    let now_ms = self.live_now_ms()?;
+    let epoch = guard.epoch();
+    if self.mgr.note_unregistered_read(guard, now_ms) {
+      let mgr_weak = Rc::downgrade(&self.mgr);
+      if let Ok(handle) = try_spawn_local(keepalive_reserve_loop(mgr_weak, shard, epoch)) {
+        handle.detach();
+      } else {
+        self.mgr.clear_keepalive_running(shard, epoch);
+      }
+    }
+    Ok(())
   }
 
   pub(super) async fn begin_snapshot(
@@ -492,6 +522,61 @@ impl<O: ObjStore + ObjStreamStore + Clone + 'static, D: FsExtDriver, W: WallCloc
         scan_leased_window(eng, req, lease.read_ts)
       })
       .await
+  }
+}
+
+struct KeepaliveRunningGuard<O, D> {
+  mgr_weak: Weak<ShardMgr<O, D>>,
+  shard: ShardId,
+  epoch: Epoch,
+}
+
+impl<O, D> Drop for KeepaliveRunningGuard<O, D> {
+  fn drop(&mut self) {
+    if let Some(mgr) = self.mgr_weak.upgrade() {
+      mgr.clear_keepalive_running(self.shard, self.epoch);
+    }
+  }
+}
+
+async fn keepalive_reserve_loop<O: ObjStore + Clone + 'static, D: FsExtDriver>(
+  mgr_weak: Weak<ShardMgr<O, D>>,
+  shard: ShardId,
+  epoch: Epoch,
+) {
+  let _running_guard = KeepaliveRunningGuard {
+    mgr_weak: Weak::clone(&mgr_weak),
+    shard,
+    epoch,
+  };
+  let post_prefetch_sleep_ms = READ_RESERVE_MS
+    .saturating_sub(READ_RESERVE_PREFETCH_LEAD_MS)
+    .saturating_sub(40)
+    .max(50);
+  loop {
+    let Some(mgr) = mgr_weak.upgrade() else {
+      break;
+    };
+    let Ok(now_ms) = mgr.try_current_now_ms() else {
+      break;
+    };
+    match mgr.next_keepalive_step(shard, epoch, now_ms) {
+      None => break,
+      Some(KeepaliveStep::SleepMs(ms)) => {
+        drop(mgr);
+        sleep(Duration::from_millis(ms)).await;
+      }
+      Some(KeepaliveStep::Prefetch { ceiling_ms }) => {
+        if let Some(ceiling_ms) = ceiling_ms {
+          let _ = mgr.prefetch_reserve_read(shard, epoch, ceiling_ms).await;
+        } else {
+          mgr.clear_reserve_prefetch_queued_for(shard, epoch);
+          break;
+        }
+        drop(mgr);
+        sleep(Duration::from_millis(post_prefetch_sleep_ms)).await;
+      }
+    }
   }
 }
 

@@ -14,6 +14,7 @@ use super::state::{
 };
 
 pub(super) const STAGE_SWEEP_BATCH_PER_DRIVE: usize = 128;
+const SCRUB_PERSIST_STRIDE: u32 = 4;
 
 pub(super) fn logical_key_from_shard_key(key0: &str) -> Option<&str> {
   let (_, rest) = key0.split_once('/')?;
@@ -50,6 +51,7 @@ where
     self.scrub_active = false;
     self.scrub_prefer_next = false;
     self.in_backoff = false;
+    self.scrub_persist_stride = 0;
     self.next_scrub_at = (Instant::now() + self.cfg.scrub_interval).max(self.startup_ready_at);
     self.reset_scrub_batch();
     self.state_dirty = true;
@@ -79,11 +81,7 @@ where
     self.reset_drain_batch();
     self.persist_state().await;
     if self.scrub_active && !self.in_backoff && !self.cfg.pass_cooldown.is_zero() {
-      self.next_scrub_at = self
-        .next_scrub_at
-        .max(Instant::now() + self.cfg.pass_cooldown)
-        .max(self.startup_ready_at);
-      self.need_pass_reset = true;
+      self.schedule_pass_cooldown();
     } else {
       self.budget.reset_pass();
       self.need_pass_reset = false;
@@ -176,11 +174,28 @@ where
     false
   }
 
-  /// Persists scrub state only when the current step actually advanced state.
+  /// Persists scrub state only when the current step actually advanced state,
+  /// throttling steady-state mid-round checkpoints while `pass_cooldown` is active.
   async fn persist_if_progress(&mut self, progressed: bool) {
-    if progressed && self.state_dirty {
-      self.persist_state().await;
+    if !progressed || !self.state_dirty {
+      return;
     }
+    let degraded_flipped = self.partitions.values().any(|p| {
+      p.dirty
+        && p
+          .persisted
+          .as_ref()
+          .map_or(p.degraded, |fp| fp.1 != p.degraded)
+    });
+    let must_persist =
+      !self.scrub_active || self.stop.hit() || self.cfg.pass_cooldown.is_zero() || degraded_flipped;
+    if !must_persist {
+      self.scrub_persist_stride = self.scrub_persist_stride.saturating_add(1);
+      if self.scrub_persist_stride < SCRUB_PERSIST_STRIDE {
+        return;
+      }
+    }
+    self.persist_state().await;
   }
 
   async fn scrub_global_page(&mut self) {
@@ -331,6 +346,7 @@ where
       && page.truncated
       && !saw_defer
       && !fg_now
+      && !self.budget.is_exhausted()
       && !self.budget.is_scan_exhausted()
     {
       self.grow_scrub_batch();
@@ -342,7 +358,10 @@ where
       if !self.stop.hit() {
         self.sweep_stale_stages().await;
       }
-    } else if !interrupted && !self.stop.hit() && (fg_now || self.budget.is_scan_exhausted()) {
+    } else if !interrupted
+      && !self.stop.hit()
+      && (fg_now || self.budget.is_exhausted() || self.budget.is_scan_exhausted())
+    {
       self.end_exhausted_pass().await;
     } else {
       self.persist_if_progress(progressed).await;
@@ -594,13 +613,18 @@ where
       }
       let part = self.partitions.entry(pid).or_default();
       (part.degraded, part.dirty, self.state_dirty) = (true, true, true);
-      if saw_defer || !page.truncated || fg_now || self.budget.is_scan_exhausted() {
+      if saw_defer
+        || !page.truncated
+        || fg_now
+        || self.budget.is_exhausted()
+        || self.budget.is_scan_exhausted()
+      {
         self.reset_scrub_batch();
       } else {
         self.grow_scrub_batch();
       }
     }
-    if fg_now || self.budget.is_scan_exhausted() {
+    if fg_now || self.budget.is_exhausted() || self.budget.is_scan_exhausted() {
       self.end_exhausted_pass().await;
       return false;
     }

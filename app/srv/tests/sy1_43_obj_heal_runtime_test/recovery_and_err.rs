@@ -303,3 +303,39 @@ fn ec_scrub_progresses_when_pass_cooldown_exceeds_max_dur_per_pass() -> TestResu
     Ok(())
   }))
 }
+
+#[test]
+fn ec_scrub_honors_pass_cooldown_across_pages_without_exhausting_budget() -> TestResult {
+  Runtime::new()?.block_on(Box::pin(async {
+    let (pool, drives) = open_cluster().await?;
+    for idx in 0..12_u32 {
+      let key = ObjKey::parse(&format!("sy1_43/page-cooldown/obj-{idx:02}"))?;
+      put_ec_bytes(&pool, &key, 0x4C, 32 * 1024).await?;
+    }
+    clear_logs(&drives);
+
+    let cfg = ObjHealLoopCfg {
+      scrub_interval: Duration::from_millis(5),
+      pass_cooldown: Duration::from_millis(80),
+      scrub_batch: 2,
+      max_scrub_batch: 2,
+      resolve_concurrency: 4,
+      budget: HealBudgetCfg {
+        max_obj_per_pass: Some(16),
+        ..HealBudgetCfg::default()
+      },
+      ..ObjHealLoopCfg::default()
+    };
+    let stop = Shutdown::new();
+    let handle = spawn_ec_heal_loop_with_cfg(pool, &stop, cfg)?;
+    sleep(Duration::from_millis(200)).await;
+    finish_heal(&stop, handle).await?;
+
+    let scanned = drives[0].head_log.borrow().len();
+    assert!(
+      (4..=8).contains(&scanned),
+      "expected non-exhausted pages to honor pass_cooldown (4..=8 heads in 200ms), got {scanned}"
+    );
+    Ok(())
+  }))
+}

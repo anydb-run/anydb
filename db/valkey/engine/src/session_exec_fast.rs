@@ -21,7 +21,7 @@ use crate::{
     expire::ms_to_rounded_secs,
     expire_index::encode_index_key,
     hash_ttl::{HASH_TTL_SUBKEY_TAG, decode_field_expiry},
-    key, live_string, number, pack, split,
+    key, number, pack, split,
     string_cond::parse_unconditional_set_expiry,
   },
   tracking::TrackingHandle,
@@ -331,8 +331,14 @@ async fn exec_get<K: KvStore>(
   let raw = key_arg.as_bytes();
   session.access.check(raw, false)?;
   let value = load_meta_value(store, head, raw, io.key_scratch).await?;
-  let now = value.as_ref().map_or(0, |_| resolve_now(io.batch_now));
-  let body = live_string(value.as_deref(), now)?;
+  let body = match value.as_deref().map(split).transpose()? {
+    None => None,
+    Some((0, TAG_STRING, body)) => Some(body),
+    Some((0, ..)) => return Err(WRONGTYPE),
+    Some((expiry, ..)) if expiry <= resolve_now(io.batch_now) => None,
+    Some((_, TAG_STRING, body)) => Some(body),
+    Some(_) => return Err(WRONGTYPE),
+  };
   put_bulk_checked(io.sink, body)
 }
 

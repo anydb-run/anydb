@@ -89,9 +89,9 @@ impl ObjHealLoopCfg {
     Self {
       scrub_interval: Duration::from_secs(1800),
       startup_cooldown: Duration::from_secs(60),
-      pass_cooldown: Duration::from_millis(900),
+      pass_cooldown: Duration::from_millis(1500),
       drain_batch: 64,
-      scrub_batch: 16,
+      scrub_batch: 64,
       max_scrub_batch: 64,
       resolve_concurrency: 8,
       dedup_cap: 4096,
@@ -105,7 +105,7 @@ impl ObjHealLoopCfg {
         burst_byte: Some(512 * 1024),
         max_scan_byte_per_pass: Some(4 * 1024 * 1024),
         max_dur_per_pass: Some(Duration::from_millis(100)),
-        max_obj_per_pass: Some(16),
+        max_obj_per_pass: Some(64),
         min_throttle_scale_bps: 100,
         ..HealBudgetCfg::default()
       },
@@ -147,6 +147,7 @@ struct LoopState<B, M> {
   scrub_prefer_next: bool,
   in_backoff: bool,
   need_pass_reset: bool,
+  scrub_persist_stride: u32,
   next_scrub_at: Instant,
   startup_ready_at: Instant,
   scrub_page_limit: usize,
@@ -190,6 +191,7 @@ where
       scrub_prefer_next: false,
       in_backoff: false,
       need_pass_reset: false,
+      scrub_persist_stride: 0,
       next_scrub_at,
       startup_ready_at,
       scrub_page_limit,
@@ -245,6 +247,15 @@ where
     let now = Instant::now();
     now >= self.next_scrub_at && now >= self.startup_ready_at
   }
+  fn schedule_pass_cooldown(&mut self) {
+    if self.scrub_active && !self.in_backoff && !self.cfg.pass_cooldown.is_zero() {
+      self.next_scrub_at = self
+        .next_scrub_at
+        .max(Instant::now() + self.cfg.pass_cooldown)
+        .max(self.startup_ready_at);
+      self.need_pass_reset = true;
+    }
+  }
   fn reset_deferred_pass_on_wake(&mut self) {
     if self.need_pass_reset
       || self
@@ -279,6 +290,7 @@ where
     self.budget.reset_pass();
   }
   async fn persist_state(&mut self) {
+    self.scrub_persist_stride = 0;
     persist_scrub_snapshot(
       &mut self.seq,
       &self.global_cursor,
@@ -629,6 +641,12 @@ where
           continue;
         }
         self.run_scrub_step().await;
+        if self.stop.hit() {
+          break;
+        }
+        if self.scrub_active && !self.in_backoff {
+          self.schedule_pass_cooldown();
+        }
         self.scrub_prefer_next &= self.scrub_active;
         yield_now().await;
         continue;
