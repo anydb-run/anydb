@@ -15,20 +15,7 @@ workspace = true
 
 [features]
 minimal = []
-default = [
-  "role-sql",
-  "role-kv",
-  "role-obj",
-  "role-s3",
-  "role-consensus",
-  "role-cron",
-  "role-compact",
-  "builtin_all",
-  "pg_abi",
-  "dns",
-  "mail_send",
-  "quic-mtls"
-]
+default = ["role-full"]
 quic-mtls = [
   "dep:hio_quic",
   "dep:hio_quic_plain",
@@ -36,7 +23,6 @@ quic-mtls = [
   "hio_rpc/quic-mtls"
 ]
 # These presets use the same feature gates as CompiledRoleMask.
-# Keep the existing default independent of the external workerd toolchain.
 proto-pg = ["role-sql"]
 proto-s3 = ["role-s3"]
 proto-dns = ["dns"]

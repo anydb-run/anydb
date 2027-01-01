@@ -117,7 +117,7 @@ fn stash_buf(buf: &mut Vec<u8>, body: &[u8]) {
 }
 
 #[inline]
-fn take_tag_body<'a>(conn: &'a mut Conn, tag: u8) -> Result<std::result::Result<&'a [u8], PgDiag>> {
+fn take_tag_body(conn: &mut Conn, tag: u8) -> Result<StdResult<&[u8], PgDiag>> {
   let Some(frame) = conn.try_read_buffered_frame()? else {
     return Ok(Err(PgDiag::new(
       SQLSTATE_PROTOCOL_VIOLATION,
@@ -139,7 +139,7 @@ enum BindAction {
 enum ParseAction {
   Complete,
   CapErr,
-  DecodeErr(PgDiag),
+  DecodeErr(Box<PgDiag>),
   ExecErr(Box<PgDiag>),
   Stop(Option<TimeoutKind>),
 }
@@ -357,7 +357,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         encode::send_be(&mut self.conn, &BeMessage::ParseComplete)?;
         Control::Continue
       }
-      ParseAction::DecodeErr(diag) => pinned(|| self.fail_frame(b'P', diag)).await?,
+      ParseAction::DecodeErr(diag) => pinned(|| self.fail_frame(b'P', *diag)).await?,
       ParseAction::CapErr => {
         let diag = PgDiag::new(
           SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
@@ -392,11 +392,11 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     } = self;
     let body = match take_tag_body(conn, b'P')? {
       Ok(body) => body,
-      Err(diag) => return Ok(ParseAction::DecodeErr(diag)),
+      Err(diag) => return Ok(ParseAction::DecodeErr(Box::new(diag))),
     };
     let mut g = ParseScratchGuard::take();
     if let Err(err) = encode::decode_parse_into(&mut g.0, body) {
-      return Ok(ParseAction::DecodeErr(err.diag()));
+      return Ok(ParseAction::DecodeErr(Box::new(err.diag())));
     }
     if !prep.contains_key(g.0.statement) && prep.len() >= PREP_CAP {
       return Ok(ParseAction::CapErr);

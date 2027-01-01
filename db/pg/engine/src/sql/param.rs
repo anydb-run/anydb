@@ -121,7 +121,7 @@ const fn is_plain_text_ty(ty: SqlType) -> bool {
 /// Whether `ty` is unpacked via `SqlArray` rather than scalar opaque handling.
 #[inline]
 const fn is_unpacked_array_ty(ty: SqlType) -> bool {
-  ty == SqlType::AnyArray
+  matches!(ty, SqlType::AnyArray)
     || (ty.is_array()
       && !matches!(
         ty,

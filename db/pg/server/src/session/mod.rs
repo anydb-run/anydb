@@ -6,7 +6,7 @@
 //! dehydrates itself as soon as it reaches `ReadyForQuery('I')` with empty
 //! buffers.
 
-use core::{mem::take, pin::pin, slice, time::Duration};
+use core::{mem::take, pin::pin, result::Result as StdResult, slice, time::Duration};
 use std::{borrow::Cow, cell::Cell, rc::Rc, time::Instant};
 
 use anydb_base::{

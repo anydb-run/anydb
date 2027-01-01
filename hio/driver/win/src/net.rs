@@ -66,7 +66,7 @@ pub(crate) use ext::{WsaRecvMsgFn, WsaSendMsgFn, ext_unsupported_err};
 #[cfg(any(feature = "tcp", feature = "uds"))]
 pub(crate) use opt::set_nonblocking;
 pub(crate) use opt::set_sock_opt_int;
-#[cfg(feature = "fs")]
+#[cfg(all(feature = "fs", feature = "tcp"))]
 pub(crate) use ov::await_sock_ov;
 #[cfg(any(feature = "tcp", feature = "udp", feature = "uds"))]
 pub(crate) use ov::bind_addr;

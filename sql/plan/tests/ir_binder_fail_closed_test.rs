@@ -12,9 +12,9 @@ use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_index::VectorMetric;
 use anydb_plan::{
   BindContext, BoundValue, CatalogSnapshotView, DmlSequencePlan, Error, ExprTy, HierarchyPlan,
-  HnswAnnPlan, IndexMergePlan, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_ORG_ID, PlanIr,
-  PlanNode, RoleContext, SchemaMeta, SequenceCall, SequenceCallKind, SequencePlan, TableSnapshot,
-  ir::{TableSampleMethod, TableSamplePlan},
+  IndexMergePlan, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_ORG_ID, PlanIr, PlanNode,
+  RoleContext, SchemaMeta, SequenceCall, SequenceCallKind, SequencePlan, TableSnapshot,
+  ir::{HnswAnnPlan, TableSampleMethod, TableSamplePlan},
   shared::try_primary_key_slot,
 };
 use anydb_spi_type::SqlType;

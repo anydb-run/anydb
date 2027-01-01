@@ -14,9 +14,9 @@ use anydb_pg_proto::{
   DynamicOidMap, PgOutputMsg, PgOutputVersion, ReplHandlerSpi, ReplMsg, ReplStreamSpi,
 };
 use anydb_pg_repl::{
-  ChangeBatch, Error, InboundColumn, InboundRelation, InboundRow, InboundSink, PgReplService,
-  PgReplSink, PgReplStream, PgReplSubscriber, PublishedRowFilter, ReplBackend, ReplConfig,
-  ReplWrite, Result, RowChange, RowOp, SlotState, SslMode, StreamSetup, StreamingMode,
+  ChangeBatch, Error, InboundColumn, InboundRelation, InboundRow, InboundSink, Origin,
+  PgReplService, PgReplSink, PgReplStream, PgReplSubscriber, PublishedRowFilter, ReplBackend,
+  ReplConfig, ReplWrite, Result, RowChange, RowOp, SlotState, SslMode, StreamSetup, StreamingMode,
   SubscriberCfg, decode_inbound_row, encode_row_cell_li, encode_row_cell_with, encode_value_li,
   slot_key,
 };

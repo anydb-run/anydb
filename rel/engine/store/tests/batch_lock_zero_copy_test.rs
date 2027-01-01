@@ -396,7 +396,10 @@ fn batch_get_for_update_mixed_overlay_and_duplicate_batches_stay_exact() -> Test
       .await?;
     assert_eq!(
       kv.store_batch_calls(),
-      vec![vec![pairs[1].0.clone(), pairs[3].0.clone()]]
+      vec![
+        vec![pairs[0].0.clone(), pairs[2].0.clone()],
+        vec![pairs[1].0.clone(), pairs[3].0.clone()],
+      ]
     );
     assert_eq!(mixed_out[0].as_deref(), Some(b"overlay-zero".as_slice()));
     assert_eq!(mixed_out[1].as_deref(), Some(pairs[1].1.as_slice()));

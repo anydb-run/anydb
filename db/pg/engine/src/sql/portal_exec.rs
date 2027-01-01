@@ -9,7 +9,10 @@ use super::{
   retry::{StaleRebindOut, StaleRebindReq},
   *,
 };
-use crate::{engine::OrgId, sql::dml_host::view_dml_describe_sql};
+use crate::{
+  engine::OrgId,
+  sql::{dml_host::view_dml_describe_sql, param::ParamWire},
+};
 
 mod ro_point;
 mod stream;
@@ -126,7 +129,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       .portal
       .get(portal)
       .filter(|p| p.active)
-      .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))
+      .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))
   }
 
   /// Decodes a portal's flat-buffered parameters without cloning raw byte buffers.
@@ -333,8 +336,9 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       param_li,
       result_fmt_li: ctx.result_fmt_li,
     };
+    let cancel = self.cancel_token();
     let fut = Box::pin(self.dispatch(req));
-    let result = match self.cancel_token() {
+    let result = match cancel {
       Some(token) => match select(fut, token.aborted()).await {
         Either::Left(res) => res,
         Either::Right(()) => {
@@ -386,9 +390,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       let catalog = match self.try_reuse_point_catalog(is_ro_point) {
         Some(cached) => cached,
         None => {
-          self
-            .abort_if_in_txn(pinned(|| self.catalog_snapshot(budget)).await)
-            .await?
+          let snap = pinned(|| self.catalog_snapshot(budget)).await;
+          self.abort_if_in_txn(snap).await?
         }
       };
       let bound = self.active_portal_ref(portal)?;
@@ -637,7 +640,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     if !meta.skip_stmt_now {
       self.env.stmt_now_micro = now_us();
     }
-    let _active = Rc::clone(&self.env.metric).enter_active();
+    let metric = Rc::clone(&self.env.metric);
+    let _active = metric.enter_active();
     let engine = Rc::clone(&self.engine);
     let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
     if self.output.copy_out_stream.is_some() {

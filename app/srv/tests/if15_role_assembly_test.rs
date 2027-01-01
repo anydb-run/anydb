@@ -622,13 +622,13 @@ fn if15_worker_role_requires_compiled_impl() {
     let current = CompiledRoleMask::current();
     assert!(
       !current.worker,
-      "default build must not expose CompiledRoleMask::worker"
+      "build without worker_workerd must not expose CompiledRoleMask::worker"
     );
-    let default_err = validate_node_roles(&worker_cfg, current, &[])
-      .expect_err("default build without worker feature must reject Worker role");
+    let missing_err = validate_node_roles(&worker_cfg, current, &[])
+      .expect_err("build without worker_workerd must reject Worker role");
     assert!(
-      default_err.to_string().contains("worker") || default_err.to_string().contains("role-worker"),
-      "{default_err}"
+      missing_err.to_string().contains("worker") || missing_err.to_string().contains("role-worker"),
+      "{missing_err}"
     );
   }
 

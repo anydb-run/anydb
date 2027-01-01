@@ -19,6 +19,8 @@ use anydb_pg_abi::{
   AbiError, FunctionCallInfoBaseData, NullableDatum, PgAbiHost, has_pending_error,
   owned_from_pg_array, reset_pending_error,
 };
+use anydb_plugin_core::SqlArrayRef;
+use anydb_spi_type::SqlType;
 
 const INT4OID: u32 = 23;
 const PGSQL_AF_INET: u8 = 2;
@@ -305,7 +307,9 @@ fn array_builders_and_deconstructor_fail_closed_on_negative_or_corrupt_headers()
   assert!(!empty.is_null());
   // SAFETY: `empty` is a valid `ArrayType`.
   let decoded_empty = unsafe { owned_from_pg_array(empty) }.expect("valid 0-D empty array");
-  assert!(decoded_empty.as_ref().is_empty());
+  let empty_view = SqlArrayRef::from_ref(decoded_empty.as_view()).expect("valid packed array");
+  assert!(empty_view.is_empty());
+  assert_eq!(empty_view.elem_type(), SqlType::Int4);
   // SAFETY: Frees `empty` once.
   unsafe { pfree(empty) };
 

@@ -167,9 +167,7 @@ impl IntFastPlan {
         }
         AggFunc::Min | AggFunc::Max => {
           let col = resolve_bare_col(agg.arg.as_ref()?)?;
-          if IntKeyKind::from_sql_type(*input_out_ty.get(col)?).is_none() {
-            return None;
-          }
+          IntKeyKind::from_sql_type(*input_out_ty.get(col)?)?;
           if agg.func == AggFunc::Min {
             IntFastAgg::MinCol(col)
           } else {

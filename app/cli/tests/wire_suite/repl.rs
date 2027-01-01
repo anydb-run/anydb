@@ -165,7 +165,7 @@ async fn serve_repl_case(
     if frame.tag != b'Q' {
       continue;
     }
-    let raw = frame.body.strip_suffix(&[0]).unwrap_or(&frame.body);
+    let raw = frame.body.strip_suffix(&[0]).unwrap_or(frame.body);
     let sql = from_utf8(raw).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if sql.starts_with("BEGIN") && fail_begin {
       send_be(

@@ -59,7 +59,20 @@ const ROOT = join(import.meta.dirname, '..'),
   },
   fullDefault = (features) => {
     features.default = ['role-full']
-  }
+  },
+  nonQuicDefault = [
+    'role-sql',
+    'role-kv',
+    'role-obj',
+    'role-s3',
+    'role-consensus',
+    'role-cron',
+    'role-compact',
+    'builtin_all',
+    'pg_abi',
+    'dns',
+    'mail_send'
+  ]
 
 test('plans R16 names directly, retaining leaf cases and the runtime gate', async () => {
   const [code, out, err] = await run(['--plan'])
@@ -76,6 +89,7 @@ test('plans R16 names directly, retaining leaf cases and the runtime gate', asyn
     )
   }
   for (const name of [
+    'default',
     'role-full',
     'role-gateway',
     'worker_workerd',
@@ -88,13 +102,27 @@ test('plans R16 names directly, retaining leaf cases and the runtime gate', asyn
   expect(out).not.toContain('PASS ')
 })
 
-test('reports the R05 default gap and does not certify expanded missing names', async () => {
+test('passes strict R05 default check and reports R05 gap on mutated non-full or non-workerd defaults', async () => {
   const strict = ['--plan', '--strict-r16'],
     [code, out, err] = await run(strict)
-  expect(code).toBe(1)
+  expect(code).toBe(0)
   expect(out).toContain('missing R16 0')
-  expect(err).toContain('R05 GAP')
-  expect((await run(strict, fullDefault))[0]).toBe(0)
+  expect(err).not.toContain('R05 GAP')
+
+  const [noFullCode, , noFullErr] = await run(strict, (features) => {
+    features.default = [...nonQuicDefault, 'quic-mtls']
+  })
+  expect(noFullCode).toBe(1)
+  expect(noFullErr).toContain('R05 GAP')
+
+  const [noWorkerdCode, , noWorkerdErr] = await run(strict, (features) => {
+    features['role-gateway'] = features['role-gateway'].filter(
+      (name) => name !== 'worker_workerd'
+    )
+  })
+  expect(noWorkerdCode).toBe(1)
+  expect(noWorkerdErr).toContain('R05 GAP')
+
   const [missing, expanded, report] = await run(
     [...strict, '--case', 'proto-mail'],
     (features) => {
@@ -534,7 +562,7 @@ test('rejects missing quic-mtls across default, role-storage, role-gateway and r
   for (const [mutate, expected, expectedFailed] of [
     [
       (features) => {
-        features.default = features.default.filter((f) => f !== 'quic-mtls')
+        features.default = [...nonQuicDefault]
       },
       'default',
       0
@@ -562,7 +590,7 @@ test('rejects missing quic-mtls across default, role-storage, role-gateway and r
         features['role-full'] = ['builtin_all', 'pg_abi']
       },
       'role-full',
-      1
+      3
     ],
     [
       (features) => {
@@ -573,9 +601,7 @@ test('rejects missing quic-mtls across default, role-storage, role-gateway and r
     ],
     [
       (features) => {
-        features.default = features.default.map((f) =>
-          f === 'quic-mtls' ? 'other/quic-mtls' : f
-        )
+        features.default = [...nonQuicDefault, 'other/quic-mtls']
       },
       'default',
       0

@@ -87,17 +87,20 @@ pub struct StreamSetup {
   pub start_lsn: u64,
 }
 
+/// Deferred stream setup failure state, boxed to keep [`StreamSink`] compact.
+struct FailedStreamSink<B: ReplBackend + 'static> {
+  slot: SlotState,
+  streaming: bool,
+  two_phase: bool,
+  logical_message: bool,
+  lease: Option<SlotLeaseGuard<B>>,
+  error: Option<Error>,
+}
+
 /// Outbound sink wrapper separating valid streams from deferred setup errors.
 enum StreamSink<B: ReplBackend + 'static> {
   Ready(Box<PgReplSink<B>>),
-  Failed {
-    slot: SlotState,
-    streaming: bool,
-    two_phase: bool,
-    logical_message: bool,
-    lease: Option<SlotLeaseGuard<B>>,
-    error: Option<Error>,
-  },
+  Failed(Box<FailedStreamSink<B>>),
 }
 
 /// Outbound replication stream owned by one PostgreSQL session.
@@ -154,14 +157,14 @@ impl<B: ReplBackend + 'static> PgReplStream<B> {
         stream
       }
       Err(err) => Self {
-        sink: StreamSink::Failed {
+        sink: StreamSink::Failed(Box::new(FailedStreamSink {
           slot: slot_fallback,
           streaming,
           two_phase,
           logical_message,
           lease,
           error: Some(err),
-        },
+        })),
         heap: ResolvedHeap::new(),
         resolved_ts: 0,
         poll_ts: 0,
@@ -177,7 +180,7 @@ impl<B: ReplBackend + 'static> PgReplStream<B> {
   fn sink_mut(&mut self) -> Result<&mut PgReplSink<B>> {
     match &mut self.sink {
       StreamSink::Ready(sink) => Ok(sink),
-      StreamSink::Failed { error, .. } => Err(error.take().unwrap_or_else(|| {
+      StreamSink::Failed(failed) => Err(failed.error.take().unwrap_or_else(|| {
         Error::Protocol("replication stream failed during initialization".into())
       })),
     }
@@ -188,7 +191,7 @@ impl<B: ReplBackend + 'static> PgReplStream<B> {
   pub const fn slot(&self) -> &SlotState {
     match &self.sink {
       StreamSink::Ready(sink) => sink.slot(),
-      StreamSink::Failed { slot, .. } => slot,
+      StreamSink::Failed(failed) => &failed.slot,
     }
   }
 
@@ -197,7 +200,7 @@ impl<B: ReplBackend + 'static> PgReplStream<B> {
   pub const fn streaming(&self) -> bool {
     match &self.sink {
       StreamSink::Ready(sink) => sink.streaming(),
-      StreamSink::Failed { streaming, .. } => *streaming,
+      StreamSink::Failed(failed) => failed.streaming,
     }
   }
 
@@ -206,7 +209,7 @@ impl<B: ReplBackend + 'static> PgReplStream<B> {
   pub const fn two_phase(&self) -> bool {
     match &self.sink {
       StreamSink::Ready(sink) => sink.two_phase(),
-      StreamSink::Failed { two_phase, .. } => *two_phase,
+      StreamSink::Failed(failed) => failed.two_phase,
     }
   }
 
@@ -215,9 +218,7 @@ impl<B: ReplBackend + 'static> PgReplStream<B> {
   pub const fn logical_message(&self) -> bool {
     match &self.sink {
       StreamSink::Ready(sink) => sink.logical_message(),
-      StreamSink::Failed {
-        logical_message, ..
-      } => *logical_message,
+      StreamSink::Failed(failed) => failed.logical_message,
     }
   }
 
@@ -373,8 +374,8 @@ impl<B: ReplBackend + 'static> PgReplStream<B> {
 
 impl<B: ReplBackend + 'static> ReplStreamSpi for PgReplStream<B> {
   async fn next_frame(&mut self, abort: &AbortToken) -> PgResult<Option<ReplFrame<'_>>> {
-    if let StreamSink::Failed { error, .. } = &mut self.sink {
-      let err = error.take().unwrap_or_else(|| {
+    if let StreamSink::Failed(failed) = &mut self.sink {
+      let err = failed.error.take().unwrap_or_else(|| {
         Error::Protocol("replication stream failed during initialization".into())
       });
       return Err(Box::new(PgDiag::from(err)));
@@ -480,16 +481,16 @@ impl<B: ReplBackend + 'static> ReplStreamSpi for PgReplStream<B> {
             .map_err(|err| Box::new(PgDiag::from(err)))?;
           self.finished = true;
         }
-        StreamSink::Failed { lease, error, .. } => {
-          if let Some(guard) = lease.as_mut() {
+        StreamSink::Failed(failed) => {
+          if let Some(guard) = failed.lease.as_mut() {
             guard
               .release_now()
               .await
               .map_err(|err| Box::new(PgDiag::from(err)))?;
-            *lease = None;
+            failed.lease = None;
           }
           self.finished = true;
-          if let Some(err) = error.take() {
+          if let Some(err) = failed.error.take() {
             return Err(Box::new(PgDiag::from(err)));
           }
         }

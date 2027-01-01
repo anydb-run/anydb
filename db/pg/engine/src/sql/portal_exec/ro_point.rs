@@ -47,7 +47,11 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     let need_tz = output::result_needs_time_zone(cols.ty_li, &self.output.col_fmt_li);
     let tz_spec = need_tz.then(|| self.effective_time_zone_spec());
     let tz = if fast.needs_effect || need_tz {
-      self.effective_time_zone_str()
+      self
+        .guc
+        .map
+        .get("timezone")
+        .map_or(TIME_ZONE, String::as_str)
     } else {
       ""
     };

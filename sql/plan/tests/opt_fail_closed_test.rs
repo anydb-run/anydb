@@ -22,7 +22,7 @@ use anydb_plan::{
       try_select_scan_access,
     },
     order::index_order_col_li,
-    prune_scan,
+    plan_hnsw_ann, prune_scan, select_scan_access,
   },
   stats::{
     AnalyzeColumnResp, Distribution, NDV_EXACT_LIMIT, NdvSketch, TableSample, try_encode_sample,
@@ -316,7 +316,7 @@ fn corrupt_hnsw_kind_raw_propagates_corrupt_index_meta() -> TestResult {
     err,
     Error::CorruptIndexMeta(ref info) if info.index.as_ref() == "bad_hnsw_idx"
   ));
-  assert!(!anydb_plan::opt::plan_hnsw_ann(&mut plan, &catalog));
+  assert!(!plan_hnsw_ann(&mut plan, &catalog));
 
   let mut good_hnsw = plain_index(22, "good_hnsw_idx", vec![ColId::new(4)]);
   good_hnsw.kind = IndexKind::Hnsw {
@@ -347,7 +347,7 @@ fn corrupt_pk_and_covering_missing_col_fail_closed() -> TestResult {
     try_select_scan_access(&meta, &IndexProbe::default()),
     Err(Error::Catalog(_))
   ));
-  assert!(anydb_plan::opt::select_scan_access(&meta, &IndexProbe::default()).is_none());
+  assert!(select_scan_access(&meta, &IndexProbe::default()).is_none());
   assert!(index_order_col_li(&meta, &idx).is_none());
 
   let valid_meta = base_table_meta()?;

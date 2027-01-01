@@ -382,7 +382,7 @@ async fn invalid_backend_key_secret_length_is_rejected() -> io::Result<()> {
 async fn run_wire_rejection<F, Fut>(server_fn: F, require_scram: bool) -> io::Result<Error>
 where
   F: FnOnce(anydb_pg_net::Conn) -> Fut,
-  Fut: core::future::Future<Output = anydb_pg_net::Result<()>>,
+  Fut: Future<Output = anydb_pg_net::Result<()>>,
 {
   let listener = Listener::bind_tcp(
     current_net_core(),

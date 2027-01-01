@@ -192,9 +192,7 @@ impl PgReplClient {
         // These carry no state we need, so they are skipped without copying.
         b'N' | b'S' | b'A' => {}
         b'W' => {
-          let BeMessage::CopyBothResponse(_) =
-            BeMessage::parse_body(b'W', frame.body).map_err(ProtoError::from)?
-          else {
+          let BeMessage::CopyBothResponse(_) = BeMessage::parse_body(b'W', frame.body)? else {
             return Err(Error::ReplUnexpectedTag(b'W'));
           };
           return Ok(());
@@ -239,7 +237,7 @@ impl PgReplClient {
           );
         }
         b'c' => {
-          BeMessage::parse_body(b'c', frame.body).map_err(ProtoError::from)?;
+          BeMessage::parse_body(b'c', frame.body)?;
           return Ok(None);
         }
         b'E' => {
@@ -328,7 +326,7 @@ async fn authenticate(stream: &mut PgStream<PgIo>, cfg: &ReplCfg) -> Result<i32>
         if body.len() < 4 {
           return Err(Error::UnexpectedEof);
         }
-        match BeMessage::parse_body(b'R', &body).map_err(ProtoError::from)? {
+        match BeMessage::parse_body(b'R', &body)? {
           BeMessage::AuthenticationOk => {
             // A SASL exchange that never reached the server-final proof must
             // not be accepted: `AuthenticationOk` alone would let a malicious
@@ -354,7 +352,7 @@ async fn authenticate(stream: &mut PgStream<PgIo>, cfg: &ReplCfg) -> Result<i32>
                 "server repeated the SASL mechanism list".to_owned(),
               ));
             }
-            if !method_li.iter().any(|&method| method == SCRAM_SHA_256) {
+            if !method_li.contains(&SCRAM_SHA_256) {
               return Err(Error::ReplRejected(
                 "server does not offer SCRAM-SHA-256".to_owned(),
               ));
@@ -422,7 +420,7 @@ async fn authenticate(stream: &mut PgStream<PgIo>, cfg: &ReplCfg) -> Result<i32>
         }
         let BeMessage::BackendKeyData {
           process_id: pid, ..
-        } = BeMessage::parse_body(b'K', &body).map_err(ProtoError::from)?
+        } = BeMessage::parse_body(b'K', &body)?
         else {
           return Err(Error::ReplUnexpectedTag(b'K'));
         };
@@ -434,9 +432,7 @@ async fn authenticate(stream: &mut PgStream<PgIo>, cfg: &ReplCfg) -> Result<i32>
             "server sent ReadyForQuery before AuthenticationOk".to_owned(),
           ));
         }
-        let BeMessage::ReadyForQuery { .. } =
-          BeMessage::parse_body(b'Z', &body).map_err(ProtoError::from)?
-        else {
+        let BeMessage::ReadyForQuery { .. } = BeMessage::parse_body(b'Z', &body)? else {
           return Err(Error::ReplUnexpectedTag(b'Z'));
         };
         break;
@@ -462,9 +458,7 @@ async fn send_fe(
 
 /// Extracts the primary `M` field of an `ErrorResponse` body.
 fn error_message(body: &[u8]) -> Result<&str> {
-  let BeMessage::ErrorResponse(err) =
-    BeMessage::parse_body(b'E', body).map_err(ProtoError::from)?
-  else {
+  let BeMessage::ErrorResponse(err) = BeMessage::parse_body(b'E', body)? else {
     return Err(Error::ReplUnexpectedTag(b'E'));
   };
   if err.message.is_empty() {

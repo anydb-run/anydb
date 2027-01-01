@@ -121,14 +121,17 @@ impl CopyBatch {
   }
 }
 
+/// Borrowed column slice list reused across binary `COPY` rows.
+type BorrowedColVec<'a> = Vec<Option<&'a [u8]>>;
+
 /// Reuses a `'static`-typed scratch vector across calls with shorter slice lifetimes.
 struct ScratchCols<'a, 'b> {
-  slot: &'b mut Vec<Option<&'static [u8]>>,
-  buf: ManuallyDrop<Vec<Option<&'a [u8]>>>,
+  slot: &'b mut BorrowedColVec<'static>,
+  buf: ManuallyDrop<BorrowedColVec<'a>>,
 }
 
 impl<'a, 'b> ScratchCols<'a, 'b> {
-  fn take(slot: &'b mut Vec<Option<&'static [u8]>>, expected_col_cnt: usize) -> Self {
+  fn take(slot: &'b mut BorrowedColVec<'static>, expected_col_cnt: usize) -> Self {
     let mut owned = take(slot);
     owned.clear();
     if owned.capacity() < expected_col_cnt {
@@ -170,7 +173,7 @@ impl Drop for ScratchCols<'_, '_> {
 pub(crate) struct BinaryCopyParser {
   reader: BinaryReader,
   row_buf: CopyRowBuf,
-  col_li: Vec<Option<&'static [u8]>>,
+  col_li: BorrowedColVec<'static>,
   trailing_after_eof: bool,
 }
 

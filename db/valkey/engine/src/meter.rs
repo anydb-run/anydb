@@ -1,10 +1,13 @@
 //! A pipeline contributes one delta per `(org, resource, user, hour)` bucket.
 use core::{cell::Cell, future::poll_fn, pin::pin};
 use std::rc::Rc;
+#[cfg(not(unix))]
+use std::time::Instant;
 
 use anydb_base::{DatabaseId, OrgId, RawUsageDelta, UserId};
 use anydb_usage::{HOUR_MS, UsageSink};
 use anydb_usage_worker::{FlushError, UsageBuffer};
+#[cfg(unix)]
 use rustix::time::{ClockId, clock_gettime};
 
 /// Whether metering work is compiled into this build.
@@ -150,6 +153,7 @@ impl<const MANUAL: bool> Meter<MANUAL> {
 /// Under single-core cooperative scheduling, no other task runs within a
 /// synchronous `Future::poll()` window, so monotonic deltas capture active
 /// execution while excluding `.await` suspension intervals.
+#[cfg(unix)]
 #[inline]
 fn monotonic_ns() -> u64 {
   let ts = clock_gettime(ClockId::Monotonic);
@@ -158,8 +162,34 @@ fn monotonic_ns() -> u64 {
     .saturating_add(ts.tv_nsec as u64)
 }
 
+#[cfg(unix)]
+#[inline]
+fn poll_timer_start() -> u64 {
+  monotonic_ns()
+}
+
+#[cfg(unix)]
+#[inline]
+fn poll_timer_elapsed_ns(start: u64) -> u64 {
+  monotonic_ns().saturating_sub(start)
+}
+
+/// Captures the monotonic clock on non-Unix targets (`QueryPerformanceCounter`
+/// on Windows) with zero allocations.
+#[cfg(not(unix))]
+#[inline]
+fn poll_timer_start() -> Instant {
+  Instant::now()
+}
+
+#[cfg(not(unix))]
+#[inline]
+fn poll_timer_elapsed_ns(start: Instant) -> u64 {
+  u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// Accumulates synchronous poll execution time via single-core cooperative
-/// vDSO monotonic timestamps, excluding socket waits, storage waits, and
+/// monotonic timestamps, excluding socket waits, storage waits, and
 /// unrelated futures across `.await` boundaries.
 pub(crate) async fn cpu_time<T>(future: impl Future<Output = T>, total: &mut u64) -> T {
   if !METERING_ENABLED {
@@ -167,9 +197,9 @@ pub(crate) async fn cpu_time<T>(future: impl Future<Output = T>, total: &mut u64
   }
   let mut future = pin!(future);
   poll_fn(|cx| {
-    let start = monotonic_ns();
+    let start = poll_timer_start();
     let poll = future.as_mut().poll(cx);
-    *total = total.saturating_add(monotonic_ns().saturating_sub(start));
+    *total = total.saturating_add(poll_timer_elapsed_ns(start));
     poll
   })
   .await

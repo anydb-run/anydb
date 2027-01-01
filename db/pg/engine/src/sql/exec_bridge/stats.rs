@@ -11,10 +11,10 @@ use anydb_plan::{
 };
 use anydb_spi_kv::{KvErr, KvStore, KvTxn};
 use anydb_spi_tenant::TenantPlaneSpi;
-use anydb_spi_type::TableId as SpiTableId;
+use anydb_spi_type::{DeadlineMs, TableId as SpiTableId};
 
 use super::{prelude::*, *};
-use crate::{engine::StatsCache, sql::diag::attach_secondary_detail};
+use crate::sql::diag::attach_secondary_detail;
 
 /// Only tables with a decoded cache miss can request extra column payloads.
 struct PendingStats<'a> {
@@ -74,13 +74,19 @@ type StatsRowsOut<'a> = (
 );
 
 /// Reads `SYS_STATS` table and column rows within `txn` before rollback.
-async fn load_stats_rows<'a, T: KvTxn>(
+async fn load_stats_rows<
+  'a,
+  T: KvTxn,
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
   txn: &T,
-  deadline: anydb_base::Deadline,
-  stats_cache: &StatsCache,
+  deadline: Option<DeadlineMs>,
+  ctx: &BridgeCtx<'_, B, P>,
   misses: Vec<(&'a TableMeta, Vec<u8>)>,
   loaded: &mut LoadedStats,
 ) -> PgResult<StatsRowsOut<'a>> {
+  let stats_cache = &ctx.engine.catalog.stats_cache;
   let keys: Vec<_> = misses.iter().map(|(_, key)| key.as_slice()).collect();
   let raw_li = txn.batch_get(&keys, deadline).await.map_err(kv_diag)?;
   if raw_li.len() != misses.len() {
@@ -187,7 +193,7 @@ pub(super) async fn load_stats_catalog<
     .effective_deadline_checked()
     .map_err(|err| Box::new(err.to_diag()))?;
   let txn = backend.begin(deadline).await.map_err(kv_diag)?;
-  let read_res = load_stats_rows(&txn, deadline, stats_cache, misses, &mut loaded).await;
+  let read_res = load_stats_rows(&txn, deadline, ctx, misses, &mut loaded).await;
   let rb_res = txn.rollback().await.map_err(kv_diag);
   let (pending, mut updates) = match (read_res, rb_res) {
     (Ok(data), Ok(())) => data,

@@ -1,6 +1,10 @@
 use anydb_plan::SystemColumn;
 
-use crate::{eval::eval_row_async, operator::next_boxed};
+use crate::{
+  eval::eval_row_async,
+  operator::next_boxed,
+  scan::{SysColVal, append_sys_col_opt},
+};
 
 /// Row slot, column and expression text of one omitted `DEFAULT nextval` value.
 type DefaultNextvalSlot = (usize, ColId, String);
@@ -131,8 +135,8 @@ pub(crate) struct ReturningSys {
 
 impl ReturningSys {
   #[inline]
-  const fn into_sys_col(self) -> crate::scan::SysColVal {
-    crate::scan::SysColVal {
+  const fn into_sys_col(self) -> SysColVal {
+    SysColVal {
       table_oid: self.table_oid,
       row_no: 0,
       xmin: Some(self.xmin),
@@ -170,13 +174,13 @@ async fn push_returning_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     let mut combined =
       Vec::with_capacity(old_row.len() + new_row.len() + sys_len.saturating_mul(2));
     combined.extend_from_slice(old_row);
-    crate::scan::append_sys_col_opt(
+    append_sys_col_opt(
       &mut combined,
       &returning.sys_col_li,
       tail.old_sys.map(ReturningSys::into_sys_col),
     );
     combined.extend_from_slice(new_row);
-    crate::scan::append_sys_col_opt(
+    append_sys_col_opt(
       &mut combined,
       &returning.sys_col_li,
       tail.new_sys.map(ReturningSys::into_sys_col),
@@ -196,7 +200,7 @@ async fn push_returning_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
         .saturating_add(tail.extra.len()),
     );
     source.extend_from_slice(side);
-    crate::scan::append_sys_col_opt(
+    append_sys_col_opt(
       &mut source,
       &returning.sys_col_li,
       sys.map(ReturningSys::into_sys_col),

@@ -1,4 +1,5 @@
 //! Adoption of a pre-opened descriptor by the blocking file engine.
+#![cfg(unix)]
 
 use std::{
   fs::{self, File},

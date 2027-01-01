@@ -5,6 +5,7 @@
 //! message is encoded straight into the channel's pooled write block, where its
 //! length field is patched in place.
 
+use core::{mem::take, slice::from_ref};
 use std::{borrow::Cow, cell::Cell};
 
 use anydb_base::PgDiag;
@@ -39,7 +40,7 @@ impl Drop for DiagHeapGuard {
     if self.0.capacity() > DIAG_HEAP_HIGH_WATER {
       self.0.shrink_to(DIAG_HEAP_LOW_WATER);
     }
-    let buf = core::mem::take(&mut self.0);
+    let buf = take(&mut self.0);
     DIAG_SCRATCH.with(|cell| cell.set(buf));
   }
 }
@@ -56,7 +57,7 @@ enum DiagBuf<'a> {
 impl DiagBuf<'_> {
   #[inline]
   fn push_byte(&mut self, byte: u8) {
-    self.push_bytes(core::slice::from_ref(&byte));
+    self.push_bytes(from_ref(&byte));
   }
 
   #[inline]

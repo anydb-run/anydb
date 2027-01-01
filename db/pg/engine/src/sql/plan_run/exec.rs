@@ -180,6 +180,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     // than the newest applied commit cannot trust the candidate set.
     let gin_pushdown_ok = !explicit && self.engine.tier2.gin_snapshot_ready(stmt_read_ts);
     let backend_pid = self.backend_pid();
+    let mut flat_fmt_li = take(&mut self.output.col_fmt_li);
+    resolve_col_fmt_li_into(&col_ty_li, result_fmt_li, &mut flat_fmt_li);
+    let time_zone_spec = output::result_needs_time_zone(&col_ty_li, &flat_fmt_li)
+      .then(|| self.effective_time_zone_spec());
+    let mut flat_buf = take(&mut self.output.out_flat_buf);
+    let mut flat_span_li = take(&mut self.output.out_flat_span_li);
     let eval_effect = Rc::new(RefCell::new(EvalEffect::default()));
     eval_effect
       .borrow_mut()
@@ -230,12 +236,6 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     // transaction, so the generic commit below must not run again.
     let fast_committed = Cell::new(false);
     let flat_encoded = Cell::new(false);
-    let mut flat_fmt_li = take(&mut self.output.col_fmt_li);
-    resolve_col_fmt_li_into(&col_ty_li, result_fmt_li, &mut flat_fmt_li);
-    let time_zone_spec = output::result_needs_time_zone(&col_ty_li, &flat_fmt_li)
-      .then(|| self.effective_time_zone_spec());
-    let mut flat_buf = take(&mut self.output.out_flat_buf);
-    let mut flat_span_li = take(&mut self.output.out_flat_span_li);
     let exec_fut = async {
       match plan.node(root) {
         Some(PlanNode::Ddl(_)) => Ok((Vec::new(), 0usize, String::new(), 0u64, None, None, None)),
