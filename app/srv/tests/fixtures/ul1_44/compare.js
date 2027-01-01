@@ -6,9 +6,10 @@ if (process.argv.length !== 3) {
   throw new Error('Usage: bun compare.js /path/to/ops')
 }
 
-// Only the generator itself is loaded from ops. Reject new imports before
-// module resolution can reach an inventory file or a package registry.
+// Only the generator and its sibling helper are loaded from ops. Reject new
+// imports before module resolution can reach an inventory file or registry.
 const generator = resolve(process.argv[2], 'nix/lib/anydb.js'),
+  mailHelper = resolve(process.argv[2], 'nix/lib/anydbMail.js'),
   build = await Bun.build({
     entrypoints: [generator],
     target: 'bun',
@@ -16,8 +17,11 @@ const generator = resolve(process.argv[2], 'nix/lib/anydb.js'),
       {
         name: 'synthetic-fleet',
         setup(builder) {
-          builder.onResolve({ filter: /.*/ }, ({ path }) => {
+          builder.onResolve({ filter: /.*/ }, ({ importer, path }) => {
             if (path === generator) return
+            if (importer === generator && path === './anydbMail.js') {
+              return { path: mailHelper }
+            }
             if (
               ![
                 'conf/net/easytier.js',
@@ -48,6 +52,8 @@ const generator = resolve(process.argv[2], 'nix/lib/anydb.js'),
   host = (i) => ['srv-' + i, '192.0.2.' + i, 24, '', '2001:db8::' + i],
   fleet = [host(3), host(1), host(2)],
   extra = host(4),
+  privHost = (i) => ['priv-' + i, '10.20.0.' + i, 24, '', 'fd00:20::' + i],
+  privFleet = [privHost(1), privHost(2), privHost(3)],
   cases = [
     ['witness', anydbSrvNtBuild(fleet[1], fleet, { rpc_port: 9000 })],
     [
@@ -69,6 +75,67 @@ const generator = resolve(process.argv[2], 'nix/lib/anydb.js'),
           node_key: '/etc/anydb/keys/node.key',
           pg_listen: '[::1]:5544',
           s3_listen: '[::1]:9110'
+        }
+      )
+    ],
+    [
+      'multi_channel_dual',
+      anydbSrvNtBuild(
+        fleet[1],
+        fleet,
+        {
+          rpc_port: 9300,
+          ip_mode: 'dual',
+          multi_channel: true,
+          extra_ip_li: {
+            'srv-1': [
+              {
+                ip: '10.10.0.1',
+                net_class: 'private',
+                planes: ['data', 'bulk'],
+                nic_group: 1,
+                weight: 200
+              },
+              {
+                ip: 'fd00:10::1',
+                planes: ['control'],
+                nic_group: 2,
+                weight: 150
+              }
+            ],
+            'srv-2': [
+              {
+                ip: '10.10.0.2',
+                planes: ['bulk'],
+                nic_group: 1,
+                weight: 120
+              }
+            ],
+            'srv-3': [
+              {
+                ip: 'fd00:10::3',
+                planes: ['control', 'data'],
+                nic_group: 1,
+                weight: 180
+              }
+            ]
+          }
+        },
+        2
+      )
+    ],
+    [
+      'multi_channel_private_dual',
+      anydbSrvNtBuild(
+        privFleet[0],
+        privFleet,
+        {
+          rpc_port: 9400,
+          ip_mode: 'dual'
+        },
+        2,
+        {
+          multi_channel: true
         }
       )
     ]

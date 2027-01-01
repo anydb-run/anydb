@@ -1,0 +1,55 @@
+node_id: 1
+data_dir: /var/lib/anydb/srv
+uds_dir: /run/anydb
+admin_uds: /run/anydb/admin.sock
+admin_listen: [::1]:9100
+worker_core_cnt: 6
+pin_cpu_li: 1,2,3,4,5,6,7
+peer_listen: 10.20.0.1:9400
+peer_listen_li:
+  - 10.20.0.1:9400
+  - [fd00:20::1]:9400
+advertise_endpoint_li:
+  -
+    addr: 10.20.0.1:9400
+    net_class: private
+    planes:
+      - control
+      - data
+      - bulk
+    nic_group: 0
+    weight: 100
+  -
+    addr: [fd00:20::1]:9400
+    net_class: private
+    planes:
+      - control
+      - data
+      - bulk
+    nic_group: 0
+    weight: 100
+kv_enabled: true
+consensus_enabled: true
+kv_peer_li:
+  - 10.20.0.1:9400
+  - [fd00:20::1]:9400
+  - 10.20.0.2:9400
+  - [fd00:20::2]:9400
+  - 10.20.0.3:9400
+  - [fd00:20::3]:9400
+obj_peer_li:
+  - 10.20.0.1:9401
+  - [fd00:20::1]:9401
+  - 10.20.0.2:9401
+  - [fd00:20::2]:9401
+  - 10.20.0.3:9401
+  - [fd00:20::3]:9401
+consensus:
+  cluster_id: 1
+  consensus_peer_li:
+    - 1@10.20.0.1:9402
+    - 1@[fd00:20::1]:9402
+    - 2@10.20.0.2:9402
+    - 2@[fd00:20::2]:9402
+    - 3@10.20.0.3:9402
+    - 3@[fd00:20::3]:9402

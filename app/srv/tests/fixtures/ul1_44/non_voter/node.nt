@@ -2,7 +2,7 @@ node_id: 4
 data_dir: /var/lib/anydb/srv
 uds_dir: /run/anydb
 admin_uds: /run/anydb/admin.sock
-admin_listen: 127.0.0.1:9100
+admin_listen: [::1]:9100
 node_key: /etc/anydb/keys/node.key
 worker_core_cnt: 6
 pin_cpu_li: 1,2,3,4,5,6,7

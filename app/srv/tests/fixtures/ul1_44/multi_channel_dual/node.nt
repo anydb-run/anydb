@@ -1,0 +1,82 @@
+node_id: 2
+data_dir: /var/lib/anydb/srv
+uds_dir: /run/anydb
+admin_uds: /run/anydb/admin.sock
+admin_listen: [::1]:9100
+worker_core_cnt: 6
+pin_cpu_li: 1,2,3,4,5,6,7
+peer_listen: 192.0.2.1:9300
+peer_listen_li:
+  - 192.0.2.1:9300
+  - [2001:db8::1]:9300
+  - 10.10.0.1:9300
+  - [fd00:10::1]:9300
+advertise_endpoint_li:
+  -
+    addr: 10.10.0.1:9300
+    net_class: private
+    planes:
+      - data
+      - bulk
+    nic_group: 1
+    weight: 200
+  -
+    addr: 192.0.2.1:9300
+    net_class: public
+    planes:
+      - control
+      - data
+      - bulk
+    nic_group: 0
+    weight: 100
+  -
+    addr: [2001:db8::1]:9300
+    net_class: public
+    planes:
+      - control
+      - data
+      - bulk
+    nic_group: 0
+    weight: 100
+  -
+    addr: [fd00:10::1]:9300
+    net_class: private
+    planes:
+      - control
+    nic_group: 2
+    weight: 150
+tls:
+  peer_ca_cert: /etc/anydb/tls/peer-ca.pem
+  peer_cert: /etc/anydb/tls/peer.pem
+  peer_key: /etc/anydb/tls/peer.key
+kv_enabled: true
+consensus_enabled: true
+kv_peer_li:
+  - 192.0.2.1:9300
+  - [2001:db8::1]:9300
+  - 10.10.0.1:9300
+  - 192.0.2.2:9300
+  - [2001:db8::2]:9300
+  - 192.0.2.3:9300
+  - [2001:db8::3]:9300
+  - [fd00:10::3]:9300
+obj_peer_li:
+  - 192.0.2.1:9301
+  - [2001:db8::1]:9301
+  - 10.10.0.1:9301
+  - 192.0.2.2:9301
+  - [2001:db8::2]:9301
+  - 10.10.0.2:9301
+  - 192.0.2.3:9301
+  - [2001:db8::3]:9301
+consensus:
+  cluster_id: 1
+  consensus_peer_li:
+    - 2@192.0.2.1:9302
+    - 2@[2001:db8::1]:9302
+    - 2@[fd00:10::1]:9302
+    - 3@192.0.2.2:9302
+    - 3@[2001:db8::2]:9302
+    - 1@192.0.2.3:9302
+    - 1@[2001:db8::3]:9302
+    - 1@[fd00:10::3]:9302
