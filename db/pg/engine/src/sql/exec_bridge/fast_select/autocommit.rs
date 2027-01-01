@@ -11,12 +11,13 @@ use anydb_pg_proto::{
   FormatCode, TimeZoneSpec, pg_error,
   point_stat::{PointKind, PointStage, elapsed_micros, record_point_stage},
 };
-use anydb_spi_kv::{KvStore, KvTxn};
+use anydb_spi_kv::{KvErr, KvStore, KvTxn};
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::{DeadlineMs, KeyspaceId, SqlType};
 use anydb_sql_dialect::NoSysView;
 use anydb_store::{DecodedCell, decode_v2_col_borrowed, default_value};
 use anydb_tuple::{Error as TupleError, RowCell, RowKeyAad, RowV2, TupleBuf};
+use hlc_clock::HlcTs;
 use ordkey::encode_i64_arr;
 
 use super::{
@@ -391,6 +392,18 @@ struct AutocommitManyReq<'a, B: KvStore + Clone + 'static> {
   kind: PointKind,
 }
 
+impl<'a, B: KvStore + Clone + 'static> AutocommitManyReq<'a, B> {
+  fn row_ctx(&self) -> OneRowCtx<'a> {
+    OneRowCtx {
+      keyspace_id: self.keyspace_id,
+      slot: self.slot,
+      now_micro: self.stmt_now_micro,
+      effect: self.effect,
+      covered: self.covered,
+    }
+  }
+}
+
 async fn execute_autocommit_many<B: KvStore + Clone + 'static>(
   req: AutocommitManyReq<'_, B>,
   keys: &PointKeySet,
@@ -420,14 +433,7 @@ async fn execute_autocommit_many<B: KvStore + Clone + 'static>(
       break;
     }
     let Some(raw) = raw else { continue };
-    let one = OneRowCtx {
-      keyspace_id: req.keyspace_id,
-      slot: req.slot,
-      now_micro: req.stmt_now_micro,
-      effect: req.effect,
-      covered: req.covered,
-    };
-    emitted += emit_autocommit_row(req.fast, &plan_ref, key, &raw, one, out)?;
+    emitted += emit_autocommit_row(req.fast, &plan_ref, key, &raw, req.row_ctx(), out)?;
   }
   record_point_stage(
     req.kind,
@@ -453,35 +459,140 @@ fn append_unique_handle_key(
   Ok(())
 }
 
-async fn execute_autocommit_unique_one<B: KvStore + Clone + 'static>(
-  req: AutocommitManyReq<'_, B>,
+type UniqueManyRows = (Vec<u8>, Vec<(usize, usize)>, Vec<Option<Vec<u8>>>);
+
+fn build_one_row_key(fast: &PointSelectFastPlan, idx_val: &[u8]) -> PgResult<ProbeKeyBuf> {
+  let prefix = fast.store.row_prefix();
+  let handle_kind = fast.store.handle_layout().handle_kind();
+  let mut row_key = ProbeKeyBuf::new();
+  append_unique_handle_key(&mut row_key, &prefix, idx_val, handle_kind)?;
+  Ok(row_key)
+}
+
+fn build_unique_row_keys(
+  fast: &PointSelectFastPlan,
+  idx_val_li: Vec<Option<Vec<u8>>>,
+) -> PgResult<(Vec<u8>, Vec<(usize, usize)>)> {
+  let prefix = fast.store.row_prefix();
+  let handle_kind = fast.store.handle_layout().handle_kind();
+  let mut buf = Vec::with_capacity(idx_val_li.len().saturating_mul(16));
+  let mut spans = Vec::with_capacity(idx_val_li.len());
+  for idx_val in idx_val_li.into_iter().flatten() {
+    let start = buf.len();
+    append_unique_handle_key(&mut buf, &prefix, &idx_val, handle_kind)?;
+    spans.push((start, buf.len() - start));
+  }
+  Ok((buf, spans))
+}
+
+fn collect_unique_row_refs<'a>(buf: &'a [u8], spans: &[(usize, usize)]) -> PgResult<Vec<&'a [u8]>> {
+  spans
+    .iter()
+    .map(|&(s, len)| {
+      buf
+        .get(s..s.saturating_add(len))
+        .ok_or_else(|| internal("unique row key span missing"))
+    })
+    .collect()
+}
+
+async fn unpinned_or_stale<B: KvStore>(
+  backend: &B,
+  keys: &[&[u8]],
+  read_ts: HlcTs,
+  dl: Option<DeadlineMs>,
+) -> PgResult<Option<Vec<Option<Vec<u8>>>>> {
+  match backend.batch_get_unpinned_at(keys, read_ts, dl).await {
+    Ok(vals) => Ok(Some(vals)),
+    Err(KvErr::SnapshotTooOld) => Ok(None),
+    Err(err) => Err(kv_diag(err)),
+  }
+}
+
+async fn unique_one_txn<B: KvStore + Clone + 'static>(
+  req: &AutocommitManyReq<'_, B>,
   single: &[u8],
-  out: &mut FastFlatOut<'_>,
-) -> PgResult<Option<usize>> {
-  // A concurrent key transfer can change both the handle and the old row.
-  // Keep one snapshot live until the dependent row read has finished.
-  let kv_start = now_instant();
-  let deadline = budget_deadline(req.budget)?;
-  let txn = req.backend.begin(deadline).await.map_err(kv_diag)?;
+  dl: Option<DeadlineMs>,
+) -> PgResult<Option<(ProbeKeyBuf, Vec<u8>)>> {
+  let txn = req.backend.begin(dl).await.map_err(kv_diag)?;
   let read: PgResult<_> = async {
-    let Some(idx_val) = txn.get(single, deadline).await.map_err(kv_diag)? else {
+    let Some(idx_val) = txn.get(single, dl).await.map_err(kv_diag)? else {
       return Ok(None);
     };
-    let prefix = req.fast.store.row_prefix();
-    let handle_kind = req.fast.store.handle_layout().handle_kind();
-    let mut row_key = ProbeKeyBuf::new();
-    append_unique_handle_key(&mut row_key, &prefix, &idx_val, handle_kind)?;
+    let row_key = build_one_row_key(req.fast, &idx_val)?;
     check_deadline(req.budget)?;
-    let raw = txn
-      .get(row_key.as_slice(), deadline)
-      .await
-      .map_err(kv_diag)?;
+    let raw = txn.get(row_key.as_slice(), dl).await.map_err(kv_diag)?;
     Ok(raw.map(|raw| (row_key, raw)))
   }
   .await;
   let release = txn.rollback().await;
   let hit = read?;
   release.map_err(kv_diag)?;
+  Ok(hit)
+}
+
+async fn unique_many_txn<B: KvStore + Clone + 'static>(
+  req: &AutocommitManyReq<'_, B>,
+  idx_ref_li: &[&[u8]],
+  dl: Option<DeadlineMs>,
+) -> PgResult<UniqueManyRows> {
+  let txn = req.backend.begin(dl).await.map_err(kv_diag)?;
+  let read: PgResult<_> = async {
+    let idx_val_li = txn.batch_get(idx_ref_li, dl).await.map_err(kv_diag)?;
+    let (buf, spans) = build_unique_row_keys(req.fast, idx_val_li)?;
+    check_deadline(req.budget)?;
+    let row_ref_li = collect_unique_row_refs(&buf, &spans)?;
+    let raw_li = match row_ref_li.as_slice() {
+      [] => Vec::new(),
+      [single] => vec![txn.get(single, dl).await.map_err(kv_diag)?],
+      _ => txn.batch_get(&row_ref_li, dl).await.map_err(kv_diag)?,
+    };
+    drop(row_ref_li);
+    Ok((buf, spans, raw_li))
+  }
+  .await;
+  let release = txn.rollback().await;
+  let rows = read?;
+  release.map_err(kv_diag)?;
+  Ok(rows)
+}
+
+async fn execute_autocommit_unique_one<B: KvStore + Clone + 'static>(
+  req: AutocommitManyReq<'_, B>,
+  single: &[u8],
+  out: &mut FastFlatOut<'_>,
+) -> PgResult<Option<usize>> {
+  let kv_start = now_instant();
+  let dl = budget_deadline(req.budget)?;
+  let mut hit_opt = None;
+  if let Some(read_ts) = req.backend.snapshot_ts().map_err(kv_diag)?
+    && let Some(idx_li) = unpinned_or_stale(req.backend, &[single], read_ts, dl).await?
+  {
+    if let Some(idx_val) = idx_li.into_iter().next().flatten() {
+      let row_key = build_one_row_key(req.fast, &idx_val)?;
+      check_deadline(req.budget)?;
+      if let Some(raw_li) =
+        unpinned_or_stale(req.backend, &[row_key.as_slice()], read_ts, dl).await?
+      {
+        hit_opt = Some(
+          raw_li
+            .into_iter()
+            .next()
+            .flatten()
+            .map(|raw| (row_key, raw)),
+        );
+      }
+    } else {
+      hit_opt = Some(None);
+    }
+  }
+  let hit = match hit_opt {
+    Some(hit) => hit,
+    None => {
+      check_deadline(req.budget)?;
+      unique_one_txn(&req, single, dl).await?
+    }
+  };
   let kv_end = now_instant();
   record_point_stage(
     req.kind,
@@ -491,27 +602,15 @@ async fn execute_autocommit_unique_one<B: KvStore + Clone + 'static>(
   let Some((row_key, raw)) = hit else {
     return Ok(Some(0));
   };
-  let encode_start = kv_end;
-  let one = OneRowCtx {
-    keyspace_id: req.keyspace_id,
-    slot: req.slot,
-    now_micro: req.stmt_now_micro,
-    effect: req.effect,
-    covered: req.covered,
-  };
   let emitted = emit_autocommit_row(
     req.fast,
     &PlanIr::as_ref(req.plan),
     row_key.as_slice(),
     &raw,
-    one,
+    req.row_ctx(),
     out,
   )?;
-  record_point_stage(
-    req.kind,
-    PointStage::RowEncode,
-    elapsed_micros(encode_start),
-  );
+  record_point_stage(req.kind, PointStage::RowEncode, elapsed_micros(kv_end));
   Ok(Some(emitted))
 }
 
@@ -529,61 +628,42 @@ async fn execute_autocommit_unique<B: KvStore + Clone + 'static>(
       .ok_or_else(|| internal("unique point probe key missing"))?;
     return execute_autocommit_unique_one(req, single, out).await;
   }
-  let mut idx_ref_li: Vec<&[u8]> = Vec::with_capacity(keys.len());
+  let mut idx_ref_li = Vec::with_capacity(keys.len());
   keys
     .collect_slices(&mut idx_ref_li)
     .ok_or_else(|| internal("unique point probe key missing"))?;
-  // A concurrent key transfer can change both the handle and the old row.
-  // Keep one snapshot live until every dependent row read has finished.
   let kv_start = now_instant();
-  let deadline = budget_deadline(req.budget)?;
-  let txn = req.backend.begin(deadline).await.map_err(kv_diag)?;
-  let read: PgResult<_> = async {
-    let idx_val_li = txn
-      .batch_get(&idx_ref_li, deadline)
-      .await
-      .map_err(kv_diag)?;
-    let prefix = req.fast.store.row_prefix();
-    let handle_kind = req.fast.store.handle_layout().handle_kind();
-    let mut row_key_buf = Vec::with_capacity(idx_val_li.len().saturating_mul(16));
-    let mut row_key_span_li: Vec<(usize, usize)> = Vec::with_capacity(idx_val_li.len());
-    for idx_val in idx_val_li.into_iter().flatten() {
-      let start = row_key_buf.len();
-      append_unique_handle_key(&mut row_key_buf, &prefix, &idx_val, handle_kind)?;
-      row_key_span_li.push((start, row_key_buf.len() - start));
-    }
+  let dl = budget_deadline(req.budget)?;
+  let mut rows_opt = None;
+  if let Some(read_ts) = req.backend.snapshot_ts().map_err(kv_diag)?
+    && let Some(idx_val_li) = unpinned_or_stale(req.backend, &idx_ref_li, read_ts, dl).await?
+  {
+    let (buf, spans) = build_unique_row_keys(req.fast, idx_val_li)?;
     check_deadline(req.budget)?;
-    let mut row_ref_li: Vec<&[u8]> = Vec::with_capacity(row_key_span_li.len());
-    for &(start, len) in &row_key_span_li {
-      let key = row_key_buf
-        .get(start..start.saturating_add(len))
-        .ok_or_else(|| internal("unique row key span missing"))?;
-      row_ref_li.push(key);
-    }
-    let raw_li = if row_ref_li.is_empty() {
-      Vec::new()
-    } else if let [single] = row_ref_li.as_slice() {
-      vec![txn.get(single, deadline).await.map_err(kv_diag)?]
+    if spans.is_empty() {
+      rows_opt = Some((buf, spans, Vec::new()));
     } else {
-      txn
-        .batch_get(&row_ref_li, deadline)
-        .await
-        .map_err(kv_diag)?
-    };
-    drop(row_ref_li);
-    Ok((row_key_buf, row_key_span_li, raw_li))
+      let row_ref_li = collect_unique_row_refs(&buf, &spans)?;
+      let raw_opt = unpinned_or_stale(req.backend, &row_ref_li, read_ts, dl).await?;
+      drop(row_ref_li);
+      if let Some(raw_li) = raw_opt {
+        rows_opt = Some((buf, spans, raw_li));
+      }
+    }
   }
-  .await;
-  let release = txn.rollback().await;
-  let (row_key_buf, row_key_span_li, raw_li) = read?;
-  release.map_err(kv_diag)?;
+  let (row_key_buf, row_key_span_li, raw_li) = match rows_opt {
+    Some(rows) => rows,
+    None => {
+      check_deadline(req.budget)?;
+      unique_many_txn(&req, &idx_ref_li, dl).await?
+    }
+  };
   let kv_end = now_instant();
   record_point_stage(
     req.kind,
     PointStage::KvRouteRpc,
     stage_micros(kv_start, kv_end),
   );
-  let encode_start = kv_end;
   let plan_ref = PlanIr::as_ref(req.plan);
   let mut emitted = 0usize;
   for ((start, len), raw) in row_key_span_li.into_iter().zip(raw_li) {
@@ -594,20 +674,9 @@ async fn execute_autocommit_unique<B: KvStore + Clone + 'static>(
     let key = row_key_buf
       .get(start..start.saturating_add(len))
       .ok_or_else(|| internal("unique row key span missing"))?;
-    let one = OneRowCtx {
-      keyspace_id: req.keyspace_id,
-      slot: req.slot,
-      now_micro: req.stmt_now_micro,
-      effect: req.effect,
-      covered: req.covered,
-    };
-    emitted += emit_autocommit_row(req.fast, &plan_ref, key, &raw, one, out)?;
+    emitted += emit_autocommit_row(req.fast, &plan_ref, key, &raw, req.row_ctx(), out)?;
   }
-  record_point_stage(
-    req.kind,
-    PointStage::RowEncode,
-    elapsed_micros(encode_start),
-  );
+  record_point_stage(req.kind, PointStage::RowEncode, elapsed_micros(kv_end));
   Ok(Some(emitted))
 }
 
@@ -670,6 +739,19 @@ pub(crate) async fn execute_point_select_autocommit<
   }
   let backend = engine.kv_backend();
   let keyspace_id = engine.store.keyspace.id();
+  let mk_req = |covered| AutocommitManyReq {
+    backend: &backend,
+    fast,
+    plan,
+    slot: &guard.slot,
+    keyspace_id,
+    stmt_now_micro,
+    effect: effect_cell.as_deref(),
+    budget,
+    limit: resolved_limit,
+    covered,
+    kind,
+  };
   let res = match probe {
     PointProbe::Pk(keys) => {
       if keys.is_empty() {
@@ -683,52 +765,19 @@ pub(crate) async fn execute_point_select_autocommit<
         let kv_end = now_instant();
         record_point_stage(kind, PointStage::KvRouteRpc, stage_micros(kv_start, kv_end));
         if let Some(raw) = raw {
-          let encode_start = kv_end;
-          let one = OneRowCtx {
-            keyspace_id,
-            slot: &guard.slot,
-            now_micro: stmt_now_micro,
-            effect: effect_cell.as_deref(),
-            covered: fast.pred_covered_by_pk,
-          };
+          let one = mk_req(fast.pred_covered_by_pk).row_ctx();
           let emitted = emit_autocommit_row(fast, &PlanIr::as_ref(plan), key, &raw, one, out)?;
-          record_point_stage(kind, PointStage::RowEncode, elapsed_micros(encode_start));
+          record_point_stage(kind, PointStage::RowEncode, elapsed_micros(kv_end));
           Ok(Some(emitted))
         } else {
           Ok(Some(0))
         }
       } else {
-        let req = AutocommitManyReq {
-          backend: &backend,
-          fast,
-          plan,
-          slot: &guard.slot,
-          keyspace_id,
-          stmt_now_micro,
-          effect: effect_cell.as_deref(),
-          budget,
-          limit: resolved_limit,
-          covered: fast.pred_covered_by_pk,
-          kind,
-        };
-        execute_autocommit_many(req, &keys, out).await
+        execute_autocommit_many(mk_req(fast.pred_covered_by_pk), &keys, out).await
       }
     }
     PointProbe::UniqueIndex { keys, covered, .. } => {
-      let req = AutocommitManyReq {
-        backend: &backend,
-        fast,
-        plan,
-        slot: &guard.slot,
-        keyspace_id,
-        stmt_now_micro,
-        effect: effect_cell.as_deref(),
-        budget,
-        limit: resolved_limit,
-        covered,
-        kind,
-      };
-      execute_autocommit_unique(req, &keys, out).await
+      execute_autocommit_unique(mk_req(covered), &keys, out).await
     }
   };
   drop(guard);

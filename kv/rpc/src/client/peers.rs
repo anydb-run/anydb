@@ -16,7 +16,7 @@ use super::{KvRpcClient, err::route_transport_err};
 use crate::{
   proto::{
     M_POLL_CDC, M_READER_REGISTER, M_SCAN, M_TXN_BATCH_GET_LEASED, M_TXN_DELETE_RANGE,
-    M_TXN_GET_LEASED, M_TXN_LOCK, M_TXN_SCAN, M_TXN_SCAN_LEASED,
+    M_TXN_GET_LEASED, M_TXN_LOCK, M_TXN_MULTI_BATCH_GET, M_TXN_SCAN, M_TXN_SCAN_LEASED,
   },
   server::KvLocalStore,
 };
@@ -266,6 +266,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<
         | M_READER_REGISTER
         | M_TXN_GET_LEASED
         | M_TXN_BATCH_GET_LEASED
+        | M_TXN_MULTI_BATCH_GET
         | M_TXN_DELETE_RANGE
     ) {
       return None;

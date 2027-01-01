@@ -158,6 +158,22 @@ pub trait KvStore {
     self.batch_get(key_li, None, deadline)
   }
 
+  /// Returns a fresh snapshot timestamp when the backend supports unpinned
+  /// multi-step reads at an explicit `read_ts` via [`Self::batch_get_unpinned_at`].
+  fn snapshot_ts(&self) -> KvResult<Option<HlcTs>> {
+    Ok(None)
+  }
+
+  /// Single-roundtrip unpinned batch read at an explicit snapshot timestamp `read_ts`.
+  fn batch_get_unpinned_at(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: HlcTs,
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
+    self.batch_get(key_li, Some(read_ts), deadline)
+  }
+
   /// Bounded forward or reverse range scan at `read_ts`.
   fn scan(
     &self,

@@ -346,6 +346,39 @@ impl KvStore for NodeKvBackend {
     finish_one_shot(res, release_err).map_err(|err| log_kv_err("batch_get", err))
   }
 
+  fn snapshot_ts(&self) -> KvResult<Option<HlcTs>> {
+    self
+      .inner
+      .clock
+      .now()
+      .map(Some)
+      .map_err(|err| log_kv_err("snapshot_ts_clock", KvErr::Internal(err.to_string().into())))
+  }
+
+  async fn batch_get_unpinned_at(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: HlcTs,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    check_remote_deadline(&self.inner, deadline)
+      .map_err(|err| log_kv_err("batch_get_unpinned_at", err))?;
+    if key_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let res = match &*self.inner.coord {
+      KvCoordHandle::Plain(c) => c.batch_get_unpinned_fast(key_li, read_ts, deadline).await,
+      #[cfg(feature = "quic-mtls")]
+      KvCoordHandle::Peer(c) => c.batch_get_unpinned_fast(key_li, read_ts, deadline).await,
+    };
+    res.map_err(|err| {
+      log_kv_err(
+        "batch_get_unpinned_at",
+        map_rpc_to_kv_err(err, Epoch::new(0)),
+      )
+    })
+  }
+
   async fn batch_get_unpinned_fast(
     &self,
     key_li: &[&[u8]],

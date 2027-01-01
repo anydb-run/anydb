@@ -3,7 +3,7 @@
 use std::{future::Future, net::SocketAddr};
 
 use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
-use hio_exec::{Either, select};
+use hio_exec::{Either, join_all, select};
 use hio_quic_plain::{PlainEndpoint, PlainEndpointSet, PlainStream};
 use hio_rpc::{
   CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, IdemBegin, IdemOutcome, IdemTable,
@@ -22,13 +22,15 @@ use crate::{
     KvTxnAbortReq, KvTxnBatchGetReq, KvTxnBatchGetResp, KvTxnCleanupReq, KvTxnCleanupResp,
     KvTxnCommitReq, KvTxnCommitResp, KvTxnConfirmShardsReq, KvTxnConfirmShardsResp,
     KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq,
-    KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnRegisterShardsReq, KvTxnScanReq,
-    KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, M_DELETE,
-    M_GET, M_POLL_CDC, M_PUT, M_QUERY_IDEM, M_READER_REGISTER, M_READER_RELEASE, M_READER_RENEW,
+    KvTxnLockResp, KvTxnMultiBatchGetReq, KvTxnMultiBatchGetResp, KvTxnPrepareReq,
+    KvTxnPrepareResp, KvTxnRegisterShardsReq, KvTxnScanReq, KvTxnScanResp, KvTxnShardBatchGetResp,
+    KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, M_DELETE, M_GET,
+    M_POLL_CDC, M_PUT, M_QUERY_IDEM, M_READER_REGISTER, M_READER_RELEASE, M_READER_RENEW,
     M_READER_REPORT_SAFE, M_SCAN, M_TXN_ABORT, M_TXN_BATCH_GET, M_TXN_BATCH_GET_LEASED,
     M_TXN_CLEANUP, M_TXN_COMMIT, M_TXN_CONFIRM_SHARDS, M_TXN_DELETE_RANGE, M_TXN_GET,
-    M_TXN_GET_LEASED, M_TXN_LOCK, M_TXN_PREPARE, M_TXN_REGISTER_SHARDS, M_TXN_SCAN,
-    M_TXN_SCAN_LEASED, M_TXN_STATUS, M_TXN_UNLOCK, M_TXN_UNLOCK_PESS, SVC_KV, encode_err,
+    M_TXN_GET_LEASED, M_TXN_LOCK, M_TXN_MULTI_BATCH_GET, M_TXN_PREPARE, M_TXN_REGISTER_SHARDS,
+    M_TXN_SCAN, M_TXN_SCAN_LEASED, M_TXN_STATUS, M_TXN_UNLOCK, M_TXN_UNLOCK_PESS, SVC_KV,
+    encode_err, validate_batch_get_len,
   },
   proto_cdc::{KvPollCdcReq, KvPollCdcResp},
   proto_reader::{
@@ -163,16 +165,6 @@ pub trait KvLocalStore {
     req: KvTxnGetReq,
   ) -> impl Future<Output = Result<KvTxnGetResp, KvRpcErr>>;
 
-  /// Snapshot MVCC batch point read on `shard` validating `epoch`.
-  fn txn_batch_get(
-    &self,
-    shard: ShardId,
-    _epoch: Option<Epoch>,
-    _req: KvTxnBatchGetReq,
-  ) -> impl Future<Output = Result<KvTxnBatchGetResp, KvRpcErr>> {
-    async move { unsupported_err("txn_batch_get", shard) }
-  }
-
   /// Single-shard local fast-path commit writing MVCC versions atomically in one WAL batch.
   fn txn_single_commit(
     &self,
@@ -224,6 +216,7 @@ pub trait KvLocalStore {
   ) -> impl Future<Output = Result<KvPollCdcResp, KvRpcErr>>;
 
   local_store_unsupported_methods!(
+    txn_batch_get(KvTxnBatchGetReq) -> KvTxnBatchGetResp, "txn_batch_get";
     reader_register(KvReaderRegReq) -> KvReaderLease, "reader lease";
     reader_renew(KvReaderRenewReq) -> KvReaderLease, "reader lease";
     reader_release(KvReaderReleaseReq) -> (), "reader lease";
@@ -497,11 +490,11 @@ fn check_wire_ver(ver: u16) -> Result<(), KvRpcErr> {
 }
 
 fn dec<T: for<'a> Decode<'a>>(payload: &[u8]) -> Result<T, KvRpcErr> {
-  decode_msg(payload).map_err(map_rpc_err)
+  decode_msg(payload).map_err(|e| KvRpcErr::Internal(e.to_string().into()))
 }
 
 fn enc<T: Encode>(resp: &T) -> Result<Vec<u8>, KvRpcErr> {
-  encode_msg(resp).map_err(map_rpc_err)
+  encode_msg(resp).map_err(|e| KvRpcErr::Internal(e.to_string().into()))
 }
 
 fn ack_ok() -> Result<Vec<u8>, KvRpcErr> {
@@ -604,6 +597,7 @@ pub(super) async fn dispatch<S: KvLocalStore>(
     M_TXN_UNLOCK => rpc_resp!(ack KvTxnUnlockReq, txn_unlock),
     M_TXN_GET => rpc_resp!(ver KvTxnGetReq, txn_get),
     M_TXN_BATCH_GET => rpc_resp!(ver KvTxnBatchGetReq, txn_batch_get),
+    M_TXN_MULTI_BATCH_GET => handle_multi_batch_get(store, dec(payload)?).await,
     M_TXN_SCAN => rpc_resp!(ver KvTxnScanReq, txn_scan),
     M_TXN_LOCK => {
       let r: KvTxnLockReq = dec(payload)?;
@@ -634,8 +628,61 @@ pub(super) async fn dispatch<S: KvLocalStore>(
   }
 }
 
-fn map_rpc_err(err: RpcErr) -> KvRpcErr {
-  KvRpcErr::Internal(err.to_string().into())
+async fn handle_multi_batch_get<S: KvLocalStore>(
+  store: &S,
+  req: KvTxnMultiBatchGetReq,
+) -> Result<Vec<u8>, KvRpcErr> {
+  check_wire_ver(req.wire_ver)?;
+  let mut total = 0_usize;
+  let small = req.shard_li.len() <= 16;
+  for (i, sub) in req.shard_li.iter().enumerate() {
+    total = total.saturating_add(sub.key_li.len());
+    if small && req.shard_li[..i].iter().any(|p| p.shard_id == sub.shard_id) {
+      return Err(KvRpcErr::Internal(
+        format!("duplicate shard_id {} in multi_batch_get", sub.shard_id).into(),
+      ));
+    }
+  }
+  validate_batch_get_len(total)?;
+  if !small {
+    let mut ids: Vec<u64> = req.shard_li.iter().map(|s| s.shard_id).collect();
+    ids.sort_unstable();
+    if let Some(pair) = ids.windows(2).find(|w| w[0] == w[1]) {
+      return Err(KvRpcErr::Internal(
+        format!("duplicate shard_id {} in multi_batch_get", pair[0]).into(),
+      ));
+    }
+  }
+  let (wire_ver, read_ms, read_log) = (req.wire_ver, req.read_ms, req.read_log);
+  let shard_li = join_all(req.shard_li.into_iter().map(|sub| async move {
+    let sub_req = KvTxnBatchGetReq {
+      wire_ver,
+      shard_id: sub.shard_id,
+      epoch: sub.epoch,
+      read_ms,
+      read_log,
+      key_li: sub.key_li,
+    };
+    let (err_code, err_msg, item_li, lock_li) = match store
+      .txn_batch_get_ref(ShardId(sub.shard_id), sub.epoch.map(Epoch), &sub_req)
+      .await
+    {
+      Ok(resp) => (0, String::new(), resp.item_li, resp.lock_li),
+      Err(err) => {
+        let (code, msg) = encode_err(&err);
+        (code, msg, Vec::new(), Vec::new())
+      }
+    };
+    KvTxnShardBatchGetResp {
+      shard_id: sub.shard_id,
+      err_code,
+      err_msg,
+      item_li,
+      lock_li,
+    }
+  }))
+  .await;
+  enc(&KvTxnMultiBatchGetResp { shard_li })
 }
 
 enum KvRpcFrontend<D: UdpDriver> {

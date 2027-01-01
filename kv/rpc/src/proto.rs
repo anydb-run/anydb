@@ -99,6 +99,8 @@ pub const M_TXN_BATCH_GET: u32 = 25;
 pub const M_TXN_BATCH_GET_LEASED: u32 = 26;
 /// `reader_report_safe(shard, epoch, req) -> KvMemberSafeReportResp`.
 pub const M_READER_REPORT_SAFE: u32 = 27;
+/// `txn_multi_batch_get(wire_ver, read_ts, shard_li) -> KvTxnMultiBatchGetResp`.
+pub const M_TXN_MULTI_BATCH_GET: u32 = 28;
 
 /// Idempotency state: unknown or expired.
 pub const IDEM_UNKNOWN: u8 = 0;
@@ -157,53 +159,39 @@ pub const CONFIRM_ALREADY_CLEANED: u8 = 2;
 /// Request message for `M_GET`.
 #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub struct KvGetReq {
-  /// Target shard id.
   pub shard_id: u64,
-  /// Caller-expected shard lease epoch (`None` when routed via uncached default hash).
   pub epoch: Option<u64>,
-  /// Key bytes.
   pub key: Vec<u8>,
 }
 
 /// Response message for `M_GET`.
 #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub struct KvGetResp {
-  /// `true` when `val` is present.
   pub found: bool,
-  /// Value bytes when `found` is `true`.
   pub val: Vec<u8>,
 }
 
 /// Request message for `M_PUT`.
 #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub struct KvPutReq {
-  /// Target shard id.
   pub shard_id: u64,
-  /// Caller-expected shard lease epoch (`None` when routed via uncached default hash).
   pub epoch: Option<u64>,
-  /// Key bytes.
   pub key: Vec<u8>,
-  /// Value bytes.
   pub val: Vec<u8>,
 }
 
 /// Request message for `M_DELETE`.
 #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub struct KvDeleteReq {
-  /// Target shard id.
   pub shard_id: u64,
-  /// Caller-expected shard lease epoch (`None` when routed via uncached default hash).
   pub epoch: Option<u64>,
-  /// Key bytes.
   pub key: Vec<u8>,
 }
 
 /// Request message for `M_SCAN`.
 #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub struct KvScanReq {
-  /// Target shard id.
   pub shard_id: u64,
-  /// Caller-expected shard lease epoch (`None` when routed via uncached default hash).
   pub epoch: Option<u64>,
   /// Inclusive lower bound.
   pub start: Vec<u8>,
@@ -218,30 +206,25 @@ pub struct KvScanReq {
 /// Single key/value entry inside [`KvScanResp`].
 #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub struct KvScanItem {
-  /// Key bytes.
   pub key: Vec<u8>,
-  /// Value bytes.
   pub val: Vec<u8>,
 }
 
 /// Response message for `M_SCAN`.
 #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub struct KvScanResp {
-  /// Ordered key/value pairs matching the scan bounds.
   pub item_li: Vec<KvScanItem>,
 }
 
 /// Empty acknowledgement payload for mutation RPCs.
 #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub struct KvAck {
-  /// Always `true`.
   pub ok: bool,
 }
 
 /// Request message for `M_QUERY_IDEM`.
 #[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub struct KvIdemQueryReq {
-  /// Idempotency key to inspect.
   pub idem_key: u64,
 }
 
@@ -569,6 +552,39 @@ pub struct KvTxnBatchGetResp {
   pub item_li: Vec<KvTxnBatchGetItem>,
   /// Blocked keys with lock metadata indexed by request slot.
   pub lock_li: Vec<KvTxnBatchGetLock>,
+}
+
+/// Single-shard sub-request inside [`KvTxnMultiBatchGetReq`].
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct KvTxnShardBatchGet {
+  pub shard_id: u64,
+  pub epoch: Option<u64>,
+  pub key_li: Vec<Vec<u8>>,
+}
+
+/// Request message for `M_TXN_MULTI_BATCH_GET` batching shards on one owner node.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct KvTxnMultiBatchGetReq {
+  pub wire_ver: u16,
+  pub read_ms: u64,
+  pub read_log: u32,
+  pub shard_li: Vec<KvTxnShardBatchGet>,
+}
+
+/// Per-shard outcome inside [`KvTxnMultiBatchGetResp`]; `err_code == 0` denotes success.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct KvTxnShardBatchGetResp {
+  pub shard_id: u64,
+  pub err_code: u16,
+  pub err_msg: String,
+  pub item_li: Vec<KvTxnBatchGetItem>,
+  pub lock_li: Vec<KvTxnBatchGetLock>,
+}
+
+/// Response message for `M_TXN_MULTI_BATCH_GET`.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct KvTxnMultiBatchGetResp {
+  pub shard_li: Vec<KvTxnShardBatchGetResp>,
 }
 
 /// Request message for `M_TXN_SCAN`.

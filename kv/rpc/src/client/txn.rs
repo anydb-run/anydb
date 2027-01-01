@@ -3,7 +3,7 @@
 use core::future::Future;
 
 use anydb_cluster_route::{RetrySelector, RouteRetryErr, RouteTarget};
-use anydb_spi_type::{Epoch, ShardId};
+use anydb_spi_type::{Epoch, NodeId, ShardId};
 use hio_rpc::{CallBudget, CallOpts, RpcConn};
 use hio_trait::UdpDriver;
 use hlc_clock::HlcTs;
@@ -19,10 +19,11 @@ use crate::{
     KV_WIRE_VERSION, KvAck, KvRpcErr, KvTxnAbortReq, KvTxnBatchGetReq, KvTxnBatchGetResp,
     KvTxnCleanupReq, KvTxnCleanupResp, KvTxnCommitReq, KvTxnCommitResp, KvTxnConfirmShardsReq,
     KvTxnConfirmShardsResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq, KvTxnLockResp,
-    KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp, KvTxnStatusReq,
-    KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, M_POLL_CDC, M_TXN_ABORT, M_TXN_BATCH_GET,
-    M_TXN_BATCH_GET_LEASED, M_TXN_CLEANUP, M_TXN_COMMIT, M_TXN_CONFIRM_SHARDS, M_TXN_GET,
-    M_TXN_LOCK, M_TXN_PREPARE, M_TXN_SCAN, M_TXN_STATUS, M_TXN_UNLOCK, M_TXN_UNLOCK_PESS, SVC_KV,
+    KvTxnMultiBatchGetReq, KvTxnMultiBatchGetResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq,
+    KvTxnScanResp, KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, M_POLL_CDC,
+    M_TXN_ABORT, M_TXN_BATCH_GET, M_TXN_BATCH_GET_LEASED, M_TXN_CLEANUP, M_TXN_COMMIT,
+    M_TXN_CONFIRM_SHARDS, M_TXN_GET, M_TXN_LOCK, M_TXN_MULTI_BATCH_GET, M_TXN_PREPARE, M_TXN_SCAN,
+    M_TXN_STATUS, M_TXN_UNLOCK, M_TXN_UNLOCK_PESS, SVC_KV,
   },
   proto_cdc::{KvPollCdcReq, KvPollCdcResp},
   proto_reader::{KvTxnBatchGetLeasedReq, KvTxnBatchGetLeasedResp},
@@ -86,44 +87,28 @@ trait RefReadReq: Encode + ShardFenceReq {
   ) -> impl Future<Output = Result<Self::Resp, KvRpcErr>>;
 }
 
-impl RefReadReq for KvTxnGetReq {
-  type Resp = KvTxnGetResp;
-  const METHOD_ID: u32 = M_TXN_GET;
-  fn call_local_ref<S: KvLocalStore>(
-    &self,
-    store: &S,
-    shard: ShardId,
-    epoch: Option<Epoch>,
-  ) -> impl Future<Output = Result<Self::Resp, KvRpcErr>> {
-    store.txn_get_ref(shard, epoch, self)
-  }
+macro_rules! impl_ref_read_req {
+  ($($req:ty => $resp:ty, $method_id:expr, $local:ident);+ $(;)?) => {$(
+    impl RefReadReq for $req {
+      type Resp = $resp;
+      const METHOD_ID: u32 = $method_id;
+      fn call_local_ref<S: KvLocalStore>(
+        &self,
+        store: &S,
+        shard: ShardId,
+        epoch: Option<Epoch>,
+      ) -> impl Future<Output = Result<Self::Resp, KvRpcErr>> {
+        store.$local(shard, epoch, self)
+      }
+    }
+  )+};
 }
 
-impl RefReadReq for KvTxnBatchGetReq {
-  type Resp = KvTxnBatchGetResp;
-  const METHOD_ID: u32 = M_TXN_BATCH_GET;
-  fn call_local_ref<S: KvLocalStore>(
-    &self,
-    store: &S,
-    shard: ShardId,
-    epoch: Option<Epoch>,
-  ) -> impl Future<Output = Result<Self::Resp, KvRpcErr>> {
-    store.txn_batch_get_ref(shard, epoch, self)
-  }
-}
-
-impl RefReadReq for KvTxnScanReq {
-  type Resp = KvTxnScanResp;
-  const METHOD_ID: u32 = M_TXN_SCAN;
-  fn call_local_ref<S: KvLocalStore>(
-    &self,
-    store: &S,
-    shard: ShardId,
-    epoch: Option<Epoch>,
-  ) -> impl Future<Output = Result<Self::Resp, KvRpcErr>> {
-    store.txn_scan_ref(shard, epoch, self)
-  }
-}
+impl_ref_read_req!(
+  KvTxnGetReq => KvTxnGetResp, M_TXN_GET, txn_get_ref;
+  KvTxnBatchGetReq => KvTxnBatchGetResp, M_TXN_BATCH_GET, txn_batch_get_ref;
+  KvTxnScanReq => KvTxnScanResp, M_TXN_SCAN, txn_scan_ref;
+);
 
 impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<D, S, C> {
   async fn dispatch_remote<Req, Resp>(
@@ -555,6 +540,36 @@ impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<
       })
       .await;
     res.map_err(client_err_to_kv)
+  }
+
+  pub(crate) fn invalidate_shard_routes(&self, shards: &[ShardId]) {
+    for &shard in shards {
+      self.invalidate_shard_route(shard);
+    }
+  }
+
+  /// Snapshot MVCC multi-shard batch read targeting multiple shards hosted by `owner`.
+  pub(crate) async fn txn_multi_batch_get_with_budget(
+    &self,
+    owner: NodeId,
+    mut req: KvTxnMultiBatchGetReq,
+    budget: CallBudget,
+  ) -> Result<KvTxnMultiBatchGetResp, KvRpcErr> {
+    if budget.is_expired() {
+      return Err(KvRpcErr::Timeout);
+    }
+    req.wire_ver = KV_WIRE_VERSION;
+    self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
+    self
+      .call_peer_read::<KvTxnMultiBatchGetReq, KvTxnMultiBatchGetResp>(
+        owner,
+        SVC_KV,
+        M_TXN_MULTI_BATCH_GET,
+        &req,
+        CallOpts::default().with_budget(budget),
+      )
+      .await
+      .map_err(client_err_to_kv)
   }
 
   /// Snapshot MVCC `M_TXN_BATCH_GET_LEASED` bound directly to the registered reader lease's epoch.
