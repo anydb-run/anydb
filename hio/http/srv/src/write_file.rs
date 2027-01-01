@@ -18,17 +18,16 @@ use core::{
 };
 #[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
-use std::{fs::File, io::ErrorKind as StdErrorKind};
+use std::{fs::File, io::ErrorKind as StdErrorKind, rc::Rc};
 #[cfg(unix)]
-use std::{
-  os::{
-    fd::{AsFd, AsRawFd, RawFd},
-    unix::fs::FileExt,
-  },
-  rc::Rc,
+use std::os::{
+  fd::{AsFd, AsRawFd, RawFd},
+  unix::fs::FileExt,
 };
 
-use hio_exec::try_spawn_blocking;
+use hio_exec::{
+  try_cached_now_ns, try_now_ns, try_register_reclaim, try_spawn_blocking,
+};
 #[cfg(unix)]
 use hio_fs::send_file_exact;
 use hio_tcp::TcpStream;
@@ -38,8 +37,8 @@ use hio_tls::{TlsIo, TlsStream};
 use hio_trait::{AsDriverFile, AsDriverSock, FsDriver};
 use hio_trait::{
   AsyncReadRent, AsyncReadRentVec, AsyncWriteRent, AsyncWriteRentVec, BufResult, ErrorKind,
-  FsExtDriver, IoBuf, IoBufMut, IoError, IoResult, IoVecBuf, IoVecBufMut, SendFileDriver,
-  TcpDriver,
+  FsExtDriver, IoBuf, IoBufMut, IoError, IoResult, IoVecBuf, IoVecBufMut, ReclaimHook,
+  SendFileDriver, TcpDriver,
 };
 
 use crate::error::{Result, SrvError};
@@ -52,11 +51,76 @@ const FILE_CHUNK_SIZE: usize = 64 * 1024;
 /// Maximum number of reusable `64 KiB` scratch buffers cached per core thread.
 const FILE_SCRATCH_POOL_MAX: usize = 4;
 
+/// Idle duration after which cached file scratch buffers are released (`60s`).
+const FILE_SCRATCH_IDLE_DROP_NS: u64 = 60 * 1_000_000_000;
+
 /// Byte capacity reserved inline for [`SendFileFut`] before spilling to heap.
 const SEND_FILE_INLINE_BYTES: usize = 512;
 
+struct FileScratchPool {
+  bufs: Vec<Vec<u8>>,
+  last_used_ns: u64,
+  reclaim_armed: bool,
+}
+
 thread_local! {
-  static FILE_SCRATCH_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+  static FILE_SCRATCH_POOL: RefCell<FileScratchPool> = const {
+    RefCell::new(FileScratchPool {
+      bufs: Vec::new(),
+      last_used_ns: 0,
+      reclaim_armed: false,
+    })
+  };
+}
+
+#[inline]
+fn current_now_ns() -> u64 {
+  try_cached_now_ns()
+    .or_else(|| try_now_ns().ok())
+    .unwrap_or(0)
+}
+
+#[inline]
+fn file_scratch_has_reclaim() -> bool {
+  FILE_SCRATCH_POOL.with(|cell| {
+    let pool = cell.borrow();
+    !pool.bufs.is_empty() || pool.bufs.capacity() > 0
+  })
+}
+
+struct FileScratchReclaim;
+
+impl Drop for FileScratchReclaim {
+  fn drop(&mut self) {
+    let _ = FILE_SCRATCH_POOL.try_with(|cell| {
+      if let Ok(mut pool) = cell.try_borrow_mut() {
+        pool.reclaim_armed = false;
+      }
+    });
+  }
+}
+
+impl ReclaimHook for FileScratchReclaim {
+  fn on_reclaim(&self, now_ns: u64) {
+    FILE_SCRATCH_POOL.with(|cell| {
+      let mut pool = cell.borrow_mut();
+      if pool.bufs.is_empty() {
+        if pool.bufs.capacity() > 0 {
+          pool.bufs.shrink_to_fit();
+        }
+        return;
+      }
+      if now_ns.saturating_sub(pool.last_used_ns) >= FILE_SCRATCH_IDLE_DROP_NS {
+        pool.bufs.clear();
+        pool.bufs.shrink_to_fit();
+      }
+    });
+  }
+
+  #[inline]
+  fn has_reclaim(&self) -> bool {
+    file_scratch_has_reclaim()
+  }
 }
 
 type PollSendFileFn = unsafe fn(*mut c_void, &mut Context<'_>) -> Poll<Result<bool>>;
@@ -418,7 +482,12 @@ impl ScratchBufGuard {
   fn ensure(&mut self, cap: usize) {
     let want = cap.min(FILE_CHUNK_SIZE);
     if self.0.capacity() == 0
-      && let Some(cached) = FILE_SCRATCH_POOL.with(|pool| pool.borrow_mut().pop())
+      && let Some(cached) = FILE_SCRATCH_POOL.with(|cell| {
+        let mut pool = cell.borrow_mut();
+        let buf = pool.bufs.pop()?;
+        pool.last_used_ns = current_now_ns();
+        Some(buf)
+      })
     {
       self.0 = cached;
     }
@@ -430,13 +499,26 @@ impl ScratchBufGuard {
 
 impl Drop for ScratchBufGuard {
   fn drop(&mut self) {
-    let buf = mem::take(&mut self.0);
-    if buf.capacity() >= FILE_CHUNK_SIZE && buf.capacity() <= FILE_CHUNK_SIZE * 2 {
-      FILE_SCRATCH_POOL.with(|pool| {
-        let mut pool = pool.borrow_mut();
-        if pool.len() < FILE_SCRATCH_POOL_MAX {
-          pool.push(buf);
-        }
+    let mut buf = mem::take(&mut self.0);
+    if buf.capacity() < FILE_CHUNK_SIZE {
+      return;
+    }
+    if buf.capacity() > FILE_CHUNK_SIZE {
+      buf.clear();
+      buf.shrink_to(FILE_CHUNK_SIZE);
+    }
+    let now_ns = current_now_ns();
+    let need_arm = FILE_SCRATCH_POOL.with(|cell| {
+      let mut pool = cell.borrow_mut();
+      pool.last_used_ns = now_ns;
+      if pool.bufs.len() < FILE_SCRATCH_POOL_MAX {
+        pool.bufs.push(buf);
+      }
+      !pool.reclaim_armed && !pool.bufs.is_empty()
+    });
+    if need_arm && try_register_reclaim(Rc::new(FileScratchReclaim)).is_ok() {
+      FILE_SCRATCH_POOL.with(|cell| {
+        cell.borrow_mut().reclaim_armed = true;
       });
     }
   }
@@ -527,4 +609,46 @@ where
     sent += n;
   }
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use hio_exec::{CoreContext, RECLAIM_INTERVAL_NS};
+
+  use super::*;
+
+  #[test]
+  fn file_scratch_pool_shrinks_oversized_and_drains_after_60s() {
+    FILE_SCRATCH_POOL.with(|cell| {
+      *cell.borrow_mut() = FileScratchPool {
+        bufs: Vec::new(),
+        last_used_ns: 0,
+        reclaim_armed: false,
+      };
+    });
+    let ctx = CoreContext::with_now_ns(RECLAIM_INTERVAL_NS);
+    let _guard = ctx.enter();
+
+    let mut g = ScratchBufGuard(Vec::with_capacity(FILE_CHUNK_SIZE * 4));
+    g.ensure(FILE_CHUNK_SIZE);
+    drop(g);
+
+    assert!(file_scratch_has_reclaim());
+    FILE_SCRATCH_POOL.with(|cell| {
+      let pool = cell.borrow();
+      assert_eq!(pool.bufs.len(), 1);
+      assert!(pool.bufs[0].capacity() <= FILE_CHUNK_SIZE * 2);
+    });
+
+    ctx.advance_time(2 * RECLAIM_INTERVAL_NS);
+    assert!(file_scratch_has_reclaim());
+
+    ctx.advance_time(RECLAIM_INTERVAL_NS + FILE_SCRATCH_IDLE_DROP_NS);
+    FILE_SCRATCH_POOL.with(|cell| {
+      let pool = cell.borrow();
+      assert!(pool.bufs.is_empty());
+      assert_eq!(pool.bufs.capacity(), 0);
+    });
+    assert!(!file_scratch_has_reclaim());
+  }
 }

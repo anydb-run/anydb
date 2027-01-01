@@ -3,7 +3,7 @@
 use std::{
   cell::{Cell, RefCell},
   path::{Path, PathBuf},
-  rc::Rc,
+  rc::{Rc, Weak},
 };
 
 use anydb_spi_obj::{PinnedDirectFile, VolErr, VolKind, VolResult, VolStore};
@@ -11,13 +11,15 @@ use anydb_spi_obj::{PinnedDirectFile, VolErr, VolKind, VolResult, VolStore};
 mod extra;
 pub use extra::PinnedSegFile;
 use hio_buf::{AlignedBuf, io_align};
+use hio_exec::{ReclaimSlot, WeakReclaim, try_cached_now_ns, try_now_ns};
 use hio_fs::{create_dir_all, remove_file, sync_dir};
-use hio_trait::{ErrorKind, FileStat, IoResult};
+use hio_trait::{ErrorKind, FileStat, IoResult, ReclaimHook};
 
 pub use crate::vol::DirFlushStats;
 use crate::{
   HioFile as File,
   nocow::try_set_nocow,
+  store::{SCRATCH_IDLE_DROP_NS, SCRATCH_STEADY_CAP},
   vol::{
     CachedSeg, DirCacheMode, DirtyState, FdCache, SegReadScratchReq, close_evicted_files,
     discard_or_zero_seg, map_vol_io, open_seg_io_with_mode, read_file_aligned_exact,
@@ -34,7 +36,56 @@ pub const DEFAULT_DIR_INIT_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_DIR_INIT_SEGS: u64 = 16;
 /// Maximum number of open segment file descriptors retained by [`DirSegVol`].
 pub const DEFAULT_FD_CACHE_CAP: usize = 64;
-const SCRATCH_RETAIN_BYTES: usize = 1024 * 1024;
+const SCRATCH_RETAIN_BYTES: usize = SCRATCH_STEADY_CAP;
+
+struct DirScratchReclaim {
+  slots: [Weak<RefCell<Option<AlignedBuf>>>; 2],
+  last_used_ns: [Cell<Option<u64>>; 2],
+  reclaim: ReclaimSlot,
+}
+
+impl DirScratchReclaim {
+  fn new(read: &Rc<RefCell<Option<AlignedBuf>>>, write: &Rc<RefCell<Option<AlignedBuf>>>) -> Rc<Self> {
+    let this = Rc::new(Self {
+      slots: [Rc::downgrade(read), Rc::downgrade(write)],
+      last_used_ns: [const { Cell::new(None) }; 2],
+      reclaim: ReclaimSlot::new(),
+    });
+    let _ = this.reclaim.arm(Rc::new(WeakReclaim::new(&this)));
+    this
+  }
+
+  #[inline]
+  fn mark_used(self: &Rc<Self>, idx: usize) {
+    let now_ns = try_cached_now_ns().or_else(|| try_now_ns().ok()).unwrap_or(0);
+    self.last_used_ns[idx].set(Some(now_ns));
+    if !self.reclaim.is_armed() {
+      let _ = self.reclaim.arm(Rc::new(WeakReclaim::new(self)));
+    }
+  }
+}
+
+impl ReclaimHook for DirScratchReclaim {
+  fn on_reclaim(&self, now_ns: u64) {
+    for (weak, last_used) in self.slots.iter().zip(self.last_used_ns.iter()) {
+      let Some(cell) = weak.upgrade() else { last_used.set(None); continue; };
+      let Ok(mut guard) = cell.try_borrow_mut() else { continue; };
+      let Some(buf) = guard.as_ref() else { last_used.set(None); continue; };
+      let expired = last_used.get().is_some_and(|p| now_ns.saturating_sub(p) >= SCRATCH_IDLE_DROP_NS);
+      if buf.cap() > SCRATCH_RETAIN_BYTES || expired {
+        *guard = None;
+        last_used.set(None);
+      } else if last_used.get().is_none() {
+        last_used.set(Some(now_ns));
+      }
+    }
+  }
+
+  #[inline]
+  fn has_reclaim(&self) -> bool {
+    self.slots.iter().any(|w| w.upgrade().is_some_and(|c| c.try_borrow().is_ok_and(|g| g.is_some())))
+  }
+}
 
 /// Directory-backed volume composed of sparse/preallocated fixed-stride `seg_XXXXXX.dat` files.
 pub struct DirSegVol {
@@ -46,8 +97,9 @@ pub struct DirSegVol {
   direct_io: Cell<bool>,
   dirty: RefCell<DirtyState>,
   fd_cache: RefCell<FdCache>,
-  read_scratch: RefCell<Option<AlignedBuf>>,
-  write_scratch: RefCell<Option<AlignedBuf>>,
+  read_scratch: Rc<RefCell<Option<AlignedBuf>>>,
+  write_scratch: Rc<RefCell<Option<AlignedBuf>>>,
+  scratch_reclaim: Rc<DirScratchReclaim>,
   open_cnt: Cell<u64>,
   flush_cnt: Cell<u64>,
   sync_data_cnt: Cell<u64>,
@@ -89,6 +141,9 @@ impl DirSegVol {
 
     let scanned = scan_max_seg_cap_async(&dir_path, seg_bytes).await?;
     let init_cap = scanned.max(min_cap_bytes);
+    let read_scratch = Rc::new(RefCell::new(None));
+    let write_scratch = Rc::new(RefCell::new(None));
+    let scratch_reclaim = DirScratchReclaim::new(&read_scratch, &write_scratch);
     Ok(Self {
       dir: dir_path,
       align,
@@ -98,8 +153,9 @@ impl DirSegVol {
       direct_io: Cell::new(direct_io),
       dirty: RefCell::new(DirtyState::default()),
       fd_cache: RefCell::new(FdCache::with_capacity(DEFAULT_FD_CACHE_CAP)),
-      read_scratch: RefCell::new(None),
-      write_scratch: RefCell::new(None),
+      read_scratch,
+      write_scratch,
+      scratch_reclaim,
       open_cnt: Cell::new(0),
       flush_cnt: Cell::new(0),
       sync_data_cnt: Cell::new(0),
@@ -483,6 +539,7 @@ impl VolStore for DirSegVol {
         continue;
       }
       let req_align = (self.align as usize).max(io_align());
+      self.scratch_reclaim.mark_used(0);
       read_seg_with_scratch(
         SegReadScratchReq {
           file: &file,
@@ -533,6 +590,7 @@ impl VolStore for DirSegVol {
           .update_size_hint(seg_idx, prealloc_len);
       }
 
+      self.scratch_reclaim.mark_used(1);
       write_seg_with_scratch(
         &file,
         local_off,
@@ -703,5 +761,29 @@ impl VolStore for DirSegVol {
     let seg_path = seg_file_path(&self.dir, offset / self.seg_bytes);
     let pinned = PinnedDirectFile::new(Rc::new(PinnedSegFile::new(file, seg_path)));
     Ok(Some((pinned, off)))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use hio_exec::{CoreContext, RECLAIM_INTERVAL_NS};
+
+  use super::*;
+
+  #[test]
+  fn dir_scratch_reclaim_releases_burst_and_idle_after_60s() {
+    let ctx = CoreContext::with_now_ns(RECLAIM_INTERVAL_NS);
+    let _guard = ctx.enter();
+    let (read, write) = (Rc::new(RefCell::new(None)), Rc::new(RefCell::new(None)));
+    let reclaim = DirScratchReclaim::new(&read, &write);
+    assert!(!reclaim.has_reclaim());
+    *read.borrow_mut() = Some(AlignedBuf::try_with_zeroed_align(128 * 1024, 4096).expect("buf"));
+    *write.borrow_mut() = Some(AlignedBuf::try_with_zeroed_align(32 * 1024, 4096).expect("buf"));
+    reclaim.mark_used(1);
+    assert!(reclaim.has_reclaim());
+    ctx.advance_time(2 * RECLAIM_INTERVAL_NS);
+    assert!(read.borrow().is_none() && write.borrow().is_some() && reclaim.has_reclaim());
+    ctx.advance_time(RECLAIM_INTERVAL_NS + SCRATCH_IDLE_DROP_NS);
+    assert!(write.borrow().is_none() && !reclaim.has_reclaim());
   }
 }

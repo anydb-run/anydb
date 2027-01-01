@@ -1,6 +1,5 @@
 //! Frame dispatch portion of the active session state machine.
 
-use anydb_base::SQLSTATE_PROGRAM_LIMIT_EXCEEDED;
 use anydb_pg_proto::{BindValueList, SimpleStreamChunk, SimpleStreamStart};
 
 use super::*;
@@ -138,7 +137,6 @@ enum BindAction {
 
 enum ParseAction {
   Complete,
-  CapErr,
   DecodeErr(Box<PgDiag>),
   ExecErr(Box<PgDiag>),
   Stop(Option<TimeoutKind>),
@@ -312,6 +310,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let Self {
       conn,
       session,
+      prep,
       portals,
       pending_parse,
       read_buf,
@@ -341,6 +340,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     };
     match session.bind(req).await {
       Ok(()) => {
+        prep.touch(g.0.statement);
         portals.set(g.0.portal, g.0.statement);
         Ok(BindAction::Complete)
       }
@@ -358,15 +358,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         Control::Continue
       }
       ParseAction::DecodeErr(diag) => pinned(|| self.fail_frame(b'P', *diag)).await?,
-      ParseAction::CapErr => {
-        let diag = PgDiag::new(
-          SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-          "too many prepared statements in this session",
-        );
-        encode::send_error(&mut self.conn, &diag)?;
-        self.mode.arm_skip();
-        Control::Continue
-      }
       ParseAction::ExecErr(diag) => {
         if self.shutdown_terminate().await? {
           Control::Close
@@ -386,6 +377,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       session,
       prep,
       pending_parse,
+      portals,
       timeout,
       cancel,
       ..
@@ -398,8 +390,13 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     if let Err(err) = encode::decode_parse_into(&mut g.0, body) {
       return Ok(ParseAction::DecodeErr(Box::new(err.diag())));
     }
-    if !prep.contains_key(g.0.statement) && prep.len() >= PREP_CAP {
-      return Ok(ParseAction::CapErr);
+    let incoming =
+      PrepTable::estimate_bytes(g.0.statement.len(), g.0.query.len(), g.0.param_oid_li.len());
+    if let Err(diag) =
+      super::extended::evict_prep_for_parse(session, prep, pending_parse, portals, g.0.statement, incoming)
+        .await
+    {
+      return Ok(ParseAction::ExecErr(diag));
     }
     let budget = timeout.statement_budget_now();
     let abort = cancel.token.clone();

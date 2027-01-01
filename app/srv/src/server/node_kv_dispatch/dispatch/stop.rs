@@ -13,14 +13,21 @@ use hio_chan::{
   MAsyncRx, MAsyncTx, TryRecvErr, TrySendErr, mpmc,
   oneshot::{self, OneshotPool, OneshotRx, OneshotTx},
 };
-use hio_exec::{Either, JoinHandle, select, try_spawn_local};
+use hio_exec::{
+  Either, JoinHandle, RECLAIM_INTERVAL_NS, select, try_cached_now_ns, try_now_ns,
+  try_register_reclaim, try_spawn_local,
+};
 use hio_sync::Notify;
+use hio_trait::ReclaimHook;
 use ihash::{HashMap, HashMapExt};
 
 use super::super::auth::KvMeshCmd;
 
 pub(crate) const HOT_REPLY_POOL_CAP: usize = 256;
 pub(crate) const COLD_REPLY_POOL_CAP: usize = 16;
+const HOT_REPLY_IDLE_KEEP: usize = 16;
+const COLD_REPLY_IDLE_KEEP: usize = 4;
+const REPLY_POOL_DRAIN_NS: u64 = 60 * 1_000_000_000;
 
 /// Single-use cross-core KV command reply sender backed by a pooled oneshot channel.
 pub struct KvReply<T: Send>(Cell<Option<OneshotTx<Result<T, KvRpcErr>>>>);
@@ -50,9 +57,107 @@ impl<T: Send> PooledReply<T> {
   }
 }
 
+struct ReplyPoolEntry {
+  pool: Box<dyn Any>,
+  cap: usize,
+  last_used_ns: u64,
+  cached_len: fn(&dyn Any) -> usize,
+  trim_to: fn(&dyn Any, usize) -> usize,
+}
+
+#[derive(Default)]
+struct ReplyPoolState {
+  map: HashMap<TypeId, ReplyPoolEntry>,
+  reclaim_armed: bool,
+}
+
 thread_local! {
-  static REPLY_POOLS: RefCell<Option<HashMap<TypeId, Box<dyn Any>>>> =
-    const { RefCell::new(None) };
+  static REPLY_POOLS: RefCell<Option<ReplyPoolState>> = const { RefCell::new(None) };
+}
+
+fn cached_len_of<P: Send + 'static>(pool: &dyn Any) -> usize {
+  pool
+    .downcast_ref::<OneshotPool<P>>()
+    .map_or(0, OneshotPool::cached_len)
+}
+
+fn trim_to_of<P: Send + 'static>(pool: &dyn Any, keep: usize) -> usize {
+  pool
+    .downcast_ref::<OneshotPool<P>>()
+    .map_or(0, |pool| pool.trim_to(keep))
+}
+
+#[inline]
+fn current_now_ns() -> u64 {
+  try_cached_now_ns()
+    .or_else(|| try_now_ns().ok())
+    .unwrap_or(0)
+}
+
+fn reclaim_reply_pools(now_ns: u64) {
+  REPLY_POOLS.with(|cell| {
+    let mut guard = cell.borrow_mut();
+    let Some(state) = guard.as_mut() else {
+      return;
+    };
+    let mut removed = false;
+    state.map.retain(|_, entry| {
+      let idle_ns = now_ns.saturating_sub(entry.last_used_ns);
+      if idle_ns >= REPLY_POOL_DRAIN_NS {
+        (entry.trim_to)(&*entry.pool, 0);
+        if (entry.cached_len)(&*entry.pool) == 0 {
+          removed = true;
+          return false;
+        }
+      } else if idle_ns >= RECLAIM_INTERVAL_NS {
+        let keep = if entry.cap >= HOT_REPLY_POOL_CAP {
+          HOT_REPLY_IDLE_KEEP
+        } else {
+          COLD_REPLY_IDLE_KEEP
+        };
+        (entry.trim_to)(&*entry.pool, keep);
+      }
+      true
+    });
+    if removed {
+      state.map.shrink_to_fit();
+    }
+  });
+}
+
+#[inline]
+fn reply_pools_has_reclaim() -> bool {
+  REPLY_POOLS.with(|cell| {
+    cell
+      .borrow()
+      .as_ref()
+      .is_some_and(|state| !state.map.is_empty())
+  })
+}
+
+struct ReplyPoolReclaim;
+
+impl Drop for ReplyPoolReclaim {
+  fn drop(&mut self) {
+    let _ = REPLY_POOLS.try_with(|cell| {
+      if let Ok(mut guard) = cell.try_borrow_mut()
+        && let Some(state) = guard.as_mut()
+      {
+        state.reclaim_armed = false;
+      }
+    });
+  }
+}
+
+impl ReclaimHook for ReplyPoolReclaim {
+  fn on_reclaim(&self, now_ns: u64) {
+    reclaim_reply_pools(now_ns);
+  }
+
+  #[inline]
+  fn has_reclaim(&self) -> bool {
+    reply_pools_has_reclaim()
+  }
 }
 
 fn pooled_oneshot_channel<P: Send + 'static>(pool_cap: usize) -> (OneshotTx<P>, OneshotRx<P>) {
@@ -60,20 +165,41 @@ fn pooled_oneshot_channel<P: Send + 'static>(pool_cap: usize) -> (OneshotTx<P>, 
     return oneshot::channel();
   };
   let key = TypeId::of::<P>();
-  REPLY_POOLS.with(|cell| {
+  let now_ns = current_now_ns();
+  let (pair, need_arm) = REPLY_POOLS.with(|cell| {
     let mut guard = cell.borrow_mut();
-    let map = guard.get_or_insert_with(HashMap::new);
-    if let Some(pool) = map
-      .get(&key)
-      .and_then(|entry| entry.downcast_ref::<OneshotPool<P>>())
+    let state = guard.get_or_insert_with(ReplyPoolState::default);
+    let pair = if let Some(entry) = state.map.get_mut(&key)
+      && let Some(pool) = entry.pool.downcast_ref::<OneshotPool<P>>()
     {
-      return pool.channel();
-    }
-    let pool = OneshotPool::new(cap);
-    let pair = pool.channel();
-    map.insert(key, Box::new(pool));
-    pair
-  })
+      entry.last_used_ns = now_ns;
+      entry.cap = entry.cap.max(cap.get());
+      pool.channel()
+    } else {
+      let pool = OneshotPool::<P>::new(cap);
+      let pair = pool.channel();
+      state.map.insert(
+        key,
+        ReplyPoolEntry {
+          pool: Box::new(pool),
+          cap: cap.get(),
+          last_used_ns: now_ns,
+          cached_len: cached_len_of::<P>,
+          trim_to: trim_to_of::<P>,
+        },
+      );
+      pair
+    };
+    (pair, !state.reclaim_armed)
+  });
+  if need_arm && try_register_reclaim(Rc::new(ReplyPoolReclaim)).is_ok() {
+    REPLY_POOLS.with(|cell| {
+      if let Some(state) = cell.borrow_mut().as_mut() {
+        state.reclaim_armed = true;
+      }
+    });
+  }
+  pair
 }
 
 pub(crate) fn pooled_reply_channel_with_cap<T: Send + 'static>(
@@ -288,4 +414,64 @@ pub(super) async fn is_shard_drained_cached(
     .await
     .and_then(|res| res.ok())
     .unwrap_or(true)
+}
+
+#[cfg(test)]
+mod tests {
+  use hio_exec::CoreContext;
+
+  use super::*;
+
+  #[derive(Debug)]
+  struct HotTag;
+
+  #[derive(Debug)]
+  struct ColdTag;
+
+  #[test]
+  fn reply_pools_short_idle_trim_and_60s_drain_to_tickless() {
+    REPLY_POOLS.with(|cell| {
+      *cell.borrow_mut() = None;
+    });
+    let ctx = CoreContext::with_now_ns(RECLAIM_INTERVAL_NS);
+    let _guard = ctx.enter();
+
+    let hot_pairs: Vec<_> = (0..24)
+      .map(|_| pooled_oneshot_channel::<HotTag>(HOT_REPLY_POOL_CAP))
+      .collect();
+    for (tx, rx) in hot_pairs {
+      tx.send(HotTag).expect("send hot");
+      let _ = rx.recv().expect("recv hot");
+    }
+
+    let cold_pairs: Vec<_> = (0..8)
+      .map(|_| pooled_oneshot_channel::<ColdTag>(COLD_REPLY_POOL_CAP))
+      .collect();
+    for (tx, rx) in cold_pairs {
+      tx.send(ColdTag).expect("send cold");
+      let _ = rx.recv().expect("recv cold");
+    }
+
+    assert!(reply_pools_has_reclaim());
+
+    ctx.advance_time(2 * RECLAIM_INTERVAL_NS);
+    REPLY_POOLS.with(|cell| {
+      let guard = cell.borrow();
+      let state = guard.as_ref().expect("state");
+      let hot = state.map.get(&TypeId::of::<HotTag>()).expect("hot entry");
+      assert_eq!((hot.cached_len)(&*hot.pool), HOT_REPLY_IDLE_KEEP);
+      let cold = state.map.get(&TypeId::of::<ColdTag>()).expect("cold entry");
+      assert_eq!((cold.cached_len)(&*cold.pool), COLD_REPLY_IDLE_KEEP);
+    });
+    assert!(reply_pools_has_reclaim());
+
+    ctx.advance_time(RECLAIM_INTERVAL_NS + REPLY_POOL_DRAIN_NS);
+    REPLY_POOLS.with(|cell| {
+      let guard = cell.borrow();
+      let state = guard.as_ref().expect("state");
+      assert!(state.map.is_empty());
+      assert_eq!(state.map.capacity(), 0);
+    });
+    assert!(!reply_pools_has_reclaim());
+  }
 }

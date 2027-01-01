@@ -8,17 +8,14 @@ use anydb_pg_net::Conn;
 use anydb_pg_parser::strip_sql_comments;
 use anydb_pg_proto::{ExecOutput, FieldDescription, FormatCode};
 use anydb_spi_type::SqlType;
-use hipstr::LocalHipStr;
 
 use super::Control;
-use crate::{
-  encode,
-  error::Result,
-  query::{PrepEntry, PrepTable},
-};
+use crate::{encode, error::Result, query::PrepTable};
 
 /// Hard cap on named prepared statements per connection.
 pub(crate) const PREP_CAP: usize = 1_024;
+/// Hard cap on estimated retained prepared-statement bytes per connection (`2 MiB`).
+pub(crate) const PREP_BYTE_CAP: usize = 2 * 1024 * 1024;
 
 /// Verbs that open, close or bracket a transaction block, so a fragment
 /// carrying one must not join an implicit batch transaction.
@@ -152,29 +149,7 @@ pub(super) fn output_syncs_guc(out: &ExecOutput<'_>) -> bool {
 /// is longer than the inline string capacity.
 #[doc(hidden)]
 pub fn prep_upsert(prep: &mut PrepTable, stmt: &str, sql: &str, param_oid_li: &[Oid]) {
-  let syncs_guc = sql_syncs_guc(sql) || contains_set_config(sql);
-  let set_local = syncs_guc && is_set_local(sql);
-  match prep.get_mut(stmt) {
-    Some(entry) => {
-      entry.sql.clear();
-      entry.sql.push_str(sql);
-      entry.param_oid_li.clear();
-      entry.param_oid_li.extend_from_slice(param_oid_li);
-      entry.syncs_guc = syncs_guc;
-      entry.is_set_local = set_local;
-    }
-    None => {
-      prep.insert(
-        LocalHipStr::from(stmt),
-        PrepEntry {
-          sql: sql.to_owned(),
-          param_oid_li: param_oid_li.to_vec(),
-          syncs_guc,
-          is_set_local: set_local,
-        },
-      );
-    }
-  }
+  prep.upsert(stmt, sql, param_oid_li);
 }
 
 /// Sends a row description or `NoData` for one described object.

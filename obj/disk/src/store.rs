@@ -5,15 +5,17 @@ use std::{
   fs::File as StdFile,
   io::{Error as StdIoError, ErrorKind as StdErrorKind},
   path::Path,
-  rc::Rc,
+  rc::{Rc, Weak},
 };
 
 use anydb_spi_obj::{
   Checksum, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta, ObjResult, PutCond, PutMatch, VolStore,
 };
 use anydb_spi_type::Epoch;
+use hio_exec::{ReclaimSlot, WeakReclaim};
 use hio_fs::create_dir_all;
 use hio_sync::Mutex;
+use hio_trait::ReclaimHook;
 use ihash::{HashMap, HashSet};
 use tier_codec::LocalTierCodec;
 
@@ -55,9 +57,81 @@ use self::{
   pin::{BgReclaimState, bg_reclaim_high_water},
 };
 
-const SCRATCH_RETAIN_BYTES: usize = 1024 * 1024;
+pub(crate) const SCRATCH_STEADY_CAP: usize = 64 * 1024;
+pub(crate) const SCRATCH_IDLE_DROP_NS: u64 = 60 * 1_000_000_000;
 pub(crate) const AUTO_CHECKPOINT_OVERLAY_ENTRIES: usize = 4096;
 pub(crate) const AUTO_CHECKPOINT_WAL_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) struct StoreScratchReclaim {
+  write: Weak<RefCell<Vec<u8>>>,
+  read: Weak<RefCell<Vec<u8>>>,
+  comp: Weak<RefCell<Vec<u8>>>,
+  idle_since_ns: [Cell<Option<u64>>; 3],
+  reclaim: ReclaimSlot,
+}
+
+impl StoreScratchReclaim {
+  fn new(
+    write: &Rc<RefCell<Vec<u8>>>,
+    read: &Rc<RefCell<Vec<u8>>>,
+    comp: &Rc<RefCell<Vec<u8>>>,
+  ) -> Rc<Self> {
+    let this = Rc::new(Self {
+      write: Rc::downgrade(write),
+      read: Rc::downgrade(read),
+      comp: Rc::downgrade(comp),
+      idle_since_ns: [const { Cell::new(None) }; 3],
+      reclaim: ReclaimSlot::new(),
+    });
+    let _ = this.reclaim.arm(Rc::new(WeakReclaim::new(&this)));
+    this
+  }
+}
+
+impl ReclaimHook for StoreScratchReclaim {
+  fn on_reclaim(&self, now_ns: u64) {
+    for (weak, since) in [&self.write, &self.read, &self.comp]
+      .into_iter()
+      .zip(self.idle_since_ns.iter())
+    {
+      let Some(cell) = weak.upgrade() else {
+        since.set(None);
+        continue;
+      };
+      let Ok(mut buf) = cell.try_borrow_mut() else {
+        continue;
+      };
+      if buf.capacity() == 0 {
+        since.set(None);
+        continue;
+      }
+      if buf.capacity() > SCRATCH_STEADY_CAP {
+        buf.clear();
+        buf.shrink_to(SCRATCH_STEADY_CAP);
+      }
+      if !buf.is_empty() {
+        buf.clear();
+        since.set(Some(now_ns));
+      } else if let Some(start_ns) = since.get() {
+        if now_ns.saturating_sub(start_ns) >= SCRATCH_IDLE_DROP_NS {
+          *buf = Vec::new();
+          since.set(None);
+        }
+      } else {
+        since.set(Some(now_ns));
+      }
+    }
+  }
+
+  #[inline]
+  fn has_reclaim(&self) -> bool {
+    [&self.write, &self.read, &self.comp].into_iter().any(|weak| {
+      weak
+        .upgrade()
+        .is_some_and(|cell| cell.try_borrow().is_ok_and(|buf| buf.capacity() > 0))
+    })
+  }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct VolRuntimeMeta {
@@ -84,9 +158,10 @@ pub struct DiskObjStore<V: VolStore = VolBackend> {
   pub(crate) wal_writer: Mutex<WalWriter>,
   pub(crate) vol_meta: RefCell<VolRuntimeMeta>,
   pub(crate) tail_page: RefCell<Option<TailPageBuf>>,
-  pub(crate) write_scratch: RefCell<Vec<u8>>,
-  pub(crate) read_scratch: RefCell<Vec<u8>>,
-  pub(crate) comp_scratch: RefCell<Vec<u8>>,
+  pub(crate) write_scratch: Rc<RefCell<Vec<u8>>>,
+  pub(crate) read_scratch: Rc<RefCell<Vec<u8>>>,
+  pub(crate) comp_scratch: Rc<RefCell<Vec<u8>>>,
+  pub(crate) scratch_reclaim: Rc<StoreScratchReclaim>,
   pub(crate) codec: RefCell<LocalTierCodec>,
   pub(crate) stream_stats: Cell<StreamReadStats>,
   pub(crate) stage_bytes: Cell<u64>,
@@ -101,10 +176,20 @@ pub struct DiskObjStore<V: VolStore = VolBackend> {
 }
 
 #[inline]
-pub(crate) fn restore_scratch(slot: &RefCell<Vec<u8>>, buf: Vec<u8>) {
-  if buf.capacity() <= SCRATCH_RETAIN_BYTES {
-    *slot.borrow_mut() = buf;
+pub(crate) fn restore_scratch(slot: &RefCell<Vec<u8>>, mut buf: Vec<u8>) {
+  if buf.capacity() == 0 {
+    return;
   }
+  if buf.capacity() > SCRATCH_STEADY_CAP {
+    buf.clear();
+    buf.shrink_to(SCRATCH_STEADY_CAP);
+  }
+  // Keep `len > 0` while retained so the 1 Hz reclaim hook detects recent
+  // activity without changing the `RefCell<Vec<u8>>` signature used elsewhere.
+  if buf.is_empty() {
+    buf.push(0);
+  }
+  *slot.borrow_mut() = buf;
 }
 
 pub(crate) fn map_io(err: impl Into<StdIoError>) -> ObjErr {
@@ -292,6 +377,11 @@ impl<V: VolStore> DiskObjStore<V> {
   ) -> ObjResult<Self> {
     let (cat, fence_cache, wal_writer, vol_meta, tail_page, local_codec, handle_lease) = parts;
     let init_hw = bg_reclaim_high_water(usable_seg_count(vol.capacity_byte(), effective_seg_bytes));
+    let write_scratch = Rc::new(RefCell::new(Vec::new()));
+    let read_scratch = Rc::new(RefCell::new(Vec::new()));
+    let comp_scratch = Rc::new(RefCell::new(Vec::new()));
+    let scratch_reclaim =
+      StoreScratchReclaim::new(&write_scratch, &read_scratch, &comp_scratch);
     let store = Self {
       formatted_here,
       cfg,
@@ -307,9 +397,10 @@ impl<V: VolStore> DiskObjStore<V> {
       wal_writer: Mutex::new(wal_writer),
       vol_meta: RefCell::new(vol_meta),
       tail_page: RefCell::new(tail_page),
-      write_scratch: RefCell::new(Vec::new()),
-      read_scratch: RefCell::new(Vec::new()),
-      comp_scratch: RefCell::new(Vec::new()),
+      write_scratch,
+      read_scratch,
+      comp_scratch,
+      scratch_reclaim,
       codec: RefCell::new(local_codec),
       stream_stats: Cell::new(StreamReadStats::default()),
       stage_bytes: Cell::new(0),
@@ -600,5 +691,37 @@ impl DiskObjStore<VolBackend> {
     keys: &[&ObjKey],
   ) -> ObjResult<Option<InspectedVolKeys>> {
     inspect_dir_readonly(cfg, keys).await
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use hio_exec::{CoreContext, RECLAIM_INTERVAL_NS};
+
+  use super::*;
+
+  #[test]
+  fn store_scratch_shrinks_burst_and_releases_after_60s() {
+    let ctx = CoreContext::with_now_ns(RECLAIM_INTERVAL_NS);
+    let _guard = ctx.enter();
+
+    let write = Rc::new(RefCell::new(Vec::new()));
+    let read = Rc::new(RefCell::new(Vec::new()));
+    let comp = Rc::new(RefCell::new(Vec::new()));
+    let reclaim = StoreScratchReclaim::new(&write, &read, &comp);
+    assert!(!reclaim.has_reclaim());
+
+    let burst = vec![1_u8; 256 * 1024];
+    restore_scratch(&write, burst);
+    assert!(write.borrow().capacity() <= SCRATCH_STEADY_CAP * 2);
+    assert!(reclaim.has_reclaim());
+
+    ctx.advance_time(2 * RECLAIM_INTERVAL_NS);
+    assert!(reclaim.has_reclaim());
+    assert_eq!(write.borrow().len(), 0);
+
+    ctx.advance_time(2 * RECLAIM_INTERVAL_NS + SCRATCH_IDLE_DROP_NS);
+    assert_eq!(write.borrow().capacity(), 0);
+    assert!(!reclaim.has_reclaim());
   }
 }

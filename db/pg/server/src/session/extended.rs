@@ -2,7 +2,7 @@
 
 use anydb_base::{SQLSTATE_NO_ACTIVE_SQL_TRANSACTION, SQLSTATE_PROGRAM_LIMIT_EXCEEDED};
 
-use super::{wire_mode::WireMode, *};
+use super::{text::PREP_BYTE_CAP, wire_mode::WireMode, *};
 
 /// Result of lazily re-parsing one restored prepared statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,6 +13,45 @@ enum ParseOutcome {
   ErrorSkip,
   /// A fatal shutdown or timeout ends the connection.
   Close,
+}
+
+/// Evicts the coldest prepared statements from `prep` before `session.parse`
+/// whenever adding or growing `stmt` would exceed `PREP_CAP` or `PREP_BYTE_CAP`.
+pub(super) async fn evict_prep_for_parse<S: SqlSessionSpi>(
+  session: &mut S,
+  prep: &mut PrepTable,
+  pending_parse: &mut HashSet<LocalHipStr<'static>>,
+  portals: &mut PortalTable,
+  stmt: &str,
+  incoming_bytes: usize,
+) -> PgResult<()> {
+  if prep.contains_key(stmt) {
+    prep.touch(stmt);
+    let old_bytes = prep.slot_bytes(stmt).unwrap_or(0);
+    if incoming_bytes > old_bytes {
+      let delta = incoming_bytes - old_bytes;
+      while prep.len() > 1 && prep.total_bytes().saturating_add(delta) > PREP_BYTE_CAP {
+        let Some((evicted, _)) = prep.pop_lru() else {
+          break;
+        };
+        pending_parse.remove(evicted.as_str());
+        portals.remove_stmt(evicted.as_str());
+        session.close_stmt(evicted.as_str()).await?;
+      }
+    }
+    return Ok(());
+  }
+  while !prep.is_empty()
+    && (prep.len() >= PREP_CAP || prep.total_bytes().saturating_add(incoming_bytes) > PREP_BYTE_CAP)
+  {
+    let Some((evicted, _)) = prep.pop_lru() else {
+      break;
+    };
+    pending_parse.remove(evicted.as_str());
+    portals.remove_stmt(evicted.as_str());
+    session.close_stmt(evicted.as_str()).await?;
+  }
+  Ok(())
 }
 
 /// Streams remaining rows after a mid-batch flush threshold crossing.
@@ -292,16 +331,18 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     if self.mode.skip_until_sync() {
       return Ok(Control::Continue);
     }
-    if !self.prep.contains_key(stmt) && self.prep.len() >= PREP_CAP {
-      encode::send_error(
-        &mut self.conn,
-        &PgDiag::new(
-          SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-          "too many prepared statements in this session",
-        ),
-      )?;
-      self.mode.arm_skip();
-      return Ok(Control::Continue);
+    let incoming_bytes = PrepTable::estimate_bytes(stmt.len(), sql.len(), param_oid_li.len());
+    if let Err(diag) = evict_prep_for_parse(
+      &mut self.session,
+      &mut self.prep,
+      &mut self.pending_parse,
+      &mut self.portals,
+      stmt,
+      incoming_bytes,
+    )
+    .await
+    {
+      return pinned(|| self.finish_execute_err(diag)).await;
     }
     let budget = self.timeout.statement_budget_now();
     let abort = self.cancel.token.clone();
@@ -357,6 +398,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     };
     match self.session.bind(req).await {
       Ok(()) => {
+        self.prep.touch(stmt);
         self.portals.set(portal, stmt);
         encode::send_be(&mut self.conn, &BeMessage::BindComplete)?;
         Ok(Control::Continue)
@@ -385,6 +427,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         }
         match self.session.describe_stmt(name).await {
           Ok(desc) => {
+            self.prep.touch(name);
             let field_li = desc.field_li;
             encode::send_be(
               &mut self.conn,
@@ -403,6 +446,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       }
       StatementOrPortal::Portal => match self.session.describe_portal(name).await {
         Ok(field_li) => {
+          if let Some(stmt) = self.portals.stmt_name(name) {
+            self.prep.touch(stmt);
+          }
           if field_li.is_empty()
             && let Some(res) =
               try_send_show_description(&mut self.conn, &self.portals, &self.prep, name, true)
@@ -440,7 +486,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let (maybe_guc, set_local) = self
       .portals
       .stmt_name(portal)
-      .and_then(|stmt| self.prep.get(stmt))
+      .and_then(|stmt| self.prep.get_touch(stmt))
       .map_or((false, false), |entry| {
         (entry.syncs_guc, entry.is_set_local)
       });

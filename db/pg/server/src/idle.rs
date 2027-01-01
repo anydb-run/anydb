@@ -12,7 +12,6 @@ use anydb_pg_proto::{GucDelta, GucSetting};
 use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, NetErr, NetResult};
 use anydb_spi_tenant::SessionIdentity;
 use hipstr::LocalHipStr;
-use ihash::HashMap;
 
 use crate::{
   cancel::CancelSecret,
@@ -241,7 +240,7 @@ fn decode_prep(
   if cnt > reader.remaining() / PREP_MIN_WIDTH {
     return Err(OverlayCodecError);
   }
-  let mut table: PrepTable = HashMap::default();
+  let mut table = PrepTable::default();
   for _ in 0..cnt {
     let name = reader.str().map_err(|_| OverlayCodecError)?;
     let sql = reader.str().map_err(|_| OverlayCodecError)?;

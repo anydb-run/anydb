@@ -191,6 +191,26 @@ impl<T: Send> OneshotPool<T> {
     let (raw, core) = oneshot_from_kernel(kernel, true);
     (OneshotTx { raw }, OneshotRx { core })
   }
+
+  /// Returns the number of reusable kernels currently cached in the pool.
+  #[inline]
+  pub fn cached_len(&self) -> usize {
+    self.pool.len()
+  }
+
+  /// Drops cached kernels until at most `keep` remain, returning how many were dropped.
+  pub fn trim_to(&self, keep: usize) -> usize {
+    let mut dropped = 0usize;
+    while self.pool.len() > keep {
+      // SAFETY: the MPMC pool admits any consumer.
+      let Some(kernel) = (unsafe { self.pool.try_pop() }) else {
+        break;
+      };
+      drop(kernel);
+      dropped += 1;
+    }
+    dropped
+  }
 }
 
 impl<T: Send> Clone for OneshotPool<T> {
@@ -309,5 +329,46 @@ impl<T: Send> Future for OneshotRx<T> {
 impl<T: Send> Drop for OneshotRx<T> {
   fn drop(&mut self) {
     self.core.retire_on_drop();
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn oneshot_pool_cached_len_and_trim_to() {
+    let pool = OneshotPool::<usize>::new(NonZeroUsize::new(8).expect("nonzero"));
+    assert_eq!(pool.cached_len(), 0);
+
+    for i in 0..6 {
+      let (tx, rx) = pool.channel();
+      tx.send(i).expect("send");
+      assert_eq!(rx.recv().expect("recv"), i);
+    }
+    // Single-threaded round-trip recycles the single kernel into the ring;
+    // keep multiple channels live simultaneously to populate >1 cached kernel.
+    assert_eq!(pool.cached_len(), 1);
+    let pairs: Vec<_> = (0..6).map(|_| pool.channel()).collect();
+    for (i, (tx, rx)) in pairs.into_iter().enumerate() {
+      tx.send(i).expect("send");
+      assert_eq!(rx.recv().expect("recv"), i);
+    }
+    assert_eq!(pool.cached_len(), 6);
+
+    assert_eq!(pool.trim_to(2), 4);
+    assert_eq!(pool.cached_len(), 2);
+
+    assert_eq!(pool.trim_to(5), 0);
+    assert_eq!(pool.cached_len(), 2);
+
+    assert_eq!(pool.trim_to(0), 2);
+    assert_eq!(pool.cached_len(), 0);
+
+    // Pool stays reusable after draining to zero.
+    let (tx, rx) = pool.channel();
+    tx.send(42).expect("send");
+    assert_eq!(rx.recv().expect("recv"), 42);
+    assert_eq!(pool.cached_len(), 1);
   }
 }
