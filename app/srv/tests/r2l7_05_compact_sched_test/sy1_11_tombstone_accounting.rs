@@ -46,7 +46,9 @@ fn sy1_11_mvcc_tombstones_propagate_flush_to_l1_to_bottommost_reclaim() -> TestR
     assert_eq!(l0_meta.tombstone_cnt, 120);
 
     // Even with a single L0 SST (< l0_trigger_cnt = 4), tombstone pressure must trigger L0 -> L1.
-    let policy = ShardCompactPolicy {
+    // Keep `max_level = 1` during the L0->L1 stage so `commit_l1` (with `gc_floor = None`) does not
+    // immediately enqueue an L1->L2 job before the MVCC safe-point is armed below.
+    let l1_policy = ShardCompactPolicy {
       poll_ms: 50,
       lease_timeout_ms: 500,
       sched: SchedPolicy {
@@ -54,12 +56,14 @@ fn sy1_11_mvcc_tombstones_propagate_flush_to_l1_to_bottommost_reclaim() -> TestR
         level_base_byte: 64 * 1024 * 1024,
         level_ratio: 10,
         tombstone_pct: 30,
-        max_level: 2,
+        max_level: 1,
       },
       tier: TierPolicy::default(),
     };
+    let mut policy = l1_policy;
+    policy.sched.max_level = 2;
     let sched_l1 =
-      drive_shard_compaction_once_with_gc_floor(&obj, shard_id, &engine, policy, 1_000, None)
+      drive_shard_compaction_once_with_gc_floor(&obj, shard_id, &engine, l1_policy, 1_000, None)
         .await?;
     assert!(
       sched_l1.scheduled_job,
@@ -92,9 +96,10 @@ fn sy1_11_mvcc_tombstones_propagate_flush_to_l1_to_bottommost_reclaim() -> TestR
     );
 
     let commit_l1 =
-      drive_shard_compaction_once_with_gc_floor(&obj, shard_id, &engine, policy, 1_020, None)
+      drive_shard_compaction_once_with_gc_floor(&obj, shard_id, &engine, l1_policy, 1_020, None)
         .await?;
     assert_eq!(commit_l1.committed_jobs, 1);
+    assert!(!commit_l1.scheduled_job);
     // Committed out_meta must be cleaned up after Manifest publish.
     assert_eq!(store.load_output_sst_stats(l1_id).await?, None);
 

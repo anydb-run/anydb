@@ -154,7 +154,7 @@ fn sy1_32_shutdown_drains_inflight_reads_and_leases_before_closing_region_cache(
   let kv_dir = dir.0.join("kv");
   fs::create_dir_all(&kv_dir)?;
   let mut kv_cfg = base_cfg(&kv_dir)?;
-  kv_cfg.engine.shared.node_id = Some(1);
+  kv_cfg.engine.shared.node_id = Some(2);
   kv_cfg.node.enabled_role_li = vec![NodeRole::Obj, NodeRole::Kv];
   kv_cfg.node.peer_listen = Some(free_peer_block()?);
   kv_cfg.node.consensus_peer_li = vec![(1, witness_addr)];
@@ -181,7 +181,7 @@ fn sy1_32_shutdown_drains_inflight_reads_and_leases_before_closing_region_cache(
         &kv_cfg,
         kv_roles,
         NodeKvBootOpts {
-          node_id: 1,
+          node_id: 2,
           core_idx: 0,
           obj: obj_opt,
           mesh: Some(mesh.clone()),
@@ -567,7 +567,7 @@ fn sy1_32_required_service_failure_triggers_drain_closes_cache_once_and_restarts
   fs::create_dir_all(&kv_dir)?;
   let kv_peer_base = free_peer_block()?;
   let mut kv_cfg = base_cfg(&kv_dir)?;
-  kv_cfg.engine.shared.node_id = Some(1);
+  kv_cfg.engine.shared.node_id = Some(2);
   kv_cfg.node.enabled_role_li = vec![NodeRole::Obj, NodeRole::Kv];
   kv_cfg.node.peer_listen = Some(kv_peer_base);
   kv_cfg.node.consensus_peer_li = vec![(1, witness_addr)];
@@ -595,7 +595,7 @@ fn sy1_32_required_service_failure_triggers_drain_closes_cache_once_and_restarts
       &kv_cfg,
       kv_roles,
       NodeKvBootOpts {
-        node_id: 1,
+        node_id: 2,
         core_idx: 0,
         obj: obj_opt,
         mesh: Some(mesh.clone()),
@@ -697,7 +697,7 @@ fn sy1_32_required_service_failure_triggers_drain_closes_cache_once_and_restarts
       &kv_cfg,
       kv_roles,
       NodeKvBootOpts {
-        node_id: 1,
+        node_id: 2,
         core_idx: 0,
         obj: obj_opt_2,
         mesh: Some(mesh_2),
