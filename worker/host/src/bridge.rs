@@ -625,7 +625,8 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
       .put_stream_with_fields(key, cond, fields, || {
         let src_slot = Rc::clone(&src_slot);
         async move {
-          let Some(s) = src_slot.borrow_mut().take() else {
+          let taken = src_slot.borrow_mut().take();
+          let Some(s) = taken else {
             return Err(WorkerErr::Obj(Box::from(
               "concurrent put_stream chunk read",
             )));

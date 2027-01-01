@@ -1,11 +1,11 @@
 //! Per-bundle Valkey binding validation and lookup shared across worker hosts.
 
 use anydb_spi_type::TenantId;
-use anydb_spi_worker::{ValkeyBindingSpec, ValkeyCmd, WorkerErr, WorkerResult};
+use anydb_spi_worker::{
+  ValkeyBindingSpec, ValkeyCmd, WorkerBindingSpec, WorkerErr, WorkerResult, validate_binding_specs,
+};
 use ihash::{HashMap, HashMapExt};
 
-const MAX_VALKEY_DB: u64 = 16;
-const MAX_VALKEY_PREFIX_LEN: usize = 1024;
 const MAX_VALKEY_PIPELINE_LEN: usize = 4096;
 
 /// Validated per-bundle Valkey binding table keyed by environment binding name.
@@ -18,31 +18,15 @@ pub struct ValkeyBindingTable {
 impl ValkeyBindingTable {
   /// Builds a validated binding table for `tenant_id` from bundle specifications.
   pub fn build(tenant_id: TenantId, specs: &[ValkeyBindingSpec]) -> WorkerResult<Self> {
+    let typed: Vec<WorkerBindingSpec> = specs
+      .iter()
+      .cloned()
+      .map(WorkerBindingSpec::Valkey)
+      .collect();
+    validate_binding_specs(tenant_id, &typed)?;
     let mut map = HashMap::with_capacity(specs.len());
     for spec in specs {
-      if spec.tenant_id != tenant_id {
-        return Err(WorkerErr::Bundle(Box::from(
-          "valkey binding tenant mismatch",
-        )));
-      }
-      if spec.binding.trim().is_empty() {
-        return Err(WorkerErr::Bundle(Box::from("empty valkey binding name")));
-      }
-      if spec.db >= MAX_VALKEY_DB {
-        return Err(WorkerErr::Bundle(
-          format!("valkey db {} out of range 0..{MAX_VALKEY_DB}", spec.db).into(),
-        ));
-      }
-      if spec.prefix.len() > MAX_VALKEY_PREFIX_LEN {
-        return Err(WorkerErr::Bundle(Box::from(
-          "valkey prefix exceeds 1024 bytes",
-        )));
-      }
-      if map.insert(spec.binding.clone(), spec.clone()).is_some() {
-        return Err(WorkerErr::Bundle(
-          format!("duplicate valkey binding `{}`", spec.binding).into(),
-        ));
-      }
+      map.insert(spec.binding.clone(), spec.clone());
     }
     Ok(Self {
       tenant_id: tenant_id.get(),

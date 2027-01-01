@@ -1,7 +1,10 @@
 //! Binary versioned worker bundle manifest types, validation, and SHA-256 ETag calculation.
 
+use anydb_spi_type::TenantId;
 use anydb_spi_worker::{
-  MagicFrameErr, WorkerChunkKind, decode_magic_frame, encode_magic_frame, validate_rel_key,
+  BucketBindingSpec, DbBindingSpec, EmailBindingSpec, MagicFrameErr, ValkeyBindingSpec,
+  WorkerBindingSpec, WorkerChunkKind, WorkerErr, decode_magic_frame, encode_magic_frame,
+  validate_binding_specs, validate_rel_key,
 };
 use byte_b64::Error as B64Err;
 use crc32c_simd::crc32c;
@@ -286,8 +289,65 @@ impl BundleManifest {
     encode_etag(&self.etag)
   }
 
+  /// Projects all protocol-specific manifest bindings into unified [`WorkerBindingSpec`] values.
+  pub fn to_worker_bindings(&self, tenant_id: TenantId) -> DeployResult<Vec<WorkerBindingSpec>> {
+    for bucket in &self.bucket_li {
+      validate_rel_path(&bucket.prefix, "bucket prefix")?;
+    }
+    let db_iter = self.binding_li.iter().map(|bind| {
+      WorkerBindingSpec::Sql(DbBindingSpec {
+        binding: Box::from(bind.binding.as_str()),
+        tenant_id,
+        db_name: Box::from(bind.db_name.as_str()),
+        read_only: bind.read_only,
+      })
+    });
+    let bucket_iter = self.bucket_li.iter().map(|bucket| {
+      WorkerBindingSpec::Bucket(BucketBindingSpec {
+        binding: Box::from(bucket.binding.as_str()),
+        tenant_id,
+        prefix: Box::from(bucket.prefix.as_str()),
+        read_only: bucket.read_only,
+        jurisdiction: Default::default(),
+        location_hint: Default::default(),
+        default_consistency: Default::default(),
+      })
+    });
+    let email_iter = self.email_li.iter().map(|email| WorkerBindingSpec::Email {
+      tenant_id,
+      spec: EmailBindingSpec {
+        binding: Box::from(email.binding.as_str()),
+        allow_domain_li: email
+          .allow_domain_li
+          .iter()
+          .map(|dom| Box::from(dom.as_str()))
+          .collect(),
+        max_send_per_call: email.max_send_per_call,
+      },
+    });
+    let valkey_iter = self.valkey_binding_li.iter().map(|vk| {
+      WorkerBindingSpec::Valkey(ValkeyBindingSpec {
+        binding: Box::from(vk.binding.as_str()),
+        tenant_id,
+        db: vk.db,
+        prefix: Box::from(vk.prefix.as_str()),
+        read_only: vk.read_only,
+        allow_script: vk.allow_script,
+      })
+    });
+    Ok(
+      db_iter
+        .chain(bucket_iter)
+        .chain(email_iter)
+        .chain(valkey_iter)
+        .collect(),
+    )
+  }
+
   /// Validates manifest invariants and rejects traversal, duplicates, and invalid cron expressions.
   pub fn validate(&self) -> DeployResult<()> {
+    let tenant_id = TenantId::new(self.tenant_id)
+      .ok_or_else(|| DeployErr::InvalidManifest(Box::from("zero tenant_id")))?;
     validate_rel_path(&self.name, "name")?;
     validate_rel_path(&self.entry, "entry")?;
     if self.chunk_li.is_empty() {
@@ -318,76 +378,15 @@ impl BundleManifest {
       ));
     }
 
-    let mut seen_bind = HashSet::new();
-    for bind in &self.binding_li {
-      if bind.binding.trim().is_empty() || bind.db_name.trim().is_empty() {
-        return Err(DeployErr::InvalidManifest(Box::from(
-          "empty binding or db_name",
-        )));
-      }
-      if !seen_bind.insert(bind.binding.as_str()) {
-        return Err(DeployErr::InvalidManifest(
-          format!("duplicate binding `{}`", bind.binding).into(),
-        ));
-      }
-    }
-
-    for bucket in &self.bucket_li {
-      if bucket.binding.trim().is_empty() {
-        return Err(DeployErr::InvalidManifest(Box::from(
-          "empty bucket binding name",
-        )));
-      }
-      validate_rel_path(&bucket.prefix, "bucket prefix")?;
-      if !seen_bind.insert(bucket.binding.as_str()) {
-        return Err(DeployErr::InvalidManifest(
-          format!("duplicate binding `{}`", bucket.binding).into(),
-        ));
-      }
-    }
-
-    for email in &self.email_li {
-      if email.binding.trim().is_empty() {
-        return Err(DeployErr::InvalidManifest(Box::from(
-          "empty email binding name",
-        )));
-      }
-      if !seen_bind.insert(email.binding.as_str()) {
-        return Err(DeployErr::InvalidManifest(
-          format!("duplicate binding `{}`", email.binding).into(),
-        ));
-      }
-      for domain in &email.allow_domain_li {
-        if domain.trim().is_empty() {
-          return Err(DeployErr::InvalidManifest(Box::from(
-            "empty email allow_domain entry",
-          )));
-        }
-      }
-    }
-
-    for vk in &self.valkey_binding_li {
-      if vk.binding.trim().is_empty() {
-        return Err(DeployErr::InvalidManifest(Box::from(
-          "empty valkey binding name",
-        )));
-      }
-      if vk.db >= 16 {
-        return Err(DeployErr::InvalidManifest(
-          format!("valkey db {} out of range 0..16", vk.db).into(),
-        ));
-      }
-      if vk.prefix.len() > 1024 {
-        return Err(DeployErr::InvalidManifest(Box::from(
-          "valkey prefix exceeds 1024 bytes",
-        )));
-      }
-      if !seen_bind.insert(vk.binding.as_str()) {
-        return Err(DeployErr::InvalidManifest(
-          format!("duplicate binding `{}`", vk.binding).into(),
-        ));
-      }
-    }
+    let binding_specs = self.to_worker_bindings(tenant_id)?;
+    validate_binding_specs(tenant_id, &binding_specs).map_err(|err| match err {
+      WorkerErr::Bundle(msg) => DeployErr::InvalidManifest(msg),
+      other => DeployErr::InvalidManifest(other.to_string().into()),
+    })?;
+    let seen_bind: HashSet<&str> = binding_specs
+      .iter()
+      .map(WorkerBindingSpec::binding)
+      .collect();
 
     let mut seen_env = HashSet::new();
     for env in &self.env_var_li {
