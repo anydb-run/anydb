@@ -28,15 +28,15 @@ type LockShardBatch = (Vec<u8>, HeldLockMeta, Vec<Vec<u8>>);
 
 /// Active transaction on [`RemoteKvStore`].
 pub struct RemoteKvTxn<S: KvLocalStore + 'static = super::super::kv_adapter::NodeLocalKv> {
-  store: RemoteKvStore<S>,
+  pub(in crate::server) store: RemoteKvStore<S>,
   commit_wake: Option<Rc<Notify>>,
   txn_id: u64,
   start_ts: HlcTs,
   txn_source: u8,
-  write_map: BTreeMap<Vec<u8>, WriteItem>,
+  pub(in crate::server) write_map: BTreeMap<Vec<u8>, WriteItem>,
   held_lock_map: BTreeMap<Vec<u8>, HeldLockMeta>,
   lock_ts_map: BTreeMap<Vec<u8>, HlcTs>,
-  reader: ReaderLeaseSlot,
+  pub(in crate::server) reader: ReaderLeaseSlot,
 }
 
 impl<S: KvLocalStore + 'static> Drop for RemoteKvTxn<S> {

@@ -138,7 +138,8 @@ impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<
     *self.scan_cache.borrow_mut() = None;
   }
 
-  pub(super) fn invalidate_shard_route(&self, shard: ShardId) {
+  /// Clears cached hints for `shard` and triggers a background topology refresh.
+  pub fn invalidate_shard_route(&self, shard: ShardId) {
     let _ = self.router.borrow_mut().clear_shard_hint(shard);
     self.invalidate_scan_cache();
     self.nudge_topo_refresh(shard);
@@ -336,6 +337,11 @@ impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<
   /// Number of calls served locally without `icode` or network I/O.
   pub fn local_hit_cnt(&self) -> u64 {
     self.local_hit_cnt.get()
+  }
+
+  /// Records one in-process local-primary bypass hit without remote RPC overhead.
+  pub fn record_local_hit(&self) {
+    self.local_hit_cnt.set(self.local_hit_cnt.get() + 1);
   }
 
   /// Number of calls forwarded to remote peers via `hio_rpc`.

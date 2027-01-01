@@ -218,7 +218,31 @@ pub(super) enum KvClientHandle<S: KvLocalStore + 'static> {
 }
 
 impl<S: KvLocalStore + 'static> KvClientHandle<S> {
-  pub(super) fn self_node(&self) -> NodeId {
+  pub(in crate::server) fn local_store(&self) -> &S {
+    match self {
+      Self::Plain(c) => c.local_store(),
+      #[cfg(feature = "quic-mtls")]
+      Self::Peer(c) => c.local_store(),
+    }
+  }
+
+  pub(in crate::server) fn record_local_hit(&self) {
+    match self {
+      Self::Plain(c) => c.record_local_hit(),
+      #[cfg(feature = "quic-mtls")]
+      Self::Peer(c) => c.record_local_hit(),
+    }
+  }
+
+  pub(in crate::server) fn invalidate_shard_route(&self, shard: ShardId) {
+    match self {
+      Self::Plain(c) => c.invalidate_shard_route(shard),
+      #[cfg(feature = "quic-mtls")]
+      Self::Peer(c) => c.invalidate_shard_route(shard),
+    }
+  }
+
+  pub(in crate::server) fn self_node(&self) -> NodeId {
     match self {
       Self::Plain(c) => c.self_node(),
       #[cfg(feature = "quic-mtls")]
@@ -250,7 +274,7 @@ impl<S: KvLocalStore + 'static> KvClientHandle<S> {
     }
   }
 
-  pub(super) fn route_key(&self, key: &[u8], now_ms: u64) -> RouteResult<RouteTarget> {
+  pub(in crate::server) fn route_key(&self, key: &[u8], now_ms: u64) -> RouteResult<RouteTarget> {
     match self {
       Self::Plain(c) => c.route_key(key, now_ms),
       #[cfg(feature = "quic-mtls")]
@@ -258,7 +282,7 @@ impl<S: KvLocalStore + 'static> KvClientHandle<S> {
     }
   }
 
-  pub(super) fn scan_targets(
+  pub(in crate::server) fn scan_targets(
     &self,
     start: &[u8],
     end: &[u8],
@@ -271,7 +295,7 @@ impl<S: KvLocalStore + 'static> KvClientHandle<S> {
     }
   }
 
-  pub(super) fn nudge_topo_refresh(&self, shard: ShardId) {
+  pub(in crate::server) fn nudge_topo_refresh(&self, shard: ShardId) {
     match self {
       Self::Plain(c) => c.nudge_topo_refresh(shard),
       #[cfg(feature = "quic-mtls")]
@@ -378,6 +402,27 @@ pub(super) enum KvCoordHandle<S: KvLocalStore + 'static> {
 }
 
 impl<S: KvLocalStore + 'static> KvCoordHandle<S> {
+  pub(in crate::server) fn alloc_reader_id(&self) -> u64 {
+    match self {
+      Self::Plain(c) => c.alloc_reader_id(),
+      #[cfg(feature = "quic-mtls")]
+      Self::Peer(c) => c.alloc_reader_id(),
+    }
+  }
+
+  pub(in crate::server) async fn batch_get_unpinned_fast(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: HlcTs,
+    deadline: Option<DeadlineMs>,
+  ) -> Result<Vec<Option<Vec<u8>>>, KvRpcErr> {
+    match self {
+      Self::Plain(c) => c.batch_get_unpinned_fast(key_li, read_ts, deadline).await,
+      #[cfg(feature = "quic-mtls")]
+      Self::Peer(c) => c.batch_get_unpinned_fast(key_li, read_ts, deadline).await,
+    }
+  }
+
   pub(super) fn alloc_txn_id(&self) -> u64 {
     match self {
       Self::Plain(c) => c.alloc_txn_id(),
@@ -487,10 +532,11 @@ impl<S: KvLocalStore + 'static> KvCoordHandle<S> {
 
 /// Shared remote KV client and 2PC coordinator for query-only / stateless cores.
 pub struct RemoteKvStore<S: KvLocalStore + 'static = super::kv_adapter::NodeLocalKv> {
-  pub(super) client: Rc<KvClientHandle<S>>,
-  pub(super) coord: Rc<KvCoordHandle<S>>,
-  pub(super) clock: Rc<HlcClock<SysWallClock>>,
-  pub(super) now_ms: Rc<Cell<u64>>,
+  pub(in crate::server) client: Rc<KvClientHandle<S>>,
+  pub(in crate::server) coord: Rc<KvCoordHandle<S>>,
+  pub(in crate::server) clock: Rc<HlcClock<SysWallClock>>,
+  pub(in crate::server) now_ms: Rc<Cell<u64>>,
+  coverage_member: KvCoverageMember,
   pending_unlock_q: Rc<RefCell<PendingUnlockQueue>>,
   #[cfg(feature = "role-kv")]
   shard_ctrl_tx: Option<MAsyncTx<mpmc::Ring<NodeShardCtrlCmd>>>,
@@ -505,6 +551,7 @@ impl<S: KvLocalStore + 'static> Clone for RemoteKvStore<S> {
       coord: Rc::clone(&self.coord),
       clock: Rc::clone(&self.clock),
       now_ms: Rc::clone(&self.now_ms),
+      coverage_member: self.coverage_member,
       pending_unlock_q: Rc::clone(&self.pending_unlock_q),
       #[cfg(feature = "role-kv")]
       shard_ctrl_tx: self.shard_ctrl_tx.clone(),
@@ -547,6 +594,7 @@ impl<S: KvLocalStore + 'static> RemoteKvStore<S> {
       coord,
       clock,
       now_ms,
+      coverage_member: member,
       pending_unlock_q: Rc::new(RefCell::new(PendingUnlockQueue::default())),
       #[cfg(feature = "role-kv")]
       shard_ctrl_tx: None,
@@ -578,8 +626,15 @@ impl<S: KvLocalStore + 'static> RemoteKvStore<S> {
   /// Enrolls this store in fail-closed reader-lease mode under the given coverage member identity.
   #[must_use]
   pub fn with_coverage_member(mut self, member: KvCoverageMember) -> Self {
+    self.coverage_member = member;
     self.coord = Self::build_coord(&self.client, &self.clock, &self.now_ms, member);
     self
+  }
+
+  /// Returns the coverage member identity enrolled on this store.
+  #[must_use]
+  pub(in crate::server) const fn coverage_member(&self) -> KvCoverageMember {
+    self.coverage_member
   }
 
   /// Attaches the node-local shard control sender so missing local shard fences can trigger
@@ -623,7 +678,7 @@ impl<S: KvLocalStore + 'static> RemoteKvStore<S> {
     self.pending_unlock_q.borrow().dropped_overflow_cnt()
   }
 
-  pub(super) fn refresh_now(&self) -> KvResult<u64> {
+  pub(in crate::server) fn refresh_now(&self) -> KvResult<u64> {
     let now = hio_exec::try_now_ms()
       .map_err(|_| KvErr::Internal(Box::from("hio runtime monotonic clock unavailable")))?;
     self.now_ms.set(now);

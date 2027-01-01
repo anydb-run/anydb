@@ -12,6 +12,8 @@ use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
 use hio_sync::Notify;
 use hlc_clock::HlcTs;
 
+#[cfg(feature = "role-kv")]
+mod bypass;
 mod cdc;
 mod local;
 mod txn;
@@ -20,8 +22,8 @@ pub use local::NodeLocalKv;
 pub use txn::NodeKvTxn;
 
 use super::kv_remote::{
-  KvCoordHandle, LATEST, ReaderLeaseSlot, check_remote_deadline, check_remote_fences,
-  finish_one_shot, map_rpc_err_with_fences, push_ordered_into_batch, remote_shard_fence,
+  LATEST, ReaderLeaseSlot, check_remote_deadline, check_remote_fences, finish_one_shot,
+  map_rpc_err_with_fences, push_ordered_into_batch, remote_shard_fence,
 };
 #[cfg(feature = "role-sql")]
 use super::obj_adapter::NodeObjStore;
@@ -92,7 +94,12 @@ impl<'a> OneShotLease<'a> {
   }
 
   async fn release(&self) -> Option<KvErr> {
-    self.slot.release(&self.store.coord).await
+    #[cfg(feature = "role-kv")]
+    let local_err = bypass::release_local_reader_leases(self.store, &self.slot).await;
+    #[cfg(not(feature = "role-kv"))]
+    let local_err: Option<KvErr> = None;
+    let remote_err = self.slot.release(&self.store.coord).await;
+    local_err.or(remote_err)
   }
 }
 
@@ -189,6 +196,8 @@ impl NodeKvBackend {
         cond: WriteCond::None,
       })
       .collect();
+    #[cfg(feature = "role-kv")]
+    bypass::check_local_fences(&self.inner, &fence_li)?;
     check_remote_fences(&self.inner, &fence_li, &page_items)?;
     let page_cnt = u64::try_from(page_items.len())
       .map_err(|_| KvErr::Internal(Box::from("delete_range pair count overflow")))?;
@@ -285,6 +294,10 @@ impl KvStore for NodeKvBackend {
   }
 
   fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    #[cfg(feature = "role-kv")]
+    if let Some(fence) = bypass::check_local_shard_fence(&self.inner, key)? {
+      return Ok(fence);
+    }
     remote_shard_fence(&self.inner, key)
   }
 
@@ -311,7 +324,31 @@ impl KvStore for NodeKvBackend {
     check_remote_deadline(&self.inner, deadline).map_err(|err| log_kv_err("get_versioned", err))?;
     // Single-key latest point reads stay on the LATEST fast path while historical reads stay leased.
     let ts = read_ts.unwrap_or(LATEST);
+    #[cfg(feature = "role-kv")]
+    if ts == LATEST
+      && let Some(val) = bypass::direct_get_latest(&self.inner, key, deadline)
+        .await
+        .map_err(|err| log_kv_err("get_versioned", err))?
+    {
+      return Ok(val);
+    }
     let lease = OneShotLease::new(&self.inner, ts);
+    #[cfg(feature = "role-kv")]
+    if ts != LATEST {
+      match bypass::direct_leased_get_versioned(&self.inner, lease.slot(), key, deadline).await {
+        Ok(Some(val)) => {
+          let release_err = lease.release().await;
+          return finish_one_shot(Ok(val), release_err)
+            .map_err(|err| log_kv_err("get_versioned", err));
+        }
+        Ok(None) => {}
+        Err(err) => {
+          let release_err = lease.release().await;
+          return finish_one_shot(Err(err), release_err)
+            .map_err(|err| log_kv_err("get_versioned", err));
+        }
+      }
+    }
     let res = lease
       .slot()
       .get_versioned(&self.inner.coord, key, deadline)
@@ -330,6 +367,15 @@ impl KvStore for NodeKvBackend {
     if key_li.is_empty() {
       return Ok(Vec::new());
     }
+    #[cfg(feature = "role-kv")]
+    if read_ts.is_none()
+      && let Some(vals) =
+        bypass::direct_batch_get_latest_single_shard(&self.inner, key_li, deadline)
+          .await
+          .map_err(|err| log_kv_err("batch_get", err))?
+    {
+      return Ok(vals);
+    }
     // Single-shard unpinned reads stay on the 1-RPC LATEST fast path; multi-shard reads pin one snapshot.
     let ts = match read_ts {
       Some(ts) => ts,
@@ -338,6 +384,22 @@ impl KvStore for NodeKvBackend {
         .map_err(|err| log_kv_err("batch_get", err))?,
     };
     let lease = OneShotLease::new(&self.inner, ts);
+    #[cfg(feature = "role-kv")]
+    if ts != LATEST {
+      match bypass::direct_leased_batch_get(&self.inner, lease.slot(), key_li, deadline).await {
+        Ok(Some(vals)) => {
+          let release_err = lease.release().await;
+          return finish_one_shot(Ok(vals), release_err)
+            .map_err(|err| log_kv_err("batch_get", err));
+        }
+        Ok(None) => {}
+        Err(err) => {
+          let release_err = lease.release().await;
+          return finish_one_shot(Err(err), release_err)
+            .map_err(|err| log_kv_err("batch_get", err));
+        }
+      }
+    }
     let res = lease
       .slot()
       .batch_get(&self.inner.coord, key_li, deadline)
@@ -366,17 +428,25 @@ impl KvStore for NodeKvBackend {
     if key_li.is_empty() {
       return Ok(Vec::new());
     }
-    let res = match &*self.inner.coord {
-      KvCoordHandle::Plain(c) => c.batch_get_unpinned_fast(key_li, read_ts, deadline).await,
-      #[cfg(feature = "quic-mtls")]
-      KvCoordHandle::Peer(c) => c.batch_get_unpinned_fast(key_li, read_ts, deadline).await,
-    };
-    res.map_err(|err| {
-      log_kv_err(
-        "batch_get_unpinned_at",
-        map_rpc_to_kv_err(err, Epoch::new(0)),
-      )
-    })
+    #[cfg(feature = "role-kv")]
+    if let Some(vals) =
+      bypass::direct_batch_get_unpinned(&self.inner, key_li, Some(read_ts), deadline)
+        .await
+        .map_err(|err| log_kv_err("batch_get_unpinned_at", err))?
+    {
+      return Ok(vals);
+    }
+    self
+      .inner
+      .coord
+      .batch_get_unpinned_fast(key_li, read_ts, deadline)
+      .await
+      .map_err(|err| {
+        log_kv_err(
+          "batch_get_unpinned_at",
+          map_rpc_to_kv_err(err, Epoch::new(0)),
+        )
+      })
   }
 
   async fn batch_get_unpinned_fast(
@@ -389,14 +459,21 @@ impl KvStore for NodeKvBackend {
     if key_li.is_empty() {
       return Ok(Vec::new());
     }
+    #[cfg(feature = "role-kv")]
+    match bypass::direct_batch_get_unpinned(&self.inner, key_li, None, deadline).await {
+      Ok(Some(vals)) => return Ok(vals),
+      Ok(None) => {}
+      Err(KvErr::SnapshotTooOld) => return self.batch_get(key_li, None, deadline).await,
+      Err(err) => return Err(log_kv_err("batch_get_unpinned_fast", err)),
+    }
     let ts = self
       .resolve_unpinned_batch_ts(key_li)
       .map_err(|err| log_kv_err("batch_get_unpinned_fast", err))?;
-    let res = match &*self.inner.coord {
-      KvCoordHandle::Plain(c) => c.batch_get_unpinned_fast(key_li, ts, deadline).await,
-      #[cfg(feature = "quic-mtls")]
-      KvCoordHandle::Peer(c) => c.batch_get_unpinned_fast(key_li, ts, deadline).await,
-    };
+    let res = self
+      .inner
+      .coord
+      .batch_get_unpinned_fast(key_li, ts, deadline)
+      .await;
     match res {
       Ok(vals) => Ok(vals),
       Err(KvRpcErr::SnapshotTooOld) if ts != LATEST => self.batch_get(key_li, None, deadline).await,
@@ -416,6 +493,14 @@ impl KvStore for NodeKvBackend {
     check_remote_deadline(&self.inner, deadline).map_err(|err| log_kv_err("scan", err))?;
     // Unpinned latest scans stay on the LATEST fast path while historical scans stay leased.
     let ts = read_ts.unwrap_or(LATEST);
+    #[cfg(feature = "role-kv")]
+    if ts == LATEST
+      && let Some(pairs) = bypass::direct_scan_latest(&self.inner, range, deadline)
+        .await
+        .map_err(|err| log_kv_err("scan", err))?
+    {
+      return Ok(pairs);
+    }
     let lease = OneShotLease::new(&self.inner, ts);
     let res = lease
       .slot()
@@ -444,6 +529,14 @@ impl KvStore for NodeKvBackend {
     }
     // Unpinned latest scans stay on the LATEST fast path while historical scans stay leased.
     let ts = read_ts.unwrap_or(LATEST);
+    #[cfg(feature = "role-kv")]
+    if ts == LATEST
+      && let Some(status) = bypass::direct_scan_into_latest(&self.inner, range, out, deadline)
+        .await
+        .map_err(|err| log_kv_err("scan_into", err))?
+    {
+      return Ok(status);
+    }
     let lease = OneShotLease::new(&self.inner, ts);
     let res = lease
       .slot()
@@ -477,6 +570,8 @@ impl KvStore for NodeKvBackend {
         return Err(KvErr::KeyTooLarge);
       }
     }
+    #[cfg(feature = "role-kv")]
+    bypass::check_local_fences(&self.inner, fence_li)?;
     check_remote_fences(&self.inner, fence_li, item_li)?;
     let start_ts = self
       .inner
@@ -517,6 +612,8 @@ impl KvStore for NodeKvBackend {
     if !end.is_empty() && start > end {
       return Err(KvErr::InvalidRange);
     }
+    #[cfg(feature = "role-kv")]
+    bypass::check_local_fences(&self.inner, fence_li)?;
     check_remote_fences(&self.inner, fence_li, &[])?;
     self.check_range_auth(fence_li, start)?;
     if !end.is_empty() && start == end {

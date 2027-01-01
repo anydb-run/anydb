@@ -2,7 +2,7 @@
 
 use core::future::Future;
 use std::{
-  cell::{Cell, RefCell},
+  cell::{Cell, RefCell, RefMut},
   rc::Rc,
 };
 
@@ -205,6 +205,20 @@ impl ReaderLeaseSlot {
 
   fn is_latest(&self) -> bool {
     self.read_ts == LATEST
+  }
+
+  /// Attempts to claim the single-flight token synchronously for an in-process bypass read.
+  pub(in crate::server) fn try_enter_flight(&self) -> Option<LocalFlightGuard<'_>> {
+    if self.in_flight.get() {
+      return None;
+    }
+    self.in_flight.set(true);
+    Some(LocalFlightGuard { slot: self })
+  }
+
+  /// Borrows the underlying `ReaderLeaseSnapshot` mutably while holding [`LocalFlightGuard`].
+  pub(in crate::server) fn snapshot_borrow_mut(&self) -> RefMut<'_, Option<ReaderLeaseSnapshot>> {
+    self.snapshot.borrow_mut()
   }
 
   /// Waits until no other read owns the slot, then claims the single-flight token.
@@ -467,6 +481,18 @@ impl ReaderLeaseSlot {
         Some(map_reader_err(err))
       }
     }
+  }
+}
+
+/// Releases [`ReaderLeaseSlot`] single-flight ownership when an in-process bypass future drops.
+pub(in crate::server) struct LocalFlightGuard<'s> {
+  slot: &'s ReaderLeaseSlot,
+}
+
+impl Drop for LocalFlightGuard<'_> {
+  fn drop(&mut self) {
+    self.slot.in_flight.set(false);
+    self.slot.wake.notify_waiter_li();
   }
 }
 

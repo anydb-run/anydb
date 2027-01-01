@@ -1,5 +1,9 @@
 //! `KvTxn` wrapper for [`super::NodeKvBackend`].
 
+#[cfg(not(feature = "role-kv"))]
+use anydb_spi_kv::KvErr;
+#[cfg(feature = "role-kv")]
+use anydb_spi_kv::WriteOp;
 use anydb_spi_kv::{
   CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvTxn, LockMode, LockWaitPolicy, ScanStatus,
   ShardFence, WriteCond,
@@ -8,6 +12,10 @@ use anydb_spi_type::DeadlineMs;
 use hlc_clock::HlcTs;
 
 use super::RemoteKvTxn;
+#[cfg(feature = "role-kv")]
+use super::bypass;
+#[cfg(feature = "role-kv")]
+use crate::server::kv_remote::check_remote_deadline;
 
 /// Active transaction on [`super::NodeKvBackend`].
 pub struct NodeKvTxn(pub(super) RemoteKvTxn);
@@ -25,20 +33,40 @@ impl KvTxn for NodeKvTxn {
     self.0.start_ts()
   }
 
-  fn get(
-    &self,
-    key: &[u8],
-    deadline: Option<DeadlineMs>,
-  ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
-    self.0.get(key, deadline)
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
+    #[cfg(feature = "role-kv")]
+    {
+      check_remote_deadline(&self.0.store, deadline)?;
+      if let Some(item) = self.0.write_map.get(key) {
+        return Ok(match &item.op {
+          WriteOp::Put(val) => Some(val.clone()),
+          WriteOp::Delete => None,
+        });
+      }
+      if let Some(val_opt) =
+        bypass::direct_leased_get_versioned(&self.0.store, &self.0.reader, key, deadline).await?
+      {
+        return Ok(val_opt.map(|v| v.val));
+      }
+      return self.0.reader.get(&self.0.store.coord, key, deadline).await;
+    }
+    #[cfg(not(feature = "role-kv"))]
+    self.0.get(key, deadline).await
   }
 
-  fn batch_get(
+  async fn batch_get(
     &self,
     key_li: &[&[u8]],
     deadline: Option<DeadlineMs>,
-  ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
-    self.0.batch_get(key_li, deadline)
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    #[cfg(feature = "role-kv")]
+    {
+      check_remote_deadline(&self.0.store, deadline)?;
+      if let Some(vals) = bypass::direct_txn_batch_get(&self.0, key_li, deadline).await? {
+        return Ok(vals);
+      }
+    }
+    self.0.batch_get(key_li, deadline).await
   }
 
   fn scan(
@@ -92,15 +120,37 @@ impl KvTxn for NodeKvTxn {
     self.0.unlock_keys(key_li)
   }
 
-  fn commit(
+  async fn commit(
     self,
     fence_li: &[ShardFence],
     deadline: Option<DeadlineMs>,
-  ) -> impl Future<Output = KvResult<CommitRes>> {
-    self.0.commit(fence_li, deadline)
+  ) -> KvResult<CommitRes> {
+    #[cfg(feature = "role-kv")]
+    {
+      if let Err(err) = check_remote_deadline(&self.0.store, deadline) {
+        let local_err = bypass::release_local_reader_leases(&self.0.store, &self.0.reader).await;
+        let _ = self.0.rollback().await;
+        return Err(local_err.map_or(err, |_| err));
+      }
+      if let Err(err) = bypass::check_local_fences(&self.0.store, fence_li) {
+        let _ = bypass::release_local_reader_leases(&self.0.store, &self.0.reader).await;
+        let _ = self.0.rollback().await;
+        return Err(err);
+      }
+    }
+    self.0.commit(fence_li, deadline).await
   }
 
-  fn rollback(self) -> impl Future<Output = KvResult<()>> {
-    self.0.rollback()
+  async fn rollback(self) -> KvResult<()> {
+    #[cfg(feature = "role-kv")]
+    let local_reader_err = bypass::release_local_reader_leases(&self.0.store, &self.0.reader).await;
+    #[cfg(not(feature = "role-kv"))]
+    let local_reader_err: Option<KvErr> = None;
+    let res = self.0.rollback().await;
+    match (res, local_reader_err) {
+      (Err(err), _) => Err(err),
+      (Ok(()), Some(err)) => Err(err),
+      (Ok(()), None) => Ok(()),
+    }
   }
 }
