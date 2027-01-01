@@ -14,6 +14,7 @@ use anydb_spi_obj::ObjStore;
 use anydb_spi_type::Epoch;
 use anydb_spi_worker::{WorkerReq, WorkerRes};
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc, oneshot::OneshotTx};
+use hio_ctrl::ExpBackoff;
 use hio_exec::{ColdStack, Either, cold_stack, select, sleep};
 
 use super::{WorkerCoreFactory, WorkerdRuntime};
@@ -92,6 +93,10 @@ async fn wait_timer(dur: Option<Duration>) {
 
 /// Cooldown applied after an idle `commit_wake` refresh finds no worker work.
 const COMMIT_WAKE_COALESCE: Duration = Duration::from_millis(250);
+/// Initial cooldown before consecutive idle `commit_wake`s trigger full tenant discovery.
+const WAKE_DISCOVERY_MIN: Duration = Duration::from_secs(1);
+/// Maximum cooldown between consecutive idle `commit_wake` full tenant discoveries.
+const WAKE_DISCOVERY_MAX: Duration = Duration::from_secs(60);
 
 trait SecretSync<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreFactory>
 {
@@ -236,6 +241,11 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
     let mut wake_refresh = false;
     let mut pending_wake_refresh = false;
     let mut last_idle_wake_at: Option<Instant> = None;
+    let mut wake_discovery_backoff =
+      ExpBackoff::from_duration(WAKE_DISCOVERY_MIN, WAKE_DISCOVERY_MAX).state();
+    let mut last_wake_discovery_at: Option<Instant> = None;
+    let mut wake_discovery_delay = Duration::ZERO;
+    let mut pending_wake_discovery = false;
     let mut initial_secret_sync = true;
 
     loop {
@@ -264,17 +274,32 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       let now = Instant::now();
       let cur_epoch = self.backend.epoch();
       let periodic = scan_at.is_some_and(|at| now >= at);
+      let epoch_changed = cur_epoch != last_epoch;
+      let full_refresh = periodic || refresh || epoch_changed;
       let wake_due = pending_wake_refresh
         && last_idle_wake_at
           .is_some_and(|at| now.saturating_duration_since(at) >= COMMIT_WAKE_COALESCE);
       let did_wake_refresh = wake_refresh || wake_due;
-      let did_refresh = periodic || refresh || did_wake_refresh || cur_epoch != last_epoch;
+      let wake_discovery_due = pending_wake_discovery
+        && last_wake_discovery_at
+          .is_some_and(|at| now.saturating_duration_since(at) >= wake_discovery_delay);
+      let did_wake_discovery = !full_refresh
+        && ((did_wake_refresh
+          && last_wake_discovery_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= wake_discovery_delay))
+          || wake_discovery_due);
       let mut refresh_work = false;
-      if did_refresh {
+      if full_refresh {
         last_epoch = cur_epoch;
+        if refresh || epoch_changed {
+          wake_discovery_backoff.reset();
+          last_wake_discovery_at = None;
+          wake_discovery_delay = Duration::ZERO;
+        }
         refresh = false;
         wake_refresh = false;
         pending_wake_refresh = false;
+        pending_wake_discovery = false;
         refresh_work |= cold_fut(|| M::sync(self, cur_epoch)).await > 0;
         if let Some(cron) = &self.cron {
           cron.refresh_tenants();
@@ -283,6 +308,31 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
         if let Some(probe) = &self.outbox_probe {
           probe.refresh_tenants();
           trig_dirty = true;
+        }
+      } else if did_wake_refresh || did_wake_discovery {
+        wake_refresh = false;
+        pending_wake_refresh = false;
+        if did_wake_refresh {
+          refresh_work |= cold_fut(|| M::sync(self, cur_epoch)).await > 0;
+        }
+        if did_wake_discovery {
+          pending_wake_discovery = false;
+          if let Some(cron) = &self.cron {
+            cron.refresh_tenants();
+            cron_dirty = true;
+          }
+          if let Some(probe) = &self.outbox_probe {
+            probe.refresh_tenants();
+            trig_dirty = true;
+          }
+        } else {
+          // Defer 64-shard colocated tenant discovery under cooldown, while
+          // invalidating due hints so cached active tenants dispatch promptly.
+          if let Some(probe) = &self.outbox_probe {
+            probe.hub().due_hints().clear();
+            trig_dirty = has_trig;
+          }
+          pending_wake_discovery = has_cron || has_trig;
         }
       }
       if let Some(cron) = &self.cron
@@ -321,8 +371,18 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
       }
       if refresh_work {
         last_idle_wake_at = None;
-      } else if did_wake_refresh {
-        last_idle_wake_at = Some(Instant::now());
+        wake_discovery_backoff.reset();
+        last_wake_discovery_at = None;
+        wake_discovery_delay = Duration::ZERO;
+        pending_wake_discovery = false;
+      } else {
+        if did_wake_refresh {
+          last_idle_wake_at = Some(Instant::now());
+        }
+        if did_wake_discovery || periodic {
+          last_wake_discovery_at = Some(Instant::now());
+          wake_discovery_delay = wake_discovery_backoff.next_equal_jitter();
+        }
       }
       if periodic {
         // Schedule after completion so a slow scan cannot create a busy loop.
@@ -338,10 +398,16 @@ impl<B: KvStore + Clone + 'static, O: ObjStore + Clone + 'static, F: WorkerCoreF
           last_idle_wake_at.map(|at| (at + COMMIT_WAKE_COALESCE).saturating_duration_since(now))
         })
         .flatten();
-      let extra_wait = match (scan_wait, wake_wait) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-      };
+      let discovery_wait = pending_wake_discovery
+        .then(|| {
+          last_wake_discovery_at
+            .map(|at| (at + wake_discovery_delay).saturating_duration_since(now))
+        })
+        .flatten();
+      let extra_wait = [scan_wait, wake_wait, discovery_wait]
+        .into_iter()
+        .flatten()
+        .min();
       let wait_dur = next_wait(next_trig, next_cron, wall_ms(), extra_wait);
       let deploy_fut = async {
         match deploy_rx.as_mut() {

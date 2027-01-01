@@ -467,3 +467,103 @@ fn if179_build_core_failure_resets_slot_to_empty_and_recovers() {
     assert!(runtime.peak_live_core_cnt() <= 1);
   }));
 }
+
+#[test]
+fn idle_commit_wake_storm_backs_off_full_discovery() {
+  test_rt().block_on(Box::pin(async {
+    let store = MemKvStore::new().with_owner(NodeId::new(1));
+    let obj = MemObjStore::new();
+    let engine = engine_with_plane(store.clone(), &anydb_pg_engine::AnyDbConfig::default());
+    let runtime = Rc::new(
+      WorkerdRuntime::with_roles(engine, Some(obj.clone()), 64 * 1024 * 1024, 8, false, true)
+        .expect("rt"),
+    );
+    runtime
+      .deploy_json(deploy_body_no_cron(7).as_bytes(), 0)
+      .await
+      .expect("deploy");
+
+    let stop = Shutdown::new();
+    let wake = Rc::new(Notify::new());
+    let loop_rt = Rc::clone(&runtime);
+    let loop_stop = stop.clone();
+    let loop_wake = Rc::clone(&wake);
+    let task = spawn_local(async move {
+      loop_rt
+        .run_with_wake(loop_stop, None, Some(loop_wake))
+        .await;
+    });
+
+    sleep(Duration::from_millis(80)).await;
+    let base_disc = runtime.outbox_full_discovery_cnt();
+    for _ in 0..12 {
+      wake.notify_one();
+      sleep(Duration::from_millis(300)).await;
+    }
+    let storm_disc = runtime
+      .outbox_full_discovery_cnt()
+      .saturating_sub(base_disc);
+    assert!(
+      (1..=4).contains(&storm_disc),
+      "12 idle commit_wake ticks over 3.6s must back off full discovery, got {storm_disc}"
+    );
+
+    let t7 = TenantId::new(7).expect("t7");
+    let outbox = KvTriggerOutbox::new(store.clone()).with_hub(runtime.outbox_hub().expect("hub"));
+    let now_ms = u64::try_from(now_ms_sec())
+      .unwrap_or(0)
+      .saturating_mul(1000);
+    let mut txn = store.begin(None).await.expect("txn");
+    outbox
+      .enqueue_in_txn(
+        &mut txn,
+        &OutboxItem {
+          event: TriggerEvent {
+            event_id: 901,
+            source: EngineId::WORKER,
+            origin_tenant_id: t7,
+            runner_tenant_id: t7,
+            trace_id: 901,
+            hop_depth: 0,
+            truncated: false,
+            locator: None,
+            source_path: Box::from("m"),
+            event_kind: Box::from("k"),
+            ts: HlcTs::new(now_ms, 0),
+            attempt: 1,
+            payload: b"prompt".to_vec(),
+          },
+          tenant_id: t7,
+          target_path: FnPath::parse_single(t7, "/ops", None).expect("p"),
+          is_alert_rule: false,
+          next_attempt_ms: now_ms,
+          max_attempts: 2,
+          base_backoff_ms: 50,
+        },
+      )
+      .expect("enqueue");
+    txn
+      .commit(&[store.shard_fence(b"s").expect("f")], None)
+      .await
+      .expect("commit");
+    outbox.notify_tenant_committed(t7);
+    wake.notify_one();
+
+    let mut delivered = None;
+    for _ in 0..40 {
+      if let Ok(found) = obj
+        .get(&ObjKey::parse("tenant/7/certs/evt-901.txt").expect("k"))
+        .await
+      {
+        delivered = Some(found);
+        break;
+      }
+      sleep(Duration::from_millis(25)).await;
+    }
+    let obj_data = delivered.expect("cached tenant must dispatch promptly under discovery backoff");
+    assert_eq!(obj_data.data, b"prompt");
+
+    stop.trigger();
+    let _ = task.await;
+  }));
+}
