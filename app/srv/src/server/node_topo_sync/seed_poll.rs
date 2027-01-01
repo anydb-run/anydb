@@ -54,7 +54,7 @@ pub(in crate::server) enum TopoSeedPollOutcome {
 }
 
 /// Fast dial/RPC bound for urgent topology refreshes (`wait_ms == 0`) with multiple seeds.
-pub(in crate::server::node_topo_sync) const FAST_REFRESH_RPC_TIMEOUT_MS: u64 = 100;
+pub(super) const FAST_REFRESH_RPC_TIMEOUT_MS: u64 = 100;
 
 /// Borrowed seed poll request parameters for [`poll_topo_seed_once`].
 pub(in crate::server) struct TopoSeedPollReq<'a> {

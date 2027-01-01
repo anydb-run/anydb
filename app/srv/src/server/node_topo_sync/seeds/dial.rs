@@ -38,22 +38,22 @@ use crate::{
 };
 
 #[cfg(feature = "quic-mtls")]
-pub(in crate::server::node_topo_sync) type SeedRpcConn = PeerRpcConn<PlatDriver>;
+pub(in super::super) type SeedRpcConn = PeerRpcConn<PlatDriver>;
 #[cfg(not(feature = "quic-mtls"))]
-pub(in crate::server::node_topo_sync) type SeedRpcConn = PlainConn<PlatDriver>;
+pub(in super::super) type SeedRpcConn = PlainConn<PlatDriver>;
 
 #[cfg(all(feature = "role-kv", feature = "quic-mtls"))]
-pub(in crate::server::node_topo_sync) type SeedUnaryClient = ConnRpcClient<PeerRpcConn<PlatDriver>>;
+pub(in super::super) type SeedUnaryClient = ConnRpcClient<PeerRpcConn<PlatDriver>>;
 #[cfg(all(feature = "role-kv", not(feature = "quic-mtls")))]
-pub(in crate::server::node_topo_sync) type SeedUnaryClient = RpcClient<PlatDriver>;
+pub(in super::super) type SeedUnaryClient = RpcClient<PlatDriver>;
 
-pub(in crate::server::node_topo_sync) enum SeedDialErr {
+pub(in super::super) enum SeedDialErr {
   Fatal(Error),
   Transient(String),
 }
 
 #[derive(Clone)]
-pub(in crate::server::node_topo_sync) enum SeedTargetDialer {
+pub(in super::super) enum SeedTargetDialer {
   #[cfg(feature = "quic-mtls")]
   Peer(Rc<PeerClientEndpoint<PlatDriver>>),
   #[cfg(not(feature = "quic-mtls"))]
@@ -96,7 +96,7 @@ pub(in crate::server) fn ensure_plain_peer_mtls_addrs(
   }
 }
 
-pub(in crate::server::node_topo_sync) async fn dial_seed_target(
+pub(in super::super) async fn dial_seed_target(
   dialer: SeedTargetDialer,
   meta: PathMeta,
   dur: Duration,
@@ -141,7 +141,7 @@ pub(in crate::server::node_topo_sync) async fn dial_seed_target(
 }
 
 #[cfg(feature = "role-kv")]
-pub(in crate::server::node_topo_sync) async fn dial_seed_unary_client(
+pub(in super::super) async fn dial_seed_unary_client(
   dialer: SeedTargetDialer,
   addr: SocketAddr,
   net_class: SpiNetClass,
@@ -207,7 +207,7 @@ impl SeedConnCache {
     Ok(ep)
   }
 
-  pub(in crate::server::node_topo_sync) fn prepare_dialers(
+  pub(in super::super) fn prepare_dialers(
     &mut self,
     core_idx: usize,
     metas: Vec<PathMeta>,
@@ -240,7 +240,7 @@ impl SeedConnCache {
   }
 
   #[cfg(feature = "role-kv")]
-  pub(in crate::server::node_topo_sync) fn prepare_single_dialer(
+  pub(in super::super) fn prepare_single_dialer(
     &mut self,
     core_idx: usize,
     addr: SocketAddr,

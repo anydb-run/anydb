@@ -33,13 +33,12 @@ use crate::{
   },
 };
 
-pub(in crate::server::node_topo_sync) const FAIL_COOLDOWN: Duration = Duration::from_millis(5_000);
-pub(in crate::server::node_topo_sync) const PROBE_CONNECT_TIMEOUT: Duration =
-  Duration::from_millis(350);
+pub(in super::super) const FAIL_COOLDOWN: Duration = Duration::from_millis(5_000);
+pub(in super::super) const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(350);
 
 /// Key identifying one logical seed node (a cluster member or an unmatched static seed socket).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(in crate::server::node_topo_sync) enum SeedTargetKey {
+pub(in super::super) enum SeedTargetKey {
   Member(NodeId),
   Addr(SocketAddr),
 }
@@ -47,25 +46,25 @@ pub(in crate::server::node_topo_sync) enum SeedTargetKey {
 /// Ordered `PlaneMask::CONTROL` candidate pool for one seed node.
 #[derive(Clone)]
 pub(in crate::server) struct SeedTarget {
-  pub(in crate::server::node_topo_sync) key: SeedTargetKey,
+  pub(in super::super) key: SeedTargetKey,
   locality: Option<Locality>,
-  pub(in crate::server::node_topo_sync) metas: Vec<PathMeta>,
+  pub(in super::super) metas: Vec<PathMeta>,
   first_seed_idx: usize,
 }
 
-pub(in crate::server::node_topo_sync) type DialTargetMeta = (PathMeta, SeedTargetDialer);
-pub(in crate::server::node_topo_sync) type PreparedSeedDial = (
+pub(in super::super) type DialTargetMeta = (PathMeta, SeedTargetDialer);
+pub(in super::super) type PreparedSeedDial = (
   Option<Rc<MultiPathRpcClient<SeedRpcConn>>>,
   Vec<DialTargetMeta>,
 );
 
 /// Request payload and timeout parameters for [`SeedConnCache::unary_target`].
-pub(in crate::server::node_topo_sync) struct SeedUnaryReq<'a, Req> {
-  pub(in crate::server::node_topo_sync) core_idx: usize,
-  pub(in crate::server::node_topo_sync) method_id: u32,
-  pub(in crate::server::node_topo_sync) req: &'a Req,
-  pub(in crate::server::node_topo_sync) conn_timeout: Duration,
-  pub(in crate::server::node_topo_sync) rpc_timeout: Duration,
+pub(in super::super) struct SeedUnaryReq<'a, Req> {
+  pub(in super::super) core_idx: usize,
+  pub(in super::super) method_id: u32,
+  pub(in super::super) req: &'a Req,
+  pub(in super::super) conn_timeout: Duration,
+  pub(in super::super) rpc_timeout: Duration,
 }
 
 fn seed_mp_cfg() -> MultiPathCfg {
@@ -85,9 +84,7 @@ fn control_slot_matches(view: &PathSlotView, meta: &PathMeta) -> bool {
 }
 
 #[inline]
-pub(in crate::server::node_topo_sync) fn mp_has_live_control(
-  mp: &MultiPathRpcClient<SeedRpcConn>,
-) -> bool {
+pub(in super::super) fn mp_has_live_control(mp: &MultiPathRpcClient<SeedRpcConn>) -> bool {
   mp.slot_views(Plane::Control)
     .iter()
     .any(|v| v.state != PathState::CircuitOpen)
@@ -267,7 +264,7 @@ fn reconcile_existing_mp(
     .map(|()| existing)
 }
 
-pub(in crate::server::node_topo_sync) fn build_or_update_mp(
+pub(in super::super) fn build_or_update_mp(
   existing: Option<Rc<MultiPathRpcClient<SeedRpcConn>>>,
   metas: &[PathMeta],
   fresh_conns: &[(SocketAddr, SeedRpcConn)],
@@ -294,13 +291,13 @@ pub(in crate::server::node_topo_sync) fn build_or_update_mp(
 
 impl SeedConnCache {
   /// Records the local node identity for locality- and subnet-aware seed preference.
-  pub(in crate::server::node_topo_sync) fn set_self_node(&mut self, self_node: NodeId) {
+  pub(in super::super) fn set_self_node(&mut self, self_node: NodeId) {
     self.self_node = Some(self_node);
   }
 
   /// Updates cached member `CONTROL` endpoints from the latest adopted topology snapshot
   /// and prunes stale `mp_map` entries for `Down`, removed, or promoted seed targets.
-  pub(in crate::server::node_topo_sync) fn observe_snapshot(&mut self, snap: &TopoSnapshot) {
+  pub(in super::super) fn observe_snapshot(&mut self, snap: &TopoSnapshot) {
     if self
       .latest_snap
       .as_ref()
@@ -338,7 +335,7 @@ impl SeedConnCache {
 
   /// Aggregates `seed_addr_li` with `PlaneMask::CONTROL` endpoints from the latest topology,
   /// deduplicating per member and ranking by subnet/net-class/locality/weight.
-  pub(in crate::server::node_topo_sync) fn resolve_seed_targets(
+  pub(in super::super) fn resolve_seed_targets(
     &mut self,
     seed_addr_li: &[SocketAddr],
   ) -> Vec<SeedTarget> {
@@ -443,7 +440,7 @@ impl SeedConnCache {
 
   /// Expands `seed_addr_li` into deduplicated `PlaneMask::CONTROL` socket addresses.
   #[cfg(feature = "role-kv")]
-  pub(in crate::server::node_topo_sync) fn all_control_addrs(
+  pub(in super::super) fn all_control_addrs(
     &mut self,
     seed_addr_li: &[SocketAddr],
   ) -> Vec<SocketAddr> {
@@ -460,7 +457,7 @@ impl SeedConnCache {
   }
 
   /// Returns `true` if `target` has at least one non-circuit-open `CONTROL` slot cached.
-  pub(in crate::server::node_topo_sync) fn has_live_target(&self, target: &SeedTarget) -> bool {
+  pub(in super::super) fn has_live_target(&self, target: &SeedTarget) -> bool {
     self
       .mp_map
       .get(&target.key)
@@ -469,7 +466,7 @@ impl SeedConnCache {
 
   /// Drops cached control connections for closed `DATA` peers while guaranteeing
   /// at least one other open seed member remains live or outside cooldown.
-  pub(in crate::server::node_topo_sync) fn deprioritize_closed_data_peers(
+  pub(in super::super) fn deprioritize_closed_data_peers(
     &mut self,
     seed_addr_li: &[SocketAddr],
     self_node: NodeId,
@@ -511,11 +508,7 @@ impl SeedConnCache {
   }
 
   /// Returns `true` when every candidate `CONTROL` endpoint of `target` is in failure cooldown.
-  pub(in crate::server::node_topo_sync) fn target_in_cooldown(
-    &self,
-    target: &SeedTarget,
-    now_ns: u64,
-  ) -> bool {
+  pub(in super::super) fn target_in_cooldown(&self, target: &SeedTarget, now_ns: u64) -> bool {
     !self.has_live_target(target)
       && target
         .metas
@@ -523,7 +516,7 @@ impl SeedConnCache {
         .all(|m| self.fail_until.is_active(&m.addr, now_ns))
   }
 
-  pub(in crate::server::node_topo_sync) fn prepare_target_dial(
+  pub(in super::super) fn prepare_target_dial(
     &mut self,
     core_idx: usize,
     target: &SeedTarget,
@@ -630,7 +623,7 @@ impl SeedConnCache {
 
   /// Sends a unary `SVC_TOPO` RPC over `Plane::Control` with automatic failover across
   /// healthy and freshly dialed backup `CONTROL` endpoints of `target`.
-  pub(in crate::server::node_topo_sync) async fn unary_target<Req, Resp>(
+  pub(in super::super) async fn unary_target<Req, Resp>(
     &mut self,
     target: &SeedTarget,
     call: SeedUnaryReq<'_, Req>,
@@ -746,7 +739,7 @@ impl SeedConnCache {
     }
   }
 
-  pub(in crate::server::node_topo_sync) fn invalidate_target(&mut self, target: &SeedTarget) {
+  pub(in super::super) fn invalidate_target(&mut self, target: &SeedTarget) {
     let fail_ns = try_now_ns().unwrap_or_default();
     if let Some(mp) = self.mp_map.remove(&target.key) {
       for v in mp.slot_views(Plane::Control) {

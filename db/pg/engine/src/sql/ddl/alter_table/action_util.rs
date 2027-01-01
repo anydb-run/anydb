@@ -9,7 +9,7 @@ use anydb_spi_tenant::TenantPlaneSpi;
 use super::*;
 
 /// A row-only rewrite cannot update derived values, keys or index entries.
-pub(in crate::sql::ddl) fn column_has_dependents(
+pub(in super::super) fn column_has_dependents(
   table: &TableMeta,
   target: &ColumnMeta,
 ) -> PgResult<bool> {

@@ -1,6 +1,7 @@
 //! Row-batch payloads shared across the SQL session boundary.
 
 use super::*;
+use crate::ProtoError;
 
 /// Null cell marker inside [`FlatRowBatch::flat_span_li`].
 pub const FLAT_NULL_START: u32 = u32::MAX;
@@ -50,10 +51,10 @@ fn decode_cell_span(flat_buf: &[u8], pos: u32, len: u32) -> crate::Result<Option
   let start = pos as usize;
   let end = start
     .checked_add(len as usize)
-    .ok_or(crate::ProtoError::TooLarge)?;
+    .ok_or(ProtoError::TooLarge)?;
   let cell = flat_buf
     .get(start..end)
-    .ok_or(crate::ProtoError::BadValue("flat row span"))?;
+    .ok_or(ProtoError::BadValue("flat row span"))?;
   Ok(Some(cell))
 }
 
@@ -73,14 +74,14 @@ impl<'a> FlatRowBatch<'a> {
   /// Validates that column metadata, span count, and every cell span in `flat_buf` are in bounds.
   pub fn validate_spans(&self) -> crate::Result<()> {
     if !self.col_li.is_empty() && self.col_li.len() != self.col_cnt {
-      return Err(crate::ProtoError::BadValue("flat row column count"));
+      return Err(ProtoError::BadValue("flat row column count"));
     }
     let expected = self
       .row_cnt
       .checked_mul(self.col_cnt)
-      .ok_or(crate::ProtoError::TooLarge)?;
+      .ok_or(ProtoError::TooLarge)?;
     if self.flat_span_li.len() != expected {
-      return Err(crate::ProtoError::BadValue("flat row span count"));
+      return Err(ProtoError::BadValue("flat row span count"));
     }
     for &(pos, len) in self.flat_span_li {
       decode_cell_span(self.flat_buf, pos, len)?;
@@ -91,28 +92,26 @@ impl<'a> FlatRowBatch<'a> {
   /// Returns the validated `(offset, len)` spans for `row_idx`, failing closed on mismatch or out-of-bounds spans.
   pub fn try_row_spans(&self, row_idx: usize) -> crate::Result<&'a [(u32, u32)]> {
     if !self.col_li.is_empty() && self.col_li.len() != self.col_cnt {
-      return Err(crate::ProtoError::BadValue("flat row column count"));
+      return Err(ProtoError::BadValue("flat row column count"));
     }
     if row_idx >= self.row_cnt {
-      return Err(crate::ProtoError::BadValue("flat row index"));
+      return Err(ProtoError::BadValue("flat row index"));
     }
     let expected = self
       .row_cnt
       .checked_mul(self.col_cnt)
-      .ok_or(crate::ProtoError::TooLarge)?;
+      .ok_or(ProtoError::TooLarge)?;
     if self.flat_span_li.len() != expected {
-      return Err(crate::ProtoError::BadValue("flat row span count"));
+      return Err(ProtoError::BadValue("flat row span count"));
     }
     let base = row_idx
       .checked_mul(self.col_cnt)
-      .ok_or(crate::ProtoError::TooLarge)?;
-    let end = base
-      .checked_add(self.col_cnt)
-      .ok_or(crate::ProtoError::TooLarge)?;
+      .ok_or(ProtoError::TooLarge)?;
+    let end = base.checked_add(self.col_cnt).ok_or(ProtoError::TooLarge)?;
     let spans = self
       .flat_span_li
       .get(base..end)
-      .ok_or(crate::ProtoError::BadValue("flat row span count"))?;
+      .ok_or(ProtoError::BadValue("flat row span count"))?;
     for &(pos, len) in spans {
       decode_cell_span(self.flat_buf, pos, len)?;
     }
@@ -126,14 +125,12 @@ impl<'a> FlatRowBatch<'a> {
     for row_idx in 0..self.row_cnt {
       let base = row_idx
         .checked_mul(self.col_cnt)
-        .ok_or(crate::ProtoError::TooLarge)?;
-      let end = base
-        .checked_add(self.col_cnt)
-        .ok_or(crate::ProtoError::TooLarge)?;
+        .ok_or(ProtoError::TooLarge)?;
+      let end = base.checked_add(self.col_cnt).ok_or(ProtoError::TooLarge)?;
       let spans = self
         .flat_span_li
         .get(base..end)
-        .ok_or(crate::ProtoError::BadValue("flat row span count"))?;
+        .ok_or(ProtoError::BadValue("flat row span count"))?;
       let mut field_li = Vec::with_capacity(self.col_cnt);
       for &(pos, len) in spans {
         field_li.push(decode_cell_span(self.flat_buf, pos, len)?);

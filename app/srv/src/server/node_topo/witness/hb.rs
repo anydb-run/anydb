@@ -3,6 +3,7 @@
 use core::{
   cell::{Cell, RefCell},
   future::{Future, pending},
+  pin::pin,
   time::Duration,
 };
 use std::{rc::Rc, time::Instant};
@@ -201,7 +202,7 @@ async fn propose_topo_cmd_inner(
   stop: &Shutdown,
   cancel: impl Future<Output = ()>,
 ) -> Result<TopoMutOut> {
-  let mut cancel = core::pin::pin!(cancel);
+  let mut cancel = pin!(cancel);
   let (relay, req_id, payload, reply_rx) = {
     let mut h = host.borrow_mut();
     if h.fenced {

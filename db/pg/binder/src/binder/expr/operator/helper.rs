@@ -20,7 +20,7 @@ impl<C: CatalogView> Binder<'_, C> {
   /// The built-in rules compare and concatenate plain text, so an extension
   /// logical type such as `citext` or `hstore` must resolve through
   /// `catalog.plugin_op` exactly like PostgreSQL's operator lookup.
-  pub(in crate::binder::expr) fn try_plugin_binary(
+  pub(in super::super) fn try_plugin_binary(
     &mut self,
     symbol: &str,
     left: ExprId,
@@ -149,7 +149,7 @@ impl<C: CatalogView> Binder<'_, C> {
     )
   }
 
-  pub(in crate::binder::expr) fn emit_plugin_binary_op(
+  pub(in super::super) fn emit_plugin_binary_op(
     &mut self,
     left: ExprId,
     right: ExprId,
@@ -262,7 +262,7 @@ impl<C: CatalogView> Binder<'_, C> {
   /// A non-constant base with a small integer exponent expands to repeated
   /// numeric multiplication, while unsupported non-integer exponents are
   /// rejected instead of silently losing precision.
-  pub(in crate::binder::expr) fn bind_numeric_power(
+  pub(in super::super) fn bind_numeric_power(
     &mut self,
     base: ExprId,
     exponent: ExprId,
@@ -404,7 +404,7 @@ impl<C: CatalogView> Binder<'_, C> {
   }
 
   /// Binds `->` and `->>` for both `json` and `jsonb` operands.
-  pub(in crate::binder::expr) fn bind_json_get(
+  pub(in super::super) fn bind_json_get(
     &mut self,
     op: &str,
     left: ExprId,
@@ -432,7 +432,7 @@ impl<C: CatalogView> Binder<'_, C> {
   }
 
   /// Binds the array containment, overlap and concatenation operators.
-  pub(in crate::binder::expr) fn bind_array_binary(
+  pub(in super::super) fn bind_array_binary(
     &mut self,
     op: &str,
     left: ExprId,
@@ -544,7 +544,7 @@ fn is_text_like(ty: SqlType) -> bool {
 ///
 /// Only `+` and `-` reach here; unsupported pairs fall through to the numeric
 /// coercion path so the usual type error is reported.
-pub(in crate::binder::expr) fn temporal_binary_type(
+pub(in super::super) fn temporal_binary_type(
   op: &str,
   left: SqlType,
   right: SqlType,

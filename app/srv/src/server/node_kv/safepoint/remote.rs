@@ -434,14 +434,14 @@ async fn cleanup_held_shards<O, D, C>(
 }
 
 /// Per-follower bounded channel pair transporting `(floor_ts, observed_ms)` from core 0.
-pub(in crate::server::node_kv) type SafepointFollowerChan = (
+pub(in super::super) type SafepointFollowerChan = (
   MAsyncTx<mpmc::Ring<(u64, u64)>>,
   MAsyncRx<mpmc::Ring<(u64, u64)>>,
 );
 
 /// Node-local leader/follower role for deduplicating cluster-wide safe-point scans
 /// over bounded `hio_chan` channels without shared locks.
-pub(in crate::server::node_kv) enum SafepointNodeRole {
+pub(in super::super) enum SafepointNodeRole {
   Leader {
     follower_ch_li: Vec<SafepointFollowerChan>,
   },
@@ -497,11 +497,11 @@ impl SafepointNodeRole {
 }
 
 /// Bundled backend, routing client, core role, and SQL-floor policy for a local KV core.
-pub(in crate::server::node_kv) struct SafepointRemoteSpec<B> {
-  pub(in crate::server::node_kv) backend: B,
-  pub(in crate::server::node_kv) remote: RemoteKvStore,
-  pub(in crate::server::node_kv) role: SafepointNodeRole,
-  pub(in crate::server::node_kv) mode: SafepointFloorMode,
+pub(in super::super) struct SafepointRemoteSpec<B> {
+  pub(in super::super) backend: B,
+  pub(in super::super) remote: RemoteKvStore,
+  pub(in super::super) role: SafepointNodeRole,
+  pub(in super::super) mode: SafepointFloorMode,
 }
 
 struct SafepointRemoteCtx<B> {
@@ -621,7 +621,7 @@ async fn run_safepoint_loop_with_remote<O, D, C, B>(
 ///
 /// Only the leader core (`SafepointNodeRole::Leader`) scans `SYS_GC_LEASE` and pushes remote
 /// safe-point reports; follower cores advance local shard floors received via `hio_chan`.
-pub(in crate::server::node_kv) fn spawn_safepoint_loop_with_remote<O, D, C, B>(
+pub(in super::super) fn spawn_safepoint_loop_with_remote<O, D, C, B>(
   cfg: &DaemonCfg,
   mgr: Rc<ShardMgr<O, D, C>>,
   spec: SafepointRemoteSpec<B>,

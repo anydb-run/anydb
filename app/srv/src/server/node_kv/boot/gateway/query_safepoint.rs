@@ -166,7 +166,7 @@ async fn drive_round(
   Ok(())
 }
 
-pub(in crate::server::node_kv::boot) fn spawn_query_safepoint_loop(
+pub(in super::super) fn spawn_query_safepoint_loop(
   cfg: &DaemonCfg,
   backend: NodeKvBackend,
   remote: RemoteKvStore,

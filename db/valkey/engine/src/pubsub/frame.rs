@@ -7,6 +7,7 @@ use anydb_valkey_proto::{
   self as proto, RespVersion, put_bulk, put_integer, put_null, put_pong, put_push_len,
 };
 use hio_buf::LocalBufMut;
+use proto::Error;
 
 const KIND_SUBSCRIBE: &[u8] = b"subscribe";
 const KIND_UNSUBSCRIBE: &[u8] = b"unsubscribe";
@@ -93,7 +94,7 @@ fn int_len(value: usize) -> usize {
 }
 
 fn to_count_i64(count: usize) -> proto::Result<i64> {
-  i64::try_from(count).map_err(|_| proto::Error::Length)
+  i64::try_from(count).map_err(|_| Error::Length)
 }
 
 fn put_opt_bulk(

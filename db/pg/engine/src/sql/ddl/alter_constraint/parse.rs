@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(in crate::sql::ddl) fn unsupported_deferrable_error() -> Box<PgDiag> {
+pub(in super::super) fn unsupported_deferrable_error() -> Box<PgDiag> {
   pg_error(
     SQLSTATE_FEATURE_NOT_SUPPORTED,
     "deferrable constraints are not supported except on constraint triggers",

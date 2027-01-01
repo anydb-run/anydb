@@ -119,7 +119,7 @@ fn sys_host_builders_fail_closed_on_missing_routine_schema() -> TestResult {
 
 #[test]
 fn plpgsql_raise_format_errors_fail_closed() -> Result<(), Box<dyn error::Error>> {
-  let rt = hio::MockRuntime::new()?;
+  let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let instance = support::new_instance(anydb_pg_engine::AnyDbConfig::default()).await?;
     let mut sess = instance.session()?;

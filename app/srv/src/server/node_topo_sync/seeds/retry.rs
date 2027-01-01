@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 const SEED_RETRY_INIT: Duration = Duration::from_millis(200);
 const SEED_RETRY_MAX: Duration = Duration::from_secs(1);
 
-pub(in crate::server::node_topo_sync) struct SeedRetry {
+pub(in super::super) struct SeedRetry {
   dl_at: Instant,
   dl: Deadline,
   backoff: BackoffState,
@@ -21,7 +21,7 @@ pub(in crate::server::node_topo_sync) struct SeedRetry {
 }
 
 impl SeedRetry {
-  pub(in crate::server::node_topo_sync) fn new(budget: Duration) -> Self {
+  pub(in super::super) fn new(budget: Duration) -> Self {
     let dl_at = Instant::now() + budget;
     Self {
       dl_at,
@@ -33,11 +33,11 @@ impl SeedRetry {
   }
 
   /// Returns the remaining retry budget before the retry deadline elapses.
-  pub(in crate::server::node_topo_sync) fn remaining(&self) -> Duration {
+  pub(in super::super) fn remaining(&self) -> Duration {
     self.dl_at.saturating_duration_since(Instant::now())
   }
 
-  pub(in crate::server::node_topo_sync) async fn step<T>(
+  pub(in super::super) async fn step<T>(
     &mut self,
     label: &str,
     stop: &Shutdown,
