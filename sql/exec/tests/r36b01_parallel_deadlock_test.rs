@@ -1,6 +1,7 @@
 //! r36b01: nested parallel dispatch, bounded replies and spill backpressure.
 
 use std::{
+  cell::RefCell,
   env, error, fs,
   path::PathBuf,
   process,
@@ -414,33 +415,45 @@ fn r2l8_02_over_cancel_cap_concurrent_cancels_converge_to_empty_routes() -> Test
     let build: Vec<(i64, i64)> = (0..512).map(|idx| (idx % 2, idx)).collect();
     let probe: Vec<(i64, i64)> = (0..512).map(|idx| (idx % 2, idx)).collect();
     let hold = Rc::new(Notify::new());
+    let active_exec_li: Rc<RefCell<Vec<PhysExec<ScopedMemKvStore>>>> =
+      Rc::new(RefCell::new(Vec::with_capacity(80)));
     let mut handle_li = Vec::with_capacity(80);
     for _ in 0..80 {
       let c = Rc::clone(&client0);
       let g = Rc::clone(&hold);
+      let active = Rc::clone(&active_exec_li);
       let mut exec = build_join_child(&build, &probe);
       handle_li.push(hio::spawn_local(async move {
         let mut ctx = TestCtx::new_in(TimeoutBudget::empty()).with_parallel(c);
         let _ = exec.next_chunk(&mut ctx).await;
+        active.borrow_mut().push(exec);
         g.notified().await;
       }));
     }
-    for _ in 0..200 {
+    for _ in 0..1000 {
       hio::yield_now().await;
-      if route_cnt1.get() > 64 {
+      if active_exec_li.borrow().len() == 80 && route_cnt1.get() > 64 {
         break;
       }
     }
+    assert_eq!(
+      active_exec_li.borrow().len(),
+      80,
+      "expected all 80 parallel queries to reach active state"
+    );
     assert!(
       route_cnt1.get() > 64,
       "expected > 64 active worker routes before concurrent cancel"
     );
 
-    // Cancel every query task in one wave, overflowing PARALLEL_CANCEL_CAP.
+    // Drop every active query synchronously in one wave so the bounded cancel
+    // ring overflows past PARALLEL_CANCEL_CAP (64) without mid-wave executor
+    // preemption letting worker1 drain it early.
+    active_exec_li.borrow_mut().clear();
     for handle in handle_li {
       handle.cancel();
     }
-    for _ in 0..200 {
+    for _ in 0..1000 {
       hio::yield_now().await;
       if route_cnt1.get() == 0 {
         break;
