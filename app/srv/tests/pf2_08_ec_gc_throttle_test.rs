@@ -16,7 +16,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use anydb_srv::server::node_obj::{
-  EcGcObs, GcClusterCoord, ObjGcLoopCfg, spawn_ec_gc_loop_with_cfg,
+  EcGcObs, GcClusterCoord, ObjGcLoopCfg, spawn_ec_gc_loop_with_cfg, spawn_ec_gc_loop_with_coord,
 };
 use hio::{Runtime, time::sleep};
 
@@ -223,6 +223,99 @@ fn ec_gc_loop_active_pause_backs_off_for_repeated_active_batches() -> TestResult
       "gc loop should still make progress under backoff: passes={}",
       snapshot.passes
     );
+    Ok(())
+  }))
+}
+
+#[test]
+fn ec_gc_coord_idle_zero_lease_puts_and_grace_preserved() -> TestResult {
+  Runtime::new()?.block_on(Box::pin(async {
+    let meta = CountingMeta::new();
+    let drives: Vec<_> = (0..6).map(|_| MemObjStore::new()).collect();
+    let pool_cfg = make_pool_cfg(&drives);
+    let cluster_cfg = ClusterCfg {
+      gc_grace: Duration::from_millis(80),
+      ..ClusterCfg::default()
+    };
+    let pool0 = PoolCluster::open(meta.clone(), cluster_cfg, vec![pool_cfg.clone()]).await?;
+    let pool1 = PoolCluster::open_existing(meta.clone(), cluster_cfg, vec![pool_cfg]).await?;
+
+    let obs0 = EcGcObs::new();
+    let obs1 = EcGcObs::new();
+    let stop0 = Shutdown::new();
+    let stop1 = Shutdown::new();
+    let stale = Duration::from_millis(90);
+    let stagger = Duration::from_millis(20);
+    let loop_cfg = |obs: EcGcObs| ObjGcLoopCfg {
+      initial_delay: Duration::ZERO,
+      idle_interval: Duration::from_millis(10),
+      active_pause: Duration::from_millis(2),
+      retry_backoff: Duration::from_millis(5),
+      max_backoff: Duration::from_millis(20),
+      budget: GcPassBudget::default(),
+      obs: Some(obs),
+    };
+
+    let h0 = spawn_ec_gc_loop_with_coord(
+      pool0.clone(),
+      &stop0,
+      loop_cfg(obs0.clone()),
+      GcClusterCoord::new(meta.clone(), String::from("n1-r0"), 0).with_timeouts(stale, stagger),
+    )?;
+    let h1 = spawn_ec_gc_loop_with_coord(
+      pool1.clone(),
+      &stop1,
+      loop_cfg(obs1.clone()),
+      GcClusterCoord::new(meta.clone(), String::from("n2-r1"), 1).with_timeouts(stale, stagger),
+    )?;
+
+    // Stay idle across > 4x stale_timeout (and > 13x stale/3 renew windows).
+    obs0.wait_passes(5).await;
+    sleep(Duration::from_millis(360)).await;
+    let idle_puts = meta.lease_puts();
+    assert_eq!(
+      idle_puts, 1,
+      "idle GC coordinator must not rewrite gc_lease every stale/3 window: puts={idle_puts}"
+    );
+    assert_eq!(
+      obs1.snapshot().passes,
+      0,
+      "standby must not preempt an idle owner when sys/pool/gc/ is empty"
+    );
+
+    // Enqueue work with gc_grace > 0: owner promotes to active, preserves gc_seen_at,
+    // reclaims after grace, then returns to idle zero-write mode.
+    let obj_key = key("pf2-08/idle-wake-obj")?;
+    pool0
+      .put_ec(&obj_key, &vec![0x5A_u8; 16 * 1024], raw_absent())
+      .await?;
+    assert!(pool0.delete_ec(&obj_key).await?);
+
+    let after_reclaim = obs0.wait_until(|s| s.reclaimed_intents >= 1).await;
+    assert_eq!(after_reclaim.errors, 0);
+    assert_eq!(
+      obs1.snapshot().passes,
+      0,
+      "standby must not preempt while primary is actively holding gc_seen_at"
+    );
+
+    // Wait past idle transition (2 empty rounds) and verify lease puts stop growing again.
+    sleep(Duration::from_millis(80)).await;
+    let settled_puts = meta.lease_puts();
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+      meta.lease_puts(),
+      settled_puts,
+      "gc_lease puts must return to zero once queue drains back to idle"
+    );
+    assert_eq!(obs1.snapshot().passes, 0);
+
+    stop0.trigger();
+    stop1.trigger();
+    h0.await
+      .map_err(|err| format!("gc0 join failed: {err}"))??;
+    h1.await
+      .map_err(|err| format!("gc1 join failed: {err}"))??;
     Ok(())
   }))
 }

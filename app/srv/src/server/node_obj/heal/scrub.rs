@@ -33,17 +33,33 @@ where
 
   pub(super) fn finish_scrub_round(&mut self) {
     let cap = self.cfg.dedup_cap.max(1);
+    let had_persisted_global = self.persisted_global_cursor.is_some();
     self.global_cursor = None;
-    self.global_dirty = true;
+    self.global_dirty = had_persisted_global;
     for (&pid, part) in &mut self.partitions {
       if part.last_key.is_some() {
         part.last_key = None;
-        part.dirty = true;
+        if part.persisted.as_ref().is_some_and(|p| p.0.is_some()) {
+          part.dirty = true;
+        } else if part.persisted.is_none()
+          && !part.degraded
+          && part.inflight.is_none()
+          && part.pending_orphans.is_empty()
+        {
+          part.dirty = false;
+        }
       }
       if part.inflight.is_none() && !self.deferred.iter().any(|d| d.1 == Some(pid)) && part.degraded
       {
         part.degraded = false;
-        part.dirty = true;
+        if part.persisted.as_ref().is_some_and(|p| p.1) {
+          part.dirty = true;
+        } else if part.persisted.is_none()
+          && part.last_key.is_none()
+          && part.pending_orphans.is_empty()
+        {
+          part.dirty = false;
+        }
       }
     }
     (self.scrub_dedup, self.signal_dedup) =
@@ -54,7 +70,7 @@ where
     self.scrub_persist_stride = 0;
     self.next_scrub_at = (Instant::now() + self.cfg.scrub_interval).max(self.startup_ready_at);
     self.reset_scrub_batch();
-    self.state_dirty = true;
+    self.state_dirty = had_persisted_global || self.partitions.values().any(|p| p.dirty);
   }
 
   pub(super) fn advance_part_last_key(&mut self, pid: PartitionId, key: &str) {
@@ -201,6 +217,11 @@ where
   async fn scrub_global_page(&mut self) {
     if !self.prepare_list_page_io().await {
       return;
+    }
+    if self.persisted_global_cursor.is_none()
+      && let Some(ref cur) = self.global_cursor
+    {
+      self.persisted_global_cursor = Some(cur.as_str().to_owned());
     }
     let limit = self.scrub_page_limit.max(1);
     let req = ListPageReq {

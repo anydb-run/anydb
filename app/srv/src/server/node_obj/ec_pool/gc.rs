@@ -6,7 +6,7 @@ use std::{rc::Rc, time::Instant};
 use anydb_net::Shutdown;
 use anydb_obj_pool::{GcBoundedOutcome, GcPassBudget, PoolCluster, PoolErr, PoolResult};
 use anydb_obj_wal_rep::{WalGcCfg, WalRepStore};
-use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjResult, ObjStore, PutCond};
+use anydb_spi_obj::{CodecKind, ListPageReq, ObjErr, ObjKey, ObjResult, ObjStore, PutCond};
 use hio_ctrl::{BackoffState, ExpBackoff};
 use hio_exec::{Either, cold_pin, now_instant, select, sleep, try_spawn_local_in, yield_now};
 use hio_sync::Notify;
@@ -30,9 +30,12 @@ const DEFAULT_GC_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 const DEFAULT_GC_MAX_BACKOFF: Duration = Duration::from_secs(5);
 const DEFAULT_WAL_GC_INTERVAL: Duration = Duration::from_secs(30);
 const GC_LEASE_KEY: &str = "sys/pool/gc_lease";
+const GC_INTENT_PREFIX: &str = "sys/pool/gc/";
+const GC_HANDOFF_PREFIX: &str = "sys/pool/handoff/";
 const GC_LEASE_STALE_TIMEOUT: Duration = Duration::from_secs(25);
 const GC_LEASE_RANK_STAGGER: Duration = Duration::from_secs(5);
 const GC_LEASE_RENEW_DIVISOR: u32 = 3;
+const IDLE_TRANSITION_EMPTY_ROUNDS: u32 = 2;
 const GC_ACTIVE_PAUSE_MAX_EXP: u32 = 5;
 const GC_ACTIVE_PAUSE_MAX_STREAK: u32 = 8;
 const GC_MIN_ACTIVE_PAUSE: Duration = Duration::from_millis(1);
@@ -41,6 +44,8 @@ const GC_MIN_ACTIVE_PAUSE: Duration = Duration::from_millis(1);
 struct GcLeaseRecord {
   owner_id: String,
   heartbeat_seq: u64,
+  #[icode(default)]
+  idle: bool,
 }
 
 /// Distributed lease coordinator ensuring only one pool host drives EC GC at a time.
@@ -53,6 +58,7 @@ pub struct GcClusterCoord<M> {
   rank_stagger: Duration,
   last_renewed_at: Option<Instant>,
   my_seq: u64,
+  lease_idle: bool,
   observed_owner: Option<(String, u64, Instant)>,
 }
 
@@ -69,6 +75,7 @@ impl<M: ObjStore + Clone + 'static> GcClusterCoord<M> {
       rank_stagger: GC_LEASE_RANK_STAGGER,
       last_renewed_at: None,
       my_seq: 0,
+      lease_idle: false,
       observed_owner: None,
     }
   }
@@ -102,25 +109,70 @@ impl<M: ObjStore + Clone + 'static> GcClusterCoord<M> {
 
   /// Acquires, renews, or stands down from the cluster EC GC lease.
   pub async fn try_acquire_or_renew(&mut self) -> ObjResult<bool> {
+    self.try_acquire_or_renew_mode(true).await
+  }
+
+  async fn has_pending_cluster_work(&self) -> ObjResult<bool> {
+    let gc_page = self
+      .meta_store
+      .list_page(&ListPageReq::prefix(GC_INTENT_PREFIX, 1))
+      .await?;
+    if !gc_page.item_li.is_empty() {
+      return Ok(true);
+    }
+    let handoff_page = self
+      .meta_store
+      .list_page(&ListPageReq::prefix(GC_HANDOFF_PREFIX, 1))
+      .await?;
+    Ok(!handoff_page.item_li.is_empty())
+  }
+
+  async fn try_acquire_or_renew_mode(&mut self, active_work: bool) -> ObjResult<bool> {
     let key = ObjKey::parse(self.lease_key)?;
     match self.meta_store.get(&key).await {
       Ok(obj) => match icode::decode::<GcLeaseRecord>(&obj.data) {
         Ok(rec) if rec.owner_id == self.owner_id => {
           self.observed_owner = None;
+          self.my_seq = self.my_seq.max(rec.heartbeat_seq);
+          self.lease_idle = rec.idle;
+          if !active_work {
+            if rec.idle {
+              // Lease is already parked in idle mode; skip redundant CAS writes.
+              return Ok(true);
+            }
+            let next_seq = rec
+              .heartbeat_seq
+              .saturating_add(1)
+              .max(self.my_seq.saturating_add(1));
+            return self
+              .cas_claim_mode(&key, Some(obj.meta.version), next_seq, true)
+              .await;
+          }
           let renew_window = self.effective_renew_interval();
-          if self.last_renewed_at.is_some_and(|renewed_at| {
-            now_instant().saturating_duration_since(renewed_at) < renew_window
-          }) {
-            self.my_seq = self.my_seq.max(rec.heartbeat_seq);
+          if !rec.idle
+            && self.last_renewed_at.is_some_and(|renewed_at| {
+              now_instant().saturating_duration_since(renewed_at) < renew_window
+            })
+          {
             return Ok(true);
           }
           let next_seq = rec
             .heartbeat_seq
             .saturating_add(1)
             .max(self.my_seq.saturating_add(1));
-          self.cas_claim(&key, Some(obj.meta.version), next_seq).await
+          self
+            .cas_claim_mode(&key, Some(obj.meta.version), next_seq, false)
+            .await
         }
         Ok(rec) => {
+          self.lease_idle = false;
+          // While the active holder is legitimately parked in idle mode and no GC intents
+          // exist, standbys must not start the stale-owner countdown or steal the lease.
+          if rec.idle && !active_work && !self.has_pending_cluster_work().await? {
+            self.observed_owner = None;
+            self.last_renewed_at = None;
+            return Ok(false);
+          }
           let stale = self
             .observed_owner
             .as_ref()
@@ -131,7 +183,9 @@ impl<M: ObjStore + Clone + 'static> GcClusterCoord<M> {
             });
           if stale {
             let next_seq = rec.heartbeat_seq.saturating_add(1);
-            self.cas_claim(&key, Some(obj.meta.version), next_seq).await
+            self
+              .cas_claim_mode(&key, Some(obj.meta.version), next_seq, !active_work)
+              .await
           } else {
             let changed = self
               .observed_owner
@@ -158,15 +212,32 @@ impl<M: ObjStore + Clone + 'static> GcClusterCoord<M> {
           ))
         }
       },
-      Err(ObjErr::NotFound) => self.cas_claim(&key, None, 1).await,
+      Err(ObjErr::NotFound) => {
+        let want_idle = !active_work && !self.has_pending_cluster_work().await?;
+        self.cas_claim_mode(&key, None, 1, want_idle).await
+      }
       Err(err) => Err(err),
     }
   }
 
-  async fn cas_claim(&mut self, key: &ObjKey, prev_ver: Option<u64>, seq: u64) -> ObjResult<bool> {
+  async fn promote_to_active(&mut self) -> ObjResult<bool> {
+    if !self.lease_idle {
+      return Ok(true);
+    }
+    self.try_acquire_or_renew_mode(true).await
+  }
+
+  async fn cas_claim_mode(
+    &mut self,
+    key: &ObjKey,
+    prev_ver: Option<u64>,
+    seq: u64,
+    idle: bool,
+  ) -> ObjResult<bool> {
     let rec = GcLeaseRecord {
       owner_id: self.owner_id.clone(),
       heartbeat_seq: seq,
+      idle,
     };
     let payload = icode::encode(&rec);
     let cond = match prev_ver {
@@ -176,12 +247,14 @@ impl<M: ObjStore + Clone + 'static> GcClusterCoord<M> {
     match self.meta_store.put(key, &payload, cond).await {
       Ok(_) => {
         self.my_seq = seq;
+        self.lease_idle = idle;
         self.last_renewed_at = Some(now_instant());
         self.observed_owner = None;
         Ok(true)
       }
       Err(ObjErr::VersionConflict { .. } | ObjErr::AlreadyExists) => {
         self.last_renewed_at = None;
+        self.lease_idle = false;
         self.observed_owner = None;
         Ok(false)
       }
@@ -364,6 +437,7 @@ struct GcLoopState<B, M> {
   cfg: ObjGcLoopCfg,
   retry_backoff: Option<BackoffState>,
   active_pause_streak: u32,
+  empty_rounds: u32,
   coord: Option<GcClusterCoord<M>>,
   wal_gc: Option<Rc<WalRepStore<B>>>,
   last_wal_gc: Option<Instant>,
@@ -390,6 +464,7 @@ where
       cfg,
       retry_backoff,
       active_pause_streak: 0,
+      empty_rounds: IDLE_TRANSITION_EMPTY_ROUNDS,
       coord,
       wal_gc,
       last_wal_gc: None,
@@ -504,11 +579,15 @@ where
         warn!("ec drop gc queue flush failed: {err}");
       }
       if let Some(ref mut coord) = self.coord {
-        match coord.try_acquire_or_renew().await {
+        let local_work =
+          self.pool.has_gc_cursor() || self.pool.gc_seen_len() > 0 || self.wal_gc_has_more;
+        let want_active = local_work || self.empty_rounds < IDLE_TRANSITION_EMPTY_ROUNDS;
+        match coord.try_acquire_or_renew_mode(want_active).await {
           Ok(true) => {}
           Ok(false) => {
             self.pool.reset_gc_lease_state();
             self.wal_gc_has_more = false;
+            self.empty_rounds = IDLE_TRANSITION_EMPTY_ROUNDS;
             self.reset_backoff();
             if gc_sleep_or_stop(&self.stop, self.cfg.idle_interval).await {
               break;
@@ -519,6 +598,7 @@ where
             warn!("ec gc lease check failed: {err}");
             self.pool.reset_gc_lease_state();
             self.wal_gc_has_more = false;
+            self.empty_rounds = IDLE_TRANSITION_EMPTY_ROUNDS;
             let wait_dur = self.next_retry_wait();
             if gc_sleep_or_stop(&self.stop, wait_dur).await {
               break;
@@ -528,6 +608,30 @@ where
         }
       }
       let res = self.pool.run_gc_cycle_bounded(self.cfg.budget).await;
+      let cycle_active = match &res {
+        Ok(out) => {
+          out.replayed_handoffs > 0
+            || out.stats.scanned > 0
+            || out.has_more
+            || self.pool.has_gc_cursor()
+            || self.pool.gc_seen_len() > 0
+        }
+        Err(_) => true,
+      };
+      if cycle_active {
+        self.empty_rounds = 0;
+        if let Some(ref mut coord) = self.coord
+          && coord.lease_idle
+          && let Err(err) = coord.promote_to_active().await
+        {
+          warn!("ec gc active lease promote failed: {err}");
+        }
+      } else {
+        self.empty_rounds = self
+          .empty_rounds
+          .saturating_add(1)
+          .min(IDLE_TRANSITION_EMPTY_ROUNDS);
+      }
       if let Err(ref err) = res {
         if matches!(
           err,

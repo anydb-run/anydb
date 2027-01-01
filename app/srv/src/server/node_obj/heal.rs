@@ -137,6 +137,7 @@ struct LoopState<B, M> {
   scrub_dedup: HealDeduplicator,
   seq: u64,
   global_cursor: Option<ListCursor>,
+  persisted_global_cursor: Option<String>,
   partitions: HashMap<PartitionId, PartitionState<B>>,
   probed_drives: HashSet<PartitionId>,
   deferred: VecDeque<DeferredKey>,
@@ -181,6 +182,7 @@ where
       scrub_dedup: HealDeduplicator::new(cap),
       seq: 0,
       global_cursor: None,
+      persisted_global_cursor: None,
       partitions: HashMap::new(),
       probed_drives: HashSet::new(),
       deferred: VecDeque::new(),
@@ -276,6 +278,9 @@ where
     )
     .await;
     for st in gs {
+      if st.0 >= self.seq {
+        self.persisted_global_cursor = st.1.clone();
+      }
       apply_persisted_snapshot(
         &mut self.seq,
         &mut self.global_cursor,
@@ -294,6 +299,7 @@ where
     persist_scrub_snapshot(
       &mut self.seq,
       &self.global_cursor,
+      &mut self.persisted_global_cursor,
       &mut self.partitions,
       &mut self.state_dirty,
       &mut self.global_dirty,
@@ -376,13 +382,13 @@ where
     self.deferred.iter_mut().for_each(|i| (i.2, i.3) = (0, now));
     self.partitions.values_mut().for_each(|p| {
       if let Some(ref mut inf) = p.inflight {
-        (inf.attempts, inf.retry_at, p.dirty) = (0, now, true);
+        (inf.attempts, inf.retry_at) = (0, now);
       }
       for orphan in &mut p.pending_orphans {
         (orphan.attempts, orphan.retry_at) = (0, now);
       }
     });
-    (self.state_dirty, self.global_dirty) = (true, true);
+    // Only wake scrub/retry scheduling; durable cursor state did not change on recovery sweep.
     self.request_scrub_now();
     self.reset_scrub_batch();
     self.reset_drain_batch();

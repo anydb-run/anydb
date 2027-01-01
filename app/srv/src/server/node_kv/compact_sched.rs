@@ -626,11 +626,12 @@ fn spawn_coordinator_err<E: Display>(err: E) -> Error {
     "failed to spawn shard compaction coordinator: {err}"
   ))
 }
-type IdleShardFingerprint = (Epoch, u64, u64, usize, Option<u64>);
+type IdleShardFingerprint = (Epoch, u64, u64, u64, usize, u64, Option<u64>);
 
 fn shard_idle_fingerprint<O, D, C>(
   mgr: &ShardMgr<O, D, C>,
   shard_id: ShardId,
+  has_persisted_state: bool,
 ) -> Option<IdleShardFingerprint>
 where
   O: ObjStore + Clone + 'static,
@@ -639,12 +640,20 @@ where
 {
   let (engine, authorized_floor) = held_shard_compaction_ctx(mgr, shard_id)?;
   let snap = engine.manifest_snapshot();
+  let tombstone_cnt_sum: u64 = snap.sst_li.iter().map(|s| s.tombstone_cnt).sum();
+  let effective_floor = if !snap.sst_li.is_empty() || has_persisted_state {
+    authorized_floor
+  } else {
+    authorized_floor.map(|_| 1)
+  };
   Some((
     engine.epoch(),
     snap.edit_seq,
     snap.low_watermark_seq,
+    snap.wal_flushed_seq,
     snap.sst_li.len(),
-    authorized_floor,
+    tombstone_cnt_sum,
+    effective_floor,
   ))
 }
 async fn run_shard_compact_poller<O, D, C, F, Fut>(
@@ -663,7 +672,8 @@ async fn run_shard_compact_poller<O, D, C, F, Fut>(
   let active_max_dur = Duration::from_millis(policy.poll_ms.max(ACTIVE_POLL_CAP_MS));
   let idle_max_dur = Duration::from_millis(policy.poll_ms.max(IDLE_POLL_CAP_MS));
   let mut idle_backoff = ExpBackoff::from_duration(poll_dur, idle_max_dur).state();
-  let mut idle_shards: BTreeMap<ShardId, (IdleShardFingerprint, u64)> = BTreeMap::new();
+  let mut idle_shards: BTreeMap<ShardId, (IdleShardFingerprint, bool, Option<u64>)> =
+    BTreeMap::new();
   let mut last_gc_sweep_ms: BTreeMap<ShardId, u64> = BTreeMap::new();
   loop {
     let held_li = mgr.held_shard_li();
@@ -676,11 +686,12 @@ async fn run_shard_compact_poller<O, D, C, F, Fut>(
       if stop.hit() {
         break;
       }
-      let fp_before = shard_idle_fingerprint(&mgr, lease.shard_id);
-      if let (Some(fp), Some((prev_fp, checked_ms))) =
-        (fp_before, idle_shards.get(&lease.shard_id).copied())
+      let prev_entry = idle_shards.get(&lease.shard_id).copied();
+      let prev_has_state = prev_entry.is_some_and(|(_, has_st, _)| has_st);
+      let fp_before = shard_idle_fingerprint(&mgr, lease.shard_id, prev_has_state);
+      if let (Some(fp), Some((prev_fp, _, sweep_due))) = (fp_before, prev_entry)
         && fp == prev_fp
-        && now_ms.saturating_sub(checked_ms) < IDLE_POLL_CAP_MS
+        && sweep_due.is_none_or(|due| now_ms < due)
       {
         continue;
       }
@@ -698,14 +709,22 @@ async fn run_shard_compact_poller<O, D, C, F, Fut>(
             || report.reconciled_reports > 0
             || report.scheduled_job
             || report.watermark_advanced;
+          let has_state = gc_swept || last_gc_sweep_ms.contains_key(&lease.shard_id);
           if progressed {
             idle_shards.remove(&lease.shard_id);
             any_progressed = true;
           } else if active_jobs {
             // Active jobs without progress must keep polling, but stay on bounded backoff.
             idle_shards.remove(&lease.shard_id);
-          } else if let Some(fp_after) = shard_idle_fingerprint(&mgr, lease.shard_id) {
-            idle_shards.insert(lease.shard_id, (fp_after, now_ms));
+          } else if let Some(fp_after) = shard_idle_fingerprint(&mgr, lease.shard_id, has_state) {
+            let next_sweep = if has_state && !allow_gc_sweep {
+              last_gc_sweep_ms
+                .get(&lease.shard_id)
+                .map(|&prev| prev.saturating_add(COMPACTIONS_GC_MIN_AGE_MS))
+            } else {
+              None
+            };
+            idle_shards.insert(lease.shard_id, (fp_after, has_state, next_sweep));
           }
         }
         Ok(None) => {

@@ -348,6 +348,13 @@ pub(super) fn apply_persisted_part_snapshot<B>(
       let _ = upsert_pending_orphan(entry, &key, (pool_id, set_id, version, chunk_cnt), now);
     }
   }
+  entry.dirty = false;
+  entry.persisted = Some((
+    entry.last_key.clone(),
+    entry.degraded,
+    encode_inflight(entry.inflight.as_ref()),
+    encode_pending_orphans(&entry.pending_orphans),
+  ));
 }
 
 pub(super) async fn load_persisted_snapshots<B: ObjStore + Clone, M: ObjStore + Clone>(
@@ -393,6 +400,7 @@ fn encode_inflight(inf: Option<&InflightObj>) -> Option<PersistedCkpt> {
 pub(super) async fn persist_scrub_snapshot<B: ObjStore>(
   seq: &mut u64,
   global_cursor: &Option<ListCursor>,
+  persisted_global_cursor: &mut Option<String>,
   partitions: &mut HashMap<PartitionId, PartitionState<B>>,
   state_dirty: &mut bool,
   global_dirty: &mut bool,
@@ -422,8 +430,11 @@ pub(super) async fn persist_scrub_snapshot<B: ObjStore>(
       encode_inflight(part.inflight.as_ref()),
       encode_pending_orphans(&part.pending_orphans),
     );
-    if part.persisted.as_ref() == Some(&snapshot) {
-      // The persisted content is already up to date; avoid rewriting clean partitions.
+    let is_empty_default =
+      snapshot.0.is_none() && !snapshot.1 && snapshot.2.is_none() && snapshot.3.is_empty();
+    if part.persisted.as_ref() == Some(&snapshot) || (part.persisted.is_none() && is_empty_default)
+    {
+      // Skip writing unchanged snapshots or clean default state that was never persisted.
       part.dirty = false;
       continue;
     }
@@ -448,7 +459,13 @@ pub(super) async fn persist_scrub_snapshot<B: ObjStore>(
   }
 
   let mut wrote_global = false;
-  if *global_dirty || cursor_target_pid.is_some() {
+  let cursor = global_cursor.as_ref().map(|c| c.as_str().to_owned());
+  let need_global_write = match (&cursor, &*persisted_global_cursor) {
+    (None, None) => false,
+    (Some(cur), Some(prev)) if cur == prev && cursor_target_pid.is_none() => false,
+    _ => *global_dirty || (cursor.is_some() && cursor_target_pid.is_some()),
+  };
+  if need_global_write {
     let target_pid = cursor_target_pid.or_else(|| {
       partitions
         .iter()
@@ -460,15 +477,17 @@ pub(super) async fn persist_scrub_snapshot<B: ObjStore>(
       && let Some(part) = partitions.get(&tpid)
     {
       *seq = seq.saturating_add(1);
-      let cursor = global_cursor.as_ref().map(|c| c.as_str().to_owned());
-      let encoded = encode_scrub_state(&(*seq, cursor, Vec::new()));
+      let encoded = encode_scrub_state(&(*seq, cursor.clone(), Vec::new()));
       for drv in &part.drive_li {
         wrote_global |= drv.put(&skey, &encoded, cond.clone()).await.is_ok();
       }
       if wrote_global {
+        *persisted_global_cursor = cursor;
         *global_dirty = false;
       }
     }
+  } else {
+    *global_dirty = false;
   }
 
   if !*global_dirty
