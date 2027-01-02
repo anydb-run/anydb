@@ -1,13 +1,232 @@
 //! Bijective exact-name advisory lock isolation, lifecycle, quota, and expiry sweep under
 //! `AdvisoryKind::Named`.
 
+use std::{cell::Cell, rc::Rc};
+
 use anydb_base::{Error as BaseError, NodeId, TimeoutBudget};
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLockId, AdvisoryLockManager, Catalog, Error, LockMode, LockReq, NodeLease,
   Result, advisory_named_lock_key, advisory_owner_raw, node_lease_key,
 };
-use anydb_mock_kv::spi::MockKvCluster;
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{
+  CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode as KvLockMode,
+  LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
+};
+use anydb_spi_type::{DeadlineMs, Epoch};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
+
+#[derive(Clone)]
+struct ClockStore {
+  inner: ScopedMemKvStore,
+  offset_ms: Rc<Cell<u64>>,
+}
+
+impl ClockStore {
+  fn new(inner: ScopedMemKvStore) -> Self {
+    Self {
+      inner,
+      offset_ms: Rc::new(Cell::new(0)),
+    }
+  }
+
+  fn advance_physical_ms(&self, delta_ms: u64) {
+    self
+      .offset_ms
+      .set(self.offset_ms.get().saturating_add(delta_ms));
+  }
+
+  fn shift_ts(&self, ts: HlcTs) -> HlcTs {
+    HlcTs::new(
+      ts.physical_ms.saturating_add(self.offset_ms.get()),
+      ts.logical,
+    )
+  }
+}
+
+struct ClockTxn<T: KvTxn> {
+  inner: T,
+  offset_ms: u64,
+}
+
+impl<T: KvTxn> KvTxn for ClockTxn<T> {
+  fn start_ts(&self) -> HlcTs {
+    HlcTs::new(
+      self
+        .inner
+        .start_ts()
+        .physical_ms
+        .saturating_add(self.offset_ms),
+      self.inner.start_ts().logical,
+    )
+  }
+
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, out, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: KvLockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
+    let mut res = self.inner.commit(fence_li, deadline).await?;
+    res.commit_ts = HlcTs::new(
+      res.commit_ts.physical_ms.saturating_add(self.offset_ms),
+      res.commit_ts.logical,
+    );
+    Ok(res)
+  }
+
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
+}
+
+impl KvStore for ClockStore {
+  type Txn = ClockTxn<<ScopedMemKvStore as KvStore>::Txn>;
+
+  fn epoch(&self) -> Epoch {
+    self.inner.epoch()
+  }
+
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    self.inner.get_versioned(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    fence_li: &[ShardFence],
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    let ts = self.inner.write_batch(fence_li, item_li, deadline).await?;
+    Ok(self.shift_ts(ts))
+  }
+
+  async fn delete_range(
+    &self,
+    fence_li: &[ShardFence],
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
+  }
+
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
+    let inner = self.inner.begin(deadline).await?;
+    Ok(ClockTxn {
+      inner,
+      offset_ms: self.offset_ms.get(),
+    })
+  }
+}
 
 #[test]
 fn named_advisory_locks_never_collide_with_big_hash64_or_distinct_names() -> Result<()> {
@@ -69,7 +288,12 @@ fn named_advisory_sweep_reclaims_six_byte_and_variable_names_with_guard_cleanup(
     let live_node = NodeId::new(20).ok_or(Error::CorruptValue)?;
     let live_owner = advisory_owner_raw(live_node, 1);
 
-    let now_ms = catalog.store_now_ms(budget).await?;
+    let now_ms = client
+      .begin(None)
+      .await
+      .map_err(|_| Error::CorruptValue)?
+      .start_ts()
+      .physical_ms;
     catalog
       .put_raw(
         &node_lease_key(live_node.get()),
@@ -169,11 +393,11 @@ fn named_advisory_lifecycle_renew_release_stage_and_session_cap() -> Result<()> 
   let runtime = MockRuntime::new().map_err(|_| Error::CorruptValue)?;
   runtime.block_on(Box::pin(async {
     let cluster = MockKvCluster::new();
-    let client = cluster.scoped_by_name("anydb")?;
+    let client = ClockStore::new(cluster.scoped_by_name("anydb")?);
     let catalog = Catalog::new(client.clone())?;
     let node_id = NodeId::new(9).ok_or(Error::CorruptValue)?;
     let owner = advisory_owner_raw(node_id, 1);
-    let mgr = AdvisoryLockManager::new(Catalog::new(client)?, node_id, owner, 30_000);
+    let mgr = AdvisoryLockManager::new(Catalog::new(client.clone())?, node_id, owner, 30_000);
     let budget = TimeoutBudget::empty();
 
     // 1. session_holds + renew_all + release_transaction leaves named locks intact, while
@@ -196,7 +420,7 @@ fn named_advisory_lifecycle_renew_release_stage_and_session_cap() -> Result<()> 
       .await?[0]
       .2
       .expire_ts_ms;
-    cluster.advance_physical_ms(5_000);
+    client.advance_physical_ms(5_000);
     mgr.renew_all(budget).await?;
     let after = catalog
       .list_advisory_named_holder_li(1, 2, "sess:lock1", budget)

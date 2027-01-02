@@ -505,7 +505,7 @@ fn gv7_07_rejects_truncated_missing_and_unknown_trailing_fields() -> Result<()> 
     owner: RoleId::new(1),
     table_version: 1,
   };
-  let ks7 = KeyspaceId::new(7);
+  let ks7 = KeyspaceId::new(7).map_err(|_| Error::CorruptValue)?;
   let encoded_ks7 = tbl.encode_in(ks7, 11)?;
   assert_eq!(
     TableMeta::decode_for(
@@ -521,7 +521,7 @@ fn gv7_07_rejects_truncated_missing_and_unknown_trailing_fields() -> Result<()> 
   // Wrong keyspace must fail AAD check.
   assert!(matches!(
     TableMeta::decode_for(
-      KeyspaceId::new(8),
+      KeyspaceId::new(8).map_err(|_| Error::CorruptValue)?,
       tbl.org_id,
       tbl.db_id,
       tbl.schema_id,

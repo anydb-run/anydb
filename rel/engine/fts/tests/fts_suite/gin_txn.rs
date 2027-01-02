@@ -298,7 +298,7 @@ fn gv10_09_fresh_500_lexeme_insert_issues_no_per_key_txn_get() -> Result<(), Tes
   };
   use anydb_spi_type::{DeadlineMs, Epoch};
   use anydb_store::{SqlTxn, SqlTxnCfg};
-  use fts_kernel::{Lexeme, TsVector};
+  use fts_kernel::TsVector;
   use hlc_clock::HlcTs;
 
   #[derive(Clone)]
@@ -479,10 +479,11 @@ fn gv10_09_fresh_500_lexeme_insert_issues_no_per_key_txn_get() -> Result<(), Tes
     let gin = ShardedGin::new(GinConfig::new(4096, IndexId::new(99)))?;
     let alloc = allocator(&cluster)?;
 
-    let lexemes: Vec<Lexeme> = (0..500_usize)
-      .map(|i| Lexeme::new(format!("term_{i:04}"), vec![1]))
-      .collect();
-    let vec = TsVector::from_lexemes(lexemes);
+    let raw_vector = (0..500_usize)
+      .map(|i| format!("'term_{i:04}':1"))
+      .collect::<Vec<_>>()
+      .join(" ");
+    let vec = TsVector::parse(&raw_vector)?;
 
     let txn_get_cnt = Rc::new(Cell::new(0_usize));
     let counting = CountingKvStore {
