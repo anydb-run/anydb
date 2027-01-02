@@ -639,9 +639,8 @@ pub(super) async fn fetch_sst_filter_index<O: ObjStore, D, C: BlockCache>(
   meta: &SstMeta,
 ) -> LsmResult<(BlockSlice<C::Block>, BlockSlice<C::Block>)> {
   let (footer, tail_meta) = engine.fetch_footer(obj_key, meta).await?;
-  let mut filter_raw: Option<BlockSlice<C::Block>> =
-    tail_meta.filter.map(BlockSlice::BypassPayload);
-  let mut index_raw: Option<BlockSlice<C::Block>> = tail_meta.index.map(BlockSlice::BypassPayload);
+  let mut filter_raw: Option<BlockSlice<C::Block>> = tail_meta.filter;
+  let mut index_raw: Option<BlockSlice<C::Block>> = tail_meta.index;
   if filter_raw.is_none() || index_raw.is_none() {
     let mut meta_reqs: Vec<(usize, BlockHandle, BlockKind)> = Vec::with_capacity(2);
     if filter_raw.is_none() {

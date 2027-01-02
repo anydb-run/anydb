@@ -10,7 +10,7 @@ use crate::{
   proto::{
     KV_WIRE_VERSION, KvRpcErr, KvTxnBatchGetReq, KvTxnMultiBatchGetReq, KvTxnMultiBatchGetResp,
     KvTxnShardBatchGet, KvTxnShardBatchGetResp, M_TXN_MULTI_BATCH_GET, SVC_KV, encode_err,
-    validate_batch_get_len,
+    validate_multi_batch_get_req,
   },
   server::KvLocalStore,
 };
@@ -48,35 +48,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<
     req: KvTxnMultiBatchGetReq,
     budget: CallBudget,
   ) -> Result<KvTxnMultiBatchGetResp, KvRpcErr> {
-    if req.wire_ver != KV_WIRE_VERSION {
-      return Err(KvRpcErr::Internal(
-        format!(
-          "unsupported kv wire version {}, expected {}",
-          req.wire_ver, KV_WIRE_VERSION
-        )
-        .into(),
-      ));
-    }
-    let mut total = 0_usize;
-    let small = req.shard_li.len() <= 16;
-    for (i, sub) in req.shard_li.iter().enumerate() {
-      total = total.saturating_add(sub.key_li.len());
-      if small && req.shard_li[..i].iter().any(|p| p.shard_id == sub.shard_id) {
-        return Err(KvRpcErr::Internal(
-          format!("duplicate shard_id {} in multi_batch_get", sub.shard_id).into(),
-        ));
-      }
-    }
-    validate_batch_get_len(total)?;
-    if !small {
-      let mut ids: Vec<u64> = req.shard_li.iter().map(|s| s.shard_id).collect();
-      ids.sort_unstable();
-      if let Some(pair) = ids.windows(2).find(|w| w[0] == w[1]) {
-        return Err(KvRpcErr::Internal(
-          format!("duplicate shard_id {} in multi_batch_get", pair[0]).into(),
-        ));
-      }
-    }
+    validate_multi_batch_get_req(&req)?;
     self.local_hit_cnt.set(self.local_hit_cnt.get() + 1);
     let (wire_ver, read_ms, read_log) = (req.wire_ver, req.read_ms, req.read_log);
     let exec_one = |sub: KvTxnShardBatchGet| async move {

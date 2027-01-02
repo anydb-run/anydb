@@ -13,7 +13,7 @@ use hio_ctrl::SingleFlight;
 use hio_exec::try_spawn_local;
 use hio_sync::Notify;
 use hio_trait::FsExtDriver;
-use ihash::{HashMap, HashMapExt};
+use ihash::HashMap;
 use s3fifo::S3Fifo;
 
 use crate::{
@@ -22,9 +22,11 @@ use crate::{
   region::{DiskCacheErr, DiskCacheResult, RegionCache},
 };
 
+mod flight;
 mod sink;
 mod types;
 
+use flight::{ActiveFlight, FlightActiveGuard, FlightKey, FlightSlot, FlightState, KeyFlightState};
 pub use sink::SinkClock;
 use sink::{WriteQueueState, WriteSink};
 pub use types::{CacheBytes, CacheStats, HybridCfg, HybridLoadErr, PutOutcome};
@@ -59,69 +61,6 @@ impl<D: FsExtDriver, A: AdmissionPicker> Drop for MemVal<D, A> {
     sink.stats.borrow_mut().mem_evicted += 1;
     if self.spill_on_evict {
       sink.enqueue(self.key, self.val.clone(), self.hint);
-    }
-  }
-}
-
-type FlightKey = (BlockKey, u64);
-type FlightSlot = Rc<RefCell<Option<Result<CacheBytes, HybridLoadErr>>>>;
-
-struct ActiveFlight {
-  slot: FlightSlot,
-  invalidated: bool,
-  cache_hint: Option<CacheHint>,
-}
-
-struct KeyFlightState {
-  cur_gen: u64,
-  active_cnt: usize,
-}
-
-struct FlightState {
-  key_flights: HashMap<BlockKey, KeyFlightState>,
-  active_flights: HashMap<FlightKey, ActiveFlight>,
-  next_gen: u64,
-}
-
-impl FlightState {
-  fn new() -> Self {
-    Self {
-      key_flights: HashMap::new(),
-      active_flights: HashMap::new(),
-      next_gen: 0,
-    }
-  }
-
-  fn bump_gen(&mut self, key: BlockKey) {
-    let next = self.next_gen.wrapping_add(1).max(1);
-    if let Some(kf) = self.key_flights.get_mut(&key) {
-      let old_gen = kf.cur_gen;
-      kf.cur_gen = next;
-      self.next_gen = next;
-      if let Some(entry) = self.active_flights.get_mut(&(key, old_gen)) {
-        entry.invalidated = true;
-      }
-    }
-  }
-}
-
-struct FlightActiveGuard<'a> {
-  state: &'a RefCell<FlightState>,
-  flight_key: FlightKey,
-}
-
-impl Drop for FlightActiveGuard<'_> {
-  fn drop(&mut self) {
-    let mut fs = self.state.borrow_mut();
-    fs.active_flights.remove(&self.flight_key);
-    let remove_kf = if let Some(kf) = fs.key_flights.get_mut(&self.flight_key.0) {
-      kf.active_cnt = kf.active_cnt.saturating_sub(1);
-      kf.active_cnt == 0
-    } else {
-      false
-    };
-    if remove_kf {
-      fs.key_flights.remove(&self.flight_key.0);
     }
   }
 }
@@ -215,8 +154,7 @@ impl<D: FsExtDriver, A: AdmissionPicker> HybridCache<D, A> {
     st.req_bytes = st.req_bytes.saturating_add(u64::from(key.block_len));
   }
 
-  /// Increments the `LowBypass` counter for callers managing their own loader.
-  pub fn record_bypass(&self) {
+  fn record_bypass(&self) {
     self.inner.sink.stats.borrow_mut().bypass_cnt += 1;
   }
 
@@ -270,7 +208,15 @@ impl<D: FsExtDriver, A: AdmissionPicker> HybridCache<D, A> {
       return PutOutcome::Reject;
     }
     self.inner.sink.admission.record_access(key);
-    let admitted = if self.inner.write_policy == WritePolicy::WriteThrough {
+    let mem_fits = self.inner.write_policy == WritePolicy::WriteOnEviction
+      && val.len() <= self.inner.mem.borrow().max_byte();
+    let admitted = if !mem_fits {
+      if self.inner.write_policy == WritePolicy::WriteOnEviction
+        && (self.inner.sink.queue.borrow().closed || self.inner.sink.disk.is_all_quarantined())
+      {
+        self.inner.sink.stats.borrow_mut().admit_reject_cnt += 1;
+        return PutOutcome::Reject;
+      }
       if !self.inner.sink.admission.admit(key, val.len(), hint) {
         self.inner.sink.stats.borrow_mut().admit_reject_cnt += 1;
         return PutOutcome::Reject;
@@ -292,8 +238,11 @@ impl<D: FsExtDriver, A: AdmissionPicker> HybridCache<D, A> {
     self.inner.flight_state.borrow_mut().bump_gen(key);
     let raw_key = key.encode();
     self.inner.sink.remove(&raw_key);
-    self.insert_with_policy(key, val, hint, admitted);
-    PutOutcome::Admit
+    if self.insert_with_policy(key, val, hint, admitted) {
+      PutOutcome::Admit
+    } else {
+      PutOutcome::Reject
+    }
   }
 
   fn get_mem_or_queued_bytes(&self, key: BlockKey, hint: CacheHint) -> Option<CacheBytes> {
@@ -388,40 +337,47 @@ impl<D: FsExtDriver, A: AdmissionPicker> HybridCache<D, A> {
     Ok(None)
   }
 
-  fn insert_with_policy(&self, key: BlockKey, val: CacheBytes, hint: CacheHint, admitted: bool) {
-    let enqueue_disk = |v: CacheBytes| {
-      if admitted {
-        self.inner.sink.enqueue_admitted(key.encode(), v);
-      } else {
-        self.inner.sink.enqueue(key, v, hint);
-      }
-    };
+  fn insert_with_policy(
+    &self,
+    key: BlockKey,
+    val: CacheBytes,
+    hint: CacheHint,
+    admitted: bool,
+  ) -> bool {
     match self.inner.write_policy {
       WritePolicy::WriteOnEviction => {
         if val.len() <= self.inner.mem.borrow().max_byte() {
-          self.insert_mem(key, val, hint, false);
+          self.insert_mem(key, val, hint, false)
+        } else if admitted {
+          self.inner.sink.enqueue_admitted(key.encode(), val)
         } else {
-          enqueue_disk(val);
+          self.inner.sink.enqueue(key, val, hint);
+          true
         }
       }
       WritePolicy::WriteThrough => {
-        self.insert_mem(key, val.clone(), hint, true);
-        enqueue_disk(val);
+        let in_mem = self.insert_mem(key, val.clone(), hint, true);
+        let enqueued = if admitted {
+          self.inner.sink.enqueue_admitted(key.encode(), val)
+        } else {
+          self.inner.sink.enqueue(key, val, hint);
+          true
+        };
+        in_mem || enqueued || self.inner.sink.queue.borrow().closed
       }
     }
   }
 
-  /// Inserts loaded `val` into memory/disk according to the configured write policy.
-  pub fn insert_bytes(&self, key: BlockKey, val: CacheBytes, hint: CacheHint) {
+  fn insert_bytes(&self, key: BlockKey, val: CacheBytes, hint: CacheHint) {
     if hint == CacheHint::LowBypass {
       return;
     }
-    self.insert_with_policy(key, val, hint, false);
+    let _ = self.insert_with_policy(key, val, hint, false);
   }
 
   /// Inserts an already-admitted and throttle-checked `val` into memory/disk.
   pub fn insert_admitted_bytes(&self, key: BlockKey, val: CacheBytes, hint: CacheHint) {
-    self.insert_with_policy(key, val, hint, true);
+    let _ = self.insert_with_policy(key, val, hint, true);
   }
 
   /// Atomically invalidates any active flight, disk/queue state, and replaces memory with `val`.
@@ -639,7 +595,7 @@ impl<D: FsExtDriver, A: AdmissionPicker> HybridCache<D, A> {
     self.insert_mem(key, val, hint, from_disk);
   }
 
-  fn insert_mem(&self, key: BlockKey, val: CacheBytes, hint: CacheHint, from_disk: bool) {
+  fn insert_mem(&self, key: BlockKey, val: CacheBytes, hint: CacheHint, from_disk: bool) -> bool {
     debug_assert!(size_of::<MemVal<D, A>>() <= 64);
     self.remove_mem_no_evict(key);
     let weight = val.len();
@@ -661,6 +617,7 @@ impl<D: FsExtDriver, A: AdmissionPicker> HybridCache<D, A> {
       // Bump S3-FIFO frequency immediately so metadata blocks survive Small eviction.
       mem.get(&key);
     }
+    inserted
   }
 }
 
@@ -696,6 +653,7 @@ impl<D: FsExtDriver, A: AdmissionPicker + 'static> HybridCache<D, A> {
         closed: false,
       }),
       notify: Notify::new(),
+      scratch: RefCell::new(None),
       drain_done: Notify::new(),
       max_items: cfg.write_queue_max_items,
       max_bytes: cfg.write_queue_max_bytes,

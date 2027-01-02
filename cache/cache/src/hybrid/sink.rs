@@ -129,6 +129,7 @@ pub(super) struct WriteSink<D: FsExtDriver, A: AdmissionPicker = AlwaysAdmit> {
   pub(super) throttle: Throttle,
   pub(super) stats: RefCell<CacheStats>,
   pub(super) queue: RefCell<WriteQueueState>,
+  pub(super) scratch: RefCell<Option<SinkBatchScratch>>,
   pub(super) notify: Notify,
   pub(super) drain_done: Notify,
   pub(super) max_items: usize,
@@ -161,7 +162,7 @@ struct DrainEntry {
 }
 
 #[derive(Default)]
-struct SinkBatchScratch {
+pub(super) struct SinkBatchScratch {
   batch: Vec<DrainEntry>,
   keys: Vec<[u8; BLOCK_KEY_LEN]>,
   results: Vec<DiskCacheResult<bool>>,
@@ -192,29 +193,6 @@ impl SinkBatchScratch {
       self.requeue_li.shrink_to(SCRATCH_HIGH_WATER_CAP);
     }
   }
-}
-
-thread_local! {
-  static SINK_BATCH_SCRATCH: RefCell<Option<SinkBatchScratch>> = const { RefCell::new(None) };
-}
-
-fn take_sink_scratch() -> SinkBatchScratch {
-  let mut scratch = SINK_BATCH_SCRATCH
-    .with(|slot| slot.borrow_mut().take())
-    .unwrap_or_default();
-  scratch.reset_and_trim();
-  scratch
-}
-
-fn return_sink_scratch(mut scratch: SinkBatchScratch) {
-  scratch.reset_and_trim();
-  let _ = SINK_BATCH_SCRATCH.try_with(|slot| {
-    if let Ok(mut guard) = slot.try_borrow_mut()
-      && guard.is_none()
-    {
-      *guard = Some(scratch);
-    }
-  });
 }
 
 struct DrainGuard<'a, D: FsExtDriver, A: AdmissionPicker> {
@@ -267,7 +245,7 @@ impl<D: FsExtDriver, A: AdmissionPicker> Drop for DrainGuard<'_, D, A> {
       }
       self.sink.drain_done.notify_waiter_li();
     }
-    return_sink_scratch(take(&mut self.scratch));
+    self.sink.return_scratch(take(&mut self.scratch));
   }
 }
 
@@ -275,6 +253,21 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
   #[inline]
   pub(super) fn now_ns(&self) -> u64 {
     self.clock.now_ns()
+  }
+
+  fn take_scratch(&self) -> SinkBatchScratch {
+    let mut scratch = self.scratch.borrow_mut().take().unwrap_or_default();
+    scratch.reset_and_trim();
+    scratch
+  }
+
+  fn return_scratch(&self, mut scratch: SinkBatchScratch) {
+    scratch.reset_and_trim();
+    if let Ok(mut slot) = self.scratch.try_borrow_mut()
+      && slot.is_none()
+    {
+      *slot = Some(scratch);
+    }
   }
 
   fn clear_queued_on_quarantine(&self) {
@@ -303,19 +296,20 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
       self.stats.borrow_mut().write_throttled += 1;
       return;
     }
-    self.enqueue_admitted(raw_key, val);
+    let _ = self.enqueue_admitted(raw_key, val);
   }
 
-  pub(super) fn enqueue_admitted(&self, raw_key: [u8; BLOCK_KEY_LEN], val: CacheBytes) {
+  pub(super) fn enqueue_admitted(&self, raw_key: [u8; BLOCK_KEY_LEN], val: CacheBytes) -> bool {
     if self.disk.is_all_quarantined() {
-      return;
+      return false;
     }
     let mut q = self.queue.borrow_mut();
-    if q.closed
-      || q.pending.contains_key(&raw_key)
-      || q.inflight.get(&raw_key).is_some_and(|e| !e.invalidated)
+    if q.closed {
+      return false;
+    }
+    if q.pending.contains_key(&raw_key) || q.inflight.get(&raw_key).is_some_and(|e| !e.invalidated)
     {
-      return;
+      return true;
     }
     let len = val.len();
     let total_items = q.pending.len().saturating_add(q.inflight.len());
@@ -325,7 +319,7 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
       .saturating_add(len);
     if total_items >= self.max_items || total_bytes > self.max_bytes {
       self.stats.borrow_mut().write_dropped += 1;
-      return;
+      return false;
     }
     q.next_seq = q.next_seq.saturating_add(1);
     let seq = q.next_seq;
@@ -335,6 +329,7 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
     drop(q);
     self.stats.borrow_mut().write_queued += 1;
     self.notify.notify_waiter_li();
+    true
   }
 
   pub(super) fn remove(&self, raw_key: &[u8; BLOCK_KEY_LEN]) -> bool {
@@ -370,13 +365,13 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
       self.clear_queued_on_quarantine();
       return Ok(0);
     }
-    let mut scratch = take_sink_scratch();
+    let mut scratch = self.take_scratch();
     let mut flush_only = false;
     {
       let mut q = self.queue.borrow_mut();
       if q.draining {
         drop(q);
-        return_sink_scratch(scratch);
+        self.return_scratch(scratch);
         return Ok(0);
       }
       while scratch.batch.len() < FLUSH_BATCH_LIMIT
@@ -417,7 +412,7 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
       }
     }
     if scratch.batch.is_empty() {
-      return_sink_scratch(scratch);
+      self.return_scratch(scratch);
       if flush_only {
         if let Err(err) = self.disk.flush().await {
           self.stats.borrow_mut().write_failed += 1;

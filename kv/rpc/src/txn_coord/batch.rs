@@ -11,8 +11,15 @@ use hio_trait::UdpDriver;
 use hlc_clock::{HlcTs, WallClock};
 use ihash::{HashMap, HashMapExt};
 
+pub(super) use super::batch_slots::{
+  BatchKeyGroup, MultiShardSlotLi, apply_batch_shard_pairs, dedup_batch_keys,
+};
 use super::{
   ClusterTxnCoord, INTENT_RESOLVE_MAX_RETRY, IntentLockRef,
+  batch_slots::{
+    InitialBatchResp, apply_multi_shard_ok, batch_internal, expand_batch_slots, fill_batch_slots,
+    mark_batch_slot,
+  },
   read_scan::{
     LATEST, LOCK_BACKOFF_GUARD, LOCK_BACKOFF_POLICY, LOCK_BACKOFF_RETRY_MAX, backoff_key_locked,
   },
@@ -22,21 +29,14 @@ use crate::{
   client::route_err_to_kv,
   proto::{
     KV_WIRE_VERSION, KvTxnBatchGetItem, KvTxnBatchGetLock, KvTxnBatchGetReq, KvTxnMultiBatchGetReq,
-    KvTxnShardBatchGet, MAX_BATCH_GET_KEYS, decode_err,
+    KvTxnShardBatchGet, MAX_BATCH_GET_KEYS, MAX_MULTI_BATCH_GET_SHARDS, decode_err,
   },
   proto_reader::{KvReaderLease, KvTxnBatchGetLeasedReq},
 };
 
 const LINEAR_DEDUP_LIMIT: usize = 16;
 
-fn batch_internal(msg: &'static str) -> KvRpcErr {
-  KvRpcErr::Internal(Box::from(msg))
-}
-
-pub(super) type BatchKeyGroup<'a> = Vec<(usize, &'a [u8])>;
 type BatchLatestGroup<'a> = (RouteTarget, BatchKeyGroup<'a>);
-type InitialBatchResp = Result<(Vec<KvTxnBatchGetItem>, Vec<KvTxnBatchGetLock>), KvRpcErr>;
-type MultiShardSlotLi = Vec<(usize, Option<Vec<u8>>)>;
 
 enum BatchDispatchUnit<'a> {
   Shard {
@@ -50,169 +50,17 @@ enum BatchDispatchUnit<'a> {
   },
 }
 
-/// Deduplicates batch request keys while preserving original slot order.
-pub(super) fn dedup_batch_keys<'a>(key_li: &[&'a [u8]]) -> (Vec<usize>, Vec<&'a [u8]>) {
-  if key_li.len() <= 1 {
-    return (vec![0; key_li.len()], key_li.to_vec());
-  }
-  let mut slot_uid = Vec::with_capacity(key_li.len());
-  let mut unique_key_li = Vec::with_capacity(key_li.len());
-  let mut unique_map =
-    (key_li.len() > LINEAR_DEDUP_LIMIT).then(|| HashMap::with_capacity(key_li.len()));
-  for &key in key_li {
-    let existing = if let Some(map) = &unique_map {
-      map.get(key).copied()
-    } else {
-      unique_key_li.iter().position(|&k| k == key)
-    };
-    if let Some(uid) = existing {
-      slot_uid.push(uid);
-      continue;
-    }
-    let uid = unique_key_li.len();
-    if let Some(map) = &mut unique_map {
-      map.insert(key, uid);
-    }
-    unique_key_li.push(key);
-    slot_uid.push(uid);
-  }
-  (slot_uid, unique_key_li)
-}
-
-/// Expands single-shard unique-key results into original slot order without cloning
-/// values on the last (or sole) occurrence of each unique key.
-pub(super) fn expand_batch_slots(
-  slot_uid: &[usize],
-  unique_val_li: Vec<Option<Vec<u8>>>,
-) -> Result<Vec<Option<Vec<u8>>>, KvRpcErr> {
-  if slot_uid.len() == unique_val_li.len() {
-    return Ok(unique_val_li);
-  }
-  fill_batch_slots(slot_uid, unique_val_li.into_iter().map(Some).collect())
-}
-
-/// Expands unique-key results back into the original request slot order without
-/// cloning values on the last (or sole) occurrence of each unique key.
-pub(super) fn fill_batch_slots(
-  slot_uid: &[usize],
-  mut unique_val_li: Vec<Option<Option<Vec<u8>>>>,
-) -> Result<Vec<Option<Vec<u8>>>, KvRpcErr> {
-  let mut out = Vec::with_capacity(slot_uid.len());
-  if slot_uid.len() == unique_val_li.len() {
-    for &uid in slot_uid {
-      let val = unique_val_li
-        .get_mut(uid)
-        .and_then(Option::take)
-        .ok_or_else(|| batch_internal("batch_get missing result slot"))?;
-      out.push(val);
-    }
-    return Ok(out);
-  }
-  let mut rem_li = vec![0_usize; unique_val_li.len()];
-  for &uid in slot_uid {
-    let cnt = rem_li
-      .get_mut(uid)
-      .ok_or_else(|| batch_internal("batch_get missing result slot"))?;
-    *cnt = cnt.saturating_add(1);
-  }
-  for &uid in slot_uid {
-    let cnt = rem_li
-      .get_mut(uid)
-      .ok_or_else(|| batch_internal("batch_get missing result slot"))?;
-    if *cnt == 0 {
-      return Err(batch_internal("batch_get missing result slot"));
-    }
-    *cnt -= 1;
-    let slot = unique_val_li
-      .get_mut(uid)
-      .ok_or_else(|| batch_internal("batch_get missing result slot"))?;
-    let val = if *cnt == 0 { slot.take() } else { slot.clone() }
-      .ok_or_else(|| batch_internal("batch_get missing result slot"))?;
-    out.push(val);
-  }
-  Ok(out)
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum BatchShardRead {
   Latest {
-    target: RouteTarget,
+    shard: ShardId,
+    target: Option<RouteTarget>,
     read_ts: HlcTs,
   },
   Leased {
     target: RouteTarget,
     lease: KvReaderLease,
   },
-}
-
-fn mark_batch_slot(
-  use_all: bool,
-  pending: &[usize],
-  seen: &mut [bool],
-  raw_idx: u32,
-) -> Result<usize, KvRpcErr> {
-  let slot =
-    usize::try_from(raw_idx).map_err(|_| batch_internal("batch_get response index overflow"))?;
-  let uid = if use_all {
-    if slot >= seen.len() {
-      return Err(batch_internal("batch_get response index out of range"));
-    }
-    slot
-  } else {
-    let Some(&uid) = pending.get(slot) else {
-      return Err(batch_internal("batch_get response index out of range"));
-    };
-    uid
-  };
-  let Some(flag) = seen.get_mut(slot) else {
-    return Err(batch_internal("batch_get response slot out of range"));
-  };
-  if *flag {
-    return Err(batch_internal("batch_get duplicate response slot"));
-  }
-  *flag = true;
-  Ok(uid)
-}
-
-fn apply_batch_shard_pairs(
-  unique_val_li: &mut [Option<Option<Vec<u8>>>],
-  pairs: MultiShardSlotLi,
-) -> Result<(), KvRpcErr> {
-  for (uid, val) in pairs {
-    let Some(slot) = unique_val_li.get_mut(uid) else {
-      return Err(batch_internal("batch_get slot index out of range"));
-    };
-    if slot.is_some() {
-      return Err(batch_internal("batch_get duplicate slot result"));
-    }
-    *slot = Some(val);
-  }
-  Ok(())
-}
-
-fn apply_multi_shard_ok(
-  key_group: &BatchKeyGroup<'_>,
-  item_li: Vec<KvTxnBatchGetItem>,
-) -> Result<MultiShardSlotLi, KvRpcErr> {
-  if item_li.len() != key_group.len() {
-    return Err(batch_internal("batch_get response slot count mismatch"));
-  }
-  let mut out = vec![None; key_group.len()];
-  for item in item_li {
-    let slot =
-      usize::try_from(item.idx).map_err(|_| batch_internal("batch_get response index overflow"))?;
-    let Some(dst) = out.get_mut(slot) else {
-      return Err(batch_internal("batch_get response index out of range"));
-    };
-    if dst.is_some() {
-      return Err(batch_internal("batch_get duplicate response slot"));
-    }
-    *dst = Some((key_group[slot].0, item.found.then_some(item.val)));
-  }
-  out
-    .into_iter()
-    .map(|slot| slot.ok_or_else(|| batch_internal("batch_get response missing slot")))
-    .collect()
 }
 
 impl<
@@ -242,7 +90,11 @@ impl<
         .client
         .route_key(key_li[0], now_ms)
         .map_err(route_err_to_kv)?;
-      let mode = BatchShardRead::Latest { target, read_ts };
+      let mode = BatchShardRead::Latest {
+        shard: target.shard,
+        target: Some(target),
+        read_ts,
+      };
       return self.run_batch_group(&mode, key_li, budget, now_ms).await;
     }
 
@@ -301,7 +153,11 @@ impl<
       let Some(target) = first_target else {
         return Ok(Vec::new());
       };
-      let mode = BatchShardRead::Latest { target, read_ts };
+      let mode = BatchShardRead::Latest {
+        shard: target.shard,
+        target: Some(target),
+        read_ts,
+      };
       let vals = self
         .run_batch_group(&mode, &unique_keys, budget, now_ms)
         .await?;
@@ -330,22 +186,21 @@ impl<
       .await
   }
 
-  async fn run_batch_shard_latest(
+  pub(super) async fn run_batch_shard_pairs(
     &self,
-    target: RouteTarget,
+    mode: &BatchShardRead,
     key_group: BatchKeyGroup<'_>,
-    ctx: (HlcTs, CallBudget, u64),
+    budget: CallBudget,
+    now_ms: u64,
     initial: Option<InitialBatchResp>,
   ) -> Result<MultiShardSlotLi, KvRpcErr> {
-    let (read_ts, budget, now_ms) = ctx;
     let keys: Vec<&[u8]> = key_group.iter().map(|&(_, key)| key).collect();
-    let mode = BatchShardRead::Latest { target, read_ts };
     let vals = if let Some(first) = initial {
       self
-        .run_batch_group_chunk_with_initial(&mode, &keys, budget, now_ms, Some(first))
+        .run_batch_group_chunk_with_initial(mode, &keys, budget, now_ms, Some(first))
         .await?
     } else {
-      self.run_batch_group(&mode, &keys, budget, now_ms).await?
+      self.run_batch_group(mode, &keys, budget, now_ms).await?
     };
     if vals.len() != key_group.len() {
       return Err(batch_internal("batch_get shard result count mismatch"));
@@ -357,6 +212,25 @@ impl<
         .map(|((uid, _), val)| (uid, val))
         .collect(),
     )
+  }
+
+  async fn run_batch_shard_latest(
+    &self,
+    shard: ShardId,
+    target: Option<RouteTarget>,
+    key_group: BatchKeyGroup<'_>,
+    ctx: (HlcTs, CallBudget, u64),
+    initial: Option<InitialBatchResp>,
+  ) -> Result<MultiShardSlotLi, KvRpcErr> {
+    let (read_ts, budget, now_ms) = ctx;
+    let mode = BatchShardRead::Latest {
+      shard,
+      target,
+      read_ts,
+    };
+    self
+      .run_batch_shard_pairs(&mode, key_group, budget, now_ms, initial)
+      .await
   }
 
   fn build_dispatch_units<'a>(
@@ -405,7 +279,10 @@ impl<
         if klen == 0 {
           continue;
         }
-        if !cur_shards.is_empty() && cur_keys.saturating_add(klen) > MAX_BATCH_GET_KEYS {
+        if !cur_shards.is_empty()
+          && (cur_shards.len() >= MAX_MULTI_BATCH_GET_SHARDS
+            || cur_keys.saturating_add(klen) > MAX_BATCH_GET_KEYS)
+        {
           flush(&mut units, mem::take(&mut cur_shards));
           cur_keys = 0;
         }
@@ -424,7 +301,10 @@ impl<
   ) -> Result<MultiShardSlotLi, KvRpcErr> {
     match unit {
       BatchDispatchUnit::Shard { target, key_group } => {
-        debug_cold_pin(|| self.run_batch_shard_latest(target, key_group, ctx, None)).await
+        debug_cold_pin(|| {
+          self.run_batch_shard_latest(target.shard, Some(target), key_group, ctx, None)
+        })
+        .await
       }
       BatchDispatchUnit::MultiOwner {
         owner,
@@ -465,14 +345,17 @@ impl<
     {
       Ok(resp) => resp,
       Err(KvRpcErr::Timeout) if budget.is_expired() => return Err(KvRpcErr::Timeout),
-      Err(_) => {
+      Err(
+        KvRpcErr::Unavailable(_)
+        | KvRpcErr::Timeout
+        | KvRpcErr::StaleEpoch { .. }
+        | KvRpcErr::NotHeld(_)
+        | KvRpcErr::NotOwner { .. },
+      ) => {
         self.client.invalidate_shard_routes(owner_shards);
         let res_li = join_all(shards.into_iter().map(|(target, key_group)| {
-          let fresh = self
-            .client
-            .route_shard(target.shard, now_ms)
-            .unwrap_or(target);
-          self.run_batch_shard_latest(fresh, key_group, ctx, None)
+          let fresh = self.client.route_shard(target.shard, now_ms).ok();
+          self.run_batch_shard_latest(target.shard, fresh, key_group, ctx, None)
         }))
         .await;
         return res_li.into_iter().try_fold(Vec::new(), |mut acc, r| {
@@ -480,6 +363,7 @@ impl<
           Ok(acc)
         });
       }
+      Err(err) => return Err(err),
     };
     if resp.shard_li.len() != shards.len() {
       return Err(batch_internal("multi_batch_get shard count mismatch"));
@@ -494,13 +378,24 @@ impl<
     }
 
     let mut out = Vec::new();
-    let mut pending: Vec<(RouteTarget, BatchKeyGroup<'_>, Option<InitialBatchResp>)> = Vec::new();
+    type PendingShard<'a> = (
+      ShardId,
+      Option<RouteTarget>,
+      BatchKeyGroup<'a>,
+      Option<InitialBatchResp>,
+    );
+    let mut pending: Vec<PendingShard<'_>> = Vec::new();
     for ((target, key_group), sub) in shards.into_iter().zip(resp.shard_li) {
       if sub.err_code == 0 {
         if sub.lock_li.is_empty() {
           out.extend(apply_multi_shard_ok(&key_group, sub.item_li)?);
         } else {
-          pending.push((target, key_group, Some(Ok((sub.item_li, sub.lock_li)))));
+          pending.push((
+            target.shard,
+            Some(target),
+            key_group,
+            Some(Ok((sub.item_li, sub.lock_li))),
+          ));
         }
         continue;
       }
@@ -513,14 +408,25 @@ impl<
           if err_shard != target.shard {
             self.client.invalidate_shard_route(err_shard);
           }
-          let fresh = self
-            .client
-            .route_shard(target.shard, now_ms)
-            .unwrap_or(target);
-          pending.push((fresh, key_group, None));
+          let fresh = self.client.route_shard(target.shard, now_ms).ok();
+          pending.push((target.shard, fresh, key_group, None));
         }
-        KvRpcErr::KeyLocked => pending.push((target, key_group, Some(Err(KvRpcErr::KeyLocked)))),
-        KvRpcErr::Unavailable(_) => pending.push((target, key_group, None)),
+        KvRpcErr::NotOwner { .. } => {
+          self.client.invalidate_shard_route(target.shard);
+          let fresh = self.client.route_shard(target.shard, now_ms).ok();
+          pending.push((target.shard, fresh, key_group, None));
+        }
+        KvRpcErr::KeyLocked => {
+          pending.push((
+            target.shard,
+            Some(target),
+            key_group,
+            Some(Err(KvRpcErr::KeyLocked)),
+          ));
+        }
+        KvRpcErr::Unavailable(_) => {
+          pending.push((target.shard, Some(target), key_group, None));
+        }
         err => return Err(err),
       }
     }
@@ -528,7 +434,7 @@ impl<
       let res_li = join_all(
         pending
           .into_iter()
-          .map(|(t, g, init)| self.run_batch_shard_latest(t, g, ctx, init)),
+          .map(|(shard, t, g, init)| self.run_batch_shard_latest(shard, t, g, ctx, init)),
       )
       .await;
       for res in res_li {
@@ -745,18 +651,22 @@ impl<
     now_ms: u64,
   ) -> Result<(Vec<KvTxnBatchGetItem>, Vec<KvTxnBatchGetLock>), KvRpcErr> {
     match *mode {
-      BatchShardRead::Latest { target, read_ts } => {
+      BatchShardRead::Latest {
+        shard,
+        target,
+        read_ts,
+      } => {
         let req = KvTxnBatchGetReq {
           wire_ver: KV_WIRE_VERSION,
-          shard_id: target.shard.0,
-          epoch: target.shard_epoch.map(|epoch| epoch.0),
+          shard_id: shard.0,
+          epoch: target.and_then(|t| t.shard_epoch).map(|epoch| epoch.0),
           read_ms: read_ts.physical_ms,
           read_log: read_ts.logical,
           key_li,
         };
         let resp = self
           .client
-          .txn_batch_get_shard_with_budget(target, req, budget, now_ms)
+          .txn_batch_get_shard_retry_with_budget(shard, target, req, budget, now_ms)
           .await?;
         Ok((resp.item_li, resp.lock_li))
       }

@@ -2,305 +2,35 @@
 
 #[path = "support/net.rs"]
 mod net;
+#[path = "support/wave2_in_batch.rs"]
+mod support;
 
 use core::{
   cell::{Cell, RefCell},
   time::Duration,
 };
-use std::{collections::BTreeMap, error::Error, net::SocketAddr, rc::Rc};
+use std::{error::Error, net::SocketAddr, rc::Rc};
 
 use anydb_cluster_route::ClusterRouter;
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoView, single_endpoint_set};
 use anydb_kv_rpc::{
-  ClusterTxnCoord, ERR_SNAPSHOT_TOO_OLD, KV_WIRE_VERSION, KvLocalStore, KvPollCdcReq,
-  KvPollCdcResp, KvRpcClient, KvRpcErr, KvRpcServer, KvScanItem, KvScanReq, KvTxnAbortReq,
-  KvTxnBatchGetItem, KvTxnBatchGetLock, KvTxnBatchGetReq, KvTxnBatchGetResp, KvTxnCommitReq,
-  KvTxnCommitResp, KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp,
-  KvTxnLockReq, KvTxnLockResp, KvTxnPrepareReq, KvTxnPrepareResp, KvTxnScanReq, KvTxnScanResp,
-  KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, SVC_KV, TXN_GET_OK,
-  TXN_SCAN_OK, TXN_STATUS_COMMITTED, decode_err,
+  ClusterTxnCoord, ERR_INTERNAL, ERR_SNAPSHOT_TOO_OLD, KV_WIRE_VERSION, KvRpcClient, KvRpcErr,
+  KvRpcServer, MAX_BATCH_GET_KEYS, SVC_KV, decode_err,
 };
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{COLOCATION_KEY_TAG, DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId};
 use hio::{JoinHandle, PlatDriver, current_net_core, spawn_local};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::{RpcClient, RpcErr};
-use hlc_clock::{HlcClock, HlcTs, WallClock};
+use hlc_clock::{HlcClock, HlcTs};
 use net::loopback;
-
-#[derive(Clone)]
-struct SharedWallClock(Rc<Cell<u64>>);
-
-impl WallClock for SharedWallClock {
-  fn now_ms(&self) -> u64 {
-    self.0.get()
-  }
-}
+use support::{
+  ShardFault, SharedWallClock, SpyNodeStore, WireMultiBatchGetReq, WireMultiBatchGetResp,
+  WireShardBatchGet,
+};
 
 const M_TXN_MULTI_BATCH_GET: u32 = 28;
 const LATEST: HlcTs = HlcTs::new(u64::MAX, u32::MAX);
-
-#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
-struct WireShardBatchGet {
-  shard_id: u64,
-  epoch: Option<u64>,
-  key_li: Vec<Vec<u8>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
-struct WireMultiBatchGetReq {
-  wire_ver: u16,
-  read_ms: u64,
-  read_log: u32,
-  shard_li: Vec<WireShardBatchGet>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
-struct WireShardBatchGetResp {
-  shard_id: u64,
-  err_code: u16,
-  err_msg: String,
-  item_li: Vec<KvTxnBatchGetItem>,
-  lock_li: Vec<KvTxnBatchGetLock>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
-struct WireMultiBatchGetResp {
-  shard_li: Vec<WireShardBatchGetResp>,
-}
-
-enum ShardFault {
-  StickyErr(KvRpcErr),
-  OneShotErr(KvRpcErr),
-  LockFirstKey { txn_id: u64, primary_key: Vec<u8> },
-}
-
-#[derive(Clone)]
-struct BatchCall {
-  shard: ShardId,
-  keys: Vec<Vec<u8>>,
-  ts: (u64, u32),
-}
-
-#[derive(Default)]
-struct SpyState {
-  data: BTreeMap<ShardId, BTreeMap<Vec<u8>, Vec<u8>>>,
-  batch_calls: Vec<BatchCall>,
-  faults: BTreeMap<ShardId, ShardFault>,
-  unlocked_keys: Vec<(ShardId, Vec<Vec<u8>>)>,
-}
-
-#[derive(Clone, Default)]
-struct SpyNodeStore(Rc<RefCell<SpyState>>);
-
-impl SpyNodeStore {
-  fn seed(&self, shard: ShardId, key: &[u8], val: &[u8]) {
-    self
-      .0
-      .borrow_mut()
-      .data
-      .entry(shard)
-      .or_default()
-      .insert(key.to_vec(), val.to_vec());
-  }
-
-  fn set_fault(&self, shard: ShardId, fault: ShardFault) {
-    self.0.borrow_mut().faults.insert(shard, fault);
-  }
-
-  fn calls_for(&self, shard: ShardId) -> Vec<BatchCall> {
-    self
-      .0
-      .borrow()
-      .batch_calls
-      .iter()
-      .filter(|call| call.shard == shard)
-      .cloned()
-      .collect()
-  }
-
-  fn reset_calls(&self) {
-    let mut st = self.0.borrow_mut();
-    st.batch_calls.clear();
-    st.unlocked_keys.clear();
-  }
-}
-
-macro_rules! spy_stub_methods {
-  ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => $body:expr);+ $(;)?) => {$(
-    async fn $name(&self, $($arg: $ty),*) -> Result<$ret, KvRpcErr> { $body }
-  )+};
-}
-
-impl KvLocalStore for SpyNodeStore {
-  spy_stub_methods!(
-    get(_shard: ShardId, _epoch: Option<Epoch>, _key: &[u8]) -> Option<Vec<u8>> => Ok(None);
-    delete(_shard: ShardId, _epoch: Option<Epoch>, _key: Vec<u8>) -> () => Ok(());
-    scan(_shard: ShardId, _epoch: Option<Epoch>, _req: &KvScanReq) -> Vec<KvScanItem> => Ok(Vec::new());
-    txn_prepare(_s: ShardId, _e: Option<Epoch>, r: KvTxnPrepareReq) -> KvTxnPrepareResp =>
-      Ok(KvTxnPrepareResp { observed_ms: r.start_ms, observed_log: r.start_log });
-    txn_commit(_s: ShardId, _e: Option<Epoch>, r: KvTxnCommitReq) -> KvTxnCommitResp =>
-      Ok(KvTxnCommitResp { commit_ms: r.commit_ms, commit_log: r.commit_log });
-    txn_abort(_s: ShardId, _e: Option<Epoch>, _r: KvTxnAbortReq) -> () => Ok(());
-    txn_single_commit(_s: ShardId, _e: Option<Epoch>, _r: KvTxnPrepareReq, ts: HlcTs) -> KvTxnCommitResp =>
-      Ok(KvTxnCommitResp { commit_ms: ts.physical_ms, commit_log: ts.logical });
-    txn_lock(_s: ShardId, _e: Option<Epoch>, _r: KvTxnLockReq, _d: Option<DeadlineMs>) -> KvTxnLockResp =>
-      Ok(KvTxnLockResp { lock_ms: 1, lock_log: 0 });
-    txn_unlock_pess(_s: ShardId, _e: Option<Epoch>, _r: KvTxnUnlockPessReq) -> () => Ok(());
-    txn_delete_range(_s: ShardId, _e: Option<Epoch>, _r: KvTxnDeleteRangeReq) -> KvTxnDeleteRangeResp =>
-      Ok(KvTxnDeleteRangeResp { deleted: 0 });
-    poll_cdc(_s: ShardId, _e: Option<Epoch>, _r: KvPollCdcReq) -> KvPollCdcResp =>
-      Ok(KvPollCdcResp {
-        event_li: Vec::new(), next_ms: 0, next_log: 0, next_seq: 0,
-        has_more: false, resolved_ms: 0, resolved_log: 0,
-      });
-  );
-
-  async fn put(
-    &self,
-    shard: ShardId,
-    _epoch: Option<Epoch>,
-    key: Vec<u8>,
-    val: Vec<u8>,
-  ) -> Result<(), KvRpcErr> {
-    self.seed(shard, &key, &val);
-    Ok(())
-  }
-
-  async fn txn_status(
-    &self,
-    _shard: ShardId,
-    _epoch: Option<Epoch>,
-    _req: KvTxnStatusReq,
-  ) -> Result<KvTxnStatusResp, KvRpcErr> {
-    Ok(KvTxnStatusResp {
-      status: TXN_STATUS_COMMITTED,
-      commit_ms: 50,
-      commit_log: 0,
-      expire_ms: 0,
-      hlc_now_ms: 100,
-      primary_key: Vec::new(),
-    })
-  }
-
-  async fn txn_unlock(
-    &self,
-    shard: ShardId,
-    _epoch: Option<Epoch>,
-    req: KvTxnUnlockReq,
-  ) -> Result<(), KvRpcErr> {
-    self.0.borrow_mut().unlocked_keys.push((shard, req.key_li));
-    Ok(())
-  }
-
-  async fn txn_get(
-    &self,
-    _shard: ShardId,
-    _epoch: Option<Epoch>,
-    _req: KvTxnGetReq,
-  ) -> Result<KvTxnGetResp, KvRpcErr> {
-    Ok(KvTxnGetResp {
-      state: TXN_GET_OK,
-      found: false,
-      val: Vec::new(),
-      ver_ms: 0,
-      ver_log: 0,
-      lock_txn_id: 0,
-      lock_start_ms: 0,
-      lock_start_log: 0,
-      lock_primary: Vec::new(),
-      lock_expire_ms: 0,
-    })
-  }
-
-  async fn txn_scan(
-    &self,
-    _shard: ShardId,
-    _epoch: Option<Epoch>,
-    _req: KvTxnScanReq,
-  ) -> Result<KvTxnScanResp, KvRpcErr> {
-    Ok(KvTxnScanResp {
-      state: TXN_SCAN_OK,
-      item_li: Vec::new(),
-      has_more: false,
-      lock_key: Vec::new(),
-      lock_txn_id: 0,
-      lock_start_ms: 0,
-      lock_start_log: 0,
-      lock_primary: Vec::new(),
-      lock_expire_ms: 0,
-    })
-  }
-
-  async fn txn_batch_get(
-    &self,
-    shard: ShardId,
-    _epoch: Option<Epoch>,
-    req: KvTxnBatchGetReq,
-  ) -> Result<KvTxnBatchGetResp, KvRpcErr> {
-    let mut st = self.0.borrow_mut();
-    st.batch_calls.push(BatchCall {
-      shard,
-      keys: req.key_li.clone(),
-      ts: (req.read_ms, req.read_log),
-    });
-    if let Some(fault) = st.faults.remove(&shard) {
-      match fault {
-        ShardFault::StickyErr(err) => {
-          st.faults.insert(shard, ShardFault::StickyErr(err.clone()));
-          return Err(err);
-        }
-        ShardFault::OneShotErr(err) => return Err(err),
-        ShardFault::LockFirstKey {
-          txn_id,
-          primary_key,
-        } => {
-          let (mut item_li, mut lock_li) = (Vec::new(), Vec::new());
-          for (idx, key) in req.key_li.iter().enumerate() {
-            let slot = u32::try_from(idx).map_err(|_| KvRpcErr::Internal("idx overflow".into()))?;
-            if idx == 0 {
-              lock_li.push(KvTxnBatchGetLock {
-                idx: slot,
-                key: key.clone(),
-                txn_id,
-                start_ms: 10,
-                start_log: 0,
-                primary_key: primary_key.clone(),
-                expire_ms: 9_999,
-              });
-            } else {
-              let val = st.data.get(&shard).and_then(|m| m.get(key).cloned());
-              item_li.push(KvTxnBatchGetItem {
-                idx: slot,
-                found: val.is_some(),
-                val: val.unwrap_or_default(),
-                ver_ms: 1,
-                ver_log: 0,
-              });
-            }
-          }
-          return Ok(KvTxnBatchGetResp { item_li, lock_li });
-        }
-      }
-    }
-    let mut item_li = Vec::with_capacity(req.key_li.len());
-    for (idx, key) in req.key_li.iter().enumerate() {
-      let slot = u32::try_from(idx).map_err(|_| KvRpcErr::Internal("idx overflow".into()))?;
-      let val = st.data.get(&shard).and_then(|m| m.get(key).cloned());
-      item_li.push(KvTxnBatchGetItem {
-        idx: slot,
-        found: val.is_some(),
-        val: val.unwrap_or_default(),
-        ver_ms: 1,
-        ver_log: 0,
-      });
-    }
-    Ok(KvTxnBatchGetResp {
-      item_li,
-      lock_li: Vec::new(),
-    })
-  }
-}
 
 struct ClusterRig {
   now: Rc<Cell<u64>>,
@@ -487,33 +217,66 @@ async fn wave2_multi_batch_server_validates_wire_bounds_dup_and_shard_err()
     key_li,
   };
 
+  let assert_err = |wire_ver, shard_li, expected: KvRpcErr| {
+    let cli = &raw_cli;
+    async move {
+      let req = WireMultiBatchGetReq {
+        wire_ver,
+        read_ms: 100,
+        read_log: 0,
+        shard_li,
+      };
+      match cli
+        .unary::<_, WireMultiBatchGetResp>(SVC_KV, M_TXN_MULTI_BATCH_GET, &req, None)
+        .await
+        .expect_err("expected rpc status error")
+      {
+        RpcErr::Status { code, msg } => {
+          assert_eq!(code, ERR_INTERNAL);
+          assert_eq!(decode_err(code, &msg), expected);
+        }
+        other => panic!("unexpected rpc error: {other:?}"),
+      }
+    }
+  };
+
   // 1. Wire version mismatch rejected.
-  let bad_ver = call_multi(KV_WIRE_VERSION + 1, vec![]).await;
-  assert!(matches!(bad_ver, Err(RpcErr::Status { .. })));
+  assert_err(
+    KV_WIRE_VERSION + 1,
+    vec![],
+    KvRpcErr::Internal(
+      format!(
+        "unsupported kv wire version {}, expected {KV_WIRE_VERSION}",
+        KV_WIRE_VERSION + 1
+      )
+      .into(),
+    ),
+  )
+  .await;
 
   // 2. Total keys > MAX_BATCH_GET_KEYS rejected.
-  let over_limit = call_multi(
+  assert_err(
     KV_WIRE_VERSION,
     vec![
       mk_sub(1, vec![b"a".to_vec(); 2049]),
       mk_sub(2, vec![b"b".to_vec(); 2048]),
     ],
+    KvRpcErr::Internal(
+      format!("batch_get key count 4097 exceeds limit {MAX_BATCH_GET_KEYS}").into(),
+    ),
   )
   .await;
-  assert!(matches!(over_limit, Err(RpcErr::Status { msg, .. }) if msg.contains("exceeds limit")));
 
   // 3. Duplicate shard_id rejected.
-  let dup_shard = call_multi(
+  assert_err(
     KV_WIRE_VERSION,
     vec![
       mk_sub(1, vec![b"k1".to_vec()]),
       mk_sub(1, vec![b"k2".to_vec()]),
     ],
+    KvRpcErr::Internal("duplicate shard_id 1 in multi_batch_get".into()),
   )
   .await;
-  assert!(
-    matches!(dup_shard, Err(RpcErr::Status { msg, .. }) if msg.contains("duplicate shard_id"))
-  );
 
   // 4. Single-shard SnapshotTooOld stays isolated inside shard_li[1] without failing shard_li[0].
   let resp = call_multi(

@@ -12,6 +12,7 @@ use ihash::{HashSet, HashSetExt};
 use crate::{
   error::{LsmErr, LsmResult},
   keys::compare_domain_keys,
+  point_cands::PointCands,
   scan::{PrefixScanReq, sst_overlaps},
 };
 
@@ -567,8 +568,8 @@ impl LevelView {
   /// L0 (newest -> oldest), followed by L1, L2, ... via O(log M) binary search when disjoint.
   ///
   /// Returns the number of L0 candidates placed at the front of `out`.
-  pub(crate) fn point_candidates<'a>(&'a self, key: &[u8], out: &mut Vec<&'a SstMeta>) -> usize {
-    out.clear();
+  pub(crate) fn point_candidates<'a>(&'a self, key: &[u8]) -> (usize, PointCands<'a>) {
+    let mut out = PointCands::new();
     let domain = self.domain;
     for meta in self.l0_li.iter() {
       if compare_domain_keys(domain, key, &meta.min_key) != Ordering::Less
@@ -599,10 +600,10 @@ impl LevelView {
             out.push(meta.as_ref());
           }
         }
-        out[base..].sort_by_key(|a| Reverse(a.sst_id));
+        out.sort_tail_desc_by_id(base);
       }
     }
-    l0_cnt
+    (l0_cnt, out)
   }
 
   /// Collects SST candidates overlapping `[eff_start, eff_end)` in strict read priority order.

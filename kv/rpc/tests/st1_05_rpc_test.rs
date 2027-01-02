@@ -1,24 +1,16 @@
 //! ST1_05 read reservation, snapshot isolation, handover, and pagination over QUIC RPC nodes.
 
-use core::cell::Cell;
-use std::{collections::BTreeMap, fs, net::SocketAddr, path::PathBuf, rc::Rc, time::Duration};
+use std::{collections::BTreeMap, rc::Rc};
 
-use anydb_cache_hybrid::HybridCache;
-use anydb_cluster_route::ClusterRouter;
-use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoDelta, TopoView, single_endpoint_set};
 use anydb_kv_rpc::{
-  ClusterTxnCoord, KvRpcClient, KvRpcErr, KvRpcServer, KvTxnAbortReq, KvTxnCommitReq,
-  KvTxnPrepareItem, KvTxnPrepareReq, ShardKvStore, TxnCommitCtx,
+  KvRpcErr, KvTxnAbortReq, KvTxnCommitReq, KvTxnPrepareItem, KvTxnPrepareReq, TxnCommitCtx,
 };
-use anydb_kv_shard::{READ_RESERVE_MS, ShardLeaseClient, ShardMgr};
+use anydb_kv_shard::READ_RESERVE_MS;
 use anydb_kv_txn::scan_intents_in_range;
-use anydb_mock_cluster::MemConsensusCluster;
-use anydb_mock_obj::MemObjStore;
-use anydb_spi_cluster::{LeaseSpi, NodeRoleMask};
+use anydb_spi_cluster::LeaseSpi;
 use anydb_spi_kv::{KeyRange, KvPair, ShardFence, WriteCond, WriteItem, WriteOp};
-use anydb_spi_type::{DeadlineMs, Epoch, NetClass, NodeId, PlaneMask, ShardId};
-use hio::{JoinHandle, PlatDriver, current_net_core, debug_cold_pin, spawn_local};
-use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
+use anydb_spi_type::{NodeId, ShardId};
+use hio::debug_cold_pin;
 use hio_rpc::RpcClient;
 use hlc_clock::{HlcClock, HlcErr, HlcTs};
 
@@ -32,67 +24,13 @@ mod net;
 mod roster;
 #[path = "support/shard.rs"]
 mod shard;
+#[path = "support/st1_05.rs"]
+mod st1_05;
 
-use cluster::{AutoPumpDriver, SharedWallClock};
-use dir::next_test_dir;
-use net::loopback;
-use roster::install_test_roster;
-use shard::make_shard_mgr;
-
-const BUDGET: Duration = Duration::from_secs(3);
-const NOW_MS: u64 = 10_000;
-
-type Store = ShardKvStore<MemObjStore, PlatDriver, SharedWallClock>;
-type Coord = ClusterTxnCoord<PlatDriver, Store, SharedWallClock>;
-type Client = Rc<KvRpcClient<PlatDriver, Store>>;
-type Lease = ShardLeaseClient<MemObjStore, PlatDriver, HybridCache<PlatDriver>, AutoPumpDriver>;
-type Endpoint = PlainEndpoint<PlatDriver>;
-
-fn at(ms: u64) -> HlcTs {
-  HlcTs::new(ms, 0)
-}
-
-fn clock_at(ms: u64) -> Rc<HlcClock<SharedWallClock>> {
-  Rc::new(HlcClock::new(SharedWallClock(Rc::new(Cell::new(ms))), 500).unwrap())
-}
-
-fn bind_ep(route_id: u8) -> Endpoint {
-  let cfg = PlainCfg::new(DcidRoute::new(0, route_id))
-    .with_mode(PlainMode::Crc32c)
-    .with_max_streams_bidi(100_000);
-  PlainEndpoint::bind(current_net_core(), loopback(), cfg).unwrap()
-}
-
-fn member_topo() -> TopoView {
-  let mut topo = TopoView::default();
-  for id in [NodeId(1), NodeId(2), NodeId(3)] {
-    let ep = single_endpoint_set(loopback(), NetClass::Private, PlaneMask::ALL).unwrap();
-    topo
-      .join_member(id, 1, ep, NodeRoleMask::DATA, DeadlineMs(id.0))
-      .unwrap();
-    topo
-      .activate_member(id, 1, NodeRoleMask::DATA, DeadlineMs(id.0 + 10))
-      .unwrap();
-  }
-  topo
-}
-
-fn set_owner(topo: &mut TopoView, shard: ShardId, owner: NodeId, epoch: Epoch) -> TopoDelta {
-  let ver = topo.ver();
-  let cfg = OwnerOverride {
-    owner,
-    epoch,
-    expire_ms: None,
-    reason: OverrideReason::Failover,
-  };
-  topo.set_shard_override_at_ver(shard, cfg, ver).unwrap()
-}
-
-struct Env {
-  dir: PathBuf,
-  obj: MemObjStore,
-  witness: MemConsensusCluster,
-}
+use cluster::SharedWallClock;
+use st1_05::{
+  Client, Coord, Env, NOW_MS, Node, acquire_and_roster, at, clock_at, set_owner, two_node_cluster,
+};
 
 fn put_op(val: &[u8]) -> WriteOp {
   WriteOp::Put(val.to_vec())
@@ -125,17 +63,6 @@ async fn coord_commit(coord: &Coord, ctx: TxnCommitCtx) -> Result<HlcTs, KvRpcEr
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
-async fn acquire_and_roster(
-  node: &mut Node,
-  shard: ShardId,
-  members: &[u64],
-) -> anydb_spi_cluster::LeaseGrant {
-  let grant = debug_cold_pin(|| node.lease.acquire(shard)).await.unwrap();
-  debug_cold_pin(|| install_test_roster(&node.mgr, shard, grant.epoch, members)).await;
-  grant
-}
-
-#[cfg_attr(debug_assertions, inline(never))]
 async fn assert_no_intents(node: &Node) {
   let eng = node.mgr.engine_live(ShardId(1)).unwrap();
   let intents = debug_cold_pin(|| scan_intents_in_range(&eng, b"", b""))
@@ -158,95 +85,6 @@ async fn assert_client_scan(client: &Client, start: &[u8], expected: &[u8]) {
     .unwrap();
   assert!(items.len() == 1 && items[0].key == start && items[0].val == expected);
 }
-
-impl Env {
-  async fn spawn(&self, id: NodeId, clock_ms: u64) -> Node {
-    debug_cold_pin(move || async move {
-      let now = Rc::new(Cell::new(clock_ms));
-      let mgr = make_shard_mgr(&self.dir, id.0, self.obj.clone(), Rc::clone(&now)).await;
-      let drv = AutoPumpDriver {
-        inner: self.witness.driver(id).unwrap(),
-        cluster: self.witness.clone(),
-      };
-      let lease = ShardLeaseClient::new(Rc::clone(&mgr), drv);
-      let store = ShardKvStore::with_clock(Rc::clone(&mgr), clock_at(clock_ms), Rc::clone(&now));
-      let ep = bind_ep(id.0 as u8);
-      let addr = ep.local_addr().unwrap();
-      let srv = KvRpcServer::new(ep, store.clone());
-      let task = spawn_local(debug_cold_pin(|| async move {
-        let _ = srv.serve().await;
-      }));
-      Node {
-        mgr,
-        lease,
-        store,
-        addr,
-        task: Some(task),
-        now,
-      }
-    })
-    .await
-  }
-}
-
-impl Drop for Env {
-  fn drop(&mut self) {
-    let _ = fs::remove_dir_all(&self.dir);
-  }
-}
-
-struct Node {
-  mgr: Rc<ShardMgr<MemObjStore, PlatDriver>>,
-  lease: Lease,
-  store: Store,
-  addr: SocketAddr,
-  task: Option<JoinHandle<()>>,
-  now: Rc<Cell<u64>>,
-}
-
-impl Node {
-  fn coord(&self, client: &Client, hlc: &Rc<HlcClock<SharedWallClock>>) -> Coord {
-    ClusterTxnCoord::new(Rc::clone(client), Rc::clone(hlc), Rc::clone(&self.now))
-  }
-}
-
-impl Drop for Node {
-  fn drop(&mut self) {
-    if let Some(task) = self.task.take() {
-      task.abort();
-    }
-  }
-}
-
-async fn two_node_cluster(
-  tag: &str,
-  n1_ms: u64,
-  n2_ms: u64,
-) -> (Env, Node, Node, TopoView, LeaseGrantPair, Client, Endpoint) {
-  debug_cold_pin(move || async move {
-    let env = Env {
-      dir: next_test_dir(tag),
-      obj: MemObjStore::new(),
-      witness: MemConsensusCluster::new(&[NodeId(1), NodeId(2), NodeId(3)]),
-    };
-    let mut n1 = env.spawn(NodeId(1), n1_ms).await;
-    let mut n2 = env.spawn(NodeId(2), n2_ms).await;
-    let g1 = acquire_and_roster(&mut n1, ShardId(0), &[1]).await;
-    let g2 = acquire_and_roster(&mut n2, ShardId(1), &[1]).await;
-    let mut topo = member_topo();
-    set_owner(&mut topo, ShardId(0), NodeId(1), g1.epoch);
-    set_owner(&mut topo, ShardId(1), NodeId(2), g2.epoch);
-    let router = ClusterRouter::new(NodeId(1), 2, topo.clone()).unwrap();
-    let client = Rc::new(KvRpcClient::new(router, n1.store.clone(), BUDGET, 3));
-    let ep = bind_ep(99);
-    let conn = debug_cold_pin(|| ep.connect(n2.addr)).await.unwrap();
-    client.add_peer(NodeId(2), RpcClient::new(conn));
-    (env, n1, n2, topo, (g1.epoch, g2), client, ep)
-  })
-  .await
-}
-
-type LeaseGrantPair = (Epoch, anydb_spi_cluster::LeaseGrant);
 
 fn shard_of(client: &Client, key: &[u8]) -> ShardId {
   client.route_key(key, NOW_MS).unwrap().shard
@@ -457,11 +295,11 @@ async fn cross_node_p1(
   client: &Client,
   reader: &Coord,
   writer: &Coord,
+  slow: &Rc<HlcClock<SharedWallClock>>,
   keys: [&[u8]; 2],
   snapshot: HlcTs,
 ) -> ((Vec<KvPair>, bool), HlcTs) {
   let [k0, k1] = keys;
-  let slow = clock_at(NOW_MS);
   let range = KeyRange::forward(b"c", b"d", 16);
 
   // Pin the snapshot over QUIC on the remote shard before any slow-clock commit.
@@ -470,7 +308,7 @@ async fn cross_node_p1(
   assert!(before.0.is_empty() && client.remote_rpc_cnt() > 0);
 
   // Remote single-shard commit_items from the slow clock advances beyond snapshot.
-  let r1_ts = coord_commit(writer, put_ctx(client, writer, &slow, &[(k1, b"rsingle")]))
+  let r1_ts = coord_commit(writer, put_ctx(client, writer, slow, &[(k1, b"rsingle")]))
     .await
     .unwrap();
   assert!(r1_ts > snapshot);
@@ -481,7 +319,7 @@ async fn cross_node_p1(
   assert_client_val(client, k1, NOW_MS, Some(b"rsingle")).await;
 
   // Cross-shard 2PC commit_items from the slow clock advances across both shards.
-  let ctx2 = put_ctx(client, writer, &slow, &[(k0, b"x2pc"), (k1, b"x2pc")]);
+  let ctx2 = put_ctx(client, writer, slow, &[(k0, b"x2pc"), (k1, b"x2pc")]);
   let r2_ts = coord_commit(writer, ctx2).await.unwrap();
   assert!(r2_ts > snapshot);
   assert_eq!(writer.cross_shard_2pc_cnt(), 2);
@@ -510,7 +348,8 @@ async fn st1_05_rpc_cross_node_default_get_and_scan_after_read_reservation() {
     let range = KeyRange::forward(b"c", b"d", 16);
 
     let (before, r2_ts) =
-      debug_cold_pin(|| cross_node_p1(&client, &reader, &writer, [&k0, &k1], snapshot)).await;
+      debug_cold_pin(|| cross_node_p1(&client, &reader, &writer, &slow, [&k0, &k1], snapshot))
+        .await;
 
     put_kv(&client, &k1, b"default_put").await;
     assert_coord_val(&reader, &k1, snapshot, None).await;
@@ -523,10 +362,10 @@ async fn st1_05_rpc_cross_node_default_get_and_scan_after_read_reservation() {
   .await
 }
 
-struct HandoverCtx(Env, Node, Node, Client, Coord, Vec<u8>, HlcTs, HlcTs);
+struct HandoverCtx(Node, Node, Client, Coord, Vec<u8>, HlcTs, HlcTs);
 
 #[cfg_attr(debug_assertions, inline(never))]
-async fn handover_takeover_and_stale(snap_ms: u64) -> HandoverCtx {
+async fn handover_takeover_and_stale(snap_ms: u64) -> (Env, HandoverCtx) {
   let (env, n1, mut n2, mut topo, (_, grant1), client, ep) =
     two_node_cluster("st1-05-handover", NOW_MS, snap_ms).await;
   let key = find_key(&client, ShardId(1), "h1:");
@@ -558,12 +397,15 @@ async fn handover_takeover_and_stale(snap_ms: u64) -> HandoverCtx {
   client.apply_delta(&delta).unwrap();
   let conn3 = debug_cold_pin(|| ep.connect(n3.addr)).await.unwrap();
   client.add_peer(NodeId(3), RpcClient::new(conn3));
-  HandoverCtx(env, n1, n3, client, reader, key, snapshot, ceiling)
+  (
+    env,
+    HandoverCtx(n1, n3, client, reader, key, snapshot, ceiling),
+  )
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
 async fn handover_verify_bounds(ctx: &HandoverCtx, snap_ms: u64) {
-  let HandoverCtx(_, n1, n3, client, reader, key, snapshot, ceiling) = ctx;
+  let HandoverCtx(n1, n3, client, reader, key, snapshot, ceiling) = ctx;
   // A too-slow coordinator fails closed with clock drift and leaves no intents.
   let slow = clock_at(NOW_MS);
   let too_slow = n1.coord(client, &slow);
@@ -600,7 +442,7 @@ async fn handover_verify_bounds(ctx: &HandoverCtx, snap_ms: u64) {
 async fn st1_05_rpc_handover_inherits_read_upper_bound_over_quic() {
   debug_cold_pin(|| async move {
     let snap_ms = 10_503 - READ_RESERVE_MS;
-    let ctx = debug_cold_pin(|| handover_takeover_and_stale(snap_ms)).await;
+    let (_env, ctx) = debug_cold_pin(|| handover_takeover_and_stale(snap_ms)).await;
     debug_cold_pin(|| handover_verify_bounds(&ctx, snap_ms)).await;
   })
   .await
@@ -619,14 +461,37 @@ async fn matrix_seed_txns(client: &Client, coord: &Coord) -> MatrixSeed {
     expected.insert(key.to_vec(), b"base".to_vec());
   }
 
+  struct MatrixCase<'a>(
+    &'a [u8],
+    &'a [u8],
+    &'a [u8],
+    Option<&'a [u8]>,
+    u64,
+    Option<u64>,
+  );
+
   // Committed-primary/pending-secondary at <= snapshot: insert, overwrite, and delete.
-  let cases: [(&[u8], &[u8], &[u8], Option<&[u8]>, u64, u64); 3] = [
-    (&s0[3], b"p_ins", &s1[2], Some(b"sub_ins"), 10_020, 10_060),
-    (&s0[4], b"p_ow", &s1[0], Some(b"sub_ow"), 10_030, 10_070),
-    (&s0[5], b"p_del", &s1[1], None, 10_040, 10_080),
+  let cases = [
+    MatrixCase(
+      &s0[3],
+      b"p_ins",
+      &s1[2],
+      Some(b"sub_ins"),
+      10_020,
+      Some(10_060),
+    ),
+    MatrixCase(
+      &s0[4],
+      b"p_ow",
+      &s1[0],
+      Some(b"sub_ow"),
+      10_030,
+      Some(10_070),
+    ),
+    MatrixCase(&s0[5], b"p_del", &s1[1], None, 10_040, Some(10_080)),
   ];
-  for (p, pv, s, sv, t0, t1) in cases {
-    prepare_2pc(client, coord, (p, Some(pv)), (s, sv), (t0, Some(t1))).await;
+  for MatrixCase(p, pv, s, sv, t0, t1) in cases {
+    prepare_2pc(client, coord, (p, Some(pv)), (s, sv), (t0, t1)).await;
     expected.insert(p.to_vec(), pv.to_vec());
     match sv {
       Some(v) => expected.insert(s.to_vec(), v.to_vec()),
@@ -637,13 +502,20 @@ async fn matrix_seed_txns(client: &Client, coord: &Coord) -> MatrixSeed {
   // Aborted-primary/pending-secondary and future 2PC writes.
   let mut ids = [0_u64; 3];
   let (fc, fp) = ((&s1[6], b"fut_comm_p"), (&s1[4], b"fut_pend_p"));
-  let extra: [(&[u8], &[u8], &[u8], &[u8], u64, Option<u64>); 3] = [
-    (&s0[6], b"p_abort", &s1[3], b"sub_abort", 10_045, None),
-    (fc.0, fc.1, &s0[7], b"fut_comm_s", 10_130, Some(10_140)),
-    (fp.0, fp.1, &s0[8], b"fut_pend_s", 10_120, None),
+  let extra = [
+    MatrixCase(&s0[6], b"p_abort", &s1[3], Some(b"sub_abort"), 10_045, None),
+    MatrixCase(
+      fc.0,
+      fc.1,
+      &s0[7],
+      Some(b"fut_comm_s"),
+      10_130,
+      Some(10_140),
+    ),
+    MatrixCase(fp.0, fp.1, &s0[8], Some(b"fut_pend_s"), 10_120, None),
   ];
-  for (slot, (p, pv, s, sv, t0, t1)) in ids.iter_mut().zip(extra) {
-    *slot = prepare_2pc(client, coord, (p, Some(pv)), (s, Some(sv)), (t0, t1)).await;
+  for (slot, MatrixCase(p, pv, s, sv, t0, t1)) in ids.iter_mut().zip(extra) {
+    *slot = prepare_2pc(client, coord, (p, Some(pv)), (s, sv), (t0, t1)).await;
   }
   abort_one(client, &s0[6], ids[0], 10_045).await;
 

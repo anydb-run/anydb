@@ -15,8 +15,10 @@ pub use crate::proto_err::{
 /// Current wire protocol version for KV RPCs (one-shot upgrade, no legacy fallback).
 pub const KV_WIRE_VERSION: u16 = 6;
 
-/// Maximum keys admitted in a single-shard `BatchGet` or `BatchGetLeased` request.
-pub const MAX_BATCH_GET_KEYS: usize = 4096;
+pub use crate::proto_validate::{
+  MAX_BATCH_GET_KEYS, MAX_MULTI_BATCH_GET_SHARDS, validate_batch_get_len,
+  validate_multi_batch_get_req,
+};
 
 /// Maximum logical rows admitted in a single-shard `txn_scan` / `txn_scan_leased` response.
 pub const MAX_TXN_SCAN_LIMIT: usize = 4096;
@@ -32,16 +34,6 @@ pub(crate) const SCAN_RESP_HEADER_OVERHEAD_BYTES: usize = 64;
 /// Conservative per-item wire overhead reserved when budgeting `KvScanItem`.
 #[cfg(feature = "server")]
 pub(crate) const SCAN_ITEM_OVERHEAD_BYTES: usize = 16;
-
-/// Validates that a single-shard `BatchGet` or `BatchGetLeased` key count fits [`MAX_BATCH_GET_KEYS`].
-pub fn validate_batch_get_len(len: usize) -> Result<(), KvRpcErr> {
-  if len > MAX_BATCH_GET_KEYS {
-    return Err(KvRpcErr::Internal(
-      format!("batch_get key count {len} exceeds limit {MAX_BATCH_GET_KEYS}").into(),
-    ));
-  }
-  Ok(())
-}
 
 /// Service identifier for shard KV internal RPCs.
 pub const SVC_KV: u32 = 0x20;

@@ -524,15 +524,25 @@ impl<D: UdpDriver + 'static, S: KvLocalStore, C: RpcConn + 'static> KvRpcClient<
   pub async fn txn_batch_get_shard_with_budget(
     &self,
     target: RouteTarget,
+    req: KvTxnBatchGetReq,
+    budget: CallBudget,
+    now_ms: u64,
+  ) -> Result<KvTxnBatchGetResp, KvRpcErr> {
+    self
+      .txn_batch_get_shard_retry_with_budget(target.shard, Some(target), req, budget, now_ms)
+      .await
+  }
+
+  pub(crate) async fn txn_batch_get_shard_retry_with_budget(
+    &self,
+    shard: ShardId,
+    initial: Option<RouteTarget>,
     mut req: KvTxnBatchGetReq,
     budget: CallBudget,
     now_ms: u64,
   ) -> Result<KvTxnBatchGetResp, KvRpcErr> {
     req.wire_ver = KV_WIRE_VERSION;
-    let sel = RetrySelector::Shard {
-      initial: Some(target),
-      shard: target.shard,
-    };
+    let sel = RetrySelector::Shard { initial, shard };
     let res = self
       .exec_with_state(sel, now_ms, budget, req, |t, r| {
         self.dispatch_slot_ref(r, t, budget)

@@ -11,7 +11,7 @@ pub use error::{ReadProtectionKind, ShardErr, ShardResult};
 pub use hot::{HotCfg, HotPrefix, HotTracker};
 pub use mgr::{ShardLease, ShardMgr, SplitPlan};
 pub use read::{
-  CoverageMember, CoverageRoster, GcFloorProof, KeepaliveStep, MemberSafeReport, READ_RESERVE_MS,
+  CoverageMember, CoverageRoster, GcFloorProof, MemberSafeReport, READ_RESERVE_MS,
   READ_RESERVE_PREFETCH_LEAD_MS, ReadGuard, ReadGuardLoss, ReadGuardPhase, ReadGuardState,
   ReaderLease, ReaderRegReq,
 };

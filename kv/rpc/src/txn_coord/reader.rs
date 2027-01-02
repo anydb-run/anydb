@@ -15,7 +15,10 @@ use ihash::{HashMap, HashMapExt};
 
 use super::{
   ClusterTxnCoord, INTENT_RESOLVE_MAX_RETRY,
-  batch::{BatchKeyGroup, BatchShardRead, dedup_batch_keys, expand_batch_slots, fill_batch_slots},
+  batch::{
+    BatchKeyGroup, BatchShardRead, apply_batch_shard_pairs, dedup_batch_keys, expand_batch_slots,
+    fill_batch_slots,
+  },
   cursor::{ScanBinding, advance_scan_range, check_cursor_deadline},
   read_scan::{ScanPageCtx, backoff_key_locked},
   scan_merge::{SCAN_CONCURRENT_BATCH_MAX, ShardMergeState, join_bounded},
@@ -342,38 +345,18 @@ impl<
     let fut_li: Vec<_> = group_map
       .into_values()
       .map(|(target, lease, key_group)| async move {
-        let keys: Vec<&[u8]> = key_group.iter().map(|&(_, key)| key).collect();
         let mode = BatchShardRead::Leased { target, lease };
-        let vals = coord.run_batch_group(&mode, &keys, budget, now_ms).await?;
-        if vals.len() != key_group.len() {
-          return Err(KvRpcErr::Internal(Box::from(
-            "batch_get shard result count mismatch",
-          )));
-        }
-        let mut out = Vec::with_capacity(key_group.len());
-        for ((uid, _), val) in key_group.into_iter().zip(vals) {
-          out.push((uid, val));
-        }
-        Ok(out)
+        coord
+          .run_batch_shard_pairs(&mode, key_group, budget, now_ms, None)
+          .await
       })
       .collect();
     let res_li = join_all(fut_li).await;
     let mut unique_val_li: Vec<Option<Option<Vec<u8>>>> = vec![None; unique_len];
     for res in res_li {
-      let pairs = res.inspect_err(|_| self.invalidated = true)?;
-      for (uid, val) in pairs {
-        let Some(slot) = unique_val_li.get_mut(uid) else {
-          self.invalidated = true;
-          return Err(KvRpcErr::Internal(
-            "batch_get slot index out of range".into(),
-          ));
-        };
-        if slot.is_some() {
-          self.invalidated = true;
-          return Err(KvRpcErr::Internal("batch_get duplicate slot result".into()));
-        }
-        *slot = Some(val);
-      }
+      res
+        .and_then(|pairs| apply_batch_shard_pairs(&mut unique_val_li, pairs))
+        .inspect_err(|_| self.invalidated = true)?;
     }
     fill_batch_slots(slot_uid, unique_val_li)
   }

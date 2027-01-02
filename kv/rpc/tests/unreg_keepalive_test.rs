@@ -1,5 +1,5 @@
-//! Regression tests for unregistered read-guard keepalive state machine and
-//! zero-persistence `read_batch` / `batch_get_unpinned_fast` snapshot protection.
+//! Regression tests for zero-persistence `read_batch` / `batch_get_unpinned_fast`
+//! snapshot protection and HLC non-pollution on rejected admission.
 #![recursion_limit = "256"]
 
 #[path = "support/cluster.rs"]
@@ -27,10 +27,7 @@ use anydb_kv_rpc::{
   ClusterTxnCoord, KV_WIRE_VERSION, KvRpcClient, KvRpcErr, KvRpcServer, KvTxnBatchGetReq,
   ShardKvStore,
 };
-use anydb_kv_shard::{
-  CoverageMember, HotCfg, KeepaliveStep, MemberSafeReport, READ_RESERVE_MS,
-  READ_RESERVE_PREFETCH_LEAD_MS, ShardLeaseClient, ShardMgr,
-};
+use anydb_kv_shard::{CoverageMember, HotCfg, MemberSafeReport, ShardLeaseClient, ShardMgr};
 use anydb_mock_cluster::MemConsensusCluster;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cluster::{LeaseGrant, LeaseSpi, NodeRoleMask};
@@ -134,7 +131,9 @@ struct Rig {
   _dir: TempDir,
   now: Rc<Cell<u64>>,
   mgr2: Rc<ShardMgr<KeepaliveObjStore, PlatDriver>>,
+  store2: Store,
   grant2: LeaseGrant,
+  grant_other: LeaseGrant,
   srv_task: Option<JoinHandle<()>>,
 }
 
@@ -161,7 +160,9 @@ async fn setup_rig(tag: &str) -> TestResult<Rig> {
   let mgr2 = make_shard_mgr(&dir.0, 2, obj, Rc::clone(&now)).await;
   let mut lc2: LeaseCli = ShardLeaseClient::new(Rc::clone(&mgr2), drv2);
   let grant2 = lc2.acquire(SHARD).await?;
+  let grant_other = lc2.acquire(ShardId(1)).await?;
   install_test_roster(&mgr2, SHARD, grant2.epoch, &[1, 2]).await;
+  install_test_roster(&mgr2, ShardId(1), grant_other.epoch, &[1, 2]).await;
 
   let ep2 = PlainEndpoint::bind(
     current_net_core(),
@@ -169,7 +170,7 @@ async fn setup_rig(tag: &str) -> TestResult<Rig> {
     PlainCfg::new(DcidRoute::new(0, 11)).with_mode(PlainMode::Crc32c),
   )?;
   let store2: Store = ShardKvStore::with_clock(Rc::clone(&mgr2), clock, Rc::clone(&now));
-  let srv2 = KvRpcServer::new(ep2, store2);
+  let srv2 = KvRpcServer::new(ep2, store2.clone());
   let srv_task = spawn_local(async move {
     let _ = srv2.serve().await;
   });
@@ -178,7 +179,9 @@ async fn setup_rig(tag: &str) -> TestResult<Rig> {
     _dir: dir,
     now,
     mgr2,
+    store2,
     grant2,
+    grant_other,
     srv_task: Some(srv_task),
   })
 }
@@ -214,95 +217,38 @@ async fn make_live_mgr(
 }
 
 #[hio::test]
-async fn unreg_keepalive_step_state_machine() -> TestResult {
-  let rig = setup_rig("unreg-keepalive-unit").await?;
-  let epoch = rig.grant2.epoch;
-  let t0 = rig.now.get();
+async fn rejected_admit_read_does_not_advance_hlc_clock() -> TestResult {
+  let rig = setup_rig("unreg-reject-no-hlc").await?;
+  let shard1 = ShardId(1);
+  let before = rig
+    .store2
+    .local_commit_floor(shard1, rig.grant_other.epoch)?;
+  assert_eq!(before, HlcTs::ZERO);
 
-  let latest = rig
-    .mgr2
-    .admit_read(SHARD, epoch, HlcTs::new(u64::MAX, u32::MAX), t0)?;
-  assert!(!rig.mgr2.note_unregistered_read(&latest, t0));
-  let zero = rig.mgr2.admit_read(SHARD, epoch, HlcTs::ZERO, t0)?;
-  assert!(!rig.mgr2.note_unregistered_read(&zero, t0));
+  rig.mgr2.drain_shard(SHARD).await?;
+  let future_ts = HlcTs::new(rig.now.get() + 250, 0);
+  let err = rig
+    .store2
+    .txn_batch_get(
+      SHARD,
+      Some(rig.grant2.epoch),
+      KvTxnBatchGetReq {
+        wire_ver: KV_WIRE_VERSION,
+        shard_id: SHARD.0,
+        epoch: Some(rig.grant2.epoch.0),
+        read_ms: future_ts.physical_ms,
+        read_log: future_ts.logical,
+        key_li: vec![b"k".to_vec()],
+      },
+    )
+    .await
+    .expect_err("drained shard read must be rejected");
+  assert_eq!(err, KvRpcErr::NotHeld(SHARD));
 
-  // First isolated unregistered read must not arm keepalive.
-  let g0 = rig.mgr2.admit_read(SHARD, epoch, HlcTs::new(t0, 1), t0)?;
-  rig.mgr2.reserve_read(&g0).await?;
-  assert!(!rig.mgr2.note_unregistered_read(&g0, t0));
-  assert_eq!(rig.mgr2.next_keepalive_step(SHARD, epoch, t0), None);
-
-  // A read arriving after the 2.5s demand window still does not arm keepalive.
-  let t_late = t0 + 2_501;
-  rig.now.set(t_late);
-  let g_late = rig
-    .mgr2
-    .admit_read(SHARD, epoch, HlcTs::new(t_late, 0), t_late)?;
-  rig.mgr2.reserve_read(&g_late).await?;
-  assert!(!rig.mgr2.note_unregistered_read(&g_late, t_late));
-  assert_eq!(rig.mgr2.next_keepalive_step(SHARD, epoch, t_late), None);
-
-  // A second read within 2.5s arms keepalive once, and a third extends the deadline.
-  let t1 = t_late + 50;
-  rig.now.set(t1);
-  let g1 = rig.mgr2.admit_read(SHARD, epoch, HlcTs::new(t1, 0), t1)?;
-  assert!(rig.mgr2.try_reserve_read_cached(&g1)?);
-  assert!(rig.mgr2.note_unregistered_read(&g1, t1));
-  assert!(!rig.mgr2.note_unregistered_read(&g1, t1 + 10));
-
-  // Before the lead window, keepalive sleeps bounded by [10, 200] ms.
-  let expected_lead = t_late + READ_RESERVE_MS - READ_RESERVE_PREFETCH_LEAD_MS;
-  assert_eq!(
-    rig.mgr2.next_keepalive_step(SHARD, epoch, t1),
-    Some(KeepaliveStep::SleepMs(
-      expected_lead.saturating_sub(t1).clamp(10, 200)
-    ))
-  );
-
-  // Entering the lead window claims `reserve_prefetch_queued` and prevents duplicate claims.
-  rig.now.set(expected_lead);
-  assert_eq!(
-    rig.mgr2.next_keepalive_step(SHARD, epoch, expected_lead),
-    Some(KeepaliveStep::Prefetch {
-      ceiling_ms: Some(expected_lead + READ_RESERVE_MS),
-    })
-  );
-  assert_eq!(
-    rig.mgr2.next_keepalive_step(SHARD, epoch, expected_lead),
-    Some(KeepaliveStep::SleepMs(25))
-  );
-  rig
-    .mgr2
-    .prefetch_reserve_read(SHARD, epoch, expected_lead + READ_RESERVE_MS)
-    .await?;
-
-  // Extending keepalive via another read shifts the idle exit deadline without re-spawning.
-  let t2 = expected_lead + 20;
-  rig.now.set(t2);
-  let g2 = rig.mgr2.admit_read(SHARD, epoch, HlcTs::new(t2, 0), t2)?;
-  assert!(!rig.mgr2.note_unregistered_read(&g2, t2));
-  assert!(matches!(
-    rig.mgr2.next_keepalive_step(SHARD, epoch, t2),
-    Some(KeepaliveStep::SleepMs(_))
-  ));
-
-  // Keepalive exits cleanly once `keepalive_until_ms` (`t2 + 2500`) elapses.
-  let t_idle = t2 + 2_500;
-  rig.now.set(t_idle);
-  assert_eq!(rig.mgr2.next_keepalive_step(SHARD, epoch, t_idle), None);
-  rig.mgr2.clear_keepalive_running(SHARD, epoch);
-
-  // Two subsequent reads within 2.5s re-arm keepalive after an idle exit.
-  let t3 = t_idle + 3_000;
-  rig.now.set(t3);
-  let g3 = rig.mgr2.admit_read(SHARD, epoch, HlcTs::new(t3, 0), t3)?;
-  rig.mgr2.reserve_read(&g3).await?;
-  assert!(!rig.mgr2.note_unregistered_read(&g3, t3));
-  let t4 = t3 + 100;
-  rig.now.set(t4);
-  let g4 = rig.mgr2.admit_read(SHARD, epoch, HlcTs::new(t4, 0), t4)?;
-  assert!(rig.mgr2.note_unregistered_read(&g4, t4));
-  rig.mgr2.clear_keepalive_running(SHARD, epoch);
+  let after = rig
+    .store2
+    .local_commit_floor(shard1, rig.grant_other.epoch)?;
+  assert_eq!(after, before);
   Ok(())
 }
 
@@ -442,10 +388,6 @@ async fn unreg_batch_get_zero_read_guard_storm_preserves_linearizability() -> Te
     assert_eq!(single.item_li[0].val, b"v1");
   }
   assert_eq!(obj.gate.ceiling_puts.get(), 0);
-  assert_eq!(
-    mgr2.next_keepalive_step(shard0, grant0.epoch, mgr2.try_current_now_ms()?),
-    None
-  );
   assert!(mgr2.served_through(shard0, grant0.epoch)? >= last_snap);
   assert!(mgr2.served_through(shard1, grant1.epoch)? >= last_snap);
 

@@ -6,22 +6,19 @@ mod read;
 mod scan;
 
 use core::time::Duration;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use anydb_cluster_route::RouteTarget;
 use anydb_kv_lsm::LsmEngine;
 use anydb_kv_rpc::map_rpc_to_kv_err;
-use anydb_kv_shard::{
-  KeepaliveStep, READ_RESERVE_MS, READ_RESERVE_PREFETCH_LEAD_MS, ReadGuard, ReadProtectionKind,
-  ShardErr, ShardMgr,
-};
+use anydb_kv_shard::{READ_RESERVE_MS, ReadGuard, ReadProtectionKind, ShardErr};
 use anydb_kv_txn::{MVCC_KIND_DATA, MVCC_KIND_INTENT, MVCC_TRAILER_LEN, decode_mvcc_ts_only};
 use anydb_spi_kv::{KvErr, KvResult};
 use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
 pub(super) use fence::{check_local_fences, check_local_shard_fence};
 use fence::{is_route_stale_shard_err, map_registered_shard_err};
 use hio::PlatDriver;
-use hio_exec::{sleep, try_spawn_local};
+use hio_exec::try_spawn_local;
 use hlc_clock::HlcTs;
 pub(super) use leased::{
   direct_leased_batch_get, direct_leased_get_versioned, direct_txn_batch_get,
@@ -218,61 +215,6 @@ pub(super) fn validate_guard_for_mode(
   }
 }
 
-struct KeepaliveRunningGuard {
-  mgr_weak: Weak<ShardMgr<NodeObjStore, PlatDriver>>,
-  shard: ShardId,
-  epoch: Epoch,
-}
-
-impl Drop for KeepaliveRunningGuard {
-  fn drop(&mut self) {
-    if let Some(mgr) = self.mgr_weak.upgrade() {
-      mgr.clear_keepalive_running(self.shard, self.epoch);
-    }
-  }
-}
-
-async fn keepalive_reserve_loop(
-  mgr_weak: Weak<ShardMgr<NodeObjStore, PlatDriver>>,
-  shard: ShardId,
-  epoch: Epoch,
-) {
-  let _running_guard = KeepaliveRunningGuard {
-    mgr_weak: Weak::clone(&mgr_weak),
-    shard,
-    epoch,
-  };
-  let post_prefetch_sleep_ms = READ_RESERVE_MS
-    .saturating_sub(READ_RESERVE_PREFETCH_LEAD_MS)
-    .saturating_sub(40)
-    .max(50);
-  loop {
-    let Some(mgr) = mgr_weak.upgrade() else {
-      break;
-    };
-    let Ok(now_ms) = mgr.try_current_now_ms() else {
-      break;
-    };
-    match mgr.next_keepalive_step(shard, epoch, now_ms) {
-      None => break,
-      Some(KeepaliveStep::SleepMs(ms)) => {
-        drop(mgr);
-        sleep(Duration::from_millis(ms)).await;
-      }
-      Some(KeepaliveStep::Prefetch { ceiling_ms }) => {
-        if let Some(ceiling_ms) = ceiling_ms {
-          let _ = mgr.prefetch_reserve_read(shard, epoch, ceiling_ms).await;
-        } else {
-          mgr.clear_reserve_prefetch_queued_for(shard, epoch);
-          break;
-        }
-        drop(mgr);
-        sleep(Duration::from_millis(post_prefetch_sleep_ms)).await;
-      }
-    }
-  }
-}
-
 pub(super) fn spawn_reserve_prefetch(
   dispatch: &NodeCoreKvDispatch,
   shard: ShardId,
@@ -296,24 +238,6 @@ pub(super) fn spawn_reserve_prefetch(
       }
     } else {
       dispatch.mgr.clear_reserve_prefetch_queued(guard);
-    }
-  }
-}
-
-fn maybe_prefetch_and_keepalive(
-  dispatch: &NodeCoreKvDispatch,
-  shard: ShardId,
-  guard: &ReadGuard,
-  now_ms: u64,
-) {
-  spawn_reserve_prefetch(dispatch, shard, guard);
-  let epoch = guard.epoch();
-  if dispatch.mgr.note_unregistered_read(guard, now_ms) {
-    let mgr_weak = Rc::downgrade(&dispatch.mgr);
-    if let Ok(handle) = try_spawn_local(keepalive_reserve_loop(mgr_weak, shard, epoch)) {
-      handle.detach();
-    } else {
-      dispatch.mgr.clear_keepalive_running(shard, epoch);
     }
   }
 }
@@ -352,12 +276,6 @@ pub(super) fn admit_unregistered_local(
     store.client.invalidate_shard_route(target.shard);
     return Ok(None);
   }
-  if read_ts != LATEST && read_ts != HlcTs::ZERO {
-    dispatch
-      .local_store
-      .observe_read_ts(read_ts)
-      .map_err(|err| map_rpc_to_kv_err(err, Epoch::new(0)))?;
-  }
   let guard = match dispatch
     .mgr
     .admit_read(target.shard, route_epoch, read_ts, mgr_now_ms)
@@ -371,10 +289,16 @@ pub(super) fn admit_unregistered_local(
       return Ok(None);
     }
   };
+  if read_ts != LATEST && read_ts != HlcTs::ZERO {
+    dispatch
+      .local_store
+      .observe_read_ts(read_ts)
+      .map_err(|err| map_rpc_to_kv_err(err, Epoch::new(0)))?;
+  }
   match dispatch.mgr.try_reserve_read_cached(&guard) {
     Ok(true) => {
       if read_ts != LATEST && read_ts != HlcTs::ZERO {
-        maybe_prefetch_and_keepalive(dispatch, target.shard, &guard, mgr_now_ms);
+        spawn_reserve_prefetch(dispatch, target.shard, &guard);
       }
       Ok(Some((engine, guard)))
     }

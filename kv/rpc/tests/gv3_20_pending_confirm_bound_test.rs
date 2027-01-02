@@ -367,6 +367,10 @@ async fn gv3_20_100k_cross_shard_commits_keep_pending_queue_bounded() {
     assert!(h.coord.pending_confirm_cnt() <= PENDING_CAP);
   }
   assert_eq!(h.coord.pending_confirm_cnt(), PENDING_CAP);
+  assert_eq!(
+    h.coord.pending_confirm_evicted_cnt(),
+    100_000 - PENDING_CAP as u64
+  );
   assert_eq!(h.coord.cross_shard_2pc_cnt(), 100_000);
 }
 

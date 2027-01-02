@@ -1,6 +1,8 @@
 //! Cross-node 2PC transaction coordinator over [`ClusterRouter`] and [`KvRpcClient`].
 
 mod batch;
+mod batch_slots;
+mod confirm;
 mod cursor;
 mod read_scan;
 mod reader;
@@ -11,10 +13,7 @@ use core::{
   cell::{Cell, RefCell},
   ptr,
 };
-use std::{
-  collections::{BTreeMap, VecDeque},
-  rc::Rc,
-};
+use std::{collections::BTreeMap, rc::Rc};
 
 use anydb_spi_kv::{CommitRes, ShardFence, WriteCond, WriteItem, WriteOp};
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
@@ -28,8 +27,8 @@ use hio_quic_plain::PlainConn;
 use hio_rpc::{CallBudget, RpcConn};
 use hio_trait::UdpDriver;
 use hlc_clock::{HlcClock, HlcTs, WallClock};
-use ihash::{HashMap, HashMapExt};
 
+use self::confirm::{PendingConfirmEntry, PendingConfirmQueue};
 pub use self::{
   cursor::ScanCursor,
   read_scan::{map_rpc_to_kv_err, scan_map_into_batch},
@@ -46,9 +45,6 @@ use crate::{
 };
 
 type ShardPrepareGroup = (bool, ShardFence, Vec<KvTxnPrepareItem>);
-type PendingConfirmKey = (u64, HlcTs);
-
-const PENDING_CONFIRM_CAP: usize = 4096;
 
 fn verify_fence_route(
   fence: ShardFence,
@@ -71,65 +67,6 @@ fn verify_fence_route(
     });
   }
   Ok(())
-}
-
-struct PendingConfirmEntry {
-  primary_key: Vec<u8>,
-  txn_id: u64,
-  start_ts: HlcTs,
-  shard_li: Vec<u64>,
-}
-
-struct PendingConfirmQueue {
-  order: VecDeque<PendingConfirmKey>,
-  entries: HashMap<PendingConfirmKey, PendingConfirmEntry>,
-}
-
-impl PendingConfirmQueue {
-  fn new() -> Self {
-    Self {
-      order: VecDeque::new(),
-      entries: HashMap::new(),
-    }
-  }
-
-  fn len(&self) -> usize {
-    self.entries.len()
-  }
-
-  fn evict_oldest(&mut self) {
-    while let Some(key) = self.order.pop_front() {
-      if self.entries.remove(&key).is_some() {
-        return;
-      }
-    }
-  }
-
-  fn push(&mut self, entry: PendingConfirmEntry) {
-    let key = (entry.txn_id, entry.start_ts);
-    if let Some(existing) = self.entries.get_mut(&key) {
-      for &shard_id in &entry.shard_li {
-        if !existing.shard_li.contains(&shard_id) {
-          existing.shard_li.push(shard_id);
-        }
-      }
-      return;
-    }
-    if self.entries.len() >= PENDING_CONFIRM_CAP {
-      self.evict_oldest();
-    }
-    self.entries.insert(key, entry);
-    self.order.push_back(key);
-  }
-
-  fn pop_front(&mut self) -> Option<PendingConfirmEntry> {
-    while let Some(key) = self.order.pop_front() {
-      if let Some(entry) = self.entries.remove(&key) {
-        return Some(entry);
-      }
-    }
-    None
-  }
 }
 
 async fn commit_secondary_with_retry<
@@ -697,6 +634,11 @@ impl<
   /// Number of deferred participant confirmation entries waiting to be flushed.
   pub fn pending_confirm_cnt(&self) -> usize {
     self.pending_confirm_q.borrow().len()
+  }
+
+  /// Cumulative number of deferred participant confirmations evicted due to queue capacity.
+  pub fn pending_confirm_evicted_cnt(&self) -> u64 {
+    self.pending_confirm_q.borrow().evicted_cnt()
   }
 
   /// Attempts one bounded round of deferred confirmations, moving failed entries to the tail.

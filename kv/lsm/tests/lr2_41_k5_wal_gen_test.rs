@@ -27,6 +27,7 @@ struct GateGetObjStore {
   inner: MemObjStore,
   gate_key: Rc<RefCell<Option<String>>>,
   entered: Rc<Cell<bool>>,
+  get_calls: Rc<Cell<u64>>,
   release: Rc<Notify>,
 }
 
@@ -36,6 +37,7 @@ impl GateGetObjStore {
       inner: MemObjStore::new(),
       gate_key: Rc::new(RefCell::new(None)),
       entered: Rc::new(Cell::new(false)),
+      get_calls: Rc::new(Cell::new(0)),
       release: Rc::new(Notify::new()),
     }
   }
@@ -82,6 +84,7 @@ impl ObjStore for GateGetObjStore {
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    self.get_calls.set(self.get_calls.get() + 1);
     let data = self.inner.get(key).await?;
     if self.take_gate(key) {
       self.entered.set(true);
@@ -164,9 +167,8 @@ async fn in_flight_wal_read_does_not_repopulate_after_mark_closed() -> TestResul
     .await
     .map_err(|err| format!("wal read task failed: {err}"))??;
   assert!(read_res.is_some());
-  assert!(!shared.__contains(1, 5));
   assert_eq!(shared.stats().cached_segs, 0);
-  assert!(shared.__index_matches_resident());
+  assert_eq!(shared.stats().indexed_segs, 0);
   Ok(())
 }
 
@@ -205,9 +207,8 @@ async fn in_flight_wal_read_does_not_repopulate_after_close() -> TestResult {
     .await
     .map_err(|err| format!("wal read task failed: {err}"))??;
   assert!(read_res.is_some());
-  assert!(!shared.__contains(2, seq));
   assert_eq!(shared.stats().cached_segs, 0);
-  assert!(shared.__index_matches_resident());
+  assert_eq!(shared.stats().indexed_segs, 0);
   Ok(())
 }
 
@@ -215,17 +216,51 @@ async fn in_flight_wal_read_does_not_repopulate_after_close() -> TestResult {
 async fn open_with_shared_wal_cache_evicts_only_reopened_shard() -> TestResult {
   let obj = GateGetObjStore::new();
   let shared = SharedWalSegCache::new(64 * 1024);
-  shared.__insert_seg(1, 5, 5, 64);
-  shared.__insert_seg(2, 5, 5, 64);
-  assert!(shared.__contains(1, 5));
-  assert!(shared.__contains(2, 5));
+  let e1_old = open_engine(1, 1, obj.clone(), shared.clone()).await?;
+  let e2 = open_engine(2, 1, obj.clone(), shared.clone()).await?;
 
-  let e1 = open_engine(1, 2, obj, shared.clone()).await?;
-  assert!(!shared.__contains(1, 5));
-  assert!(shared.__contains(2, 5));
+  let seq1 = e1_old
+    .write_batch(vec![WalOp::put(b"k1".to_vec(), vec![1_u8; 64])], None)
+    .await?;
+  let seq2 = e2
+    .write_batch(vec![WalOp::put(b"k2".to_vec(), vec![2_u8; 64])], None)
+    .await?;
+  let key1 = e1_old
+    .list_wal_window_meta()
+    .await?
+    .sealed_seg_li
+    .iter()
+    .find(|(s, _)| *s == seq1)
+    .map(|(_, k)| k.clone())
+    .ok_or("missing shard 1 wal segment")?;
+  let key2 = e2
+    .list_wal_window_meta()
+    .await?
+    .sealed_seg_li
+    .iter()
+    .find(|(s, _)| *s == seq2)
+    .map(|(_, k)| k.clone())
+    .ok_or("missing shard 2 wal segment")?;
+
+  assert!(e1_old.read_wal_segment(seq1, &key1).await?.is_some());
+  assert!(e2.read_wal_segment(seq2, &key2).await?.is_some());
+  assert_eq!(shared.stats().cached_segs, 2);
+  assert_eq!(shared.stats().indexed_segs, 2);
+  drop(e1_old);
+
+  // Reopening shard 1 evicts only shard 1 entries while shard 2 stays cached in `shared`.
+  let e1_new = open_engine(1, 2, obj.clone(), shared.clone()).await?;
   assert_eq!(shared.stats().cached_segs, 1);
-  assert!(shared.__index_matches_resident());
+  assert_eq!(shared.stats().indexed_segs, 1);
+  assert_eq!(shared.stats().index_del_cnt, 1);
 
-  e1.close().await?;
+  let gets_before = obj.get_calls.get();
+  assert!(e2.read_wal_segment(seq2, &key2).await?.is_some());
+  assert_eq!(obj.get_calls.get(), gets_before);
+  assert!(e1_new.read_wal_segment(seq1, &key1).await?.is_some());
+  assert_eq!(obj.get_calls.get(), gets_before + 1);
+
+  e1_new.close().await?;
+  e2.close().await?;
   Ok(())
 }

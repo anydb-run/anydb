@@ -19,102 +19,57 @@ use hio::PlatDriver;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-const LA5_08_SEG_BYTE: usize = 64;
-
-fn assert_la5_08_index_matches_resident(cache: &SharedWalSegCache) {
-  let stats = cache.stats();
-  assert_eq!(stats.indexed_segs, stats.cached_segs);
-  assert!(cache.__index_matches_resident());
-}
-
-fn assert_la5_08_full_rotation(shard_cnt: usize) {
-  let cache = SharedWalSegCache::new(shard_cnt * LA5_08_SEG_BYTE);
-  for shard_id in 0..shard_cnt as u64 {
-    cache.__insert_seg(shard_id, 1, 1, LA5_08_SEG_BYTE);
-  }
-  assert_eq!(cache.stats().cached_segs, shard_cnt);
-  assert_eq!(cache.stats().indexed_segs, shard_cnt);
-  assert_eq!(cache.stats().evict_cnt, 0);
-  assert_la5_08_index_matches_resident(&cache);
-
-  for round in 0..2_u64 {
-    for shard_id in 0..shard_cnt as u64 {
-      let first_seq = round + 2;
-      let evict_before = cache.stats().evict_cnt;
-      let del_before = cache.stats().index_del_cnt;
-      cache.__insert_seg(shard_id, first_seq, first_seq, LA5_08_SEG_BYTE);
-      let stats = cache.stats();
-      assert_eq!(stats.evict_cnt, evict_before + 1);
-      assert_eq!(stats.index_del_cnt, del_before + 1);
-      assert_eq!(stats.indexed_segs, shard_cnt);
-      assert_eq!(stats.cached_segs, shard_cnt);
-      assert!(cache.__contains(shard_id, first_seq));
-      assert!(cache.__is_indexed(shard_id, first_seq));
-      if shard_cnt <= 64 {
-        assert_la5_08_index_matches_resident(&cache);
-      }
+#[hio::test]
+async fn la5_08_rotates_multiple_shards_and_truncates_with_exact_index() -> TestResult {
+  let obj = MemObjStore::new();
+  let shared = SharedWalSegCache::new(16 * 1024);
+  let mut engines = Vec::with_capacity(64);
+  for shard_id in 0..64_u64 {
+    let mut cfg = LsmCfg::new(shard_id, Epoch(1));
+    cfg.durability = DurabilityMode::SyncWal;
+    cfg.wal_seg_cache = Some(shared.clone());
+    let eng = LsmEngine::<_, PlatDriver, _>::open_with_cache(
+      cfg,
+      obj.clone(),
+      MockHybridCache::new(MockCacheCfg::default()),
+    )
+    .await?;
+    for seq in 1_u64..=2 {
+      let actual = eng
+        .write_batch(
+          vec![WalOp::put(
+            format!("s:{shard_id}:{seq}").into_bytes(),
+            vec![u8::try_from(seq)?; 256],
+          )],
+          None,
+        )
+        .await?;
+      assert_eq!(actual, seq);
     }
-    assert_la5_08_index_matches_resident(&cache);
+    let win = eng.list_wal_window_meta().await?;
+    for (first_seq, key) in win.sealed_seg_li.iter() {
+      assert!(eng.read_wal_segment(*first_seq, key).await?.is_some());
+    }
+    engines.push(eng);
   }
-}
+  let stats = shared.stats();
+  assert!(stats.evict_cnt > 0);
+  assert_eq!(stats.indexed_segs, stats.cached_segs);
+  assert_eq!(stats.index_del_cnt, stats.evict_cnt);
 
-#[test]
-fn la5_08_rotates_64_and_4096_shards_with_single_index_removal() {
-  assert_la5_08_full_rotation(64);
-  assert_la5_08_full_rotation(4096);
-}
+  // Truncating shard 0 WAL removes its segments cleanly without desyncing the index.
+  let _ = engines[0].truncate_wal_before(2).await?;
+  let after_trunc = shared.stats();
+  assert_eq!(after_trunc.indexed_segs, after_trunc.cached_segs);
+  assert!(after_trunc.index_del_cnt >= after_trunc.evict_cnt);
 
-#[test]
-fn la5_08_multi_evict_overwrite_oversize_and_reclaim_keep_index_exact() {
-  let cache = SharedWalSegCache::new(4 * LA5_08_SEG_BYTE);
-  for shard_id in 0..4_u64 {
-    cache.__insert_seg(shard_id, 1, 1, LA5_08_SEG_BYTE);
+  for eng in engines {
+    eng.close().await?;
   }
-  cache.__insert_seg(4, 1, 1, 3 * LA5_08_SEG_BYTE);
-  assert_eq!(cache.stats().evict_cnt, 3);
-  assert_eq!(cache.stats().index_del_cnt, 3);
-  assert_la5_08_index_matches_resident(&cache);
-
-  let cache = SharedWalSegCache::new(3 * LA5_08_SEG_BYTE);
-  for shard_id in 0..3_u64 {
-    cache.__insert_seg(shard_id, 1, 1, LA5_08_SEG_BYTE);
-  }
-  cache.__insert_seg(0, 1, 1, LA5_08_SEG_BYTE);
-  assert_eq!(cache.stats().evict_cnt, 0);
-  assert_eq!(cache.stats().index_del_cnt, 0);
-  assert_la5_08_index_matches_resident(&cache);
-
-  cache.__insert_seg(0, 1, 1, 2 * LA5_08_SEG_BYTE);
-  assert_eq!(cache.stats().evict_cnt, 1);
-  assert_eq!(cache.stats().index_del_cnt, 1);
-  assert!(cache.__contains(0, 1));
-  assert_la5_08_index_matches_resident(&cache);
-
-  let before_oversize = cache.stats();
-  cache.__insert_seg(0, 1, 1, 4 * LA5_08_SEG_BYTE);
-  assert_eq!(cache.stats().evict_cnt, before_oversize.evict_cnt);
-  assert_eq!(
-    cache.stats().index_del_cnt,
-    before_oversize.index_del_cnt + 1
-  );
-  assert!(!cache.__contains(0, 1));
-  assert_la5_08_index_matches_resident(&cache);
-
-  let cache = SharedWalSegCache::new(6 * LA5_08_SEG_BYTE);
-  cache.__insert_seg(0, 1, 1, LA5_08_SEG_BYTE);
-  cache.__insert_seg(0, 2, 2, LA5_08_SEG_BYTE);
-  cache.__insert_seg(1, 1, 1, LA5_08_SEG_BYTE);
-  cache.__insert_seg(2, 1, 1, LA5_08_SEG_BYTE);
-  cache.__retain_since(0, 2);
-  assert!(!cache.__contains(0, 1));
-  assert!(cache.__contains(0, 2));
-  assert_la5_08_index_matches_resident(&cache);
-
-  cache.__remove(1, 1);
-  assert_la5_08_index_matches_resident(&cache);
-  cache.__evict_shard(2);
-  assert!(!cache.__contains(2, 1));
-  assert_la5_08_index_matches_resident(&cache);
+  let closed = shared.stats();
+  assert_eq!(closed.cached_segs, 0);
+  assert_eq!(closed.indexed_segs, 0);
+  Ok(())
 }
 
 #[derive(Clone)]

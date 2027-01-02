@@ -17,20 +17,20 @@ use icode::{Decode, Encode};
 
 use crate::{
   proto::{
-    CONFIRM_ALL_CONFIRMED, KV_WIRE_VERSION, KvAck, KvDeleteReq, KvGetReq, KvGetResp,
-    KvIdemQueryReq, KvIdemQueryResp, KvPutReq, KvRpcErr, KvScanItem, KvScanReq, KvScanResp,
-    KvTxnAbortReq, KvTxnBatchGetReq, KvTxnBatchGetResp, KvTxnCleanupReq, KvTxnCleanupResp,
-    KvTxnCommitReq, KvTxnCommitResp, KvTxnConfirmShardsReq, KvTxnConfirmShardsResp,
-    KvTxnDeleteRangeReq, KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq,
-    KvTxnLockResp, KvTxnMultiBatchGetReq, KvTxnMultiBatchGetResp, KvTxnPrepareReq,
-    KvTxnPrepareResp, KvTxnRegisterShardsReq, KvTxnScanReq, KvTxnScanResp, KvTxnShardBatchGetResp,
-    KvTxnStatusReq, KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, M_DELETE, M_GET,
-    M_POLL_CDC, M_PUT, M_QUERY_IDEM, M_READER_REGISTER, M_READER_RELEASE, M_READER_RENEW,
-    M_READER_REPORT_SAFE, M_SCAN, M_TXN_ABORT, M_TXN_BATCH_GET, M_TXN_BATCH_GET_LEASED,
-    M_TXN_CLEANUP, M_TXN_COMMIT, M_TXN_CONFIRM_SHARDS, M_TXN_DELETE_RANGE, M_TXN_GET,
-    M_TXN_GET_LEASED, M_TXN_LOCK, M_TXN_MULTI_BATCH_GET, M_TXN_PREPARE, M_TXN_REGISTER_SHARDS,
-    M_TXN_SCAN, M_TXN_SCAN_LEASED, M_TXN_STATUS, M_TXN_UNLOCK, M_TXN_UNLOCK_PESS, SVC_KV,
-    encode_err, validate_batch_get_len,
+    CONFIRM_ALL_CONFIRMED, KvAck, KvDeleteReq, KvGetReq, KvGetResp, KvIdemQueryReq,
+    KvIdemQueryResp, KvPutReq, KvRpcErr, KvScanItem, KvScanReq, KvScanResp, KvTxnAbortReq,
+    KvTxnBatchGetReq, KvTxnBatchGetResp, KvTxnCleanupReq, KvTxnCleanupResp, KvTxnCommitReq,
+    KvTxnCommitResp, KvTxnConfirmShardsReq, KvTxnConfirmShardsResp, KvTxnDeleteRangeReq,
+    KvTxnDeleteRangeResp, KvTxnGetReq, KvTxnGetResp, KvTxnLockReq, KvTxnLockResp,
+    KvTxnMultiBatchGetReq, KvTxnMultiBatchGetResp, KvTxnPrepareReq, KvTxnPrepareResp,
+    KvTxnRegisterShardsReq, KvTxnScanReq, KvTxnScanResp, KvTxnShardBatchGetResp, KvTxnStatusReq,
+    KvTxnStatusResp, KvTxnUnlockPessReq, KvTxnUnlockReq, M_DELETE, M_GET, M_POLL_CDC, M_PUT,
+    M_QUERY_IDEM, M_READER_REGISTER, M_READER_RELEASE, M_READER_RENEW, M_READER_REPORT_SAFE,
+    M_SCAN, M_TXN_ABORT, M_TXN_BATCH_GET, M_TXN_BATCH_GET_LEASED, M_TXN_CLEANUP, M_TXN_COMMIT,
+    M_TXN_CONFIRM_SHARDS, M_TXN_DELETE_RANGE, M_TXN_GET, M_TXN_GET_LEASED, M_TXN_LOCK,
+    M_TXN_MULTI_BATCH_GET, M_TXN_PREPARE, M_TXN_REGISTER_SHARDS, M_TXN_SCAN, M_TXN_SCAN_LEASED,
+    M_TXN_STATUS, M_TXN_UNLOCK, M_TXN_UNLOCK_PESS, SVC_KV, encode_err,
+    validate_multi_batch_get_req,
   },
   proto_cdc::{KvPollCdcReq, KvPollCdcResp},
   proto_reader::{
@@ -38,6 +38,7 @@ use crate::{
     KvReaderReleaseReq, KvReaderRenewReq, KvTxnBatchGetLeasedReq, KvTxnBatchGetLeasedResp,
     KvTxnGetLeasedReq, KvTxnScanLeasedReq,
   },
+  proto_validate::check_wire_ver,
   server_idem::dispatch_shielded,
   util::deadline_ms_from_remaining,
 };
@@ -480,15 +481,6 @@ fn ctx_deadline_ms(ctx: &CallCtx) -> Result<Option<DeadlineMs>, KvRpcErr> {
   ctx.remaining().map(deadline_ms_from_remaining).transpose()
 }
 
-fn check_wire_ver(ver: u16) -> Result<(), KvRpcErr> {
-  if ver != KV_WIRE_VERSION {
-    return Err(KvRpcErr::Internal(
-      format!("unsupported kv wire version {ver}, expected {KV_WIRE_VERSION}").into(),
-    ));
-  }
-  Ok(())
-}
-
 fn dec<T: for<'a> Decode<'a>>(payload: &[u8]) -> Result<T, KvRpcErr> {
   decode_msg(payload).map_err(|e| KvRpcErr::Internal(e.to_string().into()))
 }
@@ -632,27 +624,7 @@ async fn handle_multi_batch_get<S: KvLocalStore>(
   store: &S,
   req: KvTxnMultiBatchGetReq,
 ) -> Result<Vec<u8>, KvRpcErr> {
-  check_wire_ver(req.wire_ver)?;
-  let mut total = 0_usize;
-  let small = req.shard_li.len() <= 16;
-  for (i, sub) in req.shard_li.iter().enumerate() {
-    total = total.saturating_add(sub.key_li.len());
-    if small && req.shard_li[..i].iter().any(|p| p.shard_id == sub.shard_id) {
-      return Err(KvRpcErr::Internal(
-        format!("duplicate shard_id {} in multi_batch_get", sub.shard_id).into(),
-      ));
-    }
-  }
-  validate_batch_get_len(total)?;
-  if !small {
-    let mut ids: Vec<u64> = req.shard_li.iter().map(|s| s.shard_id).collect();
-    ids.sort_unstable();
-    if let Some(pair) = ids.windows(2).find(|w| w[0] == w[1]) {
-      return Err(KvRpcErr::Internal(
-        format!("duplicate shard_id {} in multi_batch_get", pair[0]).into(),
-      ));
-    }
-  }
+  validate_multi_batch_get_req(&req)?;
   let (wire_ver, read_ms, read_log) = (req.wire_ver, req.read_ms, req.read_log);
   let shard_li = join_all(req.shard_li.into_iter().map(|sub| async move {
     let sub_req = KvTxnBatchGetReq {
