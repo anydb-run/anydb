@@ -374,10 +374,13 @@ impl<
       ));
     }
 
+    let has_origin = ctx.header("origin").is_some_and(|o| !o.is_empty());
     if let Some(b) = target.bucket.as_deref() {
-      *cors_hint = CorsRespHint::Resolved(session.tenant_id, b.to_owned());
+      if has_origin {
+        *cors_hint = CorsRespHint::Resolved(session.tenant_id, b.to_owned());
+      }
       validate_query_params(ctx.method(), target.key.is_some(), &query)?;
-    } else {
+    } else if has_origin {
       *cors_hint = CorsRespHint::TenantOnly(session.tenant_id);
     }
 

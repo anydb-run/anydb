@@ -1,4 +1,4 @@
-//! Generic zero-buffer framed transport adapter backed by [`hio_conn::FramedStream`].
+//! Generic zero-buffer framed transport adapter backed by `hio_conn::FramedStream`.
 
 use core::{
   fmt,
@@ -12,19 +12,18 @@ use hio_conn::{
   FrameCfg, FramedStream as HioFramedStream, IdleFramed as HioIdleFramed, IoStream,
   ManagedFrameRead,
 };
-use hio_tcp::TcpStream;
+use hio_net::try_current_net_core;
 use hio_trait::{AsyncReadRent, AsyncWriteRentVec};
 
 use crate::{
-  Result,
-  rt::{PlatDriver, try_current_net_core},
-  stream::{IdleTls, from_hio_idle_tls, to_hio_idle_tls},
+  PlatDriver, Result, TcpStream,
+  stream::{IdleTls, from_hio_tls, into_hio_tls},
 };
 
 /// Dehydrated framed transport preserved across idle parking.
 pub struct IdleFramed {
   /// Raw connected TCP socket.
-  pub io: TcpStream<PlatDriver>,
+  pub io: TcpStream,
   /// Record-protection state parked beside the socket.
   pub tls: IdleTls,
   /// Per-core buffer pool restored on wake.
@@ -34,40 +33,33 @@ pub struct IdleFramed {
 }
 
 /// Buffered frame reader and batched frame writer over one transport.
-pub struct FramedStream<S, C: FrameCodec> {
-  /// Underlying protocol-agnostic framed stream.
-  inner: HioFramedStream<S, C>,
-}
+pub struct FramedStream<S, C: FrameCodec>(HioFramedStream<S, C>);
 
 impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> FramedStream<S, C> {
   /// Builds a channel over the current core's shared buffer pool.
   #[inline]
   pub fn new(io: S, cfg: FrameCfg) -> Self {
-    let pool = try_current_net_core()
-      .map_or_else(|_| Rc::new(BufPool::default()), |core| core.shared_pool());
+    let pool = try_current_net_core::<PlatDriver>()
+      .map_or_else(|| Rc::new(BufPool::default()), |core| core.shared_pool());
     Self::with_pool(io, cfg, pool)
   }
 
   /// Builds a channel over an explicit per-core buffer pool.
   #[inline]
   pub fn with_pool(io: S, cfg: FrameCfg, pool: Rc<BufPool>) -> Self {
-    Self {
-      inner: HioFramedStream::with_pool(io, cfg, pool),
-    }
+    Self(HioFramedStream::with_pool(io, cfg, pool))
   }
 
   /// Builds a channel that treats `prelude` as already received.
   #[inline]
   pub fn with_prelude(io: S, cfg: FrameCfg, pool: Rc<BufPool>, prelude: &[u8]) -> Self {
-    Self {
-      inner: HioFramedStream::with_prelude(io, cfg, pool, prelude),
-    }
+    Self(HioFramedStream::with_prelude(io, cfg, pool, prelude))
   }
 
   /// Unwraps the underlying transport after releasing pooled buffers.
   #[inline]
   pub fn into_inner(self) -> S {
-    self.inner.into_inner()
+    self.0.into_inner()
   }
 }
 
@@ -76,31 +68,25 @@ impl<S, C: FrameCodec> Deref for FramedStream<S, C> {
 
   #[inline]
   fn deref(&self) -> &Self::Target {
-    &self.inner
+    &self.0
   }
 }
 
 impl<S, C: FrameCodec> DerefMut for FramedStream<S, C> {
   #[inline]
   fn deref_mut(&mut self) -> &mut Self::Target {
-    &mut self.inner
+    &mut self.0
   }
 }
 
 impl<C: FrameCodec> FramedStream<IoStream<PlatDriver>, C> {
   /// Dehydrates an idle channel into its TCP handle, parked TLS state and config.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`Error::IdleWouldBlock`](crate::Error::IdleWouldBlock) when
-  /// bytes remain buffered or poisoned, and [`Error::NotTcp`](crate::Error::NotTcp)
-  /// for local sockets.
   #[inline]
   pub fn into_idle(self) -> Result<IdleFramed> {
-    let idle = self.inner.into_idle()?;
+    let idle = self.0.into_idle()?;
     Ok(IdleFramed {
       io: idle.io,
-      tls: from_hio_idle_tls(idle.tls),
+      tls: from_hio_tls(idle.tls),
       pool: idle.pool,
       cfg: idle.cfg,
     })
@@ -117,15 +103,15 @@ impl<C: FrameCodec> FramedStream<IoStream<PlatDriver>, C> {
   #[inline]
   #[must_use]
   pub fn from_idle_prefixed(idle: IdleFramed, prefix: &[u8]) -> Self {
-    let hio_idle = HioIdleFramed {
-      io: idle.io,
-      tls: to_hio_idle_tls(idle.tls),
-      pool: idle.pool,
-      cfg: idle.cfg,
-    };
-    Self {
-      inner: HioFramedStream::from_idle_prefixed(hio_idle, prefix),
-    }
+    Self(HioFramedStream::from_idle_prefixed(
+      HioIdleFramed {
+        io: idle.io,
+        tls: into_hio_tls(idle.tls),
+        pool: idle.pool,
+        cfg: idle.cfg,
+      },
+      prefix,
+    ))
   }
 }
 
@@ -134,6 +120,6 @@ where
   HioFramedStream<S, C>: fmt::Debug,
 {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    fmt::Debug::fmt(&self.inner, f)
+    fmt::Debug::fmt(&self.0, f)
   }
 }

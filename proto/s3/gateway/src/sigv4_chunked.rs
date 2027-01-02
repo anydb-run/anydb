@@ -106,7 +106,7 @@ impl RawBodySrc {
   pub(crate) fn from_ctx<G>(ctx: &Ctx<G>) -> Self {
     match ctx.take_stream_body() {
       Some(body) => Self::Stream(body),
-      None => Self::Buf(LocalBuf::copy_from_slice(ctx.body())),
+      None => Self::Buf(ctx.body_buf().clone()),
     }
   }
 
@@ -363,6 +363,18 @@ impl ReqPayloadStream {
 
   pub(crate) fn with_prebuffered(data: Vec<u8>) -> Self {
     Self::from_slice(data)
+  }
+
+  pub(crate) fn with_prebuffered_local(buf: LocalBuf) -> Self {
+    let len = buf.len() as u64;
+    Self {
+      src: PayloadSource::Raw(RawBodySrc::Buf(buf)),
+      declared_len: Some(len),
+      expected_sha256: None,
+      plain_sha256: None,
+      decoder: None,
+      done: false,
+    }
   }
 
   pub(crate) const fn declared_plain_len(&self) -> Option<u64> {

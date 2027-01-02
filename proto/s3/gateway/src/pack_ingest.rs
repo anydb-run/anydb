@@ -1,7 +1,7 @@
 //! Bounded payload ingestion and outcome normalization for `Placement::Pack` `PUT`s.
 
 use anydb_obj_s3::{BlobRef, INLINE_MAX_BYTE, ObjectCurrentRecord, PACK_MAX_BYTE, Placement};
-use anydb_spi_kv::{CdcSource, KvStore};
+use anydb_spi_kv::{CdcSource, KeyVersion, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::AuthSession;
 use anydb_tenant::ResourceRecord;
@@ -23,7 +23,7 @@ use crate::{
   sha256_stream::PayloadDigestAcc,
   sigv4_chunked::ReqPayloadStream,
   usage_ops::WriteQuotaReq,
-  usage_quota::{QuotaReservation, S3QuotaLeaseSpi, S3UsageSink},
+  usage_quota::{QuotaReservation, S3BucketQuotaCfg, S3QuotaLeaseSpi, S3UsageSink},
 };
 
 fn invalid(msg: &'static str) -> S3Error {
@@ -59,6 +59,7 @@ pub(crate) struct PackPutReq<'a> {
   pub(crate) declared_plain_len: u64,
   pub(crate) content_type: &'a str,
   pub(crate) known_prev: Option<Option<&'a ObjectCurrentRecord>>,
+  pub(crate) prefetched_quota: Option<Option<(S3BucketQuotaCfg, KeyVersion)>>,
 }
 
 /// Returns `(plain_len, stored_len)` when a declared payload belongs to `Placement::Pack`.
@@ -104,6 +105,7 @@ where
       declared_plain_len,
       content_type,
       known_prev,
+      prefetched_quota,
     } = req;
     let mut digest_acc = PayloadDigestAcc::from_ctx(ctx)?;
     if let Some(limit) = max_body_len
@@ -122,6 +124,7 @@ where
         key,
         known_prev,
         new_size: declared_plain_len,
+        prefetched_quota,
       })
       .await?
     {
@@ -136,15 +139,16 @@ where
     })?;
     let mut plain = Vec::with_capacity(usize::try_from(declared_plain_len).unwrap_or(0));
     while let Some(chunk) = payload.next_plain_chunk().await? {
-      plain.extend_from_slice(chunk.as_slice());
-      if plain.len() as u64 > declared_plain_len {
+      let slice = chunk.as_slice();
+      if (plain.len() as u64).saturating_add(slice.len() as u64) > declared_plain_len {
         return Err(invalid("payload exceeds declared Content-Length"));
       }
+      digest_acc.update(slice);
+      plain.extend_from_slice(slice);
     }
     if plain.len() as u64 != declared_plain_len {
       return Err(invalid("payload size differs from declared Content-Length"));
     }
-    digest_acc.update(&plain);
     let (etag, checksum) = digest_acc.finish()?;
     let quota_guard = match quota_state {
       PreflightQuota::Reserved(guard) => Some(guard),
@@ -159,6 +163,7 @@ where
             key,
             known_prev,
             new_size: declared_plain_len,
+            prefetched_quota,
           })
           .await?
       }

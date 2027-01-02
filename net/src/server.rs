@@ -1,4 +1,4 @@
-//! Generic per-core server driver backed by [`hio_conn::CoreServer`].
+//! Generic per-core server driver backed by `hio_conn::CoreServer`.
 
 use core::{convert::Infallible, future::Future, marker::PhantomData, time::Duration};
 use std::rc::Rc;
@@ -17,24 +17,17 @@ use hio_conn::{
 };
 use hio_exec::{Either, JoinHandle, SchedGroup, select, timeout, try_spawn_local_in};
 use hio_sync::AbortToken;
-use hio_tcp::TcpStream as HioTcpStream;
 use hio_tls::TlsState;
 use hio_trait::IoError;
-use hio_uds::UnixStream as HioUnixStream;
 
 use crate::{
-  Error,
+  Error, PlatDriver, TcpStream, UnixStream,
   cancel::CancelPort,
   idle::{IdleSlotHandle, from_hio_resumed, table::IdleSessionBridge},
   listener::NetListener,
-  rt::PlatDriver,
-  stream::from_hio_idle_tls,
+  stream::{from_hio_tls, into_hio_tls},
 };
 
-type TcpStream = HioTcpStream<PlatDriver>;
-type UnixStream = HioUnixStream<PlatDriver>;
-
-/// Background scheduling group aligned with `hio_conn` (`id = 1`, share `250`).
 const BACKGROUND_GROUP: SchedGroup = match SchedGroup::from_raw(1) {
   Some(group) => group,
   None => SchedGroup::DEFAULT,
@@ -44,42 +37,30 @@ const BACKGROUND_GROUP: SchedGroup = match SchedGroup::from_raw(1) {
 pub type RawConn = HioRawConn<PlatDriver>;
 
 /// Request to park one dehydrated connection into the shared idle pool.
-pub type IdleParkReq<S> = SpiIdleParkReq<HioTcpStream<PlatDriver>, S, Box<TlsState>>;
+pub type IdleParkReq<S> = SpiIdleParkReq<TcpStream, S, Box<TlsState>>;
 
 /// Unparked and rehydrated connection returned from the shared idle pool.
-pub type ResumedConn<S> = SpiResumedConnGeneric<HioTcpStream<PlatDriver>, S, Box<TlsState>>;
+pub type ResumedConn<S> = SpiResumedConnGeneric<TcpStream, S, Box<TlsState>>;
 
-/// Static adapter converting between [`anydb_spi_net::IdleTls`] and [`hio_conn::IdleTls`].
-pub trait UserTlsBridge: Sized {
-  /// Converts SPI userspace TLS state into `hio_conn`'s parked representation.
+/// Internal adapter converting between SPI userspace TLS state and `hio_conn::IdleTls`.
+pub trait SpiTlsConv: Sized {
   fn into_hio_tls(tls: SpiIdleTls<Self>) -> HioIdleTls;
-
-  /// Converts `hio_conn`'s parked TLS state into the SPI representation.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`hio_conn::Error::Protocol`] when a protocol declaring no userspace
-  /// TLS receives unexpected userspace TLS state.
   fn from_hio_tls(tls: HioIdleTls) -> HioResult<SpiIdleTls<Self>>;
 }
 
-impl UserTlsBridge for Box<TlsState> {
+impl SpiTlsConv for Box<TlsState> {
   #[inline]
   fn into_hio_tls(tls: SpiIdleTls<Self>) -> HioIdleTls {
-    match tls {
-      SpiIdleTls::Plain => HioIdleTls::Plain,
-      SpiIdleTls::Ktls => HioIdleTls::Ktls,
-      SpiIdleTls::UserTls(state) => HioIdleTls::UserTls(state),
-    }
+    into_hio_tls(tls)
   }
 
   #[inline]
   fn from_hio_tls(tls: HioIdleTls) -> HioResult<SpiIdleTls<Self>> {
-    Ok(from_hio_idle_tls(tls))
+    Ok(from_hio_tls(tls))
   }
 }
 
-impl UserTlsBridge for Infallible {
+impl SpiTlsConv for Infallible {
   #[inline]
   fn into_hio_tls(tls: SpiIdleTls<Self>) -> HioIdleTls {
     match tls {
@@ -104,10 +85,6 @@ impl UserTlsBridge for Infallible {
 /// Lifecycle callbacks a protocol handler observes beside [`CoreServer`].
 pub trait CoreHook<H: SpiProtocolServer>: 'static {
   /// Admits a newly accepted connection before its handshake runs.
-  ///
-  /// # Errors
-  ///
-  /// Rejects the connection when the hook refuses admission.
   fn conn_accept(&self, _id: u64) -> crate::Result<()> {
     Ok(())
   }
@@ -129,8 +106,7 @@ pub trait CoreHook<H: SpiProtocolServer>: 'static {
     async {}
   }
 
-  /// Delivers the protocol's idle-timeout diagnostic to one unparked
-  /// connection and closes it.
+  /// Delivers the protocol's idle-timeout diagnostic to one unparked connection and closes it.
   fn idle_timeout(&self, _conn: ResumedConn<H::Session>) -> impl Future<Output = ()> {
     async {}
   }
@@ -149,18 +125,14 @@ fn net_err_to_hio(err: NetErr) -> HioError {
   }
 }
 
-/// Adapts a public [`anydb_spi_net::ProtocolServerSpi`] to [`hio_conn::ProtocolServer`].
-struct ProtocolServerBridge<H> {
-  /// Inner SPI protocol handler shared with the per-core cancel consumer.
-  handler: Rc<H>,
-}
+struct ProtocolServerBridge<H>(Rc<H>);
 
 impl<H> HioProtocolServer<PlatDriver> for ProtocolServerBridge<H>
 where
   H: SpiProtocolServer,
   H::TcpStream: From<TcpStream> + Into<TcpStream>,
   H::UdsStream: From<UnixStream> + Into<UnixStream>,
-  H::UserTls: UserTlsBridge,
+  H::UserTls: SpiTlsConv,
 {
   type Conn = H::Conn;
   type Idle = IdleSessionBridge<H::Session>;
@@ -174,15 +146,10 @@ where
       HioRawConn::Tcp(stream, peer) => SpiRawConn::Tcp(stream.into(), peer),
       HioRawConn::Uds(stream) => SpiRawConn::Uds(stream.into()),
     };
-    let outcome = self
-      .handler
-      .handshake(raw, abort)
-      .await
-      .map_err(net_err_to_hio)?;
-    Ok(match outcome {
-      HandshakeOutcome::Conn(conn) => HioHandshakeOutcome::Conn(conn),
-      HandshakeOutcome::Cancel => HioHandshakeOutcome::Cancel,
-    })
+    match self.0.handshake(raw, abort).await.map_err(net_err_to_hio)? {
+      HandshakeOutcome::Conn(conn) => Ok(HioHandshakeOutcome::Conn(conn)),
+      HandshakeOutcome::Cancel => Ok(HioHandshakeOutcome::Cancel),
+    }
   }
 
   async fn run_active(
@@ -191,7 +158,7 @@ where
     abort: AbortToken,
     idle_park_delay: Duration,
   ) -> HioRunOutcome<PlatDriver, Self::Idle> {
-    match self.handler.run_active(conn, abort, idle_park_delay).await {
+    match self.0.run_active(conn, abort, idle_park_delay).await {
       SpiRunOutcome::Closed => HioRunOutcome::Closed,
       SpiRunOutcome::Idle(req) => {
         let req = *req;
@@ -222,11 +189,7 @@ where
       rx_prefix: idle.rx_prefix,
       session: idle.session.0,
     };
-    self
-      .handler
-      .resume(spi_idle, abort)
-      .await
-      .map_err(net_err_to_hio)
+    self.0.resume(spi_idle, abort).await.map_err(net_err_to_hio)
   }
 
   #[inline]
@@ -236,7 +199,7 @@ where
     rx_buf: &[u8],
     tx_buf: &mut Vec<u8>,
   ) -> HioInlineOutcome {
-    match self.handler.try_inline_idle(&mut slot.0, rx_buf, tx_buf) {
+    match self.0.try_inline_idle(&mut slot.0, rx_buf, tx_buf) {
       InlineOutcome::Handled { consumed } => HioInlineOutcome::Handled { consumed },
       InlineOutcome::Unpark => HioInlineOutcome::Unpark,
       InlineOutcome::Close => HioInlineOutcome::Close,
@@ -245,76 +208,62 @@ where
 
   #[inline]
   fn handle_cancel(&self, id: u64, secret: &[u8]) -> bool {
-    self.handler.handle_cancel(id, secret)
+    self.0.handle_cancel(id, secret)
   }
 }
 
-/// Adapts an AnyDB [`CoreHook`] to [`hio_conn::CoreHook`].
-struct CoreHookBridge<H, K> {
-  /// Inner AnyDB lifecycle observer.
-  hook: K,
-  /// Handler type marker.
-  _handler: PhantomData<fn() -> H>,
-}
+struct CoreHookBridge<H, K>(K, PhantomData<fn() -> H>);
 
 impl<H, K> HioCoreHook<PlatDriver, ProtocolServerBridge<H>> for CoreHookBridge<H, K>
 where
   H: SpiProtocolServer + 'static,
   H::TcpStream: From<TcpStream> + Into<TcpStream>,
   H::UdsStream: From<UnixStream> + Into<UnixStream>,
-  H::UserTls: UserTlsBridge,
+  H::UserTls: SpiTlsConv,
   K: CoreHook<H>,
 {
   type Lease = ();
 
   #[inline]
   fn conn_accept(&self, id: u64) -> HioResult<Self::Lease> {
-    self.hook.conn_accept(id)
+    self.0.conn_accept(id)
   }
-
   #[inline]
   fn conn_started(&self, id: u64, conn: &mut H::Conn) {
-    self.hook.conn_started(id, conn);
+    self.0.conn_started(id, conn);
   }
-
   #[inline]
   fn conn_resumed(&self, id: u64, conn: &mut H::Conn) {
-    self.hook.conn_resumed(id, conn);
+    self.0.conn_resumed(id, conn);
   }
-
   #[inline]
   fn conn_closed(&self, id: u64) -> impl Future<Output = ()> {
-    self.hook.conn_closed(id)
+    self.0.conn_closed(id)
   }
-
   #[inline]
   fn shutdown_started(&self) {
-    self.hook.shutdown_started();
+    self.0.shutdown_started();
   }
-
   #[inline]
   fn shutdown_idle(
     &self,
     conn: HioResumedConn<PlatDriver, IdleSessionBridge<H::Session>>,
   ) -> impl Future<Output = ()> {
-    self.hook.shutdown_idle(from_hio_resumed(conn))
+    self.0.shutdown_idle(from_hio_resumed(conn))
   }
-
   #[inline]
   fn idle_timeout(
     &self,
     conn: HioResumedConn<PlatDriver, IdleSessionBridge<H::Session>>,
   ) -> impl Future<Output = ()> {
-    self.hook.idle_timeout(from_hio_resumed(conn))
+    self.0.idle_timeout(from_hio_resumed(conn))
   }
-
   #[inline]
   fn shutdown_abort(&self) {
-    self.hook.shutdown_abort();
+    self.0.shutdown_abort();
   }
 }
 
-/// Guard ensuring the cancel consumer task stops if [`CoreServer::run`] returns or drops early.
 struct CancelTaskGuard(Option<JoinHandle<()>>);
 
 impl Drop for CancelTaskGuard {
@@ -325,7 +274,6 @@ impl Drop for CancelTaskGuard {
   }
 }
 
-/// Concrete `hio_conn::CoreServer` specialization driven by [`CoreServer`].
 type InnerCoreServer<H, K> =
   HioCoreServer<PlatDriver, ProtocolServerBridge<H>, CoreHookBridge<H, K>>;
 
@@ -335,18 +283,13 @@ where
   H: SpiProtocolServer + 'static,
   H::TcpStream: From<TcpStream> + Into<TcpStream>,
   H::UdsStream: From<UnixStream> + Into<UnixStream>,
-  H::UserTls: UserTlsBridge,
+  H::UserTls: SpiTlsConv,
   K: CoreHook<H>,
 {
-  /// Underlying `hio_conn` core server.
   inner: InnerCoreServer<H, K>,
-  /// Shared protocol handler also driven directly by the bounded cancel consumer.
   handler: Rc<H>,
-  /// Shutdown latch shared with the bounded cancel consumer task.
   stop: Shutdown,
-  /// Optional bounded cross-core cancel receiver consumed directly by this core.
   cancel_port: Option<CancelPort>,
-  /// Shared idle-slot handle keeping an O(1) `pid -> SlabKey` index via observer.
   slots: IdleSlotHandle<H::Session>,
 }
 
@@ -355,16 +298,12 @@ where
   H: SpiProtocolServer + 'static,
   H::TcpStream: From<TcpStream> + Into<TcpStream>,
   H::UdsStream: From<UnixStream> + Into<UnixStream>,
-  H::UserTls: UserTlsBridge,
+  H::UserTls: SpiTlsConv,
   K: CoreHook<H>,
   H::Conn: 'static,
   H::Session: 'static,
 {
   /// Builds the driver around one listener, protocol handler and lifecycle hook.
-  ///
-  /// # Errors
-  ///
-  /// Returns the idle-pool construction failure.
   pub fn build(
     listener: NetListener,
     handler: H,
@@ -373,17 +312,10 @@ where
     stop: Shutdown,
   ) -> crate::Result<Self> {
     let handler = Rc::new(handler);
-    let bridge_handler = ProtocolServerBridge {
-      handler: Rc::clone(&handler),
-    };
-    let bridge_hook = CoreHookBridge {
-      hook,
-      _handler: PhantomData,
-    };
     let inner = HioCoreServer::build(
       listener.into_inner(),
-      bridge_handler,
-      bridge_hook,
+      ProtocolServerBridge(Rc::clone(&handler)),
+      CoreHookBridge(hook, PhantomData),
       cfg,
       stop.clone(),
     )?;
@@ -434,20 +366,12 @@ where
   }
 
   /// Serves accepted connections until the stop latch fires.
-  ///
-  /// # Errors
-  ///
-  /// Returns a listener ownership or cancel consumer spawn error; per-connection
-  /// failures close that connection and leave the core running.
   pub async fn run(mut self) -> crate::Result<()> {
     let cancel_task = if let Some(mut port) = self.cancel_port.take() {
       let handler = Rc::clone(&self.handler);
       let stop = self.stop.clone();
       let task = try_spawn_local_in(BACKGROUND_GROUP, async move {
-        loop {
-          if stop.hit() {
-            break;
-          }
+        while !stop.hit() {
           match select(stop.wait(), port.recv()).await {
             Either::Left(()) => break,
             Either::Right(Some(req)) => {
@@ -473,7 +397,7 @@ where
       if !self.stop.hit() {
         task.cancel();
       }
-      let _ = timeout(Duration::from_millis(500), &mut task).await;
+      let _ = timeout(Duration::from_millis(500), &mut task).await; // reason: best-effort bounded cancel task shutdown
       if !task.is_finished() {
         task.cancel();
       }

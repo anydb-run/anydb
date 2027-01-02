@@ -586,6 +586,7 @@ impl<
             versioning: BucketVersioningState::Unversioned,
             key,
             known_prev: None,
+            prefetched_quota: None,
           }),
         },
         payload,

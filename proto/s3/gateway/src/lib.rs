@@ -40,6 +40,7 @@ mod post_policy;
 pub mod server;
 mod sha256_stream;
 pub mod sigv4;
+mod sigv4_cache;
 mod sigv4_chunked;
 mod sigv4_sign;
 mod sse_crypto;
@@ -79,6 +80,9 @@ pub use server::{
 };
 pub use sigv4::{
   SigV4PresignOpts, SigV4SignReq, presign_sigv4_query, presign_sigv4_query_with, sign_sigv4_headers,
+};
+pub use sigv4_cache::{
+  SIGNING_KEY_CACHE_CAP, SigningKeyCache, cached_signing_key, verify_request_with_cache,
 };
 pub use usage_quota::{
   DEFAULT_USAGE_FLUSH_THRESHOLD, DEFAULT_USAGE_HARD_CAP, KvQuotaLease, NoopQuotaLease,

@@ -5,15 +5,10 @@ use std::{io, rc::Rc};
 
 use anydb_net::IdleConnPool;
 use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, NetResult};
+use hio::{PlatDriver, PlatPlatform, current_net_core};
 use hio_exec::swap_current_driver;
-#[cfg(target_os = "linux")]
-use hio_linux::{LinuxDriver as PlatDriver, LinuxPlatform as PlatPlatform};
-#[cfg(target_os = "macos")]
-use hio_mac::{MacDriver as PlatDriver, MacPlatform as PlatPlatform};
 use hio_net::{release_active_net_core, try_current_net_core};
 use hio_trait::{DriverCfg, Platform};
-#[cfg(target_os = "windows")]
-use hio_win::{WinDriver as PlatDriver, WinPlatform as PlatPlatform};
 
 struct StubSession {
   idle_timeout_ms: u64,
@@ -52,7 +47,7 @@ fn rt_helper_uses_shared_base_cache() {
 
 #[hio::test]
 async fn idle_pool_builds_on_shared_base_cache() -> io::Result<()> {
-  let core = hio::current_net_core();
+  let core = current_net_core();
   let base_core = try_current_net_core::<PlatDriver>().expect("base net core");
   assert!(Rc::ptr_eq(core.pool_rc(), base_core.pool_rc()));
   let pool = IdleConnPool::<StubSession>::new(4).map_err(io::Error::other)?;

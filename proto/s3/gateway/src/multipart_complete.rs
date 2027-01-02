@@ -124,6 +124,7 @@ impl<
           key,
           known_prev: Some(known_prev_cur.as_ref().map(|(c, _)| c)),
           new_size: total_size,
+          prefetched_quota: None,
         })
         .await
     })

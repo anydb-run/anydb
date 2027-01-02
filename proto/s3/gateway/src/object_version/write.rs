@@ -5,11 +5,12 @@ use anydb_obj_s3::{
   key::{object_current_key, object_version_key},
   stage_bucket_event,
 };
-use anydb_spi_kv::{CdcSource, KeyRange, KvPair, KvStore, KvTxn, ShardFence};
+use anydb_spi_kv::{CdcSource, KeyRange, KeyVersion, KvPair, KvStore, KvTxn, ShardFence};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_tenant::AuthSession;
 use anydb_tenant::ResourceRecord;
 use hio::srv::Response;
+use hio_exec::try_join;
 
 use super::{ExtractedHeaders, denied, enforce_delete_lock, internal};
 use crate::{
@@ -18,7 +19,7 @@ use crate::{
     ObjectLockConfig,
   },
   checksum::{SseEnvScope, SseTargetScope, apply_checksum_header},
-  error::{S3ErrCode, S3Error, S3Result},
+  error::{S3ErrCode, S3Error, S3Result, retry_s3_kv},
   meta::{
     BlobEntry, ChecksumDigest, GatewayTxnSink, ObjStatDelta, ObjectExtraMeta, ObjectVersionMeta,
     OrphanBlob, S3Store, SseAlg, SseCAlg, SseMeta, StoredVersionId, VersionListEntry,
@@ -26,10 +27,10 @@ use crate::{
     validate_placement_extra_pair, version_list_key, version_list_object_range, version_meta_key,
   },
   multipart::apply_sse_headers,
-  object::build_event_payload,
+  object::{build_event_payload, check_current_write_preconditions},
   pack::PackRefWrite,
   usage_ops::UsageDeltaSummary,
-  usage_quota::{S3QuotaLeaseSpi, S3UsageSink},
+  usage_quota::{S3BucketQuotaCfg, S3QuotaLeaseSpi, S3UsageSink},
 };
 
 pub(crate) struct WriteObjectSpec<'a> {
@@ -106,6 +107,44 @@ impl<
       None => None,
     };
     Ok((ver, lock, enc))
+  }
+
+  /// Fetches `(versioning, lock_cfg, enc_cfg)` and `CFG_QUOTA` in one parallel round-trip,
+  /// overlapping `load_current_record_only` when conditional headers are present.
+  pub(crate) async fn prefetch_put_state(
+    &self,
+    bucket_id: u64,
+    incarnation: u64,
+    key: &str,
+    if_match: Option<&str>,
+    if_none_match: Option<&str>,
+  ) -> S3Result<(
+    Option<Option<(ObjectCurrentRecord, Option<ObjectExtraMeta>)>>,
+    (
+      BucketVersioningState,
+      Option<ObjectLockConfig>,
+      Option<BucketEncryptionConfig>,
+    ),
+    Option<(S3BucketQuotaCfg, KeyVersion)>,
+  )> {
+    let fetch_cfgs = || async {
+      try_join(
+        retry_s3_kv(8, || async { self.load_bucket_write_cfgs(bucket_id).await }),
+        retry_s3_kv(8, || async {
+          self.load_quota_cfg_versioned(bucket_id, incarnation).await
+        }),
+      )
+      .await
+    };
+    if if_match.is_some() || if_none_match.is_some() {
+      let (loaded, (cfgs, quota_cfg)) =
+        try_join(self.load_current_record_only(bucket_id, key), fetch_cfgs()).await?;
+      check_current_write_preconditions(loaded.as_ref(), if_match, if_none_match)?;
+      Ok((Some(loaded.map(|c| (c, None))), cfgs, quota_cfg))
+    } else {
+      let (cfgs, quota_cfg) = fetch_cfgs().await?;
+      Ok((None, cfgs, quota_cfg))
+    }
   }
 
   /// Resolves either current object or an explicit `versionId`. Returns `(cur, extra, is_delete_marker)`.
@@ -660,6 +699,7 @@ pub(crate) struct PutWriteSpec<'a> {
   pub if_match: Option<&'a str>,
   pub if_none_match: Option<&'a str>,
   pub event_kind: &'a str,
+  pub prefetched_quota: Option<Option<(S3BucketQuotaCfg, KeyVersion)>>,
 }
 
 pub(crate) struct PutWriteOutcome {

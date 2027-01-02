@@ -1,19 +1,16 @@
-//! Plaintext 256 KiB coalesced streaming ingestion and producer pipeline.
+//! Plaintext 256 KiB coalesced streaming ingestion without extra task/channel hops.
 
 use core::{cell::RefCell, mem};
-use std::rc::Rc;
 
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{
   ChecksumAlg, DEFAULT_CHUNK_BYTE, ObjErr, ObjStore, ObjStreamStore, StreamPutInit,
 };
 use crc32c_simd::crc32c_append;
-use hio::sync::{AbortGuard, AbortToken, TryRecvError, mpsc};
-use hio_exec::{Either, select, spawn_local};
 
 use super::{
-  PlainStreamWriteReq, StreamFinishStats, StreamWriteParts, UPLOAD_PIPELINE_CAP,
-  put_cond_for_payload, send_or_abort, verify_stream_meta_stats,
+  PlainStreamWriteReq, StreamFinishStats, StreamWriteParts, put_cond_for_payload,
+  verify_stream_meta_stats,
 };
 use crate::{
   error::{S3ErrCode, S3Error, S3Result},
@@ -45,90 +42,40 @@ impl<
     let cond = put_cond_for_payload(false, content_type);
     let init = StreamPutInit::new(ok.clone(), cond).with_checksum_alg(ChecksumAlg::Crc32c);
 
-    if declared_len.is_some_and(|d| d <= DEFAULT_CHUNK_BYTE as u64) {
-      let coalescer_cell = RefCell::new(Some(PlainChunkCoalescer::new(
-        head_buf,
-        payload,
-        digest_acc,
-        declared_len,
-      )));
-      let err_cell: RefCell<Option<S3Error>> = RefCell::new(None);
-      let put_res = self
-        .obj
-        .put_stream(init, || async {
-          let Some(mut co) = coalescer_cell.borrow_mut().take() else {
-            return Err(ObjErr::Cancelled);
-          };
-          let res = co.next_chunk().await;
-          *coalescer_cell.borrow_mut() = Some(co);
-          match res {
-            Ok(chunk) => Ok(chunk),
-            Err(err) => {
-              *err_cell.borrow_mut() = Some(err);
-              Err(ObjErr::Cancelled)
-            }
-          }
-        })
-        .await;
-      if let Some(err) = err_cell.into_inner() {
-        return Err(err);
-      }
-      let meta = put_res?;
-      let stats = coalescer_cell
-        .into_inner()
-        .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "missing plain chunk coalescer"))?
-        .finish()?;
-      return verify_stream_meta_stats(&meta, stats);
-    }
-
-    let (tx, rx) = mpsc::channel::<S3Result<Vec<u8>>>(UPLOAD_PIPELINE_CAP);
-    let abort_guard = AbortGuard::new();
-    let abort_tok = abort_guard.token();
-    let stats_slot: Rc<RefCell<Option<StreamFinishStats>>> = Rc::new(RefCell::new(None));
-    let producer_init = RefCell::new(Some((
-      PlainChunkCoalescer::new(head_buf, payload, digest_acc, declared_len),
-      tx,
-      abort_tok,
-      Rc::clone(&stats_slot),
+    // Drive the coalescer directly inside the pull-based `put_stream` future on this single-core
+    // executor, avoiding per-upload `spawn_local` + `mpsc` channel overhead while keeping backpressure.
+    let coalescer_cell = RefCell::new(Some(PlainChunkCoalescer::new(
+      head_buf,
+      payload,
+      digest_acc,
+      declared_len,
     )));
-    let rx_cell = RefCell::new(Some(rx));
     let err_cell: RefCell<Option<S3Error>> = RefCell::new(None);
-
     let put_res = self
       .obj
       .put_stream(init, || async {
-        if let Some((coalescer, tx, abort_tok, stats_out)) = producer_init.borrow_mut().take() {
-          spawn_plain_producer(coalescer, tx, abort_tok, stats_out);
-        }
-        let Some(mut r) = rx_cell.borrow_mut().take() else {
+        let Some(mut co) = coalescer_cell.borrow_mut().take() else {
           return Err(ObjErr::Cancelled);
         };
-        let item = match r.try_recv() {
-          Ok(v) => Some(v),
-          Err(TryRecvError::Closed) => None,
-          Err(TryRecvError::Empty) => r.recv().await,
-        };
-        *rx_cell.borrow_mut() = Some(r);
-        match item {
-          Some(Ok(chunk)) => Ok(Some(chunk)),
-          Some(Err(err)) => {
+        let res = co.next_chunk().await;
+        *coalescer_cell.borrow_mut() = Some(co);
+        match res {
+          Ok(chunk) => Ok(chunk),
+          Err(err) => {
             *err_cell.borrow_mut() = Some(err);
             Err(ObjErr::Cancelled)
           }
-          None => Ok(None),
         }
       })
       .await;
-    drop(abort_guard);
-
     if let Some(err) = err_cell.into_inner() {
       return Err(err);
     }
     let meta = put_res?;
-    let stats = stats_slot
-      .borrow_mut()
-      .take()
-      .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "missing stream upload stats"))?;
+    let stats = coalescer_cell
+      .into_inner()
+      .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "missing plain chunk coalescer"))?
+      .finish()?;
     verify_stream_meta_stats(&meta, stats)
   }
 }
@@ -297,47 +244,4 @@ impl PlainChunkCoalescer {
       checksum,
     })
   }
-}
-
-fn spawn_plain_producer(
-  mut coalescer: PlainChunkCoalescer,
-  tx: mpsc::Sender<S3Result<Vec<u8>>>,
-  abort_tok: AbortToken,
-  stats_out: Rc<RefCell<Option<StreamFinishStats>>>,
-) {
-  spawn_local(async move {
-    loop {
-      if abort_tok.is_aborted() || tx.is_closed() {
-        break;
-      }
-      let next_res = match select(abort_tok.aborted(), coalescer.next_chunk()).await {
-        Either::Left(_) => break,
-        Either::Right(res) => res,
-      };
-      match next_res {
-        Ok(Some(chunk)) => {
-          if !send_or_abort(&tx, &abort_tok, Ok(chunk)).await {
-            break;
-          }
-        }
-        Ok(None) => {
-          match coalescer.finish() {
-            Ok(stats) => {
-              *stats_out.borrow_mut() = Some(stats);
-            }
-            Err(err) => {
-              send_or_abort(&tx, &abort_tok, Err(err)).await;
-            }
-          }
-          break;
-        }
-        Err(err) => {
-          send_or_abort(&tx, &abort_tok, Err(err)).await;
-          break;
-        }
-      }
-    }
-    drop(tx);
-  })
-  .detach();
 }

@@ -9,11 +9,13 @@ use anydb_spi_type::{EngineId, PrincipalId, TenantId};
 use anydb_tenant::{CAP_TENANT_ADMIN, CredentialRecord, TenantPlane};
 use aws_sigv4::{
   CanonicalInput, EMPTY_SHA256_HEX, HeaderLookup, STREAMING_SIGNED, STREAMING_SIGNED_TRAILER,
-  STREAMING_UNSIGNED_TRAILER, UNSIGNED_PAYLOAD, ct_eq, derive_signing_key, parse_request,
-  parse_sha256_hex, verify_request,
+  STREAMING_UNSIGNED_TRAILER, UNSIGNED_PAYLOAD, ct_eq, parse_request, parse_sha256_hex,
 };
 use byte_hex::{encode_hex, encode_hex_32};
-use hio::srv::{Ctx, Method};
+use hio::{
+  buf::LocalBuf,
+  srv::{Ctx, Method},
+};
 use hio_exec::cold::debug_cold_pin;
 use hio_http_base::grammar::split_port;
 use icode::{Decode, Encode};
@@ -29,6 +31,7 @@ use crate::{
     denied, encode_s3_access_key_u64, now_ms, now_secs, percent_decode, resolve_s3_auth_credential,
   },
   error::{S3ErrCode, S3Error, S3Result, retry_s3_kv},
+  sigv4_cache::verify_request_cached,
   sigv4_chunked::{AwsChunkedCfg, ReqPayloadStream, StreamingKind},
 };
 
@@ -348,7 +351,7 @@ async fn verify_hdr_payload_sha256<G>(
   hdr_hash: &str,
   streaming: &mut Option<StreamingKind>,
   stream_sha256: &mut Option<[u8; 32]>,
-  prebuffered_body: &mut Option<Vec<u8>>,
+  prebuffered_body: &mut Option<LocalBuf>,
 ) -> S3Result<PayloadSha256> {
   let hdr_hash = hdr_hash.trim();
   if hdr_hash.eq_ignore_ascii_case(UNSIGNED_PAYLOAD) {
@@ -382,7 +385,7 @@ async fn verify_hdr_payload_sha256<G>(
       if !hdr_sha256_eq(hdr_hash, &computed) {
         return Err(S3Error::new(S3ErrCode::ContentSha256Mismatch, SHA_MISMATCH));
       }
-      *prebuffered_body = Some(buf.as_slice().to_vec());
+      *prebuffered_body = Some(buf);
       return Ok(PayloadSha256::Hex(computed));
     }
     let parsed = parse_sha256_hex(hdr_hash)
@@ -436,7 +439,7 @@ pub(crate) async fn authenticate_sigv4_stream_or_anon<G, S: KvStore + CdcSource 
 
   let mut streaming: Option<StreamingKind> = None;
   let mut stream_sha256: Option<[u8; 32]> = None;
-  let mut prebuffered_body: Option<Vec<u8>> = None;
+  let mut prebuffered_body: Option<LocalBuf> = None;
   let payload_hash = if parsed.presigned() {
     match ctx.header("x-amz-content-sha256") {
       None => PayloadSha256::Static(UNSIGNED_PAYLOAD),
@@ -509,7 +512,7 @@ pub(crate) async fn authenticate_sigv4_stream_or_anon<G, S: KvStore + CdcSource 
       scope,
     } => (*tenant_id, principal, scope.secret.as_slice(), Some(scope)),
   };
-  let seed_sig = verify_request(
+  let (seed_sig, k_signing) = verify_request_cached(
     &parsed,
     &canon_input,
     secret,
@@ -534,28 +537,25 @@ pub(crate) async fn authenticate_sigv4_stream_or_anon<G, S: KvStore + CdcSource 
         scope,
         token: parsed.security_token(),
         streaming,
-        prebuffered_body: prebuffered_body.as_deref(),
+        prebuffered_body: prebuffered_body.as_ref().map(LocalBuf::as_slice),
       },
     )?,
   }
 
   let payload_stream = if let Some(buf) = prebuffered_body {
-    ReqPayloadStream::with_prebuffered(buf)
+    ReqPayloadStream::with_prebuffered_local(buf)
   } else {
-    let chunked_cfg = streaming.map(|kind| {
-      let k_signing = if kind == StreamingKind::UnsignedTrailer {
+    let chunked_cfg = streaming.map(|kind| AwsChunkedCfg {
+      kind,
+      trailer_hdr: ctx.header("x-amz-trailer").map(str::to_owned),
+      k_signing: if kind == StreamingKind::UnsignedTrailer {
         [0_u8; 32]
       } else {
-        derive_signing_key(secret, parsed.date(), parsed.region(), "s3")
-      };
-      AwsChunkedCfg {
-        kind,
-        trailer_hdr: ctx.header("x-amz-trailer").map(str::to_owned),
-        k_signing,
-        amz_date: parsed.amz_date().to_owned(),
-        scope: parsed.credential_scope(),
-        seed_sig,
-      }
+        k_signing
+      },
+      amz_date: parsed.amz_date().to_owned(),
+      scope: parsed.credential_scope(),
+      seed_sig,
     });
     ReqPayloadStream::from_ctx(ctx, stream_sha256, chunked_cfg)?
   };
@@ -588,8 +588,6 @@ const MAX_SCOPED_TTL_SECS: u64 = 604_800;
 fn invalid_argument(msg: &str) -> S3Error {
   S3Error::new(S3ErrCode::InvalidArgument, msg)
 }
-
-/// Wire payload persisted in `CredentialRow::verifier` for scoped session credentials.
 #[derive(Encode, Decode)]
 struct ScopedCredWire {
   magic: [u8; 4],

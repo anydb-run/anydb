@@ -6,17 +6,13 @@ mod ssec;
 use core::cell::RefCell;
 
 use anydb_obj_s3::{INLINE_MAX_BYTE, ObjectCurrentRecord};
-use anydb_spi_kv::{CdcSource, KvStore};
+use anydb_spi_kv::{CdcSource, KeyVersion, KvStore};
 use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjKey, ObjMeta, ObjStore, ObjStreamStore, PutCond};
 use anydb_spi_tenant::AuthSession;
 use anydb_spi_type::{EngineId, TenantId};
 use anydb_tenant::ResourceRecord;
 use crc32c_simd::crc32c;
-use hio::{
-  srv::Ctx,
-  sync::{AbortToken, TrySendError, mpsc},
-};
-use hio_exec::{Either, select};
+use hio::srv::Ctx;
 
 use crate::{
   auth::{check_gate_fresh_synced, refresh_tenant_state},
@@ -32,10 +28,8 @@ use crate::{
   sigv4_chunked::ReqPayloadStream,
   ssec_mp::StreamMpWriteReq,
   usage_ops::{PartQuotaReq, WriteQuotaReq},
-  usage_quota::{QuotaReservation, S3QuotaLeaseSpi, S3UsageSink},
+  usage_quota::{QuotaReservation, S3BucketQuotaCfg, S3QuotaLeaseSpi, S3UsageSink},
 };
-
-const UPLOAD_PIPELINE_CAP: usize = 4;
 
 struct StreamFinishStats {
   crc32c: u32,
@@ -92,6 +86,7 @@ pub(crate) struct StreamQuotaCtx<'a> {
   pub versioning: BucketVersioningState,
   pub key: &'a str,
   pub known_prev: Option<Option<&'a ObjectCurrentRecord>>,
+  pub prefetched_quota: Option<Option<(S3BucketQuotaCfg, KeyVersion)>>,
 }
 
 pub(crate) struct IngestStreamReq<'a> {
@@ -305,6 +300,7 @@ impl<
             key: qctx.key,
             known_prev: qctx.known_prev,
             new_size,
+            prefetched_quota: qctx.prefetched_quota,
           })
           .await
       }
@@ -552,7 +548,9 @@ impl<
       PreflightQuota::QuotaUnconfigured => None,
       PreflightQuota::Unchecked => match &quota_ctx {
         Some(qctx) => {
-          if let Err(err) = self.refresh_write_gate(session.tenant_id).await {
+          if self.plane.gate_is_stale()
+            && let Err(err) = self.refresh_write_gate(session.tenant_id).await
+          {
             self.reclaim_aborted_blob(Some(coord), Some(ok)).await;
             return Err(err);
           }
@@ -580,23 +578,6 @@ impl<
       quota_guard,
       intent_guard,
     })
-  }
-}
-
-async fn send_or_abort(
-  tx: &mpsc::Sender<S3Result<Vec<u8>>>,
-  abort_tok: &AbortToken,
-  item: S3Result<Vec<u8>>,
-) -> bool {
-  match tx.try_send(item) {
-    Ok(()) => true,
-    Err(TrySendError::Closed(_)) => false,
-    Err(TrySendError::Full(item)) => {
-      matches!(
-        select(abort_tok.aborted(), tx.send(item)).await,
-        Either::Right(Ok(()))
-      )
-    }
   }
 }
 

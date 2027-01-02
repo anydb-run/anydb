@@ -5,7 +5,9 @@ use core::{
   mem::take,
 };
 
-use anydb_obj_s3::{BlobRef, ObjectCurrentRecord, S3ObjectEventV2, key::object_current_key};
+use anydb_obj_s3::{
+  BlobRef, ObjectCurrentRecord, Placement, S3ObjectEventV2, key::object_current_key,
+};
 use anydb_spi_kv::{CdcSource, KeyVersion, KvErr, KvStore, KvTxn, WriteCond};
 use anydb_spi_obj::{
   ChecksumAlg, DEFAULT_CHUNK_BYTE, MAX_SMALL_OBJ_BYTE, ObjKey, ObjStore, ObjStreamStore,
@@ -14,7 +16,6 @@ use anydb_spi_obj::{
 use anydb_spi_tenant::{AuthSession, CapMask};
 use crc32c_simd::crc32c;
 use hio::srv::{Ctx, Response, StatusCode};
-use hio_exec::try_join;
 
 use crate::{
   auth::{CAP_S3_WRITE, QueryParams, now_ms},
@@ -170,20 +171,9 @@ impl<
     let if_match = ctx.header("if-match");
     let if_none_match = ctx.header("if-none-match");
 
-    let (existing, (versioning, lock_cfg, enc_cfg)) = if if_match.is_some()
-      || if_none_match.is_some()
-    {
-      let (loaded, cfgs) = try_join(
-        self.load_current_record_only(bucket_id, key),
-        retry_s3_kv(8, || async { self.load_bucket_write_cfgs(bucket_id).await }),
-      )
+    let (existing, (versioning, lock_cfg, enc_cfg), prefetched_quota) = self
+      .prefetch_put_state(bucket_id, res.incarnation, key, if_match, if_none_match)
       .await?;
-      check_current_write_preconditions(loaded.as_ref(), if_match, if_none_match)?;
-      (Some(loaded.map(|c| (c, None))), cfgs)
-    } else {
-      let cfgs = retry_s3_kv(8, || async { self.load_bucket_write_cfgs(bucket_id).await }).await?;
-      (None, cfgs)
-    };
     let now = now_ms();
     let hdrs = extract_put_headers(ctx, lock_cfg.as_ref(), enc_cfg.as_ref(), now)?;
     let out = self
@@ -200,6 +190,7 @@ impl<
           if_match,
           if_none_match,
           event_kind: "put",
+          prefetched_quota: Some(prefetched_quota),
         },
         max_body_len,
         payload,
@@ -241,6 +232,7 @@ impl<
       if_match,
       if_none_match,
       event_kind,
+      prefetched_quota,
     } = spec;
     let bucket_id = res.resource_id;
 
@@ -278,6 +270,7 @@ impl<
             declared_plain_len: plain_len,
             content_type: &hdrs.content_type,
             known_prev,
+            prefetched_quota,
           },
           payload,
         )
@@ -301,6 +294,7 @@ impl<
               versioning,
               key,
               known_prev,
+              prefetched_quota,
             }),
           },
           payload,
@@ -325,11 +319,15 @@ impl<
     let etag_str = format_etag_bytes(&etag, 0);
     let new_coord = blob_entry.as_ref().map(|entry| entry.blob_coord);
 
-    // Streaming >50ms payloads can outlive the 50ms CDC freshness window; refresh and verify tenant gate.
-    if let Err(err) = retry_s3_kv(8, || async {
-      self.refresh_write_gate(session.tenant_id).await
-    })
-    .await
+    // Inline and fast-path Pack uploads inherit the preflight gate check; only out-of-line
+    // streaming uploads that outlive the CDC freshness window refresh the tenant write gate.
+    if placement != Placement::Inline
+      && placement != Placement::Pack
+      && self.plane.gate_is_stale()
+      && let Err(err) = retry_s3_kv(8, || async {
+        self.refresh_write_gate(session.tenant_id).await
+      })
+      .await
     {
       self.reclaim_aborted_blob(new_coord, new_obj_key).await;
       self

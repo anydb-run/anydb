@@ -42,14 +42,12 @@ hio_trait.workspace = true
 hio_uds = { path = "../hio/net/uds", version = "0.2.0" }
 ihash.workspace = true
 log.workspace = true
-thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 hio_linux = { path = "../hio/driver/linux", version = "0.2.2", default-features = false, features = [
   "uring",
   "poll",
   "tcp",
-  "udp",
   "uds",
   "idle",
   "signal"
@@ -58,7 +56,6 @@ hio_linux = { path = "../hio/driver/linux", version = "0.2.2", default-features 
 [target.'cfg(target_os = "macos")'.dependencies]
 hio_mac = { path = "../hio/driver/mac", version = "0.2.3", default-features = false, features = [
   "tcp",
-  "udp",
   "uds",
   "idle",
   "signal"
@@ -67,7 +64,6 @@ hio_mac = { path = "../hio/driver/mac", version = "0.2.3", default-features = fa
 [target.'cfg(target_os = "windows")'.dependencies]
 hio_win = { path = "../hio/driver/win", version = "0.2.2", default-features = false, features = [
   "tcp",
-  "udp",
   "uds",
   "idle",
   "signal"
@@ -77,13 +73,17 @@ hio_win = { path = "../hio/driver/win", version = "0.2.2", default-features = fa
 anydb_mock_net.workspace = true
 ctor.workspace = true
 hio = { workspace = true, features = [
-  "idle",
-  "conn",
-  "tls",
   "cert",
-  "uds",
-  "signal"
+  "conn",
+  "idle",
+  "net",
+  "signal",
+  "tls",
+  "uds"
 ] }
+hio_buf.workspace = true
+hio_cert.workspace = true
+hio_net = { path = "../hio/net/net", version = "0.2.0" }
 log_init.workspace = true
 rcgen = { workspace = true, default-features = false, features = ["ring"] }
 rustls = { workspace = true, default-features = false, features = [
@@ -179,9 +179,6 @@ features = ["cert", "signal", "tls", "uds"]
 [workspace.dependencies.hio_trait]
 path = "../hio/core/trait"
 version = "0.2.2"
-
-[workspace.dependencies.thiserror]
-version = "2.0.21"
 
 [workspace.dependencies.ihash]
 path = "../alg/hash/ihash"

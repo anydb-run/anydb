@@ -8,10 +8,20 @@ mod framed;
 mod identity;
 mod idle;
 mod listener;
-mod rt;
 mod server;
 mod stream;
 mod tls;
+
+#[cfg(target_os = "linux")]
+pub(crate) type PlatDriver = hio_linux::LinuxDriver;
+#[cfg(target_os = "macos")]
+pub(crate) type PlatDriver = hio_mac::MacDriver;
+#[cfg(target_os = "windows")]
+pub(crate) type PlatDriver = hio_win::WinDriver;
+
+pub(crate) type NetCore = hio_net::NetCore<PlatDriver>;
+pub(crate) type TcpStream = hio_tcp::TcpStream<PlatDriver>;
+pub(crate) type UnixStream = hio_uds::UnixStream<PlatDriver>;
 
 pub use cancel::{
   CANCEL_INBOX_CAP, CANCEL_KEY_LEN, CancelHub, CancelKey, CancelPort, CancelRegistry, CancelReq,
@@ -26,6 +36,6 @@ pub use hio_conn::{Error, OverlayReader, OverlayWriter, Result, Shutdown};
 pub use identity::SessionIdentityTable;
 pub use idle::{IdleConnPool, IdleResume, IdleSlotHandle, IdleSweep, IdleTake};
 pub use listener::NetListener;
-pub use server::{CoreHook, CoreServer, IdleParkReq, RawConn, ResumedConn, UserTlsBridge};
+pub use server::{CoreHook, CoreServer, IdleParkReq, RawConn, ResumedConn};
 pub use stream::{IdleTls, IdleTransport, NetConn, NetTcpStream, NetUdsStream};
 pub use tls::TlsAcceptorSlot;

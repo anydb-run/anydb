@@ -6,6 +6,7 @@ use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_tenant::{AuthSession, CapMask};
 use crc32c_simd::crc32c;
 use hio::srv::{Ctx, Response, StatusCode};
+use hio_exec::try_join;
 
 mod commit;
 
@@ -139,9 +140,16 @@ impl<
       .header("x-amz-tagging-directive")
       .is_some_and(|v| v.eq_ignore_ascii_case("REPLACE"));
 
-    let (dst_ver_state, dst_lock_cfg, dst_enc_cfg) = retry_s3_kv(8, || async {
-      self.load_bucket_write_cfgs(dst_res.resource_id).await
-    })
+    let ((dst_ver_state, dst_lock_cfg, dst_enc_cfg), prefetched_quota) = try_join(
+      retry_s3_kv(8, || async {
+        self.load_bucket_write_cfgs(dst_res.resource_id).await
+      }),
+      retry_s3_kv(8, || async {
+        self
+          .load_quota_cfg_versioned(dst_res.resource_id, dst_res.incarnation)
+          .await
+      }),
+    )
     .await?;
     let now = now_ms();
     let dst_hdrs = extract_put_headers(ctx, dst_lock_cfg.as_ref(), dst_enc_cfg.as_ref(), now)?;
@@ -174,6 +182,7 @@ impl<
         key: dst_key,
         known_prev: Some(dst_existing.as_ref().map(|(c, _)| c)),
         new_size: src_cur.size_byte,
+        prefetched_quota: Some(prefetched_quota),
       })
       .await?;
 

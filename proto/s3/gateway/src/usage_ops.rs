@@ -48,6 +48,7 @@ pub(crate) struct WriteQuotaReq<'a> {
   pub key: &'a str,
   pub known_prev: Option<Option<&'a ObjectCurrentRecord>>,
   pub new_size: u64,
+  pub prefetched_quota: Option<Option<(S3BucketQuotaCfg, KeyVersion)>>,
 }
 
 /// Committed object write metadata recorded into quota ledger and usage accumulator.
@@ -180,7 +181,7 @@ impl<
     scan_bucket_logical_usage_at_kv(self.plane.store(), bucket_id).await
   }
 
-  async fn load_quota_cfg_versioned(
+  pub(crate) async fn load_quota_cfg_versioned(
     &self,
     bucket_id: u64,
     incarnation: u64,
@@ -410,17 +411,26 @@ impl<
     &self,
     req: WriteQuotaReq<'_>,
   ) -> S3Result<Option<QuotaReservation<L>>> {
-    let gate = check_gate_fresh_synced(&self.plane, req.session.tenant_id).await?;
+    let gate = if let Ok(gate) = self.plane.check_gate_fresh(req.session.tenant_id) {
+      gate
+    } else {
+      check_gate_fresh_synced(&self.plane, req.session.tenant_id).await?
+    };
     if gate.quota_exceeded {
       return Err(S3Error::new(
         S3ErrCode::QuotaExceeded,
         "tenant storage quota exceeded",
       ));
     }
-    let Some((cfg, cfg_ver)) = self
-      .load_quota_cfg_versioned(req.res.resource_id, req.res.incarnation)
-      .await?
-    else {
+    let loaded = match req.prefetched_quota {
+      Some(prefetched) => prefetched,
+      None => {
+        self
+          .load_quota_cfg_versioned(req.res.resource_id, req.res.incarnation)
+          .await?
+      }
+    };
+    let Some((cfg, cfg_ver)) = loaded else {
       return Ok(None);
     };
 
