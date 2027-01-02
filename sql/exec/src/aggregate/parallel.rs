@@ -80,18 +80,7 @@ pub(crate) fn merge_group_li(table: &mut GroupTable, incoming: GroupValueLi) -> 
   let mut key_buf = SmallVec::<[u8; 32]>::new();
   let mut dense = SmallVec::<[usize; 8]>::new();
   for (value, state) in incoming {
-    key_buf.clear();
-    let encoded = if let [one] = value.as_slice() {
-      encode_single_key(one.as_datum(), &mut key_buf)
-    } else {
-      false
-    };
-    if !encoded {
-      dense.clear();
-      dense.extend(0..value.len());
-      let col_li: Vec<Datum<'_>> = value.iter().map(OwnedDatum::as_datum).collect();
-      encode_eq_key_col_li(&col_li, &dense, &mut key_buf)?;
-    }
+    encode_group_values_into_small(&value, &mut dense, &mut key_buf)?;
     let (index, inserted) = table.probe_or_insert(key_buf.as_slice())?;
     if !inserted {
       if let Some((_, existing)) = table.group_li.get_mut(index) {

@@ -93,11 +93,31 @@ pub(crate) fn decode_text_lane(
 }
 
 fn datum_matches_type(value: &OwnedDatum, ty: SqlType) -> bool {
-  if value.is_null() || matches!(ty, SqlType::Any | SqlType::AnyElement) {
+  if value.is_null() {
     return true;
   }
-  if ty.is_array() || ty == SqlType::AnyArray {
-    return matches!(value, OwnedDatum::Array(_));
+  match ty {
+    SqlType::Any | SqlType::AnyElement | SqlType::AnyCompatible => return true,
+    SqlType::AnyNonArray | SqlType::AnyCompatibleNonArray | SqlType::AnyEnum => {
+      return !matches!(value, OwnedDatum::Array(_));
+    }
+    SqlType::AnyRange | SqlType::AnyCompatibleRange => {
+      return matches!(value, OwnedDatum::Text(_) | OwnedDatum::Bytea(_));
+    }
+    SqlType::AnyArray | SqlType::AnyCompatibleArray => {
+      return matches!(value, OwnedDatum::Array(_));
+    }
+    SqlType::RecordArray => {
+      return matches!(
+        value,
+        OwnedDatum::Bytea(_) | OwnedDatum::Text(_) | OwnedDatum::Array(_)
+      );
+    }
+    SqlType::Int2Vector | SqlType::OidVector => {
+      return matches!(value, OwnedDatum::Text(_) | OwnedDatum::Array(_));
+    }
+    other if other.is_array() => return matches!(value, OwnedDatum::Array(_)),
+    _ => {}
   }
   match (value, ty) {
     (OwnedDatum::Bool(_), SqlType::Bool)
@@ -107,7 +127,24 @@ fn datum_matches_type(value: &OwnedDatum, ty: SqlType) -> bool {
     | (OwnedDatum::Int8(_), SqlType::Int8)
     | (OwnedDatum::Uint1(_), SqlType::Uint1)
     | (OwnedDatum::Uint2(_), SqlType::Uint2)
-    | (OwnedDatum::Uint4(_), SqlType::Uint4 | SqlType::Xid | SqlType::Cid)
+    | (
+      OwnedDatum::Uint4(_),
+      SqlType::Uint4
+      | SqlType::Xid
+      | SqlType::Cid
+      | SqlType::Oid
+      | SqlType::Regproc
+      | SqlType::Regprocedure
+      | SqlType::Regoper
+      | SqlType::Regoperator
+      | SqlType::Regclass
+      | SqlType::Regtype
+      | SqlType::Regconfig
+      | SqlType::Regdictionary
+      | SqlType::Regnamespace
+      | SqlType::Regrole
+      | SqlType::Regcollation,
+    )
     | (OwnedDatum::Uint8(_), SqlType::Uint8 | SqlType::Set64 | SqlType::PgLsn | SqlType::Xid8)
     | (OwnedDatum::Int128(_), SqlType::Int128)
     | (OwnedDatum::Uint128(_), SqlType::Uint128)
@@ -158,11 +195,67 @@ fn datum_matches_type(value: &OwnedDatum, ty: SqlType) -> bool {
       | SqlType::Cstring
       | SqlType::Unknown
       | SqlType::Json
-      | SqlType::Xml,
+      | SqlType::Xml
+      | SqlType::Tid
+      | SqlType::Point
+      | SqlType::Lseg
+      | SqlType::Path
+      | SqlType::Box
+      | SqlType::Polygon
+      | SqlType::Line
+      | SqlType::Circle
+      | SqlType::AclItem
+      | SqlType::Int4Range
+      | SqlType::NumRange
+      | SqlType::TsRange
+      | SqlType::TsTzRange
+      | SqlType::DateRange
+      | SqlType::Int8Range
+      | SqlType::Int4MultiRange
+      | SqlType::NumMultiRange
+      | SqlType::TsMultiRange
+      | SqlType::TsTzMultiRange
+      | SqlType::DateMultiRange
+      | SqlType::Int8MultiRange
+      | SqlType::Jsonpath
+      | SqlType::Money
+      | SqlType::Record
+      | SqlType::Bit
+      | SqlType::VarBit
+      | SqlType::MacAddr
+      | SqlType::MacAddr8
+      | SqlType::TsVector
+      | SqlType::TsQuery
+      | SqlType::Hash16
+      | SqlType::Hash32
+      | SqlType::RefCursor
+      | SqlType::PgNodeTree
+      | SqlType::PgDdlCommand
+      | SqlType::TxidSnapshot
+      | SqlType::PgSnapshot
+      | SqlType::GtsVector
+      | SqlType::PgNdistinct
+      | SqlType::PgDependency
+      | SqlType::PgMcvList
+      | SqlType::PgBrinBloomSummary
+      | SqlType::PgBrinMinmaxMultiSummary,
     )
-    | (OwnedDatum::Bytea(_), SqlType::Bytea | SqlType::Raw | SqlType::Blob | SqlType::Record) => {
-      true
-    }
+    | (
+      OwnedDatum::Bytea(_),
+      SqlType::Bytea
+      | SqlType::Raw
+      | SqlType::Blob
+      | SqlType::Money
+      | SqlType::Record
+      | SqlType::Bit
+      | SqlType::VarBit
+      | SqlType::MacAddr
+      | SqlType::MacAddr8
+      | SqlType::TsVector
+      | SqlType::TsQuery
+      | SqlType::Hash16
+      | SqlType::Hash32,
+    ) => true,
     _ => false,
   }
 }

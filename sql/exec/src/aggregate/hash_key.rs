@@ -13,6 +13,17 @@ use crate::{
 /// Domain byte separating fallback equality-encoded keys from single-column fast tags (`0..=2`).
 const GROUP_KEY_FALLBACK_TAG: u8 = 3;
 
+/// Writes the fallback length-prefixed equality key isolated under [`GROUP_KEY_FALLBACK_TAG`].
+fn finish_fallback_group_key(
+  col_li: &[Datum<'_>],
+  key_col_li: &[usize],
+  out: &mut SmallVec<[u8; 32]>,
+) -> Result<()> {
+  out.clear();
+  out.push(GROUP_KEY_FALLBACK_TAG);
+  append_eq_key_col_li(col_li, key_col_li, out)
+}
+
 /// Encodes the group-table key straight from borrowed column lanes.
 ///
 /// A single integer or text key is written directly into the shared key buffer,
@@ -31,9 +42,25 @@ pub(super) fn encode_group_key_into_small(
       return Ok(());
     }
   }
-  out.clear();
-  out.push(GROUP_KEY_FALLBACK_TAG);
-  append_eq_key_col_li(col_li, key_col_li, out)
+  finish_fallback_group_key(col_li, key_col_li, out)
+}
+
+/// Encodes an owned group-key slice into the exact domain of [`encode_group_key_into_small`].
+pub(super) fn encode_group_values_into_small(
+  value_li: &[OwnedDatum],
+  dense: &mut SmallVec<[usize; 8]>,
+  out: &mut SmallVec<[u8; 32]>,
+) -> Result<()> {
+  if let [one] = value_li {
+    out.clear();
+    if encode_single_key(one.as_datum(), out) {
+      return Ok(());
+    }
+  }
+  dense.clear();
+  dense.extend(0..value_li.len());
+  let col_li: SmallVec<[Datum<'_>; 8]> = value_li.iter().map(OwnedDatum::as_datum).collect();
+  finish_fallback_group_key(&col_li, dense, out)
 }
 
 /// Encodes the spill-partition key, which must match the row-key form.

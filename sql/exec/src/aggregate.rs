@@ -32,7 +32,6 @@ use crate::{
   checkpoint::try_sort_by_fallback,
   chunk::{ColumnVec, DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem},
   context::{ExecBackend, ExecContext},
-  eq_key::{append_eq_key_col_li, encode_eq_key_col_li},
   error::{Error, Result},
   eval::SysViewHostSpi,
   expr::{Predicate, ScalarExpr, as_bool, cmp_datum, datum_text},

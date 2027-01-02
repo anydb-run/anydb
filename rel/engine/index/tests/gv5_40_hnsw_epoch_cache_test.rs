@@ -160,7 +160,7 @@ fn gv5_40_graph_epoch_rotation_clears_warm_vector_cache() -> TestResult {
     // Warm reader's VectorCache on node 0.
     let reader = KvHnswIndex::new(tracker.clone(), spec, VectorMetric::L2, 512)?;
     let first = reader.search(&[0.0, 0.0, 0.0, 0.0], 1, 8, budget).await?;
-    assert_eq!(first.first().map(|hit| hit.node), Some(0));
+    assert_eq!(first.first().map(|hit| hit.0), Some(0));
 
     // Overwrite all 261 nodes (> MAX_DELETE_LOG_ENTRIES = 256) so node 0 is
     // evicted from the trimmed delete log and `graph_epoch` increments.
@@ -188,7 +188,7 @@ fn gv5_40_graph_epoch_rotation_clears_warm_vector_cache() -> TestResult {
     tracker.reset();
     let second = reader.search(&[2.0, 0.0, 0.0, 0.0], 2, 16, budget).await?;
     assert!(
-      second.iter().all(|hit| hit.node != 0),
+      second.iter().all(|hit| hit.0 != 0),
       "node 0 vector update after graph_epoch rotation must invalidate warm cache"
     );
     assert!(

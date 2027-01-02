@@ -4,7 +4,7 @@
 use std::error;
 
 use anydb_base::{ColId, OwnedDatum};
-use anydb_expr::{ExprId, ExprNode, FuncId};
+use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
 use anydb_index::{
   Error, ExprPlan, Row, compile_expr, deparse_expr, encode_expr, remap_expr_slots,
 };
@@ -229,9 +229,10 @@ fn gv7_76_deparse_preserves_float4_and_float8_types_and_decimals()
   let node_li = [
     ExprNode::Float4(2.0),
     ExprNode::Float8(3.0),
-    ExprNode::FuncCall {
-      id: anydb_expr::FuncId::Add,
-      arg_li: 0..2,
+    ExprNode::Binary {
+      op: BinaryOp::Add,
+      left: ExprId(0),
+      right: ExprId(1),
     },
   ];
   let raw = encode_expr(&node_li, &[ExprId(0), ExprId(1)], ExprId(2))?;

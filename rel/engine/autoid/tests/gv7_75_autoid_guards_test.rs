@@ -5,7 +5,7 @@ use core::error;
 
 use anydb_autoid::{AutoIdErr, AutoIdKey, AutoIdStore, FetchReq, KvAutoIdStore};
 use anydb_base::{
-  Error as BaseError, SQLSTATE_INTERNAL_ERROR, SQLSTATE_OBJECT_IN_USE, TimeoutBudget,
+  Error as BaseError, SQLSTATE_INTERNAL_ERROR, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, TimeoutBudget,
 };
 use anydb_mock_kv::spi::MockKvCluster;
 use hio::MockRuntime;
@@ -56,8 +56,8 @@ fn gv7_75_rejects_negative_reset_rebase_and_bit63_sub_id() -> TestResult {
 
 #[test]
 fn gv7_75_preserves_non_timeout_base_error_variant_and_sqlstate() {
-  let err = AutoIdErr::from(BaseError::ResourceBusy("sequence locked"));
+  let err = AutoIdErr::from(BaseError::LimitExceeded("sequence cap"));
   assert!(matches!(err, AutoIdErr::Base(_)));
-  assert_eq!(err.sqlstate(), SQLSTATE_OBJECT_IN_USE);
+  assert_eq!(err.sqlstate(), SQLSTATE_PROGRAM_LIMIT_EXCEEDED);
   assert_ne!(err.sqlstate(), SQLSTATE_INTERNAL_ERROR);
 }

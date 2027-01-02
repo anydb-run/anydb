@@ -141,8 +141,8 @@ use crate::parallel::build_desc;
 mod hash_key;
 
 use self::hash_key::{
-  encode_col_key_into_small, encode_group_key_into_small, encode_single_key, group_part_salted,
-  group_part_set_salted, group_value_of_col_li,
+  encode_col_key_into_small, encode_group_key_into_small, encode_group_values_into_small,
+  group_part_salted, group_part_set_salted, group_value_of_col_li,
 };
 
 /// Input batches retained for multiple grouping sets.

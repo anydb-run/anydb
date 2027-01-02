@@ -154,7 +154,7 @@ struct FlakyWake {
 impl RemoteWake for FlakyWake {
   fn wake(&self) -> IoResult<()> {
     if self.fail.get() {
-      return Err(io::Error::other("injected wake failure"));
+      return Err(io::Error::other("injected wake failure").into());
     }
     self.ok_cnt.set(self.ok_cnt.get().saturating_add(1));
     Ok(())

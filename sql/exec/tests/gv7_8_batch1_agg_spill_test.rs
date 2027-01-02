@@ -6,6 +6,7 @@ use std::{
   env, error, fs,
   path::PathBuf,
   process,
+  rc::Rc,
   time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -14,12 +15,13 @@ use anydb_exec::{
   AggSpec, AggregateExec, DataChunk, DataRow, Error, ExecContext, HioSpillDevice, PhysExec,
   RunFilterKind, RunProbe, ScalarExpr, SpillManager, SpillRunReader, ValuesExec, decode_chunk,
   encode_chunk_range,
+  parallel::{ParallelEndpoint, spawn_worker},
 };
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::AggFunc;
 use anydb_spi_type::SqlType;
 use anydb_sql_dialect::{NoSysView, PgDialect};
-use hio::Runtime;
+use hio::{MockRuntime, Runtime};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -84,7 +86,35 @@ fn gv7_38_spill_codec_and_reader_reject_dirty_padding_and_corrupt_headers() -> T
     Err(Error::CorruptSpill(_))
   ));
 
-  // 3. SpillRunReader rejects non-zero reserved byte and filter_crc mismatch.
+  // 3. Valid COL_DATUM wire representations round-trip while mismatched schemas fail closed.
+  let compat_ty = vec![
+    SqlType::Tid,
+    SqlType::Point,
+    SqlType::Int4Range,
+    SqlType::Oid,
+  ];
+  let compat_row = vec![
+    OwnedDatum::Text("(0,1)".into()),
+    OwnedDatum::Text("(1,2)".into()),
+    OwnedDatum::Text("[1,10)".into()),
+    OwnedDatum::Uint4(42),
+  ];
+  let compat_chunk = DataChunk::from_row_iter(compat_ty.clone(), vec![compat_row.clone()])?;
+  let compat_raw = encode_chunk_range(&compat_ty, &compat_chunk, 0, 1)?;
+  let compat_decoded = decode_chunk(&compat_ty, &compat_raw, 1)?;
+  assert_eq!(
+    compat_decoded.row_iter().collect::<Vec<_>>(),
+    vec![compat_row]
+  );
+
+  let any_chunk = DataChunk::from_row_iter(vec![SqlType::Any], vec![vec![OwnedDatum::Int4(7)]])?;
+  let any_raw = encode_chunk_range(&[SqlType::Any], &any_chunk, 0, 1)?;
+  assert!(matches!(
+    decode_chunk(&[SqlType::Bool], &any_raw, 1),
+    Err(Error::CorruptSpill(_))
+  ));
+
+  // 4. SpillRunReader rejects non-zero reserved byte and filter_crc mismatch.
   let dir = TempDir::new("hdr-crc")?;
   let rt = Runtime::new()?;
   rt.block_on(Box::pin(async {
@@ -167,6 +197,59 @@ fn gv7_90_single_col_text_group_keys_keep_nul_empty_and_null_distinct() -> TestR
     ]));
     assert!(got.contains(&vec![OwnedDatum::Null, OwnedDatum::Int8(1)]));
     Ok::<(), Error>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn gv7_90_parallel_merge_group_li_matches_local_fallback_domain_tag() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    // Mix Text, Null, and fallback Uint8(u64::MAX) across 6000 rows on a 1-slot
+    // parallel queue so early chunks merge via `merge_group_li` and overflow
+    // chunks fold locally via `encode_group_key_into_small` into the same table.
+    let mut rows = Vec::with_capacity(6_000);
+    for idx in 0..6_000_usize {
+      let datum = match idx % 3 {
+        0 => OwnedDatum::Uint8(u64::MAX),
+        1 => OwnedDatum::Text("\x00\x00\x00\x01".into()),
+        _ => OwnedDatum::Null,
+      };
+      rows.push(vec![datum]);
+    }
+    let mut exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
+      values(vec![SqlType::Any], rows),
+      vec![0],
+      Vec::new(),
+      vec![AggSpec::count_star()],
+      vec![SqlType::Any, SqlType::Int8],
+    )));
+
+    let mut endpoints = ParallelEndpoint::build(2, 1);
+    let first = endpoints.pop().ok_or("missing parallel endpoint")?;
+    let (client0, worker0) = first.split();
+    spawn_worker(worker0);
+    let mut extra_clients = Vec::new();
+    for ep in endpoints {
+      let (client, worker) = ep.split();
+      spawn_worker(worker);
+      extra_clients.push(client);
+    }
+
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
+        .with_parallel(Rc::new(client0));
+    let got = drain(&mut exec, &mut ctx).await?;
+    drop(extra_clients);
+
+    assert_eq!(got.len(), 3);
+    assert!(got.contains(&vec![OwnedDatum::Uint8(u64::MAX), OwnedDatum::Int8(2_000)]));
+    assert!(got.contains(&vec![
+      OwnedDatum::Text("\x00\x00\x00\x01".into()),
+      OwnedDatum::Int8(2_000),
+    ]));
+    assert!(got.contains(&vec![OwnedDatum::Null, OwnedDatum::Int8(2_000)]));
+    Ok::<(), Box<dyn error::Error>>(())
   }))?;
   Ok(())
 }
