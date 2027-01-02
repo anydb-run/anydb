@@ -238,7 +238,7 @@ impl<'a> Parser<'a> {
       } else if key.eq_ignore_ascii_case("connection") {
         self.expect_word("limit")?;
         self.eat_tag(Tag::Eq)?;
-        let _ = self.eat_tag(Tag::Minus)?;
+        self.eat_tag(Tag::Minus)?;
         if !matches!(self.tag(), Tag::Number) {
           return Err(self.unexpected());
         }
@@ -256,7 +256,7 @@ impl<'a> Parser<'a> {
         || key.eq_ignore_ascii_case("strategy")
       {
         self.eat_tag(Tag::Eq)?;
-        let _ = self.parse_database_set_val()?;
+        self.parse_database_set_val()?;
       } else {
         return Err(self.unexpected());
       }

@@ -11,6 +11,35 @@ const MAX_PENDING_PER_SESSION: usize = 4096;
 /// Hard cap on total queued notification bytes per session.
 const MAX_PENDING_BYTES_PER_SESSION: usize = 4 * 1024 * 1024;
 
+/// Notification state of one session.
+pub(crate) struct SessionTier2 {
+  /// Channels this session listens on in registration order, scoped by `(org, database)`.
+  pub(crate) listen: ListenSet,
+  /// Exact membership set for O(1) duplicate checks on `LISTEN` (`GV8_10`).
+  pub(crate) listen_set: HashSet<ListenKey>,
+  /// Notifications delivered but not yet consumed: `(pid, channel, payload)`.
+  pub(crate) pending: Vec<(u32, LocalHipStr<'static>, LocalHipStr<'static>)>,
+  /// Total byte footprint currently buffered inside `pending`.
+  pub(crate) pending_bytes: usize,
+  /// Whether `pending` hit the hard queue budget and dropped overflow entries.
+  pub(crate) pending_overflow: bool,
+  /// Event-driven wake handle observed by the session's notification waiter.
+  pub(crate) wake: Rc<Notify>,
+}
+
+impl Default for SessionTier2 {
+  fn default() -> Self {
+    Self {
+      listen: Vec::new(),
+      listen_set: HashSet::default(),
+      pending: Vec::new(),
+      pending_bytes: 0,
+      pending_overflow: false,
+      wake: Rc::new(Notify::new()),
+    }
+  }
+}
+
 impl<B: KvStore + Clone + 'static> Tier2State<B> {
   /// Creates empty Tier-2 state over one static backend.
   #[must_use]
