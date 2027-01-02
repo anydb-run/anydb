@@ -152,7 +152,9 @@ impl<B: KvStore + Clone, W: super::LocalWatermarkSource> DdlExecutor<B, W> {
           let (write_li, extra_li) = match prep {
             Ok(ok) => ok,
             Err(err) => {
-              let _ = txn.rollback().await;
+              if let Err(rb_err) = txn.rollback().await {
+                log::warn!("hnsw backfill txn rollback failed: {rb_err}");
+              }
               return Err(err);
             }
           };

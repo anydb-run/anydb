@@ -132,8 +132,10 @@ impl<'a, B: KvStore + Clone, W: super::LocalWatermarkSource, P: SafePointPlane>
     let probe = exec.backend().begin(deadline).await?;
     let read_hlc = probe.start_ts();
     let read_ts = hlc_to_tso_u64(read_hlc);
-    let _ = probe.rollback().await;
-    Ok((read_hlc, read_ts?))
+    let rollback = probe.rollback().await;
+    let read_ts = read_ts?;
+    rollback?;
+    Ok((read_hlc, read_ts))
   }
 
   /// Arms an optional safe-point barrier at `start_ts`.
@@ -266,7 +268,9 @@ fn compute_split_keys(begin: &[u8], end: &[u8], parts: usize) -> Vec<Vec<u8>> {
     .take_while(|(a, b)| a == b)
     .count();
   if begin.len() == lcp {
-    let end_byte = end.get(lcp).copied().unwrap_or(0);
+    let Some(&end_byte) = end.get(lcp) else {
+      return Vec::new();
+    };
     if end_byte >= 2 {
       return interpolate_bytes(1, end_byte as usize, target)
         .into_iter()
@@ -279,8 +283,9 @@ fn compute_split_keys(begin: &[u8], end: &[u8], parts: usize) -> Vec<Vec<u8>> {
     }
     return Vec::new();
   }
-  let a = begin.get(lcp).copied().unwrap_or(0);
-  let b = end.get(lcp).copied().unwrap_or(0);
+  let (Some(&a), Some(&b)) = (begin.get(lcp), end.get(lcp)) else {
+    return Vec::new();
+  };
   if b > a.saturating_add(1) {
     return interpolate_bytes(a as usize + 1, b as usize, target)
       .into_iter()

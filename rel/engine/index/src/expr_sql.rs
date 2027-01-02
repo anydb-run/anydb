@@ -421,6 +421,7 @@ fn write_float4(v: f32, out: &mut String) {
     });
   } else {
     let start = out.len();
+    // reason: fmt::Write to String is infallible for f32
     let _ = write!(out, "{v}");
     if !out[start..]
       .bytes()
@@ -443,6 +444,7 @@ fn write_float8(v: f64, out: &mut String) {
     });
   } else {
     let start = out.len();
+    // reason: fmt::Write to String is infallible for f64
     let _ = write!(out, "{v}");
     if !out[start..]
       .bytes()

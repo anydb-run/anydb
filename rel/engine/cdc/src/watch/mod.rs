@@ -36,6 +36,7 @@ use hio_chan::{MAsyncRx, MAsyncTx, RecvErr, mpmc};
 mod deliver;
 mod intake;
 mod router;
+mod router_retry;
 mod state;
 mod watcher;
 

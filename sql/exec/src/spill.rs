@@ -67,6 +67,8 @@ pub(crate) fn unpack_spill_frame(raw: &[u8]) -> Result<Vec<u8>> {
 
 include!("spill/device.rs");
 
+include!("spill/discard.rs");
+
 include!("spill/manager.rs");
 
 include!("spill/reader.rs");

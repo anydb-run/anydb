@@ -463,8 +463,8 @@ impl HeldLock {
     }
   }
 
-  /// Decrements one acquisition count of `session`, returning whether it existed.
-  pub(super) fn take_one(&mut self, session: u64, shared: bool, xact: bool) -> bool {
+  /// Decrements one acquisition count of `session` if present.
+  pub(super) fn take_one(&mut self, session: u64, shared: bool, xact: bool) {
     let count = if shared {
       self.shared.get_mut(&session)
     } else {
@@ -475,7 +475,7 @@ impl HeldLock {
         .map(|(_, count)| count)
     };
     let Some(count) = count else {
-      return false;
+      return;
     };
     let slot = if xact {
       &mut count.xact_cnt
@@ -483,7 +483,7 @@ impl HeldLock {
       &mut count.session_cnt
     };
     if *slot == 0 {
-      return false;
+      return;
     }
     *slot -= 1;
     if count.is_empty() {
@@ -493,7 +493,6 @@ impl HeldLock {
         self.excl = None;
       }
     }
-    true
   }
 }
 
@@ -569,7 +568,11 @@ impl HeldState {
         "advisory lock core limit exceeded",
       )));
     }
-    if self.org_counts.get(&key.0).copied().unwrap_or(0) >= ADVISORY_ORG_LOCK_CAP {
+    if self
+      .org_counts
+      .get(&key.0)
+      .is_some_and(|&cnt| cnt >= ADVISORY_ORG_LOCK_CAP)
+    {
       return Err(Error::Wire(BaseError::LimitExceeded(
         "advisory lock org limit exceeded",
       )));
@@ -651,7 +654,7 @@ impl HeldState {
     let mut dropped = Vec::new();
     if let Some(entry) = self.held.get_mut(&key) {
       dropped = entry.prune_dead_modes(alive.0, alive.1);
-      let _ = entry.take_one(req.session, req.shared, req.mode.is_transaction());
+      entry.take_one(req.session, req.shared, req.mode.is_transaction());
       if !entry.holds(req.session) && !dropped.contains(&req.session) {
         dropped.push(req.session);
       }

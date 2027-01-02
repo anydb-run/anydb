@@ -84,6 +84,8 @@ include!("operator/distinct.rs");
 
 include!("operator/sort/key.rs");
 
+include!("operator/sort/merge.rs");
+
 include!("operator/sort/exec.rs");
 
 include!("operator/hash_join_decl.rs");
