@@ -39,6 +39,8 @@ use crate::{
 
 /// How many instructions run between cooperative yields.
 const YIELD_EVERY: u32 = 512;
+/// Maximum Rust-stack C-call nesting (`call_sync` / `coroutine.resume`).
+const MAX_C_CALL_DEPTH: usize = 64;
 
 /// Remaining instruction quota shared by nested calls and coroutines.
 pub(super) struct Quota {
@@ -50,12 +52,6 @@ pub(super) struct Quota {
 type Setup = (CallGuard, Option<TableRef>, Quota, Thread);
 
 /// RAII guard for one per-call environment and its table scope.
-///
-/// The guard closes the call scope on every exit path, including an error
-/// return and an execution future cancelled while suspended on a host call.
-/// Collection clears every table the call left unreachable, so the `_G` self
-/// reference, the environment metatable and any script-local table cycle
-/// cannot keep themselves alive after the call returns.
 struct CallGuard {
   env: TableRef,
   scope: TableScope,
@@ -65,11 +61,9 @@ impl CallGuard {
   fn new(env: TableRef, scope: TableScope) -> Self {
     Self { env, scope }
   }
-
   fn table(&self) -> TableRef {
     Rc::clone(&self.env)
   }
-
   fn tracker(&self) -> Rc<TableTracker> {
     self.scope.tracker()
   }
@@ -105,10 +99,12 @@ pub struct Ctx<'a, H: LuaHost> {
   resp_version: &'a mut RespVersion,
   /// Whether `cjson.encode` renders an empty table as an array.
   pub(super) cjson_empty_as_array: bool,
+  /// Current nested C-call depth (`call_sync` / `coroutine.resume`).
+  c_depth: usize,
 }
 
 impl<H: LuaHost> Ctx<'_, H> {
-  fn charge(&mut self) -> Result<()> {
+  pub(super) fn charge(&mut self) -> Result<()> {
     if self.quota.left == 0 {
       return Err(Error::BudgetExhausted);
     }
@@ -119,9 +115,13 @@ impl<H: LuaHost> Ctx<'_, H> {
       .check()
       .map_err(|_| Error::Base(BaseError::Canceled))?;
     if self.quota.tick % 64 == 0 {
-      self.check_timeout()?;
+      checkpoint(self.timeout).map_err(Error::Base)?;
     }
     Ok(())
+  }
+
+  pub(super) fn check_timeout(&mut self) -> Result<()> {
+    checkpoint(self.timeout).map_err(Error::Base)
   }
 
   fn back_edge(&mut self) -> Result<()> {
@@ -132,8 +132,14 @@ impl<H: LuaHost> Ctx<'_, H> {
     self.check_timeout()
   }
 
-  fn check_timeout(&mut self) -> Result<()> {
-    checkpoint(self.timeout).map_err(Error::Base)
+  pub(super) fn with_c_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    if self.c_depth >= MAX_C_CALL_DEPTH {
+      return Err(Error::StackOverflow);
+    }
+    self.c_depth += 1;
+    let res = f(self);
+    self.c_depth -= 1;
+    res
   }
 
   fn global(&self) -> TableRef {
@@ -406,29 +412,9 @@ impl<H: LuaHost> LuaVm<H> {
     abort: &AbortToken,
     timeout: TimeoutBudget,
   ) -> Result<LuaValue> {
-    let (global, str_meta, mut quota, mut thread) = self.setup(proto)?;
-    let tracker = global.tracker();
+    let setup = self.setup(proto)?;
     self.reg_out.clear();
-    self.resp_version = RespVersion::Resp2;
-    self.host.set_resp(RespVersion::Resp2);
-    let outcome = {
-      let mut ctx = Ctx {
-        abort,
-        timeout,
-        quota: &mut quota,
-        host: &mut self.host,
-        global: global.table(),
-        tracker,
-        str_meta,
-        running: None,
-        rng: self.rng,
-        reg: &mut self.reg_out,
-        resp_version: &mut self.resp_version,
-        cjson_empty_as_array: false,
-      };
-      drive_async(&mut thread, &mut ctx).await
-    };
-    finish(outcome, thread)
+    exec_setup(self, setup, abort, timeout).await
   }
 }
 
@@ -710,30 +696,32 @@ fn prepare_call_once<H: LuaHost>(
     closure.up_li.clone(),
     RetTarget::Register { dst: 0, cnt: 0 },
   )?);
-  let global = CallGuard::new(vm.call_env(), scope);
-  let quota = Quota {
-    left: vm.budget,
-    tick: 0,
-  };
   vm.reg_out.clear();
-  Ok((global, vm.shared.str_meta.clone(), quota, thread))
+  Ok((
+    CallGuard::new(vm.call_env(), scope),
+    vm.shared.str_meta.clone(),
+    Quota {
+      left: vm.budget,
+      tick: 0,
+    },
+    thread,
+  ))
 }
 
-/// Executes one callable value on a fresh thread and returns its first result.
-pub(crate) async fn call_once<H: LuaHost>(
+async fn exec_setup<H: LuaHost>(
   vm: &mut LuaVm<H>,
-  func: Value,
-  arg_li: Vec<Value>,
+  setup: Setup,
   abort: &AbortToken,
+  timeout: TimeoutBudget,
 ) -> Result<LuaValue> {
-  let (global, str_meta, mut quota, mut thread) = prepare_call_once(vm, func, arg_li)?;
+  let (global, str_meta, mut quota, mut thread) = setup;
   let tracker = global.tracker();
   vm.resp_version = RespVersion::Resp2;
   vm.host.set_resp(RespVersion::Resp2);
   let outcome = {
     let mut ctx = Ctx {
       abort,
-      timeout: vm.timeout,
+      timeout,
       quota: &mut quota,
       host: &mut vm.host,
       global: global.table(),
@@ -744,8 +732,20 @@ pub(crate) async fn call_once<H: LuaHost>(
       reg: &mut vm.reg_out,
       resp_version: &mut vm.resp_version,
       cjson_empty_as_array: false,
+      c_depth: 0,
     };
     drive_async(&mut thread, &mut ctx).await
   };
   finish(outcome, thread)
+}
+
+/// Executes one callable value on a fresh thread and returns its first result.
+pub(crate) async fn call_once<H: LuaHost>(
+  vm: &mut LuaVm<H>,
+  func: Value,
+  arg_li: Vec<Value>,
+  abort: &AbortToken,
+) -> Result<LuaValue> {
+  let setup = prepare_call_once(vm, func, arg_li)?;
+  exec_setup(vm, setup, abort, vm.timeout).await
 }

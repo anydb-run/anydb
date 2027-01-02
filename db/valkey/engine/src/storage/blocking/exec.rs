@@ -70,7 +70,7 @@ async fn try_list_pop<K: KvStore>(
     let mut popped = batch.pop_chunks(&k, &mut head, left, 1).await?;
     let item = popped.pop().ok_or(Failure::Storage)?;
     if head.len == 0 {
-      batch.delete(k)?;
+      batch.delete_main_key(k, head.expiry)?;
     } else {
       batch.put_list_head(k, &head)?;
     }
@@ -254,6 +254,29 @@ pub(crate) struct BlockCall<'a> {
   pub(crate) cmd: BlockingCmd,
   pub(crate) client_id: u64,
   pub(crate) abort: &'a AbortToken,
+}
+
+/// Executes any of the eight blocking list or sorted-set commands inside an
+/// existing transaction in non-blocking `MULTI`/`EXEC` mode.
+pub(crate) async fn exec_blocking_in_batch<K: KvStore>(
+  batch: &mut Batch<'_, K>,
+  access: &Access,
+  cmd: BlockingCmd,
+  args: &[CmdArg<'_>],
+) -> Result<Reply> {
+  let parsed = parse_blocking(cmd, args)?;
+  for raw_key in parsed.auth_keys() {
+    access.check(raw_key, true)?;
+  }
+  let ctx = TryCtx {
+    access,
+    parsed: &parsed,
+    args,
+  };
+  match try_once(batch, &ctx).await? {
+    Some((reply, _)) => Ok(reply),
+    None => Ok(timeout_reply(&parsed)),
+  }
 }
 
 /// Executes any of the eight blocking list or sorted-set commands without
@@ -506,10 +529,10 @@ pub(crate) fn find_sort_store_dest<'a>(args: &'a [CmdArg<'_>]) -> Option<&'a [u8
   while let Some(arg) = iter.next() {
     let tok = arg.as_bytes();
     if tok.eq_ignore_ascii_case(b"BY") || tok.eq_ignore_ascii_case(b"GET") {
-      let _ = iter.next();
+      iter.next();
     } else if tok.eq_ignore_ascii_case(b"LIMIT") {
-      let _ = iter.next();
-      let _ = iter.next();
+      iter.next();
+      iter.next();
     } else if tok.eq_ignore_ascii_case(b"STORE") {
       dest = iter.next().map(CmdArg::as_bytes);
     }

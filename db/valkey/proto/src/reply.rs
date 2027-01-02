@@ -413,7 +413,7 @@ pub fn put_reply_frame(
   frame: &RespFrame<'_>,
   version: RespVersion,
 ) -> Result<()> {
-  let _ = put_reply_frame_limited(out, frame, version, usize::MAX)?;
+  put_reply_frame_limited(out, frame, version, usize::MAX)?;
   Ok(())
 }
 
@@ -491,7 +491,7 @@ fn put_reply_frame_depth(
   depth: usize,
   bound: WriteBound,
 ) -> CoreResult<(), LimitStop> {
-  if depth > MAX_DEPTH {
+  if depth >= MAX_DEPTH {
     return Err(LimitStop::Proto(Error::Depth));
   }
   match frame {

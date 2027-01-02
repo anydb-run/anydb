@@ -116,14 +116,18 @@ pub(super) fn decode_progress(raw: &[u8]) -> Result<ReclaimProgress> {
   let (head, cursor) = raw
     .split_first_chunk::<PROGRESS_HEAD_LEN>()
     .ok_or(Error::Corrupt)?;
+  let done = match head[0] {
+    0 => false,
+    1 => true,
+    _ => return Err(Error::Corrupt),
+  };
+  if done && cursor.is_empty() {
+    return Err(Error::Corrupt);
+  }
   let mut deleted = [0_u8; 8];
   deleted.copy_from_slice(&head[1..]);
   Ok(ReclaimProgress {
-    done: match head[0] {
-      0 => false,
-      1 => true,
-      _ => return Err(Error::Corrupt),
-    },
+    done,
     cursor: cursor.to_vec(),
     deleted: u64::from_be_bytes(deleted),
   })

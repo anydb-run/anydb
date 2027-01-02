@@ -17,16 +17,24 @@ use super::{
   queue::QueuedItem,
 };
 use crate::{
-  Failure, ReplySink, Result, Session,
+  Failure, ReplySink, Result, ScanCursors, Session,
   cmd::{self, CmdId},
   meter, script, session_exec,
-  storage::{self, Batch, OK, key, live_string, split},
+  storage::{
+    self, Batch, OK,
+    blocking::{self, BlockingCmd},
+    key,
+    key_scan::KeyScanCmd,
+    live_string, split,
+    stream_read::StreamReadCmd,
+  },
   tracking::TrackingHandle,
 };
 
 /// Runtime context passed into `EXEC` execution.
 pub struct ExecCtx<'a, 'b> {
   pub sink: &'a mut ReplySink<'b>,
+  pub cursors: &'a mut ScanCursors,
   pub tracking: Option<&'a TrackingHandle>,
   pub abort: &'a AbortToken,
   pub cpu: &'a mut u64,
@@ -84,14 +92,14 @@ pub async fn run_exec<K: KvStore>(
         if let Some(handle) = ctx.tracking
           && matches!(reply, Reply::Array(_))
         {
-          session_exec::record_tx_reads(handle, head, &taken);
+          session_exec::record_tx_reads(handle, head, &taken, &conds);
         }
         return Ok(());
       }
       match batch.txn.commit(&batch.fences, None).await {
         Ok(_) => {
           if let Reply::Array(ref replies) = reply {
-            session_exec::post_commit_tx(head, &taken, replies, ctx.tracking);
+            session_exec::post_commit_tx(head, &taken, &conds, replies, ctx.tracking);
           }
           Ok(())
         }
@@ -150,7 +158,7 @@ async fn execute_in_batch<K: KvStore>(
   }
   let mut replies = Vec::with_capacity(taken.queue.len());
   for item in taken.queue.iter() {
-    let reply = match run_item(session, batch, item, ctx.abort, ctx.cpu).await {
+    let reply = match run_item(session, batch, item, ctx.cursors, ctx.abort, ctx.cpu).await {
       Ok(val) => val,
       Err(Failure::Command(msg)) => Reply::Error(msg.as_bytes().to_vec()),
       Err(Failure::Script(lua::Error::NoScript)) => {
@@ -262,6 +270,7 @@ async fn run_item<K: KvStore>(
   session: &mut Session,
   batch: &mut Batch<'_, K>,
   item: &QueuedItem,
+  cursors: &mut ScanCursors,
   abort: &AbortToken,
   cpu: &mut u64,
 ) -> Result<Reply> {
@@ -317,7 +326,49 @@ async fn run_item<K: KvStore>(
       }
       meter::cpu_time(script::run(session, batch, desc.id, &borrowed, abort), cpu).await
     }
-    CmdId::ScriptExists
+    CmdId::DbSize | CmdId::Keys | CmdId::RandomKey | CmdId::Scan => {
+      let scan_cmd = match desc.id {
+        CmdId::DbSize => KeyScanCmd::DbSize,
+        CmdId::Keys => KeyScanCmd::Keys,
+        CmdId::RandomKey => KeyScanCmd::RandomKey,
+        _ => KeyScanCmd::Scan,
+      };
+      batch
+        .key_scan_cmd(&session.access, scan_cmd, &borrowed, abort, cursors)
+        .await
+    }
+    CmdId::Xread | CmdId::XreadGroup => {
+      let sr_cmd = if desc.id == CmdId::Xread {
+        StreamReadCmd::Xread
+      } else {
+        StreamReadCmd::XreadGroup
+      };
+      batch
+        .stream_read_script(sr_cmd, &session.access, &borrowed, session.version)
+        .await
+    }
+    CmdId::Blmove
+    | CmdId::Blmpop
+    | CmdId::Blpop
+    | CmdId::Brpop
+    | CmdId::Brpoplpush
+    | CmdId::Bzmpop
+    | CmdId::Bzpopmax
+    | CmdId::Bzpopmin => {
+      let bcmd = match desc.id {
+        CmdId::Blmove => BlockingCmd::Blmove,
+        CmdId::Blmpop => BlockingCmd::Blmpop,
+        CmdId::Blpop => BlockingCmd::Blpop,
+        CmdId::Brpop => BlockingCmd::Brpop,
+        CmdId::Brpoplpush => BlockingCmd::Brpoplpush,
+        CmdId::Bzmpop => BlockingCmd::Bzmpop,
+        CmdId::Bzpopmax => BlockingCmd::Bzpopmax,
+        _ => BlockingCmd::Bzpopmin,
+      };
+      blocking::exec_blocking_in_batch(batch, &session.access, bcmd, &borrowed).await
+    }
+    CmdId::FlushDb
+    | CmdId::ScriptExists
     | CmdId::ScriptFlush
     | CmdId::ScriptHelp
     | CmdId::ScriptKill

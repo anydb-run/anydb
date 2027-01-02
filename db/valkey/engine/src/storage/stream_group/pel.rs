@@ -10,8 +10,9 @@ use ihash::{HashMap, HashMapExt};
 use super::{
   super::{Batch, Failure, Result, WRONGTYPE, pack_tag, prefix_end, split, stream::TAG_STREAM},
   codec::{
-    ConsumerMeta, GroupMeta, PelEntry, StreamMeta, ZERO_ID, consumer_prefix, consumer_subkey,
-    cpel_prefix, cpel_subkey, decode_subkey_id, group_prefix, group_subkey, pel_prefix, pel_subkey,
+    ConsumerMeta, GroupMeta, PelEntry, STREAM_CPEL_TAG, StreamMeta, ZERO_ID, consumer_prefix,
+    consumer_subkey, cpel_prefix, cpel_subkey, decode_subkey_id, group_prefix, group_subkey,
+    pel_prefix, pel_subkey, scoped_group_prefix,
   },
 };
 
@@ -293,7 +294,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
       KeyRange::forward(pel_base.to_vec(), end, 1)
     };
     let mut batch = KvBatch::new();
-    let _ = self.txn.scan_into(&range, &mut batch, None).await?;
+    self.txn.scan_into(&range, &mut batch, None).await?;
     let Some((raw_key, _)) = batch.iter().next() else {
       return Ok(None);
     };
@@ -312,7 +313,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
     }
     let end = prefix_end(entry_base);
     let mut batch = KvBatch::new();
-    let _ = self
+    self
       .txn
       .scan_into(
         &KeyRange::forward(entry_base.to_vec(), end, 1),
@@ -479,5 +480,64 @@ impl<'a, K: KvStore> Batch<'a, K> {
     }
     group.pel_len = group.pel_len.saturating_sub(removed);
     Ok(removed)
+  }
+
+  /// Deletes all consumer, PEL, and per-consumer PEL subkeys of one destroyed group.
+  pub(super) async fn sg_purge_group_subkeys(
+    &mut self,
+    k: &[u8],
+    instance: u128,
+    group_id: u128,
+  ) -> Result<()> {
+    self
+      .sg_delete_prefix(&consumer_prefix(k, instance, group_id))
+      .await?;
+    self
+      .sg_delete_prefix(&pel_prefix(k, instance, group_id))
+      .await?;
+    self
+      .sg_delete_prefix(&scoped_group_prefix(k, STREAM_CPEL_TAG, instance, group_id))
+      .await
+  }
+
+  /// Deletes every subkey under `prefix` across paginated KV scans.
+  pub(super) async fn sg_delete_prefix(&mut self, prefix: &[u8]) -> Result<()> {
+    let end = prefix_end(prefix);
+    let mut cursor = prefix.to_vec();
+    let mut batch = KvBatch::new();
+    let mut keys = Vec::new();
+    loop {
+      let status = self
+        .txn
+        .scan_into(
+          &KeyRange::forward(cursor.clone(), end.clone(), SCAN_PAGE_SIZE),
+          &mut batch,
+          None,
+        )
+        .await?;
+      if batch.is_empty() {
+        break;
+      }
+      keys.clear();
+      for (raw_key, _) in batch.iter() {
+        keys.push(raw_key.to_vec());
+      }
+      let last_key = keys.last().cloned();
+      for raw_key in keys.drain(..) {
+        self.delete(raw_key)?;
+      }
+      match status {
+        ScanStatus::Exhausted => break,
+        ScanStatus::More(_) => {
+          let mut next = last_key.ok_or(Failure::Storage)?;
+          next.push(0);
+          if !end.is_empty() && next >= end {
+            break;
+          }
+          cursor = next;
+        }
+      }
+    }
+    Ok(())
   }
 }

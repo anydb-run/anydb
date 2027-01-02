@@ -71,7 +71,7 @@ impl<P: TenantPlaneSpi, K: KvStore> WireRefresh<'_, P, K> {
       reset_tx = gen_changed || replica_changed;
       next.version = session.version;
       next.scripts = session.scripts.clone();
-      self.sub.update_prefix(&next.access.prefix);
+      self.sub.update_access(&next.access);
       self.tracking.update_access(&next.access);
       *session = next;
       self
@@ -462,14 +462,46 @@ pub(super) fn try_route_conn<P, K>(
   if let Some(active) = state.login.as_ref()
     && active.sub.is_subscribed()
     && active.session.version == RespVersion::Resp2
-    && !allowed_in_resp2_pubsub(routed, name)
   {
-    record_command();
-    let msg = pubsub::subscribed_mode_err(name);
-    let emitted = write_err(state.out, state.gate, &msg)?;
-    state.usage.prepare(&active.session);
-    state.usage.add_bytes(read_len, emitted as u64);
-    return Ok(RouteOutcome::Handled(ConnAction::Continue));
+    if let WireRoute::Session(Ok(r)) = routed
+      && r.desc.id == CmdId::Ping
+    {
+      record_command();
+      if cmd.rest().len() > 1 {
+        let emitted = write_err(
+          state.out,
+          state.gate,
+          b"ERR wrong number of arguments for 'ping' command",
+        )?;
+        state.usage.prepare(&active.session);
+        state.usage.add_bytes(read_len, emitted as u64);
+        return Ok(RouteOutcome::Handled(ConnAction::Continue));
+      }
+      state.usage.prepare(&active.session);
+      state.usage.add_bytes(read_len, 0);
+      let before = state.out.len();
+      let limit = state.gate.sink_limit(ctx.max_output);
+      if !state.gate.is_suppressed() {
+        let payload = cmd.rest().first().map(CmdArg::as_bytes);
+        if pubsub::encode_subscribed_ping(state.out, RespVersion::Resp2, payload).is_err()
+          || state.out.len().saturating_sub(before) > limit
+        {
+          state.out.truncate(before);
+          return Ok(RouteOutcome::Oversize(before));
+        }
+      }
+      let emitted = state.gate.finish_output(state.out, before);
+      state.usage.add_bytes(0, emitted as u64);
+      return Ok(RouteOutcome::Handled(ConnAction::Continue));
+    }
+    if !allowed_in_resp2_pubsub(routed, name) {
+      record_command();
+      let msg = pubsub::subscribed_mode_err(name);
+      let emitted = write_err(state.out, state.gate, &msg)?;
+      state.usage.prepare(&active.session);
+      state.usage.add_bytes(read_len, emitted as u64);
+      return Ok(RouteOutcome::Handled(ConnAction::Continue));
+    }
   }
   let class = match routed {
     WireRoute::Conn(class) => class,

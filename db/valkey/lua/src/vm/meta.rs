@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use super::{Ctx, op::call_sync};
+use super::{Ctx, native::checked_out_len, op::call_sync};
 use crate::{
   Error, Result,
   host::LuaHost,
@@ -191,7 +191,9 @@ pub(super) fn concat<H: LuaHost>(
   right: Value,
 ) -> Result<Value> {
   if let (Some(a), Some(b)) = (left.to_bytes(), right.to_bytes()) {
-    let mut out = Vec::with_capacity(a.len() + b.len());
+    ctx.charge()?;
+    let total = checked_out_len(a.len(), b.len())?;
+    let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&a);
     out.extend_from_slice(&b);
     return Ok(Value::Str(Rc::from(out)));
@@ -311,7 +313,7 @@ pub(super) fn set_table<H: LuaHost>(
 ) -> Result<()> {
   if !matches!(table, Value::Table(_)) {
     if let Some(meta) = metamethod(ctx, &table, "__newindex") {
-      let _ = call_sync(thread, ctx, meta, vec![table, key, value])?;
+      call_sync(thread, ctx, meta, vec![table, key, value])?;
       return Ok(());
     }
     return Err(Error::Runtime("attempt to index a non-table value"));
@@ -342,7 +344,7 @@ pub(super) fn set_table<H: LuaHost>(
         current = Value::Table(target);
       }
       Some(meta) => {
-        let _ = call_sync(thread, ctx, meta, vec![table_value, key, value])?;
+        call_sync(thread, ctx, meta, vec![table_value, key, value])?;
         return Ok(());
       }
       None => {

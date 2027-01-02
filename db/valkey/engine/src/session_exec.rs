@@ -336,6 +336,7 @@ impl Session {
         cmd,
         pre_resolved,
         sink: io.sink,
+        cursors: io.cursors,
         tracking: io.tracking,
         abort: io.abort,
         cpu: &mut io.usage.lua_cpu_ns,
@@ -353,13 +354,13 @@ impl Session {
     let resolved = pre_resolved?;
     let id = resolved.desc.id;
     let head = session_head(self);
-    if let Some(handle) = io.tracking {
-      record_read_tracking(handle, head, resolved.desc, args);
-    }
     if matches!(
       fast::try_execute(self, store, id, args, head, io).await?,
       fast::FastOutcome::Done
     ) {
+      if let Some(handle) = io.tracking {
+        record_read_tracking(handle, head, resolved.desc, args);
+      }
       return Ok(());
     }
     let sink = &mut *io.sink;
@@ -400,6 +401,9 @@ impl Session {
           None => RespFrame::Simple(b"PONG"),
         };
         sink.put_frame(&frame, self.version)?;
+        if let Some(handle) = tracking {
+          record_read_tracking(handle, head, resolved.desc, args);
+        }
         return Ok(());
       }
       CmdId::FlushDb => {
@@ -444,6 +448,9 @@ impl Session {
               inv.commit();
             }
             sink.put_frame(&reply.as_frame(self.version), self.version)?;
+            if let Some(handle) = tracking {
+              record_read_tracking(handle, head, resolved.desc, args);
+            }
           }
           StreamWaitOutcome::Aborted => {
             return Err(Failure::Command("ERR connection aborted"));
@@ -474,6 +481,9 @@ impl Session {
           return Err(Failure::Oversize);
         }
         put_ok(sink.out)?;
+        if let Some(handle) = tracking {
+          record_read_tracking(handle, head, resolved.desc, args);
+        }
         return Ok(());
       }
       CmdId::ScriptExists
@@ -581,6 +591,7 @@ impl Session {
         };
         let reply = finish_batch(batch, result, sink, self.version).await?;
         if let Some(handle) = tracking {
+          record_read_tracking(handle, head, resolved.desc, args);
           let mut inv = handle.begin_commit();
           record_write_tracking(&mut inv, resolved.desc, args);
           inv.commit();
@@ -590,6 +601,9 @@ impl Session {
       }
     };
     sink.put_frame(&reply.as_frame(self.version), self.version)?;
+    if let Some(handle) = tracking {
+      record_read_tracking(handle, head, resolved.desc, args);
+    }
     Ok(())
   }
 }

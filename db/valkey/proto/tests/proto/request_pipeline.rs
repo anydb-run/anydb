@@ -231,3 +231,17 @@ fn deterministic_fuzz_matches_across_chunking() {
     }
   }
 }
+
+#[test]
+fn leading_spaces_before_resp_frame_route_to_multibulk() {
+  let mut decoder = RequestDecoder::new(b"  \t*1\r\n$4\r\nPING\r\n");
+  let Some(Request::Frame(frame)) = decoder.next_request().unwrap() else {
+    panic!("expected RESP frame");
+  };
+  assert!(matches!(frame, RespFrame::Array(Some(_))));
+  assert!(decoder.is_empty());
+
+  let mut incomplete = RequestDecoder::new(b"  *1\r\n$4\r\nPI");
+  assert!(matches!(incomplete.next_request(), Err(Error::Incomplete)));
+  assert_eq!(incomplete.position(), 0);
+}

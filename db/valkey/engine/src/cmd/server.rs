@@ -1,6 +1,6 @@
 //! Tenant-scoped `INFO`, `ROLE`, and `TIME` command handlers.
 
-use core::cell::Cell;
+use core::{cell::Cell, time::Duration};
 #[cfg(target_os = "linux")]
 use std::fs;
 use std::{
@@ -20,7 +20,7 @@ use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::{CmdArg, RespVersion};
 use anydb_valkey_repl::{REPL_ID_LEN, ReplPos};
 use itoa::Buffer;
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 use rustix::time::{ClockId, clock_gettime};
 
 use super::CmdId;
@@ -32,9 +32,9 @@ use crate::{
 const VALKEY_VERSION: &[u8] = b"9.2.2";
 const REDIS_VERSION: &[u8] = b"9.2.2";
 #[cfg(target_os = "linux")]
-const LINUX_USER_HZ: u64 = 100;
-#[cfg(target_os = "linux")]
 const LINUX_FALLBACK_PAGE_BYTES: u64 = 4096;
+#[cfg(target_os = "linux")]
+const MEM_SNAPSHOT_TTL: Duration = Duration::from_secs(1);
 
 const SECTION_SERVER: u8 = 1 << 0;
 const SECTION_CLIENTS: u8 = 1 << 1;
@@ -52,10 +52,13 @@ const SECTION_ALL: u8 = SECTION_SERVER
   | SECTION_KEYSPACE;
 
 static ENGINE_START: OnceLock<Instant> = OnceLock::new();
+static OS_BANNER: OnceLock<String> = OnceLock::new();
 
 thread_local! {
   static CONNECTED_CLIENTS: Cell<u64> = const { Cell::new(0) };
   static TOTAL_COMMANDS: Cell<u64> = const { Cell::new(0) };
+  #[cfg(target_os = "linux")]
+  static MEM_SNAPSHOT: Cell<Option<(Instant, ProcessMem)>> = const { Cell::new(None) };
 }
 
 /// RAII guard tracking active worker-local Valkey connections.
@@ -111,6 +114,7 @@ struct KeyspaceStats {
   keys: u64,
   expires: u64,
   ttl_sum_ms: u128,
+  truncated: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -128,24 +132,21 @@ struct ProcessMem {
   peak_bytes: u64,
 }
 
-#[cfg(target_os = "linux")]
-fn os_banner() -> String {
-  if let (Ok(sys), Ok(rel)) = (
-    fs::read_to_string("/proc/sys/kernel/ostype"),
-    fs::read_to_string("/proc/sys/kernel/osrelease"),
-  ) {
-    let sys = sys.trim();
-    let rel = rel.trim();
-    if !sys.is_empty() && !rel.is_empty() {
-      return format!("{sys} {rel} {ARCH}");
+fn os_banner() -> &'static str {
+  OS_BANNER.get_or_init(|| {
+    #[cfg(target_os = "linux")]
+    if let (Ok(sys), Ok(rel)) = (
+      fs::read_to_string("/proc/sys/kernel/ostype"),
+      fs::read_to_string("/proc/sys/kernel/osrelease"),
+    ) {
+      let sys = sys.trim();
+      let rel = rel.trim();
+      if !sys.is_empty() && !rel.is_empty() {
+        return format!("{sys} {rel} {ARCH}");
+      }
     }
-  }
-  format!("{OS} {ARCH}")
-}
-
-#[cfg(not(target_os = "linux"))]
-fn os_banner() -> String {
-  format!("{OS} {ARCH}")
+    format!("{OS} {ARCH}")
+  })
 }
 
 #[cfg(target_os = "linux")]
@@ -156,7 +157,7 @@ fn parse_status_kb(line: &str, prefix: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_process_mem() -> ProcessMem {
+fn read_process_mem_uncached() -> ProcessMem {
   let mut rss_bytes = 0_u64;
   let mut peak_bytes = 0_u64;
   if let Ok(text) = fs::read_to_string("/proc/self/status") {
@@ -182,6 +183,19 @@ fn read_process_mem() -> ProcessMem {
   }
 }
 
+#[cfg(target_os = "linux")]
+fn read_process_mem() -> ProcessMem {
+  let now = Instant::now();
+  if let Some((captured_at, cached)) = MEM_SNAPSHOT.get()
+    && now.saturating_duration_since(captured_at) < MEM_SNAPSHOT_TTL
+  {
+    return cached;
+  }
+  let fresh = read_process_mem_uncached();
+  MEM_SNAPSHOT.set(Some((now, fresh)));
+  fresh
+}
+
 #[cfg(not(target_os = "linux"))]
 fn read_process_mem() -> ProcessMem {
   ProcessMem {
@@ -191,51 +205,7 @@ fn read_process_mem() -> ProcessMem {
   }
 }
 
-#[cfg(target_os = "linux")]
-fn ticks_to_parts(ticks: u64) -> (u64, u32) {
-  let secs = ticks / LINUX_USER_HZ;
-  let usecs = ((ticks % LINUX_USER_HZ) * (1_000_000 / LINUX_USER_HZ)) as u32;
-  (secs, usecs)
-}
-
-#[cfg(target_os = "linux")]
-fn read_process_cpu() -> ProcessCpu {
-  let Ok(text) = fs::read_to_string("/proc/self/stat") else {
-    return ProcessCpu {
-      sys_secs: 0,
-      sys_usecs: 0,
-      user_secs: 0,
-      user_usecs: 0,
-    };
-  };
-  let Some((_, after_comm)) = text.rsplit_once(')') else {
-    return ProcessCpu {
-      sys_secs: 0,
-      sys_usecs: 0,
-      user_secs: 0,
-      user_usecs: 0,
-    };
-  };
-  let mut fields = after_comm.split_whitespace();
-  let utime = fields
-    .nth(11)
-    .and_then(|v| v.parse::<u64>().ok())
-    .unwrap_or(0);
-  let stime = fields
-    .next()
-    .and_then(|v| v.parse::<u64>().ok())
-    .unwrap_or(0);
-  let (user_secs, user_usecs) = ticks_to_parts(utime);
-  let (sys_secs, sys_usecs) = ticks_to_parts(stime);
-  ProcessCpu {
-    sys_secs,
-    sys_usecs,
-    user_secs,
-    user_usecs,
-  }
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(unix)]
 fn read_process_cpu() -> ProcessCpu {
   let ts = clock_gettime(ClockId::ProcessCPUTime);
   let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
@@ -425,7 +395,8 @@ async fn scan_keyspace<K: KvStore>(
     for (k, v) in batch.iter() {
       scanned = scanned.saturating_add(1);
       if scanned > KEYSPACE_SCAN_LIMIT {
-        return Err(Failure::Command("ERR keyspace scan limit exceeded"));
+        stats.truncated = true;
+        return Ok(stats);
       }
       let raw_key = k.get(META_KEY_HEADER_LEN..).ok_or(Failure::Storage)?;
       if !raw_key.starts_with(&session.access.prefix) {
@@ -537,7 +508,7 @@ async fn info<K: KvStore>(
     start_section(&mut out, b"Keyspace");
     if session.access.read {
       let stats = scan_keyspace(session, store, now).await?;
-      if stats.keys > 0 {
+      if stats.keys > 0 || stats.truncated {
         let avg_ttl = if stats.expires == 0 {
           0
         } else {
@@ -553,6 +524,9 @@ async fn info<K: KvStore>(
         out.extend_from_slice(num.format(stats.expires).as_bytes());
         out.extend_from_slice(b",avg_ttl=");
         out.extend_from_slice(num.format(avg_ttl).as_bytes());
+        if stats.truncated {
+          out.extend_from_slice(b",truncated=1");
+        }
         out.extend_from_slice(b"\r\n");
       }
     }

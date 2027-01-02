@@ -42,33 +42,28 @@ pub(super) fn invoke(native: Native, arg_li: &[Value]) -> Result<Option<Vec<Valu
     Native::BitBnot => vec![signed(!raw_bit(arg(arg_li, 0)))],
     Native::BitLshift => {
       let raw = raw_bit(arg(arg_li, 0));
-      vec![signed(shift_left(raw, number_arg(arg_li, 1)? as i32))]
+      let shift = (number_arg(arg_li, 1)? as i32 as u32) & 31;
+      vec![signed(raw << shift)]
     }
     Native::BitRshift => {
       let raw = raw_bit(arg(arg_li, 0));
-      vec![signed(shift_right(raw, number_arg(arg_li, 1)? as i32))]
+      let shift = (number_arg(arg_li, 1)? as i32 as u32) & 31;
+      vec![signed(raw >> shift)]
     }
     Native::BitArshift => {
       let raw = raw_bit(arg(arg_li, 0)) as i32;
-      let shift = number_arg(arg_li, 1)? as i32;
-      let value = if shift < 0 {
-        (raw as u32).wrapping_shl(shift.unsigned_abs()) as i32
-      } else if shift >= 32 {
-        raw >> 31
-      } else {
-        raw >> shift
-      };
-      vec![signed(value as u32)]
+      let shift = (number_arg(arg_li, 1)? as i32 as u32) & 31;
+      vec![signed((raw >> shift) as u32)]
     }
     Native::BitRol => {
       let raw = raw_bit(arg(arg_li, 0));
-      let shift = (number_arg(arg_li, 1)? as i32) & 31;
-      vec![signed(raw.rotate_left(shift.unsigned_abs()))]
+      let shift = (number_arg(arg_li, 1)? as i32 as u32) & 31;
+      vec![signed(raw.rotate_left(shift))]
     }
     Native::BitRor => {
       let raw = raw_bit(arg(arg_li, 0));
-      let shift = (number_arg(arg_li, 1)? as i32) & 31;
-      vec![signed(raw.rotate_right(shift.unsigned_abs()))]
+      let shift = (number_arg(arg_li, 1)? as i32 as u32) & 31;
+      vec![signed(raw.rotate_right(shift))]
     }
     Native::BitBswap => vec![signed(raw_bit(arg(arg_li, 0)).swap_bytes())],
     Native::BitTobit => vec![signed(raw_bit(arg(arg_li, 0)))],
@@ -97,26 +92,6 @@ fn raw_bit(value: Value) -> u32 {
 
 fn signed(raw: u32) -> Value {
   Value::Number(f64::from(raw as i32))
-}
-
-fn shift_left(raw: u32, shift: i32) -> u32 {
-  if shift < 0 {
-    shift_right(raw, shift.saturating_neg())
-  } else if shift >= 32 {
-    0
-  } else {
-    raw << shift
-  }
-}
-
-fn shift_right(raw: u32, shift: i32) -> u32 {
-  if shift < 0 {
-    shift_left(raw, shift.saturating_neg())
-  } else if shift >= 32 {
-    0
-  } else {
-    raw >> shift
-  }
 }
 
 fn to_hex(raw: u32, width: i32) -> Vec<u8> {

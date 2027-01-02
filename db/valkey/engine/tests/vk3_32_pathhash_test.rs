@@ -665,7 +665,7 @@ fn overlapping_fields_large_pages_prefix_scan_and_edge_errors() -> TestResult {
       .flat_map(|f| [f.to_vec(), f.to_vec()])
       .collect();
     assert_eq!(got, want);
-    let huge = resp_cmd(&[b"PHSCAN", b"p:ov", b"/p", b"999999", b"COUNT", b"1"]);
+    let huge = resp_cmd(&[b"PHSCAN", b"p:ov", b"/p", b"c:\xff\xff", b"COUNT", b"1"]);
     assert_eq!(
       run_bytes(&store, &mut s, &huge).await?,
       b"*2\r\n$1\r\n0\r\n*0\r\n"

@@ -292,6 +292,12 @@ impl ReplicaClient {
   /// Rejects a link that was not started, an oversized line or frame, a
   /// malformed RESP frame, a rejected handshake and a corrupt snapshot.
   pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<ReplicaAction>> {
+    self.feed_tracked(bytes).map(|(action_li, _)| action_li)
+  }
+
+  /// Consumes bytes received from the primary, yielding steps and whether real
+  /// non-heartbeat protocol progress occurred.
+  pub(crate) fn feed_tracked(&mut self, bytes: &[u8]) -> Result<(Vec<ReplicaAction>, bool)> {
     if matches!(
       self.state,
       ReplicaState::Disconnected | ReplicaState::Stopped
@@ -301,6 +307,13 @@ impl ReplicaClient {
     if self.input.len().saturating_add(bytes.len()) > MAX_REPLICA_BUFFER_BYTES {
       return Err(Error::Corrupt);
     }
+    let state_before = self.state;
+    let offset_before = self.offset;
+    let diskless_before = self.diskless_buf.len();
+    let fixed_before = match self.payload {
+      Payload::Fixed(rem) => Some(rem),
+      _ => None,
+    };
     self.input.extend_from_slice(bytes);
     let mut action_li = Vec::new();
     loop {
@@ -342,7 +355,18 @@ impl ReplicaClient {
         ReplicaState::Disconnected | ReplicaState::Stopped => break,
       }
     }
-    Ok(action_li)
+    let fixed_after = match self.payload {
+      Payload::Fixed(rem) => Some(rem),
+      Payload::None | Payload::Diskless(_) => None,
+    };
+    let fixed_progressed = fixed_after != fixed_before;
+    let real_progress = !action_li.is_empty()
+      || self.state != state_before
+      || self.offset != offset_before
+      || !self.input.is_empty()
+      || self.diskless_buf.len() != diskless_before
+      || fixed_progressed;
+    Ok((action_li, real_progress))
   }
 
   /// Advances the handshake after one status line.

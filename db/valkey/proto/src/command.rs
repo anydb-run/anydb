@@ -1,16 +1,15 @@
 //! Zero-copy slicing of the core Valkey command frames.
 //!
 //! [`CmdArgLi`] normalizes a RESP command array or an inline line into one
-//! argument list whose payload bytes stay in the receive buffer.
-//! [`CmdArgLi::parse_core`] then recognizes the connection commands the
-//! session dispatches before the per-database command table.
+//! argument list whose payload bytes stay in the receive buffer, and provides
+//! zero-copy parsers for core connection commands (`HELLO` / `AUTH`).
 
 use core::{fmt, mem};
 
 use crate::{
   RespVersion,
   error::{Error, Result},
-  frame::{PREALLOC_CAP, RespFrame},
+  frame::PREALLOC_CAP,
   inline::{CmdArg, parse_inline_into},
 };
 
@@ -137,23 +136,6 @@ impl<'a> CmdArgLi<'a> {
     self.overflow.push(arg);
   }
 
-  /// Slices a RESP array of bulk strings into command arguments.
-  pub fn from_frame(frame: &RespFrame<'a>) -> Result<Self> {
-    let RespFrame::Array(Some(item_li)) = frame else {
-      return Err(Error::Command);
-    };
-    let mut out = Self::with_capacity(item_li.len());
-    for item in item_li {
-      match item {
-        RespFrame::Bulk(Some(raw)) => {
-          out.push(CmdArg::Borrowed(raw));
-        }
-        _ => return Err(Error::Command),
-      }
-    }
-    Ok(out)
-  }
-
   /// Splits an inline line into command arguments.
   pub fn from_inline(line: &'a [u8]) -> Result<Self> {
     let mut out = Self::new();
@@ -230,36 +212,6 @@ impl<'a> CmdArgLi<'a> {
   pub fn parse_auth_args(&self) -> Result<AuthArg<'_>> {
     parse_auth(self.rest())
   }
-
-  /// Recognizes one core connection command.
-  ///
-  /// The name comparison is ASCII case-insensitive like the Valkey command
-  /// table. A known name with a malformed argument list fails; any other name
-  /// yields [`CoreCmd::Other`] so the caller can consult its command table.
-  pub fn parse_core(&self) -> Result<CoreCmd<'_>> {
-    let Some(name) = self.name() else {
-      return Ok(CoreCmd::Other);
-    };
-    let rest = self.rest();
-    if name.eq_ignore_ascii_case(b"HELLO") {
-      Ok(CoreCmd::Hello(parse_hello(rest)?))
-    } else if name.eq_ignore_ascii_case(b"AUTH") {
-      Ok(CoreCmd::Auth(parse_auth(rest)?))
-    } else {
-      Ok(CoreCmd::Other)
-    }
-  }
-}
-
-/// One recognized core command and its borrowed arguments.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CoreCmd<'a> {
-  /// `HELLO 2|3 [AUTH user pass] [SETNAME name]`.
-  Hello(HelloArg<'a>),
-  /// `AUTH [user] password`.
-  Auth(AuthArg<'a>),
-  /// Any command outside the core connection set.
-  Other,
 }
 
 /// One `AUTH user password` pair.

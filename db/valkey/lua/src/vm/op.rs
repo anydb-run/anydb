@@ -700,7 +700,7 @@ pub(super) fn call_sync<H: LuaHost>(
   mut arg_li: Vec<Value>,
 ) -> Result<Vec<Value>> {
   let saved = thread.multi_cnt;
-  let out = call_sync_inner(thread, ctx, &mut func, &mut arg_li);
+  let out = ctx.with_c_depth(|ctx| call_sync_inner(thread, ctx, &mut func, &mut arg_li));
   thread.multi_cnt = saved;
   out
 }
@@ -745,11 +745,11 @@ fn call_sync_inner<H: LuaHost>(
               "attempt to suspend on a host call across a C-call boundary",
             ))
           }
-          Ok(_) => {
-            let out = thread.capture_li.get(slot).cloned().unwrap_or_default();
-            thread.capture_li.truncate(slot);
-            Ok(out)
-          }
+          Ok(_) => thread
+            .capture_li
+            .drain(slot..)
+            .next()
+            .map_or(Ok(Vec::new()), Ok),
           Err(err) => {
             thread.frame_li.truncate(depth);
             thread.capture_li.truncate(slot);

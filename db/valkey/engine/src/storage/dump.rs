@@ -289,11 +289,11 @@ impl<'a, K: KvStore> Batch<'a, K> {
     let opts = parse_restore_opts(&args[3..])?;
     let k = key(self.head, args[0].as_bytes());
     let old = self.txn.get(&k, None).await?;
-    let has_live_old = match old.as_deref() {
-      None => false,
+    let (old_expiry, has_live_old) = match old.as_deref() {
+      None => (0, false),
       Some(raw) => {
         let (expiry, ..) = split(raw)?;
-        expiry == 0 || expiry > self.now
+        (expiry, expiry == 0 || expiry > self.now)
       }
     };
     if has_live_old && !opts.replace {
@@ -308,16 +308,17 @@ impl<'a, K: KvStore> Batch<'a, K> {
       RestoreExpiry::Persist => 0,
       RestoreExpiry::AtMs(at) => at,
       RestoreExpiry::AlreadyExpired => {
-        if has_live_old {
-          self.delete(k)?;
+        if old.is_some() {
+          self.delete_main_key(k, old_expiry)?;
         }
         return Ok(Reply::status(OK));
       }
     };
     // Collection overwrites allocate a fresh random 128-bit instance id inside
     // this transaction so old subkeys can never shadow the restored value.
+    self.delete_expire_index(&k, old_expiry)?;
     let stored = self.put_snapshot_value(k.clone(), &value, expiry).await?;
-    if !stored && has_live_old {
+    if !stored && old.is_some() {
       self.delete(k)?;
     }
     Ok(Reply::status(OK))

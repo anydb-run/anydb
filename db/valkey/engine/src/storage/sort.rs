@@ -570,17 +570,17 @@ impl<'a, K: KvStore> Batch<'a, K> {
   }
 
   async fn finish_empty_sort(&mut self, store: Option<&[u8]>) -> Result<Reply> {
-    if let Some(dest) = store {
-      let dest_key = key(self.head, dest);
-      if let Some(raw) = self.txn.get(&dest_key, None).await? {
-        let (expiry, ..) = split(&raw)?;
-        if expiry == 0 || expiry > self.now {
-          self.delete(dest_key)?;
-        }
-      }
-      return Ok(Reply::Integer(0));
+    let Some(dest) = store else {
+      return Ok(Reply::Array(Vec::new()));
+    };
+    let dest_key = key(self.head, dest);
+    if let Some(raw) = self.txn.get(&dest_key, None).await?
+      && let (expiry, ..) = split(&raw)?
+      && (expiry == 0 || expiry > self.now)
+    {
+      self.delete_main_key(dest_key, expiry)?;
     }
-    Ok(Reply::Array(Vec::new()))
+    Ok(Reply::Integer(0))
   }
 
   async fn load_sort_source(
@@ -696,20 +696,15 @@ impl<'a, K: KvStore> Batch<'a, K> {
       return Err(LIMIT_EXCEEDED);
     }
     if plan.gets.is_empty() {
-      if let Some(dest) = plan.store {
-        let mut stored = Vec::with_capacity(selected.len());
-        for item in selected {
-          add_work_bytes(work_bytes, item.elem.len())?;
-          stored.push(item.elem.clone());
-        }
-        return self.write_sort_dest(dest, &stored).await;
-      }
-      let mut replies = Vec::with_capacity(selected.len());
+      let mut out = Vec::with_capacity(selected.len());
       for item in selected {
         add_work_bytes(work_bytes, item.elem.len())?;
-        replies.push(Reply::Bulk(item.elem.clone()));
+        out.push(item.elem.clone());
       }
-      return Ok(Reply::Array(replies));
+      if let Some(dest) = plan.store {
+        return self.write_sort_dest(dest, &out).await;
+      }
+      return Ok(Reply::Array(out.into_iter().map(Reply::Bulk).collect()));
     }
     // Fail fast across every GET pattern before reading any external keys.
     check_get_access(access, &plan.gets, selected)?;
@@ -754,7 +749,8 @@ impl<'a, K: KvStore> Batch<'a, K> {
       return self.finish_empty_sort(Some(dest)).await;
     }
     let dest_key = key(self.head, dest);
-    let _ = put_list_snapshot(self, dest_key, stored, 0).await?;
+    self.clear_existing_expire_index(&dest_key).await?;
+    put_list_snapshot(self, dest_key, stored, 0).await?;
     count_reply(stored.len())
   }
 }

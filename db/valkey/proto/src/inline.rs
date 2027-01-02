@@ -355,11 +355,16 @@ impl<'a> RequestDecoder<'a> {
       let Some(rest) = self.raw.get(self.pos..) else {
         return Ok(None);
       };
-      let Some(&first) = rest.first() else {
+      if rest.is_empty() {
         return Ok(None);
-      };
-      if first == b'*' {
-        let mut decoder = RespDecoder::new(rest);
+      }
+      let ws = rest
+        .iter()
+        .take_while(|&&b| matches!(b, b' ' | b'\t'))
+        .count();
+      if rest.get(ws) == Some(&b'*') {
+        self.pos += ws;
+        let mut decoder = RespDecoder::new(&rest[ws..]);
         let Some(frame) = decoder.next_frame()? else {
           return Ok(None);
         };
@@ -421,9 +426,24 @@ impl<'a> RequestDecoder<'a> {
       }
       match cursor.mode {
         CursorMode::Idle => {
-          if rest[0] == b'*' {
+          let ws = rest
+            .iter()
+            .take_while(|&&b| matches!(b, b' ' | b'\t'))
+            .count();
+          if ws > INLINE_MAX_BYTES {
+            cursor.reset();
+            return Err(Error::InlineTooLong);
+          }
+          if ws == rest.len() {
+            cursor.leading_skip = off - start;
+            cursor.mode = CursorMode::Idle;
+            self.pos = start;
+            return Err(Error::Incomplete);
+          }
+          if rest[ws] == b'*' {
+            off += ws;
             cursor.resp.reset();
-            match parse_resp_cmd(rest, &mut cursor.resp, out, limit) {
+            match parse_resp_cmd(&rest[ws..], &mut cursor.resp, out, limit) {
               Ok(used) => {
                 self.pos = off + used;
                 cursor.reset();

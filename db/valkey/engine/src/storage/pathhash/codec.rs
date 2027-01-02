@@ -2,7 +2,9 @@
 
 use anydb_valkey_proto::CmdArg;
 
-use super::super::{Failure, Result, SYNTAX, number, prefix_end};
+use super::super::{
+  Failure, Result, SYNTAX, collection_scan::decode_key_cursor, number, prefix_end,
+};
 
 const INVALID_CURSOR: Failure = Failure::Command("ERR invalid cursor");
 const BAD_NUMFIELDS: Failure = Failure::Command("ERR numfields must be greater than zero");
@@ -58,7 +60,7 @@ pub(super) struct PathScanOpts<'a> {
 /// Parsed options for `PHSCAN`.
 pub(super) struct FieldScanOpts<'a> {
   pub(super) path: &'a [u8],
-  pub(super) cursor: u64,
+  pub(super) after: Option<&'a [u8]>,
   pub(super) pattern: Option<&'a [u8]>,
   pub(super) count: usize,
 }
@@ -305,14 +307,14 @@ pub(super) fn parse_pathscan<'a>(
   })
 }
 
-/// Parses `PHSCAN` path, numeric cursor, and optional `MATCH` / `COUNT` clauses.
+/// Parses `PHSCAN` path, seekable cursor, and optional `MATCH` / `COUNT` clauses.
 pub(super) fn parse_phscan<'a>(
   args: &'a [CmdArg<'_>],
   default_count: usize,
 ) -> Result<FieldScanOpts<'a>> {
   let path = args.get(1).ok_or(SYNTAX)?.as_bytes();
   let cursor_raw = args.get(2).ok_or(SYNTAX)?.as_bytes();
-  let cursor = number::<u64>(cursor_raw).map_err(|_| INVALID_CURSOR)?;
+  let after = decode_key_cursor(cursor_raw)?;
   let mut pattern = None;
   let mut count = None;
   let mut idx = 3_usize;
@@ -331,7 +333,7 @@ pub(super) fn parse_phscan<'a>(
   }
   Ok(FieldScanOpts {
     path,
-    cursor,
+    after,
     pattern,
     count: count.unwrap_or(default_count),
   })

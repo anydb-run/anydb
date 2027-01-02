@@ -38,6 +38,7 @@ impl BlockScope {
 pub enum BlockTarget {
   List,
   Zset,
+  Stream,
 }
 
 /// Mode passed to `CLIENT UNBLOCK`.
@@ -132,6 +133,7 @@ struct WaiterLink {
 struct WaiterRecord {
   client_id: u64,
   scope: BlockScope,
+  target: BlockTarget,
   signal: Rc<WaiterSignal>,
   link_ids: Vec<u64>,
 }
@@ -310,6 +312,7 @@ impl HubState {
       WaiterRecord {
         client_id,
         scope: *scope,
+        target,
         signal: Rc::clone(&signal),
         link_ids,
       },
@@ -555,7 +558,10 @@ impl WaiterHub {
       // If a notified waiter exits without consuming an item (including after
       // `prepare_recheck` cleared `Notified` for a failed or aborted recheck),
       // pass the wakeup to the next pending waiter on each key still holding waiters.
-      if relay_if_notified && (force_relay || record.signal.state.get() == WaitState::Notified) {
+      if relay_if_notified
+        && !matches!(record.target, BlockTarget::Stream)
+        && (force_relay || record.signal.state.get() == WaitState::Notified)
+      {
         for key_id in live_keys {
           state.collect_wake_for_key_id(key_id, 1, &mut relayed);
         }

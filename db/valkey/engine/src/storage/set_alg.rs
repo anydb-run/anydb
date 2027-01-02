@@ -245,12 +245,14 @@ fn fresh_instance_excluding<K: KvStore>(
   }
 }
 
-fn finish_empty<K: KvStore>(kind: OutputKind<'_>, batch: &mut Batch<'_, K>) -> Result<Reply> {
+async fn finish_empty<K: KvStore>(kind: OutputKind<'_>, batch: &mut Batch<'_, K>) -> Result<Reply> {
   match kind {
     OutputKind::Collect => Ok(Reply::Set(Vec::new())),
     OutputKind::Count { .. } => Ok(Reply::Integer(0)),
     OutputKind::Store { dest } => {
-      batch.delete(key(batch.head, dest))?;
+      batch
+        .delete_existing_main_key(key(batch.head, dest))
+        .await?;
       Ok(Reply::Integer(0))
     }
   }
@@ -424,7 +426,7 @@ impl SetOutput {
     }
   }
 
-  fn finish<K: KvStore>(self, batch: &mut Batch<'_, K>) -> Result<Reply> {
+  async fn finish<K: KvStore>(self, batch: &mut Batch<'_, K>) -> Result<Reply> {
     match self {
       Self::Collect(items) => Ok(Reply::Set(items)),
       Self::Count { count, .. } => Ok(Reply::Integer(count_i64(count)?)),
@@ -434,9 +436,10 @@ impl SetOutput {
         count,
       } => {
         if count == 0 {
-          batch.delete(dest_key)?;
+          batch.delete_existing_main_key(dest_key).await?;
           return Ok(Reply::Integer(0));
         }
+        batch.clear_existing_expire_index(&dest_key).await?;
         let head = InstanceHead {
           expiry: 0,
           instance,
@@ -464,7 +467,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
     match parsed.op {
       SetAlgOp::Inter => {
         if loaded.has_empty || loaded.live.is_empty() {
-          return finish_empty(parsed.output, self);
+          return finish_empty(parsed.output, self).await;
         }
         loaded.live.sort_unstable_by_key(|s| s.head.len);
         if let OutputKind::Count { limit } = parsed.output
@@ -479,11 +482,11 @@ impl<'a, K: KvStore> Batch<'a, K> {
         self
           .run_filtered_scan(driver, others, true, &mut output)
           .await?;
-        output.finish(self)
+        output.finish(self).await
       }
       SetAlgOp::Diff => {
         if loaded.first_missing || loaded.first_repeated || loaded.live.is_empty() {
-          return finish_empty(parsed.output, self);
+          return finish_empty(parsed.output, self).await;
         }
         let mut output = SetOutput::init(parsed.output, self, &loaded.live)?;
         let (driver, others) = loaded.live.split_first_mut().ok_or(Failure::Storage)?;
@@ -491,16 +494,16 @@ impl<'a, K: KvStore> Batch<'a, K> {
         self
           .run_filtered_scan(driver, others, false, &mut output)
           .await?;
-        output.finish(self)
+        output.finish(self).await
       }
       SetAlgOp::Union => {
         if loaded.live.is_empty() {
-          return finish_empty(parsed.output, self);
+          return finish_empty(parsed.output, self).await;
         }
         loaded.live.sort_unstable_by_key(|s| Reverse(s.head.len));
         let mut output = SetOutput::init(parsed.output, self, &loaded.live)?;
         self.run_union_scan(&loaded.live, &mut output).await?;
-        output.finish(self)
+        output.finish(self).await
       }
     }
   }

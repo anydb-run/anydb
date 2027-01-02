@@ -498,7 +498,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
   ) -> Result<()> {
     if head.len == 0 {
       self.delete_chunk_span(k, head.instance, head.head_chunk, head.tail_chunk)?;
-      self.delete(k.to_vec())?;
+      self.delete_main_key(k.to_vec(), head.expiry)?;
       return Ok(());
     }
     let (new_head, new_tail) = kept_range.ok_or(Failure::Storage)?;
@@ -546,7 +546,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
     };
     let Some((start, stop)) = list_range_bounds(head.len, start, stop) else {
       self.delete_chunk_span(&k, head.instance, head.head_chunk, head.tail_chunk)?;
-      self.delete(k)?;
+      self.delete_main_key(k, head.expiry)?;
       return Ok(Reply::status(super::OK));
     };
     let last = head.len.checked_sub(1).ok_or(Failure::Storage)?;

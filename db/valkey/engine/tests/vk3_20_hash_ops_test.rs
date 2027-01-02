@@ -574,7 +574,7 @@ fn hkeys_hvals_and_hscan_page_prefix_overlapping_fields() -> TestResult {
       ("HSCAN p:h 0 COUNT 0\r\n", "-ERR syntax error\r\n"),
       ("HSCAN p:h 0 BAD\r\n", "-ERR syntax error\r\n"),
       ("HSCAN p:missing 0\r\n", "*2\r\n$1\r\n0\r\n*0\r\n"),
-      ("HSCAN p:h 999\r\n", "*2\r\n$1\r\n0\r\n*0\r\n"),
+      ("HSCAN p:h c:zzzz\r\n", "*2\r\n$1\r\n0\r\n*0\r\n"),
     ] {
       assert_eq_cmd(&store, &mut s, cmd, expected).await?;
     }

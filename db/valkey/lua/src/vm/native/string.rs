@@ -2,8 +2,6 @@
 
 use std::rc::Rc;
 
-use anydb_base::TimeoutBudget;
-
 use super::{
   MAX_LUA_STRING_BYTES, arg, bytes_arg,
   format::format,
@@ -79,11 +77,11 @@ pub(super) fn invoke<H: LuaHost>(
         arg_li.get(1..).unwrap_or_default(),
       )?)]
     }
-    Native::StringFind => find(arg_li, ctx.timeout)?,
-    Native::StringMatch => match_value(arg_li, ctx.timeout)?,
+    Native::StringFind => find(arg_li, ctx)?,
+    Native::StringMatch => match_value(arg_li, ctx)?,
     Native::StringGsub => gsub(thread, ctx, arg_li)?,
     Native::StringGmatch => vec![gmatch(arg_li)?],
-    Native::StringGmatchStep => gmatch_step(arg_li, ctx.timeout)?,
+    Native::StringGmatchStep => gmatch_step(arg_li, ctx)?,
     _ => return Ok(None),
   };
   ctx.check_timeout()?;
@@ -175,7 +173,7 @@ fn init_index(arg_li: &[Value], len: usize) -> usize {
   init.max(1).saturating_sub(1) as usize
 }
 
-fn find(arg_li: &[Value], timeout: TimeoutBudget) -> Result<Vec<Value>> {
+fn find<H: LuaHost>(arg_li: &[Value], ctx: &mut Ctx<'_, H>) -> Result<Vec<Value>> {
   let src = bytes_arg(arg_li, 0)?;
   let pat = bytes_arg(arg_li, 1)?;
   let init = init_index(arg_li, src.len());
@@ -183,7 +181,7 @@ fn find(arg_li: &[Value], timeout: TimeoutBudget) -> Result<Vec<Value>> {
     return Ok(vec![Value::Nil]);
   }
   let plain = arg_li.get(3).is_some_and(Value::truthy);
-  let Some(found) = pattern::find(&src, &pat, init, plain, timeout)? else {
+  let Some(found) = pattern::find(&src, &pat, init, plain, ctx)? else {
     return Ok(vec![Value::Nil]);
   };
   let mut out = vec![
@@ -194,14 +192,14 @@ fn find(arg_li: &[Value], timeout: TimeoutBudget) -> Result<Vec<Value>> {
   Ok(out)
 }
 
-fn match_value(arg_li: &[Value], timeout: TimeoutBudget) -> Result<Vec<Value>> {
+fn match_value<H: LuaHost>(arg_li: &[Value], ctx: &mut Ctx<'_, H>) -> Result<Vec<Value>> {
   let src = bytes_arg(arg_li, 0)?;
   let pat = bytes_arg(arg_li, 1)?;
   let init = init_index(arg_li, src.len());
   if init > src.len() {
     return Ok(vec![Value::Nil]);
   }
-  let Some(found) = pattern::find(&src, &pat, init, false, timeout)? else {
+  let Some(found) = pattern::find(&src, &pat, init, false, ctx)? else {
     return Ok(vec![Value::Nil]);
   };
   let mut out = Vec::new();
@@ -262,7 +260,7 @@ fn gsub<H: LuaHost>(
   let mut count = 0u32;
   while count < max_n {
     ctx.charge()?;
-    let Some(found) = pattern::find(&src, &pat, pos, false, ctx.timeout)? else {
+    let Some(found) = pattern::find(&src, &pat, pos, false, ctx)? else {
       break;
     };
     if found.start > pos {
@@ -353,7 +351,7 @@ fn expand_replacement(raw: &[u8], src: &[u8], found: &Match) -> Result<Vec<u8>> 
   let mut at = 0usize;
   while let Some(&byte) = raw.get(at) {
     if byte != b'%' {
-      out.push(byte);
+      extend_gsub_checked(&mut out, &[byte])?;
       at += 1;
       continue;
     }
@@ -362,15 +360,17 @@ fn expand_replacement(raw: &[u8], src: &[u8], found: &Match) -> Result<Vec<u8>> 
     };
     at += 2;
     match next {
-      b'%' => out.push(b'%'),
-      b'0' => out.extend_from_slice(src.get(found.start..found.end).unwrap_or(&[])),
+      b'%' => extend_gsub_checked(&mut out, b"%")?,
+      b'0' => extend_gsub_checked(&mut out, src.get(found.start..found.end).unwrap_or(&[]))?,
       digit @ b'1'..=b'9' => {
         let slot = usize::from(digit - b'1');
         match found.capture_li.get(slot) {
           Some(Capture::Span(start, end)) => {
-            out.extend_from_slice(src.get(*start..*end).unwrap_or(&[]));
+            extend_gsub_checked(&mut out, src.get(*start..*end).unwrap_or(&[]))?;
           }
-          Some(Capture::Pos(at)) => out.extend_from_slice((at + 1).to_string().as_bytes()),
+          Some(Capture::Pos(at)) => {
+            extend_gsub_checked(&mut out, (at + 1).to_string().as_bytes())?;
+          }
           None => return Err(Error::Runtime("invalid capture index")),
         }
       }
@@ -399,7 +399,7 @@ fn gmatch(arg_li: &[Value]) -> Result<Value> {
   Ok(Value::Table(iter))
 }
 
-fn gmatch_step(arg_li: &[Value], timeout: TimeoutBudget) -> Result<Vec<Value>> {
+fn gmatch_step<H: LuaHost>(arg_li: &[Value], ctx: &mut Ctx<'_, H>) -> Result<Vec<Value>> {
   let iter = table_arg(arg_li, 0)?;
   let (src, pat, pos) = {
     let table = iter.borrow();
@@ -418,7 +418,7 @@ fn gmatch_step(arg_li: &[Value], timeout: TimeoutBudget) -> Result<Vec<Value>> {
   if pos > src.len() {
     return Ok(vec![Value::Nil]);
   }
-  let Some(found) = pattern::find(&src, &pat, pos, false, timeout)? else {
+  let Some(found) = pattern::find(&src, &pat, pos, false, ctx)? else {
     iter.borrow_mut().raw_set(
       Key::Str(Rc::from(b"__pos".as_slice())),
       Value::Number((src.len() + 1) as f64),

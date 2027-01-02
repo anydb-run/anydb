@@ -6,22 +6,18 @@ use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::CmdArg;
 use byte_wild::glob_match;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
-use itoa::Buffer;
 
 use crate::storage::{
-  Batch, Failure, HASH_SUBKEY_TAG, InstanceHead, Result, SYNTAX, TAG_HASH, instance_subkey_prefix,
-  number, prefix_end,
+  Batch, Failure, HASH_SUBKEY_TAG, InstanceHead, Result, SYNTAX, TAG_HASH,
+  collection_scan::{
+    DEFAULT_SCAN_COUNT, MAX_SCAN_WORK, SCAN_PAGE_SIZE, advance_page_cursor, decode_key_cursor,
+    empty_scan_reply, resolve_next_cursor, seek_start,
+  },
+  instance_subkey_prefix, number, prefix_end,
 };
 
-const INVALID_CURSOR: Failure = Failure::Command("ERR invalid cursor");
 const RANGE_OUT_OF_RANGE: Failure = Failure::Command("ERR value is out of range");
 
-/// Upper bound on field subkeys fetched per scan page.
-const SCAN_PAGE_SIZE: usize = 256;
-/// Default `HSCAN` batch size when `COUNT` is omitted.
-const DEFAULT_SCAN_COUNT: usize = 10;
-/// Hard ceiling on KV entries visited by one `HSCAN` invocation.
-const MAX_SCAN_WORK: usize = 10_000;
 /// Hard ceiling on entries returned by one `HRANDFIELD` call.
 const MAX_SAMPLE_COUNT: usize = 100_000;
 
@@ -29,7 +25,7 @@ type HashEntry = (Vec<u8>, Option<Vec<u8>>);
 type IndexedEntry = (u64, Vec<u8>, Option<Vec<u8>>);
 
 struct HscanOpts<'a> {
-  cursor: u64,
+  after: Option<&'a [u8]>,
   pattern: Option<&'a [u8]>,
   count: usize,
   no_values: bool,
@@ -38,25 +34,6 @@ struct HscanOpts<'a> {
 struct HrandOpts {
   count: Option<i64>,
   with_values: bool,
-}
-
-fn empty_scan_reply() -> Reply {
-  Reply::Array(vec![Reply::Bulk(b"0".to_vec()), Reply::Array(Vec::new())])
-}
-
-fn advance_page_cursor(batch: &KvBatch, end: &[u8]) -> Result<Option<Vec<u8>>> {
-  let last = batch
-    .iter()
-    .last()
-    .map(|(raw_key, _)| raw_key)
-    .ok_or(Failure::Storage)?;
-  // Append 0x00 so prefix-overlapping fields such as `a\0` are never skipped.
-  let mut next = last.to_vec();
-  next.push(0);
-  if !end.is_empty() && next.as_slice() >= end {
-    return Ok(None);
-  }
-  Ok(Some(next))
 }
 
 fn parse_hrandfield_opts(args: &[CmdArg<'_>]) -> Result<HrandOpts> {
@@ -87,7 +64,7 @@ fn parse_hscan_opts<'a>(args: &'a [CmdArg<'_>]) -> Result<HscanOpts<'a>> {
   if args.len() < 2 {
     return Err(SYNTAX);
   }
-  let cursor = number::<u64>(args[1].as_bytes()).map_err(|_| INVALID_CURSOR)?;
+  let after = decode_key_cursor(args[1].as_bytes())?;
   let mut pattern = None;
   let mut count = DEFAULT_SCAN_COUNT;
   let mut no_values = false;
@@ -110,7 +87,7 @@ fn parse_hscan_opts<'a>(args: &'a [CmdArg<'_>]) -> Result<HscanOpts<'a>> {
     }
   }
   Ok(HscanOpts {
-    cursor,
+    after,
     pattern,
     count,
     no_values,
@@ -323,9 +300,9 @@ impl<'a, K: KvStore> Batch<'a, K> {
         let expiries = self
           .batch_load_field_expiries(k, head.instance, &page_fields)
           .await?;
-        for (((raw_key, val), &field), expiry) in batch.iter().zip(page_fields.iter()).zip(expiries)
+        for (((_raw_key, val), &field), expiry) in
+          batch.iter().zip(page_fields.iter()).zip(expiries)
         {
-          let _ = raw_key;
           total_scanned = total_scanned.checked_add(1).ok_or(Failure::Storage)?;
           if expiry.is_some_and(|ts| ts <= self.now) {
             continue;
@@ -484,22 +461,20 @@ impl<'a, K: KvStore> Batch<'a, K> {
     }
     let prefix = instance_subkey_prefix(k, HASH_SUBKEY_TAG, head.instance);
     let end = prefix_end(&prefix);
-    let skip = usize::try_from(opts.cursor).unwrap_or(usize::MAX);
+    let mut cursor = seek_start(&prefix, opts.after);
+    if !end.is_empty() && cursor >= end {
+      return Ok(empty_scan_reply());
+    }
     let page_limit = opts.count.min(MAX_SCAN_WORK);
-    let mut cursor = prefix.clone();
-    let mut seen = 0_usize;
     let mut scanned = 0_usize;
     let mut total_work = 0_usize;
+    let mut last_suffix: Option<Vec<u8>> = None;
     let mut out = Vec::new();
     let mut batch = KvBatch::new();
     let mut exhausted = false;
     while scanned < page_limit && total_work < MAX_SCAN_WORK {
       let work_left = MAX_SCAN_WORK - total_work;
-      let take = if seen < skip {
-        (skip - seen).min(work_left).min(SCAN_PAGE_SIZE)
-      } else {
-        (page_limit - scanned).min(work_left).min(SCAN_PAGE_SIZE)
-      };
+      let take = (page_limit - scanned).min(work_left).min(SCAN_PAGE_SIZE);
       let status = self
         .txn
         .scan_into(
@@ -529,6 +504,10 @@ impl<'a, K: KvStore> Batch<'a, K> {
       };
       for (idx, (raw_key, val)) in batch.iter().enumerate() {
         total_work += 1;
+        let field = raw_key
+          .strip_prefix(prefix.as_slice())
+          .ok_or(Failure::Storage)?;
+        last_suffix = Some(field.to_vec());
         if head.has_field_ttl
           && expiries
             .get(idx)
@@ -538,15 +517,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
         {
           continue;
         }
-        if seen < skip {
-          seen += 1;
-          continue;
-        }
-        seen += 1;
         scanned += 1;
-        let field = raw_key
-          .strip_prefix(prefix.as_slice())
-          .ok_or(Failure::Storage)?;
         if opts.pattern.is_none_or(|pat| glob_match(pat, field)) {
           out.push(Reply::Bulk(field.to_vec()));
           if !opts.no_values {
@@ -568,21 +539,8 @@ impl<'a, K: KvStore> Batch<'a, K> {
         },
       }
     }
-    // Never return a regressed or stalled cursor if `MAX_SCAN_WORK` stopped with zero progress.
-    let next_cursor = if exhausted || scanned == 0 {
-      b"0".to_vec()
-    } else {
-      let mut probe = KvBatch::new();
-      let _ = self
-        .txn
-        .scan_into(&KeyRange::forward(cursor, end, 1), &mut probe, None)
-        .await?;
-      if probe.is_empty() {
-        b"0".to_vec()
-      } else {
-        Buffer::new().format(seen as u64).as_bytes().to_vec()
-      }
-    };
+    let next_cursor =
+      resolve_next_cursor(&self.txn, cursor, end, last_suffix.as_deref(), exhausted).await?;
     Ok(Reply::Array(vec![
       Reply::Bulk(next_cursor),
       Reply::Array(out),

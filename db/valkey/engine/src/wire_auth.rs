@@ -107,7 +107,7 @@ fn build_login<P, K>(
 ) -> Result<Login, &'static [u8]> {
   let sub = ctx
     .pubsub
-    .register(pubsub_scope(&session), &session.access.prefix)
+    .register(pubsub_scope(&session), &session.access)
     .map_err(|_| b"ERR max number of pubsub clients reached".as_slice())?;
   let key_scope = KeyScope::from_head(session_head(&session));
   let tracking = ctx

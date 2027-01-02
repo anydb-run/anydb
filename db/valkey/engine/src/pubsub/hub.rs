@@ -184,13 +184,17 @@ impl PubSubHub {
     }
   }
 
-  /// Registers a subscriber handle inside `scope` bounded by `prefix`.
-  pub fn register(&self, scope: PubSubScope, prefix: &[u8]) -> CoreResult<SubHandle, PubSubError> {
+  /// Registers a subscriber handle inside `scope` bounded by `access`.
+  pub fn register(
+    &self,
+    scope: PubSubScope,
+    access: &Access,
+  ) -> CoreResult<SubHandle, PubSubError> {
     let data = self
       .inner
       .state
       .borrow_mut()
-      .register(&self.inner.limits, scope, prefix)?;
+      .register(&self.inner.limits, scope, access)?;
     Ok(SubHandle {
       hub: self.clone(),
       id: data.id,
@@ -291,7 +295,7 @@ impl PubSubHub {
   }
 
   fn drop_subscriber(&self, sub_id: u64) {
-    let _ = self
+    self
       .inner
       .state
       .borrow_mut()
@@ -359,19 +363,14 @@ impl SubHandle {
     self.queue.borrow().bytes()
   }
 
-  /// Updates the delivery prefix filter after a live credential refresh.
-  pub fn update_prefix(&self, prefix: &[u8]) {
-    if let Some(record) = self
+  /// Updates read privilege and prefix filter after a live credential refresh.
+  pub fn update_access(&self, access: &Access) {
+    self
       .hub
       .inner
       .state
       .borrow_mut()
-      .subscribers
-      .get_mut(&self.id)
-    {
-      record.prefix.clear();
-      record.prefix.extend_from_slice(prefix);
-    }
+      .update_access(self.id, access);
   }
 
   /// Validates and subscribes to all supplied exact channels as one unit.

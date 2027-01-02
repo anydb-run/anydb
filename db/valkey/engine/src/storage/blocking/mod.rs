@@ -16,7 +16,9 @@ mod exec;
 mod hub;
 mod parse;
 
-pub(crate) use exec::{BlockCall, find_sort_store_dest, notify_commit, run_blocking, waiter_hub};
+pub(crate) use exec::{
+  BlockCall, exec_blocking_in_batch, find_sort_store_dest, notify_commit, run_blocking, waiter_hub,
+};
 pub use exec::{CLIENT_UNBLOCK_ERR, WAIT_QUEUE_FULL_ERR, run_client_unblock};
 pub use hub::{
   BlockScope, BlockTarget, HubError, UnblockMode, WaitTicket, WaiterHub, WaiterLimits,

@@ -304,7 +304,17 @@ pub fn clean_line(raw: &[u8]) -> Vec<u8> {
 fn key_to_reply(key: &LuaKey, version: RespVersion) -> ScriptReply {
   match key {
     LuaKey::Bool(raw) => LuaValue::Bool(*raw).to_reply(version),
-    LuaKey::Number(raw) => ScriptReply::Integer(*raw as i64),
+    LuaKey::Number(raw) => {
+      if raw.is_finite()
+        && raw.fract() == 0.0
+        && *raw >= (i64::MIN as f64)
+        && *raw < 9_223_372_036_854_775_808.0
+      {
+        ScriptReply::Integer(*raw as i64)
+      } else {
+        ScriptReply::Double(*raw)
+      }
+    }
     LuaKey::Str(raw) => ScriptReply::Bulk(raw.to_vec()),
   }
 }

@@ -302,7 +302,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
     }
     if removed > 0 {
       if head.len == 0 {
-        self.delete(k.to_vec())?;
+        self.delete_main_key(k.to_vec(), head.expiry)?;
       } else {
         self.put_instance_head(k.to_vec(), TAG_HASH, head)?;
       }
@@ -599,7 +599,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
       let removed = self.purge_expired_hash_fields(&k, &mut head).await?;
       if head.len == 0 {
         if removed == 0 {
-          self.delete(k.clone())?;
+          self.delete_main_key(k.clone(), head.expiry)?;
         }
         existing = None;
       } else {

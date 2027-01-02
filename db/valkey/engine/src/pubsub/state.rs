@@ -20,6 +20,7 @@ use crate::Access;
 
 pub(super) struct SubRecord {
   pub(super) scope: PubSubScope,
+  pub(super) access_read: bool,
   pub(super) prefix: Vec<u8>,
   pub(super) channels: HashSet<Rc<[u8]>>,
   pub(super) patterns: HashSet<Rc<[u8]>>,
@@ -98,7 +99,7 @@ impl HubState {
     &mut self,
     limits: &PubSubLimits,
     scope: PubSubScope,
-    prefix: &[u8],
+    access: &Access,
   ) -> CoreResult<SubHandleData, PubSubError> {
     if self.subscribers.len() >= limits.max_subscribers_global {
       return Err(PubSubError::LimitExceeded);
@@ -120,7 +121,8 @@ impl HubState {
       id,
       SubRecord {
         scope,
-        prefix: prefix.to_vec(),
+        access_read: access.read,
+        prefix: access.prefix.clone(),
         channels: HashSet::new(),
         patterns: HashSet::new(),
         queue: Rc::clone(&queue),
@@ -135,6 +137,47 @@ impl HubState {
       signal,
       overflowed,
     })
+  }
+
+  /// Updates a subscriber's cached read privilege and prefix after a credential refresh.
+  pub(super) fn update_access(&mut self, sub_id: u64, access: &Access) {
+    let Some((scope, drop_channels, drop_patterns)) =
+      self.subscribers.get_mut(&sub_id).map(|record| {
+        record.access_read = access.read;
+        record.prefix.clear();
+        record.prefix.extend_from_slice(&access.prefix);
+        if !access.read {
+          record.queue.borrow_mut().clear();
+          let chs: Vec<Rc<[u8]>> = record.channels.drain().collect();
+          let pats: Vec<Rc<[u8]>> = record.patterns.drain().collect();
+          (record.scope, chs, pats)
+        } else {
+          let stale: Vec<Rc<[u8]>> = record
+            .channels
+            .iter()
+            .filter(|ch| !ch.starts_with(&access.prefix))
+            .cloned()
+            .collect();
+          for ch in &stale {
+            record.channels.remove(ch);
+          }
+          (record.scope, stale, Vec::new())
+        }
+      })
+    else {
+      return;
+    };
+    if let Some(table) = self.scopes.get_mut(&scope) {
+      for ch in drop_channels {
+        remove_from_bucket(&mut table.channels, &ch, sub_id);
+      }
+      for pat in drop_patterns {
+        remove_from_bucket(&mut table.patterns, &pat, sub_id);
+      }
+      if table.is_empty() {
+        self.scopes.remove(&scope);
+      }
+    }
   }
 
   /// Shared removal path for `Drop` and slow-subscriber overflow eviction.
@@ -454,7 +497,7 @@ impl HubState {
         let Some(record) = self.subscribers.get(&sub_id) else {
           continue;
         };
-        if !channel.starts_with(&record.prefix) {
+        if !record.access_read || !channel.starts_with(&record.prefix) {
           continue;
         }
         let frame = PubSubFrame::Message {
@@ -481,7 +524,7 @@ impl HubState {
         let Some(record) = self.subscribers.get(&sub_id) else {
           continue;
         };
-        if !channel.starts_with(&record.prefix) {
+        if !record.access_read || !channel.starts_with(&record.prefix) {
           continue;
         }
         let frame = PubSubFrame::Pmessage {

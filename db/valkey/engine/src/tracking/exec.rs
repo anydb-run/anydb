@@ -9,7 +9,7 @@ use super::{
   TrackingCmd,
   frame::tracking_info_reply,
   hub::{TrackingError, TrackingHandle},
-  parse::{parse_caching, parse_tracking},
+  parse::{parse_caching, parse_tracking_with_limit},
 };
 
 const OK_STATUS: &[u8] = b"OK";
@@ -24,7 +24,14 @@ pub fn run_cmd(
 ) -> CoreResult<Reply, TrackingError> {
   match cmd {
     TrackingCmd::Tracking => {
-      let parsed = parse_tracking(args)?;
+      if args
+        .first()
+        .is_some_and(|a| a.as_bytes().eq_ignore_ascii_case(b"ON"))
+        && !handle.can_read()
+      {
+        return Err(TrackingError::Denied);
+      }
+      let parsed = parse_tracking_with_limit(args, handle.max_prefixes())?;
       handle.apply_tracking(parsed)?;
       Ok(Reply::status(OK_STATUS))
     }

@@ -182,7 +182,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
       .ok_or(NO_GROUP)?;
     let mut cache = ConsumerCache::new();
     let before = group.consumers_len;
-    let _ = self
+    self
       .sg_ensure_consumer(&k, head.instance, &mut group, consumer_name, &mut cache)
       .await?;
     if group.consumers_len == before {
@@ -232,11 +232,14 @@ impl<'a, K: KvStore> Batch<'a, K> {
       return Ok(Reply::Integer(0));
     };
     let subkey = group_subkey(&k, head.instance, group_name);
-    if self.txn.get(&subkey, None).await?.is_none() {
+    let Some(raw_group) = self.txn.get(&subkey, None).await? else {
       return Ok(Reply::Integer(0));
-    }
-    // Fresh group_id on recreate isolates old consumer and PEL subkeys in O(1).
+    };
+    let group = GroupMeta::decode(&raw_group)?;
     self.delete(subkey)?;
+    self
+      .sg_purge_group_subkeys(&k, head.instance, group.group_id)
+      .await?;
     Ok(Reply::Integer(1))
   }
 
@@ -700,7 +703,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
           delivery_time: self.now,
           delivery_count,
         };
-        let _ = self
+        self
           .sg_transfer_pel(&req, &mut group, Some(&pel), &mut cache)
           .await?;
         dirty = true;

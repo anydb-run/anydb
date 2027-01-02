@@ -227,7 +227,7 @@ impl<'a> RespDecoder<'a> {
   }
 
   fn parse(&mut self, depth: usize) -> Result<RespFrame<'a>> {
-    if depth > MAX_DEPTH {
+    if depth >= MAX_DEPTH {
       return Err(Error::Depth);
     }
     let tag = self.next_byte()?;

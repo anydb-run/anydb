@@ -69,7 +69,7 @@ pub(super) fn invoke<H: LuaHost>(
       let value: JsonValue =
         sonic_rs::from_slice(&raw).map_err(|_| Error::Runtime("malformed json document"))?;
       let mut node_cnt = 0;
-      vec![decode(&value, 0, &mut node_cnt)?]
+      vec![decode(ctx, &value, 0, &mut node_cnt)?]
     }
     Native::JsonEmptyArrayOption => {
       let key = bytes_arg(arg_li, 1)?;
@@ -88,7 +88,30 @@ fn empty_as_array<H: LuaHost>(ctx: &Ctx<'_, H>) -> bool {
   ctx.cjson_empty_as_array
 }
 
-fn decode(value: &JsonValue, depth: u32, node_cnt: &mut u32) -> Result<Value> {
+fn check_budget(out: &[u8], add: usize) -> Result<()> {
+  if out
+    .len()
+    .checked_add(add)
+    .is_none_or(|n| n > MAX_OUTPUT_BYTES)
+  {
+    return Err(Error::Runtime("json encoding is too large"));
+  }
+  Ok(())
+}
+
+fn push_slice(out: &mut Vec<u8>, slice: &[u8]) -> Result<()> {
+  check_budget(out, slice.len())?;
+  out.extend_from_slice(slice);
+  Ok(())
+}
+
+fn decode<H: LuaHost>(
+  ctx: &mut Ctx<'_, H>,
+  value: &JsonValue,
+  depth: u32,
+  node_cnt: &mut u32,
+) -> Result<Value> {
+  ctx.charge()?;
   if depth > MAX_DEPTH {
     return Err(Error::Runtime("json nesting is too deep"));
   }
@@ -98,9 +121,20 @@ fn decode(value: &JsonValue, depth: u32, node_cnt: &mut u32) -> Result<Value> {
   }
   let out = match value.get_type() {
     JsonType::Null => Value::Native(Native::JsonNull),
-    JsonType::Boolean => Value::Bool(value.as_bool().unwrap_or(false)),
-    JsonType::Number => Value::Number(value.as_f64().unwrap_or(0.0)),
-    JsonType::String => string_value(value.as_str().unwrap_or_default().as_bytes().to_vec()),
+    JsonType::Boolean => Value::Bool(matches!(value.as_bool(), Some(true))),
+    JsonType::Number => {
+      let Some(num) = value.as_f64() else {
+        return Err(Error::Runtime("json number is out of range"));
+      };
+      Value::Number(num)
+    }
+    JsonType::String => {
+      let text = match value.as_str() {
+        Some(text) => text.as_bytes(),
+        None => b"",
+      };
+      string_value(text.to_vec())
+    }
     JsonType::Array => {
       let table = Table::new_shared();
       {
@@ -109,7 +143,7 @@ fn decode(value: &JsonValue, depth: u32, node_cnt: &mut u32) -> Result<Value> {
           for (idx, item) in item_li.iter().enumerate() {
             table.raw_set(
               Key::Number(Key::number_bits((idx + 1) as f64)),
-              decode(item, depth + 1, node_cnt)?,
+              decode(ctx, item, depth + 1, node_cnt)?,
             );
           }
         }
@@ -124,7 +158,7 @@ fn decode(value: &JsonValue, depth: u32, node_cnt: &mut u32) -> Result<Value> {
           for (key, item) in pair_li.iter() {
             table.raw_set(
               Key::Str(Rc::from(key.as_bytes())),
-              decode(item, depth + 1, node_cnt)?,
+              decode(ctx, item, depth + 1, node_cnt)?,
             );
           }
         }
@@ -161,28 +195,25 @@ fn encode<H: LuaHost>(
     return Err(Error::Runtime("json encoding is too large"));
   }
   match value {
-    Value::Nil => out.extend_from_slice(b"null"),
-    Value::Bool(true) => out.extend_from_slice(b"true"),
-    Value::Bool(false) => out.extend_from_slice(b"false"),
-    Value::Native(Native::JsonNull) => out.extend_from_slice(b"null"),
+    Value::Nil => push_slice(out, b"null")?,
+    Value::Bool(true) => push_slice(out, b"true")?,
+    Value::Bool(false) => push_slice(out, b"false")?,
+    Value::Native(Native::JsonNull) => push_slice(out, b"null")?,
     Value::Number(raw) => {
       if !raw.is_finite() {
         return Err(Error::Runtime("cannot serialise non-finite number"));
       }
-      if raw.fract() == 0.0 && raw.abs() < 1e15 {
-        out.extend_from_slice((*raw as i64).to_string().as_bytes());
+      if raw.fract() == 0.0 && raw.abs() < 1e15 && raw.to_bits() != (-0.0_f64).to_bits() {
+        push_slice(out, (*raw as i64).to_string().as_bytes())?;
       } else {
-        out.extend_from_slice(number_text(*raw).as_bytes());
+        push_slice(out, number_text(*raw).as_bytes())?;
       }
     }
-    Value::Str(raw) => escape(raw, out),
+    Value::Str(raw) => escape(raw, out)?,
     Value::Table(table) => encode_table(ctx, table, out, empty_as_array, depth, st)?,
     Value::Func(_) | Value::Native(_) | Value::Thread(_) => {
       return Err(Error::Runtime("cannot serialise a function value"));
     }
-  }
-  if out.len() > MAX_OUTPUT_BYTES {
-    return Err(Error::Runtime("json encoding is too large"));
   }
   Ok(())
 }
@@ -218,100 +249,75 @@ fn encode_table_inner<H: LuaHost>(
     (table.length() as usize, table.field_cnt())
   };
   if field_cnt == 0 {
-    out.extend_from_slice(if empty_as_array { b"[]" } else { b"{}" });
-    return Ok(());
+    return push_slice(out, if empty_as_array { b"[]" } else { b"{}" });
   }
   if field_cnt == len {
-    out.push(b'[');
-    let item_li: Vec<Value> = {
-      let table = table.borrow();
-      (1..=len)
-        .map(|idx| table.raw_get(&Key::Number(Key::number_bits(idx as f64))))
-        .collect()
-    };
-    for (idx, item) in item_li.iter().enumerate() {
-      if idx > 0 {
-        out.push(b',');
+    push_slice(out, b"[")?;
+    for idx in 1..=len {
+      if idx > 1 {
+        push_slice(out, b",")?;
       }
-      encode(ctx, item, out, empty_as_array, depth + 1, st)?;
+      let item = table
+        .borrow()
+        .raw_get(&Key::Number(Key::number_bits(idx as f64)));
+      encode(ctx, &item, out, empty_as_array, depth + 1, st)?;
     }
-    out.push(b']');
-    return Ok(());
+    return push_slice(out, b"]");
   }
-  out.push(b'{');
-  let entry_li: Vec<(Key, Value)> = {
-    let table = table.borrow();
-    table
-      .entry_li()
-      .map(|(key, value)| (key.clone(), value.clone()))
-      .collect()
-  };
-  for (idx, (key, value)) in entry_li.iter().enumerate() {
+  push_slice(out, b"{")?;
+  let table = table.borrow();
+  for (idx, (key, value)) in table.entry_li().enumerate() {
     if idx > 0 {
-      out.push(b',');
+      push_slice(out, b",")?;
     }
-    let key_bytes = match key {
-      Key::Str(raw) => raw.to_vec(),
-      Key::Number(bits) => number_text(f64::from_bits(*bits)).into_bytes(),
-      Key::Bool(raw) => {
-        if *raw {
-          b"true".to_vec()
-        } else {
-          b"false".to_vec()
-        }
-      }
+    match key {
+      Key::Str(raw) => escape(raw, out)?,
+      Key::Number(bits) => escape(number_text(f64::from_bits(*bits)).as_bytes(), out)?,
+      Key::Bool(raw) => escape(if *raw { b"true" } else { b"false" }, out)?,
       _ => return Err(Error::Runtime("cannot serialise a non-scalar key")),
-    };
-    escape(&key_bytes, out);
-    out.push(b':');
+    }
+    push_slice(out, b":")?;
     encode(ctx, value, out, empty_as_array, depth + 1, st)?;
   }
-  out.push(b'}');
-  Ok(())
+  push_slice(out, b"}")
 }
 
-fn escape(raw: &[u8], out: &mut Vec<u8>) {
-  out.push(b'"');
-  match str::from_utf8(raw) {
-    Ok(text) => {
-      for ch in text.chars() {
-        push_char(ch, out);
-      }
-    }
-    Err(_) => {
-      for byte in raw {
-        match byte {
-          b'"' => out.extend_from_slice(b"\\\""),
-          b'\\' => out.extend_from_slice(b"\\\\"),
-          0x20..=0x7e => out.push(*byte),
-          _ => push_hex(*byte, out),
-        }
-      }
-    }
+fn escape(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
+  let Ok(text) = str::from_utf8(raw) else {
+    return Err(Error::Runtime("cannot serialise invalid UTF-8 string"));
+  };
+  push_slice(out, b"\"")?;
+  for ch in text.chars() {
+    push_char(ch, out)?;
   }
-  out.push(b'"');
+  push_slice(out, b"\"")
 }
 
-fn push_char(ch: char, out: &mut Vec<u8>) {
+fn push_char(ch: char, out: &mut Vec<u8>) -> Result<()> {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
   match ch {
-    '"' => out.extend_from_slice(b"\\\""),
-    '\\' => out.extend_from_slice(b"\\\\"),
-    '\n' => out.extend_from_slice(b"\\n"),
-    '\r' => out.extend_from_slice(b"\\r"),
-    '\t' => out.extend_from_slice(b"\\t"),
-    '\u{08}' => out.extend_from_slice(b"\\b"),
-    '\u{0c}' => out.extend_from_slice(b"\\f"),
+    '"' => push_slice(out, b"\\\""),
+    '\\' => push_slice(out, b"\\\\"),
+    '\n' => push_slice(out, b"\\n"),
+    '\r' => push_slice(out, b"\\r"),
+    '\t' => push_slice(out, b"\\t"),
+    '\u{08}' => push_slice(out, b"\\b"),
+    '\u{0c}' => push_slice(out, b"\\f"),
     other if (other as u32) < 0x20 => {
-      let code = other as u32;
-      out.extend_from_slice(format!("\\u{code:04x}").as_bytes());
+      let code = (other as u32) as usize;
+      let buf = [
+        b'\\',
+        b'u',
+        b'0',
+        b'0',
+        HEX[(code >> 4) & 0xf],
+        HEX[code & 0xf],
+      ];
+      push_slice(out, &buf)
     }
     other => {
       let mut buf = [0u8; 4];
-      out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+      push_slice(out, other.encode_utf8(&mut buf).as_bytes())
     }
   }
-}
-
-fn push_hex(byte: u8, out: &mut Vec<u8>) {
-  out.extend_from_slice(format!("\\u{byte:04x}").as_bytes());
 }

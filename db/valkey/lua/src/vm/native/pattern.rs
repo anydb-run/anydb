@@ -1,10 +1,8 @@
 //! Lua 5.1 pattern engine over raw bytes.
 
-use anydb_base::TimeoutBudget;
+use crate::{Error, Result, host::LuaHost, vm::Ctx};
 
-use crate::{Error, Result, checkpoint};
-
-const CHECK_STRIDE: usize = 256;
+const CHECK_STRIDE: usize = 64;
 const MAX_DEPTH: usize = 200;
 
 /// One finished capture.
@@ -28,15 +26,15 @@ pub(super) struct Match {
 }
 
 /// Runs an unanchored search starting at `init`.
-pub(super) fn find(
+pub(super) fn find<H: LuaHost>(
   src: &[u8],
   pat: &[u8],
   init: usize,
   plain: bool,
-  timeout: TimeoutBudget,
+  ctx: &mut Ctx<'_, H>,
 ) -> Result<Option<Match>> {
   if plain {
-    return plain_find(src, pat, init, timeout);
+    return plain_find(src, pat, init, ctx);
   }
   let (pat, anchored) = match pat.first() {
     Some(b'^') => (&pat[1..], true),
@@ -44,7 +42,7 @@ pub(super) fn find(
   };
   let start = init.min(src.len());
   let mut state = State {
-    timeout,
+    ctx,
     src,
     pat,
     capture_li: Vec::new(),
@@ -66,11 +64,11 @@ pub(super) fn find(
   Ok(None)
 }
 
-fn plain_find(
+fn plain_find<H: LuaHost>(
   src: &[u8],
   pat: &[u8],
   init: usize,
-  timeout: TimeoutBudget,
+  ctx: &mut Ctx<'_, H>,
 ) -> Result<Option<Match>> {
   let start = init.min(src.len());
   if pat.is_empty() {
@@ -82,7 +80,7 @@ fn plain_find(
   }
   for (at, window) in src[start..].windows(pat.len()).enumerate() {
     if at.is_multiple_of(CHECK_STRIDE) {
-      checkpoint(timeout)?;
+      ctx.charge()?;
     }
     if window == pat {
       return Ok(Some(Match {
@@ -95,27 +93,27 @@ fn plain_find(
   Ok(None)
 }
 
-struct State<'a> {
-  timeout: TimeoutBudget,
-  src: &'a [u8],
-  pat: &'a [u8],
+struct State<'a, 'b, 'c, H: LuaHost> {
+  ctx: &'a mut Ctx<'b, H>,
+  src: &'c [u8],
+  pat: &'c [u8],
   capture_li: Vec<Capture>,
   step_cnt: usize,
   depth: usize,
   failure: Option<Error>,
 }
 
-impl State<'_> {
-  // Backtracking runs inside one VM instruction. Unwind every alternative on timeout.
+impl<H: LuaHost> State<'_, '_, '_, H> {
+  // Backtracking runs inside one VM instruction. Unwind every alternative on timeout or quota exhaustion.
   fn tick(&mut self) -> Option<()> {
     if self.failure.is_some() {
       return None;
     }
     self.step_cnt = self.step_cnt.wrapping_add(1);
     if self.step_cnt.is_multiple_of(CHECK_STRIDE)
-      && let Err(err) = checkpoint(self.timeout)
+      && let Err(err) = self.ctx.charge()
     {
-      self.failure = Some(err.into());
+      self.failure = Some(err);
       return None;
     }
     Some(())

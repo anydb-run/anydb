@@ -163,7 +163,7 @@ impl TxState {
   /// releasing retained heap capacity.
   #[inline]
   pub fn reset(&mut self) {
-    let _ = mem::take(self);
+    drop(mem::take(self));
   }
 
   /// Releases all transaction and watch state when a client disconnects.
@@ -182,7 +182,8 @@ impl TxState {
 const fn is_queueable_cmd(id: CmdId) -> bool {
   !matches!(
     id,
-    CmdId::FunctionDelete
+    CmdId::FlushDb
+      | CmdId::FunctionDelete
       | CmdId::FunctionDump
       | CmdId::FunctionFlush
       | CmdId::FunctionHelp
@@ -205,6 +206,7 @@ pub struct DispatchCtx<'a, 'b, 'c> {
   pub cmd: &'a CmdArgLi<'b>,
   pub pre_resolved: CoreResult<ResolvedCmd, ResolveErr>,
   pub sink: &'a mut ReplySink<'c>,
+  pub cursors: &'a mut crate::ScanCursors,
   pub tracking: Option<&'a TrackingHandle>,
   pub abort: &'a AbortToken,
   pub cpu: &'a mut u64,
@@ -236,6 +238,7 @@ pub async fn dispatch<K: KvStore>(
       TxCmd::Exec => {
         let mut exec_ctx = ExecCtx {
           sink: ctx.sink,
+          cursors: ctx.cursors,
           tracking: ctx.tracking,
           abort: ctx.abort,
           cpu: ctx.cpu,

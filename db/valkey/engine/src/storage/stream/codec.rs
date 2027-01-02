@@ -31,18 +31,18 @@ pub(super) const ID_EXHAUSTED: Failure =
 /// Live metadata stored in a stream's main key value.
 #[derive(Clone, Copy)]
 pub(in crate::storage) struct StreamHead {
-  pub(super) expiry: u64,
+  pub(in crate::storage) expiry: u64,
   pub(in crate::storage) instance: u128,
   pub(in crate::storage) len: u64,
   pub(in crate::storage) last_id: StreamId,
-  pub(super) first_id: StreamId,
-  pub(super) max_deleted_id: StreamId,
-  pub(super) entries_added: u64,
+  pub(in crate::storage) first_id: StreamId,
+  pub(in crate::storage) max_deleted_id: StreamId,
+  pub(in crate::storage) entries_added: u64,
 }
 
 impl StreamHead {
   /// Creates an empty stream metadata header with a fresh instance id.
-  pub(super) const fn new(expiry: u64, instance: u128) -> Self {
+  pub(in crate::storage) const fn new(expiry: u64, instance: u128) -> Self {
     Self {
       expiry,
       instance,
@@ -106,7 +106,7 @@ pub(in crate::storage) fn entry_subkey(base: &[u8], id: StreamId) -> Vec<u8> {
 }
 
 /// Decodes a 16-byte big-endian wire identifier into a [`StreamId`].
-pub(super) fn decode_id_wire(raw: &[u8]) -> Result<StreamId> {
+pub(in crate::storage) fn decode_id_wire(raw: &[u8]) -> Result<StreamId> {
   if raw.len() != 16 {
     return Err(Failure::Storage);
   }
@@ -146,7 +146,7 @@ pub(in crate::storage) const fn next_id(id: StreamId) -> Option<StreamId> {
 }
 
 /// Returns the largest stream id strictly smaller than `id`, if one exists.
-pub(super) const fn prev_id(id: StreamId) -> Option<StreamId> {
+pub(in crate::storage) const fn prev_id(id: StreamId) -> Option<StreamId> {
   if id.seq > 0 {
     Some(StreamId::new(id.ms, id.seq - 1))
   } else if id.ms > 0 {
@@ -230,7 +230,7 @@ pub(in crate::storage) fn parse_exact_id(raw: &[u8]) -> Result<StreamId> {
 /// Parses a range bound (`-`, `+`, `<id>`, or `(<id>`).
 ///
 /// Returns `Ok(None)` when an exclusive bound falls outside `[0-0, MAX_ID]`.
-pub(super) fn parse_range_bound(raw: &[u8], is_end: bool) -> Result<Option<StreamId>> {
+pub(in crate::storage) fn parse_range_bound(raw: &[u8], is_end: bool) -> Result<Option<StreamId>> {
   if raw == b"-" {
     return Ok(Some(ZERO_ID));
   }

@@ -216,18 +216,21 @@ fn integer_and_lzf_strings_expand_to_plain_bytes() {
     1,
     b'z',
     0xC3,
-    6,
-    5,
+    9,
+    30,
     0x04,
     b'h',
     b'e',
     b'l',
     b'l',
     b'o',
+    0xE0,
+    16,
+    0x04,
   ]);
   assert_eq!(
     decode_snapshot(&lzf).unwrap()[0].value,
-    SnapshotValue::String(b"hello".to_vec())
+    SnapshotValue::String(b"hellohellohellohellohellohello".to_vec())
   );
 }
 

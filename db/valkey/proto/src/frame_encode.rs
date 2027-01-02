@@ -28,7 +28,7 @@ fn encode_depth(
   out: &mut LocalBufMut,
   depth: usize,
 ) -> Result<()> {
-  if depth > MAX_DEPTH {
+  if depth >= MAX_DEPTH {
     return Err(Error::Depth);
   }
   match frame {

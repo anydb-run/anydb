@@ -14,7 +14,7 @@ use ihash::{HashSet, HashSetExt};
 use meta::{SpecPair, doc_entry, info_entry, key_flag_names, lower_bytes};
 
 use super::{CMD_TABLE, CmdDesc, CmdId, KeyExtract, commands, route::cmp_upper_ci};
-use crate::{Failure, Result};
+use crate::{Failure, Result, storage};
 
 const ERR_SYNTAX: Failure = Failure::Command("ERR syntax error");
 const ERR_UNKNOWN_CAT: Failure = Failure::Command("ERR No such ACL category");
@@ -272,22 +272,48 @@ fn resolve_target_for_keys(
   lookup_exec(name).ok_or(ERR_INVALID_CMD)
 }
 
+#[derive(Clone, Copy)]
+enum ArgvView<'a, 'b> {
+  Full(&'a [CmdArg<'b>]),
+  Rest {
+    cmd_name: &'static [u8],
+    rest: &'a [CmdArg<'b>],
+  },
+}
+
+impl<'a, 'b> ArgvView<'a, 'b> {
+  fn len(self) -> usize {
+    match self {
+      Self::Full(argv) => argv.len(),
+      Self::Rest { rest, .. } => rest.len() + 1,
+    }
+  }
+
+  fn get_bytes(self, idx: usize) -> Option<&'a [u8]> {
+    match self {
+      Self::Full(argv) => argv.get(idx).map(CmdArg::as_bytes),
+      Self::Rest { cmd_name, rest } => {
+        if idx == 0 {
+          Some(cmd_name)
+        } else {
+          rest.get(idx - 1).map(CmdArg::as_bytes)
+        }
+      }
+    }
+  }
+}
+
 fn command_getkeys(argv: &[CmdArg<'_>], with_flags: bool) -> Result<Reply> {
   let (desc, spec) = resolve_target_for_keys(argv)?;
   if !spec.accepts_arg_cnt(argv.len()) {
     return Err(ERR_INVALID_ARITY);
   }
-  let keys = if !spec.key_spec_li.is_empty() {
-    extract_from_key_specs(spec.key_spec_li, argv)?
-  } else if desc.keys != KeyExtract::None {
-    extract_from_fallback(desc, argv)?
-  } else {
-    return Err(ERR_NO_KEYS);
-  };
+  let view = ArgvView::Full(argv);
+  let keys = extract_keys_unified(desc, spec, view)?;
   let items = keys
     .into_iter()
     .map(|(idx, flags)| {
-      let key = Reply::Bulk(argv[idx].as_bytes().to_vec());
+      let key = Reply::Bulk(view.get_bytes(idx).unwrap_or_default().to_vec());
       if with_flags {
         let flag_items = flags
           .into_iter()
@@ -302,20 +328,104 @@ fn command_getkeys(argv: &[CmdArg<'_>], with_flags: bool) -> Result<Reply> {
   Ok(Reply::Array(items))
 }
 
+/// Extracts logical keys referenced by `desc` and `args` (excluding the command name),
+/// invoking `on_key(key_bytes, is_write)` for each key using the same single-source
+/// key specifications as `COMMAND GETKEYS*`.
+pub(crate) fn extract_cmd_keys<'a>(
+  desc: &CmdDesc,
+  args: &'a [CmdArg<'_>],
+  mut on_key: impl FnMut(&'a [u8], bool),
+) {
+  let view = ArgvView::Rest {
+    cmd_name: desc.name,
+    rest: args,
+  };
+  let hits = match command_spec(desc.name) {
+    Some(spec) if !spec.key_spec_li.is_empty() => extract_keys_unified(desc, spec, view),
+    _ => extract_from_fallback(desc, view),
+  };
+  let Ok(hits) = hits else {
+    return;
+  };
+  for (idx, flags) in hits {
+    if let Some(key) = view.get_bytes(idx) {
+      let is_write = flags
+        .iter()
+        .any(|&f| matches!(f, b"RW" | b"OW" | b"RM" | b"insert" | b"update" | b"delete"));
+      on_key(key, is_write);
+    }
+  }
+}
+
+fn extract_keys_unified(
+  desc: &CmdDesc,
+  spec: &CommandSpec,
+  argv: ArgvView<'_, '_>,
+) -> Result<Vec<KeyHit>> {
+  if matches!(desc.id, CmdId::Sort | CmdId::SortRo) {
+    return extract_sort_keys(desc.id == CmdId::Sort, argv);
+  }
+  if !spec.key_spec_li.is_empty() {
+    return extract_from_key_specs(spec.key_spec_li, argv);
+  }
+  extract_from_fallback(desc, argv)
+}
+
+fn extract_sort_keys(allow_store: bool, argv: ArgvView<'_, '_>) -> Result<Vec<KeyHit>> {
+  if argv.len() < 2 {
+    return Err(ERR_INVALID_ARGS);
+  }
+  let ro_flags = key_flag_names(KeySpecFlags::RO | KeySpecFlags::ACCESS);
+  let mut out = vec![(1, ro_flags.clone())];
+  let mut idx = 2_usize;
+  while let Some(opt) = argv.get_bytes(idx) {
+    if opt.eq_ignore_ascii_case(b"BY") {
+      let pat = argv.get_bytes(idx + 1).ok_or(ERR_SYNTAX)?;
+      if !pat.eq_ignore_ascii_case(b"NOSORT") {
+        out.push((idx + 1, ro_flags.clone()));
+      }
+      idx += 2;
+    } else if opt.eq_ignore_ascii_case(b"GET") {
+      let pat = argv.get_bytes(idx + 1).ok_or(ERR_SYNTAX)?;
+      if pat != b"#" {
+        out.push((idx + 1, ro_flags.clone()));
+      }
+      idx += 2;
+    } else if opt.eq_ignore_ascii_case(b"LIMIT") {
+      if argv.get_bytes(idx + 2).is_none() {
+        return Err(ERR_SYNTAX);
+      }
+      idx += 3;
+    } else if opt.eq_ignore_ascii_case(b"ASC")
+      || opt.eq_ignore_ascii_case(b"DESC")
+      || opt.eq_ignore_ascii_case(b"ALPHA")
+    {
+      idx += 1;
+    } else if allow_store && opt.eq_ignore_ascii_case(b"STORE") {
+      if argv.get_bytes(idx + 1).is_none() {
+        return Err(ERR_SYNTAX);
+      }
+      out.push((
+        idx + 1,
+        key_flag_names(KeySpecFlags::OW | KeySpecFlags::UPDATE),
+      ));
+      idx += 2;
+    } else {
+      return Err(ERR_SYNTAX);
+    }
+  }
+  Ok(out)
+}
+
 fn to_usize(raw: i32) -> Result<usize> {
   usize::try_from(raw).map_err(|_| ERR_INVALID_ARGS)
 }
 
 fn parse_non_neg_usize(raw: &[u8]) -> Option<usize> {
-  if raw.is_empty() || !raw.iter().all(u8::is_ascii_digit) {
-    return None;
-  }
-  raw.iter().try_fold(0_usize, |acc, &b| {
-    acc.checked_mul(10)?.checked_add(usize::from(b - b'0'))
-  })
+  storage::number::<usize>(raw).ok()
 }
 
-fn find_begin_index(begin: KeyBeginSearch, argv: &[CmdArg<'_>]) -> Option<usize> {
+fn find_begin_index(begin: KeyBeginSearch, argv: ArgvView<'_, '_>) -> Option<usize> {
   match begin {
     KeyBeginSearch::Index { pos } => usize::try_from(pos).ok().filter(|&i| i < argv.len()),
     KeyBeginSearch::Keyword {
@@ -324,7 +434,11 @@ fn find_begin_index(begin: KeyBeginSearch, argv: &[CmdArg<'_>]) -> Option<usize>
     } => {
       let matched = if start_from >= 0 {
         let start = usize::try_from(start_from).ok()?;
-        (start..argv.len()).find(|&i| argv[i].as_bytes().eq_ignore_ascii_case(keyword))?
+        (start..argv.len()).find(|&i| {
+          argv
+            .get_bytes(i)
+            .is_some_and(|a| a.eq_ignore_ascii_case(keyword))
+        })?
       } else {
         let end = isize::try_from(argv.len())
           .ok()?
@@ -332,8 +446,8 @@ fn find_begin_index(begin: KeyBeginSearch, argv: &[CmdArg<'_>]) -> Option<usize>
         let end_u = usize::try_from(end).ok()?;
         (1..=end_u).rev().find(|&i| {
           argv
-            .get(i)
-            .is_some_and(|a| a.as_bytes().eq_ignore_ascii_case(keyword))
+            .get_bytes(i)
+            .is_some_and(|a| a.eq_ignore_ascii_case(keyword))
         })?
       };
       matched.checked_add(1).filter(|&next| next < argv.len())
@@ -345,7 +459,7 @@ fn find_begin_index(begin: KeyBeginSearch, argv: &[CmdArg<'_>]) -> Option<usize>
 fn extract_range_keys(
   spec: &KeySpec,
   begin: usize,
-  argv: &[CmdArg<'_>],
+  argv: ArgvView<'_, '_>,
   out: &mut Vec<KeyHit>,
 ) -> Result<()> {
   let KeyFind::Range {
@@ -376,7 +490,12 @@ fn extract_range_keys(
   }
   let mut stop = end;
   if limit >= 2 {
-    let keep = (end - begin + 1) / to_usize(limit)?;
+    let span = end - begin + 1;
+    let limit_u = to_usize(limit)?;
+    if !span.is_multiple_of(limit_u) {
+      return Err(ERR_INVALID_ARGS);
+    }
+    let keep = span / limit_u;
     if keep == 0 {
       return Ok(());
     }
@@ -399,7 +518,7 @@ fn extract_range_keys(
 fn extract_keynum_keys(
   spec: &KeySpec,
   begin: usize,
-  argv: &[CmdArg<'_>],
+  argv: ArgvView<'_, '_>,
   out: &mut Vec<KeyHit>,
 ) -> Result<()> {
   let KeyFind::KeyNum {
@@ -420,8 +539,8 @@ fn extract_keynum_keys(
   let first_pos = begin
     .checked_add(to_usize(first_key)?)
     .ok_or(ERR_INVALID_ARGS)?;
-  let num_arg = argv.get(num_pos).ok_or(ERR_INVALID_ARGS)?;
-  let num_keys = parse_non_neg_usize(num_arg.as_bytes()).ok_or(ERR_INVALID_ARGS)?;
+  let num_raw = argv.get_bytes(num_pos).ok_or(ERR_INVALID_ARGS)?;
+  let num_keys = parse_non_neg_usize(num_raw).ok_or(ERR_INVALID_ARGS)?;
   if num_keys == 0 {
     return Ok(());
   }
@@ -437,7 +556,7 @@ fn extract_keynum_keys(
   Ok(())
 }
 
-fn extract_from_key_specs(specs: &[KeySpec], argv: &[CmdArg<'_>]) -> Result<Vec<KeyHit>> {
+fn extract_from_key_specs(specs: &[KeySpec], argv: ArgvView<'_, '_>) -> Result<Vec<KeyHit>> {
   let mut out = Vec::new();
   let mut saw_known = false;
   for spec in specs {
@@ -470,7 +589,7 @@ fn extract_from_key_specs(specs: &[KeySpec], argv: &[CmdArg<'_>]) -> Result<Vec<
   Ok(out)
 }
 
-fn extract_from_fallback(desc: &CmdDesc, argv: &[CmdArg<'_>]) -> Result<Vec<KeyHit>> {
+fn extract_from_fallback(desc: &CmdDesc, argv: ArgvView<'_, '_>) -> Result<Vec<KeyHit>> {
   let base_flag: &[u8] = if desc.flags.is_write() { b"RW" } else { b"RO" };
   let flags = vec![base_flag];
   let mut out = Vec::new();
@@ -503,8 +622,8 @@ fn extract_from_fallback(desc: &CmdDesc, argv: &[CmdArg<'_>]) -> Result<Vec<KeyH
       let first_pos = usize::from(first_key)
         .checked_add(1)
         .ok_or(ERR_INVALID_ARGS)?;
-      let count_arg = argv.get(count_pos).ok_or(ERR_INVALID_ARGS)?;
-      let count = parse_non_neg_usize(count_arg.as_bytes()).ok_or(ERR_INVALID_ARGS)?;
+      let count_raw = argv.get_bytes(count_pos).ok_or(ERR_INVALID_ARGS)?;
+      let count = parse_non_neg_usize(count_raw).ok_or(ERR_INVALID_ARGS)?;
       let end_excl = first_pos.checked_add(count).ok_or(ERR_INVALID_ARGS)?;
       if end_excl > argv.len() {
         return Err(ERR_INVALID_ARGS);

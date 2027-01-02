@@ -543,6 +543,20 @@ impl TrackingHandle {
     self.queue.borrow().len()
   }
 
+  pub(super) fn can_read(&self) -> bool {
+    self
+      .hub
+      .inner
+      .borrow()
+      .clients
+      .get(&self.id)
+      .is_some_and(|entry| entry.access_read)
+  }
+
+  pub(super) fn max_prefixes(&self) -> usize {
+    self.hub.inner.borrow().limits.max_prefixes_per_client
+  }
+
   /// Returns `true` when the queue has already coalesced to a full invalidation.
   #[must_use]
   pub fn is_all_invalidated(&self) -> bool {

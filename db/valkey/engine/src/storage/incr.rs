@@ -445,10 +445,10 @@ impl<'a, K: KvStore> Batch<'a, K> {
     body: &[u8],
     new_expiry: u64,
   ) -> Result<()> {
-    self.sync_expire_index(&k, old_expiry, new_expiry, IndexTarget::String)?;
     if new_expiry != 0 && new_expiry <= self.now {
-      self.delete(k)
+      self.delete_main_key(k, old_expiry)
     } else {
+      self.sync_expire_index(&k, old_expiry, new_expiry, IndexTarget::String)?;
       self.put(k, pack(body, new_expiry))
     }
   }

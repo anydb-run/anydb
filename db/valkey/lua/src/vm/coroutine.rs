@@ -149,7 +149,7 @@ fn resume_active<H: LuaHost>(
         co.frame_li.push(frame);
       }
       Value::Native(native) => {
-        return match invoke_native(co, ctx, native, &arg_li) {
+        return match ctx.with_c_depth(|ctx| invoke_native(co, ctx, native, &arg_li)) {
           Ok(value_li) => {
             co.status = ThreadStatus::Dead;
             let mut out = Vec::with_capacity(value_li.len() + 1);
@@ -177,7 +177,7 @@ fn resume_active<H: LuaHost>(
       }
     }
   }
-  match drive(co, ctx) {
+  match ctx.with_c_depth(|ctx| drive(co, ctx)) {
     Ok(ExecState::Done) => {
       co.status = ThreadStatus::Dead;
       let mut out = Vec::with_capacity(co.ret_li.len() + 1);

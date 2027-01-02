@@ -5,7 +5,7 @@
 use std::error::Error;
 
 use anydb_valkey_lua::ScriptReply as Reply;
-use anydb_valkey_proto::{CmdArg, CmdArgLi, CoreCmd, Error as ProtoError, RespVersion};
+use anydb_valkey_proto::{CmdArg, CmdArgLi, Error as ProtoError, RespVersion};
 
 #[path = "../src/cmd/client.rs"]
 mod client;
@@ -390,9 +390,8 @@ fn id_info_help_and_parallel_connection_isolation() -> TestResult {
 #[test]
 fn hello_setname_shares_validation_and_commits_atomically() -> TestResult {
   let req = CmdArgLi::from_inline(b"HELLO 3 AUTH 42 secret SETNAME worker-9")?;
-  let CoreCmd::Hello(hello) = req.parse_core()? else {
-    return Err("expected HELLO command".into());
-  };
+  assert!(req.name().is_some_and(|n| n.eq_ignore_ascii_case(b"HELLO")));
+  let hello = req.parse_hello_args()?;
   assert_eq!(hello.version, Some(RespVersion::Resp3));
   assert_eq!(hello.setname, Some(b"worker-9".as_slice()));
 
@@ -427,9 +426,15 @@ fn hello_setname_shares_validation_and_commits_atomically() -> TestResult {
 
   // Illegal HELLO SETNAME combinations are rejected at parse time.
   let dup_req = CmdArgLi::from_inline(b"HELLO 3 SETNAME first SETNAME second")?;
-  assert!(matches!(dup_req.parse_core(), Err(ProtoError::Command)));
+  assert!(matches!(
+    dup_req.parse_hello_args(),
+    Err(ProtoError::Command)
+  ));
   let missing_req = CmdArgLi::from_inline(b"HELLO 3 SETNAME")?;
-  assert!(matches!(missing_req.parse_core(), Err(ProtoError::Arity)));
+  assert!(matches!(
+    missing_req.parse_hello_args(),
+    Err(ProtoError::Arity)
+  ));
 
   // parse_client_cmd + run path matches dispatch.
   let raw_cmd = args(&[b"setname", b"via-run"]);

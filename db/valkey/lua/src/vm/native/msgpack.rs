@@ -55,7 +55,10 @@ pub(super) fn invoke<H: LuaHost>(
         at: 0,
         node_cnt: 0,
       };
-      let value = cur.decode(0)?;
+      let value = cur.decode(ctx, 0)?;
+      if cur.at != raw.len() {
+        return Err(Error::Runtime("trailing bytes in msgpack payload"));
+      }
       vec![value]
     }
     _ => return Ok(None),
@@ -67,6 +70,23 @@ pub(super) fn invoke<H: LuaHost>(
 struct PackState {
   active: Vec<*const RefCell<Table>>,
   node_cnt: u32,
+}
+
+fn check_budget(out: &[u8], add: usize) -> Result<()> {
+  if out
+    .len()
+    .checked_add(add)
+    .is_none_or(|n| n > MAX_OUTPUT_BYTES)
+  {
+    return Err(Error::Runtime("msgpack encoding is too large"));
+  }
+  Ok(())
+}
+
+fn push_byte(out: &mut Vec<u8>, byte: u8) -> Result<()> {
+  check_budget(out, 1)?;
+  out.push(byte);
+  Ok(())
 }
 
 fn encode<H: LuaHost>(
@@ -81,14 +101,11 @@ fn encode<H: LuaHost>(
   if st.node_cnt > MAX_NODE_CNT {
     return Err(Error::Runtime("msgpack value has too many nodes"));
   }
-  if out.len() > MAX_OUTPUT_BYTES {
-    return Err(Error::Runtime("msgpack encoding is too large"));
-  }
   match value {
-    Value::Nil => out.push(0xc0),
-    Value::Bool(false) => out.push(0xc2),
-    Value::Bool(true) => out.push(0xc3),
-    Value::Number(raw) => encode_number(*raw, out),
+    Value::Nil => push_byte(out, 0xc0)?,
+    Value::Bool(false) => push_byte(out, 0xc2)?,
+    Value::Bool(true) => push_byte(out, 0xc3)?,
+    Value::Number(raw) => encode_number(*raw, out)?,
     Value::Str(raw) => encode_str(raw, out)?,
     Value::Table(table) => encode_table(ctx, table, out, depth + 1, st)?,
     Value::Func(_) | Value::Native(_) | Value::Thread(_) => {
@@ -98,53 +115,73 @@ fn encode<H: LuaHost>(
   Ok(())
 }
 
-fn encode_number(raw: f64, out: &mut Vec<u8>) {
-  if raw.is_finite() && raw.fract() == 0.0 && raw.abs() <= 9_007_199_254_740_992.0 {
+fn encode_number(raw: f64, out: &mut Vec<u8>) -> Result<()> {
+  if raw.is_finite()
+    && raw.fract() == 0.0
+    && raw.to_bits() != (-0.0_f64).to_bits()
+    && raw.abs() <= 9_007_199_254_740_992.0
+  {
     let signed = raw as i64;
     if signed >= 0 {
-      encode_uint(signed as u64, out);
-    } else {
-      encode_int(signed, out);
+      return encode_uint(signed as u64, out);
     }
-    return;
+    return encode_int(signed, out);
   }
+  check_budget(out, 9)?;
   out.push(0xcb);
   out.extend_from_slice(&raw.to_be_bytes());
+  Ok(())
 }
 
-fn encode_uint(raw: u64, out: &mut Vec<u8>) {
+fn encode_uint(raw: u64, out: &mut Vec<u8>) -> Result<()> {
   if raw < 0x80 {
-    out.push(raw as u8);
+    push_byte(out, raw as u8)
   } else if raw <= 0xff {
+    check_budget(out, 2)?;
     out.push(0xcc);
     out.push(raw as u8);
+    Ok(())
   } else if raw <= 0xffff {
+    check_budget(out, 3)?;
     out.push(0xcd);
     out.extend_from_slice(&(raw as u16).to_be_bytes());
+    Ok(())
   } else if raw <= 0xffff_ffff {
+    check_budget(out, 5)?;
     out.push(0xce);
     out.extend_from_slice(&(raw as u32).to_be_bytes());
+    Ok(())
   } else {
+    check_budget(out, 9)?;
     out.push(0xcf);
     out.extend_from_slice(&raw.to_be_bytes());
+    Ok(())
   }
 }
 
-fn encode_int(raw: i64, out: &mut Vec<u8>) {
+fn encode_int(raw: i64, out: &mut Vec<u8>) -> Result<()> {
   if raw >= -32 {
-    out.push((raw as i8) as u8);
+    push_byte(out, (raw as i8) as u8)
   } else if raw >= i64::from(i8::MIN) {
+    check_budget(out, 2)?;
     out.push(0xd0);
     out.push((raw as i8) as u8);
+    Ok(())
   } else if raw >= i64::from(i16::MIN) {
+    check_budget(out, 3)?;
     out.push(0xd1);
     out.extend_from_slice(&(raw as i16).to_be_bytes());
+    Ok(())
   } else if raw >= i64::from(i32::MIN) {
+    check_budget(out, 5)?;
     out.push(0xd2);
     out.extend_from_slice(&(raw as i32).to_be_bytes());
+    Ok(())
   } else {
+    check_budget(out, 9)?;
     out.push(0xd3);
     out.extend_from_slice(&raw.to_be_bytes());
+    Ok(())
   }
 }
 
@@ -215,31 +252,22 @@ fn encode_table_inner<H: LuaHost>(
     (table.length() as usize, table.field_cnt())
   };
   if field_cnt == len {
-    encode_head(0x90, 0xdc, 0xdd, len, out);
-    let item_li: Vec<Value> = {
-      let table = table.borrow();
-      (1..=len)
-        .map(|idx| table.raw_get(&Key::Number(Key::number_bits(idx as f64))))
-        .collect()
-    };
-    for item in &item_li {
-      encode(ctx, item, out, depth, st)?;
+    encode_head(0x90, 0xdc, 0xdd, len, out)?;
+    for idx in 1..=len {
+      let item = table
+        .borrow()
+        .raw_get(&Key::Number(Key::number_bits(idx as f64)));
+      encode(ctx, &item, out, depth, st)?;
     }
     return Ok(());
   }
-  encode_head(0x80, 0xde, 0xdf, field_cnt, out);
-  let entry_li: Vec<(Key, Value)> = {
-    let table = table.borrow();
-    table
-      .entry_li()
-      .map(|(key, value)| (key.clone(), value.clone()))
-      .collect()
-  };
-  for (key, value) in &entry_li {
+  encode_head(0x80, 0xde, 0xdf, field_cnt, out)?;
+  let table = table.borrow();
+  for (key, value) in table.entry_li() {
     match key {
       Key::Str(raw) => encode_str(raw, out)?,
-      Key::Number(bits) => encode_number(f64::from_bits(*bits), out),
-      Key::Bool(raw) => out.push(if *raw { 0xc3 } else { 0xc2 }),
+      Key::Number(bits) => encode_number(f64::from_bits(*bits), out)?,
+      Key::Bool(raw) => push_byte(out, if *raw { 0xc3 } else { 0xc2 })?,
       _ => return Err(Error::Runtime("cannot pack a non-scalar key")),
     }
     encode(ctx, value, out, depth, st)?;
@@ -247,15 +275,19 @@ fn encode_table_inner<H: LuaHost>(
   Ok(())
 }
 
-fn encode_head(fix: u8, code16: u8, code32: u8, len: usize, out: &mut Vec<u8>) {
+fn encode_head(fix: u8, code16: u8, code32: u8, len: usize, out: &mut Vec<u8>) -> Result<()> {
   if len < 16 {
-    out.push(fix | len as u8);
+    push_byte(out, fix | len as u8)
   } else if len <= 0xffff {
+    check_budget(out, 3)?;
     out.push(code16);
     out.extend_from_slice(&(len as u16).to_be_bytes());
+    Ok(())
   } else {
+    check_budget(out, 5)?;
     out.push(code32);
     out.extend_from_slice(&(len as u32).to_be_bytes());
+    Ok(())
   }
 }
 
@@ -276,11 +308,15 @@ impl Cursor<'_> {
   }
 
   fn take(&mut self, len: usize) -> Result<&[u8]> {
+    let end = self
+      .at
+      .checked_add(len)
+      .ok_or(Error::Runtime("truncated msgpack payload"))?;
     let slice = self
       .raw
-      .get(self.at..self.at + len)
+      .get(self.at..end)
       .ok_or(Error::Runtime("truncated msgpack payload"))?;
-    self.at += len;
+    self.at = end;
     Ok(slice)
   }
 
@@ -301,7 +337,8 @@ impl Cursor<'_> {
     ]))
   }
 
-  fn decode(&mut self, depth: u32) -> Result<Value> {
+  fn decode<H: LuaHost>(&mut self, ctx: &mut Ctx<'_, H>, depth: u32) -> Result<Value> {
+    ctx.charge()?;
     if depth > MAX_DEPTH {
       return Err(Error::Runtime("msgpack nesting is too deep"));
     }
@@ -312,8 +349,8 @@ impl Cursor<'_> {
     let head = self.byte()?;
     let value = match head {
       0x00..=0x7f => Value::Number(f64::from(head)),
-      0x80..=0x8f => self.decode_map(usize::from(head & 0x0f), depth + 1)?,
-      0x90..=0x9f => self.decode_array(usize::from(head & 0x0f), depth + 1)?,
+      0x80..=0x8f => self.decode_map(ctx, usize::from(head & 0x0f), depth + 1)?,
+      0x90..=0x9f => self.decode_array(ctx, usize::from(head & 0x0f), depth + 1)?,
       0xa0..=0xbf => {
         let len = usize::from(head & 0x1f);
         string_value(self.take(len)?.to_vec())
@@ -348,7 +385,7 @@ impl Cursor<'_> {
         } else {
           self.be_u32()? as usize
         };
-        self.decode_array(len, depth + 1)?
+        self.decode_array(ctx, len, depth + 1)?
       }
       0xde | 0xdf => {
         let len = if head == 0xde {
@@ -356,7 +393,7 @@ impl Cursor<'_> {
         } else {
           self.be_u32()? as usize
         };
-        self.decode_map(len, depth + 1)?
+        self.decode_map(ctx, len, depth + 1)?
       }
       0xe0..=0xff => Value::Number(f64::from(head as i8)),
       _ => return Err(Error::Runtime("unsupported msgpack type")),
@@ -380,30 +417,40 @@ impl Cursor<'_> {
     })
   }
 
-  fn decode_array(&mut self, len: usize, depth: u32) -> Result<Value> {
+  fn decode_array<H: LuaHost>(
+    &mut self,
+    ctx: &mut Ctx<'_, H>,
+    len: usize,
+    depth: u32,
+  ) -> Result<Value> {
     let table = Table::new_shared();
     {
       let mut table = table.borrow_mut();
       for idx in 1..=len {
-        let value = self.decode(depth)?;
+        let value = self.decode(ctx, depth)?;
         table.raw_set(Key::Number(Key::number_bits(idx as f64)), value);
       }
     }
     Ok(Value::Table(table))
   }
 
-  fn decode_map(&mut self, len: usize, depth: u32) -> Result<Value> {
+  fn decode_map<H: LuaHost>(
+    &mut self,
+    ctx: &mut Ctx<'_, H>,
+    len: usize,
+    depth: u32,
+  ) -> Result<Value> {
     let table = Table::new_shared();
     {
       let mut table = table.borrow_mut();
       for _ in 0..len {
-        let key = match self.decode(depth)? {
+        let key = match self.decode(ctx, depth)? {
           Value::Str(raw) => Key::Str(raw),
           Value::Number(raw) => Key::Number(Key::number_bits(raw)),
           Value::Bool(raw) => Key::Bool(raw),
           _ => return Err(Error::Runtime("unsupported msgpack map key")),
         };
-        let value = self.decode(depth)?;
+        let value = self.decode(ctx, depth)?;
         table.raw_set(key, value);
       }
     }

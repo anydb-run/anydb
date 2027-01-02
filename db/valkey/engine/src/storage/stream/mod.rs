@@ -13,7 +13,8 @@ use anydb_valkey_proto::CmdArg;
 use anydb_valkey_repl::{StreamId, StreamRecord, decode_stream_listpack};
 pub(super) use codec::{
   INVALID_ID, STREAM_SUBKEY_TAG, StreamHead, TAG_STREAM, ZERO_ID, decode_entry_reply,
-  decode_subkey_id, entry_subkey, format_id, next_id, parse_exact_id,
+  decode_id_wire, decode_subkey_id, entry_subkey, format_id, next_id, parse_exact_id,
+  parse_range_bound,
 };
 use codec::{MAX_ID, encode_entry_flat, encode_entry_pairs, resolve_add_id};
 use ihash::{HashSet, HashSetExt};
@@ -145,7 +146,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
       KeyRange::forward(base.to_vec(), end, 1)
     };
     let mut batch = KvBatch::new();
-    let _ = self.txn.scan_into(&range, &mut batch, None).await?;
+    self.txn.scan_into(&range, &mut batch, None).await?;
     let Some((raw_key, val)) = batch.iter().next() else {
       return Ok(None);
     };
@@ -389,7 +390,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
     head.len = head.len.checked_add(1).ok_or(Failure::Storage)?;
     head.entries_added = head.entries_added.checked_add(1).ok_or(Failure::Storage)?;
     if let Some(trim) = parsed.trim.as_ref() {
-      let _ = self.trim_stream(&base, &mut head, trim).await?;
+      self.trim_stream(&base, &mut head, trim).await?;
     }
     // Always persist even when trimmed to empty so IDs never regress.
     self.put_stream_head(k, &head)?;

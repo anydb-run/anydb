@@ -184,9 +184,9 @@ fn tenant_and_resource_isolation_hold() -> TestResult {
   let tenant_a_r2 = PubSubScope::from_ids(OrgId::new(1), DatabaseId::new(20));
   let tenant_b_r1 = PubSubScope::from_ids(OrgId::new(2), DatabaseId::new(10));
 
-  let sub_a1 = hub.register(tenant_a_r1, b"")?;
-  let sub_a2 = hub.register(tenant_a_r2, b"")?;
-  let sub_b1 = hub.register(tenant_b_r1, b"")?;
+  let sub_a1 = hub.register(tenant_a_r1, &rw_access(b""))?;
+  let sub_a2 = hub.register(tenant_a_r2, &rw_access(b""))?;
+  let sub_b1 = hub.register(tenant_b_r1, &rw_access(b""))?;
 
   let _ = sub_a1.subscribe(&access, &[b"shared"])?;
   let _ = sub_a2.subscribe(&access, &[b"shared"])?;
@@ -230,8 +230,8 @@ fn exact_and_multiple_patterns_all_deliver_and_count() -> TestResult {
   let scope = PubSubScope::new(7, 9);
   let access = rw_access(b"");
 
-  let s1 = hub.register(scope, b"")?;
-  let s2 = hub.register(scope, b"")?;
+  let s1 = hub.register(scope, &rw_access(b""))?;
+  let s2 = hub.register(scope, &rw_access(b""))?;
 
   let sub_frames = s1.subscribe(&access, &[b"news.tech", b"news.tech", b"news.biz"])?;
   assert_eq!(sub_frames.len(), 3);
@@ -327,7 +327,7 @@ fn unsubscribe_and_punsubscribe_semantics_and_independence() -> TestResult {
   let hub = PubSubHub::default();
   let scope = PubSubScope::new(1, 1);
   let access = rw_access(b"");
-  let sub = hub.register(scope, b"")?;
+  let sub = hub.register(scope, &rw_access(b""))?;
 
   // Unsubscribing when empty emits null channel/pattern with count 0.
   assert_eq!(
@@ -412,8 +412,8 @@ fn pubsub_introspection_commands_and_duplicates() -> TestResult {
   let full = rw_access(b"");
   let app = rw_access(b"app:");
 
-  let s1 = hub.register(scope, b"")?;
-  let s2 = hub.register(scope, b"app:")?;
+  let s1 = hub.register(scope, &rw_access(b""))?;
+  let s2 = hub.register(scope, &rw_access(b"app:"))?;
   let _ = s1.subscribe(&full, &[b"app:chat", b"sys:audit", b"app:alerts"])?;
   let _ = s2.subscribe(&app, &[b"app:chat"])?;
   let _ = s1.psubscribe(&full, &[b"sys:*", b"app:*"])?;
@@ -504,7 +504,7 @@ fn channel_and_pattern_authorization_enforced() -> TestResult {
   let app_wo = wo_access(b"app:");
   let app_rw = rw_access(b"app:");
 
-  let sub = hub.register(scope, b"app:")?;
+  let sub = hub.register(scope, &rw_access(b"app:"))?;
   // Prefix mismatch and missing read/write flags are rejected atomically.
   assert_eq!(
     sub.subscribe(&app_ro, &[b"app:ok", b"secret:no"]),
@@ -541,7 +541,7 @@ fn channel_and_pattern_authorization_enforced() -> TestResult {
   );
 
   // Defense in depth: after prefix refresh, deliveries outside the new prefix stop.
-  sub.update_prefix(b"app:v2:");
+  sub.update_access(&ro_access(b"app:v2:"));
   assert_eq!(hub.publish(&scope, b"app:v1:event", b"drop").receivers, 0);
   assert_eq!(hub.publish(&scope, b"app:v2:event", b"keep").receivers, 1);
 
@@ -669,8 +669,8 @@ fn slow_subscriber_eviction_and_byte_budget_isolate_healthy_clients() -> TestRes
   let scope = PubSubScope::new(5, 5);
   let access = rw_access(b"");
 
-  let fast = hub.register(scope, b"")?;
-  let slow = hub.register(scope, b"")?;
+  let fast = hub.register(scope, &rw_access(b""))?;
+  let slow = hub.register(scope, &rw_access(b""))?;
   let _ = fast.subscribe(&access, &[b"ev"])?;
   let _ = slow.subscribe(&access, &[b"ev"])?;
 
@@ -696,7 +696,7 @@ fn slow_subscriber_eviction_and_byte_budget_isolate_healthy_clients() -> TestRes
   assert!(fast.try_recv().is_some());
 
   // Byte budget eviction when frame exceeds max_queue_bytes even if msg count < max.
-  let byte_slow = hub.register(scope, b"")?;
+  let byte_slow = hub.register(scope, &rw_access(b""))?;
   let _ = byte_slow.subscribe(&access, &[b"ev"])?;
   let big_payload = vec![b'x'; 200];
   let out_big = hub.publish(&scope, b"ev", &big_payload);
@@ -723,7 +723,7 @@ fn slow_subscriber_with_exact_and_pattern_hit_subtracts_prior_delivery() -> Test
   let scope = PubSubScope::new(9, 1);
   let access = rw_access(b"");
 
-  let combo = hub.register(scope, b"")?;
+  let combo = hub.register(scope, &rw_access(b""))?;
   let _ = combo.subscribe(&access, &[b"ev.a"])?;
   let _ = combo.psubscribe(&access, &[b"ev.*"])?;
 
@@ -744,7 +744,7 @@ fn async_notify_wakes_subscriber_on_publish_and_eviction() -> TestResult {
     });
     let scope = PubSubScope::new(8, 2);
     let access = rw_access(b"");
-    let sub = hub.register(scope, b"")?;
+    let sub = hub.register(scope, &rw_access(b""))?;
     let _ = sub.subscribe(&access, &[b"ch"])?;
 
     let _ = hub.publish(&scope, b"ch", b"first");

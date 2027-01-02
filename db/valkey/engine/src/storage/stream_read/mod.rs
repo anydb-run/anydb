@@ -36,7 +36,10 @@ pub(crate) use parse::{StreamReadCmd, StreamTarget};
 use wakeup::WakeResult;
 pub(crate) use wakeup::{StreamWaitOutcome, StreamWakeup};
 
-use super::{Batch, Failure, Result, WRONGTYPE, instance_subkey_prefix, key, prefix_end, split};
+use super::{
+  Batch, Failure, Result, WRONGTYPE, blocking::WAIT_QUEUE_FULL_ERR, instance_subkey_prefix, key,
+  prefix_end, split,
+};
 use crate::{
   Access, Session,
   session_exec::{RefreshOutcome, WaitRefresh, session_head},
@@ -55,13 +58,9 @@ pub(super) enum ResolvedStart {
   Undelivered,
 }
 
-thread_local! {
-  static STREAM_WAKEUP: StreamWakeup = StreamWakeup::new();
-}
-
 /// Accesses the worker-local stream commit wakeup hub for the current core.
 pub(crate) fn stream_wakeup() -> StreamWakeup {
-  STREAM_WAKEUP.with(Clone::clone)
+  StreamWakeup::new()
 }
 
 /// Shared execution context for blocking `XREAD` / `XREADGROUP`.
@@ -95,13 +94,12 @@ pub(super) fn format_read_reply(streams: StreamReplies, version: RespVersion) ->
   }
 }
 
-fn unique_physical_keys(head: ValkeyDbHead, targets: &[StreamTarget<'_>]) -> Vec<Vec<u8>> {
+fn unique_stream_keys<'a>(targets: &[StreamTarget<'a>]) -> Vec<&'a [u8]> {
   let mut seen = HashSet::with_capacity(targets.len());
   let mut out = Vec::with_capacity(targets.len());
   for target in targets {
-    let k = key(head, target.key);
-    if seen.insert(k.clone()) {
-      out.push(k);
+    if seen.insert(target.key) {
+      out.push(target.key);
     }
   }
   out
@@ -121,17 +119,11 @@ fn check_stream_access(
 async fn refresh_stream_session(
   session: &mut Session,
   head: &mut ValkeyDbHead,
-  unique_keys: &mut Vec<Vec<u8>>,
-  streams: &[StreamTarget<'_>],
   refresher: &mut impl WaitRefresh,
 ) -> Result<bool> {
   match refresher.refresh(session).await {
     RefreshOutcome::Active => {
-      let next_head = session_head(session);
-      if next_head != *head {
-        *head = next_head;
-        *unique_keys = unique_physical_keys(*head, streams);
-      }
+      *head = session_head(session);
       Ok(true)
     }
     RefreshOutcome::Revoked => Err(Failure::Command("NOAUTH Authentication required.")),
@@ -162,7 +154,7 @@ pub(crate) async fn exec_stream_read_blocking<K: KvStore>(
         .ok_or(TIMEOUT_RANGE)?,
     ),
   };
-  let mut unique_keys = unique_physical_keys(head, &parsed.streams);
+  let unique_keys = unique_stream_keys(&parsed.streams);
   let resolved = resolve_initial_starts(ctx, head, &parsed).await?;
   let can_block = !ctx.in_script && parsed.block_ms.is_some() && parsed.has_block_target();
 
@@ -171,18 +163,20 @@ pub(crate) async fn exec_stream_read_blocking<K: KvStore>(
       && refresher
         .next_deadline()
         .is_some_and(|at| Instant::now() >= at)
-      && !refresh_stream_session(
-        session,
-        &mut head,
-        &mut unique_keys,
-        &parsed.streams,
-        refresher,
-      )
-      .await?
+      && !refresh_stream_session(session, &mut head, refresher).await?
     {
       return Ok(StreamWaitOutcome::Aborted);
     }
-    let ticket = can_block.then(|| ctx.wakeup.register(&unique_keys));
+    let ticket = if can_block {
+      Some(
+        ctx
+          .wakeup
+          .register(head, &unique_keys)
+          .map_err(|_| Failure::Command(WAIT_QUEUE_FULL_ERR))?,
+      )
+    } else {
+      None
+    };
     if abort.is_aborted() {
       return Ok(StreamWaitOutcome::Aborted);
     }
@@ -193,6 +187,9 @@ pub(crate) async fn exec_stream_read_blocking<K: KvStore>(
       .await;
     match outcome {
       Ok(Some(reply)) => {
+        if let Some(ticket) = &ticket {
+          ticket.mark_completed();
+        }
         let should_commit = parsed.is_group && !batch.fences.is_empty();
         batch.finish(should_commit).await?;
         return Ok(StreamWaitOutcome::Reply(reply));
@@ -212,15 +209,7 @@ pub(crate) async fn exec_stream_read_blocking<K: KvStore>(
           WakeResult::Notified => continue,
           WakeResult::Refresh => {
             drop(ticket);
-            if !refresh_stream_session(
-              session,
-              &mut head,
-              &mut unique_keys,
-              &parsed.streams,
-              refresher,
-            )
-            .await?
-            {
+            if !refresh_stream_session(session, &mut head, refresher).await? {
               return Ok(StreamWaitOutcome::Aborted);
             }
           }
@@ -419,7 +408,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
     let end = prefix_end(base);
     let range = KeyRange::reverse(base.to_vec(), end, 1);
     let mut batch = KvBatch::new();
-    let _ = self.txn.scan_into(&range, &mut batch, None).await?;
+    self.txn.scan_into(&range, &mut batch, None).await?;
     let Some((raw_key, val)) = batch.iter().next() else {
       return Ok(Vec::new());
     };

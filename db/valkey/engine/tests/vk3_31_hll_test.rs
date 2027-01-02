@@ -287,10 +287,10 @@ fn pfmerge_handles_empty_overlap_duplicates_and_ttl() -> TestResult {
     let store = MemKvStore::new();
     let mut s = default_session();
     assert_eq!(run(&store, &mut s, "PFMERGE p:empty\r\n").await?, "+OK\r\n");
-    let empty_dense = read_raw_string(&store, b"p:empty").await?;
-    assert_eq!(empty_dense.len(), HLL_DENSE_SIZE);
-    assert_eq!(empty_dense[4], 0);
-    assert_eq!(empty_dense[15], 0x80);
+    let empty_sparse = read_raw_string(&store, b"p:empty").await?;
+    assert_eq!(empty_sparse.len(), HLL_HDR_SIZE + 2);
+    assert_eq!(empty_sparse[4], 1);
+    assert_eq!(empty_sparse[15], 0);
     assert_eq!(run(&store, &mut s, "PFCOUNT p:empty\r\n").await?, ":0\r\n");
 
     assert_eq!(

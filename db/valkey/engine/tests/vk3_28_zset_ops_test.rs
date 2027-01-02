@@ -639,13 +639,19 @@ fn zscan_pagination_match_noscores_prefix_overlap_and_errors() -> TestResult {
 
     // Cursor past end and invalid options.
     assert_eq!(
-      run(&store, &mut s, "ZSCAN p:sc 999\r\n").await?,
-      "*2\r\n$1\r\n0\r\n*0\r\n"
+      run_bytes(
+        &store,
+        &mut s,
+        &resp_bytes(&[b"ZSCAN", b"p:sc", b"c:\xff\xff"])
+      )
+      .await?,
+      b"*2\r\n$1\r\n0\r\n*0\r\n"
     );
     let errs = run(
       &store,
       &mut s,
-      "ZSCAN p:sc -1\r\n\
+      "ZSCAN p:sc 999\r\n\
+       ZSCAN p:sc -1\r\n\
        ZSCAN p:sc +0\r\n\
        ZSCAN p:sc 01\r\n\
        ZSCAN p:sc abc\r\n\
@@ -657,7 +663,7 @@ fn zscan_pagination_match_noscores_prefix_overlap_and_errors() -> TestResult {
     .await?;
     let ic = "-ERR invalid cursor\r\n";
     let syn = "-ERR syntax error\r\n";
-    assert_eq!(errs, format!("{ic}{ic}{ic}{ic}{syn}{syn}{syn}{syn}"));
+    assert_eq!(errs, format!("{ic}{ic}{ic}{ic}{ic}{syn}{syn}{syn}{syn}"));
     Ok(())
   })
 }

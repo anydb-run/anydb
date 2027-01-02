@@ -181,62 +181,87 @@ fn visit_sparse(body: &[u8], mut f: impl FnMut(usize, u8, usize)) -> Result<()> 
   Ok(())
 }
 
+fn push_run(runs: &mut Vec<(u8, u16)>, val: u8, len: u16) {
+  if len == 0 {
+    return;
+  }
+  if let Some(last) = runs.last_mut()
+    && last.0 == val
+  {
+    last.1 += len;
+  } else {
+    runs.push((val, len));
+  }
+}
+
 fn decode_runs(body: &[u8]) -> Result<Vec<(u8, u16)>> {
   let mut runs: Vec<(u8, u16)> = Vec::new();
   visit_sparse(body, |_idx, val, len| {
-    let len = len as u16;
-    if let Some(last) = runs.last_mut()
-      && last.0 == val
-    {
-      last.1 += len;
-    } else {
-      runs.push((val, len));
-    }
+    push_run(&mut runs, val, len as u16);
   })?;
   Ok(runs)
 }
 
-fn update_run(runs: &mut Vec<(u8, u16)>, target: usize, val: u8) -> bool {
+fn merge_runs_updates(runs: &mut Vec<(u8, u16)>, updates: &[(usize, u8)]) -> bool {
+  let mut next = Vec::with_capacity(runs.len() + updates.len());
+  let mut changed = false;
   let mut pos = 0_usize;
-  for r in 0..runs.len() {
-    let (cur, len) = runs[r];
-    let len_usize = usize::from(len);
-    if target < pos + len_usize {
-      if val <= cur {
-        return false;
+  let mut u = 0_usize;
+  for &(r_val, r_len) in runs.iter() {
+    let run_end = pos + usize::from(r_len);
+    let mut cur = pos;
+    while u < updates.len() && updates[u].0 < run_end {
+      let (idx, val) = updates[u];
+      u += 1;
+      if idx < cur {
+        continue;
       }
-      let before = (target - pos) as u16;
-      let after = (pos + len_usize - target - 1) as u16;
-      let mut parts = [(0_u8, 0_u16); 3];
-      let mut cnt = 0_usize;
-      if before > 0 {
-        parts[cnt] = (cur, before);
-        cnt += 1;
+      if idx > cur {
+        push_run(&mut next, r_val, (idx - cur) as u16);
       }
-      parts[cnt] = (val, 1);
-      cnt += 1;
-      if after > 0 {
-        parts[cnt] = (cur, after);
-        cnt += 1;
-      }
-      runs.splice(r..=r, parts[..cnt].iter().copied());
-      // Merge adjacent runs with identical values when splitting touched an edge.
-      if after == 0 {
-        let mid = r + usize::from(before > 0);
-        if mid + 1 < runs.len() && runs[mid].0 == runs[mid + 1].0 {
-          let add = runs.remove(mid + 1).1;
-          runs[mid].1 += add;
-        }
-      }
-      if before == 0 && r > 0 && runs[r - 1].0 == runs[r].0 {
-        let add = runs.remove(r).1;
-        runs[r - 1].1 += add;
-      }
-      return true;
+      let out_val = if val > r_val {
+        changed = true;
+        val
+      } else {
+        r_val
+      };
+      push_run(&mut next, out_val, 1);
+      cur = idx + 1;
     }
-    pos += len_usize;
+    if run_end > cur {
+      push_run(&mut next, r_val, (run_end - cur) as u16);
+    }
+    pos = run_end;
   }
-  false
+  *runs = next;
+  changed
+}
+
+fn merge_run_lists(left: &[(u8, u16)], right: &[(u8, u16)]) -> Vec<(u8, u16)> {
+  let mut out = Vec::with_capacity(left.len() + right.len());
+  let mut li = 0_usize;
+  let mut ri = 0_usize;
+  let mut l_rem = left.first().map_or(0, |r| r.1);
+  let mut r_rem = right.first().map_or(0, |r| r.1);
+  while li < left.len() && ri < right.len() {
+    let take = l_rem.min(r_rem);
+    push_run(&mut out, left[li].0.max(right[ri].0), take);
+    l_rem -= take;
+    if l_rem == 0 {
+      li += 1;
+      if let Some(&(_, len)) = left.get(li) {
+        l_rem = len;
+      }
+    }
+    r_rem -= take;
+    if r_rem == 0 {
+      ri += 1;
+      if let Some(&(_, len)) = right.get(ri) {
+        r_rem = len;
+      }
+    }
+  }
+  out
 }
 
 fn encode_runs(runs: &[(u8, u16)]) -> Vec<u8> {
@@ -533,44 +558,94 @@ impl<K: KvStore> Batch<'_, K> {
     }
     let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
     let values = self.txn.batch_get(&refs, None).await?;
-    let mut out = empty_dense();
+    let had_old_dest = values.first().is_some_and(Option::is_some);
+    let mut state: Option<Regs> = None;
     let mut dest_expiry = 0_u64;
     for (idx, value) in values.into_iter().enumerate() {
       let (expiry, existing) = live_hll_value(value.as_deref(), self.now)?;
       if idx == 0 {
         dest_expiry = expiry;
       }
-      if let Some(raw) = existing {
-        merge_into_dense(raw, &mut out[HLL_HDR_SIZE..])?;
+      let Some(raw) = existing else {
+        continue;
+      };
+      let (encoding, body) = validate_hll(raw)?;
+      match (&mut state, encoding) {
+        (None, HLL_SPARSE) => {
+          state = Some(Regs::Sparse(decode_runs(body)?));
+        }
+        (None, _) => {
+          let mut buf = empty_dense();
+          merge_into_dense(raw, &mut buf[HLL_HDR_SIZE..])?;
+          state = Some(Regs::Dense(buf));
+        }
+        (Some(Regs::Dense(buf)), _) => {
+          merge_into_dense(raw, &mut buf[HLL_HDR_SIZE..])?;
+        }
+        (Some(Regs::Sparse(runs)), HLL_SPARSE) => {
+          let incoming = decode_runs(body)?;
+          *runs = merge_run_lists(runs, &incoming);
+          if runs.len() > HLL_SPARSE_MAX_BYTES {
+            state = Some(Regs::Dense(runs_to_dense(runs)));
+          }
+        }
+        (Some(Regs::Sparse(runs)), _) => {
+          let mut buf = runs_to_dense(runs);
+          merge_into_dense(raw, &mut buf[HLL_HDR_SIZE..])?;
+          state = Some(Regs::Dense(buf));
+        }
       }
     }
+    if dest_expiry == 0 && had_old_dest {
+      self.clear_existing_expire_index(&dest_key).await?;
+    }
+    let out = match state {
+      Some(regs) => encode_regs(regs),
+      None => empty_sparse(),
+    };
     self.put(dest_key, pack(&out, dest_expiry))?;
     Ok(Reply::status(OK))
   }
 }
 
 fn apply_elements(state: &mut Regs, args: &[CmdArg<'_>]) -> bool {
-  let mut changed = false;
-  for arg in args {
-    let (idx, val) = pat_len(arg.as_bytes());
-    match state {
-      Regs::Dense(buf) => {
+  if args.is_empty() {
+    return false;
+  }
+  match state {
+    Regs::Dense(buf) => {
+      let mut changed = false;
+      for arg in args {
+        let (idx, val) = pat_len(arg.as_bytes());
         if dense_set(&mut buf[HLL_HDR_SIZE..], idx, val) {
           changed = true;
         }
       }
-      Regs::Sparse(runs) => {
-        if val > HLL_SPARSE_VAL_MAX_VALUE || runs.len() > HLL_SPARSE_MAX_BYTES {
-          let mut buf = runs_to_dense(runs);
+      changed
+    }
+    Regs::Sparse(runs) => {
+      let mut updates: Vec<(usize, u8)> = args.iter().map(|arg| pat_len(arg.as_bytes())).collect();
+      updates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+      updates.dedup_by_key(|item| item.0);
+      if updates
+        .iter()
+        .any(|&(_, val)| val > HLL_SPARSE_VAL_MAX_VALUE)
+      {
+        let mut buf = runs_to_dense(runs);
+        let mut changed = false;
+        for (idx, val) in updates {
           if dense_set(&mut buf[HLL_HDR_SIZE..], idx, val) {
             changed = true;
           }
-          *state = Regs::Dense(buf);
-        } else if update_run(runs, idx, val) {
-          changed = true;
         }
+        *state = Regs::Dense(buf);
+        return changed;
       }
+      let changed = merge_runs_updates(runs, &updates);
+      if runs.len() > HLL_SPARSE_MAX_BYTES {
+        *state = Regs::Dense(runs_to_dense(runs));
+      }
+      changed
     }
   }
-  changed
 }

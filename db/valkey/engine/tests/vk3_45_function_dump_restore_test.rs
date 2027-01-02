@@ -142,18 +142,29 @@ fn craft_dump(src_li: &[&[u8]], version: u16) -> Vec<u8> {
   seal_with_version(body, version)
 }
 
-fn craft_lzf_literal_dump(src: &[u8]) -> Vec<u8> {
-  // Encode `src` using LZF literal runs (each run carries at most 32 bytes).
+fn craft_lzf_shrinking_dump(src: &[u8]) -> Vec<u8> {
+  // Append a repeated Lua comment run so LZF strictly compresses (`compressed < plain`).
+  let mut plain = Vec::with_capacity(src.len() + 36);
+  plain.extend_from_slice(src);
+  plain.extend_from_slice(b"-- ");
+  let prefix_len = plain.len();
+  plain.extend_from_slice(&[b'a'; 32]);
+  plain.push(b'\n');
+
   let mut compressed = Vec::new();
-  for chunk in src.chunks(32) {
+  for chunk in plain[..prefix_len].chunks(32) {
     compressed.push((chunk.len() - 1) as u8);
     compressed.extend_from_slice(chunk);
   }
+  // Literal `'a'`, back-reference of length 31 at distance 1, and trailing `'\n'`.
+  compressed.extend_from_slice(&[0x00, b'a', 0xE0, 22, 0x00, 0x00, b'\n']);
+  assert!(compressed.len() < plain.len());
+
   let mut body = Vec::new();
   body.push(RDB_OPCODE_FUNCTION2);
   body.push(0xC3);
   encode_rdb_len(&mut body, compressed.len());
-  encode_rdb_len(&mut body, src.len());
+  encode_rdb_len(&mut body, plain.len());
   body.extend_from_slice(&compressed);
   seal_with_version(body, DUMP_VERSION)
 }
@@ -562,7 +573,7 @@ fn vk3_45_accepts_older_rdb_version_and_lzf_encoded_entry() -> TestResult {
     );
 
     // LZF-encoded special RDB string entry.
-    let lzf_dump = craft_lzf_literal_dump(GAMMA_SRC);
+    let lzf_dump = craft_lzf_shrinking_dump(GAMMA_SRC);
     assert_eq!(
       run(
         &store,

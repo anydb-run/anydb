@@ -264,12 +264,18 @@ fn string_format_alternative_general_zero_keeps_precision() {
 }
 
 #[test]
-fn struct_number_parsing_saturates_instead_of_overflowing() {
+fn struct_number_parsing_validates_bounds_and_width() {
   assert_eq!(
     number("return struct.size('c99999999999999999999')"),
     1_048_576.0
   );
-  assert_eq!(number("return struct.size('i99999999999999999999')"), 8.0);
+  assert_eq!(
+    number("return pcall(struct.size, 'i99999999999999999999') and 1 or 0"),
+    0.0
+  );
+  assert_eq!(number("return pcall(struct.size, 'i0') and 1 or 0"), 0.0);
+  assert_eq!(number("return pcall(struct.size, 'I9') and 1 or 0"), 0.0);
+  assert_eq!(number("return pcall(struct.size, '!0B') and 1 or 0"), 0.0);
   assert_eq!(number("return struct.size('!99999999999999999999B')"), 1.0);
 }
 
@@ -397,4 +403,83 @@ fn string_format_concat_gsub_enforce_size_limits_and_number_args() {
       "expected error for {call}"
     );
   }
+}
+
+#[test]
+fn recursive_coroutine_resume_and_ipairs_u32_max_are_guarded() {
+  assert_eq!(
+    number(
+      "local function f(n) \
+         if n <= 0 then return 1 end \
+         local ok, res = coroutine.resume(coroutine.create(f), n - 1) \
+         if not ok then error(res) end \
+         return res \
+       end \
+       return pcall(f, 300) and 1 or 0"
+    ),
+    0.0
+  );
+  assert_eq!(
+    number(
+      "local t = {} \
+       local step = ipairs(t) \
+       local k = step(t, 4294967295) \
+       return k == nil and 1 or 0"
+    ),
+    1.0
+  );
+}
+
+#[test]
+fn string_concat_gsub_and_struct_c0_enforce_limits_and_bit_shifts_mask() {
+  assert_eq!(
+    number(
+      "local big = string.rep('a', 1048576) \
+       local ok = true \
+       local s = big \
+       for i = 1, 9 do \
+         local step_ok, next_s = pcall(function() return s .. big end) \
+         if not step_ok then ok = false break end \
+         s = next_s \
+       end \
+       return ok and 1 or 0"
+    ),
+    0.0
+  );
+  assert_eq!(
+    number(
+      "local big = string.rep('a', 1048576) \
+       return pcall(string.gsub, big, 'a+', '%0%0%0%0%0%0%0%0%0') and 1 or 0"
+    ),
+    0.0
+  );
+  assert_eq!(
+    number(
+      "local p = struct.pack('>I4', 1) .. 'hi\\0xxxx' \
+       return pcall(struct.unpack, '>I4sc0', p) and 1 or 0"
+    ),
+    0.0
+  );
+  assert_eq!(
+    number("return pcall(struct.unpack, 'c0', 'abc') and 1 or 0"),
+    0.0
+  );
+  assert_eq!(number("return bit.lshift(1, 32)"), 1.0);
+  assert_eq!(number("return bit.rshift(8, 33)"), 4.0);
+  assert_eq!(number("return bit.arshift(-8, 33)"), -4.0);
+  assert_eq!(
+    number(
+      "local p = cmsgpack.pack(-0.0) \
+       return (#p == 9 and string.byte(p, 1) == 0xcb) and 1 or 0"
+    ),
+    1.0
+  );
+  assert_eq!(
+    number("return pcall(cmsgpack.unpack, cmsgpack.pack(1) .. 'tail') and 1 or 0"),
+    0.0
+  );
+  assert_eq!(
+    number("return pcall(cjson.encode, string.char(0xff)) and 1 or 0"),
+    0.0
+  );
 }

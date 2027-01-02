@@ -59,20 +59,20 @@ fn assert_rollback(frame: &RespFrame<'_>, version: RespVersion, check: fn(&Error
 #[test]
 fn array_nesting_at_the_limit_is_written() {
   let mut out = LocalBufMut::new();
-  put_reply_frame(&mut out, &array_chain(MAX_DEPTH), RespVersion::Resp2).unwrap();
+  put_reply_frame(&mut out, &array_chain(MAX_DEPTH - 1), RespVersion::Resp2).unwrap();
   assert!(!out.as_slice().is_empty());
 }
 
 #[test]
 fn array_nesting_beyond_the_limit_is_rejected() {
-  assert_rollback(&array_chain(MAX_DEPTH + 1), RespVersion::Resp2, |err| {
+  assert_rollback(&array_chain(MAX_DEPTH), RespVersion::Resp2, |err| {
     matches!(err, Error::Depth)
   });
 }
 
 #[test]
 fn map_nesting_beyond_the_limit_is_rejected() {
-  assert_rollback(&map_chain(MAX_DEPTH + 1), RespVersion::Resp3, |err| {
+  assert_rollback(&map_chain(MAX_DEPTH), RespVersion::Resp3, |err| {
     matches!(err, Error::Depth)
   });
 }
@@ -80,7 +80,7 @@ fn map_nesting_beyond_the_limit_is_rejected() {
 #[test]
 fn set_nesting_beyond_the_limit_is_rejected() {
   for version in [RespVersion::Resp3, RespVersion::Resp2] {
-    assert_rollback(&set_chain(MAX_DEPTH + 1), version, |err| {
+    assert_rollback(&set_chain(MAX_DEPTH), version, |err| {
       matches!(err, Error::Depth)
     });
   }
@@ -88,14 +88,14 @@ fn set_nesting_beyond_the_limit_is_rejected() {
 
 #[test]
 fn push_nesting_beyond_the_limit_is_rejected() {
-  assert_rollback(&push_chain(MAX_DEPTH + 1), RespVersion::Resp3, |err| {
+  assert_rollback(&push_chain(MAX_DEPTH), RespVersion::Resp3, |err| {
     matches!(err, Error::Depth)
   });
 }
 
 #[test]
 fn attribute_nesting_beyond_the_limit_rolls_back_under_resp3() {
-  assert_rollback(&attribute_chain(MAX_DEPTH + 1), RespVersion::Resp3, |err| {
+  assert_rollback(&attribute_chain(MAX_DEPTH), RespVersion::Resp3, |err| {
     matches!(err, Error::Depth)
   });
 }

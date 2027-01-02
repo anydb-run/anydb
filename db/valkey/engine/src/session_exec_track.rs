@@ -5,7 +5,7 @@ use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::CmdArg;
 
 use crate::{
-  cmd::{CmdDesc, CmdId, EntryFlags, KeyExtract},
+  cmd::{self, CmdDesc, CmdId, EntryFlags, KeyExtract},
   storage::{self, blocking, notify_post_commit},
   tracking::{CommitInvalidator, KeyScope, TrackingHandle},
   tx,
@@ -60,20 +60,34 @@ pub(crate) fn record_read_tracking(
   if !tracking.begin_read_cmd() {
     return;
   }
-  match desc.keys {
-    KeyExtract::None => {}
-    KeyExtract::First => {
-      if let Some(first) = args.first() {
-        tracking.record_read_keys(&KeyScope::from_head(head), &[first.as_bytes()]);
-      }
+  let scope = KeyScope::from_head(head);
+  if desc.keys == KeyExtract::First {
+    if let Some(first) = args.first() {
+      tracking.record_read_keys(&scope, &[first.as_bytes()]);
     }
-    KeyExtract::All { .. } | KeyExtract::NumKeys { .. } => {
-      let mut keys = Vec::new();
-      for_each_extracted_key(desc.keys, args, |k| keys.push(k));
-      if !keys.is_empty() {
-        tracking.record_read_keys(&KeyScope::from_head(head), &keys);
-      }
+    return;
+  }
+  let mut stack: [&[u8]; 8] = [b""; 8];
+  let mut stack_len = 0_usize;
+  let mut overflow: Vec<&[u8]> = Vec::new();
+  cmd::info::extract_cmd_keys(desc, args, |k, _| {
+    if desc.id == CmdId::SortRo && k.contains(&b'*') {
+      return;
     }
+    if overflow.is_empty() && stack_len < stack.len() {
+      stack[stack_len] = k;
+      stack_len += 1;
+    } else {
+      if overflow.is_empty() {
+        overflow.extend_from_slice(&stack[..stack_len]);
+      }
+      overflow.push(k);
+    }
+  });
+  if !overflow.is_empty() {
+    tracking.record_read_keys(&scope, &overflow);
+  } else if stack_len > 0 {
+    tracking.record_read_keys(&scope, &stack[..stack_len]);
   }
 }
 
@@ -129,7 +143,18 @@ pub(crate) fn record_write_tracking(
       }
     }
     _ => match desc.keys {
-      KeyExtract::None => inv.record_flush_scope(),
+      KeyExtract::None => {
+        let mut saw = false;
+        cmd::info::extract_cmd_keys(desc, args, |k, is_write| {
+          if is_write {
+            inv.record_key(k);
+          }
+          saw = true;
+        });
+        if !saw {
+          inv.record_flush_scope();
+        }
+      }
       KeyExtract::First => {
         if let Some(first) = args.first() {
           inv.record_key(first.as_bytes());
@@ -142,9 +167,14 @@ pub(crate) fn record_write_tracking(
   }
 }
 
-/// Records read keys and consumes one-shot `CLIENT CACHING` flags for all
-/// queued commands of a committed or verified read-only `EXEC`.
-pub(crate) fn record_tx_reads(handle: &TrackingHandle, head: ValkeyDbHead, taken: &tx::TxState) {
+/// Records read keys (including conditional `EXEC` guard keys) and consumes
+/// one-shot `CLIENT CACHING` flags for all commands of a successful `EXEC`.
+pub(crate) fn record_tx_reads(
+  handle: &TrackingHandle,
+  head: ValkeyDbHead,
+  taken: &tx::TxState,
+  conds: &[tx::ExecCond],
+) {
   let mut borrowed = Vec::new();
   for item in taken.queue.iter() {
     let tx::QueuedItem::Cmd { desc, args } = item else {
@@ -155,6 +185,10 @@ pub(crate) fn record_tx_reads(handle: &TrackingHandle, head: ValkeyDbHead, taken
     borrowed.extend(args.iter().map(|a| CmdArg::Borrowed(a.as_slice())));
     record_read_tracking(handle, head, desc, &borrowed);
   }
+  if !conds.is_empty() && handle.begin_read_cmd() {
+    let keys: Vec<&[u8]> = conds.iter().map(tx::ExecCond::key).collect();
+    handle.record_read_keys(&KeyScope::from_head(head), &keys);
+  }
 }
 
 /// Fires post-commit blocking wakeups, stream wakeups, and cache invalidations
@@ -162,11 +196,12 @@ pub(crate) fn record_tx_reads(handle: &TrackingHandle, head: ValkeyDbHead, taken
 pub(crate) fn post_commit_tx(
   head: ValkeyDbHead,
   taken: &tx::TxState,
+  conds: &[tx::ExecCond],
   replies: &[Reply],
   tracking: Option<&TrackingHandle>,
 ) {
   if let Some(handle) = tracking {
-    record_tx_reads(handle, head, taken);
+    record_tx_reads(handle, head, taken, conds);
   }
   let mut invalidator = tracking.map(TrackingHandle::begin_commit);
   let mut borrowed = Vec::new();

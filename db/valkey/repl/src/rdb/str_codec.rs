@@ -175,6 +175,7 @@ fn special_string(
       };
       if compressed_len == 0
         || plain_len == 0
+        || compressed_len >= plain_len
         || plain_len > limit.string_bytes as u64
         || compressed_len > limit.string_bytes as u64
       {

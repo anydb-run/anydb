@@ -22,8 +22,16 @@ use crate::{
   rt::{Key, Table, TableRef, Thread, Value},
 };
 
-/// Shared upper bound on string payloads built by `string.format`, `string.gsub`, and `table.concat`.
+/// Shared upper bound on string payloads built by Lua string/codec operations.
 pub(super) const MAX_LUA_STRING_BYTES: usize = 8 * 1024 * 1024;
+
+/// Checks that `cur + add` fits within [`MAX_LUA_STRING_BYTES`].
+pub(super) fn checked_out_len(cur: usize, add: usize) -> Result<usize> {
+  cur
+    .checked_add(add)
+    .filter(|total| *total <= MAX_LUA_STRING_BYTES)
+    .ok_or(Error::Runtime("string length exceeds size limit"))
+}
 
 /// Installs the shared read-only standard library into one prototype table.
 ///
@@ -225,7 +233,7 @@ pub(super) fn invoke_native<H: LuaHost>(
   if let Some(out) = msgpack::invoke(ctx, native, arg_li)? {
     return Ok(out);
   }
-  if let Some(out) = struct_pack::invoke(native, arg_li)? {
+  if let Some(out) = struct_pack::invoke(ctx, native, arg_li)? {
     return Ok(out);
   }
   if let Some(out) = cjson::invoke(ctx, native, arg_li)? {

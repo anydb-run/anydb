@@ -101,9 +101,16 @@ fn blob_error_is_length_prefixed_text() {
 }
 
 #[test]
-fn nesting_beyond_the_limit_is_rejected() {
+fn nesting_at_and_beyond_the_limit_is_handled() {
+  let mut at_limit = Vec::new();
+  for _ in 0..MAX_DEPTH - 1 {
+    at_limit.extend_from_slice(b"*1\r\n");
+  }
+  at_limit.extend_from_slice(b":1\r\n");
+  assert!(next(&at_limit).unwrap().is_some());
+
   let mut raw = Vec::new();
-  for _ in 0..=MAX_DEPTH {
+  for _ in 0..MAX_DEPTH {
     raw.extend_from_slice(b"*1\r\n");
   }
   raw.extend_from_slice(b":1\r\n");

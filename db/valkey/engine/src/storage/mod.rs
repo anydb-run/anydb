@@ -26,6 +26,7 @@ use crate::{
 mod bit;
 pub mod blocking;
 mod collection;
+mod collection_scan;
 mod dump;
 pub(crate) mod expire;
 pub(crate) mod expire_index;
@@ -105,7 +106,7 @@ pub(crate) fn notify_post_commit(
           Reply::Null | Reply::NullBulk | Reply::NullArray | Reply::Error(_)
         )
       {
-        wakeup.notify_key(&key(head, first.as_bytes()));
+        wakeup.notify_key(head, first.as_bytes());
       }
     }
     CmdId::Rename => {
@@ -113,21 +114,21 @@ pub(crate) fn notify_post_commit(
         && src.as_bytes() != dst.as_bytes()
         && matches!(reply, Reply::Simple(status) if status == b"OK")
       {
-        wakeup.notify_key(&key(head, dst.as_bytes()));
+        wakeup.notify_key(head, dst.as_bytes());
       }
     }
     CmdId::RenameNx | CmdId::Copy => {
       if let Some(dst) = args.get(1)
         && matches!(reply, Reply::Integer(1))
       {
-        wakeup.notify_key(&key(head, dst.as_bytes()));
+        wakeup.notify_key(head, dst.as_bytes());
       }
     }
     CmdId::Restore => {
       if let Some(dst) = args.first()
         && matches!(reply, Reply::Simple(status) if status == b"OK")
       {
-        wakeup.notify_key(&key(head, dst.as_bytes()));
+        wakeup.notify_key(head, dst.as_bytes());
       }
     }
     CmdId::Eval | CmdId::EvalSha | CmdId::Fcall => {
@@ -268,6 +269,25 @@ impl<'a, K: KvStore> Batch<'a, K> {
     self.txn.delete(k)?;
     Ok(())
   }
+  pub(super) fn delete_main_key(&mut self, k: Vec<u8>, expiry: u64) -> Result<()> {
+    self.delete_expire_index(&k, expiry)?;
+    self.delete(k)
+  }
+  pub(super) async fn clear_existing_expire_index(&mut self, k: &[u8]) -> Result<()> {
+    if let Some(raw) = self.txn.get(k, None).await? {
+      let (expiry, ..) = split(&raw)?;
+      self.delete_expire_index(k, expiry)?;
+    }
+    Ok(())
+  }
+  pub(super) async fn delete_existing_main_key(&mut self, k: Vec<u8>) -> Result<bool> {
+    let Some(raw) = self.txn.get(&k, None).await? else {
+      return Ok(false);
+    };
+    let (expiry, ..) = split(&raw)?;
+    self.delete_main_key(k, expiry)?;
+    Ok(true)
+  }
   pub(crate) async fn finish(self, commit: bool) -> Result<()> {
     if commit && !self.fences.is_empty() {
       self.txn.commit(&self.fences, None).await?;
@@ -330,7 +350,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
     for (field, value) in fields {
       let subkey = instance_subkey(k, HASH_SUBKEY_TAG, head.instance, field);
       if self.txn.get(&subkey, None).await?.is_none() {
-        let _ = self
+        self
           .delete_field_expiry_if_exists(k, head.instance, field)
           .await?;
         head.len = head.len.checked_add(1).ok_or(Failure::Storage)?;

@@ -305,7 +305,7 @@ fn simple_string_command_args_and_unauth_limits_are_rejected() {
 }
 
 #[test]
-fn direct_core_arg_helpers_match_parse_core() {
+fn direct_core_arg_helpers_parse_hello_and_auth() {
   let hello = CmdArgLi::from_inline(b"hElLo 3 AUTH alice secret SETNAME c1").unwrap();
   assert_eq!(
     hello.parse_hello_args().unwrap(),
@@ -326,4 +326,16 @@ fn direct_core_arg_helpers_match_parse_core() {
       pass: b"tok",
     }
   );
+}
+
+#[test]
+fn leading_spaces_before_multibulk_decode_as_resp_even_when_split() {
+  let wire = b"  \t*1\r\n$4\r\nPING\r\n\t *2\r\n$3\r\nGET\r\n$1\r\nk\r\n";
+  for step in [1, 2, 3, 5, 64] {
+    assert_eq!(
+      decode_compacted(wire, step),
+      vec![vec![b"PING".to_vec()], vec![b"GET".to_vec(), b"k".to_vec()]],
+      "step={step}"
+    );
+  }
 }

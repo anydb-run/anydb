@@ -19,7 +19,7 @@ mod frame_cmd;
 mod inline;
 pub mod reply;
 
-pub use command::{AuthArg, AuthPair, CmdArgLi, CoreCmd, HelloArg};
+pub use command::{AuthArg, AuthPair, CmdArgLi, HelloArg};
 pub use command_table::{
   AclCatFlags, COMMAND_SPEC_TABLE, ChannelFlags, ChannelSpec, CmdFlags, CommandSpec, DbIdArgs,
   KeyBeginSearch, KeyFind, KeySpec, KeySpecFlags, command_spec, command_spec_const,

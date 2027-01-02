@@ -1,65 +1,62 @@
 //! Zero-copy slicing of the core Valkey command frames.
 
 use anydb_valkey_proto::{
-  AuthArg, AuthPair, CmdArg, CmdArgLi, CoreCmd, Error, HelloArg, RespDecoder, RespFrame,
-  RespVersion,
+  AuthArg, AuthPair, CmdArg, CmdArgLi, Error, HelloArg, RequestCursor, RequestDecoder, RespVersion,
 };
 
-fn with_core(line: &[u8], check: impl FnOnce(CoreCmd<'_>)) {
+fn check_hello_err(line: &[u8], check: fn(&Error) -> bool) {
   let cmd = CmdArgLi::from_inline(line).unwrap();
-  check(cmd.parse_core().unwrap());
+  let err = cmd.parse_hello_args().unwrap_err();
+  assert!(check(&err), "{}", String::from_utf8_lossy(line));
 }
 
 #[test]
 fn hello_parses_version_auth_and_name() {
-  with_core(b"HELLO 3 AUTH alice secret SETNAME conn1", |cmd| {
-    assert_eq!(
-      cmd,
-      CoreCmd::Hello(HelloArg {
-        version: Some(RespVersion::Resp3),
-        auth: Some(AuthPair {
-          user: b"alice",
-          pass: b"secret",
-        }),
-        setname: Some(b"conn1"),
-      })
-    );
-  });
-  with_core(b"hello 2", |cmd| {
-    assert_eq!(
-      cmd,
-      CoreCmd::Hello(HelloArg {
-        version: Some(RespVersion::Resp2),
-        auth: None,
-        setname: None,
-      })
-    );
-  });
-  with_core(b"HELLO", |cmd| {
-    assert_eq!(
-      cmd,
-      CoreCmd::Hello(HelloArg {
-        version: None,
-        auth: None,
-        setname: None,
-      })
-    );
-  });
+  let cmd = CmdArgLi::from_inline(b"HELLO 3 AUTH alice secret SETNAME conn1").unwrap();
+  assert_eq!(
+    cmd.parse_hello_args().unwrap(),
+    HelloArg {
+      version: Some(RespVersion::Resp3),
+      auth: Some(AuthPair {
+        user: b"alice",
+        pass: b"secret",
+      }),
+      setname: Some(b"conn1"),
+    }
+  );
+  let cmd = CmdArgLi::from_inline(b"hello 2").unwrap();
+  assert_eq!(
+    cmd.parse_hello_args().unwrap(),
+    HelloArg {
+      version: Some(RespVersion::Resp2),
+      auth: None,
+      setname: None,
+    }
+  );
+  let cmd = CmdArgLi::from_inline(b"HELLO").unwrap();
+  assert_eq!(
+    cmd.parse_hello_args().unwrap(),
+    HelloArg {
+      version: None,
+      auth: None,
+      setname: None,
+    }
+  );
 }
 
 #[test]
 fn hello_rejects_bad_option() {
   let cmd = CmdArgLi::from_inline(b"HELLO 4").unwrap();
-  assert!(matches!(cmd.parse_core(), Err(Error::ProtoVersion)));
+  assert!(matches!(cmd.parse_hello_args(), Err(Error::ProtoVersion)));
 
   let cmd = CmdArgLi::from_inline(b"HELLO two").unwrap();
-  assert!(matches!(cmd.parse_core(), Err(Error::Integer)));
+  assert!(matches!(cmd.parse_hello_args(), Err(Error::Integer)));
 
   let cmd = CmdArgLi::from_inline(b"HELLO 3 AUTH only").unwrap();
-  assert!(matches!(cmd.parse_core(), Err(Error::Arity)));
+  assert!(matches!(cmd.parse_hello_args(), Err(Error::Arity)));
 
   let cmd = CmdArgLi::from_inline(b"HELLO 3 UNKNOWN").unwrap();
-  assert!(matches!(cmd.parse_core(), Err(Error::Command)));
+  assert!(matches!(cmd.parse_hello_args(), Err(Error::Command)));
 }
 
 #[test]
@@ -71,12 +68,7 @@ fn hello_maps_decimal_versions_outside_two_and_three_to_noproto() {
     b"HELLO 5000000000",
     b"HELLO 18446744073709551616",
   ] {
-    let cmd = CmdArgLi::from_inline(line).unwrap();
-    assert!(
-      matches!(cmd.parse_core(), Err(Error::ProtoVersion)),
-      "{}",
-      String::from_utf8_lossy(line)
-    );
+    check_hello_err(line, |e| matches!(e, Error::ProtoVersion));
   }
   for line in [
     b"HELLO two".as_slice(),
@@ -86,12 +78,7 @@ fn hello_maps_decimal_versions_outside_two_and_three_to_noproto() {
     b"HELLO -0",
     b"HELLO -",
   ] {
-    let cmd = CmdArgLi::from_inline(line).unwrap();
-    assert!(
-      matches!(cmd.parse_core(), Err(Error::Integer)),
-      "{}",
-      String::from_utf8_lossy(line)
-    );
+    check_hello_err(line, |e| matches!(e, Error::Integer));
   }
 }
 
@@ -104,7 +91,7 @@ fn hello_rejects_duplicate_auth_and_setname() {
   ] {
     let cmd = CmdArgLi::from_inline(line).unwrap();
     assert!(
-      matches!(cmd.parse_core(), Err(Error::Command)),
+      matches!(cmd.parse_hello_args(), Err(Error::Command)),
       "{}",
       String::from_utf8_lossy(line)
     );
@@ -113,75 +100,58 @@ fn hello_rejects_duplicate_auth_and_setname() {
 
 #[test]
 fn auth_arity() {
-  with_core(b"AUTH secret", |cmd| {
-    assert_eq!(
-      cmd,
-      CoreCmd::Auth(AuthArg {
-        user: None,
-        pass: b"secret",
-      })
-    );
-  });
-  with_core(b"AUTH alice secret", |cmd| {
-    assert_eq!(
-      cmd,
-      CoreCmd::Auth(AuthArg {
-        user: Some(b"alice"),
-        pass: b"secret",
-      })
-    );
-  });
+  let cmd = CmdArgLi::from_inline(b"AUTH secret").unwrap();
+  assert_eq!(
+    cmd.parse_auth_args().unwrap(),
+    AuthArg {
+      user: None,
+      pass: b"secret",
+    }
+  );
+  let cmd = CmdArgLi::from_inline(b"AUTH alice secret").unwrap();
+  assert_eq!(
+    cmd.parse_auth_args().unwrap(),
+    AuthArg {
+      user: Some(b"alice"),
+      pass: b"secret",
+    }
+  );
   let cmd = CmdArgLi::from_inline(b"AUTH").unwrap();
-  assert!(matches!(cmd.parse_core(), Err(Error::Arity)));
+  assert!(matches!(cmd.parse_auth_args(), Err(Error::Arity)));
   let cmd = CmdArgLi::from_inline(b"AUTH a b c").unwrap();
-  assert!(matches!(cmd.parse_core(), Err(Error::Arity)));
+  assert!(matches!(cmd.parse_auth_args(), Err(Error::Arity)));
 }
 
 #[test]
-fn unknown_and_empty_command_map_to_other() {
-  for line in [
-    b"GET key".as_slice(),
-    b"",
-    b"PING",
-    b"SELECT 0",
-    b"ACL LIST",
-    b"CLIENT LIST",
-    b"COMMAND",
-    b"INFO",
-  ] {
-    with_core(line, |cmd| assert_eq!(cmd, CoreCmd::Other));
-  }
-}
-
-#[test]
-fn command_name_is_ascii_case_insensitive() {
-  with_core(b"hElLo 3", |cmd| {
-    assert_eq!(
-      cmd,
-      CoreCmd::Hello(HelloArg {
-        version: Some(RespVersion::Resp3),
-        auth: None,
-        setname: None,
-      })
-    );
-  });
-  with_core(b"aUtH secret", |cmd| {
-    assert_eq!(
-      cmd,
-      CoreCmd::Auth(AuthArg {
-        user: None,
-        pass: b"secret",
-      })
-    );
-  });
+fn command_name_is_ascii_case_insensitive_and_preserves_rest() {
+  let cmd = CmdArgLi::from_inline(b"hElLo 3").unwrap();
+  assert!(cmd.name().unwrap().eq_ignore_ascii_case(b"HELLO"));
+  assert_eq!(
+    cmd.parse_hello_args().unwrap(),
+    HelloArg {
+      version: Some(RespVersion::Resp3),
+      auth: None,
+      setname: None,
+    }
+  );
+  let cmd = CmdArgLi::from_inline(b"aUtH secret").unwrap();
+  assert!(cmd.name().unwrap().eq_ignore_ascii_case(b"AUTH"));
+  assert_eq!(
+    cmd.parse_auth_args().unwrap(),
+    AuthArg {
+      user: None,
+      pass: b"secret",
+    }
+  );
 }
 
 #[test]
 fn resp_array_slices_without_copying() {
   let raw = b"*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n";
-  let mut decoder = RespDecoder::new(raw);
-  let frame = decoder.next_frame().unwrap().unwrap();
-  let cmd = CmdArgLi::from_frame(&frame).unwrap();
+  let mut decoder = RequestDecoder::new(raw);
+  let mut cursor = RequestCursor::new();
+  let mut cmd = CmdArgLi::new();
+  assert!(decoder.next_cmd_into(&mut cursor, &mut cmd).unwrap());
   assert_eq!(cmd.name(), Some(b"GET".as_slice()));
   assert_eq!(cmd.rest()[0].as_bytes(), b"key");
   assert!(matches!(cmd.arg_li()[0], CmdArg::Borrowed(_)));
@@ -191,15 +161,25 @@ fn resp_array_slices_without_copying() {
 }
 
 #[test]
-fn non_array_request_is_rejected() {
-  let frame = RespFrame::Simple(b"PING");
-  assert!(matches!(CmdArgLi::from_frame(&frame), Err(Error::Command)));
-  let frame = RespFrame::Array(None);
-  assert!(matches!(CmdArgLi::from_frame(&frame), Err(Error::Command)));
-  let frame = RespFrame::Array(Some(vec![RespFrame::Bulk(None)]));
-  assert!(matches!(CmdArgLi::from_frame(&frame), Err(Error::Command)));
-  let frame = RespFrame::Array(Some(vec![RespFrame::Integer(1)]));
-  assert!(matches!(CmdArgLi::from_frame(&frame), Err(Error::Command)));
-  let frame = RespFrame::Array(Some(vec![RespFrame::Simple(b"PING")]));
-  assert!(matches!(CmdArgLi::from_frame(&frame), Err(Error::Command)));
+fn non_array_command_elements_are_rejected() {
+  for bad in [
+    b"*-1\r\n".as_slice(),
+    b"*1\r\n$-1\r\n",
+    b"*1\r\n:1\r\n",
+    b"*1\r\n+PING\r\n",
+  ] {
+    let mut decoder = RequestDecoder::new(bad);
+    let mut cursor = RequestCursor::new();
+    let mut cmd = CmdArgLi::new();
+    assert!(
+      decoder.next_cmd_into(&mut cursor, &mut cmd).is_err(),
+      "bad={}",
+      String::from_utf8_lossy(bad)
+    );
+  }
+  let mut decoder = RequestDecoder::new(b"*0\r\n");
+  let mut cursor = RequestCursor::new();
+  let mut cmd = CmdArgLi::new();
+  assert!(decoder.next_cmd_into(&mut cursor, &mut cmd).unwrap());
+  assert!(cmd.is_empty());
 }

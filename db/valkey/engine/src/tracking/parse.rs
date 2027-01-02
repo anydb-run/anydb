@@ -68,21 +68,30 @@ fn validate_tracking_options(
   Ok(())
 }
 
-fn check_prefix_overlap(prefixes: &[Vec<u8>], incoming: &[u8]) -> CoreResult<(), TrackingError> {
-  for existing in prefixes {
-    if prefixes_overlap(incoming, existing) {
+fn validate_prefixes_disjoint(prefixes: &[Vec<u8>]) -> CoreResult<(), TrackingError> {
+  if prefixes.len() <= 1 {
+    return Ok(());
+  }
+  let mut ordered: Vec<(usize, &[u8])> = prefixes
+    .iter()
+    .enumerate()
+    .map(|(idx, p)| (idx, p.as_slice()))
+    .collect();
+  ordered.sort_unstable_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(&b.0)));
+  for pair in ordered.windows(2) {
+    let (prev_idx, prev) = pair[0];
+    let (cur_idx, cur) = pair[1];
+    if cur.starts_with(prev) {
+      let (existing, incoming) = if prev_idx < cur_idx {
+        (prev, cur)
+      } else {
+        (cur, prev)
+      };
       return Err(TrackingError::PrefixOverlap {
         incoming: incoming.to_vec(),
-        existing: existing.clone(),
+        existing: existing.to_vec(),
       });
     }
-  }
-  Ok(())
-}
-
-fn validate_prefixes_disjoint(prefixes: &[Vec<u8>]) -> CoreResult<(), TrackingError> {
-  for (idx, incoming) in prefixes.iter().enumerate() {
-    check_prefix_overlap(&prefixes[..idx], incoming)?;
   }
   Ok(())
 }
@@ -90,22 +99,36 @@ fn validate_prefixes_disjoint(prefixes: &[Vec<u8>]) -> CoreResult<(), TrackingEr
 /// Parses `CLIENT TRACKING` arguments (excluding the `TRACKING` subcommand token).
 ///
 /// Matches Valkey 9.2.2 option rules:
-/// - First token must be `ON` or `OFF`.
-/// - `REDIRECT <id>` expects a canonical integer (`<= 0` fails target lookup on enable).
-/// - `PREFIX <prefix>` may repeat; prefixes for one client must not overlap.
+/// - First token must be `ON` or `OFF` (`OFF` takes no extra options).
+/// - `REDIRECT <id>` may appear at most once with a canonical integer.
+/// - `PREFIX <prefix>` may repeat up to `max_prefixes` and prefixes must not overlap.
 /// - `OPTIN` and `OPTOUT` are mutually exclusive and incompatible with `BCAST`.
 /// - `PREFIX` requires `BCAST`.
 pub fn parse_tracking(args: &[CmdArg<'_>]) -> CoreResult<ParsedTracking, TrackingError> {
+  parse_tracking_with_limit(args, 64)
+}
+
+/// Parses `CLIENT TRACKING` while rejecting more than `max_prefixes` `PREFIX` clauses early.
+pub fn parse_tracking_with_limit(
+  args: &[CmdArg<'_>],
+  max_prefixes: usize,
+) -> CoreResult<ParsedTracking, TrackingError> {
   let Some((mode, rest)) = args.split_first() else {
     return Err(TrackingError::Syntax);
   };
   let enable = if mode.as_bytes().eq_ignore_ascii_case(b"ON") {
     true
   } else if mode.as_bytes().eq_ignore_ascii_case(b"OFF") {
+    if !rest.is_empty() {
+      return Err(TrackingError::Syntax);
+    }
     false
   } else {
     return Err(TrackingError::Syntax);
   };
+  if !enable {
+    return Ok(ParsedTracking::Off);
+  }
 
   let mut redirect_id: Option<i64> = None;
   let mut bcast = false;
@@ -118,6 +141,9 @@ pub fn parse_tracking(args: &[CmdArg<'_>]) -> CoreResult<ParsedTracking, Trackin
   while idx < rest.len() {
     let opt = rest[idx].as_bytes();
     if opt.eq_ignore_ascii_case(b"REDIRECT") {
+      if redirect_id.is_some() {
+        return Err(TrackingError::Syntax);
+      }
       let id_arg = rest.get(idx + 1).ok_or(TrackingError::Syntax)?;
       let parsed = number::<i64>(id_arg.as_bytes()).map_err(|_| TrackingError::RedirectInt)?;
       redirect_id = Some(parsed);
@@ -136,6 +162,9 @@ pub fn parse_tracking(args: &[CmdArg<'_>]) -> CoreResult<ParsedTracking, Trackin
       idx += 1;
     } else if opt.eq_ignore_ascii_case(b"PREFIX") {
       let prefix_arg = rest.get(idx + 1).ok_or(TrackingError::Syntax)?;
+      if prefixes.len() >= max_prefixes {
+        return Err(TrackingError::LimitExceeded);
+      }
       prefixes.push(prefix_arg.as_bytes().to_vec());
       idx += 2;
     } else {
@@ -146,16 +175,12 @@ pub fn parse_tracking(args: &[CmdArg<'_>]) -> CoreResult<ParsedTracking, Trackin
   validate_tracking_options(bcast, optin, optout, &prefixes)?;
   validate_prefixes_disjoint(&prefixes)?;
 
-  if enable {
-    Ok(ParsedTracking::On {
-      redirect_id,
-      bcast,
-      optin,
-      optout,
-      noloop,
-      prefixes,
-    })
-  } else {
-    Ok(ParsedTracking::Off)
-  }
+  Ok(ParsedTracking::On {
+    redirect_id,
+    bcast,
+    optin,
+    optout,
+    noloop,
+    prefixes,
+  })
 }

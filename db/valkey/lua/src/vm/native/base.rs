@@ -199,13 +199,13 @@ fn next_value(arg_li: &[Value]) -> Result<Vec<Value>> {
 
 fn ipairs_step(arg_li: &[Value]) -> Result<Vec<Value>> {
   let table = table_arg(arg_li, 0)?;
-  let idx = number_arg(arg_li, 1)? as u32 + 1;
-  let key = Key::Number(Key::number_bits(f64::from(idx)));
+  let next = number_arg(arg_li, 1)?.trunc() + 1.0;
+  let key = Key::Number(Key::number_bits(next));
   let value = table.borrow().raw_get(&key);
   if matches!(value, Value::Nil) {
     Ok(vec![Value::Nil])
   } else {
-    Ok(vec![Value::Number(f64::from(idx)), value])
+    Ok(vec![Value::Number(next), value])
   }
 }
 

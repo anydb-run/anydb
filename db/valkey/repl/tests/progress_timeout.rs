@@ -477,3 +477,47 @@ fn scheduled_ack_never_crosses_a_pending_transaction() -> TestResult {
     TestResult::Ok(())
   })
 }
+
+#[test]
+fn endless_heartbeats_without_progress_hit_progress_ceiling() -> TestResult {
+  let runtime = Runtime::new()?;
+  runtime.block_on(async {
+    let timeout = Duration::from_millis(80);
+    let listener = listen((Ipv4Addr::LOCALHOST, 0))?;
+    let addr = listener.local_addr()?;
+    let server = hio::spawn_local(async move {
+      let (mut stream, _peer) = listener.accept().await?;
+      let mut pending = Vec::new();
+      let _psync = read_handshake(&mut stream, &mut pending).await?;
+      write_bytes(&mut stream, b"+CONTINUE\r\n".to_vec()).await?;
+      for _ in 0..30 {
+        sleep(Duration::from_millis(25)).await;
+        if stream.write_all(b"\n".to_vec()).await.0.is_err() {
+          break;
+        }
+      }
+      TestResult::Ok(())
+    });
+    let cfg = ReplicaCfg::new("127.0.0.1", addr.port(), 7000)
+      .with_checkpoint(ReplPos::new(REPL_ID, BASE_OFFSET))
+      .with_progress_timeout(timeout);
+    let abort = AbortSource::new();
+    let token = abort.token();
+    let stream = replica_connect(&cfg, &token).await?;
+    let state = Rc::new(RefCell::new(TxState::new()));
+    let started = Instant::now();
+    let result = replicaof_run(cfg, stream, TxApply::new(Rc::clone(&state)), &token).await;
+    let elapsed = started.elapsed();
+    let err = result.err().ok_or("expected progress ceiling timeout")?;
+    assert!(
+      format!("{err}").contains("made no progress"),
+      "expected progress timeout, got {err}"
+    );
+    assert!(
+      elapsed >= timeout * 4 && elapsed < timeout * 8,
+      "ceiling elapsed={elapsed:?}"
+    );
+    drop(server.await);
+    TestResult::Ok(())
+  })
+}

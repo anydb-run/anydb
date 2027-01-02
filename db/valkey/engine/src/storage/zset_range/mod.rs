@@ -459,11 +459,10 @@ impl<'a, K: KvStore> Batch<'a, K> {
       _ => Vec::new(),
     };
     if items.is_empty() {
-      if self.txn.get(&dst_key, None).await?.is_some() {
-        self.delete(dst_key)?;
-      }
+      self.delete_existing_main_key(dst_key).await?;
       return Ok(Reply::Integer(0));
     }
+    self.clear_existing_expire_index(&dst_key).await?;
     let instance = self.next_instance_id()?;
     let len = u64::try_from(items.len()).map_err(|_| Failure::Storage)?;
     for (member, score) in &items {
@@ -609,7 +608,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
       head.len = head.len.checked_sub(1).ok_or(Failure::Storage)?;
     }
     if head.len == 0 {
-      self.delete(k)?;
+      self.delete_main_key(k, head.expiry)?;
     } else {
       self.put_instance_head(k, TAG_ZSET, &head)?;
     }

@@ -3,7 +3,9 @@ use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::{CmdArg, MAX_BULK_LEN};
 
-use super::{Batch, Failure, INTEGER, Result, SYNTAX, TAG_STRING, key, live_string, number, pack};
+use super::{
+  Batch, Failure, INTEGER, Result, SYNTAX, TAG_STRING, count_reply, key, live_string, number, pack,
+};
 use crate::Access;
 
 const MAX_BIT_LEN: u64 = (MAX_BULK_LEN as u64) * 8;
@@ -702,21 +704,18 @@ impl<'a, K: KvStore> Batch<'a, K> {
     let mut max_len = 0_usize;
     for value in &values {
       let body = live_string(value.as_deref(), self.now)?.unwrap_or(&[]);
-      if body.len() > max_len {
-        max_len = body.len();
-      }
+      max_len = max_len.max(body.len());
       srcs.push(body);
     }
     let dest_key = key(self.head, dest_raw);
     if max_len == 0 {
-      self.delete(dest_key)?;
+      self.delete_existing_main_key(dest_key).await?;
       return Ok(Reply::Integer(0));
     }
+    self.clear_existing_expire_index(&dest_key).await?;
     let out = combine_bitop(op, &srcs, max_len);
     self.put(dest_key, pack(&out, 0))?;
-    Ok(Reply::Integer(
-      i64::try_from(max_len).map_err(|_| Failure::Storage)?,
-    ))
+    count_reply(max_len)
   }
 
   async fn bitfield(&mut self, k: Vec<u8>, args: &[CmdArg<'_>], read_only: bool) -> Result<Reply> {

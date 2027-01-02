@@ -411,11 +411,10 @@ impl<'a, K: KvStore> Batch<'a, K> {
   ) -> Result<Reply> {
     let dest_k = key(self.head, store.dest);
     if matches.is_empty() {
-      if self.txn.get(&dest_k, None).await?.is_some() {
-        self.delete(dest_k)?;
-      }
+      self.delete_existing_main_key(dest_k).await?;
       return Ok(Reply::Integer(0));
     }
+    self.clear_existing_expire_index(&dest_k).await?;
     let instance = self.next_instance_id()?;
     for item in matches {
       let score = if store.store_dist {

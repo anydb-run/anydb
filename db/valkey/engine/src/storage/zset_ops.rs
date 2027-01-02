@@ -7,11 +7,14 @@ use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::CmdArg;
 use byte_wild::glob_match;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
-use itoa::Buffer;
 
 use super::{
-  Batch, Failure, InstanceHead, Result, SYNTAX, TAG_ZSET, float, instance_subkey,
-  instance_subkey_prefix, key, number, prefix_end,
+  Batch, Failure, InstanceHead, Result, SYNTAX, TAG_ZSET,
+  collection_scan::{
+    DEFAULT_SCAN_COUNT, MAX_SCAN_WORK, SCAN_PAGE_SIZE, advance_page_cursor, decode_key_cursor,
+    empty_scan_reply, resolve_next_cursor, seek_start,
+  },
+  float, instance_subkey, instance_subkey_prefix, key, number, prefix_end,
   zset::{
     ZSET_MEMBER_TAG, ZSET_SCORE_TAG, batch_get_scores, decode_score_val, dedup_members,
     parse_score_subkey, score_subkey,
@@ -20,18 +23,11 @@ use super::{
 };
 use crate::Access;
 
-const INVALID_CURSOR: Failure = Failure::Command("ERR invalid cursor");
 const COUNT_POSITIVE: Failure = Failure::Command("ERR value is out of range, must be positive");
 const MPOP_COUNT_POSITIVE: Failure = Failure::Command("ERR count should be greater than 0");
 const NUMKEYS_POSITIVE: Failure = Failure::Command("ERR numkeys should be greater than 0");
 const RANGE_OUT_OF_RANGE: Failure = Failure::Command("ERR value is out of range");
 
-/// Upper bound on member subkeys fetched per `ZSCAN` or `ZRANDMEMBER` scan page.
-const SCAN_PAGE_SIZE: usize = 256;
-/// Default `ZSCAN` batch size when `COUNT` is omitted.
-const DEFAULT_SCAN_COUNT: usize = 10;
-/// Hard ceiling on KV entries visited by one `ZSCAN` invocation.
-const MAX_SCAN_WORK: usize = 10_000;
 /// Hard ceiling on members returned by one `ZRANDMEMBER` call.
 const MAX_SAMPLE_COUNT: usize = 100_000;
 
@@ -54,14 +50,10 @@ struct ZmpopSpec<'a, 'b> {
 }
 
 struct ZscanOpts<'a> {
-  cursor: u64,
+  after: Option<&'a [u8]>,
   pattern: Option<&'a [u8]>,
   count: usize,
   noscores: bool,
-}
-
-fn empty_scan_reply() -> Reply {
-  Reply::Array(vec![Reply::Bulk(b"0".to_vec()), Reply::Array(Vec::new())])
 }
 
 fn random_below(upper: u64) -> Result<u64> {
@@ -117,21 +109,6 @@ fn sample_count_limit(count: u64) -> Result<usize> {
     return Err(RANGE_OUT_OF_RANGE);
   }
   Ok(take)
-}
-
-fn advance_page_cursor(batch: &KvBatch, end: &[u8]) -> Result<Option<Vec<u8>>> {
-  let last = batch
-    .iter()
-    .last()
-    .map(|(raw_key, _)| raw_key)
-    .ok_or(Failure::Storage)?;
-  // Append 0x00 so prefix-overlapping members (e.g. `a`, `a\0`, `a\xff`) are never skipped.
-  let mut next = last.to_vec();
-  next.push(0);
-  if !end.is_empty() && next.as_slice() >= end {
-    return Ok(None);
-  }
-  Ok(Some(next))
 }
 
 fn parse_zmpop<'a, 'b>(args: &'a [CmdArg<'b>]) -> Result<ZmpopSpec<'a, 'b>> {
@@ -196,7 +173,7 @@ fn parse_zscan_opts<'a>(args: &'a [CmdArg<'_>]) -> Result<ZscanOpts<'a>> {
   if args.len() < 2 {
     return Err(SYNTAX);
   }
-  let cursor = number::<u64>(args[1].as_bytes()).map_err(|_| INVALID_CURSOR)?;
+  let after = decode_key_cursor(args[1].as_bytes())?;
   let mut pattern = None;
   let mut count = DEFAULT_SCAN_COUNT;
   let mut noscores = false;
@@ -219,7 +196,7 @@ fn parse_zscan_opts<'a>(args: &'a [CmdArg<'_>]) -> Result<ZscanOpts<'a>> {
     }
   }
   Ok(ZscanOpts {
-    cursor,
+    after,
     pattern,
     count,
     noscores,
@@ -291,7 +268,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
     }
     // Validate increment before forwarding so flag-like tokens (e.g. `NX`)
     // report an invalid float instead of a `ZADD` syntax error.
-    let _ = float(args[1].as_bytes())?;
+    float(args[1].as_bytes())?;
     let head = self.load_instance_head(&k, TAG_ZSET).await?;
     let forwarded = [
       CmdArg::Borrowed(args[0].as_bytes()),
@@ -346,7 +323,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
       head.len = head.len.checked_sub(1).ok_or(Failure::Storage)?;
     }
     if head.len == 0 {
-      self.delete(k)?;
+      self.delete_main_key(k, head.expiry)?;
     } else {
       self.put_instance_head(k, TAG_ZSET, head)?;
     }
@@ -537,22 +514,20 @@ impl<'a, K: KvStore> Batch<'a, K> {
     };
     let prefix = instance_subkey_prefix(k, ZSET_MEMBER_TAG, head.instance);
     let end = prefix_end(&prefix);
-    let skip = usize::try_from(opts.cursor).unwrap_or(usize::MAX);
+    let mut cursor = seek_start(&prefix, opts.after);
+    if !end.is_empty() && cursor >= end {
+      return Ok(empty_scan_reply());
+    }
     let page_limit = opts.count.min(MAX_SCAN_WORK);
-    let mut cursor = prefix.clone();
-    let mut seen = 0_usize;
     let mut scanned = 0_usize;
     let mut total_work = 0_usize;
+    let mut last_suffix: Option<Vec<u8>> = None;
     let mut out = Vec::new();
     let mut batch = KvBatch::new();
     let mut exhausted = false;
     while scanned < page_limit && total_work < MAX_SCAN_WORK {
       let work_left = MAX_SCAN_WORK - total_work;
-      let take = if seen < skip {
-        (skip - seen).min(work_left).min(SCAN_PAGE_SIZE)
-      } else {
-        (page_limit - scanned).min(work_left).min(SCAN_PAGE_SIZE)
-      };
+      let take = (page_limit - scanned).min(work_left).min(SCAN_PAGE_SIZE);
       let status = self
         .txn
         .scan_into(
@@ -567,15 +542,11 @@ impl<'a, K: KvStore> Batch<'a, K> {
       }
       for (raw_key, raw_val) in batch.iter() {
         total_work += 1;
-        if seen < skip {
-          seen += 1;
-          continue;
-        }
-        seen += 1;
         scanned += 1;
         let member = raw_key
           .strip_prefix(prefix.as_slice())
           .ok_or(Failure::Storage)?;
+        last_suffix = Some(member.to_vec());
         if opts.pattern.is_none_or(|pat| glob_match(pat, member)) {
           out.push(Reply::Bulk(member.to_vec()));
           if !opts.noscores {
@@ -597,21 +568,8 @@ impl<'a, K: KvStore> Batch<'a, K> {
         },
       }
     }
-    // Never return a stalled cursor if `MAX_SCAN_WORK` stopped with zero progress.
-    let next_cursor = if exhausted || scanned == 0 {
-      b"0".to_vec()
-    } else {
-      let mut probe = KvBatch::new();
-      let _ = self
-        .txn
-        .scan_into(&KeyRange::forward(cursor, end, 1), &mut probe, None)
-        .await?;
-      if probe.is_empty() {
-        b"0".to_vec()
-      } else {
-        Buffer::new().format(seen as u64).as_bytes().to_vec()
-      }
-    };
+    let next_cursor =
+      resolve_next_cursor(&self.txn, cursor, end, last_suffix.as_deref(), exhausted).await?;
     Ok(Reply::Array(vec![
       Reply::Bulk(next_cursor),
       Reply::Array(out),

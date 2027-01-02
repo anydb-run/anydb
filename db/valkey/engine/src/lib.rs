@@ -6,6 +6,7 @@ mod meter;
 pub mod pubsub;
 pub mod replica;
 mod reply_len;
+mod ring_queue;
 pub use anydb_valkey_repl::{ReplicaAuth, ReplicaCfg, replica_connect, replicaof_run};
 mod script;
 mod session_exec;

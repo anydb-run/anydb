@@ -80,12 +80,21 @@ pub async fn replicaof_run<A: ReplicaApply>(
   abort: &AbortToken,
 ) -> Result<()> {
   let progress_timeout = cfg.progress_timeout;
+  let max_heartbeat_window = progress_timeout.saturating_mul(5);
   let ack_interval = cfg.ack_interval;
   let mut client = ReplicaClient::new(cfg)?;
   let hello = client.start()?;
   let (mut reader, mut writer) = stream.split();
-  let mut progress_deadline = Instant::now() + progress_timeout;
-  write_all(&mut writer, hello, abort, progress_deadline).await?;
+  let start = Instant::now();
+  let mut heartbeat_deadline = start + progress_timeout;
+  let mut progress_deadline = start + max_heartbeat_window;
+  write_all(
+    &mut writer,
+    hello,
+    abort,
+    heartbeat_deadline.min(progress_deadline),
+  )
+  .await?;
   // One read buffer is allocated for the whole loop and handed back by every
   // `read`, so a long-lived link never reallocates per packet.
   let mut buf = vec![0_u8; READ_BUF_BYTES];
@@ -99,7 +108,8 @@ pub async fn replicaof_run<A: ReplicaApply>(
     let (result, returned) = {
       let mut read_fut = pin!(reader.read(buf));
       loop {
-        let wake_at = next_ack.min(progress_deadline);
+        let active_deadline = heartbeat_deadline.min(progress_deadline);
+        let wake_at = next_ack.min(active_deadline);
         match select(
           select(read_fut.as_mut(), sleep_until(wake_at)),
           abort.aborted(),
@@ -110,7 +120,7 @@ pub async fn replicaof_run<A: ReplicaApply>(
           Either::Left(Either::Left((result, returned))) => break (result, returned),
           Either::Left(Either::Right(())) => {
             let now = Instant::now();
-            if now >= progress_deadline {
+            if now >= active_deadline {
               return Err(Error::Link("replica link made no progress"));
             }
             if now >= next_ack {
@@ -120,7 +130,7 @@ pub async fn replicaof_run<A: ReplicaApply>(
                 if offset > client.offset() {
                   return Err(Error::Corrupt);
                 }
-                write_all(&mut writer, ack_command(offset)?, abort, progress_deadline).await?;
+                write_all(&mut writer, ack_command(offset)?, abort, active_deadline).await?;
                 // A scheduled ACK may carry an older committed offset while a
                 // transaction is pending, so keep any requested ACK pending.
               }
@@ -136,14 +146,21 @@ pub async fn replicaof_run<A: ReplicaApply>(
     if cnt == 0 {
       return Err(Error::Link("replica link closed by the primary"));
     }
-    progress_deadline = Instant::now() + progress_timeout;
-    let mut actions = client.feed(&buf[..cnt])?;
+    let (mut actions, real_progress) = client.feed_tracked(&buf[..cnt])?;
+    let now = Instant::now();
+    heartbeat_deadline = now + progress_timeout;
+    if real_progress {
+      progress_deadline = now + max_heartbeat_window;
+    } else if now >= progress_deadline {
+      return Err(Error::Link("replica link made no progress"));
+    }
+    let active_deadline = heartbeat_deadline.min(progress_deadline);
     if client.state() != ReplicaState::Stream && client.state() != ReplicaState::Snapshot {
       for action in actions {
         let ReplicaAction::Send(bytes) = action else {
           return Err(Error::Corrupt);
         };
-        write_all(&mut writer, bytes, abort, progress_deadline).await?;
+        write_all(&mut writer, bytes, abort, active_deadline).await?;
       }
       continue;
     }
@@ -163,7 +180,7 @@ pub async fn replicaof_run<A: ReplicaApply>(
         return Err(Error::Corrupt);
       }
       if ack_due {
-        write_all(&mut writer, ack_command(offset)?, abort, progress_deadline).await?;
+        write_all(&mut writer, ack_command(offset)?, abort, active_deadline).await?;
         next_ack = Instant::now() + ack_interval;
         ack_due = false;
       }

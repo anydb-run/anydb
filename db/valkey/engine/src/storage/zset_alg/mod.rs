@@ -193,7 +193,7 @@ async fn finish_empty<K: KvStore>(
         None => batch.txn.get(&dest_key, None).await?.is_some(),
       };
       if should_delete {
-        batch.delete(dest_key)?;
+        batch.delete_existing_main_key(dest_key).await?;
       }
       Ok(Reply::Integer(0))
     }
@@ -216,6 +216,7 @@ async fn finish_entries<K: KvStore>(
     )),
     OutputKind::Store { dest } => {
       let dest_key = key(batch.head, dest);
+      batch.clear_existing_expire_index(&dest_key).await?;
       let instance = fresh_instance_excluding(batch, &loaded.unique)?;
       let len = u64::try_from(entries.len()).map_err(|_| Failure::Storage)?;
       for (member, score) in &entries {

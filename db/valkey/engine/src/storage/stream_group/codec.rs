@@ -6,14 +6,16 @@
 //! Consumer and PEL subkeys are additionally scoped to a random 128-bit
 //! `group_id` so `XGROUP DESTROY` isolates stale records in O(1).
 
-use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_repl::StreamId;
 use itoa::Buffer;
 
+pub(in crate::storage) use super::super::stream::StreamHead as StreamMeta;
+pub(super) use super::super::stream::{
+  ZERO_ID, decode_entry_reply, decode_id_wire, decode_subkey_id, entry_subkey, format_id, next_id,
+  parse_exact_id, parse_range_bound,
+};
 use super::super::{Failure, INSTANCE_ID_LEN, Result, instance_subkey_prefix};
 
-/// Fixed stream header body width matching `storage/stream/codec.rs`.
-pub(super) const STREAM_HEAD_LEN: usize = 80;
 /// Fixed group metadata body width: 16-byte group id + 16-byte last id + flag + 3x8-byte counters.
 pub(in crate::storage) const GROUP_META_LEN: usize = 57;
 /// Fixed consumer metadata body width: seen_time + active_time + pel_len.
@@ -30,13 +32,6 @@ pub(in crate::storage) const STREAM_PEL_TAG: u8 = b'L';
 /// Subkey domain tag for per-consumer PEL index (`[key, b'O', instance, group_id, len_be4, consumer, id_wire]`).
 pub(in crate::storage) const STREAM_CPEL_TAG: u8 = b'O';
 
-/// Minimum possible stream entry identifier (`0-0`).
-pub(super) const ZERO_ID: StreamId = StreamId::new(0, 0);
-/// Maximum possible stream entry identifier (`u64::MAX-u64::MAX`).
-pub(super) const MAX_ID: StreamId = StreamId::new(u64::MAX, u64::MAX);
-
-pub(super) const INVALID_ID: Failure =
-  Failure::Command("ERR Invalid stream ID specified as stream command argument");
 pub(super) const NO_SUCH_KEY: Failure = Failure::Command("ERR no such key");
 pub(super) const NO_GROUP: Failure =
   Failure::Command("NOGROUP No such key or consumer group in stream");
@@ -45,67 +40,6 @@ pub(super) const BUSY_GROUP: Failure =
 pub(super) const CREATE_REQUIRES_KEY: Failure = Failure::Command(
   "ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically.",
 );
-
-/// Mirror of `storage/stream/codec.rs::StreamHead` (exact 80-byte layout).
-#[derive(Clone, Copy)]
-pub(super) struct StreamMeta {
-  pub(super) expiry: u64,
-  pub(super) instance: u128,
-  pub(super) len: u64,
-  pub(super) last_id: StreamId,
-  pub(super) first_id: StreamId,
-  pub(super) max_deleted_id: StreamId,
-  pub(super) entries_added: u64,
-}
-
-impl StreamMeta {
-  /// Builds an empty persistent stream metadata header with a fresh instance id.
-  pub(super) const fn new(expiry: u64, instance: u128) -> Self {
-    Self {
-      expiry,
-      instance,
-      len: 0,
-      last_id: ZERO_ID,
-      first_id: ZERO_ID,
-      max_deleted_id: ZERO_ID,
-      entries_added: 0,
-    }
-  }
-
-  /// Encodes the fixed-size 80-byte stream metadata body.
-  pub(super) fn encode(&self) -> [u8; STREAM_HEAD_LEN] {
-    let mut out = [0_u8; STREAM_HEAD_LEN];
-    out[..16].copy_from_slice(&self.instance.to_le_bytes());
-    out[16..24].copy_from_slice(&self.len.to_le_bytes());
-    out[24..40].copy_from_slice(&self.last_id.to_wire());
-    out[40..56].copy_from_slice(&self.first_id.to_wire());
-    out[56..72].copy_from_slice(&self.max_deleted_id.to_wire());
-    out[72..80].copy_from_slice(&self.entries_added.to_le_bytes());
-    out
-  }
-
-  /// Decodes the fixed-size 80-byte stream metadata body with an outer expiry.
-  pub(super) fn decode(expiry: u64, body: &[u8]) -> Result<Self> {
-    if body.len() != STREAM_HEAD_LEN {
-      return Err(Failure::Storage);
-    }
-    let instance = read_u128_le(body, 0)?;
-    let len = read_u64_le(body, 16)?;
-    let last_id = decode_id_wire(&body[24..40])?;
-    let first_id = decode_id_wire(&body[40..56])?;
-    let max_deleted_id = decode_id_wire(&body[56..72])?;
-    let entries_added = read_u64_le(body, 72)?;
-    Ok(Self {
-      expiry,
-      instance,
-      len,
-      last_id,
-      first_id,
-      max_deleted_id,
-      entries_added,
-    })
-  }
-}
 
 /// Persistent metadata for one consumer group.
 #[derive(Clone, Copy)]
@@ -147,9 +81,9 @@ impl GroupMeta {
     let last_id = decode_id_wire(&raw[16..32])?;
     let flag = *raw.get(32).ok_or(Failure::Storage)?;
     let er_val = read_u64_le(raw, 33)?;
-    let entries_read = match flag {
-      0 => None,
-      1 => Some(er_val),
+    let entries_read = match (flag, er_val) {
+      (0, 0) => None,
+      (1, val) => Some(val),
       _ => return Err(Failure::Storage),
     };
     let pel_len = read_u64_le(raw, 41)?;
@@ -267,14 +201,6 @@ fn read_u128_le(raw: &[u8], offset: usize) -> Result<u128> {
   Ok(u128::from_le_bytes(bytes))
 }
 
-/// Builds the full subkey for one stream entry id under `entry_base`.
-pub(super) fn entry_subkey(entry_base: &[u8], id: StreamId) -> Vec<u8> {
-  let mut out = Vec::with_capacity(entry_base.len() + 16);
-  out.extend_from_slice(entry_base);
-  out.extend_from_slice(&id.to_wire());
-  out
-}
-
 /// Builds the prefix covering all group metadata records of one stream instance.
 pub(in crate::storage) fn group_prefix(k: &[u8], instance: u128) -> Vec<u8> {
   instance_subkey_prefix(k, STREAM_GROUP_TAG, instance)
@@ -287,7 +213,7 @@ pub(in crate::storage) fn group_subkey(k: &[u8], instance: u128, group: &[u8]) -
   out
 }
 
-fn scoped_group_prefix(k: &[u8], tag: u8, instance: u128, group_id: u128) -> Vec<u8> {
+pub(super) fn scoped_group_prefix(k: &[u8], tag: u8, instance: u128, group_id: u128) -> Vec<u8> {
   let mut out = Vec::with_capacity(k.len() + 1 + INSTANCE_ID_LEN + INSTANCE_ID_LEN);
   out.extend_from_slice(k);
   out.push(tag);
@@ -343,81 +269,10 @@ pub(in crate::storage) fn cpel_subkey(cpel_base: &[u8], id: StreamId) -> Vec<u8>
   entry_subkey(cpel_base, id)
 }
 
-/// Decodes a 16-byte big-endian wire identifier into a [`StreamId`].
-pub(super) fn decode_id_wire(raw: &[u8]) -> Result<StreamId> {
-  if raw.len() != 16 {
-    return Err(Failure::Storage);
-  }
-  let ms = u64::from_be_bytes(raw[..8].try_into().map_err(|_| Failure::Storage)?);
-  let seq = u64::from_be_bytes(raw[8..16].try_into().map_err(|_| Failure::Storage)?);
-  Ok(StreamId::new(ms, seq))
-}
-
-/// Extracts the [`StreamId`] suffix from a full subkey under `base`.
-pub(super) fn decode_subkey_id(base: &[u8], full_key: &[u8]) -> Result<StreamId> {
-  let rest = full_key.strip_prefix(base).ok_or(Failure::Storage)?;
-  decode_id_wire(rest)
-}
-
-/// Formats a stream identifier as canonical ASCII `<ms>-<seq>`.
-pub(super) fn format_id(id: StreamId) -> Vec<u8> {
-  let mut ms_buf = Buffer::new();
-  let mut seq_buf = Buffer::new();
-  let ms = ms_buf.format(id.ms).as_bytes();
-  let seq = seq_buf.format(id.seq).as_bytes();
-  let mut out = Vec::with_capacity(ms.len() + 1 + seq.len());
-  out.extend_from_slice(ms);
-  out.push(b'-');
-  out.extend_from_slice(seq);
-  out
-}
-
 /// Formats an unsigned integer as canonical ASCII decimal bytes.
 pub(super) fn format_u64(val: u64) -> Vec<u8> {
   let mut buf = Buffer::new();
   buf.format(val).as_bytes().to_vec()
-}
-
-/// Returns the smallest stream id strictly greater than `id`, if one exists.
-pub(super) const fn next_id(id: StreamId) -> Option<StreamId> {
-  if id.seq < u64::MAX {
-    Some(StreamId::new(id.ms, id.seq + 1))
-  } else if id.ms < u64::MAX {
-    Some(StreamId::new(id.ms + 1, 0))
-  } else {
-    None
-  }
-}
-
-/// Returns the largest stream id strictly smaller than `id`, if one exists.
-pub(super) const fn prev_id(id: StreamId) -> Option<StreamId> {
-  if id.seq > 0 {
-    Some(StreamId::new(id.ms, id.seq - 1))
-  } else if id.ms > 0 {
-    Some(StreamId::new(id.ms - 1, u64::MAX))
-  } else {
-    None
-  }
-}
-
-fn parse_u64_strict(raw: &[u8]) -> Result<u64> {
-  if raw.is_empty() || matches!(raw, [b'0', _, ..]) || !raw.iter().all(u8::is_ascii_digit) {
-    return Err(INVALID_ID);
-  }
-  str::from_utf8(raw)
-    .ok()
-    .and_then(|s| s.parse::<u64>().ok())
-    .ok_or(INVALID_ID)
-}
-
-/// Parses an exact stream id (`<ms>` with default seq 0, or `<ms>-<seq>`).
-pub(super) fn parse_exact_id(raw: &[u8]) -> Result<StreamId> {
-  let Some(pos) = raw.iter().position(|&b| b == b'-') else {
-    return Ok(StreamId::new(parse_u64_strict(raw)?, 0));
-  };
-  let ms = parse_u64_strict(&raw[..pos])?;
-  let seq = parse_u64_strict(&raw[pos + 1..])?;
-  Ok(StreamId::new(ms, seq))
 }
 
 /// Parses a `GROUP CREATE`/`SETID` id argument (`$` or exact `<id>`).
@@ -427,82 +282,6 @@ pub(super) fn parse_group_id(raw: &[u8], stream_last: StreamId) -> Result<Stream
   } else {
     parse_exact_id(raw)
   }
-}
-
-/// Parses a range bound (`-`, `+`, `<id>`, or `(<id>`).
-///
-/// Returns `Ok(None)` when an exclusive bound falls outside `[0-0, MAX_ID]`.
-pub(super) fn parse_range_bound(raw: &[u8], is_end: bool) -> Result<Option<StreamId>> {
-  if raw == b"-" {
-    return Ok(Some(ZERO_ID));
-  }
-  if raw == b"+" {
-    return Ok(Some(MAX_ID));
-  }
-  let (inner, exclude) = match raw.strip_prefix(b"(") {
-    Some(rest) => {
-      if rest.is_empty() || rest == b"-" || rest == b"+" {
-        return Err(INVALID_ID);
-      }
-      (rest, true)
-    }
-    None => (raw, false),
-  };
-  let id = match inner.iter().position(|&b| b == b'-') {
-    None => {
-      let ms = parse_u64_strict(inner)?;
-      let seq = if is_end && !exclude { u64::MAX } else { 0 };
-      StreamId::new(ms, seq)
-    }
-    Some(pos) => {
-      let ms = parse_u64_strict(&inner[..pos])?;
-      let seq = parse_u64_strict(&inner[pos + 1..])?;
-      StreamId::new(ms, seq)
-    }
-  };
-  if exclude {
-    Ok(if is_end { prev_id(id) } else { next_id(id) })
-  } else {
-    Ok(Some(id))
-  }
-}
-
-fn read_chunk<'a>(raw: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
-  let len_end = pos.checked_add(4).ok_or(Failure::Storage)?;
-  let len_bytes: [u8; 4] = raw
-    .get(*pos..len_end)
-    .ok_or(Failure::Storage)?
-    .try_into()
-    .map_err(|_| Failure::Storage)?;
-  let len = usize::try_from(u32::from_le_bytes(len_bytes)).map_err(|_| Failure::Storage)?;
-  let end = len_end.checked_add(len).ok_or(Failure::Storage)?;
-  let slice = raw.get(len_end..end).ok_or(Failure::Storage)?;
-  *pos = end;
-  Ok(slice)
-}
-
-/// Decodes one stored entry blob into the RESP pair `[id, [field, value, ...]]`.
-pub(super) fn decode_entry_reply(id: StreamId, raw: &[u8]) -> Result<Reply> {
-  if raw.len() < 4 {
-    return Err(Failure::Storage);
-  }
-  let pair_cnt = usize::try_from(u32::from_le_bytes(
-    raw[..4].try_into().map_err(|_| Failure::Storage)?,
-  ))
-  .map_err(|_| Failure::Storage)?;
-  let item_cnt = pair_cnt.checked_mul(2).ok_or(Failure::Storage)?;
-  let mut pos = 4_usize;
-  let mut items = Vec::with_capacity(item_cnt.min(64));
-  for _ in 0..item_cnt {
-    items.push(Reply::Bulk(read_chunk(raw, &mut pos)?.to_vec()));
-  }
-  if pos != raw.len() {
-    return Err(Failure::Storage);
-  }
-  Ok(Reply::Array(vec![
-    Reply::Bulk(format_id(id)),
-    Reply::Array(items),
-  ]))
 }
 
 /// Infers `entries_read` for `XGROUP CREATE` / `SETID` when omitted by the client.

@@ -153,7 +153,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
       .await?;
     let item = popped.pop().ok_or(Failure::Storage)?;
     if src_head.len == 0 {
-      self.delete(src_k)?;
+      self.delete_main_key(src_k, src_head.expiry)?;
     } else {
       self.put_list_head(src_k, &src_head)?;
     }
@@ -282,7 +282,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
       let want = opts.count.min(head.len);
       let popped = self.pop_chunks(&k, &mut head, opts.left, want).await?;
       if head.len == 0 {
-        self.delete(k)?;
+        self.delete_main_key(k, head.expiry)?;
       } else {
         self.put_list_head(k, &head)?;
       }

@@ -5,10 +5,10 @@ use anydb_valkey_repl::{
   RDB_OPCODE_EXPIRETIME, RDB_OPCODE_EXPIRETIME_MS, RDB_OPCODE_IDLE, RDB_OPCODE_MODULE_AUX,
   RDB_OPCODE_RESIZEDB, RDB_OPCODE_SELECTDB, RDB_OPCODE_SLOT_INFO, RDB_TYPE_HASH_2,
   RDB_TYPE_PATH_HASH, RDB_TYPE_SET, RDB_TYPE_SET_INTSET, RDB_TYPE_SET_LISTPACK,
-  RDB_TYPE_STREAM_LISTPACKS_3, RDB_TYPE_STRING, RDB_TYPE_ZSET_2, RdbVersion, SnapshotEntry,
-  SnapshotValue, StreamConsumer, StreamGroup, StreamId, StreamListpack, StreamPending,
-  StreamRecord, ZSetItem, crc64, decode_dump_value, decode_snapshot, decode_stream_listpack,
-  encode_dump_value, encode_snapshot, verify_dump_trailer, write_rdb_len,
+  RDB_TYPE_STREAM_LISTPACKS_3, RDB_TYPE_STRING, RDB_TYPE_ZSET_2, RdbVersion, ReplPos,
+  SnapshotEntry, SnapshotValue, StreamConsumer, StreamGroup, StreamId, StreamListpack,
+  StreamPending, StreamRecord, ZSetItem, crc64, decode_dump_value, decode_snapshot,
+  decode_stream_listpack, encode_dump_value, encode_snapshot, verify_dump_trailer, write_rdb_len,
 };
 
 fn rdb_string(raw: &[u8]) -> Vec<u8> {
@@ -423,4 +423,22 @@ fn dump_trailer_rejects_zero_and_foreign_versions_and_validates_body_version() {
     let encoded = encode_dump_value(&val).unwrap();
     assert_eq!(decode_dump_value(&encoded).unwrap(), val);
   }
+}
+
+#[test]
+fn lzf_rejects_non_shrinking_lengths_and_repl_pos_rejects_uppercase_hex() {
+  // Encoded RDB string with RDB_ENCVAL (0xC0 | 3 = LZF): compressed_len == plain_len == 4.
+  let mut body = vec![RDB_OPCODE_SELECTDB, 0, RDB_TYPE_STRING];
+  body.extend_from_slice(&rdb_string(b"k"));
+  body.push(0xC3);
+  write_rdb_len(&mut body, 4);
+  write_rdb_len(&mut body, 4);
+  body.extend_from_slice(&[3, b'a', b'b', b'c']);
+  let raw = framed_with_magic(b"REDIS0012", &body);
+  assert!(matches!(decode_snapshot(&raw), Err(Error::Corrupt)));
+
+  let upper = [b'A'; 40];
+  assert!(matches!(ReplPos::parse(&upper, 0), Err(Error::ReplId)));
+  let lower = [b'a'; 40];
+  assert!(ReplPos::parse(&lower, 0).is_ok());
 }

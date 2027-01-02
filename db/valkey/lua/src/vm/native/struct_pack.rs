@@ -2,11 +2,13 @@
 
 use std::rc::Rc;
 
-use super::{arg, bytes_arg, string_value};
+use super::{arg, bytes_arg, checked_out_len, string_value};
 use crate::{
   Error, Result,
   builtin::Native,
+  host::LuaHost,
   rt::{Key, TableRef, Value},
+  vm::Ctx,
 };
 
 /// `struct` entries installed from this module.
@@ -25,19 +27,23 @@ pub(super) fn install(table: &TableRef) {
 }
 
 /// Dispatches one `struct` builtin.
-pub(super) fn invoke(native: Native, arg_li: &[Value]) -> Result<Option<Vec<Value>>> {
+pub(super) fn invoke<H: LuaHost>(
+  ctx: &mut Ctx<'_, H>,
+  native: Native,
+  arg_li: &[Value],
+) -> Result<Option<Vec<Value>>> {
   let out = match native {
     Native::StructPack => {
       let fmt = bytes_arg(arg_li, 0)?;
       let op_li = parse(&fmt)?;
-      vec![string_value(pack(&op_li, arg_li)?)]
+      vec![string_value(pack(ctx, &op_li, arg_li)?)]
     }
     Native::StructUnpack => {
       let fmt = bytes_arg(arg_li, 0)?;
       let raw = bytes_arg(arg_li, 1)?;
       let start = unpack_start(arg_li.get(2), raw.len())?;
       let op_li = parse(&fmt)?;
-      unpack(&op_li, &raw, start)?
+      unpack(ctx, &op_li, &raw, start)?
     }
     Native::StructSize => {
       let fmt = bytes_arg(arg_li, 0)?;
@@ -89,7 +95,11 @@ fn parse(fmt: &[u8]) -> Result<Vec<Op>> {
       b'=' => endian = Endian::Little,
       b'!' => {
         let (value, next) = number(fmt, at);
-        align = value.map_or(8, |raw| raw.max(1));
+        align = match value {
+          None => 8,
+          Some(0) => return Err(Error::Runtime("invalid alignment")),
+          Some(raw) => raw,
+        };
         at = next;
       }
       b'x' => op_li.push(Op {
@@ -106,7 +116,11 @@ fn parse(fmt: &[u8]) -> Result<Vec<Op>> {
       b'i' | b'I' => {
         let (value, next) = number(fmt, at);
         at = next;
-        let size = value.unwrap_or(4).clamp(1, 8) as u8;
+        let size = match value {
+          None => 4,
+          Some(raw @ 1..=8) => raw as u8,
+          Some(_) => return Err(Error::Runtime("invalid integral size")),
+        };
         int_op(&mut op_li, size, ch == b'i', endian, align);
       }
       b'f' => float_op(&mut op_li, 4, endian, align),
@@ -201,14 +215,21 @@ fn align_to(offset: usize, align: usize) -> usize {
   }
 }
 
-fn pack(op_li: &[Op], arg_li: &[Value]) -> Result<Vec<u8>> {
+fn pack<H: LuaHost>(ctx: &mut Ctx<'_, H>, op_li: &[Op], arg_li: &[Value]) -> Result<Vec<u8>> {
   let mut out = Vec::new();
   let mut arg_idx = 1usize;
   for op in op_li {
-    out.resize(align_to(out.len(), align_step(op)), 0);
+    ctx.charge()?;
+    let aligned = align_to(out.len(), align_step(op));
+    checked_out_len(aligned, 0)?;
+    out.resize(aligned, 0);
     match op.kind {
-      Kind::Pad => out.push(0),
+      Kind::Pad => {
+        checked_out_len(out.len(), 1)?;
+        out.push(0);
+      }
       Kind::Int { size, signed } => {
+        checked_out_len(out.len(), usize::from(size))?;
         let raw = arg(arg_li, arg_idx)
           .to_number()
           .ok_or(Error::Runtime("number expected"))?;
@@ -217,6 +238,7 @@ fn pack(op_li: &[Op], arg_li: &[Value]) -> Result<Vec<u8>> {
         write_int(&mut out, value as u64, size, op.endian, signed);
       }
       Kind::Float(size) => {
+        checked_out_len(out.len(), usize::from(size))?;
         let raw = arg(arg_li, arg_idx)
           .to_number()
           .ok_or(Error::Runtime("number expected"))?;
@@ -237,6 +259,7 @@ fn pack(op_li: &[Op], arg_li: &[Value]) -> Result<Vec<u8>> {
           .to_bytes()
           .ok_or(Error::Runtime("string expected"))?;
         arg_idx += 1;
+        checked_out_len(out.len(), raw.len().saturating_add(1))?;
         out.extend_from_slice(&raw);
         out.push(0);
       }
@@ -245,13 +268,14 @@ fn pack(op_li: &[Op], arg_li: &[Value]) -> Result<Vec<u8>> {
           .to_bytes()
           .ok_or(Error::Runtime("string expected"))?;
         arg_idx += 1;
-        write_fixed(&mut out, &raw, len);
+        write_fixed(&mut out, &raw, len)?;
       }
       Kind::Prefix => {
         let raw = arg(arg_li, arg_idx)
           .to_bytes()
           .ok_or(Error::Runtime("string expected"))?;
         arg_idx += 1;
+        checked_out_len(out.len(), raw.len())?;
         out.extend_from_slice(&raw);
       }
     }
@@ -259,10 +283,12 @@ fn pack(op_li: &[Op], arg_li: &[Value]) -> Result<Vec<u8>> {
   Ok(out)
 }
 
-fn write_fixed(out: &mut Vec<u8>, raw: &[u8], len: usize) {
+fn write_fixed(out: &mut Vec<u8>, raw: &[u8], len: usize) -> Result<()> {
+  let aligned = checked_out_len(out.len(), len)?;
   let take = raw.len().min(len);
   out.extend_from_slice(raw.get(..take).unwrap_or(&[]));
-  out.resize(out.len() + len - take, 0);
+  out.resize(aligned, 0);
+  Ok(())
 }
 
 fn write_int(out: &mut Vec<u8>, value: u64, size: u8, endian: Endian, _signed: bool) {
@@ -300,14 +326,21 @@ fn unpack_start(pos_arg: Option<&Value>, len: usize) -> Result<usize> {
   Ok(start)
 }
 
-fn unpack(op_li: &[Op], raw: &[u8], start: usize) -> Result<Vec<Value>> {
+fn unpack<H: LuaHost>(
+  ctx: &mut Ctx<'_, H>,
+  op_li: &[Op],
+  raw: &[u8],
+  start: usize,
+) -> Result<Vec<Value>> {
   let mut out = Vec::new();
   let mut at = start;
   let mut last_len: Option<u64> = None;
   for op in op_li {
+    ctx.charge()?;
     at = align_to(at, align_step(op));
     match op.kind {
       Kind::Pad => {
+        last_len = None;
         if at >= raw.len() {
           return Err(Error::Runtime("truncated struct data"));
         }
@@ -332,11 +365,13 @@ fn unpack(op_li: &[Op], raw: &[u8], start: usize) -> Result<Vec<Value>> {
         }));
       }
       Kind::Float(size) => {
+        last_len = None;
         let value = read_float(raw, at, size, op.endian)?;
         at += usize::from(size);
         out.push(Value::Number(value));
       }
       Kind::CStr => {
+        last_len = None;
         let rest = raw
           .get(at..)
           .ok_or(Error::Runtime("truncated struct data"))?;
@@ -348,6 +383,7 @@ fn unpack(op_li: &[Op], raw: &[u8], start: usize) -> Result<Vec<Value>> {
         at += len + 1;
       }
       Kind::Fixed(len) => {
+        last_len = None;
         let end = at
           .checked_add(len)
           .ok_or(Error::Runtime("truncated struct data"))?;
@@ -358,8 +394,12 @@ fn unpack(op_li: &[Op], raw: &[u8], start: usize) -> Result<Vec<Value>> {
         at = end;
       }
       Kind::Prefix => {
-        let len = usize::try_from(last_len.unwrap_or(0))
-          .map_err(|_| Error::Runtime("truncated struct data"))?;
+        let Some(raw_len) = last_len.take() else {
+          return Err(Error::Runtime(
+            "c0 requires an immediately preceding integer",
+          ));
+        };
+        let len = usize::try_from(raw_len).map_err(|_| Error::Runtime("truncated struct data"))?;
         let end = at
           .checked_add(len)
           .ok_or(Error::Runtime("truncated struct data"))?;
