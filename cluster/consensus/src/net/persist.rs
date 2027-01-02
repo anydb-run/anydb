@@ -12,6 +12,7 @@ use hio_exec::{Deadline, Either, select, timeout_at};
 use hio_rpc::RpcConn;
 use hio_sync::{Notify, Semaphore};
 use hio_trait::UdpDriver;
+use ihash::HashMap;
 use quepaxa_io::{ConsensusErr, Envelope, PersistId, PersistMode, PersistRecord, Slot};
 
 use super::NodeInner;
@@ -97,14 +98,67 @@ impl PersistWaiter {
   }
 }
 
+pub(super) struct UnpersistedSlotsGuard {
+  map: Rc<RefCell<HashMap<Slot, usize>>>,
+  slots: Vec<Slot>,
+}
+
+impl UnpersistedSlotsGuard {
+  pub(super) fn track(
+    map: &Rc<RefCell<HashMap<Slot, usize>>>,
+    records: &[PersistRecord],
+  ) -> Option<Self> {
+    let mut slots = Vec::new();
+    for rec in records {
+      if let PersistRecord::Register { slot, .. } | PersistRecord::Decided { slot, .. } = rec
+        && !slots.contains(slot)
+      {
+        slots.push(*slot);
+      }
+    }
+    if slots.is_empty() {
+      return None;
+    }
+    {
+      let mut guard = map.borrow_mut();
+      for &slot in &slots {
+        *guard.entry(slot).or_insert(0) += 1;
+      }
+    }
+    Some(Self {
+      map: Rc::clone(map),
+      slots,
+    })
+  }
+}
+
+impl Drop for UnpersistedSlotsGuard {
+  fn drop(&mut self) {
+    if self.slots.is_empty() {
+      return;
+    }
+    let mut map = self.map.borrow_mut();
+    for slot in self.slots.drain(..) {
+      if let Some(cnt) = map.get_mut(&slot) {
+        if *cnt <= 1 {
+          map.remove(&slot);
+        } else {
+          *cnt -= 1;
+        }
+      }
+    }
+  }
+}
+
 pub(super) struct PersistJob<L: DurableLog> {
-  pub(super) id: PersistId,
+  pub(super) id: Option<PersistId>,
   pub(super) mode: PersistMode,
   pub(super) records: Vec<PersistRecord>,
   pub(super) then: Vec<Envelope>,
   pub(super) spool_reader: Option<<L::Spool as SnapSpoolStore>::Reader>,
   pub(super) waiter: PersistWaiter,
   pub(super) permit: PersistPermit,
+  pub(super) slots_guard: Option<UnpersistedSlotsGuard>,
 }
 
 pub(super) enum PersistWork<L: DurableLog> {
@@ -133,11 +187,12 @@ impl<L: DurableLog> PersistQueue<L> {
 const MAX_PERSIST_BATCH: usize = 64;
 
 struct InFlightSlot<L: DurableLog> {
-  id: PersistId,
+  id: Option<PersistId>,
   then: Vec<Envelope>,
   spool_reader: Option<<L::Spool as SnapSpoolStore>::Reader>,
   waiter: Option<PersistWaiter>,
   permit: Option<PersistPermit>,
+  slots_guard: Option<UnpersistedSlotsGuard>,
 }
 
 struct BatchInFlightGuard<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> {
@@ -163,6 +218,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static>
         spool_reader: job.spool_reader,
         waiter: Some(job.waiter),
         permit: Some(job.permit),
+        slots_guard: job.slots_guard,
       });
     }
     (Self { inner, slots }, mode, records_li)
@@ -172,6 +228,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static>
     self.inner.persist_in_flight.set(0);
     for slot in &mut self.slots {
       drop(slot.spool_reader.take());
+      drop(slot.slots_guard.take());
       if let Some(w) = slot.waiter.take() {
         w.finish(res.clone());
       }
@@ -188,6 +245,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Drop
     self.inner.persist_in_flight.set(0);
     for slot in &mut self.slots {
       drop(slot.spool_reader.take());
+      drop(slot.slots_guard.take());
       if let Some(w) = slot.waiter.take() {
         w.finish(Err(DriverErr::Closed));
       }
@@ -198,6 +256,76 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Drop
 }
 
 impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> NodeInner<D, L, C> {
+  pub(super) fn has_unpersisted_slot(&self, slot: Slot) -> bool {
+    self.unpersisted_slots.borrow().contains_key(&slot)
+  }
+
+  pub(super) fn enqueue_persist_job(
+    &self,
+    id: Option<PersistId>,
+    mode: PersistMode,
+    records: Vec<PersistRecord>,
+    then: Vec<Envelope>,
+    spool_reader: Option<<L::Spool as SnapSpoolStore>::Reader>,
+    permit: Option<PersistPermit>,
+  ) -> Result<PersistWaiter, PersistWaiter> {
+    let waiter = PersistWaiter::new(&self.pending_persist_waiters);
+    let mut pq = self.persist_queue.borrow_mut();
+    if let Some(err) = &pq.failed {
+      drop(permit);
+      drop(spool_reader);
+      waiter.finish(Err(err.clone()));
+      return Ok(waiter);
+    }
+    if self.closed.get() {
+      drop(permit);
+      drop(spool_reader);
+      waiter.finish(Err(DriverErr::Closed));
+      return Ok(waiter);
+    }
+    let Some(job_permit) = permit else {
+      drop(spool_reader);
+      drop(pq);
+      let err = DriverErr::InvalidState("missing persist permit".into());
+      waiter.finish(Err(err.clone()));
+      self.fence_and_notify(err);
+      return Err(waiter);
+    };
+    let slots_guard = UnpersistedSlotsGuard::track(&self.unpersisted_slots, &records);
+    pq.queue.push_back(PersistJob {
+      id,
+      mode,
+      records,
+      then,
+      spool_reader,
+      waiter: waiter.clone(),
+      permit: job_permit,
+      slots_guard,
+    });
+    let cur = pq.queue.len() + self.persist_in_flight.get();
+    drop(pq);
+    self.persist_notify.notify_one();
+    self.update_stats(|s| {
+      if cur > s.peak_pending_persist {
+        s.peak_pending_persist = cur;
+      }
+    });
+    Ok(waiter)
+  }
+
+  pub(super) fn enqueue_persist_barrier(&self, permit: PersistPermit) -> PersistWaiter {
+    match self.enqueue_persist_job(
+      None,
+      PersistMode::Append,
+      Vec::new(),
+      Vec::new(),
+      None,
+      Some(permit),
+    ) {
+      Ok(w) | Err(w) => w,
+    }
+  }
+
   pub(super) fn schedule_prune_snapshots(&self) {
     if self.closed.get() {
       return;
@@ -455,7 +583,9 @@ pub(super) async fn persist_loop<
     }
     let res = match mode {
       PersistMode::Append => {
-        if records_li.len() == 1 {
+        if records_li.iter().all(Vec::is_empty) {
+          Ok(())
+        } else if records_li.len() == 1 {
           log.append_batch(&records_li[0]).await
         } else {
           let total: usize = records_li.iter().map(Vec::len).sum();
@@ -569,7 +699,7 @@ pub(super) async fn persist_loop<
           if let Some(p) = guard.slots[idx].permit.take() {
             permits.push(p);
           }
-          let follow_res = {
+          let follow_res = if let Some(id) = guard.slots[idx].id {
             let mut rep = inner.replica.borrow_mut();
             if rep.is_fenced() {
               Err(ConsensusErr::Fenced)
@@ -585,6 +715,10 @@ pub(super) async fn persist_loop<
                 true
               })
             }
+          } else if inner.replica.borrow().is_fenced() {
+            Err(ConsensusErr::Fenced)
+          } else {
+            Ok(Vec::new())
           };
           inner
             .persist_in_flight
@@ -597,6 +731,7 @@ pub(super) async fn persist_loop<
                 guard.finish_all(Err(DriverErr::Consensus(ConsensusErr::Fenced)));
                 break 'persist;
               }
+              drop(guard.slots[idx].slots_guard.take());
               if let Some(w) = guard.slots[idx].waiter.take() {
                 w.finish(Ok(()));
               }

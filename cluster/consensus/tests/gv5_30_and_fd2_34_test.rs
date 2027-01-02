@@ -2,6 +2,7 @@
 
 mod support;
 
+use core::slice;
 use std::{cell::Cell, fs, rc::Rc};
 
 use anydb_cluster_consensus::{
@@ -155,12 +156,12 @@ async fn fd2_34_wal_data_id_dedup_within_batch_and_across_frames_and_reboot() {
     .unwrap();
   assert!(log.load().await.unwrap().is_empty());
 
-  log.append_batch(&[rec_reg.clone()]).await.unwrap();
+  log.append_batch(slice::from_ref(&rec_reg)).await.unwrap();
   let after_frame0_len = fs::metadata(dir.join("wal.log")).unwrap().len();
   assert!(after_frame0_len > 4096);
 
   // Frame 1 persists Decided(p1) referencing p1's DataId from frame 0 -> tiny <200 B delta.
-  log.append_batch(&[rec_dec.clone()]).await.unwrap();
+  log.append_batch(slice::from_ref(&rec_dec)).await.unwrap();
   let after_frame1_len = fs::metadata(dir.join("wal.log")).unwrap().len();
   let frame1_delta = after_frame1_len - after_frame0_len;
   assert!(

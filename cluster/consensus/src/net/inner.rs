@@ -22,7 +22,7 @@ use hio_sync::{AbortSource, Notify, Semaphore};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashSet};
 use memento_hash::NodeId;
-use quepaxa_io::{Action, ConsensusErr, Envelope, Msg, PersistMode, Replica};
+use quepaxa_io::{Action, ConsensusErr, Envelope, Msg, PersistMode, Replica, Slot};
 
 use super::{
   burst::peer_sender_loop,
@@ -31,7 +31,7 @@ use super::{
   handler::WitnessStreamExtHandler,
   outbox::OutItem,
   peer::PeerLink,
-  persist::{PersistJob, PersistPermit, PersistQueue, PersistWaiter},
+  persist::{PersistPermit, PersistQueue, PersistWaiter},
   snap_pull::{SnapFailScope, SnapPullReg},
   witness_server::WitnessTransportOps,
 };
@@ -90,6 +90,7 @@ pub(super) struct NodeInner<D: UdpDriver, L: DurableLog, C: RpcConn = PlainConn<
   pub(super) active_snap_readers: RefCell<HashMap<u64, usize>>,
   pub(super) stream_ext_handler: StreamExtHandlerSlot<C::Stream>,
   pub(super) persist_queue: RefCell<PersistQueue<L>>,
+  pub(super) unpersisted_slots: Rc<RefCell<HashMap<Slot, usize>>>,
   pub(super) persist_notify: Notify,
   pub(super) persist_sem: Rc<Semaphore>,
   pub(super) persist_in_flight: Cell<usize>,
@@ -528,42 +529,11 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
           let job_permit = permit_iter
             .next()
             .or_else(|| self.try_acquire_persist_permit());
-          let waiter = PersistWaiter::new(&self.pending_persist_waiters);
-          let mut pq = self.persist_queue.borrow_mut();
-          if let Some(err) = &pq.failed {
-            drop(job_permit);
-            drop(job_spool);
-            waiter.finish(Err(err.clone()));
-          } else if self.closed.get() {
-            drop(job_permit);
-            drop(job_spool);
-            waiter.finish(Err(DriverErr::Closed));
-          } else if let Some(job_permit) = job_permit {
-            pq.queue.push_back(PersistJob {
-              id,
-              mode,
-              records,
-              then,
-              spool_reader: job_spool,
-              waiter: waiter.clone(),
-              permit: job_permit,
-            });
-            let cur = pq.queue.len() + self.persist_in_flight.get();
-            drop(pq);
-            self.persist_notify.notify_one();
-            self.update_stats(|s| {
-              if cur > s.peak_pending_persist {
-                s.peak_pending_persist = cur;
-              }
-            });
-          } else {
-            drop(job_spool);
-            drop(pq);
-            let err = DriverErr::InvalidState("missing persist permit".into());
-            waiter.finish(Err(err.clone()));
-            self.fence_and_notify(err);
-            return Some(waiter);
-          }
+          let waiter =
+            match self.enqueue_persist_job(Some(id), mode, records, then, job_spool, job_permit) {
+              Ok(w) => w,
+              Err(w) => return Some(w),
+            };
           last_waiter = Some(waiter);
         }
         Action::Send(env) => {

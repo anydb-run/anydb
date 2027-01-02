@@ -200,6 +200,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Witn
       active_snap_readers: RefCell::new(HashMap::new()),
       stream_ext_handler: RefCell::new(None),
       persist_queue: RefCell::new(PersistQueue::new()),
+      unpersisted_slots: Rc::new(RefCell::new(HashMap::new())),
       persist_notify: Notify::new(),
       persist_sem: Rc::new(Semaphore::new(persist_budget)),
       persist_in_flight: Cell::new(0),

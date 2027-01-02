@@ -455,7 +455,7 @@ async fn execute_deliver<D: UdpDriver + 'static, L: DurableLog + 'static, C: Rpc
       Replica::can_defer_reconfig_for_env(&env.msg),
     )
   };
-  let (permit, drive_reconfig) = if !needs_persist {
+  let (mut permit, drive_reconfig) = if !needs_persist {
     (None, false)
   } else if can_defer_reconfig {
     let permit = inner.try_acquire_persist_permit();
@@ -493,42 +493,67 @@ async fn execute_deliver<D: UdpDriver + 'static, L: DurableLog + 'static, C: Rpc
       deduplicated: true,
     });
   }
+  let decided_req = match &env.msg {
+    Msg::Decided { slot, proposal } => Some((*slot, proposal.key)),
+    _ => None,
+  };
   let is_heartbeat = matches!(env.msg, Msg::Heartbeat { .. });
   let mut dedup_key = EnvelopeDedup::pending_key(&env, next_commit);
   let waiter = {
     let actions = inner.replica.borrow_mut().step_env(env, drive_reconfig)?;
-    if dedup_key.is_some() {
-      let mut has_catchup_req = false;
-      let mut has_dropped = false;
-      let mut has_progress = false;
-      for act in &actions {
-        match act {
-          Action::Send(sent) if matches!(sent.msg, Msg::CatchUpReq { .. }) => {
+    let has_persist_act = actions
+      .iter()
+      .any(|act| matches!(act, Action::Persist { .. }));
+    let mut has_catchup_req = false;
+    let mut has_dropped = false;
+    let mut has_progress = false;
+    for act in &actions {
+      match act {
+        Action::Send(sent) if matches!(sent.msg, Msg::CatchUpReq { .. }) => {
+          has_catchup_req = true;
+        }
+        Action::Persist { then, .. } => {
+          has_progress = true;
+          if then.iter().any(|e| matches!(e.msg, Msg::CatchUpReq { .. })) {
             has_catchup_req = true;
           }
-          Action::Persist { then, .. } => {
-            has_progress = true;
-            if then.iter().any(|e| matches!(e.msg, Msg::CatchUpReq { .. })) {
-              has_catchup_req = true;
-            }
-          }
-          Action::Commit { .. } => {
-            has_progress = true;
-          }
-          Action::Dropped { .. } => {
-            has_dropped = true;
-          }
-          _ => {}
         }
+        Action::Commit { .. } => {
+          has_progress = true;
+        }
+        Action::Dropped { .. } => {
+          has_dropped = true;
+        }
+        _ => {}
       }
-      if has_catchup_req || has_dropped || !has_progress {
-        dedup_key = None;
-      }
+    }
+    // Wait behind in-flight persistence when a concurrent `Decided` matches an
+    // already-accepted but not yet durable slot.
+    let needs_barrier = !has_persist_act
+      && !has_catchup_req
+      && !has_dropped
+      && decided_req.is_some_and(|(slot, prop_key)| {
+        let rep = inner.replica.borrow();
+        !rep.is_fenced()
+          && rep.decided_shared(slot).is_some_and(|d| d.key == prop_key)
+          && inner.has_unpersisted_slot(slot)
+      });
+    if needs_barrier {
+      has_progress = true;
+    }
+    if dedup_key.is_some() && (has_catchup_req || has_dropped || !has_progress) {
+      dedup_key = None;
     }
     inner.update_stats(|s| {
       s.recv_envelopes = s.recv_envelopes.saturating_add(1);
     });
-    inner.apply_actions(actions, permit.into_iter().collect())
+    if needs_barrier {
+      let action_waiter = inner.apply_actions(actions, Vec::new());
+      let barrier_waiter = permit.take().map(|p| inner.enqueue_persist_barrier(p));
+      action_waiter.or(barrier_waiter)
+    } else {
+      inner.apply_actions(actions, permit.into_iter().collect())
+    }
   };
   if !is_heartbeat {
     inner.wake_tick();
