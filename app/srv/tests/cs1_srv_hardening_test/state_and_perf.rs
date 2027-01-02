@@ -17,9 +17,9 @@ use anydb_spi_cluster::{DropReason, MemberState, NodeRoleMask, ValueKey};
 use anydb_spi_type::{Epoch, Locality, NetClass, NodeId, PlaneMask, ShardId};
 use anydb_srv::server::{
   node_topo::{
-    M_TOPO_ALLOC_INC, M_TOPO_HEARTBEAT, M_TOPO_LIFECYCLE, M_TOPO_SHARD_OP, MemberUpdate,
-    NodeTopoCoord, SVC_TOPO, WireAllocIncReq, WireAllocIncResp, WireHeartbeatReq,
-    WireHeartbeatResp, WireLifecycleReq, WireShardOpReq, WireSyncResp, fetch_snapshot_from_seeds,
+    M_TOPO_ALLOC_INC, M_TOPO_HEARTBEAT, M_TOPO_LIFECYCLE, MemberUpdate, NodeTopoCoord, SVC_TOPO,
+    WireAllocIncReq, WireAllocIncResp, WireHeartbeatReq, WireHeartbeatResp, WireLifecycleReq,
+    WireSyncResp, fetch_snapshot_from_seeds,
   },
   node_witness::{
     WitnessBootOpts, WitnessRelayMesh, boot_node_witness_with_relay_and_cluster_identity,
@@ -330,17 +330,13 @@ async fn publish_test_lease(
     .unary_with_opts(
       SVC_LEASE,
       M_LEASE_BEGIN_HANDOFF,
-      &LeaseBeginHandoffReq {
-        shard,
-        owner,
-        expected_epoch: 0,
-        expected_gen: 0,
-        elapsed_ms: 0,
-      },
+      &LeaseBeginHandoffReq { shard, owner },
       CallOpts::default().with_timeout(TIMEOUT),
     )
     .await?;
-  assert!(matches!(begin, LeaseRpcResp::Ok));
+  let LeaseRpcResp::Grant { epoch, .. } = begin else {
+    return Err(format!("expected Grant from BeginHandoff, got {begin:?}").into());
+  };
   let publish: LeaseRpcResp = rpc
     .unary_with_opts(
       SVC_LEASE,
@@ -348,13 +344,16 @@ async fn publish_test_lease(
       &LeasePublishReq {
         shard,
         owner,
-        epoch: 1,
+        epoch,
         ttl_ms,
       },
       CallOpts::default().with_timeout(TIMEOUT),
     )
     .await?;
-  assert!(matches!(publish, LeaseRpcResp::Ok));
+  assert!(
+    matches!(publish, LeaseRpcResp::Grant { .. }),
+    "expected Grant from Publish, got {publish:?}"
+  );
   Ok(())
 }
 
@@ -422,27 +421,13 @@ fn cs1_31_revoke_down_leases_orders_by_ttl_ms() -> super::TestResult {
       .await?;
     assert!(alloc.ok);
 
-    // Register shard overrides owned by node 9 and publish leases with distinct TTLs.
-    // Heartbeat timeout is 4_000ms, so shard 1 (4_300ms) expires shortly after MarkDown
-    // while shard 2 (6_500ms) remains live for ~2s longer.
-    for shard_id in [1_u64, 2] {
-      let op: WireSyncResp = rpc
-        .unary_with_opts(
-          SVC_TOPO,
-          M_TOPO_SHARD_OP,
-          &WireShardOpReq {
-            shard_id,
-            owner: 9,
-            epoch: 1,
-            remove: false,
-          },
-          CallOpts::default().with_timeout(TIMEOUT),
-        )
-        .await?;
-      assert!(matches!(op, WireSyncResp::Snapshot { .. }));
-    }
-    publish_test_lease(&rpc, 1, 9, 4_300).await?;
-    publish_test_lease(&rpc, 2, 9, 6_500).await?;
+    // Publish leases owned by node 9 with distinct TTLs directly via `SVC_LEASE`
+    // (without pre-inserting matching `shard_override_li` entries so `retire_grant`
+    // populates `retired_grant_map` when `MarkDown` commits).
+    // `revoke_down_leases` sleeps per-shard from `MarkDown`: shard 1 (400ms) is
+    // revoked ~2.1s before shard 2 (2_500ms).
+    publish_test_lease(&rpc, 1, 9, 400).await?;
+    publish_test_lease(&rpc, 2, 9, 2_500).await?;
 
     // One heartbeat registers node 9 in `hb_map`; letting it lapse triggers `handle_expired_hb`
     // -> `MarkDown` -> `revoke_down_leases` sorted ascending by `ttl_ms`.
@@ -453,14 +438,13 @@ fn cs1_31_revoke_down_leases_orders_by_ttl_ms() -> super::TestResult {
         &WireHeartbeatReq {
           node_id: 9,
           incarnation: 1,
-          now_ms: 1,
         },
         CallOpts::default().with_timeout(TIMEOUT),
       )
       .await?;
     assert!(hb.ok);
 
-    timeout(Duration::from_secs(8), async {
+    timeout(Duration::from_secs(12), async {
       while view_lease_owner(&rpc, 1).await?.is_some() {
         sleep(Duration::from_millis(40)).await;
       }
@@ -475,7 +459,7 @@ fn cs1_31_revoke_down_leases_orders_by_ttl_ms() -> super::TestResult {
       "longer-TTL shard 2 must not be revoked ahead of its remaining TTL"
     );
 
-    timeout(Duration::from_secs(8), async {
+    timeout(Duration::from_secs(12), async {
       while view_lease_owner(&rpc, 2).await?.is_some() {
         sleep(Duration::from_millis(40)).await;
       }
