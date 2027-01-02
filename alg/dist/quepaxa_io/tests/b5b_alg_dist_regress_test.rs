@@ -462,12 +462,15 @@ fn cs1_07_propose_finalize_clean_on_pipeline_full_and_cancel_reconfig() -> Void 
   }))?;
   let _ = ack_all(&mut rep, hb, &mut q);
 
-  // Fill pipeline before Joint so try_drive_reconfig sees PipelineFull without fencing.
+  // Fill pipeline before Joint so begin_reconfig + try_drive_reconfig do not fence on full pipeline.
   for i in 0..64_u64 {
     let (_, acts) = rep.propose(format!("p-{i}").into_bytes())?;
     let _ = ack_all(&mut rep, acts, &mut q);
   }
+  let _ = ack_all(&mut rep, rep.begin_reconfig(vec![a, b, d])?, &mut q);
+  let _ = ack_all(&mut rep, rep.step(Input::Tick)?, &mut q);
   assert!(!rep.is_fenced());
+  assert_eq!(rep.cancel_reconfig(), Ok(true));
 
   // cancel_reconfig while WaitingCatchup cleanly aborts pending reconfig.
   let mut rep_c = Replica::new(cfg_for(a, &[a, b, c]))?;
@@ -476,6 +479,18 @@ fn cs1_07_propose_finalize_clean_on_pipeline_full_and_cancel_reconfig() -> Void 
   assert_eq!(rep_c.cancel_reconfig(), Ok(false));
 
   // propose_finalize failing on next_seq overflow must NOT leave dirty reconfig_state.
+  let snap_joint = Snapshot::new_with_cfg(
+    Slot(10),
+    Vec::new(),
+    VoterConfig {
+      cfg_epoch: 1,
+      effective_slot: Slot(11),
+      phase: VoterPhase::Joint {
+        old_li: vec![a, b, c],
+        new_li: vec![a, b, d],
+      },
+    },
+  );
   let mut rep_seq_max = Replica::recover(
     cfg_for(a, &[a, b, c]),
     &[
