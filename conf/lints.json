@@ -1,0 +1,374 @@
+{
+  "version": 1,
+  "clippy": {
+    "base": {
+      "disallowed_type_groups": {
+        "sync_and_locks": [
+          "std::sync::Arc",
+          "alloc::sync::Arc",
+          "std::sync::Weak",
+          "alloc::sync::Weak",
+          "std::sync::Mutex",
+          "std::sync::RwLock"
+        ],
+        "parking_lot": [
+          "parking_lot::Mutex",
+          "parking_lot::RwLock",
+          "parking_lot::Condvar",
+          "parking_lot::ReentrantMutex",
+          "parking_lot::RawMutex",
+          "parking_lot::RawRwLock"
+        ],
+        "atomics": [
+          "std::sync::atomic::Atomic",
+          "std::sync::atomic::AtomicBool",
+          "std::sync::atomic::AtomicI8",
+          "std::sync::atomic::AtomicI16",
+          "std::sync::atomic::AtomicI32",
+          "std::sync::atomic::AtomicI64",
+          {
+            "path": "std::sync::atomic::AtomicI128",
+            "allow-invalid": true
+          },
+          "std::sync::atomic::AtomicIsize",
+          "std::sync::atomic::AtomicPtr",
+          "std::sync::atomic::AtomicU8",
+          "std::sync::atomic::AtomicU16",
+          "std::sync::atomic::AtomicU32",
+          "std::sync::atomic::AtomicU64",
+          {
+            "path": "std::sync::atomic::AtomicU128",
+            "allow-invalid": true
+          },
+          "std::sync::atomic::AtomicUsize",
+          "core::sync::atomic::Atomic",
+          "core::sync::atomic::AtomicBool",
+          "core::sync::atomic::AtomicI8",
+          "core::sync::atomic::AtomicI16",
+          "core::sync::atomic::AtomicI32",
+          "core::sync::atomic::AtomicI64",
+          {
+            "path": "core::sync::atomic::AtomicI128",
+            "allow-invalid": true
+          },
+          "core::sync::atomic::AtomicIsize",
+          "core::sync::atomic::AtomicPtr",
+          "core::sync::atomic::AtomicU8",
+          "core::sync::atomic::AtomicU16",
+          "core::sync::atomic::AtomicU32",
+          "core::sync::atomic::AtomicU64",
+          {
+            "path": "core::sync::atomic::AtomicU128",
+            "allow-invalid": true
+          },
+          "core::sync::atomic::AtomicUsize"
+        ],
+        "std_hashes": [
+          {
+            "path": "std::collections::HashMap",
+            "reason": "use ihash::HashMap instead"
+          },
+          {
+            "path": "std::collections::HashSet",
+            "reason": "use ihash::HashSet instead"
+          },
+          {
+            "path": "std::collections::hash_map::RandomState",
+            "reason": "use ihash::IBuildHasher instead"
+          },
+          {
+            "path": "std::hash::RandomState",
+            "reason": "use ihash::IBuildHasher instead"
+          },
+          {
+            "path": "std::collections::hash_map::DefaultHasher",
+            "reason": "use ihash::IHasher instead"
+          },
+          {
+            "path": "std::hash::DefaultHasher",
+            "reason": "use ihash::IHasher instead"
+          }
+        ]
+      },
+      "disallowed_methods": [
+        {
+          "path": "std::thread::spawn",
+          "reason": "use hio_exec / BlockingPool instead"
+        },
+        {
+          "path": "std::thread::Builder::spawn",
+          "reason": "use hio_exec / BlockingPool instead"
+        },
+        {
+          "path": "std::thread::Builder::spawn_unchecked",
+          "reason": "use hio_exec / BlockingPool instead"
+        },
+        {
+          "path": "std::thread::Builder::spawn_scoped",
+          "reason": "use hio_exec / BlockingPool instead"
+        },
+        {
+          "path": "std::process::Command::new",
+          "reason": "use hio_trait::ProcSpawnDriver instead"
+        },
+        {
+          "path": "std::sync::mpsc::channel",
+          "reason": "use hio_chan instead"
+        },
+        {
+          "path": "std::sync::mpsc::sync_channel",
+          "reason": "use hio_chan instead"
+        },
+        {
+          "path": "std::sync::Condvar::new",
+          "reason": "use hio_sync instead"
+        },
+        {
+          "path": "std::time::Instant::now",
+          "reason": "use hio_ctrl::now_instant or hio_trait::Clock instead"
+        }
+      ],
+      "disallowed_macros": [
+        {
+          "path": "std::dbg",
+          "reason": "remove before landing"
+        },
+        {
+          "path": "std::println",
+          "reason": "library code must not write to stdout"
+        },
+        {
+          "path": "std::eprintln",
+          "reason": "library code must not write to stderr"
+        }
+      ],
+      "thresholds": {
+        "too-many-arguments-threshold": 6,
+        "type-complexity-threshold": 150,
+        "large-error-threshold": 96,
+        "trivial-copy-size-limit": 16,
+        "pass-by-value-size-limit": 128,
+        "upper-case-acronyms-aggressive": true
+      }
+    },
+    "package_deltas": {
+      "alg/hash/ihash": {
+        "comment": [
+          "`ihash` implements `IBuildHasher` / `IHasher` over std hashers,",
+          "so only `RandomState` and `DefaultHasher` are exempted here while",
+          "all other cross-core bans, disallowed methods/macros and thresholds remain active."
+        ],
+        "exempt_types": [
+          "std::collections::hash_map::RandomState",
+          "std::hash::RandomState",
+          "std::collections::hash_map::DefaultHasher",
+          "std::hash::DefaultHasher"
+        ]
+      },
+      "hio/core/ctrl": {
+        "comment": [
+          "`hio_ctrl` is the canonical single-core monotonic clock facade;",
+          "its tests and benchmarks may construct host `Instant` directly while",
+          "all cross-core sync/hash/thread/macro bans and thresholds remain active."
+        ],
+        "exempt_methods": ["std::time::Instant::now"]
+      },
+      "hio/core/exec": {
+        "comment": [
+          "`hio_exec` anchors the single-core monotonic clock to `std::time::Instant::now()`",
+          "in `src/clock.rs`; all other bans and thresholds remain active."
+        ],
+        "exempt_methods": ["std::time::Instant::now"]
+      },
+      "hio/bench/suite": {
+        "comment": [
+          "The benchmark harness crosses thread boundaries on purpose: every request",
+          "scene runs its loopback server on a helper thread, and the TLS server",
+          "configuration is shared with `rustls` through `Arc`."
+        ],
+        "exempt_types": ["std::sync::Arc", "alloc::sync::Arc"],
+        "exempt_type_groups": ["atomics"],
+        "exempt_methods": ["std::time::Instant::now"]
+      },
+      "hio/core/chan": {
+        "comment": [
+          "Cross-core synchronization and atomics are required for channel wait registries and shared kernels.",
+          "Pending w4h/w4j audit: `parking_lot::Mutex` in `sel_state/mod.rs`, `wait_multi.rs`, and `wg/mutex.rs`."
+        ],
+        "pending_audit": "w4h_w4j_parking_lot",
+        "exempt_types": [
+          "std::sync::Arc",
+          "alloc::sync::Arc",
+          "std::sync::Weak",
+          "alloc::sync::Weak",
+          "parking_lot::Mutex"
+        ],
+        "exempt_type_groups": ["atomics"],
+        "exempt_methods": ["std::time::Instant::now"]
+      },
+      "hio/core/mesh": {
+        "comment": [
+          "This layer crosses core boundaries; `Arc`, `std::sync::Mutex`, and atomics",
+          "are exempted while locks/Weak/std hash/macros and thresholds stay active."
+        ],
+        "exempt_types": [
+          "std::sync::Arc",
+          "alloc::sync::Arc",
+          "std::sync::Mutex"
+        ],
+        "exempt_type_groups": ["atomics"]
+      },
+      "hio/core/queue": {
+        "comment": [
+          "Cross-core synchronization and atomics are required for lock-free rings and SharedPark.",
+          "Standard HashMap, HashSet and RandomState/DefaultHasher remain forbidden."
+        ],
+        "exempt_types": [
+          "std::sync::Arc",
+          "alloc::sync::Arc",
+          "std::sync::Mutex"
+        ],
+        "exempt_type_groups": ["atomics"],
+        "exempt_methods": ["std::time::Instant::now"]
+      },
+      "hio/core/trait": {
+        "comment": [
+          "`SharedPark` exposes `&core::sync::atomic::AtomicU32` in its public contract,",
+          "so `AtomicU32` alone is exempted here while every other cross-core primitive stays banned."
+        ],
+        "exempt_types": [
+          "std::sync::atomic::AtomicU32",
+          "core::sync::atomic::AtomicU32"
+        ]
+      },
+      "hio/driver/bare": {
+        "comment": [
+          "Bare-metal driver relies on IRQ-safe atomics and Arc while keeping the std hash map ban."
+        ],
+        "exempt_types": ["std::sync::Arc", "alloc::sync::Arc"],
+        "exempt_type_groups": ["atomics"]
+      },
+      "hio/driver/fsblock": {
+        "comment": [
+          "This backend owns the blocking disk worker thread below hio_exec, so it may share",
+          "the worker ring, cancel flags, counters and wake handle through `Arc`, atomics,",
+          "`std::thread::Builder::spawn`, and host `Instant`."
+        ],
+        "exempt_types": ["std::sync::Arc", "alloc::sync::Arc"],
+        "exempt_type_groups": ["atomics"],
+        "exempt_methods": [
+          "std::thread::Builder::spawn",
+          "std::time::Instant::now"
+        ]
+      },
+      "hio/driver/uring": {
+        "comment": [
+          "This backend crosses core boundaries, so it may own `Arc` and atomics on the ring and waker paths."
+        ],
+        "exempt_types": ["std::sync::Arc", "alloc::sync::Arc"],
+        "exempt_type_groups": ["atomics"],
+        "exempt_methods": ["std::time::Instant::now"]
+      },
+      "hio/driver/win": {
+        "comment": [
+          "This backend crosses core boundaries, so it may own `Arc`, atomics, and host `Instant`."
+        ],
+        "exempt_types": ["std::sync::Arc", "alloc::sync::Arc"],
+        "exempt_type_groups": ["atomics"],
+        "exempt_methods": ["std::time::Instant::now"]
+      }
+    },
+    "pending_deltas": {
+      "hio_parking_lot_workspaces": {
+        "workspaces": [
+          "hio",
+          "hio/core",
+          "hio/driver",
+          "hio/http",
+          "hio/net",
+          "hio/rpc",
+          "hio/tls"
+        ],
+        "status": "banned_in_workspace_clippy_pending_w4h_w4j_chan_closure",
+        "reason": "The 7 hio workspaces ban parking_lot in clippy.toml; hio/core/chan retains narrow parking_lot::Mutex exemption until w4h lands and w4j closes it."
+      }
+    }
+  },
+  "workspace_lints": {
+    "base": {
+      "rust": {
+        "unsafe_op_in_unsafe_fn": "deny",
+        "unused_unsafe": "deny"
+      },
+      "clippy": {
+        "disallowed_types": "deny",
+        "disallowed_methods": "deny",
+        "disallowed_macros": "deny",
+        "undocumented_unsafe_blocks": "deny",
+        "allow_attributes": "deny",
+        "allow_attributes_without_reason": "deny",
+        "dbg_macro": "deny",
+        "mem_forget": "deny",
+        "exit": "deny",
+        "absolute_paths": "deny",
+        "ptr_as_ptr": "deny",
+        "ptr_cast_constness": "deny",
+        "ref_as_ptr": "deny",
+        "borrow_as_ptr": "deny",
+        "as_ptr_cast_mut": "deny",
+        "cast_ptr_alignment": "deny",
+        "transmute_ptr_to_ptr": "deny",
+        "useless_transmute": "deny",
+        "transmutes_expressible_as_ptr_casts": "deny"
+      }
+    },
+    "workspace_deltas": {
+      ".": {
+        "omit_clippy": ["mem_forget"],
+        "reason": "Existing forget(rc) in mock/kv/tests/kv_lock_clock_test.rs:46,58 pending dedicated cleanup."
+      },
+      "alg/codec": {
+        "omit_clippy": ["mem_forget"],
+        "reason": "Existing forget(guard) in alg/codec/icode/src/buffer.rs:43 pending dedicated cleanup."
+      },
+      "db/pg": {
+        "omit_clippy": ["mem_forget"],
+        "reason": "Existing mem::forget in db/pg/repl/src/subscriber/copy.rs:145 pending dedicated cleanup."
+      },
+      "hio": {
+        "omit_clippy": ["mem_forget", "exit"],
+        "reason": "Existing core::mem::forget in hio/core/trait/src/buf/raw.rs and process::exit in hio/bench/suite/examples/{select4_fixed,mpsc2_fixed}.rs pending w4h/w4j."
+      },
+      "hio/core": {
+        "omit_clippy": ["mem_forget", "exit"],
+        "reason": "Existing mem::forget in hio/core/{exec,mock} and process::exit in hio/core/queue/examples/pause.rs pending w4h/w4j."
+      },
+      "hio/driver": {
+        "omit_clippy": ["mem_forget", "exit"],
+        "reason": "Existing mem::forget in hio/driver/{win,fsblock} and process::exit in hio/driver/*/tests/proc.rs pending w4h/w4j."
+      },
+      "hio/http": {
+        "omit_clippy": ["mem_forget"],
+        "reason": "Existing mem::forget in hio/http/srv/src/write_file.rs:409 pending w4h/w4j."
+      }
+    },
+    "standalone_workspaces": {
+      "plugin/pgext": {
+        "section_prefix": "lints",
+        "omit_rust": ["unsafe_op_in_unsafe_fn"],
+        "omit_clippy": [
+          "absolute_paths",
+          "ptr_as_ptr",
+          "ptr_cast_constness",
+          "ref_as_ptr"
+        ],
+        "reason": "Standalone pgrx workspace: #[pg_extern] expansions and StringInfo FFI casts in src/{vector,common/mod,common/datum}.rs require pgrx exemptions while compatible lints stay enabled."
+      }
+    },
+    "deferred_lints": {
+      "let_underscore_must_use": {
+        "reason": "Deferred from workspace.lints due to 3,059 existing `let _ =` occurrences across 32+ workspaces (verified blocking kv/rpc/tests/); tracked in conf/ratchet.json."
+      }
+    }
+  }
+}

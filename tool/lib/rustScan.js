@@ -418,6 +418,24 @@ const classifyClippyConfig = (rel, rawTxt) => {
   ) {
     return 'full_policy'
   }
+  if (
+    !hasParkingLot &&
+    hasArc &&
+    hasMutex &&
+    hasAtomic &&
+    hasStdHash &&
+    hasMethods &&
+    hasMacros &&
+    hasThresholds
+  ) {
+    return 'hio_workspace_policy'
+  }
+  if (
+    (hasMethods || hasMacros || hasThresholds) &&
+    !(hasArc && hasMutex && hasAtomic)
+  ) {
+    return 'crate_exemption_override'
+  }
   const onlyHashSet =
     hasStdHash &&
     !hasArc &&

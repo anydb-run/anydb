@@ -1,0 +1,262 @@
+import { afterEach, beforeEach, expect, test } from 'bun:test'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import {
+  checkLintConfig,
+  renderClippyToml,
+  renderLintsSection,
+  replaceLintsInCargoToml,
+  writeLintConfig
+} from './generateLintConfig.js'
+
+const LIVE_ROOT = resolve(import.meta.dirname, '..')
+const LIVE_LINTS_JSON = readFileSync(join(LIVE_ROOT, 'conf/lints.json'), 'utf8')
+
+let tempDir
+const write = (rel, text) => {
+  const full = join(tempDir, rel)
+  mkdirSync(dirname(full), { recursive: true })
+  writeFileSync(full, text, 'utf8')
+}
+
+const makeMiniRepo = () => {
+  const spec = {
+    version: 1,
+    clippy: {
+      base: {
+        disallowed_type_groups: {
+          sync_and_locks: ['std::sync::Arc', 'std::sync::Mutex'],
+          parking_lot: ['parking_lot::Mutex'],
+          atomics: ['std::sync::atomic::AtomicUsize'],
+          std_hashes: [
+            { path: 'std::collections::HashMap', reason: 'use ihash' },
+            { path: 'std::hash::RandomState', reason: 'use ihash' }
+          ]
+        },
+        disallowed_methods: [
+          { path: 'std::thread::Builder::spawn', reason: 'use hio_exec' },
+          { path: 'std::time::Instant::now', reason: 'use hio_ctrl' }
+        ],
+        disallowed_macros: [{ path: 'std::dbg', reason: 'remove' }],
+        thresholds: {
+          'too-many-arguments-threshold': 6,
+          'large-error-threshold': 96
+        }
+      },
+      package_deltas: {
+        'alg/hash/ihash': {
+          comment: ['Only exempt RandomState.'],
+          exempt_types: ['std::hash::RandomState']
+        },
+        'hio/core/ctrl': {
+          comment: ['Clock facade whitelist.'],
+          exempt_methods: ['std::time::Instant::now']
+        }
+      },
+      pending_deltas: {
+        hio_parking_lot_workspaces: {
+          workspaces: ['hio/core'],
+          status: 'pending_w4h_w4j',
+          reason: 'pending w4h/w4j'
+        }
+      }
+    },
+    workspace_lints: {
+      base: {
+        rust: {
+          unsafe_op_in_unsafe_fn: 'deny',
+          unused_unsafe: 'deny'
+        },
+        clippy: {
+          disallowed_types: 'deny',
+          disallowed_methods: 'deny',
+          allow_attributes: 'deny',
+          dbg_macro: 'deny',
+          mem_forget: 'deny',
+          absolute_paths: 'deny'
+        }
+      },
+      workspace_deltas: {
+        'hio/core': {
+          omit_clippy: ['mem_forget'],
+          reason: 'pending'
+        }
+      },
+      standalone_workspaces: {
+        'plugin/pgext': {
+          section_prefix: 'lints',
+          omit_rust: ['unsafe_op_in_unsafe_fn'],
+          omit_clippy: ['absolute_paths'],
+          reason: 'pgrx standalone'
+        }
+      },
+      deferred_lints: {
+        let_underscore_must_use: { reason: 'deferred' }
+      }
+    }
+  }
+  write('conf/lints.json', JSON.stringify(spec, null, 2) + '\n')
+  write(
+    'conf/modules.js',
+    `export default ['alg/hash', 'hio/core', 'plugin']\n`
+  )
+  write(
+    'Cargo.toml',
+    `[workspace]\nmembers = []\n\n[workspace.lints.rust]\nunused_unsafe = "deny"\n\n[workspace.lints.clippy]\ndisallowed_types = "deny"\n`
+  )
+  write(
+    'alg/hash/Cargo.toml',
+    `[workspace]\nmembers = ["ihash"]\n\n[workspace.lints.rust]\nunused_unsafe = "deny"\n\n[workspace.lints.clippy]\ndisallowed_types = "deny"\n\n[profile.release]\nopt-level = 3\n`
+  )
+  write(
+    'alg/hash/ihash/Cargo.toml',
+    `[package]\nname = "ihash"\n[lints]\nworkspace = true\n`
+  )
+  write(
+    'hio/core/Cargo.toml',
+    `[workspace]\nmembers = ["ctrl"]\n\n[workspace.lints.rust]\nunused_unsafe = "deny"\n\n[workspace.lints.clippy]\ndisallowed_types = "deny"\n`
+  )
+  write(
+    'hio/core/ctrl/Cargo.toml',
+    `[package]\nname = "hio_ctrl"\n[lints]\nworkspace = true\n`
+  )
+  write(
+    'plugin/Cargo.toml',
+    `[workspace]\nexclude = ["pgext"]\n\n[workspace.lints.rust]\nunused_unsafe = "deny"\n\n[workspace.lints.clippy]\ndisallowed_types = "deny"\n`
+  )
+  write(
+    'plugin/pgext/Cargo.toml',
+    `[package]\nname = "anydb_pgext"\n\n[workspace]\nmembers = []\n\n[lints.rust]\nunused_unsafe = "deny"\n\n[lints.clippy]\nundocumented_unsafe_blocks = "deny"\n`
+  )
+  write('alg/hash/extra/clippy.toml', 'disallowed-types = []\n')
+}
+
+beforeEach(() => {
+  tempDir = mkdtempSync(join(tmpdir(), 'anydb-lint-gen-test-'))
+})
+
+afterEach(() => {
+  rmSync(tempDir, { recursive: true, force: true })
+})
+
+test('live repository passes checkLintConfig after single-source generation', async () => {
+  const res = await checkLintConfig(LIVE_ROOT)
+  expect(res.ok).toBe(true)
+  expect(res.violations).toEqual([])
+  expect(res.workspaces_checked).toBe(36)
+  expect(res.package_overrides_checked).toBe(12)
+  expect(res.standalone_checked).toBe(1)
+  expect(res.unregistered_clippy_toml).toEqual([])
+
+  const rootClippy = readFileSync(join(LIVE_ROOT, 'clippy.toml'), 'utf8')
+  expect(rootClippy).toContain('std::thread::Builder::spawn')
+  expect(rootClippy).toContain('std::thread::Builder::spawn_unchecked')
+  expect(rootClippy).toContain('std::thread::Builder::spawn_scoped')
+  expect(rootClippy).toContain('std::time::Instant::now')
+  expect(rootClippy).toContain('hio_ctrl::now_instant')
+
+  const ihashClippy = Bun.TOML.parse(
+    readFileSync(join(LIVE_ROOT, 'alg/hash/ihash/clippy.toml'), 'utf8')
+  )
+  const ihashTypePaths = ihashClippy['disallowed-types'].map((x) =>
+    typeof x === 'string' ? x : x.path
+  )
+  expect(ihashTypePaths).toContain('std::sync::Arc')
+  expect(ihashTypePaths).toContain('parking_lot::Mutex')
+  expect(ihashTypePaths).toContain('std::collections::HashMap')
+  expect(ihashTypePaths).not.toContain('std::hash::RandomState')
+  expect(ihashTypePaths).not.toContain('std::hash::DefaultHasher')
+  expect(ihashClippy['too-many-arguments-threshold']).toBe(6)
+})
+
+test('writeLintConfig generates workspaces, cleans unregistered overrides, and preserves Cargo.toml sections', async () => {
+  makeMiniRepo()
+  const before = await checkLintConfig(tempDir)
+  expect(before.ok).toBe(false)
+  expect(before.unregistered_clippy_toml).toEqual([
+    'alg/hash/extra/clippy.toml'
+  ])
+
+  const wRes = await writeLintConfig(tempDir)
+  expect(wRes.ok).toBe(true)
+  expect(wRes.removed).toEqual(['alg/hash/extra/clippy.toml'])
+  expect(existsSync(join(tempDir, 'alg/hash/extra/clippy.toml'))).toBe(false)
+
+  const after = await checkLintConfig(tempDir)
+  expect(after.ok).toBe(true)
+  expect(after.violations).toEqual([])
+
+  const algHashCargo = readFileSync(
+    join(tempDir, 'alg/hash/Cargo.toml'),
+    'utf8'
+  )
+  expect(algHashCargo).toContain('[profile.release]')
+  expect(algHashCargo).toContain('allow_attributes = "deny"')
+  expect(algHashCargo).toContain('mem_forget = "deny"')
+
+  const hioCoreCargo = readFileSync(
+    join(tempDir, 'hio/core/Cargo.toml'),
+    'utf8'
+  )
+  expect(hioCoreCargo).not.toContain('mem_forget')
+
+  const pgextCargo = readFileSync(
+    join(tempDir, 'plugin/pgext/Cargo.toml'),
+    'utf8'
+  )
+  expect(pgextCargo).not.toContain('unsafe_op_in_unsafe_fn')
+  expect(pgextCargo).not.toContain('absolute_paths')
+  expect(pgextCargo).toContain('mem_forget = "deny"')
+})
+
+test('checkLintConfig detects drift in clippy.toml, workspace.lints, and dead delta refs', async () => {
+  makeMiniRepo()
+  await writeLintConfig(tempDir)
+
+  write(
+    'alg/hash/clippy.toml',
+    'disallowed-types = ["std::collections::HashMap"]\n'
+  )
+  write(
+    'plugin/Cargo.toml',
+    '[workspace]\nexclude = ["pgext"]\n[workspace.lints.rust]\nunused_unsafe = "deny"\n[workspace.lints.clippy]\ndisallowed_types = "deny"\n'
+  )
+  const spec = JSON.parse(
+    readFileSync(join(tempDir, 'conf/lints.json'), 'utf8')
+  )
+  spec.clippy.package_deltas['missing/crate'] = { exempt_types: [] }
+  write('conf/lints.json', JSON.stringify(spec))
+
+  const res = await checkLintConfig(tempDir)
+  expect(res.ok).toBe(false)
+  const kinds = new Set(res.violations.map((v) => v.kind))
+  expect(kinds.has('clippy_toml_drift')).toBe(true)
+  expect(kinds.has('workspace_lints_drift')).toBe(true)
+  expect(kinds.has('dead_delta_link')).toBe(true)
+})
+
+test('renderClippyToml and replaceLintsInCargoToml produce valid TOML and preserve trailing sections', () => {
+  const spec = JSON.parse(LIVE_LINTS_JSON)
+  const baseToml = renderClippyToml(spec, null)
+  const parsed = Bun.TOML.parse(baseToml)
+  expect(parsed['too-many-arguments-threshold']).toBe(6)
+  expect(parsed['disallowed-methods'].length).toBe(9)
+
+  const section = renderLintsSection(spec, '.', false)
+  const updated = replaceLintsInCargoToml(
+    '[workspace]\n\n[workspace.lints.rust]\na = "deny"\n\n[workspace.lints.clippy]\nb = "deny"\n\n[profile.release]\nlto = "fat"\n',
+    section,
+    'workspace.lints'
+  )
+  const parsedCargo = Bun.TOML.parse(updated)
+  expect(parsedCargo.profile.release.lto).toBe('fat')
+  expect(parsedCargo.workspace.lints.clippy.dbg_macro).toBe('deny')
+})

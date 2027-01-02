@@ -166,6 +166,7 @@ const runFastGate = async (opt = {}) => {
   const orphanTouchedRels = []
   const fileCache = new Map()
   let hasCargoOrModuleChange = false
+  let hasLintConfigChange = false
   let sharedLibTouched = false
 
   for (const entry of changed) {
@@ -179,6 +180,10 @@ const runFastGate = async (opt = {}) => {
     }
     if (basename(rel) === 'Cargo.toml' || rel === 'conf/modules.js') {
       hasCargoOrModuleChange = true
+      hasLintConfigChange = true
+    }
+    if (basename(rel) === 'clippy.toml' || rel === 'conf/lints.json') {
+      hasLintConfigChange = true
     }
     if (
       (entry.status === 'A' || entry.status === 'D') &&
@@ -278,6 +283,24 @@ const runFastGate = async (opt = {}) => {
     })
     for (const v of incRatchet.violations) {
       if (v.kind === 'workspace_metric_increase') violations.push(v)
+    }
+  }
+
+  const lintScript = join(import.meta.dirname, 'generateLintConfig.js')
+  if (
+    hasLintConfigChange &&
+    !opt.staged &&
+    existsSync(join(anydbDir, 'conf/lints.json')) &&
+    existsSync(lintScript)
+  ) {
+    const { checkLintConfig } = await import(lintScript)
+    const lintRes = await checkLintConfig(anydbDir)
+    for (const v of lintRes.violations) {
+      violations.push({
+        kind: v.kind,
+        file: v.file || v.path || 'conf/lints.json',
+        detail: v.detail
+      })
     }
   }
 

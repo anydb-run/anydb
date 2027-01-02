@@ -2140,7 +2140,7 @@
       "src_files": 12,
       "src_lines": 2916,
       "is_micro_crate": false,
-      "prod_callers_count": 4,
+      "prod_callers_count": 5,
       "dev_callers_count": 0,
       "forbidden_alternatives": []
     },
@@ -3394,7 +3394,7 @@
       ],
       "features": [],
       "src_files": 11,
-      "src_lines": 4122,
+      "src_lines": 4134,
       "is_micro_crate": false,
       "prod_callers_count": 4,
       "dev_callers_count": 1,

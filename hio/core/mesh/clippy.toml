@@ -1,15 +1,6 @@
-# This layer crosses core boundaries.
-#
-# Only the cross-core synchronization and atomic primitives are exempted for
-# this package; standard hash maps, hash sets and hashers stay banned
-# workspace-wide, exactly as in the root `clippy.toml`.
+# This layer crosses core boundaries; `Arc`, `std::sync::Mutex`, and atomics
+# are exempted while locks/Weak/std hash/macros and thresholds stay active.
 disallowed-types = [
-  { path = "std::collections::HashMap", reason = "use ihash::HashMap instead" },
-  { path = "std::collections::HashSet", reason = "use ihash::HashSet instead" },
-  { path = "std::collections::hash_map::RandomState", reason = "use ihash::IBuildHasher instead" },
-  { path = "std::hash::RandomState", reason = "use ihash::IBuildHasher instead" },
-  { path = "std::collections::hash_map::DefaultHasher", reason = "use ihash::IHasher instead" },
-  { path = "std::hash::DefaultHasher", reason = "use ihash::IHasher instead" },
   "std::sync::Weak",
   "alloc::sync::Weak",
   "std::sync::RwLock",
@@ -18,12 +9,15 @@ disallowed-types = [
   "parking_lot::Condvar",
   "parking_lot::ReentrantMutex",
   "parking_lot::RawMutex",
-  "parking_lot::RawRwLock"
+  "parking_lot::RawRwLock",
+  { path = "std::collections::HashMap", reason = "use ihash::HashMap instead" },
+  { path = "std::collections::HashSet", reason = "use ihash::HashSet instead" },
+  { path = "std::collections::hash_map::RandomState", reason = "use ihash::IBuildHasher instead" },
+  { path = "std::hash::RandomState", reason = "use ihash::IBuildHasher instead" },
+  { path = "std::collections::hash_map::DefaultHasher", reason = "use ihash::IHasher instead" },
+  { path = "std::hash::DefaultHasher", reason = "use ihash::IHasher instead" }
 ]
 
-# Runtime-facing code must not create threads or processes behind the
-# executor's back, and must not introduce a second cross-core channel or
-# condition variable beside the hio primitives.
 disallowed-methods = [
   { path = "std::thread::spawn", reason = "use hio_exec / BlockingPool instead" },
   { path = "std::thread::Builder::spawn", reason = "use hio_exec / BlockingPool instead" },
@@ -32,11 +26,10 @@ disallowed-methods = [
   { path = "std::process::Command::new", reason = "use hio_trait::ProcSpawnDriver instead" },
   { path = "std::sync::mpsc::channel", reason = "use hio_chan instead" },
   { path = "std::sync::mpsc::sync_channel", reason = "use hio_chan instead" },
-  { path = "std::sync::Condvar::new", reason = "use hio_sync instead" }
+  { path = "std::sync::Condvar::new", reason = "use hio_sync instead" },
+  { path = "std::time::Instant::now", reason = "use hio_ctrl::now_instant or hio_trait::Clock instead" }
 ]
 
-# Library code never writes to the process standard streams directly; the
-# binary or test harness owns that output. `dbg!` is a debugging leftover.
 disallowed-macros = [
   { path = "std::dbg", reason = "remove before landing" },
   { path = "std::println", reason = "library code must not write to stdout" },

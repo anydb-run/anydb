@@ -1,0 +1,491 @@
+#!/usr/bin/env bun
+// Zero-cargo, zero-external-dep generator & validator for clippy.toml and [workspace.lints].
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync
+} from 'node:fs'
+import { dirname, join, relative, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
+
+const DEFAULT_ROOT = resolve(import.meta.dirname, '..')
+const SKIP_DIR_SET = new Set([
+  '.git',
+  '.codegraph',
+  'target',
+  'node_modules',
+  'issue',
+  'sh',
+  'i18n'
+])
+const EXTERNAL = 'worker/workerd'
+const EXTERNAL_ADAPTER = 'worker/workerd/anydb/rs'
+
+const DEFAULT_HEADER = [
+  'Generated from conf/lints.json by tool/generateLintConfig.js --write.',
+  'Do not edit manually; register narrow exceptions in conf/lints.json.'
+]
+
+const entryPath = (entry) => (typeof entry === 'string' ? entry : entry.path)
+
+const formatTomlValue = (val) => {
+  if (typeof val === 'boolean' || typeof val === 'number') return String(val)
+  if (typeof val === 'string') return JSON.stringify(val)
+  if (val && typeof val === 'object' && !Array.isArray(val)) {
+    const parts = Object.entries(val).map(
+      ([k, v]) => `${k} = ${formatTomlValue(v)}`
+    )
+    return `{ ${parts.join(', ')} }`
+  }
+  throw new Error('不支持的 TOML 值类型: ' + String(val))
+}
+
+const formatTomlArray = (key, items) => {
+  if (items.length === 0) return `${key} = []`
+  const lines = items.map((item) => `  ${formatTomlValue(item)},`)
+  const last = lines[lines.length - 1]
+  lines[lines.length - 1] = last.slice(0, -1)
+  return `${key} = [\n${lines.join('\n')}\n]`
+}
+
+export const renderClippyToml = (spec, delta = null) => {
+  const base = spec.clippy.base
+  const exemptTypes = new Set(delta?.exempt_types ?? [])
+  for (const grp of delta?.exempt_type_groups ?? []) {
+    const members = base.disallowed_type_groups?.[grp]
+    if (!members) {
+      throw new Error(`未知 disallowed_type_groups 组名: ${grp}`)
+    }
+    for (const item of members) exemptTypes.add(entryPath(item))
+  }
+  const exemptMethods = new Set(delta?.exempt_methods ?? [])
+  const exemptMacros = new Set(delta?.exempt_macros ?? [])
+
+  const allTypes = Object.values(base.disallowed_type_groups ?? {}).flat()
+  const disallowedTypes = allTypes.filter((x) => !exemptTypes.has(entryPath(x)))
+  const disallowedMethods = (base.disallowed_methods ?? []).filter(
+    (x) => !exemptMethods.has(entryPath(x))
+  )
+  const disallowedMacros = (base.disallowed_macros ?? []).filter(
+    (x) => !exemptMacros.has(entryPath(x))
+  )
+
+  const headerLines = (delta?.comment ?? DEFAULT_HEADER).map((ln) => `# ${ln}`)
+  const thresholdLines = Object.entries(base.thresholds ?? {}).map(
+    ([k, v]) => `${k} = ${formatTomlValue(v)}`
+  )
+
+  return (
+    [
+      ...headerLines,
+      formatTomlArray('disallowed-types', disallowedTypes),
+      '',
+      formatTomlArray('disallowed-methods', disallowedMethods),
+      '',
+      formatTomlArray('disallowed-macros', disallowedMacros),
+      '',
+      ...thresholdLines
+    ].join('\n') + '\n'
+  )
+}
+
+export const renderLintsSection = (spec, relDir, standalone = false) => {
+  const wl = spec.workspace_lints
+  const baseRust = wl.base?.rust ?? {}
+  const baseClippy = wl.base?.clippy ?? {}
+  const delta = standalone
+    ? wl.standalone_workspaces?.[relDir]
+    : wl.workspace_deltas?.[relDir]
+  const prefix = delta?.section_prefix ?? 'workspace.lints'
+  const omitRust = new Set(delta?.omit_rust ?? [])
+  const omitClippy = new Set(delta?.omit_clippy ?? [])
+
+  const rustLines = [`[${prefix}.rust]`]
+  for (const [k, v] of Object.entries(baseRust)) {
+    if (!omitRust.has(k)) rustLines.push(`${k} = ${JSON.stringify(v)}`)
+  }
+  const clippyLines = [`[${prefix}.clippy]`]
+  for (const [k, v] of Object.entries(baseClippy)) {
+    if (!omitClippy.has(k)) clippyLines.push(`${k} = ${JSON.stringify(v)}`)
+  }
+  return `${rustLines.join('\n')}\n\n${clippyLines.join('\n')}`
+}
+
+const findLintsRange = (lines, prefix) => {
+  const rustHeader = `[${prefix}.rust]`
+  const clippyHeader = `[${prefix}.clippy]`
+  const rIdx = lines.findIndex((ln) => ln.trim() === rustHeader)
+  if (rIdx === -1) {
+    throw new Error(`找不到 [${prefix}.rust] 段`)
+  }
+  const cIdx = lines.findIndex((ln) => ln.trim() === clippyHeader)
+  if (cIdx === -1 || cIdx < rIdx) {
+    throw new Error(`找不到位于 [${prefix}.rust] 之后的 [${prefix}.clippy] 段`)
+  }
+  let endIdx = lines.length
+  for (let i = cIdx + 1; i < lines.length; i++) {
+    if (/^\s*\[/.test(lines[i])) {
+      endIdx = i
+      break
+    }
+  }
+  while (endIdx > cIdx + 1 && lines[endIdx - 1].trim() === '') {
+    endIdx--
+  }
+  return { start: rIdx, end: endIdx }
+}
+
+export const replaceLintsInCargoToml = (rawText, renderedSection, prefix) => {
+  const nl = rawText.includes('\r\n') ? '\r\n' : '\n'
+  const lines = rawText.split(/\r?\n/)
+  const { start, end } = findLintsRange(lines, prefix)
+  const nextLines = [
+    ...lines.slice(0, start),
+    ...renderedSection.split('\n'),
+    ...lines.slice(end)
+  ]
+  const out = nextLines.join(nl)
+  return rawText.endsWith('\n') && !out.endsWith('\n') ? out + nl : out
+}
+
+const extractExpectedLintsTable = (spec, relDir, standalone) => {
+  const tomlText = renderLintsSection(spec, relDir, standalone)
+  const parsed = Bun.TOML.parse(tomlText)
+  return standalone ? parsed.lints : parsed.workspace.lints
+}
+
+const walkClippyFiles = (root, dir, out = []) => {
+  if (!existsSync(dir)) return out
+  const extRoot = join(root, EXTERNAL)
+  const extAnydb = join(extRoot, 'anydb')
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      if (SKIP_DIR_SET.has(entry.name)) continue
+      if (dir === extRoot && entry.name !== 'anydb') continue
+      if (dir === extAnydb && entry.name !== 'rs') continue
+      walkClippyFiles(root, full, out)
+    } else if (entry.isFile() && entry.name === 'clippy.toml') {
+      const rel = relative(root, full).replaceAll('\\', '/')
+      if (
+        rel.startsWith(EXTERNAL + '/') &&
+        !rel.startsWith(EXTERNAL_ADAPTER + '/')
+      ) {
+        continue
+      }
+      out.push(rel)
+    }
+  }
+  return out
+}
+
+const loadInputs = async (base = DEFAULT_ROOT) => {
+  const root = resolve(base)
+  const specPath = join(root, 'conf/lints.json')
+  const modulesPath = join(root, 'conf/modules.js')
+  if (!existsSync(specPath)) throw new Error(`找不到模板配置: ${specPath}`)
+  if (!existsSync(modulesPath))
+    throw new Error(`找不到模块清单: ${modulesPath}`)
+  const spec = JSON.parse(readFileSync(specPath, 'utf8'))
+  const modUrl = pathToFileURL(modulesPath).href + `?t=${Date.now()}`
+  const { default: modules } = await import(modUrl)
+  if (!Array.isArray(modules)) throw new Error('conf/modules.js 必须导出数组')
+  return { root, spec, workspaces: ['.', ...modules] }
+}
+
+const validateDeltaRefs = (root, spec, workspaces) => {
+  const wsSet = new Set(workspaces)
+  const errors = []
+  for (const pkgDir of Object.keys(spec.clippy?.package_deltas ?? {})) {
+    if (wsSet.has(pkgDir)) {
+      errors.push({
+        kind: 'invalid_package_delta',
+        path: pkgDir,
+        detail: `clippy.package_deltas[${pkgDir}] 与工作区路径重复`
+      })
+    }
+    if (!existsSync(join(root, pkgDir, 'Cargo.toml'))) {
+      errors.push({
+        kind: 'dead_delta_link',
+        path: pkgDir,
+        detail: `clippy.package_deltas[${pkgDir}] 缺少 Cargo.toml`
+      })
+    }
+  }
+  for (const wsDir of Object.keys(
+    spec.workspace_lints?.workspace_deltas ?? {}
+  )) {
+    if (!wsSet.has(wsDir)) {
+      errors.push({
+        kind: 'dead_delta_link',
+        path: wsDir,
+        detail: `workspace_lints.workspace_deltas[${wsDir}] 不在工作区清单中`
+      })
+    }
+  }
+  for (const sDir of Object.keys(
+    spec.workspace_lints?.standalone_workspaces ?? {}
+  )) {
+    if (!existsSync(join(root, sDir, 'Cargo.toml'))) {
+      errors.push({
+        kind: 'dead_delta_link',
+        path: sDir,
+        detail: `workspace_lints.standalone_workspaces[${sDir}] 缺少 Cargo.toml`
+      })
+    }
+  }
+  for (const [key, info] of Object.entries(spec.clippy?.pending_deltas ?? {})) {
+    for (const wsDir of info.workspaces ?? []) {
+      if (!wsSet.has(wsDir)) {
+        errors.push({
+          kind: 'dead_delta_link',
+          path: wsDir,
+          detail: `clippy.pending_deltas.${key} 引用了不存在的工作区 ${wsDir}`
+        })
+      }
+    }
+  }
+  return errors
+}
+
+const targetClippyRel = (dir) =>
+  dir === '.' ? 'clippy.toml' : `${dir}/clippy.toml`
+
+const targetCargoRel = (dir) =>
+  dir === '.' ? 'Cargo.toml' : `${dir}/Cargo.toml`
+
+export const checkLintConfig = async (base = DEFAULT_ROOT) => {
+  const { root, spec, workspaces } = await loadInputs(base)
+  const violations = validateDeltaRefs(root, spec, workspaces)
+  const pkgDeltas = spec.clippy?.package_deltas ?? {}
+  const standalones = spec.workspace_lints?.standalone_workspaces ?? {}
+
+  const expectedClippyMap = new Map()
+  for (const wsDir of workspaces) {
+    expectedClippyMap.set(targetClippyRel(wsDir), renderClippyToml(spec, null))
+  }
+  for (const [pkgDir, delta] of Object.entries(pkgDeltas)) {
+    expectedClippyMap.set(
+      targetClippyRel(pkgDir),
+      renderClippyToml(spec, delta)
+    )
+  }
+
+  for (const [rel, expectedText] of expectedClippyMap.entries()) {
+    const abs = join(root, rel)
+    if (!existsSync(abs)) {
+      violations.push({
+        kind: 'missing_clippy_toml',
+        file: rel,
+        detail: `${rel}: 缺失 clippy.toml`
+      })
+      continue
+    }
+    const actualText = readFileSync(abs, 'utf8')
+    try {
+      const actualParsed = Bun.TOML.parse(actualText)
+      const expectedParsed = Bun.TOML.parse(expectedText)
+      if (
+        !isDeepStrictEqual(actualParsed, expectedParsed) ||
+        actualText !== expectedText
+      ) {
+        violations.push({
+          kind: 'clippy_toml_drift',
+          file: rel,
+          detail: `${rel}: 与 conf/lints.json 单源生成结果不一致，请运行 --write`
+        })
+      }
+    } catch (err) {
+      violations.push({
+        kind: 'clippy_parse_error',
+        file: rel,
+        detail: `${rel}: TOML 解析失败: ${err?.message ?? String(err)}`
+      })
+    }
+  }
+
+  const foundClippyRels = walkClippyFiles(root, root).sort()
+  const unregisteredClippy = []
+  for (const rel of foundClippyRels) {
+    if (!expectedClippyMap.has(rel)) {
+      unregisteredClippy.push(rel)
+      violations.push({
+        kind: 'unregistered_clippy_toml',
+        file: rel,
+        detail: `${rel}: 未登记的包级 clippy.toml 覆盖（请清理或登记显式 delta）`
+      })
+    }
+  }
+
+  const checkCargoLints = (relDir, standalone) => {
+    const rel = targetCargoRel(relDir)
+    const abs = join(root, rel)
+    if (!existsSync(abs)) {
+      violations.push({
+        kind: 'missing_cargo_toml',
+        file: rel,
+        detail: `${rel}: 缺失 Cargo.toml`
+      })
+      return
+    }
+    const rawText = readFileSync(abs, 'utf8')
+    let parsed
+    try {
+      parsed = Bun.TOML.parse(rawText)
+    } catch (err) {
+      violations.push({
+        kind: 'cargo_parse_error',
+        file: rel,
+        detail: `${rel}: TOML 解析失败: ${err?.message ?? String(err)}`
+      })
+      return
+    }
+    const actualLints = standalone ? parsed.lints : parsed.workspace?.lints
+    const expectedLints = extractExpectedLintsTable(spec, relDir, standalone)
+    if (!isDeepStrictEqual(actualLints, expectedLints)) {
+      violations.push({
+        kind: 'workspace_lints_drift',
+        file: rel,
+        detail: `${rel}: [${standalone ? 'lints' : 'workspace.lints'}] 与 conf/lints.json 不一致，请运行 --write`
+      })
+    }
+  }
+
+  for (const wsDir of workspaces) checkCargoLints(wsDir, false)
+  for (const sDir of Object.keys(standalones)) checkCargoLints(sDir, true)
+
+  return {
+    ok: violations.length === 0,
+    workspaces_checked: workspaces.length,
+    package_overrides_checked: Object.keys(pkgDeltas).length,
+    standalone_checked: Object.keys(standalones).length,
+    unregistered_clippy_toml: unregisteredClippy,
+    pending_deltas: Object.keys(spec.clippy?.pending_deltas ?? {}),
+    deferred_lints: Object.keys(spec.workspace_lints?.deferred_lints ?? {}),
+    violations
+  }
+}
+
+export const writeLintConfig = async (base = DEFAULT_ROOT) => {
+  const { root, spec, workspaces } = await loadInputs(base)
+  const refErrors = validateDeltaRefs(root, spec, workspaces)
+  if (refErrors.length > 0) {
+    throw new Error(refErrors.map((e) => e.detail).join('\n'))
+  }
+  const pkgDeltas = spec.clippy?.package_deltas ?? {}
+  const standalones = spec.workspace_lints?.standalone_workspaces ?? {}
+
+  const expectedClippyMap = new Map()
+  for (const wsDir of workspaces) {
+    expectedClippyMap.set(targetClippyRel(wsDir), renderClippyToml(spec, null))
+  }
+  for (const [pkgDir, delta] of Object.entries(pkgDeltas)) {
+    expectedClippyMap.set(
+      targetClippyRel(pkgDir),
+      renderClippyToml(spec, delta)
+    )
+  }
+
+  const written = []
+  const removed = []
+  for (const [rel, content] of expectedClippyMap.entries()) {
+    // Validate generated TOML parses cleanly before touching disk.
+    Bun.TOML.parse(content)
+    const abs = join(root, rel)
+    const prev = existsSync(abs) ? readFileSync(abs, 'utf8') : null
+    if (prev !== content) {
+      writeFileSync(abs, content, 'utf8')
+      written.push(rel)
+    }
+  }
+
+  for (const rel of walkClippyFiles(root, root)) {
+    if (!expectedClippyMap.has(rel)) {
+      unlinkSync(join(root, rel))
+      removed.push(rel)
+    }
+  }
+
+  const writeCargoLints = (relDir, standalone) => {
+    const rel = targetCargoRel(relDir)
+    const abs = join(root, rel)
+    const rawText = readFileSync(abs, 'utf8')
+    const delta = standalone ? standalones[relDir] : null
+    const prefix = delta?.section_prefix ?? 'workspace.lints'
+    const rendered = renderLintsSection(spec, relDir, standalone)
+    const nextText = replaceLintsInCargoToml(rawText, rendered, prefix)
+    if (nextText !== rawText) {
+      Bun.TOML.parse(nextText)
+      writeFileSync(abs, nextText, 'utf8')
+      written.push(rel)
+    }
+  }
+
+  for (const wsDir of workspaces) writeCargoLints(wsDir, false)
+  for (const sDir of Object.keys(standalones)) writeCargoLints(sDir, true)
+
+  return {
+    ok: true,
+    written,
+    removed,
+    workspaces_total: workspaces.length,
+    package_overrides_total: Object.keys(pkgDeltas).length,
+    standalone_total: Object.keys(standalones).length
+  }
+}
+
+if (import.meta.main) {
+  const args = Bun.argv.slice(2)
+  let root = DEFAULT_ROOT
+  let mode = ''
+  let json = false
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (a === '-h' || a === '--help') {
+      console.log(
+        '用法: ./tool/generateLintConfig.js (--check | --write) [--root <dir>] [--json]'
+      )
+      process.exit(0)
+    } else if (a === '--check') mode = 'check'
+    else if (a === '--write') mode = 'write'
+    else if (a === '--json') json = true
+    else if (a === '--root' && i + 1 < args.length) root = args[++i]
+    else if (a.startsWith('--root=')) root = a.slice(7)
+    else {
+      console.error('未知选项: ' + a)
+      process.exit(2)
+    }
+  }
+  if (!mode) {
+    console.error('必须指定 --check 或 --write')
+    process.exit(2)
+  }
+
+  if (mode === 'write') {
+    const res = await writeLintConfig(root)
+    if (json) console.log(JSON.stringify(res, null, 2))
+    else {
+      console.log(
+        `Lint 配置生成完成: 工作区 ${res.workspaces_total} | 包级例外 ${res.package_overrides_total} | 独立工作区 ${res.standalone_total} | 写入 ${res.written.length} | 清理多余覆盖 ${res.removed.length}`
+      )
+      for (const f of res.written) console.log(`  ~ ${f}`)
+      for (const f of res.removed) console.log(`  - ${f}`)
+    }
+    process.exit(0)
+  }
+
+  const res = await checkLintConfig(root)
+  if (json) console.log(JSON.stringify(res, null, 2))
+  else {
+    console.log(
+      `Lint 配置校验${res.ok ? '通过' : '失败'}: 工作区 ${res.workspaces_checked} | 包级例外 ${res.package_overrides_checked} | 独立工作区 ${res.standalone_checked} | 违例 ${res.violations.length}`
+    )
+    for (const v of res.violations) {
+      console.log(`- [${v.kind}] ${v.detail}`)
+    }
+  }
+  if (!res.ok) process.exit(1)
+}

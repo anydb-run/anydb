@@ -1,16 +1,5 @@
-# This backend crosses core boundaries, so it may own shared state.
-#
-# Only the cross-core primitives this package actually owns are exempted: `Arc`
-# and the atomics on the ring and waker paths. `Weak`, the locks and the whole
-# standard hash family stay banned, exactly as in the root `clippy.toml`, so a
-# later change cannot introduce a cross-thread weak handle unnoticed.
+# This backend crosses core boundaries, so it may own `Arc` and atomics on the ring and waker paths.
 disallowed-types = [
-  { path = "std::collections::HashMap", reason = "use ihash::HashMap instead" },
-  { path = "std::collections::HashSet", reason = "use ihash::HashSet instead" },
-  { path = "std::collections::hash_map::RandomState", reason = "use ihash::IBuildHasher instead" },
-  { path = "std::hash::RandomState", reason = "use ihash::IBuildHasher instead" },
-  { path = "std::collections::hash_map::DefaultHasher", reason = "use ihash::IHasher instead" },
-  { path = "std::hash::DefaultHasher", reason = "use ihash::IHasher instead" },
   "std::sync::Weak",
   "alloc::sync::Weak",
   "std::sync::Mutex",
@@ -20,12 +9,15 @@ disallowed-types = [
   "parking_lot::Condvar",
   "parking_lot::ReentrantMutex",
   "parking_lot::RawMutex",
-  "parking_lot::RawRwLock"
+  "parking_lot::RawRwLock",
+  { path = "std::collections::HashMap", reason = "use ihash::HashMap instead" },
+  { path = "std::collections::HashSet", reason = "use ihash::HashSet instead" },
+  { path = "std::collections::hash_map::RandomState", reason = "use ihash::IBuildHasher instead" },
+  { path = "std::hash::RandomState", reason = "use ihash::IBuildHasher instead" },
+  { path = "std::collections::hash_map::DefaultHasher", reason = "use ihash::IHasher instead" },
+  { path = "std::hash::DefaultHasher", reason = "use ihash::IHasher instead" }
 ]
 
-# Runtime-facing code must not create threads or processes behind the
-# executor's back, and must not introduce a second cross-core channel or
-# condition variable beside the hio primitives.
 disallowed-methods = [
   { path = "std::thread::spawn", reason = "use hio_exec / BlockingPool instead" },
   { path = "std::thread::Builder::spawn", reason = "use hio_exec / BlockingPool instead" },
@@ -37,8 +29,6 @@ disallowed-methods = [
   { path = "std::sync::Condvar::new", reason = "use hio_sync instead" }
 ]
 
-# Library code never writes to the process standard streams directly; the
-# binary or test harness owns that output. `dbg!` is a debugging leftover.
 disallowed-macros = [
   { path = "std::dbg", reason = "remove before landing" },
   { path = "std::println", reason = "library code must not write to stdout" },

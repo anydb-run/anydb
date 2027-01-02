@@ -53,5 +53,18 @@ members = []
 unused_unsafe = "deny"
 
 [lints.clippy]
-# Every unsafe block carries an English `// SAFETY:` invariant note.
+disallowed_types = "deny"
+disallowed_methods = "deny"
+disallowed_macros = "deny"
 undocumented_unsafe_blocks = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+mem_forget = "deny"
+exit = "deny"
+borrow_as_ptr = "deny"
+as_ptr_cast_mut = "deny"
+cast_ptr_alignment = "deny"
+transmute_ptr_to_ptr = "deny"
+useless_transmute = "deny"
+transmutes_expressible_as_ptr_casts = "deny"
