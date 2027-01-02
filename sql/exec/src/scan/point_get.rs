@@ -1,6 +1,26 @@
 use anydb_store::ReadShape;
 use anydb_tuple::RowKeyAad;
 
+/// Direct point or batch point lookup with residual filtering and row locks.
+pub struct PointGetExec<B: KvStore> {
+  store: TableStore,
+  txn: SqlTxnHandle<B>,
+  handle_li: Vec<Handle>,
+  projection: Vec<ColId>,
+  out_ty: SharedColTy,
+  sys_col_li: Vec<SystemColumn>,
+  residual: Option<Predicate>,
+  lock: Option<(LockStrength, LockWait)>,
+  shape: ReadShape,
+  done: bool,
+  /// Decoded rows waiting for a bounded pull.
+  pending_row_li: Vec<DataRow>,
+  /// Next row of the pending buffer.
+  cursor: usize,
+  /// Whether the single lookup already ran.
+  fetched: bool,
+}
+
 impl<B: KvStore> PointGetExec<B> {
   /// Creates a point lookup.
   pub fn new(

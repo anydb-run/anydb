@@ -4,11 +4,12 @@ use anydb_rel_sys::{
   CONTROL_PLANE_SCHEMA_LI, CREDENTIAL_COL_VERIFIER, CREDENTIAL_SCHEMA, CRON_JOB_SCHEMA, GrantRow,
   OutboxEntry, PRINCIPAL_KIND_SYSTEM, PrincipalPgRow, PrincipalRow, RESOURCE_SCHEMA, TENANT_SCHEMA,
   TLS_CERT_COL_KEY_ENC, TLS_CERT_STORE_SCHEMA, TlsCertStoreRecord, WORKER_SECRET_COL_CIPHERTEXT,
-  WORKER_SECRET_SCHEMA, control_plane_schema, validate_grant_row, validate_principal_row,
-  validate_tls_cert_record,
+  WORKER_SECRET_SCHEMA, control_plane_schema, tls_cert_aad, validate_grant_row,
+  validate_principal_row, validate_tls_cert_record,
 };
 use anydb_spi_rel::{CdcMode, StaticHandleLayout, StaticTable, TableKind, WritePolicy};
 use anydb_spi_type::{SqlType, TableId, TenantId};
+use chunk_aead::{AAD_V2_DOMAIN, AAD_V2_KIND_ENVELOPE, ENVELOPE_AAD_V2_FIXED_LEN};
 
 #[test]
 fn all_r03_schemas_are_valid_and_unique() {
@@ -152,4 +153,40 @@ fn gv4_29_grant_rejects_reserved_and_elevated_capability_bits() {
     ..base
   };
   assert!(validate_grant_row(&root_all, true).is_ok());
+}
+
+#[test]
+fn fd2_26_tls_cert_aad_uses_aadv2_and_separates_fields() {
+  let aad = tls_cert_aad(7, "mail.example.org", 3, 2).expect("aad");
+  assert!(aad.starts_with(AAD_V2_DOMAIN));
+  assert_eq!(aad[AAD_V2_DOMAIN.len()], AAD_V2_KIND_ENVELOPE);
+  assert_eq!(
+    aad.len(),
+    ENVELOPE_AAD_V2_FIXED_LEN + "mail.example.org".len()
+  );
+
+  // Domain separation across tenant_id, host_norm, version, enc_key_ver, and embedded NULs.
+  assert_ne!(
+    aad,
+    tls_cert_aad(8, "mail.example.org", 3, 2).expect("tenant")
+  );
+  assert_ne!(
+    aad,
+    tls_cert_aad(7, "smtp.example.org", 3, 2).expect("host")
+  );
+  assert_ne!(
+    aad,
+    tls_cert_aad(7, "mail.example.org", 4, 2).expect("version")
+  );
+  assert_ne!(
+    aad,
+    tls_cert_aad(7, "mail.example.org", 3, 3).expect("enc_key_ver")
+  );
+  assert_ne!(
+    tls_cert_aad(7, "a\0b", 3, 2).expect("nul host 1"),
+    tls_cert_aad(7, "a", 3, 2).expect("nul host 2")
+  );
+
+  let too_long = "a".repeat(usize::from(u16::MAX) + 1);
+  assert!(tls_cert_aad(7, &too_long, 3, 2).is_err());
 }

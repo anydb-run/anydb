@@ -13,7 +13,7 @@
 
 use anydb_sql_ir::PolicyCommand;
 
-use super::{Cmd, RlsPolicy};
+use super::Cmd;
 use crate::catalog::{PolicyMeta, TableSnapshot};
 
 /// View security context: `SECURITY INVOKER` runs as the caller, while
@@ -207,35 +207,16 @@ impl PolicyRow for PolicyMeta {
   }
 }
 
-impl PolicyRow for RlsPolicy {
-  #[inline]
-  fn is_permissive(&self) -> bool {
-    self.is_permissive
-  }
-}
-
-/// One contributing policy row with its extracted predicate.
-#[derive(Debug, Clone)]
-pub(crate) struct QualRef<'a, P, Q> {
-  /// Catalog position, keeping cross-group order deterministic for error
-  /// attribution.
-  pub row_pos: usize,
-  /// The contributing row.
-  pub row: &'a P,
-  /// Extracted predicate.
-  pub qual: Q,
-}
-
 /// One sub-command's contributing policy rows, split by combination rule.
 #[derive(Debug, Clone)]
-pub(crate) struct RowGroup<'a, P, Q> {
+pub(crate) struct RowGroup<'a, P> {
   /// Rows combined with `OR`, in catalog order.
-  pub permissive_li: Vec<QualRef<'a, P, Q>>,
+  pub permissive_li: Vec<&'a P>,
   /// Rows combined with `AND` over the permissive result, in catalog order.
-  pub restrictive_li: Vec<QualRef<'a, P, Q>>,
+  pub restrictive_li: Vec<&'a P>,
 }
 
-impl<'a, P, Q> Default for RowGroup<'a, P, Q> {
+impl<'a, P> Default for RowGroup<'a, P> {
   fn default() -> Self {
     Self {
       permissive_li: Vec::new(),
@@ -244,46 +225,37 @@ impl<'a, P, Q> Default for RowGroup<'a, P, Q> {
   }
 }
 
-impl<'a, P, Q> RowGroup<'a, P, Q> {
+impl<'a, P> RowGroup<'a, P> {
   /// Whether no permissive row authorizes the command.
   pub fn is_default_deny(&self) -> bool {
     self.permissive_li.is_empty()
   }
 }
 
-/// Whether a policy declared for `declared` also covers the `sub` command.
-#[inline]
-pub(crate) fn cmd_covers(declared: PolicyCommand, sub: PolicyCommand) -> bool {
-  declared == PolicyCommand::All || declared == sub
-}
-
-/// The single policy-selection engine shared by the catalog-facing
-/// [`select_policy`] family and the typed [`RlsPlanner`](super::RlsPlanner).
+/// Policy-selection engine used by the [`select_policy`] family.
 ///
 /// Splits the rows one sub-command enforces into the two combination groups.
 /// `applicable` rejects rows excluded by command, identity or table; `qual_of`
 /// extracts the contributing predicate and returns `None` for a row that
 /// cannot contribute to the requested branch, so a branch with zero permissive
-/// rows stays default-deny. Both groups keep catalog order and `row_pos`
-/// preserves the cross-group order.
+/// rows stays default-deny. Both groups keep catalog order.
 pub(crate) fn group_rows<'a, P: PolicyRow, Q>(
   row_li: impl IntoIterator<Item = &'a P>,
   applicable: impl Fn(&'a P) -> bool,
   qual_of: impl Fn(&'a P) -> Option<Q>,
-) -> RowGroup<'a, P, Q> {
+) -> RowGroup<'a, P> {
   let mut group = RowGroup::default();
-  for (row_pos, row) in row_li.into_iter().enumerate() {
+  for row in row_li {
     if !applicable(row) {
       continue;
     }
-    let Some(qual) = qual_of(row) else {
+    if qual_of(row).is_none() {
       continue;
-    };
-    let entry = QualRef { row_pos, row, qual };
+    }
     if row.is_permissive() {
-      group.permissive_li.push(entry);
+      group.permissive_li.push(row);
     } else {
-      group.restrictive_li.push(entry);
+      group.restrictive_li.push(row);
     }
   }
   group
@@ -357,16 +329,8 @@ fn select_filtered<'a>(
   };
   PolicySelection {
     state,
-    permissive_li: group
-      .permissive_li
-      .into_iter()
-      .map(|entry| entry.row)
-      .collect(),
-    restrictive_li: group
-      .restrictive_li
-      .into_iter()
-      .map(|entry| entry.row)
-      .collect(),
+    permissive_li: group.permissive_li,
+    restrictive_li: group.restrictive_li,
   }
 }
 

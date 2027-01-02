@@ -56,8 +56,8 @@ pub use tls_cert::{
   normalize_tls_host, tls_cert_aad, validate_tls_cert_record,
 };
 pub use validate::{
-  OutboxKvRow, TRIGGER_HARD_MAX_DEPTH, encode_outbox_row_with, insert_grant, validate_grant_row,
-  validate_principal_member_row, validate_principal_row, validate_resource_row,
+  OutboxKvRow, TRIGGER_HARD_MAX_DEPTH, encode_outbox_row_with, insert_grant, insert_grant_scoped,
+  validate_grant_row, validate_principal_member_row, validate_principal_row, validate_resource_row,
   validate_trigger_rule_row, validate_worker_secret_row,
 };
 

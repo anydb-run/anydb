@@ -70,6 +70,12 @@ impl DetachFsm {
     self.phase
   }
 
+  /// Authoritative fence timestamp observed by [`Self::poll`].
+  #[inline]
+  pub const fn fence_ts(&self) -> u64 {
+    self.fence_ts
+  }
+
   /// Moves from attached to pending detach.
   pub(crate) fn begin(&mut self, fence_ts: u64) -> Result<()> {
     if self.phase != DetachPhase::Attached {
@@ -103,6 +109,12 @@ impl DetachFsm {
 }
 
 /// Starts a detach after persisting the fence in the catalog.
+///
+/// The commit TSO returned by [`PartitionHost::commit_catalog`] is the single
+/// authoritative `PendingDetach` fence timestamp stored in both `dir` and the
+/// returned [`DetachFsm`]. Hosts persisting `PartitionState::PendingDetach`
+/// must store that same timestamp in the catalog record so crash recovery
+/// observes the identical schema barrier.
 pub async fn begin_detach<H: PartitionHost>(
   host: &mut H,
   dir: &mut PartitionDirectory,
@@ -151,10 +163,24 @@ pub async fn begin_detach<H: PartitionHost>(
   if let Some(scheme) = dir.scheme_mut(parent) {
     scheme.schema_epoch = epoch;
   }
-  dir.begin_detach(path, fence_ts)?;
+  dir.begin_detach(path, commit_ts)?;
   let mut fsm = DetachFsm::new(path.to_vec(), phys_table_id);
   fsm.phys_li = dir.phys_subtree(path)?;
   fsm.begin(commit_ts)?;
+  Ok(fsm)
+}
+
+/// Rebuilds a [`DetachFsm`] from a persisted `PendingDetach` directory entry
+/// after a restart so subsequent [`poll_detach`] calls reuse the exact same
+/// authoritative `fence_ts`.
+pub fn resume_detach(dir: &PartitionDirectory, path: &[usize]) -> Result<DetachFsm> {
+  let part = dir.part(path).ok_or(Error::InvalidPartitionPath)?;
+  let PartitionState::PendingDetach { fence_ts } = part.meta.state else {
+    return Err(Error::DetachState("partition is not pending detach"));
+  };
+  let mut fsm = DetachFsm::new(path.to_vec(), part.meta.phys_table_id);
+  fsm.phys_li = dir.phys_subtree(path)?;
+  fsm.begin(fence_ts)?;
   Ok(fsm)
 }
 

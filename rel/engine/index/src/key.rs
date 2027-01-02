@@ -161,15 +161,13 @@ impl Handle {
   }
 }
 
-/// Hash hint of the HNSW graph node of one row handle.
+/// Legacy hash hint of the HNSW graph node of one row handle.
 ///
-/// An integer handle uses its two's-complement bit pattern; a common handle
-/// hashes its base-row bytes, so two handles may share one hint. Callers that
-/// own a graph address it through [`crate::KvHnswIndex::bind_node`], which keeps
-/// the persisted mapping authoritative and re-hashes collisions.
+/// Retained temporarily for external test `db/pg/engine/tests/vector/r4c3b2b_hnsw_bind_wiring.rs`;
+/// production mapping uses monotonic sequence allocation in `hnsw/kv/mapping.rs`.
 pub fn hnsw_node_id(handle: &Handle) -> u64 {
   match handle {
-    Handle::Int(value) => *value as u64,
+    Handle::Int(value) => value.cast_unsigned(),
     Handle::Common(raw) => ihash::hash64(raw),
   }
 }

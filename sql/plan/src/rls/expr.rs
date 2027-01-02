@@ -2,7 +2,7 @@
 
 use core::mem;
 
-use super::{RlsError, RlsPred, RlsResult, RlsRow};
+use super::RlsPred;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RlsExpr {
@@ -185,36 +185,6 @@ impl RlsExpr {
       }
       _ if self.is_leakproof() => (self.clone(), Self::True),
       _ => (Self::True, self.clone()),
-    }
-  }
-
-  /// Evaluates the expression against one partially evaluated row.
-  pub fn eval(&self, row: &RlsRow) -> RlsResult<bool> {
-    match self {
-      Self::True => Ok(true),
-      Self::False => Ok(false),
-      Self::Pred(pred) => row
-        .pred_li
-        .get(pred.name.as_ref())
-        .copied()
-        .ok_or_else(|| RlsError::MissingPredicate(pred.name.clone())),
-      Self::And(item_li) => {
-        for item in item_li {
-          if !item.eval(row)? {
-            return Ok(false);
-          }
-        }
-        Ok(true)
-      }
-      Self::Or(item_li) => {
-        for item in item_li {
-          if item.eval(row)? {
-            return Ok(true);
-          }
-        }
-        Ok(false)
-      }
-      Self::Not(inner) => Ok(!inner.eval(row)?),
     }
   }
 }

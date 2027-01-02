@@ -18,8 +18,10 @@ use core::{
 };
 
 use anydb_catalog::PartitionMeta as CatalogPartitionMeta;
+use anydb_hash::SipHash24;
 use hipstr::{LocalHipByt, LocalHipStr};
 
+pub use crate::decimal::DecimalKey;
 use crate::error::{Error, Result};
 
 /// A partition key value.
@@ -40,7 +42,7 @@ pub enum PartValue {
   Uint(u64),
   /// `float4` or `float8`, ordered with [`f64::total_cmp`].
   Float(FloatKey),
-  /// Exact decimal with a fixed scale.
+  /// Exact decimal with arbitrary-precision `numeric` and non-finite support.
   Decimal(DecimalKey),
   /// Text compared in C-collation byte order.
   Text(LocalHipStr<'static>),
@@ -121,21 +123,7 @@ impl PartValue {
     }
   }
 
-  /// Sort rank used only when two different non-null families meet.
-  const fn rank(&self) -> u8 {
-    match self {
-      Self::Bool(_) => 0,
-      Self::Int(_) => 1,
-      Self::Uint(_) => 2,
-      Self::Float(_) => 3,
-      Self::Decimal(_) => 4,
-      Self::Text(_) => 5,
-      Self::Bytes(_) => 6,
-      Self::Null => 7,
-    }
-  }
-
-  /// Short type tag written into the canonical hash preimage.
+  /// Canonical type tag used for cross-family ordering and the hash preimage.
   const fn tag(&self) -> u8 {
     match self {
       Self::Bool(_) => 0,
@@ -170,7 +158,7 @@ impl Ord for PartValue {
       (Self::Decimal(left), Self::Decimal(right)) => left.cmp(right),
       (Self::Text(left), Self::Text(right)) => left.cmp(right),
       (Self::Bytes(left), Self::Bytes(right)) => left.cmp(right),
-      _ => self.rank().cmp(&other.rank()),
+      _ => self.tag().cmp(&other.tag()),
     }
   }
 }
@@ -226,100 +214,6 @@ impl Hash for FloatKey {
   fn hash<H: Hasher>(&self, state: &mut H) {
     state.write_u64(self.bit_pattern());
   }
-}
-
-/// Exact decimal with a signed mantissa and a non-negative scale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DecimalKey {
-  mantissa: i128,
-  scale: u32,
-}
-
-impl DecimalKey {
-  /// Builds one decimal value with trailing fractional zeros removed.
-  ///
-  /// Normalizing here keeps the derived `PartialEq`, `Eq` and `Hash` canonical,
-  /// so `1.50` and `1.5` are one value with one hash. Zero always becomes
-  /// `(0, 0)`.
-  pub const fn new(mut mantissa: i128, mut scale: u32) -> Self {
-    if mantissa == 0 {
-      return Self {
-        mantissa: 0,
-        scale: 0,
-      };
-    }
-    while scale > 0 && mantissa % 10 == 0 {
-      mantissa /= 10;
-      scale -= 1;
-    }
-    Self { mantissa, scale }
-  }
-
-  /// Signed mantissa.
-  pub const fn mantissa(self) -> i128 {
-    self.mantissa
-  }
-
-  /// Digits after the decimal point.
-  pub const fn scale(self) -> u32 {
-    self.scale
-  }
-}
-
-impl PartialOrd for DecimalKey {
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
-  }
-}
-
-impl Ord for DecimalKey {
-  fn cmp(&self, other: &Self) -> Ordering {
-    match self.scale.cmp(&other.scale) {
-      Ordering::Equal => self.mantissa.cmp(&other.mantissa),
-      // Only the coarser scale is widened; dividing the finer one would
-      // truncate and break `Ord` transitivity.
-      Ordering::Less => compare_scaled(self.mantissa, other.mantissa, other.scale - self.scale),
-      Ordering::Greater => {
-        compare_scaled(other.mantissa, self.mantissa, self.scale - other.scale).reverse()
-      }
-    }
-  }
-}
-
-/// Largest power of ten whose value still fits in `i128`.
-const MAX_SAFE_POW10: u32 = 38;
-
-/// Compares `left * 10^diff` against `right` without overflowing.
-///
-/// The exponent is widened in safe chunks. Once a chunk overflows, the product
-/// magnitude already exceeds every `i128`, so the sign of `left` decides
-/// against the bounded `right`.
-fn compare_scaled(left: i128, right: i128, diff: u32) -> Ordering {
-  if left == 0 {
-    return 0_i128.cmp(&right);
-  }
-  let mut value = left;
-  let mut remaining = diff;
-  while remaining > 0 {
-    let step = remaining.min(MAX_SAFE_POW10);
-    match 10_i128
-      .checked_pow(step)
-      .and_then(|factor| value.checked_mul(factor))
-    {
-      Some(next) => {
-        value = next;
-        remaining -= step;
-      }
-      None => {
-        return if value > 0 {
-          Ordering::Greater
-        } else {
-          Ordering::Less
-        };
-      }
-    }
-  }
-  value.cmp(&right)
 }
 
 /// One endpoint of a range partition.
@@ -426,97 +320,6 @@ pub const HASH_PARTITION_SEED: u64 = CatalogPartitionMeta::HASH_PARTITION_SEED;
 /// PostgreSQL `hash_combine64` mixing constant (`src/include/common/hashfn.h`).
 pub const HASH_COMBINE_MAGIC: u64 = CatalogPartitionMeta::HASH_COMBINE_MAGIC;
 
-/// Streaming SipHash-2-4 state with a fixed 128-bit key and 8-byte block buffer.
-struct SipHash24 {
-  v0: u64,
-  v1: u64,
-  v2: u64,
-  v3: u64,
-  buf: [u8; 8],
-  buf_len: usize,
-  total_len: usize,
-}
-
-impl SipHash24 {
-  #[inline]
-  const fn new(k0: u64, k1: u64) -> Self {
-    Self {
-      v0: k0 ^ 0x736f_6d65_7073_6575,
-      v1: k1 ^ 0x646f_7261_6e64_6f6d,
-      v2: k0 ^ 0x6c79_6765_6e65_7261,
-      v3: k1 ^ 0x7465_6462_7974_6573,
-      buf: [0; 8],
-      buf_len: 0,
-      total_len: 0,
-    }
-  }
-
-  #[inline(always)]
-  fn sip_round(&mut self) {
-    self.v0 = self.v0.wrapping_add(self.v1);
-    self.v1 = self.v1.rotate_left(13);
-    self.v1 ^= self.v0;
-    self.v0 = self.v0.rotate_left(32);
-    self.v2 = self.v2.wrapping_add(self.v3);
-    self.v3 = self.v3.rotate_left(16);
-    self.v3 ^= self.v2;
-    self.v0 = self.v0.wrapping_add(self.v3);
-    self.v3 = self.v3.rotate_left(21);
-    self.v3 ^= self.v0;
-    self.v2 = self.v2.wrapping_add(self.v1);
-    self.v1 = self.v1.rotate_left(17);
-    self.v1 ^= self.v2;
-    self.v2 = self.v2.rotate_left(32);
-  }
-
-  #[inline(always)]
-  fn compress(&mut self, msg: u64) {
-    self.v3 ^= msg;
-    self.sip_round();
-    self.sip_round();
-    self.v0 ^= msg;
-  }
-
-  #[inline]
-  fn write(&mut self, mut data: &[u8]) {
-    self.total_len = self.total_len.wrapping_add(data.len());
-    if self.buf_len > 0 {
-      let take = (8 - self.buf_len).min(data.len());
-      self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-      self.buf_len += take;
-      data = &data[take..];
-      if self.buf_len == 8 {
-        let msg = u64::from_le_bytes(self.buf);
-        self.compress(msg);
-        self.buf_len = 0;
-      }
-    }
-    let (chunks, rem) = data.as_chunks::<8>();
-    for chunk in chunks {
-      self.compress(u64::from_le_bytes(*chunk));
-    }
-    if !rem.is_empty() {
-      self.buf[..rem.len()].copy_from_slice(rem);
-      self.buf_len = rem.len();
-    }
-  }
-
-  #[inline]
-  fn finish(mut self) -> u64 {
-    let mut tail = ((self.total_len & 0xff) as u64) << 56;
-    for (idx, &byte) in self.buf[..self.buf_len].iter().enumerate() {
-      tail |= u64::from(byte) << (idx * 8);
-    }
-    self.compress(tail);
-    self.v2 ^= 0xff;
-    self.sip_round();
-    self.sip_round();
-    self.sip_round();
-    self.sip_round();
-    self.v0 ^ self.v1 ^ self.v2 ^ self.v3
-  }
-}
-
 /// PostgreSQL `hash_combine64` (`src/include/common/hashfn.h`).
 #[inline]
 const fn hash_combine64(a: u64, b: u64) -> u64 {
@@ -524,6 +327,13 @@ const fn hash_combine64(a: u64, b: u64) -> u64 {
     .wrapping_add(HASH_COMBINE_MAGIC)
     .wrapping_add(a << 54)
     .wrapping_add(a >> 7)
+}
+
+pub(crate) fn usize_to_u64_sat(len: usize) -> u64 {
+  let Ok(v) = u64::try_from(len) else {
+    return u64::MAX;
+  };
+  v
 }
 
 /// Hashes one non-null `PartValue` using the canonical v1 preimage layout.
@@ -536,16 +346,15 @@ fn hash_single_value_v1(value: &PartValue) -> u64 {
     PartValue::Int(value) => hasher.write(&value.to_be_bytes()),
     PartValue::Uint(value) => hasher.write(&value.to_be_bytes()),
     PartValue::Float(value) => hasher.write(&value.bit_pattern().to_be_bytes()),
-    PartValue::Decimal(value) => {
-      hasher.write(&value.mantissa().to_be_bytes());
-      hasher.write(&value.scale().to_be_bytes());
-    }
+    PartValue::Decimal(value) => value.write_hash_preimage(&mut hasher),
     PartValue::Text(value) => {
-      hasher.write(&(value.len() as u64).to_be_bytes());
+      let len = usize_to_u64_sat(value.len());
+      hasher.write(&len.to_be_bytes());
       hasher.write(value.as_bytes());
     }
     PartValue::Bytes(value) => {
-      hasher.write(&(value.len() as u64).to_be_bytes());
+      let len = usize_to_u64_sat(value.len());
+      hasher.write(&len.to_be_bytes());
       hasher.write(value.as_ref());
     }
   }
@@ -589,7 +398,10 @@ pub fn hash_remainder_versioned(
   layout_id: u16,
 ) -> Result<u32> {
   let row_hash = durable_hash_value(key, algo_version, layout_id)?;
-  Ok((row_hash % u64::from(modulus.get())) as u32)
+  let Ok(rem) = u32::try_from(row_hash % u64::from(modulus.get())) else {
+    return Ok(0);
+  };
+  Ok(rem)
 }
 
 /// Hash remainder a key tuple routes to under the durable v1 layout.
@@ -597,5 +409,8 @@ pub fn hash_remainder_versioned(
 /// Routing, pruning, attach checks and replication all share this single
 /// durable hash definition instead of a volatile runtime hasher.
 pub fn hash_remainder(key: &[PartValue], modulus: NonZeroU32) -> u32 {
-  (durable_hash_value_v1(key) % u64::from(modulus.get())) as u32
+  let Ok(rem) = u32::try_from(durable_hash_value_v1(key) % u64::from(modulus.get())) else {
+    return 0;
+  };
+  rem
 }

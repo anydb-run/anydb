@@ -8,7 +8,7 @@
 use anydb_spi_kv::KvStore;
 
 use super::SqlTxn;
-use crate::usage::sidecar_object_byte;
+use crate::sidecar_object_byte;
 
 impl<B: KvStore> SqlTxn<B> {
   /// Records an already-computed signed sidecar storage byte delta.

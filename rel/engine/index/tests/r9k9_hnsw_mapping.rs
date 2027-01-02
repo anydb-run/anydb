@@ -6,7 +6,6 @@ use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_index::{
   Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, NodeWrite, REVERSE_TAG, VectorMetric,
-  hnsw_node_id,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
@@ -221,7 +220,10 @@ const RETIRED_PROBE_MAX: u64 = 32;
 
 /// Reproduces one retired probe candidate locally.
 fn retired_probe_node_id(handle: &Handle, salt: u64) -> u64 {
-  let base = hnsw_node_id(handle);
+  let base = match handle {
+    Handle::Int(value) => value.cast_unsigned(),
+    Handle::Common(raw) => ihash::hash64(raw),
+  };
   if salt == 0 {
     return base;
   }

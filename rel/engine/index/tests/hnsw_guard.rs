@@ -7,7 +7,7 @@ use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_index::{
   ADJACENCY_TAG, DELTA_TAG, Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, NodeWrite, REVERSE_TAG,
-  VectorMetric, encode_node_layers, encode_vector, hnsw_node_id,
+  VectorMetric, encode_node_layers, encode_vector,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
@@ -67,14 +67,14 @@ const RETIRED_PROBE_MAX: u64 = 32;
 
 /// Reproduces one retired probe candidate locally.
 fn retired_probe_node_id(handle: &Handle, salt: u64) -> u64 {
-  let base = hnsw_node_id(handle);
+  let base = match handle {
+    Handle::Int(v) => v.cast_unsigned(),
+    Handle::Common(raw) => ihash::hash64(raw),
+  };
   if salt == 0 {
     return base;
   }
-  let mut seed = [0_u8; 16];
-  seed[..8].copy_from_slice(&base.to_be_bytes());
-  seed[8..].copy_from_slice(&salt.to_be_bytes());
-  ihash::hash64(&seed)
+  ihash::hash64(&[base.to_be_bytes(), salt.to_be_bytes()].concat())
 }
 
 /// Reads the persisted entry point of one graph.
@@ -126,7 +126,7 @@ fn common_handle_binding_never_steals_another_row_node() -> TestResult {
 
     // Pin handle A on the hash hint handle B would derive, which is exactly the
     // collision a bare 64-bit hash produces for two real rows.
-    let hint_b = hnsw_node_id(&handle_b);
+    let hint_b = retired_probe_node_id(&handle_b, 0);
     seed_mapping(&index, hint_b, &handle_a, budget).await?;
 
     let node_b = index.bind_node(&handle_b, budget).await?;
@@ -203,7 +203,7 @@ fn common_binding_skips_a_node_claimed_by_an_integer_handle() -> TestResult {
     let mut index = KvHnswIndex::new(kv, spec(55), VectorMetric::L2, 16)?;
     let budget = TimeoutBudget::empty();
     let handle = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 9]);
-    let occupied = hnsw_node_id(&handle);
+    let occupied = retired_probe_node_id(&handle, 0);
     // An integer handle owns its primary-key bit pattern forever, so the common
     // handle must receive a different monotonic node.
     seed_mapping(&index, occupied, &Handle::Int(occupied as i64), budget).await?;

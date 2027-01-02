@@ -19,6 +19,7 @@ ihash.workspace = true
 log.workspace = true
 anydb_base.workspace = true
 anydb_catalog.workspace = true
+anydb_hash.workspace = true
 anydb_tuple.workspace = true
 thiserror.workspace = true
 anydb_spi_kv.workspace = true

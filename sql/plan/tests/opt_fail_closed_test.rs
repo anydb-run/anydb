@@ -8,7 +8,7 @@ use anydb_catalog::{
   ReplicaIdentity, TableMeta,
 };
 use anydb_expr::{BinaryOp, ExprId, ExprIr, ExprNode, FuncId};
-use anydb_index::{HnswKindConfig, VectorMetric, encode_expr, encode_hnsw_kind_raw};
+use anydb_index::{HnswKindConfig, VectorMetric, encode_expr, try_encode_hnsw_kind_raw};
 use anydb_plan::{
   BoundValue, Error, ExprTy, NoStatsCatalog, PlanIr, PlanNode, ProjectItem, ScanNode, Slot,
   SortKey, StatsCatalog, StatsCatalogSpi, StmtKind, SystemColumn, TableSnapshot,
@@ -320,7 +320,7 @@ fn corrupt_hnsw_kind_raw_propagates_corrupt_index_meta() -> TestResult {
 
   let mut good_hnsw = plain_index(22, "good_hnsw_idx", vec![ColId::new(4)]);
   good_hnsw.kind = IndexKind::Hnsw {
-    raw: encode_hnsw_kind_raw(HnswKindConfig::new(VectorMetric::L2, 16, 64), true),
+    raw: try_encode_hnsw_kind_raw(HnswKindConfig::new(VectorMetric::L2, 16, 64), true)?,
   };
   meta.index_li = vec![good_hnsw];
   catalog.insert(meta.table_id, meta);

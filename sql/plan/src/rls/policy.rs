@@ -1,4 +1,4 @@
-//! Catalog policy rows and view security modes.
+//! Catalog policy rows.
 
 use anydb_base::RoleId;
 
@@ -80,92 +80,5 @@ impl RlsPolicy {
     self.role_li.is_empty()
       || self.role_li.contains(&role)
       || member_li.iter().any(|member| self.role_li.contains(member))
-  }
-
-  /// `USING` expression when declared; policies without `USING` grant no read access.
-  pub(super) fn using_expr_scoped(&self) -> Option<RlsExpr> {
-    let expr = self.using_expr.clone()?;
-    Some(if self.is_leakproof {
-      expr.into_leakproof()
-    } else {
-      expr
-    })
-  }
-
-  /// Effective `WITH CHECK` expression, or `None` when the policy has no qual.
-  ///
-  /// A NULL check qual is skipped, matching PostgreSQL 19
-  /// `add_with_check_options`; the `USING` fallback only applies to an
-  /// `ALL` policy or an `UPDATE` sub-command, never to `INSERT`.
-  pub(super) fn check_of(&self, sub_cmd: PolicyCmd) -> Option<RlsExpr> {
-    let expr = match &self.with_check_expr {
-      Some(expr) => expr.clone(),
-      None => {
-        if self.cmd != PolicyCmd::All && sub_cmd != PolicyCmd::Update {
-          return None;
-        }
-        self.using_expr.clone()?
-      }
-    };
-    Some(if self.is_leakproof {
-      expr.into_leakproof()
-    } else {
-      expr
-    })
-  }
-}
-
-/// View security context: `SECURITY INVOKER` runs as the caller, while
-/// `SECURITY DEFINER` runs as the view owner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RlsSecurity {
-  /// `SECURITY INVOKER`.
-  #[default]
-  Invoker,
-  /// `SECURITY DEFINER`.
-  Definer {
-    /// Owner whose privileges, role memberships and policies apply.
-    owner: RoleId,
-    /// `rolbypassrls` of `owner`.
-    owner_bypass_rls: bool,
-    /// Whether `owner` owns the table.
-    owner_is_owner: bool,
-  },
-}
-
-impl RlsSecurity {
-  /// Builds a `SECURITY DEFINER` context from the owner's privilege flags.
-  #[inline]
-  pub const fn definer(owner: RoleId, owner_bypass_rls: bool, owner_is_owner: bool) -> Self {
-    Self::Definer {
-      owner,
-      owner_bypass_rls,
-      owner_is_owner,
-    }
-  }
-
-  /// Role whose policies apply inside the view.
-  #[inline]
-  pub const fn effective_role(self, invoker: RoleId) -> RoleId {
-    match self {
-      Self::Invoker => invoker,
-      Self::Definer { owner, .. } => owner,
-    }
-  }
-
-  /// Privilege flags that apply inside the view.
-  ///
-  /// An invoker context keeps the caller's flags; a definer context uses the
-  /// owner's flags and never the caller's.
-  #[inline]
-  pub const fn effective_privilege(self, bypass_rls: bool, is_owner: bool) -> (bool, bool) {
-    match self {
-      Self::Invoker => (bypass_rls, is_owner),
-      Self::Definer {
-        owner_bypass_rls,
-        owner_is_owner,
-        ..
-      } => (owner_bypass_rls, owner_is_owner),
-    }
   }
 }

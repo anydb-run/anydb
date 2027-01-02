@@ -5,8 +5,8 @@ use std::cell::RefCell;
 
 use anydb_base::TimeoutBudget;
 use anydb_partition::{
-  Error, PartBound, PartValue, PartitionCatalogReq, PartitionHost, Result, ScanOrder,
-  ScanPartOutcome, ScanReq, ScanRow,
+  Error, HASH_ALGO_PG_V1, HASH_LAYOUT_PG_V1, PartBound, PartValue, PartitionCatalogReq,
+  PartitionHost, PartitionState, Result, ScanOrder, ScanPartOutcome, ScanReq, ScanRow,
 };
 use ihash::{HashMap, HashMapExt};
 
@@ -42,6 +42,12 @@ pub struct MemHost {
   pub reverse_page: Cell<bool>,
   /// Committed catalog transitions as `(schema_epoch, expected_epoch, bound)`.
   pub catalog_log: RefCell<Vec<CatalogTransition>>,
+  /// Authoritative commit TSO returned by `commit_catalog`.
+  pub commit_ts: Cell<u64>,
+  /// Durable partition states recorded by `commit_catalog`.
+  pub state_log: RefCell<Vec<PartitionState>>,
+  /// Fence timestamps passed to `schema_barrier`.
+  pub barrier_log: RefCell<Vec<u64>>,
 }
 
 impl MemHost {
@@ -57,6 +63,9 @@ impl MemHost {
       page_cap: Cell::new(0),
       reverse_page: Cell::new(false),
       catalog_log: RefCell::new(Vec::new()),
+      commit_ts: Cell::new(1),
+      state_log: RefCell::new(Vec::new()),
+      barrier_log: RefCell::new(Vec::new()),
     }
   }
 }
@@ -131,21 +140,34 @@ impl PartitionHost for MemHost {
     bound_li: &[PartBound],
     _budget: TimeoutBudget,
   ) -> impl Future<Output = Result<u64>> {
-    let cnt = self.table_li.get(&phys_table_id).map_or(0, |data| {
-      data
-        .matching_li
-        .iter()
-        .filter(|key| bound_li.iter().any(|bound| bound.matches(key)))
-        .count() as u64
-    });
-    async move { Ok(cnt) }
+    let res: Result<u64> = (|| {
+      let Some(data) = self.table_li.get(&phys_table_id) else {
+        return Ok(0);
+      };
+      let mut cnt = 0_u64;
+      for key in &data.matching_li {
+        let mut matched = false;
+        for bound in bound_li {
+          if bound.matches_versioned(key, HASH_ALGO_PG_V1, HASH_LAYOUT_PG_V1)? {
+            matched = true;
+            break;
+          }
+        }
+        if matched {
+          cnt = cnt.saturating_add(1);
+        }
+      }
+      Ok(cnt)
+    })();
+    async move { res }
   }
 
   fn schema_barrier(
     &self,
-    _schema_ver: u64,
+    schema_ver: u64,
     _budget: TimeoutBudget,
   ) -> impl Future<Output = Result<u64>> {
+    self.barrier_log.borrow_mut().push(schema_ver);
     let cnt = self.drain_cnt.get();
     async move { Ok(cnt) }
   }
@@ -159,6 +181,14 @@ impl PartitionHost for MemHost {
     if failed {
       return Err(Error::Host("destroy failed"));
     }
+    let commit_ts = self.commit_ts.get();
+    let recorded_state = match req.state {
+      PartitionState::PendingDetach { .. } => PartitionState::PendingDetach {
+        fence_ts: commit_ts,
+      },
+      other => other,
+    };
+    self.state_log.borrow_mut().push(recorded_state);
     self
       .destroyed_li
       .borrow_mut()
@@ -168,6 +198,6 @@ impl PartitionHost for MemHost {
       req.expected_schema_epoch,
       req.bound.clone(),
     ));
-    Ok(1)
+    Ok(commit_ts)
   }
 }

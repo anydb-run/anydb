@@ -90,8 +90,6 @@ include!("scan/exec/source.rs");
 
 include!("scan/exec/decode.rs");
 
-include!("scan/exec/point.rs");
-
 include!("scan/point_get.rs");
 
 include!("scan/pk.rs");

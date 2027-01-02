@@ -3,7 +3,9 @@
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TableId};
 use anydb_plan::{
   PolicyMeta, PolicyRequest, PolicySelection, PolicySet, PolicyState, SecurityMode, TableSnapshot,
-  evaluate_policy, policy_applies, rls::Cmd, select_policy, select_using_policy,
+  evaluate_policy, policy_applies,
+  rls::{Cmd, RlsExpr, SecurityBarrier, cmd_applies},
+  select_policy, select_using_policy,
 };
 use anydb_spi_type::SqlType;
 use anydb_sql_ir::PolicyCommand;
@@ -505,4 +507,53 @@ fn update_and_delete_add_the_select_read_fence() {
   let update = evaluate_policy(&insert_only, |_, _| false);
   assert_eq!(update.using_li.len(), 1);
   assert_eq!(permissive_using_li(&update), ["editable"]);
+}
+
+#[test]
+fn cmd_applies_and_leakproof_barrier_keep_unsafe_predicates_local() {
+  assert!(cmd_applies(PolicyCommand::Select, Cmd::Merge));
+  assert!(cmd_applies(
+    PolicyCommand::Select,
+    Cmd::InsertOnConflictUpdate
+  ));
+  assert!(!cmd_applies(PolicyCommand::Select, Cmd::Insert));
+  assert!(!cmd_applies(PolicyCommand::Select, Cmd::Delete));
+
+  let barrier = SecurityBarrier::new(&RlsExpr::and_li(vec![
+    RlsExpr::pred("org_ok", true),
+    RlsExpr::pred("secret", false),
+  ]));
+  assert!(barrier.barrier);
+  assert!(barrier.pushdown.is_leakproof());
+  assert!(!barrier.local.is_leakproof());
+
+  let unsafe_filter = barrier.plan_user(RlsExpr::pred("user_secret", false));
+  assert!(unsafe_filter.pushdown.is_leakproof());
+  assert!(!unsafe_filter.policy_local.is_leakproof());
+  assert!(!unsafe_filter.user_local.is_leakproof());
+  assert!(unsafe_filter.user_local.contains_pred("user_secret"));
+  assert!(!unsafe_filter.policy_local.contains_pred("user_secret"));
+  assert!(!unsafe_filter.pushdown.contains_pred("user_secret"));
+  assert!(unsafe_filter.barrier);
+
+  let safe_filter = barrier.plan_user(RlsExpr::pred("user_safe", true));
+  assert!(safe_filter.pushdown.is_leakproof());
+  assert!(safe_filter.pushdown.contains_pred("user_safe"));
+  assert!(safe_filter.user_local.is_true());
+  assert!(safe_filter.barrier);
+
+  let safe_barrier = SecurityBarrier::new(&RlsExpr::pred("safe", true));
+  assert!(!safe_barrier.barrier);
+
+  let leakproof_barrier = SecurityBarrier::new(&RlsExpr::pred("opaque", false).into_leakproof());
+  assert!(!leakproof_barrier.barrier);
+  assert!(leakproof_barrier.pushdown.is_leakproof());
+
+  let or_barrier = SecurityBarrier::new(&RlsExpr::or_li(vec![
+    RlsExpr::pred("safe", true),
+    RlsExpr::pred("opaque", false),
+  ]));
+  assert!(or_barrier.barrier);
+  assert!(or_barrier.pushdown.is_true());
+  assert!(or_barrier.local.contains_pred("opaque"));
 }

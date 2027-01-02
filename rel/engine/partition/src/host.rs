@@ -139,7 +139,12 @@ pub trait PartitionHost {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<u64>>;
 
-  /// Persists one partition catalogue transition and returns its commit TSO.
+  /// Persists one partition catalogue transition and returns its authoritative
+  /// commit TSO.
+  ///
+  /// When committing [`PartitionState::PendingDetach`], the host must persist
+  /// the same authoritative fence timestamp that it returns so crash recovery
+  /// converges on the identical schema barrier.
   fn commit_catalog(
     &mut self,
     req: PartitionCatalogReq<'_>,

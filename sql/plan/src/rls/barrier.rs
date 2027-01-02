@@ -1,6 +1,6 @@
-//! Pushdown barrier and per-action check branches.
+//! Pushdown barrier split for row-level security predicates.
 
-use super::{PolicyCmd, RlsError, RlsExpr};
+use super::RlsExpr;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecurityBarrier {
@@ -53,38 +53,4 @@ pub struct FilterPlan {
   pub user_local: RlsExpr,
   /// Whether the merged plan needs a barrier node.
   pub barrier: bool,
-}
-
-/// One per-action `WITH CHECK` branch with accurate policy attribution.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckBranch {
-  /// Action this branch validates.
-  pub cmd: PolicyCmd,
-  /// Combined check expression, including any Mode A scope.
-  pub expr: RlsExpr,
-  /// First permissive policy that contributed a check qualifier.
-  pub permissive_policy_id: Option<u64>,
-  /// First restrictive policy that contributed a check qualifier.
-  pub restrictive_policy_id: Option<u64>,
-  /// First policy whose effective check expression is explicitly `FALSE`.
-  pub explicit_false_policy_id: Option<u64>,
-}
-
-impl CheckBranch {
-  /// Error reported when this branch rejects a row.
-  pub(super) fn error(&self) -> RlsError {
-    if self.permissive_policy_id.is_none() {
-      return RlsError::DefaultDeny;
-    }
-    if let Some(policy_id) = self.explicit_false_policy_id {
-      return RlsError::PolicyViolation { policy_id };
-    }
-    if let Some(policy_id) = self.restrictive_policy_id {
-      return RlsError::PolicyViolation { policy_id };
-    }
-    match self.permissive_policy_id {
-      Some(policy_id) => RlsError::PolicyViolation { policy_id },
-      None => RlsError::DefaultDeny,
-    }
-  }
 }

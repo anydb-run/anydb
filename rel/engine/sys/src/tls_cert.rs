@@ -2,13 +2,12 @@
 
 use anydb_spi_rel::{RelErr, RelResult, StaticTable, TableSchema};
 use anydb_spi_type::ColId;
+use chunk_aead::{EnvelopeAadV2, envelope_aad_v2};
 use rel_derive::RelTable;
 pub use x509_lite::normalize_tls_host;
 
 /// Column identifier of the hidden `key_enc` column on [`TLS_CERT_STORE_SCHEMA`].
 pub const TLS_CERT_COL_KEY_ENC: ColId = ColId::new(4);
-
-const TLS_CERT_AAD_PREFIX: &[u8] = b"anydb/tls-cert/v1\0";
 
 /// Unified TLS certificate row (`tls_cert_store`, id 56) shared across SMTP, S3, HTTP, and PG.
 #[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
@@ -45,23 +44,29 @@ pub struct TlsCertStoreRecord {
 /// Static schema constant for `tls_cert_store` (id 56).
 pub const TLS_CERT_STORE_SCHEMA: TableSchema = TlsCertStoreRecord::SCHEMA;
 
-/// Builds the domain-separated AEAD AAD binding `(tenant_id, host_norm, version, enc_key_ver)`.
+/// Builds the canonical domain-separated `AADv2` binding `(tenant_id, host_norm, version, enc_key_ver)`.
 pub fn tls_cert_aad(
   tenant_id: u64,
   host_norm: &str,
   version: u64,
   enc_key_ver: u32,
 ) -> RelResult<Vec<u8>> {
-  let host_len = u16::try_from(host_norm.len())
-    .map_err(|_| RelErr::TypeMismatch(Box::from("tls_cert_store host_norm exceeds u16 length")))?;
-  let mut aad = Vec::with_capacity(TLS_CERT_AAD_PREFIX.len() + 8 + 4 + 8 + 2 + host_norm.len());
-  aad.extend_from_slice(TLS_CERT_AAD_PREFIX);
-  aad.extend_from_slice(&tenant_id.to_be_bytes());
-  aad.extend_from_slice(&enc_key_ver.to_be_bytes());
-  aad.extend_from_slice(&version.to_be_bytes());
-  aad.extend_from_slice(&host_len.to_be_bytes());
-  aad.extend_from_slice(host_norm.as_bytes());
-  Ok(aad)
+  if u16::try_from(host_norm.len()).is_err() {
+    return Err(RelErr::TypeMismatch(Box::from(
+      "tls_cert_store host_norm exceeds u16 length",
+    )));
+  }
+  envelope_aad_v2(&EnvelopeAadV2 {
+    cluster_id: [0_u8; 16],
+    tenant_id,
+    bucket_or_table_id: TLS_CERT_STORE_SCHEMA.table_id.get(),
+    incarnation: 0,
+    ver_seq_or_upload_id: version,
+    alg_flags: 0,
+    key_bytes: host_norm.as_bytes(),
+    kek_id: enc_key_ver,
+  })
+  .map_err(|_| RelErr::TypeMismatch(Box::from("tls_cert_store AADv2 encoding failed")))
 }
 
 /// Validates a `tls_cert_store` record before persisting via control-plane transactions.

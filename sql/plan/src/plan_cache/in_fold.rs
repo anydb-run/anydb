@@ -71,6 +71,10 @@ pub(super) fn try_fold_in_list(sql: &str, kw_text: &str, kw_end: usize) -> Optio
   })
 }
 
+fn fits_i64(negative: bool, text: &str) -> bool {
+  text.parse::<i64>().is_ok() || (negative && text.trim_start_matches('0') == "9223372036854775808")
+}
+
 /// Scans one pure literal item (`[+|-]? number` or plain string) inside an `IN` list.
 fn scan_in_item(sql: &str, look: &mut Lexer<'_>, out: &mut String) -> Option<InItemKind> {
   let token = look.next_token().ok()?;
@@ -82,7 +86,7 @@ fn scan_in_item(sql: &str, look: &mut Lexer<'_>, out: &mut String) -> Option<InI
         return None;
       };
       let item_kind = match kind {
-        NumKind::Int if !text.contains('_') => InItemKind::Int,
+        NumKind::Int if !text.contains('_') && fits_i64(negative, text) => InItemKind::Int,
         NumKind::Float if !text.contains('_') => InItemKind::Float,
         _ => return None,
       };
@@ -94,7 +98,7 @@ fn scan_in_item(sql: &str, look: &mut Lexer<'_>, out: &mut String) -> Option<InI
     }
     TokenKind::Number { text, kind } => {
       let item_kind = match kind {
-        NumKind::Int if !text.contains('_') => InItemKind::Int,
+        NumKind::Int if !text.contains('_') && fits_i64(false, text) => InItemKind::Int,
         NumKind::Float if !text.contains('_') => InItemKind::Float,
         _ => return None,
       };

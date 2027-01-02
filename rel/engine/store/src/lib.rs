@@ -18,7 +18,6 @@ mod scope;
 mod spi_rel;
 mod store;
 mod txn;
-mod usage;
 
 pub use anydb_base::SQLSTATE_READ_ONLY_TXN;
 pub use anydb_tuple::SSI_TAG;
@@ -54,4 +53,16 @@ pub use txn::{
     TxnStateTag,
   },
 };
-pub use usage::sidecar_object_byte;
+
+/// Encoded logical bytes of one physical sidecar key/value pair.
+///
+/// The count is the exact physical key width plus the physical value width,
+/// which covers node payloads, edge lists, vectors and their encoding metadata.
+#[must_use]
+pub fn sidecar_object_byte(key: &[u8], value: &[u8]) -> u64 {
+  let byte = key.len().saturating_add(value.len());
+  let Ok(v) = u64::try_from(byte) else {
+    return u64::MAX;
+  };
+  v
+}

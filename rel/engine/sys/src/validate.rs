@@ -368,9 +368,14 @@ pub fn encode_outbox_row_with<T: RelTable>(
   Ok((key, val))
 }
 
-/// Validates and strictly `CreateOnly`-inserts a [`GrantRow`] inside an active `RelTxn`.
-pub async fn insert_grant<T: RelTxn>(txn: &mut T, row: &GrantRow) -> RelResult<()> {
-  validate_grant_row(row, true)?;
+/// Validates under explicit `is_root_admin` scope and strictly `CreateOnly`-inserts
+/// a [`GrantRow`] inside an active `RelTxn`.
+pub async fn insert_grant_scoped<T: RelTxn>(
+  txn: &mut T,
+  row: &GrantRow,
+  is_root_admin: bool,
+) -> RelResult<()> {
+  validate_grant_row(row, is_root_admin)?;
   let key = row.key();
   let shard = key.shard_key();
   let handle = key.to_handle();
@@ -383,4 +388,12 @@ pub async fn insert_grant<T: RelTxn>(txn: &mut T, row: &GrantRow) -> RelResult<(
   txn
     .put(GrantRow::TABLE, &shard, bytes, PutMode::Insert)
     .await
+}
+
+/// Validates and strictly `CreateOnly`-inserts a [`GrantRow`] inside an active `RelTxn`.
+///
+/// Retained temporarily for external callers in `tenant/core` and `db/pg`;
+/// new callers must use [`insert_grant_scoped`] with explicit `is_root_admin`.
+pub async fn insert_grant<T: RelTxn>(txn: &mut T, row: &GrantRow) -> RelResult<()> {
+  insert_grant_scoped(txn, row, true).await
 }

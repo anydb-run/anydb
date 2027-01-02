@@ -72,14 +72,22 @@ pub fn try_encode_hnsw_kind_raw(config: HnswKindConfig, registrable: bool) -> Re
   Ok(icode::encode(&wire))
 }
 
+fn saturating_u32(val: usize) -> u32 {
+  let Ok(v) = u32::try_from(val) else {
+    return u32::MAX;
+  };
+  v
+}
+
 /// Encodes the durable HNSW index-kind payload.
 ///
-/// Legacy infallible wrapper kept for downstream callers that still expect
-/// `Vec<u8>`; new callers should prefer [`try_encode_hnsw_kind_raw`].
+/// Legacy infallible wrapper retained temporarily for external caller
+/// `db/pg/engine/src/catalog_store/ext_codec.rs`; new callers must use
+/// [`try_encode_hnsw_kind_raw`].
 pub fn encode_hnsw_kind_raw(config: HnswKindConfig, registrable: bool) -> Vec<u8> {
   let metric = config.metric.code();
-  let m = config.m.min(u32::MAX as usize) as u32;
-  let ef_construction = config.ef_construction.min(u32::MAX as usize) as u32;
+  let m = saturating_u32(config.m);
+  let ef_construction = saturating_u32(config.ef_construction);
   let wire = if registrable {
     HnswKindWire::Registered(metric, m, ef_construction)
   } else {

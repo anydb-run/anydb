@@ -15,6 +15,7 @@
 //! Every host seam is `!Send`: the crate is owned by one `hio` reactor and
 //! never creates a thread, lock or shared handle.
 
+mod decimal;
 mod detach;
 mod error;
 mod host;
@@ -23,6 +24,7 @@ mod value;
 
 pub use detach::{
   DetachFsm, DetachPhase, DetachPoll, begin_detach, drop_partition, partition_state, poll_detach,
+  resume_detach,
 };
 pub use error::{Error, Result};
 pub use host::{

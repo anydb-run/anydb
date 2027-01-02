@@ -69,15 +69,20 @@ impl PartBound {
     matches!(self, Self::Default)
   }
 
-  /// Whether `key` belongs to this bound.
+  /// Whether `key` belongs to this bound under the default PG v1 hash binding.
+  ///
+  /// Retained temporarily for external caller `db/pg/engine/src/partition_host.rs`;
+  /// new callers must use [`Self::matches_versioned`] or
+  /// [`PartitionScheme::bound_matches`] so invalid bounds propagate errors.
   pub fn matches(&self, key: &[PartValue]) -> bool {
-    self
-      .matches_versioned(
+    matches!(
+      self.matches_versioned(
         key,
         CatalogPartitionMeta::HASH_ALGO_PG_V1,
         CatalogPartitionMeta::HASH_LAYOUT_PG_V1,
-      )
-      .unwrap_or(false)
+      ),
+      Ok(true)
+    )
   }
 
   /// Whether `key` belongs to this bound under one durable hash binding.

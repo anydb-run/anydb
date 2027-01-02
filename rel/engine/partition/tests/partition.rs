@@ -306,10 +306,10 @@ fn detach_drains_and_drop_destroys_one_range() -> TestResult {
   let fut = begin_detach(&mut host, &mut dir, &[0], 77, empty());
   let mut fsm = block_on(box_fut(fut))?;
   assert_eq!(fsm.phase(), DetachPhase::PendingDetach);
-  assert!(matches!(
+  assert_eq!(
     partition_state(&dir, &[0])?,
-    PartitionState::PendingDetach { fence_ts: 77 }
-  ));
+    PartitionState::PendingDetach { fence_ts: 1 }
+  );
   host.drain_cnt.set(2);
   let poll = block_on(box_fut(poll_detach(&mut host, &mut dir, &mut fsm, empty())))?;
   assert!(matches!(
@@ -533,15 +533,16 @@ fn durable_hash_golden_vectors_cover_null_negative_and_composite_keys() -> TestR
     (val(42), 1),
   ] {
     let key = vec![v];
+    let k = slice::from_ref(&key);
     let phys = 201 + i64::from(rem);
-    assert_eq!(int_dir.route(slice::from_ref(&key))?.phys_table_id, phys);
+    assert_eq!(int_dir.route(k)?.phys_table_id, phys);
+    assert_eq!(reopened_dir.route(k)?.phys_table_id, phys);
     assert_eq!(
-      reopened_dir.route(slice::from_ref(&key))?.phys_table_id,
+      int_dir.prune(&[PartPred::Point(key.clone())])?[0].phys_table_id,
       phys
     );
-    let pruned = int_dir.prune(&[PartPred::Point(key.clone())])?;
-    assert_eq!(pruned[0].phys_table_id, phys);
-    assert!(int_dir.root().part_li()[rem as usize].bound.matches(&key));
+    let b = &int_dir.root().part_li()[rem as usize].bound;
+    assert!(b.matches_versioned(&key, a, l)?);
   }
   // Three clean rebuilds route and prune to the same leaf without host scans.
   let host = MemHost::new();
@@ -570,10 +571,8 @@ fn durable_hash_golden_vectors_cover_null_negative_and_composite_keys() -> TestR
     assert_eq!(durable_hash_value(&k, a, l)?, h);
     let phys = 201 + i64::from(rem);
     assert_eq!(comp_int.route(slice::from_ref(&k))?.phys_table_id, phys);
-    assert_eq!(
-      comp_int.prune(&[PartPred::Point(k)])?[0].phys_table_id,
-      phys
-    );
+    let p = comp_int.prune(&[PartPred::Point(k)])?;
+    assert_eq!(p[0].phys_table_id, phys);
   }
   let comp_mixed = full_hash_dir(vec![ValueKind::Int, ValueKind::Text], 4)?;
   for (t, h, rem) in [

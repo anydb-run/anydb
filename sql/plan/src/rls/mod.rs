@@ -1,80 +1,35 @@
-//! Row-security policy selection, compilation and the `LEAKPROOF` barrier.
+//! Row-security policy selection and the `LEAKPROOF` barrier.
 //!
-//! The module owns both layers used by the SQL front ends:
-//!
-//! - `select` selects catalog [`PolicyMeta`](crate::catalog::PolicyMeta) rows
-//!   against a statement command and a caller identity;
-//! - the typed [`RlsPolicy`] compiler turns the same catalog facts into a
-//!   [`RlsPlan`] whose leaf predicates the executor evaluates.
+//! `select` selects catalog [`PolicyMeta`](crate::catalog::PolicyMeta) rows
+//! against a statement command and a caller identity.
 //!
 //! PostgreSQL evaluates permissive policies with `OR`, restrictive policies
 //! with `AND`, and then `AND`s the two groups. A command without any
 //! contributing permissive policy is default-deny. `UPDATE` and
 //! `INSERT ... ON CONFLICT DO UPDATE` also require every affected sub-command's
-//! `WITH CHECK`, and a failed check raises SQLSTATE `42501`.
+//! `WITH CHECK`.
 //!
 //! Non-`LEAKPROOF` predicates must never run before the policy predicates:
 //! [`RlsExpr::split_pushdown`] keeps them above the security barrier, so a
 //! division-by-zero in a user qualifier cannot observe a row the policy hides.
 
-use core::result::Result as CoreResult;
-
-use anydb_base::SQLSTATE_INSUFFICIENT_PRIVILEGE;
-
 mod barrier;
 mod expr;
-mod plan;
-mod planner;
 mod policy;
-mod request;
 mod select;
-
-pub use barrier::{CheckBranch, FilterPlan, SecurityBarrier};
-pub use expr::RlsExpr;
-pub use plan::{RlsPlan, RlsRow};
-pub use planner::RlsPlanner;
-pub use policy::{RlsPolicy, RlsSecurity};
-pub use request::{PlanCacheKey, RlsRequest};
-pub use select::{
-  PolicyRequest, PolicySelection, PolicySet, PolicyState, SecurityMode, evaluate_policy,
-  policy_applies, select_check_policy, select_policy, select_using_policy,
-};
-
-/// Result of one row-security compilation or evaluation.
-pub type RlsResult<T> = CoreResult<T, RlsError>;
-
-/// Failure raised while compiling or enforcing a row-security policy.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum RlsError {
-  /// A policy rejected the new row during `WITH CHECK`.
-  #[error("row-level security policy {policy_id} rejected the row")]
-  PolicyViolation {
-    /// Identifier of the policy that failed its check expression.
-    policy_id: u64,
-  },
-
-  /// No permissive policy authorizes the command.
-  #[error("row-level security denies every row for this command")]
-  DefaultDeny,
-
-  /// A policy expression refers to a predicate the caller did not evaluate.
-  #[error("row-level security predicate {0:?} has no value")]
-  MissingPredicate(Box<str>),
-}
-
-impl RlsError {
-  /// PostgreSQL SQLSTATE exposed by the server layer.
-  #[inline]
-  pub const fn sqlstate(&self) -> &'static str {
-    SQLSTATE_INSUFFICIENT_PRIVILEGE
-  }
-}
 
 /// Policy command stored in one catalog policy row.
 ///
 /// The command vocabulary lives once in the shared IR; the planner, the
 /// catalog snapshot and the codec all address the same enum.
 use anydb_sql_ir::PolicyCommand as PolicyCmd;
+pub use barrier::{FilterPlan, SecurityBarrier};
+pub use expr::RlsExpr;
+pub use policy::RlsPolicy;
+pub use select::{
+  PolicyRequest, PolicySelection, PolicySet, PolicyState, SecurityMode, evaluate_policy,
+  policy_applies, select_check_policy, select_policy, select_using_policy,
+};
 
 /// Whether the policy command `cmd` participates in statement shape `op`.
 #[inline]
