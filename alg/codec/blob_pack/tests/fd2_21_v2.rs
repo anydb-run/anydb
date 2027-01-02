@@ -175,7 +175,7 @@ fn blpk_v2_trailer_and_needle_alg_consistency_rejects_tampering() -> Result<(), 
   );
 
   let mut raw_bad_env_crc = raw.clone();
-  raw_bad_env_crc[t_off + 32..t_off + 36].copy_from_slice(&0xdead_beef_u32.to_le_bytes());
+  raw_bad_env_crc[t_off + 40..t_off + 44].copy_from_slice(&0xdead_beef_u32.to_le_bytes());
   let ecrc = crc32c(&raw_bad_env_crc[t_off..t_off + TRAILER_V2_LEN - 4]);
   raw_bad_env_crc[t_off + TRAILER_V2_LEN - 4..].copy_from_slice(&ecrc.to_le_bytes());
   assert_eq!(
