@@ -91,26 +91,24 @@ impl ShardSliceEncoder {
   }
 
   fn flush_batch(&mut self) -> PoolResult<()> {
-    let encoded = self.codec.encode(&self.batch_buf)?;
+    if self.batch_buf.is_empty() {
+      return Ok(());
+    }
+    let batch_shard_len = self.codec.encode_into_strided(
+      &self.batch_buf,
+      &mut self.slab_buf,
+      self.shard_cap,
+      self.shard_written,
+    )?;
     self.batch_buf.clear();
-    let batch_shard_len = encoded.first().map_or(0, Vec::len);
     let next_written = self
       .shard_written
       .checked_add(batch_shard_len)
       .ok_or_else(|| PoolErr::Obj(ObjErr::Backend("pack shard length overflow".into())))?;
-    if encoded.len() != self.total_slots || next_written > self.shard_cap {
+    if next_written > self.shard_cap {
       return Err(PoolErr::Obj(ObjErr::Backend(
         "pack encoded batch exceeded planned contiguous shard slab".into(),
       )));
-    }
-    for (slot, src) in encoded.iter().enumerate() {
-      if src.len() != batch_shard_len {
-        return Err(PoolErr::Obj(ObjErr::Backend(
-          "pack encoded shard length mismatch".into(),
-        )));
-      }
-      let dst_start = slot * self.shard_cap + self.shard_written;
-      self.slab_buf[dst_start..dst_start + batch_shard_len].copy_from_slice(src);
     }
     self.shard_written = next_written;
     Ok(())

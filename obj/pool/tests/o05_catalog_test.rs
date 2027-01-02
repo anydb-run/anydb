@@ -17,7 +17,7 @@ use anydb_spi_obj::{
   ObjStore, PutCond, RangeSpec, StreamClass,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::{spawn_local, time::sleep};
 
 fn compact_shard_key(

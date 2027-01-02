@@ -9,15 +9,15 @@ use anydb_spi_obj::{
   Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjResult, ObjStore, PutCond,
 };
 use anydb_spi_type::Epoch;
-pub(crate) use extra::PayloadWrite;
+pub(crate) use extra::{MetaWrite, PayloadWrite};
 use hio_ctrl::KeyedCooldown;
 use hio_exec::{timeout, try_now_ns};
-use ihash::{HashSet, HashSetExt};
+use ihash::{HashSet, HashSetExt, hash128};
 
 use crate::{
   gc::WalGcState,
   quorum::{KeyGate, race_slice},
-  record::{RecordKind, SlotState, StateEntry, WriteVer, blob_key, meta_key},
+  record::{RecordKind, SlotState, StateEntry, WriteVer, blob_key, meta_key, unary_etag},
   slot::{SlotRepair, repair_slot_on},
 };
 
@@ -27,10 +27,60 @@ pub(crate) enum RepairOutcome {
   Superseded(StateEntry),
 }
 
+pub(crate) struct CommittedRepair<'a> {
+  pub(crate) entry: StateEntry,
+  pub(crate) committed_digest: Option<[u8; 16]>,
+  pub(crate) holders: &'a [usize],
+  pub(crate) payload: Option<&'a [u8]>,
+  pub(crate) is_inline: bool,
+}
+
+impl<'a> CommittedRepair<'a> {
+  pub(crate) const fn tombstone(entry: StateEntry, holders: &'a [usize]) -> Self {
+    Self {
+      entry,
+      committed_digest: None,
+      holders,
+      payload: None,
+      is_inline: false,
+    }
+  }
+
+  pub(crate) const fn external(
+    entry: StateEntry,
+    committed_digest: Option<[u8; 16]>,
+    holders: &'a [usize],
+  ) -> Self {
+    Self {
+      entry,
+      committed_digest,
+      holders,
+      payload: None,
+      is_inline: false,
+    }
+  }
+
+  pub(crate) const fn inline(
+    entry: StateEntry,
+    committed_digest: Option<[u8; 16]>,
+    holders: &'a [usize],
+    payload: &'a [u8],
+  ) -> Self {
+    Self {
+      entry,
+      committed_digest,
+      holders,
+      payload: Some(payload),
+      is_inline: true,
+    }
+  }
+}
+
 struct RepairCtx<'a> {
   mkey: &'a ObjKey,
   bkey: &'a ObjKey,
   entry: StateEntry,
+  committed_digest: Option<[u8; 16]>,
   data: Option<&'a [u8]>,
   is_inline: bool,
   quorum: usize,
@@ -95,6 +145,7 @@ pub(crate) struct DiscoverRes {
   pub(crate) max_seq: u64,
   pub(crate) max_epoch: Epoch,
   pub(crate) best_committed: Option<StateEntry>,
+  pub(crate) best_committed_digest: Option<[u8; 16]>,
   pub(crate) best_committed_data: Option<Vec<u8>>,
   pub(crate) committed_holders: Vec<usize>,
   pub(crate) lagging: Vec<usize>,
@@ -102,6 +153,8 @@ pub(crate) struct DiscoverRes {
 
 pub(crate) struct SlotSnapshot {
   pub(crate) state: SlotState,
+  pub(crate) committed_digest: Option<[u8; 16]>,
+  pub(crate) prepared_digest: Option<[u8; 16]>,
   pub(crate) slot_ver: u64,
 }
 
@@ -374,10 +427,13 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         budget,
         self.repair_committed(
           key,
-          entry,
-          &disc.committed_holders,
-          disc.best_committed_data.as_deref(),
-          is_inline,
+          CommittedRepair {
+            entry,
+            committed_digest: disc.best_committed_digest,
+            holders: &disc.committed_holders,
+            payload: disc.best_committed_data.as_deref(),
+            is_inline,
+          },
         ),
       )
       .await;
@@ -400,6 +456,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         let mkey = ctx.mkey;
         let bkey = ctx.bkey;
         let entry = ctx.entry;
+        let committed_digest = ctx.committed_digest;
         let data = ctx.data;
         let is_inline = ctx.is_inline;
         async move {
@@ -416,7 +473,14 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
               Err(err) => return Err(err),
             }
           }
-          repair_slot_on(store, mkey, entry, is_inline.then_some(data).flatten()).await
+          repair_slot_on(
+            store,
+            mkey,
+            entry,
+            committed_digest,
+            is_inline.then_some(data).flatten(),
+          )
+          .await
         }
       },
       |idx, r| {
@@ -450,11 +514,15 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
   pub(crate) async fn repair_committed(
     &self,
     key: &ObjKey,
-    entry: StateEntry,
-    holders: &[usize],
-    payload: Option<&[u8]>,
-    is_inline: bool,
+    req: CommittedRepair<'_>,
   ) -> ObjResult<RepairOutcome> {
+    let CommittedRepair {
+      entry,
+      committed_digest,
+      holders,
+      payload,
+      is_inline,
+    } = req;
     let snap = self.snapshot_online_meta();
     let (quorum, online, skipped_cooled) = (snap.quorum, snap.online, snap.skipped_cooled);
     let holder_set: HashSet<usize> = holders.iter().copied().collect();
@@ -497,6 +565,19 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     } else {
       None
     };
+    let committed_digest = if entry.kind == RecordKind::Tombstone {
+      None
+    } else {
+      committed_digest.or_else(|| {
+        data.and_then(|bytes| {
+          if is_inline || unary_etag(bytes, entry.ver.seq) == entry.etag {
+            Some(hash128(bytes).to_le_bytes())
+          } else {
+            None
+          }
+        })
+      })
+    };
 
     let mkey = meta_key(key)?;
     let bkey = blob_key(key, entry.ver)?;
@@ -504,6 +585,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       mkey: &mkey,
       bkey: &bkey,
       entry,
+      committed_digest,
       data,
       is_inline,
       quorum,

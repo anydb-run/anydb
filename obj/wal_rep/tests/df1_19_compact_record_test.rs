@@ -395,7 +395,12 @@ fn gv11_36_blob_key_ord_roundtrip_and_strict_rejections() -> TestResult<()> {
     assert!(pair[0] < pair[1]);
   }
 
-  // Non-zero trailing bits in final base64 quantum (e.g. "0-" vs "00" for 1-byte raw `[0]`).
+  // Non-zero trailing bits in final base64 quantum:
+  // `[0, 0, 0, 0]` encodes as `"------"` (6 chars); flipping the trailing char to `'0'` (`v1=1`)
+  // yields non-zero low 4 trailing bits (`"-----0"`), and 7 chars `"------0"` has non-zero low 2 bits.
+  assert!(parse_blob_key("d/-----0/k").is_none());
+  assert!(parse_blob_key("d/------0/k").is_none());
+  // Invalid base64 lengths (`len % 4 == 1`) must also be rejected.
   assert!(parse_blob_key("d/----0/k").is_none());
   assert!(parse_blob_key("d/0/k").is_none());
   // Overlong token (> 48 base64 bytes) and trailing extra varint byte must be rejected.

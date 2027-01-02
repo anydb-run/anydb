@@ -18,7 +18,7 @@ use anydb_spi_obj::{
   PutCond, PutMatch, RangeSpec,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::{Runtime, spawn_local, time::sleep};
 use ihash::{HashSet, HashSetExt};
 

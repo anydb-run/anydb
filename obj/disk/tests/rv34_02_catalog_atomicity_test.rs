@@ -131,6 +131,7 @@ fn catalog_index_rejects_silent_fence_tail_bitflip() {
       checksum: Checksum::new(ChecksumAlg::Crc32c, 0x1234_5678),
       epoch: Epoch(1),
       lsn: 1,
+      content_digest: [0x77_u8; 16],
       codec: CodecKind::Raw,
       high_entropy_hint: false,
       stream_class: StreamClass::Fresh,

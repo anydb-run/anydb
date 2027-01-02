@@ -1,8 +1,8 @@
 //! Exact byte-range to erasure stripe/shard sub-slice planner.
 
 use crate::{
-  codec::EcProfile,
   error::{EcErr, EcResult},
+  stripe::EcProfile,
 };
 
 /// Half-open byte range `[off, off + len)` requested from an encoded object.
@@ -83,14 +83,16 @@ pub fn map_range(profile: &EcProfile, obj_len: u64, range: ByteRange) -> EcResul
   let _ = usize::try_from(range.len).map_err(|_| EcErr::InvalidRange)?;
   let (start, end) = range.resolve(obj_len)?;
   let stripe_byte = u64::from(profile.stripe_byte);
-  let unit = profile.shard_stripe_byte() as u64;
-  let tail_unit = profile.tail_shard_stripe_byte(obj_len) as u64;
+  let unit = u64::try_from(profile.shard_stripe_byte()).map_err(|_| EcErr::InvalidRange)?;
+  let tail_unit =
+    u64::try_from(profile.tail_shard_stripe_byte(obj_len)).map_err(|_| EcErr::InvalidRange)?;
   let total_stripes = obj_len.div_ceil(stripe_byte);
   let k = u64::from(profile.data_cnt);
 
   let first_stripe = start / stripe_byte;
   let last_stripe = (end - 1) / stripe_byte;
-  let mut plan_li = Vec::with_capacity((last_stripe - first_stripe + 1) as usize);
+  let cap = usize::try_from(last_stripe - first_stripe + 1).map_err(|_| EcErr::InvalidRange)?;
+  let mut plan_li = Vec::with_capacity(cap);
 
   for stripe_idx in first_stripe..=last_stripe {
     let step = if stripe_idx + 1 == total_stripes {
@@ -104,7 +106,9 @@ pub fn map_range(profile: &EcProfile, obj_len: u64, range: ByteRange) -> EcResul
 
     let first_shard = s_start / step;
     let last_shard = (s_end - 1) / step;
-    let mut slice_li = Vec::with_capacity((last_shard - first_shard + 1) as usize);
+    let slice_cap =
+      usize::try_from(last_shard - first_shard + 1).map_err(|_| EcErr::InvalidRange)?;
+    let mut slice_li = Vec::with_capacity(slice_cap);
 
     for shard in first_shard..=last_shard.min(k - 1) {
       let shard_base = shard * step;
@@ -112,10 +116,10 @@ pub fn map_range(profile: &EcProfile, obj_len: u64, range: ByteRange) -> EcResul
       let inner_end = s_end.min(shard_base + step) - shard_base;
       let abs_start = stripe_base + shard_base + inner_start;
       slice_li.push(ShardSlice {
-        shard_idx: shard as usize,
+        shard_idx: usize::try_from(shard).map_err(|_| EcErr::InvalidRange)?,
         shard_off: stripe_idx * unit + inner_start,
-        len: (inner_end - inner_start) as usize,
-        out_off: (abs_start - start) as usize,
+        len: usize::try_from(inner_end - inner_start).map_err(|_| EcErr::InvalidRange)?,
+        out_off: usize::try_from(abs_start - start).map_err(|_| EcErr::InvalidRange)?,
       });
     }
     plan_li.push(StripePlan {

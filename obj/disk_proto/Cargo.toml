@@ -1,0 +1,22 @@
+[package]
+name = "anydb_obj_disk_proto"
+description = "Zero-dependency binary wire protocol and raw-device format guard for AnyDB disk segments"
+keywords = ["object-storage", "protocol", "superblock", "wire-format"]
+categories = ["database-implementations", "encoding"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_spi_obj.workspace = true
+crc32c_simd.workspace = true
+icode.workspace = true
+ihash.workspace = true
+thiserror.workspace = true
+zerocopy.workspace = true

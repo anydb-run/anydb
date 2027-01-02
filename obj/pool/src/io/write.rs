@@ -470,51 +470,45 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
     opts: PutEcNormalOpts<'_>,
   ) -> PoolResult<(ObjMeta, u8)> {
     let default_alg = self.state.borrow().cfg.checksum_alg;
-    let mut pre_chunk_crcs: Option<(usize, Vec<u32>)> = None;
+    let prep = self.prepare_cas_write(key, &opts.cond, opts.tier).await?;
+    let cond = opts.cond;
+    let chunk_limit = chunk_limit_for_profile(prep.target.codec.profile(), cond.stream_class);
+    let mut pre_chunk_crcs: Option<Vec<u32>> = None;
     let expected = match opts.expected {
-      Some(c) => {
-        if c.alg == ChecksumAlg::Crc32c {
-          if let Ok(probe_target) = self.select_target(opts.tier) {
-            let probe_limit =
-              chunk_limit_for_profile(probe_target.codec.profile(), opts.cond.stream_class);
-            if data.len() > probe_limit {
-              let cnt = data.len().div_ceil(probe_limit);
-              let mut crcs = Vec::with_capacity(cnt);
-              let mut combined = 0_u32;
-              for (idx, chunk) in data.chunks(probe_limit).enumerate() {
-                let crc = crc32c(chunk);
-                crcs.push(crc);
-                combined = if idx == 0 {
-                  crc
-                } else {
-                  crc32c_combine(combined, crc, chunk.len() as u64)
-                };
-              }
-              if combined != c.value {
-                return Err(PoolErr::Obj(ObjErr::Corrupt {
-                  expected: c.value,
-                  actual: combined,
-                }));
-              }
-              pre_chunk_crcs = Some((probe_limit, crcs));
+      Some(c) if c.alg == ChecksumAlg::Crc32c => {
+        if data.len() > chunk_limit {
+          let cnt = data.len().div_ceil(chunk_limit);
+          let mut crcs = Vec::with_capacity(cnt);
+          let mut combined = 0_u32;
+          for (idx, chunk) in data.chunks(chunk_limit).enumerate() {
+            let crc = crc32c(chunk);
+            crcs.push(crc);
+            combined = if idx == 0 {
+              crc
             } else {
-              c.verify(data)?;
-            }
-          } else {
-            c.verify(data)?;
+              crc32c_combine(combined, crc, chunk.len() as u64)
+            };
           }
+          if combined != c.value {
+            return Err(PoolErr::Obj(ObjErr::Corrupt {
+              expected: c.value,
+              actual: combined,
+            }));
+          }
+          pre_chunk_crcs = Some(crcs);
         } else {
           c.verify(data)?;
         }
+        Some(c)
+      }
+      Some(c) => {
+        c.verify(data)?;
         Some(c)
       }
       None if default_alg != ChecksumAlg::Crc32c => Some(Checksum::compute(default_alg, data)),
       None => None,
     };
 
-    let prep = self.prepare_cas_write(key, &opts.cond, opts.tier).await?;
-    let cond = opts.cond;
-    let chunk_limit = chunk_limit_for_profile(prep.target.codec.profile(), cond.stream_class);
     let chunk_cnt = if data.is_empty() {
       1
     } else {
@@ -587,8 +581,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
         |chunk_idx| {
           let pre_crc = pre_chunk_crcs
             .as_ref()
-            .filter(|(limit, crcs)| *limit == chunk_limit && crcs.len() == chunk_cnt)
-            .and_then(|(_, crcs)| crcs.get(chunk_idx).copied());
+            .and_then(|crcs| crcs.get(chunk_idx).copied());
           self.write_chunk_slab(
             key,
             &prep,

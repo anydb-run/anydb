@@ -14,6 +14,7 @@ mod stream_page;
 use anydb_spi_obj::{ObjErr, ObjKey, ObjResult, ObjStore};
 pub use gc::{WalGcCfg, WalGcStats};
 pub(crate) use hio_ctrl::pin_inline_slots;
+use ihash::hash128;
 pub use record::{INLINE_META_MAX, WriteVer};
 use record::{RecordKind, blob_key, meta_key, unary_etag};
 pub use replica::{ReplicaNode, WalRepStore};
@@ -80,6 +81,25 @@ pub async fn probe_replica<B: ObjStore>(store: &B, key: &ObjKey) -> ObjResult<Re
   };
   if unary_etag(&data, ver.seq) != entry.etag {
     return Err(ObjErr::Protocol("replica unary ETag mismatch".into()));
+  }
+  if let Some(want_digest) = slot.committed_digest {
+    let actual_digest = hash128(&data).to_le_bytes();
+    if actual_digest != want_digest {
+      return Err(ObjErr::Corrupt {
+        expected: u32::from_le_bytes([
+          want_digest[0],
+          want_digest[1],
+          want_digest[2],
+          want_digest[3],
+        ]),
+        actual: u32::from_le_bytes([
+          actual_digest[0],
+          actual_digest[1],
+          actual_digest[2],
+          actual_digest[3],
+        ]),
+      });
+    }
   }
   Ok(ReplicaProbe::Committed { ver, data })
 }

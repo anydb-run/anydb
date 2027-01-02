@@ -19,7 +19,7 @@ use anydb_spi_obj::{
   ObjStore, PackWriteItem, PutCond, RangeSpec, ReadPage, ReadPageReq,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::Runtime;
 use ihash::hash64;
 

@@ -8,7 +8,7 @@ use hio_ctrl::cas_backoff_wait;
 use crate::{
   quorum::{RaceBudgetOutcome, race_slice_budget},
   record::{RecordKind, SlotState, StateEntry, WriteVer, blob_key},
-  replica::{RepairOutcome, SlotSnapshot, WalRepStore},
+  replica::{CommittedRepair, RepairOutcome, SlotSnapshot, WalRepStore},
 };
 
 pub(crate) const MAX_SLOT_CAS_RETRY: u32 = 8;
@@ -51,9 +51,11 @@ pub(crate) async fn read_slot_on<B: ObjStore>(
 ) -> ObjResult<Option<SlotSnapshot>> {
   match store.get(mkey).await {
     Ok(obj) => {
-      let state = SlotState::decode(&obj.data)?;
+      let decoded = SlotState::decode_with_digests(&obj.data)?;
       Ok(Some(SlotSnapshot {
-        state,
+        state: decoded.state,
+        committed_digest: decoded.committed_digest,
+        prepared_digest: decoded.prepared_digest,
         slot_ver: obj.meta.version,
       }))
     }
@@ -141,12 +143,22 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     &self,
     target: &SlotTarget<'_, B>,
     entry: StateEntry,
+    committed_digest: Option<[u8; 16]>,
     holder_li: &[usize],
     inline_data: Option<&[u8]>,
   ) -> ObjResult<()> {
     let is_inline = inline_data.is_some();
     let outcome = self
-      .repair_committed(target.key, entry, holder_li, inline_data, is_inline)
+      .repair_committed(
+        target.key,
+        CommittedRepair {
+          entry,
+          committed_digest,
+          holders: holder_li,
+          payload: inline_data,
+          is_inline,
+        },
+      )
       .await?;
     if !holder_li.contains(&target.rep_idx) {
       if matches!(outcome, RepairOutcome::Superseded(_))
@@ -180,7 +192,15 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           }
         }
       }
-      match repair_slot_on(target.store, target.mkey, entry, inline_data).await? {
+      match repair_slot_on(
+        target.store,
+        target.mkey,
+        entry,
+        committed_digest,
+        inline_data,
+      )
+      .await?
+      {
         SlotRepair::Confirmed | SlotRepair::Superseded(_) => {}
         SlotRepair::Unconfirmed => {
           return Err(ObjErr::UnresolvedPrepare(
@@ -207,15 +227,21 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         && c.ver >= p_ver
       {
         let c_data = snap.state.committed_data.clone();
-        Box::pin(self.finish_commit_on_replica(target, c, &[peer.rep_idx], c_data.as_deref()))
-          .await?;
+        Box::pin(self.finish_commit_on_replica(
+          target,
+          c,
+          snap.committed_digest,
+          &[peer.rep_idx],
+          c_data.as_deref(),
+        ))
+        .await?;
         return Ok(ProbeOutcome::Committed);
       }
       if snap.state.prepared.is_none_or(|rp| rp.ver != p_ver) {
         return Ok(ProbeOutcome::Cleared);
       }
       let cleared = snap.state.clear_prepared_if(p_ver);
-      let buf = cleared.encode();
+      let buf = cleared.encode_with_digests(snap.committed_digest, None);
       match peer
         .store
         .put(target.mkey, &buf, slot_put_cond(cond, Some(snap.slot_ver)))
@@ -381,6 +407,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     }
 
     let mut best_c: Option<StateEntry> = None;
+    let mut best_digest: Option<[u8; 16]> = None;
     let mut best_data: Option<Vec<u8>> = None;
     for ps in &snap_li {
       if let Some(snap) = &ps.snap
@@ -389,9 +416,15 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       {
         if best_c.is_none_or(|cur| c.ver > cur.ver) {
           best_c = Some(c);
+          best_digest = snap.committed_digest;
           best_data = snap.state.committed_data.clone();
-        } else if best_c == Some(c) && best_data.is_none() {
-          best_data = snap.state.committed_data.clone();
+        } else if best_c == Some(c) {
+          if best_digest.is_none() {
+            best_digest = snap.committed_digest;
+          }
+          if best_data.is_none() {
+            best_data = snap.state.committed_data.clone();
+          }
         }
       }
     }
@@ -407,8 +440,14 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         })
         .map(|ps| ps.rep_idx)
         .collect();
-      Box::pin(self.finish_commit_on_replica(target, best, &holder_li, best_data.as_deref()))
-        .await?;
+      Box::pin(self.finish_commit_on_replica(
+        target,
+        best,
+        best_digest,
+        &holder_li,
+        best_data.as_deref(),
+      ))
+      .await?;
       return Ok(ProbeOutcome::Committed);
     }
 
@@ -464,13 +503,14 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     target: SlotTarget<'_, B>,
     cond: &PutCond,
     entry: StateEntry,
+    prepared_digest: Option<[u8; 16]>,
     inline_data: Option<&[u8]>,
   ) -> ObjResult<SlotState> {
     for attempt in 0..MAX_SLOT_CAS_RETRY {
       let snap = read_slot_on(target.store, target.mkey).await?;
-      let (cur, slot_ver) = match snap {
-        Some(s) => (s.state, Some(s.slot_ver)),
-        None => (SlotState::default(), None),
+      let (cur, cur_c_digest, slot_ver) = match snap {
+        Some(s) => (s.state, s.committed_digest, Some(s.slot_ver)),
+        None => (SlotState::default(), None, None),
       };
       if cond.fence.is_some()
         && let Some(c) = cur.committed
@@ -511,7 +551,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         }
       }
       let next = cur.with_prepare_exact(entry, inline_data.map(<[u8]>::to_vec));
-      let buf = next.encode();
+      let buf = next.encode_with_digests(cur_c_digest, prepared_digest);
       match target
         .store
         .put(target.mkey, &buf, slot_put_cond(cond, slot_ver))
@@ -566,7 +606,7 @@ pub(crate) async fn commit_slot_on<B: ObjStore>(
       });
     }
     let next = cur.with_commit(entry, None);
-    let buf = next.encode();
+    let buf = next.encode_with_digests(snap.prepared_digest, None);
     match store
       .put(mkey, &buf, slot_put_cond(cond, Some(snap.slot_ver)))
       .await
@@ -597,13 +637,19 @@ pub(crate) async fn repair_slot_on<B: ObjStore>(
   store: &B,
   mkey: &ObjKey,
   entry: StateEntry,
+  committed_digest: Option<[u8; 16]>,
   inline_data: Option<&[u8]>,
 ) -> ObjResult<SlotRepair> {
   for attempt in 0..MAX_SLOT_CAS_RETRY {
     let snap = read_slot_on(store, mkey).await?;
-    let (cur, slot_ver) = match snap {
-      Some(s) => (s.state, Some(s.slot_ver)),
-      None => (SlotState::default(), None),
+    let (cur, cur_c_digest, cur_p_digest, slot_ver) = match snap {
+      Some(s) => (
+        s.state,
+        s.committed_digest,
+        s.prepared_digest,
+        Some(s.slot_ver),
+      ),
+      None => (SlotState::default(), None, None, None),
     };
     if cur.committed == Some(entry)
       && (inline_data.is_none() || cur.committed_data.as_deref() == inline_data)
@@ -617,7 +663,13 @@ pub(crate) async fn repair_slot_on<B: ObjStore>(
       return Ok(SlotRepair::Superseded(c));
     }
     let next = cur.with_commit(entry, inline_data.map(<[u8]>::to_vec));
-    let buf = next.encode();
+    let next_c_digest = if entry.kind == RecordKind::Tombstone {
+      None
+    } else {
+      committed_digest.or(cur_c_digest)
+    };
+    let next_p_digest = next.prepared.and(cur_p_digest);
+    let buf = next.encode_with_digests(next_c_digest, next_p_digest);
     match store
       .put(mkey, &buf, slot_put_cond(&PutCond::overwrite(), slot_ver))
       .await
@@ -649,7 +701,7 @@ pub(crate) async fn clear_prepared_on<B: ObjStore>(
         if next == snap.state {
           return !committed_matches;
         }
-        let buf = next.encode();
+        let buf = next.encode_with_digests(snap.committed_digest, None);
         match store
           .put(
             mkey,

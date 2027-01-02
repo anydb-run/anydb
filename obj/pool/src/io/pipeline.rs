@@ -35,8 +35,6 @@ pub enum ShardSlab {
     /// Number of logical shards packed in `buf`.
     shard_cnt: usize,
   },
-  /// Non-contiguous shards produced by external multi-vec EC codecs.
-  Split(Vec<Vec<u8>>),
 }
 
 impl ShardSlab {
@@ -51,13 +49,6 @@ impl ShardSlab {
     }
   }
 
-  /// Wraps per-shard vectors produced by external multi-vec EC codecs.
-  #[inline]
-  #[must_use]
-  pub fn from_split(shards: Vec<Vec<u8>>) -> Self {
-    Self::Split(shards)
-  }
-
   /// Returns `true` when backed by a single contiguous allocation.
   #[inline]
   #[must_use]
@@ -69,52 +60,40 @@ impl ShardSlab {
   #[inline]
   #[must_use]
   pub fn shard_cnt(&self) -> usize {
-    match self {
-      Self::Contiguous { shard_cnt, .. } => *shard_cnt,
-      Self::Split(shards) => shards.len(),
-    }
+    let Self::Contiguous { shard_cnt, .. } = self;
+    *shard_cnt
   }
 
   /// Returns the byte slice for shard `idx`, or `&[]` when out of bounds.
   #[inline]
   #[must_use]
   pub fn shard(&self, idx: usize) -> &[u8] {
-    match self {
-      Self::Contiguous {
-        buf,
-        shard_len,
-        shard_cnt,
-      } => {
-        if idx >= *shard_cnt {
-          return &[];
-        }
-        let Some(start) = idx.checked_mul(*shard_len) else {
-          return &[];
-        };
-        if start >= buf.len() {
-          return &[];
-        }
-        let end = start.saturating_add(*shard_len).min(buf.len());
-        let Some(slice) = buf.get(start..end) else {
-          return &[];
-        };
-        slice
-      }
-      Self::Split(shards) => shards.get(idx).map_or(&[], Vec::as_slice),
+    let Self::Contiguous {
+      buf,
+      shard_len,
+      shard_cnt,
+    } = self;
+    if idx >= *shard_cnt {
+      return &[];
     }
+    let Some(start) = idx.checked_mul(*shard_len) else {
+      return &[];
+    };
+    if start >= buf.len() {
+      return &[];
+    }
+    let end = start.saturating_add(*shard_len).min(buf.len());
+    let Some(slice) = buf.get(start..end) else {
+      return &[];
+    };
+    slice
   }
 
-  /// Returns all underlying shard buffers to `pool` for lock-free reuse.
+  /// Returns the underlying shard buffer to `pool` for lock-free reuse.
   #[inline]
   pub fn recycle_into(self, pool: &LocalShardPool) {
-    match self {
-      Self::Contiguous { buf, .. } => pool.release(buf),
-      Self::Split(shards) => {
-        for shard in shards {
-          pool.release(shard);
-        }
-      }
-    }
+    let Self::Contiguous { buf, .. } = self;
+    pool.release(buf);
   }
 }
 

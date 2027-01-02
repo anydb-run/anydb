@@ -13,7 +13,7 @@ use std::{collections::VecDeque, rc::Rc};
 
 use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore};
 use bounded_dedup::BoundedDedup;
-use ec_stripe::{EcCodec, EcProfile};
+use ec_simd::{EcCodec, EcProfile};
 pub use state::{purge_obj_stage, sweep_stale_stage};
 use windowed::{WindowPassOpt, build_report};
 

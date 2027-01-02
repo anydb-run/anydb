@@ -19,7 +19,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use anyframe::decode_frame;
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::{Runtime, spawn_local, yield_now};
 use icode::{Decode, Encode};
 use ihash::hash64;

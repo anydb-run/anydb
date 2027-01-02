@@ -18,7 +18,7 @@ use anydb_spi_obj::{
   ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::spawn_local;
 
 fn make_pool(pool_id: u32, set_id: u32, prefix: &str, profile: EcProfile) -> PoolCfg<MemObjStore> {

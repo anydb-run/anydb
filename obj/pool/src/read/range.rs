@@ -4,7 +4,7 @@ use core::cell::RefCell;
 
 use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjStore, RangeSpec};
 use crc32c_simd::crc32c;
-use ec_stripe::{ByteRange, map_range};
+use ec_simd::{ByteRange, map_range};
 use hio_exec::join_wave;
 
 use super::{ShardReadReq, acquire_read_budget, clamp_u32_u64, clamp_u32_usize};
@@ -24,7 +24,7 @@ use crate::{
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   /// Reads an exact byte slice `[off, off + len)` pinned to the committed version.
   ///
-  /// For `Raw` chunks, maps hit chunk slices directly via `ec_stripe::map_range` sub-shard reads.
+  /// For `Raw` chunks, maps hit chunk slices directly via `ec_simd::map_range` sub-shard reads.
   /// For compressed chunks, fetches and decompresses only hit logical chunks.
   pub async fn range_read_ec(&self, key: &ObjKey, range: RangeSpec) -> PoolResult<Vec<u8>> {
     let target = self.resolve_for_read(key).await?;
@@ -434,17 +434,21 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         .codec
         .reconstruct_data(&mut stripe_shards, stripe_len);
       let verified = rebuilt.ok().filter(|buf| {
-        have_cnt > quorum
-          && target.codec.encode(buf).is_ok_and(|canonical| {
-            had_stripe.iter().enumerate().all(|(idx, &had)| {
-              !had
-                || stripe_shards[idx].as_deref().is_some_and(|got| {
-                  canonical
-                    .get(idx)
-                    .is_some_and(|want| got == want.as_slice())
-                })
-            })
-          })
+        if have_cnt <= quorum {
+          return false;
+        }
+        let pool = self.state.borrow().shard_pool.clone();
+        let Ok(slab) = target.codec.encode_slab(buf, &pool) else {
+          return false;
+        };
+        let ok = had_stripe.iter().enumerate().all(|(idx, &had)| {
+          !had
+            || stripe_shards[idx]
+              .as_deref()
+              .is_some_and(|got| got == slab.shard(idx))
+        });
+        slab.recycle_into(&pool);
+        ok
       });
       let Some(rebuilt) = verified else {
         let full = Box::pin(self.read_chunk_reconstructed(key, target, chunk_idx, chunk)).await?;

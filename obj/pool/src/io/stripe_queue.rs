@@ -14,7 +14,7 @@ use anydb_spi_obj::{DEFAULT_CHUNK_BYTE, ObjErr, ObjResult};
 use hio_exec::{Sleep, sleep, try_now_ns};
 use hio_sync::{Notify, TrySendError, mpsc};
 
-use super::pipeline::LocalShardPool;
+use super::pipeline::{LocalShardPool, ShardSlab};
 use crate::{
   error::PoolResult,
   types::{PoolCodec, WriteDurabilityPlan, verify_confirmed_fault_domain_budget},
@@ -362,18 +362,19 @@ impl StripeStreamEncoder {
     }
   }
 
-  async fn emit_encoded(&mut self, mut encoded: Vec<Vec<u8>>, disp: &mut QueueDispatcher) {
-    let max_len = encoded.iter().map(Vec::len).max().unwrap_or(0);
+  async fn emit_slab(&mut self, slab: ShardSlab, disp: &mut QueueDispatcher) {
+    let shard_cnt = slab.shard_cnt();
+    let max_len = (0..shard_cnt)
+      .map(|idx| slab.shard(idx).len())
+      .max()
+      .unwrap_or(0);
     let mut off = 0_usize;
     while off < max_len {
       let step = (max_len - off).min(self.chunk_cap);
       let mut pending = Vec::new();
-      for (slot_idx, shard) in encoded.iter_mut().enumerate() {
+      for slot_idx in 0..shard_cnt {
+        let shard = slab.shard(slot_idx);
         if disp.queues[slot_idx].is_none() || off >= shard.len() {
-          continue;
-        }
-        if off == 0 && self.shard_bufs[slot_idx].is_empty() && shard.len() == self.chunk_cap {
-          pending.push((slot_idx, mem::take(shard)));
           continue;
         }
         let end = (off + step).min(shard.len());
@@ -395,9 +396,7 @@ impl StripeStreamEncoder {
       }
       off += step;
     }
-    for buf in encoded {
-      self.shard_pool.release(buf);
-    }
+    slab.recycle_into(&self.shard_pool);
   }
 
   pub(super) async fn push_bytes(
@@ -411,9 +410,9 @@ impl StripeStreamEncoder {
       self.batch_buf.extend_from_slice(&bytes[..take]);
       bytes = &bytes[take..];
       if self.batch_buf.len() == self.batch_cap {
-        let encoded = disp.codec.encode(&self.batch_buf)?;
+        let slab = disp.codec.encode_slab(&self.batch_buf, &self.shard_pool)?;
         self.batch_buf.clear();
-        self.emit_encoded(encoded, disp).await;
+        self.emit_slab(slab, disp).await;
       }
     }
     Ok(())
@@ -421,9 +420,9 @@ impl StripeStreamEncoder {
 
   pub(super) async fn finish(mut self, disp: &mut QueueDispatcher) -> PoolResult<()> {
     if !self.batch_buf.is_empty() {
-      let encoded = disp.codec.encode(&self.batch_buf)?;
+      let slab = disp.codec.encode_slab(&self.batch_buf, &self.shard_pool)?;
       self.batch_buf.clear();
-      self.emit_encoded(encoded, disp).await;
+      self.emit_slab(slab, disp).await;
     }
     let mut pending = Vec::new();
     for (slot_idx, buf) in self.shard_bufs.into_iter().enumerate() {

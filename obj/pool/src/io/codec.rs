@@ -48,7 +48,19 @@ impl PoolCodec {
         buf.extend_from_slice(data);
         Ok(ShardSlab::from_contiguous(buf, 1, data.len()))
       }
-      Self::Ec(codec) => Ok(ShardSlab::from_split(codec.encode(data)?)),
+      Self::Ec(codec) => {
+        let profile = codec.profile();
+        let total = profile.total_cnt();
+        let shard_len = usize::try_from(profile.shard_len(data.len() as u64)).map_err(|_| {
+          PoolErr::Obj(ObjErr::PayloadTooLarge {
+            limit: usize::MAX,
+            actual: data.len(),
+          })
+        })?;
+        let mut buf = pool.acquire(total.saturating_mul(shard_len));
+        let (shard_cnt, actual_len) = codec.encode_into_slab(data, &mut buf)?;
+        Ok(ShardSlab::from_contiguous(buf, shard_cnt, actual_len))
+      }
     }
   }
 }

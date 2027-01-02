@@ -20,7 +20,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use barrier::{TestGcOrigin, insert_gc_intent};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::{Runtime, spawn_local, yield_now};
 use ihash::hash64;
 

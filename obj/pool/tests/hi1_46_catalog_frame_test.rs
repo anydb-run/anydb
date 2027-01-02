@@ -9,7 +9,7 @@ use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{PoolId, SetId};
 use anyframe::decode_frame;
 use crc32c_simd::crc32c;
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 
 fn wrap<T, E: Debug>(res: Result<T, E>, ctx: &str) -> Result<T, Box<dyn StdError>> {
   match res {

@@ -16,7 +16,7 @@ use anydb_spi_obj::{
   CodecKind, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec, StreamPutInit,
 };
 use anydb_spi_type::{PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::Runtime;
 use ihash::hash64;
 

@@ -8,11 +8,12 @@ use anydb_spi_obj::{
   ReadPageReq,
 };
 use anydb_spi_type::Epoch;
+use ihash::hash128;
 
 use crate::{
   quorum::{pick_higher_stale, race_slice},
-  record::{INLINE_META_MAX, RecordKind, StateEntry, blob_key, meta_key, unary_etag},
-  replica::{DiscoverRes, PayloadWrite, WalRepStore, next_write_ver},
+  record::{INLINE_META_MAX, RecordKind, StateEntry, blob_key, digest_etag, meta_key},
+  replica::{CommittedRepair, DiscoverRes, MetaWrite, PayloadWrite, WalRepStore, next_write_ver},
 };
 
 /// Bounded convergence attempts for unconditional deletes racing with concurrent writers.
@@ -108,10 +109,13 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       self
         .repair_committed(
           key,
-          best,
-          &disc.committed_holders,
-          disc.best_committed_data.as_deref(),
-          is_inline,
+          CommittedRepair {
+            entry: best,
+            committed_digest: disc.best_committed_digest,
+            holders: &disc.committed_holders,
+            payload: disc.best_committed_data.as_deref(),
+            is_inline,
+          },
         )
         .await?;
     }
@@ -168,7 +172,16 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
             self.verify_fence_quorum(key, cond.fence.as_ref()).await?;
             if disc.committed_holders.len() < self.quorum() {
               self
-                .repair_committed(key, best, &disc.committed_holders, None, false)
+                .repair_committed(
+                  key,
+                  CommittedRepair {
+                    entry: best,
+                    committed_digest: None,
+                    holders: &disc.committed_holders,
+                    payload: None,
+                    is_inline: false,
+                  },
+                )
                 .await?;
             }
             return Ok(false);
@@ -180,10 +193,13 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
               self
                 .repair_committed(
                   key,
-                  best,
-                  &disc.committed_holders,
-                  disc.best_committed_data.as_deref(),
-                  is_inline,
+                  CommittedRepair {
+                    entry: best,
+                    committed_digest: disc.best_committed_digest,
+                    holders: &disc.committed_holders,
+                    payload: disc.best_committed_data.as_deref(),
+                    is_inline,
+                  },
                 )
                 .await?;
             }
@@ -205,7 +221,16 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
             stream_class: best.stream_class,
           };
           match self
-            .prepare_and_commit_meta(key, &tomb_cond, tomb, PayloadWrite::None, None)
+            .prepare_and_commit_meta(
+              key,
+              &tomb_cond,
+              MetaWrite {
+                entry: tomb,
+                content_digest: None,
+                payload: PayloadWrite::None,
+              },
+              None,
+            )
             .await
           {
             Ok(()) => return Ok(true),
@@ -253,11 +278,12 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
           self.check_put_precond(key, &cond, &disc).await?;
 
           let ver = next_write_ver(&cond, &disc, writer_id);
+          let content_digest = hash128(data).to_le_bytes();
           let entry = StateEntry {
             ver,
             kind: RecordKind::Live,
             size_byte: data.len() as u64,
-            etag: unary_etag(data, ver.seq),
+            etag: digest_etag(content_digest, ver.seq),
             checksum: Checksum::compute(alg, data),
             codec: cond.codec,
             high_entropy_hint: cond.high_entropy_hint,
@@ -269,7 +295,16 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
             PayloadWrite::External(data)
           };
           self
-            .prepare_and_commit_meta(key, &cond, entry, payload, None)
+            .prepare_and_commit_meta(
+              key,
+              &cond,
+              MetaWrite {
+                entry,
+                content_digest: Some(content_digest),
+                payload,
+              },
+              None,
+            )
             .await?;
           Ok(entry.into_meta(key.clone()))
         })
@@ -289,7 +324,16 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
         if best.kind == RecordKind::Tombstone {
           if disc.committed_holders.len() < self.quorum() {
             self
-              .repair_committed(key, best, &disc.committed_holders, None, false)
+              .repair_committed(
+                key,
+                CommittedRepair {
+                  entry: best,
+                  committed_digest: None,
+                  holders: &disc.committed_holders,
+                  payload: None,
+                  is_inline: false,
+                },
+              )
               .await?;
           }
           return Err(ObjErr::NotFound);
@@ -297,7 +341,16 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
         if let Some(inline) = disc.best_committed_data {
           if disc.committed_holders.len() < self.quorum() || !disc.lagging.is_empty() {
             self
-              .repair_committed(key, best, &disc.committed_holders, Some(&inline), true)
+              .repair_committed(
+                key,
+                CommittedRepair {
+                  entry: best,
+                  committed_digest: disc.best_committed_digest,
+                  holders: &disc.committed_holders,
+                  payload: Some(&inline),
+                  is_inline: true,
+                },
+              )
               .await?;
           }
           return Ok(ObjData {
@@ -324,7 +377,16 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
         };
         if disc.committed_holders.len() < self.quorum() || !disc.lagging.is_empty() {
           self
-            .repair_committed(key, best, &disc.committed_holders, Some(&data), false)
+            .repair_committed(
+              key,
+              CommittedRepair {
+                entry: best,
+                committed_digest: disc.best_committed_digest,
+                holders: &disc.committed_holders,
+                payload: Some(&data),
+                is_inline: false,
+              },
+            )
             .await?;
         }
         return Ok(ObjData {
@@ -347,7 +409,16 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
         if best.kind == RecordKind::Tombstone {
           if disc.committed_holders.len() < self.quorum() {
             self
-              .repair_committed(key, best, &disc.committed_holders, None, false)
+              .repair_committed(
+                key,
+                CommittedRepair {
+                  entry: best,
+                  committed_digest: None,
+                  holders: &disc.committed_holders,
+                  payload: None,
+                  is_inline: false,
+                },
+              )
               .await?;
           }
           return Err(ObjErr::NotFound);
@@ -356,14 +427,32 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
         if let Some(inline) = disc.best_committed_data {
           if disc.committed_holders.len() < self.quorum() {
             self
-              .repair_committed(key, best, &disc.committed_holders, Some(&inline), true)
+              .repair_committed(
+                key,
+                CommittedRepair {
+                  entry: best,
+                  committed_digest: disc.best_committed_digest,
+                  holders: &disc.committed_holders,
+                  payload: Some(&inline),
+                  is_inline: true,
+                },
+              )
               .await?;
           }
           return Ok(inline[start as usize..end as usize].to_vec());
         }
         if disc.committed_holders.len() < self.quorum()
           && let Err(err) = self
-            .repair_committed(key, best, &disc.committed_holders, None, false)
+            .repair_committed(
+              key,
+              CommittedRepair {
+                entry: best,
+                committed_digest: disc.best_committed_digest,
+                holders: &disc.committed_holders,
+                payload: None,
+                is_inline: false,
+              },
+            )
             .await
         {
           if let ObjErr::QuorumUnavailable(_) = err

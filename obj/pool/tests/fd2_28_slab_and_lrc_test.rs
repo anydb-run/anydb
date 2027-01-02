@@ -16,7 +16,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{PoolId, SetId};
 use crc32c_simd::crc32c;
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::Runtime;
 use ihash::hash128;
 
@@ -85,16 +85,8 @@ fn fd2_28_shard_slab_contiguous_layout_boundaries_and_pool_reuse() {
   assert_eq!(short.shard(1).len(), 188);
   assert!(short.shard(2).is_empty());
   assert!(short.shard(3).is_empty());
-
-  // Split slab variant slicing & recycling.
-  let split = ShardSlab::from_split(vec![vec![0x01; 32], vec![0x02; 32]]);
-  assert!(!split.is_contiguous());
-  assert_eq!(split.shard_cnt(), 2);
-  assert_eq!(split.shard(0), &[0x01; 32]);
-  assert_eq!(split.shard(1), &[0x02; 32]);
-  assert!(split.shard(2).is_empty());
-  split.recycle_into(&pool);
-  assert_eq!(pool.free_cnt(), 2);
+  short.recycle_into(&pool);
+  assert_eq!(pool.free_cnt(), 1);
 }
 
 #[test]
@@ -521,6 +513,72 @@ fn gv11_07_pool_cfg_lrc_validation_multichunk_single_pass_crc_and_digest() -> Te
       .await?
       .ok_or("missing locator")?;
     assert_eq!(loc.content_digest, hash128(&multi_payload).to_le_bytes());
+    Ok(())
+  })
+}
+
+#[test]
+fn fd2_28_put_ec_verified_multi_pool_single_swrr_advance() -> TestResult {
+  run_test(async {
+    let meta = MemObjStore::new();
+    let p1 = EcProfile::new(4, 2, 1024)?;
+    let p2 = EcProfile::new(4, 2, 2048)?;
+    let d1: Vec<MemObjStore> = (0..p1.total_cnt()).map(|_| MemObjStore::new()).collect();
+    let d2: Vec<MemObjStore> = (0..p2.total_cnt()).map(|_| MemObjStore::new()).collect();
+    let cfg1 = PoolCfg::new(
+      PoolId(11),
+      p1,
+      1,
+      vec![ErasureSetCfg {
+        set_id: SetId(0),
+        drive_li: d1
+          .iter()
+          .enumerate()
+          .map(|(i, s)| DriveSpec::new(format!("p11-d{i}"), s.clone()))
+          .collect(),
+      }],
+    );
+    let cfg2 = PoolCfg::new(
+      PoolId(12),
+      p2,
+      1,
+      vec![ErasureSetCfg {
+        set_id: SetId(0),
+        drive_li: d2
+          .iter()
+          .enumerate()
+          .map(|(i, s)| DriveSpec::new(format!("p12-d{i}"), s.clone()))
+          .collect(),
+      }],
+    );
+
+    let cluster = PoolCluster::open(meta, ClusterCfg::default(), vec![cfg1, cfg2]).await?;
+    let payload = vec![0x5C_u8; DEFAULT_HOT_CHUNK_BYTE + 4096];
+    let crc = crc32c(&payload);
+
+    let mut placed_pools = Vec::new();
+    for idx in 0..4_usize {
+      let key = ObjKey::parse(&format!("gv11_07/swrr/{idx}"))?;
+      cluster
+        .put_ec_verified(
+          &key,
+          &payload,
+          PutCond::if_absent().with_codec(CodecKind::Raw),
+          Checksum::new(ChecksumAlg::Crc32c, crc),
+        )
+        .await?;
+      let loc = cluster.locator_async(&key).await?.ok_or("missing loc")?;
+      placed_pools.push(loc.pool_id);
+      assert_eq!(cluster.get_ec(&key).await?, payload);
+    }
+
+    let p11_cnt = placed_pools.iter().filter(|id| **id == PoolId(11)).count();
+    let p12_cnt = placed_pools.iter().filter(|id| **id == PoolId(12)).count();
+    assert_eq!(
+      (p11_cnt, p12_cnt),
+      (2, 2),
+      "expected single SWRR advance per put_ec_verified across 2 equal-weight pools, got {placed_pools:?}"
+    );
     Ok(())
   })
 }

@@ -22,6 +22,7 @@ use anydb_spi_obj::{
 use anydb_spi_type::Epoch;
 use hio::Runtime;
 use icode::{Decode, Encode};
+use ihash::hash128;
 use prefix_block::BlockRef;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -56,6 +57,7 @@ enum LegacyCommitOp {
     key_len: u16,
     obj_gen: u64,
     etag: u64,
+    content_digest: [u8; 16],
     checksum_alg: u8,
     checksum_val: u32,
     epoch: u64,
@@ -179,6 +181,7 @@ fn df1_14_unfenced_wal_publish_saves_at_least_11_bytes_and_preserves_fence_round
         key_len: key_str.len() as u16,
         obj_gen: meta.version,
         etag: meta.etag,
+        content_digest: hash128(b"wal-compaction-payload").to_le_bytes(),
         checksum_alg: meta.checksum.alg.tag(),
         checksum_val: meta.checksum.value,
         epoch: 0,
@@ -238,6 +241,7 @@ fn df1_14_ten_thousand_key_catalog_eliminates_leaf_slot_overhead() -> TestResult
           checksum: Checksum::new(ChecksumAlg::Crc32c, (i as u32).wrapping_mul(31) | 1),
           epoch: Epoch(3),
           lsn: i + 1,
+          content_digest: [0x22_u8; 16],
           codec: if i.is_multiple_of(3) {
             CodecKind::Lz4Fast
           } else {

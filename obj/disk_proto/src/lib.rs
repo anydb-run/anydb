@@ -1,5 +1,7 @@
 //! Pure zero-I/O binary wire protocol and raw-device format guard for object segments.
 
+#![forbid(unsafe_code)]
+
 pub mod error;
 pub mod guard;
 mod seal;

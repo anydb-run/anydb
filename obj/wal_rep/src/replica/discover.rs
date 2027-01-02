@@ -301,6 +301,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     let mut ok_cnt = 0_usize;
     let mut done_cnt = 0_usize;
     let mut responses: Vec<(usize, Option<SlotState>)> = Vec::with_capacity(quorum);
+    let mut committed_digests: Vec<(usize, WriteVer, [u8; 16])> = Vec::new();
 
     let mut outcome = race_slice(
       &online,
@@ -314,7 +315,13 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         self.record_replica_outcome(rep_idx, &res);
         if let Ok(snap) = res {
           ok_cnt += 1;
-          responses.push((rep_idx, snap.map(|s| s.state)));
+          let state = snap.map(|s| {
+            if let (Some(c), Some(d)) = (s.state.committed, s.committed_digest) {
+              committed_digests.push((rep_idx, c.ver, d));
+            }
+            s.state
+          });
+          responses.push((rep_idx, state));
           if ok_cnt >= quorum {
             return ControlFlow::Break(true);
           }
@@ -348,7 +355,13 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
             self.record_replica_outcome(rep_idx, &res);
             if let Ok(snap) = res {
               ok_cnt += 1;
-              responses.push((rep_idx, snap.map(|s| s.state)));
+              let state = snap.map(|s| {
+                if let (Some(c), Some(d)) = (s.state.committed, s.committed_digest) {
+                  committed_digests.push((rep_idx, c.ver, d));
+                }
+                s.state
+              });
+              responses.push((rep_idx, state));
               if ok_cnt >= quorum {
                 return ControlFlow::Break(true);
               }
@@ -449,10 +462,18 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       committed_holders.clear();
     }
 
+    let best_committed_digest = best_committed.and_then(|best| {
+      committed_digests
+        .iter()
+        .find(|(_, ver, _)| *ver == best.ver)
+        .map(|(_, _, d)| *d)
+    });
+
     Ok(DiscoverRes {
       max_seq,
       max_epoch,
       best_committed,
+      best_committed_digest,
       best_committed_data,
       committed_holders,
       lagging,

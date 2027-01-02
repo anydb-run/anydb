@@ -11,7 +11,6 @@ members = [
   "civil_date",
   "crc32c_simd",
   "ec_simd",
-  "ec_stripe",
   "fsst_str",
   "format",
   "icode",

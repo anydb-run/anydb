@@ -23,7 +23,7 @@ use anydb_spi_obj::{
   ReadPageReq, StreamPutInit,
 };
 use anydb_spi_type::{PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::{Either, Runtime, select, time::sleep};
 
 use self::support::{ControlledMeta, InstrumentedDrive};

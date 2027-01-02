@@ -24,6 +24,7 @@ pub(crate) struct PublishFrameReq<'a> {
   pub(crate) size_byte: u64,
   pub(crate) stored_len: u32,
   pub(crate) etag: u64,
+  pub(crate) content_digest: [u8; 16],
   pub(crate) payload_checksum: Checksum,
   pub(crate) epoch: Epoch,
   pub(crate) stored_codec: CodecKind,
@@ -78,6 +79,7 @@ impl<V: VolStore> DiskObjStore<V> {
         stored_len: req.stored_len,
         obj_gen: req.next_gen,
         etag: req.etag,
+        content_digest: req.content_digest,
         checksum_val: req.payload_checksum.value,
         epoch: req.epoch.0,
         meta_flags: pack_meta_flags(

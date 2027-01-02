@@ -10,7 +10,7 @@ use core::{
 
 use anydb_spi_obj::{ChecksumAlg, StreamClass};
 use anydb_spi_type::{PoolId, SetId};
-use ec_stripe::{EcCodec, EcErr, EcProfile};
+use ec_simd::{EcCodec, EcErr, EcProfile};
 pub(crate) use fault_domain::{
   WriteDurabilityPlan, drive_fault_domain, max_survivable_domain_losses, plan_fault_domain_write,
   resolve_drive_fault_domain, validate_cluster_fault_domain, verify_confirmed_fault_domain_budget,
@@ -348,10 +348,23 @@ impl PoolCodec {
     plan_fault_domain_write(self.profile(), domains, budget, meta_fault_tolerance)
   }
 
-  pub(crate) fn encode(&self, data: &[u8]) -> PoolResult<Vec<Vec<u8>>> {
+  pub(crate) fn encode_into_strided(
+    &self,
+    data: &[u8],
+    dst: &mut [u8],
+    shard_stride: usize,
+    shard_off: usize,
+  ) -> PoolResult<usize> {
     match self {
-      Self::Direct { .. } => Ok(vec![data.to_vec()]),
-      Self::Ec(codec) => Ok(codec.encode(data)?),
+      Self::Direct { .. } => {
+        let end = shard_off
+          .checked_add(data.len())
+          .filter(|&e| e <= shard_stride && e <= dst.len())
+          .ok_or(PoolErr::Ec(EcErr::ShardLenMismatch))?;
+        dst[shard_off..end].copy_from_slice(data);
+        Ok(data.len())
+      }
+      Self::Ec(codec) => Ok(codec.encode_into_strided_slice(data, dst, shard_stride, shard_off)?),
     }
   }
 

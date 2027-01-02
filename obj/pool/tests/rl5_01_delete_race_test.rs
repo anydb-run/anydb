@@ -17,7 +17,7 @@ use anydb_spi_obj::{
   ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::{Runtime, spawn_local};
 
 #[derive(Clone, Default)]

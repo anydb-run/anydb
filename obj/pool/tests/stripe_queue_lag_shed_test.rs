@@ -14,7 +14,7 @@ use anydb_spi_obj::{
   ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit, UnsupportedPinned,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::{time::sleep, yield_now};
 
 #[derive(Clone, Default)]

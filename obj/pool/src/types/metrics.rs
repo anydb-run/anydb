@@ -2,7 +2,7 @@
 
 use anydb_spi_obj::{Checksum, CodecKind, ObjKey, StreamClass};
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 
 use super::PoolCfg;
 

@@ -67,6 +67,8 @@ pub struct CatalogEntry {
   pub epoch: Epoch,
   /// Unified commit WAL log sequence number.
   pub lsn: u64,
+  /// Deterministic 128-bit content digest over the uncompressed object payload.
+  pub content_digest: [u8; 16],
   /// Compression codec recorded for this object.
   pub codec: CodecKind,
   /// High-entropy hint passed through on write.
@@ -181,6 +183,7 @@ pub(crate) enum CommitOp {
     stored_len: u32,
     obj_gen: u64,
     etag: u64,
+    content_digest: [u8; 16],
     checksum_val: u32,
     epoch: u64,
     meta_flags: u8,
@@ -216,6 +219,7 @@ pub(crate) enum CommitOp {
     stored_len: u32,
     obj_gen: u64,
     etag: u64,
+    content_digest: [u8; 16],
     checksum_val: u32,
     epoch: u64,
     meta_flags: u8,

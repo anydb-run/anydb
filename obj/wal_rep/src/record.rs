@@ -7,7 +7,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::Epoch;
 use crc32c_simd::crc32c;
-use ihash::{hash64, hash128};
+use ihash::hash128;
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout,
   little_endian::{U16, U32, U64},
@@ -94,15 +94,13 @@ struct Wrs2Entry {
 }
 
 impl Wrs2Entry {
-  fn from_entry(entry: StateEntry) -> Self {
+  fn from_slot_entry(entry: StateEntry, real_digest: Option<[u8; 16]>) -> Self {
     let (digest_alg, content_digest) = if entry.kind == RecordKind::Tombstone {
       (DIGEST_ALG_NONE, [0_u8; 16])
+    } else if let Some(digest) = real_digest {
+      (DIGEST_ALG_IHASH128, digest)
     } else {
-      let mut seed = [0_u8; 20];
-      seed[0..8].copy_from_slice(&entry.etag.to_le_bytes());
-      seed[8..16].copy_from_slice(&entry.size_byte.to_le_bytes());
-      seed[16..20].copy_from_slice(&entry.checksum.value.to_le_bytes());
-      (DIGEST_ALG_IHASH128, hash128(&seed).to_le_bytes())
+      (DIGEST_ALG_NONE, [0_u8; 16])
     };
     let mut wire = Self {
       epoch: U64::new(entry.ver.epoch.0),
@@ -174,12 +172,12 @@ impl StateEntry {
       | ((self.checksum.alg.tag() & 0x03) << 6)
   }
 
-  fn encode_into(self, dst: &mut [u8]) {
-    let wire = Wrs2Entry::from_entry(self);
+  fn encode_into(self, dst: &mut [u8], real_digest: Option<[u8; 16]>) {
+    let wire = Wrs2Entry::from_slot_entry(self, real_digest);
     dst.copy_from_slice(wire.as_bytes());
   }
 
-  fn decode(bytes: &[u8]) -> ObjResult<Self> {
+  fn decode_with_digest(bytes: &[u8]) -> ObjResult<(Self, Option<[u8; 16]>)> {
     if bytes.len() != ENTRY_LEN {
       return Err(ObjErr::Corrupt {
         expected: ENTRY_LEN as u32,
@@ -228,9 +226,13 @@ impl StateEntry {
     } else {
       RecordKind::Live
     };
-    match kind {
+    let content_digest = match kind {
       RecordKind::Live => {
-        if wire.digest_alg != DIGEST_ALG_IHASH128 {
+        if wire.digest_alg == DIGEST_ALG_IHASH128 {
+          Some(wire.content_digest)
+        } else if wire.digest_alg == DIGEST_ALG_NONE && wire.content_digest == [0_u8; 16] {
+          None
+        } else {
           return Err(ObjErr::Corrupt {
             expected: u32::from(DIGEST_ALG_IHASH128),
             actual: u32::from(wire.digest_alg),
@@ -249,25 +251,36 @@ impl StateEntry {
             actual: u32::from(wire.digest_alg),
           });
         }
+        None
       }
-    }
+    };
     let alg = ChecksumAlg::from_tag((flags >> 6) & 0x03)?;
-    Ok(Self {
-      ver: WriteVer {
-        epoch,
-        seq,
-        writer_id,
-        attempt_seq,
+    Ok((
+      Self {
+        ver: WriteVer {
+          epoch,
+          seq,
+          writer_id,
+          attempt_seq,
+        },
+        kind,
+        size_byte,
+        etag,
+        checksum: Checksum::new(alg, checksum_val),
+        codec,
+        high_entropy_hint,
+        stream_class,
       },
-      kind,
-      size_byte,
-      etag,
-      checksum: Checksum::new(alg, checksum_val),
-      codec,
-      high_entropy_hint,
-      stream_class,
-    })
+      content_digest,
+    ))
   }
+}
+
+/// Decoded slot state alongside optional 128-bit payload digests for committed/prepared entries.
+pub(crate) struct DecodedSlot {
+  pub(crate) state: SlotState,
+  pub(crate) committed_digest: Option<[u8; 16]>,
+  pub(crate) prepared_digest: Option<[u8; 16]>,
 }
 
 /// Monotonic two-slot state persisted for each logical key under `m/{key}`.
@@ -344,6 +357,27 @@ impl SlotState {
 
   /// Encodes this slot state into compact binary `m/{key}` wire format.
   pub fn encode(&self) -> Vec<u8> {
+    self.encode_with_digests(None, None)
+  }
+
+  /// Encodes this slot state with optional 128-bit payload content digests for external payloads.
+  pub(crate) fn encode_with_digests(
+    &self,
+    committed_digest: Option<[u8; 16]>,
+    prepared_digest: Option<[u8; 16]>,
+  ) -> Vec<u8> {
+    let c_digest = committed_digest.or_else(|| {
+      self
+        .committed_data
+        .as_deref()
+        .map(|b| hash128(b).to_le_bytes())
+    });
+    let p_digest = prepared_digest.or_else(|| {
+      self
+        .prepared_data
+        .as_deref()
+        .map(|b| hash128(b).to_le_bytes())
+    });
     let mut flags = 0_u8;
     let mut total = SLOT_HEADER_LEN;
     let c_inline = if self.committed.is_some() {
@@ -384,11 +418,11 @@ impl SlotState {
     out[..SLOT_HEADER_LEN].copy_from_slice(hdr.as_bytes());
     let mut off = SLOT_HEADER_LEN;
     if let Some(c) = self.committed {
-      c.encode_into(&mut out[off..off + ENTRY_LEN]);
+      c.encode_into(&mut out[off..off + ENTRY_LEN], c_digest);
       off += ENTRY_LEN;
     }
     if let Some(p) = self.prepared {
-      p.encode_into(&mut out[off..off + ENTRY_LEN]);
+      p.encode_into(&mut out[off..off + ENTRY_LEN], p_digest);
       off += ENTRY_LEN;
     }
     if let Some(data) = c_inline {
@@ -403,6 +437,12 @@ impl SlotState {
 
   /// Decodes and validates a binary `m/{key}` slot record including aligned CRCs and inline checksums.
   pub fn decode(raw: &[u8]) -> ObjResult<Self> {
+    Self::decode_with_digests(raw).map(|decoded| decoded.state)
+  }
+
+  /// Decodes a binary `m/{key}` slot record alongside its optional 128-bit `committed` and
+  /// `prepared` content digests.
+  pub(crate) fn decode_with_digests(raw: &[u8]) -> ObjResult<DecodedSlot> {
     if raw.len() < SLOT_HEADER_LEN {
       return Err(ObjErr::Corrupt {
         expected: SLOT_HEADER_LEN as u32,
@@ -472,19 +512,19 @@ impl SlotState {
       });
     }
     let mut off = SLOT_HEADER_LEN;
-    let committed = if has_c {
-      let entry = StateEntry::decode(&raw[off..off + ENTRY_LEN])?;
+    let (committed, committed_digest) = if has_c {
+      let (entry, digest) = StateEntry::decode_with_digest(&raw[off..off + ENTRY_LEN])?;
       off += ENTRY_LEN;
-      Some(entry)
+      (Some(entry), digest)
     } else {
-      None
+      (None, None)
     };
-    let prepared = if has_p {
-      let entry = StateEntry::decode(&raw[off..off + ENTRY_LEN])?;
+    let (prepared, prepared_digest) = if has_p {
+      let (entry, digest) = StateEntry::decode_with_digest(&raw[off..off + ENTRY_LEN])?;
       off += ENTRY_LEN;
-      Some(entry)
+      (Some(entry), digest)
     } else {
-      None
+      (None, None)
     };
 
     let c_inline_len = if has_c_inline {
@@ -535,6 +575,25 @@ impl SlotState {
         })?
         .checksum
         .verify(bytes)?;
+      if let Some(want_digest) = committed_digest {
+        let actual_digest = hash128(bytes).to_le_bytes();
+        if actual_digest != want_digest {
+          return Err(ObjErr::Corrupt {
+            expected: u32::from_le_bytes([
+              want_digest[0],
+              want_digest[1],
+              want_digest[2],
+              want_digest[3],
+            ]),
+            actual: u32::from_le_bytes([
+              actual_digest[0],
+              actual_digest[1],
+              actual_digest[2],
+              actual_digest[3],
+            ]),
+          });
+        }
+      }
       off += c_inline_len;
       Some(bytes.to_vec())
     } else {
@@ -549,16 +608,39 @@ impl SlotState {
         })?
         .checksum
         .verify(bytes)?;
+      if let Some(want_digest) = prepared_digest {
+        let actual_digest = hash128(bytes).to_le_bytes();
+        if actual_digest != want_digest {
+          return Err(ObjErr::Corrupt {
+            expected: u32::from_le_bytes([
+              want_digest[0],
+              want_digest[1],
+              want_digest[2],
+              want_digest[3],
+            ]),
+            actual: u32::from_le_bytes([
+              actual_digest[0],
+              actual_digest[1],
+              actual_digest[2],
+              actual_digest[3],
+            ]),
+          });
+        }
+      }
       Some(bytes.to_vec())
     } else {
       None
     };
 
-    Ok(Self {
-      committed,
-      committed_data,
-      prepared,
-      prepared_data,
+    Ok(DecodedSlot {
+      state: Self {
+        committed,
+        committed_data,
+        prepared,
+        prepared_data,
+      },
+      committed_digest,
+      prepared_digest,
     })
   }
 
@@ -596,10 +678,25 @@ impl SlotState {
   }
 }
 
+/// Projects a 128-bit content digest and sequence counter into a deterministic 64-bit ETag.
+#[inline]
+pub(crate) fn digest_etag(content_digest: [u8; 16], seq: u64) -> u64 {
+  u64::from_le_bytes([
+    content_digest[0],
+    content_digest[1],
+    content_digest[2],
+    content_digest[3],
+    content_digest[4],
+    content_digest[5],
+    content_digest[6],
+    content_digest[7],
+  ]) ^ seq
+}
+
 /// Computes the deterministic version-bound unary ETag for `data` at sequence `seq`.
 #[inline]
 pub fn unary_etag(data: &[u8], seq: u64) -> u64 {
-  hash64(data) ^ seq
+  digest_etag(hash128(data).to_le_bytes(), seq)
 }
 
 /// Merges one replica's committed [`StateEntry`] and optional inline payload into `best`/`holder_li`,

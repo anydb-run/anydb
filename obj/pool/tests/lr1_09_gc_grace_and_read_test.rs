@@ -18,7 +18,7 @@ use anydb_spi_obj::{
   StreamGetReq,
 };
 use anydb_spi_type::{PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::{Runtime, time::sleep};
 use ihash::hash64;
 

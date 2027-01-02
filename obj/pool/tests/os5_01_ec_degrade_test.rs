@@ -11,7 +11,7 @@ use anydb_spi_obj::{
   RangeSpec, StreamGetReq,
 };
 use anydb_spi_type::{PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::Runtime;
 
 fn make_4_plus_2_pool(pool_id: u32, stripe_byte: u32) -> (PoolCfg<MemObjStore>, Vec<MemObjStore>) {

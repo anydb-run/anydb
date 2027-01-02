@@ -2,7 +2,7 @@
 
 use anydb_spi_obj::{ObjErr, ObjStore};
 use crc32c_simd::crc32c;
-use ec_stripe::EcErr;
+use ec_simd::EcErr;
 
 use super::MAX_SUBSET_TRIALS;
 use crate::{

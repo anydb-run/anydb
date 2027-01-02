@@ -22,7 +22,7 @@ use anydb_spi_obj::{
   StreamGetReq, StreamPutInit, UnsupportedPinned,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 
 #[derive(Clone, Default)]
 struct SpyDrive {

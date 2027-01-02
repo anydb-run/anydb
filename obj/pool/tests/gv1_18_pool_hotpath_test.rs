@@ -16,7 +16,7 @@ use anydb_spi_obj::{
   ObjStore, PutCond, RangeSpec, ReadPage, ReadPageReq,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 
 fn make_mem_pool(pool_id: u32, prefix: &str, profile: EcProfile) -> PoolCfg<MemObjStore> {
   let drive_li = (0..profile.total_cnt())

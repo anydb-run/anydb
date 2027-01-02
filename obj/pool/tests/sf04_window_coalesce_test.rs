@@ -29,7 +29,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use drive::{CountVol, VOL_ALIGN};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use ihash::hash64;
 
 const STRIPE_BYTE: u32 = 16 * 1024;

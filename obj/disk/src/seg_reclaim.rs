@@ -491,6 +491,7 @@ async fn evacuate_victim_locked<V: VolStore>(
       stored_len: entry.stored_len,
       obj_gen: entry.obj_gen,
       etag: entry.etag,
+      content_digest: entry.content_digest,
       checksum_val: entry.checksum.value,
       epoch: entry.epoch.0,
       meta_flags: pack_meta_flags(

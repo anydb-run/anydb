@@ -15,7 +15,7 @@ use std::rc::Rc;
 use anydb_spi_obj::{Checksum, CodecKind, ObjKey, ObjMeta, PutCond};
 use anydb_spi_type::Epoch;
 pub(crate) use codec::{shard_len_within_small_limit, to_tier_codec, verify_chunk_crc_and_raw_len};
-use ec_stripe::StripePlan;
+use ec_simd::StripePlan;
 use hio_sync::KeySlotGuard;
 pub(crate) use pack_stream::COMPACT_UNARY_INLINE_CAP;
 pub(crate) use pack_unary::{PreencodedPackCommit, ShardSliceEncoder, UnaryPackChunkWriter};

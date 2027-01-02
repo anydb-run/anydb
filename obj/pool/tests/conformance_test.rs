@@ -2,7 +2,7 @@ use anydb_mock_obj::{MemObjStore, conformance::verify_obj_store};
 use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster};
 use anydb_spi_obj::{DeleteCond, ListPageReq, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 
 fn make_ec_pool(pool_id: u32, prefix: &str, profile: EcProfile) -> PoolCfg<MemObjStore> {
   let drive_cnt = profile.total_cnt();

@@ -10,7 +10,7 @@ use anydb_obj_pool::{
 use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{PoolId, SetId};
 use anyframe::{FrameSpec, encode_frame};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use icode::Encode;
 
 type TestResult<T = ()> = Result<T, Box<dyn StdError>>;

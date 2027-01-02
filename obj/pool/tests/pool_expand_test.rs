@@ -2,7 +2,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
 use anydb_spi_obj::{ObjKey, PutCond, RangeSpec};
 use anydb_spi_type::{PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::Runtime;
 
 fn make_pool(pool_id: u32, prefix: &str, profile: EcProfile, weight: u32) -> PoolCfg<MemObjStore> {

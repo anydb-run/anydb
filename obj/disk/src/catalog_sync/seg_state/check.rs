@@ -67,6 +67,7 @@ impl SegIndexCheck {
       checksum: Checksum::new(ChecksumAlg::Crc32c, 0),
       epoch: Epoch(0),
       lsn: 1,
+      content_digest: [0_u8; 16],
       codec: CodecKind::Raw,
       high_entropy_hint: false,
       stream_class: StreamClass::Fresh,

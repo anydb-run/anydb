@@ -2,7 +2,7 @@ cargo-features = ["panic-immediate-abort"]
 
 [workspace]
 resolver = "3"
-members = ["common", "disk", "pool", "wal_rep", "server", "heal"]
+members = ["common", "disk", "disk_proto", "pool", "wal_rep", "server", "heal"]
 exclude = []
 [workspace.package]
 version = "0.1.0"
@@ -57,8 +57,12 @@ version = "0.1.0"
 path = "../spi/obj"
 version = "0.1.0"
 
-[workspace.dependencies.ec_stripe]
-path = "../alg/codec/ec_stripe"
+[workspace.dependencies.ec_simd]
+path = "../alg/codec/ec_simd"
+version = "0.2.2"
+
+[workspace.dependencies.anydb_obj_disk_proto]
+path = "disk_proto"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_obj_disk]

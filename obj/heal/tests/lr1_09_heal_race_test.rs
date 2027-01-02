@@ -18,7 +18,7 @@ use anydb_spi_obj::{
   StreamPutInit,
 };
 use anydb_spi_type::Epoch;
-use ec_stripe::{EcCodec, EcProfile};
+use ec_simd::{EcCodec, EcProfile};
 use hio::Runtime;
 
 type TestResult<T = ()> = Result<T, Box<dyn StdError>>;

@@ -12,7 +12,7 @@ use anydb_obj_heal::{
 };
 use anydb_spi_obj::{Checksum, DeleteCond, ObjErr, ObjKey, ObjStore, PutCond};
 use common::SpyMemStore;
-use ec_stripe::{EcCodec, EcProfile};
+use ec_simd::{EcCodec, EcProfile};
 
 #[hio::test]
 async fn o08_windowed_heal_respects_inflight_window_dedup_and_budget() {

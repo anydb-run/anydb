@@ -16,7 +16,7 @@ use anydb_obj_pool::{
 };
 use anydb_spi_obj::{CodecKind, ListPageReq, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::Runtime;
 
 type TestResult<T = ()> = Result<T, Box<dyn StdError>>;

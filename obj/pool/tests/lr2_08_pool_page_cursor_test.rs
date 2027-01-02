@@ -11,7 +11,7 @@ use anydb_spi_obj::{
   ObjResult, ObjStore, PutCond, RangeSpec, ReadPage, ReadPageReq,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::Runtime;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;

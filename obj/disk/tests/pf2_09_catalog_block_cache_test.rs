@@ -47,6 +47,7 @@ fn synth_entry(lsn: u64) -> CatalogEntry {
     checksum: Checksum::new(ChecksumAlg::Crc32c, lsn as u32),
     epoch: Epoch(1),
     lsn,
+    content_digest: [0x66_u8; 16],
     codec: CodecKind::Raw,
     high_entropy_hint: false,
     stream_class: StreamClass::Fresh,

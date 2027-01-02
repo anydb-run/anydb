@@ -4,7 +4,7 @@ use std::mem::take;
 
 use anydb_spi_obj::{Checksum, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, PutCond, VolStore};
 use anydb_spi_type::Epoch;
-use ihash::hash64;
+use ihash::hash128;
 use tier_codec::{DefaultCodecPolicy, EncodeOpts};
 
 use crate::{
@@ -134,7 +134,17 @@ impl<V: VolStore> DiskObjStore<V> {
         state.synced_wal_len,
       )
     };
-    let etag = hash64(data) ^ next_gen;
+    let content_digest = hash128(data).to_le_bytes();
+    let etag = u64::from_le_bytes([
+      content_digest[0],
+      content_digest[1],
+      content_digest[2],
+      content_digest[3],
+      content_digest[4],
+      content_digest[5],
+      content_digest[6],
+      content_digest[7],
+    ]) ^ next_gen;
     self
       .publish_frame_locked(PublishFrameReq {
         key,
@@ -144,6 +154,7 @@ impl<V: VolStore> DiskObjStore<V> {
         size_byte: raw_len as u64,
         stored_len: prepared.stored_len,
         etag,
+        content_digest,
         payload_checksum,
         epoch: cur_fence,
         stored_codec,

@@ -7,7 +7,7 @@ use zerocopy::{
 };
 
 use super::wire::{KNOWN_SEAL_INCOMPAT, SEAL_MAGIC, SEAL_PROTO_VERSION};
-use crate::seg_proto::error::SegProtoErr;
+use crate::error::SegProtoErr;
 
 /// Fixed 64-byte footer anchored at the end of a sealed segment.
 #[derive(
@@ -17,7 +17,7 @@ use crate::seg_proto::error::SegProtoErr;
 pub struct SealFooter {
   /// Magic signature (`ANYDBSL1`).
   pub magic: [u8; 8],
-  /// Protocol version (`3`).
+  /// Protocol version (`4`).
   pub version: U32,
   /// Incompatible feature bitmask.
   pub incompat_flags: U32,

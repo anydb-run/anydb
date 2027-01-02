@@ -11,7 +11,7 @@ use std::rc::{Rc, Weak};
 
 use anydb_spi_obj::{ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore};
 use anydb_spi_type::{PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio_exec::{sleep, try_now_ns, try_spawn_local};
 use hio_sync::Notify;
 

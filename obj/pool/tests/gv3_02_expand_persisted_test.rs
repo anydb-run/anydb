@@ -8,7 +8,7 @@ use anydb_obj_pool::{
 };
 use anydb_spi_obj::{ObjKey, PutCond};
 use anydb_spi_type::{PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 
 type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 

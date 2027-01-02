@@ -425,9 +425,9 @@
   ],
   "summary": {
     "repo_total_crates": 251,
-    "scope_total_crates": 154,
+    "scope_total_crates": 153,
     "by_domain": {
-      "alg": 89,
+      "alg": 88,
       "hio": 51,
       "spi": 14
     },
@@ -954,7 +954,7 @@
       "src_files": 1,
       "src_lines": 9,
       "is_micro_crate": true,
-      "prod_callers_count": 24,
+      "prod_callers_count": 25,
       "dev_callers_count": 1,
       "forbidden_alternatives": [
         "crc32fast crate",
@@ -967,7 +967,7 @@
       "path": "alg/codec/ec_simd",
       "domain": "alg",
       "kind": "library",
-      "description": "High-speed systematic Cauchy Reed-Solomon erasure coding over GF(2^8) powered by fearless_simd",
+      "description": "High-speed systematic Cauchy Reed-Solomon erasure coding over GF(2^8) powered by fearless_simd with short-tail stripe layout and byte-range planner",
       "capabilities": [
         "algorithm",
         "codec",
@@ -976,51 +976,23 @@
         "fec",
         "galois-field",
         "reed-solomon",
-        "simd"
-      ],
-      "canonical_entry": "ec_simd",
-      "public_exports": [
-        "codec::Codec",
-        "error::{Error, Result}",
-        "simd::{mul_add_slice, mul_slice, xor_slice}"
-      ],
-      "features": [
-        "default"
-      ],
-      "src_files": 7,
-      "src_lines": 1823,
-      "is_micro_crate": false,
-      "prod_callers_count": 1,
-      "dev_callers_count": 0,
-      "forbidden_alternatives": []
-    },
-    "alg/codec/ec_stripe": {
-      "crate": "ec_stripe",
-      "path": "alg/codec/ec_stripe",
-      "domain": "alg",
-      "kind": "library",
-      "description": "Short-tail aligned Reed-Solomon stripe layout, data-only recovery, and exact byte-range planner over ec_simd",
-      "capabilities": [
-        "algorithm",
-        "codec",
-        "ec_stripe",
-        "erasure-coding",
-        "reed-solomon",
         "simd",
         "storage",
         "stripe"
       ],
-      "canonical_entry": "ec_stripe",
+      "canonical_entry": "ec_simd",
       "public_exports": [
-        "codec::{EcCodec, EcProfile}",
-        "error::{EcErr, EcResult}",
-        "range::{ByteRange, ShardSlice, StripePlan, map_range}"
+        "codec::Codec",
+        "error::{EcErr, EcResult, Error, Result}",
+        "range::{ByteRange, ShardSlice, StripePlan, map_range}",
+        "simd::{mul_add_slice, mul_slice, xor_slice}",
+        "stripe::{EcCodec, EcProfile}"
       ],
       "features": [
         "default"
       ],
-      "src_files": 4,
-      "src_lines": 572,
+      "src_files": 9,
+      "src_lines": 2502,
       "is_micro_crate": false,
       "prod_callers_count": 2,
       "dev_callers_count": 0,
@@ -1155,7 +1127,7 @@
       "src_files": 31,
       "src_lines": 11006,
       "is_micro_crate": false,
-      "prod_callers_count": 34,
+      "prod_callers_count": 35,
       "dev_callers_count": 1,
       "forbidden_alternatives": [
         "bincode/postcard for internal wire/persistence binary encoding"
@@ -2070,7 +2042,7 @@
       "src_files": 36,
       "src_lines": 7376,
       "is_micro_crate": false,
-      "prod_callers_count": 112,
+      "prod_callers_count": 113,
       "dev_callers_count": 2,
       "forbidden_alternatives": [
         "std::collections::HashMap",
@@ -6496,7 +6468,7 @@
       "src_files": 8,
       "src_lines": 1955,
       "is_micro_crate": false,
-      "prod_callers_count": 26,
+      "prod_callers_count": 27,
       "dev_callers_count": 3,
       "forbidden_alternatives": [
         "duplicate ObjStore/VolStore/PutCond/Checksum contracts"

@@ -120,7 +120,7 @@ fn record_max_publish(max_seg: &mut Option<u64>, max_end: &mut Option<u64>, op: 
 }
 
 fn build_catalog_entry(lsn: u64, op: &CommitOp) -> ObjResult<Option<(String, CatalogEntry)>> {
-  let (key, vol_id, offset, sz, sl, ver, etag, crc, epoch, mf) = match op {
+  let (key, vol_id, offset, sz, sl, ver, etag, content_digest, crc, epoch, mf) = match op {
     CommitOp::Publish {
       key,
       vol_id,
@@ -129,11 +129,22 @@ fn build_catalog_entry(lsn: u64, op: &CommitOp) -> ObjResult<Option<(String, Cat
       stored_len: sl,
       obj_gen: ver,
       etag,
+      content_digest,
       checksum_val: crc,
       epoch,
       meta_flags: mf,
     } => (
-      key, *vol_id, *offset, *sz, *sl, *ver, *etag, *crc, *epoch, *mf,
+      key,
+      *vol_id,
+      *offset,
+      *sz,
+      *sl,
+      *ver,
+      *etag,
+      *content_digest,
+      *crc,
+      *epoch,
+      *mf,
     ),
     CommitOp::SegRelocated {
       key,
@@ -143,6 +154,7 @@ fn build_catalog_entry(lsn: u64, op: &CommitOp) -> ObjResult<Option<(String, Cat
       stored_len: sl,
       obj_gen: ver,
       etag,
+      content_digest,
       checksum_val: crc,
       epoch,
       meta_flags: mf,
@@ -155,6 +167,7 @@ fn build_catalog_entry(lsn: u64, op: &CommitOp) -> ObjResult<Option<(String, Cat
       *sl,
       *ver,
       *etag,
+      *content_digest,
       *crc,
       *epoch,
       *mf,
@@ -179,6 +192,7 @@ fn build_catalog_entry(lsn: u64, op: &CommitOp) -> ObjResult<Option<(String, Cat
       checksum: Checksum::new(alg, crc),
       epoch: Epoch(epoch),
       lsn,
+      content_digest,
       codec,
       high_entropy_hint,
       stream_class,

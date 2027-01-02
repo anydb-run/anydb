@@ -20,7 +20,7 @@ use anydb_spi_obj::{
   ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::{Runtime, join, spawn_local, time::sleep, yield_now};
 use ihash::hash64;
 

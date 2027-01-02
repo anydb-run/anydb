@@ -12,7 +12,7 @@ use anydb_obj_heal::{
 use anydb_spi_obj::{CodecKind, DeleteCond, ObjKey, ObjStore, PutCond};
 use common::SpyMemStore;
 use crc32c_simd::crc32c;
-use ec_stripe::{EcCodec, EcProfile};
+use ec_simd::{EcCodec, EcProfile};
 
 fn sample_payload(len: usize) -> Vec<u8> {
   (0..len).map(|i| ((i * 37 + 13) % 251) as u8).collect()

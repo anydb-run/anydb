@@ -10,7 +10,7 @@ use anydb_spi_obj::{
   PinnedClone, PinnedSource, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::Epoch;
-use ec_stripe::{EcCodec, EcProfile};
+use ec_simd::{EcCodec, EcProfile};
 
 #[derive(Clone)]
 struct FaultDrive {

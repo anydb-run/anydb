@@ -7,7 +7,7 @@ use anydb_spi_obj::{
   ChecksumHasher, CodecKind, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjStore,
   ObjStreamStore, PutCond, RangeSpec, StreamPutInit,
 };
-use ec_stripe::EcCodec;
+use ec_simd::EcCodec;
 
 use super::{RebuildSpec, StreamRebuildState, check_solvable, verify::window_orig_len};
 use crate::{

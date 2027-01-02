@@ -15,7 +15,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::Epoch;
 use crc32c_simd::crc32c;
-use ihash::{hash64, hash128};
+use ihash::hash128;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -209,7 +209,10 @@ fn encode_legacy_blob_key(logical_key: &ObjKey, ver: WriteVer) -> ObjResult<ObjK
 
 fn encode_legacy_external_slot(ver: WriteVer, data: &[u8], codec: CodecKind) -> Vec<u8> {
   let checksum = Checksum::crc32c(data);
-  let etag = hash64(data) ^ ver.seq;
+  let digest = hash128(data).to_le_bytes();
+  let etag = u64::from_le_bytes([
+    digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+  ]) ^ ver.seq;
   let flags = (codec.tag() & 0x03)
     | ((StreamClass::Fresh.tag() & 0x03) << 2)
     | ((checksum.alg.tag() & 0x03) << 6);
@@ -220,12 +223,6 @@ fn encode_legacy_external_slot(ver: WriteVer, data: &[u8], codec: CodecKind) -> 
   hdr[6] = 0x01; // FLAG_COMMITTED only (no inline bit).
   let hdr_crc = crc32c(&hdr[..12]);
   hdr[12..16].copy_from_slice(&hdr_crc.to_le_bytes());
-
-  let mut seed = [0_u8; 20];
-  seed[0..8].copy_from_slice(&etag.to_le_bytes());
-  seed[8..16].copy_from_slice(&(data.len() as u64).to_le_bytes());
-  seed[16..20].copy_from_slice(&checksum.value.to_le_bytes());
-  let digest = hash128(&seed).to_le_bytes();
 
   let mut entry = [0_u8; 80];
   entry[0..8].copy_from_slice(&ver.epoch.0.to_le_bytes());
@@ -490,7 +487,11 @@ async fn wave2_legacy_external_small_bkey_compat_read_repair_and_gc_upgrade() ->
   assert_eq!(got.meta.version, 7);
   assert_eq!(got.meta.epoch, Epoch(2));
   assert_eq!(got.meta.checksum, Checksum::crc32c(&payload));
-  assert_eq!(got.meta.etag, hash64(&payload) ^ 7);
+  let d = hash128(&payload).to_le_bytes();
+  assert_eq!(
+    got.meta.etag,
+    u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]) ^ 7
+  );
   assert_eq!(wal.head(&key).await?, got.meta);
   assert_eq!(
     wal.range_read(&key, RangeSpec { off: 8, len: 16 }).await?,

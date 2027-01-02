@@ -11,7 +11,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use crc32c_simd::crc32c;
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::spawn_local;
 use ihash::hash64;
 

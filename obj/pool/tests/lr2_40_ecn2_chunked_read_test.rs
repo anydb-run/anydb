@@ -13,7 +13,7 @@ use anydb_spi_obj::{
   ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit, UnsupportedPinned,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use ec_stripe::{EcCodec, EcProfile};
+use ec_simd::{EcCodec, EcProfile};
 use hio::Runtime;
 
 type TestResult = Result<(), Box<dyn Error>>;

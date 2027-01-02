@@ -8,8 +8,10 @@ use ihash::HashSet;
 
 use super::{OnlineList, WalRepStore};
 use crate::{
+  ops::MAX_SUPERSEDED_BLOB_RETRY,
   quorum::{pick_higher_stale, race_slice, race_slice_budget},
   record::{RecordKind, StateEntry, blob_key, meta_key},
+  replica::{CommittedRepair, DiscoverRes},
   slot::{SlotTarget, clear_prepared_on, commit_slot_on},
 };
 
@@ -18,6 +20,13 @@ pub(crate) enum PayloadWrite<'a> {
   None,
   Inline(&'a [u8]),
   External(&'a [u8]),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MetaWrite<'a> {
+  pub(crate) entry: StateEntry,
+  pub(crate) content_digest: Option<[u8; 16]>,
+  pub(crate) payload: PayloadWrite<'a>,
 }
 
 impl<B: Clone> WalRepStore<B> {
@@ -81,10 +90,14 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     &self,
     key: &ObjKey,
     cond: &PutCond,
-    entry: StateEntry,
-    payload: PayloadWrite<'_>,
+    write: MetaWrite<'_>,
     targets: Option<Vec<(usize, B)>>,
   ) -> ObjResult<()> {
+    let MetaWrite {
+      entry,
+      content_digest,
+      payload,
+    } = write;
     let (quorum, online) = match targets {
       Some(t) => (self.quorum(), t),
       None => self.snapshot_online(),
@@ -141,6 +154,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
               },
               cond,
               entry,
+              content_digest,
               inline_data,
             )
             .await
@@ -355,7 +369,16 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     if best.kind == RecordKind::Tombstone {
       if disc.committed_holders.len() < self.quorum() {
         self
-          .repair_committed(key, best, &disc.committed_holders, None, false)
+          .repair_committed(
+            key,
+            CommittedRepair {
+              entry: best,
+              committed_digest: None,
+              holders: &disc.committed_holders,
+              payload: None,
+              is_inline: false,
+            },
+          )
           .await?;
       }
       return Ok(None);
@@ -365,13 +388,38 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       self
         .repair_committed(
           key,
-          best,
-          &disc.committed_holders,
-          disc.best_committed_data.as_deref(),
-          is_inline,
+          CommittedRepair {
+            entry: best,
+            committed_digest: disc.best_committed_digest,
+            holders: &disc.committed_holders,
+            payload: disc.best_committed_data.as_deref(),
+            is_inline,
+          },
         )
         .await?;
     }
     Ok(Some(best.into_meta(key.clone())))
+  }
+
+  pub(crate) async fn advance_superseded_discover(
+    &self,
+    key: &ObjKey,
+    best: StateEntry,
+    err: ObjErr,
+    retries: &mut usize,
+    disc: &mut DiscoverRes,
+  ) -> ObjResult<()> {
+    if !matches!(err, ObjErr::QuorumUnavailable(_) | ObjErr::NotFound)
+      || *retries >= MAX_SUPERSEDED_BLOB_RETRY
+    {
+      return Err(err);
+    }
+    let next_disc = self.discover_quorum(key).await?;
+    if !next_disc.best_committed.is_some_and(|nb| nb.ver > best.ver) {
+      return Err(err);
+    }
+    *retries += 1;
+    *disc = next_disc;
+    Ok(())
   }
 }

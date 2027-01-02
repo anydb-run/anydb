@@ -12,7 +12,7 @@ use crate::{
   simd::{L1_TILE_BYTES, apply_with, dot2_impl, dot3_impl, dot4_impl},
 };
 
-const MAX_SHARD: usize = u8::MAX as usize;
+pub(crate) const MAX_SHARD: usize = u8::MAX as usize;
 const MAX_LOST_DATA: usize = MAX_SHARD / 2;
 
 #[derive(Clone, Copy)]

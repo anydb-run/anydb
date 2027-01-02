@@ -65,7 +65,7 @@ pub(super) fn decode_staged_put(
   lsn: u64,
   op: &CommitOp,
 ) -> ObjResult<Option<(&str, CatalogEntry)>> {
-  let (key, vol_id, offset, sz, sl, ver, etag, crc, epoch, mf) = match op {
+  let (key, vol_id, offset, sz, sl, ver, etag, content_digest, crc, epoch, mf) = match op {
     CommitOp::Publish {
       key,
       vol_id,
@@ -74,11 +74,22 @@ pub(super) fn decode_staged_put(
       stored_len: sl,
       obj_gen: ver,
       etag,
+      content_digest,
       checksum_val: crc,
       epoch,
       meta_flags: mf,
     } => (
-      key, *vol_id, *offset, *sz, *sl, *ver, *etag, *crc, *epoch, *mf,
+      key,
+      *vol_id,
+      *offset,
+      *sz,
+      *sl,
+      *ver,
+      *etag,
+      *content_digest,
+      *crc,
+      *epoch,
+      *mf,
     ),
     CommitOp::SegRelocated {
       key,
@@ -88,6 +99,7 @@ pub(super) fn decode_staged_put(
       stored_len: sl,
       obj_gen: ver,
       etag,
+      content_digest,
       checksum_val: crc,
       epoch,
       meta_flags: mf,
@@ -100,6 +112,7 @@ pub(super) fn decode_staged_put(
       *sl,
       *ver,
       *etag,
+      *content_digest,
       *crc,
       *epoch,
       *mf,
@@ -124,6 +137,7 @@ pub(super) fn decode_staged_put(
       checksum: Checksum::new(alg, crc),
       epoch: Epoch(epoch),
       lsn,
+      content_digest,
       codec,
       high_entropy_hint,
       stream_class,

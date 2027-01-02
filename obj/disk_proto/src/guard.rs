@@ -1,6 +1,6 @@
 //! Anti-footgun inspection ensuring a raw block device is blank before formatting.
 
-use crate::seg_proto::{
+use crate::{
   error::{ForeignFsKind, FormatGuardError},
   wire::{SUPERBLOCK_GUARD_SIZE, SUPERBLOCK_MAGIC, SUPERBLOCK_SLOT_OFFSETS},
 };

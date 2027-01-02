@@ -10,7 +10,7 @@ use std::time::Duration;
 use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjData, ObjErr, ObjKey, ObjStore, RangeSpec};
 pub(crate) use budget::{acquire_read_budget, budget_usage, new_read_budget};
 use crc32c_simd::crc32c;
-use ec_stripe::EcErr;
+use ec_simd::EcErr;
 use hio_exec::join_wave;
 use probe::{ExcludeProbeReq, SubsetProbe, VerifiedSubsetReq, find_verified_subset};
 

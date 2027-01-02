@@ -14,7 +14,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use blob_pack::{CompactionPicker, CompactionPolicy, PackStat};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 
 fn compact_shard_key(
   pool_id: u32,

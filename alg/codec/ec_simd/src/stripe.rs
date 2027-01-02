@@ -1,10 +1,10 @@
-//! Systematic Cauchy Reed-Solomon encoder and reconstructor backed by `ec_simd`.
+//! Striped Cauchy Reed-Solomon encoder and reconstructor with short-tail support.
 
-use ec_simd::{Codec as SimdCodec, Error as SimdErr};
-
-use crate::error::{EcErr, EcResult};
-
-const MAX_SHARDS: usize = u8::MAX as usize;
+use crate::{
+  Codec,
+  codec::MAX_SHARD,
+  error::{EcErr, EcResult},
+};
 
 /// Immutable erasure coding layout for one stripe pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +45,29 @@ impl EcProfile {
   #[inline]
   #[must_use]
   pub fn shard_stripe_byte(self) -> usize {
-    (self.stripe_byte / u32::from(self.data_cnt)) as usize
+    let unit = self.stripe_byte / u32::from(self.data_cnt);
+    if let Ok(v) = usize::try_from(unit) {
+      v
+    } else {
+      usize::MAX
+    }
+  }
+
+  /// Per-shard byte length of the final stripe for an object of `orig_len` bytes as `u64`.
+  #[inline]
+  fn tail_shard_stripe_byte_u64(self, orig_len: u64) -> u64 {
+    if orig_len == 0 {
+      return 0;
+    }
+    let stripe_len = u64::from(self.stripe_byte);
+    let rem = orig_len % stripe_len;
+    let unit = u64::from(self.stripe_byte / u32::from(self.data_cnt));
+    if rem == 0 {
+      unit
+    } else {
+      let ceil = rem.div_ceil(u64::from(self.data_cnt));
+      ceil.next_multiple_of(16).min(unit)
+    }
   }
 
   /// Per-shard byte length of the final stripe for an object of `orig_len` bytes.
@@ -56,17 +78,11 @@ impl EcProfile {
   #[inline]
   #[must_use]
   pub fn tail_shard_stripe_byte(self, orig_len: u64) -> usize {
-    if orig_len == 0 {
-      return 0;
-    }
-    let stripe_len = u64::from(self.stripe_byte);
-    let rem = orig_len % stripe_len;
-    let unit = self.shard_stripe_byte();
-    if rem == 0 {
-      unit
+    let tail = self.tail_shard_stripe_byte_u64(orig_len);
+    if let Ok(v) = usize::try_from(tail) {
+      v
     } else {
-      let ceil = rem.div_ceil(u64::from(self.data_cnt));
-      ceil.next_multiple_of(16).min(unit as u64) as usize
+      self.shard_stripe_byte()
     }
   }
 
@@ -79,27 +95,26 @@ impl EcProfile {
     }
     let stripe_len = u64::from(self.stripe_byte);
     let full_stripes = orig_len.div_ceil(stripe_len) - 1;
-    let unit = self.shard_stripe_byte() as u64;
-    full_stripes * unit + self.tail_shard_stripe_byte(orig_len) as u64
+    let unit = u64::from(self.stripe_byte / u32::from(self.data_cnt));
+    full_stripes * unit + self.tail_shard_stripe_byte_u64(orig_len)
   }
 }
 
-/// Systematic Cauchy Reed-Solomon codec delegating GF(2^8) SIMD math to `ec_simd`.
+/// Striped Cauchy Reed-Solomon codec delegating GF(2^8) SIMD math to [`Codec`].
 #[derive(Debug, Clone)]
 pub struct EcCodec {
   profile: EcProfile,
-  inner: SimdCodec,
+  inner: Codec,
 }
 
 impl EcCodec {
   /// Builds a codec for `profile`.
   pub fn new(profile: EcProfile) -> EcResult<Self> {
     EcProfile::new(profile.data_cnt, profile.parity_cnt, profile.stripe_byte)?;
-    let inner = SimdCodec::new(
+    let inner = Codec::new(
       usize::from(profile.data_cnt),
       usize::from(profile.parity_cnt),
-    )
-    .map_err(map_simd_err)?;
+    )?;
     Ok(Self { profile, inner })
   }
 
@@ -114,12 +129,12 @@ impl EcCodec {
   pub fn encode(&self, data: &[u8]) -> EcResult<Vec<Vec<u8>>> {
     let k = usize::from(self.profile.data_cnt);
     let m = usize::from(self.profile.parity_cnt);
-    let unit = self.profile.shard_stripe_byte();
-    let stripe_len = self.profile.stripe_byte as usize;
     if data.is_empty() {
       return Ok(vec![Vec::new(); k + m]);
     }
 
+    let unit = self.profile.shard_stripe_byte();
+    let stripe_len = usize::try_from(self.profile.stripe_byte).map_err(|_| EcErr::InvalidRange)?;
     let stripe_cnt = data.len().div_ceil(stripe_len);
     let full_stripes = stripe_cnt - 1;
     let tail_unit = self.profile.tail_shard_stripe_byte(data.len() as u64);
@@ -141,13 +156,112 @@ impl EcCodec {
     }
 
     let (data_part, parity_part) = shard_li.split_at_mut(k);
-    let data_ref: Vec<&[u8]> = data_part.iter().map(Vec::as_slice).collect();
-    let mut parity_mut: Vec<&mut [u8]> = parity_part.iter_mut().map(Vec::as_mut_slice).collect();
-    self
-      .inner
-      .encode(&data_ref, &mut parity_mut)
-      .map_err(map_simd_err)?;
+    let mut data_ref: [&[u8]; MAX_SHARD] = [&[]; MAX_SHARD];
+    for (slot, shard) in data_ref[..k].iter_mut().zip(data_part.iter()) {
+      *slot = shard.as_slice();
+    }
+    let mut empty_parity = [[0_u8; 0]; MAX_SHARD];
+    let mut parity_mut = empty_parity.each_mut().map(<[u8; 0]>::as_mut_slice);
+    for (slot, shard) in parity_mut[..m].iter_mut().zip(parity_part.iter_mut()) {
+      *slot = shard.as_mut_slice();
+    }
+    self.inner.encode(&data_ref[..k], &mut parity_mut[..m])?;
     Ok(shard_li)
+  }
+
+  /// Encodes `data` directly into a pooled contiguous buffer `out` (`shard_cnt * shard_len`).
+  ///
+  /// Returns `(shard_cnt, shard_len)` with zero per-shard heap allocations.
+  pub fn encode_into_slab(&self, data: &[u8], out: &mut Vec<u8>) -> EcResult<(usize, usize)> {
+    let total = self.profile.total_cnt();
+    if data.is_empty() {
+      out.clear();
+      return Ok((total, 0));
+    }
+    let data_len_u64 = u64::try_from(data.len()).map_err(|_| EcErr::InvalidRange)?;
+    let shard_len =
+      usize::try_from(self.profile.shard_len(data_len_u64)).map_err(|_| EcErr::InvalidRange)?;
+    let total_bytes = total.checked_mul(shard_len).ok_or(EcErr::InvalidRange)?;
+    out.clear();
+    out.resize(total_bytes, 0);
+    let written = self.encode_into_strided_slice(data, out, shard_len, 0)?;
+    Ok((total, written))
+  }
+
+  /// Encodes `data` directly into a strided contiguous slab buffer `dst`.
+  ///
+  /// Each shard slot `i` occupies `dst[i * shard_stride + shard_off .. + shard_len]`.
+  /// Returns the byte length written per shard (`shard_len`).
+  pub fn encode_into_strided_slice(
+    &self,
+    data: &[u8],
+    dst: &mut [u8],
+    shard_stride: usize,
+    shard_off: usize,
+  ) -> EcResult<usize> {
+    let k = usize::from(self.profile.data_cnt);
+    let m = usize::from(self.profile.parity_cnt);
+    let total = k + m;
+    if data.is_empty() {
+      return Ok(0);
+    }
+
+    let unit = self.profile.shard_stripe_byte();
+    let stripe_len = usize::try_from(self.profile.stripe_byte).map_err(|_| EcErr::InvalidRange)?;
+    let data_len_u64 = u64::try_from(data.len()).map_err(|_| EcErr::InvalidRange)?;
+    let stripe_cnt = data.len().div_ceil(stripe_len);
+    let full_stripes = stripe_cnt - 1;
+    let tail_unit = self.profile.tail_shard_stripe_byte(data_len_u64);
+    let shard_len = full_stripes
+      .checked_mul(unit)
+      .and_then(|v| v.checked_add(tail_unit))
+      .ok_or(EcErr::InvalidRange)?;
+
+    let end_off = shard_off
+      .checked_add(shard_len)
+      .filter(|&end| end <= shard_stride)
+      .ok_or(EcErr::ShardLenMismatch)?;
+    let required = total
+      .checked_mul(shard_stride)
+      .ok_or(EcErr::ShardLenMismatch)?;
+    if dst.len() < required {
+      return Err(EcErr::ShardLenMismatch);
+    }
+
+    for s in 0..stripe_cnt {
+      let step = if s == full_stripes { tail_unit } else { unit };
+      let src_base = s * stripe_len;
+      let dst_inner = shard_off + s * unit;
+      for d in 0..k {
+        let start = src_base + d * step;
+        let slot_start = d * shard_stride + dst_inner;
+        if start >= data.len() {
+          dst[slot_start..slot_start + step].fill(0);
+          continue;
+        }
+        let copy_len = (data.len() - start).min(step);
+        dst[slot_start..slot_start + copy_len].copy_from_slice(&data[start..start + copy_len]);
+        if copy_len < step {
+          dst[slot_start + copy_len..slot_start + step].fill(0);
+        }
+      }
+    }
+
+    let (data_part, parity_part) = dst.split_at_mut(k * shard_stride);
+    let mut data_ref: [&[u8]; MAX_SHARD] = [&[]; MAX_SHARD];
+    for (slot, chunk) in data_ref[..k].iter_mut().zip(data_part.chunks(shard_stride)) {
+      *slot = &chunk[shard_off..end_off];
+    }
+    let mut empty_parity = [[0_u8; 0]; MAX_SHARD];
+    let mut parity_mut = empty_parity.each_mut().map(<[u8; 0]>::as_mut_slice);
+    for (slot, chunk) in parity_mut[..m]
+      .iter_mut()
+      .zip(parity_part.chunks_mut(shard_stride))
+    {
+      *slot = &mut chunk[shard_off..end_off];
+    }
+    self.inner.encode(&data_ref[..k], &mut parity_mut[..m])?;
+    Ok(shard_len)
   }
 
   fn reconstruct_shards_inner(
@@ -174,7 +288,7 @@ impl EcCodec {
             *slot = None;
           }
         }
-        return Err(map_simd_err(err));
+        return Err(EcErr::from(err));
       }
     }
     Ok(info.tail_unit)
@@ -203,13 +317,13 @@ impl EcCodec {
 
     let k = usize::from(self.profile.data_cnt);
     let present_li = &info.present_buf[..info.total];
-    let stripe_len = self.profile.stripe_byte as usize;
+    let stripe_len = usize::try_from(self.profile.stripe_byte).map_err(|_| EcErr::InvalidRange)?;
     let needed_data_cnt = if orig_len >= stripe_len {
       k
     } else {
       orig_len.div_ceil(info.tail_unit.max(1)).min(k)
     };
-    let mut allocated_buf = [false; MAX_SHARDS];
+    let mut allocated_buf = [false; MAX_SHARD];
     let mut allocated_any = false;
     for ((slot, &present), allocated) in shard_li
       .iter_mut()
@@ -237,7 +351,7 @@ impl EcCodec {
             *slot = None;
           }
         }
-        return Err(map_simd_err(err));
+        return Err(EcErr::from(err));
       }
     }
 
@@ -265,7 +379,7 @@ impl EcCodec {
     }
     let k = usize::from(self.profile.data_cnt);
     let unit = self.profile.shard_stripe_byte();
-    let stripe_len = self.profile.stripe_byte as usize;
+    let stripe_len = usize::try_from(self.profile.stripe_byte).map_err(|_| EcErr::InvalidRange)?;
     Ok(assemble_data_shards(
       shard_li, k, unit, tail_unit, stripe_len, orig_len,
     ))
@@ -273,7 +387,7 @@ impl EcCodec {
 }
 
 struct ShardInspect {
-  present_buf: [bool; MAX_SHARDS],
+  present_buf: [bool; MAX_SHARD],
   total: usize,
   shard_len: usize,
   missing: usize,
@@ -293,7 +407,7 @@ fn inspect_shards(
 
   let mut shard_len = None;
   let mut missing = 0_usize;
-  let mut present_buf = [false; MAX_SHARDS];
+  let mut present_buf = [false; MAX_SHARD];
   for (slot, present) in shard_li.iter().zip(present_buf[..total].iter_mut()) {
     match slot {
       Some(buf) => {
@@ -334,7 +448,9 @@ fn inspect_shards(
 }
 
 fn resolve_tail_unit(profile: EcProfile, shard_len: usize, orig_len: usize) -> EcResult<usize> {
-  if orig_len > isize::MAX as usize {
+  if let Ok(max_len) = usize::try_from(isize::MAX)
+    && orig_len > max_len
+  {
     return Err(EcErr::InvalidRange);
   }
   if orig_len == 0 {
@@ -344,11 +460,13 @@ fn resolve_tail_unit(profile: EcProfile, shard_len: usize, orig_len: usize) -> E
       Err(EcErr::ShardLenMismatch)
     };
   }
-  let expected_len = profile.shard_len(orig_len as u64);
-  if shard_len as u64 != expected_len {
+  let orig_u64 = u64::try_from(orig_len).map_err(|_| EcErr::InvalidRange)?;
+  let expected_len = profile.shard_len(orig_u64);
+  let shard_u64 = u64::try_from(shard_len).map_err(|_| EcErr::InvalidRange)?;
+  if shard_u64 != expected_len {
     return Err(EcErr::ShardLenMismatch);
   }
-  Ok(profile.tail_shard_stripe_byte(orig_len as u64))
+  Ok(profile.tail_shard_stripe_byte(orig_u64))
 }
 
 fn assemble_data_shards(
@@ -377,19 +495,4 @@ fn assemble_data_shards(
     }
   }
   out
-}
-
-fn map_simd_err(err: SimdErr) -> EcErr {
-  match err {
-    SimdErr::InvalidProfile => EcErr::InvalidProfile,
-    SimdErr::ShardCountMismatch { .. } => EcErr::ShardCountMismatch,
-    SimdErr::ShardLenMismatch { .. } => EcErr::ShardLenMismatch,
-    SimdErr::TooManyMissing {
-      missing,
-      max_parity,
-    } => EcErr::TooManyMissing {
-      missing,
-      max_parity,
-    },
-  }
 }

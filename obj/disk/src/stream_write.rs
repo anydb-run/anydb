@@ -1,6 +1,6 @@
 //! Bounded-memory sequential segment streaming writer and single-frame publish helpers.
 
-use core::future::Future;
+use core::{future::Future, hash::Hasher};
 use std::mem::take;
 
 use anydb_spi_obj::{
@@ -9,7 +9,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::Epoch;
 use crc32c_simd::{Crc32cHasher, crc32c_combine};
-use ihash::hash64;
+use ihash::IHasher;
 use zerocopy::{
   IntoBytes,
   byteorder::little_endian::{U16, U32},
@@ -73,6 +73,7 @@ struct StreamFrameWriter<'a, V: VolStore> {
   blk_crc: Crc32cHasher,
   blk_rem: usize,
   bitrot_trailer: Vec<u8>,
+  digest_hasher: IHasher,
   reserve_after: u64,
 }
 
@@ -120,6 +121,7 @@ impl<'a, V: VolStore> StreamFrameWriter<'a, V> {
       blk_crc: Crc32cHasher::new(),
       blk_rem: BITROT_BLOCK_BYTES,
       bitrot_trailer: Vec::new(),
+      digest_hasher: IHasher::new(),
       reserve_after,
     };
     writer.init_segment_head().await?;
@@ -307,6 +309,7 @@ impl<'a, V: VolStore> StreamFrameWriter<'a, V> {
     }
 
     self.body_crc.update(data);
+    self.digest_hasher.write(data);
     let mut off = 0_usize;
     while off < data.len() {
       let take = (data.len() - off).min(self.blk_rem);
@@ -482,11 +485,17 @@ impl<'a, V: VolStore> StreamFrameWriter<'a, V> {
         state.synced_wal_len,
       )
     };
-    let mut etag_seed = [0_u8; 16];
-    etag_seed[..8].copy_from_slice(&self.raw_len.to_le_bytes());
-    etag_seed[8..12].copy_from_slice(&payload_checksum.value.to_le_bytes());
-    etag_seed[12..16].copy_from_slice(&record_crc.to_le_bytes());
-    let etag = hash64(&etag_seed) ^ next_gen;
+    let content_digest = self.digest_hasher.finish_u128().to_le_bytes();
+    let etag = u64::from_le_bytes([
+      content_digest[0],
+      content_digest[1],
+      content_digest[2],
+      content_digest[3],
+      content_digest[4],
+      content_digest[5],
+      content_digest[6],
+      content_digest[7],
+    ]) ^ next_gen;
 
     self
       .store
@@ -498,6 +507,7 @@ impl<'a, V: VolStore> StreamFrameWriter<'a, V> {
         size_byte: self.raw_len,
         stored_len,
         etag,
+        content_digest,
         payload_checksum,
         epoch,
         stored_codec: CodecKind::Raw,

@@ -1,7 +1,7 @@
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_heal::{BitrotHealer, HealCfg, HealDeduplicator, WindowHealCfg, WindowHealReq};
 use anydb_spi_obj::{Checksum, DeleteCond, ObjKey, ObjStore, PutCond};
-use ec_stripe::{EcCodec, EcProfile};
+use ec_simd::{EcCodec, EcProfile};
 
 async fn setup_shards(
   codec: &EcCodec,

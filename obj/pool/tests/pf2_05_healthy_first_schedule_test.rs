@@ -18,7 +18,7 @@ use anydb_spi_obj::{
   ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use ec_stripe::{EcErr, EcProfile};
+use ec_simd::{EcErr, EcProfile};
 use hio::Runtime;
 
 #[derive(Clone)]

@@ -5,7 +5,7 @@ use core::mem::swap;
 use anydb_obj_common::next_k_subset;
 use anydb_spi_obj::{ObjErr, ObjStore, RangeSpec};
 use crc32c_simd::Crc32cHasher;
-use ec_stripe::{EcCodec, EcProfile};
+use ec_simd::{EcCodec, EcProfile};
 
 use crate::{
   budget::{BudgetClock, HealBudget, IoPressureHook},

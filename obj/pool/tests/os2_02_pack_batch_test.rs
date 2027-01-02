@@ -17,7 +17,7 @@ use anydb_spi_obj::{
   PackSealResult, PackWriteItem, PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use ihash::hash64;
 
 type RangeLog = Rc<RefCell<Vec<(String, RangeSpec)>>>;

@@ -4,7 +4,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
 use anydb_spi_obj::{Checksum, ChecksumAlg, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::Runtime;
 
 const STD_VEC: &[u8] = b"123456789";

@@ -12,7 +12,7 @@ use anydb_obj_heal::{
 };
 use anydb_spi_obj::{DeleteCond, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
 use common::SpyMemStore;
-use ec_stripe::{EcCodec, EcProfile};
+use ec_simd::{EcCodec, EcProfile};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 

@@ -18,7 +18,7 @@ use anydb_spi_obj::{
   PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::{Runtime, spawn_local, time::sleep, yield_now};
 
 fn make_pool<B: ObjStore + Clone>(drives: &[B]) -> PoolCfg<B> {

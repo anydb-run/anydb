@@ -14,7 +14,7 @@ use zerocopy::{
 };
 
 pub use super::seal::{SealFooter, SealMetaExt};
-use crate::seg_proto::error::SegProtoErr;
+use crate::error::SegProtoErr;
 
 /// Leading device window inspected and reserved for 4 redundant 64 KiB superblocks (512 KiB).
 pub const SUPERBLOCK_GUARD_SIZE: usize = 512 * 1024;
@@ -95,7 +95,7 @@ const _: () = {
 pub struct Superblock {
   /// Magic signature (`ANYDBSB1`).
   pub magic: [u8; 8],
-  /// Protocol version (`3`).
+  /// Protocol version (`4`).
   pub version: U32,
   /// Required I/O alignment in bytes (`4096..=65536`).
   pub block_align: U32,
@@ -357,7 +357,7 @@ pub fn select_superblock_quorum(
 pub struct SegmentHeader {
   /// Magic signature (`ANYDBSG1`).
   pub magic: [u8; 8],
-  /// Protocol version (`1`).
+  /// Protocol version (`2`).
   pub version: U32,
   /// Monotonic segment identifier.
   pub seg_id: U64,
@@ -490,7 +490,7 @@ impl SegmentHeader {
 pub struct FrameHeader {
   /// Magic signature (`AFRM`).
   pub magic: [u8; 4],
-  /// Frame protocol version (`2`).
+  /// Frame protocol version (`3`).
   pub version: U16,
   /// UTF-8 key byte length immediately following this 32-byte header.
   pub key_len: U16,

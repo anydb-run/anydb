@@ -28,7 +28,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use crc32c_simd::crc32c;
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use icode::{Decode, Encode};
 
 fn must<T, E: Display>(res: Result<T, E>, ctx: &str) -> T {

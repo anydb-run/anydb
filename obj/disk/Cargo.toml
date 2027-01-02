@@ -14,6 +14,7 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_obj_disk_proto.workspace = true
 anydb_spi_obj.workspace = true
 anydb_spi_type.workspace = true
 anyframe = { version = "0.1.0", path = "../../alg/codec/anyframe" }

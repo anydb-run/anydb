@@ -5,7 +5,7 @@ use core::mem::size_of;
 use anydb_spi_obj::{Checksum, ChecksumAlg, CodecKind, ObjErr, StreamClass};
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use crc32c_simd::crc32c;
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use icode::{Decode, Encode};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout,

@@ -13,7 +13,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::Epoch;
 use common::SpyMemStore;
-use ec_stripe::{EcCodec, EcProfile};
+use ec_simd::{EcCodec, EcProfile};
 
 #[derive(Clone)]
 struct DynamicCorruptDrive {

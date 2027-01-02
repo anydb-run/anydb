@@ -16,7 +16,6 @@ mod read;
 pub mod seal;
 mod seg_io;
 pub mod seg_pin;
-pub mod seg_proto;
 mod seg_reclaim;
 pub mod seg_scan;
 mod store;
@@ -27,6 +26,7 @@ mod vol_bind;
 
 use std::{io::Error as IoError, rc::Rc};
 
+pub use anydb_obj_disk_proto as seg_proto;
 pub use anydb_spi_obj::DirectBypassReason;
 use anydb_spi_obj::{ObjErr, ObjResult, VolErr, VolResult};
 pub use catalog::{

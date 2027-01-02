@@ -8,7 +8,7 @@ use anydb_obj_heal::{
 use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
 use common::SpyMemStore;
 use crc32c_simd::crc32c;
-use ec_stripe::{EcCodec, EcProfile};
+use ec_simd::{EcCodec, EcProfile};
 
 async fn setup_shards(
   profile: EcProfile,

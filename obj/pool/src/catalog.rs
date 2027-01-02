@@ -5,7 +5,7 @@ use anydb_spi_obj::{ObjErr, ObjKey};
 use anydb_spi_type::{PoolId, SetId};
 use anyframe::{FrameSpec, decode_frame, encode_frame};
 use crc32c_simd::crc32c;
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use icode::{Decode, Encode};
 use ihash::hash128;
 use zerocopy::{FromBytes, little_endian::U32};

@@ -13,12 +13,12 @@ use crate::{
   record::{
     RecordKind, SlotState, StateEntry, blob_key, merge_committed_vote, meta_prefix, strip_meta_key,
   },
-  replica::{RepairOutcome, WalRepStore},
+  replica::{CommittedRepair, RepairOutcome, WalRepStore},
 };
 
 struct SlotPage {
   replica: usize,
-  slot_li: Vec<(ObjKey, SlotState)>,
+  slot_li: Vec<(ObjKey, SlotState, Option<[u8; 16]>)>,
   next: Option<ListCursor>,
 }
 
@@ -37,7 +37,8 @@ async fn slot_page(
     }
     prev = Some(raw);
     let key = ObjKey::parse(strip_meta_key(raw).ok_or(ObjErr::InvalidKey)?)?;
-    slot_li.push((key, SlotState::decode(&row.data)?));
+    let decoded = SlotState::decode_with_digests(&row.data)?;
+    slot_li.push((key, decoded.state, decoded.committed_digest));
   }
   if let Some(next) = &page.next_cursor
     && (slot_li.is_empty() || prev != Some(next.as_str()))
@@ -54,13 +55,19 @@ async fn slot_page(
 #[derive(Default)]
 struct Vote {
   best: Option<StateEntry>,
+  best_digest: Option<[u8; 16]>,
   best_data: Option<Vec<u8>>,
   holder_li: Vec<usize>,
   prepared: Option<StateEntry>,
 }
 
 impl Vote {
-  fn add(&mut self, replica: usize, slot: SlotState) -> ObjResult<()> {
+  fn add(
+    &mut self,
+    replica: usize,
+    slot: SlotState,
+    committed_digest: Option<[u8; 16]>,
+  ) -> ObjResult<()> {
     if let Some(prep) = slot.prepared
       && self.prepared.is_none_or(|p| prep.ver > p.ver)
     {
@@ -76,7 +83,11 @@ impl Vote {
       replica,
       entry,
       slot.committed_data,
-    )
+    )?;
+    if self.best == Some(entry) && (self.best_digest.is_none() || committed_digest.is_some()) {
+      self.best_digest = committed_digest;
+    }
+    Ok(())
   }
 
   fn unresolved(&self) -> bool {
@@ -89,6 +100,7 @@ impl Vote {
 struct Pending {
   key: ObjKey,
   entry: StateEntry,
+  digest: Option<[u8; 16]>,
   holder_li: Vec<usize>,
   data: Option<Vec<u8>>,
   is_inline: bool,
@@ -209,9 +221,12 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     let diverged = page_li
       .windows(2)
       .any(|pair| pair[0].slot_li != pair[1].slot_li);
-    let prepared = page_li
-      .iter()
-      .any(|page| page.slot_li.iter().any(|(_, slot)| slot.prepared.is_some()));
+    let prepared = page_li.iter().any(|page| {
+      page
+        .slot_li
+        .iter()
+        .any(|(_, slot, _)| slot.prepared.is_some())
+    });
     if page_li.len() < online.len() && (diverged || prepared) {
       let extra: Vec<_> = online
         .iter()
@@ -283,30 +298,48 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       let bound = upper.as_ref().and_then(|c| strip_meta_key(c.as_str()));
       let mut votes = BTreeMap::<ObjKey, Vote>::new();
       for page in page_li {
-        for (key, slot) in page.slot_li {
+        for (key, slot, committed_digest) in page.slot_li {
           if bound.is_some_and(|end| key.as_str() > end) {
             break;
           }
-          votes.entry(key).or_default().add(page.replica, slot)?;
+          votes
+            .entry(key)
+            .or_default()
+            .add(page.replica, slot, committed_digest)?;
         }
       }
       for (key, vote) in votes {
-        let (mut entry, mut inline_data, mut holder_li) = if !all_replicas && vote.unresolved() {
-          let disc = self.discover_quorum(&key).await?;
-          online_dirty = true;
-          let Some(entry) = disc.best_committed else {
-            continue;
+        let (mut entry, mut best_digest, mut inline_data, mut holder_li) =
+          if !all_replicas && vote.unresolved() {
+            let disc = self.discover_quorum(&key).await?;
+            online_dirty = true;
+            let Some(entry) = disc.best_committed else {
+              continue;
+            };
+            (
+              entry,
+              disc.best_committed_digest,
+              disc.best_committed_data,
+              disc.committed_holders,
+            )
+          } else {
+            let Some(entry) = vote.best else { continue };
+            (entry, vote.best_digest, vote.best_data, vote.holder_li)
           };
-          (entry, disc.best_committed_data, disc.committed_holders)
-        } else {
-          let Some(entry) = vote.best else { continue };
-          (entry, vote.best_data, vote.holder_li)
-        };
         if entry.kind == RecordKind::Tombstone
           && holder_li.len() < quorum
           && matches!(
             self
-              .repair_committed(&key, entry, &holder_li, None, false)
+              .repair_committed(
+                &key,
+                CommittedRepair {
+                  entry,
+                  committed_digest: None,
+                  holders: &holder_li,
+                  payload: None,
+                  is_inline: false,
+                },
+              )
               .await?,
             RepairOutcome::Superseded(_)
           )
@@ -319,11 +352,21 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
             continue;
           };
           entry = cur;
+          best_digest = disc.best_committed_digest;
           inline_data = disc.best_committed_data;
           holder_li = disc.committed_holders;
           if entry.kind == RecordKind::Tombstone && holder_li.len() < quorum {
             match self
-              .repair_committed(&key, entry, &holder_li, None, false)
+              .repair_committed(
+                &key,
+                CommittedRepair {
+                  entry,
+                  committed_digest: None,
+                  holders: &holder_li,
+                  payload: None,
+                  is_inline: false,
+                },
+              )
               .await?
             {
               RepairOutcome::Confirmed | RepairOutcome::Superseded(_) => {}
@@ -350,6 +393,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           pending.push(Pending {
             key,
             entry,
+            digest: best_digest,
             holder_li,
             data: Some(bytes),
             is_inline: true,
@@ -364,6 +408,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           pending.push(Pending {
             key,
             entry,
+            digest: best_digest,
             holder_li,
             data: None,
             is_inline: false,
@@ -395,10 +440,13 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         match self
           .repair_committed(
             &row.key,
-            row.entry,
-            &row.holder_li,
-            Some(&data),
-            row.is_inline,
+            CommittedRepair {
+              entry: row.entry,
+              committed_digest: row.digest,
+              holders: &row.holder_li,
+              payload: Some(&data),
+              is_inline: row.is_inline,
+            },
           )
           .await?
         {

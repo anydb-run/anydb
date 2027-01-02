@@ -14,7 +14,7 @@ use anydb_spi_obj::{
   ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::{Either, Runtime, select, spawn_local, time::sleep, yield_now};
 
 type TestRes = Result<(), String>;

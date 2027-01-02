@@ -16,7 +16,7 @@ use anydb_spi_obj::{
   RangeSpec,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::time::sleep;
 
 #[derive(Clone)]

@@ -29,7 +29,7 @@ use anydb_spi_obj::{
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use blob_pack::{NEEDLE_HDR_LEN, PackTrailer, TRAILER_LEN};
 use drive::TrackDrive;
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use ihash::hash64;
 
 async fn make_cluster(stripe_byte: u32) -> (PoolCluster<TrackDrive, MemObjStore>, Vec<TrackDrive>) {

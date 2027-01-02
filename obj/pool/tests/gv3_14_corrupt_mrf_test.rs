@@ -7,7 +7,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster};
 use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{PoolId, SetId};
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 
 type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 

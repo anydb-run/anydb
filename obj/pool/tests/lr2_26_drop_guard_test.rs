@@ -29,7 +29,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use drive::BlockDrive;
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use hio::Runtime;
 use hio_exec::yield_now;
 use ihash::hash64;

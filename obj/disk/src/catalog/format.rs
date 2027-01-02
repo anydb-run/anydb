@@ -9,7 +9,6 @@ use std::{
 use anydb_spi_obj::{Checksum, ObjErr, ObjResult};
 use anydb_spi_type::Epoch;
 use crc32c_simd::crc32c;
-use ihash::hash128;
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
   little_endian::{U16, U32, U64},
@@ -190,10 +189,6 @@ impl LeafRow {
           entry.stream_class,
           entry.high_entropy_hint,
         );
-        let mut seed = [0_u8; 20];
-        seed[0..8].copy_from_slice(&entry.etag.to_le_bytes());
-        seed[8..16].copy_from_slice(&entry.size_byte.to_le_bytes());
-        seed[16..20].copy_from_slice(&entry.checksum.value.to_le_bytes());
         Self {
           vol_id: U64::new(entry.vol_id),
           offset: U64::new(entry.offset),
@@ -202,7 +197,7 @@ impl LeafRow {
           etag: U64::new(entry.etag),
           epoch: U64::new(entry.epoch.0),
           lsn: U64::new(entry.lsn),
-          content_digest: hash128(&seed).to_le_bytes(),
+          content_digest: entry.content_digest,
           stored_len: U32::new(entry.stored_len),
           checksum_val: U32::new(entry.checksum.value),
           packed_flags,
@@ -299,6 +294,7 @@ impl LeafRow {
       checksum: Checksum::new(alg, self.checksum_val.get()),
       epoch: Epoch(self.epoch.get()),
       lsn: self.lsn.get(),
+      content_digest: self.content_digest,
       codec,
       high_entropy_hint,
       stream_class,

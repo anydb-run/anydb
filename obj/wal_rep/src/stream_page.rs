@@ -4,6 +4,7 @@ use std::{
   cell::{Cell, RefCell},
   collections::{BTreeSet, VecDeque},
   future::{Future, poll_fn},
+  hash::Hasher,
   mem::take,
   ops::ControlFlow,
   pin::{Pin, pin},
@@ -16,17 +17,16 @@ use anydb_spi_obj::{
   ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond, PutMatch, ReadPage,
   ReadPageReq, StreamGetReq, StreamPutInit, UnsupportedPinned,
 };
-use ihash::{HashMap, HashMapExt, hash64};
+use ihash::{HashMap, HashMapExt, IHasher};
 
 use crate::{
-  ops::MAX_SUPERSEDED_BLOB_RETRY,
   pin_inline_slots,
   quorum::{INLINE_QUORUM_SLOTS, pick_higher_stale, race_slice},
   record::{
-    INLINE_META_MAX, RecordKind, SlotState, StateEntry, blob_key, meta_key, meta_prefix,
-    strip_meta_key,
+    INLINE_META_MAX, RecordKind, SlotState, StateEntry, blob_key, digest_etag, meta_key,
+    meta_prefix, strip_meta_key,
   },
-  replica::{PayloadWrite, WalRepStore, next_write_ver},
+  replica::{CommittedRepair, MetaWrite, PayloadWrite, WalRepStore, next_write_ver},
 };
 
 struct StreamPipe {
@@ -457,7 +457,7 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
 
         let mut hasher = ChecksumHasher::new(init.checksum_alg);
         let mut total_bytes = 0_u64;
-        let mut etag_acc = ver.seq;
+        let mut digest_hasher = IHasher::new();
         let mut pull_fut = pin!(None::<Fut>);
         let mut verified: Vec<(usize, B)> = Vec::with_capacity(quorum);
         let mut final_checksum_opt: Option<Checksum> = None;
@@ -582,7 +582,7 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
                   }
                   hasher.update(&chunk);
                   total_bytes += chunk.len() as u64;
-                  etag_acc = etag_acc.rotate_left(7) ^ hash64(&chunk);
+                  digest_hasher.write(&chunk);
                   let mut p = pipe.borrow_mut();
                   p.chunks.push_back(chunk);
                   p.wake_all();
@@ -625,12 +625,13 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
         stream_res?;
 
         let final_checksum = final_checksum_opt.unwrap_or_else(|| hasher.finalize());
+        let content_digest = digest_hasher.finish_u128().to_le_bytes();
 
         let entry = StateEntry {
           ver,
           kind: RecordKind::Live,
           size_byte: total_bytes,
-          etag: etag_acc,
+          etag: digest_etag(content_digest, ver.seq),
           checksum: final_checksum,
           codec: init.cond.codec,
           high_entropy_hint: init.cond.high_entropy_hint,
@@ -640,8 +641,11 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
           .prepare_and_commit_meta(
             &init.key,
             &init.cond,
-            entry,
-            PayloadWrite::None,
+            MetaWrite {
+              entry,
+              content_digest: Some(content_digest),
+              payload: PayloadWrite::None,
+            },
             Some(verified),
           )
           .await?;
@@ -665,7 +669,10 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
       if best.kind == RecordKind::Tombstone {
         if disc.committed_holders.len() < self.quorum() {
           self
-            .repair_committed(&req.key, best, &disc.committed_holders, None, false)
+            .repair_committed(
+              &req.key,
+              CommittedRepair::tombstone(best, &disc.committed_holders),
+            )
             .await?;
         }
         return Err(ObjErr::NotFound);
@@ -677,7 +684,15 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
       if let Some(inline) = disc.best_committed_data {
         if disc.committed_holders.len() < self.quorum() {
           self
-            .repair_committed(&req.key, best, &disc.committed_holders, Some(&inline), true)
+            .repair_committed(
+              &req.key,
+              CommittedRepair::inline(
+                best,
+                disc.best_committed_digest,
+                &disc.committed_holders,
+                &inline,
+              ),
+            )
             .await?;
         }
         let (start, end) = match resolved_range {
@@ -691,22 +706,16 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
       }
       if disc.committed_holders.len() < self.quorum()
         && let Err(err) = self
-          .repair_committed(&req.key, best, &disc.committed_holders, None, false)
+          .repair_committed(
+            &req.key,
+            CommittedRepair::external(best, disc.best_committed_digest, &disc.committed_holders),
+          )
           .await
       {
-        if matches!(err, ObjErr::QuorumUnavailable(_) | ObjErr::NotFound)
-          && retries < MAX_SUPERSEDED_BLOB_RETRY
-        {
-          let next_disc = self.discover_quorum(&req.key).await?;
-          let advanced = next_disc.best_committed.is_some_and(|nb| nb.ver > best.ver);
-          if !advanced {
-            return Err(err);
-          }
-          retries += 1;
-          disc = next_disc;
-          continue;
-        }
-        return Err(err);
+        self
+          .advance_superseded_discover(&req.key, best, err, &mut retries, &mut disc)
+          .await?;
+        continue;
       }
 
       let (_, online) = self.snapshot_online();
@@ -754,19 +763,9 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
       }
 
       let err = last_err.unwrap_or(ObjErr::QuorumUnavailable("wal quorum holder unreachable"));
-      if matches!(err, ObjErr::QuorumUnavailable(_) | ObjErr::NotFound)
-        && retries < MAX_SUPERSEDED_BLOB_RETRY
-      {
-        let next_disc = self.discover_quorum(&req.key).await?;
-        let advanced = next_disc.best_committed.is_some_and(|nb| nb.ver > best.ver);
-        if !advanced {
-          return Err(err);
-        }
-        retries += 1;
-        disc = next_disc;
-        continue;
-      }
-      return Err(err);
+      self
+        .advance_superseded_discover(&req.key, best, err, &mut retries, &mut disc)
+        .await?;
     }
   }
 }

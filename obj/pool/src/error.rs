@@ -2,7 +2,7 @@
 
 use anydb_spi_obj::ObjErr;
 use anydb_spi_type::PoolId;
-use ec_stripe::EcErr;
+use ec_simd::EcErr;
 use thiserror::Error;
 
 use crate::types::PoolState;

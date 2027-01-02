@@ -15,8 +15,12 @@ mod error;
 mod fused;
 mod fused4;
 mod gf;
+mod range;
 mod simd;
+mod stripe;
 
 pub use codec::Codec;
-pub use error::{Error, Result};
+pub use error::{EcErr, EcResult, Error, Result};
+pub use range::{ByteRange, ShardSlice, StripePlan, map_range};
 pub use simd::{mul_add_slice, mul_slice, xor_slice};
+pub use stripe::{EcCodec, EcProfile};

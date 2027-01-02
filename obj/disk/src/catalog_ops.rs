@@ -141,6 +141,7 @@ impl<V: VolStore> DiskObjStore<V> {
         stored_len: req.stored_len,
         obj_gen: next_gen,
         etag: req.etag,
+        content_digest: req.content_digest,
         checksum_val: req.payload_checksum.value,
         epoch: req.epoch.0,
         meta_flags: pack_meta_flags(

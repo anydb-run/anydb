@@ -1,6 +1,6 @@
 //! Failure-domain placement planning and durability budget verification for EC pools.
 
-use ec_stripe::EcProfile;
+use ec_simd::EcProfile;
 use ihash::{HashMap, HashMapExt};
 
 use super::PoolState;
