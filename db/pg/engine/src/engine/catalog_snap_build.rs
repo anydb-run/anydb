@@ -12,7 +12,10 @@ use anydb_trigger::{Event, Level, Timing};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, HashSetExt};
 
-use super::*;
+use super::{
+  util::{alloc_noncolliding_oid, nonzero_u32},
+  *,
+};
 use crate::{
   static_rel::{cron_view_entries, mail_view_entries, to_pg_table_snapshot},
   tier2::view_trigger_rel_id,

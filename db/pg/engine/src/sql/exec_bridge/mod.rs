@@ -65,7 +65,10 @@ use ordkey::prefix_end;
 
 use super::{pinned, resolve_exact_type_and_elem, util, util::pg_config_name};
 use crate::{
-  engine::{EmbedCatalog, EngineCtx, ViewEntry, alloc_noncolliding_oid, nonzero_u32},
+  engine::{
+    EmbedCatalog, EngineCtx, ViewEntry,
+    util::{alloc_noncolliding_oid, nonzero_u32},
+  },
   pl_host::SpiCache,
   tier2::{
     AfterTriggerState, GinPending, GinSearchReq, SharedTransitionSource, SqlRoutine, Tier2State,

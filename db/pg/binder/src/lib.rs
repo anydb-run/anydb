@@ -22,9 +22,9 @@ mod ddl;
 mod type_name;
 
 pub use binder::{
-  Binder, ResolvedRelationKind, ResolvedRelationTarget, bind_sql, canonical_index_elem,
-  canonical_index_expr, encode_index_expr_raw, index_elem_attr, is_sys_func_name,
-  resolve_relation_target,
+  Binder, CanonicalIndexElem, ResolvedRelationKind, ResolvedRelationTarget, bind_sql,
+  canonical_index_elem, canonical_index_expr, encode_index_expr_raw, index_elem_attr,
+  is_sys_func_name, resolve_relation_target,
 };
 pub use ddl::{SchemaSnapshotExt, fk_action, unique_name};
 pub use type_name::{resolve_type_and_elem, resolve_type_text};

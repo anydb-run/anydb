@@ -288,3 +288,84 @@ fn pred_cache_sieve_evicts_past_limit_and_skips_oversize_entries() -> Result<(),
   ));
   Ok(())
 }
+
+#[test]
+fn gv6_05_canonical_expr_binary_codec_prevents_collisions_and_truncation() -> Result<(), Error> {
+  let org = OrgId::new(1);
+  let db = DatabaseId::new(1);
+  let ddl = "CREATE TABLE expr_arb_t (id int8 PRIMARY KEY, flag int8, v text, ts timestamptz);\
+             CREATE UNIQUE INDEX idx_cast ON expr_arb_t ((flag::text));\
+             CREATE UNIQUE INDEX idx_collate ON expr_arb_t ((lower(v COLLATE \"C\")));\
+             CREATE UNIQUE INDEX idx_tz ON expr_arb_t ((ts AT TIME ZONE 'UTC'));\
+             CREATE UNIQUE INDEX idx_case ON expr_arb_t ((CASE WHEN flag > 0 THEN 1 ELSE 0 END));\
+             CREATE UNIQUE INDEX idx_concat ON expr_arb_t ((concat(v, ',str:b')));";
+  let snap = SchemaSnapshot::from_ddl_full(ddl, org, db, OFFLINE_DB_NAME)?;
+  let ctx = BindContext::<PgDialect>::new(org, db, OFFLINE_DB_NAME, "alice");
+
+  // Exact matches succeed.
+  for target in [
+    "((flag::text))",
+    "((lower(v COLLATE \"C\")))",
+    "((ts AT TIME ZONE 'UTC'))",
+    "((CASE WHEN flag > 0 THEN 1 ELSE 0 END))",
+    "((concat(v, ',str:b')))",
+  ] {
+    bind_sql(
+      &snap,
+      ctx.clone(),
+      role(),
+      &format!(
+        "INSERT INTO expr_arb_t (id, flag, v) VALUES (1, 1, 'a') ON CONFLICT {target} DO NOTHING"
+      ),
+    )?;
+  }
+
+  // Semantically distinct arbiters must not collide with any index above.
+  for wrong in [
+    "((flag::int8))",
+    "((lower(v COLLATE \"POSIX\")))",
+    "((lower(v)))",
+    "((ts AT TIME ZONE 'PST'))",
+    "((ARRAY[flag, 1]))",
+    "((concat(v, '', 'str:b')))",
+  ] {
+    let err = bind_sql(
+      &snap,
+      ctx.clone(),
+      role(),
+      &format!(
+        "INSERT INTO expr_arb_t (id, flag, v) VALUES (1, 1, 'a') ON CONFLICT {wrong} DO NOTHING"
+      ),
+    )
+    .expect_err("non-equivalent expression must not match");
+    assert!(
+      matches!(err, Error::OnConflictNoMatchingConstraint),
+      "expected OnConflictNoMatchingConstraint for {wrong}, got {err:?}"
+    );
+  }
+
+  // Trailing garbage bytes after a valid canonical binary `expr_raw` fail closed.
+  let mut corrupt_meta = table_of(&snap, "expr_arb_t").meta.clone();
+  for idx in &mut corrupt_meta.index_li {
+    if idx.name.as_str() == "idx_case"
+      && let Some(raw) = &mut idx.expr_raw
+    {
+      raw.push(0x99);
+    }
+  }
+  let mut corrupt_snap = snap;
+  corrupt_snap.with_table(TableSnapshot::from_meta(corrupt_meta));
+  let err = bind_sql(
+    &corrupt_snap,
+    ctx,
+    role(),
+    "INSERT INTO expr_arb_t (id, flag, v) VALUES (1, 1, 'a') \
+     ON CONFLICT ((CASE WHEN flag > 0 THEN 1 ELSE 0 END)) DO NOTHING",
+  )
+  .expect_err("trailing bytes in expr_raw must fail decode_exact");
+  assert!(
+    matches!(err, Error::CorruptIndexMeta(ref info) if info.index.as_ref() == "idx_case"),
+    "expected CorruptIndexMeta, got {err:?}"
+  );
+  Ok(())
+}

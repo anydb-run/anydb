@@ -5,7 +5,7 @@ use core::ops::Range;
 use anydb_base::{ColId, PrivFlag};
 use anydb_catalog::ColumnMeta;
 use anydb_expr::{CastContext, ExprId, ExprNode};
-use anydb_pg_parser::{Assign, AstArena, Expr, ExprAstId, IndexElem, Literal, Node, NodeList};
+use anydb_pg_parser::{Assign, AstArena, Expr, ExprAstId, IndexElem, Node, NodeList};
 use anydb_plan::{
   Error, Result,
   catalog::{CatalogView, TableSnapshot},
@@ -24,18 +24,24 @@ use super::{
 
 mod conflict;
 mod copy;
+mod expr_codec;
 mod insert;
 mod merge;
 mod returning;
 mod update;
 
+pub use expr_codec::{
+  CanonicalIndexElem, canonical_index_elem, canonical_index_expr, encode_index_expr_raw,
+};
+use expr_codec::{canonical_expr_bytes, decode_index_expr_raw_exact, elem_matches};
+
 /// Inputs for validating an `ON CONFLICT` arbiter against a table's unique constraints/indexes.
 struct ArbiterSpec<'a> {
   target_col_li: &'a [ColId],
   target_attr_li: &'a [(ColId, String, String)],
-  target_expr_li: &'a [String],
+  target_expr_li: &'a [CanonicalIndexElem],
   has_expr: bool,
-  arbiter_pred_li: &'a [String],
+  arbiter_pred_li: &'a [Vec<u8>],
   action: &'static str,
 }
 
@@ -60,11 +66,6 @@ struct ReturningScope<'a> {
   deny_excluded: bool,
 }
 
-/// Canonical representation of one index or arbiter expression AST (ignoring collations/whitespace).
-pub fn canonical_index_expr(arena: &AstArena<'_>, expr_id: ExprAstId) -> String {
-  canonical_expr_node(arena, arena.expr(expr_id))
-}
-
 /// Extracts the lower-cased `(collation, opclass)` qualifier pair for an index element.
 pub fn index_elem_attr(arena: &AstArena<'_>, elem: &IndexElem) -> (String, String) {
   let coll = if elem.collation.is_empty() {
@@ -72,13 +73,11 @@ pub fn index_elem_attr(arena: &AstArena<'_>, elem: &IndexElem) -> (String, Strin
   } else {
     name_text(arena, elem.collation)
       .last()
-      .map(|s| s.to_ascii_lowercase())
-      .unwrap_or_default()
+      .map_or_else(String::new, |s| s.to_ascii_lowercase())
   };
   let opclass = name_text(arena, elem.opclass)
     .last()
-    .map(|s| s.to_ascii_lowercase())
-    .unwrap_or_default();
+    .map_or_else(String::new, |s| s.to_ascii_lowercase());
   (coll, opclass)
 }
 
@@ -95,13 +94,6 @@ pub(super) fn expr_collation(arena: &AstArena<'_>, mut expr_id: ExprAstId) -> St
   String::new()
 }
 
-/// Canonical representation of one index or arbiter element including collation and opclass.
-pub fn canonical_index_elem(arena: &AstArena<'_>, elem: &IndexElem) -> String {
-  let expr_key = canonical_index_expr(arena, elem.expr);
-  let (coll, opclass) = index_elem_attr(arena, elem);
-  format!("{expr_key}\x1f{coll}\x1f{opclass}")
-}
-
 pub(super) fn plain_col_name<'a>(
   arena: &'a AstArena<'a>,
   mut expr_id: ExprAstId,
@@ -115,13 +107,13 @@ pub(super) fn plain_col_name<'a>(
   }
 }
 
-pub(super) fn canonical_pred_conjunct_li(arena: &AstArena<'_>, expr_id: ExprAstId) -> Vec<String> {
+pub(super) fn canonical_pred_conjunct_li(arena: &AstArena<'_>, expr_id: ExprAstId) -> Vec<Vec<u8>> {
   let mut out = Vec::new();
   push_pred_conjunct(arena, expr_id, &mut out);
   out
 }
 
-pub(super) fn push_pred_conjunct(arena: &AstArena<'_>, expr_id: ExprAstId, out: &mut Vec<String>) {
+pub(super) fn push_pred_conjunct(arena: &AstArena<'_>, expr_id: ExprAstId, out: &mut Vec<Vec<u8>>) {
   if let Expr::Binary {
     op, left, right, ..
   } = arena.expr(expr_id)
@@ -134,145 +126,6 @@ pub(super) fn push_pred_conjunct(arena: &AstArena<'_>, expr_id: ExprAstId, out: 
   }
 }
 
-pub(super) fn split_elem(raw: &str) -> (&str, &str, &str) {
-  let mut part_li = raw.split('\x1f');
-  let expr = part_li.next().unwrap_or("");
-  let coll = part_li.next().unwrap_or("");
-  let opclass = part_li.next().unwrap_or("");
-  (expr, coll, opclass)
-}
-
-pub(super) fn elem_matches(idx: (&str, &str, &str), arb: (&str, &str, &str)) -> bool {
-  idx.0 == arb.0 && (arb.1.is_empty() || arb.1 == idx.1) && (arb.2.is_empty() || arb.2 == idx.2)
-}
-
-pub(super) fn canonical_expr_node(arena: &AstArena<'_>, expr: &Expr<'_>) -> String {
-  match expr {
-    Expr::ColumnRef { field_li, .. } => name_text(arena, *field_li)
-      .last()
-      .map_or_else(String::new, |name| {
-        format!("col:{}", name.to_ascii_lowercase())
-      }),
-    Expr::Collate { expr, .. } | Expr::AtTimeZone { expr, .. } | Expr::Cast { expr, .. } => {
-      canonical_index_expr(arena, *expr)
-    }
-    Expr::Func { name, arg_li, .. } => {
-      let fname = name_text(arena, *name)
-        .last()
-        .map_or_else(String::new, |n| n.to_ascii_lowercase());
-      let arg_li: Vec<String> = arena
-        .list_slice(*arg_li)
-        .iter()
-        .map(|id| match arena.node(*id) {
-          Node::Expr(inner) => canonical_expr_node(arena, inner),
-          Node::NamedArg(arg) => canonical_expr_node(arena, arena.expr(arg.value)),
-          Node::Star(_) => String::from("*"),
-          _ => String::from("_"),
-        })
-        .collect();
-      format!("func:{fname}({})", arg_li.join(","))
-    }
-    Expr::Unary { op, expr, .. } => {
-      format!("unary:{op:?}({})", canonical_index_expr(arena, *expr))
-    }
-    Expr::Binary {
-      op, left, right, ..
-    } => format!(
-      "bin:{}({},{})",
-      op.as_str(),
-      canonical_index_expr(arena, *left),
-      canonical_index_expr(arena, *right)
-    ),
-    Expr::Like {
-      expr,
-      pattern,
-      negated,
-      case_insensitive,
-      escape,
-      ..
-    } => {
-      let esc = escape
-        .map(|id| canonical_index_expr(arena, id))
-        .unwrap_or_default();
-      format!(
-        "like:{negated}:{case_insensitive}({},{},{esc})",
-        canonical_index_expr(arena, *expr),
-        canonical_index_expr(arena, *pattern)
-      )
-    }
-    Expr::IsNull { expr, negated, .. } => {
-      format!("isnull:{negated}({})", canonical_index_expr(arena, *expr))
-    }
-    Expr::IsBool {
-      expr,
-      value,
-      negated,
-      ..
-    } => format!(
-      "isbool:{value:?}:{negated}({})",
-      canonical_index_expr(arena, *expr)
-    ),
-    Expr::IsDistinct {
-      expr,
-      other,
-      negated,
-      ..
-    } => format!(
-      "isdistinct:{negated}({},{})",
-      canonical_index_expr(arena, *expr),
-      canonical_index_expr(arena, *other)
-    ),
-    Expr::Between {
-      expr,
-      low,
-      high,
-      negated,
-      symmetric,
-      ..
-    } => format!(
-      "between:{negated}:{symmetric}({},{},{})",
-      canonical_index_expr(arena, *expr),
-      canonical_index_expr(arena, *low),
-      canonical_index_expr(arena, *high)
-    ),
-    Expr::InList {
-      expr,
-      value_li,
-      negated,
-      ..
-    } => {
-      let val_li: Vec<String> = arena
-        .list_slice(*value_li)
-        .iter()
-        .map(|id| match arena.node(*id) {
-          Node::Expr(inner) => canonical_expr_node(arena, inner),
-          _ => String::from("_"),
-        })
-        .collect();
-      format!(
-        "in:{negated}({},[{}])",
-        canonical_index_expr(arena, *expr),
-        val_li.join(",")
-      )
-    }
-    Expr::Literal { lit, .. } => match lit {
-      Literal::Number { text, .. } => format!("lit:{text}"),
-      Literal::String { value, .. } => format!("str:{}", value.as_str()),
-      Literal::Bool(b) => format!("bool:{b}"),
-      Literal::Null => String::from("null"),
-    },
-    Expr::Param { id, .. } => format!("param:{id}"),
-    _ => String::from("expr"),
-  }
-}
-
-/// Encodes deduplicated sorted expression keys for `IndexMeta::expr_raw`.
-pub fn encode_index_expr_raw(expr_li: &[String]) -> Vec<u8> {
-  let mut sorted = expr_li.to_vec();
-  sorted.sort();
-  sorted.dedup();
-  sorted.join("\0").into_bytes()
-}
 impl<'c, C: CatalogView> Binder<'c, C> {
   pub(super) fn resolve_dml_table(
     &self,

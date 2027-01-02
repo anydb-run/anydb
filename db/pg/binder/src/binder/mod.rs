@@ -35,7 +35,10 @@ mod sys_func_arg;
 mod sys_func_name;
 mod sys_func_sig;
 
-pub use dml::{canonical_index_elem, canonical_index_expr, encode_index_expr_raw, index_elem_attr};
+pub use dml::{
+  CanonicalIndexElem, canonical_index_elem, canonical_index_expr, encode_index_expr_raw,
+  index_elem_attr,
+};
 use scope::ScopeIndex;
 pub use sys_func::is_sys_func_name;
 

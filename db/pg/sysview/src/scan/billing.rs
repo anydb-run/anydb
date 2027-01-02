@@ -31,13 +31,12 @@ pub(super) fn resolve_state<S: MetaSource>(
       }
     }
     RelSource::Catalog(CatalogKind::DbRoleSetting) => {
-      let mut db_org_li = Vec::with_capacity(scope_li.len());
       let mut seen = HashSet::default();
-      for pos in scope_li {
-        if seen.insert(pos.org) {
-          db_org_li.push(pos.org);
-        }
-      }
+      let db_org_li: Vec<_> = scope_li
+        .iter()
+        .map(|p| p.org)
+        .filter(|o| seen.insert(*o))
+        .collect();
       State::DbRoleSetting(Box::new(DbRoleSettingCursor {
         db_org_li,
         role_org_li: role_org_li(ctx, source, scope_li),

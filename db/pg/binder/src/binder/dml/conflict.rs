@@ -21,10 +21,10 @@ use anydb_sql_ir::{NullOrder, PolicyCommand, SortDir};
 use wsieve::WSieve;
 
 use super::{
-  ArbiterSpec, Binder, ConflictOut, RelationBinding, Scope, canonical_expr_node,
-  canonical_index_elem, canonical_index_expr, canonical_pred_conjunct_li, conflict_priv,
-  elem_matches, expr_collation, index_elem_attr, name_text, plain_col_name, same_col_li,
-  split_elem,
+  ArbiterSpec, Binder, CanonicalIndexElem, ConflictOut, RelationBinding, Scope,
+  canonical_expr_bytes, canonical_index_elem, canonical_index_expr, canonical_pred_conjunct_li,
+  conflict_priv, decode_index_expr_raw_exact, elem_matches, expr_collation, index_elem_attr,
+  name_text, plain_col_name, same_col_li,
 };
 
 impl<'c, C: CatalogView> Binder<'c, C> {
@@ -59,34 +59,32 @@ impl<'c, C: CatalogView> Binder<'c, C> {
                 .ok_or(Error::Internal("ON CONFLICT target column has no name"))?;
               target_col_attr_li.push((String::from(*name), String::new(), String::new()));
             }
-            Node::Expr(Expr::Collate { expr, .. }) => {
-              let coll = match arena.node(node_id) {
-                Node::Expr(Expr::Collate { collation, .. }) => {
-                  let direct = name_text(arena, *collation)
-                    .last()
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                  if direct.is_empty() {
-                    expr_collation(arena, *expr)
-                  } else {
-                    direct
-                  }
-                }
-                _ => String::new(),
-              };
+            Node::Expr(
+              collate_expr @ Expr::Collate {
+                expr, collation, ..
+              },
+            ) => {
+              let coll = name_text(arena, *collation)
+                .last()
+                .map_or_else(|| expr_collation(arena, *expr), |s| s.to_ascii_lowercase());
               if let Some(name) = plain_col_name(arena, *expr) {
                 target_col_attr_li.push((String::from(name), coll, String::new()));
               } else {
                 has_expr = true;
-                target_expr_li.push(format!(
-                  "{}\x1f{coll}\x1f",
-                  canonical_index_expr(arena, *expr)
-                ));
+                target_expr_li.push(CanonicalIndexElem {
+                  expr: canonical_expr_bytes(arena, collate_expr),
+                  collation: coll,
+                  opclass: String::new(),
+                });
               }
             }
             Node::Expr(expr) => {
               has_expr = true;
-              target_expr_li.push(format!("{}\x1f\x1f", canonical_expr_node(arena, expr)));
+              target_expr_li.push(CanonicalIndexElem {
+                expr: canonical_expr_bytes(arena, expr),
+                collation: String::new(),
+                opclass: String::new(),
+              });
             }
             Node::Ident(ident) => {
               target_col_attr_li.push((String::from(ident.as_str()), String::new(), String::new()));
@@ -332,8 +330,6 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let mut target_li = target_col_li.to_vec();
     target_li.sort_unstable();
     target_li.dedup();
-    let arb_elem_li: Vec<(&str, &str, &str)> =
-      target_expr_li.iter().map(|s| split_elem(s)).collect();
     let mut found = false;
     let mut matched_index_li = Vec::new();
     // A plain column arbiter can never infer an expression index, and bare
@@ -383,15 +379,15 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         continue;
       }
       if has_expr && let Some(raw) = &index.expr_raw {
-        let canonical_li = cached_index_expr_li(table, index, raw)?;
-        let idx_elem_li: Vec<(&str, &str, &str)> =
-          canonical_li.iter().map(|s| split_elem(s)).collect();
-        let all_idx_matched = idx_elem_li
+        let idx_elem_li = cached_index_expr_li(table, index, raw)?;
+        let all_idx_matched = idx_elem_li.iter().all(|idx_e| {
+          target_expr_li
+            .iter()
+            .any(|arb_e| elem_matches(idx_e, arb_e))
+        });
+        let all_arb_matched = target_expr_li
           .iter()
-          .all(|idx_e| arb_elem_li.iter().any(|arb_e| elem_matches(*idx_e, *arb_e)));
-        let all_arb_matched = arb_elem_li
-          .iter()
-          .all(|arb_e| idx_elem_li.iter().any(|idx_e| elem_matches(*idx_e, *arb_e)));
+          .all(|arb_e| idx_elem_li.iter().any(|idx_e| elem_matches(idx_e, arb_e)));
         if !all_idx_matched || !all_arb_matched {
           continue;
         }
@@ -432,8 +428,14 @@ impl<'c, C: CatalogView> Binder<'c, C> {
 // Keyed by `(org_id, db_id, table_id, table_version, index_id, is_expr)` and
 // validated against the raw bytes so neither cross-org/db OID collisions nor
 // `ALTER TABLE ... RENAME COLUMN` can serve stale column names.
+#[derive(Clone)]
+enum CachedArbiterItems {
+  Pred(Rc<[Vec<u8>]>),
+  Expr(Rc<[CanonicalIndexElem]>),
+}
+
 type PredCacheKey = (OrgId, DatabaseId, TableId, u64, IndexId, bool);
-type PredCache = WSieve<PredCacheKey, (Vec<u8>, Rc<[String]>)>;
+type PredCache = WSieve<PredCacheKey, (Vec<u8>, CachedArbiterItems)>;
 
 thread_local! {
   static PRED_CACHE: RefCell<Option<PredCache>> = const { RefCell::new(None) };
@@ -455,28 +457,43 @@ fn pred_cache_key(table: &TableSnapshot, index_id: IndexId, is_expr: bool) -> Pr
   )
 }
 
-fn pred_entry_weight(raw_len: usize, item_li: &[String]) -> usize {
-  let item_bytes: usize = item_li
-    .iter()
-    .map(|item| size_of::<String>().saturating_add(item.capacity()))
-    .sum();
+fn pred_entry_weight(raw_len: usize, items: &CachedArbiterItems) -> usize {
+  let item_bytes: usize = match items {
+    CachedArbiterItems::Pred(li) => li
+      .iter()
+      .map(|item| size_of::<Vec<u8>>().saturating_add(item.capacity()))
+      .sum(),
+    CachedArbiterItems::Expr(li) => li
+      .iter()
+      .map(|item| {
+        size_of::<CanonicalIndexElem>()
+          .saturating_add(item.expr.capacity())
+          .saturating_add(item.collation.capacity())
+          .saturating_add(item.opclass.capacity())
+      })
+      .sum(),
+  };
   size_of::<PredCacheKey>()
-    .saturating_add(size_of::<(Vec<u8>, Rc<[String]>)>())
+    .saturating_add(size_of::<(Vec<u8>, CachedArbiterItems)>())
     .saturating_add(raw_len)
     .saturating_add(item_bytes)
 }
 
-fn pred_cache_get(key: &PredCacheKey, raw_bytes: &[u8]) -> Option<Rc<[String]>> {
+fn pred_cache_get(key: &PredCacheKey, raw_bytes: &[u8]) -> Option<CachedArbiterItems> {
   PRED_CACHE.with(|slot| {
     let mut slot = slot.borrow_mut();
     let cache = slot.as_mut()?;
     let (cached_raw, item_li) = cache.get(key)?;
-    (cached_raw.as_slice() == raw_bytes).then(|| Rc::clone(item_li))
+    (cached_raw.as_slice() == raw_bytes).then(|| item_li.clone())
   })
 }
 
-fn pred_cache_insert(key: PredCacheKey, raw_bytes: &[u8], item_li: &Rc<[String]>) -> Result<()> {
-  let weight = pred_entry_weight(raw_bytes.len(), item_li);
+fn pred_cache_insert(
+  key: PredCacheKey,
+  raw_bytes: &[u8],
+  items: &CachedArbiterItems,
+) -> Result<()> {
+  let weight = pred_entry_weight(raw_bytes.len(), items);
   PRED_CACHE.with(|slot| {
     let mut slot = slot.borrow_mut();
     let cache = match slot.as_mut() {
@@ -494,7 +511,7 @@ fn pred_cache_insert(key: PredCacheKey, raw_bytes: &[u8], item_li: &Rc<[String]>
     cache
       .insert_on_evict(
         key,
-        (raw_bytes.to_vec(), Rc::clone(item_li)),
+        (raw_bytes.to_vec(), items.clone()),
         weight,
         |_, _, _| {},
       )
@@ -514,13 +531,17 @@ fn cached_pred_conjunct_li(
   table: &TableSnapshot,
   index: &IndexMeta,
   pred_raw: &[u8],
-) -> Result<Rc<[String]>> {
+) -> Result<Rc<[Vec<u8>]>> {
   let key = pred_cache_key(table, index.index_id, false);
-  if let Some(conjunct_li) = pred_cache_get(&key, pred_raw) {
+  if let Some(CachedArbiterItems::Pred(conjunct_li)) = pred_cache_get(&key, pred_raw) {
     return Ok(conjunct_li);
   }
   let conjunct_li = parse_pred_conjunct_li(table, index, pred_raw)?;
-  pred_cache_insert(key, pred_raw, &conjunct_li)?;
+  pred_cache_insert(
+    key,
+    pred_raw,
+    &CachedArbiterItems::Pred(Rc::clone(&conjunct_li)),
+  )?;
   Ok(conjunct_li)
 }
 
@@ -528,13 +549,17 @@ fn cached_index_expr_li(
   table: &TableSnapshot,
   index: &IndexMeta,
   expr_raw: &[u8],
-) -> Result<Rc<[String]>> {
+) -> Result<Rc<[CanonicalIndexElem]>> {
   let key = pred_cache_key(table, index.index_id, true);
-  if let Some(expr_li) = pred_cache_get(&key, expr_raw) {
+  if let Some(CachedArbiterItems::Expr(expr_li)) = pred_cache_get(&key, expr_raw) {
     return Ok(expr_li);
   }
-  let expr_li: Rc<[String]> = canonical_index_expr_li(table, index, expr_raw)?.into();
-  pred_cache_insert(key, expr_raw, &expr_li)?;
+  let expr_li: Rc<[CanonicalIndexElem]> = canonical_index_expr_li(table, index, expr_raw)?.into();
+  pred_cache_insert(
+    key,
+    expr_raw,
+    &CachedArbiterItems::Expr(Rc::clone(&expr_li)),
+  )?;
   Ok(expr_li)
 }
 
@@ -568,7 +593,7 @@ fn canonical_index_expr_li(
   table: &TableSnapshot,
   index: &IndexMeta,
   raw: &[u8],
-) -> Result<Vec<String>> {
+) -> Result<Vec<CanonicalIndexElem>> {
   if let Some(sql) = decode_binary_expr_sql(table, index, raw)? {
     let query = format!("SELECT {sql}");
     let parsed = parse(&query)
@@ -600,22 +625,23 @@ fn canonical_index_expr_li(
         "index expression missing target node",
       ));
     };
-    let expr_key = canonical_index_expr(&parsed.arena, target.expr);
     let (coll, opclass) = index.key_attr_li.first().map_or(("", ""), |attr| {
       (attr.collation.as_str(), attr.opclass.as_str())
     });
-    return Ok(vec![format!("{expr_key}\x1f{coll}\x1f{opclass}")]);
+    return Ok(vec![CanonicalIndexElem {
+      expr: canonical_index_expr(&parsed.arena, target.expr),
+      collation: coll.to_owned(),
+      opclass: opclass.to_owned(),
+    }]);
   }
-  let raw_str = from_utf8(raw)
-    .map_err(|err| corrupt_index_meta(index, format!("non-UTF-8 index expression: {err}")))?;
-  Ok(raw_str.split('\0').map(String::from).collect())
+  decode_index_expr_raw_exact(raw).map_err(|err| corrupt_index_meta(index, err))
 }
 
 fn parse_pred_conjunct_li(
   table: &TableSnapshot,
   index: &IndexMeta,
   pred_raw: &[u8],
-) -> Result<Rc<[String]>> {
+) -> Result<Rc<[Vec<u8>]>> {
   let pred_sql = match decode_binary_expr_sql(table, index, pred_raw)? {
     Some(sql) => format!("SELECT 1 WHERE {sql}"),
     None => {
