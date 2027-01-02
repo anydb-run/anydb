@@ -19,6 +19,13 @@ use crate::{
   },
 };
 
+struct NodeLoadSpec {
+  layer: Option<usize>,
+  need_all_layers: bool,
+  evict_missing_adj: bool,
+  enforce_dim: bool,
+}
+
 impl<B: KvStore> KvHnswQuery<B> {
   /// Read-only snapshot of the configuration row and mutable state.
   ///
@@ -129,7 +136,16 @@ impl<B: KvStore> KvHnswQuery<B> {
     ctx: ReadCtx<'_>,
   ) -> Result<HashMap<u64, NodeData>> {
     self
-      .load_nodes_inner(Some(layer), true, true, id_li, ctx)
+      .load_nodes_inner(
+        NodeLoadSpec {
+          layer: Some(layer),
+          need_all_layers: true,
+          evict_missing_adj: true,
+          enforce_dim: true,
+        },
+        id_li,
+        ctx,
+      )
       .await
   }
 
@@ -142,11 +158,23 @@ impl<B: KvStore> KvHnswQuery<B> {
     ctx: ReadCtx<'_>,
   ) -> Result<HashMap<u64, NodeData>> {
     self
-      .load_nodes_inner(Some(layer), false, true, id_li, ctx)
+      .load_nodes_inner(
+        NodeLoadSpec {
+          layer: Some(layer),
+          need_all_layers: false,
+          evict_missing_adj: true,
+          enforce_dim: true,
+        },
+        id_li,
+        ctx,
+      )
       .await
   }
 
   /// Loads pending-merge nodes without evicting vectors that lack an adjacency row yet.
+  ///
+  /// Wrong-width vectors are returned rather than rejected so `flush_delta` can
+  /// drop stale pending rows of mismatched dimension.
   pub(super) async fn load_pending_node_li(
     &self,
     layer: usize,
@@ -154,7 +182,16 @@ impl<B: KvStore> KvHnswQuery<B> {
     ctx: ReadCtx<'_>,
   ) -> Result<HashMap<u64, NodeData>> {
     self
-      .load_nodes_inner(Some(layer), true, false, id_li, ctx)
+      .load_nodes_inner(
+        NodeLoadSpec {
+          layer: Some(layer),
+          need_all_layers: true,
+          evict_missing_adj: false,
+          enforce_dim: false,
+        },
+        id_li,
+        ctx,
+      )
       .await
   }
 
@@ -164,17 +201,32 @@ impl<B: KvStore> KvHnswQuery<B> {
     id_li: &[u64],
     ctx: ReadCtx<'_>,
   ) -> Result<HashMap<u64, NodeData>> {
-    self.load_nodes_inner(None, false, false, id_li, ctx).await
+    self
+      .load_nodes_inner(
+        NodeLoadSpec {
+          layer: None,
+          need_all_layers: false,
+          evict_missing_adj: false,
+          enforce_dim: true,
+        },
+        id_li,
+        ctx,
+      )
+      .await
   }
 
   async fn load_nodes_inner(
     &self,
-    layer: Option<usize>,
-    need_all_layers: bool,
-    evict_missing_adj: bool,
+    spec: NodeLoadSpec,
     id_li: &[u64],
     ctx: ReadCtx<'_>,
   ) -> Result<HashMap<u64, NodeData>> {
+    let NodeLoadSpec {
+      layer,
+      need_all_layers,
+      evict_missing_adj,
+      enforce_dim,
+    } = spec;
     let cache_epoch = self.validated_cache_epoch(ctx);
     let mut out: HashMap<u64, NodeData> = HashMap::with_capacity(id_li.len());
     let mut key_li = Vec::with_capacity(id_li.len() * 2);
@@ -222,15 +274,15 @@ impl<B: KvStore> KvHnswQuery<B> {
         KeyKind::Vector => {
           if let Some(raw) = raw {
             validate_vector_bytes(&raw)?;
-            if let Some(cfg) = self.config.get()
-              && cfg.dim != 0
-              && cfg.dim.checked_mul(size_of::<f32>()) != Some(raw.len())
-            {
+            let dim_mismatch = self.config.get().is_some_and(|cfg| {
+              cfg.dim != 0 && cfg.dim.checked_mul(size_of::<f32>()) != Some(raw.len())
+            });
+            if enforce_dim && dim_mismatch {
               return Err(Error::InvalidVector);
             }
             let cached = CachedVector::from_kv_bytes(raw);
             slot.vector = Some(cached.clone());
-            if let Some(epoch) = publish_epoch {
+            if !dim_mismatch && let Some(epoch) = publish_epoch {
               self.vector_cache.insert(id, cached, epoch);
             }
           }

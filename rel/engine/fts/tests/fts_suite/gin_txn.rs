@@ -505,7 +505,7 @@ fn gv10_09_fresh_500_lexeme_insert_issues_no_per_key_txn_get() -> Result<(), Tes
     let insert_delta = txn.commit().await?.usage.storage_byte_delta;
     assert!(insert_delta > 0);
 
-    // Deleting the same document balances sidecar storage bytes back to zero.
+    // Deleting and compacting the same document balances sidecar storage bytes back to zero.
     let mut del_txn = begin(&cluster).await?;
     let mut del_store = KvGinStore::new(&mut del_txn);
     let deleted = gin
@@ -513,7 +513,20 @@ fn gv10_09_fresh_500_lexeme_insert_issues_no_per_key_txn_get() -> Result<(), Tes
       .await?;
     assert_eq!(deleted, Some(doc_id));
     let del_delta = del_txn.commit().await?.usage.storage_byte_delta;
-    assert_eq!(insert_delta + del_delta, 0);
+    let mut compact_txn = begin(&cluster).await?;
+    let mut compact_store = KvGinStore::new(&mut compact_txn);
+    let report = gin
+      .compact_at(
+        &mut compact_store,
+        1,
+        u32::MAX,
+        None,
+        TimeoutBudget::empty(),
+      )
+      .await?;
+    assert!(report.done);
+    let compact_delta = compact_txn.commit().await?.usage.storage_byte_delta;
+    assert_eq!(insert_delta + del_delta + compact_delta, 0);
     Ok::<(), TestError>(())
   }))?;
   Ok(())
