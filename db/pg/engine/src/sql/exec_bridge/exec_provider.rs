@@ -608,9 +608,9 @@ impl<
         core_def
           .handler
           .call_set(name, borrowed, &mut host, &mut set_buf)
-          .map_err(plugin_err_to_exec)
       },
-    );
+    )
+    .map_err(plugin_err_to_exec);
     let out = res.map(|()| drain_set_buf_rows(&mut set_buf));
     set_buf.clear();
     let mut slot = self.set_buf.borrow_mut();

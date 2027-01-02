@@ -179,7 +179,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
         view_li.push(entry.meta);
       }
     }
-    let sequence_li = dir
+    let sequence_li: Vec<SequenceMeta> = dir
       .sequence_li(org_id, db_id)
       .map(|entry| entry.meta.clone())
       .collect();
@@ -381,12 +381,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
     drop(table_by_id);
     drop(view_by_id);
     EmbedCatalog {
-      db_li,
-      schema_li,
-      table_li,
-      view_li,
-      sequence_li,
-      enum_li,
+      db_li: Rc::from(db_li),
+      schema_li: Rc::from(schema_li),
+      table_li: Rc::new(table_li),
+      view_li: Rc::from(view_li),
+      sequence_li: Rc::from(sequence_li),
+      enum_li: Rc::from(enum_li),
       role_li: Vec::new(),
       role_member_li: Vec::new(),
       role_set_li: Vec::new(),

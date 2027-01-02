@@ -180,7 +180,7 @@ impl SnapshotSource {
   /// Attaches user-defined enum type rows.
   #[must_use]
   pub fn with_enum_li(mut self, enum_li: Vec<EnumTypeMeta>) -> Self {
-    self.enum_li = enum_li;
+    self.enum_li = Rc::from(enum_li);
     self.rebuild_scope_index();
     self
   }
@@ -377,7 +377,7 @@ impl SnapshotSource {
   /// Registers one more table and refreshes the point indexes incrementally.
   pub fn push_table(&mut self, table: TableSnapshot) {
     let slot = self.table_li.len();
-    self.table_li.push(table);
+    Rc::make_mut(&mut self.table_li).push(table);
     self.index_table(slot);
   }
 

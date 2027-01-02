@@ -111,27 +111,6 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     Ok((name, sig_text))
   }
 
-  /// Returns a registered `LANGUAGE sql` routine matching `name` (preferring `public`).
-  pub fn sql_function(&self, org_id: OrgId, db_id: DatabaseId, name: &str) -> Option<SqlRoutine> {
-    let catalog = self.func_map.borrow();
-    let mut fallback: Option<SqlRoutine> = None;
-    for sig in catalog.candidate_li(org_id, db_id, name) {
-      let Some(routine) = catalog
-        .entry(org_id, db_id, &sig)
-        .and_then(RoutineEntry::sql)
-      else {
-        continue;
-      };
-      if routine.schema == "public" {
-        return Some(routine.clone());
-      }
-      if fallback.is_none() {
-        fallback = Some(routine.clone());
-      }
-    }
-    fallback
-  }
-
   /// Whether a `LANGUAGE sql` routine with `name` is registered in one database.
   pub fn has_sql_function(&self, org_id: OrgId, db_id: DatabaseId, name: &str) -> bool {
     let catalog = self.func_map.borrow();

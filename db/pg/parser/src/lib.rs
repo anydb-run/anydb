@@ -26,12 +26,12 @@ pub use ast::{
     SubscriptionAction, TriggerEnable, TriggerTarget,
   },
   ddl::{
-    ColumnDef, Constraint, CreateExtensionDef, CreateObject, CreateStmt, DatabaseDef, FunctionArg,
-    FunctionDef, IndexDef, IndexElem, OperatorClassDef, OrgDef, PartitionBound, PartitionBy,
-    PartitionOf, PolicyDef, PublicationDef, PublicationTable, RefMatch, RoleDef, SchemaDef,
-    SequenceDef, SequenceOwner, SequenceSpec, SubscriptionDef, TableConstraint, TableDef,
-    TableLike, TableLikeOptions, TablePartition, TriggerDef, TriggerTiming, TypeDef, TypeDefKind,
-    ViewDef,
+    ColumnDef, Constraint, CreateExtensionDef, CreateObject, CreateStmt, DatabaseDef, DatabaseOpts,
+    FunctionArg, FunctionDef, IndexDef, IndexElem, OperatorClassDef, OrgDef, PartitionBound,
+    PartitionBy, PartitionOf, PolicyDef, PublicationDef, PublicationTable, RefMatch, RoleDef,
+    SchemaDef, SequenceDef, SequenceOwner, SequenceSpec, SubscriptionDef, TableConstraint,
+    TableDef, TableLike, TableLikeOptions, TablePartition, TriggerDef, TriggerTiming, TypeDef,
+    TypeDefKind, ViewDef,
   },
   dml::{
     Assign, ConflictAction, ConflictTarget, CopyDirection, CopyOption, CopyStmt, CopyTarget,

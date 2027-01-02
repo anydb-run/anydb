@@ -1,7 +1,7 @@
 //! Plan eligibility recognition and row validation for fast point updates.
 
 use anydb_base::DatabaseId;
-use anydb_catalog::{EnumTypeMeta, GeneratedKind, IndexKind};
+use anydb_catalog::{GeneratedKind, IndexKind};
 use anydb_exec::predicate_holds_env;
 use anydb_pg_err::SQLSTATE_NOT_NULL_VIOLATION;
 use anydb_plan::{CatalogView, StmtKind};
@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
   engine::OrgId,
-  sql::dml_host::{coerce_for_column, validate_fast_update_row},
+  sql::dml_host::{coerce_for_column, constraint::check_enum_label, validate_fast_update_row},
 };
 
 pub(super) type RowValueLi = Vec<(ColId, OwnedDatum)>;
@@ -224,27 +224,6 @@ pub(super) fn apply_assignments<B: KvStore + Clone + 'static, P: TenantPlaneSpi 
     None => validate_fast_update_row_direct(ctx.engine, ctx.auth, meta, &new_value_li)?,
   }
   Ok(Some(new_value_li))
-}
-
-fn check_enum_label(item: &EnumTypeMeta, value: &OwnedDatum) -> PgResult<()> {
-  match value {
-    OwnedDatum::Text(text) if !item.has_label(text.as_str()) => Err(pg_error(
-      "22P02",
-      format!(
-        "invalid input value for enum {}: \"{}\"",
-        item.name.as_str(),
-        text.as_str()
-      ),
-    )),
-    OwnedDatum::Array(array) => {
-      let raw = array.as_ref();
-      for index in 0..raw.len() {
-        check_enum_label(item, &raw.get_owned(index).unwrap_or(OwnedDatum::Null))?;
-      }
-      Ok(())
-    }
-    _ => Ok(()),
-  }
 }
 
 fn validate_fast_update_row_direct<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(

@@ -8,7 +8,7 @@ use anydb_usage::{HOUR_MS, UsageCtx, UsageTarget};
 
 use super::super::prelude::*;
 
-/// Resolves the billing user bound to one role, falling back to the caller.
+/// Resolves the billing user bound to one role, failing closed when the role is missing (`GV8_26`).
 pub(super) async fn resolve_role_owner_user<
   B: KvStore + Clone + 'static,
   P: TenantPlaneSpi + 'static,
@@ -16,17 +16,19 @@ pub(super) async fn resolve_role_owner_user<
   engine: &EngineCtx<B, P>,
   org_id: OrgId,
   role_id: RoleId,
-  fallback: Option<UserId>,
   budget: TimeoutBudget,
 ) -> PgResult<UserId> {
-  if let Some(role) = engine
+  let Some(role) = engine
     .get_role(org_id, role_id, budget)
     .await
     .map_err(engine_diag)?
-  {
-    return Ok(UserId::new(role.role_id.get()));
-  }
-  Ok(fallback.unwrap_or(UserId::new(0)))
+  else {
+    return Err(pg_error(
+      SQLSTATE_UNDEFINED_OBJECT,
+      format!("role with id {} does not exist", role_id.get()),
+    ));
+  };
+  Ok(UserId::new(role.role_id.get()))
 }
 
 /// Current UTC hour used to settle owner intervals during database DDL.

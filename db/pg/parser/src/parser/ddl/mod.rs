@@ -4,11 +4,11 @@ use smallvec::SmallVec;
 
 use super::Parser;
 use crate::{
-  CreateExtensionDef, CreateObject, CreateStmt, DatabaseDef, GenericDef, NodeId, NodeList,
-  OperatorClassDef, OrgDef, SchemaDef, Stmt, StmtId, TableDef, TablePartition,
+  CreateExtensionDef, CreateObject, CreateStmt, DatabaseDef, DatabaseOpts, GenericDef, Node,
+  NodeId, NodeList, OperatorClassDef, OrgDef, SchemaDef, Stmt, StmtId, TableDef, TablePartition,
   error::{ErrorKind, Result},
   keyword::{KeywordInfo, word},
-  token::Tag,
+  token::{Tag, TokenKind},
 };
 
 mod alter;
@@ -161,13 +161,173 @@ impl<'a> Parser<'a> {
     self.bump()?;
     let name = self.parse_name_any()?;
     self.eat_word(word::WITH)?;
-    let option_li = self.parse_tolerant_word_li()?;
+    let (option_li, owner, opts) = self.parse_database_options(false)?;
     Ok(DatabaseDef {
       name,
       option_li,
-      owner: None,
+      owner,
+      opts,
       span: self.span_from(start),
     })
+  }
+
+  /// Parses structured `CREATE DATABASE` / `ALTER DATABASE` options in place (`GV8_06`).
+  pub(super) fn parse_database_options(
+    &mut self,
+    allow_rename: bool,
+  ) -> Result<(NodeList, Option<NodeList>, DatabaseOpts)> {
+    let mut option_li: SmallVec<[NodeId; 8]> = SmallVec::new();
+    let mut owner = None;
+    let mut opts = DatabaseOpts::default();
+    while !self.at_stmt_end() {
+      if allow_rename && self.eat_word("rename")? {
+        self.expect_word(word::TO)?;
+        let target = self.parse_ident_any()?;
+        opts.rename_to = Some(target.as_str().to_owned());
+        option_li.push(self.arena.push_ident(target));
+        continue;
+      }
+      if self.is_kw(word::OWNER) && self.peek_is_word(word::TO)? {
+        self.bump()?;
+        self.bump()?;
+        let role_li = self.parse_name_any()?;
+        if let Some(role) = self.last_name_ident(role_li) {
+          opts.owner = Some(role);
+        }
+        owner = Some(role_li);
+        continue;
+      }
+      if self.eat_kw(word::SET)? {
+        let guc = self.parse_ident_any()?;
+        let guc_name = guc.as_str().to_owned();
+        if self.eat_kw(word::FROM)? {
+          self.expect_word("current")?;
+          continue;
+        }
+        if !self.eat_tag(Tag::Eq)? {
+          self.expect_word(word::TO)?;
+        }
+        let val = self.parse_database_set_val()?;
+        opts.set_param_li.push((guc_name, val));
+        continue;
+      }
+      if self.eat_word("reset")? {
+        let guc = self.parse_ident_any()?;
+        opts.reset_param_li.push(guc.as_str().to_owned());
+        continue;
+      }
+      let key_ident = self.parse_ident_any()?;
+      option_li.push(self.arena.push_ident(key_ident.clone()));
+      let key = key_ident.as_str();
+      if key.eq_ignore_ascii_case("template") {
+        self.eat_tag(Tag::Eq)?;
+        let tpl = self.parse_ident_any()?;
+        opts.template = Some(tpl.as_str().to_owned());
+        option_li.push(self.arena.push_ident(tpl));
+      } else if key.eq_ignore_ascii_case("owner") {
+        self.eat_tag(Tag::Eq)?;
+        let role = self.parse_ident_any()?;
+        opts.owner = Some(role.as_str().to_owned());
+        option_li.push(self.arena.push_ident(role));
+      } else if key.eq_ignore_ascii_case("is_template") {
+        self.eat_tag(Tag::Eq)?;
+        opts.is_template = Some(self.parse_database_bool()?);
+      } else if key.eq_ignore_ascii_case("allow_connections") {
+        self.eat_tag(Tag::Eq)?;
+        opts.allow_connections = Some(self.parse_database_bool()?);
+      } else if key.eq_ignore_ascii_case("connection") {
+        self.expect_word("limit")?;
+        self.eat_tag(Tag::Eq)?;
+        let _ = self.eat_tag(Tag::Minus)?;
+        if !matches!(self.tag(), Tag::Number) {
+          return Err(self.unexpected());
+        }
+        self.bump()?;
+      } else if key.eq_ignore_ascii_case("encoding")
+        || key.eq_ignore_ascii_case("lc_collate")
+        || key.eq_ignore_ascii_case("lc_ctype")
+        || key.eq_ignore_ascii_case("locale")
+        || key.eq_ignore_ascii_case("locale_provider")
+        || key.eq_ignore_ascii_case("icu_locale")
+        || key.eq_ignore_ascii_case("icu_rules")
+        || key.eq_ignore_ascii_case("builtin_locale")
+        || key.eq_ignore_ascii_case("tablespace")
+        || key.eq_ignore_ascii_case("oid")
+        || key.eq_ignore_ascii_case("strategy")
+      {
+        self.eat_tag(Tag::Eq)?;
+        let _ = self.parse_database_set_val()?;
+      } else {
+        return Err(self.unexpected());
+      }
+    }
+    Ok((self.arena.push_list(option_li), owner, opts))
+  }
+
+  fn last_name_ident(&self, list: NodeList) -> Option<String> {
+    self
+      .arena
+      .list_slice(list)
+      .last()
+      .and_then(|&id| match self.arena.node(id) {
+        Node::Ident(ident) => Some(ident.as_str().to_owned()),
+        _ => None,
+      })
+  }
+
+  fn parse_database_bool(&mut self) -> Result<bool> {
+    match &self.cur.kind {
+      TokenKind::Number { text, .. } => {
+        let val = match *text {
+          "1" => true,
+          "0" => false,
+          _ => return Err(self.unexpected()),
+        };
+        self.bump()?;
+        Ok(val)
+      }
+      TokenKind::Ident { .. } | TokenKind::Keyword { .. } => {
+        let ident = self.parse_ident_any()?;
+        match ident.as_str().to_ascii_lowercase().as_str() {
+          "true" | "on" | "yes" | "1" => Ok(true),
+          "false" | "off" | "no" | "0" => Ok(false),
+          _ => Err(self.unexpected()),
+        }
+      }
+      _ => Err(self.unexpected()),
+    }
+  }
+
+  fn parse_database_set_val(&mut self) -> Result<String> {
+    if self.eat_kw(word::DEFAULT)? {
+      return Ok(String::from("0"));
+    }
+    match &self.cur.kind {
+      TokenKind::String { value, .. } => {
+        let out = value.to_string();
+        self.bump()?;
+        Ok(out)
+      }
+      TokenKind::Number { text, .. } => {
+        let mut out = (*text).to_owned();
+        self.bump()?;
+        if matches!(
+          self.cur.kind,
+          TokenKind::Ident { quoted: false, .. } | TokenKind::Keyword { .. }
+        ) && matches!(
+          self.cur.span.slice(self.src).to_ascii_lowercase().as_str(),
+          "us" | "ms" | "s" | "min" | "h" | "d"
+        ) {
+          out.push_str(self.cur.span.slice(self.src));
+          self.bump()?;
+        }
+        Ok(out)
+      }
+      TokenKind::Ident { .. } | TokenKind::Keyword { .. } => {
+        Ok(self.parse_ident_any()?.as_str().to_owned())
+      }
+      _ => Err(self.unexpected()),
+    }
   }
 
   /// Parses `CREATE ORG`.

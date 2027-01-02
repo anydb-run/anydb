@@ -94,8 +94,9 @@ fn database_invalidation_keeps_resident_view_until_atomic_reload() -> TestResult
     assert!(
       engine
         .tier2
-        .sql_function(OrgId::new(org.tenant_id), db.db_id, "uid_get")
-        .is_some(),
+        .sql_function_li(OrgId::new(org.tenant_id), db.db_id)
+        .iter()
+        .any(|r| r.name == "uid_get"),
       "a non-drop invalidation must keep the resident routine cache"
     );
 

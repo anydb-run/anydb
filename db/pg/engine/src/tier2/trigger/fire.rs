@@ -44,7 +44,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     runner
       .fire_statement(timing, event, &[], capture)
       .await
-      .map_err(trigger_host_error)?;
+      .map_err(Tier2Error::from)?;
     Ok(trig_host.fired)
   }
 
@@ -173,7 +173,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
           runner
             .before_delete(old_img)
             .await
-            .map_err(trigger_host_error)
+            .map_err(Tier2Error::from)
         })
         .await
       } else {
@@ -203,7 +203,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
           runner
             .before_row(event, old, new.clone(), target_col_li)
             .await
-            .map_err(trigger_host_error)
+            .map_err(Tier2Error::from)
         })
         .await
       };
@@ -271,7 +271,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
       let attempt = runner
         .instead_of_row(event, old, new.clone())
         .await
-        .map_err(trigger_host_error);
+        .map_err(Tier2Error::from);
       match attempt {
         Ok(action) => {
           host.release_live_sp().await.map_err(Tier2Error::from_pl)?;
@@ -355,7 +355,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
             while let Some((_, batch)) = cursor
               .next_batch(&after_queue, &after_spill)
               .await
-              .map_err(trigger_host_error)?
+              .map_err(Tier2Error::from)?
             {
               for ev in batch {
                 let target_col_li = target_col_set_li
@@ -399,7 +399,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
                       },
                     )
                     .await
-                    .map_err(trigger_host_error)?
+                    .map_err(Tier2Error::from)?
                 };
                 for idx in deferred_idx_li {
                   let Some(trigger) = set.trigger(idx) else {
@@ -486,7 +486,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
       log::warn!("new transition table cleanup failed: {err}");
     }
     phase_res?;
-    queue_clear.map_err(trigger_host_error)
+    queue_clear.map_err(Tier2Error::from)
   }
 
   /// Fires pending deferred constraint triggers (all, or matching `filter_key_li`).
@@ -577,7 +577,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
                 runner
                   .fire_single_after_row(&scope.trigger, ev.event, ev.old.as_ref(), ev.new.as_ref())
                   .await
-                  .map_err(trigger_host_error)
+                  .map_err(Tier2Error::from)
               })
               .await?;
               after_trigger.borrow_mut().mark_event_fired(ev_idx);

@@ -18,13 +18,13 @@ pub type NoticeList = Vec<(NoticeLevel, String)>;
 #[derive(Debug)]
 pub enum Tier2Error {
   /// A human-readable failure without a specific SQLSTATE.
-  Message(String),
+  Message(Cow<'static, str>),
   /// A failure carrying its exact PostgreSQL SQLSTATE.
   Sql {
     /// Fixed five-character PostgreSQL SQLSTATE code.
     sqlstate: &'static str,
     /// Primary message.
-    message: String,
+    message: Cow<'static, str>,
   },
   /// A synchronous `nextval` awaits a distributed reservation.
   ///
@@ -34,9 +34,15 @@ pub enum Tier2Error {
 }
 
 impl Tier2Error {
-  /// Builds one message failure.
-  pub(crate) fn message(message: impl Into<String>) -> Self {
+  /// Builds one message failure without extra heap copies for static strings.
+  pub(crate) fn message(message: impl Into<Cow<'static, str>>) -> Self {
     Self::Message(message.into())
+  }
+
+  /// Formats any displayable error into a `Tier2Error::Message`.
+  #[inline]
+  pub(crate) fn display(err: impl fmt::Display) -> Self {
+    Self::Message(Cow::Owned(err.to_string()))
   }
 
   /// Returns the PostgreSQL SQLSTATE code attached to this failure.
@@ -49,7 +55,7 @@ impl Tier2Error {
   }
 
   /// Builds one failure carrying its SQLSTATE.
-  pub(crate) fn sql(sqlstate: &'static str, message: impl Into<String>) -> Self {
+  pub(crate) fn sql(sqlstate: &'static str, message: impl Into<Cow<'static, str>>) -> Self {
     Self::Sql {
       sqlstate,
       message: message.into(),
@@ -71,9 +77,20 @@ impl Tier2Error {
   /// Converts this failure into one client diagnostic.
   pub(crate) fn to_diag(&self) -> anydb_base::PgDiag {
     match self {
-      Self::Message(message) => PgDiag::new("XX000", message.clone()),
-      Self::Sql { sqlstate, message } => PgDiag::new(sqlstate, message.clone()),
+      Self::Message(message) => PgDiag::new("XX000", message.as_ref().to_owned()),
+      Self::Sql { sqlstate, message } => PgDiag::new(sqlstate, message.as_ref().to_owned()),
       Self::SequenceRefill => PgDiag::new("25P04", String::from("sequence refill required")),
+    }
+  }
+}
+
+impl From<TriggerError<Tier2Error>> for Tier2Error {
+  fn from(err: TriggerError<Tier2Error>) -> Self {
+    match err {
+      TriggerError::Host(err) => err,
+      // The trigger engine already classifies its faults, so the SQLSTATE of a
+      // recursion or cancellation failure must reach the client unchanged.
+      TriggerError::Engine(err) => Self::sql(err.sqlstate(), err.to_string()),
     }
   }
 }

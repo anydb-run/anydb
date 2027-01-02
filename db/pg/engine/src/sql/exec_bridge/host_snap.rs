@@ -183,18 +183,14 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
   let role_id = RoleId::new(auth.principal_id.get());
   let dir = engine.catalog.dir.borrow();
   let schema_oids = SchemaOidMap::build(catalog);
-  let table_oid_by_id: HashMap<u64, u32> = catalog
-    .table_li
-    .iter()
-    .map(|table| (table.meta.table_id.get(), table.meta.pg_oid))
-    .collect();
-  let source = SnapshotSource::new(
+  let source = SnapshotSource::from_shared(
     org_id,
-    catalog.db_li.clone(),
-    catalog.schema_li.clone(),
-    catalog.table_li.clone(),
-    catalog.view_li.clone(),
-    catalog.sequence_li.clone(),
+    Rc::clone(&catalog.db_li),
+    Rc::clone(&catalog.schema_li),
+    Rc::clone(&catalog.table_li),
+    Rc::clone(&catalog.view_li),
+    Rc::clone(&catalog.sequence_li),
+    Rc::clone(&catalog.enum_li),
   )
   .with_catalog_epoch(engine.db_epoch(org_id, db_id));
   let role_member_li: Vec<(String, String)> = catalog
@@ -312,18 +308,22 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
     })?;
     let arg_ty_li = routine.pg_arg_oid_li();
     let rettype = routine.pg_ret_oid();
-    let mut all_arg_ty_li = arg_ty_li.clone();
-    let mut all_arg_name_li = routine.arg_name_li.clone();
-    let mut arg_mode_li = vec!['i'; arg_ty_li.len()];
-    for (name, out_ty) in &routine.out_col_li {
-      all_arg_ty_li.push(OidMap::oid(*out_ty).0);
-      all_arg_name_li.push(name.clone());
-      arg_mode_li.push('t');
-    }
-    if routine.out_col_li.is_empty() {
-      all_arg_ty_li.clear();
-      arg_mode_li.clear();
-    }
+    let (all_arg_ty_li, all_arg_name_li, arg_mode_li) = if routine.out_col_li.is_empty() {
+      (Vec::new(), routine.arg_name_li.clone(), Vec::new())
+    } else {
+      let mut out_ty = Vec::with_capacity(arg_ty_li.len() + routine.out_col_li.len());
+      out_ty.extend_from_slice(&arg_ty_li);
+      let mut out_names = Vec::with_capacity(routine.arg_name_li.len() + routine.out_col_li.len());
+      out_names.extend_from_slice(&routine.arg_name_li);
+      let mut out_modes = Vec::with_capacity(arg_ty_li.len() + routine.out_col_li.len());
+      out_modes.resize(arg_ty_li.len(), 'i');
+      for (name, out_ty_item) in &routine.out_col_li {
+        out_ty.push(OidMap::oid(*out_ty_item).0);
+        out_names.push(name.clone());
+        out_modes.push('t');
+      }
+      (out_ty, out_names, out_modes)
+    };
     let mut execute_li = execute_grantee_li(engine, org_id, db_id, &sig_text);
     if let Some(owner) = engine.tier2.routine_owner_of(org_id, db_id, &sig_text)
       && !execute_li.contains(&owner)
@@ -559,14 +559,23 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
     });
   }
   let mut inherit_li: Vec<(u32, u32, i32, bool)> = Vec::new();
-  for table in &catalog.table_li {
-    for (slot, route) in engine
+  let mut table_oid_by_id: Option<HashMap<u64, u32>> = None;
+  for table in catalog.table_li.iter() {
+    let children = engine
       .tier2
-      .partition_child_li(org_id, db_id, table.meta.table_id)
-      .iter()
-      .enumerate()
-    {
-      if let Some(child_oid) = table_oid_by_id.get(&route.table_id) {
+      .partition_child_li(org_id, db_id, table.meta.table_id);
+    if children.is_empty() {
+      continue;
+    }
+    let oid_map = table_oid_by_id.get_or_insert_with(|| {
+      catalog
+        .table_li
+        .iter()
+        .map(|entry| (entry.meta.table_id.get(), entry.meta.pg_oid))
+        .collect()
+    });
+    for (slot, route) in children.iter().enumerate() {
+      if let Some(child_oid) = oid_map.get(&route.table_id) {
         inherit_li.push((
           *child_oid,
           table.meta.pg_oid,
@@ -673,7 +682,6 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
   }
   Ok(
     source
-      .with_enum_li(catalog.enum_li.clone())
       .with_inherit_li_for(db_id, inherit_li)
       .with_role_li(
         catalog

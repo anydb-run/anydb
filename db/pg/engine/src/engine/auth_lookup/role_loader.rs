@@ -14,7 +14,7 @@ use anydb_spi_type::{
 use ihash::{HashMap, HashSet};
 
 use super::{
-  cache::{scan_tenant_table, tenant_meta_from_row},
+  cache::tenant_meta_from_row,
   snapshot::{OrgSnapshot, PgRoleMember, PgRoleRecord, RoleGrantSet},
 };
 use crate::{
@@ -87,21 +87,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
         .insert_role_id_if_fresh(org_id, name, role_id, observed);
       return Ok(Some(role_id));
     }
-    // Fallback for case-folded lookup when stored casing differs from login input.
-    let principal_li = scan_tenant_table::<PrincipalRow, _>(&txn, tenant_id).await?;
     let _ = txn.rollback().await;
-    let role_id_opt = principal_li
-      .into_iter()
-      .find(|p| p.name.eq_ignore_ascii_case(name))
-      .map(|p| RoleId::new(p.principal_id));
-    if let Some(role_id) = role_id_opt {
-      self
-        .inval
-        .org_cache
-        .borrow_mut()
-        .insert_role_id_if_fresh(org_id, name, role_id, observed);
-    }
-    Ok(role_id_opt)
+    Ok(None)
   }
 
   /// Loads only the rows needed to authorize one PG role and its transitive closure.

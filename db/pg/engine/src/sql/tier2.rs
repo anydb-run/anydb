@@ -728,15 +728,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
 
   /// Returns the effective session `search_path`, expanding `$user` to the role name.
   pub(super) fn expanded_search_path(&self) -> Vec<String> {
+    let user = self.identity.auth.principal_name.as_ref();
     util::effective_search_path(Some(&self.guc.map))
       .into_iter()
-      .map(|entry| {
-        if entry == "$user" {
-          self.identity.auth.principal_name.as_ref().to_owned()
-        } else {
-          entry
-        }
-      })
+      .map(|e| if e == "$user" { user.to_owned() } else { e })
       .collect()
   }
 
@@ -758,7 +753,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     plan_run::delay_abortable(effect.sleep_sec, abort, budget).await?;
     let mut guc_write_li = take(&mut *host.guc_update_li.borrow_mut());
     if !allow_local_guc {
-      guc_write_li.retain(|write| !write.is_local);
+      guc_write_li.retain(|w| !w.is_local);
     }
     self.apply_guc_write_li(guc_write_li, budget).await
   }

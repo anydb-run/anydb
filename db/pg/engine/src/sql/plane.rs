@@ -142,8 +142,7 @@ impl IndexOverlay {
       let Some(staged) = self.table_meta(org_id, db_id, table_id) else {
         continue;
       };
-      let Some(snap) = catalog
-        .table_li
+      let Some(snap) = Rc::make_mut(&mut catalog.table_li)
         .iter_mut()
         .find(|snap| snap.meta.table_id == table_id)
       else {

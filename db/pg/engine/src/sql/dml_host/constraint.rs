@@ -33,9 +33,10 @@ pub(super) use fk_probe::{
   validate_fk_li, validate_incoming_fk_li,
 };
 
-/// Rejects a value outside one user-defined enum type.
-fn check_enum_label(item: &EnumTypeMeta, value: &OwnedDatum) -> PgResult<()> {
+/// Rejects a value outside one user-defined enum type (`GV8_08`).
+pub(in crate::sql) fn check_enum_label(item: &EnumTypeMeta, value: &OwnedDatum) -> PgResult<()> {
   match value {
+    OwnedDatum::Null => Ok(()),
     OwnedDatum::Text(text) => {
       if !item.has_label(text.as_str()) {
         return Err(pg_error(
@@ -52,11 +53,23 @@ fn check_enum_label(item: &EnumTypeMeta, value: &OwnedDatum) -> PgResult<()> {
     OwnedDatum::Array(array) => {
       let raw = array.as_ref();
       for index in 0..raw.len() {
-        check_enum_label(item, &raw.get_owned(index).unwrap_or(OwnedDatum::Null))?;
+        let Some(elem) = raw.get_owned(index) else {
+          return Err(pg_error(
+            SQLSTATE_INTERNAL_ERROR,
+            format!(
+              "corrupted enum array element {index} for enum {}",
+              item.name.as_str()
+            ),
+          ));
+        };
+        check_enum_label(item, &elem)?;
       }
       Ok(())
     }
-    _ => Ok(()),
+    _ => Err(pg_error(
+      "22P02",
+      format!("invalid input datum type for enum {}", item.name.as_str()),
+    )),
   }
 }
 

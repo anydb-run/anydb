@@ -251,31 +251,31 @@ impl<'a> Parser<'a> {
         self.expect_kw(word::FIRST)?;
         self.expect_kw(word::BY)?;
         loop {
-          let _ = self.parse_ident_any()?;
+          self.parse_ident_any()?;
           if !self.eat_tag(Tag::Comma)? {
             break;
           }
         }
         self.expect_kw(word::SET)?;
-        let _ = self.parse_name()?;
+        self.parse_name()?;
       } else {
         self.expect_kw(word::CYCLE)?;
         loop {
-          let _ = self.parse_ident_any()?;
+          self.parse_ident_any()?;
           if !self.eat_tag(Tag::Comma)? {
             break;
           }
         }
         self.expect_kw(word::SET)?;
-        let _ = self.parse_ident_any()?;
+        self.parse_ident_any()?;
         if self.eat_word(word::TO)? {
-          let _ = self.parse_literal()?;
+          self.parse_literal()?;
         }
         if self.eat_kw(word::DEFAULT)? {
-          let _ = self.parse_literal()?;
+          self.parse_literal()?;
         }
         self.expect_word(word::USING)?;
-        let _ = self.parse_name()?;
+        self.parse_name()?;
       }
     }
     Ok(seen)

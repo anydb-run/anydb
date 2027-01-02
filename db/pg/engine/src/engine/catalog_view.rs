@@ -322,12 +322,12 @@ impl SysViewSnapCache {
 /// Binder catalog snapshot over one core's directory.
 #[derive(Clone, Default)]
 pub(crate) struct EmbedCatalog {
-  pub db_li: Vec<DatabaseMeta>,
-  pub schema_li: Vec<SchemaMeta>,
-  pub table_li: Vec<TableSnapshot>,
-  pub view_li: Vec<ViewMeta>,
-  pub sequence_li: Vec<SequenceMeta>,
-  pub enum_li: Vec<EnumTypeMeta>,
+  pub db_li: Rc<[DatabaseMeta]>,
+  pub schema_li: Rc<[SchemaMeta]>,
+  pub table_li: Rc<Vec<TableSnapshot>>,
+  pub view_li: Rc<[ViewMeta]>,
+  pub sequence_li: Rc<[SequenceMeta]>,
+  pub enum_li: Rc<[EnumTypeMeta]>,
   pub role_li: Vec<PgRoleRecord>,
   pub role_member_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)>,
   pub role_set_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)>,
@@ -377,12 +377,12 @@ impl EmbedCatalog {
     use core::mem::size_of;
 
     let mut bytes = size_of::<Self>()
-      .saturating_add(self.db_li.capacity() * size_of::<DatabaseMeta>())
-      .saturating_add(self.schema_li.capacity() * size_of::<SchemaMeta>())
+      .saturating_add(self.db_li.len() * size_of::<DatabaseMeta>())
+      .saturating_add(self.schema_li.len() * size_of::<SchemaMeta>())
       .saturating_add(self.table_li.capacity() * size_of::<TableSnapshot>())
-      .saturating_add(self.view_li.capacity() * size_of::<ViewMeta>())
-      .saturating_add(self.sequence_li.capacity() * size_of::<SequenceMeta>())
-      .saturating_add(self.enum_li.capacity() * size_of::<EnumTypeMeta>())
+      .saturating_add(self.view_li.len() * size_of::<ViewMeta>())
+      .saturating_add(self.sequence_li.len() * size_of::<SequenceMeta>())
+      .saturating_add(self.enum_li.len() * size_of::<EnumTypeMeta>())
       .saturating_add(self.role_li.capacity() * size_of::<PgRoleRecord>())
       .saturating_add(
         self.role_member_li.capacity() * size_of::<(LocalHipStr<'static>, LocalHipStr<'static>)>(),

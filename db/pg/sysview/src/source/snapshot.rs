@@ -57,12 +57,12 @@ pub(super) fn name_hash(name: &str) -> u64 {
 #[derive(Debug, Clone, Default)]
 pub struct SnapshotSource {
   pub(super) org_id: OrgId,
-  pub(super) db_li: Vec<DatabaseMeta>,
-  pub(super) schema_li: Vec<SchemaMeta>,
-  pub(super) table_li: Vec<TableSnapshot>,
-  pub(super) view_li: Vec<ViewMeta>,
-  pub(super) sequence_li: Vec<SequenceMeta>,
-  pub(super) enum_li: Vec<EnumTypeMeta>,
+  pub(super) db_li: Rc<[DatabaseMeta]>,
+  pub(super) schema_li: Rc<[SchemaMeta]>,
+  pub(super) table_li: Rc<Vec<TableSnapshot>>,
+  pub(super) view_li: Rc<[ViewMeta]>,
+  pub(super) sequence_li: Rc<[SequenceMeta]>,
+  pub(super) enum_li: Rc<[EnumTypeMeta]>,
   pub(super) oid_index: OidIndex,
   pub(super) name_index: NameIndex,
   pub(super) table_index: TableIndex,
@@ -114,27 +114,26 @@ pub struct SnapshotSource {
 impl SnapshotSource {
   /// Builds a source from one materialized snapshot.
   pub fn from_snapshot(snapshot: &SchemaSnapshot) -> Self {
-    let mut source = Self::new(
+    Self::from_shared(
       snapshot.org_id(),
-      snapshot.db_li().to_vec(),
-      snapshot.schema_li().to_vec(),
-      snapshot.table_li().to_vec(),
-      snapshot.view_li().to_vec(),
-      snapshot.sequence_li().to_vec(),
-    );
-    source.enum_li = snapshot.enum_li().to_vec();
-    source.rebuild_scope_index();
-    source
+      Rc::from(snapshot.db_li()),
+      Rc::from(snapshot.schema_li()),
+      Rc::new(snapshot.table_li().to_vec()),
+      Rc::from(snapshot.view_li()),
+      Rc::from(snapshot.sequence_li()),
+      Rc::from(snapshot.enum_li()),
+    )
   }
 
-  /// Builds a source directly from catalog rows.
-  pub fn new(
+  /// Builds a source sharing pre-built immutable catalog slices (`GV8_14`).
+  pub fn from_shared(
     org_id: OrgId,
-    db_li: Vec<DatabaseMeta>,
-    schema_li: Vec<SchemaMeta>,
-    table_li: Vec<TableSnapshot>,
-    view_li: Vec<ViewMeta>,
-    sequence_li: Vec<SequenceMeta>,
+    db_li: Rc<[DatabaseMeta]>,
+    schema_li: Rc<[SchemaMeta]>,
+    table_li: Rc<Vec<TableSnapshot>>,
+    view_li: Rc<[ViewMeta]>,
+    sequence_li: Rc<[SequenceMeta]>,
+    enum_li: Rc<[EnumTypeMeta]>,
   ) -> Self {
     let mut source = Self {
       org_id,
@@ -143,7 +142,7 @@ impl SnapshotSource {
       table_li,
       view_li,
       sequence_li,
-      enum_li: Vec::new(),
+      enum_li,
       oid_index: HashMap::new(),
       name_index: HashMap::new(),
       table_index: HashMap::new(),
@@ -192,6 +191,26 @@ impl SnapshotSource {
     };
     source.rebuild_index();
     source
+  }
+
+  /// Builds a source directly from catalog rows.
+  pub fn new(
+    org_id: OrgId,
+    db_li: Vec<DatabaseMeta>,
+    schema_li: Vec<SchemaMeta>,
+    table_li: Vec<TableSnapshot>,
+    view_li: Vec<ViewMeta>,
+    sequence_li: Vec<SequenceMeta>,
+  ) -> Self {
+    Self::from_shared(
+      org_id,
+      Rc::from(db_li),
+      Rc::from(schema_li),
+      Rc::new(table_li),
+      Rc::from(view_li),
+      Rc::from(sequence_li),
+      Rc::default(),
+    )
   }
 
   /// Connected database used by the unscoped builders.

@@ -4,6 +4,13 @@ use anydb_spi_kv::KvStore;
 
 use super::*;
 
+/// Hard cap on distinct `LISTEN` subscriptions per session (`GV8_10`).
+const MAX_LISTEN_PER_SESSION: usize = 1024;
+/// Hard cap on queued unconsumed notifications per session.
+const MAX_PENDING_PER_SESSION: usize = 4096;
+/// Hard cap on total queued notification bytes per session.
+const MAX_PENDING_BYTES_PER_SESSION: usize = 4 * 1024 * 1024;
+
 impl<B: KvStore + Clone + 'static> Tier2State<B> {
   /// Creates empty Tier-2 state over one static backend.
   #[must_use]
@@ -27,7 +34,18 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
   /// Removing the entry drops its listener set and queued notifications, so a
   /// session that ends its connection leaves no fan-out state behind.
   pub fn drop_session(&self, session: u64) {
-    self.session_map.borrow_mut().remove(&session);
+    if let Some(removed) = self.session_map.borrow_mut().remove(&session) {
+      let mut index = self.listen_index.borrow_mut();
+      for (org, db, chan) in removed.listen {
+        let idx_key = (org, db, LocalHipStr::from(chan.as_ref()));
+        if let Some(set) = index.get_mut(&idx_key) {
+          set.remove(&session);
+          if set.is_empty() {
+            index.remove(&idx_key);
+          }
+        }
+      }
+    }
     // Trigger recursion guards live in a thread-local map keyed by session id,
     // so they must be released together with the Tier-2 session entry.
     super::trigger::forget_session(session);
@@ -44,6 +62,18 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
       .part_map
       .borrow_mut()
       .retain(|(tid, db, _), _| !(*tid == org_id && *db == db_id));
+    self
+      .listen_index
+      .borrow_mut()
+      .retain(|(tid, db, _), _| !(*tid == org_id && *db == db_id));
+    for state in self.session_map.borrow_mut().values_mut() {
+      state
+        .listen
+        .retain(|(tid, db, _)| !(*tid == org_id && *db == db_id));
+      state
+        .listen_set
+        .retain(|(tid, db, _)| !(*tid == org_id && *db == db_id));
+    }
   }
 
   /// Number of live sessions with Tier-2 state.
@@ -67,9 +97,22 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     Notification::validate_channel(channel).map_err(|err| err.to_string())?;
     let mut map = self.session_map.borrow_mut();
     let state = map.entry(session).or_default();
-    let key = (org, db, channel.into());
-    if !state.listen.contains(&key) {
+    let key: ListenKey = (org, db, channel.into());
+    if !state.listen_set.contains(&key) {
+      if state.listen_set.len() >= MAX_LISTEN_PER_SESSION {
+        return Err(format!(
+          "session exceeded maximum active LISTEN channel limit ({MAX_LISTEN_PER_SESSION})"
+        ));
+      }
+      state.listen_set.insert(key.clone());
       state.listen.push(key);
+      let idx_key = (org, db, LocalHipStr::from(channel));
+      self
+        .listen_index
+        .borrow_mut()
+        .entry(idx_key)
+        .or_default()
+        .insert(session);
     }
     Ok(())
   }
@@ -88,26 +131,45 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
   ) -> Result<(), String> {
     let mut map = self.session_map.borrow_mut();
     let state = map.entry(session).or_default();
+    let mut index = self.listen_index.borrow_mut();
     match channel {
       Some(channel) => {
         Notification::validate_channel(channel).map_err(|err| err.to_string())?;
-        state
-          .listen
-          .retain(|(listen_org, listen_db, listen_channel)| {
-            *listen_org != org || *listen_db != db || listen_channel.as_ref() != channel
-          });
+        let key: ListenKey = (org, db, channel.into());
+        if state.listen_set.remove(&key) {
+          state.listen.retain(|k| k != &key);
+          let idx_key = (org, db, LocalHipStr::from(channel));
+          if let Some(set) = index.get_mut(&idx_key) {
+            set.remove(&session);
+            if set.is_empty() {
+              index.remove(&idx_key);
+            }
+          }
+        }
       }
-      None => state
-        .listen
-        .retain(|(listen_org, listen_db, _)| *listen_org != org || *listen_db != db),
+      None => {
+        state.listen.retain(|(listen_org, listen_db, chan)| {
+          let drop = *listen_org == org && *listen_db == db;
+          if drop {
+            let idx_key = (org, db, LocalHipStr::from(chan.as_ref()));
+            if let Some(set) = index.get_mut(&idx_key) {
+              set.remove(&session);
+              if set.is_empty() {
+                index.remove(&idx_key);
+              }
+            }
+          }
+          !drop
+        });
+        state
+          .listen_set
+          .retain(|(listen_org, listen_db, _)| *listen_org != org || *listen_db != db);
+      }
     }
     Ok(())
   }
 
-  /// Fans committed notifications of `(org, db)` out to matching listeners.
-  ///
-  /// A session listening on the same channel name in a different org or
-  /// database never receives the row.
+  /// Fans committed notifications of `(org, db)` out to matching listeners via reverse index (`GV8_10`).
   pub fn deliver_from(
     &self,
     pid: u32,
@@ -118,25 +180,31 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     if notification_li.is_empty() {
       return;
     }
+    let index = self.listen_index.borrow();
     let mut map = self.session_map.borrow_mut();
-    for state in map.values_mut() {
-      for notification in notification_li {
-        if state
-          .listen
-          .iter()
-          .any(|(listen_org, listen_db, listen_channel)| {
-            *listen_org == org
-              && *listen_db == db
-              && listen_channel.as_ref() == notification.channel()
-          })
+    for notification in notification_li {
+      let idx_key = (org, db, LocalHipStr::from(notification.channel()));
+      let Some(subscriber_li) = index.get(&idx_key) else {
+        continue;
+      };
+      let msg_bytes = notification.channel().len() + notification.payload().len();
+      for &sid in subscriber_li {
+        let Some(state) = map.get_mut(&sid) else {
+          continue;
+        };
+        if state.pending.len() >= MAX_PENDING_PER_SESSION
+          || state.pending_bytes.saturating_add(msg_bytes) > MAX_PENDING_BYTES_PER_SESSION
         {
+          state.pending_overflow = true;
+        } else {
+          state.pending_bytes = state.pending_bytes.saturating_add(msg_bytes);
           state.pending.push((
             pid,
             LocalHipStr::from(notification.channel().to_owned()),
             LocalHipStr::from(notification.payload().to_owned()),
           ));
-          state.wake.notify_one();
         }
+        state.wake.notify_one();
       }
     }
   }
@@ -179,7 +247,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
       .map_or_else(|| Rc::new(Notify::new()), |state| Rc::clone(&state.wake))
   }
 
-  /// Drains the notifications queued for one session.
+  /// Drains the notifications queued for one session, resetting its byte budget.
   pub fn take_pending(
     &self,
     session: u64,
@@ -187,7 +255,18 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     let mut map = self.session_map.borrow_mut();
     map
       .get_mut(&session)
-      .map(|state| take(&mut state.pending))
+      .map(|state| {
+        state.pending_bytes = 0;
+        take(&mut state.pending)
+      })
       .unwrap_or_default()
+  }
+
+  /// Returns and clears whether `session` overflowed its pending notification queue budget.
+  pub fn take_pending_overflow(&self, session: u64) -> bool {
+    let mut map = self.session_map.borrow_mut();
+    map
+      .get_mut(&session)
+      .is_some_and(|state| take(&mut state.pending_overflow))
   }
 }

@@ -1,5 +1,7 @@
 //! Trigger host adapter and row bridge helpers.
 
+use core::fmt::Write as _;
+
 use anydb_rel_sys::{TRIGGER_ERROR_SCHEMA, TriggerErrorRecord};
 use anydb_spi_rel::{RelKey, RelRow, RelTable, RowBuilder, RowKeyAad, ShardKey};
 use anydb_spi_tenant::{
@@ -14,16 +16,6 @@ use crate::sql::cold_boxed;
 
 /// Tenant event error code for loop depth exceeded (matching `tenant/core`).
 const ERR_LOOP_DEPTH_EXCEEDED: u16 = 1001;
-
-/// Extracts the host failure from one trigger-runner failure.
-pub(crate) fn trigger_host_error(err: TriggerError<Tier2Error>) -> Tier2Error {
-  match err {
-    TriggerError::Host(err) => err,
-    // The trigger engine already classifies its faults, so the SQLSTATE of a
-    // recursion or cancellation failure must reach the client unchanged.
-    TriggerError::Engine(err) => Tier2Error::sql(err.sqlstate(), err.to_string()),
-  }
-}
 
 /// Host bridging trigger dispatch to compiled PL/pgSQL functions and SQL execution.
 pub(crate) struct TriggerHostImpl<'a, B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> {
@@ -145,16 +137,39 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> Drop for Invoker
 }
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> TriggerHostImpl<'_, B, P> {
-  /// Builds the read-only `TG_*` context of one trigger invocation.
-  fn trigger_ctx(&self, trigger: &TriggerMeta, event: Event) -> TriggerCtx {
-    let schema = self
+  fn table_schema_name(&self) -> String {
+    self
       .host
       .engine
       .catalog
       .dir
       .borrow()
       .schema_by_id(self.meta.org_id, self.meta.db_id, self.meta.schema_id)
-      .map_or_else(String::new, |entry| entry.name.to_string());
+      .map_or_else(String::new, |entry| entry.name.as_str().to_owned())
+  }
+
+  fn put_trigger_row(
+    &mut self,
+    table: &KvRelTable,
+    shard: &ShardKey,
+    key: &[u8],
+    val: &[u8],
+  ) -> Result<(), Tier2Error> {
+    let mut txn = self.host.txn.lease().map_err(Tier2Error::display)?;
+    txn.put(key, val).map_err(Tier2Error::display)?;
+    txn
+      .note_rel_write(
+        table.meta().is_colocated(),
+        shard.as_slice(),
+        table.meta().table_id,
+        key,
+      )
+      .map_err(Tier2Error::display)
+  }
+
+  /// Builds the read-only `TG_*` context of one trigger invocation.
+  fn trigger_ctx(&self, trigger: &TriggerMeta, event: Event) -> TriggerCtx {
+    let schema = self.table_schema_name();
     let when = match trigger.timing {
       Timing::Before => "BEFORE",
       Timing::After => "AFTER",
@@ -198,14 +213,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> TriggerHostImpl<
     let path = parse_invoke_path(&trigger.arg_li)
       .map_err(|err| Tier2Error::sql(err.sqlstate(), err.to_string()))?;
     let (target_module, target_sub_path) = split_invoke_target(&path);
-    let schema = self
-      .host
-      .engine
-      .catalog
-      .dir
-      .borrow()
-      .schema_by_id(self.meta.org_id, self.meta.db_id, self.meta.schema_id)
-      .map_or_else(String::new, |entry| entry.name.to_string());
+    let schema = self.table_schema_name();
     let source_path = format!("pg/{schema}/{}", self.meta.name.as_str());
     let event_kind = event_keyword(event).to_ascii_lowercase();
     let payload = encode_invoke_payload(self.meta, trigger, event, &schema, old, new)?;
@@ -218,7 +226,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> TriggerHostImpl<
       .tso
       .tso()
       .await
-      .map_err(|err| Tier2Error::message(err.to_string()))?;
+      .map_err(Tier2Error::display)?;
     let ts_ms = u64::try_from((self.host.stmt_now_micro / 1_000).max(0)).unwrap_or(0);
     let tenant_id = self.meta.org_id.get();
     let ctx: SpiTriggerCtx = self.host.after_trigger.borrow().trigger_ctx();
@@ -250,31 +258,13 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> TriggerHostImpl<
       let shard = key_parts.shard_key();
       let key = table
         .row_key(&shard, &key_parts.to_handle())
-        .map_err(|err| Tier2Error::message(err.to_string()))?
+        .map_err(Tier2Error::display)?
         .into_vec();
       let mut val = Vec::new();
       let mut builder =
         RowBuilder::new_with_aad(&mut val, RowKeyAad::new(KeyspaceId::default(), &key));
-      rec
-        .encode(&mut builder)
-        .map_err(|err| Tier2Error::message(err.to_string()))?;
-      let mut txn = self
-        .host
-        .txn
-        .lease()
-        .map_err(|err| Tier2Error::message(err.to_string()))?;
-      txn
-        .put(&key, &val)
-        .map_err(|err| Tier2Error::message(err.to_string()))?;
-      txn
-        .note_rel_write(
-          table.meta().is_colocated(),
-          shard.as_slice(),
-          table.meta().table_id,
-          &key,
-        )
-        .map_err(|err| Tier2Error::message(err.to_string()))?;
-      drop(txn);
+      rec.encode(&mut builder).map_err(Tier2Error::display)?;
+      self.put_trigger_row(&table, &shard, &key, &val)?;
       return Ok(());
     };
     let origin =
@@ -326,33 +316,19 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> TriggerHostImpl<
     }
     .with_envelope(&envelope);
     let table = KvRelTable::new(OUTBOX_SCHEMA.to_table_meta());
-    let (key, val) = encode_outbox_row_with(&table, origin, &entry)
-      .map_err(|err| Tier2Error::message(err.to_string()))?;
+    let (key, val) = encode_outbox_row_with(&table, origin, &entry).map_err(Tier2Error::display)?;
     let shard = ShardKey::from_u64(origin.get());
-    let mut txn = self
-      .host
-      .txn
-      .lease()
-      .map_err(|err| Tier2Error::message(err.to_string()))?;
-    txn
-      .put(&key, &val)
-      .map_err(|err| Tier2Error::message(err.to_string()))?;
-    txn
-      .note_rel_write(
-        table.meta().is_colocated(),
-        shard.as_slice(),
-        table.meta().table_id,
-        &key,
-      )
-      .map_err(|err| Tier2Error::message(err.to_string()))?;
-    drop(txn);
+    self.put_trigger_row(&table, &shard, &key, &val)?;
     self.fired = self.fired.saturating_add(1);
     Ok(())
   }
 
-  /// Resolves one trigger's compiled function by its registered name.
-  fn find_func(&mut self, trigger: &TriggerMeta) -> Result<(String, CompiledFunction), Tier2Error> {
-    find_trigger_func(
+  /// Resolves and validates one compiled trigger function.
+  fn find_trigger_routine(
+    &mut self,
+    trigger: &TriggerMeta,
+  ) -> Result<(String, CompiledFunction), Tier2Error> {
+    let (sig_text, func) = find_trigger_func(
       self.state,
       self.meta.org_id,
       self.meta.db_id,
@@ -363,7 +339,14 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> TriggerHostImpl<
         "trigger function \"{}\" does not exist",
         trigger.function
       ))
-    })
+    })?;
+    if func.ret != RetKind::Trigger {
+      return Err(Tier2Error::sql(
+        "42P17",
+        format!("function \"{}\" must return type trigger", trigger.function),
+      ));
+    }
+    Ok((sig_text, func))
   }
 }
 
@@ -411,13 +394,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> TriggerHost
         .await?;
       return Ok(None);
     }
-    let (sig_text, func) = self.find_func(trigger)?;
-    if func.ret != RetKind::Trigger {
-      return Err(Tier2Error::sql(
-        "42P17",
-        format!("function \"{}\" must return type trigger", trigger.function),
-      ));
-    }
+    let (sig_text, func) = self.find_trigger_routine(trigger)?;
     let ctx = self.trigger_ctx(trigger, event);
     let cfg = CallCfg {
       top_level: false,
@@ -472,13 +449,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> TriggerHost
       self.stage_anydb_invoke(trigger, event, None, None).await?;
       return Ok(());
     }
-    let (sig_text, func) = self.find_func(trigger)?;
-    if func.ret != RetKind::Trigger {
-      return Err(Tier2Error::sql(
-        "42P17",
-        format!("function \"{}\" must return type trigger", trigger.function),
-      ));
-    }
+    let (sig_text, func) = self.find_trigger_routine(trigger)?;
     let ctx = self.trigger_ctx(trigger, event);
     let cfg = CallCfg {
       top_level: false,
@@ -518,9 +489,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> TriggerHost
 
 /// Encodes a compact JSON primary-key locator for oversized `anydb.invoke()` payloads.
 fn encode_pk_locator(meta: &TableMeta, row: Option<&RowImage>) -> Result<Vec<u8>, Tier2Error> {
-  let pk_col_li = meta
-    .pk_col_li()
-    .map_err(|err| Tier2Error::message(err.to_string()))?;
+  let pk_col_li = meta.pk_col_li().map_err(Tier2Error::display)?;
   let mut out = String::with_capacity(64);
   let (Some(pk_li), Some(img)) = (pk_col_li, row) else {
     out.push_str("{\"pk\":null}");
@@ -544,7 +513,7 @@ fn encode_pk_locator(meta: &TableMeta, row: Option<&RowImage>) -> Result<Vec<u8>
     write_escaped_json_str(col.name.as_str(), &mut out);
     out.push(':');
     let datum = img.val_li.get(ord).unwrap_or(&OwnedDatum::Null);
-    push_datum_json(&mut out, datum);
+    push_datum_json(&mut out, datum)?;
   }
   out.push_str("}}");
   Ok(out.into_bytes())
@@ -604,11 +573,20 @@ fn push_row_json(
   Ok(())
 }
 
-fn datum_pg_text(datum: &OwnedDatum) -> Result<String, Tier2Error> {
+fn push_datum_pg_text(
+  out: &mut String,
+  datum: &OwnedDatum,
+  escaped: bool,
+) -> Result<(), Tier2Error> {
   let mut raw = Vec::new();
-  anydb_pg_proto::encode_datum_text(datum.as_datum(), &mut raw)
-    .map_err(|err| Tier2Error::message(err.to_string()))?;
-  Ok(String::from_utf8_lossy(&raw).into_owned())
+  anydb_pg_proto::encode_datum_text(datum.as_datum(), &mut raw).map_err(Tier2Error::display)?;
+  let text = String::from_utf8_lossy(&raw);
+  if escaped {
+    write_escaped_json_str(&text, out);
+  } else {
+    out.push_str(&text);
+  }
+  Ok(())
 }
 
 fn push_datum_json(out: &mut String, datum: &OwnedDatum) -> Result<(), Tier2Error> {
@@ -626,23 +604,23 @@ fn push_datum_json(out: &mut String, datum: &OwnedDatum) -> Result<(), Tier2Erro
     | OwnedDatum::Int128(_)
     | OwnedDatum::Uint128(_)
     | OwnedDatum::Oid(_)
-    | OwnedDatum::Jsonb(_) => out.push_str(&datum_pg_text(datum)?),
+    | OwnedDatum::Jsonb(_) => push_datum_pg_text(out, datum, false)?,
     OwnedDatum::Float4(v) => {
-      out.push_str(
-        &v.is_finite()
-          .then(|| v.to_string())
-          .unwrap_or_else(|| String::from("null")),
-      );
+      if v.is_finite() {
+        write!(out, "{v}").map_err(Tier2Error::display)?;
+      } else {
+        out.push_str("null");
+      }
     }
     OwnedDatum::Float8(v) => {
-      out.push_str(
-        &v.is_finite()
-          .then(|| v.to_string())
-          .unwrap_or_else(|| String::from("null")),
-      );
+      if v.is_finite() {
+        write!(out, "{v}").map_err(Tier2Error::display)?;
+      } else {
+        out.push_str("null");
+      }
     }
     OwnedDatum::Text(s) => write_escaped_json_str(s.as_str(), out),
-    other => write_escaped_json_str(&datum_pg_text(other)?, out),
+    other => push_datum_pg_text(out, other, true)?,
   }
   Ok(())
 }

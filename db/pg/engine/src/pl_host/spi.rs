@@ -296,9 +296,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SpiCache<B, P> {
     let mut plugin_row_li = Vec::with_capacity(row_li.len());
     for (row_idx, value_li) in row_li.into_iter().enumerate() {
       tick(&self.checkpoint, row_idx)?;
-      plugin_row_li.push(PluginSqlRow {
-        value_li: value_li.into_iter().map(base_to_spi_datum).collect(),
-      });
+      let spi_li = value_li
+        .into_iter()
+        .map(base_to_spi_datum)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|msg| plugin_err("22000", msg))?;
+      plugin_row_li.push(PluginSqlRow { value_li: spi_li });
     }
     Ok(PluginSqlResult {
       col_name_li: col_name_li

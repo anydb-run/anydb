@@ -145,24 +145,12 @@ impl<'a> Parser<'a> {
     self.bump()?;
     let name = self.parse_name_any()?;
     self.eat_word(word::WITH)?;
-    let mut option_li: SmallVec<[NodeId; 8]> = SmallVec::new();
-    let mut owner = None;
-    while !self.at_stmt_end() {
-      if self.is_kw(word::OWNER) && self.peek_is_word(word::TO)? {
-        self.bump()?;
-        self.bump()?;
-        owner = Some(self.parse_name_any()?);
-      } else if matches!(self.tag(), Tag::Ident | Tag::Keyword) {
-        let ident = self.parse_ident_any()?;
-        option_li.push(self.arena.push_ident(ident));
-      } else {
-        self.bump()?;
-      }
-    }
+    let (option_li, owner, opts) = self.parse_database_options(true)?;
     Ok(DatabaseDef {
       name,
-      option_li: self.arena.push_list(option_li),
+      option_li,
       owner,
+      opts,
       span: self.span_from(start),
     })
   }

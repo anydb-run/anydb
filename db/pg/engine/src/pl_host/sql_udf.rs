@@ -647,7 +647,12 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
             out.clear();
             out.reserve_rows(rows.len(), rows.first().map_or(0, Vec::len));
             for row in rows {
-              out.push_row_iter(row.into_iter().map(base_to_spi_datum))?;
+              let spi_row = row
+                .into_iter()
+                .map(base_to_spi_datum)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|msg| plugin_err("22000", msg))?;
+              out.push_row_iter(spi_row)?;
             }
             Ok(())
           }),
@@ -669,7 +674,12 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
             out.clear();
             out.reserve_rows(rows.len(), rows.first().map_or(0, Vec::len));
             for row in rows {
-              out.push_row_iter(row.into_iter().map(base_to_spi_datum))?;
+              let spi_row = row
+                .into_iter()
+                .map(base_to_spi_datum)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|msg| plugin_err("22000", msg))?;
+              out.push_row_iter(spi_row)?;
             }
             Ok(())
           }),
@@ -690,7 +700,7 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
           Rc::new(move |arg_li, _ctx| {
             let base_args: Vec<_> = arg_li.iter().copied().map(spi_datum_to_base).collect();
             let out = cell.eval_scalar(&runtime_key, &base_args)?;
-            Ok(base_to_spi_datum(out))
+            base_to_spi_datum(out).map_err(|msg| plugin_err("22000", msg))
           }),
         )
         .with_strict(routine.strict)
@@ -706,7 +716,7 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
             let cell = upgrade_udf(&slot)?;
             let base_args: Vec<_> = arg_li.iter().copied().map(spi_datum_to_base).collect();
             let out = cell.eval_scalar(&runtime_key, &base_args)?;
-            Ok(base_to_spi_datum(out))
+            base_to_spi_datum(out).map_err(|msg| plugin_err("22000", msg))
           }),
         )
         .with_strict(routine.strict)

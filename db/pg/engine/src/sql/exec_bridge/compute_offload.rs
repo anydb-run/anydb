@@ -350,7 +350,12 @@ impl<
         }
       }
     };
-    let owned: Vec<SpiOwnedDatum> = arg_li.iter().cloned().map(base_to_spi_datum).collect();
+    let owned: Vec<SpiOwnedDatum> = arg_li
+      .iter()
+      .cloned()
+      .map(base_to_spi_datum)
+      .collect::<Result<_, _>>()
+      .map_err(ExecError::Invalid)?;
     let guc_li = self.compute_guc_snapshot(scope);
     let aborted = self.abort.is_aborted();
     let node_cfg = self.node_plugin_cfg;

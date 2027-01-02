@@ -128,36 +128,15 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     );
     let txn_handle_end = txn_handle.clone();
     let lock_wait_ms = self.effective_timeout().lock_ms;
-    let snap_init = async {
-      let mut guard = txn_handle.lease().map_err(store_error_diag)?;
-      guard.set_budget(budget);
-      guard.set_lock_wait_ms(lock_wait_ms);
-      if fence_armed {
-        for fence in &fence_li {
-          if fence.table_id.get() > TableId::STATIC_MAX {
-            guard.set_schema_fence(*fence);
-          }
-        }
-      }
-      // One statement reads one snapshot. A freshly opened transaction or
-      // autocommit statement reuses the timestamp just opened, while a later
-      // statement in an explicit transaction refreshes to the latest commit.
-      if explicit && !fresh_txn {
-        guard
-          .begin_stmt_snapshot()
-          .await
-          .map_err(store_error_diag)?;
-      } else {
-        guard
-          .pin_autocommit_snapshot()
-          .await
-          .map_err(store_error_diag)?;
-      }
-      Ok((
-        guard.overlay().is_none_or(|overlay| overlay.is_empty()),
-        guard.stmt_read_ts(),
-      ))
-    }
+    let snap_init = pin_slow_snapshot(
+      &txn_handle,
+      &fence_li,
+      fence_armed,
+      explicit,
+      fresh_txn,
+      budget,
+      lock_wait_ms,
+    )
     .await;
     let (overlay_empty, stmt_read_ts) = match snap_init {
       Ok(pair) => pair,
@@ -440,154 +419,30 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     };
 
     match outcome {
-      Ok((mut row_li, row_cnt, tag, auto_id_fetch_cnt, explain_text, copy_out, copy_in)) => {
-        // A `COPY` statement keeps its transaction open until its stream is
-        // drained, so every frame reads one statement snapshot.
-        let streaming_copy = copy_out.is_some() || copy_in.is_some();
-        if !explicit {
-          // `SET LOCAL` / `set_config(..., true)` is scoped to the statement
-          // transaction, which ends here, so it must not leak into the
-          // session. Session-level writes are applied before the commit so a
-          // failing role switch aborts the transaction instead of leaving
-          // its data committed with a half-applied GUC set.
-          guc_write_li.retain(|write| !write.is_local);
-          if let Err(err) = self.apply_guc_write_li(guc_write_li, budget).await {
-            if let Err(cleanup_err) = pinned(|| self.reset_txn_after_abort(budget, false)).await {
-              log::debug!("cleanup after GUC apply failure reported: {cleanup_err:?}");
-            }
-            return Err(err);
-          }
-          if !streaming_copy {
-            pinned(|| {
-              self.finish_autocommit_txn(txn::control::AutocommitFinishReq {
-                budget,
-                abort,
-                fence_li: &fence_li,
-                fence_armed,
-                fast_committed: fast_committed.get(),
-                clear_cursors: false,
-              })
-            })
-            .await?;
-          }
-        } else {
-          // A standalone implicit extended-query point update commits in place;
-          // drop the completed handle so `Sync` does not commit it again.
-          if fast_committed.get() {
-            self.txn.shared = None;
-          }
-          self.apply_guc_write_li(guc_write_li, budget).await?;
-        }
-        self.env.metric.record_request();
-        self.env.metric.record_auto_id(auto_id_fetch_cnt);
-        self.usage.auto_id_fetch_cnt = self
-          .usage
-          .auto_id_fetch_cnt
-          .saturating_add(auto_id_fetch_cnt);
-        if let Some(copy) = copy_out {
-          self.output.out_flat_buf = flat_buf;
-          self.output.out_flat_span_li = flat_span_li;
-          self.output.col_fmt_li = flat_fmt_li;
-          self.output.copy_out_stream = Some(copy.stream);
-          self.output.out_copy = Some(copy.payload);
-          self.output.out_tag = tag;
-          diag::check_deadline(budget)?;
-          return Ok(());
-        }
-        if let Some(copy) = copy_in {
-          self.output.out_flat_buf = flat_buf;
-          self.output.out_flat_span_li = flat_span_li;
-          self.output.col_fmt_li = flat_fmt_li;
-          self.output.copy_in_state = Some(CopyInState {
-            decoder: copy_stream::CopyInDecoder::new(
-              copy.col_ty_li.clone(),
-              self.engine.runtime.work_mem,
-              stream_owns_txn,
-            ),
-            payload: copy.clone(),
-          });
-          self.output.out_copy_in = Some(copy);
-          diag::check_deadline(budget)?;
-          return Ok(());
-        }
-        if let Some(text) = explain_text {
-          // `FORMAT JSON` / `FORMAT XML` return the whole document in one
-          // row; the default text format returns one row per output line.
-          let document = text.trim_start();
-          let single =
-            document.starts_with('[') || document.starts_with('{') || document.starts_with('<');
-          let ty = if document.starts_with('[') || document.starts_with('{') {
-            SqlType::Json
-          } else {
-            SqlType::Text
-          };
-          self.output.out_flat_buf = flat_buf;
-          self.output.out_flat_span_li = flat_span_li;
-          self.output.col_fmt_li = flat_fmt_li;
-          if single {
-            self.set_single_column_flat("QUERY PLAN", ty, [text.as_str()])?;
-          } else {
-            self.set_single_column_flat("QUERY PLAN", ty, text.lines())?;
-          }
-          self.output.out_tag = String::from("EXPLAIN");
-          return Ok(());
-        }
-        if stmt_kind == StmtKind::Copy {
-          self.output.col_name_li = Some(Rc::new(vec![String::from("COPY")]));
-          self.output.col_ty_li = Some(Rc::new(vec![SqlType::Text]));
-          self.output.col_tymod_li = Some(Rc::new(vec![-1]));
-          self.output.col_fmt_li = vec![FormatCode::Text];
-          self.output.out_flat_buf = flat_buf;
-          self.output.out_flat_span_li = flat_span_li;
-          self.output.out_flat_buf.clear();
-          self.output.out_flat_span_li.clear();
-          self.output.out_flat_row_cnt = 0;
-          self.output.out_flat_col_cnt = 1;
-          for row in row_li.drain(..) {
-            let cell = row.first().and_then(datum_text);
-            output::push_flat_text_cell(
-              &mut self.output.out_flat_buf,
-              &mut self.output.out_flat_span_li,
-              cell.as_deref(),
-            )?;
-            self.output.out_flat_row_cnt += 1;
-          }
-        } else if flat_encoded.get() {
-          self.output.col_name_li = Some(name_li);
-          self.output.out_flat_buf = flat_buf;
-          self.output.out_flat_span_li = flat_span_li;
-          self.output.out_flat_row_cnt = row_cnt;
-          self.output.out_flat_col_cnt = col_ty_li.len();
-          self.output.col_ty_li = Some(col_ty_li);
-          self.output.col_tymod_li = Some(col_tymod_li);
-          self.output.col_fmt_li = flat_fmt_li;
-        } else if !col_ty_li.is_empty() {
-          self.output.out_flat_buf = flat_buf;
-          self.output.out_flat_span_li = flat_span_li;
-          self.output.col_fmt_li = flat_fmt_li;
-          self.encode_flat_row_li(&mut row_li, name_li, col_ty_li, col_tymod_li, result_fmt_li)?;
-          diag::check_deadline(budget)?;
-        } else {
-          self.output.out_flat_buf = flat_buf;
-          self.output.out_flat_span_li = flat_span_li;
-          self.output.col_fmt_li = flat_fmt_li;
-          self.clear_flat_rows();
-          self.output.col_tymod_li = None;
-          self.output.col_fmt_li.clear();
-        }
-        self.output.out_tag = match stmt_kind {
-          StmtKind::Select => command_tag("SELECT", row_cnt),
-          StmtKind::Insert => command_tag("INSERT 0", row_cnt),
-          StmtKind::Update => command_tag("UPDATE", row_cnt),
-          StmtKind::Delete => command_tag("DELETE", row_cnt),
-          StmtKind::Merge => command_tag("MERGE", row_cnt),
-          _ => tag,
-        };
-        if let Some(limit) = max_row {
-          self.apply_portal_limit(limit);
-        }
-        diag::check_deadline(budget)?;
-        Ok(())
+      Ok(res) => {
+        self
+          .finish_slow_outcome(SlowOutcomeFinishReq {
+            res,
+            explicit,
+            stream_owns_txn,
+            stmt_kind,
+            budget,
+            abort,
+            fence_li: &fence_li,
+            fence_armed,
+            fast_committed: fast_committed.get(),
+            flat_encoded: flat_encoded.get(),
+            max_row,
+            guc_write_li,
+            flat_buf,
+            flat_span_li,
+            flat_fmt_li,
+            name_li,
+            col_ty_li,
+            col_tymod_li,
+            result_fmt_li,
+          })
+          .await
       }
       Err(diag) => {
         flat_buf.clear();
@@ -607,6 +462,237 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       }
     }
   }
+
+  async fn finish_slow_outcome(&mut self, req: SlowOutcomeFinishReq<'_>) -> PgResult<()> {
+    let (mut row_li, row_cnt, tag, auto_id_fetch_cnt, explain_text, copy_out, copy_in) = req.res;
+    let streaming_copy = copy_out.is_some() || copy_in.is_some();
+    if !req.explicit {
+      // `SET LOCAL` / `set_config(..., true)` is scoped to the statement
+      // transaction, which ends here, so it must not leak into the
+      // session. Session-level writes are applied before the commit so a
+      // failing role switch aborts the transaction instead of leaving
+      // its data committed with a half-applied GUC set.
+      let mut guc_write_li = req.guc_write_li;
+      guc_write_li.retain(|write| !write.is_local);
+      if let Err(err) = self.apply_guc_write_li(guc_write_li, req.budget).await {
+        if let Err(cleanup_err) = pinned(|| self.reset_txn_after_abort(req.budget, false)).await {
+          log::debug!("cleanup after GUC apply failure reported: {cleanup_err:?}");
+        }
+        return Err(err);
+      }
+      if !streaming_copy {
+        pinned(|| {
+          self.finish_autocommit_txn(txn::control::AutocommitFinishReq {
+            budget: req.budget,
+            abort: req.abort,
+            fence_li: req.fence_li,
+            fence_armed: req.fence_armed,
+            fast_committed: req.fast_committed,
+            clear_cursors: false,
+          })
+        })
+        .await?;
+      }
+    } else {
+      // A standalone implicit extended-query point update commits in place;
+      // drop the completed handle so `Sync` does not commit it again.
+      if req.fast_committed {
+        self.txn.shared = None;
+      }
+      self
+        .apply_guc_write_li(req.guc_write_li, req.budget)
+        .await?;
+    }
+    self.env.metric.record_request();
+    self.env.metric.record_auto_id(auto_id_fetch_cnt);
+    self.usage.auto_id_fetch_cnt = self
+      .usage
+      .auto_id_fetch_cnt
+      .saturating_add(auto_id_fetch_cnt);
+    if let Some(copy) = copy_out {
+      self.output.out_flat_buf = req.flat_buf;
+      self.output.out_flat_span_li = req.flat_span_li;
+      self.output.col_fmt_li = req.flat_fmt_li;
+      self.output.copy_out_stream = Some(copy.stream);
+      self.output.out_copy = Some(copy.payload);
+      self.output.out_tag = tag;
+      diag::check_deadline(req.budget)?;
+      return Ok(());
+    }
+    if let Some(copy) = copy_in {
+      self.output.out_flat_buf = req.flat_buf;
+      self.output.out_flat_span_li = req.flat_span_li;
+      self.output.col_fmt_li = req.flat_fmt_li;
+      self.output.copy_in_state = Some(CopyInState {
+        decoder: copy_stream::CopyInDecoder::new(
+          copy.col_ty_li.clone(),
+          self.engine.runtime.work_mem,
+          req.stream_owns_txn,
+        ),
+        payload: copy.clone(),
+      });
+      self.output.out_copy_in = Some(copy);
+      diag::check_deadline(req.budget)?;
+      return Ok(());
+    }
+    if let Some(text) = explain_text {
+      // `FORMAT JSON` / `FORMAT XML` return the whole document in one
+      // row; the default text format returns one row per output line.
+      let document = text.trim_start();
+      let single =
+        document.starts_with('[') || document.starts_with('{') || document.starts_with('<');
+      let ty = if document.starts_with('[') || document.starts_with('{') {
+        SqlType::Json
+      } else {
+        SqlType::Text
+      };
+      self.output.out_flat_buf = req.flat_buf;
+      self.output.out_flat_span_li = req.flat_span_li;
+      self.output.col_fmt_li = req.flat_fmt_li;
+      if single {
+        self.set_single_column_flat("QUERY PLAN", ty, [text.as_str()])?;
+      } else {
+        self.set_single_column_flat("QUERY PLAN", ty, text.lines())?;
+      }
+      self.output.out_tag = String::from("EXPLAIN");
+      return Ok(());
+    }
+    let mut flat_buf = req.flat_buf;
+    let mut flat_span_li = req.flat_span_li;
+    if req.stmt_kind == StmtKind::Copy {
+      self.output.col_name_li = Some(Rc::new(vec![String::from("COPY")]));
+      self.output.col_ty_li = Some(Rc::new(vec![SqlType::Text]));
+      self.output.col_tymod_li = Some(Rc::new(vec![-1]));
+      self.output.col_fmt_li = vec![FormatCode::Text];
+      flat_buf.clear();
+      flat_span_li.clear();
+      self.output.out_flat_buf = flat_buf;
+      self.output.out_flat_span_li = flat_span_li;
+      self.output.out_flat_row_cnt = 0;
+      self.output.out_flat_col_cnt = 1;
+      for row in row_li.drain(..) {
+        let cell = row.first().and_then(datum_text);
+        output::push_flat_text_cell(
+          &mut self.output.out_flat_buf,
+          &mut self.output.out_flat_span_li,
+          cell.as_deref(),
+        )?;
+        self.output.out_flat_row_cnt += 1;
+      }
+    } else if req.flat_encoded {
+      self.output.col_name_li = Some(req.name_li);
+      self.output.out_flat_buf = flat_buf;
+      self.output.out_flat_span_li = flat_span_li;
+      self.output.out_flat_row_cnt = row_cnt;
+      self.output.out_flat_col_cnt = req.col_ty_li.len();
+      self.output.col_ty_li = Some(req.col_ty_li);
+      self.output.col_tymod_li = Some(req.col_tymod_li);
+      self.output.col_fmt_li = req.flat_fmt_li;
+    } else if !req.col_ty_li.is_empty() {
+      self.output.out_flat_buf = flat_buf;
+      self.output.out_flat_span_li = flat_span_li;
+      self.output.col_fmt_li = req.flat_fmt_li;
+      self.encode_flat_row_li(
+        &mut row_li,
+        req.name_li,
+        req.col_ty_li,
+        req.col_tymod_li,
+        req.result_fmt_li,
+      )?;
+      diag::check_deadline(req.budget)?;
+    } else {
+      self.output.out_flat_buf = flat_buf;
+      self.output.out_flat_span_li = flat_span_li;
+      self.output.col_fmt_li = req.flat_fmt_li;
+      self.clear_flat_rows();
+      self.output.col_tymod_li = None;
+      self.output.col_fmt_li.clear();
+    }
+    self.output.out_tag = match req.stmt_kind {
+      StmtKind::Select => command_tag("SELECT", row_cnt),
+      StmtKind::Insert => command_tag("INSERT 0", row_cnt),
+      StmtKind::Update => command_tag("UPDATE", row_cnt),
+      StmtKind::Delete => command_tag("DELETE", row_cnt),
+      StmtKind::Merge => command_tag("MERGE", row_cnt),
+      _ => tag,
+    };
+    if let Some(limit) = req.max_row {
+      self.apply_portal_limit(limit);
+    }
+    diag::check_deadline(req.budget)?;
+    Ok(())
+  }
+}
+
+type SlowOutcomeTuple = (
+  Vec<Vec<OwnedDatum>>,
+  usize,
+  String,
+  u64,
+  Option<String>,
+  Option<exec_bridge::CopyOutPlan>,
+  Option<exec_bridge::CopyInPlan>,
+);
+
+struct SlowOutcomeFinishReq<'a> {
+  res: SlowOutcomeTuple,
+  explicit: bool,
+  stream_owns_txn: bool,
+  stmt_kind: StmtKind,
+  budget: TimeoutBudget,
+  abort: &'a AbortToken,
+  fence_li: &'a [SchemaFence],
+  fence_armed: bool,
+  fast_committed: bool,
+  flat_encoded: bool,
+  max_row: Option<usize>,
+  guc_write_li: Vec<GucWrite>,
+  flat_buf: Vec<u8>,
+  flat_span_li: Vec<output::FlatCellSpan>,
+  flat_fmt_li: Vec<FormatCode>,
+  name_li: Rc<Vec<String>>,
+  col_ty_li: Rc<Vec<SqlType>>,
+  col_tymod_li: Rc<Vec<i32>>,
+  result_fmt_li: &'a [FormatCode],
+}
+
+async fn pin_slow_snapshot<B: KvStore + Clone + 'static>(
+  txn_handle: &anydb_store::SqlTxnLeaseHandle<B>,
+  fence_li: &[SchemaFence],
+  fence_armed: bool,
+  explicit: bool,
+  fresh_txn: bool,
+  budget: TimeoutBudget,
+  lock_wait_ms: u64,
+) -> PgResult<(bool, i64)> {
+  let mut guard = txn_handle.lease().map_err(store_error_diag)?;
+  guard.set_budget(budget);
+  guard.set_lock_wait_ms(lock_wait_ms);
+  if fence_armed {
+    for fence in fence_li {
+      if fence.table_id.get() > TableId::STATIC_MAX {
+        guard.set_schema_fence(*fence);
+      }
+    }
+  }
+  // One statement reads one snapshot. A freshly opened transaction or
+  // autocommit statement reuses the timestamp just opened, while a later
+  // statement in an explicit transaction refreshes to the latest commit.
+  if explicit && !fresh_txn {
+    guard
+      .begin_stmt_snapshot()
+      .await
+      .map_err(store_error_diag)?;
+  } else {
+    guard
+      .pin_autocommit_snapshot()
+      .await
+      .map_err(store_error_diag)?;
+  }
+  Ok((
+    guard.overlay().is_none_or(|overlay| overlay.is_empty()),
+    guard.stmt_read_ts(),
+  ))
 }
 
 type OutputCols = (Rc<Vec<String>>, Rc<Vec<SqlType>>, Rc<Vec<i32>>);

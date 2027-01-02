@@ -187,7 +187,7 @@ impl AfterTriggerState {
         frame.spill = spill;
       }
     }
-    res.map_err(trigger_host_error)
+    res.map_err(Tier2Error::from)
   }
 
   /// Whether `trigger` on `(schema_id, table_id)` is currently deferred under `SET CONSTRAINTS` modes.
@@ -350,7 +350,7 @@ impl AfterTriggerState {
         guard.deferred_fired.push(false);
       }
     }
-    res.map_err(trigger_host_error)
+    res.map_err(Tier2Error::from)
   }
 
   /// Truncates only the deferred queue entries appended since `mark` (`GV7_84`).
@@ -386,7 +386,7 @@ impl AfterTriggerState {
       guard.deferred_queue = queue;
       guard.deferred_spill = spill;
     }
-    res.map_err(trigger_host_error)
+    res.map_err(Tier2Error::from)
   }
 
   /// Truncates deferred events and restores `SET CONSTRAINTS` modes back to
@@ -636,7 +636,7 @@ impl AfterTriggerState {
       guard.deferred_queue = queue;
       guard.deferred_spill = spill;
     }
-    res.map_err(trigger_host_error)
+    res.map_err(Tier2Error::from)
   }
 
   pub(crate) async fn reclaim_if_all_fired(state: &Rc<RefCell<Self>>) {

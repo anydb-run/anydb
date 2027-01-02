@@ -618,9 +618,13 @@ impl<V> TableScopedMap<V> {
 /// catalog cell rather than a dozen independently borrowed fields. The maps
 /// keep their own interior cells, so two disjoint maps remain borrowable at
 /// the same time and a long-running write never blocks notification state.
+/// Listener sets and pending deliveries, keyed by session identifier.
 pub struct Tier2Catalog<B: KvStore> {
   /// Listener sets and pending deliveries, keyed by session identifier.
   pub(crate) session_map: RefCell<HashMap<u64, SessionTier2>>,
+  /// Reverse index `(org, db, channel) -> subscribed session IDs` (`GV8_10`).
+  pub(crate) listen_index:
+    RefCell<HashMap<(OrgId, DatabaseId, LocalHipStr<'static>), HashSet<u64>>>,
   /// Unified routine catalog storing both PL/pgSQL and SQL routines.
   pub(crate) func_map: RoutineView,
   /// Memoized `pg_proc.prorettype` of PL function bodies, keyed by
@@ -651,6 +655,7 @@ impl<B: KvStore + Clone + 'static> Default for Tier2Catalog<B> {
   fn default() -> Self {
     Self {
       session_map: RefCell::new(HashMap::default()),
+      listen_index: RefCell::new(HashMap::default()),
       func_map: RoutineView::default(),
       ret_oid_map: RefCell::new(None),
       trigger_map: RefCell::new(HashMap::default()),
@@ -760,10 +765,16 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
 
 /// Notification state of one session.
 pub(crate) struct SessionTier2 {
-  /// Channels this session listens on, scoped by `(org, database)`.
+  /// Channels this session listens on in registration order, scoped by `(org, database)`.
   pub(crate) listen: ListenSet,
+  /// Exact membership set for O(1) duplicate checks on `LISTEN` (`GV8_10`).
+  pub(crate) listen_set: HashSet<ListenKey>,
   /// Notifications delivered but not yet consumed: `(pid, channel, payload)`.
   pub(crate) pending: Vec<(u32, LocalHipStr<'static>, LocalHipStr<'static>)>,
+  /// Total byte footprint currently buffered inside `pending`.
+  pub(crate) pending_bytes: usize,
+  /// Whether `pending` hit the hard queue budget and dropped overflow entries.
+  pub(crate) pending_overflow: bool,
   /// Event-driven wake handle observed by the session's notification waiter.
   pub(crate) wake: Rc<Notify>,
 }
@@ -772,7 +783,10 @@ impl Default for SessionTier2 {
   fn default() -> Self {
     Self {
       listen: Vec::new(),
+      listen_set: HashSet::default(),
       pending: Vec::new(),
+      pending_bytes: 0,
+      pending_overflow: false,
       wake: Rc::new(Notify::new()),
     }
   }

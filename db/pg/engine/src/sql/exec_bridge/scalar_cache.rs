@@ -11,11 +11,11 @@ use std::rc::Rc;
 
 use anydb_base::OwnedDatum;
 use anydb_plugin_core::{
-  ErasedPlugin, PluginFuncDef, PluginFuncHandler, PluginRegistry, ScalarPluginFn,
+  ErasedPlugin, PluginFuncDef, PluginFuncHandler, PluginRegistry, ScalarPluginFn, plugin_err,
 };
 use anydb_spi_plugin::{
-  HostScalarPluginFnPtr, PluginScalarDispatch, PluginScope, PluginSetBuf, ScalarPluginFnPtr,
-  ScalarTaggedFnPtr,
+  HostScalarPluginFnPtr, PluginResult, PluginScalarDispatch, PluginScope, PluginSetBuf,
+  ScalarPluginFnPtr, ScalarTaggedFnPtr,
 };
 use anydb_spi_type::{Datum as SpiDatum, SqlType};
 use hipstr::LocalHipStr;
@@ -229,33 +229,44 @@ pub(super) fn with_borrowed_spi_args<R>(
   numeric_scratch: &RefCell<Vec<u8>>,
   numeric_span_scratch: &RefCell<Vec<NumericSpan>>,
   arg_li: &[OwnedDatum],
-  f: impl FnOnce(&[SpiDatum<'_>]) -> R,
-) -> R {
+  f: impl FnOnce(&[SpiDatum<'_>]) -> PluginResult<R>,
+) -> PluginResult<R> {
   let has_numeric = arg_li
     .iter()
     .any(|datum| matches!(datum, OwnedDatum::Numeric(_)));
+  let mut encode_err = None;
   let mut num_buf = if has_numeric {
     let mut buf = take(&mut *numeric_scratch.borrow_mut());
     let mut spans = take(&mut *numeric_span_scratch.borrow_mut());
-    encode_base_numerics(arg_li, &mut buf, &mut spans);
+    if let Err(msg) = encode_base_numerics(arg_li, &mut buf, &mut spans) {
+      encode_err = Some(msg);
+    }
     Some((buf, spans))
   } else {
     None
   };
-  let (numeric_slice, span_slice): (&[u8], &[NumericSpan]) = match num_buf.as_ref() {
-    Some((buf, spans)) => (buf.as_slice(), spans.as_slice()),
-    None => (&[], &[]),
-  };
 
-  let outcome = if arg_li.len() <= INLINE_SCALAR_ARG_CAP {
-    let mut stack_args = [SpiDatum::Null; INLINE_SCALAR_ARG_CAP];
-    let borrowed = &mut stack_args[..arg_li.len()];
-    fill_borrowed_spi_args(arg_li, borrowed, numeric_slice, span_slice);
-    f(borrowed)
+  let outcome = if let Some(msg) = encode_err {
+    Err(plugin_err("22000", msg))
   } else {
-    let mut heap_args = vec![SpiDatum::Null; arg_li.len()];
-    fill_borrowed_spi_args(arg_li, &mut heap_args, numeric_slice, span_slice);
-    f(&heap_args)
+    let (numeric_slice, span_slice): (&[u8], &[NumericSpan]) = match num_buf.as_ref() {
+      Some((buf, spans)) => (buf.as_slice(), spans.as_slice()),
+      None => (&[], &[]),
+    };
+    if arg_li.len() <= INLINE_SCALAR_ARG_CAP {
+      let mut stack_args = [SpiDatum::Null; INLINE_SCALAR_ARG_CAP];
+      let borrowed = &mut stack_args[..arg_li.len()];
+      match fill_borrowed_spi_args(arg_li, borrowed, numeric_slice, span_slice) {
+        Ok(()) => f(borrowed),
+        Err(msg) => Err(plugin_err("22000", msg)),
+      }
+    } else {
+      let mut heap_args = vec![SpiDatum::Null; arg_li.len()];
+      match fill_borrowed_spi_args(arg_li, &mut heap_args, numeric_slice, span_slice) {
+        Ok(()) => f(&heap_args),
+        Err(msg) => Err(plugin_err("22000", msg)),
+      }
+    }
   };
 
   if let Some((mut buf, mut spans)) = num_buf.take() {

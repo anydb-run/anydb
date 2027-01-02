@@ -24,13 +24,10 @@ use super::{
   context::{DdlCtx, node_id_part_li},
   db_clone::{clone_database_from_template, resolve_database_id, resolve_role_by_name},
   default_acl::{RoleDefaultSyncReq, sync_role_default_guc},
-  parse_util::{node_list_name, node_name},
+  parse_util::node_list_name,
   predefined_role,
   prelude::*,
-  role_sql::{
-    parse_db_bool_opt, parse_db_ident_opt, parse_role_def_opt, parse_timeout_set_li,
-    sql_has_with_force,
-  },
+  role_sql::{parse_role_def_opt, timeout_opts_from_pairs},
 };
 use crate::{Error as EmbedError, engine::normalize_db_name};
 
@@ -102,7 +99,6 @@ pub(super) async fn exec_create_database<
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
   def: &anydb_pg_parser::DatabaseDef,
-  sql: &str,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let org_id = OrgId::new(auth.tenant_id.get());
@@ -118,8 +114,9 @@ pub(super) async fn exec_create_database<
       format!("database \"{name}\" already exists"),
     ));
   }
-  let (template_name, owner_name) = parse_create_db_opt(sql);
-  let owner_role = match owner_name.as_deref() {
+  let template_name = def.opts.template.as_deref();
+  let owner_name = def.opts.owner.as_deref();
+  let owner_role = match owner_name {
     Some(owner) if !owner.eq_ignore_ascii_case("default") => {
       Some(resolve_role_by_name(engine, org_id, owner, budget).await?)
     }
@@ -137,7 +134,7 @@ pub(super) async fn exec_create_database<
     .await?;
   }
 
-  let template_db_id = match template_name.as_deref() {
+  let template_db_id = match template_name {
     Some(tpl) => {
       let cached = resolve_database_id(engine, org_id, tpl, budget).await?;
       if cached.is_none()
@@ -177,7 +174,7 @@ pub(super) async fn exec_create_database<
   }
 
   let owner_user_id = Some(UserId::new(owner_role_id.get()));
-  let allow_connections = parse_db_bool_opt(sql, "allow_connections").unwrap_or(true);
+  let allow_connections = def.opts.allow_connections.unwrap_or(true);
   let created = pinned(|| {
     engine.create_database_with_connections(org_id, &name, owner_role_id, allow_connections, budget)
   })
@@ -220,7 +217,6 @@ pub(super) async fn exec_alter_database<
     engine,
     auth,
     arena,
-    sql,
     budget,
     ..
   } = *ctx;
@@ -233,7 +229,7 @@ pub(super) async fn exec_alter_database<
       format!("database \"{name}\" does not exist"),
     ));
   };
-  if let Some(raw_target) = parse_alter_db_rename(arena, def.option_li) {
+  if let Some(raw_target) = def.opts.rename_to.as_deref() {
     let target = normalize_db_name(&raw_target);
     if db_id == DatabaseId::new(auth.db_id.get()) {
       return Err(pg_error(
@@ -274,18 +270,17 @@ pub(super) async fn exec_alter_database<
   if let Some(owner_li) = def.owner {
     let owner_name = node_list_name(arena, owner_li)?;
     let new_owner = resolve_owner_target(engine, auth, &owner_name, budget).await?;
-    let fallback = Some(UserId::new(new_owner.get()));
-    new_owner_user_id =
-      Some(resolve_role_owner_user(engine, org_id, new_owner, fallback, budget).await?);
+    new_owner_user_id = Some(resolve_role_owner_user(engine, org_id, new_owner, budget).await?);
     db_meta.owner_role_id = new_owner;
   }
-  if let Some(val) = parse_db_bool_opt(sql, "is_template") {
+  if let Some(val) = def.opts.is_template {
     db_meta.is_template = val;
   }
-  if let Some(val) = parse_db_bool_opt(sql, "allow_connections") {
+  if let Some(val) = def.opts.allow_connections {
     db_meta.allow_connections = val;
   }
-  apply_timeout_set(&parse_timeout_set_li(sql), &mut db_meta.timeout_ceiling);
+  let timeout_li = timeout_opts_from_pairs(&def.opts.set_param_li, &def.opts.reset_param_li)?;
+  apply_timeout_set(&timeout_li, &mut db_meta.timeout_ceiling);
   let org_policy = engine
     .get_org(org_id, budget)
     .await
@@ -453,12 +448,11 @@ pub(super) async fn exec_drop_database<
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
   drop: &DropStmt,
-  sql: &str,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let org_id = OrgId::new(auth.tenant_id.get());
   require_tenant_admin(engine, auth, "drop database", budget).await?;
-  let force = drop.force || sql_has_with_force(sql);
+  let force = drop.force;
   for &node_id in arena.list_slice(drop.name_li) {
     let parts = node_id_part_li(arena, node_id);
     let Some(raw_name) = parts.last().cloned() else {
@@ -612,25 +606,6 @@ pub(super) async fn exec_create_role<B: KvStore + Clone + 'static, P: TenantPlan
   .await
   .map_err(engine_diag)?;
   Ok(())
-}
-
-fn parse_create_db_opt(sql: &str) -> (Option<String>, Option<String>) {
-  (
-    parse_db_ident_opt(sql, "template"),
-    parse_db_ident_opt(sql, "owner"),
-  )
-}
-
-/// Extracts `new_name` from `ALTER DATABASE name RENAME TO new_name`.
-fn parse_alter_db_rename(arena: &AstArena<'_>, option_li: NodeList) -> Option<String> {
-  let id_li = arena.list_slice(option_li);
-  if id_li.len() >= 3
-    && node_name(arena, id_li[0]).is_some_and(|w| w.eq_ignore_ascii_case("rename"))
-    && node_name(arena, id_li[1]).is_some_and(|w| w.eq_ignore_ascii_case("to"))
-  {
-    return node_name(arena, id_li[2]);
-  }
-  None
 }
 
 /// Maps database-level catalog conflicts onto native PostgreSQL SQLSTATEs.

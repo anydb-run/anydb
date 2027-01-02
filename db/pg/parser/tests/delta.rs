@@ -628,3 +628,59 @@ fn lg5_34_show_reset_ast_spans_and_next_stmt() {
     assert_eq!(next.span.slice(case.sql), case.next_sql, "{}", case.sql);
   }
 }
+
+#[test]
+fn gv8_06_database_opts_structured_ast() {
+  let parsed = parsed!(
+    "CREATE DATABASE owner WITH TEMPLATE tpl_db OWNER alice ALLOW_CONNECTIONS = false IS_TEMPLATE = true"
+  );
+  let Stmt::Create(create) = parsed.stmt(parsed.stmt_li[0]) else {
+    panic!("expected CREATE DATABASE");
+  };
+  let CreateObject::Database(def) = &create.object else {
+    panic!("expected CreateObject::Database");
+  };
+  assert_eq!(def.opts.template.as_deref(), Some("tpl_db"));
+  assert_eq!(def.opts.owner.as_deref(), Some("alice"));
+  assert_eq!(def.opts.allow_connections, Some(false));
+  assert_eq!(def.opts.is_template, Some(true));
+
+  let parsed = parsed!(
+    "ALTER DATABASE owner ALLOW_CONNECTIONS = false SET statement_timeout = '2s' RESET lock_timeout"
+  );
+  let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
+    panic!("expected ALTER DATABASE");
+  };
+  let AlterObject::Database(def) = &alter.object else {
+    panic!("expected AlterObject::Database");
+  };
+  assert_eq!(def.opts.allow_connections, Some(false));
+  assert_eq!(
+    def.opts.set_param_li,
+    vec![(String::from("statement_timeout"), String::from("2s"))]
+  );
+  assert_eq!(def.opts.reset_param_li, vec![String::from("lock_timeout")]);
+
+  let parsed = parsed!("ALTER DATABASE app RENAME TO app_v2");
+  let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
+    panic!("expected ALTER DATABASE");
+  };
+  let AlterObject::Database(def) = &alter.object else {
+    panic!("expected AlterObject::Database");
+  };
+  assert_eq!(def.opts.rename_to.as_deref(), Some("app_v2"));
+
+  let parsed = parsed!("DROP DATABASE with_force_named");
+  let Stmt::Drop(drop_plain) = parsed.stmt(parsed.stmt_li[0]) else {
+    panic!("expected DROP DATABASE");
+  };
+  assert_eq!(drop_plain.kind, DropKind::Database);
+  assert!(!drop_plain.force);
+
+  let parsed = parsed!("DROP DATABASE app WITH (FORCE)");
+  let Stmt::Drop(drop_force) = parsed.stmt(parsed.stmt_li[0]) else {
+    panic!("expected DROP DATABASE WITH FORCE");
+  };
+  assert_eq!(drop_force.kind, DropKind::Database);
+  assert!(drop_force.force);
+}

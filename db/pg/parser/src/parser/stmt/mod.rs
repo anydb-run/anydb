@@ -720,10 +720,7 @@ impl<'a> Parser<'a> {
     })))
   }
 
-  /// Parses `DO [LANGUAGE lang] code`.
-  ///
-  /// PostgreSQL accepts the language name either as an identifier or as a
-  /// string literal (`LANGUAGE 'plpgsql'`), so both spellings parse here.
+  /// Parses `DO [LANGUAGE lang] code` with identifier or string literal language.
   fn parse_do(&mut self, start: u32) -> Result<StmtId> {
     self.bump()?;
     let mut language = NodeList::EMPTY;

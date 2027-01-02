@@ -1,7 +1,9 @@
 //! SQL text scanning and AST/lexer option parsing shared by database and role DDL.
 
 use anydb_base::{TimeoutKind, parse_duration_ms};
-use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_SYNTAX_ERROR};
+use anydb_pg_err::{
+  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR,
+};
 use anydb_pg_parser::{AstArena, Lexer, RoleDef, Token, TokenKind};
 use anydb_pg_proto::{PgResult, pg_error};
 
@@ -281,105 +283,34 @@ pub(super) fn parse_role_def_opt(
   Ok(spec)
 }
 
-/// Extracts timeout ceiling assignments from `ALTER DATABASE ... SET <timeout> ...`.
-pub(super) fn parse_timeout_set_li(sql: &str) -> Vec<(TimeoutKind, u64)> {
-  let Ok(token_li) = lex_stmt_token_li(sql) else {
-    return Vec::new();
-  };
+/// Resolves `SET` / `RESET` timeout pairs parsed into [`DatabaseOpts`] (`GV8_06`).
+pub(super) fn timeout_opts_from_pairs(
+  set_li: &[(String, String)],
+  reset_li: &[String],
+) -> PgResult<Vec<(TimeoutKind, u64)>> {
   let mut out = Vec::new();
-  let mut idx = 0;
-  while idx < token_li.len() {
-    let Some(word) = word_ci(&token_li[idx]) else {
-      idx += 1;
+  for (key, val) in set_li {
+    let Some(kind) = timeout_kind_of(key) else {
       continue;
     };
-    if let Some(kind) = timeout_kind_of(word) {
-      let mut pos = idx + 1;
-      if let Some(tok) = token_li.get(pos)
-        && (matches!(tok.kind, TokenKind::Eq)
-          || word_ci(tok).is_some_and(|w| w.eq_ignore_ascii_case("to")))
-      {
-        pos += 1;
-      }
-      if let Some((ms, consumed)) = parse_timeout_token_li(&token_li[pos..]) {
-        out.push((kind, ms));
-        idx = pos + consumed;
-        continue;
-      }
-    }
-    idx += 1;
+    let ms = if val.eq_ignore_ascii_case("default") {
+      0
+    } else {
+      parse_duration_ms(val)
+        .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?
+    };
+    out.push((kind, ms));
   }
-  out
-}
-
-/// Parses a `TEMPLATE` or `OWNER` identifier option from `CREATE DATABASE`.
-pub(super) fn parse_db_ident_opt(sql: &str, key: &str) -> Option<String> {
-  let token_li = lex_stmt_token_li(sql).ok()?;
-  for (idx, tok) in token_li.iter().enumerate() {
-    if word_ci(tok).is_some_and(|w| w.eq_ignore_ascii_case(key)) {
-      let mut pos = idx + 1;
-      if token_li
-        .get(pos)
-        .is_some_and(|next| matches!(next.kind, TokenKind::Eq))
-      {
-        pos += 1;
-      }
-      if let Some(ident) = token_li.get(pos).and_then(ident_text) {
-        return Some(ident);
-      }
+  for key in reset_li {
+    if key.eq_ignore_ascii_case("all") {
+      out.push((TimeoutKind::Statement, 0));
+      out.push((TimeoutKind::Transaction, 0));
+      out.push((TimeoutKind::Lock, 0));
+    } else if let Some(kind) = timeout_kind_of(key) {
+      out.push((kind, 0));
     }
   }
-  None
-}
-
-/// Parses a boolean `ALTER DATABASE` option such as `ALLOW_CONNECTIONS = false`.
-pub(super) fn parse_db_bool_opt(sql: &str, key: &str) -> Option<bool> {
-  let token_li = lex_stmt_token_li(sql).ok()?;
-  for (idx, tok) in token_li.iter().enumerate() {
-    if word_ci(tok).is_some_and(|w| w.eq_ignore_ascii_case(key)) {
-      let mut pos = idx + 1;
-      if token_li
-        .get(pos)
-        .is_some_and(|next| matches!(next.kind, TokenKind::Eq))
-      {
-        pos += 1;
-      }
-      if let Some(val) = token_li.get(pos).and_then(ident_text) {
-        return match val.to_ascii_lowercase().as_str() {
-          "true" | "on" | "yes" | "1" => Some(true),
-          "false" | "off" | "no" | "0" => Some(false),
-          _ => None,
-        };
-      }
-      if let Some(TokenKind::Number { text, .. }) = token_li.get(pos).map(|t| &t.kind) {
-        return match *text {
-          "1" => Some(true),
-          "0" => Some(false),
-          _ => None,
-        };
-      }
-    }
-  }
-  None
-}
-
-/// Whether the statement carries a `WITH (FORCE)` clause outside literals.
-pub(super) fn sql_has_with_force(sql: &str) -> bool {
-  let Ok(token_li) = lex_stmt_token_li(sql) else {
-    return false;
-  };
-  let mut has_with = false;
-  let mut has_force = false;
-  for tok in &token_li {
-    if let Some(word) = word_ci(tok) {
-      if word.eq_ignore_ascii_case("with") {
-        has_with = true;
-      } else if word.eq_ignore_ascii_case("force") {
-        has_force = true;
-      }
-    }
-  }
-  has_with && has_force
+  Ok(out)
 }
 
 fn lex_stmt_token_li(sql: &str) -> PgResult<Vec<Token<'_>>> {

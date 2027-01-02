@@ -94,6 +94,25 @@ pub struct OrgDef {
   pub span: Span,
 }
 
+/// Structured `CREATE DATABASE` / `ALTER DATABASE` options parsed in AST (`GV8_06`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DatabaseOpts {
+  /// `TEMPLATE` database name.
+  pub template: Option<String>,
+  /// `OWNER` role name (`OWNER` or `OWNER TO`).
+  pub owner: Option<String>,
+  /// `IS_TEMPLATE` boolean flag.
+  pub is_template: Option<bool>,
+  /// `ALLOW_CONNECTIONS` boolean flag.
+  pub allow_connections: Option<bool>,
+  /// `SET <param> [= | TO] <value>` pairs.
+  pub set_param_li: Vec<(String, String)>,
+  /// `RESET <param>` names.
+  pub reset_param_li: Vec<String>,
+  /// `RENAME TO <new_name>` target.
+  pub rename_to: Option<String>,
+}
+
 /// `CREATE DATABASE` body.
 #[derive(Debug, Clone)]
 pub struct DatabaseDef {
@@ -103,6 +122,8 @@ pub struct DatabaseDef {
   pub option_li: NodeList,
   /// `OWNER TO` role of `ALTER DATABASE`.
   pub owner: Option<NodeList>,
+  /// Structured database options.
+  pub opts: DatabaseOpts,
   /// Source span.
   pub span: Span,
 }

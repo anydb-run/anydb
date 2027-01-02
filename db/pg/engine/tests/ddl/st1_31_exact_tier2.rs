@@ -489,7 +489,9 @@ fn st1_31_mixed_case_sql_and_plpgsql_routines() -> TestResult {
     .await?;
     let routine = engine
       .tier2
-      .sql_function(org, db, "tbl_ret_fn")
+      .sql_function_li(org, db)
+      .into_iter()
+      .find(|r| r.name == "tbl_ret_fn")
       .ok_or("missing tbl_ret_fn")?;
     assert_eq!(
       routine.out_col_li,

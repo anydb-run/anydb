@@ -233,7 +233,7 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static, P: TenantPlaneSpi
               ));
             }
           }
-          Box::pin(exec_create_database(engine, auth, arena, def, sql, budget)).await?;
+          Box::pin(exec_create_database(engine, auth, arena, def, budget)).await?;
           Some(String::from("CREATE DATABASE"))
         }
         CreateObject::Schema(def) => {
@@ -603,7 +603,7 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static, P: TenantPlaneSpi
       },
       Stmt::Drop(drop) => {
         if drop.kind == DropKind::Database {
-          pinned(|| exec_drop_database(engine, auth, arena, drop, sql, budget)).await?;
+          pinned(|| exec_drop_database(engine, auth, arena, drop, budget)).await?;
         } else if drop.kind == DropKind::Role {
           pinned(|| exec_drop_role(engine, auth, arena, drop, budget)).await?;
         } else if drop.kind == DropKind::Owned {

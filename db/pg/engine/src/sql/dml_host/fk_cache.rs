@@ -1,6 +1,7 @@
 //! Transaction-scoped cache of verified and `KEY SHARE`-locked FK parent keys.
 
 use core::cmp::Ordering;
+use std::rc::Rc;
 
 use anydb_base::{ColId, OwnedDatum, TableId};
 use anydb_catalog::TableMeta;
@@ -38,6 +39,15 @@ pub(crate) fn encode_fk_cache_val(
   Some(key_buf.into_vec())
 }
 
+/// Maximum cached parent keys in one transaction (`GV8_11`).
+const MAX_FK_CACHE_ENTRIES: usize = 8192;
+/// Maximum total heap byte footprint of cached keys in one transaction (`GV8_11`).
+const MAX_FK_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+fn key_heap_bytes(key: &FkCacheKey) -> usize {
+  size_of::<FkCacheKey>() + key.ref_col_li.len() * size_of::<ColId>() + key.encoded_val.len()
+}
+
 /// Transaction-scoped cache of verified & `KEY SHARE`-locked FK parent keys.
 ///
 /// Entries are invalidated on parent row mutation/delete within the same
@@ -45,11 +55,12 @@ pub(crate) fn encode_fk_cache_val(
 /// transaction commit, abort, rollback, or DDL.
 #[derive(Default)]
 pub(crate) struct FkRefCache {
-  entries: HashMap<FkCacheKey, i64>,
+  entries: HashMap<Rc<FkCacheKey>, i64>,
+  entry_bytes: usize,
   parent_col_sets: HashMap<TableId, Vec<Vec<ColId>>>,
   /// One logical parent per leaf, or None if the leaf is also referenced directly.
   phys_parent: HashMap<i64, Option<TableId>>,
-  undo_li: Vec<FkCacheKey>,
+  undo_li: Vec<Rc<FkCacheKey>>,
   savepoint_li: SavepointStack<usize>,
 }
 
@@ -66,6 +77,13 @@ impl FkRefCache {
     if self.entries.contains_key(&key) {
       return;
     }
+    let bytes = key_heap_bytes(&key);
+    if self.entries.len() >= MAX_FK_CACHE_ENTRIES
+      || self.entry_bytes.saturating_add(bytes) > MAX_FK_CACHE_BYTES
+    {
+      // Skip caching above budget; FK checks fall back safely to authoritative KEY SHARE probes.
+      return;
+    }
     let col_sets = self.parent_col_sets.entry(key.parent_table_id).or_default();
     if !col_sets.iter().any(|existing| existing == &key.ref_col_li) {
       col_sets.push(key.ref_col_li.clone());
@@ -75,10 +93,12 @@ impl FkRefCache {
     if *source != parent {
       *source = None;
     }
+    let shared_key = Rc::new(key);
     if !self.savepoint_li.is_empty() {
-      self.undo_li.push(key.clone());
+      self.undo_li.push(Rc::clone(&shared_key));
     }
-    self.entries.insert(key, phys_table_id);
+    self.entry_bytes = self.entry_bytes.saturating_add(bytes);
+    self.entries.insert(shared_key, phys_table_id);
   }
 
   /// Invalidates cached parent keys affected by a `DELETE` or `UPDATE` on `table`.
@@ -100,7 +120,15 @@ impl FkRefCache {
       .get(&phys)
       .is_some_and(|owner| *owner != Some(table.table_id))
     {
-      self.entries.retain(|_, entry_phys| *entry_phys != phys);
+      let mut bytes = &mut self.entry_bytes;
+      self.entries.retain(|key, entry_phys| {
+        if *entry_phys == phys {
+          *bytes = bytes.saturating_sub(key_heap_bytes(key));
+          false
+        } else {
+          true
+        }
+      });
       self.phys_parent.remove(&phys);
       return;
     }
@@ -123,11 +151,14 @@ impl FkRefCache {
           }
         }
         if let Some(encoded_val) = encode_fk_cache_val(table, ref_col_li, &old_val_li) {
-          self.entries.remove(&FkCacheKey {
+          let probe = FkCacheKey {
             parent_table_id: table.table_id,
             ref_col_li: ref_col_li.clone(),
             encoded_val,
-          });
+          };
+          if let Some((removed, _)) = self.entries.remove_entry(&probe) {
+            self.entry_bytes = self.entry_bytes.saturating_sub(key_heap_bytes(&removed));
+          }
         }
       }
     }
@@ -155,7 +186,9 @@ impl FkRefCache {
       return;
     };
     for key in self.undo_li.drain(mark..) {
-      self.entries.remove(&key);
+      if let Some((removed, _)) = self.entries.remove_entry(&key) {
+        self.entry_bytes = self.entry_bytes.saturating_sub(key_heap_bytes(&removed));
+      }
     }
     if self.entries.is_empty() {
       self.parent_col_sets.clear();
@@ -166,6 +199,7 @@ impl FkRefCache {
   /// Clears all cached entries and savepoint state at transaction end or DDL.
   pub(crate) fn clear(&mut self) {
     self.entries.clear();
+    self.entry_bytes = 0;
     self.parent_col_sets.clear();
     self.phys_parent.clear();
     self.undo_li.clear();
