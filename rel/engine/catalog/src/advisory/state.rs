@@ -4,7 +4,7 @@ use core::{cell::Cell, future::Future};
 
 use anydb_base::{Error as BaseError, LeaseOwnerId};
 use hio_sync::Notify;
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ihash::{HashMap, HashSet};
 
 use crate::{AdvisoryLockId, Error, Result};
 
@@ -167,7 +167,7 @@ impl MeshLockWake {
   /// # Errors
   ///
   /// The result keeps the factory signature stable; construction never fails.
-  pub fn new() -> Result<Self, Error> {
+  pub fn new() -> Result<Self> {
     Ok(Self {
       pending: Cell::new(false),
       notify: Notify::new(),
