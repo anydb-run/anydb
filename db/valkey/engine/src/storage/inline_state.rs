@@ -46,7 +46,13 @@ pub(super) enum ListState {
 }
 
 impl<'a, K: KvStore> Batch<'a, K> {
-  fn save_inline_body(&mut self, k: Vec<u8>, tag: u8, expiry: u64, body: &[u8]) -> Result<()> {
+  pub(super) fn save_inline_body(
+    &mut self,
+    k: Vec<u8>,
+    tag: u8,
+    expiry: u64,
+    body: &[u8],
+  ) -> Result<()> {
     self.sync_expire_index(&k, expiry, expiry, IndexTarget::Inline { tag })?;
     self.put(k, pack_tag(tag, body, expiry))
   }

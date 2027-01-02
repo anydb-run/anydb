@@ -9,7 +9,7 @@ use anydb_valkey_proto::{
 use hio_buf::LocalBufMut;
 use proto::Error;
 
-use crate::reply_len::{bulk_len, digits_len, header_len};
+use crate::reply_len::{bulk_len, header_len};
 
 const KIND_SUBSCRIBE: &[u8] = b"subscribe";
 const KIND_UNSUBSCRIBE: &[u8] = b"unsubscribe";
@@ -70,12 +70,6 @@ fn opt_bulk_len(raw: Option<&[u8]>, version: RespVersion) -> usize {
   raw.map_or_else(|| null_len(version), |bytes| bulk_len(bytes.len()))
 }
 
-fn int_len(value: usize) -> usize {
-  1_usize
-    .saturating_add(digits_len(value as u64))
-    .saturating_add(2)
-}
-
 fn to_count_i64(count: usize) -> proto::Result<i64> {
   i64::try_from(count).map_err(|_| Error::Length)
 }
@@ -99,19 +93,19 @@ impl PubSubFrame {
       Self::Subscribe { channel, count } => header_len(3)
         .saturating_add(bulk_len(KIND_SUBSCRIBE.len()))
         .saturating_add(bulk_len(channel.len()))
-        .saturating_add(int_len(*count)),
+        .saturating_add(header_len(*count)),
       Self::Unsubscribe { channel, count } => header_len(3)
         .saturating_add(bulk_len(KIND_UNSUBSCRIBE.len()))
         .saturating_add(opt_bulk_len(channel.as_deref(), version))
-        .saturating_add(int_len(*count)),
+        .saturating_add(header_len(*count)),
       Self::Psubscribe { pattern, count } => header_len(3)
         .saturating_add(bulk_len(KIND_PSUBSCRIBE.len()))
         .saturating_add(bulk_len(pattern.len()))
-        .saturating_add(int_len(*count)),
+        .saturating_add(header_len(*count)),
       Self::Punsubscribe { pattern, count } => header_len(3)
         .saturating_add(bulk_len(KIND_PUNSUBSCRIBE.len()))
         .saturating_add(opt_bulk_len(pattern.as_deref(), version))
-        .saturating_add(int_len(*count)),
+        .saturating_add(header_len(*count)),
       Self::Message { channel, payload } => header_len(3)
         .saturating_add(bulk_len(KIND_MESSAGE.len()))
         .saturating_add(bulk_len(channel.len()))

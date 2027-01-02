@@ -18,6 +18,7 @@ use dump::{
   function_restore, persist_function_mutation, sync_functions,
 };
 use hio_sync::AbortToken;
+use itoa::Buffer;
 
 use crate::{
   Access, Failure, Result, Session,
@@ -58,7 +59,15 @@ impl<K: KvStore> Host<'_, '_, K> {
       .iter()
       .map(|v| match v {
         LuaValue::Str(s) => Ok(CmdArg::Borrowed(s.as_ref())),
-        LuaValue::Number(n) if n.is_finite() => Ok(CmdArg::Owned(n.to_string().into_bytes())),
+        LuaValue::Number(n) if n.is_finite() => {
+          if n.fract() == 0.0 && n.abs() < 1e15 && n.to_bits() != (-0.0_f64).to_bits() {
+            Ok(CmdArg::Owned(
+              Buffer::new().format(*n as i64).as_bytes().to_vec(),
+            ))
+          } else {
+            Ok(CmdArg::Owned(n.to_string().into_bytes()))
+          }
+        }
         _ => Err(SYNTAX),
       })
       .collect::<Result<Vec<_>>>()?;

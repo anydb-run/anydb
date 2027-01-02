@@ -3,6 +3,7 @@
 use core::str;
 use std::{cell::RefCell, rc::Rc};
 
+use anydb_valkey_proto::format_i64;
 use sonic_rs::{JsonContainerTrait, JsonType, JsonValueTrait, Value as JsonValue};
 
 use super::{arg, bytes_arg, string_value};
@@ -255,7 +256,8 @@ fn encode<H: LuaHost>(
         return Err(Error::Runtime("cannot serialise non-finite number"));
       }
       if raw.fract() == 0.0 && raw.abs() < 1e15 && raw.to_bits() != (-0.0_f64).to_bits() {
-        push_slice(out, (*raw as i64).to_string().as_bytes())?;
+        let mut buf = [0_u8; 20];
+        push_slice(out, format_i64(*raw as i64, &mut buf))?;
       } else {
         push_slice(out, number_text(*raw).as_bytes())?;
       }

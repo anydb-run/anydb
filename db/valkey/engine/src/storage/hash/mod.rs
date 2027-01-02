@@ -9,12 +9,13 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use itoa::Buffer;
 
 use super::{
-  Batch, Failure, HASH_SUBKEY_TAG, InstanceHead, OK, Result, SYNTAX, TAG_HASH, WRONGTYPE,
-  count_reply, decode_instance_head_ext,
+  Batch, Failure, HASH_SUBKEY_TAG, INSTANCE_ID_LEN, InstanceHead, OK, Result, SYNTAX, TAG_HASH,
+  WRONGTYPE, count_reply, decode_instance_head_ext,
   hash_ttl::HASH_TTL_SUBKEY_TAG,
   incr::{NAN_OR_INF, format_float, parse_finite_float},
   inline_pack::{
-    ENC_INLINE, INLINE_MAX_LEN, InlineRefPair, inline_hash_get, try_encode_inline_hash,
+    ENC_INLINE, ENC_OUTLINE, INLINE_MAX_LEN, InlineRefPair, inline_hash_get, inline_hash_get_many,
+    try_encode_inline_hash,
   },
   inline_state::HashState,
   instance_subkey, key, number, pack_tag, split,
@@ -119,33 +120,92 @@ impl<'a, K: KvStore> Batch<'a, K> {
     unique: &[&'b [u8]],
   ) -> Result<HashMap<&'b [u8], Vec<u8>>> {
     let mut values = HashMap::with_capacity(unique.len());
-    let mut subkeys = Vec::with_capacity(unique.len().min(HASH_BATCH_LIMIT));
+    let prefix_len = k.len() + 1 + INSTANCE_ID_LEN;
+    let inst_bytes = head.instance.to_le_bytes();
+    let mut subkey_buf = Vec::new();
+    let mut spans = Vec::with_capacity(unique.len().min(HASH_BATCH_LIMIT));
     for group in unique.chunks(HASH_BATCH_LIMIT) {
-      subkeys.clear();
+      subkey_buf.clear();
+      spans.clear();
       for &field in group {
-        subkeys.push(instance_subkey(k, HASH_SUBKEY_TAG, head.instance, field));
+        let start = subkey_buf.len();
+        subkey_buf.reserve(prefix_len + field.len());
+        subkey_buf.extend_from_slice(k);
+        subkey_buf.push(HASH_SUBKEY_TAG);
+        subkey_buf.extend_from_slice(&inst_bytes);
+        subkey_buf.extend_from_slice(field);
+        spans.push((start, subkey_buf.len()));
       }
-      let refs: Vec<&[u8]> = subkeys.iter().map(Vec::as_slice).collect();
+      let refs: Vec<&[u8]> = spans
+        .iter()
+        .map(|&(start, end)| &subkey_buf[start..end])
+        .collect();
       let found = self.txn.batch_get(&refs, None).await?;
       if found.len() != group.len() {
         return Err(Failure::Storage);
       }
-      let expiries = if head.has_field_ttl {
-        self
+      if head.has_field_ttl {
+        let expiries = self
           .batch_load_field_expiries(k, head.instance, group)
-          .await?
+          .await?;
+        for ((&field, val), expiry) in group.iter().zip(found).zip(expiries) {
+          if let Some(body) = val
+            && !expiry.is_some_and(|ts| ts <= self.now)
+          {
+            values.insert(field, body);
+          }
+        }
       } else {
-        vec![None; group.len()]
-      };
-      for ((&field, val), expiry) in group.iter().zip(found).zip(expiries) {
-        if let Some(body) = val
-          && !expiry.is_some_and(|ts| ts <= self.now)
-        {
-          values.insert(field, body);
+        for (&field, val) in group.iter().zip(found) {
+          if let Some(body) = val {
+            values.insert(field, body);
+          }
         }
       }
     }
     Ok(values)
+  }
+
+  /// Reads one hash field while respecting parent expiry, `WRONGTYPE`, inline layout,
+  /// and per-field TTL in a single KV batch when field TTLs are enabled.
+  pub(super) async fn load_hash_field(&self, k: &[u8], field: &[u8]) -> Result<Option<Vec<u8>>> {
+    let Some(raw) = self.txn.get(k, None).await? else {
+      return Ok(None);
+    };
+    let (expiry, tag, body) = split(&raw)?;
+    if expiry != 0 && expiry <= self.now {
+      return Ok(None);
+    }
+    if tag != TAG_HASH {
+      return Err(WRONGTYPE);
+    }
+    if body.first().copied() == Some(ENC_INLINE) {
+      return Ok(inline_hash_get(body, field)?.map(<[u8]>::to_vec));
+    }
+    let (instance, _, has_field_ttl) = decode_instance_head_ext(body)?;
+    let val_key = instance_subkey(k, HASH_SUBKEY_TAG, instance, field);
+    if !has_field_ttl {
+      return Ok(self.txn.get(&val_key, None).await?);
+    }
+    let ttl_key = instance_subkey(k, HASH_TTL_SUBKEY_TAG, instance, field);
+    let mut found = self
+      .txn
+      .batch_get(&[val_key.as_slice(), ttl_key.as_slice()], None)
+      .await?;
+    if found.len() != 2 {
+      return Err(Failure::Storage);
+    }
+    let ttl_raw = found.pop().flatten();
+    let Some(val) = found.pop().flatten() else {
+      return Ok(None);
+    };
+    if let Some(raw_ts) = ttl_raw {
+      let ts = super::hash_ttl::decode_field_expiry(&raw_ts)?;
+      if ts <= self.now {
+        return Ok(None);
+      }
+    }
+    Ok(Some(val))
   }
 
   pub(super) async fn hash_set_fields(
@@ -223,69 +283,19 @@ impl<'a, K: KvStore> Batch<'a, K> {
     if args.len() != 2 {
       return Err(SYNTAX);
     }
-    let Some(raw) = self.txn.get(k, None).await? else {
-      return Ok(Reply::Integer(0));
-    };
-    let (expiry, tag, body) = split(&raw)?;
-    if expiry != 0 && expiry <= self.now {
-      return Ok(Reply::Integer(0));
-    }
-    if tag != TAG_HASH {
-      return Err(WRONGTYPE);
-    }
-    if body.first().copied() == Some(ENC_INLINE) {
-      let found = inline_hash_get(body, args[1].as_bytes())?.is_some();
-      return Ok(Reply::Integer(i64::from(found)));
-    }
-    let (instance, _, has_field_ttl) = decode_instance_head_ext(body)?;
-    let subkey = instance_subkey(k, HASH_SUBKEY_TAG, instance, args[1].as_bytes());
-    let exists = self.txn.get(&subkey, None).await?.is_some();
-    if !exists {
-      return Ok(Reply::Integer(0));
-    }
-    if has_field_ttl
-      && let Some(ts) = self
-        .load_field_expiry(k, instance, args[1].as_bytes())
-        .await?
-      && ts <= self.now
-    {
-      return Ok(Reply::Integer(0));
-    }
-    Ok(Reply::Integer(1))
+    let found = self.load_hash_field(k, args[1].as_bytes()).await?.is_some();
+    Ok(Reply::Integer(i64::from(found)))
   }
 
   async fn hash_strlen(&self, k: &[u8], args: &[CmdArg<'_>]) -> Result<Reply> {
     if args.len() != 2 {
       return Err(SYNTAX);
     }
-    let Some(raw) = self.txn.get(k, None).await? else {
-      return Ok(Reply::Integer(0));
-    };
-    let (expiry, tag, body) = split(&raw)?;
-    if expiry != 0 && expiry <= self.now {
-      return Ok(Reply::Integer(0));
-    }
-    if tag != TAG_HASH {
-      return Err(WRONGTYPE);
-    }
-    if body.first().copied() == Some(ENC_INLINE) {
-      let len = inline_hash_get(body, args[1].as_bytes())?.map_or(0, <[u8]>::len);
-      return count_reply(len);
-    }
-    let (instance, _, has_field_ttl) = decode_instance_head_ext(body)?;
-    let subkey = instance_subkey(k, HASH_SUBKEY_TAG, instance, args[1].as_bytes());
-    let Some(val) = self.txn.get(&subkey, None).await? else {
-      return Ok(Reply::Integer(0));
-    };
-    if has_field_ttl
-      && let Some(ts) = self
-        .load_field_expiry(k, instance, args[1].as_bytes())
-        .await?
-      && ts <= self.now
-    {
-      return Ok(Reply::Integer(0));
-    }
-    count_reply(val.len())
+    let len = self
+      .load_hash_field(k, args[1].as_bytes())
+      .await?
+      .map_or(0, |val| val.len());
+    count_reply(len)
   }
 
   async fn hash_mget(&self, k: &[u8], args: &[CmdArg<'_>]) -> Result<Reply> {
@@ -293,20 +303,53 @@ impl<'a, K: KvStore> Batch<'a, K> {
       return Err(SYNTAX);
     }
     let req = &args[1..];
-    let head = match self.load_hash_state(k).await? {
-      None => return Ok(Reply::Array(vec![Reply::NullBulk; req.len()])),
-      Some(HashState::Inline { entries, .. }) => {
-        let mut out = Vec::with_capacity(req.len());
-        for arg in req {
-          let reply = match entries.binary_search_by(|(f, _)| f.as_slice().cmp(arg.as_bytes())) {
-            Ok(idx) => Reply::Bulk(entries[idx].1.clone()),
-            Err(_missing) => Reply::NullBulk,
-          };
-          out.push(reply);
+    let Some(raw) = self.txn.get(k, None).await? else {
+      return Ok(Reply::Array(vec![Reply::NullBulk; req.len()]));
+    };
+    let (expiry, tag, body) = split(&raw)?;
+    if expiry != 0 && expiry <= self.now {
+      return Ok(Reply::Array(vec![Reply::NullBulk; req.len()]));
+    }
+    if tag != TAG_HASH {
+      return Err(WRONGTYPE);
+    }
+    let head = match body.first().copied() {
+      Some(ENC_INLINE) => {
+        const STACK_FIELDS: usize = 16;
+        if req.len() <= STACK_FIELDS {
+          let mut targets = [b"".as_slice(); STACK_FIELDS];
+          let mut found = [None; STACK_FIELDS];
+          for (idx, arg) in req.iter().enumerate() {
+            targets[idx] = arg.as_bytes();
+          }
+          inline_hash_get_many(body, &targets[..req.len()], &mut found[..req.len()])?;
+          return Ok(Reply::Array(
+            found[..req.len()]
+              .iter()
+              .map(|val| val.map_or(Reply::NullBulk, |bytes| Reply::Bulk(bytes.to_vec())))
+              .collect(),
+          ));
         }
-        return Ok(Reply::Array(out));
+        let targets: Vec<&[u8]> = req.iter().map(CmdArg::as_bytes).collect();
+        let mut found = vec![None; req.len()];
+        inline_hash_get_many(body, &targets, &mut found)?;
+        return Ok(Reply::Array(
+          found
+            .into_iter()
+            .map(|val| val.map_or(Reply::NullBulk, |bytes| Reply::Bulk(bytes.to_vec())))
+            .collect(),
+        ));
       }
-      Some(HashState::Outline(head)) => head,
+      Some(ENC_OUTLINE) => {
+        let (instance, len, has_field_ttl) = decode_instance_head_ext(body)?;
+        InstanceHead {
+          expiry,
+          instance,
+          len,
+          has_field_ttl,
+        }
+      }
+      _ => return Err(Failure::Storage),
     };
     let mut unique = Vec::with_capacity(req.len());
     let mut remaining: HashMap<&[u8], usize> = HashMap::with_capacity(req.len());

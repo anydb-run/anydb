@@ -159,10 +159,17 @@ pub(super) fn parse_expire_opt<'a, 'b: 'a>(
   Ok(true)
 }
 
-fn parse_expire_flags(args: &[CmdArg<'_>]) -> Result<u8> {
+pub(super) fn parse_expire_flags_until(
+  args: &[CmdArg<'_>],
+  stop_at: Option<&[u8]>,
+) -> Result<(u8, usize)> {
   let mut flags = 0_u8;
-  for arg in args {
+  let mut idx = 0_usize;
+  while let Some(arg) = args.get(idx) {
     let opt = arg.as_bytes();
+    if stop_at.is_some_and(|kw| opt.eq_ignore_ascii_case(kw)) {
+      break;
+    }
     if opt.eq_ignore_ascii_case(b"NX") {
       flags |= NX;
     } else if opt.eq_ignore_ascii_case(b"XX") {
@@ -174,6 +181,7 @@ fn parse_expire_flags(args: &[CmdArg<'_>]) -> Result<u8> {
     } else {
       return Err(SYNTAX);
     }
+    idx += 1;
   }
   // Reject mutually exclusive options before touching any key.
   if flags & NX != 0 && flags & (XX | GT | LT) != 0 {
@@ -182,10 +190,14 @@ fn parse_expire_flags(args: &[CmdArg<'_>]) -> Result<u8> {
   if flags & GT != 0 && flags & LT != 0 {
     return Err(GT_LT_CONFLICT);
   }
-  Ok(flags)
+  Ok((flags, idx))
 }
 
-fn expire_blocked(flags: u8, previous: u64, expiry: u64) -> bool {
+fn parse_expire_flags(args: &[CmdArg<'_>]) -> Result<u8> {
+  parse_expire_flags_until(args, None).map(|(flags, _)| flags)
+}
+
+pub(super) fn expire_blocked(flags: u8, previous: u64, expiry: u64) -> bool {
   // Persistent keys have no deadline, so they behave as infinite TTL.
   let current = (previous != 0).then_some(previous);
   (flags & NX != 0 && current.is_some())

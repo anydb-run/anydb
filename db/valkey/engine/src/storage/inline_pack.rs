@@ -33,9 +33,9 @@ pub(crate) const ENC_OUTLINE: u8 = 0;
 /// Value header tag for inline packed collections stored inside the main KV row.
 pub(crate) const ENC_INLINE: u8 = 1;
 /// Maximum element count eligible for `ENC_INLINE`.
-pub(super) const INLINE_MAX_LEN: usize = 32;
+pub(crate) const INLINE_MAX_LEN: usize = 32;
 /// Maximum encoded body byte length (including `ENC_INLINE` byte) eligible for `ENC_INLINE`.
-pub(super) const INLINE_MAX_BYTES: usize = 512;
+pub(crate) const INLINE_MAX_BYTES: usize = 512;
 
 fn push_var_u32(out: &mut Vec<u8>, mut val: u32) {
   loop {
@@ -169,9 +169,24 @@ pub(super) fn decode_inline_hash(body: &[u8]) -> Result<Vec<InlinePair>> {
 
 /// Looks up one field inside an inline hash body without allocating.
 pub(crate) fn inline_hash_get<'a>(body: &'a [u8], target: &[u8]) -> Result<Option<&'a [u8]>> {
+  let mut one = [None];
+  inline_hash_get_many(body, &[target], &mut one)?;
+  Ok(one[0])
+}
+
+/// Looks up multiple fields in a single pass over an inline hash body without
+/// decoding or allocating unrequested entries.
+pub(crate) fn inline_hash_get_many<'a>(
+  body: &'a [u8],
+  targets: &[&[u8]],
+  out: &mut [Option<&'a [u8]>],
+) -> Result<()> {
+  if out.len() != targets.len() {
+    return Err(Failure::Storage);
+  }
+  out.fill(None);
   let mut at = 0_usize;
   let cnt = take_inline_count(body, &mut at)?;
-  let mut found = None;
   let mut prev: Option<&[u8]> = None;
   for _ in 0..cnt {
     let field = take_bytes(body, &mut at)?;
@@ -180,14 +195,16 @@ pub(crate) fn inline_hash_get<'a>(body: &'a [u8], target: &[u8]) -> Result<Optio
     }
     prev = Some(field);
     let val = take_bytes(body, &mut at)?;
-    if field == target {
-      found = Some(val);
+    for (idx, &target) in targets.iter().enumerate() {
+      if field == target {
+        out[idx] = Some(val);
+      }
     }
   }
   if at != body.len() {
     return Err(Failure::Storage);
   }
-  Ok(found)
+  Ok(())
 }
 
 /// Encodes sorted unique set members if within `len <= 32 && <= 512 B`.
@@ -408,4 +425,190 @@ pub(super) fn decode_inline_list(body: &[u8]) -> Result<Vec<Vec<u8>>> {
     return Err(Failure::Storage);
   }
   Ok(out)
+}
+
+/// Result of pushing items into an inline list.
+pub(crate) struct InlineListPush {
+  pub len: usize,
+  pub encoded: Vec<u8>,
+}
+
+/// Result of popping a single element from an inline list.
+pub(crate) struct InlineListPopOne<'a> {
+  pub item: &'a [u8],
+  pub rem: Option<Vec<u8>>,
+}
+
+/// Result of popping multiple elements from an inline list.
+pub(crate) struct InlineListPopMany<'a> {
+  pub items: Vec<&'a [u8]>,
+  pub rem: Option<Vec<u8>>,
+}
+
+/// Pushes `items` onto an optional `ENC_INLINE` list without decoding existing elements.
+///
+/// Returns `Ok(Some(InlineListPush))` when the resulting list fits inline bounds,
+/// or `Ok(None)` when it overflows into outline chunk storage.
+pub(crate) fn inline_list_push<'a, I>(
+  existing: Option<&[u8]>,
+  left: bool,
+  items: I,
+) -> Result<Option<InlineListPush>>
+where
+  I: DoubleEndedIterator<Item = &'a [u8]> + ExactSizeIterator,
+{
+  let add_cnt = items.len();
+  if add_cnt == 0 {
+    return Err(Failure::Storage);
+  }
+  let (existing_cnt, existing_payload) = match existing {
+    None => (0_usize, &[][..]),
+    Some(body) => {
+      let mut at = 0_usize;
+      let cnt = take_inline_count(body, &mut at)?;
+      let items_start = at;
+      for _ in 0..cnt {
+        take_bytes(body, &mut at)?;
+      }
+      if at != body.len() {
+        return Err(Failure::Storage);
+      }
+      (cnt, &body[items_start..])
+    }
+  };
+  let Some(new_cnt) = existing_cnt.checked_add(add_cnt) else {
+    return Ok(None);
+  };
+  if new_cnt > INLINE_MAX_LEN {
+    return Ok(None);
+  }
+  let new_cnt_u32 = u32::try_from(new_cnt).map_err(|_| Failure::Storage)?;
+  let mut out = Vec::with_capacity((64).max(existing_payload.len() + 16));
+  out.push(ENC_INLINE);
+  push_var_u32(&mut out, new_cnt_u32);
+  if left {
+    for item in items.rev() {
+      if item.len() > INLINE_MAX_BYTES {
+        return Ok(None);
+      }
+      push_bytes(&mut out, item)?;
+      if out.len() + existing_payload.len() > INLINE_MAX_BYTES {
+        return Ok(None);
+      }
+    }
+    out.extend_from_slice(existing_payload);
+  } else {
+    out.extend_from_slice(existing_payload);
+    for item in items {
+      if item.len() > INLINE_MAX_BYTES {
+        return Ok(None);
+      }
+      push_bytes(&mut out, item)?;
+      if out.len() > INLINE_MAX_BYTES {
+        return Ok(None);
+      }
+    }
+  }
+  if out.len() > INLINE_MAX_BYTES {
+    return Ok(None);
+  }
+  Ok(Some(InlineListPush {
+    len: new_cnt,
+    encoded: out,
+  }))
+}
+
+/// Pops one head (`left = true`) or tail (`left = false`) element from an `ENC_INLINE`
+/// list, returning the borrowed element slice and the re-encoded remainder (`None` if empty).
+pub(crate) fn inline_list_pop_one(body: &[u8], left: bool) -> Result<InlineListPopOne<'_>> {
+  let mut at = 0_usize;
+  let cnt = take_inline_count(body, &mut at)?;
+  let items_start = at;
+  let first_val = take_bytes(body, &mut at)?;
+  let first_end = at;
+  let mut last_hdr_start = items_start;
+  let mut last_val = first_val;
+  for _ in 1..cnt {
+    last_hdr_start = at;
+    last_val = take_bytes(body, &mut at)?;
+  }
+  if at != body.len() {
+    return Err(Failure::Storage);
+  }
+  if cnt == 1 {
+    return Ok(InlineListPopOne {
+      item: first_val,
+      rem: None,
+    });
+  }
+  let (popped, rest_slice) = if left {
+    (first_val, &body[first_end..])
+  } else {
+    (last_val, &body[items_start..last_hdr_start])
+  };
+  let rem_cnt = u32::try_from(cnt - 1).map_err(|_| Failure::Storage)?;
+  let mut out = Vec::with_capacity(2 + rest_slice.len());
+  out.push(ENC_INLINE);
+  push_var_u32(&mut out, rem_cnt);
+  out.extend_from_slice(rest_slice);
+  Ok(InlineListPopOne {
+    item: popped,
+    rem: Some(out),
+  })
+}
+
+/// Pops up to `count` elements from an `ENC_INLINE` list without allocating per-item `Vec`s.
+pub(crate) fn inline_list_pop_many(
+  body: &[u8],
+  left: bool,
+  count: usize,
+) -> Result<InlineListPopMany<'_>> {
+  let mut at = 0_usize;
+  let cnt = take_inline_count(body, &mut at)?;
+  let items_start = at;
+  let mut spans = [(0_usize, 0_usize, 0_usize); INLINE_MAX_LEN];
+  for slot in &mut spans[..cnt] {
+    let hdr_start = at;
+    let val = take_bytes(body, &mut at)?;
+    let val_end = at;
+    let val_start = val_end - val.len();
+    *slot = (hdr_start, val_start, val_end);
+  }
+  if at != body.len() {
+    return Err(Failure::Storage);
+  }
+  let take = count.min(cnt);
+  let mut popped = Vec::with_capacity(take);
+  let rest_slice = if left {
+    for &(_, vs, ve) in &spans[..take] {
+      popped.push(&body[vs..ve]);
+    }
+    if take == cnt {
+      return Ok(InlineListPopMany {
+        items: popped,
+        rem: None,
+      });
+    }
+    &body[spans[take].0..]
+  } else {
+    for &(_, vs, ve) in spans[cnt - take..cnt].iter().rev() {
+      popped.push(&body[vs..ve]);
+    }
+    if take == cnt {
+      return Ok(InlineListPopMany {
+        items: popped,
+        rem: None,
+      });
+    }
+    &body[items_start..spans[cnt - take].0]
+  };
+  let rem_cnt = u32::try_from(cnt - take).map_err(|_| Failure::Storage)?;
+  let mut out = Vec::with_capacity(2 + rest_slice.len());
+  out.push(ENC_INLINE);
+  push_var_u32(&mut out, rem_cnt);
+  out.extend_from_slice(rest_slice);
+  Ok(InlineListPopMany {
+    items: popped,
+    rem: Some(out),
+  })
 }

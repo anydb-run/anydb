@@ -1,6 +1,6 @@
 //! Worker metering helper and the VALKEY collector pump.
 
-use core::time::Duration;
+use core::{mem, time::Duration};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{RawUsageDelta, TimeoutBudget, now_ms};
@@ -10,12 +10,12 @@ use anydb_spi_type::EngineId;
 use anydb_usage::{KvUsageStore, boot_epoch_from, channel_pair};
 use anydb_usage_worker::FLUSH_INTERVAL_MS;
 use anydb_valkey_proto::put_error;
-use hio_buf::{BufPool, LocalBufMut, PooledBuf, WriteRentExt};
+use hio_buf::{BufPool, LocalBufMut, PooledBuf, SizeClass, Slice, WriteRentExt};
 use hio_exec::{
   Either, ReclaimId, select, sleep, try_now_ns, try_register_reclaim, unregister_reclaim,
 };
 use hio_sync::{AbortSource, Semaphore};
-use hio_trait::{AsyncReadRent, AsyncWriteRent, ReclaimHook};
+use hio_trait::{AsyncReadRent, AsyncWriteRent, IoBufMut, ReclaimHook};
 
 use super::{Acceptor, ConnCtx, OVERSIZE_ERR, ServeSetup, accept_loop};
 use crate::{
@@ -65,9 +65,270 @@ impl Drop for MeteredUsage<'_> {
 }
 
 const MAX_RETAINED_BUF_CAP: usize = 64 * 1024;
+const MIN_TAIL_READ: usize = 4 * 1024;
 
 thread_local! {
   pub(super) static READ_POOL: BufPool = BufPool::new();
+}
+
+enum RecvStorage {
+  Pooled(PooledBuf),
+  Heap(Vec<u8>),
+}
+
+impl RecvStorage {
+  fn as_slice(&self) -> &[u8] {
+    match self {
+      Self::Pooled(buf) => buf.as_slice(),
+      Self::Heap(vec) => vec.as_slice(),
+    }
+  }
+
+  fn cap(&self) -> usize {
+    match self {
+      Self::Pooled(buf) => buf.cap(),
+      Self::Heap(vec) => vec.capacity(),
+    }
+  }
+
+  fn copy_within_front(&mut self, from: usize, len: usize) {
+    let live = len - from;
+    match self {
+      Self::Pooled(buf) => {
+        buf.as_mut_slice().copy_within(from..len, 0);
+        buf.truncate(live);
+      }
+      Self::Heap(vec) => {
+        vec.copy_within(from..len, 0);
+        vec.truncate(live);
+      }
+    }
+  }
+
+  fn clear(&mut self) {
+    match self {
+      Self::Pooled(buf) => buf.clear(),
+      Self::Heap(vec) => vec.clear(),
+    }
+  }
+}
+
+/// Single contiguous receive window eliminating double-copying across pipeline batches.
+///
+/// Empty reads lease a 16 KiB `PooledBuf` directly from `READ_POOL`. Unconsumed
+/// partial frames remain in place across `OUTPUT_WATERMARK` flushes and grow to
+/// 64 KiB pooled or heap storage only when needed, releasing oversized heap
+/// storage back to `READ_POOL` once fully consumed.
+pub(super) struct RecvWindow {
+  storage: RecvStorage,
+  pos: usize,
+  len: usize,
+}
+
+impl RecvWindow {
+  pub(super) fn new(pool: &BufPool) -> Self {
+    Self {
+      storage: RecvStorage::Pooled(pool.alloc(SizeClass::K16)),
+      pos: 0,
+      len: 0,
+    }
+  }
+
+  #[inline]
+  pub(super) fn is_empty(&self) -> bool {
+    self.pos >= self.len
+  }
+
+  #[inline]
+  pub(super) fn unread_len(&self) -> usize {
+    self.len.saturating_sub(self.pos)
+  }
+
+  #[inline]
+  pub(super) fn unread(&self) -> &[u8] {
+    &self.storage.as_slice()[self.pos..self.len]
+  }
+
+  pub(super) fn consume(&mut self, count: usize, pool: &BufPool) {
+    self.pos = self.pos.saturating_add(count).min(self.len);
+    if self.pos >= self.len {
+      self.reset(pool);
+    }
+  }
+
+  fn reset(&mut self, pool: &BufPool) {
+    self.pos = 0;
+    self.len = 0;
+    match &mut self.storage {
+      RecvStorage::Pooled(buf) => {
+        if buf.cap() > SizeClass::K16.block_size() {
+          self.storage = RecvStorage::Pooled(pool.alloc(SizeClass::K16));
+        } else {
+          buf.clear();
+        }
+      }
+      RecvStorage::Heap(_) => {
+        self.storage = RecvStorage::Pooled(pool.alloc(SizeClass::K16));
+      }
+    }
+  }
+
+  fn compact(&mut self) {
+    if self.pos == 0 {
+      return;
+    }
+    if self.pos >= self.len {
+      self.storage.clear();
+      self.pos = 0;
+      self.len = 0;
+      return;
+    }
+    let live = self.len - self.pos;
+    self.storage.copy_within_front(self.pos, self.len);
+    self.pos = 0;
+    self.len = live;
+  }
+
+  fn ensure_room(&mut self, need: usize, max_pending: usize, pool: &BufPool) -> bool {
+    let unread = self.unread_len();
+    if unread.saturating_add(need) > max_pending {
+      return false;
+    }
+    if self.storage.cap().saturating_sub(self.len) >= need {
+      return true;
+    }
+    if self.pos > 0 {
+      self.compact();
+      if self.storage.cap().saturating_sub(self.len) >= need {
+        return true;
+      }
+    }
+    let want = self
+      .len
+      .saturating_add(need)
+      .max(self.storage.cap().saturating_mul(2))
+      .min(max_pending);
+    let mut next = if want <= SizeClass::K64.block_size()
+      && let Some(mut pooled) = pool.alloc_for(want)
+    {
+      if unread > 0 {
+        pooled.open_mut(0, unread).copy_from_slice(self.unread());
+      }
+      RecvStorage::Pooled(pooled)
+    } else {
+      let mut vec = Vec::with_capacity(want);
+      if unread > 0 {
+        vec.extend_from_slice(self.unread());
+      }
+      RecvStorage::Heap(vec)
+    };
+    mem::swap(&mut self.storage, &mut next);
+    self.pos = 0;
+    self.len = unread;
+    true
+  }
+
+  pub(super) fn append(&mut self, src: &[u8], max_pending: usize, pool: &BufPool) -> bool {
+    if src.is_empty() {
+      return true;
+    }
+    if !self.ensure_room(src.len(), max_pending, pool) {
+      return false;
+    }
+    match &mut self.storage {
+      RecvStorage::Pooled(buf) => {
+        buf.open_mut(self.len, src.len()).copy_from_slice(src);
+      }
+      RecvStorage::Heap(vec) => {
+        vec.extend_from_slice(src);
+      }
+    }
+    self.len += src.len();
+    true
+  }
+
+  /// Takes an empty `PooledBuf` for zero-copy reading; caller must call `finish_empty_read` or
+  /// `reinstall_empty` if cancelled.
+  pub(super) fn take_empty_pooled(&mut self, pool: &BufPool) -> PooledBuf {
+    self.pos = 0;
+    self.len = 0;
+    let prev = mem::replace(&mut self.storage, RecvStorage::Heap(Vec::new()));
+    match prev {
+      RecvStorage::Pooled(mut buf) => {
+        buf.clear();
+        buf
+      }
+      RecvStorage::Heap(_) => pool.alloc(SizeClass::K16),
+    }
+  }
+
+  pub(super) fn finish_empty_read(&mut self, buf: PooledBuf, read_n: usize) {
+    self.storage = RecvStorage::Pooled(buf);
+    self.pos = 0;
+    self.len = read_n;
+  }
+
+  pub(super) fn reinstall_empty(&mut self, pool: &BufPool) {
+    self.storage = RecvStorage::Pooled(pool.alloc(SizeClass::K16));
+    self.pos = 0;
+    self.len = 0;
+  }
+
+  /// Reads directly into the tail of a non-empty window without copying when the
+  /// caller will not cancel the future (unauthenticated connections).
+  pub(super) async fn read_tail<S: AsyncReadRent>(
+    &mut self,
+    stream: &mut S,
+    max_pending: usize,
+    timeout: Duration,
+    pool: &BufPool,
+  ) -> Option<usize> {
+    let min_need = MIN_TAIL_READ.min(max_pending.saturating_sub(self.unread_len()));
+    if min_need == 0 || !self.ensure_room(min_need, max_pending, pool) {
+      return None;
+    }
+    let unread = self.unread_len();
+    let max_add = max_pending.saturating_sub(unread);
+    if max_add == 0 {
+      return None;
+    }
+    let start = self.len;
+    let end = start.saturating_add(self.storage.cap().saturating_sub(start).min(max_add));
+    let owned = mem::replace(&mut self.storage, RecvStorage::Heap(Vec::new()));
+    let (n, restored) = match owned {
+      RecvStorage::Pooled(buf) => {
+        let (n, buf) = read_into_slice(stream, buf, start, end, timeout).await?;
+        (n, RecvStorage::Pooled(buf))
+      }
+      RecvStorage::Heap(buf) => {
+        let (n, buf) = read_into_slice(stream, buf, start, end, timeout).await?;
+        (n, RecvStorage::Heap(buf))
+      }
+    };
+    self.storage = restored;
+    self.len = start.saturating_add(n);
+    Some(n)
+  }
+}
+
+async fn read_into_slice<S: AsyncReadRent, B: IoBufMut>(
+  stream: &mut S,
+  buf: B,
+  start: usize,
+  end: usize,
+  timeout: Duration,
+) -> Option<(usize, B)> {
+  let Ok(view) = Slice::new_mut_keep(buf, start, end) else {
+    return None;
+  };
+  let (read, view) = match select(stream.read(view), sleep(timeout)).await {
+    Either::Left(pair) => pair,
+    Either::Right(()) => return None,
+  };
+  let Ok(n) = read else {
+    return None;
+  };
+  Some((n, view.into_inner()))
 }
 
 #[inline]

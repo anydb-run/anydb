@@ -12,10 +12,10 @@ use hio_buf::LocalBuf;
 #[path = "frame_encode.rs"]
 mod encode_impl;
 
-pub use encode_impl::{encode, encode_vec};
+pub use encode_impl::{encode, encode_vec, format_i64, format_u64};
 pub(crate) use encode_impl::{
-  format_double_text, put_agg_len, put_bulk_len, put_double_text, put_i64, reject_crlf,
-  validate_bignum, validate_verbatim,
+  format_double_text, put_double_text, put_prefixed_agg, put_prefixed_bulk_payload,
+  put_prefixed_i64, reject_crlf, validate_bignum, validate_verbatim,
 };
 
 pub use crate::frame_cmd::RespCmdCursor;
@@ -24,6 +24,7 @@ use crate::{
   command::CmdArgLi,
   error::{Error, Result},
   frame_cmd::{CmdLimit, parse_resp_cmd},
+  scan::find_cr_or_lf,
 };
 
 /// Maximum nesting depth accepted by the decoder and encoder.
@@ -267,26 +268,22 @@ impl<'a> RespDecoder<'a> {
   fn read_line(&mut self) -> Result<&'a [u8]> {
     let rest = self.raw.get(self.pos..).ok_or(Error::Incomplete)?;
     let scan_end = rest.len().min(INLINE_MAX_BYTES + CRLF.len());
-    let mut idx = 0_usize;
-    while idx < scan_end {
-      match rest[idx] {
-        b'\r' => {
-          if idx + 1 >= rest.len() {
-            return Err(Error::Incomplete);
-          }
-          if rest[idx + 1] != b'\n' {
-            return Err(Error::Newline);
-          }
-          if idx > INLINE_MAX_BYTES {
-            return Err(Error::Length);
-          }
-          let line = &rest[..idx];
-          self.pos += idx + CRLF.len();
-          return Ok(line);
-        }
-        b'\n' => return Err(Error::Newline),
-        _ => idx += 1,
+    if let Some(idx) = find_cr_or_lf(&rest[..scan_end]) {
+      if rest[idx] == b'\n' {
+        return Err(Error::Newline);
       }
+      if idx + 1 >= rest.len() {
+        return Err(Error::Incomplete);
+      }
+      if rest[idx + 1] != b'\n' {
+        return Err(Error::Newline);
+      }
+      if idx > INLINE_MAX_BYTES {
+        return Err(Error::Length);
+      }
+      let line = &rest[..idx];
+      self.pos += idx + CRLF.len();
+      return Ok(line);
     }
     if rest.len() > INLINE_MAX_BYTES {
       Err(Error::Length)

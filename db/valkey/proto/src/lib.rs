@@ -18,6 +18,7 @@ mod frame;
 mod frame_cmd;
 mod inline;
 pub mod reply;
+mod scan;
 
 pub use command::{AuthArg, AuthPair, CmdArgLi, HelloArg};
 pub use command_table::{
@@ -28,7 +29,7 @@ pub use command_table::{
 pub use error::{Error, Result};
 pub use frame::{
   CRLF, MAX_AGGREGATE_LEN, MAX_BULK_LEN, MAX_DEPTH, RespArray, RespCmdCursor, RespDecoder,
-  RespFrame, RespMap, RespMapEntry, RespVersion, encode, encode_vec,
+  RespFrame, RespMap, RespMapEntry, RespVersion, encode, encode_vec, format_i64, format_u64,
 };
 pub use frame_cmd::CmdLimit;
 pub use inline::{CmdArg, Request, RequestCursor, RequestDecoder, parse_inline};
@@ -39,6 +40,7 @@ pub use reply::{
   put_noproto, put_null, put_ok, put_pong, put_push_len, put_queued, put_reply_frame,
   put_reply_frame_limited, put_set_len, put_simple, put_verbatim, put_wrongtype,
 };
+pub use scan::{find_byte, find_cr_or_lf, find_crlf};
 
 /// Default Valkey listener port (`6379`).
 pub const DEFAULT_PORT: u16 = EngineId::VALKEY_DEFAULT_PORT;

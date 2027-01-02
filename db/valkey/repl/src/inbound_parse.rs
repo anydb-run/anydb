@@ -2,7 +2,7 @@
 
 use core::str::from_utf8;
 
-use anydb_valkey_proto::RespFrame;
+use anydb_valkey_proto::{RespFrame, find_byte, find_crlf};
 
 use crate::{
   error::{Error, Result},
@@ -38,7 +38,8 @@ pub(super) fn skip_heartbeat(input: &mut Vec<u8>) {
 
 /// Removes and returns one CRLF-terminated line.
 pub(super) fn take_line(input: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
-  let Some(pos) = input.windows(2).position(|pair| pair == b"\r\n") else {
+  let limit = input.len().min(MAX_REPLICA_LINE_BYTES + 2);
+  let Some(pos) = find_crlf(&input[..limit]) else {
     if input.len() > MAX_REPLICA_LINE_BYTES {
       return Err(Error::Corrupt);
     }
@@ -80,10 +81,19 @@ pub(super) fn parse_decimal(raw: &[u8]) -> Result<u64> {
 
 /// Finds the first occurrence of `marker`.
 pub(super) fn find_marker(raw: &[u8], marker: &[u8]) -> Option<usize> {
+  let (&first, rest) = marker.split_first()?;
   if raw.len() < marker.len() {
     return None;
   }
-  raw
-    .windows(marker.len())
-    .position(|window| window == marker)
+  let mut pos = 0_usize;
+  let last_start = raw.len() - marker.len();
+  while pos <= last_start {
+    let rel = find_byte(&raw[pos..=last_start], first)?;
+    let start = pos + rel;
+    if raw[start + 1..start + marker.len()] == *rest {
+      return Some(start);
+    }
+    pos = start + 1;
+  }
+  None
 }

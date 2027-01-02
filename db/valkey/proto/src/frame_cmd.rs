@@ -6,6 +6,7 @@ use crate::{
   error::{Error, Result},
   frame::{CRLF, MAX_AGGREGATE_LEN, MAX_BULK_LEN, parse_i64},
   inline::CmdArg,
+  scan::find_crlf as scan_crlf,
 };
 
 const INLINE_STACK_SPANS: usize = 8;
@@ -101,7 +102,7 @@ impl RespCmdCursor {
 #[inline]
 fn find_crlf(raw: &[u8]) -> Option<usize> {
   let limit = raw.len().min(INLINE_MAX_BYTES + CRLF.len());
-  raw[..limit].windows(CRLF.len()).position(|win| win == CRLF)
+  scan_crlf(&raw[..limit])
 }
 
 fn parse_len_bytes(line: &[u8], limit: usize) -> Result<Option<usize>> {

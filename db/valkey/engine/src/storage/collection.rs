@@ -4,11 +4,8 @@ use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::CmdArg;
 
 use super::{
-  Batch, Failure, HASH_SUBKEY_TAG, Result, SYNTAX, TAG_HASH, WRONGTYPE, count_reply,
-  decode_instance_head_ext,
-  inline_pack::{ENC_INLINE, inline_hash_get},
-  inline_state::HashState,
-  instance_subkey, instance_subkey_prefix, prefix_end, split,
+  Batch, Failure, HASH_SUBKEY_TAG, Result, SYNTAX, TAG_HASH, count_reply, inline_state::HashState,
+  instance_subkey, instance_subkey_prefix, prefix_end,
 };
 
 #[derive(Clone, Copy)]
@@ -82,34 +79,13 @@ impl<'a, K: KvStore> Batch<'a, K> {
         count_reply(added)
       }
       HashCmd::Hget => {
-        let Some(raw) = self.txn.get(&k, None).await? else {
-          return Ok(Reply::NullBulk);
-        };
-        let (expiry, tag, body) = split(&raw)?;
-        if expiry != 0 && expiry <= self.now {
-          return Ok(Reply::NullBulk);
-        }
-        if tag != TAG_HASH {
-          return Err(WRONGTYPE);
-        }
         let field = args.get(1).ok_or(SYNTAX)?.as_bytes();
-        if body.first().copied() == Some(ENC_INLINE) {
-          return Ok(
-            inline_hash_get(body, field)?.map_or(Reply::NullBulk, |v| Reply::Bulk(v.to_vec())),
-          );
-        }
-        let (instance, _, has_field_ttl) = decode_instance_head_ext(body)?;
-        let subkey = instance_subkey(&k, HASH_SUBKEY_TAG, instance, field);
-        let Some(val) = self.txn.get(&subkey, None).await? else {
-          return Ok(Reply::NullBulk);
-        };
-        if has_field_ttl
-          && let Some(ts) = self.load_field_expiry(&k, instance, field).await?
-          && ts <= self.now
-        {
-          return Ok(Reply::NullBulk);
-        }
-        Ok(Reply::Bulk(val))
+        Ok(
+          self
+            .load_hash_field(&k, field)
+            .await?
+            .map_or(Reply::NullBulk, Reply::Bulk),
+        )
       }
       HashCmd::Hdel => match self.load_hash_state(&k).await? {
         None => Ok(Reply::Integer(0)),

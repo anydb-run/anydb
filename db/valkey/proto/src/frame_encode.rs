@@ -4,7 +4,65 @@ use hio_buf::LocalBufMut;
 use zmij::Buffer as ZmijBuffer;
 
 use super::{CRLF, MAX_AGGREGATE_LEN, MAX_BULK_LEN, MAX_DEPTH, RespFrame, RespMap, RespVersion};
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  scan::find_cr_or_lf,
+};
+
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
+#[inline]
+fn write_u64_back(mut rest: u64, buf: &mut [u8], mut idx: usize) -> usize {
+  while rest >= 100 {
+    let d = usize::from((rest % 100).to_le_bytes()[0]) * 2;
+    rest /= 100;
+    idx -= 2;
+    buf[idx] = DEC_DIGITS_LUT[d];
+    buf[idx + 1] = DEC_DIGITS_LUT[d + 1];
+  }
+  if rest >= 10 {
+    let d = usize::from(rest.to_le_bytes()[0]) * 2;
+    idx -= 2;
+    buf[idx] = DEC_DIGITS_LUT[d];
+    buf[idx + 1] = DEC_DIGITS_LUT[d + 1];
+  } else {
+    idx -= 1;
+    buf[idx] = b'0' + rest.to_le_bytes()[0];
+  }
+  idx
+}
+
+/// Formats an unsigned 64-bit decimal integer into `buf` without heap allocation.
+#[inline]
+#[must_use]
+pub fn format_u64(raw: u64, buf: &mut [u8; 20]) -> &[u8] {
+  let end = buf.len();
+  let idx = write_u64_back(raw, buf, end);
+  &buf[idx..]
+}
+
+/// Formats a signed 64-bit decimal integer into `buf` without heap allocation.
+#[inline]
+#[must_use]
+pub fn format_i64(raw: i64, buf: &mut [u8; 20]) -> &[u8] {
+  let end = buf.len();
+  let mut idx = write_u64_back(raw.unsigned_abs(), buf, end);
+  if raw < 0 {
+    idx -= 1;
+    buf[idx] = b'-';
+  }
+  &buf[idx..]
+}
 
 /// Encodes one frame into a fresh byte vector.
 pub fn encode_vec(frame: &RespFrame<'_>, version: RespVersion) -> Result<Vec<u8>> {
@@ -45,16 +103,12 @@ fn encode_depth(
       out.put_slice(CRLF);
     }
     RespFrame::Integer(raw) => {
-      out.put_u8(b':');
-      put_i64(*raw, out);
-      out.put_slice(CRLF);
+      put_prefixed_i64(b':', *raw, out);
     }
     RespFrame::Bulk(raw) => put_bulk(*raw, out)?,
     RespFrame::Array(raw) => match raw {
       Some(item_li) => {
-        out.put_u8(b'*');
-        put_agg_len(item_li.len(), out)?;
-        out.put_slice(CRLF);
+        put_prefixed_agg(b'*', item_li.len(), out)?;
         for item in item_li {
           encode_depth(item, version, out, depth + 1)?;
         }
@@ -72,9 +126,7 @@ fn encode_depth(
       require_resp3(version)?;
       match raw {
         Some(item_li) => {
-          out.put_u8(b'~');
-          put_agg_len(item_li.len(), out)?;
-          out.put_slice(CRLF);
+          put_prefixed_agg(b'~', item_li.len(), out)?;
           for item in item_li {
             encode_depth(item, version, out, depth + 1)?;
           }
@@ -110,19 +162,11 @@ fn encode_depth(
     RespFrame::Verbatim(raw) => {
       require_resp3(version)?;
       validate_verbatim(raw)?;
-      out.put_u8(b'=');
-      put_bulk_len(raw.len(), out)?;
-      out.put_slice(CRLF);
-      out.put_slice(raw);
-      out.put_slice(CRLF);
+      put_prefixed_bulk_payload(b'=', raw, out)?;
     }
     RespFrame::BlobError(raw) => {
       require_resp3(version)?;
-      out.put_u8(b'!');
-      put_bulk_len(raw.len(), out)?;
-      out.put_slice(CRLF);
-      out.put_slice(raw);
-      out.put_slice(CRLF);
+      put_prefixed_bulk_payload(b'!', raw, out)?;
     }
     RespFrame::Attribute(pair_li) => {
       require_resp3(version)?;
@@ -130,9 +174,7 @@ fn encode_depth(
     }
     RespFrame::Push(item_li) => {
       require_resp3(version)?;
-      out.put_u8(b'>');
-      put_agg_len(item_li.len(), out)?;
-      out.put_slice(CRLF);
+      put_prefixed_agg(b'>', item_li.len(), out)?;
       for item in item_li {
         encode_depth(item, version, out, depth + 1)?;
       }
@@ -143,16 +185,12 @@ fn encode_depth(
 
 fn put_bulk(raw: Option<&[u8]>, out: &mut LocalBufMut) -> Result<()> {
   match raw {
-    Some(bytes) => {
-      out.put_u8(b'$');
-      put_bulk_len(bytes.len(), out)?;
-      out.put_slice(CRLF);
-      out.put_slice(bytes);
-      out.put_slice(CRLF);
+    Some(bytes) => put_prefixed_bulk_payload(b'$', bytes, out),
+    None => {
+      out.put_slice(b"$-1\r\n");
+      Ok(())
     }
-    None => out.put_slice(b"$-1\r\n"),
   }
-  Ok(())
 }
 
 fn put_pair_list(
@@ -162,9 +200,7 @@ fn put_pair_list(
   out: &mut LocalBufMut,
   depth: usize,
 ) -> Result<()> {
-  out.put_u8(tag);
-  put_agg_len(pair_li.len(), out)?;
-  out.put_slice(CRLF);
+  put_prefixed_agg(tag, pair_li.len(), out)?;
   for (key, value) in pair_li {
     encode_depth(key, version, out, depth + 1)?;
     encode_depth(value, version, out, depth + 1)?;
@@ -200,7 +236,7 @@ pub(crate) fn validate_bignum(raw: &[u8]) -> Result<()> {
 /// Simple strings, simple errors and big numbers end at the first CRLF, so a
 /// payload carrying either byte would let a caller inject an extra frame.
 pub(crate) fn reject_crlf(raw: &[u8]) -> Result<()> {
-  if raw.iter().any(|&byte| byte == b'\r' || byte == b'\n') {
+  if find_cr_or_lf(raw).is_some() {
     Err(Error::Newline)
   } else {
     Ok(())
@@ -216,44 +252,58 @@ fn require_resp3(version: RespVersion) -> Result<()> {
   }
 }
 
-pub(crate) fn put_bulk_len(len: usize, out: &mut LocalBufMut) -> Result<()> {
-  if len > MAX_BULK_LEN {
-    return Err(Error::Length);
-  }
-  put_len(len, out)
-}
-
-pub(crate) fn put_agg_len(len: usize, out: &mut LocalBufMut) -> Result<()> {
-  if len > MAX_AGGREGATE_LEN {
-    return Err(Error::Length);
-  }
-  put_len(len, out)
-}
-
-fn put_len(len: usize, out: &mut LocalBufMut) -> Result<()> {
-  let raw = i64::try_from(len).map_err(|_| Error::Length)?;
-  put_i64(raw, out);
-  Ok(())
-}
-
-/// Writes a signed decimal integer without an intermediate allocation.
-pub(crate) fn put_i64(raw: i64, out: &mut LocalBufMut) {
-  let mut buf = [0_u8; 20];
-  let mut idx = buf.len();
-  let mut rest = raw.unsigned_abs();
-  loop {
-    idx -= 1;
-    buf[idx] = b'0' + (rest % 10) as u8;
-    rest /= 10;
-    if rest == 0 {
-      break;
-    }
-  }
+/// Writes `<tag><raw>\r\n` in a single buffer copy.
+#[inline]
+pub(crate) fn put_prefixed_i64(tag: u8, raw: i64, out: &mut LocalBufMut) {
+  let mut buf = [0_u8; 23];
+  buf[21] = b'\r';
+  buf[22] = b'\n';
+  let mut idx = write_u64_back(raw.unsigned_abs(), &mut buf, 21);
   if raw < 0 {
     idx -= 1;
     buf[idx] = b'-';
   }
+  idx -= 1;
+  buf[idx] = tag;
   out.put_slice(&buf[idx..]);
+}
+
+#[inline]
+fn format_prefixed_len(tag: u8, len: usize, buf: &mut [u8; 23]) -> &[u8] {
+  buf[21] = b'\r';
+  buf[22] = b'\n';
+  let mut idx = write_u64_back(len as u64, buf, 21);
+  idx -= 1;
+  buf[idx] = tag;
+  &buf[idx..]
+}
+
+#[inline]
+pub(crate) fn put_prefixed_agg(tag: u8, len: usize, out: &mut LocalBufMut) -> Result<()> {
+  if len > MAX_AGGREGATE_LEN {
+    return Err(Error::Length);
+  }
+  let mut buf = [0_u8; 23];
+  out.put_slice(format_prefixed_len(tag, len, &mut buf));
+  Ok(())
+}
+
+#[inline]
+pub(crate) fn put_prefixed_bulk_payload(
+  tag: u8,
+  payload: &[u8],
+  out: &mut LocalBufMut,
+) -> Result<()> {
+  if payload.len() > MAX_BULK_LEN {
+    return Err(Error::Length);
+  }
+  let mut buf = [0_u8; 23];
+  let hdr = format_prefixed_len(tag, payload.len(), &mut buf);
+  out.reserve(hdr.len() + payload.len() + CRLF.len());
+  out.put_slice(hdr);
+  out.put_slice(payload);
+  out.put_slice(CRLF);
+  Ok(())
 }
 
 /// Formats a double into `buf` using the shared RESP2/RESP3 textual form.

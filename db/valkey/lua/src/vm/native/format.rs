@@ -2,6 +2,8 @@
 
 use core::iter::repeat_n;
 
+use anydb_valkey_proto::format_u64;
+
 use super::MAX_LUA_STRING_BYTES;
 use crate::{Error, Result, rt::Value};
 
@@ -135,13 +137,16 @@ pub(super) fn format(fmt: &[u8], arg_li: &[Value]) -> Result<Vec<u8>> {
         arg_idx += 1;
         let raw = checked_i64(number_arg(&value)?)?;
         let sign = sign_of(raw < 0, flag);
-        let body = raw.unsigned_abs().to_string().into_bytes();
-        numeric(&mut out, &sign, &body, width, &flag)?;
+        let mut buf = [0_u8; 20];
+        let body = format_u64(raw.unsigned_abs(), &mut buf);
+        numeric(&mut out, &sign, body, width, &flag)?;
       }
       b'u' => {
         arg_idx += 1;
         let raw = checked_u64(number_arg(&value)?)?;
-        numeric(&mut out, &[], raw.to_string().as_bytes(), width, &flag)?;
+        let mut buf = [0_u8; 20];
+        let body = format_u64(raw, &mut buf);
+        numeric(&mut out, &[], body, width, &flag)?;
       }
       b'o' => {
         arg_idx += 1;

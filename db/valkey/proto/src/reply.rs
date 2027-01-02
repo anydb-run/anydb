@@ -13,8 +13,9 @@ use zmij::Buffer as ZmijBuffer;
 use crate::{
   error::{Error, Result},
   frame::{
-    CRLF, MAX_DEPTH, RespFrame, RespMap, RespVersion, format_double_text, put_agg_len,
-    put_bulk_len, put_double_text, put_i64, reject_crlf, validate_bignum, validate_verbatim,
+    CRLF, MAX_DEPTH, RespFrame, RespMap, RespVersion, format_double_text, put_double_text,
+    put_prefixed_agg, put_prefixed_bulk_payload, put_prefixed_i64, reject_crlf, validate_bignum,
+    validate_verbatim,
   },
 };
 
@@ -188,25 +189,19 @@ pub fn put_error(out: &mut LocalBufMut, raw: &[u8]) -> Result<()> {
 
 /// Writes a signed integer frame.
 pub fn put_integer(out: &mut LocalBufMut, value: i64) -> Result<()> {
-  out.put_u8(b':');
-  put_i64(value, out);
-  out.put_slice(CRLF);
+  put_prefixed_i64(b':', value, out);
   Ok(())
 }
 
 /// Writes a bulk string, or a null bulk string for `None`.
 pub fn put_bulk(out: &mut LocalBufMut, value: Option<&[u8]>) -> Result<()> {
   match value {
-    Some(raw) => {
-      out.put_u8(b'$');
-      put_bulk_len(raw.len(), out)?;
-      out.put_slice(CRLF);
-      out.put_slice(raw);
-      out.put_slice(CRLF);
+    Some(raw) => put_prefixed_bulk_payload(b'$', raw, out),
+    None => {
+      out.put_slice(b"$-1\r\n");
+      Ok(())
     }
-    None => out.put_slice(b"$-1\r\n"),
   }
-  Ok(())
 }
 
 /// Writes the dialect's null: `_\r\n` under RESP3, `$-1\r\n` under RESP2.
@@ -265,14 +260,7 @@ pub fn put_bignum(out: &mut LocalBufMut, version: RespVersion, raw: &[u8]) -> Re
 pub fn put_verbatim(out: &mut LocalBufMut, version: RespVersion, raw: &[u8]) -> Result<()> {
   validate_verbatim(raw)?;
   match version {
-    RespVersion::Resp3 => {
-      out.put_u8(b'=');
-      put_bulk_len(raw.len(), out)?;
-      out.put_slice(CRLF);
-      out.put_slice(raw);
-      out.put_slice(CRLF);
-      Ok(())
-    }
+    RespVersion::Resp3 => put_prefixed_bulk_payload(b'=', raw, out),
     // RESP2 has no verbatim type: Valkey's `addReplyVerbatim` drops the
     // three-byte format tag and its colon, keeping only the body.
     RespVersion::Resp2 => {
@@ -288,14 +276,7 @@ pub fn put_verbatim(out: &mut LocalBufMut, version: RespVersion, raw: &[u8]) -> 
 /// a single line.
 pub fn put_blob_error(out: &mut LocalBufMut, version: RespVersion, raw: &[u8]) -> Result<()> {
   match version {
-    RespVersion::Resp3 => {
-      out.put_u8(b'!');
-      put_bulk_len(raw.len(), out)?;
-      out.put_slice(CRLF);
-      out.put_slice(raw);
-      out.put_slice(CRLF);
-      Ok(())
-    }
+    RespVersion::Resp3 => put_prefixed_bulk_payload(b'!', raw, out),
     // RESP2 errors are single-line, so CR and LF become spaces instead of
     // terminating the error early and injecting another frame.
     RespVersion::Resp2 => {
@@ -316,72 +297,62 @@ pub fn put_blob_error(out: &mut LocalBufMut, version: RespVersion, raw: &[u8]) -
 /// Writes an array header, or a null array for `None`.
 pub fn put_array_len(out: &mut LocalBufMut, len: Option<usize>) -> Result<()> {
   match len {
-    Some(cnt) => {
-      out.put_u8(b'*');
-      put_agg_len(cnt, out)?;
-      out.put_slice(CRLF);
+    Some(cnt) => put_prefixed_agg(b'*', cnt, out),
+    None => {
+      out.put_slice(b"*-1\r\n");
+      Ok(())
     }
-    None => out.put_slice(b"*-1\r\n"),
   }
-  Ok(())
 }
 
 /// Writes a map header, downgrading to a flat array under RESP2.
 pub fn put_map_len(out: &mut LocalBufMut, version: RespVersion, len: Option<usize>) -> Result<()> {
   match (version, len) {
-    (RespVersion::Resp3, Some(cnt)) => {
-      out.put_u8(b'%');
-      put_agg_len(cnt, out)?;
-      out.put_slice(CRLF);
+    (RespVersion::Resp3, Some(cnt)) => put_prefixed_agg(b'%', cnt, out),
+    (RespVersion::Resp3, None) => {
+      out.put_slice(b"%-1\r\n");
+      Ok(())
     }
-    (RespVersion::Resp3, None) => out.put_slice(b"%-1\r\n"),
     (RespVersion::Resp2, Some(cnt)) => {
       let item_cnt = cnt.checked_mul(2).ok_or(Error::Length)?;
-      out.put_u8(b'*');
-      put_agg_len(item_cnt, out)?;
-      out.put_slice(CRLF);
+      put_prefixed_agg(b'*', item_cnt, out)
     }
-    (RespVersion::Resp2, None) => out.put_slice(b"*-1\r\n"),
+    (RespVersion::Resp2, None) => {
+      out.put_slice(b"*-1\r\n");
+      Ok(())
+    }
   }
-  Ok(())
 }
 
 /// Writes a set header, downgrading to an array under RESP2.
 pub fn put_set_len(out: &mut LocalBufMut, version: RespVersion, len: Option<usize>) -> Result<()> {
   match (version, len) {
-    (RespVersion::Resp3, Some(cnt)) => {
-      out.put_u8(b'~');
-      put_agg_len(cnt, out)?;
-      out.put_slice(CRLF);
+    (RespVersion::Resp3, Some(cnt)) => put_prefixed_agg(b'~', cnt, out),
+    (RespVersion::Resp3, None) => {
+      out.put_slice(b"~-1\r\n");
+      Ok(())
     }
-    (RespVersion::Resp3, None) => out.put_slice(b"~-1\r\n"),
-    (RespVersion::Resp2, Some(cnt)) => {
-      out.put_u8(b'*');
-      put_agg_len(cnt, out)?;
-      out.put_slice(CRLF);
+    (RespVersion::Resp2, Some(cnt)) => put_prefixed_agg(b'*', cnt, out),
+    (RespVersion::Resp2, None) => {
+      out.put_slice(b"*-1\r\n");
+      Ok(())
     }
-    (RespVersion::Resp2, None) => out.put_slice(b"*-1\r\n"),
   }
-  Ok(())
 }
 
 /// Writes a push header, downgrading to an array under RESP2.
 pub fn put_push_len(out: &mut LocalBufMut, version: RespVersion, len: usize) -> Result<()> {
-  out.put_u8(match version {
+  let tag = match version {
     RespVersion::Resp3 => b'>',
     RespVersion::Resp2 => b'*',
-  });
-  put_agg_len(len, out)?;
-  out.put_slice(CRLF);
-  Ok(())
+  };
+  put_prefixed_agg(tag, len, out)
 }
 
 /// Writes an attribute header; RESP2 has no attributes and emits nothing.
 pub fn put_attribute_len(out: &mut LocalBufMut, version: RespVersion, len: usize) -> Result<()> {
   if version == RespVersion::Resp3 {
-    out.put_u8(b'|');
-    put_agg_len(len, out)?;
-    out.put_slice(CRLF);
+    put_prefixed_agg(b'|', len, out)?;
   }
   Ok(())
 }

@@ -17,6 +17,7 @@ use crate::{
   error::{Error, Result},
   frame::{RespCmdCursor, RespDecoder, RespFrame},
   frame_cmd::{CmdLimit, parse_resp_cmd},
+  scan::find_byte,
 };
 
 /// One command argument, borrowed from the request buffer or unescaped inline.
@@ -371,7 +372,7 @@ impl<'a> RequestDecoder<'a> {
         self.pos += decoder.position();
         return Ok(Some(Request::Frame(frame)));
       }
-      let Some(nl) = rest.iter().position(|&byte| byte == b'\n') else {
+      let Some(nl) = find_byte(rest, b'\n') else {
         // A trailing CR may be the first half of the line terminator, so it
         // does not count against the payload limit yet.
         let pending = rest.len() - usize::from(rest.last() == Some(&b'\r'));
@@ -461,7 +462,7 @@ impl<'a> RequestDecoder<'a> {
               }
             }
           }
-          let Some(nl) = rest.iter().position(|&byte| byte == b'\n') else {
+          let Some(nl) = find_byte(rest, b'\n') else {
             let pending = rest.len() - usize::from(rest.last() == Some(&b'\r'));
             if pending > INLINE_MAX_BYTES {
               cursor.reset();
@@ -489,7 +490,7 @@ impl<'a> RequestDecoder<'a> {
         }
         CursorMode::Inline { scanned } => {
           let search_from = scanned.min(rest.len());
-          let Some(rel_nl) = rest[search_from..].iter().position(|&byte| byte == b'\n') else {
+          let Some(rel_nl) = find_byte(&rest[search_from..], b'\n') else {
             let pending = rest.len() - usize::from(rest.last() == Some(&b'\r'));
             if pending > INLINE_MAX_BYTES {
               cursor.reset();

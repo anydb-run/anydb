@@ -1,26 +1,97 @@
 //! Argument parsing and condition helpers for hash field expiration commands.
 
+use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::CmdArg;
+use ihash::{HashMap, HashMapExt};
 
-use super::super::{
-  Failure, Result, SYNTAX,
-  expire::{
-    ExpireOpt, ExpireUnit, parse_expire_opt, parse_expire_unit, resolve_expire_at_ms,
-    resolve_positive_expire_at_ms,
+use super::{
+  super::{
+    Failure, InstanceHead, Result, SYNTAX,
+    expire::{
+      ExpireOpt, ExpireUnit, expire_blocked, parse_expire_flags_until, parse_expire_opt,
+      parse_expire_unit, resolve_expire_at_ms, resolve_positive_expire_at_ms,
+    },
+    inline_pack::inline_hash_get_many,
+    instance_subkey, number,
   },
-  number,
+  HASH_TTL_SUBKEY_TAG,
 };
 
-const NX: u8 = 1;
-const XX: u8 = 2;
-const GT: u8 = 4;
-const LT: u8 = 8;
+const FIELD_EXPIRY_LEN: usize = 8;
+
+#[derive(Clone)]
+pub(super) enum FieldState {
+  /// Field does not exist (absent, deleted, or lazily purged).
+  Absent,
+  /// Field is live with optional value bytes and deadline (`0` means persistent).
+  Live { value: Option<Vec<u8>>, expiry: u64 },
+}
+
+pub(super) struct HashTtlCtx<'k, 'f> {
+  pub(super) key: &'k [u8],
+  pub(super) head: InstanceHead,
+  pub(super) dirty_head: bool,
+  pub(super) created: bool,
+  pub(super) overlay: HashMap<&'f [u8], FieldState>,
+}
+
+impl<'k, 'f> HashTtlCtx<'k, 'f> {
+  pub(super) fn new(key: &'k [u8], head: InstanceHead, created: bool, cap: usize) -> Self {
+    Self {
+      key,
+      head,
+      dirty_head: false,
+      created,
+      overlay: HashMap::with_capacity(cap),
+    }
+  }
+}
+
+/// Builds the sidecar expiry subkey for one hash field inside an instance.
+pub(super) fn field_ttl_subkey(k: &[u8], instance: u128, field: &[u8]) -> Vec<u8> {
+  instance_subkey(k, HASH_TTL_SUBKEY_TAG, instance, field)
+}
+
+/// Encodes a strictly positive millisecond field deadline.
+pub(super) fn encode_field_expiry(expire_at_ms: u64) -> Vec<u8> {
+  expire_at_ms.to_le_bytes().to_vec()
+}
+
+/// Decodes and validates a stored 8-byte millisecond field deadline.
+pub(crate) fn decode_field_expiry(raw: &[u8]) -> Result<u64> {
+  let bytes: [u8; FIELD_EXPIRY_LEN] = raw.try_into().map_err(|_| Failure::Storage)?;
+  let ts = u64::from_le_bytes(bytes);
+  if ts == 0 || ts > i64::MAX as u64 {
+    return Err(Failure::Storage);
+  }
+  Ok(ts)
+}
+
+pub(super) fn inline_hash_map_replies<F>(
+  body: &[u8],
+  fields: &[CmdArg<'_>],
+  map: F,
+) -> Result<Vec<Reply>>
+where
+  F: FnMut(Option<&[u8]>) -> Reply,
+{
+  const STACK_FIELDS: usize = 16;
+  if fields.len() <= STACK_FIELDS {
+    let mut targets = [b"".as_slice(); STACK_FIELDS];
+    let mut found = [None; STACK_FIELDS];
+    for (idx, arg) in fields.iter().enumerate() {
+      targets[idx] = arg.as_bytes();
+    }
+    inline_hash_get_many(body, &targets[..fields.len()], &mut found[..fields.len()])?;
+    return Ok(found[..fields.len()].iter().copied().map(map).collect());
+  }
+  let targets: Vec<&[u8]> = fields.iter().map(CmdArg::as_bytes).collect();
+  let mut found = vec![None; fields.len()];
+  inline_hash_get_many(body, &targets, &mut found)?;
+  Ok(found.into_iter().map(map).collect())
+}
 
 const BAD_NUMFIELDS: Failure = Failure::Command("ERR numfields must be greater than zero");
-const NX_CONFLICT: Failure =
-  Failure::Command("ERR NX and XX, GT or LT options at the same time are not compatible");
-const GT_LT_CONFLICT: Failure =
-  Failure::Command("ERR GT and LT options at the same time are not compatible");
 
 #[derive(Clone, Copy)]
 pub(super) enum QueryMode {
@@ -93,42 +164,8 @@ pub(super) fn parse_fields_exact<'a, 'b>(
   Ok(items)
 }
 
-fn parse_field_expire_flags(args: &[CmdArg<'_>]) -> Result<(u8, usize)> {
-  let mut flags = 0_u8;
-  let mut idx = 0_usize;
-  while let Some(arg) = args.get(idx) {
-    let opt = arg.as_bytes();
-    if opt.eq_ignore_ascii_case(b"FIELDS") {
-      break;
-    } else if opt.eq_ignore_ascii_case(b"NX") {
-      flags |= NX;
-    } else if opt.eq_ignore_ascii_case(b"XX") {
-      flags |= XX;
-    } else if opt.eq_ignore_ascii_case(b"GT") {
-      flags |= GT;
-    } else if opt.eq_ignore_ascii_case(b"LT") {
-      flags |= LT;
-    } else {
-      return Err(SYNTAX);
-    }
-    idx += 1;
-  }
-  if flags & NX != 0 && flags & (XX | GT | LT) != 0 {
-    return Err(NX_CONFLICT);
-  }
-  if flags & GT != 0 && flags & LT != 0 {
-    return Err(GT_LT_CONFLICT);
-  }
-  Ok((flags, idx))
-}
-
 pub(super) fn field_expire_blocked(flags: u8, previous: u64, expiry: u64) -> bool {
-  // Persistent fields have no deadline, so they behave as infinite TTL.
-  let current = (previous != 0).then_some(previous);
-  (flags & NX != 0 && current.is_some())
-    || (flags & XX != 0 && current.is_none())
-    || (flags & GT != 0 && current.is_none_or(|c| expiry <= c))
-    || (flags & LT != 0 && current.is_some_and(|c| expiry >= c))
+  expire_blocked(flags, previous, expiry)
 }
 
 pub(super) type HexpireArgs<'a, 'b> = (u8, u64, &'a [CmdArg<'b>]);
@@ -142,7 +179,7 @@ pub(super) fn parse_hexpire_args<'a, 'b>(
     return Err(SYNTAX);
   }
   let raw_when = number::<i64>(args[1].as_bytes())?;
-  let (flags, offset) = parse_field_expire_flags(&args[2..])?;
+  let (flags, offset) = parse_expire_flags_until(&args[2..], Some(b"FIELDS"))?;
   let fields = parse_fields_exact(args, 2 + offset, 1)?;
   let expiry = resolve_expire_at_ms(unit, raw_when, now)?;
   Ok((flags, expiry, fields))

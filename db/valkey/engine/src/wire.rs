@@ -1,5 +1,5 @@
 //! RESP framing, authentication and worker-local usage handoff.
-use core::{future::Future, result::Result as CoreResult, time::Duration};
+use core::{future::Future, mem, result::Result as CoreResult, time::Duration};
 use std::rc::Rc;
 
 use anydb_spi_kv::KvStore;
@@ -52,7 +52,9 @@ use self::{
   wire_auth::{AuthTarget, control},
   wire_client::{ConnRoute, LoginAuth, RouteOutcome, WireRefresh, drain_pushes, maintain_login},
   wire_conn::{ConnAction, ReplyGate},
-  wire_usage::{MeteredUsage, READ_POOL, flush_out, read_chunk, reject_oversize, shrink_vec_buf},
+  wire_usage::{
+    MeteredUsage, READ_POOL, RecvWindow, flush_out, read_chunk, reject_oversize, shrink_vec_buf,
+  },
 };
 
 enum WireStep {
@@ -64,7 +66,6 @@ const MAX_PENDING: usize = MAX_BULK_LEN;
 const _: () = assert!(CmdLimit::DEFAULT.max_bulk == MAX_PENDING);
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 1024;
-const MAX_PIPELINE_BATCH: usize = 128;
 const REFRESH: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const OVERSIZE_ERR: &[u8] = b"ERR response exceeds output limit";
@@ -216,14 +217,13 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
   let mut login: Option<Login> = None;
   let mut client = ClientMeta::with_new_id();
   let mut gate = ReplyGate::new();
-  let mut pending = Vec::new();
   let pool = READ_POOL.with(Clone::clone);
-  let mut input = pool.alloc(SizeClass::K16);
+  let mut window = RecvWindow::new(&pool);
   let mut key_scratch = Vec::new();
   let mut out = LocalBufMut::new();
   let mut usage = MeteredUsage::new(&ctx.meter);
   let mut cursor = RequestCursor::new();
-  let mut pending_ready = false;
+  let mut resume_window = false;
   loop {
     if !drain_pushes(login.as_ref(), &mut out, &mut usage) {
       usage.settle();
@@ -233,11 +233,10 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
       usage.settle();
       out = flush_out(&mut stream, out, ctx.io_timeout).await?;
     }
-    let mut n = 0_usize;
-    let raw = if pending_ready {
-      pending_ready = false;
-      pending.as_slice()
-    } else {
+    let should_resume = mem::take(&mut resume_window);
+    if should_resume && !window.is_empty() {
+    } else if window.is_empty() {
+      let input = window.take_empty_pooled(&pool);
       let read_res = match login.as_ref() {
         Some(active) => match select(
           read_chunk(&mut stream, input, ctx.io_timeout),
@@ -249,35 +248,60 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
           Either::Right(_) => {
             // `hio_exec::select` drops the interrupted `read_chunk`; its `PooledBuf`
             // returns to `READ_POOL` on drop/cancellation without freeing memory.
-            input = pool.alloc(SizeClass::K16);
+            window.reinstall_empty(&pool);
             continue;
           }
         },
         None => read_chunk(&mut stream, input, ctx.io_timeout).await,
       };
-      let (read_n, buf) = read_res?;
-      input = buf;
+      let Some((read_n, buf)) = read_res else {
+        window.reinstall_empty(&pool);
+        return None;
+      };
       if read_n == 0 {
         return Some(());
       }
-      n = read_n;
-      if pending.is_empty() {
-        &input[..n]
-      } else {
-        if pending.len() + n > MAX_PENDING {
-          return None;
+      window.finish_empty_read(buf, read_n);
+    } else {
+      match login.as_ref() {
+        Some(active) => {
+          let input = pool.alloc(SizeClass::K16);
+          let read_res = match select(
+            read_chunk(&mut stream, input, ctx.io_timeout),
+            select(active.sub.notified(), active.tracking.notified()),
+          )
+          .await
+          {
+            Either::Left(res) => res,
+            Either::Right(_) => {
+              // Keep the unread partial frame inside `window` untouched across cancellation.
+              continue;
+            }
+          };
+          let (read_n, buf) = read_res?;
+          if read_n == 0 {
+            return Some(());
+          }
+          if !window.append(&buf[..read_n], MAX_PENDING, &pool) {
+            return None;
+          }
         }
-        pending.extend_from_slice(&input[..n]);
-        pending.as_slice()
+        None => {
+          let read_n = window
+            .read_tail(&mut stream, MAX_PENDING, ctx.io_timeout, &pool)
+            .await?;
+          if read_n == 0 {
+            return Some(());
+          }
+        }
       }
-    };
+    }
     let mut consumed = 0;
     let mut close_after_flush = false;
     let mut needs_maintain = true;
     let mut batch_now = None;
-    let mut frames_in_batch = 0_usize;
     {
-      let mut decoder = RequestDecoder::new(raw);
+      let mut decoder = RequestDecoder::new(window.unread());
       let mut cmd = CmdArgLi::new();
       loop {
         if decoder.is_empty() {
@@ -287,8 +311,8 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
           usage.settle();
           return None;
         }
-        if frames_in_batch >= MAX_PIPELINE_BATCH || out.len() >= OUTPUT_WATERMARK {
-          pending_ready = true;
+        if out.len() >= OUTPUT_WATERMARK {
+          resume_window = true;
           break;
         }
         if needs_maintain || ctx.refresh.is_zero() {
@@ -319,7 +343,6 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
         }
         let end = decoder.position();
         consumed = end;
-        frames_in_batch += 1;
         let read_len = (end - start) as u64;
         if cmd.is_empty() {
           if let Some(current) = login.as_ref() {
@@ -518,14 +541,8 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
         }
       }
     }
-    let remaining = raw.len() - consumed;
     usage.settle();
-    if pending.is_empty() {
-      pending.extend_from_slice(&input[n - remaining..n]);
-    } else {
-      pending.drain(..pending.len() - remaining);
-    }
-    shrink_vec_buf(&mut pending);
+    window.consume(consumed, &pool);
     shrink_vec_buf(&mut key_scratch);
     if !out.is_empty() {
       out = flush_out(&mut stream, out, ctx.io_timeout).await?;

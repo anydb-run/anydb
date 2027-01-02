@@ -2,6 +2,8 @@
 
 use std::rc::Rc;
 
+use anydb_valkey_proto::format_u64;
+
 use super::{
   MAX_LUA_STRING_BYTES, arg, bytes_arg,
   format::format,
@@ -369,7 +371,9 @@ fn expand_replacement(raw: &[u8], src: &[u8], found: &Match) -> Result<Vec<u8>> 
             extend_gsub_checked(&mut out, src.get(*start..*end).unwrap_or(&[]))?;
           }
           Some(Capture::Pos(at)) => {
-            extend_gsub_checked(&mut out, (at + 1).to_string().as_bytes())?;
+            let mut buf = [0_u8; 20];
+            let pos = u64::try_from(at + 1).map_err(|_| Error::Runtime("position overflow"))?;
+            extend_gsub_checked(&mut out, format_u64(pos, &mut buf))?;
           }
           None => return Err(Error::Runtime("invalid capture index")),
         }
