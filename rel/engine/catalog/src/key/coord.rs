@@ -45,6 +45,19 @@ pub fn advisory_lock_key(org_id: u64, db_id: u64, id: AdvisoryLockId) -> Vec<u8>
   out
 }
 
+/// Key of one bijective UTF-8 named advisory lock guard row under [`crate::AdvisoryKind::Named`].
+///
+/// Uses the orthogonal `AdvisoryKind::Named = 2` discriminant followed by the exact
+/// UTF-8 name bytes, eliminating `hash64` collisions against numeric or other named locks.
+pub fn advisory_named_lock_key(org_id: u64, db_id: u64, name: &str) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_ADVISORY_LOCK, ID_LEN * 2 + 1 + name.len());
+  push_u64(&mut out, org_id);
+  push_u64(&mut out, db_id);
+  out.push(crate::AdvisoryKind::Named.as_u8());
+  out.extend_from_slice(name.as_bytes());
+  out
+}
+
 /// Prefix covering every advisory lock of one database.
 pub fn advisory_lock_prefix(org_id: u64, db_id: u64) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_ADVISORY_LOCK, ID_LEN * 2);

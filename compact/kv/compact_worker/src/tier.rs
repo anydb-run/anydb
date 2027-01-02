@@ -3,7 +3,7 @@
 use anydb_kv_compact_spi::JobTierSpec;
 use anydb_kv_format::{
   CodecKind, DEFAULT_BLOCK_SIZE, EntryKind, FilterKeyDomain, FilterPolicy, FormatErr,
-  SstStreamBuilder,
+  SstStreamBuilder, is_mvcc_delete_val_canonical, parse_mvcc_live_val_canonical,
 };
 use anydb_spi_compact::{CompactErr, CompactResult};
 
@@ -59,9 +59,9 @@ pub struct TierSstReport {
   pub block_cnt: usize,
   /// Number of live entries written.
   pub entry_cnt: usize,
-  /// Total tombstones written (physical `EntryKind::Delete` plus MVCC `0x00`/`0x02`).
+  /// Total tombstones written (physical `EntryKind::Delete` plus MVCC `0x00`/`0x02`/`0x04`).
   pub tombstone_cnt: u64,
-  /// Logical MVCC `0x00`/`0x02` tombstones written (`UserKeyPrefix` domain only).
+  /// Logical MVCC `0x00`/`0x02`/`0x04` tombstones written (`UserKeyPrefix` domain only).
   pub mvcc_tombstone_cnt: u64,
   /// Retained `Scratch` capacity inside the filter builder (bytes).
   pub scratch_bytes: usize,
@@ -69,8 +69,6 @@ pub struct TierSstReport {
 
 const MVCC_TRAILER_LEN: usize = 13;
 const MVCC_KIND_DATA: u8 = 0x01;
-const MVCC_VAL_DELETE: u8 = 0x00;
-const MVCC_VAL_DELETE_SOURCED: u8 = 0x02;
 
 pub(crate) type MvccKeyParts<'a> = (&'a [u8], u64, u32);
 
@@ -89,23 +87,14 @@ pub(crate) fn parse_mvcc_key_parts(key: &[u8]) -> Option<MvccKeyParts<'_>> {
   ))
 }
 
+#[inline]
 pub(crate) fn is_mvcc_delete_val(val: &[u8]) -> Option<bool> {
-  match val.split_last()? {
-    (&MVCC_VAL_DELETE, []) => Some(true),
-    (&MVCC_VAL_DELETE_SOURCED, [_]) => Some(true),
-    (&1, _) => Some(false),
-    (&3, [_, ..]) => Some(false),
-    _ => None,
-  }
+  is_mvcc_delete_val_canonical(val)
 }
 
 #[inline]
 pub(crate) fn parse_mvcc_live_val(val: &[u8]) -> Option<&[u8]> {
-  match val.split_last()? {
-    (&1, rest) => Some(rest),
-    (&3, [rest @ .., _]) => Some(rest),
-    _ => None,
-  }
+  parse_mvcc_live_val_canonical(val)
 }
 
 #[inline]

@@ -78,6 +78,23 @@ fn rv21_03_srs1_rejects_invalid_first_hop_and_supports_long_hmac_keys() {
     codec.reverse(&long_hop, now, 21),
     Err(Error::SrsInvalid("local part exceeds 64 octets"))
   );
+
+  // GV10_13: empty labels, leading/trailing hyphen labels, and >63B labels must be rejected.
+  for bad_dom in [
+    "a..b.com",
+    "-a.com",
+    "a-.com",
+    &format!("{}.com", "a".repeat(64)),
+  ] {
+    assert_eq!(
+      codec.forward("alice@example.com", bad_dom, now),
+      Err(Error::SrsInvalid("invalid domain"))
+    );
+    assert_eq!(
+      codec.forward(&format!("alice@{bad_dom}"), "fwd1.org", now),
+      Err(Error::SrsInvalid("invalid domain"))
+    );
+  }
 }
 
 #[cfg(feature = "verify")]

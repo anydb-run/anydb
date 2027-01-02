@@ -20,7 +20,7 @@ pub(crate) const MAX_LEVEL_CAP: usize = 64;
 
 pub use codec::{
   ADJACENCY_TAG, DELTA_TAG, HANDLE_TAG, KvHnsw, META_TAG, NodeLayers, REVERSE_TAG, VECTOR_TAG,
-  decode_node_layers, decode_vector, encode_node_layers, encode_vector,
+  decode_node_layer, decode_node_layers, decode_vector, encode_node_layers, encode_vector,
 };
 pub use kind::{
   HNSW_EF_CONSTRUCTION_MAX, HNSW_EF_CONSTRUCTION_MIN, HNSW_M_MAX, HNSW_M_MIN, HnswKindConfig,

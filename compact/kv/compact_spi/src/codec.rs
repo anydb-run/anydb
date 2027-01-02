@@ -7,18 +7,17 @@ use core::{
   slice,
 };
 
-use anydb_kv_format::{CodecKind, FilterKeyDomain, FilterPolicy};
+use anydb_kv_format::FilterPolicy;
 use anydb_spi_compact::{
-  CompactErr, CompactResult, CompactState, CompactionJob, CompactionJobState,
-  CompactionManifestFence, GcWatermark, SstId,
+  CompactErr, CompactResult, CompactState, CompactionManifestFence, GcWatermark, SstId,
 };
-use anydb_spi_type::{Epoch, JobId, ShardId};
+use anydb_spi_type::Epoch;
 use icode::{Decode, Encode};
 
 use crate::{
-  frame::{
-    ANYFRAME_HDR_LEN, FrameError, INCOMPAT_CANONICAL_STRICT, decode_anyframe, encode_anyframe,
-  },
+  ANYFRAME_HDR_LEN, FrameError, INCOMPAT_CANONICAL_STRICT,
+  codec_decode::{decode_ext_li, decode_jobs, decode_output_stats},
+  encode_anyframe, map_frame_err_compact,
   subtask::{CompactionRange, JobExtMeta, JobTierSpec, SubcompactionCheckpoint},
 };
 
@@ -180,21 +179,6 @@ const fn filter_policy_to_wire(policy: FilterPolicy) -> (u8, u8) {
       fallback_bits_per_key,
     } => (2, fallback_bits_per_key),
     FilterPolicy::Ribbon { result_bits } => (3, result_bits),
-  }
-}
-
-#[inline]
-const fn filter_policy_from_wire(tag: u8, param: u8) -> Result<FilterPolicy, AcmpCorruptKind> {
-  match tag {
-    0 => Ok(FilterPolicy::Omit),
-    1 if param >= 1 && param <= 64 => Ok(FilterPolicy::FastLocalBloom {
-      bits_per_key: param,
-    }),
-    2 if param >= 1 && param <= 64 => Ok(FilterPolicy::Bf8 {
-      fallback_bits_per_key: param,
-    }),
-    3 if param >= 1 && param <= 8 => Ok(FilterPolicy::Ribbon { result_bits: param }),
-    _ => Err(AcmpCorruptKind::InvalidTierTag),
   }
 }
 
@@ -542,7 +526,7 @@ pub(crate) fn encode_head(rec: &CompactionsRecord, epoch_pending: bool) -> Compa
     epoch_pending,
   };
   let body = icode::encode(&wire);
-  encode_anyframe(COMPACTIONS_MAGIC, COMPACTIONS_VER, &body).map_err(CompactErr::from)
+  encode_anyframe(COMPACTIONS_MAGIC, COMPACTIONS_VER, &body).map_err(map_frame_err_compact)
 }
 
 /// Decodes and verifies an `ACMP` CAS payload into [`CompactState`].
@@ -580,36 +564,66 @@ pub fn decode_record_detailed(raw: &[u8]) -> Result<CompactionsRecord, AcmpCorru
   Ok(rec)
 }
 
-fn map_frame_err(raw_len: usize, err: FrameError) -> AcmpCorruptKind {
+fn map_frame_err(raw: &[u8], err: FrameError) -> AcmpCorruptKind {
+  let raw_len = raw.len();
   match err {
-    FrameError::Truncated => AcmpCorruptKind::TruncatedHeader {
+    FrameError::Truncated | FrameError::LengthOverflow => AcmpCorruptKind::TruncatedHeader {
       need: HEADER_LEN,
       got: raw_len,
     },
     FrameError::MagicMismatch => AcmpCorruptKind::InvalidMagic,
-    FrameError::HeaderChecksumMismatch { expected, actual }
-    | FrameError::PayloadChecksumMismatch { expected, actual } => {
-      AcmpCorruptKind::ChecksumMismatch { expected, actual }
+    FrameError::HeaderChecksumMismatch => {
+      let expected = match raw.get(20..24) {
+        Some(&[b0, b1, b2, b3]) => u32::from_le_bytes([b0, b1, b2, b3]),
+        _ => 0,
+      };
+      AcmpCorruptKind::ChecksumMismatch {
+        expected,
+        actual: 0,
+      }
     }
-    FrameError::UnsupportedVersion { expected, actual } => {
-      AcmpCorruptKind::UnsupportedVersion { expected, actual }
+    FrameError::PayloadChecksumMismatch => {
+      let expected = match raw.get(16..20) {
+        Some(&[b0, b1, b2, b3]) => u32::from_le_bytes([b0, b1, b2, b3]),
+        _ => 0,
+      };
+      AcmpCorruptKind::ChecksumMismatch {
+        expected,
+        actual: 0,
+      }
     }
     FrameError::UnknownIncompatFlags(_)
     | FrameError::InvalidHeader
     | FrameError::TrailingBytes
-    | FrameError::PayloadTooLarge => AcmpCorruptKind::InvalidFrame,
+    | FrameError::PayloadTooLarge { .. }
+    | FrameError::UnsupportedChecksumAlg(_)
+    | FrameError::UnsupportedCompAlg(_)
+    | FrameError::UnsupportedEncAlg(_)
+    | FrameError::DetachedPayload
+    | FrameError::OutputTooSmall => AcmpCorruptKind::InvalidFrame,
   }
 }
 
 fn decode_frame(raw: &[u8]) -> Result<(CompactionsRecord, bool), AcmpCorruptKind> {
-  let frame = decode_anyframe(
+  let frame = anyframe::decode_frame(
     raw,
-    COMPACTIONS_MAGIC,
-    COMPACTIONS_VER,
+    Some(COMPACTIONS_MAGIC),
     INCOMPAT_CANONICAL_STRICT,
     MAX_ACMP_PAYLOAD_BYTES,
   )
-  .map_err(|err| map_frame_err(raw.len(), err))?;
+  .map_err(|err| map_frame_err(raw, err))?;
+  if frame.hdr.comp_and_checksum != 0
+    || frame.hdr.enc_alg != 0
+    || !frame.hdr.has_incompat(INCOMPAT_CANONICAL_STRICT)
+  {
+    return Err(AcmpCorruptKind::InvalidFrame);
+  }
+  if frame.hdr.format_ver != COMPACTIONS_VER {
+    return Err(AcmpCorruptKind::UnsupportedVersion {
+      expected: COMPACTIONS_VER,
+      actual: frame.hdr.format_ver,
+    });
+  }
 
   let wire = icode::decode_exact::<CompactionsBodyWire>(frame.payload)
     .map_err(|_| AcmpCorruptKind::PayloadDecode)?;
@@ -643,107 +657,4 @@ fn decode_frame(raw: &[u8]) -> Result<(CompactionsRecord, bool), AcmpCorruptKind
     output_stats_li,
   };
   Ok((rec, wire.epoch_pending))
-}
-
-fn decode_output_stats(
-  raw: Vec<OutputSstStatsWire>,
-) -> Result<Vec<OutputSstStatsMeta>, AcmpCorruptKind> {
-  let mut out = Vec::with_capacity(raw.len());
-  for s in raw {
-    if s.sst_id == 0 || s.tombstone_cnt > s.entry_cnt || s.mvcc_tombstone_cnt > s.tombstone_cnt {
-      return Err(AcmpCorruptKind::InvalidOutputStats);
-    }
-    out.push(OutputSstStatsMeta {
-      sst_id: SstId(s.sst_id),
-      entry_cnt: s.entry_cnt,
-      tombstone_cnt: s.tombstone_cnt,
-      mvcc_tombstone_cnt: s.mvcc_tombstone_cnt,
-    });
-  }
-  Ok(out)
-}
-
-fn decode_jobs(jobs_raw: Vec<JobWire>) -> Result<Vec<CompactionJob>, AcmpCorruptKind> {
-  let mut job_li = Vec::with_capacity(jobs_raw.len());
-  for j in jobs_raw {
-    let id = JobId::new(j.id).ok_or(AcmpCorruptKind::InvalidJobId)?;
-    let state =
-      CompactionJobState::from_tag(j.state).ok_or(AcmpCorruptKind::InvalidJobState(j.state))?;
-    job_li.push(CompactionJob {
-      id,
-      shard: ShardId::new(j.shard),
-      input_sst_li: j.input_sst_li.into_iter().map(SstId).collect(),
-      output_sst_li: j.output_sst_li.into_iter().map(SstId).collect(),
-      target_level: j.target_level,
-      state,
-      worker_id: j.worker_id.map(String::into_boxed_str),
-      epoch: Epoch(j.epoch),
-      manifest_ver: j.manifest_ver,
-      published_manifest_ver: j.published_manifest_ver,
-      heartbeat_ms: j.heartbeat_ms,
-      err_msg: j.err_msg.map(String::into_boxed_str),
-    });
-  }
-  Ok(job_li)
-}
-
-fn decode_ext_li(ext_raw: Vec<JobExtWire>) -> Result<Vec<JobExtMeta>, AcmpCorruptKind> {
-  let mut out = Vec::with_capacity(ext_raw.len());
-  for ext in ext_raw {
-    let job_id = JobId::new(ext.job_id).ok_or(AcmpCorruptKind::InvalidJobId)?;
-    let key_range = CompactionRange {
-      start_key: ext.key_range.start_key,
-      end_key: ext.key_range.end_key,
-    };
-    let tier_spec = match ext.tier_spec {
-      None => None,
-      Some(t) => {
-        let compression = match CodecKind::from_tag(t.compression) {
-          Ok(CodecKind::Raw) => CodecKind::Raw,
-          Ok(CodecKind::Lz4Fast) => CodecKind::Lz4Fast,
-          Ok(CodecKind::MzstdFrame) => CodecKind::MzstdFrame,
-          Ok(CodecKind::MzstdSolidSubBlock) | Err(_) => {
-            return Err(AcmpCorruptKind::InvalidTierTag);
-          }
-        };
-        Some(JobTierSpec {
-          block_size_byte: t.block_size_byte,
-          compression,
-          filter: filter_policy_from_wire(t.filter, t.filter_param)?,
-          range_digest_max_len: t.range_digest_max_len,
-          small_sst_omit_filter: t.small_sst_omit_filter,
-          key_domain: FilterKeyDomain::from_tag(t.key_domain)
-            .map_err(|_| AcmpCorruptKind::InvalidTierTag)?,
-        })
-      }
-    };
-    key_range
-      .validate_subcompaction_boundary(JobTierSpec::domain(tier_spec))
-      .map_err(|_| AcmpCorruptKind::InvalidKeyRange)?;
-    let checkpoint = ext.checkpoint.map(|c| SubcompactionCheckpoint {
-      resume_after_key: c.resume_after_key,
-      flushed_output_sst_li: c.flushed_output_sst_li.into_iter().map(SstId).collect(),
-      processed_entry_cnt: c.processed_entry_cnt,
-      flushed_byte: c.flushed_byte,
-    });
-    let input_level_li = ext
-      .input_level_li
-      .into_iter()
-      .map(|entry| (entry.level, SstId(entry.sst_id)))
-      .collect();
-    out.push(JobExtMeta {
-      job_id,
-      group_id: ext.group_id,
-      part_idx: ext.part_idx,
-      part_cnt: ext.part_cnt,
-      key_range,
-      tier_spec,
-      max_output_bytes: ext.max_output_bytes,
-      can_drop_tombstones: ext.can_drop_tombstones,
-      input_level_li,
-      checkpoint,
-      mvcc_gc: ext.mvcc_gc.map(|(epoch, ts)| (Epoch(epoch), ts)),
-    });
-  }
-  Ok(out)
 }

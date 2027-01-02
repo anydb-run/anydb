@@ -1,6 +1,9 @@
 //! Anti-loop origin tagging, logical change batches, and `!Send` replication sink SPI.
 
-use core::{future::Future, num::NonZeroU8};
+use core::{
+  future::Future,
+  num::{NonZeroU8, NonZeroU64},
+};
 
 use anydb_spi_type::{CommitTs, DatabaseId, EngineId, TableId, TenantId};
 
@@ -31,18 +34,23 @@ pub enum CdcOrigin {
   Local,
   /// Inbound replication write tagged with `1..=15`.
   Replica(ReplicaTag),
+  /// Inbound replication write carrying a wide source identifier (`>= 16`).
+  ReplicaWide(NonZeroU64),
 }
 
 impl CdcOrigin {
-  /// Decodes a raw `txn_source` value using its low-byte anti-loop tag mask.
+  /// Decodes a raw `txn_source` value, never folding any non-zero source into [`Self::Local`].
   #[inline]
   #[must_use]
   pub const fn from_txn_source(raw: u64) -> Self {
-    let low = (raw & 0xFF) as u8;
-    if low == 0 || low > MAX_REPLICA_SOURCE_TAG {
-      Self::Local
-    } else {
+    let Some(nz) = NonZeroU64::new(raw) else {
+      return Self::Local;
+    };
+    if raw <= MAX_REPLICA_SOURCE_TAG as u64 {
+      let low = raw.to_le_bytes()[0];
       Self::Replica(ReplicaTag(NonZeroU8::MIN.saturating_add(low - 1)))
+    } else {
+      Self::ReplicaWide(nz)
     }
   }
 
@@ -50,7 +58,7 @@ impl CdcOrigin {
   #[inline]
   #[must_use]
   pub const fn is_replica(self) -> bool {
-    matches!(self, Self::Replica(_))
+    matches!(self, Self::Replica(_) | Self::ReplicaWide(_))
   }
 }
 

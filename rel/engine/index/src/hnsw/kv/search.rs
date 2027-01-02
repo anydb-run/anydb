@@ -132,7 +132,7 @@ impl<B: KvStore> KvHnswQuery<B> {
     ctx: ReadCtx<'_>,
   ) -> Result<u64> {
     let mut current = start;
-    let mut data_li = self.load_node_li(layer, &[start], ctx).await?;
+    let mut data_li = self.load_node_layer_li(layer, &[start], ctx).await?;
     let Some(data) = data_li.remove(&start) else {
       return Ok(start);
     };
@@ -147,7 +147,7 @@ impl<B: KvStore> KvHnswQuery<B> {
       if neighbor_li.is_empty() {
         return Ok(current);
       }
-      let mut data_li = self.load_node_li(layer, &neighbor_li, ctx).await?;
+      let mut data_li = self.load_node_layer_li(layer, &neighbor_li, ctx).await?;
       let mut best = current;
       let mut best_dist = current_dist;
       for neighbor in neighbor_li.iter() {
@@ -202,7 +202,7 @@ impl<B: KvStore> KvHnswQuery<B> {
     let mut known: HashMap<u64, NeighborRc> =
       HashMap::with_capacity(ef.saturating_mul(2).min(known_cap));
     if let Some(data) = self
-      .load_node_li(layer, &[entry], ctx)
+      .load_node_layer_li(layer, &[entry], ctx)
       .await?
       .remove(&entry)
       && let Some(vector) = &data.vector
@@ -227,7 +227,7 @@ impl<B: KvStore> KvHnswQuery<B> {
       let neighbor_li = match known.remove(&current.id) {
         Some(neighbor_li) => neighbor_li,
         None => {
-          let mut loaded = self.load_node_li(layer, &[current.id], ctx).await?;
+          let mut loaded = self.load_node_layer_li(layer, &[current.id], ctx).await?;
           let Some(data) = loaded.remove(&current.id) else {
             continue;
           };
@@ -255,7 +255,7 @@ impl<B: KvStore> KvHnswQuery<B> {
       }
       // One batched round trip fetches at most 2 keys per cold node (1 when
       // vector cache hits); only admitted candidates retain neighbor lists.
-      let mut batch_data = self.load_node_li(layer, &frontier, ctx).await?;
+      let mut batch_data = self.load_node_layer_li(layer, &frontier, ctx).await?;
       for neighbor in frontier {
         let Some(data) = batch_data.remove(&neighbor) else {
           continue;
@@ -323,7 +323,7 @@ impl<B: KvStore> KvHnswQuery<B> {
       let Some(neighbor_li) = layer_li.get(layer).filter(|list| !list.is_empty()) else {
         continue;
       };
-      let data_li = self.load_node_li(layer, neighbor_li, ctx).await?;
+      let data_li = self.load_node_layer_li(layer, neighbor_li, ctx).await?;
       for neighbor in neighbor_li.iter() {
         let Some(data) = data_li.get(neighbor) else {
           continue;

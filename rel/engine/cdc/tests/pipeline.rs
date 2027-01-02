@@ -405,18 +405,21 @@ fn a_failed_sink_keeps_the_batch_for_retry() -> TestResult {
 }
 
 #[test]
-fn from_txn_source_reads_only_the_low_txn_source_byte() {
+fn from_txn_source_preserves_every_non_zero_source_without_local_folding() {
   assert_eq!(CdcOrigin::from_txn_source(0), CdcOrigin::Local);
-  assert_eq!(CdcOrigin::from_txn_source(16), CdcOrigin::Local);
-  assert_eq!(CdcOrigin::from_txn_source(u64::MAX), CdcOrigin::Local);
-  assert!(matches!(
-    CdcOrigin::from_txn_source(0x0101),
-    CdcOrigin::Replica(tag) if tag.get() == 1
-  ));
-  assert!(matches!(
-    CdcOrigin::from_txn_source(0xff00_0000_0000_0007),
-    CdcOrigin::Replica(tag) if tag.get() == 7
-  ));
+  assert!(!CdcOrigin::Local.is_replica());
+
+  for tag in [1_u64, 15] {
+    let origin = CdcOrigin::from_txn_source(tag);
+    assert!(matches!(origin, CdcOrigin::Replica(t) if u64::from(t.get()) == tag));
+    assert!(origin.is_replica());
+  }
+
+  for wide in [16_u64, 256, 0x0101, 0xff00_0000_0000_0007, u64::MAX] {
+    let origin = CdcOrigin::from_txn_source(wide);
+    assert!(matches!(origin, CdcOrigin::ReplicaWide(nz) if nz.get() == wide));
+    assert!(origin.is_replica());
+  }
 }
 
 #[test]

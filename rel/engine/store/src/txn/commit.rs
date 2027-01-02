@@ -419,7 +419,7 @@ impl<B: KvStore> SqlTxn<B> {
     }
     let deadline = self.budget.effective_deadline_checked()?;
     let mut txn = self.backend.begin(deadline).await?;
-    txn.set_txn_source(self.txn_source & 0xFF);
+    txn.set_txn_source(self.txn_source);
     let raw_ts = match hlc_to_tso_u64(txn.start_ts()) {
       Ok(ts) => ts,
       Err(err) => {

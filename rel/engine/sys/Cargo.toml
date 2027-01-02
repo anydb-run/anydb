@@ -19,6 +19,7 @@ anydb_spi_cron.workspace = true
 anydb_spi_kv.workspace = true
 anydb_spi_rel.workspace = true
 anydb_spi_type.workspace = true
+anyframe.workspace = true
 chunk_aead.workspace = true
 icode.workspace = true
 rel_derive.workspace = true

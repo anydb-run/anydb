@@ -3,7 +3,8 @@
 use std::{collections::BTreeSet, rc::Rc};
 
 use anydb_kv_compact_spi::{
-  ANYFRAME_HDR_LEN, INCOMPAT_CANONICAL_STRICT, decode_anyframe, encode_anyframe, map_obj_err,
+  ANYFRAME_HDR_LEN, INCOMPAT_CANONICAL_STRICT, decode_anyframe, encode_anyframe,
+  map_frame_err_compact, map_obj_err,
 };
 use anydb_spi_compact::{CompactErr, CompactResult, SstId};
 use anydb_spi_obj::{CodecKind, DeleteCond, ObjErr, ObjKey, ObjStore, PutCond};
@@ -463,7 +464,7 @@ struct GcPendingWireView<'a> {
 
 fn encode_gc_pending_slice(entries: &[GcPendingEntryWire]) -> CompactResult<Vec<u8>> {
   let body = icode::encode(&GcPendingWireView { entry_li: entries });
-  encode_anyframe(GC_PENDING_MAGIC, GC_PENDING_VER, &body).map_err(CompactErr::from)
+  encode_anyframe(GC_PENDING_MAGIC, GC_PENDING_VER, &body).map_err(map_frame_err_compact)
 }
 
 fn encode_gc_pending_bounded(entries: &[(u64, u64)]) -> CompactResult<Vec<u8>> {
@@ -503,7 +504,7 @@ fn decode_gc_pending(raw: &[u8]) -> CompactResult<Vec<(u64, u64)>> {
     INCOMPAT_CANONICAL_STRICT,
     GC_PENDING_MAX_BYTES,
   )
-  .map_err(CompactErr::from)?;
+  .map_err(map_frame_err_compact)?;
   let wire =
     icode::decode_exact::<GcPendingWire>(frame.payload).map_err(|_| CompactErr::CorruptFormat)?;
   Ok(

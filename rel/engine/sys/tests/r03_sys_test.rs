@@ -311,7 +311,7 @@ fn df1_55_cron_run_schema_and_versioned_envelope_action_headers() {
     assert_eq!(rt_run.state, state);
   }
 
-  // OutboxEnvelope validates `OBX\x01` header and rejects tampered magic, version, or raw body.
+  // OutboxEnvelope validates `AnyFrame v1` (`OBX1`) header and rejects tampered magic, CRC, version, or raw body.
   let env = OutboxEnvelope {
     runner_tenant_id: 20,
     engine_id: 4,
@@ -334,20 +334,24 @@ fn df1_55_cron_run_schema_and_versioned_envelope_action_headers() {
     ..OutboxEntry::default()
   }
   .with_envelope(&env);
+  assert_eq!(&entry.payload[..4], b"OBX1");
   assert_eq!(entry.decode_envelope().unwrap(), env);
   let mut bad_magic = entry.clone();
   bad_magic.payload[0] ^= 0xff;
   assert!(bad_magic.decode_envelope().is_err());
   let mut bad_ver = entry.clone();
-  bad_ver.payload[3] = 0x02;
+  bad_ver.payload[4] = 0x02;
   assert!(bad_ver.decode_envelope().is_err());
+  let mut bad_hdr_crc = entry.clone();
+  bad_hdr_crc.payload[23] ^= 0x01;
+  assert!(bad_hdr_crc.decode_envelope().is_err());
   let unheadered = OutboxEntry {
     payload: icode::encode(&env),
     ..entry.clone()
   };
   assert!(unheadered.decode_envelope().is_err());
   let truncated_zero_fields = OutboxEntry {
-    payload: b"OBX\x01\x00\x00".to_vec(),
+    payload: b"OBX1\x01\x00".to_vec(),
     ..entry.clone()
   };
   assert!(truncated_zero_fields.decode_envelope().is_err());

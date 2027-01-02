@@ -447,22 +447,15 @@ fn advisory_manager_covers_named_and_user_modes() -> TestResult {
       owner(8),
       60_000,
     );
-    let named = AdvisoryLockManager::<ScopedMemKvStore>::named_id("queue:report");
     assert!(
       manager
-        .try_acquire(
-          LockReq::new(1, 2, named, LockMode::Named, 11),
-          TimeoutBudget::empty()
-        )
+        .try_acquire_named(1, 2, "queue:report", 11, false, TimeoutBudget::empty())
         .await?
     );
     assert_eq!(manager.held_cnt(), 1);
     assert!(
       manager
-        .release(
-          LockReq::new(1, 2, named, LockMode::Named, 11),
-          TimeoutBudget::empty()
-        )
+        .release_named(1, 2, "queue:report", 11, false, TimeoutBudget::empty())
         .await?
     );
     assert_eq!(manager.held_cnt(), 0);

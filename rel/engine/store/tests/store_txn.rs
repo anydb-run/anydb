@@ -411,8 +411,13 @@ fn txn_source_marks_replication_and_pipelined_flush_blocks_savepoint() -> TestRe
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let cluster = MockKvCluster::new();
-    let cfg = SqlTxnCfg::new().optimistic().with_txn_source(0x101);
+    let cfg = SqlTxnCfg::new().optimistic().with_txn_source(1);
     assert_eq!(cfg.txn_source, 1);
+    assert_eq!(SqlTxnCfg::new().with_txn_source(0x100).txn_source, 0x100);
+    assert_eq!(
+      SqlTxnCfg::new().with_txn_source(u64::MAX).txn_source,
+      u64::MAX
+    );
     let mut txn = begin(&cluster, cfg.clone()).await?;
     txn.put(b"repl", b"value")?;
     txn.commit().await?;

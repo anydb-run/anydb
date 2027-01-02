@@ -28,5 +28,7 @@ posting_shard.workspace = true
 
 [dev-dependencies]
 anydb_mock_kv.workspace = true
+anydb_spi_type.workspace = true
 eliasfano.workspace = true
 hio = { workspace = true, features = ["mock"] }
+hlc_clock.workspace = true

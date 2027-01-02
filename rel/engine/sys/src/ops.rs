@@ -9,6 +9,7 @@ pub use anydb_spi_rel::{
   CronWorkerFnPayload, TRIGGER_RULE_SCHEMA, TriggerRuleRecord, TriggerRuleRecordKey,
 };
 use anydb_spi_rel::{RelErr, RelResult, StaticTable, TableSchema};
+use anyframe::{FrameSpec, INCOMPAT_CANONICAL_STRICT, decode_frame, encode_frame};
 use rel_derive::RelTable;
 
 /// `usage_delta` static table row (id 6).
@@ -199,8 +200,10 @@ pub struct TriggerErrorRecord {
 /// Static schema constant for `trigger_error` (id 8).
 pub const TRIGGER_ERROR_SCHEMA: TableSchema = TriggerErrorRecord::SCHEMA;
 
-/// Fixed magic and single-byte version header (`OBX` v1) for [`OutboxEnvelope`].
-const OUTBOX_ENV_HEADER_V1: &[u8; 4] = b"OBX\x01";
+/// Fixed `AnyFrame v1` magic (`OBX1`) and format version for [`OutboxEnvelope`].
+const OUTBOX_ENV_MAGIC: [u8; 4] = *b"OBX1";
+const OUTBOX_ENV_VER: u16 = 1;
+const MAX_OUTBOX_ENV_BYTES: usize = 16 * 1024 * 1024;
 
 /// Structured trigger delivery envelope encoded inside [`OutboxEntry::payload`].
 ///
@@ -274,24 +277,43 @@ pub struct OutboxEntry {
 }
 
 impl OutboxEntry {
-  /// Encodes `envelope` with its versioned magic header into [`Self::payload`].
-  pub fn with_envelope(mut self, envelope: &OutboxEnvelope) -> Self {
+  /// Encodes `envelope` inside a validated `AnyFrame v1` frame into [`Self::payload`].
+  pub fn try_with_envelope(&mut self, envelope: &OutboxEnvelope) -> RelResult<()> {
     let body = icode::encode(envelope);
-    let mut out = Vec::with_capacity(OUTBOX_ENV_HEADER_V1.len() + body.len());
-    out.extend_from_slice(OUTBOX_ENV_HEADER_V1);
-    out.extend_from_slice(&body);
-    self.payload = out;
+    let mut spec = FrameSpec::raw(OUTBOX_ENV_MAGIC, OUTBOX_ENV_VER);
+    spec.incompat_flags = INCOMPAT_CANONICAL_STRICT;
+    self.payload = encode_frame(spec, &body)
+      .map_err(|_| RelErr::TypeMismatch(Box::from("outbox envelope payload overflow")))?;
+    Ok(())
+  }
+
+  /// Encodes `envelope` inside an `AnyFrame v1` frame into [`Self::payload`].
+  pub fn with_envelope(mut self, envelope: &OutboxEnvelope) -> Self {
+    if self.try_with_envelope(envelope).is_err() {
+      self.payload.clear();
+    }
     self
   }
 
-  /// Decodes [`Self::payload`] as an [`OutboxEnvelope`], validating its magic/version header.
+  /// Decodes [`Self::payload`] as an [`OutboxEnvelope`], validating its `AnyFrame v1` envelope.
   pub fn decode_envelope(&self) -> RelResult<OutboxEnvelope> {
-    let Some(body) = self.payload.strip_prefix(OUTBOX_ENV_HEADER_V1) else {
+    let frame = decode_frame(
+      &self.payload,
+      Some(OUTBOX_ENV_MAGIC),
+      INCOMPAT_CANONICAL_STRICT,
+      MAX_OUTBOX_ENV_BYTES,
+    )
+    .map_err(|_| RelErr::TypeMismatch(Box::from("invalid outbox envelope frame")))?;
+    if frame.hdr.format_ver != OUTBOX_ENV_VER
+      || frame.hdr.comp_and_checksum != 0
+      || frame.hdr.enc_alg != 0
+      || !frame.hdr.has_incompat(INCOMPAT_CANONICAL_STRICT)
+    {
       return Err(RelErr::TypeMismatch(Box::from(
-        "invalid outbox envelope magic or version",
+        "invalid outbox envelope header",
       )));
-    };
-    icode::decode_exact(body)
+    }
+    icode::decode_exact(frame.payload)
       .map_err(|_| RelErr::TypeMismatch(Box::from("invalid outbox envelope payload")))
   }
 }

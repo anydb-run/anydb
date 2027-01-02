@@ -1,5 +1,6 @@
 //! Batched node loading, epoch-validated cache synchronization and prefix scans.
 
+use core::mem::size_of;
 use std::rc::Rc;
 
 use anydb_spi_kv::{KeyRange, KvStore};
@@ -10,7 +11,10 @@ use super::{KvHnswQuery, NodeData, ReadCtx, RowPair, SCAN_PAGE, usage};
 use crate::{
   error::{Error, Result},
   hnsw::{
-    codec::{HnswConfig, HnswState, decode_delete_log, decode_node_layers, decode_node_tombstone},
+    codec::{
+      HnswConfig, HnswState, decode_delete_log, decode_node_layer, decode_node_layers,
+      decode_node_tombstone,
+    },
     metric::{CachedVector, validate_vector_bytes},
   },
 };
@@ -116,14 +120,30 @@ impl<B: KvStore> KvHnswQuery<B> {
     Ok(())
   }
 
-  /// Loads vector and merged adjacency+tombstone state for `id_li` at one level.
+  /// Loads vector and merged adjacency+tombstone state for `id_li` at one level,
+  /// hydrating every layer (used by merge/entry fallback paths).
   pub(super) async fn load_node_li(
     &self,
     layer: usize,
     id_li: &[u64],
     ctx: ReadCtx<'_>,
   ) -> Result<HashMap<u64, NodeData>> {
-    self.load_nodes_inner(Some(layer), true, id_li, ctx).await
+    self
+      .load_nodes_inner(Some(layer), true, true, id_li, ctx)
+      .await
+  }
+
+  /// Loads vector, tombstone state, and only `layer` neighbors via `layer_offsets`
+  /// without allocating or decoding unrelated adjacency layers.
+  pub(super) async fn load_node_layer_li(
+    &self,
+    layer: usize,
+    id_li: &[u64],
+    ctx: ReadCtx<'_>,
+  ) -> Result<HashMap<u64, NodeData>> {
+    self
+      .load_nodes_inner(Some(layer), false, true, id_li, ctx)
+      .await
   }
 
   /// Loads pending-merge nodes without evicting vectors that lack an adjacency row yet.
@@ -133,7 +153,9 @@ impl<B: KvStore> KvHnswQuery<B> {
     id_li: &[u64],
     ctx: ReadCtx<'_>,
   ) -> Result<HashMap<u64, NodeData>> {
-    self.load_nodes_inner(Some(layer), false, id_li, ctx).await
+    self
+      .load_nodes_inner(Some(layer), true, false, id_li, ctx)
+      .await
   }
 
   /// Loads vector and tombstone state for `id_li` without decoding neighbor lists.
@@ -142,12 +164,13 @@ impl<B: KvStore> KvHnswQuery<B> {
     id_li: &[u64],
     ctx: ReadCtx<'_>,
   ) -> Result<HashMap<u64, NodeData>> {
-    self.load_nodes_inner(None, false, id_li, ctx).await
+    self.load_nodes_inner(None, false, false, id_li, ctx).await
   }
 
   async fn load_nodes_inner(
     &self,
     layer: Option<usize>,
+    need_all_layers: bool,
     evict_missing_adj: bool,
     id_li: &[u64],
     ctx: ReadCtx<'_>,
@@ -199,6 +222,12 @@ impl<B: KvStore> KvHnswQuery<B> {
         KeyKind::Vector => {
           if let Some(raw) = raw {
             validate_vector_bytes(&raw)?;
+            if let Some(cfg) = self.config.get()
+              && cfg.dim != 0
+              && cfg.dim.checked_mul(size_of::<f32>()) != Some(raw.len())
+            {
+              return Err(Error::InvalidVector);
+            }
             let cached = CachedVector::from_kv_bytes(raw);
             slot.vector = Some(cached.clone());
             if let Some(epoch) = publish_epoch {
@@ -209,11 +238,17 @@ impl<B: KvStore> KvHnswQuery<B> {
         KeyKind::Adjacency => {
           if let Some(raw) = raw {
             if let Some(level) = layer {
-              let decoded = decode_node_layers(&raw)?;
-              slot.tombstone = decoded.tombstone;
-              let rc_li: Vec<Rc<[u64]>> = decoded.layer_li.into_iter().map(Rc::from).collect();
-              slot.neighbor_li = rc_li.get(level).cloned();
-              slot.layer_li = Some(rc_li);
+              if need_all_layers {
+                let decoded = decode_node_layers(&raw)?;
+                slot.tombstone = decoded.tombstone;
+                let rc_li: Vec<Rc<[u64]>> = decoded.layer_li.into_iter().map(Rc::from).collect();
+                slot.neighbor_li = rc_li.get(level).cloned();
+                slot.layer_li = Some(rc_li);
+              } else {
+                let (tombstone, layer_neighbors) = decode_node_layer(&raw, level)?;
+                slot.tombstone = tombstone;
+                slot.neighbor_li = layer_neighbors.map(Rc::from);
+              }
             } else {
               slot.tombstone = decode_node_tombstone(&raw)?;
             }

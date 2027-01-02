@@ -132,7 +132,7 @@ fn object_header_and_schema_version_match_wire_layout() {
   assert_eq!(ObjHeader::decode(&encoded).expect("object header"), header);
 
   let mut bad_crc = encoded;
-  bad_crc[39] ^= 0x01;
+  bad_crc[23] ^= 0x01;
   assert!(ObjHeader::decode(&bad_crc).is_err());
 
   let ver = SchemaVer {

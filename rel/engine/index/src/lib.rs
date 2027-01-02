@@ -36,8 +36,8 @@ pub use hnsw::{
   HANDLE_TAG, HNSW_EF_CONSTRUCTION_MAX, HNSW_EF_CONSTRUCTION_MIN, HNSW_M_MAX, HNSW_M_MIN,
   HandleSpace, HnswKindConfig, HnswStoredKind, KvHnsw, KvHnswIndex, KvHnswQuery, META_TAG,
   NodeLayers, NodeWrite, REVERSE_TAG, VECTOR_TAG, VectorMetric, decode_hnsw_kind_raw,
-  decode_node_layers, decode_vector, encode_hnsw_kind_raw, encode_node_layers, encode_vector,
-  try_encode_hnsw_kind_raw,
+  decode_node_layer, decode_node_layers, decode_vector, encode_hnsw_kind_raw, encode_node_layers,
+  encode_vector, try_encode_hnsw_kind_raw,
 };
 pub use key::{
   Handle, HandleRef, INDEX_INT_HANDLE_LEN, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG,

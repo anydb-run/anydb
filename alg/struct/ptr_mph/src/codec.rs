@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use anydb_alg_base::byte_cursor::read_u64_le as read_u64_le_opt;
+use anydb_alg_base::byte_cursor::read_u64_le;
 use eliasfano::EliasFanoRef;
 
 use crate::error::Error;
@@ -44,11 +44,6 @@ pub(crate) fn encode_header(
   out.extend_from_slice(&(remap_len as u64).to_le_bytes());
 }
 
-#[inline]
-fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, Error> {
-  read_u64_le_opt(buf, off).ok_or(Error::Truncated)
-}
-
 /// Strictly validates header fields, byte boundaries, and embedded Elias-Fano remap data.
 pub(crate) fn validate_and_parse(buf: &[u8]) -> Result<Parsed<'_>, Error> {
   if buf.len() < HEADER_LEN {
@@ -58,11 +53,11 @@ pub(crate) fn validate_and_parse(buf: &[u8]) -> Result<Parsed<'_>, Error> {
     return Err(Error::InvalidFormat);
   }
 
-  let len_u64 = read_u64_le(buf, 8)?;
-  let bucket_u64 = read_u64_le(buf, 16)?;
-  let slot_u64 = read_u64_le(buf, 24)?;
-  let seed = read_u64_le(buf, 32)?;
-  let remap_len_u64 = read_u64_le(buf, 40)?;
+  let len_u64 = read_u64_le(buf, 8).ok_or(Error::Truncated)?;
+  let bucket_u64 = read_u64_le(buf, 16).ok_or(Error::Truncated)?;
+  let slot_u64 = read_u64_le(buf, 24).ok_or(Error::Truncated)?;
+  let seed = read_u64_le(buf, 32).ok_or(Error::Truncated)?;
+  let remap_len_u64 = read_u64_le(buf, 40).ok_or(Error::Truncated)?;
 
   if bucket_u64 > MAX_BUCKET_COUNT {
     return Err(Error::InvalidLayout);

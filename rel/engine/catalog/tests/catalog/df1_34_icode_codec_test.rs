@@ -12,6 +12,10 @@ use anydb_catalog::{
   TableExtList, TableMeta, TxIdWatermark,
 };
 use anydb_spi_type::{KeyspaceId, RowKeyAad, SqlType, row_frame_crc32};
+use anyframe::{
+  ChecksumAlg, CompAlg, EncAlg, FrameSpec, INCOMPAT_CANONICAL_STRICT, INCOMPAT_HAS_EXT_HDR,
+  encode_frame,
+};
 
 #[derive(Clone, Copy, Default, icode::Encode, icode::Decode)]
 struct TierPolicyWire {
@@ -264,16 +268,41 @@ fn df1_34_wide_100_col_table_round_trip_without_tlv_backfill() -> Result<()> {
 }
 
 fn wrap_obj_frame(table_version: u64, catalog_epoch: u64, body: &[u8]) -> Result<Vec<u8>> {
-  let mut out = Vec::with_capacity(OBJ_HEADER_LEN + body.len());
-  out.resize(OBJ_HEADER_LEN, 0);
-  out.extend_from_slice(body);
-  let aad = RowKeyAad::new(KeyspaceId::DEFAULT, b"");
-  let payload_crc = row_frame_crc32(&out[36..], 0, aad).map_err(|_| Error::CorruptValue)?;
-  let mut hdr = ObjHeader::new(table_version, catalog_epoch);
-  hdr.payload_len = u32::try_from(body.len()).map_err(|_| Error::CorruptValue)?;
-  hdr.payload_crc = payload_crc;
-  out[..OBJ_HEADER_LEN].copy_from_slice(&hdr.encode());
-  Ok(out)
+  let mut aad_bytes = [0_u8; 32];
+  aad_bytes[0..8].copy_from_slice(&1_u64.to_le_bytes());
+  aad_bytes[8..16].copy_from_slice(&2_u64.to_le_bytes());
+  aad_bytes[16..24].copy_from_slice(&3_u64.to_le_bytes());
+  aad_bytes[24..32].copy_from_slice(&4_u64.to_le_bytes());
+  let mut body_and_tag = Vec::with_capacity(body.len() + 4);
+  body_and_tag.extend_from_slice(body);
+  body_and_tag.resize(body.len() + 4, 0);
+  let tag = row_frame_crc32(
+    &body_and_tag,
+    body.len(),
+    RowKeyAad::new(KeyspaceId::DEFAULT, &aad_bytes),
+  )
+  .map_err(|_| Error::CorruptValue)?;
+  body_and_tag[body.len()..].copy_from_slice(&tag.to_le_bytes());
+
+  let mut frame_payload = Vec::with_capacity(16 + body_and_tag.len());
+  frame_payload.extend_from_slice(&table_version.to_le_bytes());
+  frame_payload.extend_from_slice(&catalog_epoch.to_le_bytes());
+  frame_payload.extend_from_slice(&body_and_tag);
+
+  encode_frame(
+    FrameSpec {
+      magic: OBJ_HEADER_MAGIC,
+      format_ver: OBJ_HEADER_FORMAT_VER,
+      checksum_alg: ChecksumAlg::Crc32c,
+      comp_alg: CompAlg::Raw,
+      enc_alg: EncAlg::None,
+      ext_hdr_words: 4,
+      compat_flags: 0,
+      incompat_flags: INCOMPAT_HAS_EXT_HDR | INCOMPAT_CANONICAL_STRICT,
+    },
+    &frame_payload,
+  )
+  .map_err(|_| Error::CorruptValue)
 }
 
 #[test]
@@ -448,6 +477,69 @@ fn gv7_07_rejects_truncated_missing_and_unknown_trailing_fields() -> Result<()> 
   bad_ver.format_ver = OBJ_HEADER_FORMAT_VER + 1;
   assert!(matches!(
     ObjHeader::decode(&bad_ver.encode()),
+    Err(Error::CorruptValue)
+  ));
+
+  // GV10_16: table-level AAD rejects cross-table and cross-keyspace swaps.
+  let tbl = TableMeta {
+    org_id: OrgId::new(1),
+    db_id: DatabaseId::new(2),
+    schema_id: SchemaId::new(3),
+    table_id: TableId::new(4),
+    name: "aad_tbl".into(),
+    pg_oid: 20_500,
+    phys_table_id: 5_000,
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    replica_identity_index_id: None,
+    relallfrozen: 0,
+    identity_col: None,
+    column_li: vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)],
+    constraint_li: Vec::new(),
+    foreign_key_li: Vec::new(),
+    index_li: Vec::new(),
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
+    table_version: 1,
+  };
+  let ks7 = KeyspaceId::new(7);
+  let encoded_ks7 = tbl.encode_in(ks7, 11)?;
+  assert_eq!(
+    TableMeta::decode_for(
+      ks7,
+      tbl.org_id,
+      tbl.db_id,
+      tbl.schema_id,
+      tbl.table_id,
+      &encoded_ks7
+    )?,
+    tbl
+  );
+  // Wrong keyspace must fail AAD check.
+  assert!(matches!(
+    TableMeta::decode_for(
+      KeyspaceId::new(8),
+      tbl.org_id,
+      tbl.db_id,
+      tbl.schema_id,
+      tbl.table_id,
+      &encoded_ks7
+    ),
+    Err(Error::CorruptValue)
+  ));
+  // Wrong table_id must fail table-level AAD binding.
+  assert!(matches!(
+    TableMeta::decode_for(
+      ks7,
+      tbl.org_id,
+      tbl.db_id,
+      tbl.schema_id,
+      TableId::new(99),
+      &encoded_ks7
+    ),
     Err(Error::CorruptValue)
   ));
   Ok(())

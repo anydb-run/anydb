@@ -23,6 +23,7 @@ anydb_spi_kv.workspace = true
 anydb_spi_rel.workspace = true
 anydb_spi_type.workspace = true
 anydb_tuple.workspace = true
+anyframe.workspace = true
 icode.workspace = true
 strum = { workspace = true, features = ["derive"] }
 thiserror.workspace = true

@@ -12,9 +12,9 @@ use super::super::*;
 use crate::{AdvisoryKind, SYS_ADVISORY_LOCK};
 
 /// Row tag of one durable advisory holder inside `SYS_ADVISORY_LOCK`.
-const ADVISORY_HOLDER_TAG: u8 = 0x82;
+pub(super) const ADVISORY_HOLDER_TAG: u8 = 0x82;
 /// Width of one `LeaseOwnerId` embedded in an advisory holder key.
-const ADVISORY_OWNER_LEN: usize = 16;
+pub(super) const ADVISORY_OWNER_LEN: usize = 16;
 
 /// One active advisory lock entry in a paginated snapshot.
 pub type AdvisoryLockPageEntry = (u64, u64, AdvisoryLockId, AdvisoryLock);
@@ -56,7 +56,7 @@ fn advisory_guard_key(org_id: u64, db_id: u64, id: AdvisoryLockId) -> Vec<u8> {
 type AdvisoryHolderRow = (u64, u64, AdvisoryLockId, LeaseOwnerId, bool);
 
 /// Decision of one advisory transaction attempt.
-enum AdvisoryStep<T> {
+pub(super) enum AdvisoryStep<T> {
   /// Return `value` without writing.
   Return(T),
   /// Commit `mutation_li` and return `value`.
@@ -78,7 +78,10 @@ fn advisory_guard_next(guard_raw: Option<&[u8]>) -> Result<(u64, WriteCond)> {
 }
 
 /// Builds the CAS bump of the per-lock guard counter row.
-fn advisory_guard_put(guard_key: &[u8], guard_raw: Option<&[u8]>) -> Result<CatalogMutation> {
+pub(super) fn advisory_guard_put(
+  guard_key: &[u8],
+  guard_raw: Option<&[u8]>,
+) -> Result<CatalogMutation> {
   let (next, cond) = advisory_guard_next(guard_raw)?;
   Ok(CatalogMutation::put(guard_key, &next.to_be_bytes()).with_cond(cond))
 }
@@ -87,7 +90,7 @@ fn advisory_guard_put(guard_key: &[u8], guard_raw: Option<&[u8]>) -> Result<Cata
 ///
 /// A remaining holder bumps the monotonic counter; otherwise the guard row is
 /// deleted when it still exists.
-fn advisory_guard_release(
+pub(super) fn advisory_guard_release(
   guard_key: &[u8],
   guard_raw: Option<&[u8]>,
   other_exists: bool,
@@ -190,7 +193,7 @@ impl<B: KvStore> Catalog<B> {
   ///
   /// Every attempt either commits its mutation batch or explicitly rolls back,
   /// so an early return or a failed read never pins a snapshot or lock guard.
-  async fn settle_advisory_attempt<T>(
+  pub(super) async fn settle_advisory_attempt<T>(
     &self,
     txn: B::Txn,
     step: Result<AdvisoryStep<T>>,

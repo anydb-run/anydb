@@ -97,22 +97,13 @@ pub fn split_subcompactions(
     return vec![single_full_spec(&ordered, target_level, cfg, tier_spec)];
   }
 
-  // Drop global smallest boundary so the first cut splits strictly inside the keyspace.
-  let interior = &boundaries[1..];
-  let desired_parts = cfg.target_subjob_cnt.min(interior.len() + 1);
+  let desired_parts = cfg.target_subjob_cnt.min(boundaries.len());
   if desired_parts <= 1 {
     return vec![single_full_spec(&ordered, target_level, cfg, tier_spec)];
   }
 
   let cut_cnt = desired_parts - 1;
-  let mut cuts = Vec::with_capacity(cut_cnt);
-  for i in 0..cut_cnt {
-    let idx = (i * interior.len() + interior.len() / 2) / cut_cnt;
-    let clamped = idx.min(interior.len() - 1);
-    if cuts.last() != Some(&interior[clamped]) {
-      cuts.push(interior[clamped].clone());
-    }
-  }
+  let cuts = select_byte_weighted_cuts(&ordered, &boundaries, domain, cut_cnt, desired_parts);
   if cuts.is_empty() {
     return vec![single_full_spec(&ordered, target_level, cfg, tier_spec)];
   }
@@ -181,6 +172,85 @@ pub fn split_subcompactions(
       }
     })
     .collect()
+}
+
+/// Selects interior cut boundaries aligned with cumulative `size_byte` prefix sums.
+fn select_byte_weighted_cuts(
+  ordered: &[&SstMeta],
+  boundaries: &[Vec<u8>],
+  domain: FilterKeyDomain,
+  cut_cnt: usize,
+  desired_parts: usize,
+) -> Vec<Vec<u8>> {
+  let bound_len = boundaries.len();
+  let mut add_diff = vec![0_u128; bound_len + 1];
+  let mut sub_diff = vec![0_u128; bound_len + 1];
+  for sst in ordered {
+    let min_b = user_key_boundary(domain, &sst.min_key);
+    let max_b = user_key_boundary(domain, &sst.max_key);
+    let lo = match boundaries.binary_search_by(|b| domain.cmp_keys(b, &min_b)) {
+      Ok(i) | Err(i) => i,
+    }
+    .min(bound_len - 1);
+    let hi = match boundaries.binary_search_by(|b| domain.cmp_keys(b, &max_b)) {
+      Ok(i) | Err(i) => i,
+    }
+    .min(bound_len - 1)
+    .max(lo);
+    let Ok(span) = u128::try_from(hi - lo + 1) else {
+      continue;
+    };
+    let weight = u128::from(sst.size_byte.max(1));
+    let per = weight / span;
+    let rem = weight % span;
+    add_diff[lo] = add_diff[lo].saturating_add(per);
+    sub_diff[hi + 1] = sub_diff[hi + 1].saturating_add(per);
+    if rem > 0 {
+      add_diff[lo] = add_diff[lo].saturating_add(rem);
+      sub_diff[lo + 1] = sub_diff[lo + 1].saturating_add(rem);
+    }
+  }
+
+  let mut prefix = Vec::with_capacity(bound_len + 1);
+  prefix.push(0_u128);
+  let mut active_weight = 0_u128;
+  for idx in 0..bound_len {
+    active_weight = active_weight
+      .saturating_add(add_diff[idx])
+      .saturating_sub(sub_diff[idx]);
+    prefix.push(prefix[idx].saturating_add(active_weight));
+  }
+  let total_weight = prefix[bound_len];
+
+  let mut cuts = Vec::with_capacity(cut_cnt);
+  let mut last_cut = 0_usize;
+  let Ok(denom) = u128::try_from(desired_parts) else {
+    return cuts;
+  };
+  for i in 0..cut_cnt {
+    let min_k = last_cut + 1;
+    let max_k = bound_len - (cut_cnt - i);
+    if min_k > max_k {
+      break;
+    }
+    let Ok(numer) = u128::try_from(i + 1) else {
+      break;
+    };
+    let target = (numer.saturating_mul(total_weight)) / denom;
+    let mut best_k = min_k;
+    let mut best_diff = prefix[min_k].abs_diff(target);
+    for (offset, &pref) in prefix[min_k + 1..=max_k].iter().enumerate() {
+      let k = min_k + 1 + offset;
+      let diff = pref.abs_diff(target);
+      if diff < best_diff || (diff == best_diff && pref >= target) {
+        best_diff = diff;
+        best_k = k;
+      }
+    }
+    cuts.push(boundaries[best_k].clone());
+    last_cut = best_k;
+  }
+  cuts
 }
 
 /// Normalizes a candidate split point to the canonical start of its user key group.

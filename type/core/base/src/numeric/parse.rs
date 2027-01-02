@@ -6,16 +6,10 @@ use anydb_int::{Int128, Uint128};
 use bigdecimal::BigDecimal;
 
 use super::{
-  MAX_SMALL_SCALE, SqlDecimal,
+  MAX_FRACTION_DIGIT_LEN, MAX_INTEGER_DIGIT_LEN, MAX_SMALL_SCALE, SqlDecimal,
   small::{POW10, SmallDecimal},
 };
 use crate::error::Error;
-
-/// PostgreSQL maximum number of digits before the decimal point.
-const MAX_INTEGER_DIGIT_LEN: usize = 131_072;
-
-/// PostgreSQL maximum number of digits after the decimal point.
-const MAX_FRACTION_DIGIT_LEN: usize = 16_383;
 
 /// Fast zero-allocation parser for decimal literals up to 38 digits.
 fn parse_small_ascii(raw: &[u8]) -> Option<SqlDecimal> {

@@ -37,6 +37,7 @@ num-bigint-dig = "0.9.1"
 rand_chacha = { version = "0.10.1", optional = true }
 rsa = "0.10.0"
 sha2 = "0.11.3"
+smtp_codec = { version = "0.1.0", path = "../smtp_codec" }
 thiserror = "2"
 
 [dev-dependencies]

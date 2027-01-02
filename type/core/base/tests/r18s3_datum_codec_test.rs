@@ -552,3 +552,67 @@ fn rejects_every_truncated_prefix() -> TestResult {
   }
   Ok(())
 }
+
+#[test]
+fn gv10_18_numeric_big_scale_bounds_and_float_canonicalization() -> TestResult {
+  // 1. Extreme positive and negative NUMERIC_BIG scales must fail closed.
+  fn encode_zigzag_i64(v: i64) -> Vec<u8> {
+    let mut zz = ((v << 1) ^ (v >> 63)).cast_unsigned();
+    let mut out = Vec::new();
+    loop {
+      let byte = (zz & 0x7f).to_le_bytes()[0];
+      zz >>= 7;
+      if zz == 0 {
+        out.push(byte);
+        return out;
+      }
+      out.push(byte | 0x80);
+    }
+  }
+
+  for bad_scale in [16_384_i64, -131_073_i64, i64::MAX, i64::MIN] {
+    let mut payload = vec![26_u8, 4, 2]; // TAG_NUMERIC, NUMERIC_BIG, SIGN_PLUS
+    payload.extend_from_slice(&encode_zigzag_i64(bad_scale));
+    payload.push(1);
+    payload.push(1);
+    let err = decode_datum(&payload, 0).expect_err("out-of-range NUMERIC_BIG scale must fail");
+    assert!(matches!(err, Error::Codec("numeric scale out of range")));
+  }
+
+  // Boundary valid wide scale (1e1000) still round-trips.
+  let wide: SqlDecimal = "1e1000".parse()?;
+  assert_round_trip(&OwnedDatum::Numeric(wide))?;
+
+  // 2. Float4 / Float8 canonicalize -0.0 -> +0.0 and non-canonical NaNs -> canonical qNaN.
+  let neg_zero_f4 = encode(Datum::Float4(-0.0_f32))?;
+  let pos_zero_f4 = encode(Datum::Float4(0.0_f32))?;
+  assert_eq!(neg_zero_f4, pos_zero_f4);
+  let (dec_f4, _) = decode_datum(&[12, 0x00, 0x00, 0x00, 0x80], 0)?;
+  assert!(matches!(dec_f4, OwnedDatum::Float4(v) if v.to_bits() == 0.0_f32.to_bits()));
+
+  let weird_nan_f4 = f32::from_bits(0xffc0_1234);
+  let enc_nan_f4 = encode(Datum::Float4(weird_nan_f4))?;
+  assert_eq!(enc_nan_f4, encode(Datum::Float4(f32::NAN))?);
+  let mut raw_nan_f4 = vec![12];
+  raw_nan_f4.extend_from_slice(&0xffc0_1234_u32.to_le_bytes());
+  let (dec_nan_f4, _) = decode_datum(&raw_nan_f4, 0)?;
+  assert!(matches!(dec_nan_f4, OwnedDatum::Float4(v) if v.to_bits() == f32::NAN.to_bits()));
+
+  let neg_zero_f8 = encode(Datum::Float8(-0.0_f64))?;
+  let pos_zero_f8 = encode(Datum::Float8(0.0_f64))?;
+  assert_eq!(neg_zero_f8, pos_zero_f8);
+  let mut raw_neg_zero_f8 = vec![13];
+  raw_neg_zero_f8.extend_from_slice(&(-0.0_f64).to_bits().to_le_bytes());
+  let (dec_f8, _) = decode_datum(&raw_neg_zero_f8, 0)?;
+  assert!(matches!(dec_f8, OwnedDatum::Float8(v) if v.to_bits() == 0.0_f64.to_bits()));
+
+  let weird_nan_f8 = f64::from_bits(0xfff8_0000_0000_5678);
+  let enc_nan_f8 = encode(Datum::Float8(weird_nan_f8))?;
+  assert_eq!(enc_nan_f8, encode(Datum::Float8(f64::NAN))?);
+  let mut raw_nan_f8 = vec![13];
+  raw_nan_f8.extend_from_slice(&0xfff8_0000_0000_5678_u64.to_le_bytes());
+  let (dec_nan_f8, _) = decode_datum(&raw_nan_f8, 0)?;
+  assert!(matches!(dec_nan_f8, OwnedDatum::Float8(v) if v.to_bits() == f64::NAN.to_bits()));
+
+  Ok(())
+}

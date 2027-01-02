@@ -38,8 +38,36 @@ use crate::{
   datum::{Datum, OwnedDatum, SqlInterval, decode_inet_bytes, encode_inet_bytes},
   error::{Error, Result},
   json::JsonbDoc,
-  numeric::{MAX_SMALL_SCALE, SqlDecimal},
+  numeric::{MAX_FRACTION_DIGIT_LEN, MAX_INTEGER_DIGIT_LEN, MAX_SMALL_SCALE, SqlDecimal},
 };
+
+const MAX_NUMERIC_BIG_MAG_BYTES: usize = 64 * 1024;
+
+#[inline]
+const fn normalize_f32(value: f32) -> f32 {
+  let bits = value.to_bits();
+  let abs_bits = bits & 0x7FFF_FFFF;
+  if abs_bits > 0x7F80_0000 {
+    f32::NAN
+  } else if abs_bits == 0 {
+    0.0
+  } else {
+    value
+  }
+}
+
+#[inline]
+const fn normalize_f64(value: f64) -> f64 {
+  let bits = value.to_bits();
+  let abs_bits = bits & 0x7FFF_FFFF_FFFF_FFFF;
+  if abs_bits > 0x7FF0_0000_0000_0000 {
+    f64::NAN
+  } else if abs_bits == 0 {
+    0.0
+  } else {
+    value
+  }
+}
 
 const TAG_NULL: u8 = 0;
 const TAG_BOOL: u8 = 1;
@@ -162,11 +190,11 @@ pub fn encode_datum(value: Datum<'_>, out: &mut Vec<u8>) -> Result<()> {
     }
     Datum::Float4(v) => {
       out.push(TAG_F32);
-      out.extend_from_slice(&v.to_le_bytes());
+      out.extend_from_slice(&normalize_f32(v).to_le_bytes());
     }
     Datum::Float8(v) => {
       out.push(TAG_F64);
-      out.extend_from_slice(&v.to_bits().to_le_bytes());
+      out.extend_from_slice(&normalize_f64(v).to_bits().to_le_bytes());
     }
     Datum::Text(v) => {
       out.push(TAG_TEXT);
@@ -342,7 +370,20 @@ fn decode_numeric_body(c: &mut Cursor<'_>) -> Result<SqlDecimal> {
         _ => return Err(Error::Codec("numeric sign is invalid")),
       };
       let scale = c.var_i64().map_err(|_| Error::Codec("numeric scale"))?;
+      let Ok(max_scale) = i64::try_from(MAX_FRACTION_DIGIT_LEN) else {
+        return Err(Error::Codec("numeric scale limit out of range"));
+      };
+      let Ok(max_int_digits) = i64::try_from(MAX_INTEGER_DIGIT_LEN) else {
+        return Err(Error::Codec("numeric precision limit out of range"));
+      };
+      let min_scale = -max_int_digits;
+      if scale > max_scale || scale < min_scale {
+        return Err(Error::Codec("numeric scale out of range"));
+      }
       let mag = c.bytes().map_err(|_| Error::Codec("numeric magnitude"))?;
+      if mag.len() > MAX_NUMERIC_BIG_MAG_BYTES {
+        return Err(Error::Codec("numeric magnitude out of range"));
+      }
       match sign {
         Sign::NoSign if !mag.is_empty() => {
           return Err(Error::Codec("numeric zero sign with non-empty magnitude"));
@@ -351,6 +392,13 @@ fn decode_numeric_body(c: &mut Cursor<'_>) -> Result<SqlDecimal> {
           return Err(Error::Codec("numeric magnitude is non-canonical"));
         }
         _ => {}
+      }
+      let approx_min_digits = (mag.len().saturating_sub(1) * 2408) / 1000;
+      let Ok(approx_min_digits_i64) = i64::try_from(approx_min_digits) else {
+        return Err(Error::Codec("numeric precision out of range"));
+      };
+      if approx_min_digits_i64.saturating_sub(scale) > max_int_digits {
+        return Err(Error::Codec("numeric precision out of range"));
       }
       let unscaled = BigInt::from_bytes_be(sign, mag);
       let out = SqlDecimal::finite(BigDecimal::new(unscaled, scale));
@@ -483,8 +531,10 @@ fn decode_value(c: &mut Cursor<'_>) -> Result<OwnedDatum> {
     TAG_U64 => OwnedDatum::Uint8(u64::from_le_bytes(c.array::<8>()?)),
     TAG_I128 => OwnedDatum::Int128(i128::from_le_bytes(c.array::<16>()?).into()),
     TAG_U128 => OwnedDatum::Uint128(u128::from_le_bytes(c.array::<16>()?).into()),
-    TAG_F32 => OwnedDatum::Float4(f32::from_le_bytes(c.array::<4>()?)),
-    TAG_F64 => OwnedDatum::Float8(f64::from_bits(u64::from_le_bytes(c.array::<8>()?))),
+    TAG_F32 => OwnedDatum::Float4(normalize_f32(f32::from_le_bytes(c.array::<4>()?))),
+    TAG_F64 => OwnedDatum::Float8(normalize_f64(f64::from_bits(u64::from_le_bytes(
+      c.array::<8>()?,
+    )))),
     TAG_TEXT => {
       let text = str::from_utf8(c.bytes()?).map_err(|_| Error::Codec("text is not UTF-8"))?;
       OwnedDatum::Text(text.to_owned().into())

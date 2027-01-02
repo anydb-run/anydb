@@ -209,16 +209,7 @@ fn split_addr(addr: &str) -> Result<(&str, &str)> {
 }
 
 fn normalize_domain(dom: &str) -> Result<String> {
-  let clean = dom.trim().trim_end_matches('.');
-  if clean.is_empty()
-    || clean.len() > 255
-    || !clean
-      .bytes()
-      .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-  {
-    return Err(Error::SrsInvalid("invalid domain"));
-  }
-  Ok(clean.to_ascii_lowercase())
+  smtp_codec::addr::normalize_domain(dom.trim()).ok_or(Error::SrsInvalid("invalid domain"))
 }
 
 fn encode_ts(now_unix_sec: u64) -> String {

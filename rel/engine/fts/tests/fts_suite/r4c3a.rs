@@ -136,6 +136,19 @@ impl GinStore for ProbeStore<'_> {
     self.inner.put(key, value, budget).await
   }
 
+  async fn put_fresh(&mut self, key: &[u8], value: &[u8], budget: TimeoutBudget) -> GinResult<()> {
+    self.probe.put_key_li.borrow_mut().push(key.to_vec());
+    self.inner.put_fresh(key, value, budget).await
+  }
+
+  async fn prewarm_before_put(
+    &mut self,
+    key_li: &[Vec<u8>],
+    budget: TimeoutBudget,
+  ) -> GinResult<()> {
+    self.inner.prewarm_before_put(key_li, budget).await
+  }
+
   async fn put_with_cond(
     &mut self,
     key: &[u8],

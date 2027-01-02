@@ -101,7 +101,7 @@ impl<B: KvStore> SqlTxn<B> {
   pub async fn begin_with_start_ts(backend: B, cfg: SqlTxnCfg, start_ts: u64) -> Result<Self> {
     let deadline = cfg.budget.effective_deadline_checked()?;
     let mut txn = backend.begin(deadline).await?;
-    txn.set_txn_source(cfg.txn_source & 0xFF);
+    txn.set_txn_source(cfg.txn_source);
     let raw_ts = match hlc_to_tso_u64(txn.start_ts()) {
       Ok(ts) => ts,
       Err(err) => {

@@ -5,7 +5,7 @@ use core::{num::NonZeroU32, slice};
 use anydb_base::{
   ColId, DatabaseId, HandleKind, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, TableId, TierPolicy,
 };
-use anydb_spi_type::SqlType;
+use anydb_spi_type::{KeyspaceId, SqlType};
 use hipstr::LocalHipStr;
 
 use super::{ext::TableExtList, foreign::ForeignKeyMeta, index::IndexMeta};
@@ -621,19 +621,46 @@ impl TableMeta {
       .map(|slot| &self.index_li[slot])
   }
 
-  /// Encodes the full descriptor behind the fixed object header.
+  /// Encodes the full descriptor behind the `AnyFrame v1` object header under `KeyspaceId::DEFAULT`.
   pub fn encode(&self, catalog_epoch: u64) -> Result<Vec<u8>> {
     codec::encode_table_meta(self, catalog_epoch)
   }
 
-  /// Encodes the descriptor with an optional dialect TLV trailer.
+  /// Encodes the full descriptor behind `AnyFrame v1` bound to `keyspace_id` AAD.
+  pub fn encode_in(&self, keyspace_id: KeyspaceId, catalog_epoch: u64) -> Result<Vec<u8>> {
+    codec::encode_table_meta_in(keyspace_id, self, catalog_epoch)
+  }
+
+  /// Encodes the descriptor with an optional dialect TLV trailer under `KeyspaceId::DEFAULT`.
   pub fn encode_with_ext(&self, catalog_epoch: u64, ext_li: &TableExtList) -> Result<Vec<u8>> {
     codec::encode_table_meta_with_ext(self, catalog_epoch, ext_li)
+  }
+
+  /// Encodes the descriptor with an optional dialect TLV trailer bound to `keyspace_id` AAD.
+  pub fn encode_with_ext_in(
+    &self,
+    keyspace_id: KeyspaceId,
+    catalog_epoch: u64,
+    ext_li: &TableExtList,
+  ) -> Result<Vec<u8>> {
+    codec::encode_table_meta_with_ext_in(keyspace_id, self, catalog_epoch, ext_li)
   }
 
   /// Decodes a full descriptor, ignoring any optional dialect extension.
   pub fn decode(raw: &[u8]) -> Result<Self> {
     codec::decode_table_meta(raw)
+  }
+
+  /// Decodes a full descriptor while enforcing expected `(keyspace_id, org_id, db_id, schema_id, table_id)` AAD.
+  pub fn decode_for(
+    keyspace_id: KeyspaceId,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    table_id: TableId,
+    raw: &[u8],
+  ) -> Result<Self> {
+    codec::decode_table_meta_for(keyspace_id, org_id, db_id, schema_id, table_id, raw)
   }
 
   /// Decodes only the published version from a stored descriptor.
@@ -649,6 +676,18 @@ impl TableMeta {
     codec::decode_table_meta_ext(raw)
   }
 
+  /// Decodes a full descriptor and its dialect extensions while enforcing expected table AAD.
+  pub fn decode_with_ext_for(
+    keyspace_id: KeyspaceId,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    table_id: TableId,
+    raw: &[u8],
+  ) -> Result<(Self, TableExtList)> {
+    codec::decode_table_meta_ext_for(keyspace_id, org_id, db_id, schema_id, table_id, raw)
+  }
+
   /// Decodes a full descriptor, its dialect extensions and the catalog epoch
   /// its value was published under in a single pass.
   ///
@@ -657,5 +696,17 @@ impl TableMeta {
   /// rather than a silently dropped epoch.
   pub fn decode_with_ext_epoch(raw: &[u8]) -> Result<(Self, TableExtList, u64)> {
     codec::decode_table_meta_ext_epoch(raw)
+  }
+
+  /// Decodes a full descriptor, extensions, and catalog epoch while enforcing expected table AAD.
+  pub fn decode_with_ext_epoch_for(
+    keyspace_id: KeyspaceId,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    table_id: TableId,
+    raw: &[u8],
+  ) -> Result<(Self, TableExtList, u64)> {
+    codec::decode_table_meta_ext_epoch_for(keyspace_id, org_id, db_id, schema_id, table_id, raw)
   }
 }

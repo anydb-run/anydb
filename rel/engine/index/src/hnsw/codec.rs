@@ -245,6 +245,29 @@ pub fn decode_node_layers(raw: &[u8]) -> Result<NodeLayers> {
   })
 }
 
+/// Decodes tombstone state and only the requested `layer` slice using `layer_offsets`,
+/// avoiding allocations and decoding of unrelated graph layers during search.
+pub fn decode_node_layer(raw: &[u8], layer: usize) -> Result<(bool, Option<Vec<u64>>)> {
+  let (tombstone, level_cnt, payload_start) = parse_header(raw)?;
+  if layer >= level_cnt {
+    return Ok((tombstone, None));
+  }
+  let read_end = |idx: usize| -> Result<usize> {
+    let off = 2 + idx * 4;
+    usize::try_from(u32::from_le_bytes([
+      raw[off],
+      raw[off + 1],
+      raw[off + 2],
+      raw[off + 3],
+    ]))
+    .map_err(|_| Error::CorruptEntry("hnsw node layer offsets"))
+  };
+  let prev_end = if layer == 0 { 0 } else { read_end(layer - 1)? };
+  let end = read_end(layer)?;
+  let slice = &raw[payload_start + prev_end..payload_start + end];
+  Ok((tombstone, Some(decode_layer_slice(slice)?)))
+}
+
 /// Decodes only the tombstone bit after validating row framing, avoiding neighbor allocation.
 pub(crate) fn decode_node_tombstone(raw: &[u8]) -> Result<bool> {
   let (tombstone, ..) = parse_header(raw)?;

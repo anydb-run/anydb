@@ -14,6 +14,7 @@ mod epoch_proof_test;
 mod epoch_publish_test;
 mod error_test;
 mod f1_local_test;
+mod gv6_41_named_advisory_test;
 mod lease_wire;
 mod mesh_lock_wake;
 mod meta_object_test;

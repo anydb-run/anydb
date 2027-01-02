@@ -22,8 +22,11 @@ use small::{
   write_small_text,
 };
 
+/// PostgreSQL maximum number of digits before the decimal point.
+pub(crate) const MAX_INTEGER_DIGIT_LEN: usize = 131_072;
+
 /// PostgreSQL maximum number of digits after the decimal point.
-const MAX_FRACTION_DIGIT_LEN: usize = 16_383;
+pub(crate) const MAX_FRACTION_DIGIT_LEN: usize = 16_383;
 
 /// Lowest scale PostgreSQL accepts for an explicit numeric typmod.
 const MIN_NUMERIC_SCALE: i64 = -1000;

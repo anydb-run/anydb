@@ -411,12 +411,9 @@ impl SqlTxnCfg {
   }
 
   /// Marks the transaction as an inbound replication write.
-  ///
-  /// Only the low eight bits participate, matching the CDC
-  /// `txn_source & 0xFF != 0` loop filter.
   #[inline]
   pub const fn with_txn_source(mut self, txn_source: u64) -> Self {
-    self.txn_source = txn_source & 0xFF;
+    self.txn_source = txn_source;
     self
   }
 

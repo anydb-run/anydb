@@ -248,8 +248,8 @@ struct VersionEditV2 {
 }
 
 #[test]
-fn df1_21_bidirectional_schema_evolution_for_sst_manifest_and_edit() -> TestResult {
-  // 1. SstMetaCore (only required fields) <-> SstMeta (with trailing #[icode(default)] fields).
+fn df1_21_strict_manifest_and_edit_decoding_rejects_truncated_or_extra_fields() -> TestResult {
+  // 1. SstMetaCore (missing trailing fields) must fail strict decoding of SstMeta.
   let core = SstMetaCore {
     sst_id: 5,
     level: 1,
@@ -258,53 +258,9 @@ fn df1_21_bidirectional_schema_evolution_for_sst_manifest_and_edit() -> TestResu
     size_byte: 1024,
     entry_cnt: 32,
   };
-  let upgraded_sst: SstMeta = icode::decode(&icode::encode(&core))?;
-  let mut expected_sst = SstMeta::new(
-    5,
-    1,
-    (b"a".to_vec(), b"k".to_vec()),
-    1024,
-    32,
-    FilterKeyDomain::FullKey,
-  );
-  // Core frames carry no flags column, so the decoded table declares no order bit yet.
-  expected_sst.flags = 0;
-  assert_eq!(upgraded_sst, expected_sst);
+  assert!(icode::decode_exact::<SstMeta>(&icode::encode(&core)).is_err());
 
-  let mut rich_sst = upgraded_sst.clone();
-  rich_sst.set_key_domain(FilterKeyDomain::FullKey);
-  rich_sst.min_ts = 100;
-  rich_sst.max_ts = 200;
-  rich_sst.tombstone_cnt = 4;
-  rich_sst.backing = Some((3, 55));
-  let downgraded_core: SstMetaCore = icode::decode(&icode::encode(&rich_sst))?;
-  assert_eq!(downgraded_core, core);
-
-  // 2. Framed Manifest <-> ManifestV2 (nesting SstMeta <-> SstMetaV2).
-  let v1_manifest = Manifest {
-    shard_id: 4,
-    epoch: 8,
-    edit_seq: 2,
-    next_sst_id: 20,
-    wal_flushed_seq: 90,
-    low_watermark_seq: 45,
-    sst_li: vec![rich_sst.clone()],
-    checkpoints: Vec::new(),
-    reserved_sst_floor: 0,
-    wal_replay_seq: 0,
-  };
-  let v1_manifest_frame = encode_manifest(&v1_manifest)?;
-  let decoded_v2_manifest: ManifestV2 = icode::decode(&v1_manifest_frame[14..])?;
-  assert_eq!(decoded_v2_manifest.cluster_tag, "");
-  assert_eq!(
-    decoded_v2_manifest.wal_replay_seq,
-    v1_manifest.wal_replay_seq
-  );
-  assert_eq!(decoded_v2_manifest.sst_li.len(), 1);
-  assert_eq!(decoded_v2_manifest.sst_li[0].tier_hint, 0);
-  assert_eq!(decoded_v2_manifest.sst_li[0].origin_tag, "");
-  assert_eq!(decoded_v2_manifest.sst_li[0].backing, Some((3, 55)));
-
+  // 2. Framed ManifestV2 (carrying extra trailing fields) must be rejected by decode_exact_with_limit.
   let v2_manifest = ManifestV2 {
     shard_id: 4,
     epoch: 9,
@@ -335,40 +291,12 @@ fn df1_21_bidirectional_schema_evolution_for_sst_manifest_and_edit() -> TestResu
     wal_replay_seq: 0,
   };
   let v2_manifest_frame = frame_bytes(MANIFEST_MAGIC, &icode::encode(&v2_manifest));
-  let compat_manifest = decode_manifest(&v2_manifest_frame)?;
-  assert_eq!(compat_manifest.epoch, 9);
-  assert_eq!(compat_manifest.wal_replay_seq, v2_manifest.wal_replay_seq);
-  assert_eq!(compat_manifest.sst_li.len(), 1);
-  assert_eq!(compat_manifest.sst_li[0].sst_id, 6);
-  assert_eq!(
-    compat_manifest.sst_li[0].flags,
-    SstMeta::SST_FULL_KEY_ORDER | 7
-  );
-  assert_eq!(compat_manifest.sst_li[0].backing, Some((4, 6)));
+  assert!(matches!(
+    decode_manifest(&v2_manifest_frame),
+    Err(FormatErr::Codec(_))
+  ));
 
-  // 3. Framed VersionEdit <-> VersionEditV2 (nesting SstMeta <-> SstMetaV2).
-  let v1_edit = VersionEdit {
-    shard_id: 4,
-    edit_seq: 4,
-    epoch: 9,
-    next_sst_id: 22,
-    wal_flushed_seq: 100,
-    low_watermark_seq: 50,
-    add_sst_li: vec![rich_sst],
-    del_sst_id_li: vec![6],
-    add_checkpoints: Vec::new(),
-    del_checkpoint_id_li: Vec::new(),
-    reserved_sst_floor: 0,
-    wal_replay_seq: 0,
-  };
-  let v1_edit_frame = encode_version_edit(&v1_edit)?;
-  let decoded_v2_edit: VersionEditV2 = icode::decode(&v1_edit_frame[14..])?;
-  assert_eq!(decoded_v2_edit.reason, "");
-  assert_eq!(decoded_v2_edit.wal_replay_seq, v1_edit.wal_replay_seq);
-  assert_eq!(decoded_v2_edit.del_sst_id_li, vec![6]);
-  assert_eq!(decoded_v2_edit.add_sst_li.len(), 1);
-  assert_eq!(decoded_v2_edit.add_sst_li[0].origin_tag, "");
-
+  // 3. Framed VersionEditV2 (carrying extra trailing fields) must also be rejected strictly.
   let v2_edit = VersionEditV2 {
     shard_id: 4,
     edit_seq: 5,
@@ -385,12 +313,34 @@ fn df1_21_bidirectional_schema_evolution_for_sst_manifest_and_edit() -> TestResu
     reason: String::from("l0-compaction"),
   };
   let v2_edit_frame = frame_bytes(VERSION_EDIT_MAGIC, &icode::encode(&v2_edit));
-  let compat_edit = decode_version_edit(&v2_edit_frame)?;
-  assert_eq!(compat_edit.edit_seq, 5);
-  assert_eq!(compat_edit.wal_replay_seq, v2_edit.wal_replay_seq);
-  assert_eq!(compat_edit.del_sst_id_li, vec![5]);
-  assert_eq!(compat_edit.add_sst_li.len(), 1);
-  assert_eq!(compat_edit.add_sst_li[0].tombstone_cnt, 3);
+  assert!(matches!(
+    decode_version_edit(&v2_edit_frame),
+    Err(FormatErr::Codec(_))
+  ));
+
+  // 4. Truncated Manifest missing tail fields (sst_li/checkpoints/reserved_sst_floor/wal_replay_seq)
+  // must fail strict decoding instead of silently zeroing/emptying them.
+  #[derive(icode::Encode)]
+  struct TruncatedManifestHead {
+    shard_id: u64,
+    epoch: u64,
+    edit_seq: u64,
+    next_sst_id: u64,
+    wal_flushed_seq: u64,
+    low_watermark_seq: u64,
+  }
+  let head_only = TruncatedManifestHead {
+    shard_id: 4,
+    epoch: 8,
+    edit_seq: 2,
+    next_sst_id: 20,
+    wal_flushed_seq: 90,
+    low_watermark_seq: 45,
+  };
+  assert!(matches!(
+    decode_manifest(&frame_bytes(MANIFEST_MAGIC, &icode::encode(&head_only))),
+    Err(FormatErr::Codec(_))
+  ));
   Ok(())
 }
 

@@ -1,12 +1,11 @@
 mod advisory;
+mod advisory_named;
 
 use super::*;
 use crate::{ADVISORY_LOCK_LEN, GC_LEASE_LEN, NODE_LEASE_LEN, SUB_LEASE_LEN};
 
-/// One fixed-width coordination lease record.
-///
-/// All coordination leases share the same read, CAS-write, expiry and delete
-/// protocol; only the record fields and the epoch fence differ.
+/// One fixed-width coordination lease record sharing the same read, CAS-write,
+/// expiry and delete protocol; only the fields and epoch fence differ.
 trait LeaseState: Copy {
   /// Encoded fixed-width wire value.
   type Raw: AsRef<[u8]>;

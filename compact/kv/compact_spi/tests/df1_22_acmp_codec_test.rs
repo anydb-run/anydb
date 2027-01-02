@@ -525,13 +525,31 @@ fn df1_22_detailed_rejection_diagnostics() -> TestResult {
   );
 
   // Even when caller allows INCOMPAT_KNOWN_MASK, compressed/encrypted/ext/tlv/detached
-  // incompat bits with zero algorithm nibbles must be rejected as InvalidHeader.
-  for flag in [
-    INCOMPAT_COMPRESSED,
-    INCOMPAT_ENCRYPTED,
-    INCOMPAT_HAS_EXT_HDR,
-    INCOMPAT_HAS_TLV_TAIL,
-    INCOMPAT_DETACHED_PAYLOAD,
+  // incompat bits with zero algorithm nibbles must be rejected, and missing
+  // INCOMPAT_CANONICAL_STRICT must also fail closed.
+  let missing_strict =
+    wrap_acmp_frame_with(COMPACTIONS_MAGIC, COMPACTIONS_VER, 0, &valid[HEADER_LEN..]);
+  assert_eq!(
+    decode_anyframe(
+      &missing_strict,
+      COMPACTIONS_MAGIC,
+      COMPACTIONS_VER,
+      INCOMPAT_CANONICAL_STRICT,
+      1024 * 1024,
+    ),
+    Err(FrameError::InvalidHeader)
+  );
+  assert_eq!(
+    decode_record_detailed(&missing_strict),
+    Err(AcmpCorruptKind::InvalidFrame)
+  );
+
+  for (flag, expected_err) in [
+    (INCOMPAT_COMPRESSED, FrameError::InvalidHeader),
+    (INCOMPAT_ENCRYPTED, FrameError::InvalidHeader),
+    (INCOMPAT_HAS_EXT_HDR, FrameError::InvalidHeader),
+    (INCOMPAT_HAS_TLV_TAIL, FrameError::InvalidHeader),
+    (INCOMPAT_DETACHED_PAYLOAD, FrameError::DetachedPayload),
   ] {
     let forged = wrap_acmp_frame_with(
       COMPACTIONS_MAGIC,
@@ -547,7 +565,7 @@ fn df1_22_detailed_rejection_diagnostics() -> TestResult {
         INCOMPAT_KNOWN_MASK,
         1024 * 1024,
       ),
-      Err(FrameError::InvalidHeader)
+      Err(expected_err)
     );
   }
   Ok(())

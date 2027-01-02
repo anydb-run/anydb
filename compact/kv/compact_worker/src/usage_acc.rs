@@ -5,7 +5,7 @@
 //! `O(1)` stack registers, zero hash maps, and zero extra disk I/O.
 
 use anydb_kv_compact_spi::{
-  INCOMPAT_CANONICAL_STRICT, decode_anyframe, encode_anyframe, map_obj_err,
+  INCOMPAT_CANONICAL_STRICT, decode_anyframe, encode_anyframe, map_frame_err_compact, map_obj_err,
 };
 use anydb_spi_compact::{CompactErr, CompactResult};
 use anydb_spi_obj::ObjKey;
@@ -293,7 +293,7 @@ pub fn encode_bottommost_usage_report(
     job_id: job_id.get(),
     delta_li,
   });
-  encode_anyframe(USAGE_REPORT_MAGIC, USAGE_REPORT_VER, &body).map_err(CompactErr::from)
+  encode_anyframe(USAGE_REPORT_MAGIC, USAGE_REPORT_VER, &body).map_err(map_frame_err_compact)
 }
 
 /// Decodes one `AnyFrame v1` `.ausg` bottommost usage report produced by
@@ -311,7 +311,7 @@ pub fn decode_bottommost_usage_report(raw: &[u8]) -> CompactResult<(JobId, Vec<S
     INCOMPAT_CANONICAL_STRICT,
     MAX_USAGE_REPORT_BYTES,
   )
-  .map_err(CompactErr::from)?;
+  .map_err(map_frame_err_compact)?;
   let wire =
     icode::decode_exact::<UsageReportWire>(frame.payload).map_err(|_| CompactErr::CorruptFormat)?;
   let job_id = JobId::new(wire.job_id).ok_or(CompactErr::CorruptFormat)?;

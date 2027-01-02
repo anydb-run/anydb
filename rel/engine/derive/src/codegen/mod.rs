@@ -433,7 +433,7 @@ fn gen_rel_row(
 
       fn encode(&self, out: &mut anydb_spi_rel::RowBuilder<'_>) -> anydb_spi_rel::RelResult<()> {
         let mark = out.len();
-        out.start_schema(<Self as anydb_spi_rel::StaticTable>::SCHEMA.col_li);
+        out.try_start_schema(<Self as anydb_spi_rel::StaticTable>::SCHEMA.col_li)?;
         let res = (|| -> anydb_spi_rel::RelResult<()> {
           #(#encode_cols)*
           Ok(())

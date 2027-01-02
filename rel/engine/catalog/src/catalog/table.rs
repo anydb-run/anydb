@@ -1,6 +1,6 @@
 //! Table and OID point-lookup API.
 
-use anydb_spi_type::DeadlineMs;
+use anydb_spi_type::{DeadlineMs, KeyspaceId};
 
 use super::*;
 
@@ -171,7 +171,14 @@ impl<B: KvStore> Catalog<B> {
         let old_raw = txn.get(&obj, deadline).await?;
         let mut prior_epoch = 0_u64;
         if let Some(raw) = old_raw.as_deref() {
-          let (old_meta, _, old_epoch) = TableMeta::decode_with_ext_epoch(raw)?;
+          let (old_meta, _, old_epoch) = TableMeta::decode_with_ext_epoch_for(
+            KeyspaceId::DEFAULT,
+            meta.org_id,
+            meta.db_id,
+            meta.schema_id,
+            meta.table_id,
+            raw,
+          )?;
           prior_epoch = old_epoch;
           if old_meta.name != meta.name {
             old_name_to_delete = Some(meta_name_key(
@@ -260,7 +267,14 @@ impl<B: KvStore> Catalog<B> {
     let Some(raw) = raw else {
       return Ok(None);
     };
-    let (meta, ext_li) = TableMeta::decode_with_ext(&raw)?;
+    let (meta, ext_li) = TableMeta::decode_with_ext_for(
+      KeyspaceId::DEFAULT,
+      org_id,
+      db_id,
+      schema_id,
+      table_id,
+      &raw,
+    )?;
     let _ = self
       .cache
       .put_with_ext_if_fresh(meta.clone(), ext_li.clone(), observed);
@@ -290,7 +304,14 @@ impl<B: KvStore> Catalog<B> {
     let Some(raw) = raw else {
       return Ok(None);
     };
-    let (meta, ext_li) = TableMeta::decode_with_ext(&raw)?;
+    let (meta, ext_li) = TableMeta::decode_with_ext_for(
+      KeyspaceId::DEFAULT,
+      org_id,
+      db_id,
+      schema_id,
+      table_id,
+      &raw,
+    )?;
     let cached = Rc::new(CachedTable::new(meta, ext_li));
     // A concurrent invalidation may reject the install after this load already
     // observed a consistent snapshot. The caller still gets that snapshot, just

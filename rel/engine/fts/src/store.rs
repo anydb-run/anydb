@@ -191,6 +191,26 @@ pub trait GinStore {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>>;
 
+  /// Stores one newly allocated key known to have no prior value (`before = None`),
+  /// skipping any pre-write `txn.get` lookup for sidecar byte accounting.
+  fn put_fresh(
+    &mut self,
+    key: &[u8],
+    value: &[u8],
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>> {
+    self.put(key, value, budget)
+  }
+
+  /// Prewarms prior value widths for a batch of keys that may already exist before `put`.
+  fn prewarm_before_put(
+    &mut self,
+    _key_li: &[Vec<u8>],
+    _budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>> {
+    async { Ok(()) }
+  }
+
   /// Stores one key while enforcing a write precondition at commit.
   ///
   /// A mutable mapping row such as the non-direct handle row is read before
@@ -336,6 +356,37 @@ impl<B: KvStore> GinStore for KvGinStore<'_, B> {
     Ok(())
   }
 
+  async fn put_fresh(&mut self, key: &[u8], value: &[u8], budget: TimeoutBudget) -> Result<()> {
+    self.arm(budget)?;
+    self.txn.put(key, value).map_err(Error::from)?;
+    self.record_put(key, None, value);
+    Ok(())
+  }
+
+  async fn prewarm_before_put(&mut self, key_li: &[Vec<u8>], budget: TimeoutBudget) -> Result<()> {
+    self.arm(budget)?;
+    let unseen: Vec<Vec<u8>> = key_li
+      .iter()
+      .filter(|key| !self.seen.contains_key(key.as_slice()))
+      .cloned()
+      .collect();
+    if unseen.is_empty() {
+      return Ok(());
+    }
+    let value_li = self.txn.batch_get(&unseen).await.map_err(Error::from)?;
+    if value_li.len() != unseen.len() {
+      return Err(Error::BatchSize {
+        expected: unseen.len(),
+        actual: value_li.len(),
+      });
+    }
+    for (key, value) in unseen.iter().zip(value_li.iter()) {
+      let width = value.as_deref().map(|raw| sidecar_object_byte(key, raw));
+      self.remember(key, width);
+    }
+    Ok(())
+  }
+
   async fn put_with_cond(
     &mut self,
     key: &[u8],
@@ -465,19 +516,27 @@ pub(crate) async fn batch_get_page(
 
 /// Commits `pair_li` in bounded [`SCAN_PAGE`] batches.
 ///
-/// The writer aggregates every row of one document before this pass, so the
-/// budget is checked once per batch here instead of once per lexeme. A store
-/// adapter may check it again per operation: [`KvGinStore`] arms the wrapped
-/// transaction before every read or write.
+/// When `known_absent` is `true`, all keys are freshly allocated and written via
+/// [`GinStore::put_fresh`] without pre-write reads. Otherwise unseen keys in each
+/// chunk are prewarmed with a single batched read before calling [`GinStore::put`].
 pub(crate) async fn put_page(
   store: &mut impl GinStore,
   pair_li: &[KvPair],
+  known_absent: bool,
   budget: TimeoutBudget,
 ) -> Result<()> {
   for chunk in pair_li.chunks(SCAN_PAGE as usize) {
     check_budget(budget)?;
-    for (key, value) in chunk {
-      store.put(key, value, budget).await?;
+    if known_absent {
+      for (key, value) in chunk {
+        store.put_fresh(key, value, budget).await?;
+      }
+    } else {
+      let keys: Vec<Vec<u8>> = chunk.iter().map(|(k, _)| k.clone()).collect();
+      store.prewarm_before_put(&keys, budget).await?;
+      for (key, value) in chunk {
+        store.put(key, value, budget).await?;
+      }
     }
   }
   Ok(())

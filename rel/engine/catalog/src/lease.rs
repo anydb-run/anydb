@@ -296,6 +296,8 @@ pub enum AdvisoryKind {
   Big = 0,
   /// Two 32-bit `int4` keys packed big-endian.
   Pair = 1,
+  /// Exact UTF-8 named advisory lock key (`AdvisoryKind::Named`).
+  Named = 2,
 }
 
 impl AdvisoryKind {

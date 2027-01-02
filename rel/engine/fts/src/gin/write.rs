@@ -129,18 +129,22 @@ impl ShardedGin {
       alloc.next_doc_id(key, write.now_ms, budget).await?
     };
     let generation = generation_of(write.now_ms);
-    let mut write_li = Vec::new();
+    let mut tombstone_li = Vec::new();
     let old_doc = self.doc_of_handle(store, handle, budget).await?;
     if let Some(old_doc) = old_doc {
       self
-        .stage_tombstone(store, old_doc, generation, &mut write_li, budget)
+        .stage_tombstone(store, old_doc, generation, &mut tombstone_li, budget)
         .await?;
     }
-    write_li.push((
+    if !tombstone_li.is_empty() {
+      put_page(store, &tombstone_li, false, budget).await?;
+    }
+    let mut fresh_li = Vec::with_capacity(2 + vector.lexeme_li().len());
+    fresh_li.push((
       self.key.doc_key(doc_id),
       encode_doc_with_gen(doc_len(vector), generation, handle),
     ));
-    write_li.push((self.key.doc_vector_key(doc_id), encode_vector(vector)?));
+    fresh_li.push((self.key.doc_vector_key(doc_id), encode_vector(vector)?));
     for lexeme in vector.lexeme_li() {
       stage_delta(
         self,
@@ -148,10 +152,10 @@ impl ShardedGin {
         lexeme.text(),
         doc_id,
         DELTA_LIVE,
-        &mut write_li,
+        &mut fresh_li,
       )?;
     }
-    put_page(store, &write_li, budget).await?;
+    put_page(store, &fresh_li, true, budget).await?;
     // The handle row is the mutable root of the mapping. Enforce the existence
     // observed before the read-modify-write so a concurrent create or delete
     // cannot be overwritten into an unreferenced document.
@@ -194,7 +198,7 @@ impl ShardedGin {
     self
       .stage_tombstone(store, doc_id, generation, &mut write_li, budget)
       .await?;
-    put_page(store, &write_li, budget).await?;
+    put_page(store, &write_li, false, budget).await?;
     Ok(Some(doc_id))
   }
 

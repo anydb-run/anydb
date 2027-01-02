@@ -11,6 +11,7 @@ mod index;
 mod manifest;
 mod manifest_load;
 mod manifest_validate;
+mod mvcc_val;
 mod paths;
 mod sst;
 mod wal;
@@ -54,6 +55,12 @@ pub use manifest_load::{
 pub use manifest_validate::{
   ManifestHeaderRef, apply_version_edit_indexed, validate_edit_against_header,
   validate_edit_against_indexed,
+};
+pub use mvcc_val::{
+  MVCC_VAL_INCOMPAT_TXN_SOURCE, MVCC_VAL_TAG_DELETE, MVCC_VAL_TAG_DELETE_EXT,
+  MVCC_VAL_TAG_DELETE_SOURCED, MVCC_VAL_TAG_PUT, MVCC_VAL_TAG_PUT_EXT, MVCC_VAL_TAG_PUT_SOURCED,
+  decode_mvcc_val_with_source, is_mvcc_delete_val as is_mvcc_delete_val_canonical,
+  parse_mvcc_live_val as parse_mvcc_live_val_canonical,
 };
 pub use paths::{
   manifest_edit_key, manifest_edit_prefix, parse_manifest_edit_seq, parse_sst_key_id,

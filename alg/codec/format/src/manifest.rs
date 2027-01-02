@@ -72,25 +72,18 @@ pub struct SstMeta {
   /// Number of entries inside this SST.
   pub entry_cnt: u64,
   /// Minimum MVCC/commit timestamp observed in this SST (`0` if unset).
-  #[icode(default)]
   pub min_ts: u64,
   /// Maximum MVCC/commit timestamp observed in this SST (`0` if unset).
-  #[icode(default)]
   pub max_ts: u64,
   /// Lowest sequence number contained in this SST (`0` if unset).
-  #[icode(default)]
   pub smallest_seq: u64,
   /// Highest sequence number contained in this SST (`0` if unset).
-  #[icode(default)]
   pub largest_seq: u64,
   /// Number of delete tombstones contained in this SST.
-  #[icode(default)]
   pub tombstone_cnt: u64,
   /// Bitflags recording SST properties (`0` default).
-  #[icode(default)]
   pub flags: u32,
   /// Optional virtual SST backing `(backing_shard_id, backing_sst_id)` for zero-copy split/clone.
-  #[icode(default)]
   pub backing: Option<(u64, u64)>,
 }
 
@@ -171,7 +164,6 @@ pub struct ManifestCheckpoint {
   /// Wall-clock expiration timestamp in milliseconds (`now_wall_ms >= expire_wall_ms` expires).
   pub expire_wall_ms: u64,
   /// SST identifiers pinned by this checkpoint across compaction replacements.
-  #[icode(default)]
   pub sst_id_li: Vec<u64>,
 }
 
@@ -191,16 +183,12 @@ pub struct Manifest {
   /// Lowest sequence protected from GC (e.g. active snapshot / compaction pin).
   pub low_watermark_seq: u64,
   /// Active SST tables sorted by level / flush order.
-  #[icode(default)]
   pub sst_li: Vec<SstMeta>,
   /// Bounded read-view checkpoints protecting snapshot SSTs from premature GC.
-  #[icode(default)]
   pub checkpoints: Vec<ManifestCheckpoint>,
   /// Exclusive upper bound of SST IDs finished or fenced before the active flush reservation.
-  #[icode(default)]
   pub reserved_sst_floor: u64,
   /// Monotonic WAL segment `first_seq` where crash recovery starts (`0` = unset).
-  #[icode(default)]
   pub wal_replay_seq: u64,
 }
 
@@ -256,22 +244,16 @@ pub struct VersionEdit {
   /// Monotonic `low_watermark_seq` after applying this edit.
   pub low_watermark_seq: u64,
   /// Newly published SST entries added by this edit.
-  #[icode(default)]
   pub add_sst_li: Vec<SstMeta>,
   /// Obsolete SST identifiers removed by this edit.
-  #[icode(default)]
   pub del_sst_id_li: Vec<u64>,
   /// Read-view checkpoints added or refreshed by this edit.
-  #[icode(default)]
   pub add_checkpoints: Vec<ManifestCheckpoint>,
   /// Read-view checkpoint identifiers released or expired by this edit.
-  #[icode(default)]
   pub del_checkpoint_id_li: Vec<u64>,
   /// Monotonic `reserved_sst_floor` after applying this edit (`0` keeps prior floor).
-  #[icode(default)]
   pub reserved_sst_floor: u64,
   /// Monotonic `wal_replay_seq` after applying this edit (`0` keeps prior boundary).
-  #[icode(default)]
   pub wal_replay_seq: u64,
 }
 
@@ -419,7 +401,7 @@ fn decode_framed_icode<T: icode::DecodeOwned>(
   limits: ManifestLimits,
 ) -> FormatResult<T> {
   let payload = unframe_payload(raw, expected_magic, limits)?;
-  icode::decode_with_limit(payload, limits.max_total_bytes).map_err(|e| match e {
+  icode::decode_exact_with_limit(payload, limits.max_total_bytes).map_err(|e| match e {
     Error::Len => too_large(
       limits.max_total_bytes.saturating_add(1),
       limits.max_total_bytes,

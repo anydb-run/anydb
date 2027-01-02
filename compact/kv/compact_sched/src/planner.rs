@@ -12,6 +12,9 @@ use anydb_spi_compact::SstId;
 
 use crate::tier::TierPolicy;
 
+/// Upper bound on L0 source files admitted into a single L0->L1 compaction batch.
+const MAX_L0_COMPACTION_SOURCES: usize = 32;
+
 /// Threshold configuration controlling when compaction plans trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchedPolicy {
@@ -321,16 +324,37 @@ impl CompactionPlanner {
       .collect();
     if l0_free.len() >= self.policy.l0_trigger_cnt {
       let target = 1.min(self.policy.max_level);
-      if let Some(plan) =
-        self.build_overlap_plan(&index, l0_free, (0, target), in_flight, safe_point)
-      {
+      let min_sources = self.policy.l0_trigger_cnt.max(1);
+      let max_sources = min_sources
+        .saturating_mul(4)
+        .clamp(min_sources, MAX_L0_COMPACTION_SOURCES);
+      let batch_end = l0_free.len().min(max_sources);
+      if let Some(plan) = self.build_overlap_plan(
+        &index,
+        l0_free[..batch_end].to_vec(),
+        (0, target),
+        in_flight,
+        safe_point,
+      ) {
         return Some(plan);
       }
-      if let Some(subset) = self.find_l0_conflict_free_run(&index, target, in_flight)
-        && let Some(plan) =
-          self.build_overlap_plan(&index, subset, (0, target), in_flight, safe_point)
+      // Only relax the conflict-free run below `l0_trigger_cnt` under severe L0 backlog
+      // to avoid 1-file write-amplification churn under normal concurrent L1 compactions.
+      let severe_l0_backlog = l0_free.len() >= min_sources.saturating_mul(2).max(8);
+      let fallback_min = if severe_l0_backlog {
+        2.min(min_sources)
+      } else {
+        min_sources
+      };
+      if let Some(mut subset) = self.find_l0_conflict_free_run(&index, target, in_flight)
+        && subset.len() >= fallback_min
       {
-        return Some(plan);
+        subset.truncate(max_sources);
+        if let Some(plan) =
+          self.build_overlap_plan(&index, subset, (0, target), in_flight, safe_point)
+        {
+          return Some(plan);
+        }
       }
     }
 
@@ -395,7 +419,7 @@ impl CompactionPlanner {
           safe_point,
         )
       {
-        if is_bottommost_src && !plan.can_drop_tombstones {
+        if !plan.can_drop_tombstones && (is_bottommost_src || plan.input_sst_li.len() <= 1) {
           continue;
         }
         return Some(plan);

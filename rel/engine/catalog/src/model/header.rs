@@ -1,12 +1,8 @@
-//! Versioned CRC32C-protected object header for persisted table metadata.
+//! `AnyFrame v1` extended header for persisted table metadata.
 
-use core::mem::size_of;
-
-use anydb_spi_type::{KeyspaceId, RowKeyAad, row_frame_crc32};
-use zerocopy::{
-  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
-  byteorder::little_endian::{U16, U32, U64},
-  transmute,
+use anyframe::{
+  ANYFRAME_HDR_LEN, AnyFrameHdr, CompAlg, EncAlg, INCOMPAT_CANONICAL_STRICT, INCOMPAT_HAS_EXT_HDR,
+  decode_header,
 };
 
 use crate::error::{Error, Result};
@@ -15,18 +11,23 @@ use crate::error::{Error, Result};
 pub const OBJ_HEADER_MAGIC: [u8; 4] = *b"OBJ1";
 /// Current format version of [`ObjHeader`].
 pub const OBJ_HEADER_FORMAT_VER: u16 = 1;
+/// Byte width of the extended header section carrying `(table_version, catalog_epoch)`.
+pub const OBJ_HEADER_EXT_LEN: usize = 16;
+/// Extended header size in 32-bit words as stored in `AnyFrame v1`.
+pub(crate) const OBJ_EXT_HDR_WORDS: u8 = 4;
+/// Required `AnyFrame v1` `incompat_flags` bits for `OBJ1` table descriptors.
+pub(crate) const OBJ_INCOMPAT_FLAGS: u16 = INCOMPAT_HAS_EXT_HDR | INCOMPAT_CANONICAL_STRICT;
 /// Width of the encoded versioned object header written before a table value.
-pub const OBJ_HEADER_LEN: usize = 40;
-/// Byte offset of `hdr_crc` inside [`ObjHeaderWire`].
-const OBJ_HDR_CRC_POS: usize = 36;
-/// Fixed domain AAD for `ObjHeader` header and payload CRC32C checks.
-const OBJ_CRC_AAD: RowKeyAad<'static> = RowKeyAad::new(KeyspaceId::DEFAULT, b"");
+pub const OBJ_HEADER_LEN: usize = ANYFRAME_HDR_LEN + OBJ_HEADER_EXT_LEN;
 
-/// Fixed 40-byte little-endian prefix of a stored table value.
+const _: () = assert!(usize::from(OBJ_EXT_HDR_WORDS) * 4 == OBJ_HEADER_EXT_LEN);
+const _: () = assert!(OBJ_HEADER_LEN == 40);
+
+/// Fixed 40-byte little-endian `AnyFrame v1` + extended header prefix of a stored table value.
 ///
-/// Aligns with `AnyFrame v1` versioning, `incompat_flags` fail-closed gating,
-/// and hardware CRC32C verification while keeping `table_version` and
-/// `catalog_epoch` accessible without decoding the `icode` body.
+/// Uses the shared 24-byte `AnyFrame v1` envelope followed by a 16-byte extended
+/// header (`table_version`, `catalog_epoch`) so version fencing and CDC epoch
+/// probes avoid decoding the `icode` body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObjHeader {
   /// Header format version (`OBJ_HEADER_FORMAT_VER`).
@@ -35,34 +36,15 @@ pub struct ObjHeader {
   pub compat_flags: u16,
   /// Required feature bits; unknown bits force hard rejection.
   pub incompat_flags: u16,
-  /// Byte length of the `icode` payload following the header.
+  /// Byte length of the `AnyFrame v1` payload following the 24-byte base header.
   pub payload_len: u32,
-  /// Castagnoli CRC32C of the `icode` payload following the header.
+  /// Castagnoli CRC32C of the `AnyFrame v1` payload following the 24-byte base header.
   pub payload_crc: u32,
   /// Table schema version.
   pub table_version: u64,
   /// Org catalog epoch at publication time.
   pub catalog_epoch: u64,
 }
-
-/// Fixed little-endian wire layout of [`ObjHeader`].
-#[repr(C)]
-#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
-struct ObjHeaderWire {
-  magic: [u8; 4],
-  format_ver: U16,
-  compat_flags: U16,
-  incompat_flags: U16,
-  reserved: U16,
-  payload_len: U32,
-  payload_crc: U32,
-  table_version: U64,
-  catalog_epoch: U64,
-  hdr_crc: U32,
-}
-
-const _: [(); OBJ_HEADER_LEN] = [(); size_of::<ObjHeaderWire>()];
-const _: () = assert!(OBJ_HDR_CRC_POS + 4 == OBJ_HEADER_LEN);
 
 impl ObjHeader {
   /// Builds a versioned object header with default zero payload metadata.
@@ -72,7 +54,7 @@ impl ObjHeader {
     Self {
       format_ver: OBJ_HEADER_FORMAT_VER,
       compat_flags: 0,
-      incompat_flags: 0,
+      incompat_flags: OBJ_INCOMPAT_FLAGS,
       payload_len: 0,
       payload_crc: 0,
       table_version,
@@ -80,60 +62,78 @@ impl ObjHeader {
     }
   }
 
-  /// Computes the Castagnoli CRC32C over `raw[OBJ_HEADER_LEN..]` zero-copy.
-  ///
-  /// Uses `&raw[OBJ_HDR_CRC_POS..]` with `crc_pos = 0` so `row_frame_crc32`
-  /// hashes only the payload slice after the 40-byte header.
+  /// Reconstructs an [`ObjHeader`] from a validated [`AnyFrameHdr`] and its 16-byte ext header.
   #[inline]
-  pub(crate) fn compute_payload_crc(raw: &[u8]) -> Result<u32> {
-    let tail = raw.get(OBJ_HDR_CRC_POS..).ok_or(Error::CorruptValue)?;
-    row_frame_crc32(tail, 0, OBJ_CRC_AAD).map_err(|_| Error::CorruptValue)
-  }
-
-  /// Encodes the fixed header with a Castagnoli CRC32C over bytes `0..36`.
-  #[inline]
-  pub fn encode(&self) -> [u8; OBJ_HEADER_LEN] {
-    let mut out: [u8; OBJ_HEADER_LEN] = transmute!(ObjHeaderWire {
-      magic: OBJ_HEADER_MAGIC,
-      format_ver: U16::new(self.format_ver),
-      compat_flags: U16::new(self.compat_flags),
-      incompat_flags: U16::new(self.incompat_flags),
-      reserved: U16::ZERO,
-      payload_len: U32::new(self.payload_len),
-      payload_crc: U32::new(self.payload_crc),
-      table_version: U64::new(self.table_version),
-      catalog_epoch: U64::new(self.catalog_epoch),
-      hdr_crc: U32::ZERO,
-    });
-    let crc = row_frame_crc32(&out, OBJ_HDR_CRC_POS, OBJ_CRC_AAD).unwrap_or(0);
-    out[OBJ_HDR_CRC_POS..].copy_from_slice(&crc.to_le_bytes());
-    out
-  }
-
-  /// Decodes and validates the fixed header from the start of `raw`.
-  pub fn decode(raw: &[u8]) -> Result<Self> {
-    let (wire, _) = ObjHeaderWire::ref_from_prefix(raw).map_err(|_| Error::CorruptValue)?;
-    let hdr_bytes = raw.get(..OBJ_HEADER_LEN).ok_or(Error::CorruptValue)?;
-    let actual_crc =
-      row_frame_crc32(hdr_bytes, OBJ_HDR_CRC_POS, OBJ_CRC_AAD).map_err(|_| Error::CorruptValue)?;
-    if actual_crc != wire.hdr_crc.get() {
-      return Err(Error::CorruptValue);
-    }
-    if wire.magic != OBJ_HEADER_MAGIC
-      || wire.format_ver.get() != OBJ_HEADER_FORMAT_VER
-      || wire.incompat_flags.get() != 0
-      || wire.reserved.get() != 0
+  pub(crate) fn from_anyframe(hdr: AnyFrameHdr, ext: &[u8]) -> Result<Self> {
+    if hdr.magic != OBJ_HEADER_MAGIC
+      || hdr.format_ver != OBJ_HEADER_FORMAT_VER
+      || hdr.comp_alg() != Ok(CompAlg::Raw)
+      || hdr.enc_alg_kind() != Ok(EncAlg::None)
+      || hdr.ext_hdr_words() != OBJ_EXT_HDR_WORDS
+      || !hdr.has_incompat(OBJ_INCOMPAT_FLAGS)
     {
       return Err(Error::CorruptValue);
     }
+    let ext_bytes: [u8; OBJ_HEADER_EXT_LEN] = ext.try_into().map_err(|_| Error::CorruptValue)?;
+    let table_version = u64::from_le_bytes([
+      ext_bytes[0],
+      ext_bytes[1],
+      ext_bytes[2],
+      ext_bytes[3],
+      ext_bytes[4],
+      ext_bytes[5],
+      ext_bytes[6],
+      ext_bytes[7],
+    ]);
+    let catalog_epoch = u64::from_le_bytes([
+      ext_bytes[8],
+      ext_bytes[9],
+      ext_bytes[10],
+      ext_bytes[11],
+      ext_bytes[12],
+      ext_bytes[13],
+      ext_bytes[14],
+      ext_bytes[15],
+    ]);
     Ok(Self {
-      format_ver: wire.format_ver.get(),
-      compat_flags: wire.compat_flags.get(),
-      incompat_flags: wire.incompat_flags.get(),
-      payload_len: wire.payload_len.get(),
-      payload_crc: wire.payload_crc.get(),
-      table_version: wire.table_version.get(),
-      catalog_epoch: wire.catalog_epoch.get(),
+      format_ver: hdr.format_ver,
+      compat_flags: hdr.compat_flags,
+      incompat_flags: hdr.incompat_flags,
+      payload_len: hdr.payload_len,
+      payload_crc: hdr.payload_crc,
+      table_version,
+      catalog_epoch,
     })
+  }
+
+  /// Encodes the fixed 40-byte `AnyFrame v1` + extended header with CRC32C over bytes `0..20`.
+  #[inline]
+  pub fn encode(&self) -> [u8; OBJ_HEADER_LEN] {
+    let hdr = AnyFrameHdr {
+      magic: OBJ_HEADER_MAGIC,
+      format_ver: self.format_ver,
+      comp_and_checksum: 0,
+      enc_alg: OBJ_EXT_HDR_WORDS << 4,
+      compat_flags: self.compat_flags,
+      incompat_flags: self.incompat_flags,
+      payload_len: self.payload_len,
+      payload_crc: self.payload_crc,
+      hdr_crc: 0,
+    };
+    let mut out = [0_u8; OBJ_HEADER_LEN];
+    out[..ANYFRAME_HDR_LEN].copy_from_slice(&hdr.encode());
+    out[ANYFRAME_HDR_LEN..ANYFRAME_HDR_LEN + 8].copy_from_slice(&self.table_version.to_le_bytes());
+    out[ANYFRAME_HDR_LEN + 8..OBJ_HEADER_LEN].copy_from_slice(&self.catalog_epoch.to_le_bytes());
+    out
+  }
+
+  /// Decodes and validates the `AnyFrame v1` + extended header from the start of `raw`.
+  pub fn decode(raw: &[u8]) -> Result<Self> {
+    let hdr_bytes = raw.get(..ANYFRAME_HDR_LEN).ok_or(Error::CorruptValue)?;
+    let ext_bytes = raw
+      .get(ANYFRAME_HDR_LEN..OBJ_HEADER_LEN)
+      .ok_or(Error::CorruptValue)?;
+    let hdr = decode_header(hdr_bytes, OBJ_INCOMPAT_FLAGS).map_err(|_| Error::CorruptValue)?;
+    Self::from_anyframe(hdr, ext_bytes)
   }
 }

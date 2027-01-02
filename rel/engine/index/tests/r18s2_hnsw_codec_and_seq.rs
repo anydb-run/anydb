@@ -10,7 +10,8 @@ use anydb_catalog::{CatalogMutation, autoid_key, commit_mutation_li};
 use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId, UnaryOp};
 use anydb_index::{
   DELTA_TAG, Error, Handle, HnswKindConfig, KvHnsw, KvHnswIndex, META_TAG, VectorMetric,
-  decode_hnsw_kind_raw, decode_node_layers, encode_node_layers, try_encode_hnsw_kind_raw,
+  decode_hnsw_kind_raw, decode_node_layer, decode_node_layers, encode_node_layers,
+  try_encode_hnsw_kind_raw,
 };
 #[cfg(feature = "expr-index")]
 use anydb_index::{Row, compile_expr, encode_expr_with_params, is_binary_expr};
@@ -205,6 +206,19 @@ fn hnsw_zero_and_full_neighbor_pages_roundtrip_three_rounds() -> TestResult {
     current = encode_node_layers(decoded.tombstone, &refs)?;
     assert_eq!(current, canonical_raw);
   }
+  assert_eq!(
+    decode_node_layer(&canonical_raw, 0)?,
+    (false, Some(l0_expected))
+  );
+  assert_eq!(
+    decode_node_layer(&canonical_raw, 1)?,
+    (false, Some(l1_expected))
+  );
+  assert_eq!(
+    decode_node_layer(&canonical_raw, 2)?,
+    (false, Some(Vec::new()))
+  );
+  assert_eq!(decode_node_layer(&canonical_raw, 3)?, (false, None));
   Ok(())
 }
 

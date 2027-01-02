@@ -11,6 +11,7 @@
 //! node lease has expired is treated as gone: the manager takes the lock over
 //! and [`AdvisoryLockManager::sweep_expired_holder`] deletes its stale rows.
 
+mod named;
 mod state;
 
 use core::cell::RefCell;
@@ -21,15 +22,16 @@ use anydb_spi_kv::KvStore;
 use hio_exec::timeout;
 use hio_sync::KeyGate;
 use ihash::{HashMap, HashMapExt};
-use state::{ClearClass, HeldKey, HeldState};
+use named::NamedHeldKey;
+use state::{ClearClass, HeldKey, HeldLock, HeldState};
 
 /// One synchronously queued durable release: owner and shared flag mask.
 type PendingRelease = (LeaseOwnerId, u8);
 pub use state::{LockMode, LockReq, LockWake, MeshLockWake};
 
 use crate::{
-  AdvisoryKind, AdvisoryLock, AdvisoryLockId, Catalog, Error, LeaseOwnerKind, Result,
-  error::timeout_err, lease::advisory_owner_raw,
+  AdvisoryLock, AdvisoryLockId, Catalog, Error, LeaseOwnerKind, Result, error::timeout_err,
+  lease::advisory_owner_raw,
 };
 
 /// Rows the cleanup sweep reads in one bounded page.
@@ -58,6 +60,10 @@ pub struct AdvisoryLockManager<B: KvStore> {
   /// Leases a disconnected session released synchronously, keyed so repeated
   /// disconnects or a same-core re-acquire never race a queued release.
   pending: RefCell<HashMap<HeldKey, PendingRelease>>,
+  /// Per-core active named advisory locks keyed by exact UTF-8 lock name.
+  named_held: RefCell<HashMap<NamedHeldKey, HeldLock>>,
+  /// In-flight serializer for exact-name advisory lock awaits.
+  named_in_flight: KeyGate<NamedHeldKey>,
 }
 
 impl<B: KvStore> AdvisoryLockManager<B> {
@@ -91,6 +97,8 @@ impl<B: KvStore> AdvisoryLockManager<B> {
       state: RefCell::new(HeldState::default()),
       in_flight: KeyGate::new(),
       pending: RefCell::new(HashMap::default()),
+      named_held: RefCell::new(HashMap::default()),
+      named_in_flight: KeyGate::new(),
     }
   }
 
@@ -115,13 +123,7 @@ impl<B: KvStore> AdvisoryLockManager<B> {
   /// Number of leases currently tracked by this core.
   #[inline]
   pub fn held_cnt(&self) -> usize {
-    self.state.borrow().held.len()
-  }
-
-  /// Builds the advisory key of one MariaDB or Oracle named lock.
-  #[inline]
-  pub fn named_id(name: &str) -> AdvisoryLockId {
-    AdvisoryLockId::new(AdvisoryKind::Big, ihash::hash64(name.as_bytes()))
+    self.state.borrow().held.len() + self.named_held.borrow().len()
   }
 
   /// Current store physical millisecond.
