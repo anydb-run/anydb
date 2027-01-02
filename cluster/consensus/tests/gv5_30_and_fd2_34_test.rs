@@ -15,6 +15,13 @@ use quepaxa_io::{PersistRecord, Proposal, Register, Slot, ValueKey};
 use support::{FaultFsDriver, make_tmp_dir};
 
 fn make_prop(seq: u64, fill: u8, len: usize) -> Proposal {
+  let payload = (0..len)
+    .map(|i| {
+      fill
+        .wrapping_add((i as u8).wrapping_mul(31))
+        .wrapping_add(((i >> 8) as u8).wrapping_mul(17))
+    })
+    .collect();
   Proposal {
     priority: 50 + seq,
     key: ValueKey {
@@ -22,7 +29,7 @@ fn make_prop(seq: u64, fill: u8, len: usize) -> Proposal {
       incarnation: 7,
       seq,
     },
-    payload: vec![fill; len],
+    payload,
   }
 }
 
@@ -127,6 +134,13 @@ async fn fd2_34_wal_data_id_dedup_within_batch_and_across_frames_and_reboot() {
     decoded_batch.records,
     vec![rec_reg.clone(), rec_dec.clone()]
   );
+  let PersistRecord::Register {
+    register: dec_reg, ..
+  } = &decoded_batch.records[0]
+  else {
+    panic!("expected Register record");
+  };
+  assert_eq!(dec_reg.first.as_ref().unwrap().payload, p1.payload);
   let PersistRecord::Decided {
     proposal: dec_p, ..
   } = &decoded_batch.records[1]

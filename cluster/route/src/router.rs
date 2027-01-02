@@ -372,7 +372,7 @@ impl ClusterRouter {
 
   /// Applies an owned topology delta only when contiguous; returns `true` when state advanced.
   pub fn apply_delta_owned(&mut self, delta: TopoDelta) -> RouteResult<bool> {
-    let outcome = self.topo.apply_ordered(delta)?;
+    let outcome = self.apply_ordered(delta)?;
     Ok(matches!(outcome, ApplyOutcome::Applied(li) if !li.is_empty()))
   }
 

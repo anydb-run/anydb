@@ -189,3 +189,117 @@ fn fd2_33_adsf_v2_router_with_online_split_keeps_unrelated_shards_stable() {
     assert_eq!(target.owner, want_owner);
   }
 }
+
+#[test]
+fn fd2_33_apply_delta_invalidates_bucket_table_for_join_and_down() {
+  let mut origin = TopoView::default();
+  for id in 1..=3_u64 {
+    join_with_locality_weight(&mut origin, id, 1, 1, id as u16, Jurisdiction::Global, 100);
+  }
+  let mut router = ClusterRouter::new(NodeId(1), 64, origin.clone()).unwrap();
+  // Warm OnceCell<BucketTable> before applying deltas.
+  assert_eq!(router.bucket_table().len(), 64);
+
+  // Join & activate NodeId(4) via apply_delta / apply_delta_owned.
+  let ep4 = NodeEndpointSet::single(
+    NodeEndpoint::new(
+      SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 4)), 9000),
+      NetClass::Private,
+      PlaneMask::ALL,
+      0,
+      100,
+    )
+    .unwrap(),
+  )
+  .unwrap();
+  let d_join = origin
+    .join_member_in_locality(
+      NodeId(4),
+      1,
+      (
+        Locality::new(RegionId(1), DcId(1), RackId(4), Jurisdiction::Global),
+        ep4,
+      ),
+      NodeRoleMask::DATA,
+      DeadlineMs(4),
+    )
+    .unwrap();
+  let d_act = origin
+    .activate_member(NodeId(4), 1, NodeRoleMask::DATA, DeadlineMs(14))
+    .unwrap();
+  assert!(router.apply_delta(&d_join).unwrap());
+  assert!(router.apply_delta_owned(d_act).unwrap());
+
+  let hit_node4 = (0..64_u64).any(|sid| {
+    router
+      .route_shard(ShardId(sid), DeadlineMs(20))
+      .unwrap()
+      .owner
+      == NodeId(4)
+  });
+  assert!(
+    hit_node4,
+    "apply_delta must invalidate cached bucket_table so new member NodeId(4) receives shards"
+  );
+
+  let d_down = origin.mark_down(NodeId(4), 1, DeadlineMs(30)).unwrap();
+  assert!(router.apply_delta(&d_down).unwrap());
+  for sid in 0..64_u64 {
+    assert_ne!(
+      router
+        .route_shard(ShardId(sid), DeadlineMs(31))
+        .unwrap()
+        .owner,
+      NodeId(4),
+      "apply_delta mark_down must immediately remove NodeId(4) from bucket_table"
+    );
+  }
+}
+
+#[test]
+fn fd2_33_split_shard_preserves_existing_owners_on_asymmetric_non_divisible_counts() {
+  let mut topo = TopoView::default();
+  join_with_locality_weight(&mut topo, 1, 1, 1, 1, Jurisdiction::Global, 100);
+  join_with_locality_weight(&mut topo, 2, 1, 2, 1, Jurisdiction::Global, 200);
+
+  let map = VirtualBucketMap::default_folded(5, 0xCAFE_1234).unwrap();
+  let mut router = ClusterRouter::with_adsf_v2(
+    NodeId(1),
+    map,
+    topo,
+    PlacementPolicy::FaultDomainWeighted(WeightedPlacementCfg::default()),
+  )
+  .unwrap();
+
+  let before: Vec<NodeId> = (0..5_u64)
+    .map(|sid| {
+      router
+        .route_shard(ShardId(sid), DeadlineMs(10))
+        .unwrap()
+        .owner
+    })
+    .collect();
+  assert_eq!(router.bucket_table().len(), 5);
+
+  let moved_buckets = router.split_shard(ShardId(0), ShardId(5)).unwrap();
+  assert!(moved_buckets > 0);
+  assert_eq!(router.shard_count(), 6);
+  assert_eq!(router.bucket_table().len(), 6);
+
+  for (sid, &want_owner) in before.iter().enumerate() {
+    let got = router
+      .route_shard(ShardId(sid as u64), DeadlineMs(20))
+      .unwrap()
+      .owner;
+    assert_eq!(
+      got, want_owner,
+      "existing shard {sid} drifted during asymmetric 5 -> 6 split_shard"
+    );
+  }
+
+  let report = router.placement_report();
+  assert_eq!(report.bucket_count, 6);
+  assert_eq!(report.moved_buckets, 1);
+  assert_eq!(report.per_node_counts[&NodeId(1)], 2);
+  assert_eq!(report.per_node_counts[&NodeId(2)], 4);
+}

@@ -239,10 +239,8 @@ impl FaultDomainPlacer {
     let mut rack_assigned: BTreeMap<(RegionId, DcId, RackId), usize> = BTreeMap::new();
 
     // 2. Preserve compatible prior assignments up to each node's updated quota for minimal churn.
-    if let Some(old) = prev
-      && old.len() == table_len
-    {
-      for (shard, &old_node) in old.as_slice().iter().enumerate() {
+    if let Some(old) = prev {
+      for (shard, &old_node) in old.as_slice().iter().take(table_len).enumerate() {
         if let Some(&idx) = id_to_idx.get(&old_node)
           && cands[idx].assigned < cands[idx].quota
         {
@@ -366,13 +364,18 @@ impl FaultDomainPlacer {
     }
 
     let moved_buckets = match prev {
-      Some(old) if old.len() == table.len() => old
-        .as_slice()
-        .iter()
-        .zip(table.as_slice().iter())
-        .filter(|(a, b)| a != b)
-        .count(),
-      _ => table.len(),
+      Some(old) => {
+        let overlap = old.len().min(table.len());
+        let overlap_moved = old
+          .as_slice()
+          .iter()
+          .take(overlap)
+          .zip(table.as_slice().iter().take(overlap))
+          .filter(|(a, b)| a != b)
+          .count();
+        overlap_moved + table.len().saturating_sub(overlap)
+      }
+      None => table.len(),
     };
 
     PlacementReport {

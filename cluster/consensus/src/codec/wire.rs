@@ -138,11 +138,10 @@ pub(super) enum WireWalPayloadRef<'a> {
   ByDataId,
 }
 
-#[derive(Default, icode::Decode)]
+#[derive(icode::Decode)]
 pub(super) enum WireWalPayload {
-  #[default]
-  ByDataId,
   Inline(Vec<u8>),
+  ByDataId,
 }
 
 #[derive(icode::Encode)]
@@ -172,7 +171,7 @@ impl<'a> WireWalProposalRef<'a> {
   }
 }
 
-#[derive(Default, icode::Decode)]
+#[derive(icode::Decode)]
 pub(super) struct WireWalProposal {
   priority: u64,
   key: WireValueKey,
@@ -187,9 +186,8 @@ pub(super) enum WireRegSlotRef<'a> {
   SameAsAgg,
 }
 
-#[derive(Default, icode::Decode)]
+#[derive(icode::Decode)]
 pub(super) enum WireRegSlot {
-  #[default]
   None,
   Value(WireWalProposal),
   SameAsFirst,
@@ -204,7 +202,7 @@ pub(super) struct WireRegisterRef<'a> {
   prev_agg: WireRegSlotRef<'a>,
 }
 
-#[derive(Default, icode::Decode)]
+#[derive(icode::Decode)]
 pub(super) struct WireRegister {
   step: u32,
   first: Option<WireWalProposal>,
