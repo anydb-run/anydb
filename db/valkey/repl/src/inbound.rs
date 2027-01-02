@@ -174,8 +174,6 @@ pub enum ReplicaAction {
   Ack,
   /// One decoded snapshot key.
   Snapshot(SnapshotEntry),
-  /// One serialized function library carried by `RDB_OPCODE_FUNCTION2`.
-  Function(Vec<u8>),
   /// One incremental write command.
   Write(ReplicaWrite),
   /// The primary accepted a full resync at this position.
@@ -534,7 +532,6 @@ impl ReplicaClient {
           arg_li,
           offset: None,
         })),
-        RdbEntry::Function(code) => action_li.push(ReplicaAction::Function(code)),
       }
     }
     Ok(())

@@ -413,8 +413,6 @@ fn valkey_81_consumes_every_annotation_opcode() {
   body.extend_from_slice(&rdb_len(1));
   body.extend_from_slice(&rdb_len(2));
   body.extend_from_slice(&rdb_len(3));
-  body.push(RDB_OPCODE_FUNCTION2);
-  body.extend_from_slice(&rdb_string(b"function code"));
   body.push(RDB_OPCODE_UPDATE);
   body.extend_from_slice(b"*1\r\n$4\r\nPING\r\n");
   body.push(RDB_TYPE_STRING);
@@ -663,29 +661,30 @@ fn decoder_surfaces_rdb_81_inline_updates() {
 }
 
 #[test]
-fn decoder_surfaces_function2_and_feed_enforces_buffer_limit() {
+fn decoder_rejects_function2_and_feed_enforces_buffer_limit() {
   let mut body = vec![RDB_OPCODE_FUNCTION2];
   body.extend_from_slice(&rdb_string(b"#!lua name=mylib\n"));
   body.push(RDB_TYPE_STRING);
   body.extend_from_slice(&rdb_string(b"k"));
   body.extend_from_slice(&rdb_string(b"v"));
-  let mut decoder = RdbDecoder::new();
-  decoder.feed(&framed_valkey(&body)).unwrap();
-  assert_eq!(
-    decoder.next_entry().unwrap(),
-    Some(RdbEntry::Function(b"#!lua name=mylib\n".to_vec()))
-  );
+  let framed = framed_valkey(&body);
   assert!(matches!(
-    decoder.next_entry().unwrap(),
-    Some(RdbEntry::Entry(entry)) if entry.key == b"k"
+    decode_snapshot(&framed),
+    Err(Error::Link("replicated functions are not supported"))
   ));
-  decoder.finish().unwrap();
+
+  let mut decoder = RdbDecoder::new();
+  decoder.feed(&framed).unwrap();
+  assert!(matches!(
+    decoder.next_entry(),
+    Err(Error::Link("replicated functions are not supported"))
+  ));
 
   let mut bounded = RdbDecoder::with_limit(RdbLimit {
     buffer_bytes: 8,
     ..RdbLimit::default()
   });
-  assert_eq!(bounded.feed(b"VALKEY081"), Err(Error::Corrupt));
+  assert!(matches!(bounded.feed(b"VALKEY081"), Err(Error::Corrupt)));
   assert_eq!(bounded.buffered_byte(), 0);
 }
 

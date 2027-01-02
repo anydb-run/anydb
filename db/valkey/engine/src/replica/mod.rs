@@ -566,9 +566,6 @@ impl<'a, K: KvStore> Receiver<'a, K> {
           self.next = Some(pos);
         }
         Action::Snapshot(_) if self.snapshot && !self.multi => self.pending.push(action),
-        Action::Function(_) if self.snapshot && !self.multi => {
-          return Err(Error::Link("replicated functions are not supported"));
-        }
         Action::Streaming if self.snapshot && !self.multi => {
           self.snapshot = false;
           publish = true;

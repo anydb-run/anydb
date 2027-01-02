@@ -95,12 +95,33 @@ pub(super) fn invoke<H: LuaHost>(
     Native::SetMetaTable => set_meta(arg_li)?,
     Native::GetMetaTable => get_meta(ctx, arg_li),
     Native::PCall => {
-      let rest = arg_li.get(1..).unwrap_or_default().to_vec();
-      protected_sync(thread, ctx, arg(arg_li, 0), rest, None)?
+      if arg_li.is_empty() {
+        return Err(Error::Runtime(
+          "bad argument #1 to 'pcall' (value expected)",
+        ));
+      }
+      let rest = arg_li[1..].to_vec();
+      protected_sync(thread, ctx, arg_li[0].clone(), rest, None)?
     }
     Native::Xpcall => {
-      let rest = arg_li.get(2..).unwrap_or_default().to_vec();
-      protected_sync(thread, ctx, arg(arg_li, 0), rest, Some(arg(arg_li, 1)))?
+      if arg_li.is_empty() {
+        return Err(Error::Runtime(
+          "bad argument #1 to 'xpcall' (value expected)",
+        ));
+      }
+      if arg_li.len() < 2 {
+        return Err(Error::Runtime(
+          "bad argument #2 to 'xpcall' (value expected)",
+        ));
+      }
+      let rest = arg_li[2..].to_vec();
+      protected_sync(
+        thread,
+        ctx,
+        arg_li[0].clone(),
+        rest,
+        Some(arg_li[1].clone()),
+      )?
     }
     Native::ErrorFn => return Err(Error::RaisedValue(arg(arg_li, 0).to_public())),
     Native::Assert => assert_value(arg_li)?,

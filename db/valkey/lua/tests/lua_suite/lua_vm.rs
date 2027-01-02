@@ -77,10 +77,10 @@ fn multi_overflow_past_max_stack_returns_stack_overflow() {
     max_stack: 8,
   });
   let mut vm = new_vm();
-  assert_eq!(
+  assert!(matches!(
     block_on(vm.execute(&caller, &abort)),
     Err(Error::StackOverflow)
-  );
+  ));
   let vararg_overflow = Rc::new(LuaProto {
     code: vec![Instr::Vararg(MAX_STACK as u32 - 1, MULTI), Instr::Return(0)],
     const_li: Vec::new(),
@@ -105,10 +105,10 @@ fn multi_overflow_past_max_stack_returns_stack_overflow() {
     is_vararg: false,
     max_stack: 4,
   });
-  assert_eq!(
+  assert!(matches!(
     block_on(vm.execute(&caller2, &abort)),
     Err(Error::StackOverflow)
-  );
+  ));
 }
 
 #[test]

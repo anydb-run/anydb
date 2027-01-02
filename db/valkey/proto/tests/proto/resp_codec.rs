@@ -101,16 +101,16 @@ fn put_reply_frame_limited_rolls_back_and_resp2_double_formats() {
     RespFrame::Bulk(Some(b"hello")),
     RespFrame::Double(2.5),
   ]));
-  assert_eq!(
+  assert!(matches!(
     put_reply_frame_limited(&mut limited, &frame, RespVersion::Resp2, 16),
     Ok(false)
-  );
+  ));
   assert_eq!(limited.as_slice(), prefix);
 
-  assert_eq!(
+  assert!(matches!(
     put_reply_frame_limited(&mut limited, &frame, RespVersion::Resp2, 24),
     Ok(true)
-  );
+  ));
   assert_eq!(
     &limited.as_slice()[prefix.len()..],
     b"*2\r\n$5\r\nhello\r\n$3\r\n2.5\r\n"

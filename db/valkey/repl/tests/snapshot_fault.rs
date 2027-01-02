@@ -10,9 +10,9 @@ use std::error::Error as StdError;
 
 use anydb_valkey_proto::{RespFrame, RespVersion, encode_vec};
 use anydb_valkey_repl::{
-  Error, RDB_OPCODE_EOF, RDB_TYPE_STRING, RdbVersion, ReplPos, ReplicaAction, ReplicaApply,
-  ReplicaCfg, ReplicaClient, ReplicaState, Result as ReplResult, SnapshotEntry, SnapshotValue,
-  crc64, encode_snapshot,
+  Error, RDB_OPCODE_EOF, RDB_OPCODE_FUNCTION2, RDB_TYPE_STRING, RdbVersion, ReplPos, ReplicaAction,
+  ReplicaApply, ReplicaCfg, ReplicaClient, ReplicaState, Result as ReplResult, SnapshotEntry,
+  SnapshotValue, crc64, encode_snapshot,
 };
 use hio::Runtime;
 
@@ -223,7 +223,7 @@ impl FaultApply {
           checkpoint.pos.offset = offset;
           publish = true;
         }
-        ReplicaAction::Ack | ReplicaAction::Send(_) | ReplicaAction::Function(_) => {}
+        ReplicaAction::Ack | ReplicaAction::Send(_) => {}
       }
     }
     self.visible = visible;
@@ -298,7 +298,6 @@ fn length_and_eof_snapshots_decode_db_and_absolute_expiry() -> TestResult {
           ReplicaAction::Send(_)
           | ReplicaAction::Ack
           | ReplicaAction::Write(_)
-          | ReplicaAction::Function(_)
           | ReplicaAction::Continue(_) => {}
         }
       }
@@ -535,4 +534,37 @@ fn successful_resync_publishes_rows_and_checkpoint_together() -> TestResult {
     assert!(apply.staged.is_none());
     TestResult::Ok(())
   })
+}
+
+#[test]
+fn inbound_snapshot_rejects_function2_opcode() -> TestResult {
+  let mut raw = RdbVersion::V11.magic().to_vec();
+  raw.extend_from_slice(&[RDB_TYPE_STRING, 1, b'a', 1, b'1']);
+  raw.push(RDB_OPCODE_FUNCTION2);
+  raw.extend_from_slice(&[1, b'f']);
+  raw.push(RDB_OPCODE_EOF);
+  let checksum = crc64(&raw);
+  raw.extend_from_slice(&checksum.to_le_bytes());
+
+  let mut client = begin_client()?;
+  let payload = resync_payload(&raw, false);
+  let mut failed = false;
+  for chunk in payload.chunks(CHUNK_BYTES) {
+    match client.feed(chunk) {
+      Ok(_) => {}
+      Err(err) => {
+        assert!(matches!(
+          err,
+          Error::Link("replicated functions are not supported")
+        ));
+        failed = true;
+        break;
+      }
+    }
+  }
+  assert!(
+    failed,
+    "inbound ReplicaClient::feed must reject RDB_OPCODE_FUNCTION2"
+  );
+  Ok(())
 }

@@ -102,8 +102,6 @@ pub enum RdbItem {
   },
   /// One inline replication command carried by RDB 81.
   Update(Vec<Vec<u8>>),
-  /// Serialized function library payload carried by `RDB_OPCODE_FUNCTION2`.
-  Function(Vec<u8>),
   /// End of the stream, with the validated CRC-64 when it was written.
   Eof {
     /// Computed checksum, or `None` when the writer disabled it.
@@ -118,8 +116,6 @@ pub enum RdbEntry {
   Entry(SnapshotEntry),
   /// One inline replication command of RDB 81.
   Update(Vec<Vec<u8>>),
-  /// One serialized function library carried by `RDB_OPCODE_FUNCTION2`.
-  Function(Vec<u8>),
 }
 
 /// Outcome of one parsing attempt.
@@ -320,10 +316,9 @@ impl RdbParser {
         RDB_OPCODE_RESIZEDB => resize_item(raw),
         RDB_OPCODE_EXPIRETIME_MS => expire_item(raw, true),
         RDB_OPCODE_EXPIRETIME => expire_item(raw, false),
-        RDB_OPCODE_FUNCTION2 => match read_string(raw, 0, &self.limit)? {
-          Decoded::Done(code, next) => Ok(Decoded::Done(RdbItem::Function(code), next)),
-          Decoded::Incomplete => Ok(Decoded::Incomplete),
-        },
+        RDB_OPCODE_FUNCTION2 => {
+          return Err(Error::Link("replicated functions are not supported"));
+        }
         value_type => entry_item(raw, value_type, version, &self.limit),
       }?;
       let Decoded::Done(item, next) = item else {
@@ -476,7 +471,6 @@ impl RdbDecoder {
         // An inline command never interrupts the key that follows it, so the
         // pending expiry stays armed across the update.
         RdbItem::Update(arg_li) => return Ok(Some(RdbEntry::Update(arg_li))),
-        RdbItem::Function(code) => return Ok(Some(RdbEntry::Function(code))),
         RdbItem::Eof { checksum } => {
           // An expiry opcode must be followed by the key it belongs to, so a
           // dangling one right before `EOF` marks a truncated snapshot.
@@ -518,8 +512,8 @@ pub fn decode_snapshot(raw: &[u8]) -> Result<Vec<SnapshotEntry>> {
   for chunk in raw.chunks(DEFAULT_RDB_BUFFER_BYTES.max(1)) {
     decoder.feed(chunk)?;
     while let Some(entry) = decoder.next_entry()? {
-      // Inline updates and function payloads are not key snapshot entries;
-      // callers that replicate them drive `RdbDecoder::next_entry` directly.
+      // Inline updates are not key snapshot entries; callers that replicate
+      // them drive `RdbDecoder::next_entry` directly.
       if let RdbEntry::Entry(entry) = entry {
         entry_li.push(entry);
       }

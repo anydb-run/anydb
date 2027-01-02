@@ -159,7 +159,7 @@ impl ReplicaApply for RecordingApply {
           applied.writes.push(write);
           committed = true;
         }
-        ReplicaAction::Send(_) | ReplicaAction::Ack | ReplicaAction::Function(_) => {}
+        ReplicaAction::Send(_) | ReplicaAction::Ack => {}
       }
     }
     let ack = if committed {
