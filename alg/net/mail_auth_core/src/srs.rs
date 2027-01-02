@@ -68,7 +68,7 @@ impl SrsCodec {
   pub fn forward(&self, orig_sender: &str, srs_domain: &str, now_unix_sec: u64) -> Result<String> {
     let srs_domain = normalize_domain(srs_domain)?;
     let (local, domain) = split_addr(orig_sender)?;
-    let _ = normalize_domain(domain)?;
+    normalize_domain(domain)?;
 
     let out_local = if let Some(rest0) = strip_prefix_ascii_ci(local, "SRS0=") {
       // Check basic SRS0 structure (`H=TT=dom=loc`) before embedding into SRS1.

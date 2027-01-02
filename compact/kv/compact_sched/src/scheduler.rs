@@ -1,7 +1,7 @@
 //! Coordinator scheduler submitting plans, reclaiming expired leases, and committing results.
 
 use core::future::Future;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections as std_col;
 
 use anydb_kv_compact_spi::{
   CompactionRange, CompactionsRecord, CompactionsStore, JobTierSpec, PlanJobOpts,
@@ -185,7 +185,7 @@ impl<B: ObjStore> CompactionScheduler<B> {
     Fut: Future<Output = CompactResult<PublishedManifestProof>>,
   {
     let rec = self.store.load_record().await?;
-    let grouped: BTreeSet<_> = rec
+    let grouped: std_col::BTreeSet<_> = rec
       .job_ext_li
       .iter()
       .filter(|ext| ext.group_id.is_some())
@@ -328,7 +328,7 @@ impl<B: ObjStore> CompactionScheduler<B> {
       return Ok(None);
     };
     let manifest_fence = rec.state.manifest_fence;
-    let chosen_set: BTreeSet<SstId> = plan.input_sst_li.iter().copied().collect();
+    let chosen_set: std_col::BTreeSet<SstId> = plan.input_sst_li.iter().copied().collect();
     let chosen_meta: Vec<SstMeta> = snap
       .iter()
       .filter(|s| chosen_set.contains(&s.id))
@@ -399,7 +399,7 @@ impl<B: ObjStore> CompactionScheduler<B> {
     Fut: Future<Output = CompactResult<PublishedManifestProof>>,
   {
     let rec = self.store.load_record().await?;
-    let job_by_id: BTreeMap<JobId, usize> = rec
+    let job_by_id: std_col::BTreeMap<JobId, usize> = rec
       .state
       .job_li
       .iter()
@@ -468,7 +468,7 @@ impl<B: ObjStore> CompactionScheduler<B> {
       });
     }
 
-    let mut input_set = BTreeSet::new();
+    let mut input_set = std_col::BTreeSet::new();
     let mut combined_outputs = Vec::new();
     for (_, _, job) in &members {
       for &in_id in &job.input_sst_li {
@@ -533,8 +533,8 @@ fn validate_sst_bounds(sst_li: &[SstMeta], domain: FilterKeyDomain) -> CompactRe
   Ok(())
 }
 
-fn collect_in_flight_ssts(job_li: &[CompactionJob]) -> BTreeSet<SstId> {
-  let mut in_flight = BTreeSet::new();
+fn collect_in_flight_ssts(job_li: &[CompactionJob]) -> std_col::BTreeSet<SstId> {
+  let mut in_flight = std_col::BTreeSet::new();
   for job in job_li {
     if matches!(
       job.state,
@@ -548,9 +548,12 @@ fn collect_in_flight_ssts(job_li: &[CompactionJob]) -> BTreeSet<SstId> {
   in_flight
 }
 
-fn collect_settled_watermarks(rec: &CompactionsRecord, max_level: u8) -> BTreeMap<SstId, u64> {
+fn collect_settled_watermarks(
+  rec: &CompactionsRecord,
+  max_level: u8,
+) -> std_col::BTreeMap<SstId, u64> {
   let ext_by_job: HashMap<JobId, _> = rec.job_ext_li.iter().map(|ext| (ext.job_id, ext)).collect();
-  let mut out = BTreeMap::new();
+  let mut out = std_col::BTreeMap::new();
   for job in &rec.state.job_li {
     if job.state != CompactionJobState::Committed || job.target_level < max_level {
       continue;

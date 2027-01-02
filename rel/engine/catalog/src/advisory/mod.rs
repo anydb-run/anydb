@@ -31,8 +31,8 @@ pub(super) type PendingRelease = (LeaseOwnerId, u8);
 pub use state::{LockMode, LockReq, LockWake, MeshLockWake};
 
 use crate::{
-  AdvisoryLock, Catalog, Error, LeaseOwnerKind, Result, catalog::AdvisorySweepKey,
-  error::timeout_err, lease::advisory_owner_raw,
+  AdvisoryLock, Catalog, Error, LeaseOwnerKind, Result,
+  catalog::coordination::advisory::AdvisorySweepKey, error::timeout_err, lease::advisory_owner_raw,
 };
 
 /// Rows the cleanup sweep reads in one bounded page.
