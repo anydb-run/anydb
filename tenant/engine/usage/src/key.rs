@@ -26,6 +26,31 @@ pub const SUBJECT_DB: u8 = anydb_rel_sys::USAGE_SUBJECT_DB;
 /// Subject discriminant for tenant/org-wide usage rows.
 pub const SUBJECT_TENANT: u8 = anydb_rel_sys::USAGE_SUBJECT_TENANT;
 
+/// Closed discriminant for usage subjects across delta, rollup, and publication rows.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UsageSubjectKind {
+  /// Per-principal / user subject.
+  User = SUBJECT_USER,
+  /// Per-database / resource subject.
+  Db = SUBJECT_DB,
+  /// Tenant / organization subject.
+  Tenant = SUBJECT_TENANT,
+}
+
+impl UsageSubjectKind {
+  /// Converts a persisted `u8` subject discriminant into [`UsageSubjectKind`].
+  #[must_use]
+  pub const fn from_u8(raw: u8) -> Option<Self> {
+    match raw {
+      SUBJECT_USER => Some(Self::User),
+      SUBJECT_DB => Some(Self::Db),
+      SUBJECT_TENANT => Some(Self::Tenant),
+      _ => None,
+    }
+  }
+}
+
 /// Rollup granularity for lifetime database/space counters (`period_ts = 0`).
 pub const GRANULARITY_LIFETIME: u8 = 0;
 /// Rollup granularity for monthly summary buckets.
@@ -227,7 +252,9 @@ pub(crate) fn split_row_key(key: &[u8]) -> Option<RowKeyParts<'_>> {
 
 /// Decodes a `UsageDeltaRow` (`6`) from KV row bytes bound to `kv_key`.
 pub fn decode_usage_delta_row(kv_key: &[u8], raw: &[u8]) -> Result<UsageDeltaRow> {
-  decode_rel_row(kv_key, raw)
+  let row: UsageDeltaRow = decode_rel_row(kv_key, raw)?;
+  UsageSubjectKind::from_u8(row.subject_kind).ok_or(Error::CorruptValue)?;
+  Ok(row)
 }
 
 /// Decodes a `UsageMetaDeltaRow` (`23`) from KV row bytes bound to `kv_key`.

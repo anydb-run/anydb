@@ -954,7 +954,7 @@
       "src_files": 1,
       "src_lines": 9,
       "is_micro_crate": true,
-      "prod_callers_count": 26,
+      "prod_callers_count": 25,
       "dev_callers_count": 0,
       "forbidden_alternatives": [
         "crc32fast crate",

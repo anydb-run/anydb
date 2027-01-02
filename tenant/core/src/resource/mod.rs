@@ -1,5 +1,6 @@
 //! Multi-engine resource directory, principals, credentials, and grants over R03 tables.
 
+mod auth_cache;
 mod principal;
 mod recovery;
 
@@ -626,40 +627,47 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     if row.tenant_id != caller.tenant_id.get() {
       return Err(Error::PermissionDenied);
     }
-    let init_state = ResourceState::from_u8(row.state);
-    if init_state == Some(ResourceState::Provisioning) {
-      return Err(Error::NotFound);
-    }
-    if init_state == Some(ResourceState::Retired) {
-      return Ok(ResourceRecord::from_row(row, None));
-    }
+    let mut was_retiring = match ResourceState::from_u8(row.state) {
+      Some(ResourceState::Provisioning) => return Err(Error::NotFound),
+      Some(ResourceState::Retired) => return Ok(ResourceRecord::from_row(row, None)),
+      Some(ResourceState::Retiring) => true,
+      Some(ResourceState::Active) => false,
+      None => return Err(Error::InvalidRow("unknown resource state")),
+    };
 
     let res_id = ResourceId::new(resource_id).ok_or(Error::InvalidRow("zero resource id"))?;
-    let was_retiring = init_state == Some(ResourceState::Retiring);
-    if init_state == Some(ResourceState::Active) {
+    if !was_retiring {
       let mut txn = self.begin_rel(caller.tenant_id, ResourceRow::TABLE).await?;
       let Some(mut current) = ResourceRow::get(&txn, &key).await? else {
         txn.rollback().await?;
         return Err(Error::NotFound);
       };
-      let cur_state = ResourceState::from_u8(current.state);
-      if cur_state == Some(ResourceState::Retired) {
-        txn.rollback().await?;
-        return Ok(ResourceRecord::from_row(current, None));
-      }
-      if cur_state == Some(ResourceState::Provisioning) {
-        txn.rollback().await?;
-        return Err(Error::NotFound);
-      }
-      if cur_state == Some(ResourceState::Active) {
-        let cleanup_key =
-          H::retirement_key(EngineId::new(current.engine_id), res_id).map_err(Error::Spi)?;
-        current.state = ResourceState::Retiring.as_u8();
-        current.retired_ms = None;
-        self.put_resource_update(&mut txn, &current).await?;
-        release_active_resource_lock(&mut txn, caller.tenant_id, &current).await?;
-        if let Some(key) = cleanup_key {
-          txn.put_raw_cond(key, Vec::new(), WriteCond::None)?;
+      match ResourceState::from_u8(current.state) {
+        Some(ResourceState::Retired) => {
+          txn.rollback().await?;
+          return Ok(ResourceRecord::from_row(current, None));
+        }
+        Some(ResourceState::Provisioning) => {
+          txn.rollback().await?;
+          return Err(Error::NotFound);
+        }
+        Some(ResourceState::Active) => {
+          let cleanup_key =
+            H::retirement_key(EngineId::new(current.engine_id), res_id).map_err(Error::Spi)?;
+          current.state = ResourceState::Retiring.as_u8();
+          current.retired_ms = None;
+          self.put_resource_update(&mut txn, &current).await?;
+          release_active_resource_lock(&mut txn, caller.tenant_id, &current).await?;
+          if let Some(key) = cleanup_key {
+            txn.put_raw_cond(key, Vec::new(), WriteCond::None)?;
+          }
+        }
+        Some(ResourceState::Retiring) => {
+          was_retiring = true;
+        }
+        None => {
+          txn.rollback().await?;
+          return Err(Error::InvalidRow("unknown resource state"));
         }
       }
       let route_key = GlobalRouteRowKey {
@@ -694,14 +702,20 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       ftxn.rollback().await?;
       return Err(Error::NotFound);
     };
-    let fstate = ResourceState::from_u8(current.state);
-    if fstate == Some(ResourceState::Retired) {
-      ftxn.rollback().await?;
-      return Ok(ResourceRecord::from_row(current, None));
-    }
-    if fstate != Some(ResourceState::Retiring) || current.incarnation != row.incarnation {
-      ftxn.rollback().await?;
-      return Err(Error::Conflict);
+    match ResourceState::from_u8(current.state) {
+      Some(ResourceState::Retired) => {
+        ftxn.rollback().await?;
+        return Ok(ResourceRecord::from_row(current, None));
+      }
+      Some(ResourceState::Retiring) if current.incarnation == row.incarnation => {}
+      Some(ResourceState::Active | ResourceState::Retiring | ResourceState::Provisioning) => {
+        ftxn.rollback().await?;
+        return Err(Error::Conflict);
+      }
+      None => {
+        ftxn.rollback().await?;
+        return Err(Error::InvalidRow("unknown resource state"));
+      }
     }
     current.state = ResourceState::Retired.as_u8();
     current.retired_ms = Some(self.current_ms());

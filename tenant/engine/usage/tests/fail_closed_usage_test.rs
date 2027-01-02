@@ -328,3 +328,69 @@ fn try_snapshot_dirty_li_preserves_cancelled_zero_buckets() -> TestResult {
   assert!(meta.clear_if_clean());
   Ok(())
 }
+
+#[test]
+fn gv10_34_fold_fails_closed_and_preserves_unknown_or_tenant_usage_delta_rows() -> TestResult {
+  block_on(Box::pin(async {
+    let abort = AbortSource::new().token();
+    let budget = TimeoutBudget::empty();
+    let target = UsageTarget::Engine(EngineId::PG);
+
+    // 1. Unknown subject_kind (99) fails closed and preserves raw delta row.
+    {
+      let cluster = MockKvCluster::new();
+      let sys = cluster.scoped_by_name("anydb")?;
+      let pg = cluster.scoped_by_name("anydb_pg")?;
+      let store = KvUsageStore::new(sys).with_engine(EngineId::PG, pg.clone());
+
+      let bad_key = usage_delta_key(1, 99, 10, EngineId::PG.get(), 5);
+      let bad_row = delta_to_usage_row(1, 99, 10, EngineId::PG, 5, RawUsageDelta::new(1, 0, 10));
+      let encoded = encode_usage_delta_row(&bad_row)?;
+      assert!(matches!(
+        anydb_usage::decode_usage_delta_row(bad_key.as_slice(), encoded.as_slice()),
+        Err(Error::CorruptValue)
+      ));
+      put_raw(&pg, bad_key.clone().into_vec(), encoded.into_vec()).await?;
+
+      let err = store.fold_sealed_hours([target], 10, budget, &abort).await;
+      assert!(matches!(err, Err(Error::CorruptValue)));
+      assert!(
+        pg.get(bad_key.as_slice(), None, None).await?.is_some(),
+        "unknown subject_kind delta row must not be deleted"
+      );
+    }
+
+    // 2. Unexpected SUBJECT_TENANT in usage_delta fails closed and preserves raw delta row.
+    {
+      let cluster = MockKvCluster::new();
+      let sys = cluster.scoped_by_name("anydb")?;
+      let pg = cluster.scoped_by_name("anydb_pg")?;
+      let store = KvUsageStore::new(sys).with_engine(EngineId::PG, pg.clone());
+
+      let tenant_key = usage_delta_key(1, SUBJECT_TENANT, 1, EngineId::PG.get(), 5);
+      let tenant_row = delta_to_usage_row(
+        1,
+        SUBJECT_TENANT,
+        1,
+        EngineId::PG,
+        5,
+        RawUsageDelta::new(2, 1, 20),
+      );
+      put_raw(
+        &pg,
+        tenant_key.clone().into_vec(),
+        encode_usage_delta_row(&tenant_row)?.into_vec(),
+      )
+      .await?;
+
+      let err = store.fold_sealed_hours([target], 10, budget, &abort).await;
+      assert!(matches!(err, Err(Error::CorruptValue)));
+      assert!(
+        pg.get(tenant_key.as_slice(), None, None).await?.is_some(),
+        "SUBJECT_TENANT delta row must not be deleted"
+      );
+    }
+
+    Ok(())
+  }))
+}

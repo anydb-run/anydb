@@ -28,6 +28,7 @@ use anydb_spi_type::{DatabaseId, DeadlineMs, RowScratch, SchemaId, TableId, Tena
 use anydb_store::{KvRelEngine, KvRelTxn};
 pub use bootstrap::{
   BootstrapCredential, BootstrapRootOutcome, ROOT_CREDENTIAL_ENGINES, format_s3_access_key,
+  format_s3_access_key_u64,
 };
 pub(crate) use cdc::retired_gate;
 use hio_sync::AbortToken;
@@ -104,8 +105,10 @@ pub struct TenantPlane<S: KvStore> {
   pub(crate) leases: RefCell<LeaseRegistry>,
   pub(crate) lease_ttl_ms: Cell<u64>,
   pub(crate) grace_ms: Cell<u64>,
+  #[cfg(feature = "test-support")]
   pub(crate) lease_clock_override_ms: Cell<Option<u64>>,
   pub(crate) lease_clock_anchor: Instant,
+  #[cfg(feature = "test-support")]
   pub(crate) clock_override_ms: Cell<Option<u64>>,
   pub(crate) lease_seq: Cell<u64>,
   pub(crate) cdc_cursor: Cell<CdcCursor>,
@@ -141,8 +144,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       leases: RefCell::new(LeaseRegistry::new()),
       lease_ttl_ms: Cell::new(30_000),
       grace_ms: Cell::new(0),
+      #[cfg(feature = "test-support")]
       lease_clock_override_ms: Cell::new(None),
       lease_clock_anchor: now_instant(),
+      #[cfg(feature = "test-support")]
       clock_override_ms: Cell::new(None),
       lease_seq: Cell::new(1),
       cdc_cursor: Cell::new(CdcCursor::ZERO),
@@ -171,16 +176,19 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   }
 
   /// Configures the TTL applied to newly acquired and renewed connection leases.
+  #[cfg(feature = "test-support")]
   pub fn set_lease_ttl_ms(&self, ttl_ms: u64) {
     self.lease_ttl_ms.set(ttl_ms);
   }
 
   /// Configures the disconnect grace window retained after lease release.
+  #[cfg(feature = "test-support")]
   pub fn set_grace_ms(&self, grace_ms: u64) {
     self.grace_ms.set(grace_ms);
   }
 
   /// Overrides the logical wall clock in milliseconds (`None` restores system time).
+  #[cfg(feature = "test-support")]
   pub fn set_clock_ms(&self, ms: Option<u64>) {
     self.clock_override_ms.set(ms);
   }
@@ -188,10 +196,15 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   /// Returns the current wall-clock timestamp in milliseconds (or the logical override if set).
   #[inline]
   pub(crate) fn current_ms(&self) -> u64 {
-    self.clock_override_ms.get().unwrap_or_else(now_ms)
+    #[cfg(feature = "test-support")]
+    if let Some(ms) = self.clock_override_ms.get() {
+      return ms;
+    }
+    now_ms()
   }
 
   /// Overrides the logical lease clock in milliseconds (`None` restores the monotonic runtime clock).
+  #[cfg(feature = "test-support")]
   pub fn set_lease_clock_ms(&self, ms: Option<u64>) {
     self.lease_clock_override_ms.set(ms);
   }
@@ -199,6 +212,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   /// Returns the current monotonic lease clock timestamp in milliseconds.
   #[inline]
   pub fn lease_now_ms(&self) -> u64 {
+    #[cfg(feature = "test-support")]
     if let Some(ms) = self.lease_clock_override_ms.get() {
       return ms;
     }
@@ -216,10 +230,11 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   /// callers migrate from wall-clock `DeadlineMs` to monotonic deadlines.
   #[inline]
   pub(crate) fn external_deadline_now_ms(&self) -> u64 {
-    self
-      .lease_clock_override_ms
-      .get()
-      .unwrap_or_else(|| self.current_ms())
+    #[cfg(feature = "test-support")]
+    if let Some(ms) = self.lease_clock_override_ms.get() {
+      return ms;
+    }
+    self.current_ms()
   }
 
   /// Returns the count of currently active (non-grace) connection leases.

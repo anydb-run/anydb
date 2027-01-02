@@ -8,6 +8,8 @@ mod common;
 mod core_and_auth;
 #[path = "tenant_plane/fault_and_ancestor.rs"]
 mod fault_and_ancestor;
+#[path = "tenant_plane/gv10_hardening.rs"]
+mod gv10_hardening;
 #[path = "tenant_plane/pattern_contract.rs"]
 mod pattern_contract;
 #[path = "tenant_plane/rule_id_alloc.rs"]

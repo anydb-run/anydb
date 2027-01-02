@@ -83,13 +83,13 @@ fn decode_hex_upper(raw: &str) -> Result<Vec<u8>, Box<dyn StdError>> {
 
 fn assert_self_routing_s3_key(
   access_key: &str,
-  expected_seq: u32,
+  expected_cred_id: u64,
 ) -> Result<(), Box<dyn StdError>> {
   let hex = access_key
-    .strip_prefix("AK")
-    .ok_or("S3 access key must carry the AK prefix")?;
+    .strip_prefix("AK2")
+    .ok_or("S3 access key must carry the AK2 prefix")?;
   if hex.len() != ACCESS_KEY_LEN * 2 {
-    return Err("S3 access key must be 32 uppercase hex digits".into());
+    return Err("S3 access key must be 48 uppercase hex digits".into());
   }
   if !hex
     .bytes()
@@ -98,9 +98,10 @@ fn assert_self_routing_s3_key(
     return Err("S3 access key hex digits must be uppercase".into());
   }
   let raw = decode_hex_upper(hex)?;
-  let parsed = AccessKeyId::from_raw(&raw).ok_or("S3 access key checksum mismatch")?;
+  let parsed = AccessKeyId::from_raw(&raw).ok_or("S3 access key domain tag mismatch")?;
   assert_eq!(parsed.tenant_id(), Some(TenantId::ROOT));
-  assert_eq!(parsed.seq(), expected_seq);
+  assert_eq!(parsed.credential_id(), expected_cred_id);
+  assert_eq!(AccessKeyId::parse_ak2(access_key), Some(parsed));
   Ok(())
 }
 
@@ -158,7 +159,7 @@ fn bootstrap_issues_root_identity_and_self_routing_s3_access_key() -> Result<(),
       if cred.engine_id == EngineId::S3 {
         let seq = u32::try_from(cred.credential_id).map_err(|_| "credential id exceeds u32")?;
         assert_eq!(cred.access_key, format_s3_access_key(TenantId::ROOT, seq));
-        assert_self_routing_s3_key(&cred.access_key, seq)?;
+        assert_self_routing_s3_key(&cred.access_key, cred.credential_id)?;
         let resolved = plane
           .credential_by_key(TenantId::ROOT, EngineId::S3, &cred.access_key)
           .await?

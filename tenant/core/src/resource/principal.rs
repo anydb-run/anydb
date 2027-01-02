@@ -1,17 +1,13 @@
 //! Tenant-local principals, engine credentials, and resource capability grants.
 
-use core::{cell::RefCell, hash::Hash};
-use std::{
-  rc::Rc,
-  time::{Duration, Instant},
-};
+use core::hash::Hash;
 
 use anydb_base::now_instant;
 use anydb_rel_sys::{
   CredentialRow, CredentialRowKey, GrantRow, GrantRowKey, PrincipalPgRow, PrincipalRow,
   PrincipalRowKey, ResourceRow, ResourceRowKey, TenantRow, TenantRowKey,
 };
-use anydb_spi_kv::{KeyVersion, KvStore, VersionedVal};
+use anydb_spi_kv::{KvStore, VersionedVal};
 use anydb_spi_rel::{
   IndexRange, RelIndex, RelKey, RelResult, RelRow, RelStaticTable, RelTable, RelTxn, ShardKey,
   try_encode_spi_key_col,
@@ -19,9 +15,12 @@ use anydb_spi_rel::{
 use anydb_spi_tenant::{AuthSession, CapMask};
 use anydb_spi_type::{Datum, EngineId, IndexId, PrincipalId, RowScratch, TenantId};
 use anydb_store::KvRelTxn;
-use ihash::hash128;
-use size_lru::{ENTRY_OVERHEAD, Lhd};
+use size_lru::Lhd;
 
+use super::auth_cache::{
+  CachedRow, PrincipalAuthCaches, cred_cache_key, evict_cred_cache, evict_grant_cache, probe_lhd,
+  remove_plane_auth_caches, with_caches, with_cred_cache_key,
+};
 use crate::{
   error::{Error, Result},
   key::{AllocCategory, decode_row_bytes, insert_only},
@@ -36,111 +35,15 @@ const IDX_CRED_PRINCIPAL_ENGINE: IndexId = IndexId::new(1);
 const IDX_CRED_ENGINE_KEY: IndexId = IndexId::new(2);
 const IDX_GRANT_SCOPE: IndexId = IndexId::new(2);
 
-const AUTH_CACHE_TTL: Duration = Duration::from_secs(5);
-const PLANE_CACHE_MAX_PLANES: usize = 64;
-const AUTH_ENTRY_CAP: usize = 1024;
-
-type CredCacheKey = (u64, u16, u128);
-type GrantCacheKey = (u64, Option<u64>, u64);
-
-#[derive(Clone)]
-struct CachedRow<T> {
-  row_key: Vec<u8>,
-  version: KeyVersion,
-  tenant_epoch: Option<u64>,
-  cached_at: Instant,
-  val: T,
-}
-
-struct PrincipalAuthCaches {
-  creds: Lhd<CredCacheKey, CachedRow<(Box<str>, CredentialRecord)>>,
-  grants: Lhd<GrantCacheKey, CachedRow<GrantRecord>>,
-}
-
-impl PrincipalAuthCaches {
-  fn new() -> Self {
-    let budget = AUTH_ENTRY_CAP.saturating_mul(ENTRY_OVERHEAD as usize);
-    Self {
-      creds: Lhd::new(budget),
-      grants: Lhd::new(budget),
-    }
-  }
-}
-
-thread_local! {
-  static PRINCIPAL_AUTH_CACHES: RefCell<Lhd<u64, Rc<RefCell<PrincipalAuthCaches>>>> =
-    RefCell::new(Lhd::new(PLANE_CACHE_MAX_PLANES.saturating_mul(ENTRY_OVERHEAD as usize)));
-}
-
-fn with_caches<R>(plane_id: u64, f: impl FnOnce(&mut PrincipalAuthCaches) -> R) -> R {
-  let entry = PRINCIPAL_AUTH_CACHES.with(|cell| {
-    let mut planes = cell.borrow_mut();
-    if let Some(existing) = planes.get(&plane_id) {
-      return Rc::clone(existing);
-    }
-    let created = Rc::new(RefCell::new(PrincipalAuthCaches::new()));
-    planes.set(plane_id, Rc::clone(&created), 0);
-    created
-  });
-  let mut guard = entry.borrow_mut();
-  f(&mut guard)
-}
-
-#[inline]
-fn cred_cache_key(tenant_id: TenantId, engine_id: EngineId, cred_key: &str) -> CredCacheKey {
-  (
-    tenant_id.get(),
-    engine_id.get(),
-    hash128(cred_key.as_bytes()),
-  )
-}
-
-fn evict_cred_cache(plane_id: u64, tenant_id: TenantId, engine_id: EngineId, cred_key: &str) {
-  let key = cred_cache_key(tenant_id, engine_id, cred_key);
-  with_caches(plane_id, |c| c.creds.rm(&key));
-}
-
-fn evict_grant_cache(
-  plane_id: u64,
-  tenant_id: TenantId,
-  resource_id: Option<u64>,
-  principal_id: u64,
-) {
-  let key = (tenant_id.get(), resource_id, principal_id);
-  with_caches(plane_id, |c| c.grants.rm(&key));
-}
-
-fn probe_lhd<K: Hash + Eq, T: Clone>(
-  cache: &mut Lhd<K, CachedRow<T>>,
-  key: &K,
-  tenant_epoch: Option<u64>,
-  check: impl FnOnce(&T) -> bool,
-) -> Option<CachedRow<T>> {
-  let now = now_instant();
-  let hit = cache.get(key).and_then(|e| {
-    let ok = check(&e.val)
-      && now.saturating_duration_since(e.cached_at) < AUTH_CACHE_TTL
-      && (e.tenant_epoch.is_none() || e.tenant_epoch == tenant_epoch);
-    ok.then(|| e.clone())
-  });
-  if hit.is_none() {
-    cache.rm(key);
-  }
-  hit
-}
-
 impl<S: KvStore> TenantPlane<S> {
   /// Evicts all credential and grant cache entries owned by this `TenantPlane`.
   pub(crate) fn evict_principal_auth_caches(&self) {
-    let plane_id = self.instance_id();
-    PRINCIPAL_AUTH_CACHES.with(|cell| cell.borrow_mut().rm(&plane_id));
+    remove_plane_auth_caches(self.instance_id());
   }
 
   /// Drops cached credentials on this plane after a principal is disabled.
   pub(crate) fn reset_credential_cache(&self) {
-    with_caches(self.instance_id(), |c| {
-      c.creds = Lhd::new(AUTH_ENTRY_CAP.saturating_mul(ENTRY_OVERHEAD as usize));
-    });
+    with_caches(self.instance_id(), PrincipalAuthCaches::reset_creds);
   }
 }
 
@@ -228,7 +131,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       version: vv.version,
       tenant_epoch: self.auth_tenant_epoch(tenant_id),
       cached_at: now_instant(),
-      val: (Box::from(cred_key), rec.clone()),
+      val: rec.clone(),
     };
     self.store_lhd(
       tenant_id,
@@ -488,9 +391,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       None
     } else {
       let ep = self.auth_tenant_epoch(tenant_id);
-      with_caches(self.instance_id(), |c| {
-        probe_lhd(&mut c.grants, &gkey, ep, |_| true)
-      })
+      with_caches(self.instance_id(), |c| probe_lhd(&mut c.grants, &gkey, ep))
     };
     if let Some(cached) = cached_grant {
       match self
@@ -676,14 +577,13 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     engine_id: EngineId,
     cred_key: &str,
   ) -> Result<Option<CredentialRecord>> {
-    let ckey = cred_cache_key(tenant_id, engine_id, cred_key);
     let cached_cred = if self.is_retired_gate(tenant_id) {
       evict_cred_cache(self.instance_id(), tenant_id, engine_id, cred_key);
       None
     } else {
       let ep = self.auth_tenant_epoch(tenant_id);
-      with_caches(self.instance_id(), |c| {
-        probe_lhd(&mut c.creds, &ckey, ep, |(k, _)| k.as_ref() == cred_key)
+      with_cred_cache_key(tenant_id, engine_id, cred_key, |ckey| {
+        with_caches(self.instance_id(), |c| probe_lhd(&mut c.creds, ckey, ep))
       })
     };
     if let Some(cached) = cached_cred {
@@ -692,7 +592,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         .get_versioned(&cached.row_key, None, None)
         .await?
       {
-        Some(vv) if vv.version == cached.version => return Ok(Some(cached.val.1)),
+        Some(vv) if vv.version == cached.version => return Ok(Some(cached.val)),
         Some(vv) => {
           if let Some(rec) =
             self.decode_and_cache_cred(tenant_id, engine_id, cred_key, cached.row_key, vv)?

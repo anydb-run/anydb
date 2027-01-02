@@ -23,6 +23,9 @@ workspace = true
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 anydb_autoid.workspace = true
 anydb_base.workspace = true
@@ -34,7 +37,6 @@ anydb_spi_tenant.workspace = true
 anydb_spi_type.workspace = true
 anydb_store.workspace = true
 byte_hex.workspace = true
-crc32c_simd.workspace = true
 hio_exec.workspace = true
 hio_sync.workspace = true
 ihash.workspace = true
@@ -45,4 +47,5 @@ size_lru.workspace = true
 [dev-dependencies]
 anydb_mock_kv.workspace = true
 anydb_mock_tenant.workspace = true
+anydb_tenant = { path = ".", features = ["test-support"] }
 hlc_clock.workspace = true

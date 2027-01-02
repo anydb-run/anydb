@@ -106,10 +106,6 @@ version = "0.2.2"
 path = "../alg/codec/ordkey"
 version = "0.1.0"
 
-[workspace.dependencies.crc32c_simd]
-path = "../alg/codec/crc32c_simd"
-version = "0.1.0"
-
 [workspace.dependencies.size_lru]
 path = "../alg/cache/size_lru"
 version = "0.4.1"

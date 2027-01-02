@@ -40,7 +40,7 @@ pub use model::{
 };
 pub use plane::{
   BootstrapCredential, BootstrapRootOutcome, ROOT_CREDENTIAL_ENGINES, TenantPlane,
-  format_s3_access_key,
+  format_s3_access_key, format_s3_access_key_u64,
 };
 pub use resource::{RESOURCE_RECOVERY_PAGE_LIMIT, ResourceArgs};
 pub use token::{

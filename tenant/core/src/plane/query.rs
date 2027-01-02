@@ -18,7 +18,6 @@ use anydb_spi_rel::{
 };
 use anydb_spi_tenant::AuthSession;
 use anydb_spi_type::{Datum, DeadlineMs, IndexId, RowScratch, TenantId};
-use ihash::hash128;
 use size_lru::{ENTRY_OVERHEAD, Lhd};
 
 use crate::{
@@ -38,7 +37,7 @@ const QUERY_ENTRY_CAP: usize = 1024;
 
 type PrincipalCacheKey = (u64, u64);
 type ResourceCacheKey = (u64, u64);
-type ResourceNameCacheKey = (u64, u16, u128, u128);
+type ResourceNameCacheKey = Box<[u8]>;
 
 #[derive(Clone)]
 struct CachedPrincipalRow {
@@ -60,8 +59,6 @@ struct CachedResource {
 
 #[derive(Clone)]
 struct CachedResourceName {
-  namespace: Box<str>,
-  name: Box<str>,
   resource_id: u64,
   tenant_epoch: Option<u64>,
   cached_at: Instant,
@@ -103,19 +100,49 @@ fn with_query_caches<R>(plane_id: u64, f: impl FnOnce(&mut QueryAuthCaches) -> R
   f(&mut guard)
 }
 
+fn with_resource_name_key<R>(
+  tenant_id: TenantId,
+  namespace: &str,
+  engine_id: u16,
+  name: &str,
+  f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+  const STACK_CAP: usize = 256;
+  let ns_bytes = namespace.as_bytes();
+  let name_bytes = name.as_bytes();
+  let Ok(ns_len) = u64::try_from(ns_bytes.len()) else {
+    return None;
+  };
+  let total = 18_usize
+    .saturating_add(ns_bytes.len())
+    .saturating_add(name_bytes.len());
+  if total <= STACK_CAP {
+    let mut buf = [0_u8; STACK_CAP];
+    buf[..8].copy_from_slice(&tenant_id.get().to_be_bytes());
+    buf[8..10].copy_from_slice(&engine_id.to_be_bytes());
+    buf[10..18].copy_from_slice(&ns_len.to_be_bytes());
+    let ns_end = 18 + ns_bytes.len();
+    buf[18..ns_end].copy_from_slice(ns_bytes);
+    buf[ns_end..total].copy_from_slice(name_bytes);
+    return Some(f(&buf[..total]));
+  }
+  let mut buf = Vec::with_capacity(total);
+  buf.extend_from_slice(&tenant_id.get().to_be_bytes());
+  buf.extend_from_slice(&engine_id.to_be_bytes());
+  buf.extend_from_slice(&ns_len.to_be_bytes());
+  buf.extend_from_slice(ns_bytes);
+  buf.extend_from_slice(name_bytes);
+  Some(f(&buf))
+}
+
 #[inline]
 fn resource_name_key(
   tenant_id: TenantId,
   namespace: &str,
   engine_id: u16,
   name: &str,
-) -> ResourceNameCacheKey {
-  (
-    tenant_id.get(),
-    engine_id,
-    hash128(namespace.as_bytes()),
-    hash128(name.as_bytes()),
-  )
+) -> Option<ResourceNameCacheKey> {
+  with_resource_name_key(tenant_id, namespace, engine_id, name, |key| Box::from(key))
 }
 
 impl<S: KvStore> TenantPlane<S> {
@@ -252,26 +279,25 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     engine_id: u16,
     name: &str,
   ) -> Option<u64> {
-    let key = resource_name_key(tenant_id, namespace, engine_id, name);
-    if self.is_retired_gate(tenant_id) {
-      with_query_caches(self.instance_id(), |c| c.resource_names.rm(&key));
-      return None;
-    }
-    let tenant_epoch = self.query_tenant_epoch(tenant_id);
-    let now = now_instant();
-    with_query_caches(self.instance_id(), |c| {
-      let hit = c.resource_names.get(&key).and_then(|entry| {
-        let fresh = entry.namespace.as_ref() == namespace
-          && entry.name.as_ref() == name
-          && now.saturating_duration_since(entry.cached_at) < QUERY_CACHE_TTL
-          && (entry.tenant_epoch.is_none() || entry.tenant_epoch == tenant_epoch);
-        fresh.then_some(entry.resource_id)
-      });
-      if hit.is_none() {
-        c.resource_names.rm(&key);
+    with_resource_name_key(tenant_id, namespace, engine_id, name, |key| {
+      if self.is_retired_gate(tenant_id) {
+        with_query_caches(self.instance_id(), |c| c.resource_names.rm(key));
+        return None;
       }
-      hit
-    })
+      let tenant_epoch = self.query_tenant_epoch(tenant_id);
+      let now = now_instant();
+      with_query_caches(self.instance_id(), |c| {
+        let hit = c.resource_names.get(key).and_then(|entry| {
+          let fresh = now.saturating_duration_since(entry.cached_at) < QUERY_CACHE_TTL
+            && (entry.tenant_epoch.is_none() || entry.tenant_epoch == tenant_epoch);
+          fresh.then_some(entry.resource_id)
+        });
+        if hit.is_none() {
+          c.resource_names.rm(key);
+        }
+        hit
+      })
+    })?
   }
 
   fn store_cached_resource_name(
@@ -285,10 +311,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     if self.is_retired_gate(tenant_id) {
       return;
     }
-    let key = resource_name_key(tenant_id, namespace, engine_id, name);
+    let Some(key) = resource_name_key(tenant_id, namespace, engine_id, name) else {
+      return;
+    };
     let entry = CachedResourceName {
-      namespace: Box::from(namespace),
-      name: Box::from(name),
       resource_id,
       tenant_epoch: self.query_tenant_epoch(tenant_id),
       cached_at: now_instant(),
@@ -511,8 +537,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       {
         return Ok(Some(rec));
       }
-      let key = resource_name_key(tenant_id, namespace, engine_id, name);
-      with_query_caches(self.instance_id(), |c| c.resource_names.rm(&key));
+      with_resource_name_key(tenant_id, namespace, engine_id, name, |key| {
+        with_query_caches(self.instance_id(), |c| c.resource_names.rm(key));
+      });
     }
 
     let txn = self.begin_rel(tenant_id, ResourceRow::TABLE).await?;

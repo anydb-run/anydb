@@ -4,9 +4,8 @@ use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq, MAX_TENANT_DEPTH,
 use anydb_spi_type::{EngineId, EngineMask, PrincipalId, ResourceId, TenantId};
 use anydb_tenant::{
   ACCESS_KEY_LEN, AccessKeyId, AllocCategory, CAP_TENANT_ADMIN, Error, ResourceArgs, TenantPlane,
-  is_valid_route_slug, parse_tenant_route,
+  format_s3_access_key_u64, is_valid_route_slug, parse_tenant_route,
 };
-use crc32c_simd::crc32c;
 use hio_sync::AbortSource;
 
 use super::common::{block_on, drain_cdc, hub, session};
@@ -233,32 +232,37 @@ fn tenant_tree_depth_conflict_and_immutable_move() {
 
 #[test]
 fn access_key_id_is_self_routing_and_checksummed() {
-  let tenant = TenantId::new(42).expect("id");
-  let key = AccessKeyId::encode(tenant, 7);
+  let tenant = TenantId::new(0x0123_4567_89ab_cdef).expect("id");
+  let high_cred = 0xfedc_ba98_7654_3210_u64;
+  let key = AccessKeyId::encode_u64(tenant, high_cred);
   assert_eq!(key.as_bytes().len(), ACCESS_KEY_LEN);
-  // The trailer is the big-endian CRC32C (Castagnoli) checksum of the 12-byte prefix.
-  let checksum = crc32c(&key.as_bytes()[..12]);
-  assert_eq!(checksum, 0x5147_b028);
-  assert_eq!(&key.as_bytes()[12..], &checksum.to_be_bytes()[..]);
+  let ak2_str = key.format_ak2();
+  assert_eq!(ak2_str, format_s3_access_key_u64(tenant, high_cred));
+  assert!(ak2_str.starts_with("AK2"));
+  assert_eq!(ak2_str.len(), 51);
   let decoded = AccessKeyId::from_raw(key.as_bytes()).expect("valid key");
   assert_eq!(decoded.tenant_id(), Some(tenant));
-  assert_eq!(decoded.seq(), 7);
-  // Any changed payload byte changes the checksum and must fail validation.
-  let tamper_payload = |index: usize| {
+  assert_eq!(decoded.credential_id(), high_cred);
+  assert_eq!(AccessKeyId::parse_ak2(&ak2_str), Some(decoded));
+  assert_eq!(
+    AccessKeyId::parse_ak2(&ak2_str.to_ascii_lowercase()),
+    Some(decoded)
+  );
+  // Any changed payload or tag byte must fail validation.
+  for index in 0..ACCESS_KEY_LEN {
     let mut bytes = key.as_bytes().to_vec();
     bytes[index] ^= 0x01;
-    AccessKeyId::from_raw(&bytes)
-  };
-  for index in 0..12usize {
     assert!(
-      tamper_payload(index).is_none(),
-      "payload byte {index} must be covered by the checksum"
+      AccessKeyId::from_raw(&bytes).is_none(),
+      "byte {index} must be covered by version/tag check"
     );
   }
-  let mut tampered = key.as_bytes().to_vec();
-  tampered[12] ^= 0xFF;
-  assert!(AccessKeyId::from_raw(&tampered).is_none());
-  assert!(AccessKeyId::from_raw(&key.as_bytes()[..15]).is_none());
+  assert!(AccessKeyId::from_raw(&key.as_bytes()[..ACCESS_KEY_LEN - 1]).is_none());
+  assert!(AccessKeyId::parse_ak2("AK00000000000000010000000000000001").is_none());
+  let zero_tid_raw = [
+    2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+  ];
+  assert!(AccessKeyId::from_raw(&zero_tid_raw).is_none());
 }
 
 #[test]

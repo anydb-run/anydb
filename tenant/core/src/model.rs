@@ -2,6 +2,7 @@
 
 use core::fmt;
 
+use anydb_base::crypto::{ct_eq, sha256};
 use anydb_rel_sys::{
   CredentialRow, GrantRow, PrincipalRow, RESOURCE_STATE_ACTIVE, RESOURCE_STATE_PROVISIONING,
   RESOURCE_STATE_RETIRED, RESOURCE_STATE_RETIRING, ResourceRow, TenantRow,
@@ -9,7 +10,7 @@ use anydb_rel_sys::{
 use anydb_spi_tenant::TriggerCtx;
 pub use anydb_spi_tenant::{CAP_CLUSTER_ADMIN, CAP_TENANT_ADMIN, TenantMeta, is_valid_route_slug};
 use anydb_spi_type::TenantId;
-use crc32c_simd::crc32c;
+use byte_hex::decode_hex_array;
 
 use crate::error::{Error, Result};
 
@@ -433,47 +434,114 @@ pub fn envelope_for_rule(
   }
 }
 
-/// Length of one self-routing S3/API access key identifier.
-pub const ACCESS_KEY_LEN: usize = 16;
+const AK2_PREFIX: &str = "AK2";
+const AK2_VERSION: u8 = 2;
+const AK2_TAG_LEN: usize = 7;
+const AK2_PAYLOAD_LEN: usize = 1 + 8 + 8;
+const AK2_DOMAIN: &[u8] = b"anydb-s3-ak2-v1";
 
-/// Self-routing access key identifier embedding a tenant id and checksum.
+/// Byte length of one self-routing `AK2` S3/API access key identifier (`version + tenant_id + cred_id + tag`).
+pub const ACCESS_KEY_LEN: usize = AK2_PAYLOAD_LEN + AK2_TAG_LEN;
+
+fn ak2_tag(payload: &[u8; AK2_PAYLOAD_LEN]) -> [u8; AK2_TAG_LEN] {
+  let mut msg = [0_u8; 32];
+  msg[..15].copy_from_slice(AK2_DOMAIN);
+  msg[15..].copy_from_slice(payload);
+  let digest = sha256(&msg);
+  let mut tag = [0_u8; AK2_TAG_LEN];
+  tag.copy_from_slice(&digest[..AK2_TAG_LEN]);
+  tag
+}
+
+/// Self-routing `AK2` access key identifier embedding a tenant id, 64-bit credential id, and SHA-256 domain tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AccessKeyId([u8; ACCESS_KEY_LEN]);
 
 impl AccessKeyId {
-  /// Encodes a tenant id and sequence number with a 32-bit checksum.
-  pub fn encode(tenant_id: TenantId, seq: u32) -> Self {
-    let mut raw = [0u8; ACCESS_KEY_LEN];
-    raw[..8].copy_from_slice(&tenant_id.get().to_be_bytes());
-    raw[8..12].copy_from_slice(&seq.to_be_bytes());
-    let checksum = crc32c(&raw[..12]);
-    raw[12..16].copy_from_slice(&checksum.to_be_bytes());
+  /// Encodes a tenant id and full 64-bit credential id with a 7-byte SHA-256 domain tag.
+  #[must_use]
+  pub fn encode_u64(tenant_id: TenantId, cred_id: u64) -> Self {
+    let mut payload = [0_u8; AK2_PAYLOAD_LEN];
+    payload[0] = AK2_VERSION;
+    payload[1..9].copy_from_slice(&tenant_id.get().to_be_bytes());
+    payload[9..17].copy_from_slice(&cred_id.to_be_bytes());
+    let tag = ak2_tag(&payload);
+    let mut raw = [0_u8; ACCESS_KEY_LEN];
+    raw[..AK2_PAYLOAD_LEN].copy_from_slice(&payload);
+    raw[AK2_PAYLOAD_LEN..].copy_from_slice(&tag);
     Self(raw)
   }
 
-  /// Wraps raw access key bytes after validating length and checksum.
+  /// Encodes a tenant id and 32-bit sequence id in `AK2` format.
+  #[must_use]
+  pub fn encode(tenant_id: TenantId, seq: u32) -> Self {
+    Self::encode_u64(tenant_id, u64::from(seq))
+  }
+
+  /// Wraps raw access key bytes after validating version, non-zero tenant id, and domain tag.
+  #[must_use]
   pub fn from_raw(raw: &[u8]) -> Option<Self> {
     let bytes: [u8; ACCESS_KEY_LEN] = raw.try_into().ok()?;
-    let expected = crc32c(&bytes[..12]);
-    if expected.to_be_bytes() != bytes[12..16] {
+    if bytes[0] != AK2_VERSION {
       return None;
     }
+    let mut payload = [0_u8; AK2_PAYLOAD_LEN];
+    payload.copy_from_slice(&bytes[..AK2_PAYLOAD_LEN]);
+    let expected = ak2_tag(&payload);
+    if !ct_eq(&bytes[AK2_PAYLOAD_LEN..], &expected) {
+      return None;
+    }
+    let mut tid_bytes = [0_u8; 8];
+    tid_bytes.copy_from_slice(&bytes[1..9]);
+    TenantId::new(u64::from_be_bytes(tid_bytes))?;
     Some(Self(bytes))
   }
 
+  /// Formats this key as `AK2` followed by 48 uppercase hexadecimal digits.
+  #[must_use]
+  pub fn format_ak2(&self) -> String {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(AK2_PREFIX.len() + ACCESS_KEY_LEN * 2);
+    out.push_str(AK2_PREFIX);
+    for &b in &self.0 {
+      out.push(HEX_UPPER[usize::from(b >> 4)] as char);
+      out.push(HEX_UPPER[usize::from(b & 0x0f)] as char);
+    }
+    out
+  }
+
+  /// Parses an `AK2` access key string (`AK2<48hex>`) and verifies its tag.
+  #[must_use]
+  pub fn parse_ak2(raw: &str) -> Option<Self> {
+    let hex_part = raw
+      .strip_prefix(AK2_PREFIX)
+      .or_else(|| raw.strip_prefix("ak2"))?;
+    if hex_part.len() != ACCESS_KEY_LEN * 2 {
+      return None;
+    }
+    let bytes = decode_hex_array::<ACCESS_KEY_LEN>(hex_part.as_bytes())?;
+    Self::from_raw(&bytes)
+  }
+
   /// Returns the raw encoded bytes.
+  #[must_use]
   pub fn as_bytes(&self) -> &[u8] {
     &self.0
   }
 
-  /// Extracts the embedded tenant id after checksum validation.
+  /// Extracts the embedded tenant id.
+  #[must_use]
   pub fn tenant_id(&self) -> Option<TenantId> {
-    let raw: [u8; 8] = self.0[..8].try_into().ok()?;
+    let mut raw = [0_u8; 8];
+    raw.copy_from_slice(&self.0[1..9]);
     TenantId::new(u64::from_be_bytes(raw))
   }
 
-  /// Extracts the embedded sequence number.
-  pub fn seq(&self) -> u32 {
-    u32::from_be_bytes([self.0[8], self.0[9], self.0[10], self.0[11]])
+  /// Extracts the embedded 64-bit credential identifier.
+  #[must_use]
+  pub fn credential_id(&self) -> u64 {
+    let mut buf = [0_u8; 8];
+    buf.copy_from_slice(&self.0[9..17]);
+    u64::from_be_bytes(buf)
   }
 }

@@ -110,9 +110,14 @@ fn parse_api_token(raw: &str) -> Result<(TenantId, u64, &str)> {
 }
 
 fn decode_verifier(raw: &[u8]) -> Result<ApiTokenVerifierV1> {
-  let verifier = icode::decode::<ApiTokenVerifierV1>(raw).map_err(|_| invalid_token())?;
-  if verifier.version != API_TOKEN_VERIFIER_VERSION {
-    return Err(invalid_token());
+  let verifier =
+    icode::decode_exact_with_budget::<ApiTokenVerifierV1>(raw, API_TOKEN_LABEL_MAX_BYTE, 1024)
+      .map_err(|_| Error::InvalidRow("corrupt api token verifier"))?;
+  if verifier.version != API_TOKEN_VERIFIER_VERSION
+    || verifier.label.len() > API_TOKEN_LABEL_MAX_BYTE
+    || verifier.label.chars().any(char::is_control)
+  {
+    return Err(Error::InvalidRow("corrupt api token verifier"));
   }
   Ok(verifier)
 }
@@ -348,8 +353,13 @@ impl<S: KvStore + Clone> TenantPlane<S> {
           {
             continue;
           }
-          let Ok(verifier) = decode_verifier(&row.verifier) else {
-            continue;
+          let verifier = match decode_verifier(&row.verifier) {
+            Ok(verifier) => verifier,
+            Err(err) => {
+              drop(scan);
+              txn.rollback().await?;
+              return Err(err);
+            }
           };
           if !token_within_caller_scope(
             caller_cap,
@@ -362,7 +372,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
             continue;
           }
           let Some(principal_id) = PrincipalId::new(row.principal_id) else {
-            continue;
+            drop(scan);
+            txn.rollback().await?;
+            return Err(Error::InvalidRow("zero principal id in api token"));
           };
           out.push(ApiTokenInfo {
             credential_id: row.credential_id,
@@ -419,27 +431,35 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       txn.rollback().await?;
       return Err(Error::NotFound);
     }
-    let verifier = match decode_verifier(&row.verifier) {
-      Ok(verifier) => verifier,
-      Err(err) => {
-        txn.rollback().await?;
-        return Err(err);
-      }
-    };
     if !caller_is_tenant_admin && row.principal_id != req.caller_principal_id.get() {
       txn.rollback().await?;
       return Err(Error::PermissionDenied);
     }
-    if !token_within_caller_scope(
-      caller_cap,
-      req.caller_engine_mask,
-      req.caller_resource_id,
-      EngineMask::from_raw(verifier.engine_mask),
-      CapMask::from_raw(verifier.cap_mask),
-      verifier.resource_id,
-    ) {
-      txn.rollback().await?;
-      return Err(Error::PermissionDenied);
+    let allow_corrupt_admin_revoke = caller_is_tenant_admin
+      && req.caller_scope.is_none()
+      && req.caller_engine_mask.is_none()
+      && req.caller_resource_id.is_none()
+      && (!tenant_id.is_root() || caller_cap.contains(CapMask::CLUSTER_ADMIN));
+    match decode_verifier(&row.verifier) {
+      Ok(verifier) => {
+        if !token_within_caller_scope(
+          caller_cap,
+          req.caller_engine_mask,
+          req.caller_resource_id,
+          EngineMask::from_raw(verifier.engine_mask),
+          CapMask::from_raw(verifier.cap_mask),
+          verifier.resource_id,
+        ) {
+          txn.rollback().await?;
+          return Err(Error::PermissionDenied);
+        }
+      }
+      Err(err) => {
+        if !allow_corrupt_admin_revoke {
+          txn.rollback().await?;
+          return Err(err);
+        }
+      }
     }
     if row.disabled {
       txn.rollback().await?;
@@ -487,12 +507,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       txn.rollback().await?;
       return Err(invalid_token());
     }
-    let verifier = match decode_verifier(&row.verifier) {
-      Ok(verifier) => verifier,
-      Err(err) => {
-        txn.rollback().await?;
-        return Err(err);
-      }
+    let Ok(verifier) = decode_verifier(&row.verifier) else {
+      txn.rollback().await?;
+      return Err(invalid_token());
     };
     let digest = sha256(secret.as_bytes());
     if !ct_eq(&digest, &verifier.secret_sha256) {

@@ -1,7 +1,5 @@
 //! Atomic 5-item root tenant bootstrap and emergency root credential reset.
 
-use core::fmt::Write as _;
-
 use anydb_rel_sys::{
   CredentialRow, CredentialRowKey, GlobalAllocRow, GlobalAllocRowKey, GlobalRouteRow, GrantRow,
   PrincipalPgRow, PrincipalRow, PrincipalRowKey, TenantRow,
@@ -52,16 +50,16 @@ pub const ROOT_CREDENTIAL_ENGINES: [EngineId; 5] = [
   EngineId::S3,
 ];
 
-/// Encodes `AK` plus the 32 uppercase hex digits of the self-routing access key id.
+/// Encodes `AK2` plus the 48 uppercase hex digits of a self-routing access key id supporting 64-bit credential ids.
+#[must_use]
+pub fn format_s3_access_key_u64(tenant_id: TenantId, cred_id: u64) -> String {
+  AccessKeyId::encode_u64(tenant_id, cred_id).format_ak2()
+}
+
+/// Encodes `AK2` plus the 48 uppercase hex digits from a 32-bit sequence id.
 #[must_use]
 pub fn format_s3_access_key(tenant_id: TenantId, seq: u32) -> String {
-  let id = AccessKeyId::encode(tenant_id, seq);
-  let mut out = String::with_capacity(34);
-  out.push_str("AK");
-  for byte in id.as_bytes() {
-    let _ = write!(out, "{byte:02X}");
-  }
-  out
+  format_s3_access_key_u64(tenant_id, u64::from(seq))
 }
 
 impl<S: KvStore + Clone> TenantPlane<S> {
@@ -254,9 +252,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     for (index, engine_id) in cred_engines.into_iter().enumerate() {
       let credential_id = 1u64.saturating_add(index as u64);
       let access_key = if engine_id == EngineId::S3 {
-        let seq = u32::try_from(credential_id)
-          .map_err(|_| Error::InvalidRow("credential id exceeds S3 access key range"))?;
-        format_s3_access_key(TenantId::ROOT, seq)
+        format_s3_access_key_u64(TenantId::ROOT, credential_id)
       } else {
         admin_name.to_owned()
       };
@@ -394,11 +390,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let cred_key = if engine_id == EngineId::S3 {
       match prev_key {
         Some(existing) => existing,
-        None => {
-          let seq = u32::try_from(credential_id)
-            .map_err(|_| Error::InvalidRow("credential id exceeds S3 access key range"))?;
-          format_s3_access_key(TenantId::ROOT, seq)
-        }
+        None => format_s3_access_key_u64(TenantId::ROOT, credential_id),
       }
     } else {
       admin_name

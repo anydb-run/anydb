@@ -14,8 +14,8 @@ use super::{
 use crate::{
   Error, Result,
   key::{
-    GRANULARITY_LIFETIME, GRANULARITY_MONTH, SUBJECT_DB, SUBJECT_USER, encode_usage_pub_row,
-    month_of_hour, month_start_hour, usage_pub_key, usage_rollup_key,
+    GRANULARITY_LIFETIME, GRANULARITY_MONTH, SUBJECT_DB, SUBJECT_USER, UsageSubjectKind,
+    encode_usage_pub_row, month_of_hour, month_start_hour, usage_pub_key, usage_rollup_key,
   },
   kv::{TxnMutation, TxnOp},
   ops::{
@@ -80,19 +80,25 @@ pub(super) async fn fold_org_hours_mutations<T: KvTxn>(
       if row.hour != batch.hour || row.engine_id != engine.get() {
         return Err(Error::CorruptValue);
       }
-      if row.subject_kind == SUBJECT_DB {
-        let entry = raw_by_db.entry(row.subject_id).or_insert(0);
-        *entry = entry.saturating_add(row.delta.storage_byte_delta);
-        if row.subject_id != 0 {
-          db_set.insert(row.subject_id);
+      match UsageSubjectKind::from_u8(row.subject_kind) {
+        Some(UsageSubjectKind::Db) => {
+          let entry = raw_by_db.entry(row.subject_id).or_insert(0);
+          *entry = entry.saturating_add(row.delta.storage_byte_delta);
+          if row.subject_id != 0 {
+            db_set.insert(row.subject_id);
+          }
+          traffic_org.add(row.delta);
         }
-        traffic_org.add(row.delta);
-      } else if row.subject_kind == SUBJECT_USER {
-        traffic_by_user
-          .entry(row.subject_id)
-          .or_default()
-          .add(row.delta);
-        user_set.insert(row.subject_id);
+        Some(UsageSubjectKind::User) => {
+          traffic_by_user
+            .entry(row.subject_id)
+            .or_default()
+            .add(row.delta);
+          user_set.insert(row.subject_id);
+        }
+        Some(UsageSubjectKind::Tenant) | None => {
+          return Err(Error::CorruptValue);
+        }
       }
     }
     for row in &batch.meta_li {
