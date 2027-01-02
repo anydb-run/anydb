@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// Verifies payload placement invariants between a blob reference and its coordinate.
-pub(crate) fn validate_blob_placement(
+fn validate_blob_placement(
   placement: Placement,
   blob_ref: Option<&BlobRef>,
   blob_coord: Option<&ScopedBlobCoord>,
@@ -40,32 +40,38 @@ pub(crate) fn validate_blob_placement(
   Ok(())
 }
 
-/// Verifies that a current object row and its extra metadata describe one payload placement.
-pub fn validate_current_extra_pair(
-  cur: &ObjectCurrentRecord,
+/// Verifies placement, size, blob locator, and optional `PartManifest` invariants.
+pub(crate) fn validate_placement_extra_pair(
+  placement: Placement,
+  size_byte: u64,
+  blob_ref: Option<&BlobRef>,
   ex: Option<&ObjectExtraMeta>,
 ) -> S3Result<()> {
   match ex {
     Some(extra) => {
       if let Some(manifest) = extra.part_manifest() {
         return manifest.validate(
-          cur.placement == Placement::Strip,
-          cur.size_byte,
-          cur.blob_ref.is_some(),
+          placement == Placement::Strip,
+          size_byte,
+          blob_ref.is_some(),
           extra.blob_coord.is_some(),
         );
       }
-      validate_blob_placement(
-        cur.placement,
-        cur.blob_ref.as_ref(),
-        extra.blob_coord.as_ref(),
-      )
+      validate_blob_placement(placement, blob_ref, extra.blob_coord.as_ref())
     }
-    None if cur.placement == Placement::Inline => Ok(()),
+    None if placement == Placement::Inline => Ok(()),
     None => Err(internal_err(
       "missing ObjectExtraMeta for out-of-line object",
     )),
   }
+}
+
+/// Verifies that a current object row and its extra metadata describe one payload placement.
+pub fn validate_current_extra_pair(
+  cur: &ObjectCurrentRecord,
+  ex: Option<&ObjectExtraMeta>,
+) -> S3Result<()> {
+  validate_placement_extra_pair(cur.placement, cur.size_byte, cur.blob_ref.as_ref(), ex)
 }
 
 impl<

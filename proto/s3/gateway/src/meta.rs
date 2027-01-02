@@ -18,8 +18,8 @@ use anydb_tenant::{TenantPlane, is_grant_active};
 use hio_exec::{cold::debug_cold_pin, try_join};
 use icode::{Decode, Encode};
 
-pub(crate) use self::helpers::validate_blob_placement;
 pub use self::helpers::validate_current_extra_pair;
+pub(crate) use self::helpers::validate_placement_extra_pair;
 use crate::{
   auth::{CAP_S3_WRITE, check_gate_fresh_synced, refresh_tenant_state},
   bucket_cfg::PublicAccessBlockConfig,

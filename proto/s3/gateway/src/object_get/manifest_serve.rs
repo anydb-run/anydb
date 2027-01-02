@@ -45,6 +45,10 @@ pub(super) struct ManifestServeSpec<'a> {
   pub(super) slice_len: u64,
 }
 
+fn checked_range_usize(val: u64) -> S3Result<usize> {
+  usize::try_from(val).map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "range offset overflow"))
+}
+
 async fn send_buf(tx: &ChunkTx, buf: Vec<u8>) -> S3Result<()> {
   tx.send(LocalBuf::from_vec(buf))
     .await
@@ -91,10 +95,8 @@ async fn read_plain_entry_slice<O: ObjStore>(
   out: &mut Vec<u8>,
 ) -> S3Result<()> {
   let Some(coord) = entry.blob_coord else {
-    let s = usize::try_from(p_start)
-      .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "range offset overflow"))?;
-    let e = usize::try_from(p_end)
-      .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "range offset overflow"))?;
+    let s = checked_range_usize(p_start)?;
+    let e = checked_range_usize(p_end)?;
     let slice = entry.inline_data.get(s..=e).ok_or_else(|| {
       S3Error::new(
         S3ErrCode::InternalError,
@@ -157,10 +159,8 @@ async fn stream_plain_manifest<O: ObjStore + 'static>(
     let p_start = start.saturating_sub(entry.plain_off);
     let p_end = end.saturating_sub(entry.plain_off).min(entry.plain_len - 1);
     let Some(coord) = entry.blob_coord else {
-      let s = usize::try_from(p_start)
-        .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "range offset overflow"))?;
-      let e = usize::try_from(p_end)
-        .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "range offset overflow"))?;
+      let s = checked_range_usize(p_start)?;
+      let e = checked_range_usize(p_end)?;
       let slice = entry.inline_data.get(s..=e).ok_or_else(|| {
         S3Error::new(
           S3ErrCode::InternalError,
@@ -273,7 +273,7 @@ impl<
       let kms_key_id = extra.sse.kms_key_id().to_owned();
       let uid_str = format_upload_id(manifest.upload_id);
       if slice_len <= MAX_SMALL_OBJ_BYTE as u64 {
-        let mut out = Vec::with_capacity(slice_len as usize);
+        let mut out = Vec::with_capacity(checked_range_usize(slice_len)?);
         for entry in &matching {
           let p_start = start.saturating_sub(entry.plain_off);
           let p_end = end.saturating_sub(entry.plain_off).min(entry.plain_len - 1);
@@ -316,10 +316,8 @@ impl<
               },
               &entry.inline_data,
             )?;
-            let s = usize::try_from(p_start)
-              .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "range offset overflow"))?;
-            let e = usize::try_from(p_end)
-              .map_err(|_| S3Error::new(S3ErrCode::InvalidRange, "range offset overflow"))?;
+            let s = checked_range_usize(p_start)?;
+            let e = checked_range_usize(p_end)?;
             let slice = plain.get(s..=e).ok_or_else(|| {
               S3Error::new(S3ErrCode::InvalidRange, "encrypted slice out of bounds")
             })?;
@@ -391,16 +389,16 @@ impl<
                 },
                 &entry.inline_data,
               ) {
-                Ok(plain) => {
-                  let (s, e) = (p_start as usize, p_end as usize);
-                  match plain.get(s..=e) {
+                Ok(plain) => match (checked_range_usize(p_start), checked_range_usize(p_end)) {
+                  (Ok(s), Ok(e)) => match plain.get(s..=e) {
                     Some(slice) => send_buf(&tx, slice.to_vec()).await.map(|()| true),
                     None => Err(S3Error::new(
                       S3ErrCode::InvalidRange,
                       "encrypted slice out of bounds",
                     )),
-                  }
-                }
+                  },
+                  (Err(err), _) | (_, Err(err)) => Err(err),
+                },
                 Err(err) => Err(err),
               }
             };
@@ -419,7 +417,7 @@ impl<
         Response::stream_with(status, stream_body)
       }
     } else if slice_len <= MAX_SMALL_OBJ_BYTE as u64 {
-      let mut out = Vec::with_capacity(slice_len as usize);
+      let mut out = Vec::with_capacity(checked_range_usize(slice_len)?);
       for entry in &matching {
         let p_start = start.saturating_sub(entry.plain_off);
         let p_end = end.saturating_sub(entry.plain_off).min(entry.plain_len - 1);

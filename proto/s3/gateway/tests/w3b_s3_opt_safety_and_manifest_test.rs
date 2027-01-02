@@ -12,6 +12,8 @@ mod common;
 mod gw_plane;
 #[path = "os2_02_pack_e2e/pack_store.rs"]
 mod pack_store;
+#[path = "w3b_s3_opt_safety_and_manifest/versioned_manifest.rs"]
+mod versioned_manifest;
 
 use core::error::Error;
 use std::net::SocketAddr;

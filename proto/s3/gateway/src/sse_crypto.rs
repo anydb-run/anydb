@@ -127,6 +127,15 @@ pub(crate) fn sse_object_aad(
   aad
 }
 
+fn checked_aad_len(len: usize, field: &str) -> S3Result<u32> {
+  u32::try_from(len).map_err(|_| {
+    S3Error::new(
+      S3ErrCode::InvalidArgument,
+      format!("{field} length exceeds u32"),
+    )
+  })
+}
+
 fn sse_envelope_aad_v2(
   tenant_id: u64,
   kek_id: u32,
@@ -134,7 +143,7 @@ fn sse_envelope_aad_v2(
   alg: SseAlg,
   kms_key_id: &str,
   scope: SseEnvScope<'_>,
-) -> Vec<u8> {
+) -> S3Result<Vec<u8>> {
   let (domain, v0, v1, key) = match scope {
     SseEnvScope::Object {
       key,
@@ -143,6 +152,8 @@ fn sse_envelope_aad_v2(
     } => (2_u8, hlc_ms, ver_seq, key),
     SseEnvScope::MultipartUpload { key, upload_id } => (3_u8, upload_id, 0_u64, key),
   };
+  let kms_len = checked_aad_len(kms_key_id.len(), "KMS key id")?;
+  let key_len = checked_aad_len(key.len(), "object key")?;
   let mut aad = Vec::with_capacity(AAD_V2_DOMAIN.len() + 46 + kms_key_id.len() + key.len());
   aad.extend_from_slice(AAD_V2_DOMAIN);
   aad.extend_from_slice(&tenant_id.to_be_bytes());
@@ -152,11 +163,11 @@ fn sse_envelope_aad_v2(
   aad.push(alg.tag());
   aad.extend_from_slice(&v0.to_be_bytes());
   aad.extend_from_slice(&v1.to_be_bytes());
-  aad.extend_from_slice(&(kms_key_id.len() as u32).to_be_bytes());
+  aad.extend_from_slice(&kms_len.to_be_bytes());
   aad.extend_from_slice(kms_key_id.as_bytes());
-  aad.extend_from_slice(&(key.len() as u32).to_be_bytes());
+  aad.extend_from_slice(&key_len.to_be_bytes());
   aad.extend_from_slice(key.as_bytes());
-  aad
+  Ok(aad)
 }
 
 /// Decoded CENV v2 header fields (`kek_id`, `tenant_id`, 40-byte AES-KWP ciphertext).
@@ -569,7 +580,7 @@ impl SseKeyProvider {
       target.alg,
       &eff_kms_id,
       target.scope,
-    );
+    )?;
     let wrap_key = hmac_sha256(kek, &aad);
     let wrapped_dek = aes256_kwp_wrap_dek(&wrap_key, dek)
       .ok_or_else(|| S3Error::new(S3ErrCode::InternalError, "CENV v2 AES-KWP wrap failed"))?;
@@ -658,7 +669,7 @@ impl SseKeyProvider {
       ));
     }
     let kek = self.resolve_ring_for_unwrap(tenant_id, hdr.kek_id, alg, kms_key_id)?;
-    let aad = sse_envelope_aad_v2(tenant_id, hdr.kek_id, bucket_id, alg, kms_key_id, scope);
+    let aad = sse_envelope_aad_v2(tenant_id, hdr.kek_id, bucket_id, alg, kms_key_id, scope)?;
     let wrap_key = hmac_sha256(kek, &aad);
     let plain = aes256_kwp_unwrap_dek(&wrap_key, &hdr.wrapped_dek).ok_or_else(|| {
       S3Error::new(

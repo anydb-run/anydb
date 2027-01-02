@@ -23,7 +23,7 @@ use crate::{
     BlobEntry, ChecksumDigest, GatewayTxnSink, ObjStatDelta, ObjectExtraMeta, ObjectVersionMeta,
     OrphanBlob, S3Store, SseAlg, SseCAlg, SseMeta, StoredVersionId, VersionListEntry,
     blob_entry_key, bucket_cfg_key, decode_version_list_parts, push_unique_fence,
-    validate_blob_placement, version_list_key, version_list_object_range, version_meta_key,
+    validate_placement_extra_pair, version_list_key, version_list_object_range, version_meta_key,
   },
   multipart::apply_sse_headers,
   object::build_event_payload,
@@ -182,10 +182,11 @@ impl<
           }
         }
       }
-      validate_blob_placement(
+      validate_placement_extra_pair(
         ver.placement,
+        ver.size_byte,
         ver.blob_ref.as_ref(),
-        vm.extra.as_ref().and_then(|e| e.blob_coord.as_ref()),
+        vm.extra.as_ref(),
       )?;
       let cur = ObjectCurrentRecord::from_version(vm.seq, vm.hlc_ms, ver);
       return Ok(Some((cur, Some(vm.take_hydrated_extra()), false)));

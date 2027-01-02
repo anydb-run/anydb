@@ -3,7 +3,7 @@
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use hio::srv::{Method, Response, StatusCode};
-use hio_exec::{cold::debug_cold_pin, cold_pin};
+use hio_exec::cold::debug_cold_pin;
 
 use super::{ColdDispatchReq, S3Gateway};
 use crate::{
@@ -88,12 +88,12 @@ impl<
         let lock_enabled = ctx
           .header("x-amz-bucket-object-lock-enabled")
           .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        cold_pin(|| store.create_bucket(session, b, lock_enabled)).await
+        debug_cold_pin(|| store.create_bucket(session, b, lock_enabled)).await
       }
       Method::Head => debug_cold_pin(|| store.head_bucket_caller(caller, b)).await,
-      Method::Delete => cold_pin(|| store.delete_bucket(session, b)).await,
+      Method::Delete => debug_cold_pin(|| store.delete_bucket(session, b)).await,
       Method::Post if query.has("delete") => {
-        cold_pin(|| store.delete_objects(ctx, session, b, body)).await
+        debug_cold_pin(|| store.delete_objects(ctx, session, b, body)).await
       }
       _ => Err(unsupported_method_err()),
     }
@@ -108,31 +108,31 @@ impl<
   ) -> S3Result<Response> {
     let store = &self.store;
     if query.has("notification") {
-      cold_pin(|| store.get_notification(session, b)).await
+      debug_cold_pin(|| store.get_notification(session, b)).await
     } else if query.has("location") {
-      cold_pin(|| store.get_bucket_location(session, b)).await
+      debug_cold_pin(|| store.get_bucket_location(session, b)).await
     } else if query.has("cors") {
-      cold_pin(|| store.get_bucket_cors(session, b)).await
+      debug_cold_pin(|| store.get_bucket_cors(session, b)).await
     } else if query.has("tagging") {
-      cold_pin(|| store.get_bucket_tagging(session, b)).await
+      debug_cold_pin(|| store.get_bucket_tagging(session, b)).await
     } else if query.has("policy") {
-      cold_pin(|| store.get_bucket_policy(session, b)).await
+      debug_cold_pin(|| store.get_bucket_policy(session, b)).await
     } else if query.has("policyStatus") {
-      cold_pin(|| store.get_bucket_policy_status(session, b)).await
+      debug_cold_pin(|| store.get_bucket_policy_status(session, b)).await
     } else if query.has("publicAccessBlock") {
-      cold_pin(|| store.get_public_access_block(session, b)).await
+      debug_cold_pin(|| store.get_public_access_block(session, b)).await
     } else if query.has("versioning") {
-      cold_pin(|| store.get_bucket_versioning(session, b)).await
+      debug_cold_pin(|| store.get_bucket_versioning(session, b)).await
     } else if query.has("lifecycle") {
-      cold_pin(|| store.get_bucket_lifecycle(session, b)).await
+      debug_cold_pin(|| store.get_bucket_lifecycle(session, b)).await
     } else if query.has("encryption") {
-      cold_pin(|| store.get_bucket_encryption(session, b)).await
+      debug_cold_pin(|| store.get_bucket_encryption(session, b)).await
     } else if query.has("object-lock") {
-      cold_pin(|| store.get_object_lock(session, b)).await
+      debug_cold_pin(|| store.get_object_lock(session, b)).await
     } else if query.has("quota") {
-      cold_pin(|| store.get_bucket_quota(session, b)).await
+      debug_cold_pin(|| store.get_bucket_quota(session, b)).await
     } else if query.has("usage") {
-      cold_pin(|| store.get_bucket_usage(session, b)).await
+      debug_cold_pin(|| store.get_bucket_usage(session, b)).await
     } else {
       Err(unsupported_method_err())
     }
@@ -148,25 +148,25 @@ impl<
   ) -> S3Result<Response> {
     let store = &self.store;
     if query.has("notification") {
-      cold_pin(|| store.put_notification(session, b, body)).await
+      debug_cold_pin(|| store.put_notification(session, b, body)).await
     } else if query.has("cors") {
-      cold_pin(|| store.put_bucket_cors(session, b, body)).await
+      debug_cold_pin(|| store.put_bucket_cors(session, b, body)).await
     } else if query.has("tagging") {
-      cold_pin(|| store.put_bucket_tagging(session, b, body)).await
+      debug_cold_pin(|| store.put_bucket_tagging(session, b, body)).await
     } else if query.has("policy") {
-      cold_pin(|| store.put_bucket_policy(session, b, body)).await
+      debug_cold_pin(|| store.put_bucket_policy(session, b, body)).await
     } else if query.has("publicAccessBlock") {
-      cold_pin(|| store.put_public_access_block(session, b, body)).await
+      debug_cold_pin(|| store.put_public_access_block(session, b, body)).await
     } else if query.has("versioning") {
-      cold_pin(|| store.put_bucket_versioning(session, b, body)).await
+      debug_cold_pin(|| store.put_bucket_versioning(session, b, body)).await
     } else if query.has("lifecycle") {
-      cold_pin(|| store.put_bucket_lifecycle(session, b, body)).await
+      debug_cold_pin(|| store.put_bucket_lifecycle(session, b, body)).await
     } else if query.has("encryption") {
-      cold_pin(|| store.put_bucket_encryption(session, b, body)).await
+      debug_cold_pin(|| store.put_bucket_encryption(session, b, body)).await
     } else if query.has("object-lock") {
-      cold_pin(|| store.put_object_lock(session, b, body)).await
+      debug_cold_pin(|| store.put_object_lock(session, b, body)).await
     } else if query.has("quota") {
-      cold_pin(|| store.put_bucket_quota(session, b, body)).await
+      debug_cold_pin(|| store.put_bucket_quota(session, b, body)).await
     } else {
       Err(unsupported_method_err())
     }
@@ -181,19 +181,19 @@ impl<
   ) -> S3Result<Response> {
     let store = &self.store;
     if query.has("cors") {
-      cold_pin(|| store.delete_bucket_cors(session, b)).await
+      debug_cold_pin(|| store.delete_bucket_cors(session, b)).await
     } else if query.has("tagging") {
-      cold_pin(|| store.delete_bucket_tagging(session, b)).await
+      debug_cold_pin(|| store.delete_bucket_tagging(session, b)).await
     } else if query.has("policy") {
-      cold_pin(|| store.delete_bucket_policy(session, b)).await
+      debug_cold_pin(|| store.delete_bucket_policy(session, b)).await
     } else if query.has("publicAccessBlock") {
-      cold_pin(|| store.delete_public_access_block(session, b)).await
+      debug_cold_pin(|| store.delete_public_access_block(session, b)).await
     } else if query.has("lifecycle") {
-      cold_pin(|| store.delete_bucket_lifecycle(session, b)).await
+      debug_cold_pin(|| store.delete_bucket_lifecycle(session, b)).await
     } else if query.has("encryption") {
-      cold_pin(|| store.delete_bucket_encryption(session, b)).await
+      debug_cold_pin(|| store.delete_bucket_encryption(session, b)).await
     } else if query.has("quota") {
-      cold_pin(|| store.delete_bucket_quota(session, b)).await
+      debug_cold_pin(|| store.delete_bucket_quota(session, b)).await
     } else {
       Err(unsupported_method_err())
     }
@@ -209,7 +209,7 @@ impl<
     let store = &self.store;
     let session = req.caller.session;
     let (ctx, query, body) = (req.ctx, req.query, req.body);
-    let max_body = Some(self.cfg.max_body_len as u64);
+    let max_body = u64::try_from(self.cfg.max_body_len).ok();
     let meta = || ObjectMetaWriteReq {
       bucket: b,
       key: k,
@@ -219,28 +219,28 @@ impl<
 
     match ctx.method() {
       Method::Get if query.has("tagging") => {
-        cold_pin(|| store.get_object_tagging(session, b, k, query)).await
+        debug_cold_pin(|| store.get_object_tagging(session, b, k, query)).await
       }
       Method::Put if query.has("tagging") => {
-        cold_pin(|| store.put_object_tagging(ctx, session, meta())).await
+        debug_cold_pin(|| store.put_object_tagging(ctx, session, meta())).await
       }
       Method::Delete if query.has("tagging") => {
-        cold_pin(|| store.delete_object_tagging(session, b, k, query)).await
+        debug_cold_pin(|| store.delete_object_tagging(session, b, k, query)).await
       }
       Method::Get if query.has("retention") => {
-        cold_pin(|| store.get_object_retention(session, b, k, query)).await
+        debug_cold_pin(|| store.get_object_retention(session, b, k, query)).await
       }
       Method::Put if query.has("retention") => {
-        cold_pin(|| store.put_object_retention(ctx, session, meta())).await
+        debug_cold_pin(|| store.put_object_retention(ctx, session, meta())).await
       }
       Method::Get if query.has("legal-hold") => {
-        cold_pin(|| store.get_object_legal_hold(session, b, k, query)).await
+        debug_cold_pin(|| store.get_object_legal_hold(session, b, k, query)).await
       }
       Method::Put if query.has("legal-hold") => {
-        cold_pin(|| store.put_object_legal_hold(session, b, k, query, body)).await
+        debug_cold_pin(|| store.put_object_legal_hold(session, b, k, query, body)).await
       }
       Method::Get if query.has("attributes") => {
-        cold_pin(|| store.get_object_attributes(session, b, k, query)).await
+        debug_cold_pin(|| store.get_object_attributes(session, b, k, query)).await
       }
       Method::Post if query.has("uploads") => {
         debug_cold_pin(|| store.create_multipart_upload(ctx, session, b, k)).await
