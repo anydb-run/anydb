@@ -18,6 +18,7 @@ use super::{
   SqlTxn,
   lock_util::{is_shared, lock_deadline, lock_error, lock_mode},
   overlay::{SavepointLog, TxnWriteState},
+  ssi::lock_set_version_conflict,
   types::{HeldLockMode, RollbackReport, Savepoint, TxnLifecycle},
 };
 use crate::error::{Error, Result, undetermined_err};
@@ -737,11 +738,8 @@ impl<B: KvStore> SqlTxn<B> {
     }
     let latest = self.backend.batch_get(key_li, None, deadline).await?;
     if self.isolation.rejects_write_conflict() {
-      let baseline = match self.read_hlc {
-        Some(hlc) => self.backend.batch_get(key_li, Some(hlc), deadline).await?,
-        None => self.active_txn()?.batch_get(key_li, deadline).await?,
-      };
-      if latest != baseline {
+      let start_hlc = self.read_snapshot_hlc();
+      if lock_set_version_conflict(&self.backend, key_li, &latest, start_hlc, deadline).await? {
         self.lifecycle = TxnLifecycle::Failed;
         return Err(Error::Serialization(
           "pessimistic lock observed a newer commit",

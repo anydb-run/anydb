@@ -40,7 +40,8 @@ use ihash::HashSet;
 use ordkey::next_key;
 
 pub(super) use self::validate::{
-  RangeEpochSet, effective_scan_bounds, read_set_version_conflict, validate_range_epochs,
+  RangeEpochSet, effective_scan_bounds, lock_set_version_conflict, read_set_version_conflict,
+  validate_range_epochs,
 };
 use super::{
   SqlTxn,

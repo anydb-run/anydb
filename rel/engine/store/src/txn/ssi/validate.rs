@@ -159,6 +159,58 @@ pub(in crate::txn) async fn read_set_version_conflict<B: KvStore>(
   Ok(false)
 }
 
+/// Validates that every key in `key_li` still carries the same committed
+/// [`anydb_spi_kv::KeyVersion`] as at `start_hlc` and matches `latest_val_li`.
+pub(in crate::txn) async fn lock_set_version_conflict<B: KvStore>(
+  backend: &B,
+  key_li: &[&[u8]],
+  latest_val_li: &[Option<Vec<u8>>],
+  start_hlc: HlcTs,
+  deadline: Option<DeadlineMs>,
+) -> Result<bool> {
+  if key_li.is_empty() {
+    return Ok(false);
+  }
+  if latest_val_li.len() != key_li.len() {
+    return Ok(true);
+  }
+  if let ([key], [latest_val]) = (key_li, latest_val_li) {
+    let at_start = backend
+      .get_versioned(key, Some(start_hlc), deadline)
+      .await?;
+    let at_latest = backend.get_versioned(key, None, deadline).await?;
+    return Ok(
+      at_start.as_ref().map(|v| v.version) != at_latest.as_ref().map(|v| v.version)
+        || latest_val.as_deref() != at_start.as_ref().map(|v| v.val.as_slice()),
+    );
+  }
+  let start_li = join_all(
+    key_li
+      .iter()
+      .map(|key| backend.get_versioned(key, Some(start_hlc), deadline)),
+  )
+  .await;
+  let latest_li = join_all(
+    key_li
+      .iter()
+      .map(|key| backend.get_versioned(key, None, deadline)),
+  )
+  .await;
+  for (latest_val, (at_start, at_latest)) in latest_val_li
+    .iter()
+    .zip(start_li.into_iter().zip(latest_li))
+  {
+    let at_start = at_start?;
+    let at_latest = at_latest?;
+    if at_start.as_ref().map(|v| v.version) != at_latest.as_ref().map(|v| v.version)
+      || latest_val.as_deref() != at_start.as_ref().map(|v| v.val.as_slice())
+    {
+      return Ok(true);
+    }
+  }
+  Ok(false)
+}
+
 /// Compares the original snapshot with the validation snapshot in key order
 /// for every tracked SSI interval.
 pub(in crate::txn) async fn validate_range_epochs<B: KvStore>(
