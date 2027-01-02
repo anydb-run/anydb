@@ -28,7 +28,7 @@ mod vol_bind;
 use std::{io::Error as IoError, rc::Rc};
 
 pub use anydb_spi_obj::DirectBypassReason;
-use anydb_spi_obj::{DirectBypassReason, ObjErr, ObjResult, VolErr, VolResult};
+use anydb_spi_obj::{ObjErr, ObjResult, VolErr, VolResult};
 pub use catalog::{
   CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_IDX_TMP_FILE, CATALOG_LOCK_FILE, CATALOG_WAL_FILE,
   CatalogCheckpointStats, CatalogCursor, CatalogEntry, CatalogIndex, CatalogPageCacheStats,
