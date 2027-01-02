@@ -17,7 +17,7 @@ use super::{LsmKvStore, NamespaceUsageDelta, ReadPin, check_deadline, lock_mgr::
 use crate::{
   participant::{
     IntentReadAction, PrepareItem, PrepareReq, TxnStatus, check_intent_for_read,
-    participant_prepare_tracked_with_gate,
+    participant_prepare_tracked_with_observer,
   },
   participant_resolve::{
     participant_abort_with_gate, participant_commit_with_gate, participant_status,
@@ -53,7 +53,7 @@ pub struct LsmKvTxn<O: ObjStore, C: WallClock, D: FsExtDriver> {
   store: LsmKvStore<O, C, D>,
   txn_id: u64,
   snapshot: ReadPin,
-  txn_source: u8,
+  txn_source: u64,
   buf: BTreeMap<Vec<u8>, BufferedWrite>,
   lock_ts_map: BTreeMap<Vec<u8>, HlcTs>,
 }
@@ -102,6 +102,7 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, 
   ) -> KvResult<CommitRes> {
     check_deadline(deadline)?;
     self.store.verify_fence_li(empty::<usize>(), fence_li)?;
+    let txn_source = u8::try_from(self.txn_source).map_err(|_| KvErr::InvalidRange)?;
     let buf = mem::take(&mut self.buf);
     if buf.is_empty() {
       self.store.release_txn_locks(self.txn_id);
@@ -167,7 +168,7 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, 
           key: k,
           op: w.op,
           cond: w.cond,
-          txn_source: self.txn_source,
+          txn_source,
           conflict_ts,
         });
       }
@@ -213,7 +214,6 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, 
       .set(cur.saturating_add(1));
 
     let primary_shard = self.store.shard_for(&primary_key)?;
-    let txn_source = self.txn_source;
     let participant_shard_li: Vec<u64> = shard_batch_map
       .keys()
       .map(|&shard_idx| self.store.shared.shard_li[shard_idx].shard_id())
@@ -251,29 +251,23 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, 
       let store = &self.store;
       let track_meter = store.commit_meter().is_some();
       prep_fut_li.push(async move {
-        let res = async {
-          // Resolve any lingering expired/decided intent on keys concurrently before preparing.
-          let key_refs: Vec<&[u8]> = req.item_li.iter().map(|item| item.key.as_slice()).collect();
-          let latest_li = store.latest_version_batch(&key_refs).await?;
-          let mut shard_delta = NamespaceUsageDelta::default();
-          if track_meter {
-            for (item, latest) in req.item_li.iter().zip(latest_li) {
-              let prev = latest.as_ref().and_then(|(_, v)| v.as_deref());
+        let mut shard_delta = NamespaceUsageDelta::default();
+        participant_prepare_tracked_with_observer(
+          &store.shared.shard_li[shard_idx],
+          &store.shared.clock,
+          req,
+          tracked_shard_li,
+          &store.shared.key_gates,
+          |item, latest| {
+            if track_meter {
+              let prev = latest.and_then(|(_, v)| v.as_deref());
               shard_delta.record_op(&item.key, &item.op, prev);
             }
-          }
-          participant_prepare_tracked_with_gate(
-            &store.shared.shard_li[shard_idx],
-            &store.shared.clock,
-            req,
-            tracked_shard_li,
-            &store.shared.key_gates,
-          )
-          .await
-          .map(|_| shard_delta)
-        }
-        .await;
-        (shard_idx, res)
+          },
+        )
+        .await
+        .map(|_| (shard_idx, shard_delta))
+        .map_err(|err| (shard_idx, err))
       });
     }
 
@@ -282,13 +276,13 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, 
     let mut non_write_li = Vec::new();
     let mut total_delta = NamespaceUsageDelta::default();
     let mut prep_err: Option<KvErr> = None;
-    for (shard_idx, res) in prep_res_li {
+    for res in prep_res_li {
       match res {
-        Ok(shard_delta) => {
+        Ok((shard_idx, shard_delta)) => {
           prepared_li.push(shard_idx);
           total_delta.add_assign(shard_delta);
         }
-        Err(err) => {
+        Err((shard_idx, err)) => {
           if is_definitive_non_write(&err) {
             non_write_li.push(shard_idx);
           }
@@ -453,15 +447,15 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, 
         Err(_) => {}
       }
     }
-    self.store.shared.pending_confirm_q.borrow_mut().push_back((
+    self.store.release_txn_locks(self.txn_id);
+    self.lock_ts_map.clear();
+    self.store.push_pending_confirm((
       primary_shard,
       self.txn_id,
       self.snapshot.ts,
       confirmed_shard_li,
     ));
-
-    self.store.release_txn_locks(self.txn_id);
-    self.lock_ts_map.clear();
+    self.store.maybe_drain_pending_confirms().await;
 
     Ok(CommitRes {
       commit_ts: final_commit_ts,
@@ -597,14 +591,15 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvTxn<O, C, 
         confirmed_shard_li.push(sid);
       }
     }
-    self.store.shared.pending_confirm_q.borrow_mut().push_back((
+    self.store.release_txn_locks(self.txn_id);
+    self.lock_ts_map.clear();
+    self.store.push_pending_confirm((
       primary_shard,
       self.txn_id,
       self.snapshot.ts,
       confirmed_shard_li,
     ));
-    self.store.release_txn_locks(self.txn_id);
-    self.lock_ts_map.clear();
+    self.store.maybe_drain_pending_confirms().await;
   }
 }
 
@@ -614,7 +609,7 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> KvTxn for LsmKv
   }
 
   fn set_txn_source(&mut self, txn_source: u64) {
-    self.txn_source = (txn_source & 0xFF) as u8;
+    self.txn_source = txn_source;
   }
 
   async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {

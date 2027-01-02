@@ -10,6 +10,7 @@ mod group_commit;
 mod group_leader;
 mod keys;
 mod level_view;
+mod manifest_head;
 mod persist;
 mod point_cands;
 mod read;

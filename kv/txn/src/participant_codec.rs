@@ -3,6 +3,7 @@
 
 use core::mem::{align_of, size_of};
 
+use anydb_kv_format::WalRecord;
 use anydb_spi_kv::{KvErr, KvResult, WriteOp};
 use hlc_clock::HlcTs;
 use icode::varint::{decode_var_u64, push_var_u64, varint_len};
@@ -208,7 +209,9 @@ pub fn encode_intent_record(rec: &IntentRecord) -> KvResult<Vec<u8>> {
   encode_intent_bytes(&hdr, &rec.primary_key, op_val)
 }
 
-pub(crate) fn decode_intent_record_with_flag(raw: &[u8]) -> KvResult<(IntentRecord, bool)> {
+type ParsedIntentRaw<'a> = (&'a IntentWireHdr, &'a [u8], &'a [u8], bool);
+
+fn validate_and_parse_intent_raw(raw: &[u8]) -> KvResult<ParsedIntentRaw<'_>> {
   let (hdr, rest) = IntentWireHdr::ref_from_prefix(raw)
     .map_err(|_| KvErr::Internal(Box::from("corrupt 2pc intent record")))?;
   if hdr.magic != INTENT_MAGIC {
@@ -232,6 +235,11 @@ pub(crate) fn decode_intent_record_with_flag(raw: &[u8]) -> KvResult<(IntentReco
     }
     (&[], &hdr.pk_len_or_inline[..val_len])
   } else {
+    if pk_in_txn && op_tag == OP_PUT && val_len <= INLINE_SHORT_VAL_MAX {
+      return Err(KvErr::Internal(Box::from(
+        "corrupt 2pc intent non-canonical inline",
+      )));
+    }
     let pk_len = u32::from_le_bytes(hdr.pk_len_or_inline) as usize;
     if pk_in_txn && pk_len != 0 {
       return Err(KvErr::Internal(Box::from("corrupt 2pc intent flags")));
@@ -244,11 +252,26 @@ pub(crate) fn decode_intent_record_with_flag(raw: &[u8]) -> KvResult<(IntentReco
     }
     rest.split_at(pk_len)
   };
+  match op_tag {
+    OP_LOCK_ONLY | OP_DELETE if val_slice.is_empty() => {}
+    OP_PUT => {}
+    _ => return Err(KvErr::Internal(Box::from("corrupt 2pc intent op"))),
+  }
+  Ok((hdr, pk_slice, val_slice, pk_in_txn))
+}
 
+pub(crate) fn decode_intent_start_ts(raw: &[u8]) -> KvResult<HlcTs> {
+  let (hdr, ..) = validate_and_parse_intent_raw(raw)?;
+  Ok(HlcTs::new(hdr.start_ms.get(), hdr.start_log.get()))
+}
+
+pub(crate) fn decode_intent_record_with_flag(raw: &[u8]) -> KvResult<(IntentRecord, bool)> {
+  let (hdr, pk_slice, val_slice, pk_in_txn) = validate_and_parse_intent_raw(raw)?;
+  let op_tag = hdr.op_flags & OP_MASK;
   let op = match op_tag {
-    OP_LOCK_ONLY if val_slice.is_empty() => IntentOp::LockOnly,
+    OP_LOCK_ONLY => IntentOp::LockOnly,
     OP_PUT => IntentOp::Put(val_slice.to_vec()),
-    OP_DELETE if val_slice.is_empty() => IntentOp::Delete,
+    OP_DELETE => IntentOp::Delete,
     _ => return Err(KvErr::Internal(Box::from("corrupt 2pc intent op"))),
   };
   Ok((
@@ -271,9 +294,24 @@ pub fn decode_intent_record(raw: &[u8]) -> KvResult<IntentRecord> {
 
 /// Encodes a [`TxnRecord`] into a deterministic fixed-header layout with `icode::varint` key lengths.
 pub fn encode_txn_record(rec: &TxnRecord) -> KvResult<Vec<u8>> {
+  if matches!(rec.decision, TxnDecision::Pending) && rec.key_li.is_empty() {
+    return Err(KvErr::Internal(Box::from(
+      "pending 2pc txn record requires non-empty key_li",
+    )));
+  }
+  if rec.key_li.windows(2).any(|pair| pair[0] >= pair[1]) {
+    return Err(KvErr::Internal(Box::from(
+      "2pc txn key_li must be strictly sorted and unique",
+    )));
+  }
   let (dec_tag, commit_ms, commit_log) = match rec.decision {
     TxnDecision::Pending => (DEC_PENDING, 0_u64, 0_u32),
     TxnDecision::Committed { commit_ts } => {
+      if commit_ts <= rec.start_ts {
+        return Err(KvErr::Internal(Box::from(
+          "2pc committed txn commit_ts must exceed start_ts",
+        )));
+      }
       (DEC_COMMITTED, commit_ts.physical_ms, commit_ts.logical)
     }
     TxnDecision::Aborted => (DEC_ABORTED, 0, 0),
@@ -319,12 +357,31 @@ pub fn decode_txn_record(raw: &[u8]) -> KvResult<TxnRecord> {
     1 => true,
     _ => return Err(KvErr::Internal(Box::from("corrupt 2pc txn is_primary"))),
   };
+  let start_ts = HlcTs::new(hdr.start_ms.get(), hdr.start_log.get());
+  let commit_ms = hdr.commit_ms.get();
+  let commit_log = hdr.commit_log.get();
   let decision = match hdr.dec_tag {
-    DEC_PENDING => TxnDecision::Pending,
-    DEC_COMMITTED => TxnDecision::Committed {
-      commit_ts: HlcTs::new(hdr.commit_ms.get(), hdr.commit_log.get()),
-    },
-    DEC_ABORTED => TxnDecision::Aborted,
+    DEC_PENDING => {
+      if commit_ms != 0 || commit_log != 0 {
+        return Err(KvErr::Internal(Box::from("corrupt 2pc pending commit_ts")));
+      }
+      TxnDecision::Pending
+    }
+    DEC_COMMITTED => {
+      let commit_ts = HlcTs::new(commit_ms, commit_log);
+      if commit_ts <= start_ts {
+        return Err(KvErr::Internal(Box::from(
+          "corrupt 2pc committed timestamp order",
+        )));
+      }
+      TxnDecision::Committed { commit_ts }
+    }
+    DEC_ABORTED => {
+      if commit_ms != 0 || commit_log != 0 {
+        return Err(KvErr::Internal(Box::from("corrupt 2pc aborted commit_ts")));
+      }
+      TxnDecision::Aborted
+    }
     _ => return Err(KvErr::Internal(Box::from("corrupt 2pc txn decision"))),
   };
   let pk_len = hdr.pk_len.get() as usize;
@@ -333,7 +390,13 @@ pub fn decode_txn_record(raw: &[u8]) -> KvResult<TxnRecord> {
     .ok_or_else(|| KvErr::Internal(Box::from("corrupt 2pc txn primary_key length")))?;
   let primary_key = primary_bytes.to_vec();
   let key_cnt = hdr.key_cnt.get() as usize;
-  let mut key_li = Vec::with_capacity(key_cnt.min(1024));
+  if key_cnt > WalRecord::COLUMN_LIMIT {
+    return Err(KvErr::Internal(Box::from("corrupt 2pc txn key count")));
+  }
+  if matches!(decision, TxnDecision::Pending) && key_cnt == 0 {
+    return Err(KvErr::Internal(Box::from("corrupt 2pc pending key_cnt")));
+  }
+  let mut key_li: Vec<Vec<u8>> = Vec::with_capacity(key_cnt.min(1024));
   for _ in 0..key_cnt {
     let (raw_len, used) =
       decode_var_u64(rem).map_err(|_| KvErr::Internal(Box::from("corrupt 2pc txn key len")))?;
@@ -343,6 +406,9 @@ pub fn decode_txn_record(raw: &[u8]) -> KvResult<TxnRecord> {
     let (k_bytes, tail) = tail_after_len
       .split_at_checked(k_len)
       .ok_or_else(|| KvErr::Internal(Box::from("corrupt 2pc txn key payload")))?;
+    if key_li.last().is_some_and(|prev| prev.as_slice() >= k_bytes) {
+      return Err(KvErr::Internal(Box::from("corrupt 2pc txn key order")));
+    }
     key_li.push(k_bytes.to_vec());
     rem = tail;
   }
@@ -351,7 +417,7 @@ pub fn decode_txn_record(raw: &[u8]) -> KvResult<TxnRecord> {
   }
   Ok(TxnRecord {
     txn_id: hdr.txn_id.get(),
-    start_ts: HlcTs::new(hdr.start_ms.get(), hdr.start_log.get()),
+    start_ts,
     primary_key,
     is_primary,
     decision,
@@ -361,6 +427,15 @@ pub fn decode_txn_record(raw: &[u8]) -> KvResult<TxnRecord> {
 
 /// Encodes a [`TxnTrackRecord`] into a deterministic fixed-header layout.
 pub fn encode_txn_track(rec: &TxnTrackRecord) -> KvResult<Vec<u8>> {
+  if rec
+    .pending_shard_li
+    .windows(2)
+    .any(|pair| pair[0] >= pair[1])
+  {
+    return Err(KvErr::Internal(Box::from(
+      "2pc txn track shard list must be strictly sorted",
+    )));
+  }
   let shard_cnt = checked_u32(rec.pending_shard_li.len(), "txn track shard_cnt")?;
   let total = rec
     .pending_shard_li
@@ -400,10 +475,16 @@ pub fn decode_txn_track(raw: &[u8]) -> KvResult<TxnTrackRecord> {
       "corrupt 2pc txn track shard payload",
     )));
   }
-  let mut pending_shard_li = Vec::with_capacity(shard_cnt);
+  let mut pending_shard_li: Vec<u64> = Vec::with_capacity(shard_cnt);
   let (chunks, _) = rest.as_chunks::<8>();
   for chunk in chunks {
-    pending_shard_li.push(u64::from_le_bytes(*chunk));
+    let sid = u64::from_le_bytes(*chunk);
+    if pending_shard_li.last().is_some_and(|&prev| prev >= sid) {
+      return Err(KvErr::Internal(Box::from(
+        "corrupt 2pc txn track shard order",
+      )));
+    }
+    pending_shard_li.push(sid);
   }
   Ok(TxnTrackRecord {
     txn_id: hdr.txn_id.get(),

@@ -6,6 +6,7 @@ use anydb_kv_format::{
 };
 use anydb_spi_cache::BlockCache;
 use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec};
+use anydb_spi_type::Epoch;
 use hio_ctrl::{ExpBackoff, retry_cas_with};
 use ihash::{HashSet, HashSetExt};
 
@@ -130,7 +131,7 @@ pub(crate) fn build_compaction_edit(
     max_out_id = max_out_id.max(out.sst_id);
   }
   let mut edit = head.new_edit(epoch)?;
-  head.record_sst_output(&mut edit, max_out_id, !in_flight_gen_ids.is_empty());
+  head.record_sst_output(&mut edit, max_out_id, !in_flight_gen_ids.is_empty())?;
   edit.add_sst_li = output_sst_li;
   edit.del_sst_id_li = input_sst_id_li.to_vec();
   Ok(edit)
@@ -169,6 +170,8 @@ fn verify_open_domain(cfg: &LsmCfg, tables: &[SstMeta]) -> LsmResult<()> {
 pub(crate) async fn reserve_compaction_sst_floor<O: ObjStore>(
   obj: &O,
   shard_id: u64,
+  scope: &str,
+  epoch: Epoch,
   min_start: u64,
   batch_len: u64,
 ) -> LsmResult<u64> {
@@ -193,12 +196,16 @@ pub(crate) async fn reserve_compaction_sst_floor<O: ObjStore>(
         let bytes = <[u8; 8]>::try_from(raw.data.as_slice())
           .map_err(|_| FormatErr::InvalidBlock("compaction sst floor width".into()))?;
         let start = floor.max(u64::from_be_bytes(bytes)).max(1);
-        let next = start.saturating_add(batch_len.max(1));
+        let next = start
+          .checked_add(batch_len.max(1))
+          .ok_or_else(|| FormatErr::InvalidBlock("next_sst_id u64 overflow".into()))?;
         match obj
           .put(
             key,
             &next.to_be_bytes(),
-            PutCond::if_version(raw.meta.version).with_codec(CodecKind::Raw),
+            PutCond::if_version(raw.meta.version)
+              .with_fence(scope, epoch)
+              .with_codec(CodecKind::Raw),
           )
           .await
         {
@@ -248,9 +255,18 @@ pub(crate) async fn open_manifest<O: ObjStore>(obj: &O, cfg: &LsmCfg) -> LsmResu
   }
   let reserved_start = loaded.manifest.next_sst_id.max(1);
   if loaded.is_initial || loaded.manifest.epoch < cfg.epoch.0 {
-    let floor_start =
-      reserve_compaction_sst_floor(obj, cfg.shard_id, reserved_start, SST_ID_RESERVE_BATCH).await?;
-    loaded.manifest.next_sst_id = floor_start.saturating_add(SST_ID_RESERVE_BATCH);
+    let floor_start = reserve_compaction_sst_floor(
+      obj,
+      cfg.shard_id,
+      &cfg.scope,
+      cfg.epoch,
+      reserved_start,
+      SST_ID_RESERVE_BATCH,
+    )
+    .await?;
+    loaded.manifest.next_sst_id = floor_start
+      .checked_add(SST_ID_RESERVE_BATCH)
+      .ok_or_else(|| FormatErr::InvalidBlock("next_sst_id u64 overflow".into()))?;
     loaded.manifest.reserved_sst_floor = loaded.manifest.reserved_sst_floor.max(floor_start);
     persist_open_epoch_if_needed(obj, cfg, &mut loaded).await?;
     return Ok(OpenedManifest {
@@ -282,6 +298,8 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     let floor_start = reserve_compaction_sst_floor(
       &self.inner.obj,
       self.inner.cfg.shard_id,
+      &self.inner.cfg.scope,
+      self.inner.cfg.epoch,
       min_start,
       SST_ID_RESERVE_BATCH,
     )

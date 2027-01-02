@@ -16,6 +16,7 @@ use anydb_spi_cache::{
 };
 use anydb_spi_obj::{ObjKey, ObjStore, RangeSpec};
 use anydb_spi_type::ShardId;
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   engine::LsmEngine,
@@ -28,8 +29,10 @@ use crate::{
 pub(super) const DEFAULT_COALESCE_GAP_BYTES: u64 = 4 * 1024;
 /// Maximum byte span for a single coalesced `range_read` buffer on one reactor core.
 pub(super) const MAX_COALESCE_RANGE_BYTES: u32 = 1024 * 1024;
-/// Maximum consecutive SST data blocks inspected ahead on a cold coalesced read.
-pub(super) const COALESCE_LOOKAHEAD_BLOCKS: usize = 16;
+/// Default initial lookahead window (blocks) for large sequential coalesced reads.
+pub(super) const DEFAULT_COALESCE_LOOKAHEAD_BLOCKS: usize = 16;
+/// Maximum adaptive lookahead window (blocks) reached under sustained sequential hits.
+pub(super) const MAX_COALESCE_LOOKAHEAD_BLOCKS: usize = 32;
 
 /// One requested byte span tagged with its caller index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,10 +124,10 @@ fn block_key(shard: ShardId, sst_id: u64, handle: BlockHandle, kind: BlockKind) 
 fn validate_sliced_block(kind: BlockKind, bytes: &[u8]) -> LsmResult<()> {
   match kind {
     BlockKind::Filter => {
-      let _ = SstFilterRef::decode(bytes)?;
+      SstFilterRef::decode(bytes).map(|_| ())?;
     }
     BlockKind::Index => {
-      let _ = SstIndexRef::decode_checked(bytes)?;
+      SstIndexRef::decode_checked(bytes).map(|_| ())?;
     }
     BlockKind::Data | BlockKind::Meta => {}
   }
@@ -248,6 +251,7 @@ impl<O: ObjStore, C: BlockCache> CoalescedMetaLoader<'_, O, C> {
           "short SST coalesced metadata read",
         ));
       }
+      let raw_rc = Rc::new(raw);
       for slice in &range.slices {
         let Some(end) = slice.rel_off.checked_add(slice.len) else {
           return Err(cache_obj_err(
@@ -255,7 +259,7 @@ impl<O: ObjStore, C: BlockCache> CoalescedMetaLoader<'_, O, C> {
             "coalesced metadata slice overflow",
           ));
         };
-        let Some(bytes) = raw.get(slice.rel_off..end) else {
+        let Some(bytes) = raw_rc.get(slice.rel_off..end) else {
           return Err(cache_obj_err(
             &self.raw_err,
             "invalid coalesced metadata slice",
@@ -287,7 +291,11 @@ impl<O: ObjStore, C: BlockCache> CoalescedMetaLoader<'_, O, C> {
         }
         self.siblings.borrow_mut().insert(
           orig_idx,
-          BlockSlice::BypassPayload(CachePayload::Slice(Rc::<[u8]>::from(bytes))),
+          BlockSlice::SharedWindow {
+            buf: Rc::clone(&raw_rc),
+            start: slice.rel_off,
+            end,
+          },
         );
       }
     }
@@ -410,18 +418,23 @@ pub(super) async fn fetch_coalesced_meta<O: ObjStore, D, C: BlockCache>(
       if raw.len() != range.len as usize {
         return Err(LsmErr::Obj(Box::from("short SST coalesced metadata read")));
       }
+      let raw_rc = Rc::new(raw);
       for slice in &range.slices {
         let Some(end) = slice.rel_off.checked_add(slice.len) else {
           return Err(LsmErr::Obj(Box::from("coalesced metadata slice overflow")));
         };
-        let bytes = raw
+        let bytes = raw_rc
           .get(slice.rel_off..end)
           .ok_or_else(|| LsmErr::Obj(Box::from("invalid coalesced metadata slice")))?;
         let (orig_idx, _handle, kind) = oversize[slice.orig_idx];
         validate_sliced_block(kind, bytes)?;
         out.insert(
           orig_idx,
-          BlockSlice::BypassPayload(CachePayload::Slice(Rc::<[u8]>::from(bytes))),
+          BlockSlice::SharedWindow {
+            buf: Rc::clone(&raw_rc),
+            start: slice.rel_off,
+            end,
+          },
         );
       }
     }
@@ -430,10 +443,11 @@ pub(super) async fn fetch_coalesced_meta<O: ObjStore, D, C: BlockCache>(
   Ok(out)
 }
 
-pub(super) struct DataWindowReq {
+pub(super) struct DataWindowReq<'a, B> {
   pub(super) head_idx: usize,
   pub(super) lookahead: usize,
   pub(super) hint: CacheHint,
+  pub(super) buffered: &'a BTreeMap<usize, BlockSlice<B>>,
 }
 
 struct CoalescedDataWindowLoader<'a, O: ObjStore, C: BlockCache> {
@@ -446,6 +460,7 @@ struct CoalescedDataWindowLoader<'a, O: ObjStore, C: BlockCache> {
   head_idx: usize,
   end_idx: usize,
   hint: CacheHint,
+  buffered: &'a BTreeMap<usize, BlockSlice<C::Block>>,
   loaded: Cell<bool>,
   raw_err: RefCell<Option<LsmErr>>,
   siblings: RefCell<BTreeMap<usize, BlockSlice<C::Block>>>,
@@ -462,12 +477,21 @@ impl<O: ObjStore, C: BlockCache> CoalescedDataWindowLoader<'_, O, C> {
     if head_handle.len == 0 {
       return Err(cache_obj_err(&self.raw_err, "empty SST block fetch"));
     }
-    let mut misses: Vec<(usize, BlockHandle)> = Vec::with_capacity(self.end_idx - self.head_idx);
+    let window_cap = self.end_idx - self.head_idx;
+    let mut misses: Vec<(usize, BlockHandle)> = Vec::with_capacity(window_cap);
+    let mut seen_offs: HashSet<u64> = HashSet::with_capacity(window_cap);
+    seen_offs.insert(head_handle.off);
     misses.push((self.head_idx, head_handle));
     for idx in (self.head_idx + 1)..self.end_idx {
+      if self.buffered.contains_key(&idx) {
+        continue;
+      }
       let handle = self.blocks[idx].0;
       if handle.len == 0 {
         return Err(cache_obj_err(&self.raw_err, "empty SST block fetch"));
+      }
+      if !seen_offs.insert(handle.off) {
+        continue;
       }
       if handle.len <= MAX_BLOCK_BYTE {
         let key = block_key(self.shard, self.sst_id, handle, BlockKind::Data);
@@ -535,6 +559,7 @@ impl<O: ObjStore, C: BlockCache> CoalescedDataWindowLoader<'_, O, C> {
       ));
     }
 
+    let raw_rc = Rc::new(raw);
     let mut head_bytes: Option<&[u8]> = None;
     for slice in &target_range.slices {
       let Some(end) = slice.rel_off.checked_add(slice.len) else {
@@ -543,7 +568,7 @@ impl<O: ObjStore, C: BlockCache> CoalescedDataWindowLoader<'_, O, C> {
           "coalesced data slice overflow",
         ));
       };
-      let Some(bytes) = raw.get(slice.rel_off..end) else {
+      let Some(bytes) = raw_rc.get(slice.rel_off..end) else {
         return Err(cache_obj_err(&self.raw_err, "invalid coalesced data slice"));
       };
       let (block_idx, handle) = misses[slice.orig_idx];
@@ -570,9 +595,14 @@ impl<O: ObjStore, C: BlockCache> CoalescedDataWindowLoader<'_, O, C> {
           Err(_) => {}
         }
       }
+      // Share the single range_read buffer across siblings without a second per-block copy.
       self.siblings.borrow_mut().insert(
         block_idx,
-        BlockSlice::BypassPayload(CachePayload::Slice(Rc::<[u8]>::from(bytes))),
+        BlockSlice::SharedWindow {
+          buf: Rc::clone(&raw_rc),
+          start: slice.rel_off,
+          end,
+        },
       );
     }
     let Some(head_bytes) = head_bytes else {
@@ -602,19 +632,22 @@ pub(super) async fn fetch_coalesced_data_window<O: ObjStore, D, C: BlockCache>(
   obj_key: &ObjKey,
   sst_id: u64,
   blocks: &[(BlockHandle, Vec<u8>)],
-  req: DataWindowReq,
+  req: DataWindowReq<'_, C::Block>,
 ) -> LsmResult<BTreeMap<usize, BlockSlice<C::Block>>> {
   let DataWindowReq {
     head_idx,
     lookahead,
     hint,
+    buffered,
   } = req;
   let shard = ShardId::new(engine.inner.cfg.shard_id);
   let head_handle = blocks[head_idx].0;
   if head_handle.len == 0 {
     return Err(LsmErr::Obj(Box::from("empty SST block fetch")));
   }
-  let end_idx = head_idx.saturating_add(lookahead.max(1)).min(blocks.len());
+  let end_idx = head_idx
+    .saturating_add(lookahead.clamp(1, MAX_COALESCE_LOOKAHEAD_BLOCKS))
+    .min(blocks.len());
   let loader = CoalescedDataWindowLoader {
     obj: &engine.inner.obj,
     obj_key,
@@ -625,6 +658,7 @@ pub(super) async fn fetch_coalesced_data_window<O: ObjStore, D, C: BlockCache>(
     head_idx,
     end_idx,
     hint,
+    buffered,
     loaded: Cell::new(false),
     raw_err: RefCell::new(None),
     siblings: RefCell::new(BTreeMap::new()),

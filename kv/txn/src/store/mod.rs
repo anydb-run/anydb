@@ -39,7 +39,8 @@ pub use txn::LsmKvTxn;
 use util::{check_deadline, deadline_to_ns};
 
 const BATCH_CONCURRENCY: usize = 32;
-type MvccEntry = (HlcTs, Option<Vec<u8>>);
+const PENDING_CONFIRM_DRAIN_THRESHOLD: usize = 64;
+const MAX_PENDING_CONFIRM_Q: usize = 1024;
 type PendingConfirm = (usize, u64, HlcTs, Vec<u64>);
 
 use anydb_kv_lsm::LsmEngine;
@@ -408,6 +409,11 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     self.shared.lock_mgr.lock_primary(shard, key)
   }
 
+  /// Returns how many 2PC confirmation items are currently queued.
+  pub fn pending_confirm_cnt(&self) -> usize {
+    self.shared.pending_confirm_q.borrow().len()
+  }
+
   /// Counts persisted 2PC intents currently stored across all local shards.
   pub async fn durable_intent_cnt(&self) -> KvResult<usize> {
     let mut total = 0_usize;
@@ -465,27 +471,6 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C
       total.has_more = total.has_more || stats.has_more;
     }
     Ok(total)
-  }
-
-  async fn latest_version(&self, key: &[u8]) -> KvResult<Option<(HlcTs, Option<Vec<u8>>)>> {
-    let shard_idx = self.shard_for(key)?;
-    self
-      .resolve_and_point_read(shard_idx, key, HlcTs::new(u64::MAX, u32::MAX))
-      .await
-  }
-
-  pub(super) async fn latest_version_batch(
-    &self,
-    key_li: &[&[u8]],
-  ) -> KvResult<Vec<Option<MvccEntry>>> {
-    let mut out = Vec::with_capacity(key_li.len());
-    for chunk in key_li.chunks(BATCH_CONCURRENCY) {
-      let fut_li: Vec<_> = chunk.iter().map(|key| self.latest_version(key)).collect();
-      for res in join_all(fut_li).await {
-        out.push(res?);
-      }
-    }
-    Ok(out)
   }
 
   async fn get_versioned_at(&self, key: &[u8], read_ts: HlcTs) -> KvResult<Option<VersionedVal>> {
@@ -567,6 +552,8 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C
       next.push(0);
       let batch_cnt = u64::try_from(keys.len())
         .map_err(|_| KvErr::Internal(Box::from("delete_range key count overflow")))?;
+      // Re-verify the caller's start-shard fence before every page commit so mid-loop epoch bumps fail closed.
+      self.verify_range_auth(fence_li, start)?;
       let page_fence_li = self.page_fence_li(&keys)?;
       let mut txn = self.begin(deadline).await?;
       for key in keys {

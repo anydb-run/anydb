@@ -1,6 +1,6 @@
 //! Durable 2PC intent resolution helpers and per-core serialization gates for [`LsmKvStore`].
 
-use core::{cell::RefCell, mem::take};
+use core::cell::RefCell;
 use std::rc::Rc;
 
 use anydb_kv_lsm::{GatePermit, WriteGates};
@@ -11,14 +11,16 @@ use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
 use ihash::HashMap;
 
-use super::LsmKvStore;
+use super::{LsmKvStore, MAX_PENDING_CONFIRM_Q, PENDING_CONFIRM_DRAIN_THRESHOLD, PendingConfirm};
 use crate::{
   mvcc::{
-    decode_intent_key_slice, decode_mvcc_key_slice, decode_mvcc_val, encode_mvcc_key,
-    encode_user_end, encode_user_prefix, is_meta_key, next_raw_key,
+    MvccKeyBuf, decode_intent_key_slice, decode_mvcc_key_slice, decode_mvcc_val, is_meta_key,
+    next_raw_key,
   },
   participant::{IntentRecord, TxnDecision, TxnStatus, map_lsm_err, read_txn_raw},
-  participant_cleanup::{participant_confirm_shards_with_gate, read_txn_cleanup_floor},
+  participant_cleanup::{
+    ConfirmStatus, participant_confirm_shards_with_gate, read_txn_cleanup_floor,
+  },
   participant_codec::decode_intent_record_with_flag,
   participant_resolve::{
     UnlockGateReq, participant_abort_with_gate, participant_status, participant_unlock_with_gate,
@@ -93,18 +95,66 @@ impl KeyGateMgr {
   }
 }
 
+impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
+  pub(super) fn push_pending_confirm(&self, item: PendingConfirm) {
+    let (primary_shard, txn_id, start_ts, confirmed_shard_li) = item;
+    let mut q = self.shared.pending_confirm_q.borrow_mut();
+    if let Some((_, _, _, existing)) = q
+      .iter_mut()
+      .find(|(ps, id, ts, _)| *ps == primary_shard && *id == txn_id && *ts == start_ts)
+    {
+      for sid in confirmed_shard_li {
+        if !existing.contains(&sid) {
+          existing.push(sid);
+        }
+      }
+      return;
+    }
+    while q.len() >= MAX_PENDING_CONFIRM_Q {
+      q.pop_front();
+    }
+    q.push_back((primary_shard, txn_id, start_ts, confirmed_shard_li));
+  }
+}
+
 impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
+  pub(super) async fn maybe_drain_pending_confirms(&self) {
+    if self.shared.pending_confirm_q.borrow().len() >= PENDING_CONFIRM_DRAIN_THRESHOLD {
+      self.drain_pending_confirms().await;
+    }
+  }
+
   pub(super) async fn drain_pending_confirms(&self) {
-    let queued = take(&mut *self.shared.pending_confirm_q.borrow_mut());
-    for (primary_shard, txn_id, start_ts, confirmed_shard_li) in queued {
-      let _ = participant_confirm_shards_with_gate(
+    let batch_len = self.shared.pending_confirm_q.borrow().len();
+    if batch_len == 0 {
+      return;
+    }
+    let mut retry_li: Vec<PendingConfirm> = Vec::new();
+    for _ in 0..batch_len {
+      let Some(item) = self.shared.pending_confirm_q.borrow_mut().pop_front() else {
+        break;
+      };
+      let (primary_shard, txn_id, start_ts, confirmed_shard_li) = item;
+      match participant_confirm_shards_with_gate(
         &self.shared.shard_li[primary_shard],
         txn_id,
         start_ts,
         &confirmed_shard_li,
         &self.shared.key_gates,
       )
-      .await;
+      .await
+      {
+        Ok(
+          ConfirmStatus::AllConfirmed
+          | ConfirmStatus::AlreadyCleaned
+          | ConfirmStatus::PendingOthers { .. },
+        )
+        | Err(KvErr::KeyNotFound) => {}
+        Err(_err) => retry_li.push((primary_shard, txn_id, start_ts, confirmed_shard_li)),
+      }
+    }
+    for item in retry_li {
+      self.push_pending_confirm(item);
     }
   }
 
@@ -118,14 +168,18 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C
       return;
     }
     let sid = self.shared.shard_li[shard_idx].shard_id();
-    let _ = participant_confirm_shards_with_gate(
+    if participant_confirm_shards_with_gate(
       &self.shared.shard_li[primary_shard],
       intent.txn_id,
       intent.start_ts,
       &[sid],
       &self.shared.key_gates,
     )
-    .await;
+    .await
+    .is_err()
+    {
+      self.push_pending_confirm((primary_shard, intent.txn_id, intent.start_ts, vec![sid]));
+    }
   }
 
   async fn unlock_key(
@@ -288,12 +342,18 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C
     read_ts: HlcTs,
   ) -> KvResult<Option<(HlcTs, Option<Vec<u8>>)>> {
     let shard = &self.shared.shard_li[shard_idx];
-    let start = encode_user_prefix(key);
-    let end = encode_user_end(key);
-    let seek_ts = encode_mvcc_key(key, read_ts);
-    let mut cursor = start.clone();
+    let start = MvccKeyBuf::user_prefix(key);
+    let end = MvccKeyBuf::user_end(key);
+    let seek_ts = MvccKeyBuf::mvcc_key(key, read_ts);
+    let mut cursor_buf: Option<Vec<u8>> = None;
+    let mut use_seek = false;
     loop {
-      let rows = cold_stack(shard.scan(&cursor, &end, false, 2))
+      let cur = match cursor_buf.as_deref() {
+        Some(raw) => raw,
+        None if use_seek => seek_ts.as_slice(),
+        None => start.as_slice(),
+      };
+      let rows = cold_stack(shard.scan(cur, end.as_slice(), false, 2))
         .await
         .map_err(map_lsm_err)?;
       let row_cnt = rows.len();
@@ -335,14 +395,16 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C
           return Ok(Some((ver_ts, val)));
         }
         // Snapshot `read_ts` precedes newer committed versions; seek directly to `read_ts`.
-        if shard.key_domain().cmp_keys(&cursor, &seek_ts).is_lt() {
-          cursor.clone_from(&seek_ts);
+        if shard.key_domain().cmp_keys(cur, seek_ts.as_slice()).is_lt() {
+          cursor_buf = None;
+          use_seek = true;
           seek_retry = true;
           break;
         }
       }
       if resolve_retry {
-        cursor.clone_from(&start);
+        cursor_buf = None;
+        use_seek = false;
         continue;
       }
       if seek_retry {
@@ -354,10 +416,10 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C
       let Some(next) = next_raw_key(last_raw) else {
         return Ok(None);
       };
-      if !shard.key_domain().cmp_keys(&next, &end).is_lt() {
+      if !shard.key_domain().cmp_keys(&next, end.as_slice()).is_lt() {
         return Ok(None);
       }
-      cursor = next;
+      cursor_buf = Some(next);
     }
   }
 }

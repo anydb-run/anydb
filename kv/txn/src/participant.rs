@@ -4,17 +4,12 @@ use anydb_kv_format::{BlockBuilder, EntryKind, FormatErr, WalOp, WalRecord};
 use anydb_kv_lsm::{LsmEngine, LsmErr};
 use anydb_spi_kv::{KeyVersion, KvErr, KvResult, WriteCond, WriteOp};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
-use hio_exec::cold_stack;
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcClock, HlcErr, HlcTs, WallClock};
 use icode::varint::varint_len;
-use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  mvcc::{
-    MVCC_TRAILER_LEN, decode_intent_key_slice, encode_intent_key, encode_txn_key,
-    encode_txn_track_key, encode_user_end, encode_user_prefix,
-  },
+  mvcc::{MVCC_TRAILER_LEN, encode_intent_key, encode_txn_key, encode_txn_track_key},
   participant_cleanup::read_txn_cleanup_floor,
   participant_codec::{
     TxnTrackRecord, decode_intent_record_with_flag, decode_txn_record, encode_intent_from_write_op,
@@ -296,207 +291,6 @@ pub async fn check_intent_for_read<O: ObjStore, D: FsExtDriver>(
   Ok(IntentReadAction::Resolve(intent))
 }
 
-const INTENT_SCAN_PAGE_MIN: usize = 16;
-const INTENT_SCAN_PAGE_MAX: usize = 256;
-
-type IntentEntry = (Vec<u8>, IntentRecord);
-type TxnPkKey = (u64, u64, u32);
-type PrimaryKeyCache = HashMap<TxnPkKey, Vec<u8>>;
-
-/// Scans at most `limit` active durable intents in `[start_key, end_key)` in scan order,
-/// returning `(items, has_more)`.
-pub async fn scan_intents_page<O: ObjStore, D: FsExtDriver>(
-  engine: &LsmEngine<O, D>,
-  start_key: &[u8],
-  end_key: &[u8],
-  reverse: bool,
-  limit: usize,
-) -> KvResult<(Vec<IntentEntry>, bool)> {
-  check_mvcc_domain(engine.key_domain())?;
-  if !end_key.is_empty() && start_key > end_key {
-    return Err(KvErr::InvalidRange);
-  }
-  if limit == 0 || (!end_key.is_empty() && start_key == end_key) {
-    return Ok((Vec::new(), false));
-  }
-  let mut cur_start = if start_key.is_empty() {
-    Vec::new()
-  } else {
-    encode_user_prefix(start_key)
-  };
-  let mut cur_end = if end_key.is_empty() {
-    Vec::new()
-  } else {
-    encode_user_prefix(end_key)
-  };
-  let mut out = Vec::with_capacity(limit.min(INTENT_SCAN_PAGE_MAX));
-  let mut pk_cache: PrimaryKeyCache = HashMap::new();
-  loop {
-    let fetch_lim = limit
-      .saturating_sub(out.len())
-      .saturating_add(1)
-      .clamp(INTENT_SCAN_PAGE_MIN, INTENT_SCAN_PAGE_MAX);
-    let rows = cold_stack(engine.scan(&cur_start, &cur_end, reverse, fetch_lim))
-      .await
-      .map_err(map_lsm_err)?;
-    let row_cnt = rows.len();
-    if row_cnt == 0 {
-      return Ok((out, false));
-    }
-    let mut last_raw_key = Vec::new();
-    for (raw_k, raw_v) in rows {
-      last_raw_key = raw_k;
-      let Some(user_slice) = decode_intent_key_slice(&last_raw_key) else {
-        continue;
-      };
-      if user_slice < start_key || (!end_key.is_empty() && user_slice >= end_key) {
-        continue;
-      }
-      if out.len() >= limit {
-        return Ok((out, true));
-      }
-      let user_k = user_slice.to_vec();
-      let (mut rec, pk_in_txn) = decode_intent_record_with_flag(&raw_v)?;
-      if pk_in_txn && rec.primary_key.is_empty() {
-        let cache_k = (rec.txn_id, rec.start_ts.physical_ms, rec.start_ts.logical);
-        if let Some(pk) = pk_cache.get(&cache_k) {
-          rec.primary_key.clone_from(pk);
-        } else if let Some(txn) = read_txn_raw(engine, rec.start_ts, rec.txn_id).await? {
-          pk_cache.insert(cache_k, txn.primary_key.clone());
-          rec.primary_key = txn.primary_key;
-        }
-      }
-      out.push((user_k, rec));
-    }
-    if row_cnt < fetch_lim {
-      return Ok((out, false));
-    }
-    if reverse {
-      if !engine
-        .key_domain()
-        .cmp_keys(&last_raw_key, &cur_start)
-        .is_gt()
-      {
-        return Ok((out, false));
-      }
-      cur_end = last_raw_key;
-    } else {
-      // An intent is always the first trailer for its user key.
-      let domain = engine.key_domain();
-      cur_start = encode_user_end(domain.split_key(&last_raw_key));
-      if !cur_end.is_empty() && !domain.cmp_keys(&cur_start, &cur_end).is_lt() {
-        return Ok((out, false));
-      }
-    }
-  }
-}
-
-/// Narrows `[start_key, end_key)` to cover up to a full page bounded by `boundary_key`.
-pub fn bound_intent_window(
-  start_key: &[u8],
-  end_key: &[u8],
-  boundary_key: Option<&[u8]>,
-  reverse: bool,
-) -> (Vec<u8>, Vec<u8>) {
-  let Some(bound_k) = boundary_key else {
-    return (start_key.to_vec(), end_key.to_vec());
-  };
-  if reverse {
-    let bounded_start = if bound_k > start_key {
-      bound_k
-    } else {
-      start_key
-    };
-    (bounded_start.to_vec(), end_key.to_vec())
-  } else {
-    let mut next = bound_k.to_vec();
-    next.push(0);
-    let bounded_end = if end_key.is_empty() || next.as_slice() < end_key {
-      next
-    } else {
-      end_key.to_vec()
-    };
-    (start_key.to_vec(), bounded_end)
-  }
-}
-
-/// Finds the first active intent in `[start_key, end_key)` with `intent.start_ts <= read_ts`
-/// along scan direction `reverse`, scanning bounded pages rather than loading the full range.
-pub async fn find_blocking_intent_in_window<O: ObjStore, D: FsExtDriver>(
-  engine: &LsmEngine<O, D>,
-  start_key: &[u8],
-  end_key: &[u8],
-  read_ts: HlcTs,
-  reverse: bool,
-  page_hint: usize,
-) -> KvResult<Option<(Vec<u8>, IntentRecord)>> {
-  if !end_key.is_empty() && start_key >= end_key {
-    return Ok(None);
-  }
-  let mut cur_start = start_key.to_vec();
-  let mut cur_end = end_key.to_vec();
-  let mut page_lim = page_hint.clamp(1, INTENT_SCAN_PAGE_MAX);
-  loop {
-    let (items, has_more) =
-      scan_intents_page(engine, &cur_start, &cur_end, reverse, page_lim).await?;
-    for (user_k, intent) in &items {
-      if intent.start_ts <= read_ts {
-        return Ok(Some((user_k.clone(), intent.clone())));
-      }
-    }
-    if !has_more {
-      return Ok(None);
-    }
-    let Some((last_k, _)) = items.last() else {
-      return Ok(None);
-    };
-    if reverse {
-      cur_end = last_k.clone();
-    } else {
-      let mut next = last_k.clone();
-      next.push(0);
-      cur_start = next;
-    }
-    if !cur_end.is_empty() && cur_start >= cur_end {
-      return Ok(None);
-    }
-    page_lim = page_lim
-      .saturating_mul(2)
-      .clamp(INTENT_SCAN_PAGE_MIN, INTENT_SCAN_PAGE_MAX);
-  }
-}
-
-/// Scans all active durable intents falling inside user range `[start_key, end_key)`.
-pub async fn scan_intents_in_range<O: ObjStore, D: FsExtDriver>(
-  engine: &LsmEngine<O, D>,
-  start_key: &[u8],
-  end_key: &[u8],
-) -> KvResult<Vec<(Vec<u8>, IntentRecord)>> {
-  if !end_key.is_empty() && start_key >= end_key {
-    return Ok(Vec::new());
-  }
-  let mut cur_start = start_key.to_vec();
-  let mut out = Vec::new();
-  loop {
-    let (page, has_more) =
-      scan_intents_page(engine, &cur_start, end_key, false, INTENT_SCAN_PAGE_MAX).await?;
-    let last_key = page.last().map(|(k, _)| k.clone());
-    out.extend(page);
-    if !has_more {
-      break;
-    }
-    let Some(mut next) = last_key else {
-      break;
-    };
-    next.push(0);
-    if !end_key.is_empty() && next.as_slice() >= end_key {
-      break;
-    }
-    cur_start = next;
-  }
-  Ok(out)
-}
-
 /// Atomically prewrites intents, primary key refs, and `Pending` txn record under an explicit [`KeyGateMgr`].
 ///
 /// Idempotent across retries and restarts; merges `req.start_ts` into `clock` and returns a
@@ -511,7 +305,7 @@ pub async fn participant_prepare_with_gate<
   req: PrepareReq,
   gate: &KeyGateMgr,
 ) -> KvResult<HlcTs> {
-  participant_prepare_inner(engine, clock, gate, req, None, |_| Ok(())).await
+  participant_prepare_inner(engine, clock, gate, req, None, |_| Ok(()), |_, _| {}).await
 }
 
 /// Atomically prewrites intents and primary participant tracking under an explicit [`KeyGateMgr`].
@@ -526,9 +320,43 @@ pub async fn participant_prepare_tracked_with_gate<
   participant_shard_li: &[u64],
   gate: &KeyGateMgr,
 ) -> KvResult<HlcTs> {
-  participant_prepare_inner(engine, clock, gate, req, Some(participant_shard_li), |_| {
-    Ok(())
-  })
+  participant_prepare_inner(
+    engine,
+    clock,
+    gate,
+    req,
+    Some(participant_shard_li),
+    |_| Ok(()),
+    |_, _| {},
+  )
+  .await
+}
+
+/// Atomically prewrites intents and primary participant tracking, invoking `on_latest`
+/// under lock with the single-pass latest committed entry for each prepared key.
+pub(crate) async fn participant_prepare_tracked_with_observer<O, D, W, M>(
+  engine: &LsmEngine<O, D>,
+  clock: &HlcClock<W>,
+  req: PrepareReq,
+  participant_shard_li: &[u64],
+  gate: &KeyGateMgr,
+  on_latest: M,
+) -> KvResult<HlcTs>
+where
+  O: ObjStore + ObjStreamStore,
+  D: FsExtDriver,
+  W: WallClock,
+  M: FnMut(&PrepareItem, Option<&LatestMvccEntry>),
+{
+  participant_prepare_inner(
+    engine,
+    clock,
+    gate,
+    req,
+    Some(participant_shard_li),
+    |_| Ok(()),
+    on_latest,
+  )
   .await
 }
 
@@ -554,23 +382,26 @@ where
     req,
     Some(participant_shard_li),
     pre_write_check,
+    |_, _| {},
   )
   .await
 }
 
-async fn participant_prepare_inner<O, D, W, F>(
+async fn participant_prepare_inner<O, D, W, F, M>(
   engine: &LsmEngine<O, D>,
   clock: &HlcClock<W>,
   gate: &KeyGateMgr,
   mut req: PrepareReq,
   participant_shard_li: Option<&[u64]>,
   mut pre_write_check: F,
+  mut on_latest: M,
 ) -> KvResult<HlcTs>
 where
   O: ObjStore + ObjStreamStore,
   D: FsExtDriver,
   W: WallClock,
   F: FnMut(&[PrepareItem]) -> KvResult<()>,
+  M: FnMut(&PrepareItem, Option<&LatestMvccEntry>),
 {
   check_mvcc_domain(engine.key_domain())?;
   if req.item_li.is_empty() || req.primary_key.is_empty() {
@@ -662,6 +493,7 @@ where
       return Err(KvErr::Conflict);
     }
     check_write_cond(item.cond, latest.as_ref())?;
+    on_latest(item, latest.as_ref());
 
     wal_op_li.push(WalOp::put(
       encode_intent_key(&item.key),

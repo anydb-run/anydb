@@ -30,6 +30,78 @@ pub const TXN_FLOOR_KEY: [u8; 23] = [
 
 const TS_TRAILER_LEN: usize = 12;
 const TXN_KEY_LEN: usize = 2 + 8 + 4 + 8 + 1;
+const STACK_MVCC_KEY_CAP: usize = 64;
+
+/// Stack-buffered MVCC key builder avoiding heap allocation for user keys up to 51 bytes.
+pub enum MvccKeyBuf {
+  /// Inline fixed-size stack storage (`user_key.len() + MVCC_TRAILER_LEN <= 64`).
+  Stack {
+    /// Active byte length within `buf`.
+    len: usize,
+    /// Inline buffer holding `user_key || trailer`.
+    buf: [u8; STACK_MVCC_KEY_CAP],
+  },
+  /// Heap fallback for user keys exceeding the stack buffer.
+  Heap(Vec<u8>),
+}
+
+impl MvccKeyBuf {
+  fn with_trailer(user_key: &[u8], trailer_fill: u8) -> Self {
+    let total = user_key.len() + MVCC_TRAILER_LEN;
+    if total <= STACK_MVCC_KEY_CAP {
+      let mut buf = [trailer_fill; STACK_MVCC_KEY_CAP];
+      buf[..user_key.len()].copy_from_slice(user_key);
+      Self::Stack { len: total, buf }
+    } else {
+      let mut out = Vec::with_capacity(total);
+      out.extend_from_slice(user_key);
+      out.resize(total, trailer_fill);
+      Self::Heap(out)
+    }
+  }
+
+  /// Builds the inclusive lower bound (`user_key || [0x00; 13]`) covering intents and versions.
+  #[must_use]
+  pub fn user_prefix(user_key: &[u8]) -> Self {
+    Self::with_trailer(user_key, 0x00)
+  }
+
+  /// Builds the exclusive upper bound (`user_key || [0xFF; 13]`) covering all versions.
+  #[must_use]
+  pub fn user_end(user_key: &[u8]) -> Self {
+    Self::with_trailer(user_key, 0xFF)
+  }
+
+  /// Builds a data key `(user_key, ts)` in place using stack storage when possible.
+  #[must_use]
+  pub fn mvcc_key(user_key: &[u8], ts: HlcTs) -> Self {
+    let mut key = Self::with_trailer(user_key, 0x00);
+    key.set_mvcc_ts(ts);
+    key
+  }
+
+  /// Rewrites the trailing 13-byte MVCC timestamp and `MVCC_KIND_DATA` tag in place.
+  pub fn set_mvcc_ts(&mut self, ts: HlcTs) {
+    let bytes = match self {
+      Self::Stack { len, buf } => &mut buf[..*len],
+      Self::Heap(vec) => vec.as_mut_slice(),
+    };
+    let ts_off = bytes.len() - MVCC_TRAILER_LEN;
+    bytes[ts_off..ts_off + 8].copy_from_slice(&(!ts.physical_ms).to_be_bytes());
+    bytes[ts_off + 8..ts_off + 12].copy_from_slice(&(!ts.logical).to_be_bytes());
+    bytes[ts_off + 12] = MVCC_KIND_DATA;
+  }
+
+  /// Borrows the encoded key bytes.
+  #[inline]
+  #[must_use]
+  pub fn as_slice(&self) -> &[u8] {
+    match self {
+      Self::Stack { len, buf } => &buf[..*len],
+      Self::Heap(vec) => vec.as_slice(),
+    }
+  }
+}
 
 const VAL_TAG_DELETE: u8 = 0;
 const VAL_TAG_PUT: u8 = 1;
@@ -287,10 +359,11 @@ pub fn decode_mvcc_val_with_source(raw: &[u8]) -> Option<DecodedMvccVal<'_>> {
   match tag {
     VAL_TAG_DELETE if head.is_empty() => Some((None, 0)),
     VAL_TAG_PUT => Some((Some(head), 0)),
-    VAL_TAG_DELETE_SOURCED if head.len() == 1 => Some((None, head[0])),
+    // Sourced variants require a non-zero source tag; `src == 0` must use unsourced canonical tags.
+    VAL_TAG_DELETE_SOURCED if head.len() == 1 && head[0] != 0 => Some((None, head[0])),
     VAL_TAG_PUT_SOURCED => {
       let (&src, payload) = head.split_last()?;
-      Some((Some(payload), src))
+      (src != 0).then_some((Some(payload), src))
     }
     _ => None,
   }

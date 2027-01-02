@@ -19,7 +19,7 @@ pub use cdc::{
 };
 pub use mvcc::{
   MVCC_KIND_DATA, MVCC_KIND_INTENT, MVCC_KIND_TXN, MVCC_KIND_TXN_FLOOR, MVCC_KIND_TXN_TRACK,
-  MVCC_TRAILER_LEN, TXN_FLOOR_KEY, TXN_KEY_PREFIX, TXN_TRACK_PREFIX, decode_intent_key,
+  MVCC_TRAILER_LEN, MvccKeyBuf, TXN_FLOOR_KEY, TXN_KEY_PREFIX, TXN_TRACK_PREFIX, decode_intent_key,
   decode_mvcc_key, decode_mvcc_ts_only, decode_mvcc_val, decode_mvcc_val_with_source,
   decode_txn_key, decode_txn_track_key, encode_intent_key, encode_mvcc_key, encode_mvcc_put_owned,
   encode_mvcc_val, encode_mvcc_val_owned, encode_mvcc_val_with_source, encode_txn_key,
@@ -27,9 +27,8 @@ pub use mvcc::{
 };
 pub use participant::{
   IntentOp, IntentReadAction, IntentRecord, PrepareItem, PrepareReq, TxnDecision, TxnRecord,
-  TxnStatus, bound_intent_window, check_intent_for_read, find_blocking_intent_in_window,
-  participant_prepare_tracked_with_gate, participant_prepare_tracked_with_guard,
-  participant_prepare_with_gate, scan_intents_in_range, scan_intents_page,
+  TxnStatus, check_intent_for_read, participant_prepare_tracked_with_gate,
+  participant_prepare_tracked_with_guard, participant_prepare_with_gate,
 };
 pub use participant_cleanup::{
   ConfirmStatus, TxnCleanupSafePoint, TxnCleanupStats, participant_cleanup_floor,
@@ -40,6 +39,9 @@ pub use participant_codec::{
   TxnCleanupFloor, TxnTrackRecord, decode_intent_record, decode_txn_cleanup_floor,
   decode_txn_record, decode_txn_track, encode_intent_record, encode_txn_cleanup_floor,
   encode_txn_record, encode_txn_track,
+};
+pub use participant_read::{
+  bound_intent_window, find_blocking_intent_in_window, scan_intents_in_range, scan_intents_page,
 };
 pub use participant_resolve::{
   UnlockGateReq, participant_abort_with_gate, participant_commit_with_gate,

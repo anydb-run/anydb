@@ -19,7 +19,8 @@ use hio_exec::try_now_ns;
 use super::{
   DecodedEntry, MAX_PREFETCH_BLOCKS, ScanOpts, StepResult,
   coalesce::{
-    COALESCE_LOOKAHEAD_BLOCKS, DataWindowReq, fetch_coalesced_data_window, fetch_coalesced_meta,
+    DEFAULT_COALESCE_LOOKAHEAD_BLOCKS, DataWindowReq, MAX_COALESCE_LOOKAHEAD_BLOCKS,
+    fetch_coalesced_data_window, fetch_coalesced_meta,
   },
 };
 use crate::{
@@ -50,9 +51,45 @@ struct SstStreamingState<C: BlockCache> {
   ready_slots: ReadySlots<C>,
   in_flight_cnt: usize,
   coalesced_buf: BTreeMap<usize, BlockSlice<C::Block>>,
+  coalesce_lookahead: usize,
   cur_block: Option<(DataBlock, Vec<u8>, usize)>,
   cur_entries: Vec<DecodedEntry>,
   cur_pos: usize,
+}
+
+#[inline]
+const fn initial_coalesce_lookahead(limit: usize) -> usize {
+  if limit <= 1 {
+    1
+  } else if limit <= 4 {
+    4
+  } else if limit <= 8 {
+    8
+  } else if limit < DEFAULT_COALESCE_LOOKAHEAD_BLOCKS {
+    limit
+  } else {
+    DEFAULT_COALESCE_LOOKAHEAD_BLOCKS
+  }
+}
+
+#[inline]
+const fn next_coalesce_lookahead(cur: usize, limit: usize) -> usize {
+  let stepped = match cur {
+    0 | 1 => 4,
+    2..=4 => 8,
+    5..=8 => 16,
+    _ => MAX_COALESCE_LOOKAHEAD_BLOCKS,
+  };
+  let cap = if limit < MAX_COALESCE_LOOKAHEAD_BLOCKS {
+    limit
+  } else {
+    MAX_COALESCE_LOOKAHEAD_BLOCKS
+  };
+  if stepped > cap {
+    if cap == 0 { 1 } else { cap }
+  } else {
+    stepped
+  }
 }
 
 enum SstCursorState<C: BlockCache> {
@@ -215,6 +252,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
       ready_slots: array::from_fn(|_| None),
       in_flight_cnt: 0,
       coalesced_buf: BTreeMap::new(),
+      coalesce_lookahead: initial_coalesce_lookahead(self.opts.limit),
       cur_block: None,
       cur_entries: Vec::new(),
       cur_pos: 0,
@@ -231,7 +269,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
       st.next_decode_idx += 1;
       return Ok(blk);
     }
-    let lookahead = self.opts.limit.clamp(1, COALESCE_LOOKAHEAD_BLOCKS);
+    let lookahead = st.coalesce_lookahead.clamp(1, self.opts.limit.max(1));
     let mut fetched = fetch_coalesced_data_window(
       self.engine,
       obj_key,
@@ -241,6 +279,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
         head_idx: cur_idx,
         lookahead,
         hint: self.opts.data_cache_hint,
+        buffered: &st.coalesced_buf,
       },
     )
     .await?;
@@ -248,6 +287,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
       .remove(&cur_idx)
       .ok_or_else(|| LsmErr::Obj(Box::from("missing head SST coalesced block")))?;
     st.coalesced_buf.extend(fetched);
+    st.coalesce_lookahead = next_coalesce_lookahead(lookahead, self.opts.limit);
     st.next_decode_idx += 1;
     Ok(head)
   }

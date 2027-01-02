@@ -107,7 +107,13 @@ async fn st1_15_shard_backup_span_li_covers_all_held_shards_in_order() -> TestRe
     let _ = engine.flush().await?;
   }
 
-  let span_li = mgr.backup_span_li(300).await?;
+  // Unix wall-clock milliseconds (1.77e12) must not be compared against monotonic lease.expire_ms (~1080).
+  const WALL_NOW_MS: u64 = 1_770_000_000_000;
+  let single_span = mgr.backup_span_meta(shard_a, WALL_NOW_MS).await?;
+  assert_eq!(single_span.shard_id, shard_a.0);
+  assert_eq!(single_span.created_wall_ms, WALL_NOW_MS);
+
+  let span_li = mgr.backup_span_li(WALL_NOW_MS).await?;
   assert_eq!(
     span_li.iter().map(|span| span.shard_id).collect::<Vec<_>>(),
     vec![3, 7]
@@ -118,11 +124,12 @@ async fn st1_15_shard_backup_span_li_covers_all_held_shards_in_order() -> TestRe
     assert_eq!(span.wal_flushed_seq, 1);
     assert_eq!(span.wal_retained_min_seq, 1);
     assert_eq!(span.wal_replay_start_seq, 2);
+    assert_eq!(span.created_wall_ms, WALL_NOW_MS);
   }
 
   // A missing shard rejects the whole snapshot instead of returning a partial view.
   let err = mgr
-    .backup_span_meta(ShardId(99), 300)
+    .backup_span_meta(ShardId(99), WALL_NOW_MS)
     .await
     .err()
     .ok_or("absent shard must fail closed")?;
@@ -130,16 +137,16 @@ async fn st1_15_shard_backup_span_li_covers_all_held_shards_in_order() -> TestRe
 
   // A drained shard is removed from the live backup set.
   mgr.drain_shard(shard_a).await?;
-  let after = mgr.backup_span_li(300).await?;
+  let after = mgr.backup_span_li(WALL_NOW_MS).await?;
   assert_eq!(
     after.iter().map(|span| span.shard_id).collect::<Vec<_>>(),
     vec![3]
   );
 
-  // An expired lease rejects the whole snapshot.
+  // An expired monotonic lease rejects the whole snapshot even with a smaller wall clock argument.
   clock_ms.set(grant_b.expire_ms.0 + 1);
   let err = mgr
-    .backup_span_li(clock_ms.get())
+    .backup_span_li(50)
     .await
     .err()
     .ok_or("expired lease must fail closed")?;

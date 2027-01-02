@@ -383,7 +383,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     shard_id: ShardId,
     now_wall_ms: u64,
   ) -> ShardResult<ShardBackupSpanMeta> {
-    let engine = self.engine(shard_id, now_wall_ms)?;
+    let engine = self.engine_live(shard_id)?;
     Ok(engine.backup_span_meta(now_wall_ms).await?)
   }
 
@@ -395,7 +395,7 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
     let lease_li = self.held_shard_li();
     let mut span_li = Vec::with_capacity(lease_li.len());
     for lease in lease_li {
-      let engine = self.engine(lease.shard_id, now_wall_ms)?;
+      let engine = self.engine_live(lease.shard_id)?;
       span_li.push(engine.backup_span_meta(now_wall_ms).await?);
     }
     span_li.sort_by_key(|span| span.shard_id);

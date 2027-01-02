@@ -3,7 +3,7 @@
 use core::{cell::RefCell, fmt};
 use std::{collections::BTreeSet, rc::Rc};
 
-use anydb_kv_format::{FormatErr, ShardBackupSpanMeta, WalRecord, decode_wal_stream};
+use anydb_kv_format::{FormatErr, ShardBackupSpanMeta, WalRecord, decode_wal_stream, join_bounded};
 use anydb_spi_cache::BlockCache;
 use anydb_spi_obj::{
   DeleteCond, ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore, ObjStreamStore,
@@ -25,6 +25,8 @@ pub const DEFAULT_WAL_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum full scans before returning uncached results under concurrent WAL mutations.
 const SEALED_WAL_SCAN_RETRY_LIMIT: usize = 3;
+/// Bounded concurrency for streaming WAL segment deletion during truncation.
+const WAL_DELETE_CONCURRENCY: usize = 16;
 
 #[derive(Clone)]
 pub(crate) struct CachedWalSeg {
@@ -272,15 +274,23 @@ pub struct WalWindowMeta {
 }
 
 fn validate_wal_seq_range(expected_start: u64, rec_li: &[WalRecord]) -> LsmResult<()> {
+  if rec_li.is_empty() {
+    return Err(LsmErr::Format(FormatErr::Truncated));
+  }
   let mut expected = expected_start;
+  let mut prev_seq: Option<u64> = None;
   for rec in rec_li {
-    if rec.seq != expected {
+    if rec.seq != expected || prev_seq.is_some_and(|prev| rec.seq <= prev) {
       return Err(LsmErr::WalSequence {
         expected,
         actual: rec.seq,
       });
     }
-    expected = expected.saturating_add(1);
+    WalRecord::validate_ops(rec.op_li())?;
+    prev_seq = Some(rec.seq);
+    expected = expected
+      .checked_add(1)
+      .ok_or(LsmErr::Format(FormatErr::WalTooLarge))?;
   }
   Ok(())
 }
@@ -356,57 +366,77 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
 
     let prefix = wal_prefix(self.inner.cfg.shard_id);
     let mut start_after = None;
-    let mut candidate_li = Vec::new();
-    let mut next_after_wm: Option<u64> = None;
-    'list: loop {
+    let mut carry: Option<(u64, ObjKey)> = None;
+    let mut deleted_cnt = 0_u64;
+
+    loop {
       let req = ListPageReq {
         prefix: prefix.clone().into_boxed_str(),
-        start_after,
+        start_after: start_after.take(),
         limit: WAL_LIST_PAGE_SIZE,
       };
       let page = checked_list_page(&self.inner.obj, &req).await?;
+      let mut page_items: Vec<(u64, ObjKey)> = Vec::with_capacity(WAL_LIST_PAGE_SIZE + 1);
+      if let Some(prev) = carry.take() {
+        page_items.push(prev);
+      }
+      let mut next_after_wm: Option<u64> = None;
       for meta in page.item_li {
         let first_seq = parse_wal_seq(&prefix, meta.key.as_str())?;
         if first_seq >= wm {
           next_after_wm = Some(first_seq);
-          break 'list;
+          break;
         }
-        candidate_li.push((first_seq, meta.key));
+        page_items.push((first_seq, meta.key));
       }
-      match page.next_cursor {
-        Some(next) => start_after = Some(next),
-        None => break,
+      let done = next_after_wm.is_some() || page.next_cursor.is_none();
+      if !done {
+        carry = page_items.pop();
+        start_after = page.next_cursor;
       }
-    }
 
-    let mut deleted_cnt = 0_u64;
-    for (idx, (first_seq, key)) in candidate_li.iter().enumerate() {
-      let next_first = candidate_li.get(idx + 1).map(|&(s, _)| s).or(next_after_wm);
-      let fully_below_wm = if next_first.is_some_and(|n| n <= wm) {
-        // Adjacent segment invariant: all records in [first_seq, next_first) precede wm.
-        true
-      } else {
-        self
-          .segment_last_seq(*first_seq, key)
-          .await?
-          .is_some_and(|last| last < wm)
-      };
-      let del_cond = DeleteCond::fence(self.inner.cfg.scope.clone(), self.inner.cfg.epoch);
-      if fully_below_wm
-        && self
-          .inner
-          .obj
-          .delete(key, del_cond)
-          .await
-          .map_err(map_obj_err)?
-      {
-        deleted_cnt = deleted_cnt.saturating_add(1);
-        let mut st = self.inner.state.borrow_mut();
-        st.wal_seg_cache.remove(self.inner.cfg.shard_id, *first_seq);
-        st.wal_write_gen = st.wal_write_gen.saturating_add(1);
-        if st.sealed_wal_index.remove(first_seq).is_some() {
-          st.sealed_wal_snapshot = None;
+      if !page_items.is_empty() {
+        let mut ready_to_delete: Vec<(u64, ObjKey)> = Vec::with_capacity(page_items.len());
+        for (idx, (first_seq, key)) in page_items.iter().enumerate() {
+          let next_first = page_items.get(idx + 1).map(|&(s, _)| s).or(next_after_wm);
+          let fully_below_wm = if next_first.is_some_and(|n| n <= wm) {
+            // Adjacent segment invariant: all records in [first_seq, next_first) precede wm.
+            true
+          } else {
+            self
+              .segment_last_seq(*first_seq, key)
+              .await?
+              .is_some_and(|last| last < wm)
+          };
+          if fully_below_wm {
+            ready_to_delete.push((*first_seq, key.clone()));
+          }
         }
+        if !ready_to_delete.is_empty() {
+          let scope = &self.inner.cfg.scope;
+          let epoch = self.inner.cfg.epoch;
+          let obj = &self.inner.obj;
+          let outcomes = join_bounded(&ready_to_delete, WAL_DELETE_CONCURRENCY, |(_, key)| {
+            let cond = DeleteCond::fence(scope.clone(), epoch);
+            async move { obj.delete(key, cond).await.map_err(map_obj_err) }
+          })
+          .await?;
+          let mut st = self.inner.state.borrow_mut();
+          for ((first_seq, _), deleted) in ready_to_delete.iter().zip(outcomes) {
+            if deleted {
+              deleted_cnt = deleted_cnt.saturating_add(1);
+              st.wal_seg_cache.remove(self.inner.cfg.shard_id, *first_seq);
+              st.wal_write_gen = st.wal_write_gen.saturating_add(1);
+              if st.sealed_wal_index.remove(first_seq).is_some() {
+                st.sealed_wal_snapshot = None;
+              }
+            }
+          }
+        }
+      }
+
+      if done {
+        break;
       }
     }
     Ok(deleted_cnt)
@@ -426,6 +456,7 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
     if recovered.truncated_tail || recovered.record_li.is_empty() {
       return Err(LsmErr::Format(FormatErr::Truncated));
     }
+    validate_wal_seq_range(first_seq, &recovered.record_li)?;
     let last_seq = recovered.record_li.last().map_or(first_seq, |r| r.seq);
     Ok(Some(last_seq))
   }
@@ -655,6 +686,8 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
     if recovered.truncated_tail || recovered.record_li.is_empty() {
       return Err(LsmErr::Format(FormatErr::Truncated));
     }
+    // Validate sequence continuity and entry bounds before admitting into the shared cache.
+    validate_wal_seq_range(first_seq, &recovered.record_li)?;
     let last_seq = recovered.record_li.last().map_or(first_seq, |r| r.seq);
     let record_li: Rc<[WalRecord]> = Rc::from(recovered.record_li);
     let seg = CachedWalSeg {

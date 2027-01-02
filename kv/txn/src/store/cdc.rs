@@ -139,7 +139,6 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> CdcSource for L
         out_has_more = true;
         break;
       }
-      let mut stop_after_empty_refill = false;
       if shards[idx].0.is_empty() && shards[idx].2 && shards[idx].1.commit_ts <= min_resolved {
         let (cur, cache) = (shards[idx].1, &self.shared.cdc_cache_li[idx]);
         let next_sp = poll_shard_cdc_cached(&shard_li[idx], cache, cur, chunk, false).await?;
@@ -147,7 +146,9 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> CdcSource for L
         shards[idx].1 = next_sp.page.next_cursor;
         shards[idx].2 = next_sp.page.has_more;
         shards[idx].0.extend(next_sp.page.event_li);
-        stop_after_empty_refill = after.commit_ts > min_resolved && out.is_empty();
+        if head_ts > min_resolved {
+          break;
+        }
       }
       let Some((_, CdcHead(mut p))) = tree.replace_winner(shards[idx].0.pop_front().map(CdcHead))
       else {
@@ -173,9 +174,13 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> CdcSource for L
         last_skipped = None;
         out.push(p);
       }
-      if stop_after_empty_refill {
-        break;
+    }
+
+    if out.last().is_some_and(|e| e.commit_ts > min_resolved) {
+      while out.last().is_some_and(|e| e.commit_ts > min_resolved) {
+        out.pop();
       }
+      out_has_more = false;
     }
 
     let next_cursor = out.last().map_or(after, CdcEvent::cursor);

@@ -8,7 +8,6 @@ use std::{
 
 use anydb_kv_format::{WAL_OP_DELETE, WAL_OP_PUT, WalRecord};
 use anydb_kv_lsm::{LsmEngine, WalWindowMeta};
-use anydb_spi_kv::KvErr;
 use anydb_spi_obj::{ObjKey, ObjStore};
 use hio_trait::FsExtDriver;
 use hlc_clock::HlcTs;
@@ -17,6 +16,7 @@ use super::{CachedDecodedSeg, CdcPollErr, SegSummary};
 use crate::{
   mvcc::decode_intent_key_slice,
   participant::{map_lsm_err, scan_intents_in_range},
+  participant_codec::decode_intent_start_ts,
   ts::prev_ts,
 };
 
@@ -24,16 +24,6 @@ pub(super) const MAX_WAL_SEG_SUMMARIES: usize = 16_384;
 const MAX_STAGED_SUMMARIES: usize = 131_072;
 const MAX_DECODED_SEG_CACHE: usize = 4;
 pub(super) const MAX_DECODED_SEG_EVENTS: usize = 16_384;
-
-const INTENT_MAGIC: [u8; 2] = *b"IN";
-const INTENT_HDR_LEN: usize = 40;
-const INTENT_OP_MASK: u8 = 0x03;
-const INTENT_OP_LOCK_ONLY: u8 = 0;
-const INTENT_OP_PUT: u8 = 1;
-const INTENT_OP_DELETE: u8 = 2;
-const INTENT_FLAG_PK_IN_TXN: u8 = 1 << 2;
-const INTENT_FLAG_INLINE_VAL: u8 = 1 << 3;
-const INTENT_INLINE_SHORT_VAL_MAX: usize = 4;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WalSegSummary {
@@ -69,69 +59,8 @@ pub fn resolved_ts_from_bounds(
 }
 
 /// Validates and extracts `start_ts` directly from encoded 2PC intent bytes without heap allocs.
-fn decode_intent_start_ts(raw: &[u8]) -> Result<HlcTs, CdcPollErr> {
-  if raw.len() < INTENT_HDR_LEN {
-    return Err(CdcPollErr::Kv(KvErr::Internal(Box::from(
-      "corrupt 2pc intent record",
-    ))));
-  }
-  if raw[0..2] != INTENT_MAGIC {
-    return Err(CdcPollErr::Kv(KvErr::Internal(Box::from(
-      "corrupt 2pc intent magic",
-    ))));
-  }
-  let op_flags = raw[2];
-  let op_tag = op_flags & INTENT_OP_MASK;
-  let pk_in_txn = (op_flags & INTENT_FLAG_PK_IN_TXN) != 0;
-  let inline_val = (op_flags & INTENT_FLAG_INLINE_VAL) != 0;
-  if (op_flags & !(INTENT_OP_MASK | INTENT_FLAG_PK_IN_TXN | INTENT_FLAG_INLINE_VAL)) != 0 {
-    return Err(CdcPollErr::Kv(KvErr::Internal(Box::from(
-      "corrupt 2pc intent flags",
-    ))));
-  }
-  let val_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
-  let rest_len = raw.len() - INTENT_HDR_LEN;
-  if inline_val {
-    if !pk_in_txn
-      || op_tag != INTENT_OP_PUT
-      || val_len > INTENT_INLINE_SHORT_VAL_MAX
-      || rest_len != 0
-      || raw[8 + val_len..12].iter().any(|&b| b != 0)
-    {
-      return Err(CdcPollErr::Kv(KvErr::Internal(Box::from(
-        "corrupt 2pc intent inline",
-      ))));
-    }
-  } else {
-    let pk_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
-    if pk_in_txn && pk_len != 0 {
-      return Err(CdcPollErr::Kv(KvErr::Internal(Box::from(
-        "corrupt 2pc intent flags",
-      ))));
-    }
-    let expected_tail = pk_len
-      .checked_add(val_len)
-      .ok_or_else(|| CdcPollErr::Kv(KvErr::Internal(Box::from("corrupt 2pc intent length"))))?;
-    if rest_len != expected_tail {
-      return Err(CdcPollErr::Kv(KvErr::Internal(Box::from(
-        "corrupt 2pc intent record",
-      ))));
-    }
-    match op_tag {
-      INTENT_OP_LOCK_ONLY | INTENT_OP_DELETE if val_len == 0 => {}
-      INTENT_OP_PUT => {}
-      _ => {
-        return Err(CdcPollErr::Kv(KvErr::Internal(Box::from(
-          "corrupt 2pc intent op",
-        ))));
-      }
-    }
-  }
-  let start_log = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-  let start_ms = u64::from_le_bytes([
-    raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
-  ]);
-  Ok(HlcTs::new(start_ms, start_log))
+fn decode_intent_start_ts_for_cdc(raw: &[u8]) -> Result<HlcTs, CdcPollErr> {
+  decode_intent_start_ts(raw).map_err(CdcPollErr::Kv)
 }
 
 /// Aggregated digest for WAL segments evicted from the front of `ShardWalCdcCache::seg_li`.
@@ -547,7 +476,7 @@ impl ShardWalCdcCache {
       for op in rec.op_li() {
         if let Some(user_key) = decode_intent_key_slice(&op.key) {
           if op.kind == WAL_OP_PUT {
-            let start_ts = match decode_intent_start_ts(&op.val) {
+            let start_ts = match decode_intent_start_ts_for_cdc(&op.val) {
               Ok(ts) => ts,
               Err(err) => {
                 if touched {

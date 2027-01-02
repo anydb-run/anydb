@@ -37,6 +37,11 @@ pub(crate) enum BlockSlice<B> {
   Cached(B),
   Bypass(Vec<u8>),
   BypassPayload(CachePayload),
+  SharedWindow {
+    buf: Rc<Vec<u8>>,
+    start: usize,
+    end: usize,
+  },
 }
 
 impl<B: Deref<Target = [u8]>> Deref for BlockSlice<B> {
@@ -47,6 +52,7 @@ impl<B: Deref<Target = [u8]>> Deref for BlockSlice<B> {
       Self::Cached(block) => block.deref(),
       Self::Bypass(raw) => raw.as_slice(),
       Self::BypassPayload(payload) => payload.as_slice(),
+      Self::SharedWindow { buf, start, end } => buf.get(*start..*end).map_or(&[][..], |s| s),
     }
   }
 }
@@ -56,8 +62,7 @@ pub(crate) fn decode_filter_slice<B: Deref<Target = [u8]>>(
 ) -> LsmResult<SstFilterRef<'_>> {
   match slice {
     BlockSlice::Cached(block) => Ok(SstFilterRef::from_verified(block)?),
-    BlockSlice::Bypass(raw) => Ok(SstFilterRef::decode(raw)?),
-    BlockSlice::BypassPayload(payload) => Ok(SstFilterRef::decode(payload.as_slice())?),
+    other => Ok(SstFilterRef::decode(other.deref())?),
   }
 }
 
@@ -66,8 +71,7 @@ pub(crate) fn decode_index_slice<B: Deref<Target = [u8]>>(
 ) -> LsmResult<SstIndexRef<'_>> {
   match slice {
     BlockSlice::Cached(block) => Ok(SstIndexRef::from_verified(block)?),
-    BlockSlice::Bypass(raw) => Ok(SstIndexRef::decode_checked(raw)?),
-    BlockSlice::BypassPayload(payload) => Ok(SstIndexRef::decode_checked(payload.as_slice())?),
+    other => Ok(SstIndexRef::decode_checked(other.deref())?),
   }
 }
 
@@ -77,8 +81,7 @@ pub(crate) fn decode_data_slice<B: Deref<Target = [u8]>>(
   match slice {
     // Cached blocks were CRC32C-verified at cache admission.
     BlockSlice::Cached(block) => Ok(DataBlock::from_verified(block)?),
-    BlockSlice::Bypass(raw) => Ok(DataBlock::decode(raw)?),
-    BlockSlice::BypassPayload(payload) => Ok(DataBlock::decode(payload.as_slice())?),
+    other => Ok(DataBlock::decode(other.deref())?),
   }
 }
 
