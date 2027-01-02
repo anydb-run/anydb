@@ -18,7 +18,7 @@ use crate::{
   ANYFRAME_HDR_LEN, FrameError, INCOMPAT_CANONICAL_STRICT,
   codec_decode::{decode_ext_li, decode_jobs, decode_output_stats},
   encode_anyframe, map_frame_err_compact,
-  subtask::{CompactionRange, JobExtMeta, JobTierSpec, SubcompactionCheckpoint},
+  subtask::JobExtMeta,
 };
 
 /// Four-byte format magic for `.compactions` objects.
@@ -600,7 +600,8 @@ fn map_frame_err(raw: &[u8], err: FrameError) -> AcmpCorruptKind {
     | FrameError::UnsupportedCompAlg(_)
     | FrameError::UnsupportedEncAlg(_)
     | FrameError::DetachedPayload
-    | FrameError::OutputTooSmall => AcmpCorruptKind::InvalidFrame,
+    | FrameError::OutputTooSmall
+    | _ => AcmpCorruptKind::InvalidFrame,
   }
 }
 
