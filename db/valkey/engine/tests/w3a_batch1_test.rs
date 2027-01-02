@@ -263,10 +263,11 @@ impl KvStore for ShortPageKv {
   fn scan_into(
     &self,
     range: &KeyRange,
+    read_ts: Option<HlcTs>,
     out: &mut KvBatch,
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<ScanStatus>> {
-    self.inner.scan_into(range, out, deadline)
+    self.inner.scan_into(range, read_ts, out, deadline)
   }
 
   fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
@@ -278,7 +279,7 @@ impl KvStore for ShortPageKv {
     fences: &[ShardFence],
     items: &[WriteItem],
     deadline: Option<DeadlineMs>,
-  ) -> impl Future<Output = KvResult<CommitRes>> {
+  ) -> impl Future<Output = KvResult<HlcTs>> {
     self.inner.write_batch(fences, items, deadline)
   }
 
