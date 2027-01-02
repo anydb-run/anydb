@@ -6,7 +6,7 @@ use hio_fs::{is_eof_header_sector_tear, is_eof_sector_tear};
 use super::{
   FLAG_CHECKPOINT, FRAME_MAGIC, FRAME_VER, FrameExpect, MAX_FRAME_BYTE, WAL_EXT_HDR_LEN,
   WAL_EXT_HDR_WORDS, WAL_FRAME_HEADER_LEN, WAL_INCOMPAT_MASK, WalHeaderInfo, check_stream_header,
-  parse_verified_header,
+  parse_verified_anyframe_prefix, parse_verified_header,
 };
 
 pub(crate) fn probe_frame_header(bytes: &[u8]) -> Option<WalHeaderInfo> {
@@ -25,6 +25,9 @@ pub(crate) fn probe_frame_header(bytes: &[u8]) -> Option<WalHeaderInfo> {
 }
 
 fn validate_torn_header_prefix(prefix: &[u8], expect: FrameExpect) -> bool {
+  if prefix.len() >= ANYFRAME_HDR_LEN && parse_verified_anyframe_prefix(prefix).is_err() {
+    return false;
+  }
   let magic_len = prefix.len().min(FRAME_MAGIC.len());
   if prefix[..magic_len] != FRAME_MAGIC[..magic_len] {
     return false;
@@ -47,6 +50,14 @@ fn validate_torn_header_prefix(prefix: &[u8], expect: FrameExpect) -> bool {
   {
     return false;
   }
+  if prefix.len() >= 10 {
+    let Ok(compat) = <[u8; 2]>::try_from(&prefix[8..10]) else {
+      return false;
+    };
+    if u16::from_le_bytes(compat) != 0 {
+      return false;
+    }
+  }
   if prefix.len() >= 12 {
     let Ok(incompat) = <[u8; 2]>::try_from(&prefix[10..12]) else {
       return false;
@@ -59,7 +70,9 @@ fn validate_torn_header_prefix(prefix: &[u8], expect: FrameExpect) -> bool {
     let Ok(payload_len) = <[u8; 4]>::try_from(&prefix[12..16]) else {
       return false;
     };
-    let len = u32::from_le_bytes(payload_len) as usize;
+    let Ok(len) = usize::try_from(u32::from_le_bytes(payload_len)) else {
+      return false;
+    };
     if !(WAL_EXT_HDR_LEN..=WAL_EXT_HDR_LEN + MAX_FRAME_BYTE).contains(&len) {
       return false;
     }
@@ -128,7 +141,9 @@ pub(crate) fn is_torn_frame_tail(
   if let Ok(hdr) = parse_verified_header(bytes)
     && check_stream_header(&hdr, expect).is_ok()
   {
-    let len = hdr.payload_len.get() as usize;
+    let Ok(len) = usize::try_from(hdr.payload_len.get()) else {
+      return false;
+    };
     let Some(end) = ANYFRAME_HDR_LEN.checked_add(len) else {
       return false;
     };

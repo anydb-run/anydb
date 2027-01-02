@@ -511,6 +511,40 @@ async fn sf19_empty_dir_anchor_prevents_cross_cluster_or_replica_rebind() {
   ));
   checked.close().await.unwrap();
 
+  // QPXI with valid CRC but unknown incompat_flags, unsupported format_ver, or unbound (0,0) fails closed.
+  let re_crc_qpxi = |buf: &mut [u8]| {
+    let pcrc = crc32c(&buf[24..]);
+    buf[16..20].copy_from_slice(&pcrc.to_le_bytes());
+    let hcrc = crc32c(&buf[..20]);
+    buf[20..24].copy_from_slice(&hcrc.to_le_bytes());
+  };
+  let mut bad_incompat_id = anchor_bytes.clone();
+  bad_incompat_id[11] |= 0x80;
+  re_crc_qpxi(&mut bad_incompat_id);
+  fs::write(&anchor_path, &bad_incompat_id).unwrap();
+  assert!(matches!(
+    FsDurableLog::open_bound_current(dir.clone(), id_a).await,
+    Err(DriverErr::CorruptRecord(_))
+  ));
+
+  let mut bad_ver_id = anchor_bytes.clone();
+  bad_ver_id[4..6].copy_from_slice(&2_u16.to_le_bytes());
+  re_crc_qpxi(&mut bad_ver_id);
+  fs::write(&anchor_path, &bad_ver_id).unwrap();
+  assert!(matches!(
+    FsDurableLog::open_bound_current(dir.clone(), id_a).await,
+    Err(DriverErr::CorruptRecord(_))
+  ));
+
+  let mut unbound_id = anchor_bytes;
+  unbound_id[24..40].fill(0);
+  re_crc_qpxi(&mut unbound_id);
+  fs::write(&anchor_path, &unbound_id).unwrap();
+  assert!(matches!(
+    FsDurableLog::open_bound_current(dir.clone(), id_a).await,
+    Err(DriverErr::CorruptRecord(_))
+  ));
+
   let _ = fs::remove_dir_all(&dir);
 }
 

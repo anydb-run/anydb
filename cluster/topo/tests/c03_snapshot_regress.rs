@@ -12,7 +12,7 @@ use anydb_spi_cluster::{MemberState, NodeRoleMask};
 use anydb_spi_type::{
   DcId, DeadlineMs, Epoch, Jurisdiction, Locality, NodeId, RackId, RegionId, ShardId, TopoVer,
 };
-use icode::{Encode, decode, encode};
+use icode::{Encode, encode};
 use memento_hash::NodeRingSnapshot;
 use topo_fixture::{add_active_data, ep};
 
@@ -573,18 +573,11 @@ fn df1_44_legacy_wire_decode_and_reinstall_preserves_known_fields() {
   #[derive(Encode)]
   struct Delta0(u64, Vec<Op0>);
 
-  let dec_snap = |b: &[u8]| TopoSnapshot::from_wire(decode(b).unwrap()).unwrap();
-  let apply_wire = |v: &mut TopoView, b: &[u8]| {
-    let d = TopoDelta::from_wire(decode(b).unwrap()).unwrap();
-    assert!(matches!(
-      v.apply_ordered(d).unwrap(),
-      ApplyOutcome::Applied(_)
-    ));
-  };
   let ep_li = |id| to_wire_endpoint_li(&ep(id));
 
-  let (n1, n2) = (NodeId(1), NodeId(2));
-  let (s5, s10, s20) = (ShardId(5), ShardId(10), ShardId(20));
+  let n1 = NodeId(1);
+  let s5 = ShardId(5);
+  let s10 = ShardId(10);
   let (t, roles, r) = (DeadlineMs(10), NodeRoleMask::DATA, NodeRoleMask::DATA.raw());
   let ov = |e, exp, rsn| OwnerOverride {
     owner: n1,
@@ -613,74 +606,51 @@ fn df1_44_legacy_wire_decode_and_reinstall_preserves_known_fields() {
   let full_snap = origin.snapshot();
   let wf = full_snap.to_wire();
 
-  // 1. Minimal legacy WireTopoSnapshot omitting optional `ring` and all trailing list fields.
-  let min_snap = dec_snap(&encode(&Snap0(11, 4)));
-  assert_eq!(min_snap.ver, TopoVer(11));
-  assert_eq!(min_snap.tombstone_gc_ver, TopoVer(4));
-  assert_eq!(min_snap.ring, None);
-  let mut min_view = TopoView::default();
-  assert!(min_view.install_snapshot(&min_snap).unwrap());
-  assert_eq!(min_view.ver(), TopoVer(11));
-  assert_eq!(min_view.tombstone_gc_ver(), TopoVer(4));
-
-  // 2. Legacy WireTopoSnapshot missing trailing #[icode(default)] and optional fields.
+  // Truncated legacy WireTopoSnapshot & WireTopoDelta payloads must fail closed without #[icode(default)].
+  assert!(matches!(
+    TopoSnapshot::decode(&encode(&Snap0(11, 4))),
+    Err(TopoErr::Codec(_))
+  ));
   let m_prev = Mem1(1, 4, Loc0(7, 2, 9), ep_li(n1), 1, r, r);
-  let prev_snap = dec_snap(&encode(&Snap1(
-    wf.ver,
-    wf.tombstone_gc_ver,
-    wf.ring,
-    vec![SnapM(m_prev, 2)],
-    vec![ShardOv(10, Ov0(1, 9), 5)],
-  )));
-  let mut exp_m1 = origin.member(n1).unwrap().clone();
-  exp_m1.last_seen_ms = DeadlineMs(0);
-  assert_eq!(
-    prev_snap.shard_override_li,
-    vec![(s10, ov(9, None, OverrideReason::Failover), TopoVer(5))]
-  );
-  assert_eq!(prev_snap.member_li, vec![exp_m1.clone()]);
-  let mut prev_view = TopoView::default();
-  assert!(prev_view.install_snapshot(&prev_snap).unwrap());
-  assert_eq!(prev_view.ver(), TopoVer(5));
-  assert_eq!(prev_view.tombstone_gc_ver(), TopoVer(4));
-  assert_eq!(prev_view.member(n1), Some(&exp_m1));
-  assert_eq!(prev_view.match_shard_override(s10, t), Some((n1, Epoch(9))));
-  assert_eq!(prev_view.shard_max_epoch(s10), Some(Epoch(9)));
-
-  // 3. Reinstall full snapshot (preserving compacted shard_max_epoch) + legacy WireTopoDelta.
-  let mut view = TopoView::default();
-  let round_snap = TopoSnapshot::decode(&full_snap.encode()).unwrap();
-  assert!(view.install_snapshot(&round_snap).unwrap());
-  apply_wire(&mut view, &encode(&DeltaMin(6)));
-  assert_eq!(view.ver(), TopoVer(6));
-  assert_eq!(view.tombstone_gc_ver(), TopoVer(4));
-  assert_eq!(view.shard_max_epoch(s5), Some(Epoch(3)));
-
-  let op_m2 = Op0::UpsertMember(Mem0(2, 3, Loc0(3, 4, 5), ep_li(n2), 0, r));
-  apply_wire(
-    &mut view,
-    &encode(&Delta0(
+  assert!(matches!(
+    TopoSnapshot::decode(&encode(&Snap1(
+      wf.ver,
+      wf.tombstone_gc_ver,
+      wf.ring,
+      vec![SnapM(m_prev, 2)],
+      vec![ShardOv(10, Ov0(1, 9), 5)],
+    ))),
+    Err(TopoErr::Codec(_))
+  ));
+  assert!(matches!(
+    TopoDelta::decode(&encode(&DeltaMin(6))),
+    Err(TopoErr::Codec(_))
+  ));
+  let op_m2 = Op0::UpsertMember(Mem0(2, 3, Loc0(3, 4, 5), ep_li(NodeId(2)), 0, r));
+  assert!(matches!(
+    TopoDelta::decode(&encode(&Delta0(
       7,
       vec![op_m2, Op0::SetShardOverride(20, Ov0(2, 12))],
-    )),
-  );
-  assert_eq!(view.ver(), TopoVer(7));
+    ))),
+    Err(TopoErr::Codec(_))
+  ));
+
+  // Full canonical snapshot reinstall preserves compacted shard_max_epoch and rejects trailing bytes.
+  let encoded_full = full_snap.encode();
+  let round_snap = TopoSnapshot::decode(&encoded_full).unwrap();
+  let mut view = TopoView::default();
+  assert!(view.install_snapshot(&round_snap).unwrap());
+  assert_eq!(view.ver(), full_snap.ver);
   assert_eq!(view.tombstone_gc_ver(), TopoVer(4));
-  assert_eq!(view.member(n1), origin.member(n1));
-  let m2 = view.member(n2).unwrap();
-  assert_eq!(m2.incarnation, 3);
-  assert_eq!(m2.state, MemberState::Joining);
-  assert_eq!(m2.roles, roles);
-  assert_eq!(m2.ready_roles, NodeRoleMask::EMPTY);
-  assert_eq!(m2.last_seen_ms, DeadlineMs(0));
-  assert_eq!(m2.endpoint_li, ep(n2));
-  let loc2 = Locality::new(RegionId(3), DcId(4), RackId(5), Jurisdiction::Global);
-  assert_eq!(m2.locality, loc2);
-  assert_eq!(view.match_shard_override(s10, t), Some((n1, Epoch(9))));
-  assert_eq!(view.match_shard_override(s20, t), Some((n2, Epoch(12))));
   assert_eq!(view.shard_max_epoch(s5), Some(Epoch(3)));
   assert_eq!(view.shard_max_epoch(s10), Some(Epoch(9)));
-  assert_eq!(view.shard_max_epoch(s20), Some(Epoch(12)));
+
+  let mut trailing_snap = encoded_full;
+  trailing_snap.push(0xAA);
+  assert!(matches!(
+    TopoSnapshot::decode(&trailing_snap),
+    Err(TopoErr::Codec(_))
+  ));
 }
 
 #[test]

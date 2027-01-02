@@ -705,29 +705,23 @@ fn df1_45_wire_icode_default_and_lossless_driver_err_roundtrip() {
       .is_err()
   );
 
-  #[derive(Encode, Decode, Default)]
-  #[icode(default)]
+  #[derive(Encode, Decode)]
   struct WireValueKeyNext {
     origin: u64,
     incarnation: u64,
     seq: u64,
     trace_id: u64,
   }
-  let dec_vk: WireValueKey = icode::decode(&icode::encode(&WireValueKeyNext {
-    origin: 1,
-    incarnation: 2,
-    seq: 3,
-    trace_id: 99,
-  }))
-  .unwrap();
-  assert_eq!(
-    dec_vk,
-    WireValueKey {
+  assert!(
+    icode::decode_exact::<WireValueKey>(&icode::encode(&WireValueKeyNext {
       origin: 1,
       incarnation: 2,
-      seq: 3
-    }
+      seq: 3,
+      trace_id: 99,
+    }))
+    .is_err()
   );
+  assert!(icode::decode_exact::<WireJointSnapshot>(&next_joint_raw).is_err());
 
   let _ = (
     WireProposal::default(),

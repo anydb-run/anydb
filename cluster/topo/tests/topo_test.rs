@@ -566,9 +566,8 @@ fn if140_endpoint_codec_rejects_corrupt_wire_and_matches_update_states() {
 fn df1_44_wire_icode_default_compat_and_direct_codec() {
   use anydb_cluster_topo::{
     TopoOp, WireEndpoint, WireLocality, WireMember, WireOverride, WirePrefixOverride,
-    WirePrefixTombstone, WireShardMaxEpoch, WireShardOverride, WireShardTombstone,
-    WireSnapshotMember, WireTopoDelta, WireTopoOp, WireTopoSnapshot, to_wire_endpoint_li,
-    to_wire_locality,
+    WirePrefixTombstone, WireShardMaxEpoch, WireShardTombstone, WireSnapshotMember, WireTopoOp,
+    to_wire_endpoint_li, to_wire_locality,
   };
   use anydb_spi_cluster::{MemberCmd, TopoMutationSpi};
   use icode::{Decode, Encode};
@@ -621,9 +620,8 @@ fn df1_44_wire_icode_default_compat_and_direct_codec() {
     ep(7, 9100)
   );
 
-  // Future schema appends trailing fields to Wire* structs: current Wire* must still decode it.
-  #[derive(Encode, Decode, Default)]
-  #[icode(default)]
+  // Future schema with trailing fields and truncated prefix structs must fail closed (GV7_59).
+  #[derive(Encode, Decode)]
   struct WireShardOverrideVNext {
     shard: u64,
     entry: WireOverride,
@@ -631,8 +629,7 @@ fn df1_44_wire_icode_default_compat_and_direct_codec() {
     tag: u32,
   }
 
-  #[derive(Encode, Decode, Default)]
-  #[icode(default)]
+  #[derive(Encode, Decode)]
   struct WireTopoSnapshotVNext {
     ver: u64,
     tombstone_gc_ver: u64,
@@ -672,25 +669,8 @@ fn df1_44_wire_icode_default_compat_and_direct_codec() {
     shard_max_epoch_li: vec![WireShardMaxEpoch { shard: 3, epoch: 5 }],
     schema_note: String::from("future-field"),
   };
-  let cur_from_future: WireTopoSnapshot = icode::decode(&icode::encode(&future_snap)).unwrap();
-  assert_eq!(cur_from_future.ver, wire_snap.ver);
-  assert_eq!(
-    cur_from_future.shard_override_li,
-    vec![WireShardOverride {
-      shard: 3,
-      entry: WireOverride {
-        owner: 7,
-        epoch: 5,
-        expire_ms: None,
-        reason: 0,
-      },
-      ver: 2,
-    }]
-  );
-  assert_eq!(cur_from_future.shard_tombstone_li.len(), 1);
-  assert_eq!(cur_from_future.shard_max_epoch_li.len(), 1);
+  assert!(TopoSnapshot::decode(&icode::encode(&future_snap)).is_err());
 
-  // Older minimal payload (truncated prefix fields): current #[icode(default)] structs fill missing fields.
   #[derive(Encode, Decode)]
   struct WireMemberVPrev {
     id: u64,
@@ -705,9 +685,7 @@ fn df1_44_wire_icode_default_compat_and_direct_codec() {
   }
 
   let old_delta_raw = icode::encode(&WireTopoDeltaVPrev { ver: 9 });
-  let cur_delta: WireTopoDelta = icode::decode(&old_delta_raw).unwrap();
-  assert_eq!(cur_delta.ver, 9);
-  assert!(cur_delta.op_li.is_empty());
+  assert!(TopoDelta::decode(&old_delta_raw).is_err());
 
   let old_member_raw = icode::encode(&WireMemberVPrev {
     id: 12,
@@ -715,12 +693,7 @@ fn df1_44_wire_icode_default_compat_and_direct_codec() {
     locality: to_wire_locality(Locality::default()),
     endpoint_li: to_wire_endpoint_li(&ep(12, 9200)),
   });
-  let cur_member: WireMember = icode::decode(&old_member_raw).unwrap();
-  assert_eq!(cur_member.id, 12);
-  assert_eq!(cur_member.incarnation, 4);
-  assert_eq!(cur_member.state, 0);
-  assert_eq!(cur_member.roles, 0);
-  assert_eq!(cur_member.endpoint_li.len(), 1);
+  assert!(icode::decode_exact::<WireMember>(&old_member_raw).is_err());
 
   let _ = WireTopoOp::default();
 }

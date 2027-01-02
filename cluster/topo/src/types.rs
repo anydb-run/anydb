@@ -104,7 +104,6 @@ pub struct TopoDelta {
 
 /// Wire representation of [`OwnerOverride`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
-#[icode(default)]
 pub struct WireOverride {
   /// Target owning node id.
   pub owner: u64,
@@ -151,7 +150,6 @@ impl Default for WireIp {
 
 /// Wire representation of [`NodeEndpoint`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
-#[icode(default)]
 pub struct WireEndpoint {
   /// Socket address.
   pub addr: WireIp,
@@ -167,7 +165,6 @@ pub struct WireEndpoint {
 
 /// Wire representation of [`Locality`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
-#[icode(default)]
 pub struct WireLocality {
   /// Region identifier.
   pub region: u16,
@@ -183,7 +180,6 @@ pub struct WireLocality {
 
 /// Wire representation of [`MemberInfo`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
-#[icode(default)]
 pub struct WireMember {
   /// Target node id.
   pub id: u64,
@@ -245,7 +241,6 @@ impl Default for WireTopoOp {
 
 /// Wire representation of [`TopoDelta`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
-#[icode(default)]
 pub struct WireTopoDelta {
   /// Monotonic contiguous topology commit version.
   pub ver: u64,
@@ -594,9 +589,10 @@ impl TopoDelta {
     icode::encode(&self.to_wire())
   }
 
-  /// Decodes a [`TopoDelta`] from an `icode` binary payload.
+  /// Decodes a [`TopoDelta`] from an `icode` binary payload strictly without trailing bytes.
   pub fn decode(bytes: &[u8]) -> TopoResult<Self> {
-    let wire: WireTopoDelta = icode::decode(bytes).map_err(|_| TopoErr::Codec("decode failed"))?;
+    let wire: WireTopoDelta =
+      icode::decode_exact(bytes).map_err(|_| TopoErr::Codec("decode failed"))?;
     Self::from_wire(wire)
   }
 }

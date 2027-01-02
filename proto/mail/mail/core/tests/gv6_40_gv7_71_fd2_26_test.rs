@@ -356,7 +356,7 @@ fn gv7_71_rejects_truncated_auth_bits_and_truncated_reclaim_entry() {
     kv.write_batch(
       &[fence],
       &[WriteItem {
-        key: kv_key,
+        key: kv_key.clone(),
         op: WriteOp::Put(reframed_truncated),
         cond: WriteCond::None,
       }],
@@ -368,6 +368,53 @@ fn gv7_71_rejects_truncated_auth_bits_and_truncated_reclaim_entry() {
     assert!(matches!(
       plane.reclaim_unreferenced_objects(tid).await,
       Err(Error::InvalidRow(_))
+    ));
+
+    // A valid AnyFrame v1 reclaim entry carrying a mismatched tenant_id under tenant `tid` must fail closed.
+    #[derive(icode::Encode)]
+    struct RawReclaimEntry {
+      kind: u8,
+      body_kind: u8,
+      tenant_id: u64,
+      account_id: u64,
+      message_id: u64,
+      attachment_cnt: u16,
+      part_idx_li: Vec<u16>,
+      raw_pending: bool,
+      created_ms: u64,
+      publish_token: u64,
+      lease_until_ms: u64,
+    }
+    let cross_tenant_body = icode::encode(&RawReclaimEntry {
+      kind: 2,
+      body_kind: 2,
+      tenant_id: tid.get() + 1,
+      account_id: 0,
+      message_id: 55,
+      attachment_cnt: 0,
+      part_idx_li: Vec::new(),
+      raw_pending: true,
+      created_ms: 10,
+      publish_token: 0,
+      lease_until_ms: 0,
+    });
+    let cross_tenant_frame =
+      encode_frame(reclaim_spec, &cross_tenant_body).expect("reframe cross tenant");
+    kv.write_batch(
+      &[fence],
+      &[WriteItem {
+        key: kv_key,
+        op: WriteOp::Put(cross_tenant_frame),
+        cond: WriteCond::None,
+      }],
+      None,
+    )
+    .await
+    .expect("overwrite cross tenant");
+
+    assert!(matches!(
+      plane.reclaim_unreferenced_objects(tid).await,
+      Err(Error::InvalidRow("mail reclaim entry tenant mismatch"))
     ));
   });
 }

@@ -43,7 +43,7 @@ pub(crate) const FRAME_MAGIC: [u8; 4] = *b"QPXW";
 const FRAME_VER: u16 = 4;
 /// 40-byte extended WAL header word count (`10 * 4` bytes).
 const WAL_EXT_HDR_WORDS: u8 = 10;
-const WAL_EXT_HDR_LEN: usize = (WAL_EXT_HDR_WORDS as usize) * 4;
+const WAL_EXT_HDR_LEN: usize = 10 * 4;
 const WAL_INCOMPAT_MASK: u16 = INCOMPAT_HAS_EXT_HDR | INCOMPAT_CANONICAL_STRICT;
 /// Flag bit marking a standalone checkpoint frame.
 const FLAG_CHECKPOINT: u8 = 1 << 0;
@@ -209,8 +209,13 @@ pub(crate) fn encode_wal_frame_with_dedup(
     let ext_bytes = &hdr.as_bytes()[ANYFRAME_HDR_LEN..WAL_FRAME_HEADER_LEN];
     let ext_crc = crc32c(ext_bytes);
     let rec_crc = crc32c(payload);
-    let combined_crc = combine_payload_crc(ext_crc, rec_crc, payload.len() as u64);
-    let total_payload_len = (WAL_EXT_HDR_LEN + payload.len()) as u32;
+    let payload_len_u64 = u64::try_from(payload.len())
+      .map_err(|_| DriverErr::Codec("witness frame exceeds u64 limit".into()))?;
+    let combined_crc = combine_payload_crc(ext_crc, rec_crc, payload_len_u64);
+    let total_payload_len = WAL_EXT_HDR_LEN
+      .checked_add(payload.len())
+      .and_then(|n| u32::try_from(n).ok())
+      .ok_or_else(|| DriverErr::Codec("witness frame exceeds u32 limit".into()))?;
     let any_spec = AnyFrameSpec {
       magic: FRAME_MAGIC,
       format_ver: FRAME_VER,
@@ -290,9 +295,9 @@ pub(crate) struct WalHeaderInfo {
   pub(crate) replica_id: u64,
 }
 
-pub(crate) fn parse_verified_header(bytes: &[u8]) -> DriverResult<WalFrameHeader> {
-  if bytes.len() < WAL_FRAME_HEADER_LEN {
-    return Err(DriverErr::CorruptRecord("truncated frame header".into()));
+pub(crate) fn parse_verified_anyframe_prefix(bytes: &[u8]) -> DriverResult<AnyFrameHdr> {
+  if bytes.len() < ANYFRAME_HDR_LEN {
+    return Err(DriverErr::CorruptRecord("truncated anyframe header".into()));
   }
   let any_hdr = decode_header(bytes, WAL_INCOMPAT_MASK).map_err(|err| {
     DriverErr::CorruptRecord(format!("invalid anyframe wal header: {err}").into())
@@ -305,6 +310,11 @@ pub(crate) fn parse_verified_header(bytes: &[u8]) -> DriverResult<WalFrameHeader
       format!("unsupported frame version {}", any_hdr.format_ver).into(),
     ));
   }
+  if any_hdr.compat_flags != 0 {
+    return Err(DriverErr::CorruptRecord(
+      "non-zero compat_flags in wal frame header".into(),
+    ));
+  }
   if any_hdr.checksum_alg() != Ok(ChecksumAlg::Crc32c)
     || any_hdr.comp_alg() != Ok(CompAlg::Raw)
     || any_hdr.enc_alg_kind() != Ok(EncAlg::None)
@@ -315,12 +325,21 @@ pub(crate) fn parse_verified_header(bytes: &[u8]) -> DriverResult<WalFrameHeader
       "unsupported anyframe wal header algorithms or flags".into(),
     ));
   }
-  let payload_len = any_hdr.payload_len as usize;
+  let payload_len = usize::try_from(any_hdr.payload_len)
+    .map_err(|_| DriverErr::CorruptRecord("frame payload length overflow".into()))?;
   if !(WAL_EXT_HDR_LEN..=WAL_EXT_HDR_LEN + MAX_FRAME_BYTE).contains(&payload_len) {
     return Err(DriverErr::CorruptRecord(
       "frame payload length out of bounds".into(),
     ));
   }
+  Ok(any_hdr)
+}
+
+pub(crate) fn parse_verified_header(bytes: &[u8]) -> DriverResult<WalFrameHeader> {
+  if bytes.len() < WAL_FRAME_HEADER_LEN {
+    return Err(DriverErr::CorruptRecord("truncated frame header".into()));
+  }
+  let _ = parse_verified_anyframe_prefix(bytes)?;
   let hdr = WalFrameHeader::read_from_bytes(&bytes[..WAL_FRAME_HEADER_LEN])
     .map_err(|_| DriverErr::CorruptRecord("invalid frame header layout".into()))?;
   if hdr.reserved != [0_u8; 3] || (hdr.wal_flags & !FLAG_CHECKPOINT) != 0 {
@@ -414,6 +433,10 @@ pub(crate) fn try_decode_wal_frame(
     if bytes.iter().all(|&b| b == 0) {
       return Ok(FrameStep::NeedMore);
     }
+    if bytes.len() >= ANYFRAME_HDR_LEN {
+      let _ = parse_verified_anyframe_prefix(bytes)?;
+      return Ok(FrameStep::NeedMore);
+    }
     let cmp_len = bytes.len().min(FRAME_MAGIC.len());
     if bytes[..cmp_len] != FRAME_MAGIC[..cmp_len] {
       return Err(DriverErr::CorruptRecord("invalid frame magic".into()));
@@ -428,7 +451,8 @@ pub(crate) fn try_decode_wal_frame(
   let want_hdr_crc = hdr.hdr_crc.get();
   let frame_seq = hdr.frame_seq.get();
 
-  let len = hdr.payload_len.get() as usize;
+  let len = usize::try_from(hdr.payload_len.get())
+    .map_err(|_| DriverErr::CorruptRecord("frame length overflow".into()))?;
   let end = ANYFRAME_HDR_LEN
     .checked_add(len)
     .ok_or_else(|| DriverErr::CorruptRecord("frame length overflow".into()))?;

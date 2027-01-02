@@ -8,12 +8,12 @@ use mail_auth_core::{RsaKeyPair, ed25519_from_seed, rsa_pq_from_bytes};
 
 use crate::error::{Error, Result};
 
+/// Fixed `CENV v2` header + AES-KWP wrapped DEK + AES-256-GCM tag overhead in bytes.
+pub const SECRET_OVERHEAD_LEN: usize = CENV_V2_PREFIX_LEN + KWP_WRAPPED_DEK_LEN + CHUNK_TAG_LEN;
 /// Fixed RSA-2048 `(p, q)` plaintext byte length.
 pub const RSA_PQ_SECRET_LEN: usize = mail_auth_core::RSA_PQ_LEN;
 /// Fixed Ed25519 seed plaintext byte length.
 pub const ED25519_SEED_LEN: usize = mail_auth_core::ED25519_SEED_LEN;
-/// Fixed `CENV v2` envelope overhead (`26B` header + `40B` AES-KWP DEK + `16B` GCM tag).
-pub const SECRET_OVERHEAD_LEN: usize = CENV_V2_PREFIX_LEN + KWP_WRAPPED_DEK_LEN + CHUNK_TAG_LEN;
 
 /// Encrypts one secret plaintext under `enc_key_ver` from `keyring` using `CENV v2`.
 pub fn encrypt_secret(
@@ -22,8 +22,8 @@ pub fn encrypt_secret(
   aad: &[u8],
   plaintext: &[u8],
 ) -> Result<Vec<u8>> {
-  let master = keyring.get(enc_key_ver).ok_or(Error::Crypto)?;
-  seal_cenv_v2_secret(master, 0, 0, enc_key_ver, aad, plaintext).map_err(|_| Error::Crypto)
+  let master_key = keyring.get(enc_key_ver).ok_or(Error::Crypto)?;
+  seal_cenv_v2_secret(master_key, 0, 0, enc_key_ver, aad, plaintext).map_err(|_| Error::Crypto)
 }
 
 /// Verifies `CENV v2` envelope authentication and decrypts one sealed secret blob.

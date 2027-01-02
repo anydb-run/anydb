@@ -11,7 +11,9 @@ use core::{
 };
 use std::rc::Rc;
 
-use anydb_dns_core::{DKIM_ALG_ED25519, DkimOpenReq, DnsPlane, RecordReq, decrypt_dkim_txt_value};
+use anydb_dns_core::{
+  DKIM_ALG_ED25519, DkimOpenReq, DnsPlane, RecordReq, decrypt_dkim_txt_value, seal_dkim_secret,
+};
 use anydb_dns_server::{AuthorityService, DnsServerConfig, NoDynamic};
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_kv::{CdcCursor, CdcSource};
@@ -21,7 +23,7 @@ use hio_dns::{DnsQuery, DnsZoneSpi};
 use hio_exec::Executor;
 use hio_mock::MockDriver;
 use hio_trait::DriverCfg;
-use mail_auth_core::{DkimKeyring, dkim_aad, ed25519_from_seed, seal_dkim_secret};
+use mail_auth_core::{DkimKeyring, dkim_aad, ed25519_from_seed};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = pin!(fut);

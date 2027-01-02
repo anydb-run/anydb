@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use anydb_dns_core::{
   DKIM_ALG_ED25519, DKIM_ALG_RSA2048, DkimOpenReq, DnsPlane, Error, RecordReq,
-  decrypt_dkim_txt_value, dkim_txt_value_from_secret,
+  decrypt_dkim_txt_value, dkim_txt_value_from_secret, open_dkim_secret, seal_dkim_secret,
 };
 use anydb_mock_kv::{MemKvStore, MemKvTxn};
 use anydb_spi_kv::{
@@ -20,7 +20,7 @@ use anydb_spi_kv::{
   LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
 use anydb_spi_type::{DeadlineMs, Epoch, HlcTs, TenantId};
-use mail_auth_core::{DkimKeyring, RsaKeyPair, dkim_aad, ed25519_from_seed, seal_dkim_secret};
+use mail_auth_core::{DkimKeyring, RsaKeyPair, dkim_aad, ed25519_from_seed};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = pin!(fut);
@@ -364,6 +364,40 @@ fn gv5_55_core_dkim_decrypt_supports_rsa2048_and_ed25519() {
   .expect("decrypt ed25519");
   assert_eq!(got_ed, ed_txt);
   assert!(got_ed.starts_with("v=DKIM1; k=ed25519; p="));
+  assert_eq!(&enc_ed[..5], b"CENV\x02");
+  assert_eq!(
+    open_dkim_secret(&keyring, 1, &aad_ed, &enc_ed).expect("open ed"),
+    seed
+  );
+
+  // Bit-flip, wrong AAD, wrong version, and legacy ADK1 payloads must fail closed.
+  let mut tampered = enc_ed.clone();
+  tampered[0] ^= 0x01;
+  assert!(matches!(
+    open_dkim_secret(&keyring, 1, &aad_ed, &tampered),
+    Err(Error::Crypto)
+  ));
+  assert!(matches!(
+    decrypt_dkim_txt_value(
+      &keyring,
+      &DkimOpenReq {
+        tenant_id: tid,
+        domain_id: dom_id,
+        slot: 0,
+        alg: DKIM_ALG_ED25519,
+        generation: 2,
+        enc_key_ver: 1,
+        enc_secret: &enc_ed,
+      },
+    ),
+    Err(Error::Crypto)
+  ));
+  let mut legacy_adk1 = vec![0_u8; 64 + seed.len()];
+  legacy_adk1[..4].copy_from_slice(b"ADK1");
+  assert!(matches!(
+    open_dkim_secret(&keyring, 1, &aad_ed, &legacy_adk1),
+    Err(Error::Crypto)
+  ));
 
   let err = dkim_txt_value_from_secret(99, &seed).expect_err("unknown alg must fail");
   assert!(matches!(err, Error::InvalidRow(_)));

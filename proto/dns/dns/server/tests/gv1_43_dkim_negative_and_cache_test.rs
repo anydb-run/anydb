@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use anydb_dns_core::{
   DnsPlane, GLOBAL_NAME_KIND_MAIL_DOMAIN, GLOBAL_NAME_KIND_MAIL_DOMAIN_ID, RecordReq,
-  dkim_key_handle, register_dns_schemas,
+  dkim_key_handle, register_dns_schemas, seal_dkim_secret,
 };
 use anydb_dns_server::{AuthorityService, DkimKeyring, DnsServerConfig, MailDynamic, NoDynamic};
 use anydb_mock_kv::MemKvStore;
@@ -29,7 +29,7 @@ use anydb_store::KvRelEngine;
 use dns_wire::{QType, RCode, RData, encode_txt};
 use hio_dns::{DnsQuery, DnsZoneSpi};
 use hlc_clock::HlcTs;
-use mail_auth_core::{RsaKeyPair, dkim_aad, seal_dkim_secret};
+use mail_auth_core::{RsaKeyPair, dkim_aad};
 use rel_derive::RelTable;
 
 #[derive(Debug, Clone, RelTable)]

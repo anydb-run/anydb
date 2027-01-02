@@ -479,7 +479,7 @@ impl<
           through,
           state_byte,
         } => {
-          let joint: WireJointSnapshot = match icode::decode(&state_byte) {
+          let joint: WireJointSnapshot = match icode::decode_exact(&state_byte) {
             Ok(j) => j,
             Err(_) => {
               fatal_err = Some(SpiDriverErr::TornLog { offset: 0 });

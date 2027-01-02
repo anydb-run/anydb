@@ -1,12 +1,14 @@
 //! DKIM and global-name seeding helpers for `r2l10_05_dynamic_test`.
 
-use anydb_dns_core::{GLOBAL_NAME_KIND_MAIL_DOMAIN, GLOBAL_NAME_KIND_MAIL_DOMAIN_ID};
+use anydb_dns_core::{
+  GLOBAL_NAME_KIND_MAIL_DOMAIN, GLOBAL_NAME_KIND_MAIL_DOMAIN_ID, seal_dkim_secret,
+};
 use anydb_dns_server::DkimKeyring;
 use anydb_mock_kv::MemKvStore;
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
 use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId, cname_slug};
 use anydb_store::KvRelEngine;
-use mail_auth_core::{RsaKeyPair, dkim_aad, seal_dkim_secret};
+use mail_auth_core::{RsaKeyPair, dkim_aad};
 use rel_derive::RelTable;
 
 use super::common::TestDkimKeyRow;

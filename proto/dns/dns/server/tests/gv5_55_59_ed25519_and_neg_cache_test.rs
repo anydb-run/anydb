@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use anydb_dns_core::{
   DKIM_ACTIVE, DKIM_ALG_ED25519, DnsPlane, GLOBAL_NAME_KIND_MAIL_DOMAIN,
-  GLOBAL_NAME_KIND_MAIL_DOMAIN_ID, dkim_key_handle, register_dns_schemas,
+  GLOBAL_NAME_KIND_MAIL_DOMAIN_ID, dkim_key_handle, register_dns_schemas, seal_dkim_secret,
 };
 use anydb_dns_server::{AuthorityService, DnsServerConfig, MailDynamic};
 use anydb_mock_kv::MemKvStore;
@@ -30,7 +30,7 @@ use anydb_spi_type::{
 use anydb_store::KvRelEngine;
 use dns_wire::{QType, RCode, RData};
 use hio_dns::{DnsQuery, DnsZoneSpi};
-use mail_auth_core::{DkimKeyring, dkim_aad, ed25519_from_seed, seal_dkim_secret};
+use mail_auth_core::{DkimKeyring, dkim_aad, ed25519_from_seed};
 use rel_derive::RelTable;
 
 fn block_on<F: Future>(fut: F) -> F::Output {

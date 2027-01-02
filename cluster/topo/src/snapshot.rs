@@ -47,7 +47,6 @@ pub struct TopoSnapshot {
 
 /// Wire representation of a versioned member inside [`WireTopoSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
-#[icode(default)]
 pub struct WireSnapshotMember {
   /// Encoded member record.
   pub member: WireMember,
@@ -57,7 +56,6 @@ pub struct WireSnapshotMember {
 
 /// Wire representation of an active shard override inside [`WireTopoSnapshot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
-#[icode(default)]
 pub struct WireShardOverride {
   /// Target shard id.
   pub shard: u64,
@@ -69,7 +67,6 @@ pub struct WireShardOverride {
 
 /// Wire representation of a shard tombstone inside [`WireTopoSnapshot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
-#[icode(default)]
 pub struct WireShardTombstone {
   /// Target shard id.
   pub shard: u64,
@@ -81,7 +78,6 @@ pub struct WireShardTombstone {
 
 /// Wire representation of an active prefix override inside [`WireTopoSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
-#[icode(default)]
 pub struct WirePrefixOverride {
   /// Key prefix bytes.
   pub prefix: Vec<u8>,
@@ -95,7 +91,6 @@ pub struct WirePrefixOverride {
 
 /// Wire representation of a prefix tombstone inside [`WireTopoSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
-#[icode(default)]
 pub struct WirePrefixTombstone {
   /// Key prefix bytes.
   pub prefix: Vec<u8>,
@@ -107,7 +102,6 @@ pub struct WirePrefixTombstone {
 
 /// Wire representation of per-shard highest epoch watermark inside [`WireTopoSnapshot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
-#[icode(default)]
 pub struct WireShardMaxEpoch {
   /// Target shard id.
   pub shard: u64,
@@ -117,7 +111,6 @@ pub struct WireShardMaxEpoch {
 
 /// Lossless `icode` wire format for [`TopoSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
-#[icode(default)]
 pub struct WireTopoSnapshot {
   /// Contiguous topology commit version covered by this snapshot.
   pub ver: u64,
@@ -270,10 +263,10 @@ impl TopoSnapshot {
     icode::encode(&self.to_wire())
   }
 
-  /// Decodes a [`TopoSnapshot`] from an `icode` binary payload.
+  /// Decodes a [`TopoSnapshot`] from an `icode` binary payload strictly without trailing bytes.
   pub fn decode(bytes: &[u8]) -> TopoResult<Self> {
     let wire: WireTopoSnapshot =
-      icode::decode(bytes).map_err(|_| TopoErr::Codec("decode failed"))?;
+      icode::decode_exact(bytes).map_err(|_| TopoErr::Codec("decode failed"))?;
     Self::from_wire(wire)
   }
 }

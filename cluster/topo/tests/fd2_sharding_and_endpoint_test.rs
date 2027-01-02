@@ -159,6 +159,19 @@ fn fd2_08_virtual_bucket_map_folding_and_1_to_2_split_locality() {
     VirtualBucketMap::decode(&encoded[..encoded.len() - 2]).unwrap_err(),
     TopoErr::Codec("invalid ADSF v2 bucket map length")
   );
+
+  // Header with route_alg_ver=MEMENTO_V1 and incompat_flags=0 must be rejected by VirtualBucketMap::decode.
+  let legacy_hdr = AdsfV2Header {
+    route_alg_ver: ROUTE_ALG_MEMENTO_V1,
+    incompat_flags: 0,
+    ..*map.header()
+  };
+  let mut bad_map_hdr = encoded;
+  bad_map_hdr[..ADSF_V2_HEADER_LEN].copy_from_slice(&legacy_hdr.encode().unwrap());
+  assert_eq!(
+    VirtualBucketMap::decode(&bad_map_hdr).unwrap_err(),
+    TopoErr::Codec("ADSF v2 bucket map requires ROUTE_ALG_ADSF_V2 and two-level incompat flag")
+  );
 }
 
 #[test]

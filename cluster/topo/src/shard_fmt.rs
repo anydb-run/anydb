@@ -368,6 +368,13 @@ impl VirtualBucketMap {
       return Err(TopoErr::Codec("truncated ADSF v2 bucket map"));
     }
     let header = AdsfV2Header::decode(&raw[..ADSF_V2_HEADER_LEN])?;
+    if header.route_alg_ver != ROUTE_ALG_ADSF_V2
+      || (header.incompat_flags & ADSF_INCOMPAT_TWO_LEVEL_BUCKET_MAP) == 0
+    {
+      return Err(TopoErr::Codec(
+        "ADSF v2 bucket map requires ROUTE_ALG_ADSF_V2 and two-level incompat flag",
+      ));
+    }
     let bucket_cnt = 1_usize << header.bucket_bits;
     let expected_len = ADSF_V2_HEADER_LEN + bucket_cnt * 2;
     if raw.len() != expected_len {

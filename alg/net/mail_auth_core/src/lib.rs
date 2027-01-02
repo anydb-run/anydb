@@ -49,12 +49,7 @@ pub use dmarc::{
   DmarcPolicy, DmarcPolicyAction, DmarcPsd, DmarcResult, DmarcStep, check_domain_align,
   fallback_org_domain, select_dmarc_txt,
 };
-#[cfg(feature = "send")]
-pub use envelope::seal_dkim_secret;
-pub use envelope::{
-  DKIM_AAD_LEN, DKIM_ENVELOPE_OVERHEAD, DKIM_NONCE_LEN, DKIM_TAG_LEN, DkimKeyring, dkim_aad,
-  open_dkim_secret, seal_dkim_secret_with_nonce,
-};
+pub use envelope::{DKIM_AAD_LEN, DkimKeyring, dkim_aad};
 pub use error::{Error, Result};
 #[cfg(feature = "verify")]
 pub use spf::{

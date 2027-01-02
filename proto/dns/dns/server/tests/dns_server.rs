@@ -466,7 +466,7 @@ fn dynamic_spf_mx_dkim_and_fcrdns() {
     let pq = rsa.to_pq_bytes().expect("pq");
     let mut keyring = DkimKeyring::with_key(1, [0x44_u8; 32]);
     let aad = mail_auth_core::dkim_aad(tenant_id.get(), domain_id, 0, 1, 1);
-    let enc_secret = mail_auth_core::seal_dkim_secret(&keyring, 1, &aad, &pq).expect("seal");
+    let enc_secret = anydb_dns_core::seal_dkim_secret(&keyring, 1, &aad, &pq).expect("seal");
 
     let mut txn = mail_rel
       .begin(

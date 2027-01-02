@@ -3,7 +3,7 @@
 use core::cell::RefCell;
 use std::net::Ipv6Addr;
 
-use anydb_dns_core::{DKIM_ACTIVE, DKIM_ALG_ED25519};
+use anydb_dns_core::{DKIM_ACTIVE, DKIM_ALG_ED25519, seal_dkim_secret};
 use anydb_dns_verify::{
   DkimKeyring, LookupSpi, MailVerifyCols, NoopVerifyEmitter, VerifyConfig, VerifyReq,
   dkim_public_txt_from_secret, verify_domain,
@@ -13,7 +13,7 @@ use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
 use anydb_spi_type::{DatabaseId, SchemaId, TenantId};
 use anydb_store::KvRelEngine;
 use byte_hex::encode_hex;
-use mail_auth_core::{dkim_aad, ed25519_from_seed, seal_dkim_secret};
+use mail_auth_core::{dkim_aad, ed25519_from_seed};
 
 #[path = "common/schema.rs"]
 mod common_schema;

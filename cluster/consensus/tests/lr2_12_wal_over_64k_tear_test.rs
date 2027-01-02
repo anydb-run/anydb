@@ -134,8 +134,8 @@ async fn lr2_12_corrupt_header_followed_by_over_64k_payload_fails_closed() {
 
   let mut bytes = f0.clone();
   bytes.extend_from_slice(&f1);
-  // Flip hdr_crc in f1 while valid payload spans beyond 64 KiB.
-  bytes[f0.len() + 60] ^= 0x01;
+  // Flip AnyFrame hdr_crc (bytes 20..24) in f1 while valid payload spans beyond 64 KiB.
+  bytes[f0.len() + 20] ^= 0x01;
   write_wal(&dir, &bytes);
 
   let mut log = FsDurableLog::open_current(dir.clone())

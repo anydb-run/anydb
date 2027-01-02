@@ -2,9 +2,9 @@
 
 use core::mem::take;
 
+use chunk_aead::{open_cenv_v2_secret, seal_cenv_v2_secret};
 use mail_auth_core::{
-  DkimKeyring, ED25519_SEED_LEN, RSA_PQ_LEN, dkim_aad, ed25519_from_seed, open_dkim_secret,
-  rsa_pq_from_bytes,
+  DkimKeyring, ED25519_SEED_LEN, RSA_PQ_LEN, dkim_aad, ed25519_from_seed, rsa_pq_from_bytes,
 };
 use v6pool::{IP6_ARPA_MAX_LEN, Prefix64};
 
@@ -199,6 +199,34 @@ pub fn dkim_txt_value_from_secret(alg: u8, secret: &[u8]) -> Result<String> {
   }
 }
 
+/// Seals a DKIM secret plaintext under `enc_key_ver` from `keyring` using `CENV v2`.
+pub fn seal_dkim_secret(
+  keyring: &DkimKeyring,
+  enc_key_ver: u32,
+  aad: &[u8],
+  plain: &[u8],
+) -> Result<Vec<u8>> {
+  let master_key = keyring.get(enc_key_ver).ok_or(Error::Crypto)?;
+  seal_cenv_v2_secret(master_key, 0, 0, enc_key_ver, aad, plain).map_err(|_| Error::Crypto)
+}
+
+/// Verifies a `CENV v2` sealed DKIM secret blob under `enc_key_ver` from `keyring`.
+pub fn open_dkim_secret(
+  keyring: &DkimKeyring,
+  enc_key_ver: u32,
+  aad: &[u8],
+  blob: &[u8],
+) -> Result<Vec<u8>> {
+  let plain = open_cenv_v2_secret(0, aad, blob, |kek_id, ver| {
+    if kek_id != 0 || ver != enc_key_ver {
+      return None;
+    }
+    keyring.get(ver)
+  })
+  .map_err(|_| Error::Crypto)?;
+  Ok(plain.to_vec())
+}
+
 /// Decrypts an encrypted `mail_dkim_key` secret and formats its `v=DKIM1; ...` TXT value.
 pub fn decrypt_dkim_txt_value(keyring: &DkimKeyring, req: &DkimOpenReq<'_>) -> Result<String> {
   let enc_key_ver = req.enc_key_ver;
@@ -209,8 +237,7 @@ pub fn decrypt_dkim_txt_value(keyring: &DkimKeyring, req: &DkimOpenReq<'_>) -> R
     u64::from(req.generation),
     enc_key_ver,
   );
-  let plain =
-    open_dkim_secret(keyring, enc_key_ver, &aad, req.enc_secret).map_err(|_| Error::Crypto)?;
+  let plain = open_dkim_secret(keyring, enc_key_ver, &aad, req.enc_secret)?;
   dkim_txt_value_from_secret(req.alg, &plain)
 }
 

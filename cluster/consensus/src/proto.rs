@@ -28,7 +28,6 @@ const CATCHUP_ENTRY_OVERHEAD: usize = 32;
 
 /// Wire representation of `quepaxa_io::Summary`.
 #[derive(Debug, Clone, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct WireSummary {
   /// Recorder step after processing the request.
   pub step: u32,
@@ -124,7 +123,6 @@ impl Default for WireMsg {
 
 /// Addressed witness envelope carried by `M_ENVELOPE`.
 #[derive(Debug, Clone, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct EnvelopeMsg {
   /// Origin replica identifier.
   pub from: u64,
@@ -136,7 +134,6 @@ pub struct EnvelopeMsg {
 
 /// Acknowledgment returned by `M_ENVELOPE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct EnvelopeAck {
   /// `true` when the envelope was accepted (or safely deduplicated).
   pub ok: bool,
@@ -146,7 +143,6 @@ pub struct EnvelopeAck {
 
 /// Initial request frame opening an `M_SNAP_STREAM` transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct SnapStreamReq {
   /// Requesting replica identifier.
   pub from_node: u64,
@@ -160,7 +156,6 @@ pub struct SnapStreamReq {
 
 /// Metadata header sent by the snapshot server before any data chunks.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct SnapStreamMeta {
   /// Inclusive slot covered by this snapshot.
   pub through_slot: u64,
@@ -195,7 +190,6 @@ impl SnapStreamMeta {
 
 /// One sequential snapshot payload chunk (`&[u8]` on send, `Vec<u8>` on decode).
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct SnapChunkMsg<B = Vec<u8>> {
   /// Zero-based chunk sequence number.
   pub seq: u64,
@@ -207,7 +201,6 @@ pub struct SnapChunkMsg<B = Vec<u8>> {
 
 /// Credit grant returning flow-control bytes to the snapshot sender.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct SnapCreditMsg {
   /// Number of acknowledged bytes freed on the receiver side.
   pub grant_bytes: u32,
@@ -215,7 +208,6 @@ pub struct SnapCreditMsg {
 
 /// Final integrity trailer confirming snapshot stream completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct SnapEndMsg {
   /// Total bytes transmitted.
   pub total_bytes: u64,

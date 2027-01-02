@@ -110,7 +110,6 @@ impl WalReadDedup {
 
 /// Wire representation of a globally unique consensus value identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct WireValueKey {
   /// Origin replica identifier.
   pub origin: u64,
@@ -122,7 +121,6 @@ pub struct WireValueKey {
 
 /// Wire representation of a priority-ordered consensus proposal.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct WireProposal {
   /// Priority assigned for the current consensus step.
   pub priority: u64,
@@ -226,7 +224,6 @@ impl Default for WireVoterPhase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub(crate) struct WireVoterConfig {
   cfg_epoch: u64,
   effective_slot: u64,
@@ -281,7 +278,6 @@ pub(super) struct WireSnapshotRef<'a> {
 }
 
 #[derive(Default, icode::Decode)]
-#[icode(default)]
 pub(super) struct WireSnapshot {
   through_slot: u64,
   state_byte: Vec<u8>,
@@ -292,7 +288,6 @@ pub(super) struct WireSnapshot {
 }
 
 #[derive(Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub(super) struct WireSnapshotMeta {
   through_slot: u64,
   total_bytes: u64,

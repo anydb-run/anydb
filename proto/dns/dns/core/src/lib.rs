@@ -32,8 +32,9 @@ pub use model::{
 pub use platform::{DNS_ALLOC_TABLE, DnsPlane, register_dns_schemas};
 pub use synth::{
   DKIM_ACTIVE, DKIM_ALG_ED25519, DKIM_ALG_RSA2048, DkimOpenReq, FcrdnsSynthesis, SpfSynthesis,
-  SynthRecord, decrypt_dkim_txt_value, dkim_txt_value_from_secret, explicit_first, synth_dkim_txt,
-  synth_dkim_txt_value, synth_fcrdns, synth_mx, synth_spf,
+  SynthRecord, decrypt_dkim_txt_value, dkim_txt_value_from_secret, explicit_first,
+  open_dkim_secret, seal_dkim_secret, synth_dkim_txt, synth_dkim_txt_value, synth_fcrdns, synth_mx,
+  synth_spf,
 };
 pub use validate::{
   DnsRowOp, MAX_RDATA_LEN, MAX_RECORD_TTL, validate_record_row, validate_zone_row,
