@@ -28,7 +28,7 @@ use anydb_cluster_consensus::{
   lease_sm::{host::WireJointSnapshot, try_encode_snapshot},
 };
 use anydb_cluster_topo::{
-  TopoSnapshot, WireEndpoint, WireLocality, single_endpoint_set, to_wire_endpoint_li,
+  WireEndpoint, WireLocality, WireTopoSnapshot, single_endpoint_set, to_wire_endpoint_li,
   to_wire_locality,
 };
 use anydb_mock_cluster::CrashableMemLog;
@@ -58,24 +58,24 @@ use hio_rpc::{CallOpts, RpcClient, RpcErr};
 use ihash::HashMap;
 use memento_hash::NodeId;
 use quepaxa_io::{ConsensusCfg, PersistRecord, Slot, Snapshot};
-use sonic_rs::JsonValueTrait;
+use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
 #[path = "cs1_srv_hardening_test/relay_and_clock.rs"]
 mod relay_and_clock;
 #[path = "cs1_srv_hardening_test/state_and_perf.rs"]
 mod state_and_perf;
 
-pub(super) type TestResult = Result<(), Box<dyn Error>>;
-pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) type TestResult = Result<(), Box<dyn Error>>;
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
 
 thread_local! {
   static CS1_SEQ: Cell<u64> = const { Cell::new(0) };
 }
 
-pub(super) struct TempDir(pub(super) PathBuf);
+pub(crate) struct TempDir(pub(crate) PathBuf);
 
 impl TempDir {
-  pub(super) fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
+  pub(crate) fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
     let seq = CS1_SEQ.with(|c| {
       let n = c.get() + 1;
       c.set(n);
@@ -90,7 +90,7 @@ impl TempDir {
     Ok(Self(dir))
   }
 
-  pub(super) fn path(&self) -> &Path {
+  pub(crate) fn path(&self) -> &Path {
     &self.0
   }
 }
@@ -101,12 +101,12 @@ impl Drop for TempDir {
   }
 }
 
-pub(super) fn free_tcp_addr() -> Result<SocketAddr, Box<dyn Error>> {
+pub(crate) fn free_tcp_addr() -> Result<SocketAddr, Box<dyn Error>> {
   let l = TcpListener::bind("127.0.0.1:0")?;
   Ok(l.local_addr()?)
 }
 
-pub(super) fn free_peer_block() -> Result<SocketAddr, Box<dyn Error>> {
+pub(crate) fn free_peer_block() -> Result<SocketAddr, Box<dyn Error>> {
   for _ in 0..48 {
     if let Ok(u0) = UdpSocket::bind("127.0.0.1:0")
       && let Ok(addr) = u0.local_addr()
@@ -124,11 +124,11 @@ pub(super) fn free_peer_block() -> Result<SocketAddr, Box<dyn Error>> {
   Err("failed to allocate 3 consecutive UDP ports".into())
 }
 
-pub(super) fn peer_offset(base: SocketAddr, off: u16) -> SocketAddr {
+pub(crate) fn peer_offset(base: SocketAddr, off: u16) -> SocketAddr {
   SocketAddr::new(base.ip(), base.port() + off)
 }
 
-pub(super) fn witness_cfg(
+pub(crate) fn witness_cfg(
   dir: &Path,
   peer_base: SocketAddr,
   shard_count: Option<u32>,
@@ -167,7 +167,7 @@ pub(super) fn witness_cfg(
   Ok((cfg, roles))
 }
 
-pub(super) fn loopback_ep(id: u8) -> Result<PlainEndpoint<hio::PlatDriver>, Box<dyn Error>> {
+pub(crate) fn loopback_ep(id: u8) -> Result<PlainEndpoint<hio::PlatDriver>, Box<dyn Error>> {
   Ok(PlainEndpoint::bind(
     current_net_core(),
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -175,7 +175,7 @@ pub(super) fn loopback_ep(id: u8) -> Result<PlainEndpoint<hio::PlatDriver>, Box<
   )?)
 }
 
-pub(super) fn wire_net(port: u16) -> Result<(WireLocality, Vec<WireEndpoint>), Box<dyn Error>> {
+pub(crate) fn wire_net(port: u16) -> Result<(WireLocality, Vec<WireEndpoint>), Box<dyn Error>> {
   let ep_set = single_endpoint_set(
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
     NetClass::Private,
@@ -187,7 +187,7 @@ pub(super) fn wire_net(port: u16) -> Result<(WireLocality, Vec<WireEndpoint>), B
   ))
 }
 
-pub(super) async fn query_witness_status(
+pub(crate) async fn query_witness_status(
   relay: &WitnessRelayMesh,
 ) -> Result<WitnessStatus, Box<dyn Error>> {
   let (reply, rx) = mpmc::one_async();
@@ -239,8 +239,8 @@ fn cs1_04_set_shard_count_and_init_format_enforce_bounds_and_preflight() -> Test
         .await
         .expect_err("invalid or conflicting SetShardCount must fail preflight");
       assert!(
-        matches!(err, RpcErr::App { code: 400, .. }),
-        "expected App(400) for shard_count={bad_sc}, got {err:?}"
+        matches!(err, RpcErr::Status { code: 400, .. }),
+        "expected Status(400) for shard_count={bad_sc}, got {err:?}"
       );
     }
 
@@ -333,7 +333,7 @@ fn cs1_04_set_shard_count_and_init_format_enforce_bounds_and_preflight() -> Test
       )
       .await
       .expect_err("second differing SetShardCount must fail preflight");
-    assert!(matches!(conflict_err, RpcErr::App { code: 400, .. }));
+    assert!(matches!(conflict_err, RpcErr::Status { code: 400, .. }));
     assert!(!query_witness_status(&relay2).await?.fenced);
 
     conn2.close().await;
@@ -457,7 +457,7 @@ fn cs1_44_timing_clamps_snapshot_single_format_and_pf2_13_witness_status_contrac
     let mut bad_topo_bytes = b"ANYDRAIN".to_vec();
     bad_topo_bytes.extend_from_slice(&icode::encode(&WireTopoSnapshotBlob {
       shard_count: 8,
-      snap: TopoSnapshot::default().to_wire(),
+      snap: WireTopoSnapshot::default(),
       ..Default::default()
     }));
     let joint_bytes = icode::encode(&WireJointSnapshot {

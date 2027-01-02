@@ -448,22 +448,28 @@ impl WitnessRelayMesh {
     &self,
     topo_payload: Vec<u8>,
   ) -> SpiDriverResult<ProposalTicket> {
-    rpc_one_with_stop(&self.topo_req_tx, &self.stopped_rx, |reply_tx| {
+    match rpc_one_with_stop(&self.topo_req_tx, &self.stopped_rx, |reply_tx| {
       (topo_payload, reply_tx)
     })
     .await
-    .map_or(Err(SpiDriverErr::Fenced), |res| res)
+    {
+      Some(res) => res,
+      None => Err(SpiDriverErr::Fenced),
+    }
   }
 
   /// Executes a lease operation against core 0's authoritative [`LeaseStateMachine`].
   #[cfg(feature = "role-consensus")]
   pub(in crate::server) async fn call_lease(&self, op: WitnessLeaseOp) -> LeaseRpcResp {
     let (_cancel_tx, cancel_rx) = mpmc::null_async();
-    rpc_one_with_stop(&self.lease_req_tx, &self.stopped_rx, |reply_tx| {
+    match rpc_one_with_stop(&self.lease_req_tx, &self.stopped_rx, |reply_tx| {
       (op, reply_tx, cancel_rx)
     })
     .await
-    .map_or(LeaseRpcResp::Err(WireLeaseErr::NoQuorum), |resp| resp)
+    {
+      Some(resp) => resp,
+      None => LeaseRpcResp::Err(WireLeaseErr::NoQuorum),
+    }
   }
 }
 

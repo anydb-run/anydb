@@ -670,7 +670,10 @@ async fn serve_drain_batch_report<St: RpcStream>(
       if rem.is_zero() {
         break None;
       }
-      let elapsed_ms = u64::try_from(start.elapsed().as_millis()).map_or(u64::MAX, |ms| ms);
+      let elapsed_ms = match u64::try_from(start.elapsed().as_millis()) {
+        Ok(ms) => ms,
+        Err(_err) => u64::MAX,
+      };
       let cur_ms = base_now_ms.saturating_add(elapsed_ms);
       if cur_ms >= resp.deadline_ms {
         break Some(cur_ms);

@@ -377,9 +377,11 @@ async fn revoke_down_leases(
     {
       return;
     }
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis())
-      .map_or(u64::MAX, |ms| ms)
-      .max(target_ttl);
+    let elapsed_ms = match u64::try_from(started.elapsed().as_millis()) {
+      Ok(ms) => ms,
+      Err(_err) => u64::MAX,
+    }
+    .max(target_ttl);
     let batch_start = idx;
     while idx < pending.len() && pending[idx].2 <= elapsed_ms {
       idx += 1;
@@ -409,15 +411,13 @@ async fn revoke_down_leases(
             epoch: lv.epoch,
             seq: lv.seq,
           };
-          if matches!(
-            select(
-              select(stop.wait(), abort_tok.aborted()),
-              relay.call_lease(rev),
-            )
-            .await,
-            Either::Left(_)
-          ) {
-            return;
+          if let Either::Right(LeaseRpcResp::Err(err)) = select(
+            select(stop.wait(), abort_tok.aborted()),
+            relay.call_lease(rev),
+          )
+          .await
+          {
+            log::debug!("witness revoke failed for {}: {err:?}", nid.0);
           }
         }
       }

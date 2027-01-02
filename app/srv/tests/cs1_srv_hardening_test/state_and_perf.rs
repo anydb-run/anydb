@@ -14,7 +14,7 @@ use anydb_cluster_consensus::lease_sm::{
 use anydb_cluster_topo::{TopoOp, single_endpoint_set};
 use anydb_net::Shutdown;
 use anydb_spi_cluster::{DropReason, MemberState, NodeRoleMask, ValueKey};
-use anydb_spi_type::{Epoch, Locality, NetClass, NodeId, PlaneMask, ShardId};
+use anydb_spi_type::{DeadlineMs, Epoch, Locality, NetClass, NodeId, PlaneMask, ShardId};
 use anydb_srv::server::{
   node_topo::{
     M_TOPO_ALLOC_INC, M_TOPO_HEARTBEAT, M_TOPO_LIFECYCLE, MemberUpdate, NodeTopoCoord, SVC_TOPO,
@@ -57,7 +57,7 @@ fn cs1_30_restart_req_id_isolation_apply_ops_hwm_guard_and_early_ring() -> super
         state: MemberState::Active,
         roles: NodeRoleMask::DATA,
         ready_roles: NodeRoleMask::DATA,
-        last_seen_ms: 1,
+        last_seen_ms: DeadlineMs(1),
       },
       // NodeId(0) triggers TopoErr::InvalidNodeId inside preflight, failing the whole ApplyOps.
       TopoOp::UpsertMember {
@@ -68,7 +68,7 @@ fn cs1_30_restart_req_id_isolation_apply_ops_hwm_guard_and_early_ring() -> super
         state: MemberState::Active,
         roles: NodeRoleMask::DATA,
         ready_roles: NodeRoleMask::DATA,
-        last_seen_ms: 1,
+        last_seen_ms: DeadlineMs(1),
       },
     ];
     let err = coord
