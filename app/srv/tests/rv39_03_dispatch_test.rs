@@ -1,6 +1,7 @@
 //! Unit tests for zero-copy local fast-path dispatch and cross-core `NotHeld` isolation (`RV39_03`).
 
 #![cfg(all(feature = "role-obj", feature = "role-kv"))]
+#![recursion_limit = "256"]
 
 use core::cell::Cell;
 use std::{

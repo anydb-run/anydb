@@ -1,4 +1,5 @@
 #![cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
+#![recursion_limit = "256"]
 
 use core::{cell::Cell, time::Duration};
 use std::{

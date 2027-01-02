@@ -1,5 +1,6 @@
 //! Regression tests for RV39_03 (dispatch zero-clone fast path & stale cache) and RV39_02 (bounded takeover & nonblocking ctrl router).
 #![cfg(all(feature = "role-obj", feature = "role-kv", feature = "role-consensus"))]
+#![recursion_limit = "256"]
 
 use core::{cell::Cell, error::Error, time::Duration};
 use std::{

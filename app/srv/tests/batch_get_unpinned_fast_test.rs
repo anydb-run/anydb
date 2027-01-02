@@ -1,4 +1,5 @@
 #![cfg(feature = "role-kv")]
+#![recursion_limit = "256"]
 
 use core::cell::RefCell;
 use std::{
@@ -40,6 +41,14 @@ struct State {
 
 #[derive(Clone, Default)]
 struct SpyStore(Rc<RefCell<State>>);
+
+fn put_item(key: &[u8], val: &[u8]) -> WriteItem {
+  WriteItem {
+    key: key.to_vec(),
+    op: WriteOp::Put(val.to_vec()),
+    cond: WriteCond::None,
+  }
+}
 
 impl SpyStore {
   fn reset(&self) {
@@ -427,22 +436,7 @@ async fn batch_get_unpinned_fast_uses_single_roundtrip_and_falls_back_on_snapsho
   let k1 = find_key(1);
 
   let _ = backend
-    .write_batch(
-      &fences,
-      &[
-        WriteItem {
-          key: k0.clone(),
-          op: WriteOp::Put(b"v0".to_vec()),
-          cond: WriteCond::None,
-        },
-        WriteItem {
-          key: k1.clone(),
-          op: WriteOp::Put(b"v1".to_vec()),
-          cond: WriteCond::None,
-        },
-      ],
-      None,
-    )
+    .write_batch(&fences, &[put_item(&k0, b"v0"), put_item(&k1, b"v1")], None)
     .await
     .expect("seed");
 
