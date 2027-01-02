@@ -40,6 +40,8 @@ use util::{check_deadline, deadline_to_ns};
 
 const BATCH_CONCURRENCY: usize = 32;
 const PENDING_CONFIRM_DRAIN_THRESHOLD: usize = 64;
+const PENDING_CONFIRM_AUTO_BATCH: usize = 32;
+const PENDING_CONFIRM_FAIL_BACKOFF: u8 = 8;
 const MAX_PENDING_CONFIRM_Q: usize = 1024;
 type PendingConfirm = (usize, u64, HlcTs, Vec<u64>);
 
@@ -70,12 +72,16 @@ struct Shared<O, C: WallClock, D: FsExtDriver> {
   clock: HlcClock<C>,
   readers: Rc<Readers>,
   shard_li: Vec<LsmEngine<O, D>>,
+  shard_epochs: Vec<Cell<Epoch>>,
   shard_map: HashMap<ShardId, usize>,
   cdc_cache_li: Vec<RefCell<ShardWalCdcCache>>,
   same_ts_cache: RefCell<Option<SameTsMergeCache>>,
   lock_mgr: PessLockMgr,
   key_gates: KeyGateMgr,
   pending_confirm_q: RefCell<VecDeque<PendingConfirm>>,
+  confirm_drain_gate: intent::ConfirmDrainGate,
+  confirm_backoff_left: Cell<u8>,
+  confirm_overflow_max_ts: Cell<Option<HlcTs>>,
   commit_meter: RefCell<Option<Rc<CommitUsageMeter>>>,
   next_txn_id: Cell<u64>,
   cross_shard_coord_cnt: Cell<u64>,
@@ -113,9 +119,11 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
       return Err(KvErr::Internal(Box::from("shard_li cannot be empty")));
     }
     let mut shard_map = HashMap::with_capacity(shard_li.len());
+    let mut shard_epochs = Vec::with_capacity(shard_li.len());
     for (idx, shard) in shard_li.iter().enumerate() {
       check_mvcc_domain(shard.key_domain())?;
       shard_map.insert(ShardId::new(shard.shard_id()), idx);
+      shard_epochs.push(Cell::new(shard.epoch()));
     }
     let cdc_cache_li = (0..shard_li.len())
       .map(|_| RefCell::new(ShardWalCdcCache::new()))
@@ -125,12 +133,16 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
         clock,
         readers: Rc::default(),
         shard_li,
+        shard_epochs,
         shard_map,
         cdc_cache_li,
         same_ts_cache: RefCell::new(None),
         lock_mgr: PessLockMgr::new(),
         key_gates: KeyGateMgr::new(),
         pending_confirm_q: RefCell::new(VecDeque::new()),
+        confirm_drain_gate: intent::ConfirmDrainGate::default(),
+        confirm_backoff_left: Cell::new(0),
+        confirm_overflow_max_ts: Cell::new(None),
         commit_meter: RefCell::new(None),
         next_txn_id: Cell::new(1),
         cross_shard_coord_cnt: Cell::new(0),
@@ -163,6 +175,24 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
   /// Overrides the lease owner identifier reported in [`ShardFence`].
   pub fn set_owner(&self, owner: NodeId) {
     self.shared.owner.set(owner);
+  }
+
+  #[inline]
+  pub(super) fn shard_epoch(&self, shard_idx: usize) -> Epoch {
+    self.shared.shard_epochs[shard_idx].get()
+  }
+
+  /// Advances or updates the authoritative fencing epoch tracked for `shard`.
+  pub fn set_shard_epoch(&self, shard: ShardId, epoch: Epoch) -> KvResult<()> {
+    let Some(&idx) = self.shared.shard_map.get(&shard) else {
+      return Err(KvErr::KeyNotFound);
+    };
+    self.shared.shard_epochs[idx].set(epoch);
+    self
+      .shared
+      .lock_mgr
+      .purge_shard_mismatched_epoch(shard, epoch);
+    Ok(())
   }
 
   /// Registers a single-point commit-boundary namespace storage meter on this store.
@@ -215,7 +245,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
         .shared
         .shard_li
         .first()
-        .map_or(Epoch::new(self.shared.epoch), LsmEngine::epoch);
+        .map_or(Epoch::new(self.shared.epoch), |_| self.shard_epoch(0));
       return Err(KvErr::StaleEpoch {
         expected: fallback_epoch,
         actual: Epoch::new(0),
@@ -226,8 +256,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     let mut seen_set = (fence_li.len() > 8).then(|| HashSet::with_capacity(fence_li.len()));
     for f in fence_li {
       if let Some(&idx) = self.shared.shard_map.get(&f.shard) {
-        let eng = &self.shared.shard_li[idx];
-        self.verify_fence_entry(*f, auth_owner, eng.epoch())?;
+        self.verify_fence_entry(*f, auth_owner, self.shard_epoch(idx))?;
         if let Some(set) = seen_set.as_mut() {
           set.insert(f.shard);
         } else if !inline_seen[..inline_len].contains(&f.shard) {
@@ -245,7 +274,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
       );
       if !present {
         return Err(KvErr::StaleEpoch {
-          expected: eng.epoch(),
+          expected: self.shard_epoch(shard_idx),
           actual: Epoch::new(0),
         });
       }
@@ -283,7 +312,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
         .shared
         .shard_li
         .first()
-        .map_or(Epoch::new(self.shared.epoch), LsmEngine::epoch);
+        .map_or(Epoch::new(self.shared.epoch), |_| self.shard_epoch(0));
       return Err(KvErr::StaleEpoch {
         expected: fallback_epoch,
         actual: Epoch::new(0),
@@ -291,8 +320,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     }
     for fence in fence_li {
       if let Some(&idx) = self.shared.shard_map.get(&fence.shard) {
-        let eng = &self.shared.shard_li[idx];
-        self.verify_fence_entry(*fence, auth_owner, eng.epoch())?;
+        self.verify_fence_entry(*fence, auth_owner, self.shard_epoch(idx))?;
       }
     }
     Ok(())
@@ -308,7 +336,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
     Ok(ShardFence::new(
       ShardId::new(engine.shard_id()),
       self.shared.owner.get(),
-      engine.epoch(),
+      self.shard_epoch(shard_idx),
     ))
   }
 
@@ -345,7 +373,7 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
       if fence_li.iter().any(|fence| fence.shard == shard) {
         continue;
       }
-      fence_li.push(ShardFence::new(shard, auth_owner, engine.epoch()));
+      fence_li.push(ShardFence::new(shard, auth_owner, self.shard_epoch(idx)));
     }
     fence_li.sort_unstable_by_key(|fence| fence.shard);
     Ok(fence_li)
@@ -431,10 +459,12 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C
     safe_ts: HlcTs,
     absorbed_seq: Option<u64>,
   ) -> KvResult<TxnCleanupStats> {
-    self.drain_pending_confirms().await;
+    let _drain_guard = self.shared.confirm_drain_gate.acquire().await;
+    self.drain_pending_confirms_for_cleanup().await;
     let effective_safe_ts = self
       .oldest_local_read_ts()
       .map_or(safe_ts, |oldest| safe_ts.min(prev_ts(oldest)));
+    self.reconcile_overflow_confirms(effective_safe_ts).await?;
     let safe_point = TxnCleanupSafePoint {
       safe_ts: effective_safe_ts,
       absorbed_seq,

@@ -73,22 +73,11 @@ const fn initial_coalesce_lookahead(limit: usize) -> usize {
 }
 
 #[inline]
-const fn next_coalesce_lookahead(cur: usize, limit: usize) -> usize {
-  let stepped = match cur {
-    0 | 1 => 4,
-    2..=4 => 8,
-    5..=8 => 16,
-    _ => MAX_COALESCE_LOOKAHEAD_BLOCKS,
-  };
-  let cap = if limit < MAX_COALESCE_LOOKAHEAD_BLOCKS {
-    limit
+const fn next_coalesce_lookahead(limit: usize) -> usize {
+  if limit < MAX_COALESCE_LOOKAHEAD_BLOCKS {
+    if limit == 0 { 1 } else { limit }
   } else {
     MAX_COALESCE_LOOKAHEAD_BLOCKS
-  };
-  if stepped > cap {
-    if cap == 0 { 1 } else { cap }
-  } else {
-    stepped
   }
 }
 
@@ -287,7 +276,7 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
       .remove(&cur_idx)
       .ok_or_else(|| LsmErr::Obj(Box::from("missing head SST coalesced block")))?;
     st.coalesced_buf.extend(fetched);
-    st.coalesce_lookahead = next_coalesce_lookahead(lookahead, self.opts.limit);
+    st.coalesce_lookahead = next_coalesce_lookahead(self.opts.limit);
     st.next_decode_idx += 1;
     Ok(head)
   }

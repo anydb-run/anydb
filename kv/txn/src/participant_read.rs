@@ -103,9 +103,9 @@ pub(crate) async fn batch_scan_intent_and_latest_raw<O: ObjStore, D: FsExtDriver
   engine: &LsmEngine<O, D>,
   key_li: &[&[u8]],
 ) -> KvResult<Vec<RawScanRows>> {
-  let bounds: Vec<(Vec<u8>, Vec<u8>)> = key_li
+  let bounds: Vec<(MvccKeyBuf, MvccKeyBuf)> = key_li
     .iter()
-    .map(|key| (encode_user_prefix(key), encode_user_end(key)))
+    .map(|key| (MvccKeyBuf::user_prefix(key), MvccKeyBuf::user_end(key)))
     .collect();
   let reqs: Vec<PrefixScanReq<'_>> = key_li
     .iter()

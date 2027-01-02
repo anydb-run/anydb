@@ -18,7 +18,7 @@ use anydb_kv_txn::{
   PrepareReq, TxnDecision, TxnRecord, TxnTrackRecord, decode_intent_record,
   decode_mvcc_val_with_source, decode_txn_record, decode_txn_track, encode_intent_record,
   encode_mvcc_key, encode_txn_record, encode_txn_track, encode_user_end, encode_user_prefix,
-  participant_cleanup_floor, participant_prepare_with_gate,
+  participant_abort_with_gate, participant_cleanup_floor, participant_prepare_with_gate,
 };
 use anydb_mock_kv::MockWallClock;
 use anydb_mock_obj::MemObjStore;
@@ -37,6 +37,8 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 #[derive(Default)]
 struct HookState {
   fail_wal_put_prefix: Option<&'static str>,
+  pause_put_prefix: Option<&'static str>,
+  pause_put_skip_cnt: usize,
   pause_get_prefix: Option<&'static str>,
   pause_skip_cnt: usize,
   paused: bool,
@@ -53,6 +55,15 @@ struct HookObjStore {
 impl HookObjStore {
   fn arm_fail_next_wal_put(&self, prefix: &'static str) {
     self.st.borrow_mut().fail_wal_put_prefix = Some(prefix);
+  }
+
+  fn arm_pause_put(&self, prefix: &'static str, skip_cnt: usize) {
+    let mut s = self.st.borrow_mut();
+    s.pause_put_prefix = Some(prefix);
+    s.pause_put_skip_cnt = skip_cnt;
+    s.paused = false;
+    s.entered_waker = None;
+    s.release_waker = None;
   }
 
   fn arm_pause_get(&self, prefix: &'static str, skip_cnt: usize) {
@@ -79,6 +90,23 @@ impl HookObjStore {
       }
     }
     WaitPaused(Rc::clone(&self.st)).await;
+  }
+
+  fn wait_release(&self) -> impl Future<Output = ()> {
+    struct WaitRelease(Rc<RefCell<HookState>>);
+    impl Future for WaitRelease {
+      type Output = ();
+      fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut s = self.0.borrow_mut();
+        if !s.paused {
+          Poll::Ready(())
+        } else {
+          s.release_waker = Some(cx.waker().clone());
+          Poll::Pending
+        }
+      }
+    }
+    WaitRelease(Rc::clone(&self.st))
   }
 
   fn release(&self) {
@@ -115,20 +143,44 @@ impl ObjStreamStore for HookObjStore {
 
 impl ObjStore for HookObjStore {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    let should_fail = {
+    let (should_fail, should_pause) = {
       let mut s = self.st.borrow_mut();
-      match s.fail_wal_put_prefix {
+      let fail = match s.fail_wal_put_prefix {
         Some(pfx) if key.as_str().starts_with(pfx) => {
           s.fail_wal_put_prefix = None;
           true
         }
         _ => false,
-      }
+      };
+      let pause = if !fail {
+        match s.pause_put_prefix {
+          Some(pfx) if key.as_str().starts_with(pfx) => {
+            if s.pause_put_skip_cnt > 0 {
+              s.pause_put_skip_cnt -= 1;
+              false
+            } else {
+              s.pause_put_prefix = None;
+              s.paused = true;
+              true
+            }
+          }
+          _ => false,
+        }
+      } else {
+        false
+      };
+      (fail, pause)
     };
     if should_fail {
       return Err(ObjErr::Backend(Box::from(
         "injected transient confirm error",
       )));
+    }
+    if should_pause {
+      if let Some(w) = self.st.borrow_mut().entered_waker.take() {
+        w.wake();
+      }
+      self.wait_release().await;
     }
     self.inner.put(key, data, cond).await
   }
@@ -154,20 +206,7 @@ impl ObjStore for HookObjStore {
       if let Some(w) = self.st.borrow_mut().entered_waker.take() {
         w.wake();
       }
-      struct WaitRelease(Rc<RefCell<HookState>>);
-      impl Future for WaitRelease {
-        type Output = ();
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-          let mut s = self.0.borrow_mut();
-          if !s.paused {
-            Poll::Ready(())
-          } else {
-            s.release_waker = Some(cx.waker().clone());
-            Poll::Pending
-          }
-        }
-      }
-      WaitRelease(Rc::clone(&self.st)).await;
+      self.wait_release().await;
     }
     self.inner.get(key).await
   }
@@ -271,13 +310,50 @@ async fn gv6_21_confirm_error_retries_and_queue_stays_bounded() -> TestResult {
       store.pending_confirm_cnt()
     );
   }
+
+  // 4. Cancelling `cleanup_confirmed_txns` mid-`.await` preserves queued confirms & releases gate.
+  let mut tx_cancel = store.begin(None).await?;
+  tx_cancel.put(k0.clone(), b"cancel_a".to_vec())?;
+  tx_cancel.put(k1.clone(), b"cancel_b".to_vec())?;
+  let cancel_ts = tx_cancel.commit(&fences, None).await?.commit_ts;
+  let queued_before_cancel = store.pending_confirm_cnt();
+  assert!(queued_before_cancel > 0);
+  {
+    let mut fut =
+      Box::pin(store.cleanup_confirmed_txns(HlcTs::new(cancel_ts.physical_ms + 1_000, 0), None));
+    let mut cx = Context::from_waker(Waker::noop());
+    if fut.as_mut().poll(&mut cx).is_pending() {
+      drop(fut);
+      assert_eq!(
+        store.pending_confirm_cnt(),
+        queued_before_cancel,
+        "cancelled drain must not lose queued confirmation entries"
+      );
+    }
+  }
+  let post_cancel = store
+    .cleanup_confirmed_txns(HlcTs::new(cancel_ts.physical_ms + 1_000, 0), None)
+    .await?;
+  assert!(post_cancel.cleaned_cnt >= 1);
+  assert_eq!(store.pending_confirm_cnt(), 0);
   let _ = fs::remove_dir_all(&dir);
   Ok(())
 }
 
 #[hio::test]
 async fn gv6_70_poll_cdc_halts_when_refill_lowers_resolved_ts() -> TestResult {
-  let dir = next_dir("gv6-70");
+  run_gv6_70_case("gv6-70", 63, 777, false).await?;
+  run_gv6_70_case("gv6-70-empty-out", 64, 778, true).await?;
+  Ok(())
+}
+
+async fn run_gv6_70_case(
+  tag: &str,
+  skip_seq: u32,
+  blk_txn_id: u64,
+  abort_and_verify: bool,
+) -> TestResult {
+  let dir = next_dir(tag);
   let obj = HookObjStore::default();
   let clock = HlcClock::new(MockWallClock::new(10_000), 500)?;
   let driver = hio::try_current_driver().ok_or("missing hio driver")?;
@@ -319,24 +395,26 @@ async fn gv6_70_poll_cdc_halts_when_refill_lowers_resolved_ts() -> TestResult {
   let t0 = store.write_batch(&fences, &batch_t0, None).await?;
   let s0 = store.shard(0).ok_or("missing shard 0")?;
   let _ = s0.flush_wal().await?;
+  let mut expected_post_t0 = Vec::new();
   for idx in 0..6_u32 {
     let mut tx_more = store.begin(None).await?;
     tx_more.put(k0.clone(), format!("more{idx}").into_bytes())?;
     let t_more = tx_more.commit(&fences, None).await?.commit_ts;
     assert!(t_more > t0);
+    expected_post_t0.push(t_more);
     let _ = s0.flush_wal().await?;
   }
 
   let mut tx1 = store.begin(None).await?;
   tx1.put(k1.clone(), b"s1".to_vec())?;
-  let _ = tx1.commit(&fences, None).await?;
+  let t_s1 = tx1.commit(&fences, None).await?.commit_ts;
+  expected_post_t0.push(t_s1);
   let s1 = store.shard(1).ok_or("missing shard 1")?;
   let _ = s1.flush_wal().await?;
 
-  // After skipping 63 events at `t0`, shard 0's queue empties at `(t0, 64)` and triggers refill.
-  // `wal/4..wal/7` evicted `wal/2` from the 4-slot decoded cache, so refill re-reads `wal/2`.
+  // Refilling shard 0 after `wal/1` re-reads evicted `wal/2` while an earlier intent is prepared.
   obj.arm_pause_get("shard/0/wal/00000000000000000002", 1);
-  let after = CdcCursor::new(t0, 63);
+  let after = CdcCursor::new(t0, skip_seq);
   let store_poll = store.clone();
   let poll_task = spawn_local(async move { store_poll.poll_cdc(after, 4, None).await });
   obj.wait_paused().await;
@@ -348,13 +426,13 @@ async fn gv6_70_poll_cdc_halts_when_refill_lowers_resolved_ts() -> TestResult {
     s0,
     &p_clock,
     PrepareReq {
-      txn_id: 777,
+      txn_id: blk_txn_id,
       start_ts: old_start,
       primary_key: intent_key.clone(),
       is_primary: true,
       lock_ttl_ms: 5_000,
       item_li: vec![PrepareItem {
-        key: intent_key,
+        key: intent_key.clone(),
         op: WriteOp::Put(b"pending".to_vec()),
         cond: WriteCond::None,
         txn_source: 0,
@@ -373,6 +451,25 @@ async fn gv6_70_poll_cdc_halts_when_refill_lowers_resolved_ts() -> TestResult {
     page.event_li
   );
   assert_eq!(page.next_cursor, after);
+  if abort_and_verify {
+    assert!(!page.has_more);
+    participant_abort_with_gate(s0, blk_txn_id, old_start, &intent_key, store.key_gates()).await?;
+    let _ = s0.flush_wal().await?;
+    let mut emitted_ts = Vec::new();
+    let mut cursor = after;
+    loop {
+      let p = store.poll_cdc(cursor, 64, None).await?;
+      for ev in &p.event_li {
+        emitted_ts.push(ev.commit_ts);
+      }
+      cursor = p.next_cursor;
+      if !p.has_more {
+        break;
+      }
+    }
+    expected_post_t0.sort();
+    assert_eq!(emitted_ts, expected_post_t0);
+  }
   let _ = fs::remove_dir_all(&dir);
   Ok(())
 }
@@ -393,17 +490,18 @@ async fn open_region_cache_test(
 #[hio::test]
 async fn gv6_55_and_gv7_12_store_meter_txn_source_and_delete_range() -> TestResult {
   let dir = next_dir("gv6-55-7-12");
-  let obj = MemObjStore::new();
-  let store = open_store(&dir, 2, 1, obj, 70_000).await;
+  let obj = HookObjStore::default();
+  let store = open_store(&dir, 2, 1, obj.clone(), 70_000).await;
   let fences = collect_fences(&store, 2);
   let meter = Rc::new(CommitUsageMeter::new());
   store.set_commit_meter(Rc::clone(&meter));
 
-  let mut k_a = vec![b'n', 0, 0, 0, 1, b'_'];
-  k_a.extend_from_slice(b"a");
-  let mut k_b = vec![b'n', 0, 0, 0, 1, b'_'];
-  k_b.extend_from_slice(b"b");
-  // Ensure keys hit distinct shards or at least commit atomically with single-pass meter observation.
+  // Force keys across two distinct shards with metered `b't'` and `b'm'` namespaces.
+  assert_ne!(fences[0].shard, fences[1].shard);
+  let k_a = find_key_on_shard(&store, fences[0].shard, "t")?;
+  let k_b = find_key_on_shard(&store, fences[1].shard, "m")?;
+  assert_eq!(KvNamespace::from_key(&k_a), Some(KvNamespace::TableData));
+  assert_eq!(KvNamespace::from_key(&k_b), Some(KvNamespace::CatalogMeta));
   let _ = store
     .write_batch(
       &fences,
@@ -422,8 +520,11 @@ async fn gv6_55_and_gv7_12_store_meter_txn_source_and_delete_range() -> TestResu
       None,
     )
     .await?;
-  let delta = meter.snapshot().get(&KvNamespace::Namespace(1)).copied();
-  assert!(delta.is_some());
+  let delta = meter.snapshot();
+  assert_eq!(delta.data_bytes, (k_a.len() + 10) as i64);
+  assert_eq!(delta.catalog_meta_bytes, (k_b.len() + 20) as i64);
+  assert_eq!(delta.obj_meta_bytes, 0);
+  assert_eq!(delta.write_rows, 2);
 
   // GV7_12: out-of-range txn_source (> u8::MAX) must fail instead of truncating 256 -> 0.
   let mut bad_tx = store.begin(None).await?;
@@ -436,21 +537,85 @@ async fn gv6_55_and_gv7_12_store_meter_txn_source_and_delete_range() -> TestResu
     .ok_or("txn_source=256 must be rejected")?;
   assert_eq!(err, KvErr::InvalidRange);
 
-  // Multi-page delete_range (> 1024 keys) deletes all matching keys.
-  let mut bulk = Vec::with_capacity(1100);
-  for i in 0..1100_u32 {
+  // GV6_55: multi-page delete_range re-checks `start` shard epoch before every page commit.
+  let start_fence = store.shard_fence(b"dz:")?;
+  let start_sid = start_fence.shard;
+  let other_sid = fences
+    .iter()
+    .find(|f| f.shard != start_sid)
+    .ok_or("expected second shard")?
+    .shard;
+  let mut page1_keys = Vec::with_capacity(1024);
+  for i in 0..8192_u32 {
+    let key = format!("dz:a:{i:05}").into_bytes();
+    if store.shard_fence(&key)?.shard == start_sid {
+      page1_keys.push(key);
+      if page1_keys.len() == 1024 {
+        break;
+      }
+    }
+  }
+  assert_eq!(page1_keys.len(), 1024);
+  let mut page2_keys = Vec::with_capacity(32);
+  for i in 0..1024_u32 {
+    let key = format!("dz:b:{i:05}").into_bytes();
+    if store.shard_fence(&key)?.shard == other_sid {
+      page2_keys.push(key);
+      if page2_keys.len() == 32 {
+        break;
+      }
+    }
+  }
+  assert_eq!(page2_keys.len(), 32);
+
+  let mut bulk = Vec::with_capacity(page1_keys.len() + page2_keys.len());
+  for key in page1_keys.iter().chain(page2_keys.iter()) {
     bulk.push(WriteItem {
-      key: format!("dr:{i:04}").into_bytes(),
+      key: key.clone(),
       op: WriteOp::Put(b"x".to_vec()),
       cond: WriteCond::None,
     });
   }
   let _ = store.write_batch(&fences, &bulk, None).await?;
-  let start_fence = store.shard_fence(b"dr:")?;
-  let deleted = store
-    .delete_range(&[start_fence], b"dr:", b"dr;", None)
+
+  let wal_pfx: &'static str = if start_sid.0 == 0 {
+    "shard/0/wal/"
+  } else {
+    "shard/1/wal/"
+  };
+  obj.arm_pause_put(wal_pfx, 0);
+  let store_dr = store.clone();
+  let dr_task = spawn_local(async move {
+    store_dr
+      .delete_range(&[start_fence], b"dz:", b"dz;", None)
+      .await
+  });
+  obj.wait_paused().await;
+  let bumped_epoch = Epoch::new(start_fence.epoch.0.saturating_add(1));
+  store.set_shard_epoch(start_sid, bumped_epoch)?;
+  obj.release();
+
+  let dr_err = dr_task
+    .await?
+    .err()
+    .ok_or("page 2 must fail with StaleEpoch after start shard epoch bump")?;
+  assert_eq!(
+    dr_err,
+    KvErr::StaleEpoch {
+      expected: bumped_epoch,
+      actual: start_fence.epoch,
+    }
+  );
+  // Page 1 deleted its 1024 keys, while page 2 keys on the other shard remain untouched.
+  assert!(store.get(&page1_keys[0], None, None).await?.is_none());
+  assert!(store.get(&page2_keys[0], None, None).await?.is_some());
+  assert!(store.get(&page2_keys[31], None, None).await?.is_some());
+
+  let new_start_fence = store.shard_fence(b"dz:")?;
+  let remaining_deleted = store
+    .delete_range(&[new_start_fence], b"dz:", b"dz;", None)
     .await?;
-  assert_eq!(deleted, 1100);
+  assert_eq!(remaining_deleted, 32);
   let _ = fs::remove_dir_all(&dir);
   Ok(())
 }

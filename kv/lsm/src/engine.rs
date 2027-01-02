@@ -406,15 +406,17 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
       &edit,
       self.inner.cfg.manifest_limits,
     )?;
+    let max_added = edit
+      .add_sst_li
+      .iter()
+      .fold(0_u64, |acc, m| acc.max(m.sst_id));
+    manifest_head.apply_edit_tail(&edit, max_added)?;
     for &del_id in &edit.del_sst_id_li {
       live_sst_ids.remove(&del_id);
     }
-    let mut max_added = 0_u64;
     for meta in &edit.add_sst_li {
       live_sst_ids.insert(meta.sst_id);
-      max_added = max_added.max(meta.sst_id);
     }
-    manifest_head.apply_edit_tail(&edit, max_added);
     Rc::make_mut(level_view).apply_edit_owned(edit.add_sst_li, &edit.del_sst_id_li);
     st.manifest_ckpt_ver = new_ckpt_ver;
     st.manifest_edits_since_ckpt = new_edits_since_ckpt;

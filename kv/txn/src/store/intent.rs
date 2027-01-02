@@ -1,29 +1,39 @@
 //! Durable 2PC intent resolution helpers and per-core serialization gates for [`LsmKvStore`].
 
-use core::cell::RefCell;
+use core::{
+  cell::{Cell, RefCell},
+  future::Future,
+  pin::Pin,
+  task::{Context, Poll, Waker},
+};
 use std::rc::Rc;
 
 use anydb_kv_lsm::{GatePermit, WriteGates};
 use anydb_spi_kv::{KvErr, KvResult};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
+use anydb_spi_type::ShardId;
 use hio_exec::cold_stack;
 use hio_trait::FsExtDriver;
 use hlc_clock::{HlcTs, WallClock};
 use ihash::HashMap;
 
-use super::{LsmKvStore, MAX_PENDING_CONFIRM_Q, PENDING_CONFIRM_DRAIN_THRESHOLD, PendingConfirm};
+use super::{
+  LsmKvStore, MAX_PENDING_CONFIRM_Q, PENDING_CONFIRM_AUTO_BATCH, PENDING_CONFIRM_DRAIN_THRESHOLD,
+  PENDING_CONFIRM_FAIL_BACKOFF, PendingConfirm,
+};
 use crate::{
   mvcc::{
-    MvccKeyBuf, decode_intent_key_slice, decode_mvcc_key_slice, decode_mvcc_val, is_meta_key,
-    next_raw_key,
+    MvccKeyBuf, decode_intent_key_slice, decode_mvcc_key_slice, decode_mvcc_val, decode_txn_key,
+    encode_txn_key, is_meta_key, next_raw_key, txn_key_end,
   },
   participant::{IntentRecord, TxnDecision, TxnStatus, map_lsm_err, read_txn_raw},
   participant_cleanup::{
-    ConfirmStatus, participant_confirm_shards_with_gate, read_txn_cleanup_floor,
+    ConfirmStatus, participant_confirm_shards_with_gate, read_txn_cleanup_floor, read_txn_track_raw,
   },
   participant_codec::decode_intent_record_with_flag,
   participant_resolve::{
-    UnlockGateReq, participant_abort_with_gate, participant_status, participant_unlock_with_gate,
+    UnlockGateReq, participant_abort_with_gate, participant_commit_with_gate, participant_status,
+    participant_unlock_with_gate,
   },
 };
 
@@ -95,6 +105,95 @@ impl KeyGateMgr {
   }
 }
 
+#[derive(Default)]
+pub(super) struct ConfirmDrainGate {
+  active: Cell<bool>,
+  next_waiter_id: Cell<u64>,
+  waiters: RefCell<Vec<(u64, Waker)>>,
+}
+
+pub(super) struct ConfirmDrainGuard<'a>(&'a ConfirmDrainGate);
+
+impl Drop for ConfirmDrainGuard<'_> {
+  fn drop(&mut self) {
+    self.0.active.set(false);
+    let wake_li: Vec<Waker> = self
+      .0
+      .waiters
+      .borrow_mut()
+      .drain(..)
+      .map(|(_, w)| w)
+      .collect();
+    for w in wake_li {
+      w.wake();
+    }
+  }
+}
+
+pub(super) struct AcquireConfirmDrain<'a> {
+  gate: &'a ConfirmDrainGate,
+  waiter_id: u64,
+  acquired: bool,
+}
+
+impl Drop for AcquireConfirmDrain<'_> {
+  fn drop(&mut self) {
+    if !self.acquired {
+      self
+        .gate
+        .waiters
+        .borrow_mut()
+        .retain(|(id, _)| *id != self.waiter_id);
+    }
+  }
+}
+
+impl<'a> Future for AcquireConfirmDrain<'a> {
+  type Output = ConfirmDrainGuard<'a>;
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    if !self.gate.active.get() {
+      self.gate.active.set(true);
+      self.acquired = true;
+      self
+        .gate
+        .waiters
+        .borrow_mut()
+        .retain(|(id, _)| *id != self.waiter_id);
+      return Poll::Ready(ConfirmDrainGuard(self.gate));
+    }
+    let mut waiters = self.gate.waiters.borrow_mut();
+    if let Some((_, slot)) = waiters.iter_mut().find(|(id, _)| *id == self.waiter_id) {
+      if !slot.will_wake(cx.waker()) {
+        *slot = cx.waker().clone();
+      }
+    } else {
+      waiters.push((self.waiter_id, cx.waker().clone()));
+    }
+    Poll::Pending
+  }
+}
+
+impl ConfirmDrainGate {
+  pub(super) fn try_acquire(&self) -> Option<ConfirmDrainGuard<'_>> {
+    if self.active.get() {
+      return None;
+    }
+    self.active.set(true);
+    Some(ConfirmDrainGuard(self))
+  }
+
+  pub(super) fn acquire(&self) -> AcquireConfirmDrain<'_> {
+    let waiter_id = self.next_waiter_id.get().wrapping_add(1);
+    self.next_waiter_id.set(waiter_id);
+    AcquireConfirmDrain {
+      gate: self,
+      waiter_id,
+      acquired: false,
+    }
+  }
+}
+
 impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
   pub(super) fn push_pending_confirm(&self, item: PendingConfirm) {
     let (primary_shard, txn_id, start_ts, confirmed_shard_li) = item;
@@ -111,7 +210,14 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
       return;
     }
     while q.len() >= MAX_PENDING_CONFIRM_Q {
-      q.pop_front();
+      if let Some((_, _, evicted_ts, _)) = q.pop_front() {
+        let next_max = self
+          .shared
+          .confirm_overflow_max_ts
+          .get()
+          .map_or(evicted_ts, |prev| prev.max(evicted_ts));
+        self.shared.confirm_overflow_max_ts.set(Some(next_max));
+      }
     }
     q.push_back((primary_shard, txn_id, start_ts, confirmed_shard_li));
   }
@@ -119,22 +225,37 @@ impl<O: ObjStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
 
 impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C, D> {
   pub(super) async fn maybe_drain_pending_confirms(&self) {
-    if self.shared.pending_confirm_q.borrow().len() >= PENDING_CONFIRM_DRAIN_THRESHOLD {
-      self.drain_pending_confirms().await;
+    if self.shared.pending_confirm_q.borrow().len() < PENDING_CONFIRM_DRAIN_THRESHOLD {
+      return;
+    }
+    let backoff = self.shared.confirm_backoff_left.get();
+    if backoff > 0 {
+      self.shared.confirm_backoff_left.set(backoff - 1);
+      return;
+    }
+    let Some(_drain_guard) = self.shared.confirm_drain_gate.try_acquire() else {
+      return;
+    };
+    self
+      .drain_pending_confirms_bounded(PENDING_CONFIRM_AUTO_BATCH)
+      .await;
+  }
+
+  pub(super) async fn drain_pending_confirms_for_cleanup(&self) {
+    self.shared.confirm_backoff_left.set(0);
+    let batch_len = self.shared.pending_confirm_q.borrow().len();
+    if batch_len > 0 {
+      self.drain_pending_confirms_bounded(batch_len).await;
     }
   }
 
-  pub(super) async fn drain_pending_confirms(&self) {
-    let batch_len = self.shared.pending_confirm_q.borrow().len();
-    if batch_len == 0 {
-      return;
-    }
-    let mut retry_li: Vec<PendingConfirm> = Vec::new();
-    for _ in 0..batch_len {
-      let Some(item) = self.shared.pending_confirm_q.borrow_mut().pop_front() else {
+  async fn drain_pending_confirms_bounded(&self, max_steps: usize) {
+    for _ in 0..max_steps {
+      let Some((primary_shard, txn_id, start_ts, confirmed_shard_li)) =
+        self.shared.pending_confirm_q.borrow().front().cloned()
+      else {
         break;
       };
-      let (primary_shard, txn_id, start_ts, confirmed_shard_li) = item;
       match participant_confirm_shards_with_gate(
         &self.shared.shard_li[primary_shard],
         txn_id,
@@ -144,18 +265,166 @@ impl<O: ObjStore + ObjStreamStore, C: WallClock, D: FsExtDriver> LsmKvStore<O, C
       )
       .await
       {
-        Ok(
-          ConfirmStatus::AllConfirmed
-          | ConfirmStatus::AlreadyCleaned
-          | ConfirmStatus::PendingOthers { .. },
-        )
-        | Err(KvErr::KeyNotFound) => {}
-        Err(_err) => retry_li.push((primary_shard, txn_id, start_ts, confirmed_shard_li)),
+        Ok(ConfirmStatus::PendingOthers { .. }) => {
+          let mut q = self.shared.pending_confirm_q.borrow_mut();
+          if let Some(pos) = q
+            .iter()
+            .position(|(ps, id, ts, _)| *ps == primary_shard && *id == txn_id && *ts == start_ts)
+          {
+            q[pos].3.retain(|sid| !confirmed_shard_li.contains(sid));
+            if q[pos].3.is_empty() {
+              q.remove(pos);
+            }
+          }
+          self.shared.confirm_backoff_left.set(0);
+        }
+        Ok(ConfirmStatus::AllConfirmed | ConfirmStatus::AlreadyCleaned)
+        | Err(KvErr::KeyNotFound) => {
+          let mut q = self.shared.pending_confirm_q.borrow_mut();
+          if let Some(pos) = q
+            .iter()
+            .position(|(ps, id, ts, _)| *ps == primary_shard && *id == txn_id && *ts == start_ts)
+          {
+            q.remove(pos);
+          }
+          self.shared.confirm_backoff_left.set(0);
+        }
+        Err(_err) => {
+          // Keep the front entry in the shared queue for cancel-safe retry and stop this round.
+          self
+            .shared
+            .confirm_backoff_left
+            .set(PENDING_CONFIRM_FAIL_BACKOFF);
+          break;
+        }
       }
     }
-    for item in retry_li {
-      self.push_pending_confirm(item);
+  }
+
+  /// Reconciles primary `TxnTrackRecord` entries up to `max_safe_ts` when the in-memory
+  /// confirmation queue reached capacity and evicted older entries.
+  pub(super) async fn reconcile_overflow_confirms(&self, max_safe_ts: HlcTs) -> KvResult<()> {
+    let Some(overflow_ts) = self.shared.confirm_overflow_max_ts.get() else {
+      return Ok(());
+    };
+    let limit_ts = overflow_ts.min(max_safe_ts);
+    let scan_end = txn_key_end();
+    for primary_idx in 0..self.shared.shard_li.len() {
+      let primary_eng = &self.shared.shard_li[primary_idx];
+      let mut cursor = encode_txn_key(HlcTs::ZERO, 0);
+      loop {
+        let rows = cold_stack(primary_eng.scan(&cursor, &scan_end, false, 256))
+          .await
+          .map_err(map_lsm_err)?;
+        let row_cnt = rows.len();
+        if row_cnt == 0 {
+          break;
+        }
+        let mut last_key = Vec::new();
+        let mut reached_limit = false;
+        for (raw_k, _raw_v) in rows {
+          last_key = raw_k;
+          let Some((start_ts, txn_id)) = decode_txn_key(&last_key) else {
+            continue;
+          };
+          if start_ts > limit_ts {
+            reached_limit = true;
+            break;
+          }
+          let Some(rec) = read_txn_raw(primary_eng, start_ts, txn_id).await? else {
+            continue;
+          };
+          if !rec.is_primary || matches!(rec.decision, TxnDecision::Pending) {
+            continue;
+          }
+          let Some(track) = read_txn_track_raw(primary_eng, start_ts, txn_id).await? else {
+            continue;
+          };
+          if track.pending_shard_li.is_empty() {
+            continue;
+          }
+          let mut confirmed = Vec::new();
+          for &sid in &track.pending_shard_li {
+            if sid == primary_eng.shard_id() {
+              confirmed.push(sid);
+              continue;
+            }
+            let Some(&sec_idx) = self.shared.shard_map.get(&ShardId::new(sid)) else {
+              continue;
+            };
+            let sec_eng = &self.shared.shard_li[sec_idx];
+            let ok = match rec.decision {
+              TxnDecision::Committed { commit_ts } => {
+                match participant_commit_with_gate(
+                  sec_eng,
+                  &self.shared.clock,
+                  txn_id,
+                  start_ts,
+                  commit_ts,
+                  &self.shared.key_gates,
+                )
+                .await
+                {
+                  Ok(_) => true,
+                  Err(KvErr::Conflict) => matches!(
+                    participant_status(sec_eng, txn_id, start_ts).await?,
+                    TxnStatus::Committed { commit_ts: actual } if actual == commit_ts
+                  ),
+                  Err(KvErr::KeyNotFound) => read_txn_cleanup_floor(sec_eng)
+                    .await?
+                    .is_some_and(|f| f.safe_ts >= start_ts),
+                  Err(err) => return Err(err),
+                }
+              }
+              TxnDecision::Aborted => {
+                match participant_abort_with_gate(
+                  sec_eng,
+                  txn_id,
+                  start_ts,
+                  &rec.primary_key,
+                  &self.shared.key_gates,
+                )
+                .await
+                {
+                  Ok(()) => true,
+                  Err(KvErr::Conflict) => matches!(
+                    participant_status(sec_eng, txn_id, start_ts).await?,
+                    TxnStatus::Aborted | TxnStatus::Unknown
+                  ),
+                  Err(err) => return Err(err),
+                }
+              }
+              TxnDecision::Pending => false,
+            };
+            if ok {
+              confirmed.push(sid);
+            }
+          }
+          if !confirmed.is_empty() {
+            participant_confirm_shards_with_gate(
+              primary_eng,
+              txn_id,
+              start_ts,
+              &confirmed,
+              &self.shared.key_gates,
+            )
+            .await
+            .map(|_| ())?;
+          }
+        }
+        if reached_limit || row_cnt < 256 {
+          break;
+        }
+        let Some(next) = next_raw_key(last_key) else {
+          break;
+        };
+        cursor = next;
+      }
     }
+    if overflow_ts <= max_safe_ts {
+      self.shared.confirm_overflow_max_ts.set(None);
+    }
+    Ok(())
   }
 
   async fn confirm_secondary_shard(

@@ -58,11 +58,6 @@ pub fn resolved_ts_from_bounds(
   resolved_ts
 }
 
-/// Validates and extracts `start_ts` directly from encoded 2PC intent bytes without heap allocs.
-fn decode_intent_start_ts_for_cdc(raw: &[u8]) -> Result<HlcTs, CdcPollErr> {
-  decode_intent_start_ts(raw).map_err(CdcPollErr::Kv)
-}
-
 /// Aggregated digest for WAL segments evicted from the front of `ShardWalCdcCache::seg_li`.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct EvictedPrefixMeta {
@@ -476,13 +471,13 @@ impl ShardWalCdcCache {
       for op in rec.op_li() {
         if let Some(user_key) = decode_intent_key_slice(&op.key) {
           if op.kind == WAL_OP_PUT {
-            let start_ts = match decode_intent_start_ts_for_cdc(&op.val) {
+            let start_ts = match decode_intent_start_ts(&op.val) {
               Ok(ts) => ts,
               Err(err) => {
                 if touched {
                   self.cached_min_intent_ts = self.active_intents.values().copied().min();
                 }
-                return Err(err);
+                return Err(CdcPollErr::Kv(err));
               }
             };
             if let Some(slot) = self.active_intents.get_mut(user_key) {

@@ -274,23 +274,28 @@ pub struct WalWindowMeta {
 }
 
 fn validate_wal_seq_range(expected_start: u64, rec_li: &[WalRecord]) -> LsmResult<()> {
-  if rec_li.is_empty() {
+  let Some(first) = rec_li.first() else {
     return Err(LsmErr::Format(FormatErr::Truncated));
-  }
+  };
   let mut expected = expected_start;
-  let mut prev_seq: Option<u64> = None;
-  for rec in rec_li {
-    if rec.seq != expected || prev_seq.is_some_and(|prev| rec.seq <= prev) {
+  if first.seq != expected {
+    return Err(LsmErr::WalSequence {
+      expected,
+      actual: first.seq,
+    });
+  }
+  WalRecord::validate_ops(first.op_li())?;
+  for rec in &rec_li[1..] {
+    expected = expected
+      .checked_add(1)
+      .ok_or(LsmErr::Format(FormatErr::WalTooLarge))?;
+    if rec.seq != expected {
       return Err(LsmErr::WalSequence {
         expected,
         actual: rec.seq,
       });
     }
     WalRecord::validate_ops(rec.op_li())?;
-    prev_seq = Some(rec.seq);
-    expected = expected
-      .checked_add(1)
-      .ok_or(LsmErr::Format(FormatErr::WalTooLarge))?;
   }
   Ok(())
 }
@@ -396,9 +401,14 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
       }
 
       if !page_items.is_empty() {
+        let carry_first = carry.as_ref().map(|&(s, _)| s);
         let mut ready_to_delete: Vec<(u64, ObjKey)> = Vec::with_capacity(page_items.len());
         for (idx, (first_seq, key)) in page_items.iter().enumerate() {
-          let next_first = page_items.get(idx + 1).map(|&(s, _)| s).or(next_after_wm);
+          let next_first = page_items
+            .get(idx + 1)
+            .map(|&(s, _)| s)
+            .or(carry_first)
+            .or(next_after_wm);
           let fully_below_wm = if next_first.is_some_and(|n| n <= wm) {
             // Adjacent segment invariant: all records in [first_seq, next_first) precede wm.
             true
@@ -417,8 +427,9 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
           let epoch = self.inner.cfg.epoch;
           let obj = &self.inner.obj;
           let outcomes = join_bounded(&ready_to_delete, WAL_DELETE_CONCURRENCY, |(_, key)| {
+            let key = key.clone();
             let cond = DeleteCond::fence(scope.clone(), epoch);
-            async move { obj.delete(key, cond).await.map_err(map_obj_err) }
+            async move { obj.delete(&key, cond).await.map_err(map_obj_err) }
           })
           .await?;
           let mut st = self.inner.state.borrow_mut();
@@ -599,7 +610,6 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
     let Some(seg) = self.load_or_cache_wal_seg(first_seq, key).await? else {
       return Ok(None);
     };
-    validate_wal_seq_range(first_seq, &seg.record_li)?;
     Ok(Some(seg.record_li))
   }
 

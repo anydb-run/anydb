@@ -202,19 +202,29 @@ impl ManifestHead {
     Ok((edit, ckpt))
   }
 
-  pub(crate) fn apply_edit_tail(&mut self, edit: &VersionEdit, max_added: u64) {
+  pub(crate) fn apply_edit_tail(&mut self, edit: &VersionEdit, max_added: u64) -> LsmResult<()> {
+    let next_added = if max_added > 0 {
+      Some(
+        max_added
+          .checked_add(1)
+          .ok_or_else(|| overflow_err(SST_ID_OVERFLOW))?,
+      )
+    } else {
+      None
+    };
     self.edit_seq = edit.edit_seq;
     self.epoch = edit.epoch;
     self.next_sst_id = self.next_sst_id.max(edit.next_sst_id);
     self.reserved_sst_floor = self.reserved_sst_floor.max(edit.reserved_sst_floor);
-    if let Some(next_added) = (max_added > 0).then(|| max_added.checked_add(1)).flatten() {
-      self.next_sst_id = self.next_sst_id.max(next_added);
-      self.alloc_sst_next = self.alloc_sst_next.max(next_added);
+    if let Some(next) = next_added {
+      self.next_sst_id = self.next_sst_id.max(next);
+      self.alloc_sst_next = self.alloc_sst_next.max(next);
       self.reserved_sst_end = self.reserved_sst_end.max(self.alloc_sst_next);
     }
     self.wal_flushed_seq = self.wal_flushed_seq.max(edit.wal_flushed_seq);
     self.wal_replay_seq = self.wal_replay_seq.max(edit.wal_replay_seq);
     self.low_watermark_seq = self.low_watermark_seq.max(edit.low_watermark_seq);
     apply_checkpoint_delta(&mut self.checkpoints, edit);
+    Ok(())
   }
 }
