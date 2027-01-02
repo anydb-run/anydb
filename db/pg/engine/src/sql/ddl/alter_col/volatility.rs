@@ -364,6 +364,7 @@ fn pg_sys_func_volatile(name: &str) -> Option<bool> {
     | "to_regrole"
     | "to_regnamespace"
     | "pg_get_expr"
+    | "pg_get_replica_identity_index"
     | "pg_get_indexdef"
     | "pg_get_constraintdef"
     | "pg_get_triggerdef"

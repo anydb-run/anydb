@@ -18,6 +18,7 @@ impl PgSysFunc {
       (Self::PgGetExpr, _) => &["pg_node_tree", "relation", "pretty_bool"],
       (Self::PgGetIndexdef, _) => &["index_oid", "column_no", "pretty_bool"],
       (Self::PgGetConstraintdef, _) => &["constraint_oid", "pretty_bool"],
+      (Self::PgGetReplicaIdentityIndex, _) => &["reloid"],
       (Self::PgGetTriggerdef, _) => &["trigger_oid", "pretty_bool"],
       (Self::PgGetRuledef, _) => &["rule_oid", "pretty_bool"],
       (Self::PgGetViewdef, _) => &["view_oid", "pretty_bool"],

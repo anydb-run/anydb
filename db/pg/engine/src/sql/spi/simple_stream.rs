@@ -351,9 +351,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
       )
       && !is_tier2_stmt(&parsed, stmt_id, text)
-      && !select_has_into(&parsed, stmt_id)
-      && !(matches!(parsed.stmt(stmt_id), Stmt::Select(_))
-        && repl_pub::is_repl_pub_candidate(text));
+      && !select_has_into(&parsed, stmt_id);
     if !cacheable_dml_or_select {
       return run_cancellable_dispatch!(self.dispatch_parsed_single(
         &parsed,

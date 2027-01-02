@@ -5,7 +5,7 @@ use std::{cell::RefCell, mem, rc::Rc};
 use anydb_base::{DatabaseId, LeaseOwnerId, LockStrength, LockWait, OrgId, TableId, now_instant};
 use anydb_catalog::{
   Catalog, Error as CatalogError, SchemaFence, TableLockHolderId, TableLockScope,
-  check_schema_fence, table_lock_holder_key,
+  table_lock_holder_key,
 };
 use anydb_pg_parser::TableLockMode;
 use anydb_pg_proto::pg_error;
@@ -47,7 +47,10 @@ pub(super) fn local_record_weak_lock(
 }
 
 /// Drains the weak fast-path tables of one session that need a commit fence.
-fn take_weak_guard_li(locks: &RefCell<EngineTableLocks>, session: u64) -> Vec<TableLockKey> {
+pub(super) fn take_weak_guard_li(
+  locks: &RefCell<EngineTableLocks>,
+  session: u64,
+) -> Vec<TableLockKey> {
   let mut guard = locks.borrow_mut();
   let Some(state) = guard.sessions.get_mut(&session) else {
     return Vec::new();
@@ -55,7 +58,11 @@ fn take_weak_guard_li(locks: &RefCell<EngineTableLocks>, session: u64) -> Vec<Ta
   mem::take(&mut state.weak_guard_li)
 }
 
-fn restore_weak_guard_li(locks: &RefCell<EngineTableLocks>, session: u64, rest: &[TableLockKey]) {
+pub(super) fn restore_weak_guard_li(
+  locks: &RefCell<EngineTableLocks>,
+  session: u64,
+  rest: &[TableLockKey],
+) {
   if rest.is_empty() {
     return;
   }
@@ -230,7 +237,7 @@ fn record_durable_op(locks: &RefCell<EngineTableLocks>, session: u64, op: TableL
 }
 
 /// Durable holder-row assertions paired with their acquisition upper-bound TSO.
-fn local_guard_li(
+pub(super) fn local_guard_li(
   locks: &RefCell<EngineTableLocks>,
   session: u64,
   owner: LeaseOwnerId,
@@ -608,76 +615,6 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       }
     }
     first_err.map_or(Ok(()), Err)
-  }
-
-  /// Validates every held table-lock holder row live before executing a
-  /// statement, without taking pre-commit KV locks that would block stale-lease
-  /// reclamation while a long statement runs.
-  pub(in crate::sql) async fn guard_statement_table_locks(
-    &mut self,
-    budget: TimeoutBudget,
-  ) -> PgResult<()> {
-    let session = self.advisory_session();
-    let owner = self.engine.cluster.advisory.owner_id();
-    let guard_li = local_guard_li(&self.engine.cluster.table_locks, session, owner);
-    let weak_key_li = take_weak_guard_li(&self.engine.cluster.table_locks, session);
-    let now = now_instant();
-    for (idx, &(org_id, db_id, table_id)) in weak_key_li.iter().enumerate() {
-      let Some(meta) = self
-        .engine
-        .catalog
-        .dir
-        .borrow()
-        .table_by_id(
-          OrgId::new(org_id),
-          DatabaseId::new(db_id),
-          TableId::new(table_id),
-        )
-        .map(|entry| entry.meta.clone())
-      else {
-        continue;
-      };
-      let fence = SchemaFence::from_meta(&meta);
-      if self.engine.is_schema_fence_fresh(&fence, now) {
-        continue;
-      }
-      // Re-verify against authoritative storage only when the node lease proof
-      // is missing or stale, then refresh the local proof instead of wiping it.
-      if let Err(err) = check_schema_fence(&self.engine.backend, &fence, budget).await {
-        restore_weak_guard_li(
-          &self.engine.cluster.table_locks,
-          session,
-          &weak_key_li[idx..],
-        );
-        return Err(pg_error("40001", err.to_string()));
-      }
-      self.engine.record_schema_fence_verified(&fence, now);
-    }
-    if guard_li.is_empty() {
-      return Ok(());
-    }
-    if self.txn.shared.is_none() {
-      let txn = self
-        .begin_txn_with(budget, self.default_isolation_level())
-        .await?;
-      self.txn.shared = Some(SqlTxnOwner::new(txn));
-    }
-    let backend = self.engine.catalog.kv.backend();
-    let guard_refs: Vec<&[u8]> = guard_li.iter().map(|(key, _)| key.as_slice()).collect();
-    let deadline = budget
-      .effective_deadline_checked()
-      .map_err(|err| Box::new(err.to_diag()))?;
-    let raw_li = backend
-      .batch_get(&guard_refs, None, deadline)
-      .await
-      .map_err(kv_diag)?;
-    if raw_li.iter().any(Option::is_none) {
-      return Err(pg_error(
-        "40001",
-        "table lock holder was lost before commit",
-      ));
-    }
-    Ok(())
   }
 }
 

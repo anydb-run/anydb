@@ -692,6 +692,15 @@ static PROC_HEAD_LI: &[PgProcRow] = &[
     's',
     false
   ),
+  p!(
+    11105,
+    "pg_get_replica_identity_index",
+    OidMap::OID,
+    &[OidMap::OID],
+    'f',
+    's',
+    false
+  ),
 ];
 
 /// Total number of builtin `pg_proc` rows.

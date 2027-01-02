@@ -330,6 +330,13 @@ pub(super) fn publication_table_row_li<S: MetaSource>(source: &S, scope_li: &[Sc
       if publication.all_tables {
         let mut table_index = 0;
         while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
+          if source
+            .partition_key(scope.org, scope.db, table.meta.pg_oid)
+            .is_some()
+          {
+            table_index += 1;
+            continue;
+          }
           row_li.push(vec![
             datum::text(publication.name.as_str()),
             datum::text(schema_name_for(source, scope, table.meta.schema_id)),
@@ -437,6 +444,13 @@ pub(super) fn subscription_rel_row_li<S: MetaSource>(source: &S, scope_li: &[Sco
         if publication.all_tables {
           let mut table_index = 0;
           while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
+            if source
+              .partition_key(scope.org, scope.db, table.meta.pg_oid)
+              .is_some()
+            {
+              table_index += 1;
+              continue;
+            }
             row_li.push(vec![
               datum::oid(subscription.oid),
               datum::oid(table.meta.pg_oid),
@@ -513,4 +527,170 @@ pub(super) fn replication_slot_row_li<S: MetaSource>(
     }
   }
   row_li
+}
+
+/// Evaluates publication catalog SRFs against live metadata (`GV6_74`).
+pub(crate) fn eval_pub_srf<S: MetaSource>(
+  ctx: &SysContext,
+  source: &S,
+  name: &str,
+  arg_li: &[OwnedDatum],
+) -> Option<Result<Vec<Row>>> {
+  if name.eq_ignore_ascii_case("pg_get_publication_sequences") {
+    return Some(Ok(Vec::new()));
+  }
+  if !name.eq_ignore_ascii_case("pg_get_publication_tables") {
+    return None;
+  }
+  Some(eval_pub_tables_srf(ctx, source, arg_li))
+}
+
+fn eval_pub_tables_srf<S: MetaSource>(
+  ctx: &SysContext,
+  source: &S,
+  arg_li: &[OwnedDatum],
+) -> Result<Vec<Row>> {
+  let Some(first) = arg_li.first() else {
+    return Ok(Vec::new());
+  };
+  let mut pub_names = Vec::new();
+  let mut relid_filter: Option<u32> = None;
+  if arg_li.len() == 2 && !matches!(arg_li[1], OwnedDatum::Text(_)) {
+    if first.is_null() || arg_li[1].is_null() {
+      return Ok(Vec::new());
+    }
+    collect_pub_names(first, &mut pub_names)?;
+    let Some(relid) = datum::as_i64(&arg_li[1]).and_then(|raw| u32::try_from(raw).ok()) else {
+      return Err(Error::InvalidArgument {
+        function: String::from("pg_get_publication_tables"),
+        reason: "relation OID must be non-negative integer",
+      });
+    };
+    relid_filter = Some(relid);
+  } else {
+    for arg in arg_li {
+      if !arg.is_null() {
+        collect_pub_names(arg, &mut pub_names)?;
+      }
+    }
+  }
+  if pub_names.is_empty() {
+    return Ok(Vec::new());
+  }
+
+  let scope_li = ctx.scope_li(source);
+  let mut row_li = Vec::new();
+  for &scope in &scope_li {
+    for publication in source.publication_li(scope.org, scope.db) {
+      if !pub_names
+        .iter()
+        .any(|wanted| wanted == publication.name.as_str())
+      {
+        continue;
+      }
+      if publication.all_tables {
+        let mut table_index = 0;
+        while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
+          table_index += 1;
+          if source
+            .partition_key(scope.org, scope.db, table.meta.pg_oid)
+            .is_some()
+            || relid_filter.is_some_and(|want| want != table.meta.pg_oid)
+          {
+            continue;
+          }
+          row_li.push(pub_table_srf_row(publication.oid, &table, None)?);
+        }
+        continue;
+      }
+      for pub_table in &publication.table_li {
+        let Some(table) = find_table_by_name(source, scope, &pub_table.schema, &pub_table.name)
+        else {
+          continue;
+        };
+        if source
+          .partition_key(scope.org, scope.db, table.meta.pg_oid)
+          .is_some()
+          || relid_filter.is_some_and(|want| want != table.meta.pg_oid)
+        {
+          continue;
+        }
+        row_li.push(pub_table_srf_row(
+          publication.oid,
+          &table,
+          pub_table.attnames.as_deref(),
+        )?);
+      }
+    }
+  }
+  Ok(row_li)
+}
+
+fn collect_pub_names(datum: &OwnedDatum, out: &mut Vec<String>) -> Result<()> {
+  match datum {
+    OwnedDatum::Text(name) => out.push(name.clone()),
+    OwnedDatum::Array(array) => {
+      for idx in 0..array.len() {
+        if let Some(elem) = array.get_owned(idx)
+          && let Some(name) = datum::as_text(&elem)
+        {
+          out.push(String::from(name));
+        }
+      }
+    }
+    _ => {
+      return Err(Error::InvalidArgument {
+        function: String::from("pg_get_publication_tables"),
+        reason: "publication name must be text or text[]",
+      });
+    }
+  }
+  Ok(())
+}
+
+fn find_table_by_name<S: MetaSource>(
+  source: &S,
+  scope: Scope,
+  schema: &str,
+  name: &str,
+) -> Option<TableSnapshot> {
+  let mut index = 0;
+  while let Some(table) = source.table_at(scope.org, scope.db, index) {
+    if table.meta.name.as_str() == name
+      && schema_name_for(source, scope, table.meta.schema_id) == schema
+    {
+      return Some(table);
+    }
+    index += 1;
+  }
+  None
+}
+
+fn pub_table_srf_row(pub_oid: u32, table: &TableSnapshot, attnames: Option<&str>) -> Result<Row> {
+  let mut attr_li = Vec::new();
+  for col in &table.meta.column_li {
+    if col.dropped || !col.state.is_public() {
+      continue;
+    }
+    if let Some(list) = attnames
+      && !list
+        .split(',')
+        .map(str::trim)
+        .any(|n| n == col.name.as_str())
+    {
+      continue;
+    }
+    let attnum = i16::try_from(col.col_id.get()).map_err(|_| Error::InvalidArgument {
+      function: String::from("pg_get_publication_tables"),
+      reason: "attribute number exceeds int2 range",
+    })?;
+    attr_li.push(OwnedDatum::Int2(attnum));
+  }
+  let attrs = super::catalog_row::build_vector(SqlType::Int2, attr_li)?;
+  Ok(vec![
+    datum::oid(pub_oid),
+    datum::oid(table.meta.pg_oid),
+    attrs,
+    OwnedDatum::Null,
+  ])
 }

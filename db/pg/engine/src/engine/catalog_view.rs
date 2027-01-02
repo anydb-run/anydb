@@ -513,6 +513,12 @@ impl CatalogView for EmbedCatalog {
         return Some(dns_names);
       }
     }
+    if schema
+      .is_none_or(|s| s.eq_ignore_ascii_case("pg_catalog") || s.eq_ignore_ascii_case("public"))
+      && let Some(pub_names) = crate::sql::repl_pub::pub_srf_arg_name_li(name, arg_cnt)
+    {
+      return Some(pub_names);
+    }
     let mut exact: Option<&SqlRoutine> = None;
     let mut wider: Option<&SqlRoutine> = None;
     let mut wider_cnt = 0_usize;
@@ -569,6 +575,12 @@ impl CatalogView for EmbedCatalog {
     }
     if let Some((_, routine)) = best {
       return Some(routine.to_plugin_def());
+    }
+    if schema
+      .is_none_or(|s| s.eq_ignore_ascii_case("pg_catalog") || s.eq_ignore_ascii_case("public"))
+      && let Some(pub_def) = crate::sql::repl_pub::pub_srf_spi_def(name, arg_ty_li)
+    {
+      return Some(pub_def);
     }
     if let Some(target_schema) = schema
       && target_schema != "public"

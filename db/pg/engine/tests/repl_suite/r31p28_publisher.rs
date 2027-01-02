@@ -332,3 +332,112 @@ fn pg4_03_mid_batch_pub_alter_and_quoted_repl_pub() -> TestResult {
   }))?;
   Ok(())
 }
+
+#[test]
+fn gv6_74_pub_srf_and_replica_identity_go_through_sql_engine() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (org, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = try_auth_lookup(org, database, role)
+      .expect("auth lookup requires non-zero tenant and role ids")
+      .identity
+      .clone();
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+
+    run_sql(
+      &mut session,
+      "CREATE TABLE gv6_74_probe (id int8 PRIMARY KEY, note text)",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "INSERT INTO gv6_74_probe VALUES (1, 'pg_get_publication_sequences')",
+    )
+    .await?;
+    // Literal SQL mentioning `pg_get_publication_sequences` must never be
+    // intercepted as a replication catalog query.
+    let probe_rows = run_sql(
+      &mut session,
+      "SELECT note FROM gv6_74_probe WHERE note = 'pg_get_publication_sequences'",
+    )
+    .await?;
+    assert_eq!(probe_rows.len(), 1);
+    assert_eq!(cell_txt(&probe_rows[0], 0), "pg_get_publication_sequences");
+
+    // Partitioned parent table + leaf partition under `FOR ALL TABLES`.
+    run_sql(
+      &mut session,
+      "CREATE TABLE gv6_74_part (id int8, v int8) PARTITION BY RANGE (id)",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE gv6_74_part_0 PARTITION OF gv6_74_part FOR VALUES FROM (0) TO (100)",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE gv6_74_idx (id int8 NOT NULL, code int8 NOT NULL, v text)",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE UNIQUE INDEX gv6_74_idx_code ON gv6_74_idx (code)",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "ALTER TABLE gv6_74_idx REPLICA IDENTITY USING INDEX gv6_74_idx_code",
+    )
+    .await?;
+    run_sql(&mut session, "CREATE PUBLICATION pub_b2a FOR ALL TABLES").await?;
+
+    let seq_rows = run_sql(
+      &mut session,
+      "SELECT P.pubname FROM pg_publication P, \
+       LATERAL pg_get_publication_sequences(P.pubname) GPS \
+       WHERE P.pubname = 'pub_b2a'",
+    )
+    .await?;
+    assert!(seq_rows.is_empty());
+
+    let pub_tbl_rows = run_sql(
+      &mut session,
+      "SELECT c.relname, array_length(gpt.attrs, 1) = c.relnatts \
+       FROM pg_get_publication_tables(ARRAY['pub_b2a']) gpt \
+       JOIN pg_class c ON c.oid = gpt.relid \
+       ORDER BY c.relname",
+    )
+    .await?;
+    let rel_names: Vec<&str> = pub_tbl_rows.iter().map(|r| cell_txt(r, 0)).collect();
+    assert!(!rel_names.contains(&"gv6_74_part"));
+    assert!(rel_names.contains(&"gv6_74_part_0"));
+    assert!(rel_names.contains(&"gv6_74_probe"));
+
+    // Verify `pg_get_replica_identity_index` for DEFAULT PK, USING INDEX, and FULL.
+    let ri_rows = run_sql(
+      &mut session,
+      "SELECT c.relname, i.relname \
+       FROM pg_class c \
+       JOIN pg_namespace n ON n.oid = c.relnamespace \
+       LEFT JOIN pg_class i ON i.oid = pg_get_replica_identity_index(c.oid) \
+       WHERE n.nspname = 'public' AND c.relname IN ('gv6_74_probe', 'gv6_74_idx', 'gv6_74_part_0') \
+       ORDER BY c.relname",
+    )
+    .await?;
+    assert_eq!(ri_rows.len(), 3);
+    assert_eq!(cell_txt(&ri_rows[0], 0), "gv6_74_idx");
+    assert_eq!(cell_txt(&ri_rows[0], 1), "gv6_74_idx_code");
+    assert!(ri_rows[1][1].is_none(), "table without PK must return NULL");
+    assert_eq!(cell_txt(&ri_rows[2], 0), "gv6_74_probe");
+    assert!(
+      ri_rows[2][1].is_some(),
+      "DEFAULT with PK must return PK index"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}

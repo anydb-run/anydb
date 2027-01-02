@@ -94,6 +94,7 @@ pub static PROC_OID: phf::Map<&'static str, u32> = phf::phf_map! {
   "to_regrole" => 11102,
   "to_regnamespace" => 11103,
   "pg_my_temp_schema" => 11104,
+  "pg_get_replica_identity_index" => 11105,
   "count" => 12_101,
   "sum" => 12_102,
   "avg" => 12_103,

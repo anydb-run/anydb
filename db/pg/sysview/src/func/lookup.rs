@@ -182,6 +182,38 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       expression_body: false,
     })
   }
+
+  /// Resolves `pg_get_replica_identity_index(regclass)` from table metadata.
+  pub(super) fn eval_replica_identity_index(&self, arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
+    let Some(oid) = self.resolve_relation_oid_arg(arg_li, "pg_get_replica_identity_index")? else {
+      return Ok(OwnedDatum::Null);
+    };
+    for (org, db) in self.ctx.scope_li(self.source) {
+      let Some(table) = self.source.table_by_oid(org, db, oid) else {
+        continue;
+      };
+      let idx_oid = match table.meta.replica_identity {
+        ReplicaIdentity::Full | ReplicaIdentity::Nothing => None,
+        ReplicaIdentity::Index => table
+          .meta
+          .replica_identity_index_id
+          .and_then(|target_id| table.meta.index(target_id))
+          .map(|idx| idx.pg_oid),
+        ReplicaIdentity::Default => table
+          .meta
+          .index_li
+          .iter()
+          .find(|idx| idx.is_primary)
+          .map(|idx| idx.pg_oid)
+          .or_else(|| {
+            let oid_map = cached_db_oid_map(self.ctx, self.source, org, db);
+            synthesized_pk_index(&table, &oid_map).map(|idx| idx.pg_oid)
+          }),
+      };
+      return Ok(idx_oid.map_or(OwnedDatum::Null, OwnedDatum::Oid));
+    }
+    Ok(OwnedDatum::Null)
+  }
 }
 
 /// Argument mode of one `proargmodes` character, defaulting to `IN`.

@@ -565,9 +565,13 @@ impl<C: CatalogView> Binder<'_, C> {
 
   /// Unifies one scalar operand with one array operand and coerces both to a
   /// common element type.
-  fn unify_any_pair(&mut self, left: ExprId, array: ExprId) -> Result<(ExprId, ExprId)> {
+  fn unify_any_pair(&mut self, left: ExprId, mut array: ExprId) -> Result<(ExprId, ExprId)> {
     let left_ty = self.ty_of(left).sql_type;
-    let arr_ty = self.ty_of(array).sql_type;
+    let mut arr_ty = self.ty_of(array).sql_type;
+    if matches!(arr_ty, SqlType::Int2Vector | SqlType::OidVector) {
+      array = self.cast_expr(array, arr_ty.array_of(), CastContext::Implicit)?;
+      arr_ty = self.ty_of(array).sql_type;
+    }
     if arr_ty != SqlType::Unknown
       && arr_ty != SqlType::Text
       && !arr_ty.is_array()

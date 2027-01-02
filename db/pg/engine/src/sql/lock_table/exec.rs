@@ -1,8 +1,9 @@
 //! Table-lock resolution, acquisition and `LOCK TABLE` statement execution.
 
 use anydb_base::{DatabaseId, TableId, now_instant};
-use anydb_catalog::{SchemaFence, TableLockScope};
+use anydb_catalog::{SchemaFence, TableLockScope, check_schema_fence};
 use anydb_pg_parser::{NodeId, Stmt, StmtId, TableLockMode};
+use anydb_pg_proto::pg_error;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 use hio_sync::AbortToken;
@@ -16,7 +17,8 @@ use super::{
   },
   collect::{LockTargetKind, statement_lock_reqs},
   state::{
-    TableLockKey, local_has_durable_guards, local_has_mode, local_record_weak_lock, mode_rank,
+    TableLockKey, local_guard_li, local_has_durable_guards, local_has_mode, local_record_weak_lock,
+    mode_rank, restore_weak_guard_li, take_weak_guard_li,
   },
 };
 use crate::engine::OrgId;
@@ -523,5 +525,108 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> BridgeCtx<'_, B,
       ));
     }
     Ok(())
+  }
+}
+
+/// Typed guard failure carrying whether autocommit retry without re-acquiring
+/// locks is meaningful.
+pub(in crate::sql) struct TableLockGuardFailure {
+  pub diag: Box<PgDiag>,
+  pub retryable: bool,
+}
+
+impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<B, P> {
+  /// Validates held table-lock guards before statement execution, returning a
+  /// structured failure indicating whether autocommit retry can converge.
+  pub(in crate::sql) async fn guard_statement_table_locks_typed(
+    &mut self,
+    budget: TimeoutBudget,
+  ) -> Result<(), TableLockGuardFailure> {
+    let session = self.advisory_session();
+    let owner = self.engine.cluster.advisory.owner_id();
+    let guard_li = local_guard_li(&self.engine.cluster.table_locks, session, owner);
+    let weak_key_li = take_weak_guard_li(&self.engine.cluster.table_locks, session);
+    let now = now_instant();
+    for (idx, &(org_id, db_id, table_id)) in weak_key_li.iter().enumerate() {
+      let Some(meta) = self
+        .engine
+        .catalog
+        .dir
+        .borrow()
+        .table_by_id(
+          OrgId::new(org_id),
+          DatabaseId::new(db_id),
+          TableId::new(table_id),
+        )
+        .map(|entry| entry.meta.clone())
+      else {
+        continue;
+      };
+      let fence = SchemaFence::from_meta(&meta);
+      if self.engine.is_schema_fence_fresh(&fence, now) {
+        continue;
+      }
+      if let Err(err) = check_schema_fence(&self.engine.backend, &fence, budget).await {
+        restore_weak_guard_li(
+          &self.engine.cluster.table_locks,
+          session,
+          &weak_key_li[idx..],
+        );
+        return Err(TableLockGuardFailure {
+          diag: pg_error("40001", err.to_string()),
+          retryable: false,
+        });
+      }
+      self.engine.record_schema_fence_verified(&fence, now);
+    }
+    if guard_li.is_empty() {
+      return Ok(());
+    }
+    if self.txn.shared.is_none() {
+      let txn = self
+        .begin_txn_with(budget, self.default_isolation_level())
+        .await
+        .map_err(|diag| TableLockGuardFailure {
+          retryable: super::super::plan_run::is_retryable_autocommit_insert_diag(&diag),
+          diag,
+        })?;
+      self.txn.shared = Some(SqlTxnOwner::new(txn));
+    }
+    let backend = self.engine.catalog.kv.backend();
+    let guard_refs: Vec<&[u8]> = guard_li.iter().map(|(key, _)| key.as_slice()).collect();
+    let deadline = budget
+      .effective_deadline_checked()
+      .map_err(|err| TableLockGuardFailure {
+        diag: Box::new(err.to_diag()),
+        retryable: false,
+      })?;
+    let raw_li = backend
+      .batch_get(&guard_refs, None, deadline)
+      .await
+      .map_err(|err| {
+        let diag = kv_diag(err);
+        TableLockGuardFailure {
+          retryable: super::super::plan_run::is_retryable_autocommit_insert_diag(&diag),
+          diag,
+        }
+      })?;
+    if raw_li.iter().any(Option::is_none) {
+      return Err(TableLockGuardFailure {
+        diag: pg_error("40001", "table lock holder was lost before commit"),
+        retryable: false,
+      });
+    }
+    Ok(())
+  }
+
+  /// Validates held table-lock guards before statement execution.
+  pub(in crate::sql) async fn guard_statement_table_locks(
+    &mut self,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
+    self
+      .guard_statement_table_locks_typed(budget)
+      .await
+      .map_err(|failure| failure.diag)
   }
 }

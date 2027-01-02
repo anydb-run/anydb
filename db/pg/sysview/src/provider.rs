@@ -498,6 +498,16 @@ impl SysViewHostSpi for PgSysViewProvider {
       remote.reset_eval();
     }
   }
+  /// Evaluates built-in publication catalog set-returning functions against live metadata.
+  pub fn eval_pub_srf(
+    &self,
+    name: &str,
+    arg_li: &[OwnedDatum],
+  ) -> Option<ExecResult<Vec<Vec<OwnedDatum>>>> {
+    let live = self.live_source();
+    crate::scan::info_row::eval_pub_srf(&self.ctx, &live, name, arg_li)
+      .map(|res| res.map_err(to_exec_error))
+  }
 }
 
 /// Maps a system-view failure into the executor diagnostic carrier.

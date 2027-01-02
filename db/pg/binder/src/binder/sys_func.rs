@@ -73,6 +73,8 @@ pub(crate) enum PgSysFunc {
   PgGetIndexdef,
   /// `pg_get_constraintdef`
   PgGetConstraintdef,
+  /// `pg_get_replica_identity_index`
+  PgGetReplicaIdentityIndex,
   /// `pg_get_triggerdef`
   PgGetTriggerdef,
   /// `pg_get_ruledef`
@@ -228,6 +230,7 @@ impl PgSysFunc {
       Self::PgGetExpr => "pg_get_expr",
       Self::PgGetIndexdef => "pg_get_indexdef",
       Self::PgGetConstraintdef => "pg_get_constraintdef",
+      Self::PgGetReplicaIdentityIndex => "pg_get_replica_identity_index",
       Self::PgGetTriggerdef => "pg_get_triggerdef",
       Self::PgGetRuledef => "pg_get_ruledef",
       Self::PgGetPartkeydef => "pg_get_partkeydef",

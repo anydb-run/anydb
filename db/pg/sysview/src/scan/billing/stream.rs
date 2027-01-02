@@ -171,20 +171,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
         let session = &self.ctx.session;
         while let Some(summary) = self.ctx.usage.user_summary_li.get(cursor.index) {
           cursor.index += 1;
-          if !session.admits(summary.org_id, session.db_id) {
-            continue;
-          }
-          if !session.is_superuser
-            && session.cap_mask.raw() != 0
-            && summary.org_id != session.org_id
-          {
-            continue;
-          }
-          if session.is_db_scoped()
-            && session
-              .user_id
-              .is_some_and(|user_id| user_id != summary.user_id)
-          {
+          if !super::super::stream_billing::user_usage_visible(session, summary) {
             continue;
           }
           let row = user_usage_row(summary, self.ctx.now_ts);

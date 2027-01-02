@@ -24,9 +24,9 @@ mod savepoint;
 mod state;
 
 pub(crate) use self::state::flush_engine_table_locks;
-pub(super) use self::{
+pub(in crate::sql) use self::{
   collect::lock_savepoint_name,
-  exec::{CachedTableLockMeta, select_has_into},
+  exec::{CachedTableLockMeta, TableLockGuardFailure, select_has_into},
 };
 
 /// Borrow the same lock registry for SQL and nested PL transaction control.

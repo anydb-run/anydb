@@ -126,7 +126,6 @@ use self::{
     execute_point_select_fast, execute_point_update_fast, is_schema_fence_err, kv_diag,
     prepare_query_stream_rc, pull_portal_fut, store_diag,
   },
-  repl_pub::try_exec_repl_pub_query,
 };
 use crate::{
   engine::{EmbedCatalog, EngineCtx},

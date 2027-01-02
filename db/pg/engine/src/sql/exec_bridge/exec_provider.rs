@@ -54,12 +54,7 @@ use crate::{
   static_rel::spi_to_base_datum,
 };
 
-/// Static system-view provider that also carries the plugin SPI sink of one
-/// statement.
-///
-/// The wrapper keeps [`PgSysViewProvider`] free of engine and plugin types
-/// while giving the executor a concrete, non-dynamic implementation of both
-/// the compile-time and the session-bound system-view contracts.
+/// Static system-view provider carrying the statement plugin SPI sink.
 #[derive(Clone)]
 pub(crate) struct PgExecProvider<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static, A, Q> {
   pub(super) inner: PgSysViewProvider,
@@ -586,6 +581,9 @@ impl<
     func_def: &SpiPluginFuncDef,
     scope: PluginScope,
   ) -> anydb_exec::Result<Vec<Vec<OwnedDatum>>> {
+    if let Some(res) = self.inner.eval_pub_srf(name, arg_li) {
+      return res;
+    }
     let core_def = self.plugin_reg.as_ref().and_then(|reg| {
       reg
         .borrow()

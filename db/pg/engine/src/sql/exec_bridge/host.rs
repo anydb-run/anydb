@@ -232,6 +232,9 @@ pub(super) fn build_plugin_reg_for_query<
   // mutate the registry of the call context, and a clone of the shared core
   // registry would let one session's GUC escape into sibling sessions.
   let mut merged = engine.plugin.reg.borrow().scoped_view(scope);
+  for def in crate::sql::repl_pub::pub_srf_plugin_def_li() {
+    merged.register_func(def);
+  }
   for routine in sql_li {
     merged.register_func(build_sql_udf_plugin_def(&routine, &udf_eval));
   }

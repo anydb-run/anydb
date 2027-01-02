@@ -2,8 +2,8 @@
 
 use anydb_base::{DatabaseId, OrgId, OwnedDatum};
 use anydb_pg_sysview::{
-  Lookup, MetaSource, UsageBucket, UsageCounter, UsageDbSummary, UsageOrgSummary, UsageSnapshot,
-  UsageUserSummary, VirtualSysTableScan, relation_in,
+  Lookup, MetaSource, SessionAuth, UsageBucket, UsageCounter, UsageDbSummary, UsageOrgSummary,
+  UsageSnapshot, UsageUserSummary, VirtualSysTableScan, relation_in,
 };
 use anydb_spi_tenant::CapMask;
 use ihash::HashMap;
@@ -445,4 +445,66 @@ fn ex2_12_billing_calendar_boundaries_use_civil_date() {
   assert_eq!(dec_cur[0][period_col], OwnedDatum::Date(19_692));
   let dec_user = row_li_for("pg_catalog", "pg_stat_user_usage", &source, &ctx);
   assert_eq!(dec_user[0][gb_col], OwnedDatum::Float8(696.0 / 744.0));
+}
+
+#[test]
+fn gv6_88_user_usage_fails_closed_without_bound_user_id() {
+  let source = multi_db_source();
+  let usage = UsageSnapshot {
+    user_summary_li: vec![
+      UsageUserSummary {
+        org_id: OrgId::new(1),
+        user_id: 7,
+        user_name: String::from("alice"),
+        byte_hour: 100,
+        ..UsageUserSummary::default()
+      },
+      UsageUserSummary {
+        org_id: OrgId::new(1),
+        user_id: 8,
+        user_name: String::from("bob"),
+        byte_hour: 200,
+        ..UsageUserSummary::default()
+      },
+    ],
+    ..UsageSnapshot::default()
+  };
+
+  let spec = relation_in("pg_catalog", "pg_stat_user_usage").expect("pg_stat_user_usage");
+  let user_col = column("pg_catalog", "pg_stat_user_usage", "user_id");
+
+  // Database-scoped non-privileged session with `user_id = None` must see zero rows
+  // in both materialized and chunked scans.
+  let unbound_session = SessionAuth::database_scoped(
+    OrgId::new(1),
+    DatabaseId::new(1),
+    RoleId::new(10),
+    "anydb",
+    "org_a",
+    "alice",
+  );
+  let mut unbound_ctx = SysContext::new(unbound_session.clone(), 1_700_000_000, 4242);
+  unbound_ctx.usage = usage.clone();
+  assert!(
+    row_li_for("pg_catalog", "pg_stat_user_usage", &source, &unbound_ctx).is_empty(),
+    "materialized pg_stat_user_usage must fail closed when user_id is None"
+  );
+  let mut chunk_scan = VirtualSysTableScan::new(spec, &source, &unbound_ctx, Lookup::none());
+  assert!(
+    chunk_scan.next_chunk(1).is_none(),
+    "streaming pg_stat_user_usage must fail closed when user_id is None"
+  );
+
+  // Explicit `user_id` sees only its own row.
+  let mut bound_ctx = SysContext::new(unbound_session.with_user_id(7), 1_700_000_000, 4242);
+  bound_ctx.usage = usage.clone();
+  let bound_rows = row_li_for("pg_catalog", "pg_stat_user_usage", &source, &bound_ctx);
+  assert_eq!(bound_rows.len(), 1);
+  assert_eq!(bound_rows[0][user_col], OwnedDatum::Int8(7));
+
+  // Org capability admin sees both org users.
+  let mut admin_ctx = org_admin_ctx();
+  admin_ctx.usage = usage;
+  let admin_rows = row_li_for("pg_catalog", "pg_stat_user_usage", &source, &admin_ctx);
+  assert_eq!(admin_rows.len(), 2);
 }

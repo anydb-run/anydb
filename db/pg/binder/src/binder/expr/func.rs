@@ -560,8 +560,10 @@ impl<C: CatalogView> Binder<'_, C> {
     // Catalog vectors are zero-based arrays; a set-returning function's
     // `anyarray` parameter accepts them through an implicit array cast so
     // evaluation sees real elements instead of the vector text form.
-    if matches!(func, FuncId::Unnest | FuncId::GenerateSubscripts)
-      && let Some(expr) = arg_id_li.first_mut()
+    if matches!(
+      func,
+      FuncId::Unnest | FuncId::GenerateSubscripts | FuncId::ArrayLength
+    ) && let Some(expr) = arg_id_li.first_mut()
     {
       let arg_ty = self.ty_of(*expr).sql_type;
       if matches!(arg_ty, SqlType::Int2Vector | SqlType::OidVector) {

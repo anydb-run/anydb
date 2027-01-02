@@ -6,8 +6,8 @@ use anydb_spi_tenant::TenantPlaneSpi;
 use hio_ctrl::{AbortableBackoff, ExpBackoff};
 
 use super::{
-  lock_table::lock_savepoint_name,
-  plan_run::{MAX_AUTOCOMMIT_INSERT_RETRY, is_retryable_autocommit_insert_diag},
+  lock_table::{TableLockGuardFailure, lock_savepoint_name},
+  plan_run::MAX_AUTOCOMMIT_INSERT_RETRY,
   prelude::*,
   text::transaction_mode_read_only,
   tier2::Tier2ExecReq,
@@ -518,17 +518,6 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       }
     }
 
-    if let Some(mut res) = try_exec_repl_pub_query(&self.engine, &self.identity.auth, text) {
-      let col_cnt = res.col_ty_li.len();
-      self.output.col_name_li = Some(Rc::new(res.col_name_li));
-      self.output.col_tymod_li = Some(Rc::new(vec![-1; col_cnt]));
-      self.output.col_ty_li = Some(Rc::new(res.col_ty_li));
-      self.output.col_fmt_li = res.col_fmt_li;
-      self.set_flat_text_rows(col_cnt, &mut res.row_li)?;
-      self.output.out_tag = res.tag;
-      return Ok(());
-    }
-
     self
       .dispatch_parsed_locked(
         parsed,
@@ -558,11 +547,9 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     let mut backoff = AbortableBackoff::new(ExpBackoff::cas(), budget.effective_deadline(), abort);
     let mut attempt = 0_u32;
     loop {
-      match pinned(|| self.guard_statement_table_locks(budget)).await {
+      match pinned(|| self.guard_statement_table_locks_typed(budget)).await {
         Ok(()) => return Ok(()),
-        Err(diag)
-          if attempt < MAX_AUTOCOMMIT_INSERT_RETRY && is_retryable_table_lock_guard_diag(&diag) =>
-        {
+        Err(failure) if should_retry_table_lock_guard(attempt, &failure) => {
           attempt = attempt.saturating_add(1);
           if self.txn.shared.is_some()
             && let Err(cleanup_err) = pinned(|| self.reset_txn_after_abort(budget, false)).await
@@ -581,7 +568,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
               other => pg_error(SQLSTATE_INTERNAL_ERROR, other.to_string()),
             })?;
         }
-        Err(diag) => return Err(diag),
+        Err(failure) => return Err(failure.diag),
       }
     }
   }
@@ -614,13 +601,39 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
   }
 }
 
-fn is_retryable_table_lock_guard_diag(diag: &PgDiag) -> bool {
-  if !is_retryable_autocommit_insert_diag(diag) {
-    return false;
+#[inline]
+fn should_retry_table_lock_guard(attempt: u32, failure: &TableLockGuardFailure) -> bool {
+  attempt < MAX_AUTOCOMMIT_INSERT_RETRY && failure.retryable
+}
+
+#[cfg(test)]
+mod tests {
+  use anydb_pg_proto::pg_error;
+
+  use super::{MAX_AUTOCOMMIT_INSERT_RETRY, TableLockGuardFailure, should_retry_table_lock_guard};
+
+  #[test]
+  fn table_lock_guard_retry_uses_typed_flag_not_message_text() {
+    let non_retryable = TableLockGuardFailure {
+      diag: pg_error(
+        "40001",
+        "transient wording that would have tricked string matching",
+      ),
+      retryable: false,
+    };
+    assert!(!should_retry_table_lock_guard(0, &non_retryable));
+
+    let retryable = TableLockGuardFailure {
+      diag: pg_error(
+        "40001",
+        "schema fence for table prefix no longer suppresses typed retry",
+      ),
+      retryable: true,
+    };
+    assert!(should_retry_table_lock_guard(0, &retryable));
+    assert!(!should_retry_table_lock_guard(
+      MAX_AUTOCOMMIT_INSERT_RETRY,
+      &retryable
+    ));
   }
-  // Non-transient schema fence mismatches, dropped tables, and lost lock
-  // holders cannot converge by re-running the guard without re-acquiring.
-  !diag.message.starts_with("schema fence for table ")
-    && !diag.message.starts_with("fenced table ")
-    && !diag.message.starts_with("table lock holder was lost")
 }

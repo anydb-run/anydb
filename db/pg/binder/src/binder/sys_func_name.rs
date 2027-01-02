@@ -37,6 +37,7 @@ pub(super) static SYS_FUNC_BY_NAME: Map<&'static str, PgSysFunc> = phf_map! {
   "pg_get_expr" => PgSysFunc::PgGetExpr,
   "pg_get_indexdef" => PgSysFunc::PgGetIndexdef,
   "pg_get_constraintdef" => PgSysFunc::PgGetConstraintdef,
+  "pg_get_replica_identity_index" => PgSysFunc::PgGetReplicaIdentityIndex,
   "pg_get_triggerdef" => PgSysFunc::PgGetTriggerdef,
   "pg_get_ruledef" => PgSysFunc::PgGetRuledef,
   "pg_get_partkeydef" => PgSysFunc::PgGetPartkeydef,

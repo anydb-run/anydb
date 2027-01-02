@@ -169,6 +169,11 @@ impl PgSysFunc {
         ret: SqlType::Text,
         variadic: true,
       },
+      Self::PgGetReplicaIdentityIndex => FuncSig {
+        arg_li: &[SqlType::Oid],
+        ret: SqlType::Oid,
+        variadic: false,
+      },
       Self::PgGetTriggerdef => FuncSig {
         arg_li: &[SqlType::Oid],
         ret: SqlType::Text,

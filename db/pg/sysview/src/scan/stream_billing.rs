@@ -191,22 +191,36 @@ pub(super) fn current_row(ctx: &SysContext, scope: Scope) -> Row {
   ]
 }
 
+/// Fail-closed row visibility predicate for `pg_catalog.pg_stat_user_usage`.
+///
+/// Superusers see every admitted org, tenant-admin capability holders see their
+/// own organization, and database-scoped roles only see rows matching their
+/// explicitly bound `user_id` (sessions without a `user_id` see zero rows).
+pub(super) fn user_usage_visible(
+  session: &crate::SessionAuth,
+  summary: &crate::UsageUserSummary,
+) -> bool {
+  if !session.admits(summary.org_id, session.db_id) {
+    return false;
+  }
+  if session.is_superuser {
+    return true;
+  }
+  if session.cap_mask.raw() != 0 {
+    return summary.org_id == session.org_id;
+  }
+  summary.org_id == session.org_id
+    && session
+      .user_id
+      .is_some_and(|user_id| user_id == summary.user_id)
+}
+
 /// Builds the per-user usage rows visible to the current session.
 fn user_usage_row_li(ctx: &SysContext) -> Vec<Row> {
   let session = &ctx.session;
   let mut row_li = Vec::new();
   for summary in &ctx.usage.user_summary_li {
-    if !session.admits(summary.org_id, session.db_id) {
-      continue;
-    }
-    if !session.is_superuser && session.cap_mask.raw() != 0 && summary.org_id != session.org_id {
-      continue;
-    }
-    if session.is_db_scoped()
-      && session
-        .user_id
-        .is_some_and(|user_id| user_id != summary.user_id)
-    {
+    if !user_usage_visible(session, summary) {
       continue;
     }
     row_li.push(user_usage_row(summary, ctx.now_ts));

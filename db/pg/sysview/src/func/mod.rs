@@ -9,7 +9,7 @@ use core::{cell::RefCell, mem::take};
 use std::rc::Rc;
 
 use anydb_base::{Oid, OidMap, OrgId, OwnedDatum, SchemaId, SqlArray};
-use anydb_catalog::{ConstraintMeta, IndexMeta, TableMeta};
+use anydb_catalog::{ConstraintMeta, IndexMeta, ReplicaIdentity, TableMeta};
 use anydb_plan::TableSnapshot;
 use anydb_spi_type::SqlType;
 use ihash::HashSet;
@@ -190,6 +190,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           &schema, &table, &index, col_no, pretty,
         )?))
       }
+      "pg_get_replica_identity_index" => self.eval_replica_identity_index(arg_li),
       "pg_get_constraintdef" => {
         if arg_li.iter().any(OwnedDatum::is_null) {
           return Ok(OwnedDatum::Null);
