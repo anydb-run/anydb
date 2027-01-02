@@ -6,7 +6,7 @@ use core::{
 };
 use std::{collections::VecDeque, io::Error as StdIoError, rc::Rc, time::Instant};
 
-use hio_exec::now_instant;
+use hio_exec::try_now_ns;
 use hio_sync::Notify;
 use hio_trait::{Clock, FsExtDriver};
 use ihash::HashMap;
@@ -69,18 +69,24 @@ pub struct SinkClock {
   clock: Rc<dyn Clock>,
 }
 
-/// Clock projected from the shared executor instant anchor, relative to the
-/// sink creation origin.
+/// Monotonic clock tracking the active executor timeline when entered and
+/// anchoring a monotonic `Instant` fallback at `last_ns` upon executor exit.
 struct SinkClockSource {
-  origin: Instant,
+  exec_base_ns: Cell<Option<(u64, u64)>>,
+  off_exec_anchor: Cell<Option<(Instant, u64)>>,
   last_ns: Cell<u64>,
 }
 
 impl SinkClockSource {
   #[inline]
   fn new() -> Self {
+    let (exec_base_ns, off_exec_anchor) = match try_now_ns() {
+      Ok(exec_ns) => (Some((exec_ns, 0)), None),
+      Err(_) => (None, Some((Instant::now(), 0))),
+    };
     Self {
-      origin: now_instant(),
+      exec_base_ns: Cell::new(exec_base_ns),
+      off_exec_anchor: Cell::new(off_exec_anchor),
       last_ns: Cell::new(0),
     }
   }
@@ -89,13 +95,27 @@ impl SinkClockSource {
 impl Clock for SinkClockSource {
   #[inline]
   fn now_ns(&self) -> u64 {
-    let ns = u64::try_from(
-      now_instant()
-        .saturating_duration_since(self.origin)
-        .as_nanos(),
-    )
-    .unwrap_or(u64::MAX);
-    let ns = ns.max(self.last_ns.get());
+    let ns = if let Ok(exec_ns) = try_now_ns() {
+      self.off_exec_anchor.set(None);
+      let (base_exec, base_sink) = self.exec_base_ns.get().unwrap_or_else(|| {
+        let pair = (exec_ns, self.last_ns.get());
+        self.exec_base_ns.set(Some(pair));
+        pair
+      });
+      base_sink.saturating_add(exec_ns.saturating_sub(base_exec))
+    } else {
+      self.exec_base_ns.set(None);
+      let host_now = Instant::now();
+      let (anchor_inst, anchor_sink) = self.off_exec_anchor.get().unwrap_or_else(|| {
+        let pair = (host_now, self.last_ns.get());
+        self.off_exec_anchor.set(Some(pair));
+        pair
+      });
+      let elapsed = u64::try_from(host_now.saturating_duration_since(anchor_inst).as_nanos())
+        .unwrap_or(u64::MAX);
+      anchor_sink.saturating_add(elapsed)
+    }
+    .max(self.last_ns.get());
     self.last_ns.set(ns);
     ns
   }

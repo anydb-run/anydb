@@ -9,6 +9,7 @@ use std::rc::Rc;
 use anydb_kv_format::{
   CodecKind, DataBlock, EntryKind, SstFilterRef, SstIndexRef, SstMeta, peek_block_codec,
 };
+use anydb_obj_common::RetryingObj;
 use anydb_spi_cache::{
   BlockCache, BlockKey, BlockKind, BlockLoader, CacheErr, CacheHint, CachePayload, CacheResult,
   MAX_BLOCK_BYTE,
