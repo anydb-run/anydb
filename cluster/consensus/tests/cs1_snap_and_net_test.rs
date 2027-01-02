@@ -1,6 +1,7 @@
 //! P0/P1 regression tests for CS1_09..CS1_17 and CS1_36..CS1_38 in `anydb_cluster_consensus`.
 
-mod support;
+#[path = "support/tmp.rs"]
+mod tmp;
 
 use std::{
   cell::Cell,
@@ -30,7 +31,7 @@ use memento_hash::NodeId;
 use quepaxa_io::{
   ConsensusCfg, Envelope, FIRST_STEP, Msg, PersistRecord, Replica, Slot, Snapshot, Step, Summary,
 };
-use support::make_tmp_dir;
+use tmp::make_tmp_dir;
 
 fn loopback() -> SocketAddr {
   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
@@ -588,8 +589,8 @@ fn cs1_14_snap_budget_wakes_all_admission_waiters_without_starving_small_pull() 
     yield_now().await;
     yield_now().await;
     assert!(large_done.get());
-    t_small.await;
-    t_large.await;
+    t_small.await.unwrap();
+    t_large.await.unwrap();
   }));
 }
 

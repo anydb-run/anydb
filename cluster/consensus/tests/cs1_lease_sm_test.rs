@@ -22,14 +22,14 @@ use anydb_cluster_consensus::lease_sm::{
   try_encode_snapshot_entries,
 };
 use anydb_mock_cluster::CrashableMemLog;
-use anydb_spi_cluster::{DriverErr, Slot as SpiSlot, ValueKey as SpiValueKey};
+use anydb_spi_cluster::{DriverErr, DropReason, Slot as SpiSlot, ValueKey as SpiValueKey};
 use anydb_spi_type::{Epoch, NodeId, ShardId};
 use fixture::{new_mock_runtime, start_single_witness};
 use hio_net::NetCore;
 use hio_rpc::{RpcErr, encode_msg};
 use hio_sync::AbortSource;
 use noop_sink::NoopTopoSink;
-use quepaxa_io::{DropReason as QDropReason, Slot};
+use quepaxa_io::Slot;
 
 fn vkey(seq: u64) -> SpiValueKey {
   SpiValueKey {
@@ -346,7 +346,7 @@ fn cs1_21_cs1_39_drop_reason_mapping_and_authoritative_renew_seq() {
     map_lease_drop_reason(
       &drop_sm,
       Some((ShardId(1), NodeId(10), Epoch(1))),
-      QDropReason::Fenced
+      DropReason::Fenced
     ),
     Some(DriverErr::Fenced)
   );
@@ -354,7 +354,7 @@ fn cs1_21_cs1_39_drop_reason_mapping_and_authoritative_renew_seq() {
     map_lease_drop_reason(
       &drop_sm,
       Some((ShardId(1), NodeId(10), Epoch(1))),
-      QDropReason::Preempted
+      DropReason::Preempted
     ),
     None
   );
@@ -377,7 +377,7 @@ fn cs1_21_cs1_39_drop_reason_mapping_and_authoritative_renew_seq() {
     map_lease_drop_reason(
       &drop_sm,
       Some((ShardId(1), NodeId(10), Epoch(1))),
-      QDropReason::SnapshotCovered
+      DropReason::SnapshotCovered
     ),
     Some(DriverErr::StaleEpoch {
       expected: Epoch(2),
