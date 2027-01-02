@@ -91,7 +91,11 @@ impl DcidRoute {
     [DCID_TAG, self.gen_id, self.core_id]
   }
 
-  /// Decodes a tag prefix, rejecting a wrong magic or an out-of-range slot.
+  /// Decodes the leading three-byte tag prefix for first-packet / eBPF prefix routing only,
+  /// rejecting a wrong magic or an out-of-range slot.
+  ///
+  /// Callers decoding a full server-issued DCID buffer must use [`Self::decode_exact`] so inputs
+  /// shorter or longer than [`DCID_LEN`] are rejected.
   #[inline]
   pub fn decode_prefix(buf: &[u8]) -> Option<Self> {
     if buf.len() < SUFFIX_OFF || buf[0] != DCID_TAG {
@@ -99,10 +103,20 @@ impl DcidRoute {
     }
     let gen_id = buf[SHORT_GEN_OFF - SHORT_TAG_OFF];
     let core_id = buf[SHORT_CORE_OFF - SHORT_TAG_OFF];
-    if gen_id >= GEN_CNT || (core_id as u32) >= CORE_SLOT_CNT {
+    if gen_id >= GEN_CNT || u32::from(core_id) >= CORE_SLOT_CNT {
       return None;
     }
     Some(Self { gen_id, core_id })
+  }
+
+  /// Decodes a full server-issued DCID, strictly requiring `buf.len() == DCID_LEN` alongside
+  /// a valid tag and routing slot.
+  #[inline]
+  pub fn decode_exact(buf: &[u8]) -> Option<Self> {
+    if buf.len() != DCID_LEN {
+      return None;
+    }
+    Self::decode_prefix(buf)
   }
 
   /// Index of this connection's socket in the dual-generation socket array.

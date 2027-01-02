@@ -5,15 +5,18 @@
 #[path = "../src/idle/wheel.rs"]
 mod wheel;
 
+use core::time::Duration;
 use std::rc::Rc;
 
-use hio_conn::{DehydratedOverlay, IdleConnPool, IdleParkReq, IdleSession, IdleTls, Result};
+use hio_conn::{
+  DehydratedOverlay, IdleConnPool, IdleParkReq, IdleSession, IdleTake, IdleTls, Result,
+};
 use hio_exec::Executor;
 use hio_mock::{MockDriver, MockSock};
 use hio_net::NetCore;
 use hio_sync::{AbortSource, mpsc};
 use hio_tcp::TcpStream;
-use hio_trait::{DriverCfg, IdleKey};
+use hio_trait::{DriverCfg, IdleEvent, IdleKey};
 
 /// Deadlines spanning every wheel level up to five hours.
 const WHEEL_DEADLINE_LI: [u64; 7] = [1, 255, 256, 65_535, 65_536, 10_800_000, 18_000_000];
@@ -174,10 +177,11 @@ fn shared_abort_token_upgrades_one_to_many_and_releases_cleanly() {
 
     let shared = AbortSource::new();
     let mut clients = Vec::new();
+    let mut keys = Vec::new();
     for id in 10_u64..14 {
       let (client, server) = driver.uds_pair().expect("uds_pair");
       clients.push(client);
-      pool
+      let key = pool
         .park_keyed(
           id,
           IdleParkReq {
@@ -192,16 +196,25 @@ fn shared_abort_token_upgrades_one_to_many_and_releases_cleanly() {
           },
         )
         .expect("park");
+      keys.push(key);
     }
     assert_eq!(pool.len(), 4);
 
+    let take_id =
+      |pool: &mut IdleConnPool<MockDriver, SteadySession>, key: IdleKey| -> Option<u64> {
+        match pool.resume_event(IdleEvent { key, hup: false }).take {
+          Some(IdleTake::Resumed(conn)) => Some(conn.id),
+          _ => None,
+        }
+      };
+
     // Detach two slots so group transitions Many(4) -> Many(3) -> Many(2).
-    assert_eq!(pool.take_keyed(11).map(|c| c.id), Some(11));
-    assert_eq!(pool.take_keyed(13).map(|c| c.id), Some(13));
+    assert_eq!(take_id(&mut pool, keys[1]), Some(11));
+    assert_eq!(take_id(&mut pool, keys[3]), Some(13));
     assert_eq!(pool.len(), 2);
 
-    // Detach one more to downgrade Many(2) -> One(12), keeping id=10 or id=12.
-    assert_eq!(pool.take_keyed(10).map(|c| c.id), Some(10));
+    // Detach one more to downgrade Many(2) -> One(12), keeping id=12.
+    assert_eq!(take_id(&mut pool, keys[0]), Some(10));
     assert_eq!(pool.len(), 1);
 
     // Aborting the shared token fires the surviving inline One(12) slot.

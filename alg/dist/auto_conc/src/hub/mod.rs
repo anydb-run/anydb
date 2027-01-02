@@ -1,10 +1,10 @@
 //! Multi-slot adaptive concurrency scheduler hub and RAII slot lease.
 
-use std::{cell::RefCell, num::NonZeroU16, time::Duration};
+use std::{cell::RefCell, num::NonZeroU16, task::Waker, time::Duration};
 
 use coarsetime::Instant;
 
-use self::{inner::Inner, time::duration_ms, wake::wake_all};
+use self::inner::Inner;
 use crate::{
   Cfg,
   queue::{Prio, WaitQueue},
@@ -15,8 +15,6 @@ use crate::{
 mod inner;
 mod lease;
 mod pick;
-mod time;
-mod wake;
 
 pub use lease::Lease;
 
@@ -299,5 +297,19 @@ impl Hub {
     };
     wake_all(wake_li);
     wait_hint
+  }
+}
+
+#[inline]
+pub(in crate::hub) fn duration_ms(d: Duration) -> u64 {
+  d.as_secs()
+    .saturating_mul(1000)
+    .saturating_add(u64::from(d.subsec_millis()))
+}
+
+#[inline]
+pub(in crate::hub) fn wake_all(wake_li: Vec<Waker>) {
+  for w in wake_li {
+    w.wake();
   }
 }

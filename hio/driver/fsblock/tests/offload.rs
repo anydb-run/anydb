@@ -268,80 +268,46 @@ fn close_quota_bypasses_saturated_job_quota_and_cleans_orphans() {
 }
 
 #[cfg(feature = "test-support")]
-#[test]
-fn drop_joins_finished_worker_and_releases_orphans() {
-  struct DropFlag(Arc<AtomicBool>);
-  impl Drop for DropFlag {
-    fn drop(&mut self) {
-      self.0.store(true, Ordering::Release);
-    }
+struct DropFlag(Arc<AtomicBool>);
+
+#[cfg(feature = "test-support")]
+impl Drop for DropFlag {
+  fn drop(&mut self) {
+    self.0.store(true, Ordering::Release);
   }
-
-  let wakes = Arc::new(AtomicUsize::new(0));
-  let pool = OffloadPool::new(CountWake(Arc::clone(&wakes)), "fsblock-join", || {});
-
-  let gate = Arc::new(AtomicU32::new(0));
-  let entered = Arc::new(AtomicBool::new(false));
-  let finished = Arc::new(AtomicBool::new(false));
-  let dropped = Arc::new(AtomicBool::new(false));
-
-  let gate_w = Arc::clone(&gate);
-  let entered_w = Arc::clone(&entered);
-  let finished_w = Arc::clone(&finished);
-  assert!(
-    pool
-      .probe_job(
-        OffloadQuota::Job,
-        DropFlag(Arc::clone(&dropped)),
-        move || {
-          entered_w.store(true, Ordering::Release);
-          while gate_w.load(Ordering::Acquire) == 0 {
-            assert!(
-              wait_timeout(&gate_w, 0, Duration::from_secs(5)),
-              "gate wait timed out"
-            );
-          }
-          finished_w.store(true, Ordering::Release);
-          Ok(())
-        }
-      )
-      .is_ok()
-  );
-
-  let deadline = Instant::now() + Duration::from_secs(5);
-  while !entered.load(Ordering::Acquire) {
-    assert!(Instant::now() < deadline, "worker did not enter");
-    thread::sleep(Duration::from_millis(1));
-  }
-  gate.store(1, Ordering::Release);
-  wake_all(&gate);
-
-  let deadline = Instant::now() + Duration::from_secs(5);
-  while !finished.load(Ordering::Acquire) {
-    assert!(Instant::now() < deadline, "worker did not finish");
-    thread::sleep(Duration::from_millis(1));
-  }
-  assert!(!dropped.load(Ordering::Acquire));
-
-  drop(pool);
-  assert!(
-    dropped.load(Ordering::Acquire),
-    "clean worker join on Drop must release parked orphans"
-  );
 }
 
 #[cfg(feature = "test-support")]
-#[test]
-fn drop_detaches_stuck_worker_and_leaks_orphans_within_bound() {
-  struct DropFlag(Arc<AtomicBool>);
-  impl Drop for DropFlag {
-    fn drop(&mut self) {
-      self.0.store(true, Ordering::Release);
+struct GatedProbe {
+  gate: Arc<AtomicU32>,
+  exited: Arc<AtomicBool>,
+  dropped: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "test-support")]
+impl GatedProbe {
+  fn release(&self) {
+    self.gate.store(1, Ordering::Release);
+    wake_all(&self.gate);
+  }
+
+  fn wait_exited(&self, msg: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !self.exited.load(Ordering::Acquire) {
+      assert!(Instant::now() < deadline, "{msg}");
+      thread::sleep(Duration::from_millis(1));
     }
   }
 
+  fn is_dropped(&self) -> bool {
+    self.dropped.load(Ordering::Acquire)
+  }
+}
+
+#[cfg(feature = "test-support")]
+fn start_gated_probe(label: &'static str) -> (Rc<OffloadPool<CountWake>>, GatedProbe) {
   let wakes = Arc::new(AtomicUsize::new(0));
-  let pool = OffloadPool::new(CountWake(Arc::clone(&wakes)), "fsblock-detach", || {});
+  let pool = OffloadPool::new(CountWake(Arc::clone(&wakes)), label, || {});
 
   let gate = Arc::new(AtomicU32::new(0));
   let entered = Arc::new(AtomicBool::new(false));
@@ -377,6 +343,36 @@ fn drop_detaches_stuck_worker_and_leaks_orphans_within_bound() {
     thread::sleep(Duration::from_millis(1));
   }
 
+  (
+    pool,
+    GatedProbe {
+      gate,
+      exited,
+      dropped,
+    },
+  )
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn drop_joins_finished_worker_and_releases_orphans() {
+  let (pool, probe) = start_gated_probe("fsblock-join");
+  probe.release();
+  probe.wait_exited("worker did not finish");
+  assert!(!probe.is_dropped());
+
+  drop(pool);
+  assert!(
+    probe.is_dropped(),
+    "clean worker join on Drop must release parked orphans"
+  );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn drop_detaches_stuck_worker_and_leaks_orphans_within_bound() {
+  let (pool, probe) = start_gated_probe("fsblock-detach");
+
   let started = Instant::now();
   drop(pool);
   assert!(
@@ -384,15 +380,10 @@ fn drop_detaches_stuck_worker_and_leaks_orphans_within_bound() {
     "teardown must detach instead of blocking past DROP_JOIN_WAIT"
   );
   assert!(
-    !dropped.load(Ordering::Acquire),
+    !probe.is_dropped(),
     "detached teardown must leak parked orphan payloads while worker is still running"
   );
 
-  gate.store(1, Ordering::Release);
-  wake_all(&gate);
-  let deadline = Instant::now() + Duration::from_secs(5);
-  while !exited.load(Ordering::Acquire) {
-    assert!(Instant::now() < deadline, "detached worker did not exit");
-    thread::sleep(Duration::from_millis(1));
-  }
+  probe.release();
+  probe.wait_exited("detached worker did not exit");
 }

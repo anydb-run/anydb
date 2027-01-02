@@ -347,7 +347,8 @@ fn decode_output_sst_stats(raw: &[u8]) -> CompactResult<OutputSstStats> {
   if hasher.finalize() != hdr.crc32c.get() || hdr.ver.get() != OUTPUT_SST_STATS_VER {
     return Err(CompactErr::CorruptFormat);
   }
-  let wire = icode::decode::<OutputSstStatsWire>(body).map_err(|_| CompactErr::CorruptFormat)?;
+  let wire =
+    icode::decode_exact::<OutputSstStatsWire>(body).map_err(|_| CompactErr::CorruptFormat)?;
   if wire.tombstone_cnt > wire.entry_cnt || wire.mvcc_tombstone_cnt > wire.tombstone_cnt {
     return Err(CompactErr::CorruptFormat);
   }

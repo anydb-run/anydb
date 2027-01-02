@@ -597,7 +597,7 @@ fn decode_frame(raw: &[u8]) -> Result<(CompactionsRecord, bool), AcmpCorruptKind
   let min_l0_ulid_ms = hdr.min_l0_ulid_ms.get();
 
   let wire =
-    icode::decode::<CompactionsBodyWire>(body).map_err(|_| AcmpCorruptKind::PayloadDecode)?;
+    icode::decode_exact::<CompactionsBodyWire>(body).map_err(|_| AcmpCorruptKind::PayloadDecode)?;
 
   let protected_sst_li: Vec<SstId> = wire.protected_sst_li.into_iter().map(SstId).collect();
   let job_li = decode_jobs(wire.jobs)?;

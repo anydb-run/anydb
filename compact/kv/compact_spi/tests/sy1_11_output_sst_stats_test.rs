@@ -13,8 +13,29 @@ use anydb_mock_obj::MemObjStore;
 use anydb_spi_compact::{CompactErr, SstId};
 use anydb_spi_obj::{ObjStore, PutCond};
 use anydb_spi_type::Epoch;
+use crc32c_simd::Crc32cHasher;
+use icode::Encode;
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+const AOST_MAGIC: [u8; 4] = *b"AOST";
+const AOST_VER: u16 = 1;
+
+fn wrap_aost_frame(sst_id: SstId, body: &[u8]) -> Vec<u8> {
+  let mut prefix = Vec::with_capacity(14);
+  prefix.extend_from_slice(&AOST_MAGIC);
+  prefix.extend_from_slice(&AOST_VER.to_le_bytes());
+  prefix.extend_from_slice(&sst_id.0.to_le_bytes());
+  let mut hasher = Crc32cHasher::new();
+  hasher.update(&prefix);
+  hasher.update(body);
+  let crc = hasher.finalize();
+  let mut out = Vec::with_capacity(18 + body.len());
+  out.extend_from_slice(&prefix);
+  out.extend_from_slice(&crc.to_le_bytes());
+  out.extend_from_slice(body);
+  out
+}
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let waker = Waker::noop();
@@ -112,6 +133,63 @@ fn output_sst_stats_roundtrip_validation_and_fencing() -> TestResult {
       store.load_output_sst_stats(SstId(301)).await?,
       Some((10, 2, 2))
     );
+    Ok(())
+  }))
+}
+
+#[test]
+fn gv7_70_rejects_aost_missing_tail_field_and_extra_trailing_bytes() -> TestResult {
+  #[derive(Encode)]
+  struct OutputSstStatsMissingMvcc {
+    entry_cnt: u64,
+    tombstone_cnt: u64,
+  }
+
+  #[derive(Encode)]
+  struct OutputSstStatsFull {
+    entry_cnt: u64,
+    tombstone_cnt: u64,
+    mvcc_tombstone_cnt: u64,
+  }
+
+  block_on(Box::pin(async {
+    let obj = MemObjStore::new();
+    let store = CompactionsStore::new(obj.clone(), "sy1-11-gv7-70");
+
+    // Valid CRC frame whose icode payload omits the trailing mvcc_tombstone_cnt field.
+    let sst_missing = SstId(401);
+    let key_missing = store.output_sst_stats_key(sst_missing)?;
+    let body_missing = icode::encode(&OutputSstStatsMissingMvcc {
+      entry_cnt: 100,
+      tombstone_cnt: 42,
+    });
+    let frame_missing = wrap_aost_frame(sst_missing, &body_missing);
+    obj
+      .put(&key_missing, &frame_missing, PutCond::overwrite())
+      .await?;
+    assert!(matches!(
+      store.load_output_sst_stats(sst_missing).await,
+      Err(CompactErr::CorruptFormat)
+    ));
+
+    // Valid CRC frame whose icode payload carries extra trailing bytes past OutputSstStatsWire.
+    let sst_extra = SstId(402);
+    let key_extra = store.output_sst_stats_key(sst_extra)?;
+    let mut body_extra = icode::encode(&OutputSstStatsFull {
+      entry_cnt: 100,
+      tombstone_cnt: 42,
+      mvcc_tombstone_cnt: 37,
+    });
+    body_extra.extend_from_slice(&[0x00, 0x01]);
+    let frame_extra = wrap_aost_frame(sst_extra, &body_extra);
+    obj
+      .put(&key_extra, &frame_extra, PutCond::overwrite())
+      .await?;
+    assert!(matches!(
+      store.load_output_sst_stats(sst_extra).await,
+      Err(CompactErr::CorruptFormat)
+    ));
+
     Ok(())
   }))
 }
