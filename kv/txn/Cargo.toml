@@ -13,6 +13,9 @@ homepage.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 anydb_kv_format.workspace = true
 anydb_kv_lsm.workspace = true
@@ -30,6 +33,7 @@ memento_hash.workspace = true
 zerocopy.workspace = true
 
 [dev-dependencies]
+anydb_kv_txn = { path = ".", features = ["test-support"] }
 anydb_mock_kv.workspace = true
 anydb_mock_obj.workspace = true
 anydb_cache_hybrid.workspace = true

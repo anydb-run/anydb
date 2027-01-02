@@ -15,7 +15,7 @@ use crate::{
   participant_cleanup::read_txn_cleanup_floor,
   participant_codec::{
     TxnTrackRecord, decode_intent_record_with_flag, decode_txn_record, encode_intent_from_write_op,
-    encode_txn_record, encode_txn_track,
+    encode_txn_record, encode_txn_track, intent_ext_len,
   },
   participant_read::{LatestMvccEntry, PreReadIter},
   store::{KeyGateMgr, check_mvcc_domain},
@@ -192,11 +192,7 @@ pub(crate) fn validate_wal_entry_bounds(
   };
   for item in item_li {
     let k_len = item.key.len() + MVCC_TRAILER_LEN;
-    let ext_intent_len = if u8::try_from(item.txn_source).is_ok() {
-      0
-    } else {
-      2 + varint_len(item.txn_source)
-    };
+    let ext_intent_len = intent_ext_len(item.txn_source);
     let v_len = match (pk_len, &item.op) {
       (None, WriteOp::Put(v)) => v.len() + mvcc_val_tail_len(item.txn_source),
       (None, WriteOp::Delete) => mvcc_val_tail_len(item.txn_source),

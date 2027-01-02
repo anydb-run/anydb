@@ -246,8 +246,8 @@ pub struct KvTxnPrepareItem {
   pub cond_ms: u64,
   /// Expected logical counter when `cond_kind == 3`.
   pub cond_log: u32,
-  /// Low-byte CDC anti-loop origin tag.
-  pub txn_source: u8,
+  /// CDC anti-loop origin tag.
+  pub txn_source: u64,
   /// Effective conflict timestamp physical ms.
   pub conflict_ms: u64,
   /// Effective conflict timestamp logical counter.
@@ -261,7 +261,7 @@ impl KvTxnPrepareItem {
     key: Vec<u8>,
     op: WriteOp,
     cond: WriteCond,
-    txn_source: u8,
+    txn_source: u64,
     conflict_ts: HlcTs,
   ) -> Self {
     let (op_kind, val) = match op {
@@ -306,7 +306,7 @@ impl KvTxnPrepareItem {
       key: self.key,
       op,
       cond,
-      txn_source: u64::from(self.txn_source),
+      txn_source: self.txn_source,
       conflict_ts: HlcTs::new(self.conflict_ms, self.conflict_log),
     })
   }

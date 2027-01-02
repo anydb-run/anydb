@@ -13,6 +13,9 @@ homepage.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 anydb_cache_hybrid.workspace = true
 anydb_cluster_consensus.workspace = true
@@ -33,6 +36,7 @@ ihash.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+anydb_kv_shard = { path = ".", features = ["test-support"] }
 anydb_mock_cluster.workspace = true
 anydb_mock_obj.workspace = true
 hio = { workspace = true, features = ["fs", "ext", "macro", "udp", "net"] }

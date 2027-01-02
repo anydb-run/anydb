@@ -127,8 +127,8 @@ pub struct TxnCommitCtx {
   pub fence_li: Vec<ShardFence>,
   /// Write mutations to apply atomically.
   pub item_li: Vec<WriteItem>,
-  /// Low-byte CDC anti-loop origin tag.
-  pub txn_source: u8,
+  /// CDC anti-loop origin tag.
+  pub txn_source: u64,
   /// Optional monotonic runtime deadline bounding the entire commit.
   pub deadline: Option<DeadlineMs>,
 }

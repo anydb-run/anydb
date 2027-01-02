@@ -22,7 +22,13 @@ server = [
   "dep:anydb_spi_obj"
 ]
 
+test-support = [
+  "anydb_kv_shard?/test-support",
+  "anydb_kv_txn?/test-support"
+]
+
 [dependencies]
+anydb_alg_base.workspace = true
 anydb_cluster_route.workspace = true
 anydb_cluster_topo.workspace = true
 anydb_spi_cluster.workspace = true
@@ -46,6 +52,7 @@ thiserror.workspace = true
 wsieve.workspace = true
 
 [dev-dependencies]
+anydb_kv_rpc = { path = ".", features = ["test-support"] }
 anydb_cache_hybrid.workspace = true
 anydb_cluster_consensus.workspace = true
 anydb_kv_format.workspace = true

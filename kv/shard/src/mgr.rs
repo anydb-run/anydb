@@ -1,9 +1,8 @@
 //! Single-owner shard lease lifecycle, atomic `EpochFence` takeover, and hot-prefix split planning.
 
-use std::{
-  cell::{Cell, RefCell},
-  rc::Rc,
-};
+#[cfg(feature = "test-support")]
+use std::cell::Cell;
+use std::{cell::RefCell, rc::Rc};
 
 use anydb_cache_hybrid::HybridCache;
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoOp};
@@ -99,7 +98,10 @@ pub struct ShardMgr<O, D, C = HybridCache<D>> {
   pub(crate) held_map: RefCell<HeldShardMap<O, D, C>>,
   hot_cfg: HotCfg,
   hot: RefCell<Option<HotTracker>>,
-  clock_ms: Option<Rc<Cell<u64>>>,
+  #[cfg(feature = "test-support")]
+  mono_clock_ms: Option<Rc<Cell<u64>>>,
+  #[cfg(feature = "test-support")]
+  wall_clock_ms: Option<Rc<Cell<u64>>>,
 }
 
 impl<O: ObjStore + Clone + 'static, D: FsExtDriver> ShardMgr<O, D, HybridCache<D>> {
@@ -139,7 +141,10 @@ impl<O: ObjStore + Clone + 'static, D, C: BlockCache + Clone + 'static> ShardMgr
       held_map: RefCell::new(HashMap::new()),
       hot_cfg,
       hot: RefCell::new(None),
-      clock_ms: None,
+      #[cfg(feature = "test-support")]
+      mono_clock_ms: None,
+      #[cfg(feature = "test-support")]
+      wall_clock_ms: None,
     })
   }
 
@@ -177,10 +182,19 @@ impl<O: ObjStore + Clone + 'static, D, C: BlockCache + Clone + 'static> ShardMgr
 }
 
 impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
-  /// Attaches an explicit logical millisecond clock for deterministic lease verification.
+  /// Attaches an explicit monotonic millisecond clock for deterministic lease verification.
+  #[cfg(feature = "test-support")]
   #[must_use]
   pub fn with_clock_ms(mut self, clock_ms: Rc<Cell<u64>>) -> Self {
-    self.clock_ms = Some(clock_ms);
+    self.mono_clock_ms = Some(clock_ms);
+    self
+  }
+
+  /// Attaches an explicit Unix wall-clock millisecond cell for deterministic HLC/ceiling tests.
+  #[cfg(feature = "test-support")]
+  #[must_use]
+  pub fn with_wall_clock_ms(mut self, wall_clock_ms: Rc<Cell<u64>>) -> Self {
+    self.wall_clock_ms = Some(wall_clock_ms);
     self
   }
 
@@ -221,7 +235,8 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
   /// Returns the live millisecond timestamp in the local monotonic clock domain, or an error
   /// when neither an explicit test clock nor an active `hio_exec` runtime clock is present.
   pub fn try_current_now_ms(&self) -> ShardResult<u64> {
-    if let Some(clock) = &self.clock_ms {
+    #[cfg(feature = "test-support")]
+    if let Some(clock) = &self.mono_clock_ms {
       return Ok(clock.get());
     }
     hio_exec::try_now_ms()
@@ -237,7 +252,8 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
   /// Returns the per-tick cached millisecond timestamp in the local monotonic clock domain
   /// for hot-path read-only window checks, or the explicit test clock when configured.
   pub fn try_current_cached_now_ms(&self) -> ShardResult<u64> {
-    if let Some(clock) = &self.clock_ms {
+    #[cfg(feature = "test-support")]
+    if let Some(clock) = &self.mono_clock_ms {
       return Ok(clock.get());
     }
     hio_exec::try_cached_now_ms()
@@ -245,9 +261,10 @@ impl<O: ObjStore + Clone, D, C: BlockCache + Clone> ShardMgr<O, D, C> {
   }
 
   /// Returns the live Unix epoch millisecond timestamp in the wall-clock domain, or the
-  /// explicit test clock when configured via [`Self::with_clock_ms`].
+  /// explicit wall test clock when configured under `test-support`.
   pub fn try_current_wall_ms(&self) -> ShardResult<u64> {
-    if let Some(clock) = &self.clock_ms {
+    #[cfg(feature = "test-support")]
+    if let Some(clock) = &self.wall_clock_ms {
       return Ok(clock.get());
     }
     hio_exec::try_wall_clock_ms()

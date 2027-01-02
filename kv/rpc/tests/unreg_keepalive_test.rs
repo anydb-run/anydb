@@ -140,7 +140,9 @@ async fn make_mgr_with_ttl(
   let cache = HybridCache::new(512 * 1024, disk);
   let mgr = ShardMgr::new(NodeId(node_id), ttl_ms, obj, cache, HotCfg::default())?;
   Ok(Rc::new(match clock_ms {
-    Some(clock) => mgr.with_clock_ms(clock),
+    Some(clock) => mgr
+      .with_clock_ms(Rc::clone(&clock))
+      .with_wall_clock_ms(clock),
     None => mgr,
   }))
 }

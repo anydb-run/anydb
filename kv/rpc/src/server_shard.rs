@@ -6,10 +6,9 @@ mod read_batch;
 mod read_err;
 mod scan;
 
-use std::{
-  cell::{Cell, RefCell},
-  rc::Rc,
-};
+#[cfg(feature = "test-support")]
+use std::cell::Cell;
+use std::{cell::RefCell, rc::Rc};
 
 use anydb_kv_lsm::ReadSpan;
 use anydb_kv_shard::{ShardErr, ShardMgr};
@@ -23,8 +22,10 @@ use hio_trait::FsExtDriver;
 use hlc_clock::{DEFAULT_MAX_DRIFT_MS, HlcClock, HlcTs, SysWallClock, WallClock};
 use wsieve::WSieve;
 
+#[cfg(feature = "test-support")]
+use crate::pess_lock::PessLockClock;
 use crate::{
-  pess_lock::{PessLockClock, PessLockMgr},
+  pess_lock::PessLockMgr,
   proto::{
     KV_WIRE_VERSION, KvRpcErr, KvScanItem, KvScanReq, KvTxnAbortReq, KvTxnBatchGetReq,
     KvTxnBatchGetResp, KvTxnCleanupReq, KvTxnCleanupResp, KvTxnCommitReq, KvTxnCommitResp,
@@ -77,7 +78,8 @@ impl CdcCacheLru {
 pub struct ShardKvStore<O, D: FsExtDriver, W: WallClock = SysWallClock> {
   pub(crate) mgr: Rc<ShardMgr<O, D>>,
   clock: Rc<HlcClock<W>>,
-  clock_override: Option<Rc<Cell<u64>>>,
+  #[cfg(feature = "test-support")]
+  mono_clock_override: Option<Rc<Cell<u64>>>,
   pub(crate) pess_locks: PessLockMgr,
   pub(crate) key_gates: KeyGateMgr,
   cdc_cache_map: Rc<RefCell<CdcCacheLru>>,
@@ -89,7 +91,8 @@ impl<O, D: FsExtDriver, W: WallClock> Clone for ShardKvStore<O, D, W> {
     Self {
       mgr: Rc::clone(&self.mgr),
       clock: Rc::clone(&self.clock),
-      clock_override: self.clock_override.as_ref().map(Rc::clone),
+      #[cfg(feature = "test-support")]
+      mono_clock_override: self.mono_clock_override.as_ref().map(Rc::clone),
       pess_locks: self.pess_locks.clone(),
       key_gates: self.key_gates.clone(),
       cdc_cache_map: Rc::clone(&self.cdc_cache_map),
@@ -106,7 +109,8 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver> ShardKvStore<O, D, SysWallCl
     Ok(Self {
       mgr,
       clock: Rc::new(clock),
-      clock_override: None,
+      #[cfg(feature = "test-support")]
+      mono_clock_override: None,
       pess_locks: PessLockMgr::new(),
       key_gates: KeyGateMgr::new(),
       cdc_cache_map: Rc::new(RefCell::new(CdcCacheLru::new(MAX_CDC_CACHE_SHARDS))),
@@ -116,21 +120,30 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver> ShardKvStore<O, D, SysWallCl
 }
 
 impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> ShardKvStore<O, D, W> {
-  /// Wraps a shard manager with an explicit HLC clock and shared logical clock reading.
+  /// Wraps a shard manager with an explicit HLC clock and monotonic lease/lock millisecond cell.
+  #[cfg(feature = "test-support")]
   pub fn with_clock(
     mgr: Rc<ShardMgr<O, D>>,
     clock: Rc<HlcClock<W>>,
-    now_ms: Rc<Cell<u64>>,
+    mono_now_ms: Rc<Cell<u64>>,
   ) -> Self {
     Self {
       mgr,
       clock,
-      clock_override: Some(Rc::clone(&now_ms)),
-      pess_locks: PessLockMgr::with_clock(PessLockClock::Custom(now_ms)),
+      mono_clock_override: Some(Rc::clone(&mono_now_ms)),
+      pess_locks: PessLockMgr::with_clock(PessLockClock::Custom(mono_now_ms)),
       key_gates: KeyGateMgr::new(),
       cdc_cache_map: Rc::new(RefCell::new(CdcCacheLru::new(MAX_CDC_CACHE_SHARDS))),
       commit_meter: Rc::new(RefCell::new(None)),
     }
+  }
+
+  /// Overrides only the pessimistic lock manager's monotonic clock cell independently of `mgr`.
+  #[cfg(feature = "test-support")]
+  #[must_use]
+  pub fn with_lock_clock_ms(mut self, lock_now_ms: Rc<Cell<u64>>) -> Self {
+    self.pess_locks = PessLockMgr::with_clock(PessLockClock::Custom(lock_now_ms));
+    self
   }
 
   /// Exposes this store's isolated per-core serialization gate manager.
@@ -170,13 +183,14 @@ impl<O: ObjStore + Clone + 'static, D: FsExtDriver, W: WallClock> ShardKvStore<O
   }
 
   pub(crate) fn live_now_ms(&self) -> Result<u64, KvRpcErr> {
-    match &self.clock_override {
-      Some(c) => Ok(c.get()),
-      None => self
-        .mgr
-        .try_current_now_ms()
-        .map_err(|e| KvRpcErr::Internal(e.to_string().into())),
+    #[cfg(feature = "test-support")]
+    if let Some(c) = &self.mono_clock_override {
+      return Ok(c.get());
     }
+    self
+      .mgr
+      .try_current_now_ms()
+      .map_err(|e| KvRpcErr::Internal(e.to_string().into()))
   }
 
   /// Number of keys currently holding active pessimistic locks on this store.

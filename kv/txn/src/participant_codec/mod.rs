@@ -1,12 +1,18 @@
 //! Compact binary encoding and decoding for durable 2PC intent and txn records (`zerocopy` fixed
 //! headers with `icode::varint` key lengths).
 
+mod track;
+
 use core::mem::{align_of, size_of};
 
 use anydb_kv_format::WalRecord;
 use anydb_spi_kv::{KvErr, KvResult, WriteOp};
 use hlc_clock::HlcTs;
 use icode::varint::{decode_var_u64, push_var_u64, varint_len};
+pub use track::{
+  TxnCleanupFloor, TxnTrackRecord, decode_txn_cleanup_floor, decode_txn_track,
+  encode_txn_cleanup_floor, encode_txn_track,
+};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
   byteorder::little_endian::{U32, U64},
@@ -16,8 +22,6 @@ use crate::participant::{AsyncCommitSpec, IntentOp, IntentRecord, TxnDecision, T
 
 const INTENT_MAGIC: [u8; 2] = *b"IN";
 const TXN_MAGIC: [u8; 2] = *b"TX";
-const TRACK_MAGIC: [u8; 2] = *b"TT";
-const FLOOR_MAGIC: [u8; 2] = *b"TF";
 
 const OP_MASK: u8 = 0x03;
 const OP_LOCK_ONLY: u8 = 0;
@@ -49,8 +53,6 @@ const DEC_ABORTED: u8 = 2;
 
 const INTENT_HDR_LEN: usize = 40;
 const TXN_HDR_LEN: usize = 44;
-const TRACK_HDR_LEN: usize = 34;
-const FLOOR_HDR_LEN: usize = 30;
 
 /// Fixed-width wire header (`#[repr(C)]`, 1-byte aligned) for durable 2PC intents.
 #[repr(C)]
@@ -83,61 +85,10 @@ struct TxnWireHdr {
   commit_ms: U64,
 }
 
-/// Fixed-width wire header (`#[repr(C)]`, 1-byte aligned) for durable 2PC tracking records.
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-struct TrackWireHdr {
-  magic: [u8; 2],
-  shard_cnt: U32,
-  start_log: U32,
-  txn_id: U64,
-  start_ms: U64,
-  min_wal_seq: U64,
-}
-
-/// Fixed-width wire header (`#[repr(C)]`, 1-byte aligned) for the durable 2PC cleanup floor.
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-struct FloorWireHdr {
-  magic: [u8; 2],
-  safe_log: U32,
-  safe_ms: U64,
-  absorbed_seq: U64,
-  reclaimed_cnt: U64,
-}
-
 const _: () = assert!(size_of::<IntentWireHdr>() == INTENT_HDR_LEN);
 const _: () = assert!(align_of::<IntentWireHdr>() == 1);
 const _: () = assert!(size_of::<TxnWireHdr>() == TXN_HDR_LEN);
 const _: () = assert!(align_of::<TxnWireHdr>() == 1);
-const _: () = assert!(size_of::<TrackWireHdr>() == TRACK_HDR_LEN);
-const _: () = assert!(align_of::<TrackWireHdr>() == 1);
-const _: () = assert!(size_of::<FloorWireHdr>() == FLOOR_HDR_LEN);
-const _: () = assert!(align_of::<FloorWireHdr>() == 1);
-
-/// Durable primary-side tracking of participant shards that have not confirmed resolution.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TxnTrackRecord {
-  /// Transaction identifier.
-  pub txn_id: u64,
-  /// Transaction start timestamp.
-  pub start_ts: HlcTs,
-  /// Highest WAL sequence that must be absorbed before this track can be reclaimed.
-  pub min_wal_seq: u64,
-  /// Sorted participant shard identifiers still awaiting confirmation.
-  pub pending_shard_li: Vec<u64>,
-}
-
-/// Durable cleanup safe point recording the absorbed transaction horizon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TxnCleanupFloor {
-  /// Safe timestamp: terminal decisions at or below it are reclaimable.
-  pub safe_ts: HlcTs,
-  /// Highest WAL sequence absorbed across participant confirmations.
-  pub absorbed_seq: u64,
-  /// Total number of reclaimed transaction records.
-  pub reclaimed_cnt: u64,
-}
 
 #[inline]
 fn corrupt<T>(msg: &str) -> KvResult<T> {
@@ -193,6 +144,43 @@ fn take_var_u64(rem: &mut &[u8], label: &str) -> KvResult<u64> {
     decode_var_u64(rem).map_err(|_| KvErr::Internal(format!("corrupt {label}").into()))?;
   *rem = &rem[used..];
   Ok(val)
+}
+
+fn push_ext_section(out: &mut Vec<u8>, body: &[u8], label: &str) -> KvResult<()> {
+  let ext_len = checked_u32(body.len(), label)?;
+  push_var_u64(out, u64::from(ext_len));
+  out.extend_from_slice(body);
+  Ok(())
+}
+
+#[inline]
+pub(crate) fn intent_ext_len(txn_source: u64) -> usize {
+  if u8::try_from(txn_source).is_ok() {
+    0
+  } else {
+    let body_len = 2 + varint_len(txn_source);
+    let mut n = body_len;
+    let mut prefix_len = 1_usize;
+    while n >= 128 {
+      n >>= 7;
+      prefix_len += 1;
+    }
+    prefix_len + body_len
+  }
+}
+
+fn take_ext_section<'a>(rem: &mut &'a [u8], label: &str) -> KvResult<&'a [u8]> {
+  let raw_len = take_var_u64(rem, label)?;
+  if raw_len == 0 {
+    return Err(KvErr::Internal(format!("corrupt empty {label}").into()));
+  }
+  let ext_len = usize::try_from(raw_len)
+    .map_err(|_| KvErr::Internal(format!("corrupt {label} len overflow").into()))?;
+  let (ext_slice, tail) = rem
+    .split_at_checked(ext_len)
+    .ok_or_else(|| KvErr::Internal(format!("corrupt {label} payload").into()))?;
+  *rem = tail;
+  Ok(ext_slice)
 }
 
 fn decode_sorted_var_keys(rem: &mut &[u8], cnt: usize, label: &str) -> KvResult<Vec<Vec<u8>>> {
@@ -273,15 +261,19 @@ fn encode_intent_ext(
     validate_async_commit(spec, start_ts, None)?;
     incompat_flags |= INTENT_INCOMPAT_ASYNC_COMMIT;
   }
-  let mut ext = Vec::new();
-  push_var_u64(&mut ext, incompat_flags);
-  push_var_u64(&mut ext, 0);
+  let mut body = Vec::new();
+  push_var_u64(&mut body, incompat_flags);
+  push_var_u64(&mut body, 0);
   if txn_source != 0 {
-    push_var_u64(&mut ext, txn_source);
+    push_var_u64(&mut body, txn_source);
   }
   if let Some(spec) = async_commit {
-    push_async_commit(&mut ext, spec)?;
+    push_async_commit(&mut body, spec)?;
   }
+  let ext_len = checked_u32(body.len(), "2pc intent ext")?;
+  let mut ext = Vec::with_capacity(varint_len(u64::from(ext_len)) + body.len());
+  push_var_u64(&mut ext, u64::from(ext_len));
+  ext.extend_from_slice(&body);
   Ok((FLAG_INTENT_EXT, 0, ext))
 }
 
@@ -380,16 +372,17 @@ fn validate_and_parse_intent_raw(raw: &[u8]) -> KvResult<ParsedIntentRaw<'_>> {
     if hdr.txn_source != 0 {
       return corrupt("corrupt 2pc intent non-canonical txn_source");
     }
-    let incompat_flags = take_var_u64(&mut rest, "2pc intent incompat_flags")?;
+    let mut ext = take_ext_section(&mut rest, "2pc intent ext")?;
+    let incompat_flags = take_var_u64(&mut ext, "2pc intent incompat_flags")?;
     if (incompat_flags & !INTENT_INCOMPAT_KNOWN_MASK) != 0 {
       return corrupt("unsupported 2pc intent incompat_flags");
     }
-    let compat_flags = take_var_u64(&mut rest, "2pc intent compat_flags")?;
+    let compat_flags = take_var_u64(&mut ext, "2pc intent compat_flags")?;
     if incompat_flags == 0 && compat_flags == 0 {
       return corrupt("corrupt 2pc intent empty ext section");
     }
     let txn_source = if (incompat_flags & INTENT_INCOMPAT_TXN_SOURCE) != 0 {
-      let src = take_var_u64(&mut rest, "2pc intent txn_source")?;
+      let src = take_var_u64(&mut ext, "2pc intent txn_source")?;
       if src == 0
         || (incompat_flags == INTENT_INCOMPAT_TXN_SOURCE && compat_flags == 0 && src < 256)
       {
@@ -400,10 +393,13 @@ fn validate_and_parse_intent_raw(raw: &[u8]) -> KvResult<ParsedIntentRaw<'_>> {
       0
     };
     let async_commit = if (incompat_flags & INTENT_INCOMPAT_ASYNC_COMMIT) != 0 {
-      Some(decode_async_commit(&mut rest, start_ts)?)
+      Some(decode_async_commit(&mut ext, start_ts)?)
     } else {
       None
     };
+    if compat_flags == 0 && !ext.is_empty() {
+      return corrupt("corrupt 2pc intent ext trailing bytes");
+    }
     (txn_source, async_commit)
   } else {
     (u64::from(hdr.txn_source), None)
@@ -518,9 +514,11 @@ pub fn encode_txn_record(rec: &TxnRecord) -> KvResult<Vec<u8>> {
   let mut ext_bytes = Vec::new();
   let ext_flag = if let Some(spec) = &rec.async_commit {
     validate_async_commit(spec, rec.start_ts, commit_ts_opt)?;
-    push_var_u64(&mut ext_bytes, TXN_INCOMPAT_ASYNC_COMMIT);
-    push_var_u64(&mut ext_bytes, 0);
-    push_async_commit(&mut ext_bytes, spec)?;
+    let mut body = Vec::new();
+    push_var_u64(&mut body, TXN_INCOMPAT_ASYNC_COMMIT);
+    push_var_u64(&mut body, 0);
+    push_async_commit(&mut body, spec)?;
+    push_ext_section(&mut ext_bytes, &body, "2pc txn ext")?;
     TXN_FLAG_EXT
   } else {
     0
@@ -550,7 +548,8 @@ pub fn encode_txn_record(rec: &TxnRecord) -> KvResult<Vec<u8>> {
   out.extend_from_slice(&ext_bytes);
   out.extend_from_slice(&rec.primary_key);
   for k in &rec.key_li {
-    push_var_u64(&mut out, k.len() as u64);
+    let k_len = checked_u32(k.len(), "txn key entry")?;
+    push_var_u64(&mut out, u64::from(k_len));
     out.extend_from_slice(k);
   }
   Ok(out)
@@ -596,16 +595,17 @@ pub fn decode_txn_record(raw: &[u8]) -> KvResult<TxnRecord> {
     _ => return Err(KvErr::Internal(Box::from("corrupt 2pc txn decision"))),
   };
   let async_commit = if has_ext {
-    let incompat_flags = take_var_u64(&mut rest, "2pc txn incompat_flags")?;
+    let mut ext = take_ext_section(&mut rest, "2pc txn ext")?;
+    let incompat_flags = take_var_u64(&mut ext, "2pc txn incompat_flags")?;
     if (incompat_flags & !TXN_INCOMPAT_KNOWN_MASK) != 0 {
       return corrupt("unsupported 2pc txn incompat_flags");
     }
-    let compat_flags = take_var_u64(&mut rest, "2pc txn compat_flags")?;
+    let compat_flags = take_var_u64(&mut ext, "2pc txn compat_flags")?;
     if incompat_flags == 0 && compat_flags == 0 {
       return corrupt("corrupt 2pc txn empty ext section");
     }
-    if (incompat_flags & TXN_INCOMPAT_ASYNC_COMMIT) != 0 {
-      let spec = decode_async_commit(&mut rest, start_ts)?;
+    let spec = if (incompat_flags & TXN_INCOMPAT_ASYNC_COMMIT) != 0 {
+      let spec = decode_async_commit(&mut ext, start_ts)?;
       if let TxnDecision::Committed { commit_ts } = decision
         && commit_ts < spec.min_commit_ts
       {
@@ -614,7 +614,11 @@ pub fn decode_txn_record(raw: &[u8]) -> KvResult<TxnRecord> {
       Some(spec)
     } else {
       None
+    };
+    if compat_flags == 0 && !ext.is_empty() {
+      return corrupt("corrupt 2pc txn ext trailing bytes");
     }
+    spec
   } else {
     None
   };
@@ -639,100 +643,5 @@ pub fn decode_txn_record(raw: &[u8]) -> KvResult<TxnRecord> {
     decision,
     key_li,
     async_commit,
-  })
-}
-
-/// Encodes a [`TxnTrackRecord`] into a deterministic fixed-header layout.
-pub fn encode_txn_track(rec: &TxnTrackRecord) -> KvResult<Vec<u8>> {
-  if rec
-    .pending_shard_li
-    .windows(2)
-    .any(|pair| pair[0] >= pair[1])
-  {
-    return Err(KvErr::Internal(Box::from(
-      "2pc txn track shard list must be strictly sorted",
-    )));
-  }
-  let shard_cnt = checked_u32(rec.pending_shard_li.len(), "txn track shard_cnt")?;
-  let total = rec
-    .pending_shard_li
-    .len()
-    .checked_mul(8)
-    .and_then(|n| TRACK_HDR_LEN.checked_add(n))
-    .ok_or_else(|| KvErr::Internal(Box::from("txn track record exceeds usize::MAX")))?;
-  let mut out = Vec::with_capacity(total);
-  let hdr = TrackWireHdr {
-    magic: TRACK_MAGIC,
-    shard_cnt: U32::new(shard_cnt),
-    start_log: U32::new(rec.start_ts.logical),
-    txn_id: U64::new(rec.txn_id),
-    start_ms: U64::new(rec.start_ts.physical_ms),
-    min_wal_seq: U64::new(rec.min_wal_seq),
-  };
-  out.extend_from_slice(hdr.as_bytes());
-  for &shard_id in &rec.pending_shard_li {
-    out.extend_from_slice(&shard_id.to_le_bytes());
-  }
-  Ok(out)
-}
-
-/// Decodes a [`TxnTrackRecord`] from fixed-header WAL/LSM storage bytes.
-pub fn decode_txn_track(raw: &[u8]) -> KvResult<TxnTrackRecord> {
-  let (hdr, rest) = TrackWireHdr::ref_from_prefix(raw)
-    .map_err(|_| KvErr::Internal(Box::from("corrupt 2pc txn track record")))?;
-  if hdr.magic != TRACK_MAGIC {
-    return Err(KvErr::Internal(Box::from("corrupt 2pc txn track magic")));
-  }
-  let shard_cnt = hdr.shard_cnt.get() as usize;
-  let expected_tail = shard_cnt
-    .checked_mul(8)
-    .ok_or_else(|| KvErr::Internal(Box::from("corrupt 2pc txn track shard count")))?;
-  if rest.len() != expected_tail {
-    return Err(KvErr::Internal(Box::from(
-      "corrupt 2pc txn track shard payload",
-    )));
-  }
-  let mut pending_shard_li: Vec<u64> = Vec::with_capacity(shard_cnt);
-  let (chunks, _) = rest.as_chunks::<8>();
-  for chunk in chunks {
-    let sid = u64::from_le_bytes(*chunk);
-    if pending_shard_li.last().is_some_and(|&prev| prev >= sid) {
-      return Err(KvErr::Internal(Box::from(
-        "corrupt 2pc txn track shard order",
-      )));
-    }
-    pending_shard_li.push(sid);
-  }
-  Ok(TxnTrackRecord {
-    txn_id: hdr.txn_id.get(),
-    start_ts: HlcTs::new(hdr.start_ms.get(), hdr.start_log.get()),
-    min_wal_seq: hdr.min_wal_seq.get(),
-    pending_shard_li,
-  })
-}
-
-/// Encodes a [`TxnCleanupFloor`] into a deterministic fixed-header layout.
-pub fn encode_txn_cleanup_floor(floor: &TxnCleanupFloor) -> KvResult<Vec<u8>> {
-  let hdr = FloorWireHdr {
-    magic: FLOOR_MAGIC,
-    safe_log: U32::new(floor.safe_ts.logical),
-    safe_ms: U64::new(floor.safe_ts.physical_ms),
-    absorbed_seq: U64::new(floor.absorbed_seq),
-    reclaimed_cnt: U64::new(floor.reclaimed_cnt),
-  };
-  Ok(hdr.as_bytes().to_vec())
-}
-
-/// Decodes a [`TxnCleanupFloor`] from fixed-header WAL/LSM storage bytes.
-pub fn decode_txn_cleanup_floor(raw: &[u8]) -> KvResult<TxnCleanupFloor> {
-  let hdr = FloorWireHdr::ref_from_bytes(raw)
-    .map_err(|_| KvErr::Internal(Box::from("corrupt 2pc txn floor record")))?;
-  if hdr.magic != FLOOR_MAGIC {
-    return Err(KvErr::Internal(Box::from("corrupt 2pc txn floor magic")));
-  }
-  Ok(TxnCleanupFloor {
-    safe_ts: HlcTs::new(hdr.safe_ms.get(), hdr.safe_log.get()),
-    absorbed_seq: hdr.absorbed_seq.get(),
-    reclaimed_cnt: hdr.reclaimed_cnt.get(),
   })
 }

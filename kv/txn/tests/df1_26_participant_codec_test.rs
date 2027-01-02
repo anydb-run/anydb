@@ -304,9 +304,32 @@ fn fd2_36_gv7_12_extensible_bitfields_varint_txn_source_and_async_commit() -> Te
 
   // Unknown incompat_flags bit (1 << 2) in intent ext section rejected.
   let mut bad_intent_incompat = raw_intent.clone();
-  bad_intent_incompat[40] =
+  bad_intent_incompat[41] =
     u8::try_from(INTENT_INCOMPAT_TXN_SOURCE | INTENT_INCOMPAT_ASYNC_COMMIT | (1 << 2))?;
   assert!(decode_intent_record(&bad_intent_incompat).is_err());
+
+  // GV10_31: ext_len=0, truncated ext_len, and trailing bytes with compat_flags=0 fail closed,
+  // while unknown compat_flags != 0 with extra optional payload inside ext_len skips safely.
+  let mut zero_ext_intent = raw_intent.clone();
+  zero_ext_intent[40] = 0;
+  assert!(decode_intent_record(&zero_ext_intent).is_err());
+
+  let mut oob_ext_intent = raw_intent.clone();
+  oob_ext_intent[40] = 250;
+  assert!(decode_intent_record(&oob_ext_intent).is_err());
+
+  let intent_ext_len = usize::from(raw_intent[40]);
+  let mut trailing_zero_compat_intent = Vec::with_capacity(raw_intent.len() + 2);
+  trailing_zero_compat_intent.extend_from_slice(&raw_intent[..40]);
+  trailing_zero_compat_intent.push(u8::try_from(intent_ext_len + 2)?);
+  trailing_zero_compat_intent.extend_from_slice(&raw_intent[41..41 + intent_ext_len]);
+  trailing_zero_compat_intent.extend_from_slice(&[0xAA, 0xBB]);
+  trailing_zero_compat_intent.extend_from_slice(&raw_intent[41 + intent_ext_len..]);
+  assert!(decode_intent_record(&trailing_zero_compat_intent).is_err());
+
+  let mut forward_compat_intent = trailing_zero_compat_intent;
+  forward_compat_intent[42] = 0x01; // unknown compat_flags bit inside ext_len
+  assert_eq!(decode_intent_record(&forward_compat_intent)?, intent_wide);
 
   // Invalid AsyncCommitSpec (min_commit_ts <= start_ts or unsorted secondaries) rejected on encode.
   let bad_async_ts = IntentRecord {
@@ -342,9 +365,32 @@ fn fd2_36_gv7_12_extensible_bitfields_varint_txn_source_and_async_commit() -> Te
   assert_eq!(decode_txn_record(&raw_txn)?, txn_async);
 
   // Unknown incompat_flags bit (1 << 1) in txn ext section rejected.
-  let mut bad_txn_incompat = raw_txn;
-  bad_txn_incompat[44] = u8::try_from(TXN_INCOMPAT_ASYNC_COMMIT | (1 << 1))?;
+  let mut bad_txn_incompat = raw_txn.clone();
+  bad_txn_incompat[45] = u8::try_from(TXN_INCOMPAT_ASYNC_COMMIT | (1 << 1))?;
   assert!(decode_txn_record(&bad_txn_incompat).is_err());
+
+  // GV10_31: ext_len=0, truncated ext_len, and trailing bytes with compat_flags=0 fail closed,
+  // while unknown compat_flags != 0 with extra optional payload inside ext_len skips safely.
+  let mut zero_ext_txn = raw_txn.clone();
+  zero_ext_txn[44] = 0;
+  assert!(decode_txn_record(&zero_ext_txn).is_err());
+
+  let mut oob_ext_txn = raw_txn.clone();
+  oob_ext_txn[44] = 250;
+  assert!(decode_txn_record(&oob_ext_txn).is_err());
+
+  let txn_ext_len = usize::from(raw_txn[44]);
+  let mut trailing_zero_compat_txn = Vec::with_capacity(raw_txn.len() + 3);
+  trailing_zero_compat_txn.extend_from_slice(&raw_txn[..44]);
+  trailing_zero_compat_txn.push(u8::try_from(txn_ext_len + 3)?);
+  trailing_zero_compat_txn.extend_from_slice(&raw_txn[45..45 + txn_ext_len]);
+  trailing_zero_compat_txn.extend_from_slice(&[0x11, 0x22, 0x33]);
+  trailing_zero_compat_txn.extend_from_slice(&raw_txn[45 + txn_ext_len..]);
+  assert!(decode_txn_record(&trailing_zero_compat_txn).is_err());
+
+  let mut forward_compat_txn = trailing_zero_compat_txn;
+  forward_compat_txn[46] = 0x01; // unknown compat_flags bit inside ext_len
+  assert_eq!(decode_txn_record(&forward_compat_txn)?, txn_async);
 
   // Committed commit_ts < async_commit.min_commit_ts rejected on encode.
   let bad_txn_commit = TxnRecord {

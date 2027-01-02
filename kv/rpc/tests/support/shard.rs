@@ -29,6 +29,7 @@ pub async fn make_shard_mgr<O: ObjStore + Clone + 'static>(
   Rc::new(
     ShardMgr::new(NodeId(node_id), 1_000_000, obj, cache, HotCfg::default())
       .unwrap()
-      .with_clock_ms(clock_ms),
+      .with_clock_ms(Rc::clone(&clock_ms))
+      .with_wall_clock_ms(clock_ms),
   )
 }

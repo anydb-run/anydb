@@ -33,7 +33,8 @@ pub async fn make_mgr_with_driver<O: ObjStore + Clone + 'static>(
   let mgr = Rc::new(
     ShardMgr::new(node, ttl_ms, obj, cache, HotCfg::default())
       .unwrap()
-      .with_clock_ms(clock_ms),
+      .with_clock_ms(Rc::clone(&clock_ms))
+      .with_wall_clock_ms(clock_ms),
   );
   (dir, mgr)
 }

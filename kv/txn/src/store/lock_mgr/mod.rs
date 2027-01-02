@@ -4,7 +4,9 @@
 mod deadlock;
 mod wait;
 
-use core::cell::{Cell, RefCell};
+#[cfg(feature = "test-support")]
+use core::cell::Cell;
+use core::cell::RefCell;
 use std::{ops::Bound, rc::Rc};
 
 use anydb_spi_kv::{KvErr, KvResult, LockMode, LockWaitPolicy};
@@ -25,6 +27,7 @@ pub enum PessLockClock {
   #[default]
   Monotonic,
   /// Uses a caller-provided logical millisecond cell (deterministic testing).
+  #[cfg(feature = "test-support")]
   Custom(Rc<Cell<u64>>),
 }
 
@@ -33,6 +36,7 @@ impl PessLockClock {
   pub(crate) fn now_ms(&self) -> Option<u64> {
     match self {
       Self::Monotonic => try_now_ms().ok(),
+      #[cfg(feature = "test-support")]
       Self::Custom(cell) => Some(cell.get()),
     }
   }
@@ -112,10 +116,13 @@ impl Default for PessLockMgr {
 impl PessLockMgr {
   /// Creates a pessimistic lock manager backed by `hio_exec::try_now_ms()`.
   pub fn new() -> Self {
-    Self::with_clock(PessLockClock::Monotonic)
+    Self {
+      inner: Rc::new(RefCell::new(PessLockInner::new(PessLockClock::Monotonic))),
+    }
   }
 
   /// Creates a pessimistic lock manager driven by a caller-supplied [`PessLockClock`].
+  #[cfg(feature = "test-support")]
   pub fn with_clock(clock: PessLockClock) -> Self {
     Self {
       inner: Rc::new(RefCell::new(PessLockInner::new(clock))),

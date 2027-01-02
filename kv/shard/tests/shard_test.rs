@@ -84,7 +84,8 @@ async fn make_mgr(
   let mgr = Rc::new(
     ShardMgr::new(node, 1_000, obj, cache, hot_cfg)
       .unwrap()
-      .with_clock_ms(clock_ms),
+      .with_clock_ms(Rc::clone(&clock_ms))
+      .with_wall_clock_ms(clock_ms),
   );
   (dir, mgr)
 }

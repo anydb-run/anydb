@@ -2,6 +2,7 @@
 
 use core::cmp::Ordering;
 
+use anydb_alg_base::common_prefix::common_prefix_len;
 use anydb_cluster_route::{ClusterRouter, RouteErr, RouteResult, RouteSource, RouteTarget};
 use anydb_cluster_topo::{OwnerOverride, TopoView};
 use anydb_spi_cluster::NodeRoleMask;
@@ -135,10 +136,6 @@ fn is_data_routable(topo: &TopoView, node: NodeId) -> bool {
   topo
     .member(node)
     .is_some_and(|m| m.is_role_routable(NodeRoleMask::DATA))
-}
-
-fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
-  a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
 pub(super) fn scan_targets_in(
