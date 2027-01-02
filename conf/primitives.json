@@ -468,7 +468,7 @@
       "src_files": 12,
       "src_lines": 1592,
       "is_micro_crate": false,
-      "prod_callers_count": 14,
+      "prod_callers_count": 15,
       "dev_callers_count": 0,
       "forbidden_alternatives": [
         "custom crc32c/ieee implementation",
@@ -6159,10 +6159,11 @@
       ],
       "features": [
         "default",
-        "store"
+        "store",
+        "test-support"
       ],
       "src_files": 13,
-      "src_lines": 3059,
+      "src_lines": 3065,
       "is_micro_crate": false,
       "prod_callers_count": 9,
       "dev_callers_count": 3,
