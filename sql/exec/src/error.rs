@@ -263,7 +263,10 @@ impl From<anydb_plan::Error> for Error {
 
 impl From<AnyDbStoreError> for Error {
   fn from(error: AnyDbStoreError) -> Self {
-    Self::Store(Box::new(error))
+    match error {
+      AnyDbStoreError::ReadOnlyTier => Self::ReadOnlyTier,
+      other => Self::Store(Box::new(other)),
+    }
   }
 }
 

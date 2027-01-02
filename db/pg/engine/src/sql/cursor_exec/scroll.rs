@@ -2,7 +2,7 @@
 
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
-use anydb_trigger::{SpillHandle, TransitionSpill};
+use anydb_trigger::{HostFailure, SpillHandle, TransitionSpill};
 
 use super::FetchDir;
 use crate::{sql::*, tier2::HioSpill};
