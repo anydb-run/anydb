@@ -133,3 +133,31 @@ test('handles --help and missing Cargo.toml cleanly', () => {
   expect(missingOut.exitCode).toBe(EXIT_FAIL)
   expect(missingOut.ok).toBe(false)
 })
+
+test('GV11_25: drops only exact /src/bin/ target lines without swallowing adjacent library warnings in the same block', () => {
+  const res = unusedScan(tempDir, {
+    spawn: (cmd) => {
+      if (cmd[2] === '--help') return { exitCode: 0, stdout: '', stderr: '' }
+      if (cmd[1] === 'unused') {
+        return {
+          exitCode: 2,
+          stdout: [
+            'Running on workspace',
+            'sub/src/lib.rs:3 pub fn dead_api',
+            'sub/src/bin/cli.rs:1 pub fn main_helper',
+            'src/bin/tool.rs:4 pub fn bin_only',
+            'sub/src/lib.rs:9 pub fn format_src_bin_name'
+          ].join('\n'),
+          stderr: ''
+        }
+      }
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
+  })
+  expect(res.exitCode).toBe(EXIT_FOUND)
+  expect(res.ok).toBe(false)
+  expect(res.unused_pub).toContain('sub/src/lib.rs:3 pub fn dead_api')
+  expect(res.unused_pub).toContain('sub/src/lib.rs:9 pub fn format_src_bin_name')
+  expect(res.unused_pub).not.toContain('sub/src/bin/cli.rs')
+  expect(res.unused_pub).not.toContain('src/bin/tool.rs')
+})

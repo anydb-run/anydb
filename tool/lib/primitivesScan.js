@@ -26,32 +26,12 @@ const CANONICAL_DELEGATE_MARKERS = {
   varint: {
     useRe: /^(?:byte_varint\b|anydb_alg_base::(?:\{[^;]*\bvarint\b|varint\b))/,
     qualifiedCalls: ['byte_varint::', 'anydb_alg_base::varint'],
-    helperCalls: [
-      'decode_var_u64_raw',
-      'encode_var_u64',
-      'decode_var_u64',
-      'zigzag_encode',
-      'zigzag_decode'
-    ]
+    helperCalls: ['decode_var_u64_raw', 'encode_var_u64', 'decode_var_u64', 'zigzag_encode', 'zigzag_decode']
   },
   byte_cursor_and_prefix: {
-    useRe:
-      /^(?:aws_sigv4\b|anydb_alg_base::(?:\{[^;]*\b(?:byte_cursor|common_prefix|percent_codec)\b|(?:byte_cursor|common_prefix|percent_codec)\b))/,
-    qualifiedCalls: [
-      'aws_sigv4::',
-      'anydb_alg_base::byte_cursor',
-      'anydb_alg_base::common_prefix',
-      'anydb_alg_base::percent_codec'
-    ],
-    helperCalls: [
-      'decode_str',
-      'encode_uri',
-      'read_u64_le_opt',
-      'read_u32_le_opt',
-      'common_prefix_len',
-      'percent_decode',
-      'percent_encode'
-    ]
+    useRe: /^(?:aws_sigv4\b|anydb_alg_base::(?:\{[^;]*\b(?:byte_cursor|common_prefix|percent_codec)\b|(?:byte_cursor|common_prefix|percent_codec)\b))/,
+    qualifiedCalls: ['aws_sigv4::', 'anydb_alg_base::byte_cursor', 'anydb_alg_base::common_prefix', 'anydb_alg_base::percent_codec'],
+    helperCalls: ['decode_str', 'encode_uri', 'read_u64_le_opt', 'read_u32_le_opt', 'common_prefix_len', 'percent_decode', 'percent_encode']
   },
   hex_and_base64: {
     useRe: /^(?:byte_hex|byte_b64)\b/,
@@ -145,14 +125,19 @@ const countCrateProdCallers = (base, targetCrateName) => {
   const cargoPaths = []
   walkCargoFiles(root, root, cargoPaths)
   const parsed = []
+  const parseErrors = []
   for (const fp of cargoPaths) {
     try {
       parsed.push({
         dir: dirname(fp),
         doc: Bun.TOML.parse(readFileSync(fp, 'utf8'))
       })
-    } catch {
-      // Unrelated broken manifests are reported by full checkPrimitives.
+    } catch (err) {
+      const rel = relative(root, fp).replaceAll('\\', '/')
+      parseErrors.push({
+        file: rel,
+        detail: `${rel}: Cargo.toml 解析失败: ${err?.message ?? String(err)}`
+      })
     }
   }
   const wsDepsMap = new Map()
@@ -181,11 +166,9 @@ const countCrateProdCallers = (base, targetCrateName) => {
       }
     }
     inspect(doc.dependencies)
-    for (const t of Object.values(doc.target ?? {})) {
-      inspect(t?.dependencies)
-    }
+    for (const t of Object.values(doc.target ?? {})) inspect(t?.dependencies)
   }
-  return callers.size
+  return { count: callers.size, parseErrors }
 }
 
 // Reusable gate helper: enforce micro-crate admission thresholds for newly added Cargo.toml.
@@ -207,6 +190,18 @@ export const checkMicroCrateAdmission = (
   const minLines = policy.min_src_lines ?? 200
   const minProdCallers = policy.min_prod_callers ?? 2
   const maxMicroLines = policy.micro_crate_threshold?.max_src_lines ?? 300
+  const makeResult = (ok, extra = {}) => ({
+    ok,
+    exempt: false,
+    relDir,
+    totalSrcLines: 0,
+    minSrcLines: minLines,
+    prodCallersCount: 0,
+    minProdCallers,
+    warnings: [],
+    detail: '',
+    ...extra
+  })
 
   // Fail closed on Cargo.toml parse error rather than silently continuing.
   let doc = null
@@ -214,72 +209,40 @@ export const checkMicroCrateAdmission = (
     try {
       doc = Bun.TOML.parse(readFileSync(cargoPath, 'utf8'))
     } catch (err) {
-      return {
-        ok: false,
-        exempt: false,
-        relDir,
-        totalSrcLines: 0,
-        minSrcLines: minLines,
-        prodCallersCount: 0,
-        minProdCallers,
-        warnings: [],
+      return makeResult(false, {
         detail: `${normalizedCargo}: Cargo.toml 解析失败: ${err?.message ?? String(err)}`
-      }
+      })
     }
   }
-  if (doc && !doc.package && !existsSync(srcDir)) {
-    return {
-      ok: true,
-      skipped: 'workspace',
-      exempt: false,
-      relDir,
-      totalSrcLines: 0,
-      minSrcLines: minLines,
-      prodCallersCount: 0,
-      minProdCallers,
-      warnings: [],
-      detail: ''
-    }
-  }
+  if (doc && !doc.package && !existsSync(srcDir)) return makeResult(true, { skipped: 'workspace' })
 
   const rsFiles = walkRsFiles(srcDir, [], { skipSrcTests: true })
-  const totalSrcLines = rsFiles.reduce(
-    (acc, fp) => acc + countFileLines(readFileSync(fp, 'utf8')),
-    0
-  )
+  const totalSrcLines = rsFiles.reduce((acc, fp) => acc + countFileLines(readFileSync(fp, 'utf8')), 0)
   const entry = primitivesData?.entries?.[relDir]
   const exemptKinds = new Set(policy.exempt_kinds ?? [])
   if (entry && exemptKinds.has(entry.kind)) {
-    return {
-      ok: true,
-      exempt: true,
-      relDir,
-      totalSrcLines,
-      minSrcLines: minLines,
-      prodCallersCount: entry.prod_callers_count ?? 0,
-      minProdCallers,
-      warnings: [],
-      detail: ''
-    }
+    return makeResult(true, { exempt: true, totalSrcLines, prodCallersCount: entry.prod_callers_count ?? 0 })
   }
 
-  const prodCallersCount =
+  const callerScan =
     opt.prodCallersCount !== undefined
-      ? opt.prodCallersCount
+      ? { count: opt.prodCallersCount, parseErrors: [] }
       : doc?.package?.name
         ? countCrateProdCallers(anydbDir, doc.package.name)
-        : (entry?.prod_callers_count ?? 0)
+        : { count: entry?.prod_callers_count ?? 0, parseErrors: [] }
+  const prodCallersCount = callerScan.count
+  const callerParseErrors = callerScan.parseErrors
 
   const warnings = []
   let ok = true
   let detail = ''
-  if (totalSrcLines < minLines) {
+  if (callerParseErrors.length > 0) {
+    ok = false
+    detail = callerParseErrors.map((e) => e.detail).join('; ')
+  } else if (totalSrcLines < minLines) {
     ok = false
     detail = `${normalizedCargo}: 新建微型 crate 违反准入门槛 (src 共 ${totalSrcLines} 行 < ${minLines} 行)，请并入既有公共原语库`
-  } else if (
-    totalSrcLines <= maxMicroLines &&
-    prodCallersCount < minProdCallers
-  ) {
+  } else if (totalSrcLines <= maxMicroLines && prodCallersCount < minProdCallers) {
     ok = false
     detail = `${normalizedCargo}: 新建微型 crate 违反调用方准入门槛 (src 共 ${totalSrcLines} 行 <= ${maxMicroLines} 行，且生产调用方 ${prodCallersCount} < ${minProdCallers})，请并入既有公共原语库`
   } else if (prodCallersCount < minProdCallers) {
@@ -290,17 +253,7 @@ export const checkMicroCrateAdmission = (
     })
   }
 
-  return {
-    ok,
-    exempt: false,
-    relDir,
-    totalSrcLines,
-    minSrcLines: minLines,
-    prodCallersCount,
-    minProdCallers,
-    warnings,
-    detail
-  }
+  return makeResult(ok, { totalSrcLines, prodCallersCount, warnings, detail })
 }
 
 const skipWs = (text, idx) => {
@@ -349,9 +302,7 @@ const parseFnSignatureAndBody = (stripped, afterNameIdx) => {
   const parenEnd = scanBalanced(stripped, parenIdx, '(', ')')
   if (parenEnd === -1) return null
   const paramsText = stripped.slice(parenIdx + 1, parenEnd)
-
-  let cursor = parenEnd + 1
-  while (cursor < stripped.length) {
+  for (let cursor = parenEnd + 1; cursor < stripped.length; cursor++) {
     const ch = stripped[cursor]
     if (ch === ';') return { parenIdx, paramsText, bodyText: '', isDecl: true }
     if (ch === '{') {
@@ -362,7 +313,6 @@ const parseFnSignatureAndBody = (stripped, afterNameIdx) => {
           : stripped.slice(cursor + 1, bodyEnd)
       return { parenIdx, paramsText, bodyText, isDecl: false }
     }
-    cursor++
   }
   return null
 }
@@ -379,15 +329,44 @@ const extractUseStatements = (strippedFileText) => {
 
 const ITER_CHAIN_RE =
   /\.(?:iter|into_iter|windows|chunks)\s*\([^)]*\)\s*\.(?:fold|try_fold|for_each|map)\s*\(/
-const GUARD_RETURN_NONE_RE =
-  /^if\b[\s\S]*?\{\s*return\s+None\s*;?\s*\}$/
+const GUARD_RETURN_NONE_RE = /^if\b[\s\S]*?\{\s*return\s+None\s*;?\s*\}$/
+const CLOSURE_RE =
+  /(?:^|[([{,=:;!+\-*/]|=>|\b(?:move|return|async))\s*\|[^|;\n{}]*\|/
+const RUST_BIND_KEYWORDS = new Set(['mut', 'ref'])
+const CANONICAL_SHA256_SOURCES = new Set([
+  'sha2::Sha256',
+  'sha2::*',
+  'crypto_base::Sha256',
+  'crypto_base::*',
+  'anydb_base::crypto::Sha256',
+  'anydb_base::crypto::*'
+])
+
+const splitTopLevelCommas = (text) => {
+  const parts = []
+  let dp = 0, db = 0, dc = 0, start = 0
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === '(') dp++
+    else if (ch === ')' && dp > 0) dp--
+    else if (ch === '[') db++
+    else if (ch === ']' && db > 0) db--
+    else if (ch === '{') dc++
+    else if (ch === '}' && dc > 0) dc--
+    else if (ch === ',' && dp === 0 && db === 0 && dc === 0) {
+      const item = text.slice(start, i).trim()
+      if (item) parts.push(item)
+      start = i + 1
+    }
+  }
+  const tail = text.slice(start).trim()
+  if (tail) parts.push(tail)
+  return parts
+}
 
 const splitRustStatements = (bodyText) => {
   const stmts = []
-  let dp = 0
-  let db = 0
-  let dc = 0
-  let start = 0
+  let dp = 0, db = 0, dc = 0, start = 0
   for (let i = 0; i < bodyText.length; i++) {
     const ch = bodyText[i]
     if (ch === '(') dp++
@@ -400,12 +379,7 @@ const splitRustStatements = (bodyText) => {
       if (dc === 0 && dp === 0 && db === 0) {
         const chunk = bodyText.slice(start, i + 1).trim()
         const rest = bodyText.slice(i + 1).trimStart()
-        if (
-          (chunk.startsWith('if ') || chunk.startsWith('if(')) &&
-          !rest.startsWith('else') &&
-          !rest.startsWith(';') &&
-          !rest.startsWith('.')
-        ) {
+        if ((chunk.startsWith('if ') || chunk.startsWith('if(')) && !rest.startsWith('else') && !rest.startsWith(';') && !rest.startsWith('.')) {
           if (chunk) stmts.push(chunk)
           start = i + 1
         }
@@ -419,6 +393,96 @@ const splitRustStatements = (bodyText) => {
   const tail = bodyText.slice(start).trim()
   if (tail) stmts.push(tail)
   return stmts
+}
+
+const expandUseTree = (tree, prefix = '') => {
+  const t = tree.trim()
+  if (!t) return []
+  const braceIdx = t.indexOf('{')
+  if (braceIdx === -1) {
+    const asMatch = /^(.*?)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(t)
+    const src = (asMatch ? asMatch[1] : t).trim()
+    const full = (src === 'self' ? prefix : prefix ? `${prefix}::${src}` : src).replace(/^::/, '')
+    const segs = full.split('::')
+    return [{ path: full, binding: asMatch ? asMatch[2] : segs[segs.length - 1] }]
+  }
+  const subPrefix = t.slice(0, braceIdx).replace(/::\s*$/, '').trim()
+  const nextPrefix = prefix ? (subPrefix ? `${prefix}::${subPrefix}` : prefix) : subPrefix
+  const closeIdx = t.lastIndexOf('}')
+  if (closeIdx <= braceIdx) return []
+  return splitTopLevelCommas(t.slice(braceIdx + 1, closeIdx)).flatMap((p) => expandUseTree(p, nextPrefix))
+}
+
+const hasCanonicalSha256Binding = (useStatements, tailBody, bodyText) => {
+  if (/\b(?:struct|enum|type|mod)\s+Sha256\b|\buse\b[^;]*\bSha256\b/.test(bodyText)) return false
+  if (/(?:^|[^:\w])(?:sha2|crypto_base|anydb_base::crypto)::Sha256::digest\s*\(/.test(tailBody)) return true
+  if (!/(?:^|[^:\w])Sha256::digest\s*\(/.test(tailBody)) return false
+  return useStatements.some((u) =>
+    expandUseTree(u).some(({ path, binding }) => CANONICAL_SHA256_SOURCES.has(path) && (binding === 'Sha256' || binding === '*'))
+  )
+}
+
+const extractLetBindings = (stmt) => {
+  const m = /^let\s+([^=;]+?)\s*=\s*[\s\S]+?;?$/.exec(stmt.trim())
+  if (!m) return null
+  const vars = []
+  for (const tok of m[1].split(':')[0].matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
+    if (!RUST_BIND_KEYWORDS.has(tok[1]) && /^[a-z]/.test(tok[1])) vars.push(tok[1])
+  }
+  return vars
+}
+
+const extractErrorMatchScrutinee = (stmt) => {
+  const expr = stmt.replace(/;\s*$/, '').trim()
+  if (!/^match\b/.test(expr)) return null
+  let dp = 0, db = 0, openBrace = -1
+  for (let i = 5; i < expr.length; i++) {
+    const ch = expr[i]
+    if (ch === '(') dp++
+    else if (ch === ')' && dp > 0) dp--
+    else if (ch === '[') db++
+    else if (ch === ']' && db > 0) db--
+    else if (ch === '{' && dp === 0 && db === 0) {
+      openBrace = i
+      break
+    }
+  }
+  if (openBrace === -1) return null
+  const closeBrace = scanBalanced(expr, openBrace, '{', '}')
+  if (closeBrace !== expr.length - 1) return null
+  const scrutinee = expr.slice(5, openBrace).trim()
+  const armsText = expr.slice(openBrace + 1, closeBrace).trim()
+  if (!scrutinee || !armsText || /\bmatch\b/.test(scrutinee) || CLOSURE_RE.test(scrutinee) || /[;]/.test(armsText) || /\b(?:for|while|loop|if|match|return)\b/.test(armsText)) return null
+  const arms = splitTopLevelCommas(armsText)
+  if (arms.length === 0) return null
+  for (const arm of arms) {
+    const arrowIdx = arm.indexOf('=>')
+    if (arrowIdx === -1) return null
+    const pat = arm.slice(0, arrowIdx).trim()
+    const rhs = arm.slice(arrowIdx + 2).trim()
+    if (!rhs || CLOSURE_RE.test(rhs)) return null
+    const okMatch = /^(?:Ok|Some)\s*\(\s*([a-z][A-Za-z0-9_]*)\s*\)$/.exec(pat)
+    if (okMatch) {
+      if (!new RegExp(`\\b${okMatch[1]}\\b`).test(rhs)) return null
+      continue
+    }
+    if (/^(?:Err\s*\(|None\b)/.test(pat)) continue
+    return null
+  }
+  return scrutinee
+}
+
+const stripTrailingMapErr = (stmt) => {
+  const expr = stmt.replace(/;\s*$/, '').trim()
+  const idx = expr.lastIndexOf('.map_err(')
+  if (idx === -1) return null
+  const closeParen = scanBalanced(expr, idx + '.map_err'.length, '(', ')')
+  if (closeParen !== expr.length - 1) return null
+  const receiver = expr.slice(0, idx).trim()
+  const mapper = expr.slice(idx + '.map_err('.length, closeParen).trim()
+  if (!receiver || /\bmatch\b/.test(receiver) || CLOSURE_RE.test(receiver)) return null
+  if (/[;]/.test(mapper) || /\b(?:for|while|loop|if|return)\b/.test(mapper)) return null
+  return CLOSURE_RE.test(mapper.replace(/^\s*(?:move\s*)?\|[^|;\n{}]*\|\s*/, '')) ? null : receiver
 }
 
 const hasDisallowedSelfCall = (fnName, bodyText, markers, useStatements) => {
@@ -435,10 +499,9 @@ const hasDisallowedSelfCall = (fnName, bodyText, markers, useStatements) => {
     const pre = bodyText.slice(Math.max(0, m.index - 40), m.index)
     if (/(?:Self|self|crate)\s*::\s*$/.test(pre)) return true
     if (/::\s*$/.test(pre)) {
-      const qual = markers?.qualifiedCalls?.some((q) =>
-        (pre + fnName).includes(q)
-      )
-      if (!qual) return true
+      if (!markers?.qualifiedCalls?.some((q) => (pre + fnName).includes(q))) {
+        return true
+      }
       continue
     }
     if (!/\.\s*$/.test(pre) && !importedCanonical) return true
@@ -466,8 +529,9 @@ const isThinCanonicalWrapper = (
   const nonGuardStmts = []
   let guardCount = 0
   for (const s of stmts) {
+    if (CLOSURE_RE.test(s) && !s.includes('.map_err(')) return false
     if (s.startsWith('if ') || s.startsWith('if(')) {
-      if (!GUARD_RETURN_NONE_RE.test(s)) return false
+      if (!GUARD_RETURN_NONE_RE.test(s) || /\bmatch\b/.test(s)) return false
       guardCount++
       continue
     }
@@ -475,37 +539,51 @@ const isThinCanonicalWrapper = (
     nonGuardStmts.push(s)
   }
   if (nonGuardStmts.length === 0 || nonGuardStmts.length > 2) return false
-  const tailBody = nonGuardStmts.join('\n')
+  if (nonGuardStmts.length === 2) {
+    if (/\bmatch\b/.test(nonGuardStmts[0]) || /\bmatch\b/.test(nonGuardStmts[1]) || CLOSURE_RE.test(nonGuardStmts[0]) || CLOSURE_RE.test(nonGuardStmts[1])) {
+      return false
+    }
+    const activeVars = extractLetBindings(nonGuardStmts[0])
+    if (!activeVars || activeVars.length === 0) return false
+    const restText = stmts.slice(stmts.indexOf(nonGuardStmts[0]) + 1).join('\n')
+    if (!activeVars.some((v) => new RegExp(`\\b${v}\\b`).test(restText))) return false
+  }
 
-  // Direct unaligned raw-pointer intrinsic (not a &[u8] slice cursor reimplementation).
+  let checkTarget = nonGuardStmts.join('\n')
+  if (nonGuardStmts.length === 1) {
+    const single = nonGuardStmts[0]
+    if (/\bmatch\b/.test(single) || CLOSURE_RE.test(single)) {
+      const scrutinee = extractErrorMatchScrutinee(single)
+      const mappedReceiver = stripTrailingMapErr(single)
+      if (scrutinee) checkTarget = scrutinee
+      else if (mappedReceiver) checkTarget = mappedReceiver
+      else return false
+    }
+  }
+
+  // Direct unaligned raw-pointer intrinsic (single expression, not a &[u8] slice loop).
   if (
     rule.id === 'byte_cursor_and_prefix' &&
     guardCount === 0 &&
+    nonGuardStmts.length === 1 &&
     /\*(?:const|mut)\b/.test(paramsText) &&
-    /\.read_unaligned\s*\(\s*\)/.test(tailBody)
+    /\.read_unaligned\s*\(\s*\)/.test(checkTarget)
   ) {
     return true
   }
 
-  // SQL expression evaluator bridge (Datum + EvalCtx) delegating to canonical digest backend.
+  // SQL expression evaluator bridge (Datum + EvalCtx) delegating to canonical Sha256 backend.
   if (
     rule.id === 'crypto_primitives' &&
     guardCount === 0 &&
     /\bEvalCtx\b/.test(paramsText) &&
-    /\bSha256::digest\s*\(/.test(tailBody) &&
-    useStatements.some((u) =>
-      /\b(?:sha2|crypto_base|anydb_base::crypto)\b/.test(u)
-    )
+    hasCanonicalSha256Binding(useStatements, checkTarget, bodyText)
   ) {
     return true
   }
 
   if (!markers) return false
-  if (nonGuardStmts.length === 2 && !/^let\s+/.test(nonGuardStmts[0])) {
-    return false
-  }
 
-  const checkTarget = tailBody
   for (const q of markers.qualifiedCalls) {
     if (!checkTarget.includes(q)) continue
     if (q === '.zeroize(') {
@@ -522,9 +600,7 @@ const isThinCanonicalWrapper = (
     const callRe = new RegExp(`\\b${sym}\\s*\\(`)
     if (!callRe.test(checkTarget)) continue
     const symRe = new RegExp(`\\b${sym}\\b`)
-    if (matchedUses.some((u) => symRe.test(u) || u.includes('::*'))) {
-      return true
-    }
+    if (matchedUses.some((u) => symRe.test(u) || u.includes('::*'))) return true
   }
   return false
 }
@@ -621,11 +697,7 @@ export const scanForbiddenReimplementations = (
 }
 
 // Reusable gate helper: detect banned external crate dependencies in production Cargo tables.
-export const scanForbiddenCrateDeps = (
-  relCargoPath,
-  rawCargoToml,
-  primitivesData
-) => {
+export const scanForbiddenCrateDeps = (relCargoPath, rawCargoToml, primitivesData) => {
   const rules = primitivesData?.forbidden_reimplementations ?? []
   if (!rules.length) return []
   const normalizedRel = relCargoPath.replaceAll('\\', '/')
@@ -635,17 +707,25 @@ export const scanForbiddenCrateDeps = (
   let doc
   try {
     doc = Bun.TOML.parse(rawCargoToml)
-  } catch {
-    return []
+  } catch (err) {
+    return [
+      {
+        kind: 'cargo_parse_error',
+        ruleId: 'cargo_parse_error',
+        file: normalizedRel,
+        section: '',
+        alias: '',
+        crate: '',
+        canonicalEntry: '',
+        detail: `${normalizedRel}: Cargo.toml 解析失败: ${err?.message ?? String(err)}`
+      }
+    ]
   }
 
   const bannedByCrate = new Map()
   for (const rule of rules) {
     const canonicalPaths = collectRuleCanonicalPaths(rule)
-    const isCanonical = canonicalPaths.some(
-      (cp) => crateDir === cp || crateDir.startsWith(cp + '/')
-    )
-    if (isCanonical) continue
+    if (canonicalPaths.some((cp) => crateDir === cp || crateDir.startsWith(cp + '/'))) continue
     for (const dep of rule.forbidden_crate_deps ?? []) {
       if (!bannedByCrate.has(dep)) bannedByCrate.set(dep, [])
       bannedByCrate.get(dep).push(rule)
@@ -657,11 +737,8 @@ export const scanForbiddenCrateDeps = (
   const checkTable = (table, section) => {
     if (!table || typeof table !== 'object') return
     for (const [alias, spec] of Object.entries(table)) {
-      const crateName =
-        spec && typeof spec === 'object' && spec.package ? spec.package : alias
-      const matchedRules = bannedByCrate.get(crateName)
-      if (!matchedRules) continue
-      for (const rule of matchedRules) {
+      const crateName = spec && typeof spec === 'object' && spec.package ? spec.package : alias
+      for (const rule of bannedByCrate.get(crateName) ?? []) {
         hits.push({
           kind: 'forbidden_crate_dep',
           ruleId: rule.id,
@@ -680,10 +757,7 @@ export const scanForbiddenCrateDeps = (
   checkTable(doc['build-dependencies'], 'build-dependencies')
   for (const [target, group] of Object.entries(doc.target ?? {})) {
     checkTable(group?.dependencies, `target.${target}.dependencies`)
-    checkTable(
-      group?.['build-dependencies'],
-      `target.${target}.build-dependencies`
-    )
+    checkTable(group?.['build-dependencies'], `target.${target}.build-dependencies`)
   }
   return hits
 }

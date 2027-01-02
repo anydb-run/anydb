@@ -133,6 +133,7 @@ export const filterNewForbiddenCrateDeps = (hits, rel, cargoText, opt = {}) => {
       )
       return hits.filter(
         (h) =>
+          h.kind === 'cargo_parse_error' ||
           !baseKeys.has(`${h.section ?? ''}|${h.alias ?? ''}|${h.crate ?? ''}`)
       )
     }
@@ -143,6 +144,7 @@ export const filterNewForbiddenCrateDeps = (hits, rel, cargoText, opt = {}) => {
       .map((ln) => lines[ln - 1] ?? '')
       .join('\n')
     return hits.filter((h) => {
+      if (h.kind === 'cargo_parse_error') return true
       for (const token of [h.alias, h.crate]) {
         if (!token) continue
         const rx = new RegExp(
@@ -153,7 +155,7 @@ export const filterNewForbiddenCrateDeps = (hits, rel, cargoText, opt = {}) => {
       return false
     })
   }
-  return []
+  return hits.filter((h) => h.kind === 'cargo_parse_error')
 }
 
 export const runPrimitivesRegistryCheck = (anydbDir, primMod) => {

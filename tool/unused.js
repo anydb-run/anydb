@@ -14,7 +14,8 @@ const NOISE_LI = [
   'Found ',
   'Generating SCIP'
 ]
-const BIN_PATH = '/src/bin/'
+const BIN_TARGET_RE =
+  /(?:^|[\s"'`(])(?:[^\s"'`():]*[/\\])?src[/\\]bin[/\\][^\s:)]*/
 
 const defaultSpawn = (cmd, opt = {}) => {
   try {
@@ -48,9 +49,10 @@ const lineDrop = (text, noiseLi) =>
 
 const reportBinNoiseDrop = (text) =>
   String(text ?? '')
-    .split('\n\n')
-    .filter((block) => block && !block.includes(BIN_PATH))
-    .join('\n\n')
+    .split('\n')
+    .filter((line) => !BIN_TARGET_RE.test(line))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
     .trim()
 
 const workspaceTopFind = (start) => {

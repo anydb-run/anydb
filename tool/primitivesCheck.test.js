@@ -14,6 +14,7 @@ import checkPrimitives, {
   scanForbiddenCrateDeps,
   scanForbiddenReimplementations
 } from './primitivesCheck.js'
+import { filterNewForbiddenCrateDeps } from './lib/fastGateScan.js'
 
 const LIVE_ROOT = resolve(import.meta.dirname, '..')
 
@@ -560,4 +561,210 @@ test('GV9_21: blocks dead-branch, let _, iter-fold, missing sha2 use, build-depe
   )
   expect(brokenAdm.ok).toBe(false)
   expect(brokenAdm.detail).toContain('Cargo.toml 解析失败')
+})
+
+test('GV11_25: blocks corrupt TOML in scanForbiddenCrateDeps/countCrateProdCallers, early-return bypasses, fake use sha2, match dead branches, and closures', () => {
+  const liveReg = loadPrimitivesRegistry(LIVE_ROOT).data
+  const reg = loadPrimitivesRegistry(tempDir).data
+
+  // 1. Corrupt Cargo.toml in scanForbiddenCrateDeps returns explicit cargo_parse_error violation.
+  const depParseHits = scanForbiddenCrateDeps(
+    'kv/broken/Cargo.toml',
+    '[dependencies\ncrc32fast = "1"',
+    liveReg
+  )
+  expect(depParseHits).toHaveLength(1)
+  expect(depParseHits[0].kind).toBe('cargo_parse_error')
+  expect(depParseHits[0].file).toBe('kv/broken/Cargo.toml')
+  expect(depParseHits[0].detail).toContain('Cargo.toml 解析失败')
+  expect(
+    filterNewForbiddenCrateDeps(
+      depParseHits,
+      'kv/broken/Cargo.toml',
+      '[dependencies\ncrc32fast = "1"',
+      {
+        entryStatus: 'M',
+        mode: 'staged',
+        addedLinesSet: new Set([1]),
+        primitivesData: liveReg
+      }
+    )
+  ).toEqual(depParseHits)
+
+  // 2. Corrupt unrelated Cargo.toml fails closed in countCrateProdCallers via checkMicroCrateAdmission.
+  write('alg/other_broken/Cargo.toml', '[package\nname = "other_broken"')
+  write('alg/valid_new/Cargo.toml', '[package]\nname = "alg_valid_new"\n')
+  write(
+    'alg/valid_new/src/lib.rs',
+    Array.from({ length: 220 }, (_, i) => `pub fn v_${i}() {}`).join('\n')
+  )
+  const callerBrokenAdm = checkMicroCrateAdmission(
+    tempDir,
+    'alg/valid_new/Cargo.toml',
+    reg
+  )
+  expect(callerBrokenAdm.ok).toBe(false)
+  expect(callerBrokenAdm.detail).toContain('alg/other_broken/Cargo.toml')
+  expect(callerBrokenAdm.detail).toContain('Cargo.toml 解析失败')
+
+  // 3. byte_cursor_and_prefix and crypto_primitives cannot bypass statement structure checks via early return.
+  const twoStmtPtrNonLet = [
+    'unsafe fn read_u64_le(p: *const u8) -> u64 {',
+    '  custom_decode(p);',
+    '  p.cast::<u64>().read_unaligned()',
+    '}'
+  ].join('\n')
+  expect(
+    scanForbiddenReimplementations(
+      'kv/lsm/src/ptr_two.rs',
+      twoStmtPtrNonLet,
+      new Set([1]),
+      liveReg
+    )
+  ).toHaveLength(1)
+
+  const twoStmtPtrDeadLet = [
+    'unsafe fn read_u64_le(p: *const u8) -> u64 {',
+    '  let _raw = p.cast::<u64>().read_unaligned();',
+    '  custom_decode(p)',
+    '}'
+  ].join('\n')
+  expect(
+    scanForbiddenReimplementations(
+      'kv/lsm/src/ptr_dead_let.rs',
+      twoStmtPtrDeadLet,
+      new Set([1]),
+      liveReg
+    )
+  ).toHaveLength(1)
+
+  const twoStmtShaNonLet = [
+    'use sha2::Sha256;',
+    'fn sha256(value: Datum, ctx: &EvalCtx) -> Result<Datum> {',
+    '  custom_hash(value);',
+    '  Ok(ctx.wrap(Sha256::digest(&[])))',
+    '}'
+  ].join('\n')
+  expect(
+    scanForbiddenReimplementations(
+      'kv/lsm/src/sha_two_nonlet.rs',
+      twoStmtShaNonLet,
+      new Set([2]),
+      liveReg
+    )
+  ).toHaveLength(1)
+
+  const twoStmtShaUnusedLet = [
+    'use sha2::Sha256;',
+    'fn sha256(value: Datum, ctx: &EvalCtx) -> Result<Datum> {',
+    '  let unused = Sha256::digest(&[]);',
+    '  custom_hash(value, ctx)',
+    '}'
+  ].join('\n')
+  expect(
+    scanForbiddenReimplementations(
+      'kv/lsm/src/sha_unused_let.rs',
+      twoStmtShaUnusedLet,
+      new Set([2]),
+      liveReg
+    )
+  ).toHaveLength(1)
+
+  // 4. Fake `use sha2` imports that do not bind `Sha256` symbol must be blocked.
+  for (const [label, useLine] of [
+    ['digest_only', 'use sha2::Digest;'],
+    ['aliased_away', 'use sha2::{Sha256 as OtherSha};'],
+    ['nested_fake_root', 'use fake::sha2::Sha256;'],
+    ['module_only', 'use my_crate::sha2;']
+  ]) {
+    const fakeShaSrc = [
+      useLine,
+      'struct Sha256;',
+      'impl Sha256 { fn digest(_: &[u8]) -> [u8; 32] { [0; 32] } }',
+      'fn sha256(value: Datum, ctx: &EvalCtx) -> Result<Datum> {',
+      '  let out = Sha256::digest(value);',
+      '  Ok(ctx.wrap(out))',
+      '}'
+    ].join('\n')
+    expect(
+      scanForbiddenReimplementations(
+        `kv/lsm/src/fake_${label}.rs`,
+        fakeShaSrc,
+        new Set([4]),
+        liveReg
+      )
+    ).toHaveLength(1)
+  }
+
+  // Positive control: exact Sha256 binding in `use sha2::{Digest, Sha256};` still passes.
+  const validShaBridge = [
+    'use sha2::{Digest, Sha256};',
+    'fn sha256(value: Datum, ctx: &EvalCtx) -> Result<Datum> {',
+    '  let out = Sha256::digest(value);',
+    '  Ok(ctx.wrap(out))',
+    '}'
+  ].join('\n')
+  expect(
+    scanForbiddenReimplementations(
+      'kv/lsm/src/valid_sha.rs',
+      validShaBridge,
+      new Set([2]),
+      liveReg
+    )
+  ).toEqual([])
+
+  // 5. Single-statement match dead-branch bypasses must be blocked.
+  const matchDeadBranch = [
+    'fn crc32c(data: &[u8]) -> u32 {',
+    '  match false { true => crc32c_simd::crc32c(data), false => data.len() as u32 }',
+    '}'
+  ].join('\n')
+  expect(
+    scanForbiddenReimplementations(
+      'kv/lsm/src/match_dead.rs',
+      matchDeadBranch,
+      new Set([1]),
+      liveReg
+    )
+  ).toHaveLength(1)
+
+  const matchWildcardDiscard = [
+    'fn crc32c(data: &[u8]) -> u32 {',
+    '  match crc32c_simd::crc32c(&[]) { _ => data.len() as u32 }',
+    '}'
+  ].join('\n')
+  expect(
+    scanForbiddenReimplementations(
+      'kv/lsm/src/match_wild.rs',
+      matchWildcardDiscard,
+      new Set([1]),
+      liveReg
+    )
+  ).toHaveLength(1)
+
+  // 6. Closure bypasses must be blocked.
+  const closureCases = [
+    [
+      'immediately_invoked',
+      'fn crc32c(data: &[u8]) -> u32 {\n  (|_| data.len() as u32)(crc32c_simd::crc32c(&[]))\n}'
+    ],
+    [
+      'dead_zero_arg_closure',
+      'fn crc32c(data: &[u8]) -> u32 {\n  let f = || crc32c_simd::crc32c(data);\n  data.len() as u32\n}'
+    ],
+    [
+      'two_stmt_closure_discard',
+      'fn crc32c(data: &[u8]) -> u32 {\n  let x = crc32c_simd::crc32c(&[]);\n  (|_| data.len() as u32)(x)\n}'
+    ]
+  ]
+  for (const [name, src] of closureCases) {
+    expect(
+      scanForbiddenReimplementations(
+        `kv/lsm/src/closure_${name}.rs`,
+        src,
+        new Set([1]),
+        liveReg
+      )
+    ).toHaveLength(1)
+  }
 })
