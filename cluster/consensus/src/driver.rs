@@ -144,24 +144,22 @@ impl<L: DurableLog> WitnessDriver<L> {
     let mut last_snapshot: Option<StoredSnapshot> = None;
     for rec in &records {
       match rec {
-        PersistRecord::Snapshot(snap) => {
+        PersistRecord::Snapshot(snap)
           if last_snapshot
             .as_ref()
-            .is_none_or(|prev| snap.through_slot > prev.through_slot())
-          {
-            last_snapshot = Some(StoredSnapshot::Inline(snap.clone()));
-          }
+            .is_none_or(|prev| snap.through_slot > prev.through_slot()) =>
+        {
+          last_snapshot = Some(StoredSnapshot::Inline(snap.clone()));
         }
-        PersistRecord::SnapshotMeta(meta) => {
+        PersistRecord::SnapshotMeta(meta)
           if last_snapshot
             .as_ref()
-            .is_none_or(|prev| meta.through_slot > prev.through_slot())
-          {
-            last_snapshot = Some(StoredSnapshot::External {
-              epoch: log_epoch,
-              meta: meta.clone(),
-            });
-          }
+            .is_none_or(|prev| meta.through_slot > prev.through_slot()) =>
+        {
+          last_snapshot = Some(StoredSnapshot::External {
+            epoch: log_epoch,
+            meta: meta.clone(),
+          });
         }
         _ => {}
       }

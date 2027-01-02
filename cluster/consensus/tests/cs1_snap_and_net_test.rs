@@ -18,9 +18,7 @@ use anydb_cluster_consensus::{
 };
 use anydb_mock_cluster::{CrashableMemLog, envelope_to_wire};
 use anydb_spi_type::{NetClass as SpiNetClass, NodeEndpointSet, PlaneMask};
-use hio::{
-  MockRuntime, PlatDriver, current_driver, mock::MockDriver, spawn_local, time::sleep, yield_now,
-};
+use hio::{MockRuntime, current_driver, mock::MockDriver, spawn_local, time::sleep, yield_now};
 use hio_net::NetCore;
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode, PlainStream};
 use hio_rpc::{
@@ -202,9 +200,15 @@ fn cs1_09_snap_serve_rejects_zero_and_over_inflight_credit() {
       )
       .await
       .unwrap();
-      let meta_f = read_rpc_frame(&mut stream).await.unwrap();
+      let meta_f = read_rpc_frame(&mut stream)
+        .await
+        .unwrap()
+        .expect("meta frame");
       assert_eq!(meta_f.kind, MsgKind::StreamItem);
-      let chunk0_f = read_rpc_frame(&mut stream).await.unwrap();
+      let chunk0_f = read_rpc_frame(&mut stream)
+        .await
+        .unwrap()
+        .expect("chunk0 frame");
       assert_eq!(chunk0_f.kind, MsgKind::StreamItem);
 
       let bad_credit = SnapCreditMsg { grant_bytes: grant };
@@ -222,7 +226,10 @@ fn cs1_09_snap_serve_rejects_zero_and_over_inflight_credit() {
       .unwrap();
 
       loop {
-        let f = read_rpc_frame(&mut stream).await.unwrap();
+        let f = read_rpc_frame(&mut stream)
+          .await
+          .unwrap()
+          .expect("error frame");
         if f.kind == MsgKind::RespErr {
           assert_eq!(f.err_code, ERR_BAD_REQUEST);
           break;
@@ -305,7 +312,7 @@ fn cs1_10_snap_fetch_rejects_oversized_chunk_frame() {
 
 #[hio::test]
 async fn cs1_12_corrupt_external_size_and_oversized_identity_fail_without_oom() {
-  let driver = Rc::new(current_driver());
+  let driver = current_driver();
 
   // 1. Corrupt oversized witness.id must be rejected cleanly via bounded header read.
   let id_dir = make_tmp_dir("cs1_12_id");
@@ -317,8 +324,7 @@ async fn cs1_12_corrupt_external_size_and_oversized_identity_fail_without_oom() 
   log.close().await.unwrap();
 
   fs::write(id_dir.join("witness.id"), vec![0xAA_u8; 8192]).unwrap();
-  let bad_open =
-    HioFsDurableLog::<PlatDriver>::open_bound(Rc::clone(&driver), id_dir.clone(), id).await;
+  let bad_open = HioFsDurableLog::open_bound(Rc::clone(&driver), id_dir.clone(), id).await;
   assert!(matches!(bad_open, Err(DriverErr::CorruptRecord(_))));
   let _ = fs::remove_dir_all(&id_dir);
 

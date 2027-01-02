@@ -425,7 +425,7 @@ impl<
     if key.origin == self.self_id && self.in_flight_propose > 0 {
       let cap = self.in_flight_propose.saturating_add(MAX_EARLY_OUTCOMES);
       self.early_outcomes.insert(key, outcome, cap);
-      if self.early_outcomes.len() > 0 {
+      if !self.early_outcomes.is_empty() {
         if let Some(s) = seq {
           self.early_grant_seqs.insert(key, s);
         } else {

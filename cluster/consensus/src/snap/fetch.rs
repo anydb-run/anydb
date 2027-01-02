@@ -391,7 +391,7 @@ async fn pull_snap_body<St: RpcStream, S: SnapSpoolStore>(
           };
           match timeout(rem, write_rpc_frame(stream, &credit_frame, false)).await {
             Ok(Ok(())) => {}
-            Ok(Err(err)) if matches!(err, RpcErr::Canceled | RpcErr::Closed) => {}
+            Ok(Err(RpcErr::Canceled | RpcErr::Closed)) => {}
             Ok(Err(err)) => {
               return Err(PullBodyErr::Stream(DriverErr::Rpc(err.to_string().into())));
             }

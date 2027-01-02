@@ -302,11 +302,6 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Witn
     self.inner.drain_in_flight.get()
   }
 
-  /// Waits until no asynchronous event drain is currently in flight.
-  pub(crate) async fn wait_drain_idle(&self) {
-    self.inner.wait_drain_idle().await;
-  }
-
   /// Drains ordered commits, inline snapshots, and dropped-proposal notifications
   /// without blocking on external snapshot file I/O.
   ///
