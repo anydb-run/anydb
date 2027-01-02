@@ -481,13 +481,12 @@ fn pg3_01_auth_members_1000_roles_5000_edges_and_point_lookup() {
     roles.push(role(100 + i as u64, 16_500 + i as u32, &format!("r_{i}")));
   }
   let mut pairs = Vec::with_capacity(5_000);
-  let mut expected_oids = Vec::with_capacity(5_000);
+  let mut expected_pairs = Vec::with_capacity(5_000);
   for edge in 0..5_000_usize {
     let g_idx = edge % 1_000;
     let m_idx = (edge * 7 + 13) % 1_000;
     let g_oid = 16_500 + g_idx as u32;
     let m_oid = 16_500 + m_idx as u32;
-    let edge_oid = g_oid.wrapping_mul(31).wrapping_add(m_oid);
     pairs.push(anydb_pg_sysview::PgRoleEdge {
       role: g_oid,
       member: m_oid,
@@ -496,7 +495,7 @@ fn pg3_01_auth_members_1000_roles_5000_edges_and_point_lookup() {
       inherit: edge % 2 == 0,
       can_set: edge % 2 != 0,
     });
-    expected_oids.push((edge_oid, g_oid, m_oid));
+    expected_pairs.push((g_oid, m_oid));
   }
   let source = multi_db_source()
     .with_role_li(roles)
@@ -517,11 +516,37 @@ fn pg3_01_auth_members_1000_roles_5000_edges_and_point_lookup() {
   let oid_col = column("pg_catalog", "pg_auth_members", "oid");
   let role_col = column("pg_catalog", "pg_auth_members", "roleid");
   let member_col = column("pg_catalog", "pg_auth_members", "member");
-  for (row, (exp_oid, exp_g, exp_m)) in streamed.iter().zip(expected_oids.iter()) {
-    assert_eq!(datum_i64(&row[oid_col]), i64::from(*exp_oid));
+  let mut seen_oids = Vec::with_capacity(5_000);
+  for (row, (exp_g, exp_m)) in streamed.iter().zip(expected_pairs.iter()) {
+    let oid = datum_i64(&row[oid_col]);
+    assert!(
+      !(16_500..17_500).contains(&oid),
+      "edge OID {oid} collided with role OID range"
+    );
+    seen_oids.push(oid);
     assert_eq!(datum_i64(&row[role_col]), i64::from(*exp_g));
     assert_eq!(datum_i64(&row[member_col]), i64::from(*exp_m));
   }
+  seen_oids.sort_unstable();
+  assert!(
+    seen_oids.windows(2).all(|w| w[0] != w[1]),
+    "all 5000 pg_auth_members OIDs must be unique"
+  );
+
+  // Spot-check point lookup by allocated edge OID matches streamed edge.
+  let sample_oid = u32::try_from(datum_i64(&streamed[777][oid_col])).expect("sample oid");
+  let mut edge_point =
+    VirtualSysTableScan::new(spec, &source, &ctx, Lookup::by_oid(sample_oid)).collect();
+  assert_eq!(edge_point.len(), 1);
+  assert_eq!(
+    datum_i64(&edge_point[0][role_col]),
+    datum_i64(&streamed[777][role_col])
+  );
+  assert_eq!(
+    datum_i64(&edge_point[0][member_col]),
+    datum_i64(&streamed[777][member_col])
+  );
+  drop(edge_point);
 
   let role_spec = relation_in("pg_catalog", "pg_roles").expect("pg_roles");
   let target_oid = 16_500 + 777;
@@ -534,6 +559,56 @@ fn pg3_01_auth_members_1000_roles_5000_edges_and_point_lookup() {
   assert_eq!(point_rows.len(), 1);
   let rolname = column("pg_catalog", "pg_roles", "rolname");
   assert_eq!(point_rows[0][rolname].as_text(), Some("r_777"));
+}
+
+#[test]
+fn gv6_96_auth_members_oid_avoids_role31_plus_member_collision() {
+  let roles = vec![role(1, 1, "r1"), role(2, 2, "r2"), role(32, 32, "r32")];
+  let edges = vec![
+    anydb_pg_sysview::PgRoleEdge {
+      role: 1,
+      member: 32,
+      grantor: Some(1),
+      admin: false,
+      inherit: true,
+      can_set: false,
+    },
+    anydb_pg_sysview::PgRoleEdge {
+      role: 2,
+      member: 1,
+      grantor: Some(1),
+      admin: false,
+      inherit: true,
+      can_set: false,
+    },
+  ];
+  let source = multi_db_source()
+    .with_role_li(roles)
+    .with_role_edge_li(edges);
+  let ctx = org_admin_ctx();
+  let spec = relation_in("pg_catalog", "pg_auth_members").expect("pg_auth_members");
+  let oid_col = column("pg_catalog", "pg_auth_members", "oid");
+  let role_col = column("pg_catalog", "pg_auth_members", "roleid");
+  let member_col = column("pg_catalog", "pg_auth_members", "member");
+
+  let rows = VirtualSysTableScan::new(spec, &source, &ctx, Lookup::none()).collect();
+  assert_eq!(rows.len(), 2);
+  let oid_a = u32::try_from(datum_i64(&rows[0][oid_col])).expect("oid_a");
+  let oid_b = u32::try_from(datum_i64(&rows[1][oid_col])).expect("oid_b");
+  assert_ne!(
+    oid_a, oid_b,
+    "(role=1,member=32) and (role=2,member=1) must get distinct OIDs"
+  );
+
+  let hit_a = VirtualSysTableScan::new(spec, &source, &ctx, Lookup::by_oid(oid_a)).collect();
+  assert_eq!(hit_a.len(), 1);
+  assert_eq!(datum_i64(&hit_a[0][role_col]), 1);
+  assert_eq!(datum_i64(&hit_a[0][member_col]), 32);
+
+  let hit_b = VirtualSysTableScan::new(spec, &source, &ctx, Lookup::by_oid(oid_b)).collect();
+  assert_eq!(hit_b.len(), 1);
+  assert_eq!(datum_i64(&hit_b[0][role_col]), 2);
+  assert_eq!(datum_i64(&hit_b[0][member_col]), 1);
 }
 
 #[test]

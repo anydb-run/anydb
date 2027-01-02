@@ -1,10 +1,5 @@
-//! Streaming virtual system table scanner.
-//!
-//! [`VirtualSysTableScan`] resolves an OID or `(relnamespace, relname)`
-//! predicate to a single catalog point read before producing any row. Without
-//! such a predicate it walks scopes one object at a time, emitting bounded
-//! chunks, so memory stays constant while a schema with millions of tables is
-//! enumerated.
+//! Streaming virtual system table scanner resolving point lookups in O(1)
+//! or streaming org-scoped chunks so memory stays bounded across millions of rows.
 
 use core::{
   cell::RefCell,
@@ -397,6 +392,7 @@ pub(crate) struct AuthMemberCursor {
   pub(crate) org_li: Vec<OrgId>,
   pub(crate) org_index: usize,
   pub(crate) index: usize,
+  pub(crate) oid_map: HashMap<(u32, u32), u32>,
 }
 
 /// Role views stream one org at a time. Only pg_group indexes direct members.

@@ -371,20 +371,24 @@ pub(super) fn publication_table_row_li<S: MetaSource>(source: &S, scope_li: &[Sc
 }
 
 /// `pg_publication_rel` rows.
-pub(super) fn publication_rel_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row> {
+pub(super) fn publication_rel_row_li<S: MetaSource>(
+  source: &S,
+  ctx: &SysContext,
+  scope_li: &[Scope],
+) -> Vec<Row> {
   let mut row_li = Vec::new();
   for &scope in scope_li {
+    let oid_map = cached_db_oid_map(ctx, source, scope.org, scope.db);
     for publication in source.publication_li(scope.org, scope.db) {
-      for (slot, table) in publication.table_li.iter().enumerate() {
+      for table in &publication.table_li {
+        let relid = table_oid_by_name(source, scope, &table.schema, &table.name);
+        let Some(oid) = oid_map.pub_rel(scope.org, scope.db, publication.oid, relid) else {
+          continue;
+        };
         row_li.push(vec![
-          datum::oid(
-            publication
-              .oid
-              .saturating_add(slot as u32)
-              .saturating_add(1),
-          ),
+          datum::oid(oid),
           datum::oid(publication.oid),
-          datum::oid(table_oid_by_name(source, scope, &table.schema, &table.name)),
+          datum::oid(relid),
           OwnedDatum::Null,
           datum::text(""),
         ]);

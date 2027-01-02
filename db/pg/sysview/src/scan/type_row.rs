@@ -258,10 +258,10 @@ pub(super) fn table_row_as<S: MetaSource>(
         vec![
           datum::text(schema),
           datum::text(table.meta.name.as_str()),
-          datum::text(owner_role_name(
+          datum::text(oid_state::role_name_by_id(
             row_ctx.source,
-            row_ctx.scope,
-            table.meta.schema_id,
+            row_ctx.scope.org,
+            table.meta.owner,
           )),
           OwnedDatum::Null,
           datum::boolean(

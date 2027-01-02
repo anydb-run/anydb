@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth};
-use anydb_pg_proto::SqlSessionSpi;
+use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use pl_sql::exec_all;
@@ -320,6 +320,106 @@ fn index_partition_like_reindex_and_matview_enforce_ownership() -> TestResult {
        REFRESH MATERIALIZED VIEW bob_s.mv;",
     )
     .await?;
+    Ok(())
+  }))
+}
+
+async fn query_rows(session: &mut MockSession, sql: &str) -> Result<Vec<Vec<String>>, String> {
+  let abort = AbortSource::new();
+  let token = abort.token();
+  let out_li = session
+    .execute_simple(sql, TimeoutBudget::empty(), &token)
+    .await
+    .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
+  let mut rows = Vec::new();
+  for out in out_li {
+    if let ExecOutput::RowSet(batch) = out {
+      for row in batch.row_li {
+        rows.push(
+          row
+            .iter()
+            .map(|c| {
+              c.as_deref()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default()
+            })
+            .collect(),
+        );
+      }
+    }
+  }
+  Ok(rows)
+}
+
+#[test]
+fn gv6_09_databases_predefined_roles_and_routines_use_monotonic_and_static_oids() -> TestResult {
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(Box::pin(async {
+    let (_engine, mut admin, _org_auth) = setup_engine("gv6_oid_org", "main_db").await?;
+
+    let role_rows = query_rows(
+      &mut admin,
+      "SELECT rolname, oid::int8 FROM pg_roles \
+       WHERE rolname IN ('anydb_cluster_admin', 'anydb_tenant_admin') \
+       ORDER BY rolname",
+    )
+    .await?;
+    assert_eq!(role_rows.len(), 2);
+    let cluster_oid: u32 = role_rows[0][1].parse().map_err(|e| format!("{e}"))?;
+    let tenant_oid: u32 = role_rows[1][1].parse().map_err(|e| format!("{e}"))?;
+    assert!(cluster_oid < 16_384 && tenant_oid < 16_384);
+    assert_ne!(cluster_oid, tenant_oid);
+
+    exec_all(
+      &mut admin,
+      "CREATE DATABASE oid_db_one;\
+       CREATE DATABASE oid_db_two;",
+    )
+    .await?;
+    let db_rows = query_rows(
+      &mut admin,
+      "SELECT datname, oid::int8 FROM pg_database \
+       WHERE datname IN ('oid_db_one', 'oid_db_two') \
+       ORDER BY datname",
+    )
+    .await?;
+    assert_eq!(db_rows.len(), 2);
+    let oid_one: u32 = db_rows[0][1].parse().map_err(|e| format!("{e}"))?;
+    let oid_two: u32 = db_rows[1][1].parse().map_err(|e| format!("{e}"))?;
+    assert!(oid_one >= 16_384);
+    assert!(
+      oid_two > oid_one,
+      "database OIDs must allocate monotonically"
+    );
+
+    exec_all(
+      &mut admin,
+      "CREATE TABLE trg_t (id int8 PRIMARY KEY);\
+       CREATE FUNCTION fn_sql(x int4) RETURNS int4 AS 'SELECT x + 1' LANGUAGE SQL;\
+       CREATE FUNCTION fn_trg() RETURNS trigger AS $$ BEGIN RETURN NEW; END; $$ LANGUAGE plpgsql;\
+       CREATE TRIGGER t_bi BEFORE INSERT ON trg_t FOR EACH ROW EXECUTE FUNCTION fn_trg();",
+    )
+    .await?;
+    let proc_rows = query_rows(
+      &mut admin,
+      "SELECT proname, oid::int8 FROM pg_proc \
+       WHERE proname IN ('fn_sql', 'fn_trg') \
+       ORDER BY proname",
+    )
+    .await?;
+    assert_eq!(proc_rows.len(), 2);
+    let fn_sql_oid: u32 = proc_rows[0][1].parse().map_err(|e| format!("{e}"))?;
+    let fn_trg_oid: u32 = proc_rows[1][1].parse().map_err(|e| format!("{e}"))?;
+    assert!(fn_sql_oid >= 16_384 && fn_trg_oid >= 16_384 && fn_sql_oid != fn_trg_oid);
+
+    let trg_rows = query_rows(
+      &mut admin,
+      "SELECT tgfoid::int8 FROM pg_trigger WHERE tgname = 't_bi'",
+    )
+    .await?;
+    assert_eq!(trg_rows.len(), 1);
+    let tgfoid: u32 = trg_rows[0][0].parse().map_err(|e| format!("{e}"))?;
+    assert_eq!(tgfoid, fn_trg_oid);
     Ok(())
   }))
 }

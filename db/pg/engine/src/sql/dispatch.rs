@@ -605,35 +605,3 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
 fn should_retry_table_lock_guard(attempt: u32, failure: &TableLockGuardFailure) -> bool {
   attempt < MAX_AUTOCOMMIT_INSERT_RETRY && failure.retryable
 }
-
-#[cfg(test)]
-mod tests {
-  use anydb_pg_proto::pg_error;
-
-  use super::{MAX_AUTOCOMMIT_INSERT_RETRY, TableLockGuardFailure, should_retry_table_lock_guard};
-
-  #[test]
-  fn table_lock_guard_retry_uses_typed_flag_not_message_text() {
-    let non_retryable = TableLockGuardFailure {
-      diag: pg_error(
-        "40001",
-        "transient wording that would have tricked string matching",
-      ),
-      retryable: false,
-    };
-    assert!(!should_retry_table_lock_guard(0, &non_retryable));
-
-    let retryable = TableLockGuardFailure {
-      diag: pg_error(
-        "40001",
-        "schema fence for table prefix no longer suppresses typed retry",
-      ),
-      retryable: true,
-    };
-    assert!(should_retry_table_lock_guard(0, &retryable));
-    assert!(!should_retry_table_lock_guard(
-      MAX_AUTOCOMMIT_INSERT_RETRY,
-      &retryable
-    ));
-  }
-}

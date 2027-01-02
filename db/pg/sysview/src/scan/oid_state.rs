@@ -229,7 +229,14 @@ pub(super) fn view_row_for<S: MetaSource>(
   view: &ViewMeta,
 ) -> Result<Row> {
   let schema = schema_name_for(source, scope, view.schema_id);
-  let owner = owner_role_name(source, scope, view.schema_id);
+  let owner_id = non_table_owner_id(
+    source,
+    scope,
+    OBJ_ACL_VIEW,
+    u64::from(view.view_id),
+    view.schema_id,
+  );
+  let owner = role_name_by_id(source, scope.org, owner_id);
   let definition = require_view_definition(source, scope, view)?;
   Ok(match kind {
     CatalogKind::View => vec![
@@ -259,7 +266,14 @@ pub(super) fn sequence_row_for<S: MetaSource>(
   oid: u32,
 ) -> Row {
   let schema = schema_name_for(source, scope, sequence.schema_id);
-  let owner = owner_role_name(source, scope, sequence.schema_id);
+  let owner_id = non_table_owner_id(
+    source,
+    scope,
+    OBJ_ACL_SEQUENCE,
+    u64::from(oid),
+    sequence.schema_id,
+  );
+  let owner = role_name_by_id(source, scope.org, owner_id);
   match kind {
     CatalogKind::Sequence => vec![
       datum::oid(oid),
@@ -354,10 +368,12 @@ pub(super) fn namespace_row<S: MetaSource>(
 /// Builds `pg_default_acl` rows grouped by `(owner, schema, obj_kind)`.
 pub(super) fn default_acl_row_li<S: MetaSource>(
   source: &S,
+  ctx: &SysContext,
   scope_li: &[Scope],
 ) -> Result<Vec<Row>> {
   let mut out = Vec::new();
   for scope in scope_li {
+    let oid_map = cached_db_oid_map(ctx, source, scope.org, scope.db);
     let mut entry_li: Vec<DefaultAclMeta> = source
       .default_acl_li(scope.org, scope.db)
       .iter()
@@ -398,7 +414,15 @@ pub(super) fn default_acl_row_li<S: MetaSource>(
       let defaclacl =
         format_acl_array_datum(source, scope.org, head.owner_id, bit_kind, &grant_li, false)?;
       if !matches!(&defaclacl, OwnedDatum::Array(arr) if arr.as_ref().is_empty()) {
-        let oid = FIRST_NORMAL_OBJECT_ID.saturating_add(out.len() as u32);
+        let Some(oid) = oid_map.default_acl(
+          scope.org,
+          scope.db,
+          head.owner_id.get(),
+          head.schema_id.get(),
+          head.obj_kind,
+        ) else {
+          continue;
+        };
         out.push(vec![
           datum::oid(oid),
           datum::oid(role_pg_oid(source, scope.org, head.owner_id)),
@@ -618,24 +642,39 @@ pub(super) fn static_type_row_li() -> Vec<Row> {
   list.iter().map(type_row).collect()
 }
 
-/// Resolves the `relowner` of a view or sequence through its schema owner,
-/// falling back to the database owner when the schema row is unavailable.
-pub(super) fn owner_pg_oid<S: MetaSource>(source: &S, scope: Scope, schema_id: SchemaId) -> u32 {
-  let role_id = source
-    .schema_by_id(scope.org, scope.db, schema_id)
-    .map(|schema| schema.owner_role_id)
+/// Resolves the explicit owner role of a view or sequence (`OBJ_ACL_VIEW` /
+/// `OBJ_ACL_SEQUENCE`), falling back to its schema and database owners.
+pub(super) fn non_table_owner_id<S: MetaSource>(
+  source: &S,
+  scope: Scope,
+  kind: u8,
+  obj_id: u64,
+  schema_id: SchemaId,
+) -> RoleId {
+  source
+    .obj_owner_id(scope.org, scope.db, kind, obj_id)
+    .or_else(|| {
+      source
+        .schema_by_id(scope.org, scope.db, schema_id)
+        .map(|schema| schema.owner_role_id)
+    })
     .or_else(|| {
       source
         .database_by_id(scope.org, scope.db)
         .map(|database| database.owner_role_id)
-    });
-  role_id.map_or(10, |role_id| {
-    oid_state::role_pg_oid(source, scope.org, role_id)
-  })
+    })
+    .map_or(RoleId::new(10), |id| id)
+}
+
+/// Resolves a role's display name by `RoleId`, returning empty string when absent.
+pub(super) fn role_name_by_id<S: MetaSource>(source: &S, org: OrgId, role_id: RoleId) -> String {
+  source
+    .role_by_id(org, role_id)
+    .map_or(String::new(), |role| role.name.as_str().to_owned())
 }
 
 /// Name of the owning role of a schema-scoped object, following the same
-/// schema-owner-then-database-owner chain as [`owner_pg_oid`].
+/// schema-owner-then-database-owner chain.
 ///
 /// A missing role row renders as the empty name: the catalog has no role to
 /// report, and inventing the session user would forge the owner.
@@ -653,8 +692,6 @@ pub(super) fn owner_role_name<S: MetaSource>(
         .map(|database| database.owner_role_id)
     });
   role_id.map_or(String::new(), |role_id| {
-    source
-      .role_by_id(scope.org, role_id)
-      .map_or(String::new(), |role| role.name.as_str().to_owned())
+    role_name_by_id(source, scope.org, role_id)
   })
 }

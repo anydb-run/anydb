@@ -10,15 +10,21 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
       let Some(&org) = cursor.org_li.get(cursor.org_index) else {
         return (None, State::Done);
       };
+      if cursor.index == 0 {
+        cursor.oid_map = crate::oid::build_auth_member_oid_map(self.source, org);
+      }
       if let Some(edge) = self.source.role_edge_li(org).get(cursor.index) {
         cursor.index += 1;
-        if let Some(row) = auth_member_row(edge, self.lookup.oid) {
+        if let Some(&oid) = cursor.oid_map.get(&(edge.role, edge.member))
+          && let Some(row) = auth_member_row(edge, oid, self.lookup.oid)
+        {
           return (Some(row), State::AuthMember(Box::new(cursor)));
         }
         continue;
       }
       cursor.org_index += 1;
       cursor.index = 0;
+      cursor.oid_map.clear();
     }
   }
 

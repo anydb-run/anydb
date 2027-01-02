@@ -11,7 +11,11 @@ use anydb_spi_tenant::{
 use anydb_spi_type::TenantId;
 
 use super::{context::DdlCtx, db_clone::resolve_role_by_name, prelude::*};
-use crate::engine::{PgRoleRecord, seed_id, seed_oid};
+use crate::engine::{PgRoleRecord, seed_id};
+
+/// Fixed reserved OIDs below `FIRST_USER_OID` for predefined roles (`GV6_09`).
+const TENANT_ADMIN_PG_OID: u32 = 6_301;
+const CLUSTER_ADMIN_PG_OID: u32 = 6_302;
 
 /// NOLOGIN role name carrying the tenant administrator capability.
 pub(crate) const TENANT_ADMIN_ROLE: &str = "anydb_tenant_admin";
@@ -60,10 +64,15 @@ pub(crate) fn append_synthetic_roles(role_li: &mut Vec<PgRoleRecord>, org_id: Or
       continue;
     }
     let seed = format!("{}:{name}", org_id.get());
+    let pg_oid = if name == TENANT_ADMIN_ROLE {
+      TENANT_ADMIN_PG_OID
+    } else {
+      CLUSTER_ADMIN_PG_OID
+    };
     role_li.push(PgRoleRecord {
       role_id: RoleId::new(seed_id("predefined_role", &seed)),
       org_id,
-      pg_oid: seed_oid(&seed),
+      pg_oid,
       name: name.to_owned(),
       superuser: false,
       inherit: true,

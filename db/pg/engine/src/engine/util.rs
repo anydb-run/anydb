@@ -2,6 +2,7 @@
 
 use anydb_spi_rel::{RelResult, ShardKey};
 use anydb_store::KvRelTable;
+use ihash::{HashSetExt, hash32};
 
 use super::*;
 
@@ -115,8 +116,27 @@ pub fn seed_id(namespace: &str, name: &str) -> u64 {
   (hash64(&raw) & 0x7fff_ffff_ffff_ffff).max(1)
 }
 
-/// Derives a stable user OID from a name.
+/// Allocates a collision-free derived `u32` OID inside `[0x4000_0000, 0x7FFF_FFFF]`.
 #[inline]
-pub(crate) fn seed_oid(name: &str) -> u32 {
-  FIRST_USER_OID.saturating_add((hash64(name.as_bytes()) & 0x3fff_ffff) as u32)
+pub(crate) fn alloc_noncolliding_oid(used: &mut HashSet<u32>, seed_bytes: &[u8]) -> u32 {
+  const RANGE_START: u32 = 0x4000_0000;
+  const RANGE_MAX: u32 = 0x7FFF_FFFF;
+  let mut oid = RANGE_START | (hash32(seed_bytes) & 0x3FFF_FFFF);
+  while !used.insert(oid) {
+    oid = if oid >= RANGE_MAX {
+      RANGE_START
+    } else {
+      oid + 1
+    };
+  }
+  oid
+}
+
+/// Converts a non-zero `u64` identifier into `u32`, returning `None` for zero or overflow.
+#[inline]
+pub(crate) fn nonzero_u32(val: u64) -> Option<u32> {
+  match u32::try_from(val) {
+    Ok(id) if id != 0 => Some(id),
+    _ => None,
+  }
 }

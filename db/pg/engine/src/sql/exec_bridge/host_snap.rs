@@ -282,6 +282,22 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
     let ext_func_li = reg.all_func_li_in(scope);
     (ext_meta_li, avail_meta_li, ext_func_li, installed_li)
   };
+  let mut used_routine_oids: HashSet<u32> = HashSet::default();
+  for table in &catalog.table_li {
+    used_routine_oids.insert(table.meta.pg_oid);
+    for index in &table.meta.index_li {
+      used_routine_oids.insert(index.pg_oid);
+    }
+  }
+  for view in &catalog.view_li {
+    used_routine_oids.insert(view.view_id);
+  }
+  for seq in &catalog.sequence_li {
+    used_routine_oids.insert(seq.pg_oid.get());
+  }
+  for ext in &ext_meta_li {
+    used_routine_oids.insert(ext.oid);
+  }
   let mut routine_li: Vec<RoutineMeta> = Vec::new();
   for routine in engine.tier2.sql_function_li(org_id, db_id) {
     let sig_text = routine.sig_text();
@@ -314,8 +330,19 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
     {
       execute_li.push(owner);
     }
+    let oid = match engine
+      .tier2
+      .routine_meta_of(org_id, db_id, &sig_text)
+      .and_then(|(_, raw_id)| nonzero_u32(raw_id))
+    {
+      Some(persisted) => {
+        used_routine_oids.insert(persisted);
+        persisted
+      }
+      None => alloc_noncolliding_oid(&mut used_routine_oids, sig_text.as_bytes()),
+    };
     routine_li.push(RoutineMeta {
-      oid: seed_oid(&format!("routine.sql.{sig_text}")),
+      oid,
       name: routine.name,
       namespace_oid,
       arg_ty_li,
@@ -395,8 +422,19 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
       all_arg_ty_li.clear();
       arg_mode_li.clear();
     }
+    let oid = match engine
+      .tier2
+      .routine_meta_of(org_id, db_id, &sig_text)
+      .and_then(|(_, raw_id)| nonzero_u32(raw_id))
+    {
+      Some(persisted) => {
+        used_routine_oids.insert(persisted);
+        persisted
+      }
+      None => alloc_noncolliding_oid(&mut used_routine_oids, sig_text.as_bytes()),
+    };
     routine_li.push(RoutineMeta {
-      oid: seed_oid(&format!("routine.pl.{}", sig.sig_text())),
+      oid,
       name: sig.name,
       namespace_oid,
       arg_ty_li,
@@ -438,7 +476,7 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
     }
   }
   for func in ext_func_li {
-    let (schema_name, namespace_oid) =
+    let (schema_name, namespace_oid, c_persisted_oid) =
       if let Some(&(ext_schema, is_persisted)) = ext_schema_by_func.get(func.name.as_ref()) {
         let oid = if let Some(oid) = schema_oids.oid_of(ext_schema) {
           oid
@@ -453,8 +491,8 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
             ),
           ));
         };
-        (Cow::Borrowed(ext_schema), oid)
-      } else if let Some((schema_id, _)) =
+        (Cow::Borrowed(ext_schema), oid, None)
+      } else if let Some((schema_id, object_id)) =
         engine.plugin.host.c_func_meta_of(org_id, db_id, &func.name)
       {
         let resolved_name = schema_name_of_id(catalog, schema_id).ok_or_else(|| {
@@ -467,11 +505,15 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
             ),
           )
         })?;
-        (Cow::Borrowed(resolved_name), schema_pg_oid(schema_id))
+        (
+          Cow::Borrowed(resolved_name),
+          schema_pg_oid(schema_id),
+          nonzero_u32(object_id),
+        )
       } else {
         // Direct host/internal plugin functions registered without an extension
         // or `CREATE FUNCTION ... LANGUAGE C` metadata row keep `InvalidOid`.
-        (Cow::Borrowed(""), 0)
+        (Cow::Borrowed(""), 0, None)
       };
     let arg_ty_li: Vec<u32> = func.arg_ty_li.iter().map(|t| OidMap::oid(*t).0).collect();
     let volatile = match func.volatility {
@@ -487,8 +529,15 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
       sig_tag.push_str(&oid.to_string());
     }
     sig_tag.push(')');
+    let oid = match c_persisted_oid {
+      Some(persisted) => {
+        used_routine_oids.insert(persisted);
+        persisted
+      }
+      None => alloc_noncolliding_oid(&mut used_routine_oids, sig_tag.as_bytes()),
+    };
     routine_li.push(RoutineMeta {
-      oid: seed_oid(&sig_tag),
+      oid,
       name: func.name.to_string(),
       namespace_oid,
       arg_ty_li,

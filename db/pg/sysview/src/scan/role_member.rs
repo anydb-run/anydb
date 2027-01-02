@@ -3,9 +3,8 @@
 use super::*;
 use crate::PgRoleEdge;
 
-/// Builds a catalog row without traversing or filtering the privilege graph.
-pub(super) fn auth_member_row(edge: &PgRoleEdge, want_oid: Option<u32>) -> Option<Row> {
-  let oid = edge.role.wrapping_mul(31).wrapping_add(edge.member);
+/// Builds one `pg_auth_members` row using a pre-allocated collision-free OID (`GV6_96`).
+pub(super) fn auth_member_row(edge: &PgRoleEdge, oid: u32, want_oid: Option<u32>) -> Option<Row> {
   if want_oid.is_some_and(|want| want != oid) {
     return None;
   }

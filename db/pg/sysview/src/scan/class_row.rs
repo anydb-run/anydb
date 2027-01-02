@@ -166,7 +166,7 @@ pub(super) fn view_class_row<S: MetaSource>(
   view: &ViewMeta,
   rel_type: u32,
 ) -> Result<Row> {
-  let fallback_owner = non_table_owner_id(
+  let owner_id = oid_state::non_table_owner_id(
     source,
     scope,
     OBJ_ACL_VIEW,
@@ -178,7 +178,7 @@ pub(super) fn view_class_row<S: MetaSource>(
     name: view.name.as_str(),
     schema_id: view.schema_id,
     rel_type,
-    relowner: oid_state::owner_pg_oid(source, scope, view.schema_id),
+    relowner: role_row::role_pg_oid(source, scope.org, owner_id),
     relam: 0,
     relfilenode: 0,
     relallfrozen: 0,
@@ -193,7 +193,7 @@ pub(super) fn view_class_row<S: MetaSource>(
     relacl: format_acl_array_datum(
       source,
       scope.org,
-      fallback_owner,
+      owner_id,
       AclBitKind::Relation,
       source.obj_acl_grant_li(scope.org, scope.db, OBJ_ACL_VIEW, u64::from(view.view_id)),
       true,
@@ -207,7 +207,7 @@ pub(super) fn sequence_class_row<S: MetaSource>(
   sequence: &SequenceMeta,
   oid: u32,
 ) -> Result<Row> {
-  let fallback_owner = non_table_owner_id(
+  let owner_id = oid_state::non_table_owner_id(
     source,
     scope,
     OBJ_ACL_SEQUENCE,
@@ -219,7 +219,7 @@ pub(super) fn sequence_class_row<S: MetaSource>(
     name: sequence.name.as_str(),
     schema_id: sequence.schema_id,
     rel_type: 0,
-    relowner: oid_state::owner_pg_oid(source, scope, sequence.schema_id),
+    relowner: role_row::role_pg_oid(source, scope.org, owner_id),
     relam: 0,
     relfilenode: 0,
     relallfrozen: 0,
@@ -234,32 +234,10 @@ pub(super) fn sequence_class_row<S: MetaSource>(
     relacl: format_acl_array_datum(
       source,
       scope.org,
-      fallback_owner,
+      owner_id,
       AclBitKind::Sequence,
       source.obj_acl_grant_li(scope.org, scope.db, OBJ_ACL_SEQUENCE, u64::from(oid)),
       true,
     )?,
   }))
-}
-
-fn non_table_owner_id<S: MetaSource>(
-  source: &S,
-  scope: Scope,
-  kind: u8,
-  obj_id: u64,
-  schema_id: SchemaId,
-) -> RoleId {
-  source
-    .obj_owner_id(scope.org, scope.db, kind, obj_id)
-    .or_else(|| {
-      source
-        .schema_by_id(scope.org, scope.db, schema_id)
-        .map(|schema| schema.owner_role_id)
-    })
-    .or_else(|| {
-      source
-        .database_by_id(scope.org, scope.db)
-        .map(|database| database.owner_role_id)
-    })
-    .unwrap_or(RoleId::new(10))
 }

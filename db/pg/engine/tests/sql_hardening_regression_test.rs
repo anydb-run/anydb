@@ -5,7 +5,11 @@
 use core::fmt::Debug;
 use std::{error, rc::Rc};
 
-use anydb_base::{Oid, OidMap, TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_base::{Oid, OidMap, TimeoutBudget, TimeoutCeiling, Tso, hlc_to_tso_u64};
+use anydb_catalog::{
+  Catalog, SYS_ADVISORY_LOCK, TableLockHolderId, TableLockScope, parse_table_lock_holder_key,
+  table_boundary,
+};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_mock_tenant::MockTenantPlane;
 use anydb_pg_engine::{
@@ -13,7 +17,7 @@ use anydb_pg_engine::{
   auth::try_auth_lookup,
 };
 use anydb_pg_proto::{BindReq, ExecOutput, FLAT_NULL_START, SqlSessionSpi};
-use anydb_spi_kv::{KvErr, KvStore};
+use anydb_spi_kv::{KvErr, KvStore, KvTxn};
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::{Epoch, SqlType};
 use hio::MockRuntime;
@@ -634,4 +638,100 @@ fn ro_point_autocommit_retry_preserves_params_and_scratch_capacity() -> TestResu
     instance.shutdown().await?;
     Ok::<(), Box<dyn error::Error>>(())
   }))
+}
+
+#[test]
+fn gv6_75_table_lock_guard_failure_rejects_lost_holder_without_retry() -> TestResult {
+  MockRuntime::new()?.block_on(Box::pin(async {
+    let cfg = AnyDbConfig::default();
+    let cluster = MockKvCluster::new();
+    let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
+    let (store, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
+    let plane = MockTenantPlane::new();
+    let engine =
+      EngineCtx::from_backend_with_keyspace_and_plane(store, keyspace, Rc::new(plane), &cfg)?;
+    let instance = AnyDbBuilder::new(cfg)
+      .build_with_engine::<_, _, ProbeCdcFeed>(engine, Tso::ZERO)
+      .await?;
+    let engine = instance.engine_handle();
+    let (org, db, role) = engine
+      .seed(
+        "gv6_75_org",
+        "gv6_75_db",
+        "alice",
+        TimeoutCeiling::default(),
+      )
+      .await?;
+    let auth = try_auth_lookup(org, db, role).map_err(to_err)?.identity;
+    let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
+
+    run_sql(&mut sess, "CREATE TABLE t_guard (id int8 PRIMARY KEY)").await?;
+    run_sql(&mut sess, "BEGIN").await?;
+    run_sql(&mut sess, "LOCK TABLE t_guard IN ACCESS EXCLUSIVE MODE").await?;
+    run_sql(&mut sess, "SELECT count(*) FROM t_guard").await?;
+    run_sql(&mut sess, "ROLLBACK").await?;
+
+    metric.reset();
+    let probe_catalog = engine.probe().catalog.clone();
+    store_fault_check_guard(&mut sess, &probe_catalog, &metric).await?;
+
+    instance.shutdown().await?;
+    Ok::<(), Box<dyn error::Error>>(())
+  }))
+}
+
+async fn store_fault_check_guard<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
+  sess: &mut EmbedSqlSession<B, P>,
+  catalog: &Catalog<B>,
+  metric: &probe_store::ProbeMetric,
+) -> Result<(), Box<dyn error::Error>> {
+  // Delete the durable holder row under a live LOCK TABLE, then confirm the
+  // next statement aborts with 40001 on the first guard check without retrying.
+  run_sql(sess, "BEGIN").await?;
+  run_sql(sess, "LOCK TABLE t_guard IN SHARE MODE").await?;
+  let begin = table_boundary(SYS_ADVISORY_LOCK);
+  let end = table_boundary(SYS_ADVISORY_LOCK + 1);
+  let txn = catalog.backend().begin(None).await?;
+  let ts = hlc_to_tso_u64(txn.start_ts())?;
+  let _ = txn.rollback().await;
+  let (rows, _) = catalog
+    .scan_page_at(begin, end, ts, 64, TimeoutBudget::empty())
+    .await?;
+  let mut released = 0_usize;
+  for (key, _) in rows {
+    if let Some((org_id, db_id, table_id, owner_id, holder_id, mode, _)) =
+      parse_table_lock_holder_key(&key)
+    {
+      let _ = catalog
+        .release_table_lock(
+          TableLockScope {
+            org_id,
+            db_id,
+            table_id,
+          },
+          TableLockHolderId {
+            holder_id,
+            owner_id,
+          },
+          mode,
+          TimeoutBudget::empty(),
+        )
+        .await?;
+      released += 1;
+    }
+  }
+  assert!(released >= 1, "expected held durable lock holder row");
+
+  metric.reset();
+  let err = run_sql(sess, "SELECT count(*) FROM t_guard")
+    .await
+    .expect_err("lost holder row must fail statement table-lock guard");
+  assert!(err.to_string().contains("40001"), "got {err}");
+  assert_eq!(
+    metric.batch_get_req_cnt.get(),
+    1,
+    "non-retryable TableLockGuardFailure must not loop through retries"
+  );
+  run_sql(sess, "ROLLBACK").await?;
+  Ok(())
 }

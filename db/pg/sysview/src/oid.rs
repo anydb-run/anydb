@@ -33,6 +33,8 @@ const OID_LOW_MAX: u32 = 0x7FFF_FFFF;
 type EntityKey = (u64, u64, u32, u32);
 /// `(org, database, table OID)`.
 type TableKey = (u64, u64, u32);
+/// `(org, database, owner_id, schema_id, obj_kind)` for `pg_default_acl`.
+type DefaultAclKey = (u64, u64, u64, u64, u8);
 
 /// Per-database derived OID cache keyed by `(org_id, db_id)` and storing `(catalog_epoch, map)`.
 pub(crate) type DbOidCache = HashMap<(u64, u64), (u64, Rc<DerivedOidMap>)>;
@@ -47,6 +49,8 @@ pub struct DerivedOidMap {
   policy: HashMap<EntityKey, u32>,
   trigger: HashMap<EntityKey, u32>,
   pk_index: HashMap<TableKey, u32>,
+  pub_rel: HashMap<EntityKey, u32>,
+  default_acl: HashMap<DefaultAclKey, u32>,
   attr_by_oid: HashMap<u32, EntityKey>,
   policy_by_oid: HashMap<u32, EntityKey>,
   trigger_by_oid: HashMap<u32, EntityKey>,
@@ -91,6 +95,29 @@ impl DerivedOidMap {
       .copied()
   }
 
+  /// OID of a `pg_publication_rel` association `(pub_oid, rel_oid)`.
+  pub fn pub_rel(&self, org: OrgId, db: DatabaseId, pub_oid: u32, rel_oid: u32) -> Option<u32> {
+    self
+      .pub_rel
+      .get(&(org.get(), db.get(), pub_oid, rel_oid))
+      .copied()
+  }
+
+  /// OID of a `pg_default_acl` entry `(owner_id, schema_id, obj_kind)`.
+  pub fn default_acl(
+    &self,
+    org: OrgId,
+    db: DatabaseId,
+    owner_id: u64,
+    schema_id: u64,
+    obj_kind: u8,
+  ) -> Option<u32> {
+    self
+      .default_acl
+      .get(&(org.get(), db.get(), owner_id, schema_id, obj_kind))
+      .copied()
+  }
+
   /// Resolves `(org, db, table_oid, col_id)` from a derived `pg_attrdef` OID.
   pub(crate) fn find_attr(&self, oid: u32) -> Option<EntityKey> {
     self.attr_by_oid.get(&oid).copied()
@@ -111,6 +138,8 @@ impl DerivedOidMap {
     self.policy.extend(other.policy);
     self.trigger.extend(other.trigger);
     self.pk_index.extend(other.pk_index);
+    self.pub_rel.extend(other.pub_rel);
+    self.default_acl.extend(other.default_acl);
     self.attr_by_oid.extend(other.attr_by_oid);
     self.policy_by_oid.extend(other.policy_by_oid);
     self.trigger_by_oid.extend(other.trigger_by_oid);
@@ -136,10 +165,30 @@ pub(crate) fn missing_pk_constraint(table: &TableSnapshot) -> Option<&Constraint
 }
 
 enum PendingOid {
-  Attr { table_oid: u32, col_id: u32 },
-  Policy { table_oid: u32, slot: u32 },
-  Trigger { table_oid: u32, slot: u32 },
-  PkIndex { table_oid: u32 },
+  Attr {
+    table_oid: u32,
+    col_id: u32,
+  },
+  Policy {
+    table_oid: u32,
+    slot: u32,
+  },
+  Trigger {
+    table_oid: u32,
+    slot: u32,
+  },
+  PkIndex {
+    table_oid: u32,
+  },
+  PubRel {
+    pub_oid: u32,
+    rel_oid: u32,
+  },
+  DefaultAcl {
+    owner_id: u64,
+    schema_id: u64,
+    obj_kind: u8,
+  },
 }
 
 /// Builds the derived-OID map of one database in a single catalog pass.
@@ -151,12 +200,28 @@ pub(crate) fn build_db_oid_map<S: MetaSource>(
   let table_cnt = usize::try_from(source.table_count(org, db)).unwrap_or(0);
   let mut used: HashSet<u32> = HashSet::with_capacity(table_cnt.saturating_mul(3));
   let mut pending = Vec::new();
-  let (mut attr_cnt, mut policy_cnt, mut trigger_cnt, mut pk_cnt) =
-    (0_usize, 0_usize, 0_usize, 0_usize);
+  let (mut attr_cnt, mut policy_cnt, mut trigger_cnt, mut pk_cnt, mut pub_rel_cnt, mut dacl_cnt) =
+    (0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize);
+  let pub_li = source.publication_li(org, db);
+  let collect_pub_rel = pub_li.iter().any(|item| !item.table_li.is_empty());
+  let mut table_by_name: HashMap<(String, String), u32> = HashMap::default();
+  let mut schema_name_cache: HashMap<u64, String> = HashMap::default();
   let mut table_index = 0;
   while let Some(table) = source.table_at(org, db, table_index) {
     let table_oid = table.meta.pg_oid;
     used.insert(table_oid);
+    if collect_pub_rel {
+      let sid = table.meta.schema_id;
+      let schema = schema_name_cache
+        .entry(sid.get())
+        .or_insert_with(|| {
+          source
+            .schema_by_id(org, db, sid)
+            .map_or_else(|| String::from("public"), |item| item.name.to_string())
+        })
+        .clone();
+      table_by_name.insert((schema, table.meta.name.to_string()), table_oid);
+    }
     for index in &table.meta.index_li {
       used.insert(index.pg_oid);
     }
@@ -192,6 +257,36 @@ pub(crate) fn build_db_oid_map<S: MetaSource>(
     }
     table_index += 1;
   }
+  if collect_pub_rel {
+    for publication in &pub_li {
+      for table in &publication.table_li {
+        let rel_oid = table_by_name
+          .get(&(table.schema.clone(), table.name.clone()))
+          .copied()
+          .map_or(0, |oid| oid);
+        pub_rel_cnt += 1;
+        pending.push(PendingOid::PubRel {
+          pub_oid: publication.oid,
+          rel_oid,
+        });
+      }
+    }
+  }
+  let mut dacl_seen: HashSet<(u64, u64, u8)> = HashSet::default();
+  for entry in source.default_acl_li(org, db) {
+    if entry.bits == 0 {
+      continue;
+    }
+    let key = (entry.owner_id.get(), entry.schema_id.get(), entry.obj_kind);
+    if dacl_seen.insert(key) {
+      dacl_cnt += 1;
+      pending.push(PendingOid::DefaultAcl {
+        owner_id: key.0,
+        schema_id: key.1,
+        obj_kind: key.2,
+      });
+    }
+  }
   if pending.is_empty() {
     return DerivedOidMap::default();
   }
@@ -203,6 +298,8 @@ pub(crate) fn build_db_oid_map<S: MetaSource>(
     policy: HashMap::with_capacity(policy_cnt),
     trigger: HashMap::with_capacity(trigger_cnt),
     pk_index: HashMap::with_capacity(pk_cnt),
+    pub_rel: HashMap::with_capacity(pub_rel_cnt),
+    default_acl: HashMap::with_capacity(dacl_cnt),
     attr_by_oid: HashMap::with_capacity(attr_cnt),
     policy_by_oid: HashMap::with_capacity(policy_cnt),
     trigger_by_oid: HashMap::with_capacity(trigger_cnt),
@@ -230,6 +327,20 @@ pub(crate) fn build_db_oid_map<S: MetaSource>(
       PendingOid::PkIndex { table_oid } => {
         let oid = alloc(&mut used, seed(0x69, table_oid, 0));
         out.pk_index.insert((org_raw, db_raw, table_oid), oid);
+      }
+      PendingOid::PubRel { pub_oid, rel_oid } => {
+        let oid = alloc(&mut used, seed(0x72, pub_oid, rel_oid));
+        out.pub_rel.insert((org_raw, db_raw, pub_oid, rel_oid), oid);
+      }
+      PendingOid::DefaultAcl {
+        owner_id,
+        schema_id,
+        obj_kind,
+      } => {
+        let oid = alloc(&mut used, seed_dacl(owner_id, schema_id, obj_kind));
+        out
+          .default_acl
+          .insert((org_raw, db_raw, owner_id, schema_id, obj_kind), oid);
       }
     }
   }
@@ -365,6 +476,37 @@ fn reserve_db_non_table_oids<S: MetaSource>(
   for extension in source.extension_li(org, db) {
     used.insert(extension.oid);
   }
+  for role in source.role_li(org) {
+    used.insert(role.pg_oid);
+  }
+}
+
+/// Allocates collision-free `pg_auth_members.oid` values per organization (`GV6_96`).
+pub(crate) fn build_auth_member_oid_map<S: MetaSource>(
+  source: &S,
+  org: OrgId,
+) -> HashMap<(u32, u32), u32> {
+  let edge_li = source.role_edge_li(org);
+  let mut used: HashSet<u32> = HashSet::with_capacity(edge_li.len());
+  for role in source.role_li(org) {
+    used.insert(role.pg_oid);
+  }
+  let mut out = HashMap::with_capacity(edge_li.len());
+  for edge in &edge_li {
+    out
+      .entry((edge.role, edge.member))
+      .or_insert_with(|| alloc(&mut used, seed(0x6d, edge.role, edge.member)));
+  }
+  out
+}
+
+fn seed_dacl(owner_id: u64, schema_id: u64, obj_kind: u8) -> u32 {
+  let mut raw = [0_u8; 18];
+  raw[0] = 0x64;
+  raw[1..9].copy_from_slice(&owner_id.to_le_bytes());
+  raw[9..17].copy_from_slice(&schema_id.to_le_bytes());
+  raw[17] = obj_kind;
+  ihash::hash32(&raw)
 }
 
 fn seed(tag: u32, left: u32, right: u32) -> u32 {

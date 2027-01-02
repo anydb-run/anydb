@@ -10,7 +10,7 @@ use anydb_plan::{SchemaMeta, TableSnapshot, ViewMeta};
 use anydb_spi_kv::KvStore;
 use anydb_trigger::{Event, Level, Timing};
 use hipstr::LocalHipStr;
-use ihash::HashMap;
+use ihash::{HashMap, HashSet, HashSetExt};
 
 use super::*;
 use crate::{
@@ -49,34 +49,39 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
     temp_owner: Option<u32>,
   ) -> EmbedCatalog {
     let dir = self.catalog.dir.borrow();
-    let mut db_li: Vec<DatabaseMeta> = dir
-      .database_li(org_id)
-      .map(|(name, id)| {
-        if id == db_id {
-          db.clone()
-        } else if let Some(cached) = dir.database_meta(org_id, id) {
-          cached.clone()
-        } else {
-          DatabaseMeta {
-            pg_oid: seed_oid(name.as_str()),
-            db_id: id,
-            owner_role_id,
-            name: name.clone(),
-            datlocale: LocalHipStr::from("C"),
-            datlocprovider: 'c',
-            encoding: 6,
-            collate: LocalHipStr::from("C"),
-            ctype: LocalHipStr::from("C"),
-            timeout_ceiling: TimeoutCeiling::default(),
-            max_conn: 0,
-            is_template: false,
-            allow_connections: true,
-            phys_extent_li: Vec::new(),
-            phys_alloc_cursor: 0,
-          }
-        }
-      })
-      .collect();
+    let mut used_db_oids = HashSet::default();
+    let mut db_li: Vec<DatabaseMeta> = Vec::new();
+    let mut pending_db_li: Vec<(LocalHipStr<'static>, DatabaseId)> = Vec::new();
+    for (name, id) in dir.database_li(org_id) {
+      if id == db_id {
+        used_db_oids.insert(db.pg_oid);
+        db_li.push(db.clone());
+      } else if let Some(cached) = dir.database_meta(org_id, id) {
+        used_db_oids.insert(cached.pg_oid);
+        db_li.push(cached.clone());
+      } else {
+        pending_db_li.push((name.clone(), id));
+      }
+    }
+    for (name, id) in pending_db_li {
+      db_li.push(DatabaseMeta {
+        pg_oid: alloc_noncolliding_oid(&mut used_db_oids, name.as_bytes()),
+        db_id: id,
+        owner_role_id,
+        name,
+        datlocale: LocalHipStr::from("C"),
+        datlocprovider: 'c',
+        encoding: 6,
+        collate: LocalHipStr::from("C"),
+        ctype: LocalHipStr::from("C"),
+        timeout_ceiling: TimeoutCeiling::default(),
+        max_conn: 0,
+        is_template: false,
+        allow_connections: true,
+        phys_extent_li: Vec::new(),
+        phys_alloc_cursor: 0,
+      });
+    }
     if !db_li.iter().any(|item| item.db_id == db_id) {
       db_li.push(db.clone());
     }
@@ -181,60 +186,75 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
         .find(|schema| schema.schema_id == schema_id)
         .map_or_else(|| String::from("public"), |schema| schema.name.to_string())
     };
+    let mut used_db_obj_oids = HashSet::default();
+    for table in &table_li {
+      used_db_obj_oids.insert(table.meta.pg_oid);
+    }
+    for view in &view_li {
+      used_db_obj_oids.insert(view.view_id);
+    }
     let publication_li = dir
       .publication_li(org_id, db_id)
-      .map(|entry| PublicationMeta {
-        oid: if entry.pg_oid != 0 {
+      .map(|entry| {
+        let oid = if entry.pg_oid != 0 {
+          used_db_obj_oids.insert(entry.pg_oid);
           entry.pg_oid
         } else {
-          seed_oid(&format!("publication.{}", entry.name))
-        },
-        name: entry.name.clone(),
-        owner_oid: owner_role_id.get() as u32,
-        all_tables: entry.all_table,
-        table_li: entry
-          .table_name_li
-          .iter()
-          .map(|raw| {
-            let (schema, name) = match raw.rsplit_once('.') {
-              Some((schema, name)) => (schema.to_owned(), name.to_owned()),
-              None => {
-                let schema = dir.table(org_id, db_id, raw).map_or_else(
-                  || String::from("public"),
-                  |table| schema_for_id(table.meta.schema_id),
-                );
-                (schema, raw.clone())
+          alloc_noncolliding_oid(&mut used_db_obj_oids, entry.name.as_bytes())
+        };
+        PublicationMeta {
+          oid,
+          name: entry.name.clone(),
+          owner_oid: owner_role_id.get() as u32,
+          all_tables: entry.all_table,
+          table_li: entry
+            .table_name_li
+            .iter()
+            .map(|raw| {
+              let (schema, name) = match raw.rsplit_once('.') {
+                Some((schema, name)) => (schema.to_owned(), name.to_owned()),
+                None => {
+                  let schema = dir.table(org_id, db_id, raw).map_or_else(
+                    || String::from("public"),
+                    |table| schema_for_id(table.meta.schema_id),
+                  );
+                  (schema, raw.clone())
+                }
+              };
+              PublicationTableMeta {
+                schema,
+                name,
+                attnames: None,
+                rowfilter: None,
               }
-            };
-            PublicationTableMeta {
-              schema,
-              name,
-              attnames: None,
-              rowfilter: None,
-            }
-          })
-          .collect(),
+            })
+            .collect(),
+        }
       })
       .collect();
     let subscription_li = dir
       .subscription_li(org_id, db_id)
-      .map(|entry| SubscriptionMeta {
-        oid: if entry.pg_oid != 0 {
+      .map(|entry| {
+        let oid = if entry.pg_oid != 0 {
+          used_db_obj_oids.insert(entry.pg_oid);
           entry.pg_oid
         } else {
-          seed_oid(&format!("subscription.{}", entry.name))
-        },
-        name: entry.name.clone(),
-        owner_oid: owner_role_id.get() as u32,
-        enabled: entry.enabled,
-        slot_name: (!entry.slot_name.is_empty()).then(|| entry.slot_name.clone()),
-        conninfo: entry.conninfo.clone(),
-        pub_li: entry.pub_li.clone(),
-        binary: entry.binary,
-        active: entry.enabled && !entry.conninfo.trim().is_empty(),
-        worker_pid: 0,
-        received_lsn: 0,
-        latest_end_lsn: 0,
+          alloc_noncolliding_oid(&mut used_db_obj_oids, entry.name.as_bytes())
+        };
+        SubscriptionMeta {
+          oid,
+          name: entry.name.clone(),
+          owner_oid: owner_role_id.get() as u32,
+          enabled: entry.enabled,
+          slot_name: (!entry.slot_name.is_empty()).then(|| entry.slot_name.clone()),
+          conninfo: entry.conninfo.clone(),
+          pub_li: entry.pub_li.clone(),
+          binary: entry.binary,
+          active: entry.enabled && !entry.conninfo.trim().is_empty(),
+          worker_pid: 0,
+          received_lsn: 0,
+          latest_end_lsn: 0,
+        }
       })
       .collect();
     let table_by_id: HashMap<u64, &TableSnapshot> = table_li
@@ -262,10 +282,13 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
             let view = view_by_id.get(&rel_id)?;
             (view.view_id, view.schema_id, view.name.to_string(), None)
           };
-        let oid = u32::try_from(trigger.oid)
-          .ok()
-          .filter(|&id| id != 0)
-          .unwrap_or_else(|| seed_oid(&format!("trigger.{}.{}", table_oid, trigger.name.as_str())));
+        let oid = match nonzero_u32(trigger.oid) {
+          Some(id) => {
+            used_db_obj_oids.insert(id);
+            id
+          }
+          None => alloc_noncolliding_oid(&mut used_db_obj_oids, trigger.name.as_bytes()),
+        };
         let update_col_li: Vec<i16> = trigger
           .update_col_li
           .iter()
@@ -306,7 +329,15 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
             } else {
               format!("public.{lower}")
             };
-            seed_oid(&format!("routine.pl.{sig}()"))
+            let func_sig = format!("{sig}()");
+            match self
+              .tier2
+              .routine_meta_of(org_id, db_id, &func_sig)
+              .and_then(|(_, oid)| nonzero_u32(oid))
+            {
+              Some(oid) => oid,
+              None => alloc_noncolliding_oid(&mut used_db_obj_oids, func_sig.as_bytes()),
+            }
           },
           name: trigger.name.to_string(),
           schema: schema_for_id(schema_id),

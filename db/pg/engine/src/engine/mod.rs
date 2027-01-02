@@ -115,8 +115,10 @@ pub(crate) use storage_usage::IndexUsageSyncReq;
 pub use sub_sync::{
   SubTablePhase, SubTableSyncState, SubscriptionSyncState, subscription_state_key,
 };
+pub(crate) use util::{
+  alloc_noncolliding_oid, nonzero_u32, overload_match_score, scan_prefix_in_shard,
+};
 pub use util::{normalize_db_name, seed_id, temp_schema_id, temp_schema_name};
-pub(crate) use util::{overload_match_score, scan_prefix_in_shard, seed_oid};
 
 use crate::{
   AnyDbConfig, Error, Result, RuntimeMetric,

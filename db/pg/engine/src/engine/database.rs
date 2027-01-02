@@ -261,10 +261,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
         org_id.get()
       ))));
     }
+    let pg_oid = self.alloc_oid(org_id, DatabaseId::new(0), budget).await?;
     let mut db_id = DatabaseId::new(seed_id(&format!("{}.db", org_id.get()), normalized));
     let mut attempt = 0;
     let (meta, create_ts) = loop {
-      let (mut meta, schema, marker) = database_seed(org_id, normalized, db_id, owner_role_id);
+      let (mut meta, schema, marker) =
+        database_seed(org_id, normalized, db_id, pg_oid, owner_role_id);
       meta.allow_connections = allow_connections;
       match self
         .catalog
@@ -456,7 +458,17 @@ pub(super) async fn install_database_seed<B: KvStore + Clone + 'static>(
     physical_name,
     ready,
   } = req;
-  let (db, schema, marker) = database_seed(org_id, physical_name, db_id, role_id);
+  let pg_oid = if !ready {
+    pinned(|| {
+      catalog
+        .sys_id
+        .next_oid(org_id, DatabaseId::new(0), now_ms(), budget)
+    })
+    .await?
+  } else {
+    0
+  };
+  let (db, schema, marker) = database_seed(org_id, physical_name, db_id, pg_oid, role_id);
   if !ready {
     match catalog
       .register_database_seeded(org_id, &db, &schema, &marker, budget)
@@ -477,10 +489,11 @@ pub(super) async fn install_database_seed<B: KvStore + Clone + 'static>(
 pub(super) fn database_meta(
   normalized: &str,
   db_id: DatabaseId,
+  pg_oid: u32,
   owner_role_id: RoleId,
 ) -> DatabaseMeta {
   DatabaseMeta {
-    pg_oid: seed_oid(normalized),
+    pg_oid,
     db_id,
     owner_role_id,
     name: LocalHipStr::from(normalized),
@@ -504,9 +517,10 @@ pub(crate) fn database_seed(
   org_id: OrgId,
   normalized: &str,
   db_id: DatabaseId,
+  pg_oid: u32,
   owner_role_id: RoleId,
 ) -> (DatabaseMeta, MetaObject, MetaObject) {
-  let meta = database_meta(normalized, db_id, owner_role_id);
+  let meta = database_meta(normalized, db_id, pg_oid, owner_role_id);
   let schema = schema_object(
     org_id,
     &SchemaMeta {

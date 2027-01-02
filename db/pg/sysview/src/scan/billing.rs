@@ -52,6 +52,7 @@ pub(super) fn resolve_state<S: MetaSource>(
       org_li: role_org_li(ctx, source, scope_li),
       org_index: 0,
       index: 0,
+      oid_map: HashMap::default(),
     })),
     RelSource::Catalog(CatalogKind::Role | CatalogKind::AuthId) => {
       State::Role(Box::new(RoleCursor {
@@ -411,7 +412,7 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
     },
     CatalogKind::PublicationTable => State::Done,
     CatalogKind::PublicationRel => State::Buffer {
-      row_li: publication_rel_row_li(source, &local_scope_li)
+      row_li: publication_rel_row_li(source, ctx, &local_scope_li)
         .into_iter()
         .filter(|row| matches!(row.first(), Some(OwnedDatum::Oid(value)) if *value == oid))
         .collect(),
@@ -425,7 +426,7 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
       next: 0,
     },
     CatalogKind::DefaultAcl => State::Buffer {
-      row_li: default_acl_row_li(source, &local_scope_li)?
+      row_li: default_acl_row_li(source, ctx, &local_scope_li)?
         .into_iter()
         .filter(|row| matches!(row.first(), Some(OwnedDatum::Oid(value)) if *value == oid))
         .collect(),
@@ -547,7 +548,7 @@ pub(super) fn enumeration_state<S: MetaSource>(
       next: 0,
     },
     CatalogKind::PublicationRel => State::Buffer {
-      row_li: publication_rel_row_li(source, &local_scope_li),
+      row_li: publication_rel_row_li(source, ctx, &local_scope_li),
       next: 0,
     },
     CatalogKind::PublicationNamespace => State::Done,
@@ -613,7 +614,7 @@ pub(super) fn enumeration_state<S: MetaSource>(
       State::Buffer { row_li, next: 0 }
     }
     CatalogKind::DefaultAcl => State::Buffer {
-      row_li: default_acl_row_li(source, &local_scope_li)?,
+      row_li: default_acl_row_li(source, ctx, &local_scope_li)?,
       next: 0,
     },
     kind if is_table_catalog(kind) => State::Table(Box::new(TableCursor {
