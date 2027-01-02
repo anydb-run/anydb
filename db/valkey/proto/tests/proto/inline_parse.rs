@@ -55,12 +55,15 @@ fn double_quote_escape_decodes() {
   check(b"\"a\\nb\\rc\\td\\be\\af\"", [b"a\nb\rc\td\x08e\x07f"]);
   check(b"\"quote:\\\" slash:\\\\\"", [b"quote:\" slash:\\"]);
   check(b"\"\\x41\\x42\\xff\"", [b"AB\xff"]);
+  check(b"\"\\x4a\\x4B\\xFf\"", [b"JK\xff"]);
   check(b"SET \"a\\x00b\" c", [b"SET", b"a\0b", b"c"]);
 }
 
 #[test]
 fn malformed_hex_escape_is_rejected() {
   assert!(matches!(parse_inline(b"\"\\xZZ\""), Err(Error::Inline)));
+  assert!(matches!(parse_inline(b"\"\\x0g\""), Err(Error::Inline)));
+  assert!(matches!(parse_inline(b"\"\\x/0\""), Err(Error::Inline)));
   assert!(matches!(parse_inline(b"\"\\x4\""), Err(Error::Inline)));
 }
 

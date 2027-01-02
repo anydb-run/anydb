@@ -59,6 +59,13 @@ fn script_store_loads_evaluates_and_evicts_by_sha1() {
     LuaValue::Number(2.0)
   );
   assert_eq!(digest.len(), 20);
+  let upper_hex: Vec<u8> = hex.iter().map(u8::to_ascii_uppercase).collect();
+  assert_eq!(ScriptStore::digest_from_hex(&upper_hex), Some(digest));
+  assert_eq!(ScriptStore::digest_from_hex(&hex[..39]), None);
+  let mut bad_hex = hex.to_vec();
+  bad_hex[0] = b'z';
+  assert_eq!(ScriptStore::digest_from_hex(&bad_hex), None);
+  assert!(store.find(&upper_hex).is_ok());
 
   store.flush();
   assert!(matches!(store.find(hex.as_ref()), Err(Error::NoScript)));

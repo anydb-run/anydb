@@ -38,4 +38,4 @@ pub use write::{
   RDB_TYPE_STREAM_LISTPACKS_3, RDB_TYPE_STRING, RDB_TYPE_ZSET_2, RDB_TYPE_ZSET_LISTPACK,
   RdbVersion, RdbWriter, write_rdb_len,
 };
-pub use write_stream::{encode_snapshot, encode_snapshot_stream};
+pub use write_stream::{encode_snapshot, encode_snapshot_single_db_stream, encode_snapshot_stream};

@@ -9,6 +9,7 @@
 //! quotes, and `\'` inside single quotes. A token without any quote is returned
 //! as a borrow into the input line; only tokens that need unescaping allocate.
 
+use byte_hex::hex_digit;
 use hio_buf::LocalBuf;
 
 use crate::{
@@ -113,10 +114,13 @@ fn parse_token(line: &[u8], start: usize) -> Result<(CmdArg<'_>, usize)> {
           return Err(Error::Inline);
         };
         if esc == b'x' {
-          if idx + 3 >= line.len() || !is_hex(line[idx + 2]) || !is_hex(line[idx + 3]) {
+          let (Some(hi), Some(lo)) = (
+            line.get(idx + 2).copied().and_then(hex_digit),
+            line.get(idx + 3).copied().and_then(hex_digit),
+          ) else {
             return Err(Error::Inline);
-          }
-          let decoded = hex_val(line[idx + 2]) * 16 + hex_val(line[idx + 3]);
+          };
+          let decoded = (hi << 4) | lo;
           push_byte(&mut owned, line, start, lit_end, decoded);
           idx += 4;
         } else {
@@ -224,17 +228,6 @@ fn strip_terminator(line: &[u8]) -> &[u8] {
 /// Whitespace skipped between inline arguments, matching C `isspace`.
 const fn is_blank(byte: u8) -> bool {
   matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
-}
-
-const fn is_hex(byte: u8) -> bool {
-  byte.is_ascii_hexdigit()
-}
-
-fn hex_val(byte: u8) -> u8 {
-  match byte {
-    b'0'..=b'9' => byte - b'0',
-    _ => byte.to_ascii_lowercase() - b'a' + 10,
-  }
 }
 
 const fn unescape(byte: u8) -> u8 {

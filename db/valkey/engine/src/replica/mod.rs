@@ -40,6 +40,7 @@ pub use lease::{
   verify_lease_in_txn,
 };
 mod reader;
+pub(crate) use reader::decode_reader_lease_raw;
 pub use reader::{
   READER_LEASE_TTL_MS, ReaderBoard, ReaderLease, ReaderLeaseInfo, ReaderOwner, ReaderPin,
   list_reader_leases, load_reader_lease, reader_key, reader_owner, save_reader_lease,

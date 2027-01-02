@@ -4,7 +4,7 @@ use anydb_spi_kv::{KeyRange, KvBatch, KvStore, KvTxn, ScanStatus};
 use anydb_valkey_lua::ScriptReply as Reply;
 
 use super::{
-  parse::{OutputKind, decode_score_val, normalize_score},
+  parse::{OutputKind, normalize_score},
   parse_score_subkey,
 };
 use crate::storage::{
@@ -14,7 +14,7 @@ use crate::storage::{
   instance_subkey, instance_subkey_prefix, key, prefix_end,
   set::SET_SUBKEY_TAG,
   split,
-  zset::{ZSET_MEMBER_TAG, ZSET_SCORE_TAG},
+  zset::{ZSET_MEMBER_TAG, ZSET_SCORE_TAG, decode_score_val},
 };
 
 /// Upper bound on keys fetched in one `batch_get` call.

@@ -104,11 +104,15 @@ pub(super) fn encode_score_val(score: f64) -> [u8; 8] {
 
 pub(super) fn decode_score_val(raw: &[u8]) -> Result<f64> {
   let bytes: [u8; 8] = raw.try_into().map_err(|_| Failure::Storage)?;
-  let score = f64::from_le_bytes(bytes);
+  let bits = u64::from_le_bytes(bytes);
+  if bits == (-0.0_f64).to_bits() {
+    return Err(Failure::Storage);
+  }
+  let score = f64::from_bits(bits);
   if score.is_nan() {
     return Err(Failure::Storage);
   }
-  Ok(normalize_score(score))
+  Ok(score)
 }
 
 pub(super) fn score_subkey(

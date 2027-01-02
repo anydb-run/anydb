@@ -16,7 +16,10 @@ use zerocopy::{
 use super::model::StreamId;
 use crate::{
   error::{Error, Result},
-  rdb::decode::{DEFAULT_RDB_ELEMENT_CNT, PREALLOC_CAP},
+  rdb::{
+    decode::{DEFAULT_RDB_BUFFER_BYTES, DEFAULT_RDB_ELEMENT_CNT, PREALLOC_CAP},
+    str_codec::DecodeBudget,
+  },
 };
 
 /// Terminator of one listpack.
@@ -62,7 +65,11 @@ struct IntsetHead {
 }
 
 /// Decodes one intset body into decimal element strings, enforcing strict ascending order.
-pub(super) fn decode_intset(raw: &[u8], limit: u64) -> Result<Vec<Vec<u8>>> {
+pub(super) fn decode_intset(
+  raw: &[u8],
+  limit: u64,
+  budget: &mut DecodeBudget,
+) -> Result<Vec<Vec<u8>>> {
   let (head, body) = IntsetHead::ref_from_prefix(raw).map_err(|_| Error::Corrupt)?;
   let encoding = head.encoding.get();
   let cnt = usize::try_from(head.len.get()).map_err(|_| Error::Corrupt)?;
@@ -77,7 +84,11 @@ pub(super) fn decode_intset(raw: &[u8], limit: u64) -> Result<Vec<Vec<u8>>> {
   if body.len() != cnt.checked_mul(width).ok_or(Error::Corrupt)? {
     return Err(Error::Corrupt);
   }
-  let mut item_li = Vec::with_capacity(cnt);
+  let struct_bytes = cnt
+    .checked_mul(size_of::<Vec<u8>>())
+    .ok_or(Error::Corrupt)?;
+  budget.charge(struct_bytes)?;
+  let mut item_li = Vec::with_capacity(cnt.min(PREALLOC_CAP));
   let mut prev: Option<i64> = None;
   for chunk in body.chunks_exact(width) {
     let value = match encoding {
@@ -94,7 +105,9 @@ pub(super) fn decode_intset(raw: &[u8], limit: u64) -> Result<Vec<Vec<u8>>> {
     }
     prev = Some(value);
     let mut text = Buffer::new();
-    item_li.push(text.format(value).as_bytes().to_vec());
+    let bytes = text.format(value).as_bytes();
+    budget.charge(bytes.len())?;
+    item_li.push(bytes.to_vec());
   }
   Ok(item_li)
 }
@@ -105,7 +118,11 @@ pub(super) fn decode_intset(raw: &[u8], limit: u64) -> Result<Vec<Vec<u8>>> {
 /// so such a body is walked until its `0xFF` terminator while every element is
 /// checked against the configured bound. The terminator must also be the exact
 /// last byte, rejecting trailing garbage.
-pub(super) fn decode_listpack(raw: &[u8], limit: u64) -> Result<Vec<Vec<u8>>> {
+pub(super) fn decode_listpack(
+  raw: &[u8],
+  limit: u64,
+  budget: &mut DecodeBudget,
+) -> Result<Vec<Vec<u8>>> {
   let (head, _) = ListpackHead::ref_from_prefix(raw).map_err(|_| Error::Corrupt)?;
   let total = usize::try_from(head.total.get()).map_err(|_| Error::Corrupt)?;
   if total != raw.len() {
@@ -132,6 +149,10 @@ pub(super) fn decode_listpack(raw: &[u8], limit: u64) -> Result<Vec<Vec<u8>>> {
         return Err(Error::Corrupt);
       }
       let (value, next) = read_entry(raw, pos)?;
+      let cost = size_of::<Vec<u8>>()
+        .checked_add(value.len())
+        .ok_or(Error::Corrupt)?;
+      budget.charge(cost)?;
       item_li.push(value);
       pos = next;
     }
@@ -141,6 +162,10 @@ pub(super) fn decode_listpack(raw: &[u8], limit: u64) -> Result<Vec<Vec<u8>>> {
         return Err(Error::Corrupt);
       }
       let (value, next) = read_entry(raw, pos)?;
+      let cost = size_of::<Vec<u8>>()
+        .checked_add(value.len())
+        .ok_or(Error::Corrupt)?;
+      budget.charge(cost)?;
       item_li.push(value);
       pos = next;
     }
@@ -170,8 +195,17 @@ pub struct StreamEntryPart {
 /// counts must match the records actually present, otherwise a malformed frame
 /// could inflate or hide entries.
 pub fn decode_stream_listpack(id: &[u8; 16], body: &[u8]) -> Result<Vec<StreamEntryPart>> {
+  decode_stream_listpack_with_limit(id, body, DEFAULT_RDB_BUFFER_BYTES)
+}
+
+pub(super) fn decode_stream_listpack_with_limit(
+  id: &[u8; 16],
+  body: &[u8],
+  max_bytes: usize,
+) -> Result<Vec<StreamEntryPart>> {
   let primary = StreamId::from_wire(id)?;
-  let element_li = decode_listpack(body, DEFAULT_RDB_ELEMENT_CNT)?;
+  let mut budget = DecodeBudget::new(max_bytes);
+  let element_li = decode_listpack(body, DEFAULT_RDB_ELEMENT_CNT, &mut budget)?;
   let mut at = 0_usize;
   let live_cnt = next_len(&element_li, &mut at)?;
   let deleted_cnt = next_len(&element_li, &mut at)?;
@@ -210,6 +244,10 @@ pub fn decode_stream_listpack(id: &[u8; 16], body: &[u8]) -> Result<Vec<StreamEn
     let expected_lp_cnt = if samefield {
       flat_li.reserve(field_li.len().saturating_mul(2));
       for field in &field_li {
+        let field_cost = size_of::<Vec<u8>>()
+          .checked_add(field.len())
+          .ok_or(Error::Corrupt)?;
+        budget.charge(field_cost)?;
         flat_li.push(field.clone());
         flat_li.push(next_element(&element_li, &mut at)?);
       }

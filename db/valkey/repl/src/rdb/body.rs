@@ -11,7 +11,7 @@ use crate::{
   error::{Error, Result},
   rdb::{
     decode::{Decoded, PREALLOC_CAP, RdbLimit, slice_at},
-    listpack::{decode_intset, decode_listpack, decode_stream_listpack},
+    listpack::{decode_intset, decode_listpack, decode_stream_listpack_with_limit},
     model::{
       HashField, PathHashPath, SnapshotValue, StreamConsumer, StreamGroup, StreamId,
       StreamListpack, StreamPending, StreamRecord, ZSetItem,
@@ -129,7 +129,7 @@ fn read_intset(
     return Ok(Decoded::Incomplete);
   };
   Ok(Decoded::Done(
-    SnapshotValue::Set(decode_intset(&blob, limit.element_cnt)?),
+    SnapshotValue::Set(decode_intset(&blob, limit.element_cnt, budget)?),
     next,
   ))
 }
@@ -144,13 +144,14 @@ fn read_hash_listpack(
   let Decoded::Done(blob, next) = read_string_cow(raw, at, limit, budget)? else {
     return Ok(Decoded::Incomplete);
   };
-  let item_li = decode_listpack(&blob, limit.element_cnt)?;
+  let item_li = decode_listpack(&blob, limit.element_cnt, budget)?;
   if item_li.is_empty() || !item_li.len().is_multiple_of(2) {
     return Err(Error::Corrupt);
   }
   let mut field_li = Vec::with_capacity(item_li.len() / 2);
   let mut iter = item_li.into_iter();
   while let (Some(field), Some(value)) = (iter.next(), iter.next()) {
+    budget.charge(size_of::<HashField>() + size_of::<usize>())?;
     field_li.push(HashField {
       field,
       value,
@@ -171,13 +172,14 @@ fn read_zset_listpack(
   let Decoded::Done(blob, next) = read_string_cow(raw, at, limit, budget)? else {
     return Ok(Decoded::Incomplete);
   };
-  let item_li = decode_listpack(&blob, limit.element_cnt)?;
+  let item_li = decode_listpack(&blob, limit.element_cnt, budget)?;
   if item_li.is_empty() || !item_li.len().is_multiple_of(2) {
     return Err(Error::Corrupt);
   }
   let mut zset_li = Vec::with_capacity(item_li.len() / 2);
   let mut iter = item_li.into_iter();
   while let (Some(member), Some(score_raw)) = (iter.next(), iter.next()) {
+    budget.charge(size_of::<ZSetItem>() + size_of::<usize>())?;
     zset_li.push(ZSetItem {
       member,
       score: parse_score(&score_raw)?,
@@ -197,10 +199,15 @@ fn read_set_listpack(
   let Decoded::Done(blob, next) = read_string_cow(raw, at, limit, budget)? else {
     return Ok(Decoded::Incomplete);
   };
-  let member_li = decode_listpack(&blob, limit.element_cnt)?;
+  let member_li = decode_listpack(&blob, limit.element_cnt, budget)?;
   if member_li.is_empty() {
     return Err(Error::Corrupt);
   }
+  let index_bytes = member_li
+    .len()
+    .checked_mul(size_of::<usize>())
+    .ok_or(Error::Corrupt)?;
+  budget.charge(index_bytes)?;
   ensure_unique_by(&member_li, Vec::as_slice)?;
   Ok(Decoded::Done(SnapshotValue::Set(member_li), next))
 }
@@ -228,6 +235,7 @@ fn read_quicklist2(
     let added = match container {
       // A plain node carries one raw element.
       1 => {
+        budget.charge(size_of::<Vec<u8>>())?;
         element_li.push(node.into_owned());
         1
       }
@@ -239,7 +247,7 @@ fn read_quicklist2(
           .element_cnt
           .checked_sub(total_cnt)
           .ok_or(Error::Corrupt)?;
-        let item_li = decode_listpack(&node, remain)?;
+        let item_li = decode_listpack(&node, remain, budget)?;
         let added = u64::try_from(item_li.len()).map_err(|_| Error::Corrupt)?;
         element_li.extend(item_li);
         added
@@ -277,10 +285,12 @@ fn read_string_list(
     return Ok(Decoded::Incomplete);
   };
   let mut item_li = Vec::with_capacity(cnt.min(PREALLOC_CAP));
+  let per_item = size_of::<Vec<u8>>() + if as_set { size_of::<usize>() } else { 0 };
   for _ in 0..cnt {
     let Decoded::Done(item, next) = read_string(raw, cursor, limit, budget)? else {
       return Ok(Decoded::Incomplete);
     };
+    budget.charge(per_item)?;
     item_li.push(item);
     cursor = next;
   }
@@ -333,6 +343,7 @@ fn read_hash(
     } else {
       None
     };
+    budget.charge(size_of::<HashField>() + size_of::<usize>())?;
     field_li.push(HashField {
       field,
       value,
@@ -369,6 +380,7 @@ fn read_zset(
       return Err(Error::Corrupt);
     }
     cursor = member_next + width;
+    budget.charge(size_of::<ZSetItem>() + size_of::<usize>())?;
     item_li.push(ZSetItem { member, score });
   }
   ensure_unique_by(&item_li, |entry| &entry.member)?;
@@ -409,9 +421,11 @@ fn read_path_hash(
         return Ok(Decoded::Incomplete);
       };
       cursor = v_next;
+      budget.charge(size_of::<(Vec<u8>, Vec<u8>)>() + size_of::<usize>())?;
       field_li.push((field, value));
     }
     ensure_unique_by(&field_li, |(field, _)| field)?;
+    budget.charge(size_of::<PathHashPath>() + size_of::<usize>())?;
     path_li.push(PathHashPath { path, field_li });
   }
   ensure_unique_by(&path_li, |entry| &entry.path)?;
@@ -483,7 +497,7 @@ fn read_stream(
     if body.is_empty() {
       return Err(Error::Corrupt);
     }
-    let entries = decode_stream_listpack(&lp_id, &body)?;
+    let entries = decode_stream_listpack_with_limit(&lp_id, &body, limit.decompressed_bytes)?;
     total_live = total_live
       .checked_add(u64::try_from(entries.len()).map_err(|_| Error::Corrupt)?)
       .ok_or(Error::Corrupt)?;
@@ -491,6 +505,7 @@ fn read_stream(
       return Err(Error::Corrupt);
     }
     cursor = body_next;
+    budget.charge(size_of::<StreamListpack>() + size_of::<usize>())?;
     listpack_li.push(StreamListpack { id: lp_id, body });
   }
   ensure_unique_by(&listpack_li, |entry| &entry.id)?;
@@ -519,6 +534,7 @@ fn read_stream(
   let mut group_li = Vec::with_capacity(group_cnt.min(PREALLOC_CAP));
   let mut stream_budget = StreamGroupBudget::new(limit.element_cnt);
   for _ in 0..group_cnt {
+    budget.charge(size_of::<StreamGroup>() + size_of::<usize>())?;
     let Decoded::Done((group, group_end), _) =
       read_stream_group(raw, cursor, limit, budget, &mut stream_budget, active_time)?
     else {
@@ -695,7 +711,7 @@ fn read_stream_consumer(
   } else {
     0
   };
-  budget.charge(size_of::<StreamConsumer>())?;
+  budget.charge(size_of::<StreamConsumer>() + size_of::<usize>())?;
   let Decoded::Done((pel_cnt, pel_next), _) = element_cnt(raw, cursor, limit)? else {
     return Ok(Decoded::Incomplete);
   };

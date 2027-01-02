@@ -32,14 +32,18 @@ pub use codec::{
 };
 use codec::{
   FLUSH_BLOCKED, FLUSH_BUSY, FLUSH_CANCELED, FLUSH_GEN_BASE, decode_db_slot, decode_flush_gen,
-  decode_flush_task, decode_reader_lease_pins, decode_task_identity, encode_db_slot,
-  encode_flush_gen, encode_flush_task, flush_gen_alloc_key, flush_task_prefix,
-  flush_task_prefix_end, next_available_flush_gen, next_scan_cursor, reader_resource_end,
-  reader_resource_prefix, reclaim_db_bounds, validate_flush_resource, validate_gen, validate_org,
+  decode_flush_task, decode_task_identity, encode_db_slot, encode_flush_gen, encode_flush_task,
+  flush_gen_alloc_key, flush_task_prefix, flush_task_prefix_end, next_available_flush_gen,
+  next_scan_cursor, reader_resource_end, reader_resource_prefix, reclaim_db_bounds,
+  validate_flush_resource, validate_gen, validate_org,
 };
 use hio_sync::AbortToken;
 
-use crate::{Failure, Result, Session, replica::GenerationTracker, storage::OK};
+use crate::{
+  Failure, Result, Session,
+  replica::{GenerationTracker, decode_reader_lease_raw},
+  storage::OK,
+};
 
 const RECLAIM_MAX_BATCH_KEYS: usize = 1024;
 const RECLAIM_MAX_BATCHES: usize = 64;
@@ -286,8 +290,8 @@ async fn has_live_reader_lease<T: KvTxn>(
       )
       .await?;
     for (_, val) in batch.iter() {
-      let (expire_ms, gens) = decode_reader_lease_pins(val)?;
-      if expire_ms > now_ms && gens.contains(&retired_gen) {
+      let lease = decode_reader_lease_raw(val).map_err(|_| Failure::Storage)?;
+      if lease.expire_ms > now_ms && lease.generation_li.contains(&retired_gen) {
         return Ok(true);
       }
     }

@@ -3,15 +3,15 @@
 //! All control records live under `SYS_VALKEY_DOMAIN_PREFIX || org_be8`, which is
 //! strictly disjoint from every Valkey data range (`v...`):
 //! - `b'd' || resource_be8 || db_be8`: published active generation slot for one
-//!   logical database (`active_gen_be8 || epoch_be8`).
+//!   logical database (`AnyFrame v1` `VKDS`, LE `active_gen || epoch`).
 //! - `b'f' || resource_be8 || db_be8 || retired_gen_be8`: durable reclaim task
-//!   for one retired physical database generation.
+//!   for one retired physical database generation (`AnyFrame v1` `VKFT`).
 //! - `b'h'`: dedicated org-wide monotonic allocator for `FLUSHDB` primary
-//!   generations (8-byte BE `u64`, strictly in `(FLUSH_GEN_BASE, u64::MAX)` so
-//!   it never collides with `replica::Receiver::reserve` (`b'g'`) or initial
+//!   generations (`AnyFrame v1` `VKFG`, LE `u64` strictly in `(FLUSH_GEN_BASE, u64::MAX)`
+//!   so it never collides with `replica::Receiver::reserve` (`b'g'`) or initial
 //!   primary `resource.get()` generations below `FLUSH_GEN_BASE`).
 //! - `b'r' || resource_be8 || node_be8 || core_be4`: existing worker-core
-//!   reader leases written by `replica::ReaderBoard`.
+//!   reader leases written by `replica::ReaderBoard` (`AnyFrame v1` `VKRL`).
 
 use anydb_base::OrgId;
 use anydb_ddl::{SYS_VALKEY_DOMAIN_PREFIX, ValkeyDbHead, valkey_db_end, valkey_db_head};
@@ -50,7 +50,6 @@ const FLUSH_GEN_VAL_LEN: usize = 8;
 const DB_SLOT_VAL_LEN: usize = 16;
 const FLUSH_TASK_HEAD_LEN: usize = 12;
 const FLUSH_TASK_SUFFIX_LEN: usize = 16;
-const READER_EDGE_LEN: usize = 8;
 
 /// Error returned when a caller lacks full-database management authorization.
 pub(super) const DENIED: Failure = Failure::Command("NOPERM access denied");
@@ -164,7 +163,7 @@ pub(super) fn decode_flush_gen(raw: &[u8]) -> Result<u64> {
   let payload = open_control_frame_raw(FLUSH_GEN_MAGIC, raw).map_err(|()| Failure::Storage)?;
   let word: [u8; FLUSH_GEN_VAL_LEN] = payload.try_into().map_err(|_| Failure::Storage)?;
   let last = u64::from_le_bytes(word);
-  if last < FLUSH_GEN_BASE || last == u64::MAX {
+  if last <= FLUSH_GEN_BASE || last == u64::MAX {
     return Err(Failure::Storage);
   }
   Ok(last)
@@ -286,30 +285,6 @@ pub(super) fn decode_flush_task(db_id: u64, retired_gen: u64, raw: &[u8]) -> Res
     deleted,
     cursor: cursor.to_vec(),
   })
-}
-
-/// Decodes one durable reader lease payload compatible with `replica::reader`.
-pub(super) fn decode_reader_lease_pins(raw: &[u8]) -> Result<(u64, Vec<u64>)> {
-  let (head, body) = raw
-    .split_first_chunk::<READER_EDGE_LEN>()
-    .ok_or(Failure::Storage)?;
-  if !body.len().is_multiple_of(READER_EDGE_LEN) {
-    return Err(Failure::Storage);
-  }
-  let expire_ms = u64::from_be_bytes(*head);
-  let mut gens = Vec::with_capacity(body.len() / READER_EDGE_LEN);
-  for word in body.as_chunks::<READER_EDGE_LEN>().0 {
-    let generation = u64::from_be_bytes(*word);
-    validate_gen(generation)?;
-    gens.push(generation);
-  }
-  if !gens.windows(2).all(|pair| pair[0] < pair[1]) {
-    return Err(Failure::Storage);
-  }
-  if expire_ms == 0 && !gens.is_empty() {
-    return Err(Failure::Storage);
-  }
-  Ok((expire_ms, gens))
 }
 
 pub(super) type RangeBounds = (Vec<u8>, Vec<u8>);

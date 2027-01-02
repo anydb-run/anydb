@@ -69,15 +69,6 @@ pub(super) fn normalize_score(score: f64) -> f64 {
   if score == 0.0 { 0.0 } else { score }
 }
 
-pub(super) fn decode_score_val(raw: &[u8]) -> Result<f64> {
-  let bytes: [u8; 8] = raw.try_into().map_err(|_| Failure::Storage)?;
-  let score = f64::from_le_bytes(bytes);
-  if score.is_nan() {
-    return Err(Failure::Storage);
-  }
-  Ok(normalize_score(score))
-}
-
 pub(super) fn apply_weight(score: f64, weight: f64) -> f64 {
   let scaled = score * weight;
   // Valkey turns NaN produced by weighting (such as `0 * ±inf`) into 0.0.

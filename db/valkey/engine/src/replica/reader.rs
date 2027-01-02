@@ -15,6 +15,7 @@ use hio_sync::Notify;
 #[path = "reader_store.rs"]
 mod store;
 
+pub(crate) use store::decode_reader_lease_raw;
 pub(super) use store::reader_pins_in_txn;
 pub use store::{
   READER_LEASE_TTL_MS, ReaderLease, ReaderLeaseInfo, ReaderOwner, list_reader_leases,

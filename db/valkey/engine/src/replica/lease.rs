@@ -1,18 +1,20 @@
 //! Single-writer lease for one tenant's replica stream.
 //!
-//! The lease payload is the fixed 24-byte `owner || epoch || expire_ms` layout
-//! under the `b'w'` control key followed by the resource id. Every mutation locks
-//! the lease key and commits with its shard fence so a stale holder cannot write
-//! after a newer epoch wins.
+//! The lease payload is a 24-byte little-endian `owner || epoch || expire_ms`
+//! record sealed inside an `AnyFrame v1` (`VKWL`) envelope under the `b'w'`
+//! control key followed by the resource id. Every mutation locks the lease key
+//! and commits with its shard fence so a stale holder cannot write after a
+//! newer epoch wins.
 use anydb_base::OrgId;
 use anydb_spi_kv::{
   KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, ShardFence, push_unique_fence,
 };
 use anydb_valkey_repl::{Error, Result};
 
-use super::{control_key, storage};
+use super::{control_key, open_control_frame_raw, seal_control_frame_raw, storage};
 
 const LEASE_TAG: u8 = b'w';
+const LEASE_MAGIC: [u8; 4] = *b"VKWL";
 const LEASE_LEN: usize = 24;
 
 /// Identity of one replica-stream lease holder.
@@ -41,18 +43,22 @@ fn validate_org(org: OrgId) -> Result<()> {
   (org.get() != 0).then_some(()).ok_or(Error::Corrupt)
 }
 
-fn encode(token: LeaseToken, expire_ms: u64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(LEASE_LEN);
-  out.extend_from_slice(&token.owner.to_be_bytes());
-  out.extend_from_slice(&token.epoch.to_be_bytes());
-  out.extend_from_slice(&expire_ms.to_be_bytes());
-  out
+fn encode(token: LeaseToken, expire_ms: u64) -> Result<Vec<u8>> {
+  if token.epoch == 0 {
+    return Err(Error::Corrupt);
+  }
+  let mut body = Vec::with_capacity(LEASE_LEN);
+  body.extend_from_slice(&token.owner.to_le_bytes());
+  body.extend_from_slice(&token.epoch.to_le_bytes());
+  body.extend_from_slice(&expire_ms.to_le_bytes());
+  seal_control_frame_raw(LEASE_MAGIC, &body).map_err(|()| Error::Corrupt)
 }
 
 fn decode(raw: &[u8]) -> Result<LeaseState> {
-  let body: [u8; LEASE_LEN] = raw.try_into().map_err(|_| Error::Corrupt)?;
+  let payload = open_control_frame_raw(LEASE_MAGIC, raw).map_err(|()| Error::Corrupt)?;
+  let body: [u8; LEASE_LEN] = payload.try_into().map_err(|_| Error::Corrupt)?;
   let word = |start: usize| -> Result<u64> {
-    Ok(u64::from_be_bytes(
+    Ok(u64::from_le_bytes(
       body[start..start + 8]
         .try_into()
         .map_err(|_| Error::Corrupt)?,
@@ -152,7 +158,7 @@ pub async fn try_acquire_lease<K: KvStore>(
     };
     let token = LeaseToken { owner, epoch };
     txn
-      .put(key.clone(), encode(token, expire_ms))
+      .put(key.clone(), encode(token, expire_ms)?)
       .map_err(storage)?;
     Ok(Some(token))
   }
@@ -209,7 +215,7 @@ pub async fn renew_lease<K: KvStore>(
       return Ok(false);
     }
     txn
-      .put(key.clone(), encode(token, expire_ms))
+      .put(key.clone(), encode(token, expire_ms)?)
       .map_err(storage)?;
     Ok(true)
   }
@@ -262,7 +268,7 @@ pub async fn release_lease<K: KvStore>(
     if state.token != token || state.expire_ms == 0 {
       return Ok(false);
     }
-    txn.put(key.clone(), encode(token, 0)).map_err(storage)?;
+    txn.put(key.clone(), encode(token, 0)?).map_err(storage)?;
     Ok(true)
   }
   .await;

@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 anydb_base.workspace = true
 anydb_valkey_proto.workspace = true
+byte_hex.workspace = true
 hio_chan = { version = "0.2.2", path = "../../../hio/core/chan", features = ["rt"] }
 hio_exec = { version = "0.2.4", path = "../../../hio/core/exec" }
 hio_sync.workspace = true

@@ -4,6 +4,7 @@ use core::{cell::RefCell, mem};
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, crypto::sha1};
+use byte_hex::{decode_hex_array, write_hex};
 use hio_sync::AbortToken;
 
 use crate::{
@@ -102,7 +103,7 @@ impl ScriptStore {
   /// Decodes one hexadecimal SHA-1 digest.
   #[must_use]
   pub fn digest_from_hex(raw: &[u8]) -> Option<[u8; 20]> {
-    hex_digest(raw)
+    decode_hex_array::<20>(raw)
   }
 
   /// Compiles one script body without touching the cache.
@@ -169,13 +170,15 @@ impl ScriptStore {
     let entry = self.entry.borrow();
     digest_li
       .iter()
-      .map(|digest| hex_digest(digest).is_some_and(|digest| entry.cache.peek(&digest).is_some()))
+      .map(|digest| {
+        decode_hex_array::<20>(digest).is_some_and(|digest| entry.cache.peek(&digest).is_some())
+      })
       .collect()
   }
 
   /// Returns one cached prototype or `NOSCRIPT`.
   pub fn find(&self, digest: &[u8]) -> Result<Rc<LuaProto>> {
-    let digest = hex_digest(digest).ok_or(Error::NoScript)?;
+    let digest = decode_hex_array::<20>(digest).ok_or(Error::NoScript)?;
     self.find_digest(&digest)
   }
 
@@ -194,7 +197,7 @@ impl ScriptStore {
 
   /// Returns the cached source bytes for one hex digest or `NOSCRIPT`.
   pub fn find_source(&self, digest: &[u8]) -> Result<Rc<[u8]>> {
-    let digest = hex_digest(digest).ok_or(Error::NoScript)?;
+    let digest = decode_hex_array::<20>(digest).ok_or(Error::NoScript)?;
     self.find_source_digest(&digest)
   }
 
@@ -338,33 +341,7 @@ pub(crate) fn array_value(item_li: &[Vec<u8>]) -> LuaValue {
 
 /// Renders one digest as lowercase hexadecimal bytes.
 pub(crate) fn hex_encode(digest: &[u8]) -> Box<[u8]> {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
   let mut out = Vec::with_capacity(digest.len() * 2);
-  for byte in digest {
-    out.push(HEX[usize::from(byte >> 4)]);
-    out.push(HEX[usize::from(byte & 0x0f)]);
-  }
+  write_hex(digest, &mut out);
   out.into_boxed_slice()
-}
-
-fn hex_digest(raw: &[u8]) -> Option<[u8; 20]> {
-  if raw.len() != 40 {
-    return None;
-  }
-  let mut out = [0u8; 20];
-  for (idx, slot) in out.iter_mut().enumerate() {
-    let high = hex_nibble(*raw.get(idx * 2)?)?;
-    let low = hex_nibble(*raw.get(idx * 2 + 1)?)?;
-    *slot = (high << 4) | low;
-  }
-  Some(out)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-  match byte {
-    b'0'..=b'9' => Some(byte - b'0'),
-    b'a'..=b'f' => Some(byte - b'a' + 10),
-    b'A'..=b'F' => Some(byte - b'A' + 10),
-    _ => None,
-  }
 }

@@ -104,13 +104,6 @@ impl RecvStorage {
       }
     }
   }
-
-  fn clear(&mut self) {
-    match self {
-      Self::Pooled(buf) => buf.clear(),
-      Self::Heap(vec) => vec.clear(),
-    }
-  }
 }
 
 /// Single contiguous receive window eliminating double-copying across pipeline batches.
@@ -153,7 +146,23 @@ impl RecvWindow {
     self.pos = self.pos.saturating_add(count).min(self.len);
     if self.pos >= self.len {
       self.reset(pool);
+      return;
     }
+    let unread = self.len - self.pos;
+    if unread <= SizeClass::K16.block_size() && self.storage.cap() > SizeClass::K16.block_size() {
+      self.shrink_to_k16(pool);
+    }
+  }
+
+  fn shrink_to_k16(&mut self, pool: &BufPool) {
+    let live = self.len - self.pos;
+    let mut pooled = pool.alloc(SizeClass::K16);
+    if live > 0 {
+      pooled.open_mut(0, live).copy_from_slice(self.unread());
+    }
+    self.storage = RecvStorage::Pooled(pooled);
+    self.pos = 0;
+    self.len = live;
   }
 
   fn reset(&mut self, pool: &BufPool) {
@@ -173,17 +182,19 @@ impl RecvWindow {
     }
   }
 
-  fn compact(&mut self) {
+  fn compact(&mut self, pool: &BufPool) {
     if self.pos == 0 {
       return;
     }
     if self.pos >= self.len {
-      self.storage.clear();
-      self.pos = 0;
-      self.len = 0;
+      self.reset(pool);
       return;
     }
     let live = self.len - self.pos;
+    if live <= SizeClass::K16.block_size() && self.storage.cap() > SizeClass::K16.block_size() {
+      self.shrink_to_k16(pool);
+      return;
+    }
     self.storage.copy_within_front(self.pos, self.len);
     self.pos = 0;
     self.len = live;
@@ -198,7 +209,7 @@ impl RecvWindow {
       return true;
     }
     if self.pos > 0 {
-      self.compact();
+      self.compact(pool);
       if self.storage.cap().saturating_sub(self.len) >= need {
         return true;
       }

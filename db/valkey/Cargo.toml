@@ -44,6 +44,10 @@ version = "0.1.4"
 path = "proto"
 version = "0.1.1"
 
+[workspace.dependencies.byte_hex]
+path = "../../alg/hash/byte_hex"
+version = "0.1.0"
+
 [workspace.dependencies.byte_wild]
 path = "../../alg/text/byte_wild"
 version = "0.2.0"

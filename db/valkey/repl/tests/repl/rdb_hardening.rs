@@ -8,8 +8,8 @@ use anydb_valkey_repl::{
   RDB_TYPE_STREAM_LISTPACKS_3, RDB_TYPE_STRING, RDB_TYPE_ZSET_2, RdbVersion, RdbWriter, ReplPos,
   SnapshotEntry, SnapshotValue, StreamConsumer, StreamGroup, StreamId, StreamListpack,
   StreamPending, StreamRecord, ZSetItem, crc64, decode_dump_value, decode_snapshot,
-  decode_stream_listpack, encode_dump_value, encode_snapshot, encode_snapshot_stream,
-  verify_dump_trailer, write_rdb_len,
+  decode_stream_listpack, encode_dump_value, encode_snapshot, encode_snapshot_single_db_stream,
+  encode_snapshot_stream, verify_dump_trailer, write_rdb_len,
 };
 
 fn rdb_string(raw: &[u8]) -> Vec<u8> {
@@ -479,7 +479,7 @@ fn gv7_45_streaming_snapshot_and_dump_match_single_pass_encoders() {
   let expected = encode_snapshot(&entries, RdbVersion::V81, 3, 1).unwrap();
   let mut streamed = Vec::new();
   let mut chunk_cnt = 0_usize;
-  encode_snapshot_stream(&entries, RdbVersion::V81, 3, 1, 1024, |chunk| {
+  encode_snapshot_single_db_stream(&entries, RdbVersion::V81, 3, 1, 1024, |chunk| {
     chunk_cnt += 1;
     streamed.extend_from_slice(&chunk);
     Ok(())
@@ -487,6 +487,14 @@ fn gv7_45_streaming_snapshot_and_dump_match_single_pass_encoders() {
   .unwrap();
   assert!(chunk_cnt > 1);
   assert_eq!(streamed, expected);
+
+  let mut unhinted = Vec::new();
+  encode_snapshot_stream(&entries, RdbVersion::V81, 3, 1, 1024, |chunk| {
+    unhinted.extend_from_slice(&chunk);
+    Ok(())
+  })
+  .unwrap();
+  assert_eq!(decode_snapshot(&unhinted).unwrap(), entries);
 
   // Feed in fragmented slices including an >64KiB buffer shrink transition.
   let mut parser = anydb_valkey_repl::RdbParser::new();

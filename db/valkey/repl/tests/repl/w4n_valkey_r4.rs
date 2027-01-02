@@ -233,13 +233,27 @@ fn gv10_08_and_gv9_24_multi_db_resizedb_once_and_zset_neg_zero_normalized() {
     Ok(())
   })
   .unwrap();
-  assert_eq!(streamed, expected);
+  assert_eq!(decode_snapshot(&streamed).unwrap(), entries);
 
   let mut decoder = RdbDecoder::new();
   decoder.feed(&expected).unwrap();
   while decoder.next_entry().unwrap().is_some() {}
   decoder.finish().unwrap();
-  assert_eq!(decoder.resize_li().len(), 1);
+  assert_eq!(decoder.resize_li().len(), 3);
+  assert_eq!(
+    decoder
+      .resize_li()
+      .iter()
+      .map(|r| (r.db_size, r.expires_size))
+      .collect::<Vec<_>>(),
+    vec![(2, 0), (1, 0), (1, 0)]
+  );
+
+  let mut stream_dec = RdbDecoder::new();
+  stream_dec.feed(&streamed).unwrap();
+  while stream_dec.next_entry().unwrap().is_some() {}
+  stream_dec.finish().unwrap();
+  assert!(stream_dec.resize_li().is_empty());
   // Count SELECTDB opcodes: 4 switches (0 -> 1 -> 0 -> 2).
   let select_cnt = expected
     .windows(2)

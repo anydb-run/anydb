@@ -469,6 +469,7 @@ version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_valkey_proto",
+ "byte_hex",
  "hio",
  "hio_chan",
  "hio_exec",
@@ -485,6 +486,7 @@ version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_spi_type",
+ "byte_hex",
  "hio_buf",
  "thiserror",
  "zmij",

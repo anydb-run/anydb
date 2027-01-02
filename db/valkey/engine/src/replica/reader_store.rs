@@ -5,11 +5,12 @@ use anydb_spi_kv::{KeyRange, KvBatch, KvStore, KvTxn, ScanStatus, WriteCond, Wri
 use anydb_valkey_repl::{Error, Result};
 
 use crate::{
-  replica::{control_key, storage},
+  replica::{control_key, open_control_frame_raw, seal_control_frame_raw, storage},
   storage::after_key,
 };
 
 const READER_TAG: u8 = b'r';
+const READER_LEASE_MAGIC: [u8; 4] = *b"VKRL";
 const READER_EDGE_LEN: usize = 8;
 const READER_SCAN_PAGE: usize = 128;
 
@@ -82,17 +83,32 @@ pub(super) fn validate_generation(generation: u64) -> Result<()> {
   (!bad).then_some(()).ok_or(Error::Corrupt)
 }
 
-fn encode(lease: &ReaderLease) -> Vec<u8> {
-  let mut out = Vec::with_capacity(READER_EDGE_LEN + lease.generation_li.len() * READER_EDGE_LEN);
-  out.extend_from_slice(&lease.expire_ms.to_be_bytes());
-  for generation in &lease.generation_li {
-    out.extend_from_slice(&generation.to_be_bytes());
+fn validate_lease_fields(expire_ms: u64, generation_li: &[u64]) -> Result<()> {
+  let ascending = generation_li.windows(2).all(|pair| pair[0] < pair[1]);
+  let valid = ascending
+    && generation_li
+      .iter()
+      .all(|g| validate_generation(*g).is_ok());
+  if !valid || (expire_ms == 0 && !generation_li.is_empty()) {
+    return Err(Error::Corrupt);
   }
-  out
+  Ok(())
 }
 
-fn decode(raw: &[u8]) -> Result<ReaderLease> {
-  let (head, body) = raw
+fn encode(lease: &ReaderLease) -> Result<Vec<u8>> {
+  validate_lease_fields(lease.expire_ms, &lease.generation_li)?;
+  let mut payload =
+    Vec::with_capacity(READER_EDGE_LEN + lease.generation_li.len() * READER_EDGE_LEN);
+  payload.extend_from_slice(&lease.expire_ms.to_le_bytes());
+  for generation in &lease.generation_li {
+    payload.extend_from_slice(&generation.to_le_bytes());
+  }
+  seal_control_frame_raw(READER_LEASE_MAGIC, &payload).map_err(|()| Error::Corrupt)
+}
+
+pub(crate) fn decode_reader_lease_raw(raw: &[u8]) -> Result<ReaderLease> {
+  let payload = open_control_frame_raw(READER_LEASE_MAGIC, raw).map_err(|()| Error::Corrupt)?;
+  let (head, body) = payload
     .split_first_chunk::<READER_EDGE_LEN>()
     .ok_or(Error::Corrupt)?;
   if !body.len().is_multiple_of(READER_EDGE_LEN) {
@@ -102,24 +118,18 @@ fn decode(raw: &[u8]) -> Result<ReaderLease> {
     .as_chunks::<READER_EDGE_LEN>()
     .0
     .iter()
-    .map(|word| u64::from_be_bytes(*word))
+    .map(|word| u64::from_le_bytes(*word))
     .collect::<Vec<_>>();
-  let ascending = generation_li.windows(2).all(|pair| pair[0] < pair[1]);
-  let valid = ascending
-    && generation_li
-      .iter()
-      .all(|g| validate_generation(*g).is_ok());
-  if !valid {
-    return Err(Error::Corrupt);
-  }
-  let expire_ms = u64::from_be_bytes(*head);
-  if expire_ms == 0 && !generation_li.is_empty() {
-    return Err(Error::Corrupt);
-  }
+  let expire_ms = u64::from_le_bytes(*head);
+  validate_lease_fields(expire_ms, &generation_li)?;
   Ok(ReaderLease {
     expire_ms,
     generation_li,
   })
+}
+
+fn decode(raw: &[u8]) -> Result<ReaderLease> {
+  decode_reader_lease_raw(raw)
 }
 
 fn decode_identity(org: OrgId, key: &[u8]) -> Option<(u64, ReaderOwner)> {
@@ -170,7 +180,7 @@ pub async fn save_reader_lease<K: KvStore>(
   let fence = store.shard_fence(&key).map_err(storage)?;
   let item = WriteItem {
     key,
-    op: WriteOp::Put(encode(lease)),
+    op: WriteOp::Put(encode(lease)?),
     cond: WriteCond::None,
   };
   store

@@ -181,6 +181,7 @@ pub(crate) fn inline_hash_get_many<'a>(
   targets: &[&[u8]],
   out: &mut [Option<&'a [u8]>],
 ) -> Result<()> {
+  const LINEAR_THRESHOLD: usize = 16;
   if out.len() != targets.len() {
     return Err(Failure::Storage);
   }
@@ -188,21 +189,43 @@ pub(crate) fn inline_hash_get_many<'a>(
   let mut at = 0_usize;
   let cnt = take_inline_count(body, &mut at)?;
   let mut prev: Option<&[u8]> = None;
-  for _ in 0..cnt {
+  if targets.len() <= LINEAR_THRESHOLD {
+    for _ in 0..cnt {
+      let field = take_bytes(body, &mut at)?;
+      if prev.is_some_and(|p| p >= field) {
+        return Err(Failure::Storage);
+      }
+      prev = Some(field);
+      let val = take_bytes(body, &mut at)?;
+      for (idx, &target) in targets.iter().enumerate() {
+        if field == target {
+          out[idx] = Some(val);
+        }
+      }
+    }
+    if at != body.len() {
+      return Err(Failure::Storage);
+    }
+    return Ok(());
+  }
+  let mut entries: [InlineRefPair<'a>; INLINE_MAX_LEN] = [(b"", b""); INLINE_MAX_LEN];
+  for slot in &mut entries[..cnt] {
     let field = take_bytes(body, &mut at)?;
     if prev.is_some_and(|p| p >= field) {
       return Err(Failure::Storage);
     }
     prev = Some(field);
     let val = take_bytes(body, &mut at)?;
-    for (idx, &target) in targets.iter().enumerate() {
-      if field == target {
-        out[idx] = Some(val);
-      }
-    }
+    *slot = (field, val);
   }
   if at != body.len() {
     return Err(Failure::Storage);
+  }
+  let slice = &entries[..cnt];
+  for (idx, &target) in targets.iter().enumerate() {
+    if let Ok(found) = slice.binary_search_by(|(field, _)| field.cmp(&target)) {
+      out[idx] = Some(slice[found].1);
+    }
   }
   Ok(())
 }

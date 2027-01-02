@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 anydb_base.workspace = true
 anydb_spi_type = { version = "0.1.0", path = "../../../spi/type" }
+byte_hex.workspace = true
 hio_buf.workspace = true
 thiserror.workspace = true
 zmij.workspace = true

@@ -211,6 +211,32 @@ impl RdbParser {
     self.buf.len() - self.pos
   }
 
+  /// Allocated capacity of the internal receive buffer in bytes.
+  #[inline]
+  #[must_use]
+  pub fn buffer_capacity(&self) -> usize {
+    self.buf.capacity()
+  }
+
+  /// Shrinks an oversized buffer back to `RDB_IDLE_CAP` once unread bytes and
+  /// `incoming` bytes both fit inside the idle ceiling.
+  fn shrink_idle_buf(&mut self, incoming: usize) {
+    let avail = self.available();
+    if self.buf.capacity() > RDB_IDLE_CAP
+      && avail <= RDB_IDLE_CAP
+      && avail.saturating_add(incoming) <= RDB_IDLE_CAP
+    {
+      if avail == 0 {
+        self.buf.clear();
+      } else if self.pos > 0 {
+        self.buf.copy_within(self.pos.., 0);
+        self.buf.truncate(avail);
+      }
+      self.pos = 0;
+      self.buf.shrink_to(RDB_IDLE_CAP);
+    }
+  }
+
   /// Appends one received chunk while enforcing the configured buffer bound.
   ///
   /// Compacts the internal ring lazily only when empty or when tail spare
@@ -226,12 +252,10 @@ impl RdbParser {
     if avail.saturating_add(chunk.len()) > self.limit.buffer_bytes {
       return Err(Error::Corrupt);
     }
+    self.shrink_idle_buf(chunk.len());
     if avail == 0 {
       self.buf.clear();
       self.pos = 0;
-      if self.buf.capacity() > RDB_IDLE_CAP && chunk.len() <= RDB_IDLE_CAP {
-        self.buf.shrink_to(RDB_IDLE_CAP);
-      }
     } else if self.pos > 0 && self.buf.len() + chunk.len() > self.buf.capacity() {
       let half_dead = self.pos >= self.buf.len() / 2;
       let fits_after_compact = avail.saturating_add(chunk.len()) <= self.buf.capacity();
@@ -285,6 +309,7 @@ impl RdbParser {
         } else if stored != computed {
           return Err(Error::Corrupt);
         }
+        self.shrink_idle_buf(0);
         return Ok(Some(RdbItem::Eof {
           checksum: (stored != 0).then_some(computed),
         }));
@@ -344,6 +369,7 @@ impl RdbParser {
             return self.stall();
           };
           self.commit(1 + next);
+          self.shrink_idle_buf(0);
           return Ok(Some(RdbItem::Update(arg_li)));
         }
         _ => {}
@@ -391,6 +417,7 @@ impl RdbParser {
         self.pending_evict = false;
       }
       self.commit(1 + next);
+      self.shrink_idle_buf(0);
       return Ok(Some(item));
     }
   }
@@ -482,6 +509,13 @@ impl RdbDecoder {
   #[must_use]
   pub const fn buffered_byte(&self) -> usize {
     self.parser.buffered_byte()
+  }
+
+  /// Allocated capacity of the underlying parser buffer in bytes.
+  #[inline]
+  #[must_use]
+  pub fn buffer_capacity(&self) -> usize {
+    self.parser.buffer_capacity()
   }
 
   /// Trailing CRC-64, or `None` when the writer disabled it.
