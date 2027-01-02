@@ -44,7 +44,7 @@ async fn boot_witness(
   core_idx: usize,
   relay: WitnessRelayMesh,
   stop: &Shutdown,
-) -> Result<Option<ListenerHandle>, SrvError> {
+) -> SrvResult<Option<ListenerHandle>> {
   let opts = WitnessBootOpts {
     node_id,
     core_idx,

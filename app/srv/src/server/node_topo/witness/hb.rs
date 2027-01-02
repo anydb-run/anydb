@@ -415,7 +415,7 @@ async fn revoke_down_leases(
               relay.call_lease(rev),
             )
             .await,
-            Either::Left(())
+            Either::Left(_)
           ) {
             return;
           }
