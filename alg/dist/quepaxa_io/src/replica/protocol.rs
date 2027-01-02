@@ -433,7 +433,7 @@ impl Replica {
       }
       Msg::Decided { slot, proposal } => {
         if (!self.config_at(slot).is_voter(env.from) && !self.committed_cfg.is_voter(env.from))
-          || self.check_inbound_slot(slot, MAX_PIPELINE_GAP) != InboundSlotStatus::Active
+          || self.check_inbound_slot(slot, MAX_CATCHUP_WINDOW) != InboundSlotStatus::Active
         {
           return;
         }
@@ -627,7 +627,8 @@ impl Replica {
       && !self.validate_incoming_config_cmd(slot, &cmd)
     {
       let latest = self.latest_cfg();
-      if cmd.cfg_epoch() <= latest.cfg_epoch
+      if slot_cfg.cfg_epoch.checked_add(1).is_some()
+        && cmd.cfg_epoch() <= latest.cfg_epoch
         && latest.effective_slot.0 > 0
         && self.comm_peer_contains(from)
       {

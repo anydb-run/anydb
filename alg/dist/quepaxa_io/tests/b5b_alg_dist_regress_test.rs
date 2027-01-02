@@ -67,8 +67,8 @@ fn gv5_09_inbound_slot_window_and_read_barrier_epoch_high_water_bounds() -> Void
     payload: b"oob".to_vec(),
   };
 
-  // Out-of-window Msg::Decided (both u64::MAX - 10 and next_commit + MAX_PIPELINE_GAP) must be dropped.
-  for bad_slot in [Slot(u64::MAX - 10), Slot(CFG_LAG)] {
+  // Out-of-window Msg::Decided (both u64::MAX - 10 and next_commit + MAX_CATCHUP_WINDOW) must be dropped.
+  for bad_slot in [Slot(u64::MAX - 10), Slot(256)] {
     let acts = rep.step(Input::Msg(Envelope {
       from: b,
       to: a,
@@ -80,6 +80,20 @@ fn gv5_09_inbound_slot_window_and_read_barrier_epoch_high_water_bounds() -> Void
     assert!(acts.is_empty(), "Decided({bad_slot}) must be rejected");
     assert_eq!(rep.decided_key(bad_slot), None);
   }
+
+  // Out-of-window Msg::RecordReq (next_commit + MAX_PIPELINE_GAP) must be dropped.
+  let req_oob = rep.step(Input::Msg(Envelope {
+    from: b,
+    to: a,
+    msg: Msg::RecordReq {
+      slot: Slot(CFG_LAG),
+      step: FIRST_STEP,
+      cfg_epoch: 0,
+      req_incarnation: 1,
+      proposal: bad_prop.clone(),
+    },
+  }))?;
+  assert!(req_oob.is_empty());
 
   // Out-of-window CatchUpReply entries and snap_slot > MAX_SLOT must be dropped.
   let cu_oob = rep.step(Input::Msg(Envelope {

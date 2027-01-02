@@ -398,7 +398,14 @@ fn gv1_11_read_barrier_cancels_and_fences_cleanly() -> Void {
   let (r1, _) = rep.begin_read_barrier()?;
   let (r2, _) = rep.begin_read_barrier()?;
   assert_eq!(rep.pending_read_barrier_count(), 2);
-  assert_eq!(rep.cancel_read_barrier_with_actions(r1), (true, vec![]));
+  let (removed, promoted_acts) = rep.cancel_read_barrier_with_actions(r1);
+  assert!(removed);
+  assert_eq!(promoted_acts.len(), 2);
+  assert!(promoted_acts.iter().all(|act| matches!(
+    act,
+    ReadAction::SendReq { to, req }
+      if (*to == NodeId(2) || *to == NodeId(3)) && req.read_id == r2
+  )));
   assert_eq!(rep.cancel_read_barrier_with_actions(r1), (false, vec![]));
   assert_eq!(rep.pending_read_barrier_count(), 1);
 
