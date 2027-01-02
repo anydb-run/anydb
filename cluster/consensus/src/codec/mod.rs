@@ -1,12 +1,17 @@
-//! Epoch-tagged, chained 64-byte `zerocopy` CRC32C binary codec for `quepaxa_io::PersistRecord` batches.
+//! Epoch-tagged, chained 64-byte `AnyFrame v1` + `WalExtHdr` CRC32C codec for `quepaxa_io::PersistRecord` batches.
 
+mod tear;
 mod wire;
 
 use core::mem::size_of;
 use std::cell::RefCell;
 
+use anyframe::{
+  ANYFRAME_HDR_LEN, AnyFrameHdr, ChecksumAlg, CompAlg, EncAlg, FrameSpec as AnyFrameSpec,
+  INCOMPAT_CANONICAL_STRICT, INCOMPAT_HAS_EXT_HDR, combine_payload_crc, decode_header,
+  decode_prefix,
+};
 use crc32c_simd::crc32c;
-use hio_fs::{is_eof_header_sector_tear, is_eof_sector_tear};
 use ihash::{HashMap, HashMapExt};
 use quepaxa_io::{PersistRecord, ValueKey};
 use zerocopy::{
@@ -14,12 +19,18 @@ use zerocopy::{
   little_endian::{U16, U32, U64},
 };
 
-pub(crate) use self::wire::{
-  DataDigest, MAX_WAL_DEDUP_KEYS, WalReadDedup, WalWriteDedup, WireVoterConfig, from_wire_proposal,
-  from_wire_voter_cfg, to_wire_proposal, to_wire_voter_cfg,
-};
 pub use self::wire::{WireProposal, WireValueKey};
-use self::wire::{WireRecord, WireRecordRef, borrow_record, from_wire_record};
+use self::{
+  tear::find_valid_header,
+  wire::{WireRecord, WireRecordRef, borrow_record, from_wire_record},
+};
+pub(crate) use self::{
+  tear::{is_torn_frame_tail, probe_frame_header},
+  wire::{
+    DataDigest, MAX_WAL_DEDUP_KEYS, WalReadDedup, WalWriteDedup, WireVoterConfig,
+    from_wire_proposal, from_wire_voter_cfg, to_wire_proposal, to_wire_voter_cfg,
+  },
+};
 use crate::error::{DriverErr, DriverResult};
 
 thread_local! {
@@ -28,13 +39,17 @@ thread_local! {
 
 /// Magic prefix identifying a witness durable log frame.
 pub(crate) const FRAME_MAGIC: [u8; 4] = *b"QPXW";
-/// Wire format version byte (`v3`: 64-byte chained CRC32C header).
-const FRAME_VER: u8 = 3;
+/// `AnyFrame v1` format version (`v4`: 24-byte `AnyFrameHdr` + 40-byte `WalExtHdr`).
+const FRAME_VER: u16 = 4;
+/// 40-byte extended WAL header word count (`10 * 4` bytes).
+const WAL_EXT_HDR_WORDS: u8 = 10;
+const WAL_EXT_HDR_LEN: usize = (WAL_EXT_HDR_WORDS as usize) * 4;
+const WAL_INCOMPAT_MASK: u16 = INCOMPAT_HAS_EXT_HDR | INCOMPAT_CANONICAL_STRICT;
 /// Flag bit marking a standalone checkpoint frame.
 const FLAG_CHECKPOINT: u8 = 1 << 0;
-/// Fixed byte length of [`WalFrameHeader`].
-pub const WAL_FRAME_HEADER_LEN: usize = 64;
-/// Upper bound rejecting corrupt oversized frame payloads before allocation.
+/// Fixed byte length of [`WalFrameHeader`] (`24 B AnyFrameHdr + 40 B WalExtHdr`).
+pub const WAL_FRAME_HEADER_LEN: usize = ANYFRAME_HDR_LEN + WAL_EXT_HDR_LEN;
+/// Upper bound rejecting corrupt oversized record payloads before allocation.
 const MAX_FRAME_BYTE: usize = 64 * 1024 * 1024;
 
 /// Cluster and replica identity stamped into durable WAL and checkpoint headers.
@@ -100,7 +115,7 @@ pub struct FrameSpec {
   pub is_checkpoint: bool,
 }
 
-/// Aligned 64-byte chained header preceding every durable WAL or checkpoint payload.
+/// Aligned 64-byte `AnyFrame v1` + `WalExtHdr` chained header preceding every WAL/checkpoint payload.
 #[repr(C)]
 #[derive(
   Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
@@ -108,16 +123,22 @@ pub struct FrameSpec {
 pub struct WalFrameHeader {
   /// Fixed magic bytes (`b"QPXW"`).
   pub magic: [u8; 4],
-  /// Wire format version (`3`).
-  pub ver: u8,
-  /// Frame flag bits (`FLAG_CHECKPOINT` for checkpoints).
-  pub flags: u8,
-  /// Header byte length (`64`).
-  pub hdr_len: U16,
-  /// Payload byte length following the 64-byte header.
+  /// `AnyFrame v1` domain format version (`4`).
+  pub format_ver: U16,
+  /// `AnyFrame v1` packed checksum/compression byte (`0` = CRC32C + Raw).
+  pub comp_and_checksum: u8,
+  /// `AnyFrame v1` packed ext-header word count (`10 << 4 = 0xA0`) and encryption byte (`0`).
+  pub enc_alg: u8,
+  /// Forward-compatible `AnyFrame v1` flags.
+  pub compat_flags: U16,
+  /// Required `AnyFrame v1` feature flags (`INCOMPAT_HAS_EXT_HDR | INCOMPAT_CANONICAL_STRICT`).
+  pub incompat_flags: U16,
+  /// Byte length of `WalExtHdr` (`40`) plus encoded `WireRecord` payload.
   pub payload_len: U32,
-  /// Castagnoli CRC32C checksum over the encoded payload bytes.
+  /// Castagnoli CRC32C checksum covering `WalExtHdr || record_payload`.
   pub payload_crc: U32,
+  /// Castagnoli CRC32C checksum covering `AnyFrame v1` header bytes `[0..20]`.
+  pub hdr_crc: U32,
   /// Monotonic checkpoint epoch tag.
   pub epoch: U64,
   /// Monotonic frame sequence number in the current WAL chain.
@@ -128,10 +149,10 @@ pub struct WalFrameHeader {
   pub replica_id: U64,
   /// Previous frame's `hdr_crc` (`0` at chain root).
   pub parent_crc: U32,
+  /// WAL frame flags (`FLAG_CHECKPOINT` for checkpoints).
+  pub wal_flags: u8,
   /// Reserved bytes; must be all zeroes.
-  pub reserved: [u8; 8],
-  /// Castagnoli CRC32C checksum over header bytes `[0..60]`.
-  pub hdr_crc: U32,
+  pub reserved: [u8; 3],
 }
 
 const _: () = {
@@ -167,30 +188,48 @@ pub(crate) fn encode_wal_frame_with_dedup(
         "witness frame exceeds 64 MiB limit".into(),
       ));
     }
-    let payload_len = payload.len() as u32;
-    let payload_crc = crc32c(payload);
     let mut hdr = WalFrameHeader {
       magic: FRAME_MAGIC,
-      ver: FRAME_VER,
-      flags: u8::from(spec.is_checkpoint),
-      hdr_len: U16::new(WAL_FRAME_HEADER_LEN as u16),
-      payload_len: U32::new(payload_len),
-      payload_crc: U32::new(payload_crc),
+      format_ver: U16::new(FRAME_VER),
+      comp_and_checksum: 0,
+      enc_alg: WAL_EXT_HDR_WORDS << 4,
+      compat_flags: U16::ZERO,
+      incompat_flags: U16::new(WAL_INCOMPAT_MASK),
+      payload_len: U32::ZERO,
+      payload_crc: U32::ZERO,
+      hdr_crc: U32::ZERO,
       epoch: U64::new(spec.epoch),
       frame_seq: U64::new(spec.frame_seq),
       cluster_id: U64::new(spec.identity.cluster_id),
       replica_id: U64::new(spec.identity.replica_id),
       parent_crc: U32::new(spec.parent_crc),
-      reserved: [0_u8; 8],
-      hdr_crc: U32::ZERO,
+      wal_flags: u8::from(spec.is_checkpoint),
+      reserved: [0_u8; 3],
     };
-    let hdr_crc = crc32c(&hdr.as_bytes()[..60]);
-    hdr.hdr_crc = U32::new(hdr_crc);
+    let ext_bytes = &hdr.as_bytes()[ANYFRAME_HDR_LEN..WAL_FRAME_HEADER_LEN];
+    let ext_crc = crc32c(ext_bytes);
+    let rec_crc = crc32c(payload);
+    let combined_crc = combine_payload_crc(ext_crc, rec_crc, payload.len() as u64);
+    let total_payload_len = (WAL_EXT_HDR_LEN + payload.len()) as u32;
+    let any_spec = AnyFrameSpec {
+      magic: FRAME_MAGIC,
+      format_ver: FRAME_VER,
+      checksum_alg: ChecksumAlg::Crc32c,
+      comp_alg: CompAlg::Raw,
+      enc_alg: EncAlg::None,
+      ext_hdr_words: WAL_EXT_HDR_WORDS,
+      compat_flags: 0,
+      incompat_flags: WAL_INCOMPAT_MASK,
+    };
+    let any_hdr = AnyFrameHdr::from_spec(any_spec, total_payload_len, combined_crc)
+      .map_err(|err| DriverErr::Codec(format!("anyframe header error: {err}").into()))?;
+    let hdr_bytes = any_hdr.encode();
+    hdr.as_mut_bytes()[..ANYFRAME_HDR_LEN].copy_from_slice(&hdr_bytes);
 
     let mut out = Vec::with_capacity(WAL_FRAME_HEADER_LEN + payload.len());
     out.extend_from_slice(hdr.as_bytes());
     out.extend_from_slice(payload);
-    Ok((out, hdr_crc))
+    Ok((out, any_hdr.hdr_crc))
   };
 
   match records {
@@ -251,40 +290,49 @@ pub(crate) struct WalHeaderInfo {
   pub(crate) replica_id: u64,
 }
 
-fn parse_verified_header(bytes: &[u8]) -> DriverResult<WalFrameHeader> {
-  let hdr = WalFrameHeader::read_from_bytes(&bytes[..WAL_FRAME_HEADER_LEN])
-    .map_err(|_| DriverErr::CorruptRecord("invalid frame header layout".into()))?;
-  if hdr.magic != FRAME_MAGIC {
+pub(crate) fn parse_verified_header(bytes: &[u8]) -> DriverResult<WalFrameHeader> {
+  if bytes.len() < WAL_FRAME_HEADER_LEN {
+    return Err(DriverErr::CorruptRecord("truncated frame header".into()));
+  }
+  let any_hdr = decode_header(bytes, WAL_INCOMPAT_MASK).map_err(|err| {
+    DriverErr::CorruptRecord(format!("invalid anyframe wal header: {err}").into())
+  })?;
+  if any_hdr.magic != FRAME_MAGIC {
     return Err(DriverErr::CorruptRecord("invalid frame magic".into()));
   }
-  if hdr.ver != FRAME_VER {
+  if any_hdr.format_ver != FRAME_VER {
     return Err(DriverErr::CorruptRecord(
-      format!("unsupported frame version {}", hdr.ver).into(),
+      format!("unsupported frame version {}", any_hdr.format_ver).into(),
     ));
   }
-  if usize::from(hdr.hdr_len.get()) != WAL_FRAME_HEADER_LEN {
+  if any_hdr.checksum_alg() != Ok(ChecksumAlg::Crc32c)
+    || any_hdr.comp_alg() != Ok(CompAlg::Raw)
+    || any_hdr.enc_alg_kind() != Ok(EncAlg::None)
+    || any_hdr.ext_hdr_words() != WAL_EXT_HDR_WORDS
+    || !any_hdr.has_incompat(WAL_INCOMPAT_MASK)
+  {
     return Err(DriverErr::CorruptRecord(
-      "invalid frame header length".into(),
+      "unsupported anyframe wal header algorithms or flags".into(),
     ));
   }
-  if hdr.reserved != [0_u8; 8] || (hdr.flags & !FLAG_CHECKPOINT) != 0 {
+  let payload_len = any_hdr.payload_len as usize;
+  if !(WAL_EXT_HDR_LEN..=WAL_EXT_HDR_LEN + MAX_FRAME_BYTE).contains(&payload_len) {
+    return Err(DriverErr::CorruptRecord(
+      "frame payload length out of bounds".into(),
+    ));
+  }
+  let hdr = WalFrameHeader::read_from_bytes(&bytes[..WAL_FRAME_HEADER_LEN])
+    .map_err(|_| DriverErr::CorruptRecord("invalid frame header layout".into()))?;
+  if hdr.reserved != [0_u8; 3] || (hdr.wal_flags & !FLAG_CHECKPOINT) != 0 {
     return Err(DriverErr::CorruptRecord(
       "non-zero reserved header bytes or flags".into(),
-    ));
-  }
-  let want_hdr_crc = hdr.hdr_crc.get();
-  let got_hdr_crc = crc32c(&bytes[..60]);
-  if got_hdr_crc != want_hdr_crc {
-    return Err(DriverErr::CorruptRecord(
-      format!("frame header crc mismatch: expected 0x{want_hdr_crc:08x}, got 0x{got_hdr_crc:08x}")
-        .into(),
     ));
   }
   Ok(hdr)
 }
 
-fn check_stream_header(hdr: &WalFrameHeader, expect: FrameExpect) -> DriverResult<()> {
-  let is_ckpt = (hdr.flags & FLAG_CHECKPOINT) != 0;
+pub(crate) fn check_stream_header(hdr: &WalFrameHeader, expect: FrameExpect) -> DriverResult<()> {
+  let is_ckpt = (hdr.wal_flags & FLAG_CHECKPOINT) != 0;
   if expect.is_checkpoint != is_ckpt {
     return Err(DriverErr::CorruptRecord(
       if expect.is_checkpoint {
@@ -329,163 +377,6 @@ pub(crate) const fn is_same_wal_later_frame(
     && info.replica_id == identity.replica_id
     && !info.is_checkpoint
     && info.frame_seq >= next_seq
-}
-
-pub(crate) fn probe_frame_header(bytes: &[u8]) -> Option<WalHeaderInfo> {
-  if bytes.len() < WAL_FRAME_HEADER_LEN {
-    return None;
-  }
-  let hdr = parse_verified_header(bytes).ok()?;
-  Some(WalHeaderInfo {
-    frame_seq: hdr.frame_seq.get(),
-    is_checkpoint: (hdr.flags & FLAG_CHECKPOINT) != 0,
-    cluster_id: hdr.cluster_id.get(),
-    replica_id: hdr.replica_id.get(),
-  })
-}
-
-fn validate_torn_header_prefix(prefix: &[u8], expect: FrameExpect) -> bool {
-  let magic_len = prefix.len().min(FRAME_MAGIC.len());
-  if prefix[..magic_len] != FRAME_MAGIC[..magic_len] {
-    return false;
-  }
-  if let Some(&ver) = prefix.get(4)
-    && ver != FRAME_VER
-  {
-    return false;
-  }
-  if let Some(&flags) = prefix.get(5) {
-    if (flags & !FLAG_CHECKPOINT) != 0 {
-      return false;
-    }
-    if expect.is_checkpoint != ((flags & FLAG_CHECKPOINT) != 0) {
-      return false;
-    }
-  }
-  if prefix.len() >= 8 {
-    let Ok(hdr_len) = <[u8; 2]>::try_from(&prefix[6..8]) else {
-      return false;
-    };
-    if usize::from(u16::from_le_bytes(hdr_len)) != WAL_FRAME_HEADER_LEN {
-      return false;
-    }
-  }
-  if prefix.len() >= 12 {
-    let Ok(payload_len) = <[u8; 4]>::try_from(&prefix[8..12]) else {
-      return false;
-    };
-    if u32::from_le_bytes(payload_len) as usize > MAX_FRAME_BYTE {
-      return false;
-    }
-  }
-  if prefix.len() >= 32 {
-    let Ok(seq) = <[u8; 8]>::try_from(&prefix[24..32]) else {
-      return false;
-    };
-    if u64::from_le_bytes(seq) != expect.frame_seq {
-      return false;
-    }
-  }
-  if prefix.len() >= 40 {
-    let Ok(cluster_id) = <[u8; 8]>::try_from(&prefix[32..40]) else {
-      return false;
-    };
-    if u64::from_le_bytes(cluster_id) != expect.identity.cluster_id {
-      return false;
-    }
-  }
-  if prefix.len() >= 48 {
-    let Ok(replica_id) = <[u8; 8]>::try_from(&prefix[40..48]) else {
-      return false;
-    };
-    if u64::from_le_bytes(replica_id) != expect.identity.replica_id {
-      return false;
-    }
-  }
-  if prefix.len() >= 52 {
-    let Ok(parent_crc) = <[u8; 4]>::try_from(&prefix[48..52]) else {
-      return false;
-    };
-    if u32::from_le_bytes(parent_crc) != expect.parent_crc {
-      return false;
-    }
-  }
-  let reserved_end = prefix.len().min(60);
-  !(reserved_end > 52 && prefix[52..reserved_end].iter().any(|&b| b != 0))
-}
-
-/// Returns `true` when `bytes` starts with an EOF-torn WAL frame whose trailing bytes
-/// after the tear point are strictly zero and can be truncated safely.
-pub(crate) fn is_torn_frame_tail(
-  abs_frame_off: u64,
-  bytes: &[u8],
-  is_at_eof: bool,
-  expect: FrameExpect,
-) -> bool {
-  if !is_at_eof {
-    return false;
-  }
-  if bytes.len() < WAL_FRAME_HEADER_LEN {
-    if bytes.iter().all(|&b| b == 0) {
-      return false;
-    }
-    return validate_torn_header_prefix(bytes, expect);
-  }
-  if let Ok(hdr) = parse_verified_header(bytes)
-    && check_stream_header(&hdr, expect).is_ok()
-  {
-    let len = hdr.payload_len.get() as usize;
-    if len > MAX_FRAME_BYTE {
-      return false;
-    }
-    let Some(end) = WAL_FRAME_HEADER_LEN.checked_add(len) else {
-      return false;
-    };
-    if bytes.len() < end {
-      return true;
-    }
-    return is_eof_sector_tear(
-      abs_frame_off,
-      &bytes[..end],
-      &bytes[end..],
-      is_at_eof,
-      WAL_FRAME_HEADER_LEN,
-    );
-  }
-  if is_eof_header_sector_tear(
-    abs_frame_off,
-    bytes,
-    is_at_eof,
-    WAL_FRAME_HEADER_LEN,
-    |prefix| validate_torn_header_prefix(prefix, expect),
-  ) {
-    return true;
-  }
-  let head = &bytes[..WAL_FRAME_HEADER_LEN];
-  let nonzero = head.iter().rposition(|&b| b != 0).map_or(0, |idx| idx + 1);
-  nonzero > 0
-    && nonzero < WAL_FRAME_HEADER_LEN
-    && head[nonzero..].iter().all(|&b| b == 0)
-    && bytes[WAL_FRAME_HEADER_LEN..].iter().all(|&b| b == 0)
-    && validate_torn_header_prefix(&head[..nonzero], expect)
-}
-
-pub(crate) fn find_valid_header(
-  bytes: &[u8],
-  from: usize,
-  mut predicate: impl FnMut(&WalHeaderInfo) -> bool,
-) -> bool {
-  let mut i = from;
-  while i + WAL_FRAME_HEADER_LEN <= bytes.len() {
-    if bytes[i..i + FRAME_MAGIC.len()] == FRAME_MAGIC
-      && let Some(info) = probe_frame_header(&bytes[i..])
-      && predicate(&info)
-    {
-      return true;
-    }
-    i += 1;
-  }
-  false
 }
 
 /// Validates the first 64-byte frame header in `bytes` and returns its [`WalIdentity`], or `None` on empty/zero-tail.
@@ -538,28 +429,24 @@ pub(crate) fn try_decode_wal_frame(
   let frame_seq = hdr.frame_seq.get();
 
   let len = hdr.payload_len.get() as usize;
-  if len > MAX_FRAME_BYTE {
-    return Err(DriverErr::CorruptRecord(
-      "frame payload exceeds limit".into(),
-    ));
-  }
-  let end = WAL_FRAME_HEADER_LEN
+  let end = ANYFRAME_HDR_LEN
     .checked_add(len)
     .ok_or_else(|| DriverErr::CorruptRecord("frame length overflow".into()))?;
   if bytes.len() < end {
     return Ok(FrameStep::NeedMore);
   }
-  let payload = &bytes[WAL_FRAME_HEADER_LEN..end];
-  let want_payload_crc = hdr.payload_crc.get();
-  let got_payload_crc = crc32c(payload);
-  if got_payload_crc != want_payload_crc {
-    return Err(DriverErr::CorruptRecord(
-      format!("frame crc mismatch: expected 0x{want_payload_crc:08x}, got 0x{got_payload_crc:08x}")
-        .into(),
-    ));
-  }
+  let (frame, consumed) = decode_prefix(
+    bytes,
+    Some(FRAME_MAGIC),
+    WAL_INCOMPAT_MASK,
+    WAL_EXT_HDR_LEN + MAX_FRAME_BYTE,
+  )
+  .map_err(|err| {
+    DriverErr::CorruptRecord(format!("anyframe wal payload mismatch: {err}").into())
+  })?;
+  let record_payload = &frame.payload[WAL_EXT_HDR_LEN..];
   let wire: Vec<WireRecord> =
-    icode::decode(payload).map_err(|e| DriverErr::Codec(e.to_string().into()))?;
+    icode::decode_exact(record_payload).map_err(|e| DriverErr::Codec(e.to_string().into()))?;
   let mut records = Vec::with_capacity(wire.len());
   for item in wire {
     records.push(from_wire_record(item, dedup)?);
@@ -569,7 +456,7 @@ pub(crate) fn try_decode_wal_frame(
     frame_seq,
     hdr_crc: want_hdr_crc,
     records,
-    consumed: end,
+    consumed,
   })
 }
 

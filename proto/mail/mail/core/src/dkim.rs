@@ -1,9 +1,10 @@
-//! Authenticated keyring-backed envelope storage and DKIM key material generation.
+//! Authenticated keyring-backed `CENV v2` envelope storage and DKIM key material generation.
 
-pub use mail_auth_core::{DKIM_ENVELOPE_OVERHEAD as SECRET_OVERHEAD_LEN, DkimKeyring, dkim_aad};
-use mail_auth_core::{
-  RsaKeyPair, ed25519_from_seed, open_dkim_secret, rsa_pq_from_bytes, seal_dkim_secret,
+use chunk_aead::{
+  CENV_V2_PREFIX_LEN, CHUNK_TAG_LEN, KWP_WRAPPED_DEK_LEN, open_cenv_v2_secret, seal_cenv_v2_secret,
 };
+pub use mail_auth_core::{DkimKeyring, dkim_aad};
+use mail_auth_core::{RsaKeyPair, ed25519_from_seed, rsa_pq_from_bytes};
 
 use crate::error::{Error, Result};
 
@@ -11,25 +12,35 @@ use crate::error::{Error, Result};
 pub const RSA_PQ_SECRET_LEN: usize = mail_auth_core::RSA_PQ_LEN;
 /// Fixed Ed25519 seed plaintext byte length.
 pub const ED25519_SEED_LEN: usize = mail_auth_core::ED25519_SEED_LEN;
+/// Fixed `CENV v2` envelope overhead (`26B` header + `40B` AES-KWP DEK + `16B` GCM tag).
+pub const SECRET_OVERHEAD_LEN: usize = CENV_V2_PREFIX_LEN + KWP_WRAPPED_DEK_LEN + CHUNK_TAG_LEN;
 
-/// Encrypts one secret plaintext under `enc_key_ver` from `keyring`.
+/// Encrypts one secret plaintext under `enc_key_ver` from `keyring` using `CENV v2`.
 pub fn encrypt_secret(
   keyring: &DkimKeyring,
   enc_key_ver: u32,
   aad: &[u8],
   plaintext: &[u8],
 ) -> Result<Vec<u8>> {
-  seal_dkim_secret(keyring, enc_key_ver, aad, plaintext).map_err(|_| Error::Crypto)
+  let master = keyring.get(enc_key_ver).ok_or(Error::Crypto)?;
+  seal_cenv_v2_secret(master, 0, 0, enc_key_ver, aad, plaintext).map_err(|_| Error::Crypto)
 }
 
-/// Verifies envelope authentication and decrypts one sealed secret blob.
+/// Verifies `CENV v2` envelope authentication and decrypts one sealed secret blob.
 pub fn decrypt_secret(
   keyring: &DkimKeyring,
   enc_key_ver: u32,
   aad: &[u8],
   blob: &[u8],
 ) -> Result<Vec<u8>> {
-  open_dkim_secret(keyring, enc_key_ver, aad, blob).map_err(|_| Error::Crypto)
+  let plain = open_cenv_v2_secret(0, aad, blob, |kek_id, ver| {
+    if kek_id != 0 || ver != enc_key_ver {
+      return None;
+    }
+    keyring.get(ver)
+  })
+  .map_err(|_| Error::Crypto)?;
+  Ok(plain.to_vec())
 }
 
 /// Plaintext and encrypted secret byte pair.

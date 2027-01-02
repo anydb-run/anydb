@@ -269,7 +269,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       };
       txn.put_raw_cond(
         reclaim_key(tenant_id, account_id, message_id),
-        icode::encode(&pending_delete),
+        pending_delete.encode()?,
         WriteCond::None,
       )?;
 

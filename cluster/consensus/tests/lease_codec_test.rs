@@ -111,11 +111,11 @@ fn sf20_fixed_width_codec_zero_alloc_and_strict_bounds() {
   );
   let snap = try_encode_snapshot(&map).unwrap();
   assert_eq!(&snap[..4], b"LSS1");
-  assert_eq!(snap[4], 3);
-  // Compact variable-length LSS1 eliminates all zero-padding (3 entries << old 8 + 3*49 = 155 B).
+  assert_eq!(snap[24], 3);
+  // AnyFrame v1 (24 B) + compact varint LSS1 payload (< 56 B total vs old 8 + 3*49 = 155 B).
   assert!(
-    snap.len() < 32,
-    "expected compact LSS1 < 32 B, got {} B",
+    snap.len() < 56,
+    "expected AnyFrame v1 + compact LSS1 < 56 B, got {} B",
     snap.len()
   );
   assert_eq!(decode_snapshot(&snap).unwrap(), map);
@@ -124,38 +124,46 @@ fn sf20_fixed_width_codec_zero_alloc_and_strict_bounds() {
   snap_tail.push(0);
   assert!(matches!(
     decode_snapshot(&snap_tail),
-    Err(DriverErr::Internal(msg)) if msg.contains("length")
+    Err(DriverErr::Internal(msg)) if msg.contains("corrupt lease snapshot")
   ));
 
   let mut snap_bad_cnt = snap.clone();
-  snap_bad_cnt[4] = 99;
+  snap_bad_cnt[24] = 99;
   assert!(matches!(
     decode_snapshot(&snap_bad_cnt),
-    Err(DriverErr::Internal(msg)) if msg.contains("length")
+    Err(DriverErr::Internal(msg)) if msg.contains("corrupt lease snapshot")
   ));
 
-  // Entry 0 is shard=3: varint(3), varint(2), tag=STATE_PENDING(1), varint(owner=7), varint(epoch=2).
-  assert_eq!(&snap[5..10], &[3, 2, 1, 7, 2]);
+  // Entry 0 after 24B AnyFrame header + 1B count is shard=3: varint(3), varint(2), tag=1, owner=7, epoch=2.
+  assert_eq!(&snap[25..30], &[3, 2, 1, 7, 2]);
   let mut snap_bad_pending = snap.clone();
-  snap_bad_pending[9] = 9;
+  snap_bad_pending[29] = 9;
   assert!(matches!(
     decode_snapshot(&snap_bad_pending),
-    Err(DriverErr::Internal(msg)) if msg.contains("inconsistent pending epoch")
+    Err(DriverErr::Internal(msg)) if msg.contains("corrupt lease snapshot")
   ));
 
-  // Entry 1 is shard=7: varint(7), varint(5), tag=STATE_SERVICEABLE(2), owner=9, epoch=5, seq=3, ttl=1500.
-  assert_eq!(snap[12], 2);
-  let mut snap_bad_tag = snap;
-  snap_bad_tag[12] = 3;
+  // Entry 1 is shard=7: varint(7), varint(5), tag=STATE_SERVICEABLE(2).
+  assert_eq!(snap[32], 2);
+  let mut snap_bad_tag = snap.clone();
+  snap_bad_tag[32] = 3;
   assert!(matches!(
     decode_snapshot(&snap_bad_tag),
-    Err(DriverErr::Internal(msg)) if msg.contains("invalid state tag")
+    Err(DriverErr::Internal(msg)) if msg.contains("corrupt lease snapshot")
+  ));
+
+  // Header CRC corruption and unknown incompat_flags must fail closed.
+  let mut snap_bad_hdr = snap.clone();
+  snap_bad_hdr[20] ^= 0x01;
+  assert!(matches!(
+    decode_snapshot(&snap_bad_hdr),
+    Err(DriverErr::Internal(msg)) if msg.contains("corrupt lease snapshot")
   ));
 
   // Non-canonical varint count (`[0x80, 0x00]`) must be rejected.
   assert!(matches!(
     decode_snapshot(b"LSS1\x80\x00"),
-    Err(DriverErr::Internal(msg)) if msg.contains("length")
+    Err(DriverErr::Internal(msg)) if msg.contains("corrupt lease snapshot")
   ));
 
   // Large u64::MAX boundary values round-trip cleanly.
@@ -180,11 +188,11 @@ fn sf20_fixed_width_codec_zero_alloc_and_strict_bounds() {
 fn cs3_02_try_encode_snapshot_entries_deterministic_and_rejects_short_buf() {
   assert!(matches!(
     decode_snapshot(&[]),
-    Err(DriverErr::Internal(msg)) if msg.contains("magic")
+    Err(DriverErr::Internal(msg)) if msg.contains("corrupt lease snapshot")
   ));
   assert!(matches!(
     decode_snapshot(b"LSS1\xff\xff\xff\xff"),
-    Err(DriverErr::Internal(msg)) if msg.contains("length")
+    Err(DriverErr::Internal(msg)) if msg.contains("corrupt lease snapshot")
   ));
 
   let a = ShardAuthEntry {

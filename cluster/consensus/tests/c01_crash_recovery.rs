@@ -279,7 +279,7 @@ async fn fs_durable_log_recovery_snapshot_truncation_and_torn_tail() {
   let tick_before = n1.tick_now();
   drop(n1);
 
-  fs::write(&wal_path, b"QPXW\x03\x00\x40\x00").unwrap();
+  fs::write(&wal_path, b"QPXW\x04\x00\x00\xa0").unwrap();
   let mut truncate_check = FsDurableLog::open_current(dir.clone()).await.unwrap();
   truncate_check.load().await.unwrap();
   truncate_check.close().await.unwrap();

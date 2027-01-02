@@ -12,7 +12,7 @@ use ihash::{HashMap, HashMapExt};
 fn gv1_10_invalid_shard_commands_leave_snapshot_bytes_and_entries_unbounded_zero_growth() {
   let mut sm = LeaseStateMachine::new();
   let baseline_snap = sm.try_export_snapshot().unwrap();
-  assert_eq!(baseline_snap.len(), 5);
+  assert_eq!(baseline_snap.len(), 25);
 
   let mut slot = 0_u64;
   // Submit 100,000 invalid commands across 100,000 distinct non-existent shard IDs.
@@ -135,7 +135,7 @@ fn gv1_10_ordered_snapshot_export_and_empty_slot_rejection() {
 
   let exported = sm.try_export_snapshot().unwrap();
   assert_eq!(&exported[..4], b"LSS1");
-  assert_eq!(exported.len(), 51);
+  assert_eq!(exported.len(), 71);
   assert!(exported.len() < 8 + shard_order.len() * 49);
   let decoded = decode_snapshot(&exported).unwrap();
   assert_eq!(exported, try_encode_snapshot(&decoded).unwrap());

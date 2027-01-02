@@ -3,6 +3,9 @@
 use core::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use anydb_spi_type::{MAX_NODE_ENDPOINTS, NetClass, NodeEndpoint, NodeEndpointSet, PlaneMask};
+use anyframe::{
+  ChecksumAlg, CompAlg, EncAlg, FrameSpec, INCOMPAT_CANONICAL_STRICT, decode_frame, encode_frame,
+};
 use icode::{Decode, Encode};
 
 use crate::{
@@ -245,10 +248,13 @@ pub struct TopoDrainSnapshot {
   pub member_li: Vec<TopoDrainMember>,
 }
 
+/// `AnyFrame v1` magic bytes identifying [`TopoWitnessBlob`] frames.
+pub const TOPO_WITNESS_BLOB_MAGIC: [u8; 4] = *b"TOPO";
+/// Current `AnyFrame v1` format version for [`TopoWitnessBlob`].
+pub const TOPO_WITNESS_BLOB_VER: u16 = 1;
+const MAX_TOPO_WITNESS_BLOB_BYTES: usize = 64 * 1024 * 1024;
+
 /// Unified topology witness snapshot payload carrying `route_alg_ver` and optional drain state (`FD2_08` + `FD2_16`).
-///
-/// Replaces `ANYDRAIN` prefix sniffing and complements `WireTopoSnapshotBlob` once wrapped
-/// in `AnyFrame v1` during Batch-2.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct TopoWitnessBlob {
   /// Current virtual shard count.
@@ -263,4 +269,37 @@ pub struct TopoWitnessBlob {
   pub retired_li: Vec<(u64, u64, u64)>,
   /// Optional active or terminal coordinated drain batch snapshot.
   pub drain: Option<TopoDrainSnapshot>,
+}
+
+impl TopoWitnessBlob {
+  /// Encodes this witness snapshot payload inside an `AnyFrame v1` envelope (`TOPO`, v1).
+  pub fn encode_frame(&self) -> TopoResult<Vec<u8>> {
+    let body = icode::encode(self);
+    let spec = FrameSpec {
+      magic: TOPO_WITNESS_BLOB_MAGIC,
+      format_ver: TOPO_WITNESS_BLOB_VER,
+      checksum_alg: ChecksumAlg::Crc32c,
+      comp_alg: CompAlg::Raw,
+      enc_alg: EncAlg::None,
+      ext_hdr_words: 0,
+      compat_flags: 0,
+      incompat_flags: INCOMPAT_CANONICAL_STRICT,
+    };
+    encode_frame(spec, &body).map_err(|_| TopoErr::Codec("failed to encode TopoWitnessBlob frame"))
+  }
+
+  /// Decodes and verifies an `AnyFrame v1`-wrapped [`TopoWitnessBlob`] strictly via `decode_exact`.
+  pub fn decode_frame(raw: &[u8]) -> TopoResult<Self> {
+    let frame = decode_frame(
+      raw,
+      Some(TOPO_WITNESS_BLOB_MAGIC),
+      INCOMPAT_CANONICAL_STRICT,
+      MAX_TOPO_WITNESS_BLOB_BYTES,
+    )
+    .map_err(|_| TopoErr::Codec("invalid TopoWitnessBlob AnyFrame header or checksum"))?;
+    if frame.hdr.format_ver != TOPO_WITNESS_BLOB_VER {
+      return Err(TopoErr::Codec("unsupported TopoWitnessBlob format version"));
+    }
+    icode::decode_exact(frame.payload).map_err(|_| TopoErr::Codec("corrupt TopoWitnessBlob body"))
+  }
 }

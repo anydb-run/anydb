@@ -76,6 +76,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       return Err(err.into());
     }
 
+    let encoded = entry.encode()?;
     let fence = self.store().shard_fence(&kv_key)?;
     let commit_ts = match self
       .store()
@@ -83,7 +84,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         &[fence],
         &[WriteItem {
           key: kv_key.clone(),
-          op: WriteOp::Put(icode::encode(&entry)),
+          op: WriteOp::Put(encoded),
           cond: WriteCond::IfAbsent,
         }],
         None,
@@ -121,8 +122,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       publish.revoked_by_cleaner = true;
       return Err(Error::Conflict);
     };
-    let cur_entry = icode::decode::<MailObjReclaimEntry>(&raw_guard)
-      .map_err(|_| Error::InvalidRow("mail reclaim entry decode"))?;
+    let cur_entry = MailObjReclaimEntry::decode(&raw_guard)?;
     if cur_entry.kind != RECLAIM_KIND_PENDING_PUBLISH
       || cur_entry.publish_token != publish.entry.publish_token
     {
@@ -138,7 +138,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     published.lease_until_ms = 0;
     txn.put_raw_cond(
       publish.kv_key.clone(),
-      icode::encode(&published),
+      published.encode()?,
       WriteCond::IfVersion(publish.publish_version),
     )?;
     Ok(())
@@ -176,14 +176,16 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     aborted.lease_until_ms = 0;
 
     let mut revoked_by_cleaner = false;
-    if let Ok(fence) = self.store().shard_fence(&publish.kv_key) {
+    if let Ok(encoded) = aborted.encode()
+      && let Ok(fence) = self.store().shard_fence(&publish.kv_key)
+    {
       match self
         .store()
         .write_batch(
           &[fence],
           &[WriteItem {
             key: publish.kv_key.clone(),
-            op: WriteOp::Put(icode::encode(&aborted)),
+            op: WriteOp::Put(encoded),
             cond: WriteCond::IfVersion(publish.publish_version),
           }],
           None,
@@ -276,6 +278,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     revoked.kind = RECLAIM_KIND_PENDING_DELETE;
     revoked.publish_token = 0;
     revoked.lease_until_ms = 0;
+    let encoded = revoked.encode()?;
     let fence = self.store().shard_fence(kv_key)?;
     match self
       .store()
@@ -283,7 +286,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         &[fence],
         &[WriteItem {
           key: kv_key.to_vec(),
-          op: WriteOp::Put(icode::encode(&revoked)),
+          op: WriteOp::Put(encoded),
           cond: WriteCond::IfVersion(expected_ver),
         }],
         None,
@@ -327,6 +330,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     entry: &MailObjReclaimEntry,
     expected_ver: KeyVersion,
   ) -> Result<Option<KeyVersion>> {
+    let encoded = entry.encode()?;
     let fence = self.store().shard_fence(kv_key)?;
     match self
       .store()
@@ -334,7 +338,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         &[fence],
         &[WriteItem {
           key: kv_key.to_vec(),
-          op: WriteOp::Put(icode::encode(entry)),
+          op: WriteOp::Put(encoded),
           cond: WriteCond::IfVersion(expected_ver),
         }],
         None,

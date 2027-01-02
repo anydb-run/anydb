@@ -1,5 +1,6 @@
 //! Crash-safe reclamation of unpublished and unreferenced mail message objects.
 
+mod frame;
 mod publish;
 mod refs;
 
@@ -14,6 +15,7 @@ use anydb_spi_rel::{
 };
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{RowScratch, TenantId};
+pub(crate) use frame::MailObjReclaimEntry;
 use ihash::{HashSet, HashSetExt};
 pub(crate) use refs::CandidateRefFilter;
 
@@ -60,21 +62,6 @@ impl ReclaimReport {
   }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
-pub(crate) struct MailObjReclaimEntry {
-  pub(crate) kind: u8,
-  pub(crate) body_kind: u8,
-  pub(crate) tenant_id: u64,
-  pub(crate) account_id: u64,
-  pub(crate) message_id: u64,
-  pub(crate) attachment_cnt: u16,
-  pub(crate) part_idx_li: Vec<u16>,
-  pub(crate) raw_pending: bool,
-  pub(crate) created_ms: u64,
-  pub(crate) publish_token: u64,
-  pub(crate) lease_until_ms: u64,
-}
-
 /// Magic header identifying serialized [`MailEventPayload`] frames.
 pub const MAIL_EVENT_PAYLOAD_MAGIC: [u8; 4] = *b"MLEP";
 
@@ -102,31 +89,6 @@ pub struct MailEventPayload {
   pub auth_result_mask: u16,
   /// Encoded RFC 8617 ARC validation status (`ARC_STATUS_*`, `ML21`).
   pub arc_status: u8,
-}
-
-impl MailEventPayload {
-  /// Encodes this event payload with a fixed magic and version frame header.
-  pub fn encode(&self) -> Vec<u8> {
-    let body = icode::encode(self);
-    let mut out = Vec::with_capacity(MAIL_EVENT_PAYLOAD_MAGIC.len() + 1 + body.len());
-    out.extend_from_slice(&MAIL_EVENT_PAYLOAD_MAGIC);
-    out.push(MAIL_EVENT_PAYLOAD_VERSION);
-    out.extend_from_slice(&body);
-    out
-  }
-  /// Decodes one framed [`MailEventPayload`], rejecting invalid magic, version, or corrupt bytes.
-  pub fn decode(raw: &[u8]) -> Result<Self> {
-    let Some(rest) = raw.strip_prefix(&MAIL_EVENT_PAYLOAD_MAGIC) else {
-      return Err(Error::InvalidRow("invalid mail event payload magic"));
-    };
-    let Some((&version, body)) = rest.split_first() else {
-      return Err(Error::InvalidRow("truncated mail event payload version"));
-    };
-    if version != MAIL_EVENT_PAYLOAD_VERSION {
-      return Err(Error::InvalidRow("unsupported mail event payload version"));
-    }
-    icode::decode(body).map_err(|_| Error::InvalidRow("corrupt mail event payload"))
-  }
 }
 
 fn table_tag_prefix(tenant_id: TenantId, tag: u8) -> Vec<u8> {
@@ -193,7 +155,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       publish_token: 0,
       lease_until_ms: 0,
     };
-    writer.put_raw(key, icode::encode(&entry))
+    writer.put_raw(key, entry.encode()?)
   }
   /// Stages an atomic Worker-body reclaim entry inside an open `RelTxnRawWriter`.
   pub fn stage_worker_reclaim_in_writer(
@@ -216,7 +178,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       publish_token: 0,
       lease_until_ms: 0,
     };
-    writer.put_raw(key, icode::encode(&entry))
+    writer.put_raw(key, entry.encode()?)
   }
   /// Registers a forward outbox body for deferred crash-safe object reclamation.
   pub async fn register_forward_reclaim(
@@ -272,6 +234,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       entry.account_id,
       entry.message_id,
     );
+    let encoded = entry.encode()?;
     let fence = self.store().shard_fence(&key)?;
     self
       .store()
@@ -279,7 +242,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         &[fence],
         &[WriteItem {
           key,
-          op: WriteOp::Put(icode::encode(entry)),
+          op: WriteOp::Put(encoded),
           cond: WriteCond::None,
         }],
         None,
@@ -358,8 +321,10 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       let Some(cur) = self.store().get_versioned(&pair.key, None, None).await? else {
         continue;
       };
-      let entry = icode::decode::<MailObjReclaimEntry>(&cur.val)
-        .map_err(|_| Error::InvalidRow("mail reclaim entry decode"))?;
+      let entry = MailObjReclaimEntry::decode(&cur.val)?;
+      if entry.tenant_id != tenant_id.get() {
+        return Err(Error::InvalidRow("mail reclaim entry tenant mismatch"));
+      }
 
       match (entry.body_kind, entry.kind) {
         (RECLAIM_BODY_MAILBOX, RECLAIM_KIND_PUBLISHED) => {

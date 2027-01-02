@@ -1,15 +1,14 @@
-//! Directory identity anchor (`witness.id`) validation for bound durable logs.
+//! Directory identity anchor (`witness.id`) validation using `AnyFrame v1` (`QPXI`).
 
-use std::{mem::size_of, path::Path, rc::Rc};
+use std::{path::Path, rc::Rc};
 
-use crc32c_simd::crc32c;
+use anyframe::{
+  ANYFRAME_HDR_LEN, ChecksumAlg, CompAlg, EncAlg, FrameSpec, INCOMPAT_CANONICAL_STRICT,
+  decode_frame, encode_frame,
+};
 use hio_buf::{ALIGN_4K, AlignedBuf};
 use hio_fs::{AtomicSyncMode, write_atomic_with};
 use hio_trait::{FsDriver, IntoPathView, OpenOpt};
-use zerocopy::{
-  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
-  little_endian::{U32, U64},
-};
 
 use super::{
   CKPT_FILE, CKPT_TMP_FILE, WAL_FILE, map_io,
@@ -25,24 +24,9 @@ pub(super) const WITNESS_ID_FILE: &str = "witness.id";
 pub(super) const WITNESS_ID_TMP_FILE: &str = "witness.id.tmp";
 
 const WITNESS_ID_MAGIC: [u8; 4] = *b"QPXI";
-const WITNESS_ID_VER: u8 = 1;
-const WITNESS_ID_LEN: usize = 32;
-
-#[repr(C)]
-#[derive(
-  Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
-)]
-struct WitnessIdAnchor {
-  magic: [u8; 4],
-  ver: u8,
-  reserved: [u8; 3],
-  cluster_id: U64,
-  replica_id: U64,
-  reserved2: [u8; 4],
-  crc32c: U32,
-}
-
-const _: () = assert!(size_of::<WitnessIdAnchor>() == WITNESS_ID_LEN);
+const WITNESS_ID_VER: u16 = 1;
+const WITNESS_ID_PAYLOAD_LEN: usize = 16;
+const WITNESS_ID_LEN: usize = ANYFRAME_HDR_LEN + WITNESS_ID_PAYLOAD_LEN;
 
 struct TempFileGuard<'a, D: FsDriver> {
   driver: &'a D,
@@ -63,18 +47,21 @@ fn encode_witness_id(identity: WalIdentity) -> DriverResult<Vec<u8>> {
       "witness.id requires non-zero cluster_id and replica_id".into(),
     ));
   }
-  let mut anchor = WitnessIdAnchor {
+  let mut payload = [0_u8; WITNESS_ID_PAYLOAD_LEN];
+  payload[..8].copy_from_slice(&identity.cluster_id.to_le_bytes());
+  payload[8..16].copy_from_slice(&identity.replica_id.to_le_bytes());
+  let spec = FrameSpec {
     magic: WITNESS_ID_MAGIC,
-    ver: WITNESS_ID_VER,
-    reserved: [0_u8; 3],
-    cluster_id: U64::new(identity.cluster_id),
-    replica_id: U64::new(identity.replica_id),
-    reserved2: [0_u8; 4],
-    crc32c: U32::ZERO,
+    format_ver: WITNESS_ID_VER,
+    checksum_alg: ChecksumAlg::Crc32c,
+    comp_alg: CompAlg::Raw,
+    enc_alg: EncAlg::None,
+    ext_hdr_words: 0,
+    compat_flags: 0,
+    incompat_flags: INCOMPAT_CANONICAL_STRICT,
   };
-  let crc = crc32c(&anchor.as_bytes()[..28]);
-  anchor.crc32c = U32::new(crc);
-  Ok(anchor.as_bytes().to_vec())
+  encode_frame(spec, &payload)
+    .map_err(|err| DriverErr::CorruptRecord(format!("witness.id encode failed: {err}").into()))
 }
 
 fn decode_witness_id(bytes: &[u8]) -> DriverResult<WalIdentity> {
@@ -87,31 +74,35 @@ fn decode_witness_id(bytes: &[u8]) -> DriverResult<WalIdentity> {
       .into(),
     ));
   }
-  let anchor = WitnessIdAnchor::read_from_bytes(bytes)
-    .map_err(|_| DriverErr::CorruptRecord("invalid witness.id layout".into()))?;
-  if anchor.magic != WITNESS_ID_MAGIC {
-    return Err(DriverErr::CorruptRecord("invalid witness.id magic".into()));
-  }
-  if anchor.ver != WITNESS_ID_VER {
+  let frame = decode_frame(
+    bytes,
+    Some(WITNESS_ID_MAGIC),
+    INCOMPAT_CANONICAL_STRICT,
+    WITNESS_ID_PAYLOAD_LEN,
+  )
+  .map_err(|err| DriverErr::CorruptRecord(format!("invalid witness.id frame: {err}").into()))?;
+  if frame.hdr.format_ver != WITNESS_ID_VER {
     return Err(DriverErr::CorruptRecord(
-      format!("unsupported witness.id version {}", anchor.ver).into(),
+      format!("unsupported witness.id version {}", frame.hdr.format_ver).into(),
     ));
   }
-  if anchor.reserved != [0_u8; 3] || anchor.reserved2 != [0_u8; 4] {
-    return Err(DriverErr::CorruptRecord(
-      "non-zero reserved bytes in witness.id".into(),
-    ));
-  }
-  let want_crc = anchor.crc32c.get();
-  let got_crc = crc32c(&bytes[..28]);
-  if got_crc != want_crc {
-    return Err(DriverErr::CorruptRecord(
-      format!("witness.id crc mismatch: expected 0x{want_crc:08x}, got 0x{got_crc:08x}").into(),
-    ));
-  }
+  let payload: &[u8; WITNESS_ID_PAYLOAD_LEN] = frame
+    .payload
+    .try_into()
+    .map_err(|_| DriverErr::CorruptRecord("invalid witness.id payload length".into()))?;
+  let cluster_id = u64::from_le_bytes(
+    payload[..8]
+      .try_into()
+      .map_err(|_| DriverErr::CorruptRecord("invalid witness.id cluster_id".into()))?,
+  );
+  let replica_id = u64::from_le_bytes(
+    payload[8..16]
+      .try_into()
+      .map_err(|_| DriverErr::CorruptRecord("invalid witness.id replica_id".into()))?,
+  );
   let id = WalIdentity {
-    cluster_id: anchor.cluster_id.get(),
-    replica_id: anchor.replica_id.get(),
+    cluster_id,
+    replica_id,
   };
   if !id.is_bound() {
     return Err(DriverErr::CorruptRecord(

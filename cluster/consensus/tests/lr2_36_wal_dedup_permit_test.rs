@@ -180,8 +180,8 @@ async fn lr2_36_c8_all_obsolete_wal_truncates_and_resets_chain() {
   log.append_batch(slice::from_ref(&new_rec)).await.unwrap();
   let raw_wal = fs::read(dir.join("wal.log")).unwrap();
   assert!(raw_wal.len() >= WAL_FRAME_HEADER_LEN);
-  let frame_seq = u64::from_le_bytes(raw_wal[24..32].try_into().unwrap());
-  let parent_crc = u32::from_le_bytes(raw_wal[48..52].try_into().unwrap());
+  let frame_seq = u64::from_le_bytes(raw_wal[32..40].try_into().unwrap());
+  let parent_crc = u32::from_le_bytes(raw_wal[56..60].try_into().unwrap());
   assert_eq!(frame_seq, 0);
   assert_eq!(parent_crc, 0);
   let decoded = decode_wal_stream_with(&raw_wal, 1, id).unwrap();

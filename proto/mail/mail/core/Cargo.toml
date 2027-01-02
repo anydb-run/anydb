@@ -33,6 +33,8 @@ anydb_spi_tenant.workspace = true
 anydb_spi_type.workspace = true
 anydb_spi_worker.workspace = true
 anydb_store.workspace = true
+anyframe = { path = "../../../../alg/codec/anyframe", version = "0.1.0" }
+chunk_aead = { path = "../../../../alg/codec/chunk_aead", version = "0.1.0" }
 civil_date.workspace = true
 drs_kdf.workspace = true
 getrandom.workspace = true

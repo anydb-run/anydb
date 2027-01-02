@@ -508,7 +508,8 @@ pub struct MessageRecord {
 impl MessageRecord {
   /// Decodes the raw `.eml` object reference.
   pub fn raw_blob_ref(&self) -> Result<ObjBlobRef> {
-    icode::decode(&self.raw_blob_raw).map_err(|_| Error::InvalidRow("message blob ref decode"))
+    icode::decode_exact(&self.raw_blob_raw)
+      .map_err(|_| Error::InvalidRow("message blob ref decode"))
   }
 
   /// Decodes the envelope recipient list.
@@ -516,7 +517,8 @@ impl MessageRecord {
     if self.envelope_to_raw.is_empty() {
       return Ok(Vec::new());
     }
-    icode::decode(&self.envelope_to_raw).map_err(|_| Error::InvalidRow("envelope_to_li decode"))
+    icode::decode_exact(&self.envelope_to_raw)
+      .map_err(|_| Error::InvalidRow("envelope_to_li decode"))
   }
 }
 
@@ -562,7 +564,7 @@ pub struct AttachmentRecord {
 impl AttachmentRecord {
   /// Decodes the attachment object reference.
   pub fn blob_ref(&self) -> Result<ObjBlobRef> {
-    icode::decode(&self.blob_raw).map_err(|_| Error::InvalidRow("attachment blob ref decode"))
+    icode::decode_exact(&self.blob_raw).map_err(|_| Error::InvalidRow("attachment blob ref decode"))
   }
 }
 
@@ -643,12 +645,13 @@ impl OutboxRecord {
     if self.rcpt_to_raw.is_empty() {
       return Ok(Vec::new());
     }
-    icode::decode(&self.rcpt_to_raw).map_err(|_| Error::InvalidRow("outbox rcpt_to_li decode"))
+    icode::decode_exact(&self.rcpt_to_raw)
+      .map_err(|_| Error::InvalidRow("outbox rcpt_to_li decode"))
   }
 
   /// Decodes the raw message object reference.
   pub fn raw_blob_ref(&self) -> Result<ObjBlobRef> {
-    icode::decode(&self.raw_blob_raw).map_err(|_| Error::InvalidRow("outbox blob ref decode"))
+    icode::decode_exact(&self.raw_blob_raw).map_err(|_| Error::InvalidRow("outbox blob ref decode"))
   }
 
   /// Sets `last_src_v4_raw` from an optional 4-byte IPv4 array.

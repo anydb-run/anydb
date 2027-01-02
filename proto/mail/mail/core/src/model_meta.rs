@@ -86,7 +86,8 @@ impl MailMessageMetaRecord {
     if self.references_raw.is_empty() {
       return Ok(Vec::new());
     }
-    icode::decode(&self.references_raw).map_err(|_| Error::InvalidRow("meta references decode"))
+    icode::decode_exact(&self.references_raw)
+      .map_err(|_| Error::InvalidRow("meta references decode"))
   }
 }
 

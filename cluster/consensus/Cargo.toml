@@ -20,6 +20,7 @@ test-hooks = ["dep:hio"]
 [dependencies]
 anydb_spi_cluster.workspace = true
 anydb_spi_type.workspace = true
+anyframe = { path = "../../alg/codec/anyframe", version = "0.1.0" }
 bounded_dedup.workspace = true
 crc32c_simd.workspace = true
 hio = { workspace = true, default-features = false, features = [

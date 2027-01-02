@@ -1,7 +1,13 @@
 //! Authoritative ADSF v2 two-level virtual-bucket sharding contract and single-source constants (`FD2_08`).
 
+use core::mem::size_of;
+
 use anydb_spi_type::{ShardId, colocation_shard_slice};
 use ihash::{HashSet, HashSetExt, hash32, seed};
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+  little_endian::{U16, U32, U64},
+};
 
 use crate::error::{TopoErr, TopoResult};
 
@@ -62,7 +68,7 @@ pub fn hash64_seeded(data: &[u8], hash_seed: u64) -> u64 {
   seed::hash64(data, hash_seed)
 }
 
-/// Self-describing 48-byte little-endian ADSF v2 sharding format header (`FD2_08`).
+/// Self-describing 48-byte little-endian `zerocopy` ADSF v2 sharding format header (`FD2_08`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdsfV2Header {
   /// Routing algorithm version (`ROUTE_ALG_ADSF_V2` or `ROUTE_ALG_MEMENTO_V1`).
@@ -82,6 +88,26 @@ pub struct AdsfV2Header {
   /// Monotonic split/format generation counter.
   pub generation: u64,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct RawAdsfV2Header {
+  magic: [u8; 4],
+  format_ver: U16,
+  route_alg_ver: U16,
+  bucket_bits: u8,
+  hash_alg: u8,
+  reserved0: [u8; 2],
+  shard_count: U32,
+  hash_seed: U64,
+  compat_flags: U32,
+  incompat_flags: U32,
+  generation: U64,
+  reserved1: [u8; 4],
+  tag32: U32,
+}
+
+const _: () = assert!(size_of::<RawAdsfV2Header>() == ADSF_V2_HEADER_LEN);
 
 impl AdsfV2Header {
   /// Constructs a default ADSF v2 header with `4096` virtual buckets and `shard_count` folded shards.
@@ -127,60 +153,61 @@ impl AdsfV2Header {
     Ok(())
   }
 
-  /// Encodes into the canonical 48-byte little-endian layout with integrity checksum.
+  /// Encodes into the canonical 48-byte little-endian `zerocopy` layout with integrity checksum.
   pub fn encode(&self) -> TopoResult<[u8; ADSF_V2_HEADER_LEN]> {
     self.validate()?;
+    let mut raw = RawAdsfV2Header {
+      magic: ADSF_MAGIC,
+      format_ver: U16::new(ADSF_V2_VER),
+      route_alg_ver: U16::new(self.route_alg_ver),
+      bucket_bits: self.bucket_bits,
+      hash_alg: self.hash_alg.raw(),
+      reserved0: [0_u8; 2],
+      shard_count: U32::new(self.shard_count),
+      hash_seed: U64::new(self.hash_seed),
+      compat_flags: U32::new(self.compat_flags),
+      incompat_flags: U32::new(self.incompat_flags),
+      generation: U64::new(self.generation),
+      reserved1: [0_u8; 4],
+      tag32: U32::ZERO,
+    };
+    let tag = hash32(&raw.as_bytes()[..44]);
+    raw.tag32 = U32::new(tag);
     let mut out = [0_u8; ADSF_V2_HEADER_LEN];
-    out[0..4].copy_from_slice(&ADSF_MAGIC);
-    out[4..6].copy_from_slice(&ADSF_V2_VER.to_le_bytes());
-    out[6..8].copy_from_slice(&self.route_alg_ver.to_le_bytes());
-    out[8] = self.bucket_bits;
-    out[9] = self.hash_alg.raw();
-    // Bytes 10..12 remain zero (`reserved0`).
-    out[12..16].copy_from_slice(&self.shard_count.to_le_bytes());
-    out[16..24].copy_from_slice(&self.hash_seed.to_le_bytes());
-    out[24..28].copy_from_slice(&self.compat_flags.to_le_bytes());
-    out[28..32].copy_from_slice(&self.incompat_flags.to_le_bytes());
-    out[32..40].copy_from_slice(&self.generation.to_le_bytes());
-    // Bytes 40..44 remain zero (`reserved1`).
-    let tag32 = hash32(&out[..44]);
-    out[44..48].copy_from_slice(&tag32.to_le_bytes());
+    out.copy_from_slice(raw.as_bytes());
     Ok(out)
   }
 
-  /// Strictly decodes and validates a 48-byte [`AdsfV2Header`].
-  pub fn decode(raw: &[u8]) -> TopoResult<Self> {
-    if raw.len() != ADSF_V2_HEADER_LEN {
+  /// Strictly decodes and validates a 48-byte `zerocopy` [`AdsfV2Header`].
+  pub fn decode(raw_bytes: &[u8]) -> TopoResult<Self> {
+    if raw_bytes.len() != ADSF_V2_HEADER_LEN {
       return Err(TopoErr::Codec("invalid ADSF v2 header length"));
     }
-    if raw[0..4] != ADSF_MAGIC {
+    let raw = RawAdsfV2Header::ref_from_bytes(raw_bytes)
+      .map_err(|_| TopoErr::Codec("invalid ADSF v2 header layout"))?;
+    if raw.magic != ADSF_MAGIC {
       return Err(TopoErr::Codec("invalid ADSF v2 magic"));
     }
-    let ver = u16::from_le_bytes([raw[4], raw[5]]);
-    if ver != ADSF_V2_VER {
+    if raw.format_ver.get() != ADSF_V2_VER {
       return Err(TopoErr::Codec("unsupported ADSF format version"));
     }
-    if raw[10..12] != [0_u8; 2] || raw[40..44] != [0_u8; 4] {
+    if raw.reserved0 != [0_u8; 2] || raw.reserved1 != [0_u8; 4] {
       return Err(TopoErr::Codec("non-zero reserved bytes in ADSF v2 header"));
     }
-    let want_tag = u32::from_le_bytes([raw[44], raw[45], raw[46], raw[47]]);
-    let got_tag = hash32(&raw[..44]);
+    let want_tag = raw.tag32.get();
+    let got_tag = hash32(&raw_bytes[..44]);
     if got_tag != want_tag {
       return Err(TopoErr::Codec("ADSF v2 header checksum mismatch"));
     }
     let hdr = Self {
-      route_alg_ver: u16::from_le_bytes([raw[6], raw[7]]),
-      bucket_bits: raw[8],
-      hash_alg: HashAlgId::from_raw(raw[9])?,
-      shard_count: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
-      hash_seed: u64::from_le_bytes([
-        raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
-      ]),
-      compat_flags: u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]),
-      incompat_flags: u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]),
-      generation: u64::from_le_bytes([
-        raw[32], raw[33], raw[34], raw[35], raw[36], raw[37], raw[38], raw[39],
-      ]),
+      route_alg_ver: raw.route_alg_ver.get(),
+      bucket_bits: raw.bucket_bits,
+      hash_alg: HashAlgId::from_raw(raw.hash_alg)?,
+      shard_count: raw.shard_count.get(),
+      hash_seed: raw.hash_seed.get(),
+      compat_flags: raw.compat_flags.get(),
+      incompat_flags: raw.incompat_flags.get(),
+      generation: raw.generation.get(),
     };
     hdr.validate()?;
     Ok(hdr)

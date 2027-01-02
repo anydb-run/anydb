@@ -170,7 +170,7 @@ fn dkim_compact_rsa_rotation_purge_and_revoke() {
       warm0.enc_secret.len(),
       RSA_PQ_SECRET_LEN + SECRET_OVERHEAD_LEN
     );
-    assert_eq!(warm0.enc_secret.len(), 320);
+    assert_eq!(warm0.enc_secret.len(), 338);
     assert_eq!(warm0.enc_key_ver, 1);
     let plain = plane
       .dkim_export_rsa_secret(tenant_id, domain.domain_id, 0)

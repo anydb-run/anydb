@@ -56,8 +56,12 @@ fn frame_with(
 fn rehash_hdr(buf: &mut [u8], mutate: impl FnOnce(&mut WalFrameHeader)) {
   let mut hdr = WalFrameHeader::read_from_bytes(&buf[..WAL_FRAME_HEADER_LEN]).unwrap();
   mutate(&mut hdr);
-  let crc = crc32c(&hdr.as_bytes()[..60]);
-  hdr.hdr_crc = U32::new(crc);
+  buf[..WAL_FRAME_HEADER_LEN].copy_from_slice(hdr.as_bytes());
+  let payload_crc = crc32c(&buf[24..]);
+  hdr.payload_crc = U32::new(payload_crc);
+  buf[..WAL_FRAME_HEADER_LEN].copy_from_slice(hdr.as_bytes());
+  let hdr_crc = crc32c(&buf[..20]);
+  hdr.hdr_crc = U32::new(hdr_crc);
   buf[..WAL_FRAME_HEADER_LEN].copy_from_slice(hdr.as_bytes());
 }
 
@@ -260,10 +264,19 @@ async fn sf19_rejects_cross_cluster_replica_mismatch_and_broken_parent_crc_chain
 
   // Non-zero reserved byte must also fail immediately.
   let mut bad_res = f0.clone();
-  bad_res[55] = 1;
+  bad_res[61] = 1;
   rehash_hdr(&mut bad_res, |_| {});
   assert!(matches!(
     decode_wal_stream_with(&bad_res, 0, id_a),
+    Err(DriverErr::CorruptRecord(_))
+  ));
+
+  // Unknown AnyFrame incompat_flags bit must fail immediately even with valid hdr_crc.
+  let mut bad_incompat = f0;
+  bad_incompat[11] |= 0x80;
+  rehash_hdr(&mut bad_incompat, |_| {});
+  assert!(matches!(
+    decode_wal_stream_with(&bad_incompat, 0, id_a),
     Err(DriverErr::CorruptRecord(_))
   ));
 }
@@ -451,7 +464,7 @@ async fn sf19_empty_dir_anchor_prevents_cross_cluster_or_replica_rebind() {
   assert!(log.load().await.unwrap().is_empty());
   let anchor_path = dir.join("witness.id");
   let anchor_bytes = fs::read(&anchor_path).unwrap();
-  assert_eq!(anchor_bytes.len(), 32);
+  assert_eq!(anchor_bytes.len(), 40);
   assert_eq!(&anchor_bytes[..4], b"QPXI");
   log.close().await.unwrap();
 

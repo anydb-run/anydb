@@ -10,9 +10,9 @@ use core::{
 
 use anydb_mail_core::{
   DkimKeyring, Error, MAIL_EVENT_PAYLOAD_MAGIC, MAIL_EVENT_PAYLOAD_VERSION, MailAllocCategory,
-  MailBlobCoord, MailEventPayload, MailPlane, ObjBlobRef, Placement, attachment_object_key,
-  blob_ref, coord_blob_ref, forward_object_key, placement_for_size, raw_object_key,
-  worker_object_key,
+  MailBlobCoord, MailEventPayload, MailPlane, ObjBlobRef, Placement, SECRET_OVERHEAD_LEN,
+  attachment_object_key, blob_ref, coord_blob_ref, decrypt_secret, dkim_aad, encrypt_secret,
+  forward_object_key, placement_for_size, raw_object_key, worker_object_key,
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
@@ -23,6 +23,10 @@ use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn, StaticTable, TableSchema};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId};
 use anydb_store::KvRelEngine;
+use anyframe::{
+  ANYFRAME_HDR_LEN, FrameSpec, INCOMPAT_CANONICAL_STRICT, decode_header, encode_frame,
+};
+use chunk_aead::{CENV_V2_FORMAT_VER, CENV_V2_MAGIC};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = pin!(fut);
@@ -244,13 +248,66 @@ fn gv7_71_rejects_truncated_auth_bits_and_truncated_reclaim_entry() {
   let encoded = payload.encode();
   assert_eq!(&encoded[..4], &MAIL_EVENT_PAYLOAD_MAGIC);
   assert_eq!(encoded[4], MAIL_EVENT_PAYLOAD_VERSION);
+  assert!(encoded.len() > ANYFRAME_HDR_LEN);
+  let hdr = decode_header(&encoded, INCOMPAT_CANONICAL_STRICT).expect("valid AnyFrame header");
+  assert_eq!(hdr.format_ver, u16::from(MAIL_EVENT_PAYLOAD_VERSION));
+  assert_eq!(hdr.incompat_flags, INCOMPAT_CANONICAL_STRICT);
   assert_eq!(
     MailEventPayload::decode(&encoded).expect("full payload"),
     payload
   );
 
-  // Removing exactly the last 3 bytes (auth_result_mask: u16 + arc_status: u8)
-  // must fail closed rather than silently zeroing authentication results.
+  // Unknown AnyFrame incompat_flags bit or corrupt hdr_crc / payload_crc must fail closed.
+  let mut unknown_incompat = encoded.clone();
+  unknown_incompat[11] |= 0x80;
+  let re_crc = crc32c_of_20(&unknown_incompat[..20]);
+  unknown_incompat[20..24].copy_from_slice(&re_crc.to_le_bytes());
+  assert!(matches!(
+    MailEventPayload::decode(&unknown_incompat),
+    Err(Error::InvalidRow(_))
+  ));
+
+  let mut bad_payload_crc = encoded.clone();
+  bad_payload_crc[ANYFRAME_HDR_LEN] ^= 0x01;
+  assert!(matches!(
+    MailEventPayload::decode(&bad_payload_crc),
+    Err(Error::InvalidRow(_))
+  ));
+
+  let mut with_trailing = encoded.clone();
+  with_trailing.push(0xAA);
+  assert!(matches!(
+    MailEventPayload::decode(&with_trailing),
+    Err(Error::InvalidRow(_))
+  ));
+
+  // Even when re-wrapped in a valid AnyFrame v1 header, removing the last 3 bytes
+  // (auth_result_mask + arc_status) or appending trailing icode bytes must fail decode_exact.
+  let body = &encoded[ANYFRAME_HDR_LEN..];
+  let spec = FrameSpec {
+    magic: MAIL_EVENT_PAYLOAD_MAGIC,
+    format_ver: u16::from(MAIL_EVENT_PAYLOAD_VERSION),
+    checksum_alg: anyframe::ChecksumAlg::Crc32c,
+    comp_alg: anyframe::CompAlg::Raw,
+    enc_alg: anyframe::EncAlg::None,
+    ext_hdr_words: 0,
+    compat_flags: 0,
+    incompat_flags: INCOMPAT_CANONICAL_STRICT,
+  };
+  let framed_truncated_body = encode_frame(spec, &body[..body.len() - 3]).expect("reframe trunc");
+  assert!(matches!(
+    MailEventPayload::decode(&framed_truncated_body),
+    Err(Error::InvalidRow(_))
+  ));
+  let mut body_plus_extra = body.to_vec();
+  body_plus_extra.push(0x00);
+  let framed_extra_body = encode_frame(spec, &body_plus_extra).expect("reframe extra");
+  assert!(matches!(
+    MailEventPayload::decode(&framed_extra_body),
+    Err(Error::InvalidRow(_))
+  ));
+
+  // Removing trailing raw bytes also fails closed.
   let without_auth_fields = &encoded[..encoded.len() - 3];
   assert!(matches!(
     MailEventPayload::decode(without_auth_fields),
@@ -258,7 +315,7 @@ fn gv7_71_rejects_truncated_auth_bits_and_truncated_reclaim_entry() {
   ));
 
   // Verify truncated MailObjReclaimEntry (missing publish_token + lease_until_ms)
-  // fails closed during reclaim instead of zeroing token/lease.
+  // fails closed during reclaim instead of zeroing token/lease, even with a repaired AnyFrame CRC.
   block_on(async {
     let kv = MemKvStore::new();
     let obj = MemObjStore::new();
@@ -282,14 +339,25 @@ fn gv7_71_rejects_truncated_auth_bits_and_truncated_reclaim_entry() {
     assert_eq!(pairs.len(), 1);
     let kv_key = pairs[0].key.clone();
     let full_val = pairs[0].val.clone();
-    // Truncate the trailing 16 bytes (publish_token: u64 + lease_until_ms: u64).
-    let truncated_val = full_val[..full_val.len() - 16].to_vec();
+    let reclaim_body = &full_val[ANYFRAME_HDR_LEN..];
+    let reclaim_spec = FrameSpec {
+      magic: *b"MLRC",
+      format_ver: 1,
+      checksum_alg: anyframe::ChecksumAlg::Crc32c,
+      comp_alg: anyframe::CompAlg::Raw,
+      enc_alg: anyframe::EncAlg::None,
+      ext_hdr_words: 0,
+      compat_flags: 0,
+      incompat_flags: INCOMPAT_CANONICAL_STRICT,
+    };
+    let reframed_truncated = encode_frame(reclaim_spec, &reclaim_body[..reclaim_body.len() - 16])
+      .expect("reframe truncated reclaim entry");
     let fence = kv.shard_fence(&kv_key).expect("fence");
     kv.write_batch(
       &[fence],
       &[WriteItem {
         key: kv_key,
-        op: WriteOp::Put(truncated_val),
+        op: WriteOp::Put(reframed_truncated),
         cond: WriteCond::None,
       }],
       None,
@@ -302,6 +370,29 @@ fn gv7_71_rejects_truncated_auth_bits_and_truncated_reclaim_entry() {
       Err(Error::InvalidRow(_))
     ));
   });
+}
+
+fn crc32c_of_20(hdr_prefix: &[u8]) -> u32 {
+  let mut tmp = [0_u8; ANYFRAME_HDR_LEN];
+  tmp[..20].copy_from_slice(hdr_prefix);
+  let frame = encode_frame(
+    FrameSpec {
+      magic: [tmp[0], tmp[1], tmp[2], tmp[3]],
+      format_ver: u16::from_le_bytes([tmp[4], tmp[5]]),
+      checksum_alg: anyframe::ChecksumAlg::Crc32c,
+      comp_alg: anyframe::CompAlg::Raw,
+      enc_alg: anyframe::EncAlg::None,
+      ext_hdr_words: 0,
+      compat_flags: u16::from_le_bytes([tmp[8], tmp[9]]),
+      incompat_flags: u16::from_le_bytes([tmp[10], tmp[11]]),
+    },
+    &[],
+  );
+  if let Ok(bytes) = frame {
+    u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]])
+  } else {
+    0
+  }
 }
 
 #[test]
@@ -329,6 +420,9 @@ fn fd2_26_dkim_key_record_supports_u32_enc_key_ver_above_u8_max() {
       .await
       .expect("rotate with enc_key_ver=300");
     assert_eq!(rotated.enc_key_ver, high_ver);
+    assert_eq!(&rotated.enc_secret[..4], CENV_V2_MAGIC);
+    assert_eq!(rotated.enc_secret[4], CENV_V2_FORMAT_VER);
+    assert_eq!(rotated.enc_secret.len(), 256 + SECRET_OVERHEAD_LEN);
     let exported = plane
       .dkim_export_rsa_secret(tid, domain.domain_id, rotated.slot)
       .await
@@ -349,4 +443,28 @@ fn fd2_26_dkim_key_record_supports_u32_enc_key_ver_above_u8_max() {
       .expect("alloc");
     assert!(msg_id > 0);
   });
+
+  // Verify CENV v2 roundtrip at u32::MAX key version and tamper rejection across header/KWP/tag.
+  let max_ver = u32::MAX;
+  let ring = DkimKeyring::with_key(max_ver, [0x9A_u8; 32]);
+  let aad = dkim_aad(7, 8, 1, 9, max_ver);
+  let sealed = encrypt_secret(&ring, max_ver, &aad, b"cenv-v2-dkim-secret").expect("seal");
+  assert_eq!(&sealed[..4], CENV_V2_MAGIC);
+  assert_eq!(sealed[4], CENV_V2_FORMAT_VER);
+  assert_eq!(
+    sealed.len(),
+    b"cenv-v2-dkim-secret".len() + SECRET_OVERHEAD_LEN
+  );
+  assert_eq!(
+    decrypt_secret(&ring, max_ver, &aad, &sealed).expect("open"),
+    b"cenv-v2-dkim-secret"
+  );
+  for pos in [0, 4, 8, 20, 30, sealed.len() - 1] {
+    let mut bad = sealed.clone();
+    bad[pos] ^= 0x80;
+    assert!(matches!(
+      decrypt_secret(&ring, max_ver, &aad, &bad),
+      Err(Error::Crypto)
+    ));
+  }
 }

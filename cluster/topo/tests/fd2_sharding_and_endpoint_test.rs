@@ -268,4 +268,21 @@ fn fd2_16_dual_stack_endpoint_v2_canonical_roundtrip_and_rejects() {
   };
   let blob_bytes = icode::encode(&blob);
   assert_eq!(icode::decode::<TopoWitnessBlob>(&blob_bytes).unwrap(), blob);
+
+  let framed = blob.encode_frame().unwrap();
+  assert_eq!(&framed[..4], b"TOPO");
+  assert_eq!(TopoWitnessBlob::decode_frame(&framed).unwrap(), blob);
+
+  let mut bad_hdr = framed.clone();
+  bad_hdr[20] ^= 0x01;
+  assert!(TopoWitnessBlob::decode_frame(&bad_hdr).is_err());
+
+  let mut bad_body = framed.clone();
+  let last = bad_body.len() - 1;
+  bad_body[last] ^= 0x01;
+  assert!(TopoWitnessBlob::decode_frame(&bad_body).is_err());
+
+  let mut with_tail = framed;
+  with_tail.push(0);
+  assert!(TopoWitnessBlob::decode_frame(&with_tail).is_err());
 }

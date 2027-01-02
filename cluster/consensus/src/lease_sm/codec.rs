@@ -1,11 +1,16 @@
-//! Deterministic fixed-width binary codec for consensus-replicated shard lease commands and snapshots.
+//! Deterministic `AnyFrame v1` + compact varint codec for consensus shard lease commands and snapshots.
 
 use anydb_spi_cluster::{DriverErr, DriverResult};
+use anyframe::{
+  ChecksumAlg, CompAlg, EncAlg, FrameSpec, INCOMPAT_CANONICAL_STRICT, decode_frame, encode_frame,
+};
 use icode::varint::{decode_var_u32, decode_var_u64, push_var_u32, push_var_u64};
 use ihash::{HashMap, HashMapExt};
 
 const CMD_MAGIC: [u8; 4] = *b"LSC1";
 const SNAP_MAGIC: [u8; 4] = *b"LSS1";
+const SNAP_FORMAT_VER: u16 = 2;
+const MAX_LEASE_SNAP_BYTES: usize = 64 * 1024 * 1024;
 
 const CMD_BEGIN_HANDOFF: u8 = 1;
 const CMD_PUBLISH: u8 = 2;
@@ -310,8 +315,8 @@ fn take_u8(cursor: &mut &[u8]) -> DriverResult<u8> {
   Ok(val)
 }
 
-/// Serializes explicit `(shard, entry)` pairs from a pre-sorted iterator into a canonical compact
-/// variable-length snapshot image, rejecting snapshots whose entry count overflows `u32`.
+/// Serializes explicit `(shard, entry)` pairs from a pre-sorted iterator into a canonical
+/// `AnyFrame v1`-wrapped compact varint snapshot image (`LSS1`).
 pub(super) fn try_encode_snapshot_iter(
   len: usize,
   entries: impl IntoIterator<Item = (u64, ShardAuthEntry)>,
@@ -319,38 +324,55 @@ pub(super) fn try_encode_snapshot_iter(
   let count = u32::try_from(len)
     .map_err(|_| DriverErr::InvalidInput("lease snapshot exceeds u32::MAX entries".into()))?;
   let cap = len.saturating_mul(16).saturating_add(8).min(1024 * 1024);
-  let mut out = Vec::with_capacity(cap);
-  out.extend_from_slice(&SNAP_MAGIC);
-  push_var_u32(&mut out, count);
+  let mut body = Vec::with_capacity(cap);
+  push_var_u32(&mut body, count);
   for (shard, entry) in entries {
-    write_snapshot_entry(&mut out, shard, entry);
+    write_snapshot_entry(&mut body, shard, entry);
   }
-  Ok(out)
+  let spec = FrameSpec {
+    magic: SNAP_MAGIC,
+    format_ver: SNAP_FORMAT_VER,
+    checksum_alg: ChecksumAlg::Crc32c,
+    comp_alg: CompAlg::Raw,
+    enc_alg: EncAlg::None,
+    ext_hdr_words: 0,
+    compat_flags: 0,
+    incompat_flags: INCOMPAT_CANONICAL_STRICT,
+  };
+  encode_frame(spec, &body)
+    .map_err(|err| DriverErr::Internal(format!("lease snapshot frame encode: {err}").into()))
 }
 
-/// Serializes explicit `(shard, entry)` pairs into a canonical compact variable-length snapshot
-/// image, rejecting snapshots whose entry count overflows `u32`.
+/// Serializes explicit `(shard, entry)` pairs into a canonical `AnyFrame v1` compact varint
+/// snapshot image, rejecting snapshots whose entry count overflows `u32`.
 pub fn try_encode_snapshot_entries(entry_li: &[(u64, ShardAuthEntry)]) -> DriverResult<Vec<u8>> {
   try_encode_snapshot_iter(entry_li.len(), entry_li.iter().copied())
 }
 
-/// Serializes the deterministic shard lease map into a canonical compact variable-length snapshot image.
+/// Serializes the deterministic shard lease map into a canonical `AnyFrame v1` compact varint snapshot image.
 pub fn try_encode_snapshot(map: &HashMap<u64, ShardAuthEntry>) -> DriverResult<Vec<u8>> {
   let mut entry_li: Vec<(u64, ShardAuthEntry)> = map.iter().map(|(&k, &v)| (k, v)).collect();
   entry_li.sort_unstable_by_key(|(k, _)| *k);
   try_encode_snapshot_entries(&entry_li)
 }
 
-/// Streams and validates every `(shard, entry)` pair from a compact variable-length snapshot image
-/// without building an intermediate map.
+/// Streams and validates every `(shard, entry)` pair from an `AnyFrame v1` compact varint snapshot
+/// image without building an intermediate map.
 pub fn decode_snapshot_each(
   raw: &[u8],
   mut on_entry: impl FnMut(u64, ShardAuthEntry) -> DriverResult<()>,
 ) -> DriverResult<usize> {
-  if raw.len() < SNAP_MAGIC.len() || raw[..4] != SNAP_MAGIC {
-    return Err(DriverErr::Internal("corrupt lease snapshot magic".into()));
+  let frame = decode_frame(
+    raw,
+    Some(SNAP_MAGIC),
+    INCOMPAT_CANONICAL_STRICT,
+    MAX_LEASE_SNAP_BYTES,
+  )
+  .map_err(|err| DriverErr::Internal(format!("corrupt lease snapshot frame: {err}").into()))?;
+  if frame.hdr.format_ver != SNAP_FORMAT_VER {
+    return Err(DriverErr::Internal("corrupt lease snapshot version".into()));
   }
-  let mut cursor = &raw[4..];
+  let mut cursor = frame.payload;
   let (count_u32, used) = decode_var_u32(cursor)
     .map_err(|_| DriverErr::Internal("corrupt lease snapshot length".into()))?;
   cursor = &cursor[used..];

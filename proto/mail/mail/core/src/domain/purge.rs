@@ -177,21 +177,22 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       let count = msg_li.len();
       let step: Result<usize> = async {
         for row in msg_li {
+          let entry = MailObjReclaimEntry {
+            kind: RECLAIM_KIND_PENDING_DELETE,
+            body_kind: RECLAIM_BODY_MAILBOX,
+            tenant_id: tid,
+            account_id: row.account_id,
+            message_id: row.message_id,
+            attachment_cnt: row.attachment_cnt,
+            part_idx_li: (0..row.attachment_cnt).collect(),
+            raw_pending: true,
+            created_ms: row.created_ms,
+            publish_token: 0,
+            lease_until_ms: 0,
+          };
           txn.put_raw_cond(
             reclaim_key(tenant_id, row.account_id, row.message_id),
-            icode::encode(&MailObjReclaimEntry {
-              kind: RECLAIM_KIND_PENDING_DELETE,
-              body_kind: RECLAIM_BODY_MAILBOX,
-              tenant_id: tid,
-              account_id: row.account_id,
-              message_id: row.message_id,
-              attachment_cnt: row.attachment_cnt,
-              part_idx_li: (0..row.attachment_cnt).collect(),
-              raw_pending: true,
-              created_ms: row.created_ms,
-              publish_token: 0,
-              lease_until_ms: 0,
-            }),
+            entry.encode()?,
             WriteCond::None,
           )?;
           let mkey = MessageRecordKey {
