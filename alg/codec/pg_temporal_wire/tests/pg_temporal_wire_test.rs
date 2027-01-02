@@ -409,6 +409,22 @@ fn interval_units_ms_us_signed_display_and_checked_overflow() -> Result<()> {
       micro: -361_800_500_000,
     }
   );
+  assert_eq!(
+    parse_interval("-2562047788:00:54.775808")?,
+    PgInterval {
+      month: 0,
+      day: 0,
+      micro: i64::MIN,
+    }
+  );
+  assert_eq!(
+    parse_interval("2562047788:00:54.775807")?,
+    PgInterval {
+      month: 0,
+      day: 0,
+      micro: i64::MAX,
+    }
+  );
 
   // Checked overflow must reject instead of saturating.
   for overflow in [
@@ -418,6 +434,12 @@ fn interval_units_ms_us_signed_display_and_checked_overflow() -> Result<()> {
     "3000000000 hours",
     "9223372036854775000 us 1000 us",
     "10000000000000000 ms",
+    "2562047788:00:54.775808",
+    "-2562047788:00:54.775809",
+    "3000000000:00:00",
+    "9223372036854775807:00:00",
+    "99999999999999999999:00:00",
+    "1 day 2562047788:00:54.775808",
   ] {
     assert_eq!(
       parse_interval(overflow),

@@ -370,6 +370,22 @@ fn interval_parse_handles_day_clock_exact_large_micros_and_rejects_sci_and_overf
         micro: -9_007_199_254_740_993,
       },
     ),
+    (
+      "-2562047788:00:54.775808",
+      SqlInterval {
+        month: 0,
+        day: 0,
+        micro: i64::MIN,
+      },
+    ),
+    (
+      "2562047788:00:54.775807",
+      SqlInterval {
+        month: 0,
+        day: 0,
+        micro: i64::MAX,
+      },
+    ),
   ] {
     let node_li = [ExprNode::Text(text), cast(0, SqlType::Interval)];
     assert_eq!(
@@ -401,6 +417,11 @@ fn interval_parse_handles_day_clock_exact_large_micros_and_rejects_sci_and_overf
     "1000000000 years",
     "9223372036854775808 us",
     "3000000000 hours",
+    "2562047788:00:54.775808",
+    "3000000000:00:00",
+    "9223372036854775807:00:00",
+    "99999999999999999999:00:00",
+    "1 2562047788:00:54.775808",
   ] {
     let node_li = [ExprNode::Text(overflow), cast(0, SqlType::Interval)];
     assert!(

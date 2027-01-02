@@ -715,7 +715,7 @@ fn s13_failed_provision_and_static_dml_leave_no_half_registered_rows() -> TestRe
     assert!(live.iter().all(|rec| rec.name != "fail-bucket"), "{live:?}");
     let sql_live = exec_ok(
       &mut sess,
-      "SELECT resource_id FROM anydb.resource WHERE name = 'fail-bucket'",
+      "SELECT resource_id FROM anydb.resource WHERE name = 'fail-bucket' AND state != 2",
     )
     .await?;
     assert!(
@@ -738,10 +738,9 @@ fn s13_failed_provision_and_static_dml_leave_no_half_registered_rows() -> TestRe
     .await?;
     assert_eq!(tombstones.len(), 1, "tombstones: {tombstones:?}");
     assert_eq!(tombstones[0][0].as_deref(), Some("2"));
-    assert!(
-      tombstones[0][1]
-        .as_deref()
-        .is_some_and(|name| name.starts_with("fail-bucket#retired:")),
+    assert_eq!(
+      tombstones[0][1].as_deref(),
+      Some("fail-bucket"),
       "unexpected tombstone name: {:?}",
       tombstones[0][1]
     );

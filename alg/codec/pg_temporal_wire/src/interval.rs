@@ -46,7 +46,7 @@ pub fn parse_interval(text: &str) -> Result<PgInterval> {
       if pending.is_some() {
         return Err(Error::InvalidInterval);
       }
-      let micro = parse_clock_parts(token, true).ok_or(Error::InvalidInterval)?;
+      let micro = parse_clock_parts(token, true)?;
       interval.micro = interval.micro.checked_add(micro).ok_or(Error::OutOfRange)?;
       saw_field = true;
       continue;

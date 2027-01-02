@@ -38,7 +38,7 @@ pub fn parse_date(text: &str) -> Result<PgDate> {
 /// Parses a PostgreSQL `time` literal (`00:00:00` through `24:00:00`) into
 /// microseconds since midnight, rounding fractional digits beyond six places.
 pub fn parse_time(text: &str) -> Result<i64> {
-  let micro = parse_clock_parts(text, false).ok_or(Error::InvalidTime)?;
+  let micro = parse_clock_parts(text, false)?;
   if !(0..=MICRO_PER_DAY).contains(&micro) {
     return Err(Error::InvalidTime);
   }
@@ -208,13 +208,18 @@ fn parse_local_timestamp_micro(body: &str, bc: bool, invalid_err: Error) -> Resu
   Ok(i128::from(day) * i128::from(MICRO_PER_DAY) + i128::from(time))
 }
 
-pub(crate) fn parse_clock_parts(text: &str, wide_hour: bool) -> Option<i64> {
+pub(crate) fn parse_clock_parts(text: &str, wide_hour: bool) -> Result<i64> {
+  let invalid = if wide_hour {
+    Error::InvalidInterval
+  } else {
+    Error::InvalidTime
+  };
   let text = text.trim_ascii();
   let (negative, body) = match text.strip_prefix('-') {
-    Some(_) if !wide_hour => return None,
+    Some(_) if !wide_hour => return Err(invalid),
     Some(rest) => (true, rest),
     None => match text.strip_prefix('+') {
-      Some(_) if !wide_hour => return None,
+      Some(_) if !wide_hour => return Err(invalid),
       Some(rest) => (false, rest),
       None => (false, text),
     },
@@ -222,15 +227,15 @@ pub(crate) fn parse_clock_parts(text: &str, wide_hour: bool) -> Option<i64> {
   let (clock, fraction) = match body.split_once('.') {
     Some((clock, fraction)) => {
       if !is_ascii_digit_run(fraction) {
-        return None;
+        return Err(invalid);
       }
       (clock, fraction)
     }
     None => (body, ""),
   };
   let mut part_iter = clock.split(':');
-  let hour_text = part_iter.next()?;
-  let minute_text = part_iter.next()?;
+  let hour_text = part_iter.next().ok_or(invalid)?;
+  let minute_text = part_iter.next().ok_or(invalid)?;
   let second_text = part_iter.next();
   if (!fraction.is_empty() && second_text.is_none())
     || part_iter.next().is_some()
@@ -238,47 +243,46 @@ pub(crate) fn parse_clock_parts(text: &str, wide_hour: bool) -> Option<i64> {
     || !is_ascii_digit_run(minute_text)
     || minute_text.len() > 2
   {
-    return None;
+    return Err(invalid);
   }
   if !wide_hour && hour_text.len() > 2 {
-    return None;
+    return Err(invalid);
   }
-  let hour: i64 = hour_text.parse().ok()?;
-  let minute: i64 = minute_text.parse().ok()?;
+  let minute: i64 = minute_text.parse().map_err(|_| invalid)?;
   let second: i64 = match second_text {
     Some(sec_str) => {
       if !is_ascii_digit_run(sec_str) || sec_str.len() > 2 {
-        return None;
+        return Err(invalid);
       }
-      sec_str.parse().ok()?
+      sec_str.parse().map_err(|_| invalid)?
     }
     None => 0,
   };
   // PostgreSQL allows leap second `:60` (`0..=60`).
   if !(0..60).contains(&minute) || !(0..=60).contains(&second) {
-    return None;
+    return Err(invalid);
   }
   let (fraction_micro, carry) = parse_fraction(fraction);
   if !wide_hour {
+    let hour: i64 = hour_text.parse().map_err(|_| invalid)?;
     if hour > 24 {
-      return None;
+      return Err(invalid);
     }
     if hour == 24 && (minute != 0 || second != 0 || fraction_micro != 0 || carry) {
-      return None;
+      return Err(invalid);
     }
   }
-  let carry_us = if carry { MICRO_PER_SEC } else { 0 };
-  let total = hour
-    .checked_mul(3_600_000_000)?
-    .checked_add(minute.checked_mul(60_000_000)?)?
-    .checked_add(second.checked_mul(1_000_000)?)?
-    .checked_add(fraction_micro)?
-    .checked_add(carry_us)?;
-  if negative {
-    total.checked_neg()
-  } else {
-    Some(total)
-  }
+  let hour: i128 = hour_text.parse().map_err(|_| Error::OutOfRange)?;
+  let carry_us = if carry { i128::from(MICRO_PER_SEC) } else { 0 };
+  let mag = hour
+    .checked_mul(3_600_000_000)
+    .and_then(|us| us.checked_add(i128::from(minute) * 60_000_000))
+    .and_then(|us| us.checked_add(i128::from(second) * 1_000_000))
+    .and_then(|us| us.checked_add(i128::from(fraction_micro)))
+    .and_then(|us| us.checked_add(carry_us))
+    .ok_or(Error::OutOfRange)?;
+  let signed = if negative { -mag } else { mag };
+  i64::try_from(signed).map_err(|_| Error::OutOfRange)
 }
 
 /// Parses fractional-second ASCII digits into microseconds, rounding half-up at
