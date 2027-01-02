@@ -41,11 +41,9 @@ use crate::{
 };
 
 #[derive(Clone, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub(super) struct WireTopoLog {
   pub(super) req_id: u64,
   pub(super) cmd: WireTopoCmd,
-  #[icode(default)]
   pub(super) req_incarnation: u64,
 }
 

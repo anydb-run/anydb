@@ -82,57 +82,34 @@ enum Cmd {
   },
 }
 
-#[derive(icode::Encode)]
-#[icode(default)]
-struct OriginalLog {
+#[derive(icode::Encode, icode::Decode)]
+struct LegacyTwoFieldLog {
   req_id: u64,
   cmd: Cmd,
 }
 
-#[derive(icode::Encode)]
-#[icode(default)]
-struct LeaseLog {
-  req_id: u64,
-  cmd: Cmd,
-  check_lease: bool,
-}
-
-#[derive(Default, icode::Encode, icode::Decode)]
-#[icode(default)]
+#[derive(icode::Encode, icode::Decode)]
 struct CurrentLog {
   req_id: u64,
   cmd: Cmd,
-  check_lease: bool,
-  check_member: bool,
+  req_incarnation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layout {
-  Original,
-  Lease,
   Current,
 }
 
 impl Layout {
   async fn commit(self, driver: &mut Driver, cmd: Cmd) {
     let req_id = driver.next_commit_slot().0 + 1;
-    let payload = match self {
-      Self::Original => icode::encode(&OriginalLog { req_id, cmd }),
-      Self::Lease => icode::encode(&LeaseLog {
-        req_id,
-        cmd,
-        check_lease: true,
-      }),
-      Self::Current => icode::encode(&CurrentLog {
-        req_id,
-        cmd,
-        check_lease: true,
-        check_member: true,
-      }),
-    };
+    let payload = icode::encode(&CurrentLog {
+      req_id,
+      cmd,
+      req_incarnation: 0,
+    });
     let log: CurrentLog = icode::decode(&payload).unwrap();
-    assert_eq!(log.check_lease, self != Self::Original);
-    assert_eq!(log.check_member, self == Self::Current);
+    assert_eq!(log.req_id, req_id);
     commit(driver, TAG_TOPO, payload).await;
   }
 }
@@ -377,18 +354,16 @@ async fn replay(layout: Layout, published: bool, cmd: Cmd) -> (TopoSnapshot, Top
 #[test]
 fn if232_old_grant_replay_preserves_lease_and_membership_rules() {
   Runtime::new().unwrap().block_on(Box::pin(async {
-    for layout in [Layout::Original, Layout::Lease, Layout::Current] {
-      for published in [false, true] {
-        let cmd = Cmd::UpsertGrant {
-          shard: 0,
-          owner: 11,
-          epoch: 1,
-        };
-        let (before, after) = replay(layout, published, cmd).await;
-        assert_eq!(before.member_li[0].state, MemberState::Draining);
-        assert!(before.shard_override_li.is_empty());
-        assert_eq!(after, before, "{layout:?}, published={published}");
-      }
+    for published in [false, true] {
+      let cmd = Cmd::UpsertGrant {
+        shard: 0,
+        owner: 11,
+        epoch: 1,
+      };
+      let (before, after) = replay(Layout::Current, published, cmd).await;
+      assert_eq!(before.member_li[0].state, MemberState::Draining);
+      assert!(before.shard_override_li.is_empty());
+      assert_eq!(after, before, "published={published}");
     }
   }));
 }
@@ -396,26 +371,79 @@ fn if232_old_grant_replay_preserves_lease_and_membership_rules() {
 #[test]
 fn if149_duplicate_announcement_replays_rejected_state_only() {
   Runtime::new().unwrap().block_on(Box::pin(async {
-    for layout in [Layout::Original, Layout::Lease, Layout::Current] {
-      let grant = WireShardGrant {
-        shard_id: 0,
-        owner: 11,
-        epoch: 1,
-      };
-      let cmd = Cmd::Announce {
+    let grant = WireShardGrant {
+      shard_id: 0,
+      owner: 11,
+      epoch: 1,
+    };
+    let cmd = Cmd::Announce {
+      id: 11,
+      incarnation: 1,
+      locality: loc_w(),
+      endpoint_li: ep_wire(ENDPOINT),
+      roles: NodeRoleMask::DATA.raw(),
+      ready_roles: NodeRoleMask::DATA.raw(),
+      active: true,
+      now_ms: 3,
+      grant_li: vec![grant, grant],
+    };
+    let (before, after) = replay(Layout::Current, true, cmd).await;
+    assert_eq!(before.member_li[0].state, MemberState::Joining);
+    assert_eq!(after, before);
+  }));
+}
+
+#[test]
+fn cs1_44_legacy_two_field_topo_wal_fails_closed_without_default_zero_fill() {
+  Runtime::new().unwrap().block_on(Box::pin(async {
+    let dir = witness_test_dir("legacy-wal-strict");
+    let mut driver = open(&dir).await;
+    let payload = icode::encode(&LegacyTwoFieldLog {
+      req_id: 1,
+      cmd: Cmd::AllocInc {
         id: 11,
-        incarnation: 1,
         locality: loc_w(),
         endpoint_li: ep_wire(ENDPOINT),
         roles: NodeRoleMask::DATA.raw(),
         ready_roles: NodeRoleMask::DATA.raw(),
         active: true,
-        now_ms: 3,
-        grant_li: vec![grant, grant],
-      };
-      let (before, after) = replay(layout, true, cmd).await;
-      assert_eq!(before.member_li[0].state, MemberState::Joining);
-      assert_eq!(after, before, "{layout:?}");
-    }
+        now_ms: 2,
+      },
+    });
+    commit(&mut driver, TAG_TOPO, payload).await;
+    drop(driver);
+
+    let peer = free_peer_block_3();
+    let (cfg, roles) = mk_witness_cfg(&dir, peer);
+    let stop = Shutdown::new();
+    let relay = WitnessRelayMesh::new(1);
+    let handle = boot_node_witness_with_relay_and_cluster_identity(
+      &cfg,
+      roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(relay.clone()),
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (reply, rx) = mpmc::one_async();
+    relay
+      .ctrl_tx()
+      .send(WitnessCtrlCmd::Status { reply })
+      .await
+      .unwrap();
+    let status = timeout(TIMEOUT, rx.recv()).await.unwrap().unwrap().unwrap();
+    assert!(
+      status.fenced,
+      "legacy 2-field topo WAL entry must fail closed"
+    );
+    stop.trigger();
+    let _ = timeout(TIMEOUT, handle).await.expect("witness shutdown");
+    fs::remove_dir_all(dir).unwrap();
   }));
 }

@@ -29,13 +29,14 @@ use hio_rpc::RpcClient;
 use super::CONNECT_TIMEOUT;
 use super::SeedConnCache;
 #[cfg(feature = "quic-mtls")]
+use crate::server::node::resolve_net_class;
+#[cfg(feature = "quic-mtls")]
 use crate::server::node::rpc_to_spi_net_class;
 #[cfg(feature = "quic-mtls")]
 use crate::server::peer_mtls::{DEFAULT_PEER_ALPN, PeerClientEndpoint, PeerTransportCfg};
 use crate::{
   config::ensure_plain_peer_mtls_disabled,
   error::{Error, Result},
-  server::node::resolve_net_class,
 };
 
 #[cfg(feature = "quic-mtls")]

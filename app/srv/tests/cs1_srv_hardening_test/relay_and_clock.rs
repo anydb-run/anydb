@@ -161,7 +161,7 @@ fn cs1_28_create_dir_all_propagates_err_and_shutdown_drains_inflight_ctrl_and_re
     stop.trigger();
     let join_res = timeout(Duration::from_secs(3), handle).await?;
     assert!(
-      join_res.is_ok(),
+      matches!(join_res, Ok(Ok(()))),
       "witness shutdown returned err: {join_res:?}"
     );
     assert!(

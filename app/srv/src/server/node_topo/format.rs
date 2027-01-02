@@ -150,7 +150,6 @@ pub struct WireTopoSnapshotBlob {
   #[icode(default)]
   pub retired_li: Vec<(u64, u64, u64)>,
   /// Optional coordinated cluster drain batch snapshot.
-  #[icode(default)]
   pub drain: Option<WireDrainBatchSnapshot>,
 }
 

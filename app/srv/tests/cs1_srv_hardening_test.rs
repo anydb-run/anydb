@@ -1,6 +1,18 @@
 //! Regression and hardening integration tests covering `CS1_04`, `CS1_28`, `CS1_29`, `CS1_30`, `CS1_31`, `CS1_44`, and `PF2_13`.
 
-#![cfg(feature = "role-consensus")]
+#![cfg(all(
+  feature = "role-consensus",
+  any(
+    feature = "role-kv",
+    feature = "role-sql",
+    feature = "role-s3",
+    feature = "role-compact",
+    feature = "role-cron",
+    feature = "role-worker",
+    feature = "dns",
+    feature = "mail_send"
+  )
+))]
 
 use core::{cell::Cell, error::Error, mem::take, time::Duration};
 use std::{
@@ -357,6 +369,7 @@ fn cs1_44_timing_clamps_snapshot_single_format_and_pf2_13_witness_status_contrac
 
     let dir_fast = TempDir::new("cs1_44_hb2")?;
     let w_base = free_peer_block()?;
+    let w_addr_fast = peer_offset(w_base, 2);
     let (cfg_fast, roles_fast) = witness_cfg(dir_fast.path(), w_base, Some(8), Some(2))?;
     let stop_fast = Shutdown::new();
     let relay_fast = WitnessRelayMesh::new(1);
@@ -373,17 +386,46 @@ fn cs1_44_timing_clamps_snapshot_single_format_and_pf2_13_witness_status_contrac
     )
     .await?
     .ok_or("missing fast witness handle")?;
+    let st_init = query_witness_status(&relay_fast).await?;
+    let val_init = sonic_rs::from_slice::<sonic_rs::Value>(&sonic_rs::to_vec(&st_init)?)?;
+    assert!(val_init["committed_slot"].is_null());
+
+    // Commit one topo entry so PF2_13 status exposes a non-null committed_slot alongside all other fields.
+    let ep_fast = loopback_ep(9)?;
+    let conn_fast = ep_fast.connect(w_addr_fast).await?;
+    let rpc_fast = RpcClient::new(conn_fast.clone());
+    let committed_fast: WireSyncResp = rpc_fast
+      .unary_with_opts(
+        SVC_TOPO,
+        M_TOPO_LIFECYCLE,
+        &WireLifecycleReq::SetShardCount { shard_count: 8 },
+        CallOpts::default().with_timeout(TIMEOUT),
+      )
+      .await?;
+    assert!(matches!(
+      committed_fast,
+      WireSyncResp::Snapshot { shard_count: 8, .. }
+    ));
+
     let st = query_witness_status(&relay_fast).await?;
     let json_bytes = sonic_rs::to_vec(&st)?;
     let val = sonic_rs::from_slice::<sonic_rs::Value>(&json_bytes)?;
     assert_eq!(val["self_id"].as_u64(), Some(1));
-    assert!(val["local_addr"].as_str().is_some_and(|s| !s.is_empty()));
+    let local_addr = val["local_addr"].as_str().ok_or("missing local_addr")?;
+    assert!(!local_addr.is_empty());
+    assert!(
+      val["local_addr_li"]
+        .as_array()
+        .is_some_and(|li| !li.is_empty() && li.iter().any(|v| v.as_str() == Some(local_addr)))
+    );
     assert!(val["member_li"].as_array().is_some());
     assert!(val["comm_peer_li"].as_array().is_some());
     assert_eq!(val["fenced"].as_bool(), Some(false));
+    assert!(val["committed_slot"].as_u64().is_some());
     assert!(val["term"].as_u64().is_some_and(|t| t >= 1));
     assert!(val["member_epoch"].as_u64().is_some_and(|e| e >= 1));
 
+    conn_fast.close().await;
     stop_fast.trigger();
     let _ = timeout(TIMEOUT, handle_fast).await?;
 

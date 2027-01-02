@@ -30,6 +30,8 @@ use anydb_kv_compact_worker::{GcLoopCfg, LoopCfg, WorkerLoopEvent, run_worker_an
 use anydb_net::Shutdown;
 #[cfg(feature = "role-compact")]
 use anydb_runtime_meta::compact_staging_dir;
+#[cfg(any(feature = "quic-mtls", feature = "role-obj"))]
+use anydb_runtime_meta::infer_net_class;
 #[cfg(feature = "role-s3")]
 use anydb_s3_gateway::{S3Gateway, S3GatewayCfg};
 #[cfg(feature = "role-cron")]
