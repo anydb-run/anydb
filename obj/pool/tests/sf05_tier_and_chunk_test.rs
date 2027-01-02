@@ -6,9 +6,9 @@ use std::{cell::Cell, rc::Rc};
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_pool::{
-  ClusterCfg, DriveSpec, ErasureSetCfg, MAX_INLINE_ITEM_BYTES, MAX_PACKED_ITEM_BYTES,
-  MIN_PACKED_ITEM_BYTES, ObjStorageTier, PoolCfg, PoolCluster, PoolErr, chunk_limit_for_profile,
-  classify_obj_tier,
+  ClusterCfg, DriveSpec, ErasureSetCfg, ExtentKeyCodec, MAX_INLINE_ITEM_BYTES,
+  MAX_PACKED_ITEM_BYTES, MIN_PACKED_ITEM_BYTES, ObjStorageTier, PoolCfg, PoolCluster, PoolErr,
+  chunk_limit_for_profile, classify_obj_tier,
 };
 use anydb_spi_obj::{
   CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
@@ -17,6 +17,7 @@ use anydb_spi_obj::{
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use crc32c_simd::crc32c;
 use ec_stripe::EcProfile;
+use ihash::hash64;
 
 #[derive(Clone)]
 struct FaultDrive {
@@ -231,10 +232,13 @@ async fn sf05_tiered_inline_and_1kib_ec_amplification_with_degraded_tail_range()
     6
   );
   let mut ec_phys = 0_usize;
+  let small_hash = hash64(b"sf05/ec-1k");
   for d in &drives {
     let page = d.list_page(&ListPageReq::prefix("", 1024)).await.unwrap();
     for item in page.item_li {
-      if item.key.as_str().contains("sf05/ec-1k") {
+      if ExtentKeyCodec::decode_shard_key(item.key.as_str())
+        .is_some_and(|(ext, ..)| ext.obj_hash == small_hash)
+      {
         ec_phys += d.get(&item.key).await.unwrap().data.len();
       }
     }
@@ -268,18 +272,14 @@ async fn sf05_tiered_inline_and_1kib_ec_amplification_with_degraded_tail_range()
   let entry_key = ObjKey::parse("sys/pool/obj/sf05/ec-1k").unwrap();
   let mut entry_bytes = meta.get(&entry_key).await.unwrap().data;
   assert_eq!(entry_bytes[6], 1, "expected POOL_ALG_EC_SIMD = 1");
-  assert_eq!(
-    &entry_bytes[7..11],
-    &[0, 0, 0, 0],
-    "expected incompat_flags = 0"
-  );
-  assert_eq!(entry_bytes[11], 0, "expected stripe_flags = 0 in Phase 1");
-  entry_bytes[11] = 0x01; // ENCRYPTED bit
-  let head_crc = crc32c(&entry_bytes[..69]);
-  entry_bytes[69..73].copy_from_slice(&head_crc.to_le_bytes());
-  let entry_body_len = entry_bytes.len() - 4;
-  let entry_crc = crc32c(&entry_bytes[..entry_body_len]);
-  entry_bytes[entry_body_len..].copy_from_slice(&entry_crc.to_le_bytes());
+  assert_eq!(&entry_bytes[10..12], &[0, 0], "expected incompat_flags = 0");
+  assert_eq!(entry_bytes[12], 0, "expected stripe_flags = 0 in Phase 1");
+  entry_bytes[12] = 0x01; // ENCRYPTED bit
+  let body_len = u32::from_le_bytes(entry_bytes[88..92].try_into().unwrap()) as usize;
+  let body_crc = crc32c(&entry_bytes[112..112 + body_len]);
+  entry_bytes[92..96].copy_from_slice(&body_crc.to_le_bytes());
+  let head_crc = crc32c(&entry_bytes[..108]);
+  entry_bytes[108..112].copy_from_slice(&head_crc.to_le_bytes());
   meta
     .put(&entry_key, &entry_bytes, PutCond::overwrite())
     .await
@@ -292,16 +292,11 @@ async fn sf05_tiered_inline_and_1kib_ec_amplification_with_degraded_tail_range()
 
   let topo_key = ObjKey::parse("sys/pool/topo/head").unwrap();
   let mut topo_bytes = meta.get(&topo_key).await.unwrap().data;
-  assert_eq!(topo_bytes[6], 1, "expected POOL_ALG_EC_SIMD = 1");
-  assert_eq!(
-    &topo_bytes[7..11],
-    &[0, 0, 0, 0],
-    "expected incompat_flags = 0"
-  );
-  topo_bytes[7] = 0x01;
-  let body_len = topo_bytes.len() - 4;
-  let new_crc = crc32c(&topo_bytes[..body_len]);
-  topo_bytes[body_len..].copy_from_slice(&new_crc.to_le_bytes());
+  assert_eq!(topo_bytes[24], 1, "expected POOL_ALG_EC_SIMD = 1");
+  assert_eq!(&topo_bytes[10..12], &[0, 0], "expected incompat_flags = 0");
+  topo_bytes[10] = 0x01;
+  let hdr_crc = crc32c(&topo_bytes[..20]);
+  topo_bytes[20..24].copy_from_slice(&hdr_crc.to_le_bytes());
   meta
     .put(&topo_key, &topo_bytes, PutCond::overwrite())
     .await

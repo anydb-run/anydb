@@ -15,12 +15,12 @@ use hio_mock::MockDriver;
 use hio_trait::DriverCfg;
 
 const _: () = {
-  assert!(REGION_HDR_LEN == 32);
+  assert!(REGION_HDR_LEN == 96);
   assert!(BATCH_HDR_LEN == 36);
   assert!(BATCH_TAIL_LEN == 20);
   assert!(ENTRY_HDR_LEN <= 24);
   assert!(ENTRY_HDR_LEN == 24);
-  assert!(REGION_VER == 3);
+  assert!(REGION_VER == 4);
   assert!(BATCH_VER == 3);
   assert!(ENTRY_VER == 3);
 };
@@ -92,7 +92,7 @@ fn df1_16_header_contracts_and_bitflip_rejection() {
     let key_off = entry_off + ENTRY_HDR_LEN;
     let val_off = key_off + key.len();
     for (label, off) in [
-      ("region_epoch", 12_usize),
+      ("region_epoch", 16_usize),
       ("region_crc", REGION_HDR_LEN - 1),
     ] {
       let mut mutated = clean.clone();
@@ -191,9 +191,9 @@ fn df1_16_epoch_exceeds_u32_max_rotates_and_recovers() {
     let mut sector = read_raw(&driver, &r0).await;
     assert_eq!(&sector[..4], &REGION_MAGIC);
     let boundary_epoch = u64::from(u32::MAX);
-    sector[12..20].copy_from_slice(&boundary_epoch.to_le_bytes());
+    sector[16..24].copy_from_slice(&boundary_epoch.to_le_bytes());
     let crc = crc32c(&sector[..REGION_HDR_LEN - 4]);
-    sector[28..32].copy_from_slice(&crc.to_le_bytes());
+    sector[REGION_HDR_LEN - 4..REGION_HDR_LEN].copy_from_slice(&crc.to_le_bytes());
     write_raw(&driver, &r0, sector).await;
 
     let cache = RegionCache::open(
@@ -238,7 +238,7 @@ fn df1_16_epoch_exceeds_u32_max_rotates_and_recovers() {
 
     // Verify region_0000 disk superblock recorded epoch = u32::MAX + 2.
     let r0_after = read_raw(&driver, &r0).await;
-    let persisted_epoch = u64::from_le_bytes(r0_after[12..20].try_into().expect("epoch slice"));
+    let persisted_epoch = u64::from_le_bytes(r0_after[16..24].try_into().expect("epoch slice"));
     assert_eq!(persisted_epoch, boundary_epoch + 2);
 
     // Reopen strictly and confirm full 64-bit epoch slots recover intact.

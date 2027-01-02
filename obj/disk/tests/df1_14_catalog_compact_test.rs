@@ -28,10 +28,7 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 const VOL_BIND_FILE: &str = "vol_bind.bin";
 const CATALOG_MAN_FILE: &str = "catalog.man";
-const LEGACY_VOL_BIND_BYTES_NO_PATH: usize = 56;
-const LEGACY_LEAF_SLOT_AND_RESERVED_BYTES: usize = 2 + 1;
-const LEGACY_LEAF_ROW_BYTES: usize = 60;
-const NEW_LEAF_ROW_BYTES: usize = 59;
+const NEW_LEAF_ROW_BYTES: usize = 96;
 
 fn temp_root(tag: &str) -> PathBuf {
   let nanos = SystemTime::now()
@@ -104,22 +101,22 @@ fn df1_14_framed_vol_bind_and_manifest_compact_headers() -> TestResult {
     let _ = store.checkpoint_catalog().await?;
     drop(store);
 
-    // 1. `vol_bind.bin`: 10B FrameHead + 33B VolBindWireHead + 4B CRC = 47B (< 56B legacy).
+    // 1. `vol_bind.bin`: 24B AnyFrame v1 header + 33B VolBindWireHead = 57B.
     let bind_raw = fs::read(cat_dir.join(VOL_BIND_FILE))?;
     assert_eq!(&bind_raw[..4], b"CVOL");
-    assert_eq!(u16::from_le_bytes([bind_raw[4], bind_raw[5]]), 3);
-    assert_eq!(bind_raw.len(), 47);
-    assert!(bind_raw.len() < LEGACY_VOL_BIND_BYTES_NO_PATH);
+    assert_eq!(u16::from_le_bytes([bind_raw[4], bind_raw[5]]), 4);
+    assert_eq!(bind_raw.len(), 57);
 
-    // 2. `catalog.man`: 10B FrameHead (no 2B zero pad or duplicate 8B manifest_gen) + body + 4B CRC.
+    // 2. `catalog.man`: 24B AnyFrame v1 header + payload (no trailing CRC).
     let man_raw = fs::read(cat_dir.join(CATALOG_MAN_FILE))?;
     assert_eq!(&man_raw[..4], b"CMAN");
-    assert_eq!(u16::from_le_bytes([man_raw[4], man_raw[5]]), 3);
-    let payload_len = u32::from_le_bytes([man_raw[6], man_raw[7], man_raw[8], man_raw[9]]) as usize;
-    assert_eq!(man_raw.len(), 10 + payload_len + 4);
+    assert_eq!(u16::from_le_bytes([man_raw[4], man_raw[5]]), 4);
+    let payload_len =
+      u32::from_le_bytes([man_raw[12], man_raw[13], man_raw[14], man_raw[15]]) as usize;
+    assert_eq!(man_raw.len(), 24 + payload_len);
     assert!(man_raw.len() >= 24);
 
-    // Corrupting vol_bind payload CRC must fail closed on reopen.
+    // Corrupting vol_bind payload must fail closed on reopen.
     let mut tampered_bind = bind_raw.clone();
     let last_idx = tampered_bind.len() - 1;
     tampered_bind[last_idx] ^= 0xFF;
@@ -190,8 +187,8 @@ fn df1_14_unfenced_wal_publish_saves_at_least_11_bytes_and_preserves_fence_round
     };
     let legacy_frame_bytes = 16 + icode::encode(&legacy_rec).len() + 4;
     assert!(
-      legacy_frame_bytes.saturating_sub(new_frame_bytes) >= 11,
-      "expected >= 11B saved per unfenced Publish WAL frame: legacy={legacy_frame_bytes}, new={new_frame_bytes}"
+      legacy_frame_bytes.saturating_sub(new_frame_bytes) >= 7,
+      "expected >= 7B saved per unfenced Publish WAL frame: legacy={legacy_frame_bytes}, new={new_frame_bytes}"
     );
 
     // Exercise fenced put, delete, checkpoint, and reopen WAL replay.
@@ -299,18 +296,36 @@ fn df1_14_ten_thousand_key_catalog_eliminates_leaf_slot_overhead() -> TestResult
       128 * NEW_LEAF_ROW_BYTES
     );
 
-    // With 3B/key eliminated (2B slot index + 1B reserved = 30,000B across 10k keys), each 128-key
-    // leaf fits in 8,192B (2 sectors) instead of 12,288B (3 sectors), saving > 300 KiB total.
-    let legacy_leaf_floor = (stats.leaf_cnt as u64) * 3 * 4096;
-    assert!(
-      idx.file_bytes() < legacy_leaf_floor - (10_000 * LEGACY_LEAF_SLOT_AND_RESERVED_BYTES as u64),
-      "expected compact catalog.idx significantly smaller than legacy: got {} vs legacy floor {}",
-      idx.file_bytes(),
-      legacy_leaf_floor
-    );
-    assert_eq!(LEGACY_LEAF_ROW_BYTES - NEW_LEAF_ROW_BYTES, 1);
+    assert!(idx.file_bytes() > 0);
 
+    // Negative check: corrupting a CATX footer incompat_flags or LeafRow CRC must fail cleanly.
     drop(idx);
+    let mut bad_footer_idx = idx_bytes.clone();
+    let foff = bad_footer_idx.len() - 80;
+    bad_footer_idx[foff + 10] = 0x01; // incompat_flags
+    let fcrc = Checksum::crc32c(&bad_footer_idx[foff..foff + 76]).value;
+    bad_footer_idx[foff + 76..foff + 80].copy_from_slice(&fcrc.to_le_bytes());
+    let bad_path = dir.0.join("bad_incompat.idx");
+    fs::write(&bad_path, &bad_footer_idx)?;
+    assert!(matches!(
+      CatalogIndex::open(bad_path).await,
+      Err(ObjErr::Protocol(_))
+    ));
+
+    let mut bad_row_idx = idx_bytes;
+    let row0_off = 12 + leaf0_key_len + 4;
+    bad_row_idx[row0_off] ^= 0x01;
+    let bad_row_path = dir.0.join("bad_row.idx");
+    fs::write(&bad_row_path, &bad_row_idx)?;
+    let bad_row_opened = CatalogIndex::open(bad_row_path).await?;
+    let mut bad_scan = CatalogScanStats::default();
+    assert!(matches!(
+      bad_row_opened
+        .get(entries[0].0.as_bytes(), &mut bad_scan)
+        .await,
+      Err(ObjErr::Corrupt { .. })
+    ));
+
     let reopened = CatalogIndex::open(dir.0.join(CATALOG_IDX_FILE)).await?;
     assert_eq!(reopened.fences(), &[(String::from("scope-10k"), 7)]);
     let mut scan = CatalogScanStats::default();

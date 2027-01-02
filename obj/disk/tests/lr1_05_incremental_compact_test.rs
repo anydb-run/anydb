@@ -20,9 +20,7 @@ use anydb_mock_obj::MemVolStore;
 use anydb_obj_disk::{
   CATALOG_DIR, DiskCfg, DiskObjStore, SyncPolicy, seg_proto::SUPERBLOCK_GUARD_SIZE,
 };
-use anydb_spi_obj::{
-  Checksum, ChecksumAlg, DeleteCond, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond,
-};
+use anydb_spi_obj::{ChecksumAlg, DeleteCond, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond};
 use hio::{Runtime, spawn_local, time::sleep, yield_now};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -32,8 +30,6 @@ const SEG_SNAP_1_FILE: &str = "seg_table.snap.000001";
 const SEG_LOG_1_FILE: &str = "seg_table.log.000001";
 const SEG_SNAP_REC_LEN: usize = 29;
 const SEG_LOG_REC_LEN: usize = 33;
-const FRAME_HEAD_LEN: usize = 10;
-const FRAME_CRC_LEN: usize = 4;
 
 fn temp_root(tag: &str) -> PathBuf {
   let nanos = SystemTime::now()
@@ -80,30 +76,22 @@ fn count_lsm_segments(dir: &Path) -> Result<usize, Box<dyn Error>> {
 
 fn append_free_segs_to_snap(snap_path: &Path, start_id: u32, count: u32) -> TestResult {
   let raw = fs::read(snap_path)?;
-  if raw.len() < FRAME_HEAD_LEN + FRAME_CRC_LEN {
-    return Err("seg_table snapshot too short".into());
-  }
-  let payload_len = u32::from_le_bytes([raw[6], raw[7], raw[8], raw[9]]) as usize;
-  let existing = &raw[FRAME_HEAD_LEN..FRAME_HEAD_LEN + payload_len];
+  let frame = anyframe::decode_frame(&raw, Some(*b"SEGS"), 0, 64 * 1024 * 1024)?;
+  let existing = frame.payload;
   assert_eq!(existing.len() % SEG_SNAP_REC_LEN, 0);
 
   let extra_bytes = (count as usize) * SEG_SNAP_REC_LEN;
-  let new_payload_len = existing.len() + extra_bytes;
-  let mut out = Vec::with_capacity(FRAME_HEAD_LEN + new_payload_len + FRAME_CRC_LEN);
-  out.extend_from_slice(b"SEGS");
-  out.extend_from_slice(&1_u16.to_le_bytes());
-  out.extend_from_slice(&(new_payload_len as u32).to_le_bytes());
-  out.extend_from_slice(existing);
+  let mut payload = Vec::with_capacity(existing.len() + extra_bytes);
+  payload.extend_from_slice(existing);
   for i in 0..count {
     let seg_id = start_id + i;
-    out.extend_from_slice(&seg_id.to_le_bytes());
-    out.push(0_u8); // SegLifecycleState::Free
-    out.extend_from_slice(&1_u64.to_le_bytes()); // seg_gen
-    out.extend_from_slice(&0_u64.to_le_bytes()); // live_bytes
-    out.extend_from_slice(&0_u64.to_le_bytes()); // live_count
+    payload.extend_from_slice(&seg_id.to_le_bytes());
+    payload.push(0_u8); // SegLifecycleState::Free
+    payload.extend_from_slice(&1_u64.to_le_bytes()); // seg_gen
+    payload.extend_from_slice(&0_u64.to_le_bytes()); // live_bytes
+    payload.extend_from_slice(&0_u64.to_le_bytes()); // live_count
   }
-  let crc = Checksum::crc32c(&out).value;
-  out.extend_from_slice(&crc.to_le_bytes());
+  let out = anyframe::encode_frame(anyframe::FrameSpec::raw(*b"SEGS", 2), &payload)?;
   fs::write(snap_path, out)?;
   Ok(())
 }

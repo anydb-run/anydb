@@ -225,7 +225,7 @@ async fn read_index_tail(
   let fences = if flen == 0 {
     Vec::new()
   } else {
-    icode::decode(&raw[..flen]).map_err(|_| ObjErr::Corrupt {
+    icode::decode_exact(&raw[..flen]).map_err(|_| ObjErr::Corrupt {
       expected: footer.fence_len,
       actual: 0,
     })?

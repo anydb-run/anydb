@@ -5,7 +5,7 @@
 use std::{cell::Cell, rc::Rc};
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster};
+use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, ExtentKeyCodec, PoolCfg, PoolCluster};
 use anydb_spi_obj::{
   DEFAULT_CHUNK_BYTE, DeleteCond, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjData, ObjKey,
   ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq, StreamPutInit,
@@ -13,6 +13,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use ec_stripe::EcProfile;
+use ihash::hash64;
 
 #[derive(Clone, Default)]
 struct ThresholdDrive {
@@ -128,12 +129,15 @@ async fn make_cluster(
 }
 
 async fn shard_meta(drive: &ThresholdDrive, pack_key: &ObjKey) -> ObjMeta {
-  let marker = format!("o/{}/", pack_key.as_str());
+  let target_hash = hash64(pack_key.as_str().as_bytes());
   let page = drive.list_page(&ListPageReq::prefix("", 8)).await.unwrap();
   let item = page
     .item_li
     .iter()
-    .find(|item| item.key.as_str().contains(marker.as_str()))
+    .find(|item| {
+      ExtentKeyCodec::decode_shard_key(item.key.as_str())
+        .is_some_and(|(ext, chunk_idx, _)| ext.obj_hash == target_hash && chunk_idx == 0)
+    })
     .expect("packed shard object must exist");
   drive.head(&item.key).await.unwrap()
 }

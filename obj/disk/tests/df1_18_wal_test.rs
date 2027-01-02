@@ -19,8 +19,8 @@ use hio::Runtime;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-const WAL_HEAD_LEN: usize = 16;
-const WAL_TAIL_CRC_LEN: usize = 4;
+const WAL_HEAD_LEN: usize = 24;
+const WAL_TAIL_CRC_LEN: usize = 0;
 const WAL_MAX_FRAME: usize = 16 * 1024 * 1024;
 
 fn temp_root(tag: &str) -> PathBuf {
@@ -48,7 +48,7 @@ fn wal_frame_offsets(wal: &[u8]) -> Result<Vec<usize>, Box<dyn Error>> {
     if &wal[pos..pos + 4] != b"CWAL" {
       return Err("unexpected WAL frame magic while indexing test WAL".into());
     }
-    let len_bytes: [u8; 4] = wal[pos + 8..pos + 12].try_into()?;
+    let len_bytes: [u8; 4] = wal[pos + 12..pos + 16].try_into()?;
     let payload_len = u32::from_le_bytes(len_bytes) as usize;
     let total = WAL_HEAD_LEN + payload_len + WAL_TAIL_CRC_LEN;
     if pos + total > wal.len() {
@@ -92,7 +92,7 @@ fn df1_18_mid_stream_len_bitflip_rejects_corrupt_without_truncating_tail() -> Te
     // Flip a single bit in the 10th Publish frame's `len` field so `len` exceeds `orig_wal.len()`
     // while staying below `MAX_WAL_FRAME` (16 MiB), leaving `hdr_crc32c` stale.
     let f10_off = frame_offs[10];
-    let orig_len_bytes: [u8; 4] = orig_wal[f10_off + 8..f10_off + 12].try_into()?;
+    let orig_len_bytes: [u8; 4] = orig_wal[f10_off + 12..f10_off + 16].try_into()?;
     let mutated_len = u32::from_le_bytes(orig_len_bytes) ^ (1_u32 << 20);
     assert!(
       (mutated_len as usize) > orig_wal.len() && (mutated_len as usize) <= WAL_MAX_FRAME,
@@ -100,7 +100,7 @@ fn df1_18_mid_stream_len_bitflip_rejects_corrupt_without_truncating_tail() -> Te
     );
 
     let mut bad_wal = orig_wal;
-    bad_wal[f10_off + 8..f10_off + 12].copy_from_slice(&mutated_len.to_le_bytes());
+    bad_wal[f10_off + 12..f10_off + 16].copy_from_slice(&mutated_len.to_le_bytes());
     fs::write(&wal_path, &bad_wal)?;
 
     // Reopen invokes `read_wal_tail_streaming(..., repair_torn_tail = true)`.
@@ -192,10 +192,10 @@ fn df1_18_eof_corrupt_header_prefix_never_truncates() -> TestResult {
     drop(store);
 
     let orig_wal = fs::read(&wal_path)?;
-    // Append a 12-byte partial header with corrupt flags (`0x7f`); must not be treated as EOF tear.
+    // Append a 12-byte partial header with corrupt comp/flags (`0x7f`); must not be treated as EOF tear.
     {
       let mut f = OpenOptions::new().append(true).open(&wal_path)?;
-      f.write_all(b"CWAL\x04\x7f\x00\x00\x08\x00\x00\x00")?;
+      f.write_all(b"CWAL\x05\x00\x7f\x00\x00\x00\x00\x00")?;
       f.sync_all()?;
     }
     let expected_bad = fs::read(&wal_path)?;
@@ -257,11 +257,14 @@ fn r5l5_02_multi_sector_eof_tail_tear_recovers_and_truncates() -> TestResult {
     // bytes and only the third (last) 4 KiB sector is zeroed by power loss.
     let mut torn = vec![0_u8; frame_len];
     torn[..WAL_HEAD_LEN].copy_from_slice(&orig_wal[..WAL_HEAD_LEN]);
-    torn[8..12].copy_from_slice(&payload_len.to_le_bytes());
-    let hdr_crc = Checksum::crc32c(&torn[..12]).value;
-    torn[12..WAL_HEAD_LEN].copy_from_slice(&hdr_crc.to_le_bytes());
+    torn[12..16].copy_from_slice(&payload_len.to_le_bytes());
     let zero_start = rem_in_sec + SECTOR_ALIGN;
-    torn[WAL_HEAD_LEN..zero_start].fill(0xAB);
+    torn[WAL_HEAD_LEN..].fill(0xAB);
+    let payload_crc = Checksum::crc32c(&torn[WAL_HEAD_LEN..]).value;
+    torn[zero_start..].fill(0);
+    torn[16..20].copy_from_slice(&payload_crc.to_le_bytes());
+    let hdr_crc = Checksum::crc32c(&torn[..20]).value;
+    torn[20..WAL_HEAD_LEN].copy_from_slice(&hdr_crc.to_le_bytes());
 
     {
       let mut f = OpenOptions::new().append(true).open(&wal_path)?;
@@ -302,7 +305,7 @@ fn r5l5_02_header_sector_split_12_oversized_len_rejects_corrupt() -> TestResult 
     let after_probe = fs::metadata(&wal_path)?.len() as usize;
     let f128 = after_probe - before_probe;
 
-    let target_mod = SECTOR_ALIGN - 12;
+    let target_mod = SECTOR_ALIGN - 20;
     let mut cur_len = after_probe;
     let mut rem = (target_mod + SECTOR_ALIGN - (cur_len % SECTOR_ALIGN)) % SECTOR_ALIGN;
     let mut idx = 0_u32;
@@ -324,17 +327,17 @@ fn r5l5_02_header_sector_split_12_oversized_len_rejects_corrupt() -> TestResult 
     assert_eq!(
       aligned_len % SECTOR_ALIGN,
       target_mod,
-      "WAL must end 12 bytes before next 4 KiB sector boundary"
+      "WAL must end 20 bytes before next 4 KiB sector boundary"
     );
 
-    // Append 16B header straddling the sector boundary at split = 12 with oversized `len`
-    // (`u32::MAX`) in the written sector and zeroed `hdr_crc32c` in the next sector.
+    // Append 24B header straddling the sector boundary at split = 20 with oversized `len`
+    // (`u32::MAX`) in the written sector and zeroed `hdr_crc` in the next sector.
     {
       let mut f = OpenOptions::new().append(true).open(&wal_path)?;
       let mut bad_hdr = [0_u8; WAL_HEAD_LEN];
       bad_hdr[..4].copy_from_slice(b"CWAL");
-      bad_hdr[4] = 4;
-      bad_hdr[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+      bad_hdr[4..6].copy_from_slice(&5_u16.to_le_bytes());
+      bad_hdr[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
       f.write_all(&bad_hdr)?;
       f.sync_all()?;
     }

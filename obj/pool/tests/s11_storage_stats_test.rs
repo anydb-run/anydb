@@ -4,19 +4,23 @@ use std::error::Error;
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_pool::{
-  ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolStorageStats,
+  ClusterCfg, DriveSpec, ErasureSetCfg, ExtentKeyCodec, PoolCfg, PoolCluster, PoolStorageStats,
 };
 use anydb_spi_obj::{CodecKind, DeleteCond, ListPageReq, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{PoolId, SetId};
 use ec_stripe::EcProfile;
 use hio::Runtime;
+use ihash::hash64;
 
 async fn sum_drive_shard_bytes(drives: &[MemObjStore], key_substr: &str) -> u64 {
+  let target_hash = hash64(key_substr.as_bytes());
   let mut total = 0_u64;
   for d in drives {
     let page = d.list_page(&ListPageReq::prefix("", 1024)).await.unwrap();
     for item in page.item_li {
-      if item.key.as_str().contains(key_substr) {
+      if ExtentKeyCodec::decode_shard_key(item.key.as_str())
+        .is_some_and(|(ext, ..)| ext.obj_hash == target_hash)
+      {
         total = total.saturating_add(d.get(&item.key).await.unwrap().data.len() as u64);
       }
     }

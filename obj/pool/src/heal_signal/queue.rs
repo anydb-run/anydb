@@ -4,7 +4,7 @@ use core::{mem::replace, str::from_utf8, time::Duration};
 use std::{collections::VecDeque, rc::Rc};
 
 use anydb_spi_obj::{ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore, ReadPageReq};
-use crc32c_simd::{seal_tagged_frame, verify_tagged_frame};
+use anyframe::{FrameSpec, decode_frame, encode_frame};
 use hio_ctrl::ExpBackoff;
 use hio_sync::Notify;
 use ihash::{HashSet, HashSetExt, hash128};
@@ -24,7 +24,8 @@ const REPAIR_MRF_RETRY_MAX_SHIFT: u32 = 8;
 pub(super) const REPAIR_MRF_RESYNC_POLL: Duration = Duration::from_millis(50);
 pub(super) const OBJ_REPAIR_PREFIX: &str = "sys/pool/repair/";
 const REPAIR_MAGIC: [u8; 4] = *b"PRPQ";
-const REPAIR_VERSION: u16 = 1;
+const REPAIR_VERSION: u16 = 2;
+const REPAIR_MAX_BYTES: usize = 4 * 1024;
 
 pub(super) fn repair_entry_key(key: &ObjKey) -> PoolResult<ObjKey> {
   let key_hash = hash128(key.as_str().as_bytes());
@@ -34,27 +35,31 @@ pub(super) fn repair_entry_key(key: &ObjKey) -> PoolResult<ObjKey> {
 }
 
 pub(super) fn encode_repair_record(key: &ObjKey) -> Vec<u8> {
-  let raw = key.as_str().as_bytes();
-  let mut out = Vec::with_capacity(6 + raw.len() + 4);
-  out.extend_from_slice(&REPAIR_MAGIC);
-  out.extend_from_slice(&REPAIR_VERSION.to_le_bytes());
-  out.extend_from_slice(raw);
-  out.extend_from_slice(&0_u32.to_le_bytes());
-  // reason: frame buffer is at least 10 bytes (magic + version + crc32c)
-  let _ = seal_tagged_frame(&mut out);
+  let mut out = Vec::new();
+  if let Ok(bytes) = encode_frame(
+    FrameSpec::raw(REPAIR_MAGIC, REPAIR_VERSION),
+    key.as_str().as_bytes(),
+  ) {
+    out = bytes;
+  }
   out
 }
 
 /// Decodes a durable repair marker, returning `None` when the record is corrupt or unparsable.
 pub(super) fn decode_repair_record(raw: &[u8]) -> Option<ObjKey> {
-  if raw.len() < 10 || raw[..4] != REPAIR_MAGIC {
+  let Ok(frame) = decode_frame(raw, Some(REPAIR_MAGIC), 0, REPAIR_MAX_BYTES) else {
+    return None;
+  };
+  if frame.hdr.format_ver != REPAIR_VERSION {
     return None;
   }
-  if u16::from_le_bytes([raw[4], raw[5]]) != REPAIR_VERSION {
+  let Ok(key_str) = from_utf8(frame.payload) else {
     return None;
-  }
-  let body = verify_tagged_frame(raw)?;
-  ObjKey::parse(from_utf8(&body[6..]).ok()?).ok()
+  };
+  let Ok(key) = ObjKey::parse(key_str) else {
+    return None;
+  };
+  Some(key)
 }
 
 pub(crate) struct RepairQueue {

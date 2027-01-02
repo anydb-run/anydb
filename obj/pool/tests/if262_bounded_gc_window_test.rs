@@ -11,8 +11,8 @@ use std::{
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_pool::{
-  ClusterCfg, DEFAULT_HOT_CHUNK_BYTE, DriveSpec, ErasureSetCfg, GcBoundedOutcome, GcPassBudget,
-  GcPassStats, PoolCfg, PoolCluster,
+  ClusterCfg, DEFAULT_HOT_CHUNK_BYTE, DriveSpec, ErasureSetCfg, ExtentId, ExtentKeyCodec,
+  GcBoundedOutcome, GcPassBudget, GcPassStats, PoolCfg, PoolCluster,
 };
 use anydb_spi_obj::{
   CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
@@ -20,13 +20,12 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use barrier::{TestGcOrigin, insert_gc_intent};
-use byte_b64::B64_ORD;
 use ec_stripe::EcProfile;
 use hio::{Runtime, spawn_local, yield_now};
+use ihash::hash64;
 
 // Matches `CONCURRENT_BATCH_MAX` (`INLINE_SLOTS = 16`) in `obj/pool/src/hedged.rs`.
 const EXPECTED_WINDOW_MAX: usize = 16;
-const C_SMALL: &[u8; 37] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 type TestCluster = PoolCluster<CountingDrive, MemObjStore>;
 
@@ -54,38 +53,9 @@ fn assert_peak(stats: &DeleteStats) {
   );
 }
 
-fn push_u64(out: &mut String, mut v: u64) {
-  if v < C_SMALL.len() as u64 {
-    out.push(char::from(C_SMALL[v as usize]));
-    return;
-  }
-  let (mut buf, mut len) = ([0_u8; 11], 0_usize);
-  while v > 0 {
-    buf[len] = B64_ORD[(v & 63) as usize];
-    v >>= 6;
-    len += 1;
-  }
-  out.push(char::from(b'a' + (len as u8 - 1)));
-  for &b in buf[..len].iter().rev() {
-    out.push(char::from(b));
-  }
-}
-
 fn shard_key(ver: u64, chunk: usize, key: &ObjKey, shard: usize) -> ObjKey {
-  let mut raw = String::with_capacity(24 + key.as_str().len());
-  raw.push_str("p0-");
-  push_u64(&mut raw, ver);
-  if chunk == 0 {
-    raw.push('o');
-  } else {
-    raw.push('c');
-    push_u64(&mut raw, chunk as u64);
-  }
-  raw.push('/');
-  raw.push_str(key.as_str());
-  raw.push('/');
-  push_u64(&mut raw, shard as u64);
-  k(&raw)
+  let ext = ExtentId::new(PoolId(1), SetId(0), ver, key);
+  ExtentKeyCodec::encode_shard_key(ext, chunk as u32, shard as u16).unwrap()
 }
 
 #[derive(Default)]
@@ -281,6 +251,7 @@ async fn open_cluster(meta: &MemObjStore, drives: &[CountingDrive]) -> TestClust
 }
 
 async fn count_drive_shards(drive: &MemObjStore, key_fragment: &str) -> usize {
+  let target_hash = hash64(key_fragment.as_bytes());
   let (mut cursor, mut total) = (None, 0_usize);
   loop {
     let page = drive
@@ -294,7 +265,10 @@ async fn count_drive_shards(drive: &MemObjStore, key_fragment: &str) -> usize {
     total += page
       .item_li
       .iter()
-      .filter(|m| m.key.as_str().contains(key_fragment))
+      .filter(|m| {
+        ExtentKeyCodec::decode_shard_key(m.key.as_str())
+          .is_some_and(|(ext, ..)| ext.obj_hash == target_hash)
+      })
       .count();
     if !page.truncated || page.next_cursor.is_none() {
       return total;

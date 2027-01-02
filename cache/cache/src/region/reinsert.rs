@@ -51,21 +51,20 @@ impl<'a, D: FsExtDriver> ReinsertGuard<'a, D> {
     &mut self,
     state: &mut CacheState<D>,
     region_id: usize,
-    new_gen: u64,
     align: usize,
     items: &mut Vec<ReinsertItem>,
   ) {
     let victim_epoch = state.region_li[region_id].epoch;
     items.retain(|item| {
       victim_epoch != 0
-        && (victim_epoch as u32) == item.slot.epoch_lo()
+        && victim_epoch == item.slot.epoch()
         && state
           .index
           .get(&item.kh)
           .is_some_and(|cur| cur.same_entry(item.slot))
     });
     let deferred = items.len() as u64;
-    state.invalidate_region_for_reclaim(region_id, new_gen, align, deferred);
+    state.invalidate_region_for_reclaim(region_id, align, deferred);
     state.reinsert_inflight.clear();
     for item in items.iter() {
       state.reinsert_inflight.push(InflightReinsert {
@@ -240,7 +239,7 @@ impl<D: FsExtDriver> RegionCache<D> {
           continue;
         };
         if slot.region_id() == victim_id
-          && (victim_epoch as u32) == slot.epoch_lo()
+          && victim_epoch == slot.epoch()
           && slot.hits() >= threshold
           && (slot.frame_len() as usize) <= budget
           && u64::from(slot.off()).saturating_add(u64::from(slot.frame_len())) <= victim_write_off
@@ -552,6 +551,11 @@ impl<D: FsExtDriver> RegionCache<D> {
         state.region_li[region_id].pending_tmp_cleanup,
       )
     };
+    io::unlink_if_exists(
+      &self.driver,
+      &io::tail_index_path(&self.cfg.root, region_id),
+    )
+    .await?;
     if need_tmp_cleanup {
       io::unlink_if_exists(
         &self.driver,
@@ -586,13 +590,7 @@ impl<D: FsExtDriver> RegionCache<D> {
           }
           // Advance next_gen before writing the new superblock epoch so faults never reuse new_gen.
           state.next_gen = state.next_gen.max(next_gen);
-          reinsert_guard.arm_and_invalidate(
-            &mut state,
-            region_id,
-            new_gen,
-            self.align,
-            &mut reinserts,
-          );
+          reinsert_guard.arm_and_invalidate(&mut state, region_id, self.align, &mut reinserts);
         }
         io::reclaim_region_in_place(&file, req).await?;
         None
@@ -621,13 +619,7 @@ impl<D: FsExtDriver> RegionCache<D> {
             quarantined = true;
             None
           } else {
-            reinsert_guard.arm_and_invalidate(
-              &mut state,
-              region_id,
-              new_gen,
-              self.align,
-              &mut reinserts,
-            );
+            reinsert_guard.arm_and_invalidate(&mut state, region_id, self.align, &mut reinserts);
             tmp_guard.armed_quarantine = true;
             state.region_li[region_id].file.take()
           }
@@ -673,7 +665,7 @@ impl<D: FsExtDriver> RegionCache<D> {
         new_file
       } else {
         if let Some(file) = new_file {
-          state.invalidate_region_for_reclaim(region_id, new_gen, self.align, 0);
+          state.invalidate_region_for_reclaim(region_id, self.align, 0);
           state.region_li[region_id].file = Some(Rc::new(file));
         }
         state.next_gen = state.next_gen.max(next_gen);

@@ -7,6 +7,7 @@ mod common;
 use core::future::Future;
 use std::{cell::Cell, rc::Rc};
 
+use anydb_obj_common::ExtentKeyCodec;
 use anydb_obj_heal::{
   BitrotHealer, HealCfg, HealDeduplicator, HealErr, WindowHealCfg, WindowHealReq,
 };
@@ -328,9 +329,7 @@ async fn r3l5_02_mixed_healthy_and_bad_drives_cleans_healthy_orphans_immediately
   let total_shard_len = profile.shard_len(orig_len as u64);
   let (shards, drives, keys) = setup_fault_drives(&codec, "r3l5_02/mixed", orig_len).await;
 
-  let orphan_key =
-    ObjKey::parse("sys/heal/stage/000000000000012f/obj/r3l5_02/mixed/s0/0/0000000000000000")
-      .unwrap();
+  let orphan_key = ExtentKeyCodec::encode_stage_part_key(0x12f, &keys[0], 0, 0).unwrap();
   drives[0]
     .inner
     .put(&orphan_key, &shards[0][..512], PutCond::overwrite())
@@ -382,9 +381,7 @@ async fn r3l5_02_stage_range_read_propagates_non_corrupt_errors_and_recovers_cor
   let (shards, drives, keys) = setup_fault_drives(&codec, "r3l5_02/stage_err", orig_len).await;
 
   drives[0].delete(&keys[0], DeleteCond::any()).await.unwrap();
-  let staged_key =
-    ObjKey::parse("sys/heal/stage/0000000000000195/obj/r3l5_02/stage_err/s0/0/0000000000000000")
-      .unwrap();
+  let staged_key = ExtentKeyCodec::encode_stage_part_key(0x195, &keys[0], 0, 0).unwrap();
   drives[2]
     .inner
     .put(&staged_key, &shards[0][..2048], PutCond::overwrite())
@@ -437,9 +434,7 @@ async fn r3l5_02_stage_cleanup_error_preserves_remaining_bad_drive_progress() {
 
   drives[0].delete(&keys[0], DeleteCond::any()).await.unwrap();
   drives[1].delete(&keys[1], DeleteCond::any()).await.unwrap();
-  let staged_0 =
-    ObjKey::parse("sys/heal/stage/00000000000001f4/obj/r3l5_02/cleanup_err/s0/0/0000000000000000")
-      .unwrap();
+  let staged_0 = ExtentKeyCodec::encode_stage_part_key(0x1f4, &keys[0], 0, 0).unwrap();
   drives[2]
     .inner
     .put(
@@ -589,9 +584,7 @@ async fn r3l5_02_save_resume_failure_preserves_cursor_and_surfaces_error() {
     .delete(&keys_unrec[0], DeleteCond::any())
     .await
     .unwrap();
-  let staged_key =
-    ObjKey::parse("sys/heal/stage/000000000000025b/obj/r3l5_02/unrec_prio/s0/0/0000000000000000")
-      .unwrap();
+  let staged_key = ExtentKeyCodec::encode_stage_part_key(0x25b, &keys_unrec[0], 0, 0).unwrap();
   drives_unrec[1]
     .inner
     .put(&staged_key, &shards_unrec[0][..512], PutCond::overwrite())

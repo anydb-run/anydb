@@ -16,7 +16,7 @@ use anydb_obj_disk::{
   CATALOG_DIR, CATALOG_WAL_FILE, DiskCfg, DiskObjStore, SyncPolicy, WitnessFile, WitnessFs,
   WitnessIoFuture, swap_witness_fs,
 };
-use anydb_spi_obj::{Checksum, ChecksumAlg, ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_obj::{ChecksumAlg, ObjErr, ObjKey, ObjStore, PutCond};
 use hio::{
   Either, Runtime,
   fs::{AtomicSyncMode, write_atomic_stream_with},
@@ -58,23 +58,19 @@ fn wal_len(root: &Path) -> Result<u64, Box<dyn Error>> {
   Ok(fs::metadata(root.join(CATALOG_DIR).join(CATALOG_WAL_FILE))?.len())
 }
 
-fn encode_witness_wire(meta: [u64; 6]) -> [u8; 64] {
-  let mut buf = [0_u8; 64];
-  buf[0..4].copy_from_slice(b"CWIT");
-  buf[4..6].copy_from_slice(&1_u16.to_le_bytes());
+fn encode_witness_wire(meta: [u64; 6]) -> Vec<u8> {
+  let mut body = [0_u8; 48];
   for (i, val) in meta.iter().enumerate() {
-    let start = 8 + i * 8;
-    buf[start..start + 8].copy_from_slice(&val.to_le_bytes());
+    let start = i * 8;
+    body[start..start + 8].copy_from_slice(&val.to_le_bytes());
   }
-  let crc = Checksum::crc32c(&buf[..60]).value;
-  buf[60..64].copy_from_slice(&crc.to_le_bytes());
-  buf
+  anyframe::encode_frame(anyframe::FrameSpec::raw(*b"CWIT", 2), &body).unwrap()
 }
 
 fn write_both_witnesses(root: &Path, meta: [u64; 6]) -> TestResult {
   let raw = encode_witness_wire(meta);
   let cat = root.join(CATALOG_DIR);
-  fs::write(cat.join("catalog.wit.0"), raw)?;
+  fs::write(cat.join("catalog.wit.0"), &raw)?;
   fs::write(cat.join("catalog.wit.1"), raw)?;
   Ok(())
 }

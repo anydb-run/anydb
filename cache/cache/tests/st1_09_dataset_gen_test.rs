@@ -352,14 +352,15 @@ fn st1_09_corrupt_region_identity_header_rejected() {
     let r0 = dir.join("region_0000.acache");
     let clean_r0 = read_raw(&driver, &r0).await;
 
-    // Bitflip across identity magic, cluster_id, history_id, generation, id_crc, and trailing sector.
+    // Bitflip across unified ACRG v4 flags, incompat_flags, cluster_id, history_id, generation, hdr_crc, and trailing sector.
     for (label, off) in [
-      ("id_magic", REGION_HDR_LEN),
-      ("cluster_id", REGION_HDR_LEN + 8),
-      ("history_id", REGION_HDR_LEN + 24),
-      ("generation", REGION_HDR_LEN + 40),
-      ("id_crc", REGION_HDR_LEN + 50),
-      ("trailing_garbage", REGION_HDR_LEN + 64),
+      ("flags", 8_usize),
+      ("incompat_flags", 10_usize),
+      ("cluster_id", 32_usize),
+      ("history_id", 48_usize),
+      ("generation", 64_usize),
+      ("hdr_crc", REGION_HDR_LEN - 1),
+      ("trailing_garbage", REGION_HDR_LEN + 16),
     ] {
       let mut mutated = clean_r0.clone();
       mutated[off] ^= 0x01;

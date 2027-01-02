@@ -9,8 +9,8 @@ use std::{
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_pool::{
-  ClusterCfg, DriveSpec, ErasureSetCfg, MAX_PACKED_ITEM_BYTES, MIN_PACKED_ITEM_BYTES,
-  PackedNeedleRef, PoolCfg, PoolCluster, PoolErr,
+  ClusterCfg, DriveSpec, ErasureSetCfg, ExtentKeyCodec, MAX_PACKED_ITEM_BYTES,
+  MIN_PACKED_ITEM_BYTES, PackedNeedleRef, PoolCfg, PoolCluster, PoolErr,
 };
 use anydb_spi_obj::{
   DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
@@ -18,6 +18,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use ec_stripe::EcProfile;
+use ihash::hash64;
 
 type RangeLog = Rc<RefCell<Vec<(String, RangeSpec)>>>;
 
@@ -368,11 +369,11 @@ async fn os2_02_compact_packed_volume_with_refs_updates_offsets_and_rejects_corr
     .list_page(&ListPageReq::prefix("", 64))
     .await
     .unwrap();
-  if let Some(item) = page
-    .item_li
-    .into_iter()
-    .find(|m| m.key.as_str().contains(new_key.as_str()))
-  {
+  let new_hash = hash64(new_key.as_str().as_bytes());
+  if let Some(item) = page.item_li.into_iter().find(|m| {
+    ExtentKeyCodec::decode_shard_key(m.key.as_str())
+      .is_some_and(|(ext, ..)| ext.obj_hash == new_hash)
+  }) {
     let mut data = drives[0].raw_get(&item.key).await.unwrap().data;
     if data.len() > 32 {
       data[24] ^= 0xff;

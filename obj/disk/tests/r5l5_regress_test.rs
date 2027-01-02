@@ -19,6 +19,7 @@ use anydb_obj_disk::{
   CATALOG_DIR, CATALOG_LOCK_FILE, DiskCfg, DiskObjStore, SyncPolicy, vol::RawBlockVol,
 };
 use anydb_spi_obj::{ChecksumAlg, ObjErr, ObjKey, ObjStore, PutCond, VolErr};
+use crc32c_simd::crc32c;
 use hio::{Runtime, time::sleep, yield_now};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -147,6 +148,8 @@ fn r5l5_06_peek_gen_rejects_corrupt_manifest_version_and_strict_direct_checks() 
     let mut man_raw = fs::read(&man_path)?;
     assert!(man_raw.len() >= 24);
     man_raw[4..6].copy_from_slice(&99_u16.to_le_bytes());
+    let hcrc = crc32c(&man_raw[..20]);
+    man_raw[20..24].copy_from_slice(&hcrc.to_le_bytes());
     fs::write(&man_path, &man_raw)?;
 
     let err = s2.catalog_entry(&k).await.err();
@@ -154,7 +157,7 @@ fn r5l5_06_peek_gen_rejects_corrupt_manifest_version_and_strict_direct_checks() 
       matches!(
         err,
         Some(ObjErr::Corrupt {
-          expected: 3,
+          expected: 4,
           actual: 99,
         })
       ),

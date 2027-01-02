@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 anydb_spi_obj.workspace = true
 anydb_spi_type.workspace = true
+anyframe = { version = "0.1.0", path = "../../alg/codec/anyframe" }
 crc32c_simd.workspace = true
 eliasfano.workspace = true
 getrandom.workspace = true

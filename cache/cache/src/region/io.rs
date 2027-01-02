@@ -1,6 +1,6 @@
 //! Region file open, initialization, zero-UB `FixedBuf` preparation, and positional I/O helpers.
 
-use core::mem::{MaybeUninit, size_of, take};
+use core::mem::{MaybeUninit, take};
 use std::{
   io::Error as StdIoError,
   path::{Path, PathBuf},
@@ -10,105 +10,21 @@ use std::{
 use hio_buf::{AlignedBuf, Slice};
 use hio_fs::{File, FixedBuf, FixedBufPool, OpenOpt, sync_dir};
 use hio_trait::{ErrorKind, FsExtDriver, IoBufMut, IoError as HioIoError, PathView};
-use zerocopy::{
-  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
-  little_endian::{U16, U32, U64},
-};
+use zerocopy::IntoBytes;
 
 use super::{DatasetIdentity, DiskCacheErr, DiskCacheResult, map_io, round_up};
 use crate::{
   CacheBytes,
   format::{
-    BATCH_HDR_LEN, BATCH_TAIL_LEN, EntryHdr, EntryVerify, REGION_HDR_LEN, crc32,
-    decode_region_sector, encode_region_sector, encode_single_entry_parts, seal_batch_parts,
-    seal_entry_hdrs, verify_entry_frame,
+    BATCH_HDR_LEN, BATCH_TAIL_LEN, EntryHdr, EntryVerify, REGION_FLAG_HAS_IDENTITY,
+    REGION_FLAG_PACK_POOL, REGION_HDR_LEN, RegionSectorIdentity, decode_region_sector,
+    encode_region_sector, encode_single_entry_parts, seal_batch_parts, seal_entry_hdrs,
+    verify_entry_frame,
   },
   key::BLOCK_KEY_LEN,
 };
 
-const REGION_ID_MAGIC: [u8; 4] = *b"ACID";
-const REGION_ID_VER: u16 = 1;
-const REGION_ID_OFFSET: usize = REGION_HDR_LEN;
-const REGION_ID_LEN: usize = 52;
-pub(super) const MIN_HEADER_ALIGN: usize = REGION_ID_OFFSET + REGION_ID_LEN;
-
-#[derive(
-  Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
-)]
-#[repr(C)]
-struct RegionIdHdr {
-  magic: [u8; 4],
-  ver: U16,
-  reserved: U16,
-  cluster_id: [u8; 16],
-  history_id: [u8; 16],
-  generation: U64,
-  id_crc: U32,
-}
-
-const _: () = assert!(size_of::<RegionIdHdr>() == REGION_ID_LEN);
-
-enum DiskIdentity {
-  None,
-  Bound(DatasetIdentity),
-  Corrupt,
-}
-
-fn encode_region_identity_sector(dataset_id: &DatasetIdentity, sector: &mut [u8]) -> bool {
-  if !dataset_id.is_valid() || sector.len() < MIN_HEADER_ALIGN {
-    return false;
-  }
-  let hdr = RegionIdHdr {
-    magic: REGION_ID_MAGIC,
-    ver: U16::new(REGION_ID_VER),
-    reserved: U16::new(0),
-    cluster_id: dataset_id.cluster_id,
-    history_id: dataset_id.history_id,
-    generation: U64::new(dataset_id.generation),
-    id_crc: U32::new(0),
-  };
-  sector[REGION_ID_OFFSET..MIN_HEADER_ALIGN].copy_from_slice(hdr.as_bytes());
-  let crc = crc32(&sector[..MIN_HEADER_ALIGN - 4]);
-  sector[MIN_HEADER_ALIGN - 4..MIN_HEADER_ALIGN].copy_from_slice(&crc.to_le_bytes());
-  true
-}
-
-fn decode_region_identity_sector(sector: &[u8]) -> DiskIdentity {
-  let Some(tail_area) = sector.get(REGION_ID_OFFSET..) else {
-    return DiskIdentity::Corrupt;
-  };
-  let Some(raw_id) = tail_area.get(..REGION_ID_LEN) else {
-    return DiskIdentity::Corrupt;
-  };
-  if tail_area.iter().all(|&b| b == 0) {
-    return DiskIdentity::None;
-  }
-  if !tail_area[REGION_ID_LEN..].iter().all(|&b| b == 0) {
-    return DiskIdentity::Corrupt;
-  }
-  let Ok(id_hdr) = RegionIdHdr::ref_from_bytes(raw_id) else {
-    return DiskIdentity::Corrupt;
-  };
-  if id_hdr.magic != REGION_ID_MAGIC
-    || id_hdr.ver.get() != REGION_ID_VER
-    || id_hdr.reserved.get() != 0
-  {
-    return DiskIdentity::Corrupt;
-  }
-  let cand = DatasetIdentity {
-    cluster_id: id_hdr.cluster_id,
-    history_id: id_hdr.history_id,
-    generation: id_hdr.generation.get(),
-  };
-  if !cand.is_valid() {
-    return DiskIdentity::Corrupt;
-  }
-  let expected_crc = crc32(&sector[..MIN_HEADER_ALIGN - 4]);
-  if expected_crc != id_hdr.id_crc.get() {
-    return DiskIdentity::Corrupt;
-  }
-  DiskIdentity::Bound(cand)
-}
+pub(super) const MIN_HEADER_ALIGN: usize = REGION_HDR_LEN;
 
 #[inline]
 pub(super) fn region_path(root: &Path, id: usize) -> PathBuf {
@@ -118,6 +34,11 @@ pub(super) fn region_path(root: &Path, id: usize) -> PathBuf {
 #[inline]
 pub(super) fn region_tmp_path(root: &Path, id: usize) -> PathBuf {
   root.join(format!("region_{id:04}.acache.tmp"))
+}
+
+#[inline]
+pub(super) fn tail_index_path(root: &Path, id: usize) -> PathBuf {
+  root.join(format!("region_{id:04}.acix"))
 }
 
 pub(super) async fn unlink_if_exists<D: FsExtDriver>(
@@ -142,6 +63,7 @@ pub(super) async fn unlink_stale_regions<D: FsExtDriver>(
   for id in 0..region_cnt {
     unlink_if_exists(driver, &region_path(root, id)).await?;
     unlink_if_exists(driver, &region_tmp_path(root, id)).await?;
+    unlink_if_exists(driver, &tail_index_path(root, id)).await?;
   }
   Ok(())
 }
@@ -177,18 +99,20 @@ pub(super) struct InitRegionReq<'a> {
 
 fn build_region_sector(req: InitRegionReq<'_>) -> DiskCacheResult<AlignedBuf> {
   let mut aligned = AlignedBuf::with_zeroed(req.align);
+  let id_wire = req.dataset_id.map(|id| RegionSectorIdentity {
+    cluster_id: id.cluster_id,
+    history_id: id.history_id,
+    generation: id.generation,
+  });
   if !encode_region_sector(
     req.region_id,
     req.align as u32,
     req.epoch,
     req.region_byte,
+    id_wire,
+    REGION_FLAG_PACK_POOL,
     aligned.as_mut_slice(),
   ) {
-    return Err(DiskCacheErr::InvalidCfg);
-  }
-  if let Some(dataset_id) = req.dataset_id
-    && !encode_region_identity_sector(dataset_id, aligned.as_mut_slice())
-  {
     return Err(DiskCacheErr::InvalidCfg);
   }
   Ok(aligned)
@@ -273,7 +197,9 @@ pub(super) async fn init_region<D: FsExtDriver>(
   driver: &Rc<D>,
   req: InitRegionReq<'_>,
 ) -> DiskCacheResult<File<D>> {
-  let path = region_path(req.root, req.region_id as usize);
+  let rid = usize::try_from(req.region_id).map_err(|_| DiskCacheErr::InvalidCfg)?;
+  unlink_if_exists(driver, &tail_index_path(req.root, rid)).await?;
+  let path = region_path(req.root, rid);
   match open_region_file(driver, &path, false, req.direct).await {
     Ok(file) => {
       let stat = match file.stat().await {
@@ -405,22 +331,21 @@ pub(super) async fn open_and_read_epoch<D: FsExtDriver>(
   ) else {
     return Ok(OpenEpochOutcome::CorruptHeader { file });
   };
-  let disk_id = decode_region_identity_sector(sector.as_slice());
+  let disk_id = if (hdr.flags.get() & REGION_FLAG_HAS_IDENTITY) != 0 {
+    DatasetIdentity::new(hdr.cluster_id, hdr.history_id, hdr.generation.get())
+  } else {
+    None
+  };
   let outcome = match (req.dataset_id, disk_id) {
-    (Some(expected), DiskIdentity::Bound(actual)) if *expected == actual => {
-      OpenEpochOutcome::Valid {
-        epoch: hdr.epoch.get(),
-        file: Rc::new(file),
-      }
-    }
-    (None, DiskIdentity::None) => OpenEpochOutcome::Valid {
+    (Some(expected), Some(actual)) if *expected == actual => OpenEpochOutcome::Valid {
       epoch: hdr.epoch.get(),
       file: Rc::new(file),
     },
-    (_, DiskIdentity::Corrupt) => OpenEpochOutcome::CorruptHeader { file },
-    (Some(_), DiskIdentity::None | DiskIdentity::Bound(_)) | (None, DiskIdentity::Bound(_)) => {
-      OpenEpochOutcome::IdentityMismatch { file }
-    }
+    (None, None) => OpenEpochOutcome::Valid {
+      epoch: hdr.epoch.get(),
+      file: Rc::new(file),
+    },
+    (Some(_), Some(_) | None) | (None, Some(_)) => OpenEpochOutcome::IdentityMismatch { file },
   };
   Ok(outcome)
 }

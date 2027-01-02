@@ -122,6 +122,6 @@ impl SealMetaExt {
     if buf.is_empty() {
       return Ok(Self::default());
     }
-    icode::decode(buf).map_err(|_| SegProtoErr::CorruptExtTlv)
+    icode::decode_exact(buf).map_err(|_| SegProtoErr::CorruptExtTlv)
   }
 }

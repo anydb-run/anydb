@@ -392,9 +392,9 @@ fn r5l6_03_eio_propagation_init_tmp_cleanup_and_u64_max_epoch() {
       Some(&REGION_MAGIC[..]),
       "expected ACRG magic"
     );
-    max_raw[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
+    max_raw[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
     let crc = crc32c(&max_raw[..REGION_HDR_LEN - 4]);
-    max_raw[28..32].copy_from_slice(&crc.to_le_bytes());
+    max_raw[REGION_HDR_LEN - 4..REGION_HDR_LEN].copy_from_slice(&crc.to_le_bytes());
     write_raw(&driver, &r0, max_raw).await?;
 
     for mode in [RecoverMode::Safe, RecoverMode::Strict] {

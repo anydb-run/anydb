@@ -7,6 +7,7 @@ use std::{
 };
 
 use anydb_spi_obj::{ObjErr, ObjResult, VolKind, VolStore};
+use anyframe::{FrameSpec, decode_frame, encode_frame};
 use hio_buf::io_align;
 use hio_fs::{
   AtomicSyncMode, OpenOpt, metadata as hio_metadata, read as hio_read, write_atomic_with,
@@ -18,7 +19,6 @@ use crate::{
   catalog::{
     CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_LOCK_FILE, CATALOG_MAN_FILE, CATALOG_WAL_FILE,
     CatalogLsm,
-    format::{decode_frame, encode_frame},
   },
   cfg::{DEFAULT_RAW_DEV_DIR, DiskCfg, probe_raw_or_dir},
   seg_io::{
@@ -57,7 +57,8 @@ const BLOCK_ALIGN_FALLBACK: u32 = 4096;
 const CATALOG_VOL_BIND_FILE: &str = "vol_bind.bin";
 const CATALOG_VOL_BIND_TMP_FILE: &str = "vol_bind.bin.tmp";
 const VOL_BIND_MAGIC: [u8; 4] = *b"CVOL";
-const VOL_BIND_VERSION: u16 = 3;
+const VOL_BIND_VERSION: u16 = 4;
+const VOL_BIND_MAX_BYTES: usize = 64 * 1024;
 const VOL_BIND_BODY_HEAD_LEN: usize = size_of::<VolBindWireHead>();
 
 #[derive(
@@ -96,11 +97,28 @@ fn encode_vol_binding(bind: &VolBinding) -> ObjResult<Vec<u8>> {
   let mut payload = Vec::with_capacity(VOL_BIND_BODY_HEAD_LEN + path_bytes.len());
   payload.extend_from_slice(head.as_bytes());
   payload.extend_from_slice(path_bytes);
-  encode_frame(VOL_BIND_MAGIC, VOL_BIND_VERSION, &payload)
+  encode_frame(FrameSpec::raw(VOL_BIND_MAGIC, VOL_BIND_VERSION), &payload)
+    .map_err(|err| ObjErr::Backend(format!("encode CVOL failed: {err}").into()))
 }
 
 fn decode_vol_binding(raw: &[u8]) -> ObjResult<VolBinding> {
-  let payload = decode_frame(raw, VOL_BIND_MAGIC, VOL_BIND_VERSION)?;
+  let frame =
+    decode_frame(raw, Some(VOL_BIND_MAGIC), 0, VOL_BIND_MAX_BYTES).map_err(|err| match err {
+      anyframe::Error::UnknownIncompatFlags(flags) => {
+        ObjErr::Protocol(format!("unsupported CVOL incompat_flags={flags:#x}").into())
+      }
+      _ => ObjErr::Corrupt {
+        expected: u32::from(VOL_BIND_VERSION),
+        actual: 0,
+      },
+    })?;
+  if frame.hdr.format_ver != VOL_BIND_VERSION {
+    return Err(ObjErr::Corrupt {
+      expected: u32::from(VOL_BIND_VERSION),
+      actual: u32::from(frame.hdr.format_ver),
+    });
+  }
+  let payload = frame.payload;
   if payload.len() < VOL_BIND_BODY_HEAD_LEN {
     return Err(ObjErr::Corrupt {
       expected: VOL_BIND_BODY_HEAD_LEN as u32,

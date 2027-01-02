@@ -18,3 +18,5 @@ anydb_spi_obj.workspace = true
 anydb_spi_type.workspace = true
 hio_ctrl = { workspace = true, features = ["rt"] }
 hio_exec.workspace = true
+icode.workspace = true
+ihash.workspace = true

@@ -17,10 +17,12 @@ workspace = true
 anydb_spi_obj.workspace = true
 anydb_spi_type.workspace = true
 byte_b64 = { version = "0.1.0", path = "../../alg/codec/byte_b64" }
+crc32c_simd.workspace = true
 hio_ctrl = { workspace = true, features = ["rt"] }
 hio_exec.workspace = true
 hio_sync.workspace = true
 ihash.workspace = true
+zerocopy.workspace = true
 
 [dev-dependencies]
 anydb_mock_obj.workspace = true

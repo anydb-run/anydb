@@ -2,6 +2,9 @@
 //! volumes: each intersected data shard frame is read and verified once, driver and
 //! volume byte counters stay separated, and corrupt or short reads never leak bytes.
 
+#[path = "sf04_window_coalesce_test/drive.rs"]
+mod drive;
+
 use std::{
   cell::{Cell, RefCell},
   env::temp_dir,
@@ -17,22 +20,23 @@ use anydb_obj_disk::{
   CatalogEntry, DiskCfg, DiskObjStore, SyncPolicy, seg_proto::SUPERBLOCK_GUARD_SIZE,
 };
 use anydb_obj_pool::{
-  ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr, single_drive_profile,
+  ClusterCfg, DriveSpec, ErasureSetCfg, ExtentKeyCodec, PoolCfg, PoolCluster, PoolErr,
+  single_drive_profile,
 };
 use anydb_spi_obj::{
   ChecksumAlg, CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
-  ObjResult, ObjStore, PutCond, RangeSpec, StreamClass, UnsupportedPinned, VolKind, VolResult,
-  VolStore,
+  ObjResult, ObjStore, PutCond, RangeSpec, StreamClass,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
+use drive::{CountVol, VOL_ALIGN};
 use ec_stripe::EcProfile;
+use ihash::hash64;
 
 const STRIPE_BYTE: u32 = 16 * 1024;
 const DATA_CNT: usize = 4;
 const WINDOW_BYTE: usize = 256 * 1024;
 const SHARD_READ_BYTE: usize = WINDOW_BYTE / DATA_CNT;
 const BLOCK_BYTE: usize = 128 * 1024;
-const VOL_ALIGN: u64 = 4096;
 const FRAME_HEADER_LEN: u64 = 32;
 const SHORT_PREFIX_BYTE: usize = 8;
 
@@ -67,75 +71,6 @@ fn window_range() -> RangeSpec {
   RangeSpec {
     off: 0,
     len: WINDOW_BYTE as u32,
-  }
-}
-
-#[derive(Clone)]
-struct CountVol {
-  inner: MemVolStore,
-  read_spans: Rc<RefCell<Vec<(u64, usize)>>>,
-}
-
-impl CountVol {
-  fn new(inner: MemVolStore) -> Self {
-    Self {
-      inner,
-      read_spans: Rc::new(RefCell::new(Vec::new())),
-    }
-  }
-
-  fn reset(&self) {
-    self.read_spans.borrow_mut().clear();
-  }
-
-  /// Flips one bit in the volume page holding `abs_off` without disturbing counters.
-  async fn flip_bit(&self, abs_off: u64) {
-    let page_start = abs_off / VOL_ALIGN * VOL_ALIGN;
-    let mut page = vec![0_u8; VOL_ALIGN as usize];
-    let got = self.inner.read_at(page_start, &mut page).await.unwrap();
-    assert_eq!(got, page.len());
-    page[(abs_off - page_start) as usize] ^= 0x01;
-    let wrote = self.inner.write_at(page_start, &page).await.unwrap();
-    assert_eq!(wrote, page.len());
-    self.inner.flush().await.unwrap();
-  }
-}
-
-impl VolStore for CountVol {
-  type PinnedFile = UnsupportedPinned;
-
-  async fn read_at(&self, offset: u64, buf: &mut [u8]) -> VolResult<usize> {
-    let got = self.inner.read_at(offset, buf).await?;
-    self.read_spans.borrow_mut().push((offset, got));
-    Ok(got)
-  }
-
-  async fn write_at(&self, offset: u64, data: &[u8]) -> VolResult<usize> {
-    self.inner.write_at(offset, data).await
-  }
-
-  async fn flush(&self) -> VolResult<()> {
-    self.inner.flush().await
-  }
-
-  async fn discard(&self, offset: u64, len: u64) -> VolResult<()> {
-    self.inner.discard(offset, len).await
-  }
-
-  fn capacity_byte(&self) -> u64 {
-    self.inner.capacity_byte()
-  }
-
-  async fn refresh_capacity(&self) -> VolResult<u64> {
-    self.inner.refresh_capacity().await
-  }
-
-  fn align_byte(&self) -> u32 {
-    self.inner.align_byte()
-  }
-
-  fn vol_kind(&self) -> VolKind {
-    self.inner.vol_kind()
   }
 }
 
@@ -397,7 +332,7 @@ impl ShardLayout {
 }
 
 async fn chunk0_layouts(drives: &[DiskDrive], seg_bytes: u64, obj_key: &str) -> Vec<ShardLayout> {
-  let marker = format!("o/{obj_key}/");
+  let target_hash = hash64(obj_key.as_bytes());
   let mut layouts = Vec::with_capacity(drives.len());
   for drive in drives {
     let page = drive
@@ -409,7 +344,10 @@ async fn chunk0_layouts(drives: &[DiskDrive], seg_bytes: u64, obj_key: &str) -> 
       .item_li
       .iter()
       .map(|item| item.key.clone())
-      .find(|key| key.as_str().contains(marker.as_str()))
+      .find(|key| {
+        ExtentKeyCodec::decode_shard_key(key.as_str())
+          .is_some_and(|(ext, chunk_idx, _)| ext.obj_hash == target_hash && chunk_idx == 0)
+      })
       .expect("chunk 0 shard object must exist on every drive");
     let entry = drive.store.catalog_entry(&key).await.unwrap();
     let entry = entry.expect("shard catalog entry must exist");
@@ -726,10 +664,12 @@ async fn sf04_short_and_out_of_bounds_reads_never_leak_partial_bytes() {
   tc.drives[1].short_read.set(true);
   tc.drives[2].short_read.set(true);
   tc.reset_all();
-  let err = tc.cluster.range_read_ec(&key, window_range()).await;
   assert!(
-    err.is_err(),
-    "three short shards must not return partial bytes"
+    tc.cluster
+      .range_read_ec(&key, window_range())
+      .await
+      .is_err(),
+    "three short shards must fail"
   );
 }
 
@@ -739,26 +679,28 @@ async fn sf04_direct_1plus0_rejects_short_range_read() {
   let data = vec![0x5a_u8; 64 * 1024];
   let tc = TestCluster::direct("direct", seg_bytes).await;
   let key = ObjKey::parse("sf04/win-direct").unwrap();
-  let cond = PutCond::if_absent().with_codec(CodecKind::Raw);
-  tc.cluster.put_ec(&key, &data, cond).await.unwrap();
+  tc.cluster
+    .put_ec(&key, &data, PutCond::if_absent().with_codec(CodecKind::Raw))
+    .await
+    .unwrap();
   let small = RangeSpec { off: 0, len: 4096 };
 
   tc.reset_all();
-  let got = tc.cluster.range_read_ec(&key, small).await.unwrap();
-  assert_eq!(got.as_slice(), &data[..4096]);
+  assert_eq!(
+    tc.cluster
+      .range_read_ec(&key, small)
+      .await
+      .unwrap()
+      .as_slice(),
+    &data[..4096]
+  );
 
   tc.drives[0].short_read.set(true);
   tc.reset_all();
   let err = tc.cluster.range_read_ec(&key, small).await.unwrap_err();
   let expected = SHORT_PREFIX_BYTE as u32;
   assert!(
-    matches!(
-      err,
-      PoolErr::Obj(ObjErr::Corrupt {
-        expected: 4096,
-        actual
-      }) if actual == expected
-    ),
+    matches!(err, PoolErr::Obj(ObjErr::Corrupt { expected: 4096, actual }) if actual == expected),
     "direct 1+0 short read must surface Corrupt, got {err:?}"
   );
 }

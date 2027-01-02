@@ -20,7 +20,7 @@ use icode::{Decode, Encode};
 
 type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 
-const OBJ_HEAD_LEN: usize = 73;
+const OBJ_HEAD_LEN: usize = 112;
 const OBJ_ENTRY_PREFIX: &str = "sys/pool/obj/";
 
 #[derive(Clone, Default)]
@@ -292,9 +292,6 @@ async fn gv4_30_flipping_any_fixed_header_bit_is_corrupt_for_both_paths() -> Tes
   for bit in 0..OBJ_HEAD_LEN * 8 {
     let mut corrupted = original.clone();
     corrupted[bit / 8] ^= 1 << (bit % 8);
-    let body_end = corrupted.len() - 4;
-    let frame_crc = crc32c(&corrupted[..body_end]);
-    corrupted[body_end..].copy_from_slice(&frame_crc.to_le_bytes());
     meta
       .inner
       .put(
@@ -325,7 +322,8 @@ async fn gv4_30_flipping_any_fixed_header_bit_is_corrupt_for_both_paths() -> Tes
 }
 
 #[hio::test]
-async fn gv4_30_evolved_icode_body_keeps_prefix_and_full_paths_consistent() -> TestResult {
+async fn gv4_30_rejects_trailing_unknown_icode_fields_and_keeps_valid_prefix_consistent()
+-> TestResult {
   let meta = CountingMetaStore::new();
   let drives: Vec<MemObjStore> = (0..3).map(|_| MemObjStore::new()).collect();
   let cluster = PoolCluster::open(
@@ -353,9 +351,9 @@ async fn gv4_30_evolved_icode_body_keeps_prefix_and_full_paths_consistent() -> T
   let raw_entry = meta.inner.get(&ObjKey::parse(&raw_key)?).await?;
   let raw = raw_entry.data;
   assert_eq!(&raw[..4], b"POBJ");
-  assert!(raw.len() > OBJ_HEAD_LEN + 4);
-  let body = &raw[OBJ_HEAD_LEN..raw.len() - 4];
-  let v1: MirrorBodyV1 = icode::decode(body)?;
+  assert!(raw.len() > OBJ_HEAD_LEN);
+  let body = &raw[OBJ_HEAD_LEN..];
+  let v1: MirrorBodyV1 = icode::decode_exact(body)?;
   let v2 = MirrorBodyV2 {
     pool_id: v1.pool_id,
     set_id: v1.set_id,
@@ -369,15 +367,15 @@ async fn gv4_30_evolved_icode_body_keeps_prefix_and_full_paths_consistent() -> T
     key_version: 7,
   };
   let evolved_body = icode::encode(&v2);
-  assert!(
-    evolved_body.len() > body.len(),
-    "trailing default column must enlarge the icode body"
-  );
+  assert!(evolved_body.len() > body.len());
   let mut evolved = raw[..OBJ_HEAD_LEN].to_vec();
+  let evolved_len = u32::try_from(evolved_body.len()).unwrap_or(u32::MAX);
+  let evolved_crc = crc32c(&evolved_body);
+  evolved[88..92].copy_from_slice(&evolved_len.to_le_bytes());
+  evolved[92..96].copy_from_slice(&evolved_crc.to_le_bytes());
+  let head_crc = crc32c(&evolved[..108]);
+  evolved[108..112].copy_from_slice(&head_crc.to_le_bytes());
   evolved.extend_from_slice(&evolved_body);
-  let frame_crc = crc32c(&evolved);
-  evolved.extend_from_slice(&frame_crc.to_le_bytes());
-  assert!(OBJ_HEAD_LEN < evolved.len());
   meta
     .inner
     .put(
@@ -387,6 +385,61 @@ async fn gv4_30_evolved_icode_body_keeps_prefix_and_full_paths_consistent() -> T
     )
     .await?;
 
+  assert_corrupt(
+    cluster.get_ec(&key).await,
+    "strict decode_exact must reject trailing unknown fields",
+  );
+
+  // Also reject trailing garbage beyond body_len.
+  let mut with_trailing = raw.clone();
+  with_trailing.push(0xaa);
+  meta
+    .inner
+    .put(
+      &ObjKey::parse(&raw_key)?,
+      &with_trailing,
+      PutCond::overwrite().with_codec(CodecKind::Raw),
+    )
+    .await?;
+  assert_corrupt(
+    cluster.get_ec(&key).await,
+    "strict decode must reject trailing bytes",
+  );
+
+  // Reject empty or truncated EncodedObjEntry binary body even when POBJ header/body CRCs are recomputed.
+  for trunc_len in [0_usize, 1, raw.len().saturating_sub(OBJ_HEAD_LEN + 1)] {
+    let mut trunc = Vec::with_capacity(OBJ_HEAD_LEN + trunc_len);
+    trunc.extend_from_slice(&raw[..OBJ_HEAD_LEN + trunc_len]);
+    let body_slice = &trunc[OBJ_HEAD_LEN..];
+    let body_len = u32::try_from(body_slice.len()).unwrap_or(u32::MAX);
+    let body_crc = crc32c(body_slice);
+    trunc[88..92].copy_from_slice(&body_len.to_le_bytes());
+    trunc[92..96].copy_from_slice(&body_crc.to_le_bytes());
+    let head_crc = crc32c(&trunc[..108]);
+    trunc[108..112].copy_from_slice(&head_crc.to_le_bytes());
+    meta
+      .inner
+      .put(
+        &ObjKey::parse(&raw_key)?,
+        &trunc,
+        PutCond::overwrite().with_codec(CodecKind::Raw),
+      )
+      .await?;
+    assert_corrupt(
+      cluster.get_ec(&key).await,
+      "strict decode_exact must reject empty or truncated EncodedObjEntry body",
+    );
+  }
+
+  // Restore valid entry and verify prefix probe + full decode stay consistent.
+  meta
+    .inner
+    .put(
+      &ObjKey::parse(&raw_key)?,
+      &raw,
+      PutCond::overwrite().with_codec(CodecKind::Raw),
+    )
+    .await?;
   meta.reset();
   let reconciled = cluster
     .reconcile_storage_stats_paged(64, Duration::ZERO)

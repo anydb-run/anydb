@@ -9,23 +9,23 @@ use std::{
 };
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, GcPassBudget, PoolCfg, PoolCluster};
+use anydb_obj_pool::{
+  ClusterCfg, DriveSpec, ErasureSetCfg, ExtentId, ExtentKeyCodec, GcPassBudget, PoolCfg,
+  PoolCluster,
+};
 use anydb_spi_obj::{
   CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
   ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use byte_b64::B64_ORD;
-use crc32c_simd::crc32c;
+use anyframe::{FrameSpec, decode_frame, encode_frame};
 use ec_stripe::EcProfile;
 use hio::Runtime;
 use icode::{Decode, Encode};
-use ihash::hash128;
+use ihash::{hash64, hash128};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type TestCluster = PoolCluster<TestDrive, MemObjStore>;
-
-const C_SMALL: &[u8; 37] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Encode, Decode)]
 enum TestGcOrigin {
@@ -139,47 +139,17 @@ fn raw_absent() -> PutCond {
   PutCond::if_absent().with_codec(CodecKind::Raw)
 }
 
-fn push_u64(out: &mut String, mut v: u64) {
-  if v < C_SMALL.len() as u64 {
-    out.push(char::from(C_SMALL[v as usize]));
-    return;
-  }
-  let (mut buf, mut len) = ([0_u8; 11], 0_usize);
-  while v > 0 {
-    buf[len] = B64_ORD[(v & 63) as usize];
-    v >>= 6;
-    len += 1;
-  }
-  out.push(char::from(b'a' + (len as u8 - 1)));
-  for &b in buf[..len].iter().rev() {
-    out.push(char::from(b));
-  }
-}
-
 fn shard_key(ver: u64, chunk: usize, key: &ObjKey, shard: usize) -> TestResult<ObjKey> {
-  let mut raw = String::with_capacity(24 + key.as_str().len());
-  raw.push_str("p0-");
-  push_u64(&mut raw, ver);
-  if chunk == 0 {
-    raw.push('o');
-  } else {
-    raw.push('c');
-    push_u64(&mut raw, chunk as u64);
-  }
-  raw.push('/');
-  raw.push_str(key.as_str());
-  raw.push('/');
-  push_u64(&mut raw, shard as u64);
-  k(&raw)
+  let ext = ExtentId::new(PoolId(1), SetId(0), ver, key);
+  Ok(ExtentKeyCodec::encode_shard_key(
+    ext,
+    u32::try_from(chunk)?,
+    u16::try_from(shard)?,
+  )?)
 }
 
 fn seal_frame(magic: &[u8; 4], version: u16, payload: Vec<u8>) -> Vec<u8> {
-  let mut raw = Vec::with_capacity(6 + payload.len() + 4);
-  raw.extend_from_slice(magic);
-  raw.extend_from_slice(&version.to_le_bytes());
-  raw.extend_from_slice(&payload);
-  raw.extend_from_slice(&crc32c(&raw).to_le_bytes());
-  raw
+  encode_frame(FrameSpec::raw(*magic, version), &payload).unwrap_or_default()
 }
 
 async fn put_legacy_intent(
@@ -189,7 +159,7 @@ async fn put_legacy_intent(
   chunk_cnt: u32,
   origin: TestGcOrigin,
 ) -> TestResult<ObjKey> {
-  let bucket = u8::from(origin == TestGcOrigin::Obsolete);
+  let defer_grace = origin == TestGcOrigin::Obsolete;
   let payload = icode::encode(&LegacyGcIntent {
     pool_id: 1,
     set_id: 0,
@@ -198,26 +168,28 @@ async fn put_legacy_intent(
     key: key.as_str().to_owned(),
     origin,
   });
-  let gkey = k(&format!(
-    "sys/pool/gc/{bucket}/{version:016x}/{}",
-    key.as_str()
-  ))?;
+  let ext = ExtentId::new(PoolId(1), SetId(0), version, key);
+  let gkey = ExtentKeyCodec::encode_gc_intent_key(defer_grace, ext)?;
   meta
-    .put(&gkey, &seal_frame(b"PGCI", 2, payload), raw_absent())
+    .put(&gkey, &seal_frame(b"PGCI", 3, payload), raw_absent())
     .await?;
   Ok(gkey)
 }
 
 async fn put_full_intent(meta: &MemObjStore, intent: &FullGcIntent) -> TestResult<ObjKey> {
-  let bucket = u8::from(intent.origin == TestGcOrigin::Obsolete);
-  let gkey = k(&format!(
-    "sys/pool/gc/{bucket}/{:016x}/{}",
-    intent.version, intent.key
-  ))?;
+  let defer_grace = intent.origin == TestGcOrigin::Obsolete;
+  let obj_key = ObjKey::parse(&intent.key)?;
+  let ext = ExtentId::new(
+    PoolId(intent.pool_id),
+    SetId(intent.set_id),
+    intent.version,
+    &obj_key,
+  );
+  let gkey = ExtentKeyCodec::encode_gc_intent_key(defer_grace, ext)?;
   meta
     .put(
       &gkey,
-      &seal_frame(b"PGCI", 2, icode::encode(intent)),
+      &seal_frame(b"PGCI", 3, icode::encode(intent)),
       raw_absent(),
     )
     .await?;
@@ -226,11 +198,9 @@ async fn put_full_intent(meta: &MemObjStore, intent: &FullGcIntent) -> TestResul
 
 async fn decode_intent(meta: &MemObjStore, gkey: &ObjKey) -> TestResult<FullGcIntent> {
   let data = meta.get(gkey).await?.data;
-  if data.len() < 10 || &data[..4] != b"PGCI" {
-    return Err("invalid PGCI frame".into());
-  }
-  let body = &data[6..data.len() - 4];
-  Ok(icode::decode(body).map_err(|err| format!("decode PGCI failed: {err}"))?)
+  let frame = decode_frame(&data, Some(*b"PGCI"), 0, 64 * 1024)
+    .map_err(|err| format!("invalid PGCI frame: {err}"))?;
+  Ok(icode::decode_exact(frame.payload).map_err(|err| format!("decode PGCI failed: {err}"))?)
 }
 
 async fn seed_shards(drives: &[TestDrive], key: &ObjKey, ver: u64, chunk_cnt: usize) -> TestResult {
@@ -247,12 +217,16 @@ async fn seed_shards(drives: &[TestDrive], key: &ObjKey, ver: u64, chunk_cnt: us
 }
 
 async fn count_drive_shards(drive: &MemObjStore, frag: &str) -> TestResult<usize> {
+  let target_hash = hash64(frag.as_bytes());
   let page = drive.list_page(&ListPageReq::prefix("", 1024)).await?;
   Ok(
     page
       .item_li
       .iter()
-      .filter(|m| m.key.as_str().contains(frag))
+      .filter(|m| {
+        ExtentKeyCodec::decode_shard_key(m.key.as_str())
+          .is_some_and(|(ext, ..)| ext.obj_hash == target_hash)
+      })
       .count(),
   )
 }
@@ -627,7 +601,7 @@ fn lr2_09_handoff_replay_does_not_reset_checkpoint_or_confirmed() -> TestResult 
         key: key.as_str().to_owned(),
       });
       meta
-        .put(&hkey, &seal_frame(b"PGCH", 1, payload), raw_absent())
+        .put(&hkey, &seal_frame(b"PGCH", 2, payload), raw_absent())
         .await?;
       expected.push((gkey, origin, next_chunk_idx));
     }

@@ -3,10 +3,11 @@
 use core::future::Future;
 use std::collections::BTreeMap;
 
+use anydb_obj_common::ExtentKeyCodec;
 use anydb_spi_obj::{
   CodecKind, DeleteCond, ListCursor, ListPageReq, ObjErr, ObjKey, ObjStore, PutCond,
 };
-use crc32c_simd::crc32c;
+use anyframe::{FrameSpec, decode_frame, encode_frame};
 use icode::{Decode, Encode};
 
 use crate::{
@@ -15,7 +16,8 @@ use crate::{
 };
 
 const STATE_MAGIC: [u8; 4] = *b"HLP1";
-const STAGE_ROOT_PREFIX: &str = "sys/heal/stage/";
+const STATE_VERSION: u16 = 2;
+const STAGE_MAX_RESUME_BYTES: usize = 64 * 1024;
 const STAGE_SWEEP_MAX_PER_DRIVE: usize = 256;
 
 #[derive(Debug, Clone)]
@@ -66,50 +68,39 @@ pub(crate) struct ResumeWrite<'a> {
 
 #[derive(Encode, Decode)]
 struct WireResumeState {
-  magic: [u8; 4],
   scan_off: u64,
   bad_mask: Vec<u8>,
-  crc: u32,
   seq: u64,
   scan_crc_state: Option<u32>,
 }
 
-fn state_crc(scan_off: u64, seq: u64, bad_mask: &[u8], scan_crc_state: Option<u32>) -> u32 {
-  let extra = if scan_crc_state.is_some() { 5 } else { 0 };
-  let mut buf = Vec::with_capacity(16 + bad_mask.len() + extra);
-  buf.extend_from_slice(&scan_off.to_le_bytes());
-  buf.extend_from_slice(&seq.to_le_bytes());
-  buf.extend_from_slice(bad_mask);
-  if let Some(crc_state) = scan_crc_state {
-    buf.push(1);
-    buf.extend_from_slice(&crc_state.to_le_bytes());
-  }
-  crc32c(&buf)
-}
-
 impl HealResumeState {
-  fn encode(&self) -> Vec<u8> {
+  fn encode(&self) -> HealResult<Vec<u8>> {
     let bad_u8: Vec<u8> = self.bad_mask.iter().map(|&b| u8::from(b)).collect();
-    let crc = state_crc(self.scan_off, self.seq, &bad_u8, self.scan_crc_state);
-    icode::encode(&WireResumeState {
-      magic: STATE_MAGIC,
+    let payload = icode::encode(&WireResumeState {
       scan_off: self.scan_off,
       bad_mask: bad_u8,
-      crc,
       seq: self.seq,
       scan_crc_state: self.scan_crc_state,
-    })
+    });
+    encode_frame(FrameSpec::raw(STATE_MAGIC, STATE_VERSION), &payload)
+      .map_err(|err| HealErr::Obj(format!("encode resume state failed: {err}").into()))
   }
 
-  fn decode(raw: &[u8], total: usize) -> Option<Self> {
-    let wire: WireResumeState = icode::decode(raw).ok()?;
-    if wire.magic != STATE_MAGIC || wire.bad_mask.len() != total {
-      return None;
+  fn decode(raw: &[u8], total: usize) -> HealResult<Self> {
+    let frame = decode_frame(raw, Some(STATE_MAGIC), 0, STAGE_MAX_RESUME_BYTES)
+      .map_err(|err| HealErr::Obj(format!("decode resume state frame failed: {err}").into()))?;
+    if frame.hdr.format_ver != STATE_VERSION {
+      return Err(HealErr::Obj(
+        format!("unsupported resume state version {}", frame.hdr.format_ver).into(),
+      ));
     }
-    if state_crc(wire.scan_off, wire.seq, &wire.bad_mask, wire.scan_crc_state) != wire.crc {
-      return None;
+    let wire: WireResumeState = icode::decode_exact(frame.payload)
+      .map_err(|err| HealErr::Obj(format!("decode resume state payload failed: {err}").into()))?;
+    if wire.bad_mask.len() != total {
+      return Err(HealErr::Obj("corrupt resume state bad_mask length".into()));
     }
-    Some(Self {
+    Ok(Self {
       scan_off: wire.scan_off,
       seq: wire.seq,
       bad_mask: wire.bad_mask.into_iter().map(|b| b != 0).collect(),
@@ -119,7 +110,7 @@ impl HealResumeState {
 }
 
 pub(crate) fn obj_stage_prefix(generation: u64, key0: &ObjKey) -> String {
-  format!("sys/heal/stage/{generation:016x}/obj/{}/", key0.as_str())
+  ExtentKeyCodec::encode_stage_owner_prefix(generation, key0)
 }
 
 pub(crate) fn stage_key(
@@ -128,19 +119,13 @@ pub(crate) fn stage_key(
   key0: &ObjKey,
   off: u64,
 ) -> HealResult<ObjKey> {
-  ObjKey::parse(&format!(
-    "sys/heal/stage/{generation:016x}/obj/{}/{target_idx}/{off:016x}",
-    key0.as_str()
-  ))
-  .map_err(obj_err)
+  let target_u16 = u16::try_from(target_idx)
+    .map_err(|_| HealErr::Ec(Box::from("target shard index exceeds u16")))?;
+  ExtentKeyCodec::encode_stage_part_key(generation, key0, target_u16, off).map_err(obj_err)
 }
 
 fn state_key(generation: u64, key0: &ObjKey) -> HealResult<ObjKey> {
-  ObjKey::parse(&format!(
-    "sys/heal/stage/{generation:016x}/obj/{}/state",
-    key0.as_str()
-  ))
-  .map_err(obj_err)
+  ExtentKeyCodec::encode_stage_state_key(generation, key0).map_err(obj_err)
 }
 
 pub(crate) async fn list_drive_stage<S: ObjStore>(
@@ -183,10 +168,17 @@ pub(crate) async fn list_drive_stage<S: ObjStore>(
       let Some((target_str, off_hex)) = rel.split_once('/') else {
         continue;
       };
-      let Ok(target_idx) = target_str.parse::<usize>() else {
+      if target_str.len() != 4 || off_hex.len() != 16 {
+        probe.orphan_keys.push((drive_idx, m.key));
+        continue;
+      }
+      let Ok(target_u16) = u16::from_str_radix(target_str, 16) else {
+        probe.orphan_keys.push((drive_idx, m.key));
         continue;
       };
-      if target_idx >= shard_key_li.len() || off_hex.contains('/') {
+      let target_idx = usize::from(target_u16);
+      if target_idx >= shard_key_li.len() {
+        probe.orphan_keys.push((drive_idx, m.key));
         continue;
       }
       if let Ok(off) = u64::from_str_radix(off_hex, 16)
@@ -220,7 +212,7 @@ pub(crate) async fn load_resume_state<S: ObjStore>(
   for (host_idx, key) in state_keys {
     match drive_li[*host_idx].get(key).await {
       Ok(obj) => {
-        if let Some(st) = HealResumeState::decode(&obj.data, bad.len()) {
+        if let Ok(st) = HealResumeState::decode(&obj.data, bad.len()) {
           decoded_li.push(st);
         }
       }
@@ -268,7 +260,7 @@ pub(crate) async fn persist_resume_state<S: ObjStore>(
     bad_mask: req.bad_mask.to_vec(),
     scan_crc_state: req.scan_crc_state,
   }
-  .encode();
+  .encode()?;
   let cond = PutCond::overwrite().with_codec(CodecKind::Raw);
   let mut saved = 0_usize;
   let mut last_err: Option<HealErr> = None;
@@ -288,35 +280,6 @@ pub(crate) async fn persist_resume_state<S: ObjStore>(
   } else {
     Err(last_err.unwrap_or(HealErr::Unrecoverable))
   }
-}
-
-fn is_lower_hex_16(s: &str) -> bool {
-  s.len() == 16
-    && s
-      .bytes()
-      .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn parse_stage_owner(raw: &str) -> Option<(u64, &str)> {
-  let rest = raw.strip_prefix(STAGE_ROOT_PREFIX)?;
-  let (gen_hex, rest) = rest.split_once("/obj/")?;
-  if !is_lower_hex_16(gen_hex) {
-    return None;
-  }
-  let gen_id = u64::from_str_radix(gen_hex, 16).ok()?;
-  if let Some(key0) = rest.strip_suffix("/state") {
-    return (!key0.is_empty()).then_some((gen_id, key0));
-  }
-  let (prefix, off_hex) = rest.rsplit_once('/')?;
-  if !is_lower_hex_16(off_hex) {
-    return None;
-  }
-  let (key0, target_str) = prefix.rsplit_once('/')?;
-  if key0.is_empty() || target_str.is_empty() || !target_str.bytes().all(|b| b.is_ascii_digit()) {
-    return None;
-  }
-  target_str.parse::<usize>().ok()?;
-  Some((gen_id, key0))
 }
 
 /// Removes all staging chunks and resume state for a single `(generation, key0)` across online drives.
@@ -386,7 +349,7 @@ where
   F: FnMut(u64, &str) -> Fut,
   Fut: Future<Output = HealResult<bool>>,
 {
-  if !prefix.starts_with(STAGE_ROOT_PREFIX) {
+  if !prefix.starts_with(ExtentKeyCodec::STAGE_PREFIX) {
     return Err(HealErr::Obj(
       "stage sweep prefix must start with sys/heal/stage/".into(),
     ));
@@ -414,10 +377,10 @@ where
       }
     };
     for meta in &page.item_li {
-      if !meta.key.as_str().starts_with(STAGE_ROOT_PREFIX) {
+      if !meta.key.as_str().starts_with(ExtentKeyCodec::STAGE_PREFIX) {
         continue;
       }
-      let is_stale = match parse_stage_owner(meta.key.as_str()) {
+      let is_stale = match ExtentKeyCodec::decode_stage_owner(meta.key.as_str()) {
         None => true,
         Some((gen_id, key0)) => {
           let cache_key = (gen_id, Box::<str>::from(key0));

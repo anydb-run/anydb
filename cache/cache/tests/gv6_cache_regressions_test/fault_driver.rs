@@ -302,7 +302,7 @@ pub(super) async fn read_region_epoch_from_disk(driver: &FaultFsDriver, path: &s
   out.copy_from_slice(&buf[..n]);
   driver.file_close(f).await.expect("close");
   assert_eq!(&out[0..4], &REGION_MAGIC);
-  u64::from_le_bytes(out[12..20].try_into().expect("epoch bytes"))
+  u64::from_le_bytes(out[16..24].try_into().expect("epoch bytes"))
 }
 
 pub(super) async fn truncate_region_file(driver: &FaultFsDriver, path: &str, new_len: u64) {

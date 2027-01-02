@@ -427,9 +427,9 @@ fn ca1_01_prevents_stale_resurrection_on_overwrite_remove_and_epoch_wrap() {
     r.map_err(|e| format!("read sector: {e}"))?;
     assert_eq!(&sector[..4], &REGION_MAGIC);
     let boundary_epoch = u64::from(u32::MAX);
-    sector[12..20].copy_from_slice(&boundary_epoch.to_le_bytes());
+    sector[16..24].copy_from_slice(&boundary_epoch.to_le_bytes());
     let crc = crc32c(&sector[..REGION_HDR_LEN - 4]);
-    sector[28..32].copy_from_slice(&crc.to_le_bytes());
+    sector[REGION_HDR_LEN - 4..REGION_HDR_LEN].copy_from_slice(&crc.to_le_bytes());
     let (w, _) = f.write_all_at(sector, 0).await;
     w.map_err(|e| format!("write sector: {e}"))?;
     f.close().await.map_err(|e| format!("close raw r0: {e}"))?;

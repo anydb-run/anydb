@@ -10,7 +10,9 @@ use core::{
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
+use anydb_obj_pool::{
+  ClusterCfg, DriveSpec, ErasureSetCfg, ExtentKeyCodec, PoolCfg, PoolCluster, PoolErr,
+};
 use anydb_spi_obj::{
   CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore,
   PutCond, RangeSpec,
@@ -461,7 +463,9 @@ impl GateDrive {
 
 impl ObjStore for GateDrive {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    if self.pause_v1.get() && key.as_str().starts_with("p000o/") {
+    if self.pause_v1.get()
+      && ExtentKeyCodec::decode_shard_key(key.as_str()).is_some_and(|(ext, ..)| ext.version == 1)
+    {
       while self.pause_v1.get() {
         sleep(Duration::from_millis(2)).await;
       }
@@ -726,7 +730,7 @@ fn os1_05_key_lock_repeated_barging_during_hold_and_zero_residue() -> Result<(),
     )));
     assert!(
       t2.as_mut()
-        .is_some_and(|fut| fut.as_mut().poll(&mut cx).is_pending())
+        .is_some_and(|f| f.as_mut().poll(&mut cx).is_pending())
     );
     let mut t3 = pin!(cluster.put_ec(&key, b"t3-seq", PutCond::overwrite()));
     assert!(t3.as_mut().poll(&mut cx).is_pending());
@@ -746,7 +750,7 @@ fn os1_05_key_lock_repeated_barging_during_hold_and_zero_residue() -> Result<(),
     let mut t4 = pin!(cluster.put_ec(&key, b"t4-seq", PutCond::overwrite()));
     assert!(
       t4.as_mut().poll(&mut cx).is_pending(),
-      "T4 must wait behind T3 rather than barging into the released slot"
+      "T4 must wait behind T3"
     );
 
     // T3 runs strictly before T4.
@@ -755,11 +759,7 @@ fn os1_05_key_lock_repeated_barging_during_hold_and_zero_residue() -> Result<(),
 
     assert!(matches!(t4.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
     assert_eq!(cluster.get_ec(&key).await?, b"t4-seq");
-    assert_eq!(
-      cluster.key_lock_table_len(),
-      0,
-      "key lock table must reclaim idle entries down to zero"
-    );
+    assert_eq!(cluster.key_lock_table_len(), 0, "idle locks must drop");
     Ok(())
   }))
 }

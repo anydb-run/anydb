@@ -5,12 +5,12 @@ use std::{cell::Cell, rc::Rc};
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_heal::{
-  HealErr, HealResult, LocatorSwitch, PoolRebalancer, RebalanceCfg, StoreLocatorSwitch,
-  SwitchCommit,
+  HealErr, HealResult, LocatorSwitch, PoolRebalancer, RebalanceCfg, RebalanceCheckpoint,
+  RebalanceStats, SeenGenerations, StoreLocatorSwitch, SwitchCommit,
 };
 use anydb_spi_obj::{
-  Checksum, DeleteCond, DeleteMatch, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
-  ObjStore, PutCond, RangeSpec,
+  Checksum, DeleteCond, DeleteMatch, ListCursor, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
+  ObjResult, ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::Epoch;
 
@@ -318,20 +318,81 @@ fn switch_commit_icode_frame_roundtrips_and_rejects_corruption() {
   };
   let encoded = commit.encode();
   assert_eq!(&encoded[..4], b"MSWT");
-  assert_eq!(u16::from_le_bytes([encoded[4], encoded[5]]), 1);
+  assert_eq!(u16::from_le_bytes([encoded[4], encoded[5]]), 2);
   assert_eq!(SwitchCommit::decode(&encoded).unwrap(), commit);
 
-  // Bitflip triggers CRC32C mismatch.
-  let mut bad_crc = encoded.clone();
-  bad_crc[8] ^= 0x01;
+  // Bitflip in header and payload trigger AnyFrame CRC32C mismatch.
+  let mut bad_hdr = encoded.clone();
+  bad_hdr[8] ^= 0x01;
   assert!(matches!(
-    SwitchCommit::decode(&bad_crc),
+    SwitchCommit::decode(&bad_hdr),
+    Err(HealErr::Switch(_))
+  ));
+  let mut bad_payload = encoded.clone();
+  let last_idx = bad_payload.len() - 1;
+  bad_payload[last_idx] ^= 0x01;
+  assert!(matches!(
+    SwitchCommit::decode(&bad_payload),
+    Err(HealErr::Switch(_))
+  ));
+
+  // Trailing bytes beyond AnyFrame payload_len and unknown incompat_flags are rejected.
+  let mut trailing = encoded.clone();
+  trailing.push(0x42);
+  assert!(matches!(
+    SwitchCommit::decode(&trailing),
+    Err(HealErr::Switch(_))
+  ));
+  let mut bad_incompat = encoded.clone();
+  bad_incompat[11] |= 0x80;
+  let hdr_crc = crc32c_simd::crc32c(&bad_incompat[..20]);
+  bad_incompat[20..24].copy_from_slice(&hdr_crc.to_le_bytes());
+  assert!(matches!(
+    SwitchCommit::decode(&bad_incompat),
     Err(HealErr::Switch(_))
   ));
 
   // Truncated buffer rejected.
   assert!(matches!(
     SwitchCommit::decode(&encoded[..9]),
+    Err(HealErr::Switch(_))
+  ));
+
+  // RebalanceCheckpoint (RCKP v2) roundtrip and negative checks.
+  let mut seen = SeenGenerations::with_capacity(8);
+  seen.insert(("obj/a".into(), 11));
+  let ckpt = RebalanceCheckpoint {
+    next_cursor: Some(ListCursor::new("obj/a")),
+    seen_generations: seen,
+    total: RebalanceStats {
+      migrated: 1,
+      skipped: 2,
+      conflicts: 0,
+      version_conflicts: 0,
+      cleaned_up: 3,
+      bytes_moved: 4096,
+    },
+    batch_cnt: 4,
+    completed: false,
+    stream_chunk_byte: 65536,
+  };
+  let ckpt_raw = ckpt.encode();
+  assert_eq!(&ckpt_raw[..4], b"RCKP");
+  assert_eq!(u16::from_le_bytes([ckpt_raw[4], ckpt_raw[5]]), 2);
+  let ckpt_dec = RebalanceCheckpoint::decode(&ckpt_raw).unwrap();
+  assert_eq!(ckpt_dec.total, ckpt.total);
+  assert_eq!(ckpt_dec.batch_cnt, 4);
+  assert!(ckpt_dec.seen_generations.contains(&("obj/a".into(), 11)));
+  let mut bad_ckpt = ckpt_raw.clone();
+  bad_ckpt[24] ^= 0x55;
+  assert!(matches!(
+    RebalanceCheckpoint::decode(&bad_ckpt),
+    Err(HealErr::Switch(_))
+  ));
+  let mut ckpt_trailing = ckpt_raw;
+  ckpt_trailing.push(0x99);
+  assert!(matches!(
+    RebalanceCheckpoint::decode(&ckpt_trailing),
     Err(HealErr::Switch(_))
   ));
 }

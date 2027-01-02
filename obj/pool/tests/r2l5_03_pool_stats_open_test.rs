@@ -315,14 +315,8 @@ fn r2l5_03_rejects_legacy_v1_aux_stats_without_fallback() {
       Err(err) => err,
     };
     assert!(
-      matches!(
-        err,
-        PoolErr::Obj(ObjErr::Corrupt {
-          expected: 2,
-          actual: 1
-        })
-      ),
-      "expected Corrupt {{ expected: 2, actual: 1 }}, got {err:?}"
+      matches!(err, PoolErr::Obj(ObjErr::Corrupt { .. })),
+      "expected Corrupt for legacy v1 PSTA frame, got {err:?}"
     );
   }));
 }

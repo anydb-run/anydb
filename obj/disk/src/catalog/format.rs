@@ -9,6 +9,7 @@ use std::{
 use anydb_spi_obj::{Checksum, ObjErr, ObjResult};
 use anydb_spi_type::Epoch;
 use crc32c_simd::crc32c;
+use ihash::hash128;
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
   little_endian::{U16, U32, U64},
@@ -94,121 +95,19 @@ impl AsyncSeqWriter {
   }
 }
 
-pub(crate) const FRAME_HEAD_LEN: usize = size_of::<FrameHead>();
-pub(crate) const FRAME_CRC_LEN: usize = size_of::<U32>();
 pub(crate) const IDX_MAGIC: [u8; 4] = *b"CATX";
-pub(crate) const IDX_VERSION: u16 = 6;
-pub(crate) const IDX_FOOTER_LEN: usize = 68;
-const MAX_U48: u64 = (1_u64 << 48) - 1;
+pub(crate) const IDX_VERSION: u16 = 7;
+pub(crate) const IDX_FOOTER_LEN: usize = 80;
+const LEAF_ROW_LEN: usize = 96;
+const DIGEST_ALG_NONE: u8 = 0;
+const DIGEST_ALG_IHASH128: u8 = 1;
 
 const FLAG_TOMBSTONE: u8 = 1 << 7;
 
-const _: [(); 1] = [(); (size_of::<FrameHead>() == 10) as usize];
 const _: [(); 1] = [(); (size_of::<IdxFooterWire>() == IDX_FOOTER_LEN) as usize];
-const _: [(); 1] = [(); (size_of::<LeafRow>() == 59) as usize];
+const _: [(); 1] = [(); (size_of::<LeafRow>() == LEAF_ROW_LEN) as usize];
 
-/// Fixed 10-byte zero-copy header shared by small framed metadata blobs (`catalog.man`, `vol_bind.bin`).
-#[derive(
-  Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
-)]
-#[repr(C)]
-pub(crate) struct FrameHead {
-  pub(crate) magic: [u8; 4],
-  pub(crate) version: U16,
-  pub(crate) payload_len: U32,
-}
-
-/// Appends `payload` and a 4-byte CRC32C trailer over `payload` after `head_bytes`.
-pub(crate) fn encode_header_crc_frame(head_bytes: &[u8], payload: &[u8]) -> Vec<u8> {
-  let crc = U32::new(crc32c(payload));
-  let mut out = Vec::with_capacity(head_bytes.len() + payload.len() + FRAME_CRC_LEN);
-  out.extend_from_slice(head_bytes);
-  out.extend_from_slice(payload);
-  out.extend_from_slice(crc.as_bytes());
-  out
-}
-
-/// Verifies a trailing 4-byte CRC32C over `covered`.
-pub(crate) fn verify_crc32c_tail(covered: &[u8], tail_crc_bytes: &[u8]) -> ObjResult<()> {
-  let want_crc = U32::ref_from_bytes(tail_crc_bytes)
-    .map_err(|_| ObjErr::Corrupt {
-      expected: FRAME_CRC_LEN as u32,
-      actual: tail_crc_bytes.len() as u32,
-    })?
-    .get();
-  let got_crc = crc32c(covered);
-  if got_crc != want_crc {
-    return Err(ObjErr::Corrupt {
-      expected: want_crc,
-      actual: got_crc,
-    });
-  }
-  Ok(())
-}
-
-/// Encodes `payload` into `[FrameHead | payload | crc32c(head || payload)]`.
-pub(crate) fn encode_frame(magic: [u8; 4], version: u16, payload: &[u8]) -> ObjResult<Vec<u8>> {
-  let payload_len = u32::try_from(payload.len())
-    .map_err(|_| ObjErr::Backend("framed metadata payload exceeds u32".into()))?;
-  let head = FrameHead {
-    magic,
-    version: U16::new(version),
-    payload_len: U32::new(payload_len),
-  };
-  let mut out = Vec::with_capacity(FRAME_HEAD_LEN + payload.len() + FRAME_CRC_LEN);
-  out.extend_from_slice(head.as_bytes());
-  out.extend_from_slice(payload);
-  let crc = U32::new(crc32c(&out));
-  out.extend_from_slice(crc.as_bytes());
-  Ok(out)
-}
-
-/// Decodes and validates `[FrameHead | payload | crc32c(head || payload)]`, returning `payload`.
-pub(crate) fn decode_frame(raw: &[u8], magic: [u8; 4], version: u16) -> ObjResult<&[u8]> {
-  let min_len = FRAME_HEAD_LEN + FRAME_CRC_LEN;
-  if raw.len() < min_len {
-    return Err(ObjErr::Corrupt {
-      expected: min_len as u32,
-      actual: raw.len() as u32,
-    });
-  }
-  let head = FrameHead::ref_from_bytes(&raw[..FRAME_HEAD_LEN]).map_err(|_| ObjErr::Corrupt {
-    expected: FRAME_HEAD_LEN as u32,
-    actual: raw.len() as u32,
-  })?;
-  if head.magic != magic {
-    return Err(ObjErr::Corrupt {
-      expected: u32::from_le_bytes(magic),
-      actual: u32::from_le_bytes(head.magic),
-    });
-  }
-  let got_ver = head.version.get();
-  if got_ver != version {
-    return Err(ObjErr::Corrupt {
-      expected: u32::from(version),
-      actual: u32::from(got_ver),
-    });
-  }
-  let payload_len = head.payload_len.get() as usize;
-  let expected_len = FRAME_HEAD_LEN
-    .checked_add(payload_len)
-    .and_then(|v| v.checked_add(FRAME_CRC_LEN))
-    .ok_or(ObjErr::Corrupt {
-      expected: u32::MAX,
-      actual: raw.len().min(u32::MAX as usize) as u32,
-    })?;
-  if raw.len() != expected_len {
-    return Err(ObjErr::Corrupt {
-      expected: expected_len.min(u32::MAX as usize) as u32,
-      actual: raw.len().min(u32::MAX as usize) as u32,
-    });
-  }
-  let crc_off = FRAME_HEAD_LEN + payload_len;
-  verify_crc32c_tail(&raw[..crc_off], &raw[crc_off..])?;
-  Ok(&raw[FRAME_HEAD_LEN..crc_off])
-}
-
-/// Fixed 68-byte zero-copy footer anchored at the end of every catalog LSM segment.
+/// Fixed 80-byte (`5 * 16B`) aligned footer anchored at the end of every catalog LSM segment.
 #[derive(
   Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
 )]
@@ -217,16 +116,19 @@ pub(crate) struct IdxFooterWire {
   pub(crate) magic: [u8; 4],
   pub(crate) version: U16,
   pub(crate) tree_height: U16,
+  pub(crate) compat_flags: U16,
+  pub(crate) incompat_flags: U16,
   pub(crate) root_block_id: U32,
   pub(crate) leaf_cnt: U32,
+  pub(crate) ef_len: U32,
   pub(crate) total_entries: U64,
   pub(crate) checkpoint_lsn: U64,
   pub(crate) max_version: U64,
   pub(crate) idx_gen: U64,
-  pub(crate) ef_len: U32,
   pub(crate) fence_len: U32,
   pub(crate) filter_len: U32,
   pub(crate) tail_crc32c: U32,
+  pub(crate) reserved: [u8; 8],
   pub(crate) footer_crc32c: U32,
 }
 
@@ -253,94 +155,101 @@ pub(crate) enum CatalogSlot {
   Tombstone { lsn: u64, epoch: Epoch },
 }
 
-/// Fixed 59-byte zero-copy unaligned row stored in each catalog leaf block.
+/// Fixed 96-byte (`6 * 16B`) self-verifying row stored in each catalog leaf block (`CATX` v7).
 ///
 /// `key_len` is omitted because the paired `prefix_block` already provides exact key bytes.
-/// `checksum_alg`, `codec`, `stream_class`, `high_entropy_hint`, and `is_tombstone` are packed
-/// into a single `packed_flags` byte.
+/// Carries full 64-bit `vol_id`/`offset`/`size_byte`, 128-bit `content_digest`, and per-row CRC32C.
 #[derive(
   Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
 )]
 #[repr(C)]
 pub(crate) struct LeafRow {
-  pub(crate) vol_lo: U32,
-  pub(crate) off_lo: U32,
-  pub(crate) size_lo: U32,
-  pub(crate) stored_len: U32,
-  pub(crate) checksum_val: U32,
-  pub(crate) vol_hi: U16,
-  pub(crate) off_hi: U16,
-  pub(crate) size_hi: U16,
-  pub(crate) packed_flags: u8,
+  pub(crate) vol_id: U64,
+  pub(crate) offset: U64,
+  pub(crate) size_byte: U64,
   pub(crate) obj_gen: U64,
   pub(crate) etag: U64,
   pub(crate) epoch: U64,
   pub(crate) lsn: U64,
-}
-
-#[inline]
-fn split_u48(val: u64, label: &str) -> ObjResult<(U32, U16)> {
-  if val > MAX_U48 {
-    return Err(ObjErr::InvalidArg(
-      format!("{label} {val} exceeds 48-bit catalog limit").into(),
-    ));
-  }
-  Ok((U32::new(val as u32), U16::new((val >> 32) as u16)))
-}
-
-#[inline]
-const fn join_u48(lo: U32, hi: U16) -> u64 {
-  (lo.get() as u64) | ((hi.get() as u64) << 32)
+  pub(crate) content_digest: [u8; 16],
+  pub(crate) stored_len: U32,
+  pub(crate) checksum_val: U32,
+  pub(crate) packed_flags: u8,
+  pub(crate) digest_alg: u8,
+  pub(crate) reserved: [u8; 10],
+  pub(crate) row_crc32c: U32,
 }
 
 impl LeafRow {
   pub(crate) fn from_slot(slot: &CatalogSlot) -> ObjResult<Self> {
-    match *slot {
+    let mut row = match *slot {
       CatalogSlot::Put(entry) => {
-        let (vol_lo, vol_hi) = split_u48(entry.vol_id, "vol_id")?;
-        let (off_lo, off_hi) = split_u48(entry.offset, "offset")?;
-        let (size_lo, size_hi) = split_u48(entry.size_byte, "size_byte")?;
         let packed_flags = pack_meta_flags(
           entry.checksum.alg,
           entry.codec,
           entry.stream_class,
           entry.high_entropy_hint,
         );
-        Ok(Self {
-          vol_lo,
-          off_lo,
-          size_lo,
-          stored_len: U32::new(entry.stored_len),
-          checksum_val: U32::new(entry.checksum.value),
-          vol_hi,
-          off_hi,
-          size_hi,
-          packed_flags,
+        let mut seed = [0_u8; 20];
+        seed[0..8].copy_from_slice(&entry.etag.to_le_bytes());
+        seed[8..16].copy_from_slice(&entry.size_byte.to_le_bytes());
+        seed[16..20].copy_from_slice(&entry.checksum.value.to_le_bytes());
+        Self {
+          vol_id: U64::new(entry.vol_id),
+          offset: U64::new(entry.offset),
+          size_byte: U64::new(entry.size_byte),
           obj_gen: U64::new(entry.obj_gen),
           etag: U64::new(entry.etag),
           epoch: U64::new(entry.epoch.0),
           lsn: U64::new(entry.lsn),
-        })
+          content_digest: hash128(&seed).to_le_bytes(),
+          stored_len: U32::new(entry.stored_len),
+          checksum_val: U32::new(entry.checksum.value),
+          packed_flags,
+          digest_alg: DIGEST_ALG_IHASH128,
+          reserved: [0_u8; 10],
+          row_crc32c: U32::new(0),
+        }
       }
-      CatalogSlot::Tombstone { lsn, epoch } => Ok(Self {
-        vol_lo: U32::new(0),
-        off_lo: U32::new(0),
-        size_lo: U32::new(0),
-        stored_len: U32::new(0),
-        checksum_val: U32::new(0),
-        vol_hi: U16::new(0),
-        off_hi: U16::new(0),
-        size_hi: U16::new(0),
-        packed_flags: FLAG_TOMBSTONE,
+      CatalogSlot::Tombstone { lsn, epoch } => Self {
+        vol_id: U64::new(0),
+        offset: U64::new(0),
+        size_byte: U64::new(0),
         obj_gen: U64::new(0),
         etag: U64::new(0),
         epoch: U64::new(epoch.0),
         lsn: U64::new(lsn),
-      }),
-    }
+        content_digest: [0_u8; 16],
+        stored_len: U32::new(0),
+        checksum_val: U32::new(0),
+        packed_flags: FLAG_TOMBSTONE,
+        digest_alg: DIGEST_ALG_NONE,
+        reserved: [0_u8; 10],
+        row_crc32c: U32::new(0),
+      },
+    };
+    let crc = crc32c(&row.as_bytes()[..LEAF_ROW_LEN - 4]);
+    row.row_crc32c = U32::new(crc);
+    Ok(row)
   }
 
   pub(crate) fn to_slot(self, key_len: usize) -> ObjResult<CatalogSlot> {
+    let want_crc = self.row_crc32c.get();
+    let got_crc = crc32c(&self.as_bytes()[..LEAF_ROW_LEN - 4]);
+    if got_crc != want_crc {
+      return Err(ObjErr::Corrupt {
+        expected: want_crc,
+        actual: got_crc,
+      });
+    }
+    if self.reserved != [0_u8; 10]
+      || (self.digest_alg != DIGEST_ALG_NONE && self.digest_alg != DIGEST_ALG_IHASH128)
+    {
+      return Err(ObjErr::Corrupt {
+        expected: 0,
+        actual: u32::from(self.digest_alg),
+      });
+    }
     if (self.packed_flags & FLAG_TOMBSTONE) != 0 {
       return Ok(CatalogSlot::Tombstone {
         lsn: self.lsn.get(),
@@ -353,9 +262,9 @@ impl LeafRow {
       actual: key_len.min(u32::MAX as usize) as u32,
     })?;
     Ok(CatalogSlot::Put(CatalogEntry {
-      vol_id: join_u48(self.vol_lo, self.vol_hi),
-      offset: join_u48(self.off_lo, self.off_hi),
-      size_byte: join_u48(self.size_lo, self.size_hi),
+      vol_id: self.vol_id.get(),
+      offset: self.offset.get(),
+      size_byte: self.size_byte.get(),
       stored_len: self.stored_len.get(),
       key_len: key_len_u16,
       obj_gen: self.obj_gen.get(),
@@ -375,16 +284,19 @@ pub(crate) fn encode_footer(f: &IdxFooter) -> [u8; IDX_FOOTER_LEN] {
     magic: IDX_MAGIC,
     version: U16::new(IDX_VERSION),
     tree_height: U16::new(f.tree_height),
+    compat_flags: U16::new(0),
+    incompat_flags: U16::new(0),
     root_block_id: U32::new(f.root_block_id),
     leaf_cnt: U32::new(f.leaf_cnt),
+    ef_len: U32::new(f.ef_len),
     total_entries: U64::new(f.total_entries),
     checkpoint_lsn: U64::new(f.checkpoint_lsn),
     max_version: U64::new(f.max_version),
     idx_gen: U64::new(f.idx_gen),
-    ef_len: U32::new(f.ef_len),
     fence_len: U32::new(f.fence_len),
     filter_len: U32::new(f.filter_len),
     tail_crc32c: U32::new(f.tail_crc32c),
+    reserved: [0_u8; 8],
     footer_crc32c: U32::new(0),
   };
   let crc = Checksum::crc32c(&wire.as_bytes()[..IDX_FOOTER_LEN - 4]).value;
@@ -416,6 +328,18 @@ pub(crate) fn decode_footer(raw: &[u8], file_len: u64) -> ObjResult<IdxFooter> {
     return Err(ObjErr::Corrupt {
       expected: u32::from(IDX_VERSION),
       actual: u32::from(version),
+    });
+  }
+  let incompat = wire.incompat_flags.get();
+  if incompat != 0 {
+    return Err(ObjErr::Protocol(
+      format!("unsupported CATX incompat_flags={incompat:#x}").into(),
+    ));
+  }
+  if wire.reserved != [0_u8; 8] {
+    return Err(ObjErr::Corrupt {
+      expected: 0,
+      actual: 1,
     });
   }
   let want_crc = wire.footer_crc32c.get();

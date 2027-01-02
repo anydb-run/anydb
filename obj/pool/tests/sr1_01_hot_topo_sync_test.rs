@@ -10,7 +10,7 @@ use anydb_obj_pool::{
 };
 use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{PoolId, SetId};
-use crc32c_simd::crc32c;
+use anyframe::{FrameSpec, encode_frame};
 use ec_stripe::EcProfile;
 use icode::Encode;
 use ihash::{HashMap, HashMapExt};
@@ -357,6 +357,7 @@ async fn sr1_01_vol_uuid_conflict_and_corrupt_locator_len_rejected() -> TestResu
   }
   #[derive(Encode)]
   struct BadTopo<'a> {
+    alg_id: u8,
     cluster_gen: u64,
     max_ec_width: u16,
     pools: Vec<BadPool<'a>>,
@@ -365,6 +366,7 @@ async fn sr1_01_vol_uuid_conflict_and_corrupt_locator_len_rejected() -> TestResu
   let eps: Vec<Box<str>> = (0..3).map(|i| format!("bad-d{i}").into()).collect();
   let online = [true, true, true];
   let wire = BadTopo {
+    alg_id: 1,
     cluster_gen: 1,
     max_ec_width: 8,
     pools: vec![BadPool {
@@ -388,13 +390,7 @@ async fn sr1_01_vol_uuid_conflict_and_corrupt_locator_len_rejected() -> TestResu
       }],
     }],
   };
-  let mut raw = Vec::from(*b"PTOP");
-  raw.extend_from_slice(&4_u16.to_le_bytes());
-  raw.push(1);
-  raw.extend_from_slice(&0_u32.to_le_bytes());
-  raw.extend_from_slice(&icode::encode(&wire));
-  let crc = crc32c(&raw);
-  raw.extend_from_slice(&crc.to_le_bytes());
+  let raw = encode_frame(FrameSpec::raw(*b"PTOP", 5), &icode::encode(&wire))?;
 
   let corrupt_meta = MemObjStore::new();
   corrupt_meta

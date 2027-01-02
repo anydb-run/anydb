@@ -1,6 +1,5 @@
 //! Compress -> CRC32C -> EC write pipeline, shard fan-out, and CAS catalog commit.
 
-use core::cell::Cell;
 use std::rc::Rc;
 
 use anydb_spi_obj::{
@@ -8,20 +7,17 @@ use anydb_spi_obj::{
   ObjResult, ObjStore, PutCond,
 };
 use anydb_spi_type::Epoch;
+use crc32c_simd::{crc32c, crc32c_combine};
 use hio_exec::now_instant;
 use hio_sync::KeySlotGuard;
-use ihash::hash64;
 
-use super::{
-  pipeline::{WRITE_PIPELINE_WINDOW, run_chunk_write_window},
-  tail::{TailHandoffReq, settle_write_quorum_outcome},
-};
+use super::pipeline::{WRITE_PIPELINE_WINDOW, run_chunk_write_window};
 use crate::{
-  catalog::{make_chunk_shard_key, obj_entry_key},
+  catalog::obj_entry_key,
   cluster::{PoolCluster, WriteTarget},
   commit::CatalogBase,
   error::{PoolErr, PoolResult},
-  hedged::{TailCancelToken, WriteQuorumCfg, join_writes_quorum_with_tail},
+  hedged::TailCancelToken,
   io::{
     CasCommitInput, ChunkWriteOut, ChunkWriteOwnedReq, ChunkWriteReq, PreparedCasWrite, PutEcOpts,
   },
@@ -71,19 +67,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
 impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B, M> {
   /// Writes `data` using the cluster's default checksum algorithm into any active pool.
   pub async fn put_ec(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> PoolResult<ObjMeta> {
-    let alg = self.state.borrow().cfg.checksum_alg;
-    let checksum = Checksum::compute(alg, data);
     self
-      .put_ec_normal(
-        key,
-        data,
-        PutEcOpts {
-          cond,
-          checksum,
-          tier: None,
-        },
-        false,
-      )
+      .put_ec_normal(key, data, cond, None, None, false)
       .await
       .map(|(meta, _)| meta)
   }
@@ -96,19 +81,8 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
     cond: PutCond,
     tier: &str,
   ) -> PoolResult<ObjMeta> {
-    let alg = self.state.borrow().cfg.checksum_alg;
-    let checksum = Checksum::compute(alg, data);
     self
-      .put_ec_normal(
-        key,
-        data,
-        PutEcOpts {
-          cond,
-          checksum,
-          tier: Some(tier),
-        },
-        false,
-      )
+      .put_ec_normal(key, data, cond, None, Some(tier), false)
       .await
       .map(|(meta, _)| meta)
   }
@@ -270,24 +244,13 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
     })
   }
 
-  pub(super) async fn put_shard(
-    drive: B,
-    key: ObjKey,
-    bytes: Vec<u8>,
-    cond: PutCond,
-  ) -> ObjResult<ObjMeta> {
-    drive.put(&key, &bytes, cond).await
-  }
-
   pub(crate) async fn write_chunk_shards(
     &self,
     key: &ObjKey,
     prep: &PreparedCasWrite<B>,
     req: ChunkWriteReq<'_>,
   ) -> Result<ChunkWriteOut, (PoolErr, bool)> {
-    self
-      .write_chunk_shards_margin_pool(key, prep, req, Self::put_shard)
-      .await
+    self.write_chunk_slab(key, prep, req).await
   }
 
   /// Encodes one owned chunk buffer, recycles it into `LocalShardPool` immediately, and
@@ -305,26 +268,17 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       precomputed_crc32c,
     } = req;
     let raw_len = raw_chunk.len() as u32;
-    let encoded =
-      self.encode_chunk_to_shards(&raw_chunk, cond, &prep.target.codec, precomputed_crc32c);
+    let raw_crc = precomputed_crc32c.unwrap_or_else(|| crc32c(&raw_chunk));
+    let encoded = self.encode_chunk_to_slab(&raw_chunk, cond, &prep.target.codec, Some(raw_crc));
     self.state.borrow().shard_pool.release(raw_chunk);
-    let (chunk_codec, chunk_high_entropy, stored_len, stored_crc, shard_li) =
+    let (chunk_codec, chunk_high_entropy, stored_len, stored_crc, slab) =
       encoded.map_err(|err| (err, false))?;
     let shard_cond = PutCond::if_absent()
       .with_codec(CodecKind::Raw)
       .with_high_entropy_hint(chunk_high_entropy)
       .with_stream_class(cond.stream_class);
     let (all_written, margin, abandoned_inflight) = self
-      .dispatch_shard_bufs(
-        key,
-        prep,
-        ShardDispatchBatch {
-          chunk_idx,
-          shard_li,
-          shard_cond,
-        },
-        Self::put_shard,
-      )
+      .dispatch_shard_slab(key, prep, chunk_idx, slab, shard_cond)
       .await?;
 
     Ok(ChunkWriteOut {
@@ -337,114 +291,52 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
         tier_id: 0,
         dict_id: 0,
       },
+      raw_crc32c: raw_crc,
       all_written,
       margin,
       abandoned_inflight,
     })
   }
 
-  pub(super) async fn dispatch_shard_bufs<Fut: Future<Output = ObjResult<ObjMeta>> + 'static>(
+  async fn write_chunk_slab(
     &self,
     key: &ObjKey,
     prep: &PreparedCasWrite<B>,
-    batch: ShardDispatchBatch,
-    put: fn(B, ObjKey, Vec<u8>, PutCond) -> Fut,
-  ) -> Result<(bool, u8, bool), (PoolErr, bool)> {
-    let ShardDispatchBatch {
+    req: ChunkWriteReq<'_>,
+  ) -> Result<ChunkWriteOut, (PoolErr, bool)> {
+    let ChunkWriteReq {
       chunk_idx,
-      shard_li,
-      shard_cond,
-    } = batch;
-    let mut put_jobs = Vec::with_capacity(prep.drive_li.len());
-    for (shard_idx, ((ep, drive_opt), shard_buf)) in prep.drive_li.iter().zip(shard_li).enumerate()
-    {
-      let Some(drive) = drive_opt.as_ref() else {
-        continue;
-      };
-      let shard_key = make_chunk_shard_key(
-        prep.target.pool_id,
-        prep.target.set_id,
-        prep.new_ver,
-        chunk_idx,
-        key,
-        shard_idx,
-      )
+      raw_chunk,
+      cond,
+      precomputed_crc32c,
+    } = req;
+    let raw_crc = precomputed_crc32c.unwrap_or_else(|| crc32c(raw_chunk));
+    let (chunk_codec, chunk_high_entropy, stored_len, stored_crc, slab) = self
+      .encode_chunk_to_slab(raw_chunk, cond, &prep.target.codec, Some(raw_crc))
       .map_err(|err| (err, false))?;
-      put_jobs.push((
-        shard_idx,
-        ep.as_ref(),
-        drive.clone(),
-        shard_key,
-        shard_buf,
-        shard_cond.clone(),
-      ));
-    }
+    let shard_cond = PutCond::if_absent()
+      .with_codec(CodecKind::Raw)
+      .with_high_entropy_hint(chunk_high_entropy)
+      .with_stream_class(cond.stream_class);
+    let (all_written, margin, abandoned_inflight) = self
+      .dispatch_shard_slab(key, prep, chunk_idx, slab, shard_cond)
+      .await?;
 
-    let attempted_all = put_jobs.len() == prep.drive_li.len();
-    let profile = prep.target.codec.profile();
-    let domains: Vec<&str> = prep.durability.domain_li.iter().map(Box::as_ref).collect();
-    let durability = &prep.durability;
-    let tail_window = self.adaptive_write_tail_window(&prep.drive_li);
-    let saw_cancelled = Rc::new(Cell::new(false));
-    let outcome = join_writes_quorum_with_tail(
-      WriteQuorumCfg {
-        needed: durability.needed,
-        tail_window,
+    Ok(ChunkWriteOut {
+      meta: ChunkMeta {
+        raw_len: raw_chunk.len() as u32,
+        stored_len,
+        stored_crc32c: stored_crc,
+        codec: chunk_codec,
+        high_entropy_hint: chunk_high_entropy,
+        tier_id: 0,
+        dict_id: 0,
       },
-      put_jobs
-        .into_iter()
-        .map(|(shard_idx, ep, drive, shard_key, shard_buf, shard_cond)| {
-          let fut = put(drive, shard_key, shard_buf, shard_cond);
-          let saw_cancelled = Rc::clone(&saw_cancelled);
-          (shard_idx, ep, async move {
-            let res = fut.await;
-            if matches!(res, Err(ObjErr::Cancelled)) {
-              saw_cancelled.set(true);
-            }
-            res
-          })
-        }),
-      |slots| {
-        verify_confirmed_fault_domain_budget(
-          profile,
-          &domains,
-          slots,
-          durability.fault_budget,
-          durability.meta_fault_tolerance,
-        )
-        .is_ok()
-      },
-      |ep, elapsed| self.record_drive_ok(ep, elapsed),
-      |ep| self.record_drive_err(ep),
-      |ep| self.record_drive_slow(ep),
-    )
-    .await;
-
-    let settled = settle_write_quorum_outcome(
-      outcome,
-      profile,
-      durability,
-      attempted_all,
-      saw_cancelled.get(),
-    )?;
-    if settled.tail_writes.is_empty() {
-      return Ok((settled.sync_ok, settled.margin, settled.sync_abandoned));
-    }
-    let handed_off = self.handoff_write_tails(
-      TailHandoffReq {
-        key: key.clone(),
-        pool_id: prep.target.pool_id,
-        set_id: prep.target.set_id,
-        version: prep.new_ver,
-        tail_cancel: Rc::clone(&prep.tail_cancel),
-      },
-      settled.tail_writes,
-    );
-    if handed_off {
-      Ok((settled.sync_ok, settled.margin, true))
-    } else {
-      Ok((false, settled.margin, true))
-    }
+      raw_crc32c: raw_crc,
+      all_written,
+      margin,
+      abandoned_inflight,
+    })
   }
 
   pub(super) async fn write_chunk_shards_margin_pool<
@@ -493,6 +385,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
         tier_id: 0,
         dict_id: 0,
       },
+      raw_crc32c: precomputed_crc32c.unwrap_or_else(|| crc32c(raw_chunk)),
       all_written,
       margin,
       abandoned_inflight,
@@ -511,7 +404,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
     let alg = self.state.borrow().cfg.checksum_alg;
     let checksum = Checksum::compute(alg, data);
     let prep = self.prepare_inline_cas_write(key, &cond).await?;
-    let etag = hash64(data) ^ prep.new_ver;
+    let etag = u64::from(checksum.value).rotate_left(32) ^ (data.len() as u64) ^ prep.new_ver;
     let obj_high_entropy = cond.high_entropy_hint;
     let gc_guard = self.new_noop_gc_guard(key);
     self
@@ -556,7 +449,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
     opts: PutEcOpts<'_>,
   ) -> PoolResult<ObjMeta> {
     self
-      .put_ec_normal(key, data, opts, true)
+      .put_ec_normal(key, data, opts.cond, Some(opts.checksum), opts.tier, true)
       .await
       .map(|(meta, _)| meta)
   }
@@ -568,24 +461,31 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
     data: &[u8],
     opts: PutEcOpts<'_>,
   ) -> PoolResult<(ObjMeta, u8)> {
-    self.put_ec_normal(key, data, opts, true).await
+    self
+      .put_ec_normal(key, data, opts.cond, Some(opts.checksum), opts.tier, true)
+      .await
   }
 
   async fn put_ec_normal(
     &self,
     key: &ObjKey,
     data: &[u8],
-    opts: PutEcOpts<'_>,
+    cond: PutCond,
+    expected_opt: Option<Checksum>,
+    tier: Option<&str>,
     verify_expected: bool,
   ) -> PoolResult<(ObjMeta, u8)> {
-    let PutEcOpts {
-      cond,
-      checksum: expected,
-      tier,
-    } = opts;
-    if verify_expected {
-      expected.verify(data)?;
-    }
+    let default_alg = self.state.borrow().cfg.checksum_alg;
+    let expected = match expected_opt {
+      Some(c) => {
+        if verify_expected {
+          c.verify(data)?;
+        }
+        Some(c)
+      }
+      None if default_alg != ChecksumAlg::Crc32c => Some(Checksum::compute(default_alg, data)),
+      None => None,
+    };
 
     let prep = self.prepare_cas_write(key, &cond, tier).await?;
     let chunk_limit = chunk_limit_for_profile(prep.target.codec.profile(), cond.stream_class);
@@ -601,8 +501,10 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
     let mut any_partial_write = false;
     let mut any_abandoned_inflight = false;
     let mut min_margin = u8::MAX;
-    let single_chunk_crc32c =
-      (raw_slices.len() == 1 && expected.alg == ChecksumAlg::Crc32c).then_some(expected.value);
+    let single_chunk_crc32c = match expected {
+      Some(c) if raw_slices.len() == 1 && c.alg == ChecksumAlg::Crc32c => Some(c.value),
+      _ => None,
+    };
 
     let mut gc_guard =
       self.new_unpublished_guard(key, prep.target.pool_id, prep.target.set_id, prep.new_ver);
@@ -611,7 +513,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
     let outputs = if raw_slices.len() == 1 {
       gc_guard.record_chunk(1);
       match self
-        .write_chunk_shards_margin_pool(
+        .write_chunk_slab(
           key,
           &prep,
           ChunkWriteReq {
@@ -620,7 +522,6 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
             cond: &cond,
             precomputed_crc32c: single_chunk_crc32c,
           },
-          Self::put_shard,
         )
         .await
       {
@@ -649,7 +550,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
           Ok(())
         },
         |chunk_idx| {
-          self.write_chunk_shards_margin_pool(
+          self.write_chunk_slab(
             key,
             &prep,
             ChunkWriteReq {
@@ -658,7 +559,6 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
               cond: &cond,
               precomputed_crc32c: None,
             },
-            Self::put_shard,
           )
         },
       )
@@ -676,7 +576,13 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       }
     };
 
-    for out in outputs {
+    let mut combined_crc = 0_u32;
+    for (idx, out) in outputs.into_iter().enumerate() {
+      if idx == 0 {
+        combined_crc = out.raw_crc32c;
+      } else {
+        combined_crc = crc32c_combine(combined_crc, out.raw_crc32c, raw_slices[idx].len() as u64);
+      }
       any_partial_write |= !out.all_written;
       any_abandoned_inflight |= out.abandoned_inflight;
       min_margin = min_margin.min(out.margin);
@@ -688,9 +594,11 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       chunk_metas.push(cmeta);
     }
 
+    let final_checksum =
+      expected.unwrap_or_else(|| Checksum::new(ChecksumAlg::Crc32c, combined_crc));
     let obj_codec = any_compressed_codec.unwrap_or(CodecKind::Raw);
     let obj_high_entropy = cond.high_entropy_hint || all_high_entropy;
-    let etag = hash64(data) ^ prep.new_ver;
+    let etag = u64::from(final_checksum.value).rotate_left(32) ^ (data.len() as u64) ^ prep.new_ver;
     let tail_cancel = Rc::clone(&prep.tail_cancel);
     let meta = self
       .commit_cas_entry(
@@ -702,7 +610,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
           target: prep.target,
           orig_len: data.len() as u64,
           etag,
-          checksum: expected,
+          checksum: final_checksum,
           epoch: prep.epoch,
           new_ver: prep.new_ver,
           obj_codec,

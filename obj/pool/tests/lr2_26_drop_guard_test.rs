@@ -1,6 +1,9 @@
 //! LR2_26 regression tests: drop guard for unpublished and obsolete EC extents on cancelled
 //! futures across unary, streaming, packed, compaction, and relocation write paths.
 
+#[path = "lr2_26_drop_guard_test/drive.rs"]
+mod drive;
+
 use core::{
   cell::Cell,
   error::Error,
@@ -16,16 +19,20 @@ use std::{
 };
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
+use anydb_obj_pool::{
+  ClusterCfg, DriveSpec, ErasureSetCfg, ExtentKeyCodec, PoolCfg, PoolCluster, PoolErr,
+};
 use anydb_spi_obj::{
   CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
-  ObjStore, ObjStreamStore, PackWriteItem, PutCond, RangeSpec, ReadPage, ReadPageReq, StreamGetReq,
-  StreamPutInit, UnsupportedPinned,
+  ObjStore, ObjStreamStore, PackWriteItem, PutCond, RangeSpec, ReadPage, ReadPageReq,
+  StreamPutInit,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
+use drive::BlockDrive;
 use ec_stripe::EcProfile;
 use hio::Runtime;
 use hio_exec::yield_now;
+use ihash::hash64;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type TestCluster = PoolCluster<BlockDrive, FaultMeta>;
@@ -36,123 +43,6 @@ const GC_OBSOLETE_PREFIX: &str = "sys/pool/gc/1/";
 const HANDOFF_PREFIX: &str = "sys/pool/handoff/";
 const GRACE: Duration = Duration::from_secs(30);
 const MAX_DROP_GC_QUEUE: usize = 4096;
-
-#[derive(Clone, Default)]
-struct DriveFault {
-  hang_puts: bool,
-  hang_streams: bool,
-  hits: usize,
-  stream_hits: usize,
-}
-
-#[derive(Clone)]
-struct BlockDrive {
-  inner: MemObjStore,
-  fault: Rc<RefCell<DriveFault>>,
-}
-
-impl BlockDrive {
-  fn new() -> Self {
-    Self {
-      inner: MemObjStore::new(),
-      fault: Rc::new(RefCell::new(DriveFault::default())),
-    }
-  }
-
-  fn set_hang_puts(&self, hang: bool) {
-    self.fault.borrow_mut().hang_puts = hang;
-  }
-
-  fn set_hang_streams(&self, hang: bool) {
-    self.fault.borrow_mut().hang_streams = hang;
-  }
-
-  fn reset_faults(&self) {
-    let mut f = self.fault.borrow_mut();
-    f.hang_puts = false;
-    f.hang_streams = false;
-    f.hits = 0;
-    f.stream_hits = 0;
-  }
-
-  fn hits(&self) -> usize {
-    self.fault.borrow().hits
-  }
-
-  fn stream_hits(&self) -> usize {
-    self.fault.borrow().stream_hits
-  }
-}
-
-impl ObjStore for BlockDrive {
-  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    let hang = {
-      let mut f = self.fault.borrow_mut();
-      f.hits += 1;
-      f.hang_puts
-    };
-    if hang {
-      return poll_fn(|_| Poll::<ObjResult<ObjMeta>>::Pending).await;
-    }
-    self.inner.put(key, data, cond).await
-  }
-
-  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    self.inner.get(key).await
-  }
-
-  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    self.inner.range_read(key, range).await
-  }
-
-  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    self.inner.head(key).await
-  }
-
-  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
-    self.inner.delete(key, cond).await
-  }
-
-  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    self.inner.list_page(req).await
-  }
-
-  async fn read_page(&self, req: ReadPageReq<'_>) -> ObjResult<ReadPage> {
-    self.inner.read_page(req).await
-  }
-
-  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    self.inner.fence_epoch(scope, epoch).await
-  }
-}
-
-impl ObjStreamStore for BlockDrive {
-  type PinnedFile = UnsupportedPinned;
-
-  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
-  where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
-  {
-    let hang = {
-      let mut f = self.fault.borrow_mut();
-      f.stream_hits += 1;
-      f.hang_streams
-    };
-    if hang {
-      return poll_fn(|_| Poll::<ObjResult<ObjMeta>>::Pending).await;
-    }
-    self.inner.put_stream(init, next_chunk).await
-  }
-
-  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
-  where
-    F: FnMut(Vec<u8>) -> Fut,
-    Fut: Future<Output = ObjResult<()>>,
-  {
-    self.inner.get_stream(req, on_chunk).await
-  }
-}
 
 #[derive(Clone, Default)]
 enum ObjPutMode {
@@ -352,13 +242,20 @@ async fn prefix_cnt(meta: &MemObjStore, prefix: &str) -> TestResult<usize> {
 }
 
 async fn count_shards(drives: &[BlockDrive], frag: &str) -> TestResult<usize> {
+  let target_hash = hash64(frag.as_bytes());
   let mut total = 0_usize;
   for drv in drives {
-    let page = drv.inner.list_page(&ListPageReq::prefix("", 512)).await?;
-    total += page
-      .item_li
+    let items = drv
+      .inner
+      .list_page(&ListPageReq::prefix("", 512))
+      .await?
+      .item_li;
+    total += items
       .iter()
-      .filter(|m| m.key.as_str().contains(frag))
+      .filter(|m| {
+        ExtentKeyCodec::decode_shard_key(m.key.as_str())
+          .is_some_and(|(e, ..)| e.obj_hash == target_hash)
+      })
       .count();
   }
   Ok(total)
@@ -699,12 +596,10 @@ fn lr2_26_edge_cases_fallback_requeue_noop_and_overflow() -> TestResult {
     }
     reset_drives(&drives);
     meta.set_gc_reject(true, true);
-    let flush_err = cluster
-      .flush_drop_gc_queue(64)
-      .await
-      .err()
-      .ok_or("expected flush failure when both gc and handoff reject")?;
-    assert!(matches!(flush_err, PoolErr::Obj(ObjErr::Io(_))));
+    assert!(matches!(
+      cluster.flush_drop_gc_queue(64).await,
+      Err(PoolErr::Obj(ObjErr::Io(_)))
+    ));
     assert_eq!(cluster.pending_drop_gc_cnt(), 1);
     meta.clear();
     assert_eq!(cluster.flush_drop_gc_queue(64).await?, 1);
@@ -733,8 +628,7 @@ fn lr2_26_edge_cases_fallback_requeue_noop_and_overflow() -> TestResult {
 
     // 5. Queue overflow increments drop_gc_overflow_cnt without growing past cap.
     drives[0].set_hang_puts(true);
-    let total = MAX_DROP_GC_QUEUE + 1;
-    for idx in 0..total {
+    for idx in 0..=MAX_DROP_GC_QUEUE {
       let key = k(&format!("lr2_26/ovf-{idx}"))?;
       let mut fut = pin!(cluster.put_ec(&key, &payload, raw_absent()));
       poll_until_pending(fut.as_mut(), 4)?;

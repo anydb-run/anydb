@@ -20,7 +20,7 @@ use anydb_spi_obj::{ObjKey, ObjStore, PutCond};
 type TestResult = Result<(), Box<dyn Error>>;
 
 const RAW_BYTES: u64 = 20 * 1024 * 1024;
-const TORN_WAL_PREFIX: &[u8] = b"CWAL\x04\x00";
+const TORN_WAL_PREFIX: &[u8] = b"CWAL\x05\x00";
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct CleanDir(PathBuf);

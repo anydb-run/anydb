@@ -30,13 +30,13 @@ pub const SUPERBLOCK_SLOT_OFFSETS: [u64; SUPERBLOCK_SLOT_COUNT] =
   [0x2_0000, 0x3_0000, 0x4_0000, 0x5_0000];
 
 /// Segment header protocol version.
-pub const SEG_PROTO_VERSION: u32 = 1;
-/// Superblock protocol version (4-slot 256 B layout with 128-bit chained checksum).
-pub const SUPERBLOCK_VERSION: u32 = 3;
+pub const SEG_PROTO_VERSION: u32 = 2;
+/// Superblock protocol version (4-slot 256 B layout with encryption/region hooks and 128-bit chained checksum).
+pub const SUPERBLOCK_VERSION: u32 = 4;
 /// Seal footer protocol version (`seg_gen` + `committed_end` + optional `ext` + `meta_crc32c`).
-pub const SEAL_PROTO_VERSION: u32 = 3;
+pub const SEAL_PROTO_VERSION: u32 = 4;
 /// Frame header format version (32 B zero-copy with full-record `record_crc32c`).
-pub const FRAME_PROTO_VERSION: u16 = 2;
+pub const FRAME_PROTO_VERSION: u16 = 3;
 
 /// Magic bytes for [`Superblock`].
 pub const SUPERBLOCK_MAGIC: [u8; 8] = *b"ANYDBSB1";
@@ -123,8 +123,20 @@ pub struct Superblock {
   pub incompat_flags: U32,
   /// Backward-compatible informational feature bitmask.
   pub compat_flags: U32,
+  /// Envelope encryption algorithm identifier (`0` = unencrypted).
+  pub enc_alg: u8,
+  /// Region scope identifier (`0` = single-region, `1` = multi-region).
+  pub region_scope: u8,
+  /// Geo-locality zone hash (`0` = unspecified).
+  pub geo_zone_hash: U16,
+  /// Key rotation epoch for Phase-2 envelope encryption (`0` = unencrypted).
+  pub key_epoch: U32,
+  /// Logical region identifier (`0` = local/default).
+  pub region_id: U64,
+  /// Authoritative monotonic cluster fencing epoch.
+  pub cluster_epoch: U64,
   /// Zero-initialized reserved bytes for future compatible fields.
-  pub reserved: [u8; 110],
+  pub reserved: [u8; 86],
   /// Replica slot index (`0..4`), excluded from `checksum` to detect misdirected reads.
   pub copy: U16,
   /// 128-bit `ihash::hash128` over bytes `0..238` (excluding `copy` and `checksum`).
@@ -157,7 +169,13 @@ impl Superblock {
       catalog_epoch: U64::new(0),
       incompat_flags: U32::new(0),
       compat_flags: U32::new(0),
-      reserved: [0; 110],
+      enc_alg: 0,
+      region_scope: 0,
+      geo_zone_hash: U16::new(0),
+      key_epoch: U32::new(0),
+      region_id: U64::new(0),
+      cluster_epoch: U64::new(0),
+      reserved: [0; 86],
       copy: U16::new(0),
       checksum: [0; 16],
     };
@@ -224,6 +242,15 @@ impl Superblock {
     let incompat = sb.incompat_flags.get();
     if incompat & !KNOWN_SB_INCOMPAT != 0 {
       return Err(SegProtoErr::IncompatibleFlags(incompat));
+    }
+    if sb.enc_alg != 0 || sb.key_epoch.get() != 0 {
+      return Err(SegProtoErr::IncompatibleFlags(SB_INCOMPAT_ENVELOPE_ENC));
+    }
+    if sb.region_scope > 1 {
+      return Err(SegProtoErr::IncompatibleFlags(SB_INCOMPAT_MULTI_REGION));
+    }
+    if sb.compat_flags.get() == 0 && sb.reserved != [0_u8; 86] {
+      return Err(SegProtoErr::InvalidField("reserved"));
     }
     let expected = hash128(&buf[..SB_CHECKSUM_COVER]).to_le_bytes();
     if sb.checksum != expected {
@@ -344,8 +371,10 @@ pub struct SegmentHeader {
   pub seg_bytes: U64,
   /// Segment generation number (`0` on first allocation; incremented on reuse).
   pub seg_gen: U64,
+  /// Envelope encryption algorithm identifier (`0` = none).
+  pub enc_alg: u8,
   /// Zero-initialized reserved bytes.
-  pub reserved: [u8; 4],
+  pub reserved: [u8; 3],
   /// CRC32C checksum over bytes `0..60`.
   pub crc32c: U32,
 }
@@ -373,7 +402,8 @@ impl SegmentHeader {
       created_epoch: U64::new(created_epoch),
       seg_bytes: U64::new(seg_bytes),
       seg_gen: U64::new(0),
-      reserved: [0; 4],
+      enc_alg: 0,
+      reserved: [0; 3],
       crc32c: U32::new(0),
     };
     let sum = crc32c(&hdr.as_bytes()[..60]);
@@ -426,6 +456,12 @@ impl SegmentHeader {
     let incompat = hdr.incompat_flags.get();
     if incompat & !KNOWN_SEG_INCOMPAT != 0 {
       return Err(SegProtoErr::IncompatibleFlags(incompat));
+    }
+    if hdr.enc_alg != 0 {
+      return Err(SegProtoErr::IncompatibleFlags(SB_INCOMPAT_ENVELOPE_ENC));
+    }
+    if hdr.reserved != [0_u8; 3] {
+      return Err(SegProtoErr::InvalidField("reserved"));
     }
     if hdr.crc32c.get() != crc32c(&buf[..60]) {
       return Err(SegProtoErr::ChecksumMismatch);

@@ -1,10 +1,10 @@
 //! Tiered immutable LSM catalog segments (`catalog.man` + `L0..Ln` `CatalogIndex` metadata).
 
 mod cleanup;
+mod manifest;
 
 use std::{
   cell::Cell,
-  cmp::Ordering,
   collections::BTreeMap,
   io::{Error as StdIoError, ErrorKind},
   path::{Path, PathBuf},
@@ -15,15 +15,17 @@ use anydb_spi_obj::{ObjErr, ObjResult};
 use cleanup::parse_lsm_seg_name;
 pub(crate) use cleanup::{clean_catalog_leftovers, remove_segment_files_best_effort};
 use hio_fs::{OpenOpt, read as hio_read, read_dir, remove_file, rename, sync_dir};
-use icode::{Decode, Encode};
 use ihash::{HashMap, HashSet};
+use manifest::{
+  ManifestBody, ManifestSegMeta, decode_manifest, encode_manifest, sort_lsm_segments,
+};
 
 use crate::{
   catalog::{
     ActiveSegBoundary, CATALOG_IDX_FILE, CatalogCheckpointStats, CatalogEntry, CatalogIndex,
     CatalogScanStats, CheckpointMeta, DeltaOp, SegMetaEntry, SegTableRef,
     compact::{L1_TARGET_BYTES, plan_compaction},
-    format::{CatalogSlot, decode_frame, encode_frame},
+    format::CatalogSlot,
     seg_log::load_seg_table,
   },
   cfg::SyncPolicy,
@@ -31,33 +33,6 @@ use crate::{
 
 pub(crate) const CATALOG_MAN_FILE: &str = "catalog.man";
 const CATALOG_MAN_TMP_FILE: &str = "catalog.man.tmp";
-
-const MAN_MAGIC: [u8; 4] = *b"CMAN";
-const MAN_VERSION: u16 = 3;
-
-#[derive(Debug, Clone, Encode, Decode)]
-struct ManifestSegMeta {
-  level: u8,
-  seg_gen: u64,
-  min_key: Vec<u8>,
-  max_key: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Default, Encode, Decode)]
-struct ManifestBody {
-  manifest_gen: u64,
-  next_seg_gen: u64,
-  checkpoint_lsn: u64,
-  max_version: u64,
-  live_entries: u64,
-  segments: Vec<ManifestSegMeta>,
-  fences: Vec<(String, u64)>,
-  seg_snap_gen: u64,
-  seg_log_len: u64,
-  seg_log_crc: u32,
-  pub active_boundary: Option<ActiveSegBoundary>,
-  pub seg_tombstones: Vec<(u64, u64)>,
-}
 
 #[derive(Clone)]
 pub(crate) struct LsmSegment {
@@ -149,30 +124,6 @@ pub(crate) fn seg_tmp_file_name(seg_gen: u64) -> String {
 #[inline]
 pub(crate) fn seg_staged_tmp_file_name(seg_gen: u64, pid: u32, seq: u64) -> String {
   format!("lsm_{seg_gen:06}.c{pid}_{seq}.idx.tmp")
-}
-
-fn sort_lsm_segments(segments: &mut [LsmSegment]) {
-  segments.sort_by(|a, b| match a.level.cmp(&b.level) {
-    Ordering::Equal if a.level == 0 => b.seg_gen.cmp(&a.seg_gen),
-    Ordering::Equal => match a.min_key.cmp(&b.min_key) {
-      Ordering::Equal => b.seg_gen.cmp(&a.seg_gen),
-      other => other,
-    },
-    other => other,
-  });
-}
-
-fn encode_manifest(body: &ManifestBody) -> ObjResult<Vec<u8>> {
-  let payload = icode::encode(body);
-  encode_frame(MAN_MAGIC, MAN_VERSION, &payload)
-}
-
-fn decode_manifest(raw: &[u8]) -> ObjResult<ManifestBody> {
-  let payload = decode_frame(raw, MAN_MAGIC, MAN_VERSION)?;
-  icode::decode(payload).map_err(|_| ObjErr::Corrupt {
-    expected: u32::from(MAN_VERSION),
-    actual: 0,
-  })
 }
 
 async fn write_manifest_atomic(

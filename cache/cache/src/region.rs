@@ -27,10 +27,13 @@ mod index;
 mod io;
 mod recover;
 mod reinsert;
+mod small_box;
+mod tail_idx;
 mod write;
 
 pub use cfg::{DatasetIdentity, DiskCacheErr, DiskCacheResult, RecoverMode, RegionCfg};
 use index::{CacheState, KeyHash, MAX_REGION_CNT};
+pub use small_box::SMALL_PACK_MAX_BYTES;
 use write::RegionBatchScratch;
 
 const MIN_REGION_CNT: usize = 2;
@@ -587,13 +590,9 @@ impl<D: FsExtDriver> RegionCache<D> {
         continue;
       }
 
-      for (item_idx, val) in scratch_guard.scratch.collected.drain(..) {
-        let raw_key = &keys[item_idx];
-        match self.put_one_locked(raw_key, val.as_slice()).await {
-          Ok(()) => out.push(Ok(true)),
-          Err(err) => out.push(Err(err)),
-        }
-      }
+      self
+        .finish_collected_batch_locked(keys, &mut scratch_guard.scratch.collected, out)
+        .await;
       idx = cursor_idx;
       if let Some((probe_idx, val)) = probe {
         let raw_key = &keys[probe_idx];
@@ -640,7 +639,7 @@ impl<D: FsExtDriver> RegionCache<D> {
         return (Ok(None), None);
       }
       let cur_epoch = state.region_li[rid].epoch;
-      if cur_epoch == 0 || (cur_epoch as u32) != slot.epoch_lo() {
+      if cur_epoch == 0 || cur_epoch != slot.epoch() {
         drop(state);
         self.state.borrow_mut().evict_stale_if_same(kh, slot);
         return (Ok(None), None);

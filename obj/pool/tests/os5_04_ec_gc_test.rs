@@ -12,8 +12,8 @@ use std::{
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_pool::{
-  ClusterCfg, DEFAULT_HOT_CHUNK_BYTE, DriveSpec, ErasureSetCfg, GcPassBudget, GcPassStats,
-  MIN_PACKED_ITEM_BYTES, PoolCfg, PoolCluster, PoolErr,
+  ClusterCfg, DEFAULT_HOT_CHUNK_BYTE, DriveSpec, ErasureSetCfg, ExtentKeyCodec, GcPassBudget,
+  GcPassStats, MIN_PACKED_ITEM_BYTES, PoolCfg, PoolCluster, PoolErr,
 };
 use anydb_spi_obj::{
   CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
@@ -22,6 +22,7 @@ use anydb_spi_obj::{
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use ec_stripe::EcProfile;
 use hio::{Runtime, join, spawn_local, time::sleep, yield_now};
+use ihash::hash64;
 
 async fn sweep_at_grace<B: ObjStore + Clone, M: ObjStore + Clone>(
   cluster: &PoolCluster<B, M>,
@@ -67,14 +68,18 @@ fn make_4_plus_2_pool<B: ObjStore + Clone>(drives: &[B], stripe_byte: u32) -> Po
 }
 
 async fn count_drive_shards_for_key(drive: &MemObjStore, key_fragment: &str) -> usize {
-  let req = ListPageReq::prefix("", 1024);
-  drive
-    .list_page(&req)
-    .await
-    .unwrap()
-    .item_li
+  let req = ListPageReq::prefix("e/", 1024);
+  let items = drive.list_page(&req).await.unwrap().item_li;
+  if key_fragment.is_empty() {
+    return items.len();
+  }
+  let target_hash = hash64(key_fragment.as_bytes());
+  items
     .iter()
-    .filter(|m| m.key.as_str().contains(key_fragment))
+    .filter(|m| {
+      ExtentKeyCodec::decode_shard_key(m.key.as_str())
+        .is_some_and(|(ext, ..)| ext.obj_hash == target_hash)
+    })
     .count()
 }
 

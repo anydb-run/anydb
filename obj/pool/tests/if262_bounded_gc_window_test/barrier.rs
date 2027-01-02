@@ -4,9 +4,10 @@ use core::future::ready;
 use std::{cell::Cell, rc::Rc};
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_pool::DEFAULT_HOT_CHUNK_BYTE;
+use anydb_obj_pool::{DEFAULT_HOT_CHUNK_BYTE, ExtentId, ExtentKeyCodec};
 use anydb_spi_obj::{ObjKey, ObjStore, ObjStreamStore, StreamPutInit};
-use crc32c_simd::crc32c;
+use anydb_spi_type::{PoolId, SetId};
+use anyframe::{FrameSpec, encode_frame};
 use hio::yield_now;
 use icode::Encode;
 
@@ -42,8 +43,7 @@ pub(super) async fn insert_gc_intent(
   origin: TestGcOrigin,
 ) -> ObjKey {
   let bucket = u8::from(matches!(origin, TestGcOrigin::Obsolete));
-  let mut raw = b"PGCI\x02\x00".to_vec();
-  raw.extend(icode::encode(&TestGcIntent {
+  let payload = icode::encode(&TestGcIntent {
     pool_id: 1,
     set_id: 0,
     version,
@@ -51,12 +51,10 @@ pub(super) async fn insert_gc_intent(
     key: key.as_str().to_owned(),
     origin,
     next_chunk_idx: 0,
-  }));
-  raw.extend_from_slice(&crc32c(&raw).to_le_bytes());
-  let gkey = k(&format!(
-    "sys/pool/gc/{bucket}/{version:016x}/{}",
-    key.as_str()
-  ));
+  });
+  let raw = encode_frame(FrameSpec::raw(*b"PGCI", 3), &payload).unwrap();
+  let ext = ExtentId::new(PoolId(1), SetId(0), version, key);
+  let gkey = ExtentKeyCodec::encode_gc_intent_key(bucket != 0, ext).unwrap();
   meta.put(&gkey, &raw, raw_absent()).await.unwrap();
   gkey
 }

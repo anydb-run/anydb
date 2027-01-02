@@ -13,7 +13,6 @@ use anydb_spi_obj::{
 use anydb_spi_type::{Epoch, PoolId};
 use hio_exec::now_instant;
 use hio_sync::KeySlotGuard;
-use ihash::hash64;
 
 use super::{PoolCluster, WriteTarget};
 use crate::{
@@ -167,7 +166,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
         set_id: prep.target.set_id,
         profile: prep.target.codec.profile(),
         orig_len: data.len() as u64,
-        etag: hash64(data) ^ prep.new_ver,
+        etag: u64::from(checksum.value).rotate_left(32) ^ (data.len() as u64) ^ prep.new_ver,
         checksum,
         epoch: prep.epoch,
         version: prep.new_ver,
@@ -243,7 +242,7 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       set_id: prep.target.set_id,
       profile: prep.target.codec.profile(),
       orig_len: data.len() as u64,
-      etag: hash64(data) ^ prep.new_ver,
+      etag: u64::from(checksum.value).rotate_left(32) ^ (data.len() as u64) ^ prep.new_ver,
       checksum,
       epoch: prep.epoch,
       version: prep.new_ver,

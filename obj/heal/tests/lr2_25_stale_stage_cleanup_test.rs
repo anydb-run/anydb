@@ -6,6 +6,7 @@ mod common;
 use core::error::Error;
 use std::{cell::RefCell, collections::BTreeMap};
 
+use anydb_obj_common::ExtentKeyCodec;
 use anydb_obj_heal::{
   BitrotHealer, HealCfg, HealDeduplicator, HealErr, WindowHealCfg, WindowHealReq, sweep_stale_stage,
 };
@@ -206,49 +207,62 @@ async fn unrecoverable_on_resume_purges_previously_staged_chunks_and_state() {
 #[hio::test]
 async fn sweep_stale_stage_bounded_cursor_deletes_only_stale_and_preserves_live() {
   let drives: Vec<SpyMemStore> = (0..6).map(|_| SpyMemStore::new()).collect();
-  let live_entries: Vec<(usize, &str)> = vec![
+  let live_k0 = ObjKey::parse("p101o/live-a/0").unwrap();
+  let stale_b_k0 = ObjKey::parse("p101o/stale-b/0").unwrap();
+  let stale_c_k0 = ObjKey::parse("p101o/stale-c/0").unwrap();
+  let live_owner = format!("{:032x}", ExtentKeyCodec::stage_owner_digest(&live_k0));
+  let live_entries: Vec<(usize, ObjKey)> = vec![
     (
       0,
-      "sys/heal/stage/000000000000000a/obj/p101o/live-a/0/state",
+      ExtentKeyCodec::encode_stage_state_key(0x0a, &live_k0).unwrap(),
     ),
     (
       1,
-      "sys/heal/stage/000000000000000a/obj/p101o/live-a/0/2/0000000000000000",
+      ExtentKeyCodec::encode_stage_part_key(0x0a, &live_k0, 2, 0).unwrap(),
     ),
     (
       3,
-      "sys/heal/stage/000000000000000a/obj/p101o/live-a/0/2/0000000000000100",
+      ExtentKeyCodec::encode_stage_part_key(0x0a, &live_k0, 2, 0x100).unwrap(),
     ),
     (
       4,
-      "sys/heal/stage/000000000000000a/obj/p101o/live-a/0/state",
+      ExtentKeyCodec::encode_stage_state_key(0x0a, &live_k0).unwrap(),
     ),
   ];
-  let stale_entries: Vec<(usize, &str)> = vec![
+  let stale_entries: Vec<(usize, ObjKey)> = vec![
     (
       0,
-      "sys/heal/stage/000000000000000b/obj/p101o/stale-b/0/state",
+      ExtentKeyCodec::encode_stage_state_key(0x0b, &stale_b_k0).unwrap(),
     ),
     (
       1,
-      "sys/heal/stage/000000000000000b/obj/p101o/stale-b/0/1/0000000000000000",
+      ExtentKeyCodec::encode_stage_part_key(0x0b, &stale_b_k0, 1, 0).unwrap(),
     ),
     (
       2,
-      "sys/heal/stage/000000000000000b/obj/p101o/stale-b/0/1/0000000000000100",
+      ExtentKeyCodec::encode_stage_part_key(0x0b, &stale_b_k0, 1, 0x100).unwrap(),
     ),
     (
       5,
-      "sys/heal/stage/000000000000000c/obj/p101o/stale-c/0/0/0000000000000000",
+      ExtentKeyCodec::encode_stage_part_key(0x0c, &stale_c_k0, 0, 0).unwrap(),
     ),
-    (0, "sys/heal/stage/bad_gen/obj/x/state"),
-    (2, "sys/heal/stage/000000000000000d/obj/p101o/m/0/nothex"),
-    (4, "sys/heal/stage/000000000000000e/garbage"),
+    (
+      0,
+      ObjKey::parse("sys/heal/stage/bad_gen/obj/x/state").unwrap(),
+    ),
+    (
+      2,
+      ObjKey::parse("sys/heal/stage/000000000000000d/00000000000000000000000000000000/0000/nothex")
+        .unwrap(),
+    ),
+    (
+      4,
+      ObjKey::parse("sys/heal/stage/000000000000000e/garbage").unwrap(),
+    ),
   ];
-  for &(d, raw) in live_entries.iter().chain(&stale_entries) {
-    let key = ObjKey::parse(raw).unwrap();
-    drives[d]
-      .put(&key, b"stage", PutCond::overwrite())
+  for (d, key) in live_entries.iter().chain(&stale_entries) {
+    drives[*d]
+      .put(key, b"stage", PutCond::overwrite())
       .await
       .unwrap();
   }
@@ -258,8 +272,8 @@ async fn sweep_stale_stage_bounded_cursor_deletes_only_stale_and_preserves_live(
   let mut total_deleted = 0_usize;
   let mut rounds = 0_usize;
   loop {
-    let (deleted, next) = sweep_stale_stage(&drives, STAGE_PREFIX, cursor, 2, |gen_id, key0| {
-      let live = gen_id == 0x0a && key0 == "p101o/live-a/0";
+    let (deleted, next) = sweep_stale_stage(&drives, STAGE_PREFIX, cursor, 2, |gen_id, owner| {
+      let live = gen_id == 0x0a && owner == live_owner;
       async move { Ok(live) }
     })
     .await
@@ -276,7 +290,7 @@ async fn sweep_stale_stage_bounded_cursor_deletes_only_stale_and_preserves_live(
   let remaining = collect_stage_keys(&drives).await.unwrap();
   let mut expected: Vec<(usize, String)> = live_entries
     .iter()
-    .map(|&(d, k)| (d, k.to_owned()))
+    .map(|(d, k)| (*d, k.as_str().to_owned()))
     .collect();
   expected.sort();
   let mut actual = remaining;
@@ -284,28 +298,27 @@ async fn sweep_stale_stage_bounded_cursor_deletes_only_stale_and_preserves_live(
   assert_eq!(actual, expected);
 
   // Verify deduplicated liveness checks across multiple drives/chunks within a single call.
-  for &(d, raw) in &stale_entries[..3] {
-    let key = ObjKey::parse(raw).unwrap();
-    drives[d]
-      .put(&key, b"stage", PutCond::overwrite())
+  for (d, key) in &stale_entries[..3] {
+    drives[*d]
+      .put(key, b"stage", PutCond::overwrite())
       .await
       .unwrap();
   }
   let checks: RefCell<BTreeMap<(u64, String), usize>> = RefCell::new(BTreeMap::new());
   let (deleted_dedup, next_dedup) =
-    sweep_stale_stage(&drives, STAGE_PREFIX, None, 256, |gen_id, key0| {
+    sweep_stale_stage(&drives, STAGE_PREFIX, None, 256, |gen_id, owner| {
       *checks
         .borrow_mut()
-        .entry((gen_id, key0.to_owned()))
+        .entry((gen_id, owner.to_owned()))
         .or_insert(0) += 1;
-      let live = gen_id == 0x0a && key0 == "p101o/live-a/0";
+      let live = gen_id == 0x0a && owner == live_owner;
       async move { Ok(live) }
     })
     .await
     .unwrap();
   assert!(next_dedup.is_none());
   assert_eq!(deleted_dedup, 3);
-  for ((gen_id, key0), cnt) in checks.into_inner() {
-    assert_eq!(cnt, 1, "owner ({gen_id}, {key0}) checked {cnt} times");
+  for ((gen_id, owner), cnt) in checks.into_inner() {
+    assert_eq!(cnt, 1, "owner ({gen_id}, {owner}) checked {cnt} times");
   }
 }

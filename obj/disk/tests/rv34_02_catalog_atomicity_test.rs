@@ -80,8 +80,8 @@ fn failed_reload_must_preserve_fence_cache_and_reject_stale_epoch() {
 
     let lsm2_path = cat_dir.join("lsm_000002.idx");
     let mut idx2_bytes = fs::read(&lsm2_path).unwrap();
-    // Corrupt the EliasFano / fence tail region just before the 64-byte footer.
-    let tail_probe = idx2_bytes.len().saturating_sub(70);
+    // Corrupt the EliasFano / fence tail region just before the 80-byte CATX v7 footer.
+    let tail_probe = idx2_bytes.len().saturating_sub(90);
     idx2_bytes[tail_probe] ^= 0xFF;
     fs::write(&lsm2_path, &idx2_bytes).unwrap();
 

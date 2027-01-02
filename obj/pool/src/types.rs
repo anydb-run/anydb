@@ -33,6 +33,8 @@ pub const DEFAULT_COLD_CHUNK_BYTE: usize = 1536 * 1024;
 pub const MAX_INLINE_ITEM_BYTES: usize = 16 * 1024;
 /// Phase-1 erasure coding algorithm identifier (`ec_simd` Cauchy Reed-Solomon = 1).
 pub const POOL_ALG_EC_SIMD: u8 = 1;
+/// Reserved Phase-2 LRC erasure coding algorithm identifier (`2`, adaptive local parity groups).
+pub const POOL_ALG_EC_LRC: u8 = 2;
 /// Reserved pool stripe header flag for Phase-2 envelope encryption (`G06`, written as 0 in Phase 1).
 pub const POOL_STRIPE_FLAG_ENCRYPTED: u8 = 1 << 0;
 /// Default storage class / tier label attached to pools when unspecified.
@@ -66,6 +68,49 @@ pub const fn classify_obj_tier(size_bytes: usize) -> ObjStorageTier {
   } else {
     ObjStorageTier::ErasureCoded
   }
+}
+
+/// Adaptive LRC stripe alignment reservation descriptor (`FD2_28`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LrcLayoutHint {
+  /// Number of data shards partitioned across local parity groups.
+  pub data_cnt: u8,
+  /// Number of local parity groups (`0` when pure Cauchy RS).
+  pub local_group_cnt: u8,
+  /// Number of local parity shards per group.
+  pub local_parity_cnt: u8,
+  /// Number of global parity shards.
+  pub global_parity_cnt: u8,
+  /// Minimum aligned stripe unit in bytes preserving both RS and LRC group divisibility.
+  pub stripe_align_byte: u32,
+}
+
+const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+  while b != 0 {
+    let r = a % b;
+    a = b;
+    b = r;
+  }
+  a
+}
+
+const fn lcm_u32(a: u32, b: u32) -> u32 {
+  if a == 0 || b == 0 {
+    return 0;
+  }
+  (a / gcd_u32(a, b)).saturating_mul(b)
+}
+
+/// Computes the adaptive stripe alignment unit reserving divisibility for future LRC groups.
+#[inline]
+#[must_use]
+pub fn adaptive_lrc_stripe_align(profile: EcProfile, local_group_cnt: u8) -> u32 {
+  let base = profile.stripe_byte;
+  if local_group_cnt <= 1 {
+    return base;
+  }
+  let align = lcm_u32(base, u32::from(local_group_cnt).saturating_mul(16));
+  if align == 0 { base } else { align }
 }
 
 /// Computes an effective chunk limit dynamically aligned to an integer multiple of `profile.stripe_byte`.

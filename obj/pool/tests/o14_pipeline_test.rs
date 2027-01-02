@@ -2,36 +2,18 @@ use std::{cell::RefCell, rc::Rc};
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_pool::{
-  ClusterCfg, DEFAULT_HOT_CHUNK_BYTE, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr,
+  ClusterCfg, DEFAULT_HOT_CHUNK_BYTE, DriveSpec, ErasureSetCfg, ExtentId, ExtentKeyCodec, PoolCfg,
+  PoolCluster, PoolErr,
 };
 use anydb_spi_obj::{
   CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
   ObjStore, PutCond, RangeSpec, StreamClass,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use byte_b64::B64_ORD;
 use crc32c_simd::crc32c;
 use ec_stripe::EcProfile;
 use hio::spawn_local;
-
-fn push_compact_u64(out: &mut String, mut v: u64) {
-  const SMALL: &[u8; 37] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-  if v < SMALL.len() as u64 {
-    out.push(char::from(SMALL[v as usize]));
-    return;
-  }
-  let mut buf = [0_u8; 11];
-  let mut len = 0_usize;
-  while v > 0 {
-    buf[len] = B64_ORD[(v & 63) as usize];
-    v >>= 6;
-    len += 1;
-  }
-  out.push(char::from(b'a' + (len as u8 - 1)));
-  for &b in buf[..len].iter().rev() {
-    out.push(char::from(b));
-  }
-}
+use ihash::hash64;
 
 fn compact_shard_key(
   pool_id: u32,
@@ -40,17 +22,8 @@ fn compact_shard_key(
   key: &ObjKey,
   shard: usize,
 ) -> ObjKey {
-  let mut raw = String::with_capacity(24 + key.as_str().len());
-  raw.push('p');
-  push_compact_u64(&mut raw, u64::from(pool_id));
-  push_compact_u64(&mut raw, u64::from(set_id));
-  push_compact_u64(&mut raw, version);
-  raw.push('o');
-  raw.push('/');
-  raw.push_str(key.as_str());
-  raw.push('/');
-  push_compact_u64(&mut raw, shard as u64);
-  ObjKey::parse(&raw).unwrap()
+  let ext = ExtentId::new(PoolId(pool_id), SetId(set_id), version, key);
+  ExtentKeyCodec::encode_shard_key(ext, 0, shard as u16).unwrap()
 }
 
 #[derive(Clone)]
@@ -181,10 +154,11 @@ async fn o14_chunked_compress_crc_ec_and_targeted_range_read() {
     .flat_map(|d| d.get_keys.borrow().clone())
     .collect();
   assert!(!fetched.is_empty());
-  let chunk1_marker = format!("c0/{}/", key.as_str());
+  let target_hash = hash64(key.as_str().as_bytes());
   for k in &fetched {
     assert!(
-      k.contains(&chunk1_marker),
+      ExtentKeyCodec::decode_shard_key(k)
+        .is_some_and(|(ext, chunk_idx, _)| ext.obj_hash == target_hash && chunk_idx == 1),
       "expected only chunk 1 fetch, got {k}"
     );
   }

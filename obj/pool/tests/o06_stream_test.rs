@@ -8,7 +8,8 @@ use std::{
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_pool::{
-  ClusterCfg, DEFAULT_HOT_CHUNK_BYTE, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster,
+  ClusterCfg, DEFAULT_HOT_CHUNK_BYTE, DriveSpec, ErasureSetCfg, ExtentKeyCodec, PoolCfg,
+  PoolCluster,
 };
 use anydb_spi_obj::{
   ChecksumAlg, CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
@@ -16,6 +17,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use ec_stripe::EcProfile;
+use ihash::hash64;
 
 #[derive(Clone)]
 struct SpyDrive {
@@ -404,11 +406,15 @@ async fn o06_zq1_02_put_stream_flushes_stripes_before_eof_and_cancels_cleanly() 
         Some(payload_ref[cur..end].to_vec())
       };
       async move {
+        let early_hash = hash64(b"o06/zq1-early");
         let shards = d0
           .put_keys
           .borrow()
           .iter()
-          .filter(|k| k.contains("o06/zq1-early"))
+          .filter(|k| {
+            ExtentKeyCodec::decode_shard_key(k.as_str())
+              .is_some_and(|(ext, ..)| ext.obj_hash == early_hash)
+          })
           .count();
         if shards > fcnt_ref.get() {
           fcnt_ref.set(shards);
@@ -466,11 +472,15 @@ async fn o06_zq1_02_put_stream_flushes_stripes_before_eof_and_cancels_cleanly() 
       cc_ref.set(cur + step_byte);
       async move {
         if cur == DEFAULT_HOT_CHUNK_BYTE {
+          let cancel_hash = hash64(b"o06/zq1-cancel");
           let landed = d0_cancel
             .put_keys
             .borrow()
             .iter()
-            .filter(|k| k.contains("o06/zq1-cancel"))
+            .filter(|k| {
+              ExtentKeyCodec::decode_shard_key(k.as_str())
+                .is_some_and(|(ext, ..)| ext.obj_hash == cancel_hash)
+            })
             .count();
           assert_eq!(
             landed, 1,

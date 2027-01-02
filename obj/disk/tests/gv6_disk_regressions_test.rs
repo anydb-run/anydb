@@ -363,17 +363,14 @@ fn gv6_114_and_gv7_69_lsm_pruning_binary_search_and_strict_manifest() -> TestRes
       "checkpoint_catalog must materialize catalog.man"
     );
     let raw = fs::read(&man_path)?;
-    assert!(raw.len() > 16);
-    // Keep CMAN header (10B), truncate payload to drop trailing `active_boundary`/`seg_tombstones`,
-    // then re-seal frame CRC32C.
-    let mut bad = Vec::new();
-    bad.extend_from_slice(&raw[..4]);
-    let body_len = (raw.len() - 14).saturating_sub(8);
-    bad.extend_from_slice(&raw[4..6]);
-    bad.extend_from_slice(&(body_len as u32).to_le_bytes());
-    bad.extend_from_slice(&raw[10..10 + body_len]);
-    let crc = crc32c(&bad);
-    bad.extend_from_slice(&crc.to_le_bytes());
+    assert!(raw.len() > 24);
+    // Re-frame truncated CMAN payload via AnyFrame v1 to drop trailing fields (`GV7_69`).
+    let payload_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
+    let short_len = payload_len.saturating_sub(8);
+    let bad = anyframe::encode_frame(
+      anyframe::FrameSpec::raw(*b"CMAN", 4),
+      &raw[24..24 + short_len],
+    )?;
     fs::write(&man_path, bad)?;
 
     let err = DiskObjStore::open_with_vol_and_seg(cfg, vol, SEG_BYTES)
@@ -511,26 +508,26 @@ fn gv6_114_rejects_degenerate_zero_slot_filter_with_valid_crc() -> TestResult {
 
     let idx_path = dir.0.join(CATALOG_IDX_FILE);
     let orig = fs::read(&idx_path)?;
-    let footer_off = orig.len() - 68;
-    let ef_len = u32::from_le_bytes(orig[footer_off + 48..footer_off + 52].try_into()?) as usize;
-    let fence_len = u32::from_le_bytes(orig[footer_off + 52..footer_off + 56].try_into()?) as usize;
+    let footer_off = orig.len() - 80;
+    let ef_len = u32::from_le_bytes(orig[footer_off + 20..footer_off + 24].try_into()?) as usize;
+    let fence_len = u32::from_le_bytes(orig[footer_off + 56..footer_off + 60].try_into()?) as usize;
     let old_filter_len =
-      u32::from_le_bytes(orig[footer_off + 56..footer_off + 60].try_into()?) as usize;
+      u32::from_le_bytes(orig[footer_off + 60..footer_off + 64].try_into()?) as usize;
     let tail_start = footer_off - ef_len - fence_len - old_filter_len;
     let filter_start = tail_start + fence_len + ef_len;
 
     let rewrite_with_filter = |bad_filter: &[u8]| -> Vec<u8> {
-      let mut out = Vec::with_capacity(filter_start + bad_filter.len() + 68);
+      let mut out = Vec::with_capacity(filter_start + bad_filter.len() + 80);
       out.extend_from_slice(&orig[..filter_start]);
       out.extend_from_slice(bad_filter);
       out.extend_from_slice(&orig[footer_off..]);
       let new_footer_off = filter_start + bad_filter.len();
-      out[new_footer_off + 56..new_footer_off + 60]
+      out[new_footer_off + 60..new_footer_off + 64]
         .copy_from_slice(&(bad_filter.len() as u32).to_le_bytes());
       let tail_crc = crc32c(&out[tail_start..new_footer_off]);
-      out[new_footer_off + 60..new_footer_off + 64].copy_from_slice(&tail_crc.to_le_bytes());
-      let footer_crc = crc32c(&out[new_footer_off..new_footer_off + 64]);
-      out[new_footer_off + 64..new_footer_off + 68].copy_from_slice(&footer_crc.to_le_bytes());
+      out[new_footer_off + 64..new_footer_off + 68].copy_from_slice(&tail_crc.to_le_bytes());
+      let footer_crc = crc32c(&out[new_footer_off..new_footer_off + 76]);
+      out[new_footer_off + 76..new_footer_off + 80].copy_from_slice(&footer_crc.to_le_bytes());
       out
     };
 
@@ -576,6 +573,110 @@ fn gv6_114_rejects_degenerate_zero_slot_filter_with_valid_crc() -> TestResult {
       reopened.get(entries[0].0.as_bytes(), &mut stats).await?,
       Some(entries[0].1)
     );
+    Ok(())
+  }))
+}
+
+#[test]
+fn gv7_69_empty_and_truncated_seg_meta_and_active_boundary_rejected() -> TestResult {
+  fn reframe_anyframe(magic: [u8; 4], ver: u16, payload: &[u8]) -> Vec<u8> {
+    let mut hdr = [0_u8; 24];
+    hdr[0..4].copy_from_slice(&magic);
+    hdr[4..6].copy_from_slice(&ver.to_le_bytes());
+    let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    hdr[12..16].copy_from_slice(&len.to_le_bytes());
+    let pcrc = crc32c(payload);
+    hdr[16..20].copy_from_slice(&pcrc.to_le_bytes());
+    let hcrc = crc32c(&hdr[..20]);
+    hdr[20..24].copy_from_slice(&hcrc.to_le_bytes());
+    let mut out = Vec::with_capacity(24 + payload.len());
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(payload);
+    out
+  }
+
+  let dir = CleanDir(temp_root("gv7_69_seg_boundary"));
+  let cap = SUPERBLOCK_GUARD_SIZE as u64 + 6 * SEG_BYTES;
+  let vol = TrackingVol::new(cap)?;
+  let cfg = test_cfg(dir.0.clone(), SyncPolicy::Buffered);
+
+  Runtime::new()?.block_on(Box::pin(async {
+    let store = DiskObjStore::open_with_vol_and_seg(cfg.clone(), vol.clone(), SEG_BYTES).await?;
+    let k1 = ObjKey::parse("gv7_69/k1")?;
+    store.put(&k1, &[0x3a_u8; 4096], raw_absent()).await?;
+    store.seal_active_segment().await?;
+    let k2 = ObjKey::parse("gv7_69/k2")?;
+    store.put(&k2, &[0x4b_u8; 4096], raw_absent()).await?;
+    store.checkpoint_catalog().await?;
+    drop(store);
+
+    let cat_dir = dir.0.join(CATALOG_DIR);
+    let man_path = cat_dir.join("catalog.man");
+    let orig_man = fs::read(&man_path)?;
+    assert_eq!(&orig_man[..4], b"CMAN");
+
+    // 1. Empty or truncated CMAN payload (ActiveSegBoundary container) must fail Corrupt.
+    for trunc_len in [0_usize, 4, orig_man.len().saturating_sub(24 + 1)] {
+      let mut bad_payload = orig_man[24..].to_vec();
+      bad_payload.truncate(trunc_len);
+      fs::write(&man_path, reframe_anyframe(*b"CMAN", 4, &bad_payload))?;
+      let err = match DiskObjStore::open_with_vol_and_seg(cfg.clone(), vol.clone(), SEG_BYTES).await
+      {
+        Ok(_) => panic!("empty/truncated CMAN manifest must fail open"),
+        Err(err) => err,
+      };
+      assert!(matches!(err, ObjErr::Corrupt { .. }), "got {err:?}");
+    }
+    fs::write(&man_path, &orig_man)?;
+
+    // 2. Empty or truncated SEGS snapshot (SegMetaEntry records) must fail mount cleanly.
+    let mut snap_path = None;
+    for entry in fs::read_dir(&cat_dir)? {
+      let entry = entry?;
+      let name = entry.file_name();
+      let name = name.to_string_lossy();
+      if name.starts_with("seg_table.snap.") {
+        snap_path = Some(entry.path());
+        break;
+      }
+    }
+    let snap_path = snap_path.ok_or("expected sealed seg_table.snap file")?;
+    let orig_snap = fs::read(&snap_path)?;
+    assert_eq!(&orig_snap[..4], b"SEGS");
+
+    // Truncated SEGS record payload (non-multiple of 48B) must fail Corrupt.
+    let trunc_len = (orig_snap.len() - 24).saturating_sub(7);
+    fs::write(
+      &snap_path,
+      reframe_anyframe(*b"SEGS", 2, &orig_snap[24..24 + trunc_len]),
+    )?;
+    let err_trunc_seg =
+      match DiskObjStore::open_with_vol_and_seg(cfg.clone(), vol.clone(), SEG_BYTES).await {
+        Ok(_) => panic!("truncated SegMetaEntry SEGS snapshot must fail open"),
+        Err(err) => err,
+      };
+    assert!(
+      matches!(err_trunc_seg, ObjErr::Corrupt { .. }),
+      "got {err_trunc_seg:?}"
+    );
+
+    // Empty SEGS payload (0 SegMetaEntry records while manifest references sealed segments) must fail.
+    fs::write(&snap_path, reframe_anyframe(*b"SEGS", 2, &[]))?;
+    let err_empty_seg =
+      match DiskObjStore::open_with_vol_and_seg(cfg.clone(), vol.clone(), SEG_BYTES).await {
+        Ok(_) => panic!("empty SEGS snapshot must fail open"),
+        Err(err) => err,
+      };
+    assert!(
+      matches!(err_empty_seg, ObjErr::Corrupt { .. } | ObjErr::Backend(_)),
+      "got {err_empty_seg:?}"
+    );
+
+    // Restore valid snapshot and confirm clean mount + readback.
+    fs::write(&snap_path, orig_snap)?;
+    let ok_store = DiskObjStore::open_with_vol_and_seg(cfg, vol, SEG_BYTES).await?;
+    assert_eq!(ok_store.get(&k1).await?.data, vec![0x3a_u8; 4096]);
+    assert_eq!(ok_store.get(&k2).await?.data, vec![0x4b_u8; 4096]);
     Ok(())
   }))
 }

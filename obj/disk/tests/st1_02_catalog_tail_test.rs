@@ -263,7 +263,7 @@ fn interrupted_checkpoint_phases_recover_without_resurrecting_deleted_key() {
 
     // Phase 1: stale tmp artifacts from every interrupted atomic rename.
     restore_catalog(&cat, &snap_a);
-    fs::write(cat.join("catalog.wal.tmp"), b"CWAL\x04").unwrap();
+    fs::write(cat.join("catalog.wal.tmp"), b"CWAL\x05").unwrap();
     fs::write(cat.join("catalog.man.tmp"), b"CMAN").unwrap();
     fs::write(cat.join("lsm_000099.idx.tmp"), b"partial").unwrap();
     fs::write(cat.join("catalog.wit.0.tmp"), b"CWIT").unwrap();
@@ -312,7 +312,7 @@ fn interrupted_checkpoint_phases_recover_without_resurrecting_deleted_key() {
 
     // Phase 4: partial witness tmp alone must be ignored and cleaned.
     restore_catalog(&cat, &snap_a);
-    fs::write(cat.join("catalog.wit.1.tmp"), b"CWIT\x01").unwrap();
+    fs::write(cat.join("catalog.wit.1.tmp"), b"CWIT\x02").unwrap();
     {
       let store = DiskObjStore::open(cfg.clone()).await.unwrap();
       assert_eq!(store.get(&keep).await.unwrap().data, b"keep-payload");

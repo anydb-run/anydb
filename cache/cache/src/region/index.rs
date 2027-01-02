@@ -5,7 +5,7 @@ use std::{collections::VecDeque, rc::Rc};
 
 use hio_fs::File;
 use hio_trait::FsExtDriver;
-use ihash::{HashMap, HashSet, HashSetExt, hash64};
+use ihash::{HashSet, HashSetExt, hash64};
 
 use super::round_up;
 use crate::format::{BATCH_HDR_LEN, BATCH_TAIL_LEN, ENTRY_HDR_LEN, encode_tombstone_into};
@@ -22,19 +22,28 @@ impl KeyHash {
   pub(super) fn from_bytes(key: &[u8]) -> Self {
     Self(hash64(key).to_le_bytes())
   }
+
+  #[inline]
+  pub(super) const fn from_raw(raw: [u8; 8]) -> Self {
+    Self(raw)
+  }
+
+  #[inline]
+  pub(super) const fn as_bytes(self) -> [u8; 8] {
+    self.0
+  }
 }
 
 #[derive(Clone, Copy)]
-#[repr(C, packed)]
+#[repr(C)]
 pub(super) struct Slot {
+  epoch: u64,
   off: u32,
   len_and_rid: u32,
-  epoch_lo: u32,
   hits: u8,
 }
 
-const _: () = assert!(size_of::<Slot>() == 13);
-const _: () = assert!(size_of::<(KeyHash, Slot)>() == 21);
+const _: () = assert!(size_of::<Slot>() == 24);
 
 impl Slot {
   #[inline]
@@ -43,9 +52,9 @@ impl Slot {
       return None;
     }
     Some(Self {
+      epoch,
       off,
       len_and_rid: (frame_len as u32) | (region_id << 22),
-      epoch_lo: epoch as u32,
       hits: 0,
     })
   }
@@ -66,8 +75,8 @@ impl Slot {
   }
 
   #[inline]
-  pub(super) const fn epoch_lo(self) -> u32 {
-    self.epoch_lo
+  pub(super) const fn epoch(self) -> u64 {
+    self.epoch
   }
 
   #[inline]
@@ -83,7 +92,7 @@ impl Slot {
   #[inline]
   pub(super) const fn same_entry(self, other: Self) -> bool {
     self.region_id() == other.region_id()
-      && self.epoch_lo() == other.epoch_lo()
+      && self.epoch() == other.epoch()
       && self.off() == other.off()
   }
 }
@@ -98,6 +107,7 @@ pub(super) struct RegionMeta<D: FsExtDriver> {
   pub(super) quarantined: bool,
   pub(super) recover_quarantined: bool,
   pub(super) pending_tmp_cleanup: bool,
+  pub(super) tail_index_written: bool,
   pub(super) hot_keys: Vec<KeyHash>,
 }
 
@@ -113,6 +123,7 @@ impl<D: FsExtDriver> RegionMeta<D> {
       quarantined: false,
       recover_quarantined: false,
       pending_tmp_cleanup: false,
+      tail_index_written: false,
       hot_keys: Vec::new(),
     }
   }
@@ -130,12 +141,220 @@ pub(super) struct InflightReinsert {
   pub(super) removed: bool,
 }
 
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct SlotEntry {
+  kh: KeyHash,
+  slot: Slot,
+}
+
+const _: () = assert!(size_of::<SlotEntry>() == 32);
+
+const BUCKET_EMPTY: u32 = u32::MAX;
+const BUCKET_TOMB: u32 = u32::MAX - 1;
+const MIN_BUCKETS: usize = 64;
+
+/// Compact flat open-addressed index keeping 1M live 64-bit-epoch entries <= 42 B/entry.
+#[derive(Default)]
+pub(super) struct SlotTable {
+  entries: Vec<SlotEntry>,
+  buckets: Vec<u32>,
+  free: Vec<u32>,
+  live_cnt: usize,
+  used_buckets: usize,
+}
+
+impl SlotTable {
+  #[inline]
+  fn mix_kh(kh: KeyHash) -> usize {
+    let v = u64::from_le_bytes(kh.0);
+    let mixed = v.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut out = 0_usize;
+    if let Ok(v) = usize::try_from((mixed ^ (mixed >> 32)) & 0xFFFF_FFFF) {
+      out = v;
+    }
+    out
+  }
+
+  #[inline]
+  pub(super) fn len(&self) -> usize {
+    self.live_cnt
+  }
+
+  fn maybe_grow_buckets(&mut self) {
+    let needed = self.used_buckets.saturating_add(1);
+    if !self.buckets.is_empty() && needed.saturating_mul(4) < self.buckets.len().saturating_mul(3) {
+      return;
+    }
+    let min_for_live = self.live_cnt.saturating_mul(4) / 3 + 2;
+    let new_cap = min_for_live.max(MIN_BUCKETS).next_power_of_two();
+    self.rebuild_buckets(new_cap);
+  }
+
+  fn rebuild_buckets(&mut self, new_cap: usize) {
+    let cap = new_cap.max(MIN_BUCKETS).next_power_of_two();
+    let mask = cap - 1;
+    let mut new_buckets = vec![BUCKET_EMPTY; cap];
+    let mut used = 0_usize;
+    for (idx, entry) in self.entries.iter().enumerate() {
+      if entry.slot.epoch() == 0 {
+        continue;
+      }
+      let Ok(idx_u32) = u32::try_from(idx) else {
+        continue;
+      };
+      let mut b = Self::mix_kh(entry.kh) & mask;
+      while new_buckets[b] != BUCKET_EMPTY {
+        b = (b + 1) & mask;
+      }
+      new_buckets[b] = idx_u32;
+      used = used.saturating_add(1);
+    }
+    self.buckets = new_buckets;
+    self.used_buckets = used;
+  }
+
+  fn find_bucket(&self, kh: KeyHash) -> Option<(usize, usize)> {
+    if self.buckets.is_empty() {
+      return None;
+    }
+    let mask = self.buckets.len() - 1;
+    let mut b = Self::mix_kh(kh) & mask;
+    loop {
+      let raw = self.buckets[b];
+      if raw == BUCKET_EMPTY {
+        return None;
+      }
+      if raw != BUCKET_TOMB
+        && let Ok(idx) = usize::try_from(raw)
+        && let Some(entry) = self.entries.get(idx)
+        && entry.slot.epoch() != 0
+        && entry.kh == kh
+      {
+        return Some((b, idx));
+      }
+      b = (b + 1) & mask;
+    }
+  }
+
+  pub(super) fn get(&self, kh: &KeyHash) -> Option<&Slot> {
+    let (_, idx) = self.find_bucket(*kh)?;
+    Some(&self.entries[idx].slot)
+  }
+
+  pub(super) fn get_mut(&mut self, kh: &KeyHash) -> Option<&mut Slot> {
+    let (_, idx) = self.find_bucket(*kh)?;
+    Some(&mut self.entries[idx].slot)
+  }
+
+  pub(super) fn insert(&mut self, kh: KeyHash, slot: Slot) -> Option<Slot> {
+    self.maybe_grow_buckets();
+    let mask = self.buckets.len() - 1;
+    let mut b = Self::mix_kh(kh) & mask;
+    let mut first_tomb: Option<usize> = None;
+    loop {
+      let raw = self.buckets[b];
+      if raw == BUCKET_EMPTY {
+        let target_b = match first_tomb {
+          Some(tomb_b) => tomb_b,
+          None => b,
+        };
+        if first_tomb.is_none() {
+          self.used_buckets = self.used_buckets.saturating_add(1);
+        }
+        let idx = if let Some(free_idx) = self.free.pop()
+          && let Ok(i) = usize::try_from(free_idx)
+        {
+          self.entries[i] = SlotEntry { kh, slot };
+          free_idx
+        } else {
+          let i = self.entries.len();
+          let Ok(idx_u32) = u32::try_from(i) else {
+            return None;
+          };
+          self.entries.push(SlotEntry { kh, slot });
+          idx_u32
+        };
+        self.buckets[target_b] = idx;
+        self.live_cnt = self.live_cnt.saturating_add(1);
+        return None;
+      }
+      if raw == BUCKET_TOMB {
+        if first_tomb.is_none() {
+          first_tomb = Some(b);
+        }
+      } else if let Ok(idx) = usize::try_from(raw)
+        && let Some(entry) = self.entries.get_mut(idx)
+        && entry.slot.epoch() != 0
+        && entry.kh == kh
+      {
+        let prev = entry.slot;
+        entry.slot = slot;
+        return Some(prev);
+      }
+      b = (b + 1) & mask;
+    }
+  }
+
+  pub(super) fn remove(&mut self, kh: &KeyHash) -> Option<Slot> {
+    let (b, idx) = self.find_bucket(*kh)?;
+    let prev = self.entries[idx].slot;
+    self.entries[idx].slot.epoch = 0;
+    self.buckets[b] = BUCKET_TOMB;
+    self.live_cnt = self.live_cnt.saturating_sub(1);
+    if let Ok(idx_u32) = u32::try_from(idx) {
+      self.free.push(idx_u32);
+    }
+    Some(prev)
+  }
+
+  pub(super) fn retain(&mut self, mut pred: impl FnMut(&KeyHash, &mut Slot) -> bool) {
+    let mut write_idx = 0_usize;
+    for read_idx in 0..self.entries.len() {
+      let mut entry = self.entries[read_idx];
+      if entry.slot.epoch() == 0 {
+        continue;
+      }
+      if pred(&entry.kh, &mut entry.slot) {
+        self.entries[write_idx] = entry;
+        write_idx = write_idx.saturating_add(1);
+      }
+    }
+    self.entries.truncate(write_idx);
+    self.free.clear();
+    self.live_cnt = write_idx;
+    if write_idx.saturating_mul(4) < self.entries.capacity() {
+      self.entries.shrink_to(write_idx.saturating_mul(2).max(16));
+    }
+    let min_for_live = write_idx.saturating_mul(4) / 3 + 2;
+    let new_cap = min_for_live.max(MIN_BUCKETS).next_power_of_two();
+    self.rebuild_buckets(new_cap);
+  }
+
+  pub(super) fn iter(&self) -> impl Iterator<Item = (&KeyHash, &Slot)> {
+    self
+      .entries
+      .iter()
+      .filter(|entry| entry.slot.epoch() != 0)
+      .map(|entry| (&entry.kh, &entry.slot))
+  }
+
+  #[inline]
+  pub(super) fn memory_bytes(&self) -> usize {
+    self
+      .entries
+      .capacity()
+      .saturating_mul(size_of::<SlotEntry>())
+      .saturating_add(self.buckets.capacity().saturating_mul(size_of::<u32>()))
+      .saturating_add(self.free.capacity().saturating_mul(size_of::<u32>()))
+  }
+}
+
 pub(super) struct CacheState<D: FsExtDriver> {
   pub(super) region_li: Vec<RegionMeta<D>>,
-  pub(super) index: HashMap<KeyHash, Slot>,
+  pub(super) index: SlotTable,
   pub(super) active_id: usize,
   pub(super) next_gen: u64,
-  pub(super) last_wrap_purge_gen: u64,
   pub(super) total_live_bytes: u64,
   pub(super) total_live_entries: u64,
   pub(super) evicted_region_cnt: u64,
@@ -219,7 +438,7 @@ impl<D: FsExtDriver> CacheState<D> {
   #[inline]
   pub(super) fn is_slot_live(&self, slot: Slot) -> bool {
     let cur = self.region_li[slot.region_id()].epoch;
-    cur != 0 && (cur as u32) == slot.epoch_lo()
+    cur != 0 && cur == slot.epoch()
   }
 
   pub(super) fn insert_slot(&mut self, kh: KeyHash, new_slot: Slot) {
@@ -267,7 +486,7 @@ impl<D: FsExtDriver> CacheState<D> {
     {
       let rid = cur.region_id();
       let epoch = self.region_li[rid].epoch;
-      if epoch != 0 && (epoch as u32) == cur.epoch_lo() {
+      if epoch != 0 && epoch == cur.epoch() {
         let prev_hits = cur.hits();
         cur.bump_hit();
         if prev_hits < hot_hit_threshold && cur.hits() >= hot_hit_threshold {
@@ -287,7 +506,7 @@ impl<D: FsExtDriver> CacheState<D> {
         hot.retain(|&cand_kh| {
           index.get(&cand_kh).is_some_and(|slot| {
             slot.region_id() == rid
-              && (epoch as u32) == slot.epoch_lo()
+              && epoch == slot.epoch()
               && slot.hits() >= hot_hit_threshold
               && seen.insert(cand_kh)
           })
@@ -317,7 +536,6 @@ impl<D: FsExtDriver> CacheState<D> {
   pub(super) fn invalidate_region_for_reclaim(
     &mut self,
     region_id: usize,
-    new_gen: u64,
     align: usize,
     deferred_evict_cnt: u64,
   ) {
@@ -346,23 +564,9 @@ impl<D: FsExtDriver> CacheState<D> {
       self.stage_entry_cnt = 0;
       self.dirty_stage = false;
     }
-    self.purge_before_epoch_wrap(region_id, new_gen);
     self
       .unconfirmed_direct
       .retain(|&(_, rid, _)| rid != region_id);
-  }
-
-  pub(super) fn purge_before_epoch_wrap(&mut self, reclaiming_rid: usize, new_gen: u64) {
-    if new_gen.saturating_sub(self.last_wrap_purge_gen) >= (1_u64 << 31) {
-      let regions = &self.region_li;
-      self.index.retain(|_, slot| {
-        let rid = slot.region_id();
-        rid != reclaiming_rid
-          && regions[rid].epoch != 0
-          && (regions[rid].epoch as u32) == slot.epoch_lo()
-      });
-      self.last_wrap_purge_gen = new_gen;
-    }
   }
 
   pub(super) fn compact_if_oversized(&mut self) {
@@ -373,7 +577,7 @@ impl<D: FsExtDriver> CacheState<D> {
       let regions = &self.region_li;
       self.index.retain(|_, slot| {
         let cur = regions[slot.region_id()].epoch;
-        cur != 0 && (cur as u32) == slot.epoch_lo()
+        cur != 0 && cur == slot.epoch()
       });
     }
   }
@@ -439,11 +643,6 @@ impl<D: FsExtDriver> CacheState<D> {
 
   #[inline]
   pub(super) fn index_memory_bytes(&self) -> usize {
-    let cap = self.index.capacity();
-    if cap == 0 {
-      return 0;
-    }
-    let buckets = ((cap.saturating_mul(8) / 7).max(cap + 1)).next_power_of_two();
-    buckets.saturating_mul(size_of::<(KeyHash, Slot)>() + 1)
+    self.index.memory_bytes()
   }
 }

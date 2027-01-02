@@ -11,8 +11,9 @@ mod region;
 
 pub use format::{
   BATCH_HDR_LEN, BATCH_MAGIC, BATCH_TAIL_LEN, BATCH_TAIL_MAGIC, BATCH_VER, ENTRY_FLAG_DATA,
-  ENTRY_FLAG_TOMBSTONE, ENTRY_HDR_LEN, ENTRY_MAGIC, ENTRY_VER, REGION_HDR_LEN, REGION_MAGIC,
-  REGION_VER,
+  ENTRY_FLAG_TOMBSTONE, ENTRY_HDR_LEN, ENTRY_MAGIC, ENTRY_VER, REGION_FLAG_HAS_IDENTITY,
+  REGION_FLAG_PACK_POOL, REGION_HDR_LEN, REGION_MAGIC, REGION_VER, TAIL_INDEX_HDR_LEN,
+  TAIL_INDEX_MAGIC, TAIL_INDEX_REC_LEN, TAIL_INDEX_VER,
 };
 pub use hybrid::{
   CacheBytes, CacheStats, HybridCache, HybridCfg, HybridLoadErr, PutOutcome, SinkClock,
@@ -23,4 +24,5 @@ pub use policy::{
 };
 pub use region::{
   DatasetIdentity, DiskCacheErr, DiskCacheResult, RecoverMode, RegionCache, RegionCfg,
+  SMALL_PACK_MAX_BYTES,
 };

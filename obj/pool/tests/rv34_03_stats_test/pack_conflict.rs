@@ -44,7 +44,7 @@ async fn ur7_03_overwrite_during_destination_shard_write() {
     .await
     .unwrap();
 
-  drives[0].pause_put.set(Some("/ur7/output/"));
+  drives[0].pause_put.set(Some("e/"));
   let mut compact =
     Box::pin(cluster.compact_packed_volume(&src, &dst, 2, &[1], PutCond::if_absent()));
   poll_until_paused(compact.as_mut(), &drives[0]).await;

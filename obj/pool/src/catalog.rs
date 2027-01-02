@@ -1,9 +1,10 @@
 //! Persistent CRC32C-framed topology and chunked object locator/tombstone codecs.
 
+use anydb_obj_common::{ExtentId, ExtentKeyCodec};
 use anydb_spi_obj::{ObjErr, ObjKey};
 use anydb_spi_type::{PoolId, SetId};
-use byte_b64::B64_ORD;
-use crc32c_simd::{TAG_TRAILER_LEN, crc32c, seal_tagged_frame, verify_tagged_frame};
+use anyframe::{FrameSpec, decode_frame, encode_frame};
+use crc32c_simd::crc32c;
 use ec_stripe::EcProfile;
 use icode::{Decode, Encode};
 use ihash::hash128;
@@ -19,13 +20,14 @@ mod obj;
 pub(crate) use self::obj::{EntryKind, OBJ_HEAD_LEN, PersistedObjEntry, PersistedObjEntryHead};
 
 const TOPO_MAGIC: [u8; 4] = *b"PTOP";
-const TOPO_VERSION: u16 = 4;
+const TOPO_VERSION: u16 = 5;
 const STATS_MAGIC: [u8; 4] = *b"PSTA";
-const STATS_VERSION: u16 = 2;
+const STATS_VERSION: u16 = 3;
 const HANDOFF_MAGIC: [u8; 4] = *b"PGCH";
-const HANDOFF_VERSION: u16 = 1;
+const HANDOFF_VERSION: u16 = 2;
 const CLUSTER_ID_MAGIC: [u8; 4] = *b"PCID";
-const CLUSTER_ID_VERSION: u16 = 1;
+const CLUSTER_ID_VERSION: u16 = 2;
+const CATALOG_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 const HEAD_KEY: &str = "sys/pool/topo/head";
 const CLUSTER_ID_KEY: &str = "sys/pool/cluster_id";
@@ -33,30 +35,6 @@ const STATS_AUX_KEY: &str = "sys/pool/stats/aux";
 pub(crate) const OBJ_ENTRY_PREFIX: &str = "sys/pool/obj/";
 pub(crate) const OBJ_POOL_IDX_PREFIX: &str = "sys/pool/idx/";
 pub(crate) const OBJ_GC_HANDOFF_PREFIX: &str = "sys/pool/handoff/";
-const COMPACT_SMALL: &[u8; 37] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-
-/// Appends an order-preserving, prefix-free compact ASCII integer into `out`.
-///
-/// Values `0..37` take 1 byte in `[-0-9A-Z]`; larger values emit a length tag
-/// in `'a'..='k'` (`1..=11` digits) followed by big-endian base-64 digits from
-/// [`B64_ORD`], preserving unsigned numeric order and `ObjKey` validity.
-fn push_compact_u64(out: &mut String, mut v: u64) {
-  if v < COMPACT_SMALL.len() as u64 {
-    out.push(char::from(COMPACT_SMALL[v as usize]));
-    return;
-  }
-  let mut buf = [0_u8; 11];
-  let mut len = 0_usize;
-  while v > 0 {
-    buf[len] = B64_ORD[(v & 63) as usize];
-    v >>= 6;
-    len += 1;
-  }
-  out.push(char::from(b'a' + (len as u8 - 1)));
-  for &b in buf[..len].iter().rev() {
-    out.push(char::from(b));
-  }
-}
 
 pub(crate) fn topo_head_key() -> PoolResult<ObjKey> {
   Ok(ObjKey::parse(HEAD_KEY)?)
@@ -76,20 +54,48 @@ pub(crate) fn gen_nonzero_cluster_uuid() -> PoolResult<[u8; 16]> {
   Ok(id)
 }
 
+fn encode_raw_frame(magic: [u8; 4], version: u16, incompat_flags: u16, payload: &[u8]) -> Vec<u8> {
+  let mut spec = FrameSpec::raw(magic, version);
+  spec.incompat_flags = incompat_flags;
+  let mut out = Vec::new();
+  if let Ok(bytes) = encode_frame(spec, payload) {
+    out = bytes;
+  }
+  out
+}
+
+fn read_u32_le(raw: &[u8], off: usize, fallback: u32) -> u32 {
+  let Some(slice) = raw.get(off..off + 4) else {
+    return fallback;
+  };
+  let mut out = fallback;
+  if let Ok(bytes) = <[u8; 4]>::try_from(slice) {
+    out = u32::from_le_bytes(bytes);
+  }
+  out
+}
+
 pub(crate) fn encode_cluster_id(id: [u8; 16]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(6 + 16 + 4);
-  out.extend_from_slice(&CLUSTER_ID_MAGIC);
-  out.extend_from_slice(&CLUSTER_ID_VERSION.to_le_bytes());
-  out.extend_from_slice(&id);
-  finish_frame(out)
+  encode_raw_frame(CLUSTER_ID_MAGIC, CLUSTER_ID_VERSION, 0, &id)
 }
 
 pub(crate) fn decode_cluster_id(raw: &[u8]) -> PoolResult<[u8; 16]> {
-  let body = verify_frame(raw, CLUSTER_ID_MAGIC, CLUSTER_ID_VERSION)?;
-  let id: [u8; 16] = body.try_into().map_err(|_| {
+  let frame = decode_frame(raw, Some(CLUSTER_ID_MAGIC), 0, 64).map_err(|_| {
+    PoolErr::Obj(ObjErr::Corrupt {
+      expected: u32::from(CLUSTER_ID_VERSION),
+      actual: 0,
+    })
+  })?;
+  if frame.hdr.format_ver != CLUSTER_ID_VERSION {
+    return Err(PoolErr::Obj(ObjErr::Corrupt {
+      expected: u32::from(CLUSTER_ID_VERSION),
+      actual: u32::from(frame.hdr.format_ver),
+    }));
+  }
+  let id: [u8; 16] = frame.payload.try_into().map_err(|_| {
     PoolErr::Obj(ObjErr::Corrupt {
       expected: 16,
-      actual: body.len().min(u32::MAX as usize) as u32,
+      actual: frame.payload.len().min(u32::MAX as usize) as u32,
     })
   })?;
   if id == [0; 16] {
@@ -165,69 +171,20 @@ pub(crate) fn make_chunk_shard_key(
   key: &ObjKey,
   shard_idx: usize,
 ) -> PoolResult<ObjKey> {
-  let mut raw = String::with_capacity(24 + key.as_str().len());
-  raw.push('p');
-  push_compact_u64(&mut raw, u64::from(pool_id.0));
-  push_compact_u64(&mut raw, u64::from(set_id.0));
-  push_compact_u64(&mut raw, version);
-  // Chunk 0 omits the chunk index with `'o'` (while chunks >= 1 use `'c'` + compact index);
-  // existing tests lock this `'o'`/`'c'` marker layout and `(pool, set, version)` order.
-  if chunk_idx == 0 {
-    raw.push('o');
-  } else {
-    raw.push('c');
-    push_compact_u64(&mut raw, chunk_idx as u64);
-  }
-  raw.push('/');
-  raw.push_str(key.as_str());
-  raw.push('/');
-  push_compact_u64(&mut raw, shard_idx as u64);
-  Ok(ObjKey::parse(&raw)?)
-}
-
-pub(crate) fn finish_frame(mut body: Vec<u8>) -> Vec<u8> {
-  let body_len = body.len();
-  body.resize(body_len + TAG_TRAILER_LEN, 0);
-  let sealed = seal_tagged_frame(&mut body);
-  debug_assert!(sealed);
-  body
-}
-
-pub(crate) fn verify_frame(raw: &[u8], magic: [u8; 4], version: u16) -> PoolResult<&[u8]> {
-  if raw.len() < 10 {
-    return Err(PoolErr::Obj(ObjErr::Corrupt {
-      expected: 10,
-      actual: raw.len() as u32,
-    }));
-  }
-  let Some(body) = verify_tagged_frame(raw) else {
-    let body_end = raw.len() - TAG_TRAILER_LEN;
-    let want = u32::from_le_bytes([
-      raw[body_end],
-      raw[body_end + 1],
-      raw[body_end + 2],
-      raw[body_end + 3],
-    ]);
-    let actual = crc32c(&raw[..body_end]);
-    return Err(PoolErr::Obj(ObjErr::Corrupt {
-      expected: want,
-      actual,
-    }));
-  };
-  if body[0..4] != magic {
-    return Err(PoolErr::Obj(ObjErr::Corrupt {
-      expected: u32::from_le_bytes(magic),
-      actual: u32::from_le_bytes([body[0], body[1], body[2], body[3]]),
-    }));
-  }
-  let ver = u16::from_le_bytes([body[4], body[5]]);
-  if ver != version {
-    return Err(PoolErr::Obj(ObjErr::Corrupt {
-      expected: u32::from(version),
-      actual: u32::from(ver),
-    }));
-  }
-  Ok(&body[6..])
+  let chunk_u32 = u32::try_from(chunk_idx).map_err(|_| {
+    PoolErr::Obj(ObjErr::Protocol(
+      "chunk index exceeds u32 physical extent space".into(),
+    ))
+  })?;
+  let shard_u16 = u16::try_from(shard_idx).map_err(|_| {
+    PoolErr::Obj(ObjErr::Protocol(
+      "shard index exceeds u16 physical extent space".into(),
+    ))
+  })?;
+  let extent = ExtentId::new(pool_id, set_id, version, key);
+  Ok(ExtentKeyCodec::encode_shard_key(
+    extent, chunk_u32, shard_u16,
+  )?)
 }
 
 /// Durable physical locator persisted alongside a drive endpoint in `PTOP`.
@@ -371,6 +328,7 @@ struct EncodedPoolMeta {
 
 #[derive(Encode)]
 struct EncodedTopoView<'a> {
+  alg_id: u8,
   cluster_gen: u64,
   max_ec_width: u16,
   pools: Vec<EncodedPoolMetaView<'a>>,
@@ -378,6 +336,7 @@ struct EncodedTopoView<'a> {
 
 #[derive(Decode)]
 struct EncodedTopo {
+  alg_id: u8,
   cluster_gen: u64,
   max_ec_width: u16,
   pools: Vec<EncodedPoolMeta>,
@@ -460,41 +419,57 @@ impl PersistedTopo {
       })
       .collect();
     let wire = EncodedTopoView {
+      alg_id: hdr_alg_id,
       cluster_gen: self.cluster_gen,
       max_ec_width: self.max_ec_width,
       pools,
     };
     let payload = icode::encode(&wire);
-    let mut out = Vec::with_capacity(6 + 5 + payload.len() + 4);
-    out.extend_from_slice(&TOPO_MAGIC);
-    out.extend_from_slice(&TOPO_VERSION.to_le_bytes());
-    out.push(hdr_alg_id);
-    out.extend_from_slice(&hdr_incompat.to_le_bytes());
-    out.extend_from_slice(&payload);
-    finish_frame(out)
+    let mut incompat = u16::MAX;
+    if let Ok(v) = u16::try_from(hdr_incompat) {
+      incompat = v;
+    }
+    encode_raw_frame(TOPO_MAGIC, TOPO_VERSION, incompat, &payload)
   }
 
   pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {
-    let body = verify_frame(raw, TOPO_MAGIC, TOPO_VERSION)?;
-    if body.len() < 5 {
+    let frame =
+      decode_frame(raw, Some(TOPO_MAGIC), 0, CATALOG_MAX_FRAME_BYTES).map_err(|err| match err {
+        anyframe::Error::UnknownIncompatFlags(flags) => PoolErr::Obj(ObjErr::Protocol(
+          format!("unsupported pool topo incompat_flags={flags:#x}").into(),
+        )),
+        anyframe::Error::PayloadChecksumMismatch => {
+          let expected = read_u32_le(raw, 16, u32::from(TOPO_VERSION));
+          let actual = raw.get(24..).map_or(0, crc32c);
+          PoolErr::Obj(ObjErr::Corrupt { expected, actual })
+        }
+        anyframe::Error::HeaderChecksumMismatch => {
+          let expected = read_u32_le(raw, 20, u32::from(TOPO_VERSION));
+          let actual = raw.get(..20).map_or(0, crc32c);
+          PoolErr::Obj(ObjErr::Corrupt { expected, actual })
+        }
+        _ => PoolErr::Obj(ObjErr::Corrupt {
+          expected: u32::from(TOPO_VERSION),
+          actual: 0,
+        }),
+      })?;
+    if frame.hdr.format_ver != TOPO_VERSION {
       return Err(PoolErr::Obj(ObjErr::Corrupt {
-        expected: 5,
-        actual: body.len() as u32,
+        expected: u32::from(TOPO_VERSION),
+        actual: u32::from(frame.hdr.format_ver),
       }));
     }
-    let hdr_alg = body[0];
-    let hdr_incompat = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
-    if hdr_incompat != 0 || hdr_alg != POOL_ALG_EC_SIMD {
-      return Err(PoolErr::Obj(ObjErr::Protocol(
-        format!("unsupported pool topo alg_id={hdr_alg} incompat_flags={hdr_incompat:#x}").into(),
-      )));
-    }
-    let wire: EncodedTopo = icode::decode(&body[5..]).map_err(|_| {
+    let wire: EncodedTopo = icode::decode_exact(frame.payload).map_err(|_| {
       PoolErr::Obj(ObjErr::Corrupt {
         expected: u32::from(TOPO_VERSION),
         actual: 0,
       })
     })?;
+    if wire.alg_id != POOL_ALG_EC_SIMD {
+      return Err(PoolErr::Obj(ObjErr::Protocol(
+        format!("unsupported pool topo alg_id={}", wire.alg_id).into(),
+      )));
+    }
     let mut pools = Vec::with_capacity(wire.pools.len());
     for p in wire.pools {
       let state = PoolState::from_tag(p.state)?;
@@ -541,8 +516,8 @@ impl PersistedTopo {
         weight: p.weight,
         state,
         tier: p.tier,
-        alg_id: hdr_alg,
-        incompat_flags: hdr_incompat,
+        alg_id: wire.alg_id,
+        incompat_flags: u32::from(frame.hdr.incompat_flags),
         sets,
       });
     }
@@ -571,16 +546,24 @@ pub(crate) struct PersistedAuxStats {
 
 impl PersistedAuxStats {
   pub(crate) fn encode(&self) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32);
-    out.extend_from_slice(&STATS_MAGIC);
-    out.extend_from_slice(&STATS_VERSION.to_le_bytes());
-    out.extend_from_slice(&icode::encode(self));
-    finish_frame(out)
+    let payload = icode::encode(self);
+    encode_raw_frame(STATS_MAGIC, STATS_VERSION, 0, &payload)
   }
 
   pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {
-    let body = verify_frame(raw, STATS_MAGIC, STATS_VERSION)?;
-    icode::decode(body).map_err(|_| {
+    let frame = decode_frame(raw, Some(STATS_MAGIC), 0, CATALOG_MAX_FRAME_BYTES).map_err(|_| {
+      PoolErr::Obj(ObjErr::Corrupt {
+        expected: u32::from(STATS_VERSION),
+        actual: 0,
+      })
+    })?;
+    if frame.hdr.format_ver != STATS_VERSION {
+      return Err(PoolErr::Obj(ObjErr::Corrupt {
+        expected: u32::from(STATS_VERSION),
+        actual: u32::from(frame.hdr.format_ver),
+      }));
+    }
+    icode::decode_exact(frame.payload).map_err(|_| {
       PoolErr::Obj(ObjErr::Corrupt {
         expected: 1,
         actual: 0,
@@ -658,16 +641,24 @@ impl PersistedGcHandoff {
 
   pub(crate) fn encode(&self) -> Vec<u8> {
     let payload = icode::encode(self);
-    let mut out = Vec::with_capacity(6 + payload.len() + 4);
-    out.extend_from_slice(&HANDOFF_MAGIC);
-    out.extend_from_slice(&HANDOFF_VERSION.to_le_bytes());
-    out.extend_from_slice(&payload);
-    finish_frame(out)
+    encode_raw_frame(HANDOFF_MAGIC, HANDOFF_VERSION, 0, &payload)
   }
 
   pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {
-    let body = verify_frame(raw, HANDOFF_MAGIC, HANDOFF_VERSION)?;
-    icode::decode(body).map_err(|_| {
+    let frame =
+      decode_frame(raw, Some(HANDOFF_MAGIC), 0, CATALOG_MAX_FRAME_BYTES).map_err(|_| {
+        PoolErr::Obj(ObjErr::Corrupt {
+          expected: u32::from(HANDOFF_VERSION),
+          actual: 0,
+        })
+      })?;
+    if frame.hdr.format_ver != HANDOFF_VERSION {
+      return Err(PoolErr::Obj(ObjErr::Corrupt {
+        expected: u32::from(HANDOFF_VERSION),
+        actual: u32::from(frame.hdr.format_ver),
+      }));
+    }
+    icode::decode_exact(frame.payload).map_err(|_| {
       PoolErr::Obj(ObjErr::Corrupt {
         expected: u32::from(HANDOFF_VERSION),
         actual: 0,

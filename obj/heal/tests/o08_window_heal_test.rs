@@ -5,6 +5,7 @@ mod common;
 
 use std::{cell::Cell, rc::Rc};
 
+use anydb_obj_common::ExtentKeyCodec;
 use anydb_obj_heal::{
   BitrotHealer, HealCfg, HealDeduplicator, HealErr, RebalanceCheckpoint, SeenGenerations,
   WindowHealCfg, WindowHealReq,
@@ -380,9 +381,7 @@ async fn r2l5_04_orphan_stage_on_healthy_drive_is_cleaned_without_rewrite() {
       .await
       .unwrap();
   }
-  let orphan_key =
-    ObjKey::parse("sys/heal/stage/000000000000002b/obj/r2l5_04/orphan/s0/0/0000000000000000")
-      .unwrap();
+  let orphan_key = ExtentKeyCodec::encode_stage_part_key(0x2b, &keys[0], 0, 0).unwrap();
   drives[0]
     .put(&orphan_key, &shards[0][..256], PutCond::overwrite())
     .await

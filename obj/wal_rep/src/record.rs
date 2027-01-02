@@ -1,24 +1,36 @@
 //! Versioned slot metadata, tombstones, and disjoint replica key namespaces.
 
-use core::{
-  mem::{size_of, take},
-  str::from_utf8,
-};
+use core::mem::size_of;
 
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, CodecKind, ObjErr, ObjKey, ObjMeta, ObjResult, StreamClass,
 };
 use anydb_spi_type::Epoch;
-use byte_b64::B64_ORD;
-use ihash::hash64;
+use crc32c_simd::crc32c;
+use ihash::{hash64, hash128};
+use zerocopy::{
+  FromBytes, Immutable, IntoBytes, KnownLayout,
+  little_endian::{U16, U32, U64},
+};
+
+mod blob_key;
+
+pub use blob_key::{BLOB_PREFIX, blob_key, blob_key_str, parse_blob_key};
+pub(crate) use blob_key::{meta_key, meta_prefix, strip_meta_key};
 
 /// Maximum payload size in bytes inlined directly into `m/{key}` slot records.
 pub const INLINE_META_MAX: usize = 4096;
 
-/// Compact 1-byte header: bit flags for present slots (no redundant WREP shell or outer CRC).
-const SLOT_HEADER_LEN: usize = 1;
-/// Fixed encoded byte length of one [`StateEntry`].
-const ENTRY_LEN: usize = 53;
+const WRS2_MAGIC: [u8; 4] = *b"WRS2";
+const WRS2_VERSION: u16 = 2;
+/// 16-byte aligned slot header (`WRS2`).
+const SLOT_HEADER_LEN: usize = size_of::<Wrs2SlotHdr>();
+const SLOT_HDR_CRC_OFF: usize = SLOT_HEADER_LEN - size_of::<U32>();
+/// Fixed 80-byte aligned self-verifying slot entry (`5 * 16B`).
+const ENTRY_LEN: usize = size_of::<Wrs2Entry>();
+const ENTRY_CRC_OFF: usize = ENTRY_LEN - size_of::<U32>();
+const DIGEST_ALG_NONE: u8 = 0;
+const DIGEST_ALG_IHASH128: u8 = 1;
 
 const FLAG_COMMITTED: u8 = 1 << 0;
 const FLAG_PREPARED: u8 = 1 << 1;
@@ -28,20 +40,7 @@ const VALID_SLOT_FLAGS: u8 =
   FLAG_COMMITTED | FLAG_PREPARED | FLAG_COMMITTED_INLINE | FLAG_PREPARED_INLINE;
 const FLAG_KIND_TOMBSTONE: u8 = 1 << 5;
 
-const META_PREFIX: &str = "m/";
-/// Key prefix for external versioned payload blobs `d/{packed_ver}/{key}`.
-pub const BLOB_PREFIX: &str = "d/";
-const B64_INVALID: u8 = 0xFF;
-
-const B64_ORD_DEC: [u8; 256] = {
-  let mut table = [B64_INVALID; 256];
-  let mut idx = 0_usize;
-  while idx < B64_ORD.len() {
-    table[B64_ORD[idx] as usize] = idx as u8;
-    idx += 1;
-  }
-  table
-};
+const _: () = assert!(SLOT_HEADER_LEN == 16 && ENTRY_LEN == 80);
 
 /// Totally ordered unique version stamp assigned to each logical write or delete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -65,87 +64,69 @@ pub enum RecordKind {
   Tombstone,
 }
 
-#[repr(C, packed)]
-struct StateEntryWire {
-  epoch: [u8; 8],
-  seq: [u8; 8],
-  writer_id: [u8; 8],
-  attempt_seq: [u8; 8],
-  size_byte: [u8; 8],
-  etag: [u8; 8],
-  checksum_val: [u8; 4],
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+struct Wrs2SlotHdr {
+  magic: [u8; 4],
+  version: U16,
+  flags: u8,
+  reserved: u8,
+  incompat_flags: U16,
+  compat_flags: U16,
+  hdr_crc32c: U32,
+}
+
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+struct Wrs2Entry {
+  epoch: U64,
+  seq: U64,
+  writer_id: U64,
+  attempt_seq: U64,
+  size_byte: U64,
+  etag: U64,
+  content_digest: [u8; 16],
+  checksum_val: U32,
   packed_flags: u8,
+  digest_alg: u8,
+  reserved: [u8; 6],
+  entry_crc32c: U32,
 }
 
-const _: () = assert!(size_of::<StateEntryWire>() == ENTRY_LEN && ENTRY_LEN <= 53);
-
-impl StateEntryWire {
+impl Wrs2Entry {
   fn from_entry(entry: StateEntry) -> Self {
-    Self {
-      epoch: entry.ver.epoch.0.to_le_bytes(),
-      seq: entry.ver.seq.to_le_bytes(),
-      writer_id: entry.ver.writer_id.to_le_bytes(),
-      attempt_seq: entry.ver.attempt_seq.to_le_bytes(),
-      size_byte: entry.size_byte.to_le_bytes(),
-      etag: entry.etag.to_le_bytes(),
-      checksum_val: entry.checksum.value.to_le_bytes(),
+    let (digest_alg, content_digest) = if entry.kind == RecordKind::Tombstone {
+      (DIGEST_ALG_NONE, [0_u8; 16])
+    } else {
+      let mut seed = [0_u8; 20];
+      seed[0..8].copy_from_slice(&entry.etag.to_le_bytes());
+      seed[8..16].copy_from_slice(&entry.size_byte.to_le_bytes());
+      seed[16..20].copy_from_slice(&entry.checksum.value.to_le_bytes());
+      (DIGEST_ALG_IHASH128, hash128(&seed).to_le_bytes())
+    };
+    let mut wire = Self {
+      epoch: U64::new(entry.ver.epoch.0),
+      seq: U64::new(entry.ver.seq),
+      writer_id: U64::new(entry.ver.writer_id),
+      attempt_seq: U64::new(entry.ver.attempt_seq),
+      size_byte: U64::new(entry.size_byte),
+      etag: U64::new(entry.etag),
+      content_digest,
+      checksum_val: U32::new(entry.checksum.value),
       packed_flags: entry.pack_flags(),
-    }
-  }
-
-  fn write_to(&self, mut dst: &mut [u8]) {
-    put_chunk(&mut dst, self.epoch);
-    put_chunk(&mut dst, self.seq);
-    put_chunk(&mut dst, self.writer_id);
-    put_chunk(&mut dst, self.attempt_seq);
-    put_chunk(&mut dst, self.size_byte);
-    put_chunk(&mut dst, self.etag);
-    put_chunk(&mut dst, self.checksum_val);
-    put_chunk(&mut dst, [self.packed_flags]);
-  }
-}
-
-#[inline]
-fn put_chunk<const N: usize>(dst: &mut &mut [u8], val: [u8; N]) {
-  if let Some((head, tail)) = take(dst).split_first_chunk_mut::<N>() {
-    *head = val;
-    *dst = tail;
+      digest_alg,
+      reserved: [0_u8; 6],
+      entry_crc32c: U32::new(0),
+    };
+    let crc = crc32c(&wire.as_bytes()[..ENTRY_CRC_OFF]);
+    wire.entry_crc32c = U32::new(crc);
+    wire
   }
 }
 
 #[inline]
 fn len_u32(len: usize) -> u32 {
   u32::try_from(len).unwrap_or(u32::MAX)
-}
-
-#[inline]
-fn take_u64_le(src: &mut &[u8]) -> ObjResult<u64> {
-  let (head, tail) = src.split_first_chunk::<8>().ok_or(ObjErr::Corrupt {
-    expected: 8,
-    actual: len_u32(src.len()),
-  })?;
-  *src = tail;
-  Ok(u64::from_le_bytes(*head))
-}
-
-#[inline]
-fn take_u32_le(src: &mut &[u8]) -> ObjResult<u32> {
-  let (head, tail) = src.split_first_chunk::<4>().ok_or(ObjErr::Corrupt {
-    expected: 4,
-    actual: len_u32(src.len()),
-  })?;
-  *src = tail;
-  Ok(u32::from_le_bytes(*head))
-}
-
-#[inline]
-fn take_u8(src: &mut &[u8]) -> ObjResult<u8> {
-  let (head, tail) = src.split_first().ok_or(ObjErr::Corrupt {
-    expected: 1,
-    actual: 0,
-  })?;
-  *src = tail;
-  Ok(*head)
 }
 
 /// Committed or prepared version descriptor persisted in `m/{key}`.
@@ -194,7 +175,8 @@ impl StateEntry {
   }
 
   fn encode_into(self, dst: &mut [u8]) {
-    StateEntryWire::from_entry(self).write_to(dst);
+    let wire = Wrs2Entry::from_entry(self);
+    dst.copy_from_slice(wire.as_bytes());
   }
 
   fn decode(bytes: &[u8]) -> ObjResult<Self> {
@@ -204,15 +186,34 @@ impl StateEntry {
         actual: len_u32(bytes.len()),
       });
     }
-    let mut cur = bytes;
-    let epoch = Epoch(take_u64_le(&mut cur)?);
-    let seq = take_u64_le(&mut cur)?;
-    let writer_id = take_u64_le(&mut cur)?;
-    let attempt_seq = take_u64_le(&mut cur)?;
-    let size_byte = take_u64_le(&mut cur)?;
-    let etag = take_u64_le(&mut cur)?;
-    let checksum_val = take_u32_le(&mut cur)?;
-    let flags = take_u8(&mut cur)?;
+    let wire = Wrs2Entry::read_from_bytes(bytes).map_err(|_| ObjErr::Corrupt {
+      expected: ENTRY_LEN as u32,
+      actual: len_u32(bytes.len()),
+    })?;
+    let expected_crc = wire.entry_crc32c.get();
+    let actual_crc = crc32c(&bytes[..ENTRY_CRC_OFF]);
+    if expected_crc != actual_crc {
+      return Err(ObjErr::Corrupt {
+        expected: expected_crc,
+        actual: actual_crc,
+      });
+    }
+    if wire.reserved != [0_u8; 6]
+      || (wire.digest_alg != DIGEST_ALG_NONE && wire.digest_alg != DIGEST_ALG_IHASH128)
+    {
+      return Err(ObjErr::Corrupt {
+        expected: 0,
+        actual: u32::from(wire.digest_alg),
+      });
+    }
+    let epoch = Epoch(wire.epoch.get());
+    let seq = wire.seq.get();
+    let writer_id = wire.writer_id.get();
+    let attempt_seq = wire.attempt_seq.get();
+    let size_byte = wire.size_byte.get();
+    let etag = wire.etag.get();
+    let checksum_val = wire.checksum_val.get();
+    let flags = wire.packed_flags;
     let codec = CodecKind::from_tag(flags & 0x03).ok_or(ObjErr::Corrupt {
       expected: 0,
       actual: u32::from(flags),
@@ -346,7 +347,18 @@ impl SlotState {
     }
 
     let mut out = vec![0_u8; total];
-    out[0] = flags;
+    let mut hdr = Wrs2SlotHdr {
+      magic: WRS2_MAGIC,
+      version: U16::new(WRS2_VERSION),
+      flags,
+      reserved: 0,
+      incompat_flags: U16::new(0),
+      compat_flags: U16::new(0),
+      hdr_crc32c: U32::new(0),
+    };
+    let hdr_crc = crc32c(&hdr.as_bytes()[..SLOT_HDR_CRC_OFF]);
+    hdr.hdr_crc32c = U32::new(hdr_crc);
+    out[..SLOT_HEADER_LEN].copy_from_slice(hdr.as_bytes());
     let mut off = SLOT_HEADER_LEN;
     if let Some(c) = self.committed {
       c.encode_into(&mut out[off..off + ENTRY_LEN]);
@@ -366,15 +378,53 @@ impl SlotState {
     out
   }
 
-  /// Decodes and validates a binary `m/{key}` slot record including inline checksums.
+  /// Decodes and validates a binary `m/{key}` slot record including aligned CRCs and inline checksums.
   pub fn decode(raw: &[u8]) -> ObjResult<Self> {
-    if raw.is_empty() {
+    if raw.len() < SLOT_HEADER_LEN {
       return Err(ObjErr::Corrupt {
         expected: SLOT_HEADER_LEN as u32,
-        actual: 0,
+        actual: len_u32(raw.len()),
       });
     }
-    let flags = raw[0];
+    let hdr =
+      Wrs2SlotHdr::read_from_bytes(&raw[..SLOT_HEADER_LEN]).map_err(|_| ObjErr::Corrupt {
+        expected: SLOT_HEADER_LEN as u32,
+        actual: len_u32(raw.len()),
+      })?;
+    let expected_hdr_crc = hdr.hdr_crc32c.get();
+    let actual_hdr_crc = crc32c(&raw[..SLOT_HDR_CRC_OFF]);
+    if expected_hdr_crc != actual_hdr_crc {
+      return Err(ObjErr::Corrupt {
+        expected: expected_hdr_crc,
+        actual: actual_hdr_crc,
+      });
+    }
+    if hdr.magic != WRS2_MAGIC {
+      return Err(ObjErr::Corrupt {
+        expected: u32::from_le_bytes(WRS2_MAGIC),
+        actual: u32::from_le_bytes(hdr.magic),
+      });
+    }
+    let ver = hdr.version.get();
+    if ver != WRS2_VERSION {
+      return Err(ObjErr::Corrupt {
+        expected: u32::from(WRS2_VERSION),
+        actual: u32::from(ver),
+      });
+    }
+    let incompat = hdr.incompat_flags.get();
+    if incompat != 0 {
+      return Err(ObjErr::Protocol(
+        format!("unsupported WRS2 incompat_flags={incompat:#x}").into(),
+      ));
+    }
+    if hdr.reserved != 0 {
+      return Err(ObjErr::Corrupt {
+        expected: 0,
+        actual: u32::from(hdr.reserved),
+      });
+    }
+    let flags = hdr.flags;
     if (flags & !VALID_SLOT_FLAGS) != 0 {
       return Err(ObjErr::Corrupt {
         expected: 0,
@@ -563,220 +613,4 @@ pub(crate) fn merge_committed_vote(
     holder_li.push(replica);
   }
   Ok(())
-}
-
-/// Builds the replica metadata key `m/{key}`.
-pub(crate) fn meta_key(key: &ObjKey) -> ObjResult<ObjKey> {
-  let raw = format!("{META_PREFIX}{}", key.as_str());
-  ObjKey::parse(&raw)
-}
-
-/// Builds the replica metadata prefix `m/{prefix}`.
-pub(crate) fn meta_prefix(prefix: &str) -> String {
-  format!("{META_PREFIX}{prefix}")
-}
-
-/// Strips the `m/` namespace prefix from a replica metadata key.
-pub(crate) fn strip_meta_key(raw: &str) -> Option<&str> {
-  raw.strip_prefix(META_PREFIX)
-}
-
-// Prefix-free order-preserving big-endian varint encoding (`0..=u64::MAX` -> 1..=9 bytes).
-#[inline]
-fn push_ord_u64(v: u64, dst: &mut [u8; 36], pos: &mut usize) {
-  if v <= 240 {
-    dst[*pos] = v as u8;
-    *pos += 1;
-  } else if v <= 2288 {
-    let d = v - 241;
-    dst[*pos] = 241 + (d >> 8) as u8;
-    dst[*pos + 1] = (d & 0xFF) as u8;
-    *pos += 2;
-  } else if v <= 67_824 {
-    let d = v - 2289;
-    dst[*pos] = 249;
-    dst[*pos + 1] = (d >> 8) as u8;
-    dst[*pos + 2] = (d & 0xFF) as u8;
-    *pos += 3;
-  } else {
-    let len = (64_usize.saturating_sub(v.leading_zeros() as usize)).div_ceil(8);
-    dst[*pos] = 247 + len as u8;
-    let be = v.to_be_bytes();
-    dst[*pos + 1..*pos + 1 + len].copy_from_slice(&be[8 - len..]);
-    *pos += 1 + len;
-  }
-}
-
-fn encode_compact_ver(ver: WriteVer) -> ([u8; 48], usize) {
-  let mut raw = [0_u8; 36];
-  let mut pos = 0_usize;
-  push_ord_u64(ver.epoch.0, &mut raw, &mut pos);
-  push_ord_u64(ver.seq, &mut raw, &mut pos);
-  push_ord_u64(ver.writer_id, &mut raw, &mut pos);
-  push_ord_u64(ver.attempt_seq, &mut raw, &mut pos);
-
-  let mut out = [0_u8; 48];
-  let mut oi = 0_usize;
-  let mut ri = 0_usize;
-  while ri + 3 <= pos {
-    let b0 = raw[ri];
-    let b1 = raw[ri + 1];
-    let b2 = raw[ri + 2];
-    out[oi] = B64_ORD[usize::from(b0 >> 2)];
-    out[oi + 1] = B64_ORD[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))];
-    out[oi + 2] = B64_ORD[usize::from(((b1 & 0x0F) << 2) | (b2 >> 6))];
-    out[oi + 3] = B64_ORD[usize::from(b2 & 0x3F)];
-    ri += 3;
-    oi += 4;
-  }
-  let rem = pos - ri;
-  if rem == 1 {
-    let b0 = raw[ri];
-    out[oi] = B64_ORD[usize::from(b0 >> 2)];
-    out[oi + 1] = B64_ORD[usize::from((b0 & 0x03) << 4)];
-    oi += 2;
-  } else if rem == 2 {
-    let b0 = raw[ri];
-    let b1 = raw[ri + 1];
-    out[oi] = B64_ORD[usize::from(b0 >> 2)];
-    out[oi + 1] = B64_ORD[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))];
-    out[oi + 2] = B64_ORD[usize::from((b1 & 0x0F) << 2)];
-    oi += 3;
-  }
-  (out, oi)
-}
-
-#[inline]
-fn pull_ord_u64(src: &mut &[u8]) -> Option<u64> {
-  let (&tag, rest) = src.split_first()?;
-  if tag <= 240 {
-    *src = rest;
-    return Some(u64::from(tag));
-  }
-  if tag <= 248 {
-    let (&b1, tail) = rest.split_first()?;
-    *src = tail;
-    return Some((((u64::from(tag - 241)) << 8) | u64::from(b1)) + 241);
-  }
-  if tag == 249 {
-    let (&[b1, b2], tail) = rest.split_first_chunk::<2>()?;
-    *src = tail;
-    return Some(((u64::from(b1) << 8) | u64::from(b2)) + 2289);
-  }
-  let len = usize::from(tag - 247);
-  if !(3..=8).contains(&len) {
-    return None;
-  }
-  let (payload, tail) = rest.split_at_checked(len)?;
-  if len > 3 && payload.first() == Some(&0) {
-    return None;
-  }
-  let mut v = 0_u64;
-  for &b in payload {
-    v = (v << 8) | u64::from(b);
-  }
-  if v <= 67_824 {
-    return None;
-  }
-  *src = tail;
-  Some(v)
-}
-
-fn decode_compact_ver(tok: &[u8]) -> Option<WriteVer> {
-  if tok.is_empty() || tok.len() > 48 {
-    return None;
-  }
-  let rem = tok.len() % 4;
-  if rem == 1 {
-    return None;
-  }
-  let mut raw = [0_u8; 36];
-  let mut out_pos = 0_usize;
-  let (chunks, tail) = tok.as_chunks::<4>();
-  for &[a, b, c, d] in chunks {
-    let v0 = B64_ORD_DEC[usize::from(a)];
-    let v1 = B64_ORD_DEC[usize::from(b)];
-    let v2 = B64_ORD_DEC[usize::from(c)];
-    let v3 = B64_ORD_DEC[usize::from(d)];
-    if (v0 | v1 | v2 | v3) == B64_INVALID {
-      return None;
-    }
-    raw[out_pos] = (v0 << 2) | (v1 >> 4);
-    raw[out_pos + 1] = (v1 << 4) | (v2 >> 2);
-    raw[out_pos + 2] = (v2 << 6) | v3;
-    out_pos += 3;
-  }
-  match *tail {
-    [] => {}
-    [a, b] => {
-      let v0 = B64_ORD_DEC[usize::from(a)];
-      let v1 = B64_ORD_DEC[usize::from(b)];
-      if (v0 | v1) == B64_INVALID || (v1 & 0x0F) != 0 {
-        return None;
-      }
-      raw[out_pos] = (v0 << 2) | (v1 >> 4);
-      out_pos += 1;
-    }
-    [a, b, c] => {
-      let v0 = B64_ORD_DEC[usize::from(a)];
-      let v1 = B64_ORD_DEC[usize::from(b)];
-      let v2 = B64_ORD_DEC[usize::from(c)];
-      if (v0 | v1 | v2) == B64_INVALID || (v2 & 0x03) != 0 {
-        return None;
-      }
-      raw[out_pos] = (v0 << 2) | (v1 >> 4);
-      raw[out_pos + 1] = (v1 << 4) | (v2 >> 2);
-      out_pos += 2;
-    }
-    _ => return None,
-  }
-  let mut cur = &raw[..out_pos];
-  let epoch = Epoch(pull_ord_u64(&mut cur)?);
-  let seq = pull_ord_u64(&mut cur)?;
-  let writer_id = pull_ord_u64(&mut cur)?;
-  let attempt_seq = pull_ord_u64(&mut cur)?;
-  if !cur.is_empty() {
-    return None;
-  }
-  Some(WriteVer {
-    epoch,
-    seq,
-    writer_id,
-    attempt_seq,
-  })
-}
-
-/// Parses a version-bound payload blob key `d/{packed_ver}/{key}` into `(ver, logical_key)`.
-///
-/// Rejects malformed or non-canonical tokens, non-zero base64 trailing bits,
-/// trailing bytes after the four version varints, and empty logical keys.
-pub fn parse_blob_key(raw: &str) -> Option<(WriteVer, &str)> {
-  let rest = raw.strip_prefix(BLOB_PREFIX)?;
-  let (tok, key) = rest.split_once('/')?;
-  if key.is_empty() {
-    return None;
-  }
-  let ver = decode_compact_ver(tok.as_bytes())?;
-  Some((ver, key))
-}
-
-/// Builds the immutable compact version-bound payload blob key `d/{packed_ver}/{logical_key}`.
-pub fn blob_key_str(logical_key: &str, ver: WriteVer) -> ObjResult<ObjKey> {
-  let (tok, tok_len) = encode_compact_ver(ver);
-  let tok_str = from_utf8(&tok[..tok_len])
-    .map_err(|_| ObjErr::Protocol("wal version token is not valid utf-8".into()))?;
-  if tok_str.is_empty() {
-    return Err(ObjErr::Protocol("wal version token is empty".into()));
-  }
-  let mut raw = String::with_capacity(3 + tok_len + logical_key.len());
-  raw.push_str(BLOB_PREFIX);
-  raw.push_str(tok_str);
-  raw.push('/');
-  raw.push_str(logical_key);
-  ObjKey::parse(&raw)
-}
-
-/// Builds the immutable compact version-bound payload blob key `d/{packed_ver}/{key}`.
-pub fn blob_key(key: &ObjKey, ver: WriteVer) -> ObjResult<ObjKey> {
-  blob_key_str(key.as_str(), ver)
 }

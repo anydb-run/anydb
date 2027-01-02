@@ -16,8 +16,8 @@ use anydb_spi_obj::{
 use anydb_spi_type::Epoch;
 use hio::time::sleep;
 
-const SLOT_HEADER_LEN: usize = 1;
-const SLOT_ENTRY_LEN: usize = 53;
+const SLOT_HEADER_LEN: usize = 16;
+const SLOT_ENTRY_LEN: usize = 80;
 const SLOT_HAS_PREPARED: u8 = 0b10;
 
 type InjectStep = (MemObjStore, ObjKey, Vec<u8>);
@@ -149,15 +149,23 @@ fn entry_slice(raw: &[u8]) -> &[u8] {
 
 fn has_prepared(raw: &[u8]) -> bool {
   raw
-    .first()
+    .get(6)
     .is_some_and(|flags| (flags & SLOT_HAS_PREPARED) != 0)
+}
+
+fn stamp_wrs2_hdr(hdr: &mut [u8], flags: u8) {
+  hdr[6] = flags;
+  let crc = crc32c_simd::crc32c(&hdr[..12]);
+  hdr[12..16].copy_from_slice(&crc.to_le_bytes());
 }
 
 fn build_prepared_only(entry: &[u8]) -> Vec<u8> {
   assert_eq!(entry.len(), SLOT_ENTRY_LEN);
-  let mut out = Vec::with_capacity(SLOT_HEADER_LEN + SLOT_ENTRY_LEN);
-  out.push(SLOT_HAS_PREPARED);
-  out.extend_from_slice(entry);
+  let mut out = vec![0_u8; SLOT_HEADER_LEN + SLOT_ENTRY_LEN];
+  out[0..4].copy_from_slice(b"WRS2");
+  out[4..6].copy_from_slice(&2_u16.to_le_bytes());
+  stamp_wrs2_hdr(&mut out[..SLOT_HEADER_LEN], SLOT_HAS_PREPARED);
+  out[SLOT_HEADER_LEN..].copy_from_slice(entry);
   out
 }
 
@@ -166,7 +174,9 @@ fn build_committed_and_prepared(committed_raw: &[u8], prepared_entry: &[u8]) -> 
   let inline_tail = &committed_raw[SLOT_HEADER_LEN + SLOT_ENTRY_LEN..];
   assert_eq!(prepared_entry.len(), SLOT_ENTRY_LEN);
   let mut out = Vec::with_capacity(SLOT_HEADER_LEN + SLOT_ENTRY_LEN * 2 + inline_tail.len());
-  out.push((committed_raw[0] & 0b0101) | SLOT_HAS_PREPARED);
+  out.extend_from_slice(&committed_raw[..SLOT_HEADER_LEN]);
+  let flags = (committed_raw[6] & 0b0101) | SLOT_HAS_PREPARED;
+  stamp_wrs2_hdr(&mut out[..SLOT_HEADER_LEN], flags);
   out.extend_from_slice(committed);
   out.extend_from_slice(prepared_entry);
   out.extend_from_slice(inline_tail);

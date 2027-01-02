@@ -2,11 +2,13 @@
 //! sub-shard reads without full-chunk reconstruction, and `put_ec_packed_batch` seals
 //! as a single contiguous `Raw` chunk (`K + M` shards total).
 
+#[path = "sf04_raw_pack_range_test/drive.rs"]
+mod drive;
+
 use std::{
-  cell::{Cell, RefCell},
+  cell::Cell,
   env::temp_dir,
   fs,
-  future::pending,
   io::{Read as _, Seek as _, SeekFrom},
   process,
   rc::Rc,
@@ -16,134 +18,19 @@ use std::{
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_disk::{DiskCfg, DiskObjStore};
 use anydb_obj_pool::{
-  ClusterCfg, DEFAULT_HOT_CHUNK_BYTE, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr,
-  single_drive_profile,
+  ClusterCfg, DEFAULT_HOT_CHUNK_BYTE, DriveSpec, ErasureSetCfg, ExtentKeyCodec, PoolCfg,
+  PoolCluster, PoolErr, single_drive_profile,
 };
 use anydb_spi_obj::{
   CodecKind, DeleteCond, DirectBypassReason, DirectTransferProbe, ListPage, ListPageReq, ObjData,
   ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PinnedClone, PutCond, RangeSpec,
-  StreamGetReq, StreamPutInit, UnsupportedPinned,
+  StreamGetReq, StreamPutInit,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use blob_pack::{NEEDLE_HDR_LEN, PackTrailer, TRAILER_LEN};
+use drive::TrackDrive;
 use ec_stripe::EcProfile;
-
-type RangeLog = Rc<RefCell<Vec<(String, RangeSpec)>>>;
-
-#[derive(Clone)]
-struct TrackDrive {
-  inner: MemObjStore,
-  get_calls: Rc<RefCell<Vec<String>>>,
-  range_calls: RangeLog,
-  range_bytes: Rc<Cell<usize>>,
-  puts: Rc<Cell<usize>>,
-  uploads: Rc<Cell<usize>>,
-  pause_upload: Rc<Cell<bool>>,
-  upload_paused: Rc<Cell<bool>>,
-  fail_reads: Rc<Cell<bool>>,
-}
-
-impl TrackDrive {
-  fn new() -> Self {
-    Self {
-      inner: MemObjStore::new(),
-      get_calls: Rc::new(RefCell::new(Vec::new())),
-      range_calls: Rc::new(RefCell::new(Vec::new())),
-      range_bytes: Rc::default(),
-      puts: Rc::default(),
-      uploads: Rc::default(),
-      pause_upload: Rc::default(),
-      upload_paused: Rc::default(),
-      fail_reads: Rc::new(Cell::new(false)),
-    }
-  }
-
-  fn clear(&self) {
-    self.get_calls.borrow_mut().clear();
-    self.range_calls.borrow_mut().clear();
-    self.range_bytes.set(0);
-  }
-}
-
-impl ObjStreamStore for TrackDrive {
-  type PinnedFile = UnsupportedPinned;
-
-  async fn put_stream<F, Fut>(&self, init: StreamPutInit, mut next_chunk: F) -> ObjResult<ObjMeta>
-  where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
-  {
-    self.uploads.set(self.uploads.get() + 1);
-    let mut received = false;
-    self
-      .inner
-      .put_stream(init, || {
-        let chunk = next_chunk();
-        let pause = received && self.pause_upload.get();
-        received = true;
-        async move {
-          if pause {
-            self.upload_paused.set(true);
-            pending::<()>().await;
-          }
-          chunk.await
-        }
-      })
-      .await
-  }
-
-  async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
-  where
-    F: FnMut(Vec<u8>) -> Fut,
-    Fut: Future<Output = ObjResult<()>>,
-  {
-    self.inner.get_stream(req, on_chunk).await
-  }
-}
-
-impl ObjStore for TrackDrive {
-  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    self.puts.set(self.puts.get() + 1);
-    self.inner.put(key, data, cond).await
-  }
-
-  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    self.get_calls.borrow_mut().push(key.as_str().to_owned());
-    if self.fail_reads.get() {
-      return Err(ObjErr::Backend("injected drive get fault".into()));
-    }
-    self.inner.get(key).await
-  }
-
-  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    self
-      .range_calls
-      .borrow_mut()
-      .push((key.as_str().to_owned(), range));
-    if self.fail_reads.get() {
-      return Err(ObjErr::Backend("injected drive range fault".into()));
-    }
-    let bytes = self.inner.range_read(key, range).await?;
-    self.range_bytes.set(self.range_bytes.get() + bytes.len());
-    Ok(bytes)
-  }
-
-  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    self.inner.head(key).await
-  }
-
-  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
-    self.inner.delete(key, cond).await
-  }
-
-  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    self.inner.list_page(req).await
-  }
-
-  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    self.inner.fence_epoch(scope, epoch).await
-  }
-}
+use ihash::hash64;
 
 async fn make_cluster(stripe_byte: u32) -> (PoolCluster<TrackDrive, MemObjStore>, Vec<TrackDrive>) {
   let profile = EcProfile::new(4, 2, stripe_byte).unwrap();
@@ -207,15 +94,24 @@ async fn sf04_multichunk_raw_range_read_uses_subshard_map_range() {
     total_gets, 0,
     "Raw multi-chunk range_read must use sub-shard range_read, not full-chunk get"
   );
+  fn is_obj_chunk(key: &str, obj_hash: u64, chunk: u32) -> bool {
+    ExtentKeyCodec::decode_shard_key(key)
+      .is_some_and(|(ext, chunk_idx, _)| ext.obj_hash == obj_hash && chunk_idx == chunk)
+  }
+
+  fn sum_gets(drives: &[TrackDrive]) -> usize {
+    drives.iter().map(|d| d.get_calls.borrow().len()).sum()
+  }
+
   let ranges: Vec<(String, RangeSpec)> = drives
     .iter()
     .flat_map(|d| d.range_calls.borrow().clone())
     .collect();
   assert!(!ranges.is_empty());
-  let chunk1_marker = format!("c0/{}/", key.as_str());
+  let target_hash = hash64(key.as_str().as_bytes());
   for (shard_key, r) in &ranges {
     assert!(
-      shard_key.contains(&chunk1_marker),
+      is_obj_chunk(shard_key, target_hash, 1),
       "expected only chunk 1 shard, got {shard_key}"
     );
     assert!(r.len <= len1, "sub-shard read amplified: {r:?}");
@@ -238,9 +134,9 @@ async fn sf04_multichunk_raw_range_read_uses_subshard_map_range() {
     .await
     .unwrap();
   assert_eq!(got2, payload[off2 as usize..off2 as usize + len2 as usize]);
-  let total_gets2: usize = drives.iter().map(|d| d.get_calls.borrow().len()).sum();
   assert_eq!(
-    total_gets2, 0,
+    sum_gets(&drives),
+    0,
     "cross-chunk Raw range_read must not call full-chunk get"
   );
 
@@ -260,9 +156,9 @@ async fn sf04_multichunk_raw_range_read_uses_subshard_map_range() {
     .await
     .unwrap();
   assert_eq!(got3, payload[off1 as usize..off1 as usize + len1 as usize]);
-  let total_gets3: usize = drives.iter().map(|d| d.get_calls.borrow().len()).sum();
   assert_eq!(
-    total_gets3, 0,
+    sum_gets(&drives),
+    0,
     "degraded Raw sub-shard recovery must use stripe-level range_read"
   );
 }
@@ -288,12 +184,13 @@ async fn sf04_put_ec_packed_batch_writes_single_contiguous_raw_chunk() {
     .unwrap();
 
   let mut shard_obj_cnt = 0_usize;
-  let chunk0_marker = format!("o/{}/", pack_key.as_str());
+  let pack_hash = hash64(pack_key.as_str().as_bytes());
   for d in &drives {
     let page = d.list_page(&ListPageReq::prefix("", 1024)).await.unwrap();
     for item in page.item_li {
       assert!(
-        item.key.as_str().contains(&chunk0_marker),
+        ExtentKeyCodec::decode_shard_key(item.key.as_str())
+          .is_some_and(|(ext, chunk_idx, _)| ext.obj_hash == pack_hash && chunk_idx == 0),
         "packed batch must seal as 1 contiguous Raw chunk, found multi-chunk shard {}",
         item.key.as_str()
       );
@@ -320,7 +217,7 @@ async fn sf04_put_ec_packed_batch_writes_single_contiguous_raw_chunk() {
 }
 
 // Check the physical drive requests and returned bytes independently of the logical result.
-// The compact shard suffixes "-", "0" and "2" identify data shards zero, one and three.
+// The fixed 4-hex shard suffixes "0000", "0001" and "0003" identify data shards zero, one and three.
 fn assert_drive_reads(drives: &[TrackDrive], expected: &[(&str, u64, usize)]) {
   let mut actual = Vec::new();
   let mut read_bytes = 0;
@@ -400,7 +297,7 @@ async fn check_pack_reads(stripe: u32) -> (u64, usize, usize) {
     )
     .await
     .unwrap();
-  assert_drive_reads(&drives, &[("2", shard_end - TAIL as u64, TAIL)]);
+  assert_drive_reads(&drives, &[("0003", shard_end - TAIL as u64, TAIL)]);
   // The requested tail window includes the actual v1 trailer plus the end of the index.
   let trailer = PackTrailer::decode(&tail[TAIL - TRAILER_LEN..]).unwrap();
   assert_eq!(trailer.pack_id, 42);
@@ -425,21 +322,21 @@ async fn check_pack_reads(stripe: u32) -> (u64, usize, usize) {
     assert_drive_reads(
       &drives,
       &[
-        ("0", 0, NEEDLE_HDR_LEN),
-        ("-", NEEDLE_HDR_LEN as u64, NEEDLE - NEEDLE_HDR_LEN),
+        ("0001", 0, NEEDLE_HDR_LEN),
+        ("0000", NEEDLE_HDR_LEN as u64, NEEDLE - NEEDLE_HDR_LEN),
       ],
     );
-    record.extend([("-", 0, NEEDLE), ("0", 0, NEEDLE_HDR_LEN)]);
+    record.extend([("0000", 0, NEEDLE), ("0001", 0, NEEDLE_HDR_LEN)]);
   } else {
-    assert_drive_reads(&drives, &[("-", NEEDLE_HDR_LEN as u64, NEEDLE)]);
-    record.push(("-", 0, NEEDLE_HDR_LEN + NEEDLE));
+    assert_drive_reads(&drives, &[("0000", NEEDLE_HDR_LEN as u64, NEEDLE)]);
+    record.push(("0000", 0, NEEDLE_HDR_LEN + NEEDLE));
   }
 
   // A complete cold needle lookup also validates the trailer, index and record header.
   assert_eq!(cluster.get_ec_packed_needle(&key, 1).await.unwrap(), needle);
   record.extend([
-    ("2", shard_end - META as u64, META - TRAILER_LEN),
-    ("2", shard_end - TRAILER_LEN as u64, TRAILER_LEN),
+    ("0003", shard_end - META as u64, META - TRAILER_LEN),
+    ("0003", shard_end - TRAILER_LEN as u64, TRAILER_LEN),
   ]);
   assert_drive_reads(&drives, &record);
   (meta.size_byte, tail.len(), payload.len())
@@ -471,7 +368,7 @@ async fn sf04_raw_16_mib_object_reads_one_16_kib_data_slice() {
     .await
     .unwrap();
   assert_eq!(payload, data[..block]);
-  assert_drive_reads(&drives, &[("-", 0, block)]);
+  assert_drive_reads(&drives, &[("0000", 0, block)]);
 }
 
 #[derive(Clone, Default)]

@@ -5,17 +5,17 @@ use std::{collections::VecDeque, rc::Rc};
 use hio_buf::{AlignedBuf, Slice};
 use hio_fs::File;
 use hio_trait::FsExtDriver;
-use ihash::{HashMap, HashMapExt};
 use zerocopy::IntoBytes;
 
 use super::{
   DiskCacheErr, DiskCacheResult, RecoverMode, RegionCfg,
-  index::{CacheState, KeyHash, MAX_FRAME_LEN, RegionMeta, Slot},
+  index::{CacheState, KeyHash, MAX_FRAME_LEN, RegionMeta, Slot, SlotTable},
   io::{
     InitRegionReq, OpenEpochOutcome, OpenEpochReq, init_region, open_and_read_epoch, region_path,
-    region_tmp_path, unlink_if_exists, unlink_stale_regions,
+    region_tmp_path, tail_index_path, unlink_if_exists, unlink_stale_regions,
   },
   map_io, round_up,
+  tail_idx::{TailIndexLoad, load_tail_index_file},
 };
 use crate::format::{
   BATCH_HDR_LEN, BATCH_TAIL_LEN, BatchHdr, ENTRY_HDR_LEN, crc32, crc32_append, decode_batch_hdr,
@@ -491,10 +491,9 @@ pub(super) async fn recover_state<D: FsExtDriver>(
   };
   let mut state = CacheState {
     region_li,
-    index: HashMap::new(),
+    index: SlotTable::default(),
     active_id: 0,
     next_gen,
-    last_wrap_purge_gen: max_gen.max(1),
     total_live_bytes: 0,
     total_live_entries: 0,
     evicted_region_cnt: 0,
@@ -525,9 +524,53 @@ pub(super) async fn recover_state<D: FsExtDriver>(
     mode: cfg.recover_mode,
     align,
   };
+  let align_u64 = u64::try_from(align).map_err(|_| DiskCacheErr::InvalidCfg)?;
   for &(epoch, id) in &replay_order {
     if let Some(file) = state.region_li[id].file.clone() {
-      scan_ctx.region_id = id as u32;
+      let tail_load = match load_tail_index_file(
+        driver,
+        &cfg.root,
+        id,
+        epoch,
+        align_u64,
+        effective_region_byte,
+      )
+      .await
+      {
+        Ok(load) => load,
+        Err(err) => {
+          drop(file);
+          close_open_region_li(&mut state.region_li).await;
+          return Err(err);
+        }
+      };
+      match tail_load {
+        TailIndexLoad::Valid(decoded) if cfg.recover_mode == RecoverMode::Safe => {
+          for (kh, slot) in decoded.records {
+            state.insert_slot(kh, slot);
+          }
+          state.region_li[id].write_off = decoded.write_off;
+          state.region_li[id].last_batch_crc = decoded.last_batch_crc;
+          state.region_li[id].tail_index_written = true;
+          state.active_id = id;
+          continue;
+        }
+        TailIndexLoad::Corrupt if cfg.recover_mode == RecoverMode::Strict => {
+          drop(file);
+          close_open_region_li(&mut state.region_li).await;
+          return Err(DiskCacheErr::Corrupt);
+        }
+        TailIndexLoad::Corrupt => {
+          if let Err(err) = unlink_if_exists(driver, &tail_index_path(&cfg.root, id)).await {
+            drop(file);
+            close_open_region_li(&mut state.region_li).await;
+            return Err(err);
+          }
+        }
+        TailIndexLoad::Valid(_) | TailIndexLoad::Missing => {}
+      }
+
+      scan_ctx.region_id = u32::try_from(id).map_err(|_| DiskCacheErr::InvalidCfg)?;
       scan_ctx.epoch = epoch;
       // Under Safe mode, scan_region_into_index truncates/quarantines corrupt regions
       // and only propagates device-level I/O errors.
@@ -539,6 +582,14 @@ pub(super) async fn recover_state<D: FsExtDriver>(
           return Err(err);
         }
       };
+      if let TailIndexLoad::Valid(decoded) = tail_load {
+        if out.end_off != decoded.write_off || out.last_batch_crc != decoded.last_batch_crc {
+          drop(file);
+          close_open_region_li(&mut state.region_li).await;
+          return Err(DiskCacheErr::Corrupt);
+        }
+        state.region_li[id].tail_index_written = true;
+      }
       state.last_recover_peak_bytes = state.last_recover_peak_bytes.max(out.peak_bytes);
       state.region_li[id].write_off = out.end_off;
       state.region_li[id].last_batch_crc = out.last_batch_crc;

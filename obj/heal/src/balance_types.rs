@@ -1,7 +1,7 @@
 //! Configuration, statistics, and checkpoint types for [`crate::PoolRebalancer`].
 
 use anydb_spi_obj::ListCursor;
-use crc32c_simd::{crc32c, seal_tagged_frame, verify_tagged_frame};
+use anyframe::{FrameSpec, decode_frame, encode_frame};
 use icode::{Decode, Encode};
 
 use crate::{
@@ -10,7 +10,8 @@ use crate::{
 };
 
 const CKPT_MAGIC: [u8; 4] = *b"RCKP";
-const CKPT_VERSION: u16 = 1;
+const CKPT_VERSION: u16 = 2;
+const CKPT_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Budget limits applied per rebalance pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,42 +149,29 @@ impl RebalanceCheckpoint {
       completed: self.completed,
       stream_chunk_byte: self.stream_chunk_byte as u64,
     };
-    let mut out = Vec::with_capacity(128);
-    out.extend_from_slice(&CKPT_MAGIC);
-    out.extend_from_slice(&CKPT_VERSION.to_le_bytes());
-    out.extend_from_slice(&icode::encode(&wire));
-    out.extend_from_slice(&0_u32.to_le_bytes());
-    let _ = seal_tagged_frame(&mut out);
+    let payload = icode::encode(&wire);
+    let mut out = Vec::new();
+    if let Ok(bytes) = encode_frame(FrameSpec::raw(CKPT_MAGIC, CKPT_VERSION), &payload) {
+      out = bytes;
+    }
     out
   }
 
-  /// Decodes and verifies a CRC32C-framed rebalance checkpoint snapshot.
+  /// Decodes and verifies an `AnyFrame v1` rebalance checkpoint snapshot.
   pub fn decode(raw: &[u8]) -> HealResult<Self> {
-    if raw.len() < 10 || raw[..4] != CKPT_MAGIC {
-      return Err(HealErr::Switch(Box::from(
-        "invalid rebalance checkpoint header",
-      )));
-    }
-    let ver = u16::from_le_bytes([raw[4], raw[5]]);
-    if ver != CKPT_VERSION {
+    let frame = decode_frame(raw, Some(CKPT_MAGIC), 0, CKPT_MAX_BYTES).map_err(|err| {
+      HealErr::Switch(format!("invalid rebalance checkpoint frame: {err}").into())
+    })?;
+    if frame.hdr.format_ver != CKPT_VERSION {
       return Err(HealErr::Switch(
-        format!("unsupported rebalance checkpoint version {ver}").into(),
+        format!(
+          "unsupported rebalance checkpoint version {}",
+          frame.hdr.format_ver
+        )
+        .into(),
       ));
     }
-    let Some(body) = verify_tagged_frame(raw) else {
-      let body_end = raw.len() - 4;
-      let want = u32::from_le_bytes([
-        raw[body_end],
-        raw[body_end + 1],
-        raw[body_end + 2],
-        raw[body_end + 3],
-      ]);
-      let actual = crc32c(&raw[..body_end]);
-      return Err(HealErr::Switch(
-        format!("corrupt rebalance checkpoint crc: expected {want:#x}, got {actual:#x}").into(),
-      ));
-    };
-    let wire: EncodedCheckpoint = icode::decode(&body[6..]).map_err(|err| {
+    let wire: EncodedCheckpoint = icode::decode_exact(frame.payload).map_err(|err| {
       HealErr::Switch(format!("decode rebalance checkpoint failed: {err}").into())
     })?;
     let mut seen_generations = SeenGenerations::default();

@@ -9,22 +9,24 @@ use std::{
 };
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, GcPassStats, PoolCfg, PoolCluster};
+use anydb_obj_pool::{
+  ClusterCfg, DriveSpec, ErasureSetCfg, ExtentKeyCodec, GcPassStats, PoolCfg, PoolCluster,
+};
 use anydb_spi_obj::{
   CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
   ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamPutInit,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
-use byte_b64::B64_ORD;
+use anyframe::decode_frame;
 use ec_stripe::EcProfile;
 use hio::{Runtime, spawn_local, yield_now};
 use icode::Decode;
+use ihash::hash64;
 
 const POOL_ID: u32 = 1;
 const SET_ID: u32 = 0;
 const DRIVE_CNT: usize = 6;
 const PAYLOAD_BYTE: usize = 24 * 1024;
-const COMPACT_SMALL: &[u8; 37] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WriteEvent {
@@ -36,57 +38,15 @@ struct WriteEvent {
   shard_idx: usize,
 }
 
-fn read_compact_u64(raw: &str, pos: &mut usize) -> Option<u64> {
-  let bytes = raw.as_bytes();
-  let b = *bytes.get(*pos)?;
-  *pos += 1;
-  if let Some(idx) = COMPACT_SMALL.iter().position(|&c| c == b) {
-    return Some(idx as u64);
-  }
-  if !(b'a'..=b'k').contains(&b) {
-    return None;
-  }
-  let digits = usize::from(b - b'a') + 1;
-  let mut val = 0_u64;
-  for _ in 0..digits {
-    let d = *bytes.get(*pos)?;
-    *pos += 1;
-    let idx = B64_ORD.iter().position(|&c| c == d)?;
-    val = (val << 6) | idx as u64;
-  }
-  Some(val)
-}
-
 fn parse_write_event(key: &ObjKey, drive_idx: usize) -> Option<WriteEvent> {
-  let raw = key.as_str().strip_prefix('p')?;
-  let mut pos = 0_usize;
-  let pool_id = read_compact_u64(raw, &mut pos)? as u32;
-  let set_id = read_compact_u64(raw, &mut pos)? as u32;
-  let version = read_compact_u64(raw, &mut pos)?;
-  let marker = *raw.as_bytes().get(pos)?;
-  pos += 1;
-  let chunk_idx = match marker {
-    b'o' => 0_usize,
-    b'c' => read_compact_u64(raw, &mut pos)? as usize,
-    _ => return None,
-  };
-  if raw.as_bytes().get(pos) != Some(&b'/') {
-    return None;
-  }
-  pos += 1;
-  let tail = &raw[pos..];
-  pos += tail.rfind('/')? + 1;
-  let shard_idx = read_compact_u64(raw, &mut pos)? as usize;
-  if pos != raw.len() {
-    return None;
-  }
+  let (ext, chunk_idx, shard_idx) = ExtentKeyCodec::decode_shard_key(key.as_str())?;
   Some(WriteEvent {
-    pool_id,
-    set_id,
+    pool_id: ext.pool_id,
+    set_id: ext.set_id,
     drive_idx,
-    version,
-    chunk_idx,
-    shard_idx,
+    version: ext.version,
+    chunk_idx: chunk_idx as usize,
+    shard_idx: usize::from(shard_idx),
   })
 }
 
@@ -107,6 +67,7 @@ struct TestGcIntent {
   chunk_cnt: u32,
   key: String,
   origin: TestGcOrigin,
+  next_chunk_idx: u32,
 }
 
 struct GcIntentView {
@@ -316,6 +277,7 @@ fn set_mode_li(drive_li: &[CountingDrive], mode_li: &[PutMode; DRIVE_CNT]) {
 }
 
 async fn count_shard(drive: &MemObjStore, key: &ObjKey) -> usize {
+  let target_hash = hash64(key.as_str().as_bytes());
   let mut cursor = None;
   let mut total = 0_usize;
   loop {
@@ -330,7 +292,10 @@ async fn count_shard(drive: &MemObjStore, key: &ObjKey) -> usize {
     total += page
       .item_li
       .iter()
-      .filter(|m| m.key.as_str().contains(key.as_str()))
+      .filter(|m| {
+        ExtentKeyCodec::decode_shard_key(m.key.as_str())
+          .is_some_and(|(ext, ..)| ext.obj_hash == target_hash)
+      })
       .count();
     if !page.truncated || page.next_cursor.is_none() {
       break;
@@ -374,10 +339,11 @@ async fn gc_intent_li(meta: &MemObjStore) -> Vec<GcIntentView> {
   let mut out = Vec::with_capacity(page.item_li.len());
   for item in &page.item_li {
     let obj = meta.get(&item.key).await.unwrap();
-    let body = &obj.data[6..obj.data.len() - 4];
-    let intent: TestGcIntent = icode::decode(body).unwrap();
+    let frame = decode_frame(&obj.data, Some(*b"PGCI"), 0, 64 * 1024).unwrap();
+    let intent: TestGcIntent = icode::decode_exact(frame.payload).unwrap();
     assert_eq!(intent.pool_id, POOL_ID);
     assert_eq!(intent.set_id, SET_ID);
+    let _ = intent.next_chunk_idx;
     assert!(item.key.as_str().starts_with("sys/pool/gc/0/"));
     assert!(intent.key.starts_with("zq1/"));
     out.push(GcIntentView {

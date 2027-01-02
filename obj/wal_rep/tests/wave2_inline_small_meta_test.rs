@@ -14,7 +14,8 @@ use anydb_spi_obj::{
   StreamGetReq, StreamPutInit, UnsupportedPinned,
 };
 use anydb_spi_type::Epoch;
-use ihash::hash64;
+use crc32c_simd::crc32c;
+use ihash::{hash64, hash128};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -213,17 +214,36 @@ fn encode_legacy_external_slot(ver: WriteVer, data: &[u8], codec: CodecKind) -> 
     | ((StreamClass::Fresh.tag() & 0x03) << 2)
     | ((checksum.alg.tag() & 0x03) << 6);
 
-  let mut out = Vec::with_capacity(54);
-  out.push(0x01); // FLAG_COMMITTED only (no inline bit).
-  out.extend_from_slice(&ver.epoch.0.to_le_bytes());
-  out.extend_from_slice(&ver.seq.to_le_bytes());
-  out.extend_from_slice(&ver.writer_id.to_le_bytes());
-  out.extend_from_slice(&ver.attempt_seq.to_le_bytes());
-  out.extend_from_slice(&(data.len() as u64).to_le_bytes());
-  out.extend_from_slice(&etag.to_le_bytes());
-  out.extend_from_slice(&checksum.value.to_le_bytes());
-  out.push(flags);
-  assert_eq!(out.len(), 54);
+  let mut hdr = [0_u8; 16];
+  hdr[0..4].copy_from_slice(b"WRS2");
+  hdr[4..6].copy_from_slice(&2_u16.to_le_bytes());
+  hdr[6] = 0x01; // FLAG_COMMITTED only (no inline bit).
+  let hdr_crc = crc32c(&hdr[..12]);
+  hdr[12..16].copy_from_slice(&hdr_crc.to_le_bytes());
+
+  let mut seed = [0_u8; 20];
+  seed[0..8].copy_from_slice(&etag.to_le_bytes());
+  seed[8..16].copy_from_slice(&(data.len() as u64).to_le_bytes());
+  seed[16..20].copy_from_slice(&checksum.value.to_le_bytes());
+  let digest = hash128(&seed).to_le_bytes();
+
+  let mut entry = [0_u8; 80];
+  entry[0..8].copy_from_slice(&ver.epoch.0.to_le_bytes());
+  entry[8..16].copy_from_slice(&ver.seq.to_le_bytes());
+  entry[16..24].copy_from_slice(&ver.writer_id.to_le_bytes());
+  entry[24..32].copy_from_slice(&ver.attempt_seq.to_le_bytes());
+  entry[32..40].copy_from_slice(&(data.len() as u64).to_le_bytes());
+  entry[40..48].copy_from_slice(&etag.to_le_bytes());
+  entry[48..64].copy_from_slice(&digest);
+  entry[64..68].copy_from_slice(&checksum.value.to_le_bytes());
+  entry[68] = flags;
+  entry[69] = 1; // DIGEST_ALG_IHASH128
+  let entry_crc = crc32c(&entry[..76]);
+  entry[76..80].copy_from_slice(&entry_crc.to_le_bytes());
+
+  let mut out = Vec::with_capacity(96);
+  out.extend_from_slice(&hdr);
+  out.extend_from_slice(&entry);
   out
 }
 

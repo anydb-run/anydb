@@ -1,16 +1,16 @@
 //! Persistent GC intent wire format for [`super`].
 
+use anydb_obj_common::{ExtentId, ExtentKeyCodec};
 use anydb_spi_obj::{CodecKind, DeleteCond, ObjErr, ObjKey, ObjStore, PutCond};
+use anydb_spi_type::{PoolId, SetId};
+use anyframe::{FrameSpec, decode_frame, encode_frame};
 use icode::{Decode, Encode};
 
-use super::OBJ_GC_PREFIX;
-use crate::{
-  catalog::{finish_frame, verify_frame},
-  error::{PoolErr, PoolResult},
-};
+use crate::error::{PoolErr, PoolResult};
 
 const GC_MAGIC: [u8; 4] = *b"PGCI";
-const GC_VERSION: u16 = 2;
+const GC_VERSION: u16 = 3;
+const GC_MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Encode, Decode)]
 pub(super) enum GcOrigin {
@@ -35,16 +35,27 @@ pub(super) struct GcIntent {
 impl GcIntent {
   pub(super) fn encode(&self) -> Vec<u8> {
     let payload = icode::encode(self);
-    let mut out = Vec::with_capacity(6 + payload.len() + 4);
-    out.extend_from_slice(&GC_MAGIC);
-    out.extend_from_slice(&GC_VERSION.to_le_bytes());
-    out.extend_from_slice(&payload);
-    finish_frame(out)
+    let mut out = Vec::new();
+    if let Ok(bytes) = encode_frame(FrameSpec::raw(GC_MAGIC, GC_VERSION), &payload) {
+      out = bytes;
+    }
+    out
   }
 
   pub(super) fn decode(raw: &[u8]) -> PoolResult<Self> {
-    let body = verify_frame(raw, GC_MAGIC, GC_VERSION)?;
-    icode::decode(body).map_err(|_| {
+    let frame = decode_frame(raw, Some(GC_MAGIC), 0, GC_MAX_BYTES).map_err(|_| {
+      PoolErr::Obj(ObjErr::Corrupt {
+        expected: u32::from(GC_VERSION),
+        actual: 0,
+      })
+    })?;
+    if frame.hdr.format_ver != GC_VERSION {
+      return Err(PoolErr::Obj(ObjErr::Corrupt {
+        expected: u32::from(GC_VERSION),
+        actual: u32::from(frame.hdr.format_ver),
+      }));
+    }
+    icode::decode_exact(frame.payload).map_err(|_| {
       PoolErr::Obj(ObjErr::Corrupt {
         expected: u32::from(GC_VERSION),
         actual: 0,
@@ -86,10 +97,15 @@ pub(super) async fn delete_if_version_idempotent<M: ObjStore>(
   }
 }
 
-pub(super) fn gc_intent_key(defer_grace: bool, version: u64, key: &ObjKey) -> PoolResult<ObjKey> {
-  let bucket = u8::from(defer_grace);
-  Ok(ObjKey::parse(&format!(
-    "{OBJ_GC_PREFIX}{bucket}/{version:016x}/{}",
-    key.as_str()
-  ))?)
+pub(super) fn gc_intent_key(
+  defer_grace: bool,
+  pool_id: PoolId,
+  set_id: SetId,
+  version: u64,
+  key: &ObjKey,
+) -> PoolResult<ObjKey> {
+  Ok(ExtentKeyCodec::encode_gc_intent_key(
+    defer_grace,
+    ExtentId::new(pool_id, set_id, version, key),
+  )?)
 }

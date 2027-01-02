@@ -6,6 +6,7 @@ mod common;
 use core::{error::Error, future::Future};
 use std::{cell::Cell, rc::Rc};
 
+use anydb_obj_common::ExtentKeyCodec;
 use anydb_obj_heal::{BitrotHealer, HealCfg, HealDeduplicator, WindowHealCfg, WindowHealReq};
 use anydb_spi_obj::{
   DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
@@ -120,20 +121,17 @@ async fn run_os5_06_prefix_isolation() -> TestResult<Os506Summary> {
   let shards = codec.encode(&payload)?;
 
   let generation = 0x506_u64;
-  let gen_hex = format!("{generation:016x}");
-  let target_tag = "os5_06/target_51/s0";
+  let target_k0 = ObjKey::parse("os5_06/target_51/s0")?;
+  let target_tag = format!("{:032x}", ExtentKeyCodec::stage_owner_digest(&target_k0));
   let drives: Vec<CountingStageDrive> = (0..6)
-    .map(|_| CountingStageDrive::new(target_tag))
+    .map(|_| CountingStageDrive::new(&target_tag))
     .collect();
 
   // Pre-seed staging and state entries for 50 unrelated objects in the same generation.
   for obj_idx in 0..50_usize {
-    let unrelated_stage = ObjKey::parse(&format!(
-      "sys/heal/stage/{gen_hex}/obj/os5_06/other_{obj_idx:02}/s0/0/0000000000000000"
-    ))?;
-    let unrelated_state = ObjKey::parse(&format!(
-      "sys/heal/stage/{gen_hex}/obj/os5_06/other_{obj_idx:02}/s0/state"
-    ))?;
+    let other_k0 = ObjKey::parse(&format!("os5_06/other_{obj_idx:02}/s0"))?;
+    let unrelated_stage = ExtentKeyCodec::encode_stage_part_key(generation, &other_k0, 0, 0)?;
+    let unrelated_state = ExtentKeyCodec::encode_stage_state_key(generation, &other_k0)?;
     for drive in &drives {
       drive
         .inner

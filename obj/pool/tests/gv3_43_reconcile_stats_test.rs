@@ -11,6 +11,7 @@ use anydb_spi_obj::{
   RangeSpec,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
+use anyframe::{FrameSpec, decode_frame, encode_frame};
 use crc32c_simd::crc32c;
 use ec_stripe::EcProfile;
 use icode::{Decode, Encode};
@@ -107,17 +108,11 @@ fn make_pool(drives: &[MemObjStore]) -> PoolCfg<MemObjStore> {
 async fn tamper_aux_dead(meta: &CountingMetaStore, dead: u64) -> TestResult {
   let aux_key = ObjKey::parse(AUTH_HEAD_KEY)?;
   let raw = meta.inner.get(&aux_key).await?.data;
-  let body = &raw[6..raw.len() - 4];
-  let mut wire: WireAuxStats = icode::decode(body)?;
+  let frame = decode_frame(&raw, Some(*b"PSTA"), 0, 1024 * 1024)?;
+  let mut wire: WireAuxStats = icode::decode_exact(frame.payload)?;
   wire.pack_dead_reported_bytes = dead;
   wire.pack_raw_needle_bytes = dead.saturating_add(7);
-  let payload = icode::encode(&wire);
-  let mut patched = Vec::with_capacity(6 + payload.len() + 4);
-  patched.extend_from_slice(b"PSTA");
-  patched.extend_from_slice(&2_u16.to_le_bytes());
-  patched.extend_from_slice(&payload);
-  let crc = crc32c(&patched);
-  patched.extend_from_slice(&crc.to_le_bytes());
+  let patched = encode_frame(FrameSpec::raw(*b"PSTA", 3), &icode::encode(&wire))?;
   meta
     .inner
     .put(&aux_key, &patched, PutCond::overwrite())
@@ -128,15 +123,13 @@ async fn tamper_aux_dead(meta: &CountingMetaStore, dead: u64) -> TestResult {
 async fn tamper_pack_needle_bytes(meta: &CountingMetaStore) -> TestResult {
   let entry_key = ObjKey::parse("sys/pool/obj/gv3_43/pack")?;
   let raw = meta.inner.get(&entry_key).await?.data;
-  // Fixed POBJ header: presence byte at offset 16, pack_needle_bytes at 45..53,
-  // and header CRC32C at 69..73.
-  let mut patched = raw[..raw.len() - 4].to_vec();
-  patched[16] |= 0x02;
-  patched[45..53].copy_from_slice(&1_u64.to_le_bytes());
-  let head_crc = crc32c(&patched[..69]);
-  patched[69..73].copy_from_slice(&head_crc.to_le_bytes());
-  let crc = crc32c(&patched);
-  patched.extend_from_slice(&crc.to_le_bytes());
+  // ObjHeadV5: presence byte at offset 17, pack_needle_bytes at 48..56,
+  // and header CRC32C at 108..112.
+  let mut patched = raw;
+  patched[17] |= 0x02;
+  patched[48..56].copy_from_slice(&1_u64.to_le_bytes());
+  let head_crc = crc32c(&patched[..108]);
+  patched[108..112].copy_from_slice(&head_crc.to_le_bytes());
   meta
     .inner
     .put(&entry_key, &patched, PutCond::overwrite())

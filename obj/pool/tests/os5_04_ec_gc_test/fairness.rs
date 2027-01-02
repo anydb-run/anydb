@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_pool::{ClusterCfg, GcPassStats, PoolCluster};
+use anydb_obj_pool::{ClusterCfg, ExtentId, ExtentKeyCodec, GcPassStats, PoolCluster};
 use anydb_spi_obj::{CodecKind, DeleteCond, ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{PoolId, SetId};
 use hio::Runtime;
@@ -41,10 +41,10 @@ fn if223_pinned_intent_yields_then_rechecks_on_wrap() {
       .unwrap()
       .version;
     assert!(immediate_pool.delete_ec(&pending).await.unwrap());
-    let intent = ObjKey::parse(&format!(
-      "sys/pool/gc/1/{version:016x}/{}",
-      pending.as_str()
-    ))
+    let intent = ExtentKeyCodec::encode_gc_intent_key(
+      true,
+      ExtentId::new(PoolId(1), SetId(0), version, &pending),
+    )
     .unwrap();
     meta.head(&intent).await.unwrap();
     let pin = pool.pin_extent(&pending, PoolId(1), SetId(0), version);
@@ -121,13 +121,17 @@ fn if223_gc_wraps_when_a_peer_removed_the_suffix() {
       .unwrap()
       .version;
     assert!(pool.delete_ec(&first).await.unwrap());
-    let pending = ObjKey::parse(&format!("sys/pool/gc/1/{v1:016x}/{}", first.as_str())).unwrap();
+    let pending =
+      ExtentKeyCodec::encode_gc_intent_key(true, ExtentId::new(PoolId(1), SetId(0), v1, &first))
+        .unwrap();
     let _pin = pool.pin_extent(&first, PoolId(1), SetId(0), v1);
 
     let last = ObjKey::parse("if223/last").unwrap();
     let v2 = pool.put_ec(&last, &data, cond).await.unwrap().version;
     assert!(pool.delete_ec(&last).await.unwrap());
-    let suffix = ObjKey::parse(&format!("sys/pool/gc/1/{v2:016x}/{}", last.as_str())).unwrap();
+    let suffix =
+      ExtentKeyCodec::encode_gc_intent_key(true, ExtentId::new(PoolId(1), SetId(0), v2, &last))
+        .unwrap();
     assert!(v1 < v2);
 
     let now = Instant::now();

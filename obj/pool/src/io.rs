@@ -5,6 +5,7 @@ mod meta;
 mod pack_stream;
 mod pack_unary;
 mod pipeline;
+mod shard_dispatch;
 mod stripe_queue;
 mod tail;
 mod write;
@@ -60,6 +61,7 @@ pub(crate) struct CasCommitInput {
 
 pub(crate) struct ChunkWriteOut {
   pub(crate) meta: ChunkMeta,
+  pub(crate) raw_crc32c: u32,
   pub(crate) all_written: bool,
   pub(crate) margin: u8,
   pub(crate) abandoned_inflight: bool,

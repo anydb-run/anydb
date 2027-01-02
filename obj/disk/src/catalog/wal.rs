@@ -3,66 +3,34 @@
 mod tail;
 mod witness;
 
-use core::mem::size_of;
 use std::{
   io::{Error as StdIoError, ErrorKind},
   path::{Path, PathBuf},
 };
 
 use anydb_spi_obj::{ObjErr, ObjResult};
-use crc32c_simd::crc32c;
+use anyframe::{ANYFRAME_HDR_LEN, FrameSpec, encode_frame};
 use hio_fs::{OpenOpt, sync_dir};
 use hio_trait::ErrorKind as HioErrorKind;
 pub(crate) use tail::{WalTailReader, read_wal_tail_streaming};
 pub(crate) use witness::run_checkpoint_hook;
 pub use witness::{WitnessFile, WitnessFs, WitnessIoFuture, swap_witness_fs};
 use witness::{active_witness_fs, encode_witness, load_catalog_witness, sync_wal_with_hook};
-use zerocopy::{
-  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
-  little_endian::{U16, U32},
-};
 
-use crate::{
-  HioFile as File,
-  catalog::{CommitRecord, format::encode_header_crc_frame},
-  cfg::SyncPolicy,
-  nocow::try_set_nocow,
-};
+use crate::{HioFile as File, catalog::CommitRecord, cfg::SyncPolicy, nocow::try_set_nocow};
 
-/// Magic prefix identifying a unified catalog WAL frame.
+/// Magic prefix identifying a unified `AnyFrame v1` catalog WAL frame.
 const WAL_MAGIC: [u8; 4] = *b"CWAL";
-/// WAL frame format version byte (v4 uses a 16-byte header with independent header CRC32C).
-const WAL_VERSION: u8 = 4;
-/// Reserved flags byte.
-const WAL_FLAGS: u8 = 0;
-/// Byte span at the start of [`WalFrameHeader`] covered by `hdr_crc32c`.
-const WAL_HDR_CRC_COVER: usize = 12;
-/// Fixed header byte length (`16` bytes).
-const WAL_HEAD_LEN: usize = size_of::<WalFrameHeader>();
-/// Trailing payload CRC32C byte length (`4` bytes).
-const WAL_TAIL_CRC_LEN: usize = size_of::<U32>();
+/// WAL frame format version (`AnyFrame v1`, v5).
+const WAL_VERSION: u16 = 5;
+/// Fixed `AnyFrame v1` header byte length (`24` bytes).
+const WAL_HEAD_LEN: usize = ANYFRAME_HDR_LEN;
 /// Upper bound rejecting corrupt oversized frame lengths before allocation.
 const MAX_WAL_FRAME: usize = 16 * 1024 * 1024;
 /// Aligned streaming recovery window size (64 KiB).
 const WAL_STREAM_WINDOW: usize = 64 * 1024;
 /// Extent reservation step for `catalog.wal` via `FALLOC_FL_KEEP_SIZE` (4 MiB).
 const WAL_PREALLOC_STEP: u64 = 4 * 1024 * 1024;
-
-/// Fixed 16-byte zero-copy header prefixing every `catalog.wal` frame.
-#[derive(
-  Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
-)]
-#[repr(C)]
-struct WalFrameHeader {
-  magic: [u8; 4],
-  version: u8,
-  flags: u8,
-  reserved: U16,
-  len: U32,
-  hdr_crc32c: U32,
-}
-
-const _: [(); 1] = [(); (size_of::<WalFrameHeader>() == 16) as usize];
 
 #[inline]
 fn corrupt(expected: u32, actual: u32) -> ObjErr {
@@ -78,12 +46,7 @@ fn map_io(err: impl Into<StdIoError>) -> ObjErr {
   }
 }
 
-#[inline]
-fn header_checksum(hdr: &WalFrameHeader) -> u32 {
-  crc32c(&hdr.as_bytes()[..WAL_HDR_CRC_COVER])
-}
-
-/// Encodes one [`CommitRecord`] into a 16-byte header-protected WAL frame.
+/// Encodes one [`CommitRecord`] into an `AnyFrame v1` WAL frame.
 pub(crate) fn encode_wal_frame(rec: &CommitRecord) -> ObjResult<Vec<u8>> {
   let payload = icode::encode(rec);
   if payload.len() > MAX_WAL_FRAME {
@@ -92,16 +55,8 @@ pub(crate) fn encode_wal_frame(rec: &CommitRecord) -> ObjResult<Vec<u8>> {
       actual: payload.len(),
     });
   }
-  let mut hdr = WalFrameHeader {
-    magic: WAL_MAGIC,
-    version: WAL_VERSION,
-    flags: WAL_FLAGS,
-    reserved: U16::new(0),
-    len: U32::new(payload.len() as u32),
-    hdr_crc32c: U32::new(0),
-  };
-  hdr.hdr_crc32c = U32::new(header_checksum(&hdr));
-  Ok(encode_header_crc_frame(hdr.as_bytes(), &payload))
+  encode_frame(FrameSpec::raw(WAL_MAGIC, WAL_VERSION), &payload)
+    .map_err(|err| ObjErr::Backend(format!("encode CWAL failed: {err}").into()))
 }
 
 /// Resident async write handle for `catalog.wal` eliminating per-write `open`/`close` churn.

@@ -151,7 +151,7 @@ fn disk_rejects_swapped_footer_alg_and_legacy_v2_obj_and_fence() {
 
     // Unsupported FrameHeader version with valid record CRC must be rejected.
     let mut bad_ver = orig_seg.clone();
-    bad_ver[f_start + 4..f_start + 6].copy_from_slice(&3_u16.to_le_bytes());
+    bad_ver[f_start + 4..f_start + 6].copy_from_slice(&99_u16.to_le_bytes());
     recompute_frame_record_crc32c(&mut bad_ver[f_start..frame_end]);
     fs::write(&seg_path, &bad_ver).unwrap();
     assert!(matches!(
@@ -246,11 +246,11 @@ fn disk_rejects_legacy_wal_v1_and_idx_v1() {
         .await
         .unwrap(),
     );
-    let mut footer = [0_u8; 56];
+    let mut footer = [0_u8; 80];
     footer[0..4].copy_from_slice(b"CATX");
     footer[4..6].copy_from_slice(&1_u16.to_le_bytes()); // legacy IDX_VERSION = 1
-    let csum = Checksum::crc32c(&footer[..52]).value;
-    footer[52..56].copy_from_slice(&csum.to_le_bytes());
+    let csum = Checksum::crc32c(&footer[..76]).value;
+    footer[76..80].copy_from_slice(&csum.to_le_bytes());
     fs::write(idx_dir.0.join(CATALOG_DIR).join(CATALOG_IDX_FILE), footer).unwrap();
     assert!(matches!(
       DiskObjStore::open(DiskCfg::new(idx_dir.0.clone())).await,

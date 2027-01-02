@@ -4,17 +4,18 @@ use core::mem::take;
 use std::path::{Path, PathBuf};
 
 use anydb_spi_obj::{ObjErr, ObjResult};
+use anyframe::{decode_header, decode_prefix};
 use hio_buf::Slice;
 use hio_fs::{OpenOpt, is_eof_header_sector_tear, is_eof_sector_tear};
 use zerocopy::{FromBytes, little_endian::U32};
 
 use super::{
-  MAX_WAL_FRAME, WAL_FLAGS, WAL_HEAD_LEN, WAL_MAGIC, WAL_STREAM_WINDOW, WAL_TAIL_CRC_LEN,
-  WAL_VERSION, WalFrameHeader, WalWriter, corrupt, header_checksum, map_io,
+  MAX_WAL_FRAME, WAL_HEAD_LEN, WAL_MAGIC, WAL_STREAM_WINDOW, WAL_VERSION, WalWriter, corrupt,
+  map_io,
 };
 use crate::{
   HioFile as File,
-  catalog::{CommitOp, CommitRecord, format::verify_crc32c_tail},
+  catalog::{CommitOp, CommitRecord},
   cfg::SyncPolicy,
   current_driver_obj,
   format::unpack_meta_flags,
@@ -31,21 +32,25 @@ fn validate_torn_header_prefix(prefix: &[u8]) -> ObjResult<()> {
   if prefix[..magic_len] != WAL_MAGIC[..magic_len] {
     return Err(corrupt(u32::from_le_bytes(WAL_MAGIC), u32::from(prefix[0])));
   }
-  if let Some(&ver) = prefix.get(4)
-    && ver != WAL_VERSION
+  let ver_le = WAL_VERSION.to_le_bytes();
+  if let Some(&v0) = prefix.get(4)
+    && v0 != ver_le[0]
   {
-    return Err(corrupt(u32::from(WAL_VERSION), u32::from(ver)));
+    return Err(corrupt(u32::from(WAL_VERSION), u32::from(v0)));
   }
-  if let Some(&flags) = prefix.get(5)
-    && flags != WAL_FLAGS
+  if let Some(&v1) = prefix.get(5)
+    && v1 != ver_le[1]
   {
-    return Err(corrupt(u32::from(WAL_FLAGS), u32::from(flags)));
+    return Err(corrupt(u32::from(WAL_VERSION), u32::from(v1)));
   }
   if prefix.get(6).is_some_and(|&b| b != 0) || prefix.get(7).is_some_and(|&b| b != 0) {
     return Err(corrupt(0, 1));
   }
-  if prefix.len() >= 12
-    && let Ok(len_val) = U32::ref_from_bytes(&prefix[8..12])
+  if prefix.get(10).is_some_and(|&b| b != 0) || prefix.get(11).is_some_and(|&b| b != 0) {
+    return Err(corrupt(0, 1));
+  }
+  if prefix.len() >= 16
+    && let Ok(len_val) = U32::ref_from_bytes(&prefix[12..16])
   {
     let len = len_val.get() as usize;
     if len == 0 || len > MAX_WAL_FRAME {
@@ -200,65 +205,66 @@ impl WalTailReader {
       }
 
       let hdr_bytes = &self.win[self.pos..self.pos + WAL_HEAD_LEN];
-      let hdr = match WalFrameHeader::ref_from_bytes(hdr_bytes) {
-        Ok(parsed) => parsed,
-        Err(_) => {
+      let hdr = match decode_header(hdr_bytes, 0) {
+        Ok(parsed) if parsed.magic == WAL_MAGIC && parsed.format_ver == WAL_VERSION => parsed,
+        Ok(parsed) if parsed.magic != WAL_MAGIC => {
+          let tail = &self.win[self.pos..self.win_len];
+          if (is_at_eof && tail.iter().all(|&b| b == 0))
+            || is_eof_header_sector_tear(self.valid_len, tail, is_at_eof, WAL_HEAD_LEN, |prefix| {
+              validate_torn_header_prefix(prefix).is_ok()
+            })
+          {
+            self.eof_done = true;
+            return Ok(None);
+          }
+          let err = corrupt(
+            u32::from_le_bytes(WAL_MAGIC),
+            u32::from_le_bytes(parsed.magic),
+          );
+          return Err(self.fail(err).await);
+        }
+        Ok(parsed) => {
+          let tail = &self.win[self.pos..self.win_len];
+          if is_eof_header_sector_tear(self.valid_len, tail, is_at_eof, WAL_HEAD_LEN, |prefix| {
+            validate_torn_header_prefix(prefix).is_ok()
+          }) {
+            self.eof_done = true;
+            return Ok(None);
+          }
           return Err(
             self
-              .fail(corrupt(WAL_HEAD_LEN as u32, hdr_bytes.len() as u32))
+              .fail(corrupt(
+                u32::from(WAL_VERSION),
+                u32::from(parsed.format_ver),
+              ))
               .await,
           );
         }
-      };
-      if hdr.magic != WAL_MAGIC {
-        if (is_at_eof && self.win[self.pos..self.win_len].iter().all(|&b| b == 0))
-          || is_eof_header_sector_tear(
-            self.valid_len,
-            &self.win[self.pos..self.win_len],
-            is_at_eof,
-            WAL_HEAD_LEN,
-            |prefix| validate_torn_header_prefix(prefix).is_ok(),
-          )
-        {
-          self.eof_done = true;
-          return Ok(None);
+        Err(err) => {
+          let tail = &self.win[self.pos..self.win_len];
+          if (is_at_eof && tail.iter().all(|&b| b == 0))
+            || is_eof_header_sector_tear(self.valid_len, tail, is_at_eof, WAL_HEAD_LEN, |prefix| {
+              validate_torn_header_prefix(prefix).is_ok()
+            })
+          {
+            self.eof_done = true;
+            return Ok(None);
+          }
+          let mapped = match err {
+            anyframe::Error::UnknownIncompatFlags(flags) => {
+              ObjErr::Protocol(format!("unsupported CWAL incompat_flags={flags:#x}").into())
+            }
+            _ => corrupt(u32::from(WAL_VERSION), 0),
+          };
+          return Err(self.fail(mapped).await);
         }
-        let err = corrupt(u32::from_le_bytes(WAL_MAGIC), u32::from_le_bytes(hdr.magic));
-        return Err(self.fail(err).await);
-      }
-      let hdr_err = if hdr.version != WAL_VERSION {
-        Some(corrupt(u32::from(WAL_VERSION), u32::from(hdr.version)))
-      } else if hdr.flags != WAL_FLAGS {
-        Some(corrupt(u32::from(WAL_FLAGS), u32::from(hdr.flags)))
-      } else if hdr.reserved.get() != 0 {
-        Some(corrupt(0, u32::from(hdr.reserved.get())))
-      } else {
-        let want = hdr.hdr_crc32c.get();
-        let got = header_checksum(hdr);
-        (got != want).then(|| corrupt(want, got))
       };
-      if let Some(err) = hdr_err {
-        if is_eof_header_sector_tear(
-          self.valid_len,
-          &self.win[self.pos..self.win_len],
-          is_at_eof,
-          WAL_HEAD_LEN,
-          |prefix| validate_torn_header_prefix(prefix).is_ok(),
-        ) {
-          self.eof_done = true;
-          return Ok(None);
-        }
-        return Err(self.fail(err).await);
-      }
 
-      let len = hdr.len.get() as usize;
+      let len = hdr.payload_len as usize;
       if len > MAX_WAL_FRAME {
         return Err(self.fail(corrupt(MAX_WAL_FRAME as u32, len as u32)).await);
       }
-      let frame_len = match WAL_HEAD_LEN
-        .checked_add(len)
-        .and_then(|v| v.checked_add(WAL_TAIL_CRC_LEN))
-      {
+      let frame_len = match WAL_HEAD_LEN.checked_add(len) {
         Some(total) => total,
         None => return Err(self.fail(corrupt(MAX_WAL_FRAME as u32, u32::MAX)).await),
       };
@@ -301,25 +307,42 @@ impl WalTailReader {
         }
       }
 
-      let payload_start = self.pos + WAL_HEAD_LEN;
-      let payload_end = payload_start + len;
-      let payload = &self.win[payload_start..payload_end];
-      let tail_crc_bytes = &self.win[payload_end..self.pos + frame_len];
-      if let Err(err) = verify_crc32c_tail(payload, tail_crc_bytes) {
-        if is_eof_sector_tear(
-          self.valid_len,
-          &self.win[self.pos..self.pos + frame_len],
-          &self.win[self.pos + frame_len..self.win_len],
-          is_at_eof,
-          WAL_HEAD_LEN,
-        ) {
-          self.eof_done = true;
-          return Ok(None);
+      let (frame, parsed_len) = match decode_prefix(
+        &self.win[self.pos..self.pos + frame_len],
+        Some(WAL_MAGIC),
+        0,
+        MAX_WAL_FRAME,
+      ) {
+        Ok(res) => res,
+        Err(err) => {
+          if is_eof_sector_tear(
+            self.valid_len,
+            &self.win[self.pos..self.pos + frame_len],
+            &self.win[self.pos + frame_len..self.win_len],
+            is_at_eof,
+            WAL_HEAD_LEN,
+          ) {
+            self.eof_done = true;
+            return Ok(None);
+          }
+          let mapped = match err {
+            anyframe::Error::UnknownIncompatFlags(flags) => {
+              ObjErr::Protocol(format!("unsupported CWAL incompat_flags={flags:#x}").into())
+            }
+            _ => corrupt(u32::from(WAL_VERSION), 0),
+          };
+          return Err(self.fail(mapped).await);
         }
-        return Err(self.fail(err).await);
+      };
+      if parsed_len != frame_len {
+        return Err(
+          self
+            .fail(corrupt(frame_len as u32, parsed_len as u32))
+            .await,
+        );
       }
 
-      let record: CommitRecord = match icode::decode(payload) {
+      let record: CommitRecord = match icode::decode_exact(frame.payload) {
         Ok(r) => r,
         Err(_) => return Err(self.fail(corrupt(u32::from(WAL_VERSION), 0)).await),
       };

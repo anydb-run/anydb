@@ -183,13 +183,16 @@ fn segment_frame_and_seal_ext_roundtrip() {
     dict_id: Some(55),
     extra_epoch: Some(777),
   });
-  assert_eq!(SealMetaExt::decode(&v_next_bytes), Ok(ext));
+  assert_eq!(
+    SealMetaExt::decode(&v_next_bytes),
+    Err(SegProtoErr::CorruptExtTlv)
+  );
   assert_eq!(
     SealMetaExt::decode(&[0x01]),
     Err(SegProtoErr::CorruptExtTlv)
   );
 
-  assert_eq!(SEAL_PROTO_VERSION, 3);
+  assert_eq!(SEAL_PROTO_VERSION, 4);
   let mut sf = SealFooter {
     magic: *b"ANYDBSL1",
     version: SEAL_PROTO_VERSION.into(),
@@ -348,5 +351,30 @@ fn g00_reserved_flags_are_disjoint_and_wire_compatible() {
   assert_eq!(
     dec_fh.flags.get(),
     FRAME_FLAG_HIGH_ENTROPY | FRAME_FLAG_BLOCK_CRC32C
+  );
+
+  // FD2_11: non-zero enc_alg or reserved bytes when compat_flags == 0 must fail cleanly.
+  let mut bad_enc_sb = sb;
+  bad_enc_sb.enc_alg = 1;
+  let bad_enc_bytes = bad_enc_sb.to_bytes_for_copy(0);
+  assert_eq!(
+    Superblock::decode_slot(&bad_enc_bytes, 0),
+    Err(SegProtoErr::IncompatibleFlags(SB_INCOMPAT_ENVELOPE_ENC))
+  );
+
+  let mut bad_rsv_sb = sb;
+  bad_rsv_sb.reserved[0] = 0xAA;
+  let bad_rsv_bytes = bad_rsv_sb.to_bytes_for_copy(0);
+  assert_eq!(
+    Superblock::decode_slot(&bad_rsv_bytes, 0),
+    Err(SegProtoErr::InvalidField("reserved"))
+  );
+
+  let mut seg_hdr = SegmentHeader::new(7, 64 * 1024, 1, 0, StreamClass::Fresh, 0);
+  seg_hdr.enc_alg = 1;
+  let seg_bytes = seg_hdr.to_bytes_sealed();
+  assert_eq!(
+    SegmentHeader::decode(&seg_bytes),
+    Err(SegProtoErr::IncompatibleFlags(SB_INCOMPAT_ENVELOPE_ENC))
   );
 }

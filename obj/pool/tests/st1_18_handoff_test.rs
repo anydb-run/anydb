@@ -1,6 +1,9 @@
 //! ST1_18 J1 regression tests: replayable persistent old-extent handoff across
 //! overwrite, delete, crash/reopen recovery, and aborted shard write cleanup.
 
+#[path = "st1_18_handoff_test/drive.rs"]
+mod drive;
+
 use std::{
   cell::{Cell, RefCell},
   future::poll_fn,
@@ -10,14 +13,18 @@ use std::{
 };
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
+use anydb_obj_pool::{
+  ClusterCfg, DriveSpec, ErasureSetCfg, ExtentKeyCodec, PoolCfg, PoolCluster, PoolErr,
+};
 use anydb_spi_obj::{
   CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
   ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
+use drive::FaultDriveStore;
 use ec_stripe::EcProfile;
 use hio::{Runtime, spawn_local, yield_now};
+use ihash::hash64;
 
 async fn sweep_after_grace(
   cluster: &PoolCluster<MemObjStore, FaultMetaStore>,
@@ -95,45 +102,6 @@ impl ObjStore for FaultMetaStore {
   }
 }
 
-#[derive(Clone, Default)]
-struct FaultDriveStore {
-  inner: MemObjStore,
-  fail_put: Rc<Cell<bool>>,
-}
-
-impl ObjStore for FaultDriveStore {
-  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    if self.fail_put.get() {
-      return Err(ObjErr::Backend("injected drive write failure".into()));
-    }
-    self.inner.put(key, data, cond).await
-  }
-
-  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    self.inner.get(key).await
-  }
-
-  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    self.inner.range_read(key, range).await
-  }
-
-  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    self.inner.head(key).await
-  }
-
-  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
-    self.inner.delete(key, cond).await
-  }
-
-  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    self.inner.list_page(req).await
-  }
-
-  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    self.inner.fence_epoch(scope, epoch).await
-  }
-}
-
 fn make_pool<B: ObjStore + Clone>(drive_li: &[B]) -> PoolCfg<B> {
   let spec_li = drive_li
     .iter()
@@ -161,13 +129,17 @@ async fn count_prefix(store: &MemObjStore, prefix: &str) -> usize {
 }
 
 async fn count_drive_shards(drive: &MemObjStore, key_fragment: &str) -> usize {
-  drive
+  let h = hash64(key_fragment.as_bytes());
+  let page = drive
     .list_page(&ListPageReq::prefix("", 1024))
     .await
-    .unwrap()
+    .unwrap();
+  page
     .item_li
     .iter()
-    .filter(|m| m.key.as_str().contains(key_fragment))
+    .filter(|m| {
+      ExtentKeyCodec::decode_shard_key(m.key.as_str()).is_some_and(|(e, ..)| e.obj_hash == h)
+    })
     .count()
 }
 
@@ -719,7 +691,7 @@ fn st1_18_unpublished_abort_handoff_replays_when_prior_version_is_live() {
         .put_ec(
           &key,
           &v2_data,
-          PutCond::overwrite().with_codec(CodecKind::Raw),
+          PutCond::overwrite().with_codec(CodecKind::Raw)
         )
         .await
         .is_err()
@@ -735,8 +707,7 @@ fn st1_18_unpublished_abort_handoff_replays_when_prior_version_is_live() {
     assert_eq!(count_prefix(&meta.inner, "sys/pool/gc/").await, 1);
 
     let swept = cluster.run_gc_pass(64).await.unwrap();
-    assert_eq!(swept.reclaimed_intents, 1);
-    assert_eq!(swept.deleted_shards, 3);
+    assert_eq!((swept.reclaimed_intents, swept.deleted_shards), (1, 3));
     for drv in &drive_li {
       assert_eq!(
         count_drive_shards(&drv.inner, "st1_18/abort-over-live").await,

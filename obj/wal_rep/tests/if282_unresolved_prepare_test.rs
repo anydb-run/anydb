@@ -1,6 +1,8 @@
 //! IF282 regression tests for unresolved prepare recovery and stale prepared cleanup.
 
-use core::future::pending;
+#[path = "if282_unresolved_prepare_test/toggle.rs"]
+mod toggle;
+
 use std::{
   cell::{Cell, RefCell},
   error::Error,
@@ -19,105 +21,11 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::Epoch;
 use hio::spawn_local;
+use toggle::ToggleStore;
 
-const SLOT_HEADER_LEN: usize = 1;
-const SLOT_ENTRY_LEN: usize = 53;
+const SLOT_HEADER_LEN: usize = 16;
+const SLOT_ENTRY_LEN: usize = 80;
 const SLOT_HAS_PREPARED: u8 = 0b10;
-
-#[derive(Clone)]
-struct ToggleStore {
-  inner: MemObjStore,
-  fail: Rc<Cell<bool>>,
-  meta_get_cnt: Rc<Cell<usize>>,
-  fail_once_get: Rc<Cell<Option<usize>>>,
-  fail_from_get: Rc<Cell<Option<usize>>>,
-  hang_get: Rc<Cell<bool>>,
-}
-
-impl ToggleStore {
-  fn new(inner: MemObjStore) -> Self {
-    Self {
-      inner,
-      fail: Rc::new(Cell::new(false)),
-      meta_get_cnt: Rc::new(Cell::new(0)),
-      fail_once_get: Rc::new(Cell::new(None)),
-      fail_from_get: Rc::new(Cell::new(None)),
-      hang_get: Rc::new(Cell::new(false)),
-    }
-  }
-}
-
-impl ObjStore for ToggleStore {
-  async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
-    if self.fail.get() {
-      return Err(ObjErr::RpcTransport("simulated peer disconnect".into()));
-    }
-    self.inner.put(key, data, cond).await
-  }
-
-  async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
-    if key.as_str().starts_with("m/") {
-      let cnt = self.meta_get_cnt.get() + 1;
-      self.meta_get_cnt.set(cnt);
-      if self.hang_get.get() {
-        pending::<()>().await;
-      }
-      if self.fail_once_get.get() == Some(cnt) {
-        self.fail_once_get.set(None);
-        return Err(ObjErr::RpcTransient("simulated probe timeout"));
-      }
-      if self.fail_from_get.get().is_some_and(|from| cnt >= from) {
-        return Err(ObjErr::RpcTransient("simulated probe failure"));
-      }
-    }
-    if self.fail.get() {
-      return Err(ObjErr::RpcTransient("simulated rpc timeout"));
-    }
-    self.inner.get(key).await
-  }
-
-  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
-    if self.fail.get() {
-      return Err(ObjErr::RpcTransient("simulated rpc timeout"));
-    }
-    self.inner.range_read(key, range).await
-  }
-
-  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
-    if self.fail.get() {
-      return Err(ObjErr::RpcTransient("simulated rpc timeout"));
-    }
-    self.inner.head(key).await
-  }
-
-  async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
-    if self.fail.get() {
-      return Err(ObjErr::RpcTransport("simulated peer disconnect".into()));
-    }
-    self.inner.delete(key, cond).await
-  }
-
-  async fn read_page(&self, req: ReadPageReq<'_>) -> ObjResult<ReadPage> {
-    if self.fail.get() {
-      return Err(ObjErr::RpcTransient("simulated scan timeout"));
-    }
-    self.inner.read_page(req).await
-  }
-
-  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-    if self.fail.get() {
-      return Err(ObjErr::RpcTransient("simulated list timeout"));
-    }
-    self.inner.list_page(req).await
-  }
-
-  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    if self.fail.get() {
-      return Err(ObjErr::RpcTransient("simulated fence timeout"));
-    }
-    self.inner.fence_epoch(scope, epoch).await
-  }
-}
 
 fn make_mem_wal(backing: &[MemObjStore], writer_id: u64) -> WalRepStore<MemObjStore> {
   let nodes = backing
@@ -228,8 +136,8 @@ struct GateReplica {
 
 impl GateReplica {
   fn is_commit_slot_payload(data: &[u8]) -> bool {
-    // Compact SlotState header: 1-byte flags (bit 0 = committed, bit 1 = prepared).
-    !data.is_empty() && (data[0] & 0b11) == 0b01
+    // WRS2 SlotState header: byte 6 = flags (bit 0 = committed, bit 1 = prepared).
+    data.get(..4) == Some(b"WRS2") && data.get(6).is_some_and(|&f| (f & 0b11) == 0b01)
   }
 }
 
@@ -356,8 +264,19 @@ fn set_entry_seq(entry: &mut [u8], seq: u64) {
 
 fn has_prepared(raw: &[u8]) -> bool {
   raw
-    .first()
+    .get(6)
     .is_some_and(|flags| (flags & SLOT_HAS_PREPARED) != 0)
+}
+
+fn stamp_wrs2_hdr(hdr: &mut [u8], flags: u8) {
+  hdr[6] = flags;
+  let crc = crc32c_simd::crc32c(&hdr[..12]);
+  hdr[12..16].copy_from_slice(&crc.to_le_bytes());
+}
+
+fn stamp_wrs2_entry(entry: &mut [u8]) {
+  let crc = crc32c_simd::crc32c(&entry[..76]);
+  entry[76..80].copy_from_slice(&crc.to_le_bytes());
 }
 
 fn inject_prepared(raw: &[u8], mutate: impl FnOnce(&mut [u8; SLOT_ENTRY_LEN])) -> Vec<u8> {
@@ -366,8 +285,11 @@ fn inject_prepared(raw: &[u8], mutate: impl FnOnce(&mut [u8; SLOT_ENTRY_LEN])) -
   let mut prepared = [0_u8; SLOT_ENTRY_LEN];
   prepared.copy_from_slice(committed);
   mutate(&mut prepared);
+  stamp_wrs2_entry(&mut prepared);
   let mut out = Vec::with_capacity(SLOT_HEADER_LEN + SLOT_ENTRY_LEN * 2 + inline_tail.len());
-  out.push((raw[0] & 0b0101) | SLOT_HAS_PREPARED);
+  out.extend_from_slice(&raw[..SLOT_HEADER_LEN]);
+  let flags = (raw[6] & 0b0101) | SLOT_HAS_PREPARED;
+  stamp_wrs2_hdr(&mut out[..SLOT_HEADER_LEN], flags);
   out.extend_from_slice(committed);
   out.extend_from_slice(&prepared);
   out.extend_from_slice(inline_tail);
@@ -379,7 +301,9 @@ fn slot_with_prepared_entry(raw: &[u8], prepared_entry: &[u8]) -> Vec<u8> {
   let inline_tail = &raw[SLOT_HEADER_LEN + SLOT_ENTRY_LEN..];
   assert_eq!(prepared_entry.len(), SLOT_ENTRY_LEN);
   let mut out = Vec::with_capacity(SLOT_HEADER_LEN + SLOT_ENTRY_LEN * 2 + inline_tail.len());
-  out.push((raw[0] & 0b0101) | SLOT_HAS_PREPARED);
+  out.extend_from_slice(&raw[..SLOT_HEADER_LEN]);
+  let flags = (raw[6] & 0b0101) | SLOT_HAS_PREPARED;
+  stamp_wrs2_hdr(&mut out[..SLOT_HEADER_LEN], flags);
   out.extend_from_slice(committed);
   out.extend_from_slice(prepared_entry);
   out.extend_from_slice(inline_tail);

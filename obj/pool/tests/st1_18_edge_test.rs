@@ -10,17 +10,19 @@ use std::{
 };
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
+use anydb_obj_pool::{
+  ClusterCfg, DriveSpec, ErasureSetCfg, ExtentKeyCodec, PoolCfg, PoolCluster, PoolErr,
+};
 use anydb_spi_obj::{
   CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
   ObjStore, PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
+use anyframe::decode_frame;
 use ec_stripe::EcProfile;
 use hio::{Runtime, spawn_local, yield_now};
 use icode::{Decode, Encode};
-
-const GC_HEADER: [u8; 6] = *b"PGCI\x02\x00";
+use ihash::hash64;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Encode, Decode)]
 enum TestGcOrigin {
@@ -39,6 +41,7 @@ struct TestGcIntent {
   chunk_cnt: u32,
   key: String,
   origin: TestGcOrigin,
+  next_chunk_idx: u32,
 }
 
 #[derive(Clone, Default)]
@@ -148,13 +151,17 @@ async fn count_prefix(store: &MemObjStore, prefix: &str) -> usize {
 }
 
 async fn count_drive_shards(drive: &MemObjStore, key_fragment: &str) -> usize {
+  let target_hash = hash64(key_fragment.as_bytes());
   drive
     .list_page(&ListPageReq::prefix("", 1024))
     .await
     .unwrap()
     .item_li
     .iter()
-    .filter(|m| m.key.as_str().contains(key_fragment))
+    .filter(|m| {
+      ExtentKeyCodec::decode_shard_key(m.key.as_str())
+        .is_some_and(|(ext, ..)| ext.obj_hash == target_hash)
+    })
     .count()
 }
 
@@ -166,8 +173,8 @@ async fn gc_intents(meta: &MemObjStore) -> Vec<(ObjKey, TestGcIntent)> {
   let mut out = Vec::with_capacity(page.item_li.len());
   for item in page.item_li {
     let obj = meta.get(&item.key).await.unwrap();
-    let body = &obj.data[GC_HEADER.len()..obj.data.len() - 4];
-    let intent: TestGcIntent = icode::decode(body).unwrap();
+    let frame = decode_frame(&obj.data, Some(*b"PGCI"), 0, 64 * 1024).unwrap();
+    let intent: TestGcIntent = icode::decode_exact(frame.payload).unwrap();
     out.push((item.key, intent));
   }
   out

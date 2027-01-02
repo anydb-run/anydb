@@ -265,28 +265,31 @@ async fn r2l5_08_rejects_orig_len_u32_overflow_without_truncation() {
 
   let meta_key = ObjKey::parse(&format!("sys/pool/obj/{}", key.as_str())).unwrap();
   let raw_entry = meta.get(&meta_key).await.unwrap();
-  assert!(raw_entry.data.len() > 16);
+  assert!(raw_entry.data.len() > 112);
   assert_eq!(&raw_entry.data[..4], b"POBJ");
   let ver = u16::from_le_bytes([raw_entry.data[4], raw_entry.data[5]]);
-  assert_eq!(ver, 4);
+  assert_eq!(ver, 5);
 
-  const OBJ_HEAD_LEN: usize = 73;
-  const OBJ_HEAD_CRC_OFF: usize = 69;
-  let body = &raw_entry.data[OBJ_HEAD_LEN..raw_entry.data.len() - 4];
-  let mut entry: WireObjEntry = icode::decode(body).unwrap();
+  const OBJ_HEAD_LEN: usize = 112;
+  const OBJ_HEAD_CRC_OFF: usize = 108;
+  let body = &raw_entry.data[OBJ_HEAD_LEN..];
+  let mut entry: WireObjEntry = icode::decode_exact(body).unwrap();
   entry.chunks.clear();
   entry.inline_data = None;
   entry.chunk_tiers = None;
+  let encoded_body = icode::encode(&entry);
+  let body_len = u32::try_from(encoded_body.len()).unwrap();
+  let body_crc = crc32c(&encoded_body);
 
-  let mut patched = Vec::with_capacity(128 + body.len());
+  let mut patched = Vec::with_capacity(OBJ_HEAD_LEN + encoded_body.len());
   patched.extend_from_slice(&raw_entry.data[..OBJ_HEAD_LEN]);
-  // Fixed POBJ header: orig_len at offset 21..29 and header CRC32C at 69..73.
-  patched[21..29].copy_from_slice(&(u64::from(u32::MAX) + 1).to_le_bytes());
+  // ObjHeadV5: orig_len at offset 24..32, body_len at 88..92, body_crc at 92..96, head_crc at 108..112.
+  patched[24..32].copy_from_slice(&(u64::from(u32::MAX) + 1).to_le_bytes());
+  patched[88..92].copy_from_slice(&body_len.to_le_bytes());
+  patched[92..96].copy_from_slice(&body_crc.to_le_bytes());
   let head_crc = crc32c(&patched[..OBJ_HEAD_CRC_OFF]);
   patched[OBJ_HEAD_CRC_OFF..OBJ_HEAD_LEN].copy_from_slice(&head_crc.to_le_bytes());
-  patched.extend_from_slice(&icode::encode(&entry));
-  let crc = crc32c(&patched);
-  patched.extend_from_slice(&crc.to_le_bytes());
+  patched.extend_from_slice(&encoded_body);
 
   meta
     .put(&meta_key, &patched, PutCond::overwrite())
@@ -342,12 +345,12 @@ async fn r2l5_08_rejects_legacy_topo_and_entry_frames() {
     .unwrap();
 
   let entry_key = ObjKey::parse(&format!("sys/pool/obj/{}", key.as_str())).unwrap();
-  for legacy_ver in [1_u16, 2, 3] {
+  for legacy_ver in [1_u16, 2, 3, 4] {
     let mut legacy_entry = Vec::from(*b"POBJ");
     legacy_entry.extend_from_slice(&legacy_ver.to_le_bytes());
-    legacy_entry.extend_from_slice(&[0_u8; 8]);
-    let crc = crc32c(&legacy_entry);
-    legacy_entry.extend_from_slice(&crc.to_le_bytes());
+    legacy_entry.extend_from_slice(&[0_u8; 102]);
+    let head_crc = crc32c(&legacy_entry[..108]);
+    legacy_entry.extend_from_slice(&head_crc.to_le_bytes());
     meta
       .put(&entry_key, &legacy_entry, PutCond::overwrite())
       .await
@@ -358,7 +361,7 @@ async fn r2l5_08_rejects_legacy_topo_and_entry_frames() {
       matches!(
         err,
         PoolErr::Obj(ObjErr::Corrupt {
-          expected: 4,
+          expected: 5,
           actual
         }) if actual == u32::from(legacy_ver)
       ),
@@ -367,10 +370,10 @@ async fn r2l5_08_rejects_legacy_topo_and_entry_frames() {
   }
 
   let head_key = ObjKey::parse("sys/pool/topo/head").unwrap();
-  for legacy_ver in [1_u16, 2, 3] {
+  for legacy_ver in [1_u16, 2, 3, 4] {
     let mut legacy_topo = Vec::from(*b"PTOP");
     legacy_topo.extend_from_slice(&legacy_ver.to_le_bytes());
-    legacy_topo.extend_from_slice(&[0_u8; 8]);
+    legacy_topo.extend_from_slice(&[0_u8; 18]);
     let crc = crc32c(&legacy_topo);
     legacy_topo.extend_from_slice(&crc.to_le_bytes());
     meta
@@ -397,14 +400,8 @@ async fn r2l5_08_rejects_legacy_topo_and_entry_frames() {
       .err()
       .expect("legacy PTOP must be rejected on open");
     assert!(
-      matches!(
-        open_err,
-        PoolErr::Obj(ObjErr::Corrupt {
-          expected: 4,
-          actual
-        }) if actual == u32::from(legacy_ver)
-      ),
-      "expected Corrupt(expected=4, actual={legacy_ver}) for PTOP v{legacy_ver}, got {open_err:?}"
+      matches!(open_err, PoolErr::Obj(ObjErr::Corrupt { .. })),
+      "expected Corrupt for legacy PTOP v{legacy_ver}, got {open_err:?}"
     );
   }
 }

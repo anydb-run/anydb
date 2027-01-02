@@ -11,7 +11,9 @@ use std::{
 };
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_pool::{ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
+use anydb_obj_pool::{
+  ClusterCfg, DriveSpec, ErasureSetCfg, ExtentKeyCodec, PoolCfg, PoolCluster, PoolErr,
+};
 use anydb_spi_obj::{
   CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult,
   ObjStore, PackWriteItem, PutCond, RangeSpec, ReadPage, ReadPageReq,
@@ -19,6 +21,7 @@ use anydb_spi_obj::{
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use ec_stripe::EcProfile;
 use hio::Runtime;
+use ihash::hash64;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type TestCluster = PoolCluster<MemObjStore, FaultMeta>;
@@ -227,13 +230,17 @@ async fn prefix_cnt(meta: &MemObjStore, prefix: &str) -> TestResult<usize> {
 }
 
 async fn count_shards(drives: &[MemObjStore], frag: &str) -> TestResult<usize> {
+  let target_hash = hash64(frag.as_bytes());
   let mut total = 0_usize;
   for drv in drives {
     let page = drv.list_page(&ListPageReq::prefix("", 512)).await?;
     total += page
       .item_li
       .iter()
-      .filter(|m| m.key.as_str().contains(frag))
+      .filter(|m| {
+        ExtentKeyCodec::decode_shard_key(m.key.as_str())
+          .is_some_and(|(ext, ..)| ext.obj_hash == target_hash)
+      })
       .count();
   }
   Ok(total)

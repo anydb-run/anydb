@@ -52,8 +52,8 @@ impl ObjStore for FaultyReplica {
     }
     if self.hang_commit_put.get()
       && key.as_str().starts_with("m/")
-      && !data.is_empty()
-      && (data[0] & 0b11) == 0b01
+      && data.get(..4) == Some(b"WRS2")
+      && data.get(6).is_some_and(|&f| (f & 0b11) == 0b01)
     {
       pending::<()>().await;
     }

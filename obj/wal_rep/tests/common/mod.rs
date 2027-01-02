@@ -145,12 +145,12 @@ pub struct HookReplica {
 
 impl HookReplica {
   fn is_prepare_slot_payload(data: &[u8]) -> bool {
-    // Compact SlotState header: 1-byte flags (bit 0 = committed, bit 1 = prepared).
-    !data.is_empty() && (data[0] & 0b10) != 0
+    // WRS2 SlotState header: magic="WRS2", byte 6 = flags (bit 0 = committed, bit 1 = prepared).
+    data.get(..4) == Some(b"WRS2") && data.get(6).is_some_and(|&f| (f & 0b10) != 0)
   }
 
   fn is_commit_slot_payload(data: &[u8]) -> bool {
-    !data.is_empty() && (data[0] & 0b11) == 0b01
+    data.get(..4) == Some(b"WRS2") && data.get(6).is_some_and(|&f| (f & 0b11) == 0b01)
   }
 }
 

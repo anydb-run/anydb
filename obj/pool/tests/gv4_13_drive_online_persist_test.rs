@@ -9,7 +9,7 @@ use anydb_obj_pool::{
 };
 use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{PoolId, SetId};
-use crc32c_simd::crc32c;
+use anyframe::{FrameSpec, encode_frame};
 use ec_stripe::EcProfile;
 use icode::Encode;
 
@@ -60,6 +60,7 @@ struct BadPool<'a> {
 
 #[derive(Encode)]
 struct BadTopo<'a> {
+  alg_id: u8,
   cluster_gen: u64,
   max_ec_width: u16,
   pools: Vec<BadPool<'a>>,
@@ -126,6 +127,7 @@ async fn gv4_13_corrupt_online_li_length_is_rejected() -> TestResult {
   let endpoint_li: Vec<Box<str>> = (0..3).map(|idx| format!("gv4-d{idx}").into()).collect();
   let online_li = [true, false];
   let wire = BadTopo {
+    alg_id: POOL_ALG_EC_SIMD,
     cluster_gen: 1,
     max_ec_width: 8,
     pools: vec![BadPool {
@@ -152,13 +154,7 @@ async fn gv4_13_corrupt_online_li_length_is_rejected() -> TestResult {
       }],
     }],
   };
-  let mut raw = Vec::from(*b"PTOP");
-  raw.extend_from_slice(&4_u16.to_le_bytes());
-  raw.push(POOL_ALG_EC_SIMD);
-  raw.extend_from_slice(&0_u32.to_le_bytes());
-  raw.extend_from_slice(&icode::encode(&wire));
-  let crc = crc32c(&raw);
-  raw.extend_from_slice(&crc.to_le_bytes());
+  let raw = encode_frame(FrameSpec::raw(*b"PTOP", 5), &icode::encode(&wire))?;
   let head_key = ObjKey::parse("sys/pool/topo/head")?;
   meta
     .put(

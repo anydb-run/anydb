@@ -7,21 +7,19 @@ use anydb_spi_type::{Epoch, PoolId, SetId};
 use crc32c_simd::crc32c;
 use ec_stripe::EcProfile;
 use icode::{Decode, Encode};
+use ihash::hash128;
 use zerocopy::{
-  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+  FromBytes, Immutable, IntoBytes, KnownLayout,
   little_endian::{U16, U32, U64},
 };
 
-use super::{finish_frame, verify_frame};
 use crate::{
   error::{PoolErr, PoolResult},
   types::{ChunkMeta, ObjLocator, POOL_ALG_EC_SIMD, entry_storage_metrics},
 };
 
 const OBJ_MAGIC: [u8; 4] = *b"POBJ";
-const OBJ_VERSION_MIN: u16 = 4;
-const OBJ_VERSION_MAX: u16 = 4;
-const OBJ_VERSION: u16 = OBJ_VERSION_MAX;
+const OBJ_VERSION: u16 = 5;
 const KNOWN_STRIPE_FLAGS: u8 = 0;
 const CHUNK_FLAG_HIGH_ENTROPY: u8 = 1 << 2;
 const CHUNK_FLAG_MASK: u8 = 0x07;
@@ -29,22 +27,26 @@ const OBJ_FLAG_MASK: u8 = 0x1F;
 const PRESENCE_INLINE: u8 = 1 << 0;
 const PRESENCE_PACK_NEEDLE: u8 = 1 << 1;
 const PRESENCE_MASK: u8 = PRESENCE_INLINE | PRESENCE_PACK_NEEDLE;
+const DIGEST_ALG_NONE: u8 = 0;
+const DIGEST_ALG_IHASH128: u8 = 1;
 
-/// Fixed-size on-disk object entry header carrying all metadata needed by
-/// [`PersistedObjEntryHead`] without decoding the variable `icode` body.
-#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+/// Aligned 112-byte self-verifying object entry header (`POBJ` v5, `7 * 16B`).
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
-struct RawObjHead {
+struct ObjHeadV5 {
   magic: [u8; 4],
   version: U16,
   alg_id: u8,
-  incompat_flags: U32,
+  digest_alg: u8,
+  compat_flags: U16,
+  incompat_flags: U16,
   stripe_flags: u8,
   kind: u8,
   data_cnt: u8,
   parity_cnt: u8,
   flags: u8,
   presence: u8,
+  reserved0: [u8; 2],
   stripe_byte: U32,
   orig_len: U64,
   obj_version: U64,
@@ -52,13 +54,17 @@ struct RawObjHead {
   pack_needle_bytes: U64,
   stored_bytes: U64,
   phys_bytes: U64,
+  content_digest: [u8; 16],
+  body_len: U32,
+  body_crc32c: U32,
+  reserved1: [u8; 12],
   head_crc32c: U32,
 }
 
 /// Fixed header length shared with `stats` prefix probes.
-pub(crate) const OBJ_HEAD_LEN: usize = size_of::<RawObjHead>();
+pub(crate) const OBJ_HEAD_LEN: usize = size_of::<ObjHeadV5>();
 const OBJ_HEAD_CRC_OFF: usize = OBJ_HEAD_LEN - size_of::<U32>();
-const _: () = assert!(OBJ_HEAD_LEN == 73);
+const _: () = assert!(OBJ_HEAD_LEN == 112);
 
 /// Entry kind stored in the persistent object version catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +135,8 @@ struct DecodedObjHead {
   alg_id: u8,
   incompat_flags: u32,
   stripe_flags: u8,
+  body_len: usize,
+  body_crc32c: u32,
 }
 
 /// Persisted object locator + per-chunk pipeline metadata committed at a specific version.
@@ -179,28 +187,17 @@ impl PersistedObjEntry {
     } else {
       0
     });
-    let mut head = RawObjHead {
-      magic: OBJ_MAGIC,
-      version: U16::new(OBJ_VERSION),
-      alg_id: self.alg_id,
-      incompat_flags: U32::new(self.incompat_flags),
-      stripe_flags: self.stripe_flags,
-      kind: self.kind as u8,
-      data_cnt: self.loc.profile.data_cnt,
-      parity_cnt: self.loc.profile.parity_cnt,
-      flags,
-      presence,
-      stripe_byte: U32::new(self.loc.profile.stripe_byte),
-      orig_len: U64::new(self.loc.orig_len),
-      obj_version: U64::new(self.loc.version),
-      inline_len: U64::new(inline_len.unwrap_or(0) as u64),
-      pack_needle_bytes: U64::new(self.pack_needle_bytes.unwrap_or(0)),
-      stored_bytes: U64::new(stored_bytes),
-      phys_bytes: U64::new(phys_bytes),
-      head_crc32c: U32::new(0),
+    let (digest_alg, content_digest) = if let Some(ref bytes) = self.inline_data {
+      (DIGEST_ALG_IHASH128, hash128(bytes).to_le_bytes())
+    } else if self.kind == EntryKind::Tombstone {
+      (DIGEST_ALG_NONE, [0_u8; 16])
+    } else {
+      let mut seed = [0_u8; 20];
+      seed[0..8].copy_from_slice(&self.loc.etag.to_le_bytes());
+      seed[8..16].copy_from_slice(&self.loc.orig_len.to_le_bytes());
+      seed[16..20].copy_from_slice(&self.loc.checksum.value.to_le_bytes());
+      (DIGEST_ALG_IHASH128, hash128(&seed).to_le_bytes())
     };
-    let head_crc = crc32c(&head.as_bytes()[..OBJ_HEAD_CRC_OFF]);
-    head.head_crc32c = U32::new(head_crc);
     let view = EncodedObjEntryView {
       pool_id: self.loc.pool_id.0,
       set_id: self.loc.set_id.0,
@@ -213,22 +210,80 @@ impl PersistedObjEntry {
       chunk_tiers,
     };
     let payload = icode::encode(&view);
-    let mut out = Vec::with_capacity(OBJ_HEAD_LEN + payload.len() + 4);
+    let mut body_len = u32::MAX;
+    if let Ok(v) = u32::try_from(payload.len()) {
+      body_len = v;
+    }
+    let body_crc32c = crc32c(&payload);
+    let mut incompat_u16 = u16::MAX;
+    if let Ok(v) = u16::try_from(self.incompat_flags) {
+      incompat_u16 = v;
+    }
+    let mut pack_needle = 0_u64;
+    if let Some(bytes) = self.pack_needle_bytes {
+      pack_needle = bytes;
+    }
+    let mut head = ObjHeadV5 {
+      magic: OBJ_MAGIC,
+      version: U16::new(OBJ_VERSION),
+      alg_id: self.alg_id,
+      digest_alg,
+      compat_flags: U16::new(0),
+      incompat_flags: U16::new(incompat_u16),
+      stripe_flags: self.stripe_flags,
+      kind: self.kind as u8,
+      data_cnt: self.loc.profile.data_cnt,
+      parity_cnt: self.loc.profile.parity_cnt,
+      flags,
+      presence,
+      reserved0: [0_u8; 2],
+      stripe_byte: U32::new(self.loc.profile.stripe_byte),
+      orig_len: U64::new(self.loc.orig_len),
+      obj_version: U64::new(self.loc.version),
+      inline_len: U64::new(match inline_len {
+        Some(len) => len as u64,
+        None => 0,
+      }),
+      pack_needle_bytes: U64::new(pack_needle),
+      stored_bytes: U64::new(stored_bytes),
+      phys_bytes: U64::new(phys_bytes),
+      content_digest,
+      body_len: U32::new(body_len),
+      body_crc32c: U32::new(body_crc32c),
+      reserved1: [0_u8; 12],
+      head_crc32c: U32::new(0),
+    };
+    let head_crc = crc32c(&head.as_bytes()[..OBJ_HEAD_CRC_OFF]);
+    head.head_crc32c = U32::new(head_crc);
+    let mut out = Vec::with_capacity(OBJ_HEAD_LEN + payload.len());
     out.extend_from_slice(head.as_bytes());
     out.extend_from_slice(&payload);
-    finish_frame(out)
+    out
   }
 
   pub(crate) fn decode(raw: &[u8]) -> PoolResult<Self> {
-    let body = verify_frame(raw, OBJ_MAGIC, OBJ_VERSION)?;
     let head = decode_obj_head(raw)?;
-    let Some(payload) = body.get(OBJ_HEAD_LEN - 6..) else {
+    let expected_total = OBJ_HEAD_LEN.saturating_add(head.body_len);
+    if raw.len() != expected_total {
+      let mut expected = u32::MAX;
+      if let Ok(v) = u32::try_from(expected_total) {
+        expected = v;
+      }
+      let mut actual = u32::MAX;
+      if let Ok(v) = u32::try_from(raw.len()) {
+        actual = v;
+      }
+      return Err(PoolErr::Obj(ObjErr::Corrupt { expected, actual }));
+    }
+    let payload = &raw[OBJ_HEAD_LEN..];
+    let actual_body_crc = crc32c(payload);
+    if actual_body_crc != head.body_crc32c {
       return Err(PoolErr::Obj(ObjErr::Corrupt {
-        expected: OBJ_HEAD_LEN as u32,
-        actual: raw.len() as u32,
+        expected: head.body_crc32c,
+        actual: actual_body_crc,
       }));
-    };
-    let wire: EncodedObjEntry = icode::decode(payload).map_err(|_| {
+    }
+    let wire: EncodedObjEntry = icode::decode_exact(payload).map_err(|_| {
       PoolErr::Obj(ObjErr::Corrupt {
         expected: u32::from(OBJ_VERSION),
         actual: 0,
@@ -341,7 +396,7 @@ fn decode_obj_head(raw: &[u8]) -> PoolResult<DecodedObjHead> {
       actual: raw.len() as u32,
     }));
   }
-  let hdr = RawObjHead::ref_from_bytes(&raw[..OBJ_HEAD_LEN]).map_err(|_| head_corrupt())?;
+  let hdr = ObjHeadV5::read_from_bytes(&raw[..OBJ_HEAD_LEN]).map_err(|_| head_corrupt())?;
   let stored_crc = hdr.head_crc32c.get();
   let actual_crc = crc32c(&raw[..OBJ_HEAD_CRC_OFF]);
   if stored_crc != actual_crc {
@@ -357,14 +412,14 @@ fn decode_obj_head(raw: &[u8]) -> PoolResult<DecodedObjHead> {
     }));
   }
   let ver = hdr.version.get();
-  if !(OBJ_VERSION_MIN..=OBJ_VERSION_MAX).contains(&ver) {
+  if ver != OBJ_VERSION {
     return Err(PoolErr::Obj(ObjErr::Corrupt {
       expected: u32::from(OBJ_VERSION),
       actual: u32::from(ver),
     }));
   }
   let alg_id = hdr.alg_id;
-  let incompat_flags = hdr.incompat_flags.get();
+  let incompat_flags = u32::from(hdr.incompat_flags.get());
   let stripe_flags = hdr.stripe_flags;
   if incompat_flags != 0 || alg_id != POOL_ALG_EC_SIMD || (stripe_flags & !KNOWN_STRIPE_FLAGS) != 0
   {
@@ -374,6 +429,12 @@ fn decode_obj_head(raw: &[u8]) -> PoolResult<DecodedObjHead> {
       )
       .into(),
     )));
+  }
+  if hdr.reserved0 != [0_u8; 2]
+    || hdr.reserved1 != [0_u8; 12]
+    || (hdr.digest_alg != DIGEST_ALG_NONE && hdr.digest_alg != DIGEST_ALG_IHASH128)
+  {
+    return Err(head_corrupt());
   }
   let flags = hdr.flags;
   if (flags & !OBJ_FLAG_MASK) != 0 {
@@ -407,6 +468,7 @@ fn decode_obj_head(raw: &[u8]) -> PoolResult<DecodedObjHead> {
     }
     None
   };
+  let body_len = usize::try_from(hdr.body_len.get()).map_err(|_| head_corrupt())?;
   Ok(DecodedObjHead {
     kind,
     profile: EcProfile {
@@ -424,6 +486,8 @@ fn decode_obj_head(raw: &[u8]) -> PoolResult<DecodedObjHead> {
     alg_id,
     incompat_flags,
     stripe_flags,
+    body_len,
+    body_crc32c: hdr.body_crc32c.get(),
   })
 }
 

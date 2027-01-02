@@ -23,6 +23,66 @@ pub(crate) struct LocalShardPool {
   free: Rc<RefCell<Vec<Vec<u8>>>>,
 }
 
+/// Contiguous single-allocation shard slab partitioned across `shard_cnt` equal shards.
+#[derive(Debug, Clone)]
+pub(crate) enum ShardSlab {
+  /// Single contiguous allocation backed by [`LocalShardPool`].
+  Contiguous {
+    buf: Vec<u8>,
+    shard_len: usize,
+    shard_cnt: usize,
+  },
+  /// Non-contiguous shards produced by external multi-vec EC codecs.
+  Split(Vec<Vec<u8>>),
+}
+
+impl ShardSlab {
+  #[inline]
+  pub(crate) fn from_contiguous(buf: Vec<u8>, shard_cnt: usize, shard_len: usize) -> Self {
+    Self::Contiguous {
+      buf,
+      shard_len,
+      shard_cnt,
+    }
+  }
+
+  #[inline]
+  pub(crate) fn from_split(shards: Vec<Vec<u8>>) -> Self {
+    Self::Split(shards)
+  }
+
+  #[inline]
+  pub(crate) fn shard(&self, idx: usize) -> &[u8] {
+    match self {
+      Self::Contiguous {
+        buf,
+        shard_len,
+        shard_cnt,
+      } => {
+        if idx >= *shard_cnt {
+          return &[];
+        }
+        let start = idx.saturating_mul(*shard_len);
+        let end = start.saturating_add(*shard_len).min(buf.len());
+        &buf[start..end]
+      }
+      Self::Split(shards) => shards.get(idx).map_or(&[], Vec::as_slice),
+    }
+  }
+
+  #[inline]
+  pub(crate) fn recycle_into(self, pool: &LocalShardPool) {
+    match self {
+      Self::Contiguous { buf, .. } => pool.release(buf),
+      Self::Split(shards) => {
+        for shard in shards {
+          pool.release(shard);
+        }
+      }
+    }
+  }
+}
+
 impl LocalShardPool {
   #[inline]
   pub(crate) fn acquire(&self, min_cap: usize) -> Vec<u8> {

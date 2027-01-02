@@ -493,9 +493,9 @@ fn r5l6_03_eio_open_scan_and_u64_max_and_bad_cfg_rejected() {
     if raw.get(..4) != Some(&REGION_MAGIC) {
       return test_fail("expected ACRG magic");
     }
-    raw[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
+    raw[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
     let crc = crc32c(&raw[..REGION_HDR_LEN - 4]);
-    raw[28..32].copy_from_slice(&crc.to_le_bytes());
+    raw[REGION_HDR_LEN - 4..REGION_HDR_LEN].copy_from_slice(&crc.to_le_bytes());
     f.set_len(0).await.map_err(|e| format!("truncate: {e}"))?;
     let (wr, _) = f.write_all_at(raw, 0).await;
     wr.map_err(|e| format!("write u64::MAX: {e}"))?;

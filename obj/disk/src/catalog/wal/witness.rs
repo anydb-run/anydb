@@ -8,12 +8,9 @@ use std::{
 };
 
 use anydb_spi_obj::{ObjErr, ObjResult};
-use crc32c_simd::crc32c;
+use anyframe::{ANYFRAME_HDR_LEN, FrameSpec, decode_frame, encode_frame};
 use hio_fs::{OpenOpt, write_atomic_stream_with};
-use zerocopy::{
-  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
-  little_endian::{U16, U32, U64},
-};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, little_endian::U64};
 
 use super::{corrupt, map_io};
 use crate::{HioFile as File, cfg::SyncPolicy, nocow::try_set_nocow};
@@ -94,11 +91,12 @@ pub fn swap_witness_fs(fs: Option<Rc<dyn WitnessFs>>) -> Option<Rc<dyn WitnessFs
 }
 
 const WITNESS_MAGIC: [u8; 4] = *b"CWIT";
-const WITNESS_VERSION: u16 = 1;
-const WITNESS_LEN: usize = size_of::<WitnessWire>();
-const WITNESS_CRC_COVER: usize = WITNESS_LEN - size_of::<U32>();
+const WITNESS_VERSION: u16 = 2;
+const WITNESS_PAYLOAD_LEN: usize = size_of::<WitnessPayload>();
+const WITNESS_LEN: usize = ANYFRAME_HDR_LEN + WITNESS_PAYLOAD_LEN;
 
-const _: [(); 1] = [(); (size_of::<WitnessWire>() == 64) as usize];
+const _: [(); 1] = [(); (size_of::<WitnessPayload>() == 48) as usize];
+const _: [(); 1] = [(); (WITNESS_LEN == 72) as usize];
 
 /// Durable catalog witness summarizing committed WAL and checkpoint state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -111,70 +109,52 @@ pub(crate) struct CatalogWitness {
   pub(crate) wal_len: u64,
 }
 
-/// Fixed 64-byte zero-copy layout persisted in `catalog.wit.{0,1}` slots.
 #[derive(
   Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
 )]
 #[repr(C)]
-struct WitnessWire {
-  magic: [u8; 4],
-  version: U16,
-  reserved: U16,
+struct WitnessPayload {
   seq: U64,
   commit_lsn: U64,
   checkpoint_lsn: U64,
   manifest_gen: U64,
   wal_gen: U64,
   wal_len: U64,
-  reserved2: U32,
-  crc32c: U32,
 }
 
 pub(super) fn encode_witness(meta: [u64; 6]) -> Vec<u8> {
-  let mut wire = WitnessWire {
-    magic: WITNESS_MAGIC,
-    version: U16::new(WITNESS_VERSION),
-    reserved: U16::new(0),
+  let body = WitnessPayload {
     seq: U64::new(meta[0]),
     commit_lsn: U64::new(meta[1]),
     checkpoint_lsn: U64::new(meta[2]),
     manifest_gen: U64::new(meta[3]),
     wal_gen: U64::new(meta[4]),
     wal_len: U64::new(meta[5]),
-    reserved2: U32::new(0),
-    crc32c: U32::new(0),
   };
-  let crc = crc32c(&wire.as_bytes()[..WITNESS_CRC_COVER]);
-  wire.crc32c = U32::new(crc);
-  wire.as_bytes().to_vec()
+  let mut out = Vec::new();
+  if let Ok(bytes) = encode_frame(
+    FrameSpec::raw(WITNESS_MAGIC, WITNESS_VERSION),
+    body.as_bytes(),
+  ) {
+    out = bytes;
+  }
+  out
 }
 
 pub(super) fn decode_witness(raw: &[u8]) -> ObjResult<CatalogWitness> {
   if raw.len() != WITNESS_LEN {
     return Err(corrupt(WITNESS_LEN as u32, raw.len() as u32));
   }
-  let wire =
-    WitnessWire::ref_from_bytes(raw).map_err(|_| corrupt(WITNESS_LEN as u32, raw.len() as u32))?;
-  if wire.magic != WITNESS_MAGIC {
-    return Err(corrupt(
-      u32::from_le_bytes(WITNESS_MAGIC),
-      u32::from_le_bytes(wire.magic),
-    ));
-  }
-  if wire.version.get() != WITNESS_VERSION {
+  let frame = decode_frame(raw, Some(WITNESS_MAGIC), 0, WITNESS_PAYLOAD_LEN)
+    .map_err(|_| corrupt(u32::from(WITNESS_VERSION), 0))?;
+  if frame.hdr.format_ver != WITNESS_VERSION {
     return Err(corrupt(
       u32::from(WITNESS_VERSION),
-      u32::from(wire.version.get()),
+      u32::from(frame.hdr.format_ver),
     ));
   }
-  if wire.reserved.get() != 0 || wire.reserved2.get() != 0 {
-    return Err(corrupt(0, 1));
-  }
-  let want_crc = wire.crc32c.get();
-  let got_crc = crc32c(&raw[..WITNESS_CRC_COVER]);
-  if got_crc != want_crc {
-    return Err(corrupt(want_crc, got_crc));
-  }
+  let wire = WitnessPayload::ref_from_bytes(frame.payload)
+    .map_err(|_| corrupt(WITNESS_PAYLOAD_LEN as u32, frame.payload.len() as u32))?;
   Ok(CatalogWitness {
     seq: wire.seq.get(),
     commit_lsn: wire.commit_lsn.get(),

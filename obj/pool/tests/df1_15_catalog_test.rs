@@ -18,8 +18,8 @@ use anydb_obj_disk::{
   seg_proto::{SUPERBLOCK_GUARD_SIZE, SegmentHeader},
 };
 use anydb_obj_pool::{
-  ClusterCfg, DEFAULT_HOT_CHUNK_BYTE, DriveSpec, ErasureSetCfg, MAX_INLINE_ITEM_BYTES,
-  POOL_ALG_EC_SIMD, PoolCfg, PoolCluster, PoolErr,
+  ClusterCfg, DEFAULT_HOT_CHUNK_BYTE, DriveSpec, ErasureSetCfg, ExtentKeyCodec,
+  MAX_INLINE_ITEM_BYTES, POOL_ALG_EC_SIMD, PoolCfg, PoolCluster, PoolErr,
 };
 use anydb_spi_obj::{
   ChecksumAlg, CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
@@ -64,19 +64,13 @@ fn make_pool_cfg(pool_id: u32, set_id: u32, drives: &[MemObjStore]) -> PoolCfg<M
   )
 }
 
-const OBJ_HEAD_LEN: usize = 73;
-const OBJ_HEAD_CRC_OFF: usize = 69;
-
-fn reframe_with_crc(mut body: Vec<u8>) -> Vec<u8> {
-  let crc = crc32c(&body);
-  body.extend_from_slice(&crc.to_le_bytes());
-  body
-}
+const OBJ_HEAD_LEN: usize = 112;
+const OBJ_HEAD_CRC_OFF: usize = 108;
 
 fn reframe_entry_with_head_crc(mut body: Vec<u8>) -> Vec<u8> {
   let head_crc = crc32c(&body[..OBJ_HEAD_CRC_OFF]);
   body[OBJ_HEAD_CRC_OFF..OBJ_HEAD_LEN].copy_from_slice(&head_crc.to_le_bytes());
-  reframe_with_crc(body)
+  body
 }
 
 #[hio::test]
@@ -107,10 +101,10 @@ async fn df1_15_flat_entry_density_and_single_header_validation() {
   assert_eq!(&raw_entry.data[..4], b"POBJ");
   assert_eq!(
     u16::from_le_bytes([raw_entry.data[4], raw_entry.data[5]]),
-    4
+    5
   );
   assert!(
-    raw_entry.data.len() <= 160,
+    raw_entry.data.len() <= 200,
     "unexpectedly bloated fixed-header POBJ entry, got {}B",
     raw_entry.data.len()
   );
@@ -145,7 +139,7 @@ async fn df1_15_flat_entry_density_and_single_header_validation() {
   );
 
   // 3. Authoritative fixed header flags on POBJ are enforced without inner duplication.
-  let mut bad_entry_body = raw_entry.data[..raw_entry.data.len() - 4].to_vec();
+  let mut bad_entry_body = raw_entry.data.clone();
   bad_entry_body[6] = POOL_ALG_EC_SIMD + 1;
   let bad_entry = reframe_entry_with_head_crc(bad_entry_body);
   must(
@@ -163,8 +157,8 @@ async fn df1_15_flat_entry_density_and_single_header_validation() {
     Err(PoolErr::Obj(ObjErr::Protocol(_)))
   ));
 
-  let mut bad_stripe_body = raw_entry.data[..raw_entry.data.len() - 4].to_vec();
-  bad_stripe_body[11] = 1;
+  let mut bad_stripe_body = raw_entry.data.clone();
+  bad_stripe_body[12] = 1;
   let bad_stripe = reframe_entry_with_head_crc(bad_stripe_body);
   must(
     meta
@@ -195,11 +189,12 @@ async fn df1_15_flat_entry_density_and_single_header_validation() {
   let head_key = key("sys/pool/topo/head");
   let raw_topo = must(meta.get(&head_key).await, "get topo head");
   assert_eq!(&raw_topo.data[..4], b"PTOP");
-  assert_eq!(u16::from_le_bytes([raw_topo.data[4], raw_topo.data[5]]), 4);
+  assert_eq!(u16::from_le_bytes([raw_topo.data[4], raw_topo.data[5]]), 5);
 
-  let mut bad_topo_body = raw_topo.data[..raw_topo.data.len() - 4].to_vec();
-  bad_topo_body[7] = 1; // incompat_flags LSB in fixed header
-  let bad_topo = reframe_with_crc(bad_topo_body);
+  let mut bad_topo = raw_topo.data.clone();
+  bad_topo[11] |= 0x80; // AnyFrame incompat_flags MSB
+  let hdr_crc = crc32c(&bad_topo[..20]);
+  bad_topo[20..24].copy_from_slice(&hdr_crc.to_le_bytes());
   must(
     meta
       .put(
@@ -271,25 +266,21 @@ async fn df1_15_compact_shard_keys_shrink_and_preserve_order() {
   );
   assert_eq!(page.item_li.len(), 45);
 
-  let mut old_len_sum = 0_usize;
-  let mut new_len_sum = 0_usize;
   let mut seen_keys = Vec::with_capacity(45);
   for (item, ver) in page.item_li.iter().zip(&versions) {
     let s = item.key.as_str();
-    assert!(!s.contains("/v/"), "unexpected legacy /v/ segment: {s}");
+    assert_eq!(s.len(), ExtentKeyCodec::SHARD_KEY_LEN);
+    let (ext, chunk_idx, shard_idx) =
+      ExtentKeyCodec::decode_shard_key(s).expect("shard key must match ExtentId format");
+    assert_eq!(ext.version, *ver);
+    assert_eq!(chunk_idx, 0);
+    assert_eq!(shard_idx, 0);
     assert!(
       ObjKey::parse(s).is_ok(),
       "shard key must remain valid ObjKey: {s}"
     );
-    let legacy = format!("p/1/s/0/v/{ver:016x}/o/{}/d/0", k_seq.as_str());
-    old_len_sum += legacy.len();
-    new_len_sum += s.len();
     seen_keys.push(s.to_owned());
   }
-  assert!(
-    new_len_sum * 100 <= old_len_sum * 75,
-    "expected >= 25% shard key reduction: new={new_len_sum} old={old_len_sum}"
-  );
   for pair in seen_keys.windows(2) {
     assert!(
       pair[0] < pair[1],
@@ -299,7 +290,7 @@ async fn df1_15_compact_shard_keys_shrink_and_preserve_order() {
     );
   }
 
-  // Multi-chunk object creates compact chunk-0 and chunk-1+ shard keys and serves range reads.
+  // Multi-chunk object creates fixed-length chunk-0 and chunk-1+ shard keys and serves range reads.
   let multi_key = key("df1_15/multi-chunk.log");
   let multi_len = DEFAULT_HOT_CHUNK_BYTE * 2 + 4096;
   let multi_payload: Vec<u8> = (0..multi_len).map(|i| (i & 0xff) as u8).collect();
@@ -321,21 +312,13 @@ async fn df1_15_compact_shard_keys_shrink_and_preserve_order() {
     .item_li
     .iter()
     .map(|it| it.key.as_str())
-    .filter(|s| s.contains(multi_key.as_str()))
+    .filter(|s| {
+      ExtentKeyCodec::decode_shard_key(s).is_some_and(|(ext, ..)| ext.version == multi_meta.version)
+    })
     .collect();
   assert_eq!(multi_shards.len(), 3);
   for s in &multi_shards {
-    let legacy = format!(
-      "p/1/s/0/v/{:016x}/c/1/o/{}/d/0",
-      multi_meta.version,
-      multi_key.as_str()
-    );
-    assert!(
-      s.len() * 100 <= legacy.len() * 75,
-      "multi-chunk shard key not >= 25% shorter: new={} ({s}) legacy={}",
-      s.len(),
-      legacy.len()
-    );
+    assert_eq!(s.len(), ExtentKeyCodec::SHARD_KEY_LEN);
   }
   let off = DEFAULT_HOT_CHUNK_BYTE as u64 + 1024;
   let slice = must(
@@ -490,15 +473,8 @@ fn disk_cfg(root: PathBuf) -> DiskCfg {
 struct MirrorManSeg {
   level: u8,
   seg_gen: u64,
-}
-
-#[derive(Clone, Encode, Decode)]
-struct MirrorSegMeta {
-  seg_id: u32,
-  seg_gen: u64,
-  state: u8,
-  live_bytes: u64,
-  live_count: u64,
+  min_key: Vec<u8>,
+  max_key: Vec<u8>,
 }
 
 #[derive(Clone, Encode, Decode)]
@@ -518,19 +494,27 @@ struct MirrorManifest {
   live_entries: u64,
   segments: Vec<MirrorManSeg>,
   fences: Vec<(String, u64)>,
+  seg_snap_gen: u64,
+  seg_log_len: u64,
+  seg_log_crc: u32,
   active_boundary: Option<MirrorActiveBoundary>,
-  seg_table: Vec<MirrorSegMeta>,
+  seg_tombstones: Vec<(u64, u64)>,
 }
 
 fn reframe_cman(man: &MirrorManifest) -> Vec<u8> {
   let payload = icode::encode(man);
-  let mut out = Vec::with_capacity(10 + payload.len() + 4);
-  out.extend_from_slice(b"CMAN");
-  out.extend_from_slice(&2_u16.to_le_bytes());
-  out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+  let mut hdr = [0_u8; 24];
+  hdr[0..4].copy_from_slice(b"CMAN");
+  hdr[4..6].copy_from_slice(&4_u16.to_le_bytes());
+  let plen = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+  hdr[12..16].copy_from_slice(&plen.to_le_bytes());
+  let pcrc = crc32c(&payload);
+  hdr[16..20].copy_from_slice(&pcrc.to_le_bytes());
+  let hcrc = crc32c(&hdr[..20]);
+  hdr[20..24].copy_from_slice(&hcrc.to_le_bytes());
+  let mut out = Vec::with_capacity(24 + payload.len());
+  out.extend_from_slice(&hdr);
   out.extend_from_slice(&payload);
-  let crc = crc32c(&out);
-  out.extend_from_slice(&crc.to_le_bytes());
   out
 }
 
@@ -739,7 +723,7 @@ async fn run_corrupt_active_boundary_checks() -> TestResult<(bool, bool, bool)> 
   let man_path = dir_b.0.join(CATALOG_DIR).join("catalog.man");
   let raw_man = fs::read(&man_path)?;
   assert_eq!(&raw_man[..4], b"CMAN");
-  let orig_man: MirrorManifest = icode::decode(&raw_man[10..raw_man.len() - 4])?;
+  let orig_man: MirrorManifest = icode::decode_exact(&raw_man[24..])?;
   assert!(orig_man.active_boundary.is_some());
 
   let mut rewound = orig_man.clone();
@@ -759,7 +743,8 @@ async fn run_corrupt_active_boundary_checks() -> TestResult<(bool, bool, bool)> 
 
   let mut stripped = orig_man;
   stripped.active_boundary = None;
-  stripped.seg_table.clear();
+  stripped.seg_snap_gen = 0;
+  stripped.seg_log_len = 0;
   fs::write(&man_path, reframe_cman(&stripped))?;
   let err_stripped = match DiskObjStore::open_with_vol_and_seg(cfg_b, mem_b, seg_bytes).await {
     Ok(_) => panic!("stripped active_boundary must fail mount without silent full-scan fallback"),

@@ -4,6 +4,7 @@
 
 mod common;
 
+use anydb_obj_common::ExtentKeyCodec;
 use anydb_obj_heal::{
   BitrotHealer, HealBudget, HealBudgetCfg, HealCfg, HealDeduplicator, HealErr, WindowHealCfg,
   WindowHealReq,
@@ -282,11 +283,7 @@ async fn lr2_40_ec09_incomplete_crc_skips_dedup_and_rejects_corrupt_hlp1() {
     .await
     .unwrap();
   let generation2 = 106_u64;
-  let state_key2 = ObjKey::parse(&format!(
-    "sys/heal/stage/{generation2:016x}/obj/{}/state",
-    keys2[0].as_str()
-  ))
-  .unwrap();
+  let state_key2 = ExtentKeyCodec::encode_stage_state_key(generation2, &keys2[0]).unwrap();
   let mut req2 = WindowHealReq {
     drive_li: &drives2,
     shard_key_li: &keys2,
@@ -308,14 +305,19 @@ async fn lr2_40_ec09_incomplete_crc_skips_dedup_and_rejects_corrupt_hlp1() {
 
   let valid_raw = drives2[0].get(&state_key2).await.unwrap().data;
   assert!(valid_raw.starts_with(b"HLP1"));
-  assert!(valid_raw.len() > 8);
+  assert_eq!(u16::from_le_bytes([valid_raw[4], valid_raw[5]]), 2);
+  assert!(valid_raw.len() > 24);
 
   // Replace valid state on drive 0 with a short frame and on drive 1 with a truncated frame.
   let truncated_raw = &valid_raw[..valid_raw.len() - 5];
+  let mut bad_incompat = valid_raw.clone();
+  bad_incompat[11] |= 0x80;
+  let mut trailing_raw = valid_raw.clone();
+  trailing_raw.push(0xaa);
   drives2[0]
     .put(
       &state_key2,
-      b"HLP1\x01\x02",
+      b"HLP1\x02\x00",
       PutCond::overwrite().with_codec(CodecKind::Raw),
     )
     .await
@@ -324,6 +326,22 @@ async fn lr2_40_ec09_incomplete_crc_skips_dedup_and_rejects_corrupt_hlp1() {
     .put(
       &state_key2,
       truncated_raw,
+      PutCond::overwrite().with_codec(CodecKind::Raw),
+    )
+    .await
+    .unwrap();
+  drives2[2]
+    .put(
+      &state_key2,
+      &bad_incompat,
+      PutCond::overwrite().with_codec(CodecKind::Raw),
+    )
+    .await
+    .unwrap();
+  drives2[0]
+    .put(
+      &state_key2,
+      &trailing_raw,
       PutCond::overwrite().with_codec(CodecKind::Raw),
     )
     .await
@@ -346,11 +364,7 @@ async fn lr2_40_ec09_incomplete_crc_skips_dedup_and_rejects_corrupt_hlp1() {
     .await
     .unwrap();
   let generation3 = 107_u64;
-  let state_key3 = ObjKey::parse(&format!(
-    "sys/heal/stage/{generation3:016x}/obj/{}/state",
-    keys3[0].as_str()
-  ))
-  .unwrap();
+  let state_key3 = ExtentKeyCodec::encode_stage_state_key(generation3, &keys3[0]).unwrap();
   let mut corrupt_raw = valid_raw;
   let flip_idx = corrupt_raw.len() - 1;
   corrupt_raw[flip_idx] ^= 0xff;

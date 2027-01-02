@@ -391,7 +391,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       },
       next_chunk_idx: 0,
     };
-    let gkey = gc_intent_key(defer_grace, version, key)?;
+    let gkey = gc_intent_key(defer_grace, pool_id, set_id, version, key)?;
     let encoded = intent.encode();
     let cond = PutCond::if_absent().with_codec(CodecKind::Raw);
     match meta.put(&gkey, &encoded, cond.clone()).await {

@@ -7,13 +7,14 @@ use anydb_spi_obj::{
   ObjStreamStore, PutCond, StreamGetReq,
 };
 use anydb_spi_type::Epoch;
-use crc32c_simd::{crc32c, seal_tagged_frame, verify_tagged_frame};
+use anyframe::{FrameSpec, decode_frame, encode_frame};
 use icode::{Decode, Encode};
 
 use crate::error::{HealErr, HealResult};
 
 const SWITCH_MAGIC: [u8; 4] = *b"MSWT";
-const SWITCH_VERSION: u16 = 1;
+const SWITCH_VERSION: u16 = 2;
+const SWITCH_MAX_BYTES: usize = 1024 * 1024;
 
 #[derive(Encode, Decode)]
 struct EncodedSwitchCommit {
@@ -110,7 +111,7 @@ pub struct SwitchCommit {
 }
 
 impl SwitchCommit {
-  /// Encodes this commit record into an `icode` + CRC32C-protected binary frame.
+  /// Encodes this commit record into an `AnyFrame v1` + `icode` binary frame.
   pub fn encode(&self) -> Vec<u8> {
     let wire = EncodedSwitchCommit {
       key: self.key.as_str().to_owned(),
@@ -121,46 +122,24 @@ impl SwitchCommit {
       checksum_alg: self.checksum.alg.tag(),
       checksum_val: self.checksum.value,
     };
-    let mut out = Vec::with_capacity(64);
-    out.extend_from_slice(&SWITCH_MAGIC);
-    out.extend_from_slice(&SWITCH_VERSION.to_le_bytes());
-    out.extend_from_slice(&icode::encode(&wire));
-    out.extend_from_slice(&0_u32.to_le_bytes());
-    let _ = seal_tagged_frame(&mut out);
+    let payload = icode::encode(&wire);
+    let mut out = Vec::new();
+    if let Ok(bytes) = encode_frame(FrameSpec::raw(SWITCH_MAGIC, SWITCH_VERSION), &payload) {
+      out = bytes;
+    }
     out
   }
 
-  /// Decodes and CRC32C-verifies an `icode` binary switch commit frame.
+  /// Decodes and verifies an `AnyFrame v1` binary switch commit frame.
   pub fn decode(raw: &[u8]) -> HealResult<Self> {
-    if raw.len() < 10 {
-      return Err(HealErr::Switch(Box::from("truncated switch commit frame")));
-    }
-    let Some(body) = verify_tagged_frame(raw) else {
-      let body_end = raw.len() - 4;
-      let want_crc = u32::from_le_bytes([
-        raw[body_end],
-        raw[body_end + 1],
-        raw[body_end + 2],
-        raw[body_end + 3],
-      ]);
-      let actual_crc = crc32c(&raw[..body_end]);
+    let frame = decode_frame(raw, Some(SWITCH_MAGIC), 0, SWITCH_MAX_BYTES)
+      .map_err(|err| HealErr::Switch(format!("invalid switch commit frame: {err}").into()))?;
+    if frame.hdr.format_ver != SWITCH_VERSION {
       return Err(HealErr::Switch(
-        format!(
-          "switch commit checksum mismatch: expected {want_crc:#010x}, got {actual_crc:#010x}"
-        )
-        .into(),
-      ));
-    };
-    if body[0..4] != SWITCH_MAGIC {
-      return Err(HealErr::Switch(Box::from("invalid switch commit magic")));
-    }
-    let ver = u16::from_le_bytes([body[4], body[5]]);
-    if ver != SWITCH_VERSION {
-      return Err(HealErr::Switch(
-        format!("unsupported switch commit version {ver}").into(),
+        format!("unsupported switch commit version {}", frame.hdr.format_ver).into(),
       ));
     }
-    let wire: EncodedSwitchCommit = icode::decode(&body[6..])
+    let wire: EncodedSwitchCommit = icode::decode_exact(frame.payload)
       .map_err(|_| HealErr::Switch(Box::from("corrupt switch commit payload")))?;
     let key = ObjKey::parse(&wire.key).map_err(|e| HealErr::Switch(e.to_string().into()))?;
     let alg = ChecksumAlg::from_tag(wire.checksum_alg)

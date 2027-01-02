@@ -430,13 +430,11 @@ fn r5l5_06_rejects_unknown_obj_entry_reserved_flag_bits() -> TestRes {
 
     let entry_key = ObjKey::parse("sys/pool/obj/r5l5_06/reserved_flags")?;
     let raw_entry = meta.get(&entry_key).await?;
-    // Fixed POBJ header: flags byte at offset 15 and header CRC32C at 69..73.
-    let mut patched = raw_entry.data[..raw_entry.data.len() - 4].to_vec();
-    patched[15] |= 0x80;
-    let head_crc = crc32c(&patched[..69]);
-    patched[69..73].copy_from_slice(&head_crc.to_le_bytes());
-    let crc = crc32c(&patched);
-    patched.extend_from_slice(&crc.to_le_bytes());
+    // ObjHeadV5: flags byte at offset 16 and header CRC32C at 108..112.
+    let mut patched = raw_entry.data;
+    patched[16] |= 0x80;
+    let head_crc = crc32c(&patched[..108]);
+    patched[108..112].copy_from_slice(&head_crc.to_le_bytes());
     meta
       .put(
         &entry_key,

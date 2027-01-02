@@ -191,7 +191,7 @@ impl<D: FsExtDriver> Drop for FlushFlagGuard<'_, D> {
         let kh = KeyHash::from_bytes(key);
         let matched = state.index.get(&kh).is_some_and(|&cur| {
           cur.region_id() == expected.region_id()
-            && cur.epoch_lo() == expected.epoch_lo()
+            && cur.epoch() == expected.epoch()
             && cur.off() == expected.off()
         });
         if matched {
@@ -285,7 +285,7 @@ impl<D: FsExtDriver> RegionCache<D> {
     Ok(write_len)
   }
 
-  fn next_reclaim_target(&self) -> DiskCacheResult<(usize, u64)> {
+  pub(super) fn next_reclaim_target(&self) -> DiskCacheResult<(usize, u64)> {
     let state = self.state.borrow();
     let next_id = state
       .next_writable_region(self.align, self.cfg.reclaim_invalid_ratio_pct)
@@ -434,6 +434,20 @@ impl<D: FsExtDriver> RegionCache<D> {
       submitted: false,
       completed: false,
     };
+    let had_tail_idx = {
+      let mut state = self.state.borrow_mut();
+      let meta = &mut state.region_li[ctx.active_id];
+      let had = meta.tail_index_written;
+      meta.tail_index_written = false;
+      had
+    };
+    if had_tail_idx {
+      io::unlink_if_exists(
+        &self.driver,
+        &io::tail_index_path(&self.cfg.root, ctx.active_id),
+      )
+      .await?;
+    }
     let _permit = self
       .io_sched
       .acquire(IoClass::BACKGROUND, IoOpKind::Write, write_len)
@@ -676,6 +690,21 @@ impl<D: FsExtDriver> RegionCache<D> {
       submitted: false,
       completed: false,
     };
+
+    let had_tail_idx = {
+      let mut state = self.state.borrow_mut();
+      let meta = &mut state.region_li[ctx.active_id];
+      let had = meta.tail_index_written;
+      meta.tail_index_written = false;
+      had
+    };
+    if had_tail_idx {
+      io::unlink_if_exists(
+        &self.driver,
+        &io::tail_index_path(&self.cfg.root, ctx.active_id),
+      )
+      .await?;
+    }
 
     let _permit = self
       .io_sched

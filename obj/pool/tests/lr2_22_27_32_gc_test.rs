@@ -13,11 +13,12 @@ use std::{thread, time::Instant};
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_pool::{
-  ClusterCfg, DriveSpec, ErasureSetCfg, GcPassBudget, HealthCfg, PoolCfg, PoolCluster,
+  ClusterCfg, DriveSpec, ErasureSetCfg, ExtentId, ExtentKeyCodec, GcPassBudget, HealthCfg, PoolCfg,
+  PoolCluster,
 };
 use anydb_spi_obj::{CodecKind, DeleteCond, ListPageReq, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::{PoolId, SetId};
-use crc32c_simd::seal_tagged_frame;
+use anyframe::FrameSpec;
 use ec_stripe::EcProfile;
 use hio_exec::CoreContext;
 use icode::Encode;
@@ -29,9 +30,9 @@ type TestCluster = PoolCluster<MemObjStore, MemObjStore>;
 const GC_PREFIX: &str = "sys/pool/gc/";
 const HANDOFF_PREFIX: &str = "sys/pool/handoff/";
 const GC_MAGIC: [u8; 4] = *b"PGCI";
-const GC_VERSION: u16 = 2;
+const GC_VERSION: u16 = 3;
 const HANDOFF_MAGIC: [u8; 4] = *b"PGCH";
-const HANDOFF_VERSION: u16 = 1;
+const HANDOFF_VERSION: u16 = 2;
 
 #[derive(Clone, Copy, Encode)]
 enum TestGcOrigin {
@@ -93,18 +94,18 @@ fn poll_sync<F: Future>(fut: F) -> F::Output {
 }
 
 fn encode_frame(magic: [u8; 4], version: u16, payload: &[u8]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(6 + payload.len() + 4);
-  out.extend_from_slice(&magic);
-  out.extend_from_slice(&version.to_le_bytes());
-  out.extend_from_slice(payload);
-  out.extend_from_slice(&0_u32.to_le_bytes());
-  let _ = seal_tagged_frame(&mut out);
-  out
+  anyframe::encode_frame(FrameSpec::raw(magic, version), payload).unwrap_or_default()
 }
 
-fn gc_intent_key(defer_grace: bool, version: u64, logical: &str) -> TestResult<ObjKey> {
-  let bucket = u8::from(defer_grace);
-  k(&format!("{GC_PREFIX}{bucket}/{version:016x}/{logical}"))
+fn gc_intent_key(
+  defer_grace: bool,
+  pool_id: u32,
+  version: u64,
+  logical: &str,
+) -> TestResult<ObjKey> {
+  let obj_key = k(logical)?;
+  let ext = ExtentId::new(PoolId(pool_id), SetId(0), version, &obj_key);
+  Ok(ExtentKeyCodec::encode_gc_intent_key(defer_grace, ext)?)
 }
 
 fn handoff_key(version: u64, logical: &str) -> TestResult<ObjKey> {
@@ -120,7 +121,7 @@ fn put_intent(
   origin: TestGcOrigin,
 ) -> TestResult<ObjKey> {
   let defer_grace = matches!(origin, TestGcOrigin::Obsolete);
-  let gkey = gc_intent_key(defer_grace, version, logical)?;
+  let gkey = gc_intent_key(defer_grace, pool_id, version, logical)?;
   let intent = TestGcIntent {
     pool_id,
     set_id: 0,
@@ -213,7 +214,13 @@ fn lr2_27_multipage_generational_prune_wraparound_and_lease_reset() -> TestResul
 
   let mut intent_keys = Vec::with_capacity(200);
   for i in 0..200_usize {
-    let key = put_intent(&meta, 1, 1, &format!("obj/{i:04}"), TestGcOrigin::Obsolete)?;
+    let key = put_intent(
+      &meta,
+      1,
+      i as u64 + 1,
+      &format!("obj/{i:04}"),
+      TestGcOrigin::Obsolete,
+    )?;
     intent_keys.push(key);
   }
 
@@ -240,7 +247,13 @@ fn lr2_27_multipage_generational_prune_wraparound_and_lease_reset() -> TestResul
 
   // Re-populate to 200, position cursor at 100, then remove 50..200 to force wrap-around.
   for (i, slot) in intent_keys.iter_mut().enumerate().skip(50) {
-    let key = put_intent(&meta, 1, 1, &format!("obj/{i:04}"), TestGcOrigin::Obsolete)?;
+    let key = put_intent(
+      &meta,
+      1,
+      i as u64 + 1,
+      &format!("obj/{i:04}"),
+      TestGcOrigin::Obsolete,
+    )?;
     *slot = key;
   }
   let p1 = poll_sync(cluster.run_gc_pass_bounded_at(t0, budget_intents(50)))?;

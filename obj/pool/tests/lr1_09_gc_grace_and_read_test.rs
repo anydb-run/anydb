@@ -10,7 +10,8 @@ use std::{
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_pool::{
-  ClusterCfg, DEFAULT_HOT_CHUNK_BYTE, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster,
+  ClusterCfg, DEFAULT_HOT_CHUNK_BYTE, DriveSpec, ErasureSetCfg, ExtentKeyCodec, PoolCfg,
+  PoolCluster,
 };
 use anydb_spi_obj::{
   CodecKind, ListPageReq, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutCond, RangeSpec,
@@ -19,6 +20,7 @@ use anydb_spi_obj::{
 use anydb_spi_type::{PoolId, SetId};
 use ec_stripe::EcProfile;
 use hio::{Runtime, time::sleep};
+use ihash::hash64;
 
 type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 
@@ -60,12 +62,16 @@ async fn open_peer(
 }
 
 async fn count_drive_shards(drive: &MemObjStore, frag: &str) -> TestResult<usize> {
+  let target_hash = hash64(frag.as_bytes());
   let page = drive.list_page(&ListPageReq::prefix("", 1024)).await?;
   Ok(
     page
       .item_li
       .iter()
-      .filter(|m| m.key.as_str().contains(frag))
+      .filter(|m| {
+        ExtentKeyCodec::decode_shard_key(m.key.as_str())
+          .is_some_and(|(ext, ..)| ext.obj_hash == target_hash)
+      })
       .count(),
   )
 }

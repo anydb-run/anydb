@@ -33,8 +33,8 @@ impl CommitFaultReplica {
   }
 
   fn is_commit_slot_payload(data: &[u8]) -> bool {
-    // Compact SlotState header: bit 0 = committed, bit 1 = prepared.
-    !data.is_empty() && (data[0] & 0b11) == 0b01
+    // WRS2 SlotState header: byte 6 = flags (bit 0 = committed, bit 1 = prepared).
+    data.get(..4) == Some(b"WRS2") && data.get(6).is_some_and(|&f| (f & 0b11) == 0b01)
   }
 }
 

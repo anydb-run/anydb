@@ -5,7 +5,8 @@ use std::{cell::RefCell, rc::Rc};
 
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_pool::{
-  ClusterCfg, DriveSpec, ErasureSetCfg, MIN_PACKED_ITEM_BYTES, PoolCfg, PoolCluster, PoolErr,
+  ClusterCfg, DriveSpec, ErasureSetCfg, ExtentId, ExtentKeyCodec, MIN_PACKED_ITEM_BYTES, PoolCfg,
+  PoolCluster, PoolErr,
 };
 use anydb_spi_obj::{
   DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
@@ -13,27 +14,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use blob_pack::{CompactionPicker, CompactionPolicy, PackStat};
-use byte_b64::B64_ORD;
 use ec_stripe::EcProfile;
-
-fn push_compact_u64(out: &mut String, mut v: u64) {
-  const SMALL: &[u8; 37] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-  if v < SMALL.len() as u64 {
-    out.push(char::from(SMALL[v as usize]));
-    return;
-  }
-  let mut buf = [0_u8; 11];
-  let mut len = 0_usize;
-  while v > 0 {
-    buf[len] = B64_ORD[(v & 63) as usize];
-    v >>= 6;
-    len += 1;
-  }
-  out.push(char::from(b'a' + (len as u8 - 1)));
-  for &b in buf[..len].iter().rev() {
-    out.push(char::from(b));
-  }
-}
 
 fn compact_shard_key(
   pool_id: u32,
@@ -42,17 +23,8 @@ fn compact_shard_key(
   key: &ObjKey,
   shard: usize,
 ) -> ObjKey {
-  let mut raw = String::with_capacity(24 + key.as_str().len());
-  raw.push('p');
-  push_compact_u64(&mut raw, u64::from(pool_id));
-  push_compact_u64(&mut raw, u64::from(set_id));
-  push_compact_u64(&mut raw, version);
-  raw.push('o');
-  raw.push('/');
-  raw.push_str(key.as_str());
-  raw.push('/');
-  push_compact_u64(&mut raw, shard as u64);
-  ObjKey::parse(&raw).unwrap()
+  let ext = ExtentId::new(PoolId(pool_id), SetId(set_id), version, key);
+  ExtentKeyCodec::encode_shard_key(ext, 0, shard as u16).unwrap()
 }
 
 type RangeLog = Rc<RefCell<Vec<(String, RangeSpec)>>>;

@@ -1,5 +1,5 @@
-//! Zero-copy v3 region header (`ACRG`), aligned batch framing (`ACCB`/`ACCT`),
-//! and single-CRC32C entry framing (`ACCH`) binding `(region_id, epoch, key, val)`.
+//! Zero-copy v4 single-superblock region header (`ACRG`), separated tail index (`ACIX`),
+//! aligned batch framing (`ACCB`/`ACCT`), and single-CRC32C entry framing (`ACCH`).
 
 use core::mem::size_of;
 
@@ -9,12 +9,26 @@ use zerocopy::{
   little_endian::{U16, U32, U64},
 };
 
-/// Four-byte magic identifying a v3 region file header.
+/// Four-byte magic identifying a v4 single-superblock region file header.
 pub const REGION_MAGIC: [u8; 4] = *b"ACRG";
-/// Current region header format version.
-pub const REGION_VER: u16 = 3;
-/// Byte length of an encoded v3 region header inside dedicated sector 0 (`32` bytes).
-pub const REGION_HDR_LEN: usize = 32;
+/// Current region header format version (`ACRG` v4 unified superblock).
+pub const REGION_VER: u16 = 4;
+/// Byte length of an encoded v4 region header inside dedicated sector 0 (`96` bytes).
+pub const REGION_HDR_LEN: usize = 96;
+/// Superblock feature flag indicating bound `cluster_id`/`history_id`/`generation` fields.
+pub const REGION_FLAG_HAS_IDENTITY: u16 = 1 << 0;
+/// Superblock feature flag indicating small-item packed batch layout compatibility.
+pub const REGION_FLAG_PACK_POOL: u16 = 1 << 1;
+const REGION_KNOWN_FLAGS: u16 = REGION_FLAG_HAS_IDENTITY | REGION_FLAG_PACK_POOL;
+
+/// Four-byte magic identifying a separated region tail index (`ACIX`).
+pub const TAIL_INDEX_MAGIC: [u8; 4] = *b"ACIX";
+/// Current separated tail index format version.
+pub const TAIL_INDEX_VER: u16 = 1;
+/// Byte length of an encoded separated tail index header (`48` bytes).
+pub const TAIL_INDEX_HDR_LEN: usize = 48;
+/// Byte length of one separated tail index record (`16` bytes).
+pub const TAIL_INDEX_REC_LEN: usize = 16;
 
 /// Four-byte magic identifying a 4 KiB-aligned batch header.
 pub const BATCH_MAGIC: [u8; 4] = *b"ACCB";
@@ -49,6 +63,8 @@ const LEN22_MASK: u64 = (1_u64 << 22) - 1;
 pub(crate) const MAX_KEY_LEN: usize = LEN22_MASK as usize;
 
 const _: () = assert!(size_of::<RegionHdr>() == REGION_HDR_LEN);
+const _: () = assert!(size_of::<TailIndexHdr>() == TAIL_INDEX_HDR_LEN);
+const _: () = assert!(size_of::<TailIndexRec>() == TAIL_INDEX_REC_LEN);
 const _: () = assert!(size_of::<BatchHdr>() == BATCH_HDR_LEN);
 const _: () = assert!(size_of::<BatchTail>() == BATCH_TAIL_LEN);
 const _: () = assert!(size_of::<EntryHdr>() == ENTRY_HDR_LEN);
@@ -68,7 +84,24 @@ pub(crate) fn crc32_append(seed: u32, data: &[u8]) -> u32 {
   crc32c_append(seed, data)
 }
 
-/// Zero-copy v3 `ACRG` sector-0 superblock (`32` bytes).
+/// Optional dataset identity embedded directly in v4 `ACRG` sector 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RegionSectorIdentity {
+  pub(crate) cluster_id: [u8; 16],
+  pub(crate) history_id: [u8; 16],
+  pub(crate) generation: u64,
+}
+
+impl RegionSectorIdentity {
+  #[inline]
+  const fn is_non_zero(&self) -> bool {
+    u128::from_le_bytes(self.cluster_id) != 0
+      && u128::from_le_bytes(self.history_id) != 0
+      && self.generation != 0
+  }
+}
+
+/// Zero-copy v4 `ACRG` unified single-CRC sector-0 superblock (`96` bytes).
 #[derive(
   Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
 )]
@@ -77,19 +110,58 @@ pub struct RegionHdr {
   pub magic: [u8; 4],
   pub ver: U16,
   pub region_id: U16,
+  pub flags: U16,
+  pub incompat_flags: U16,
   pub align: U32,
   pub epoch: U64,
   pub region_byte: U64,
+  pub cluster_id: [u8; 16],
+  pub history_id: [u8; 16],
+  pub generation: U64,
+  pub reserved: [u8; 20],
   pub hdr_crc: U32,
 }
 
-/// Encodes a v3 `ACRG` region header into the leading `REGION_HDR_LEN` bytes of sector 0.
+/// Zero-copy separated tail index header (`48` bytes).
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+pub struct TailIndexHdr {
+  pub magic: [u8; 4],
+  pub ver: U16,
+  pub flags: U16,
+  pub incompat_flags: U16,
+  pub region_id: U16,
+  pub entry_cnt: U32,
+  pub epoch: U64,
+  pub write_off: U64,
+  pub last_batch_crc: U32,
+  pub entries_crc: U32,
+  pub reserved: U32,
+  pub hdr_crc: U32,
+}
+
+/// Zero-copy separated tail index entry (`16` bytes).
+#[derive(
+  Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+pub struct TailIndexRec {
+  pub key_hash: [u8; 8],
+  pub off: U32,
+  pub frame_len: U32,
+}
+
+/// Encodes a v4 unified `ACRG` region header into sector 0 with one single-pass CRC32C.
 #[must_use]
-pub fn encode_region_sector(
+pub(crate) fn encode_region_sector(
   region_id: u32,
   align: u32,
   epoch: u64,
   region_byte: u64,
+  dataset_id: Option<RegionSectorIdentity>,
+  extra_flags: u16,
   sector_dst: &mut [u8],
 ) -> bool {
   let Ok(rid) = u16::try_from(region_id) else {
@@ -98,14 +170,34 @@ pub fn encode_region_sector(
   if sector_dst.len() < REGION_HDR_LEN || epoch == 0 {
     return false;
   }
+  let mut flags = extra_flags;
+  let (cluster_id, history_id, generation) = match dataset_id {
+    Some(id) => {
+      if !id.is_non_zero() {
+        return false;
+      }
+      flags |= REGION_FLAG_HAS_IDENTITY;
+      (id.cluster_id, id.history_id, id.generation)
+    }
+    None => ([0_u8; 16], [0_u8; 16], 0),
+  };
+  if (flags & !REGION_KNOWN_FLAGS) != 0 {
+    return false;
+  }
   sector_dst.fill(0);
   let mut hdr = RegionHdr {
     magic: REGION_MAGIC,
     ver: U16::new(REGION_VER),
     region_id: U16::new(rid),
+    flags: U16::new(flags),
+    incompat_flags: U16::new(0),
     align: U32::new(align),
     epoch: U64::new(epoch),
     region_byte: U64::new(region_byte),
+    cluster_id,
+    history_id,
+    generation: U64::new(generation),
+    reserved: [0_u8; 20],
     hdr_crc: U32::new(0),
   };
   let crc = crc32(&hdr.as_bytes()[..REGION_HDR_LEN - 4]);
@@ -114,24 +206,44 @@ pub fn encode_region_sector(
   true
 }
 
-/// Decodes and validates sector-0 `RegionHdr` against expected region geometry in O(1).
+/// Decodes and validates sector-0 v4 `RegionHdr` and trailing zero-padding in O(1).
 #[must_use]
-pub fn decode_region_sector(
+pub(crate) fn decode_region_sector(
   sector: &[u8],
   expected_region_id: u32,
   expected_align: u32,
   expected_region_byte: u64,
 ) -> Option<RegionHdr> {
   let raw = sector.get(..REGION_HDR_LEN)?;
+  if !sector[REGION_HDR_LEN..].iter().all(|&b| b == 0) {
+    return None;
+  }
   let hdr = RegionHdr::ref_from_bytes(raw).ok()?;
   if hdr.magic != REGION_MAGIC
     || hdr.ver.get() != REGION_VER
+    || hdr.incompat_flags.get() != 0
+    || (hdr.flags.get() & !REGION_KNOWN_FLAGS) != 0
     || u32::from(hdr.region_id.get()) != expected_region_id
     || hdr.align.get() != expected_align
     || hdr.epoch.get() == 0
     || hdr.region_byte.get() != expected_region_byte
+    || hdr.reserved != [0_u8; 20]
     || crc32(&raw[..REGION_HDR_LEN - 4]) != hdr.hdr_crc.get()
   {
+    return None;
+  }
+  let has_identity = (hdr.flags.get() & REGION_FLAG_HAS_IDENTITY) != 0;
+  let id_ok = if has_identity {
+    RegionSectorIdentity {
+      cluster_id: hdr.cluster_id,
+      history_id: hdr.history_id,
+      generation: hdr.generation.get(),
+    }
+    .is_non_zero()
+  } else {
+    hdr.cluster_id == [0_u8; 16] && hdr.history_id == [0_u8; 16] && hdr.generation.get() == 0
+  };
+  if !id_ok {
     return None;
   }
   Some(*hdr)

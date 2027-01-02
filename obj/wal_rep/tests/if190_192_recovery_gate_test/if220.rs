@@ -4,6 +4,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_obj_wal_rep::{INLINE_META_MAX, ReplicaProbe, WriteVer, probe_replica};
 use anydb_spi_obj::{DeleteCond, ListPageReq, ObjErr, ObjKey, ObjResult, ObjStore, PutCond};
 use anydb_spi_type::Epoch;
+use crc32c_simd::crc32c;
 
 use super::common::{AsyncGate, HookReplica, WriterHooks, cancel_on_gate_entered, make_writer};
 
@@ -144,15 +145,19 @@ async fn bad_slot_and_missing_or_inconsistent_payload_never_look_empty() {
   let mkey = ObjKey::parse(&format!("m/{KEY}")).unwrap();
   let mut slot = store.get(&mkey).await.unwrap().data;
 
-  // Change only the unary ETag in the compact slot, keeping the actual CRC valid.
-  const ETAG_OFFSET: usize = 1 + 5 * size_of::<u64>();
+  // Change only the unary ETag in the WRS2 slot entry, updating entry_crc32c so CRC remains valid.
+  const ETAG_OFFSET: usize = 16 + 5 * size_of::<u64>();
   slot[ETAG_OFFSET] ^= 1;
+  let new_entry_crc = crc32c(&slot[16..16 + 76]);
+  slot[16 + 76..16 + 80].copy_from_slice(&new_entry_crc.to_le_bytes());
   store.put(&mkey, &slot, PutCond::overwrite()).await.unwrap();
   assert!(matches!(
     inspect(store, &key, None).await,
     Err(ObjErr::Protocol(_))
   ));
   slot[ETAG_OFFSET] ^= 1;
+  let restored_entry_crc = crc32c(&slot[16..16 + 76]);
+  slot[16 + 76..16 + 80].copy_from_slice(&restored_entry_crc.to_le_bytes());
   store.put(&mkey, &slot, PutCond::overwrite()).await.unwrap();
   let mut bad = ext_data.clone();
   bad[0] ^= 1;
@@ -174,7 +179,15 @@ async fn bad_slot_and_missing_or_inconsistent_payload_never_look_empty() {
     inspect(store, &key, None).await.unwrap(),
     ReplicaProbe::Unresolved
   );
-  store.put(&mkey, &[0], PutCond::overwrite()).await.unwrap();
+  let mut empty_wrs2 = [0_u8; 16];
+  empty_wrs2[0..4].copy_from_slice(b"WRS2");
+  empty_wrs2[4..6].copy_from_slice(&2_u16.to_le_bytes());
+  let empty_crc = crc32c(&empty_wrs2[..12]);
+  empty_wrs2[12..16].copy_from_slice(&empty_crc.to_le_bytes());
+  store
+    .put(&mkey, &empty_wrs2, PutCond::overwrite())
+    .await
+    .unwrap();
   assert_eq!(
     inspect(store, &key, None).await.unwrap(),
     ReplicaProbe::Unresolved
@@ -197,6 +210,8 @@ async fn bad_slot_and_missing_or_inconsistent_payload_never_look_empty() {
   let inline_mkey = ObjKey::parse("m/sys/node/pool_layout_inline").unwrap();
   let mut inline_slot = store.get(&inline_mkey).await.unwrap().data;
   inline_slot[ETAG_OFFSET] ^= 1;
+  let new_inline_crc = crc32c(&inline_slot[16..16 + 76]);
+  inline_slot[16 + 76..16 + 80].copy_from_slice(&new_inline_crc.to_le_bytes());
   store
     .put(&inline_mkey, &inline_slot, PutCond::overwrite())
     .await
@@ -206,6 +221,8 @@ async fn bad_slot_and_missing_or_inconsistent_payload_never_look_empty() {
     Err(ObjErr::Protocol(_))
   ));
   inline_slot[ETAG_OFFSET] ^= 1;
+  let restored_inline_crc = crc32c(&inline_slot[16..16 + 76]);
+  inline_slot[16 + 76..16 + 80].copy_from_slice(&restored_inline_crc.to_le_bytes());
   let last = inline_slot.len() - 1;
   inline_slot[last] ^= 1;
   store

@@ -16,10 +16,7 @@ use zerocopy::{
 
 use crate::{
   HioFile as File,
-  catalog::{
-    SegLifecycleState, SegMetaEntry,
-    format::{decode_frame, encode_frame, map_cat_io},
-  },
+  catalog::{SegLifecycleState, SegMetaEntry, format::map_cat_io},
   cfg::SyncPolicy,
 };
 
@@ -27,7 +24,8 @@ const SEG_SNAP_PREFIX: &str = "seg_table.snap.";
 const SEG_LOG_PREFIX: &str = "seg_table.log.";
 
 const SEG_SNAP_MAGIC: [u8; 4] = *b"SEGS";
-const SEG_SNAP_VERSION: u16 = 1;
+const SEG_SNAP_VERSION: u16 = 2;
+const SEG_SNAP_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 const SEG_SNAP_REC_LEN: usize = size_of::<SegSnapRecWire>();
 const SEG_LOG_REC_LEN: usize = size_of::<SegLogRecWire>();
@@ -204,7 +202,23 @@ pub(crate) async fn load_seg_table(
         ObjErr::Io(Box::new(io))
       }
     })?;
-  let payload = decode_frame(&snap_raw, SEG_SNAP_MAGIC, SEG_SNAP_VERSION)?;
+  let frame = anyframe::decode_frame(&snap_raw, Some(SEG_SNAP_MAGIC), 0, SEG_SNAP_MAX_BYTES)
+    .map_err(|err| match err {
+      anyframe::Error::UnknownIncompatFlags(flags) => {
+        ObjErr::Protocol(format!("unsupported SEGS incompat_flags={flags:#x}").into())
+      }
+      _ => ObjErr::Corrupt {
+        expected: u32::from(SEG_SNAP_VERSION),
+        actual: 0,
+      },
+    })?;
+  if frame.hdr.format_ver != SEG_SNAP_VERSION {
+    return Err(ObjErr::Corrupt {
+      expected: u32::from(SEG_SNAP_VERSION),
+      actual: u32::from(frame.hdr.format_ver),
+    });
+  }
+  let payload = frame.payload;
   if !payload.len().is_multiple_of(SEG_SNAP_REC_LEN) {
     return Err(ObjErr::Corrupt {
       expected: SEG_SNAP_REC_LEN as u32,
@@ -304,7 +318,11 @@ pub(crate) async fn write_seg_snapshot(
   for entry in entries {
     payload.extend_from_slice(encode_rec(entry).as_bytes());
   }
-  let encoded = encode_frame(SEG_SNAP_MAGIC, SEG_SNAP_VERSION, &payload)?;
+  let encoded = anyframe::encode_frame(
+    anyframe::FrameSpec::raw(SEG_SNAP_MAGIC, SEG_SNAP_VERSION),
+    &payload,
+  )
+  .map_err(|err| ObjErr::Backend(format!("encode SEGS failed: {err}").into()))?;
   let dst_path = catalog_dir.join(seg_snap_name(new_gen));
   let tmp_name = seg_snap_tmp_name(new_gen);
   let driver = crate::current_driver_obj()?;

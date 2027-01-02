@@ -5,7 +5,7 @@ use core::error::Error;
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use anydb_mock_obj::MemObjStore;
-use anydb_obj_wal_rep::{INLINE_META_MAX, ReplicaNode, WalGcCfg, WalRepStore};
+use anydb_obj_wal_rep::{INLINE_META_MAX, ReplicaNode, WalGcCfg, WalRepStore, wire::SlotState};
 use anydb_spi_obj::{
   ChecksumAlg, CodecKind, DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
   ObjResult, ObjStore, PutCond, RangeSpec, StreamClass,
@@ -101,17 +101,18 @@ async fn run_compact_slot_and_flags() -> TestResult<Vec<(u64, u64)>> {
     assert_eq!(head_meta.high_entropy_hint, high_entropy);
     assert_eq!(head_meta.checksum.alg, alg);
 
-    // Inline small payload sits directly in m/{key}: 1B header + <= 53B entry + payload.
+    // Inline small payload sits directly in m/{key}: 16B WRS2 header + 80B entry + payload.
     let mkey = ObjKey::parse(&format!("m/{}", key.as_str()))?;
     let raw_meta = backing[0].head(&mkey).await?;
-    assert!(
-      raw_meta.size_byte <= 54 + payload.len() as u64,
-      "single inline committed slot must stay <= {}B, got {}B",
-      54 + payload.len(),
+    assert_eq!(
+      raw_meta.size_byte,
+      96 + payload.len() as u64,
+      "single inline committed WRS2 slot must be exactly {}B, got {}B",
+      96 + payload.len(),
       raw_meta.size_byte
     );
 
-    // External (> INLINE_META_MAX) StateEntry fits inside 1B slot header + <= 53B wire entry = <= 54B.
+    // External (> INLINE_META_MAX) StateEntry fits inside 16B WRS2 header + 80B aligned entry = 96B.
     let ext_payload = vec![0x33_u8; INLINE_META_MAX + 1];
     let ext_meta = wal.put(&key, &ext_payload, cond).await?;
     assert_eq!(ext_meta.codec, codec);
@@ -119,9 +120,9 @@ async fn run_compact_slot_and_flags() -> TestResult<Vec<(u64, u64)>> {
     assert_eq!(ext_meta.high_entropy_hint, high_entropy);
     assert_eq!(ext_meta.checksum.alg, alg);
     let ext_slot_meta = backing[0].head(&mkey).await?;
-    assert!(
-      ext_slot_meta.size_byte <= 54,
-      "single external committed slot must stay <= 54B (1B header + <= 53B entry), got {}B",
+    assert_eq!(
+      ext_slot_meta.size_byte, 96,
+      "single external committed WRS2 slot must be 96B (16B hdr + 80B entry), got {}B",
       ext_slot_meta.size_byte
     );
 
@@ -129,9 +130,9 @@ async fn run_compact_slot_and_flags() -> TestResult<Vec<(u64, u64)>> {
     assert!(wal.delete(&key, DeleteCond::any()).await?);
     assert!(matches!(wal.head(&key).await, Err(ObjErr::NotFound)));
     let tomb_meta = backing[0].head(&mkey).await?;
-    assert!(
-      tomb_meta.size_byte <= 54,
-      "tombstone slot must stay <= 54B, got {}B",
+    assert_eq!(
+      tomb_meta.size_byte, 96,
+      "tombstone WRS2 slot must be 96B, got {}B",
       tomb_meta.size_byte
     );
     slot_sizes.push((ext_slot_meta.size_byte, tomb_meta.size_byte));
@@ -248,15 +249,73 @@ async fn df1_19_state_entry_is_at_most_53_bytes_and_preserves_flags() {
   };
   assert_eq!(slot_sizes.len(), 4);
   for (idx, (live_bytes, tomb_bytes)) in slot_sizes.into_iter().enumerate() {
-    assert!(
-      live_bytes > 0 && live_bytes <= 54,
-      "case {idx} live slot must stay in 1..=54B, got {live_bytes}B"
+    assert_eq!(
+      live_bytes, 96,
+      "case {idx} WRS2 live slot must be 96B, got {live_bytes}B"
     );
-    assert!(
-      tomb_bytes > 0 && tomb_bytes <= 54,
-      "case {idx} tombstone slot must stay in 1..=54B, got {tomb_bytes}B"
+    assert_eq!(
+      tomb_bytes, 96,
+      "case {idx} WRS2 tombstone slot must be 96B, got {tomb_bytes}B"
     );
   }
+}
+
+#[hio::test]
+async fn df1_19_wrs2_rejects_legacy_53b_and_corruption() {
+  let backing = [
+    RecordingReplica::default(),
+    RecordingReplica::default(),
+    RecordingReplica::default(),
+  ];
+  let nodes = backing
+    .iter()
+    .enumerate()
+    .map(|(i, store)| ReplicaNode::new(format!("r{i}"), store.clone()))
+    .collect::<Vec<_>>();
+  let wal = WalRepStore::with_writer_id(nodes, 9).unwrap();
+  let key = ObjKey::parse("df1_19/wrs2-neg").unwrap();
+  wal
+    .put(&key, b"wrs2-check", PutCond::if_absent())
+    .await
+    .unwrap();
+  let mkey = ObjKey::parse("m/df1_19/wrs2-neg").unwrap();
+  let raw = backing[0].inner.get(&mkey).await.unwrap().data;
+  assert_eq!(&raw[..4], b"WRS2");
+  assert_eq!(u16::from_le_bytes([raw[4], raw[5]]), 2);
+
+  // Legacy 54B (1B + 53B) slot must fail cleanly without fallback.
+  assert!(SlotState::decode(&[0x01; 54]).is_err());
+
+  // Header CRC flip, entry CRC flip, unknown incompat_flags, and trailing byte must reject.
+  let mut bad_hdr = raw.clone();
+  bad_hdr[8] ^= 0x01;
+  assert!(matches!(
+    SlotState::decode(&bad_hdr),
+    Err(ObjErr::Corrupt { .. })
+  ));
+
+  let mut bad_entry = raw.clone();
+  bad_entry[20] ^= 0x80;
+  assert!(matches!(
+    SlotState::decode(&bad_entry),
+    Err(ObjErr::Corrupt { .. })
+  ));
+
+  let mut bad_incompat = raw.clone();
+  bad_incompat[8] = 0x01;
+  let hdr_crc = crc32c_simd::crc32c(&bad_incompat[..12]);
+  bad_incompat[12..16].copy_from_slice(&hdr_crc.to_le_bytes());
+  assert!(matches!(
+    SlotState::decode(&bad_incompat),
+    Err(ObjErr::Protocol(_))
+  ));
+
+  let mut trailing = raw;
+  trailing.push(0x42);
+  assert!(matches!(
+    SlotState::decode(&trailing),
+    Err(ObjErr::Corrupt { .. })
+  ));
 }
 
 #[hio::test]

@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 anydb_obj_common = { path = "../common", version = "0.1.0" }
 anydb_spi_obj.workspace = true
+anyframe = { version = "0.1.0", path = "../../alg/codec/anyframe" }
 bounded_dedup.workspace = true
 ec_stripe.workspace = true
 crc32c_simd.workspace = true
