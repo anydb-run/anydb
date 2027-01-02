@@ -42,10 +42,14 @@ jobs:
         run: |
           bun test \
             ./tool/cargoPathCheck.test.js \
+            ./tool/extScan.test.js \
             ./tool/fastGate.test.js \
+            ./tool/generateLintConfig.test.js \
             ./tool/init.test.js \
             ./tool/new.test.js \
             ./tool/preCommit.test.js \
+            ./tool/primitivesCheck.test.js \
+            ./tool/readme.test.js \
             ./tool/sharedCheck.test.js \
             ./tool/topoCheck.test.js \
             ./tool/lib/sync.test.js

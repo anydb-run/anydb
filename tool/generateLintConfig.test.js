@@ -260,3 +260,58 @@ test('renderClippyToml and replaceLintsInCargoToml produce valid TOML and preser
   expect(parsedCargo.profile.release.lto).toBe('fat')
   expect(parsedCargo.workspace.lints.clippy.dbg_macro).toBe('deny')
 })
+
+test('pending_clippy_toml_deltas merges workspace pending exceptions into child packages and validates metadata', async () => {
+  makeMiniRepo()
+  const spec = JSON.parse(
+    readFileSync(join(tempDir, 'conf/lints.json'), 'utf8')
+  )
+  spec.clippy.pending_clippy_toml_deltas = {
+    'alg/hash': {
+      exempt_methods: ['std::time::Instant::now'],
+      threshold_overrides: { 'too-many-arguments-threshold': 7 },
+      reason: 'workspace baseline pending cleanup',
+      todo: 'CG1_11'
+    },
+    'alg/hash/ihash': {
+      exempt_types: ['std::sync::atomic::AtomicUsize'],
+      reason: 'package atomic pending cleanup',
+      todo: 'CG1_12'
+    }
+  }
+  write('conf/lints.json', JSON.stringify(spec, null, 2) + '\n')
+
+  await writeLintConfig(tempDir)
+  const checkOk = await checkLintConfig(tempDir)
+  expect(checkOk.ok).toBe(true)
+  expect(checkOk.pending_clippy_toml_deltas).toEqual([
+    'alg/hash',
+    'alg/hash/ihash'
+  ])
+
+  const ihashToml = Bun.TOML.parse(
+    readFileSync(join(tempDir, 'alg/hash/ihash/clippy.toml'), 'utf8')
+  )
+  const methodPaths = ihashToml['disallowed-methods'].map((x) => x.path)
+  const typePaths = ihashToml['disallowed-types'].map((x) =>
+    typeof x === 'string' ? x : x.path
+  )
+  // Inherited workspace Instant::now exemption + permanent RandomState + package AtomicUsize.
+  expect(methodPaths).not.toContain('std::time::Instant::now')
+  expect(methodPaths).toContain('std::thread::Builder::spawn')
+  expect(typePaths).not.toContain('std::hash::RandomState')
+  expect(typePaths).not.toContain('std::sync::atomic::AtomicUsize')
+  expect(typePaths).toContain('std::sync::Arc')
+  expect(ihashToml['too-many-arguments-threshold']).toBe(7)
+
+  spec.clippy.pending_clippy_toml_deltas['alg/hash'].todo = ''
+  spec.clippy.pending_clippy_toml_deltas['alg/hash'].threshold_overrides = {
+    'unknown-threshold': 99
+  }
+  write('conf/lints.json', JSON.stringify(spec, null, 2) + '\n')
+  const bad = await checkLintConfig(tempDir)
+  expect(bad.ok).toBe(false)
+  const kinds = new Set(bad.violations.map((v) => v.kind))
+  expect(kinds.has('invalid_pending_delta')).toBe(true)
+  expect(kinds.has('invalid_threshold_override')).toBe(true)
+})

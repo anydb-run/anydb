@@ -16,6 +16,8 @@
 6. 校验和与单调时钟：校验和统一使用 crc32c_simd（禁止 crc32fast）；业务层禁止直接调用 coarsetime、std::time::Instant 或 SystemTime::now() 绕过运行时单调时钟域
 7. 注释与测试目录：代码注释统一使用英文，禁止在 src/ 内联编写 #[cfg(test)]，测试统一置于独立 tests/ 目录
 8. 工作树流程：并行开发统一通过根仓 ./tool/dev/wt.js 在 /tmp/wt/anydb/<lane> 目录推进（禁止使用已禁用的 jcode run 或 /tmp/worktree/），合入前须通过 fastGate 门禁
+9. 测试流程覆盖声明：明确否定并覆盖外部软链接 ./sh/ai_test.md 中关于在 src/ 编写内联 #[cfg(test)]、运行 ./sh/clippy.sh 与运行 ./sh/cov 的条款；AnyDB 全部测试统一置于独立 tests/ 目录，本地仅运行零 cargo 静态门禁（fastGate.js 与 topoCheck.js），编译、clippy 与测试统一交由远端验证机执行
+10. 转写规范覆盖声明：明确否定并覆盖外部软链接 ./sh/skill/transpile.md 中关于 aok::Void、./sh/new.sh、../sh/clippy.sh、compio、中文注释与 #[ctor::ctor(unsafe)] 的条款；AnyDB 统一使用 crate Result 与 thiserror（禁止 aok::Void）、统一使用 ./new.js 创建 crate（禁止 ./sh/new.sh）、统一使用 hio（禁止 compio）、注释统一使用英文、测试日志初始化统一使用 #[ctor::ctor]（禁止 #[ctor::ctor(unsafe)]）
 
 ## 通用协作规范
 

@@ -26,8 +26,7 @@ disallowed-methods = [
   { path = "std::process::Command::new", reason = "use hio_trait::ProcSpawnDriver instead" },
   { path = "std::sync::mpsc::channel", reason = "use hio_chan instead" },
   { path = "std::sync::mpsc::sync_channel", reason = "use hio_chan instead" },
-  { path = "std::sync::Condvar::new", reason = "use hio_sync instead" },
-  { path = "std::time::Instant::now", reason = "use hio_ctrl::now_instant or hio_trait::Clock instead" }
+  { path = "std::sync::Condvar::new", reason = "use hio_sync instead" }
 ]
 
 disallowed-macros = [

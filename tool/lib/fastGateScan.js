@@ -1,6 +1,7 @@
 // Diff-line, Cargo topology, and zero-dep test-quality scanners for anydb/tool/fastGate.js.
 import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import cargoPathCheck from './cargoPathCheck.js'
 import {
   ICODE_DEFAULT_RE,
@@ -22,6 +23,118 @@ import topoCheck from '../topoCheck.js'
 
 const MULTILINE_STD_COLLECTIONS_RE =
   /\bstd::collections::\{[\s\S]*?\b(?:HashMap|HashSet)\b[\s\S]*?\}/g
+const PRIMITIVES_SCOPE_CARGO_RE = /^(alg|hio|spi)(\/|$)/
+
+const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+export const isPrimitivesRegistryOrScopeCargoChange = (entry) => {
+  const rel = String(entry?.path ?? '').replaceAll('\\', '/')
+  if (rel === 'conf/primitives.json') return true
+  return (
+    (entry?.status === 'A' || entry?.status === 'D') &&
+    basename(rel) === 'Cargo.toml' &&
+    PRIMITIVES_SCOPE_CARGO_RE.test(rel)
+  )
+}
+
+// Dynamically load anydb/tool/primitivesCheck.js so minimal fixtures without it skip cleanly.
+export const loadAnydbPrimitivesCheck = async (anydbDir) => {
+  const modPath = join(resolve(anydbDir), 'tool/primitivesCheck.js')
+  if (!existsSync(modPath)) return null
+  const mod = await import(pathToFileURL(modPath).href)
+  if (typeof mod?.checkPrimitives !== 'function') return null
+  return mod
+}
+
+export const loadPrimitivesRegistrySafe = (anydbDir, primMod, opt = {}) => {
+  const rel = 'conf/primitives.json'
+  if (opt.deletedSet?.has(rel)) return { ok: true, data: null }
+  if (opt.staged && typeof opt.readFileText === 'function') {
+    const raw = opt.readFileText(rel)
+    if (raw === null) return { ok: true, data: null }
+    try {
+      return { ok: true, data: JSON.parse(raw) }
+    } catch (err) {
+      return {
+        ok: false,
+        violation: {
+          kind: 'primitives_missing_or_invalid_json',
+          file: rel,
+          detail: `${rel}: JSON 解析失败: ${err?.message ?? String(err)}`
+        }
+      }
+    }
+  }
+  const targetPath = join(resolve(anydbDir), rel)
+  if (!existsSync(targetPath)) return { ok: true, data: null }
+  try {
+    return { ok: true, data: primMod.loadPrimitivesRegistry(anydbDir).data }
+  } catch (err) {
+    return {
+      ok: false,
+      violation: {
+        kind: 'primitives_missing_or_invalid_json',
+        file: rel,
+        detail: `${rel}: ${err?.message ?? String(err)}`
+      }
+    }
+  }
+}
+
+export const filterNewForbiddenCrateDeps = (hits, rel, cargoText, opt = {}) => {
+  if (!Array.isArray(hits) || hits.length === 0) return []
+  if (opt.entryStatus === 'A' || opt.mode === 'files') return hits
+  if (
+    typeof opt.readBaseFileText === 'function' &&
+    typeof opt.scanForbiddenCrateDeps === 'function'
+  ) {
+    const baseText = opt.readBaseFileText(rel)
+    if (typeof baseText === 'string') {
+      const baseHits = opt.scanForbiddenCrateDeps(
+        rel,
+        baseText,
+        opt.primitivesData
+      )
+      const baseKeys = new Set(
+        baseHits.map(
+          (h) => `${h.section ?? ''}|${h.alias ?? ''}|${h.crate ?? ''}`
+        )
+      )
+      return hits.filter(
+        (h) =>
+          !baseKeys.has(`${h.section ?? ''}|${h.alias ?? ''}|${h.crate ?? ''}`)
+      )
+    }
+  }
+  if (opt.addedLinesSet && opt.addedLinesSet.size > 0) {
+    const lines = String(cargoText ?? '').split(/\r?\n/)
+    const addedText = [...opt.addedLinesSet]
+      .map((ln) => lines[ln - 1] ?? '')
+      .join('\n')
+    return hits.filter((h) => {
+      for (const token of [h.alias, h.crate]) {
+        if (!token) continue
+        const rx = new RegExp(
+          `(?:^|[^A-Za-z0-9_-])${escapeRegExp(token)}(?:$|[^A-Za-z0-9_-])`
+        )
+        if (rx.test(addedText)) return true
+      }
+      return false
+    })
+  }
+  return []
+}
+
+export const runPrimitivesRegistryCheck = (anydbDir, primMod) => {
+  if (!primMod) return []
+  const res = primMod.checkPrimitives(anydbDir)
+  if (res.ok) return []
+  return (res.violations ?? []).map((v) => ({
+    kind: `primitives_${v.kind}`,
+    file: v.path || 'conf/primitives.json',
+    detail: v.detail
+  }))
+}
 
 const gitExec = (cwd, args) => {
   const res = Bun.spawnSync(
@@ -483,6 +596,7 @@ export {
   checkAddedTestsViaAudit,
   checkCargoTopology,
   collectGitChanges,
+  gitExec,
   parseNameStatusZ,
   parseUnifiedAddedLines,
   readRepoFileText,

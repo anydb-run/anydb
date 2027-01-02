@@ -24,7 +24,8 @@ const LINE_METRIC_KEYS = [...SWALLOW_METRIC_KEYS, 'expect_attr']
 const TEST_QUALITY_METRIC_KEYS = [
   'no_assert',
   'change_detectors',
-  'ungated_prod_test_seam'
+  'ungated_prod_test_seam',
+  'dup_test_clusters'
 ]
 const RATCHET_METRIC_KEYS = [...LINE_METRIC_KEYS, ...TEST_QUALITY_METRIC_KEYS]
 const MAYBE_PATTERN_RE =

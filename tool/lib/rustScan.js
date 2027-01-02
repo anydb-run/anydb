@@ -51,7 +51,7 @@ const GENERIC_HELPER_SKIP = new Set(
 )
 const RESULT_RET_RE = /\b(?:[A-Za-z0-9_]*(?:Result|Res)|Void|Outcome)\b/
 const ASSERT_EQ_HEAD_RE =
-  /^(?:assert_eq|assert_ne|debug_assert_eq|debug_assert_ne)\s*!\s*\(([\s\S]+)\)$/
+  /^(?:assert_eq|debug_assert_eq)\s*!\s*\(([\s\S]+)\)$/
 const ASSERT_BOOL_HEAD_RE = /^(?:assert|debug_assert)\s*!\s*\(([\s\S]+)\)$/
 const TRUE_TAUTOLOGY_RE = /^assert!\s*\(\s*true\s*(?:,[\s\S]*)?\)$/
 const UPPER_CONST_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Z][A-Z0-9_]{1,}$/
@@ -557,12 +557,23 @@ const extractRustFunctions = (rawText) => {
 
 const extractCallRefs = (body) => {
   const refs = new Set()
-  const callRe = /\b([a-z_][a-z0-9_]*)\s*(?:::\s*<[^>]*>)?\s*\(/g
+  const callRe = /\b([a-z_][a-z0-9_]*)\s*(::\s*<|\()/g
   let m
   while ((m = callRe.exec(body)) !== null) {
+    let pos = m.index + m[0].length
+    if (m[2].endsWith('<')) {
+      let genDepth = 1
+      while (pos < body.length && genDepth > 0) {
+        if (body[pos] === '<') genDepth++
+        else if (body[pos] === '>') genDepth--
+        pos++
+      }
+      while (pos < body.length && /\s/.test(body[pos])) pos++
+      if (body[pos] !== '(') continue
+      pos++
+    }
     refs.add(m[1])
     let depth = 1
-    let pos = m.index + m[0].length
     const argStart = pos
     while (pos < body.length && depth > 0) {
       if (body[pos] === '(') depth++

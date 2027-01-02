@@ -74,7 +74,17 @@ export const renderClippyToml = (spec, delta = null) => {
   )
 
   const headerLines = (delta?.comment ?? DEFAULT_HEADER).map((ln) => `# ${ln}`)
-  const thresholdLines = Object.entries(base.thresholds ?? {}).map(
+  const baseThresholds = base.thresholds ?? {}
+  for (const k of Object.keys(delta?.threshold_overrides ?? {})) {
+    if (!Object.hasOwn(baseThresholds, k)) {
+      throw new Error(`未知 threshold_overrides 键名: ${k}`)
+    }
+  }
+  const thresholds = {
+    ...baseThresholds,
+    ...(delta?.threshold_overrides ?? {})
+  }
+  const thresholdLines = Object.entries(thresholds).map(
     ([k, v]) => `${k} = ${formatTomlValue(v)}`
   )
 
@@ -196,10 +206,104 @@ const loadInputs = async (base = DEFAULT_ROOT) => {
   return { root, spec, workspaces: ['.', ...modules] }
 }
 
+const mergeClippyDeltas = (...deltas) => {
+  const active = deltas.filter(Boolean)
+  if (active.length === 0) return null
+  const merged = {}
+  const exemptTypes = new Set()
+  const exemptTypeGroups = new Set()
+  const exemptMethods = new Set()
+  const exemptMacros = new Set()
+  const thresholdOverrides = {}
+  let comment = null
+  for (const d of active) {
+    if (Array.isArray(d.comment) && d.comment.length > 0) comment = d.comment
+    for (const x of d.exempt_types ?? []) exemptTypes.add(x)
+    for (const x of d.exempt_type_groups ?? []) exemptTypeGroups.add(x)
+    for (const x of d.exempt_methods ?? []) exemptMethods.add(x)
+    for (const x of d.exempt_macros ?? []) exemptMacros.add(x)
+    for (const [k, v] of Object.entries(d.threshold_overrides ?? {})) {
+      if (thresholdOverrides[k] === undefined) thresholdOverrides[k] = v
+      else if (
+        typeof v === 'number' &&
+        typeof thresholdOverrides[k] === 'number'
+      ) {
+        thresholdOverrides[k] = Math.max(thresholdOverrides[k], v)
+      } else {
+        thresholdOverrides[k] = v
+      }
+    }
+  }
+  if (comment) merged.comment = comment
+  if (exemptTypes.size > 0) merged.exempt_types = [...exemptTypes]
+  if (exemptTypeGroups.size > 0)
+    merged.exempt_type_groups = [...exemptTypeGroups]
+  if (exemptMethods.size > 0) merged.exempt_methods = [...exemptMethods]
+  if (exemptMacros.size > 0) merged.exempt_macros = [...exemptMacros]
+  if (Object.keys(thresholdOverrides).length > 0) {
+    merged.threshold_overrides = thresholdOverrides
+  }
+  return merged
+}
+
+const findOwnerWorkspaceDir = (dir, workspaces) => {
+  let best = ''
+  for (const wsDir of workspaces) {
+    if (wsDir === '.') continue
+    if (dir === wsDir || dir.startsWith(`${wsDir}/`)) {
+      if (wsDir.length > best.length) best = wsDir
+    }
+  }
+  return best || (workspaces.includes('.') ? '.' : null)
+}
+
+const buildExpectedClippyMap = (spec, workspaces) => {
+  const wsSet = new Set(workspaces)
+  const pkgDeltas = spec.clippy?.package_deltas ?? {}
+  const pendingClippyDeltas = spec.clippy?.pending_clippy_toml_deltas ?? {}
+  const allTargets = new Set([
+    ...workspaces,
+    ...Object.keys(pkgDeltas),
+    ...Object.keys(pendingClippyDeltas)
+  ])
+  const map = new Map()
+  for (const dir of allTargets) {
+    const isWs = wsSet.has(dir)
+    const ownerWs = isWs ? null : findOwnerWorkspaceDir(dir, workspaces)
+    const merged = isWs
+      ? mergeClippyDeltas(pendingClippyDeltas[dir])
+      : mergeClippyDeltas(
+          ownerWs ? pendingClippyDeltas[ownerWs] : null,
+          pkgDeltas[dir],
+          pendingClippyDeltas[dir]
+        )
+    try {
+      map.set(targetClippyRel(dir), renderClippyToml(spec, merged))
+    } catch {
+      // Invalid delta fields are already reported by validateDeltaRefs.
+    }
+  }
+  return map
+}
+
 const validateDeltaRefs = (root, spec, workspaces) => {
   const wsSet = new Set(workspaces)
+  const baseThresholds = spec.clippy?.base?.thresholds ?? {}
   const errors = []
-  for (const pkgDir of Object.keys(spec.clippy?.package_deltas ?? {})) {
+  const validateClippyDeltaFields = (prefix, dir, delta) => {
+    for (const k of Object.keys(delta?.threshold_overrides ?? {})) {
+      if (!Object.hasOwn(baseThresholds, k)) {
+        errors.push({
+          kind: 'invalid_threshold_override',
+          path: dir,
+          detail: `${prefix}[${dir}] 引用了未知阈值键 ${k}`
+        })
+      }
+    }
+  }
+  for (const [pkgDir, delta] of Object.entries(
+    spec.clippy?.package_deltas ?? {}
+  )) {
     if (wsSet.has(pkgDir)) {
       errors.push({
         kind: 'invalid_package_delta',
@@ -214,6 +318,33 @@ const validateDeltaRefs = (root, spec, workspaces) => {
         detail: `clippy.package_deltas[${pkgDir}] 缺少 Cargo.toml`
       })
     }
+    validateClippyDeltaFields('clippy.package_deltas', pkgDir, delta)
+  }
+  for (const [dir, delta] of Object.entries(
+    spec.clippy?.pending_clippy_toml_deltas ?? {}
+  )) {
+    if (!existsSync(join(root, dir, 'Cargo.toml'))) {
+      errors.push({
+        kind: 'dead_delta_link',
+        path: dir,
+        detail: `clippy.pending_clippy_toml_deltas[${dir}] 缺少 Cargo.toml`
+      })
+    }
+    if (typeof delta?.reason !== 'string' || !delta.reason.trim()) {
+      errors.push({
+        kind: 'invalid_pending_delta',
+        path: dir,
+        detail: `clippy.pending_clippy_toml_deltas[${dir}] 缺少 reason 说明`
+      })
+    }
+    if (typeof delta?.todo !== 'string' || !delta.todo.trim()) {
+      errors.push({
+        kind: 'invalid_pending_delta',
+        path: dir,
+        detail: `clippy.pending_clippy_toml_deltas[${dir}] 缺少 todo 跟踪标识`
+      })
+    }
+    validateClippyDeltaFields('clippy.pending_clippy_toml_deltas', dir, delta)
   }
   for (const wsDir of Object.keys(
     spec.workspace_lints?.workspace_deltas ?? {}
@@ -261,18 +392,10 @@ export const checkLintConfig = async (base = DEFAULT_ROOT) => {
   const { root, spec, workspaces } = await loadInputs(base)
   const violations = validateDeltaRefs(root, spec, workspaces)
   const pkgDeltas = spec.clippy?.package_deltas ?? {}
+  const pendingClippyDeltas = spec.clippy?.pending_clippy_toml_deltas ?? {}
   const standalones = spec.workspace_lints?.standalone_workspaces ?? {}
 
-  const expectedClippyMap = new Map()
-  for (const wsDir of workspaces) {
-    expectedClippyMap.set(targetClippyRel(wsDir), renderClippyToml(spec, null))
-  }
-  for (const [pkgDir, delta] of Object.entries(pkgDeltas)) {
-    expectedClippyMap.set(
-      targetClippyRel(pkgDir),
-      renderClippyToml(spec, delta)
-    )
-  }
+  const expectedClippyMap = buildExpectedClippyMap(spec, workspaces)
 
   for (const [rel, expectedText] of expectedClippyMap.entries()) {
     const abs = join(root, rel)
@@ -364,6 +487,7 @@ export const checkLintConfig = async (base = DEFAULT_ROOT) => {
     standalone_checked: Object.keys(standalones).length,
     unregistered_clippy_toml: unregisteredClippy,
     pending_deltas: Object.keys(spec.clippy?.pending_deltas ?? {}),
+    pending_clippy_toml_deltas: Object.keys(pendingClippyDeltas),
     deferred_lints: Object.keys(spec.workspace_lints?.deferred_lints ?? {}),
     violations
   }
@@ -378,16 +502,7 @@ export const writeLintConfig = async (base = DEFAULT_ROOT) => {
   const pkgDeltas = spec.clippy?.package_deltas ?? {}
   const standalones = spec.workspace_lints?.standalone_workspaces ?? {}
 
-  const expectedClippyMap = new Map()
-  for (const wsDir of workspaces) {
-    expectedClippyMap.set(targetClippyRel(wsDir), renderClippyToml(spec, null))
-  }
-  for (const [pkgDir, delta] of Object.entries(pkgDeltas)) {
-    expectedClippyMap.set(
-      targetClippyRel(pkgDir),
-      renderClippyToml(spec, delta)
-    )
-  }
+  const expectedClippyMap = buildExpectedClippyMap(spec, workspaces)
 
   const written = []
   const removed = []

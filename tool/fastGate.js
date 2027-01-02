@@ -6,9 +6,15 @@ import {
   checkAddedTestsViaAudit,
   checkCargoTopology,
   collectGitChanges,
+  filterNewForbiddenCrateDeps,
+  gitExec,
+  isPrimitivesRegistryOrScopeCargoChange,
+  loadAnydbPrimitivesCheck,
+  loadPrimitivesRegistrySafe,
   parseNameStatusZ,
   parseUnifiedAddedLines,
   readRepoFileText,
+  runPrimitivesRegistryCheck,
   scanDiffRsLines
 } from './lib/fastGateScan.js'
 import {
@@ -33,7 +39,6 @@ import {
 } from './lib/rustScan.js'
 
 const DEFAULT_ANYDB = resolve(import.meta.dirname, '..')
-const MICRO_CRATE_MAX_LINES = 100
 
 const runFullBaselineGate = async (anydbDir, ratchetPath, opt = {}) => {
   const violations = []
@@ -164,10 +169,47 @@ const runFastGate = async (opt = {}) => {
   const changedRels = []
   const changedTestRels = []
   const orphanTouchedRels = []
+  const deletedSet = new Set(
+    changed
+      .filter((e) => e.status === 'D')
+      .map((e) => e.path.replaceAll('\\', '/'))
+  )
   const fileCache = new Map()
   let hasCargoOrModuleChange = false
   let hasLintConfigChange = false
   let sharedLibTouched = false
+  let shouldCheckPrimitives = false
+
+  const primMod = await loadAnydbPrimitivesCheck(anydbDir)
+  let primitivesData = null
+  if (primMod) {
+    const regRes = loadPrimitivesRegistrySafe(anydbDir, primMod, {
+      staged: Boolean(opt.staged),
+      deletedSet,
+      readFileText: (r) => readRepoFileText(anydbDir, r, opt.staged)
+    })
+    if (!regRes.ok && regRes.violation) {
+      violations.push(regRes.violation)
+    } else {
+      primitivesData = regRes.data
+    }
+  }
+
+  let cachedMergeBase = null
+  const readBaseFileText = (relPath) => {
+    if (mode === 'files') return null
+    if (opt.staged) {
+      const res = gitExec(anydbDir, ['show', `HEAD:${relPath}`])
+      return res.code === 0 ? res.stdout : null
+    }
+    if (cachedMergeBase === null) {
+      const mb = gitExec(anydbDir, ['merge-base', opt.diff, 'HEAD'])
+      cachedMergeBase =
+        mb.code === 0 && mb.stdout.trim() ? mb.stdout.trim() : opt.diff
+    }
+    const res = gitExec(anydbDir, ['show', `${cachedMergeBase}:${relPath}`])
+    return res.code === 0 ? res.stdout : null
+  }
 
   for (const entry of changed) {
     const rel = entry.path.replaceAll('\\', '/')
@@ -184,6 +226,9 @@ const runFastGate = async (opt = {}) => {
     }
     if (basename(rel) === 'clippy.toml' || rel === 'conf/lints.json') {
       hasLintConfigChange = true
+    }
+    if (isPrimitivesRegistryOrScopeCargoChange(entry)) {
+      shouldCheckPrimitives = true
     }
     if (
       (entry.status === 'A' || entry.status === 'D') &&
@@ -213,24 +258,69 @@ const runFastGate = async (opt = {}) => {
     }
 
     if (
-      entry.status === 'A' &&
       basename(rel) === 'Cargo.toml' &&
-      !isWorkerdUpstream(rel)
+      !(isWorkerdUpstream(rel) && !isWorkerdAdapterRel(rel))
     ) {
-      const srcDir = join(resolve(anydbDir, rel, '..'), 'src')
-      if (existsSync(srcDir)) {
-        let totalSrcLines = 0
-        for (const fp of walkFiles(srcDir, (_, n) => n.endsWith('.rs'))) {
-          totalSrcLines += countFileLines(readFileSync(fp, 'utf8'))
-        }
-        if (totalSrcLines < MICRO_CRATE_MAX_LINES) {
-          warnings.push({
+      if (
+        entry.status === 'A' &&
+        !isWorkerdUpstream(rel) &&
+        primMod &&
+        primitivesData
+      ) {
+        const adm = primMod.checkMicroCrateAdmission(
+          anydbDir,
+          rel,
+          primitivesData
+        )
+        if (!adm.ok) {
+          violations.push({
             kind: 'micro_crate_admission',
             file: rel,
-            detail: `${rel}: 新建微型 crate 准入提醒 (src 共 ${totalSrcLines} 行 < ${MICRO_CRATE_MAX_LINES} 行)`
+            detail: adm.detail
+          })
+        }
+        for (const w of adm.warnings ?? []) {
+          warnings.push({
+            kind: w.kind || 'micro_crate_admission',
+            file: w.file || rel,
+            detail: w.detail
           })
         }
       }
+
+      if (primMod && primitivesData) {
+        const cargoText = readRepoFileText(anydbDir, rel, opt.staged)
+        if (cargoText !== null) {
+          const depHits = primMod.scanForbiddenCrateDeps(
+            rel,
+            cargoText,
+            primitivesData
+          )
+          const newDepHits = filterNewForbiddenCrateDeps(
+            depHits,
+            rel,
+            cargoText,
+            {
+              entryStatus: entry.status,
+              mode,
+              addedLinesSet: addedLinesByFile.get(rel),
+              primitivesData,
+              scanForbiddenCrateDeps: primMod.scanForbiddenCrateDeps,
+              readBaseFileText
+            }
+          )
+          for (const hit of newDepHits) {
+            violations.push({
+              kind: hit.kind || 'forbidden_crate_dep',
+              file: hit.file || rel,
+              section: hit.section,
+              crate: hit.crate,
+              detail: hit.detail
+            })
+          }
+        }
+      }
+      continue
     }
 
     if (!rel.endsWith('.rs')) continue
@@ -241,13 +331,35 @@ const runFastGate = async (opt = {}) => {
     fileCache.set(rel, rawText)
     if (isTestRel(rel)) changedTestRels.push(rel)
 
-    const scanRes = scanDiffRsLines(rel, rawText, addedLinesByFile.get(rel), {
+    const addedSet = addedLinesByFile.get(rel)
+    const scanRes = scanDiffRsLines(rel, rawText, addedSet, {
       ratchet,
       nearLimitMin: ratchet?.thresholds?.near_limit_min ?? 750,
       maxLines: ratchet?.thresholds?.max_lines ?? 800
     })
     violations.push(...scanRes.violations)
     warnings.push(...scanRes.warnings)
+
+    if (primMod && primitivesData) {
+      const reimplHits = primMod.scanForbiddenReimplementations(
+        rel,
+        rawText,
+        addedSet,
+        primitivesData
+      )
+      for (const hit of reimplHits) {
+        warnings.push({
+          kind: hit.kind || 'forbidden_reimplementation',
+          file: hit.file || rel,
+          line: hit.line,
+          detail: hit.detail
+        })
+      }
+    }
+  }
+
+  if (shouldCheckPrimitives && primMod) {
+    violations.push(...runPrimitivesRegistryCheck(anydbDir, primMod))
   }
 
   if (sharedLibTouched) {
@@ -315,7 +427,7 @@ const runFastGate = async (opt = {}) => {
   const seenKey = new Set()
   const deduped = []
   for (const v of violations) {
-    const key = `${v.kind}|${v.file ?? ''}|${v.line ?? ''}|${v.workspace ?? ''}|${v.metric ?? ''}`
+    const key = `${v.kind}|${v.file ?? ''}|${v.line ?? ''}|${v.workspace ?? ''}|${v.metric ?? ''}|${v.section ?? ''}|${v.crate ?? ''}`
     if (seenKey.has(key)) continue
     seenKey.add(key)
     deduped.push(v)

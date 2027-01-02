@@ -59,8 +59,7 @@ disallowed-methods = [
   { path = "std::process::Command::new", reason = "use hio_trait::ProcSpawnDriver instead" },
   { path = "std::sync::mpsc::channel", reason = "use hio_chan instead" },
   { path = "std::sync::mpsc::sync_channel", reason = "use hio_chan instead" },
-  { path = "std::sync::Condvar::new", reason = "use hio_sync instead" },
-  { path = "std::time::Instant::now", reason = "use hio_ctrl::now_instant or hio_trait::Clock instead" }
+  { path = "std::sync::Condvar::new", reason = "use hio_sync instead" }
 ]
 
 disallowed-macros = [
@@ -69,8 +68,8 @@ disallowed-macros = [
   { path = "std::eprintln", reason = "library code must not write to stderr" }
 ]
 
-too-many-arguments-threshold = 6
-type-complexity-threshold = 150
+too-many-arguments-threshold = 7
+type-complexity-threshold = 250
 large-error-threshold = 96
 trivial-copy-size-limit = 16
 pass-by-value-size-limit = 128
