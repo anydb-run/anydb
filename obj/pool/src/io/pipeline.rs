@@ -95,7 +95,10 @@ impl ShardSlab {
           return &[];
         }
         let end = start.saturating_add(*shard_len).min(buf.len());
-        buf.get(start..end).unwrap_or(&[])
+        let Some(slice) = buf.get(start..end) else {
+          return &[];
+        };
+        slice
       }
       Self::Split(shards) => shards.get(idx).map_or(&[], Vec::as_slice),
     }

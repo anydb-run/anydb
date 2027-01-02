@@ -152,7 +152,7 @@ const fn lcm_u32_checked(a: u32, b: u32) -> Option<u32> {
 #[must_use]
 pub const fn adaptive_lrc_stripe_align(profile: EcProfile, local_group_cnt: u8) -> u32 {
   let base = profile.stripe_byte;
-  if local_group_cnt <= 1 {
+  if local_group_cnt == 0 {
     return base;
   }
   let group_align = (local_group_cnt as u32) * 16;

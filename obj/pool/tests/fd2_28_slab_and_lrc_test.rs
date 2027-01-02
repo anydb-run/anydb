@@ -244,6 +244,13 @@ fn fd2_28_lrc_layout_hint_and_adaptive_stripe_align_invariants() -> TestResult {
   assert_eq!(hint_lrc.global_parity_cnt, 2);
   assert!(hint_lrc.is_valid());
 
+  // `local_group_cnt == 1` must also enforce 16-byte alignment when `stripe_byte % 16 != 0`.
+  let p31 = EcProfile::new(3, 1, 72)?;
+  assert_eq!(adaptive_lrc_stripe_align(p31, 1), 144);
+  let hint_g1 = LrcLayoutHint::from_profile(p31, 1, 1);
+  assert_eq!(hint_g1.stripe_align_byte, 144);
+  assert!(hint_g1.is_valid());
+
   // Invalid `LrcLayoutHint` boundary rejections.
   assert!(
     !LrcLayoutHint {

@@ -65,10 +65,13 @@ fn encode_raw_frame(magic: [u8; 4], version: u16, incompat_flags: u16, payload: 
 }
 
 fn frame_crc_u32_le(raw: &[u8], off: usize, fallback: u32) -> u32 {
-  raw
-    .get(off..off + 4)
-    .and_then(|s| <[u8; 4]>::try_from(s).ok())
-    .map_or(fallback, u32::from_le_bytes)
+  if let Some(end) = off.checked_add(4)
+    && let Some(slice) = raw.get(off..end)
+    && let Ok(bytes) = <[u8; 4]>::try_from(slice)
+  {
+    return u32::from_le_bytes(bytes);
+  }
+  fallback
 }
 
 fn decode_raw_frame(
