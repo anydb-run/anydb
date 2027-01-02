@@ -696,7 +696,7 @@
       "src_files": 3,
       "src_lines": 591,
       "is_micro_crate": false,
-      "prod_callers_count": 7,
+      "prod_callers_count": 8,
       "dev_callers_count": 0,
       "forbidden_alternatives": []
     },
@@ -2070,7 +2070,7 @@
       "src_files": 36,
       "src_lines": 7376,
       "is_micro_crate": false,
-      "prod_callers_count": 110,
+      "prod_callers_count": 111,
       "dev_callers_count": 2,
       "forbidden_alternatives": [
         "std::collections::HashMap",
@@ -4042,7 +4042,7 @@
       "src_files": 24,
       "src_lines": 4360,
       "is_micro_crate": false,
-      "prod_callers_count": 11,
+      "prod_callers_count": 10,
       "dev_callers_count": 43,
       "forbidden_alternatives": [
         "compio",
@@ -4341,7 +4341,7 @@
       "src_files": 49,
       "src_lines": 14717,
       "is_micro_crate": false,
-      "prod_callers_count": 71,
+      "prod_callers_count": 72,
       "dev_callers_count": 18,
       "forbidden_alternatives": []
     },
@@ -4755,7 +4755,7 @@
       "src_files": 33,
       "src_lines": 8695,
       "is_micro_crate": false,
-      "prod_callers_count": 66,
+      "prod_callers_count": 67,
       "dev_callers_count": 10,
       "forbidden_alternatives": []
     },
@@ -4979,7 +4979,7 @@
       "src_files": 16,
       "src_lines": 4153,
       "is_micro_crate": false,
-      "prod_callers_count": 7,
+      "prod_callers_count": 8,
       "dev_callers_count": 13,
       "forbidden_alternatives": []
     },
@@ -5076,7 +5076,7 @@
       "src_files": 28,
       "src_lines": 6081,
       "is_micro_crate": false,
-      "prod_callers_count": 7,
+      "prod_callers_count": 8,
       "dev_callers_count": 12,
       "forbidden_alternatives": []
     },
@@ -5313,7 +5313,7 @@
       "src_files": 74,
       "src_lines": 19305,
       "is_micro_crate": false,
-      "prod_callers_count": 7,
+      "prod_callers_count": 8,
       "dev_callers_count": 10,
       "forbidden_alternatives": []
     },
@@ -5757,7 +5757,7 @@
       "src_files": 9,
       "src_lines": 2109,
       "is_micro_crate": false,
-      "prod_callers_count": 21,
+      "prod_callers_count": 22,
       "dev_callers_count": 5,
       "forbidden_alternatives": []
     },
@@ -5794,7 +5794,7 @@
       "src_files": 10,
       "src_lines": 2168,
       "is_micro_crate": false,
-      "prod_callers_count": 14,
+      "prod_callers_count": 15,
       "dev_callers_count": 1,
       "forbidden_alternatives": []
     },
