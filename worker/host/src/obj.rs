@@ -678,16 +678,19 @@ pub(crate) async fn list_pages_raw<S: ObjStore>(
           seen.insert(group_box.clone());
           delimited_prefix_li.push(group_box);
         }
+        last_rel_opt
+          .get_or_insert_with(String::new)
+          .replace_range(.., stripped);
       } else if at_limit {
         stopped = true;
         truncated = true;
         break;
       } else {
+        last_rel_opt
+          .get_or_insert_with(String::new)
+          .replace_range(.., stripped);
         raw_meta_li.push(meta);
       }
-      last_rel_opt
-        .get_or_insert_with(String::new)
-        .replace_range(.., stripped);
     }
     if stopped || !page.truncated {
       break;

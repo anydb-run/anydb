@@ -630,10 +630,10 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
     data: &[u8],
     opt: ObjPutExOpt,
   ) -> WorkerResult<Option<ObjRichMeta>> {
+    let fields = PutSidecarFields::from_put_ex(&opt);
     let Some((obj_key, cond)) = self.prepare_put_ex(key, opt.cond, opt.only_if).await? else {
       return Ok(None);
     };
-    let fields = PutSidecarFields::from_put_ex(&opt);
     let res = self
       .put_with_fields_rc(&obj_key, cond, data, fields)
       .await?;
@@ -646,10 +646,10 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
     opt: ObjPutExOpt,
     src: &mut CS,
   ) -> WorkerResult<Option<ObjRichMeta>> {
+    let fields = PutSidecarFields::from_put_ex(&opt);
     let Some((obj_key, cond)) = self.prepare_put_ex(key, opt.cond, opt.only_if).await? else {
       return Ok(None);
     };
-    let fields = PutSidecarFields::from_put_ex(&opt);
     let src_slot = Rc::new(RefCell::new(Some(src)));
     let res = self
       .put_stream_with_fields_rc(&obj_key, cond, fields, || {
