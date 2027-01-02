@@ -403,3 +403,73 @@ test('CG1_04: verify --no-cargo checks workspace members without spawning cargo 
   })
   expect([0, 1]).toContain(reexportRun.exitCode)
 })
+
+test('CG1_04: tomlPackages handles ./ exclude, directory prefix exclude, and path-referenced excluded crates', async () => {
+  await rm(resolve(root, RS), { recursive: true, force: true })
+  put(HIO, '[workspace]\nmembers=["kernel/buf"]')
+
+  // Case 1: ./ prefix in exclude excludes ./excluded_app even when members=["*"]
+  put(
+    '.',
+    '[workspace]\nmembers=["*"]\nexclude=["./excluded_app","hio"]'
+  )
+  put('app', pkg('app') + '[dependencies]\nhio_buf = "1"\n')
+  put('excluded_app', pkg('excluded_app') + '[dependencies]\nhio_buf = "1"\n')
+  const res1 = await verify(root, { noCargo: true })
+  expect(res1).toEqual([
+    [
+      JSON.stringify([
+        'hio_buf',
+        HIO + '/kernel/buf',
+        'excluded_app/Cargo.toml',
+        'dependencies',
+        'hio_buf',
+        false
+      ]),
+      1
+    ]
+  ])
+
+  // Case 2: directory prefix sub/ excludes nested members under sub/
+  await rm(resolve(root, 'excluded_app'), { recursive: true, force: true })
+  put('.', '[workspace]\nmembers=["app","sub/*"]\nexclude=["sub/","hio"]')
+  put('sub/orphan', pkg('sub_orphan') + '[dependencies]\nhio_buf = "1"\n')
+  const res2 = await verify(root, { noCargo: true })
+  expect(res2).toEqual([
+    [
+      JSON.stringify([
+        'hio_buf',
+        HIO + '/kernel/buf',
+        'sub/orphan/Cargo.toml',
+        'dependencies',
+        'hio_buf',
+        false
+      ]),
+      1
+    ]
+  ])
+
+  // Case 3: workspace member path-depends on an excluded crate -> must NOT pull excluded crate into workspace
+  await rm(resolve(root, 'sub'), { recursive: true, force: true })
+  put('.', '[workspace]\nmembers=["app"]\nexclude=["orphan_dep","hio"]')
+  put(
+    'app',
+    pkg('app') +
+      '[dependencies]\nhio_buf = "1"\norphan_dep = { path = "../orphan_dep" }\n'
+  )
+  put('orphan_dep', pkg('orphan_dep') + '[dependencies]\nhio_buf = "1"\n')
+  const res3 = await verify(root, { noCargo: true })
+  expect(res3).toEqual([
+    [
+      JSON.stringify([
+        'hio_buf',
+        HIO + '/kernel/buf',
+        'orphan_dep/Cargo.toml',
+        'dependencies',
+        'hio_buf',
+        false
+      ]),
+      1
+    ]
+  ])
+})

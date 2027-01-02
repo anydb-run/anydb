@@ -1,10 +1,17 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import checkPrimitives, {
   checkMicroCrateAdmission,
   loadPrimitivesRegistry,
+  scanForbiddenCrateDeps,
   scanForbiddenReimplementations
 } from './primitivesCheck.js'
 
@@ -31,13 +38,32 @@ const makeRegistry = (entries, overrides = {}) => ({
       id: 'crc32c',
       canonical_crate: 'anydb_alg_base',
       canonical_path: 'alg/base',
+      canonical_paths: ['alg/base', 'alg/codec/crc32c_simd'],
       canonical_entry: 'anydb_alg_base::crc32c',
       forbidden_fn_patterns: ['fn crc32c('],
       forbidden_crate_deps: ['crc32fast']
+    },
+    {
+      id: 'varint',
+      canonical_crate: 'anydb_alg_base',
+      canonical_path: 'alg/base',
+      canonical_paths: ['alg/base'],
+      canonical_entry: 'anydb_alg_base::varint',
+      forbidden_fn_patterns: ['fn encode_var_u64('],
+      forbidden_crate_deps: ['unsigned-varint']
+    },
+    {
+      id: 'byte_cursor_and_prefix',
+      canonical_crate: 'anydb_alg_base',
+      canonical_path: 'alg/base',
+      canonical_paths: ['alg/base'],
+      canonical_entry: 'anydb_alg_base::byte_cursor',
+      forbidden_fn_patterns: ['fn read_u64_le('],
+      forbidden_crate_deps: ['percent-encoding']
     }
   ],
   summary: {
-    repo_total_crates: 2,
+    repo_total_crates: 3,
     scope_total_crates: 2,
     by_domain: { alg: 1, hio: 1, spi: 0 },
     micro_crates_in_scope: 1
@@ -93,6 +119,8 @@ beforeEach(() => {
     'alg/base/src/lib.rs',
     Array.from({ length: 305 }, (_, i) => `pub fn f${i}() {}`).join('\n') + '\n'
   )
+  write('alg/codec/crc32c_simd/Cargo.toml', '[package]\nname = "crc32c_simd"\n')
+  write('alg/codec/crc32c_simd/src/lib.rs', 'pub fn x() {}\n')
   write(
     'hio/core/Cargo.toml',
     '[package]\nname = "hio_core"\n[dependencies]\nanydb_alg_base = { path = "../../alg/base" }\n'
@@ -109,7 +137,37 @@ beforeEach(() => {
     'hio/core/src/m2.rs',
     Array.from({ length: 100 }, (_, i) => `pub fn c${i}() {}`).join('\n') + '\n'
   )
-  write('conf/primitives.json', JSON.stringify(makeRegistry(makeValidEntries())))
+  const entries = makeValidEntries()
+  entries['alg/codec/crc32c_simd'] = {
+    crate: 'crc32c_simd',
+    path: 'alg/codec/crc32c_simd',
+    domain: 'alg',
+    kind: 'library',
+    description: 'crc32c wrapper',
+    capabilities: ['crc32c'],
+    canonical_entry: 'anydb_alg_base::crc32c',
+    public_exports: ['crc32c'],
+    features: [],
+    src_files: 1,
+    src_lines: 1,
+    is_micro_crate: true,
+    prod_callers_count: 0,
+    dev_callers_count: 0,
+    forbidden_alternatives: []
+  }
+  write(
+    'conf/primitives.json',
+    JSON.stringify(
+      makeRegistry(entries, {
+        summary: {
+          repo_total_crates: 3,
+          scope_total_crates: 3,
+          by_domain: { alg: 2, hio: 1, spi: 0 },
+          micro_crates_in_scope: 2
+        }
+      })
+    )
+  )
 })
 
 afterEach(() => {
@@ -125,7 +183,7 @@ test('live conf/primitives.json passes checkPrimitives with zero dead links or o
   expect(res.micro_crates_in_scope).toBe(31)
 })
 
-test('detects dead links, orphan crates, feature drift, and dead forbidden canonical_path', () => {
+test('detects dead links, orphan crates, feature drift, and dead forbidden canonical_paths', () => {
   expect(checkPrimitives(tempDir).ok).toBe(true)
 
   // Orphan crate in spi/
@@ -139,7 +197,7 @@ test('detects dead links, orphan crates, feature drift, and dead forbidden canon
     )
   ).toBe(true)
 
-  // Dead link and bad forbidden_reimplementations canonical_path
+  // Dead link and dead entry in canonical_paths array
   const entries = makeValidEntries()
   entries['alg/ghost'] = { ...entries['alg/base'], path: 'alg/ghost' }
   entries['hio/core'].features = ['unexpected']
@@ -151,7 +209,8 @@ test('detects dead links, orphan crates, feature drift, and dead forbidden canon
           {
             id: 'dead',
             canonical_crate: 'missing',
-            canonical_path: 'alg/missing',
+            canonical_path: 'alg/base',
+            canonical_paths: ['alg/base', 'alg/missing_sub'],
             canonical_entry: 'missing',
             forbidden_fn_patterns: ['fn nope('],
             forbidden_crate_deps: []
@@ -166,45 +225,184 @@ test('detects dead links, orphan crates, feature drift, and dead forbidden canon
   expect(errRes.violations.some((v) => v.kind === 'features_mismatch')).toBe(
     true
   )
-  expect(errRes.violations.some((v) => v.kind === 'dead_forbidden_path')).toBe(
-    true
-  )
+  expect(
+    errRes.violations.some(
+      (v) => v.kind === 'dead_forbidden_path' && v.path === 'alg/missing_sub'
+    )
+  ).toBe(true)
 })
 
-test('checkMicroCrateAdmission and scanForbiddenReimplementations enforce CG1_24 policies', () => {
+test('scanForbiddenReimplementations detects multiline, spaced, and generic signatures while ignoring tests/examples/benches', () => {
   const reg = loadPrimitivesRegistry(tempDir).data
-  write('alg/tiny/Cargo.toml', '[package]\nname = "tiny"\n')
-  write('alg/tiny/src/lib.rs', 'pub fn x() {}\n')
-
-  const tinyCheck = checkMicroCrateAdmission(tempDir, 'alg/tiny/Cargo.toml', reg)
-  expect(tinyCheck.ok).toBe(false)
-  expect(tinyCheck.totalSrcLines).toBe(1)
-
-  const baseCheck = checkMicroCrateAdmission(tempDir, 'alg/base/Cargo.toml', reg)
-  expect(baseCheck.ok).toBe(true)
-
   const rsText = [
     '// fn crc32c(ignored: &[u8]) {}',
-    'pub fn crc32c(data: &[u8]) -> u32 { 0 }',
-    'const S: &str = "fn crc32c("; '
+    'pub fn crc32c (data: &[u8]) -> u32 { 0 }',
+    'pub fn crc32c',
+    '  (data: &[u8]) -> u32 { 1 }',
+    "pub fn read_u64_le<'a>(buf: &'a [u8]) -> u64 { 0 }",
+    'pub fn encode_var_u64<const N: usize>(v: u64, out: &mut [u8; N]) -> usize { 0 }',
+    'trait SkipDecl { fn crc32c(data: &[u8]) -> u32; }'
   ].join('\n')
+
   const hits = scanForbiddenReimplementations(
     'kv/lsm/src/crc.rs',
     rsText,
-    new Set([1, 2, 3]),
+    new Set([1, 2, 3, 4, 5, 6, 7]),
     reg
   )
-  expect(hits).toHaveLength(1)
-  expect(hits[0].line).toBe(2)
-  expect(hits[0].ruleId).toBe('crc32c')
+  expect(hits.map((h) => [h.line, h.ruleId])).toEqual([
+    [2, 'crc32c'],
+    [3, 'crc32c'],
+    [5, 'byte_cursor_and_prefix'],
+    [6, 'varint']
+  ])
 
-  // Canonical crate itself is exempt.
+  // Production src/i18n/mod.rs is scanned, while tests/, examples/, benches/, src/tests/ are skipped.
   expect(
     scanForbiddenReimplementations(
-      'alg/base/src/crc32c.rs',
-      rsText,
-      new Set([1, 2, 3]),
+      'alg/text/mcut/src/i18n/mod.rs',
+      'fn crc32c(d: &[u8]) -> u32 { 0 }\n',
+      new Set([1]),
+      reg
+    )
+  ).toHaveLength(1)
+
+  for (const exemptPath of [
+    'kv/lsm/tests/crc_test.rs',
+    'kv/lsm/examples/demo.rs',
+    'kv/lsm/benches/bench.rs',
+    'kv/lsm/src/tests/unit.rs',
+    'alg/base/src/crc32c.rs'
+  ]) {
+    expect(
+      scanForbiddenReimplementations(exemptPath, rsText, new Set([1, 2, 3, 4, 5, 6]), reg)
+    ).toEqual([])
+  }
+
+  // alg/codec/crc32c_simd is exempt for crc32c, while still checked for unrelated rules.
+  expect(
+    scanForbiddenReimplementations(
+      'alg/codec/crc32c_simd/src/lib.rs',
+      'pub fn crc32c(data: &[u8]) -> u32 { 0 }\n',
+      new Set([1]),
       reg
     )
   ).toEqual([])
+})
+
+test('live repo thin wrappers and multi-canonical crates produce zero false positives', () => {
+  const liveReg = loadPrimitivesRegistry(LIVE_ROOT).data
+  const zeroFalsePositivePaths = [
+    'spi/obj/src/checksum.rs',
+    'alg/net/aws_sigv4/src/uri.rs',
+    'net/src/cancel.rs',
+    'alg/codec/icode/src/varint.rs',
+    'alg/codec/icode/src/pack/str/mod.rs',
+    'alg/codec/pg_bytea/src/lib.rs',
+    'alg/codec/pg_temporal_wire/src/types.rs',
+    'alg/codec/byte_b64/src/lib.rs',
+    'alg/net/mapped_cidr/src/lib.rs',
+    'alg/struct/ext_sort/src/codec.rs',
+    'alg/struct/ptr_mph/src/codec.rs',
+    'alg/codec/chunk_aead/src/secret.rs',
+    'proto/s3/gateway/src/auth.rs',
+    'type/core/expr/src/eval/text/basic.rs'
+  ]
+  for (const rel of zeroFalsePositivePaths) {
+    const content = readFileSync(join(LIVE_ROOT, rel), 'utf8')
+    expect(
+      scanForbiddenReimplementations(rel, content, null, liveReg)
+    ).toEqual([])
+  }
+})
+
+test('scanForbiddenCrateDeps blocks banned production and target deps while allowing dev-dependencies and canonical crates', () => {
+  const liveReg = loadPrimitivesRegistry(LIVE_ROOT).data
+  const badToml = [
+    '[package]',
+    'name = "bad_crate"',
+    '[dependencies]',
+    'crc = { package = "crc32fast", version = "1" }',
+    'tokio = "1"',
+    '[target."cfg(unix)".dependencies]',
+    'hex = "0.4"',
+    '[dev-dependencies]',
+    'base64 = "0.22"',
+    'chrono = "0.4"'
+  ].join('\n')
+
+  const hits = scanForbiddenCrateDeps('kv/bad/Cargo.toml', badToml, liveReg)
+  expect(hits.map((h) => [h.section, h.crate])).toEqual([
+    ['dependencies', 'crc32fast'],
+    ['dependencies', 'tokio'],
+    ['target.cfg(unix).dependencies', 'hex']
+  ])
+
+  // Canonical crate is exempt for its own rule (crc32fast in alg/base) while still checked for unrelated rules (tokio, hex).
+  expect(
+    scanForbiddenCrateDeps('alg/base/Cargo.toml', badToml, liveReg).map(
+      (h) => h.crate
+    )
+  ).toEqual(['tokio', 'hex'])
+  expect(
+    scanForbiddenCrateDeps('hio/bench/suite/Cargo.toml', badToml, liveReg)
+  ).toEqual([])
+})
+
+test('checkMicroCrateAdmission handles workspace roots, excludes src/tests/, and checks min_prod_callers', () => {
+  const reg = loadPrimitivesRegistry(tempDir).data
+
+  // Workspace-only Cargo.toml without [package] or src/ is skipped.
+  write('ws_only/Cargo.toml', '[workspace]\nmembers = []\n')
+  const wsCheck = checkMicroCrateAdmission(tempDir, 'ws_only/Cargo.toml', reg)
+  expect(wsCheck.ok).toBe(true)
+  expect(wsCheck.skipped).toBe('workspace')
+
+  // Padding lines inside src/tests/ cannot bypass the 200-line threshold.
+  write('alg/padded/Cargo.toml', '[package]\nname = "alg_padded"\n')
+  write('alg/padded/src/lib.rs', 'pub fn small() {}\n')
+  write(
+    'alg/padded/src/tests/pad.rs',
+    Array.from({ length: 250 }, (_, i) => `fn t${i}() {}`).join('\n') + '\n'
+  )
+  const paddedCheck = checkMicroCrateAdmission(
+    tempDir,
+    'alg/padded/Cargo.toml',
+    reg
+  )
+  expect(paddedCheck.ok).toBe(false)
+  expect(paddedCheck.totalSrcLines).toBe(1)
+
+  // Micro-crate (200..300 lines) with < 2 prod callers fails, and passes with >= 2 prod callers.
+  write('alg/mid/Cargo.toml', '[package]\nname = "alg_mid"\n')
+  write(
+    'alg/mid/src/lib.rs',
+    Array.from({ length: 240 }, (_, i) => `pub fn m${i}() {}`).join('\n') + '\n'
+  )
+  write(
+    'caller1/Cargo.toml',
+    '[package]\nname = "caller1"\n[dependencies]\nalg_mid = { path = "../alg/mid" }\n'
+  )
+  const oneCaller = checkMicroCrateAdmission(tempDir, 'alg/mid/Cargo.toml', reg)
+  expect(oneCaller.ok).toBe(false)
+  expect(oneCaller.prodCallersCount).toBe(1)
+
+  write(
+    'caller2/Cargo.toml',
+    '[package]\nname = "caller2"\n[dependencies]\nalg_mid = { path = "../alg/mid" }\n'
+  )
+  const twoCallers = checkMicroCrateAdmission(
+    tempDir,
+    'alg/mid/Cargo.toml',
+    reg
+  )
+  expect(twoCallers.ok).toBe(true)
+  expect(twoCallers.prodCallersCount).toBe(2)
+
+  // Large crate (> 300 lines) with 1 caller passes with low_prod_callers warning.
+  const baseCheck = checkMicroCrateAdmission(tempDir, 'alg/base/Cargo.toml', reg)
+  expect(baseCheck.ok).toBe(true)
+  expect(baseCheck.warnings.some((w) => w.kind === 'low_prod_callers')).toBe(
+    true
+  )
 })

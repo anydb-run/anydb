@@ -190,8 +190,11 @@ const packages = async (root, dir) => {
   return meta.packages
 }
 
+const normalizeWsPattern = (pattern) =>
+  pattern.replace(/^\.\//, '').replace(/\/+$/, '')
+
 const globMatch = (pattern, relPath) =>
-  new Bun.Glob(pattern.replace(/\/+$/, '')).match(relPath)
+  new Bun.Glob(normalizeWsPattern(pattern)).match(relPath)
 
 // Pure-TOML package resolver used by `--no-cargo` to avoid spawning cargo.
 const tomlPackages = async (root, dir, cachedManifest) => {
@@ -215,13 +218,16 @@ const tomlPackages = async (root, dir, cachedManifest) => {
 
   if (rootSpec.package) enqueue(baseDir)
   if (rootSpec.workspace) {
-    const excludes = (rootSpec.workspace.exclude ?? []).map((p) =>
-      p.replace(/\/+$/, '')
-    )
+    const excludes = (rootSpec.workspace.exclude ?? []).map(normalizeWsPattern)
     const isExcluded = (relDir) =>
-      excludes.some((pat) => relDir === pat || globMatch(pat, relDir))
+      excludes.some(
+        (pat) =>
+          relDir === pat ||
+          relDir.startsWith(pat + '/') ||
+          globMatch(pat, relDir)
+      )
     for (const memberPat of rootSpec.workspace.members ?? []) {
-      const clean = memberPat.replace(/\/+$/, '')
+      const clean = normalizeWsPattern(memberPat)
       if (clean === '.' || clean === '') {
         if (!isExcluded('.')) enqueue(baseDir)
         continue
@@ -259,7 +265,6 @@ const tomlPackages = async (root, dir, cachedManifest) => {
           rename: alias !== name ? alias : null,
           optional: entry.optional === true
         })
-        if (depPath && kind !== 'dev') enqueue(depPath)
       }
     }
     collect(spec.dependencies, null, null)

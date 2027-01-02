@@ -1,19 +1,19 @@
 #!/usr/bin/env bun
 // Zero-cargo validator for conf/primitives.json and micro-crate admission rules.
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
-import { countFileLines, stripRustCode } from './lib/rustScan.js'
+import {
+  checkMicroCrateAdmission,
+  collectRuleCanonicalPaths,
+  findNearestWsDeps,
+  scanForbiddenCrateDeps,
+  scanForbiddenReimplementations,
+  walkCargoFiles,
+  walkRsFiles
+} from './lib/primitivesScan.js'
+import { countFileLines } from './lib/rustScan.js'
 
 const DEFAULT_ROOT = resolve(import.meta.dirname, '..')
-const SKIP_DIR_SET = new Set([
-  '.git',
-  '.codegraph',
-  'target',
-  'node_modules',
-  'issue',
-  'sh'
-])
-const WORKERD_ROOT = 'worker/workerd'
 const SCOPE_RE = /^(alg|hio|spi)(\/|$)/
 const VALID_KINDS = new Set([
   'library',
@@ -24,50 +24,6 @@ const VALID_KINDS = new Set([
   'test_fixture',
   'data_pack'
 ])
-
-const walkCargoFiles = (root, dir, outLi) => {
-  let entries
-  try {
-    entries = readdirSync(dir, { withFileTypes: true })
-  } catch (err) {
-    if (err?.code === 'ENOENT') return
-    throw err
-  }
-  const extRoot = join(root, WORKERD_ROOT)
-  const extAnydb = join(extRoot, 'anydb')
-  for (const entry of entries) {
-    const full = join(dir, entry.name)
-    if (entry.isDirectory()) {
-      if (SKIP_DIR_SET.has(entry.name)) continue
-      if (dir === extRoot && entry.name !== 'anydb') continue
-      if (dir === extAnydb && entry.name !== 'rs') continue
-      walkCargoFiles(root, full, outLi)
-    } else if (entry.isFile() && entry.name === 'Cargo.toml') {
-      outLi.push(full)
-    }
-  }
-}
-
-const walkRsFiles = (dir, outLi = []) => {
-  if (!existsSync(dir)) return outLi
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (SKIP_DIR_SET.has(entry.name)) continue
-    const full = join(dir, entry.name)
-    if (entry.isDirectory()) walkRsFiles(full, outLi)
-    else if (entry.isFile() && entry.name.endsWith('.rs')) outLi.push(full)
-  }
-  return outLi
-}
-
-const findNearestWsDeps = (dir, wsDepsMap) => {
-  let cur = dir
-  while (true) {
-    if (wsDepsMap.has(cur)) return wsDepsMap.get(cur)
-    const parent = dirname(cur)
-    if (parent === cur) return null
-    cur = parent
-  }
-}
 
 const sameSet = (a, b) => {
   const sa = new Set(a)
@@ -243,15 +199,23 @@ export const checkPrimitives = (base = DEFAULT_ROOT, opt = {}) => {
     })
   } else {
     for (const rule of rules) {
-      const cargoPath = rule?.canonical_path
-        ? join(root, rule.canonical_path, 'Cargo.toml')
-        : ''
-      if (!rule?.id || !rule?.canonical_path || !existsSync(cargoPath)) {
+      const canonicalPaths = collectRuleCanonicalPaths(rule)
+      if (!rule?.id || canonicalPaths.length === 0) {
         violations.push({
           kind: 'dead_forbidden_path',
           path: rule?.canonical_path ?? '',
-          detail: `forbidden_reimplementations[${rule?.id ?? '?'}] canonical_path 不存在: ${rule?.canonical_path}`
+          detail: `forbidden_reimplementations[${rule?.id ?? '?'}] 缺少 canonical_path`
         })
+      } else {
+        for (const cp of canonicalPaths) {
+          if (!existsSync(join(root, cp, 'Cargo.toml'))) {
+            violations.push({
+              kind: 'dead_forbidden_path',
+              path: cp,
+              detail: `forbidden_reimplementations[${rule.id}] canonical_path 不存在: ${cp}`
+            })
+          }
+        }
       }
       const hasFn =
         Array.isArray(rule?.forbidden_fn_patterns) &&
@@ -398,90 +362,10 @@ export const checkPrimitives = (base = DEFAULT_ROOT, opt = {}) => {
   }
 }
 
-// Reusable gate helper: enforce micro-crate admission thresholds for newly added Cargo.toml.
-export const checkMicroCrateAdmission = (
-  anydbDir,
-  relCargoPath,
-  primitivesData
-) => {
-  const relDir = dirname(relCargoPath.replaceAll('\\', '/'))
-  const srcDir = join(resolve(anydbDir, relDir), 'src')
-  const policy = primitivesData?.micro_crate_policy ?? {
-    min_src_lines: 200,
-    min_prod_callers: 2
-  }
-  const rsFiles = walkRsFiles(srcDir)
-  const totalSrcLines = rsFiles.reduce(
-    (acc, fp) => acc + countFileLines(readFileSync(fp, 'utf8')),
-    0
-  )
-  const entry = primitivesData?.entries?.[relDir]
-  const exemptKinds = new Set(policy.exempt_kinds ?? [])
-  if (entry && exemptKinds.has(entry.kind)) {
-    return {
-      ok: true,
-      exempt: true,
-      relDir,
-      totalSrcLines,
-      minSrcLines: policy.min_src_lines
-    }
-  }
-  const minLines = policy.min_src_lines ?? 200
-  const ok = totalSrcLines >= minLines
-  return {
-    ok,
-    exempt: false,
-    relDir,
-    totalSrcLines,
-    minSrcLines: minLines,
-    detail: ok
-      ? ''
-      : `${relCargoPath}: 新建微型 crate 违反准入门槛 (src 共 ${totalSrcLines} 行 < ${minLines} 行)，请并入既有公共原语库`
-  }
-}
-
-// Reusable gate helper: detect forbidden primitive reimplementations in newly added Rust lines.
-export const scanForbiddenReimplementations = (
-  relRsPath,
-  rawText,
-  addedLinesSet,
-  primitivesData
-) => {
-  const rules = primitivesData?.forbidden_reimplementations ?? []
-  if (!rules.length) return []
-  const normalizedRel = relRsPath.replaceAll('\\', '/')
-  const strippedLines = stripRustCode(rawText, { stripAttrs: false }).split(
-    '\n'
-  )
-  const hits = []
-  for (let i = 0; i < strippedLines.length; i++) {
-    const lineNo = i + 1
-    if (addedLinesSet && !addedLinesSet.has(lineNo)) continue
-    const line = strippedLines[i]
-    if (!line) continue
-    for (const rule of rules) {
-      if (
-        rule.canonical_path &&
-        (normalizedRel === rule.canonical_path ||
-          normalizedRel.startsWith(rule.canonical_path + '/'))
-      ) {
-        continue
-      }
-      for (const pat of rule.forbidden_fn_patterns ?? []) {
-        if (line.includes(pat)) {
-          hits.push({
-            kind: 'forbidden_reimplementation',
-            ruleId: rule.id,
-            file: normalizedRel,
-            line: lineNo,
-            canonicalEntry: rule.canonical_entry,
-            detail: `${normalizedRel}:${lineNo}: 疑似重复实现 ${pat}，请改用唯一入口 ${rule.canonical_entry}`
-          })
-        }
-      }
-    }
-  }
-  return hits
+export {
+  checkMicroCrateAdmission,
+  scanForbiddenCrateDeps,
+  scanForbiddenReimplementations
 }
 
 export default checkPrimitives

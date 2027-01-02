@@ -93,6 +93,12 @@
             "canonical_path": {
               "type": "string"
             },
+            "canonical_paths": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "canonical_entry": {
               "type": "string"
             },
@@ -255,6 +261,10 @@
       "id": "crc32c",
       "canonical_crate": "anydb_alg_base",
       "canonical_path": "alg/base",
+      "canonical_paths": [
+        "alg/base",
+        "alg/codec/crc32c_simd"
+      ],
       "canonical_entry": "anydb_alg_base::crc32c",
       "forbidden_fn_patterns": [
         "fn crc32c(",
@@ -271,6 +281,10 @@
       "id": "varint",
       "canonical_crate": "anydb_alg_base",
       "canonical_path": "alg/base",
+      "canonical_paths": [
+        "alg/base",
+        "alg/codec/byte_varint"
+      ],
       "canonical_entry": "anydb_alg_base::varint",
       "forbidden_fn_patterns": [
         "fn encode_var_u64(",
@@ -288,6 +302,9 @@
       "id": "byte_cursor_and_prefix",
       "canonical_crate": "anydb_alg_base",
       "canonical_path": "alg/base",
+      "canonical_paths": [
+        "alg/base"
+      ],
       "canonical_entry": "anydb_alg_base::{byte_cursor, common_prefix, percent_codec, checksum, pg_text}",
       "forbidden_fn_patterns": [
         "fn common_prefix_len(",
@@ -306,6 +323,10 @@
       "id": "hex_and_base64",
       "canonical_crate": "byte_hex / byte_b64",
       "canonical_path": "alg/hash/byte_hex",
+      "canonical_paths": [
+        "alg/hash/byte_hex",
+        "alg/codec/byte_b64"
+      ],
       "canonical_entry": "byte_hex / byte_b64",
       "forbidden_fn_patterns": [
         "fn encode_hex(",
@@ -323,6 +344,9 @@
       "id": "crypto_primitives",
       "canonical_crate": "crypto_base",
       "canonical_path": "alg/hash/crypto_base",
+      "canonical_paths": [
+        "alg/hash/crypto_base"
+      ],
       "canonical_entry": "crypto_base::{sha256, Sha256Hasher, hmac_sha256, ct_eq, wipe_bytes}",
       "forbidden_fn_patterns": [
         "fn sha256(",
@@ -338,6 +362,9 @@
       "id": "hash_and_collections",
       "canonical_crate": "ihash",
       "canonical_path": "alg/hash/ihash",
+      "canonical_paths": [
+        "alg/hash/ihash"
+      ],
       "canonical_entry": "ihash::{HashMap, HashSet, IHasher, hash64, hash128}",
       "forbidden_fn_patterns": [
         "fn fnv1a64("
@@ -355,6 +382,10 @@
       "id": "civil_date_and_cidr",
       "canonical_crate": "civil_date / mapped_cidr",
       "canonical_path": "alg/codec/civil_date",
+      "canonical_paths": [
+        "alg/codec/civil_date",
+        "alg/net/mapped_cidr"
+      ],
       "canonical_entry": "civil_date / mapped_cidr",
       "forbidden_fn_patterns": [
         "fn day_from_civil(",
@@ -374,6 +405,9 @@
       "id": "async_runtime_and_sync",
       "canonical_crate": "hio",
       "canonical_path": "hio",
+      "canonical_paths": [
+        "hio"
+      ],
       "canonical_entry": "hio::{sync, chan, ctrl, time, net, fs}",
       "forbidden_fn_patterns": [
         "fn cas_backoff_wait(",
