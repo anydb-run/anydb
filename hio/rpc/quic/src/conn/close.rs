@@ -169,10 +169,14 @@ impl Conn {
     }
     // A path challenge that was never answered must not keep arming a deadline
     // forever. Clear it and leave the old primary path in place.
-    if let Some((_, _, sent)) = &self.path.challenge
+    if let Some((addr, _, sent)) = &self.path.challenge
       && now >= deadline_after(*sent, PATH_CHALLENGE_TIMEOUT)
     {
+      let expired_addr = *addr;
       self.path.challenge = None;
+      self
+        .path_reply
+        .retain(|(a, frame)| !(*a == expired_addr && matches!(frame, Frame::PathChallenge(_))));
     }
     if matches!(self.state, State::Closing) && self.close_reply_at.is_some_and(|until| now >= until)
     {

@@ -5,17 +5,14 @@ use std::{
 
 use hio_quic::{
   conn::{Conn, PATH_CHALLENGE_TIMEOUT, PATH_REPLY_MAX, send::BURST},
+  crypto::{Side, initial_key_set},
   frame::{Frame, FrameRef, decode_ref},
   packet::{self, PacketKind, SPACE_DATA, SPACE_HANDSHAKE, SPACE_INITIAL},
   recovery::SentPacket,
   varint::Reader,
 };
 #[cfg(not(miri))]
-use hio_quic::{
-  crypto::{Side, initial_key_set},
-  endpoint::inner::Inner,
-  error::code,
-};
+use hio_quic::{endpoint::inner::Inner, error::code};
 
 use super::conn_helper::{addr, client, established, install_data_key_set};
 #[cfg(not(miri))]
@@ -168,7 +165,7 @@ fn new_path_challenges_throttle_foreign_addrs_and_enforce_anti_amplification() {
   let mut payload = Vec::new();
   Frame::PathChallenge([1_u8; 8]).encode(&mut payload);
   let pn = 1_u64;
-  let key_set = conn.key_li[SPACE_DATA].as_ref().expect("1-RTT keys");
+  let peer_keys = initial_key_set(&conn.peer_cid, Side::Server).expect("peer 1-RTT keys");
   let cfg = packet::EncodeCfg {
     kind: PacketKind::Short,
     dcid: &conn.local_cid,
@@ -178,7 +175,7 @@ fn new_path_challenges_throttle_foreign_addrs_and_enforce_anti_amplification() {
     pn_len: 1,
     pad_to: 50,
   };
-  packet::encode(key_set, &cfg, &payload, &mut pkt).expect("encode 50B 1-RTT packet");
+  packet::encode(&peer_keys, &cfg, &payload, &mut pkt).expect("encode 50B 1-RTT packet");
   assert_eq!(pkt.len(), 50);
 
   conn
@@ -265,15 +262,18 @@ fn path_reply_flood_never_starves_stream_and_ack_in_same_burst() {
     .poll_transmit(now, &mut out, &mut pool)
     .expect("transmit");
 
+  let peer_keys = initial_key_set(&conn.peer_cid, Side::Server).expect("peer key set");
+  let dcid_len = conn.peer_cid.len();
   let mut path_pkts = 0_usize;
   let mut data_pkts = 0_usize;
   for (_, mut dg) in out {
     let mut scratch = dg.clone();
-    let meta = packet::parse(&scratch, 0, 0).expect("short header");
-    let key_set = conn.key_li[SPACE_DATA].as_ref().expect("key set");
-    let pn = packet::unprotect(key_set.remote_hp.as_ref(), &mut scratch, &meta, None).expect("hp");
+    let meta = packet::parse(&scratch, 0, dcid_len).expect("short header");
+    let pn =
+      packet::unprotect(peer_keys.remote_hp.as_ref(), &mut scratch, &meta, None).expect("hp");
     let hlen = packet::payload_off(&meta, &scratch);
-    let plain = packet::decrypt(key_set.remote_pkt.as_ref(), &mut scratch, hlen, pn).expect("dec");
+    let plain =
+      packet::decrypt(peer_keys.remote_pkt.as_ref(), &mut scratch, hlen, pn).expect("dec");
     let mut rd = Reader::new(plain);
     let mut saw_path = false;
     let mut saw_stream_or_ack = false;

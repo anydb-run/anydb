@@ -195,7 +195,11 @@ fn path_challenge_response_migrates_the_primary_path() {
     relay.migrated.set(true);
 
     let echo1 = spawn_echo(server_conn.clone());
-    assert_eq!(roundtrip_echo(&client_conn, b"migrate").await, b"migrate");
+    let migrate_payload = payload(1, 512);
+    assert_eq!(
+      roundtrip_echo(&client_conn, &migrate_payload).await,
+      migrate_payload
+    );
     timeout(Duration::from_secs(5), notify.notified())
       .await
       .expect("no padded path packet left through the new back socket");
@@ -391,7 +395,11 @@ fn path_migration_keeps_negotiated_max_datagram() {
     relay.migrated.set(true);
 
     let trigger_echo = spawn_echo(server_conn.clone());
-    assert_eq!(roundtrip_echo(&client_conn, b"trigger").await, b"trigger");
+    let trigger_payload = payload(2, 512);
+    assert_eq!(
+      roundtrip_echo(&client_conn, &trigger_payload).await,
+      trigger_payload
+    );
     timeout(Duration::from_secs(5), both_migrated.notified())
       .await
       .expect("both directions did not migrate");
@@ -548,6 +556,24 @@ fn path_challenge_is_padded_and_times_out() {
     let probe_echo = spawn_echo(server_conn.clone());
     let stream = client_conn.open_bidi().await.expect("open bidi");
     stream.send(b"probe").await.expect("client send");
+
+    // A single ~40B packet keeps the candidate path below the 1200B 3x
+    // anti-amplification floor, so no padded challenge may leave yet.
+    assert!(
+      timeout(
+        Duration::from_millis(100),
+        recv_pkt(&probe, LocalBufMut::with_cap(2048)),
+      )
+      .await
+      .is_err(),
+      "server must not amplify a small packet on an unvalidated path"
+    );
+
+    // Sending >= 400 bytes unlocks the 3x anti-amplification budget for the
+    // padded challenge.
+    let probe_tail = payload(3, 450);
+    relay.probe_next.set(true);
+    stream.send(&probe_tail).await.expect("client probe tail");
     stream.finish().expect("client finish");
 
     // The server answers the new path with a padded challenge.
@@ -600,7 +626,9 @@ fn path_challenge_is_padded_and_times_out() {
       }
       probe_got.extend_from_slice(&probe_buf[..n]);
     }
-    assert_eq!(probe_got, b"probe");
+    let mut expected_probe = b"probe".to_vec();
+    expected_probe.extend_from_slice(&probe_tail);
+    assert_eq!(probe_got, expected_probe);
     timeout(Duration::from_secs(5), probe_echo)
       .await
       .expect("probe echo timed out")

@@ -9,7 +9,7 @@ use hio_quic::{
   ClientCfg, EndpointCfg, ServerCfg,
   conn::{Conn, State},
   crypto::{ResetKey, Side, TlsSession, initial_key_set, provider},
-  packet::{self, PacketKind, SPACE_DATA, SPACE_INITIAL},
+  packet::{self, PacketKind, SPACE_DATA, SPACE_HANDSHAKE, SPACE_INITIAL},
 };
 use rustls::{ClientConfig, RootCertStore};
 #[cfg(not(miri))]
@@ -249,6 +249,8 @@ pub fn drive(client: &mut Conn, server: &mut Conn, now: Instant) {
 /// Installs a synthetic data-space key set on `conn` so 1-RTT datagrams can be
 /// encoded/decoded in unit tests without a full TLS handshake.
 pub fn install_data_key_set(conn: &mut Conn) {
+  conn.discard_space(SPACE_INITIAL);
+  conn.discard_space(SPACE_HANDSHAKE);
   let keys = initial_key_set(&conn.peer_cid, Side::Client).expect("initial keys");
   conn.key_li[SPACE_DATA] = Some(keys);
 }
