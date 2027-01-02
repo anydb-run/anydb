@@ -90,10 +90,7 @@ pub unsafe fn varlena_to_bytes<'a>(ptr: *const c_void) -> &'a [u8] {
   // SAFETY: Forwarded caller contract guarantees `ptr` is a valid `varlena*`.
   match unsafe { try_varlena_to_bytes(ptr) } {
     Ok(bytes) => bytes,
-    Err(err) => {
-      let message = err.to_string();
-      raise_now(SQLSTATE_FEATURE_NOT_SUPPORTED, &message)
-    }
+    Err(err) => raise_abi_error(err),
   }
 }
 
@@ -139,10 +136,10 @@ pub unsafe extern "C" fn pg_detoast_datum(datum: *mut c_void) -> *mut c_void {
     }
     // SAFETY: Inspects tag byte of `varlena` pointer.
     let first = unsafe { *datum.cast::<u8>() };
+    // Validate 1-byte and 4-byte headers (reject compressed and total < 4) before returning.
+    // SAFETY: Reads varlena header/payload according to C-ABI contract.
+    let bytes = unsafe { varlena_to_bytes(datum.cast_const()) };
     if (first & 0x01) != 0 {
-      // Expand 1-byte varlena into aligned 4-byte varlena for callers expecting `VARDATA`/`VARSIZE`.
-      // SAFETY: Reads short varlena payload slice.
-      let bytes = unsafe { varlena_to_bytes(datum.cast_const()) };
       return bytes_to_varlena(bytes);
     }
     datum

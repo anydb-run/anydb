@@ -286,7 +286,9 @@ pub(super) fn with_borrowed_spi_args<R>(
 }
 
 /// Converts a populated [`PluginSetBuf`] into engine-owned rows while keeping capacity reusable.
-pub(super) fn drain_set_buf_rows(set_buf: &mut PluginSetBuf) -> Vec<Vec<OwnedDatum>> {
+pub(super) fn drain_set_buf_rows(
+  set_buf: &mut PluginSetBuf,
+) -> anydb_exec::Result<Vec<Vec<OwnedDatum>>> {
   let row_cnt = set_buf.row_cnt();
   let col_cnt = set_buf.col_cnt();
   let mut rows = Vec::with_capacity(row_cnt);
@@ -296,14 +298,14 @@ pub(super) fn drain_set_buf_rows(set_buf: &mut PluginSetBuf) -> Vec<Vec<OwnedDat
       let mut row = Vec::with_capacity(col_cnt);
       for _ in 0..col_cnt {
         if let Some(cell) = cells.next() {
-          row.push(spi_to_base_datum(cell));
+          row.push(spi_to_base_datum(cell).map_err(anydb_exec::Error::Invalid)?);
         }
       }
       rows.push(row);
     }
   }
   set_buf.clear();
-  rows
+  Ok(rows)
 }
 
 /// Per-statement memo of parsed `float4` GUC reads.

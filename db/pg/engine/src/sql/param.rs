@@ -180,11 +180,12 @@ fn invoke_hstore_in(catalog: &EmbedCatalog, raw_text: &str) -> PgResult<Option<O
     (func.meta.name.clone(), func.handler.clone())
   };
   let mut host = LocalPluginCallCtx::default();
-  handler
+  let out = handler
     .call_scalar(&func_name, &[SpiDatum::Text(raw_text)], &mut host)
-    .map(spi_to_base_datum)
+    .map_err(plugin_err_to_pg)?;
+  spi_to_base_datum(out)
     .map(Some)
-    .map_err(plugin_err_to_pg)
+    .map_err(|msg| pg_error("22000", msg))
 }
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<B, P> {

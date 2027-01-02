@@ -99,6 +99,9 @@ fn validate_node_item(
   cursor: &mut usize,
   depth: usize,
 ) -> core::result::Result<(), &'static str> {
+  if depth > MAX_AST_DEPTH {
+    return Err("canonical index expression exceeds maximum depth");
+  }
   match read_u8(buf, cursor)? {
     0 => validate_expr_node(buf, cursor, depth),
     1 => {

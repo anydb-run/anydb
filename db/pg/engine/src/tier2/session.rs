@@ -221,7 +221,8 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
         let Some(state) = map.get_mut(&sid) else {
           continue;
         };
-        if state.pending.len() >= MAX_PENDING_PER_SESSION
+        if state.pending_overflow
+          || state.pending.len() >= MAX_PENDING_PER_SESSION
           || state.pending_bytes.saturating_add(msg_bytes) > MAX_PENDING_BYTES_PER_SESSION
         {
           state.pending_overflow = true;

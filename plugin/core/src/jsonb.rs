@@ -240,7 +240,7 @@ macro_rules! datum_writer {
             SQLSTATE_FEATURE_NOT_SUPPORTED,
             format!(
               "unsupported JSON rendering for type {}",
-              datum.sql_type().name()
+              sql_type_name(datum.sql_type())
             ),
           ));
         }
@@ -282,9 +282,13 @@ macro_rules! entry_writer {
           let inner = CoreRef::try_from_bytes_with_depth(view.as_bytes(), MAX_JSONB_DEPTH).map_err(jsonb_err)?;
           jsonb_doc::write_embedded_jsonb_with_depth(inner, out, depth, MAX_JSONB_DEPTH).map_err(jsonb_err)?
         }
-        other => return Err(plugin_err(SQLSTATE_DATA_EXCEPTION, format!("unsupported jsonb object value: {}", other.sql_type().name()))),
+        other => return Err(plugin_err(SQLSTATE_DATA_EXCEPTION, format!("unsupported jsonb object value: {}", sql_type_name(other.sql_type())))),
       })
     })*
   };
 }
 entry_writer!('_);
+
+fn sql_type_name(ty: Option<SqlType>) -> &'static str {
+  ty.map_or("unknown", SqlType::name)
+}

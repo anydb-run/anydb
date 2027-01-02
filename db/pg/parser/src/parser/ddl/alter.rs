@@ -145,12 +145,12 @@ impl<'a> Parser<'a> {
     self.bump()?;
     let name = self.parse_name_any()?;
     self.eat_word(word::WITH)?;
-    let (option_li, owner, opts) = self.parse_database_options(true)?;
+    let parsed = self.parse_database_options(true)?;
     Ok(DatabaseDef {
       name,
-      option_li,
-      owner,
-      opts,
+      option_li: parsed.option_li,
+      owner: parsed.owner,
+      opts: parsed.opts,
       span: self.span_from(start),
     })
   }

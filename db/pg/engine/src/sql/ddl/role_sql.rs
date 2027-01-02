@@ -4,7 +4,7 @@ use anydb_base::{TimeoutKind, parse_duration_ms};
 use anydb_pg_err::{
   SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR,
 };
-use anydb_pg_parser::{AstArena, Lexer, RoleDef, Token, TokenKind};
+use anydb_pg_parser::{AstArena, DatabaseOpts, Lexer, RoleDef, Token, TokenKind};
 use anydb_pg_proto::{PgResult, pg_error};
 
 use crate::sql::guc::parse_search_path_setting;
@@ -283,15 +283,22 @@ pub(super) fn parse_role_def_opt(
   Ok(spec)
 }
 
-/// Resolves `SET` / `RESET` timeout pairs parsed into [`DatabaseOpts`] (`GV8_06`).
-pub(super) fn timeout_opts_from_pairs(
-  set_li: &[(String, String)],
-  reset_li: &[String],
-) -> PgResult<Vec<(TimeoutKind, u64)>> {
+/// Resolves `SET` / `RESET` options parsed into [`DatabaseOpts`], failing closed
+/// on `FROM CURRENT` and unsupported database-level GUCs (`GV8_06`).
+pub(super) fn timeout_opts_from_db_opts(opts: &DatabaseOpts) -> PgResult<Vec<(TimeoutKind, u64)>> {
+  if let Some(guc) = opts.from_current_li.first() {
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      format!("ALTER DATABASE ... SET \"{guc}\" FROM CURRENT is not supported"),
+    ));
+  }
   let mut out = Vec::new();
-  for (key, val) in set_li {
+  for (key, val) in &opts.set_param_li {
     let Some(kind) = timeout_kind_of(key) else {
-      continue;
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        format!("ALTER DATABASE ... SET \"{key}\" is not supported"),
+      ));
     };
     let ms = if val.eq_ignore_ascii_case("default") {
       0
@@ -301,13 +308,18 @@ pub(super) fn timeout_opts_from_pairs(
     };
     out.push((kind, ms));
   }
-  for key in reset_li {
+  for key in &opts.reset_param_li {
     if key.eq_ignore_ascii_case("all") {
       out.push((TimeoutKind::Statement, 0));
       out.push((TimeoutKind::Transaction, 0));
       out.push((TimeoutKind::Lock, 0));
     } else if let Some(kind) = timeout_kind_of(key) {
       out.push((kind, 0));
+    } else {
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        format!("ALTER DATABASE ... RESET \"{key}\" is not supported"),
+      ));
     }
   }
   Ok(out)

@@ -39,7 +39,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
         && let Some(role) = snap
           .role_li
           .iter()
-          .find(|r| r.org_id == org_id && r.name.eq_ignore_ascii_case(name))
+          .find(|r| r.org_id == org_id && r.name == name)
       {
         return Ok(Some(role.role_id));
       }

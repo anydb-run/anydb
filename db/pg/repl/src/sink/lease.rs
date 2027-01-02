@@ -11,7 +11,7 @@ use anydb_pg_proto::ReplMsg;
 use hio_exec::try_spawn_local;
 
 use crate::{
-  backend::{ReplConfig, delete_slot_with_safe_point},
+  backend::{ReplConfig, ReplWrite, delete_slot_with_safe_point},
   error::{Error, Result},
   lsn::LsnTsoCodec,
   sink::{NS_PER_MS, PgReplSink, ReplBackend, mono_now_ns},

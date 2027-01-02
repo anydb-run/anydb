@@ -51,6 +51,11 @@ unsafe fn element_span(elmlen: i16, datum: PgDatum) -> Result<usize> {
     len if len > 0 => usize::try_from(len)
       .map_err(|_| array_data_err(format!("invalid array element length {len}"))),
     -1 => {
+      if datum == 0 {
+        return Err(array_data_err(
+          "non-null varlena array element has null datum pointer",
+        ));
+      }
       // SAFETY: Caller guarantees a live `varlena` pointer for `-1` elements.
       let raw = unsafe { try_varlena_to_bytes(datum as *const c_void) }?;
       VARHDRSZ
@@ -105,6 +110,11 @@ unsafe fn write_element(
       .checked_add(size)
       .ok_or_else(|| AbiError::Memory(String::from("array element cursor overflow")))
   } else if elmlen == -1 {
+    if datum == 0 {
+      return Err(array_data_err(
+        "non-null varlena array element has null datum pointer",
+      ));
+    }
     // SAFETY: Caller guarantees a live varlena pointer.
     let raw = unsafe { try_varlena_to_bytes(datum as *const c_void) }?;
     let vlen = VARHDRSZ

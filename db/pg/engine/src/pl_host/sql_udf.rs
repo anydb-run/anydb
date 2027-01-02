@@ -642,19 +642,8 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
           ret_ty,
           out_col_li,
           Rc::new(move |arg_li, _ctx, out: &mut PluginSetBuf| {
-            let base_args: Vec<_> = arg_li.iter().copied().map(spi_datum_to_base).collect();
-            let rows = cell.eval_set(&runtime_key, &base_args)?;
-            out.clear();
-            out.reserve_rows(rows.len(), rows.first().map_or(0, Vec::len));
-            for row in rows {
-              let spi_row = row
-                .into_iter()
-                .map(base_to_spi_datum)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|msg| plugin_err("22000", msg))?;
-              out.push_row_iter(spi_row)?;
-            }
-            Ok(())
+            let base_args = decode_spi_args(arg_li)?;
+            push_spi_rows(cell.eval_set(&runtime_key, &base_args)?, out)
           }),
         )
         .with_strict(routine.strict)
@@ -669,19 +658,8 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
           out_col_li,
           Rc::new(move |arg_li, _ctx, out: &mut PluginSetBuf| {
             let cell = upgrade_udf(&slot)?;
-            let base_args: Vec<_> = arg_li.iter().copied().map(spi_datum_to_base).collect();
-            let rows = cell.eval_set(&runtime_key, &base_args)?;
-            out.clear();
-            out.reserve_rows(rows.len(), rows.first().map_or(0, Vec::len));
-            for row in rows {
-              let spi_row = row
-                .into_iter()
-                .map(base_to_spi_datum)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|msg| plugin_err("22000", msg))?;
-              out.push_row_iter(spi_row)?;
-            }
-            Ok(())
+            let base_args = decode_spi_args(arg_li)?;
+            push_spi_rows(cell.eval_set(&runtime_key, &base_args)?, out)
           }),
         )
         .with_strict(routine.strict)
@@ -698,7 +676,7 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
           arg_ty_li,
           ret_ty,
           Rc::new(move |arg_li, _ctx| {
-            let base_args: Vec<_> = arg_li.iter().copied().map(spi_datum_to_base).collect();
+            let base_args = decode_spi_args(arg_li)?;
             let out = cell.eval_scalar(&runtime_key, &base_args)?;
             base_to_spi_datum(out).map_err(|msg| plugin_err("22000", msg))
           }),
@@ -714,7 +692,7 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
           ret_ty,
           Rc::new(move |arg_li, _ctx| {
             let cell = upgrade_udf(&slot)?;
-            let base_args: Vec<_> = arg_li.iter().copied().map(spi_datum_to_base).collect();
+            let base_args = decode_spi_args(arg_li)?;
             let out = cell.eval_scalar(&runtime_key, &base_args)?;
             base_to_spi_datum(out).map_err(|msg| plugin_err("22000", msg))
           }),
@@ -724,6 +702,29 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
       }
     }
   }
+}
+
+fn decode_spi_args(arg_li: &[anydb_spi_type::Datum<'_>]) -> PluginResult<Vec<OwnedDatum>> {
+  arg_li
+    .iter()
+    .copied()
+    .map(spi_datum_to_base)
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|msg| plugin_err("22000", msg))
+}
+
+fn push_spi_rows(rows: Vec<Vec<OwnedDatum>>, out: &mut PluginSetBuf) -> PluginResult<()> {
+  out.clear();
+  out.reserve_rows(rows.len(), rows.first().map_or(0, Vec::len));
+  for row in rows {
+    let spi_row = row
+      .into_iter()
+      .map(base_to_spi_datum)
+      .collect::<Result<Vec<_>, _>>()
+      .map_err(|msg| plugin_err("22000", msg))?;
+    out.push_row_iter(spi_row)?;
+  }
+  Ok(())
 }
 
 /// Upgrades the late-bound evaluator of one weak registration.

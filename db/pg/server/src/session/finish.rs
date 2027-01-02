@@ -8,9 +8,11 @@ use crate::{ADMIN_SHUTDOWN_MSG, idle::PendingOverlay};
 
 impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Sends every notification queued for this session and reports whether any
-  /// frame was written.
+  /// frame was written. Raises an observable warning on notification queue overflow (`GV8_10`).
   pub(super) fn send_notification_li(&mut self) -> Result<bool> {
     let notification_li = self.session.take_notification_li();
+    let overflow = self.session.take_notification_overflow();
+    let mut wrote = !notification_li.is_empty();
     for item in &notification_li {
       encode::send_be(
         &mut self.conn,
@@ -21,7 +23,18 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         },
       )?;
     }
-    Ok(!notification_li.is_empty())
+    if overflow {
+      encode::send_diag(
+        &mut self.conn,
+        &PgDiag::new(
+          "54000",
+          "session async LISTEN notification queue overflowed; notifications dropped",
+        ),
+        Severity::Warning,
+      )?;
+      wrote = true;
+    }
+    Ok(wrote)
   }
 
   /// Dehydrates the session into an idle connection.

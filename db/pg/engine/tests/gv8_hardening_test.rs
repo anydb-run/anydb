@@ -8,8 +8,12 @@ use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth, auth::try_auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_pg_server::notify::Notification;
+use anydb_plugin_core::PluginFuncDef;
+use anydb_spi_plugin::PluginScope;
 use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
-use anydb_spi_type::EngineId;
+use anydb_spi_type::{
+  DatabaseId, EngineId, InetAddr, OwnedDatum as SpiOwnedDatum, SqlType, TenantId,
+};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -78,6 +82,8 @@ fn gv8_02_role_lookup_requires_exact_case_without_scan_fallback() -> TestResult 
         .identity,
     );
     exec_ok(&mut sess, r#"CREATE ROLE "Alice" LOGIN PASSWORD 'secret'"#).await?;
+    // Populate SysOrg hot cache before verifying peek_sys exact-case lookup.
+    let _ = exec_rows(&mut sess, "SELECT count(*) FROM pg_roles").await?;
 
     let org_auth = PgOrgAuth::new(Rc::clone(&engine), Some("gv8_02_org"));
     let abort = AbortSource::new();
@@ -165,9 +171,24 @@ fn gv8_06_database_ddl_consumes_structured_ast_options() -> TestResult {
       "22023"
     );
 
+    exec_ok(&mut sess, "CREATE DATABASE tpl_def WITH TEMPLATE DEFAULT").await?;
+    for unsupported_sql in [
+      "ALTER DATABASE tpl_def SET work_mem = '64MB'",
+      "ALTER DATABASE tpl_def SET search_path = s1, s2",
+      "ALTER DATABASE tpl_def RESET search_path",
+      "ALTER DATABASE tpl_def SET statement_timeout FROM CURRENT",
+    ] {
+      assert_eq!(
+        exec_err_sqlstate(&mut sess, unsupported_sql).await?,
+        "0A000",
+        "expected feature_not_supported for: {unsupported_sql}"
+      );
+    }
+
     exec_ok(&mut sess, "CREATE DATABASE with_force_named").await?;
     exec_ok(&mut sess, "DROP DATABASE with_force_named").await?;
-    exec_ok(&mut sess, "DROP DATABASE owner WITH (FORCE)").await?;
+    exec_ok(&mut sess, "DROP DATABASE tpl_def (FORCE)").await?;
+    exec_ok(&mut sess, "DROP DATABASE owner WITH (FORCE TRUE)").await?;
     Ok(())
   }))
 }
@@ -181,6 +202,8 @@ fn gv8_07_and_gv8_08_and_gv8_11_dml_validation_and_savepoints() -> TestResult {
       .seed("gv8_dml_org", "main_db", "admin", TimeoutCeiling::default())
       .await
       .map_err(|e| format!("seed: {e:?}"))?;
+    let scope_tid = TenantId::new(org.tenant_id).ok_or("zero tenant")?;
+    let scope_did = DatabaseId::new(db.db_id.get());
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
       try_auth_lookup(org, db, role)
@@ -229,6 +252,43 @@ fn gv8_07_and_gv8_08_and_gv8_11_dml_validation_and_savepoints() -> TestResult {
     .await?;
     assert_eq!(udf_rows.len(), 1);
 
+    // GV8_07 negative: out-of-range/invalid SPI datums from plugin host must fail closed, not return NULL.
+    {
+      let mut reg = engine.probe().plugin_reg.borrow_mut();
+      let scope = PluginScope::new(scope_tid, scope_did);
+      reg.register_func_in(
+        scope,
+        PluginFuncDef::scalar(
+          "bad_spi_ts",
+          Vec::new(),
+          SqlType::Timestamp,
+          Rc::new(|_, _| Ok(SpiOwnedDatum::Timestamp(i64::MAX))),
+        ),
+      );
+      reg.register_func_in(
+        scope,
+        PluginFuncDef::scalar(
+          "bad_spi_inet",
+          Vec::new(),
+          SqlType::Inet,
+          Rc::new(|_, _| {
+            Ok(SpiOwnedDatum::Inet(InetAddr::V4 {
+              addr: [10, 0, 0, 1],
+              prefix: 33,
+            }))
+          }),
+        ),
+      );
+    }
+    assert!(
+      exec_err_sqlstate(&mut sess, "SELECT bad_spi_ts()").await.is_ok(),
+      "out-of-range SPI timestamp must fail closed"
+    );
+    assert!(
+      exec_err_sqlstate(&mut sess, "SELECT bad_spi_inet()").await.is_ok(),
+      "invalid SPI inet prefix must fail closed"
+    );
+
     exec_ok(
       &mut sess,
       "CREATE TABLE fk_parent (id int PRIMARY KEY);\
@@ -240,6 +300,8 @@ fn gv8_07_and_gv8_08_and_gv8_11_dml_validation_and_savepoints() -> TestResult {
     exec_ok(&mut sess, "INSERT INTO fk_child VALUES (10, 1)").await?;
     exec_ok(&mut sess, "SAVEPOINT sp1").await?;
     exec_ok(&mut sess, "INSERT INTO fk_child VALUES (11, 2)").await?;
+    exec_ok(&mut sess, "DELETE FROM fk_child WHERE id = 11").await?;
+    exec_ok(&mut sess, "INSERT INTO fk_child VALUES (12, 2)").await?;
     exec_ok(&mut sess, "ROLLBACK TO SAVEPOINT sp1").await?;
     exec_ok(&mut sess, "DELETE FROM fk_parent WHERE id = 2").await?;
     exec_ok(&mut sess, "COMMIT").await?;
@@ -287,7 +349,10 @@ fn gv8_10_tier2_listen_and_pending_budgets_and_reverse_index() -> TestResult {
     assert_eq!(pending.len(), 4096);
 
     let big_note = Notification::new("ch_1", &"a".repeat(2048)).map_err(|e| e.to_string())?;
-    let big_batch: Vec<_> = (0..2200).map(|_| big_note.clone()).collect();
+    let mut big_batch: Vec<_> = (0..2200).map(|_| big_note.clone()).collect();
+    // Trailing tiny message after byte-cap overflow must NOT bypass FIFO into the queue.
+    let tiny_note = Notification::new("ch_1", "z").map_err(|e| e.to_string())?;
+    big_batch.push(tiny_note);
     engine.tier2.deliver_from(43, org_id, db_id, &big_batch);
     assert!(
       engine.tier2.take_pending_overflow(sid),
@@ -295,6 +360,36 @@ fn gv8_10_tier2_listen_and_pending_budgets_and_reverse_index() -> TestResult {
     );
     let big_pending = engine.tier2.take_pending(sid);
     assert!(big_pending.len() <= 2048);
+    assert!(
+      big_pending
+        .iter()
+        .all(|(_, _, payload)| payload.as_ref() != "z"),
+      "smaller trailing notification after overflow must not bypass dropped items"
+    );
+
+    // Verify wire/session consumers observe overflow via take_notification_overflow / try_take_notification_li.
+    let mut sess = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      try_auth_lookup(org, db, _role)
+        .ok_or("admin auth lookup failed")?
+        .identity,
+    );
+    exec_ok(&mut sess, "LISTEN live_ch").await?;
+    let live_note = Notification::new("live_ch", "x").map_err(|e| e.to_string())?;
+    let overflow_batch: Vec<_> = (0..4200).map(|_| live_note.clone()).collect();
+    engine
+      .tier2
+      .deliver_from(99, org_id, db_id, &overflow_batch);
+    assert!(SqlSessionSpi::take_notification_overflow(&mut sess));
+    assert!(!SqlSessionSpi::take_notification_overflow(&mut sess));
+    let _ = sess.take_notification_li();
+    engine
+      .tier2
+      .deliver_from(100, org_id, db_id, &overflow_batch);
+    let err = sess
+      .try_take_notification_li()
+      .expect_err("try_take_notification_li must fail closed on overflow");
+    assert_eq!(err.sqlstate, "54000");
 
     engine.tier2.unlisten(sid, org_id, db_id, Some("ch_0"))?;
     engine.tier2.deliver_from(44, org_id, db_id, &[note]);

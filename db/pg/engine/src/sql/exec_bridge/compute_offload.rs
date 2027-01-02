@@ -324,7 +324,7 @@ impl<
     };
     match lookup {
       ReplayLookup::Ready(outcome) => {
-        return outcome.map(spi_to_base_datum).map_err(plugin_err_to_exec);
+        return finish_spi_result(outcome);
       }
       ReplayLookup::Mismatch => {
         return Err(ExecError::Invalid("compute scalar replay cursor mismatch"));
@@ -396,14 +396,13 @@ impl<
       provider: self,
       scope,
     };
-    with_borrowed_spi_args(
+    let outcome = with_borrowed_spi_args(
       &self.numeric_scratch,
       &self.numeric_span_scratch,
       arg_li,
       |borrowed| ptr(borrowed, &mut host),
-    )
-    .map(spi_to_base_datum)
-    .map_err(plugin_err_to_exec)
+    );
+    finish_spi_result(outcome)
   }
 
   /// Captures every extension GUC visible to `scope` for an offloaded call.
@@ -508,7 +507,7 @@ impl<
         outcome
       }
     };
-    outcome.map(spi_to_base_datum).map_err(plugin_err_to_exec)
+    finish_spi_result(outcome)
   }
 
   /// Replays one volatile builtin outcome recorded at the current cursor.
@@ -529,6 +528,11 @@ impl<
       .borrow_mut()
       .record_builtin_volatile(id, value);
   }
+}
+
+fn finish_spi_result(outcome: PluginResult<SpiOwnedDatum>) -> anydb_exec::Result<OwnedDatum> {
+  let val = outcome.map_err(plugin_err_to_exec)?;
+  spi_to_base_datum(val).map_err(ExecError::Invalid)
 }
 
 fn session_cursor<T>(slot: &Option<(T, u64)>, get: impl FnOnce(&T, u64) -> usize) -> usize {

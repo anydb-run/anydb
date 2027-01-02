@@ -367,5 +367,41 @@ fn gv6_05_canonical_expr_binary_codec_prevents_collisions_and_truncation() -> Re
     matches!(err, Error::CorruptIndexMeta(ref info) if info.index.as_ref() == "idx_case"),
     "expected CorruptIndexMeta, got {err:?}"
   );
+
+  // GV6_05: Deeply nested Node::Type (tag 4) inside TAG_CAST must hit MAX_AST_DEPTH without stack overflow.
+  let mut deep_expr = vec![0x10_u8]; // TAG_CAST
+  for depth in 0..256_u32 {
+    deep_expr.push(4); // Node::Type
+    deep_expr.push(1); // builtin OID tag
+    deep_expr.extend_from_slice(&23_u32.to_le_bytes()); // int4
+    deep_expr.extend_from_slice(&0_u16.to_le_bytes()); // dim = 0
+    deep_expr.extend_from_slice(&u32::from(depth < 255).to_le_bytes()); // mod_cnt
+  }
+  deep_expr.push(0x03); // TAG_PARAM
+  deep_expr.extend_from_slice(&1_u32.to_le_bytes());
+  let deep_raw = encode_index_expr_raw(&[CanonicalIndexElem {
+    expr: deep_expr,
+    collation: String::new(),
+    opclass: String::new(),
+  }]);
+  let mut deep_meta = table_of(&corrupt_snap, "expr_arb_t").meta.clone();
+  for idx in &mut deep_meta.index_li {
+    if idx.name.as_str() == "idx_cast" {
+      idx.expr_raw = Some(deep_raw.clone());
+    }
+  }
+  let mut deep_snap = corrupt_snap;
+  deep_snap.with_table(TableSnapshot::from_meta(deep_meta));
+  let deep_err = bind_sql(
+    &deep_snap,
+    BindContext::<PgDialect>::new(org, db, OFFLINE_DB_NAME, "alice"),
+    role(),
+    "INSERT INTO expr_arb_t (id, flag, v) VALUES (1, 1, 'a') ON CONFLICT ((flag::text)) DO NOTHING",
+  )
+  .expect_err("over-deep Node::Type chain in expr_raw must fail closed");
+  assert!(
+    matches!(deep_err, Error::CorruptIndexMeta(ref info) if info.index.as_ref() == "idx_cast"),
+    "expected CorruptIndexMeta on over-deep Node::Type, got {deep_err:?}"
+  );
   Ok(())
 }

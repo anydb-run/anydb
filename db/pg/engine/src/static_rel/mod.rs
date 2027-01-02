@@ -225,11 +225,16 @@ pub(crate) fn to_rel_table_meta(schema: &'static TableSchema) -> RelTableMeta {
 }
 
 /// Converts a borrowed zero-copy `anydb_spi_type::Datum` into `anydb_base::OwnedDatum`.
-pub(crate) fn spi_datum_to_base(datum: SpiDatum<'_>) -> anydb_base::OwnedDatum {
+///
+/// Fails closed on out-of-range timestamps, malformed JSONB/numeric/array payloads,
+/// or invalid IP prefix lengths instead of coercing to `NULL` (`GV8_07`).
+pub(crate) fn spi_datum_to_base(
+  datum: SpiDatum<'_>,
+) -> core::result::Result<anydb_base::OwnedDatum, &'static str> {
   use anydb_base::{CompactI128, CompactU128, OwnedDatum as B, SqlInterval};
   use anydb_spi_type::Datum as S;
   use uuid::Uuid;
-  match datum {
+  Ok(match datum {
     S::Null => B::Null,
     S::Bool(v) => B::Bool(v),
     S::Int1(v) => B::Int1(v),
@@ -247,7 +252,7 @@ pub(crate) fn spi_datum_to_base(datum: SpiDatum<'_>) -> anydb_base::OwnedDatum {
     S::Text(v) => B::Text(v.into()),
     S::Bytea(v) => B::Bytea(v.into()),
     S::Uuid(v) => B::Uuid(Uuid::from_bytes(v.0)),
-    S::Timestamp(v) => B::timestamp_micros(v).unwrap_or(B::Null),
+    S::Timestamp(v) => B::timestamp_micros(v).ok_or("timestamp out of range")?,
     S::Date(v) => B::Date(v),
     S::Time(v) => B::Time(v),
     S::TimeTz(t, z) => B::TimeTz(t, z),
@@ -258,17 +263,23 @@ pub(crate) fn spi_datum_to_base(datum: SpiDatum<'_>) -> anydb_base::OwnedDatum {
     }),
     S::Vector(v) => B::Vector(v.to_vec()),
     S::Oid(v) => B::Oid(v),
-    S::Jsonb(v) => JsonbDoc::from_vec(v.as_bytes().to_vec()).map_or(B::Null, B::Jsonb),
+    S::Jsonb(v) => JsonbDoc::from_vec(v.as_bytes().to_vec())
+      .map(B::Jsonb)
+      .map_err(|_err| "invalid jsonb payload")?,
     S::Inet(v) => match v {
-      InetAddr::V4 { addr, prefix } => {
-        Ipv4Net::new(addr.into(), prefix).map_or(B::Null, |net| B::Inet(net.into()))
-      }
-      InetAddr::V6 { addr, prefix } => {
-        Ipv6Net::new(addr.into(), prefix).map_or(B::Null, |net| B::Inet(net.into()))
-      }
+      InetAddr::V4 { addr, prefix } => Ipv4Net::new(addr.into(), prefix)
+        .map(|net| B::Inet(net.into()))
+        .map_err(|_err| "invalid IPv4 inet prefix length")?,
+      InetAddr::V6 { addr, prefix } => Ipv6Net::new(addr.into(), prefix)
+        .map(|net| B::Inet(net.into()))
+        .map_err(|_err| "invalid IPv6 inet prefix length")?,
     },
-    S::Numeric(v) => anydb_tuple::decode_decimal(v.as_bytes()).map_or(B::Null, B::Numeric),
-    S::Array(v) => SqlArray::from_raw_bytes(v.as_bytes().to_vec().into()).map_or(B::Null, B::Array),
+    S::Numeric(v) => anydb_tuple::decode_decimal(v.as_bytes())
+      .map(B::Numeric)
+      .map_err(|_err| "invalid numeric datum")?,
+    S::Array(v) => SqlArray::from_raw_bytes(v.as_bytes().to_vec().into())
+      .map(B::Array)
+      .map_err(|_err| "invalid array datum")?,
     S::MacAddr(v) => B::MacAddr(v),
     S::MacAddr8(v) => B::MacAddr8(v),
     S::Hash16(v) => B::Hash16(v),
@@ -276,23 +287,25 @@ pub(crate) fn spi_datum_to_base(datum: SpiDatum<'_>) -> anydb_base::OwnedDatum {
     S::Bit(v) => B::Bit(v.to_owned_buf()),
     S::TsVector(v) => B::TsVector(v.to_owned_buf()),
     S::TsQuery(v) => B::TsQuery(v.to_owned_buf()),
-  }
+  })
 }
 
 /// Converts an owned `anydb_spi_type::OwnedDatum` into `anydb_base::OwnedDatum`,
 /// moving owned text/bytea/vector buffers without extra copies.
-pub(crate) fn spi_to_base_datum(datum: anydb_spi_type::OwnedDatum) -> anydb_base::OwnedDatum {
+pub(crate) fn spi_to_base_datum(
+  datum: anydb_spi_type::OwnedDatum,
+) -> core::result::Result<anydb_base::OwnedDatum, &'static str> {
   use anydb_base::OwnedDatum as B;
   use anydb_spi_type::OwnedDatum as S;
-  match datum {
+  Ok(match datum {
     S::Text(v) => B::Text(v.into_string().into()),
     S::Bytea(v) => B::Bytea(v.into_vec().into()),
     S::Vector(v) => B::Vector(v.into_vec()),
     S::Bit(v) => B::Bit(v),
     S::TsVector(v) => B::TsVector(v),
     S::TsQuery(v) => B::TsQuery(v),
-    other => spi_datum_to_base(other.as_datum()),
-  }
+    other => spi_datum_to_base(other.as_datum())?,
+  })
 }
 
 /// Borrows `anydb_base::OwnedDatum` zero-copy into `anydb_spi_type::Datum`.

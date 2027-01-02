@@ -18,6 +18,13 @@ mod partition;
 mod publication;
 mod table;
 
+/// Parsed `CREATE DATABASE` / `ALTER DATABASE` components (`GV8_06`).
+pub(super) struct ParsedDatabaseOpts {
+  pub option_li: NodeList,
+  pub owner: Option<NodeList>,
+  pub opts: DatabaseOpts,
+}
+
 impl<'a> Parser<'a> {
   /// Parses `CREATE`.
   pub(crate) fn parse_create_stmt(&mut self, start: u32) -> Result<StmtId> {
@@ -161,12 +168,12 @@ impl<'a> Parser<'a> {
     self.bump()?;
     let name = self.parse_name_any()?;
     self.eat_word(word::WITH)?;
-    let (option_li, owner, opts) = self.parse_database_options(false)?;
+    let parsed = self.parse_database_options(false)?;
     Ok(DatabaseDef {
       name,
-      option_li,
-      owner,
-      opts,
+      option_li: parsed.option_li,
+      owner: parsed.owner,
+      opts: parsed.opts,
       span: self.span_from(start),
     })
   }
@@ -175,7 +182,7 @@ impl<'a> Parser<'a> {
   pub(super) fn parse_database_options(
     &mut self,
     allow_rename: bool,
-  ) -> Result<(NodeList, Option<NodeList>, DatabaseOpts)> {
+  ) -> Result<ParsedDatabaseOpts> {
     let mut option_li: SmallVec<[NodeId; 8]> = SmallVec::new();
     let mut owner = None;
     let mut opts = DatabaseOpts::default();
@@ -202,12 +209,17 @@ impl<'a> Parser<'a> {
         let guc_name = guc.as_str().to_owned();
         if self.eat_kw(word::FROM)? {
           self.expect_word("current")?;
+          opts.from_current_li.push(guc_name);
           continue;
         }
         if !self.eat_tag(Tag::Eq)? {
           self.expect_word(word::TO)?;
         }
-        let val = self.parse_database_set_val()?;
+        let mut val = self.parse_database_set_val()?;
+        while self.eat_tag(Tag::Comma)? {
+          val.push_str(", ");
+          val.push_str(&self.parse_database_set_val()?);
+        }
         opts.set_param_li.push((guc_name, val));
         continue;
       }
@@ -261,7 +273,11 @@ impl<'a> Parser<'a> {
         return Err(self.unexpected());
       }
     }
-    Ok((self.arena.push_list(option_li), owner, opts))
+    Ok(ParsedDatabaseOpts {
+      option_li: self.arena.push_list(option_li),
+      owner,
+      opts,
+    })
   }
 
   fn last_name_ident(&self, list: NodeList) -> Option<String> {
@@ -275,7 +291,8 @@ impl<'a> Parser<'a> {
       })
   }
 
-  fn parse_database_bool(&mut self) -> Result<bool> {
+  /// Parses a single database boolean option value (`TRUE`/`FALSE`/`ON`/`OFF`/`1`/`0`).
+  pub(super) fn parse_database_bool(&mut self) -> Result<bool> {
     match &self.cur.kind {
       TokenKind::Number { text, .. } => {
         let val = match *text {

@@ -61,6 +61,7 @@ pub(crate) struct FkRefCache {
   /// One logical parent per leaf, or None if the leaf is also referenced directly.
   phys_parent: HashMap<i64, Option<TableId>>,
   undo_li: Vec<Rc<FkCacheKey>>,
+  undo_bytes: usize,
   savepoint_li: SavepointStack<usize>,
 }
 
@@ -78,8 +79,16 @@ impl FkRefCache {
       return;
     }
     let bytes = key_heap_bytes(&key);
+    let undo_active = !self.savepoint_li.is_empty();
     if self.entries.len() >= MAX_FK_CACHE_ENTRIES
       || self.entry_bytes.saturating_add(bytes) > MAX_FK_CACHE_BYTES
+      || (undo_active
+        && (self.undo_li.len() >= MAX_FK_CACHE_ENTRIES
+          || self
+            .undo_bytes
+            .saturating_add(self.entry_bytes)
+            .saturating_add(bytes)
+            > MAX_FK_CACHE_BYTES))
     {
       // Skip caching above budget; FK checks fall back safely to authoritative KEY SHARE probes.
       return;
@@ -94,7 +103,8 @@ impl FkRefCache {
       *source = None;
     }
     let shared_key = Rc::new(key);
-    if !self.savepoint_li.is_empty() {
+    if undo_active {
+      self.undo_bytes = self.undo_bytes.saturating_add(bytes);
       self.undo_li.push(Rc::clone(&shared_key));
     }
     self.entry_bytes = self.entry_bytes.saturating_add(bytes);
@@ -174,6 +184,7 @@ impl FkRefCache {
     self.savepoint_li.release(name);
     if self.savepoint_li.is_empty() {
       self.undo_li.clear();
+      self.undo_bytes = 0;
     }
   }
 
@@ -186,6 +197,7 @@ impl FkRefCache {
       return;
     };
     for key in self.undo_li.drain(mark..) {
+      self.undo_bytes = self.undo_bytes.saturating_sub(key_heap_bytes(&key));
       if let Some((removed, _)) = self.entries.remove_entry(&key) {
         self.entry_bytes = self.entry_bytes.saturating_sub(key_heap_bytes(&removed));
       }
@@ -203,6 +215,7 @@ impl FkRefCache {
     self.parent_col_sets.clear();
     self.phys_parent.clear();
     self.undo_li.clear();
+    self.undo_bytes = 0;
     self.savepoint_li.clear();
   }
 }

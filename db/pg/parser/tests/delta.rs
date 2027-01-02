@@ -683,4 +683,42 @@ fn gv8_06_database_opts_structured_ast() {
   };
   assert_eq!(drop_force.kind, DropKind::Database);
   assert!(drop_force.force);
+
+  for (sql, want_force) in [
+    ("DROP DATABASE app WITH (FORCE TRUE)", true),
+    ("DROP DATABASE app WITH (FORCE FALSE)", false),
+    ("DROP DATABASE app (FORCE)", true),
+    ("DROP DATABASE app (FORCE FALSE)", false),
+  ] {
+    let parsed = parsed!(sql);
+    let Stmt::Drop(stmt) = parsed.stmt(parsed.stmt_li[0]) else {
+      panic!("expected DROP DATABASE for {sql}");
+    };
+    assert_eq!(stmt.kind, DropKind::Database);
+    assert_eq!(stmt.force, want_force, "{sql}");
+  }
+
+  let parsed = parsed!("ALTER DATABASE app SET search_path = s1, s2");
+  let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
+    panic!("expected ALTER DATABASE SET search_path");
+  };
+  let AlterObject::Database(def) = &alter.object else {
+    panic!("expected AlterObject::Database");
+  };
+  assert_eq!(
+    def.opts.set_param_li,
+    vec![(String::from("search_path"), String::from("s1, s2"))]
+  );
+
+  let parsed = parsed!("ALTER DATABASE app SET statement_timeout FROM CURRENT");
+  let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
+    panic!("expected ALTER DATABASE FROM CURRENT");
+  };
+  let AlterObject::Database(def) = &alter.object else {
+    panic!("expected AlterObject::Database");
+  };
+  assert_eq!(
+    def.opts.from_current_li,
+    vec![String::from("statement_timeout")]
+  );
 }

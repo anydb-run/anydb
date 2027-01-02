@@ -166,14 +166,19 @@ impl<'a> Parser<'a> {
       None
     };
     let mut force = false;
-    if self.eat_word(word::WITH)? {
+    let has_with = self.eat_word(word::WITH)?;
+    if has_with || (kind == DropKind::Database && self.tag() == Tag::LParen) {
       if kind != DropKind::Database {
         return Err(self.unexpected());
       }
       self.expect_tag(Tag::LParen)?;
       loop {
         if self.eat_word(word::FORCE)? {
-          force = true;
+          force = if matches!(self.tag(), Tag::Comma | Tag::RParen) {
+            true
+          } else {
+            self.parse_database_bool()?
+          };
         } else {
           return Err(self.unexpected());
         }
@@ -204,6 +209,7 @@ impl<'a> Parser<'a> {
         || self.is_kw(word::CASCADE)
         || self.is_kw(word::RESTRICT)
         || self.is_kw(word::WITH)
+        || (kind == DropKind::Database && self.tag() == Tag::LParen)
       {
         break;
       }

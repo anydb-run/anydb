@@ -564,14 +564,14 @@ impl<
     if func_def.volatility == PluginVolatility::Volatile {
       return self.eval_volatile_plugin_scalar(&target, arg_li, scope);
     }
-    with_borrowed_spi_args(
+    let out = with_borrowed_spi_args(
       &self.numeric_scratch,
       &self.numeric_span_scratch,
       arg_li,
       |borrowed| self.invoke_cached_target(&target, borrowed, scope),
     )
-    .map(spi_to_base_datum)
-    .map_err(plugin_err_to_exec)
+    .map_err(plugin_err_to_exec)?;
+    spi_to_base_datum(out).map_err(ExecError::Invalid)
   }
 
   fn eval_plugin_set(
@@ -611,7 +611,7 @@ impl<
       },
     )
     .map_err(plugin_err_to_exec);
-    let out = res.map(|()| drain_set_buf_rows(&mut set_buf));
+    let out = res.and_then(|()| drain_set_buf_rows(&mut set_buf));
     set_buf.clear();
     let mut slot = self.set_buf.borrow_mut();
     if set_buf.cell_li.capacity() > slot.cell_li.capacity() {

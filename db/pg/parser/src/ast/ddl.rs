@@ -107,6 +107,8 @@ pub struct DatabaseOpts {
   pub allow_connections: Option<bool>,
   /// `SET <param> [= | TO] <value>` pairs.
   pub set_param_li: Vec<(String, String)>,
+  /// `SET <param> FROM CURRENT` names.
+  pub from_current_li: Vec<String>,
   /// `RESET <param>` names.
   pub reset_param_li: Vec<String>,
   /// `RENAME TO <new_name>` target.

@@ -6,8 +6,9 @@ use core::{
 };
 
 use anydb_pg_abi::{
-  AbiScope, FunctionCallInfoBaseData, NullableDatum, PgAbiHost, clear_db_runtime,
-  has_pending_error, mem_stat, owned_from_pg_array, reset_pending_error,
+  AbiError, AbiScope, FunctionCallInfoBaseData, NullableDatum, PgAbiHost, clear_db_runtime,
+  has_pending_error, mem_stat, owned_from_pg_array, parse_created_type_def, reset_pending_error,
+  take_pending_error,
 };
 use anydb_spi_type::{DatabaseId, SqlType, TenantId};
 
@@ -61,6 +62,7 @@ unsafe extern "C" {
   ) -> *mut c_void;
   fn cstring_to_text_with_len(s: *const c_char, n: c_int) -> *mut c_void;
   fn pq_endtypsend(buf: *mut RawStringInfo) -> *mut c_void;
+  unsafe extern "C" fn pg_detoast_datum(datum: *mut c_void) -> *mut c_void;
   fn uuid_in(fcinfo: *mut FunctionCallInfoBaseData) -> usize;
   fn uuid_out(fcinfo: *mut FunctionCallInfoBaseData) -> usize;
   fn numeric_cmp(fcinfo: *mut FunctionCallInfoBaseData) -> usize;
@@ -291,4 +293,63 @@ fn gv7_34_and_gv7_53_varlena_bounds_maxdim_and_numeric_truncation() {
     pfree(trunc_num);
     pfree(zero_num);
   }
+
+  // 5. pg_detoast_datum must reject compressed varlena (0x02 tag) with 0A000 and
+  // corrupt 4-byte varlena (total_len < 4) preserving SQLSTATE 22023.
+  unsafe extern "C" fn probe_compressed_detoast(_fc: *mut FunctionCallInfoBaseData) -> usize {
+    let bad = 0x02_u32.to_le_bytes();
+    // SAFETY: Tests compressed 4B header tag rejection inside trampoline.
+    let _ = unsafe { pg_detoast_datum((&raw const bad).cast_mut().cast::<c_void>()) };
+    0
+  }
+  // SAFETY: Protected by C sigsetjmp trampoline.
+  unsafe { anydb_abi_call_v1(probe_compressed_detoast, null_mut(), &raw mut jumped) };
+  assert_eq!(jumped, 1);
+  assert!(matches!(take_pending_error(), AbiError::PgError(ref d) if d.sqlstate == "0A000"));
+
+  unsafe extern "C" fn probe_short_hdr_detoast(_fc: *mut FunctionCallInfoBaseData) -> usize {
+    let bad = (2_u32 << 2).to_le_bytes();
+    // SAFETY: Tests corrupt 4B total_len < VARHDRSZ rejection inside trampoline.
+    let _ = unsafe { pg_detoast_datum((&raw const bad).cast_mut().cast::<c_void>()) };
+    0
+  }
+  // SAFETY: Protected by C sigsetjmp trampoline.
+  unsafe { anydb_abi_call_v1(probe_short_hdr_detoast, null_mut(), &raw mut jumped) };
+  assert_eq!(jumped, 1);
+  assert!(matches!(take_pending_error(), AbiError::PgError(ref d) if d.sqlstate == "22023"));
+
+  // 6. construct_md_array must reject elmlen == -1 && !isnull && datum == 0.
+  unsafe extern "C" fn probe_null_varlena_elem(_fc: *mut FunctionCallInfoBaseData) -> usize {
+    let mut dims = [1_i32];
+    let mut lbs = [1_i32];
+    let mut val = [0_usize];
+    let mut nulls = [false];
+    // SAFETY: Tests fail-closed rejection of non-null varlena with null datum pointer.
+    let _ = unsafe {
+      construct_md_array(
+        val.as_mut_ptr(),
+        nulls.as_mut_ptr(),
+        1,
+        dims.as_mut_ptr(),
+        lbs.as_mut_ptr(),
+        TEXTOID,
+        -1,
+        false,
+        b'i',
+      )
+    };
+    0
+  }
+  // SAFETY: Protected by C sigsetjmp trampoline.
+  unsafe { anydb_abi_call_v1(probe_null_varlena_elem, null_mut(), &raw mut jumped) };
+  assert_eq!(jumped, 1);
+  reset_pending_error();
+
+  // 7. parse_created_type_def must fail closed when INPUT= or OUTPUT= omits routine name.
+  let bad_in = parse_created_type_def("CREATE TYPE custom_bad (INPUT = , OUTPUT = custom_out)")
+    .expect_err("missing INPUT routine name must fail");
+  assert!(matches!(bad_in, AbiError::ControlParse(_)), "{bad_in:?}");
+  let bad_out = parse_created_type_def("CREATE TYPE custom_bad (INPUT = custom_in, OUTPUT = )")
+    .expect_err("missing OUTPUT routine name must fail");
+  assert!(matches!(bad_out, AbiError::ControlParse(_)), "{bad_out:?}");
 }

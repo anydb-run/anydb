@@ -511,14 +511,20 @@ pub fn parse_created_type_def(stmt: &str) -> Result<Option<PluginTypeDef>> {
     idx += 1;
     match opt_key.as_str() {
       "input" => {
-        if let Some(routine) = parse_qualified_name(&tokens, &mut idx) {
-          input_func = Some(Cow::Owned(routine));
-        }
+        let Some(routine) = parse_qualified_name(&tokens, &mut idx) else {
+          return Err(AbiError::ControlParse(format!(
+            "CREATE TYPE \"{name}\" INPUT option missing function name"
+          )));
+        };
+        input_func = Some(Cow::Owned(routine));
       }
       "output" => {
-        if let Some(routine) = parse_qualified_name(&tokens, &mut idx) {
-          output_func = Some(Cow::Owned(routine));
-        }
+        let Some(routine) = parse_qualified_name(&tokens, &mut idx) else {
+          return Err(AbiError::ControlParse(format!(
+            "CREATE TYPE \"{name}\" OUTPUT option missing function name"
+          )));
+        };
+        output_func = Some(Cow::Owned(routine));
       }
       "like" => {
         let Some(like_name) = parse_qualified_name(&tokens, &mut idx) else {

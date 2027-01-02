@@ -498,6 +498,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
       .collect()
   }
 
+  fn take_notification_overflow(&mut self) -> bool {
+    self.engine.tier2.take_pending_overflow(self.env.tier2_id)
+  }
+
   fn has_listen(&self) -> bool {
     self.engine.tier2.is_listening(self.env.tier2_id)
   }

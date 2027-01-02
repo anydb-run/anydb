@@ -503,7 +503,11 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> StaticCursor<B, 
       .map_err(scan_error)?;
       let mut row = Vec::with_capacity(self.projection.len() + self.sys_col_li.len());
       for &cid in &self.projection {
-        row.push(decoded.get(cid).map_or(OwnedDatum::Null, spi_datum_to_base));
+        let cell = match decoded.get(cid) {
+          Some(raw) => spi_datum_to_base(raw).map_err(ExecError::Invalid)?,
+          None => OwnedDatum::Null,
+        };
+        row.push(cell);
       }
       for sys in &self.sys_col_li {
         row.push(match sys {

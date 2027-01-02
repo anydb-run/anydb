@@ -414,6 +414,11 @@ pub trait SqlSessionSpi {
   /// Notifications delivered to this session and not yet consumed.
   fn take_notification_li(&mut self) -> Vec<NotificationItem>;
 
+  /// Whether any queued asynchronous notifications were dropped due to queue overflow since last check.
+  fn take_notification_overflow(&mut self) -> bool {
+    false
+  }
+
   /// Whether the session listens on at least one notification channel.
   fn has_listen(&self) -> bool;
 
@@ -553,6 +558,9 @@ pub trait SessionGucSpi {
 pub trait SessionNotifySpi {
   fn wait_notification(&mut self, abort: &AbortToken) -> impl Future<Output = ()>;
   fn take_notification_li(&mut self) -> Vec<NotificationItem>;
+  fn take_notification_overflow(&mut self) -> bool {
+    false
+  }
   fn has_listen(&self) -> bool;
 }
 
@@ -684,6 +692,9 @@ impl<T: SqlSessionSpi> SessionNotifySpi for T {
   }
   fn take_notification_li(&mut self) -> Vec<NotificationItem> {
     SqlSessionSpi::take_notification_li(self)
+  }
+  fn take_notification_overflow(&mut self) -> bool {
+    SqlSessionSpi::take_notification_overflow(self)
   }
   fn has_listen(&self) -> bool {
     SqlSessionSpi::has_listen(self)

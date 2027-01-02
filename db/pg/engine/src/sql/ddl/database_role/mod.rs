@@ -27,7 +27,7 @@ use super::{
   parse_util::node_list_name,
   predefined_role,
   prelude::*,
-  role_sql::{parse_role_def_opt, timeout_opts_from_pairs},
+  role_sql::{parse_role_def_opt, timeout_opts_from_db_opts},
 };
 use crate::{Error as EmbedError, engine::normalize_db_name};
 
@@ -135,7 +135,7 @@ pub(super) async fn exec_create_database<
   }
 
   let template_db_id = match template_name {
-    Some(tpl) => {
+    Some(tpl) if !tpl.eq_ignore_ascii_case("default") => {
       let cached = resolve_database_id(engine, org_id, tpl, budget).await?;
       if cached.is_none()
         && !tpl.eq_ignore_ascii_case("template0")
@@ -148,7 +148,7 @@ pub(super) async fn exec_create_database<
       }
       cached
     }
-    None => None,
+    _ => None,
   };
   if let Some(src_db_id) = template_db_id
     && let Some(src_meta) = engine
@@ -279,7 +279,7 @@ pub(super) async fn exec_alter_database<
   if let Some(val) = def.opts.allow_connections {
     db_meta.allow_connections = val;
   }
-  let timeout_li = timeout_opts_from_pairs(&def.opts.set_param_li, &def.opts.reset_param_li)?;
+  let timeout_li = timeout_opts_from_db_opts(&def.opts)?;
   apply_timeout_set(&timeout_li, &mut db_meta.timeout_ceiling);
   let org_policy = engine
     .get_org(org_id, budget)
