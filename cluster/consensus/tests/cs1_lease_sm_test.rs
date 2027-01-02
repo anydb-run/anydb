@@ -166,6 +166,32 @@ fn cs1_19_rejects_zero_ttl_zero_prev_gen_and_max_prev_gen_overflow() {
   let mut owned = Vec::new();
   sm.for_each_owner_lease(10, |shard, epoch| owned.push((shard, epoch)));
   assert_eq!(owned, vec![(7, 2)]);
+
+  // Snapshot with fenced_epoch = u64::MAX must also reject BeginHandoff as business error.
+  let max_ep_snap = try_encode_snapshot_entries(&[(
+    8,
+    ShardAuthEntry {
+      fenced_epoch: u64::MAX,
+      state: ShardLeaseState::Empty,
+    },
+  )])
+  .unwrap();
+  sm.apply_snapshot(SpiSlot(6), &max_ep_snap, 220).unwrap();
+  let ep_overflow = sm
+    .apply_cmd(
+      SpiSlot(7),
+      LeaseCmd::BeginHandoff {
+        shard: 8,
+        owner: 10,
+        expected_epoch: u64::MAX,
+        expected_gen: 0,
+        elapsed_ms: 0,
+      },
+      230,
+    )
+    .unwrap()
+    .unwrap_err();
+  assert!(matches!(ep_overflow, DriverErr::InvalidInput(_)));
 }
 
 #[test]

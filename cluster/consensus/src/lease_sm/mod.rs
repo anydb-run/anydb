@@ -306,12 +306,7 @@ impl LeaseStateMachine {
               expected: Epoch(entry.auth.fenced_epoch),
               actual: Epoch(expected_epoch),
             })
-          } else {
-            let new_epoch = entry
-              .auth
-              .fenced_epoch
-              .checked_add(1)
-              .ok_or_else(|| DriverErr::InvalidInput("lease epoch overflow".into()))?;
+          } else if let Some(new_epoch) = entry.auth.fenced_epoch.checked_add(1) {
             entry.auth.fenced_epoch = new_epoch;
             entry.auth.state = ShardLeaseState::Pending {
               owner,
@@ -327,6 +322,8 @@ impl LeaseStateMachine {
               },
               0,
             )))
+          } else {
+            Err(DriverErr::InvalidInput("lease epoch overflow".into()))
           }
         } else if expected_epoch != 0 {
           Err(DriverErr::StaleEpoch {
@@ -482,25 +479,26 @@ impl LeaseStateMachine {
             } else if down_or_retired {
               Err(DriverErr::Fenced)
             } else if s_seq == prev_gen {
-              let next_seq = s_seq
-                .checked_add(1)
-                .ok_or_else(|| DriverErr::InvalidInput("lease seq overflow".into()))?;
-              entry.auth.state = ShardLeaseState::Serviceable {
-                owner,
-                epoch,
-                seq: next_seq,
-                ttl_ms,
-              };
-              entry.obs_at_ms = Some(local_now_ms);
-              Ok(Some((
-                LeaseGrant {
-                  shard: ShardId(shard),
-                  owner: NodeId(owner),
-                  epoch: Epoch(epoch),
-                  expire_ms: DeadlineMs(local_now_ms.saturating_add(ttl_ms)),
-                },
-                next_seq,
-              )))
+              if let Some(next_seq) = s_seq.checked_add(1) {
+                entry.auth.state = ShardLeaseState::Serviceable {
+                  owner,
+                  epoch,
+                  seq: next_seq,
+                  ttl_ms,
+                };
+                entry.obs_at_ms = Some(local_now_ms);
+                Ok(Some((
+                  LeaseGrant {
+                    shard: ShardId(shard),
+                    owner: NodeId(owner),
+                    epoch: Epoch(epoch),
+                    expire_ms: DeadlineMs(local_now_ms.saturating_add(ttl_ms)),
+                  },
+                  next_seq,
+                )))
+              } else {
+                Err(DriverErr::InvalidInput("lease seq overflow".into()))
+              }
             } else if prev_gen > 0 && prev_gen.checked_add(1) == Some(s_seq) {
               if s_ttl_ms != ttl_ms {
                 Err(DriverErr::InvalidInput("mismatched lease ttl_ms".into()))
