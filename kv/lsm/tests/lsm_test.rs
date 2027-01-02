@@ -53,7 +53,7 @@ async fn put_get_delete_flush_and_hybrid_cache_hits() {
   assert_eq!(v1, b"value-00042-padding-0123456789");
   let stats1 = lsm.cache_stats();
   assert_eq!(stats1.obj_fetch, 2);
-  assert!(stats1.mem_hit >= 2);
+  assert_eq!(stats1.mem_hit, 0);
 
   // Second read hits S3Fifo memory cache directly with zero extra object fetches.
   let v2 = lsm.get(b"row:00042").await.unwrap().unwrap();
@@ -240,7 +240,7 @@ async fn if25_lsm_runs_identically_on_mock_block_cache_spi() {
   assert_eq!(val, b"v:0042-payload-padding");
   let s1 = lsm.cache_stat();
   assert_eq!(s1.misses, 2);
-  assert!(s1.hits >= 2);
+  assert_eq!(s1.hits, 0);
 
   let val2 = lsm.get(b"k:0042").await.unwrap().unwrap();
   assert_eq!(val2, val);

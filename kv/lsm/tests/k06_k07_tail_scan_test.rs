@@ -133,12 +133,14 @@ async fn k06_cold_get_coalesces_tail_to_two_origin_reads_and_warm_zero() {
   );
   assert!(cold_reads[0].1.len <= 64 * 1024);
   assert_eq!(lsm.cache_stat().misses, 2);
-  assert!(lsm.cache_stat().hits >= 2);
+  assert_eq!(lsm.cache_stat().hits, 0);
 
   obj.clear_reads();
   let got_warm = lsm.get(b"row:00042").await.unwrap();
   assert_eq!(got_warm, got);
   assert!(obj.reads().is_empty());
+  assert_eq!(lsm.cache_stat().misses, 2);
+  assert!(lsm.cache_stat().hits >= 4);
 }
 
 #[hio::test]
