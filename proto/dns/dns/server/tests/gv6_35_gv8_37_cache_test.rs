@@ -1,7 +1,14 @@
 //! Regression tests for GV6_35 (ancestor wildcard deps), GV8_37 (monotonic TTL),
 //! and FD2_26 (u32 DKIM enc_key_ver > 255).
 
-use core::time::Duration;
+use core::{
+  future::Future,
+  hint::spin_loop,
+  net::SocketAddr,
+  pin::pin,
+  task::{Context, Poll, Waker},
+  time::Duration,
+};
 use std::rc::Rc;
 
 use anydb_dns_core::{DKIM_ALG_ED25519, DkimOpenReq, DnsPlane, RecordReq, decrypt_dkim_txt_value};
@@ -10,14 +17,32 @@ use anydb_mock_kv::MemKvStore;
 use anydb_spi_kv::{CdcCursor, CdcSource};
 use anydb_spi_type::TenantId;
 use dns_wire::{QType, RCode, RData};
-use hio_dns::DnsZoneSpi;
+use hio_dns::{DnsQuery, DnsZoneSpi};
 use hio_exec::Executor;
 use hio_mock::MockDriver;
 use hio_trait::DriverCfg;
 use mail_auth_core::{DkimKeyring, dkim_aad, ed25519_from_seed, seal_dkim_secret};
 
-mod common;
-use common::{block_on, query};
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let mut cx = Context::from_waker(Waker::noop());
+  loop {
+    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+      return out;
+    }
+    spin_loop();
+  }
+}
+
+fn query<'a>(name: &'a str, qtype: QType) -> DnsQuery<'a> {
+  DnsQuery {
+    name_norm: name,
+    qname_raw: name,
+    qtype,
+    client: SocketAddr::from(([127, 0, 0, 1], 5300)),
+    is_tcp: false,
+  }
+}
 
 fn tenant(raw: u64) -> TenantId {
   TenantId::new(raw).expect("tenant")

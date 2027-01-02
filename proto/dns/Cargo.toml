@@ -31,10 +31,6 @@ transmute_ptr_to_ptr = "deny"
 useless_transmute = "deny"
 transmutes_expressible_as_ptr_casts = "deny"
 
-[workspace.dependencies.anydb_base]
-path = "../../type/core/base"
-version = "0.1.4"
-
 [workspace.dependencies.anydb_spi_tenant]
 path = "../../spi/tenant"
 version = "0.1.0"

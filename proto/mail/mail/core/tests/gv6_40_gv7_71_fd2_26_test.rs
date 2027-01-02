@@ -19,7 +19,7 @@ use anydb_mock_obj::MemObjStore;
 use anydb_rel_sys::{OutboxEntry, OutboxEnvelope};
 use anydb_spi_kv::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, PutCond};
-use anydb_spi_rel::{RelCatalog, RelRow, StaticTable};
+use anydb_spi_rel::{RelStaticTable, RelTxn, StaticTable};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId};
 use anydb_store::KvRelEngine;
@@ -105,7 +105,12 @@ fn gv6_40_mail_blob_coord_roundtrips_and_isolates_distinct_coordinates() {
     let tid = tenant(40);
     let rel = KvRelEngine::new(kv);
     let schema = OutboxEntry::SCHEMA;
-    rel.register_static(&schema);
+    rel.register_static_table(&schema);
+    rel.register_table(
+      schema
+        .to_table_meta()
+        .with_db_schema(DatabaseId::new(1), SchemaId::new(1)),
+    );
 
     // Stage an active Table 99 event referencing Worker { message_id: 99 },
     // while Forward { outbox_id: 99 } is an unreferenced orphan awaiting reclaim.
@@ -331,7 +336,7 @@ fn fd2_26_dkim_key_record_supports_u32_enc_key_ver_above_u8_max() {
     assert_eq!(exported.len(), 256);
 
     let ensured = plane
-      .ensure_dkim_public_slots(tid, domain.domain_id, false, 20)
+      .dkim_ensure_public_slots(tid, domain.domain_id, &domain.domain_norm, false, 20)
       .await
       .expect("ensure public slots");
     assert!(!ensured.created);
