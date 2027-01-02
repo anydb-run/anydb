@@ -513,8 +513,8 @@ fn r2l4_06_shard_hint_capacity_is_bounded() {
   }
   assert_eq!(view.shard_hint_len(), MAX_SHARD_HINTS);
 
-  // At capacity, a same-epoch new shard hint must not grow unboundedly.
-  assert!(!view.apply_override_hint(
+  // At capacity, a fresh same-epoch shard hint still makes progress by evicting the LRU entry.
+  assert!(view.apply_override_hint(
     ShardId(MAX_SHARD_HINTS as u64 + 1),
     OwnerOverride {
       owner: NodeId(1),
@@ -524,8 +524,9 @@ fn r2l4_06_shard_hint_capacity_is_bounded() {
     },
   ));
   assert_eq!(view.shard_hint_len(), MAX_SHARD_HINTS);
+  assert_eq!(view.match_shard_hint(ShardId(0), DeadlineMs(10)), None);
 
-  // A strictly higher-epoch failover hint replaces the lowest-epoch entry and stays bounded.
+  // A strictly higher-epoch failover hint replaces the next LRU entry and stays bounded.
   assert!(view.apply_override_hint(
     ShardId(MAX_SHARD_HINTS as u64 + 2),
     OwnerOverride {
@@ -540,8 +541,8 @@ fn r2l4_06_shard_hint_capacity_is_bounded() {
     view.match_shard_hint(ShardId(MAX_SHARD_HINTS as u64 + 2), DeadlineMs(10)),
     Some((NodeId(2), Epoch(5)))
   );
-  // Lowest shard id at Epoch(1) (ShardId(0)) was deterministically evicted.
-  assert_eq!(view.match_shard_hint(ShardId(0), DeadlineMs(10)), None);
+  // ShardId(1) was deterministically evicted as next LRU entry.
+  assert_eq!(view.match_shard_hint(ShardId(1), DeadlineMs(10)), None);
 }
 
 #[test]

@@ -310,7 +310,11 @@ pub(super) fn try_encode_snapshot_iter(
 ) -> DriverResult<Vec<u8>> {
   let count = u32::try_from(len)
     .map_err(|_| DriverErr::InvalidInput("lease snapshot exceeds u32::MAX entries".into()))?;
-  let mut out = Vec::with_capacity(SNAP_HDR_BYTES + len * SNAP_ENTRY_BYTES);
+  let cap = len
+    .checked_mul(SNAP_ENTRY_BYTES)
+    .and_then(|n| n.checked_add(SNAP_HDR_BYTES))
+    .ok_or_else(|| DriverErr::InvalidInput("lease snapshot size overflow".into()))?;
+  let mut out = Vec::with_capacity(cap);
   out.extend_from_slice(&SNAP_MAGIC);
   out.extend_from_slice(&count.to_le_bytes());
   for (shard, entry) in entries {
@@ -332,8 +336,12 @@ pub fn try_encode_snapshot(map: &HashMap<u64, ShardAuthEntry>) -> DriverResult<V
   try_encode_snapshot_entries(&entry_li)
 }
 
-/// Decodes and validates a snapshot image produced by [`try_encode_snapshot`].
-pub fn decode_snapshot(raw: &[u8]) -> DriverResult<HashMap<u64, ShardAuthEntry>> {
+/// Streams and validates every `(shard, entry)` pair from a snapshot image without building
+/// an intermediate map.
+pub fn decode_snapshot_each(
+  raw: &[u8],
+  mut on_entry: impl FnMut(u64, ShardAuthEntry) -> DriverResult<()>,
+) -> DriverResult<usize> {
   if raw.len() < SNAP_HDR_BYTES || raw[..4] != SNAP_MAGIC {
     return Err(DriverErr::Internal("corrupt lease snapshot magic".into()));
   }
@@ -345,7 +353,6 @@ pub fn decode_snapshot(raw: &[u8]) -> DriverResult<HashMap<u64, ShardAuthEntry>>
     return Err(DriverErr::Internal("corrupt lease snapshot length".into()));
   }
 
-  let mut map = HashMap::with_capacity(count.min(4096));
   for chunk in raw[SNAP_HDR_BYTES..].as_chunks::<SNAP_ENTRY_BYTES>().0 {
     let shard = read_u64_le(&chunk[0..8])?;
     let fenced_epoch = read_u64_le(&chunk[8..16])?;
@@ -364,7 +371,7 @@ pub fn decode_snapshot(raw: &[u8]) -> DriverResult<HashMap<u64, ShardAuthEntry>>
         ShardLeaseState::Empty
       }
       STATE_PENDING => {
-        if f1 == 0 || f1 > fenced_epoch || f2 != 0 || f3 != 0 {
+        if f1 == 0 || f1 != fenced_epoch || f2 != 0 || f3 != 0 {
           return Err(DriverErr::Internal(
             "corrupt lease snapshot: inconsistent pending epoch".into(),
           ));
@@ -375,7 +382,7 @@ pub fn decode_snapshot(raw: &[u8]) -> DriverResult<HashMap<u64, ShardAuthEntry>>
         }
       }
       STATE_SERVICEABLE => {
-        if f1 == 0 || f1 > fenced_epoch || f2 == 0 || f3 == 0 {
+        if f1 == 0 || f1 != fenced_epoch || f2 == 0 || f3 == 0 {
           return Err(DriverErr::Internal(
             "corrupt lease snapshot: inconsistent serviceable lease".into(),
           ));
@@ -393,15 +400,31 @@ pub fn decode_snapshot(raw: &[u8]) -> DriverResult<HashMap<u64, ShardAuthEntry>>
         ));
       }
     };
-    let entry = ShardAuthEntry {
-      fenced_epoch,
-      state,
-    };
+    on_entry(
+      shard,
+      ShardAuthEntry {
+        fenced_epoch,
+        state,
+      },
+    )?;
+  }
+  Ok(count)
+}
+
+/// Decodes and validates a snapshot image produced by [`try_encode_snapshot`].
+pub fn decode_snapshot(raw: &[u8]) -> DriverResult<HashMap<u64, ShardAuthEntry>> {
+  let mut map = HashMap::new();
+  let count = decode_snapshot_each(raw, |shard, entry| {
+    if map.is_empty() {
+      map.reserve(16);
+    }
     if map.insert(shard, entry).is_some() {
       return Err(DriverErr::Internal(
         "corrupt lease snapshot: duplicate shard".into(),
       ));
     }
-  }
+    Ok(())
+  })?;
+  let _ = count;
   Ok(map)
 }

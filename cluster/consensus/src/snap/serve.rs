@@ -235,11 +235,47 @@ pub(crate) fn parse_snap_req(first: &RpcFrame) -> Result<SnapStreamReq, (u16, St
   decode_msg::<SnapStreamReq>(&first.payload).map_err(|e| (ERR_BAD_REQUEST, e.to_string()))
 }
 
+async fn write_snap_frame_checked<St: RpcStream>(
+  stream: &mut St,
+  frame: &RpcFrame,
+  fin: bool,
+  ctx: &CallCtx,
+  call_budget: &CallBudget,
+) -> RpcResult<()> {
+  if let Err(err) = ctx.check() {
+    let (code, msg) = snap_ctx_err(&err);
+    return send_snap_err_and_fail(stream, code, msg, err)
+      .await
+      .map(|_| ());
+  }
+  let Some(rem) = call_budget.remaining() else {
+    return send_snap_err_and_fail(
+      stream,
+      ERR_DEADLINE_EXCEEDED,
+      "snapshot stream timeout",
+      RpcErr::Timeout,
+    )
+    .await
+    .map(|_| ());
+  };
+  match select(
+    ctx.cancelled(),
+    timeout(rem, write_rpc_frame(stream, frame, fin)),
+  )
+  .await
+  {
+    Either::Left(()) => Err(RpcErr::Canceled),
+    Either::Right(Ok(res)) => res,
+    Either::Right(Err(_)) => Err(RpcErr::Timeout),
+  }
+}
+
 async fn read_ext_chunk_exact<R: SnapPayloadReader>(
   reader: &mut R,
   offset: u64,
   want: usize,
   buf: &mut Vec<u8>,
+  scratch: &mut Vec<u8>,
 ) -> RpcResult<()> {
   buf.clear();
   if want == 0 {
@@ -261,15 +297,14 @@ async fn read_ext_chunk_exact<R: SnapPayloadReader>(
   returned.truncate(filled);
   *buf = returned;
 
-  let mut scratch = Vec::new();
   while filled < want {
     let rem = want - filled;
     scratch.clear();
     let (n, returned) = reader
-      .read_chunk_at(offset + filled as u64, rem, take(&mut scratch))
+      .read_chunk_at(offset + filled as u64, rem, take(scratch))
       .await
       .map_err(|e| RpcErr::Transport(e.to_string().into()))?;
-    scratch = returned;
+    *scratch = returned;
     if n == 0 {
       return Err(RpcErr::Transport("unexpected snapshot EOF".into()));
     }
@@ -298,20 +333,26 @@ async fn apply_credit_frame<St: RpcStream>(
     KIND_STREAM_ITEM => {
       let credit: SnapCreditMsg = decode_msg(&payload)?;
       let grant = credit.grant_bytes as usize;
-      if grant == 0 {
+      let in_flight = peer_win.saturating_sub(*avail_peer);
+      if grant == 0 || grant > in_flight {
+        let msg = if grant == 0 {
+          "zero snapshot credit grant"
+        } else {
+          "snapshot credit grant exceeds in-flight bytes"
+        };
         return send_snap_err_and_fail(
           stream,
           ERR_BAD_REQUEST,
-          "zero snapshot credit grant",
+          msg,
           RpcErr::Status {
             code: ERR_BAD_REQUEST,
-            msg: "zero snapshot credit grant".into(),
+            msg: msg.into(),
           },
         )
         .await
         .map(|_| ());
       }
-      *avail_peer = avail_peer.saturating_add(grant).min(peer_win);
+      *avail_peer += grant;
       held_guard.release_partial(grant);
       Ok(())
     }
@@ -326,66 +367,26 @@ async fn apply_credit_frame<St: RpcStream>(
   }
 }
 
-/// Serves a snapshot stream with strict byte-budget and cancel-safe peer credit enforcement.
-pub(crate) async fn serve_snap_stream<St: RpcStream, R: SnapPayloadReader>(
-  ctx: &CallCtx,
-  snap: Option<ServeSnap<R>>,
-  req: SnapStreamReq,
-  cfg: SnapStreamCfg,
-  budget: &SnapBudget,
+struct ServeBodyCtx<'a> {
+  ctx: &'a CallCtx,
+  req: &'a SnapStreamReq,
+  meta_hdr: &'a SnapshotMeta,
+  cfg: &'a SnapStreamCfg,
+  budget: &'a SnapBudget,
+}
+
+async fn serve_snap_body<St: RpcStream, R: SnapPayloadReader>(
+  body: ServeBodyCtx<'_>,
+  snap: &mut Option<ServeSnap<R>>,
   stream: &mut St,
 ) -> RpcResult<u64> {
-  if let Err(err) = ctx.check() {
-    let (code, msg) = snap_ctx_err(&err);
-    return send_rpc_err(stream, SVC_WITNESS, M_SNAP_STREAM, code, msg)
-      .await
-      .map(|()| 0);
-  }
-  let Some(snap) = snap else {
-    return send_rpc_err(
-      stream,
-      SVC_WITNESS,
-      M_SNAP_STREAM,
-      ERR_NO_SNAPSHOT,
-      "no snapshot available",
-    )
-    .await
-    .map(|()| 0);
-  };
-
-  let (meta_hdr, ok_meta) = match &snap {
-    ServeSnap::Inline(s) => (s.meta(), s.verify()),
-    ServeSnap::External { meta, .. } => (meta.clone(), meta.verify_meta()),
-  };
-  if meta_hdr.through_slot.0 < req.min_slot || !ok_meta {
-    if let ServeSnap::External { reader, .. } = snap {
-      reader.close().await;
-    }
-    return send_rpc_err(
-      stream,
-      SVC_WITNESS,
-      M_SNAP_STREAM,
-      ERR_NO_SNAPSHOT,
-      "snapshot does not satisfy min_slot",
-    )
-    .await
-    .map(|()| 0);
-  }
-  if meta_hdr.total_bytes > cfg.max_total_bytes as u64 {
-    if let ServeSnap::External { reader, .. } = snap {
-      reader.close().await;
-    }
-    return send_rpc_err(
-      stream,
-      SVC_WITNESS,
-      M_SNAP_STREAM,
-      ERR_SNAPSHOT_BUDGET,
-      "snapshot exceeds max_total_bytes",
-    )
-    .await
-    .map(|()| 0);
-  }
-
+  let ServeBodyCtx {
+    ctx,
+    req,
+    meta_hdr,
+    cfg,
+    budget,
+  } = body;
   let max_chunk = cfg.chunk_byte.max(1).min(budget.max_bytes());
   let chunk_byte = (req.chunk_byte as usize).clamp(1, max_chunk);
   let peer_win = (req.max_inflight_bytes as usize)
@@ -405,10 +406,6 @@ pub(crate) async fn serve_snap_stream<St: RpcStream, R: SnapPayloadReader>(
       .map(|&(origin, inc, seq)| (origin.0, inc, seq))
       .collect(),
   };
-  if let Err(err) = ctx.check() {
-    let (code, msg) = snap_ctx_err(&err);
-    return send_snap_err_and_fail(stream, code, msg, err).await;
-  }
   let Some(deadline) = stream_timeout(ctx, cfg.timeout) else {
     return send_snap_err_and_fail(
       stream,
@@ -420,7 +417,7 @@ pub(crate) async fn serve_snap_stream<St: RpcStream, R: SnapPayloadReader>(
   };
   let call_budget = CallBudget::from_timeout(deadline);
   let meta_payload = encode_msg(&wire_meta)?;
-  write_rpc_frame(
+  write_snap_frame_checked(
     stream,
     &RpcFrame::new(
       MsgKind::StreamItem,
@@ -429,6 +426,8 @@ pub(crate) async fn serve_snap_stream<St: RpcStream, R: SnapPayloadReader>(
       meta_payload,
     ),
     false,
+    ctx,
+    &call_budget,
   )
   .await?;
 
@@ -438,11 +437,13 @@ pub(crate) async fn serve_snap_stream<St: RpcStream, R: SnapPayloadReader>(
   let mut seq = 0_u64;
   let mut offset = 0_u64;
   let total_bytes = meta_hdr.total_bytes;
-  let mut ext_buf = match &snap {
-    ServeSnap::Inline(_) => Vec::new(),
-    ServeSnap::External { .. } => Vec::with_capacity(chunk_byte),
+  let is_ext = matches!(snap.as_ref(), Some(ServeSnap::External { .. }));
+  let mut ext_buf = if is_ext {
+    Vec::with_capacity(chunk_byte)
+  } else {
+    Vec::new()
   };
-  let mut snap = snap;
+  let mut ext_scratch = Vec::new();
 
   while offset < total_bytes {
     let want = usize::try_from(total_bytes - offset)
@@ -548,15 +549,16 @@ pub(crate) async fn serve_snap_stream<St: RpcStream, R: SnapPayloadReader>(
     };
     held_guard.merge(chunk_guard);
 
-    let chunk_slice: &[u8] = match &mut snap {
-      ServeSnap::Inline(s) => {
+    let chunk_slice: &[u8] = match snap.as_mut() {
+      Some(ServeSnap::Inline(s)) => {
         let start = offset as usize;
         &s.state_byte[start..start + want]
       }
-      ServeSnap::External { reader, .. } => {
-        read_ext_chunk_exact(reader, offset, want, &mut ext_buf).await?;
+      Some(ServeSnap::External { reader, .. }) => {
+        read_ext_chunk_exact(reader, offset, want, &mut ext_buf, &mut ext_scratch).await?;
         &ext_buf[..want]
       }
+      None => return Err(RpcErr::Transport("snapshot source missing".into())),
     };
 
     let payload = encode_msg(&SnapChunkMsg {
@@ -564,10 +566,12 @@ pub(crate) async fn serve_snap_stream<St: RpcStream, R: SnapPayloadReader>(
       offset,
       data: chunk_slice,
     })?;
-    write_rpc_frame(
+    write_snap_frame_checked(
       stream,
       &RpcFrame::new(MsgKind::StreamItem, SVC_WITNESS, M_SNAP_STREAM, payload),
       false,
+      ctx,
+      &call_budget,
     )
     .await?;
     avail_peer = avail_peer.saturating_sub(want);
@@ -575,7 +579,7 @@ pub(crate) async fn serve_snap_stream<St: RpcStream, R: SnapPayloadReader>(
     seq = seq.saturating_add(1);
   }
 
-  if let ServeSnap::External { reader, .. } = snap {
+  if let Some(ServeSnap::External { reader, .. }) = snap.take() {
     reader.close().await;
   }
 
@@ -584,11 +588,88 @@ pub(crate) async fn serve_snap_stream<St: RpcStream, R: SnapPayloadReader>(
     chunk_cnt: seq,
     crc32: meta_hdr.crc32,
   })?;
-  write_rpc_frame(
+  write_snap_frame_checked(
     stream,
     &RpcFrame::new(MsgKind::StreamEnd, SVC_WITNESS, M_SNAP_STREAM, end_payload),
     true,
+    ctx,
+    &call_budget,
   )
   .await?;
   Ok(seq)
+}
+
+/// Serves a snapshot stream with strict byte-budget and cancel-safe peer credit enforcement.
+pub(crate) async fn serve_snap_stream<St: RpcStream, R: SnapPayloadReader>(
+  ctx: &CallCtx,
+  snap: Option<ServeSnap<R>>,
+  req: SnapStreamReq,
+  cfg: SnapStreamCfg,
+  budget: &SnapBudget,
+  stream: &mut St,
+) -> RpcResult<u64> {
+  if let Err(err) = ctx.check() {
+    if let Some(ServeSnap::External { reader, .. }) = snap {
+      reader.close().await;
+    }
+    let (code, msg) = snap_ctx_err(&err);
+    return send_rpc_err(stream, SVC_WITNESS, M_SNAP_STREAM, code, msg)
+      .await
+      .map(|()| 0);
+  }
+  let Some(snap) = snap else {
+    return send_rpc_err(
+      stream,
+      SVC_WITNESS,
+      M_SNAP_STREAM,
+      ERR_NO_SNAPSHOT,
+      "no snapshot available",
+    )
+    .await
+    .map(|()| 0);
+  };
+
+  let (meta_hdr, ok_meta) = match &snap {
+    ServeSnap::Inline(s) => (s.meta(), s.verify()),
+    ServeSnap::External { meta, .. } => (meta.clone(), meta.verify_meta()),
+  };
+  let mut snap_opt = Some(snap);
+  let res = if meta_hdr.through_slot.0 < req.min_slot || !ok_meta {
+    send_rpc_err(
+      stream,
+      SVC_WITNESS,
+      M_SNAP_STREAM,
+      ERR_NO_SNAPSHOT,
+      "snapshot does not satisfy min_slot",
+    )
+    .await
+    .map(|()| 0)
+  } else if meta_hdr.total_bytes > cfg.max_total_bytes as u64 {
+    send_rpc_err(
+      stream,
+      SVC_WITNESS,
+      M_SNAP_STREAM,
+      ERR_SNAPSHOT_BUDGET,
+      "snapshot exceeds max_total_bytes",
+    )
+    .await
+    .map(|()| 0)
+  } else {
+    serve_snap_body(
+      ServeBodyCtx {
+        ctx,
+        req: &req,
+        meta_hdr: &meta_hdr,
+        cfg: &cfg,
+        budget,
+      },
+      &mut snap_opt,
+      stream,
+    )
+    .await
+  };
+  if let Some(ServeSnap::External { reader, .. }) = snap_opt {
+    reader.close().await;
+  }
+  res
 }

@@ -433,9 +433,8 @@ fn gv1_11_verify_read_barrier_survives_two_read_only_restarts_and_requires_quoru
     )
     .await;
     assert_eq!(verified, LeaseRpcResp::Unit);
-    let (slotless, wal_slots) = host1c.borrow().read_barrier_stats();
+    let slotless = host1c.borrow().read_barrier_stats();
     assert_eq!(slotless, 1);
-    assert_eq!(wal_slots, 0);
     assert_eq!(w1c.committed_slot(), Some(Slot(1)));
 
     abort_c.abort();

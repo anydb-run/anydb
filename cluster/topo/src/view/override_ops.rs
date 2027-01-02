@@ -13,11 +13,21 @@ use crate::{
 impl TopoView {
   /// Clears any cached non-authoritative failover hint for `shard`, returning `true` if present.
   pub fn clear_shard_hint(&mut self, shard: ShardId) -> bool {
-    let removed = self.shard_hint.remove(&shard).is_some();
-    if removed && self.shard_hint.is_empty() {
-      self.shard_hint_heap.clear();
+    self.shard_hint.borrow_mut().remove(shard)
+  }
+
+  /// Clears a cached failover hint for `shard` only when it matches `(owner, epoch)`.
+  pub fn clear_shard_hint_if_match(&self, shard: ShardId, owner: NodeId, epoch: Epoch) -> bool {
+    let mut hints = self.shard_hint.borrow_mut();
+    if hints
+      .map
+      .get(&shard)
+      .is_some_and(|hint| hint.owner == owner && hint.epoch == epoch)
+    {
+      hints.remove(shard)
+    } else {
+      false
     }
-    removed
   }
 
   /// Redirects an active shard override from `from_owner` to `to_owner` at `epoch`
@@ -39,11 +49,16 @@ impl TopoView {
     let Some(rec) = self.shard_override.get(&shard) else {
       return Err(TopoErr::OverrideNotFound);
     };
-    if rec.entry.owner != from_owner || rec.entry.epoch != epoch || from_owner == to_owner {
+    if rec.entry.epoch != epoch {
       return Err(TopoErr::StaleEpoch {
         current: rec.entry.epoch,
         incoming: epoch,
       });
+    }
+    if rec.entry.owner != from_owner || from_owner == to_owner {
+      return Err(TopoErr::InvalidOverride(
+        "redirect requires matching source owner and distinct target owner",
+      ));
     }
     if let Some(cur) = self.shard_max_epoch_get(shard)
       && epoch < cur
@@ -279,20 +294,24 @@ impl TopoView {
       .saturating_mul(2)
       .max(super::MAX_RETIRED_SHARD_EPOCHS);
     if self.retired_epoch_heap.len() > heap_cap {
-      let rebuilt: Vec<Reverse<(TopoVer, ShardId)>> = self
-        .shard_max_epoch
-        .iter()
-        .filter(|(s, _)| !self.is_shard_live(**s))
-        .map(|(&s, rec)| Reverse((rec.ver, s)))
-        .collect();
-      self.retired_epoch_heap = BinaryHeap::from(rebuilt);
+      self.rebuild_retired_epoch_heap();
     }
+  }
+
+  pub(crate) fn rebuild_retired_epoch_heap(&mut self) {
+    let rebuilt: Vec<Reverse<(TopoVer, ShardId)>> = self
+      .shard_max_epoch
+      .iter()
+      .filter(|(s, _)| !self.is_shard_live(**s))
+      .map(|(&s, rec)| Reverse((rec.ver, s)))
+      .collect();
+    self.retired_epoch_heap = BinaryHeap::from(rebuilt);
   }
 
   /// Returns the number of bounded non-authoritative shard failover hints currently cached.
   #[inline]
   pub fn shard_hint_len(&self) -> usize {
-    self.shard_hint.len()
+    self.shard_hint.borrow().map.len()
   }
 
   /// Applies a non-authoritative shard failover hint if its epoch advances past known state.
@@ -303,64 +322,47 @@ impl TopoView {
     {
       return false;
     }
-    if self
-      .shard_hint
+    let shard_max_epoch = &self.shard_max_epoch;
+    let mut hints = self.shard_hint.borrow_mut();
+    if hints
+      .map
       .get(&shard)
       .is_some_and(|cur| entry.epoch <= cur.epoch)
     {
       return false;
     }
-    let already_present = self.shard_hint.contains_key(&shard);
-    if !already_present && self.shard_hint.len() >= super::MAX_SHARD_HINTS {
-      let mut evicted = false;
-      while let Some(&Reverse((min_ep, evict_shard))) = self.shard_hint_heap.peek() {
-        let is_live_min = self
-          .shard_hint
-          .get(&evict_shard)
-          .is_some_and(|cur| cur.epoch == min_ep);
-        if !is_live_min {
-          self.shard_hint_heap.pop();
-          continue;
-        }
-        if entry.epoch <= min_ep {
-          return false;
-        }
-        self.shard_hint_heap.pop();
-        self.shard_hint.remove(&evict_shard);
-        evicted = true;
-        break;
-      }
-      if !evicted {
+    let already_present = hints.map.contains_key(&shard);
+    if !already_present && hints.map.len() >= super::MAX_SHARD_HINTS {
+      hints.retain(|s, hint| {
+        shard_max_epoch
+          .get(s)
+          .is_none_or(|cur| hint.epoch > cur.epoch)
+      });
+      if hints.map.len() >= super::MAX_SHARD_HINTS && hints.pop_lru().is_none() {
         return false;
       }
     }
-    self.shard_hint.insert(shard, entry);
-    self.shard_hint_heap.push(Reverse((entry.epoch, shard)));
-    let heap_cap = super::MAX_SHARD_HINTS.saturating_mul(2);
-    if self.shard_hint_heap.len() > heap_cap {
-      let rebuilt: Vec<Reverse<(Epoch, ShardId)>> = self
-        .shard_hint
-        .iter()
-        .map(|(&s, h)| Reverse((h.epoch, s)))
-        .collect();
-      self.shard_hint_heap = BinaryHeap::from(rebuilt);
-    }
+    hints.insert(shard, entry);
     true
   }
 
   /// Returns an active, non-expired ephemeral hint if it supersedes authoritative shard state.
   pub fn match_shard_hint(&self, shard: ShardId, now_ms: DeadlineMs) -> Option<(NodeId, Epoch)> {
-    let hint = self.shard_hint.get(&shard)?;
-    if hint.is_expired(now_ms) {
-      return None;
-    }
-    if self
-      .shard_max_epoch_get(shard)
-      .is_some_and(|cur| hint.epoch <= cur)
+    let mut hints = self.shard_hint.borrow_mut();
+    let (owner, epoch, expired) = {
+      let hint = hints.map.get(&shard)?;
+      (hint.owner, hint.epoch, hint.is_expired(now_ms))
+    };
+    if expired
+      || self
+        .shard_max_epoch_get(shard)
+        .is_some_and(|cur| epoch <= cur)
     {
+      hints.remove(shard);
       return None;
     }
-    Some((hint.owner, hint.epoch))
+    hints.touch(shard);
+    Some((owner, epoch))
   }
 
   /// Returns `(target_shard, owner, epoch)` for the longest non-expired prefix override matching `key`.
@@ -458,17 +460,10 @@ impl TopoView {
     for shard in prefix_retired_shards {
       self.dec_prefix_shard_ref(shard);
     }
-    self.shard_hint.retain(|_, hint| !hint.is_expired(now_ms));
-    if self.shard_hint.is_empty() {
-      self.shard_hint_heap.clear();
-    } else if self.shard_hint_heap.len() > super::MAX_SHARD_HINTS.saturating_mul(2) {
-      let rebuilt: Vec<Reverse<(Epoch, ShardId)>> = self
-        .shard_hint
-        .iter()
-        .map(|(&s, h)| Reverse((h.epoch, s)))
-        .collect();
-      self.shard_hint_heap = BinaryHeap::from(rebuilt);
-    }
+    self
+      .shard_hint
+      .borrow_mut()
+      .retain(|_, hint| !hint.is_expired(now_ms));
     let removed_prefix = before_prefix - self.prefix_override.len();
     (before_shard - self.shard_override.len()) + removed_prefix
   }

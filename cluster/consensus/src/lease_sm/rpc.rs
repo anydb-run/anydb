@@ -21,7 +21,6 @@ pub const M_LEASE_VIEW: u32 = 6;
 
 /// Wire request for [`M_LEASE_BEGIN_HANDOFF`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct LeaseBeginHandoffReq {
   /// Target shard identifier.
   pub shard: u64,
@@ -31,7 +30,6 @@ pub struct LeaseBeginHandoffReq {
 
 /// Wire request for [`M_LEASE_PUBLISH`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct LeasePublishReq {
   /// Target shard identifier.
   pub shard: u64,
@@ -45,7 +43,6 @@ pub struct LeasePublishReq {
 
 /// Wire request for [`M_LEASE_RENEW`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct LeaseRenewReq {
   /// Target shard identifier.
   pub shard: u64,
@@ -61,7 +58,6 @@ pub struct LeaseRenewReq {
 
 /// Wire request for [`M_LEASE_REVOKE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct LeaseRevokeReq {
   /// Target shard identifier.
   pub shard: u64,
@@ -75,7 +71,6 @@ pub struct LeaseRevokeReq {
 
 /// Wire request for [`M_LEASE_VERIFY`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct LeaseVerifyReq {
   /// Target shard identifier.
   pub shard: u64,
@@ -89,7 +84,6 @@ pub struct LeaseVerifyReq {
 
 /// Wire request for [`M_LEASE_VIEW`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct LeaseViewReq {
   /// Target shard identifier.
   pub shard: u64,
@@ -99,7 +93,6 @@ pub struct LeaseViewReq {
 
 /// Wire representation of [`super::ShardAuthView`] plus authoritative lease sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct WireLeaseView {
   /// Highest fenced epoch recorded for the shard.
   pub fenced_epoch: u64,

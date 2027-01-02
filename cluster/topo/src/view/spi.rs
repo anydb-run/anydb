@@ -29,6 +29,8 @@ pub fn map_topo_err(err: TopoErr) -> DriverErr {
     TopoErr::OverrideNotFound => DriverErr::NotFound("override target not found".into()),
     TopoErr::EmptyPrefix
     | TopoErr::InvalidEndpoint(_)
+    | TopoErr::MemberDown(_)
+    | TopoErr::InvalidOverride(_)
     | TopoErr::StaleIncarnation { .. }
     | TopoErr::InvalidTransition { .. }
     | TopoErr::InvalidRole(_) => DriverErr::InvalidInput(err.to_string().into()),

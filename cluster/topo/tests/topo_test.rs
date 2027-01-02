@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use anydb_cluster_topo::{
   ApplyOutcome, OverrideReason, OwnerOverride, TopoDelta, TopoErr, TopoSnapshot, TopoView,
-  encode_endpoint_set,
+  WireEndpoint, from_wire_endpoint_li, to_wire_endpoint_li,
 };
 use anydb_spi_cluster::{MemberState, NodeRoleMask};
 use anydb_spi_type::{
@@ -369,7 +369,10 @@ fn if140_dual_stack_canonical_icode_and_update_endpoints_replay() {
 
   let set_a = NodeEndpointSet::new([e_v4_priv, e_v6_pub, e_v4_pub]).unwrap();
   let set_b = NodeEndpointSet::new([e_v4_pub, e_v4_priv, e_v6_pub, e_v4_priv]).unwrap();
-  assert_eq!(encode_endpoint_set(&set_a), encode_endpoint_set(&set_b));
+  assert_eq!(
+    icode::encode(&to_wire_endpoint_li(&set_a)),
+    icode::encode(&to_wire_endpoint_li(&set_b))
+  );
 
   let mut origin = TopoView::default();
   let d1 = origin
@@ -412,37 +415,33 @@ fn if140_dual_stack_canonical_icode_and_update_endpoints_replay() {
 
 #[test]
 fn if140_endpoint_codec_rejects_corrupt_wire_and_matches_update_states() {
-  use anydb_cluster_topo::decode_endpoint_set;
   use anydb_spi_cluster::{DriverErr, MemberCmd, TopoMutationSpi, TopoSpi};
 
-  // 1. Corrupt / truncated / trailing-byte payloads rejected by decode_endpoint_set.
-  assert!(matches!(decode_endpoint_set(&[]), Err(TopoErr::Codec(_))));
-  assert!(matches!(
-    decode_endpoint_set(&[0xff, 0x00]),
-    Err(TopoErr::Codec(_))
-  ));
-  let valid_bytes = encode_endpoint_set(&ep(1, 9000));
+  let decode_ep = |bytes: &[u8]| -> Result<NodeEndpointSet, TopoErr> {
+    let wire =
+      icode::decode::<Vec<WireEndpoint>>(bytes).map_err(|e| TopoErr::Codec(e.to_string()))?;
+    from_wire_endpoint_li(wire)
+  };
+
+  // 1. Corrupt / truncated / trailing-byte payloads rejected by from_wire_endpoint_li.
+  assert!(matches!(decode_ep(&[]), Err(TopoErr::Codec(_))));
+  assert!(matches!(decode_ep(&[0xff, 0x00]), Err(TopoErr::Codec(_))));
+  let valid_bytes = icode::encode(&to_wire_endpoint_li(&ep(1, 9000)));
   let mut truncated = valid_bytes.clone();
   truncated.pop();
-  assert!(matches!(
-    decode_endpoint_set(&truncated),
-    Err(TopoErr::Codec(_))
-  ));
+  assert!(matches!(decode_ep(&truncated), Err(TopoErr::Codec(_))));
 
   // Wire vec with 0 elements rejected (icode encodes empty Vec as [0x00]).
   let empty_vec_bytes = icode::encode(&Vec::<u8>::new());
   assert!(matches!(
-    decode_endpoint_set(&empty_vec_bytes),
-    Err(TopoErr::Codec(_))
+    decode_ep(&empty_vec_bytes),
+    Err(TopoErr::InvalidEndpoint(_))
   ));
 
-  // 2. Trailing garbage after valid payload rejected by decode_endpoint_set.
+  // 2. Trailing garbage after valid payload rejected by icode::decode.
   let mut with_trailing = valid_bytes.clone();
   with_trailing.push(0xAA);
-  assert!(matches!(
-    decode_endpoint_set(&with_trailing),
-    Err(TopoErr::Codec(_))
-  ));
+  assert!(matches!(decode_ep(&with_trailing), Err(TopoErr::Codec(_))));
 
   // 3. Deterministic icode roundtrip for 8 dual-stack multi-plane endpoints.
   let mut eight = Vec::with_capacity(8);
@@ -479,10 +478,13 @@ fn if140_endpoint_codec_rejects_corrupt_wire_and_matches_update_states() {
   let s_fwd = NodeEndpointSet::new(eight.clone()).unwrap();
   eight.reverse();
   let s_rev = NodeEndpointSet::new(eight).unwrap();
-  let enc_fwd = encode_endpoint_set(&s_fwd);
-  let enc_rev = encode_endpoint_set(&s_rev);
+  let enc_fwd = icode::encode(&to_wire_endpoint_li(&s_fwd));
+  let enc_rev = icode::encode(&to_wire_endpoint_li(&s_rev));
   assert_eq!(enc_fwd, enc_rev);
-  assert_eq!(decode_endpoint_set(&enc_fwd).unwrap(), s_fwd);
+  assert_eq!(
+    from_wire_endpoint_li(icode::decode::<Vec<WireEndpoint>>(&enc_fwd).unwrap()).unwrap(),
+    s_fwd
+  );
 
   // 4. UpdateEndpoints works in Joining and Draining states, and rejects Down.
   let mut view = TopoView::default();
@@ -554,7 +556,7 @@ fn if140_endpoint_codec_rejects_corrupt_wire_and_matches_update_states() {
   assert!(
     matches!(
       update_res,
-      Err(DriverErr::InvalidInput(ref msg)) if msg.contains("from Down to Down")
+      Err(DriverErr::InvalidInput(ref msg)) if msg.contains("is down")
     ),
     "updating endpoints on a down member must fail with InvalidInput, got {update_res:?}"
   );
@@ -614,7 +616,10 @@ fn df1_44_wire_icode_default_compat_and_direct_codec() {
 
   // Direct Vec<WireEndpoint> encoding without outer WireEndpointVec wrapper.
   let direct_ep_bytes = icode::encode(&to_wire_endpoint_li(&ep(7, 9100)));
-  assert_eq!(encode_endpoint_set(&ep(7, 9100)), direct_ep_bytes);
+  assert_eq!(
+    from_wire_endpoint_li(icode::decode::<Vec<WireEndpoint>>(&direct_ep_bytes).unwrap()).unwrap(),
+    ep(7, 9100)
+  );
 
   // Future schema appends trailing fields to Wire* structs: current Wire* must still decode it.
   #[derive(Encode, Decode, Default)]

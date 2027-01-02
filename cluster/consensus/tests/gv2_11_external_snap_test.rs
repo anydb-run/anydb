@@ -341,6 +341,7 @@ async fn gv2_11_large_33mib_external_snapshot_streams_without_sync_block() {
   let drv = WitnessDriver::open(solo_cfg(NodeId(1)), log, 1)
     .await
     .unwrap();
+  let epoch = drv.log().epoch();
   let node = start_node(drv);
 
   // Sync drain_events must perform zero synchronous std::fs reads and must not
@@ -356,15 +357,14 @@ async fn gv2_11_large_33mib_external_snapshot_streams_without_sync_block() {
   ));
   assert!(node.last_snapshot().is_none());
 
-  let (ready, ext_metas) = node.drain_events_meta();
-  assert!(ready.is_empty());
-  assert_eq!(ext_metas.len(), 1);
-  assert_eq!(ext_metas[0].1.total_bytes, total_bytes as u64);
-  assert_eq!(ext_metas[0].1.crc32, expected_crc);
+  let meta = node
+    .last_snapshot_meta()
+    .expect("external snapshot metadata");
+  assert_eq!(meta.total_bytes, total_bytes as u64);
+  assert_eq!(meta.crc32, expected_crc);
   assert_eq!(probe.read_call_cnt.get(), 0);
 
   // Stream the 33 MiB payload in <= 64 KiB chunks without materializing it in RAM.
-  let (epoch, meta) = ext_metas.into_iter().next().unwrap();
   let mut streamed_len = 0_usize;
   let mut max_chunk_len = 0_usize;
   let mut hasher = Crc32cHasher::new();

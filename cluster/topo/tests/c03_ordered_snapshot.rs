@@ -4,8 +4,8 @@
 mod topo_fixture;
 
 use anydb_cluster_topo::{
-  ApplyOutcome, CatchUpOutcome, MAX_DELTA_BATCH_BYTES, OverrideReason, OwnerOverride, TopoDelta,
-  TopoErr, TopoOp, TopoSnapshot, TopoView,
+  ApplyOutcome, MAX_DELTA_BATCH_BYTES, OverrideReason, OwnerOverride, TopoDelta, TopoErr, TopoOp,
+  TopoSnapshot, TopoView,
 };
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
@@ -171,9 +171,9 @@ fn deletion_restart_tombstone_gc_watermark_and_no_resurrection() {
     .unwrap();
 
   let mut restarted = TopoView::new(3);
-  restarted
-    .apply_ordered_batch(all_deltas[..14].iter().cloned())
-    .unwrap();
+  for d in all_deltas[..14].iter().cloned() {
+    restarted.apply_ordered(d).unwrap();
+  }
   assert!(matches!(
     restarted.apply_ordered(d_tail.clone()).unwrap(),
     ApplyOutcome::BufferedGap { .. }
@@ -272,16 +272,14 @@ fn deletion_restart_tombstone_gc_watermark_and_no_resurrection() {
       .any(|(s, ..)| *s == ShardId(55))
   );
 
-  // catch_up_from chooses snapshot fallback when far behind, then UpToDate.
+  // Lagging node falls outside delta log and recovers via snapshot installation.
   let mut lagging = TopoView::new(3);
-  assert_eq!(
-    lagging.catch_up_from(&origin).unwrap(),
-    CatchUpOutcome::InstalledSnapshot { ver: origin.ver() }
-  );
-  assert_eq!(
-    lagging.catch_up_from(&origin).unwrap(),
-    CatchUpOutcome::UpToDate
-  );
+  assert!(matches!(
+    origin.deltas_since_bounded(lagging.ver(), usize::MAX),
+    Err(TopoErr::NeedCatchUp { .. })
+  ));
+  assert!(lagging.install_snapshot(&origin.snapshot()).unwrap());
+  assert!(!lagging.install_snapshot(&origin.snapshot()).unwrap());
   assert_eq!(
     lagging.ring().unwrap().snapshot(),
     origin.ring().unwrap().snapshot()
@@ -421,10 +419,12 @@ fn if54_bounded_pending_deltas_and_need_catch_up() {
   assert!(peak_pending <= 8);
   assert!(need_catch_up_cnt > 9_900);
 
-  // Batch entry must not swallow NeedCatchUp.
+  // Sequential delta ingestion must not swallow NeedCatchUp.
   let mut batch_receiver = TopoView::new(8);
-  let batch_err = batch_receiver
-    .apply_ordered_batch(deltas[1..20].iter().cloned())
+  let batch_err = deltas[1..20]
+    .iter()
+    .cloned()
+    .try_for_each(|d| batch_receiver.apply_ordered(d).map(|_| ()))
     .unwrap_err();
   assert!(matches!(batch_err, TopoErr::NeedCatchUp { window: 8, .. }));
 

@@ -1,8 +1,8 @@
 //! Out-of-band snapshot pull scheduler and jittered failure backoff for `NodeInner`.
 
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{rc::Rc, time::Duration};
 
-use hio_ctrl::{DeadlineNs, ExpBackoff};
+use hio_ctrl::DeadlineNs;
 use hio_exec::{Either, JoinHandle, select, spawn_local, try_now_ns};
 use hio_rpc::{ConnRpcClient, RpcConn};
 use hio_trait::UdpDriver;
@@ -11,7 +11,7 @@ use quepaxa_io::{ConsensusErr, Input, Slot};
 
 use super::{
   NodeInner,
-  peer::{PeerLink, ensure_conn},
+  peer::{ActiveStreamGuard, PeerLink, ensure_conn, reconnect_backoff_delay},
 };
 use crate::{
   error::DriverErr,
@@ -19,6 +19,12 @@ use crate::{
   spool::{SnapSpoolStore, finish_spool_cleanup},
   store::DurableLog,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SnapFailScope {
+  Peer,
+  Slot(Slot),
+}
 
 struct SnapPullGuard<'a, D: UdpDriver + 'static, L: DurableLog, C: RpcConn + 'static> {
   inner: &'a NodeInner<D, L, C>,
@@ -44,21 +50,6 @@ pub(super) struct SnapPullReg {
   id: u64,
   peer: NodeId,
   task: JoinHandle<()>,
-}
-
-struct SnapStreamGuard(Rc<Cell<usize>>);
-
-impl SnapStreamGuard {
-  fn enter(cnt: Rc<Cell<usize>>) -> Self {
-    cnt.set(cnt.get().saturating_add(1));
-    Self(cnt)
-  }
-}
-
-impl Drop for SnapStreamGuard {
-  fn drop(&mut self) {
-    self.0.set(self.0.get().saturating_sub(1));
-  }
 }
 
 impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> NodeInner<D, L, C> {
@@ -105,10 +96,13 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
       .snap_backoff
       .borrow()
       .active(&peer, now_ns)
-      .is_some_and(|entry| *entry.meta() == min_slot)
+      .is_some_and(|entry| match *entry.meta() {
+        SnapFailScope::Peer => true,
+        SnapFailScope::Slot(s) => s == min_slot,
+      })
   }
 
-  pub(super) fn record_snap_failure(&self, peer: NodeId, min_slot: Slot) {
+  pub(super) fn record_snap_failure(&self, peer: NodeId, scope: SnapFailScope) {
     let Ok(now_ns) = try_now_ns() else {
       self.update_stats(|s| {
         s.snap_pull_err = s.snap_pull_err.saturating_add(1);
@@ -116,23 +110,20 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
       return;
     };
     let cap = Duration::from_secs(2);
-    let clamped = self
-      .cfg
-      .reconnect_backoff
-      .clamp(Duration::from_millis(20), cap);
     let mut table = self.snap_backoff.borrow_mut();
     let failures = match table.get(&peer) {
-      Some(entry) if *entry.meta() == min_slot => entry.attempts().saturating_add(1),
+      Some(entry) if *entry.meta() == scope || *entry.meta() == SnapFailScope::Peer => {
+        entry.attempts().saturating_add(1)
+      }
       _ => 1,
     };
-    let attempt = failures.saturating_sub(1).min(30);
-    let delay = ExpBackoff::from_duration(clamped, cap).equal_jitter_delay(attempt);
-    let delay_ns = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
+    let delay = reconnect_backoff_delay(self.cfg.reconnect_backoff, cap, failures);
+    let delay_ns = delay.as_nanos() as u64;
     table.insert(
       peer,
       DeadlineNs::at(now_ns.saturating_add(delay_ns)),
       failures,
-      min_slot,
+      scope,
     );
   }
 
@@ -161,12 +152,12 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
           inner.update_stats(|s| {
             s.snap_pull_err = s.snap_pull_err.saturating_add(1);
           });
-          inner.record_snap_failure(peer, min_slot);
+          inner.record_snap_failure(peer, SnapFailScope::Peer);
         }
         return;
       };
       let pulled = {
-        let _stream_guard = SnapStreamGuard::enter(active_streams);
+        let _stream_guard = ActiveStreamGuard::enter(active_streams);
         let client = ConnRpcClient::new(conn);
         match select(
           fetch_snap_stream(
@@ -185,12 +176,17 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
         .await
         {
           Either::Left(Ok(s)) => s,
-          Either::Left(Err(_)) => {
-            let _ = link.invalidate_and_rotate_gen(snap_gen);
+          Either::Left(Err(err)) => {
+            let scope = if matches!(err, DriverErr::Rpc(_)) {
+              let _ = link.invalidate_and_rotate_gen(snap_gen);
+              SnapFailScope::Peer
+            } else {
+              SnapFailScope::Slot(min_slot)
+            };
             inner.update_stats(|s| {
               s.snap_pull_err = s.snap_pull_err.saturating_add(1);
             });
-            inner.record_snap_failure(peer, min_slot);
+            inner.record_snap_failure(peer, scope);
             return;
           }
           Either::Right(_) => return,
@@ -233,7 +229,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
               inner.update_stats(|s| {
                 s.snap_install_err = s.snap_install_err.saturating_add(1);
               });
-              inner.record_snap_failure(peer, min_slot);
+              inner.record_snap_failure(peer, SnapFailScope::Slot(min_slot));
               return;
             }
           }
@@ -255,7 +251,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
               inner.update_stats(|s| {
                 s.snap_install_err = s.snap_install_err.saturating_add(1);
               });
-              inner.record_snap_failure(peer, min_slot);
+              inner.record_snap_failure(peer, SnapFailScope::Slot(min_slot));
               return;
             }
           }
@@ -276,7 +272,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
             inner.update_stats(|s| {
               s.snap_install_err = s.snap_install_err.saturating_add(1);
             });
-            inner.record_snap_failure(peer, min_slot);
+            inner.record_snap_failure(peer, SnapFailScope::Slot(min_slot));
           }
         }
       }

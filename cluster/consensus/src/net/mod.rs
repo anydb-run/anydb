@@ -24,7 +24,7 @@ use std::{
 use hio_ctrl::KeyedCooldown;
 use hio_exec::{Either, JoinHandle, select, sleep, spawn_local};
 use hio_quic_plain::{PlainConn, PlainEndpoint, PlainEndpointSet};
-use hio_rpc::{IdemTable, RpcConn, RpcServer, RpcSetServer, ServerMetrics};
+use hio_rpc::{RpcConn, RpcServer, RpcSetServer, ServerMetrics};
 use hio_sync::{AbortSource, Notify, Semaphore};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, IBuildHasher};
@@ -148,7 +148,6 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Witn
     let initial_peers = replica.comm_peer_li();
     let snap_recv_budget = SnapBudget::new(cfg.max_snap_queue_bytes);
     let snap_send_budget = SnapBudget::new(cfg.max_snap_queue_bytes);
-    let idem = IdemTable::new(cfg.idem_cap, cfg.idem_ttl);
     let dedup = RefCell::new(EnvelopeDedup::new(cfg.dedup_cap));
     let persist_budget = cfg.max_pending_persist_batches.max(1);
 
@@ -203,14 +202,18 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Witn
       persist_notify: Notify::new(),
       persist_sem: Rc::new(Semaphore::new(persist_budget)),
       persist_in_flight: Cell::new(0),
+      persist_barrier: Cell::new(0),
+      persist_barrier_done: Notify::new(),
       pending_persist_waiters: Rc::new(Cell::new(0)),
       transport: Rc::clone(&transport_ops),
       peers: RefCell::new(HashMap::new()),
       draining_peers: RefCell::new(Vec::new()),
       total_outbox_bytes_acc: Rc::new(Cell::new(0)),
+      retire_spawn_err: Rc::new(Cell::new(0)),
+      retire_evict_drop: Rc::new(Cell::new(0)),
       active_peer_tasks: Cell::new(0),
       blocked: RefCell::new(HashSet::new()),
-      idem,
+      idem: RefCell::new(HashMap::new()),
       dedup,
       snap_recv_budget,
       snap_send_budget,
@@ -242,6 +245,8 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Witn
           peer,
           Rc::clone(&inner.total_outbox_bytes_acc),
           Rc::clone(&inner.transport),
+          Rc::clone(&inner.retire_spawn_err),
+          Rc::clone(&inner.retire_evict_drop),
         ));
         let task = spawn_local(peer_sender_loop(Rc::clone(&inner), Rc::clone(&link)));
         peers.insert(peer, PeerEntry { link, task });
@@ -259,9 +264,9 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Witn
         && !srv_inner.closed.get()
       {
         *srv_inner.stream_ext_handler.borrow_mut() = None;
+        srv_inner.fail_all_persist(DriverErr::Rpc(err.to_string().into()));
         srv_inner.signal_shutdown();
         srv_inner.transport.begin_drain();
-        srv_inner.fail_all_persist(DriverErr::Rpc(err.to_string().into()));
       }
     });
 
@@ -428,6 +433,8 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Witn
     s.cur_outbox_bytes = self.inner.total_outbox_bytes();
     s.snap_pull_active = self.inner.snap_pull_active();
     s.snap_spool_cleanup_err = self.inner.snap_spool_cleanup_errs.get();
+    s.retire_spawn_err = self.inner.retire_spawn_err.get();
+    s.retire_evict_drop = self.inner.retire_evict_drop.get();
     s
   }
 

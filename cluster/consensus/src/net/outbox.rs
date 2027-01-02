@@ -42,7 +42,8 @@ pub(super) struct PeerOutbox {
   live_ctrl_cnt: usize,
   live_hb: Option<(u64, usize)>,
   live_catchup: Option<(u64, Slot, usize)>,
-  extra_catchup_reqs: HashMap<u64, (Slot, usize)>,
+  max_catchup_snap: Option<Slot>,
+  catchup_cover: Option<(Slot, Slot)>,
   slot_meta: HashMap<Slot, SlotCtrlMeta>,
 }
 
@@ -69,7 +70,8 @@ impl PeerOutbox {
       live_ctrl_cnt: 0,
       live_hb: None,
       live_catchup: None,
-      extra_catchup_reqs: HashMap::new(),
+      max_catchup_snap: None,
+      catchup_cover: None,
       slot_meta: HashMap::new(),
     }
   }
@@ -86,7 +88,8 @@ impl PeerOutbox {
     self.live_ctrl_cnt = 0;
     self.live_hb = None;
     self.live_catchup = None;
-    self.extra_catchup_reqs.clear();
+    self.max_catchup_snap = None;
+    self.catchup_cover = None;
     self.slot_meta.clear();
     (prev, dropped)
   }
@@ -100,10 +103,7 @@ impl PeerOutbox {
   fn is_ctrl_live(&self, id: u64, msg: &Msg) -> bool {
     match msg {
       Msg::Heartbeat { .. } => self.live_hb.is_some_and(|(cur, _)| cur == id),
-      Msg::CatchUpReq { .. } => {
-        self.live_catchup.is_some_and(|(cur, ..)| cur == id)
-          || self.extra_catchup_reqs.contains_key(&id)
-      }
+      Msg::CatchUpReq { .. } => self.live_catchup.is_some_and(|(cur, ..)| cur == id),
       Msg::RecordReq { slot, .. } => matches!(
         self.slot_meta.get(slot),
         Some(SlotCtrlMeta::RecordReq { id: cur, .. }) if *cur == id
@@ -128,8 +128,6 @@ impl PeerOutbox {
       Msg::CatchUpReq { .. } => {
         if self.live_catchup.is_some_and(|(cur, ..)| cur == id) {
           self.live_catchup = None;
-        } else {
-          self.extra_catchup_reqs.remove(&id);
         }
       }
       Msg::RecordReq { slot, .. } => {
@@ -172,13 +170,10 @@ impl PeerOutbox {
     }
     let live_hb = self.live_hb;
     let live_catchup = self.live_catchup;
-    let extra = &self.extra_catchup_reqs;
     let slot_meta = &self.slot_meta;
     self.ctrl_queue.retain(|entry| match &entry.item.env.msg {
       Msg::Heartbeat { .. } => live_hb.is_some_and(|(cur, _)| cur == entry.id),
-      Msg::CatchUpReq { .. } => {
-        live_catchup.is_some_and(|(cur, ..)| cur == entry.id) || extra.contains_key(&entry.id)
-      }
+      Msg::CatchUpReq { .. } => live_catchup.is_some_and(|(cur, ..)| cur == entry.id),
       Msg::RecordReq { slot, .. } => matches!(
         slot_meta.get(slot),
         Some(SlotCtrlMeta::RecordReq { id: cur, .. }) if *cur == entry.id
@@ -205,6 +200,7 @@ impl PeerOutbox {
       {
         return PushOutcome::Skipped(1);
       }
+      self.record_catchup_cover(&item);
       self.catchup_bytes = self.catchup_bytes.saturating_add(item.approx_bytes);
       self.catchup_queue.push_back(item);
     } else {
@@ -243,34 +239,14 @@ impl PeerOutbox {
         true
       }
       Msg::CatchUpReq { from_slot } => {
-        let mut superseded_bytes = 0_usize;
-        let mut superseded_cnt = 0_usize;
         if let Some((_, prev_slot, prev_bytes)) = self.live_catchup {
-          if prev_slot <= *from_slot {
-            superseded_bytes = superseded_bytes.saturating_add(prev_bytes);
-            superseded_cnt += 1;
-            self.live_catchup = Some((new_id, *from_slot, item.approx_bytes));
-          } else {
-            self
-              .extra_catchup_reqs
-              .insert(new_id, (*from_slot, item.approx_bytes));
+          if *from_slot >= prev_slot {
+            return false;
           }
-        } else {
-          self.live_catchup = Some((new_id, *from_slot, item.approx_bytes));
+          self.ctrl_bytes = self.ctrl_bytes.saturating_sub(prev_bytes);
+          self.live_ctrl_cnt = self.live_ctrl_cnt.saturating_sub(1);
         }
-        if !self.extra_catchup_reqs.is_empty() {
-          self.extra_catchup_reqs.retain(|_, (s, b)| {
-            if *s <= *from_slot {
-              superseded_bytes = superseded_bytes.saturating_add(*b);
-              superseded_cnt += 1;
-              false
-            } else {
-              true
-            }
-          });
-        }
-        self.ctrl_bytes = self.ctrl_bytes.saturating_sub(superseded_bytes);
-        self.live_ctrl_cnt = self.live_ctrl_cnt.saturating_sub(superseded_cnt);
+        self.live_catchup = Some((new_id, *from_slot, item.approx_bytes));
         true
       }
       Msg::RecordReq {
@@ -332,6 +308,80 @@ impl PeerOutbox {
     }
   }
 
+  fn record_catchup_cover(&mut self, item: &OutItem) {
+    match &item.env.msg {
+      Msg::CatchUpReply {
+        entry_li,
+        snap_slot: None,
+      } if !entry_li.is_empty() => {
+        let first_s = entry_li[0].0;
+        let last_s = entry_li[entry_li.len() - 1].0;
+        self.catchup_cover = Some(match self.catchup_cover {
+          Some((c0, c1))
+            if first_s.0 <= c1.0.saturating_add(1) && last_s.0.saturating_add(1) >= c0.0 =>
+          {
+            (c0.min(first_s), c1.max(last_s))
+          }
+          Some((c0, c1)) if last_s.0.saturating_sub(first_s.0) > c1.0.saturating_sub(c0.0) => {
+            (first_s, last_s)
+          }
+          Some(existing) => existing,
+          None => (first_s, last_s),
+        });
+      }
+      Msg::CatchUpReply {
+        snap_slot: Some(s), ..
+      } => {
+        self.max_catchup_snap = Some(self.max_catchup_snap.map_or(*s, |cur| cur.max(*s)));
+      }
+      _ => {}
+    }
+  }
+
+  fn retire_popped_catchup(&mut self, item: &OutItem) {
+    if self.catchup_queue.is_empty() {
+      self.max_catchup_snap = None;
+      self.catchup_cover = None;
+      return;
+    }
+    match &item.env.msg {
+      Msg::CatchUpReply {
+        snap_slot: Some(s), ..
+      } if self.max_catchup_snap == Some(*s) => {
+        self.max_catchup_snap = self
+          .catchup_queue
+          .iter()
+          .filter_map(|e| match e.env.msg {
+            Msg::CatchUpReply {
+              snap_slot: Some(qs),
+              ..
+            } => Some(qs),
+            _ => None,
+          })
+          .max();
+      }
+      Msg::CatchUpReply {
+        entry_li,
+        snap_slot: None,
+      } if !entry_li.is_empty() => {
+        let p0 = entry_li[0].0;
+        let p1 = entry_li[entry_li.len() - 1].0;
+        if let Some((c0, c1)) = self.catchup_cover {
+          if p0 <= c0 && p1 >= c1 {
+            self.catchup_cover = None;
+          } else if p0 <= c0 && p1 >= c0 {
+            self.catchup_cover = (p1.0 < c1.0).then_some((Slot(p1.0 + 1), c1));
+          } else if p0 <= c1 && p1 >= c1 {
+            self.catchup_cover = (c0.0 < p0.0).then_some((c0, Slot(p0.0 - 1)));
+          } else if p0 > c0 && p1 < c1 {
+            self.catchup_cover = None;
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+
   pub(super) fn pop(&mut self) -> Option<(OutItem, usize, usize)> {
     let prev = self.queued_bytes;
     let take_catchup = !self.catchup_queue.is_empty()
@@ -340,6 +390,7 @@ impl PeerOutbox {
       self.ctrl_burst = 0;
       let item = self.catchup_queue.pop_front()?;
       self.catchup_bytes = self.catchup_bytes.saturating_sub(item.approx_bytes);
+      self.retire_popped_catchup(&item);
       item
     } else {
       let item = self.pop_live_ctrl()?;
@@ -367,27 +418,13 @@ fn has_covered_catchup(box_mut: &PeerOutbox, item: &OutItem) -> bool {
     } if !entry_li.is_empty() => {
       let first_s = entry_li[0].0;
       let last_s = entry_li[entry_li.len() - 1].0;
-      box_mut.catchup_queue.iter().any(|existing| {
-        matches!(
-          &existing.env.msg,
-          Msg::CatchUpReply {
-            entry_li: q_li,
-            snap_slot: None,
-          } if !q_li.is_empty() && q_li[0].0 <= first_s && q_li[q_li.len() - 1].0 >= last_s
-        )
-      })
+      box_mut
+        .catchup_cover
+        .is_some_and(|(c0, c1)| c0 <= first_s && c1 >= last_s)
     }
     Msg::CatchUpReply {
       snap_slot: Some(s), ..
-    } => box_mut.catchup_queue.iter().any(|existing| {
-      matches!(
-        existing.env.msg,
-        Msg::CatchUpReply {
-          snap_slot: Some(q_s),
-          ..
-        } if q_s >= *s
-      )
-    }),
+    } => box_mut.max_catchup_snap.is_some_and(|cur| cur >= *s),
     _ => false,
   }
 }

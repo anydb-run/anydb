@@ -522,32 +522,8 @@ pub fn decode_checkpoint_with(
   bytes: &[u8],
   expected_id: WalIdentity,
 ) -> DriverResult<(u64, Vec<PersistRecord>)> {
-  match try_decode_wal_frame(
-    bytes,
-    FrameExpect {
-      identity: expected_id,
-      frame_seq: 0,
-      parent_crc: 0,
-      is_checkpoint: true,
-    },
-  )? {
-    FrameStep::NeedMore | FrameStep::ZeroTail => Err(DriverErr::CorruptRecord(
-      "truncated checkpoint frame".into(),
-    )),
-    FrameStep::Ok {
-      epoch,
-      records,
-      consumed,
-      ..
-    } => {
-      if consumed != bytes.len() {
-        return Err(DriverErr::CorruptRecord(
-          "unexpected trailing bytes in checkpoint".into(),
-        ));
-      }
-      Ok((epoch, records))
-    }
-  }
+  let (last_epoch, stream) = decode_wal_slice_with(bytes, 0, expected_id, true)?;
+  Ok((last_epoch, stream.records))
 }
 
 /// Result of decoding a contiguous WAL stream prefix.
@@ -570,28 +546,40 @@ pub fn decode_wal_stream_with(
   min_epoch: u64,
   expected_id: WalIdentity,
 ) -> DriverResult<DecodedWalStream> {
+  let (_, stream) = decode_wal_slice_with(bytes, min_epoch, expected_id, false)?;
+  Ok(stream)
+}
+
+fn decode_wal_slice_with(
+  bytes: &[u8],
+  min_epoch: u64,
+  expected_id: WalIdentity,
+  is_checkpoint: bool,
+) -> DriverResult<(u64, DecodedWalStream)> {
   reject_half_zero_identity(expected_id)?;
   let mut off = 0_usize;
   let mut out = Vec::new();
   let mut next_seq = 0_u64;
   let mut tail_crc = 0_u32;
+  let mut last_epoch = 0_u64;
+  let mut frame_cnt = 0_u64;
   let mut saw_zero_tail = false;
   while off < bytes.len() {
     let expect = FrameExpect {
       identity: expected_id,
       frame_seq: next_seq,
       parent_crc: tail_crc,
-      is_checkpoint: false,
+      is_checkpoint,
     };
     let step = match try_decode_wal_frame(&bytes[off..], expect) {
       Ok(step) => step,
       Err(err) => {
-        if find_valid_header(&bytes[off..], 1, |info| {
-          is_same_wal_later_frame(expected_id, next_seq, info)
-        }) {
-          return Err(err);
-        }
-        if is_torn_frame_tail(off as u64, &bytes[off..], true, expect) {
+        if !is_checkpoint
+          && !find_valid_header(&bytes[off..], 1, |info| {
+            is_same_wal_later_frame(expected_id, next_seq, info)
+          })
+          && is_torn_frame_tail(off as u64, &bytes[off..], true, expect)
+        {
           break;
         }
         return Err(err);
@@ -599,6 +587,11 @@ pub fn decode_wal_stream_with(
     };
     match step {
       FrameStep::NeedMore => {
+        if is_checkpoint {
+          return Err(DriverErr::CorruptRecord(
+            "truncated checkpoint frame".into(),
+          ));
+        }
         let rem = &bytes[off..];
         if rem.iter().all(|&b| b == 0) {
           saw_zero_tail = true;
@@ -617,6 +610,11 @@ pub fn decode_wal_stream_with(
         return Err(DriverErr::CorruptRecord("truncated frame header".into()));
       }
       FrameStep::ZeroTail => {
+        if is_checkpoint {
+          return Err(DriverErr::CorruptRecord(
+            "truncated checkpoint frame".into(),
+          ));
+        }
         let rem = &bytes[off..];
         if find_valid_header(rem, WAL_FRAME_HEADER_LEN, |info| {
           is_same_wal_later_frame(expected_id, next_seq, info)
@@ -638,20 +636,38 @@ pub fn decode_wal_stream_with(
         records,
         consumed,
       } => {
-        if epoch >= min_epoch {
+        frame_cnt = frame_cnt.saturating_add(1);
+        last_epoch = epoch;
+        if is_checkpoint || epoch >= min_epoch {
           out.extend(records);
         }
         off += consumed;
         next_seq = frame_seq.saturating_add(1);
         tail_crc = hdr_crc;
+        if is_checkpoint {
+          if off != bytes.len() {
+            return Err(DriverErr::CorruptRecord(
+              "unexpected trailing bytes in checkpoint".into(),
+            ));
+          }
+          break;
+        }
       }
     }
   }
-  Ok(DecodedWalStream {
-    records: out,
-    valid_len: off,
-    next_seq,
-    tail_crc,
-    saw_zero_tail,
-  })
+  if is_checkpoint && frame_cnt != 1 {
+    return Err(DriverErr::CorruptRecord(
+      "truncated checkpoint frame".into(),
+    ));
+  }
+  Ok((
+    last_epoch,
+    DecodedWalStream {
+      records: out,
+      valid_len: off,
+      next_seq,
+      tail_crc,
+      saw_zero_tail,
+    },
+  ))
 }

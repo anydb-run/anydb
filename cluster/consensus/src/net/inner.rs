@@ -33,7 +33,7 @@ use super::{
   persist::{
     PersistJob, PersistPermit, PersistQueue, PersistWaiter, WitnessNetCfg, WitnessNetStats,
   },
-  snap_pull::SnapPullReg,
+  snap_pull::{SnapFailScope, SnapPullReg},
   witness_server::WitnessTransportOps,
 };
 use crate::{
@@ -56,6 +56,20 @@ pub(super) struct PeerEntry<C: RpcConn> {
 
 pub(super) type DrainingPeer<C> = (Rc<PeerLink<C>>, JoinHandle<()>);
 pub(super) type StreamExtHandlerSlot<St> = RefCell<Option<Rc<dyn WitnessStreamExtHandler<St>>>>;
+
+pub(super) struct PersistBarrierGuard<'a, D: UdpDriver, L: DurableLog, C: RpcConn> {
+  inner: &'a NodeInner<D, L, C>,
+}
+
+impl<D: UdpDriver, L: DurableLog, C: RpcConn> Drop for PersistBarrierGuard<'_, D, L, C> {
+  fn drop(&mut self) {
+    let next = self.inner.persist_barrier.get().saturating_sub(1);
+    self.inner.persist_barrier.set(next);
+    if next == 0 {
+      self.inner.persist_barrier_done.notify_waiter_li();
+    }
+  }
+}
 
 pub(super) struct NodeInner<D: UdpDriver, L: DurableLog, C: RpcConn = PlainConn<D>> {
   pub(super) self_id: NodeId,
@@ -80,21 +94,25 @@ pub(super) struct NodeInner<D: UdpDriver, L: DurableLog, C: RpcConn = PlainConn<
   pub(super) persist_notify: Notify,
   pub(super) persist_sem: Rc<Semaphore>,
   pub(super) persist_in_flight: Cell<usize>,
+  pub(super) persist_barrier: Cell<usize>,
+  pub(super) persist_barrier_done: Notify,
   pub(super) pending_persist_waiters: Rc<Cell<usize>>,
   pub(super) transport: Rc<dyn WitnessTransportOps<C>>,
   pub(super) peers: RefCell<HashMap<NodeId, PeerEntry<C>>>,
   pub(super) draining_peers: RefCell<Vec<DrainingPeer<C>>>,
   pub(super) total_outbox_bytes_acc: Rc<Cell<usize>>,
+  pub(super) retire_spawn_err: Rc<Cell<u64>>,
+  pub(super) retire_evict_drop: Rc<Cell<u64>>,
   pub(super) active_peer_tasks: Cell<usize>,
   pub(super) blocked: RefCell<HashSet<NodeId>>,
-  pub(super) idem: IdemTable,
+  pub(super) idem: RefCell<HashMap<NodeId, IdemTable>>,
   pub(super) dedup: RefCell<EnvelopeDedup>,
   pub(super) snap_recv_budget: SnapBudget,
   pub(super) snap_send_budget: SnapBudget,
   pub(super) snap_spool: L::Spool,
   pub(super) snap_store: L::SnapStore,
   pub(super) snap_spool_cleanup_errs: Cell<u64>,
-  pub(super) snap_backoff: RefCell<KeyedCooldown<NodeId, Slot>>,
+  pub(super) snap_backoff: RefCell<KeyedCooldown<NodeId, SnapFailScope>>,
   pub(super) snap_pull: RefCell<Option<SnapPullReg>>,
   pub(super) next_snap_pull_id: Cell<u64>,
   pub(super) next_idem: Cell<u64>,
@@ -118,6 +136,13 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
     self.next_idem.set(id.wrapping_add(1).max(1));
     let salt = self.self_id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     id ^ salt
+  }
+
+  pub(super) fn enter_persist_barrier(&self) -> PersistBarrierGuard<'_, D, L, C> {
+    self
+      .persist_barrier
+      .set(self.persist_barrier.get().saturating_add(1));
+    PersistBarrierGuard { inner: self }
   }
 
   pub(super) fn wake_tick(&self) {
@@ -251,6 +276,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
     self.read_barrier_wake.notify_waiter_li();
     self.shutdown.abort();
     self.persist_sem.close();
+    self.persist_barrier_done.notify_waiter_li();
     self.snap_recv_budget.close();
     self.snap_send_budget.close();
     {
@@ -312,6 +338,12 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
           backoff.remove(id);
         }
       }
+      {
+        let mut idem = self.idem.borrow_mut();
+        for id in &removed_ids {
+          idem.remove(id);
+        }
+      }
       for id in &removed_ids {
         self.cancel_snap_pull_for_peer(*id);
       }
@@ -337,6 +369,8 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
           id,
           Rc::clone(&self.total_outbox_bytes_acc),
           Rc::clone(&self.transport),
+          Rc::clone(&self.retire_spawn_err),
+          Rc::clone(&self.retire_evict_drop),
         ));
         let task = spawn_local(peer_sender_loop(Rc::clone(self), Rc::clone(&link)));
         new_entries.push((id, PeerEntry { link, task }));

@@ -168,9 +168,9 @@ async fn lr2_13_pinned_reader_prevents_prune_until_dropped() {
     .unwrap();
   let node = Rc::new(start_solo_node(drv));
 
-  // Drain the startup recovered ExternalSnapshot event so epoch 1's lifetime
+  // Drain the startup recovered SnapshotMetaInstalled event so epoch 1's lifetime
   // depends solely on SnapEpochPin once epoch 2 replaces it.
-  let _ = node.drain_events_meta();
+  let _ = node.drain_events_async().await.unwrap();
 
   // Pause open_reader for epoch 1 while holding its SnapEpochPin.
   let open_entered = Rc::new(Notify::new());

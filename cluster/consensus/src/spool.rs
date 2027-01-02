@@ -12,6 +12,7 @@ use std::{
 
 use hio_exec::{salt::instance_salt, yield_now};
 use hio_trait::{FsDriver, IntoPathView, OpenOpt};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   error::{DriverErr, DriverResult},
@@ -23,12 +24,32 @@ pub(crate) const SPOOL_READ_CHUNK_BYTE: usize = 64 * 1024;
 const MAX_PENDING_UNLINKS: usize = 256;
 const SPOOL_CREATE_RETRY_CAP: usize = 16;
 
-fn push_pending_unlink(queue: &RefCell<VecDeque<PathBuf>>, path: PathBuf) {
-  let mut q = queue.borrow_mut();
-  while q.len() >= MAX_PENDING_UNLINKS {
-    let _ = q.pop_front();
+struct PendingUnlinkState {
+  queue: VecDeque<PathBuf>,
+  active: HashSet<PathBuf>,
+  overflowed: bool,
+  dropped_cnt: u64,
+}
+
+impl PendingUnlinkState {
+  fn new() -> Self {
+    Self {
+      queue: VecDeque::new(),
+      active: HashSet::new(),
+      overflowed: false,
+      dropped_cnt: 0,
+    }
   }
-  q.push_back(path);
+
+  fn push(&mut self, path: PathBuf) {
+    self.active.remove(&path);
+    while self.queue.len() >= MAX_PENDING_UNLINKS {
+      let _ = self.queue.pop_front();
+      self.overflowed = true;
+      self.dropped_cnt = self.dropped_cnt.saturating_add(1);
+    }
+    self.queue.push_back(path);
+  }
 }
 
 /// Owns a temporary spool path until it is unlinked or confirmed absent.
@@ -37,11 +58,11 @@ fn push_pending_unlink(queue: &RefCell<VecDeque<PathBuf>>, path: PathBuf) {
 /// to the bounded pending-unlink queue for a later drain.
 struct SpoolPathGuard {
   path: Option<PathBuf>,
-  pending_unlinks: Rc<RefCell<VecDeque<PathBuf>>>,
+  pending_unlinks: Rc<RefCell<PendingUnlinkState>>,
 }
 
 impl SpoolPathGuard {
-  fn new(pending_unlinks: Rc<RefCell<VecDeque<PathBuf>>>, path: PathBuf) -> Self {
+  fn new(pending_unlinks: Rc<RefCell<PendingUnlinkState>>, path: PathBuf) -> Self {
     Self {
       path: Some(path),
       pending_unlinks,
@@ -50,7 +71,10 @@ impl SpoolPathGuard {
 
   async fn unlink_on<D: FsDriver>(mut self, driver: &D) -> u64 {
     let err = match self.path.as_deref() {
-      Some(path) => unlink_ignoring_not_found(driver, path).await,
+      Some(path) => {
+        self.pending_unlinks.borrow_mut().active.remove(path);
+        unlink_ignoring_not_found(driver, path).await
+      }
       None => return 0,
     };
     if err == 0 {
@@ -63,7 +87,7 @@ impl SpoolPathGuard {
 impl Drop for SpoolPathGuard {
   fn drop(&mut self) {
     if let Some(path) = self.path.take() {
-      push_pending_unlink(&self.pending_unlinks, path);
+      self.pending_unlinks.borrow_mut().push(path);
     }
   }
 }
@@ -72,6 +96,16 @@ impl Drop for SpoolPathGuard {
 pub trait SnapSpoolReader: 'static {
   /// Reads the next chunk (bounded to `<= 64 KiB`) into an internal buffer, returning `&[]` on EOF.
   fn next_chunk(&mut self) -> impl Future<Output = DriverResult<&[u8]>>;
+
+  /// Reads the next chunk directly into caller-owned `dst` without extra copies, returning bytes read.
+  fn next_chunk_into(&mut self, dst: &mut Vec<u8>) -> impl Future<Output = DriverResult<usize>> {
+    async move {
+      let chunk = self.next_chunk().await?;
+      dst.clear();
+      dst.extend_from_slice(chunk);
+      Ok(chunk.len())
+    }
+  }
 
   /// Closes and unlinks the underlying spool handle, recording cleanup errors in `cleanup_errs`.
   fn finish(self, cleanup_errs: &Cell<u64>) -> impl Future<Output = DriverResult<()>>;
@@ -149,7 +183,7 @@ pub struct FsSnapSpoolStore<D: FsDriver> {
   driver: Rc<D>,
   dir: PathBuf,
   next_seq: Rc<Cell<u64>>,
-  pending_unlinks: Rc<RefCell<VecDeque<PathBuf>>>,
+  pending_unlinks: Rc<RefCell<PendingUnlinkState>>,
 }
 
 impl<D: FsDriver> Clone for FsSnapSpoolStore<D> {
@@ -169,14 +203,14 @@ impl<D: FsDriver> FsSnapSpoolStore<D> {
       driver,
       dir,
       next_seq: Rc::new(Cell::new(0)),
-      pending_unlinks: Rc::new(RefCell::new(VecDeque::new())),
+      pending_unlinks: Rc::new(RefCell::new(PendingUnlinkState::new())),
     }
   }
 
   /// Test-only hook returning the number of paths awaiting deferred unlink.
   #[cfg(feature = "test-hooks")]
   pub fn pending_unlink_len(&self) -> usize {
-    self.pending_unlinks.borrow().len()
+    self.pending_unlinks.borrow().queue.len()
   }
 }
 
@@ -215,26 +249,42 @@ impl<D: FsDriver> Drop for FsSnapSpoolReader<D> {
   }
 }
 
-impl<D: FsDriver + 'static> SnapSpoolReader for FsSnapSpoolReader<D> {
-  async fn next_chunk(&mut self) -> DriverResult<&[u8]> {
+impl<D: FsDriver + 'static> FsSnapSpoolReader<D> {
+  async fn read_into_buf(&mut self, dst: &mut Vec<u8>) -> DriverResult<usize> {
     let Some(handle) = self.file.as_ref() else {
       return Err(DriverErr::InvalidState("spool handle closed".into()));
     };
-    let mut buf = take(&mut self.chunk);
+    let mut buf = take(dst);
     buf.clear();
     let (res, returned) = self.driver.file_read_at(handle, buf, self.off).await;
-    self.chunk = returned;
+    *dst = returned;
     let n = res.map_err(map_io)?;
-    self.valid_len = n;
     if n == 0 {
-      return Ok(&[]);
+      return Ok(0);
     }
     self.off = self.off.saturating_add(n as u64);
     self.chunks = self.chunks.wrapping_add(1);
     if self.chunks.is_multiple_of(4) {
       yield_now().await;
     }
-    Ok(&self.chunk[..self.valid_len])
+    Ok(n)
+  }
+}
+
+impl<D: FsDriver + 'static> SnapSpoolReader for FsSnapSpoolReader<D> {
+  async fn next_chunk(&mut self) -> DriverResult<&[u8]> {
+    let mut buf = take(&mut self.chunk);
+    let res = self.read_into_buf(&mut buf).await;
+    self.chunk = buf;
+    let n = res?;
+    self.valid_len = n;
+    Ok(&self.chunk[..n])
+  }
+
+  async fn next_chunk_into(&mut self, dst: &mut Vec<u8>) -> DriverResult<usize> {
+    let n = self.read_into_buf(dst).await?;
+    dst.truncate(n);
+    Ok(n)
   }
 
   async fn finish(mut self, cleanup_errs: &Cell<u64>) -> DriverResult<()> {
@@ -280,15 +330,22 @@ pub(crate) async fn cleanup_snap_tmp_dir<D: FsDriver>(driver: &D, dir: &Path) ->
       .fs_read_dir(snap_tmp_dir.as_path().into_path_view())
       .await
       .map_err(map_io)?;
+    let mut unlinked = false;
     for entry in entries {
       if entry.is_file {
         let orphan = snap_tmp_dir.join(entry.name.to_path_buf());
         match driver.fs_unlink(orphan.as_path().into_path_view()).await {
-          Ok(()) => {}
+          Ok(()) => unlinked = true,
           Err(err) if err.kind() == ErrorKind::NotFound => {}
           Err(err) => return Err(map_io(err)),
         }
       }
+    }
+    if unlinked {
+      driver
+        .fs_sync_dir(snap_tmp_dir.as_path().into_path_view())
+        .await
+        .map_err(map_io)?;
     }
   }
   Ok(())
@@ -320,6 +377,11 @@ impl<D: FsDriver + 'static> SnapSpoolStore for FsSnapSpoolStore<D> {
         .await
       {
         Ok(file) => {
+          self
+            .pending_unlinks
+            .borrow_mut()
+            .active
+            .insert(path.clone());
           return Ok(FsSnapSpoolFile {
             driver: Rc::clone(&self.driver),
             path: Some(SpoolPathGuard::new(Rc::clone(&self.pending_unlinks), path)),
@@ -383,14 +445,79 @@ impl<D: FsDriver + 'static> SnapSpoolStore for FsSnapSpoolStore<D> {
 
   async fn drain_pending_unlinks(&self, cleanup_errs: &Cell<u64>) {
     let mut err_cnt = 0_u64;
-    let mut remaining = self.pending_unlinks.borrow().len();
+    let mut remaining = self.pending_unlinks.borrow().queue.len();
     while remaining > 0 {
       remaining = remaining.saturating_sub(1);
-      let Some(path) = self.pending_unlinks.borrow_mut().pop_front() else {
+      let Some(path) = self.pending_unlinks.borrow_mut().queue.pop_front() else {
         break;
       };
       let guard = SpoolPathGuard::new(Rc::clone(&self.pending_unlinks), path);
       err_cnt = err_cnt.saturating_add(guard.unlink_on(&*self.driver).await);
+    }
+    let (was_overflowed, dropped_cnt) = {
+      let mut st = self.pending_unlinks.borrow_mut();
+      let ov = st.overflowed;
+      let dc = st.dropped_cnt;
+      st.overflowed = false;
+      st.dropped_cnt = 0;
+      (ov, dc)
+    };
+    err_cnt = err_cnt.saturating_add(dropped_cnt);
+    if was_overflowed && stat_exists(&*self.driver, &self.dir).await.unwrap_or(false) {
+      match self
+        .driver
+        .fs_read_dir(self.dir.as_path().into_path_view())
+        .await
+      {
+        Ok(entries) => {
+          let mut unlinked = false;
+          let mut sweep_failed = false;
+          for entry in entries {
+            if !entry.is_file {
+              continue;
+            }
+            let Some(name) = entry.name_str() else {
+              continue;
+            };
+            if !name.starts_with("snap_") || !name.ends_with(".tmp") {
+              continue;
+            }
+            let orphan = self.dir.join(name);
+            if self.pending_unlinks.borrow().active.contains(&orphan) {
+              continue;
+            }
+            match self
+              .driver
+              .fs_unlink(orphan.as_path().into_path_view())
+              .await
+            {
+              Ok(()) => unlinked = true,
+              Err(err) if err.kind() == ErrorKind::NotFound => {}
+              Err(_) => {
+                err_cnt = err_cnt.saturating_add(1);
+                sweep_failed = true;
+              }
+            }
+          }
+          if unlinked
+            && self
+              .driver
+              .fs_sync_dir(self.dir.as_path().into_path_view())
+              .await
+              .is_err()
+          {
+            err_cnt = err_cnt.saturating_add(1);
+            sweep_failed = true;
+          }
+          if sweep_failed {
+            self.pending_unlinks.borrow_mut().overflowed = true;
+          }
+        }
+        Err(_) => {
+          err_cnt = err_cnt.saturating_add(1);
+          self.pending_unlinks.borrow_mut().overflowed = true;
+        }
+      }
     }
     if err_cnt > 0 {
       cleanup_errs.set(cleanup_errs.get().saturating_add(err_cnt));

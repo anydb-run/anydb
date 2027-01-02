@@ -1,6 +1,7 @@
 //! Bounded streaming persistence and chunked playback for external consensus snapshots.
 
 use std::{
+  cell::Cell,
   future::Future,
   io::ErrorKind,
   path::{Path, PathBuf},
@@ -52,6 +53,17 @@ pub trait SnapPayloadReader: 'static {
 
   /// Closes the underlying snapshot payload handle cleanly.
   fn close(self) -> impl Future<Output = ()>;
+
+  /// Closes the underlying snapshot payload handle, propagating any I/O failure.
+  fn close_checked(self) -> impl Future<Output = DriverResult<()>>
+  where
+    Self: Sized,
+  {
+    async move {
+      self.close().await;
+      Ok(())
+    }
+  }
 }
 
 /// Static single-core store for reading externally persisted snapshot payloads.
@@ -145,8 +157,9 @@ where
   }
   .await;
 
-  reader.close().await;
-  stream_res
+  let close_res = reader.close_checked().await;
+  stream_res?;
+  close_res
 }
 
 async fn read_snapshot_payload_async<S: SnapPayloadStore>(
@@ -154,9 +167,13 @@ async fn read_snapshot_payload_async<S: SnapPayloadStore>(
   epoch: u64,
   meta: &SnapshotMeta,
 ) -> DriverResult<Snapshot> {
-  let cap = usize::try_from(meta.total_bytes).map_err(|_| DriverErr::SnapshotBudgetExceeded)?;
-  let mut state_byte = Vec::with_capacity(cap);
+  let total_len =
+    usize::try_from(meta.total_bytes).map_err(|_| DriverErr::SnapshotBudgetExceeded)?;
+  let mut state_byte = Vec::with_capacity(total_len.min(STREAM_READ_WINDOW_BYTE));
   stream_snapshot_payload_with(store, epoch, meta, &mut |chunk| {
+    if state_byte.len().saturating_add(chunk.len()) > total_len {
+      return Err(DriverErr::CorruptSnapshot);
+    }
     state_byte.extend_from_slice(chunk);
     Ok(())
   })
@@ -219,10 +236,15 @@ impl<D: FsDriver + 'static> SnapPayloadReader for FsSnapReader<D> {
     Ok((n, returned))
   }
 
-  async fn close(mut self) {
+  async fn close_checked(mut self) -> DriverResult<()> {
     if let Some(file) = self.file.take() {
-      let _ = self.driver.file_close(file).await;
+      self.driver.file_close(file).await.map_err(map_io)?;
     }
+    Ok(())
+  }
+
+  async fn close(self) {
+    let _ = self.close_checked().await;
   }
 }
 
@@ -284,6 +306,7 @@ pub(super) async fn stream_spool_to_snapshot_file<D: FsDriver, R: SnapSpoolReade
   epoch: u64,
   meta: &SnapshotMeta,
   reader: &mut R,
+  cleanup_errs: &Cell<u64>,
 ) -> DriverResult<()> {
   let dst_path = dir.join(snapshot_file_name(epoch));
   let tmp_name = snapshot_tmp_name(epoch);
@@ -298,19 +321,17 @@ pub(super) async fn stream_spool_to_snapshot_file<D: FsDriver, R: SnapSpoolReade
     let mut hasher = Crc32cHasher::new();
     let mut written = 0_u64;
     loop {
-      let chunk = reader.next_chunk().await?;
-      if chunk.is_empty() {
+      let n = reader.next_chunk_into(&mut write_buf).await?;
+      if n == 0 {
         break;
       }
       let next_written = written
-        .checked_add(chunk.len() as u64)
+        .checked_add(n as u64)
         .ok_or(DriverErr::CorruptSnapshot)?;
       if next_written > meta.total_bytes {
         return Err(DriverErr::CorruptSnapshot);
       }
-      hasher.update(chunk);
-      write_buf.clear();
-      write_buf.extend_from_slice(chunk);
+      hasher.update(&write_buf[..n]);
       let (res, returned) = tmp_file.write_all_at(write_buf, written).await;
       write_buf = returned;
       res.map_err(map_io)?;
@@ -323,7 +344,9 @@ pub(super) async fn stream_spool_to_snapshot_file<D: FsDriver, R: SnapSpoolReade
   }
   .await;
   if let Err(err) = stream_res {
-    let _ = tmp_file.close().await;
+    if tmp_file.close().await.is_err() {
+      cleanup_errs.set(cleanup_errs.get().saturating_add(1));
+    }
     atomic.abort().await;
     return Err(err);
   }

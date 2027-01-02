@@ -153,6 +153,10 @@ pub struct WitnessNetStats {
   pub dial_attempts: u64,
   /// Failover switches to another candidate endpoint after unavailability or failure.
   pub endpoint_failovers: u64,
+  /// Number of failed `try_spawn_local` attempts for connection retirement draining.
+  pub retire_spawn_err: u64,
+  /// Number of retiring connections dropped because the evicted queue reached its cap.
+  pub retire_evict_drop: u64,
 }
 
 pub(super) struct PersistPermit {
@@ -458,13 +462,13 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
   }
 
   pub(super) fn try_acquire_persist_permit(&self) -> Option<PersistPermit> {
-    if self.replica.borrow().is_fenced() {
+    if self.replica.borrow().is_fenced() || self.persist_barrier.get() > 0 {
       return None;
     }
     self.try_acquire_persist_permit_unfenced()
   }
 
-  pub(super) async fn acquire_persist_permit(&self) -> DriverResult<PersistPermit> {
+  fn check_persist_gate(&self) -> DriverResult<()> {
     if self.closed.get() {
       return Err(DriverErr::Closed);
     }
@@ -474,33 +478,47 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
     if let Some(err) = self.persist_queue.borrow().failed.clone() {
       return Err(err);
     }
-    let permit = match self.persist_sem.acquire(1).await {
-      Ok(p) => p,
-      Err(_) => {
-        if self.closed.get() {
-          return Err(DriverErr::Closed);
+    Ok(())
+  }
+
+  pub(super) async fn acquire_persist_permit(&self) -> DriverResult<PersistPermit> {
+    self.acquire_persist_permit_inner(false).await
+  }
+
+  async fn acquire_persist_permit_inner(
+    &self,
+    bypass_barrier: bool,
+  ) -> DriverResult<PersistPermit> {
+    loop {
+      self.check_persist_gate()?;
+      if !bypass_barrier && self.persist_barrier.get() > 0 {
+        let mut fut = pin!(self.persist_barrier_done.notified());
+        fut.as_mut().enable();
+        self.check_persist_gate()?;
+        if self.persist_barrier.get() > 0 {
+          let mut stop = pin!(self.wait_shutdown());
+          match select(stop.as_mut(), fut).await {
+            Either::Left(()) => return Err(DriverErr::Closed),
+            Either::Right(()) => continue,
+          }
         }
-        if self.replica.borrow().is_fenced() {
+      }
+      let permit = match self.persist_sem.acquire(1).await {
+        Ok(p) => p,
+        Err(_) => {
+          self.check_persist_gate()?;
           return Err(DriverErr::Consensus(ConsensusErr::Fenced));
         }
-        if let Some(err) = self.persist_queue.borrow().failed.clone() {
-          return Err(err);
-        }
-        return Err(DriverErr::Consensus(ConsensusErr::Fenced));
+      };
+      permit.forget();
+      let guard = PersistPermit::new(Rc::clone(&self.persist_sem), 1);
+      self.check_persist_gate()?;
+      if !bypass_barrier && self.persist_barrier.get() > 0 {
+        drop(guard);
+        continue;
       }
-    };
-    permit.forget();
-    let guard = PersistPermit::new(Rc::clone(&self.persist_sem), 1);
-    if self.closed.get() {
-      return Err(DriverErr::Closed);
+      return Ok(guard);
     }
-    if self.replica.borrow().is_fenced() {
-      return Err(DriverErr::Consensus(ConsensusErr::Fenced));
-    }
-    if let Some(err) = self.persist_queue.borrow().failed.clone() {
-      return Err(err);
-    }
-    Ok(guard)
   }
 
   /// Waits until all queued/in-flight persistence settles and acquires a fresh permit,
@@ -521,11 +539,11 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Node
       }
       check()?;
       let permit = match deadline {
-        Some(dl) => match timeout_at(dl, self.acquire_persist_permit()).await {
+        Some(dl) => match timeout_at(dl, self.acquire_persist_permit_inner(true)).await {
           Ok(res) => res?,
           Err(_) => return Ok(None),
         },
-        None => self.acquire_persist_permit().await?,
+        None => self.acquire_persist_permit_inner(true).await?,
       };
       if self.has_queued_or_inflight_persist() || self.replica.borrow().has_pending_persist() {
         drop(permit);

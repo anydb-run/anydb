@@ -2,7 +2,6 @@
 
 use std::{cell::Cell, future::poll_fn, pin::Pin, rc::Rc, task::Poll, time::Duration};
 
-use hio_ctrl::ExpBackoff;
 use hio_exec::{Either, JoinHandle, select, sleep, try_spawn_local};
 use hio_rpc::{CallOpts, ConnRpcClient, RpcConn, RpcErr, RpcResult};
 use hio_trait::UdpDriver;
@@ -10,7 +9,7 @@ use hio_trait::UdpDriver;
 use super::{
   NodeInner,
   outbox::OutItem,
-  peer::{PeerLink, ensure_conn},
+  peer::{ActiveStreamGuard, PeerLink, ensure_conn, reconnect_backoff_delay},
 };
 use crate::{
   proto::{EnvelopeAck, M_ENVELOPE, SVC_WITNESS, envelope_to_wire},
@@ -24,21 +23,6 @@ struct RetireWakeGuard<C: RpcConn + 'static>(Rc<PeerLink<C>>);
 impl<C: RpcConn + 'static> Drop for RetireWakeGuard<C> {
   fn drop(&mut self) {
     self.0.wake_retiring();
-  }
-}
-
-struct StreamCountGuard(Rc<Cell<usize>>);
-
-impl StreamCountGuard {
-  fn enter(cnt: Rc<Cell<usize>>) -> Self {
-    cnt.set(cnt.get().saturating_add(1));
-    Self(cnt)
-  }
-}
-
-impl Drop for StreamCountGuard {
-  fn drop(&mut self) {
-    self.0.set(self.0.get().saturating_sub(1));
   }
 }
 
@@ -78,7 +62,7 @@ fn dispatch_send<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + '
     .with_timeout(inner.cfg.rpc_timeout)
     .with_idem_key(item.idem_key);
   let wake_link = Rc::clone(link);
-  let stream_guard = StreamCountGuard::enter(Rc::clone(&spec.active_streams));
+  let stream_guard = ActiveStreamGuard::enter(Rc::clone(&spec.active_streams));
   match try_spawn_local(async move {
     let _retire_wake = RetireWakeGuard(wake_link);
     let _stream_guard = stream_guard;
@@ -145,10 +129,16 @@ fn handle_send_outcome<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcCo
           // Evict stale half-open connections after consecutive timeouts even for single-endpoint
           // peers (e.g. a peer restarted on the same address without sending CONNECTION_CLOSE).
           let _ = link.invalidate_and_rotate_gen(spec.conn_gen);
+          state.consec_fail = state.consec_fail.saturating_add(1);
           if spec.allow_retry {
             state.retry_items.push(item);
             return;
           }
+          state.saw_fatal_err = true;
+          inner.update_stats(|s| {
+            s.dropped_envelopes = s.dropped_envelopes.saturating_add(1);
+          });
+          return;
         }
       }
       state.consec_fail = 0;
@@ -260,13 +250,11 @@ async fn backoff_sleep<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcCo
   link: &PeerLink<C>,
   consec_fail: u32,
 ) -> bool {
-  let cap = Duration::from_millis(500);
-  let base = inner
-    .cfg
-    .reconnect_backoff
-    .clamp(Duration::from_millis(20), cap);
-  let attempt = consec_fail.saturating_sub(1).min(30);
-  let delay = ExpBackoff::from_duration(base, cap).equal_jitter_delay(attempt);
+  let delay = reconnect_backoff_delay(
+    inner.cfg.reconnect_backoff,
+    Duration::from_millis(500),
+    consec_fail,
+  );
   matches!(
     select(
       sleep(delay),

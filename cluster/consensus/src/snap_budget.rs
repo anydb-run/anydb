@@ -101,7 +101,7 @@ impl SnapBudget {
       let mut fut = pin!(self.chunk_notify.notified());
       fut.as_mut().enable();
       if wake_admission {
-        self.admission_notify.notify_one();
+        self.admission_notify.notify_waiter_li();
       }
       fut.await;
     }
@@ -179,7 +179,7 @@ impl SnapBudget {
       let mut st = self.inner.borrow_mut();
       st.committed_bytes = st.committed_bytes.saturating_sub(bytes);
     }
-    self.admission_notify.notify_one();
+    self.admission_notify.notify_waiter_li();
     self.chunk_notify.notify_waiter_li();
   }
 
@@ -193,7 +193,7 @@ impl SnapBudget {
       st.waiting_admissions > 0
     };
     if has_waiting {
-      self.admission_notify.notify_one();
+      self.admission_notify.notify_waiter_li();
     }
     self.chunk_notify.notify_waiter_li();
   }

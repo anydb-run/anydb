@@ -11,7 +11,7 @@ use std::{
 };
 
 use anydb_cluster_route::{
-  ClusterRouter, RetrySelector, RetryState, RouteErr, RouteRetryErr, RouteSource, StaleInfo,
+  ClusterRouter, RetrySelector, RetryState, RouteErr, RouteSource, StaleInfo, StaleStep,
 };
 use anydb_cluster_topo::{
   OverrideReason, OwnerOverride, TopoDelta, TopoOp, TopoView, single_endpoint_set,
@@ -581,33 +581,36 @@ fn cs3_06_async_retry_samples_live_clock_across_refresh_and_drops_expired_overri
     .unwrap();
 
   let clock_ms = Cell::new(1_000_u64);
-  let res = block_on_ready(
-    router.route_with_retry_err_clock_async::<_, (), _, _, _, _, _>(
-      key,
-      || DeadlineMs(clock_ms.get()),
-      2,
-      |target| async move {
-        if target.owner == override_owner {
-          Err(RouteRetryErr::Route(RouteErr::StaleEpoch {
-            shard,
-            expected: Epoch(6),
-            hint_owner: None,
-          }))
-        } else {
-          Ok(target)
-        }
-      },
-      |_| {
-        let clock_ref = &clock_ms;
-        async move {
-          // Refresh spans across override expire_ms = 1050.
-          clock_ref.set(1_100);
-          None
-        }
-      },
-    ),
-  );
-  let final_target = res.unwrap();
+  let mut state = RetryState::new();
+  let mut selector = RetrySelector::Key(key);
+  let target1 = state
+    .resolve(&router, &mut selector, DeadlineMs(clock_ms.get()))
+    .unwrap();
+  assert_eq!(target1.owner, override_owner);
+  let stale = StaleInfo {
+    target: target1,
+    shard,
+    expected: Epoch(6),
+    hint_owner: None,
+  };
+  let step = state
+    .prepare_stale(&router, &mut selector, stale, DeadlineMs(clock_ms.get()), 2)
+    .unwrap();
+  assert_eq!(step, StaleStep::NeedRefresh);
+  // Refresh spans across override expire_ms = 1050.
+  clock_ms.set(1_100);
+  state
+    .finish_stale(
+      &router,
+      &mut selector,
+      stale,
+      DeadlineMs(clock_ms.get()),
+      false,
+    )
+    .unwrap();
+  let final_target = state
+    .resolve(&router, &mut selector, DeadlineMs(clock_ms.get()))
+    .unwrap();
   assert_eq!(final_target.owner, default_owner);
   assert_eq!(final_target.source, RouteSource::DefaultHash);
 }
@@ -736,7 +739,7 @@ fn gv1_14_route_with_retry_err_async_uses_deterministic_injected_deadline() {
     )
     .unwrap();
 
-  let out = block_on_ready(router.route_with_retry_err_async::<_, (), _, _, _, _>(
+  let out = block_on_ready(router.route_with_retry_async(
     key,
     DeadlineMs(1_000),
     1,

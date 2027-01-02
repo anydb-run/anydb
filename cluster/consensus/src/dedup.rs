@@ -1,39 +1,20 @@
 //! Bounded FIFO semantic deduplication for idempotent witness envelopes.
 
 use bounded_dedup::BoundedDedup;
-use quepaxa_io::{Envelope, Msg, ValueKey};
+use quepaxa_io::{Envelope, Msg};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum DedupKey {
-  Decided {
-    slot: u64,
-    origin: u64,
-    incarnation: u64,
-    seq: u64,
-  },
-  RecordReply {
-    from: u64,
-    slot: u64,
-    req_step: u32,
-    cfg_epoch: u64,
-    req_incarnation: u64,
-    step: u32,
-    first: Option<(u64, u64, u64)>,
-    prev_agg: Option<(u64, u64, u64)>,
-  },
+pub(crate) struct DedupKey {
+  slot: u64,
+  origin: u64,
+  incarnation: u64,
+  seq: u64,
 }
 
 impl DedupKey {
   fn recordable(self, next_commit_slot: u64) -> bool {
-    match self {
-      Self::Decided { slot, .. } => slot >= next_commit_slot,
-      Self::RecordReply { .. } => true,
-    }
+    self.slot >= next_commit_slot
   }
-}
-
-fn opt_key(p: Option<&ValueKey>) -> Option<(u64, u64, u64)> {
-  p.map(|k| (k.origin.0, k.incarnation, k.seq))
 }
 
 enum DupCheck {
@@ -42,10 +23,10 @@ enum DupCheck {
   Never,
 }
 
-/// Bounded FIFO deduplication window dropping only provably safe duplicate messages.
+/// Bounded FIFO deduplication window dropping only provably safe duplicate `Decided` messages.
 ///
-/// `RecordReq`, `CatchUpReq`, `CatchUpReply`, and `Heartbeat` are never semantically dropped
-/// because retransmissions are required for liveness and reconfiguration convergence.
+/// `RecordReq`, `RecordReply`, `CatchUpReq`, `CatchUpReply`, `Heartbeat`, and read-barrier
+/// messages are never semantically dropped at the transport layer.
 pub(crate) struct EnvelopeDedup {
   dedup: BoundedDedup<DedupKey>,
 }
@@ -63,30 +44,15 @@ impl EnvelopeDedup {
         if slot.0 < next_commit_slot {
           return DupCheck::Dup;
         }
-        DupCheck::Check(DedupKey::Decided {
+        DupCheck::Check(DedupKey {
           slot: slot.0,
           origin: proposal.key.origin.0,
           incarnation: proposal.key.incarnation,
           seq: proposal.key.seq,
         })
       }
-      Msg::RecordReply {
-        slot,
-        req_step,
-        cfg_epoch,
-        req_incarnation,
-        summary,
-      } => DupCheck::Check(DedupKey::RecordReply {
-        from: env.from.0,
-        slot: slot.0,
-        req_step: *req_step,
-        cfg_epoch: *cfg_epoch,
-        req_incarnation: *req_incarnation,
-        step: summary.step,
-        first: opt_key(summary.first.as_ref().map(|p| &p.key)),
-        prev_agg: opt_key(summary.prev_agg.as_ref().map(|p| &p.key)),
-      }),
       Msg::RecordReq { .. }
+      | Msg::RecordReply { .. }
       | Msg::CatchUpReq { .. }
       | Msg::CatchUpReply { .. }
       | Msg::Heartbeat { .. }

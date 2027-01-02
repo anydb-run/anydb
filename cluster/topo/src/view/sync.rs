@@ -1,8 +1,7 @@
 //! Snapshot export, atomic installation, and peer catch-up for [`TopoView`].
 
 use std::{
-  cell::OnceCell,
-  cmp::Reverse,
+  cell::{OnceCell, RefCell},
   collections::{BTreeMap, BinaryHeap, VecDeque},
 };
 
@@ -14,10 +13,10 @@ use memento_hash::NodeRing;
 use crate::{
   error::{TopoErr, TopoResult},
   snapshot::{SnapPrefixOverride, SnapPrefixTombstone, TopoSnapshot},
-  types::OwnerOverride,
+  types::{OwnerOverride, validate_member_invariants},
   view::{
-    CatchUpOutcome, PrefixOverrideRecord, ShardMaxEpochRecord, ShardOverrideRecord,
-    TombstoneRecord, TopoView, delta_byte_len, is_ring_eligible,
+    PrefixOverrideRecord, ShardMaxEpochRecord, ShardOverrideRecord, TombstoneRecord, TopoView,
+    delta_byte_len, is_ring_eligible,
   },
 };
 
@@ -89,7 +88,12 @@ impl TopoView {
     let mut member_map = HashMap::with_capacity(snap.member_li.len());
     let mut ring_ids = Vec::new();
     for member in &snap.member_li {
-      Self::validate_member_invariants(&member.endpoint_li, member.roles, member.ready_roles)?;
+      validate_member_invariants(
+        &member.endpoint_li,
+        member.roles,
+        member.ready_roles,
+        member.state,
+      )?;
       if member_map.insert(member.id, member.clone()).is_some() {
         return Err(TopoErr::InvalidSnapshot("duplicate member in snapshot"));
       }
@@ -150,6 +154,11 @@ impl TopoView {
           "duplicate shard tombstone in snapshot",
         ));
       }
+      if shard_override.contains_key(&s) {
+        return Err(TopoErr::InvalidSnapshot(
+          "shard override overlaps shard tombstone",
+        ));
+      }
       if ver > gc_wm {
         shard_tombstone.insert(s, TombstoneRecord { epoch, ver });
       }
@@ -200,6 +209,11 @@ impl TopoView {
           "duplicate prefix tombstone in snapshot",
         ));
       }
+      if prefix_override.contains_key(p.as_slice()) {
+        return Err(TopoErr::InvalidSnapshot(
+          "prefix override overlaps prefix tombstone",
+        ));
+      }
       if *ver > gc_wm {
         prefix_tombstone.insert(
           p.clone(),
@@ -248,38 +262,7 @@ impl TopoView {
       merge_epoch(&mut shard_max_epoch, *target_shard, entry.epoch, *ver);
     }
 
-    let mut shard_hint = self.shard_hint.clone();
-    shard_hint.retain(|shard, hint| {
-      shard_max_epoch
-        .get(shard)
-        .is_none_or(|c| hint.epoch > c.epoch)
-    });
-    let shard_hint_heap = BinaryHeap::from(
-      shard_hint
-        .iter()
-        .map(|(&s, h)| Reverse((h.epoch, s)))
-        .collect::<Vec<_>>(),
-    );
-    let retired_epoch_heap = BinaryHeap::from(
-      shard_max_epoch
-        .iter()
-        .filter(|&(&s, _)| {
-          !shard_override.contains_key(&s)
-            && !shard_tombstone.contains_key(&s)
-            && !prefix_shard_refs.contains_key(&s)
-        })
-        .map(|(&s, rec)| Reverse((rec.ver, s)))
-        .collect::<Vec<_>>(),
-    );
-
-    let pending_deltas: BTreeMap<_, _> = self
-      .pending_deltas
-      .iter()
-      .filter(|&(&v, _)| v > snap.ver)
-      .map(|(&v, d)| (v, d.clone()))
-      .collect();
-    let pending_delta_bytes = pending_deltas.values().map(delta_byte_len).sum();
-
+    let shard_hint = self.shard_hint.borrow().clone();
     let mut staged = TopoView {
       ver: snap.ver,
       tombstone_gc_ver: gc_wm,
@@ -292,45 +275,55 @@ impl TopoView {
       prefix_tombstone,
       prefix_shard_refs,
       shard_max_epoch,
-      retired_epoch_heap,
-      shard_hint,
-      shard_hint_heap,
+      retired_epoch_heap: BinaryHeap::new(),
+      shard_hint: RefCell::new(shard_hint),
       delta_log: VecDeque::new(),
-      pending_deltas,
-      pending_delta_bytes,
+      delta_log_bytes: 0,
+      pending_deltas: BTreeMap::new(),
+      pending_delta_bytes: 0,
       max_delta_log: self.max_delta_log,
       members_sorted: OnceCell::new(),
       cached_topo: OnceCell::new(),
     };
-
+    staged.shard_hint.borrow_mut().retain(|shard, hint| {
+      staged
+        .shard_max_epoch
+        .get(shard)
+        .is_none_or(|c| hint.epoch > c.epoch)
+    });
+    staged.rebuild_retired_epoch_heap();
     staged.reclaim_retired_shard_max_epochs();
-    while let Some(next) = staged.remove_pending(TopoVer(staged.ver.0.saturating_add(1))) {
-      staged.apply_delta_ops(&next)?;
-      staged.record_delta(next);
+
+    if snap.ver > self.ver {
+      let mut chain_refs = Vec::new();
+      let mut next_ver = snap.ver.0.saturating_add(1);
+      while let Some(pending) = self.pending_deltas.get(&TopoVer(next_ver)) {
+        chain_refs.push(pending);
+        next_ver = next_ver.saturating_add(1);
+      }
+      if chain_refs.is_empty() {
+        for (&v, d) in &self.pending_deltas {
+          if v > snap.ver {
+            staged.insert_pending(d.clone(), delta_byte_len(d));
+          }
+        }
+      } else if let Ok(next_ring) = staged.preflight_delta_chain(chain_refs.iter().copied()) {
+        for (&v, d) in &self.pending_deltas {
+          if v > snap.ver {
+            staged.insert_pending(d.clone(), delta_byte_len(d));
+          }
+        }
+        while let Some(next) = staged.remove_pending(TopoVer(staged.ver.0.saturating_add(1))) {
+          let _ = staged.apply_ops_in_place(&next);
+          staged.record_delta(next);
+        }
+        if let Some(r) = next_ring {
+          staged.ring = r;
+        }
+      }
     }
     staged.invalidate_cached_topo(true);
     *self = staged;
     Ok(true)
-  }
-
-  /// Synchronizes from `peer` via contiguous incremental deltas or snapshot fallback.
-  pub fn catch_up_from(&mut self, peer: &TopoView) -> TopoResult<CatchUpOutcome> {
-    if self.ver == peer.ver
-      && self.tombstone_gc_ver >= peer.tombstone_gc_ver
-      && self.pending_deltas.is_empty()
-    {
-      return Ok(CatchUpOutcome::UpToDate);
-    }
-    match peer.deltas_since(self.ver) {
-      Some(deltas) if !deltas.is_empty() => {
-        let applied = self.apply_ordered_batch(deltas)?;
-        Ok(CatchUpOutcome::AppliedDeltas(applied.len()))
-      }
-      _ => {
-        let snap = peer.snapshot();
-        self.install_snapshot(&snap)?;
-        Ok(CatchUpOutcome::InstalledSnapshot { ver: snap.ver })
-      }
-    }
   }
 }

@@ -312,8 +312,8 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Witn
   ///
   /// When a [`NodeEvent::ExternalSnapshot`] is reached or an async drain is in flight,
   /// draining stops without discarding state so FIFO ordering is preserved;
-  /// use [`Self::drain_events_meta`] with [`Self::stream_external_snapshot`] or
-  /// [`Self::drain_events_async`] to consume external snapshots safely.
+  /// use [`Self::stream_external_snapshot`] or [`Self::drain_events_async`]
+  /// to consume external snapshots safely.
   pub fn drain_events(&self) -> Vec<ConsensusEvent> {
     if self.inner.drain_in_flight.get() {
       return Vec::new();
@@ -362,49 +362,6 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn + 'static> Witn
     }
     self.inner.event_bytes.set(0);
     Ok(out)
-  }
-
-  /// Drains queued consensus events along with external snapshot metadata without
-  /// reading external snapshot payloads from disk or growing heap usage.
-  ///
-  /// Returns empty while an async drain is in flight and stops before any non-snapshot
-  /// event that follows an external snapshot so causal event ordering is preserved.
-  pub fn drain_events_meta(&self) -> (Vec<ConsensusEvent>, Vec<(u64, SnapshotMeta)>) {
-    if self.inner.drain_in_flight.get() {
-      return (Vec::new(), Vec::new());
-    }
-    let mut queue = self.inner.events.borrow_mut();
-    let mut out = Vec::new();
-    let mut external = Vec::new();
-    let mut freed = 0_usize;
-    while let Some(front) = queue.front() {
-      match front {
-        NodeEvent::Ready(_) if external.is_empty() => {
-          if let Some(ev) = queue.pop_front() {
-            freed = freed.saturating_add(event_size_bytes(&ev));
-            if let NodeEvent::Ready(ready) = ev {
-              out.push(ready);
-            }
-          }
-        }
-        NodeEvent::ExternalSnapshot { .. } => {
-          if let Some(ev) = queue.pop_front() {
-            freed = freed.saturating_add(event_size_bytes(&ev));
-            if let NodeEvent::ExternalSnapshot { epoch, meta } = ev {
-              external.push((epoch, meta));
-            }
-          }
-        }
-        NodeEvent::Ready(_) => break,
-      }
-    }
-    if freed > 0 {
-      self
-        .inner
-        .event_bytes
-        .set(self.inner.event_bytes.get().saturating_sub(freed));
-    }
-    (out, external)
   }
 
   /// Streams an external snapshot payload in bounded chunks via [`SnapPayloadStore::open_reader`],

@@ -6,7 +6,7 @@ use crc32c_simd::Crc32cHasher;
 use hio_exec::timeout;
 use hio_rpc::{
   CallBudget, ConnRpcClient, MsgKind, RpcConn, RpcErr, RpcFrame, RpcStream, decode_msg, encode_msg,
-  read_rpc_frame, write_rpc_frame,
+  read_rpc_frame_limited, write_rpc_frame,
 };
 use memento_hash::NodeId;
 use quepaxa_io::{Slot, Snapshot, SnapshotMeta};
@@ -23,6 +23,9 @@ use crate::{
   spool::SnapSpoolStore,
 };
 
+const MAX_SNAP_META_FRAME_BYTES: usize = 64 * 1024;
+const SNAP_CHUNK_FRAME_OVERHEAD: usize = 4096;
+
 /// Receiver-side verified snapshot returned either inline (small) or via a bounded spool reader.
 pub(crate) enum PulledSnapshot<R> {
   Inline(Snapshot),
@@ -38,9 +41,12 @@ pub(crate) struct SnapPullCtx<'a, S: SnapSpoolStore> {
 async fn cancel_snap_and_fail<C: RpcConn, T>(
   client: &ConnRpcClient<C>,
   stream: &mut C::Stream,
+  call_budget: &CallBudget,
   err: DriverErr,
 ) -> DriverResult<T> {
-  if let Err(cancel_err) = client.cancel(stream, SVC_WITNESS, M_SNAP_STREAM).await
+  if let Some(rem) = call_budget.remaining()
+    && let Ok(Err(cancel_err)) =
+      timeout(rem, client.cancel(stream, SVC_WITNESS, M_SNAP_STREAM)).await
     && !matches!(cancel_err, RpcErr::Closed | RpcErr::Canceled)
   {
     return Err(DriverErr::Rpc(
@@ -60,12 +66,26 @@ where
   F: Future<Output = DriverResult<T>>,
 {
   let Some(rem) = call_budget.remaining() else {
-    return cancel_snap_and_fail(client, stream, DriverErr::Rpc("snapshot timeout".into())).await;
+    return cancel_snap_and_fail(
+      client,
+      stream,
+      call_budget,
+      DriverErr::Rpc("snapshot timeout".into()),
+    )
+    .await;
   };
   match timeout(rem, fut).await {
     Ok(Ok(val)) => Ok(val),
-    Ok(Err(err)) => cancel_snap_and_fail(client, stream, err).await,
-    Err(_) => cancel_snap_and_fail(client, stream, DriverErr::Rpc("snapshot timeout".into())).await,
+    Ok(Err(err)) => cancel_snap_and_fail(client, stream, call_budget, err).await,
+    Err(_) => {
+      cancel_snap_and_fail(
+        client,
+        stream,
+        call_budget,
+        DriverErr::Rpc("snapshot timeout".into()),
+      )
+      .await
+    }
   }
 }
 
@@ -109,18 +129,30 @@ pub(crate) async fn fetch_snap_stream<C: RpcConn, S: SnapSpoolStore>(
     max_inflight_bytes: window_bytes as u32,
   };
   let req_payload = encode_msg(&req).map_err(|e| DriverErr::Rpc(e.to_string().into()))?;
-  write_rpc_frame(
-    &mut stream,
-    &RpcFrame::new(MsgKind::StreamItem, SVC_WITNESS, M_SNAP_STREAM, req_payload)
-      .with_timeout_ms(Some(rem_ms)),
-    false,
+  let Some(req_rem) = call_budget.remaining() else {
+    return Err(DriverErr::Rpc("snapshot timeout".into()));
+  };
+  match timeout(
+    req_rem,
+    write_rpc_frame(
+      &mut stream,
+      &RpcFrame::new(MsgKind::StreamItem, SVC_WITNESS, M_SNAP_STREAM, req_payload)
+        .with_timeout_ms(Some(rem_ms)),
+      false,
+    ),
   )
   .await
-  .map_err(|e| DriverErr::Rpc(e.to_string().into()))?;
+  {
+    Ok(Ok(())) => {}
+    Ok(Err(e)) => return Err(DriverErr::Rpc(e.to_string().into())),
+    Err(_) => return Err(DriverErr::Rpc("snapshot timeout".into())),
+  }
 
-  let meta_frame = match read_snap_frame(&mut stream, &call_budget).await {
+  let meta_limit =
+    MAX_SNAP_META_FRAME_BYTES.max(chunk_byte.saturating_add(SNAP_CHUNK_FRAME_OVERHEAD));
+  let meta_frame = match read_snap_frame(&mut stream, &call_budget, meta_limit).await {
     Ok(f) => f,
-    Err(err) => return cancel_snap_and_fail(client, &mut stream, err).await,
+    Err(err) => return cancel_snap_and_fail(client, &mut stream, &call_budget, err).await,
   };
   let meta = match meta_frame.kind {
     MsgKind::RespErr => {
@@ -139,14 +171,20 @@ pub(crate) async fn fetch_snap_stream<C: RpcConn, S: SnapSpoolStore>(
     MsgKind::StreamItem => match decode_msg::<SnapStreamMeta>(&meta_frame.payload) {
       Ok(m) => m,
       Err(e) => {
-        return cancel_snap_and_fail(client, &mut stream, DriverErr::Rpc(e.to_string().into()))
-          .await;
+        return cancel_snap_and_fail(
+          client,
+          &mut stream,
+          &call_budget,
+          DriverErr::Rpc(e.to_string().into()),
+        )
+        .await;
       }
     },
     _ => {
       return cancel_snap_and_fail(
         client,
         &mut stream,
+        &call_budget,
         DriverErr::Rpc("unexpected snapshot meta frame".into()),
       )
       .await;
@@ -154,16 +192,28 @@ pub(crate) async fn fetch_snap_stream<C: RpcConn, S: SnapSpoolStore>(
   };
 
   if meta.through_slot < min_slot.0 {
-    return cancel_snap_and_fail(client, &mut stream, DriverErr::NoSnapshot).await;
+    return cancel_snap_and_fail(client, &mut stream, &call_budget, DriverErr::NoSnapshot).await;
   }
   let Ok(total_bytes) = usize::try_from(meta.total_bytes) else {
-    return cancel_snap_and_fail(client, &mut stream, DriverErr::SnapshotBudgetExceeded).await;
+    return cancel_snap_and_fail(
+      client,
+      &mut stream,
+      &call_budget,
+      DriverErr::SnapshotBudgetExceeded,
+    )
+    .await;
   };
   if total_bytes > cfg.max_total_bytes
     || meta.chunk_byte == 0
     || meta.chunk_byte as usize > budget.max_bytes()
   {
-    return cancel_snap_and_fail(client, &mut stream, DriverErr::SnapshotBudgetExceeded).await;
+    return cancel_snap_and_fail(
+      client,
+      &mut stream,
+      &call_budget,
+      DriverErr::SnapshotBudgetExceeded,
+    )
+    .await;
   }
 
   let use_mem = total_bytes <= budget.max_bytes();
@@ -201,7 +251,7 @@ pub(crate) async fn fetch_snap_stream<C: RpcConn, S: SnapSpoolStore>(
     }
     Err(PullBodyErr::Stream(err)) => {
       cleanup_spool(spool_store, &mut spool, cleanup_errs).await;
-      cancel_snap_and_fail(client, &mut stream, err).await
+      cancel_snap_and_fail(client, &mut stream, &call_budget, err).await
     }
   }
 }
@@ -266,8 +316,10 @@ async fn pull_snap_body<St: RpcStream, S: SnapSpoolStore>(
   let mut expected_seq = 0_u64;
   let mut expected_off = 0_u64;
 
+  let max_frame_bytes = (meta.chunk_byte as usize).saturating_add(SNAP_CHUNK_FRAME_OVERHEAD);
+
   loop {
-    let frame = read_snap_frame(stream, call_budget)
+    let frame = read_snap_frame(stream, call_budget, max_frame_bytes)
       .await
       .map_err(PullBodyErr::Stream)?;
     match frame.kind {
@@ -332,10 +384,22 @@ async fn pull_snap_body<St: RpcStream, S: SnapSpoolStore>(
             M_SNAP_STREAM,
             credit_payload,
           );
-          if let Err(err) = write_rpc_frame(stream, &credit_frame, false).await
-            && !matches!(err, RpcErr::Canceled | RpcErr::Closed)
-          {
-            return Err(PullBodyErr::Stream(DriverErr::Rpc(err.to_string().into())));
+          let Some(rem) = call_budget.remaining() else {
+            return Err(PullBodyErr::Stream(DriverErr::Rpc(
+              "snapshot timeout".into(),
+            )));
+          };
+          match timeout(rem, write_rpc_frame(stream, &credit_frame, false)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) if matches!(err, RpcErr::Canceled | RpcErr::Closed) => {}
+            Ok(Err(err)) => {
+              return Err(PullBodyErr::Stream(DriverErr::Rpc(err.to_string().into())));
+            }
+            Err(_) => {
+              return Err(PullBodyErr::Stream(DriverErr::Rpc(
+                "snapshot timeout".into(),
+              )));
+            }
           }
         }
       }
@@ -385,7 +449,10 @@ async fn pull_snap_body<St: RpcStream, S: SnapSpoolStore>(
           }
           let reader = match spool_store.open_reader(file) {
             Ok(r) => r,
-            Err(err) => return Err(PullBodyErr::Stream(err)),
+            Err(err) => {
+              spool_store.drain_pending_unlinks(cleanup_errs).await;
+              return Err(PullBodyErr::Stream(err));
+            }
           };
           return Ok(PulledSnapshot::Spooled {
             meta: snap_meta,
@@ -417,11 +484,12 @@ async fn pull_snap_body<St: RpcStream, S: SnapSpoolStore>(
 async fn read_snap_frame<St: RpcStream>(
   stream: &mut St,
   budget: &CallBudget,
+  max_payload_bytes: usize,
 ) -> DriverResult<RpcFrame> {
   let Some(rem) = budget.remaining() else {
     return Err(DriverErr::Rpc("snapshot timeout".into()));
   };
-  match timeout(rem, read_rpc_frame(stream)).await {
+  match timeout(rem, read_rpc_frame_limited(stream, max_payload_bytes)).await {
     Ok(Ok(Some(frame))) => Ok(frame),
     Ok(Ok(None)) => Err(DriverErr::Rpc("snapshot stream closed early".into())),
     Ok(Err(err)) => Err(DriverErr::Rpc(err.to_string().into())),

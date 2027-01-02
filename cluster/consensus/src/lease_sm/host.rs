@@ -1,7 +1,7 @@
 //! Authoritative core-0 lease/topo event host and `SVC_LEASE` executor over [`WitnessNode`].
 
 use core::{cell::RefCell, task::Waker, time::Duration};
-use std::{collections::VecDeque, rc::Rc};
+use std::rc::Rc;
 
 use anydb_spi_cluster::{
   ConsensusEvent, DriverErr as SpiDriverErr, DriverResult as SpiDriverResult, DropReason,
@@ -10,11 +10,12 @@ use anydb_spi_cluster::{
 use anydb_spi_type::{Epoch, NodeId as SpiNodeId, ShardId};
 use hio_exec::try_now_ns;
 use hio_quic_plain::PlainConn;
-use hio_rpc::{RpcConn, RpcResult, decode_msg};
+use hio_rpc::{RpcConn, RpcErr, RpcResult, decode_msg};
 use hio_sync::{AbortToken, Notify};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashMapExt};
 
+pub use super::early_ring::{EarlyOutcomeRing, TicketOutcome};
 use super::{
   LeaseCmd, LeaseStateMachine, decode_cmd,
   propose::{BarrierState, DrainStatus, acquire_read_barrier, grant_or_err, propose_cmd_and_wait},
@@ -24,7 +25,7 @@ use super::{
     M_LEASE_REVOKE, M_LEASE_VERIFY, M_LEASE_VIEW, WireLeaseErr,
   },
 };
-use crate::{net::WitnessNode, store::DurableLog};
+use crate::{net::WitnessNode, proto::ERR_BAD_REQUEST, store::DurableLog};
 
 /// Multiplexed consensus proposal tag for lease commands.
 pub const TAG_LEASE: u8 = 0x01;
@@ -39,7 +40,6 @@ pub(super) const COMPACT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Typed `icode` joint snapshot container unifying lease and topology state machines.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct WireJointSnapshot<B = Vec<u8>> {
   /// Encoded lease state machine snapshot payload.
   pub lease_bytes: B,
@@ -180,6 +180,12 @@ pub fn decode_lease_op(method_id: u32, payload: &[u8]) -> RpcResult<Option<Witne
     }
     M_LEASE_PUBLISH => {
       let r: LeasePublishReq = decode_msg(payload)?;
+      if r.ttl_ms == 0 {
+        return Err(RpcErr::Status {
+          code: ERR_BAD_REQUEST,
+          msg: "lease ttl_ms must be > 0".into(),
+        });
+      }
       O::Publish {
         shard: r.shard,
         owner: r.owner,
@@ -189,6 +195,12 @@ pub fn decode_lease_op(method_id: u32, payload: &[u8]) -> RpcResult<Option<Witne
     }
     M_LEASE_RENEW => {
       let r: LeaseRenewReq = decode_msg(payload)?;
+      if r.prev_gen == 0 || r.ttl_ms == 0 {
+        return Err(RpcErr::Status {
+          code: ERR_BAD_REQUEST,
+          msg: "lease renew requires prev_gen > 0 and ttl_ms > 0".into(),
+        });
+      }
       O::Renew {
         shard: r.shard,
         owner: r.owner,
@@ -254,88 +266,12 @@ pub trait WitnessTopoSink {
   }
 }
 
-/// Outcome stored for a completed local lease proposal ticket.
-pub type TicketOutcome = Result<SpiDriverResult<Option<LeaseGrant>>, DropReason>;
 pub(super) type HostRef<D, L, S, C = PlainConn<D>> = Rc<RefCell<WitnessLeaseHost<D, L, S, C>>>;
 
 pub(super) struct TicketSlot {
   pub(super) outcome: Option<TicketOutcome>,
+  pub(super) seq: Option<u64>,
   pub(super) waker: Option<Waker>,
-}
-
-/// Bounded O(1)-lookup FIFO ring caching committed ticket outcomes that arrive
-/// before the local proposer inserts its wait slot.
-#[derive(Default)]
-pub struct EarlyOutcomeRing {
-  map: HashMap<SpiValueKey, (TicketOutcome, u64)>,
-  order: VecDeque<(SpiValueKey, u64)>,
-  next_seq: u64,
-}
-
-impl EarlyOutcomeRing {
-  pub(super) fn clear(&mut self) {
-    self.map.clear();
-    self.order.clear();
-    self.next_seq = 0;
-  }
-
-  /// Removes and returns the outcome cached for `key`, if any.
-  pub fn take(&mut self, key: SpiValueKey) -> Option<TicketOutcome> {
-    self.map.remove(&key).map(|(outcome, _)| outcome)
-  }
-
-  /// Inserts `outcome` for `key` while keeping the ring bounded by `cap`.
-  pub fn insert(&mut self, key: SpiValueKey, outcome: TicketOutcome, cap: usize) {
-    if let Some((prev, _)) = self.map.get_mut(&key) {
-      *prev = outcome;
-      return;
-    }
-    if cap == 0 {
-      return;
-    }
-    while self.map.len() >= cap {
-      let Some((oldest, seq)) = self.order.pop_front() else {
-        break;
-      };
-      if self
-        .map
-        .get(&oldest)
-        .is_some_and(|(_, current_seq)| *current_seq == seq)
-      {
-        self.map.remove(&oldest);
-      }
-    }
-    if self.order.len() >= cap.saturating_mul(2) {
-      self.order.retain(|(key, seq)| {
-        self
-          .map
-          .get(key)
-          .is_some_and(|(_, current_seq)| current_seq == seq)
-      });
-    }
-    let seq = self.next_seq;
-    self.next_seq = self.next_seq.wrapping_add(1);
-    self.map.insert(key, (outcome, seq));
-    self.order.push_back((key, seq));
-  }
-
-  /// Returns the number of cached outcomes currently retained.
-  #[must_use]
-  pub fn len(&self) -> usize {
-    self.map.len()
-  }
-
-  /// Returns `true` when no outcomes are cached.
-  #[must_use]
-  pub fn is_empty(&self) -> bool {
-    self.map.is_empty()
-  }
-
-  /// Returns the number of queued insertion-order entries.
-  #[must_use]
-  pub fn order_len(&self) -> usize {
-    self.order.len()
-  }
 }
 
 /// Diagnostic error counters observed by [`WitnessLeaseHost`] background drain and compaction tasks.
@@ -362,6 +298,7 @@ pub struct WitnessLeaseHost<
   origin_ns: Option<u64>,
   pub(super) ticket_li: HashMap<SpiValueKey, TicketSlot>,
   pub(super) early_outcomes: EarlyOutcomeRing,
+  pub(super) early_grant_seqs: HashMap<SpiValueKey, u64>,
   pub(super) in_flight_propose: usize,
   pub(super) corrupt_err: Option<SpiDriverErr>,
   pub(super) topo_sink: S,
@@ -393,6 +330,7 @@ impl<
       origin_ns: None,
       ticket_li: HashMap::new(),
       early_outcomes: EarlyOutcomeRing::default(),
+      early_grant_seqs: HashMap::new(),
       in_flight_propose: 0,
       corrupt_err: None,
       topo_sink,
@@ -409,10 +347,10 @@ impl<
     }
   }
 
-  /// Returns `(slotless_barriers, wal_slot_barriers)` recorded by this host.
+  /// Returns the number of slotless read barriers executed by this host.
   #[must_use]
-  pub const fn read_barrier_stats(&self) -> (u64, u64) {
-    (self.barrier.slotless_cnt, self.barrier.slot_cnt)
+  pub const fn read_barrier_stats(&self) -> u64 {
+    self.barrier.slotless_cnt
   }
 
   /// Returns diagnostic drain/compaction error counters recorded by this host.
@@ -448,8 +386,18 @@ impl<
     self.record_compact_err(WireLeaseErr::NoQuorum);
   }
 
-  pub(super) fn take_early_outcome(&mut self, key: SpiValueKey) -> Option<TicketOutcome> {
-    self.early_outcomes.take(key)
+  pub(super) fn take_early_outcome(
+    &mut self,
+    key: SpiValueKey,
+  ) -> Option<(TicketOutcome, Option<u64>)> {
+    let outcome = self.early_outcomes.take(key)?;
+    let seq = self.early_grant_seqs.remove(&key);
+    Some((outcome, seq))
+  }
+
+  pub(super) fn abandon_key(&mut self, key: SpiValueKey) {
+    self.early_outcomes.abandon(key);
+    self.early_grant_seqs.remove(&key);
   }
 
   pub(super) fn now_ms(&mut self) -> SpiDriverResult<u64> {
@@ -463,10 +411,12 @@ impl<
     &mut self,
     key: SpiValueKey,
     outcome: TicketOutcome,
+    seq: Option<u64>,
     wake_li: &mut Vec<Waker>,
   ) -> bool {
     if let Some(slot) = self.ticket_li.get_mut(&key) {
       slot.outcome = Some(outcome);
+      slot.seq = seq;
       if let Some(w) = slot.waker.take() {
         wake_li.push(w);
       }
@@ -475,6 +425,16 @@ impl<
     if key.origin == self.self_id && self.in_flight_propose > 0 {
       let cap = self.in_flight_propose.saturating_add(MAX_EARLY_OUTCOMES);
       self.early_outcomes.insert(key, outcome, cap);
+      if self.early_outcomes.len() > 0 {
+        if let Some(s) = seq {
+          self.early_grant_seqs.insert(key, s);
+        } else {
+          self.early_grant_seqs.remove(&key);
+        }
+        if self.early_grant_seqs.len() > cap.saturating_mul(2) {
+          self.early_grant_seqs.clear();
+        }
+      }
     }
     false
   }
@@ -496,8 +456,12 @@ impl<
     wake_li: &mut Vec<Waker>,
   ) -> Result<(), SpiDriverErr> {
     let cmd = decode_cmd(raw)?;
-    let biz_res = self.lease_sm.apply_cmd(slot, cmd, now_ms)?;
-    self.record_outcome(key, Ok(biz_res), wake_li);
+    let (biz_res, seq) = match self.lease_sm.apply_cmd_with_seq(slot, cmd, now_ms)? {
+      Ok(Some((grant, seq))) => (Ok(Some(grant)), Some(seq)),
+      Ok(None) => (Ok(None), None),
+      Err(err) => (Err(err), None),
+    };
+    self.record_outcome(key, Ok(biz_res), seq, wake_li);
     Ok(())
   }
 
@@ -589,7 +553,7 @@ impl<
           }
         }
         ConsensusEvent::ProposalDropped { key, reason, .. } => {
-          if !self.record_outcome(key, Err(reason), &mut wake_li) {
+          if !self.record_outcome(key, Err(reason), None, &mut wake_li) {
             self.topo_sink.on_proposal_dropped(key, reason);
           }
         }
@@ -683,13 +647,16 @@ impl<
   ) -> LeaseRpcResp {
     match op {
       WitnessLeaseOp::View { shard, sync } => {
-        if sync && let Err(err) = acquire_read_barrier(host, stop_tok).await {
-          return LeaseRpcResp::Err(err);
-        }
-        match Self::drain_events_async_checked(host).await {
-          DrainStatus::Ready => {}
-          DrainStatus::Transient(err) | DrainStatus::Latched(err) => {
+        if sync {
+          if let Err(err) = acquire_read_barrier(host, stop_tok).await {
             return LeaseRpcResp::Err(err);
+          }
+        } else {
+          match Self::drain_events_async_checked(host).await {
+            DrainStatus::Ready => {}
+            DrainStatus::Transient(err) | DrainStatus::Latched(err) => {
+              return LeaseRpcResp::Err(err);
+            }
           }
         }
         host.borrow().view_resp(ShardId(shard))
@@ -702,12 +669,6 @@ impl<
       } => {
         if let Err(err) = acquire_read_barrier(host, stop_tok).await {
           return LeaseRpcResp::Err(err);
-        }
-        match Self::drain_events_async_checked(host).await {
-          DrainStatus::Ready => {}
-          DrainStatus::Transient(err) | DrainStatus::Latched(err) => {
-            return LeaseRpcResp::Err(err);
-          }
         }
         let h = host.borrow();
         if let Some(err) = &h.corrupt_err {
@@ -741,11 +702,10 @@ impl<
         )
         .await;
         match other {
-          WitnessLeaseOp::BeginHandoff { .. } => grant_or_err(res, 0, 0),
-          WitnessLeaseOp::Publish { ttl_ms, .. } => grant_or_err(res, 1, ttl_ms),
-          WitnessLeaseOp::Renew {
-            prev_gen, ttl_ms, ..
-          } => grant_or_err(res, prev_gen + 1, ttl_ms),
+          WitnessLeaseOp::BeginHandoff { .. } => grant_or_err(res, 0),
+          WitnessLeaseOp::Publish { ttl_ms, .. } | WitnessLeaseOp::Renew { ttl_ms, .. } => {
+            grant_or_err(res, ttl_ms)
+          }
           WitnessLeaseOp::Revoke { .. } => res.map_or_else(
             |e| LeaseRpcResp::Err(WireLeaseErr::from(&e)),
             |_| LeaseRpcResp::Unit,

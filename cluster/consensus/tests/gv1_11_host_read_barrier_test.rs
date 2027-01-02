@@ -200,7 +200,7 @@ fn gv1_11_single_voter_settled_verify_and_sync_view_consume_zero_wal_slots() {
 
     assert_eq!(witness.committed_slot(), Some(Slot(1)));
     assert_eq!(witness.next_commit_slot(), Slot(2));
-    assert_eq!(host.borrow().read_barrier_stats(), (3, 0));
+    assert_eq!(host.borrow().read_barrier_stats(), 3);
 
     witness.shutdown().await;
   }));
@@ -342,12 +342,8 @@ fn gv1_11_multi_voter_concurrent_read_barriers_coalesce_and_survive_driver_abort
       }
     }
 
-    let (slotless, wal_slots) = host1.borrow().read_barrier_stats();
+    let slotless = host1.borrow().read_barrier_stats();
     assert_eq!(slotless, 5);
-    assert_eq!(
-      wal_slots, 0,
-      "multi-voter barriers must not allocate WAL slots"
-    );
     assert_eq!(w1.committed_slot(), Some(Slot(1)));
 
     sleep(Duration::from_millis(10)).await;
@@ -532,9 +528,8 @@ fn gv1_11_four_task_abort_requeue_leaves_no_hang_and_clears_queued() {
       }))
     ));
     assert_eq!(resp_d, LeaseRpcResp::Unit);
-    let (slotless, wal_slots) = host1.borrow().read_barrier_stats();
+    let slotless = host1.borrow().read_barrier_stats();
     assert_eq!(slotless, 2);
-    assert_eq!(wal_slots, 0);
     assert_eq!(w1.committed_slot(), Some(Slot(1)));
 
     pump_abort.abort();

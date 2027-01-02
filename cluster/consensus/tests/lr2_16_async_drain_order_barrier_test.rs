@@ -186,7 +186,6 @@ async fn lr2_16_sync_and_concurrent_drains_preserve_order_across_paused_external
 
   // While async drain #1 is in flight, no sync or host drain may bypass Snapshot(0) to read Commit(1).
   assert!(node.drain_events().is_empty());
-  assert_eq!(node.drain_events_meta(), (Vec::new(), Vec::new()));
   assert!(matches!(
     node.try_drain_events(),
     Err(DriverErr::InvalidState(_))

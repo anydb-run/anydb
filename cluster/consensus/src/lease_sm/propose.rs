@@ -22,13 +22,15 @@ use super::{
   codec::MAX_LEASE_CMD_BYTES,
   encode_cmd_into,
   host::{
-    COMPACT_TIMEOUT, HostRef, LEASE_PROPOSE_TIMEOUT, MAX_IN_FLIGHT_PROPOSE, TAG_LEASE,
-    TicketOutcome, TicketSlot, WireJointSnapshot, WitnessLeaseHost, WitnessTopoSink,
+    COMPACT_TIMEOUT, HostRef, LEASE_PROPOSE_TIMEOUT, MAX_IN_FLIGHT_PROPOSE, TAG_LEASE, TicketSlot,
+    WireJointSnapshot, WitnessLeaseHost, WitnessTopoSink,
   },
   not_found,
   rpc::{LeaseRpcResp, WireLeaseErr},
 };
 use crate::{ProposeOutcome, error::DriverErr as ConsensusDriverErr, store::DurableLog};
+
+const LEASE_PROPOSE_TIMEOUT_NS: u64 = LEASE_PROPOSE_TIMEOUT.as_nanos() as u64;
 
 struct ProposeInFlightGuard<
   'a,
@@ -46,6 +48,7 @@ impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink, C: Rpc
     h.in_flight_propose = h.in_flight_propose.saturating_sub(1);
     if h.in_flight_propose == 0 {
       h.early_outcomes.clear();
+      h.early_grant_seqs.clear();
     }
   }
 }
@@ -59,13 +62,18 @@ struct TicketPendingGuard<
 > {
   host: &'a HostRef<D, L, S, C>,
   key: SpiValueKey,
+  settled: bool,
 }
 
 impl<D: UdpDriver + 'static, L: DurableLog + 'static, S: WitnessTopoSink, C: RpcConn + 'static> Drop
   for TicketPendingGuard<'_, D, L, S, C>
 {
   fn drop(&mut self) {
-    self.host.borrow_mut().ticket_li.remove(&self.key);
+    let mut h = self.host.borrow_mut();
+    h.ticket_li.remove(&self.key);
+    if !self.settled {
+      h.abandon_key(self.key);
+    }
   }
 }
 
@@ -79,12 +87,11 @@ fn tag_lease_cmd(cmd: LeaseCmd) -> Vec<u8> {
 }
 
 pub(super) fn grant_or_err(
-  res: SpiDriverResult<Option<LeaseGrant>>,
-  seq: u64,
+  res: SpiDriverResult<Option<(LeaseGrant, u64)>>,
   ttl_ms: u64,
 ) -> LeaseRpcResp {
   match res {
-    Ok(Some(g)) => LeaseRpcResp::Grant {
+    Ok(Some((g, seq))) => LeaseRpcResp::Grant {
       owner: g.owner.0,
       epoch: g.epoch.0,
       seq,
@@ -102,9 +109,33 @@ pub(super) enum DrainStatus {
 }
 
 enum WaitStep {
-  Outcome(TicketOutcome),
-  Transient,
-  WaitDrainIdle,
+  Outcome((super::host::TicketOutcome, Option<u64>)),
+  NeedDrain,
+}
+
+fn classify_drain_err<
+  D: UdpDriver + 'static,
+  L: DurableLog + 'static,
+  S: WitnessTopoSink + 'static,
+  C: RpcConn + 'static,
+>(
+  host: &HostRef<D, L, S, C>,
+  err: ConsensusDriverErr,
+) -> DrainStatus {
+  match err {
+    // Transient snapshot I/O failures leave events queued via DrainRestoreGuard for retry.
+    ConsensusDriverErr::Io(msg) => {
+      let wire = WireLeaseErr::Io(msg.to_string());
+      host.borrow_mut().record_transient_drain_err(wire.clone());
+      DrainStatus::Transient(wire)
+    }
+    other => {
+      let spi = SpiDriverErr::from(other);
+      let wire = WireLeaseErr::from(&spi);
+      host.borrow_mut().latch_drain_error(spi);
+      DrainStatus::Latched(wire)
+    }
+  }
 }
 
 impl<
@@ -214,18 +245,7 @@ impl<
           DrainStatus::Ready
         }
       }
-      // Transient snapshot I/O failures leave events queued via DrainRestoreGuard for retry.
-      Err(ConsensusDriverErr::Io(msg)) => {
-        let wire = WireLeaseErr::Io(msg.to_string());
-        host.borrow_mut().record_transient_drain_err(wire.clone());
-        DrainStatus::Transient(wire)
-      }
-      Err(err) => {
-        let spi = SpiDriverErr::from(err);
-        let wire = WireLeaseErr::from(&spi);
-        host.borrow_mut().latch_drain_error(spi);
-        DrainStatus::Latched(wire)
-      }
+      Err(err) => classify_drain_err(host, err),
     }
   }
 
@@ -375,11 +395,10 @@ pub(super) async fn propose_cmd_and_wait<
   make_cmd: impl Fn(&LeaseStateMachine, u64) -> LeaseCmd,
   check_preempt: Option<(ShardId, SpiNodeId, Epoch)>,
   stop_tok: &AbortToken,
-) -> SpiDriverResult<Option<LeaseGrant>> {
-  let dur_ns = u64::try_from(LEASE_PROPOSE_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
+) -> SpiDriverResult<Option<(LeaseGrant, u64)>> {
   let now_ns = try_now_ns()
     .map_err(|_| SpiDriverErr::Internal("active hio executor clock required".into()))?;
-  let deadline_ns = now_ns.saturating_add(dur_ns);
+  let deadline_ns = now_ns.saturating_add(LEASE_PROPOSE_TIMEOUT_NS);
   let deadline = Deadline::Ns(deadline_ns);
   const PROPOSE_RETRY_BACKOFF: ExpBackoff = ExpBackoff::new(2_000, 128_000, 6);
   let mut backoff = PROPOSE_RETRY_BACKOFF.state();
@@ -432,22 +451,38 @@ pub(super) async fn propose_cmd_and_wait<
         };
         match WitnessLeaseHost::drain_events_async_checked(host).await {
           DrainStatus::Ready => {}
-          DrainStatus::Transient(_) => return Err(SpiDriverErr::NoQuorum),
-          DrainStatus::Latched(err) => return Err(SpiDriverErr::from(err)),
+          DrainStatus::Transient(_) => {
+            host.borrow_mut().abandon_key(spi_key);
+            return Err(SpiDriverErr::NoQuorum);
+          }
+          DrainStatus::Latched(err) => {
+            host.borrow_mut().abandon_key(spi_key);
+            return Err(SpiDriverErr::from(err));
+          }
         }
         let settled = {
           let mut h = host.borrow_mut();
           if let Some(err) = h.corrupt_err.clone() {
+            h.abandon_key(spi_key);
             return Err(err);
           }
-          h.ticket_li
+          let out = h
+            .ticket_li
             .remove(&spi_key)
-            .and_then(|s| s.outcome)
-            .or_else(|| h.take_early_outcome(spi_key))
+            .and_then(|s| s.outcome.map(|o| (o, s.seq)))
+            .or_else(|| h.take_early_outcome(spi_key));
+          if out.is_none() {
+            h.abandon_key(spi_key);
+          }
+          out
         };
         return match settled {
-          Some(Ok(res)) => res,
-          Some(Err(reason)) => {
+          Some((Ok(res), seq_opt)) => match res {
+            Ok(Some(g)) => Ok(seq_opt.map(|s| (g, s))),
+            Ok(None) => Ok(None),
+            Err(err) => Err(err),
+          },
+          Some((Err(reason), _)) => {
             Err(map_drop_reason(host, check_preempt, reason).unwrap_or(SpiDriverErr::NoQuorum))
           }
           None => Err(SpiDriverErr::NoQuorum),
@@ -464,42 +499,62 @@ pub(super) async fn propose_cmd_and_wait<
       Either::Right(Err(err)) => return Err(SpiDriverErr::from(err)),
     };
 
+    host.borrow_mut().early_outcomes.track(key);
     match WitnessLeaseHost::drain_events_async_checked(host).await {
       DrainStatus::Ready => {}
-      DrainStatus::Transient(_) => {
-        // Transient failure is recorded in host diagnostics; the wait loop below retries drain.
+      DrainStatus::Transient(_) => {}
+      DrainStatus::Latched(err) => {
+        host.borrow_mut().abandon_key(key);
+        return Err(SpiDriverErr::from(err));
       }
-      DrainStatus::Latched(err) => return Err(SpiDriverErr::from(err)),
     }
     let immediate = {
       let mut h = host.borrow_mut();
       if let Some(err) = h.corrupt_err.clone() {
+        h.abandon_key(key);
         return Err(err);
       }
       h.ticket_li
         .remove(&key)
-        .and_then(|s| s.outcome)
+        .and_then(|s| s.outcome.map(|o| (o, s.seq)))
         .or_else(|| h.take_early_outcome(key))
     };
-    let outcome = if let Some(out) = immediate {
+    let (outcome, seq_opt) = if let Some(out) = immediate {
       drop(_propose_guard);
       out
     } else {
-      let cur_ns = try_now_ns()
-        .map_err(|_| SpiDriverErr::Internal("active hio executor clock required".into()))?;
+      let cur_ns = match try_now_ns() {
+        Ok(ns) => ns,
+        Err(_) => {
+          host.borrow_mut().abandon_key(key);
+          return Err(SpiDriverErr::Internal(
+            "active hio executor clock required".into(),
+          ));
+        }
+      };
       if cur_ns >= deadline_ns {
+        host.borrow_mut().abandon_key(key);
         return Err(SpiDriverErr::NoQuorum);
       }
-      host.borrow_mut().ticket_li.insert(
-        key,
-        TicketSlot {
-          outcome: None,
-          waker: None,
-        },
-      );
+      {
+        let mut h = host.borrow_mut();
+        h.early_outcomes.untrack(key);
+        h.ticket_li.insert(
+          key,
+          TicketSlot {
+            outcome: None,
+            seq: None,
+            waker: None,
+          },
+        );
+      }
       drop(_propose_guard);
-      let _pending_guard = TicketPendingGuard { host, key };
-      loop {
+      let mut pending_guard = TicketPendingGuard {
+        host,
+        key,
+        settled: false,
+      };
+      let res = loop {
         match WitnessLeaseHost::drain_events_async_checked(host).await {
           DrainStatus::Ready => {}
           DrainStatus::Transient(_) => {
@@ -508,56 +563,28 @@ pub(super) async fn propose_cmd_and_wait<
           }
           DrainStatus::Latched(err) => return Err(SpiDriverErr::from(err)),
         }
-        let wait_drain_idle = {
-          let h = host.borrow();
+        let settled_now = {
+          let mut h = host.borrow_mut();
           if let Some(err) = h.corrupt_err.clone() {
             return Err(err);
           }
           if h.witness.is_fenced() {
             return Err(SpiDriverErr::Fenced);
           }
-          h.witness
-            .is_drain_in_flight()
-            .then(|| Rc::clone(&h.witness))
+          let Some(slot) = h.ticket_li.get_mut(&key) else {
+            return Err(SpiDriverErr::Internal("missing ticket slot".into()));
+          };
+          slot.outcome.take().map(|o| (o, slot.seq))
         };
-        if let Some(w) = wait_drain_idle {
-          match select(
-            stop_tok.aborted(),
-            timeout_at(deadline, w.wait_drain_idle()),
-          )
-          .await
-          {
-            Either::Left(()) => return Err(SpiDriverErr::Fenced),
-            Either::Right(Ok(())) => continue,
-            Either::Right(Err(_)) => return Err(SpiDriverErr::NoQuorum),
-          }
+        if let Some(out) = settled_now {
+          pending_guard.settled = true;
+          break out;
         }
+        let event_notify = host.borrow().witness.event_notify();
+        let mut ev_fut = pin!(event_notify.notified());
+        ev_fut.as_mut().enable();
         let wait_fut = poll_fn(|cx| {
           let mut h = host.borrow_mut();
-          if let Some(err) = h.corrupt_err.clone() {
-            return Poll::Ready(Err(err));
-          }
-          if h.witness.is_fenced() {
-            return Poll::Ready(Err(SpiDriverErr::Fenced));
-          }
-          if h.witness.is_drain_in_flight() {
-            return Poll::Ready(Ok(WaitStep::WaitDrainIdle));
-          }
-          let now = match h.now_ms() {
-            Ok(ms) => ms,
-            Err(err) => {
-              h.record_transient_drain_err(WireLeaseErr::from(&err));
-              return Poll::Ready(Ok(WaitStep::Transient));
-            }
-          };
-          match h.witness.try_drain_events() {
-            Ok(evs) => h.apply_drained_events(evs, now),
-            Err(err) => {
-              let spi = SpiDriverErr::from(err);
-              h.record_transient_drain_err(WireLeaseErr::from(&spi));
-              return Poll::Ready(Ok(WaitStep::Transient));
-            }
-          }
           if let Some(err) = h.corrupt_err.clone() {
             return Poll::Ready(Err(err));
           }
@@ -568,27 +595,37 @@ pub(super) async fn propose_cmd_and_wait<
             return Poll::Ready(Err(SpiDriverErr::Internal("missing ticket slot".into())));
           };
           if let Some(out) = slot.outcome.take() {
-            return Poll::Ready(Ok(WaitStep::Outcome(out)));
+            return Poll::Ready(Ok(WaitStep::Outcome((out, slot.seq))));
+          }
+          if ev_fut.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Ok(WaitStep::NeedDrain));
           }
           slot.waker = Some(cx.waker().clone());
           Poll::Pending
         });
         match select(stop_tok.aborted(), timeout_at(deadline, wait_fut)).await {
           Either::Left(()) => return Err(SpiDriverErr::Fenced),
-          Either::Right(Ok(Ok(WaitStep::Outcome(out)))) => break out,
-          Either::Right(Ok(Ok(WaitStep::WaitDrainIdle))) => continue,
-          Either::Right(Ok(Ok(WaitStep::Transient))) => {
-            backoff_sleep(&mut backoff, deadline_ns, stop_tok).await?;
-            continue;
+          Either::Right(Ok(Ok(WaitStep::Outcome(out)))) => {
+            pending_guard.settled = true;
+            break out;
           }
+          Either::Right(Ok(Ok(WaitStep::NeedDrain))) => continue,
           Either::Right(Ok(Err(err))) => return Err(err),
           Either::Right(Err(_)) => return Err(SpiDriverErr::NoQuorum),
         }
-      }
+      };
+      drop(pending_guard);
+      res
     };
 
     match outcome {
-      Ok(res) => return res,
+      Ok(res) => {
+        return match res {
+          Ok(Some(g)) => Ok(seq_opt.map(|s| (g, s))),
+          Ok(None) => Ok(None),
+          Err(err) => Err(err),
+        };
+      }
       Err(reason) => {
         if let Some(mapped) = map_drop_reason(host, check_preempt, reason) {
           return Err(mapped);
@@ -599,13 +636,9 @@ pub(super) async fn propose_cmd_and_wait<
   }
 }
 
-fn map_drop_reason<
-  D: UdpDriver + 'static,
-  L: DurableLog + 'static,
-  S: WitnessTopoSink,
-  C: RpcConn + 'static,
->(
-  host: &HostRef<D, L, S, C>,
+/// Maps a dropped lease proposal reason against current authoritative [`LeaseStateMachine`] view.
+pub fn map_lease_drop_reason(
+  lease_sm: &LeaseStateMachine,
   check_preempt: Option<(ShardId, SpiNodeId, Epoch)>,
   reason: DropReason,
 ) -> Option<SpiDriverErr> {
@@ -613,7 +646,7 @@ fn map_drop_reason<
     DropReason::Fenced => Some(SpiDriverErr::Fenced),
     DropReason::Preempted | DropReason::SnapshotCovered => {
       if let Some((shard, owner, epoch)) = check_preempt
-        && let Some(v) = host.borrow().lease_sm.view(shard)
+        && let Some(v) = lease_sm.view(shard)
       {
         if v.fenced_epoch != epoch {
           return Some(SpiDriverErr::StaleEpoch {
@@ -632,6 +665,19 @@ fn map_drop_reason<
       None
     }
   }
+}
+
+fn map_drop_reason<
+  D: UdpDriver + 'static,
+  L: DurableLog + 'static,
+  S: WitnessTopoSink,
+  C: RpcConn + 'static,
+>(
+  host: &HostRef<D, L, S, C>,
+  check_preempt: Option<(ShardId, SpiNodeId, Epoch)>,
+  reason: DropReason,
+) -> Option<SpiDriverErr> {
+  map_lease_drop_reason(&host.borrow().lease_sm, check_preempt, reason)
 }
 
 async fn backoff_sleep(
@@ -665,7 +711,6 @@ async fn backoff_sleep(
 #[derive(Default)]
 pub(super) struct BarrierState {
   pub(super) slotless_cnt: u64,
-  pub(super) slot_cnt: u64,
 }
 
 pub(super) async fn acquire_read_barrier<D, L, S, C>(
@@ -695,10 +740,9 @@ where
     }
     Rc::clone(&h.witness)
   };
-  let dur_ns = u64::try_from(LEASE_PROPOSE_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
   let now_ns = try_now_ns()
     .map_err(|_| WireLeaseErr::Internal("active hio executor clock required".into()))?;
-  let deadline = Deadline::Ns(now_ns.saturating_add(dur_ns));
+  let deadline = Deadline::Ns(now_ns.saturating_add(LEASE_PROPOSE_TIMEOUT_NS));
   match witness.read_barrier(deadline, stop_tok).await {
     Ok(high_water) => {
       match WitnessLeaseHost::drain_events_async_checked(host).await {

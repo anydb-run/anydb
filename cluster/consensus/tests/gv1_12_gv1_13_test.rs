@@ -191,7 +191,8 @@ async fn gv1_13_snap_spool_bounds_pending_unlinks_and_reads_yieldingly() {
   );
   assert_eq!(got_hasher.finalize(), expected_crc);
 
-  // Drop 270 unopened/aborted spool files; pending_unlinks must stay capped at 256.
+  // Drop 270 unopened/aborted spool files; pending_unlinks must stay capped at 256,
+  // and draining must count the 14 overflow drops and sweep the expired tmp files.
   for _ in 0..270 {
     let f = spool.create_spool(0).await.unwrap();
     drop(f);
@@ -199,13 +200,14 @@ async fn gv1_13_snap_spool_bounds_pending_unlinks_and_reads_yieldingly() {
   let tmp_dir = dir.join("snap_tmp");
   let before = fs::read_dir(&tmp_dir).unwrap().count();
   assert_eq!(before, 270);
+  assert_eq!(spool.pending_unlink_len(), 256);
 
   spool.drain_pending_unlinks(&cleanup_errs).await;
-  assert_eq!(cleanup_errs.get(), 0);
+  assert_eq!(cleanup_errs.get(), 14);
   let after = fs::read_dir(&tmp_dir).unwrap().count();
   assert_eq!(
-    after, 14,
-    "expected 270 - 256 = 14 oldest unlinked outside bounded queue, got {after}"
+    after, 0,
+    "expected overflow sweep to clean remaining expired tmp files, got {after}"
   );
 
   log.close().await.unwrap();

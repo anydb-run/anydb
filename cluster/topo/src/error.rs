@@ -47,9 +47,15 @@ pub enum TopoErr {
   /// Referenced member does not exist in the topology view.
   #[error("member {0} not found")]
   MemberNotFound(NodeId),
+  /// Referenced member is currently `Down` and cannot accept same-incarnation updates.
+  #[error("member {0} is down")]
+  MemberDown(NodeId),
   /// Targeted override entry does not exist.
   #[error("override target not found")]
   OverrideNotFound,
+  /// Override mutation preconditions (such as matching owner or distinct redirect target) failed.
+  #[error("invalid override operation: {0}")]
+  InvalidOverride(&'static str),
   /// Hot prefix override key cannot be empty.
   #[error("override prefix cannot be empty")]
   EmptyPrefix,

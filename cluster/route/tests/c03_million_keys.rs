@@ -204,9 +204,9 @@ fn million_keys_zero_diff_across_scrambled_expiry_and_cross_window_reconnect() {
   assert!(restarted_view.install_snapshot(&mid_snap).unwrap());
   assert_eq!(restarted_view.gc_expired(now_ms), 2);
   restarted_view.compact_tombstones(gc_ver);
-  restarted_view
-    .apply_ordered_batch([tail_delta_1, tail_delta_2])
-    .unwrap();
+  for d in [tail_delta_1, tail_delta_2] {
+    restarted_view.apply_ordered(d).unwrap();
+  }
   let restarted_router = ClusterRouter::new(NodeId(1), SHARD_COUNT, restarted_view).unwrap();
 
   // Metadata and ring snapshots must match identically across all 4 routers.

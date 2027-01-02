@@ -10,16 +10,16 @@ use std::{
 use hio_exec::{Either, select};
 use hio_quic_plain::{PlainConn, PlainStream};
 use hio_rpc::{
-  CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, IdemBegin, IdemOutcome, MsgKind,
-  RpcConn, RpcErr, RpcFrame, RpcHandler, RpcResult, RpcStream, StreamRpcHandler, decode_msg,
-  encode_msg, send_rpc_err, write_rpc_frame,
+  CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, ERR_OVERLOADED, IdemBegin, IdemOutcome, IdemTable,
+  MsgKind, RpcConn, RpcErr, RpcFrame, RpcHandler, RpcResult, RpcStream, StreamRpcHandler,
+  decode_msg, encode_msg, send_rpc_err, write_rpc_frame,
 };
 use hio_trait::UdpDriver;
 use memento_hash::NodeId;
 use quepaxa_io::{Action, Envelope, FIRST_STEP, MAX_STEP, Msg, Replica};
 
 use crate::{
-  dedup::{DedupKey, EnvelopeDedup},
+  dedup::EnvelopeDedup,
   driver::StoredSnapshot,
   error::{DriverErr, DriverResult},
   net::NodeInner,
@@ -215,6 +215,13 @@ fn validate_envelope<D: UdpDriver + 'static, L: DurableLog + 'static, C: RpcConn
     Msg::RecordReq { step, .. } if !(FIRST_STEP..=MAX_STEP).contains(step) => {
       Err("record request step out of bounds")
     }
+    Msg::RecordReply {
+      req_step, summary, ..
+    } if !(FIRST_STEP..=MAX_STEP).contains(req_step)
+      || !(FIRST_STEP..=MAX_STEP).contains(&summary.step) =>
+    {
+      Err("record reply step out of bounds")
+    }
     _ => Ok(()),
   }
 }
@@ -271,7 +278,13 @@ async fn handle_envelope<
   }
 
   let ack = if let Some(idem_key) = ctx.idem_key() {
-    match inner.idem.begin(idem_key) {
+    let sender_idem = inner
+      .idem
+      .borrow_mut()
+      .entry(env.from)
+      .or_insert_with(|| IdemTable::new(inner.cfg.idem_cap, inner.cfg.idem_ttl))
+      .clone();
+    match sender_idem.begin(idem_key) {
       IdemBegin::Cached(IdemOutcome::Ok(_)) => {
         inner.update_stats(|s| {
           s.rpc_dedup_hits = s.rpc_dedup_hits.saturating_add(1);
@@ -484,7 +497,7 @@ async fn execute_deliver<D: UdpDriver + 'static, L: DurableLog + 'static, C: Rpc
   let mut dedup_key = EnvelopeDedup::pending_key(&env, next_commit);
   let waiter = {
     let actions = inner.replica.borrow_mut().step_env(env, drive_reconfig)?;
-    if matches!(dedup_key, Some(DedupKey::Decided { .. })) {
+    if dedup_key.is_some() {
       let mut has_catchup_req = false;
       let mut has_dropped = false;
       let mut has_progress = false;

@@ -572,9 +572,15 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
     // Scope the cancel fence so a mid-stream drop fences the log before later self uses.
     let stream_res = {
       let mut fence = PersistCancelFence::new(&mut self.fenced, &*self.driver);
-      let res =
-        stream_spool_to_snapshot_file(&self.driver, &self.dir, next_epoch, &meta, &mut reader)
-          .await;
+      let res = stream_spool_to_snapshot_file(
+        &self.driver,
+        &self.dir,
+        next_epoch,
+        &meta,
+        &mut reader,
+        cleanup_errs,
+      )
+      .await;
       fence.disarm();
       res
     };

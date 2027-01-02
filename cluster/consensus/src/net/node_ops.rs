@@ -7,6 +7,7 @@ use hio_exec::{Deadline, Either, select, timeout_at};
 use hio_rpc::RpcConn;
 use hio_sync::AbortToken;
 use hio_trait::UdpDriver;
+use ihash::{HashSet, HashSetExt};
 use memento_hash::NodeId;
 use quepaxa_io::{Action, ConsensusErr, ReadId, Slot, Snapshot, ValueKey};
 
@@ -101,7 +102,7 @@ where
     if self.inner.closed.get() {
       return Err(DriverErr::Closed);
     }
-    ensure_control_endpoint(&endpoints)?;
+    validate_candidate_endpoints(self.inner.self_id, &[peer], &[peer], &[(peer, &endpoints)])?;
     let acts = self.inner.replica.borrow_mut().add_learner(peer)?;
     self.inner.sync_peers();
     self.inner.set_peer_endpoints_checked(peer, endpoints)?;
@@ -135,8 +136,13 @@ where
     if self.inner.closed.get() {
       return Err(DriverErr::Closed);
     }
-    for (_, ep_set) in &candidate_endpoints {
-      ensure_control_endpoint(ep_set)?;
+    {
+      let comm_peers = self.inner.replica.borrow().comm_peer_li();
+      let refs: Vec<(NodeId, &NodeEndpointSet)> = candidate_endpoints
+        .iter()
+        .map(|(id, ep)| (*id, ep))
+        .collect();
+      validate_candidate_endpoints(self.inner.self_id, &target_voters, &comm_peers, &refs)?;
     }
     let permit = self.inner.acquire_persist_permit().await?;
     let waiter = {
@@ -372,6 +378,7 @@ where
       return Err(err);
     }
     self.inner.replica.borrow().validate_compact_slot(slot)?;
+    let barrier = self.inner.enter_persist_barrier();
     let Some(permit) = self
       .inner
       .acquire_drained_persist_permit_at(deadline, || {
@@ -392,6 +399,7 @@ where
       .borrow_mut()
       .compact_through(slot, state_byte)?;
     let waiter = self.inner.apply_actions(vec![action], vec![permit]);
+    drop(barrier);
     self.inner.wake_tick();
     if let Some(w) = waiter {
       match deadline {
@@ -576,6 +584,27 @@ where
       .inner
       .fence_and_notify(DriverErr::Consensus(ConsensusErr::Fenced));
   }
+}
+
+fn validate_candidate_endpoints(
+  self_id: NodeId,
+  target_voters: &[NodeId],
+  comm_peers: &[NodeId],
+  candidate_endpoints: &[(NodeId, &NodeEndpointSet)],
+) -> DriverResult<()> {
+  let mut seen = HashSet::with_capacity(candidate_endpoints.len());
+  for &(id, ep_set) in candidate_endpoints {
+    ensure_control_endpoint(ep_set)?;
+    if id == self_id || (!target_voters.contains(&id) && !comm_peers.contains(&id)) {
+      return Err(DriverErr::Consensus(ConsensusErr::NotMember(id)));
+    }
+    if !seen.insert(id) {
+      return Err(DriverErr::InvalidState(
+        "duplicate candidate endpoint entry".into(),
+      ));
+    }
+  }
+  Ok(())
 }
 
 fn ensure_control_endpoint(set: &NodeEndpointSet) -> DriverResult<()> {

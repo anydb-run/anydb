@@ -12,6 +12,7 @@ use std::{
 };
 
 use anydb_spi_type::{NetClass as SpiNetClass, NodeEndpoint, NodeEndpointSet, PlaneMask};
+use hio_ctrl::ExpBackoff;
 use hio_exec::{Either, JoinHandle, select, sleep, timeout, try_now_ns, try_spawn_local};
 use hio_rpc::{NetClass, RpcConn};
 use hio_sync::{AbortSource, Notify};
@@ -32,6 +33,31 @@ const MAX_RETIRING_CONNS: usize = 64;
 const RETIRE_FLUSH_GRACE_NS: u64 = 250_000_000;
 const MIN_RETIRE_WAIT_NS: u64 = 1_000_000;
 
+pub(super) struct ActiveStreamGuard(Rc<Cell<usize>>);
+
+impl ActiveStreamGuard {
+  pub(super) fn enter(cnt: Rc<Cell<usize>>) -> Self {
+    cnt.set(cnt.get().saturating_add(1));
+    Self(cnt)
+  }
+}
+
+impl Drop for ActiveStreamGuard {
+  fn drop(&mut self) {
+    self.0.set(self.0.get().saturating_sub(1));
+  }
+}
+
+pub(super) fn reconnect_backoff_delay(
+  reconnect_backoff: Duration,
+  cap: Duration,
+  failures: u32,
+) -> Duration {
+  let base = reconnect_backoff.clamp(Duration::from_millis(20), cap);
+  let attempt = failures.saturating_sub(1).min(30);
+  ExpBackoff::from_duration(base, cap).equal_jitter_delay(attempt)
+}
+
 pub(super) type PeerConnSlot<C> = RefCell<Option<(u64, C, Rc<Cell<usize>>)>>;
 
 type RetiringItem<C> = (C, Rc<Cell<usize>>, bool, Option<u64>);
@@ -43,6 +69,8 @@ struct RetiringConns<C: RpcConn> {
   draining: Cell<bool>,
   task: RefCell<Option<JoinHandle<()>>>,
   wake: Notify,
+  spawn_errs: Rc<Cell<u64>>,
+  evict_drops: Rc<Cell<u64>>,
 }
 
 struct DrainGuard<C: RpcConn> {
@@ -109,6 +137,8 @@ impl<C: RpcConn + 'static> PeerLink<C> {
     peer: NodeId,
     total_outbox_bytes: Rc<Cell<usize>>,
     transport: Rc<dyn WitnessTransportOps<C>>,
+    spawn_errs: Rc<Cell<u64>>,
+    evict_drops: Rc<Cell<u64>>,
   ) -> Self {
     Self {
       peer,
@@ -123,6 +153,8 @@ impl<C: RpcConn + 'static> PeerLink<C> {
         draining: Cell::new(false),
         task: RefCell::new(None),
         wake: Notify::new(),
+        spawn_errs,
+        evict_drops,
       }),
       outbox: RefCell::new(PeerOutbox::new()),
       total_outbox_bytes,
@@ -262,7 +294,22 @@ impl<C: RpcConn + 'static> PeerLink<C> {
     }
     let had_overflow = !overflowed.is_empty();
     if had_overflow {
-      self.retiring.evicted.borrow_mut().extend(overflowed);
+      let mut ev = self.retiring.evicted.borrow_mut();
+      let mut dropped = 0_u64;
+      for old_conn in overflowed {
+        while ev.len() >= MAX_RETIRING_CONNS {
+          if ev.pop_front().is_some() {
+            dropped = dropped.saturating_add(1);
+          }
+        }
+        ev.push_back(old_conn);
+      }
+      if dropped > 0 {
+        self
+          .retiring
+          .evict_drops
+          .set(self.retiring.evict_drops.get().saturating_add(dropped));
+      }
     }
     if self.retiring.draining.get() {
       if force || had_overflow || retired_ns.is_none() {
@@ -349,6 +396,9 @@ impl<C: RpcConn + 'static> PeerLink<C> {
         }
       }
       Err(_) => {
+        state
+          .spawn_errs
+          .set(state.spawn_errs.get().saturating_add(1));
         state.draining.set(false);
         state.queue.borrow_mut().clear();
         state.evicted.borrow_mut().clear();

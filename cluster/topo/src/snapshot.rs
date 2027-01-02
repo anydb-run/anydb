@@ -9,7 +9,7 @@ use crate::{
   error::{TopoErr, TopoResult},
   types::{
     OwnerOverride, WireMember, WireOverride, from_wire_override, member_from_wire, member_to_wire,
-    to_wire_override,
+    to_wire_override, validate_member_invariants,
   },
 };
 
@@ -206,7 +206,14 @@ impl TopoSnapshot {
   pub fn from_wire(wire: WireTopoSnapshot) -> TopoResult<Self> {
     let mut member_li = Vec::with_capacity(wire.member_li.len());
     for item in wire.member_li {
-      member_li.push(member_from_wire(item.member, TopoVer(item.ver))?);
+      let member = member_from_wire(item.member, TopoVer(item.ver))?;
+      validate_member_invariants(
+        &member.endpoint_li,
+        member.roles,
+        member.ready_roles,
+        member.state,
+      )?;
+      member_li.push(member);
     }
     let mut shard_override_li = Vec::with_capacity(wire.shard_override_li.len());
     for item in wire.shard_override_li {
@@ -223,6 +230,9 @@ impl TopoSnapshot {
       .collect();
     let mut prefix_override_li = Vec::with_capacity(wire.prefix_override_li.len());
     for item in wire.prefix_override_li {
+      if item.prefix.is_empty() {
+        return Err(TopoErr::EmptyPrefix);
+      }
       prefix_override_li.push((
         item.prefix,
         ShardId(item.target_shard),
@@ -230,11 +240,13 @@ impl TopoSnapshot {
         TopoVer(item.ver),
       ));
     }
-    let prefix_tombstone_li = wire
-      .prefix_tombstone_li
-      .into_iter()
-      .map(|item| (item.prefix, Epoch(item.epoch), TopoVer(item.ver)))
-      .collect();
+    let mut prefix_tombstone_li = Vec::with_capacity(wire.prefix_tombstone_li.len());
+    for item in wire.prefix_tombstone_li {
+      if item.prefix.is_empty() {
+        return Err(TopoErr::EmptyPrefix);
+      }
+      prefix_tombstone_li.push((item.prefix, Epoch(item.epoch), TopoVer(item.ver)));
+    }
     let shard_max_epoch_li = wire
       .shard_max_epoch_li
       .into_iter()

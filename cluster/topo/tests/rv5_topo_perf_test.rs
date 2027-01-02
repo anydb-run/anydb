@@ -319,7 +319,9 @@ fn cs3_05_incremental_prefix_index_equivalence_and_alternating_rw() {
     replica.apply_ordered(d_v1.clone()).unwrap(),
     ApplyOutcome::Applied(li) if li.len() == 2
   ));
-  view.apply_ordered_batch([d_v1, d_v2]).unwrap();
+  for d in [d_v1, d_v2] {
+    view.apply_ordered(d).unwrap();
+  }
   oracle.remove(b"a".as_slice());
   oracle.insert(
     b"b".to_vec(),
@@ -603,7 +605,7 @@ fn gv1_14_shard_hint_indexed_eviction_updates_min_across_overwrites() {
       reason: OverrideReason::Failover,
     },
   ));
-  assert!(!view.apply_override_hint(
+  assert!(view.apply_override_hint(
     ShardId(MAX_SHARD_HINTS as u64 + 1),
     OwnerOverride {
       owner: NodeId(3),
@@ -627,6 +629,7 @@ fn gv1_14_shard_hint_indexed_eviction_updates_min_across_overwrites() {
     Some((NodeId(2), Epoch(10)))
   );
   assert_eq!(view.match_shard_hint(ShardId(1), DeadlineMs(0)), None);
+  assert_eq!(view.match_shard_hint(ShardId(2), DeadlineMs(0)), None);
   assert_eq!(
     view.match_shard_hint(ShardId(MAX_SHARD_HINTS as u64 + 2), DeadlineMs(0)),
     Some((NodeId(3), Epoch(5)))

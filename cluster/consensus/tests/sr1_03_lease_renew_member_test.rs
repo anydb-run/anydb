@@ -166,7 +166,7 @@ fn sr1_03_lease_sm_rejects_renew_for_down_and_retired_owner() {
   );
 
   // Mark node 10 down before Revoke is issued.
-  sm.set_member_active(10, false);
+  sm.sync_member_liveness([10], [], false);
   assert!(sm.is_member_down(10));
   assert!(sm.is_grant_retired(1, 10, 1));
   assert!(!sm.is_member_down(20));
@@ -221,7 +221,7 @@ fn sr1_03_lease_sm_rejects_renew_for_down_and_retired_owner() {
   assert!(live_ok.is_ok());
 
   // After node 10 rejoins, its old epoch 1 grant remains retired and cannot be renewed.
-  sm.set_member_active(10, true);
+  sm.sync_member_liveness([], [], false);
   assert!(!sm.is_member_down(10));
   assert!(sm.is_grant_retired(1, 10, 1));
   let stale_after_rejoin = sm
@@ -289,7 +289,7 @@ fn sr1_03_lease_sm_rejects_renew_for_down_and_retired_owner() {
   );
 
   // Revoke still cleans up a shard while its owner is marked down.
-  sm.set_member_active(20, false);
+  sm.sync_member_liveness([20], [], false);
   assert!(
     sm.apply_cmd(
       SpiSlot(12),

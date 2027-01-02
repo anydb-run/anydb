@@ -54,7 +54,7 @@ fn apply_ring_transition_on(
 }
 
 impl TopoView {
-  fn preflight_delta_chain<'a>(
+  pub(crate) fn preflight_delta_chain<'a>(
     &self,
     deltas: impl IntoIterator<Item = &'a TopoDelta>,
   ) -> TopoResult<Option<Option<NodeRing>>> {
@@ -115,7 +115,7 @@ impl TopoView {
     Ok(staged_ring)
   }
 
-  fn apply_ops_in_place(&mut self, delta: &TopoDelta) -> (bool, bool) {
+  pub(crate) fn apply_ops_in_place(&mut self, delta: &TopoDelta) -> (bool, bool) {
     let mut changed = false;
     let mut member_changed = false;
 
@@ -174,12 +174,15 @@ impl TopoView {
               },
             );
             self.record_shard_max_epoch_at(*shard, entry.epoch, delta.ver);
-            if self
-              .shard_hint
-              .get(shard)
-              .is_some_and(|hint| hint.epoch <= entry.epoch)
             {
-              self.shard_hint.remove(shard);
+              let mut hints = self.shard_hint.borrow_mut();
+              if hints
+                .map
+                .get(shard)
+                .is_some_and(|hint| hint.epoch <= entry.epoch)
+              {
+                hints.remove(*shard);
+              }
             }
             changed = true;
           }
@@ -195,12 +198,15 @@ impl TopoView {
               },
             );
             self.record_shard_max_epoch_at(*shard, prev_epoch, delta.ver);
-            if self
-              .shard_hint
-              .get(shard)
-              .is_some_and(|hint| hint.epoch <= prev_epoch)
             {
-              self.shard_hint.remove(shard);
+              let mut hints = self.shard_hint.borrow_mut();
+              if hints
+                .map
+                .get(shard)
+                .is_some_and(|hint| hint.epoch <= prev_epoch)
+              {
+                hints.remove(*shard);
+              }
             }
             changed = true;
           }
@@ -348,30 +354,9 @@ impl TopoView {
     Ok(ApplyOutcome::Applied(applied_li))
   }
 
-  /// Feeds a bounded-byte sequence of deltas through [`Self::apply_ordered`], propagating overflow errors.
-  pub fn apply_ordered_batch(
-    &mut self,
-    deltas: impl IntoIterator<Item = TopoDelta>,
-  ) -> TopoResult<Vec<TopoDelta>> {
-    let mut applied = Vec::new();
-    let mut batch_bytes = 0_usize;
-    for delta in deltas {
-      batch_bytes = batch_bytes.saturating_add(delta_byte_len(&delta));
-      if batch_bytes > MAX_DELTA_BATCH_BYTES {
-        return Err(TopoErr::BatchTooLarge {
-          byte_len: batch_bytes,
-          max_byte: MAX_DELTA_BATCH_BYTES,
-        });
-      }
-      if let ApplyOutcome::Applied(mut batch) = self.apply_ordered(delta)? {
-        applied.append(&mut batch);
-      }
-    }
-    Ok(applied)
-  }
-
-  /// Returns retained incremental deltas newer than `since`, or `None` if a snapshot is needed.
-  pub fn deltas_since(&self, since: TopoVer) -> Option<Vec<TopoDelta>> {
+  /// Returns retained incremental deltas newer than `since` within `max_bytes`,
+  /// or `None` if a snapshot is needed.
+  pub fn deltas_since_bounded(&self, since: TopoVer, max_bytes: usize) -> Option<Vec<TopoDelta>> {
     if since == self.ver {
       return Some(Vec::new());
     }
@@ -383,6 +368,20 @@ impl TopoView {
       return None;
     }
     let start = self.delta_log.partition_point(|delta| delta.ver <= since);
-    Some(self.delta_log.range(start..).cloned().collect())
+    let mut out = Vec::with_capacity(self.delta_log.len().saturating_sub(start));
+    let mut total_bytes = 0_usize;
+    for delta in self.delta_log.range(start..) {
+      total_bytes = total_bytes.saturating_add(delta_byte_len(delta));
+      if total_bytes > max_bytes {
+        return None;
+      }
+      out.push(delta.clone());
+    }
+    Some(out)
+  }
+
+  /// Returns retained incremental deltas newer than `since`, or `None` if a snapshot is needed.
+  pub fn deltas_since(&self, since: TopoVer) -> Option<Vec<TopoDelta>> {
+    self.deltas_since_bounded(since, usize::MAX)
   }
 }

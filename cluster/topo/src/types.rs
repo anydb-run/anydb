@@ -336,19 +336,7 @@ pub fn from_wire_endpoint_li(raw_li: Vec<WireEndpoint>) -> TopoResult<NodeEndpoi
   NodeEndpointSet::new(ep_li).map_err(|_| TopoErr::Codec("invalid endpoint set"))
 }
 
-/// Encodes a validated [`NodeEndpointSet`] deterministically with `icode`.
-pub fn encode_endpoint_set(set: &NodeEndpointSet) -> Vec<u8> {
-  icode::encode(&to_wire_endpoint_li(set))
-}
-
-/// Decodes and validates a [`NodeEndpointSet`] from `icode` bytes.
-pub fn decode_endpoint_set(bytes: &[u8]) -> TopoResult<NodeEndpointSet> {
-  let raw_li: Vec<WireEndpoint> =
-    icode::decode(bytes).map_err(|_| TopoErr::Codec("endpoint decode failed"))?;
-  from_wire_endpoint_li(raw_li)
-}
-
-/// Convenience helper for wrapping a single `SocketAddr` into a `NodeEndpointSet` on `PlaneMask::ALL`.
+/// Convenience test-fixture helper wrapping a single `SocketAddr` into a `NodeEndpointSet`.
 pub fn single_endpoint_set(
   addr: SocketAddr,
   net_class: NetClass,
@@ -419,17 +407,36 @@ pub(crate) fn from_wire_override(wire: WireOverride) -> TopoResult<OwnerOverride
 }
 
 #[inline]
-pub(crate) fn member_to_wire(member: &MemberInfo) -> WireMember {
+fn member_fields_to_wire(
+  id: NodeId,
+  incarnation: u64,
+  net: (Locality, &NodeEndpointSet),
+  status: (MemberState, NodeRoleMask, NodeRoleMask),
+  last_seen_ms: DeadlineMs,
+) -> WireMember {
+  let (locality, endpoint_li) = net;
+  let (state, roles, ready_roles) = status;
   WireMember {
-    id: member.id.0,
-    incarnation: member.incarnation,
-    locality: to_wire_locality(member.locality),
-    endpoint_li: to_wire_endpoint_li(&member.endpoint_li),
-    state: state_to_u8(member.state),
-    roles: member.roles.raw(),
-    ready_roles: member.ready_roles.raw(),
-    last_seen_ms: member.last_seen_ms.0,
+    id: id.0,
+    incarnation,
+    locality: to_wire_locality(locality),
+    endpoint_li: to_wire_endpoint_li(endpoint_li),
+    state: state_to_u8(state),
+    roles: roles.raw(),
+    ready_roles: ready_roles.raw(),
+    last_seen_ms: last_seen_ms.0,
   }
+}
+
+#[inline]
+pub(crate) fn member_to_wire(member: &MemberInfo) -> WireMember {
+  member_fields_to_wire(
+    member.id,
+    member.incarnation,
+    (member.locality, &member.endpoint_li),
+    (member.state, member.roles, member.ready_roles),
+    member.last_seen_ms,
+  )
 }
 
 #[inline]
@@ -447,6 +454,29 @@ pub(crate) fn member_from_wire(wire: WireMember, ver: TopoVer) -> TopoResult<Mem
   })
 }
 
+/// Validates canonical member invariants shared across local, delta, and snapshot paths.
+pub(crate) fn validate_member_invariants(
+  endpoint_li: &NodeEndpointSet,
+  roles: NodeRoleMask,
+  ready_roles: NodeRoleMask,
+  state: MemberState,
+) -> TopoResult<()> {
+  endpoint_li
+    .validate()
+    .map_err(|_| TopoErr::InvalidEndpoint("endpoint set failed validation"))?;
+  if !roles.contains(ready_roles) {
+    return Err(TopoErr::InvalidRole(
+      "ready_roles contains bits absent from configured roles",
+    ));
+  }
+  if state != MemberState::Active && !ready_roles.is_empty() {
+    return Err(TopoErr::InvalidRole(
+      "non-Active member cannot advertise ready_roles",
+    ));
+  }
+  Ok(())
+}
+
 /// Validates single-op structural invariants shared across wire decode, buffering, and replay.
 pub(crate) fn validate_topo_op(op: &TopoOp) -> TopoResult<()> {
   match op {
@@ -454,18 +484,9 @@ pub(crate) fn validate_topo_op(op: &TopoOp) -> TopoResult<()> {
       endpoint_li,
       roles,
       ready_roles,
+      state,
       ..
-    } => {
-      endpoint_li
-        .validate()
-        .map_err(|_| TopoErr::InvalidEndpoint("endpoint set failed validation"))?;
-      if !roles.contains(*ready_roles) {
-        return Err(TopoErr::InvalidRole(
-          "ready_roles contains bits absent from configured roles",
-        ));
-      }
-      Ok(())
-    }
+    } => validate_member_invariants(endpoint_li, *roles, *ready_roles, *state),
     TopoOp::SetPrefixOverride { prefix, .. } | TopoOp::ClearPrefixOverride { prefix } => {
       if prefix.is_empty() {
         Err(TopoErr::EmptyPrefix)
@@ -493,16 +514,13 @@ impl TopoDelta {
           roles,
           ready_roles,
           last_seen_ms,
-        } => WireTopoOp::UpsertMember(WireMember {
-          id: id.0,
-          incarnation: *incarnation,
-          locality: to_wire_locality(*locality),
-          endpoint_li: to_wire_endpoint_li(endpoint_li),
-          state: state_to_u8(*state),
-          roles: roles.raw(),
-          ready_roles: ready_roles.raw(),
-          last_seen_ms: last_seen_ms.0,
-        }),
+        } => WireTopoOp::UpsertMember(member_fields_to_wire(
+          *id,
+          *incarnation,
+          (*locality, endpoint_li),
+          (*state, *roles, *ready_roles),
+          *last_seen_ms,
+        )),
         TopoOp::SetShardOverride { shard, entry } => WireTopoOp::SetShardOverride {
           shard: shard.0,
           entry: to_wire_override(entry),
@@ -530,19 +548,23 @@ impl TopoDelta {
 
   /// Validates and restores a [`TopoDelta`] from its typed `icode` wire representation.
   pub fn from_wire(wire: WireTopoDelta) -> TopoResult<Self> {
+    let ver = TopoVer(wire.ver);
     let mut op_li = Vec::with_capacity(wire.op_li.len());
     for op in wire.op_li {
       let decoded = match op {
-        WireTopoOp::UpsertMember(m) => TopoOp::UpsertMember {
-          id: NodeId(m.id),
-          incarnation: m.incarnation,
-          locality: from_wire_locality(m.locality)?,
-          endpoint_li: from_wire_endpoint_li(m.endpoint_li)?,
-          state: state_from_u8(m.state)?,
-          roles: NodeRoleMask::from_raw(m.roles),
-          ready_roles: NodeRoleMask::from_raw(m.ready_roles),
-          last_seen_ms: DeadlineMs(m.last_seen_ms),
-        },
+        WireTopoOp::UpsertMember(m) => {
+          let member = member_from_wire(m, ver)?;
+          TopoOp::UpsertMember {
+            id: member.id,
+            incarnation: member.incarnation,
+            locality: member.locality,
+            endpoint_li: member.endpoint_li,
+            state: member.state,
+            roles: member.roles,
+            ready_roles: member.ready_roles,
+            last_seen_ms: member.last_seen_ms,
+          }
+        }
         WireTopoOp::SetShardOverride { shard, entry } => TopoOp::SetShardOverride {
           shard: ShardId(shard),
           entry: from_wire_override(entry)?,
@@ -564,10 +586,7 @@ impl TopoDelta {
       validate_topo_op(&decoded)?;
       op_li.push(decoded);
     }
-    Ok(Self {
-      ver: TopoVer(wire.ver),
-      op_li,
-    })
+    Ok(Self { ver, op_li })
   }
 
   /// Encodes this topology delta into a deterministic `icode` binary payload.

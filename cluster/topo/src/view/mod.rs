@@ -6,7 +6,7 @@ mod spi;
 mod sync;
 
 use std::{
-  cell::OnceCell,
+  cell::{OnceCell, RefCell},
   cmp::Reverse,
   collections::{BTreeMap, BinaryHeap, VecDeque},
   rc::Rc,
@@ -21,13 +21,15 @@ pub use spi::map_topo_err;
 
 use crate::{
   error::{TopoErr, TopoResult},
-  types::{OwnerOverride, TopoDelta, TopoOp},
+  types::{OwnerOverride, TopoDelta, TopoOp, validate_member_invariants},
 };
 
 /// Default number of recent [`TopoDelta`] records retained for incremental catch-up.
 pub const DEFAULT_MAX_DELTA_LOG: usize = 1024;
 /// Maximum byte size accepted for a single delta or delta batch.
 pub const MAX_DELTA_BATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum cumulative byte size retained in `delta_log` for incremental catch-up.
+pub const MAX_DELTA_LOG_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum cumulative byte size buffered in `pending_deltas` before requiring snapshot catch-up.
 pub const MAX_PENDING_DELTA_BYTES: usize = MAX_DELTA_BATCH_BYTES;
 /// Maximum bounded number of non-authoritative shard failover hints retained in memory.
@@ -95,20 +97,6 @@ pub enum ApplyOutcome {
   },
 }
 
-/// Result of synchronizing a [`TopoView`] from an authoritative peer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CatchUpOutcome {
-  /// Local view already matches the peer commit version and watermark.
-  UpToDate,
-  /// Caught up incrementally by replaying contiguous deltas.
-  AppliedDeltas(usize),
-  /// Installed a full [`crate::TopoSnapshot`] because deltas fell outside the retention window.
-  InstalledSnapshot {
-    /// Snapshot commit version installed.
-    ver: TopoVer,
-  },
-}
-
 #[inline]
 fn to_ring_node(id: NodeId) -> memento_hash::NodeId {
   memento_hash::NodeId(id.0)
@@ -117,6 +105,81 @@ fn to_ring_node(id: NodeId) -> memento_hash::NodeId {
 #[inline]
 pub(crate) const fn is_ring_eligible(member: &MemberInfo) -> bool {
   member.is_role_routable(NodeRoleMask::DATA)
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ShardHintCache {
+  pub(crate) map: HashMap<ShardId, OwnerOverride>,
+  order: VecDeque<(ShardId, u64)>,
+  seq_by_shard: HashMap<ShardId, u64>,
+  next_seq: u64,
+}
+
+impl ShardHintCache {
+  pub(crate) fn insert(&mut self, shard: ShardId, entry: OwnerOverride) {
+    let seq = self.next_seq;
+    self.next_seq = self.next_seq.wrapping_add(1);
+    self.map.insert(shard, entry);
+    self.seq_by_shard.insert(shard, seq);
+    self.order.push_back((shard, seq));
+    self.compact_order();
+  }
+
+  pub(crate) fn touch(&mut self, shard: ShardId) {
+    if !self.map.contains_key(&shard) {
+      return;
+    }
+    let seq = self.next_seq;
+    self.next_seq = self.next_seq.wrapping_add(1);
+    self.seq_by_shard.insert(shard, seq);
+    self.order.push_back((shard, seq));
+    self.compact_order();
+  }
+
+  pub(crate) fn remove(&mut self, shard: ShardId) -> bool {
+    self.seq_by_shard.remove(&shard);
+    self.map.remove(&shard).is_some()
+  }
+
+  pub(crate) fn pop_lru(&mut self) -> Option<ShardId> {
+    while let Some((shard, seq)) = self.order.pop_front() {
+      if self.seq_by_shard.get(&shard) == Some(&seq) {
+        self.seq_by_shard.remove(&shard);
+        self.map.remove(&shard);
+        return Some(shard);
+      }
+    }
+    None
+  }
+
+  pub(crate) fn retain(&mut self, mut keep: impl FnMut(&ShardId, &mut OwnerOverride) -> bool) {
+    let seq_by_shard = &mut self.seq_by_shard;
+    self.map.retain(|shard, entry| {
+      let ok = keep(shard, entry);
+      if !ok {
+        seq_by_shard.remove(shard);
+      }
+      ok
+    });
+    self.compact_order();
+  }
+
+  pub(crate) fn clear(&mut self) {
+    self.map.clear();
+    self.order.clear();
+    self.seq_by_shard.clear();
+    self.next_seq = 0;
+  }
+
+  fn compact_order(&mut self) {
+    let cap = self.map.len().saturating_mul(2).max(32);
+    if self.order.len() > cap {
+      let seq_by_shard = &self.seq_by_shard;
+      self
+        .order
+        .retain(|(shard, seq)| seq_by_shard.get(shard) == Some(seq));
+    }
+  }
 }
 
 /// Cluster membership, incremental [`NodeRing`], and override view maintained on every node.
@@ -136,9 +199,9 @@ pub struct TopoView {
   shard_max_epoch: HashMap<ShardId, ShardMaxEpochRecord>,
   retired_epoch_heap: BinaryHeap<Reverse<(TopoVer, ShardId)>>,
   // Ephemeral unverified failover hints; never exported in snapshots or deltas.
-  shard_hint: HashMap<ShardId, OwnerOverride>,
-  shard_hint_heap: BinaryHeap<Reverse<(Epoch, ShardId)>>,
+  shard_hint: RefCell<ShardHintCache>,
   delta_log: VecDeque<TopoDelta>,
+  delta_log_bytes: usize,
   pending_deltas: BTreeMap<TopoVer, TopoDelta>,
   pending_delta_bytes: usize,
   max_delta_log: usize,
@@ -168,9 +231,9 @@ impl TopoView {
       prefix_shard_refs: HashMap::new(),
       shard_max_epoch: HashMap::new(),
       retired_epoch_heap: BinaryHeap::new(),
-      shard_hint: HashMap::new(),
-      shard_hint_heap: BinaryHeap::new(),
+      shard_hint: RefCell::new(ShardHintCache::default()),
       delta_log: VecDeque::new(),
+      delta_log_bytes: 0,
       pending_deltas: BTreeMap::new(),
       pending_delta_bytes: 0,
       max_delta_log: max_delta_log.max(1),
@@ -217,6 +280,12 @@ impl TopoView {
   #[inline]
   pub fn delta_log_len(&self) -> usize {
     self.delta_log.len()
+  }
+
+  /// Returns the cumulative byte size of incremental deltas currently retained in `delta_log`.
+  #[inline]
+  pub const fn delta_log_bytes(&self) -> usize {
+    self.delta_log_bytes
   }
 
   /// Returns the number of out-of-order future deltas currently buffered.
@@ -286,23 +355,6 @@ impl TopoView {
     self.cached_topo.take();
   }
 
-  /// Validates canonical member invariants shared across local, delta, and snapshot paths.
-  pub(crate) fn validate_member_invariants(
-    endpoint_li: &NodeEndpointSet,
-    roles: NodeRoleMask,
-    ready_roles: NodeRoleMask,
-  ) -> TopoResult<()> {
-    endpoint_li
-      .validate()
-      .map_err(|_| TopoErr::InvalidEndpoint("endpoint set failed validation"))?;
-    if !roles.contains(ready_roles) {
-      return Err(TopoErr::InvalidRole(
-        "ready_roles contains bits absent from configured roles",
-      ));
-    }
-    Ok(())
-  }
-
   /// Returns the highest known epoch watermark across the target shard and active/tombstone prefix records.
   pub(crate) fn prefix_override_watermark(
     &self,
@@ -315,11 +367,20 @@ impl TopoView {
     [shard_ep, active_ep, tomb_ep].into_iter().flatten().max()
   }
 
-  fn record_delta(&mut self, delta: TopoDelta) {
+  pub(crate) fn record_delta(&mut self, delta: TopoDelta) {
+    let byte_len = delta_byte_len(&delta);
     self.ver = self.ver.max(delta.ver);
-    if self.delta_log.len() == self.max_delta_log {
-      self.delta_log.pop_front();
+    while !self.delta_log.is_empty()
+      && (self.delta_log.len() >= self.max_delta_log
+        || self.delta_log_bytes.saturating_add(byte_len) > MAX_DELTA_LOG_BYTES)
+    {
+      if let Some(evicted) = self.delta_log.pop_front() {
+        self.delta_log_bytes = self
+          .delta_log_bytes
+          .saturating_sub(delta_byte_len(&evicted));
+      }
     }
+    self.delta_log_bytes = self.delta_log_bytes.saturating_add(byte_len);
     self.delta_log.push_back(delta);
   }
 
@@ -359,7 +420,12 @@ impl TopoView {
     now_ms: DeadlineMs,
   ) -> TopoResult<TopoDelta> {
     let (locality, endpoint_li) = net;
-    Self::validate_member_invariants(&endpoint_li, roles, NodeRoleMask::EMPTY)?;
+    validate_member_invariants(
+      &endpoint_li,
+      roles,
+      NodeRoleMask::EMPTY,
+      MemberState::Joining,
+    )?;
     if let Some(existing) = self.member_map.get(&id) {
       if existing.state != MemberState::Down {
         return Err(TopoErr::InvalidTransition {
@@ -438,13 +504,15 @@ impl TopoView {
     expected_ver: TopoVer,
     now_ms: DeadlineMs,
   ) -> TopoResult<Option<TopoDelta>> {
-    Self::validate_member_invariants(&endpoint_li, NodeRoleMask::EMPTY, NodeRoleMask::EMPTY)?;
+    validate_member_invariants(
+      &endpoint_li,
+      NodeRoleMask::EMPTY,
+      NodeRoleMask::EMPTY,
+      MemberState::Active,
+    )?;
     let existing = self.lookup_member_at_inc(id, incarnation)?;
     if existing.state == MemberState::Down {
-      return Err(TopoErr::InvalidTransition {
-        from: MemberState::Down,
-        to: MemberState::Down,
-      });
+      return Err(TopoErr::MemberDown(id));
     }
     if self.ver != expected_ver {
       return Err(TopoErr::StaleVer {
@@ -480,7 +548,12 @@ impl TopoView {
         to: MemberState::Active,
       });
     }
-    Self::validate_member_invariants(&existing.endpoint_li, existing.roles, ready_roles)?;
+    validate_member_invariants(
+      &existing.endpoint_li,
+      existing.roles,
+      ready_roles,
+      MemberState::Active,
+    )?;
     let delta = self.member_delta(
       existing,
       existing.endpoint_li.clone(),

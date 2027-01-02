@@ -1,7 +1,6 @@
 //! Strict async write-ahead witness driver executing `quepaxa_io::Replica` actions in order.
 
 use std::{
-  cell::OnceCell,
   collections::{BTreeMap, VecDeque},
   mem::take,
 };
@@ -81,8 +80,6 @@ pub struct WitnessDriver<L: DurableLog> {
   replica: Replica,
   log: L,
   last_snapshot: Option<StoredSnapshot>,
-  last_external_cache: OnceCell<Snapshot>,
-  committed_cnt: u64,
   recovered_out: StepOut,
   recovered_external: Option<(u64, SnapshotMeta)>,
   fenced_dropped: Vec<DroppedProposal>,
@@ -148,9 +145,6 @@ impl<L: DurableLog> WitnessDriver<L> {
     for rec in &records {
       match rec {
         PersistRecord::Snapshot(snap) => {
-          if !snap.verify() {
-            return Err(DriverErr::CorruptSnapshot);
-          }
           if last_snapshot
             .as_ref()
             .is_none_or(|prev| snap.through_slot > prev.through_slot())
@@ -159,9 +153,6 @@ impl<L: DurableLog> WitnessDriver<L> {
           }
         }
         PersistRecord::SnapshotMeta(meta) => {
-          if !meta.verify_meta() {
-            return Err(DriverErr::CorruptSnapshot);
-          }
           if last_snapshot
             .as_ref()
             .is_none_or(|prev| meta.through_slot > prev.through_slot())
@@ -180,7 +171,6 @@ impl<L: DurableLog> WitnessDriver<L> {
     } else {
       Replica::recover(cfg, &records, tick_now)?
     };
-    let committed_cnt = replica.next_commit_slot().0;
     let inline_snap = match last_snapshot.as_ref() {
       Some(StoredSnapshot::Inline(s)) => Some(s),
       _ => None,
@@ -194,8 +184,6 @@ impl<L: DurableLog> WitnessDriver<L> {
       replica,
       log,
       last_snapshot,
-      last_external_cache: OnceCell::new(),
-      committed_cnt,
       recovered_out,
       recovered_external,
       fenced_dropped: Vec::new(),
@@ -391,7 +379,6 @@ impl<L: DurableLog> WitnessDriver<L> {
                 .is_none_or(|prev| snap.through_slot >= prev.through_slot())
             {
               self.last_snapshot = Some(StoredSnapshot::Inline(snap.clone()));
-              let _ = self.last_external_cache.take();
             }
           }
           out.outbound.extend(then);
@@ -400,17 +387,9 @@ impl<L: DurableLog> WitnessDriver<L> {
         }
         Action::Send(env) => out.outbound.push(env),
         Action::Commit { slot, key, payload } => {
-          let next = slot.0.saturating_add(1);
-          if next > self.committed_cnt {
-            self.committed_cnt = next;
-          }
           out.commits.push(CommittedEntry { slot, key, payload });
         }
         Action::Skip { slot } => {
-          let next = slot.0.saturating_add(1);
-          if next > self.committed_cnt {
-            self.committed_cnt = next;
-          }
           out.skipped_slots.push(slot);
         }
         Action::SnapshotInstalled(snap) => {
@@ -420,7 +399,6 @@ impl<L: DurableLog> WitnessDriver<L> {
             .is_none_or(|prev| snap.through_slot >= prev.through_slot())
           {
             self.last_snapshot = Some(StoredSnapshot::Inline(snap.clone()));
-            let _ = self.last_external_cache.take();
           }
           out.installed_snapshots.push(snap);
         }
@@ -435,14 +413,12 @@ impl<L: DurableLog> WitnessDriver<L> {
               epoch,
               meta: meta.clone(),
             });
-            let _ = self.last_external_cache.take();
           }
           let snap = self
             .log
             .snap_store()
             .read_snapshot_async(epoch, &meta)
             .await?;
-          let _ = self.last_external_cache.set(snap.clone());
           out.installed_snapshots.push(snap);
         }
         Action::ConfigChanged { cfg, .. } => {
@@ -455,10 +431,6 @@ impl<L: DurableLog> WitnessDriver<L> {
           out.need_snapshots.push((peer, through));
         }
       }
-    }
-    let replica_next = self.replica.next_commit_slot().0;
-    if replica_next > self.committed_cnt {
-      self.committed_cnt = replica_next;
     }
     Ok(())
   }
@@ -487,12 +459,12 @@ impl<L: DurableLog> WitnessDriver<L> {
     self.last_snapshot.as_ref().map(StoredSnapshot::meta)
   }
 
-  /// Returns the latest verified snapshot without blocking on external disk I/O.
+  /// Returns the latest verified inline snapshot without blocking on external disk I/O.
   #[inline]
   pub fn last_snapshot(&self) -> Option<&Snapshot> {
     match self.last_snapshot.as_ref()? {
       StoredSnapshot::Inline(snap) => Some(snap),
-      StoredSnapshot::External { .. } => self.last_external_cache.get(),
+      StoredSnapshot::External { .. } => None,
     }
   }
 
@@ -502,18 +474,13 @@ impl<L: DurableLog> WitnessDriver<L> {
     match self.last_snapshot.as_ref() {
       None => Ok(None),
       Some(StoredSnapshot::Inline(snap)) => Ok(Some(snap.clone())),
-      Some(StoredSnapshot::External { epoch, meta }) => {
-        if let Some(cached) = self.last_external_cache.get() {
-          return Ok(Some(cached.clone()));
-        }
-        let snap = self
+      Some(StoredSnapshot::External { epoch, meta }) => Ok(Some(
+        self
           .log
           .snap_store()
           .read_snapshot_async(*epoch, meta)
-          .await?;
-        let _ = self.last_external_cache.set(snap.clone());
-        Ok(Some(snap))
-      }
+          .await?,
+      )),
     }
   }
 

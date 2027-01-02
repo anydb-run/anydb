@@ -143,22 +143,25 @@ impl<D: UdpDriver + 'static> PlainWitnessTransport<D> {
     }
   }
 
-  fn client_ep_for(&self, addr: SocketAddr) -> &PlainEndpoint<D> {
-    let primary_matches = self
+  fn client_ep_for(&self, addr: SocketAddr) -> DriverResult<&PlainEndpoint<D>> {
+    let primary_local = self
       .client_ep
       .local_addr()
-      .is_ok_and(|local| local.is_ipv6() == addr.is_ipv6());
-    if primary_matches {
-      return &self.client_ep;
+      .map_err(|e| DriverErr::Rpc(e.to_string().into()))?;
+    if primary_local.is_ipv6() == addr.is_ipv6() {
+      return Ok(&self.client_ep);
     }
-    if let Some(alt) = self.alt_client_ep.as_ref()
-      && alt
+    if let Some(alt) = self.alt_client_ep.as_ref() {
+      let alt_local = alt
         .local_addr()
-        .is_ok_and(|local| local.is_ipv6() == addr.is_ipv6())
-    {
-      return alt;
+        .map_err(|e| DriverErr::Rpc(e.to_string().into()))?;
+      if alt_local.is_ipv6() == addr.is_ipv6() {
+        return Ok(alt);
+      }
     }
-    &self.client_ep
+    Err(DriverErr::InvalidState(
+      "no client endpoint matching target IP family".into(),
+    ))
   }
 }
 
@@ -199,7 +202,7 @@ impl<D: UdpDriver + 'static> WitnessTransport<PlainConn<D>> for PlainWitnessTran
   ) -> Pin<Box<dyn Future<Output = DriverResult<PlainConn<D>>> + '_>> {
     Box::pin(async move {
       self
-        .client_ep_for(addr)
+        .client_ep_for(addr)?
         .connect(addr)
         .await
         .map_err(|e| DriverErr::Rpc(e.to_string().into()))

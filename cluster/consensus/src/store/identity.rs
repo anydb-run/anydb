@@ -12,7 +12,7 @@ use zerocopy::{
 };
 
 use super::{
-  CKPT_FILE, CKPT_TMP_FILE, STREAM_READ_WINDOW_BYTE, WAL_FILE, map_io,
+  CKPT_FILE, CKPT_TMP_FILE, WAL_FILE, map_io,
   snap::{SNAP_TMP_SUFFIX, cleanup_snapshot_files},
   stat_exists,
 };
@@ -148,47 +148,6 @@ async fn read_head_aligned<D: FsDriver>(driver: &D, path: &Path) -> DriverResult
   Ok(bytes)
 }
 
-async fn read_file_loop<D: FsDriver>(driver: &D, file: &D::File) -> DriverResult<Vec<u8>> {
-  let mut abuf = AlignedBuf::try_with_cap(STREAM_READ_WINDOW_BYTE)
-    .map_err(|_| DriverErr::Io("failed to allocate aligned read window".into()))?;
-  let mut out = Vec::new();
-  let mut off = 0_u64;
-  loop {
-    abuf.clear();
-    let (res, returned) = driver.file_read_at(file, abuf, off).await;
-    abuf = returned;
-    let n = res.map_err(map_io)?;
-    if n == 0 {
-      break;
-    }
-    out.extend_from_slice(&abuf[..n]);
-    off = off.saturating_add(n as u64);
-  }
-  Ok(out)
-}
-
-async fn read_all_aligned<D: FsDriver>(driver: &D, path: &Path) -> DriverResult<Vec<u8>> {
-  let file = driver
-    .file_open(path.into_path_view(), OpenOpt::new().with_read(true))
-    .await
-    .map_err(map_io)?;
-  let mut guard = TempFileGuard {
-    driver,
-    file: Some(file),
-  };
-  let read_res = match guard.file.as_ref() {
-    Some(f) => read_file_loop(driver, f).await,
-    None => Err(DriverErr::InvalidState("file handle missing".into())),
-  };
-  let close_res = match guard.file.take() {
-    Some(f) => driver.file_close(f).await.map_err(map_io),
-    None => Ok(()),
-  };
-  let out = read_res?;
-  close_res?;
-  Ok(out)
-}
-
 async fn write_atomic_file<D: FsDriver>(
   driver: &Rc<D>,
   dir: &Path,
@@ -275,7 +234,7 @@ pub(super) async fn ensure_bound_dir_anchor<D: FsDriver>(
 ) -> DriverResult<()> {
   let id_path = dir.join(WITNESS_ID_FILE);
   if stat_exists(driver.as_ref(), &id_path).await? {
-    let bytes = read_all_aligned(driver.as_ref(), &id_path).await?;
+    let bytes = read_head_aligned(driver.as_ref(), &id_path).await?;
     let disk_id = decode_witness_id(&bytes)?;
     if disk_id != identity {
       return Err(DriverErr::CorruptRecord(
@@ -305,7 +264,7 @@ pub(super) async fn verify_dir_anchor_on_load<D: FsDriver>(
 ) -> DriverResult<()> {
   let id_path = dir.join(WITNESS_ID_FILE);
   if stat_exists(driver, &id_path).await? {
-    let bytes = read_all_aligned(driver, &id_path).await?;
+    let bytes = read_head_aligned(driver, &id_path).await?;
     let disk_id = decode_witness_id(&bytes)?;
     if disk_id != identity {
       return Err(DriverErr::CorruptRecord(
