@@ -24,8 +24,8 @@ use crate::{
   error::{Error, Result, map_catalog_err},
   hnsw::{
     codec::{
-      ADJACENCY_TAG, DELETE_LOG_TAG, DELTA_TAG, HANDLE_TAG, HnswConfig, HnswState, KvHnsw,
-      META_TAG, REVERSE_TAG, STATE_TAG, VECTOR_TAG,
+      ADJACENCY_TAG, DELETE_LOG_TAG, DELTA_TAG, HANDLE_TAG, HnswConfig, KvHnsw, META_TAG,
+      REVERSE_TAG, STATE_TAG, VECTOR_TAG,
     },
     metric::{CachedVector, VectorMetric},
   },

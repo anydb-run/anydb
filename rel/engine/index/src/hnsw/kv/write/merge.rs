@@ -24,6 +24,12 @@ struct PendingNeighbor {
   seed: Option<Vec<Vec<u64>>>,
 }
 
+/// Staged merge outcome or empty queue drain signal.
+enum DeltaStage {
+  Empty { drained: bool },
+  Ready(MergeStaged),
+}
+
 /// Staged merge result prepared inside one open transaction.
 struct MergeStaged {
   mutation_li: Vec<CatalogMutation>,
@@ -87,9 +93,12 @@ impl<B: KvStore> KvHnswIndex<B> {
     let txn = self.backend.begin(deadline).await?;
     let start_ts = txn.start_ts();
     let staged = match self.stage_flush_delta(limit, start_ts, budget).await {
-      Ok(Some(staged)) => staged,
-      Ok(None) => {
+      Ok(DeltaStage::Ready(staged)) => staged,
+      Ok(DeltaStage::Empty { drained }) => {
         let _ = txn.rollback().await;
+        if drained {
+          self.pending.clear();
+        }
         return Ok(0);
       }
       Err(err) => {
@@ -120,11 +129,11 @@ impl<B: KvStore> KvHnswIndex<B> {
 
   /// Reads the delta queue and prepares all graph mutations at `start_ts`.
   async fn stage_flush_delta(
-    &mut self,
+    &self,
     limit: usize,
     start_ts: HlcTs,
     budget: TimeoutBudget,
-  ) -> Result<Option<MergeStaged>> {
+  ) -> Result<DeltaStage> {
     // A merge must observe the snapshot exactly, so it bypasses the warm
     // read-through caches instead of clearing them for every unrelated node.
     let mut ctx = ReadCtx {
@@ -135,8 +144,9 @@ impl<B: KvStore> KvHnswIndex<B> {
       cache_epoch: None,
       observed: Some(&self.observed_byte),
     };
-    let Some(batch) = self.load_flush_delta_batch(limit, ctx).await? else {
-      return Ok(None);
+    let (batch, drained) = self.load_flush_delta_batch(limit, ctx).await?;
+    let Some(batch) = batch else {
+      return Ok(DeltaStage::Empty { drained });
     };
     let (config_row, state) = self.load_meta(&mut ctx).await?;
     let pending_data = self.load_pending_node_li(0, &batch.pending_li, ctx).await?;
@@ -156,15 +166,15 @@ impl<B: KvStore> KvHnswIndex<B> {
         ctx,
       )
       .await?;
-    Ok(Some(staged))
+    Ok(DeltaStage::Ready(staged))
   }
 
-  /// Scans up to `limit` queued delta entries, clearing `pending` when empty.
+  /// Scans up to `limit` queued delta entries and reports whether the queue drained.
   async fn load_flush_delta_batch(
-    &mut self,
+    &self,
     limit: usize,
     ctx: ReadCtx<'_>,
-  ) -> Result<Option<DeltaBatch>> {
+  ) -> Result<(Option<DeltaBatch>, bool)> {
     let scan_limit = u32::try_from(limit).unwrap_or(u32::MAX);
     let delta_prefix = self.delta_prefix();
     let delta_raw_li = self.scan_prefix(&delta_prefix, scan_limit, ctx).await?;
@@ -179,18 +189,18 @@ impl<B: KvStore> KvHnswIndex<B> {
       }
     }
     if pending_li.is_empty() {
-      if drained {
-        self.pending.clear();
-      }
-      return Ok(None);
+      return Ok((None, drained));
     }
-    Ok(Some(DeltaBatch {
-      delta_prefix,
-      delta_raw_li,
-      pending_li,
-      pending_set,
+    Ok((
+      Some(DeltaBatch {
+        delta_prefix,
+        delta_raw_li,
+        pending_li,
+        pending_set,
+        drained,
+      }),
       drained,
-    }))
+    ))
   }
 
   /// Resolves persisted or inferred HNSW config for the delta batch.

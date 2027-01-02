@@ -148,7 +148,7 @@ impl<B: KvStore> Catalog<B> {
     let begin = advisory_holder_prefix(org_id, db_id, id);
     let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_raw(begin, end, budget).await?;
-    for (key, raw) in pair_li {
+    if let Some((key, raw)) = pair_li.into_iter().next() {
       let (key_org, key_db, key_id, ..) =
         parse_advisory_holder_key(&key).ok_or(Error::CorruptKey)?;
       if key_org != org_id || key_db != db_id || key_id != id {
