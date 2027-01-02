@@ -5,7 +5,7 @@ use alloc::{string::String, vec::Vec};
 
 use crate::{B64_ORD, Error, build_decode_table, decode_unpadded_slice, encode_slice_with};
 #[cfg(feature = "alloc")]
-use crate::{append_str_with, decoded_len_upper, write_vec_with};
+use crate::{append_str_with, decoded_len_upper, encode_len_checked, write_vec_with};
 
 const ORD_DEC: [u8; 256] = build_decode_table(B64_ORD);
 
