@@ -19,6 +19,7 @@ mod float_order_test;
 mod fts_test;
 mod gv2_06_hash_array_cast_test;
 mod gv5_45_bytea_numeric_pow_test;
+mod gv_w0c_regression_test;
 mod ir_test;
 mod issue07e_listmonk_expr;
 mod issue07f2_expr_kernel;

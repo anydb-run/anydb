@@ -26,9 +26,11 @@ pub(in crate::array) fn write_fixed_elem_text(ty: SqlType, raw: &[u8], out: &mut
     };
   }
   match ty {
-    SqlType::Bool => {
-      out.push(if raw.first() == Some(&0) { b'f' } else { b't' });
-    }
+    SqlType::Bool => match raw {
+      [0] => out.push(b'f'),
+      [1] => out.push(b't'),
+      _ => return false,
+    },
     SqlType::Int1 => match read_le!(1, i8::from_le_bytes) {
       Some(value) => push_int!(value),
       None => return false,

@@ -376,6 +376,12 @@ fn encode_extended_numeric_ord(rest: &[u8], out: &mut Vec<u8>) -> RelResult<()> 
     let &byte = rest
       .get(used)
       .ok_or_else(|| RelErr::TypeMismatch(Box::from("invalid decimal varint")))?;
+    if used > 0 && byte == 0 {
+      return Err(RelErr::TypeMismatch(Box::from("overlong decimal varint")));
+    }
+    if shift == 63 && byte > 1 {
+      return Err(RelErr::TypeMismatch(Box::from("decimal varint overflow")));
+    }
     used += 1;
     len |= u64::from(byte & 0x7F) << shift;
     if byte & 0x80 == 0 {

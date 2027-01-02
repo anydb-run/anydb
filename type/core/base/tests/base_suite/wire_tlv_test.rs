@@ -18,7 +18,7 @@ fn envelope_round_trips_version_flags_and_core() {
   let raw = build(3, 0xA5, 0x0102_0304_0506_0708, 0x1122_3344);
   assert_eq!(raw.len(), ENVELOPE_HEADER_LEN + 12);
   assert_eq!(raw[..2], [3, 0xA5]);
-  assert_eq!(u16::from_be_bytes([raw[2], raw[3]]), 12);
+  assert_eq!(u16::from_le_bytes([raw[2], raw[3]]), 12);
 
   let mut reader = EnvelopeReader::parse(&raw).unwrap();
   assert_eq!(reader.version(), 3);

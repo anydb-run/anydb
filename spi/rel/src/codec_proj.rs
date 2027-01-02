@@ -11,11 +11,11 @@ use crate::{
   codec_wire::{
     EXT_COL_CNT_SENTINEL, FLAG_BIG_IDS, FLAG_BIG_OFF, FLAG_DENSE_IDS, FLAG_HAS_NULL, FLAG_MASK,
     FLAG_SCHEMA_DENSE, ROW_VERSION, ROW_VERSION_MASK, TAG_ARRAY, TAG_BIT, TAG_BOOL, TAG_BYTEA,
-    TAG_DATE, TAG_FLOAT4, TAG_FLOAT8, TAG_INET, TAG_INT1, TAG_INT2, TAG_INT4, TAG_INT8, TAG_INT128,
-    TAG_INTERVAL, TAG_JSONB, TAG_MACADDR, TAG_MACADDR8, TAG_NULL, TAG_NUMERIC, TAG_OID, TAG_TEXT,
-    TAG_TIME, TAG_TIMESTAMP, TAG_TIMETZ, TAG_TSQUERY, TAG_TSVECTOR, TAG_UINT1, TAG_UINT2,
-    TAG_UINT4, TAG_UINT8, TAG_UINT128, TAG_UUID, TAG_VECTOR, append_row_trailer, id_at_le,
-    offset_at_le, verify_row_frame,
+    TAG_DATE, TAG_FLOAT4, TAG_FLOAT8, TAG_HASH16, TAG_HASH32, TAG_INET, TAG_INT1, TAG_INT2,
+    TAG_INT4, TAG_INT8, TAG_INT128, TAG_INTERVAL, TAG_JSONB, TAG_MACADDR, TAG_MACADDR8, TAG_NULL,
+    TAG_NUMERIC, TAG_OID, TAG_TEXT, TAG_TIME, TAG_TIMESTAMP, TAG_TIMETZ, TAG_TSQUERY, TAG_TSVECTOR,
+    TAG_UINT1, TAG_UINT2, TAG_UINT4, TAG_UINT8, TAG_UINT128, TAG_UUID, TAG_VECTOR,
+    append_row_trailer, id_at_le, offset_at_le, verify_row_frame,
   },
 };
 
@@ -305,13 +305,20 @@ where
 fn validate_compact_span(tag: u8, abs_start: usize, slice: &[u8]) -> TypeResult<()> {
   let want = match tag {
     TAG_NULL => 0,
-    TAG_BOOL | TAG_INT1 | TAG_UINT1 => 1,
+    TAG_BOOL => {
+      if !matches!(slice, [0 | 1]) {
+        return Err(TypeErr::InvalidValue("bool must be 0 or 1"));
+      }
+      return Ok(());
+    }
+    TAG_INT1 | TAG_UINT1 => 1,
     TAG_INT2 | TAG_UINT2 => 2,
     TAG_INT4 | TAG_UINT4 | TAG_FLOAT4 | TAG_DATE | TAG_OID => 4,
     TAG_MACADDR => 6,
     TAG_INT8 | TAG_UINT8 | TAG_FLOAT8 | TAG_TIMESTAMP | TAG_TIME | TAG_MACADDR8 => 8,
     TAG_TIMETZ => 12,
-    TAG_INT128 | TAG_UINT128 | TAG_UUID | TAG_INTERVAL => 16,
+    TAG_INT128 | TAG_UINT128 | TAG_UUID | TAG_INTERVAL | TAG_HASH16 => 16,
+    TAG_HASH32 => 32,
     TAG_TEXT | TAG_BYTEA | TAG_JSONB | TAG_NUMERIC | TAG_ARRAY | TAG_BIT | TAG_TSVECTOR
     | TAG_TSQUERY => {
       let _ = u32::try_from(abs_start).map_err(|_| TypeErr::Overflow)?;
@@ -492,9 +499,7 @@ pub(crate) fn project_self_contained_inner(
     cells.iter().map(|c| c.meta),
   );
   for cell in cells {
-    if cell.meta.tag == TAG_BOOL {
-      out.push(u8::from(body[cell.abs_start] != 0));
-    } else if cell.abs_end > cell.abs_start {
+    if cell.abs_end > cell.abs_start {
       out.extend_from_slice(&body[cell.abs_start..cell.abs_end]);
     }
   }

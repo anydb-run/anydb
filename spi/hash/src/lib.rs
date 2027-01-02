@@ -7,7 +7,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod siphash;
+
 use core::{cmp::Ordering, error::Error, fmt, str};
+
+pub use siphash::SipHash24;
 
 /// Error returned when parsing text or converting a byte slice into [`FixedHash`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

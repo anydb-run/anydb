@@ -39,47 +39,71 @@ pub(super) fn to_money(datum: Datum<'_>) -> Result<SqlDecimal> {
 
 /// Parses one PostgreSQL `money` input literal.
 pub(super) fn parse_money_text(raw: &str) -> Result<SqlDecimal> {
+  let invalid = || {
+    Error::InvalidText(Box::new(InvalidTextData {
+      ty: "money",
+      value: String::from(raw.trim()),
+    }))
+  };
   let mut text = raw.trim_ascii();
   let mut negative = false;
+  let mut paren = false;
   if let Some(inner) = text
     .strip_prefix('(')
     .and_then(|rest| rest.strip_suffix(')'))
   {
     negative = true;
+    paren = true;
     text = inner.trim_ascii();
   }
-  let mut digit_text = String::with_capacity(text.len() + 1);
-  let mut seen_digit = false;
+  let mut seen_currency = false;
   let mut seen_sign = false;
-  for ch in text.chars() {
-    match ch {
-      '$' | ',' | '_' | ' ' => {}
-      '-' | '+' if !seen_digit && !seen_sign => {
+  loop {
+    text = text.trim_ascii_start();
+    if !seen_currency && let Some(rest) = text.strip_prefix('$') {
+      seen_currency = true;
+      text = rest;
+      continue;
+    }
+    if !paren && !seen_sign {
+      if let Some(rest) = text.strip_prefix('-') {
         seen_sign = true;
-        if ch == '-' {
-          negative = !negative;
-        }
+        negative = true;
+        text = rest;
+        continue;
       }
-      // A second sign or an interior sign is not a money literal.
-      '-' | '+' => {
-        return Err(Error::InvalidText(Box::new(InvalidTextData {
-          ty: "money",
-          value: String::from(raw.trim()),
-        })));
-      }
-      other => {
-        seen_digit = true;
-        digit_text.push(other);
+      if let Some(rest) = text.strip_prefix('+') {
+        seen_sign = true;
+        text = rest;
+        continue;
       }
     }
+    break;
   }
+  text = text.trim_ascii();
+  let mut digit_text = String::with_capacity(text.len() + 1);
   if negative {
-    digit_text.insert(0, '-');
+    digit_text.push('-');
   }
-  SqlDecimal::from_str(&digit_text).map_err(|_| {
-    Error::InvalidText(Box::new(InvalidTextData {
-      ty: "money",
-      value: String::from(raw.trim()),
-    }))
-  })
+  let mut seen_digit = false;
+  let mut seen_dot = false;
+  let mut last_was_group = false;
+  for ch in text.chars() {
+    if ch.is_ascii_digit() {
+      seen_digit = true;
+      last_was_group = false;
+      digit_text.push(ch);
+    } else if ch == '.' && !seen_dot && !last_was_group {
+      seen_dot = true;
+      digit_text.push('.');
+    } else if (ch == ',' || ch == '_') && seen_digit && !seen_dot && !last_was_group {
+      last_was_group = true;
+    } else {
+      return Err(invalid());
+    }
+  }
+  if !seen_digit || last_was_group {
+    return Err(invalid());
+  }
+  SqlDecimal::from_str(&digit_text).map_err(|_| invalid())
 }

@@ -14,8 +14,8 @@ use uuid::Uuid;
 use super::temporal::interval_cmp_micro;
 use crate::{
   datum::{
-    Datum, OwnedDatum, SqlInterval, decode_inet_bytes, encode_inet_bytes, inet_cmp, timetz_cmp,
-    timetz_utc,
+    Datum, MAX_TZ_OFFSET_SEC, MICRO_PER_DAY, OwnedDatum, SqlInterval, decode_inet_bytes,
+    encode_inet_bytes, inet_cmp, timetz_cmp, timetz_utc,
   },
   error::Error,
   json::{JsonbDoc, JsonbRef},
@@ -147,7 +147,6 @@ pub(super) const fn is_byte_comparable(ty: SqlType) -> bool {
       | SqlType::Varchar
       | SqlType::Bpchar
       | SqlType::Clob
-      | SqlType::Citext
       | SqlType::Hstore
       | SqlType::Json
       | SqlType::Bytea
@@ -228,7 +227,11 @@ pub(super) fn encode_fixed_datum(
 
 pub(super) fn decode_zero_copy_elem<'a>(ty: SqlType, slice: &'a [u8]) -> Option<Datum<'a>> {
   match ty {
-    SqlType::Bool => slice.first().map(|&b| Datum::Bool(b != 0)),
+    SqlType::Bool => match slice {
+      [0] => Some(Datum::Bool(false)),
+      [1] => Some(Datum::Bool(true)),
+      _ => None,
+    },
     SqlType::Int1 => slice.first().map(|&b| Datum::Int1(b as i8)),
     SqlType::Uint1 => slice.first().map(|&b| Datum::Uint1(b)),
     SqlType::Int2 | SqlType::Year => Some(Datum::Int2(i16::from_le_bytes(slice.try_into().ok()?))),
@@ -254,7 +257,12 @@ pub(super) fn decode_zero_copy_elem<'a>(ty: SqlType, slice: &'a [u8]) -> Option<
     SqlType::Float8 | SqlType::BinaryDouble => {
       Some(Datum::Float8(f64::from_le_bytes(slice.try_into().ok()?)))
     }
-    SqlType::Time => Some(Datum::Time(i64::from_le_bytes(slice.try_into().ok()?))),
+    SqlType::Time => {
+      let micro = i64::from_le_bytes(slice.try_into().ok()?);
+      (0..=MICRO_PER_DAY)
+        .contains(&micro)
+        .then_some(Datum::Time(micro))
+    }
     SqlType::Timestamp | SqlType::TimestampTz => {
       let micro = i64::from_le_bytes(slice.try_into().ok()?);
       Timestamp::from_microsecond(micro)
@@ -262,8 +270,7 @@ pub(super) fn decode_zero_copy_elem<'a>(ty: SqlType, slice: &'a [u8]) -> Option<
         .map(Datum::Timestamp)
     }
     SqlType::TimeTz => {
-      let micro = i64::from_le_bytes(slice.get(..8)?.try_into().ok()?);
-      let offset = i32::from_le_bytes(slice.get(8..12)?.try_into().ok()?);
+      let (micro, offset) = decode_time_tz(slice)?;
       Some(Datum::TimeTz(micro, offset))
     }
     SqlType::Int128 => Some(Datum::Int128(CompactI128::new(i128::from_le_bytes(
@@ -321,10 +328,15 @@ pub(super) fn decode_owned_varlen_elem(ty: SqlType, slice: &[u8]) -> Option<Owne
   }
 }
 
-/// Decodes `timetz` bytes into microseconds and the offset east of UTC.
-fn decode_time_tz(raw: &[u8]) -> Option<(i64, i32)> {
+/// Decodes `timetz` bytes into microseconds (`0..=MICRO_PER_DAY`) and east UTC offset (`±15:59:59`).
+pub(super) fn decode_time_tz(raw: &[u8]) -> Option<(i64, i32)> {
   let micro = i64::from_le_bytes(raw.get(..8)?.try_into().ok()?);
   let offset = i32::from_le_bytes(raw.get(8..12)?.try_into().ok()?);
+  if !(0..=MICRO_PER_DAY).contains(&micro)
+    || !(-MAX_TZ_OFFSET_SEC..=MAX_TZ_OFFSET_SEC).contains(&offset)
+  {
+    return None;
+  }
   Some((micro, offset))
 }
 
@@ -374,6 +386,7 @@ pub(super) fn set_key_of_elem(ty: SqlType, item: &OwnedDatum) -> Option<Vec<u8>>
     (SqlType::Bit | SqlType::VarBit, OwnedDatum::Bit(value)) => Some(value.as_bytes().to_vec()),
     (SqlType::TsVector, OwnedDatum::TsVector(value)) => Some(value.as_bytes().to_vec()),
     (SqlType::TsQuery, OwnedDatum::TsQuery(value)) => Some(value.as_bytes().to_vec()),
+    (SqlType::Citext, OwnedDatum::Text(value)) => Some(value.to_lowercase().into_bytes()),
     // Types without a dedicated canonical form (for example `json`, `raw` or
     // `clob`) compare by their stored bytes, so the raw payload is the key.
     (_, OwnedDatum::Text(value)) => Some(value.as_bytes().to_vec()),
@@ -412,7 +425,7 @@ const fn normalize_f64(value: f64) -> f64 {
 pub(super) fn raw_matches_datum(ty: SqlType, raw: &[u8], needle: Datum<'_>) -> Option<bool> {
   let matched = match (ty, needle) {
     (_, Datum::Null) => return Some(false),
-    (SqlType::Bool, Datum::Bool(value)) => raw.first().is_some_and(|byte| (*byte != 0) == value),
+    (SqlType::Bool, Datum::Bool(value)) => matches!(raw, &[0 | 1]) && (raw[0] == 1) == value,
     (SqlType::Int1, Datum::Int1(value)) => raw.first().is_some_and(|byte| *byte as i8 == value),
     (SqlType::Uint1, Datum::Uint1(value)) => raw.first().is_some_and(|byte| *byte == value),
     (SqlType::Int2 | SqlType::Year, Datum::Int2(value)) => read_le(raw)
@@ -477,6 +490,16 @@ pub(super) fn raw_matches_datum(ty: SqlType, raw: &[u8], needle: Datum<'_>) -> O
     (SqlType::Bit | SqlType::VarBit, Datum::Bit(value)) => raw == value.as_bytes(),
     (SqlType::TsVector, Datum::TsVector(value)) => raw == value.as_bytes(),
     (SqlType::TsQuery, Datum::TsQuery(value)) => raw == value.as_bytes(),
+    (SqlType::Citext, Datum::Text(text)) => {
+      let Ok(raw_text) = from_utf8(raw) else {
+        return Some(false);
+      };
+      if raw_text.is_ascii() && text.is_ascii() {
+        raw_text.eq_ignore_ascii_case(text)
+      } else {
+        raw_text.to_lowercase() == text.to_lowercase()
+      }
+    }
     _ if is_bytea_like_elem(ty) => match needle {
       Datum::Bytea(bytes) => raw == bytes,
       _ => return None,
@@ -664,6 +687,14 @@ pub(super) fn cmp_elem_slice(ty: SqlType, l: &[u8], r: &[u8]) -> Ordering {
     | SqlType::Hash32
     | SqlType::TsVector
     | SqlType::TsQuery => l.cmp(r),
+    SqlType::Citext => match (from_utf8(l), from_utf8(r)) {
+      (Ok(ls), Ok(rs)) if ls.is_ascii() && rs.is_ascii() => ls
+        .bytes()
+        .map(|b| b.to_ascii_lowercase())
+        .cmp(rs.bytes().map(|b| b.to_ascii_lowercase())),
+      (Ok(ls), Ok(rs)) => ls.to_lowercase().cmp(&rs.to_lowercase()),
+      _ => l.cmp(r),
+    },
     _ => l.cmp(r),
   }
 }

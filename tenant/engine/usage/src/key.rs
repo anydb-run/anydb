@@ -6,14 +6,13 @@
 
 use anydb_base::KeyRange;
 use anydb_rel_sys::{
-  TENANT_SCHEMA, TenantRow, TenantRowKey, USAGE_DELTA_SCHEMA, USAGE_META_DELTA_SCHEMA,
-  USAGE_PUB_SCHEMA, USAGE_ROLLUP_SCHEMA, UsageDeltaRow, UsageDeltaRowKey, UsageMetaDeltaRow,
+  TenantRow, TenantRowKey, UsageDeltaRow, UsageDeltaRowKey, UsageMetaDeltaRow,
   UsageMetaDeltaRowKey, UsagePubRow, UsagePubRowKey, UsageRollupRow, UsageRollupRowKey,
 };
 use anydb_spi_rel::{
-  RelKey, RelRow, RowBuilder, RowKeyAad, SpiRowCodec, TableSchema, colocated_row_prefix_clamped,
-  colocated_tenant_row_range, decode_colocated_tenant_key, non_colocated_row_prefix,
-  non_colocated_row_range, rel_colocated_domain_range, static_row_aad_key,
+  RelKey, RelRow, RowBuilder, RowKeyAad, SpiRowCodec, TableSchema, colocated_tenant_row_prefix,
+  colocated_tenant_row_range, decode_colocated_tenant_key, non_colocated_row_range,
+  rel_colocated_domain_range, static_row_aad_key,
 };
 use anydb_spi_type::{KeyBuf, KeyspaceId, RowScratch, TableId};
 use jiff::{Timestamp, civil::date, tz::TimeZone};
@@ -71,21 +70,16 @@ pub(crate) fn decode_rel_row<R: RelRow>(kv_key: &[u8], raw: &[u8]) -> Result<R> 
   R::decode(&decoded).map_err(|_| Error::CorruptValue)
 }
 
-fn static_row_key<K: RelKey>(schema: &'static TableSchema, key: &K) -> KeyBuf {
-  let shard = key.shard_key();
+fn static_tenant_row_key<K: RelKey>(table: TableId, tenant_id: u64, key: &K) -> KeyBuf {
   let handle = key.to_handle();
-  let mut buf = if schema.shard_by.is_empty() {
-    non_colocated_row_prefix(schema.table_id)
-  } else {
-    colocated_row_prefix_clamped(shard.as_slice(), schema.table_id)
-  };
+  let mut buf = colocated_tenant_row_prefix(tenant_id, table);
   buf.extend_from_slice(handle.as_slice());
   KeyBuf::from(buf)
 }
 
 /// Builds the R03 `tenant` (`1`) KV row key for one tenant identifier.
 pub(crate) fn tenant_row_key(tenant_id: u64) -> KeyBuf {
-  static_row_key(&TENANT_SCHEMA, &TenantRowKey { tenant_id })
+  static_tenant_row_key(TenantRow::TABLE, tenant_id, &TenantRowKey { tenant_id })
 }
 
 /// Decodes a `TenantRow` from KV row bytes bound to `kv_key`.
@@ -130,8 +124,9 @@ pub(crate) fn usage_writer_key(
   hour_ts: u64,
   writer_epoch: u64,
 ) -> KeyBuf {
-  static_row_key(
-    &USAGE_DELTA_SCHEMA,
+  static_tenant_row_key(
+    UsageDeltaRow::TABLE,
+    tenant_id,
     &UsageDeltaRowKey {
       writer_epoch,
       tenant_id,
@@ -152,8 +147,9 @@ pub fn usage_meta_delta_key(
   boot_epoch: u64,
   hour_ts: u64,
 ) -> KeyBuf {
-  static_row_key(
-    &USAGE_META_DELTA_SCHEMA,
+  static_tenant_row_key(
+    UsageMetaDeltaRow::TABLE,
+    tenant_id,
     &UsageMetaDeltaRowKey {
       tenant_id,
       resource_id,
@@ -174,8 +170,9 @@ pub fn usage_rollup_key(
   granularity: u8,
   period_ts: u64,
 ) -> KeyBuf {
-  static_row_key(
-    &USAGE_ROLLUP_SCHEMA,
+  static_tenant_row_key(
+    UsageRollupRow::TABLE,
+    tenant_id,
     &UsageRollupRowKey {
       tenant_id,
       subject_kind,
@@ -196,8 +193,9 @@ pub fn usage_pub_key(
   subject_kind: u8,
   subject_id: u64,
 ) -> KeyBuf {
-  static_row_key(
-    &USAGE_PUB_SCHEMA,
+  static_tenant_row_key(
+    UsagePubRow::TABLE,
+    tenant_id,
     &UsagePubRowKey {
       tenant_id,
       period_ts,

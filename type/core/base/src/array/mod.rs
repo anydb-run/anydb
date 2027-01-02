@@ -19,6 +19,7 @@ mod parse;
 mod reader;
 mod temporal;
 mod text;
+mod validate;
 
 use core::{cmp::Ordering, fmt, str::from_utf8};
 

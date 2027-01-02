@@ -17,6 +17,9 @@ use crate::{
   text::{self, datum_to_text},
 };
 
+/// Maximum elements materialized by scalar target-list `generate_series`.
+const MAX_GENERATE_SERIES_LEN: usize = 1_000_000;
+
 /// Dispatches one array built-in.
 pub(crate) fn call<'a>(
   id: FuncId,
@@ -45,28 +48,22 @@ pub(crate) fn call<'a>(
           "generate_series step size cannot equal zero",
         ));
       }
-      let mut item_li = Vec::new();
-      let mut value = start;
-      if step > 0 {
-        while value <= stop {
-          item_li.push(value);
-          let Some(next) = value.checked_add(step) else {
-            break;
-          };
-          value = next;
-        }
+      let count = if (step > 0 && start > stop) || (step < 0 && start < stop) {
+        0
       } else {
-        while value >= stop {
-          item_li.push(value);
-          let Some(next) = value.checked_add(step) else {
-            break;
-          };
-          value = next;
-        }
-      }
-      let mut builder = SqlArrayBuilder::with_capacity(SqlType::Int4, item_li.len(), false, 0)?;
-      for value in item_li {
-        builder.push_datum(Datum::Int4(value))?;
+        let span = (i128::from(stop) - i128::from(start)).abs();
+        let count_i128 = span / i128::from(step).abs() + 1;
+        usize::try_from(count_i128)
+          .ok()
+          .filter(|&n| n <= MAX_GENERATE_SERIES_LEN)
+          .ok_or(Error::NumericOutOfRange("generate_series"))?
+      };
+      let mut builder = SqlArrayBuilder::with_capacity(SqlType::Int4, count, false, 0)?;
+      let step_i128 = i128::from(step);
+      let mut value = i128::from(start);
+      for _ in 0..count {
+        builder.push_datum(Datum::Int4(value as i32))?;
+        value += step_i128;
       }
       let built = builder
         .finish()

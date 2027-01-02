@@ -461,7 +461,12 @@ pub(crate) fn push_decoded_span<'a>(
       let [b] = *slice else {
         return Err(TypeErr::Truncated);
       };
-      scratch.push_scalar(col_id, Datum::Bool(b != 0))
+      let val = match b {
+        0 => false,
+        1 => true,
+        _ => return Err(TypeErr::InvalidValue("bool must be 0 or 1")),
+      };
+      scratch.push_scalar(col_id, Datum::Bool(val))
     }
     TAG_INT1 => {
       let [b] = *slice else {

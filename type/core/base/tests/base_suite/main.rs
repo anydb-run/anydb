@@ -1,5 +1,6 @@
 //! Consolidated integration test suite for `anydb_base`.
 
+mod array_codec_strict_test;
 mod array_hardening_test;
 mod array_text_test;
 mod ascii_parse_test;

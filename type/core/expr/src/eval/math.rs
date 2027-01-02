@@ -89,6 +89,16 @@ pub(crate) fn call<'a>(
       }
       let base = as_f64(left)?;
       let exponent = as_f64(right)?;
+      if base == 0.0 && exponent < 0.0 {
+        return Err(Error::NumericInvalid(
+          "zero raised to a negative power is undefined",
+        ));
+      }
+      if base < 0.0 && exponent.is_finite() && exponent.floor() != exponent {
+        return Err(Error::NumericInvalid(
+          "cannot raise a negative number to a non-integer power",
+        ));
+      }
       Ok(Datum::Float8(base.powf(exponent)))
     }
     FuncId::NumericPower => {
@@ -338,7 +348,11 @@ fn trunc<'a>(arg_li: &[Datum<'a>], id: FuncId, ctx: &'a EvalCtx<'a>) -> Result<D
           if factor == 0.0 || !factor.is_finite() {
             return Ok(Datum::Float8(if scale > 0 { value } else { 0.0 }));
           }
-          Ok(Datum::Float8((value * factor).trunc() / factor))
+          let scaled = value * factor;
+          if !scaled.is_finite() && value.is_finite() {
+            return Ok(Datum::Float8(value));
+          }
+          Ok(Datum::Float8(scaled.trunc() / factor))
         }
         None => Ok(Datum::Float8(value.trunc())),
       }
@@ -351,7 +365,6 @@ fn trunc<'a>(arg_li: &[Datum<'a>], id: FuncId, ctx: &'a EvalCtx<'a>) -> Result<D
 /// The operation works on the exact canonical text, so an arbitrary-precision
 /// value keeps every integer digit instead of round-tripping through `i128`.
 fn trunc_decimal(value: &SqlDecimal, scale: i64) -> Option<SqlDecimal> {
-  let scale = scale.clamp(-18, 18);
   let text = value.to_string();
   let (negative, body) = match text.strip_prefix('-') {
     Some(rest) => (true, rest),
@@ -361,34 +374,32 @@ fn trunc_decimal(value: &SqlDecimal, scale: i64) -> Option<SqlDecimal> {
     Some((int_part, frac_part)) => (int_part, frac_part),
     None => (body, ""),
   };
-  let mut out = String::with_capacity(text.len() + 1);
-  if negative {
-    out.push('-');
-  }
   if scale >= 0 {
-    let keep = usize::try_from(scale).ok()?;
+    let keep = usize::try_from(scale)
+      .unwrap_or(usize::MAX)
+      .min(frac_part.len());
+    let mut out = String::with_capacity(int_part.len() + keep + 2);
+    if negative {
+      out.push('-');
+    }
     out.push_str(int_part);
     if keep > 0 {
       out.push('.');
-      for index in 0..keep {
-        out.push(
-          frac_part
-            .as_bytes()
-            .get(index)
-            .map_or('0', |digit| *digit as char),
-        );
-      }
+      out.push_str(&frac_part[..keep]);
     }
-  } else {
-    let cut = usize::try_from(-scale).ok()?;
-    if int_part.len() <= cut {
-      out.push('0');
-    } else {
-      out.push_str(&int_part[..int_part.len() - cut]);
-      for _ in 0..cut {
-        out.push('0');
-      }
-    }
+    return out.parse().ok();
+  }
+  let cut = usize::try_from(scale.unsigned_abs()).unwrap_or(usize::MAX);
+  if int_part.len() <= cut {
+    return Some(SqlDecimal::small(0, 0));
+  }
+  let mut out = String::with_capacity(int_part.len() + 1);
+  if negative {
+    out.push('-');
+  }
+  out.push_str(&int_part[..int_part.len() - cut]);
+  for _ in 0..cut {
+    out.push('0');
   }
   out.parse().ok()
 }

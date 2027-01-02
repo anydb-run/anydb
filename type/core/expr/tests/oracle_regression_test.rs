@@ -432,3 +432,133 @@ fn near_honours_large_distances_and_numeric_operands() {
     Err(Error::InvalidArgument("NEAR distance is too large"))
   ));
 }
+
+#[test]
+fn gv7_92_oracle_datetime_strict_parsing() {
+  use anydb_expr::{EvalCtx, ExprIr, eval_row};
+
+  // Negative zero timezone hour applies sign to TZM (`-00:30`, not `+00:30`).
+  assert_eq!(
+    timestamp_text(
+      "2024-01-15 12:00:00 -00:30",
+      "YYYY-MM-DD HH24:MI:SS TZH:TZM"
+    ),
+    "2024-01-15T12:30:00Z"
+  );
+
+  // Trailing unconsumed non-whitespace characters are rejected.
+  assert!(matches!(
+    eval_args(
+      FuncId::OracleToTimestamp,
+      &[
+        ExprNode::Text("2024-01-15 extra"),
+        ExprNode::Text("YYYY-MM-DD"),
+      ],
+    ),
+    Err(Error::InvalidText(_))
+  ));
+
+  // `DDD` enforces calendar year length (`1..=365/366`).
+  for (date_str, ok) in [
+    ("2024-366", true),
+    ("2023-366", false),
+    ("2024-999", false),
+    ("2024-000", false),
+  ] {
+    let res = eval_args(
+      FuncId::OracleToDate,
+      &[ExprNode::Text(date_str), ExprNode::Text("YYYY-DDD")],
+    );
+    assert_eq!(res.is_ok(), ok, "DDD check for {date_str}");
+  }
+
+  // `Q`, `WW`, `IW`, and `J` validate ranges and reject missing or bad fields.
+  for (input, fmt) in [
+    ("2024-0", "YYYY-Q"),
+    ("2024-5", "YYYY-Q"),
+    ("2024-00", "YYYY-WW"),
+    ("2024-54", "YYYY-IW"),
+    ("2024-0", "YYYY-J"),
+    ("2024-", "YYYY-Q"),
+  ] {
+    assert!(
+      matches!(
+        eval_args(
+          FuncId::OracleToDate,
+          &[ExprNode::Text(input), ExprNode::Text(fmt)]
+        ),
+        Err(Error::InvalidText(_))
+      ),
+      "expected error for {input} with {fmt}"
+    );
+  }
+
+  // `RR` resolves relative to the statement timestamp's century, not hardcoded 2000.
+  let ts_1995: jiff::Timestamp = "1995-06-15T00:00:00Z".parse().expect("ts");
+  let node_li = [
+    ExprNode::Text("10-01-01"),
+    ExprNode::Text("RR-MM-DD"),
+    ExprNode::FuncCall {
+      id: FuncId::OracleToTimestamp,
+      arg_li: 0..2,
+    },
+  ];
+  let arg_li = [ExprId(0), ExprId(1)];
+  let ir = ExprIr::new(&node_li, &arg_li);
+  let ctx = EvalCtx::new(&[], &[]).with_now_opt(Some(ts_1995.as_microsecond()));
+  let out = eval_row(&ir, ExprId(2), &ctx)
+    .expect("1995 RR")
+    .into_owned();
+  let OwnedDatum::Timestamp(parsed) = out else {
+    panic!("expected timestamp");
+  };
+  assert_eq!(parsed.to_string(), "2010-01-01T00:00:00Z");
+}
+
+#[test]
+fn gv7_93_oracle_to_number_rejects_undeclared_or_stacked_signs() {
+  for (src, fmt) in [
+    ("<-+123->", "999"),
+    ("<-+123->", "999PR"),
+    ("<123>", "999"),
+    ("123-", "999"),
+    ("--123", "999"),
+    ("$1$2$3", "$999"),
+    ("$123", "999"),
+  ] {
+    assert!(
+      matches!(
+        eval_args(
+          FuncId::OracleToNumber,
+          &[ExprNode::Text(src), ExprNode::Text(fmt)]
+        ),
+        Err(Error::InvalidText(_))
+      ),
+      "expected error for {src} with {fmt}"
+    );
+  }
+
+  let pr = eval_args(
+    FuncId::OracleToNumber,
+    &[ExprNode::Text("<123>"), ExprNode::Text("999PR")],
+  )
+  .expect("999PR");
+  assert_eq!(pr.as_datum().as_numeric().expect("num").to_string(), "-123");
+
+  let mi = eval_args(
+    FuncId::OracleToNumber,
+    &[ExprNode::Text("123-"), ExprNode::Text("999MI")],
+  )
+  .expect("999MI");
+  assert_eq!(mi.as_datum().as_numeric().expect("num").to_string(), "-123");
+
+  let cur = eval_args(
+    FuncId::OracleToNumber,
+    &[ExprNode::Text("-$1,234.50"), ExprNode::Text("$9,999.99")],
+  )
+  .expect("$9,999.99");
+  assert_eq!(
+    cur.as_datum().as_numeric().expect("num").to_string(),
+    "-1234.50"
+  );
+}

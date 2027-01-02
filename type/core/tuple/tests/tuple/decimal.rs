@@ -160,9 +160,17 @@ fn numeric_key_into_reuses_a_stack_buffer() -> TestResult {
   let mut key = KeyBuf::new();
   for text in text_li {
     let value: SqlDecimal = text.parse().unwrap();
+    key.clear();
     encode_numeric_key_into(&value, &mut key)?;
     assert_eq!(key.as_slice(), numeric_key(&value).as_slice(), "{text}");
   }
+
+  // `encode_numeric_key_into` must preserve any existing prefix bytes for composite keys.
+  let mut composite = KeyBuf::from_slice(&[0xAA, 0xBB]);
+  let num: SqlDecimal = "-12.5".parse().unwrap();
+  encode_numeric_key_into(&num, &mut composite)?;
+  assert_eq!(&composite.as_slice()[..2], &[0xAA, 0xBB]);
+  assert_eq!(&composite.as_slice()[2..], numeric_key(&num).as_slice());
   Ok(())
 }
 

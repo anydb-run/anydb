@@ -46,9 +46,9 @@ pub(crate) fn write_datum_payload(
       Ok(JsonbTag::String)
     }
     Datum::Jsonb(view) => write_embedded_jsonb(view.0, out, depth).map_err(Error::from),
-    Datum::Float4(value) => Ok(push_f32(value, out)),
-    Datum::Float8(value) => Ok(push_f64(value, out)),
-    Datum::Numeric(value) => Ok(push_numeric(value, out)),
+    Datum::Float4(value) => push_f32(value, out),
+    Datum::Float8(value) => push_f64(value, out),
+    Datum::Numeric(value) => push_numeric(value, out),
     Datum::Vector(value_li) => {
       write_array_with(value_li.len(), out, depth, |idx, buf, child_depth| {
         let value = value_li.get(idx).copied().unwrap_or(0.0);
@@ -152,34 +152,21 @@ push_wide!(push_u64: u64, push_i128: i128, push_u128: u128);
 
 macro_rules! push_float {
   ($($name:ident: $ty:ty),*) => {
-    $(fn $name(value: $ty, out: &mut Vec<u8>) -> JsonbTag {
-      if value.is_finite() {
-        out.extend_from_slice(ZmijBuffer::new().format_finite(value).as_bytes());
-        JsonbTag::Number
-      } else {
-        let text = if value.is_nan() {
-          "NaN"
-        } else if value.is_sign_negative() {
-          "-Infinity"
-        } else {
-          "Infinity"
-        };
-        out.extend_from_slice(text.as_bytes());
-        JsonbTag::String
+    $(fn $name(value: $ty, out: &mut Vec<u8>) -> Result<JsonbTag, Error> {
+      if !value.is_finite() {
+        return Err(Error::NumericNotFinite);
       }
+      out.extend_from_slice(ZmijBuffer::new().format_finite(value).as_bytes());
+      Ok(JsonbTag::Number)
     })*
   };
 }
 push_float!(push_f32: f32, push_f64: f64);
 
-fn push_numeric(value: &SqlDecimal, out: &mut Vec<u8>) -> JsonbTag {
-  match value {
-    SqlDecimal::NaN => push_str(b"NaN", out),
-    SqlDecimal::Infinity => push_str(b"Infinity", out),
-    SqlDecimal::NegInfinity => push_str(b"-Infinity", out),
-    _ => {
-      value.write_text_bytes(out);
-      JsonbTag::Number
-    }
+fn push_numeric(value: &SqlDecimal, out: &mut Vec<u8>) -> Result<JsonbTag, Error> {
+  if !value.is_finite() {
+    return Err(Error::NumericNotFinite);
   }
+  value.write_text_bytes(out);
+  Ok(JsonbTag::Number)
 }

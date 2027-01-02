@@ -23,7 +23,7 @@ const KEY_INFINITY: u8 = 0x04;
 /// Rank byte for `NaN`.
 const KEY_NAN: u8 = 0x05;
 
-/// Order-preserving key bytes for PostgreSQL `numeric`.
+/// Order-preserving key bytes for PostgreSQL `numeric`, appended to `out`.
 ///
 /// The key starts with a rank byte (`-Infinity < negative < zero < positive <
 /// Infinity < NaN`), then an adjusted exponent and the normalized significant
@@ -32,23 +32,19 @@ const KEY_NAN: u8 = 0x05;
 pub fn encode_numeric_key_into<B: TupleBuf>(value: &SqlDecimal, out: &mut B) -> Result<()> {
   let (coef, scale) = match value {
     SqlDecimal::NaN => {
-      out.clear();
       out.push(KEY_NAN);
       return Ok(());
     }
     SqlDecimal::Infinity => {
-      out.clear();
       out.push(KEY_INFINITY);
       return Ok(());
     }
     SqlDecimal::NegInfinity => {
-      out.clear();
       out.push(KEY_NEG_INFINITY);
       return Ok(());
     }
     // Zero and negative zero share the positive zero rank.
     _ if value.is_zero() => {
-      out.clear();
       out.push(KEY_ZERO);
       return Ok(());
     }
@@ -67,7 +63,6 @@ pub fn encode_numeric_key_into<B: TupleBuf>(value: &SqlDecimal, out: &mut B) -> 
       let exponent = digit_cnt
         .checked_sub(exp)
         .ok_or(Error::NumericKeyExponent)?;
-      out.clear();
       out.reserve(10 + digit_str.len());
       out.push(if negative { KEY_NEGATIVE } else { KEY_POSITIVE });
       let body_start = out.as_mut_slice().len();
@@ -102,7 +97,6 @@ pub fn encode_numeric_key_into<B: TupleBuf>(value: &SqlDecimal, out: &mut B) -> 
     end -= 1;
   }
   let negative = coef < 0;
-  out.clear();
   out.reserve(1 + 8 + I128_DIGIT_LEN + 1);
   out.push(if negative { KEY_NEGATIVE } else { KEY_POSITIVE });
   let body_start = out.as_mut_slice().len();

@@ -191,31 +191,27 @@ fn jsonb_datum_and_mutation_edge_case() {
   );
   assert_eq!(text_out, b"\\xdeadbeef");
 
-  // Special floats and numerics emit JSON strings without failing sonic_rs.
-  assert_eq!(
-    jsonb_from_datum(Datum::Float8(f64::NAN))
-      .unwrap()
-      .to_json_string(),
-    r#""NaN""#
-  );
-  assert_eq!(
-    jsonb_from_datum(Datum::Float4(f32::INFINITY))
-      .unwrap()
-      .to_json_string(),
-    r#""Infinity""#
-  );
-  assert_eq!(
-    jsonb_from_datum(Datum::Float8(f64::NEG_INFINITY))
-      .unwrap()
-      .to_json_string(),
-    r#""-Infinity""#
-  );
-  assert_eq!(
-    jsonb_from_datum(Datum::Numeric(&SqlDecimal::NaN))
-      .unwrap()
-      .to_json_string(),
-    r#""NaN""#
-  );
+  // Non-finite floats and numerics are rejected instead of colliding with JSON text.
+  assert!(matches!(
+    jsonb_from_datum(Datum::Float8(f64::NAN)),
+    Err(anydb_base::Error::NumericNotFinite)
+  ));
+  assert!(matches!(
+    jsonb_from_datum(Datum::Float4(f32::INFINITY)),
+    Err(anydb_base::Error::NumericNotFinite)
+  ));
+  assert!(matches!(
+    jsonb_from_datum(Datum::Float8(f64::NEG_INFINITY)),
+    Err(anydb_base::Error::NumericNotFinite)
+  ));
+  assert!(matches!(
+    jsonb_from_datum(Datum::Numeric(&SqlDecimal::NaN)),
+    Err(anydb_base::Error::NumericNotFinite)
+  ));
+  assert!(matches!(
+    jsonb_from_datum(Datum::Numeric(&SqlDecimal::Infinity)),
+    Err(anydb_base::Error::NumericNotFinite)
+  ));
 
   // UTF-8 non-ASCII strings must not get mojibake-encoded.
   let utf8_doc = jsonb_from_datum(Datum::Text("你好é")).unwrap();

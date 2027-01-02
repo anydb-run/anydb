@@ -581,3 +581,27 @@ fn plan_spans_bounds_and_slice_helpers() {
   );
   assert_eq!(timetz_cmp(3_600_000_000, 3_600, 0, 0), Ordering::Less);
 }
+
+#[test]
+fn row_checksum_trailer_matches_aad_and_rejects_tampering() {
+  use anydb_spi_type::{
+    KeyspaceId, ROW_CHECKSUM_TRAILER_LEN, RowChecksumErr, RowKeyAad, verify_row_checksum_trailer,
+    write_row_checksum_trailer,
+  };
+
+  let mut frame = vec![0x11, 0x22, 0x33, 0x44];
+  let trailer_pos = frame.len();
+  frame.resize(trailer_pos + ROW_CHECKSUM_TRAILER_LEN, 0);
+  let aad = RowKeyAad::new(KeyspaceId::DEFAULT, b"row-key-1");
+  write_row_checksum_trailer(&mut frame, trailer_pos, 42, aad).expect("write trailer");
+  assert_eq!(
+    verify_row_checksum_trailer(&frame, trailer_pos, aad),
+    Ok(42)
+  );
+
+  let wrong_aad = RowKeyAad::new(KeyspaceId::DEFAULT, b"row-key-2");
+  assert!(matches!(
+    verify_row_checksum_trailer(&frame, trailer_pos, wrong_aad),
+    Err(RowChecksumErr::Mismatch { .. })
+  ));
+}

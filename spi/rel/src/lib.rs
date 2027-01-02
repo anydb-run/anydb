@@ -36,11 +36,11 @@ pub use codec_wire::ROW_VERSION;
 pub use error::{RelErr, RelResult};
 pub use key::{
   COLOCATED_TAG, DecodedKey, FTS_TAG, INDEX_TAG, KeyRangePair, ROW_TAG, RowKeyMatch, TABLE_TAG,
-  colocated_row_prefix, colocated_row_prefix_clamped, colocated_table_prefix, colocated_tag_key,
-  colocated_tenant_domain_range, colocated_tenant_id_of_key, colocated_tenant_row_prefix,
-  colocated_tenant_row_range, colocated_tenant_shard_prefix, colocated_tenant_table_prefix,
-  colocated_tenant_tag_key, decode_colocated_tenant_key, decode_kv_key, discover_colocated_tenants,
-  fts_key, fts_token_prefix, index_prefix, index_range_bounds, mail_cycle_fence_key, match_row_key,
+  colocated_row_prefix, colocated_table_prefix, colocated_tag_key, colocated_tenant_domain_range,
+  colocated_tenant_id_of_key, colocated_tenant_row_prefix, colocated_tenant_row_range,
+  colocated_tenant_shard_prefix, colocated_tenant_table_prefix, colocated_tenant_tag_key,
+  decode_colocated_tenant_key, decode_kv_key, discover_colocated_tenants, fts_key,
+  fts_token_prefix, index_prefix, index_range_bounds, mail_cycle_fence_key, match_row_key,
   next_colocated_tenant_cursor, next_shard_prefix, non_colocated_row_prefix,
   non_colocated_row_range, non_colocated_table_prefix, non_unique_index_key, non_unique_key_prefix,
   prefix_upper, rel_colocated_domain_range, rel_table_range, row_key, row_prefix, shard_prefix_of,

@@ -27,6 +27,10 @@ use crate::error::{Error, Result};
 
 /// Bytes reserved by one fresh byte chunk.
 const BYTE_CHUNK: usize = 4096;
+/// Floats reserved by one fresh vector chunk.
+const VECTOR_CHUNK: usize = 256;
+/// Decimals reserved by one fresh numeric chunk.
+const NUMERIC_CHUNK: usize = 64;
 
 /// One fixed-size bump chunk.
 ///
@@ -41,7 +45,7 @@ struct Chunk<T> {
 impl<T> Chunk<T> {
   /// Allocates one chunk with room for `cap` items.
   fn new(cap: usize) -> Self {
-    let boxed: Box<[MaybeUninit<T>]> = (0..cap).map(|_| MaybeUninit::uninit()).collect();
+    let boxed: Box<[MaybeUninit<T>]> = Box::new_uninit_slice(cap);
     let ptr = NonNull::from(Box::leak(boxed)).cast::<MaybeUninit<T>>();
     Self { ptr, cap, used: 0 }
   }
@@ -116,28 +120,36 @@ impl<T> Drop for Chunk<T> {
 struct Bump<T> {
   chunk_li: Vec<Chunk<T>>,
   current: usize,
-}
-
-impl<T> Default for Bump<T> {
-  fn default() -> Self {
-    Self {
-      chunk_li: Vec::new(),
-      current: 0,
-    }
-  }
+  min_chunk: usize,
 }
 
 impl<T> Bump<T> {
+  const fn with_min_chunk(min_chunk: usize) -> Self {
+    Self {
+      chunk_li: Vec::new(),
+      current: 0,
+      min_chunk,
+    }
+  }
+
   /// Copies `src` into an append-only chunk and returns its stable pointer and length.
   fn alloc_slice(&mut self, src: &[T]) -> (*const T, usize)
   where
     T: Copy,
   {
     let len = src.len();
+    if len > self.min_chunk {
+      let mut standalone = Chunk::new(len);
+      let span = standalone.push_slice(src);
+      self.chunk_li.push(standalone);
+      if let Some(pair) = span {
+        return pair;
+      }
+    }
     let mut index = self.current;
     loop {
       if index >= self.chunk_li.len() {
-        self.chunk_li.push(Chunk::new(len));
+        self.chunk_li.push(Chunk::new(len.max(self.min_chunk)));
       }
       if let Some(span) = self.chunk_li[index].push_slice(src) {
         self.current = index;
@@ -152,7 +164,7 @@ impl<T> Bump<T> {
     let mut index = self.current;
     loop {
       if index >= self.chunk_li.len() {
-        self.chunk_li.push(Chunk::new(1));
+        self.chunk_li.push(Chunk::new(self.min_chunk.max(1)));
       }
       match self.chunk_li[index].push_one(value) {
         Ok(ptr) => {
@@ -177,7 +189,6 @@ fn adopt_vec<T>(store: &mut Vec<Vec<T>>, vec: Vec<T>) -> (*const T, usize) {
 }
 
 /// Growable storage shared by every allocator of one [`Scratch`].
-#[derive(Default)]
 struct Arena {
   bytes: Bump<u8>,
   vectors: Bump<f32>,
@@ -185,6 +196,19 @@ struct Arena {
   text_own_li: Vec<String>,
   raw_own_li: Vec<Vec<u8>>,
   vector_owned_li: Vec<Vec<f32>>,
+}
+
+impl Default for Arena {
+  fn default() -> Self {
+    Self {
+      bytes: Bump::with_min_chunk(BYTE_CHUNK),
+      vectors: Bump::with_min_chunk(VECTOR_CHUNK),
+      numerics: Bump::with_min_chunk(NUMERIC_CHUNK),
+      text_own_li: Vec::new(),
+      raw_own_li: Vec::new(),
+      vector_owned_li: Vec::new(),
+    }
+  }
 }
 
 /// Owns every allocated result of one evaluation.

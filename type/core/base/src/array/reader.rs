@@ -15,12 +15,9 @@ use super::{
     raw_matches_datum, set_key_of_elem,
   },
   text::{try_write_pg_text, write_pg_text},
+  validate::{validate_fixed_elems, validate_varlen_elems},
 };
-use crate::{
-  datum::{Datum, OwnedDatum},
-  error::Error,
-  json::JsonbRef,
-};
+use crate::datum::{Datum, OwnedDatum};
 
 /// Zero-copy reader over a flat packed PostgreSQL array buffer.
 #[derive(Debug, Clone, Copy)]
@@ -79,12 +76,19 @@ impl<'a> SqlArrayRef<'a> {
     }
 
     let bitmap_start = cursor;
-    if (flag & FLAG_HAS_NULL) != 0 {
+    let has_null = (flag & FLAG_HAS_NULL) != 0;
+    if has_null {
       let bitmap_byte_len = elem_cnt.div_ceil(8);
-      cursor = cursor.checked_add(bitmap_byte_len)?;
-      if raw.len() < cursor {
+      let bitmap_end = cursor.checked_add(bitmap_byte_len)?;
+      if raw.len() < bitmap_end {
         return None;
       }
+      // Unused padding bits in the final bitmap byte must be zero.
+      let rem_bits = elem_cnt & 7;
+      if rem_bits != 0 && (raw[bitmap_end - 1] >> rem_bits) != 0 {
+        return None;
+      }
+      cursor = bitmap_end;
     }
 
     if (flag & FLAG_FIXED) != 0 {
@@ -96,6 +100,17 @@ impl<'a> SqlArrayRef<'a> {
       let payload_byte_len = elem_cnt.checked_mul(elem_width)?;
       let end = cursor.checked_add(payload_byte_len)?;
       if raw.len() != end {
+        return None;
+      }
+      if !validate_fixed_elems(
+        raw,
+        ty,
+        has_null,
+        bitmap_start,
+        cursor,
+        elem_width,
+        elem_cnt,
+      ) {
         return None;
       }
     } else {
@@ -133,18 +148,15 @@ impl<'a> SqlArrayRef<'a> {
       if usize::try_from(prev).ok()? != blob_len {
         return None;
       }
-      // Validate every non-null JSONB element once at the entry boundary so
-      // later zero-copy decoding and comparison can trust the element bytes.
-      if ty == SqlType::Jsonb
-        && !validate_jsonb_elem(
-          raw,
-          (flag & FLAG_HAS_NULL) != 0,
-          bitmap_start,
-          offset_start,
-          blob_start,
-          elem_cnt,
-        )
-      {
+      if !validate_varlen_elems(
+        raw,
+        ty,
+        has_null,
+        bitmap_start,
+        offset_start,
+        blob_start,
+        elem_cnt,
+      ) {
         return None;
       }
     }
@@ -648,52 +660,7 @@ impl<'a> SqlArrayRef<'a> {
   }
 }
 
-/// Validates every non-null `jsonb` element of a varlen array buffer.
-///
-/// Runs once inside [`SqlArrayRef::from_bytes`]; a validated array therefore
-/// guarantees that no element can later panic a zero-copy reader.
-fn validate_jsonb_elem(
-  raw: &[u8],
-  has_null: bool,
-  bitmap_start: usize,
-  offset_start: usize,
-  blob_start: usize,
-  elem_cnt: usize,
-) -> bool {
-  for idx in 0..elem_cnt {
-    if has_null {
-      let Some(byte) = raw.get(bitmap_start + (idx >> 3)) else {
-        return false;
-      };
-      if (byte >> (idx & 7)) & 1 == 0 {
-        continue;
-      }
-    }
-    let pos = offset_start + idx * 4;
-    let (Some(start), Some(end)) = (read_u32(raw, pos), read_u32(raw, pos + 4)) else {
-      return false;
-    };
-    let (Some(start), Some(end)) = (
-      blob_start.checked_add(start as usize),
-      blob_start.checked_add(end as usize),
-    ) else {
-      return false;
-    };
-    let Some(slice) = raw.get(start..end) else {
-      return false;
-    };
-    if JsonbRef::from_bytes(slice).is_none() {
-      return false;
-    }
-  }
-  true
-}
-
-/// Reads one little-endian `u32` at `pos`.
-#[inline]
-fn read_u32(raw: &[u8], pos: usize) -> Option<u32> {
-  Some(u32::from_le_bytes(raw.get(pos..pos + 4)?.try_into().ok()?))
-}
+use crate::error::Error;
 
 impl PartialEq for SqlArrayRef<'_> {
   fn eq(&self, other: &Self) -> bool {

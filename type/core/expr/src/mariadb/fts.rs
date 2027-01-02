@@ -65,9 +65,6 @@ fn natural_score(query: &str, vector: &TsVector) -> Result<f64> {
   let Some(query) = combine_or(lexeme_li) else {
     return Ok(0.0);
   };
-  if !query.matches(vector) {
-    return Ok(0.0);
-  }
   Ok(f64::from(ts_rank(&query, vector)))
 }
 

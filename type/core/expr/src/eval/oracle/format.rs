@@ -357,17 +357,17 @@ pub(super) fn parse_datetime(source: &str, format: &str, ctx: &EvalCtx<'_>) -> R
     };
     index = next;
     match field {
-      DtField::Year4 => state.year = Some(cursor.read_i16(4)?),
-      DtField::Year3 => state.year = Some(cursor.read_i16(3)?),
+      DtField::Year4 => state.year = Some(ParsedYear::Exact(cursor.read_i16(4)?)),
+      DtField::Year3 => state.year = Some(ParsedYear::Exact(cursor.read_i16(3)?)),
       DtField::Year2 => {
-        // `YY` always resolves inside the current century.
+        // `YY` resolves inside the statement clock's century.
         let raw = cursor.read_i16(2)?;
-        state.year = Some(2000 + raw);
+        state.year = Some(ParsedYear::Century(raw));
       }
       DtField::YearRr => {
-        // `RR` uses the 50-year pivot shared by the two-digit year.
+        // `RR` resolves relative to the statement clock's two-digit year.
         let raw = cursor.read_i16(2)?;
-        state.year = Some(if raw < 50 { 2000 + raw } else { 1900 + raw });
+        state.year = Some(ParsedYear::Rr(raw));
       }
       DtField::Month2 => state.month = Some(cursor.read_i8(2)?),
       DtField::MonAbbr => state.month = Some(cursor.read_month(true)?),
@@ -383,12 +383,20 @@ pub(super) fn parse_datetime(source: &str, format: &str, ctx: &EvalCtx<'_>) -> R
       DtField::Second => state.second = Some(cursor.read_range(2, 59)?),
       DtField::Fraction(digit_max) => state.micro = Some(cursor.read_fraction(digit_max)?),
       DtField::Meridiem(_) => state.pm = Some(cursor.read_meridiem()?),
-      DtField::TzHour => state.tz_hour = Some(cursor.read_tz_hour()?),
-      DtField::TzMin => state.tz_min = Some(cursor.read_tz_min()?),
-      DtField::Quarter | DtField::Week | DtField::IsoWeek | DtField::Julian => {
-        cursor.read_digits(3);
+      DtField::TzHour => {
+        let (negative, hour) = cursor.read_tz_hour()?;
+        state.tz_negative = negative;
+        state.tz_hour = Some(hour);
       }
+      DtField::TzMin => state.tz_min = Some(cursor.read_tz_min()?),
+      DtField::Quarter => cursor.skip_bounds(1, 1, 4)?,
+      DtField::Week | DtField::IsoWeek => cursor.skip_bounds(2, 1, 53)?,
+      DtField::Julian => cursor.skip_bounds(7, 1, 5_373_484)?,
     }
+  }
+  cursor.skip_ws();
+  if cursor.pos < cursor.source.len() {
+    return Err(cursor.invalid());
   }
   // A 12-hour clock reading paired with `AM`/`PM` only accepts `1..=12`.
   if state.pm.is_some() && state.hour.is_some_and(|hour| !(1..=12).contains(&hour)) {
@@ -397,13 +405,21 @@ pub(super) fn parse_datetime(source: &str, format: &str, ctx: &EvalCtx<'_>) -> R
       value: source.to_owned(),
     })));
   }
-  state.build(ctx)
+  state.build(source, ctx)
+}
+
+/// Strategy for resolving a parsed year once the statement clock is known.
+#[derive(Clone, Copy)]
+enum ParsedYear {
+  Exact(i16),
+  Century(i16),
+  Rr(i16),
 }
 
 /// One partially parsed temporal value.
 #[derive(Default)]
 struct ParseState {
-  year: Option<i16>,
+  year: Option<ParsedYear>,
   month: Option<i8>,
   day: Option<i8>,
   doy: Option<i16>,
@@ -412,23 +428,47 @@ struct ParseState {
   second: Option<i8>,
   micro: Option<i32>,
   pm: Option<bool>,
+  tz_negative: bool,
   tz_hour: Option<i32>,
   tz_min: Option<i32>,
 }
 
 impl ParseState {
   /// Builds the timestamp, defaulting missing fields to the statement day.
-  fn build(self, ctx: &EvalCtx<'_>) -> Result<Timestamp> {
+  fn build(self, source: &str, ctx: &EvalCtx<'_>) -> Result<Timestamp> {
     let today = Timestamp::from_microsecond(ctx.now_micro())?
       .to_zoned_datetime(TimeZone::UTC)
       .date();
-    let year = self.year.unwrap_or(today.year());
-    if self.day.is_none()
-      && let Some(doy) = self.doy
-    {
-      let start = Date::new(year, 1, 1)?;
-      let date = shift_day(start, i64::from(doy) - 1)?;
-      return self.finish(date);
+    let cur_year = today.year();
+    let year = match self.year {
+      Some(ParsedYear::Exact(year)) => year,
+      Some(ParsedYear::Century(raw)) => (cur_year - cur_year.rem_euclid(100)) + raw,
+      Some(ParsedYear::Rr(raw)) => {
+        let cur_two = cur_year.rem_euclid(100);
+        let cur_century = cur_year - cur_two;
+        match (cur_two < 50, raw < 50) {
+          (true, true) | (false, false) => cur_century + raw,
+          (true, false) => cur_century - 100 + raw,
+          (false, true) => cur_century + 100 + raw,
+        }
+      }
+      None => cur_year,
+    };
+    if let Some(doy) = self.doy {
+      let y = i32::from(year);
+      let is_leap = y.rem_euclid(4) == 0 && (y.rem_euclid(100) != 0 || y.rem_euclid(400) == 0);
+      let max_doy = if is_leap { 366 } else { 365 };
+      if !(1..=max_doy).contains(&doy) {
+        return Err(Error::InvalidText(Box::new(InvalidTextData {
+          ty: "date",
+          value: source.to_owned(),
+        })));
+      }
+      if self.day.is_none() {
+        let start = Date::new(year, 1, 1)?;
+        let date = shift_day(start, i64::from(doy) - 1)?;
+        return self.finish(date);
+      }
     }
     let month = self.month.unwrap_or(today.month());
     let day = self.day.unwrap_or(1);
@@ -454,17 +494,13 @@ impl ParseState {
       .to_zoned_datetime(TimeZone::UTC)?
       .timestamp()
       .as_microsecond();
-    // The offset converts the parsed wall-clock reading to UTC; the minute
-    // shares the sign of the hour component.
-    let minute = i64::from(self.tz_min.unwrap_or(0))
-      * if self.tz_hour.is_some_and(|hour| hour < 0) {
-        -1
-      } else {
-        1
-      };
-    let offset_micro = (i64::from(self.tz_hour.unwrap_or(0)) * 60 + minute)
-      .checked_mul(60_000_000)
-      .ok_or(Error::NumericOutOfRange("timestamp"))?;
+    // The offset converts the parsed wall-clock reading to UTC; `tz_negative`
+    // handles `-00:30` where `tz_hour` is `0`.
+    let sign = if self.tz_negative { -1_i64 } else { 1_i64 };
+    let offset_micro = sign
+      * (i64::from(self.tz_hour.unwrap_or(0)) * 60 + i64::from(self.tz_min.unwrap_or(0)))
+        .checked_mul(60_000_000)
+        .ok_or(Error::NumericOutOfRange("timestamp"))?;
     let micro = midnight
       .checked_add(tod)
       .and_then(|value| value.checked_sub(offset_micro))
@@ -577,6 +613,16 @@ impl<'a> Cursor<'a> {
     Ok(value)
   }
 
+  /// Reads one integer field within `[lower, upper]` and validates its range.
+  fn skip_bounds(&mut self, max: usize, lower: i32, upper: i32) -> Result<()> {
+    let raw = self.read_digits(max).ok_or_else(|| self.invalid())?;
+    let value: i32 = raw.parse().map_err(|_| self.invalid())?;
+    if !(lower..=upper).contains(&value) {
+      return Err(self.invalid());
+    }
+    Ok(())
+  }
+
   /// Reads one hour, enforcing `0..=23` or `1..=12` for a 12-hour clock.
   fn read_hour(&mut self, hour12: bool) -> Result<i8> {
     let value = self.read_i8(2)?;
@@ -672,11 +718,11 @@ impl<'a> Cursor<'a> {
     }
   }
 
-  /// Reads a signed two-digit time-zone hour.
+  /// Reads a signed two-digit time-zone hour alongside its explicit sign.
   ///
   /// `TZH` and `TZM` are parsed separately so a `TZH:TZM` mask consumes the
   /// literal colon instead of letting `TZH` swallow the minutes.
-  fn read_tz_hour(&mut self) -> Result<i32> {
+  fn read_tz_hour(&mut self) -> Result<(bool, i32)> {
     self.skip_ws();
     let negative = match self.source.as_bytes().get(self.pos) {
       Some(b'+') => {
@@ -690,7 +736,7 @@ impl<'a> Cursor<'a> {
       _ => false,
     };
     let hour = i32::from(self.read_range(2, 23)?);
-    Ok(if negative { -hour } else { hour })
+    Ok((negative, hour))
   }
 
   /// Reads the two-digit time-zone minutes that follow `TZH`.

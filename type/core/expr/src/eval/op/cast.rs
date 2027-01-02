@@ -350,25 +350,7 @@ fn cast_to_array<'a>(
       store_array(builder, ctx)
     }
     Datum::Text(raw) => {
-      // A zero-element catalog vector is empty text rather than `{}`.
-      if raw.trim().is_empty() && matches!(elem_ty, SqlType::Int2 | SqlType::Oid) {
-        let builder = SqlArrayBuilder::with_dim_li(storage_ty, &[], &[], false, 0)?;
-        return store_array(builder, ctx);
-      }
-      let parsed = if raw.trim_start().starts_with('{') {
-        parse_array_text(raw)?
-      } else if matches!(elem_ty, SqlType::Int2 | SqlType::Oid) {
-        // `int2vector` and `oidvector` text is space-separated with a zero
-        // lower bound, unlike the `{...}` array literal syntax.
-        let joined = raw.split_ascii_whitespace().collect::<Vec<_>>().join(",");
-        let mut parsed = parse_array_text(&format!("{{{joined}}}"))?;
-        if !parsed.item_li.is_empty() {
-          parsed.lbound_li = vec![0];
-        }
-        parsed
-      } else {
-        parse_array_text(raw)?
-      };
+      let parsed = parse_array_text(raw)?;
       let has_null = parsed.item_li.iter().any(Option::is_none);
       let mut builder =
         SqlArrayBuilder::with_dim_li(storage_ty, &parsed.dim_li, &parsed.lbound_li, has_null, 0)?;

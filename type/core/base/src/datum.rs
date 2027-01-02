@@ -136,6 +136,9 @@ pub const SEC_PER_DAY: i64 = 86_400;
 /// Microseconds in one day.
 pub const MICRO_PER_DAY: i64 = SEC_PER_DAY * MICRO_PER_SEC;
 
+/// Maximum magnitude of a PostgreSQL `timetz` offset in seconds (`±15:59:59`).
+pub(crate) const MAX_TZ_OFFSET_SEC: i32 = 15 * 3_600 + 59 * 60 + 59;
+
 impl SqlInterval {
   /// Comparable microsecond span using PostgreSQL's `interval_cmp` rule:
   /// one month counts as 30 days and one day as 24 hours.
@@ -189,6 +192,12 @@ pub fn write_date(out: &mut impl fmt::Write, epoch_day: i32) -> fmt::Result {
   }
   if epoch_day == i32::MIN {
     return out.write_str("-infinity");
+  }
+  if pg_temporal_wire::PgDate::Finite(epoch_day)
+    .to_pg_day()
+    .is_err()
+  {
+    return Err(fmt::Error);
   }
   let Some((year, month, day_of_month)) = pg_temporal_wire::civil_from_day(i64::from(epoch_day))
   else {

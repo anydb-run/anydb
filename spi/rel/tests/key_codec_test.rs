@@ -8,11 +8,11 @@ use std::error::Error;
 
 use anydb_spi_rel::{
   COLOCATED_TAG, DecodedKey, KeyTag, ROW_TAG, RelErr, TABLE_TAG, colocated_row_prefix,
-  colocated_row_prefix_clamped, colocated_table_prefix, colocated_tag_key,
-  colocated_tenant_domain_range, colocated_tenant_id_of_key, colocated_tenant_row_prefix,
-  colocated_tenant_row_range, colocated_tenant_shard_prefix, colocated_tenant_table_prefix,
-  colocated_tenant_tag_key, decode_colocated_tenant_key, decode_kv_key, fts_token_prefix,
-  match_row_key, next_colocated_tenant_cursor, next_shard_prefix, non_colocated_row_prefix,
+  colocated_table_prefix, colocated_tag_key, colocated_tenant_domain_range,
+  colocated_tenant_id_of_key, colocated_tenant_row_prefix, colocated_tenant_row_range,
+  colocated_tenant_shard_prefix, colocated_tenant_table_prefix, colocated_tenant_tag_key,
+  decode_colocated_tenant_key, decode_kv_key, fts_token_prefix, match_row_key,
+  next_colocated_tenant_cursor, next_shard_prefix, non_colocated_row_prefix,
   non_colocated_row_range, non_colocated_table_prefix, non_unique_index_key, non_unique_key_prefix,
   prefix_upper, row_key, row_prefix, table_prefix, try_encode_spi_key_col,
 };
@@ -290,10 +290,7 @@ fn spi_rel_colocated_tenant_primitives_match_physical_layout() -> TestResult {
   let tenant_row_prefix = colocated_tenant_row_prefix(tenant_id, table);
   assert_eq!(tenant_row_prefix, colocated_row_prefix(&shard, table)?);
   assert_eq!(tenant_row_prefix.last().copied(), Some(ROW_TAG));
-  assert_eq!(
-    colocated_row_prefix_clamped(&shard, table),
-    tenant_row_prefix.clone()
-  );
+  assert!(colocated_row_prefix(&[0xab; 256], table).is_err());
 
   let tag_key = colocated_tenant_tag_key(tenant_id, table, b'o');
   assert_eq!(tag_key, colocated_tag_key(&shard, table, b'o')?);
@@ -317,5 +314,23 @@ fn spi_rel_colocated_tenant_primitives_match_physical_layout() -> TestResult {
   let (plain_start, plain_end) = non_colocated_row_range(table);
   assert_eq!(plain_start, non_colocated_row_prefix(table));
   assert_eq!(plain_end, prefix_upper(&plain_start)?);
+
+  // Overlong or overflowing extended numeric varints must fail cleanly.
+  assert!(matches!(
+    try_encode_spi_key_col(
+      &[Datum::Numeric(DecimalRef::new(&[82, 0x81, 0x00, b'1']))],
+      &mut Vec::new()
+    ),
+    Err(RelErr::TypeMismatch(_))
+  ));
+  assert!(matches!(
+    try_encode_spi_key_col(
+      &[Datum::Numeric(DecimalRef::new(&[
+        82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7F, b'1'
+      ]))],
+      &mut Vec::new()
+    ),
+    Err(RelErr::TypeMismatch(_))
+  ));
   Ok(())
 }

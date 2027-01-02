@@ -190,20 +190,6 @@ pub fn colocated_row_prefix(shard: &[u8], table: TableId) -> RelResult<Vec<u8>> 
   row_prefix(true, shard, table)
 }
 
-/// Builds a colocated row prefix, truncating shards longer than 255 bytes to
-/// the maximum encodable shard length.
-#[must_use]
-pub fn colocated_row_prefix_clamped(shard: &[u8], table: TableId) -> Vec<u8> {
-  let shard_len = shard.len().min(usize::from(u8::MAX));
-  let mut out = Vec::with_capacity(2 + shard_len + 9);
-  out.push(COLOCATED_TAG);
-  out.push(shard_len as u8);
-  out.extend_from_slice(&shard[..shard_len]);
-  out.extend_from_slice(&table.get().to_be_bytes());
-  out.push(ROW_TAG);
-  out
-}
-
 /// Computes the half-open row range `[table_prefix || b'r', prefix_upper)` for
 /// one fixed 8-byte tenant shard.
 #[inline]

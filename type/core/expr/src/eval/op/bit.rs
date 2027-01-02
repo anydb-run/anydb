@@ -71,7 +71,7 @@ pub(super) fn cast_to_bit<'a>(
         Some(width) => width,
         None => minimal_bit_width(number),
       };
-      let (bit_cnt, packed) = int_to_bit_bytes(number, width);
+      let (bit_cnt, packed) = int_to_bit_bytes(number, width).ok_or_else(out_of_range)?;
       encode_and_alloc(bit_cnt, &packed, to, type_name(other), ctx)
     }
   }
@@ -190,18 +190,31 @@ fn minimal_bit_width(value: i64) -> usize {
   }
 }
 
-/// Encodes the low `width` bits of one integer MSB-first.
-fn int_to_bit_bytes(value: i64, width: usize) -> (u64, Vec<u8>) {
-  let raw = value as u128;
-  let width = width.min(128);
-  let mut packed = vec![0_u8; width.div_ceil(8)];
-  for idx in 0..width {
-    let src_bit = width - 1 - idx;
-    if (raw >> src_bit) & 1 == 1 {
-      packed[idx / 8] |= 1_u8 << (7 - (idx % 8));
+/// Maximum bit width supported by integer-to-bit casts (1 MiB payload).
+const MAX_INT_BIT_WIDTH: usize = 8 * 1024 * 1024;
+
+/// Encodes `value` into `width` MSB-first two's-complement bits, sign-extending
+/// when `width > 64`.
+fn int_to_bit_bytes(value: i64, width: usize) -> Option<(u64, Vec<u8>)> {
+  if width > MAX_INT_BIT_WIDTH {
+    return None;
+  }
+  let bit_cnt = u64::try_from(width).ok()?;
+  let byte_len = width.div_ceil(8);
+  let fill = if value < 0 { 0xFF_u8 } else { 0x00_u8 };
+  let mut packed = vec![fill; byte_len];
+  mask_trailing_bits(bit_cnt, &mut packed);
+  let raw = value as u64;
+  for bit_from_lsb in 0..width.min(64) {
+    let idx = width - 1 - bit_from_lsb;
+    let mask = 1_u8 << (7 - (idx % 8));
+    if (raw >> bit_from_lsb) & 1 == 1 {
+      packed[idx / 8] |= mask;
+    } else {
+      packed[idx / 8] &= !mask;
     }
   }
-  (width as u64, packed)
+  Some((bit_cnt, packed))
 }
 
 /// Parses a `bit`/`varbit` value as an unsigned or two's-complement integer.

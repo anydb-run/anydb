@@ -13,34 +13,92 @@ const MAX_SCALE: usize = 18;
 
 /// Strips an Oracle numeric mask from the input text.
 pub(super) fn clean_number(source: &str, format: &str) -> Result<String> {
-  let mut negative = false;
-  let mut body = source.trim();
-  if body.starts_with('<') && body.ends_with('>') {
-    negative = true;
-    body = &body[1..body.len().saturating_sub(1)];
-  }
-  if let Some(rest) = body.strip_suffix('-') {
-    negative = true;
-    body = rest;
-  }
-  if let Some(rest) = body.strip_prefix('+') {
-    body = rest;
-  }
-  if let Some(rest) = body.strip_prefix('-') {
-    negative = true;
-    body = rest;
-  }
+  let invalid = || {
+    Error::InvalidText(Box::new(InvalidTextData {
+      ty: "number",
+      value: source.to_owned(),
+    }))
+  };
   let mut group_seen = false;
+  let mut has_currency = false;
+  let mut has_s = false;
   for ch in format.chars() {
     match ch {
       'G' | 'g' | ',' => group_seen = true,
-      // `F`/`f` are consumed by the `FM` prefix and `l` is the lower-case
-      // currency symbol; none of them carry a value when cleaning the input.
-      '9' | '0' | 'D' | 'd' | '.' | 'S' | 's' | 'M' | 'm' | 'I' | 'i' | 'P' | 'p' | 'R' | 'r'
-      | '$' | 'L' | 'l' | 'F' | 'f' | ' ' => {}
+      '$' | 'L' | 'l' => has_currency = true,
+      'S' | 's' => has_s = true,
+      // `F`/`f` are consumed by the `FM` prefix; `M`/`I`/`P`/`R` cover `MI`/`PR`.
+      '9' | '0' | 'D' | 'd' | '.' | 'M' | 'm' | 'I' | 'i' | 'P' | 'p' | 'R' | 'r' | 'F' | 'f'
+      | ' ' => {}
       _ => return Err(Error::InvalidArgument("unsupported number format")),
     }
   }
+  let has_pr = format
+    .as_bytes()
+    .windows(2)
+    .any(|w| w.eq_ignore_ascii_case(b"PR"));
+  let has_mi = format
+    .as_bytes()
+    .windows(2)
+    .any(|w| w.eq_ignore_ascii_case(b"MI"));
+
+  let mut negative = false;
+  let mut sign_seen = false;
+  let mut currency_seen = false;
+  let mut body = source.trim();
+  if has_pr
+    && let Some(inner) = body
+      .strip_prefix('<')
+      .and_then(|rest| rest.strip_suffix('>'))
+  {
+    negative = true;
+    sign_seen = true;
+    body = inner.trim();
+  }
+  if !sign_seen {
+    // Allow leading currency before or after an optional leading sign.
+    loop {
+      body = body.trim_start();
+      if has_currency
+        && !currency_seen
+        && let Some(rest) = body.strip_prefix('$')
+      {
+        currency_seen = true;
+        body = rest;
+        continue;
+      }
+      if !sign_seen {
+        if let Some(rest) = body.strip_prefix('-') {
+          negative = true;
+          sign_seen = true;
+          body = rest;
+          continue;
+        }
+        if let Some(rest) = body.strip_prefix('+') {
+          sign_seen = true;
+          body = rest;
+          continue;
+        }
+      }
+      break;
+    }
+  } else if has_currency
+    && !currency_seen
+    && let Some(rest) = body.strip_prefix('$')
+  {
+    currency_seen = true;
+    body = rest;
+  }
+  body = body.trim_start();
+  if !sign_seen && (has_mi || has_s) {
+    if let Some(rest) = body.strip_suffix('-') {
+      negative = true;
+      body = rest.trim_end();
+    } else if let Some(rest) = body.strip_suffix('+') {
+      body = rest.trim_end();
+    }
+  }
+
   let mut out = String::with_capacity(body.len() + 1);
   if negative {
     out.push('-');
@@ -54,21 +112,15 @@ pub(super) fn clean_number(source: &str, format: &str) -> Result<String> {
     } else if ch == '.' && !decimal_seen {
       decimal_seen = true;
       out.push('.');
-    } else if ch == '$' || (group_seen && (ch == ',' || ch == ' ')) {
+    } else if group_seen && (ch == ',' || ch == ' ') {
       continue;
     } else {
-      // A character the mask cannot explain must not be silently dropped.
-      return Err(Error::InvalidText(Box::new(InvalidTextData {
-        ty: "number",
-        value: source.to_owned(),
-      })));
+      // Any undeclared sign, currency, or non-mask character is invalid.
+      return Err(invalid());
     }
   }
   if !digit_seen {
-    return Err(Error::InvalidText(Box::new(InvalidTextData {
-      ty: "number",
-      value: source.to_owned(),
-    })));
+    return Err(invalid());
   }
   Ok(out)
 }

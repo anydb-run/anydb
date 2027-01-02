@@ -3,9 +3,8 @@
 //!
 //! The layout is a one-byte tag plus the payload:
 //!
-//! - fixed-width fields are big-endian, except `float4` and vector elements
-//!   which keep their little-endian IEEE bytes and `float8` which stores its
-//!   big-endian bit pattern;
+//! - fixed-width fields are little-endian across every scalar, float and
+//!   vector element;
 //! - variable payloads (`text`, `bytea`, `jsonb`, `array`, vector element
 //!   count and the `numeric` magnitude) carry a canonical unsigned LEB128
 //!   varint length prefix, so short values pay a single header byte;
@@ -131,35 +130,35 @@ pub fn encode_datum(value: Datum<'_>, out: &mut Vec<u8>) -> Result<()> {
     }
     Datum::Int2(v) => {
       out.push(TAG_I16);
-      out.extend_from_slice(&v.to_be_bytes());
+      out.extend_from_slice(&v.to_le_bytes());
     }
     Datum::Uint2(v) => {
       out.push(TAG_U16);
-      out.extend_from_slice(&v.to_be_bytes());
+      out.extend_from_slice(&v.to_le_bytes());
     }
     Datum::Int4(v) => {
       out.push(TAG_I32);
-      out.extend_from_slice(&v.to_be_bytes());
+      out.extend_from_slice(&v.to_le_bytes());
     }
     Datum::Uint4(v) => {
       out.push(TAG_U32);
-      out.extend_from_slice(&v.to_be_bytes());
+      out.extend_from_slice(&v.to_le_bytes());
     }
     Datum::Int8(v) => {
       out.push(TAG_I64);
-      out.extend_from_slice(&v.to_be_bytes());
+      out.extend_from_slice(&v.to_le_bytes());
     }
     Datum::Uint8(v) => {
       out.push(TAG_U64);
-      out.extend_from_slice(&v.to_be_bytes());
+      out.extend_from_slice(&v.to_le_bytes());
     }
     Datum::Int128(v) => {
       out.push(TAG_I128);
-      out.extend_from_slice(&v.get().to_be_bytes());
+      out.extend_from_slice(&v.get().to_le_bytes());
     }
     Datum::Uint128(v) => {
       out.push(TAG_U128);
-      out.extend_from_slice(&v.get().to_be_bytes());
+      out.extend_from_slice(&v.get().to_le_bytes());
     }
     Datum::Float4(v) => {
       out.push(TAG_F32);
@@ -167,7 +166,7 @@ pub fn encode_datum(value: Datum<'_>, out: &mut Vec<u8>) -> Result<()> {
     }
     Datum::Float8(v) => {
       out.push(TAG_F64);
-      out.extend_from_slice(&v.to_bits().to_be_bytes());
+      out.extend_from_slice(&v.to_bits().to_le_bytes());
     }
     Datum::Text(v) => {
       out.push(TAG_TEXT);
@@ -191,31 +190,31 @@ pub fn encode_datum(value: Datum<'_>, out: &mut Vec<u8>) -> Result<()> {
     }
     Datum::Timestamp(v) => {
       out.push(TAG_TIMESTAMP);
-      out.extend_from_slice(&v.as_microsecond().to_be_bytes());
+      out.extend_from_slice(&v.as_microsecond().to_le_bytes());
     }
     Datum::Date(v) => {
       out.push(TAG_DATE);
-      out.extend_from_slice(&v.to_be_bytes());
+      out.extend_from_slice(&v.to_le_bytes());
     }
     Datum::Time(v) => {
       out.push(TAG_TIME);
-      out.extend_from_slice(&v.to_be_bytes());
+      out.extend_from_slice(&v.to_le_bytes());
     }
     Datum::TimeTz(v, offset) => {
       out.push(TAG_TIMETZ);
-      out.extend_from_slice(&v.to_be_bytes());
-      out.extend_from_slice(&offset.to_be_bytes());
+      out.extend_from_slice(&v.to_le_bytes());
+      out.extend_from_slice(&offset.to_le_bytes());
     }
     Datum::Interval(v) => {
       out.push(TAG_INTERVAL);
-      out.extend_from_slice(&v.month.to_be_bytes());
-      out.extend_from_slice(&v.day.to_be_bytes());
-      out.extend_from_slice(&v.micro.to_be_bytes());
+      out.extend_from_slice(&v.month.to_le_bytes());
+      out.extend_from_slice(&v.day.to_le_bytes());
+      out.extend_from_slice(&v.micro.to_le_bytes());
     }
     Datum::Vector(v) => encode_vector(v, out)?,
     Datum::Oid(v) => {
       out.push(TAG_OID);
-      out.extend_from_slice(&v.to_be_bytes());
+      out.extend_from_slice(&v.to_le_bytes());
     }
     Datum::Jsonb(v) => {
       out.push(TAG_JSONB);
@@ -419,16 +418,16 @@ fn decode_value(c: &mut Cursor<'_>) -> Result<OwnedDatum> {
     }),
     TAG_I8 => OwnedDatum::Int1(c.u8()? as i8),
     TAG_U8 => OwnedDatum::Uint1(c.u8()?),
-    TAG_I16 => OwnedDatum::Int2(i16::from_be_bytes(c.array::<2>()?)),
-    TAG_U16 => OwnedDatum::Uint2(u16::from_be_bytes(c.array::<2>()?)),
-    TAG_I32 => OwnedDatum::Int4(i32::from_be_bytes(c.array::<4>()?)),
-    TAG_U32 => OwnedDatum::Uint4(u32::from_be_bytes(c.array::<4>()?)),
-    TAG_I64 => OwnedDatum::Int8(i64::from_be_bytes(c.array::<8>()?)),
-    TAG_U64 => OwnedDatum::Uint8(u64::from_be_bytes(c.array::<8>()?)),
-    TAG_I128 => OwnedDatum::Int128(i128::from_be_bytes(c.array::<16>()?).into()),
-    TAG_U128 => OwnedDatum::Uint128(u128::from_be_bytes(c.array::<16>()?).into()),
+    TAG_I16 => OwnedDatum::Int2(i16::from_le_bytes(c.array::<2>()?)),
+    TAG_U16 => OwnedDatum::Uint2(u16::from_le_bytes(c.array::<2>()?)),
+    TAG_I32 => OwnedDatum::Int4(i32::from_le_bytes(c.array::<4>()?)),
+    TAG_U32 => OwnedDatum::Uint4(u32::from_le_bytes(c.array::<4>()?)),
+    TAG_I64 => OwnedDatum::Int8(i64::from_le_bytes(c.array::<8>()?)),
+    TAG_U64 => OwnedDatum::Uint8(u64::from_le_bytes(c.array::<8>()?)),
+    TAG_I128 => OwnedDatum::Int128(i128::from_le_bytes(c.array::<16>()?).into()),
+    TAG_U128 => OwnedDatum::Uint128(u128::from_le_bytes(c.array::<16>()?).into()),
     TAG_F32 => OwnedDatum::Float4(f32::from_le_bytes(c.array::<4>()?)),
-    TAG_F64 => OwnedDatum::Float8(f64::from_bits(u64::from_be_bytes(c.array::<8>()?))),
+    TAG_F64 => OwnedDatum::Float8(f64::from_bits(u64::from_le_bytes(c.array::<8>()?))),
     TAG_TEXT => {
       let text = str::from_utf8(c.bytes()?).map_err(|_| Error::Codec("text is not UTF-8"))?;
       OwnedDatum::Text(text.to_owned().into())
@@ -438,20 +437,20 @@ fn decode_value(c: &mut Cursor<'_>) -> Result<OwnedDatum> {
     TAG_HASH16 => OwnedDatum::Hash16(Hash16::new(c.array::<16>()?)),
     TAG_HASH32 => OwnedDatum::Hash32(Box::new(Hash32::new(c.array::<32>()?))),
     TAG_TIMESTAMP => {
-      let micro = i64::from_be_bytes(c.array::<8>()?);
+      let micro = i64::from_le_bytes(c.array::<8>()?);
       let value = Timestamp::from_microsecond(micro).map_err(|_| Error::Codec("timestamp"))?;
       OwnedDatum::Timestamp(value)
     }
-    TAG_DATE => OwnedDatum::Date(i32::from_be_bytes(c.array::<4>()?)),
-    TAG_TIME => OwnedDatum::Time(i64::from_be_bytes(c.array::<8>()?)),
+    TAG_DATE => OwnedDatum::Date(i32::from_le_bytes(c.array::<4>()?)),
+    TAG_TIME => OwnedDatum::Time(i64::from_le_bytes(c.array::<8>()?)),
     TAG_TIMETZ => OwnedDatum::TimeTz(
-      i64::from_be_bytes(c.array::<8>()?),
-      i32::from_be_bytes(c.array::<4>()?),
+      i64::from_le_bytes(c.array::<8>()?),
+      i32::from_le_bytes(c.array::<4>()?),
     ),
     TAG_INTERVAL => OwnedDatum::Interval(SqlInterval {
-      month: i32::from_be_bytes(c.array::<4>()?),
-      day: i32::from_be_bytes(c.array::<4>()?),
-      micro: i64::from_be_bytes(c.array::<8>()?),
+      month: i32::from_le_bytes(c.array::<4>()?),
+      day: i32::from_le_bytes(c.array::<4>()?),
+      micro: i64::from_le_bytes(c.array::<8>()?),
     }),
     TAG_VECTOR => {
       let count = c
@@ -473,7 +472,7 @@ fn decode_value(c: &mut Cursor<'_>) -> Result<OwnedDatum> {
       }
       OwnedDatum::Vector(vector)
     }
-    TAG_OID => OwnedDatum::Oid(u32::from_be_bytes(c.array::<4>()?)),
+    TAG_OID => OwnedDatum::Oid(u32::from_le_bytes(c.array::<4>()?)),
     TAG_JSONB => {
       let doc = JsonbDoc::from_vec(c.bytes()?.to_vec()).ok_or(Error::Codec("jsonb"))?;
       OwnedDatum::Jsonb(doc)
@@ -518,8 +517,21 @@ fn decode_value(c: &mut Cursor<'_>) -> Result<OwnedDatum> {
           };
           let scale = c.var_i64().map_err(|_| Error::Codec("numeric scale"))?;
           let mag = c.bytes().map_err(|_| Error::Codec("numeric magnitude"))?;
+          match sign {
+            Sign::NoSign if !mag.is_empty() => {
+              return Err(Error::Codec("numeric zero sign with non-empty magnitude"));
+            }
+            Sign::Minus | Sign::Plus if mag.is_empty() || mag[0] == 0 => {
+              return Err(Error::Codec("numeric magnitude is non-canonical"));
+            }
+            _ => {}
+          }
           let unscaled = BigInt::from_bytes_be(sign, mag);
-          SqlDecimal::finite(BigDecimal::new(unscaled, scale))
+          let out = SqlDecimal::finite(BigDecimal::new(unscaled, scale));
+          if out.is_small() {
+            return Err(Error::Codec("non-canonical big numeric"));
+          }
+          out
         }
         _ => return Err(Error::Codec("unknown numeric kind")),
       };

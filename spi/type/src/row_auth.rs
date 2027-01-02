@@ -1,5 +1,7 @@
 //! Canonical row identity AAD and the shared whole-frame Castagnoli CRC32C trailer primitive.
 
+use crc32c_simd::crc32c_append;
+
 use crate::keyspace::KeyspaceId;
 
 /// Canonical row identity authenticated as AAD by a persistent row frame.
@@ -48,62 +50,6 @@ pub enum RowChecksumErr {
   KeyLenOverflow,
 }
 
-/// Reflected Castagnoli CRC32C polynomial.
-const CRC32C_POLY: u32 = 0x82F6_3B78;
-/// Number of interleaved lookup tables in the slicing-by-4 implementation.
-const CRC32C_TABLE_CNT: usize = 4;
-
-/// Builds the compile-time slicing-by-4 Castagnoli CRC32C lookup tables.
-const fn crc32c_tables() -> [[u32; 256]; CRC32C_TABLE_CNT] {
-  let mut tables = [[0_u32; 256]; CRC32C_TABLE_CNT];
-  let mut idx = 0_usize;
-  while idx < 256 {
-    let mut crc = idx as u32;
-    let mut bit = 0_u32;
-    while bit < 8 {
-      crc = if crc & 1 != 0 {
-        (crc >> 1) ^ CRC32C_POLY
-      } else {
-        crc >> 1
-      };
-      bit += 1;
-    }
-    tables[0][idx] = crc;
-    idx += 1;
-  }
-  let mut slice = 1_usize;
-  while slice < CRC32C_TABLE_CNT {
-    let mut idx = 0_usize;
-    while idx < 256 {
-      let prev = tables[slice - 1][idx];
-      tables[slice][idx] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
-      idx += 1;
-    }
-    slice += 1;
-  }
-  tables
-}
-
-/// Compile-time slicing-by-4 Castagnoli CRC32C lookup tables.
-const CRC32C_TABLES: [[u32; 256]; CRC32C_TABLE_CNT] = crc32c_tables();
-
-/// Updates one Castagnoli CRC32C state with `data`.
-#[inline]
-fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-  let (chunk_li, rem) = data.as_chunks::<4>();
-  for chunk in chunk_li {
-    let word = u32::from_le_bytes(*chunk) ^ crc;
-    crc = CRC32C_TABLES[3][(word & 0xFF) as usize]
-      ^ CRC32C_TABLES[2][((word >> 8) & 0xFF) as usize]
-      ^ CRC32C_TABLES[1][((word >> 16) & 0xFF) as usize]
-      ^ CRC32C_TABLES[0][(word >> 24) as usize];
-  }
-  for &byte in rem {
-    crc = (crc >> 8) ^ CRC32C_TABLES[0][((crc ^ u32::from(byte)) & 0xFF) as usize];
-  }
-  crc
-}
-
 /// Computes Castagnoli CRC32C over every byte of `frame` outside `frame[crc_pos..crc_pos + 4]`
 /// together with `aad` (`prefix_bytes | row_key | row_key_len_u32_le`).
 #[inline]
@@ -117,13 +63,11 @@ pub fn row_frame_crc32(
     .ok_or(RowChecksumErr::Length(frame.len()))?;
   let tail = rest.get(4..).ok_or(RowChecksumErr::Length(frame.len()))?;
   let key_len = u32::try_from(aad.row_key.len()).map_err(|_| RowChecksumErr::KeyLenOverflow)?;
-  let mut crc = !0_u32;
-  crc = crc32_update(crc, head);
-  crc = crc32_update(crc, tail);
-  crc = crc32_update(crc, &aad.keyspace_id.prefix_bytes());
-  crc = crc32_update(crc, aad.row_key);
-  crc = crc32_update(crc, &key_len.to_le_bytes());
-  Ok(!crc)
+  let mut crc = crc32c_append(0, head);
+  crc = crc32c_append(crc, tail);
+  crc = crc32c_append(crc, &aad.keyspace_id.prefix_bytes());
+  crc = crc32c_append(crc, aad.row_key);
+  Ok(crc32c_append(crc, &key_len.to_le_bytes()))
 }
 
 /// Writes the fixed 13-byte trailer at `trailer_pos` and populates its AAD-bound CRC32C.

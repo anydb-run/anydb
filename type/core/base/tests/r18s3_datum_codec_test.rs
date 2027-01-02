@@ -485,6 +485,28 @@ fn rejects_corrupt_numeric_payloads() {
 
   let err = decode_datum(&[26, 4], 0).expect_err("a missing numeric sign must fail");
   assert!(matches!(err, Error::Codec("numeric sign")));
+
+  // SIGN_ZERO (0) with non-empty mag [1] must fail.
+  let err = decode_datum(&[26, 4, 0, 0, 1, 1], 0).expect_err("zero sign with mag must fail");
+  assert!(matches!(
+    err,
+    Error::Codec("numeric zero sign with non-empty magnitude")
+  ));
+  // SIGN_PLUS (2) with empty mag must fail.
+  let err = decode_datum(&[26, 4, 2, 0, 0], 0).expect_err("plus sign with empty mag must fail");
+  assert!(matches!(
+    err,
+    Error::Codec("numeric magnitude is non-canonical")
+  ));
+  // SIGN_PLUS (2) with leading zero byte [0x00, 0x01] must fail.
+  let err = decode_datum(&[26, 4, 2, 0, 2, 0, 1], 0).expect_err("leading zero mag must fail");
+  assert!(matches!(
+    err,
+    Error::Codec("numeric magnitude is non-canonical")
+  ));
+  // NUMERIC_BIG encoding a value that fits NUMERIC_SMALL must fail.
+  let err = decode_datum(&[26, 4, 2, 0, 1, 42], 0).expect_err("small value in big numeric");
+  assert!(matches!(err, Error::Codec("non-canonical big numeric")));
 }
 
 #[test]

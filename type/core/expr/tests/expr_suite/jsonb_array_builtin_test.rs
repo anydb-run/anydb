@@ -207,12 +207,9 @@ fn jsonb_pg19_edge_case() {
   let bytea_doc = call(FuncId::ToJsonb, &[Datum::Bytea(b"\x01\xab")]).expect("to_jsonb bytea");
   assert_eq!(jsonb_text(&bytea_doc), r#""\\x01ab""#);
 
-  let nan_doc = call(FuncId::ToJsonb, &[Datum::Float8(f64::NAN)]).expect("to_jsonb nan");
-  assert_eq!(jsonb_text(&nan_doc), r#""NaN""#);
-  let inf_doc = call(FuncId::ToJsonb, &[Datum::Float8(f64::INFINITY)]).expect("to_jsonb inf");
-  assert_eq!(jsonb_text(&inf_doc), r#""Infinity""#);
-  let ninf_doc = call(FuncId::ToJsonb, &[Datum::Float4(f32::NEG_INFINITY)]).expect("to_jsonb -inf");
-  assert_eq!(jsonb_text(&ninf_doc), r#""-Infinity""#);
+  assert!(call(FuncId::ToJsonb, &[Datum::Float8(f64::NAN)]).is_err());
+  assert!(call(FuncId::ToJsonb, &[Datum::Float8(f64::INFINITY)]).is_err());
+  assert!(call(FuncId::ToJsonb, &[Datum::Float4(f32::NEG_INFINITY)]).is_err());
 
   let target = JsonbDoc::from_json_str(r#"{"a":1}"#).expect("target");
   let patch = JsonbDoc::from_json_str("2").expect("patch");

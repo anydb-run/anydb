@@ -193,6 +193,8 @@ fn date_formatting_matches_proleptic_gregorian() {
       Ok(expected)
     );
   }
+  assert!(write_date(&mut String::new(), i32::MIN + 1).is_err());
+  assert!(write_date(&mut String::new(), i32::MIN + 10_957).is_err());
 }
 
 #[test]

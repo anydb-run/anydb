@@ -292,10 +292,7 @@ fn write_pg_quoted_raw(elem: &[u8], out: &mut Vec<u8>) {
 }
 
 pub(super) fn parse_hex_bytea(raw: &str) -> Result<Vec<u8>, Error> {
-  let Some(hex) = raw.strip_prefix("\\x").or_else(|| raw.strip_prefix("\\X")) else {
-    return Ok(raw.as_bytes().to_vec());
-  };
-  pg_bytea::decode_hex(hex.as_bytes()).map_err(|err| match err {
+  pg_bytea::decode_owned(raw.as_bytes()).map_err(|err| match err {
     ByteaError::OddLength => Error::InvalidText("invalid hex bytea array element"),
     _ => Error::InvalidText("invalid hex byte"),
   })

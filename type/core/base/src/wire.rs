@@ -1,17 +1,17 @@
 //! Append-only writer and bounds-checked reader for length-prefixed values.
 //!
-//! Every field is big-endian and every variable-width field carries a `u32`
-//! length, so two peers with different native endianness decode the same bytes
-//! and a malformed or truncated value is rejected before a large allocation.
+//! Every multi-byte field is little-endian and every variable-width field carries
+//! a `u32` length, so two peers with different native endianness decode the same
+//! bytes and a malformed or truncated value is rejected before a large allocation.
 //!
 //! [`EnvelopeWriter`] and [`EnvelopeReader`] add the forward-compatible value
 //! envelope shared by every persistent codec:
 //!
 //! ```text
-//! [ver: u8][flags: u8][core_len: u16_be][core_body: core_len bytes][tlv...]
+//! [ver: u8][flags: u8][core_len: u16_le][core_body: core_len bytes][tlv...]
 //! ```
 //!
-//! Each trailer item is `[tag: u16_be][len: u32_be][payload: len bytes]`. Bit
+//! Each trailer item is `[tag: u16_le][len: u32_le][payload: len bytes]`. Bit
 //! `0x8000` of `tag` marks a `CRITICAL` field: an older reader skips an unknown
 //! non-critical tag by `len` and rejects an unknown critical tag. A newer writer
 //! only appends bytes to `core_body`, so an older reader consumes its known
@@ -57,52 +57,52 @@ impl WireWriter {
     self.buf.push(u8::from(value));
   }
 
-  /// Appends one big-endian `i8`.
+  /// Appends one `i8`.
   #[inline]
   pub fn i8(&mut self, value: i8) {
     self.buf.push(value as u8);
   }
 
-  /// Appends one big-endian `u16`.
+  /// Appends one little-endian `u16`.
   #[inline]
   pub fn u16(&mut self, value: u16) {
-    self.buf.extend_from_slice(&value.to_be_bytes());
+    self.buf.extend_from_slice(&value.to_le_bytes());
   }
 
-  /// Appends one big-endian `i16`.
+  /// Appends one little-endian `i16`.
   #[inline]
   pub fn i16(&mut self, value: i16) {
-    self.buf.extend_from_slice(&value.to_be_bytes());
+    self.buf.extend_from_slice(&value.to_le_bytes());
   }
 
-  /// Appends one big-endian `u32`.
+  /// Appends one little-endian `u32`.
   #[inline]
   pub fn u32(&mut self, value: u32) {
-    self.buf.extend_from_slice(&value.to_be_bytes());
+    self.buf.extend_from_slice(&value.to_le_bytes());
   }
 
-  /// Appends one big-endian `i32`.
+  /// Appends one little-endian `i32`.
   #[inline]
   pub fn i32(&mut self, value: i32) {
-    self.buf.extend_from_slice(&value.to_be_bytes());
+    self.buf.extend_from_slice(&value.to_le_bytes());
   }
 
-  /// Appends one big-endian `u64`.
+  /// Appends one little-endian `u64`.
   #[inline]
   pub fn u64(&mut self, value: u64) {
-    self.buf.extend_from_slice(&value.to_be_bytes());
+    self.buf.extend_from_slice(&value.to_le_bytes());
   }
 
-  /// Appends one big-endian `i64`.
+  /// Appends one little-endian `i64`.
   #[inline]
   pub fn i64(&mut self, value: i64) {
-    self.buf.extend_from_slice(&value.to_be_bytes());
+    self.buf.extend_from_slice(&value.to_le_bytes());
   }
 
-  /// Appends one big-endian `u128`.
+  /// Appends one little-endian `u128`.
   #[inline]
   pub fn u128(&mut self, value: u128) {
-    self.buf.extend_from_slice(&value.to_be_bytes());
+    self.buf.extend_from_slice(&value.to_le_bytes());
   }
 
   /// Appends one little-endian `f32`.
@@ -138,7 +138,7 @@ impl WireWriter {
     fmt::write(&mut VecTail { buf: &mut self.buf }, format_args!("{value}"))
       .map_err(|_| Error::Codec("wire display"))?;
     let len = u32::try_from(self.buf.len() - start).map_err(|_| Error::Codec("wire length"))?;
-    self.buf[len_pos..len_pos + 4].copy_from_slice(&len.to_be_bytes());
+    self.buf[len_pos..len_pos + 4].copy_from_slice(&len.to_le_bytes());
     Ok(())
   }
 
@@ -298,64 +298,64 @@ impl<'a> WireReader<'a> {
     }
   }
 
-  /// Reads one big-endian `i8`.
+  /// Reads one `i8`.
   #[inline]
   pub fn i8(&mut self) -> Result<i8> {
     Ok(self.u8()? as i8)
   }
 
-  /// Reads one big-endian `u16`.
+  /// Reads one little-endian `u16`.
   #[inline]
   pub fn u16(&mut self) -> Result<u16> {
     let raw = self.take(2)?;
     let mut buf = [0_u8; 2];
     buf.copy_from_slice(raw);
-    Ok(u16::from_be_bytes(buf))
+    Ok(u16::from_le_bytes(buf))
   }
 
-  /// Reads one big-endian `i16`.
+  /// Reads one little-endian `i16`.
   #[inline]
   pub fn i16(&mut self) -> Result<i16> {
     Ok(self.u16()? as i16)
   }
 
-  /// Reads one big-endian `u32`.
+  /// Reads one little-endian `u32`.
   #[inline]
   pub fn u32(&mut self) -> Result<u32> {
     let raw = self.take(4)?;
     let mut buf = [0_u8; 4];
     buf.copy_from_slice(raw);
-    Ok(u32::from_be_bytes(buf))
+    Ok(u32::from_le_bytes(buf))
   }
 
-  /// Reads one big-endian `i32`.
+  /// Reads one little-endian `i32`.
   #[inline]
   pub fn i32(&mut self) -> Result<i32> {
     Ok(self.u32()? as i32)
   }
 
-  /// Reads one big-endian `u64`.
+  /// Reads one little-endian `u64`.
   #[inline]
   pub fn u64(&mut self) -> Result<u64> {
     let raw = self.take(8)?;
     let mut buf = [0_u8; 8];
     buf.copy_from_slice(raw);
-    Ok(u64::from_be_bytes(buf))
+    Ok(u64::from_le_bytes(buf))
   }
 
-  /// Reads one big-endian `i64`.
+  /// Reads one little-endian `i64`.
   #[inline]
   pub fn i64(&mut self) -> Result<i64> {
     Ok(self.u64()? as i64)
   }
 
-  /// Reads one big-endian `u128`.
+  /// Reads one little-endian `u128`.
   #[inline]
   pub fn u128(&mut self) -> Result<u128> {
     let raw = self.take(16)?;
     let mut buf = [0_u8; 16];
     buf.copy_from_slice(raw);
-    Ok(u128::from_be_bytes(buf))
+    Ok(u128::from_le_bytes(buf))
   }
 
   /// Reads one little-endian `f32`.
@@ -592,7 +592,7 @@ impl EnvelopeWriter {
     }
     let core_len = u16::try_from(self.wire.buf.len() - ENVELOPE_HEADER_LEN)
       .map_err(|_| Error::Codec("wire envelope core length"))?;
-    self.wire.buf[2..ENVELOPE_HEADER_LEN].copy_from_slice(&core_len.to_be_bytes());
+    self.wire.buf[2..ENVELOPE_HEADER_LEN].copy_from_slice(&core_len.to_le_bytes());
     self.sealed = true;
     Ok(())
   }
@@ -657,7 +657,7 @@ impl<'a> EnvelopeReader<'a> {
     let header = WireReader::new(data).take(ENVELOPE_HEADER_LEN)?;
     let ver = header[0];
     let flags = header[1];
-    let core_len = usize::from(u16::from_be_bytes([header[2], header[3]]));
+    let core_len = usize::from(u16::from_le_bytes([header[2], header[3]]));
     let core_end = ENVELOPE_HEADER_LEN
       .checked_add(core_len)
       .ok_or(Error::Codec("wire envelope core length"))?;
@@ -734,8 +734,8 @@ impl<'a> EnvelopeReader<'a> {
       if rest.len() < TLV_HEADER_LEN {
         return Err(Error::Codec("wire tlv truncated"));
       }
-      let tag = u16::from_be_bytes([rest[0], rest[1]]);
-      let len = u32::from_be_bytes([rest[2], rest[3], rest[4], rest[5]]) as usize;
+      let tag = u16::from_le_bytes([rest[0], rest[1]]);
+      let len = u32::from_le_bytes([rest[2], rest[3], rest[4], rest[5]]) as usize;
       let payload_end = TLV_HEADER_LEN
         .checked_add(len)
         .ok_or(Error::Codec("wire tlv length"))?;
