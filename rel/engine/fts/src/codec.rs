@@ -3,9 +3,7 @@
 use anydb_index::Handle;
 use fts_kernel::TsVector;
 pub use posting_shard::{CODEC_ELIAS_FANO, CODEC_ROARING};
-use posting_shard::{
-  DEFAULT_MAX_EF_CARD, SHARD_VERSION, decode_shard, encode_shard, intersect_shard,
-};
+use posting_shard::{DEFAULT_MAX_EF_CARD, decode_shard, encode_shard, intersect_shard};
 use roaring::RoaringBitmap;
 
 use crate::{
@@ -13,8 +11,8 @@ use crate::{
   key::{CHUNK_MASK, DELTA_LIVE, decode_handle, encode_handle},
 };
 
-/// Current on-disk version of every GIN value row.
-pub const ROW_VERSION: u8 = SHARD_VERSION;
+/// Current on-disk version of every GIN document/vector row.
+pub const ROW_VERSION: u8 = 1;
 /// Codec tag of a serialized `tsvector` document row.
 pub const CODEC_TSVECTOR: u8 = 4;
 
@@ -72,7 +70,7 @@ pub fn decode_doc(raw: &[u8]) -> Result<(u32, Handle)> {
 /// Number of indexed positions of one tokenized vector.
 pub fn doc_len(vector: &TsVector) -> u32 {
   vector.lexeme_li().iter().fold(0_u32, |total, lexeme| {
-    let f = u32::try_from(lexeme.position_cnt()).unwrap_or(u32::MAX);
+    let f = lexeme.position_cnt().min(u32::MAX as usize) as u32;
     total.saturating_add(f.max(1))
   })
 }

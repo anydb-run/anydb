@@ -179,11 +179,20 @@ impl CdcChange {
     self.change.as_mutation()
   }
 
-  /// Table identifier decoded from the logical row key.
+  /// Table identifier decoded from the logical row key, or `None` if untagged or malformed.
   #[inline]
   #[must_use]
-  pub fn table_id(&self) -> TableId {
-    decode_table_id(&self.key)
+  pub fn table_id(&self) -> Option<TableId> {
+    self.try_table_id().ok().flatten()
+  }
+
+  /// Parses the relational table identifier from the logical row key.
+  ///
+  /// Returns `Ok(None)` for keys outside the `t`/`s` relational namespaces and
+  /// `Err(Error::CorruptLogicalKey)` for truncated or malformed relational keys.
+  #[inline]
+  pub fn try_table_id(&self) -> Result<Option<TableId>> {
+    parse_table_id(&self.key)
   }
 }
 
@@ -235,10 +244,15 @@ impl CdcChangeBatch {
   }
 
   /// Appends SPI mutation views of this batch into `buf` after clearing it, preserving capacity.
+  ///
+  /// Prefer [`Self::try_write_mutations`] when malformed relational keys must fail closed.
   pub fn write_mutations<'a>(&'a self, buf: &mut Vec<LogicalMutation<'a>>) {
     buf.clear();
     buf.extend(self.change_li.iter().map(|change| LogicalMutation {
-      table_id: change.table_id(),
+      table_id: match change.table_id() {
+        Some(id) => id,
+        None => TableId::new(0),
+      },
       key: &change.key,
       change: change.mutation_change(),
       old_value: change.old_value.as_deref(),
@@ -248,6 +262,27 @@ impl CdcChangeBatch {
     }));
   }
 
+  /// Validates and appends SPI mutation views of this batch into `buf` after clearing it.
+  pub fn try_write_mutations<'a>(&'a self, buf: &mut Vec<LogicalMutation<'a>>) -> Result<()> {
+    buf.clear();
+    for change in &self.change_li {
+      let table_id = match change.try_table_id()? {
+        Some(id) => id,
+        None => TableId::new(0),
+      };
+      buf.push(LogicalMutation {
+        table_id,
+        key: &change.key,
+        change: change.mutation_change(),
+        old_value: change.old_value.as_deref(),
+        start_ts: CommitTs::new(tso_to_hlc(change.start_ts)),
+        commit_ts: CommitTs::new(tso_to_hlc(change.commit_ts)),
+        origin: change.origin,
+      });
+    }
+    Ok(())
+  }
+
   /// Runs `emit` with the SPI view of this batch, reusing the capacity of `buf`.
   ///
   /// `buf` is cleared before returning so its capacity remains reusable across subsequent batches.
@@ -255,7 +290,8 @@ impl CdcChangeBatch {
   /// # Errors
   ///
   /// Returns [`Error::SysSlotForSink`] because the shared `LogicalBatch`
-  /// contract has no control-plane variant.
+  /// contract has no control-plane variant, or [`Error::CorruptLogicalKey`]
+  /// if a relational row key cannot be decoded.
   pub fn logical_with<'a, R>(
     &'a self,
     buf: &mut Vec<LogicalMutation<'a>>,
@@ -265,7 +301,10 @@ impl CdcChangeBatch {
       buf.clear();
       return Err(Error::SysSlotForSink);
     };
-    self.write_mutations(buf);
+    if let Err(err) = self.try_write_mutations(buf) {
+      buf.clear();
+      return Err(err);
+    }
     let out = emit(LogicalBatch {
       engine,
       tenant_id: TenantId::ROOT,
@@ -278,26 +317,42 @@ impl CdcChangeBatch {
   }
 }
 
-/// Decodes the relational table identifier from a logical row key.
+/// Parses the relational table identifier from a logical key, returning `None`
+/// for non-table keys and `Error::CorruptLogicalKey` for malformed table/shard keys.
 #[inline]
-fn decode_table_id(logical_key: &[u8]) -> TableId {
-  let id_bytes = match logical_key.first().copied() {
-    Some(b't') if logical_key.len() >= 9 && matches!(logical_key.get(9), Some(b'r' | b'i')) => {
-      &logical_key[1..9]
-    }
-    Some(b't') if logical_key.len() == 9 => &logical_key[1..9],
-    Some(b's') if logical_key.len() >= 11 && logical_key[1] > 0 => {
-      let off = 2 + usize::from(logical_key[1]);
-      if logical_key.len() >= off + 8 && matches!(logical_key.get(off + 8), Some(b'r' | b'i')) {
-        &logical_key[off..off + 8]
-      } else {
-        return TableId::new(0);
+pub(crate) fn parse_table_id(logical_key: &[u8]) -> Result<Option<TableId>> {
+  match logical_key.first().copied() {
+    Some(b't') => {
+      let raw = &logical_key[1..];
+      let Some(id_bytes) = raw.get(..8) else {
+        return Err(Error::CorruptLogicalKey);
+      };
+      if raw.len() > 8 && !matches!(raw[8], b'r' | b'i' | b'f' | b's') {
+        return Err(Error::CorruptLogicalKey);
       }
+      let arr = <[u8; 8]>::try_from(id_bytes).map_err(|_| Error::CorruptLogicalKey)?;
+      Ok(Some(TableId::new(u64::from_be_bytes(arr))))
     }
-    _ => return TableId::new(0),
-  };
-  let Ok(arr) = <[u8; 8]>::try_from(id_bytes) else {
-    return TableId::new(0);
-  };
-  TableId::new(u64::from_be_bytes(arr))
+    Some(b's') => {
+      let Some(&shard_len) = logical_key.get(1) else {
+        return Err(Error::CorruptLogicalKey);
+      };
+      if shard_len == 0 {
+        return Err(Error::CorruptLogicalKey);
+      }
+      let off = 2 + usize::from(shard_len);
+      let Some(raw) = logical_key.get(off..) else {
+        return Err(Error::CorruptLogicalKey);
+      };
+      let Some(id_bytes) = raw.get(..8) else {
+        return Err(Error::CorruptLogicalKey);
+      };
+      if !matches!(raw.get(8), Some(b'r' | b'i' | b'f' | b's')) {
+        return Err(Error::CorruptLogicalKey);
+      }
+      let arr = <[u8; 8]>::try_from(id_bytes).map_err(|_| Error::CorruptLogicalKey)?;
+      Ok(Some(TableId::new(u64::from_be_bytes(arr))))
+    }
+    _ => Ok(None),
+  }
 }

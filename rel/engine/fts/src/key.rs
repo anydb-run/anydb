@@ -470,7 +470,7 @@ pub(crate) fn decode_handle(raw: &[u8]) -> Result<Handle> {
     .ok_or(Error::CorruptRow("document handle value"))?;
   match *common {
     0 if body.len() == INT_HANDLE_LEN => Ok(Handle::from_pk_suffix(body, HandleKind::IntHandle)?),
-    1 => Ok(Handle::Common(body.to_vec())),
+    1 if !body.is_empty() => Ok(Handle::Common(body.to_vec())),
     _ => Err(Error::CorruptRow("document handle value")),
   }
 }

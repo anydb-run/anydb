@@ -18,6 +18,11 @@ struct ForeignKeyspaceSource {
 }
 
 impl CdcSource for ForeignKeyspaceSource {
+  #[inline]
+  fn is_keyspace_scoped(&self) -> bool {
+    false
+  }
+
   async fn poll_cdc(
     &self,
     after: CdcCursor,

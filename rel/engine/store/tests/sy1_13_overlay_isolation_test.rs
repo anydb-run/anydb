@@ -689,7 +689,7 @@ async fn check_autoid_watermark(
     .get(&key, None, None)
     .await?
     .ok_or("missing autoid key")?;
-  assert_eq!(raw, wm.start().to_be_bytes());
+  assert_eq!(raw, (wm.start() - 1).to_be_bytes());
   Ok(key)
 }
 

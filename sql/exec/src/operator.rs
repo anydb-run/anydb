@@ -66,7 +66,7 @@ use crate::{
   sequence::SequenceExec,
   spill::{
     HioSpillDevice, RunFilterKind, SPILL_BLOCK_ROW_CNT, SpillManager, SpillPartReader,
-    SpillRunBuilder, SpillRunReader, context_spill, encode_chunk_range, pack_spill_frame,
+    SpillRunBuilder, SpillRunReader, context_spill, pack_spill_block,
   },
   table_func::TableFuncExec,
   window::WindowExec,

@@ -252,3 +252,60 @@ fn after_queue_truncate_fault_preserves_counts_and_clears_all_handles() {
   let expected_handles: Vec<SpillHandle> = (0..initial_segs as u64).map(SpillHandle).collect();
   assert_eq!(released, expected_handles);
 }
+
+fn test_crc32c(data: &[u8]) -> u32 {
+  let mut crc = !0_u32;
+  for &byte in data {
+    crc ^= u32::from(byte);
+    for _ in 0..8 {
+      let mask = (crc & 1).wrapping_neg();
+      crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+    }
+  }
+  !crc
+}
+
+#[test]
+fn gv7_39_after_queue_rejects_illegal_event_images_and_reserved_flags() {
+  // 1. Illegal event/image pairings must fail during spill serialization.
+  for bad_ev in [
+    event(0, Event::Insert, 0, Some(1), Some(2)),
+    event(0, Event::Delete, 0, Some(1), Some(2)),
+    event(0, Event::Truncate, 0, Some(1), None),
+    event(0, Event::Truncate, 0, None, Some(2)),
+  ] {
+    let mut spill = TestSpill::default();
+    let mut queue = AfterQueue::new(1);
+    let err = block_on(Box::pin(queue.push(&mut spill, bad_ev))).unwrap_err();
+    assert!(matches!(err, Error::Engine(_)));
+  }
+
+  // 2. Non-zero reserved high bits (0xF0) and illegal decoded flags fail on segment decode.
+  let mut spill = TestSpill::default();
+  let mut queue = AfterQueue::new(1);
+  let valid = AfterEvent {
+    queue_scope: 0,
+    event: Event::Update,
+    target_col_li_idx: 0,
+    old: None,
+    new: None,
+  };
+  block_on(Box::pin(queue.push(&mut spill, valid))).unwrap();
+  assert_eq!(spill.segment_li.len(), 1);
+  assert_eq!(spill.segment_li[0][4], 0);
+
+  for bad_flags in [0x11_u8, 0x04_u8, 0x0A_u8, 0x07_u8] {
+    let mut tampered = spill.segment_li[0].clone();
+    // TCF1 (4) + codec (1) + count_le (4) = flags byte offset 9.
+    tampered[9] = bad_flags;
+    let body_end = tampered.len() - 4;
+    let crc = test_crc32c(&tampered[..body_end]);
+    tampered[body_end..].copy_from_slice(&crc.to_le_bytes());
+
+    let mut bad_spill = TestSpill::default();
+    bad_spill.segment_li.push(tampered);
+    let mut cursor = queue.batch_cursor();
+    let err = block_on(Box::pin(cursor.next_batch(&queue, &bad_spill))).unwrap_err();
+    assert!(matches!(err, Error::Engine(_)));
+  }
+}

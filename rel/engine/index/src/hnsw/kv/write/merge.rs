@@ -175,7 +175,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     limit: usize,
     ctx: ReadCtx<'_>,
   ) -> Result<(Option<DeltaBatch>, bool)> {
-    let scan_limit = u32::try_from(limit).unwrap_or(u32::MAX);
+    let scan_limit = limit.min(u32::MAX as usize) as u32;
     let delta_prefix = self.delta_prefix();
     let delta_raw_li = self.scan_prefix(&delta_prefix, scan_limit, ctx).await?;
     let drained =
@@ -386,37 +386,11 @@ impl<B: KvStore> KvHnswIndex<B> {
       Some(entry) => Some(entry),
       None => self.entry_fallback(config, pending_set, ctx).await?,
     };
-    let (delete_ts, next_graph_epoch) = if cleanup_li.is_empty() {
-      (state.delete_epoch, state.graph_epoch)
-    } else {
-      let ts =
-        hlc_to_tso_u64(ctx.ts).map_err(|err| Error::Catalog(anydb_catalog::Error::Wire(err)))?;
-      let delete_ts = state.delete_epoch.saturating_add(1).max(ts);
-      let delete_log_key = self.delete_log_key();
-      let raw = self
-        .batch_get_at(from_ref(&delete_log_key), Some(ctx.ts), ctx.budget)
-        .await?
-        .into_iter()
-        .next()
-        .flatten();
-      let mut delete_log = match raw {
-        Some(bytes) => decode_delete_log(&bytes)?,
-        None => Vec::new(),
-      };
-      let overflow = update_delete_log(&mut delete_log, &cleanup_li, delete_ts);
-      mutation_li.push(CatalogMutation::put(
-        &delete_log_key,
-        &encode_delete_log(&delete_log)?,
-      ));
-      let next_graph_epoch = if overflow {
-        state.graph_epoch.saturating_add(1)
-      } else {
-        state.graph_epoch
-      };
-      (delete_ts, next_graph_epoch)
-    };
+    let (delete_ts, next_graph_epoch) = self
+      .stage_delete_log_update(&state, &cleanup_li, ctx, &mut mutation_li)
+      .await?;
     // Normal merges preserve `graph_epoch` so unrelated warm vector caches stay
-    // hot; bounded change-log entries drive targeted invalidation, and only
+    // hot; bounded change-log entries drive targeted eviction, and only
     // overflow rotates `graph_epoch`.
     let next_state = HnswState {
       entry: next_entry.map(|(entry, _)| entry),
@@ -443,6 +417,45 @@ impl<B: KvStore> KvHnswIndex<B> {
       next_delete_epoch: next_state.delete_epoch,
       processed_n,
     })
+  }
+
+  /// Appends tombstone cleanup entries into the bounded delete log and returns
+  /// `(next_delete_epoch, next_graph_epoch)`.
+  async fn stage_delete_log_update(
+    &self,
+    state: &HnswState,
+    cleanup_li: &[u64],
+    ctx: ReadCtx<'_>,
+    mutation_li: &mut Vec<CatalogMutation>,
+  ) -> Result<(u64, u64)> {
+    if cleanup_li.is_empty() {
+      return Ok((state.delete_epoch, state.graph_epoch));
+    }
+    let ts =
+      hlc_to_tso_u64(ctx.ts).map_err(|err| Error::Catalog(anydb_catalog::Error::Wire(err)))?;
+    let delete_ts = state.delete_epoch.saturating_add(1).max(ts);
+    let delete_log_key = self.delete_log_key();
+    let raw = self
+      .batch_get_at(from_ref(&delete_log_key), Some(ctx.ts), ctx.budget)
+      .await?
+      .into_iter()
+      .next()
+      .flatten();
+    let mut delete_log = match raw {
+      Some(bytes) => decode_delete_log(&bytes)?,
+      None => Vec::new(),
+    };
+    let overflow = update_delete_log(&mut delete_log, cleanup_li, delete_ts);
+    mutation_li.push(CatalogMutation::put(
+      &delete_log_key,
+      &encode_delete_log(&delete_log)?,
+    ));
+    let next_graph_epoch = if overflow {
+      state.graph_epoch.saturating_add(1)
+    } else {
+      state.graph_epoch
+    };
+    Ok((delete_ts, next_graph_epoch))
   }
 
   /// Aligns the local queue view with the persisted prefix just observed.
@@ -480,8 +493,47 @@ impl<B: KvStore> KvHnswIndex<B> {
       cache_epoch: ctx.cache_epoch,
       observed: ctx.observed,
     };
+    let selected_li = self
+      .select_merge_neighbors(node, vector, level, (entry, top_level), config, merge_ctx)
+      .await?;
+
+    // Seed all layers for `node` first while keeping any higher layers already
+    // present from an earlier write, then replace `0..=level` with `selected_li`.
+    let mut node_layers = seed_layers(existing_layers, level);
+    let mut back_edges: Vec<BackEdge> = Vec::new();
+    for (layer, node_slot) in node_layers.iter_mut().enumerate().take(level + 1) {
+      let selected = selected_li
+        .iter()
+        .find_map(|(selected_layer, list)| (*selected_layer == layer).then(|| list.clone()))
+        .unwrap_or_default();
+      *node_slot = selected.clone();
+      if !selected.is_empty() {
+        self
+          .collect_back_edges_at_layer(node, layer, config.m, &selected, merge_ctx, &mut back_edges)
+          .await?;
+      }
+    }
+    apply_merge_overlay(overlay, node, node_layers, back_edges);
+    if level > top_level {
+      Ok((node, level))
+    } else {
+      Ok((entry, top_level))
+    }
+  }
+
+  /// Searches top-down from `entry` and collects nearest neighbor IDs per layer.
+  async fn select_merge_neighbors(
+    &self,
+    node: u64,
+    vector: &CachedVector,
+    level: usize,
+    entry: (u64, usize),
+    config: HnswConfig,
+    merge_ctx: ReadCtx<'_>,
+  ) -> Result<Vec<(usize, Vec<u64>)>> {
+    let (entry_id, top_level) = entry;
     let query = QueryVec::Cached(vector);
-    let mut best = entry;
+    let mut best = entry_id;
     let mut layer = top_level;
     while layer > level {
       best = self.greedy_at(query, best, layer, merge_ctx).await?;
@@ -507,99 +559,69 @@ impl<B: KvStore> KvHnswIndex<B> {
       }
       layer -= 1;
     }
+    Ok(selected_li)
+  }
 
-    // Seed all layers for `node` first while keeping any higher layers already
-    // present from an earlier write, then replace `0..=level` with `selected_li`.
-    let mut node_layers = seed_layers(existing_layers, level);
-    let mut back_edges: Vec<BackEdge> = Vec::new();
-    for (layer, node_slot) in node_layers.iter_mut().enumerate().take(level + 1) {
-      let selected = selected_li
-        .iter()
-        .find_map(|(selected_layer, list)| (*selected_layer == layer).then(|| list.clone()))
-        .unwrap_or_default();
-      *node_slot = selected.clone();
-      if selected.is_empty() {
+  /// Loads neighbor lists at `layer`, inserts reverse links to `node`, and
+  /// prunes overflowing neighbor lists back within `degree_of(m, layer)`.
+  async fn collect_back_edges_at_layer(
+    &self,
+    node: u64,
+    layer: usize,
+    m: usize,
+    selected: &[u64],
+    merge_ctx: ReadCtx<'_>,
+    back_edges: &mut Vec<BackEdge>,
+  ) -> Result<()> {
+    let overlay_ref = merge_ctx.overlay;
+    let data_li = self.load_node_li(layer, selected, merge_ctx).await?;
+    let mut pending: Vec<PendingNeighbor> = Vec::with_capacity(selected.len());
+    for neighbor in selected {
+      let Some(data) = data_li.get(neighbor) else {
+        continue;
+      };
+      if data.tombstone {
         continue;
       }
-      let data_li = self.load_node_li(layer, &selected, merge_ctx).await?;
-      let mut pending: Vec<PendingNeighbor> = Vec::with_capacity(selected.len());
-      for neighbor in &selected {
-        let Some(data) = data_li.get(neighbor) else {
-          continue;
-        };
-        if data.tombstone {
-          continue;
-        }
-        let mut list = data
-          .neighbor_li
-          .as_deref()
-          .map(<[u64]>::to_vec)
-          .unwrap_or_default();
-        if !list.contains(&node) {
-          list.push(node);
-        }
-        let seed =
-          (!overlay.contains_key(neighbor)).then(|| seed_layers(data.layer_li.as_deref(), layer));
-        pending.push(PendingNeighbor {
-          neighbor: *neighbor,
-          list,
-          vector: data.vector.clone(),
-          seed,
-        });
+      let mut list = data
+        .neighbor_li
+        .as_deref()
+        .map(<[u64]>::to_vec)
+        .unwrap_or_default();
+      if !list.contains(&node) {
+        list.push(node);
       }
-      let degree = degree_of(config.m, layer);
-      let mut prune_id_li: Vec<u64> = Vec::new();
-      for item in &pending {
-        if item.list.len() > degree {
-          prune_id_li.extend(item.list.iter().copied());
-        }
-      }
-      let prune_data: HashMap<u64, NodeData> = if prune_id_li.is_empty() {
-        HashMap::new()
-      } else {
-        self.load_node_li(layer, &prune_id_li, merge_ctx).await?
-      };
-      for item in pending {
-        let list = self.prune_list(item.vector.as_ref(), item.list, degree, &prune_data)?;
-        back_edges.push(BackEdge {
-          layer,
-          neighbor: item.neighbor,
-          list,
-          seed: item.seed,
-        });
-      }
-    }
-    if let Some(existing_overlay) = overlay.get_mut(&node) {
-      if existing_overlay.layer_li.len() < node_layers.len() {
-        existing_overlay
-          .layer_li
-          .resize(node_layers.len(), Vec::new());
-      }
-      for (layer_idx, list) in node_layers.into_iter().enumerate() {
-        existing_overlay.layer_li[layer_idx] = list;
-      }
-    } else {
-      overlay.insert(
-        node,
-        NodeAdj {
-          layer_li: node_layers,
-        },
-      );
-    }
-    for edge in back_edges {
-      let entry_adj = overlay.entry(edge.neighbor).or_insert_with(|| NodeAdj {
-        layer_li: edge.seed.unwrap_or_default(),
+      let seed = (!overlay_ref.is_some_and(|map| map.contains_key(neighbor)))
+        .then(|| seed_layers(data.layer_li.as_deref(), layer));
+      pending.push(PendingNeighbor {
+        neighbor: *neighbor,
+        list,
+        vector: data.vector.clone(),
+        seed,
       });
-      if entry_adj.layer_li.len() <= edge.layer {
-        entry_adj.layer_li.resize(edge.layer + 1, Vec::new());
+    }
+    let degree = degree_of(m, layer);
+    let mut prune_id_li: Vec<u64> = Vec::new();
+    for item in &pending {
+      if item.list.len() > degree {
+        prune_id_li.extend(item.list.iter().copied());
       }
-      entry_adj.layer_li[edge.layer] = edge.list;
     }
-    if level > top_level {
-      Ok((node, level))
+    let prune_data: HashMap<u64, NodeData> = if prune_id_li.is_empty() {
+      HashMap::new()
     } else {
-      Ok((entry, top_level))
+      self.load_node_li(layer, &prune_id_li, merge_ctx).await?
+    };
+    for item in pending {
+      let list = self.prune_list(item.vector.as_ref(), item.list, degree, &prune_data)?;
+      back_edges.push(BackEdge {
+        layer,
+        neighbor: item.neighbor,
+        list,
+        seed: item.seed,
+      });
     }
+    Ok(())
   }
 
   /// Keeps only the nearest live neighbors of one node at one level.
@@ -637,6 +659,41 @@ impl<B: KvStore> KvHnswIndex<B> {
     });
     scored.truncate(degree);
     Ok(scored.into_iter().map(|(neighbor, _)| neighbor).collect())
+  }
+}
+
+/// Applies the merged node layers and pruned back-edges into `overlay`.
+fn apply_merge_overlay(
+  overlay: &mut AdjMap,
+  node: u64,
+  node_layers: Vec<Vec<u64>>,
+  back_edges: Vec<BackEdge>,
+) {
+  if let Some(existing_overlay) = overlay.get_mut(&node) {
+    if existing_overlay.layer_li.len() < node_layers.len() {
+      existing_overlay
+        .layer_li
+        .resize(node_layers.len(), Vec::new());
+    }
+    for (layer_idx, list) in node_layers.into_iter().enumerate() {
+      existing_overlay.layer_li[layer_idx] = list;
+    }
+  } else {
+    overlay.insert(
+      node,
+      NodeAdj {
+        layer_li: node_layers,
+      },
+    );
+  }
+  for edge in back_edges {
+    let entry_adj = overlay.entry(edge.neighbor).or_insert_with(|| NodeAdj {
+      layer_li: edge.seed.unwrap_or_default(),
+    });
+    if entry_adj.layer_li.len() <= edge.layer {
+      entry_adj.layer_li.resize(edge.layer + 1, Vec::new());
+    }
+    entry_adj.layer_li[edge.layer] = edge.list;
   }
 }
 

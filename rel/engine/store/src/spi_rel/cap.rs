@@ -253,11 +253,8 @@ impl<S: KvStore + Clone> RelAutoId for KvRelEngine<S> {
   async fn fetch_range(&self, table: TableId, col: ColId, budget: u32) -> RelResult<IdRange> {
     let (org_id, db_id) = {
       let state = self.state.borrow();
-      state
-        .meta
-        .table_map
-        .get(&table)
-        .map_or((0, 0), |meta| (meta.org_id.get(), meta.db_id.get()))
+      let meta = state.table_meta(table)?;
+      (meta.org_id.get(), meta.db_id.get())
     };
     let key = autoid_key_for(org_id, db_id, table, col);
     for _ in 0..MAX_AUTOID_CAS_ROUND {
@@ -269,20 +266,29 @@ impl<S: KvStore + Clone> RelAutoId for KvRelEngine<S> {
           return Err(err.into());
         }
       };
-      let start = match &cur_raw {
+      let last_allocated = match &cur_raw {
         Some(bytes) => {
           let Ok(arr): Result<[u8; 8], _> = bytes.as_slice().try_into() else {
             let _ = kv_txn.rollback().await;
             return Err(RelErr::TypeMismatch(Box::from("corrupt autoid watermark")));
           };
           let val = i64::from_be_bytes(arr);
-          if val < 1 {
+          if val < 0 {
             let _ = kv_txn.rollback().await;
             return Err(RelErr::TypeMismatch(Box::from("corrupt autoid watermark")));
           }
           val
         }
-        None => 1,
+        None => 0,
+      };
+      if budget == 0 {
+        kv_txn.rollback().await?;
+        return IdRange::new(last_allocated.saturating_add(1), 0);
+      }
+      let Some(start) = last_allocated.checked_add(1) else {
+        // reason: surface AutoIdExhausted instead of masking it with rollback errors
+        let _ = kv_txn.rollback().await;
+        return Err(RelErr::AutoIdExhausted);
       };
       let range = match IdRange::new(start, budget) {
         Ok(range) => range,
@@ -291,10 +297,6 @@ impl<S: KvStore + Clone> RelAutoId for KvRelEngine<S> {
           return Err(err);
         }
       };
-      if budget == 0 {
-        kv_txn.rollback().await?;
-        return Ok(range);
-      }
       let fence = match self.kv.shard_fence(&key) {
         Ok(fence) => fence,
         Err(err) => {
@@ -307,7 +309,8 @@ impl<S: KvStore + Clone> RelAutoId for KvRelEngine<S> {
       } else {
         WriteCond::IfAbsent
       };
-      if let Err(err) = kv_txn.put_cond(key.clone(), range.end().to_be_bytes().to_vec(), cond) {
+      let next_watermark = range.end() - 1;
+      if let Err(err) = kv_txn.put_cond(key.clone(), next_watermark.to_be_bytes().to_vec(), cond) {
         let _ = kv_txn.rollback().await;
         return Err(err.into());
       }

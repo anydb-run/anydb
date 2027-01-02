@@ -7,7 +7,9 @@ use std::{collections::VecDeque, future::Future, mem};
 
 use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind, Tso, now_instant};
 use anydb_spi_kv::{CdcCursor, CdcOldEvent, CdcOldValue, CdcOp, CdcSource, KvErr};
-use anydb_spi_type::{CommitTs, DatabaseId, EngineId, KeyspaceCodec, KeyspaceSlot, TenantId};
+use anydb_spi_type::{
+  CommitTs, DatabaseId, EngineId, KeyspaceCodec, KeyspaceSlot, TableId, TenantId,
+};
 use hio_exec::timeout;
 use hio_sync::{AbortSource, AbortToken};
 use hlc_clock::HlcTs;
@@ -345,10 +347,6 @@ impl<S: CdcSource> CdcPipeline<S> {
     if !self.source.is_keyspace_scoped() {
       return None;
     }
-    // Physical keys starting with `b'x'` belong to another keyspace.
-    if raw_key.len() >= 4 && raw_key[0] == b'x' {
-      return None;
-    }
     Some(raw_key.to_vec())
   }
 
@@ -463,21 +461,21 @@ impl<S: CdcSource> CdcPipeline<S> {
       return Ok(None);
     }
     let mut mutation_buf = Vec::with_capacity(take);
-    mutation_buf.extend(
-      self
-        .spill_li
-        .iter()
-        .take(take)
-        .map(|change| LogicalMutation {
-          table_id: change.table_id(),
-          key: &change.key,
-          change: change.mutation_change(),
-          old_value: change.old_value.as_deref(),
-          start_ts: CommitTs::new(tso_to_hlc(change.start_ts)),
-          commit_ts: CommitTs::new(tso_to_hlc(change.commit_ts)),
-          origin: change.origin,
-        }),
-    );
+    for change in self.spill_li.iter().take(take) {
+      let table_id = match change.try_table_id()? {
+        Some(id) => id,
+        None => TableId::new(0),
+      };
+      mutation_buf.push(LogicalMutation {
+        table_id,
+        key: &change.key,
+        change: change.mutation_change(),
+        old_value: change.old_value.as_deref(),
+        start_ts: CommitTs::new(tso_to_hlc(change.start_ts)),
+        commit_ts: CommitTs::new(tso_to_hlc(change.commit_ts)),
+        origin: change.origin,
+      });
+    }
     let encoded = {
       let logical = LogicalBatch {
         engine,

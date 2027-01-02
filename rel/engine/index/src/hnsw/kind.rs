@@ -55,11 +55,31 @@ enum HnswKindWire {
   NonRegistrable(u8, u32, u32),
 }
 
+/// Encodes the durable HNSW index-kind payload after validating [`HnswKindConfig::in_range`].
+pub fn try_encode_hnsw_kind_raw(config: HnswKindConfig, registrable: bool) -> Result<Vec<u8>> {
+  if !config.in_range() {
+    return Err(Error::CorruptEntry("hnsw kind parameters"));
+  }
+  let metric = config.metric.code();
+  let m = u32::try_from(config.m).map_err(|_| Error::CorruptEntry("hnsw kind parameters"))?;
+  let ef_construction = u32::try_from(config.ef_construction)
+    .map_err(|_| Error::CorruptEntry("hnsw kind parameters"))?;
+  let wire = if registrable {
+    HnswKindWire::Registered(metric, m, ef_construction)
+  } else {
+    HnswKindWire::NonRegistrable(metric, m, ef_construction)
+  };
+  Ok(icode::encode(&wire))
+}
+
 /// Encodes the durable HNSW index-kind payload.
+///
+/// Legacy infallible wrapper kept for downstream callers that still expect
+/// `Vec<u8>`; new callers should prefer [`try_encode_hnsw_kind_raw`].
 pub fn encode_hnsw_kind_raw(config: HnswKindConfig, registrable: bool) -> Vec<u8> {
   let metric = config.metric.code();
-  let m = u32::try_from(config.m).unwrap_or(u32::MAX);
-  let ef_construction = u32::try_from(config.ef_construction).unwrap_or(u32::MAX);
+  let m = config.m.min(u32::MAX as usize) as u32;
+  let ef_construction = config.ef_construction.min(u32::MAX as usize) as u32;
   let wire = if registrable {
     HnswKindWire::Registered(metric, m, ef_construction)
   } else {

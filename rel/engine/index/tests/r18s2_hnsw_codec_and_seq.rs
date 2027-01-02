@@ -9,8 +9,8 @@ use anydb_catalog::{CatalogMutation, autoid_key, commit_mutation_li};
 #[cfg(feature = "expr-index")]
 use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId, UnaryOp};
 use anydb_index::{
-  DELTA_TAG, Error, Handle, KvHnsw, KvHnswIndex, VectorMetric, decode_node_layers,
-  encode_node_layers,
+  DELTA_TAG, Error, Handle, HnswKindConfig, KvHnsw, KvHnswIndex, META_TAG, VectorMetric,
+  decode_hnsw_kind_raw, decode_node_layers, encode_node_layers, try_encode_hnsw_kind_raw,
 };
 #[cfg(feature = "expr-index")]
 use anydb_index::{Row, compile_expr, encode_expr_with_params, is_binary_expr};
@@ -298,6 +298,89 @@ fn node_seq_key_lives_under_index_prefix_not_global_autoid() -> TestResult {
       .filter(|key| key.starts_with(&prefix))
       .collect();
     assert_eq!(remaining, vec![seq_key]);
+    Ok::<(), Error>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn gv7_76_try_encode_hnsw_kind_raw_validates_bounds_and_roundtrips() -> TestResult {
+  let valid = HnswKindConfig::new(VectorMetric::Cosine, 16, 64);
+  let raw = try_encode_hnsw_kind_raw(valid, true)?;
+  let decoded = decode_hnsw_kind_raw(&raw)?;
+  assert_eq!(decoded.config, valid);
+  assert!(decoded.registrable);
+
+  for bad in [
+    HnswKindConfig::new(VectorMetric::L2, 1, 64),
+    HnswKindConfig::new(VectorMetric::L2, 101, 64),
+    HnswKindConfig::new(VectorMetric::L2, 16, 3),
+    HnswKindConfig::new(VectorMetric::L2, 16, 1001),
+    HnswKindConfig::new(VectorMetric::L2, usize::MAX, 64),
+  ] {
+    assert!(matches!(
+      try_encode_hnsw_kind_raw(bad, false),
+      Err(Error::CorruptEntry("hnsw kind parameters"))
+    ));
+  }
+  Ok(())
+}
+
+#[test]
+fn gv7_29_config_and_state_reject_out_of_range_bounds() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
+    let budget = TimeoutBudget::empty();
+
+    // 1. 17B config with dim == 0 or m > HNSW_M_MAX or ef > HNSW_EF_CONSTRUCTION_MAX must fail.
+    for (idx_id, m, ef, dim) in [
+      (18210, 16_u32, 64_u32, 0_u32),
+      (18211, 101, 200, 2),
+      (18212, 16, 1001, 2),
+    ] {
+      let s = spec(idx_id);
+      let mut idx = KvHnswIndex::new(kv.clone(), s.clone(), VectorMetric::L2, 8)?;
+      let mut raw_cfg = [0_u8; 17];
+      raw_cfg[0] = 0; // VectorMetric::L2
+      raw_cfg[1..5].copy_from_slice(&m.to_le_bytes());
+      raw_cfg[5..9].copy_from_slice(&ef.to_le_bytes());
+      raw_cfg[9..13].copy_from_slice(&16_u32.to_le_bytes());
+      raw_cfg[13..17].copy_from_slice(&dim.to_le_bytes());
+      let mut meta_key = s.base_prefix()?;
+      meta_key.push(META_TAG);
+      commit_mutation_li(&kv, vec![CatalogMutation::put(&meta_key, &raw_cfg)], budget).await?;
+      let err = idx
+        .put_node(1, &[1.0, 2.0], &[], budget)
+        .await
+        .expect_err("out-of-range HnswConfig must fail");
+      assert!(matches!(err, Error::CorruptEntry("hnsw config parameters")));
+    }
+
+    // 2. 29B state with top_level > MAX_LEVEL_CAP or absent entry with non-zero top_level must fail.
+    for (idx_id, flags, top_level, entry) in [
+      (18213, 0x01_u8, 65_u32, 1_u64),
+      (18214, 0x00_u8, 1_u32, 0_u64),
+    ] {
+      let s = spec(idx_id);
+      let mut idx = KvHnswIndex::new(kv.clone(), s.clone(), VectorMetric::L2, 8)?;
+      let mut raw_state = [0_u8; 29];
+      raw_state[0] = flags;
+      raw_state[1..5].copy_from_slice(&top_level.to_le_bytes());
+      raw_state[5..13].copy_from_slice(&entry.to_le_bytes());
+      commit_mutation_li(
+        &kv,
+        vec![CatalogMutation::put(&s.state_key()?, &raw_state)],
+        budget,
+      )
+      .await?;
+      let err = idx
+        .put_node(1, &[1.0, 2.0], &[], budget)
+        .await
+        .expect_err("out-of-range HnswState must fail");
+      assert!(matches!(err, Error::CorruptEntry("hnsw state parameters")));
+    }
     Ok::<(), Error>(())
   }))?;
   Ok(())

@@ -411,8 +411,7 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
     let mut start = 0usize;
     while start < row_cnt {
       let end = start.saturating_add(block_size).min(row_cnt);
-      let payload = encode_chunk_range(col_ty, chunk, start, end)?;
-      let frame = pack_spill_frame(&payload)?;
+      let frame = pack_spill_block(col_ty, chunk, start, end)?;
       builder.push_frame(&frame)?;
       start = end;
     }

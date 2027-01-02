@@ -91,17 +91,23 @@ impl GinDocKey {
   /// [`AutoIdKind::GinDoc`] domain so two indices never collide or share a
   /// watermark, while an unscoped sequence stays at `(0, 0)`.
   #[inline]
-  pub(crate) const fn auto_id_key(self) -> AutoIdKey {
+  pub(crate) fn try_auto_id_key(self) -> Result<AutoIdKey> {
     if self.scoped {
-      AutoIdKey::domain(
+      let table_id = u64::try_from(self.phys_table_id)
+        .map_err(|_| Error::CorruptRow("invalid fts phys_table_id"))?;
+      Ok(AutoIdKey::domain(
         AutoIdKind::GinDoc,
         self.org_id.get(),
         self.db_id.get(),
-        self.phys_table_id as u64,
+        table_id,
         self.index_id.get(),
-      )
+      ))
     } else {
-      AutoIdKey::system(AutoIdKind::GinDoc, self.org_id.get(), self.db_id.get())
+      Ok(AutoIdKey::system(
+        AutoIdKind::GinDoc,
+        self.org_id.get(),
+        self.db_id.get(),
+      ))
     }
   }
 }
@@ -150,7 +156,7 @@ pub trait GinDocAlloc {
 
 impl<S: AutoIdStore> GinDocAlloc for BoundedAutoIdCache<S> {
   async fn next_doc_id(&self, key: GinDocKey, now_ms: u64, budget: TimeoutBudget) -> Result<u64> {
-    let auto_key = key.auto_id_key();
+    let auto_key = key.try_auto_id_key()?;
     let raw = self
       .alloc_one_budget(auto_key, AutoIdKind::GinDoc, now_ms, budget)
       .await?;

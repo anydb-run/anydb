@@ -32,7 +32,8 @@ use crc32c_simd::crc32c;
 use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt, HashSet, hash64};
 use tier_codec::{
-  DEFAULT_MAX_FRAME_RAW_BYTES, DefaultCodecPolicy, TierProfile, pack_crc_frame, unpack_crc_frame,
+  CodecError, CodecKind, DEFAULT_MAX_FRAME_RAW_BYTES, DefaultCodecPolicy, TierProfile,
+  with_local_tier_codec,
 };
 
 use crate::{
@@ -43,28 +44,6 @@ use crate::{
   runtime_filter::{RuntimeFilter, canonical_hash, probe_blob},
 };
 
-/// Packs one spill block into a CRC32C-verified `tier_codec` frame.
-pub(crate) fn pack_spill_frame(payload: &[u8]) -> Result<Vec<u8>> {
-  let policy = DefaultCodecPolicy::new();
-  Ok(pack_crc_frame(
-    &[],
-    TierProfile::Hot,
-    payload,
-    &policy,
-    crc32c,
-  )?)
-}
-
-/// Verifies CRC32C and unpacks one spill block frame.
-pub(crate) fn unpack_spill_frame(raw: &[u8]) -> Result<Vec<u8>> {
-  Ok(unpack_crc_frame(
-    &[],
-    raw,
-    DEFAULT_MAX_FRAME_RAW_BYTES,
-    crc32c,
-  )?)
-}
-
 include!("spill/device.rs");
 
 include!("spill/discard.rs");
@@ -74,5 +53,7 @@ include!("spill/manager.rs");
 include!("spill/reader.rs");
 
 include!("spill/text_lane.rs");
+
+include!("spill/block_v3.rs");
 
 include!("spill/codec.rs");

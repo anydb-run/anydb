@@ -80,6 +80,20 @@ pub(crate) fn decode_segment(raw: &[u8]) -> Result<Vec<RowImage>, EngineError> {
   Ok(row_li)
 }
 
+fn validate_after_event_flags(
+  event: Event,
+  has_old: bool,
+  has_new: bool,
+) -> Result<(), EngineError> {
+  match (event, has_old, has_new) {
+    (Event::Insert, true, _)
+    | (Event::Delete, _, true)
+    | (Event::Truncate, true, _)
+    | (Event::Truncate, _, true) => Err(corrupt()),
+    _ => Ok(()),
+  }
+}
+
 /// Encodes and frames a unified `AFTER` event queue segment.
 pub(crate) fn encode_after_segment(item_li: &[AfterEvent]) -> Result<Vec<u8>, EngineError> {
   let count = u32::try_from(item_li.len()).map_err(|_| corrupt())?;
@@ -99,9 +113,10 @@ pub(crate) fn encode_after_segment(item_li: &[AfterEvent]) -> Result<Vec<u8>, En
   let mut out = Vec::with_capacity(capacity);
   out.extend_from_slice(&count.to_le_bytes());
   for item in item_li {
-    let flags = (item.event as u8)
-      | (u8::from(item.old.is_some()) << 2)
-      | (u8::from(item.new.is_some()) << 3);
+    let has_old = item.old.is_some();
+    let has_new = item.new.is_some();
+    validate_after_event_flags(item.event, has_old, has_new)?;
+    let flags = (item.event as u8) | (u8::from(has_old) << 2) | (u8::from(has_new) << 3);
     out.push(flags);
     out.extend_from_slice(&item.queue_scope.to_le_bytes());
     out.extend_from_slice(&item.target_col_li_idx.to_le_bytes());
@@ -125,6 +140,9 @@ pub(crate) fn decode_after_segment(raw: &[u8]) -> Result<Vec<AfterEvent>, Engine
   let mut item_li = Vec::with_capacity(count.min(remaining).min(ROW_HINT_MAX));
   for _ in 0..count {
     let flags = take_u8(raw_body, &mut offset)?;
+    if flags & 0xF0 != 0 {
+      return Err(corrupt());
+    }
     let event = match flags & 0x03 {
       0 => Event::Insert,
       1 => Event::Update,
@@ -134,6 +152,7 @@ pub(crate) fn decode_after_segment(raw: &[u8]) -> Result<Vec<AfterEvent>, Engine
     };
     let has_old = flags & 0x04 != 0;
     let has_new = flags & 0x08 != 0;
+    validate_after_event_flags(event, has_old, has_new)?;
     let queue_scope = take_u32(raw_body, &mut offset)?;
     let target_col_li_idx = take_u32(raw_body, &mut offset)?;
     let old = if has_old {

@@ -550,3 +550,59 @@ fn drop_run_keeps_surviving_runs_in_write_order() -> TestResult {
   }))?;
   Ok(())
 }
+
+#[test]
+fn fd2_41_pspr_v3_container_rejects_v2_header_and_corrupt_block() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(Box::pin(async {
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let mut manager = SpillManager::new(MemSpillDevice::new(), 1 << 20);
+    let data = chunk(&[(10, "alpha-payload"), (20, "beta-payload")])?;
+    let id = manager
+      .write_run(0, &data, RunFilterKind::None, &mut ctx)
+      .await?;
+
+    let saved = manager
+      .device()
+      .ok_or("busy device")?
+      .raw(id)
+      .ok_or("missing run")?
+      .to_vec();
+    assert_eq!(saved.get(..5), Some(&b"PSPR\x03"[..]));
+
+    // Downgrading version byte to v2 must fail closed without a legacy reader fallback.
+    let mut legacy_v2 = saved.clone();
+    legacy_v2[4] = 2;
+    manager
+      .device_mut()
+      .ok_or("busy device")?
+      .overwrite(id, legacy_v2);
+    let col_ty = vec![SqlType::Int8, SqlType::Text];
+    let v2_err = match manager.read_run(id, &col_ty, None, &mut ctx).await {
+      Err(err) => err,
+      Ok(_) => return Err("legacy PSPR v2 header must be rejected".into()),
+    };
+    assert!(matches!(
+      v2_err,
+      Error::CorruptSpill("run header is invalid")
+    ));
+
+    // Restoring v3 and flipping one byte in the block CRC must fail when loading the block.
+    let mut bad_block = saved;
+    if let Some(last) = bad_block.last_mut() {
+      *last ^= 0x80;
+    }
+    manager
+      .device_mut()
+      .ok_or("busy device")?
+      .overwrite(id, bad_block);
+    let block_err = match manager.read_run(id, &col_ty, None, &mut ctx).await {
+      Err(err) => err,
+      Ok(_) => return Err("corrupt v3 block checksum must fail".into()),
+    };
+    assert!(matches!(block_err, Error::Frame(_)));
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}

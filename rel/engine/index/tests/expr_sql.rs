@@ -166,7 +166,13 @@ fn legacy_expression_and_corrupt_bytes_are_rejected() -> Result<(), Box<dyn erro
     compile_expr(&legacy_magic_v3, vec![ColId::new(1)]),
     Err(Error::BadExprRaw)
   ));
-  let tagged_corrupt = [0x00_u8, 0xFF, 0xFF];
+  let legacy_zero_tag = [0x00_u8, 0xFF, 0xFF];
+  assert!(!anydb_index::is_binary_expr(&legacy_zero_tag));
+  assert!(matches!(
+    compile_expr(&legacy_zero_tag, Vec::new()),
+    Err(Error::BadExprRaw)
+  ));
+  let tagged_corrupt = [b'I', b'D', b'X', b'E', 1, 0, 0, 0, 0xFF, 0, 0, 0, 0];
   assert!(anydb_index::is_binary_expr(&tagged_corrupt));
   assert!(matches!(
     compile_expr(&tagged_corrupt, Vec::new()),
@@ -174,6 +180,27 @@ fn legacy_expression_and_corrupt_bytes_are_rejected() -> Result<(), Box<dyn erro
   ));
   let mut raw = encode_expr(&[ExprNode::Int8(1)], &[], ExprId(0))?;
   assert!(anydb_index::is_binary_expr(&raw));
+
+  // Any CRC bitflip, version bump, or non-zero incompat_flags must be rejected.
+  let mut flipped = raw.clone();
+  flipped[8] ^= 0x01;
+  assert!(matches!(
+    compile_expr(&flipped, Vec::new()),
+    Err(Error::BadExprRaw)
+  ));
+  let mut bad_ver = raw.clone();
+  bad_ver[4] = 2;
+  assert!(matches!(
+    compile_expr(&bad_ver, Vec::new()),
+    Err(Error::BadExprRaw)
+  ));
+  let mut bad_incompat = raw.clone();
+  bad_incompat[6] = 1;
+  assert!(matches!(
+    compile_expr(&bad_incompat, Vec::new()),
+    Err(Error::BadExprRaw)
+  ));
+
   raw.pop();
   assert!(matches!(
     compile_expr(&raw, Vec::new()),

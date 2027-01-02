@@ -1,7 +1,7 @@
 //! Deterministic SQL rendering and partition-column remapping for
 //! serialized [`ExprPlan`](crate::ExprPlan) payloads.
 
-use core::fmt::Write as _;
+use core::fmt::{Display, Write as _};
 
 use anydb_base::{ColId, OwnedDatum};
 use anydb_expr::{BinaryOp, ExprId, ExprNode, UnaryOp};
@@ -71,112 +71,27 @@ where
     }
     ExprNode::Null => out.push_str("NULL"),
     ExprNode::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
-    ExprNode::Int1(v) => {
-      let _ = write!(out, "{v}");
-    }
-    ExprNode::Uint1(v) => {
-      let _ = write!(out, "{v}");
-    }
-    ExprNode::Int2(v) => {
-      let _ = write!(out, "{v}");
-    }
-    ExprNode::Uint2(v) => {
-      let _ = write!(out, "{v}");
-    }
-    ExprNode::Int4(v) => {
-      let _ = write!(out, "{v}");
-    }
-    ExprNode::Uint4(v) => {
-      let _ = write!(out, "{v}");
-    }
-    ExprNode::Int8(v) => {
-      let _ = write!(out, "{v}");
-    }
-    ExprNode::Uint8(v) => {
-      let _ = write!(out, "{v}");
-    }
-    ExprNode::Int128(v) => {
-      let _ = write!(out, "{}", v.get());
-    }
-    ExprNode::Uint128(v) => {
-      let _ = write!(out, "{}", v.get());
-    }
+    ExprNode::Int1(v) => push_fmt(v, out),
+    ExprNode::Uint1(v) => push_fmt(v, out),
+    ExprNode::Int2(v) => push_fmt(v, out),
+    ExprNode::Uint2(v) => push_fmt(v, out),
+    ExprNode::Int4(v) => push_fmt(v, out),
+    ExprNode::Uint4(v) => push_fmt(v, out),
+    ExprNode::Int8(v) => push_fmt(v, out),
+    ExprNode::Uint8(v) => push_fmt(v, out),
+    ExprNode::Int128(v) => push_fmt(&v.get(), out),
+    ExprNode::Uint128(v) => push_fmt(&v.get(), out),
     ExprNode::Float4(v) => write_float4(*v, out),
     ExprNode::Float8(v) => write_float8(*v, out),
     ExprNode::Text(text) => write_sql_str(text, out),
     ExprNode::Bytea(raw) => write_bytea(raw, out),
     ExprNode::Uuid(bytes) => write_uuid(bytes, out),
-    ExprNode::Column(slot) => {
-      let col_id = plan
-        .referenced_col_li()
-        .get(*slot as usize)
-        .copied()
-        .ok_or(Error::InvalidSpec("column slot out of range"))?;
-      match col_name(col_id) {
-        Some(name) => {
-          // Always quote: the index layer has no dialect keyword table, so a
-          // bare identifier could be a reserved word and fail to reparse.
-          out.push('"');
-          for ch in name.chars() {
-            if ch == '"' {
-              out.push('"');
-            }
-            out.push(ch);
-          }
-          out.push('"');
-        }
-        None => {
-          let _ = write!(out, "att{}", col_id.get());
-        }
-      }
-    }
-    ExprNode::Param(slot) => match plan.param_li().get(*slot as usize) {
-      Some(OwnedDatum::Text(text)) => write_sql_str(text.as_str(), out),
-      Some(OwnedDatum::Bytea(raw)) => write_bytea(raw, out),
-      Some(OwnedDatum::MacAddr(bytes)) => write_mac_sql(bytes, "macaddr", out),
-      Some(OwnedDatum::MacAddr8(bytes)) => write_mac_sql(bytes, "macaddr8", out),
-      Some(OwnedDatum::Hash16(hash)) => write_hash(hash.as_slice(), "hash16", out),
-      Some(OwnedDatum::Hash32(hash)) => write_hash(hash.as_slice(), "hash32", out),
-      Some(OwnedDatum::Bit(bit)) => {
-        let view = bit.as_view();
-        out.push_str("B'");
-        for idx in 0..view.bit_len() {
-          out.push(if view.bit_at(idx) == Some(true) {
-            '1'
-          } else {
-            '0'
-          });
-        }
-        out.push('\'');
-      }
-      Some(OwnedDatum::TsVector(_)) => {
-        return Err(Error::InvalidSpec(
-          "tsvector parameter cannot be rendered as SQL",
-        ));
-      }
-      Some(OwnedDatum::TsQuery(_)) => {
-        return Err(Error::InvalidSpec(
-          "tsquery parameter cannot be rendered as SQL",
-        ));
-      }
-      _ => return Err(Error::InvalidSpec("unexpected parameter slot")),
-    },
+    ExprNode::Column(slot) => write_column_ref(plan, *slot, col_name, out)?,
+    ExprNode::Param(slot) => write_param_slot(plan, *slot, out)?,
     ExprNode::Unary { op, arg } => write_unary(plan, *op, *arg, col_name, out)?,
     ExprNode::Binary { op, left, right } => write_binary(plan, *op, *left, *right, col_name, out)?,
-    ExprNode::And(left, right) => {
-      out.push('(');
-      write_node(plan, *left, col_name, out)?;
-      out.push_str(" AND ");
-      write_node(plan, *right, col_name, out)?;
-      out.push(')');
-    }
-    ExprNode::Or(left, right) => {
-      out.push('(');
-      write_node(plan, *left, col_name, out)?;
-      out.push_str(" OR ");
-      write_node(plan, *right, col_name, out)?;
-      out.push(')');
-    }
+    ExprNode::And(left, right) => write_infix(plan, *left, " AND ", *right, col_name, out)?,
+    ExprNode::Or(left, right) => write_infix(plan, *left, " OR ", *right, col_name, out)?,
     ExprNode::Not(arg) => {
       out.push_str("(NOT ");
       write_node(plan, *arg, col_name, out)?;
@@ -187,30 +102,15 @@ where
       right,
       negated,
     } => {
-      out.push('(');
-      write_node(plan, *left, col_name, out)?;
-      out.push_str(if *negated {
+      let sep = if *negated {
         " IS NOT DISTINCT FROM "
       } else {
         " IS DISTINCT FROM "
-      });
-      write_node(plan, *right, col_name, out)?;
-      out.push(')');
+      };
+      write_infix(plan, *left, sep, *right, col_name, out)?;
     }
     ExprNode::Case { when_li, default } => {
-      let args = arg_slice(plan, when_li.start, when_li.end)?;
-      out.push_str("CASE");
-      for pair in args.as_chunks::<2>().0 {
-        out.push_str(" WHEN ");
-        write_node(plan, pair[0], col_name, out)?;
-        out.push_str(" THEN ");
-        write_node(plan, pair[1], col_name, out)?;
-      }
-      if !matches!(plan.node_li().get(default.0 as usize), Some(ExprNode::Null)) {
-        out.push_str(" ELSE ");
-        write_node(plan, *default, col_name, out)?;
-      }
-      out.push_str(" END");
+      write_case_expr(plan, when_li.start, when_li.end, *default, col_name, out)?;
     }
     ExprNode::Coalesce(range) => {
       let args = arg_slice(plan, range.start, range.end)?;
@@ -233,22 +133,154 @@ where
       out.push(')');
     }
     ExprNode::FuncCall { id, arg_li } => {
-      let args = arg_slice(plan, arg_li.start, arg_li.end)?;
-      if let Some(op) = id.row_cmp_op() {
-        // Stored predicates and expression keys keep the internal `__row_*`
-        // kernel id, but SQL text must use the row-comparison syntax so
-        // `pg_get_indexdef` and the `ON CONFLICT` arbiter can parse it back.
-        if args.len() < 2 || !args.len().is_multiple_of(2) {
-          return Err(Error::InvalidSpec("row comparison requires operand pairs"));
-        }
-        write_row_cmp(plan, args, op, col_name, out)?;
-      } else {
-        out.push_str(id.sql_name());
-        out.push('(');
-        write_arg_li(plan, args, col_name, out)?;
-        out.push(')');
-      }
+      write_func_call(plan, *id, arg_li.start, arg_li.end, col_name, out)?;
     }
+  }
+  Ok(())
+}
+
+#[inline]
+fn push_fmt<T: Display>(value: &T, out: &mut String) {
+  // reason: fmt::Write for String is infallible
+  let _ = write!(out, "{value}");
+}
+
+fn write_infix<F>(
+  plan: &ExprPlan,
+  left: ExprId,
+  sep: &str,
+  right: ExprId,
+  col_name: &F,
+  out: &mut String,
+) -> Result<()>
+where
+  F: Fn(ColId) -> Option<String>,
+{
+  out.push('(');
+  write_node(plan, left, col_name, out)?;
+  out.push_str(sep);
+  write_node(plan, right, col_name, out)?;
+  out.push(')');
+  Ok(())
+}
+
+fn write_column_ref<F>(plan: &ExprPlan, slot: u32, col_name: &F, out: &mut String) -> Result<()>
+where
+  F: Fn(ColId) -> Option<String>,
+{
+  let col_id = plan
+    .referenced_col_li()
+    .get(slot as usize)
+    .copied()
+    .ok_or(Error::InvalidSpec("column slot out of range"))?;
+  match col_name(col_id) {
+    Some(name) => {
+      // Always quote: the index layer has no dialect keyword table, so a
+      // bare identifier could be a reserved word and fail to reparse.
+      out.push('"');
+      for ch in name.chars() {
+        if ch == '"' {
+          out.push('"');
+        }
+        out.push(ch);
+      }
+      out.push('"');
+    }
+    None => {
+      // reason: fmt::Write for String is infallible
+      let _ = write!(out, "att{}", col_id.get());
+    }
+  }
+  Ok(())
+}
+
+fn write_param_slot(plan: &ExprPlan, slot: u32, out: &mut String) -> Result<()> {
+  match plan.param_li().get(slot as usize) {
+    Some(OwnedDatum::Text(text)) => write_sql_str(text.as_str(), out),
+    Some(OwnedDatum::Bytea(raw)) => write_bytea(raw, out),
+    Some(OwnedDatum::MacAddr(bytes)) => write_mac_sql(bytes, "macaddr", out),
+    Some(OwnedDatum::MacAddr8(bytes)) => write_mac_sql(bytes, "macaddr8", out),
+    Some(OwnedDatum::Hash16(hash)) => write_hash(hash.as_slice(), "hash16", out),
+    Some(OwnedDatum::Hash32(hash)) => write_hash(hash.as_slice(), "hash32", out),
+    Some(OwnedDatum::Bit(bit)) => {
+      let view = bit.as_view();
+      out.push_str("B'");
+      for idx in 0..view.bit_len() {
+        out.push(if view.bit_at(idx) == Some(true) {
+          '1'
+        } else {
+          '0'
+        });
+      }
+      out.push('\'');
+    }
+    Some(OwnedDatum::TsVector(_)) => {
+      return Err(Error::InvalidSpec(
+        "tsvector parameter cannot be rendered as SQL",
+      ));
+    }
+    Some(OwnedDatum::TsQuery(_)) => {
+      return Err(Error::InvalidSpec(
+        "tsquery parameter cannot be rendered as SQL",
+      ));
+    }
+    _ => return Err(Error::InvalidSpec("unexpected parameter slot")),
+  }
+  Ok(())
+}
+
+fn write_case_expr<F>(
+  plan: &ExprPlan,
+  start: u32,
+  end: u32,
+  default: ExprId,
+  col_name: &F,
+  out: &mut String,
+) -> Result<()>
+where
+  F: Fn(ColId) -> Option<String>,
+{
+  let args = arg_slice(plan, start, end)?;
+  out.push_str("CASE");
+  for pair in args.as_chunks::<2>().0 {
+    out.push_str(" WHEN ");
+    write_node(plan, pair[0], col_name, out)?;
+    out.push_str(" THEN ");
+    write_node(plan, pair[1], col_name, out)?;
+  }
+  if !matches!(plan.node_li().get(default.0 as usize), Some(ExprNode::Null)) {
+    out.push_str(" ELSE ");
+    write_node(plan, default, col_name, out)?;
+  }
+  out.push_str(" END");
+  Ok(())
+}
+
+fn write_func_call<F>(
+  plan: &ExprPlan,
+  id: anydb_expr::FuncId,
+  start: u32,
+  end: u32,
+  col_name: &F,
+  out: &mut String,
+) -> Result<()>
+where
+  F: Fn(ColId) -> Option<String>,
+{
+  let args = arg_slice(plan, start, end)?;
+  if let Some(op) = id.row_cmp_op() {
+    // Stored predicates and expression keys keep the internal `__row_*`
+    // kernel id, but SQL text must use the row-comparison syntax so
+    // `pg_get_indexdef` and the `ON CONFLICT` arbiter can parse it back.
+    if args.len() < 2 || !args.len().is_multiple_of(2) {
+      return Err(Error::InvalidSpec("row comparison requires operand pairs"));
+    }
+    write_row_cmp(plan, args, op, col_name, out)?;
+  } else {
+    out.push_str(id.sql_name());
+    out.push('(');
+    write_arg_li(plan, args, col_name, out)?;
+    out.push(')');
   }
   Ok(())
 }

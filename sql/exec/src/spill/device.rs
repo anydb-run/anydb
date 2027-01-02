@@ -9,7 +9,7 @@ use log::warn;
 /// Container magic of one sealed run.
 const RUN_MAGIC: [u8; 4] = *b"PSPR";
 /// Container version.
-const RUN_VERSION: u8 = 2;
+const RUN_VERSION: u8 = 3;
 /// Header size of the run container.
 const RUN_HEADER_LEN: usize = 24;
 /// Flag bit marking an attached filter.

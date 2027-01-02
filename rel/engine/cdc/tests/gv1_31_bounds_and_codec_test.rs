@@ -321,7 +321,7 @@ fn gv1_31_batch_projection_preserves_table_id_and_start_ts() -> TestResult {
 }
 
 struct ScopedLogicalSource {
-  foreign: KeyspaceCodec,
+  keyspace: KeyspaceCodec,
   delivered: Cell<bool>,
 }
 
@@ -348,6 +348,62 @@ impl CdcSource for ScopedLogicalSource {
         seq: 1,
         txn_source: 0,
         op: CdcOp::Put,
+        // Logical key beginning with `b'x'` must NOT be guessed as foreign physical keyspace bytes.
+        key: b"x_logical_meta".to_vec(),
+        val: Some(b"meta".to_vec()),
+      },
+      CdcEvent {
+        start_ts,
+        commit_ts,
+        seq: 2,
+        txn_source: 0,
+        op: CdcOp::Put,
+        key: self.keyspace.pack_key(&row_key(42, b"h1")),
+        val: Some(b"v1".to_vec()),
+      },
+    ];
+    let next_cursor = event_li.last().map_or(after, CdcEvent::cursor);
+    Ok(CdcPage {
+      event_li,
+      next_cursor,
+      has_more: false,
+    })
+  }
+}
+
+struct UnscopedForeignSource {
+  keyspace: KeyspaceCodec,
+  foreign: KeyspaceCodec,
+  delivered: Cell<bool>,
+}
+
+impl CdcSource for UnscopedForeignSource {
+  fn is_keyspace_scoped(&self) -> bool {
+    false
+  }
+
+  async fn poll_cdc(
+    &self,
+    after: CdcCursor,
+    _limit: usize,
+    _deadline: Option<DeadlineMs>,
+  ) -> Result<CdcPage, KvErr> {
+    if self.delivered.replace(true) {
+      return Ok(CdcPage {
+        event_li: Vec::new(),
+        next_cursor: after,
+        has_more: false,
+      });
+    }
+    let commit_ts = HlcTs::new(65, 0);
+    let start_ts = HlcTs::new(61, 0);
+    let event_li = vec![
+      CdcEvent {
+        start_ts,
+        commit_ts,
+        seq: 1,
+        txn_source: 0,
+        op: CdcOp::Put,
         key: self.foreign.pack_key(&row_key(99, b"foreign")),
         val: Some(b"ignored".to_vec()),
       },
@@ -357,8 +413,8 @@ impl CdcSource for ScopedLogicalSource {
         seq: 2,
         txn_source: 0,
         op: CdcOp::Put,
-        key: row_key(42, b"h1"),
-        val: Some(b"v1".to_vec()),
+        key: self.keyspace.pack_key(&row_key(42, b"h2")),
+        val: Some(b"v2".to_vec()),
       },
     ];
     let next_cursor = event_li.last().map_or(after, CdcEvent::cursor);
@@ -378,29 +434,95 @@ fn gv1_31_scoped_source_keeps_logical_keys_and_drops_foreign_physical_keys() -> 
     let foreign = KeyspaceCodec::new(KeyspaceId::new(2)?, "foreign");
     let mut cfg = PipelineCfg::new(EngineId::PG, Tso::ZERO);
     cfg.old_value = false;
-    let mut pipeline = CdcPipeline::new(
+    let mut scoped_pipe = CdcPipeline::new(
       ScopedLogicalSource {
-        foreign,
+        keyspace: keyspace.clone(),
         delivered: Cell::new(false),
       },
-      keyspace,
-      cfg,
+      keyspace.clone(),
+      cfg.clone(),
     );
-    let mut sink = CaptureSink {
+    let mut scoped_sink = CaptureSink {
       table_li: Vec::new(),
       key_li: Vec::new(),
       start_li: Vec::new(),
       acked: false,
     };
-    while pipeline
-      .emit(&mut sink, TimeoutBudget::empty())
+    while scoped_pipe
+      .emit(&mut scoped_sink, TimeoutBudget::empty())
       .await?
       .is_some()
     {}
-    assert_eq!(sink.table_li, vec![TableId::new(42)]);
-    assert_eq!(sink.key_li, vec![row_key(42, b"h1")]);
+    assert_eq!(
+      scoped_sink.table_li,
+      vec![TableId::new(0), TableId::new(42)]
+    );
+    assert_eq!(
+      scoped_sink.key_li,
+      vec![b"x_logical_meta".to_vec(), row_key(42, b"h1")]
+    );
+
+    let mut unscoped_pipe = CdcPipeline::new(
+      UnscopedForeignSource {
+        keyspace,
+        foreign,
+        delivered: Cell::new(false),
+      },
+      KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb"),
+      cfg,
+    );
+    let mut unscoped_sink = CaptureSink {
+      table_li: Vec::new(),
+      key_li: Vec::new(),
+      start_li: Vec::new(),
+      acked: false,
+    };
+    while unscoped_pipe
+      .emit(&mut unscoped_sink, TimeoutBudget::empty())
+      .await?
+      .is_some()
+    {}
+    assert_eq!(unscoped_sink.table_li, vec![TableId::new(42)]);
+    assert_eq!(unscoped_sink.key_li, vec![row_key(42, b"h2")]);
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
+  Ok(())
+}
+
+#[test]
+fn gv7_89_try_table_id_rejects_corrupt_table_and_shard_keys() -> TestResult {
+  let ts = Tso::new(100);
+  let non_table = CdcChange::put(b"x_logical_meta".to_vec(), Vec::new(), ts, ts);
+  assert_eq!(non_table.try_table_id()?, None);
+  assert_eq!(non_table.table_id(), None);
+
+  for bad_key in [
+    b"t123".to_vec(),
+    b"t12345678z".to_vec(),
+    b"s\x0012345678r".to_vec(),
+    b"s\x04abcd12345678z".to_vec(),
+    b"s\x04abcd1234".to_vec(),
+  ] {
+    let change = CdcChange::delete(bad_key, ts, ts);
+    assert!(matches!(
+      change.try_table_id(),
+      Err(Error::CorruptLogicalKey)
+    ));
+    let batch = CdcChangeBatch {
+      slot: KeyspaceSlot::Engine(EngineId::PG),
+      resolved_ts: ts,
+      change_li: vec![change],
+    };
+    let mut buf = Vec::new();
+    assert!(matches!(
+      batch.try_write_mutations(&mut buf),
+      Err(Error::CorruptLogicalKey)
+    ));
+    assert!(matches!(
+      batch.logical_with(&mut buf, |_| ()),
+      Err(Error::CorruptLogicalKey)
+    ));
+  }
   Ok(())
 }
 

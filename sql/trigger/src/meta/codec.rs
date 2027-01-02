@@ -2,6 +2,10 @@ use super::*;
 
 /// Magic header of the canonical [`TriggerMeta`] value layout.
 pub(super) const TRIGGER_META_MAGIC: &[u8; 4] = b"TGM2";
+/// Maximum update columns accepted for a single trigger definition.
+pub(super) const MAX_TRIGGER_COLS: usize = 1_024;
+/// Maximum static trigger function arguments accepted for a single trigger definition.
+pub(super) const MAX_TRIGGER_ARGS: usize = 256;
 
 impl TriggerMeta {
   /// Encodes one trigger descriptor into its canonical catalog payload.
@@ -25,12 +29,18 @@ impl TriggerMeta {
       Enable::Always => 2,
       Enable::Disabled => 3,
     });
+    if self.update_col_li.len() > MAX_TRIGGER_COLS {
+      return Err(CatalogError::CorruptValue);
+    }
     w.u32(u32::try_from(self.update_col_li.len()).map_err(|_| CatalogError::CorruptValue)?);
     for col_id in &self.update_col_li {
       w.u32(col_id.get());
     }
     write_opt_text(&mut w, self.when_expr.as_deref())?;
     w.text(self.function.as_str())?;
+    if self.arg_li.len() > MAX_TRIGGER_ARGS {
+      return Err(CatalogError::CorruptValue);
+    }
     w.u32(u32::try_from(self.arg_li.len()).map_err(|_| CatalogError::CorruptValue)?);
     for arg in &self.arg_li {
       w.text(arg.as_str())?;
@@ -90,6 +100,9 @@ impl TriggerMeta {
       _ => return Err(CatalogError::CorruptValue),
     };
     let col_cnt = usize::try_from(r.u32()?).map_err(|_| CatalogError::CorruptValue)?;
+    if col_cnt > MAX_TRIGGER_COLS {
+      return Err(CatalogError::CorruptValue);
+    }
     let mut update_col_li = Vec::with_capacity(col_cnt.min(64));
     for _ in 0..col_cnt {
       update_col_li.push(ColId::new(r.u32()?));
@@ -97,6 +110,9 @@ impl TriggerMeta {
     let when_expr = read_opt_text(&mut r)?;
     let function = r.text()?;
     let arg_cnt = usize::try_from(r.u32()?).map_err(|_| CatalogError::CorruptValue)?;
+    if arg_cnt > MAX_TRIGGER_ARGS {
+      return Err(CatalogError::CorruptValue);
+    }
     let mut arg_li = Vec::with_capacity(arg_cnt.min(64));
     for _ in 0..arg_cnt {
       arg_li.push(r.text()?);

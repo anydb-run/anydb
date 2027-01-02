@@ -13,12 +13,28 @@ pub(crate) fn byte_lane_uses_fsst(tag: u8) -> bool {
   kind.block_codec() == ColumnBlockCodec::FsstText
 }
 
+/// No-op inner checksum when an outer container checksum already covers the block.
+const fn no_crc(_: &[u8]) -> u32 {
+  0
+}
+
 /// Encodes one FSST short-text lane into a length-prefixed column frame.
 pub(crate) fn encode_text_lane(
   buf: &ByteBuf,
   start: usize,
   end: usize,
   out: &mut Vec<u8>,
+) -> Result<()> {
+  encode_text_lane_with_crc(buf, start, end, out, crc32c)
+}
+
+/// Encodes one FSST short-text lane with a caller-selected trailer checksum.
+pub(crate) fn encode_text_lane_with_crc(
+  buf: &ByteBuf,
+  start: usize,
+  end: usize,
+  out: &mut Vec<u8>,
+  crc: fn(&[u8]) -> u32,
 ) -> Result<()> {
   let row_cnt = end.saturating_sub(start);
   let mut rows = Vec::with_capacity(row_cnt);
@@ -36,7 +52,7 @@ pub(crate) fn encode_text_lane(
     rows.push(slice);
   }
   let policy = DefaultCodecPolicy::new();
-  let frame = pack_text_column_frame(SPILL_TEXT_MAGIC, &rows, &policy, crc32c)?;
+  let frame = pack_text_column_frame(SPILL_TEXT_MAGIC, &rows, &policy, crc)?;
   let frame_len =
     u32::try_from(frame.len()).map_err(|_| Error::CorruptSpill("text column frame overflows"))?;
   out.extend_from_slice(&frame_len.to_le_bytes());
@@ -51,11 +67,22 @@ pub(crate) fn decode_text_lane(
   offset: &mut usize,
   row_len: usize,
 ) -> Result<ColumnVec> {
+  decode_text_lane_with_crc(ty, raw, offset, row_len, crc32c)
+}
+
+/// Decodes one FSST short-text lane with a caller-selected trailer checksum verifier.
+pub(crate) fn decode_text_lane_with_crc(
+  ty: SqlType,
+  raw: &[u8],
+  offset: &mut usize,
+  row_len: usize,
+  crc: fn(&[u8]) -> u32,
+) -> Result<ColumnVec> {
   let null_words = pack_null_words(raw, offset, row_len)?;
   let frame_len = take_u32(raw, offset)? as usize;
   let frame = take_slice(raw, offset, frame_len)?;
   let decoded =
-    unpack_text_column_frame(SPILL_TEXT_MAGIC, frame, DEFAULT_MAX_FRAME_RAW_BYTES, crc32c)?;
+    unpack_text_column_frame(SPILL_TEXT_MAGIC, frame, DEFAULT_MAX_FRAME_RAW_BYTES, crc)?;
   if decoded.row_cnt() != row_len {
     return Err(Error::CorruptSpill("text column row count mismatch"));
   }

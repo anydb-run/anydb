@@ -207,7 +207,6 @@ const OUTBOX_ENV_HEADER_V1: &[u8; 4] = b"OBX\x01";
 /// Originating shard tenant and producer commit timestamp live on [`OutboxEntry::tenant_id`]
 /// and [`OutboxEntry::enqueued_ms`] to avoid duplicating 16 bytes per outbox row.
 #[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
 pub struct OutboxEnvelope {
   /// Tenant context the subscriber executes under.
   pub runner_tenant_id: u64,

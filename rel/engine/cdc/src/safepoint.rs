@@ -271,7 +271,19 @@ impl SafePointRegistration {
       .strip_prefix("anydb_ks")
       .ok_or(Error::InvalidServiceId)?;
     let (id_str, tail) = rest.split_once('_').ok_or(Error::InvalidServiceId)?;
-    if tail.is_empty() {
+    let canonical_id = id_str == "0"
+      || (id_str
+        .bytes()
+        .next()
+        .is_some_and(|b| matches!(b, b'1'..=b'9'))
+        && id_str.bytes().all(|b| b.is_ascii_digit()));
+    if !canonical_id
+      || tail.is_empty()
+      || service_id.len() > 256
+      || !tail
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
       return Err(Error::InvalidServiceId);
     }
     let parsed: u32 = id_str.parse().map_err(|_| Error::InvalidServiceId)?;

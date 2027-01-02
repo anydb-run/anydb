@@ -400,8 +400,7 @@ impl<B: KvStore> SortedExec<B> {
       return Ok(());
     }
     let chunk = DataChunk::from_owned_row_li(out_ty.to_vec(), take(block_row_li))?;
-    let payload = encode_chunk_range(out_ty, &chunk, 0, chunk.row_len())?;
-    let frame = pack_spill_frame(&payload)?;
+    let frame = pack_spill_block(out_ty, &chunk, 0, chunk.row_len())?;
     builder.push_frame(&frame)
   }
 

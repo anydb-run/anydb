@@ -115,6 +115,87 @@ fn gv6_23_window_range_offset_handles_nan_and_infinity_peers() -> TestResult {
 }
 
 #[test]
+fn gv6_23_window_range_float4_desc_nulls_first_and_large_finite_bounds() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(Box::pin(async {
+    let schema = vec![SqlType::Float4];
+    let rows = vec![
+      vec![OwnedDatum::Float4(f32::NEG_INFINITY)],
+      vec![OwnedDatum::Float4(f32::MIN)],
+      vec![OwnedDatum::Float4(1.0)],
+      vec![OwnedDatum::Float4(1.5)],
+      vec![OwnedDatum::Float4(f32::MAX)],
+      vec![OwnedDatum::Float4(f32::INFINITY)],
+      vec![OwnedDatum::Float4(f32::NAN)],
+      vec![OwnedDatum::Float4(f32::NAN)],
+      vec![OwnedDatum::Null],
+    ];
+    let spec_li = vec![WindowSpec {
+      partition_col_li: Vec::new(),
+      order_key_li: vec![SortKeySpec {
+        col: 0,
+        dir: SortDir::Desc,
+        null_order: NullOrder::First,
+      }],
+      func: WindowFuncSpec::Aggregate(AggFunc::Count, 0),
+      filter: None,
+      frame: Some(FrameSpec {
+        unit: FrameUnit::Range,
+        start: FrameBound::Preceding(1),
+        end: Some(FrameBound::Following(1)),
+        exclusion: FrameExclusion::NoOthers,
+      }),
+    }];
+    let mut exec = PhysExec::Window(Box::new(WindowExec::new(
+      values(schema, rows),
+      spec_li,
+      1,
+      vec![SqlType::Float4, SqlType::Int8],
+    )));
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
+    let got = drain(&mut exec, &mut ctx).await?;
+    let pairs: Vec<(OwnedDatum, OwnedDatum)> = got
+      .into_iter()
+      .map(|row| (row[0].clone(), row[1].clone()))
+      .collect();
+    assert_eq!(pairs.len(), 9);
+    // Row 0: NULL (NullOrder::First in DESC) -> COUNT(col) ignores NULL = 0
+    assert_eq!(pairs[0], (OwnedDatum::Null, OwnedDatum::Int8(0)));
+    // Rows 1..=2: NaN peers -> only the 2 NaNs
+    assert!(matches!(pairs[1].0, OwnedDatum::Float4(v) if v.is_nan()));
+    assert_eq!(pairs[1].1, OwnedDatum::Int8(2));
+    assert!(matches!(pairs[2].0, OwnedDatum::Float4(v) if v.is_nan()));
+    assert_eq!(pairs[2].1, OwnedDatum::Int8(2));
+    // Row 3: +Inf -> only +Inf
+    assert_eq!(
+      pairs[3],
+      (OwnedDatum::Float4(f32::INFINITY), OwnedDatum::Int8(1))
+    );
+    // Row 4: f32::MAX -> must not swallow +Inf or NaN
+    assert_eq!(
+      pairs[4],
+      (OwnedDatum::Float4(f32::MAX), OwnedDatum::Int8(1))
+    );
+    // Rows 5..=6: 1.5 and 1.0 within +/-1.0 of each other
+    assert_eq!(pairs[5], (OwnedDatum::Float4(1.5), OwnedDatum::Int8(2)));
+    assert_eq!(pairs[6], (OwnedDatum::Float4(1.0), OwnedDatum::Int8(2)));
+    // Row 7: f32::MIN -> must not swallow -Inf
+    assert_eq!(
+      pairs[7],
+      (OwnedDatum::Float4(f32::MIN), OwnedDatum::Int8(1))
+    );
+    // Row 8: -Inf -> only -Inf
+    assert_eq!(
+      pairs[8],
+      (OwnedDatum::Float4(f32::NEG_INFINITY), OwnedDatum::Int8(1))
+    );
+    Ok::<(), Error>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
 fn gv6_24_sliding_min_max_window_caches_deque_values_correctly() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(Box::pin(async {

@@ -228,3 +228,69 @@ fn gv6_71_flush_sys_dirty_retries_wake_when_last_entry_pushed_before_wake_fails(
   router.finish_sleep(1)?;
   Ok(())
 }
+
+#[test]
+fn gv6_71_flush_sys_dirty_retries_wake_when_queue_full_and_pushed_cnt_zero() -> TestResult {
+  reset_flaky_wake();
+  let wake_ok = FlakyWake { track: false };
+  let flaky = FlakyWake { track: true };
+  let watcher = ChangeWatcher::new(0, vec![wake_ok, flaky], 2)?;
+  let (mut router, workers) = watcher.split()?;
+  router.watch_sys_meta(1, b"sys/".to_vec())?;
+  let worker = workers
+    .iter()
+    .find(|worker| worker.core() == 1)
+    .ok_or("worker")?;
+
+  // Fill the 2-slot ring, then enqueue two dirty entries onto core 1's mark.
+  router.publish_invalidation(table(), Tso::new(1))?;
+  router.publish_invalidation(autoid(1, 5), Tso::new(2))?;
+  assert_eq!(
+    router
+      .publish_invalidation(autoid(2, 10), Tso::new(3))?
+      .queued_core_cnt,
+    0
+  );
+  assert_eq!(
+    router
+      .publish_invalidation(autoid(3, 20), Tso::new(4))?
+      .queued_core_cnt,
+    0
+  );
+
+  // Free exactly 1 ring slot so the next pump pushes 1 entry (`autoid(2, 10)`),
+  // leaves `autoid(3, 20)` behind on `QueueFull`, and fails the wake.
+  let mut events = Vec::new();
+  worker.drain(&mut events, 1);
+  assert_eq!(events.len(), 1);
+  assert!(router.prepare_sleep(1, || false)?);
+
+  let wakes_before = flaky_ok_cnt();
+  set_flaky_fail(true);
+  let err = router.pump(8);
+  assert!(err.is_err());
+  assert!(router.has_pending());
+
+  // Ring is still completely full (`pushed_cnt == 0` on the next pump), yet
+  // `wake_pending` must still retry `notify_from` and deliver the wake.
+  set_flaky_fail(false);
+  router.pump(8)?;
+  assert_eq!(flaky_ok_cnt(), wakes_before + 1);
+  assert!(
+    router.has_pending(),
+    "autoid(3, 20) must remain queued in sys_meta_dirty after QueueFull"
+  );
+
+  // Drain the full ring and pump again to deliver the remaining entry.
+  events.clear();
+  worker.drain(&mut events, 8);
+  assert_eq!(events.len(), 2);
+  router.pump(8)?;
+  assert!(!router.has_pending());
+  events.clear();
+  worker.drain(&mut events, 8);
+  assert_eq!(events.len(), 1);
+  assert_eq!(events[0].invalidation(), Some(autoid(3, 20)));
+  router.finish_sleep(1)?;
+  Ok(())
+}

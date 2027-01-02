@@ -49,6 +49,18 @@ fn service_id_is_keyspace_slot_and_node_namespaced() -> TestResult {
       ));
     }
   }
+  for bad in [
+    "anydb_ks01_pg_node_1_slot_0",
+    "anydb_ks+1_pg_node_1_slot_0",
+    "anydb_ks1_",
+    "anydb_ks1_bad id",
+    "anydb_ks1_bad\0id",
+  ] {
+    assert!(matches!(
+      SafePointRegistration::validate_service_id(1, bad),
+      Err(Error::InvalidServiceId)
+    ));
+  }
   Ok(())
 }
 

@@ -12,6 +12,8 @@ mod expr;
 #[cfg(feature = "expr-index")]
 mod expr_codec;
 #[cfg(feature = "expr-index")]
+mod expr_func_wire;
+#[cfg(feature = "expr-index")]
 mod expr_sql;
 mod hnsw;
 mod key;
@@ -35,6 +37,7 @@ pub use hnsw::{
   HandleSpace, HnswKindConfig, HnswStoredKind, KvHnsw, KvHnswIndex, KvHnswQuery, META_TAG,
   NodeLayers, NodeWrite, REVERSE_TAG, VECTOR_TAG, VectorMetric, decode_hnsw_kind_raw,
   decode_node_layers, decode_vector, encode_hnsw_kind_raw, encode_node_layers, encode_vector,
+  try_encode_hnsw_kind_raw,
 };
 pub use key::{
   Handle, HandleRef, INDEX_INT_HANDLE_LEN, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG,

@@ -19,6 +19,7 @@ use crate::{
   hnsw::{
     MAX_LEVEL_CAP,
     graph::level_of,
+    kind::{HNSW_EF_CONSTRUCTION_MAX, HNSW_M_MAX, HNSW_M_MIN},
     metric::{VectorMetric, validate_vector, validate_vector_bytes},
   },
 };
@@ -330,7 +331,11 @@ impl HnswConfig {
     let ef_construction = wire.ef_construction.get() as usize;
     let max_level = wire.max_level.get() as usize;
     let dim = wire.dim.get() as usize;
-    if m < 2 || ef_construction < m || !(1..=MAX_LEVEL_CAP).contains(&max_level) {
+    if dim == 0
+      || !(HNSW_M_MIN..=HNSW_M_MAX).contains(&m)
+      || !(m..=HNSW_EF_CONSTRUCTION_MAX).contains(&ef_construction)
+      || !(1..=MAX_LEVEL_CAP).contains(&max_level)
+    {
       return Err(Error::CorruptEntry("hnsw config parameters"));
     }
     Ok(Self {
@@ -399,6 +404,9 @@ impl HnswState {
     } else {
       None
     };
+    if top_level > MAX_LEVEL_CAP || (entry.is_none() && top_level != 0) {
+      return Err(Error::CorruptEntry("hnsw state parameters"));
+    }
     let delete_epoch = wire.delete_epoch.get();
     let graph_epoch = wire.graph_epoch.get();
     let delta_empty = (wire.flags & STATE_DELTA_EMPTY) != 0;

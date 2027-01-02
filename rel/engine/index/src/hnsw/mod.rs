@@ -24,7 +24,7 @@ pub use codec::{
 };
 pub use kind::{
   HNSW_EF_CONSTRUCTION_MAX, HNSW_EF_CONSTRUCTION_MIN, HNSW_M_MAX, HNSW_M_MIN, HnswKindConfig,
-  HnswStoredKind, decode_hnsw_kind_raw, encode_hnsw_kind_raw,
+  HnswStoredKind, decode_hnsw_kind_raw, encode_hnsw_kind_raw, try_encode_hnsw_kind_raw,
 };
 pub use kv::{
   DEFAULT_HNSW_EF_CONSTRUCTION, DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, HandleSpace, KvHnswIndex,

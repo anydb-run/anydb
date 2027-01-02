@@ -35,43 +35,25 @@ use crate::{
   model::{TableExtList, TableKey, TableMeta},
 };
 
-struct PayloadCache {
-  entry: Rc<RefCell<WSieve<TableKey, Rc<CachedTable>>>>,
-  entry_idx: Rc<RefCell<EntryIndex>>,
+pub(in crate::cache) struct PayloadCache {
+  pub(in crate::cache) entry: Rc<RefCell<WSieve<TableKey, Rc<CachedTable>>>>,
+  pub(in crate::cache) entry_idx: Rc<RefCell<EntryIndex>>,
   name_lru: RefCell<WSieve<NameKey, Option<TableId>>>,
   name_idx: RefCell<NameIndex>,
-  reclaim: Option<ReclaimId>,
-}
-
-impl Drop for PayloadCache {
-  fn drop(&mut self) {
-    if let Some(id) = self.reclaim.take() {
-      unregister_reclaim(id);
-    }
-  }
 }
 
 impl PayloadCache {
-  fn new(cap: usize) -> Result<Self> {
-    let sieve = WSieve::try_new(cap, cap).map_err(|_| Error::Capacity { cap })?;
+  fn new(cap: usize) -> Self {
+    let sieve = WSieve::with_capacity_clamped(cap);
     let entry = Rc::new(RefCell::new(sieve));
     let entry_idx = Rc::new(RefCell::new(EntryIndex::default()));
-    let reclaim = match try_register_reclaim(Rc::new(make_reclaim(
-      Rc::clone(&entry),
-      Rc::clone(&entry_idx),
-    ))) {
-      Ok(id) => Some(id),
-      Err(ExecError::NoExecutor) => None,
-      Err(err) => return Err(Error::Wire(BaseError::Io(err.into()))),
-    };
     let name_cap = cap.saturating_mul(4).max(64);
-    Ok(Self {
+    Self {
       entry,
       entry_idx,
       name_lru: RefCell::new(WSieve::with_capacity_clamped(name_cap)),
       name_idx: RefCell::new(NameIndex::default()),
-      reclaim,
-    })
+    }
   }
 }
 
@@ -84,8 +66,17 @@ pub struct CatalogCache {
   capacity: usize,
   fence: EpochFenceMap,
   payload_enabled: Cell<bool>,
-  payload: RefCell<Option<Box<PayloadCache>>>,
+  payload: Rc<RefCell<Option<Box<PayloadCache>>>>,
+  reclaim: Option<ReclaimId>,
   name_gen: Cell<u64>,
+}
+
+impl Drop for CatalogCache {
+  fn drop(&mut self) {
+    if let Some(id) = self.reclaim.take() {
+      unregister_reclaim(id);
+    }
+  }
 }
 
 impl CatalogCache {
@@ -95,11 +86,18 @@ impl CatalogCache {
       return Err(Error::Capacity { cap });
     }
     let max_track = cap.saturating_mul(4).max(1024);
+    let payload = Rc::new(RefCell::new(None));
+    let reclaim = match try_register_reclaim(Rc::new(make_reclaim(Rc::downgrade(&payload)))) {
+      Ok(id) => Some(id),
+      Err(ExecError::NoExecutor) => None,
+      Err(err) => return Err(Error::Wire(BaseError::Io(err.into()))),
+    };
     Ok(Self {
       capacity: cap,
       fence: EpochFenceMap::new(max_track),
       payload_enabled: Cell::new(true),
-      payload: RefCell::new(None),
+      payload,
+      reclaim,
       name_gen: Cell::new(0),
     })
   }
@@ -111,7 +109,8 @@ impl CatalogCache {
       capacity: 0,
       fence: EpochFenceMap::new(max_track),
       payload_enabled: Cell::new(false),
-      payload: RefCell::new(None),
+      payload: Rc::new(RefCell::new(None)),
+      reclaim: None,
       name_gen: Cell::new(0),
     }
   }
@@ -146,11 +145,7 @@ impl CatalogCache {
     }
     let mut slot = self.payload.borrow_mut();
     if slot.is_none() {
-      let Ok(created) = PayloadCache::new(self.capacity) else {
-        self.payload_enabled.set(false);
-        return None;
-      };
-      *slot = Some(Box::new(created));
+      *slot = Some(Box::new(PayloadCache::new(self.capacity)));
     }
     slot.as_deref().map(f)
   }

@@ -79,4 +79,13 @@ fn trigger_meta_rejects_bad_input() {
     TriggerMeta::decode(&bad_event),
     Err(CatalogError::CorruptValue)
   ));
+
+  // GV7_39: oversized col_cnt / arg_cnt bounds fail closed before unbounded decode loops.
+  let col_cnt_off = 4 + 8 + 4 + "audit_update".len() + 4;
+  let mut too_many_cols = raw.clone();
+  too_many_cols[col_cnt_off..col_cnt_off + 4].copy_from_slice(&1_025_u32.to_le_bytes());
+  assert!(matches!(
+    TriggerMeta::decode(&too_many_cols),
+    Err(CatalogError::CorruptValue)
+  ));
 }

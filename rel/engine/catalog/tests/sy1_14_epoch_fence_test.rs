@@ -4,9 +4,11 @@ use std::error::Error;
 
 use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, TableId, TierPolicy};
 use anydb_catalog::{
-  CatalogCache, CatalogInvalidation, ColumnMeta, ReplicaIdentity, TableExtList, TableKey, TableMeta,
+  CatalogCache, CatalogInvalidation, ColumnMeta, Error as CatalogError, ReplicaIdentity,
+  TableExtList, TableKey, TableMeta,
 };
 use anydb_spi_type::SqlType;
+use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -118,5 +120,39 @@ fn sy1_14_fence_only_cache_tracks_hierarchical_invalidation_isolation() -> TestR
   assert!(cache.observed_epoch(org2_t1) > obs_2_t1);
   assert!(cache.name_generation() > gen_before);
   assert!(!cache.has_payload_cache());
+  Ok(())
+}
+
+#[test]
+fn gv5_40_catalog_cache_validates_capacity_and_registers_reclaim_on_runtime() -> TestResult {
+  assert!(matches!(
+    CatalogCache::new(0),
+    Err(CatalogError::Capacity { cap: 0 })
+  ));
+  let max_cap = u32::MAX as usize;
+  assert!(matches!(
+    CatalogCache::new(max_cap),
+    Err(CatalogError::Capacity { cap }) if cap == max_cap
+  ));
+
+  // Outside an executor, `NoExecutor` is ignored while lazy payload write succeeds.
+  let no_rt = CatalogCache::new(4)?;
+  assert!(!no_rt.has_payload_cache());
+  assert!(no_rt.put(mk_table(1, 1, 1, 1)).is_none());
+  assert!(no_rt.has_payload_cache());
+
+  // Inside an executor, reclaim registration succeeds without losing lazy payload allocation.
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cache = CatalogCache::new(4)?;
+    assert!(!cache.has_payload_cache());
+    for id in 1..=4_u64 {
+      assert!(cache.put(mk_table(1, 1, 1, id)).is_none());
+    }
+    assert_eq!(cache.len(), 4);
+    cache.reclaim();
+    assert_eq!(cache.len(), 2);
+    Ok::<(), Box<dyn Error>>(())
+  })?;
   Ok(())
 }

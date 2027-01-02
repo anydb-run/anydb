@@ -343,9 +343,14 @@ fn df1_55_cron_run_schema_and_versioned_envelope_action_headers() {
   assert!(bad_ver.decode_envelope().is_err());
   let unheadered = OutboxEntry {
     payload: icode::encode(&env),
-    ..entry
+    ..entry.clone()
   };
   assert!(unheadered.decode_envelope().is_err());
+  let truncated_zero_fields = OutboxEntry {
+    payload: b"OBX\x01\x00\x00".to_vec(),
+    ..entry
+  };
+  assert!(truncated_zero_fields.decode_envelope().is_err());
 
   // CronWireAction validates `CRA\x01` header and rejects tampered magic, version, or raw body.
   let db_action = CronWireAction::EngineCmd(CronEngineCmdPayload {

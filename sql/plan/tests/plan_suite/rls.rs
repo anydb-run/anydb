@@ -406,6 +406,36 @@ fn plan_cache_key_tracks_role_bypass_rls_and_membership() {
     RlsPlanner::compile(&upd_read).expect("upd_read").cache_key
   );
 
+  for cmd in [Cmd::Delete, Cmd::InsertOnConflictUpdate] {
+    let plain = RlsRequest::new(TABLE, ROLE, cmd, &policy_li).with_version(7);
+    let reading = plain.clone().with_reads_column(true);
+    assert_ne!(
+      RlsPlanner::compile(&plain).expect("plain").cache_key,
+      RlsPlanner::compile(&reading).expect("reading").cache_key
+    );
+  }
+
+  let policy_with_select = vec![
+    permissive(1, PolicyCmd::Delete, Some(RlsExpr::pred("del_ok", true))),
+    restrictive(2, PolicyCmd::Select, RlsExpr::pred("visible", true)),
+  ];
+  let del_plain = RlsRequest::new(TABLE, ROLE, Cmd::Delete, &policy_with_select).with_version(7);
+  let del_read = del_plain.clone().with_reads_column(true);
+  let del_plain_plan = RlsPlanner::compile(&del_plain).expect("del plain");
+  let del_read_plan = RlsPlanner::compile(&del_read).expect("del read");
+  assert_ne!(del_plain_plan.cache_key, del_read_plan.cache_key);
+  let hidden_row = RlsRow::new()
+    .with_pred("del_ok", true)
+    .with_pred("visible", false);
+  assert!(
+    del_plain_plan.visible(&hidden_row).expect("del plain"),
+    "write-only DELETE without reads_column does not run FOR SELECT"
+  );
+  assert!(
+    !del_read_plan.visible(&hidden_row).expect("del read"),
+    "column-reading DELETE must enforce restrictive FOR SELECT"
+  );
+
   let expected = PlanCacheKey {
     role_id: ROLE,
     bypass_rls: false,

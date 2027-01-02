@@ -1,11 +1,11 @@
-//! `icode`-backed binary wire codec for compiled index expressions.
+//! `icode`-backed versioned binary frame codec for compiled index expressions.
 //!
-//! Uses explicit `UNARY_WIRE`/`BINARY_WIRE` opcode tables rather than upstream
-//! `anydb_expr` discriminants and a trailing `#[icode(default)]` extension
-//! slot on `WireExpr*` so persisted index expressions remain forward-compatible.
+//! Uses explicit `UNARY_WIRE`/`BINARY_WIRE` and frozen `u16` function opcode
+//! tables wrapped in a framed header (`magic || format_ver || flags || incompat_flags`)
+//! with a trailing CRC32C checksum.
 
 use anydb_base::OwnedDatum;
-use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId, UnaryOp};
+use anydb_expr::{BinaryOp, ExprId, ExprNode, UnaryOp};
 use anydb_spi_type::{Hash16, Hash32, OwnedBit, OwnedTsQuery, OwnedTsVector, SqlType};
 use hipstr::{LocalHipByt, LocalHipStr};
 use smallvec::SmallVec;
@@ -13,9 +13,50 @@ use smallvec::SmallVec;
 use crate::{
   error::{Error, Result},
   expr::require_node,
+  expr_func_wire::{func_from_wire, func_to_wire},
 };
 
-const BINARY_EXPR_TAG: u8 = 0x00;
+/// Magic prefix identifying a framed binary index expression.
+const EXPR_FRAME_MAGIC: [u8; 4] = *b"IDXE";
+/// Current binary expression frame format version.
+const EXPR_FRAME_VERSION: u8 = 1;
+/// Header size: `magic(4) || format_ver(1) || flags(1) || incompat_flags_le(2)`.
+const EXPR_FRAME_HEADER_LEN: usize = 8;
+/// Trailing CRC32C checksum width.
+const EXPR_FRAME_CRC_LEN: usize = 4;
+/// Maximum number of expression AST nodes accepted by the wire codec.
+const MAX_EXPR_NODES: usize = 4096;
+/// Maximum number of argument indices accepted by the wire codec.
+const MAX_EXPR_ARGS: usize = 8192;
+
+const CRC32C_TABLE: [u32; 256] = {
+  let mut table = [0_u32; 256];
+  let mut i = 0_usize;
+  while i < 256 {
+    let mut crc = i as u32;
+    let mut bit = 0;
+    while bit < 8 {
+      crc = if (crc & 1) != 0 {
+        (crc >> 1) ^ 0x82F6_3B78
+      } else {
+        crc >> 1
+      };
+      bit += 1;
+    }
+    table[i] = crc;
+    i += 1;
+  }
+  table
+};
+
+fn crc32c(bytes: &[u8]) -> u32 {
+  let mut crc = !0_u32;
+  for &byte in bytes {
+    let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+    crc = (crc >> 8) ^ CRC32C_TABLE[idx];
+  }
+  !crc
+}
 
 macro_rules! op_wire {
   ($e:ident: $($v:ident),+) => {
@@ -64,7 +105,7 @@ macro_rules! def_wire_node {
       Coalesce(u32, u32),
       NullIf(u32, u32),
       Cast(u32, u32, i32),
-      FuncCall(&'a str, u32, u32),
+      FuncCall(u16, u32, u32),
       MacAddr([u8; 6]),
       MacAddr8([u8; 8]),
       Hash16([u8; 16]),
@@ -84,8 +125,6 @@ struct WireExprEnc<'a> {
   node_li: &'a [WireNodeEnc<'a>],
   arg_li: &'a [u32],
   root: u32,
-  #[icode(default)]
-  reserved: Option<&'a [u8]>,
 }
 
 #[derive(icode::Decode)]
@@ -93,13 +132,11 @@ struct WireExprDec<'a> {
   node_li: Vec<WireNodeDec<'a>>,
   arg_li: Vec<u32>,
   root: u32,
-  #[icode(default)]
-  reserved: Option<Vec<u8>>,
 }
 
-/// Returns whether `raw` carries the binary expression frame tag rather than SQL text.
+/// Returns whether `raw` carries the binary expression frame magic rather than SQL text.
 pub fn is_binary_expr(raw: &[u8]) -> bool {
-  raw.first() == Some(&BINARY_EXPR_TAG)
+  raw.starts_with(&EXPR_FRAME_MAGIC)
 }
 
 /// Serializes a node slice, argument slice and root into [`crate::compile_expr`] input.
@@ -125,6 +162,9 @@ pub(crate) fn encode_expr_impl(
   param_li: &[OwnedDatum],
 ) -> Result<Vec<u8>> {
   require_node(root, node_li.len())?;
+  if node_li.len() > MAX_EXPR_NODES || arg_li.len() > MAX_EXPR_ARGS {
+    return Err(Error::InvalidSpec("expression exceeds wire limits"));
+  }
   let _ = u32::try_from(node_li.len()).map_err(|_| Error::IdOverflow)?;
   let _ = u32::try_from(arg_li.len()).map_err(|_| Error::IdOverflow)?;
   let wire_nodes: SmallVec<[WireNodeEnc<'_>; 16]> = node_li
@@ -132,25 +172,45 @@ pub(crate) fn encode_expr_impl(
     .map(|n| to_wire_node(n, param_li))
     .collect::<Result<_>>()?;
   let wire_args: SmallVec<[u32; 16]> = arg_li.iter().map(|id| id.0).collect();
-  let mut out = vec![BINARY_EXPR_TAG];
-  out.extend_from_slice(&icode::encode(&WireExprEnc {
+  let body = icode::encode(&WireExprEnc {
     node_li: &wire_nodes,
     arg_li: &wire_args,
     root: root.0,
-    reserved: None,
-  }));
+  });
+  let mut out = Vec::with_capacity(EXPR_FRAME_HEADER_LEN + body.len() + EXPR_FRAME_CRC_LEN);
+  out.extend_from_slice(&EXPR_FRAME_MAGIC);
+  out.push(EXPR_FRAME_VERSION);
+  out.push(0);
+  out.extend_from_slice(&0_u16.to_le_bytes());
+  out.extend_from_slice(&body);
+  let sum = crc32c(&out);
+  out.extend_from_slice(&sum.to_le_bytes());
   Ok(out)
 }
 
 pub(crate) type DecodedExprParts = (Vec<ExprNode>, Vec<ExprId>, ExprId, Vec<OwnedDatum>);
 
 pub(crate) fn decode_expr_impl(raw: &[u8]) -> Result<DecodedExprParts> {
-  let (&tag, payload) = raw.split_first().ok_or(Error::BadExprRaw)?;
-  if tag != BINARY_EXPR_TAG {
+  if raw.len() < EXPR_FRAME_HEADER_LEN + EXPR_FRAME_CRC_LEN {
     return Err(Error::BadExprRaw);
   }
+  let body_end = raw.len() - EXPR_FRAME_CRC_LEN;
+  let (frame, crc_bytes) = raw.split_at(body_end);
+  if frame.get(..4) != Some(&EXPR_FRAME_MAGIC[..]) {
+    return Err(Error::BadExprRaw);
+  }
+  if frame[4] != EXPR_FRAME_VERSION || frame[5] != 0 || frame[6] != 0 || frame[7] != 0 {
+    return Err(Error::BadExprRaw);
+  }
+  let expected_crc = u32::from_le_bytes([crc_bytes[0], crc_bytes[1], crc_bytes[2], crc_bytes[3]]);
+  if crc32c(frame) != expected_crc {
+    return Err(Error::BadExprRaw);
+  }
+  let payload = &frame[EXPR_FRAME_HEADER_LEN..];
   let wire: WireExprDec<'_> = icode::decode(payload).map_err(|_| Error::BadExprRaw)?;
-  let _ = &wire.reserved;
+  if wire.node_li.len() > MAX_EXPR_NODES || wire.arg_li.len() > MAX_EXPR_ARGS {
+    return Err(Error::BadExprRaw);
+  }
   let mut node_li = Vec::with_capacity(wire.node_li.len());
   let mut param_li = Vec::new();
   for node in wire.node_li {
@@ -199,7 +259,7 @@ macro_rules! map_expr_codec {
         ExprNode::Coalesce(r) => WireNodeEnc::Coalesce(r.start, r.end),
         ExprNode::NullIf(l, r) => WireNodeEnc::NullIf(l.0, r.0),
         ExprNode::Cast { arg, to, type_mod } => WireNodeEnc::Cast(arg.0, to.type_id(), *type_mod),
-        ExprNode::FuncCall { id, arg_li } => WireNodeEnc::FuncCall(id.sql_name(), arg_li.start, arg_li.end),
+        ExprNode::FuncCall { id, arg_li } => WireNodeEnc::FuncCall(func_to_wire(*id)?, arg_li.start, arg_li.end),
       })
     }
 
@@ -221,7 +281,7 @@ macro_rules! map_expr_codec {
         WireNodeDec::Coalesce(s, e) => ExprNode::Coalesce(s..e),
         WireNodeDec::NullIf(l, r) => ExprNode::NullIf(ExprId(l), ExprId(r)),
         WireNodeDec::Cast(arg, ty, type_mod) => ExprNode::Cast { arg: ExprId(arg), to: SqlType::from_type_id(ty).ok_or(Error::BadExprRaw)?, type_mod },
-        WireNodeDec::FuncCall(name, s, e) => ExprNode::FuncCall { id: FuncId::from_name(name).ok_or(Error::BadExprRaw)?, arg_li: s..e },
+        WireNodeDec::FuncCall(code, s, e) => ExprNode::FuncCall { id: func_from_wire(code)?, arg_li: s..e },
         WireNodeDec::MacAddr(bytes) => return push_param(param_li, OwnedDatum::MacAddr(bytes)),
         WireNodeDec::MacAddr8(bytes) => return push_param(param_li, OwnedDatum::MacAddr8(bytes)),
         WireNodeDec::Hash16(bytes) => {

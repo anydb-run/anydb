@@ -199,10 +199,9 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
       return Ok(());
     };
     let raw = fetch_range(&self.core, self.id, self.block_off, len as usize, ctx).await?;
-    let body = unpack_spill_frame(&raw)?;
     let skip = self.block_idx.saturating_mul(SPILL_BLOCK_ROW_CNT);
     let expected = self.row_cnt.saturating_sub(skip).min(SPILL_BLOCK_ROW_CNT);
-    let chunk = decode_chunk(&self.col_ty, &body, expected)?;
+    let chunk = unpack_spill_block(&self.col_ty, &raw, expected)?;
     self.block_chunk = Some(chunk);
     self.block_cursor = 0;
     self.block_idx = self.block_idx.saturating_add(1);

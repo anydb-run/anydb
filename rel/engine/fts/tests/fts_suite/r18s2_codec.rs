@@ -1,11 +1,11 @@
 //! r18s2: strict GIN chunk, document row and exact-width handle value validation.
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{DatabaseId, IndexId, OrgId, TimeoutBudget};
 use anydb_fts::{
   codec::{ROW_VERSION, decode_chunk, decode_doc, encode_chunk, encode_doc},
   error::Error as GinError,
   key::CHUNK_DOC_CNT,
-  store::{GinStore, KvGinStore},
+  store::{GinDocAlloc, GinDocKey, GinStore, KvGinStore},
 };
 use anydb_index::Handle;
 use anydb_mock_kv::spi::MockKvCluster;
@@ -115,4 +115,27 @@ fn sparse_chunk_round_trips_and_rejects_corrupt_eliasfano() -> Result<(), TestEr
     Err(GinError::CorruptRow(_))
   ));
   Ok(())
+}
+
+#[test]
+fn gv7_09_decode_doc_rejects_empty_common_handle_and_alloc_rejects_negative_table_id()
+-> Result<(), TestError> {
+  let mut empty_common = Vec::with_capacity(6);
+  empty_common.push(ROW_VERSION);
+  empty_common.extend_from_slice(&4_u32.to_be_bytes());
+  empty_common.push(1);
+  let err = decode_doc(&empty_common).expect_err("empty common handle must fail");
+  assert!(matches!(err, GinError::CorruptRow(_)));
+
+  run(async || {
+    let cluster = MockKvCluster::new();
+    let alloc = allocator(&cluster)?;
+    let bad_key = GinDocKey::for_index(OrgId::new(1), DatabaseId::new(1), -1, IndexId::new(1));
+    let err = alloc
+      .next_doc_id(bad_key, 100, TimeoutBudget::empty())
+      .await
+      .expect_err("negative phys_table_id must fail");
+    assert!(matches!(err, GinError::CorruptRow(_)));
+    Ok(())
+  })
 }

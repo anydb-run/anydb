@@ -74,6 +74,9 @@ pub enum Error {
   /// An inbound change carried no logical key.
   #[error("inbound cdc change has an empty key")]
   InboundEmptyKey,
+  /// A logical relational key had a malformed table or colocated shard layout.
+  #[error("inbound cdc change carries a malformed relational key")]
+  CorruptLogicalKey,
   /// A requested previous-row image was missing or could not be resolved.
   #[error("cdc change is missing the requested previous-row image")]
   OldValueMissing,
@@ -164,6 +167,7 @@ impl Error {
       | Self::InvalidServiceId
       | Self::SafePointBehindFloor { .. } => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::InboundEmptyKey
+      | Self::CorruptLogicalKey
       | Self::OldValueMissing
       | Self::InboundStartAfterCommit { .. }
       | Self::InboundCommitAboveResolved { .. }
@@ -202,6 +206,7 @@ impl Error {
       | Self::InvalidServiceId
       | Self::SafePointBehindFloor { .. }
       | Self::InboundEmptyKey
+      | Self::CorruptLogicalKey
       | Self::OldValueMissing
       | Self::InboundStartAfterCommit { .. }
       | Self::InboundCommitAboveResolved { .. }
@@ -252,6 +257,7 @@ impl From<Error> for BaseError {
         Self::InvalidParameter("cdc safe point lies behind transaction safe point")
       }
       Error::InboundEmptyKey
+      | Error::CorruptLogicalKey
       | Error::OldValueMissing
       | Error::InboundStartAfterCommit { .. }
       | Error::InboundCommitAboveResolved { .. }
