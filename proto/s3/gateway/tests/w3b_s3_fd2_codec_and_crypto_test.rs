@@ -34,7 +34,6 @@ use anydb_s3_gateway::{
 };
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_type::{EngineId, EngineMask, TenantId};
-use anydb_tenant::TenantPlane;
 use aws_sigv4::{SignReq, sign_headers};
 use common::{HttpResp, send_raw_http, send_signed, setup_tenant_owner};
 use gw::{assert_s3_err, init_plane, start_gateway_with_obj};
@@ -157,15 +156,14 @@ async fn fd2_22_23_43_anti_enumeration_sts3_versioning_and_binary_events()
   plane.set_suspended(TenantId::ROOT, susp_tid, true).await?;
 
   let dis_meta = plane
-    .create_tenant_with_engines(
-      TenantId::ROOT,
-      TenantId::ROOT,
-      "fd2dis",
-      Some("fd2dis"),
-      EngineMask::empty(),
-    )
+    .create_tenant(TenantId::ROOT, TenantId::ROOT, "fd2dis", Some("fd2dis"))
     .await?;
   let dis_tid = TenantId::new(dis_meta.tenant_id).ok_or("dis tid")?;
+  plane
+    .mutate_tenant(TenantId::ROOT, dis_tid, |m| {
+      m.engine_mask = EngineMask::from_raw(0);
+    })
+    .await?;
 
   let (addr, host, stop, srv) = start_gateway_with_obj(kv.clone(), obj.clone(), None).await;
   let creds = (ak.as_str(), sk.as_slice());

@@ -210,9 +210,7 @@ impl KvTxn for ContentionTxn {
         return Err(err);
       }
     }
-    if (self.wrote_cur_via_put && !self.wrote_ver_list)
-      || (!self.wrote_obj_cur && self.wrote_extra_meta)
-    {
+    if self.wrote_cur_via_put && !self.wrote_ver_list {
       let err = self.parent.meta_commit_fail_li.borrow_mut().pop_front();
       if let Some(err) = err {
         let _ = self.inner.rollback().await;
