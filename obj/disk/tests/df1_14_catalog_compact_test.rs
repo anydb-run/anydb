@@ -312,7 +312,7 @@ fn df1_14_ten_thousand_key_catalog_eliminates_leaf_slot_overhead() -> TestResult
       Err(ObjErr::Protocol(_))
     ));
 
-    let mut bad_row_idx = idx_bytes;
+    let mut bad_row_idx = idx_bytes.clone();
     let row0_off = 12 + leaf0_key_len + 4;
     bad_row_idx[row0_off] ^= 0x01;
     let bad_row_path = dir.0.join("bad_row.idx");
@@ -324,6 +324,29 @@ fn df1_14_ten_thousand_key_catalog_eliminates_leaf_slot_overhead() -> TestResult
         .get(entries[0].0.as_bytes(), &mut bad_scan)
         .await,
       Err(ObjErr::Corrupt { .. })
+    ));
+
+    // Tombstone bit paired with non-zero metadata flag bits must fail strictly even with valid CRCs.
+    let mut bad_tomb_idx = idx_bytes;
+    let row0_start = 12 + leaf0_key_len;
+    bad_tomb_idx[row0_start + 80] = 0x81; // FLAG_TOMBSTONE | extra bit
+    let tomb_crc = Checksum::crc32c(&bad_tomb_idx[row0_start..row0_start + 92]).value;
+    bad_tomb_idx[row0_start + 92..row0_start + 96].copy_from_slice(&tomb_crc.to_le_bytes());
+    let leaf0_end = 8 + leaf0_payload_len;
+    let block_crc = Checksum::crc32c(&bad_tomb_idx[4..leaf0_end]).value;
+    bad_tomb_idx[0..4].copy_from_slice(&block_crc.to_le_bytes());
+    let bad_tomb_path = dir.0.join("bad_tomb_flags.idx");
+    fs::write(&bad_tomb_path, &bad_tomb_idx)?;
+    let bad_tomb_opened = CatalogIndex::open(bad_tomb_path).await?;
+    let mut tomb_scan = CatalogScanStats::default();
+    assert!(matches!(
+      bad_tomb_opened
+        .get(entries[0].0.as_bytes(), &mut tomb_scan)
+        .await,
+      Err(ObjErr::Corrupt {
+        expected: 128,
+        actual: 129
+      })
     ));
 
     let reopened = CatalogIndex::open(dir.0.join(CATALOG_IDX_FILE)).await?;

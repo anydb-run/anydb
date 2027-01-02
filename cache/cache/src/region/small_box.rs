@@ -203,6 +203,21 @@ impl<D: FsExtDriver> RegionCache<D> {
       return Ok(0);
     }
     self.drain_pending_tombstones_locked().await?;
+    // Flush an existing dirty stage buffer before merging so the combined batch never exceeds
+    // recovery's `max_batch_bytes` bound (`write_buf_byte` / `MAX_FRAME_LEN`).
+    let need_flush_first = {
+      let state = self.state.borrow();
+      state.dirty_stage
+        && state
+          .stage_buf
+          .len()
+          .saturating_add(pool.buf.len())
+          .saturating_add(BATCH_TAIL_LEN)
+          > self.cfg.write_buf_byte.max(self.align)
+    };
+    if need_flush_first {
+      self.flush_stage_locked().await?;
+    }
     let need_reclaim = {
       let state = self.state.borrow();
       let base_len = if state.stage_buf.is_empty() {

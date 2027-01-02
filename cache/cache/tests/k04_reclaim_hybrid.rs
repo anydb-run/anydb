@@ -249,6 +249,61 @@ fn region_index_1m_entries_stay_within_48_bytes_per_entry() {
 }
 
 #[test]
+fn region_index_past_2_pow_20_and_delete_churn_stays_within_48_bytes_per_entry() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(hio_exec::cold_pin(|| async {
+    let over_2_pow_20 = 1_048_580_u64;
+    let cfg = RegionCfg::new("/k04_2p20_churn", 2, 80 * 1024 * 1024)
+      .with_direct(false)
+      .with_write_buf_byte(4 * 1024 * 1024)
+      .with_recover_mode(RecoverMode::None);
+    let cache = RegionCache::open(Rc::clone(&driver), cfg)
+      .await
+      .expect("open");
+    let val = [0xcd_u8; 8];
+    for idx in 0_u64..over_2_pow_20 {
+      let raw = mk_key(idx / 1024 + 1, (idx % 1024) * 8, 8).encode();
+      cache.put(&raw, &val).await.expect("put past 2^20");
+    }
+    let count_all = over_2_pow_20 as usize;
+    assert_eq!(cache.len(), count_all);
+    let bytes_all = cache.index_memory_bytes();
+    assert!(
+      bytes_all <= 48 * count_all,
+      "past-2^20 index memory {bytes_all} exceeded 48 B/entry ({})",
+      48 * count_all
+    );
+
+    // Delete 75% in waves and assert compact shrink preserves <= 48 B/entry density.
+    let del_cnt = 786_435_u64;
+    for idx in 0_u64..del_cnt {
+      let raw = mk_key(idx / 1024 + 1, (idx % 1024) * 8, 8).encode();
+      assert!(cache.remove(&raw));
+    }
+    let remain = (over_2_pow_20 - del_cnt) as usize;
+    assert_eq!(cache.len(), remain);
+    let bytes_after_del = cache.index_memory_bytes();
+    assert!(
+      bytes_after_del <= 48 * remain,
+      "post-delete index memory {bytes_after_del} exceeded 48 B/entry ({})",
+      48 * remain
+    );
+
+    for idx in del_cnt..over_2_pow_20 {
+      let raw = mk_key(idx / 1024 + 1, (idx % 1024) * 8, 8).encode();
+      assert!(cache.remove(&raw));
+    }
+    assert_eq!(cache.len(), 0);
+    assert!(
+      cache.index_memory_bytes() <= 4096,
+      "drained index retained {} bytes",
+      cache.index_memory_bytes()
+    );
+  }));
+}
+
+#[test]
 fn region_100k_hot_key_overwrites_keep_constant_index_memory() {
   let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
   let exec = Executor::with_driver_clock(Rc::clone(&driver));

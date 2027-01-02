@@ -251,6 +251,12 @@ impl LeafRow {
       });
     }
     if (self.packed_flags & FLAG_TOMBSTONE) != 0 {
+      if self.packed_flags != FLAG_TOMBSTONE {
+        return Err(ObjErr::Corrupt {
+          expected: u32::from(FLAG_TOMBSTONE),
+          actual: u32::from(self.packed_flags),
+        });
+      }
       return Ok(CatalogSlot::Tombstone {
         lsn: self.lsn.get(),
         epoch: Epoch(self.epoch.get()),

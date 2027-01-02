@@ -20,8 +20,8 @@ use super::{
   map_io,
 };
 use crate::format::{
-  TAIL_INDEX_HDR_LEN, TAIL_INDEX_MAGIC, TAIL_INDEX_REC_LEN, TAIL_INDEX_VER, TailIndexHdr,
-  TailIndexRec, crc32,
+  ENTRY_HDR_LEN, TAIL_INDEX_HDR_LEN, TAIL_INDEX_MAGIC, TAIL_INDEX_REC_LEN, TAIL_INDEX_VER,
+  TailIndexHdr, TailIndexRec, crc32,
 };
 
 #[inline]
@@ -136,6 +136,9 @@ pub(super) fn decode_tail_index_bytes(
     let Ok(frame_usize) = usize::try_from(frame_len) else {
       return None;
     };
+    if frame_usize < ENTRY_HDR_LEN {
+      return None;
+    }
     let slot = Slot::new(off, frame_usize, expected_region_id, expected_epoch)?;
     records.push((KeyHash::from_raw(rec.key_hash), slot));
   }
@@ -319,19 +322,44 @@ impl<D: FsExtDriver> RegionCache<D> {
       self.reclaim_if_tainted_locked().await?;
     }
     let align_u64 = u64::try_from(self.align).map_err(|_| DiskCacheErr::InvalidCfg)?;
-    let region_cnt = self.state.borrow().region_li.len();
-    for rid in 0..region_cnt {
-      let should_seal = {
-        let state = self.state.borrow();
-        let meta = &state.region_li[rid];
-        meta.epoch > 0
-          && !meta.quarantined
-          && !meta.recover_quarantined
-          && meta.write_off > align_u64
+    let mut seal_li: Vec<(u64, usize)> = {
+      let state = self.state.borrow();
+      state
+        .region_li
+        .iter()
+        .enumerate()
+        .filter_map(|(rid, meta)| {
+          (meta.epoch > 0
+            && !meta.quarantined
+            && !meta.recover_quarantined
+            && meta.write_off > align_u64)
+            .then_some((meta.epoch, rid))
+        })
+        .collect()
+    };
+    seal_li.sort_unstable();
+    // If an older region lacks a valid ACIX tail index, unlink any newer regions' ACIX first so a
+    // crash mid-seal never leaves a newer ACIX without tombstones paired with an unsealed older
+    // region that still has PUTs on disk.
+    let mut invalidate_tail = false;
+    for &(_, rid) in &seal_li {
+      let was_written = {
+        let mut state = self.state.borrow_mut();
+        let meta = &mut state.region_li[rid];
+        let had = meta.tail_index_written;
+        if !had {
+          invalidate_tail = true;
+        } else if invalidate_tail {
+          meta.tail_index_written = false;
+        }
+        had
       };
-      if should_seal {
-        self.seal_region_tail_index(rid).await?;
+      if invalidate_tail && was_written {
+        unlink_if_exists(&self.driver, &tail_index_path(&self.cfg.root, rid)).await?;
       }
+    }
+    for &(_, rid) in &seal_li {
+      self.seal_region_tail_index(rid).await?;
     }
     Ok(())
   }

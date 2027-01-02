@@ -2,6 +2,9 @@
 //! tail index fast recovery and corruption rejection, full 64-bit `Slot.epoch`, and
 //! `SmallBoxPool` contiguous small-item packing write amplification reduction.
 
+#[path = "fd2_29_cache_layout_test/regressions.rs"]
+mod regressions;
+
 use core::cell::Cell;
 use std::{path::Path, rc::Rc};
 

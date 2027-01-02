@@ -454,7 +454,7 @@ pub(super) async fn recover_state<D: FsExtDriver>(
         }
         OpenEpochOutcome::IdentityMismatch { file } => {
           let close_res = file.close().await;
-          if dataset_id.is_some() && cfg.recover_mode == RecoverMode::Strict {
+          if cfg.recover_mode == RecoverMode::Strict {
             close_open_region_li(&mut region_li).await;
             if let Err(io_err) = close_res {
               return Err(map_io(io_err));
@@ -525,9 +525,12 @@ pub(super) async fn recover_state<D: FsExtDriver>(
     align,
   };
   let align_u64 = u64::try_from(align).map_err(|_| DiskCacheErr::InvalidCfg)?;
+  // Once any older region lacks a valid ACIX tail index and falls back to scanning its `.acache`,
+  // every newer region must also scan its `.acache` so tombstones in newer regions are not skipped.
+  let mut saw_unsealed_earlier = false;
   for &(epoch, id) in &replay_order {
     if let Some(file) = state.region_li[id].file.clone() {
-      let tail_load = match load_tail_index_file(
+      let mut tail_load = match load_tail_index_file(
         driver,
         &cfg.root,
         id,
@@ -544,8 +547,28 @@ pub(super) async fn recover_state<D: FsExtDriver>(
           return Err(err);
         }
       };
+      if let TailIndexLoad::Valid(ref decoded) = tail_load {
+        let stat = match file.stat().await {
+          Ok(stat) => stat,
+          Err(err) => {
+            drop(file);
+            close_open_region_li(&mut state.region_li).await;
+            return Err(map_io(err));
+          }
+        };
+        if stat.size < decoded.write_off {
+          if cfg.recover_mode == RecoverMode::Strict {
+            drop(file);
+            close_open_region_li(&mut state.region_li).await;
+            return Err(DiskCacheErr::Corrupt);
+          }
+          tail_load = TailIndexLoad::Corrupt;
+        }
+      }
       match tail_load {
-        TailIndexLoad::Valid(decoded) if cfg.recover_mode == RecoverMode::Safe => {
+        TailIndexLoad::Valid(decoded)
+          if cfg.recover_mode == RecoverMode::Safe && !saw_unsealed_earlier =>
+        {
           for (kh, slot) in decoded.records {
             state.insert_slot(kh, slot);
           }
@@ -561,13 +584,17 @@ pub(super) async fn recover_state<D: FsExtDriver>(
           return Err(DiskCacheErr::Corrupt);
         }
         TailIndexLoad::Corrupt => {
+          saw_unsealed_earlier = true;
           if let Err(err) = unlink_if_exists(driver, &tail_index_path(&cfg.root, id)).await {
             drop(file);
             close_open_region_li(&mut state.region_li).await;
             return Err(err);
           }
         }
-        TailIndexLoad::Valid(_) | TailIndexLoad::Missing => {}
+        TailIndexLoad::Missing => {
+          saw_unsealed_earlier = true;
+        }
+        TailIndexLoad::Valid(_) => {}
       }
 
       scan_ctx.region_id = u32::try_from(id).map_err(|_| DiskCacheErr::InvalidCfg)?;

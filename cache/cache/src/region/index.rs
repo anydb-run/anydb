@@ -268,6 +268,10 @@ impl SlotTable {
           self.entries[i] = SlotEntry { kh, slot };
           free_idx
         } else {
+          if self.entries.len() == self.entries.capacity() && self.entries.len() >= 1024 {
+            let extra = (self.entries.len() / 16).max(16);
+            self.entries.reserve_exact(extra);
+          }
           let i = self.entries.len();
           let Ok(idx_u32) = u32::try_from(i) else {
             return None;
@@ -296,6 +300,49 @@ impl SlotTable {
     }
   }
 
+  #[inline]
+  fn needs_compact_after_remove(&self) -> bool {
+    if self.entries.len() > 64 && self.free.len().saturating_mul(4) >= self.entries.len() {
+      return true;
+    }
+    if self.live_cnt == 0 && self.entries.capacity() > 64 {
+      return true;
+    }
+    self.free.len() >= (self.live_cnt / 16).max(64)
+      && self.memory_bytes() > self.live_cnt.saturating_mul(47).max(4096)
+  }
+
+  fn finish_compact(&mut self, write_idx: usize) {
+    self.entries.truncate(write_idx);
+    self.free.clear();
+    self.free.shrink_to_fit();
+    self.live_cnt = write_idx;
+    if write_idx == 0 {
+      self.entries.shrink_to_fit();
+    } else {
+      let target_cap = write_idx.saturating_add(write_idx / 16).max(16);
+      if self.entries.capacity() > target_cap {
+        self.entries.shrink_to(target_cap);
+      }
+    }
+    let min_for_live = write_idx.saturating_mul(4) / 3 + 2;
+    let new_cap = min_for_live.max(MIN_BUCKETS).next_power_of_two();
+    self.rebuild_buckets(new_cap);
+  }
+
+  fn compact_and_shrink(&mut self) {
+    let mut write_idx = 0_usize;
+    for read_idx in 0..self.entries.len() {
+      let entry = self.entries[read_idx];
+      if entry.slot.epoch() == 0 {
+        continue;
+      }
+      self.entries[write_idx] = entry;
+      write_idx = write_idx.saturating_add(1);
+    }
+    self.finish_compact(write_idx);
+  }
+
   pub(super) fn remove(&mut self, kh: &KeyHash) -> Option<Slot> {
     let (b, idx) = self.find_bucket(*kh)?;
     let prev = self.entries[idx].slot;
@@ -304,6 +351,9 @@ impl SlotTable {
     self.live_cnt = self.live_cnt.saturating_sub(1);
     if let Ok(idx_u32) = u32::try_from(idx) {
       self.free.push(idx_u32);
+    }
+    if self.needs_compact_after_remove() {
+      self.compact_and_shrink();
     }
     Some(prev)
   }
@@ -320,15 +370,7 @@ impl SlotTable {
         write_idx = write_idx.saturating_add(1);
       }
     }
-    self.entries.truncate(write_idx);
-    self.free.clear();
-    self.live_cnt = write_idx;
-    if write_idx.saturating_mul(4) < self.entries.capacity() {
-      self.entries.shrink_to(write_idx.saturating_mul(2).max(16));
-    }
-    let min_for_live = write_idx.saturating_mul(4) / 3 + 2;
-    let new_cap = min_for_live.max(MIN_BUCKETS).next_power_of_two();
-    self.rebuild_buckets(new_cap);
+    self.finish_compact(write_idx);
   }
 
   pub(super) fn iter(&self) -> impl Iterator<Item = (&KeyHash, &Slot)> {
