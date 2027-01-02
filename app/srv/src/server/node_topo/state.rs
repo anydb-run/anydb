@@ -199,6 +199,17 @@ impl TopoState {
   }
 
   #[cfg(feature = "role-consensus")]
+  pub(super) fn retired_grants_for(&self, owner: NodeId) -> Vec<(u64, u64)> {
+    self
+      .retired_grant_map
+      .iter()
+      .filter_map(|(&shard, &(grant_owner, epoch))| {
+        (grant_owner == owner).then_some((shard.0, epoch.0))
+      })
+      .collect()
+  }
+
+  #[cfg(feature = "role-consensus")]
   pub(super) fn retire_grant(&mut self, shard: ShardId, owner: NodeId, epoch: Epoch) {
     if self
       .view
@@ -265,6 +276,7 @@ impl TopoState {
     }
     let cur_ver = self.view.ver().0;
     let mut enc_buf = Buffer::new();
+    let mut delta_lens: HashMap<u64, usize> = HashMap::new();
     let mut snap_cache = None;
     let mut by_min_ver: HashMap<u64, TopoSyncPayload> = HashMap::new();
     for w in mem::take(&mut self.waiter_li) {
@@ -274,7 +286,9 @@ impl TopoState {
       if cur_ver > w.min_ver {
         let payload = by_min_ver
           .entry(w.min_ver)
-          .or_insert_with(|| self.sync_since_cached(w.min_ver, &mut enc_buf, &mut snap_cache))
+          .or_insert_with(|| {
+            self.sync_since_cached(w.min_ver, &mut enc_buf, &mut delta_lens, &mut snap_cache)
+          })
           .clone();
         let _ = w.reply.try_send(Ok(payload));
       } else {
@@ -322,6 +336,7 @@ impl TopoState {
     &self,
     min_ver: u64,
     enc_buf: &mut icode::Buffer,
+    delta_lens: &mut HashMap<u64, usize>,
     snap_cache: &mut Option<TopoSnapshot>,
   ) -> TopoSyncPayload {
     let cur_ver = self.view.ver().0;
@@ -342,7 +357,7 @@ impl TopoState {
     }
     if let Some(delta_li) = self.view.deltas_since(TopoVer(min_ver))
       && !delta_li.is_empty()
-      && deltas_fit_wire_budget(&delta_li, enc_buf)
+      && deltas_fit_wire_budget(&delta_li, enc_buf, delta_lens)
     {
       return TopoSyncPayload::Deltas {
         ver: cur_ver,
@@ -361,8 +376,9 @@ impl TopoState {
 
   pub(super) fn sync_since(&self, min_ver: u64) -> TopoSyncPayload {
     let mut enc_buf = Buffer::new();
+    let mut delta_lens = HashMap::new();
     let mut snap_cache = None;
-    self.sync_since_cached(min_ver, &mut enc_buf, &mut snap_cache)
+    self.sync_since_cached(min_ver, &mut enc_buf, &mut delta_lens, &mut snap_cache)
   }
 
   #[cfg(any(feature = "role-consensus", feature = "role-kv"))]
@@ -395,6 +411,13 @@ impl TopoState {
     self.view.compact_tombstones(up_to)
   }
 
+  pub(super) fn has_gc_work(&self) -> bool {
+    !self.shard_override_owner_map.is_empty()
+      || self.view.prefix_override_iter().next().is_some()
+      || self.view.shard_tombstone_len() > 0
+      || self.view.prefix_tombstone_len() > 0
+  }
+
   pub(super) fn gc_expired_and_prune(&mut self, now: DeadlineMs) -> usize {
     let evicted = self.view.gc_expired(now);
     if evicted > 0 {
@@ -420,10 +443,17 @@ impl TopoState {
   }
 }
 
-fn deltas_fit_wire_budget(delta_li: &[TopoDelta], enc_buf: &mut icode::Buffer) -> bool {
+fn deltas_fit_wire_budget(
+  delta_li: &[TopoDelta],
+  enc_buf: &mut icode::Buffer,
+  delta_lens: &mut HashMap<u64, usize>,
+) -> bool {
   let mut total_bytes = 0_usize;
   for delta in delta_li {
-    total_bytes = total_bytes.saturating_add(enc_buf.encode(&delta.to_wire()).len());
+    let len = *delta_lens
+      .entry(delta.ver.0)
+      .or_insert_with(|| enc_buf.encode(&delta.to_wire()).len());
+    total_bytes = total_bytes.saturating_add(len);
     if total_bytes > MAX_WIRE_DELTA_BYTES {
       return false;
     }

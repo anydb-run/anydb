@@ -55,6 +55,7 @@ mod dir;
 mod dir_types;
 mod file;
 mod listener;
+pub(crate) use listener::{ensure_plain_peer_mtls_disabled, resolve_endpoint_net_class};
 /// Explicit first-use authorization for raw object storage.
 pub mod raw_init;
 

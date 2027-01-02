@@ -2,7 +2,6 @@
 
 use core::time::Duration;
 
-use anydb_cluster_topo::from_wire_endpoint_li;
 use anydb_kv_rpc::{KvLocalStore, KvRpcHandler};
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{Epoch, NodeId, ShardId, TopoVer};
@@ -18,13 +17,12 @@ use super::{sync_payload_to_wire, write_topo_frame};
 use crate::{
   error::Result,
   server::node_topo::{
-    ERR_TOPO_BAD_REQ, ERR_TOPO_UNAVAILABLE, M_SHARD_ACQUIRE, M_SHARD_DRAIN, M_TOPO_ALLOC_INC,
-    M_TOPO_ANNOUNCE, M_TOPO_HEARTBEAT, M_TOPO_LIFECYCLE, M_TOPO_REDIRECT_GRANT,
+    DecodedTopoWrite, ERR_TOPO_BAD_REQ, ERR_TOPO_UNAVAILABLE, M_SHARD_ACQUIRE, M_SHARD_DRAIN,
+    M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_HEARTBEAT, M_TOPO_LIFECYCLE, M_TOPO_REDIRECT_GRANT,
     M_TOPO_REMOVE_GRANT_AT_EPOCH, M_TOPO_SHARD_OP, M_TOPO_SNAPSHOT, M_TOPO_UPDATE_ENDPOINTS,
     M_TOPO_WAIT_UPDATE, MemberUpdate, NodeShardCtrlCmd, NodeTopoCoord, SVC_TOPO, ShardCtrlReq,
-    ShardCtrlResp, ShardDrainTargetReq, TopoSyncPayload, TopoWaitErr, WireAllocIncReq,
-    WireAllocIncResp, WireAnnounceReq, WireHeartbeatReq, WireLifecycleReq, WireRedirectGrantReq,
-    WireShardOpReq, WireSnapReq, WireUpdateEndpointsReq, wire_net_to_domain,
+    ShardCtrlResp, ShardDrainTargetReq, TopoSyncPayload, TopoWaitErr, WireAllocIncResp,
+    WireHeartbeatReq, WireSnapReq, decode_topo_write_req,
   },
 };
 
@@ -174,52 +172,6 @@ impl<S: KvLocalStore + Clone + 'static> NodePeerRpcHandler<S> {
         )
         .await
       }
-      M_TOPO_ANNOUNCE => {
-        let Ok(req) = decode_msg::<WireAnnounceReq>(&first.payload) else {
-          return send_rpc_err(
-            &mut stream,
-            SVC_TOPO,
-            M_TOPO_ANNOUNCE,
-            ERR_TOPO_BAD_REQ,
-            "bad announce req",
-          )
-          .await;
-        };
-        let Ok((locality, endpoint_li)) = wire_net_to_domain(req.locality, req.endpoint_li) else {
-          return send_rpc_err(
-            &mut stream,
-            SVC_TOPO,
-            M_TOPO_ANNOUNCE,
-            ERR_TOPO_BAD_REQ,
-            "invalid announce locality/endpoints",
-          )
-          .await;
-        };
-        let update = MemberUpdate {
-          id: NodeId::new(req.id),
-          incarnation: req.incarnation,
-          locality,
-          endpoint_li,
-          roles: NodeRoleMask::from_raw(req.roles),
-          ready_roles: NodeRoleMask::from_raw(req.ready_roles),
-          active: req.active,
-        };
-        let res = self
-          .topo
-          .authoritative_announce(update, req.grant_li, 0)
-          .await
-          .map(|(sc, snap)| TopoSyncPayload::Snapshot {
-            ver: snap.ver.0,
-            shard_count: sc,
-            snap,
-          });
-        write_topo_frame(
-          &mut stream,
-          M_TOPO_ANNOUNCE,
-          encode_msg(&sync_payload_to_wire(res))?,
-        )
-        .await
-      }
       M_TOPO_HEARTBEAT => {
         let Ok(_) = decode_msg::<WireHeartbeatReq>(&first.payload) else {
           return send_rpc_err(
@@ -240,292 +192,30 @@ impl<S: KvLocalStore + Clone + 'static> NodePeerRpcHandler<S> {
         )
         .await
       }
-      M_TOPO_ALLOC_INC => {
-        let Ok(req) = decode_msg::<WireAllocIncReq>(&first.payload) else {
-          return send_rpc_err(
-            &mut stream,
-            SVC_TOPO,
-            M_TOPO_ALLOC_INC,
-            ERR_TOPO_BAD_REQ,
-            "bad alloc_inc req",
-          )
-          .await;
-        };
-        let Ok((locality, endpoint_li)) = wire_net_to_domain(req.locality, req.endpoint_li) else {
-          return send_rpc_err(
-            &mut stream,
-            SVC_TOPO,
-            M_TOPO_ALLOC_INC,
-            ERR_TOPO_BAD_REQ,
-            "invalid alloc_inc locality/endpoints",
-          )
-          .await;
-        };
-        let resp: WireAllocIncResp = match self
-          .topo
-          .allocate_incarnation_with_snapshot(
-            NodeId::new(req.id),
-            (locality, endpoint_li),
-            NodeRoleMask::from_raw(req.roles),
-            NodeRoleMask::from_raw(req.ready_roles),
-            req.active,
-          )
-          .await
-        {
-          Ok((inc, ver, sc, snap)) => WireAllocIncResp {
-            ok: true,
-            incarnation: inc,
-            ver,
-            shard_count: sc,
-            snap: Some(snap.to_wire()),
-            err: String::new(),
-          },
-          Err(e) => WireAllocIncResp {
-            ok: false,
-            incarnation: 0,
-            ver: 0,
-            shard_count: 0,
-            snap: None,
-            err: e.to_string(),
-          },
-        };
-        write_topo_frame(&mut stream, M_TOPO_ALLOC_INC, encode_msg(&resp)?).await
-      }
-      M_TOPO_UPDATE_ENDPOINTS => {
-        let Ok(req) = decode_msg::<WireUpdateEndpointsReq>(&first.payload) else {
-          return send_rpc_err(
-            &mut stream,
-            SVC_TOPO,
-            M_TOPO_UPDATE_ENDPOINTS,
-            ERR_TOPO_BAD_REQ,
-            "bad update_endpoints req",
-          )
-          .await;
-        };
-        let Ok(ep_li) = from_wire_endpoint_li(req.endpoint_li) else {
-          return send_rpc_err(
-            &mut stream,
-            SVC_TOPO,
-            M_TOPO_UPDATE_ENDPOINTS,
-            ERR_TOPO_BAD_REQ,
-            "invalid endpoint set",
-          )
-          .await;
-        };
-        let sync = match self
-          .topo
-          .update_member_endpoints(
-            NodeId::new(req.id),
-            req.incarnation,
-            ep_li,
-            TopoVer(req.expected_ver),
-          )
-          .await
-        {
-          Ok(_) => {
-            self
-              .topo
-              .build_snapshot()
-              .await
-              .map(|(ver, sc, snap)| TopoSyncPayload::Snapshot {
-                ver,
-                shard_count: sc,
-                snap,
-              })
-          }
-          Err(e) => Err(e),
-        };
-        write_topo_frame(
-          &mut stream,
-          M_TOPO_UPDATE_ENDPOINTS,
-          encode_msg(&sync_payload_to_wire(sync))?,
-        )
-        .await
-      }
-      M_TOPO_LIFECYCLE => {
-        let Ok(req) = decode_msg::<WireLifecycleReq>(&first.payload) else {
-          return send_rpc_err(
-            &mut stream,
-            SVC_TOPO,
-            M_TOPO_LIFECYCLE,
-            ERR_TOPO_BAD_REQ,
-            "bad lifecycle req",
-          )
-          .await;
-        };
-        let res: Result<()> = match req {
-          WireLifecycleReq::BeginDrain {
-            node_id,
-            incarnation,
-            ..
-          } => {
-            self
-              .topo
-              .begin_drain_member(NodeId::new(node_id), incarnation)
-              .await
-          }
-          WireLifecycleReq::MarkDown {
-            node_id,
-            incarnation,
-            ..
-          } => {
-            self
-              .topo
-              .mark_down_member(NodeId::new(node_id), incarnation)
-              .await
-          }
-          WireLifecycleReq::UpsertGrant {
-            shard_id,
-            owner,
-            epoch,
-          } => {
-            self
-              .topo
-              .upsert_shard_grant(
-                ShardId::new(shard_id),
-                NodeId::new(owner),
-                Epoch::new(epoch),
-              )
-              .await;
-            Ok(())
-          }
-          WireLifecycleReq::RemoveGrant { .. } => {
+      M_TOPO_ANNOUNCE
+      | M_TOPO_ALLOC_INC
+      | M_TOPO_UPDATE_ENDPOINTS
+      | M_TOPO_LIFECYCLE
+      | M_TOPO_SHARD_OP
+      | M_TOPO_REMOVE_GRANT_AT_EPOCH
+      | M_TOPO_REDIRECT_GRANT => {
+        let decoded = match decode_topo_write_req(first.method_id, &first.payload) {
+          Ok(Some(cmd)) => cmd,
+          Ok(None) => {
             return send_rpc_err(
               &mut stream,
               SVC_TOPO,
               first.method_id,
-              ERR_TOPO_BAD_REQ,
-              "grant removal requires a fencing epoch",
+              404,
+              "unknown topo method",
             )
             .await;
           }
-          WireLifecycleReq::SetShardCount { shard_count } => {
-            self.topo.set_shard_count(shard_count).await;
-            Ok(())
+          Err((code, msg)) => {
+            return send_rpc_err(&mut stream, SVC_TOPO, first.method_id, code, &msg).await;
           }
         };
-        let sync = match res {
-          Ok(()) => {
-            self
-              .topo
-              .build_snapshot()
-              .await
-              .map(|(ver, sc, snap)| TopoSyncPayload::Snapshot {
-                ver,
-                shard_count: sc,
-                snap,
-              })
-          }
-          Err(e) => Err(e),
-        };
-        write_topo_frame(
-          &mut stream,
-          M_TOPO_LIFECYCLE,
-          encode_msg(&sync_payload_to_wire(sync))?,
-        )
-        .await
-      }
-      M_TOPO_SHARD_OP | M_TOPO_REMOVE_GRANT_AT_EPOCH => {
-        let Some(req) = decode_msg::<WireShardOpReq>(&first.payload)
-          .ok()
-          .filter(|req| req.valid_for(first.method_id))
-        else {
-          return send_rpc_err(
-            &mut stream,
-            SVC_TOPO,
-            first.method_id,
-            ERR_TOPO_BAD_REQ,
-            "bad shard op req",
-          )
-          .await;
-        };
-        if req.remove {
-          self
-            .topo
-            .remove_shard_grant_at_epoch(
-              ShardId::new(req.shard_id),
-              NodeId::new(req.owner),
-              Epoch::new(req.epoch),
-            )
-            .await;
-        } else {
-          self
-            .topo
-            .upsert_shard_grant(
-              ShardId::new(req.shard_id),
-              NodeId::new(req.owner),
-              Epoch::new(req.epoch),
-            )
-            .await;
-        }
-        let sync =
-          self
-            .topo
-            .build_snapshot()
-            .await
-            .map(|(ver, sc, snap)| TopoSyncPayload::Snapshot {
-              ver,
-              shard_count: sc,
-              snap,
-            });
-        write_topo_frame(
-          &mut stream,
-          first.method_id,
-          encode_msg(&sync_payload_to_wire(sync))?,
-        )
-        .await
-      }
-      M_TOPO_REDIRECT_GRANT => {
-        let Ok(req) = decode_msg::<WireRedirectGrantReq>(&first.payload) else {
-          return send_rpc_err(
-            &mut stream,
-            SVC_TOPO,
-            M_TOPO_REDIRECT_GRANT,
-            ERR_TOPO_BAD_REQ,
-            "bad redirect grant req",
-          )
-          .await;
-        };
-        if req.owner == 0 || req.epoch == 0 {
-          return send_rpc_err(
-            &mut stream,
-            SVC_TOPO,
-            M_TOPO_REDIRECT_GRANT,
-            ERR_TOPO_BAD_REQ,
-            "bad redirect grant req",
-          )
-          .await;
-        }
-        let target = (req.target_owner != 0).then_some(NodeId::new(req.target_owner));
-        let sync = match self
-          .topo
-          .redirect_shard_grant(
-            ShardId::new(req.shard_id),
-            NodeId::new(req.owner),
-            Epoch::new(req.epoch),
-            target,
-          )
-          .await
-        {
-          Ok(_) => {
-            self
-              .topo
-              .build_snapshot()
-              .await
-              .map(|(ver, sc, snap)| TopoSyncPayload::Snapshot {
-                ver,
-                shard_count: sc,
-                snap,
-              })
-          }
-          Err(e) => Err(e),
-        };
-        write_topo_frame(
-          &mut stream,
-          M_TOPO_REDIRECT_GRANT,
-          encode_msg(&sync_payload_to_wire(sync))?,
-        )
-        .await
+        handle_peer_topo_write(&self.topo, first.method_id, decoded, &mut stream).await
       }
       M_SHARD_DRAIN | M_SHARD_ACQUIRE => {
         handle_shard_ctrl(
@@ -546,6 +236,195 @@ impl<S: KvLocalStore + Clone + 'static> NodePeerRpcHandler<S> {
         )
         .await
       }
+    }
+  }
+}
+
+async fn build_sync_reply(topo: &NodeTopoCoord, res: Result<()>) -> Result<TopoSyncPayload> {
+  res?;
+  let (ver, sc, snap) = topo.build_snapshot().await?;
+  Ok(TopoSyncPayload::Snapshot {
+    ver,
+    shard_count: sc,
+    snap,
+  })
+}
+
+async fn handle_peer_topo_write<St: RpcStream>(
+  topo: &NodeTopoCoord,
+  method_id: u32,
+  decoded: DecodedTopoWrite,
+  stream: &mut St,
+) -> RpcResult<()> {
+  match decoded {
+    DecodedTopoWrite::Announce {
+      id,
+      incarnation,
+      locality,
+      endpoint_li,
+      roles,
+      ready_roles,
+      active,
+      grant_li,
+    } => {
+      let update = MemberUpdate {
+        id: NodeId::new(id),
+        incarnation,
+        locality,
+        endpoint_li,
+        roles: NodeRoleMask::from_raw(roles),
+        ready_roles: NodeRoleMask::from_raw(ready_roles),
+        active,
+      };
+      let res = topo
+        .authoritative_announce(update, grant_li, 0)
+        .await
+        .map(|(sc, snap)| TopoSyncPayload::Snapshot {
+          ver: snap.ver.0,
+          shard_count: sc,
+          snap,
+        });
+      write_topo_frame(
+        stream,
+        M_TOPO_ANNOUNCE,
+        encode_msg(&sync_payload_to_wire(res))?,
+      )
+      .await
+    }
+    DecodedTopoWrite::AllocInc {
+      id,
+      locality,
+      endpoint_li,
+      roles,
+      ready_roles,
+      active,
+    } => {
+      let resp: WireAllocIncResp = match topo
+        .allocate_incarnation_with_snapshot(
+          NodeId::new(id),
+          (locality, endpoint_li),
+          NodeRoleMask::from_raw(roles),
+          NodeRoleMask::from_raw(ready_roles),
+          active,
+        )
+        .await
+      {
+        Ok((inc, ver, sc, snap)) => WireAllocIncResp {
+          ok: true,
+          incarnation: inc,
+          ver,
+          shard_count: sc,
+          snap: Some(snap.to_wire()),
+          err: String::new(),
+        },
+        Err(e) => WireAllocIncResp {
+          ok: false,
+          incarnation: 0,
+          ver: 0,
+          shard_count: 0,
+          snap: None,
+          err: e.to_string(),
+        },
+      };
+      write_topo_frame(stream, M_TOPO_ALLOC_INC, encode_msg(&resp)?).await
+    }
+    DecodedTopoWrite::UpdateEndpoints {
+      id,
+      incarnation,
+      endpoint_li,
+      expected_ver,
+    } => {
+      let res = topo
+        .update_member_endpoints(
+          NodeId::new(id),
+          incarnation,
+          endpoint_li,
+          TopoVer(expected_ver),
+        )
+        .await
+        .map(|_| ());
+      let sync = build_sync_reply(topo, res).await;
+      write_topo_frame(
+        stream,
+        M_TOPO_UPDATE_ENDPOINTS,
+        encode_msg(&sync_payload_to_wire(sync))?,
+      )
+      .await
+    }
+    DecodedTopoWrite::BeginDrain {
+      node_id,
+      incarnation,
+    } => {
+      let res = topo
+        .begin_drain_member(NodeId::new(node_id), incarnation)
+        .await;
+      let sync = build_sync_reply(topo, res).await;
+      write_topo_frame(stream, method_id, encode_msg(&sync_payload_to_wire(sync))?).await
+    }
+    DecodedTopoWrite::MarkDown {
+      node_id,
+      incarnation,
+    } => {
+      let res = topo
+        .mark_down_member(NodeId::new(node_id), incarnation)
+        .await;
+      let sync = build_sync_reply(topo, res).await;
+      write_topo_frame(stream, method_id, encode_msg(&sync_payload_to_wire(sync))?).await
+    }
+    DecodedTopoWrite::UpsertGrant {
+      shard_id,
+      owner,
+      epoch,
+    } => {
+      topo
+        .upsert_shard_grant(
+          ShardId::new(shard_id),
+          NodeId::new(owner),
+          Epoch::new(epoch),
+        )
+        .await;
+      let sync = build_sync_reply(topo, Ok(())).await;
+      write_topo_frame(stream, method_id, encode_msg(&sync_payload_to_wire(sync))?).await
+    }
+    DecodedTopoWrite::SetShardCount { shard_count } => {
+      let res = topo.try_set_shard_count(shard_count).await;
+      let sync = build_sync_reply(topo, res).await;
+      write_topo_frame(stream, method_id, encode_msg(&sync_payload_to_wire(sync))?).await
+    }
+    DecodedTopoWrite::ShardOp(req) => {
+      if req.remove {
+        topo
+          .remove_shard_grant_at_epoch(
+            ShardId::new(req.shard_id),
+            NodeId::new(req.owner),
+            Epoch::new(req.epoch),
+          )
+          .await;
+      } else {
+        topo
+          .upsert_shard_grant(
+            ShardId::new(req.shard_id),
+            NodeId::new(req.owner),
+            Epoch::new(req.epoch),
+          )
+          .await;
+      }
+      let sync = build_sync_reply(topo, Ok(())).await;
+      write_topo_frame(stream, method_id, encode_msg(&sync_payload_to_wire(sync))?).await
+    }
+    DecodedTopoWrite::RedirectGrant(req) => {
+      let target = (req.target_owner != 0).then_some(NodeId::new(req.target_owner));
+      let res = topo
+        .redirect_shard_grant(
+          ShardId::new(req.shard_id),
+          NodeId::new(req.owner),
+          Epoch::new(req.epoch),
+          target,
+        )
+        .await
+        .map(|_| ());
+      let sync = build_sync_reply(topo, res).await;
+      write_topo_frame(stream, method_id, encode_msg(&sync_payload_to_wire(sync))?).await
     }
   }
 }

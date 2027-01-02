@@ -15,18 +15,43 @@ use anydb_kv_shard::lease_rpc::{
 use anydb_net::Shutdown;
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_srv::{
-  role::{CompiledRoleMask, NodeRole, validate_node_roles},
+  config::DaemonCfg,
+  role::{CompiledRoleMask, NodeRole, ResolvedRoles, validate_node_roles},
   server::{
+    ListenerHandle,
     node::boot_node_obj,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
     node_topo::{
       M_SHARD_ACQUIRE, M_TOPO_REMOVE_GRANT_AT_EPOCH, M_TOPO_SHARD_OP, NodeShardCtrlCmd, SVC_TOPO,
       ShardCtrlReq, WireShardOpReq,
     },
-    node_witness::boot_node_witness_with_relay,
+    node_witness::{
+      WitnessBootOpts, WitnessRelayMesh, boot_node_witness_with_relay_and_cluster_identity,
+    },
     run_generic_topology_until_unpinned,
   },
 };
+
+async fn boot_witness(
+  cfg: &DaemonCfg,
+  roles: ResolvedRoles,
+  relay: WitnessRelayMesh,
+  stop: &Shutdown,
+) -> Option<ListenerHandle> {
+  boot_node_witness_with_relay_and_cluster_identity(
+    cfg,
+    roles,
+    WitnessBootOpts {
+      node_id: 1,
+      core_idx: 0,
+      relay: Some(relay),
+      cluster_identity: None,
+    },
+    stop,
+  )
+  .await
+  .expect("witness")
+}
 use hio::{Either, PlatDriver, Runtime, current_net_core, select, spawn_local, time::sleep};
 use hio_chan::{MAsyncTx, mpmc};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainConn, PlainEndpoint, PlainStream};
@@ -61,11 +86,7 @@ fn if162_if163_lease_renew_starvation_recovery_and_eviction() {
       let _ = mesh.plan_cache_budget_for_dir(dir);
     }
     let (obj_opt, mut hs) = boot_node_obj(&cfg, roles, 0, &stop).await.expect("obj");
-    if let Some(wh) =
-      boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(mesh.witness().clone()), &stop)
-        .await
-        .expect("witness")
-    {
+    if let Some(wh) = boot_witness(&cfg, roles, mesh.witness().clone(), &stop).await {
       hs.push(wh);
     }
     let (kv_opt, khs) = boot_node_kv_with_mesh(
@@ -471,8 +492,10 @@ fn if163_isolated_delayed_drain_cleanup_and_ctrl_flood_preserve_sibling_renew() 
     let stop = Shutdown::new();
     let mw = KvNodeMesh::new(1, 8);
     let mut hs = Vec::new();
-    let wh = boot_node_witness_with_relay(&cw, rw, 1, 0, Some(mw.witness().clone()), &stop);
-    hs.push(wh.await.expect("witness 163").expect("witness handle"));
+    let wh = boot_witness(&cw, rw, mw.witness().clone(), &stop)
+      .await
+      .expect("witness handle");
+    hs.push(wh);
     let proxy_ep = if163_loopback_ep(61);
     let proxy_addr = proxy_ep.local_addr().expect("proxy addr");
     let proxy_state = Rc::new(RefCell::new(If163LeaseProxyState::default()));
@@ -745,31 +768,19 @@ fn if145_renew_sorts_by_earliest_expiry_and_does_not_starve_tail_shards() {
         }
         assert!(
           all_renewed,
-          "tail shards failed to renew across 2/3 witness failover within 20s"
+          "tail shards failed to renew across 2/3 witness failover"
         );
         for sid in [0_u64, 7, 15] {
-          let v = view_lease(&rpc, sid)
-            .await
-            .expect("tail shard view must remain live");
-          assert_eq!(
-            v.owner,
-            Some(10),
-            "shard {sid} owner mismatch after witness failover"
-          );
-          assert!(
-            v.seq >= 2,
-            "tail shard {sid} starved without renewal: seq={}",
-            v.seq
-          );
+          let v = view_lease(&rpc, sid).await.expect("tail shard view");
+          assert_eq!(v.owner, Some(10), "shard {sid} owner mismatch");
+          assert!(v.seq >= 2, "tail shard {sid} starved: seq={}", v.seq);
         }
       }));
 
-    drop(sd1_tx);
-    hd1.join().unwrap().unwrap();
-    drop(sw2_tx);
-    drop(sw3_tx);
-    hw2.join().unwrap().unwrap();
-    hw3.join().unwrap().unwrap();
+    drop((sd1_tx, sw2_tx, sw3_tx));
+    for h in [hd1, hw2, hw3] {
+      h.join().unwrap().unwrap();
+    }
     for d in [dw1, dw2, dw3, dd1] {
       let _ = fs::remove_dir_all(d);
     }

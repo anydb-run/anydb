@@ -297,7 +297,6 @@ async fn topo_mut(c: &NodeTopoCoord, method: u32, payload: &[u8]) -> RpcOut {
         owner: o,
         epoch: e,
       } => lc_ok(c.upsert_shard_grant(sid(s), oid(o), ep(e))).await,
-      L::RemoveGrant { .. } => return Err((400, "remove requires epoch")),
       L::SetShardCount { shard_count: sc } => lc_ok(c.set_shard_count(sc)).await,
     },
     M_TOPO_SHARD_OP | M_TOPO_REMOVE_GRANT_AT_EPOCH => {

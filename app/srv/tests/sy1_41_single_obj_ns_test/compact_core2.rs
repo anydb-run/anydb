@@ -13,7 +13,7 @@ use anydb_srv::{
   server::{
     node::{boot_node_obj, spawn_compact_worker},
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
-    node_witness::boot_node_witness_with_relay,
+    node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
   },
 };
 use hio::{rt::run_each_unpinned_with, time::sleep};
@@ -164,10 +164,19 @@ fn sy1_41_worker_core2_kv_shard_objects_compacted_by_role_compact() -> TestResul
         let (obj_opt, mut hs) = boot_node_obj(&c, roles, ctx.core_idx, &stop)
           .await
           .map_err(|e| e.to_string())?;
-        if let Some(wh) =
-          boot_node_witness_with_relay(&c, roles, 1, ctx.core_idx, Some(m.witness().clone()), &stop)
-            .await
-            .map_err(|e| e.to_string())?
+        if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
+          &c,
+          roles,
+          WitnessBootOpts {
+            node_id: 1,
+            core_idx: ctx.core_idx,
+            relay: Some(m.witness().clone()),
+            cluster_identity: None,
+          },
+          &stop,
+        )
+        .await
+        .map_err(|e| e.to_string())?
         {
           hs.push(wh);
         }

@@ -8,12 +8,12 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_cluster_consensus::{
   WitnessStreamExtHandler,
-  lease_sm::{LeaseStateMachine, ShardLeaseState, decode_snapshot},
+  lease_sm::{LeaseStateMachine, ShardLeaseState, decode_snapshot, host::EarlyOutcomeRing},
 };
 use anydb_cluster_topo::{WireEndpoint, WireLocality, from_wire_endpoint_li};
 use anydb_spi_cluster::{
-  DriverErr as SpiDriverErr, DriverResult as SpiDriverResult, DropReason, MemberState,
-  NodeRoleMask, Slot as SpiSlot, ValueKey as SpiValueKey,
+  DriverErr as SpiDriverErr, DriverResult as SpiDriverResult, MemberState, NodeRoleMask,
+  Slot as SpiSlot, ValueKey as SpiValueKey,
 };
 use anydb_spi_type::{Epoch, NodeId, ShardId, TopoVer};
 pub(super) use hb::{boot_witness_topo_impl, propose_topo_cmd, propose_topo_cmd_with_cancel};
@@ -45,9 +45,8 @@ use crate::{
 pub(super) struct WireTopoLog {
   pub(super) req_id: u64,
   pub(super) cmd: WireTopoCmd,
-  // Older entries must replay with their original semantics.
-  pub(super) check_lease: bool,
-  pub(super) check_member: bool,
+  #[icode(default)]
+  pub(super) req_incarnation: u64,
 }
 
 #[derive(Clone, icode::Encode, icode::Decode)]
@@ -86,10 +85,6 @@ pub(super) enum WireTopoCmd {
     shard: u64,
     owner: u64,
     epoch: u64,
-  },
-  RemoveGrant {
-    shard: u64,
-    owner: u64,
   },
   BeginDrain {
     id: u64,
@@ -195,17 +190,22 @@ pub(super) struct HbEntry {
   pub(super) state: MemberState,
   pub(super) last_at: Instant,
   pub(super) seen_hb: bool,
+  pub(super) retry_backoff: hio_ctrl::BackoffState,
+  pub(super) next_retry_at: Option<Instant>,
 }
+
+pub(super) type ReqKey = (u64, u64);
 
 pub(super) struct WitnessTopoHost {
   pub(super) node_id: u32,
+  pub(super) incarnation: u64,
   pub(super) state: TopoState,
   pub(super) format: FormatGuard,
   pub(super) relay: WitnessRelayMesh,
   pub(super) next_req_seq: u64,
-  pub(super) pending_map: HashMap<u64, MutReply>,
-  pub(super) key_req_map: HashMap<SpiValueKey, u64>,
-  pub(super) early_drop_map: HashMap<SpiValueKey, DropReason>,
+  pub(super) pending_map: HashMap<ReqKey, MutReply>,
+  pub(super) key_req_map: HashMap<SpiValueKey, ReqKey>,
+  pub(super) early_drop_ring: EarlyOutcomeRing,
   pub(super) fenced: bool,
   pub(super) committed_slot: Option<SpiSlot>,
   pub(super) hb_map: HashMap<NodeId, HbEntry>,
@@ -230,15 +230,12 @@ impl<F: FnOnce()> Drop for DropGuard<F> {
 impl WitnessTopoHost {
   fn apply_wire_cmd(&mut self, log: WireTopoLog, leases: &LeaseStateMachine) -> Result<TopoMutOut> {
     let lease_sm = leases;
-    let leases = log.check_lease.then_some(leases);
     // Only replicated fields participate. Local observation times differ across witnesses.
     let published = |shard, owner, epoch| {
-      leases.is_none_or(|sm| {
-        matches!(
-          sm.lease_state(ShardId(shard)),
-          ShardLeaseState::Serviceable { owner: o, epoch: e, .. } if o == owner && e == epoch
-        )
-      })
+      matches!(
+        lease_sm.lease_state(ShardId(shard)),
+        ShardLeaseState::Serviceable { owner: o, epoch: e, .. } if o == owner && e == epoch
+      )
     };
     let watch = log.cmd.member_id().and_then(|nid| {
       self
@@ -290,7 +287,7 @@ impl WitnessTopoHost {
               "announcement contains an unpublished lease".into(),
             ));
           }
-          if log.check_member && watch.is_some_and(|(_, prev_inc, _)| incarnation > prev_inc) {
+          if watch.is_some_and(|(_, prev_inc, _)| incarnation > prev_inc) {
             return Err(Error::Invalid(
               "announcement contains stale grant from prior incarnation".into(),
             ));
@@ -341,11 +338,6 @@ impl WitnessTopoHost {
           .state
           .upsert_grant(ShardId(shard), NodeId(owner), Epoch(epoch));
       }
-      WireTopoCmd::RemoveGrant { shard, owner } => TopoMut::RemoveGrant {
-        shard: ShardId(shard),
-        owner: NodeId(owner),
-        epoch: None,
-      },
       WireTopoCmd::RemoveGrantAtEpoch {
         shard,
         owner,
@@ -447,7 +439,7 @@ impl WitnessTopoHost {
 
   fn shutdown_pending(&mut self, reason: &str) {
     self.key_req_map.clear();
-    self.early_drop_map.clear();
+    self.early_drop_ring = EarlyOutcomeRing::default();
     self.hb_map.clear();
     self.inflight_down_map.clear();
     for (_, tx) in self.pending_map.drain() {
@@ -491,11 +483,11 @@ impl WitnessTopoHost {
           self.fail_closed(&format!("corrupt witness topo log at slot {}", slot.0));
           return Err(SpiDriverErr::TornLog { offset: slot.0 });
         };
-        let req_id = log.req_id;
+        let req_key = (log.req_id, log.req_incarnation);
         let out = self.apply_wire_cmd(log, leases);
         self.committed_slot = Some(slot);
-        self.key_req_map.retain(|_, v| *v != req_id);
-        if let Some(tx) = self.pending_map.remove(&req_id) {
+        self.key_req_map.retain(|_, v| *v != req_key);
+        if let Some(tx) = self.pending_map.remove(&req_key) {
           send_mut_reply(tx, out);
         }
         self.hb_wake.notify_one();
@@ -528,16 +520,13 @@ impl WitnessTopoHost {
         }
       }
       WitnessTopoSync::ProposalDropped { key, reason } => {
-        if let Some(req_id) = self.key_req_map.remove(&key) {
-          if let Some(tx) = self.pending_map.remove(&req_id) {
+        if let Some(req_key) = self.key_req_map.remove(&key) {
+          if let Some(tx) = self.pending_map.remove(&req_key) {
             let msg = format!("witness topo proposal dropped: {reason:?}");
             send_mut_reply(tx, Err(Error::Server(msg)));
           }
         } else if !self.pending_map.is_empty() {
-          if self.early_drop_map.len() >= 256 {
-            self.early_drop_map.clear();
-          }
-          self.early_drop_map.insert(key, reason);
+          self.early_drop_ring.insert(key, Err(reason), 256);
         }
       }
     }
@@ -590,6 +579,8 @@ impl WitnessTopoHost {
         state,
         last_at: Instant::now(),
         seen_hb: true,
+        retry_backoff: hb::new_down_retry_backoff(),
+        next_retry_at: None,
       },
     );
     WireHeartbeatResp {

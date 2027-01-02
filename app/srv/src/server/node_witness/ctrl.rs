@@ -17,6 +17,7 @@ use super::{
 use crate::error::{Error, Result};
 
 const DEFAULT_WITNESS_TICK_MS: u64 = 100;
+const MIN_WITNESS_TICK_MS: u64 = 10;
 const DEFAULT_WITNESS_HEARTBEAT_TICKS: u64 = 20;
 const DEFAULT_WITNESS_RETRANSMIT_TICKS: u64 = 10;
 
@@ -29,10 +30,11 @@ pub(super) fn resolve_witness_timing(
       "consensus.heartbeat_ms must be greater than zero",
     ))),
     Some(hb_ms) => {
-      let tick_ms = (hb_ms / 2).clamp(1, 50);
+      let tick_ms = (hb_ms / 2).clamp(MIN_WITNESS_TICK_MS, 50);
       net_cfg.tick_interval = Duration::from_millis(tick_ms);
       let hb_ticks = (hb_ms / tick_ms).max(1);
-      Ok((hb_ticks, hb_ticks.saturating_mul(2)))
+      let retransmit_ticks = (hb_ticks / 2).max(1);
+      Ok((hb_ticks, retransmit_ticks))
     }
     None => {
       // Quiet default: 100 ms ticks, 2000 ms heartbeats (0 within the 1.6s quiesce

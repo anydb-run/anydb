@@ -10,23 +10,30 @@ use std::{
   time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+use anydb_cluster_topo::{single_endpoint_set, to_wire_endpoint_li, to_wire_locality};
 use anydb_net::Shutdown;
 use anydb_runtime_meta::{AnyDbConfig, SharedEngineCfg};
-use anydb_spi_type::EngineId;
+use anydb_spi_cluster::NodeRoleMask;
+use anydb_spi_type::{EngineId, Locality, NetClass, PlaneMask};
 use anydb_srv::{
   config::{DaemonCfg, FileCfg, build_cfg, configure_cmd},
   role::{CompiledRoleMask, NodeRole, NodeRoleCfg, ResolvedRoles, validate_node_roles},
   server::{
     node_topo::{
-      ClusterDrainBarrierReq, begin_cluster_drain_to_seeds,
+      ClusterDrainBarrierReq, M_TOPO_ALLOC_INC, SVC_TOPO, WireAllocIncReq, WireAllocIncResp,
+      begin_cluster_drain_to_seeds,
       drain_batch::{WireDrainBatchMemberId, WireDrainBatchPhase},
       wait_cluster_drain_barrier,
     },
-    node_witness::{WitnessRelayMesh, boot_node_witness_with_relay},
+    node_witness::{
+      WitnessBootOpts, WitnessRelayMesh, boot_node_witness_with_relay_and_cluster_identity,
+    },
   },
 };
 use clap_args::clap::Command;
-use hio::{Runtime, spawn_local, time::sleep};
+use hio::{Runtime, current_net_core, spawn_local, time::sleep};
+use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint};
+use hio_rpc::{CallOpts, RpcClient};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -133,12 +140,57 @@ fn witness_svc_topo_cluster_drain_barrier_gates_release_and_propagates_failure()
     let (cfg, roles) = witness_cfg(&dir, w_base)?;
     let stop = Shutdown::new();
     let relay = WitnessRelayMesh::new(1);
-    let handle = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(relay), &stop)
-      .await?
-      .ok_or("witness handle")?;
+    let handle = boot_node_witness_with_relay_and_cluster_identity(
+      &cfg,
+      roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(relay),
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await?
+    .ok_or("witness handle")?;
 
-    // Wait briefly until single-node witness elects itself leader.
+    // Wait briefly until single-node witness elects itself leader, then register members 1..=3.
     sleep(Duration::from_millis(300)).await;
+    let reg_ep = PlainEndpoint::bind(
+      current_net_core(),
+      SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+      PlainCfg::new(DcidRoute::new(0, 0)),
+    )?;
+    let reg_conn = reg_ep.connect(w_addr).await?;
+    let reg_cli = RpcClient::new(reg_conn.clone());
+    for node_id in 1_u64..=3 {
+      let port = 19_600 + u16::try_from(node_id)?;
+      let ep_set = single_endpoint_set(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+        NetClass::Private,
+        PlaneMask::ALL,
+      )?;
+      let resp: WireAllocIncResp = reg_cli
+        .unary_with_opts(
+          SVC_TOPO,
+          M_TOPO_ALLOC_INC,
+          &WireAllocIncReq {
+            id: node_id,
+            locality: to_wire_locality(Locality::default()),
+            endpoint_li: to_wire_endpoint_li(&ep_set),
+            roles: NodeRoleMask::DATA.raw(),
+            ready_roles: NodeRoleMask::EMPTY.raw(),
+            active: false,
+            now_ms: 1,
+          },
+          CallOpts::default().with_timeout(Duration::from_secs(5)),
+        )
+        .await?;
+      if !resp.ok || resp.incarnation != 1 {
+        return Err(format!("alloc_inc for node {node_id} failed: {}", resp.err).into());
+      }
+    }
+    reg_conn.close().await;
 
     // 1. Single-node rolling shutdown (no active batch) does not block.
     let t0 = Instant::now();
@@ -407,9 +459,19 @@ fn probe_reaches_live_witness_behind_unreachable_seed() -> TestResult {
     let (cfg, roles) = witness_cfg(&dir, w_base)?;
     let stop = Shutdown::new();
     let relay = WitnessRelayMesh::new(1);
-    let handle = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(relay), &stop)
-      .await?
-      .ok_or("witness handle")?;
+    let handle = boot_node_witness_with_relay_and_cluster_identity(
+      &cfg,
+      roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(relay),
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await?
+    .ok_or("witness handle")?;
     sleep(Duration::from_millis(300)).await;
 
     // A stopping or unreachable leading seed must not hide a live witness in the same probe.

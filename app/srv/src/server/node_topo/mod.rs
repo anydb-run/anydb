@@ -67,11 +67,14 @@ pub mod drain_batch;
   feature = "mail_send"
 ))]
 pub(in crate::server) mod format;
+pub use format::MAX_VIRTUAL_SHARD_CNT;
 #[cfg(feature = "role-kv")]
 pub(super) use format::validate_shard_format;
 #[cfg(feature = "role-kv")]
 pub(in crate::server) use state::select_drain_successor_from_members;
 mod state;
+mod wire_write;
+pub(in crate::server) use wire_write::{DecodedTopoWrite, decode_topo_write_req};
 #[cfg(feature = "role-consensus")]
 mod witness;
 #[cfg(feature = "role-consensus")]
@@ -323,13 +326,6 @@ pub enum WireLifecycleReq {
     /// Fencing epoch.
     epoch: u64,
   },
-  /// Reserved tag. Servers reject removal without an epoch.
-  RemoveGrant {
-    /// Target shard id.
-    shard_id: u64,
-    /// Expected owner node id.
-    owner: u64,
-  },
   /// Updates cluster virtual shard count.
   SetShardCount {
     /// New virtual shard count.
@@ -517,8 +513,9 @@ pub(super) fn boot_witness_topo(
   cfg: &DaemonCfg,
   roles: ResolvedRoles,
   node_id: u32,
+  incarnation: u64,
   relay: &WitnessRelayMesh,
   stop: &Shutdown,
 ) -> Result<(WitnessTopoHooks, ListenerHandle)> {
-  witness::boot_witness_topo_impl(cfg, roles, node_id, relay, stop)
+  witness::boot_witness_topo_impl(cfg, roles, node_id, incarnation, relay, stop)
 }

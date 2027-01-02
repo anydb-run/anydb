@@ -23,7 +23,7 @@ use anydb_srv::{
     node::boot_node_obj,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
     node_topo::NodeShardCtrlCmd,
-    node_witness::boot_node_witness_with_relay,
+    node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
   },
 };
 use clap_args::clap::Command;
@@ -135,10 +135,19 @@ fn rv39_01_acquire_registers_active_grant_renews_and_drains_cleanly() {
     let mesh = preplanned_mesh(&cfg, 1, 8);
     let stop = Shutdown::new();
     let (obj_opt, mut hs) = boot_node_obj(&cfg, roles, 0, &stop).await.expect("obj");
-    if let Some(wh) =
-      boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(mesh.witness().clone()), &stop)
-        .await
-        .expect("witness")
+    if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
+      &cfg,
+      roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(mesh.witness().clone()),
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await
+    .expect("witness")
     {
       hs.push(wh);
     }
@@ -289,10 +298,19 @@ fn rv39_if158_fenced_drain_rejects_invalid_and_reentry_replay() {
     let mesh = preplanned_mesh(&cfg, 1, 8);
     let stop = Shutdown::new();
     let (obj_opt, mut hs) = boot_node_obj(&cfg, roles, 0, &stop).await.expect("obj");
-    if let Some(wh) =
-      boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(mesh.witness().clone()), &stop)
-        .await
-        .expect("witness")
+    if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
+      &cfg,
+      roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(mesh.witness().clone()),
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await
+    .expect("witness")
     {
       hs.push(wh);
     }
@@ -393,12 +411,15 @@ fn rv39_02_ctrl_router_nonblocking_and_4096_takeover_bounded() {
         let (obj_opt, mut hs) = boot_node_obj(&cfg, roles, ctx.core_idx, &stop)
           .await
           .expect("obj");
-        if let Some(wh) = boot_node_witness_with_relay(
+        if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
           &cfg,
           roles,
-          1,
-          ctx.core_idx,
-          Some(mesh.witness().clone()),
+          WitnessBootOpts {
+            node_id: 1,
+            core_idx: ctx.core_idx,
+            relay: Some(mesh.witness().clone()),
+            cluster_identity: None,
+          },
           &stop,
         )
         .await
@@ -510,9 +531,19 @@ fn rv39_02_ctrl_router_nonblocking_and_4096_takeover_bounded() {
     let m1 = preplanned_mesh(&c1, 1, 4096);
     let s1 = Shutdown::new();
     let (o1, mut h1) = boot_node_obj(&c1, r1, 0, &s1).await.expect("o1");
-    if let Some(wh) = boot_node_witness_with_relay(&c1, r1, 1, 0, Some(m1.witness().clone()), &s1)
-      .await
-      .expect("w1")
+    if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
+      &c1,
+      r1,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(m1.witness().clone()),
+        cluster_identity: None,
+      },
+      &s1,
+    )
+    .await
+    .expect("w1")
     {
       h1.push(wh);
     }
@@ -603,12 +634,15 @@ fn rv39_03_dual_core_dispatch_not_held_does_not_wipe_sibling_owner() {
         let (obj_opt, mut hs) = boot_node_obj(&cfg, roles, ctx.core_idx, &stop)
           .await
           .expect("obj");
-        if let Some(wh) = boot_node_witness_with_relay(
+        if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
           &cfg,
           roles,
-          1,
-          ctx.core_idx,
-          Some(mesh.witness().clone()),
+          WitnessBootOpts {
+            node_id: 1,
+            core_idx: ctx.core_idx,
+            relay: Some(mesh.witness().clone()),
+            cluster_identity: None,
+          },
           &stop,
         )
         .await

@@ -39,7 +39,7 @@ use anydb_srv::{
     kv_adapter::NodeKvBackend,
     node::boot_node_obj,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
-    node_witness::boot_node_witness_with_relay,
+    node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
     run_generic_topology_until_unpinned as run_generic_node, run_topology_until_unpinned,
   },
 };
@@ -110,7 +110,6 @@ fn alloc_port_block(width: u16) -> Res<SocketAddr> {
 fn free_tcp_addr() -> Res<SocketAddr> {
   alloc_port_block(1)
 }
-
 fn free_peer_block() -> Res<SocketAddr> {
   alloc_port_block(3)
 }
@@ -382,7 +381,18 @@ async fn boot_core(
     let (obj_opt, obj_h) = boot_node_obj(cfg, roles, core_idx, stop).await?;
     handles.extend(obj_h);
     let relay = Some(mesh.witness().clone());
-    let w_opt = boot_node_witness_with_relay(cfg, roles, node_id, core_idx, relay, stop).await?;
+    let w_opt = boot_node_witness_with_relay_and_cluster_identity(
+      cfg,
+      roles,
+      WitnessBootOpts {
+        node_id,
+        core_idx,
+        relay,
+        cluster_identity: None,
+      },
+      stop,
+    )
+    .await?;
     handles.extend(w_opt);
     let opts = NodeKvBootOpts {
       node_id,
@@ -730,30 +740,19 @@ fn fd1_06_multinode_consensus_inherits_committed_non_default_shard_cnt() -> Test
     .stack_size(8 * 1024 * 1024)
     .spawn(move || run_generic_node(w_cfg, w_rx))?;
   wait_ready(w_admin, None)?;
-
-  // Node 2 commits the non-default 3-shard format and writes a key in virtual shard 2.
   let mut cfg2 = kv_join_cfg(&d2, 2, w_addr)?;
   cfg2.node.shard_count = Some(3);
   cfg2.node.init_shard_li = Some(vec![0, 1, 2]);
-  let roles2 = resolve_roles(&cfg2)?;
-  let out2 = write_keys(&cfg2, roles2, 1, JOIN_PREFIX, &[2])?;
-  assert_eq!(out2.recorded.len(), 1);
-  assert_eq!(out2.recorded[0].2, 2);
+  let out2 = write_keys(&cfg2, resolve_roles(&cfg2)?, 1, JOIN_PREFIX, &[2])?;
+  assert_eq!((out2.recorded.len(), out2.recorded[0].2), (1, 2));
   assert_format(&d2, 3)?;
-
-  // Node 3 joins with requested_shard_count = 0 and inherits the committed format
-  // instead of falling back to the 64-shard default.
   let mut cfg3 = kv_join_cfg(&d3, 3, w_addr)?;
   cfg3.node.init_shard_li = Some(Vec::new());
-  let roles3 = resolve_roles(&cfg3)?;
-  run_node(&cfg3, roles3, 1, CoreTask::Idle)?;
+  run_node(&cfg3, resolve_roles(&cfg3)?, 1, CoreTask::Idle)?;
   assert_format(&d3, 3)?;
-
-  // Node 4 requests a conflicting format and is rejected before ready.
   let mut cfg4 = kv_join_cfg(&d4, 4, w_addr)?;
   cfg4.node.shard_count = Some(5);
-  let roles4 = resolve_roles(&cfg4)?;
-  let err = run_idle_err(&cfg4, roles4, "conflicting join must fail")?;
+  let err = run_idle_err(&cfg4, resolve_roles(&cfg4)?, "conflicting join must fail")?;
   assert_format_conflict(&err, "multinode join shard_count=5")?;
   assert!(read_persisted_format(&d4)?.is_none(), "join wrote format");
   assert!(shard_object_keys(&d4)?.is_empty(), "join wrote shards");
@@ -773,18 +772,12 @@ fn fd1_06_distributed_node_without_advertise_endpoint_rejects_startup() -> TestR
   cfg.dir_services.advertise_endpoint_li = None;
   cfg.node.consensus_peer_li = vec![(1, SocketAddr::new(peer_base.ip(), peer_base.port() + 2))];
   let roles = resolve_roles(&cfg)?;
-  let err = run_idle_err(
-    &cfg,
-    roles,
-    "distributed KV node without advertise endpoint must fail",
-  )?;
-  if !err.contains("advertise_endpoint_li or peer_listen") {
-    return Err(format!("unexpected missing advertise endpoint error: {err}").into());
-  }
+  let err = run_idle_err(&cfg, roles, "distributed KV without advertise must fail")?;
   assert!(
-    read_persisted_format(&dir)?.is_none(),
-    "rejected startup must not persist a shard format record"
+    err.contains("advertise_endpoint_li or peer_listen"),
+    "unexpected missing advertise endpoint error: {err}"
   );
+  assert!(read_persisted_format(&dir)?.is_none(), "wrote format");
   let _ = fs::remove_dir_all(&dir);
   Ok(())
 }

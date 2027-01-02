@@ -32,7 +32,9 @@ use anydb_srv::{
       WireAllocIncResp, WireAnnounceReq, WireShardGrant, WireShardOpReq, WireSyncResp,
       fetch_snapshot_from_seeds,
     },
-    node_witness::{WitnessRelayMesh, boot_node_witness_with_relay},
+    node_witness::{
+      WitnessBootOpts, WitnessRelayMesh, boot_node_witness_with_relay_and_cluster_identity,
+    },
   },
 };
 use clap_args::clap::Command;
@@ -182,9 +184,19 @@ fn if280_hard_stop_restart_sanitizes_stale_grant_and_publishes_deferred()
   let ep_li = ep_wire("127.0.0.1:19511")?;
   let res = Runtime::new()?.block_on(Box::pin(async {
     let stop = Shutdown::new();
-    let wh = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
-      .await?
-      .ok_or("witness boot returned no handle")?;
+    let wh = boot_node_witness_with_relay_and_cluster_identity(
+      &cfg,
+      roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(WitnessRelayMesh::new(1)),
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await?
+    .ok_or("witness boot returned no handle")?;
     let cli_ep = loopback_ep(9)?;
     let rpc = RpcClient::new(cli_ep.connect(w_addr).await?);
 

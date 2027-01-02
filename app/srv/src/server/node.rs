@@ -70,7 +70,6 @@ use hio_quic_plain::{DEFAULT_MAX_UDP, DcidRoute, PlainCfg};
   feature = "mail_send"
 ))]
 use {
-  anydb_runtime_meta::infer_net_class,
   anydb_spi_type::{NetClass, NodeEndpointSet, offset_peer_addr},
   hio_rpc::NetClass as RpcNetClass,
 };
@@ -104,9 +103,7 @@ pub use super::node_kv::boot_node_kv_with_mesh;
 pub use super::node_obj::boot_node_obj;
 pub use super::node_obj::core_io_ctx_cfg_for_core;
 #[cfg(feature = "role-consensus")]
-pub use super::node_witness::{
-  WitnessBootOpts, boot_node_witness_with_relay, boot_node_witness_with_relay_and_cluster_identity,
-};
+pub use super::node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity};
 #[cfg(any(feature = "role-s3", feature = "role-compact"))]
 use super::obj_adapter::NodeObjStore;
 #[cfg(any(
@@ -130,6 +127,20 @@ use super::s3_usage::{S3FoldCfg, server_s3_hooks_with_collector_and_plane};
 use super::sched::BACKGROUND_GROUP;
 #[cfg(feature = "role-cron")]
 use crate::config::CronModuleCfg;
+#[cfg(any(
+  feature = "quic-mtls",
+  feature = "role-obj",
+  feature = "role-consensus",
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-compact",
+  feature = "role-cron",
+  feature = "role-worker",
+  feature = "dns",
+  feature = "mail_send"
+))]
+use crate::config::resolve_endpoint_net_class;
 #[cfg(all(
   not(any(feature = "role-s3", feature = "role-compact")),
   feature = "role-cron"
@@ -195,19 +206,7 @@ pub(super) fn resolve_net_class(
   endpoints: Option<&NodeEndpointSet>,
   port_offset: u16,
 ) -> NetClass {
-  if let Some(set) = endpoints {
-    if let Some(ep) = set.iter().find(|ep| ep.addr == addr) {
-      return ep.net_class;
-    }
-    if port_offset > 0
-      && let Some(ep) = set
-        .iter()
-        .find(|ep| offset_peer_addr(ep.addr, port_offset) == addr)
-    {
-      return ep.net_class;
-    }
-  }
-  infer_net_class(addr.ip())
+  resolve_endpoint_net_class(addr, endpoints, port_offset)
 }
 
 /// Resolves network classes for a listener list, applying 1:1 NAT/EIP/proxy positional

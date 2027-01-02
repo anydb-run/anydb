@@ -13,8 +13,6 @@ use std::{
 };
 
 use anydb_runtime_meta::ConfDirSnapshot;
-#[cfg(not(feature = "quic-mtls"))]
-use anydb_spi_type::NetClass;
 use clap_args::clap::{ArgMatches, Command};
 pub(in crate::config) use resolve::check_optional_section_text;
 pub use resolve::read_optional_nt_text;
@@ -29,7 +27,9 @@ use super::{
   build_cfg_with_services_and_roles,
   cli::{parse_addr, split_csv, text},
   dir_types::{ConfDirCfg, ConfDirServicesCfg, NodeDirCfg},
-  env_nonempty, rt_to_invalid,
+  env_nonempty,
+  listener::ensure_plain_peer_mtls_disabled,
+  rt_to_invalid,
 };
 use crate::{
   error::{Error, Result},
@@ -166,26 +166,12 @@ pub(crate) fn assemble_dir_cfg(
   };
   let (resolved_peer_listen, mut peer_listen_li, advertise_endpoint_li) =
     raw.node.resolve_peer_endpoints().map_err(rt_to_invalid)?;
+  let peer_mtls = raw
+    .node
+    .resolve_peer_mtls(cfg!(feature = "quic-mtls"))
+    .map_err(rt_to_invalid)?;
   #[cfg(not(feature = "quic-mtls"))]
-  let peer_mtls = {
-    let resolved = raw.node.resolve_peer_mtls(false).map_err(rt_to_invalid)?;
-    if resolved.is_some() {
-      return Err(invalid(
-        "peer mTLS configuration (peer_ca_cert, peer_cert, peer_key) requires the `quic-mtls` feature",
-      ));
-    }
-    if advertise_endpoint_li
-      .as_ref()
-      .is_some_and(|set| set.iter().any(|ep| ep.net_class == NetClass::Public))
-    {
-      return Err(invalid(
-        "NetClass::Public peer endpoints require the `quic-mtls` feature",
-      ));
-    }
-    resolved
-  };
-  #[cfg(feature = "quic-mtls")]
-  let peer_mtls = raw.node.resolve_peer_mtls(true).map_err(rt_to_invalid)?;
+  ensure_plain_peer_mtls_disabled(&[], 2, peer_mtls.as_ref(), advertise_endpoint_li.as_ref())?;
   let node_id = raw.node.parse_node_id_u32().map_err(rt_to_invalid)?;
   if node_id == Some(0) {
     return Err(invalid("node.nt node_id must be greater than zero"));

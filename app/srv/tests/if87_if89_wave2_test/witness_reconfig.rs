@@ -13,7 +13,8 @@ use anydb_srv::{
   role::{CompiledRoleMask, NodeRole, validate_node_roles},
   server::{
     node_witness::{
-      WitnessCtrlCmd, WitnessRelayMesh, boot_node_witness_with_relay, witness_ctrl_channel,
+      WitnessBootOpts, WitnessCtrlCmd, WitnessRelayMesh,
+      boot_node_witness_with_relay_and_cluster_identity, witness_ctrl_channel,
     },
     run_generic_topology_until_unpinned,
   },
@@ -241,10 +242,20 @@ fn if51_abc_to_abd_candidate_learner_and_try_set_peer_addr() {
       drop(rx);
       let stop = Shutdown::new();
       let relay = WitnessRelayMesh::new(1);
-      let h = boot_node_witness_with_relay(&ce, re, 1, 0, Some(relay.clone()), &stop)
-        .await
-        .expect("boot")
-        .expect("h");
+      let h = boot_node_witness_with_relay_and_cluster_identity(
+        &ce,
+        re,
+        WitnessBootOpts {
+          node_id: 1,
+          core_idx: 0,
+          relay: Some(relay.clone()),
+          cluster_identity: None,
+        },
+        &stop,
+      )
+      .await
+      .expect("boot")
+      .expect("h");
       let (reply_tx, reply_rx) = mpmc::one_async();
       relay
         .ctrl_tx()

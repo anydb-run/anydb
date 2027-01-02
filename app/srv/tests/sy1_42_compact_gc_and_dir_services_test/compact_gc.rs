@@ -25,7 +25,7 @@ use anydb_srv::{
   server::{
     node::{boot_node_obj, spawn_compact_worker},
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
-    node_witness::boot_node_witness_with_relay,
+    node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
   },
 };
 use hio::{Runtime, time::sleep};
@@ -98,12 +98,15 @@ fn sy1_42_compact_worker_safe_gc_deletes_obsolete_sst_and_honors_grace_window() 
       let _ = mesh.plan_cache_budget_for_dir(dir);
     }
     let (obj_opt, mut hs) = boot_node_obj(&cfg_fast, roles_fast, 0, &stop).await?;
-    if let Some(wh) = boot_node_witness_with_relay(
+    if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
       &cfg_fast,
       roles_fast,
-      21,
-      0,
-      Some(mesh.witness().clone()),
+      WitnessBootOpts {
+        node_id: 21,
+        core_idx: 0,
+        relay: Some(mesh.witness().clone()),
+        cluster_identity: None,
+      },
       &stop,
     )
     .await?

@@ -8,7 +8,7 @@ use ihash::{HashSet, HashSetExt};
 use super::{
   super::{
     MemberUpdate, WireShardGrant,
-    format::{commit_recovered_snapshot, exec_init_format},
+    format::{commit_recovered_snapshot, exec_init_format, validate_shard_format},
   },
   TopoMut, TopoMutOut, TopoState, invalid, srv,
 };
@@ -51,10 +51,23 @@ impl TopoState {
       .iter()
       .filter_map(|(&shard, &owner)| (owner == id).then_some(shard))
       .collect();
+    if shard_li.is_empty() {
+      return Ok(());
+    }
     shard_li.sort_unstable_by_key(|shard| shard.0);
+    let op_li: Vec<TopoOp> = shard_li
+      .iter()
+      .map(|&shard| TopoOp::ClearShardOverride { shard })
+      .collect();
+    let next_ver = TopoVer(self.view.ver().0.saturating_add(1));
+    self
+      .view
+      .apply_ordered(TopoDelta {
+        ver: next_ver,
+        op_li,
+      })
+      .map_err(srv)?;
     for shard in shard_li {
-      let ver = self.view.ver();
-      self.view.clear_shard_override(shard, ver).map_err(srv)?;
       self.shard_override_owner_map.remove(&shard);
     }
     Ok(())
@@ -191,6 +204,9 @@ impl TopoState {
     shard_count: u32,
     now: u64,
   ) -> Result<TopoMutOut> {
+    if shard_count > 0 {
+      validate_shard_format(shard_count, self.route_alg_ver)?;
+    }
     if let Some(err) = self.domain_conflict(shard_count) {
       return Err(err);
     }
@@ -301,14 +317,16 @@ impl TopoState {
   pub(in super::super) fn exec(&mut self, cmd: TopoMut) -> Result<TopoMutOut> {
     match cmd {
       TopoMut::SetShardCount(sc) => {
+        validate_shard_format(sc, self.route_alg_ver)?;
         if let Some(err) = self.domain_conflict(sc) {
           return Err(err);
         }
-        let ch = sc > 0 && self.shard_count != sc;
+        let ch = self.shard_count != sc;
         if ch {
           self.shard_count = sc;
           self.wake_waiters();
         }
+        self.format_committed = true;
         Ok(TopoMutOut::Changed(ch))
       }
       TopoMut::InitFormat {
@@ -477,6 +495,9 @@ impl TopoState {
         Ok(TopoMutOut::Changed(true))
       }
       TopoMut::MergeSnapshot { shard_count, snap } => {
+        if shard_count > 0 {
+          validate_shard_format(shard_count, self.route_alg_ver)?;
+        }
         if let Some(err) = self.domain_conflict(shard_count) {
           return Err(err);
         }
@@ -508,15 +529,6 @@ impl TopoState {
           return Ok(TopoMutOut::Changed(false));
         }
         let next_ver = TopoVer(self.view.ver().0.saturating_add(1));
-        for op in &op_li {
-          if let TopoOp::UpsertMember {
-            id, incarnation, ..
-          } = op
-          {
-            let slot = self.incarnation_hwm_map.entry(*id).or_insert(0);
-            *slot = (*slot).max(*incarnation);
-          }
-        }
         let out = self
           .view
           .apply_ordered(TopoDelta {
@@ -528,6 +540,12 @@ impl TopoState {
           for delta in delta_li {
             for op in &delta.op_li {
               match op {
+                TopoOp::UpsertMember {
+                  id, incarnation, ..
+                } => {
+                  let slot = self.incarnation_hwm_map.entry(*id).or_insert(0);
+                  *slot = (*slot).max(*incarnation);
+                }
                 TopoOp::SetShardOverride { shard, entry } => {
                   self.shard_override_owner_map.insert(*shard, entry.owner);
                 }

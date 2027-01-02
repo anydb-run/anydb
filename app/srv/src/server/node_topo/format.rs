@@ -11,12 +11,12 @@ use std::{net::SocketAddr, time::Instant};
 use anydb_net::Shutdown;
 #[cfg(feature = "role-kv")]
 use anydb_runtime_meta::ResolvedPeerMtlsCfg;
-#[cfg(all(feature = "role-kv", not(feature = "quic-mtls")))]
-use anydb_spi_type::NetClass;
 #[cfg(feature = "role-kv")]
 use anydb_spi_type::NodeEndpointSet;
 #[cfg(all(feature = "role-kv", feature = "quic-mtls"))]
 use hio::current_net_core;
+#[cfg(feature = "role-kv")]
+use hio_ctrl::ExpBackoff;
 #[cfg(feature = "role-kv")]
 use hio_exec::{Either, select, sleep, timeout};
 #[cfg(all(feature = "role-kv", feature = "quic-mtls"))]
@@ -28,6 +28,8 @@ use {anydb_cluster_topo::WireTopoSnapshot, std::rc::Rc};
 
 #[cfg(all(feature = "role-kv", not(feature = "quic-mtls")))]
 use super::bind_client_ep_for;
+#[cfg(feature = "role-consensus")]
+use super::drain_batch::WireDrainBatchSnapshot;
 #[cfg(feature = "role-consensus")]
 use super::{
   DEFAULT_VIRTUAL_SHARD_CNT,
@@ -42,17 +44,27 @@ use super::{
 };
 #[cfg(any(feature = "role-kv", feature = "role-consensus"))]
 use super::{WireInitFormatReq, WireInitFormatResp};
-use crate::error::{Error, Result};
 #[cfg(feature = "role-kv")]
+use crate::config::ensure_plain_peer_mtls_disabled;
+use crate::error::{Error, Result};
+#[cfg(all(feature = "role-kv", feature = "quic-mtls"))]
 use crate::server::node::resolve_net_class;
 #[cfg(all(feature = "role-kv", feature = "quic-mtls"))]
 use crate::server::peer_mtls::{DEFAULT_PEER_ALPN, PeerClientEndpoint, PeerTransportCfg};
+
+/// Maximum supported virtual shard count in a cluster topology.
+pub const MAX_VIRTUAL_SHARD_CNT: u32 = 4096;
 
 /// Validates a candidate cluster shard format before it becomes authoritative.
 pub(in crate::server) fn validate_shard_format(shard_count: u32, route_alg_ver: u16) -> Result<()> {
   if shard_count == 0 {
     return Err(Error::Invalid(String::from(
       "shard format requires shard_count greater than zero",
+    )));
+  }
+  if shard_count > MAX_VIRTUAL_SHARD_CNT {
+    return Err(Error::Invalid(format!(
+      "shard format shard_count {shard_count} exceeds maximum {MAX_VIRTUAL_SHARD_CNT}"
     )));
   }
   if route_alg_ver != ROUTE_ALG_MEMENTO_V1 {
@@ -137,6 +149,9 @@ pub struct WireTopoSnapshotBlob {
   /// Persisted retired `(shard, owner, epoch)` lease bounds across compaction.
   #[icode(default)]
   pub retired_li: Vec<(u64, u64, u64)>,
+  /// Optional coordinated cluster drain batch snapshot.
+  #[icode(default)]
+  pub drain: Option<WireDrainBatchSnapshot>,
 }
 
 /// Witness-side guard keeping recovered cluster format aligned with explicit configuration.
@@ -293,7 +308,9 @@ const INIT_FORMAT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(feature = "role-kv")]
 const INIT_FORMAT_BUDGET: Duration = Duration::from_secs(30);
 #[cfg(feature = "role-kv")]
-const INIT_FORMAT_BACKOFF: Duration = Duration::from_millis(150);
+const INIT_FORMAT_BACKOFF_MIN: Duration = Duration::from_millis(50);
+#[cfg(feature = "role-kv")]
+const INIT_FORMAT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 
 /// Parameters for negotiating cluster shard format against topology seeds.
 #[cfg(feature = "role-kv")]
@@ -324,22 +341,7 @@ pub(in crate::server) async fn init_format_with_mtls(
       "seed_addr_li cannot be empty for init_format",
     )));
   }
-  #[cfg(not(feature = "quic-mtls"))]
-  {
-    if peer_mtls.is_some() {
-      return Err(Error::Invalid(String::from(
-        "peer mTLS configuration (peer_ca_cert, peer_cert, peer_key) requires the `quic-mtls` feature",
-      )));
-    }
-    if seed_addr_li
-      .iter()
-      .any(|&seed| resolve_net_class(seed, endpoints, 2) == NetClass::Public)
-    {
-      return Err(Error::Invalid(String::from(
-        "NetClass::Public peer link requires the `quic-mtls` feature and peer mTLS credentials",
-      )));
-    }
-  }
+  ensure_plain_peer_mtls_disabled(seed_addr_li, 2, peer_mtls, endpoints)?;
   #[cfg(feature = "quic-mtls")]
   let peer_ep = {
     let mut transport = PeerTransportCfg::from_resolved(core_idx, peer_mtls, DEFAULT_PEER_ALPN)?;
@@ -354,6 +356,8 @@ pub(in crate::server) async fn init_format_with_mtls(
     PeerClientEndpoint::new(current_net_core(), transport)
   };
   let deadline = Instant::now() + INIT_FORMAT_BUDGET;
+  let mut backoff =
+    ExpBackoff::from_duration(INIT_FORMAT_BACKOFF_MIN, INIT_FORMAT_BACKOFF_MAX).state();
   let req = WireInitFormatReq {
     requested_shard_count: requested_shard_count.unwrap_or(0),
     route_alg_ver,
@@ -376,18 +380,15 @@ pub(in crate::server) async fn init_format_with_mtls(
       return Err(Error::Stopped);
     }
     for (idx, &seed) in seed_addr_li.iter().enumerate() {
-      if Instant::now() >= deadline {
+      let rem = deadline.saturating_duration_since(Instant::now());
+      if rem.is_zero() {
         break;
       }
+      let conn_timeout = INIT_FORMAT_CONN_TIMEOUT.min(rem);
       #[cfg(feature = "quic-mtls")]
       let rpc = {
         let nc = resolve_net_class(seed, endpoints, 2);
-        let conn = match timeout(
-          INIT_FORMAT_CONN_TIMEOUT,
-          peer_ep.connect_addr(seed, nc, true),
-        )
-        .await
-        {
+        let conn = match timeout(conn_timeout, peer_ep.connect_addr(seed, nc, true)).await {
           Ok(Ok(conn)) => conn,
           Ok(Err(err @ Error::Invalid(_))) => return Err(err),
           Ok(Err(err)) => {
@@ -410,7 +411,7 @@ pub(in crate::server) async fn init_format_with_mtls(
             continue;
           }
         };
-        let conn = match timeout(INIT_FORMAT_CONN_TIMEOUT, ep.connect(seed)).await {
+        let conn = match timeout(conn_timeout, ep.connect(seed)).await {
           Ok(Ok(conn)) => conn,
           Ok(Err(err)) => {
             seed_err_li[idx] = format!("connect `{seed}` failed: {err}");
@@ -423,22 +424,23 @@ pub(in crate::server) async fn init_format_with_mtls(
         };
         RpcClient::new(conn)
       };
+      let rpc_timeout = INIT_FORMAT_RPC_TIMEOUT.min(
+        deadline
+          .saturating_duration_since(Instant::now())
+          .max(Duration::from_millis(1)),
+      );
       let call = rpc.unary_with_opts::<WireInitFormatReq, WireInitFormatResp>(
         SVC_TOPO,
         M_TOPO_INIT_FORMAT,
         &req,
-        CallOpts::default().with_timeout(INIT_FORMAT_RPC_TIMEOUT),
+        CallOpts::default().with_timeout(rpc_timeout),
       );
-      let call = async { select(stop.wait(), timeout(INIT_FORMAT_RPC_TIMEOUT, call)).await };
-      match call.await {
+      match select(stop.wait(), call).await {
         Either::Left(()) => return Err(Error::Stopped),
-        Either::Right(Err(_)) => {
-          seed_err_li[idx] = format!("init_format RPC to `{seed}` timed out");
-        }
-        Either::Right(Ok(Err(err))) => {
+        Either::Right(Err(err)) => {
           seed_err_li[idx] = format!("init_format RPC to `{seed}` failed: {err}");
         }
-        Either::Right(Ok(Ok(resp))) => {
+        Either::Right(Ok(resp)) => {
           if resp.conflict {
             return Err(Error::Invalid(format!(
               "shard format conflict from `{seed}`: {}",
@@ -477,7 +479,8 @@ pub(in crate::server) async fn init_format_with_mtls(
         format_err(&seed_err_li)
       )));
     }
-    if let Either::Left(()) = select(stop.wait(), sleep(INIT_FORMAT_BACKOFF.min(rem))).await {
+    if let Either::Left(()) = select(stop.wait(), sleep(backoff.next_equal_jitter().min(rem))).await
+    {
       return Err(Error::Stopped);
     }
   }

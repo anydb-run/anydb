@@ -1,6 +1,10 @@
 //! Core-0 lock-free topology coordinator handle (`NodeTopoCoord`).
 
-use core::{result::Result as CoreResult, time::Duration};
+#[cfg(feature = "role-kv")]
+#[path = "coord/release.rs"]
+mod release;
+
+use core::{future::pending, result::Result as CoreResult, time::Duration};
 
 use anydb_cluster_topo::{TopoOp, TopoSnapshot};
 use anydb_net::Shutdown;
@@ -9,7 +13,7 @@ use anydb_spi_type::{DeadlineMs, Epoch, Locality, NodeEndpointSet, NodeId, Shard
 use hio_chan::{CloseHandle, MAsyncRx, MAsyncTx, mpmc};
 use hio_exec::{Either, cold_pin, select, sleep, try_spawn_local_in};
 #[cfg(feature = "role-kv")]
-use {anydb_spi_cluster::MemberState, ihash::HashMap, std::time::Instant};
+use release::ReleaseWindow;
 
 use super::{
   MemberUpdate, TopoSyncPayload, WireShardGrant,
@@ -20,7 +24,10 @@ use super::{
 };
 use crate::{
   error::{Error, Result},
-  server::{bootstrap::ListenerHandle, node::now_ms, sched::BACKGROUND_GROUP},
+  server::{
+    bootstrap::ListenerHandle, node::now_ms, node_witness::rpc_one_with_stop,
+    sched::BACKGROUND_GROUP,
+  },
 };
 
 pub(in crate::server) enum TopoWaitErr {
@@ -72,109 +79,6 @@ enum TopoCoordCmd {
     waiter_id: u64,
   },
   WaiterCount(MAsyncTx<mpmc::One<usize>>),
-}
-
-// A cleared grant alone cannot distinguish an explicit drain from a lost renewal.
-// Remember only locally observed transitions, never historical startup tombstones.
-#[cfg(feature = "role-kv")]
-struct ReleasedGrant {
-  owner: NodeId,
-  incarnation: u64,
-  epoch: Epoch,
-  observed: Instant,
-}
-
-#[cfg(feature = "role-kv")]
-impl ReleasedGrant {
-  fn still_pending(&self, state: &TopoState, shard: ShardId) -> bool {
-    state
-      .view
-      .match_shard_override(shard, DeadlineMs(0))
-      .is_none()
-      && state.view.shard_max_epoch(shard) == Some(self.epoch)
-      && state
-        .view
-        .member(self.owner)
-        .is_some_and(|m| m.incarnation == self.incarnation && m.state == MemberState::Active)
-  }
-}
-
-#[cfg(feature = "role-kv")]
-#[derive(Default)]
-struct ReleaseWindow {
-  by_shard: HashMap<ShardId, ReleasedGrant>,
-  renew_step: Duration,
-  last_sweep: Option<Instant>,
-}
-
-#[cfg(feature = "role-kv")]
-impl ReleaseWindow {
-  // Sweep at most once per renewal interval. No timer or work on idle coordinators.
-  fn sweep(&mut self, state: &TopoState) {
-    if self.by_shard.is_empty() {
-      return;
-    }
-    let now = Instant::now();
-    if self
-      .last_sweep
-      .is_some_and(|t| now.duration_since(t) < self.renew_step)
-    {
-      return;
-    }
-    self.last_sweep = Some(now);
-    self.by_shard.retain(|&shard, grant| {
-      now.duration_since(grant.observed) < self.renew_step && grant.still_pending(state, shard)
-    });
-  }
-
-  fn exec(&mut self, state: &mut TopoState, cmd: TopoMut) -> Result<TopoMutOut> {
-    if self.renew_step.is_zero() {
-      return state.exec(cmd);
-    }
-    let mut pending = Vec::new();
-    let mut observe = |shard, expected: Option<NodeId>| {
-      if let Some((owner, epoch)) = state.view.match_shard_override(shard, DeadlineMs(0))
-        && expected.is_none_or(|id| id == owner)
-        && let Some(member) = state.view.member(owner)
-        && member.state == MemberState::Active
-      {
-        pending.push((shard, owner, member.incarnation, epoch));
-      }
-    };
-    match &cmd {
-      TopoMut::RemoveGrant { shard, owner, .. } => observe(*shard, Some(*owner)),
-      TopoMut::ApplyOps(ops) => {
-        for op in ops {
-          if let TopoOp::ClearShardOverride { shard } = op {
-            observe(*shard, None);
-          }
-        }
-      }
-      TopoMut::MergeSnapshot { snap, .. } if snap.ver > state.view.ver() => {
-        for &(shard, _, ver) in &snap.shard_tombstone_li {
-          if ver > state.view.ver() {
-            observe(shard, None);
-          }
-        }
-      }
-      _ => {}
-    }
-    let out = state.exec(cmd)?;
-    if matches!(out, TopoMutOut::Changed(true)) {
-      for (shard, owner, incarnation, epoch) in pending {
-        let grant = ReleasedGrant {
-          owner,
-          incarnation,
-          epoch,
-          observed: Instant::now(),
-        };
-        if grant.still_pending(state, shard) {
-          self.by_shard.insert(shard, grant);
-        }
-      }
-    }
-    Ok(out)
-  }
 }
 
 fn handle_coord_cmd(
@@ -343,16 +247,33 @@ impl NodeTopoCoord {
         #[cfg(feature = "role-kv")]
         let mut releases = ReleaseWindow::default();
         let mut gc_tick = Box::pin(sleep(TOPO_GC_INTERVAL));
+        let mut gc_armed = false;
         let mut prev_gc_ver = TopoVer(0);
         loop {
-          match select(actor_stop.wait(), select(rx.recv(), &mut gc_tick)).await {
+          let wait_gc = async {
+            if gc_armed {
+              gc_tick.as_mut().await;
+            } else {
+              pending::<()>().await;
+            }
+          };
+          match select(actor_stop.wait(), select(rx.recv(), wait_gc)).await {
             Either::Left(()) | Either::Right(Either::Left(Err(_))) => break,
-            Either::Right(Either::Left(Ok(cmd))) => handle_coord_cmd(
-              &mut state,
-              cmd,
-              #[cfg(feature = "role-kv")]
-              &mut releases,
-            ),
+            Either::Right(Either::Left(Ok(cmd))) => {
+              handle_coord_cmd(
+                &mut state,
+                cmd,
+                #[cfg(feature = "role-kv")]
+                &mut releases,
+              );
+              let needs_gc = state.has_gc_work();
+              if needs_gc && !gc_armed {
+                gc_tick.set(sleep(TOPO_GC_INTERVAL));
+                gc_armed = true;
+              } else if !needs_gc {
+                gc_armed = false;
+              }
+            }
             Either::Right(Either::Right(())) => {
               let cur_ver = state.view.ver();
               let evicted = state.gc_expired_and_prune(DeadlineMs(now_ms()));
@@ -365,7 +286,10 @@ impl NodeTopoCoord {
               if evicted > 0 || compacted > 0 {
                 log::debug!("topo gc evicted={evicted} compacted={compacted}");
               }
-              gc_tick.set(sleep(TOPO_GC_INTERVAL));
+              gc_armed = state.has_gc_work();
+              if gc_armed {
+                gc_tick.set(sleep(TOPO_GC_INTERVAL));
+              }
             }
           }
         }
@@ -390,11 +314,7 @@ impl NodeTopoCoord {
     make: impl FnOnce(MAsyncTx<mpmc::One<R>>) -> TopoCoordCmd,
     label: &str,
   ) -> Result<R> {
-    let (tx, rx) = mpmc::one_async();
-    if !send_topo_cmd(&self.cmd_tx, make(tx), &self.stopped_rx).await {
-      return Err(Error::Server(String::from("topology coordinator closed")));
-    }
-    recv_topo_one(rx, &self.stopped_rx)
+    rpc_one_with_stop(&self.cmd_tx, &self.stopped_rx, make)
       .await
       .ok_or_else(|| Error::Server(format!("{label} reply dropped")))
   }
@@ -422,6 +342,23 @@ impl NodeTopoCoord {
 
   pub async fn set_shard_count(&self, shard_count: u32) {
     self.send_mut(TopoMut::SetShardCount(shard_count)).await;
+  }
+
+  #[cfg(any(
+    feature = "role-kv",
+    feature = "role-sql",
+    feature = "role-s3",
+    feature = "role-compact",
+    feature = "role-cron",
+    feature = "role-worker",
+    feature = "dns",
+    feature = "mail_send"
+  ))]
+  pub(in crate::server) async fn try_set_shard_count(&self, shard_count: u32) -> Result<()> {
+    self
+      .call_mut(TopoMut::SetShardCount(shard_count), "set_shard_count")
+      .await
+      .map(|_| ())
   }
 
   /// Commits the authoritative virtual shard count and routing algorithm version once.
@@ -698,7 +635,7 @@ impl NodeTopoCoord {
     shard: ShardId,
     local: NodeId,
   ) -> bool {
-    self
+    match self
       .request_cmd(
         |reply| TopoCoordCmd::MayAcquireOnDemand {
           shard,
@@ -708,7 +645,13 @@ impl NodeTopoCoord {
         "on-demand grant",
       )
       .await
-      .unwrap_or(false)
+    {
+      Ok(allowed) => allowed,
+      Err(err) => {
+        log::debug!("on-demand grant check failed for shard {}: {err}", shard.0);
+        false
+      }
+    }
   }
 
   pub async fn pending_waiter_count(&self) -> Result<usize> {

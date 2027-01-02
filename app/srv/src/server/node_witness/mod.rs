@@ -4,15 +4,14 @@
 mod ctrl;
 mod relay;
 #[cfg(feature = "role-consensus")]
+mod relay_loop;
+#[cfg(feature = "role-consensus")]
 mod transport;
 
 #[cfg(feature = "role-consensus")]
-use core::{
-  cell::{Cell, RefCell},
-  time::Duration,
-};
+use core::cell::RefCell;
 #[cfg(feature = "role-consensus")]
-use std::{net::SocketAddr, rc::Rc, time::Instant};
+use std::{net::SocketAddr, rc::Rc};
 
 #[cfg(all(feature = "role-consensus", not(feature = "quic-mtls")))]
 use hio::current_net_core;
@@ -22,6 +21,18 @@ use hio::fs::create_dir_all;
 pub(in crate::server) use relay::WitnessLeaseOp;
 #[cfg(feature = "role-consensus")]
 pub(in crate::server) use relay::WitnessTopoSync;
+#[cfg(any(
+  feature = "role-consensus",
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-compact",
+  feature = "role-cron",
+  feature = "role-worker",
+  feature = "dns",
+  feature = "mail_send"
+))]
+pub(in crate::server) use relay::rpc_one_with_stop;
 pub use relay::{
   WitnessCtrlCmd, WitnessCtrlRx, WitnessCtrlTx, WitnessRelayMesh, WitnessStatus,
   cluster_spi_node_id, witness_ctrl_channel,
@@ -31,26 +42,13 @@ pub use relay::{cluster_memento_node_id, witness_peer_endpoint_sets};
 #[cfg(feature = "role-consensus")]
 use {
   anydb_cluster_consensus::{
-    DriverErr as ConsensusDriverErr, HioFsDurableLog, WalIdentity, WitnessDriver, WitnessNetCfg,
-    WitnessNode, WitnessStreamExtHandler,
-    lease_sm::{
-      host::{TAG_TOPO, WitnessLeaseHost},
-      rpc::{LeaseRpcResp, WireLeaseErr},
-    },
+    HioFsDurableLog, WalIdentity, WitnessDriver, WitnessNetCfg, WitnessNode,
+    WitnessStreamExtHandler,
   },
   anydb_net::Shutdown,
-  anydb_spi_cluster::{
-    DriverErr as SpiDriverErr, DriverResult as SpiDriverResult, ProposalTicket, Slot as SpiSlot,
-    ValueKey as SpiValueKey,
-  },
-  anydb_spi_type::NodeId as SpiNodeId,
   hio::PlatDriver,
-  hio_chan::{MAsyncTx, mpmc},
-  hio_ctrl::ExpBackoff,
-  hio_exec::{Either, cold_pin, select, sleep, timeout, try_spawn_local_in},
-  hio_sync::AbortSource,
   ihash::hash64,
-  quepaxa_io::{ConsensusCfg, ConsensusErr},
+  quepaxa_io::ConsensusCfg,
 };
 #[cfg(all(feature = "role-consensus", not(feature = "quic-mtls")))]
 use {
@@ -61,21 +59,18 @@ use {
 use {hio_rpc::PeerRpcConn, transport::PeerWitnessTransport};
 
 #[cfg(feature = "role-consensus")]
-use self::ctrl::{
-  exec_witness_ctrl, resolve_witness_timing, try_set_dir_nocow, try_set_empty_wal_nocow,
-};
+use self::ctrl::{resolve_witness_timing, try_set_dir_nocow, try_set_empty_wal_nocow};
 #[cfg(feature = "role-consensus")]
-use self::relay::{
-  RelayTopoSink, WitnessCoreExtHandler, witness_peer_endpoint_sets_with_endpoints,
-};
+use self::relay::{WitnessCoreExtHandler, witness_peer_endpoint_sets_with_endpoints};
+#[cfg(feature = "role-consensus")]
+use self::relay_loop::spawn_witness_loops;
 #[cfg(all(feature = "role-consensus", not(feature = "quic-mtls")))]
 use super::node::plain_cfg;
 #[cfg(feature = "role-consensus")]
 use super::{
   bootstrap::ListenerHandle,
   node::{now_ms, service_peer_addr},
-  node_topo::{WitnessTopoHooks, boot_witness_topo},
-  sched::BACKGROUND_GROUP,
+  node_topo::boot_witness_topo,
 };
 #[cfg(feature = "role-consensus")]
 use crate::{
@@ -90,13 +85,6 @@ type WitnessPeerConn = PeerRpcConn<PlatDriver>;
 type WitnessPeerConn = PlainConn<PlatDriver>;
 #[cfg(feature = "role-consensus")]
 type ActiveWitnessNode = WitnessNode<PlatDriver, HioFsDurableLog<PlatDriver>, WitnessPeerConn>;
-
-#[cfg(feature = "role-consensus")]
-fn send_dispatch_reply<T: Send>(op: &str, reply: MAsyncTx<mpmc::One<T>>, val: T) {
-  if reply.try_send(val).is_err() {
-    log::warn!("witness `{op}` reply channel closed before completion");
-  }
-}
 
 /// Returns the effective witness listener addresses with the witness service port offset applied.
 #[cfg(feature = "role-consensus")]
@@ -164,7 +152,12 @@ async fn start_witness_node(
     .as_ref()
     .ok_or_else(|| Error::Invalid(String::from("role-consensus requires data_dir")))?;
   let witness_dir = base_dir.join(format!("witness-node-{}", spec.node_id));
-  let _ = create_dir_all(&witness_dir).await;
+  create_dir_all(&witness_dir).await.map_err(|err| {
+    Error::Server(format!(
+      "failed to create witness dir `{}`: {err}",
+      witness_dir.display()
+    ))
+  })?;
   try_set_dir_nocow(&witness_dir);
   let log = HioFsDurableLog::open_bound(hio::current_driver().clone(), witness_dir, identity)
     .await
@@ -254,234 +247,6 @@ async fn start_witness_node(
   Ok(witness)
 }
 
-#[cfg(feature = "role-consensus")]
-async fn propose_topo_with_retry(
-  witness: &ActiveWitnessNode,
-  stop: &Shutdown,
-  payload: Vec<u8>,
-) -> SpiDriverResult<ProposalTicket> {
-  const RETRY_BUDGET: Duration = Duration::from_secs(5);
-  const TOPO_RETRY_BACKOFF: ExpBackoff = ExpBackoff::new(2_000, 128_000, 6);
-  let dl = Instant::now() + RETRY_BUDGET;
-  let mut backoff = TOPO_RETRY_BACKOFF.state();
-  loop {
-    match select(stop.wait(), witness.propose(payload.clone())).await {
-      Either::Left(()) => return Err(SpiDriverErr::Fenced),
-      Either::Right(Ok((key, slot))) => {
-        return Ok(ProposalTicket {
-          key: SpiValueKey {
-            origin: SpiNodeId(key.origin.0),
-            incarnation: key.incarnation,
-            seq: key.seq,
-          },
-          slot: SpiSlot(slot.0),
-        });
-      }
-      Either::Right(Err(ConsensusDriverErr::Consensus(
-        ConsensusErr::ReconfigInProgress | ConsensusErr::PipelineFull { .. },
-      ))) => {
-        let rem = dl.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-          return Err(SpiDriverErr::NoQuorum);
-        }
-        let step = backoff.next_equal_jitter().min(rem);
-        if matches!(select(stop.wait(), sleep(step)).await, Either::Left(())) {
-          return Err(SpiDriverErr::Fenced);
-        }
-      }
-      Either::Right(Err(err)) => return Err(SpiDriverErr::from(err)),
-    }
-  }
-}
-
-#[cfg(feature = "role-consensus")]
-async fn spawn_witness_loops(
-  witness: Rc<ActiveWitnessNode>,
-  relay_mesh: WitnessRelayMesh,
-  ext_handler: Rc<WitnessCoreExtHandler>,
-  topo_hooks: WitnessTopoHooks,
-  topo_handle: ListenerHandle,
-  stop: &Shutdown,
-) -> Result<ListenerHandle> {
-  type Host =
-    WitnessLeaseHost<PlatDriver, HioFsDurableLog<PlatDriver>, RelayTopoSink, WitnessPeerConn>;
-  let sink = RelayTopoSink {
-    hooks: topo_hooks.clone(),
-  };
-  let host = Rc::new(RefCell::new(Host::new(Rc::clone(&witness), sink)));
-  Host::drain_events_async(&host).await;
-
-  let event_notify = witness.event_notify();
-  let relay_stop = Shutdown::new();
-  let (event_stop, propose_stop, host_loop) = (relay_stop.clone(), stop.clone(), Rc::clone(&host));
-  let stopped_tx = relay_mesh.stopped_tx_slot.try_recv().ok();
-  let (ext_clear, loop_witness) = (Rc::clone(&ext_handler), Rc::clone(&witness));
-  let event_relay = relay_mesh.clone();
-
-  let event_handle = try_spawn_local_in(
-    BACKGROUND_GROUP,
-    cold_pin(move || async move {
-      let _stop_guard = stopped_tx;
-      let abort_src = AbortSource::new();
-      let stop_tok = abort_src.token();
-      loop {
-        let next = select(
-          event_stop.wait(),
-          select(
-            event_notify.notified(),
-            select(
-              event_relay.topo_req_rx.recv(),
-              event_relay.lease_req_rx.recv(),
-            ),
-          ),
-        )
-        .await;
-        match next {
-          Either::Left(()) => break,
-          Either::Right(Either::Left(())) => {
-            Host::drain_events_async(&host_loop).await;
-            let sf = topo_hooks.clone();
-            Host::maybe_compact(&host_loop, &stop_tok, true, move || sf.encode_snapshot());
-          }
-          Either::Right(Either::Right(Either::Left(Ok((topo_payload, reply))))) => {
-            let (w, h, s, hooks) = (
-              Rc::clone(&loop_witness),
-              Rc::clone(&host_loop),
-              propose_stop.clone(),
-              topo_hooks.clone(),
-            );
-            let sr = stop_tok.clone();
-            let reply_slot = Rc::new(Cell::new(Some(reply)));
-            let task_reply = Rc::clone(&reply_slot);
-            if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-              let reply = task_reply.take();
-              let mut tagged = Vec::with_capacity(1 + topo_payload.len());
-              tagged.push(TAG_TOPO);
-              tagged.extend_from_slice(&topo_payload);
-              let res = propose_topo_with_retry(&w, &s, tagged).await;
-              Host::drain_events_async(&h).await;
-              Host::maybe_compact(&h, &sr, true, move || hooks.encode_snapshot());
-              if let Some(tx) = reply {
-                send_dispatch_reply("topo_propose", tx, res);
-              }
-            }) {
-              log::warn!("failed to spawn witness topo propose task: {err}");
-              if let Some(tx) = reply_slot.take() {
-                send_dispatch_reply("topo_propose_rejected", tx, Err(SpiDriverErr::Fenced));
-              }
-            }
-          }
-          Either::Right(Either::Right(Either::Right(Ok((op, reply, cancel_rx))))) => {
-            if cancel_rx.is_closed() {
-              log::debug!("witness `lease_op` canceled before dispatch");
-              continue;
-            }
-            let (h, hooks, sr) = (Rc::clone(&host_loop), topo_hooks.clone(), stop_tok.clone());
-            let reply_slot = Rc::new(Cell::new(Some(reply)));
-            let (task_reply, task_cancel) = (Rc::clone(&reply_slot), cancel_rx.clone());
-            if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-              let reply = task_reply.take();
-              let req_abort = sr.child();
-              let req_tok = req_abort.token();
-              let resp =
-                relay::race_cancel(&req_abort, &task_cancel, Host::execute_op(&h, op, &req_tok))
-                  .await;
-              Host::drain_events_async(&h).await;
-              Host::maybe_compact(&h, &sr, true, move || hooks.encode_snapshot());
-              if let Some(tx) = reply {
-                if let Some(resp) = resp {
-                  relay::send_lease_reply(tx, resp, task_cancel.is_closed());
-                } else {
-                  log::debug!("witness `lease_op` canceled by client");
-                }
-              }
-            }) {
-              log::warn!("failed to spawn witness lease op task: {err}");
-              if let Some(tx) = reply_slot.take() {
-                relay::send_lease_reply(
-                  tx,
-                  LeaseRpcResp::Err(WireLeaseErr::NoQuorum),
-                  cancel_rx.is_closed(),
-                );
-              }
-            }
-          }
-          Either::Right(Either::Right(_)) => break,
-        }
-      }
-      abort_src.abort();
-      drop(_stop_guard);
-      while let Ok((_payload, reply)) = event_relay.topo_req_rx.try_recv() {
-        send_dispatch_reply("topo_propose_drain", reply, Err(SpiDriverErr::Fenced));
-      }
-      while let Ok((_op, reply, cancel_rx)) = event_relay.lease_req_rx.try_recv() {
-        relay::send_lease_reply(
-          reply,
-          LeaseRpcResp::Err(WireLeaseErr::NoQuorum),
-          cancel_rx.is_closed(),
-        );
-      }
-      *ext_clear.topo_hooks.borrow_mut() = None;
-      Ok::<(), Error>(())
-    }),
-  )
-  .map_err(|err| Error::Server(format!("failed to spawn witness relay loop: {err}")))?;
-
-  let (ctrl_stop, ctrl_witness, ctrl_rx) = (
-    stop.clone(),
-    Rc::clone(&witness),
-    relay_mesh.ctrl_rx.clone(),
-  );
-  let ctrl_handle = try_spawn_local_in(
-    BACKGROUND_GROUP,
-    cold_pin(move || async move {
-      loop {
-        match select(ctrl_stop.wait(), ctrl_rx.recv()).await {
-          Either::Left(()) | Either::Right(Err(_)) => break,
-          Either::Right(Ok(cmd)) => exec_witness_ctrl(&ctrl_witness, cmd).await,
-        }
-      }
-      while let Ok(cmd) = ctrl_rx.try_recv() {
-        drop(cmd);
-      }
-      Ok::<(), Error>(())
-    }),
-  )
-  .map_err(|err| Error::Server(format!("failed to spawn witness control loop: {err}")))?;
-
-  let task_stop = stop.clone();
-  try_spawn_local_in(
-    BACKGROUND_GROUP,
-    cold_pin(move || async move {
-      const KV_LEASE_SHUTDOWN_BUDGET: Duration = Duration::from_millis(1_200);
-      task_stop.wait().await;
-      let mut kv_waiters = Vec::new();
-      while let Ok(rx) = relay_mesh.kv_reg_rx.try_recv() {
-        kv_waiters.push(rx);
-      }
-      if !kv_waiters.is_empty() {
-        let dl = Instant::now() + KV_LEASE_SHUTDOWN_BUDGET;
-        for rx in kv_waiters {
-          let rem = dl.saturating_duration_since(Instant::now());
-          if rem.is_zero() {
-            break;
-          }
-          let _ = timeout(rem, rx.recv()).await;
-        }
-      }
-      relay_stop.trigger();
-      witness.shutdown().await;
-      let _ = event_handle.await;
-      let _ = ctrl_handle.await;
-      let _ = topo_handle.await;
-      drop(witness);
-      hio_exec::yield_now().await;
-      Ok(())
-    }),
-  )
-  .map_err(|err| Error::Server(format!("failed to spawn witness lifecycle loop: {err}")))
-}
-
 /// Returns `true` when this node hosts a local co-located or dedicated witness replica.
 #[cfg(feature = "role-consensus")]
 pub(super) fn uses_local_witness(cfg: &DaemonCfg, roles: ResolvedRoles) -> bool {
@@ -495,25 +260,6 @@ pub(super) fn uses_local_witness(cfg: &DaemonCfg, roles: ResolvedRoles) -> bool 
     && cfg.node.obj_peer_li.is_empty()
     && !cfg.node.consensus_learner
     && cfg!(feature = "role-consensus")
-}
-
-/// Starts embedded witness consensus wired to `relay` (`IF51` + `IF143` + `IF145`) on `core_idx == 0`.
-#[cfg(feature = "role-consensus")]
-pub async fn boot_node_witness_with_relay(
-  cfg: &DaemonCfg,
-  roles: ResolvedRoles,
-  node_id: u32,
-  core_idx: usize,
-  relay: Option<WitnessRelayMesh>,
-  stop: &Shutdown,
-) -> Result<Option<ListenerHandle>> {
-  let opts = WitnessBootOpts {
-    node_id,
-    core_idx,
-    relay,
-    cluster_identity: None,
-  };
-  boot_node_witness_inner(cfg, roles, opts, stop).await
 }
 
 /// Options for [`boot_node_witness_with_relay_and_cluster_identity`].
@@ -612,7 +358,14 @@ async fn boot_node_witness_inner(
     Rc::clone(&ext_handler) as Rc<dyn WitnessStreamExtHandler<_>>
   ));
 
-  let (topo_hooks, topo_handle) = boot_witness_topo(cfg, roles, opts.node_id, &relay_mesh, stop)?;
+  let (topo_hooks, topo_handle) = boot_witness_topo(
+    cfg,
+    roles,
+    opts.node_id,
+    witness.incarnation(),
+    &relay_mesh,
+    stop,
+  )?;
   *ext_handler.topo_hooks.borrow_mut() = Some(topo_hooks.clone());
 
   Ok(Some(

@@ -35,7 +35,7 @@ use anydb_srv::{
       KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh, boot_node_kv_with_net,
       clamp_budget_for_dir,
     },
-    node_witness::boot_node_witness_with_relay,
+    node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
   },
 };
 use clap_args::clap::Command;
@@ -165,7 +165,19 @@ fn sy1_32_shutdown_drains_inflight_reads_and_leases_before_closing_region_cache(
   Runtime::new()?.block_on(Box::pin(async {
     let w_stop = Shutdown::new();
     let mut w_hs = Vec::new();
-    if let Some(wh) = boot_node_witness_with_relay(&w_cfg, w_roles, 1, 0, None, &w_stop).await? {
+    if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
+      &w_cfg,
+      w_roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: None,
+        cluster_identity: None,
+      },
+      &w_stop,
+    )
+    .await?
+    {
       w_hs.push(wh);
     }
 
@@ -579,7 +591,19 @@ fn sy1_32_required_service_failure_triggers_drain_closes_cache_once_and_restarts
   Runtime::new()?.block_on(Box::pin(async {
     let w_stop = Shutdown::new();
     let mut w_hs = Vec::new();
-    if let Some(wh) = boot_node_witness_with_relay(&w_cfg, w_roles, 1, 0, None, &w_stop).await? {
+    if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
+      &w_cfg,
+      w_roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: None,
+        cluster_identity: None,
+      },
+      &w_stop,
+    )
+    .await?
+    {
       w_hs.push(wh);
     }
 

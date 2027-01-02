@@ -23,7 +23,7 @@ use anydb_srv::{
     node::boot_node_obj,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
     node_topo::NodeShardCtrlCmd,
-    node_witness::boot_node_witness_with_relay,
+    node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
   },
 };
 use clap_args::clap::Command;
@@ -147,12 +147,15 @@ fn rv39_03_local_fast_path_bypasses_mesh_and_stale_forward_preserves_sibling_own
         let res: TestResult = async move {
           let stop = Shutdown::new();
           let (obj_opt, mut hs) = boot_node_obj(&cfg, roles, ctx.core_idx, &stop).await?;
-          if let Some(wh) = boot_node_witness_with_relay(
+          if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
             &cfg,
             roles,
-            1,
-            ctx.core_idx,
-            Some(mesh.witness().clone()),
+            WitnessBootOpts {
+              node_id: 1,
+              core_idx: ctx.core_idx,
+              relay: Some(mesh.witness().clone()),
+              cluster_identity: None,
+            },
             &stop,
           )
           .await?
@@ -307,12 +310,15 @@ fn rv39_02_ctrl_router_avoids_hol_blocking_and_takeover_stays_bounded() -> TestR
         let res: TestResult = async move {
           let stop = Shutdown::new();
           let (obj_opt, mut hs) = boot_node_obj(&cfg, roles, ctx.core_idx, &stop).await?;
-          if let Some(wh) = boot_node_witness_with_relay(
+          if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
             &cfg,
             roles,
-            1,
-            ctx.core_idx,
-            Some(mesh.witness().clone()),
+            WitnessBootOpts {
+              node_id: 1,
+              core_idx: ctx.core_idx,
+              relay: Some(mesh.witness().clone()),
+              cluster_identity: None,
+            },
             &stop,
           )
           .await?
@@ -471,8 +477,18 @@ fn rv39_02_ctrl_router_avoids_hol_blocking_and_takeover_stays_bounded() -> TestR
     }
     let s1 = Shutdown::new();
     let (o1, mut h1) = boot_node_obj(&c1, r1, 0, &s1).await?;
-    if let Some(wh) =
-      boot_node_witness_with_relay(&c1, r1, 1, 0, Some(m1.witness().clone()), &s1).await?
+    if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
+      &c1,
+      r1,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(m1.witness().clone()),
+        cluster_identity: None,
+      },
+      &s1,
+    )
+    .await?
     {
       h1.push(wh);
     }

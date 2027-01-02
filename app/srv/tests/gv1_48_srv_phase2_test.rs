@@ -165,7 +165,10 @@ mod witness_boot {
   use anydb_srv::{
     config::{self, DaemonCfg, FileCfg},
     role::{CompiledRoleMask, NodeRole, validate_node_roles},
-    server::node_witness::{WitnessCtrlCmd, WitnessRelayMesh, boot_node_witness_with_relay},
+    server::node_witness::{
+      WitnessBootOpts, WitnessCtrlCmd, WitnessRelayMesh,
+      boot_node_witness_with_relay_and_cluster_identity,
+    },
   };
   use clap_args::clap::Command;
   use hio::{Runtime, time::timeout};
@@ -220,10 +223,20 @@ mod witness_boot {
     rt.block_on(Box::pin(async move {
       let stop = Shutdown::new();
       let relay = WitnessRelayMesh::new(1);
-      let handle = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(relay.clone()), &stop)
-        .await
-        .expect("boot witness")
-        .expect("witness handle");
+      let handle = boot_node_witness_with_relay_and_cluster_identity(
+        &cfg,
+        roles,
+        WitnessBootOpts {
+          node_id: 1,
+          core_idx: 0,
+          relay: Some(relay.clone()),
+          cluster_identity: None,
+        },
+        &stop,
+      )
+      .await
+      .expect("boot witness")
+      .expect("witness handle");
 
       let (reply, rx) = mpmc::one_async();
       relay

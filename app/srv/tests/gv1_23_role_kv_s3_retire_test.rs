@@ -161,7 +161,7 @@ fn gv1_23_pure_storage_takeover_retires_interrupted_s3_bucket() {
       ListenerHandle,
       bootstrap::await_listener_li,
       kv_adapter::NodeKvBackend,
-      node::{boot_node_obj, boot_node_witness_with_relay},
+      node::{WitnessBootOpts, boot_node_obj, boot_node_witness_with_relay_and_cluster_identity},
       node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
       node_topo::NodeShardCtrlCmd,
     },
@@ -283,12 +283,15 @@ fn gv1_23_pure_storage_takeover_retires_interrupted_s3_bucket() {
     let (obj, mut handle_li) = Box::pin(boot_node_obj(cfg, roles, 0, &stop))
       .await
       .expect("obj");
-    let witness = Box::pin(boot_node_witness_with_relay(
+    let witness = Box::pin(boot_node_witness_with_relay_and_cluster_identity(
       cfg,
       roles,
-      1,
-      0,
-      Some(mesh.witness().clone()),
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(mesh.witness().clone()),
+        cluster_identity: None,
+      },
       &stop,
     ))
     .await

@@ -20,7 +20,10 @@ use anydb_srv::{
   error::Error as SrvError,
   role::{CompiledRoleMask, NodeRole, validate_node_roles},
   server::{
-    node_witness::{WitnessCtrlCmd, WitnessRelayMesh, boot_node_witness_with_relay},
+    node_witness::{
+      WitnessBootOpts, WitnessCtrlCmd, WitnessRelayMesh,
+      boot_node_witness_with_relay_and_cluster_identity,
+    },
     run_generic_topology_until_unpinned,
   },
 };
@@ -124,9 +127,19 @@ fn witness_boots_with_quiet_default_timing_and_best_effort_nocow_wal() -> TestRe
   rt.block_on(Box::pin(async {
     let stop = Shutdown::new();
     let relay = WitnessRelayMesh::new(1);
-    let handle = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(relay.clone()), &stop)
-      .await?
-      .ok_or("missing witness listener handle")?;
+    let handle = boot_node_witness_with_relay_and_cluster_identity(
+      &cfg,
+      roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(relay.clone()),
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await?
+    .ok_or("missing witness listener handle")?;
 
     let wal_path = dir.path().join("witness-node-1").join("wal.log");
     assert!(wal_path.exists(), "witness wal.log must exist after boot");
@@ -170,7 +183,18 @@ fn witness_rejects_zero_heartbeat_ms_in_config_and_boot() -> TestResult {
   let rt = Runtime::new()?;
   let res = rt.block_on(Box::pin(async {
     let stop = Shutdown::new();
-    boot_node_witness_with_relay(&cfg, roles, 1, 0, None, &stop).await
+    boot_node_witness_with_relay_and_cluster_identity(
+      &cfg,
+      roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: None,
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await
   }));
   assert!(matches!(res, Err(SrvError::Invalid(_))));
   Ok(())

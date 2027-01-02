@@ -25,7 +25,10 @@ use anydb_srv::{
   role::{CompiledRoleMask, NodeRole, ResolvedRoles, validate_node_roles},
   server::{
     ListenerHandle,
-    node_witness::{WitnessCtrlCmd, WitnessRelayMesh, WitnessStatus, boot_node_witness_with_relay},
+    node_witness::{
+      WitnessBootOpts, WitnessCtrlCmd, WitnessRelayMesh, WitnessStatus,
+      boot_node_witness_with_relay_and_cluster_identity,
+    },
   },
 };
 use clap_args::clap::{ArgMatches, Command};
@@ -161,9 +164,19 @@ impl RunningWitness {
   async fn boot(cfg: &DaemonCfg, roles: ResolvedRoles, node_id: u32) -> Result<Self, SrvError> {
     let stop = Shutdown::new();
     let relay = WitnessRelayMesh::new(1);
-    let handle = boot_node_witness_with_relay(cfg, roles, node_id, 0, Some(relay.clone()), &stop)
-      .await?
-      .ok_or_else(|| SrvError::Invalid("witness listener handle missing".into()))?;
+    let handle = boot_node_witness_with_relay_and_cluster_identity(
+      cfg,
+      roles,
+      WitnessBootOpts {
+        node_id,
+        core_idx: 0,
+        relay: Some(relay.clone()),
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await?
+    .ok_or_else(|| SrvError::Invalid("witness listener handle missing".into()))?;
     Ok(Self {
       relay,
       stop,

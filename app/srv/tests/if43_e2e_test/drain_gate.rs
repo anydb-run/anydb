@@ -15,7 +15,7 @@ use anydb_srv::{
     node::boot_node_obj,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
     node_topo::NodeShardCtrlCmd,
-    node_witness::boot_node_witness_with_relay,
+    node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
   },
 };
 use hio::{PlatDriver, Runtime, current_net_core, time::sleep};
@@ -52,10 +52,19 @@ fn queued_local_miss_respects_drain_until_explicit_takeover() -> Result<(), Box<
     }
     let stop = Shutdown::new();
     let (obj, mut handles) = boot_node_obj(&cfg, roles, 0, &stop).await.expect("object");
-    if let Some(witness) =
-      boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(mesh.witness().clone()), &stop)
-        .await
-        .expect("witness")
+    if let Some(witness) = boot_node_witness_with_relay_and_cluster_identity(
+      &cfg,
+      roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(mesh.witness().clone()),
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await
+    .expect("witness")
     {
       handles.push(witness);
     }

@@ -533,7 +533,7 @@ fn if185_worker_core_kv_boot_performs_zero_sync_probes_and_propagates_budget_err
       bootstrap::await_listener_li,
       node::boot_node_obj,
       node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh, probe_dir_avail_bytes},
-      node_witness::boot_node_witness_with_relay,
+      node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
     },
   };
   use hio::rt::run_each_unpinned_with;
@@ -630,12 +630,15 @@ fn if185_worker_core_kv_boot_performs_zero_sync_probes_and_propagates_budget_err
               .await
               .map_err(|e| e.to_string())?;
             hs.extend(obj_hs);
-            if let Some(wh) = boot_node_witness_with_relay(
+            if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
               &c,
               roles,
-              1,
-              ctx.core_idx,
-              Some(m.witness().clone()),
+              WitnessBootOpts {
+                node_id: 1,
+                core_idx: ctx.core_idx,
+                relay: Some(m.witness().clone()),
+                cluster_identity: None,
+              },
               &stop,
             )
             .await
@@ -752,14 +755,8 @@ fn if185_aborted_startup_leaves_no_residual_regions_across_three_rounds() -> Tes
         &stop,
       )
       .await;
-      let (backend, handles) = test_ctx(
-        result,
-        "pre-triggered shutdown must abort boot before opening cache",
-      )?;
-      assert!(
-        backend.is_none(),
-        "aborted startup must not return a KV backend"
-      );
+      let (backend, handles) = test_ctx(result, "aborted boot")?;
+      assert!(backend.is_none(), "aborted startup must not return KV");
       for h in handles {
         let _ = h.await;
       }
@@ -770,17 +767,14 @@ fn if185_aborted_startup_leaves_no_residual_regions_across_three_rounds() -> Tes
         mem_cnt.load(Ordering::SeqCst),
         disk_cnt.load(Ordering::SeqCst)
       ),
-      (1, 1),
-      "aborted startup must probe memory and disk exactly once"
+      (1, 1)
     );
-    let entries = fs::read_dir(&dir).map_err(|err| test_err("read aborted fixture", err))?;
-    for entry in entries {
-      let entry = entry.map_err(|err| test_err("dir entry", err))?;
-      let name = entry.file_name();
+    for entry in fs::read_dir(&dir).map_err(|err| test_err("read aborted fixture", err))? {
+      let name = entry.map_err(|err| test_err("dir entry", err))?.file_name();
       let name = name.to_string_lossy();
       assert!(
         !name.starts_with("cache-core-") && !name.ends_with(".acache"),
-        "aborted startup left residual cache entry: {name}"
+        "residual: {name}"
       );
     }
     fs::remove_dir_all(&dir).map_err(|err| test_err("remove aborted fixture", err))?;

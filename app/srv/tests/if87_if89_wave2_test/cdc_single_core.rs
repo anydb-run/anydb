@@ -27,7 +27,7 @@ use anydb_srv::{
     kv_adapter::{NodeKvBackend, NodeLocalKv, RemoteKvStore},
     node::boot_node_obj,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
-    node_witness::boot_node_witness_with_relay,
+    node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
   },
 };
 use hio::{
@@ -90,12 +90,15 @@ fn if121_cdc_log_evicted_watermark_4097_items() {
           let (obj_opt, mut hs) = boot_node_obj(&c, roles, ctx.core_idx, &stop)
             .await
             .map_err(|e| e.to_string())?;
-          if let Some(wh) = boot_node_witness_with_relay(
+          if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
             &c,
             roles,
-            1,
-            ctx.core_idx,
-            Some(m.witness().clone()),
+            WitnessBootOpts {
+              node_id: 1,
+              core_idx: ctx.core_idx,
+              relay: Some(m.witness().clone()),
+              cluster_identity: None,
+            },
             &stop,
           )
           .await

@@ -15,7 +15,9 @@ use anydb_srv::{
       WireAllocIncResp, WireAnnounceReq, WireLifecycleReq, WireShardGrant, WireShardOpReq,
       WireSnapReq, WireSyncResp, fetch_snapshot_from_seeds,
     },
-    node_witness::{WitnessRelayMesh, boot_node_witness_with_relay},
+    node_witness::{
+      WitnessBootOpts, WitnessRelayMesh, boot_node_witness_with_relay_and_cluster_identity,
+    },
   },
 };
 use hio::Runtime;
@@ -161,11 +163,20 @@ fn if149_witness_replays_rejection_and_valid_multi_shard_announce() {
   for restart in [false, true] {
     Runtime::new().unwrap().block_on(Box::pin(async {
       let stop = Shutdown::new();
-      let wh =
-        boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
-          .await
-          .unwrap()
-          .unwrap();
+      let wh = boot_node_witness_with_relay_and_cluster_identity(
+        &cfg,
+        roles,
+        WitnessBootOpts {
+          node_id: 1,
+          core_idx: 0,
+          relay: Some(WitnessRelayMesh::new(1)),
+          cluster_identity: None,
+        },
+        &stop,
+      )
+      .await
+      .unwrap()
+      .unwrap();
       let ep = loopback_ep(8);
       let rpc = RpcClient::new(ep.connect(addr).await.unwrap());
       let announce = async |grant_li| {
@@ -264,10 +275,20 @@ fn if210_only_matching_grant_removal_commits_once_across_restart() {
   let (cfg, roles) = mk_witness_cfg(&dir, peer_base);
   let before_restart = Runtime::new().unwrap().block_on(Box::pin(async {
     let stop = Shutdown::new();
-    let wh = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
-      .await
-      .unwrap()
-      .unwrap();
+    let wh = boot_node_witness_with_relay_and_cluster_identity(
+      &cfg,
+      roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(WitnessRelayMesh::new(1)),
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let ep = loopback_ep(8);
     let rpc = RpcClient::new(ep.connect(addr).await.unwrap());
     admit_pair(&rpc).await;
@@ -331,10 +352,20 @@ fn if210_only_matching_grant_removal_commits_once_across_restart() {
   }));
   Runtime::new().unwrap().block_on(Box::pin(async {
     let stop = Shutdown::new();
-    let wh = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
-      .await
-      .unwrap()
-      .unwrap();
+    let wh = boot_node_witness_with_relay_and_cluster_identity(
+      &cfg,
+      roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(WitnessRelayMesh::new(1)),
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(
       fetch_snapshot_from_seeds(&[addr], 0).await.unwrap().1,
       before_restart
@@ -355,11 +386,20 @@ fn if232_revoked_lease_cannot_be_announced_late_after_restart() {
   for restart in [false, true] {
     Runtime::new().unwrap().block_on(Box::pin(async {
       let stop = Shutdown::new();
-      let wh =
-        boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
-          .await
-          .unwrap()
-          .unwrap();
+      let wh = boot_node_witness_with_relay_and_cluster_identity(
+        &cfg,
+        roles,
+        WitnessBootOpts {
+          node_id: 1,
+          core_idx: 0,
+          relay: Some(WitnessRelayMesh::new(1)),
+          cluster_identity: None,
+        },
+        &stop,
+      )
+      .await
+      .unwrap()
+      .unwrap();
       let ep = loopback_ep(8);
       let rpc = RpcClient::new(ep.connect(addr).await.unwrap());
       let timeout = Some(Duration::from_secs(5));
@@ -459,10 +499,20 @@ fn check_active_rejoin(announced: bool) -> (u64, u64, usize) {
   let (cfg, roles) = mk_witness_cfg(&dir, peer);
   let (activated, after, delta, fresh) = Runtime::new().unwrap().block_on(Box::pin(async {
     let stop = Shutdown::new();
-    let wh = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
-      .await
-      .unwrap()
-      .unwrap();
+    let wh = boot_node_witness_with_relay_and_cluster_identity(
+      &cfg,
+      roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(WitnessRelayMesh::new(1)),
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let ep = loopback_ep(8);
     let rpc = RpcClient::new(ep.connect(addr).await.unwrap());
     let timeout = Some(Duration::from_secs(5));
@@ -599,11 +649,20 @@ fn if232_delayed_first_grant_cannot_route_to_retiring_member() {
   for restart in [false, true] {
     Runtime::new().unwrap().block_on(Box::pin(async {
       let stop = Shutdown::new();
-      let wh =
-        boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
-          .await
-          .unwrap()
-          .unwrap();
+      let wh = boot_node_witness_with_relay_and_cluster_identity(
+        &cfg,
+        roles,
+        WitnessBootOpts {
+          node_id: 1,
+          core_idx: 0,
+          relay: Some(WitnessRelayMesh::new(1)),
+          cluster_identity: None,
+        },
+        &stop,
+      )
+      .await
+      .unwrap()
+      .unwrap();
       let ep = loopback_ep(8);
       let rpc = RpcClient::new(ep.connect(addr).await.unwrap());
       let timeout = Some(Duration::from_secs(5));

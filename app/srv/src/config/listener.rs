@@ -5,10 +5,10 @@ mod probe;
 
 use std::net::SocketAddr;
 
-use anydb_runtime_meta::infer_net_class;
-#[cfg(not(feature = "quic-mtls"))]
-use anydb_spi_type::NetClass;
-use anydb_spi_type::{EngineId, NodeEndpoint, NodeEndpointSet, PlaneMask, offset_peer_addr};
+use anydb_runtime_meta::{ResolvedPeerMtlsCfg, infer_net_class};
+use anydb_spi_type::{
+  EngineId, NetClass, NodeEndpoint, NodeEndpointSet, PlaneMask, offset_peer_addr,
+};
 use clap_args::clap::ArgMatches;
 use hio_conn::TlsMode;
 use ihash::{HashSet, HashSetExt};
@@ -28,6 +28,57 @@ use crate::{
   error::{Error, Result},
   role::{NodeRole, NodeRoleCfg},
 };
+
+/// Resolves `addr`'s [`NetClass`] against explicit `endpoints` (exact or `+ port_offset`),
+/// falling back to IP block inference.
+pub(crate) fn resolve_endpoint_net_class(
+  addr: SocketAddr,
+  endpoints: Option<&NodeEndpointSet>,
+  port_offset: u16,
+) -> NetClass {
+  if let Some(set) = endpoints {
+    if let Some(ep) = set.iter().find(|ep| ep.addr == addr) {
+      return ep.net_class;
+    }
+    if port_offset > 0
+      && let Some(ep) = set
+        .iter()
+        .find(|ep| offset_peer_addr(ep.addr, port_offset) == addr)
+    {
+      return ep.net_class;
+    }
+  }
+  infer_net_class(addr.ip())
+}
+
+/// Rejects peer mTLS credentials and `NetClass::Public` endpoints/addresses when `quic-mtls` is disabled.
+pub(crate) fn ensure_plain_peer_mtls_disabled(
+  addrs: &[SocketAddr],
+  port_offset: u16,
+  peer_mtls: Option<&ResolvedPeerMtlsCfg>,
+  endpoints: Option<&NodeEndpointSet>,
+) -> Result<()> {
+  #[cfg(not(feature = "quic-mtls"))]
+  {
+    if peer_mtls.is_some() {
+      return Err(Error::Invalid(String::from(
+        "peer mTLS configuration (peer_ca_cert, peer_cert, peer_key) requires the `quic-mtls` feature",
+      )));
+    }
+    if endpoints.is_some_and(|set| set.iter().any(|ep| ep.net_class == NetClass::Public))
+      || addrs
+        .iter()
+        .any(|&addr| resolve_endpoint_net_class(addr, endpoints, port_offset) == NetClass::Public)
+    {
+      return Err(Error::Invalid(String::from(
+        "NetClass::Public peer link requires the `quic-mtls` feature and peer mTLS credentials",
+      )));
+    }
+  }
+  #[cfg(feature = "quic-mtls")]
+  let _ = (addrs, port_offset, peer_mtls, endpoints);
+  Ok(())
+}
 
 /// Returns the listener configuration of `kind`.
 #[must_use]
@@ -256,23 +307,12 @@ pub(super) fn validate_listener_li(
       .validate()
       .map_err(|err| Error::Invalid(format!("invalid advertise_endpoint_li: {err}")))?;
   }
-  #[cfg(not(feature = "quic-mtls"))]
-  {
-    if dir_services.peer_mtls.is_some() {
-      return Err(Error::Invalid(String::from(
-        "peer mTLS configuration (peer_ca_cert, peer_cert, peer_key) requires the `quic-mtls` feature",
-      )));
-    }
-    if dir_services
-      .advertise_endpoint_li
-      .as_ref()
-      .is_some_and(|set| set.iter().any(|ep| ep.net_class == NetClass::Public))
-    {
-      return Err(Error::Invalid(String::from(
-        "NetClass::Public peer endpoints require the `quic-mtls` feature",
-      )));
-    }
-  }
+  ensure_plain_peer_mtls_disabled(
+    &[],
+    2,
+    dir_services.peer_mtls.as_ref(),
+    dir_services.advertise_endpoint_li.as_ref(),
+  )?;
   if dir_services.advertise_endpoint_li.is_none() {
     for addr in node
       .peer_listen

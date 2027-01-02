@@ -56,7 +56,7 @@ fn drain_batch_state_machine_requires_all_members_and_roundtrips_snapshot() {
     now_ms: 1_000,
   };
   let started = sm
-    .apply_begin(&begin_req, |_| None, |_| 0)
+    .apply_begin(&begin_req, |id| Some((id * 10, false)), |_| 0)
     .expect("begin cluster drain batch");
   assert!(started.found);
   assert_eq!(started.phase, WireDrainBatchPhase::Pending);
@@ -65,7 +65,7 @@ fn drain_batch_state_machine_requires_all_members_and_roundtrips_snapshot() {
 
   // Idempotent begin with matching members succeeds cleanly.
   let repeated = sm
-    .apply_begin(&begin_req, |_| None, |_| 0)
+    .apply_begin(&begin_req, |id| Some((id * 10, false)), |_| 0)
     .expect("idempotent repeat begin");
   assert_eq!(repeated, started);
 
@@ -215,7 +215,7 @@ fn drain_batch_rejects_stale_incarnation_and_invalid_batches() {
     )
     .is_err()
   );
-  // Stale incarnation below hwm or mismatched view must be rejected.
+  // Stale incarnation below hwm, unknown member, or mismatched view must be rejected.
   assert!(
     sm.apply_begin(
       &WireDrainBatchBeginReq {
@@ -227,11 +227,27 @@ fn drain_batch_rejects_stale_incarnation_and_invalid_batches() {
         deadline_ms: 5_000,
         now_ms: 1_000,
       },
-      |_| None,
+      |_| Some((2, false)),
       |_| 3,
     )
     .is_err()
   );
+  let unknown_err = sm
+    .apply_begin(
+      &WireDrainBatchBeginReq {
+        batch_id: 1,
+        member_li: vec![WireDrainBatchMemberId {
+          node_id: 99,
+          incarnation: 1,
+        }],
+        deadline_ms: 5_000,
+        now_ms: 1_000,
+      },
+      |_| None,
+      |_| 0,
+    )
+    .expect_err("unknown member must be rejected");
+  assert!(unknown_err.to_string().contains("unknown member 99"));
 
   let ok = sm
     .apply_begin(
@@ -338,7 +354,7 @@ fn drain_batch_fails_on_flush_error_member_loss_and_deadline() {
       deadline_ms: 5_000,
       now_ms: 1_000,
     },
-    |_| None,
+    |_| Some((1, false)),
     |_| 0,
   )
   .expect("begin 1");
@@ -378,7 +394,7 @@ fn drain_batch_fails_on_flush_error_member_loss_and_deadline() {
         deadline_ms: 5_000,
         now_ms: 1_000,
       },
-      |_| None,
+      |_| Some((1, false)),
       |_| 0,
     )
     .expect("begin 2");
@@ -406,7 +422,7 @@ fn drain_batch_fails_on_flush_error_member_loss_and_deadline() {
         deadline_ms: 2_000,
         now_ms: 1_000,
       },
-      |_| None,
+      |_| Some((1, false)),
       |_| 0,
     )
     .expect("begin 3");
@@ -449,7 +465,7 @@ fn drain_batch_repeat_begin_preserves_terminal_phase_and_rejects_member_drift() 
     now_ms: 1_000,
   };
   assert_eq!(
-    sm.apply_begin(&begin, |_| None, |_| 0)
+    sm.apply_begin(&begin, |_| Some((1, false)), |_| 0)
       .expect("begin")
       .phase,
     WireDrainBatchPhase::Pending
@@ -470,7 +486,7 @@ fn drain_batch_repeat_begin_preserves_terminal_phase_and_rejects_member_drift() 
     .expect("ack member");
   }
   let repeated = sm
-    .apply_begin(&begin, |_| None, |_| 0)
+    .apply_begin(&begin, |_| Some((1, false)), |_| 0)
     .expect("repeat released batch");
   assert_eq!(repeated.phase, WireDrainBatchPhase::Released);
   assert_eq!(repeated.acked_cnt, 2);
@@ -484,13 +500,16 @@ fn drain_batch_repeat_begin_preserves_terminal_phase_and_rejects_member_drift() 
     deadline_ms: 9_000,
     now_ms: 1_200,
   };
-  assert!(sm.apply_begin(&drifted, |_| None, |_| 0).is_err());
+  assert!(
+    sm.apply_begin(&drifted, |_| Some((1, false)), |_| 0)
+      .is_err()
+  );
 
   // Member loss after release still invalidates the barrier instead of
   // letting peers tear down with an old confirmation.
   let mut sm2 = DrainBatchMachine::new();
   sm2
-    .apply_begin(&begin, |_| None, |_| 0)
+    .apply_begin(&begin, |_| Some((1, false)), |_| 0)
     .expect("begin second");
   for node_id in [1, 2] {
     sm2
@@ -527,7 +546,7 @@ fn drain_batch_wildcard_probe_ignores_newer_incarnation_and_rejects_older() {
       deadline_ms: 8_000,
       now_ms: 1_000,
     },
-    |_| None,
+    |_| Some((2, false)),
     |_| 0,
   )
   .expect("begin inc 2 batch");

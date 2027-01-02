@@ -31,7 +31,7 @@ use anydb_srv::{
     node::boot_node_obj,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv, boot_node_kv_with_mesh},
     node_topo::{TrackedPeers, sync_peer_pool},
-    node_witness::boot_node_witness_with_relay,
+    node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
   },
 };
 use hio::{Runtime, current_net_core, rt::run_each_unpinned_with, select, spawn_local};
@@ -85,10 +85,19 @@ fn if87_multicore_witness_leases_cross_core_rpc_and_restart_fence() {
         let (obj_opt, mut hs) = boot_node_obj(&c, roles, ctx.core_idx, &stop)
           .await
           .map_err(|e| e.to_string())?;
-        if let Some(wh) =
-          boot_node_witness_with_relay(&c, roles, 1, ctx.core_idx, Some(m.witness().clone()), &stop)
-            .await
-            .map_err(|e| e.to_string())?
+        if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
+          &c,
+          roles,
+          WitnessBootOpts {
+            node_id: 1,
+            core_idx: ctx.core_idx,
+            relay: Some(m.witness().clone()),
+            cluster_identity: None,
+          },
+          &stop,
+        )
+        .await
+        .map_err(|e| e.to_string())?
         {
           hs.push(wh);
         }
@@ -192,10 +201,19 @@ fn if87_multicore_witness_leases_cross_core_rpc_and_restart_fence() {
       let (obj_opt, mut hs) = boot_node_obj(&cfg, roles, 0, &stop)
         .await
         .expect("reopen obj");
-      if let Some(wh) =
-        boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(mesh2.witness().clone()), &stop)
-          .await
-          .expect("reopen witness")
+      if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
+        &cfg,
+        roles,
+        WitnessBootOpts {
+          node_id: 1,
+          core_idx: 0,
+          relay: Some(mesh2.witness().clone()),
+          cluster_identity: None,
+        },
+        &stop,
+      )
+      .await
+      .expect("reopen witness")
       {
         hs.push(wh);
       }
@@ -283,12 +301,15 @@ fn if89_seed_failover_discovery_connects_remote_consumer() {
     let (obj_opt, mut hs) = boot_node_obj(&srv_cfg, srv_roles, 0, &stop)
       .await
       .expect("obj");
-    if let Some(wh) = boot_node_witness_with_relay(
+    if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
       &srv_cfg,
       srv_roles,
-      1,
-      0,
-      Some(mesh.witness().clone()),
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(mesh.witness().clone()),
+        cluster_identity: None,
+      },
       &stop,
     )
     .await

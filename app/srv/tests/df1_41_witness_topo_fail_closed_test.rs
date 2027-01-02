@@ -33,7 +33,9 @@ use anydb_srv::{
       M_TOPO_LIFECYCLE, M_TOPO_WAIT_UPDATE, SVC_TOPO, WireLifecycleReq, WireSnapReq, WireSyncResp,
       WireTopoSnapshotBlob,
     },
-    node_witness::{WitnessRelayMesh, boot_node_witness_with_relay},
+    node_witness::{
+      WitnessBootOpts, WitnessRelayMesh, boot_node_witness_with_relay_and_cluster_identity,
+    },
   },
 };
 use clap_args::clap::Command;
@@ -214,10 +216,20 @@ async fn assert_bad_snapshot_fences_node(tag: &str, topo_bytes: Vec<u8>) {
 
   let stop = Shutdown::new();
   let relay = WitnessRelayMesh::new(1);
-  let handle = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(relay), &stop)
-    .await
-    .expect("boot witness")
-    .expect("handle");
+  let handle = boot_node_witness_with_relay_and_cluster_identity(
+    &cfg,
+    roles,
+    WitnessBootOpts {
+      node_id: 1,
+      core_idx: 0,
+      relay: Some(relay),
+      cluster_identity: None,
+    },
+    &stop,
+  )
+  .await
+  .expect("boot witness")
+  .expect("handle");
 
   let cli_ep = PlainEndpoint::bind(
     current_net_core(),
@@ -302,6 +314,7 @@ fn df1_41_snapshot_decode_and_merge_errors_fail_closed_without_hanging() {
       },
       hwm_li: Vec::new(),
       retired_li: Vec::new(),
+      ..Default::default()
     });
     assert_bad_snapshot_fences_node("bad_snap", bad_snap_blob).await;
 
@@ -322,6 +335,7 @@ fn df1_41_snapshot_decode_and_merge_errors_fail_closed_without_hanging() {
       snap: invalid_snap.to_wire(),
       hwm_li: Vec::new(),
       retired_li: Vec::new(),
+      ..Default::default()
     });
     assert_bad_snapshot_fences_node("bad_merge", bad_merge_blob).await;
   }));
@@ -347,10 +361,20 @@ fn df1_41_corrupt_topo_log_wakes_waiters_and_clears_pending_immediately() {
     );
     let stop = Shutdown::new();
     let relay = WitnessRelayMesh::new(1);
-    let handle = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(relay), &stop)
-      .await
-      .expect("boot witness")
-      .expect("handle");
+    let handle = boot_node_witness_with_relay_and_cluster_identity(
+      &cfg,
+      roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(relay),
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await
+    .expect("boot witness")
+    .expect("handle");
 
     let cli_ep = PlainEndpoint::bind(
       current_net_core(),
@@ -652,10 +676,20 @@ fn df1_43_svc_topo_icode_default_compat_and_heartbeat_reject() {
     let (cfg, roles) = witness_cfg(&dir, w_base, Vec::new());
     let stop = Shutdown::new();
     let relay = WitnessRelayMesh::new(1);
-    let handle = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(relay), &stop)
-      .await
-      .expect("boot witness")
-      .expect("handle");
+    let handle = boot_node_witness_with_relay_and_cluster_identity(
+      &cfg,
+      roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(relay),
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await
+    .expect("boot witness")
+    .expect("handle");
 
     let cli_ep = PlainEndpoint::bind(
       current_net_core(),

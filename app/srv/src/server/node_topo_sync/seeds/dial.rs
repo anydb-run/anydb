@@ -4,7 +4,7 @@ use core::{result::Result as CoreResult, time::Duration};
 use std::{net::SocketAddr, rc::Rc};
 
 use anydb_runtime_meta::ResolvedPeerMtlsCfg;
-#[cfg(any(not(feature = "quic-mtls"), feature = "role-kv"))]
+#[cfg(feature = "role-kv")]
 use anydb_spi_type::NetClass as SpiNetClass;
 use anydb_spi_type::NodeEndpointSet;
 use hio::PlatDriver;
@@ -33,6 +33,7 @@ use crate::server::node::rpc_to_spi_net_class;
 #[cfg(feature = "quic-mtls")]
 use crate::server::peer_mtls::{DEFAULT_PEER_ALPN, PeerClientEndpoint, PeerTransportCfg};
 use crate::{
+  config::ensure_plain_peer_mtls_disabled,
   error::{Error, Result},
   server::node::resolve_net_class,
 };
@@ -70,20 +71,7 @@ pub(in crate::server) fn ensure_plain_peer_mtls_addrs(
 ) -> Result<()> {
   #[cfg(not(feature = "quic-mtls"))]
   {
-    if peer_mtls.is_some() {
-      return Err(Error::Invalid(String::from(
-        "peer mTLS configuration (peer_ca_cert, peer_cert, peer_key) requires the `quic-mtls` feature",
-      )));
-    }
-    if addrs
-      .iter()
-      .any(|&addr| resolve_net_class(addr, endpoints, port_offset) == SpiNetClass::Public)
-    {
-      return Err(Error::Invalid(String::from(
-        "NetClass::Public peer link requires the `quic-mtls` feature and peer mTLS credentials",
-      )));
-    }
-    Ok(())
+    ensure_plain_peer_mtls_disabled(addrs, port_offset, peer_mtls, endpoints)
   }
   #[cfg(feature = "quic-mtls")]
   {
@@ -180,13 +168,7 @@ pub(in super::super) async fn dial_seed_unary_client(
 
 impl SeedConnCache {
   pub(super) fn validate_mtls_cfg(&self) -> Result<()> {
-    #[cfg(not(feature = "quic-mtls"))]
-    if self.peer_mtls.is_some() {
-      return Err(Error::Invalid(String::from(
-        "peer mTLS configuration (peer_ca_cert, peer_cert, peer_key) requires the `quic-mtls` feature",
-      )));
-    }
-    Ok(())
+    ensure_plain_peer_mtls_disabled(&[], 2, self.peer_mtls.as_ref(), self.endpoints.as_ref())
   }
 
   #[cfg(feature = "quic-mtls")]

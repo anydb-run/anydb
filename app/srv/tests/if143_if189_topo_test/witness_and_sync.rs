@@ -11,16 +11,45 @@ use anydb_kv_rpc::{KvRpcClient, KvRpcHandler};
 use anydb_net::Shutdown;
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{Epoch, NodeId, ShardId};
-use anydb_srv::server::{
-  kv_adapter::NodeLocalKv,
-  node_topo::{
-    M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_SHARD_OP, NodePeerRpcHandler, NodeTopoCoord,
-    SVC_TOPO, TopoSyncArgs, TrackedPeers, WireAllocIncReq, WireAllocIncResp, WireAnnounceReq,
-    WireShardGrant, WireShardOpReq, WireSyncResp, bind_client_ep_for, fetch_snapshot_from_seeds,
-    spawn_topo_sync_loops,
+use anydb_srv::{
+  config::DaemonCfg,
+  role::ResolvedRoles,
+  server::{
+    ListenerHandle,
+    kv_adapter::NodeLocalKv,
+    node_topo::{
+      M_TOPO_ALLOC_INC, M_TOPO_ANNOUNCE, M_TOPO_SHARD_OP, NodePeerRpcHandler, NodeTopoCoord,
+      SVC_TOPO, TopoSyncArgs, TrackedPeers, WireAllocIncReq, WireAllocIncResp, WireAnnounceReq,
+      WireShardGrant, WireShardOpReq, WireSyncResp, bind_client_ep_for, fetch_snapshot_from_seeds,
+      spawn_topo_sync_loops,
+    },
+    node_witness::{
+      WitnessBootOpts, WitnessRelayMesh, boot_node_witness_with_relay_and_cluster_identity,
+    },
   },
-  node_witness::{WitnessRelayMesh, boot_node_witness_with_relay},
 };
+
+async fn boot_witness(
+  cfg: &DaemonCfg,
+  roles: ResolvedRoles,
+  stop: &Shutdown,
+  label: &str,
+) -> ListenerHandle {
+  boot_node_witness_with_relay_and_cluster_identity(
+    cfg,
+    roles,
+    WitnessBootOpts {
+      node_id: 1,
+      core_idx: 0,
+      relay: Some(WitnessRelayMesh::new(1)),
+      cluster_identity: None,
+    },
+    stop,
+  )
+  .await
+  .expect(label)
+  .expect(label)
+}
 use hio::{
   PlatDriver, Runtime, select, spawn_local,
   time::{sleep, timeout},
@@ -41,10 +70,7 @@ fn if143_witness_topo_persists_across_restart_and_rejects_stale() {
 
   let inc1 = Runtime::new().expect("rt1").block_on(Box::pin(async {
     let stop = Shutdown::new();
-    let wh = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
-      .await
-      .expect("boot witness 1")
-      .expect("witness handle 1");
+    let wh = boot_witness(&cfg, roles, &stop, "boot witness 1").await;
     let cli_ep = loopback_ep(8);
     let rpc = RpcClient::new(cli_ep.connect(w_addr).await.expect("connect witness 1"));
     let alloc_req = WireAllocIncReq {
@@ -104,10 +130,7 @@ fn if143_witness_topo_persists_across_restart_and_rejects_stale() {
 
   Runtime::new().expect("rt2").block_on(Box::pin(async {
     let stop = Shutdown::new();
-    let wh = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
-      .await
-      .expect("boot witness 2")
-      .expect("witness handle 2");
+    let wh = boot_witness(&cfg, roles, &stop, "boot witness 2").await;
     let (sc, snap) = fetch_snapshot_from_seeds(&[w_addr], 0)
       .await
       .expect("fetch persisted topo");
@@ -387,16 +410,8 @@ fn if143_witness_joint_compact_64_slots_restart_and_commit_order() {
 
   let snap_before_bytes = Runtime::new().expect("rt_cmp").block_on(Box::pin(async {
     let stop = Shutdown::new();
-    let h_ab =
-      boot_node_witness_with_relay(&cfg_ab, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
-        .await
-        .expect("wab")
-        .expect("wab");
-    let h_ba =
-      boot_node_witness_with_relay(&cfg_ba, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
-        .await
-        .expect("wba")
-        .expect("wba");
+    let h_ab = boot_witness(&cfg_ab, roles, &stop, "wab").await;
+    let h_ba = boot_witness(&cfg_ba, roles, &stop, "wba").await;
     let (ep_a, ep_b) = (loopback_ep(13), loopback_ep(14));
     let (rpc_a, rpc_b) = (
       RpcClient::new(ep_a.connect(wa).await.expect("ca")),
@@ -498,11 +513,7 @@ fn if143_witness_joint_compact_64_slots_restart_and_commit_order() {
 
   Runtime::new().expect("rt_reopen").block_on(Box::pin(async {
     let stop = Shutdown::new();
-    let h_ab2 =
-      boot_node_witness_with_relay(&cfg_ab, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
-        .await
-        .expect("wab2")
-        .expect("wab2");
+    let h_ab2 = boot_witness(&cfg_ab, roles, &stop, "wab2").await;
     let (_, snap_after) = fetch_snapshot_from_seeds(&[wa], 0)
       .await
       .expect("snap after compacted restart");
@@ -613,10 +624,7 @@ fn if143_local_grant_must_not_hide_witness_drain() {
   let (cfg, roles) = mk_witness_cfg(&dir, peer_base);
   Runtime::new().expect("rt").block_on(Box::pin(async {
     let stop = Shutdown::new();
-    let wh = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(WitnessRelayMesh::new(1)), &stop)
-      .await
-      .expect("boot witness")
-      .expect("witness");
+    let wh = boot_witness(&cfg, roles, &stop, "boot witness").await;
     let ep = loopback_ep(8);
     let rpc = RpcClient::new(ep.connect(addr).await.expect("connect witness"));
     admit_pair(&rpc).await;

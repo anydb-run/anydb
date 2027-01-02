@@ -1,7 +1,11 @@
 //! Cross-core witness consensus relay hub, RPC dispatch extension, and topology sink.
 
 #[cfg(feature = "role-consensus")]
-use core::{cell::RefCell, future::Future, pin::Pin};
+use core::{
+  cell::RefCell,
+  future::Future,
+  pin::{Pin, pin},
+};
 use std::net::SocketAddr;
 
 #[cfg(feature = "role-consensus")]
@@ -12,6 +16,18 @@ use anydb_spi_type::{MAX_NODE_ENDPOINTS, NodeEndpoint, NodeEndpointSet, PlaneMas
 #[cfg(feature = "role-consensus")]
 use hio_chan::CloseHandle;
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
+#[cfg(any(
+  feature = "role-consensus",
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-compact",
+  feature = "role-cron",
+  feature = "role-worker",
+  feature = "dns",
+  feature = "mail_send"
+))]
+use hio_exec::{Either, select};
 #[cfg(feature = "role-consensus")]
 use ihash::{HashMap, HashMapExt};
 #[cfg(feature = "role-consensus")]
@@ -28,7 +44,6 @@ use {
     DriverErr as SpiDriverErr, DriverResult as SpiDriverResult, DropReason, ProposalTicket,
     Slot as SpiSlot, ValueKey as SpiValueKey,
   },
-  hio_exec::{Either, select},
   hio_rpc::{
     CallCtx, MsgKind, RpcFrame, RpcResult, RpcStream, encode_msg, send_rpc_err, write_rpc_frame,
   },
@@ -298,8 +313,8 @@ pub(super) async fn race_cancel<T, F: Future<Output = T>>(
     req_abort.abort();
     return None;
   }
-  let mut exec_fut = core::pin::pin!(fut);
-  let mut cancel_fut = core::pin::pin!(cancel_rx.recv());
+  let mut exec_fut = pin!(fut);
+  let mut cancel_fut = pin!(cancel_rx.recv());
   match select(cancel_fut.as_mut(), exec_fut.as_mut()).await {
     Either::Right(val) => Some(val),
     Either::Left(_) => {
@@ -307,6 +322,37 @@ pub(super) async fn race_cancel<T, F: Future<Output = T>>(
       let _ = exec_fut.as_mut().await;
       None
     }
+  }
+}
+
+/// Sends one command carrying an `mpmc::One` reply channel and awaits its response while
+/// racing `stopped_rx`, returning `None` if stopped or either channel closes.
+#[cfg(any(
+  feature = "role-consensus",
+  feature = "role-kv",
+  feature = "role-sql",
+  feature = "role-s3",
+  feature = "role-compact",
+  feature = "role-cron",
+  feature = "role-worker",
+  feature = "dns",
+  feature = "mail_send"
+))]
+pub(in crate::server) async fn rpc_one_with_stop<Cmd: Send, R: Send>(
+  tx: &MAsyncTx<mpmc::Ring<Cmd>>,
+  stopped_rx: &MAsyncRx<mpmc::Null>,
+  make: impl FnOnce(MAsyncTx<mpmc::One<R>>) -> Cmd,
+) -> Option<R> {
+  let (reply_tx, reply_rx) = mpmc::one_async();
+  if !matches!(
+    select(stopped_rx.recv(), tx.send(make(reply_tx))).await,
+    Either::Right(Ok(()))
+  ) {
+    return None;
+  }
+  match select(stopped_rx.recv(), reply_rx.recv()).await {
+    Either::Right(Ok(res)) => Some(res),
+    Either::Left(_) | Either::Right(Err(_)) => None,
   }
 }
 
@@ -402,42 +448,22 @@ impl WitnessRelayMesh {
     &self,
     topo_payload: Vec<u8>,
   ) -> SpiDriverResult<ProposalTicket> {
-    let (reply_tx, reply_rx) = mpmc::one_async();
-    if !matches!(
-      select(
-        self.stopped_rx.recv(),
-        self.topo_req_tx.send((topo_payload, reply_tx))
-      )
-      .await,
-      Either::Right(Ok(()))
-    ) {
-      return Err(SpiDriverErr::Fenced);
-    }
-    match select(self.stopped_rx.recv(), reply_rx.recv()).await {
-      Either::Right(Ok(res)) => res,
-      Either::Left(_) | Either::Right(Err(_)) => Err(SpiDriverErr::Fenced),
-    }
+    rpc_one_with_stop(&self.topo_req_tx, &self.stopped_rx, |reply_tx| {
+      (topo_payload, reply_tx)
+    })
+    .await
+    .unwrap_or(Err(SpiDriverErr::Fenced))
   }
 
   /// Executes a lease operation against core 0's authoritative [`LeaseStateMachine`].
   #[cfg(feature = "role-consensus")]
   pub(in crate::server) async fn call_lease(&self, op: WitnessLeaseOp) -> LeaseRpcResp {
-    let (reply_tx, reply_rx) = mpmc::one_async();
     let (_cancel_tx, cancel_rx) = mpmc::null_async();
-    if !matches!(
-      select(
-        self.stopped_rx.recv(),
-        self.lease_req_tx.send((op, reply_tx, cancel_rx))
-      )
-      .await,
-      Either::Right(Ok(()))
-    ) {
-      return LeaseRpcResp::Err(WireLeaseErr::NoQuorum);
-    }
-    match select(self.stopped_rx.recv(), reply_rx.recv()).await {
-      Either::Right(Ok(resp)) => resp,
-      Either::Left(_) | Either::Right(Err(_)) => LeaseRpcResp::Err(WireLeaseErr::NoQuorum),
-    }
+    rpc_one_with_stop(&self.lease_req_tx, &self.stopped_rx, |reply_tx| {
+      (op, reply_tx, cancel_rx)
+    })
+    .await
+    .unwrap_or(LeaseRpcResp::Err(WireLeaseErr::NoQuorum))
   }
 }
 

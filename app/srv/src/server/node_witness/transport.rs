@@ -20,9 +20,11 @@ use {
 };
 
 #[cfg(not(feature = "quic-mtls"))]
-use super::super::node::{ephemeral_bind_for, plain_cfg, resolve_net_class};
+use super::super::node::{ephemeral_bind_for, plain_cfg};
 #[cfg(feature = "quic-mtls")]
 use super::super::peer_mtls::{DEFAULT_PEER_ALPN, PeerClientEndpoint, PeerTransportCfg};
+#[cfg(not(feature = "quic-mtls"))]
+use crate::config::ensure_plain_peer_mtls_disabled;
 use crate::error::{Error, Result};
 
 /// Rejects witness mTLS configuration or `NetClass::Public` addresses when `quic-mtls` is disabled.
@@ -33,19 +35,7 @@ pub(super) fn ensure_plain_witness_allowed(
   endpoint_sets: &[(u32, NodeEndpointSet)],
   endpoints: Option<&NodeEndpointSet>,
 ) -> Result<()> {
-  if peer_mtls.is_some() {
-    return Err(Error::Invalid(String::from(
-      "peer mTLS configuration (peer_ca_cert, peer_cert, peer_key) requires the `quic-mtls` feature",
-    )));
-  }
-  if listen_addrs
-    .iter()
-    .any(|&addr| resolve_net_class(addr, endpoints, 2) == SpiNetClass::Public)
-  {
-    return Err(Error::Invalid(String::from(
-      "NetClass::Public peer link requires the `quic-mtls` feature and peer mTLS credentials",
-    )));
-  }
+  ensure_plain_peer_mtls_disabled(listen_addrs, 2, peer_mtls, endpoints)?;
   if endpoint_sets
     .iter()
     .any(|(_, set)| set.iter().any(|ep| ep.net_class == SpiNetClass::Public))

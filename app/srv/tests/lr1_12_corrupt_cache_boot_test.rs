@@ -27,7 +27,7 @@ use anydb_srv::{
     node_kv::{
       CacheBudgetPlan, KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh, clamp_budget_for_dir,
     },
-    node_witness::boot_node_witness_with_relay,
+    node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
   },
 };
 use clap_args::clap::Command;
@@ -277,7 +277,19 @@ async fn boot_single_kv_node(
     .await
     .map_err(|err| format!("boot_node_obj: {err}"))?;
   handles.extend(obj_hs);
-  match boot_node_witness_with_relay(cfg, roles, 1, 0, Some(mesh.witness().clone()), stop).await {
+  match boot_node_witness_with_relay_and_cluster_identity(
+    cfg,
+    roles,
+    WitnessBootOpts {
+      node_id: 1,
+      core_idx: 0,
+      relay: Some(mesh.witness().clone()),
+      cluster_identity: None,
+    },
+    stop,
+  )
+  .await
+  {
     Ok(Some(wh)) => handles.push(wh),
     Ok(None) => {}
     Err(err) => {

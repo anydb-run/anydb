@@ -28,7 +28,7 @@ use anydb_srv::{
   server::{
     node::boot_node_obj,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
-    node_witness::boot_node_witness_with_relay,
+    node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
   },
 };
 use hio::{
@@ -225,10 +225,19 @@ fn gate2_multicore_lock_saturation_deadline_and_shutdown_zero_waiters() {
         let (obj_opt, mut hs) = boot_node_obj(&c, roles, ctx.core_idx, &stop)
           .await
           .map_err(|e| e.to_string())?;
-        if let Some(wh) =
-          boot_node_witness_with_relay(&c, roles, 1, ctx.core_idx, Some(m.witness().clone()), &stop)
-            .await
-            .map_err(|e| e.to_string())?
+        if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
+          &c,
+          roles,
+          WitnessBootOpts {
+            node_id: 1,
+            core_idx: ctx.core_idx,
+            relay: Some(m.witness().clone()),
+            cluster_identity: None,
+          },
+          &stop,
+        )
+        .await
+        .map_err(|e| e.to_string())?
         {
           hs.push(wh);
         }
@@ -409,10 +418,19 @@ fn gate2_multicore_48_unbounded_waiters_no_hol_blocking_or_deadline_hang() {
         let (obj_opt, mut hs) = boot_node_obj(&c, roles, ctx.core_idx, &stop)
           .await
           .map_err(|e| e.to_string())?;
-        if let Some(wh) =
-          boot_node_witness_with_relay(&c, roles, 1, ctx.core_idx, Some(m.witness().clone()), &stop)
-            .await
-            .map_err(|e| e.to_string())?
+        if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
+          &c,
+          roles,
+          WitnessBootOpts {
+            node_id: 1,
+            core_idx: ctx.core_idx,
+            relay: Some(m.witness().clone()),
+            cluster_identity: None,
+          },
+          &stop,
+        )
+        .await
+        .map_err(|e| e.to_string())?
         {
           hs.push(wh);
         }

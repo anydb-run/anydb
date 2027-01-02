@@ -25,7 +25,7 @@ use anydb_srv::{
     node_topo::{
       M_TOPO_REMOVE_GRANT_AT_EPOCH, M_TOPO_SHARD_OP, NodeShardCtrlCmd, SVC_TOPO, WireShardOpReq,
     },
-    node_witness::boot_node_witness_with_relay,
+    node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
   },
 };
 use hio::{Either, PlatDriver, current_net_core, select, spawn_local, time::sleep};
@@ -362,9 +362,19 @@ pub async fn boot_proxy_env(
   let rw = validate_node_roles(&cw, CompiledRoleMask::current(), &[])?;
   let mw = KvNodeMesh::new(1, 8);
   let mut handles = Vec::new();
-  let wh = boot_node_witness_with_relay(&cw, rw, 1, 0, Some(mw.witness().clone()), stop)
-    .await?
-    .ok_or("witness boot must return a listener handle")?;
+  let wh = boot_node_witness_with_relay_and_cluster_identity(
+    &cw,
+    rw,
+    WitnessBootOpts {
+      node_id: 1,
+      core_idx: 0,
+      relay: Some(mw.witness().clone()),
+      cluster_identity: None,
+    },
+    stop,
+  )
+  .await?
+  .ok_or("witness boot must return a listener handle")?;
   handles.push(wh);
   let (proxy_ep, proxy_addr) = bind_plain(dcid)?;
   let (up_ep, _) = bind_plain(dcid + 1)?;

@@ -237,13 +237,23 @@ impl DrainBatchState {
 #[derive(Debug, Default, Clone)]
 pub struct DrainBatchMachine {
   active: Option<DrainBatchState>,
+  change_seq: u64,
 }
 
 impl DrainBatchMachine {
   /// Creates an empty [`DrainBatchMachine`].
   #[must_use]
   pub fn new() -> Self {
-    Self { active: None }
+    Self {
+      active: None,
+      change_seq: 0,
+    }
+  }
+
+  /// Monotonically incremented sequence bumped on every state transition.
+  #[must_use]
+  pub fn change_seq(&self) -> u64 {
+    self.change_seq
   }
 
   /// Starts or idempotently repeats a coordinated stop batch after validating all members.
@@ -307,6 +317,7 @@ impl DrainBatchMachine {
           "cluster drain batch {} expired waiting for nodes [{missing}]",
           cur.batch_id
         ));
+        self.change_seq = self.change_seq.wrapping_add(1);
       }
     }
     for (&node_id, entry) in &member_map {
@@ -317,18 +328,22 @@ impl DrainBatchMachine {
           entry.incarnation, hwm, node_id
         )));
       }
-      if let Some((cur_inc, is_down)) = view_check(node_id) {
-        if is_down {
-          return Err(Error::Invalid(format!(
-            "cannot start cluster drain with down member {node_id}"
-          )));
-        }
-        if cur_inc != entry.incarnation {
-          return Err(Error::Invalid(format!(
-            "member {node_id} incarnation mismatch: expected {cur_inc}, got {}",
-            entry.incarnation
-          )));
-        }
+      let Some((cur_inc, is_down)) = view_check(node_id) else {
+        return Err(Error::Invalid(format!(
+          "unknown member {node_id} in cluster drain batch {}",
+          req.batch_id
+        )));
+      };
+      if is_down {
+        return Err(Error::Invalid(format!(
+          "cannot start cluster drain with down member {node_id}"
+        )));
+      }
+      if cur_inc != entry.incarnation {
+        return Err(Error::Invalid(format!(
+          "member {node_id} incarnation mismatch: expected {cur_inc}, got {}",
+          entry.incarnation
+        )));
       }
     }
     let state = DrainBatchState {
@@ -340,6 +355,7 @@ impl DrainBatchMachine {
     };
     let resp = state.to_resp();
     self.active = Some(state);
+    self.change_seq = self.change_seq.wrapping_add(1);
     Ok(resp)
   }
 
@@ -379,7 +395,9 @@ impl DrainBatchMachine {
         "member {} down or restarted (incarnation {cur_inc}) during cluster drain",
         req.node_id
       ));
-      return Ok(batch.to_resp());
+      let resp = batch.to_resp();
+      self.change_seq = self.change_seq.wrapping_add(1);
+      return Ok(resp);
     }
     if req.now_ms >= batch.deadline_ms {
       let missing = batch.pending_node_summary();
@@ -387,7 +405,9 @@ impl DrainBatchMachine {
         "cluster drain batch {} expired waiting for nodes [{missing}]",
         batch.batch_id
       ));
-      return Ok(batch.to_resp());
+      let resp = batch.to_resp();
+      self.change_seq = self.change_seq.wrapping_add(1);
+      return Ok(resp);
     }
     let Some(entry) = batch.member_map.get_mut(&req.node_id) else {
       return Ok(DrainBatchState::not_found());
@@ -405,7 +425,9 @@ impl DrainBatchMachine {
         )
       };
       batch.fail(detail);
-      return Ok(batch.to_resp());
+      let resp = batch.to_resp();
+      self.change_seq = self.change_seq.wrapping_add(1);
+      return Ok(resp);
     }
     entry.acked = true;
     entry.flushed_ok = true;
@@ -413,7 +435,9 @@ impl DrainBatchMachine {
     if batch.member_map.values().all(|e| e.acked && e.flushed_ok) {
       batch.phase = WireDrainBatchPhase::Released;
     }
-    Ok(batch.to_resp())
+    let resp = batch.to_resp();
+    self.change_seq = self.change_seq.wrapping_add(1);
+    Ok(resp)
   }
 
   /// Marks a pending batch as failed when its deadline elapses.
@@ -433,7 +457,9 @@ impl DrainBatchMachine {
       "cluster drain batch {} expired waiting for nodes [{missing}]",
       batch.batch_id
     ));
-    Some(batch.to_resp())
+    let resp = batch.to_resp();
+    self.change_seq = self.change_seq.wrapping_add(1);
+    Some(resp)
   }
 
   /// Fails any pending or released batch covering `node_id` when that member goes down
@@ -452,6 +478,7 @@ impl DrainBatchMachine {
     batch.fail_active(format!(
       "member {node_id} lost or restarted (incarnation {new_incarnation}) during cluster drain"
     ));
+    self.change_seq = self.change_seq.wrapping_add(1);
     true
   }
 
@@ -568,6 +595,7 @@ impl DrainBatchMachine {
         member_map,
       }
     });
+    self.change_seq = self.change_seq.wrapping_add(1);
   }
 
   fn matching(&self, batch_id: u64, node_id: u64) -> Option<&DrainBatchState> {
@@ -600,17 +628,6 @@ use {
   anydb_spi_type::NodeId,
   hio_sync::Notify,
 };
-
-#[cfg(feature = "role-consensus")]
-const DRAIN_SNAP_MAGIC: [u8; 8] = *b"ANYDRAIN";
-
-#[cfg(feature = "role-consensus")]
-#[derive(Clone, Default, icode::Encode, icode::Decode)]
-#[icode(default)]
-struct WireTopoSnapEnvelope {
-  blob: WireTopoSnapshotBlob,
-  drain: Option<WireDrainBatchSnapshot>,
-}
 
 #[cfg(feature = "role-consensus")]
 #[derive(Clone, icode::Encode, icode::Decode)]
@@ -699,17 +716,9 @@ pub(super) fn encode_witness_snapshot(state: &TopoState, drain: &DrainBatchMachi
     snap: snap.to_wire(),
     hwm_li,
     retired_li,
+    drain: drain.export_snapshot(),
   };
-  if let Some(drain_snap) = drain.export_snapshot() {
-    let mut out = DRAIN_SNAP_MAGIC.to_vec();
-    out.extend_from_slice(&icode::encode(&WireTopoSnapEnvelope {
-      blob,
-      drain: Some(drain_snap),
-    }));
-    out
-  } else {
-    icode::encode(&blob)
-  }
+  icode::encode(&blob)
 }
 
 #[cfg(feature = "role-consensus")]
@@ -722,15 +731,8 @@ pub(super) fn install_witness_snapshot(
   if bytes.is_empty() {
     return Err(Error::Invalid("empty witness topology snapshot".into()));
   }
-  let (blob, drain_snap) = if let Some(rest) = bytes.strip_prefix(&DRAIN_SNAP_MAGIC) {
-    let env = icode::decode::<WireTopoSnapEnvelope>(rest)
-      .map_err(|e| Error::Invalid(format!("decode witness topo drain snapshot: {e}")))?;
-    (env.blob, env.drain)
-  } else {
-    let blob = icode::decode::<WireTopoSnapshotBlob>(bytes)
-      .map_err(|e| Error::Invalid(format!("decode witness topo snapshot blob: {e}")))?;
-    (blob, None)
-  };
+  let blob = icode::decode::<WireTopoSnapshotBlob>(bytes)
+    .map_err(|e| Error::Invalid(format!("decode witness topo snapshot blob: {e}")))?;
   let snap = TopoSnapshot::from_wire(blob.snap)
     .map_err(|e| Error::Invalid(format!("decode witness topo snapshot: {e}")))?;
   state.install_witness_snapshot(
@@ -739,7 +741,7 @@ pub(super) fn install_witness_snapshot(
     blob.hwm_li.into_iter().map(|x| (x.node_id, x.hwm)),
     &blob.retired_li,
   )?;
-  drain.install_snapshot(drain_snap);
+  drain.install_snapshot(blob.drain);
   wake.notify_waiter_li();
   Ok(())
 }

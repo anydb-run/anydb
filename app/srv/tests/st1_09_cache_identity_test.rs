@@ -29,16 +29,36 @@ use anydb_spi_type::EngineId;
 use anydb_srv::{
   config::{self, DaemonCfg, FileCfg},
   error::{Error as SrvError, Result as SrvResult},
-  role::{CompiledRoleMask, NodeRole, NvmeDeviceCfg, validate_node_roles},
+  role::{CompiledRoleMask, NodeRole, NvmeDeviceCfg, ResolvedRoles, validate_node_roles},
   server::{
+    ListenerHandle,
     admin_uds::{AdminUdsChallenge, AdminUdsRequest, AdminUdsResponse},
     node::boot_node_obj,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh, clamp_budget_for_dir},
-    node_witness::boot_node_witness_with_relay,
+    node_witness::{
+      WitnessBootOpts, WitnessRelayMesh, boot_node_witness_with_relay_and_cluster_identity,
+    },
     obj_adapter::NodeObjStore,
     run_generic_topology_until_unpinned,
   },
 };
+
+async fn boot_witness(
+  cfg: &DaemonCfg,
+  roles: ResolvedRoles,
+  node_id: u32,
+  core_idx: usize,
+  relay: WitnessRelayMesh,
+  stop: &Shutdown,
+) -> Result<Option<ListenerHandle>, SrvError> {
+  let opts = WitnessBootOpts {
+    node_id,
+    core_idx,
+    relay: Some(relay),
+    cluster_identity: None,
+  };
+  boot_node_witness_with_relay_and_cluster_identity(cfg, roles, opts, stop).await
+}
 use clap_args::clap::Command;
 use hio::{Runtime, current_driver, current_net_core, rt::run_each_unpinned_with, spawn_local};
 use hio_cache::{DatasetIdentity, REGION_HDR_LEN, RecoverMode, RegionCfg};
@@ -318,16 +338,9 @@ fn st1_09_local_multicore_race_warm_hit_and_reused_dir_isolation() {
             .map_err(|e| e.to_string())?;
           hs.extend(obj_hs);
           let obj_keep = obj_opt.clone();
-          if let Some(wh) = boot_node_witness_with_relay(
-            &c,
-            roles1,
-            1,
-            ctx.core_idx,
-            Some(m.witness().clone()),
-            &stop,
-          )
-          .await
-          .map_err(|e| e.to_string())?
+          if let Some(wh) = boot_witness(&c, roles1, 1, ctx.core_idx, m.witness().clone(), &stop)
+            .await
+            .map_err(|e| e.to_string())?
           {
             hs.push(wh);
           }
@@ -439,10 +452,9 @@ fn st1_09_local_multicore_race_warm_hit_and_reused_dir_isolation() {
     let (obj2, mut hs2) = boot_node_obj(&cfg2, roles2, 0, &stop).await.expect("obj2");
     // Fresh node 2 already has authoritative shard format before reusing node 1's cache dir.
     seed_shard_format(obj2.as_ref().expect("obj2 store"), 2).await;
-    if let Some(wh) =
-      boot_node_witness_with_relay(&cfg2, roles2, 1, 0, Some(mesh2.witness().clone()), &stop)
-        .await
-        .expect("w2")
+    if let Some(wh) = boot_witness(&cfg2, roles2, 1, 0, mesh2.witness().clone(), &stop)
+      .await
+      .expect("w2")
     {
       hs2.push(wh);
     }
@@ -540,12 +552,12 @@ fn st1_09_ec_pool_multicore_and_multipeer_remote_share_canonical_identity() {
             .map_err(|e| e.to_string())?;
           hs.extend(obj_hs);
           let obj_for_check = obj_opt.clone().expect("pool or remote obj");
-          if let Some(wh) = boot_node_witness_with_relay(
+          if let Some(wh) = boot_witness(
             &c,
             roles_single,
             1,
             ctx.core_idx,
-            Some(m.witness().clone()),
+            m.witness().clone(),
             &stop,
           )
           .await
@@ -692,12 +704,11 @@ fn st1_09_ec_pool_multicore_and_multipeer_remote_share_canonical_identity() {
         .expect("rem obj");
       assert_eq!(rem_hs.len(), 1);
       all_hs.extend(rem_hs);
-      let mesh = preplanned_mesh(kv_cfg, 1, 2);
       let opts = NodeKvBootOpts {
         node_id,
         core_idx: 0,
         obj: rem_opt,
-        mesh: Some(mesh),
+        mesh: Some(preplanned_mesh(kv_cfg, 1, 2)),
       };
       let (kv_opt, kv_hs) = boot_node_kv_with_mesh(kv_cfg, roles_kv, opts, &stop)
         .await
@@ -715,12 +726,10 @@ fn st1_09_ec_pool_multicore_and_multipeer_remote_share_canonical_identity() {
   drop((tx0, tx1));
   h0.join().expect("join p0").expect("p0 clean");
   h1.join().expect("join p1").expect("p1 clean");
-
   let id_pool = read_region_dataset_id(&p0_dir.join("cache-core-0"));
-  let id_peer0 = read_region_dataset_id(&kv_a_dir.join("cache-core-0"));
-  let id_peer1 = read_region_dataset_id(&kv_b_dir.join("cache-core-0"));
-  assert_eq!(id_pool, id_peer0, "Pool and Peer0 Remote must match");
-  assert_eq!(id_pool, id_peer1, "Pool and Peer1 Remote must match");
+  for dir in [&kv_a_dir, &kv_b_dir] {
+    assert_eq!(id_pool, read_region_dataset_id(&dir.join("cache-core-0")));
+  }
 }
 
 #[test]
@@ -733,33 +742,28 @@ fn st1_09_remote_zero_vol_uuid_fails_closed() {
   cfg.node.shard_count = Some(1);
   cfg.node.peer_listen = Some(free_peer_block());
 
-  let rt = Runtime::new().expect("rt");
-  rt.block_on(Box::pin(async {
+  Runtime::new().expect("rt").block_on(Box::pin(async {
     let stop = Shutdown::new();
     let mesh = preplanned_mesh(&cfg, 1, 1);
-    let ep = PlainEndpoint::bind(
-      current_net_core(),
-      SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-      PlainCfg::new(DcidRoute::new(0, 1)).with_mode(PlainMode::Crc32c),
-    )
-    .expect("bind srv");
+    let bind_ep = |cid| {
+      PlainEndpoint::bind(
+        current_net_core(),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        PlainCfg::new(DcidRoute::new(0, cid)).with_mode(PlainMode::Crc32c),
+      )
+    };
+    let ep = bind_ep(1).expect("bind srv");
     let srv_addr = ep.local_addr().expect("srv addr");
     cfg.node.obj_peer_li = vec![srv_addr];
     let roles = validate_node_roles(&cfg, CompiledRoleMask::current(), &[]).expect("roles");
-    let witness_h =
-      boot_node_witness_with_relay(&cfg, roles, 5, 0, Some(mesh.witness().clone()), &stop)
-        .await
-        .expect("witness");
+    let witness_h = boot_witness(&cfg, roles, 5, 0, mesh.witness().clone(), &stop)
+      .await
+      .unwrap();
     let srv = ObjRpcServer::new(ep, MemObjStore::new());
     let srv_task = spawn_local(async move {
       let _ = srv.serve().await;
     });
-    let cli_ep = PlainEndpoint::bind(
-      current_net_core(),
-      SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-      PlainCfg::new(DcidRoute::new(0, 2)).with_mode(PlainMode::Crc32c),
-    )
-    .expect("bind cli");
+    let cli_ep = bind_ep(2).expect("bind cli");
     let conn = cli_ep.connect(srv_addr).await.expect("connect");
     let client = bulk_peer(RpcClient::new(conn), 0, Duration::from_secs(2));
     assert_eq!(client.query_cluster_identity().await.expect("rpc"), None);
@@ -774,10 +778,8 @@ fn st1_09_remote_zero_vol_uuid_fails_closed() {
       .await
       .err()
       .expect("zero vol_uuid remote store must fail closed");
-    assert!(
-      err.to_string().contains("cluster_identity") || err.to_string().contains("zero"),
-      "unexpected error: {err}"
-    );
+    let msg = err.to_string();
+    assert!(msg.contains("cluster_identity") || msg.contains("zero"));
     stop.trigger();
     srv_task.cancel();
     if let Some(wh) = witness_h {

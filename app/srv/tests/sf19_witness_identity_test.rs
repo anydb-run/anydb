@@ -30,7 +30,10 @@ use anydb_srv::{
   role::{CompiledRoleMask, NodeRole, ResolvedRoles, validate_node_roles},
   server::{
     ListenerHandle,
-    node_witness::{WitnessCtrlCmd, WitnessRelayMesh, WitnessStatus, boot_node_witness_with_relay},
+    node_witness::{
+      WitnessBootOpts, WitnessCtrlCmd, WitnessRelayMesh, WitnessStatus,
+      boot_node_witness_with_relay_and_cluster_identity,
+    },
   },
 };
 use clap_args::clap::{ArgMatches, Command};
@@ -196,7 +199,7 @@ impl RunningWitness {
   ) -> Result<Self, SrvError> {
     let stop = Shutdown::new();
     let relay = WitnessRelayMesh::new(1);
-    let handle = boot_node_witness_with_relay(cfg, roles, node_id, 0, Some(relay.clone()), &stop)
+    let handle = boot_witness(cfg, roles, node_id, Some(relay.clone()), &stop)
       .await?
       .expect("witness listener handle");
     Ok(Self {
@@ -350,6 +353,22 @@ async fn wait_committed_at_least(node: &RunningWitness, min_slot: u64) {
   panic!("witness did not reach committed slot {min_slot}");
 }
 
+async fn boot_witness(
+  cfg: &DaemonCfg,
+  roles: ResolvedRoles,
+  node_id: u32,
+  relay: Option<WitnessRelayMesh>,
+  stop: &Shutdown,
+) -> Result<Option<ListenerHandle>, SrvError> {
+  let opts = WitnessBootOpts {
+    node_id,
+    core_idx: 0,
+    relay,
+    cluster_identity: None,
+  };
+  boot_node_witness_with_relay_and_cluster_identity(cfg, roles, opts, stop).await
+}
+
 #[test]
 fn sf19_cluster_id_cli_file_dir_precedence_and_zero_rejection() {
   let dir = TempDir::new("cfg");
@@ -437,11 +456,8 @@ fn sf19_cluster_id_cli_file_dir_precedence_and_zero_rejection() {
       consensus: true,
       ..ResolvedRoles::default()
     };
-    let res = boot_node_witness_with_relay(&hand, roles, 1, 0, None, &stop).await;
-    assert!(
-      matches!(res, Err(SrvError::Invalid(ref msg)) if msg.contains("cluster_id")),
-      "missing cluster_id must reject witness boot"
-    );
+    let res = boot_witness(&hand, roles, 1, None, &stop).await;
+    assert!(matches!(res, Err(SrvError::Invalid(ref msg)) if msg.contains("cluster_id")));
     let zero_node = witness_cfg(
       dir.path(),
       Some(10),
@@ -450,7 +466,7 @@ fn sf19_cluster_id_cli_file_dir_precedence_and_zero_rejection() {
       Vec::new(),
       false,
     );
-    let zero_id_res = boot_node_witness_with_relay(&zero_node, roles, 0, 0, None, &stop).await;
+    let zero_id_res = boot_witness(&zero_node, roles, 0, None, &stop).await;
     assert!(matches!(zero_id_res, Err(SrvError::Invalid(_))));
   }));
   assert!(!dir.path().join("witness-node-1").exists());
@@ -459,30 +475,10 @@ fn sf19_cluster_id_cli_file_dir_precedence_and_zero_rejection() {
 
 #[test]
 fn sf19_isolated_groups_identical_member_ids_and_foreign_voter_learner_disk_swap_rejected() {
-  let (da1, da2, da3, da4) = (
-    TempDir::new("a1"),
-    TempDir::new("a2"),
-    TempDir::new("a3"),
-    TempDir::new("a4"),
-  );
-  let (db1, db2, db3, db4) = (
-    TempDir::new("b1"),
-    TempDir::new("b2"),
-    TempDir::new("b3"),
-    TempDir::new("b4"),
-  );
-  let (pa1, pa2, pa3, pa4) = (
-    free_peer_block(),
-    free_peer_block(),
-    free_peer_block(),
-    free_peer_block(),
-  );
-  let (pb1, pb2, pb3, pb4) = (
-    free_peer_block(),
-    free_peer_block(),
-    free_peer_block(),
-    free_peer_block(),
-  );
+  let [da1, da2, da3, da4] = ["a1", "a2", "a3", "a4"].map(TempDir::new);
+  let [db1, db2, db3, db4] = ["b1", "b2", "b3", "b4"].map(TempDir::new);
+  let [pa1, pa2, pa3, pa4] = [(); 4].map(|()| free_peer_block());
+  let [pb1, pb2, pb3, pb4] = [(); 4].map(|()| free_peer_block());
   let peers_a = vec![
     (1, witness_addr(pa1)),
     (2, witness_addr(pa2)),

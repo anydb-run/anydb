@@ -22,8 +22,9 @@ use anydb_srv::{
   error::Error as SrvError,
   role::{CompiledRoleMask, NodeRole, validate_node_roles},
   server::node_witness::{
-    WitnessCtrlCmd, WitnessRelayMesh, WitnessStatus, boot_node_witness_with_relay,
-    cluster_memento_node_id, cluster_spi_node_id, witness_listen_addrs, witness_peer_endpoint_sets,
+    WitnessBootOpts, WitnessCtrlCmd, WitnessRelayMesh, WitnessStatus,
+    boot_node_witness_with_relay_and_cluster_identity, cluster_memento_node_id,
+    cluster_spi_node_id, witness_listen_addrs, witness_peer_endpoint_sets,
   },
 };
 use clap_args::clap::{ArgMatches, Command};
@@ -184,15 +185,35 @@ fn gv1_12_node_witness_ctrl_lease_and_clean_shutdown() {
   Runtime::new().expect("rt ctrl").block_on(Box::pin(async {
     let stop = Shutdown::new();
     let relay = WitnessRelayMesh::new(1);
-    let handle = boot_node_witness_with_relay(&cfg, roles, 1, 0, Some(relay.clone()), &stop)
-      .await
-      .expect("boot witness")
-      .expect("listener handle");
+    let handle = boot_node_witness_with_relay_and_cluster_identity(
+      &cfg,
+      roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 0,
+        relay: Some(relay.clone()),
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await
+    .expect("boot witness")
+    .expect("listener handle");
 
     // Non-zero core index must return Ok(None) without spawning duplicate witness.
-    let secondary = boot_node_witness_with_relay(&cfg, roles, 1, 1, None, &stop)
-      .await
-      .expect("core 1 noop");
+    let secondary = boot_node_witness_with_relay_and_cluster_identity(
+      &cfg,
+      roles,
+      WitnessBootOpts {
+        node_id: 1,
+        core_idx: 1,
+        relay: None,
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await
+    .expect("core 1 noop");
     assert!(secondary.is_none());
 
     let (st_tx, st_rx) = mpmc::one_async();

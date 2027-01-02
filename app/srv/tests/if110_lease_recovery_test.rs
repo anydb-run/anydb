@@ -31,7 +31,7 @@ mod shared {
     kv_adapter::NodeKvBackend,
     node::boot_node_obj,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
-    node_witness::boot_node_witness_with_relay,
+    node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
     obj_adapter::NodeObjStore,
   };
   use anydb_srv::{
@@ -66,12 +66,15 @@ mod shared {
         .block_on(Box::pin(boot_node_obj(cfg, roles, 0, &stop)))
         .expect("obj");
       let witness = rt
-        .block_on(Box::pin(boot_node_witness_with_relay(
+        .block_on(Box::pin(boot_node_witness_with_relay_and_cluster_identity(
           cfg,
           roles,
-          1,
-          0,
-          Some(mesh.witness().clone()),
+          WitnessBootOpts {
+            node_id: 1,
+            core_idx: 0,
+            relay: Some(mesh.witness().clone()),
+            cluster_identity: None,
+          },
           &stop,
         )))
         .expect("witness");

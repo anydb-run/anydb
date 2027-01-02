@@ -14,7 +14,7 @@ use anydb_srv::{
     node::boot_node_obj,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
     node_topo::NodeShardCtrlCmd,
-    node_witness::boot_node_witness_with_relay,
+    node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
   },
 };
 use hio::{Either, current_net_core, rt::run_each_unpinned_with, select, spawn_local, time::sleep};
@@ -65,7 +65,7 @@ fn if148_if88_multicore_lock_release_fast_lane_and_local_fast_path() {
           .await
           .map_err(|e| e.to_string())?;
         if let Some(wh) =
-          boot_node_witness_with_relay(&c, roles, 1, ctx.core_idx, Some(m.witness().clone()), &stop)
+          boot_node_witness_with_relay_and_cluster_identity(&c, roles, WitnessBootOpts { node_id: 1, core_idx: ctx.core_idx, relay: Some(m.witness().clone()), cluster_identity: None }, &stop)
             .await
             .map_err(|e| e.to_string())?
         {
@@ -332,12 +332,15 @@ fn if145_concurrent_acquire_coalesces_same_shard_and_runs_multi_shard_in_paralle
         let (obj_opt, mut hs) = boot_node_obj(&cfg, roles, core_idx, &stop)
           .await
           .expect("obj");
-        if let Some(wh) = boot_node_witness_with_relay(
+        if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
           &cfg,
           roles,
-          1,
-          core_idx,
-          Some(mesh.witness().clone()),
+          WitnessBootOpts {
+            node_id: 1,
+            core_idx,
+            relay: Some(mesh.witness().clone()),
+            cluster_identity: None,
+          },
           &stop,
         )
         .await

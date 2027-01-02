@@ -26,7 +26,7 @@ use anydb_srv::{
   server::{
     ListenerHandle,
     kv_adapter::{NodeKvBackend, NodeKvTxn},
-    node::{boot_node_obj, boot_node_witness_with_relay},
+    node::{WitnessBootOpts, boot_node_obj, boot_node_witness_with_relay_and_cluster_identity},
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv_with_mesh},
     node_topo::NodeShardCtrlCmd,
     obj_adapter::NodeObjStore,
@@ -454,12 +454,15 @@ pub async fn boot_kv_node(
   let (obj, mut handle_li) = box_fut(boot_node_obj(cfg, roles, 0, &stop))
     .await
     .expect("obj");
-  let witness = box_fut(boot_node_witness_with_relay(
+  let witness = box_fut(boot_node_witness_with_relay_and_cluster_identity(
     cfg,
     roles,
-    1,
-    0,
-    Some(mesh.witness().clone()),
+    WitnessBootOpts {
+      node_id: 1,
+      core_idx: 0,
+      relay: Some(mesh.witness().clone()),
+      cluster_identity: None,
+    },
     &stop,
   ))
   .await

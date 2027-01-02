@@ -21,7 +21,7 @@ use anydb_srv::{
   server::{
     node::boot_node_obj,
     node_kv::{KvNodeMesh, NodeKvBootOpts, boot_node_kv, boot_node_kv_with_mesh},
-    node_witness::boot_node_witness_with_relay,
+    node_witness::{WitnessBootOpts, boot_node_witness_with_relay_and_cluster_identity},
     run_generic_topology_until_unpinned,
   },
 };
@@ -317,9 +317,18 @@ fn sy1_42_cron_nt_lease_ttl_ms_and_heartbeat_ms_affect_runtime() -> TestResult {
       let _ = mesh.plan_cache_budget_for_dir(dir);
     }
     let (obj_opt, mut hs) = boot_node_obj(&l_cfg, l_roles, 0, &stop).await?;
-    if let Some(wh) =
-      boot_node_witness_with_relay(&l_cfg, l_roles, 51, 0, Some(mesh.witness().clone()), &stop)
-        .await?
+    if let Some(wh) = boot_node_witness_with_relay_and_cluster_identity(
+      &l_cfg,
+      l_roles,
+      WitnessBootOpts {
+        node_id: 51,
+        core_idx: 0,
+        relay: Some(mesh.witness().clone()),
+        cluster_identity: None,
+      },
+      &stop,
+    )
+    .await?
     {
       hs.push(wh);
     }
@@ -565,9 +574,19 @@ fn startup_renews_first_grant_while_next_shard_is_held() -> TestResult {
     }
     let (obj, mut handles) = boot_node_obj(&cfg, roles, 0, &stop).await?;
     handles.push(
-      boot_node_witness_with_relay(&cfg, roles, 51, 0, Some(mesh.witness().clone()), &stop)
-        .await?
-        .ok_or("missing local witness")?,
+      boot_node_witness_with_relay_and_cluster_identity(
+        &cfg,
+        roles,
+        WitnessBootOpts {
+          node_id: 51,
+          core_idx: 0,
+          relay: Some(mesh.witness().clone()),
+          cluster_identity: None,
+        },
+        &stop,
+      )
+      .await?
+      .ok_or("missing local witness")?,
     );
     let endpoint = PlainEndpoint::bind(
       current_net_core(),
