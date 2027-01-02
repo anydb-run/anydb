@@ -9,11 +9,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
+name = "anydb_alg_base"
+version = "0.1.0"
+dependencies = [
+ "fearless_simd",
+]
+
+[[package]]
 name = "anydb_cluster_consensus"
 version = "0.1.0"
 dependencies = [
  "anydb_spi_cluster",
  "anydb_spi_type",
+ "anyframe",
  "bounded_dedup",
  "crc32c_simd",
  "hio",
@@ -288,6 +296,7 @@ name = "anydb_spi_type"
 version = "0.1.0"
 dependencies = [
  "anydb_hash",
+ "crc32c_simd",
  "hio_trait",
  "hlc_clock",
  "thiserror",
@@ -304,6 +313,14 @@ dependencies = [
  "hlc_clock",
  "icode",
  "thiserror",
+]
+
+[[package]]
+name = "anyframe"
+version = "0.1.0"
+dependencies = [
+ "crc32c_simd",
+ "zerocopy",
 ]
 
 [[package]]
@@ -330,6 +347,9 @@ version = "0.1.0"
 [[package]]
 name = "byte_varint"
 version = "0.1.0"
+dependencies = [
+ "anydb_alg_base",
+]
 
 [[package]]
 name = "cfg-if"
@@ -344,6 +364,9 @@ version = "0.1.0"
 [[package]]
 name = "crc32c_simd"
 version = "0.1.0"
+dependencies = [
+ "anydb_alg_base",
+]
 
 [[package]]
 name = "cron_tick"
@@ -402,10 +425,8 @@ dependencies = [
  "hio_exec",
  "hio_fs",
  "hio_linux",
- "hio_linux_sys",
  "hio_mac",
  "hio_req",
- "hio_slab",
  "hio_trait",
  "hio_win",
 ]
@@ -742,6 +763,7 @@ name = "hio_win"
 version = "0.2.2"
 dependencies = [
  "hio_buf",
+ "hio_fsblock",
  "hio_queue",
  "hio_slab",
  "hio_trait",
@@ -863,7 +885,7 @@ dependencies = [
 name = "quepaxa_io"
 version = "0.2.1"
 dependencies = [
- "crc32c_simd",
+ "anydb_alg_base",
  "crypto_base",
  "ihash",
  "memento_hash",

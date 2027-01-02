@@ -19,6 +19,7 @@ use anydb_spi_rel::{
 use anydb_spi_type::{
   ArrayRef, Datum, DecimalRef, IndexId, InetAddr, KeyspaceCodec, KeyspaceId, SqlInterval, TableId,
 };
+use ordkey::BytesFrame;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -447,7 +448,7 @@ fn gv7_04_and_gv7_05_float_temporal_vector_and_base100_numeric_keys() -> TestRes
   let mut small_vec = Vec::new();
   try_encode_spi_key_col(&[Datum::Vector(&[1.0_f32, -0.0_f32])], &mut small_vec)?;
   assert_eq!(small_vec[0], KeyTag::Vector as u8);
-  let frame = ordkey::BytesFrame::parse(&small_vec[1..]).expect("single ordkey frame");
+  let frame = BytesFrame::parse(&small_vec[1..]).expect("single ordkey frame");
   assert_eq!(frame.consumed(), small_vec.len() - 1);
   assert_eq!(frame.decoded_len(), 8);
 

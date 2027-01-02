@@ -2,6 +2,7 @@
 
 use anydb_base::{Datum, OwnedDatum, SqlArrayBuilder, parse_array_text};
 use anydb_spi_type::SqlType;
+use itoa::Buffer;
 
 use super::{super::super::EvalCtx, cast_value_mod, type_name};
 use crate::{
@@ -76,7 +77,7 @@ fn normalize_catalog_vector_text<'a>(
     return Ok(Datum::Text(""));
   }
   let mut out = String::new();
-  let mut buf = itoa::Buffer::new();
+  let mut buf = Buffer::new();
   for (index, item) in item_li.iter().enumerate() {
     if index != 0 {
       out.push(' ');

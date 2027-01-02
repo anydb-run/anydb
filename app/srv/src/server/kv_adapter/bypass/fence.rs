@@ -7,7 +7,7 @@ use anydb_spi_kv::{KvErr, KvResult, ShardFence};
 use anydb_spi_type::{Epoch, NodeId, ShardId};
 
 use super::local_dispatch;
-use crate::server::{kv_remote::RemoteKvStore, node_kv_dispatch::NodeCoreKvDispatch};
+use crate::server::{kv_adapter, kv_remote::RemoteKvStore, node_kv_dispatch::NodeCoreKvDispatch};
 
 pub(super) const fn is_route_stale_shard_err(err: &ShardErr) -> bool {
   matches!(
@@ -142,7 +142,7 @@ fn check_local_primary_lease(
 }
 
 /// Validates a same-core local primary shard fence before returning it to callers.
-pub(in crate::server::kv_adapter) fn check_local_shard_fence(
+pub(in kv_adapter) fn check_local_shard_fence(
   store: &RemoteKvStore,
   key: &[u8],
 ) -> KvResult<Option<ShardFence>> {
@@ -177,7 +177,7 @@ pub(in crate::server::kv_adapter) fn check_local_shard_fence(
 }
 
 /// Pre-write check validating locally held shard leases before committing writes.
-pub(in crate::server::kv_adapter) fn check_local_fences(
+pub(in kv_adapter) fn check_local_fences(
   store: &RemoteKvStore,
   fence_li: &[ShardFence],
 ) -> KvResult<()> {

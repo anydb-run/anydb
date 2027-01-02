@@ -13,8 +13,8 @@ use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactScheduler, CompactionManifestFence, SstId,
 };
 use anydb_spi_obj::{
-  DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond,
-  RangeSpec,
+  DeleteCond, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
+  PutCond, RangeSpec,
 };
 use anydb_spi_type::{Epoch, ShardId};
 use hio_exec::Executor;
@@ -310,7 +310,7 @@ fn gv5_74_reclaim_and_claim_retries_cas_conflict_and_exhausts_cleanly() {
         let left = self.put_conflicts_left.get();
         if left > 0 && key.as_str().ends_with("head.acmp") {
           self.put_conflicts_left.set(left - 1);
-          return Err(anydb_spi_obj::ObjErr::VersionConflict {
+          return Err(ObjErr::VersionConflict {
             expected: 1,
             actual: 2,
           });

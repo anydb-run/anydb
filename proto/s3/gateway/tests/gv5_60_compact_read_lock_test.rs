@@ -19,7 +19,7 @@ use anydb_spi_kv::{
   CdcCursor, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn,
   LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
-use anydb_spi_type::{DeadlineMs, Epoch, HlcTs};
+use anydb_spi_type::{DeadlineMs, EngineMask, Epoch, HlcTs};
 use common::{send_signed, setup_tenant_owner};
 use hio::{spawn_local, time::timeout};
 use pack_store::PackMemObjStore;
@@ -253,9 +253,7 @@ async fn gv5_60_multibatch_compact_uses_shared_read_locks_without_rewriting_blob
 -> Result<(), Box<dyn Error>> {
   let raw_kv = MemKvStore::new();
   let plane = anydb_tenant::TenantPlane::new(raw_kv.clone())?;
-  plane
-    .bootstrap_root(anydb_spi_type::EngineMask::ALL)
-    .await?;
+  plane.bootstrap_root(EngineMask::ALL).await?;
   let (_tid, _sess, ak, sk) = setup_tenant_owner(&plane, "gv560", "gv560", b"secret-gv560").await;
 
   let kv = MeterKv::new(raw_kv.clone());

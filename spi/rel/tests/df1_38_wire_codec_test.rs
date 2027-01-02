@@ -7,8 +7,8 @@ use anydb_spi_rel::{
   KeyTag, RelErr, SpiRowCodec, encode_spi_row, project_spi_row, try_encode_spi_key_col,
 };
 use anydb_spi_type::{
-  BitRef, ColId, ColSchema, Datum, OwnedDatum, RowCodec, RowRef, RowScratch, SqlType, TsQueryRef,
-  TsVectorRef, TypeErr, encode_bit_wire,
+  BitRef, ColId, ColSchema, Datum, Hash16, Hash32, OwnedDatum, RowCodec, RowRef, RowScratch,
+  SqlType, TsQueryRef, TsVectorRef, TypeErr, encode_bit_wire,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -254,34 +254,28 @@ fn df1_38_key_ord_tags_mac_and_bitcmp_isomorphism() -> TestResult {
   ));
 
   // Hash16 and Hash32 project cleanly through project_spi_row.
-  let h16 = anydb_spi_type::Hash16::new([0x12; 16]);
-  let h32 = anydb_spi_type::Hash32::new([0x34; 32]);
+  let h16 = Hash16::new([0x12; 16]);
+  let h32 = Hash32::new([0x34; 32]);
   let hash_row = encode_spi_row(&[
-    (ColId::new(1), anydb_spi_type::OwnedDatum::Hash16(h16)),
-    (
-      ColId::new(2),
-      anydb_spi_type::OwnedDatum::Hash32(Box::new(h32)),
-    ),
-    (ColId::new(3), anydb_spi_type::OwnedDatum::Bool(true)),
+    (ColId::new(1), OwnedDatum::Hash16(h16)),
+    (ColId::new(2), OwnedDatum::Hash32(Box::new(h32))),
+    (ColId::new(3), OwnedDatum::Bool(true)),
   ])?;
   let proj_hash = project_spi_row(&hash_row, &[ColId::new(1), ColId::new(2)])?;
   assert_eq!(
     anydb_spi_rel::decode_spi_row(&proj_hash)?,
     vec![
-      (ColId::new(1), anydb_spi_type::OwnedDatum::Hash16(h16)),
-      (
-        ColId::new(2),
-        anydb_spi_type::OwnedDatum::Hash32(Box::new(h32))
-      ),
+      (ColId::new(1), OwnedDatum::Hash16(h16)),
+      (ColId::new(2), OwnedDatum::Hash32(Box::new(h32))),
     ]
   );
 
   // Non-canonical bool byte (2) must be rejected by both decode and project.
-  let bool_row = encode_spi_row(&[(ColId::new(1), anydb_spi_type::OwnedDatum::Bool(true))])?;
+  let bool_row = encode_spi_row(&[(ColId::new(1), OwnedDatum::Bool(true))])?;
   let mut bad_bool = bool_row;
   let body_end = bad_bool.len() - anydb_spi_rel::ROW_CHECKSUM_TRAILER_LEN;
   bad_bool[body_end - 1] = 2;
-  let mut scratch = anydb_spi_type::RowScratch::new();
+  let mut scratch = RowScratch::new();
   assert!(
     SpiRowCodec
       .decode_row(&[], &bad_bool, &[], &mut scratch)
@@ -292,16 +286,16 @@ fn df1_38_key_ord_tags_mac_and_bitcmp_isomorphism() -> TestResult {
   // Sparse col_id == 0, duplicate col_id, and decreasing col_id must all be rejected.
   let bad_sparse_cases = [
     vec![
-      (ColId::new(0), anydb_spi_type::OwnedDatum::Uint4(1)),
-      (ColId::new(2), anydb_spi_type::OwnedDatum::Uint4(2)),
+      (ColId::new(0), OwnedDatum::Uint4(1)),
+      (ColId::new(2), OwnedDatum::Uint4(2)),
     ],
     vec![
-      (ColId::new(2), anydb_spi_type::OwnedDatum::Uint4(1)),
-      (ColId::new(2), anydb_spi_type::OwnedDatum::Uint4(2)),
+      (ColId::new(2), OwnedDatum::Uint4(1)),
+      (ColId::new(2), OwnedDatum::Uint4(2)),
     ],
     vec![
-      (ColId::new(3), anydb_spi_type::OwnedDatum::Uint4(1)),
-      (ColId::new(1), anydb_spi_type::OwnedDatum::Uint4(2)),
+      (ColId::new(3), OwnedDatum::Uint4(1)),
+      (ColId::new(1), OwnedDatum::Uint4(2)),
     ],
   ];
   for cols in bad_sparse_cases {

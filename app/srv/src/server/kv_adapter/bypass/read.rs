@@ -16,7 +16,10 @@ use super::{
   SNAPSHOT_BLOCK_WAIT, ValidationMode, admit_unregistered_local, check_deadline_live, fence_ts,
   finish_attempt, is_intent_key_for, local_dispatch, split_mvcc_key, validate_guard_for_mode,
 };
-use crate::server::kv_remote::{LATEST, RemoteKvStore};
+use crate::server::{
+  kv_adapter,
+  kv_remote::{LATEST, RemoteKvStore},
+};
 
 async fn snapshot_seq_wait(
   engine: &LocalEngine,
@@ -394,7 +397,7 @@ fn fill_slots(
 }
 
 /// Zero-copy same-core direct bypass for unpinned latest point reads (`get` / `get_versioned(None)`).
-pub(in crate::server::kv_adapter) async fn direct_get_latest(
+pub(in kv_adapter) async fn direct_get_latest(
   store: &RemoteKvStore,
   key: &[u8],
   deadline: Option<DeadlineMs>,
@@ -443,7 +446,7 @@ pub(super) struct ShardKeyGroup<'a> {
 pub(super) type ShardGroupMap<'a> = BTreeMap<(NodeId, ShardId), ShardKeyGroup<'a>>;
 
 /// Zero-copy same-core direct bypass for unpinned single-shard or multi-shard batch reads.
-pub(in crate::server::kv_adapter) async fn direct_batch_get_unpinned(
+pub(in kv_adapter) async fn direct_batch_get_unpinned(
   store: &RemoteKvStore,
   key_li: &[&[u8]],
   explicit_ts: Option<HlcTs>,
@@ -593,7 +596,7 @@ pub(in crate::server::kv_adapter) async fn direct_batch_get_unpinned(
 }
 
 /// Zero-copy same-core direct bypass for single-shard unpinned latest `batch_get(..., None)`.
-pub(in crate::server::kv_adapter) async fn direct_batch_get_latest_single_shard(
+pub(in kv_adapter) async fn direct_batch_get_latest_single_shard(
   store: &RemoteKvStore,
   key_li: &[&[u8]],
   deadline: Option<DeadlineMs>,

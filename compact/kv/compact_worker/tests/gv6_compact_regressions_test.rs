@@ -17,7 +17,9 @@ use anydb_kv_format::{
   shard_manifest_key,
 };
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_compact::{CompactProgress, CompactScheduler, CompactionManifestFence, SstId};
+use anydb_spi_compact::{
+  CompactErr, CompactProgress, CompactScheduler, CompactionManifestFence, SstId,
+};
 use anydb_spi_obj::{
   DeleteCond, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore,
   PutCond, RangeSpec, StreamGetReq, StreamPutInit, UnsupportedPinned,
@@ -610,7 +612,7 @@ fn gv6_55_gc_pending_single_pass_bound_and_roundtrip() -> TestResult {
     let mut bad_tracker = ScopeGcTracker::default();
     assert!(matches!(
       gc.sweep_scope_if_manifest(700, 500, &mut bad_tracker).await,
-      Err(anydb_spi_compact::CompactErr::CorruptFormat)
+      Err(CompactErr::CorruptFormat)
     ));
 
     let mut trailing = pending_bytes;
@@ -620,7 +622,7 @@ fn gv6_55_gc_pending_single_pass_bound_and_roundtrip() -> TestResult {
       .await?;
     assert!(matches!(
       gc.sweep_scope_if_manifest(700, 500, &mut bad_tracker).await,
-      Err(anydb_spi_compact::CompactErr::CorruptFormat)
+      Err(CompactErr::CorruptFormat)
     ));
     Ok(())
   }))

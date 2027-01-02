@@ -12,6 +12,7 @@ use anyframe::{
   decode_prefix,
 };
 use crc32c_simd::crc32c;
+use icode::Buffer;
 use quepaxa_io::PersistRecord;
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
@@ -33,7 +34,7 @@ pub(crate) use self::{
 use crate::error::{DriverErr, DriverResult};
 
 thread_local! {
-  static WAL_CODEC_BUF: RefCell<icode::Buffer> = RefCell::new(icode::Buffer::new());
+  static WAL_CODEC_BUF: RefCell<Buffer> = RefCell::new(Buffer::new());
 }
 
 /// Magic prefix identifying a witness durable log frame.
@@ -168,7 +169,7 @@ fn encode_wire_slice(
       let payload = buf.encode(slice);
       finish(payload)
     } else {
-      let mut local_buf = icode::Buffer::new();
+      let mut local_buf = Buffer::new();
       let payload = local_buf.encode(slice);
       finish(payload)
     }

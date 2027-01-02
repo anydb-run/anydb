@@ -25,6 +25,7 @@ use super::{
   spawn_reserve_prefetch,
 };
 use crate::server::{
+  kv_adapter,
   kv_remote::{LATEST, ReaderLeaseSlot, RemoteKvStore, RemoteKvTxn},
   node_kv_dispatch::NodeCoreKvDispatch,
 };
@@ -301,7 +302,7 @@ fn admit_registered_on_core(
 }
 
 /// Zero-copy same-core direct bypass for leased point reads (`get_versioned(Some(ts))` and `KvTxn::get`).
-pub(in crate::server::kv_adapter) async fn direct_leased_get_versioned(
+pub(in kv_adapter) async fn direct_leased_get_versioned(
   store: &RemoteKvStore,
   slot: &ReaderLeaseSlot,
   key: &[u8],
@@ -370,7 +371,7 @@ pub(in crate::server::kv_adapter) async fn direct_leased_get_versioned(
 }
 
 /// Zero-copy same-core direct bypass for leased transaction `batch_get`.
-pub(in crate::server::kv_adapter) async fn direct_txn_batch_get(
+pub(in kv_adapter) async fn direct_txn_batch_get(
   txn: &RemoteKvTxn,
   key_li: &[&[u8]],
   deadline: Option<DeadlineMs>,
@@ -386,7 +387,7 @@ pub(in crate::server::kv_adapter) async fn direct_txn_batch_get(
 }
 
 /// Zero-copy same-core direct bypass for leased one-shot `batch_get`.
-pub(in crate::server::kv_adapter) async fn direct_leased_batch_get(
+pub(in kv_adapter) async fn direct_leased_batch_get(
   store: &RemoteKvStore,
   slot: &ReaderLeaseSlot,
   key_li: &[&[u8]],
@@ -619,7 +620,7 @@ impl Drop for LocalReleaseGuard<'_> {
 ///
 /// Entries remain in `snapshot.active_map` until their `.await` completes so cancellation
 /// preserves unreleased leases for fallback/background cleanup.
-pub(in crate::server::kv_adapter) async fn release_local_reader_leases(
+pub(in kv_adapter) async fn release_local_reader_leases(
   store: &RemoteKvStore,
   slot: &ReaderLeaseSlot,
 ) -> Option<KvErr> {

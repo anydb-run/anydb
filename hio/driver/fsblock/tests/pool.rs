@@ -20,7 +20,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use hio_fsblock::{FsBlockHost, FsOp, FsPool, op::file_open};
+use hio_fsblock::{FsBlockHost, FsOp, FsOutcome, FsPool, op::file_open};
 use hio_trait::{AuxDrain, IoResult, OpenOpt, PathView, RemoteWake};
 
 /// Wake handle that records a request instead of driving an event loop.
@@ -536,10 +536,10 @@ fn failed_worker_wake_rolls_back_so_next_completion_retries() {
   }
   assert!(matches!(
     first.as_mut().poll(&mut cx),
-    Poll::Ready((hio_fsblock::FsOutcome::Ok(1), ()))
+    Poll::Ready((FsOutcome::Ok(1), ()))
   ));
   assert!(matches!(
     second.as_mut().poll(&mut cx),
-    Poll::Ready((hio_fsblock::FsOutcome::Ok(2), ()))
+    Poll::Ready((FsOutcome::Ok(2), ()))
   ));
 }

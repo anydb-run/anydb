@@ -5,6 +5,7 @@ use hio_cert::{
   validate_cert_key_pair, validate_cert_validity, validate_pem_bundle_syntax,
 };
 use hio_cert_trait::{CertChain, PrivateKey};
+use hio_exec::CoreContext;
 
 use super::*;
 
@@ -419,7 +420,7 @@ fn dynamic_cache_mixed_off_and_on_executor_does_not_jump_epoch() -> TestResult {
 
   // Reading inside an executor (~1.7T ms wall clock) must not subtract `0`
   // from wall time and falsely expire a certificate inserted off-executor.
-  let ctx = hio_exec::CoreContext::new();
+  let ctx = CoreContext::new();
   {
     let _enter = ctx.enter();
     hio_exec::set_wall_clock_us(1_700_000_000_000_000);
