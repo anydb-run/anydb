@@ -558,6 +558,7 @@ fn routes_outbox_infra_and_system_table_projection() {
     let blob = ObjBlobRef {
       bucket_resource_id: 1,
       coord: anydb_mail_core::MailBlobCoord::Raw {
+        tenant_id: tenant_id.get(),
         account_id: account.account_id,
         message_id: 1,
       },

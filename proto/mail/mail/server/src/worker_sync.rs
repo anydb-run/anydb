@@ -354,7 +354,10 @@ where
       .await?;
     let raw_blob_ref = coord_blob_ref(
       bucket_resource_id,
-      MailBlobCoord::Forward { outbox_id },
+      MailBlobCoord::Forward {
+        tenant_id: req.route.tenant_id.get(),
+        outbox_id,
+      },
       &signed_raw,
       placement_for_size(signed_raw.len()),
     );

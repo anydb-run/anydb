@@ -617,7 +617,10 @@ pub async fn queue_forward_verify_email<S: KvStore + Clone, O: ObjStore>(
     .await?;
   let raw_blob_ref = coord_blob_ref(
     req.bucket_resource_id,
-    MailBlobCoord::Forward { outbox_id },
+    MailBlobCoord::Forward {
+      tenant_id: req.tenant_id.get(),
+      outbox_id,
+    },
     &signed_raw,
     placement_for_size(signed_raw.len()),
   );

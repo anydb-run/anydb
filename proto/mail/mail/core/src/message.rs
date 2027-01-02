@@ -115,6 +115,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       let raw_blob_ref = coord_blob_ref(
         input.bucket_resource_id,
         MailBlobCoord::Raw {
+          tenant_id: tenant_id.get(),
           account_id,
           message_id,
         },
@@ -136,6 +137,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         let b_ref = coord_blob_ref(
           input.bucket_resource_id,
           MailBlobCoord::Part {
+            tenant_id: tenant_id.get(),
             account_id,
             message_id,
             part_idx,
@@ -423,6 +425,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       let raw_blob_ref = coord_blob_ref(
         req.bucket_resource_id,
         MailBlobCoord::Raw {
+          tenant_id: tenant_id.get(),
           account_id,
           message_id,
         },

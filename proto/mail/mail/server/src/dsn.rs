@@ -357,7 +357,10 @@ pub async fn process_outbox_failure<S: KvStore + Clone, O: ObjStore>(
     .await?;
   let canon_blob_ref = coord_blob_ref(
     req.bucket_resource_id,
-    MailBlobCoord::Forward { outbox_id },
+    MailBlobCoord::Forward {
+      tenant_id: req.tenant_id.get(),
+      outbox_id,
+    },
     &dsn_raw,
     placement_for_size(dsn_raw.len()),
   );

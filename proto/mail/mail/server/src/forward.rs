@@ -242,7 +242,10 @@ where
     .await?;
   let canon_blob_ref = coord_blob_ref(
     req.bucket_resource_id,
-    MailBlobCoord::Forward { outbox_id },
+    MailBlobCoord::Forward {
+      tenant_id: req.tenant_id.get(),
+      outbox_id,
+    },
     payload_bytes,
     placement_for_size(payload_bytes.len()),
   );
@@ -462,7 +465,10 @@ where
     .await?;
   let raw_blob_ref = coord_blob_ref(
     req.bucket_resource_id,
-    MailBlobCoord::Worker { message_id },
+    MailBlobCoord::Worker {
+      tenant_id: req.tenant_id.get(),
+      message_id,
+    },
     req.raw_eml,
     placement_for_size(req.raw_eml.len()),
   );

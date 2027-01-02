@@ -501,7 +501,12 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
           _ => raw_object_key(tenant_id.get(), entry.account_id, entry.message_id),
         };
         let still_referenced = ref_set.as_ref().is_some_and(|refs| {
-          refs.contains_entry(entry.body_kind, entry.account_id, entry.message_id)
+          refs.contains_entry(
+            tenant_id,
+            entry.body_kind,
+            entry.account_id,
+            entry.message_id,
+          )
         });
         if still_referenced {
           if had_attachments {

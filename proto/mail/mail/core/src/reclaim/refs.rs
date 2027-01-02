@@ -23,51 +23,65 @@ use crate::{
   },
 };
 
-type MsgHashMap = HashMap<(u64, u64), Option<[u8; 32]>>;
+type MsgHashMap = HashMap<(u64, u64, u64), Option<[u8; 32]>>;
 type CoordHashMap = HashMap<MailBlobCoord, Option<[u8; 32]>>;
 
 pub(crate) struct CandidateRefFilter {
-  msg_set: HashSet<(u64, u64)>,
+  tenant_raw: u64,
+  msg_set: HashSet<(u64, u64, u64)>,
   coord_set: HashSet<MailBlobCoord>,
 }
 
 impl CandidateRefFilter {
-  pub(crate) fn for_single(_tenant_id: TenantId, account_id: u64, message_id: u64) -> Self {
+  pub(crate) fn for_single(tenant_id: TenantId, account_id: u64, message_id: u64) -> Self {
+    let tenant_raw = tenant_id.get();
     let mut msg_set = HashSet::with_capacity(1);
     let mut coord_set = HashSet::with_capacity(1);
     if message_id > 0 {
-      msg_set.insert((account_id, message_id));
+      msg_set.insert((tenant_raw, account_id, message_id));
       let coord = if account_id == 0 {
-        MailBlobCoord::Worker { message_id }
+        MailBlobCoord::Worker {
+          tenant_id: tenant_raw,
+          message_id,
+        }
       } else {
         MailBlobCoord::Raw {
+          tenant_id: tenant_raw,
           account_id,
           message_id,
         }
       };
       coord_set.insert(coord);
     }
-    Self { msg_set, coord_set }
+    Self {
+      tenant_raw,
+      msg_set,
+      coord_set,
+    }
   }
 
   pub(crate) fn from_candidates(
-    _tenant_id: TenantId,
+    tenant_id: TenantId,
     candidate_li: &[(Vec<u8>, MailObjReclaimEntry, KeyVersion)],
   ) -> Self {
+    let tenant_raw = tenant_id.get();
     let mut msg_set = HashSet::with_capacity(candidate_li.len());
     let mut coord_set = HashSet::with_capacity(candidate_li.len());
     for (_, entry, _) in candidate_li {
-      if !entry.raw_pending {
+      if !entry.raw_pending || entry.tenant_id != tenant_raw {
         continue;
       }
       let coord = match entry.body_kind {
         RECLAIM_BODY_FORWARD => MailBlobCoord::Forward {
+          tenant_id: tenant_raw,
           outbox_id: entry.message_id,
         },
         RECLAIM_BODY_WORKER => MailBlobCoord::Worker {
+          tenant_id: tenant_raw,
           message_id: entry.message_id,
         },
         _ => MailBlobCoord::Raw {
+          tenant_id: tenant_raw,
           account_id: entry.account_id,
           message_id: entry.message_id,
         },
@@ -76,14 +90,18 @@ impl CandidateRefFilter {
       if matches!(entry.body_kind, RECLAIM_BODY_MAILBOX | RECLAIM_BODY_WORKER)
         && entry.message_id > 0
       {
-        msg_set.insert((entry.account_id, entry.message_id));
+        msg_set.insert((tenant_raw, entry.account_id, entry.message_id));
       }
     }
-    Self { msg_set, coord_set }
+    Self {
+      tenant_raw,
+      msg_set,
+      coord_set,
+    }
   }
 
-  fn matches_msg(&self, account_id: u64, message_id: u64) -> bool {
-    self.msg_set.contains(&(account_id, message_id))
+  fn matches_msg(&self, tenant_raw: u64, account_id: u64, message_id: u64) -> bool {
+    tenant_raw == self.tenant_raw && self.msg_set.contains(&(tenant_raw, account_id, message_id))
   }
 
   fn matches_blob(&self, coord: MailBlobCoord) -> bool {
@@ -92,23 +110,31 @@ impl CandidateRefFilter {
 }
 
 pub(crate) struct ActiveMailRefSet {
+  tenant_id: TenantId,
   msg_hash_map: MsgHashMap,
   coord_map: CoordHashMap,
 }
 
 impl ActiveMailRefSet {
-  fn new() -> Self {
+  fn new(tenant_id: TenantId) -> Self {
     Self {
+      tenant_id,
       msg_hash_map: HashMap::new(),
       coord_map: HashMap::new(),
     }
   }
 
-  fn record_msg(&mut self, account_id: u64, message_id: u64, content_hash: Option<[u8; 32]>) {
-    if message_id > 0 {
+  fn record_msg(
+    &mut self,
+    tenant_raw: u64,
+    account_id: u64,
+    message_id: u64,
+    content_hash: Option<[u8; 32]>,
+  ) {
+    if tenant_raw == self.tenant_id.get() && message_id > 0 {
       self
         .msg_hash_map
-        .entry((account_id, message_id))
+        .entry((tenant_raw, account_id, message_id))
         .and_modify(|cur| {
           if cur.is_none() {
             *cur = content_hash;
@@ -133,14 +159,25 @@ impl ActiveMailRefSet {
     }
   }
 
-  pub(crate) fn contains(&self, account_id: u64, message_id: u64) -> bool {
-    if self.msg_hash_map.contains_key(&(account_id, message_id)) {
+  pub(crate) fn contains(&self, tenant_id: TenantId, account_id: u64, message_id: u64) -> bool {
+    if tenant_id != self.tenant_id {
+      return false;
+    }
+    let tenant_raw = tenant_id.get();
+    if self
+      .msg_hash_map
+      .contains_key(&(tenant_raw, account_id, message_id))
+    {
       return true;
     }
     let coord = if account_id == 0 {
-      MailBlobCoord::Worker { message_id }
+      MailBlobCoord::Worker {
+        tenant_id: tenant_raw,
+        message_id,
+      }
     } else {
       MailBlobCoord::Raw {
+        tenant_id: tenant_raw,
         account_id,
         message_id,
       }
@@ -148,13 +185,27 @@ impl ActiveMailRefSet {
     self.contains_coord(coord)
   }
 
-  pub(crate) fn contains_entry(&self, body_kind: u8, account_id: u64, message_id: u64) -> bool {
+  pub(crate) fn contains_entry(
+    &self,
+    tenant_id: TenantId,
+    body_kind: u8,
+    account_id: u64,
+    message_id: u64,
+  ) -> bool {
+    if tenant_id != self.tenant_id {
+      return false;
+    }
+    let tenant_raw = tenant_id.get();
     match body_kind {
       RECLAIM_BODY_FORWARD => self.contains_coord(MailBlobCoord::Forward {
+        tenant_id: tenant_raw,
         outbox_id: message_id,
       }),
-      RECLAIM_BODY_WORKER => self.contains_coord(MailBlobCoord::Worker { message_id }),
-      _ => self.contains(account_id, message_id),
+      RECLAIM_BODY_WORKER => self.contains_coord(MailBlobCoord::Worker {
+        tenant_id: tenant_raw,
+        message_id,
+      }),
+      _ => self.contains(tenant_id, account_id, message_id),
     }
   }
 
@@ -164,22 +215,30 @@ impl ActiveMailRefSet {
 
   pub(crate) fn content_hash(
     &self,
-    _tenant_id: TenantId,
+    tenant_id: TenantId,
     account_id: u64,
     message_id: u64,
   ) -> Option<[u8; 32]> {
+    if tenant_id != self.tenant_id {
+      return None;
+    }
+    let tenant_raw = tenant_id.get();
     if let Some(hash) = self
       .msg_hash_map
-      .get(&(account_id, message_id))
+      .get(&(tenant_raw, account_id, message_id))
       .copied()
       .flatten()
     {
       return Some(hash);
     }
     let coord = if account_id == 0 {
-      MailBlobCoord::Worker { message_id }
+      MailBlobCoord::Worker {
+        tenant_id: tenant_raw,
+        message_id,
+      }
     } else {
       MailBlobCoord::Raw {
+        tenant_id: tenant_raw,
         account_id,
         message_id,
       }
@@ -191,11 +250,14 @@ impl ActiveMailRefSet {
 fn record_mail_event_ref(
   ref_set: &mut ActiveMailRefSet,
   filter: Option<&CandidateRefFilter>,
+  tenant_raw: u64,
   ev: &MailEventPayload,
 ) {
   let hash = (ev.raw_blob_ref.size_byte > 0).then_some(ev.raw_blob_ref.content_hash);
-  if ev.message_id > 0 && filter.is_none_or(|f| f.matches_msg(ev.account_id, ev.message_id)) {
-    ref_set.record_msg(ev.account_id, ev.message_id, hash);
+  if ev.message_id > 0
+    && filter.is_none_or(|f| f.matches_msg(tenant_raw, ev.account_id, ev.message_id))
+  {
+    ref_set.record_msg(tenant_raw, ev.account_id, ev.message_id, hash);
   }
   if ev.raw_blob_ref.coord != MailBlobCoord::None
     && filter.is_none_or(|f| f.matches_blob(ev.raw_blob_ref.coord))
@@ -210,7 +272,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     tenant_id: TenantId,
     filter: Option<&CandidateRefFilter>,
   ) -> Result<ActiveMailRefSet> {
-    let mut ref_set = ActiveMailRefSet::new();
+    let mut ref_set = ActiveMailRefSet::new(tenant_id);
 
     let txn = self.begin_for(tenant_id, OutboxRecord::TABLE).await?;
     let shard = ShardKey::from_u64(tenant_id.get());
@@ -239,16 +301,18 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
           ) {
             return Err(Error::InvalidRow("invalid mail outbox state"));
           }
-          if !matches!(row.state, OUTBOX_PENDING | OUTBOX_LEASED) {
+          if row.tenant_id != tenant_id.get()
+            || !matches!(row.state, OUTBOX_PENDING | OUTBOX_LEASED)
+          {
             continue;
           }
           let b_ref = row.raw_blob_ref()?;
           let content_hash = (b_ref.size_byte > 0).then_some(b_ref.content_hash);
           if let Some(account_id) = row.account_id
             && row.message_id > 0
-            && filter.is_none_or(|f| f.matches_msg(account_id, row.message_id))
+            && filter.is_none_or(|f| f.matches_msg(row.tenant_id, account_id, row.message_id))
           {
-            ref_set.record_msg(account_id, row.message_id, content_hash);
+            ref_set.record_msg(row.tenant_id, account_id, row.message_id, content_hash);
           }
           if b_ref.coord != MailBlobCoord::None
             && filter.is_none_or(|f| f.matches_blob(b_ref.coord))
@@ -279,9 +343,13 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
         // Build the AAD from the key before the key is moved into the cursor.
         let aad = RowKeyAad::new(KeyspaceId::default(), &pair.key);
         let entry = decode_static_row_with_aad::<OutboxEntry>(&pair.val, &mut scratch, aad)?;
+        if entry.tenant_id != tenant_id.get() {
+          last_key = Some(pair.key);
+          continue;
+        }
         if entry.payload.starts_with(&MAIL_EVENT_PAYLOAD_MAGIC) {
           let ev = MailEventPayload::decode(&entry.payload)?;
-          record_mail_event_ref(&mut ref_set, filter, &ev);
+          record_mail_event_ref(&mut ref_set, filter, entry.tenant_id, &ev);
         } else {
           let env = entry
             .decode_envelope()
@@ -291,7 +359,7 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
               return Err(Error::InvalidRow("missing inline mail event payload"));
             }
             let ev = MailEventPayload::decode(&env.inline_payload)?;
-            record_mail_event_ref(&mut ref_set, filter, &ev);
+            record_mail_event_ref(&mut ref_set, filter, entry.tenant_id, &ev);
           }
         }
         last_key = Some(pair.key);

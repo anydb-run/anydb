@@ -28,7 +28,6 @@ workspace = true
 workspace = true
 
 [dependencies]
-anydb_base.workspace = true
 anydb_dns_core.workspace = true
 anydb_spi_kv.workspace = true
 anydb_spi_proto.workspace = true
@@ -38,6 +37,7 @@ anydb_spi_type.workspace = true
 anydb_store.workspace = true
 dns_wire.workspace = true
 hio_dns.workspace = true
+hio_exec.workspace = true
 hio_net.workspace = true
 hio_sync.workspace = true
 hio_tcp.workspace = true
@@ -53,7 +53,6 @@ v6pool.workspace = true
 [dev-dependencies]
 anydb_mock_kv.workspace = true
 hio_buf.workspace = true
-hio_exec.workspace = true
 hio_mock.workspace = true
 hio_net.workspace = true
 hlc_clock.workspace = true

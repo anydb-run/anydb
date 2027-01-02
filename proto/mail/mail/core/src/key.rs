@@ -10,6 +10,8 @@ pub enum MailBlobCoord {
   None,
   /// Raw `.eml` object for a mailbox message (`mail/{tenant_id}/{account_id}/{message_id}/raw.eml`).
   Raw {
+    /// Owning tenant identifier.
+    tenant_id: u64,
     /// Mailbox account identifier.
     account_id: u64,
     /// Message identifier.
@@ -17,6 +19,8 @@ pub enum MailBlobCoord {
   },
   /// MIME attachment object (`mail/{tenant_id}/{account_id}/{message_id}/part/{part_idx}`).
   Part {
+    /// Owning tenant identifier.
+    tenant_id: u64,
     /// Mailbox account identifier.
     account_id: u64,
     /// Message identifier.
@@ -26,11 +30,15 @@ pub enum MailBlobCoord {
   },
   /// Forwarded message body (`mail/{tenant_id}/forward/{outbox_id}`).
   Forward {
+    /// Owning tenant identifier.
+    tenant_id: u64,
     /// Outbox identifier.
     outbox_id: u64,
   },
   /// Worker-routed message body (`mail/{tenant_id}/worker/{message_id}`).
   Worker {
+    /// Owning tenant identifier.
+    tenant_id: u64,
     /// Worker message identifier.
     message_id: u64,
   },
@@ -42,20 +50,29 @@ impl MailBlobCoord {
   pub fn parse_object_key(object_key: &str) -> Option<Self> {
     let rest = object_key.strip_prefix("mail/")?;
     let (tenant_str, tail) = rest.split_once('/')?;
-    if tenant_str.parse::<u64>().is_err() {
+    let Ok(tenant_id) = tenant_str.parse::<u64>() else {
+      return None;
+    };
+    if tenant_id == 0 {
       return None;
     }
     if let Some(outbox_str) = tail.strip_prefix("forward/") {
       let Ok(outbox_id) = outbox_str.parse::<u64>() else {
         return None;
       };
-      return Some(Self::Forward { outbox_id });
+      return Some(Self::Forward {
+        tenant_id,
+        outbox_id,
+      });
     }
     if let Some(msg_str) = tail.strip_prefix("worker/") {
       let Ok(message_id) = msg_str.parse::<u64>() else {
         return None;
       };
-      return Some(Self::Worker { message_id });
+      return Some(Self::Worker {
+        tenant_id,
+        message_id,
+      });
     }
     let (acct_str, rest) = tail.split_once('/')?;
     let Ok(account_id) = acct_str.parse::<u64>() else {
@@ -67,6 +84,7 @@ impl MailBlobCoord {
     };
     if leaf == "raw.eml" {
       return Some(Self::Raw {
+        tenant_id,
         account_id,
         message_id,
       });
@@ -76,6 +94,7 @@ impl MailBlobCoord {
         return None;
       };
       return Some(Self::Part {
+        tenant_id,
         account_id,
         message_id,
         part_idx,
@@ -126,7 +145,8 @@ pub fn coord_blob_ref(
   }
 }
 
-/// Builds an object reference from deterministic key text and payload metadata.
+/// Builds an object reference from canonical mail key text (`mail/{tenant_id}/...`) and payload
+/// metadata. Non-canonical keys resolve to [`MailBlobCoord::None`]; prefer [`coord_blob_ref`].
 pub fn blob_ref(
   bucket_resource_id: u64,
   object_key: &str,

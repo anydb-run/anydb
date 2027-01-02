@@ -45,6 +45,7 @@ fn gv6_40_mail_blob_coord_roundtrips_and_isolates_distinct_coordinates() {
   assert_eq!(
     MailBlobCoord::parse_object_key(&raw_k),
     Some(MailBlobCoord::Raw {
+      tenant_id: 2,
       account_id: 10,
       message_id: 20
     })
@@ -53,6 +54,7 @@ fn gv6_40_mail_blob_coord_roundtrips_and_isolates_distinct_coordinates() {
   assert_eq!(
     MailBlobCoord::parse_object_key(&att_k),
     Some(MailBlobCoord::Part {
+      tenant_id: 2,
       account_id: 10,
       message_id: 20,
       part_idx: 3
@@ -61,24 +63,40 @@ fn gv6_40_mail_blob_coord_roundtrips_and_isolates_distinct_coordinates() {
   let fwd_k = forward_object_key(2, 99);
   assert_eq!(
     MailBlobCoord::parse_object_key(&fwd_k),
-    Some(MailBlobCoord::Forward { outbox_id: 99 })
+    Some(MailBlobCoord::Forward {
+      tenant_id: 2,
+      outbox_id: 99
+    })
   );
   let wrk_k = worker_object_key(2, 99);
   assert_eq!(
     MailBlobCoord::parse_object_key(&wrk_k),
-    Some(MailBlobCoord::Worker { message_id: 99 })
+    Some(MailBlobCoord::Worker {
+      tenant_id: 2,
+      message_id: 99
+    })
   );
   assert_eq!(MailBlobCoord::parse_object_key("invalid/key"), None);
+  assert_eq!(MailBlobCoord::parse_object_key("mail/0/forward/99"), None);
 
   let b_fwd = blob_ref(1, &fwd_k, b"body", Placement::Inline);
   let b_wrk = coord_blob_ref(
     1,
-    MailBlobCoord::Worker { message_id: 99 },
+    MailBlobCoord::Worker {
+      tenant_id: 2,
+      message_id: 99,
+    },
     b"body",
     Placement::Inline,
   );
   assert_ne!(b_fwd.coord, b_wrk.coord);
-  assert_eq!(b_fwd.coord, MailBlobCoord::Forward { outbox_id: 99 });
+  assert_eq!(
+    b_fwd.coord,
+    MailBlobCoord::Forward {
+      tenant_id: 2,
+      outbox_id: 99
+    }
+  );
 
   block_on(async {
     let kv = MemKvStore::new();
@@ -112,7 +130,10 @@ fn gv6_40_mail_blob_coord_roundtrips_and_isolates_distinct_coordinates() {
       account_id: 0,
       raw_blob_ref: coord_blob_ref(
         1,
-        MailBlobCoord::Worker { message_id: 99 },
+        MailBlobCoord::Worker {
+          tenant_id: tid.get(),
+          message_id: 99,
+        },
         b"worker-live",
         placement_for_size(11),
       ),
@@ -175,6 +196,20 @@ fn gv6_40_mail_blob_coord_roundtrips_and_isolates_distinct_coordinates() {
       obj.get(&wrk_obj_key).await.expect("wrk kept").data,
       b"worker-live"
     );
+
+    // `read_referenced_raw` resolves the tenant-scoped Worker ref and isolates cross-tenant lookups.
+    assert_eq!(
+      plane
+        .read_referenced_raw(tid, 0, 99)
+        .await
+        .expect("read referenced raw"),
+      b"worker-live"
+    );
+    let other_tid = tenant(41);
+    assert!(matches!(
+      plane.read_referenced_raw(other_tid, 0, 99).await,
+      Err(Error::NotFound)
+    ));
   });
 }
 
@@ -187,6 +222,7 @@ fn gv7_71_rejects_truncated_auth_bits_and_truncated_reclaim_entry() {
     raw_blob_ref: ObjBlobRef {
       bucket_resource_id: 1,
       coord: MailBlobCoord::Raw {
+        tenant_id: 1,
         account_id: 9,
         message_id: 7,
       },
