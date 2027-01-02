@@ -13,13 +13,12 @@ mod submit_child;
 mod submit_e2e;
 #[path = "ml10_mail_e2e/submit_wire.rs"]
 mod submit_wire;
+#[path = "ml10_mail_e2e/uds.rs"]
+mod uds;
 #[path = "ml10_mail_e2e/wire.rs"]
 mod wire;
 
-use core::{
-  sync::atomic::{AtomicU64, Ordering},
-  time::Duration,
-};
+use core::time::Duration;
 use std::{
   env::{self, VarError},
   fs,
@@ -27,10 +26,10 @@ use std::{
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
   os::fd::OwnedFd,
   path::{Path, PathBuf},
-  process::{self, Child, ExitStatus},
+  process::{Child, ExitStatus},
   rc::Rc,
   thread,
-  time::{Instant, SystemTime, UNIX_EPOCH},
+  time::Instant,
 };
 
 use anydb_admin_proto::AdminUdsResponse;
@@ -70,35 +69,7 @@ const PG_DATABASE: &str = "postgres";
 /// Submission port advertised by the mail fixture.
 const MAIL_SUBMIT_PORT: u16 = 587;
 
-/// Removes one test directory even when the owning test unwinds.
-struct DirGuard(PathBuf);
-
-impl Drop for DirGuard {
-  fn drop(&mut self) {
-    let _ = fs::remove_dir_all(&self.0);
-  }
-}
-
-static UDS_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn short_uds_dir() -> (PathBuf, DirGuard) {
-  let seq = UDS_SEQ.fetch_add(1, Ordering::Relaxed);
-  let dir = PathBuf::from(format!("/tmp/adb-ml10-{}-{seq}", process::id()));
-  let _ = fs::remove_dir_all(&dir);
-  fs::create_dir_all(&dir).expect("create short ml10 uds dir");
-  let guard = DirGuard(dir.clone());
-  (dir, guard)
-}
-
-fn unique_dir(tag: &str) -> PathBuf {
-  let nonce = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |d| d.as_nanos());
-  let dir = env::temp_dir().join(format!("anydb-ml10-{tag}-{}-{nonce}", process::id()));
-  let _ = fs::remove_dir_all(&dir);
-  fs::create_dir_all(&dir).expect("create ml10 dir");
-  dir
-}
+use uds::{DirGuard, short_uds_dir, unique_dir};
 
 fn free_tcp_addr() -> SocketAddr {
   let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral tcp");
