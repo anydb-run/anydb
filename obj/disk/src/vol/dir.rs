@@ -233,12 +233,14 @@ impl DirSegVol {
   }
 
   /// Returns whether any retained scratch buffer is still eligible for idle reclamation.
+  #[cfg(feature = "test-support")]
   #[must_use]
   pub fn scratch_has_reclaim(&self) -> bool {
     self.scratch_reclaim.has_reclaim()
   }
 
   /// Returns `(read_cap, write_cap)` of retained aligned scratch buffers.
+  #[cfg(feature = "test-support")]
   #[must_use]
   pub fn scratch_caps(&self) -> (usize, usize) {
     (
@@ -256,6 +258,7 @@ impl DirSegVol {
   }
 
   /// Drives the volume scratch reclaim hook at `now_ns` for tests.
+  #[cfg(feature = "test-support")]
   pub fn reclaim_scratch_at(&self, now_ns: u64) {
     self.scratch_reclaim.on_reclaim(now_ns);
   }

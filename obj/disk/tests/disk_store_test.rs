@@ -169,7 +169,7 @@ fn disk_store_detects_bitrot_and_truncation() {
     raw[frame_abs + 16] ^= 0x01;
     fs::write(&seg_path, &raw).unwrap();
     assert!(matches!(
-      store.head(&key).await,
+      store.head_verified(&key).await,
       Err(ObjErr::Corrupt { .. })
     ));
 
@@ -177,7 +177,7 @@ fn disk_store_detects_bitrot_and_truncation() {
     raw.truncate(frame_abs + 20);
     fs::write(&seg_path, &raw).unwrap();
     assert!(matches!(
-      store.head(&key).await,
+      store.head_verified(&key).await,
       Err(ObjErr::Corrupt { .. } | ObjErr::Backend(_))
     ));
   }));

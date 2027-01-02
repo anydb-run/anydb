@@ -300,7 +300,6 @@ const _: () = assert!(size_of::<AostHeader>() == AOST_HEADER_LEN);
 struct OutputSstStatsWire {
   entry_cnt: u64,
   tombstone_cnt: u64,
-  #[icode(default)]
   mvcc_tombstone_cnt: u64,
 }
 

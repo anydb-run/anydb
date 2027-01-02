@@ -43,7 +43,6 @@ struct LegacyGcIntent {
   version: u64,
   chunk_cnt: u32,
   key: String,
-  #[icode(default)]
   origin: TestGcOrigin,
 }
 
@@ -54,9 +53,7 @@ struct FullGcIntent {
   version: u64,
   chunk_cnt: u32,
   key: String,
-  #[icode(default)]
   origin: TestGcOrigin,
-  #[icode(default)]
   next_chunk_idx: u32,
 }
 
@@ -305,10 +302,37 @@ fn lr2_09_pgci_v2_backward_compat_and_checkpoint_resume() -> TestResult {
     let grace = Duration::from_secs(30);
     let (meta, counters, drives) = setup_drives();
     let cluster = open_cluster(&meta, &drives, grace).await?;
+    let (legacy_bad, bad_ver) = (k("lr2_09/legacy-truncated")?, 10_u64);
+    seed_shards(&drives, &legacy_bad, bad_ver, 2).await?;
+    let bad_gkey =
+      put_legacy_intent(&meta, &legacy_bad, bad_ver, 2, TestGcOrigin::Obsolete).await?;
+    let bad_out = cluster
+      .run_gc_pass_bounded(GcPassBudget {
+        max_intents: 4,
+        max_deleted_shards: Some(32),
+        max_duration: None,
+      })
+      .await?;
+    assert_eq!(bad_out.stats.retry_later, 1);
+    assert_eq!(bad_out.stats.reclaimed_intents, 0);
+    assert_eq!(counters.deletes.get(), 0);
+    meta.delete(&bad_gkey).await?;
+
     let (doomed, ver, chunks) = (k("lr2_09/legacy-resume")?, 11_u64, 10_usize);
     seed_shards(&drives, &doomed, ver, chunks).await?;
-    let gkey =
-      put_legacy_intent(&meta, &doomed, ver, chunks as u32, TestGcOrigin::Obsolete).await?;
+    let gkey = put_full_intent(
+      &meta,
+      &FullGcIntent {
+        pool_id: 1,
+        set_id: 0,
+        version: ver,
+        chunk_cnt: chunks as u32,
+        key: doomed.as_str().to_owned(),
+        origin: TestGcOrigin::Obsolete,
+        next_chunk_idx: 0,
+      },
+    )
+    .await?;
 
     let t0 = Instant::now();
     let arm = cluster
@@ -389,7 +413,19 @@ fn lr2_09_mid_wave_error_and_offline_drive_do_not_advance_past_gap() -> TestResu
     let cluster = open_cluster(&meta, &drives, Duration::ZERO).await?;
     let (key_a, ver_a) = (k("lr2_09/err-gap")?, 21_u64);
     seed_shards(&drives, &key_a, ver_a, 6).await?;
-    let gkey_a = put_legacy_intent(&meta, &key_a, ver_a, 6, TestGcOrigin::Obsolete).await?;
+    let gkey_a = put_full_intent(
+      &meta,
+      &FullGcIntent {
+        pool_id: 1,
+        set_id: 0,
+        version: ver_a,
+        chunk_cnt: 6,
+        key: key_a.as_str().to_owned(),
+        origin: TestGcOrigin::Obsolete,
+        next_chunk_idx: 0,
+      },
+    )
+    .await?;
     *drives[2].fail_key.borrow_mut() = Some(shard_key(ver_a, 1, &key_a, 2)?);
 
     let out_a = cluster
@@ -408,7 +444,19 @@ fn lr2_09_mid_wave_error_and_offline_drive_do_not_advance_past_gap() -> TestResu
     let cluster_b = open_cluster(&meta_b, &drives_b, Duration::ZERO).await?;
     let (key_b, ver_b) = (k("lr2_09/offline-gap")?, 22_u64);
     seed_shards(&drives_b, &key_b, ver_b, 6).await?;
-    let gkey_b = put_legacy_intent(&meta_b, &key_b, ver_b, 6, TestGcOrigin::Obsolete).await?;
+    let gkey_b = put_full_intent(
+      &meta_b,
+      &FullGcIntent {
+        pool_id: 1,
+        set_id: 0,
+        version: ver_b,
+        chunk_cnt: 6,
+        key: key_b.as_str().to_owned(),
+        origin: TestGcOrigin::Obsolete,
+        next_chunk_idx: 0,
+      },
+    )
+    .await?;
     assert!(cluster_b.set_drive_online("cp-d4", false));
 
     let out_b = cluster_b
@@ -434,7 +482,19 @@ fn lr2_09_unpublished_and_inflight_checkpoint_trigger_confirm_from_zero() -> Tes
     // Unpublished intent checkpointed mid-way must transition to UnpublishedConfirmed with reset 0.
     let (u_key, u_ver) = (k("lr2_09/unpub-confirm")?, 31_u64);
     seed_shards(&drives, &u_key, u_ver, 6).await?;
-    let u_gkey = put_legacy_intent(&meta, &u_key, u_ver, 6, TestGcOrigin::Unpublished).await?;
+    let u_gkey = put_full_intent(
+      &meta,
+      &FullGcIntent {
+        pool_id: 1,
+        set_id: 0,
+        version: u_ver,
+        chunk_cnt: 6,
+        key: u_key.as_str().to_owned(),
+        origin: TestGcOrigin::Unpublished,
+        next_chunk_idx: 0,
+      },
+    )
+    .await?;
 
     let p1 = cluster
       .run_gc_pass_bounded(GcPassBudget {

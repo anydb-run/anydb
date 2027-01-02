@@ -144,9 +144,7 @@ struct MirrorBodyV1 {
   checksum_val: u32,
   epoch: u64,
   chunks: Vec<MirrorChunkRow>,
-  #[icode(default)]
   inline_data: Option<Vec<u8>>,
-  #[icode(default)]
   chunk_tiers: Option<Vec<(u16, u32)>>,
 }
 
@@ -159,11 +157,8 @@ struct MirrorBodyV2 {
   checksum_val: u32,
   epoch: u64,
   chunks: Vec<MirrorChunkRow>,
-  #[icode(default)]
   inline_data: Option<Vec<u8>>,
-  #[icode(default)]
   chunk_tiers: Option<Vec<(u16, u32)>>,
-  #[icode(default)]
   key_version: u32,
 }
 

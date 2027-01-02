@@ -16,10 +16,7 @@ use hio_trait::ErrorKind as HioErrorKind;
 pub(crate) use tail::{WalTailReader, read_wal_tail_streaming};
 pub(crate) use witness::run_checkpoint_hook;
 pub use witness::{WitnessFile, WitnessFs, WitnessIoFuture, swap_witness_fs};
-use witness::{
-  active_witness_fs, encode_witness, load_catalog_witness, open_existing_witness,
-  sync_wal_with_hook,
-};
+use witness::{active_witness_fs, encode_witness, load_catalog_witness, sync_wal_with_hook};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
   little_endian::{U16, U32},
@@ -81,11 +78,6 @@ fn map_io(err: impl Into<StdIoError>) -> ObjErr {
   }
 }
 
-async fn close_err(file: File, err: ObjErr) -> ObjErr {
-  let _ = file.close().await;
-  err
-}
-
 #[inline]
 fn header_checksum(hdr: &WalFrameHeader) -> u32 {
   crc32c(&hdr.as_bytes()[..WAL_HDR_CRC_COVER])
@@ -120,8 +112,6 @@ pub(crate) struct WalWriter {
   file: Option<File>,
   alloc_end: u64,
   dir_synced: bool,
-  witness_files: [Option<File>; 2],
-  witness_dir_synced: [bool; 2],
   /// Set once a witness publication may have reached the disk with an unknown outcome.
   /// Only a confirmed successful witness write clears it; [`Self::reset`] never does.
   witness_uncertain: bool,
@@ -138,8 +128,6 @@ impl WalWriter {
       file: None,
       alloc_end: 0,
       dir_synced: false,
-      witness_files: [None, None],
-      witness_dir_synced: [false, false],
       witness_uncertain: false,
     }
   }
@@ -155,8 +143,6 @@ impl WalWriter {
     self.file = None;
     self.alloc_end = 0;
     self.dir_synced = false;
-    self.witness_files = [None, None];
-    self.witness_dir_synced = [false, false];
   }
 
   async fn ensure_file(&mut self, sync_policy: SyncPolicy) -> ObjResult<&File> {
@@ -357,41 +343,10 @@ impl WalWriter {
     let slot = (meta[0].saturating_sub(1) % 2) as usize;
     let bytes = encode_witness(meta);
     let dst_path = &self.witness_paths[slot];
-    let mut existing = self.witness_files[slot].take();
-    if existing.is_none() {
-      // Reuse the live slot inode so cached handles in other shared-handle writers stay visible.
-      existing = open_existing_witness(dst_path).await?;
-    }
-    if let Some(file) = existing {
-      if sync_policy != SyncPolicy::Buffered && !self.witness_dir_synced[slot] {
-        if let Err(err) = sync_dir(&*hio::current_driver(), &self.catalog_dir).await {
-          return Err(close_err(file, map_io(err)).await);
-        }
-        self.witness_dir_synced[slot] = true;
-      }
-      let fs = active_witness_fs();
-      if let Err(err) = fs.write_and_sync(&file, bytes, sync_policy).await {
-        return Err(close_err(file, err).await);
-      }
-      self.witness_files[slot] = Some(file);
-      return Ok(());
-    }
-    self.witness_dir_synced[slot] = false;
     let tmp_name = format!("catalog.wit.{slot}.tmp");
     let fs = active_witness_fs();
     fs.write_atomic(dst_path, &tmp_name, bytes, sync_policy)
-      .await?;
-    if sync_policy != SyncPolicy::Buffered {
-      let reopened = OpenOpt::new(hio::current_driver())
-        .read(true)
-        .write(true)
-        .open(dst_path)
-        .await
-        .map_err(map_io)?;
-      self.witness_files[slot] = Some(reopened);
-      self.witness_dir_synced[slot] = true;
-    }
-    Ok(())
+      .await
   }
 
   pub(crate) async fn append_and_publish_witness(

@@ -12,8 +12,8 @@ use std::{
 };
 
 use anydb_obj_disk::{
-  CATALOG_DIR, CATALOG_WAL_FILE, DiskCfg, DiskObjStore, SyncPolicy, WitnessFile, WitnessFs,
-  WitnessIoFuture, swap_witness_fs,
+  CATALOG_DIR, CATALOG_WAL_FILE, DiskCfg, DiskObjStore, SyncPolicy, WitnessFs, WitnessIoFuture,
+  swap_witness_fs,
 };
 use anydb_spi_obj::{ChecksumAlg, ObjErr, ObjKey, ObjStore, PutCond};
 use hio::{
@@ -82,23 +82,6 @@ impl CkptHookWitnessFs {
 }
 
 impl WitnessFs for CkptHookWitnessFs {
-  fn write_and_sync<'a>(
-    &'a self,
-    file: &'a WitnessFile,
-    bytes: Vec<u8>,
-    sync_policy: SyncPolicy,
-  ) -> WitnessIoFuture<'a> {
-    Box::pin(async move {
-      let (res, _) = file.write_all_at(bytes, 0).await;
-      res.map_err(io_err)?;
-      match sync_policy {
-        SyncPolicy::Buffered => Ok(()),
-        SyncPolicy::SyncData => file.sync_data().await.map_err(io_err),
-        SyncPolicy::SyncAll => file.sync_all().await.map_err(io_err),
-      }
-    })
-  }
-
   fn write_atomic<'a>(
     &'a self,
     dst_path: &'a Path,

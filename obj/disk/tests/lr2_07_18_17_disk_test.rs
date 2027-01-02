@@ -13,7 +13,7 @@ use std::{
 
 use anydb_mock_obj::MemVolStore;
 use anydb_obj_disk::{
-  DiskCfg, DiskObjStore, ReclaimBudget, SyncPolicy, WitnessFile, WitnessFs, WitnessIoFuture,
+  DiskCfg, DiskObjStore, ReclaimBudget, SyncPolicy, WitnessFs, WitnessIoFuture,
   seal::{SEAL_FOOTER_LEN, SealParams, build_seal_blob},
   seg_proto::{
     SUPERBLOCK_GUARD_SIZE, SUPERBLOCK_SLOT_OFFSETS, SealFooter, SealMetaExt, SegmentHeader,
@@ -112,37 +112,6 @@ impl HookWitnessFs {
 }
 
 impl WitnessFs for HookWitnessFs {
-  fn write_and_sync<'a>(
-    &'a self,
-    file: &'a WitnessFile,
-    bytes: Vec<u8>,
-    sync_policy: SyncPolicy,
-  ) -> WitnessIoFuture<'a> {
-    Box::pin(async move {
-      if self.fail_next_writes.get() > 0 {
-        self.fail_next_writes.set(self.fail_next_writes.get() - 1);
-        return Err(ObjErr::Backend("injected witness publish failure".into()));
-      }
-      let (res, _) = file.write_all_at(bytes, 0).await;
-      res.map_err(io_err)?;
-      match sync_policy {
-        SyncPolicy::Buffered => {}
-        SyncPolicy::SyncData => file.sync_data().await.map_err(io_err)?,
-        SyncPolicy::SyncAll => file.sync_all().await.map_err(io_err)?,
-      }
-      if self.skip_before_pause.get() > 0 {
-        self.skip_before_pause.set(self.skip_before_pause.get() - 1);
-        return Ok(());
-      }
-      let hook = self.pause.borrow_mut().take();
-      if let Some((entered, release)) = hook {
-        entered.notify_one();
-        release.notified().await;
-      }
-      Ok(())
-    })
-  }
-
   fn write_atomic<'a>(
     &'a self,
     dst_path: &'a Path,
@@ -151,6 +120,10 @@ impl WitnessFs for HookWitnessFs {
     sync_policy: SyncPolicy,
   ) -> WitnessIoFuture<'a> {
     Box::pin(async move {
+      if self.fail_next_writes.get() > 0 {
+        self.fail_next_writes.set(self.fail_next_writes.get() - 1);
+        return Err(ObjErr::Backend("injected witness publish failure".into()));
+      }
       let driver = hio::current_driver();
       let sync = match sync_policy {
         SyncPolicy::Buffered => AtomicSyncMode::None,
@@ -162,7 +135,17 @@ impl WitnessFs for HookWitnessFs {
         res
       })
       .await
-      .map_err(io_err)
+      .map_err(io_err)?;
+      if self.skip_before_pause.get() > 0 {
+        self.skip_before_pause.set(self.skip_before_pause.get() - 1);
+        return Ok(());
+      }
+      let hook = self.pause.borrow_mut().take();
+      if let Some((entered, release)) = hook {
+        entered.notify_one();
+        release.notified().await;
+      }
+      Ok(())
     })
   }
 }

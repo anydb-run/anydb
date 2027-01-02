@@ -18,7 +18,7 @@ use crc32c_simd::{Crc32cHasher, crc32c};
 use hio_sync::Notify;
 
 use super::{
-  CasCommitInput, ChunkWriteReq, PreparedCasWrite,
+  CasCommitInput, ChunkWriteReq, LocalShardPool, PreparedCasWrite,
   stripe_queue::{
     QueueDispatcher, ShardQueue, ShardRxGuard, StripeStreamEncoder, abort_all_queues,
     recv_shard_chunk,
@@ -68,6 +68,7 @@ enum SinkMode {
 pub(crate) struct PackByteSink<B> {
   key: ObjKey,
   prep: Rc<PreparedCasWrite<B>>,
+  shard_pool: LocalShardPool,
   tail_window: Duration,
   mode: SinkMode,
   total_len: u64,
@@ -105,7 +106,10 @@ impl<B: Clone> PackByteSink<B> {
         &self.key,
         shard_idx,
       )?;
-      let queue = Rc::new(RefCell::new(ShardQueue::new(Rc::clone(&space))));
+      let queue = Rc::new(RefCell::new(ShardQueue::new(
+        Rc::clone(&space),
+        self.shard_pool.clone(),
+      )));
       queues[shard_idx] = Some(Rc::clone(&queue));
       jobs.push(StreamDriveJob {
         shard_idx,
@@ -120,7 +124,11 @@ impl<B: Clone> PackByteSink<B> {
     self.started_flag.set(true);
     self.start_notify.notify_one();
 
-    let encoder = StripeStreamEncoder::new(&self.prep.target.codec, self.prep.drive_li.len());
+    let encoder = StripeStreamEncoder::new(
+      &self.prep.target.codec,
+      self.prep.drive_li.len(),
+      self.shard_pool.clone(),
+    );
     let disp = QueueDispatcher::new(
       self.prep.target.codec.clone(),
       self.prep.durability.clone(),
@@ -262,6 +270,7 @@ impl<B: ObjStore + ObjStreamStore + Clone + 'static, M: ObjStore + Clone + 'stat
   {
     cond.codec = CodecKind::Raw;
     let alg = self.state.borrow().cfg.checksum_alg;
+    let shard_pool = self.state.borrow().shard_pool.clone();
     let tail_window = self.adaptive_write_tail_window(&prep.drive_li);
     let prep = Rc::new(prep);
     let start_slot: Rc<RefCell<Option<PackStartPayload<B>>>> = Rc::new(RefCell::new(None));
@@ -272,6 +281,7 @@ impl<B: ObjStore + ObjStreamStore + Clone + 'static, M: ObjStore + Clone + 'stat
     let sink = PackByteSink {
       key: key.clone(),
       prep: Rc::clone(&prep),
+      shard_pool,
       tail_window,
       mode: SinkMode::Buffering {
         buf: Vec::with_capacity(unary_cap.min(DEFAULT_CHUNK_BYTE)),

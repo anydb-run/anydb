@@ -15,7 +15,7 @@ use ihash::hash128;
 use crate::{
   catalog::{
     EntryKind, GcHandoffKind, OBJ_ENTRY_PREFIX, PersistedGcHandoff, PersistedObjEntry,
-    obj_entry_key,
+    obj_entry_key, obj_pool_idx_key,
   },
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
@@ -266,6 +266,8 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
               },
             )
             .await?;
+          let idx_key = obj_pool_idx_key(existing.loc.pool_id, key)?;
+          let _ = meta.delete(&idx_key, DeleteCond::any()).await;
           drop(key_guard);
           if !matches!(reclaim, PackDeleteReclaim::None) {
             self.flush_aux_if_dirty().await?;

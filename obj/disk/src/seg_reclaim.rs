@@ -4,24 +4,21 @@ use core::mem::take;
 
 use anydb_spi_obj::{ObjErr, ObjResult, VolStore};
 use hio_exec::yield_now;
+use hio_fs::{IoClass, IoOpKind};
 use ihash::HashSet;
 
 use crate::{
-  catalog::{
-    CatalogEntry, CatalogScanStats, CommitOp, CommitRecord, DeltaOp, SegLifecycleState,
-    SegMetaEntry, encode_wal_frame,
-  },
+  catalog::{CommitOp, CommitRecord, SegLifecycleState, SegMetaEntry, encode_wal_frame},
   catalog_sync::{CatalogState, VictimPick, VictimQuery, apply_wal_record},
   format::pack_meta_flags,
-  seal::{SEAL_FOOTER_LEN, SEAL_RESERVE_BYTES, SealParams},
+  seal::{SEAL_RESERVE_BYTES, SealParams},
   seg_io::{
     AppendTailCtx, FRAME_HEADER_LEN, FrameSpan, FrameWriteLoc, FrameWriteParts, SEGMENT_HEADER_LEN,
     SegIoBufGuard, TailPageBuf, append_frame_at, map_vol_err, open_fresh_segment_with_gen,
-    read_frame_into_buf, read_vol_exact, seg_base_offset, usable_seg_count, write_seal_to_segment,
+    read_frame_into_buf, seg_base_offset, usable_seg_count, write_seal_to_segment,
   },
   seg_pin::SegPinTable,
-  seg_proto::{SealFooter, SealMetaExt},
-  seg_scan::{ScannedFrameKind, SegScanReq, scan_segment_frames},
+  seg_proto::SealMetaExt,
   store::DiskObjStore,
 };
 
@@ -44,8 +41,10 @@ const fn corrupt(expected: u64, actual: u64) -> ObjErr {
 }
 
 mod budget;
+mod scan;
 
 pub use budget::{ReclaimBudget, ReclaimStats};
+use scan::collect_victim_live_items;
 
 #[inline]
 fn volume_full_err(msg: &str) -> ObjErr {
@@ -151,118 +150,6 @@ pub(crate) fn select_free_segment_locked(
   cat
     .seg_lsm
     .select_free_seg(active_seg_id, next_seg_id, usable_segs, pin_table)
-}
-
-async fn resolve_sealed_committed_end<V: VolStore>(
-  vol: &V,
-  seg_id: u32,
-  seg_gen: u64,
-  recorded_end: Option<(u64, u64)>,
-  seg_bytes: u64,
-) -> ObjResult<u64> {
-  if let Some((recorded_gen, end_off)) = recorded_end {
-    if recorded_gen != seg_gen {
-      return Err(corrupt(seg_gen, recorded_gen));
-    }
-    if end_off < SEGMENT_HEADER_LEN || end_off > seg_bytes {
-      return Err(corrupt(seg_bytes, end_off));
-    }
-    return Ok(end_off);
-  }
-
-  let seg_u64 = u64::from(seg_id);
-  let base = seg_base_offset(seg_u64, seg_bytes)?;
-  let footer_rel = seg_bytes
-    .checked_sub(SEAL_FOOTER_LEN as u64)
-    .ok_or_else(|| corrupt(SEAL_FOOTER_LEN as u64, seg_bytes))?;
-  let footer_bytes = read_vol_exact(vol, base + footer_rel, SEAL_FOOTER_LEN).await?;
-  let footer = SealFooter::decode(&footer_bytes).map_err(|_| corrupt(1, 0))?;
-  if footer.seg_id.get() != seg_u64 {
-    return Err(corrupt(seg_u64, footer.seg_id.get()));
-  }
-  if footer.seg_gen.get() != seg_gen {
-    return Err(corrupt(seg_gen, footer.seg_gen.get()));
-  }
-  let (meta_start, _) = footer
-    .validate_bounds(seg_bytes)
-    .map_err(|_| corrupt(seg_bytes, 0))?;
-  let committed_end = footer.committed_end.get();
-  if committed_end < SEGMENT_HEADER_LEN || committed_end > meta_start {
-    return Err(corrupt(meta_start, committed_end));
-  }
-  Ok(committed_end)
-}
-
-async fn collect_victim_live_items<V: VolStore>(
-  store: &DiskObjStore<V>,
-  victim: SegMetaEntry,
-  seg_bytes: u64,
-) -> ObjResult<Vec<(String, CatalogEntry)>> {
-  let (recorded_end, lsm) = {
-    let cat = store.catalog.borrow();
-    (
-      cat
-        .seg_lsm
-        .sealed_committed_end
-        .get(&victim.seg_id)
-        .copied(),
-      cat.lsm.clone(),
-    )
-  };
-  let committed_end = resolve_sealed_committed_end(
-    &store.vol,
-    victim.seg_id,
-    victim.seg_gen,
-    recorded_end,
-    seg_bytes,
-  )
-  .await?;
-  let scan = scan_segment_frames(
-    &store.vol,
-    SegScanReq {
-      seg_id: u64::from(victim.seg_id),
-      expected_gen: victim.seg_gen,
-      seg_bytes,
-      start_off: SEGMENT_HEADER_LEN,
-      committed_end,
-    },
-  )
-  .await?;
-
-  let target_vol_id = u64::from(victim.seg_id).saturating_add(1);
-  let mut live_items = Vec::new();
-  let mut stats = CatalogScanStats::default();
-
-  for frame in scan.frame_li {
-    if frame.kind != ScannedFrameKind::Object {
-      continue;
-    }
-    let overlay_op = store.catalog.borrow().overlay.get(&frame.obj_key).copied();
-    let current = match overlay_op {
-      Some(DeltaOp::Put(entry)) => Some(entry),
-      Some(DeltaOp::Tombstone { .. }) => None,
-      None if !lsm.is_empty() => lsm.get(frame.obj_key.as_bytes(), &mut stats).await?,
-      None => None,
-    };
-    let Some(entry) = current else {
-      continue;
-    };
-    if entry.vol_id != target_vol_id || entry.offset != frame.offset {
-      continue;
-    }
-    if entry.key_len != frame.key_len
-      || entry.stored_len != frame.stored_len
-      || entry.codec != frame.codec
-      || entry.size_byte != u64::from(frame.raw_len)
-    {
-      return Err(corrupt(
-        u64::from(entry.stored_len),
-        u64::from(frame.stored_len),
-      ));
-    }
-    live_items.push((frame.obj_key, entry));
-  }
-  Ok(live_items)
 }
 
 async fn commit_reclaim_ops_locked<V: VolStore>(
@@ -494,7 +381,7 @@ async fn evacuate_victim_locked<V: VolStore>(
   ctx: &mut ReclaimRunCtx,
 ) -> ObjResult<()> {
   let seg_bytes = store.vol_meta.borrow().seg_bytes;
-  let live_items = if victim.state == SegLifecycleState::Draining {
+  let live_items = if victim.state == SegLifecycleState::Draining || victim.live_count == 0 {
     Vec::new()
   } else {
     collect_victim_live_items(store, victim, seg_bytes).await?
@@ -568,6 +455,10 @@ async fn evacuate_victim_locked<V: VolStore>(
       }
     }
 
+    let _permit = store
+      .io_sched
+      .acquire(IoClass::BACKGROUND, IoOpKind::Write, needed as usize)
+      .await;
     let new_end = append_frame_at(
       &store.vol,
       FrameWriteLoc {

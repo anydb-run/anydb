@@ -16,7 +16,7 @@ use crate::{
   catalog::make_chunk_shard_key,
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
-  health::DriveHealth,
+  health::{DriveHealth, ShardReadRepair},
   hedged::{
     CONCURRENT_BATCH_MAX, HedgeCandidate, HedgeOpts, merge_shard_slots, read_quorum_hedged,
   },
@@ -61,6 +61,12 @@ pub(super) struct ShardReadReq<'a> {
   expected_len: usize,
 }
 
+#[derive(Default)]
+struct ShardFetchProbe<'a> {
+  tried: Option<&'a RefCell<Vec<bool>>>,
+  repair: Option<&'a ShardReadRepair>,
+}
+
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   /// Atomically reads payload and metadata for `key` from one committed generation.
   pub async fn get_ec_data(&self, key: &ObjKey) -> PoolResult<ObjData> {
@@ -84,12 +90,32 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     candidates: &[HedgeCandidate<'_, &B>],
     tried: Option<&RefCell<Vec<bool>>>,
   ) -> Vec<Option<Vec<u8>>> {
+    self
+      .fetch_shard_candidates_with_probe(
+        req,
+        opts,
+        candidates,
+        ShardFetchProbe {
+          tried,
+          repair: None,
+        },
+      )
+      .await
+  }
+
+  async fn fetch_shard_candidates_with_probe(
+    &self,
+    req: ShardReadReq<'_>,
+    mut opts: HedgeOpts,
+    candidates: &[HedgeCandidate<'_, &B>],
+    probe: ShardFetchProbe<'_>,
+  ) -> Vec<Option<Vec<u8>>> {
     opts.hedge_delay = self.resolve_candidate_hedge_delay(opts, candidates);
     read_quorum_hedged(
       opts,
       candidates,
       |drive, shard_idx| {
-        if let Some(flags) = tried {
+        if let Some(flags) = probe.tried {
           flags.borrow_mut()[shard_idx] = true;
         }
         async move {
@@ -101,20 +127,29 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
             req.key,
             shard_idx,
           )?;
-          let data = match req.range {
-            Some(spec) => drive.range_read(&shard_key, spec).await?,
-            None if req.expected_len > MAX_UNARY_SHARD_READ_BYTES => {
-              read_shard_chunked(drive, &shard_key, req.expected_len).await?
+          let res: Result<Vec<u8>, ObjErr> = async {
+            let data = match req.range {
+              Some(spec) => drive.range_read(&shard_key, spec).await?,
+              None if req.expected_len > MAX_UNARY_SHARD_READ_BYTES => {
+                read_shard_chunked(drive, &shard_key, req.expected_len).await?
+              }
+              None => drive.get(&shard_key).await?.data,
+            };
+            if data.len() != req.expected_len {
+              return Err(ObjErr::Corrupt {
+                expected: req.expected_len as u32,
+                actual: data.len() as u32,
+              });
             }
-            None => drive.get(&shard_key).await?.data,
-          };
-          if data.len() != req.expected_len {
-            return Err(ObjErr::Corrupt {
-              expected: req.expected_len as u32,
-              actual: data.len() as u32,
-            });
+            Ok(data)
           }
-          Ok(data)
+          .await;
+          if let Err(ref err) = res
+            && let Some(rep) = probe.repair
+          {
+            rep.observe_err(err);
+          }
+          res
         }
       },
       |ep, elapsed| self.record_drive_ok(ep, elapsed),
@@ -181,10 +216,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     };
     let (read_timeout, hedge_delay, slow_threshold) = self.read_timings();
 
-    // Prioritize Healthy and transient-Degraded drives ahead of corrupt-Degraded
-    // (and any fallback CircuitOpen) drives while preserving shard order per tier.
-    let mut candidates = Vec::with_capacity(total_slots);
-    let mut degraded = Vec::new();
+    // Prioritize healthy/returning/transient-suspect drives ordered by static read cost
+    // ahead of corrupt-suspect and circuit-open fallback drives.
+    let mut primary_with_cost = Vec::with_capacity(total_slots);
+    let mut suspect_corrupt = Vec::new();
     let mut circuit_open = Vec::new();
     {
       let st = self.state.borrow();
@@ -197,17 +232,29 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           endpoint: ep.as_ref(),
           ctx,
         };
+        let cost_rank = st
+          .read_cost_map
+          .get(ep.as_ref())
+          .copied()
+          .unwrap_or_default()
+          .rank();
         match st.health_map.get(ep.as_ref()) {
           Some(tracker) if tracker.health() == DriveHealth::CircuitOpen => {
-            circuit_open.push(cand);
+            circuit_open.push((cost_rank, cand));
           }
-          Some(tracker) if tracker.is_corrupt_degraded() => degraded.push(cand),
-          _ => candidates.push(cand),
+          Some(tracker) if tracker.is_corrupt_suspect() => {
+            suspect_corrupt.push((cost_rank, cand));
+          }
+          _ => primary_with_cost.push((cost_rank, cand)),
         }
       }
     }
-    candidates.extend(degraded);
-    candidates.extend(circuit_open);
+    primary_with_cost.sort_by_key(|(rank, cand)| (*rank, cand.shard_idx));
+    suspect_corrupt.sort_by_key(|(rank, cand)| (*rank, cand.shard_idx));
+    circuit_open.sort_by_key(|(rank, cand)| (*rank, cand.shard_idx));
+    let mut candidates: Vec<_> = primary_with_cost.into_iter().map(|(_, c)| c).collect();
+    candidates.extend(suspect_corrupt.into_iter().map(|(_, c)| c));
+    candidates.extend(circuit_open.into_iter().map(|(_, c)| c));
 
     let req = ShardReadReq {
       key,
@@ -217,6 +264,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       expected_len,
     };
     let tried_primary = RefCell::new(vec![false; total_slots]);
+    let repair = ShardReadRepair::default();
     let opts = HedgeOpts {
       quorum,
       total_slots,
@@ -225,7 +273,15 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       slow_threshold,
     };
     let mut shard_li = self
-      .fetch_shard_candidates(req, opts, &candidates, Some(&tried_primary))
+      .fetch_shard_candidates_with_probe(
+        req,
+        opts,
+        &candidates,
+        ShardFetchProbe {
+          tried: Some(&tried_primary),
+          repair: Some(&repair),
+        },
+      )
       .await;
 
     let raw_present: Vec<bool> = shard_li.iter().map(Option::is_some).collect();
@@ -235,7 +291,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         .reconstruct_data(&mut shard_li, chunk.stored_len as usize)
       && crc32c(&stored) == chunk.stored_crc32c
     {
-      let need_repair = candidates.len() < total_slots || {
+      let need_repair = repair.needed(true) || candidates.len() < total_slots || {
         let tried = tried_primary.borrow();
         tried
           .iter()
@@ -293,7 +349,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       },
       &mut probe,
     );
-    if found_corrupt || present.len() < total_slots {
+    if repair.needed(true) || found_corrupt || present.len() < total_slots {
       self.enqueue_repair_durable_or_mem(key).await;
     }
     Ok(data)

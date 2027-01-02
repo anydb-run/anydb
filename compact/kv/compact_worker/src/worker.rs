@@ -7,7 +7,7 @@ use anydb_spi_compact::{CompactErr, CompactResult, SstId};
 use anydb_spi_obj::{ObjStore, ObjStreamStore};
 use anydb_spi_type::JobId;
 
-use crate::runner_exec::{JobExecOpts, StagingDir, execute_one_job};
+use crate::runner_exec::{ClockOverride, JobExecOpts, StagingDir, WallMs, execute_one_job};
 
 /// Configuration for one stateless compaction worker instance.
 #[derive(Debug, Clone)]
@@ -78,7 +78,10 @@ impl<B: ObjStore + ObjStreamStore> CompactionWorker<B> {
       bottommost_level: self.cfg.bottommost_level,
       heartbeat_ms: 0,
       explicit_out_id: Some(explicit_id),
-      clock_override: Some(now_ms),
+      clock_override: ClockOverride {
+        wall: Some(WallMs(now_ms)),
+        mono: None,
+      },
       released: None,
       retry_cas: false,
       ext: claimed.ext,

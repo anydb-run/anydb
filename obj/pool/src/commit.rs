@@ -5,11 +5,13 @@ use std::rc::Rc;
 use anydb_spi_obj::{
   CodecKind, DeleteCond, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjStore, PutCond, PutMatch,
 };
+use anydb_spi_type::PoolId;
 
 use crate::{
   catalog::{
     EntryKind, GcHandoffKind, OBJ_GC_HANDOFF_PREFIX, PersistedGcHandoff, PersistedObjEntry,
-    obj_entry_key, obj_gc_handoff_key, obj_gc_handoff_prefix,
+    PoolIdxVal, encode_pool_idx_val, obj_entry_key, obj_gc_handoff_key, obj_gc_handoff_prefix,
+    obj_pool_idx_key,
   },
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
@@ -103,6 +105,38 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       }
       Err(err) => Err(err.into()),
     }
+  }
+
+  pub(crate) async fn sync_pool_idx_on_publish(
+    &self,
+    meta: &M,
+    key: &ObjKey,
+    prev_pool: Option<PoolId>,
+    new_loc: ObjLocator,
+  ) -> PoolResult<()> {
+    let idx_key = obj_pool_idx_key(new_loc.pool_id, key)?;
+    let val = encode_pool_idx_val(PoolIdxVal {
+      set_id: new_loc.set_id.0,
+      version: new_loc.version,
+      orig_len: new_loc.orig_len,
+    });
+    meta
+      .put(
+        &idx_key,
+        &val,
+        PutCond::overwrite().with_codec(CodecKind::Raw),
+      )
+      .await?;
+    if let Some(old_pool) = prev_pool
+      && old_pool != new_loc.pool_id
+    {
+      let old_idx_key = obj_pool_idx_key(old_pool, key)?;
+      match meta.delete(&old_idx_key, DeleteCond::any()).await {
+        Ok(_) | Err(ObjErr::NotFound) => {}
+        Err(err) => return Err(err.into()),
+      }
+    }
+    Ok(())
   }
 
   pub(crate) async fn delete_gc_handoff(&self, key: &ObjKey, version: u64) -> PoolResult<()> {
@@ -202,7 +236,11 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           Err(ObjErr::NotFound) => continue,
           Err(err) => return Err(err.into()),
         };
-        let handoff = PersistedGcHandoff::decode(&obj.data)?;
+        let Ok(handoff) = PersistedGcHandoff::decode(&obj.data) else {
+          let mut st = self.state.borrow_mut();
+          st.corrupt_handoff_cnt = st.corrupt_handoff_cnt.saturating_add(1);
+          continue;
+        };
         if handoff.key != key.as_str() || skip_live_ver == Some(handoff.version) {
           continue;
         }
@@ -260,8 +298,16 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           Err(ObjErr::NotFound) => continue,
           Err(err) => return Err(err.into()),
         };
-        let handoff = PersistedGcHandoff::decode(&obj.data)?;
-        let logical_key = ObjKey::parse(&handoff.key)?;
+        let Ok(handoff) = PersistedGcHandoff::decode(&obj.data) else {
+          let mut st = self.state.borrow_mut();
+          st.corrupt_handoff_cnt = st.corrupt_handoff_cnt.saturating_add(1);
+          continue;
+        };
+        let Ok(logical_key) = ObjKey::parse(&handoff.key) else {
+          let mut st = self.state.borrow_mut();
+          st.corrupt_handoff_cnt = st.corrupt_handoff_cnt.saturating_add(1);
+          continue;
+        };
         // Serialize per-key with in-flight commit/delete CAS operations before inspecting catalog state.
         let key_slot = key_locks.slot(Rc::<str>::from(logical_key.as_str()));
         let (_key_guard, _) = key_slot.lock().await;
@@ -270,7 +316,11 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           Err(ObjErr::NotFound) => continue,
           Err(err) => return Err(err.into()),
         };
-        let handoff = PersistedGcHandoff::decode(&obj.data)?;
+        let Ok(handoff) = PersistedGcHandoff::decode(&obj.data) else {
+          let mut st = self.state.borrow_mut();
+          st.corrupt_handoff_cnt = st.corrupt_handoff_cnt.saturating_add(1);
+          continue;
+        };
         if handoff.key != logical_key.as_str() {
           continue;
         }
@@ -603,6 +653,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     }
 
     gc_guard.disarm();
+    self
+      .sync_pool_idx_on_publish(&meta, key, base.live.map(|(l, _)| l.pool_id), loc)
+      .await?;
     {
       let mut st = self.state.borrow_mut();
       if let Some(needle_bytes) = input.pack_needle_bytes {

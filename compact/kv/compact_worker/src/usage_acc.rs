@@ -219,18 +219,21 @@ const fn add_entry(acc: &mut SpaceUsageDelta, kind: SpaceEntryKind, bytes: u64) 
   }
 }
 
-/// Composite production classifier routing `b'x'` keyspace keys through [`KeyspacePrefixClassifier`]
-/// and 18-byte clustered tenant keys through [`OrdSpaceClassifier`].
+/// Composite production classifier routing canonical `space_kind` (`0..=2`) tenant keys
+/// through [`OrdSpaceClassifier`] and `b'x'` keyspace keys through [`KeyspacePrefixClassifier`].
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ProdSpaceClassifier;
 
 impl SpaceKeyClassifier for ProdSpaceClassifier {
   #[inline]
   fn classify(&self, key: &[u8], val: &[u8]) -> Option<(SpaceKey, SpaceEntryKind)> {
-    if key.first() == Some(&b'x') {
+    let first = *key.first()?;
+    if key.len() >= ORD_SPACE_HEADER_LEN && first <= 2 {
+      OrdSpaceClassifier.classify(key, val)
+    } else if first == b'x' {
       KeyspacePrefixClassifier.classify(key, val)
     } else {
-      OrdSpaceClassifier.classify(key, val)
+      None
     }
   }
 }
@@ -255,8 +258,13 @@ pub fn bottommost_usage_key(scope: &str, job_id: JobId) -> CompactResult<ObjKey>
   .map_err(map_obj_err)
 }
 
-pub fn encode_bottommost_usage_report(job_id: JobId, deltas: &[SpaceUsageDelta]) -> Vec<u8> {
-  let cnt = u32::try_from(deltas.len()).unwrap_or(u32::MAX);
+/// Encodes one `.ausg` bottommost usage report, rejecting overflow past `u32::MAX` entries.
+pub fn encode_bottommost_usage_report(
+  job_id: JobId,
+  deltas: &[SpaceUsageDelta],
+) -> CompactResult<Vec<u8>> {
+  let cnt = u32::try_from(deltas.len())
+    .map_err(|_| CompactErr::InvalidInput(Box::from("bottommost usage delta count overflow")))?;
   let mut out = Vec::with_capacity(
     USAGE_REPORT_HEADER_LEN + (cnt as usize) * USAGE_REPORT_ENTRY_LEN + USAGE_REPORT_CRC_LEN,
   );
@@ -265,7 +273,7 @@ pub fn encode_bottommost_usage_report(job_id: JobId, deltas: &[SpaceUsageDelta])
   out.extend_from_slice(&0_u16.to_le_bytes());
   out.extend_from_slice(&job_id.get().to_le_bytes());
   out.extend_from_slice(&cnt.to_le_bytes());
-  for d in deltas.iter().take(cnt as usize) {
+  for d in deltas {
     out.push(d.space.space_kind);
     out.extend_from_slice(&d.space.org_id.to_le_bytes());
     out.extend_from_slice(&d.space.space_id.to_le_bytes());
@@ -276,7 +284,7 @@ pub fn encode_bottommost_usage_report(job_id: JobId, deltas: &[SpaceUsageDelta])
   out.resize(out.len() + USAGE_REPORT_CRC_LEN, 0);
   let sealed = seal_tagged_frame(&mut out);
   debug_assert!(sealed);
-  out
+  Ok(out)
 }
 
 /// Reads one little-endian integer of width `N` at `off`.

@@ -23,7 +23,9 @@ pub use crate::runner_exec::{discover_scope_li, release_worker_scope_li};
 use crate::{
   gc::{ScopeGcTracker, sweep_discovered_scopes_round},
   manifest_gc::{ManifestGcTracker, MetaGcSweepCtx, sweep_periodic_meta_gc_scopes},
-  runner_exec::{JobExecOpts, StagingDir, WorkerRetryingObj, execute_one_job, now_wall_ms},
+  runner_exec::{
+    ClockOverride, JobExecOpts, StagingDir, WorkerRetryingObj, execute_one_job, now_wall_ms,
+  },
 };
 
 const MAX_BACKOFF_MS: u64 = 5_000;
@@ -226,7 +228,7 @@ async fn execute_claimed_job<O: ObjStore + ObjStreamStore + Clone>(task: ExecTas
     bottommost_level: task.bottommost_level,
     heartbeat_ms: task.heartbeat_ms,
     explicit_out_id: None,
-    clock_override: None,
+    clock_override: ClockOverride::default(),
     released: Some(&task.released),
     retry_cas: true,
     ext: task.ext,

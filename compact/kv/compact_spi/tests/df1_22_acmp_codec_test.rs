@@ -1,5 +1,5 @@
 //! Acceptance tests for DF1_22: 34B flagless ACMP header, named `icode` wire structs with
-//! `#[icode(default)]` bidirectional evolution, zero-alloc SST slices, and detailed error diagnostics.
+//! Strict schema validation, zero-alloc SST slices, and detailed error diagnostics.
 
 use core::error::Error;
 
@@ -16,7 +16,7 @@ use anydb_spi_compact::{
 };
 use anydb_spi_type::{Epoch, JobId, ShardId};
 use crc32c_simd::Crc32cHasher;
-use icode::{Decode, Encode};
+use icode::Encode;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -146,8 +146,8 @@ fn df1_22_header_34_bytes_no_flags_and_full_record_roundtrip() -> TestResult {
 }
 
 #[test]
-fn df1_22_icode_default_bidirectional_evolution() -> TestResult {
-  // Older wire schemas missing `#[icode(default)]` tail columns.
+fn df1_22_gv7_70_rejects_truncated_wire_schemas_without_default_fallback() -> TestResult {
+  // Truncated wire schemas missing required tail columns must be rejected instead of defaulting.
   #[derive(Encode)]
   struct KeyRangeWirePrev {
     start_key: Option<Vec<u8>>,
@@ -228,11 +228,26 @@ fn df1_22_icode_default_bidirectional_evolution() -> TestResult {
     }],
   };
   let prev_frame = wrap_acmp_frame(1, 22, 0, &icode::encode(&prev_body));
-  let dec_from_prev = decode_record_detailed(&prev_frame).map_err(|e| e.to_string())?;
-  assert_eq!(dec_from_prev.state.version, 3);
-  assert_eq!(dec_from_prev.state.job_li.len(), 1);
-  assert!(dec_from_prev.state.job_li[0].err_msg.is_none());
-  assert!(dec_from_prev.job_ext_li.is_empty());
+  assert_eq!(
+    decode_record_detailed(&prev_frame),
+    Err(AcmpCorruptKind::PayloadDecode),
+    "truncated CompactionsBodyWire missing job_ext_li/epoch_pending must fail decode"
+  );
+
+  let prev_range = KeyRangeWirePrev {
+    start_key: Some(b"a".to_vec()),
+  };
+  assert!(icode::decode::<KeyRangeWire>(&icode::encode(&prev_range)).is_err());
+
+  let prev_tier = TierSpecWirePrev {
+    block_size_byte: 16 * 1024,
+    compression: CodecKind::Lz4Fast.tag(),
+    filter: 2,
+    filter_param: 10,
+    range_digest_max_len: 16,
+    small_sst_omit_filter: false,
+  };
+  assert!(icode::decode::<TierSpecWire>(&icode::encode(&prev_tier)).is_err());
 
   let prev_ext = JobExtWirePrev {
     job_id: 1,
@@ -242,14 +257,7 @@ fn df1_22_icode_default_bidirectional_evolution() -> TestResult {
     key_range: KeyRangeWirePrev {
       start_key: Some(b"a".to_vec()),
     },
-    tier_spec: Some(TierSpecWirePrev {
-      block_size_byte: 16 * 1024,
-      compression: CodecKind::Lz4Fast.tag(),
-      filter: 2,
-      filter_param: 10,
-      range_digest_max_len: 16,
-      small_sst_omit_filter: false,
-    }),
+    tier_spec: Some(prev_tier),
     max_output_bytes: 1024,
     can_drop_tombstones: false,
     input_level_li: vec![LevelSstWire {
@@ -257,53 +265,32 @@ fn df1_22_icode_default_bidirectional_evolution() -> TestResult {
       sst_id: 7,
     }],
   };
-  let dec_ext: JobExtWire = icode::decode(&icode::encode(&prev_ext))?;
-  assert_eq!(dec_ext.key_range.end_key, None);
-  assert_eq!(dec_ext.tier_spec.ok_or("missing tier_spec")?.key_domain, 0);
-  assert!(dec_ext.checkpoint.is_none());
+  assert!(icode::decode::<JobExtWire>(&icode::encode(&prev_ext)).is_err());
 
   let prev_ckpt = CheckpointWirePrev {
     resume_after_key: Some(b"m".to_vec()),
     flushed_output_sst_li: vec![15],
     processed_entry_cnt: 99,
   };
-  let dec_ckpt: CheckpointWire = icode::decode(&icode::encode(&prev_ckpt))?;
-  assert_eq!(dec_ckpt.flushed_byte, 0);
+  assert!(icode::decode::<CheckpointWire>(&icode::encode(&prev_ckpt)).is_err());
 
-  // Future wire schemas adding trailing `#[icode(default)]` fields.
-  #[derive(Encode, Decode, Default)]
-  #[icode(default)]
-  struct JobExtWireNext {
-    job_id: u64,
-    group_id: Option<u64>,
-    part_idx: u32,
-    part_cnt: u32,
-    key_range: KeyRangeWire,
-    tier_spec: Option<TierSpecWire>,
-    max_output_bytes: u64,
-    can_drop_tombstones: bool,
-    input_level_li: Vec<LevelSstWire>,
-    checkpoint: Option<CheckpointWire>,
-    mvcc_gc: Option<(u64, u64)>,
-    future_priority: u32,
-  }
-  #[derive(Encode, Decode, Default)]
-  #[icode(default)]
-  struct BodyWireNext {
-    version: u64,
-    next_job_id: u64,
-    next_sst_id: u64,
-    next_group_id: u64,
-    min_wal_seq: u64,
-    min_manifest_ver: u64,
-    protected_sst_li: Vec<u64>,
-    jobs: Vec<JobWire>,
-    job_ext_li: Vec<JobExtWireNext>,
-    epoch_pending: bool,
-    future_cluster_note: Option<String>,
-  }
+  let prev_job = JobWirePrev {
+    id: 1,
+    shard: 0,
+    target_level: 1,
+    state: CompactionJobState::Submitted as u8,
+    input_sst_li: vec![7],
+    output_sst_li: Vec::new(),
+    worker_id: None,
+    epoch: 1,
+    manifest_ver: 22,
+    published_manifest_ver: None,
+    heartbeat_ms: 0,
+  };
+  assert!(icode::decode::<JobWire>(&icode::encode(&prev_job)).is_err());
 
-  let mut next_body = BodyWireNext {
+  // Full schema roundtrip and epoch_pending enforcement remain exact.
+  let full_body = CompactionsBodyWire {
     version: 8,
     next_job_id: 5,
     next_sst_id: 20,
@@ -312,7 +299,7 @@ fn df1_22_icode_default_bidirectional_evolution() -> TestResult {
     min_manifest_ver: 2,
     protected_sst_li: vec![10],
     jobs: Vec::new(),
-    job_ext_li: vec![JobExtWireNext {
+    job_ext_li: vec![JobExtWire {
       job_id: 4,
       group_id: None,
       part_idx: 0,
@@ -321,30 +308,36 @@ fn df1_22_icode_default_bidirectional_evolution() -> TestResult {
         start_key: Some(b"b".to_vec()),
         end_key: Some(b"z".to_vec()),
       },
-      tier_spec: None,
+      tier_spec: Some(TierSpecWire {
+        block_size_byte: 16 * 1024,
+        compression: CodecKind::Lz4Fast.tag(),
+        filter: 2,
+        filter_param: 10,
+        range_digest_max_len: 16,
+        small_sst_omit_filter: false,
+        key_domain: 1,
+      }),
       max_output_bytes: 0,
       can_drop_tombstones: true,
       input_level_li: Vec::new(),
       checkpoint: None,
       mvcc_gc: None,
-      future_priority: 99,
     }],
     epoch_pending: false,
-    future_cluster_note: Some("phase-next".to_owned()),
   };
-  let next_frame = wrap_acmp_frame(2, 50, 700, &icode::encode(&next_body));
-  let dec_from_next = decode_record_detailed(&next_frame).map_err(|e| e.to_string())?;
-  assert_eq!(dec_from_next.state.version, 8);
-  assert_eq!(dec_from_next.job_ext_li.len(), 1);
+  let full_frame = wrap_acmp_frame(2, 50, 700, &icode::encode(&full_body));
+  let dec = decode_record_detailed(&full_frame).map_err(|e| e.to_string())?;
+  assert_eq!(dec.state.version, 8);
+  assert_eq!(dec.job_ext_li.len(), 1);
   assert_eq!(
-    dec_from_next.job_ext_li[0].job_id,
+    dec.job_ext_li[0].job_id,
     JobId::new(4).ok_or("invalid job id")?
   );
-  assert!(dec_from_next.job_ext_li[0].can_drop_tombstones);
+  assert!(dec.job_ext_li[0].can_drop_tombstones);
 
-  // Unknown fields must not mask a reservation, even if both schemas have evolved.
-  next_body.epoch_pending = true;
-  let reserved = wrap_acmp_frame(2, 50, 700, &icode::encode(&next_body));
+  let mut reserved_body = full_body;
+  reserved_body.epoch_pending = true;
+  let reserved = wrap_acmp_frame(2, 50, 700, &icode::encode(&reserved_body));
   assert_eq!(
     decode_record_detailed(&reserved),
     Err(AcmpCorruptKind::EpochTransition(Epoch(2))),
@@ -353,9 +346,8 @@ fn df1_22_icode_default_bidirectional_evolution() -> TestResult {
 }
 
 #[test]
-fn ul1_29_older_v8_body_with_extensions_and_no_pending_flag_roundtrips() -> TestResult {
-  #[derive(Encode, Decode, Default, PartialEq, Eq, Debug)]
-  #[icode(default)]
+fn ul1_29_older_v8_body_without_pending_flag_is_rejected() -> TestResult {
+  #[derive(Encode)]
   struct BodyBeforeHandover {
     version: u64,
     next_job_id: u64,
@@ -373,6 +365,9 @@ fn ul1_29_older_v8_body_with_extensions_and_no_pending_flag_roundtrips() -> Test
     next_job_id: 5,
     next_sst_id: 20,
     next_group_id: 3,
+    min_wal_seq: 0,
+    min_manifest_ver: 0,
+    protected_sst_li: Vec::new(),
     job_ext_li: vec![JobExtWire {
       job_id: 4,
       part_cnt: 1,
@@ -385,16 +380,13 @@ fn ul1_29_older_v8_body_with_extensions_and_no_pending_flag_roundtrips() -> Test
       state: CompactionJobState::Submitted as u8,
       ..JobWire::default()
     }],
-    ..BodyBeforeHandover::default()
   };
   let encoded = icode::encode(&body);
   let old = wrap_acmp_frame_with_ver(8, 2, 50, 700, &encoded);
-  let rec = decode_record_detailed(&old).map_err(|e| e.to_string())?;
-  assert_eq!(rec.job_ext_li[0].mvcc_safe_point(Epoch(2)), Some(500));
-  let written = encode_record(&rec)?;
   assert_eq!(
-    icode::decode::<BodyBeforeHandover>(&written[HEADER_LEN..])?,
-    body
+    decode_record_detailed(&old),
+    Err(AcmpCorruptKind::PayloadDecode),
+    "truncated v8 body missing epoch_pending must be rejected"
   );
   let legacy = wrap_acmp_frame_with_ver(7, 2, 50, 700, &encoded);
   assert_eq!(

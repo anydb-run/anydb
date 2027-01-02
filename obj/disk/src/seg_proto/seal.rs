@@ -97,15 +97,12 @@ impl SealFooter {
 
 /// Optional `icode`-encoded variable metadata extension at the tail of the seal metadata body.
 ///
-/// Uses native `#[icode(default)]` trailing-field evolution so older readers ignore
-/// appended tail columns without manual TLV tag-length-value wrapping.
+/// Requires explicit `tier_id` and `dict_id` fields; empty buffers map to [`Self::default`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, icode::Encode, icode::Decode)]
 pub struct SealMetaExt {
   /// Optional `TierProfile` identifier (`None` if unassigned).
-  #[icode(default)]
   pub tier_id: Option<u16>,
   /// Optional shared Zstd dictionary identifier (`None` if unassigned).
-  #[icode(default)]
   pub dict_id: Option<u32>,
 }
 

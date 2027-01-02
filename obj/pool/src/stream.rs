@@ -1,13 +1,8 @@
 //! Bounded-memory stripe/chunk streaming (`ObjStreamStore`) for `PoolCluster` (`O06`).
 
-use core::{
-  future::{Future, poll_fn},
-  mem,
-  ops::Range,
-  pin::{Pin, pin},
-  task::{Context, Poll},
-  time::Duration,
-};
+mod prefetch;
+
+use core::{future::Future, mem, ops::Range, time::Duration};
 use std::{rc::Rc, time::Instant};
 
 use anydb_spi_obj::{
@@ -16,147 +11,20 @@ use anydb_spi_obj::{
   StreamPutInit, UnsupportedPinned,
 };
 use hio_exec::now_instant;
+use prefetch::{PrefetchRing, deliver_buf_with_ring};
 
 use crate::{
   catalog::make_chunk_shard_key,
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
-  io::{CasCommitInput, ChunkWriteReq, ReadTarget},
+  io::{
+    CasCommitInput, ChunkSlot, ChunkWriteOut, ChunkWriteOwnedReq, ReadTarget,
+    WRITE_PIPELINE_WINDOW, drain_chunk_window, pull_while_driving,
+  },
   types::{ChunkMeta, DEFAULT_HOT_CHUNK_BYTE, PoolCodec, chunk_limit_for_profile},
 };
 
 const MAX_RANGE_WINDOW_BYTES: usize = DEFAULT_HOT_CHUNK_BYTE;
-/// Maximum number of chunks or range windows prefetched ahead of stream delivery.
-const STREAM_PREFETCH_WINDOW: usize = 3;
-
-enum PrefetchSlot<Fut, T> {
-  Empty,
-  InFlight { seq: usize, fut: Pin<Box<Fut>> },
-  Ready { seq: usize, res: PoolResult<T> },
-}
-
-struct PrefetchRing<Fut, T> {
-  slots: [PrefetchSlot<Fut, T>; STREAM_PREFETCH_WINDOW],
-  next_fetch: usize,
-  next_deliver: usize,
-  end_seq: usize,
-}
-
-impl<Fut, T> PrefetchRing<Fut, T>
-where
-  Fut: Future<Output = PoolResult<T>>,
-{
-  fn new(start_seq: usize, end_seq: usize) -> Self {
-    Self {
-      slots: [
-        PrefetchSlot::Empty,
-        PrefetchSlot::Empty,
-        PrefetchSlot::Empty,
-      ],
-      next_fetch: start_seq,
-      next_deliver: start_seq,
-      end_seq,
-    }
-  }
-
-  fn refill(&mut self, make_fut: &mut impl FnMut(usize) -> Fut) {
-    while self.next_fetch < self.end_seq
-      && self.next_fetch.saturating_sub(self.next_deliver) < STREAM_PREFETCH_WINDOW
-    {
-      let seq = self.next_fetch;
-      let idx = seq % STREAM_PREFETCH_WINDOW;
-      if !matches!(self.slots[idx], PrefetchSlot::Empty) {
-        break;
-      }
-      self.slots[idx] = PrefetchSlot::InFlight {
-        seq,
-        fut: Box::pin(make_fut(seq)),
-      };
-      self.next_fetch += 1;
-    }
-  }
-
-  fn poll_inflight(&mut self, cx: &mut Context<'_>) {
-    for slot in &mut self.slots {
-      if let PrefetchSlot::InFlight { seq, fut } = slot
-        && let Poll::Ready(res) = fut.as_mut().poll(cx)
-      {
-        let seq = *seq;
-        *slot = PrefetchSlot::Ready { seq, res };
-      }
-    }
-  }
-
-  async fn next_item(&mut self, make_fut: &mut impl FnMut(usize) -> Fut) -> Option<PoolResult<T>> {
-    if self.next_deliver >= self.end_seq {
-      return None;
-    }
-    self.refill(make_fut);
-    let target_seq = self.next_deliver;
-    let target_idx = target_seq % STREAM_PREFETCH_WINDOW;
-    poll_fn(|cx| {
-      self.poll_inflight(cx);
-      if matches!(
-        self.slots[target_idx],
-        PrefetchSlot::Ready { seq, .. } if seq == target_seq
-      ) {
-        Poll::Ready(())
-      } else {
-        Poll::Pending
-      }
-    })
-    .await;
-    let slot = mem::replace(&mut self.slots[target_idx], PrefetchSlot::Empty);
-    self.next_deliver += 1;
-    self.refill(make_fut);
-    match slot {
-      PrefetchSlot::Ready { res, .. } => Some(res),
-      PrefetchSlot::Empty | PrefetchSlot::InFlight { .. } => None,
-    }
-  }
-}
-
-async fn call_on_chunk_with_ring<OFut, PFut, T>(
-  ring: &mut PrefetchRing<PFut, T>,
-  fut: OFut,
-) -> ObjResult<()>
-where
-  OFut: Future<Output = ObjResult<()>>,
-  PFut: Future<Output = PoolResult<T>>,
-{
-  let mut pinned = pin!(fut);
-  poll_fn(|cx| {
-    ring.poll_inflight(cx);
-    pinned.as_mut().poll(cx)
-  })
-  .await
-}
-
-async fn deliver_buf_with_ring<F, OFut, PFut, T>(
-  ring: &mut PrefetchRing<PFut, T>,
-  mut buf: Vec<u8>,
-  slice: Range<usize>,
-  chunk_byte: usize,
-  on_chunk: &mut F,
-) -> ObjResult<u64>
-where
-  F: FnMut(Vec<u8>) -> OFut,
-  OFut: Future<Output = ObjResult<()>>,
-  PFut: Future<Output = PoolResult<T>>,
-{
-  let slice_len = slice.end - slice.start;
-  if slice.start == 0 && slice_len <= chunk_byte {
-    buf.truncate(slice.end);
-    call_on_chunk_with_ring(ring, on_chunk(buf)).await?;
-    return Ok(slice_len as u64);
-  }
-  let mut sent = 0_u64;
-  for part in buf[slice].chunks(chunk_byte) {
-    sent = sent.saturating_add(part.len() as u64);
-    call_on_chunk_with_ring(ring, on_chunk(part.to_vec())).await?;
-  }
-  Ok(sent)
-}
 
 struct StreamReadCtx<'a, B> {
   key: &'a ObjKey,
@@ -247,7 +115,9 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> ObjStreamStor
     );
     gc_guard.attach_tail_cancel(Rc::clone(&prep.tail_cancel));
 
-    let mut chunk_metas: Vec<ChunkMeta> = Vec::new();
+    let mut chunk_outs: Vec<Option<ChunkWriteOut>> = Vec::new();
+    let mut in_flight: Vec<ChunkSlot<_>> = Vec::with_capacity(WRITE_PIPELINE_WINDOW);
+    let shard_pool = self.state.borrow().shard_pool.clone();
     let mut any_compressed_codec = None;
     let mut all_high_entropy = true;
     let mut any_partial_write = false;
@@ -256,46 +126,26 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> ObjStreamStor
 
     // Only the staging phase owns unpublished shards. A catalog error may follow a successful CAS.
     let staged = async {
-      let mut write = async |raw_chunk: &[u8], precomputed_crc32c| -> ObjResult<()> {
-        // Include a failed write: a subset of drives may already have accepted the chunk.
-        attempted = attempted
-          .checked_add(1)
-          .ok_or_else(|| ObjErr::InvalidArg("chunk count overflow".into()))?;
-        gc_guard.record_chunk(attempted);
-        let out = match self
-          .write_chunk_shards(
-            &init.key,
-            &prep,
-            ChunkWriteReq {
-              chunk_idx: chunk_metas.len(),
-              raw_chunk,
-              cond: &init.cond,
-              precomputed_crc32c,
-            },
-          )
-          .await
-        {
-          Ok(out) => out,
-          Err((err, abandoned)) => {
-            any_abandoned_inflight |= abandoned;
-            return Err(ObjErr::from(err));
-          }
-        };
-        any_abandoned_inflight |= out.abandoned_inflight;
-        any_partial_write |= !out.all_written;
-        all_high_entropy &= out.meta.high_entropy_hint;
-        if out.meta.codec != CodecKind::Raw && any_compressed_codec.is_none() {
-          any_compressed_codec = Some(out.meta.codec);
-        }
-        chunk_metas.push(out.meta);
-        Ok(())
-      };
-
-      let mut work_buf = Vec::with_capacity(init.chunk_byte.min(chunk_limit));
+      let mut work_buf = shard_pool.acquire(init.chunk_byte.min(chunk_limit));
       let mut hasher = ChecksumHasher::new(init.checksum_alg);
       let mut orig_len = 0_u64;
-      while let Some(piece) = next_chunk().await? {
+      loop {
+        let piece_opt = if in_flight.is_empty() {
+          next_chunk().await?
+        } else {
+          match pull_while_driving(next_chunk(), &mut in_flight, &mut chunk_outs).await {
+            Ok(piece) => piece,
+            Err((err, abandoned)) => {
+              any_abandoned_inflight |= abandoned;
+              return Err(err);
+            }
+          }
+        };
+        let Some(piece) = piece_opt else {
+          break;
+        };
         if piece.len() > init.chunk_byte {
+          shard_pool.release(work_buf);
           return Err(ObjErr::InvalidArg(
             format!(
               "chunk length {} exceeds chunk_byte {}",
@@ -314,21 +164,82 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> ObjStreamStor
           work_buf.extend_from_slice(&rest[..take]);
           rest = &rest[take..];
           if work_buf.len() == chunk_limit {
-            write(&work_buf, None).await?;
-            work_buf.clear();
+            if in_flight.len() >= WRITE_PIPELINE_WINDOW
+              && let Err((err, abandoned)) =
+                drain_chunk_window(&mut in_flight, &mut chunk_outs, WRITE_PIPELINE_WINDOW - 1).await
+            {
+              any_abandoned_inflight |= abandoned;
+              return Err(ObjErr::from(err));
+            }
+            let chunk_idx = chunk_outs.len();
+            attempted = attempted
+              .checked_add(1)
+              .ok_or_else(|| ObjErr::InvalidArg("chunk count overflow".into()))?;
+            gc_guard.record_chunk(attempted);
+            let owned = mem::replace(&mut work_buf, shard_pool.acquire(chunk_limit));
+            chunk_outs.push(None);
+            let req = ChunkWriteOwnedReq {
+              chunk_idx,
+              raw_chunk: owned,
+              cond: &init.cond,
+              precomputed_crc32c: None,
+            };
+            in_flight.push((
+              chunk_idx,
+              Box::pin(self.write_owned_chunk_shards(&init.key, &prep, req)),
+            ));
           }
         }
       }
 
       let digest = hasher.finalize();
       if !work_buf.is_empty() || orig_len == 0 {
+        if in_flight.len() >= WRITE_PIPELINE_WINDOW
+          && let Err((err, abandoned)) =
+            drain_chunk_window(&mut in_flight, &mut chunk_outs, WRITE_PIPELINE_WINDOW - 1).await
+        {
+          any_abandoned_inflight |= abandoned;
+          return Err(ObjErr::from(err));
+        }
         let crc = (orig_len == work_buf.len() as u64 && digest.alg == ChecksumAlg::Crc32c)
           .then_some(digest.value);
-        write(&work_buf, crc).await?;
+        let chunk_idx = chunk_outs.len();
+        attempted = attempted
+          .checked_add(1)
+          .ok_or_else(|| ObjErr::InvalidArg("chunk count overflow".into()))?;
+        gc_guard.record_chunk(attempted);
+        chunk_outs.push(None);
+        let req = ChunkWriteOwnedReq {
+          chunk_idx,
+          raw_chunk: work_buf,
+          cond: &init.cond,
+          precomputed_crc32c: crc,
+        };
+        in_flight.push((
+          chunk_idx,
+          Box::pin(self.write_owned_chunk_shards(&init.key, &prep, req)),
+        ));
+      } else {
+        shard_pool.release(work_buf);
+      }
+      if let Err((err, abandoned)) = drain_chunk_window(&mut in_flight, &mut chunk_outs, 0).await {
+        any_abandoned_inflight |= abandoned;
+        return Err(ObjErr::from(err));
       }
       Ok((digest, orig_len))
     }
     .await;
+    drop(in_flight);
+    let mut chunk_metas = Vec::with_capacity(chunk_outs.len());
+    for out in chunk_outs.into_iter().flatten() {
+      any_abandoned_inflight |= out.abandoned_inflight;
+      any_partial_write |= !out.all_written;
+      all_high_entropy &= out.meta.high_entropy_hint;
+      if out.meta.codec != CodecKind::Raw && any_compressed_codec.is_none() {
+        any_compressed_codec = Some(out.meta.codec);
+      }
+      chunk_metas.push(out.meta);
+    }
     let (digest, orig_len) = match staged {
       Ok(result) => {
         drop(write_pin);

@@ -104,8 +104,8 @@ struct TestGcIntent {
   version: u64,
   chunk_cnt: u32,
   key: String,
-  #[icode(default)]
   origin: TestGcOrigin,
+  next_chunk_idx: u32,
 }
 
 async fn insert_gc_intent(
@@ -124,6 +124,7 @@ async fn insert_gc_intent(
     chunk_cnt,
     key: key.as_str().to_owned(),
     origin,
+    next_chunk_idx: 0,
   }));
   raw.extend_from_slice(&crc32c(&raw).to_le_bytes());
   let gkey = k(&format!(

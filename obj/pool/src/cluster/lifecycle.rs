@@ -120,7 +120,12 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       (st.meta_store.clone(), st.cluster_gen)
     };
     let (cur_gen, mut topo) = match load_persisted_topo(&meta).await? {
-      Some(pt) => (pt.cluster_gen.max(mem_gen), pt),
+      Some(pt) => {
+        if pt.cluster_gen > mem_gen {
+          return Err(PoolErr::StaleTicket);
+        }
+        (pt.cluster_gen.max(mem_gen), pt)
+      }
       None => (mem_gen, self.snapshot_topology(mem_gen)),
     };
     let next_gen = cur_gen.saturating_add(1);

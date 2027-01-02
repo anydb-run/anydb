@@ -1,11 +1,11 @@
 //! Compact zero-heap-allocation `(KeyHash, Slot)` index and per-region live accounting.
 
-use core::mem::size_of;
+use core::mem::{size_of, take};
 use std::{collections::VecDeque, rc::Rc};
 
 use hio_fs::File;
 use hio_trait::FsExtDriver;
-use ihash::{HashMap, hash64};
+use ihash::{HashMap, HashSet, HashSetExt, hash64};
 
 use super::round_up;
 use crate::format::{BATCH_HDR_LEN, BATCH_TAIL_LEN, ENTRY_HDR_LEN, encode_tombstone_into};
@@ -97,6 +97,8 @@ pub(super) struct RegionMeta<D: FsExtDriver> {
   pub(super) file: Option<Rc<File<D>>>,
   pub(super) quarantined: bool,
   pub(super) recover_quarantined: bool,
+  pub(super) pending_tmp_cleanup: bool,
+  pub(super) hot_keys: Vec<KeyHash>,
 }
 
 impl<D: FsExtDriver> RegionMeta<D> {
@@ -110,6 +112,8 @@ impl<D: FsExtDriver> RegionMeta<D> {
       file: None,
       quarantined: false,
       recover_quarantined: false,
+      pending_tmp_cleanup: false,
+      hot_keys: Vec::new(),
     }
   }
 }
@@ -256,14 +260,39 @@ impl<D: FsExtDriver> CacheState<D> {
     }
   }
 
-  pub(super) fn bump_hit_if_same(&mut self, kh: KeyHash, expected: Slot) {
+  pub(super) fn bump_hit_if_same(&mut self, kh: KeyHash, expected: Slot, hot_hit_threshold: u8) {
+    let mut crossed_threshold = None;
     if let Some(cur) = self.index.get_mut(&kh)
       && cur.same_entry(expected)
     {
       let rid = cur.region_id();
       let epoch = self.region_li[rid].epoch;
       if epoch != 0 && (epoch as u32) == cur.epoch_lo() {
+        let prev_hits = cur.hits();
         cur.bump_hit();
+        if prev_hits < hot_hit_threshold && cur.hits() >= hot_hit_threshold {
+          crossed_threshold = Some((rid, epoch));
+        }
+      }
+    }
+    if let Some((rid, epoch)) = crossed_threshold {
+      self.region_li[rid].hot_keys.push(kh);
+      let prune_cap = (self.region_li[rid].live_entries as usize)
+        .saturating_mul(2)
+        .max(1024);
+      if self.region_li[rid].hot_keys.len() > prune_cap {
+        let mut seen = HashSet::with_capacity(self.region_li[rid].live_entries as usize);
+        let index = &self.index;
+        let mut hot = take(&mut self.region_li[rid].hot_keys);
+        hot.retain(|&cand_kh| {
+          index.get(&cand_kh).is_some_and(|slot| {
+            slot.region_id() == rid
+              && (epoch as u32) == slot.epoch_lo()
+              && slot.hits() >= hot_hit_threshold
+              && seen.insert(cand_kh)
+          })
+        });
+        self.region_li[rid].hot_keys = hot;
       }
     }
   }
@@ -302,10 +331,12 @@ impl<D: FsExtDriver> CacheState<D> {
       self.evicted_region_cnt = self.evicted_region_cnt.saturating_add(1);
     }
     let quarantined = meta.quarantined;
+    let pending_tmp_cleanup = meta.pending_tmp_cleanup;
     let existing = meta.file.take();
     *meta = RegionMeta {
       file: existing,
       quarantined,
+      pending_tmp_cleanup,
       ..RegionMeta::empty(align as u64)
     };
     if region_id == self.active_id {

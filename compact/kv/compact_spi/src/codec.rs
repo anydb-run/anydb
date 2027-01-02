@@ -165,24 +165,22 @@ impl AcmpCorruptKind {
   }
 }
 
-/// Named `icode` wire representation of [`CompactionRange`] with `#[icode(default)]` tail evolution.
+/// Named `icode` wire representation of [`CompactionRange`] requiring full-field decoding.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct KeyRangeWire {
   /// Inclusive start user key bound.
   pub start_key: Option<Vec<u8>>,
   /// Exclusive end user key bound.
-  #[icode(default)]
   pub end_key: Option<Vec<u8>>,
 }
 
 #[derive(Encode)]
 struct KeyRangeWireView<'a> {
   start_key: Option<&'a [u8]>,
-  #[icode(default)]
   end_key: Option<&'a [u8]>,
 }
 
-/// Named `icode` wire representation of [`JobTierSpec`] with `#[icode(default)]` tail evolution.
+/// Named `icode` wire representation of [`JobTierSpec`] requiring full-field decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Encode, Decode)]
 pub struct TierSpecWire {
   /// Target uncompressed data block size in bytes.
@@ -198,7 +196,6 @@ pub struct TierSpecWire {
   /// Omit static filter blocks on small SSTs.
   pub small_sst_omit_filter: bool,
   /// Point-filter key hash domain tag (`FilterKeyDomain`).
-  #[icode(default)]
   pub key_domain: u8,
 }
 
@@ -229,7 +226,7 @@ const fn filter_policy_from_wire(tag: u8, param: u8) -> Result<FilterPolicy, Acm
   }
 }
 
-/// Named `icode` wire representation of [`SubcompactionCheckpoint`] with `#[icode(default)]` tail evolution.
+/// Named `icode` wire representation of [`SubcompactionCheckpoint`] requiring full-field decoding.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct CheckpointWire {
   /// Largest flushed user key covered by checkpoint outputs.
@@ -239,7 +236,6 @@ pub struct CheckpointWire {
   /// Count of deduplicated entries flushed so far.
   pub processed_entry_cnt: u64,
   /// Cumulative encoded bytes flushed so far.
-  #[icode(default)]
   pub flushed_byte: u64,
 }
 
@@ -248,7 +244,6 @@ struct CheckpointWireView<'a> {
   resume_after_key: Option<&'a [u8]>,
   flushed_output_sst_li: &'a [u64],
   processed_entry_cnt: u64,
-  #[icode(default)]
   flushed_byte: u64,
 }
 
@@ -261,7 +256,7 @@ pub struct LevelSstWire {
   pub sst_id: u64,
 }
 
-/// Named `icode` wire representation of [`JobExtMeta`] with `#[icode(default)]` tail evolution.
+/// Named `icode` wire representation of [`JobExtMeta`] requiring full-field decoding.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct JobExtWire {
   /// Job identifier matching [`CompactionJob::id`].
@@ -283,10 +278,8 @@ pub struct JobExtWire {
   /// Authoritative `(level, sst_id)` input pairs.
   pub input_level_li: Vec<LevelSstWire>,
   /// Optional incremental resume checkpoint.
-  #[icode(default)]
   pub checkpoint: Option<CheckpointWire>,
   /// Optional (compactor epoch, GC safe point) bound to this job.
-  #[icode(default)]
   pub mvcc_gc: Option<(u64, u64)>,
 }
 
@@ -301,13 +294,11 @@ struct JobExtWireView<'a> {
   max_output_bytes: u64,
   can_drop_tombstones: bool,
   input_level_li: Vec<LevelSstWire>,
-  #[icode(default)]
   checkpoint: Option<CheckpointWireView<'a>>,
-  #[icode(default)]
   mvcc_gc: Option<(u64, u64)>,
 }
 
-/// Named `icode` wire representation of [`CompactionJob`] with `#[icode(default)]` tail evolution.
+/// Named `icode` wire representation of [`CompactionJob`] requiring full-field decoding.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Encode, Decode)]
 pub struct JobWire {
   /// Non-zero compaction job identifier.
@@ -333,7 +324,6 @@ pub struct JobWire {
   /// Last worker heartbeat timestamp in milliseconds.
   pub heartbeat_ms: u64,
   /// Terminal failure message when the job failed.
-  #[icode(default)]
   pub err_msg: Option<String>,
 }
 
@@ -350,7 +340,6 @@ struct JobWireView<'a> {
   manifest_ver: u64,
   published_manifest_ver: Option<u64>,
   heartbeat_ms: u64,
-  #[icode(default)]
   err_msg: Option<&'a str>,
 }
 
@@ -374,10 +363,8 @@ pub struct CompactionsBodyWire {
   /// Tracked compaction jobs.
   pub jobs: Vec<JobWire>,
   /// Extended subcompaction and tier metadata entries.
-  #[icode(default)]
   pub job_ext_li: Vec<JobExtWire>,
   /// The header epoch is reserved but not yet published to workers.
-  #[icode(default)]
   pub epoch_pending: bool,
 }
 
@@ -391,9 +378,7 @@ struct CompactionsBodyWireView<'a> {
   min_manifest_ver: u64,
   protected_sst_li: &'a [u64],
   jobs: Vec<JobWireView<'a>>,
-  #[icode(default)]
   job_ext_li: Vec<JobExtWireView<'a>>,
-  #[icode(default)]
   epoch_pending: bool,
 }
 

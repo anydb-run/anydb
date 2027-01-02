@@ -332,6 +332,19 @@ fn sy1_43_partial_write_and_drive_recovery_wake_repair_loop() -> TestRes {
       )
       .await
       .map_err(|e| e.to_string())?;
+    assert_eq!(cluster.drive_health("p1-d2"), DriveHealth::Returning);
+    for idx in 1..3_u32 {
+      let next_key =
+        ObjKey::parse(&format!("sy1_43/cb-recover-{idx}")).map_err(|e| e.to_string())?;
+      cluster
+        .put_ec(
+          &next_key,
+          &data,
+          PutCond::if_absent().with_codec(CodecKind::Raw),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    }
     assert_eq!(cluster.drive_health("p1-d2"), DriveHealth::Healthy);
     assert!(cluster.take_recovery_sweep());
     Ok(())
@@ -521,8 +534,8 @@ fn gv1_16_silent_corruption_probe_flags_only_corrupt_drives_and_keeps_serving() 
       cluster.get_ec(&key).await.map_err(|e| e.to_string())?,
       payload
     );
-    assert_eq!(cluster.drive_health("p1-d0"), DriveHealth::Degraded);
-    assert_eq!(cluster.drive_health("p1-d4"), DriveHealth::Degraded);
+    assert_eq!(cluster.drive_health("p1-d0"), DriveHealth::Suspect);
+    assert_eq!(cluster.drive_health("p1-d4"), DriveHealth::Suspect);
     assert_eq!(cluster.drive_health("p1-d1"), DriveHealth::Healthy);
     assert_eq!(cluster.drive_health("p1-d2"), DriveHealth::Healthy);
     assert_eq!(cluster.drive_health("p1-d3"), DriveHealth::Healthy);

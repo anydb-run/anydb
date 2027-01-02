@@ -38,3 +38,10 @@ zerocopy.workspace = true
 [dev-dependencies]
 anydb_mock_obj.workspace = true
 hio = { workspace = true, features = ["macro", "fs"] }
+
+[features]
+test-support = []
+
+[[test]]
+name = "wave1_scratch_reclaim_test"
+required-features = ["test-support"]

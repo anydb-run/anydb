@@ -34,7 +34,10 @@ fn hi1_46_usage_report_keeps_legacy_wire_format() -> Result<(), Box<dyn StdError
     meta_byte: 512,
     obj_cnt: 7,
   }];
-  let raw = encode_bottommost_usage_report(job_id, &deltas);
+  let raw = wrap(
+    encode_bottommost_usage_report(job_id, &deltas),
+    "encode report",
+  )?;
   let mut expected = Vec::new();
   expected.extend_from_slice(&USAGE_REPORT_MAGIC);
   expected.extend_from_slice(&USAGE_REPORT_VER.to_le_bytes());

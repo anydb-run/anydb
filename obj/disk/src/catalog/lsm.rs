@@ -1,5 +1,7 @@
 //! Tiered immutable LSM catalog segments (`catalog.man` + `L0..Ln` `CatalogIndex` metadata).
 
+mod cleanup;
+
 use std::{
   cell::Cell,
   cmp::Ordering,
@@ -10,6 +12,8 @@ use std::{
 };
 
 use anydb_spi_obj::{ObjErr, ObjResult};
+pub(crate) use cleanup::clean_catalog_leftovers;
+use cleanup::parse_lsm_seg_name;
 use hio_fs::{OpenOpt, read as hio_read, read_dir, remove_file, rename, sync_dir};
 use icode::{Decode, Encode};
 use ihash::{HashMap, HashSet};
@@ -51,9 +55,7 @@ struct ManifestBody {
   seg_snap_gen: u64,
   seg_log_len: u64,
   seg_log_crc: u32,
-  #[icode(default)]
   pub active_boundary: Option<ActiveSegBoundary>,
-  #[icode(default)]
   pub seg_tombstones: Vec<(u64, u64)>,
 }
 
@@ -83,9 +85,6 @@ impl LsmSegment {
 
   #[inline]
   pub(crate) fn contains_key(&self, key: &[u8]) -> bool {
-    if self.level == 0 {
-      return true;
-    }
     if self.idx.leaf_cnt() == 0 {
       return false;
     }
@@ -94,9 +93,6 @@ impl LsmSegment {
 
   #[inline]
   pub(crate) fn overlaps_range(&self, start: &[u8], upper_excl: Option<&[u8]>) -> bool {
-    if self.level == 0 {
-      return true;
-    }
     if self.idx.leaf_cnt() == 0 {
       return false;
     }
@@ -131,7 +127,7 @@ pub(crate) struct CatalogLsm {
   seg_log_crc: u32,
 }
 
-fn map_io(err: impl Into<StdIoError>) -> ObjErr {
+pub(super) fn map_io(err: impl Into<StdIoError>) -> ObjErr {
   let io = err.into();
   if io.kind() == ErrorKind::NotFound {
     ObjErr::NotFound
@@ -143,40 +139,6 @@ fn map_io(err: impl Into<StdIoError>) -> ObjErr {
 #[inline]
 pub(crate) fn seg_file_name(seg_gen: u64) -> String {
   format!("lsm_{seg_gen:06}.idx")
-}
-
-#[inline]
-fn parse_lsm_seg_name(name: &str) -> Option<u64> {
-  name
-    .strip_prefix("lsm_")?
-    .strip_suffix(".idx")?
-    .parse::<u64>()
-    .ok()
-}
-
-#[inline]
-fn parse_lsm_tmp_name(name: &str) -> Option<u64> {
-  let inner = name.strip_prefix("lsm_")?.strip_suffix(".idx.tmp")?;
-  inner.split('.').next()?.parse::<u64>().ok()
-}
-
-#[inline]
-fn is_staged_compact_tmp_name(name: &str) -> bool {
-  let Some(inner) = name
-    .strip_prefix("lsm_")
-    .and_then(|s| s.strip_suffix(".idx.tmp"))
-  else {
-    return false;
-  };
-  let Some((gen_part, tag)) = inner.split_once('.') else {
-    return false;
-  };
-  let Some((pid_part, seq_part)) = tag.strip_prefix('c').and_then(|t| t.split_once('_')) else {
-    return false;
-  };
-  gen_part.parse::<u64>().is_ok()
-    && pid_part.parse::<u32>().is_ok()
-    && seq_part.parse::<u64>().is_ok()
 }
 
 #[inline]
@@ -487,15 +449,48 @@ impl CatalogLsm {
     key: &[u8],
     stats: &mut CatalogScanStats,
   ) -> ObjResult<Option<CatalogEntry>> {
-    for seg in self.segments.iter() {
-      if !seg.contains_key(key) {
-        continue;
+    let segs = self.segments.as_slice();
+    let mut i = 0usize;
+    while i < segs.len() {
+      let level = segs[i].level;
+      let level_end = i + segs[i..].partition_point(|s| s.level == level);
+      let level_segs = &segs[i..level_end];
+      if level == 0 {
+        for seg in level_segs {
+          if !seg.contains_key(key) {
+            continue;
+          }
+          match seg.idx.get_slot(key, stats).await? {
+            Some(CatalogSlot::Put(entry)) => return Ok(Some(entry)),
+            Some(CatalogSlot::Tombstone { .. }) => return Ok(None),
+            None => {}
+          }
+        }
+      } else {
+        // Level >= 1 segments are ordered by ascending `min_key` with disjoint key ranges.
+        let upper = level_segs.partition_point(|s| s.min_key.as_slice() <= key);
+        let mut scan_start = upper;
+        while scan_start > 0 {
+          let prev = &level_segs[scan_start - 1];
+          if prev.idx.leaf_cnt() == 0 || prev.has_unbounded_keys() || prev.max_key.as_slice() >= key
+          {
+            scan_start -= 1;
+          } else {
+            break;
+          }
+        }
+        for seg in &level_segs[scan_start..upper] {
+          if !seg.contains_key(key) {
+            continue;
+          }
+          match seg.idx.get_slot(key, stats).await? {
+            Some(CatalogSlot::Put(entry)) => return Ok(Some(entry)),
+            Some(CatalogSlot::Tombstone { .. }) => return Ok(None),
+            None => {}
+          }
+        }
       }
-      match seg.idx.get_slot(key, stats).await? {
-        Some(CatalogSlot::Put(entry)) => return Ok(Some(entry)),
-        Some(CatalogSlot::Tombstone { .. }) => return Ok(None),
-        None => {}
-      }
+      i = level_end;
     }
     Ok(None)
   }
@@ -741,48 +736,4 @@ impl CatalogLsm {
       obsolete,
     )))
   }
-}
-
-/// Removes stale `.tmp` artifacts (and orphaned `lsm_*.idx`/`seg_table.*` files when solo) under `catalog.lock`.
-///
-/// Any `lsm_<gen>.idx` or `lsm_<gen>.idx.tmp` whose generation is in `pinned_seg_gens` is preserved.
-pub(crate) async fn clean_catalog_leftovers(
-  catalog_dir: &Path,
-  lsm: &CatalogLsm,
-  pinned_seg_gens: &HashSet<u64>,
-  remove_orphan_lsm: bool,
-) -> ObjResult<()> {
-  let entries = read_dir(&*hio::current_driver(), catalog_dir)
-    .await
-    .map_err(map_io)?;
-  let keep_seg_snap = lsm.seg_snap_gen();
-  for entry in entries {
-    if entry.is_dir {
-      continue;
-    }
-    let Some(name) = entry.name_str() else {
-      continue;
-    };
-    let is_pinned_tmp = parse_lsm_tmp_name(name).is_some_and(|g| pinned_seg_gens.contains(&g));
-    // In shared mode another live handle may be writing a staged compaction temp file unlocked.
-    let preserve_shared_compact_tmp = !remove_orphan_lsm && is_staged_compact_tmp_name(name);
-    let is_orphan_idx = remove_orphan_lsm
-      && parse_lsm_seg_name(name).is_some_and(|seg_gen| {
-        !lsm.contains_seg_gen(seg_gen) && !pinned_seg_gens.contains(&seg_gen)
-      });
-    let is_orphan_seg_tab = remove_orphan_lsm
-      && parse_seg_table_gen(name).is_some_and(|snap_gen| snap_gen != keep_seg_snap);
-    let should_remove = (name.ends_with(".tmp") && !is_pinned_tmp && !preserve_shared_compact_tmp)
-      || is_orphan_idx
-      || is_orphan_seg_tab;
-    if !should_remove {
-      continue;
-    }
-    match remove_file(&*hio::current_driver(), &catalog_dir.join(name)).await {
-      Ok(()) => {}
-      Err(err) if StdIoError::from(err).kind() == ErrorKind::NotFound => {}
-      Err(err) => return Err(map_io(err)),
-    }
-  }
-  Ok(())
 }

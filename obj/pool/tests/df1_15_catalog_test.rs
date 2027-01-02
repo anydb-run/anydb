@@ -518,9 +518,7 @@ struct MirrorManifest {
   live_entries: u64,
   segments: Vec<MirrorManSeg>,
   fences: Vec<(String, u64)>,
-  #[icode(default)]
   active_boundary: Option<MirrorActiveBoundary>,
-  #[icode(default)]
   seg_table: Vec<MirrorSegMeta>,
 }
 

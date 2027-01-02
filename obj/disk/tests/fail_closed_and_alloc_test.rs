@@ -18,7 +18,7 @@ use anydb_mock_obj::MemVolStore;
 #[cfg(unix)]
 use anydb_obj_disk::vol::DEFAULT_FD_CACHE_CAP;
 use anydb_obj_disk::{
-  DirCacheMode, DiskCfg, DiskObjStore, SyncPolicy, WitnessFile, WitnessFs, WitnessIoFuture,
+  DirCacheMode, DiskCfg, DiskObjStore, SyncPolicy, WitnessFs, WitnessIoFuture,
   seg_proto::SUPERBLOCK_GUARD_SIZE,
   swap_witness_fs,
   vol::{DirSegVol, RawBlockVol},
@@ -76,29 +76,6 @@ impl MissingDstWitnessFs {
 }
 
 impl WitnessFs for MissingDstWitnessFs {
-  fn write_and_sync<'a>(
-    &'a self,
-    file: &'a WitnessFile,
-    bytes: Vec<u8>,
-    sync_policy: SyncPolicy,
-  ) -> WitnessIoFuture<'a> {
-    Box::pin(async move {
-      let (res, _) = file.write_all_at(bytes, 0).await;
-      res.map_err(|err| ObjErr::Io(Box::new(StdIoError::from(err))))?;
-      match sync_policy {
-        SyncPolicy::Buffered => Ok(()),
-        SyncPolicy::SyncData => file
-          .sync_data()
-          .await
-          .map_err(|err| ObjErr::Io(Box::new(StdIoError::from(err)))),
-        SyncPolicy::SyncAll => file
-          .sync_all()
-          .await
-          .map_err(|err| ObjErr::Io(Box::new(StdIoError::from(err)))),
-      }
-    })
-  }
-
   fn write_atomic<'a>(
     &'a self,
     dst_path: &'a Path,
@@ -109,8 +86,7 @@ impl WitnessFs for MissingDstWitnessFs {
     let skip = self.skip_remaining.get();
     if skip > 0 {
       self.skip_remaining.set(skip - 1);
-      // Skip creating dst_path so reopen in write_witness_slot fails with NotFound.
-      return Box::pin(async { Ok(()) });
+      return Box::pin(async { Err(ObjErr::NotFound) });
     }
     let res = fs::write(dst_path, &bytes).map_err(|err| ObjErr::Io(Box::new(err)));
     Box::pin(async move { res })

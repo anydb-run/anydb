@@ -162,7 +162,7 @@ fn segment_frame_and_seal_ext_roundtrip() {
   let ext_dec = SealMetaExt::decode(&ext_bytes).unwrap();
   assert_eq!(ext_dec, ext);
 
-  // Native #[icode(default)] forward/backward schema compatibility.
+  // Reject truncated legacy payloads (strict decode) while ignoring trailing future columns.
   #[derive(icode::Encode)]
   struct SealMetaExtVPrev {
     tier_id: Option<u16>,
@@ -176,10 +176,7 @@ fn segment_frame_and_seal_ext_roundtrip() {
   let v_prev_bytes = icode::encode(&SealMetaExtVPrev { tier_id: Some(9) });
   assert_eq!(
     SealMetaExt::decode(&v_prev_bytes),
-    Ok(SealMetaExt {
-      tier_id: Some(9),
-      dict_id: None,
-    })
+    Err(SegProtoErr::CorruptExtTlv)
   );
   let v_next_bytes = icode::encode(&SealMetaExtVNext {
     tier_id: Some(4),

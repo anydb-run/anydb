@@ -28,6 +28,7 @@ const HANDOFF_VERSION: u16 = 1;
 const HEAD_KEY: &str = "sys/pool/topo/head";
 const STATS_AUX_KEY: &str = "sys/pool/stats/aux";
 pub(crate) const OBJ_ENTRY_PREFIX: &str = "sys/pool/obj/";
+pub(crate) const OBJ_POOL_IDX_PREFIX: &str = "sys/pool/idx/";
 pub(crate) const OBJ_GC_HANDOFF_PREFIX: &str = "sys/pool/handoff/";
 const COMPACT_SMALL: &[u8; 37] = b"-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
@@ -73,6 +74,54 @@ pub(crate) fn obj_entry_key(key: &ObjKey) -> PoolResult<ObjKey> {
     "{OBJ_ENTRY_PREFIX}{}",
     key.as_str()
   ))?)
+}
+
+#[must_use]
+pub(crate) fn obj_pool_idx_prefix(pool_id: PoolId) -> String {
+  format!("{OBJ_POOL_IDX_PREFIX}{:08x}/", pool_id.0)
+}
+
+pub(crate) fn obj_pool_idx_key(pool_id: PoolId, key: &ObjKey) -> PoolResult<ObjKey> {
+  Ok(ObjKey::parse(&format!(
+    "{OBJ_POOL_IDX_PREFIX}{:08x}/{}",
+    pool_id.0,
+    key.as_str()
+  ))?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PoolIdxVal {
+  pub(crate) set_id: u32,
+  pub(crate) version: u64,
+  pub(crate) orig_len: u64,
+}
+
+#[must_use]
+pub(crate) fn encode_pool_idx_val(val: PoolIdxVal) -> [u8; 20] {
+  let mut out = [0_u8; 20];
+  out[..4].copy_from_slice(&val.set_id.to_le_bytes());
+  out[4..12].copy_from_slice(&val.version.to_le_bytes());
+  out[12..20].copy_from_slice(&val.orig_len.to_le_bytes());
+  out
+}
+
+pub(crate) fn decode_pool_idx_val(raw: &[u8]) -> Option<PoolIdxVal> {
+  if raw.len() != 20 {
+    return None;
+  }
+  let mut b4 = [0_u8; 4];
+  let mut b8 = [0_u8; 8];
+  b4.copy_from_slice(&raw[..4]);
+  let set_id = u32::from_le_bytes(b4);
+  b8.copy_from_slice(&raw[4..12]);
+  let version = u64::from_le_bytes(b8);
+  b8.copy_from_slice(&raw[12..20]);
+  let orig_len = u64::from_le_bytes(b8);
+  Some(PoolIdxVal {
+    set_id,
+    version,
+    orig_len,
+  })
 }
 
 pub(crate) fn obj_gc_handoff_prefix(key: &ObjKey) -> String {

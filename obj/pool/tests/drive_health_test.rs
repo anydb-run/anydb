@@ -28,14 +28,14 @@ fn circuit_open_respects_cooldown_and_resets_counters() {
   let after = t0 + Duration::from_secs(6);
   assert!(!tracker.is_circuit_open(after, &cfg));
   assert!(!tracker.should_skip(after, &cfg));
-  assert_eq!(tracker.health(), DriveHealth::Degraded);
+  assert_eq!(tracker.health(), DriveHealth::Returning);
   let dbg = format!("{tracker:?}");
   assert!(dbg.contains("consecutive_faults: 0,"), "{dbg}");
   assert!(dbg.contains("consecutive_slow: 0,"), "{dbg}");
 
-  // One fresh fault after half-open reset must not immediately re-trip CircuitOpen.
+  // One fresh fault while Returning trips back to Suspect instead of Healthy.
   tracker.record_err(after, &cfg);
-  assert_eq!(tracker.health(), DriveHealth::Degraded);
+  assert_eq!(tracker.health(), DriveHealth::Suspect);
 }
 
 #[test]
@@ -50,15 +50,15 @@ fn corrupt_slow_and_ok_transitions_recover_cleanly() {
   let t0 = Instant::now();
 
   tracker.record_corrupt(t0, &cfg);
-  assert_eq!(tracker.health(), DriveHealth::Degraded);
-  assert!(tracker.is_corrupt_degraded());
+  assert_eq!(tracker.health(), DriveHealth::Suspect);
+  assert!(tracker.is_corrupt_suspect());
   assert!(tracker.record_ok(Duration::from_millis(10), t0, &cfg));
   assert_eq!(tracker.health(), DriveHealth::Healthy);
-  assert!(!tracker.is_corrupt_degraded());
+  assert!(!tracker.is_corrupt_suspect());
 
   tracker.record_slow(t0, &cfg);
   assert!(!tracker.record_ok(Duration::from_millis(150), t0, &cfg));
-  assert_eq!(tracker.health(), DriveHealth::Degraded);
+  assert_eq!(tracker.health(), DriveHealth::Suspect);
   assert!(tracker.record_ok(Duration::from_millis(20), t0, &cfg));
   assert_eq!(tracker.health(), DriveHealth::Healthy);
 

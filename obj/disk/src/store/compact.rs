@@ -8,7 +8,7 @@ use std::{
 
 use anydb_spi_obj::{ObjErr, ObjResult, VolStore};
 use hio_exec::{try_spawn_local, yield_now};
-use hio_fs::{remove_file, rename, sync_dir};
+use hio_fs::{IoClass, IoOpKind, remove_file, rename, sync_dir};
 use hio_sync::Notify;
 use ihash::HashSet;
 
@@ -165,6 +165,10 @@ async fn bg_compact_loop<V: VolStore + 'static>(
       if !store.manifest_stale.get() && !store.catalog.borrow().lsm.needs_compaction() {
         break;
       }
+      let _permit = store
+        .io_sched
+        .acquire(IoClass::BACKGROUND, IoOpKind::Write, L1_TARGET_BYTES)
+        .await;
       let res = store
         .compact_catalog_step_inner(L1_TARGET_BYTES, Some(&state.stopped))
         .await;

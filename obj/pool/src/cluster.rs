@@ -1,6 +1,7 @@
 //! Pool cluster topology, persistent bootstrap/tamper verification, expansion, and lifecycle.
 
 mod lifecycle;
+mod placement;
 mod rebalance_api;
 mod sync;
 mod topology;
@@ -26,8 +27,9 @@ use crate::{
   error::{PoolErr, PoolResult},
   gc::{DropGcQueue, ExtentPinTable, GcSeenTable},
   heal_signal::RepairQueue,
-  health::{DriveHealth, DriveHealthTracker},
+  health::{DriveHealth, DriveHealthTracker, DriveRecoveryClass, ShardReadCost},
   hedged::WriteTailGate,
+  io::LocalShardPool,
   stats::StatsDelta,
   types::{
     ClusterCfg, ErasureSetCfg, ExpandTicket, PoolCfg, PoolCodec, PoolLayout, PoolState,
@@ -75,6 +77,8 @@ pub(crate) struct ClusterState<B, M> {
   pub(crate) locator_map: HashMap<Box<str>, DriveLocator>,
   pub(crate) topo_resolver: Option<TopoPoolResolver<B>>,
   pub(crate) health_map: HashMap<Box<str>, DriveHealthTracker>,
+  pub(crate) read_cost_map: HashMap<Box<str>, ShardReadCost>,
+  pub(crate) drive_cap_map: HashMap<Box<str>, (u64, u64)>,
   pub(crate) codec: RefCell<Option<LocalTierCodec>>,
   pub(crate) write_cursor: u64,
   pub(crate) gc_cursor: Option<ListCursor>,
@@ -93,8 +97,10 @@ pub(crate) struct ClusterState<B, M> {
   pub(crate) stats_dirty_ops: u32,
   pub(crate) stats_flush_err_cnt: u64,
   pub(crate) last_stats_flush_err: Option<Box<str>>,
+  pub(crate) corrupt_handoff_cnt: u64,
   pub(crate) key_locks: KeyGate,
   pub(crate) repair_queue: RepairQueue,
+  pub(crate) shard_pool: LocalShardPool,
   pub(crate) write_tails: Rc<RefCell<WriteTailGate>>,
   pub(crate) staged_relocates: HashMap<(Box<str>, u64), rebalance_api::StagedPoolObj>,
 }
@@ -130,6 +136,8 @@ impl<B, M> PoolCluster<B, M> {
         locator_map: HashMap::new(),
         topo_resolver: None,
         health_map: HashMap::new(),
+        read_cost_map: HashMap::new(),
+        drive_cap_map: HashMap::new(),
         codec: RefCell::new(None),
         write_cursor: 0,
         gc_cursor: None,
@@ -148,8 +156,10 @@ impl<B, M> PoolCluster<B, M> {
         stats_dirty_ops: 0,
         stats_flush_err_cnt: 0,
         last_stats_flush_err: None,
+        corrupt_handoff_cnt: 0,
         key_locks: KeyGate::default(),
         repair_queue: RepairQueue::default(),
+        shard_pool: LocalShardPool::default(),
         write_tails: Rc::new(RefCell::new(WriteTailGate::new())),
         staged_relocates: HashMap::new(),
       })),
@@ -198,6 +208,12 @@ impl<B, M> PoolCluster<B, M> {
     self.state.borrow().last_stats_flush_err.clone()
   }
 
+  /// Returns the cumulative count of corrupt GC handoff records skipped during replay.
+  #[must_use]
+  pub fn corrupt_handoff_cnt(&self) -> u64 {
+    self.state.borrow().corrupt_handoff_cnt
+  }
+
   /// Applies an incremental signed byte delta to pack volume and live needle statistics.
   pub fn record_pack_stat_delta(&self, total_delta: i64, live_delta: i64) {
     self
@@ -234,6 +250,36 @@ impl<B, M> PoolCluster<B, M> {
       .health_map
       .get(endpoint)
       .map_or(DriveHealth::Healthy, DriveHealthTracker::health)
+  }
+
+  /// Returns the offline duration tier classified when `endpoint` last left `CircuitOpen`.
+  pub fn drive_recovery_class(&self, endpoint: &str) -> Option<DriveRecoveryClass> {
+    self
+      .state
+      .borrow()
+      .health_map
+      .get(endpoint)
+      .and_then(DriveHealthTracker::last_recovery_class)
+  }
+
+  /// Assigns a static locality read-cost tier for `endpoint`.
+  pub fn set_drive_read_cost(&self, endpoint: &str, cost: ShardReadCost) {
+    self
+      .state
+      .borrow_mut()
+      .read_cost_map
+      .insert(endpoint.into(), cost);
+  }
+
+  /// Returns the static locality read-cost tier assigned to `endpoint`.
+  pub fn drive_read_cost(&self, endpoint: &str) -> ShardReadCost {
+    self
+      .state
+      .borrow()
+      .read_cost_map
+      .get(endpoint)
+      .copied()
+      .unwrap_or_default()
   }
 
   /// Forces `endpoint` into [`DriveHealth::CircuitOpen`] for degraded cold-start recovery.
@@ -378,62 +424,6 @@ impl<B, M> PoolCluster<B, M> {
     let state = self.state.borrow();
     validate_expand_layout(&state, layout)?;
     Ok(state.cluster_gen)
-  }
-
-  pub(crate) fn select_target(&self, tier: Option<&str>) -> PoolResult<WriteTarget> {
-    let mut state = self.state.borrow_mut();
-    if state.pool_li.is_empty() {
-      return Err(PoolErr::NoActivePool);
-    }
-    let mut total_weight = 0_u64;
-    for pool in &state.pool_li {
-      if pool.state != PoolState::Active || pool.weight == 0 {
-        continue;
-      }
-      if let Some(want) = tier
-        && pool.tier.as_ref() != want
-      {
-        continue;
-      }
-      total_weight += u64::from(pool.weight);
-    }
-    if total_weight == 0 {
-      return if let Some(want) = tier {
-        Err(PoolErr::NoMatchingTier(want.into()))
-      } else {
-        Err(PoolErr::NoWritablePool)
-      };
-    }
-
-    let pick = state.write_cursor % total_weight;
-    state.write_cursor = state.write_cursor.wrapping_add(1);
-    let mut acc = 0_u64;
-    let mut chosen_pool_idx = 0;
-    for (idx, pool) in state.pool_li.iter().enumerate() {
-      if pool.state != PoolState::Active || pool.weight == 0 {
-        continue;
-      }
-      if let Some(want) = tier
-        && pool.tier.as_ref() != want
-      {
-        continue;
-      }
-      acc += u64::from(pool.weight);
-      if pick < acc {
-        chosen_pool_idx = idx;
-        break;
-      }
-    }
-    let pool = &state.pool_li[chosen_pool_idx];
-    let set_idx = (state.write_cursor as usize) % pool.set_li.len();
-    let set_id = pool.set_li[set_idx].set_id;
-    Ok(WriteTarget {
-      pool_id: pool.pool_id,
-      set_id,
-      codec: pool.codec.clone(),
-      pool_idx: chosen_pool_idx,
-      set_idx,
-    })
   }
 
   pub(crate) fn snapshot_topology(&self, cluster_gen: u64) -> PersistedTopo {

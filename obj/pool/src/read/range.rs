@@ -11,6 +11,7 @@ use crate::{
   catalog::make_chunk_shard_key,
   cluster::PoolCluster,
   error::{PoolErr, PoolResult},
+  health::ShardReadRepair,
   hedged::{
     CONCURRENT_BATCH_MAX, ClockMark, HedgeCandidate, HedgeOpts, ReadQuorumOpts,
     read_quorum_hedged_opts, read_with_timeout,
@@ -137,6 +138,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         true,
       )?;
     }
+    if !repair_enqueued && repair.needed(true) {
+      self.enqueue_repair_durable_or_mem(key).await;
+    }
+
     Ok(out)
   }
 
@@ -192,7 +197,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let quorum = usize::from(profile.data_cnt);
     let total_slots = target.drive_li.len();
     let avail_drives = target.drive_li.iter().filter(|(_, d)| d.is_some()).count();
-    let slice_hedge = self.resolve_set_hedge_delay(&target.drive_li, hedge_delay, slow_threshold);
+    let slice_hedge = self.resolve_range_hedge_delay(&target.drive_li, hedge_delay);
     let slice_timeout = if avail_drives > quorum && !slice_hedge.is_zero() {
       slice_hedge.min(read_timeout)
     } else {
@@ -200,6 +205,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     };
     let is_hedge_slice =
       avail_drives > quorum && !slice_hedge.is_zero() && slice_timeout < read_timeout;
+    let repair = ShardReadRepair::default();
     let mut out = vec![0_u8; range.len as usize];
     let mut chunk_failed = vec![false; total_slots];
     let spans = merge_shard_spans(&plan_li);
@@ -225,14 +231,18 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       });
     }
 
-    // Read each intersected data shard frame once, then distribute its bytes to stripes.
+    // Read each intersected data shard frame once with early `2 * P95` slice deadline.
     let merged = read_quorum_hedged_opts(
       ReadQuorumOpts {
         hedge: HedgeOpts {
           quorum: span_candidates.len(),
           total_slots,
           read_timeout: slice_timeout,
-          hedge_delay: Duration::ZERO,
+          hedge_delay: if is_hedge_slice {
+            slice_hedge
+          } else {
+            hedge_delay
+          },
           slow_threshold,
         },
         is_hedge_slice,
@@ -247,14 +257,18 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           key,
           shard_idx,
         )?;
-        let chunk = drive.range_read(&shard_key, req).await?;
-        if chunk.len() != expected_len {
-          return Err(ObjErr::Corrupt {
+        let res = match drive.range_read(&shard_key, req).await {
+          Ok(chunk) if chunk.len() == expected_len => Ok(chunk),
+          Ok(chunk) => Err(ObjErr::Corrupt {
             expected: expected_len as u32,
             actual: chunk.len() as u32,
-          });
+          }),
+          Err(err) => Err(err),
+        };
+        if let Err(ref err) = res {
+          repair.observe_err(err);
         }
-        Ok(chunk)
+        res
       },
       |ep, elapsed| self.record_drive_ok(ep, elapsed),
       |ep| self.record_drive_slow(ep),
@@ -266,11 +280,13 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         chunk_failed[span.shard_idx] = true;
       }
     }
+    let mut repair_enqueued = false;
 
     for plan in &plan_li {
       if copy_plan_slices(plan, &merged, &span_off, &mut out) {
         continue;
       }
+      repair_enqueued = true;
       self.enqueue_repair_durable_or_mem(key).await;
       let total_stripes = chunk_raw_len.div_ceil(u64::from(profile.stripe_byte));
       let is_tail = plan.stripe_idx + 1 == total_stripes;
@@ -283,22 +299,36 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         off: plan.stripe_idx * (unit as u64),
         len: stripe_shard_len as u32,
       };
-      let mut stripe_candidates = Vec::with_capacity(total_slots);
+      let mut stripe_with_cost = Vec::with_capacity(total_slots);
       let mut healthy_avail = 0_usize;
-      for (shard_idx, (ep, drive_opt)) in target.drive_li.iter().enumerate() {
-        if chunk_failed[shard_idx] {
-          continue;
+      {
+        let st = self.state.borrow();
+        for (shard_idx, (ep, drive_opt)) in target.drive_li.iter().enumerate() {
+          if chunk_failed[shard_idx] {
+            continue;
+          }
+          let Some(drive) = drive_opt.as_ref() else {
+            continue;
+          };
+          healthy_avail += 1;
+          let rank = st
+            .read_cost_map
+            .get(ep.as_ref())
+            .copied()
+            .unwrap_or_default()
+            .rank();
+          stripe_with_cost.push((
+            rank,
+            HedgeCandidate {
+              shard_idx,
+              endpoint: ep.as_ref(),
+              ctx: drive,
+            },
+          ));
         }
-        let Some(drive) = drive_opt.as_ref() else {
-          continue;
-        };
-        healthy_avail += 1;
-        stripe_candidates.push(HedgeCandidate {
-          shard_idx,
-          endpoint: ep.as_ref(),
-          ctx: drive,
-        });
       }
+      stripe_with_cost.sort_by_key(|(rank, cand)| (*rank, cand.shard_idx));
+      let mut stripe_candidates: Vec<_> = stripe_with_cost.into_iter().map(|(_, c)| c).collect();
       if healthy_avail < quorum {
         for (shard_idx, (ep, drive_opt)) in target.drive_li.iter().enumerate() {
           if !chunk_failed[shard_idx] {
@@ -385,6 +415,10 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         out[slice.out_off..slice.out_off + slice.len]
           .copy_from_slice(&rebuilt[src_start..src_start + slice.len]);
       }
+    }
+
+    if !repair_enqueued && repair.needed(true) {
+      self.enqueue_repair_durable_or_mem(key).await;
     }
 
     Ok(out)

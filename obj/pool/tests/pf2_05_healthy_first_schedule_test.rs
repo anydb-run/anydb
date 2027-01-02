@@ -153,7 +153,7 @@ fn pf2_05_read_chunk_reconstructed_schedules_healthy_drives_before_degraded() {
       .await
       .unwrap();
     assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
-    assert_eq!(cluster.drive_health("p1-d0"), DriveHealth::Degraded);
+    assert_eq!(cluster.drive_health("p1-d0"), DriveHealth::Suspect);
     drives[0]
       .inner
       .put(&k0, &orig0, PutCond::overwrite())
@@ -206,8 +206,8 @@ fn pf2_05_read_chunk_reconstructed_schedules_healthy_drives_before_degraded() {
       .await
       .unwrap();
     assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
-    assert_eq!(cluster.drive_health("p1-d0"), DriveHealth::Degraded);
-    assert_eq!(cluster.drive_health("p1-d1"), DriveHealth::Degraded);
+    assert_eq!(cluster.drive_health("p1-d0"), DriveHealth::Suspect);
+    assert_eq!(cluster.drive_health("p1-d1"), DriveHealth::Suspect);
     drives[0]
       .inner
       .put(&k0, &orig0, PutCond::overwrite())
@@ -255,7 +255,7 @@ fn pf2_05_read_chunk_reconstructed_schedules_healthy_drives_before_degraded() {
       .await
       .unwrap();
     assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
-    assert_eq!(cluster.drive_health("p1-d2"), DriveHealth::Degraded);
+    assert_eq!(cluster.drive_health("p1-d2"), DriveHealth::Suspect);
     drives[2]
       .inner
       .put(&k2, &orig2, PutCond::overwrite())

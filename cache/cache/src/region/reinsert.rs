@@ -6,6 +6,7 @@ use std::rc::Rc;
 use hio_buf::{AlignedBuf, Slice};
 use hio_fs::{File, FixedBufPool, IoClass, IoOpKind};
 use hio_trait::FsExtDriver;
+use ihash::{HashSet, HashSetExt};
 
 use super::{
   DiskCacheErr, DiskCacheResult, REGION_SCRATCH_HIGH_WATER_CAP, RegionCache,
@@ -113,6 +114,9 @@ impl<D: FsExtDriver> Drop for ReinsertGuard<'_, D> {
 
 type ReinsertPayload = (Box<[u8]>, Box<[u8]>);
 
+const COALESCE_GAP_BYTE: usize = 4096;
+const MAX_COALESCE_SPAN_BYTE: usize = 256 * 1024;
+
 fn parse_victim_entry(
   slice: &[u8],
   delta: usize,
@@ -137,20 +141,28 @@ fn parse_victim_entry(
   Some((key, val))
 }
 
-async fn read_verified_victim_entry<D: FsExtDriver>(
+enum SpanBuf<D: FsExtDriver> {
+  Fixed(hio_fs::FixedBuf<D>),
+  Aligned(AlignedBuf),
+}
+
+impl<D: FsExtDriver> SpanBuf<D> {
+  #[inline]
+  fn as_slice(&self) -> &[u8] {
+    match self {
+      Self::Fixed(buf) => buf.as_slice(),
+      Self::Aligned(buf) => buf.as_slice(),
+    }
+  }
+}
+
+async fn read_victim_span<D: FsExtDriver>(
   file: &File<D>,
   pool: Option<&FixedBufPool<D>>,
   align: usize,
-  slot: Slot,
-  expected_epoch: u64,
-) -> Option<ReinsertPayload> {
-  let flen = slot.frame_len() as usize;
-  let slot_off = u64::from(slot.off());
-  let mask = (align - 1) as u64;
-  let aligned_off = slot_off & !mask;
-  let delta = (slot_off - aligned_off) as usize;
-  let read_len = round_up(delta + flen, align);
-
+  aligned_off: u64,
+  read_len: usize,
+) -> Option<SpanBuf<D>> {
   if let Some(pool) = pool
     && read_len <= pool.block_size()
     && let Some(fbuf) = pool.try_acquire()
@@ -158,8 +170,7 @@ async fn read_verified_victim_entry<D: FsExtDriver>(
   {
     let (res, back) = file.read_exact_at(view, aligned_off).await;
     res.ok()?;
-    let fbuf = back.into_inner();
-    return parse_victim_entry(fbuf.as_slice(), delta, flen, slot, expected_epoch);
+    return Some(SpanBuf::Fixed(back.into_inner()));
   }
 
   let alloc_len = round_up(read_len.max(1), align);
@@ -167,8 +178,30 @@ async fn read_verified_victim_entry<D: FsExtDriver>(
   let view = Slice::new_mut(abuf, 0, read_len).ok()?;
   let (res, back) = file.read_exact_at(view, aligned_off).await;
   res.ok()?;
-  let abuf = back.into_inner();
-  parse_victim_entry(abuf.as_slice(), delta, flen, slot, expected_epoch)
+  Some(SpanBuf::Aligned(back.into_inner()))
+}
+
+struct TmpReplaceGuard<'a, D: FsExtDriver> {
+  state: &'a RefCell<CacheState<D>>,
+  region_id: usize,
+  armed_quarantine: bool,
+  tmp_pending: bool,
+}
+
+impl<D: FsExtDriver> Drop for TmpReplaceGuard<'_, D> {
+  fn drop(&mut self) {
+    if self.armed_quarantine || self.tmp_pending {
+      let mut state = self.state.borrow_mut();
+      if let Some(meta) = state.region_li.get_mut(self.region_id) {
+        if self.armed_quarantine {
+          meta.recover_quarantined = true;
+        }
+        if self.tmp_pending {
+          meta.pending_tmp_cleanup = true;
+        }
+      }
+    }
+  }
 }
 
 impl<D: FsExtDriver> RegionCache<D> {
@@ -191,14 +224,21 @@ impl<D: FsExtDriver> RegionCache<D> {
         return Vec::new();
       }
       let meta = &state.region_li[victim_id];
-      if meta.quarantined || meta.epoch == 0 || meta.live_entries == 0 {
+      if meta.quarantined || meta.epoch == 0 || meta.live_entries == 0 || meta.hot_keys.is_empty() {
         return Vec::new();
       }
       let victim_epoch = meta.epoch;
       let victim_write_off = meta.write_off;
       let threshold = self.cfg.hot_hit_threshold;
-      let mut candidates = Vec::new();
-      for (&kh, &slot) in &state.index {
+      let mut seen = HashSet::with_capacity(meta.hot_keys.len());
+      let mut candidates = Vec::with_capacity(meta.hot_keys.len());
+      for &kh in &meta.hot_keys {
+        if !seen.insert(kh) {
+          continue;
+        }
+        let Some(&slot) = state.index.get(&kh) else {
+          continue;
+        };
         if slot.region_id() == victim_id
           && (victim_epoch as u32) == slot.epoch_lo()
           && slot.hits() >= threshold
@@ -215,67 +255,138 @@ impl<D: FsExtDriver> RegionCache<D> {
     }
     candidates.sort_by_key(|c| (Reverse(c.slot.hits()), c.slot.off()));
 
-    let mut out = Vec::new();
+    let mut selected = Vec::new();
     let mut used_bytes = 0_usize;
-    let mask = (self.align - 1) as u64;
     for cand in candidates {
       let flen = cand.slot.frame_len() as usize;
       if used_bytes.saturating_add(flen) > budget {
         continue;
       }
-      let still_live_before = {
+      used_bytes = used_bytes.saturating_add(flen);
+      selected.push(cand);
+    }
+    if selected.is_empty() {
+      return Vec::new();
+    }
+    selected.sort_by_key(|c| c.slot.off());
+
+    let mut out = Vec::with_capacity(selected.len());
+    let mask = (self.align - 1) as u64;
+    let coalesce_gap = COALESCE_GAP_BYTE.max(self.align) as u64;
+    let max_span_bytes = MAX_COALESCE_SPAN_BYTE.max(self.align) as u64;
+
+    let mut idx = 0_usize;
+    while idx < selected.len() {
+      let first = selected[idx];
+      let first_off = u64::from(first.slot.off());
+      let first_aligned = first_off & !mask;
+      let first_end = first_aligned
+        + round_up(
+          (first_off - first_aligned) as usize + first.slot.frame_len() as usize,
+          self.align,
+        ) as u64;
+      let mut span_start = first_aligned;
+      let mut span_end = first_end;
+      let group_start = idx;
+      idx += 1;
+
+      while idx < selected.len() {
+        let next = selected[idx];
+        let next_off = u64::from(next.slot.off());
+        let next_aligned = next_off & !mask;
+        let next_end = next_aligned
+          + round_up(
+            (next_off - next_aligned) as usize + next.slot.frame_len() as usize,
+            self.align,
+          ) as u64;
+        if next_aligned <= span_end.saturating_add(coalesce_gap)
+          && next_end.saturating_sub(span_start) <= max_span_bytes
+        {
+          span_end = span_end.max(next_end);
+          idx += 1;
+        } else {
+          break;
+        }
+      }
+
+      let group = &selected[group_start..idx];
+      let mut live_group = Vec::with_capacity(group.len());
+      {
         let state = self.state.borrow();
-        !state.region_li[victim_id].quarantined
+        if !state.region_li[victim_id].quarantined
           && state.region_li[victim_id].epoch == victim_epoch
-          && state
-            .index
-            .get(&cand.kh)
-            .is_some_and(|cur| cur.same_entry(cand.slot))
-      };
-      if !still_live_before {
+        {
+          for &cand in group {
+            if state
+              .index
+              .get(&cand.kh)
+              .is_some_and(|cur| cur.same_entry(cand.slot))
+            {
+              live_group.push(cand);
+            }
+          }
+        }
+      }
+      if live_group.is_empty() {
         continue;
       }
-      let slot_off = u64::from(cand.slot.off());
-      let aligned_off = slot_off & !mask;
-      let delta = (slot_off - aligned_off) as usize;
-      let read_len = round_up(delta + flen, self.align);
+      // Tighten the physical read bounds to surviving candidates in this span.
+      let first_live = live_group[0];
+      let last_live = live_group[live_group.len() - 1];
+      span_start = u64::from(first_live.slot.off()) & !mask;
+      let last_off = u64::from(last_live.slot.off());
+      let last_aligned = last_off & !mask;
+      span_end = last_aligned
+        + round_up(
+          (last_off - last_aligned) as usize + last_live.slot.frame_len() as usize,
+          self.align,
+        ) as u64;
+      let read_len = (span_end - span_start) as usize;
       let _permit = self
         .io_sched
         .acquire(IoClass::BACKGROUND, IoOpKind::Read, read_len)
         .await;
-      let Some((key, val)) = read_verified_victim_entry(
+      let Some(span_buf) = read_victim_span(
         file,
         self.fixed_pool.as_ref(),
         self.align,
-        cand.slot,
-        victim_epoch,
+        span_start,
+        read_len,
       )
       .await
       else {
         continue;
       };
-      if KeyHash::from_bytes(&key) != cand.kh {
-        continue;
+      let slice = span_buf.as_slice();
+      for cand in live_group {
+        let flen = cand.slot.frame_len() as usize;
+        let delta = (u64::from(cand.slot.off()) - span_start) as usize;
+        let Some((key, val)) = parse_victim_entry(slice, delta, flen, cand.slot, victim_epoch)
+        else {
+          continue;
+        };
+        if KeyHash::from_bytes(&key) != cand.kh {
+          continue;
+        }
+        let still_live_after = {
+          let state = self.state.borrow();
+          !state.region_li[victim_id].quarantined
+            && state.region_li[victim_id].epoch == victim_epoch
+            && state
+              .index
+              .get(&cand.kh)
+              .is_some_and(|cur| cur.same_entry(cand.slot))
+        };
+        if !still_live_after {
+          continue;
+        }
+        out.push(ReinsertItem {
+          kh: cand.kh,
+          slot: cand.slot,
+          key,
+          val,
+        });
       }
-      let still_live_after = {
-        let state = self.state.borrow();
-        !state.region_li[victim_id].quarantined
-          && state.region_li[victim_id].epoch == victim_epoch
-          && state
-            .index
-            .get(&cand.kh)
-            .is_some_and(|cur| cur.same_entry(cand.slot))
-      };
-      if !still_live_after {
-        continue;
-      }
-      used_bytes = used_bytes.saturating_add(flen);
-      out.push(ReinsertItem {
-        kh: cand.kh,
-        slot: cand.slot,
-        key,
-        val,
-      });
     }
     out
   }
@@ -429,7 +540,8 @@ impl<D: FsExtDriver> RegionCache<D> {
     if new_gen == 0 {
       return Err(DiskCacheErr::InvalidCfg);
     }
-    let (direct_req, existing_file) = {
+    let next_gen = new_gen.checked_add(1).ok_or(DiskCacheErr::InvalidCfg)?;
+    let (direct_req, existing_file, need_tmp_cleanup) = {
       let state = self.state.borrow();
       if state.region_li[region_id].quarantined {
         return Err(all_quarantined_err());
@@ -437,8 +549,17 @@ impl<D: FsExtDriver> RegionCache<D> {
       (
         state.direct_active,
         state.region_li[region_id].file.as_ref().map(Rc::clone),
+        state.region_li[region_id].pending_tmp_cleanup,
       )
     };
+    if need_tmp_cleanup {
+      io::unlink_if_exists(
+        &self.driver,
+        &io::region_tmp_path(&self.cfg.root, region_id),
+      )
+      .await?;
+      self.state.borrow_mut().region_li[region_id].pending_tmp_cleanup = false;
+    }
     let mut reinsert_guard = ReinsertGuard::enter(&self.state);
     let mut reinserts = if let Some(ref file) = existing_file {
       self
@@ -447,7 +568,6 @@ impl<D: FsExtDriver> RegionCache<D> {
     } else {
       Vec::new()
     };
-    let next_gen = new_gen.checked_add(1).ok_or(DiskCacheErr::InvalidCfg)?;
     let req = io::InitRegionReq {
       root: &self.cfg.root,
       region_id: region_id as u32,
@@ -464,6 +584,8 @@ impl<D: FsExtDriver> RegionCache<D> {
           if state.region_li[region_id].quarantined {
             return Err(all_quarantined_err());
           }
+          // Advance next_gen before writing the new superblock epoch so faults never reuse new_gen.
+          state.next_gen = state.next_gen.max(next_gen);
           reinsert_guard.arm_and_invalidate(
             &mut state,
             region_id,
@@ -475,9 +597,23 @@ impl<D: FsExtDriver> RegionCache<D> {
         io::reclaim_region_in_place(&file, req).await?;
         None
       } else {
+        {
+          let mut state = self.state.borrow_mut();
+          if state.region_li[region_id].quarantined {
+            return Err(all_quarantined_err());
+          }
+          state.next_gen = state.next_gen.max(next_gen);
+        }
+        let mut tmp_guard = TmpReplaceGuard {
+          state: &self.state,
+          region_id,
+          armed_quarantine: false,
+          tmp_pending: false,
+        };
         // Prepare `.tmp` first so faults keep the existing region intact, then close local
         // handles to the target path before renaming (required by Windows `MoveFileExW`).
         let tmp_file = io::prepare_tmp_region(&self.driver, req).await?;
+        tmp_guard.tmp_pending = true;
         let mut quarantined = false;
         let old_rc = {
           let mut state = self.state.borrow_mut();
@@ -492,10 +628,13 @@ impl<D: FsExtDriver> RegionCache<D> {
               self.align,
               &mut reinserts,
             );
+            tmp_guard.armed_quarantine = true;
             state.region_li[region_id].file.take()
           }
         };
         if quarantined {
+          tmp_guard.tmp_pending = false;
+          tmp_guard.armed_quarantine = false;
           io::abort_tmp_region(&self.driver, req, tmp_file).await?;
           return Err(all_quarantined_err());
         }
@@ -504,13 +643,26 @@ impl<D: FsExtDriver> RegionCache<D> {
           && let Ok(old_file) = Rc::try_unwrap(old_rc)
           && let Err(io_err) = old_file.close().await
         {
-          io::abort_tmp_region(&self.driver, req, tmp_file).await?;
+          let _ = io::abort_tmp_region(&self.driver, req, tmp_file).await;
+          tmp_guard.tmp_pending = false;
           return Err(map_io(io_err));
         }
-        Some(io::commit_tmp_region(&self.driver, req, tmp_file).await?)
+        let committed = io::commit_tmp_region(&self.driver, req, tmp_file).await;
+        // commit_tmp_region already unlinks `.tmp` via cleanup_failed_tmp on error.
+        tmp_guard.tmp_pending = false;
+        let committed_file = committed?;
+        tmp_guard.armed_quarantine = false;
+        Some(committed_file)
       }
     } else {
       reinserts.clear();
+      {
+        let mut state = self.state.borrow_mut();
+        if state.region_li[region_id].quarantined {
+          return Err(all_quarantined_err());
+        }
+        state.next_gen = state.next_gen.max(next_gen);
+      }
       Some(io::init_region(&self.driver, req).await?)
     };
 
@@ -523,8 +675,10 @@ impl<D: FsExtDriver> RegionCache<D> {
           state.invalidate_region_for_reclaim(region_id, new_gen, self.align, 0);
           state.region_li[region_id].file = Some(Rc::new(file));
         }
-        state.next_gen = next_gen;
+        state.next_gen = state.next_gen.max(next_gen);
         state.region_li[region_id].epoch = new_gen;
+        state.region_li[region_id].recover_quarantined = false;
+        state.region_li[region_id].pending_tmp_cleanup = false;
         state.active_id = region_id;
         state.active_tainted = false;
         state.compact_if_oversized();

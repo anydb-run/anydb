@@ -4,6 +4,7 @@ mod codec;
 mod meta;
 mod pack_stream;
 mod pack_unary;
+mod pipeline;
 mod stripe_queue;
 mod tail;
 mod write;
@@ -17,6 +18,9 @@ use ec_stripe::StripePlan;
 use hio_sync::KeySlotGuard;
 pub(crate) use pack_stream::COMPACT_UNARY_INLINE_CAP;
 pub(crate) use pack_unary::{PreencodedPackCommit, ShardSliceEncoder, UnaryPackChunkWriter};
+pub(crate) use pipeline::{
+  ChunkSlot, LocalShardPool, WRITE_PIPELINE_WINDOW, drain_chunk_window, pull_while_driving,
+};
 pub(crate) use write::shard_len_within_small_limit;
 
 use crate::{
@@ -65,6 +69,13 @@ pub(crate) struct ChunkWriteOut {
 pub(crate) struct ChunkWriteReq<'a> {
   pub(crate) chunk_idx: usize,
   pub(crate) raw_chunk: &'a [u8],
+  pub(crate) cond: &'a PutCond,
+  pub(crate) precomputed_crc32c: Option<u32>,
+}
+
+pub(crate) struct ChunkWriteOwnedReq<'a> {
+  pub(crate) chunk_idx: usize,
+  pub(crate) raw_chunk: Vec<u8>,
   pub(crate) cond: &'a PutCond,
   pub(crate) precomputed_crc32c: Option<u32>,
 }

@@ -21,7 +21,10 @@ pub use stage::StagingDir;
 
 use crate::{
   gc::checked_gc_page,
-  sst::{MergeStream, PartBuildOpts, PartPrepare, StreamCtx, resolve_input_sst_sizes, sst_obj_key},
+  sst::{
+    MergeStream, PartBuildOpts, PartPrepare, StreamCtx, observe_output_sst_usage,
+    resolve_input_sst_sizes, sst_obj_key,
+  },
   tier::TierSstReport,
   usage_acc::{
     BottommostSpaceAcc, ProdSpaceClassifier, SpaceUsageDelta, bottommost_usage_key,
@@ -57,11 +60,26 @@ where
   Err(CompactErr::CasConflict)
 }
 
+/// Explicit wall-clock millisecond override separated from monotonic clocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WallMs(pub(crate) u64);
+
+/// Explicit monotonic millisecond override separated from wall clocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MonoMs(pub(crate) u64);
+
+/// Strongly typed dual-domain clock overrides preventing wall/monotonic mixing.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ClockOverride {
+  pub(crate) wall: Option<WallMs>,
+  pub(crate) mono: Option<MonoMs>,
+}
+
 pub(crate) struct JobExecOpts<'a> {
   pub(crate) bottommost_level: u8,
   pub(crate) heartbeat_ms: u64,
   pub(crate) explicit_out_id: Option<u64>,
-  pub(crate) clock_override: Option<u64>,
+  pub(crate) clock_override: ClockOverride,
   pub(crate) released: Option<&'a Cell<bool>>,
   pub(crate) retry_cas: bool,
   pub(crate) ext: Option<JobExtMeta>,
@@ -74,17 +92,17 @@ pub(crate) fn now_wall_ms() -> CompactResult<u64> {
 }
 
 #[inline]
-pub(crate) fn job_wall_ms(clock_override: Option<u64>) -> CompactResult<u64> {
-  match clock_override {
-    Some(ms) => Ok(ms),
+pub(crate) fn job_wall_ms(clock_override: ClockOverride) -> CompactResult<u64> {
+  match clock_override.wall {
+    Some(WallMs(ms)) => Ok(ms),
     None => now_wall_ms(),
   }
 }
 
 #[inline]
-pub(crate) fn job_mono_ms(clock_override: Option<u64>) -> CompactResult<u64> {
-  match clock_override {
-    Some(ms) => Ok(ms),
+pub(crate) fn job_mono_ms(clock_override: ClockOverride) -> CompactResult<u64> {
+  match clock_override.mono {
+    Some(MonoMs(ms)) => Ok(ms),
     None => try_now_ms()
       .map_err(|_| CompactErr::Internal("hio runtime monotonic clock unavailable".into())),
   }
@@ -194,7 +212,7 @@ async fn fail_job<O: ObjStore>(
   job: &CompactionJob,
   worker_id: &str,
   reason: &str,
-  clock_override: Option<u64>,
+  clock_override: ClockOverride,
   retry_cas: bool,
 ) -> CompactResult<()> {
   retry_cas_op(retry_cas, CAS_RETRY_LIMIT, || async move {
@@ -439,8 +457,8 @@ pub(crate) async fn execute_one_job<O: ObjStore + ObjStreamStore>(
 
   let mut used_explicit = false;
   let mut last_part_bytes = 0_u64;
-  let record_usage =
-    can_drop_tombstones && job.target_level >= opts.bottommost_level && resume_after.is_none();
+  let is_bottommost = can_drop_tombstones && job.target_level >= opts.bottommost_level;
+  let inline_usage = is_bottommost && resume_after.is_none();
   let mut space_deltas: Vec<SpaceUsageDelta> = Vec::new();
   let classifier = ProdSpaceClassifier;
   let mut space_acc = BottommostSpaceAcc::new(&classifier, |delta| {
@@ -484,7 +502,7 @@ pub(crate) async fn execute_one_job<O: ObjStore + ObjStreamStore>(
             max_output_bytes,
             hard_max_bytes,
           },
-          on_live: record_usage.then_some(&mut observe),
+          on_live: inline_usage.then_some(&mut observe),
           explicit_id: part_explicit,
           staging_dir: opts.staging_dir,
         },
@@ -551,13 +569,25 @@ pub(crate) async fn execute_one_job<O: ObjStore + ObjStreamStore>(
   if is_released(opts.released) {
     return Ok(None);
   }
+  if is_bottommost && resume_after.is_some() && !flushed_li.is_empty() {
+    if let Err(err) = observe_output_sst_usage(store, &flushed_li, |key, val| {
+      space_acc.observe_live(key, val);
+    })
+    .await
+    {
+      return Err(abort_with_fail(store, job, worker_id, err, opts).await);
+    }
+  }
   space_acc.finish();
-  if record_usage && !space_deltas.is_empty() {
+  if is_bottommost && !space_deltas.is_empty() {
     let usage_key = match bottommost_usage_key(store.scope(), job.id) {
       Ok(k) => k,
       Err(err) => return Err(abort_with_fail(store, job, worker_id, err, opts).await),
     };
-    let report = encode_bottommost_usage_report(job.id, &space_deltas);
+    let report = match encode_bottommost_usage_report(job.id, &space_deltas) {
+      Ok(r) => r,
+      Err(err) => return Err(abort_with_fail(store, job, worker_id, err, opts).await),
+    };
     let cond = PutCond::fence(store.fence_scope(), store.epoch())
       .with_match(PutMatch::Overwrite)
       .with_codec(CodecKind::Raw);

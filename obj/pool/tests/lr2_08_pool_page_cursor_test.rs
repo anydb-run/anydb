@@ -17,7 +17,7 @@ use hio::Runtime;
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type TestCluster = PoolCluster<MemObjStore, FaultMeta>;
 
-const OBJ_ENTRY_PREFIX: &str = "sys/pool/obj/";
+const POOL_IDX_PREFIX: &str = "sys/pool/idx/";
 
 #[derive(Clone, Default)]
 struct MetaMode {
@@ -98,7 +98,7 @@ impl ObjStore for FaultMeta {
     let ReadPageReq::Scan(scan) = req else {
       return self.inner.read_page(req).await;
     };
-    if !scan.prefix.as_ref().starts_with(OBJ_ENTRY_PREFIX) {
+    if !scan.prefix.as_ref().starts_with(POOL_IDX_PREFIX) {
       return self.inner.read_page(ReadPageReq::Scan(scan)).await;
     }
     let (ignore_limit_drop_cursor, max_page_rows, override_cursor) = {
@@ -237,6 +237,35 @@ fn lr2_08_list_page_in_pool_mid_page_scan_cap_without_backend_cursor() -> TestRe
     seed_into_pool(&cluster, PoolId(2), &p2_keys).await?;
     seed_into_pool(&cluster, PoolId(1), from_ref(&tail_key)).await?;
 
+    // Reverse index skips all 300 Pool 2 entries in O(1) without scanning OBJ_ENTRY_PREFIX.
+    let fast_p1 = cluster
+      .list_page_in_pool(
+        PoolId(1),
+        &ListPageReq {
+          prefix: "z/".into(),
+          start_after: None,
+          limit: 1,
+        },
+      )
+      .await?;
+    assert!(!fast_p1.truncated);
+    assert_eq!(
+      fast_p1
+        .item_li
+        .iter()
+        .map(|m| m.key.as_str())
+        .collect::<Vec<_>>(),
+      vec!["z/0300"]
+    );
+    assert_eq!(meta.recorded_limits(), vec![2]);
+
+    // Stale reverse-index tombstones exceeding scan_cap still paginate cleanly mid-page.
+    let stale_keys: Vec<String> = (0..260).map(|i| format!("z/{i:04}")).collect();
+    for raw in &stale_keys {
+      let idx_key = k(&format!("sys/pool/idx/00000001/{raw}"))?;
+      meta.put(&idx_key, &[0_u8; 20], raw_absent()).await?;
+    }
+    meta.mode.borrow_mut().recorded_limits.clear();
     meta.set_mode(MetaMode {
       ignore_limit_drop_cursor: true,
       ..MetaMode::default()
@@ -288,10 +317,16 @@ fn lr2_08_list_page_in_pool_cursor_integrity_mid_page_vs_end_of_page() -> TestRe
     let p2_keys: Vec<String> = (0..300).map(|i| format!("c/{i:04}")).collect();
     seed_into_pool(&cluster, PoolId(2), &p2_keys).await?;
 
+    // Seed stale reverse-index entries in Pool 1 (since Pool 2 objects do not pollute Pool 1's index).
+    for i in 0..300_u32 {
+      let idx_key = k(&format!("sys/pool/idx/00000001/c/{i:04}"))?;
+      meta.put(&idx_key, &[0_u8; 20], raw_absent()).await?;
+    }
+
     // Mid-page stop must skip the end-of-page `prev == next_cursor` check.
     meta.set_mode(MetaMode {
       ignore_limit_drop_cursor: true,
-      override_cursor: Some(ListCursor::new("sys/pool/obj/mismatch")),
+      override_cursor: Some(ListCursor::new("sys/pool/idx/00000001/mismatch")),
       ..MetaMode::default()
     });
     let mid = cluster
@@ -310,10 +345,20 @@ fn lr2_08_list_page_in_pool_cursor_integrity_mid_page_vs_end_of_page() -> TestRe
       Some("c/0255")
     );
 
-    // End-of-page stop must still reject a mismatched backend cursor.
+    // Re-seed stale entries (cleaned by the first scan) and confirm end-of-page cursor check.
+    for i in 0..300_u32 {
+      let idx_key = k(&format!("sys/pool/idx/00000001/c/{i:04}"))?;
+      meta
+        .put(
+          &idx_key,
+          &[0_u8; 20],
+          PutCond::overwrite().with_codec(CodecKind::Raw),
+        )
+        .await?;
+    }
     meta.set_mode(MetaMode {
       ignore_limit_drop_cursor: false,
-      override_cursor: Some(ListCursor::new("sys/pool/obj/mismatch")),
+      override_cursor: Some(ListCursor::new("sys/pool/idx/00000001/mismatch")),
       ..MetaMode::default()
     });
     let err = cluster
@@ -338,8 +383,10 @@ fn lr2_08_list_page_in_pool_shrinks_scan_limit_to_remaining_scan_cap() -> TestRe
   run_test(async {
     let meta = FaultMeta::new();
     let cluster = open_two_pool_cluster(&meta).await?;
-    let p2_keys: Vec<String> = (0..260).map(|i| format!("s/{i:04}")).collect();
-    seed_into_pool(&cluster, PoolId(2), &p2_keys).await?;
+    for i in 0..260_u32 {
+      let idx_key = k(&format!("sys/pool/idx/00000001/s/{i:04}"))?;
+      meta.put(&idx_key, &[0_u8; 20], raw_absent()).await?;
+    }
 
     meta.set_mode(MetaMode {
       max_page_rows: Some(100),

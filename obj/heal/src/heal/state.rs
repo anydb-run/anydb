@@ -70,9 +70,7 @@ struct WireResumeState {
   scan_off: u64,
   bad_mask: Vec<u8>,
   crc: u32,
-  #[icode(default)]
   seq: u64,
-  #[icode(default)]
   scan_crc_state: Option<u32>,
 }
 

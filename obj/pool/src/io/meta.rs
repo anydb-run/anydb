@@ -12,7 +12,7 @@ use crate::{
   health::DriveHealth,
   hedged::{
     DEFAULT_WRITE_TAIL_HARD_TIMEOUT, HedgeCandidate, HedgeOpts, MAX_WRITE_TAIL_HARD_TIMEOUT,
-    resolve_hedge_delay_from_p95, resolve_write_tail_from_p95,
+    resolve_hedge_delay_from_p95, resolve_range_p95_hedge, resolve_write_tail_from_p95,
   },
   io::ReadTarget,
   types::{ChunkMeta, PoolState},
@@ -155,6 +155,22 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         .filter_map(|(ep, d)| d.is_some().then_some(ep.as_ref())),
     );
     resolve_hedge_delay_from_p95(&mut p95_li, hedge_delay, slow_threshold)
+  }
+
+  pub(crate) fn resolve_range_hedge_delay(
+    &self,
+    drive_li: &DriveSnapshot<B>,
+    hedge_delay: Duration,
+  ) -> Duration {
+    if hedge_delay.is_zero() {
+      return Duration::ZERO;
+    }
+    let mut p95_li = self.collect_healthy_p95s(
+      drive_li
+        .iter()
+        .filter_map(|(ep, d)| d.is_some().then_some(ep.as_ref())),
+    );
+    resolve_range_p95_hedge(&mut p95_li, hedge_delay)
   }
 
   pub(crate) fn write_tail_hard_timeout(&self) -> Duration {

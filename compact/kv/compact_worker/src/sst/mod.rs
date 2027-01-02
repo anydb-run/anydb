@@ -2,6 +2,7 @@
 
 use ihash::{HashMap, HashSet};
 mod cursor;
+mod usage;
 
 use core::{
   cell::Cell,
@@ -18,9 +19,13 @@ use cursor::StreamCursor;
 pub(crate) use cursor::resolve_input_sst_sizes;
 use hio_exec::sleep;
 use loser_tree::LoserTree;
+use usage::LiveUsageObserver;
+pub(crate) use usage::observe_output_sst_usage;
 
 use crate::{
-  runner_exec::{ObjRef, WorkerRetryingObj, heartbeat_cas, job_mono_ms, job_wall_ms},
+  runner_exec::{
+    ClockOverride, ObjRef, WorkerRetryingObj, heartbeat_cas, job_mono_ms, job_wall_ms,
+  },
   tier::{
     TierCompactCfg, TierSstReport, build_sst_builder, is_mvcc_delete_val, parse_mvcc_key_parts,
     record_output_entry,
@@ -194,7 +199,7 @@ pub(crate) struct StreamCtx<'a> {
   pub(crate) input_level_li: &'a [(u8, SstId)],
   pub(crate) input_size_li: &'a [(SstId, u64)],
   pub(crate) heartbeat_ms: u64,
-  pub(crate) clock_override: Option<u64>,
+  pub(crate) clock_override: ClockOverride,
   pub(crate) released: Option<&'a Cell<bool>>,
   pub(crate) retry_cas: bool,
   pub(crate) heartbeat_outputs: &'a [SstId],
@@ -216,6 +221,7 @@ pub(crate) struct MergeStream {
   drop_tombstone: bool,
   inherited_key_domain: FilterKeyDomain,
   mvcc_fold: MvccFoldState,
+  usage_observer: LiveUsageObserver,
 }
 
 impl MergeStream {
@@ -329,12 +335,17 @@ impl MergeStream {
       total_input_bytes,
       bytes_done,
       last_key: resume_after.map(<[u8]>::to_vec),
-      last_hb_mono_ms: job_mono_ms(ctx.clock_override)?,
+      last_hb_mono_ms: if ctx.heartbeat_ms > 0 {
+        job_mono_ms(ctx.clock_override)?
+      } else {
+        0
+      },
       range: range.cloned().unwrap_or_else(CompactionRange::full),
       resume_after: resume_after.map(<[u8]>::to_vec),
       drop_tombstone,
       inherited_key_domain,
       mvcc_fold: MvccFoldState::new(mvcc_safe_point_ts),
+      usage_observer: LiveUsageObserver::default(),
     }))
   }
 
@@ -557,10 +568,14 @@ impl MergeStream {
         if action == EntryAction::DropNewKey {
           return Ok(Some((entry.key, false)));
         }
-        if let Some(cb) = on_live
-          && entry.kind == EntryKind::Put
-        {
-          cb(&entry.key, &entry.val);
+        if let Some(cb) = on_live {
+          self.usage_observer.observe_entry(
+            self.inherited_key_domain,
+            &entry.key,
+            entry.kind,
+            &entry.val,
+            cb,
+          );
         }
         if let Some(b) = builder
           .push(&entry.key, entry.kind, &entry.val)
@@ -713,7 +728,7 @@ where
     input_level_li,
     input_size_li: &input_size_li,
     heartbeat_ms: 0,
-    clock_override: Some(job.heartbeat_ms),
+    clock_override: ClockOverride::default(),
     released: None,
     retry_cas: false,
     heartbeat_outputs: &[],

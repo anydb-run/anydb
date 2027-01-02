@@ -5,6 +5,7 @@ use anydb_spi_obj::{
   ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, RangeSpec, ReadPage, ReadPageReq, VolStore,
 };
 use anydb_spi_type::Epoch;
+use hio_fs::{IoClass, IoOpKind};
 
 use crate::{
   cfg::{SyncPolicy, acquire_cached_lock_file},
@@ -61,6 +62,43 @@ impl<V: VolStore> DiskObjStore<V> {
     Ok(())
   }
 
+  /// Verifies the on-disk frame header against the catalog entry before returning metadata.
+  ///
+  /// Intended for offline/background scrubbers and explicit corruption probes; normal `ObjStore::head`
+  /// reads directly from the verified catalog entry with zero disk RTTs.
+  pub async fn head_verified(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    let (entry, _pin) = self
+      .catalog_entry_pinned(key)
+      .await?
+      .ok_or(ObjErr::NotFound)?;
+    let _permit = self
+      .io_sched
+      .acquire(
+        IoClass::BACKGROUND,
+        IoOpKind::Read,
+        FRAME_HEADER_LEN as usize,
+      )
+      .await;
+    let seg_id = entry.vol_id - 1;
+    let seg_bytes = self.vol_meta.borrow().seg_bytes;
+    let hdr = read_frame_header_at(&self.vol, seg_id, seg_bytes, entry.offset).await?;
+    let hdr_codec = hdr.codec_kind().map_err(|_| ObjErr::Corrupt {
+      expected: u32::from(entry.codec.tag()),
+      actual: u32::from(hdr.codec),
+    })?;
+    if hdr_codec != entry.codec
+      || u64::from(hdr.raw_len.get()) != entry.size_byte
+      || hdr.stored_len.get() != entry.stored_len
+      || hdr.key_len.get() != entry.key_len
+    {
+      return Err(ObjErr::Corrupt {
+        expected: entry.size_byte as u32,
+        actual: hdr.raw_len.get(),
+      });
+    }
+    Ok(entry.into_meta(key.clone()))
+  }
+
   // `obj_gen` starts at 1, so `DeleteMatch::IfVersion(0)` is a read-only fence probe that can
   // never match or delete a live entry and must bypass the write queue, WAL repair, and flushes.
   async fn verify_fence_probe(&self, cond: &DeleteCond) -> ObjResult<bool> {
@@ -89,6 +127,10 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
         actual: data.len(),
       });
     }
+    let _permit = self
+      .io_sched
+      .acquire(IoClass::LATENCY, IoOpKind::Write, data.len())
+      .await;
     let checksum = Checksum::compute(self.cfg.checksum_alg, data);
     if self.cfg.sync_policy == SyncPolicy::Buffered {
       Box::pin(self.put_inner(key, data, cond, checksum)).await
@@ -134,23 +176,6 @@ impl<V: VolStore> ObjStore for DiskObjStore<V> {
         .catalog_entry_pinned(key)
         .await?
         .ok_or(ObjErr::NotFound)?;
-      let seg_id = entry.vol_id - 1;
-      let seg_bytes = self.vol_meta.borrow().seg_bytes;
-      let hdr = read_frame_header_at(&self.vol, seg_id, seg_bytes, entry.offset).await?;
-      let hdr_codec = hdr.codec_kind().map_err(|_| ObjErr::Corrupt {
-        expected: u32::from(entry.codec.tag()),
-        actual: u32::from(hdr.codec),
-      })?;
-      if hdr_codec != entry.codec
-        || u64::from(hdr.raw_len.get()) != entry.size_byte
-        || hdr.stored_len.get() != entry.stored_len
-        || hdr.key_len.get() != entry.key_len
-      {
-        return Err(ObjErr::Corrupt {
-          expected: entry.size_byte as u32,
-          actual: hdr.raw_len.get(),
-        });
-      }
       Ok(entry.into_meta(key.clone()))
     })
     .await

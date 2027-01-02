@@ -1,0 +1,213 @@
+//! Bounded sliding-window EC chunk write scheduler and single-core `!Send` shard buffer pool.
+
+use core::{
+  cell::RefCell,
+  future::{Future, poll_fn},
+  pin::{Pin, pin},
+  task::{Context, Poll},
+};
+use std::rc::Rc;
+
+use anydb_spi_obj::{ObjErr, ObjResult};
+
+use super::ChunkWriteOut;
+use crate::error::PoolErr;
+
+/// Default maximum number of EC chunks concurrently in flight during multi-chunk writes.
+pub(crate) const WRITE_PIPELINE_WINDOW: usize = 4;
+const MAX_LOCAL_SHARD_POOL_CAP: usize = 64;
+
+/// Single-core `!Send` lock-free buffer pool reusing shard and chunk buffers across writes.
+#[derive(Clone, Default)]
+pub(crate) struct LocalShardPool {
+  free: Rc<RefCell<Vec<Vec<u8>>>>,
+}
+
+impl LocalShardPool {
+  #[inline]
+  pub(crate) fn acquire(&self, min_cap: usize) -> Vec<u8> {
+    let mut free = self.free.borrow_mut();
+    if let Some(mut buf) = free.pop() {
+      buf.clear();
+      if buf.capacity() < min_cap {
+        buf.reserve(min_cap - buf.len());
+      }
+      return buf;
+    }
+    Vec::with_capacity(min_cap)
+  }
+
+  #[inline]
+  pub(crate) fn release(&self, mut buf: Vec<u8>) {
+    if buf.capacity() == 0 {
+      return;
+    }
+    let mut free = self.free.borrow_mut();
+    if free.len() < MAX_LOCAL_SHARD_POOL_CAP {
+      buf.clear();
+      free.push(buf);
+    }
+  }
+}
+
+pub(crate) type ChunkSlot<Fut> = (usize, Pin<Box<Fut>>);
+
+/// Runs `total` chunk writes using a bounded sliding window of `window` concurrent chunks.
+pub(super) async fn run_chunk_write_window<Fut>(
+  total: usize,
+  window: usize,
+  mut on_launch: impl FnMut(usize) -> Result<(), (PoolErr, bool)>,
+  mut make_fut: impl FnMut(usize) -> Fut,
+) -> Result<Vec<ChunkWriteOut>, (PoolErr, bool)>
+where
+  Fut: Future<Output = Result<ChunkWriteOut, (PoolErr, bool)>>,
+{
+  let mut results: Vec<Option<ChunkWriteOut>> = (0..total).map(|_| None).collect();
+  let cap = window.max(1).min(total);
+  let mut active: Vec<Option<ChunkSlot<Fut>>> = (0..cap).map(|_| None).collect();
+  let mut next_idx = 0_usize;
+  let mut active_cnt = 0_usize;
+  let mut completed_cnt = 0_usize;
+
+  for slot in &mut active {
+    if next_idx >= total {
+      break;
+    }
+    on_launch(next_idx)?;
+    *slot = Some((next_idx, Box::pin(make_fut(next_idx))));
+    next_idx += 1;
+    active_cnt += 1;
+  }
+
+  poll_fn(|cx| {
+    loop {
+      let mut progressed = false;
+      for slot_idx in 0..active.len() {
+        let polled = match active[slot_idx].as_mut() {
+          Some((chunk_idx, fut)) => match fut.as_mut().poll(cx) {
+            Poll::Ready(res) => Some((*chunk_idx, res)),
+            Poll::Pending => None,
+          },
+          None => None,
+        };
+        let Some((chunk_idx, res)) = polled else {
+          continue;
+        };
+        active[slot_idx] = None;
+        active_cnt -= 1;
+        progressed = true;
+        match res {
+          Ok(out) => {
+            results[chunk_idx] = Some(out);
+            completed_cnt += 1;
+            if next_idx < total {
+              if let Err(err) = on_launch(next_idx) {
+                active.clear();
+                return Poll::Ready(Err(err));
+              }
+              active[slot_idx] = Some((next_idx, Box::pin(make_fut(next_idx))));
+              next_idx += 1;
+              active_cnt += 1;
+            }
+          }
+          Err((err, abandoned)) => {
+            active.clear();
+            let multi = completed_cnt > 0 || next_idx > 1;
+            return Poll::Ready(Err((err, abandoned || multi)));
+          }
+        }
+      }
+      if completed_cnt >= total || active_cnt == 0 {
+        return Poll::Ready(Ok(()));
+      }
+      if !progressed {
+        return Poll::Pending;
+      }
+    }
+  })
+  .await?;
+
+  Ok(results.into_iter().flatten().collect())
+}
+
+fn poll_active_chunk_slots<Fut>(
+  active: &mut Vec<ChunkSlot<Fut>>,
+  results: &mut [Option<ChunkWriteOut>],
+  cx: &mut Context<'_>,
+) -> Result<(), (PoolErr, bool)>
+where
+  Fut: Future<Output = Result<ChunkWriteOut, (PoolErr, bool)>>,
+{
+  let mut idx = 0_usize;
+  while idx < active.len() {
+    let polled = match active[idx].1.as_mut().poll(cx) {
+      Poll::Ready(res) => Some(res),
+      Poll::Pending => None,
+    };
+    let Some(res) = polled else {
+      idx += 1;
+      continue;
+    };
+    let (chunk_idx, _) = active.swap_remove(idx);
+    match res {
+      Ok(out) => {
+        results[chunk_idx] = Some(out);
+      }
+      Err(err) => {
+        active.clear();
+        return Err(err);
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Polls `pull_fut` while simultaneously advancing already-submitted chunk writes in `active`.
+pub(crate) async fn pull_while_driving<PullFut, WriteFut>(
+  pull_fut: PullFut,
+  active: &mut Vec<ChunkSlot<WriteFut>>,
+  results: &mut [Option<ChunkWriteOut>],
+) -> Result<Option<Vec<u8>>, (ObjErr, bool)>
+where
+  PullFut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  WriteFut: Future<Output = Result<ChunkWriteOut, (PoolErr, bool)>>,
+{
+  let mut pull_fut = pin!(pull_fut);
+  poll_fn(|cx| {
+    if let Err((err, abandoned)) = poll_active_chunk_slots(active, results, cx) {
+      return Poll::Ready(Err((ObjErr::from(err), abandoned)));
+    }
+    match pull_fut.as_mut().poll(cx) {
+      Poll::Ready(Ok(piece)) => Poll::Ready(Ok(piece)),
+      Poll::Ready(Err(err)) => {
+        let had_active = !active.is_empty();
+        active.clear();
+        Poll::Ready(Err((err, had_active)))
+      }
+      Poll::Pending => Poll::Pending,
+    }
+  })
+  .await
+}
+
+/// Waits until `active.len() <= max_remaining`, propagating any failed chunk write immediately.
+pub(crate) async fn drain_chunk_window<WriteFut>(
+  active: &mut Vec<ChunkSlot<WriteFut>>,
+  results: &mut [Option<ChunkWriteOut>],
+  max_remaining: usize,
+) -> Result<(), (PoolErr, bool)>
+where
+  WriteFut: Future<Output = Result<ChunkWriteOut, (PoolErr, bool)>>,
+{
+  poll_fn(|cx| {
+    if let Err(err) = poll_active_chunk_slots(active, results, cx) {
+      return Poll::Ready(Err(err));
+    }
+    if active.len() <= max_remaining {
+      Poll::Ready(Ok(()))
+    } else {
+      Poll::Pending
+    }
+  })
+  .await
+}

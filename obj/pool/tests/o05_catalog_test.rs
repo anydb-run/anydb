@@ -529,7 +529,7 @@ async fn o05_drive_circuit_breaker_and_pool_decommission_lifecycle() {
   assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
   assert_eq!(cluster.drive_health("cb-d0"), DriveHealth::Healthy);
   assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
-  assert_eq!(cluster.drive_health("cb-d0"), DriveHealth::Degraded);
+  assert_eq!(cluster.drive_health("cb-d0"), DriveHealth::Suspect);
   assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
   assert_eq!(cluster.drive_health("cb-d0"), DriveHealth::CircuitOpen);
 
@@ -681,26 +681,25 @@ async fn o05_cooldown_fast_probe_recovery_and_subthreshold_cancel_no_penalty() {
     .await
     .unwrap();
 
-  // Slow responses >= 15ms trip Healthy -> Degraded (2) -> CircuitOpen (3).
+  // Slow responses >= 15ms trip Healthy -> Suspect (2) -> CircuitOpen (3).
+  use DriveHealth::{CircuitOpen, Healthy, Returning, Suspect};
   drives[0].delay_ms.set(30);
-  assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
-  assert_eq!(cluster.drive_health("rec-d0"), DriveHealth::Healthy);
-  assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
-  assert_eq!(cluster.drive_health("rec-d0"), DriveHealth::Degraded);
-  assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
-  assert_eq!(cluster.drive_health("rec-d0"), DriveHealth::CircuitOpen);
-
-  // During cooldown, slow drive receives 0 requests.
+  for expected in [Healthy, Suspect, CircuitOpen] {
+    assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
+    assert_eq!(cluster.drive_health("rec-d0"), expected);
+  }
   let started_in_open = drives[0].read_started.get();
   assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
   assert_eq!(drives[0].read_started.get(), started_in_open);
 
-  // After cooldown, one fast probe restores Healthy.
+  // After cooldown, 1 fast probe moves CircuitOpen -> Returning; 2 more restore Healthy.
   drives[0].delay_ms.set(0);
   sleep(Duration::from_millis(35)).await;
-  assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
+  for expected in [Returning, Returning, Healthy] {
+    assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
+    assert_eq!(cluster.drive_health("rec-d0"), expected);
+  }
   assert!(drives[0].read_started.get() > started_in_open);
-  assert_eq!(cluster.drive_health("rec-d0"), DriveHealth::Healthy);
 }
 
 #[hio::test]

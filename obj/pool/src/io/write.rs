@@ -12,14 +12,19 @@ use hio_exec::now_instant;
 use hio_sync::KeySlotGuard;
 use ihash::hash64;
 
-use super::tail::{TailHandoffReq, settle_write_quorum_outcome};
+use super::{
+  pipeline::{WRITE_PIPELINE_WINDOW, run_chunk_write_window},
+  tail::{TailHandoffReq, settle_write_quorum_outcome},
+};
 use crate::{
   catalog::{make_chunk_shard_key, obj_entry_key},
   cluster::{PoolCluster, WriteTarget},
   commit::CatalogBase,
   error::{PoolErr, PoolResult},
   hedged::{TailCancelToken, WriteQuorumCfg, join_writes_quorum_with_tail},
-  io::{CasCommitInput, ChunkWriteOut, ChunkWriteReq, PreparedCasWrite, PutEcOpts},
+  io::{
+    CasCommitInput, ChunkWriteOut, ChunkWriteOwnedReq, ChunkWriteReq, PreparedCasWrite, PutEcOpts,
+  },
   types::{
     ChunkMeta, MAX_INLINE_ITEM_BYTES, PoolCodec, WriteDurabilityPlan, chunk_limit_for_profile,
     drive_fault_domain, validate_cluster_fault_domain, verify_confirmed_fault_domain_budget,
@@ -309,6 +314,59 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       .await
   }
 
+  /// Encodes one owned chunk buffer, recycles it into `LocalShardPool` immediately, and
+  /// dispatches encoded shard writes concurrently.
+  pub(crate) async fn write_owned_chunk_shards(
+    &self,
+    key: &ObjKey,
+    prep: &PreparedCasWrite<B>,
+    req: ChunkWriteOwnedReq<'_>,
+  ) -> Result<ChunkWriteOut, (PoolErr, bool)> {
+    let ChunkWriteOwnedReq {
+      chunk_idx,
+      raw_chunk,
+      cond,
+      precomputed_crc32c,
+    } = req;
+    let raw_len = raw_chunk.len() as u32;
+    let encoded =
+      self.encode_chunk_to_shards(&raw_chunk, cond, &prep.target.codec, precomputed_crc32c);
+    self.state.borrow().shard_pool.release(raw_chunk);
+    let (chunk_codec, chunk_high_entropy, stored_len, stored_crc, shard_li) =
+      encoded.map_err(|err| (err, false))?;
+    let shard_cond = PutCond::if_absent()
+      .with_codec(CodecKind::Raw)
+      .with_high_entropy_hint(chunk_high_entropy)
+      .with_stream_class(cond.stream_class);
+    let (all_written, margin, abandoned_inflight) = self
+      .dispatch_shard_bufs(
+        key,
+        prep,
+        ShardDispatchBatch {
+          chunk_idx,
+          shard_li,
+          shard_cond,
+        },
+        Self::put_shard,
+      )
+      .await?;
+
+    Ok(ChunkWriteOut {
+      meta: ChunkMeta {
+        raw_len,
+        stored_len,
+        stored_crc32c: stored_crc,
+        codec: chunk_codec,
+        high_entropy_hint: chunk_high_entropy,
+        tier_id: 0,
+        dict_id: 0,
+      },
+      all_written,
+      margin,
+      abandoned_inflight,
+    })
+  }
+
   pub(super) async fn dispatch_shard_bufs<Fut: Future<Output = ObjResult<ObjMeta>> + 'static>(
     &self,
     key: &ObjKey,
@@ -574,17 +632,15 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
       self.new_unpublished_guard(key, prep.target.pool_id, prep.target.set_id, prep.new_ver);
     gc_guard.attach_tail_cancel(Rc::clone(&prep.tail_cancel));
 
-    for (chunk_idx, raw_chunk) in raw_slices.iter().enumerate() {
-      let attempted = u32::try_from(chunk_idx.saturating_add(1))
-        .map_err(|_| PoolErr::Obj(ObjErr::InvalidArg("chunk count overflow".into())))?;
-      gc_guard.record_chunk(attempted);
-      let out = match self
+    let outputs = if raw_slices.len() == 1 {
+      gc_guard.record_chunk(1);
+      match self
         .write_chunk_shards_margin_pool(
           key,
           &prep,
           ChunkWriteReq {
-            chunk_idx,
-            raw_chunk,
+            chunk_idx: 0,
+            raw_chunk: raw_slices[0],
             cond: &cond,
             precomputed_crc32c: single_chunk_crc32c,
           },
@@ -592,19 +648,59 @@ impl<B: ObjStore + Clone + 'static, M: ObjStore + Clone + 'static> PoolCluster<B
         )
         .await
       {
-        Ok(out) => out,
+        Ok(out) => vec![out],
         Err((err, abandoned)) => {
           any_abandoned_inflight |= abandoned;
-          if chunk_idx > 0 {
-            any_abandoned_inflight = true;
-          }
           return Err(
             self
               .settle_unpublished_guard(&mut gc_guard, any_abandoned_inflight, err)
               .await,
           );
         }
-      };
+      }
+    } else {
+      match run_chunk_write_window(
+        raw_slices.len(),
+        WRITE_PIPELINE_WINDOW,
+        |chunk_idx| {
+          let attempted = u32::try_from(chunk_idx.saturating_add(1)).map_err(|_| {
+            (
+              PoolErr::Obj(ObjErr::InvalidArg("chunk count overflow".into())),
+              false,
+            )
+          })?;
+          gc_guard.record_chunk(attempted);
+          Ok(())
+        },
+        |chunk_idx| {
+          self.write_chunk_shards_margin_pool(
+            key,
+            &prep,
+            ChunkWriteReq {
+              chunk_idx,
+              raw_chunk: raw_slices[chunk_idx],
+              cond: &cond,
+              precomputed_crc32c: None,
+            },
+            Self::put_shard,
+          )
+        },
+      )
+      .await
+      {
+        Ok(outs) => outs,
+        Err((err, abandoned)) => {
+          any_abandoned_inflight |= abandoned;
+          return Err(
+            self
+              .settle_unpublished_guard(&mut gc_guard, any_abandoned_inflight, err)
+              .await,
+          );
+        }
+      }
+    };
+
+    for out in outputs {
       any_partial_write |= !out.all_written;
       any_abandoned_inflight |= out.abandoned_inflight;
       min_margin = min_margin.min(out.margin);

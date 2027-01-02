@@ -28,8 +28,8 @@ use crate::{
   io::{CasCommitInput, ChunkWriteReq, PreparedCasWrite, PutEcOpts, loc_to_meta},
   stats::EntryMetrics,
   types::{
-    ChunkMeta, MAX_INLINE_ITEM_BYTES, ObjLocator, PoolState, WriteDurabilityPlan,
-    chunk_limit_for_profile, drive_fault_domain, verify_confirmed_fault_domain_budget,
+    ChunkMeta, MAX_INLINE_ITEM_BYTES, ObjLocator, WriteDurabilityPlan, chunk_limit_for_profile,
+    drive_fault_domain, verify_confirmed_fault_domain_budget,
   },
 };
 
@@ -51,84 +51,6 @@ impl<B, M> PoolCluster<B, M> {
   pub fn decode_topo_pools(raw: &[u8]) -> PoolResult<Vec<TopoPoolDesc>> {
     let topo = PersistedTopo::decode(raw)?;
     Ok(topo.pools.iter().map(TopoPoolDesc::from_meta).collect())
-  }
-
-  fn select_target_in_pool(&self, pool_id: PoolId) -> PoolResult<WriteTarget> {
-    let mut st = self.state.borrow_mut();
-    let pool_idx = *st
-      .pool_idx_map
-      .get(&pool_id)
-      .ok_or(PoolErr::UnknownPool(pool_id))?;
-    let pool = &st.pool_li[pool_idx];
-    if pool.state == PoolState::Decommissioned {
-      return Err(PoolErr::PoolDecommissioned(pool_id));
-    }
-    if pool.state != PoolState::Active || pool.weight == 0 {
-      return Err(PoolErr::NoWritablePool);
-    }
-    let set_cnt = pool.set_li.len();
-    if set_cnt == 0 {
-      return Err(PoolErr::EmptyConfig);
-    }
-    let set_idx = (st.write_cursor as usize) % set_cnt;
-    st.write_cursor = st.write_cursor.wrapping_add(1);
-    let pool = &st.pool_li[pool_idx];
-    Ok(WriteTarget {
-      pool_id: pool.pool_id,
-      set_id: pool.set_li[set_idx].set_id,
-      codec: pool.codec.clone(),
-      pool_idx,
-      set_idx,
-    })
-  }
-
-  fn select_relocate_target(
-    &self,
-    exclude_pool_id: PoolId,
-    preferred_pool_id: Option<PoolId>,
-  ) -> PoolResult<WriteTarget> {
-    if let Some(pref) = preferred_pool_id
-      && pref != exclude_pool_id
-    {
-      return self.select_target_in_pool(pref);
-    }
-    let mut st = self.state.borrow_mut();
-    let mut total_weight = 0_u64;
-    for pool in &st.pool_li {
-      if pool.pool_id == exclude_pool_id || pool.state != PoolState::Active || pool.weight == 0 {
-        continue;
-      }
-      total_weight += u64::from(pool.weight);
-    }
-    if total_weight == 0 {
-      return Err(PoolErr::NoWritablePool);
-    }
-    let pick = st.write_cursor % total_weight;
-    st.write_cursor = st.write_cursor.wrapping_add(1);
-    let mut acc = 0_u64;
-    let mut chosen_idx = 0_usize;
-    for (idx, pool) in st.pool_li.iter().enumerate() {
-      if pool.pool_id == exclude_pool_id || pool.state != PoolState::Active || pool.weight == 0 {
-        continue;
-      }
-      acc += u64::from(pool.weight);
-      if pick < acc {
-        chosen_idx = idx;
-        break;
-      }
-    }
-    let pool = &st.pool_li[chosen_idx];
-    if pool.set_li.is_empty() {
-      return Err(PoolErr::EmptyConfig);
-    }
-    let set_idx = (st.write_cursor as usize) % pool.set_li.len();
-    Ok(WriteTarget {
-      pool_id: pool.pool_id,
-      set_id: pool.set_li[set_idx].set_id,
-      codec: pool.codec.clone(),
-      pool_idx: chosen_idx,
-      set_idx,
-    })
   }
 
   fn finish_relocate_stats(&self, prev: Option<EntryMetrics>, next: EntryMetrics) {
@@ -531,6 +453,13 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     match meta.put(&ekey, &encoded, put_cond).await {
       Ok(_) => {
         staged.gc_guard.disarm();
+        if let Err(err) = self
+          .sync_pool_idx_on_publish(&meta, key, Some(existing.loc.pool_id), new_loc)
+          .await
+        {
+          drop(key_guard);
+          return Err(err);
+        }
         if staged.needs_repair || staged.tail_cancel.has_failed() {
           self.enqueue_repair_durable_or_mem(key).await;
         }
@@ -557,6 +486,13 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         {
           // A peer may have committed our CAS before the transport returned an error.
           staged.gc_guard.disarm();
+          if let Err(idx_err) = self
+            .sync_pool_idx_on_publish(&meta, key, Some(existing.loc.pool_id), new_loc)
+            .await
+          {
+            drop(key_guard);
+            return Err(idx_err);
+          }
           if staged.needs_repair || staged.tail_cancel.has_failed() {
             self.enqueue_repair_durable_or_mem(key).await;
           }
@@ -609,20 +545,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
 
   async fn release_staged_orphan(&self, key: &ObjKey, mut staged: StagedPoolObj, obsolete: bool) {
     staged.gc_guard.cancel_tail();
+    if obsolete || staged.must_obsolete {
+      staged.gc_guard.upgrade_to_obsolete();
+    }
     if self.enqueue_staged_orphan(key, &staged, obsolete).await {
       staged.gc_guard.disarm();
-    } else {
-      // Preserve Obsolete requirement so a later discard never downgrades grace period.
-      staged.must_obsolete |= obsolete;
-      if staged.must_obsolete {
-        staged.gc_guard.upgrade_to_obsolete();
-      }
-      self
-        .state
-        .borrow_mut()
-        .staged_relocates
-        .insert((key.as_str().into(), staged.loc.version), staged);
     }
+    // Otherwise drop `staged` immediately (freeing `inline_data` and `chunks`) while its armed
+    // `gc_guard` pushes only the lightweight `PersistedGcHandoff` into bounded `DropGcQueue`.
   }
 
   async fn enqueue_staged_orphan(

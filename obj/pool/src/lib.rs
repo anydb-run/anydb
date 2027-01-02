@@ -23,7 +23,7 @@ pub use cluster::{DriveOnlineChange, PoolCluster, TopoPoolResolver, TopoSyncRepo
 pub use error::{PoolErr, PoolResult};
 pub use gc::{ExtentPinGuard, GcBoundedOutcome, GcPassBudget, GcPassStats};
 pub use heal_signal::{DEFAULT_REPAIR_MRF_CAP, DEFAULT_REPAIR_QUEUE_CAP};
-pub use health::{DriveHealth, HealthCfg};
+pub use health::{DriveHealth, DriveRecoveryClass, HealthCfg, ShardReadCost};
 pub use io::PutEcOpts;
 pub use ops::ListPageStep;
 pub use pack::{

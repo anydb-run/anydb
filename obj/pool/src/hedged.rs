@@ -58,6 +58,18 @@ pub(crate) fn resolve_hedge_delay_from_p95(
   }
 }
 
+/// Resolves an aggressive `2 * P95` early hedge timeout for sub-shard range reads.
+pub(crate) fn resolve_range_p95_hedge(p95_li: &mut [u64], hedge_delay: Duration) -> Duration {
+  if hedge_delay.is_zero() {
+    return Duration::ZERO;
+  }
+  let Some(p95_ns) = median_p95_ns(p95_li) else {
+    return hedge_delay;
+  };
+  let target = Duration::from_nanos(p95_ns.saturating_mul(2));
+  target.max(Duration::from_millis(1)).min(hedge_delay)
+}
+
 /// Resolves an adaptive write tail window from target healthy drives' per-drive P95 samples.
 pub(crate) fn resolve_write_tail_from_p95(p95_li: &mut [u64], hard_timeout: Duration) -> Duration {
   let Some(p95_ns) = median_p95_ns(p95_li) else {

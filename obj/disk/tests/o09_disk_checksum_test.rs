@@ -155,7 +155,7 @@ fn disk_rejects_swapped_footer_alg_and_legacy_v2_obj_and_fence() {
     recompute_frame_record_crc32c(&mut bad_ver[f_start..frame_end]);
     fs::write(&seg_path, &bad_ver).unwrap();
     assert!(matches!(
-      store.head(&key).await,
+      store.head_verified(&key).await,
       Err(ObjErr::Corrupt { .. })
     ));
     assert!(matches!(store.get(&key).await, Err(ObjErr::Corrupt { .. })));
@@ -170,7 +170,7 @@ fn disk_rejects_swapped_footer_alg_and_legacy_v2_obj_and_fence() {
     recompute_frame_record_crc32c(&mut bad_codec[f_start..frame_end]);
     fs::write(&seg_path, &bad_codec).unwrap();
     assert!(matches!(
-      store.head(&key).await,
+      store.head_verified(&key).await,
       Err(ObjErr::Corrupt { .. })
     ));
 

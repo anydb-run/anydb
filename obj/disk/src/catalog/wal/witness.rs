@@ -29,14 +29,6 @@ pub type WitnessIoFuture<'a> = Pin<Box<dyn Future<Output = ObjResult<()>> + 'a>>
 /// Production code uses the real file handles; tests can install a substitute that injects a
 /// witness flush failure or stalls the flush window before the leader confirms publication.
 pub trait WitnessFs: 'static {
-  /// Writes one fixed-size witness payload into an open slot and flushes it.
-  fn write_and_sync<'a>(
-    &'a self,
-    file: &'a WitnessFile,
-    bytes: Vec<u8>,
-    sync_policy: SyncPolicy,
-  ) -> WitnessIoFuture<'a>;
-
   /// Creates and publishes a witness slot through an atomic temporary file.
   fn write_atomic<'a>(
     &'a self,
@@ -60,15 +52,6 @@ pub trait WitnessFs: 'static {
 struct RealWitnessFs;
 
 impl WitnessFs for RealWitnessFs {
-  fn write_and_sync<'a>(
-    &'a self,
-    file: &'a WitnessFile,
-    bytes: Vec<u8>,
-    sync_policy: SyncPolicy,
-  ) -> WitnessIoFuture<'a> {
-    Box::pin(async move { write_witness(file, bytes, sync_policy).await })
-  }
-
   fn write_atomic<'a>(
     &'a self,
     dst_path: &'a Path,
@@ -231,21 +214,10 @@ pub(crate) async fn run_checkpoint_hook(stage: &'static str) -> ObjResult<()> {
   Ok(())
 }
 
-pub(super) async fn write_witness(
-  file: &File,
-  bytes: Vec<u8>,
-  sync_policy: SyncPolicy,
-) -> ObjResult<()> {
-  let (res, _) = file.write_all_at(bytes, 0).await;
-  res.map_err(map_io)?;
-  sync_wal_file(file, sync_policy).await
-}
-
-/// Opens an existing fixed-size witness slot for read/write, rejecting truncated files.
-pub(super) async fn open_existing_witness(path: &Path) -> ObjResult<Option<File>> {
+/// Opens an existing fixed-size witness slot for reading, rejecting truncated files.
+async fn open_existing_witness(path: &Path) -> ObjResult<Option<File>> {
   let file = match OpenOpt::new(hio::current_driver())
     .read(true)
-    .write(true)
     .open(path)
     .await
   {
@@ -287,17 +259,33 @@ async fn read_witness_slot(path: &Path) -> ObjResult<Option<CatalogWitness>> {
   decode_witness(&raw).map(Some)
 }
 
-/// Loads and validates the redundant catalog witness pair, failing closed on corruption.
+/// Loads and validates the redundant catalog witness pair, recovering from single-slot
+/// corruption while failing closed when both slots are unreadable or inconsistent.
 pub(crate) async fn load_catalog_witness(catalog_dir: &Path) -> ObjResult<Option<CatalogWitness>> {
-  let w0 = read_witness_slot(&catalog_dir.join("catalog.wit.0")).await?;
-  let w1 = read_witness_slot(&catalog_dir.join("catalog.wit.1")).await?;
+  let r0 = read_witness_slot(&catalog_dir.join("catalog.wit.0")).await;
+  let r1 = read_witness_slot(&catalog_dir.join("catalog.wit.1")).await;
+  let (w0, c0) = match r0 {
+    Ok(opt) => (opt, false),
+    Err(ObjErr::Corrupt { .. }) => (None, true),
+    Err(err) => return Err(err),
+  };
+  let (w1, c1) = match r1 {
+    Ok(opt) => (opt, false),
+    Err(ObjErr::Corrupt { .. }) => (None, true),
+    Err(err) => return Err(err),
+  };
   match (w0, w1) {
-    (None, None) => Ok(None),
+    (None, None) => {
+      if c0 || c1 {
+        return Err(corrupt(WITNESS_LEN as u32, 0));
+      }
+      Ok(None)
+    }
     (Some(w), None) | (None, Some(w)) => {
       if w.seq == 0 {
         return Err(corrupt(1, 0));
       }
-      if w.seq >= 2 {
+      if w.seq >= 2 && !(c0 || c1) {
         return Err(ObjErr::Backend("catalog witness slot missing".into()));
       }
       Ok(Some(w))

@@ -98,9 +98,7 @@ struct EncodedObjEntryView<'a> {
   checksum_val: u32,
   epoch: u64,
   chunks: &'a [EncodedChunkRow],
-  #[icode(default)]
   inline_data: Option<&'a [u8]>,
-  #[icode(default)]
   chunk_tiers: Option<Vec<(u16, u32)>>,
 }
 
@@ -113,9 +111,7 @@ struct EncodedObjEntry {
   checksum_val: u32,
   epoch: u64,
   chunks: Vec<EncodedChunkRow>,
-  #[icode(default)]
   inline_data: Option<Vec<u8>>,
-  #[icode(default)]
   chunk_tiers: Option<Vec<(u16, u32)>>,
 }
 

@@ -7,7 +7,7 @@ use anydb_spi_compact::{CompactErr, CompactResult, SstId};
 use anydb_spi_obj::{CodecKind, DeleteCond, ObjErr, ObjKey, ObjStore, PutCond};
 use anydb_spi_type::Epoch;
 use crc32c_simd::crc32c;
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, hash64};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::usage_acc::{read_le, read_u32_le};
 
@@ -17,7 +17,6 @@ const GC_PENDING_MAX_BYTES: usize = 256 * 1024;
 pub(crate) const DEFAULT_GC_MAX_ENTRIES: usize = 65_536;
 pub(crate) const DEFAULT_GC_SCOPE_QUOTA: usize = 4_096;
 
-type PersistedScopeEntries = (Vec<(u64, u64)>, u64);
 type PreparedCandidates = (Vec<(SstId, u64)>, usize);
 
 #[derive(Debug, Clone, Copy)]
@@ -38,9 +37,17 @@ struct ScopeTrackEntry {
 struct ScopeTrackState {
   first_seen_by_sst: HashMap<SstId, ScopeTrackEntry>,
   ordered: BTreeSet<(u64, u64)>,
+  dirty_gen: u64,
 }
 
 impl ScopeTrackState {
+  fn bump_dirty(&mut self) {
+    self.dirty_gen = self.dirty_gen.wrapping_add(1);
+    if self.dirty_gen == 0 {
+      self.dirty_gen = 1;
+    }
+  }
+
   fn len(&self) -> usize {
     self.first_seen_by_sst.len()
   }
@@ -67,10 +74,18 @@ impl ScopeTrackState {
       first_seen_ms,
       scan_gen,
     };
+    let mut changed = true;
     if let Some(prev) = self.first_seen_by_sst.insert(id, entry) {
-      self.ordered.remove(&(prev.first_seen_ms, id.0));
+      if prev.first_seen_ms == first_seen_ms {
+        changed = false;
+      } else {
+        self.ordered.remove(&(prev.first_seen_ms, id.0));
+      }
     }
-    self.ordered.insert((first_seen_ms, id.0));
+    if changed {
+      self.ordered.insert((first_seen_ms, id.0));
+      self.bump_dirty();
+    }
   }
 
   fn remove(&mut self, id: SstId) -> bool {
@@ -78,6 +93,7 @@ impl ScopeTrackState {
       return false;
     };
     self.ordered.remove(&(entry.first_seen_ms, id.0));
+    self.bump_dirty();
     true
   }
 
@@ -86,6 +102,7 @@ impl ScopeTrackState {
       return false;
     };
     self.first_seen_by_sst.remove(&SstId(raw_id));
+    self.bump_dirty();
     true
   }
 
@@ -100,6 +117,9 @@ impl ScopeTrackState {
       }
       keep
     });
+    if pruned > 0 {
+      self.bump_dirty();
+    }
     pruned
   }
 }
@@ -116,7 +136,7 @@ pub struct ScopeGcTracker {
   scopes: HashMap<Rc<str>, ScopeTrackState>,
   by_len: BTreeSet<(usize, Rc<str>)>,
   hydrated_scopes: HashSet<Rc<str>>,
-  persisted_digests: HashMap<Rc<str>, u64>,
+  persisted_gens: HashMap<Rc<str>, u64>,
   total_entries: usize,
   saturated_cnt: usize,
   evicted_cnt: usize,
@@ -139,7 +159,7 @@ impl ScopeGcTracker {
       scopes: HashMap::new(),
       by_len: BTreeSet::new(),
       hydrated_scopes: HashSet::new(),
-      persisted_digests: HashMap::new(),
+      persisted_gens: HashMap::new(),
       total_entries: 0,
       saturated_cnt: 0,
       evicted_cnt: 0,
@@ -209,7 +229,7 @@ impl ScopeGcTracker {
     });
     self.hydrated_scopes.retain(|s| active.contains(s.as_ref()));
     self
-      .persisted_digests
+      .persisted_gens
       .retain(|s, _| active.contains(s.as_ref()));
     self.total_entries = self.total_entries.saturating_sub(removed);
   }
@@ -220,35 +240,42 @@ impl ScopeGcTracker {
       self.total_entries = self.total_entries.saturating_sub(state.len());
     }
     self.hydrated_scopes.remove(scope);
-    self.persisted_digests.remove(scope);
+    self.persisted_gens.remove(scope);
   }
 
   pub(crate) fn has_persisted_file(&self, scope: &str) -> bool {
-    self.persisted_digests.contains_key(scope)
+    self.persisted_gens.contains_key(scope)
+  }
+
+  pub(crate) fn scope_dirty_gen(&self, scope: &str) -> u64 {
+    self.scopes.get(scope).map_or(0, |state| state.dirty_gen)
   }
 
   pub(crate) fn is_hydrated(&self, scope: &str) -> bool {
     self.hydrated_scopes.contains(scope)
   }
 
-  pub(crate) fn hydrate_scope(&mut self, scope: &str, persisted: Option<PersistedScopeEntries>) {
+  pub(crate) fn hydrate_scope(&mut self, scope: &str, persisted: Option<Vec<(u64, u64)>>) {
     let scope_key: Rc<str> = Rc::from(scope);
     self.hydrated_scopes.insert(Rc::clone(&scope_key));
-    let Some((entries, digest)) = persisted else {
-      self.persisted_digests.remove(scope);
+    let Some(entries) = persisted else {
+      self.persisted_gens.remove(scope);
       return;
     };
-    self.persisted_digests.insert(Rc::clone(&scope_key), digest);
     if entries.is_empty() {
+      self.persisted_gens.insert(scope_key, 0);
       return;
     }
     let cap = self.scope_quota.min(self.max_entries);
     let mut state = self.scopes.remove(scope).unwrap_or_default();
-    if !state.is_empty() {
+    let had_existing = !state.is_empty();
+    if had_existing {
       self.by_len.remove(&(state.len(), Rc::clone(&scope_key)));
     }
+    let mut skipped = false;
     for (raw_id, first_seen_ms) in entries {
       if state.len() >= cap || self.total_entries >= self.max_entries {
+        skipped = true;
         break;
       }
       let id = SstId(raw_id);
@@ -256,6 +283,15 @@ impl ScopeGcTracker {
         state.insert(id, first_seen_ms, 0);
         self.total_entries = self.total_entries.saturating_add(1);
       }
+    }
+    if !had_existing && !skipped && !state.is_empty() {
+      self
+        .persisted_gens
+        .insert(Rc::clone(&scope_key), state.dirty_gen);
+    } else {
+      // Truncated or merged hydrate differs from disk; force next sync to persist exact set.
+      state.bump_dirty();
+      self.persisted_gens.insert(Rc::clone(&scope_key), 0);
     }
     if !state.is_empty() {
       self.by_len.insert((state.len(), Rc::clone(&scope_key)));
@@ -458,10 +494,10 @@ fn decode_gc_pending(raw: &[u8]) -> CompactResult<Vec<(u64, u64)>> {
 pub(crate) async fn load_gc_pending<O: ObjStore>(
   obj: &O,
   scope: &str,
-) -> CompactResult<Option<(Vec<(u64, u64)>, u64)>> {
+) -> CompactResult<Option<Vec<(u64, u64)>>> {
   let key = gc_pending_key(scope)?;
   match obj.get(&key).await {
-    Ok(raw) => Ok(Some((decode_gc_pending(&raw.data)?, hash64(&raw.data)))),
+    Ok(raw) => Ok(Some(decode_gc_pending(&raw.data)?)),
     Err(ObjErr::NotFound) => Ok(None),
     Err(err) => Err(map_obj_err(err)),
   }
@@ -477,22 +513,22 @@ pub(crate) async fn sync_gc_pending<O: ObjStore>(
   let entries = tracker.export_scope_entries(scope);
   let key = gc_pending_key(scope)?;
   if entries.is_empty() {
-    if tracker.persisted_digests.contains_key(scope) {
+    if tracker.persisted_gens.contains_key(scope) {
       let _ = obj
         .delete(&key, DeleteCond::fence(fence_scope, compactor_epoch))
         .await
         .map_err(map_obj_err)?;
-      tracker.persisted_digests.remove(scope);
+      tracker.persisted_gens.remove(scope);
     }
     return Ok(());
   }
-  let bytes = encode_gc_pending_bounded(&entries);
-  let digest = hash64(&bytes);
-  if tracker.persisted_digests.get(scope).copied() == Some(digest) {
+  let dirty_gen = tracker.scope_dirty_gen(scope);
+  if tracker.persisted_gens.get(scope).copied() == Some(dirty_gen) {
     return Ok(());
   }
+  let bytes = encode_gc_pending_bounded(&entries);
   let cond = PutCond::fence(fence_scope, compactor_epoch).with_codec(CodecKind::Raw);
   let _ = obj.put(&key, &bytes, cond).await.map_err(map_obj_err)?;
-  tracker.persisted_digests.insert(Rc::from(scope), digest);
+  tracker.persisted_gens.insert(Rc::from(scope), dirty_gen);
   Ok(())
 }

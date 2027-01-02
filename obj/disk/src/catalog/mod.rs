@@ -142,7 +142,6 @@ pub(crate) enum SegLifecycleState {
 
 /// Per-segment lifecycle and live-accounting entry persisted in `catalog.man`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Encode, Decode)]
-#[icode(default)]
 pub(crate) struct SegMetaEntry {
   /// Physical segment identifier.
   pub(crate) seg_id: u32,
@@ -158,7 +157,6 @@ pub(crate) struct SegMetaEntry {
 
 /// Durable append window of the active segment persisted in `catalog.man`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Encode, Decode)]
-#[icode(default)]
 pub(crate) struct ActiveSegBoundary {
   /// Active physical segment identifier.
   pub(crate) seg_id: u32,

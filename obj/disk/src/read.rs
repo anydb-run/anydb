@@ -5,6 +5,7 @@ use std::{cell::RefCell, mem::take};
 use anydb_spi_obj::{CodecKind, ObjErr, ObjKey, ObjResult, VolStore};
 use crc32c_simd::crc32c;
 use hio_exec::try_join;
+use hio_fs::{IoClass, IoOpKind};
 use tier_codec::LocalTierCodec;
 
 use crate::{
@@ -191,19 +192,6 @@ async fn read_raw_bitrot_range_with<V: VolStore>(
     .checked_add(klen)
     .ok_or_else(|| ObjErr::Backend("frame header length overflow".into()))?;
 
-  let mut hdr_buf = match scratch {
-    Some(slot) => take(&mut *slot.borrow_mut()),
-    None => Vec::new(),
-  };
-  let hdr_res = match read_vol_exact_into(ctx.vol, frame_abs, hdr_key_len, &mut hdr_buf).await {
-    Ok(hdr_and_key) => validate_bitrot_hdr_and_key(hdr_and_key, key, entry),
-    Err(err) => Err(err),
-  };
-  if let Some(slot) = scratch {
-    restore_scratch(slot, hdr_buf);
-  }
-  hdr_res?;
-
   let first_blk = r_off / BITROT_BLOCK_BYTES;
   let last_blk = (r_end - 1) / BITROT_BLOCK_BYTES;
   let blk_start = first_blk * BITROT_BLOCK_BYTES;
@@ -221,12 +209,37 @@ async fn read_raw_bitrot_range_with<V: VolStore>(
     .checked_add(blk_start as u64)
     .ok_or_else(|| ObjErr::Backend("block payload offset overflow".into()))?;
   let data_len = blk_end - blk_start;
-  // Issue block payload and CRC32C trailer reads concurrently to eliminate one disk RTT.
-  let (mut blocks_buf, crc_buf) = try_join(
-    read_vol_exact(ctx.vol, data_off, data_len),
-    fetch_bitrot_crcs(ctx.vol, trailer_base, first_blk, blk_cnt),
+
+  let mut hdr_buf = match scratch {
+    Some(slot) => take(&mut *slot.borrow_mut()),
+    None => Vec::new(),
+  };
+  // Dispatch header+key, payload block, and CRC32C trailer reads concurrently in a single RTT.
+  let joined = try_join(
+    read_vol_exact_into(ctx.vol, frame_abs, hdr_key_len, &mut hdr_buf),
+    try_join(
+      read_vol_exact(ctx.vol, data_off, data_len),
+      fetch_bitrot_crcs(ctx.vol, trailer_base, first_blk, blk_cnt),
+    ),
   )
-  .await?;
+  .await;
+  let hdr_res = match joined {
+    Ok((hdr_and_key, (blocks_buf, crc_buf))) => {
+      let valid = validate_bitrot_hdr_and_key(hdr_and_key, key, entry);
+      if let Some(slot) = scratch {
+        restore_scratch(slot, hdr_buf);
+      }
+      valid?;
+      Ok((blocks_buf, crc_buf))
+    }
+    Err(err) => {
+      if let Some(slot) = scratch {
+        restore_scratch(slot, hdr_buf);
+      }
+      Err(err)
+    }
+  };
+  let (mut blocks_buf, crc_buf) = hdr_res?;
   let expected_crc_len = blk_cnt * 4;
   if blocks_buf.len() != data_len || crc_buf.len() != expected_crc_len {
     return Err(ObjErr::Corrupt {
@@ -340,6 +353,13 @@ impl<V: VolStore> DiskObjStore<V> {
     range: Option<(usize, usize)>,
     _pin: &SegPinGuard,
   ) -> ObjResult<Vec<u8>> {
+    let est_bytes = range
+      .map_or(entry.stored_len as usize, |(s, e)| e.saturating_sub(s))
+      .max(1);
+    let _permit = self
+      .io_sched
+      .acquire(IoClass::LATENCY, IoOpKind::Read, est_bytes)
+      .await;
     read_entry_slice_with(
       &self.read_ctx(),
       Some(&self.read_scratch),

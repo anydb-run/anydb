@@ -20,8 +20,8 @@ use std::{
 
 use anydb_mock_obj::MemVolStore;
 use anydb_obj_disk::{
-  DiskCfg, DiskObjStore, SyncPolicy, WitnessFile, WitnessFs, WitnessIoFuture,
-  seg_proto::SUPERBLOCK_GUARD_SIZE, swap_witness_fs,
+  DiskCfg, DiskObjStore, SyncPolicy, WitnessFs, WitnessIoFuture, seg_proto::SUPERBLOCK_GUARD_SIZE,
+  swap_witness_fs,
 };
 use anydb_spi_obj::{
   ChecksumAlg, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutCond, UnsupportedPinned, VolKind,
@@ -217,29 +217,6 @@ impl PauseWitnessFs {
 }
 
 impl WitnessFs for PauseWitnessFs {
-  fn write_and_sync<'a>(
-    &'a self,
-    file: &'a WitnessFile,
-    bytes: Vec<u8>,
-    sync_policy: SyncPolicy,
-  ) -> WitnessIoFuture<'a> {
-    Box::pin(async move {
-      let (res, _) = file.write_all_at(bytes, 0).await;
-      res.map_err(io_err)?;
-      let pause = self.pause.borrow_mut().take();
-      if let Some((entered, release)) = pause {
-        self.paused_slot.set(self.active_slot.get());
-        entered.notify_one();
-        release.notified().await;
-      }
-      match sync_policy {
-        SyncPolicy::Buffered => Ok(()),
-        SyncPolicy::SyncData => file.sync_data().await.map_err(io_err),
-        SyncPolicy::SyncAll => file.sync_all().await.map_err(io_err),
-      }
-    })
-  }
-
   fn write_atomic<'a>(
     &'a self,
     dst_path: &'a Path,
@@ -259,7 +236,14 @@ impl WitnessFs for PauseWitnessFs {
         res
       })
       .await
-      .map_err(io_err)
+      .map_err(io_err)?;
+      let pause = self.pause.borrow_mut().take();
+      if let Some((entered, release)) = pause {
+        self.paused_slot.set(self.active_slot.get());
+        entered.notify_one();
+        release.notified().await;
+      }
+      Ok(())
     })
   }
 }

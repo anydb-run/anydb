@@ -89,10 +89,6 @@ impl CatalogCursor {
   pub async fn seek_after(&mut self, prefix: &str, start_after: Option<&str>) -> ObjResult<()> {
     self.prefix = prefix.as_bytes().to_vec();
     self.upper_bound = prefix_upper_bound(&self.prefix);
-    self.stats = CatalogScanStats::default();
-    self.fwd_segs.clear();
-    self.fwd_mem_cursor = None;
-
     let seek_key = match start_after {
       Some(after) if after.as_bytes() >= self.prefix.as_slice() => {
         let mut k = after.as_bytes().to_vec();
@@ -101,6 +97,28 @@ impl CatalogCursor {
       }
       _ => self.prefix.clone(),
     };
+    self.seek_from(seek_key).await
+  }
+
+  /// Positions the forward cursor across an inclusive byte key range `[start_key, end_key_incl]`.
+  pub(crate) async fn seek_range(
+    &mut self,
+    start_key: &[u8],
+    end_key_incl: &[u8],
+  ) -> ObjResult<()> {
+    self.prefix = start_key.to_vec();
+    let mut ub = Vec::with_capacity(end_key_incl.len() + 1);
+    ub.extend_from_slice(end_key_incl);
+    ub.push(0);
+    self.upper_bound = Some(ub);
+    self.seek_from(start_key.to_vec()).await
+  }
+
+  async fn seek_from(&mut self, seek_key: Vec<u8>) -> ObjResult<()> {
+    self.stats = CatalogScanStats::default();
+    self.fwd_segs.clear();
+    self.fwd_mem_cursor = None;
+
     if let Some(ref ub) = self.upper_bound
       && seek_key.as_slice() >= ub.as_slice()
     {

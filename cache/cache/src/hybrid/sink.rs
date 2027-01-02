@@ -236,7 +236,8 @@ impl<D: FsExtDriver, A: AdmissionPicker> Drop for DrainGuard<'_, D, A> {
             .is_some_and(|e| !e.invalidated && e.seq == item.seq);
           if !still_current {
             self.scratch.stale_key_li.push(item.raw_key);
-          } else if let Some(entry) = entry
+          } else if !q.closed
+            && let Some(entry) = entry
             && !self.sink.disk.is_all_quarantined()
             && !self.sink.disk.contains(&item.raw_key)
           {
@@ -246,16 +247,20 @@ impl<D: FsExtDriver, A: AdmissionPicker> Drop for DrainGuard<'_, D, A> {
               .push((item.seq, item.raw_key, entry.val));
           }
         }
-        for (seq, raw_key, val) in self.scratch.requeue_li.drain(..).rev() {
-          if !q.pending.contains_key(&raw_key) {
-            let len = val.len();
-            q.pending.insert(raw_key, PendingItem { seq, val });
-            q.fifo.push_front(WriteItem { seq, raw_key });
-            q.queued_bytes = q.queued_bytes.saturating_add(len);
+        if q.closed {
+          self.scratch.requeue_li.clear();
+        } else {
+          for (seq, raw_key, val) in self.scratch.requeue_li.drain(..).rev() {
+            if !q.pending.contains_key(&raw_key) {
+              let len = val.len();
+              q.pending.insert(raw_key, PendingItem { seq, val });
+              q.fifo.push_front(WriteItem { seq, raw_key });
+              q.queued_bytes = q.queued_bytes.saturating_add(len);
+            }
           }
         }
         q.draining = false;
-        !q.fifo.is_empty()
+        !q.closed && !q.fifo.is_empty()
       };
       for raw_key in self.scratch.stale_key_li.drain(..) {
         self.sink.disk.remove(&raw_key);
@@ -266,6 +271,27 @@ impl<D: FsExtDriver, A: AdmissionPicker> Drop for DrainGuard<'_, D, A> {
       self.sink.drain_done.notify_waiter_li();
     }
     self.sink.return_scratch(take(&mut self.scratch));
+  }
+}
+
+struct FlushingFlagGuard<'a, D: FsExtDriver, A: AdmissionPicker> {
+  sink: &'a WriteSink<D, A>,
+  active: bool,
+}
+
+impl<D: FsExtDriver, A: AdmissionPicker> Drop for FlushingFlagGuard<'_, D, A> {
+  fn drop(&mut self) {
+    if self.active {
+      let has_pending = {
+        let mut q = self.sink.queue.borrow_mut();
+        q.draining = false;
+        !q.closed && !q.fifo.is_empty()
+      };
+      if has_pending {
+        self.sink.notify.notify_waiter_li();
+      }
+      self.sink.drain_done.notify_waiter_li();
+    }
   }
 }
 
@@ -468,8 +494,17 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
         })
         .await
     };
+    let outcome_ok = outcome.is_ok();
+    let (wrote, max_seq, mut first_err) = self.settle_drain_batch(&mut guard.scratch, outcome);
+    let mut flush_guard = FlushingFlagGuard {
+      sink: self,
+      active: true,
+    };
+    guard.active = false;
+    drop(guard);
+
     let mut flush_err: Option<DiskCacheErr> = None;
-    if outcome.is_ok()
+    if outcome_ok
       && flush_disk
       && !self.disk.is_all_quarantined()
       && self.disk.has_unflushed()
@@ -477,7 +512,6 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
     {
       flush_err = Some(err);
     }
-    let (wrote, max_seq, mut first_err) = self.settle_drain_batch(&mut guard.scratch, outcome);
 
     if let Some(err) = flush_err {
       let mut q = self.queue.borrow_mut();
@@ -492,7 +526,7 @@ impl<D: FsExtDriver, A: AdmissionPicker> WriteSink<D, A> {
       self.commit_flushed_entries();
     }
 
-    guard.active = false;
+    flush_guard.active = false;
     self.queue.borrow_mut().draining = false;
     self.drain_done.notify_waiter_li();
 

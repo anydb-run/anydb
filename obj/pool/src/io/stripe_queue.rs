@@ -14,6 +14,7 @@ use anydb_spi_obj::{DEFAULT_CHUNK_BYTE, ObjErr, ObjResult};
 use hio_exec::{Sleep, sleep, try_now_ns};
 use hio_sync::{Notify, TrySendError, mpsc};
 
+use super::pipeline::LocalShardPool;
 use crate::{
   error::PoolResult,
   types::{PoolCodec, WriteDurabilityPlan, verify_confirmed_fault_domain_budget},
@@ -24,6 +25,7 @@ pub(super) const SHARD_QUEUE_CAP: usize = 2;
 pub(super) struct ShardQueue {
   tx: Option<mpsc::Sender<Vec<u8>>>,
   rx: mpsc::Receiver<Vec<u8>>,
+  shard_pool: LocalShardPool,
   eof: bool,
   aborted: bool,
   closed: bool,
@@ -31,11 +33,12 @@ pub(super) struct ShardQueue {
 }
 
 impl ShardQueue {
-  pub(super) fn new(space: Rc<Notify>) -> Self {
+  pub(super) fn new(space: Rc<Notify>, shard_pool: LocalShardPool) -> Self {
     let (tx, rx) = mpsc::channel(SHARD_QUEUE_CAP);
     Self {
       tx: Some(tx),
       rx,
+      shard_pool,
       eof: false,
       aborted: false,
       closed: false,
@@ -58,7 +61,9 @@ impl ShardQueue {
   }
 
   fn clear_buffered(&mut self) {
-    while self.rx.try_recv().is_ok() {}
+    while let Ok(buf) = self.rx.try_recv() {
+      self.shard_pool.release(buf);
+    }
   }
 }
 
@@ -338,32 +343,38 @@ pub(super) struct StripeStreamEncoder {
   chunk_cap: usize,
   batch_buf: Vec<u8>,
   shard_bufs: Vec<Vec<u8>>,
+  shard_pool: LocalShardPool,
 }
 
 impl StripeStreamEncoder {
-  pub(super) fn new(codec: &PoolCodec, total_slots: usize) -> Self {
+  pub(super) fn new(codec: &PoolCodec, total_slots: usize, shard_pool: LocalShardPool) -> Self {
     let stripe_len = codec.profile().stripe_byte.max(1) as usize;
     let batch_cap = (DEFAULT_CHUNK_BYTE / stripe_len).max(1) * stripe_len;
     let chunk_cap = DEFAULT_CHUNK_BYTE;
     let shard_bufs = (0..total_slots)
-      .map(|_| Vec::with_capacity(chunk_cap))
+      .map(|_| shard_pool.acquire(chunk_cap))
       .collect();
     Self {
       batch_cap,
       chunk_cap,
       batch_buf: Vec::with_capacity(batch_cap),
       shard_bufs,
+      shard_pool,
     }
   }
 
-  async fn emit_encoded(&mut self, encoded: Vec<Vec<u8>>, disp: &mut QueueDispatcher) {
+  async fn emit_encoded(&mut self, mut encoded: Vec<Vec<u8>>, disp: &mut QueueDispatcher) {
     let max_len = encoded.iter().map(Vec::len).max().unwrap_or(0);
     let mut off = 0_usize;
     while off < max_len {
       let step = (max_len - off).min(self.chunk_cap);
       let mut pending = Vec::new();
-      for (slot_idx, shard) in encoded.iter().enumerate() {
+      for (slot_idx, shard) in encoded.iter_mut().enumerate() {
         if disp.queues[slot_idx].is_none() || off >= shard.len() {
+          continue;
+        }
+        if off == 0 && self.shard_bufs[slot_idx].is_empty() && shard.len() == self.chunk_cap {
+          pending.push((slot_idx, mem::take(shard)));
           continue;
         }
         let end = (off + step).min(shard.len());
@@ -374,10 +385,8 @@ impl StripeStreamEncoder {
           self.shard_bufs[slot_idx].extend_from_slice(&rest[..take]);
           rest = &rest[take..];
           if self.shard_bufs[slot_idx].len() == self.chunk_cap {
-            let full = mem::replace(
-              &mut self.shard_bufs[slot_idx],
-              Vec::with_capacity(self.chunk_cap),
-            );
+            let next_buf = self.shard_pool.acquire(self.chunk_cap);
+            let full = mem::replace(&mut self.shard_bufs[slot_idx], next_buf);
             pending.push((slot_idx, full));
           }
         }
@@ -386,6 +395,9 @@ impl StripeStreamEncoder {
         disp.push_round(pending).await;
       }
       off += step;
+    }
+    for buf in encoded {
+      self.shard_pool.release(buf);
     }
   }
 

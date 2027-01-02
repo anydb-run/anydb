@@ -13,7 +13,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::Epoch;
 use hio_exec::{ReclaimSlot, WeakReclaim};
-use hio_fs::create_dir_all;
+use hio_fs::{IoSched, create_dir_all};
 use hio_sync::Mutex;
 use hio_trait::ReclaimHook;
 use ihash::{HashMap, HashSet};
@@ -150,6 +150,7 @@ pub struct DiskObjStore<V: VolStore = VolBackend> {
   pub(crate) cfg: DiskCfg,
   pub(crate) vol: V,
   pub(crate) pin_table: SegPinTable,
+  pub(crate) io_sched: Rc<IoSched>,
   pub(crate) bg_reclaim: Rc<BgReclaimState>,
   pub(crate) bg_compact: Rc<BgCompactState>,
   formatted_here: bool,
@@ -392,6 +393,7 @@ impl<V: VolStore> DiskObjStore<V> {
       cfg,
       vol,
       pin_table: SegPinTable::new(),
+      io_sched: Rc::new(IoSched::with_default()),
       bg_reclaim: Rc::new(BgReclaimState::new(init_hw)),
       bg_compact: Rc::new(BgCompactState::new()),
       fence_cache: RefCell::new(fence_cache),
@@ -449,13 +451,21 @@ impl<V: VolStore> DiskObjStore<V> {
     self.last_wal_sync_ns.get()
   }
 
+  /// Returns the shared single-core I/O priority scheduler for this store.
+  #[must_use]
+  pub fn io_sched(&self) -> &Rc<IoSched> {
+    &self.io_sched
+  }
+
   /// Returns whether any retained scratch buffer is still eligible for idle reclamation.
+  #[cfg(feature = "test-support")]
   #[must_use]
   pub fn scratch_has_reclaim(&self) -> bool {
     self.scratch_reclaim.has_reclaim()
   }
 
   /// Returns `(write_cap, read_cap, comp_cap)` of retained scratch buffers.
+  #[cfg(feature = "test-support")]
   #[must_use]
   pub fn scratch_caps(&self) -> (usize, usize, usize) {
     (
@@ -466,6 +476,7 @@ impl<V: VolStore> DiskObjStore<V> {
   }
 
   /// Drives the store scratch reclaim hook at `now_ns` for tests.
+  #[cfg(feature = "test-support")]
   pub fn reclaim_scratch_at(&self, now_ns: u64) {
     self.scratch_reclaim.on_reclaim(now_ns);
   }

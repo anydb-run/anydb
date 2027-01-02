@@ -100,6 +100,15 @@ pub(crate) fn is_mvcc_delete_val(val: &[u8]) -> Option<bool> {
 }
 
 #[inline]
+pub(crate) fn parse_mvcc_live_val(val: &[u8]) -> Option<&[u8]> {
+  match val.split_last()? {
+    (&1, rest) => Some(rest),
+    (&3, [rest @ .., _]) => Some(rest),
+    _ => None,
+  }
+}
+
+#[inline]
 pub(crate) fn is_mvcc_logical_tombstone(
   domain: FilterKeyDomain,
   key: &[u8],

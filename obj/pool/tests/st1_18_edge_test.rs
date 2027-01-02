@@ -38,7 +38,6 @@ struct TestGcIntent {
   version: u64,
   chunk_cnt: u32,
   key: String,
-  #[icode(default)]
   origin: TestGcOrigin,
 }
 

@@ -154,9 +154,7 @@ struct WireObjEntry {
   checksum_val: u32,
   epoch: u64,
   chunks: Vec<WireChunkRow>,
-  #[icode(default)]
   inline_data: Option<Vec<u8>>,
-  #[icode(default)]
   chunk_tiers: Option<Vec<(u16, u32)>>,
 }
 

@@ -517,12 +517,16 @@ fn m07_r2l7_05_multipart_bottommost_emits_combined_ausg_while_resumed_skips_part
         return test_fail("expected resumed Compacted");
       };
       let resumed_usage_key = usage_key(scope, resumed.id)?;
-      match obj.head(&resumed_usage_key).await {
-        Err(ObjErr::NotFound) => Ok(()),
-        other => test_fail(format!(
-          "resumed partial job must not emit usage: {other:?}"
-        )),
+      let raw_resumed = obj
+        .get(&resumed_usage_key)
+        .await
+        .ctx("resumed job must emit usage report")?;
+      let (rep_job_id, rep_deltas) =
+        decode_bottommost_usage_report(&raw_resumed.data).ctx("decode resumed usage")?;
+      if rep_job_id != resumed.id || rep_deltas.is_empty() {
+        return test_fail("resumed usage report must carry non-empty deltas");
       }
+      Ok(())
     }))
   })();
   assert_eq!(res, Ok(()));
@@ -718,7 +722,7 @@ fn m07_r2l7_05_decode_usage_report_rejects_malformed_payloads() {
       meta_byte: 512,
       obj_cnt: 7,
     }];
-    let raw = encode_bottommost_usage_report(job_id, &delta_li);
+    let raw = encode_bottommost_usage_report(job_id, &delta_li).ctx("encode usage report")?;
     if raw.get(..4) != Some(&USAGE_REPORT_MAGIC[..]) {
       return test_fail("report magic mismatch");
     }

@@ -672,7 +672,10 @@ impl<D: FsExtDriver> RegionCache<D> {
             EntryVerify::Hit(val) => {
               let out = Rc::<[u8]>::from(val);
               drop(state);
-              self.state.borrow_mut().bump_hit_if_same(kh, slot);
+              self
+                .state
+                .borrow_mut()
+                .bump_hit_if_same(kh, slot, self.cfg.hot_hit_threshold);
               (Ok(Some(out)), Some(rid))
             }
             EntryVerify::KeyMismatch => (Ok(None), Some(rid)),
@@ -732,7 +735,7 @@ impl<D: FsExtDriver> RegionCache<D> {
     }
     match outcome {
       io::ReadOutcome::Hit(val) => {
-        state.bump_hit_if_same(kh, slot);
+        state.bump_hit_if_same(kh, slot, self.cfg.hot_hit_threshold);
         (Ok(Some(val)), Some(rid))
       }
       io::ReadOutcome::KeyMismatch => (Ok(None), Some(rid)),

@@ -1,0 +1,380 @@
+//! Regression tests for W1-A disk batch:
+//! `GV6_01` (atomic witness slots & single-slot recovery),
+//! `GV6_48` (zero-RTT `head`, `head_verified`, concurrent read RTT & `IoSched`),
+//! `GV6_50` (dead victim zero-scan reclaim & multi-item LSM range seek),
+//! `GV6_114` (L0 range pruning & L>=1 binary search),
+//! and `GV7_69` (strict manifest decoding without icode default attributes).
+
+use core::{error::Error, task::Poll};
+use std::{
+  cell::Cell,
+  env::temp_dir,
+  fs,
+  future::poll_fn,
+  path::PathBuf,
+  process,
+  rc::Rc,
+  time::{SystemTime, UNIX_EPOCH},
+};
+
+use anydb_mock_obj::MemVolStore;
+use anydb_obj_disk::{
+  CATALOG_DIR, DiskCfg, DiskObjStore, ReclaimBudget, SyncPolicy, seg_proto::SUPERBLOCK_GUARD_SIZE,
+};
+use anydb_spi_obj::{
+  ChecksumAlg, CodecKind, DeleteCond, ObjErr, ObjKey, ObjStore, PutCond, RangeSpec,
+  UnsupportedPinned, VolKind, VolResult, VolStore,
+};
+use crc32c_simd::crc32c;
+use hio::Runtime;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+const SEG_BYTES: u64 = 128 * 1024;
+
+fn temp_root(tag: &str) -> PathBuf {
+  let nanos = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
+  temp_dir().join(format!("anydb-gv6-disk-{tag}-{}-{nanos}", process::id()))
+}
+
+struct CleanDir(PathBuf);
+
+impl Drop for CleanDir {
+  fn drop(&mut self) {
+    let _ = fs::remove_dir_all(&self.0);
+  }
+}
+
+fn test_cfg(root: PathBuf, sync_policy: SyncPolicy) -> DiskCfg {
+  DiskCfg {
+    root,
+    block_byte: 4096,
+    sync_policy,
+    checksum_alg: ChecksumAlg::Crc32c,
+  }
+}
+
+fn raw_absent() -> PutCond {
+  PutCond::if_absent().with_codec(CodecKind::Raw)
+}
+
+fn raw_over() -> PutCond {
+  PutCond::overwrite().with_codec(CodecKind::Raw)
+}
+
+#[derive(Clone)]
+struct TrackingVol {
+  inner: MemVolStore,
+  read_cnt: Rc<Cell<u64>>,
+  inflight_reads: Rc<Cell<usize>>,
+  max_concurrent_reads: Rc<Cell<usize>>,
+  gate_until: Rc<Cell<usize>>,
+}
+
+impl TrackingVol {
+  fn new(cap: u64) -> Result<Self, Box<dyn Error>> {
+    Ok(Self {
+      inner: MemVolStore::new(cap, 4096)?,
+      read_cnt: Rc::new(Cell::new(0)),
+      inflight_reads: Rc::new(Cell::new(0)),
+      max_concurrent_reads: Rc::new(Cell::new(0)),
+      gate_until: Rc::new(Cell::new(0)),
+    })
+  }
+}
+
+impl VolStore for TrackingVol {
+  type PinnedFile = UnsupportedPinned;
+
+  async fn read_at(&self, offset: u64, buf: &mut [u8]) -> VolResult<usize> {
+    self.read_cnt.set(self.read_cnt.get().saturating_add(1));
+    let cur = self.inflight_reads.get() + 1;
+    self.inflight_reads.set(cur);
+    if cur > self.max_concurrent_reads.get() {
+      self.max_concurrent_reads.set(cur);
+    }
+    let threshold = self.gate_until.get();
+    if threshold > 0 {
+      poll_fn(|cx| {
+        if self.inflight_reads.get() >= threshold {
+          self.gate_until.set(0);
+          Poll::Ready(())
+        } else {
+          cx.waker().wake_by_ref();
+          Poll::Pending
+        }
+      })
+      .await;
+    }
+    let res = self.inner.read_at(offset, buf).await;
+    self
+      .inflight_reads
+      .set(self.inflight_reads.get().saturating_sub(1));
+    res
+  }
+
+  async fn write_at(&self, offset: u64, data: &[u8]) -> VolResult<usize> {
+    self.inner.write_at(offset, data).await
+  }
+
+  async fn flush(&self) -> VolResult<()> {
+    self.inner.flush().await
+  }
+
+  async fn discard(&self, offset: u64, len: u64) -> VolResult<()> {
+    self.inner.discard(offset, len).await
+  }
+
+  fn capacity_byte(&self) -> u64 {
+    self.inner.capacity_byte()
+  }
+
+  async fn refresh_capacity(&self) -> VolResult<u64> {
+    self.inner.refresh_capacity().await
+  }
+
+  fn align_byte(&self) -> u32 {
+    self.inner.align_byte()
+  }
+
+  fn vol_kind(&self) -> VolKind {
+    self.inner.vol_kind()
+  }
+}
+
+#[test]
+fn gv6_01_witness_atomic_publish_and_single_slot_recovery() -> TestResult {
+  let dir = CleanDir(temp_root("witness"));
+  let cap = SUPERBLOCK_GUARD_SIZE as u64 + 6 * SEG_BYTES;
+  let vol = MemVolStore::new(cap, 4096)?;
+  let cfg = test_cfg(dir.0.clone(), SyncPolicy::SyncData);
+
+  Runtime::new()?.block_on(Box::pin(async {
+    let key = ObjKey::parse("gv6_01/witness")?;
+    let payload = vec![0xab_u8; 4096];
+    let store = DiskObjStore::open_with_vol_and_seg(cfg.clone(), vol.clone(), SEG_BYTES).await?;
+    store.put(&key, &payload, raw_absent()).await?;
+    drop(store);
+
+    let wit0 = dir.0.join(CATALOG_DIR).join("catalog.wit.0");
+    let wit1 = dir.0.join(CATALOG_DIR).join("catalog.wit.1");
+    assert!(wit0.exists() || wit1.exists());
+    // Corrupt slot 0 while leaving slot 1 intact; reopen must recover cleanly.
+    if wit0.exists() {
+      fs::write(&wit0, b"corrupt-witness-slot-0")?;
+    }
+    let reopened = DiskObjStore::open_with_vol_and_seg(cfg.clone(), vol.clone(), SEG_BYTES).await?;
+    assert_eq!(reopened.get(&key).await?.data, payload);
+    drop(reopened);
+
+    // Corrupting both witness slots must fail closed with `ObjErr::Corrupt`.
+    fs::write(&wit0, b"corrupt-witness-slot-0")?;
+    fs::write(&wit1, b"corrupt-witness-slot-1")?;
+    let err = DiskObjStore::open_with_vol_and_seg(cfg, vol, SEG_BYTES)
+      .await
+      .err()
+      .ok_or("corrupt dual witness slots must fail mount")?;
+    assert!(matches!(err, ObjErr::Corrupt { .. }), "got {err:?}");
+    Ok(())
+  }))
+}
+
+#[test]
+fn gv6_48_zero_rtt_head_and_single_rtt_concurrent_bitrot_read() -> TestResult {
+  let dir = CleanDir(temp_root("head-rtt"));
+  let cap = SUPERBLOCK_GUARD_SIZE as u64 + 6 * SEG_BYTES;
+  let vol = TrackingVol::new(cap)?;
+  let cfg = test_cfg(dir.0.clone(), SyncPolicy::Buffered);
+
+  Runtime::new()?.block_on(Box::pin(async {
+    let store = DiskObjStore::open_with_vol_and_seg(cfg, vol.clone(), SEG_BYTES).await?;
+    let key = ObjKey::parse("gv6_48/obj")?;
+    let payload: Vec<u8> = (0..12 * 1024).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+    let put_meta = store.put(&key, &payload, raw_absent()).await?;
+
+    // `ObjStore::head` must execute zero volume reads.
+    vol.read_cnt.set(0);
+    let head_meta = store.head(&key).await?;
+    assert_eq!(
+      vol.read_cnt.get(),
+      0,
+      "head() must issue zero VolStore reads"
+    );
+    assert_eq!(head_meta.version, put_meta.version);
+    assert_eq!(head_meta.size_byte, payload.len() as u64);
+    assert_eq!(head_meta.etag, put_meta.etag);
+
+    // `head_verified` reads the on-disk frame header and succeeds on valid data.
+    vol.read_cnt.set(0);
+    let verified = store.head_verified(&key).await?;
+    assert!(vol.read_cnt.get() >= 1);
+    assert_eq!(verified.size_byte, payload.len() as u64);
+
+    // Multi-block raw payload (> 64 KiB) issues concurrent hdr_and_key + data + crc reads in 1 RTT.
+    let bitrot_key = ObjKey::parse("gv6_48/bitrot")?;
+    let bitrot_payload: Vec<u8> = (0..80 * 1024)
+      .map(|i| ((i * 13 + 5) & 0xff) as u8)
+      .collect();
+    store
+      .put(&bitrot_key, &bitrot_payload, raw_absent())
+      .await?;
+    vol.max_concurrent_reads.set(0);
+    vol.gate_until.set(3);
+    let slice = store
+      .range_read(&bitrot_key, RangeSpec::new(100, 4096))
+      .await?;
+    assert_eq!(slice.as_slice(), &bitrot_payload[100..4196]);
+    assert!(
+      vol.max_concurrent_reads.get() >= 3,
+      "expected 3 concurrent reads (hdr+payload+crc), got {}",
+      vol.max_concurrent_reads.get()
+    );
+    let got = store.get(&key).await?;
+    assert_eq!(got.data, payload);
+    assert_eq!(store.io_sched().inflight_cost(), 0);
+    assert_eq!(store.io_sched().queued_cnt(), 0);
+    Ok(())
+  }))
+}
+
+#[test]
+fn gv6_50_dead_victim_skip_and_multi_item_reclaim() -> TestResult {
+  let dir = CleanDir(temp_root("reclaim"));
+  let cap = SUPERBLOCK_GUARD_SIZE as u64 + 8 * SEG_BYTES;
+  let vol = TrackingVol::new(cap)?;
+  let cfg = test_cfg(dir.0.clone(), SyncPolicy::Buffered);
+
+  Runtime::new()?.block_on(Box::pin(async {
+    let store = DiskObjStore::open_with_vol_and_seg(cfg, vol.clone(), SEG_BYTES).await?;
+    // Fill seg 0 then overwrite every key into newer segments so seg 0 has `live_count == 0`.
+    let dead_keys: Vec<ObjKey> = (0..12)
+      .map(|i| ObjKey::parse(&format!("gv6_50/dead/{i:02}")))
+      .collect::<Result<_, _>>()?;
+    let big_pad = vec![0x11_u8; 10 * 1024];
+    for key in &dead_keys {
+      store.put(key, &big_pad, raw_absent()).await?;
+    }
+    store.seal_active_segment().await?;
+    for key in &dead_keys {
+      store.delete(key, DeleteCond::any()).await?;
+    }
+    // Reclaim dead victim segment (`live_count == 0` skips catalog index scan).
+    let stats_dead = store
+      .reclaim_segments(ReclaimBudget {
+        max_relocate_bytes: u64::MAX,
+        max_relocate_items: usize::MAX,
+        max_victims: 1,
+        target_free_segs: 8,
+        wait_for_pins: false,
+      })
+      .await?;
+    assert_eq!(stats_dead.relocated_items, 0);
+    assert!(stats_dead.reclaimed_segs >= 1);
+
+    // Put 12 small keys (> 8 threshold for LSM merge-scan), rotate, delete 2, reclaim victim.
+    let live_keys: Vec<ObjKey> = (0..12)
+      .map(|i| ObjKey::parse(&format!("gv6_50/live/{i:02}")))
+      .collect::<Result<_, _>>()?;
+    let live_payload = vec![0x5a_u8; 8 * 1024];
+    for key in &live_keys {
+      store.put(key, &live_payload, raw_absent()).await?;
+    }
+    store.seal_active_segment().await?;
+    store.delete(&live_keys[0], DeleteCond::any()).await?;
+    store.delete(&live_keys[1], DeleteCond::any()).await?;
+
+    let stats_live = store
+      .reclaim_segments(ReclaimBudget {
+        max_relocate_bytes: u64::MAX,
+        max_relocate_items: usize::MAX,
+        max_victims: 8,
+        target_free_segs: 8,
+        wait_for_pins: false,
+      })
+      .await?;
+    assert_eq!(stats_live.relocated_items, 10);
+    assert!(stats_live.reclaimed_segs >= 1);
+    for (idx, key) in live_keys.iter().enumerate() {
+      if idx < 2 {
+        assert!(matches!(store.head(key).await, Err(ObjErr::NotFound)));
+      } else {
+        assert_eq!(store.get(key).await?.data, live_payload);
+      }
+    }
+    Ok(())
+  }))
+}
+
+#[test]
+fn gv6_114_and_gv7_69_lsm_pruning_binary_search_and_strict_manifest() -> TestResult {
+  let dir = CleanDir(temp_root("lsm-strict"));
+  let cap = SUPERBLOCK_GUARD_SIZE as u64 + 8 * SEG_BYTES;
+  let vol = MemVolStore::new(cap, 4096)?;
+  let cfg = test_cfg(dir.0.clone(), SyncPolicy::Buffered);
+
+  Runtime::new()?.block_on(Box::pin(async {
+    // Build multiple disjoint L0/L1 segments across explicit catalog checkpoints.
+    let store = DiskObjStore::open_with_vol_and_seg(cfg.clone(), vol.clone(), SEG_BYTES).await?;
+    for prefix in ["a", "m", "p", "z"] {
+      for i in 0..4_u32 {
+        let key = ObjKey::parse(&format!("gv6_114/{prefix}/{i:02}"))?;
+        store
+          .put(&key, format!("{prefix}-{i:02}").as_bytes(), raw_absent())
+          .await?;
+      }
+      let _ = store.checkpoint_catalog().await?;
+    }
+    for prefix in ["a", "m", "p", "z"] {
+      for i in 0..4_u32 {
+        let key = ObjKey::parse(&format!("gv6_114/{prefix}/{i:02}"))?;
+        assert_eq!(
+          store.get(&key).await?.data,
+          format!("{prefix}-{i:02}").as_bytes()
+        );
+      }
+    }
+    assert!(matches!(
+      store.get(&ObjKey::parse("gv6_114/g/00")?).await,
+      Err(ObjErr::NotFound)
+    ));
+    let _ = store.compact_catalog_step_with_target(64).await?;
+    assert_eq!(
+      store.get(&ObjKey::parse("gv6_114/p/02")?).await?.data,
+      b"p-02"
+    );
+    assert!(matches!(
+      store.get(&ObjKey::parse("gv6_114/k/00")?).await,
+      Err(ObjErr::NotFound)
+    ));
+    drop(store);
+
+    // Truncating trailing optional fields of `catalog.man` must fail strict decode (`GV7_69`).
+    let man_path = dir.0.join(CATALOG_DIR).join("catalog.man");
+    assert!(
+      man_path.exists(),
+      "checkpoint_catalog must materialize catalog.man"
+    );
+    let raw = fs::read(&man_path)?;
+    assert!(raw.len() > 16);
+    // Keep CMAN header (10B), truncate payload to drop trailing `active_boundary`/`seg_tombstones`,
+    // then re-seal frame CRC32C.
+    let mut bad = Vec::new();
+    bad.extend_from_slice(&raw[..4]);
+    let body_len = (raw.len() - 14).saturating_sub(8);
+    bad.extend_from_slice(&raw[4..6]);
+    bad.extend_from_slice(&(body_len as u32).to_le_bytes());
+    bad.extend_from_slice(&raw[10..10 + body_len]);
+    let crc = crc32c(&bad);
+    bad.extend_from_slice(&crc.to_le_bytes());
+    fs::write(&man_path, bad)?;
+
+    let err = DiskObjStore::open_with_vol_and_seg(cfg, vol, SEG_BYTES)
+      .await
+      .err()
+      .ok_or("truncated catalog.man must fail strict decode")?;
+    assert!(matches!(err, ObjErr::Corrupt { .. }), "got {err:?}");
+    Ok(())
+  }))
+}

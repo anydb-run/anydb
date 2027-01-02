@@ -28,9 +28,7 @@ pub(super) struct GcIntent {
   pub(super) version: u64,
   pub(super) chunk_cnt: u32,
   pub(super) key: String,
-  #[icode(default)]
   pub(super) origin: GcOrigin,
-  #[icode(default)]
   pub(super) next_chunk_idx: u32,
 }
 
