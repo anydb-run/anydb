@@ -22,14 +22,14 @@ use resolve::{
   resolve_s3_section, resolve_section_tls, resolve_worker_section, valkey_dir_to_file,
 };
 
+#[cfg(not(feature = "quic-mtls"))]
+use super::listener::ensure_plain_peer_mtls_disabled;
 use super::{
   DaemonCfg, EngineFileCfg, FileCfg, NodeFileCfg, StorageFileCfg,
   build_cfg_with_services_and_roles,
   cli::{parse_addr, split_csv, text},
   dir_types::{ConfDirCfg, ConfDirServicesCfg, NodeDirCfg},
-  env_nonempty,
-  listener::ensure_plain_peer_mtls_disabled,
-  rt_to_invalid,
+  env_nonempty, rt_to_invalid,
 };
 use crate::{
   error::{Error, Result},

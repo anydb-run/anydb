@@ -333,7 +333,7 @@ async fn revoke_down_leases(
     async move {
       let op = WitnessLeaseOp::View { shard, sync: true };
       let resp = match select(
-        select(stop.wait(), abort_tok.cancelled()),
+        select(stop.wait(), abort_tok.aborted()),
         relay.call_lease(op),
       )
       .await
@@ -352,7 +352,7 @@ async fn revoke_down_leases(
     }
   });
   let mut pending: Vec<(u64, u64, u64)> = match select(
-    select(stop.wait(), abort_tok.cancelled()),
+    select(stop.wait(), abort_tok.aborted()),
     join_wave(view_futs, REVOKE_WAVE_WIDTH),
   )
   .await
@@ -371,7 +371,7 @@ async fn revoke_down_leases(
     let rem = Duration::from_millis(target_ttl).saturating_sub(started.elapsed());
     if !rem.is_zero()
       && matches!(
-        select(select(stop.wait(), abort_tok.cancelled()), sleep(rem)).await,
+        select(select(stop.wait(), abort_tok.aborted()), sleep(rem)).await,
         Either::Left(_)
       )
     {
@@ -391,7 +391,7 @@ async fn revoke_down_leases(
       async move {
         let op = WitnessLeaseOp::View { shard, sync: true };
         let resp = match select(
-          select(stop.wait(), abort_tok.cancelled()),
+          select(stop.wait(), abort_tok.aborted()),
           relay.call_lease(op),
         )
         .await
@@ -410,7 +410,7 @@ async fn revoke_down_leases(
             seq: lv.seq,
           };
           let _ = select(
-            select(stop.wait(), abort_tok.cancelled()),
+            select(stop.wait(), abort_tok.aborted()),
             relay.call_lease(rev),
           )
           .await;
@@ -419,7 +419,7 @@ async fn revoke_down_leases(
     });
     if matches!(
       select(
-        select(stop.wait(), abort_tok.cancelled()),
+        select(stop.wait(), abort_tok.aborted()),
         join_wave(revoke_futs, REVOKE_WAVE_WIDTH),
       )
       .await,
@@ -442,7 +442,7 @@ async fn handle_expired_hb(
     incarnation: inc,
     now_ms: now_ms().max(1),
   };
-  let res = propose_topo_cmd_with_cancel(&host, cmd, &stop, abort_tok.cancelled()).await;
+  let res = propose_topo_cmd_with_cancel(&host, cmd, &stop, abort_tok.aborted()).await;
   let shards = {
     let mut h = host.borrow_mut();
     if h.inflight_down_map.get(&nid).copied() == Some(inc) {

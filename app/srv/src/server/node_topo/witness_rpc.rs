@@ -643,13 +643,11 @@ async fn serve_drain_batch_report<St: RpcStream>(
     let wait_dur = Duration::from_millis(req.wait_ms.clamp(10, 10_000));
     let start = Instant::now();
     let wake = Rc::clone(&host.borrow().drain_wake);
-    let mut check_now = true;
     loop {
       let mut notified = pin!(wake.notified());
       notified.as_mut().enable();
       let cur_seq = host.borrow().drain_batch.change_seq();
-      if check_now || cur_seq != seen_seq {
-        check_now = false;
+      if cur_seq != seen_seq {
         seen_seq = cur_seq;
         match host
           .borrow()
@@ -706,9 +704,7 @@ async fn serve_drain_batch_report<St: RpcStream>(
           resp = drain_err_resp("witness topology stopped");
           break;
         }
-        Either::Right(_) => {
-          check_now = true;
-        }
+        Either::Right(_) => {}
       }
     }
   }

@@ -62,7 +62,7 @@ async fn propose_topo_with_retry(
   let mut backoff = TOPO_RETRY_BACKOFF.state();
   loop {
     match select(
-      select(stop.wait(), abort_tok.cancelled()),
+      select(stop.wait(), abort_tok.aborted()),
       witness.propose(payload.clone()),
     )
     .await
@@ -87,7 +87,7 @@ async fn propose_topo_with_retry(
         }
         let step = backoff.next_equal_jitter().min(rem);
         if matches!(
-          select(select(stop.wait(), abort_tok.cancelled()), sleep(step)).await,
+          select(select(stop.wait(), abort_tok.aborted()), sleep(step)).await,
           Either::Left(_)
         ) {
           return Err(SpiDriverErr::Fenced);

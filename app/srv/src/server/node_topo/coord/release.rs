@@ -6,7 +6,7 @@ use std::time::Instant;
 use anydb_cluster_topo::TopoOp;
 use anydb_spi_cluster::MemberState;
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId};
-use ihash::{HashMap, HashMapExt};
+use ihash::HashMap;
 
 use super::super::state::{TopoMut, TopoMutOut, TopoState};
 use crate::error::Result;
