@@ -6,7 +6,7 @@ use anydb_rel_sys::{GlobalNameRow, GlobalNameRowKey};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
   PutMode, RelIndex, RelKey, RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowBuilder,
-  RowBytes, RowRange, ShardKey, decode_static_row_at, static_row_aad_key,
+  RowBytes, RowRange, ShardKey, StaticTable, decode_static_row_at, static_row_aad_key,
 };
 use anydb_spi_tenant::AncestorPath;
 use anydb_spi_type::{
@@ -30,6 +30,24 @@ const RECORD_IDX_OWNER_RTYPE: IndexId = IndexId::new(1);
 const RECORD_IDX_OWNER: IndexId = IndexId::new(2);
 const RECORD_IDX_ZONE: IndexId = IndexId::new(3);
 const SCAN_BATCH_SIZE: usize = 256;
+// Each RelTxn::delete removes the primary row key plus every active secondary index key.
+// Keep cascade purge batches within both the 256-row and 512-KV-key per-transaction budgets.
+const PURGE_MAX_KV_DELETE: usize = 512;
+const ZONE_KV_DELETE_PER_ROW: usize =
+  (1 + ZoneRecord::SCHEMA.index_li.len()) + (1 + GlobalNameRow::SCHEMA.index_li.len());
+const RECORD_KV_DELETE_PER_ROW: usize = 1 + RecordRecord::SCHEMA.index_li.len();
+const ZONE_PURGE_BATCH: usize = purge_batch_for(ZONE_KV_DELETE_PER_ROW);
+const RECORD_PURGE_BATCH: usize = purge_batch_for(RECORD_KV_DELETE_PER_ROW);
+
+const fn purge_batch_for(kv_deletes_per_row: usize) -> usize {
+  let by_kv = PURGE_MAX_KV_DELETE / kv_deletes_per_row;
+  let capped = if by_kv < SCAN_BATCH_SIZE {
+    by_kv
+  } else {
+    SCAN_BATCH_SIZE
+  };
+  if capped == 0 { 1 } else { capped }
+}
 
 /// Request arguments for inserting one explicit DNS record.
 pub struct RecordReq<'a> {
@@ -474,7 +492,7 @@ impl<S: KvStore + Clone> DnsPlane<S> {
   }
 
   /// Releases all global DNS keys of one retired tenant and removes its DNS table rows
-  /// across bounded paginated transactions (`<= 256` rows per transaction).
+  /// across bounded paginated transactions (`<= 256` rows and `<= 512` KV keys per transaction).
   pub async fn cascade_purge_tenant(&self, tenant_id: TenantId) -> Result<usize> {
     let mut removed = 0usize;
     let shard = ShardKey::from_u64(tenant_id.get());
@@ -487,10 +505,10 @@ impl<S: KvStore + Clone> DnsPlane<S> {
         let mut scan = txn
           .scan(
             ZoneRecord::TABLE,
-            &RowRange::forward(shard.clone(), zone_cursor, Vec::new(), SCAN_BATCH_SIZE),
+            &RowRange::forward(shard.clone(), zone_cursor, Vec::new(), ZONE_PURGE_BATCH),
           )
           .await?;
-        let cnt = scan.next_batch(&mut batch, SCAN_BATCH_SIZE).await?;
+        let cnt = scan.next_batch(&mut batch, ZONE_PURGE_BATCH).await?;
         let mut next = Vec::new();
         let mut rows = Vec::with_capacity(cnt);
         for raw in batch.iter() {
@@ -523,7 +541,7 @@ impl<S: KvStore + Clone> DnsPlane<S> {
         removed += 1;
       }
       txn.commit().await?;
-      if page_cnt < SCAN_BATCH_SIZE {
+      if page_cnt < ZONE_PURGE_BATCH {
         break;
       }
       zone_cursor = next_cursor;
@@ -536,10 +554,10 @@ impl<S: KvStore + Clone> DnsPlane<S> {
         let mut scan = txn
           .scan(
             RecordRecord::TABLE,
-            &RowRange::forward(shard.clone(), record_cursor, Vec::new(), SCAN_BATCH_SIZE),
+            &RowRange::forward(shard.clone(), record_cursor, Vec::new(), RECORD_PURGE_BATCH),
           )
           .await?;
-        let cnt = scan.next_batch(&mut batch, SCAN_BATCH_SIZE).await?;
+        let cnt = scan.next_batch(&mut batch, RECORD_PURGE_BATCH).await?;
         let mut next = Vec::new();
         let mut keys = Vec::with_capacity(cnt);
         for raw in batch.iter() {
@@ -559,7 +577,7 @@ impl<S: KvStore + Clone> DnsPlane<S> {
         removed += 1;
       }
       txn.commit().await?;
-      if page_cnt < SCAN_BATCH_SIZE {
+      if page_cnt < RECORD_PURGE_BATCH {
         break;
       }
       record_cursor = next_cursor;
