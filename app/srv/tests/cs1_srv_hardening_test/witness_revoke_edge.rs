@@ -1,7 +1,7 @@
 //! Edge-case regression tests for `CS1_31` down-member lease revocation transitions and retry wakeup.
 
 use core::{error::Error, time::Duration};
-use std::net::SocketAddr;
+use std::{net::SocketAddr, path::PathBuf};
 
 use anydb_net::Shutdown;
 use anydb_spi_cluster::{MemberState, NodeRoleMask};
@@ -157,11 +157,11 @@ fn cs1_31_draining_to_down_same_incarnation_revokes_announced_lease() -> super::
 
 struct ThreeWitnessCluster {
   _dirs: [TempDir; 3],
-  bases: [u16; 3],
+  bases: [SocketAddr; 3],
   peers: Vec<(u32, SocketAddr)>,
   handles: Vec<ListenerHandle>,
   stops: Vec<Shutdown>,
-  dir2_path: std::path::PathBuf,
+  dir2_path: PathBuf,
 }
 
 async fn boot_three_witness_cluster(prefix: &str) -> Result<ThreeWitnessCluster, Box<dyn Error>> {
@@ -215,8 +215,8 @@ async fn boot_three_witness_cluster(prefix: &str) -> Result<ThreeWitnessCluster,
 async fn register_lease_and_wait_down(
   rpc1: &RpcClient<PlatDriver>,
   w1_addr: SocketAddr,
-  shard_id: u32,
-  node_id: u32,
+  shard_id: u64,
+  node_id: u64,
 ) -> Result<(), Box<dyn Error>> {
   let (loc, ep_li) = wire_net(19_866)?;
   let alloc: WireAllocIncResp = rpc1
@@ -237,7 +237,7 @@ async fn register_lease_and_wait_down(
     .await?;
   assert!(alloc.ok);
 
-  publish_test_lease(rpc1, u64::from(shard_id), u64::from(node_id), 300).await?;
+  publish_test_lease(rpc1, shard_id, node_id, 300).await?;
   let upsert: WireSyncResp = rpc1
     .unary_with_opts(
       SVC_TOPO,
