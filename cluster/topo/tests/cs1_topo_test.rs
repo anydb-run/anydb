@@ -112,10 +112,11 @@ fn cs1_26_delta_log_byte_budget_and_deltas_since_bounded() {
   add_active_data(&mut view, NodeId(1), 1);
   let start_ver = view.ver();
 
-  // Record a handful of 64 KiB prefix overrides and ensure delta_log_bytes remains capped.
-  for i in 0..40_u64 {
+  // Record 20 x 1 MiB (> MAX_DELTA_LOG_BYTES) prefix overrides and verify delta_log_bytes eviction.
+  for i in 0..20_u64 {
     let v = view.ver();
-    let pfx = vec![b'a' + (i % 26) as u8; 64 * 1024];
+    let mut pfx = vec![b'a' + (i % 26) as u8; 1024 * 1024];
+    pfx[0..8].copy_from_slice(&i.to_le_bytes());
     let shard = ShardId(100 + i);
     view
       .set_prefix_override_at_ver(

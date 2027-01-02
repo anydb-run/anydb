@@ -30,7 +30,7 @@ use hio_rpc::{
 use hio_sync::Notify;
 use mem_node::{cluster_cfg, loopback, start_mem_node_with_driver};
 use memento_hash::NodeId;
-use quepaxa_io::{ConsensusCfg, Envelope, Msg, Proposal, Slot, Summary};
+use quepaxa_io::{ConsensusCfg, Envelope, FIRST_STEP, Msg, Proposal, Slot, Summary};
 
 const PROXY_MODE_ACTIVE: u8 = 0;
 const PROXY_MODE_DROP_ERR: u8 = 1;
@@ -444,25 +444,27 @@ async fn c06_orthogonality_duplicate_packets_and_all_unreachable_fail_closed() -
   wait_active_addr(&n1, NodeId(2), Some(proxy_b.addr), Duration::from_secs(2)).await;
 
   // Replay duplicate RecordReply frames from NodeId(2) over a separate raw connection simulating
-  // stale/old-channel packets. Semantic dedup must suppress them and votes must stay orthogonal.
+  // stale/old-channel packets. RecordReply bypasses transport dedup (CS1_13) while replica
+  // vote tracking keeps votes orthogonal per sender.
   let raw_ep = bind_plain_ep(90, Duration::from_millis(200))?;
   let raw_conn = raw_ep.connect(n1.local_addr()).await?;
   let raw_cli = RpcClient::new(raw_conn.clone());
+  let prop = Proposal {
+    priority: 1,
+    key: prop_key,
+    payload: b"quorum-orthogonality".to_vec(),
+  };
   let dup_reply = envelope_to_wire(&Envelope {
     from: NodeId(2),
     to: NodeId(1),
     msg: Msg::RecordReply {
       slot: Slot(0),
-      req_step: 1,
+      req_step: FIRST_STEP,
       cfg_epoch: 0,
       req_incarnation: prop_key.incarnation,
       summary: Summary {
-        step: 1,
-        first: Some(Proposal {
-          priority: 1,
-          key: prop_key,
-          payload: b"quorum-orthogonality".to_vec(),
-        }),
+        step: FIRST_STEP,
+        first: Some(prop.clone()),
         prev_agg: None,
       },
     },
@@ -481,7 +483,7 @@ async fn c06_orthogonality_duplicate_packets_and_all_unreachable_fail_closed() -
     assert!(ack.ok);
   }
   sleep(Duration::from_millis(80)).await;
-  assert!(n1.stats().semantic_dedup_hits >= 1);
+  assert_eq!(n1.stats().semantic_dedup_hits, 0);
   assert_eq!(n1.member_li(), members.to_vec());
   assert_eq!(n1.committed_slot(), None);
 
@@ -489,6 +491,28 @@ async fn c06_orthogonality_duplicate_packets_and_all_unreachable_fail_closed() -
   n1.set_peer_blocked(NodeId(3), false);
   n2.set_peer_blocked(NodeId(3), false);
   wait_committed(&[&n1, &n2, &n3], Slot(0), Duration::from_secs(3)).await;
+
+  // Replay duplicate Decided after slot 0 commits: EnvelopeDedup suppresses it.
+  let dup_decided = envelope_to_wire(&Envelope {
+    from: NodeId(2),
+    to: NodeId(1),
+    msg: Msg::Decided {
+      slot: Slot(0),
+      proposal: prop,
+    },
+  });
+  let ack_dec: EnvelopeAck = raw_cli
+    .unary_with_opts(
+      SVC_WITNESS,
+      M_ENVELOPE,
+      &dup_decided,
+      CallOpts::default()
+        .with_timeout(Duration::from_secs(1))
+        .with_idem_key(9004),
+    )
+    .await?;
+  assert!(ack_dec.ok && ack_dec.deduplicated);
+  assert!(n1.stats().semantic_dedup_hits >= 1);
 
   // All candidate paths unreachable -> fail-closed: zero active peer conns and no quorum commit.
   let (dead_1, dead_2) = dead_loopback_pair()?;

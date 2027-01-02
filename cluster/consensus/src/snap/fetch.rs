@@ -1,6 +1,6 @@
 //! Receiver-side bounded snapshot pull and spooling over `hio_rpc` streams.
 
-use core::{cell::Cell, future::Future};
+use core::{cell::Cell, future::Future, time::Duration};
 
 use crc32c_simd::Crc32cHasher;
 use hio_exec::timeout;
@@ -25,6 +25,7 @@ use crate::{
 
 const MAX_SNAP_META_FRAME_BYTES: usize = 64 * 1024;
 const SNAP_CHUNK_FRAME_OVERHEAD: usize = 4096;
+const SNAP_CANCEL_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Receiver-side verified snapshot returned either inline (small) or via a bounded spool reader.
 pub(crate) enum PulledSnapshot<R> {
@@ -44,9 +45,15 @@ async fn cancel_snap_and_fail<C: RpcConn, T>(
   call_budget: &CallBudget,
   err: DriverErr,
 ) -> DriverResult<T> {
-  if let Some(rem) = call_budget.remaining()
-    && let Ok(Err(cancel_err)) =
-      timeout(rem, client.cancel(stream, SVC_WITNESS, M_SNAP_STREAM)).await
+  let cancel_timeout = call_budget
+    .remaining()
+    .unwrap_or(SNAP_CANCEL_TIMEOUT)
+    .max(SNAP_CANCEL_TIMEOUT);
+  if let Ok(Err(cancel_err)) = timeout(
+    cancel_timeout,
+    client.cancel(stream, SVC_WITNESS, M_SNAP_STREAM),
+  )
+  .await
     && !matches!(cancel_err, RpcErr::Closed | RpcErr::Canceled)
   {
     return Err(DriverErr::Rpc(

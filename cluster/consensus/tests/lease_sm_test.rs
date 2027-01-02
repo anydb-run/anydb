@@ -665,7 +665,7 @@ fn df1_45_wire_icode_default_and_lossless_driver_err_roundtrip() {
     (3, 192, raw_chunk)
   );
 
-  // 2. Old reads new & new reads old across WireJointSnapshot, SnapChunkMsg, codec & rpc structs.
+  // 2. Old missing-field payloads fail closed while newer trailing-field payloads stay readable.
   #[derive(Encode, Decode)]
   struct WireJointPrev {
     lease_bytes: Vec<u8>,
@@ -677,13 +677,11 @@ fn df1_45_wire_icode_default_and_lossless_driver_err_roundtrip() {
     topo_bytes: Vec<u8>,
     extra_meta: Vec<u8>,
   }
-  let cur_joint: WireJointSnapshot = icode::decode(&icode::encode(&WireJointPrev {
-    lease_bytes: vec![1, 2, 3],
-  }))
-  .unwrap();
-  assert_eq!(
-    (cur_joint.lease_bytes, cur_joint.topo_bytes),
-    (vec![1, 2, 3], Vec::new())
+  assert!(
+    icode::decode::<WireJointSnapshot>(&icode::encode(&WireJointPrev {
+      lease_bytes: vec![1, 2, 3],
+    }))
+    .is_err()
   );
 
   let next_joint_raw = icode::encode(&WireJointNext {
@@ -702,11 +700,9 @@ fn df1_45_wire_icode_default_and_lossless_driver_err_roundtrip() {
     shard: u64,
     owner: u64,
   }
-  let cur_pub: LeasePublishReq =
-    icode::decode(&icode::encode(&LeasePublishPrev { shard: 9, owner: 2 })).unwrap();
-  assert_eq!(
-    (cur_pub.shard, cur_pub.owner, cur_pub.epoch, cur_pub.ttl_ms),
-    (9, 2, 0, 0)
+  assert!(
+    icode::decode::<LeasePublishReq>(&icode::encode(&LeasePublishPrev { shard: 9, owner: 2 }))
+      .is_err()
   );
 
   #[derive(Encode, Decode, Default)]

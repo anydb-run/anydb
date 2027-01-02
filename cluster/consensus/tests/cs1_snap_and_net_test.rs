@@ -172,6 +172,13 @@ fn cs1_09_snap_serve_rejects_zero_and_over_inflight_credit() {
       .compact_through(slot, vec![0x55_u8; 24 * 1024])
       .await
       .unwrap();
+    // Register NodeId(2) as a non-voting learner so M_SNAP_STREAM accepts from_node=2.
+    node
+      .add_candidate(
+        NodeId(2),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19_999),
+      )
+      .unwrap();
 
     let cli_ep = PlainEndpoint::bind(
       mock_core,

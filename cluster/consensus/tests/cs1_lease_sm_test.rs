@@ -145,10 +145,10 @@ fn cs1_19_rejects_zero_ttl_zero_prev_gen_and_max_prev_gen_overflow() {
     },
   )])
   .unwrap();
-  sm.apply_snapshot(SpiSlot(3), &max_snap, 200).unwrap();
+  sm.apply_snapshot(SpiSlot(4), &max_snap, 200).unwrap();
   let overflow_err = sm
     .apply_cmd(
-      SpiSlot(4),
+      SpiSlot(5),
       LeaseCmd::Renew {
         shard: 7,
         owner: 10,
