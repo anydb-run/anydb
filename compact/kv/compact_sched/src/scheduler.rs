@@ -43,7 +43,7 @@ impl<B: ObjStore> CompactionScheduler<B> {
     }
   }
 
-  /// Overrides the per-output SST byte limit (`0` restores [`DEFAULT_MAX_OUTPUT_SST_BYTES`]),
+  /// Overrides the per-output SST byte limit (`0` restores `DEFAULT_MAX_OUTPUT_SST_BYTES`),
   /// clamped to the backing store's `max_stream_obj_bytes` ceiling when bounded.
   #[must_use]
   pub fn with_max_output_bytes(mut self, max_output_bytes: u64) -> Self {
@@ -51,7 +51,7 @@ impl<B: ObjStore> CompactionScheduler<B> {
     self
   }
 
-  /// Updates the per-output SST byte limit (`0` restores [`DEFAULT_MAX_OUTPUT_SST_BYTES`]),
+  /// Updates the per-output SST byte limit (`0` restores `DEFAULT_MAX_OUTPUT_SST_BYTES`),
   /// clamped to the backing store's `max_stream_obj_bytes` ceiling when bounded.
   pub fn set_max_output_bytes(&mut self, max_output_bytes: u64) {
     self.max_output_bytes =

@@ -500,3 +500,126 @@ async fn refresh_loop_reads_conf_async_and_deduplicates_invalid_reload_warns()
   let _ = fs::remove_dir_all(&dir);
   Ok(())
 }
+
+#[hio::test]
+async fn gv5_74_failover_delete_preserves_idem_key_across_timeout_retry()
+-> Result<(), Box<dyn Error>> {
+  #[derive(Clone)]
+  struct DelayFirstDeleteStore {
+    inner: MemObjStore,
+    del_cnt: Rc<Cell<usize>>,
+    arm_delay: Rc<Cell<bool>>,
+    waiting_del: Rc<Cell<bool>>,
+    release_del: Rc<hio_sync::Notify>,
+  }
+
+  impl ObjStore for DelayFirstDeleteStore {
+    async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+      self.inner.put(key, data, cond).await
+    }
+
+    async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+      self.inner.get(key).await
+    }
+
+    async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+      self.inner.range_read(key, range).await
+    }
+
+    async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+      self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+      self.del_cnt.set(self.del_cnt.get() + 1);
+      let res = self.inner.delete(key, cond).await;
+      if self.arm_delay.replace(false) {
+        self.waiting_del.set(true);
+        self.release_del.notified().await;
+      }
+      res
+    }
+
+    async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+      if self.waiting_del.replace(false) {
+        self.release_del.notify_one();
+        sleep(Duration::from_millis(30)).await;
+      }
+      self.inner.list_page(req).await
+    }
+
+    async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+      self.inner.fence_epoch(scope, epoch).await
+    }
+  }
+
+  impl ObjStreamStore for DelayFirstDeleteStore {
+    type PinnedFile = UnsupportedPinned;
+
+    async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
+    where
+      F: FnMut() -> Fut,
+      Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+    {
+      self.inner.put_stream(init, next_chunk).await
+    }
+
+    async fn get_stream<F, Fut>(&self, req: StreamGetReq, on_chunk: F) -> ObjResult<u64>
+    where
+      F: FnMut(Vec<u8>) -> Fut,
+      Fut: Future<Output = ObjResult<()>>,
+    {
+      self.inner.get_stream(req, on_chunk).await
+    }
+
+    async fn probe_direct_transfer(
+      &self,
+      key: &ObjKey,
+      range: Option<RangeSpec>,
+    ) -> ObjResult<anydb_spi_obj::DirectTransferProbe<Self::PinnedFile>> {
+      self.inner.probe_direct_transfer(key, range).await
+    }
+  }
+
+  let backing = MemObjStore::new();
+  let key = ObjKey::parse("gv5-74/failover/del").map_err(|e| e.to_string())?;
+  backing
+    .put(&key, b"delete-me", PutCond::if_absent())
+    .await?;
+
+  let store = DelayFirstDeleteStore {
+    inner: backing.clone(),
+    del_cnt: Rc::new(Cell::new(0)),
+    arm_delay: Rc::new(Cell::new(false)),
+    waiting_del: Rc::new(Cell::new(false)),
+    release_del: Rc::new(hio_sync::Notify::new()),
+  };
+  let del_cnt = Rc::clone(&store.del_cnt);
+  let arm_delay = Rc::clone(&store.arm_delay);
+
+  let ep = server_ep(v4_loopback(), 112)?;
+  let addr = ep.local_addr()?;
+  let srv = Rc::new(ObjRpcServer::new(ep, store));
+  let srv_run = Rc::clone(&srv);
+  let _srv_task = spawn_local(async move {
+    let _ = srv_run.serve().await;
+  });
+
+  let dir = temp_conf_dir("failover-del-idem")?;
+  write_conf_files(&dir, &[addr], &[])?;
+  let cfg = load_conf_dir(&dir)?;
+  let handle = connect_and_probe_obj(&cfg).await?;
+
+  // Attempt 0 deletes on server, stalls until failover probe releases it so server caches
+  // IDEM_DONE_OK(true); Attempt 1 retries with the exact same idem_key and receives true
+  // without re-executing `backing.delete`.
+  arm_delay.set(true);
+  let deleted = handle.store().delete(&key, DeleteCond::any()).await?;
+  assert!(deleted);
+  assert_eq!(del_cnt.get(), 1);
+  assert!(matches!(backing.head(&key).await, Err(ObjErr::NotFound)));
+
+  srv.begin_drain();
+  let _ = fs::remove_dir_all(&dir);
+  Ok(())
+}

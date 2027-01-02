@@ -415,6 +415,11 @@ impl<B: ObjStore> CompactionsStore<B> {
     now_ms: u64,
     lease_timeout_ms: Option<u64>,
   ) -> CompactResult<Option<ClaimedJob>> {
+    if lease_timeout_ms.is_none() {
+      return self
+        .try_reclaim_and_claim_once(worker_id, now_ms, None)
+        .await;
+    }
     retry_cas_with(
       ALLOC_CAS_RETRY_LIMIT,
       ExpBackoff::cas(),

@@ -9,7 +9,7 @@ use anydb_kv_compact_sched::{
   CompactionPlanner, CompactionScheduler, LevelSnapshot, SchedPolicy, SstMeta as PlanMeta,
   SubcompactCfg, TierPolicy,
 };
-use anydb_kv_compact_spi::{CompactionRange, CompactionsStore};
+use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, PlanJobOpts};
 use anydb_kv_compact_worker::{
   CompactionWorker, SafeGc, ScopeGcTracker, WorkerCfg, WorkerOutcome,
   load_live_sst_snapshot_from_obj, sst_obj_key,
@@ -517,6 +517,94 @@ fn incremental_edit_with_ff11_fe01_bounds_loads_and_gc_keeps_live() -> TestResul
       .ok_or("expected manifest gc report")?;
     assert!(rep.deleted_sst_li.is_empty());
     assert_eq!(rep.kept_cnt, 1);
+    Ok(())
+  }))
+}
+
+#[test]
+fn ul1_06_user_key_prefix_physical_delete_kept_without_safe_point() -> TestResult {
+  Runtime::new()?.block_on(Box::pin(async {
+    let k_del = key(b"a", 500);
+    let k_live = key(b"b", 400);
+
+    let obj = MemObjStore::new();
+    let mut b = SstBuilder::default().with_level(2)?.with_key_domain(DOMAIN);
+    b.push(&k_del, EntryKind::Delete, &[])?;
+    b.push(&k_live, EntryKind::Put, b"val-b")?;
+    let built = b.finish()?;
+    obj
+      .put(
+        &sst_obj_key(SCOPE, SstId(1))?,
+        &built.bytes,
+        PutCond::if_absent(),
+      )
+      .await?;
+    let meta = SstMeta::new(
+      1,
+      2,
+      (built.min_key, built.max_key),
+      built.bytes.len() as u64,
+      built.entry_cnt,
+      DOMAIN,
+    );
+    let manifest = Manifest {
+      shard_id: 906,
+      epoch: 1,
+      edit_seq: 1,
+      next_sst_id: 2,
+      wal_flushed_seq: 0,
+      low_watermark_seq: 0,
+      sst_li: vec![meta],
+      checkpoints: vec![],
+      reserved_sst_floor: 0,
+      wal_replay_seq: 0,
+    };
+    obj
+      .put(
+        &ObjKey::parse(&shard_manifest_key(906))?,
+        &encode_manifest(&manifest)?,
+        PutCond::if_absent(),
+      )
+      .await?;
+
+    let store = CompactionsStore::new(obj.clone(), SCOPE).with_manifest_fence(1, 50);
+    let fence = store.load_state().await?.manifest_fence;
+    let _job = store
+      .plan_job_at_safe_point(
+        PlanJobOpts {
+          shard: store.shard(),
+          input_sst_li: vec![SstId(1)],
+          target_level: 2,
+          fence,
+          tier_spec: None,
+          key_range: CompactionRange::full(),
+          max_output_bytes: 0,
+          can_drop_tombstones: true,
+          input_level_li: vec![(2, SstId(1))],
+          now_ms: 100,
+        },
+        None,
+      )
+      .await?;
+
+    let mut runner = CompactionWorker::new(
+      store,
+      WorkerCfg {
+        worker_id: "prefix-phys-del".into(),
+        bottommost_level: 2,
+        next_output_sst_id: 10,
+      },
+    );
+    let WorkerOutcome::Compacted { output_sst_id, .. } = runner.run_once(200).await? else {
+      return Err("expected compacted output SST".into());
+    };
+    let out_raw = obj.get(&sst_obj_key(SCOPE, output_sst_id)?).await?.data;
+    let decoded = decode_sst(&out_raw)?;
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(decoded[0].key, k_del);
+    assert_eq!(decoded[0].value, None);
+    assert_eq!(decoded[1].key, k_live);
+    assert_eq!(decoded[1].value.as_deref(), Some(b"val-b".as_slice()));
     Ok(())
   }))
 }
