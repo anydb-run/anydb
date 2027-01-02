@@ -8,8 +8,9 @@ use ptr_mph::PtrMphRef;
 use zerocopy::FromBytes;
 
 use super::format::{
-  INDEX_V2_HDR_LEN, NEEDLE_HDR_V2_LEN, NeedleAlgFlags, NeedleHdrV2, NeedleSpanV2, PackTrailerV2,
-  RawNeedleHdrV2, TRAILER_V2_LEN, padded_needle_len_v2,
+  INDEX_V2_HDR_LEN, NEEDLE_HDR_V2_LEN, NeedleAlgFlags, NeedleHdrV2, NeedleSpanV2,
+  PACK_FLAG_COMPRESSED_NEEDLES, PACK_FLAG_ENCRYPTED_NEEDLES, PACK_INCOMPAT_NEEDLE_ALG,
+  PackTrailerV2, RawNeedleHdrV2, TRAILER_V2_LEN, padded_needle_len_v2,
 };
 use crate::{
   error::Error,
@@ -51,6 +52,25 @@ pub fn decode_needle_record_v2(
     || hdr.stored_len != expected_stored_len
   {
     return Err(Error::BlobIdMismatch);
+  }
+  if !hdr.alg_flags.is_consistent() {
+    return Err(Error::InvalidFormat);
+  }
+  Ok((hdr, payload))
+}
+
+/// Validates CRC32C, reserved field, identity, and index-matched `alg_flags` of a `BLPK v2` needle.
+pub fn decode_needle_record_v2_checked(
+  raw: &[u8],
+  expected_blob_id: u64,
+  expected_raw_len: u32,
+  expected_stored_len: u32,
+  expected_alg_flags: NeedleAlgFlags,
+) -> Result<(NeedleHdrV2, &[u8]), Error> {
+  let (hdr, payload) =
+    decode_needle_record_v2(raw, expected_blob_id, expected_raw_len, expected_stored_len)?;
+  if hdr.alg_flags != expected_alg_flags {
+    return Err(Error::InvalidLayout);
   }
   Ok((hdr, payload))
 }
@@ -115,6 +135,14 @@ impl<'a> PackIndexRefV2<'a> {
     if raw_len_bits > 32 || stored_len_bits > 32 || (alg_bits != 0 && alg_bits != 16) {
       return Err(Error::InvalidLayout);
     }
+    if alg_bits == 0 && !NeedleAlgFlags(base_alg_flags).is_consistent() {
+      return Err(Error::InvalidLayout);
+    }
+    if (trailer.incompat_flags & PACK_INCOMPAT_NEEDLE_ALG) == 0
+      && (base_alg_flags != 0 || alg_bits != 0)
+    {
+      return Err(Error::InvalidLayout);
+    }
 
     let entry_n = trailer.entry_n as usize;
     let phys_bits = slot_bits(entry_n);
@@ -166,6 +194,9 @@ impl<'a> PackIndexRefV2<'a> {
 
     let align = trailer.align();
     let mut prev_end = 0_u64;
+    let mut any_comp = false;
+    let mut any_enc = false;
+    let mut any_nonzero_alg = false;
     for phys_idx in 0..entry_n {
       let unit = ef.get(phys_idx).ok_or(Error::InvalidLayout)?;
       let off = unit.checked_mul(align).ok_or(Error::InvalidLayout)?;
@@ -177,12 +208,35 @@ impl<'a> PackIndexRefV2<'a> {
       let stored_len = min_stored_len
         .checked_add(stored_delta)
         .ok_or(Error::InvalidLayout)?;
+      let entry_alg = if alg_bits == 0 {
+        NeedleAlgFlags(base_alg_flags)
+      } else {
+        NeedleAlgFlags(read_packed_u32(alg_flags_tab, phys_idx, alg_bits) as u16)
+      };
+      if !entry_alg.is_consistent() {
+        return Err(Error::InvalidLayout);
+      }
+      if entry_alg.comp_alg() != 0 {
+        any_comp = true;
+      }
+      if entry_alg.enc_alg() != 0 {
+        any_enc = true;
+      }
+      if entry_alg.0 != 0 {
+        any_nonzero_alg = true;
+      }
       let (padded, _) = padded_needle_len_v2(stored_len, trailer.align_shift)?;
       let rec_end = off.checked_add(padded).ok_or(Error::InvalidLayout)?;
       if off < prev_end || rec_end > trailer.index_offset {
         return Err(Error::InvalidLayout);
       }
       prev_end = rec_end;
+    }
+    if any_comp != ((trailer.flags & PACK_FLAG_COMPRESSED_NEEDLES) != 0)
+      || any_enc != ((trailer.flags & PACK_FLAG_ENCRYPTED_NEEDLES) != 0)
+      || (any_nonzero_alg && (trailer.incompat_flags & PACK_INCOMPAT_NEEDLE_ALG) == 0)
+    {
+      return Err(Error::InvalidLayout);
     }
 
     Ok(Self {
@@ -332,7 +386,13 @@ impl<'a> PackViewV2<'a> {
       .checked_add(span.record_len as usize)
       .ok_or(Error::InvalidLayout)?;
     let slice = self.body.get(start..end).ok_or(Error::Truncated)?;
-    match decode_needle_record_v2(slice, blob_id, span.raw_len, span.stored_len) {
+    match decode_needle_record_v2_checked(
+      slice,
+      blob_id,
+      span.raw_len,
+      span.stored_len,
+      span.alg_flags,
+    ) {
       Ok(res) => Ok(Some(res)),
       Err(Error::BlobIdMismatch) => Ok(None),
       Err(err) => Err(err),

@@ -7,7 +7,7 @@ use anydb_spi_tenant::{AuthSession, CapMask};
 use hio::srv::{Response, StatusCode};
 
 use crate::{
-  auth::CAP_S3_WRITE,
+  auth::{CAP_S3_WRITE, now_ms},
   epoch_alloc::{begin_locked_txn, jitter_backoff_sleep, should_retry_after_rollback},
   error::{S3ErrCode, S3Error, S3Result, is_retryable_kv_err, retry_s3_kv},
   meta::{
@@ -146,6 +146,8 @@ impl<
         },
         Some(commit_ts),
         pending_delta,
+        now_ms(),
+        true,
       );
     }
 

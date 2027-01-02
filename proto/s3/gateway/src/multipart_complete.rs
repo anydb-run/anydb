@@ -555,6 +555,8 @@ impl<
             },
             Some(commit_ts),
             pending_delta,
+            now,
+            false,
           );
         }
         self.record_write_usage(WriteUsageCommit {

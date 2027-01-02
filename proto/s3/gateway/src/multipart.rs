@@ -283,6 +283,8 @@ impl<
             },
             Some(commit_ts),
             delta_pending,
+            now_ms(),
+            true,
           );
         }
         if let Some(key) = prev_ok {
@@ -584,16 +586,18 @@ impl<
       }
     };
 
-    let part_aad = part_enc_key.as_ref().map(|_| {
-      sse_part_aad(
+    let part_aad = if part_enc_key.is_some() {
+      Some(sse_part_aad(
         bucket_id,
         key,
         up.sse.sse_alg(),
         up.sse.kms_key_id(),
         &format_upload_id(upload_id),
         part_number,
-      )
-    });
+      )?)
+    } else {
+      None
+    };
     let cipher_arg = part_enc_key
       .as_ref()
       .zip(part_aad.as_ref())

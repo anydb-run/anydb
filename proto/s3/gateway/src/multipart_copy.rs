@@ -410,16 +410,18 @@ impl<
         new_part_size: size_byte,
       })
       .await?;
-    let dst_aad = dst_enc_key.as_ref().map(|_| {
-      sse_part_aad(
+    let dst_aad = if dst_enc_key.is_some() {
+      Some(sse_part_aad(
         dst_bucket_id,
         dst_key,
         up.sse.sse_alg(),
         up.sse.kms_key_id(),
         &format_upload_id(upload_id),
         part_number,
-      )
-    });
+      )?)
+    } else {
+      None
+    };
     let dst_cipher_ref = dst_enc_key.as_ref().zip(dst_aad.as_deref());
     let dst_stored_len = if dst_enc_key.is_some() {
       chunked_sealed_total_len(size_byte, SSEC_CHUNK_BYTE as u32)?

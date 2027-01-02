@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anydb_mock_kv::MemKvStore;
 use anydb_s3_gateway::{
-  CAP_S3_READ, S3ErrCode, decode_s3_access_key, encode_s3_access_key, encode_s3_access_key_u64,
-  percent_decode, provision_s3_credential,
+  CAP_S3_READ, S3ErrCode, decode_s3_access_key, encode_s3_access_key_u64, percent_decode,
+  provision_s3_credential,
   sigv4::{parse_amz_date, sha256_hex},
   xml::{unix_secs_from_utc, utc_components_from_secs},
 };
@@ -88,7 +88,7 @@ fn ex2_15_civil_date_sha256_and_pg_bytea_parity() {
 
   // pg_bytea-backed hex decoding in auth.
   let tid = ok_or_fail(TenantId::new(42).ok_or("tid"), "tenant id");
-  let encoded = encode_s3_access_key(tid, 7);
+  let encoded = encode_s3_access_key_u64(tid, 7);
   assert!(encoded.starts_with("AK2"));
   let decoded = decode_s3_access_key(&encoded).expect("decode ak2");
   assert_eq!(decoded.tenant_id(), Some(tid));

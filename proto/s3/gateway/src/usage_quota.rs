@@ -509,24 +509,43 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
     key: QuotaScopeKey,
     commit_ts: Option<KeyVersion>,
     delta_bytes: i64,
+    now_ms: u64,
+    release_lease: bool,
   ) {
     if delta_bytes == 0 {
       return;
     }
-    let mut st = self.state.borrow_mut();
-    if let Some(inflight) = st.seeding.get_mut(&key) {
-      if let Some(ts) = commit_ts {
-        inflight.pending_mp_commits.push((ts, delta_bytes));
-      }
-      return;
-    }
-    if let Some(inflight) = st.reconciling.get_mut(&key) {
-      inflight.pending_mp_commits.push((commit_ts, delta_bytes));
-    }
-    if let Some(entry) = st.entries.get_mut(&key)
-      && commit_ts.is_none_or(|ts| ts > entry.seed_snapshot_ts)
+    let mut release_info = None;
     {
+      let mut st = self.state.borrow_mut();
+      if let Some(inflight) = st.seeding.get_mut(&key) {
+        if let Some(ts) = commit_ts {
+          inflight.pending_mp_commits.push((ts, delta_bytes));
+        }
+        return;
+      }
+      if let Some(inflight) = st.reconciling.get_mut(&key) {
+        inflight.pending_mp_commits.push((commit_ts, delta_bytes));
+      }
+      let Some(entry) = st.entries.get_mut(&key) else {
+        return;
+      };
+      if commit_ts.is_some_and(|ts| ts <= entry.seed_snapshot_ts) {
+        return;
+      }
       entry.pending_mp_bytes = apply_signed(entry.pending_mp_bytes, delta_bytes);
+      let freed_b = if release_lease && delta_bytes < 0 {
+        delta_bytes.unsigned_abs()
+      } else {
+        0
+      };
+      let active_bytes_epoch = entry.active_bytes_lease_epoch(now_ms);
+      if L::USE_LEASES && freed_b > 0 {
+        release_info = Some((freed_b, active_bytes_epoch));
+      }
+    }
+    if let Some((fb, ep_b)) = release_info {
+      release_two_epochs_committed_free(&self.lease_spi, key, fb, ep_b, 0, None);
     }
   }
 }

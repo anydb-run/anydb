@@ -268,11 +268,17 @@ impl BundleManifest {
     encode_frame(MANIFEST_MAGIC_VER, self)
   }
 
-  /// Decodes a framed binary manifest, rejecting missing headers, truncated payloads, and zero ETags.
+  /// Decodes a framed binary manifest, rejecting missing headers, truncated payloads, zero ETags,
+  /// and tampered content digests.
   pub fn decode_frame(raw: &[u8]) -> DeployResult<Self> {
     let manifest: Self = decode_frame(MANIFEST_MAGIC_VER, "manifest", raw)?;
     if manifest.etag == [0_u8; 32] {
       return Err(DeployErr::InvalidManifest(Box::from("empty manifest etag")));
+    }
+    if manifest.etag != manifest.compute_etag() {
+      return Err(DeployErr::InvalidManifest(Box::from(
+        "manifest etag digest mismatch",
+      )));
     }
     Ok(manifest)
   }
@@ -372,6 +378,28 @@ impl BundleManifest {
     }
 
     let binding_specs = self.to_worker_bindings(tenant_id)?;
+    for spec in &binding_specs {
+      match spec {
+        WorkerBindingSpec::Sql(s) => {
+          reject_nul(&s.binding, "invalid binding name")?;
+          reject_nul(&s.db_name, "invalid db_name")?;
+        }
+        WorkerBindingSpec::Bucket(b) => {
+          reject_nul(&b.binding, "invalid binding name")?;
+          reject_nul(&b.prefix, "invalid bucket prefix")?;
+        }
+        WorkerBindingSpec::Email { spec: e, .. } => {
+          reject_nul(&e.binding, "invalid binding name")?;
+          for dom in &e.allow_domain_li {
+            reject_nul(dom, "invalid email domain")?;
+          }
+        }
+        WorkerBindingSpec::Valkey(v) => {
+          reject_nul(&v.binding, "invalid binding name")?;
+          reject_nul(&v.prefix, "invalid valkey prefix")?;
+        }
+      }
+    }
     validate_binding_specs(tenant_id, &binding_specs).map_err(|err| match err {
       WorkerErr::Bundle(msg) => DeployErr::InvalidManifest(msg),
       other => DeployErr::InvalidManifest(other.to_string().into()),
@@ -381,11 +409,22 @@ impl BundleManifest {
       .map(WorkerBindingSpec::binding)
       .collect();
 
+    reject_nul(&self.compat_date, "invalid compat_date")?;
+    for flag in &self.compat_flag_li {
+      reject_nul(flag, "invalid compat_flag")?;
+    }
+
     let mut seen_env = HashSet::new();
     for env in &self.env_var_li {
       let key = env.key.trim();
-      if key.is_empty() {
+      if key.is_empty() || key != env.key || key.contains('\0') {
         return Err(DeployErr::InvalidManifest(Box::from("empty env_var key")));
+      }
+      if env.value.contains('\0') {
+        // Never echo env values in diagnostics.
+        return Err(DeployErr::InvalidManifest(Box::from(
+          "invalid NUL byte in env_var value",
+        )));
       }
       if !seen_env.insert(key) {
         return Err(DeployErr::InvalidManifest(
@@ -523,7 +562,12 @@ impl BundleManifest {
 }
 
 fn hash_len(h: &mut Sha256Hasher, len: usize) {
-  h.update(&(len as u64).to_le_bytes());
+  let len_u64 = if let Ok(v) = u64::try_from(len) {
+    v
+  } else {
+    u64::MAX
+  };
+  h.update(&len_u64.to_le_bytes());
 }
 
 fn hash_len_bytes(h: &mut Sha256Hasher, bytes: &[u8]) {
@@ -572,6 +616,13 @@ pub(crate) fn decode_frame<'a, T: icode::Decode<'a>>(
     }
     MagicFrameErr::Decode(err) => DeployErr::Codec(format!("{label} decode failed: {err}").into()),
   })
+}
+
+fn reject_nul(raw: &str, msg: &'static str) -> DeployResult<()> {
+  if raw.contains('\0') {
+    return Err(DeployErr::InvalidManifest(Box::from(msg)));
+  }
+  Ok(())
 }
 
 fn validate_rel_path(raw: &str, label: &str) -> DeployResult<()> {

@@ -1,20 +1,28 @@
 //! S3 request target routing, percent encoding, and tenant credential lookup.
 
-mod ak2;
-
 use core::{net::IpAddr, num::NonZeroU64};
 
-pub use ak2::{
-  S3AccessKeyId, decode_s3_access_key, encode_s3_access_key, encode_s3_access_key_u64,
-};
 pub(crate) use anydb_base::now_ms;
 use anydb_base::now_us;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_tenant::{AuthSession, CapMask, TenantGate, TriggerCtx};
 use anydb_spi_type::{EngineId, PrincipalId, TenantId};
+pub use anydb_tenant::AccessKeyId as S3AccessKeyId;
 use anydb_tenant::{
   CAP_TENANT_ADMIN, CredentialRecord, Error as TenantError, PrincipalRecord, TenantPlane,
 };
+
+/// Encodes a self-routing `AK2` S3 Access Key ID embedding `tenant_id` and full 64-bit `cred_id`.
+#[must_use]
+pub fn encode_s3_access_key_u64(tenant_id: TenantId, cred_id: u64) -> String {
+  S3AccessKeyId::encode_u64(tenant_id, cred_id).format_ak2()
+}
+
+/// Decodes and integrity-verifies a self-routing `AK2` S3 Access Key ID (`AK2<48hex>`).
+#[must_use]
+pub fn decode_s3_access_key(raw: &str) -> Option<S3AccessKeyId> {
+  S3AccessKeyId::parse_ak2(raw)
+}
 use hio::srv::Method;
 use hio_http_base::grammar::split_port;
 

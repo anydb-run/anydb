@@ -64,13 +64,16 @@ fn compressible_text_payload_uses_lz4_frame_and_rejects_tamper() {
     assert!(stored.len() < payload.len());
     // Stored frame bytes must clear the same 10 percent saving gate as CHUNK_CODEC_POLICY.
     assert!(stored.len().saturating_mul(10) <= payload.len().saturating_mul(9));
-    assert_eq!(decode_chunk(&stored, encoding).unwrap(), payload);
+    assert_eq!(
+      decode_chunk(&stored, encoding, payload.len() as u64).unwrap(),
+      payload
+    );
 
     let mut tampered = stored;
     let mid = tampered.len() / 2;
     tampered[mid] ^= 0xFF;
     assert!(matches!(
-      decode_chunk(&tampered, ChunkEncoding::Lz4),
+      decode_chunk(&tampered, ChunkEncoding::Lz4, payload.len() as u64),
       Err(DeployErr::Codec(_))
     ));
   }
@@ -97,7 +100,10 @@ fn short_binary_and_high_entropy_payload_stay_identity() {
     let (stored, encoding) = encode_chunk(payload, kind).unwrap();
     assert_eq!(encoding, ChunkEncoding::Identity);
     assert_eq!(stored, payload);
-    assert_eq!(decode_chunk(&stored, encoding).unwrap(), payload);
+    assert_eq!(
+      decode_chunk(&stored, encoding, payload.len() as u64).unwrap(),
+      payload
+    );
   }
 }
 
@@ -129,7 +135,10 @@ fn sub_threshold_saving_text_falls_back_to_identity() {
   // The fallback returns the bare payload, not a Raw frame with its 5-byte tag and CRC header.
   assert_eq!(stored.len(), payload.len());
   assert_eq!(stored, payload);
-  assert_eq!(decode_chunk(&stored, encoding).unwrap(), payload);
+  assert_eq!(
+    decode_chunk(&stored, encoding, payload.len() as u64).unwrap(),
+    payload
+  );
 }
 
 #[hio::test]

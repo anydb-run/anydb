@@ -1,10 +1,11 @@
 use std::error::Error as StdError;
 
 use blob_pack::{
-  Error, NEEDLE_HDR_V2_LEN, NeedleAlgFlags, PACK_FLAG_COMPRESSED_NEEDLES, PACK_FLAG_CONTENT_DIGEST,
-  PACK_FLAG_ENCRYPTED_NEEDLES, PACK_FLAG_HAS_ENVELOPE, PACK_INCOMPAT_ENVELOPE_REQUIRED,
-  PACK_INCOMPAT_NEEDLE_ALG, PackBuilderV2, PackTrailerV2, PackV2Opts, PackViewV2, TRAILER_V2_LEN,
-  VERSION_V2, decode_needle_record_v2,
+  Error, MAX_DIGEST_ALG, NEEDLE_FLAG_COMPRESSED, NEEDLE_HDR_V2_LEN, NeedleAlgFlags,
+  PACK_FLAG_COMPRESSED_NEEDLES, PACK_FLAG_CONTENT_DIGEST, PACK_FLAG_ENCRYPTED_NEEDLES,
+  PACK_FLAG_HAS_ENVELOPE, PACK_INCOMPAT_ENVELOPE_REQUIRED, PACK_INCOMPAT_NEEDLE_ALG, PackBuilderV2,
+  PackTrailerV2, PackV2Opts, PackViewV2, TRAILER_V2_LEN, VERSION_V2, decode_needle_record_v2,
+  decode_needle_record_v2_checked,
 };
 use crc32c_simd::crc32c;
 
@@ -127,5 +128,90 @@ fn blpk_v2_sets_incompat_needle_alg_when_only_later_needle_sets_digest_alg()
   let (h1, p1) = view.get(2)?.unwrap();
   assert_eq!(h1.alg_flags, digest_only);
   assert_eq!(p1, b"needle-one-digst");
+  Ok(())
+}
+
+#[test]
+fn blpk_v2_trailer_and_needle_alg_consistency_rejects_tampering() -> Result<(), Box<dyn StdError>> {
+  let mut builder = PackBuilderV2::new(406, 6)?;
+  let comp_alg = NeedleAlgFlags::new(1, 0, 1, 0);
+  let span = builder.push_encoded(7, 128, b"compressed-body", comp_alg)?;
+  let raw = builder.finish(PackV2Opts::default())?;
+  let t_off = raw.len() - TRAILER_V2_LEN;
+  let base_trailer = PackTrailerV2::decode(&raw[t_off..])?;
+
+  let mut bad_digest = base_trailer;
+  bad_digest.digest_alg = MAX_DIGEST_ALG + 1;
+  assert_eq!(bad_digest.encode(), Err(Error::InvalidFormat));
+
+  let mut bad_digest_flag = base_trailer;
+  bad_digest_flag.flags |= PACK_FLAG_CONTENT_DIGEST;
+  assert_eq!(bad_digest_flag.encode(), Err(Error::InvalidFormat));
+
+  let mut bad_digest_bytes = base_trailer;
+  bad_digest_bytes.content_digest = [1_u8; 16];
+  assert_eq!(bad_digest_bytes.encode(), Err(Error::InvalidFormat));
+
+  let mut bad_env_crc = base_trailer;
+  bad_env_crc.envelope_crc32c = 0x1234_5678;
+  assert_eq!(bad_env_crc.encode(), Err(Error::InvalidFormat));
+
+  let mut bad_env_flag = base_trailer;
+  bad_env_flag.flags |= PACK_FLAG_HAS_ENVELOPE;
+  assert_eq!(bad_env_flag.encode(), Err(Error::InvalidFormat));
+
+  let mut bad_incompat_flag = base_trailer;
+  bad_incompat_flag.incompat_flags &= !PACK_INCOMPAT_NEEDLE_ALG;
+  assert_eq!(bad_incompat_flag.encode(), Err(Error::InvalidFormat));
+
+  // Verify `decode` catches raw trailer violations even with valid CRC32C.
+  let mut raw_bad_crc = raw.clone();
+  raw_bad_crc[t_off + 5] = MAX_DIGEST_ALG + 1;
+  let tcrc = crc32c(&raw_bad_crc[t_off..t_off + TRAILER_V2_LEN - 4]);
+  raw_bad_crc[t_off + TRAILER_V2_LEN - 4..].copy_from_slice(&tcrc.to_le_bytes());
+  assert_eq!(
+    PackTrailerV2::decode(&raw_bad_crc[t_off..]),
+    Err(Error::InvalidFormat)
+  );
+
+  let mut raw_bad_env_crc = raw.clone();
+  raw_bad_env_crc[t_off + 32..t_off + 36].copy_from_slice(&0xdead_beef_u32.to_le_bytes());
+  let ecrc = crc32c(&raw_bad_env_crc[t_off..t_off + TRAILER_V2_LEN - 4]);
+  raw_bad_env_crc[t_off + TRAILER_V2_LEN - 4..].copy_from_slice(&ecrc.to_le_bytes());
+  assert_eq!(
+    PackTrailerV2::decode(&raw_bad_env_crc[t_off..]),
+    Err(Error::InvalidFormat)
+  );
+
+  // Rewrite needle header `alg_flags` to a different valid value with repaired needle CRC32C:
+  // `PackViewV2::get` must reject the index/header mismatch as `Error::InvalidLayout`.
+  let rec_off = span.offset as usize;
+  let rec_end = rec_off + span.record_len as usize;
+  let mut tampered = raw;
+  let swapped_alg = NeedleAlgFlags::new(2, 0, 1, 0);
+  tampered[rec_off + 16..rec_off + 18].copy_from_slice(&swapped_alg.0.to_le_bytes());
+  let mut hc = crc32c(&tampered[rec_off..rec_off + 20]);
+  hc = crc32c_simd::crc32c_append(hc, &tampered[rec_off + NEEDLE_HDR_V2_LEN..rec_end]);
+  tampered[rec_off + 20..rec_off + 24].copy_from_slice(&hc.to_le_bytes());
+
+  assert_eq!(
+    decode_needle_record_v2_checked(
+      &tampered[rec_off..rec_end],
+      7,
+      span.raw_len,
+      span.stored_len,
+      comp_alg,
+    ),
+    Err(Error::InvalidLayout)
+  );
+  let view = PackViewV2::from_bytes(&tampered)?;
+  assert_eq!(view.get(7), Err(Error::InvalidLayout));
+
+  // Inconsistent NeedleAlgFlags (compressed flag without comp_alg) is rejected by builder.
+  let mut bad_builder = PackBuilderV2::new(407, 6)?;
+  assert_eq!(
+    bad_builder.push_encoded(1, 10, b"x", NeedleAlgFlags(NEEDLE_FLAG_COMPRESSED)),
+    Err(Error::InvalidFormat)
+  );
   Ok(())
 }

@@ -1,5 +1,6 @@
 //! Transactional trigger event staging and outbox encoding over R03 tables.
 
+use anydb_base::crypto::sha256;
 use anydb_rel_sys::{
   OUTBOX_SCHEMA, OutboxEntry, OutboxEnvelope, OutboxKvRow, TRIGGER_ERROR_SCHEMA,
   TriggerErrorRecord, TriggerRuleRecord,
@@ -11,13 +12,13 @@ use anydb_spi_rel::{
   try_encode_spi_key_col,
 };
 use anydb_spi_tenant::{
-  AncestorPath, DEFAULT_MAX_DEPTH, EventInputRef, EventScope, HARD_MAX_DEPTH, TriggerCtx,
-  match_event_pattern,
+  AncestorPath, DEFAULT_MAX_DEPTH, EventInputRef, EventScope, HARD_MAX_DEPTH,
+  MAX_INLINE_PAYLOAD_BYTE, TriggerCtx,
 };
 use anydb_spi_type::{Datum, EngineId, EngineMask, IndexId, KeyspaceId, TenantId};
 use anydb_store::KvRelTable;
-use byte_hex::hex_digit;
 
+use super::filter::SourceFilter;
 use crate::{
   error::{Error, Result},
   model::{
@@ -25,6 +26,26 @@ use crate::{
   },
   plane::{TenantPlane, now_ms},
 };
+
+const EVENT_ID_DOMAIN: &[u8] = b"anydb-outbox-event-id-v2";
+const LOOP_ERROR_ID_DOMAIN: &[u8] = b"anydb-trigger-error-id-v2";
+const EVENT_LOCATOR_MAGIC: [u8; 4] = *b"ELOC";
+const EVENT_LOCATOR_VER: u8 = 1;
+
+#[derive(icode::Encode, icode::Decode)]
+struct EventPayloadLocator {
+  magic: [u8; 4],
+  version: u8,
+  origin_tenant_id: u64,
+  engine_id: u16,
+  commit_ts: u64,
+  occurrence_id: u64,
+  trace_id: u64,
+  source_path: String,
+  event_kind: String,
+  payload_len: u64,
+  payload_sha256: [u8; 32],
+}
 
 impl<S: KvStore + Clone> EventEmitSpi for TenantPlane<S> {
   fn has_rules(&self, tenant_id: TenantId, engine_id: EngineId, is_sys: bool) -> bool {
@@ -104,7 +125,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
           continue;
         }
         let Some(next_ctx) = ctx.next(rule_depth(rule)) else {
-          stage_loop_error(sink, origin, rule, ctx)?;
+          stage_loop_error(sink, origin, rule, target.occurrence_id, ctx)?;
           continue;
         };
         let event_id = event_id_of(
@@ -122,6 +143,20 @@ impl<S: KvStore + Clone> TenantPlane<S> {
           next_ctx,
           target.occurred_ms,
         );
+        // External linkage: `model::envelope_for_rule` and `spi/proto::EventInputRef` are
+        // outside our owned files (`model.rs` locked by w4h), so `stage.rs` replaces any
+        // legacy hash64 locator with a canonical SHA-256 coordinate frame here.
+        let locator = if env.truncated {
+          encode_truncated_locator(
+            origin,
+            target.input,
+            target.occurred_ms,
+            target.occurrence_id,
+            next_ctx.trace_id,
+          )
+        } else {
+          Vec::new()
+        };
         let target_module = rule.target_path.clone();
         let envelope = OutboxEnvelope {
           runner_tenant_id: owner.get(),
@@ -130,7 +165,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
           event_kind: env.event_kind,
           trace_id: env.trace_id,
           inline_payload: env.inline_payload,
-          locator: env.locator.unwrap_or_default(),
+          locator,
           target_module,
           target_sub_path: String::from("/"),
           target_version: None,
@@ -246,83 +281,10 @@ fn rule_applies(
   if !path.allows_event_scope(scope, owner, is_sys) {
     return false;
   }
-  if rule.source_prefix.starts_with("s3k/") && input.engine_id == EngineId::S3 {
-    return match_s3_literal_rule(&rule.source_prefix, input.source_path, input.event_kind);
-  }
-  match_event_pattern(&rule.source_prefix, input.source_path, input.event_kind)
-}
-
-fn bytes_match_hex_prefix(haystack: &[u8], hex: &[u8]) -> bool {
-  if hex.len() % 2 != 0 {
-    return false;
-  }
-  let byte_len = hex.len() / 2;
-  if haystack.len() < byte_len {
-    return false;
-  }
-  for idx in 0..byte_len {
-    let (Some(hi), Some(lo)) = (hex_digit(hex[idx * 2]), hex_digit(hex[idx * 2 + 1])) else {
-      return false;
-    };
-    if haystack[idx] != (hi << 4) | lo {
-      return false;
-    }
-  }
-  true
-}
-
-fn bytes_match_hex_suffix(haystack: &[u8], hex: &[u8]) -> bool {
-  if hex.len() % 2 != 0 {
-    return false;
-  }
-  let byte_len = hex.len() / 2;
-  if haystack.len() < byte_len {
-    return false;
-  }
-  let start = haystack.len() - byte_len;
-  for idx in 0..byte_len {
-    let (Some(hi), Some(lo)) = (hex_digit(hex[idx * 2]), hex_digit(hex[idx * 2 + 1])) else {
-      return false;
-    };
-    if haystack[start + idx] != (hi << 4) | lo {
-      return false;
-    }
-  }
-  true
-}
-
-/// Evaluates literal `(bucket, prefix, suffix, event_kind)` predicates encoded as
-/// `s3k/<bucket>/<prefix_hex>:<suffix_hex>#<kind>` against raw un-trimmed S3 object keys.
-fn match_s3_literal_rule(pattern: &str, source_path: &str, event_kind: &str) -> bool {
-  let Some(rest) = pattern.strip_prefix("s3k/") else {
+  let Ok(filter) = SourceFilter::parse_persisted(&rule.source_prefix) else {
     return false;
   };
-  let Some((bucket, filter_and_kind)) = rest.split_once('/') else {
-    return false;
-  };
-  if bucket.is_empty() {
-    return false;
-  }
-  let Some((filter_hex, kind_pat)) = filter_and_kind.split_once('#') else {
-    return false;
-  };
-  if kind_pat.is_empty() || (kind_pat != "*" && !kind_pat.eq_ignore_ascii_case(event_kind)) {
-    return false;
-  }
-  let Some((prefix_hex, suffix_hex)) = filter_hex.split_once(':') else {
-    return false;
-  };
-  let Some(after_s3) = source_path.strip_prefix("s3/") else {
-    return false;
-  };
-  let Some(after_bucket) = after_s3.strip_prefix(bucket) else {
-    return false;
-  };
-  let Some(object_key) = after_bucket.strip_prefix('/') else {
-    return false;
-  };
-  bytes_match_hex_prefix(object_key.as_bytes(), prefix_hex.as_bytes())
-    && bytes_match_hex_suffix(object_key.as_bytes(), suffix_hex.as_bytes())
+  filter.matches(input.engine_id, input.source_path, input.event_kind)
 }
 
 fn rule_depth(rule: &TriggerRuleRecord) -> u8 {
@@ -334,6 +296,56 @@ fn rule_depth(rule: &TriggerRuleRecord) -> u8 {
   configured.min(HARD_MAX_DEPTH)
 }
 
+fn push_framed_bytes(dst: &mut Vec<u8>, bytes: &[u8]) {
+  let len = if let Ok(v) = u32::try_from(bytes.len()) {
+    v
+  } else {
+    u32::MAX
+  };
+  dst.extend_from_slice(&len.to_le_bytes());
+  dst.extend_from_slice(bytes);
+}
+
+fn encode_truncated_locator(
+  origin: TenantId,
+  input: EventInputRef<'_>,
+  commit_ts: u64,
+  occurrence_id: u64,
+  trace_id: u64,
+) -> Vec<u8> {
+  let payload_len = if let Ok(v) = u64::try_from(input.payload.len()) {
+    v
+  } else {
+    u64::MAX
+  };
+  let loc = EventPayloadLocator {
+    magic: EVENT_LOCATOR_MAGIC,
+    version: EVENT_LOCATOR_VER,
+    origin_tenant_id: origin.get(),
+    engine_id: input.engine_id.get(),
+    commit_ts,
+    occurrence_id,
+    trace_id,
+    source_path: input.source_path.to_owned(),
+    event_kind: input.event_kind.to_owned(),
+    payload_len,
+    payload_sha256: sha256(input.payload),
+  };
+  let encoded = icode::encode(&loc);
+  if encoded.len() <= MAX_INLINE_PAYLOAD_BYTE {
+    return encoded;
+  }
+  let compact = EventPayloadLocator {
+    source_path: String::new(),
+    event_kind: String::new(),
+    ..loc
+  };
+  icode::encode(&compact)
+}
+
+// External linkage: `rel/engine/sys` `OutboxEntry.event_id` is `u64` and
+// `spi/proto` `EventEmitSpi::stage_in_txn` is synchronous, so synchronous staging
+// derives a length-prefixed SHA-256 64-bit key without unescaped `\0` delimiters.
 fn event_id_of(
   rule: &TriggerRuleRecord,
   input: EventInputRef<'_>,
@@ -341,31 +353,45 @@ fn event_id_of(
   occurrence_id: u64,
   ctx: TriggerCtx,
 ) -> u64 {
-  let mut buf = Vec::with_capacity(40 + input.source_path.len() + input.event_kind.len());
-  buf.extend_from_slice(&rule.rule_id.to_be_bytes());
-  buf.extend_from_slice(&commit_ts.to_be_bytes());
-  buf.extend_from_slice(&occurrence_id.to_be_bytes());
-  buf.extend_from_slice(&ctx.trace_id.to_be_bytes());
+  let mut buf = Vec::with_capacity(
+    EVENT_ID_DOMAIN.len() + 41 + input.source_path.len() + input.event_kind.len(),
+  );
+  buf.extend_from_slice(EVENT_ID_DOMAIN);
+  buf.extend_from_slice(&rule.rule_id.to_le_bytes());
+  buf.extend_from_slice(&commit_ts.to_le_bytes());
+  buf.extend_from_slice(&occurrence_id.to_le_bytes());
+  buf.extend_from_slice(&ctx.trace_id.to_le_bytes());
   buf.push(ctx.hop_depth);
-  buf.extend_from_slice(input.source_path.as_bytes());
-  buf.push(0);
-  buf.extend_from_slice(input.event_kind.as_bytes());
-  ihash::hash64(&buf).max(1)
+  push_framed_bytes(&mut buf, input.source_path.as_bytes());
+  push_framed_bytes(&mut buf, input.event_kind.as_bytes());
+  let digest = sha256(&buf);
+  u64::from_be_bytes([
+    digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+  ])
+  .max(1)
 }
 
 fn stage_loop_error<T: EventTxnSink>(
   sink: &mut T,
   origin: TenantId,
   rule: &TriggerRuleRecord,
+  occurrence_id: u64,
   ctx: &TriggerCtx,
 ) -> ProtoResult<()> {
   let occurred_ms = now_ms();
-  let mut hash_buf = Vec::with_capacity(25);
-  hash_buf.extend_from_slice(&rule.rule_id.to_be_bytes());
-  hash_buf.extend_from_slice(&ctx.trace_id.to_be_bytes());
+  let mut hash_buf = Vec::with_capacity(LOOP_ERROR_ID_DOMAIN.len() + 41);
+  hash_buf.extend_from_slice(LOOP_ERROR_ID_DOMAIN);
+  hash_buf.extend_from_slice(&origin.get().to_le_bytes());
+  hash_buf.extend_from_slice(&rule.rule_id.to_le_bytes());
+  hash_buf.extend_from_slice(&occurrence_id.to_le_bytes());
+  hash_buf.extend_from_slice(&ctx.trace_id.to_le_bytes());
   hash_buf.push(ctx.hop_depth);
-  hash_buf.extend_from_slice(&occurred_ms.to_be_bytes());
-  let error_id = ihash::hash64(&hash_buf).max(1);
+  hash_buf.extend_from_slice(&occurred_ms.to_le_bytes());
+  let digest = sha256(&hash_buf);
+  let error_id = u64::from_be_bytes([
+    digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+  ])
+  .max(1);
   let rec = TriggerErrorRecord {
     error_id,
     tenant_id: origin.get(),

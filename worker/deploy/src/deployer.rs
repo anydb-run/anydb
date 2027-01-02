@@ -13,8 +13,8 @@ use crate::{
   codec::{decode_chunk, encode_chunk},
   cron_map::reconcile_worker_crons,
   manifest::{
-    BundleManifest, DEFAULT_COMPAT_DATE, DeployErr, DeployResult, JOB_MAGIC_VER, POINTER_MAGIC_VER,
-    chunk_crc32, decode_etag, decode_frame, encode_etag, encode_frame,
+    BundleChunk, BundleManifest, DEFAULT_COMPAT_DATE, DeployErr, DeployResult, JOB_MAGIC_VER,
+    POINTER_MAGIC_VER, chunk_crc32, decode_etag, decode_frame, encode_etag, encode_frame,
   },
 };
 
@@ -187,16 +187,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
         None,
       )
       .await?;
-    self.reconcile_crons(&manifest, now_sec).await?;
-
-    // If a concurrent deploy advanced the pointer, converge crons to the current version.
-    if let Some(current) = self
-      .load_current(manifest.tenant_id, &manifest.name)
-      .await?
-      && current.etag != manifest.etag
-    {
-      self.reconcile_crons(&current, now_sec).await?;
-    }
+    self.converge_crons(&manifest, now_sec).await?;
 
     match self.obj.delete(&job_key, DeleteCond::any()).await {
       Ok(_) | Err(ObjErr::NotFound) => {}
@@ -302,7 +293,7 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     };
 
     if let Some(ref cur) = current {
-      self.reconcile_crons(cur, now_sec).await?;
+      self.converge_crons(cur, now_sec).await?;
     }
 
     // Delete pending job markers only after pointer swap and cron convergence succeed.
@@ -366,21 +357,36 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
       .find(|chunk| chunk.path == rel_path)
       .ok_or_else(|| DeployErr::ChunkMismatch(format!("missing chunk `{rel_path}`").into()))?;
     let etag_s = encode_etag(etag);
-    let raw_key = parse_key(&format!("worker/{tenant_id}/{name}/@{etag_s}/{rel_path}"))?;
+    self
+      .load_chunk_with_manifest(tenant_id, name, &etag_s, chunk)
+      .await
+  }
+
+  async fn load_chunk_with_manifest(
+    &self,
+    tenant_id: u64,
+    name: &str,
+    etag_s: &str,
+    chunk: &BundleChunk,
+  ) -> DeployResult<Vec<u8>> {
+    let raw_key = parse_key(&format!(
+      "worker/{tenant_id}/{name}/@{etag_s}/{}",
+      chunk.path
+    ))?;
     let stored = self
       .obj
       .get(&raw_key)
       .await
       .map_err(|e| DeployErr::Obj(e.to_string().into()))?;
-    let data = decode_chunk(&stored.data, chunk.encoding)?;
+    let data = decode_chunk(&stored.data, chunk.encoding, chunk.size)?;
     if data.len() as u64 != chunk.size {
       return Err(DeployErr::ChunkMismatch(
-        format!("decoded size mismatch for chunk `{rel_path}`").into(),
+        format!("decoded size mismatch for chunk `{}`", chunk.path).into(),
       ));
     }
     if chunk_crc32(&data) != chunk.crc32 {
       return Err(DeployErr::ChunkMismatch(
-        format!("digest mismatch for chunk `{rel_path}`").into(),
+        format!("digest mismatch for chunk `{}`", chunk.path).into(),
       ));
     }
     Ok(data)
@@ -516,6 +522,21 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     reconcile_worker_crons(&self.obj, &self.cron, manifest, now_sec).await
   }
 
+  async fn converge_crons(&self, initial: &BundleManifest, now_sec: i64) -> DeployResult<()> {
+    let mut target = initial.clone();
+    for _ in 0..8 {
+      self.reconcile_crons(&target, now_sec).await?;
+      let Some(current) = self.load_current(initial.tenant_id, &initial.name).await? else {
+        return Ok(());
+      };
+      if current.etag == target.etag {
+        return Ok(());
+      }
+      target = current;
+    }
+    self.reconcile_crons(&target, now_sec).await
+  }
+
   /// Loads one bundle alongside its declared `secret_key_li` metadata (`SO1_05`).
   pub async fn load_bundle_with_secret_keys(
     &self,
@@ -532,10 +553,11 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
       .load_manifest_version(path.tenant_id.get(), &path.module, &etag)
       .await
       .map_err(deploy_to_worker)?;
+    let etag_s = manifest.etag_str();
     let mut chunk_li = Vec::with_capacity(manifest.chunk_li.len());
     for chunk in &manifest.chunk_li {
       let data = self
-        .load_chunk(path.tenant_id.get(), &path.module, &etag, &chunk.path)
+        .load_chunk_with_manifest(path.tenant_id.get(), &path.module, &etag_s, chunk)
         .await
         .map_err(deploy_to_worker)?;
       chunk_li.push(WorkerChunk {

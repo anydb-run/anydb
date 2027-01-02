@@ -7,10 +7,10 @@ use eliasfano::EliasFano;
 use ptr_mph::{Error as PtrMphError, PtrMph};
 
 use super::format::{
-  INDEX_V2_HDR_LEN, NEEDLE_HDR_V2_LEN, NeedleAlgFlags, NeedleSpanV2, PACK_FLAG_COMPRESSED_NEEDLES,
-  PACK_FLAG_CONTENT_DIGEST, PACK_FLAG_ENCRYPTED_NEEDLES, PACK_FLAG_HAS_ENVELOPE,
-  PACK_INCOMPAT_NEEDLE_ALG, PackTrailerV2, TRAILER_V2_LEN, VERSION_V2, encode_needle_header_v2,
-  padded_needle_len_v2,
+  INDEX_V2_HDR_LEN, MAX_DIGEST_ALG, NEEDLE_HDR_V2_LEN, NeedleAlgFlags, NeedleSpanV2,
+  PACK_FLAG_COMPRESSED_NEEDLES, PACK_FLAG_CONTENT_DIGEST, PACK_FLAG_ENCRYPTED_NEEDLES,
+  PACK_FLAG_HAS_ENVELOPE, PACK_INCOMPAT_ENVELOPE_REQUIRED, PACK_INCOMPAT_NEEDLE_ALG, PackTrailerV2,
+  TRAILER_V2_LEN, VERSION_V2, encode_needle_header_v2, padded_needle_len_v2,
 };
 use crate::{
   error::Error,
@@ -81,6 +81,9 @@ impl PackBuilderV2 {
     stored_payload: &[u8],
     alg_flags: NeedleAlgFlags,
   ) -> Result<NeedleSpanV2, Error> {
+    if !alg_flags.is_consistent() {
+      return Err(Error::InvalidFormat);
+    }
     let (hdr, stored_len) = encode_needle_header_v2(blob_id, raw_len, stored_payload, alg_flags)?;
     let (padded_len, pad_len) = padded_needle_len_v2(stored_len, self.align_shift)?;
     let record_len = u32::try_from(NEEDLE_HDR_V2_LEN)
@@ -115,6 +118,20 @@ impl PackBuilderV2 {
   pub fn finish(self, opts: PackV2Opts<'_>) -> Result<Vec<u8>, Error> {
     if self.entries.is_empty() {
       return Err(Error::EmptyPack);
+    }
+    if opts.digest_alg > MAX_DIGEST_ALG {
+      return Err(Error::InvalidFormat);
+    }
+    if opts.digest_alg == 0
+      && ((opts.flags & PACK_FLAG_CONTENT_DIGEST) != 0 || opts.content_digest != [0_u8; 16])
+    {
+      return Err(Error::InvalidFormat);
+    }
+    if ((opts.flags & PACK_FLAG_HAS_ENVELOPE) != 0
+      || (opts.incompat_flags & PACK_INCOMPAT_ENVELOPE_REQUIRED) != 0)
+      && opts.envelope_tail.is_empty()
+    {
+      return Err(Error::InvalidFormat);
     }
     let entry_n = u32::try_from(self.entries.len()).map_err(|_| Error::LimitExceeded)?;
     let envelope_len = u32::try_from(opts.envelope_tail.len()).map_err(|_| Error::LimitExceeded)?;
@@ -240,6 +257,12 @@ impl PackBuilderV2 {
     out.extend_from_slice(opts.envelope_tail);
 
     let mut flags = opts.flags;
+    if (flags & PACK_FLAG_COMPRESSED_NEEDLES) != 0 && !any_comp {
+      return Err(Error::InvalidFormat);
+    }
+    if (flags & PACK_FLAG_ENCRYPTED_NEEDLES) != 0 && !any_enc {
+      return Err(Error::InvalidFormat);
+    }
     if envelope_len > 0 {
       flags |= PACK_FLAG_HAS_ENVELOPE;
     }

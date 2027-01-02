@@ -264,12 +264,16 @@ pub fn decode_usage_meta_delta_row(kv_key: &[u8], raw: &[u8]) -> Result<UsageMet
 
 /// Decodes a `UsageRollupRow` (`12`) from KV row bytes bound to `kv_key`.
 pub fn decode_usage_rollup_row(kv_key: &[u8], raw: &[u8]) -> Result<UsageRollupRow> {
-  decode_rel_row(kv_key, raw)
+  let row: UsageRollupRow = decode_rel_row(kv_key, raw)?;
+  UsageSubjectKind::from_u8(row.subject_kind).ok_or(Error::CorruptValue)?;
+  Ok(row)
 }
 
 /// Decodes a `UsagePubRow` (`13`) from KV row bytes bound to `kv_key`.
 pub fn decode_usage_pub_row(kv_key: &[u8], raw: &[u8]) -> Result<UsagePubRow> {
-  decode_rel_row(kv_key, raw)
+  let row: UsagePubRow = decode_rel_row(kv_key, raw)?;
+  UsageSubjectKind::from_u8(row.subject_kind).ok_or(Error::CorruptValue)?;
+  Ok(row)
 }
 
 /// Encodes a `UsageDeltaRow` (`6`) into KV row bytes.

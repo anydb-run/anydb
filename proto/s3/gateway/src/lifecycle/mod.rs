@@ -657,6 +657,8 @@ impl<
               },
               Some(KeyVersion::new(commit.commit_ts)),
               delta,
+              now_ms(),
+              true,
             );
           }
           return Ok(true);

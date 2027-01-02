@@ -2,11 +2,11 @@
 
 use anydb_spi_tenant::TenantErr;
 mod control;
+mod filter;
 mod stage;
 
 use anydb_rel_sys::{
-  TenantRow, TenantRowKey, TriggerRuleRecord, TriggerRuleRecordKey, normalize_tls_host,
-  validate_trigger_rule_row,
+  TenantRow, TenantRowKey, TriggerRuleRecord, TriggerRuleRecordKey, validate_trigger_rule_row,
 };
 use anydb_spi_kv::{KeyRange, KvBatch, KvErr, KvStore};
 use anydb_spi_rel::{
@@ -17,6 +17,7 @@ use anydb_spi_tenant::{AuthSession, DEFAULT_MAX_DEPTH, EventScope, HARD_MAX_DEPT
 use anydb_spi_type::{ColId, EngineId, EngineMask, RowScratch, TenantId, normalize_fn_module_path};
 use anydb_store::KvRelTxn;
 pub use control::{CertEventKind, CertEventPayload};
+pub use filter::SourceFilter;
 pub use stage::encode_outbox_row;
 pub(crate) use stage::stage_tenant_created_in_txn;
 
@@ -669,26 +670,9 @@ pub(super) async fn write_rule_gate_in_txn<S: KvStore + Clone>(
 }
 
 pub(super) fn normalize_rule_source_pattern(owner: TenantId, raw: &str) -> Result<String> {
-  let (path_part, kind_part) = match raw.split_once('#') {
-    Some((path, kind)) => (path, Some(kind)),
-    None => (raw, None),
-  };
-  let Some(domain_raw) = path_part.strip_prefix("sys/cert/") else {
-    return Ok(raw.to_owned());
-  };
-  if owner == TenantId::ROOT && domain_raw == "*" {
-    return Ok(raw.to_owned());
-  }
-  if domain_raw.contains('/') {
-    return Err(Error::InvalidRow("invalid sys/cert source_pattern"));
-  }
-  let Some(domain_norm) = normalize_tls_host(domain_raw) else {
-    return Err(Error::InvalidRow("invalid sys/cert domain"));
-  };
-  match kind_part {
-    Some(kind) => Ok(format!("sys/cert/{domain_norm}#{kind}")),
-    None => Ok(format!("sys/cert/{domain_norm}")),
-  }
+  // External linkage: `rel/engine/sys/src/validate.rs:194` short-circuits `s3k/` checks;
+  // `SourceFilter::parse_for_owner` enforces strict bucket/hex/kind validation in `tenant/core`.
+  SourceFilter::parse_for_owner(owner, raw).map(|filter| filter.to_canonical_string())
 }
 
 pub(super) async fn commit_rule_txn<S: KvStore + Clone>(txn: KvRelTxn<S>) -> Result<()> {

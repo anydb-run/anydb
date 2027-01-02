@@ -583,13 +583,19 @@ fn chunk_codec_policy_reentrancy_and_threshold_fallback_roundtrip() {
   let (mild_stored, mild_enc) = encode_chunk(&mild_text, ChunkKind::Text).unwrap();
   assert_eq!(mild_enc, ChunkEncoding::Identity);
   assert_eq!(mild_stored, mild_text);
-  assert_eq!(decode_chunk(&mild_stored, mild_enc).unwrap(), mild_text);
+  assert_eq!(
+    decode_chunk(&mild_stored, mild_enc, mild_text.len() as u64).unwrap(),
+    mild_text
+  );
 
   let repetitive = b"export const handler = () => new Response('ok');\n".repeat(48);
   let (lz4_stored, lz4_enc) = encode_chunk(&repetitive, ChunkKind::Esm).unwrap();
   assert_eq!(lz4_enc, ChunkEncoding::Lz4);
   assert!(lz4_stored.len().saturating_mul(10) <= repetitive.len().saturating_mul(9));
-  assert_eq!(decode_chunk(&lz4_stored, lz4_enc).unwrap(), repetitive);
+  assert_eq!(
+    decode_chunk(&lz4_stored, lz4_enc, repetitive.len() as u64).unwrap(),
+    repetitive
+  );
 
   // Re-entering the shared TLS codec rejects compressed encode/decode with CodecBusy,
   // while Identity/binary chunks never touch TLS.
@@ -597,13 +603,16 @@ fn chunk_codec_policy_reentrancy_and_threshold_fallback_roundtrip() {
     let busy_enc = encode_chunk(&repetitive, ChunkKind::Esm);
     assert!(matches!(busy_enc, Err(DeployErr::Codec(ref msg)) if msg.contains("busy")));
 
-    let busy_dec = decode_chunk(&lz4_stored, ChunkEncoding::Lz4);
+    let busy_dec = decode_chunk(&lz4_stored, ChunkEncoding::Lz4, repetitive.len() as u64);
     assert!(matches!(busy_dec, Err(DeployErr::Codec(ref msg)) if msg.contains("busy")));
 
     let (bin_stored, bin_enc) = encode_chunk(&repetitive, ChunkKind::Data).unwrap();
     assert_eq!(bin_enc, ChunkEncoding::Identity);
     assert_eq!(bin_stored, repetitive);
-    assert_eq!(decode_chunk(&bin_stored, bin_enc).unwrap(), repetitive);
+    assert_eq!(
+      decode_chunk(&bin_stored, bin_enc, repetitive.len() as u64).unwrap(),
+      repetitive
+    );
     Ok(())
   })
   .unwrap();
@@ -614,13 +623,16 @@ fn chunk_codec_policy_reentrancy_and_threshold_fallback_roundtrip() {
     input[0] = b'a' + round;
     let (stored, enc) = encode_chunk(&input, ChunkKind::Esm).unwrap();
     assert_eq!(enc, ChunkEncoding::Lz4);
-    assert_eq!(decode_chunk(&stored, enc).unwrap(), input);
+    assert_eq!(
+      decode_chunk(&stored, enc, input.len() as u64).unwrap(),
+      input
+    );
 
     let mut bad = stored;
     let mid = bad.len() / 2;
     bad[mid] ^= 0xff;
     assert!(matches!(
-      decode_chunk(&bad, ChunkEncoding::Lz4),
+      decode_chunk(&bad, ChunkEncoding::Lz4, input.len() as u64),
       Err(DeployErr::Codec(_))
     ));
   }

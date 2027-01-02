@@ -39,7 +39,7 @@ pub fn open_sse_c_stored(
   multipart_parts: u32,
   raw: &[u8],
 ) -> S3Result<Vec<u8>> {
-  let aad = ssec_object_aad(bucket_id, obj_key);
+  let aad = ssec_object_aad(bucket_id, obj_key)?;
   open_chunked_stored_checked(
     &ChunkedOpenReq {
       key,

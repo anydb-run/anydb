@@ -30,6 +30,11 @@ use crate::{
 pub(crate) const SSEC_CHUNK_BYTE: usize = DEFAULT_CHUNK_PLAIN_LEN as usize;
 
 const SSE_KEY_VER: u32 = 1;
+const S3_AAD_DOMAIN_SSEC_OBJ: u8 = 0x01;
+const S3_AAD_DOMAIN_ENV_OBJ: u8 = 0x02;
+const S3_AAD_DOMAIN_ENV_MP: u8 = 0x03;
+const S3_AAD_DOMAIN_SSE_OBJ: u8 = 0x04;
+const S3_AAD_DOMAIN_SSE_PART: u8 = 0x05;
 
 /// Maps `chunk_aead::Error` into an S3 protocol error, failing closed on auth/integrity mismatches.
 pub(crate) fn map_chunk_err(err: ChunkAeadError) -> S3Error {
@@ -53,18 +58,54 @@ pub(crate) fn map_chunk_err(err: ChunkAeadError) -> S3Error {
   }
 }
 
-/// Builds authenticated AAD for an SSE-C single-object payload.
-#[must_use]
-pub fn ssec_object_aad(bucket_id: u64, key: &str) -> Vec<u8> {
-  let mut aad = Vec::with_capacity(9 + key.len());
-  aad.extend_from_slice(&bucket_id.to_be_bytes());
-  aad.push(0);
-  aad.extend_from_slice(key.as_bytes());
-  aad
+fn push_len_prefixed(dst: &mut Vec<u8>, bytes: &[u8], field: &str) -> S3Result<()> {
+  let len = checked_aad_len(bytes.len(), field)?;
+  dst.extend_from_slice(&len.to_le_bytes());
+  dst.extend_from_slice(bytes);
+  Ok(())
 }
 
-/// Builds authenticated AAD for a multipart part (`SSE-C`, `SSE-S3`, or `SSE-KMS`).
-#[must_use]
+fn encode_s3_aad_v2(
+  tenant_id: u64,
+  kek_id: u32,
+  bucket_id: u64,
+  incarnation: u64,
+  ver_seq_or_upload_id: u64,
+  domain: u8,
+  sse_alg: SseAlg,
+  key_bytes: &[u8],
+) -> S3Result<Vec<u8>> {
+  EnvelopeAadV2 {
+    cluster_id: [0_u8; 16],
+    tenant_id,
+    bucket_or_table_id: bucket_id,
+    incarnation,
+    ver_seq_or_upload_id,
+    alg_flags: (u16::from(domain) << 8) | u16::from(sse_alg.tag()),
+    key_bytes,
+    kek_id,
+  }
+  .encode()
+  .map_err(map_chunk_err)
+}
+
+/// Builds canonical `AADv2` for an SSE-C single-object payload.
+pub fn ssec_object_aad(bucket_id: u64, key: &str) -> S3Result<Vec<u8>> {
+  let mut key_bytes = Vec::with_capacity(4 + key.len());
+  push_len_prefixed(&mut key_bytes, key.as_bytes(), "object key")?;
+  encode_s3_aad_v2(
+    0,
+    0,
+    bucket_id,
+    0,
+    0,
+    S3_AAD_DOMAIN_SSEC_OBJ,
+    SseAlg::None,
+    &key_bytes,
+  )
+}
+
+/// Builds canonical `AADv2` for a multipart part (`SSE-C`, `SSE-S3`, or `SSE-KMS`).
 pub fn sse_part_aad(
   bucket_id: u64,
   key: &str,
@@ -72,19 +113,21 @@ pub fn sse_part_aad(
   kms_key_id: &str,
   upload_id: &str,
   part_number: u32,
-) -> Vec<u8> {
-  let mut aad = Vec::with_capacity(23 + key.len() + kms_key_id.len() + upload_id.len());
-  aad.extend_from_slice(&bucket_id.to_be_bytes());
-  aad.push(1);
-  aad.push(sse_alg.tag());
-  aad.extend_from_slice(&(key.len() as u32).to_be_bytes());
-  aad.extend_from_slice(key.as_bytes());
-  aad.extend_from_slice(&(kms_key_id.len() as u32).to_be_bytes());
-  aad.extend_from_slice(kms_key_id.as_bytes());
-  aad.extend_from_slice(upload_id.as_bytes());
-  aad.push(0);
-  aad.extend_from_slice(&part_number.to_be_bytes());
-  aad
+) -> S3Result<Vec<u8>> {
+  let mut key_bytes = Vec::with_capacity(12 + key.len() + kms_key_id.len() + upload_id.len());
+  push_len_prefixed(&mut key_bytes, key.as_bytes(), "object key")?;
+  push_len_prefixed(&mut key_bytes, kms_key_id.as_bytes(), "KMS key id")?;
+  push_len_prefixed(&mut key_bytes, upload_id.as_bytes(), "upload id")?;
+  encode_s3_aad_v2(
+    0,
+    0,
+    bucket_id,
+    u64::from(part_number),
+    0,
+    S3_AAD_DOMAIN_SSE_PART,
+    sse_alg,
+    &key_bytes,
+  )
 }
 
 /// Version- and context-scoped binding for `SSE-S3` / `SSE-KMS` DEK envelopes.
@@ -108,22 +151,26 @@ pub enum SseEnvScope<'a> {
   },
 }
 
-/// Builds authenticated AAD for single-part `SSE-S3` / `SSE-KMS` chunked payloads.
-#[must_use]
+/// Builds canonical `AADv2` for single-part `SSE-S3` / `SSE-KMS` chunked payloads.
 pub(crate) fn sse_object_aad(
   bucket_id: u64,
   key: &str,
   sse_alg: SseAlg,
   kms_key_id: &str,
-) -> Vec<u8> {
-  let mut aad = Vec::with_capacity(14 + key.len() + kms_key_id.len());
-  aad.extend_from_slice(&bucket_id.to_be_bytes());
-  aad.push(2);
-  aad.push(sse_alg.tag());
-  aad.extend_from_slice(&(key.len() as u32).to_be_bytes());
-  aad.extend_from_slice(key.as_bytes());
-  aad.extend_from_slice(kms_key_id.as_bytes());
-  aad
+) -> S3Result<Vec<u8>> {
+  let mut key_bytes = Vec::with_capacity(8 + key.len() + kms_key_id.len());
+  push_len_prefixed(&mut key_bytes, key.as_bytes(), "object key")?;
+  push_len_prefixed(&mut key_bytes, kms_key_id.as_bytes(), "KMS key id")?;
+  encode_s3_aad_v2(
+    0,
+    0,
+    bucket_id,
+    0,
+    0,
+    S3_AAD_DOMAIN_SSE_OBJ,
+    sse_alg,
+    &key_bytes,
+  )
 }
 
 fn checked_aad_len(len: usize, field: &str) -> S3Result<u32> {
@@ -148,28 +195,24 @@ fn sse_envelope_aad_v2(
       key,
       hlc_ms,
       ver_seq,
-    } => (2_u8, hlc_ms, ver_seq, key),
-    SseEnvScope::MultipartUpload { key, upload_id } => (3_u8, 0_u64, upload_id, key),
+    } => (S3_AAD_DOMAIN_ENV_OBJ, hlc_ms, ver_seq, key),
+    SseEnvScope::MultipartUpload { key, upload_id } => {
+      (S3_AAD_DOMAIN_ENV_MP, 0_u64, upload_id, key)
+    }
   };
-  let kms_len = checked_aad_len(kms_key_id.len(), "KMS key id")?;
-  let key_len = checked_aad_len(key.len(), "object key")?;
   let mut key_bytes = Vec::with_capacity(8 + key.len() + kms_key_id.len());
-  key_bytes.extend_from_slice(&key_len.to_le_bytes());
-  key_bytes.extend_from_slice(key.as_bytes());
-  key_bytes.extend_from_slice(&kms_len.to_le_bytes());
-  key_bytes.extend_from_slice(kms_key_id.as_bytes());
-  EnvelopeAadV2 {
-    cluster_id: [0_u8; 16],
+  push_len_prefixed(&mut key_bytes, key.as_bytes(), "object key")?;
+  push_len_prefixed(&mut key_bytes, kms_key_id.as_bytes(), "KMS key id")?;
+  encode_s3_aad_v2(
     tenant_id,
-    bucket_or_table_id: bucket_id,
+    kek_id,
+    bucket_id,
     incarnation,
     ver_seq_or_upload_id,
-    alg_flags: (u16::from(domain) << 8) | u16::from(alg.tag()),
-    key_bytes: &key_bytes,
-    kek_id,
-  }
-  .encode()
-  .map_err(map_chunk_err)
+    domain,
+    alg,
+    &key_bytes,
+  )
 }
 
 fn validate_nonzero_kek(kek_id: u32) -> S3Result<()> {

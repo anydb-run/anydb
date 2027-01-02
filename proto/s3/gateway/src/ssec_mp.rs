@@ -187,7 +187,7 @@ pub(crate) fn open_ssec_mp_inline(req: &ChunkedOpenReq<'_>, raw: &[u8]) -> S3Res
       req.kms_key_id,
       upload_id,
       entry.part_num,
-    );
+    )?;
     open_chunked_all(req.key, &part_aad, part_slice, &mut plain).map_err(map_chunk_err)?;
   }
   Ok(plain)
@@ -701,7 +701,7 @@ fn advance_mp_segment_or_trailer(
       req.kms_key_id,
       req.stream_tag,
       part_num,
-    );
+    )?;
     let mut co = ChunkCoalescer::new(ChunkCfg::default(), Some((req.key, &part_aad)), seg_len)
       .map_err(map_chunk_err)?;
     co.push_owned_chunk(seg_plain).map_err(map_chunk_err)?;

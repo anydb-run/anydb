@@ -59,8 +59,8 @@ pub mod xml_version;
 pub use anydb_spi_obj::is_valid_s3_bucket_name;
 pub use auth::{
   CAP_S3_ADMIN, CAP_S3_ALL, CAP_S3_DELETE, CAP_S3_READ, CAP_S3_WRITE, S3AccessKeyId,
-  decode_s3_access_key, encode_s3_access_key, encode_s3_access_key_u64, parse_s3_target,
-  percent_decode, provision_s3_credential,
+  decode_s3_access_key, encode_s3_access_key_u64, parse_s3_target, percent_decode,
+  provision_s3_credential,
 };
 pub use aws_sigv4::uri_encode;
 #[doc(hidden)]

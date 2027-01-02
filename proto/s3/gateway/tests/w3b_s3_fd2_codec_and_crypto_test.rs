@@ -28,7 +28,8 @@ use anydb_s3_gateway::{
   bind_s3_gateway,
   checksum::{
     CENV_V2_PREFIX_LEN, CenvV2Header, KWP_WRAPPED_DEK_LEN, SseEnvScope, SseKeyProvider,
-    SseTargetScope, aes_kwp_unwrap, aes_kwp_wrap,
+    SseTargetScope, aes_kwp_unwrap, aes_kwp_wrap, open_sse_c_stored, seal_sse_c_chunked,
+    sse_part_aad, ssec_object_aad,
   },
   meta::{DEFAULT_BUCKET_NS, ObjectExtraMeta, SseAlg, SseMeta, parse_version_id},
 };
@@ -324,6 +325,34 @@ async fn fd2_22_23_43_anti_enumeration_sts3_versioning_and_binary_events()
   Ok(())
 }
 
+#[test]
+fn fd2_02_aad_v2_domain_separation_and_null_injection_safe() -> Result<(), Box<dyn Error>> {
+  let obj_aad = ssec_object_aad(42, "dir/file\0part")?;
+  assert!(obj_aad.starts_with(b"anydb/aead/v2\x02"));
+
+  // Null-byte and length-boundary shift across (key, kms_key_id, upload_id) must never collide.
+  let part_a = sse_part_aad(42, "k", SseAlg::AwsKms, "kms", "up\01", 1)?;
+  let part_b = sse_part_aad(42, "k\0kms", SseAlg::AwsKms, "", "up\01", 1)?;
+  let part_c = sse_part_aad(42, "k", SseAlg::AwsKms, "kms\0up", "1", 1)?;
+  let part_d = sse_part_aad(42, "k", SseAlg::AwsKms, "kms", "up\01", 2)?;
+  assert!(part_a.starts_with(b"anydb/aead/v2\x02"));
+  assert_ne!(part_a, part_b);
+  assert_ne!(part_a, part_c);
+  assert_ne!(part_a, part_d);
+  assert_ne!(obj_aad, part_a);
+
+  let ssec_key = [0x3c_u8; 32];
+  let plain = b"fd2-02-ssec-aad-v2-payload";
+  let sealed = seal_sse_c_chunked(&ssec_key, &ssec_object_aad(42, "dir/file\0part")?, plain)?;
+  assert_eq!(
+    open_sse_c_stored(&ssec_key, 42, "dir/file\0part", 0, &sealed)?,
+    plain
+  );
+  assert!(open_sse_c_stored(&ssec_key, 43, "dir/file\0part", 0, &sealed).is_err());
+  assert!(open_sse_c_stored(&ssec_key, 42, "dir/file", 0, &sealed).is_err());
+  Ok(())
+}
+
 #[hio::test]
 async fn fd2_44_cenv2_aad_isolation_and_tenant_kek_rotation() -> Result<(), Box<dyn Error>> {
   let kv = MemKvStore::new();
@@ -520,5 +549,33 @@ async fn fd2_44_cenv2_aad_isolation_and_tenant_kek_rotation() -> Result<(), Box<
 
   stop.trigger();
   srv.await.expect("join srv");
+  Ok(())
+}
+
+#[test]
+fn fd2_02_aad_v2_domain_separation_and_null_injection_safe() -> Result<(), Box<dyn Error>> {
+  let obj_aad = ssec_object_aad(42, "dir/file\0part")?;
+  assert!(obj_aad.starts_with(b"anydb/aead/v2\x02"));
+
+  // Null-byte and length-boundary shift across (key, kms_key_id, upload_id) must never collide.
+  let part_a = sse_part_aad(42, "k", SseAlg::AwsKms, "kms", "up\01", 1)?;
+  let part_b = sse_part_aad(42, "k\0kms", SseAlg::AwsKms, "", "up\01", 1)?;
+  let part_c = sse_part_aad(42, "k", SseAlg::AwsKms, "kms\0up", "1", 1)?;
+  let part_d = sse_part_aad(42, "k", SseAlg::AwsKms, "kms", "up\01", 2)?;
+  assert!(part_a.starts_with(b"anydb/aead/v2\x02"));
+  assert_ne!(part_a, part_b);
+  assert_ne!(part_a, part_c);
+  assert_ne!(part_a, part_d);
+  assert_ne!(obj_aad, part_a);
+
+  let ssec_key = [0x3c_u8; 32];
+  let plain = b"fd2-02-ssec-aad-v2-payload";
+  let sealed = seal_sse_c_chunked(&ssec_key, &ssec_object_aad(42, "dir/file\0part")?, plain)?;
+  assert_eq!(
+    open_sse_c_stored(&ssec_key, 42, "dir/file\0part", 0, &sealed)?,
+    plain
+  );
+  assert!(open_sse_c_stored(&ssec_key, 43, "dir/file\0part", 0, &sealed).is_err());
+  assert!(open_sse_c_stored(&ssec_key, 42, "dir/file", 0, &sealed).is_err());
   Ok(())
 }

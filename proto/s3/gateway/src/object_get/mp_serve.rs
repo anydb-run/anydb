@@ -202,7 +202,7 @@ impl<
           &kms_key_id,
           &upload_id,
           span.part_num,
-        );
+        )?;
         let req = SsecMpRangeReq {
           obj_key: &obj_key,
           ssec_key: &ssec_key,
@@ -232,14 +232,21 @@ impl<
         let span = &matching[idx];
         let p_start = start.saturating_sub(span.plain_off);
         let p_end = end.saturating_sub(span.plain_off).min(span.plain_len - 1);
-        let part_aad = sse_part_aad(
+        let part_aad = match sse_part_aad(
           bucket_id,
           &key,
           sse_alg,
           &kms_key_id,
           &upload_id,
           span.part_num,
-        );
+        ) {
+          Ok(aad) => aad,
+          Err(err) => {
+            log::error!("s3 SSE-C multipart AAD build failed: {}", err.message());
+            tx.abort();
+            break;
+          }
+        };
         let req = SsecMpRangeReq {
           obj_key: &obj_key,
           ssec_key: &ssec_key,

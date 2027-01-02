@@ -16,6 +16,9 @@ use crate::{
 /// `BLPK v2` format version nibble (`2`).
 pub const VERSION_V2: u8 = 2;
 
+/// Maximum defined `digest_alg` tag (`0=None, 1=Blake3-128, 2=Md5, 3=Xxh3-128`).
+pub const MAX_DIGEST_ALG: u8 = 3;
+
 /// Fixed 24-byte `BLPK v2` needle header width:
 /// `blob_id(8) | raw_len(4) | stored_len(4) | alg_flags(2) | reserved(2) | crc32c(4)`.
 pub const NEEDLE_HDR_V2_LEN: usize = 24;
@@ -101,6 +104,15 @@ impl NeedleAlgFlags {
   #[must_use]
   pub const fn flags(self) -> u16 {
     self.0 & 0xF000
+  }
+
+  /// Returns `true` when compressed/encrypted flag bits match non-zero algorithm tags.
+  #[inline]
+  #[must_use]
+  pub const fn is_consistent(self) -> bool {
+    let has_comp_flag = (self.0 & NEEDLE_FLAG_COMPRESSED) != 0;
+    let has_enc_flag = (self.0 & NEEDLE_FLAG_ENCRYPTED) != 0;
+    (self.comp_alg() != 0) == has_comp_flag && (self.enc_alg() != 0) == has_enc_flag
   }
 }
 
@@ -205,14 +217,49 @@ impl PackTrailerV2 {
     1_u64 << self.align_shift
   }
 
-  /// Encodes the `BLPK v2` trailer into a canonical 64-byte little-endian array.
-  pub fn encode(&self) -> Result<[u8; TRAILER_V2_LEN], Error> {
+  fn validate_fields(&self) -> Result<(), Error> {
     if !(MIN_ALIGN_SHIFT..=MAX_ALIGN_SHIFT).contains(&self.align_shift) {
       return Err(Error::InvalidAlignment);
     }
     if (self.incompat_flags & !PACK_INCOMPAT_KNOWN_MASK) != 0 {
       return Err(Error::InvalidFormat);
     }
+    if self.digest_alg > MAX_DIGEST_ALG {
+      return Err(Error::InvalidFormat);
+    }
+    if self.digest_alg == 0 {
+      if (self.flags & PACK_FLAG_CONTENT_DIGEST) != 0 || self.content_digest != [0_u8; 16] {
+        return Err(Error::InvalidFormat);
+      }
+    } else if (self.flags & PACK_FLAG_CONTENT_DIGEST) == 0 {
+      return Err(Error::InvalidFormat);
+    }
+    if ((self.flags & PACK_FLAG_HAS_ENVELOPE) == 0) != (self.envelope_len == 0) {
+      return Err(Error::InvalidFormat);
+    }
+    if self.envelope_len == 0 && self.envelope_crc32c != 0 {
+      return Err(Error::InvalidFormat);
+    }
+    if (self.incompat_flags & PACK_INCOMPAT_ENVELOPE_REQUIRED) != 0 && self.envelope_len == 0 {
+      return Err(Error::InvalidFormat);
+    }
+    if (self.flags & (PACK_FLAG_COMPRESSED_NEEDLES | PACK_FLAG_ENCRYPTED_NEEDLES)) != 0
+      && (self.incompat_flags & PACK_INCOMPAT_NEEDLE_ALG) == 0
+    {
+      return Err(Error::InvalidFormat);
+    }
+    if self.entry_n == 0 {
+      return Err(Error::InvalidLayout);
+    }
+    Ok(())
+  }
+
+  /// Encodes the `BLPK v2` trailer into a canonical 64-byte little-endian array.
+  pub fn encode(&self) -> Result<[u8; TRAILER_V2_LEN], Error> {
+    if self.version != VERSION_V2 {
+      return Err(Error::UnsupportedVersion);
+    }
+    self.validate_fields()?;
     let align_code = self.align_shift - MIN_ALIGN_SHIFT;
     let ver_align = (VERSION_V2 << 4) | (align_code & 0x0F);
     let mut raw = RawPackTrailerV2 {
@@ -239,7 +286,7 @@ impl PackTrailerV2 {
     Ok(out)
   }
 
-  /// Strictly validates magic, CRC32C, version `2`, alignment, and known `incompat_flags`.
+  /// Strictly validates magic, CRC32C, version `2`, alignment, digest/envelope invariants, and `incompat_flags`.
   pub fn decode(raw: &[u8]) -> Result<Self, Error> {
     let hdr = RawPackTrailerV2::ref_from_bytes(raw).map_err(|_| Error::Truncated)?;
     if hdr.magic != MAGIC {
@@ -254,42 +301,25 @@ impl PackTrailerV2 {
       return Err(Error::UnsupportedVersion);
     }
     let align_shift = MIN_ALIGN_SHIFT + (hdr.ver_align & 0x0F);
-    if !(MIN_ALIGN_SHIFT..=MAX_ALIGN_SHIFT).contains(&align_shift) {
-      return Err(Error::InvalidAlignment);
-    }
     if hdr.reserved.get() != 0 {
       return Err(Error::InvalidFormat);
     }
-    let incompat_flags = hdr.incompat_flags.get();
-    if (incompat_flags & !PACK_INCOMPAT_KNOWN_MASK) != 0 {
-      return Err(Error::InvalidFormat);
-    }
-    let flags = hdr.flags.get();
-    let envelope_len = hdr.envelope_len.get();
-    if (flags & PACK_FLAG_HAS_ENVELOPE) == 0 && envelope_len != 0 {
-      return Err(Error::InvalidFormat);
-    }
-    if (incompat_flags & PACK_INCOMPAT_ENVELOPE_REQUIRED) != 0 && envelope_len == 0 {
-      return Err(Error::InvalidFormat);
-    }
-    let entry_n = hdr.entry_n.get();
-    if entry_n == 0 {
-      return Err(Error::InvalidLayout);
-    }
-    Ok(Self {
+    let trailer = Self {
       version,
       align_shift,
       digest_alg: hdr.digest_alg,
-      flags,
-      incompat_flags,
+      flags: hdr.flags.get(),
+      incompat_flags: hdr.incompat_flags.get(),
       pack_id: hdr.pack_id.get(),
-      entry_n,
-      envelope_len,
+      entry_n: hdr.entry_n.get(),
+      envelope_len: hdr.envelope_len.get(),
       index_offset: hdr.index_offset.get(),
       index_crc32c: hdr.index_crc32c.get(),
       envelope_crc32c: hdr.envelope_crc32c.get(),
       content_digest: hdr.content_digest,
-    })
+    };
+    trailer.validate_fields()?;
+    Ok(trailer)
   }
 }
 

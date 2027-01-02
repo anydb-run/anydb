@@ -8,7 +8,8 @@ use tier_codec::{
 
 use crate::manifest::{ChunkEncoding, ChunkKind, DeployErr, DeployResult, is_text_chunk};
 
-const MAX_CHUNK_RAW_BYTES: usize = u32::MAX as usize;
+const MAX_CHUNK_RAW_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CHUNK_RAW_BYTES_U64: u64 = 64 * 1024 * 1024;
 const CHUNK_SAVING_BPS: u16 = 1_000;
 // Empty-magic compressed frame overhead: tag(1B) || raw_len_le(4B) || crc_le(4B).
 const CHUNK_FRAME_OVERHEAD: usize = 1 + 4 + 4;
@@ -25,6 +26,15 @@ pub fn encode_chunk(
   data: &[u8],
   kind: impl Into<ChunkKind>,
 ) -> DeployResult<(Vec<u8>, ChunkEncoding)> {
+  if data.len() > MAX_CHUNK_RAW_BYTES {
+    return Err(DeployErr::Codec(
+      format!(
+        "chunk raw length {} exceeds {MAX_CHUNK_RAW_BYTES}",
+        data.len()
+      )
+      .into(),
+    ));
+  }
   if !is_text_chunk(kind) || data.len() < MIN_COMPRESS_INPUT_BYTES {
     return Ok((data.to_vec(), ChunkEncoding::Identity));
   }
@@ -63,11 +73,55 @@ pub fn encode_chunk(
   }
 }
 
-/// Decodes one stored chunk payload according to its explicit single-byte encoding marker.
-pub fn decode_chunk(raw: &[u8], encoding: ChunkEncoding) -> DeployResult<Vec<u8>> {
+/// Decodes one stored chunk payload while enforcing `expected_len <= MAX_CHUNK_RAW_BYTES` before allocating.
+pub fn decode_chunk(
+  raw: &[u8],
+  encoding: ChunkEncoding,
+  expected_len: u64,
+) -> DeployResult<Vec<u8>> {
+  if expected_len > MAX_CHUNK_RAW_BYTES_U64 {
+    return Err(DeployErr::ChunkMismatch(
+      format!("chunk declared size {expected_len} exceeds {MAX_CHUNK_RAW_BYTES}").into(),
+    ));
+  }
+  let expected_usize = usize::try_from(expected_len)
+    .map_err(|_| DeployErr::ChunkMismatch(Box::from("chunk size overflows usize")))?;
   match encoding {
-    ChunkEncoding::Identity => Ok(raw.to_vec()),
-    ChunkEncoding::Lz4 => unpack_crc_frame(&[], raw, MAX_CHUNK_RAW_BYTES, crc32c)
-      .map_err(|err| DeployErr::Codec(format!("lz4 decode failed: {err}").into())),
+    ChunkEncoding::Identity => {
+      if raw.len() != expected_usize {
+        return Err(DeployErr::ChunkMismatch(
+          format!(
+            "identity chunk size mismatch: got {}, expected {expected_len}",
+            raw.len()
+          )
+          .into(),
+        ));
+      }
+      Ok(raw.to_vec())
+    }
+    ChunkEncoding::Lz4 => {
+      if let Some(len_bytes) = raw.get(1..5)
+        && let Ok(arr) = <[u8; 4]>::try_from(len_bytes)
+      {
+        let frame_raw_len = u64::from(u32::from_le_bytes(arr));
+        if frame_raw_len != expected_len {
+          return Err(DeployErr::ChunkMismatch(
+            format!("lz4 header size {frame_raw_len} mismatches expected {expected_len}").into(),
+          ));
+        }
+      }
+      let out = unpack_crc_frame(&[], raw, expected_usize, crc32c)
+        .map_err(|err| DeployErr::Codec(format!("lz4 decode failed: {err}").into()))?;
+      if out.len() != expected_usize {
+        return Err(DeployErr::ChunkMismatch(
+          format!(
+            "decoded lz4 chunk size mismatch: got {}, expected {expected_len}",
+            out.len()
+          )
+          .into(),
+        ));
+      }
+      Ok(out)
+    }
   }
 }

@@ -18,16 +18,18 @@ use anydb_spi_tenant::{
   AuthSession, DEFAULT_MAX_DEPTH, EventInputRef, HARD_MAX_DEPTH, MAX_INLINE_PAYLOAD_BYTE,
   TenantErr, TriggerCtx,
 };
-use anydb_spi_type::{ColId, Datum, EngineId, IndexId, TenantId, normalize_fn_module_path};
+use anydb_spi_type::{
+  ColId, Datum, EngineId, EngineMask, IndexId, TenantId, normalize_fn_module_path,
+};
 
 use super::{
-  RULE_SCOPE_SELF, RULE_SCOPE_SUBTREE, commit_rule_txn, compute_rule_flags,
+  RULE_SCOPE_SELF, RULE_SCOPE_SUBTREE, SourceFilter, commit_rule_txn, compute_rule_flags,
   normalize_rule_source_pattern, rule_sets_subtree_sys, scan_rules_in_txn, sys_engine_bit,
   write_rule_gate_in_txn,
 };
 use crate::{
   error::{Error, Result},
-  key::insert_only,
+  key::{AllocCategory, insert_only},
   model::ERR_LOOP_DEPTH_EXCEEDED,
   plane::{TenantPlane, now_ms, push_unique_fence},
 };
@@ -395,15 +397,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let origin = TenantId::new(norm.tenant_id).ok_or(Error::InvalidRow("zero tenant_id"))?;
     self.prepare_tenant(origin).await?;
     let occurred_ms = self.current_ms().max(1);
-    let kind_name = norm.event_kind.as_str();
-    let mut key_buf = Vec::with_capacity(25 + norm.domain.len() + kind_name.len());
-    key_buf.extend_from_slice(&norm.tenant_id.to_be_bytes());
-    key_buf.extend_from_slice(norm.domain.as_bytes());
-    key_buf.push(0);
-    key_buf.extend_from_slice(&norm.cert_version.to_be_bytes());
-    key_buf.extend_from_slice(&occurred_ms.to_be_bytes());
-    key_buf.extend_from_slice(kind_name.as_bytes());
-    let occurrence_id = ihash::hash64(&key_buf).max(1);
+    let occurrence_id = self.alloc_id(AllocCategory::Event).await?;
     let trigger_ctx = ctx.unwrap_or_else(|| TriggerCtx::new(occurrence_id.max(1)));
     let mut txn = self.store().begin(None).await?;
     let mut sink = FencedKvSink {
@@ -496,25 +490,14 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     };
 
     let now = now_ms().max(1);
-    let (source_raw, kind_raw) = match rule.source_prefix.split_once('#') {
-      Some((src, kind)) => (src, Some(kind)),
-      None => (rule.source_prefix.as_str(), None),
-    };
-    let source_path = source_raw.trim_end_matches('*').to_owned();
-    let event_kind = kind_raw
-      .filter(|k| !k.is_empty() && *k != "*")
-      .unwrap_or("replay")
-      .to_owned();
-    let mut hash_buf = Vec::with_capacity(32);
-    hash_buf.extend_from_slice(&error_id.to_be_bytes());
-    hash_buf.extend_from_slice(&rule.rule_id.to_be_bytes());
-    hash_buf.extend_from_slice(&now.to_be_bytes());
-    hash_buf.push(next_ctx.hop_depth);
-    let event_id = ihash::hash64(&hash_buf).max(1);
+    let filter = SourceFilter::parse_persisted(&rule.source_prefix)?;
+    let (source_path, event_kind) = filter.replay_target();
+    let engine_id = replay_engine_id(rule.engine_mask);
+    let event_id = self.alloc_id(AllocCategory::Event).await?;
 
     let envelope = OutboxEnvelope {
       runner_tenant_id: owner.get(),
-      engine_id: EngineId::SYS.get(),
+      engine_id,
       source_path,
       event_kind,
       trace_id: next_ctx.trace_id,
@@ -548,4 +531,22 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     commit_rule_txn(txn).await?;
     Ok(event_id)
   }
+}
+
+fn replay_engine_id(engine_mask: u64) -> u16 {
+  if engine_mask.count_ones() == 1 {
+    for candidate in [
+      EngineId::SYS,
+      EngineId::PG,
+      EngineId::S3,
+      EngineId::MAIL,
+      EngineId::KV,
+      EngineId::VALKEY,
+    ] {
+      if EngineMask::one(candidate).is_some_and(|m| m.raw() == engine_mask) {
+        return candidate.get();
+      }
+    }
+  }
+  EngineId::SYS.get()
 }

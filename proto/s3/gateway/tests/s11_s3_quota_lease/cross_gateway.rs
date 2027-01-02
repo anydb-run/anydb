@@ -237,3 +237,217 @@ async fn delete_bucket_cleans_obj_quota_lease_records() {
   );
   stop_srv(stop, srv).await;
 }
+
+#[hio::test]
+async fn gv11_19_abort_multipart_releases_active_lease_credit_for_cross_gateway() {
+  struct RecordingMpLeaseSpi {
+    clock: Rc<Cell<u64>>,
+    grant: RefCell<Option<QuotaLeaseGrant>>,
+    released: RefCell<Vec<(u64, u64, u64)>>,
+  }
+
+  impl S3QuotaLeaseSpi for RecordingMpLeaseSpi {
+    async fn acquire_lease(
+      &self,
+      _key: QuotaScopeKey,
+      _need_bytes: u64,
+      _need_objs: u64,
+      _now_ms: u64,
+    ) -> S3Result<Option<QuotaLeaseGrant>> {
+      Ok(self.grant.borrow_mut().take())
+    }
+
+    fn release_lease(&self, _key: QuotaScopeKey, unused_bytes: u64, unused_objs: u64, epoch: u64) {
+      self
+        .released
+        .borrow_mut()
+        .push((unused_bytes, unused_objs, epoch));
+    }
+
+    fn now_ms(&self) -> u64 {
+      self.clock.get()
+    }
+  }
+
+  let (inner, obj, _plane, tid, ak, sk) = setup_env("gv11_19_mp").await;
+  let clock = Rc::new(Cell::new(700_000u64));
+  let scope = QuotaScopeKey {
+    tenant_id: tid,
+    bucket_id: 91,
+    incarnation: 1,
+  };
+  let cfg = S3BucketQuotaCfg {
+    max_logical_bytes: 200,
+    max_object_count: 10,
+    incarnation: 1,
+  };
+  let spi = RecordingMpLeaseSpi {
+    clock: Rc::clone(&clock),
+    grant: RefCell::new(Some(QuotaLeaseGrant {
+      granted_bytes: 120,
+      granted_objs: 5,
+      lease_epoch: 3,
+      expires_at_ms: 730_000,
+    })),
+    released: RefCell::new(Vec::new()),
+  };
+  let ledger = Rc::new(S3QuotaLedger::new(spi));
+  ledger.complete_seed(
+    ledger.begin_seed(scope),
+    Some(cfg),
+    KeyVersion::default(),
+    0,
+    0,
+  );
+  let part = ledger
+    .reserve_part(scope, cfg, 80, 0, 700_000)
+    .await
+    .expect("reserve part");
+  part.commit_part(80, KeyVersion::default(), 700_000);
+  ledger.lease_spi().released.borrow_mut().clear();
+
+  // Negative pending_mp_bytes commit during active lease releases freed byte credit.
+  ledger.apply_mp_pending_commit(scope, None, -80, 705_000, true);
+  assert_eq!(
+    ledger.lease_spi().released.borrow().as_slice(),
+    &[(80, 0, 3)]
+  );
+  ledger.lease_spi().released.borrow_mut().clear();
+
+  // CompleteMultipartUpload handoff (`release_lease = false`) must not double-release.
+  ledger.apply_mp_pending_commit(scope, None, 40, 705_000, false);
+  ledger.apply_mp_pending_commit(scope, None, -40, 705_000, false);
+  assert!(ledger.lease_spi().released.borrow().is_empty());
+
+  // Expired lease must not emit release_committed_free.
+  clock.set(730_000);
+  ledger.apply_mp_pending_commit(scope, None, 40, 730_000, true);
+  ledger.apply_mp_pending_commit(scope, None, -40, 730_000, true);
+  assert!(ledger.lease_spi().released.borrow().is_empty());
+
+  // End-to-end HTTP AbortMultipartUpload frees pending_mp_bytes so new writes succeed.
+  let (ca, stop_a, srv_a) = lease_client(&inner, &obj, &clock, &ak, &sk).await;
+  ca.put("/gv11-19-bkt", b"").await;
+  ca.put_quota("gv11-19-bkt", 100_000, 10).await;
+  let init = ca.ok("POST", "/gv11-19-bkt/big.bin?uploads", b"").await;
+  let uid = xml_tag(init.body_str(), "UploadId").expect("upload id");
+  ca.ok(
+    "PUT",
+    &format!("/gv11-19-bkt/big.bin?partNumber=1&uploadId={uid}"),
+    &vec![0x55_u8; 80_000],
+  )
+  .await;
+  assert_eq!(
+    ca.put_code("/gv11-19-bkt/peer.bin", &vec![0x66_u8; 60_000])
+      .await,
+    507
+  );
+  ca.ok(
+    "DELETE",
+    &format!("/gv11-19-bkt/big.bin?uploadId={uid}"),
+    b"",
+  )
+  .await;
+  ca.put("/gv11-19-bkt/peer.bin", &vec![0x66_u8; 60_000])
+    .await;
+  assert_eq!(ca.usage_pair("gv11-19-bkt").await, (60_000, 1));
+  stop_srv(stop_a, srv_a).await;
+}
+
+#[hio::test]
+async fn gv11_34_complete_multipart_finish_object_releases_net_pending_mp_drop_to_lease() {
+  struct RecordingCompleteLeaseSpi {
+    clock: Rc<Cell<u64>>,
+    grant: RefCell<Option<QuotaLeaseGrant>>,
+    released: RefCell<Vec<(u64, u64, u64)>>,
+  }
+
+  impl S3QuotaLeaseSpi for RecordingCompleteLeaseSpi {
+    async fn acquire_lease(
+      &self,
+      _key: QuotaScopeKey,
+      _need_bytes: u64,
+      _need_objs: u64,
+      _now_ms: u64,
+    ) -> S3Result<Option<QuotaLeaseGrant>> {
+      Ok(self.grant.borrow_mut().take())
+    }
+
+    fn release_lease(&self, _key: QuotaScopeKey, unused_bytes: u64, unused_objs: u64, epoch: u64) {
+      self
+        .released
+        .borrow_mut()
+        .push((unused_bytes, unused_objs, epoch));
+    }
+
+    fn now_ms(&self) -> u64 {
+      self.clock.get()
+    }
+  }
+
+  let scope = QuotaScopeKey {
+    tenant_id: TenantId::new(1).expect("tid"),
+    bucket_id: 92,
+    incarnation: 1,
+  };
+  let cfg = S3BucketQuotaCfg {
+    max_logical_bytes: 200,
+    max_object_count: 10,
+    incarnation: 1,
+  };
+  let clock = Rc::new(Cell::new(800_000u64));
+  let spi = RecordingCompleteLeaseSpi {
+    clock: Rc::clone(&clock),
+    grant: RefCell::new(Some(QuotaLeaseGrant {
+      granted_bytes: 150,
+      granted_objs: 5,
+      lease_epoch: 7,
+      expires_at_ms: 830_000,
+    })),
+    released: RefCell::new(Vec::new()),
+  };
+  let ledger = Rc::new(S3QuotaLedger::new(spi));
+  ledger.complete_seed(
+    ledger.begin_seed(scope),
+    Some(cfg),
+    KeyVersion::default(),
+    50,
+    1,
+  );
+  let part = ledger
+    .reserve_part(scope, cfg, 60, 0, 800_000)
+    .await
+    .expect("part");
+  part.commit_part(60, KeyVersion::default(), 800_000);
+  ledger.lease_spi().released.borrow_mut().clear();
+
+  // Case 1: New object uses only 30 of 60 pending_mp_bytes -> net delta -30 releases 30 bytes.
+  let res1 = ledger
+    .reserve_complete_multipart(scope, cfg, 30, 1, 60, 801_000)
+    .await
+    .expect("reserve1");
+  res1.commit(30, 1, 801_000);
+  assert_eq!(
+    ledger.lease_spi().released.borrow().as_slice(),
+    &[(30, 0, 7)]
+  );
+  ledger.lease_spi().released.borrow_mut().clear();
+
+  // Case 2: Unversioned overwrite (old=50, final=30, delta=-20) with pending_mp_drop=60 -> net -80 releases 80 bytes.
+  let part2 = ledger
+    .reserve_part(scope, cfg, 60, 0, 802_000)
+    .await
+    .expect("part2");
+  part2.commit_part(60, KeyVersion::default(), 802_000);
+  ledger.lease_spi().released.borrow_mut().clear();
+
+  let res2 = ledger
+    .reserve_complete_multipart(scope, cfg, 30, 0, 60, 803_000)
+    .await
+    .expect("reserve2");
+  res2.commit(-20, 0, 803_000);
+  assert_eq!(
+    ledger.lease_spi().released.borrow().as_slice(),
+    &[(80, 0, 7)]
+  );
+}

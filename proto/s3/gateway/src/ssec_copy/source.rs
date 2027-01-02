@@ -225,7 +225,7 @@ impl CopyPlainSource {
             kms_key_id,
             upload_id,
             span.part_num,
-          );
+          )?;
           let mut plain_chunk = Vec::new();
           read_ssec_chunk_span(
             &store.obj,
@@ -287,7 +287,7 @@ impl CopyPlainSource {
               kms_key_id,
               upload_id,
               entry.part_number,
-            );
+            )?;
             let Some(coord) = entry.blob_coord else {
               let plain = open_chunked_stored_checked(
                 &ChunkedOpenReq {

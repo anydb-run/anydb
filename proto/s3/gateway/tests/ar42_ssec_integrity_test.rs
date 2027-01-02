@@ -272,12 +272,12 @@ async fn ar42_02_multipart_complete_short_read_and_tampered_ssec_header_rejected
     .expect("scan part");
   assert_eq!(part_pairs.len(), 1);
   let mut part_rec: MultipartPartRecord = icode_decode(&part_pairs[0].val).expect("decode part");
-  let chunk_32k = 32 * 1024_u32;
   let mut repacked = Vec::new();
-  let part_aad = sse_part_aad(bucket_id, "ssec-mp.bin", SseAlg::None, "", &uid_ssec, 1);
+  let part_aad =
+    sse_part_aad(bucket_id, "ssec-mp.bin", SseAlg::None, "", &uid_ssec, 1).expect("part aad");
   seal_chunked_into(
     AeadAlg::Aes256Gcm,
-    chunk_32k,
+    32 * 1024,
     &ssec_key,
     &part_aad,
     &part_payload,
@@ -604,7 +604,7 @@ async fn ar52_02_coalescer_bounded_4mib_and_stream_reencrypt_coalesced() {
     .map(|i| ((i * 17 + 9) & 0xff) as u8)
     .collect();
   let key = [0x5a_u8; 32];
-  let aad = ssec_object_aad(42, "bounded.bin");
+  let aad = ssec_object_aad(42, "bounded.bin").expect("object aad");
   let mut coalescer = ChunkCoalescer::new(
     ChunkCfg::default(),
     Some((&key, &aad)),

@@ -189,7 +189,7 @@ impl<
   ) -> S3Result<PreparedSseWrite> {
     if let Some(sk) = ssec {
       return Ok((
-        Some((sk.key, ssec_object_aad(bucket_id, key))),
+        Some((sk.key, ssec_object_aad(bucket_id, key)?)),
         String::new(),
       ));
     }
@@ -199,7 +199,7 @@ impl<
           .sse_provider
           .borrow()
           .generate_dek_for_tenant(tenant_id, sse_alg, requested_kms_id)?;
-      let aad = sse_object_aad(bucket_id, key, sse_alg, &eff_kms_id);
+      let aad = sse_object_aad(bucket_id, key, sse_alg, &eff_kms_id)?;
       return Ok((Some((*dek.as_bytes(), aad)), eff_kms_id));
     }
     Ok((None, String::new()))
@@ -215,7 +215,7 @@ impl<
     req_ssec: Option<&SseCustomerKey>,
   ) -> S3Result<Option<([u8; 32], Vec<u8>)>> {
     if let Some(sk) = req_ssec {
-      return Ok(Some((sk.key, ssec_object_aad(bucket_id, key))));
+      return Ok(Some((sk.key, ssec_object_aad(bucket_id, key)?)));
     }
     let scope = SseEnvScope::Object {
       key,
@@ -232,7 +232,7 @@ impl<
           scope,
           env,
         )?;
-        let aad = sse_object_aad(bucket_id, key, SseAlg::Aes256, "");
+        let aad = sse_object_aad(bucket_id, key, SseAlg::Aes256, "")?;
         Ok(Some((*dek.as_bytes(), aad)))
       }
       Some(SseMeta::AwsKms { key_id, env }) => {
@@ -244,7 +244,7 @@ impl<
           scope,
           env,
         )?;
-        let aad = sse_object_aad(bucket_id, key, SseAlg::AwsKms, key_id);
+        let aad = sse_object_aad(bucket_id, key, SseAlg::AwsKms, key_id)?;
         Ok(Some((*dek.as_bytes(), aad)))
       }
       None | Some(SseMeta::None | SseMeta::SseC { .. }) => Ok(None),

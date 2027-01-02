@@ -498,10 +498,23 @@ impl<L: S3QuotaLeaseSpi + 'static> S3QuotaLedger<L> {
             if uncertain_bound.is_none() {
               entry.pending_mp_bytes = entry.pending_mp_bytes.saturating_sub(spec.pending_mp_drop);
             }
-            let (freed_b, freed_o) = spec.cfg.credit(
-              delta_bytes.min(0).unsigned_abs(),
-              delta_objs.min(0).unsigned_abs(),
-            );
+            let net_bytes = if uncertain_bound.is_none() {
+              i128::from(delta_bytes) - i128::from(spec.pending_mp_drop)
+            } else {
+              i128::from(delta_bytes)
+            };
+            let freed_raw_b = if net_bytes < 0 {
+              if let Ok(v) = u64::try_from(-net_bytes) {
+                v
+              } else {
+                u64::MAX
+              }
+            } else {
+              0
+            };
+            let (freed_b, freed_o) = spec
+              .cfg
+              .credit(freed_raw_b, delta_objs.min(0).unsigned_abs());
             if L::USE_LEASES && (freed_b > 0 || freed_o > 0) {
               release_pool = Some((freed_b, active_bytes_epoch, freed_o, active_objs_epoch));
             }

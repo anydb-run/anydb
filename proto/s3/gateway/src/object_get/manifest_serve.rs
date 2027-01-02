@@ -284,7 +284,7 @@ impl<
             &kms_key_id,
             &uid_str,
             entry.part_number,
-          );
+          )?;
           if let Some(coord) = entry.blob_coord {
             let hdr = load_manifest_part_hdr(&self.obj, entry).await?;
             let obj_key = coord.to_obj_key()?;
@@ -342,14 +342,24 @@ impl<
             }
             let p_start = start.saturating_sub(entry.plain_off);
             let p_end = end.saturating_sub(entry.plain_off).min(entry.plain_len - 1);
-            let part_aad = sse_part_aad(
+            let part_aad = match sse_part_aad(
               bucket_id,
               &key_owned,
               sse_alg,
               &kms_key_id,
               &uid_str,
               entry.part_number,
-            );
+            ) {
+              Ok(aad) => aad,
+              Err(err) => {
+                log::error!(
+                  "s3 manifest SSE-C multipart AAD build failed: {}",
+                  err.message()
+                );
+                tx.abort();
+                break;
+              }
+            };
             let res = if let Some(coord) = entry.blob_coord {
               let hdr_res = match first_hdr_opt.take() {
                 Some(hdr) => Ok(hdr),
