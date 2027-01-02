@@ -140,23 +140,6 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     resolve_hedge_delay_from_p95(&mut p95_li, opts.hedge_delay, opts.slow_threshold)
   }
 
-  pub(crate) fn resolve_set_hedge_delay(
-    &self,
-    drive_li: &DriveSnapshot<B>,
-    hedge_delay: Duration,
-    slow_threshold: Duration,
-  ) -> Duration {
-    if hedge_delay.is_zero() {
-      return Duration::ZERO;
-    }
-    let mut p95_li = self.collect_healthy_p95s(
-      drive_li
-        .iter()
-        .filter_map(|(ep, d)| d.is_some().then_some(ep.as_ref())),
-    );
-    resolve_hedge_delay_from_p95(&mut p95_li, hedge_delay, slow_threshold)
-  }
-
   pub(crate) fn resolve_range_hedge_delay(
     &self,
     drive_li: &DriveSnapshot<B>,

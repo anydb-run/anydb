@@ -281,13 +281,11 @@ impl<B, M> PoolCluster<B, M> {
 
   /// Returns the static locality read-cost tier assigned to `endpoint`.
   pub fn drive_read_cost(&self, endpoint: &str) -> ShardReadCost {
-    self
-      .state
-      .borrow()
-      .read_cost_map
-      .get(endpoint)
-      .copied()
-      .map_or(ShardReadCost::Unknown, |c| c)
+    let st = self.state.borrow();
+    let Some(&cost) = st.read_cost_map.get(endpoint) else {
+      return ShardReadCost::Unknown;
+    };
+    cost
   }
 
   /// Forces `endpoint` into [`DriveHealth::CircuitOpen`] for degraded cold-start recovery.

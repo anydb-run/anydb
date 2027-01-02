@@ -316,7 +316,7 @@ fn lr2_09_pgci_v2_backward_compat_and_checkpoint_resume() -> TestResult {
     assert_eq!(bad_out.stats.retry_later, 1);
     assert_eq!(bad_out.stats.reclaimed_intents, 0);
     assert_eq!(counters.deletes.get(), 0);
-    meta.delete(&bad_gkey).await?;
+    meta.delete(&bad_gkey, DeleteCond::any()).await?;
 
     let (doomed, ver, chunks) = (k("lr2_09/legacy-resume")?, 11_u64, 10_usize);
     seed_shards(&drives, &doomed, ver, chunks).await?;

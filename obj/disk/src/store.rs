@@ -84,6 +84,14 @@ impl StoreScratchReclaim {
     let _ = this.reclaim.arm(Rc::new(WeakReclaim::new(&this)));
     this
   }
+
+  #[inline]
+  pub(crate) fn ensure_armed(self: &Rc<Self>) {
+    if !self.reclaim.is_armed() {
+      // reason: best-effort arm on executor thread; open_with_vol may run before executor entry
+      let _ = self.reclaim.arm(Rc::new(WeakReclaim::new(self)));
+    }
+  }
 }
 
 impl ReclaimHook for StoreScratchReclaim {

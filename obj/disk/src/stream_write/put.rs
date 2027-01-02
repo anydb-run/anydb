@@ -123,6 +123,7 @@ impl<V: VolStore> DiskObjStore<V> {
     *self.tail_page.borrow_mut() = tail;
     restore_scratch(&self.write_scratch, write_scratch);
     restore_scratch(&self.comp_scratch, comp_buf);
+    self.scratch_reclaim.ensure_armed();
     let new_end = append_res?;
 
     let (next_lsn, next_gen, cur_wal_len) = {

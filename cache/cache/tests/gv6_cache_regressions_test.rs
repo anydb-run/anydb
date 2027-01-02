@@ -309,7 +309,8 @@ async fn read_region_epoch_from_disk(driver: &FaultFsDriver, path: &str) -> u64 
     .expect("open region");
   let (res, buf) = driver.file_read_at(&f, vec![0_u8; out.len()], 0).await;
   res.expect("read hdr");
-  out.copy_from_slice(&buf[..out.len()]);
+  let n = out.len();
+  out.copy_from_slice(&buf[..n]);
   driver.file_close(f).await.expect("close");
   assert_eq!(&out[0..4], &REGION_MAGIC);
   u64::from_le_bytes(out[16..24].try_into().expect("epoch bytes"))

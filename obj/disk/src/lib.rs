@@ -25,13 +25,19 @@ mod stream_write;
 pub mod vol;
 mod vol_bind;
 
+use std::{io::Error as IoError, rc::Rc};
+
 pub use anydb_spi_obj::DirectBypassReason;
+use anydb_spi_obj::{DirectBypassReason, ObjErr, ObjResult, VolErr, VolResult};
 pub use catalog::{
   CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_IDX_TMP_FILE, CATALOG_LOCK_FILE, CATALOG_WAL_FILE,
   CatalogCheckpointStats, CatalogCursor, CatalogEntry, CatalogIndex, CatalogPageCacheStats,
   CatalogScanStats, CheckpointMeta, STANDALONE_VOL_ID, WitnessFile, WitnessFs, WitnessIoFuture,
   prefix_upper_bound, swap_witness_fs,
 };
+use hio_exec::try_current_driver as try_exec_driver;
+use hio_fs::File;
+use hio_trait::{IoError as HioIoError, IoResult};
 /// Returns `(page_cache_stats, (resident_blocks, max_blocks))` for the current core.
 pub fn catalog_cache_stats() -> (CatalogPageCacheStats, (usize, usize)) {
   (
@@ -62,33 +68,32 @@ pub(crate) type PlatDriver = hio_mac::MacDriver;
 #[cfg(target_os = "windows")]
 pub(crate) type PlatDriver = hio_win::WinDriver;
 
-pub(crate) type HioFile = hio_fs::File<PlatDriver>;
+pub(crate) type HioFile = File<PlatDriver>;
 
 #[inline]
-pub(crate) fn try_current_driver() -> Option<std::rc::Rc<PlatDriver>> {
-  hio_exec::try_current_driver::<PlatDriver>()
+pub(crate) fn try_current_driver() -> Option<Rc<PlatDriver>> {
+  try_exec_driver::<PlatDriver>()
 }
 
 #[inline]
-pub(crate) fn current_driver_obj() -> anydb_spi_obj::ObjResult<std::rc::Rc<PlatDriver>> {
-  try_current_driver().ok_or_else(|| {
-    anydb_spi_obj::ObjErr::Backend("anydb_obj_disk called outside a hio runtime".into())
-  })
+pub(crate) fn current_driver_obj() -> ObjResult<Rc<PlatDriver>> {
+  try_current_driver()
+    .ok_or_else(|| ObjErr::Backend("anydb_obj_disk called outside a hio runtime".into()))
 }
 
 #[inline]
-pub(crate) fn current_driver_vol() -> anydb_spi_obj::VolResult<std::rc::Rc<PlatDriver>> {
+pub(crate) fn current_driver_vol() -> VolResult<Rc<PlatDriver>> {
   try_current_driver().ok_or_else(|| {
-    anydb_spi_obj::VolErr::Io(Box::new(std::io::Error::other(
+    VolErr::Io(Box::new(IoError::other(
       "anydb_obj_disk called outside a hio runtime",
     )))
   })
 }
 
 #[inline]
-pub(crate) fn current_driver_io() -> hio_trait::IoResult<std::rc::Rc<PlatDriver>> {
+pub(crate) fn current_driver_io() -> IoResult<Rc<PlatDriver>> {
   try_current_driver().ok_or_else(|| {
-    hio_trait::IoError::from(std::io::Error::other(
+    HioIoError::from(IoError::other(
       "anydb_obj_disk called outside a hio runtime",
     ))
   })

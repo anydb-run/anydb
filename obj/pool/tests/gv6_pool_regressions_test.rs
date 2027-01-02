@@ -508,7 +508,9 @@ fn gv6_49_four_state_health_read_cost_and_range_hedge() -> TestResult {
     // `range_read_ec` with jittery data shard finishes early via adaptive parity hedge.
     drives[1].get_delay_ms.set(60);
     let t0 = Instant::now();
-    let slice = cluster.range_read_ec(&key, RangeSpec::new(0, 512)).await?;
+    let slice = cluster
+      .range_read_ec(&key, RangeSpec { off: 0, len: 512 })
+      .await?;
     assert_eq!(slice.as_slice(), &payload[..512]);
     assert!(t0.elapsed() < Duration::from_millis(55));
     Ok(())

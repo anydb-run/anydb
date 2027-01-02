@@ -210,12 +210,6 @@ impl DriveHealthTracker {
     matches!(self.health, DriveHealth::Suspect) && self.corrupt
   }
 
-  /// Number of consecutive fast probes succeeded since entering [`DriveHealth::Returning`].
-  #[inline]
-  pub(crate) const fn returning_ok_streak(&self) -> u32 {
-    self.returning_ok_streak
-  }
-
   /// Recovery duration classification recorded when leaving [`DriveHealth::CircuitOpen`].
   #[inline]
   pub(crate) const fn last_recovery_class(&self) -> Option<DriveRecoveryClass> {

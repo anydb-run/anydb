@@ -65,17 +65,19 @@ impl<B, M> ClusterState<B, M> {
       return 1;
     }
     let health_bps = (health_sum / total_drives).clamp(1, SCORE_SCALE);
-    let cap_bps = if cap_total > 0 {
-      ((cap_avail.saturating_mul(u128::from(SCORE_SCALE))) / cap_total)
-        .clamp(1, u128::from(SCORE_SCALE)) as u64
-    } else {
-      SCORE_SCALE
+    let cap_bps = match cap_avail
+      .saturating_mul(u128::from(SCORE_SCALE))
+      .checked_div(cap_total)
+    {
+      Some(v) => v.clamp(1, u128::from(SCORE_SCALE)) as u64,
+      None => SCORE_SCALE,
     };
-    let lat_bps = if p95_cnt > 0 {
-      let avg_ms = ((p95_sum_ns / u128::from(p95_cnt)) / 1_000_000) as u64;
-      (SCORE_SCALE * 10 / (10 + avg_ms)).clamp(1_000, SCORE_SCALE)
-    } else {
-      SCORE_SCALE
+    let lat_bps = match p95_sum_ns.checked_div(u128::from(p95_cnt)) {
+      Some(avg_ns) => {
+        let avg_ms = (avg_ns / 1_000_000) as u64;
+        (SCORE_SCALE * 10 / (10 + avg_ms)).clamp(1_000, SCORE_SCALE)
+      }
+      None => SCORE_SCALE,
     };
     ((health_bps * cap_bps / SCORE_SCALE) * lat_bps / SCORE_SCALE).max(1)
   }
