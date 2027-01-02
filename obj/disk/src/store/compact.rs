@@ -71,7 +71,6 @@ pub(crate) struct BgCompactState {
   err_cnt: Cell<u64>,
   last_err: RefCell<Option<String>>,
   in_flight: Cell<bool>,
-  manifest_stale: Cell<bool>,
   pinned_gens: RefCell<HashSet<u64>>,
   next_seg_gen: Cell<u64>,
 }
@@ -88,7 +87,6 @@ impl BgCompactState {
       err_cnt: Cell::new(0),
       last_err: RefCell::new(None),
       in_flight: Cell::new(false),
-      manifest_stale: Cell::new(false),
       pinned_gens: RefCell::new(HashSet::default()),
       next_seg_gen: Cell::new(1),
     }
@@ -164,7 +162,7 @@ async fn bg_compact_loop<V: VolStore + 'static>(
       let Some(store) = weak.upgrade() else {
         break;
       };
-      if !store.catalog.borrow().lsm.needs_compaction() {
+      if !store.manifest_stale.get() && !store.catalog.borrow().lsm.needs_compaction() {
         break;
       }
       let res = store
@@ -279,7 +277,6 @@ impl<V: VolStore> DiskObjStore<V> {
   }
 
   /// Runs one bounded compaction step using an explicit target segment size for chunk splitting.
-  #[doc(hidden)]
   pub async fn compact_catalog_step_with_target(&self, target_bytes: u64) -> ObjResult<bool> {
     self.compact_catalog_step_inner(target_bytes, None).await
   }
@@ -303,9 +300,8 @@ impl<V: VolStore> DiskObjStore<V> {
 
     // Phase 1 (locked): plan inputs, pin input and initial output generation, release locks.
     let guard = self.acquire_catalog_lock().await?;
-    if self.handle_lease.is_shared() || self.bg_compact.manifest_stale.get() {
+    if self.needs_catalog_refresh() {
       let _ = self.reload_catalog_state_only().await?;
-      self.bg_compact.manifest_stale.set(false);
     }
     let planned = {
       let mut state = self.catalog.borrow_mut();
@@ -435,7 +431,7 @@ impl<V: VolStore> DiskObjStore<V> {
 
     let manifest_finished = Cell::new(false);
     let manifest_guard = ManifestCommitGuard {
-      manifest_stale: &self.bg_compact.manifest_stale,
+      manifest_stale: &self.manifest_stale,
       committed: &committed,
       finished: &manifest_finished,
     };

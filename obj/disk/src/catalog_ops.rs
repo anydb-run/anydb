@@ -18,8 +18,8 @@ use hio_sync::MutexGuard;
 use crate::{
   catalog::{
     CATALOG_DIR, CATALOG_WAL_FILE, CatalogCheckpointStats, CatalogCursor, CatalogEntry,
-    CatalogScanStats, CommitOp, CommitRecord, DeltaOp, FlushReq, PageCacheKey, SegMetaEntry,
-    append_seg_log, insert_page_cache, list_page_with_cursor, lookup_page_cache,
+    CatalogScanStats, CommitOp, CommitRecord, DeltaOp, FlushReq, PageCacheKey, PageCacheKeyRef,
+    SegMetaEntry, append_seg_log, insert_page_cache, list_page_with_cursor, lookup_page_cache,
     remove_obsolete_seg_files, remove_seg_gen_files, run_checkpoint_hook, should_roll_seg_log,
     write_seg_snapshot,
   },
@@ -111,7 +111,7 @@ impl<V: VolStore> DiskObjStore<V> {
     let gate = self.catalog_gate.lock().await;
     let reload = self.reload_gate.lock().await;
     let file = self.acquire_cached_lock().await?;
-    if self.handle_lease.is_shared() {
+    if self.needs_catalog_refresh() {
       self.refresh_catalog_locked().await?;
     }
     Ok(CatalogLockGuard {
@@ -181,7 +181,7 @@ impl<V: VolStore> DiskObjStore<V> {
 
   pub(crate) async fn checkpoint_catalog_locked(&self) -> ObjResult<CatalogCheckpointStats> {
     let catalog_dir = self.cfg.root.join(CATALOG_DIR);
-    if self.handle_lease.is_shared() {
+    if self.needs_catalog_refresh() {
       self.reload_catalog_state_only().await?;
     }
     self.repair_wal_tail_locked().await?;
@@ -370,7 +370,10 @@ impl<V: VolStore> DiskObjStore<V> {
         return Ok(None);
       };
       let entry_opt = lsm.get(key.as_str().as_bytes(), &mut stats).await?;
-      if self.reclaim_epoch.get() != epoch_before {
+      if self.reclaim_epoch.get() != epoch_before || self.manifest_stale.get() {
+        if self.manifest_stale.get() {
+          self.refresh_shared_catalog_if_needed().await?;
+        }
         continue;
       }
       return match entry_opt {
@@ -437,28 +440,24 @@ impl<V: VolStore> DiskObjStore<V> {
     let mut budget = PageBudget::default();
     match req {
       ReadPageReq::Scan(scan) => {
-        let cache_key = PageCacheKey {
+        let cache_epoch_before = self.catalog_cache_epoch.get();
+        let start_after = scan.start_after.as_ref().map(ListCursor::as_str);
+        let cache_key_ref = PageCacheKeyRef {
           store_id: self.store_cache_id,
-          epoch: self.catalog_cache_epoch.get(),
-          prefix: Box::from(scan.prefix.as_ref()),
-          start_after: scan.start_after.as_ref().map(|c| Box::from(c.as_str())),
+          epoch: cache_epoch_before,
+          prefix: scan.prefix.as_ref(),
+          start_after,
           limit,
         };
-        if let Some(hit) = lookup_page_cache(&cache_key) {
+        if let Some(hit) = lookup_page_cache(cache_key_ref) {
           return Ok(hit);
         }
-        let cache_epoch_before = cache_key.epoch;
         let epoch_before = self.reclaim_epoch.get();
         let mut cursor = {
           let state = self.catalog.borrow();
           CatalogCursor::new(state.lsm.segments_newest_first(), Rc::clone(&state.overlay))
         };
-        cursor
-          .seek_after(
-            &scan.prefix,
-            scan.start_after.as_ref().map(ListCursor::as_str),
-          )
-          .await?;
+        cursor.seek_after(&scan.prefix, start_after).await?;
         while let Some((key, mut entry)) = cursor.next_entry().await? {
           if out.item_li.len() == limit {
             out.next_cursor = out
@@ -468,8 +467,12 @@ impl<V: VolStore> DiskObjStore<V> {
             break;
           }
           // `epoch_before` stays pinned to the cursor's original snapshot; once reclamation
-          // advances the epoch, every remaining cursor yield is re-resolved before pinning.
-          let pin = if self.reclaim_epoch.get() != epoch_before {
+          // advances the epoch (or a cancelled compaction stales the manifest), every remaining
+          // cursor yield is re-resolved before pinning.
+          let pin = if self.reclaim_epoch.get() != epoch_before || self.manifest_stale.get() {
+            if self.manifest_stale.get() {
+              self.refresh_shared_catalog_if_needed().await?;
+            }
             let Some((fresh, pin)) = self.lookup_committed_entry_pinned(&key).await? else {
               continue;
             };
@@ -493,7 +496,15 @@ impl<V: VolStore> DiskObjStore<V> {
         }
         if self.catalog_cache_epoch.get() == cache_epoch_before
           && self.reclaim_epoch.get() == epoch_before
+          && !self.manifest_stale.get()
         {
+          let cache_key = PageCacheKey {
+            store_id: self.store_cache_id,
+            epoch: cache_epoch_before,
+            prefix: Box::from(scan.prefix.as_ref()),
+            start_after: start_after.map(Box::from),
+            limit,
+          };
           insert_page_cache(cache_key, &out);
         }
       }
@@ -519,7 +530,7 @@ impl<V: VolStore> DiskObjStore<V> {
   }
 
   async fn refresh_shared_catalog_if_needed(&self) -> ObjResult<()> {
-    if !self.handle_lease.is_shared() {
+    if !self.needs_catalog_refresh() {
       return Ok(());
     }
     let _reload = self.reload_gate.lock().await;

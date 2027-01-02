@@ -8,11 +8,10 @@ use anydb_spi_obj::{
   ReadPageReq,
 };
 use anydb_spi_type::Epoch;
-use ihash::hash64;
 
 use crate::{
   quorum::{pick_higher_stale, race_slice},
-  record::{INLINE_META_MAX, RecordKind, StateEntry, blob_key, meta_key},
+  record::{INLINE_META_MAX, RecordKind, StateEntry, blob_key, meta_key, unary_etag},
   replica::{DiscoverRes, PayloadWrite, WalRepStore, next_write_ver},
 };
 
@@ -20,10 +19,6 @@ use crate::{
 const UNCONDITIONAL_DELETE_CONFLICT_RETRY: u32 = 8;
 /// Bounded retries when a superseded blob is GC'd between quorum discovery and fetch.
 pub(crate) const MAX_SUPERSEDED_BLOB_RETRY: usize = 2;
-
-pub(crate) fn unary_etag(data: &[u8], seq: u64) -> u64 {
-  hash64(data) ^ seq
-}
 
 impl<B: ObjStore + Clone> WalRepStore<B> {
   pub(crate) async fn verify_fence_quorum(
@@ -300,10 +295,6 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
           return Err(ObjErr::NotFound);
         }
         if let Some(inline) = disc.best_committed_data {
-          if inline.len() as u64 != best.size_byte {
-            return Err(ObjErr::Protocol("wal inline payload size mismatch".into()));
-          }
-          best.checksum.verify(&inline)?;
           if disc.committed_holders.len() < self.quorum() || !disc.lagging.is_empty() {
             self
               .repair_committed(key, best, &disc.committed_holders, Some(&inline), true)
@@ -363,10 +354,6 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
         }
         let (start, end) = range.resolve(best.size_byte)?;
         if let Some(inline) = disc.best_committed_data {
-          if inline.len() as u64 != best.size_byte {
-            return Err(ObjErr::Protocol("wal inline payload size mismatch".into()));
-          }
-          best.checksum.verify(&inline)?;
           if disc.committed_holders.len() < self.quorum() {
             self
               .repair_committed(key, best, &disc.committed_holders, Some(&inline), true)

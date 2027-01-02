@@ -9,7 +9,7 @@ use ihash::HashSet;
 use super::{DiscoverRes, OnlineList, WalRepStore};
 use crate::{
   quorum::{RaceBudgetOutcome, race_slice, race_slice_budget},
-  record::{SlotState, StateEntry, WriteVer, meta_key},
+  record::{SlotState, StateEntry, WriteVer, merge_committed_vote, meta_key},
   slot::{clear_prepared_on, read_slot_on},
 };
 
@@ -416,22 +416,24 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
     let mut max_epoch = Epoch(0);
     let mut best_committed: Option<StateEntry> = None;
     let mut best_committed_data: Option<Vec<u8>> = None;
-    for (_, slot_opt) in &mut responses {
+    let mut committed_holders = Vec::new();
+    for (rep_idx, slot_opt) in &mut responses {
       if let Some(slot) = slot_opt {
         max_seq = max_seq.max(slot.max_seq());
         max_epoch = max_epoch.max(slot.max_epoch());
         if let Some(c) = slot.committed {
-          if best_committed.is_none_or(|cur| c.ver > cur.ver) {
-            best_committed = Some(c);
-            best_committed_data = slot.committed_data.take();
-          } else if best_committed == Some(c) && best_committed_data.is_none() {
-            best_committed_data = slot.committed_data.take();
-          }
+          merge_committed_vote(
+            &mut best_committed,
+            &mut best_committed_data,
+            &mut committed_holders,
+            *rep_idx,
+            c,
+            slot.committed_data.take(),
+          )?;
         }
       }
     }
 
-    let mut committed_holders = Vec::new();
     let mut lagging = Vec::new();
     if let Some(best) = best_committed {
       for (rep_idx, slot_opt) in &responses {
@@ -439,12 +441,12 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           .as_ref()
           .and_then(|s| s.committed)
           .is_some_and(|c| c.ver == best.ver);
-        if matches {
-          committed_holders.push(*rep_idx);
-        } else {
+        if !matches {
           lagging.push(*rep_idx);
         }
       }
+    } else {
+      committed_holders.clear();
     }
 
     Ok(DiscoverRes {

@@ -293,6 +293,91 @@ fn m01_10000_consecutive_cas_versions_double_claim_winner_and_stale_token_reject
   }));
 }
 
+#[test]
+fn gv5_74_reclaim_and_claim_retries_cas_conflict_and_exhausts_cleanly() {
+  block_on(Box::pin(async {
+    let inner = MemObjStore::default();
+    let fail_cnt = Rc::new(Cell::new(2_usize));
+
+    #[derive(Clone)]
+    struct ConflictOnceStore {
+      inner: MemObjStore,
+      put_conflicts_left: Rc<Cell<usize>>,
+    }
+
+    impl ObjStore for ConflictOnceStore {
+      async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+        let left = self.put_conflicts_left.get();
+        if left > 0 && key.as_str().ends_with("head.acmp") {
+          self.put_conflicts_left.set(left - 1);
+          return Err(anydb_spi_obj::ObjErr::VersionConflict {
+            expected: 1,
+            actual: 2,
+          });
+        }
+        self.inner.put(key, data, cond).await
+      }
+      async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+        self.inner.get(key).await
+      }
+      async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+        self.inner.range_read(key, range).await
+      }
+      async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+        self.inner.head(key).await
+      }
+      async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+        self.inner.delete(key, cond).await
+      }
+      async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+        self.inner.list_page(req).await
+      }
+      async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+        self.inner.fence_epoch(scope, epoch).await
+      }
+    }
+
+    let obj = ConflictOnceStore {
+      inner,
+      put_conflicts_left: Rc::clone(&fail_cnt),
+    };
+    let store = CompactionsStore::new(obj.clone(), "gv5-74-cas");
+    let fence = CompactionManifestFence {
+      compactor_epoch: Epoch(1),
+      manifest_ver: 1,
+      min_l0_ulid_ms: 1,
+    };
+    let planned = store
+      .plan_jobs(ShardId::new(1), vec![SstId(1)], 1, fence, 10)
+      .await
+      .unwrap();
+
+    // Two transient VersionConflicts must transparently retry and succeed.
+    let claimed = store
+      .reclaim_and_claim_job("w-retry", 20, 1_000)
+      .await
+      .unwrap()
+      .expect("reclaim_and_claim_job should recover after transient CAS conflicts");
+    assert_eq!(claimed.job.id, planned.id);
+    assert_eq!(fail_cnt.get(), 0);
+
+    // Exhausting retry budget must surface CompactErr::CasConflict cleanly.
+    let _ = store
+      .plan_jobs(ShardId::new(1), vec![SstId(2)], 1, fence, 30)
+      .await
+      .unwrap();
+    fail_cnt.set(100);
+    let err = store
+      .reclaim_and_claim_job("w-exhaust", 40, 1_000)
+      .await
+      .expect_err("persistent CAS conflict must return CasConflict");
+    assert!(
+      matches!(err, CompactErr::CasConflict),
+      "expected CompactErr::CasConflict, got {err:?}"
+    );
+  }));
+}
+
 async fn futures_join2<A, B, FA, FB>(fa: FA, fb: FB) -> (A, B)
 where
   FA: Future<Output = A>,

@@ -1,7 +1,7 @@
 //! Wave 2 regression tests: per-core bounded `WSieve` catalog page/block caches,
 //! exact mutation/compaction/drop invalidation, and tombstone/small-segment compaction.
 
-use core::{error::Error, time::Duration};
+use core::{error::Error, future::poll_fn, pin::pin, task::Poll, time::Duration};
 use std::{
   cell::Cell,
   env::temp_dir,
@@ -431,6 +431,96 @@ fn shared_incremental_wal_reload_and_sync_group_commit_invalidate_page_cache() -
     let r2 = reader.read_page(ReadPageReq::Scan(&req)).await?;
     assert_eq!(r2.item_li.len(), 1);
     assert_eq!(r2.item_li[0].meta.key, k2);
+    Ok(())
+  }))
+}
+
+#[test]
+fn cancelled_compaction_sets_manifest_stale_and_refreshes_on_read_and_write() -> TestResult {
+  let dir = CleanDir(temp_root("manifest-stale"));
+  let cfg = DiskCfg {
+    root: dir.0.clone(),
+    block_byte: 4096,
+    sync_policy: SyncPolicy::SyncData,
+    checksum_alg: ChecksumAlg::Crc32c,
+  };
+
+  Runtime::new()?.block_on(Box::pin(async {
+    let store = DiskObjStore::open(cfg).await?;
+    let mut keys = Vec::new();
+    for round in 0..4_u32 {
+      let key = ObjKey::parse(&format!("stale/k-{round:02}"))?;
+      let val = vec![0x20_u8 + round as u8; 1024];
+      store.put(&key, &val, PutCond::if_absent()).await?;
+      let _ = store.checkpoint_catalog().await?;
+      keys.push((key, val));
+    }
+    assert!(!store.is_catalog_shared());
+
+    let man_path = dir.0.join(CATALOG_DIR).join("catalog.man");
+    let before_man = fs::read(&man_path)?;
+    let before_idx: Vec<PathBuf> = fs::read_dir(dir.0.join(CATALOG_DIR))?
+      .filter_map(|e| e.ok().map(|entry| entry.path()))
+      .filter(|p| {
+        p.file_name()
+          .and_then(|n| n.to_str())
+          .is_some_and(|n| n.starts_with("lsm_") && n.ends_with(".idx"))
+      })
+      .collect();
+
+    // Cancel compact_catalog_step right after manifest rename commits on disk (while sync_dir awaits).
+    let mut cancelled = false;
+    {
+      let mut fut = pin!(store.compact_catalog_step());
+      let res = poll_fn(|cx| match fut.as_mut().poll(cx) {
+        Poll::Ready(out) => Poll::Ready(Some(out)),
+        Poll::Pending => {
+          if let Ok(cur) = fs::read(&man_path)
+            && cur != before_man
+          {
+            cancelled = true;
+            return Poll::Ready(None);
+          }
+          Poll::Pending
+        }
+      })
+      .await;
+      if res.is_none() {
+        assert!(cancelled);
+      }
+    }
+
+    // Even if an obsolete L0 index file is unlinked on disk, read/scan/put must refresh via
+    // `manifest_stale` rather than hitting stale segment descriptors.
+    if cancelled {
+      let cur_man = fs::read(&man_path)?;
+      assert_ne!(cur_man, before_man);
+      for p in before_idx {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if let Some(gen_str) = name
+          .strip_prefix("lsm_")
+          .and_then(|s| s.strip_suffix(".idx"))
+          && gen_str.parse::<u64>().is_ok_and(|g| g <= 4)
+        {
+          let _ = fs::remove_file(&p);
+        }
+      }
+    }
+
+    for (key, val) in &keys {
+      let got = store.get(key).await?;
+      assert_eq!(got.data, *val);
+    }
+    let page = store
+      .read_page(ReadPageReq::Scan(&ListPageReq::prefix("stale/", 16)))
+      .await?;
+    assert_eq!(page.item_li.len(), 4);
+
+    let extra_key = ObjKey::parse("stale/k-04")?;
+    store
+      .put(&extra_key, b"after-stale-refresh", PutCond::if_absent())
+      .await?;
+    assert_eq!(store.get(&extra_key).await?.data, b"after-stale-refresh");
     Ok(())
   }))
 }

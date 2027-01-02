@@ -7,7 +7,7 @@ use std::{
   cell::RefCell,
   net::{Ipv4Addr, Ipv6Addr, SocketAddr},
   rc::Rc,
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 use anydb_spi_obj::{ObjErr, ObjResult};
@@ -15,7 +15,7 @@ use anydb_spi_type::{NetClass as SpiNetClass, NodeEndpointSet, PlaneMask as SpiP
 pub use bulk::BulkClient;
 use bulk::{ReconcileBulk, assemble_bulk, bulk_meta, reconcile_bulk};
 use hio_ctrl::ExpBackoff;
-use hio_exec::try_now_ns;
+use hio_exec::now_instant;
 use hio_quic_plain::{PlainConn, PlainEndpoint};
 use hio_rpc::{MAX_PATHS, NetClass, PathMeta, PathSlotView, PlaneMask, RpcClient, RpcConn, RpcErr};
 use hio_sync::Notify;
@@ -70,7 +70,7 @@ const RECONNECT_BACKOFF_BASE_US: u64 = 150_000;
 const RECONNECT_BACKOFF_MAX_US: u64 = 2_000_000;
 const RECONNECT_BACKOFF_MAX_SHIFT: u32 = 5;
 const STREAM_LIMIT_EVICT_STREAK: u8 = 2;
-const STREAM_LIMIT_EVICT_COOLDOWN_NS: u64 = 1_000_000_000;
+const STREAM_LIMIT_EVICT_COOLDOWN: Duration = Duration::from_secs(1);
 
 fn reconnect_backoff_delay(fail_streak: u8) -> Duration {
   let attempt = u32::from(fail_streak.saturating_sub(1));
@@ -219,17 +219,17 @@ struct PeerConnState<C: RpcConn> {
   paths_dirty: bool,
   connecting: bool,
   fail_streak: u8,
-  retry_after_ns: Option<u64>,
+  retry_after: Option<Instant>,
   last_err: Option<Box<str>>,
   stream_limit_gen: u64,
   stream_limit_streak: u8,
-  stream_limit_evict_ns: Option<u64>,
+  stream_limit_evict_at: Option<Instant>,
 }
 
 impl<C: RpcConn> PeerConnState<C> {
   fn clear_retry(&mut self) {
     self.fail_streak = 0;
-    self.retry_after_ns = None;
+    self.retry_after = None;
     self.last_err = None;
   }
 
@@ -263,11 +263,7 @@ impl<C: RpcConn> PeerConnState<C> {
         self.paths_dirty &= self.client.is_some();
         if establish_err.handshake_failed {
           self.fail_streak = self.fail_streak.saturating_add(1);
-          if let Ok(now_ns) = try_now_ns() {
-            let delay_ns = u64::try_from(reconnect_backoff_delay(self.fail_streak).as_nanos())
-              .unwrap_or(u64::MAX);
-            self.retry_after_ns = Some(now_ns.saturating_add(delay_ns));
-          }
+          self.retry_after = Some(now_instant() + reconnect_backoff_delay(self.fail_streak));
         }
         self.last_err = Some(err.to_string().into());
         Some(Err(err))
@@ -421,11 +417,11 @@ impl<D: UdpDriver + 'static, C: RpcConn + 'static> ObjPeerConn<D, C> {
         paths_dirty: false,
         connecting: false,
         fail_streak: 0,
-        retry_after_ns: None,
+        retry_after: None,
         last_err: None,
         stream_limit_gen: 0,
         stream_limit_streak: 0,
-        stream_limit_evict_ns: None,
+        stream_limit_evict_at: None,
       }),
       connect_notify: Notify::new(),
     }
@@ -538,17 +534,14 @@ impl<D: UdpDriver + 'static, C: RpcConn + 'static> ObjPeerConn<D, C> {
     if st.stream_limit_streak < STREAM_LIMIT_EVICT_STREAK {
       return false;
     }
-    let Ok(now_ns) = try_now_ns() else {
-      st.stream_limit_streak = 0;
-      return true;
-    };
+    let now = now_instant();
     if st
-      .stream_limit_evict_ns
-      .is_some_and(|last| now_ns.saturating_sub(last) < STREAM_LIMIT_EVICT_COOLDOWN_NS)
+      .stream_limit_evict_at
+      .is_some_and(|last| now.saturating_duration_since(last) < STREAM_LIMIT_EVICT_COOLDOWN)
     {
       return false;
     }
-    st.stream_limit_evict_ns = Some(now_ns);
+    st.stream_limit_evict_at = Some(now);
     st.stream_limit_streak = 0;
     true
   }
@@ -648,9 +641,8 @@ impl<D: UdpDriver + 'static, C: RpcConn + 'static> ObjPeerConn<D, C> {
       let wait_seq = {
         let mut st = self.inner.borrow_mut();
         if !st.connecting {
-          if let Some(until_ns) = st.retry_after_ns
-            && let Ok(now_ns) = try_now_ns()
-            && now_ns < until_ns
+          if let Some(until) = st.retry_after
+            && now_instant() < until
           {
             let msg = st.last_err.clone().unwrap_or_else(|| {
               format!("obj peer {} reconnect in cooldown", st.path_metas[0].addr).into()
@@ -709,9 +701,6 @@ impl<D: UdpDriver + 'static, C: RpcConn + 'static> ObjPeerConn<D, C> {
   }
 }
 
-pub(crate) type ReconnectFut<'a, C> =
-  Pin<Box<dyn Future<Output = ObjResult<(u64, BulkClient<C>)>> + 'a>>;
-
 pub(crate) enum RemoteEndpoint<D: UdpDriver, C: RpcConn = PlainConn<D>> {
   Static(BulkClient<C>, u16),
   Pool(Rc<ObjPeerConn<D, C>>),
@@ -749,11 +738,11 @@ impl<D: UdpDriver + 'static, C: RpcConn + 'static> RemoteEndpoint<D, C> {
     }
   }
 
-  pub(crate) fn reconnect(&self) -> ReconnectFut<'_, C> {
+  pub(crate) async fn reconnect(&self) -> ObjResult<(u64, BulkClient<C>)> {
     match self {
-      Self::Static(client, _) => Box::pin(async move { Ok((0, client.clone())) }),
-      Self::Pool(conn) => Box::pin(conn.connect_or_wait(None)),
-      Self::Volume(conn, _, timeout) => Box::pin(conn.connect_or_wait(Some(*timeout))),
+      Self::Static(client, _) => Ok((0, client.clone())),
+      Self::Pool(conn) => conn.connect_or_wait(None).await,
+      Self::Volume(conn, _, timeout) => conn.connect_or_wait(Some(*timeout)).await,
     }
   }
 

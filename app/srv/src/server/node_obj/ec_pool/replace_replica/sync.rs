@@ -3,7 +3,10 @@
 use core::future::Future;
 
 use anydb_obj_disk::DiskObjStore;
-use anydb_obj_wal_rep::{ReplicaProbe, WriteVer, probe_replica};
+use anydb_obj_wal_rep::{
+  ReplicaProbe, WriteVer, probe_replica,
+  wire::{BLOB_PREFIX, RecordKind, SlotState, StateEntry, blob_key_str, parse_blob_key},
+};
 use anydb_spi_obj::{
   CodecKind, ListCursor, ListPageReq, ObjErr, ObjKey, ObjResult, ObjStore, PutCond, VolStore,
 };
@@ -12,10 +15,7 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use super::{
   super::{EcPoolLayout, POOL_LAYOUT_KEY, layout::format_vol_endpoint},
   MPOOL_LAYOUT_KEY,
-  codec::{
-    BLOB_PREFIX, RecordKind, SlotRecord, StateEntry, VOL_OWNER_KEY, VolOwnerStamp, blob_key,
-    decode_pevo, encode_pevo, parse_blob_key, parse_key,
-  },
+  codec::{VOL_OWNER_KEY, VolOwnerStamp, decode_pevo, encode_pevo, parse_key},
 };
 use crate::error::{Error, Result};
 
@@ -127,7 +127,8 @@ async fn copy_entry_blob<B: ObjStore>(
   if entry.kind != RecordKind::Live {
     return Ok(false);
   }
-  let bkey = blob_key(logical_key, entry.ver)?;
+  let bkey = blob_key_str(logical_key, entry.ver)
+    .map_err(|err| Error::Server(format!("invalid blob key `{logical_key}`: {err}")))?;
   if verify_blob_present(&new_drive.store, &bkey, entry).await? {
     return Ok(false);
   }
@@ -229,12 +230,12 @@ pub(super) async fn phase1_sync_metadata<B: ReplicaFlush>(
       continue;
     };
     let mkey = parse_key(&raw_mkey)?;
-    let mut merged = SlotRecord::default();
+    let mut merged = SlotState::default();
     let mut saw_any = false;
     for src in surviving {
       match src.store.get(&mkey).await {
         Ok(obj) => {
-          let state = SlotRecord::decode(&obj.data).map_err(|err| {
+          let state = SlotState::decode(&obj.data).map_err(|err| {
             Error::Server(format!(
               "decode slot `{raw_mkey}` on surviving drive: {err}"
             ))
@@ -255,7 +256,7 @@ pub(super) async fn phase1_sync_metadata<B: ReplicaFlush>(
     }
     let existing_raw = match new_drive.store.get(&mkey).await {
       Ok(obj) => {
-        if let Ok(state) = SlotRecord::decode(&obj.data) {
+        if let Ok(state) = SlotState::decode(&obj.data) {
           merged.merge_from(state);
         }
         Some(obj.data)
@@ -337,7 +338,8 @@ pub(super) async fn switch_one_replica<B: ReplicaFlush>(
     return Ok(false);
   }
   if !pecl_ready {
-    let bkey = blob_key(POOL_LAYOUT_KEY, plan.target_ver)?;
+    let bkey = blob_key_str(POOL_LAYOUT_KEY, plan.target_ver)
+      .map_err(|err| Error::Server(format!("invalid layout blob key: {err}")))?;
     match drive
       .store
       .put(

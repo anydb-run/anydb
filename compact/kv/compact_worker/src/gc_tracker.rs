@@ -13,12 +13,9 @@ use crate::usage_acc::{read_le, read_u32_le};
 
 const GC_PENDING_MAGIC: [u8; 4] = *b"AGCP";
 
-/// Maximum encoded byte size of one persisted `gc_pending.acmp` object.
-pub const GC_PENDING_MAX_BYTES: usize = 256 * 1024;
-/// Default global tracked-entry capacity for orphan trackers.
-pub const DEFAULT_GC_MAX_ENTRIES: usize = 65_536;
-/// Default per-scope tracked-entry quota for orphan trackers.
-pub const DEFAULT_GC_SCOPE_QUOTA: usize = 4_096;
+const GC_PENDING_MAX_BYTES: usize = 256 * 1024;
+pub(crate) const DEFAULT_GC_MAX_ENTRIES: usize = 65_536;
+pub(crate) const DEFAULT_GC_SCOPE_QUOTA: usize = 4_096;
 
 type PersistedScopeEntries = (Vec<(u64, u64)>, u64);
 type PreparedCandidates = (Vec<(SstId, u64)>, usize);

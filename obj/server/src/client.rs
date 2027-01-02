@@ -458,6 +458,18 @@ impl<D: UdpDriver + 'static, S, C: RpcConn + 'static> PeerObjClient<D, S, C> {
     cond: &DeleteCond,
   ) -> ObjResult<bool> {
     let idem_key = self.alloc_idem_key();
+    self
+      .remote_delete_with_idem(remote, key, cond, idem_key)
+      .await
+  }
+
+  async fn remote_delete_with_idem(
+    &self,
+    remote: RemoteTarget<'_, D, C>,
+    key: &ObjKey,
+    cond: &DeleteCond,
+    idem_key: u64,
+  ) -> ObjResult<bool> {
     let mut req = DeleteReq::from_cond(0, key, cond);
     let resp: DeleteResp = call_with_reconnect(
       remote.endpoint,
@@ -651,6 +663,26 @@ impl<D: UdpDriver + 'static, S: ObjStore, C: RpcConn + 'static> PeerObjClient<D,
       Err(remote) => {
         self
           .remote_put_with_idem(remote, key, data, cond, idem_key)
+          .await
+      }
+    }
+  }
+
+  /// Deletes an object using an explicit idempotency key for safe deduplication.
+  pub async fn delete_with_idem(
+    &self,
+    key: &ObjKey,
+    cond: DeleteCond,
+    idem_key: u64,
+  ) -> ObjResult<bool> {
+    match self.target.resolve() {
+      Ok(s) => {
+        self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
+        s.delete(key, cond).await
+      }
+      Err(remote) => {
+        self
+          .remote_delete_with_idem(remote, key, &cond, idem_key)
           .await
       }
     }

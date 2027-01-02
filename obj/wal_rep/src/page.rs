@@ -10,7 +10,9 @@ use hio_exec::yield_now;
 
 use crate::{
   quorum::{RaceBudgetOutcome, race_slice, race_slice_budget},
-  record::{RecordKind, SlotState, StateEntry, blob_key, meta_prefix, strip_meta_key},
+  record::{
+    RecordKind, SlotState, StateEntry, blob_key, merge_committed_vote, meta_prefix, strip_meta_key,
+  },
   replica::{RepairOutcome, WalRepStore},
 };
 
@@ -67,30 +69,14 @@ impl Vote {
     let Some(entry) = slot.committed else {
       return Ok(());
     };
-    if self.best.is_none_or(|best| entry.ver > best.ver) {
-      self.best = Some(entry);
-      self.best_data = slot.committed_data;
-      self.holder_li.clear();
-      self.holder_li.push(replica);
-    } else if self.best.is_some_and(|best| entry.ver == best.ver) {
-      if self.best != Some(entry) {
-        return Err(ObjErr::Protocol(
-          "conflicting committed replica records".into(),
-        ));
-      }
-      if let (Some(existing), Some(incoming)) = (&self.best_data, &slot.committed_data)
-        && existing != incoming
-      {
-        return Err(ObjErr::Protocol(
-          "conflicting committed inline replica payloads".into(),
-        ));
-      }
-      if self.best_data.is_none() && slot.committed_data.is_some() {
-        self.best_data = slot.committed_data;
-      }
-      self.holder_li.push(replica);
-    }
-    Ok(())
+    merge_committed_vote(
+      &mut self.best,
+      &mut self.best_data,
+      &mut self.holder_li,
+      replica,
+      entry,
+      slot.committed_data,
+    )
   }
 
   fn unresolved(&self) -> bool {
@@ -358,10 +344,6 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           break 'scan true;
         }
         if let Some(bytes) = inline_data {
-          if bytes.len() as u64 != entry.size_byte {
-            return Err(ObjErr::Protocol("wal inline payload size mismatch".into()));
-          }
-          entry.checksum.verify(&bytes)?;
           if !budget.reserve(&key, entry.size_byte)? {
             break 'scan true;
           }

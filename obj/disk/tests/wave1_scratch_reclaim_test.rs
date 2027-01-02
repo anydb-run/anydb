@@ -11,8 +11,7 @@ use std::{
 
 use anydb_mock_obj::MemVolStore;
 use anydb_obj_disk::{
-  DirCacheMode, DiskCfg, DiskObjStore, SyncPolicy, seg_proto::SUPERBLOCK_GUARD_SIZE,
-  vol::DirSegVol,
+  DirCacheMode, DiskCfg, DiskObjStore, SyncPolicy, seg_proto::SUPERBLOCK_GUARD_SIZE, vol::DirSegVol,
 };
 use anydb_spi_obj::{ChecksumAlg, CodecKind, ObjKey, ObjStore, PutCond, VolStore};
 use hio::{Runtime, time::now_ns};
@@ -27,7 +26,10 @@ fn temp_root(tag: &str) -> PathBuf {
   let nanos = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_nanos());
-  temp_dir().join(format!("anydb-wave1-scratch-{tag}-{}-{nanos}", process::id()))
+  temp_dir().join(format!(
+    "anydb-wave1-scratch-{tag}-{}-{nanos}",
+    process::id()
+  ))
 }
 
 struct CleanDir(PathBuf);
@@ -41,7 +43,7 @@ impl Drop for CleanDir {
 #[test]
 fn store_scratch_shrinks_burst_and_releases_after_60s() -> TestResult {
   let dir = CleanDir(temp_root("store"));
-  let seg_bytes = 64 * 1024_u64;
+  let seg_bytes = 512 * 1024_u64;
   let cap = SUPERBLOCK_GUARD_SIZE as u64 + 8 * seg_bytes;
   let mem = MemVolStore::new(cap, 4096)?;
   let cfg = DiskCfg {
@@ -55,9 +57,19 @@ fn store_scratch_shrinks_burst_and_releases_after_60s() -> TestResult {
     let store = DiskObjStore::open_with_vol_and_seg(cfg, mem, seg_bytes).await?;
     assert!(!store.scratch_has_reclaim());
 
-    // Oversized write buffer returned after a burst must shrink down before retaining.
-    store.restore_write_scratch_for_test(vec![1_u8; 256 * 1024]);
-    assert!(store.scratch_caps().0 <= STEADY_CAP * 2);
+    // Oversized write burst (> STEADY_CAP) must shrink down before retaining in write_scratch.
+    let burst_key = ObjKey::parse("wave1/scratch/burst")?;
+    let burst_payload = vec![0xA5_u8; 256 * 1024];
+    store
+      .put(
+        &burst_key,
+        &burst_payload,
+        PutCond::if_absent().with_codec(CodecKind::Raw),
+      )
+      .await?;
+    assert_eq!(store.get(&burst_key).await?.data, burst_payload);
+    let write_cap = store.scratch_caps().0;
+    assert!(write_cap > 0 && write_cap <= STEADY_CAP * 2);
     assert!(store.scratch_has_reclaim());
 
     let key = ObjKey::parse("wave1/scratch/obj")?;

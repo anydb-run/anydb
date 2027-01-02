@@ -2,6 +2,7 @@
 
 use core::{
   cell::{Cell, RefCell},
+  hash::{Hash, Hasher},
   mem::size_of,
 };
 
@@ -31,13 +32,42 @@ pub struct CatalogPageCacheStats {
   pub resident_bytes: usize,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PageCacheKey {
   pub(crate) store_id: u64,
   pub(crate) epoch: u64,
   pub(crate) prefix: Box<str>,
   pub(crate) start_after: Option<Box<str>>,
   pub(crate) limit: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PageCacheKeyRef<'a> {
+  pub(crate) store_id: u64,
+  pub(crate) epoch: u64,
+  pub(crate) prefix: &'a str,
+  pub(crate) start_after: Option<&'a str>,
+  pub(crate) limit: usize,
+}
+
+impl PageCacheKey {
+  #[inline]
+  fn as_ref(&self) -> PageCacheKeyRef<'_> {
+    PageCacheKeyRef {
+      store_id: self.store_id,
+      epoch: self.epoch,
+      prefix: self.prefix.as_ref(),
+      start_after: self.start_after.as_deref(),
+      limit: self.limit,
+    }
+  }
+}
+
+impl Hash for PageCacheKey {
+  #[inline]
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    self.as_ref().hash(state);
+  }
 }
 
 #[derive(Clone)]
@@ -55,6 +85,20 @@ struct CorePageCacheState {
   evictions: u64,
 }
 
+fn dec_store_cnt(per_store_cnt: &mut HashMap<u64, usize>, store_id: u64) {
+  if let Some(cnt) = per_store_cnt.get_mut(&store_id) {
+    if *cnt <= 1 {
+      per_store_cnt.remove(&store_id);
+    } else {
+      *cnt -= 1;
+    }
+  }
+}
+
+fn inc_store_cnt(per_store_cnt: &mut HashMap<u64, usize>, store_id: u64) {
+  *per_store_cnt.entry(store_id).or_insert(0) += 1;
+}
+
 impl CorePageCacheState {
   fn new() -> Self {
     let sieve = match WSieve::try_new(MAX_CORE_PAGE_CACHE_ENTRIES, MAX_CORE_PAGE_CACHE_BYTES) {
@@ -69,20 +113,6 @@ impl CorePageCacheState {
       invalidations: 0,
       evictions: 0,
     }
-  }
-
-  fn dec_store(&mut self, store_id: u64) {
-    if let Some(cnt) = self.per_store_cnt.get_mut(&store_id) {
-      if *cnt <= 1 {
-        self.per_store_cnt.remove(&store_id);
-      } else {
-        *cnt -= 1;
-      }
-    }
-  }
-
-  fn inc_store(&mut self, store_id: u64) {
-    *self.per_store_cnt.entry(store_id).or_insert(0) += 1;
   }
 }
 
@@ -127,18 +157,23 @@ fn page_weight(key: &PageCacheKey, page: &ReadPage) -> usize {
     .max(1)
 }
 
-pub(crate) fn lookup_page_cache(key: &PageCacheKey) -> Option<ReadPage> {
+pub(crate) fn lookup_page_cache(key: PageCacheKeyRef<'_>) -> Option<ReadPage> {
+  let hash = WSieve::<PageCacheKey, CachedPage>::hash_key(&key);
   CORE_PAGE_CACHE
     .try_with(|cell| {
       let Ok(mut state) = cell.try_borrow_mut() else {
         return None;
       };
-      if let Some(hit) = state.sieve.get(key).cloned() {
+      if let Some(hit) = state.sieve.touch_hashed(
+        hash,
+        |k| k.as_ref() == key,
+        |cached| ReadPage {
+          item_li: cached.items.clone(),
+          next_cursor: cached.next_cursor.clone(),
+        },
+      ) {
         state.hits = state.hits.saturating_add(1);
-        Some(ReadPage {
-          item_li: hit.items,
-          next_cursor: hit.next_cursor,
-        })
+        Some(hit)
       } else {
         state.misses = state.misses.saturating_add(1);
         None
@@ -162,20 +197,16 @@ pub(crate) fn insert_page_cache(key: PageCacheKey, page: &ReadPage) {
       items: page.item_li.clone(),
       next_cursor: page.next_cursor.clone(),
     };
-    let mut evicted_stores = Vec::new();
-    let mut evicted_cnt = 0_u64;
-    let replaced = state
-      .sieve
-      .insert_on_evict(key, val, weight, |evicted_key, _, _| {
-        evicted_stores.push(evicted_key.store_id);
-        evicted_cnt = evicted_cnt.saturating_add(1);
-      });
-    state.evictions = state.evictions.saturating_add(evicted_cnt);
-    for evicted_store in evicted_stores {
-      state.dec_store(evicted_store);
-    }
+    let state_ref = &mut *state;
+    let sieve = &mut state_ref.sieve;
+    let per_store_cnt = &mut state_ref.per_store_cnt;
+    let evictions = &mut state_ref.evictions;
+    let replaced = sieve.insert_on_evict(key, val, weight, |evicted_key, _, _| {
+      *evictions = evictions.saturating_add(1);
+      dec_store_cnt(per_store_cnt, evicted_key.store_id);
+    });
     if matches!(replaced, Ok(None)) {
-      state.inc_store(store_id);
+      inc_store_cnt(per_store_cnt, store_id);
     }
   });
 }
@@ -200,16 +231,17 @@ pub(crate) fn invalidate_store_pages(store_id: u64) {
 pub(crate) fn core_page_cache_stats() -> CatalogPageCacheStats {
   CORE_PAGE_CACHE
     .try_with(|cell| {
-      cell
-        .try_borrow()
-        .map_or_else(|_| CatalogPageCacheStats::default(), |state| CatalogPageCacheStats {
+      cell.try_borrow().map_or_else(
+        |_| CatalogPageCacheStats::default(),
+        |state| CatalogPageCacheStats {
           hits: state.hits,
           misses: state.misses,
           invalidations: state.invalidations,
           evictions: state.evictions,
           resident_entries: state.sieve.len(),
           resident_bytes: state.sieve.weight(),
-        })
+        },
+      )
     })
     .unwrap_or_default()
 }

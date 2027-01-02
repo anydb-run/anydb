@@ -15,7 +15,6 @@ use crate::{
 };
 
 /// Integration-test handle exposing `SegLsmState` ordered index verification against full scans.
-#[doc(hidden)]
 #[derive(Default)]
 pub struct SegIndexCheck {
   state: SegLsmState,

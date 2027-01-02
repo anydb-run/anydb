@@ -48,7 +48,7 @@ pub(crate) fn calc_max_stream_obj_bytes(seg_bytes: u64) -> u64 {
 
 impl<V: VolStore> DiskObjStore<V> {
   fn should_refresh_shared_fence_cache(&self) -> bool {
-    self.handle_lease.is_shared() && !self.sync_group.staged.borrow().active
+    self.needs_catalog_refresh() && !self.sync_group.staged.borrow().active
   }
 
   async fn refresh_shared_fence_cache(&self) -> ObjResult<()> {

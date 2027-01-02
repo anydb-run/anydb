@@ -5,8 +5,8 @@ use std::{
   collections::BTreeMap,
   env::temp_dir,
   fs::{
-    File, create_dir_all, read as std_read, read_dir, remove_dir_all, remove_file, rename,
-    write as std_write,
+    File, OpenOptions, create_dir_all, read as std_read, read_dir, remove_dir_all, remove_file,
+    rename, write as std_write,
   },
   future::Future,
   io::ErrorKind,
@@ -56,14 +56,34 @@ async fn vol_conformance_mem_and_dir_seg() {
 
   let tmp = TempDir::new("dir_seg");
   let seg_dir = tmp.0.join("segments");
-  let dir_vol = DirSegVol::open(&seg_dir, 4096, 16 * 1024, 64 * 1024)
+  let seg_bytes = 16 * 1024_u64;
+  let dir_vol = DirSegVol::open(&seg_dir, 4096, seg_bytes, 64 * 1024)
     .await
     .unwrap();
   assert_eq!(dir_vol.vol_kind(), VolKind::DirSeg);
   verify_vol_store(&dir_vol).await.unwrap();
-  verify_vol_grow(&dir_vol, |new_cap| dir_vol.grow_to(new_cap))
-    .await
-    .unwrap();
+  verify_vol_grow(&dir_vol, |new_cap| {
+    let seg_dir = seg_dir.clone();
+    async move {
+      let last_off = new_cap.saturating_sub(1);
+      let last_idx = last_off / seg_bytes;
+      let needed_len = ((last_off % seg_bytes) + 1).min(seg_bytes);
+      let seg_path = seg_dir.join(format!("seg_{last_idx:06}.dat"));
+      let f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&seg_path)
+        .map_err(|e| VolErr::Backend(Box::from(e.to_string())))?;
+      f.set_len(needed_len)
+        .map_err(|e| VolErr::Backend(Box::from(e.to_string())))?;
+      f.sync_data()
+        .map_err(|e| VolErr::Backend(Box::from(e.to_string())))?;
+      Ok(())
+    }
+  })
+  .await
+  .unwrap();
 }
 
 #[hio::test]

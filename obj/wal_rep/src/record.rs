@@ -10,6 +10,7 @@ use anydb_spi_obj::{
 };
 use anydb_spi_type::Epoch;
 use byte_b64::B64_ORD;
+use ihash::hash64;
 
 /// Maximum payload size in bytes inlined directly into `m/{key}` slot records.
 pub const INLINE_META_MAX: usize = 4096;
@@ -28,7 +29,8 @@ const VALID_SLOT_FLAGS: u8 =
 const FLAG_KIND_TOMBSTONE: u8 = 1 << 5;
 
 const META_PREFIX: &str = "m/";
-const BLOB_PREFIX: &str = "d/";
+/// Key prefix for external versioned payload blobs `d/{packed_ver}/{key}`.
+pub const BLOB_PREFIX: &str = "d/";
 const B64_INVALID: u8 = 0xFF;
 
 const B64_ORD_DEC: [u8; 256] = {
@@ -56,8 +58,10 @@ pub struct WriteVer {
 
 /// Entry state stored inside a quorum slot record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RecordKind {
+pub enum RecordKind {
+  /// Live object entry carrying payload metadata.
   Live,
+  /// Logical delete tombstone retaining version ordering.
   Tombstone,
 }
 
@@ -146,15 +150,23 @@ fn take_u8(src: &mut &[u8]) -> ObjResult<u8> {
 
 /// Committed or prepared version descriptor persisted in `m/{key}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StateEntry {
-  pub(crate) ver: WriteVer,
-  pub(crate) kind: RecordKind,
-  pub(crate) size_byte: u64,
-  pub(crate) etag: u64,
-  pub(crate) checksum: Checksum,
-  pub(crate) codec: CodecKind,
-  pub(crate) high_entropy_hint: bool,
-  pub(crate) stream_class: StreamClass,
+pub struct StateEntry {
+  /// Unique monotonic write version stamp.
+  pub ver: WriteVer,
+  /// Live payload or tombstone marker.
+  pub kind: RecordKind,
+  /// Uncompressed object payload byte length.
+  pub size_byte: u64,
+  /// Version-bound unary ETag for fast integrity verification.
+  pub etag: u64,
+  /// Payload integrity checksum.
+  pub checksum: Checksum,
+  /// Physical storage compression codec tag.
+  pub codec: CodecKind,
+  /// Hint indicating whether payload compression is ineffective.
+  pub high_entropy_hint: bool,
+  /// Workload temperature hint for downstream tiering.
+  pub stream_class: StreamClass,
 }
 
 impl StateEntry {
@@ -236,15 +248,15 @@ impl StateEntry {
 
 /// Monotonic two-slot state persisted for each logical key under `m/{key}`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct SlotState {
+pub struct SlotState {
   /// Highest quorum-committed entry (live or tombstone). Never overwritten by a prepare.
-  pub(crate) committed: Option<StateEntry>,
+  pub committed: Option<StateEntry>,
   /// Inline payload bytes for `committed` when stored directly inside `m/{key}`.
-  pub(crate) committed_data: Option<Vec<u8>>,
+  pub committed_data: Option<Vec<u8>>,
   /// Optional higher prepared entry awaiting commit proof.
-  pub(crate) prepared: Option<StateEntry>,
+  pub prepared: Option<StateEntry>,
   /// Inline payload bytes for `prepared` when stored directly inside `m/{key}`.
-  pub(crate) prepared_data: Option<Vec<u8>>,
+  pub prepared_data: Option<Vec<u8>>,
 }
 
 impl SlotState {
@@ -306,7 +318,8 @@ impl SlotState {
     self
   }
 
-  pub(crate) fn encode(&self) -> Vec<u8> {
+  /// Encodes this slot state into compact binary `m/{key}` wire format.
+  pub fn encode(&self) -> Vec<u8> {
     let mut flags = 0_u8;
     let mut total = SLOT_HEADER_LEN;
     let c_inline = if self.committed.is_some() {
@@ -353,7 +366,8 @@ impl SlotState {
     out
   }
 
-  pub(crate) fn decode(raw: &[u8]) -> ObjResult<Self> {
+  /// Decodes and validates a binary `m/{key}` slot record including inline checksums.
+  pub fn decode(raw: &[u8]) -> ObjResult<Self> {
     if raw.is_empty() {
       return Err(ObjErr::Corrupt {
         expected: SLOT_HEADER_LEN as u32,
@@ -474,6 +488,81 @@ impl SlotState {
       prepared_data,
     })
   }
+
+  /// Monotonically merges `other` slot state into `self`, preserving inline payloads and pruning
+  /// any superseded `prepared` entry.
+  pub fn merge_from(&mut self, other: Self) {
+    if let Some(c) = other.committed {
+      if self.committed.is_none_or(|cur| c.ver > cur.ver) {
+        self.committed = Some(c);
+        self.committed_data = other.committed_data;
+      } else if self.committed == Some(c)
+        && self.committed_data.is_none()
+        && other.committed_data.is_some()
+      {
+        self.committed_data = other.committed_data;
+      }
+    }
+    if let Some(p) = other.prepared {
+      if self.prepared.is_none_or(|cur| p.ver > cur.ver) {
+        self.prepared = Some(p);
+        self.prepared_data = other.prepared_data;
+      } else if self.prepared == Some(p)
+        && self.prepared_data.is_none()
+        && other.prepared_data.is_some()
+      {
+        self.prepared_data = other.prepared_data;
+      }
+    }
+    if let (Some(c), Some(p)) = (self.committed, self.prepared)
+      && (p.ver <= c.ver || p.ver.seq <= c.ver.seq)
+    {
+      self.prepared = None;
+      self.prepared_data = None;
+    }
+  }
+}
+
+/// Computes the deterministic version-bound unary ETag for `data` at sequence `seq`.
+#[inline]
+pub fn unary_etag(data: &[u8], seq: u64) -> u64 {
+  hash64(data) ^ seq
+}
+
+/// Merges one replica's committed [`StateEntry`] and optional inline payload into `best`/`holder_li`,
+/// rejecting same-version metadata or inline payload conflicts across replicas.
+pub(crate) fn merge_committed_vote(
+  best: &mut Option<StateEntry>,
+  best_data: &mut Option<Vec<u8>>,
+  holder_li: &mut Vec<usize>,
+  replica: usize,
+  entry: StateEntry,
+  incoming_data: Option<Vec<u8>>,
+) -> ObjResult<()> {
+  if best.is_none_or(|cur| entry.ver > cur.ver) {
+    *best = Some(entry);
+    *best_data = incoming_data;
+    holder_li.clear();
+    holder_li.push(replica);
+  } else if best.is_some_and(|cur| entry.ver == cur.ver) {
+    if *best != Some(entry) {
+      return Err(ObjErr::Protocol(
+        "conflicting committed replica records".into(),
+      ));
+    }
+    if let (Some(existing), Some(incoming)) = (best_data.as_ref(), incoming_data.as_ref())
+      && existing != incoming
+    {
+      return Err(ObjErr::Protocol(
+        "conflicting committed inline replica payloads".into(),
+      ));
+    }
+    if best_data.is_none() && incoming_data.is_some() {
+      *best_data = incoming_data;
+    }
+    holder_li.push(replica);
+  }
+  Ok(())
 }
 
 /// Builds the replica metadata key `m/{key}`.
@@ -661,7 +750,7 @@ fn decode_compact_ver(tok: &[u8]) -> Option<WriteVer> {
 ///
 /// Rejects malformed or non-canonical tokens, non-zero base64 trailing bits,
 /// trailing bytes after the four version varints, and empty logical keys.
-pub(crate) fn parse_blob_key(raw: &str) -> Option<(WriteVer, &str)> {
+pub fn parse_blob_key(raw: &str) -> Option<(WriteVer, &str)> {
   let rest = raw.strip_prefix(BLOB_PREFIX)?;
   let (tok, key) = rest.split_once('/')?;
   if key.is_empty() {
@@ -671,18 +760,23 @@ pub(crate) fn parse_blob_key(raw: &str) -> Option<(WriteVer, &str)> {
   Some((ver, key))
 }
 
-/// Builds the immutable compact version-bound payload blob key `d/{packed_ver}/{key}`.
-pub(crate) fn blob_key(key: &ObjKey, ver: WriteVer) -> ObjResult<ObjKey> {
+/// Builds the immutable compact version-bound payload blob key `d/{packed_ver}/{logical_key}`.
+pub fn blob_key_str(logical_key: &str, ver: WriteVer) -> ObjResult<ObjKey> {
   let (tok, tok_len) = encode_compact_ver(ver);
   let tok_str = from_utf8(&tok[..tok_len])
     .map_err(|_| ObjErr::Protocol("wal version token is not valid utf-8".into()))?;
   if tok_str.is_empty() {
     return Err(ObjErr::Protocol("wal version token is empty".into()));
   }
-  let mut raw = String::with_capacity(3 + tok_len + key.as_str().len());
+  let mut raw = String::with_capacity(3 + tok_len + logical_key.len());
   raw.push_str(BLOB_PREFIX);
   raw.push_str(tok_str);
   raw.push('/');
-  raw.push_str(key.as_str());
+  raw.push_str(logical_key);
   ObjKey::parse(&raw)
+}
+
+/// Builds the immutable compact version-bound payload blob key `d/{packed_ver}/{key}`.
+pub fn blob_key(key: &ObjKey, ver: WriteVer) -> ObjResult<ObjKey> {
+  blob_key_str(key.as_str(), ver)
 }

@@ -127,8 +127,6 @@ pub struct CompactStreamCfg<'a> {
 
 /// Four-byte format magic shared with `anydb_kv_format` (`ASST`).
 pub const SST_MAGIC: [u8; 4] = anydb_kv_format::SST_MAGIC;
-/// Supported SST binary format version shared with `anydb_kv_format`.
-pub const SST_VER: u16 = anydb_kv_format::FORMAT_VER;
 
 fn map_fmt_err(err: anydb_kv_format::FormatErr) -> CompactErr {
   CompactErr::Internal(err.to_string().into())
@@ -317,7 +315,9 @@ impl MergeStream {
       FilterKeyDomain::UserKeyPrefix => cmp_block_entry_prefix,
     };
     let tree = LoserTree::new(init_items, cmp_fn);
-    let drop_tombstone = ctx.job.target_level >= ctx.bottommost_level && ctx.can_drop_tombstones;
+    let drop_tombstone = ctx.job.target_level >= ctx.bottommost_level
+      && ctx.can_drop_tombstones
+      && (inherited_key_domain == FilterKeyDomain::FullKey || ctx.mvcc_safe_point_ts.is_some());
     // A plain Put may have the same bytes as a version or a logical tombstone.
     let mvcc_safe_point_ts = (drop_tombstone
       && inherited_key_domain == FilterKeyDomain::UserKeyPrefix)

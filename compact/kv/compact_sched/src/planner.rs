@@ -1,6 +1,9 @@
 //! Compaction plan generation with key-range overlap closure and canonical version ordering.
 
-use std::{cmp::Reverse, collections::BTreeSet};
+use std::{
+  cmp::Reverse,
+  collections::{BTreeMap, BTreeSet},
+};
 
 use anydb_kv_compact_spi::JobTierSpec;
 use anydb_kv_format::FilterKeyDomain;
@@ -81,6 +84,119 @@ pub struct LevelSnapshot {
   pub sst_li: Vec<SstMeta>,
 }
 
+struct LevelEntry {
+  idx: usize,
+  prefix_max_idx: usize,
+}
+
+struct LevelIndex<'a> {
+  snap: &'a LevelSnapshot,
+  domain: FilterKeyDomain,
+  levels: Vec<Vec<LevelEntry>>,
+}
+
+impl<'a> LevelIndex<'a> {
+  fn new(snap: &'a LevelSnapshot, domain: FilterKeyDomain) -> Self {
+    let max_lvl = snap.sst_li.iter().map(|s| s.level).max().unwrap_or(0);
+    let mut levels: Vec<Vec<LevelEntry>> = (0..=usize::from(max_lvl)).map(|_| Vec::new()).collect();
+    for (idx, sst) in snap.sst_li.iter().enumerate() {
+      levels[usize::from(sst.level)].push(LevelEntry {
+        idx,
+        prefix_max_idx: idx,
+      });
+    }
+    for entries in &mut levels {
+      entries.sort_by(|a, b| {
+        let sa = &snap.sst_li[a.idx];
+        let sb = &snap.sst_li[b.idx];
+        domain
+          .cmp_keys(&sa.min_key, &sb.min_key)
+          .then_with(|| domain.cmp_keys(&sa.max_key, &sb.max_key))
+          .then_with(|| sa.id.cmp(&sb.id))
+      });
+      if let Some(first) = entries.first() {
+        let mut best_max_idx = first.idx;
+        for entry in entries.iter_mut() {
+          if domain
+            .cmp_keys(
+              &snap.sst_li[entry.idx].max_key,
+              &snap.sst_li[best_max_idx].max_key,
+            )
+            .is_gt()
+          {
+            best_max_idx = entry.idx;
+          }
+          entry.prefix_max_idx = best_max_idx;
+        }
+      }
+    }
+    Self {
+      snap,
+      domain,
+      levels,
+    }
+  }
+
+  #[inline]
+  fn level_slice(&self, level: u8) -> &[LevelEntry] {
+    self
+      .levels
+      .get(usize::from(level))
+      .map_or(&[], Vec::as_slice)
+  }
+
+  fn overlap_candidate_range(&self, level: u8, min_key: &[u8], max_key: &[u8]) -> &[LevelEntry] {
+    let entries = self.level_slice(level);
+    let upper = entries.partition_point(|e| {
+      !self
+        .domain
+        .cmp_keys(&self.snap.sst_li[e.idx].min_key, max_key)
+        .is_gt()
+    });
+    if upper == 0 {
+      return &[];
+    }
+    let first_possible = entries[..upper].partition_point(|e| {
+      self
+        .domain
+        .cmp_keys(&self.snap.sst_li[e.prefix_max_idx].max_key, min_key)
+        .is_lt()
+    });
+    &entries[first_possible..upper]
+  }
+
+  fn for_each_overlap(&self, level: u8, min_key: &[u8], max_key: &[u8], mut f: impl FnMut(usize)) {
+    for entry in self.overlap_candidate_range(level, min_key, max_key) {
+      let sst = &self.snap.sst_li[entry.idx];
+      if !self.domain.cmp_keys(&sst.max_key, min_key).is_lt() {
+        f(entry.idx);
+      }
+    }
+  }
+
+  fn has_overlap_in_level(&self, level: u8, min_key: &[u8], max_key: &[u8]) -> bool {
+    self
+      .overlap_candidate_range(level, min_key, max_key)
+      .iter()
+      .any(|entry| {
+        !self
+          .domain
+          .cmp_keys(&self.snap.sst_li[entry.idx].max_key, min_key)
+          .is_lt()
+      })
+  }
+
+  fn has_deeper_overlap(&self, target_level: u8, min_key: &[u8], max_key: &[u8]) -> bool {
+    let start = usize::from(target_level).saturating_add(1);
+    for lvl in start..self.levels.len() {
+      if self.has_overlap_in_level(lvl as u8, min_key, max_key) {
+        return true;
+      }
+    }
+    false
+  }
+}
+
 /// Concrete compaction plan ready to be submitted into `.compactions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionPlan {
@@ -123,6 +239,10 @@ impl CompactionPlanner {
 
   pub(crate) const fn domain(&self) -> FilterKeyDomain {
     self.domain
+  }
+
+  pub(crate) const fn max_level(&self) -> u8 {
+    self.policy.max_level
   }
 
   pub(crate) fn job_tier(&self, target: u8, tier: Option<JobTierSpec>) -> Option<JobTierSpec> {
@@ -179,22 +299,40 @@ impl CompactionPlanner {
     in_flight: &BTreeSet<SstId>,
     gc_safe_point_ts: Option<u64>,
   ) -> Option<CompactionPlan> {
+    self.plan_with_watermarks(snap, in_flight, gc_safe_point_ts, &BTreeMap::new())
+  }
+
+  /// Selects the next compaction plan carrying an explicit MVCC `gc_safe_point_ts` watermark and
+  /// skipping bottommost SSTs already compacted at `>= gc_safe_point_ts`.
+  pub fn plan_with_watermarks(
+    &self,
+    snap: &LevelSnapshot,
+    in_flight: &BTreeSet<SstId>,
+    gc_safe_point_ts: Option<u64>,
+    settled_watermarks: &BTreeMap<SstId, u64>,
+  ) -> Option<CompactionPlan> {
     let safe_point = gc_safe_point_ts.filter(|&ts| ts != 0);
     if !snap.sst_li.iter().all(|s| s.valid_in(self.domain)) {
       return None;
     }
+    let index = LevelIndex::new(snap, self.domain);
 
-    let l0_seeds: Vec<usize> = snap
-      .sst_li
+    let l0_free: Vec<usize> = index
+      .level_slice(0)
       .iter()
-      .enumerate()
-      .filter(|(_, s)| s.level == 0 && !in_flight.contains(&s.id))
-      .map(|(idx, _)| idx)
+      .map(|e| e.idx)
+      .filter(|&idx| !in_flight.contains(&snap.sst_li[idx].id))
       .collect();
-    if l0_seeds.len() >= self.policy.l0_trigger_cnt {
+    if l0_free.len() >= self.policy.l0_trigger_cnt {
       let target = 1.min(self.policy.max_level);
       if let Some(plan) =
-        self.build_overlap_plan(snap, l0_seeds, (0, target), in_flight, safe_point)
+        self.build_overlap_plan(&index, l0_free, (0, target), in_flight, safe_point)
+      {
+        return Some(plan);
+      }
+      if let Some(subset) = self.find_l0_conflict_free_run(&index, target, in_flight)
+        && let Some(plan) =
+          self.build_overlap_plan(&index, subset, (0, target), in_flight, safe_point)
       {
         return Some(plan);
       }
@@ -204,19 +342,15 @@ impl CompactionPlanner {
       let budget = self.level_budget(level);
       let mut level_candidates = Vec::new();
       let mut level_bytes = 0_u64;
-      for (idx, s) in snap.sst_li.iter().enumerate() {
-        if s.level == level && !in_flight.contains(&s.id) {
+      for entry in index.level_slice(level) {
+        let s = &snap.sst_li[entry.idx];
+        if !in_flight.contains(&s.id) {
           level_bytes = level_bytes.saturating_add(s.size_byte);
-          let next_overlap_bytes: u64 = snap
-            .sst_li
-            .iter()
-            .filter(|next| {
-              next.level == level + 1
-                && next.overlaps_range(self.domain, s.min_key.as_slice(), s.max_key.as_slice())
-            })
-            .map(|next| next.size_byte)
-            .fold(0_u64, u64::saturating_add);
-          level_candidates.push((idx, next_overlap_bytes, s.size_byte, s.id));
+          let mut next_overlap_bytes = 0_u64;
+          index.for_each_overlap(level + 1, &s.min_key, &s.max_key, |next_idx| {
+            next_overlap_bytes = next_overlap_bytes.saturating_add(snap.sst_li[next_idx].size_byte);
+          });
+          level_candidates.push((entry.idx, next_overlap_bytes, s.size_byte, s.id));
         }
       }
       if level_bytes > budget {
@@ -232,7 +366,7 @@ impl CompactionPlanner {
         });
         for (seed_idx, ..) in level_candidates {
           if let Some(plan) = self.build_overlap_plan(
-            snap,
+            &index,
             vec![seed_idx],
             (level, level + 1),
             in_flight,
@@ -245,22 +379,29 @@ impl CompactionPlanner {
     }
 
     for (idx, sst) in snap.sst_li.iter().enumerate() {
-      let level_eligible = if safe_point.is_some() {
-        sst.level <= self.policy.max_level
+      let is_bottommost_src = sst.level >= self.policy.max_level;
+      let level_eligible = if is_bottommost_src {
+        safe_point.is_some()
+          && settled_watermarks
+            .get(&sst.id)
+            .is_none_or(|&done_sp| safe_point.is_some_and(|sp| sp > done_sp))
       } else {
-        sst.level < self.policy.max_level
+        true
       };
       if sst.tombstone_ratio_pct() >= self.policy.tombstone_pct
         && level_eligible
         && !in_flight.contains(&sst.id)
         && let Some(plan) = self.build_overlap_plan(
-          snap,
+          &index,
           vec![idx],
           (sst.level, (sst.level + 1).min(self.policy.max_level)),
           in_flight,
           safe_point,
         )
       {
+        if is_bottommost_src && !plan.can_drop_tombstones {
+          continue;
+        }
         return Some(plan);
       }
     }
@@ -285,14 +426,108 @@ impl CompactionPlanner {
     tier: &TierPolicy,
     in_flight: &BTreeSet<SstId>,
   ) -> Option<(CompactionPlan, JobTierSpec)> {
-    let plan = self.plan_with_in_flight(snap, in_flight)?;
+    self.plan_tiered_with_watermarks(
+      snap,
+      tier,
+      in_flight,
+      self.gc_safe_point_ts,
+      &BTreeMap::new(),
+    )
+  }
+
+  /// Selects the next tiered compaction plan carrying explicit safe-point and settled watermarks.
+  pub fn plan_tiered_with_watermarks(
+    &self,
+    snap: &LevelSnapshot,
+    tier: &TierPolicy,
+    in_flight: &BTreeSet<SstId>,
+    gc_safe_point_ts: Option<u64>,
+    settled_watermarks: &BTreeMap<SstId, u64>,
+  ) -> Option<(CompactionPlan, JobTierSpec)> {
+    let plan = self.plan_with_watermarks(snap, in_flight, gc_safe_point_ts, settled_watermarks)?;
     let spec = tier.resolve(plan.target_level).with_key_domain(self.domain);
     Some((plan, spec))
   }
 
+  fn find_l0_conflict_free_run(
+    &self,
+    index: &LevelIndex<'_>,
+    target: u8,
+    in_flight: &BTreeSet<SstId>,
+  ) -> Option<Vec<usize>> {
+    let l0 = index.level_slice(0);
+    let l1 = if target == 0 {
+      &[]
+    } else {
+      index.level_slice(target)
+    };
+    let (mut i, mut j) = (0_usize, 0_usize);
+    let mut cur_max: Option<&[u8]> = None;
+    let mut comp_l0 = Vec::new();
+    let mut comp_blocked = false;
+    let mut run_l0 = Vec::new();
+    let mut best_run = Vec::new();
+
+    while i < l0.len() || j < l1.len() {
+      let take_l0 = match (l0.get(i), l1.get(j)) {
+        (Some(a), Some(b)) => !self
+          .domain
+          .cmp_keys(
+            &index.snap.sst_li[a.idx].min_key,
+            &index.snap.sst_li[b.idx].min_key,
+          )
+          .is_gt(),
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => break,
+      };
+      let (idx, is_l0) = if take_l0 {
+        let idx = l0[i].idx;
+        i += 1;
+        (idx, true)
+      } else {
+        let idx = l1[j].idx;
+        j += 1;
+        (idx, false)
+      };
+      let sst = &index.snap.sst_li[idx];
+      if cur_max.is_some_and(|m| self.domain.cmp_keys(&sst.min_key, m).is_gt()) {
+        if !comp_blocked {
+          run_l0.extend(comp_l0.drain(..));
+        } else {
+          comp_l0.clear();
+          if run_l0.len() > best_run.len() {
+            best_run = core::mem::take(&mut run_l0);
+          } else {
+            run_l0.clear();
+          }
+        }
+        cur_max = None;
+        comp_blocked = false;
+      }
+      if cur_max.is_none_or(|m| self.domain.cmp_keys(&sst.max_key, m).is_gt()) {
+        cur_max = Some(sst.max_key.as_slice());
+      }
+      if in_flight.contains(&sst.id) {
+        comp_blocked = true;
+      } else if is_l0 {
+        comp_l0.push(idx);
+      }
+    }
+    if !comp_blocked {
+      run_l0.extend(comp_l0);
+    } else if run_l0.len() > best_run.len() {
+      best_run = core::mem::take(&mut run_l0);
+    }
+    if run_l0.len() > best_run.len() {
+      best_run = run_l0;
+    }
+    (!best_run.is_empty()).then_some(best_run)
+  }
+
   fn build_overlap_plan(
     &self,
-    snap: &LevelSnapshot,
+    index: &LevelIndex<'_>,
     seed_indices: Vec<usize>,
     (src_level, target_level): (u8, u8),
     in_flight: &BTreeSet<SstId>,
@@ -301,6 +536,7 @@ impl CompactionPlanner {
     if seed_indices.is_empty() {
       return None;
     }
+    let snap = index.snap;
     let mut selected = BTreeSet::new();
     let first = &snap.sst_li[seed_indices[0]];
     let mut range_min = first.min_key.as_slice();
@@ -318,23 +554,26 @@ impl CompactionPlanner {
 
     loop {
       let mut added = false;
-      for (idx, sst) in snap.sst_li.iter().enumerate() {
-        if selected.contains(&idx) {
-          continue;
-        }
-        if (sst.level == src_level || sst.level == target_level)
-          && sst.overlaps_range(self.domain, range_min, range_max)
-        {
-          selected.insert(idx);
-          if self.domain.cmp_keys(&sst.min_key, range_min).is_lt() {
-            range_min = sst.min_key.as_slice();
+      let mut next_min = range_min;
+      let mut next_max = range_max;
+      let mut visit = |idx: usize| {
+        if selected.insert(idx) {
+          let sst = &snap.sst_li[idx];
+          if self.domain.cmp_keys(&sst.min_key, next_min).is_lt() {
+            next_min = sst.min_key.as_slice();
           }
-          if self.domain.cmp_keys(&sst.max_key, range_max).is_gt() {
-            range_max = sst.max_key.as_slice();
+          if self.domain.cmp_keys(&sst.max_key, next_max).is_gt() {
+            next_max = sst.max_key.as_slice();
           }
           added = true;
         }
+      };
+      index.for_each_overlap(src_level, range_min, range_max, &mut visit);
+      if target_level != src_level {
+        index.for_each_overlap(target_level, range_min, range_max, &mut visit);
       }
+      range_min = next_min;
+      range_max = next_max;
       if !added {
         break;
       }
@@ -354,10 +593,7 @@ impl CompactionPlanner {
         .then_with(|| a.id.cmp(&b.id))
     });
 
-    let can_drop_tombstones = !snap
-      .sst_li
-      .iter()
-      .any(|s| s.level > target_level && s.overlaps_range(self.domain, range_min, range_max));
+    let can_drop_tombstones = !index.has_deeper_overlap(target_level, range_min, range_max);
 
     let input_sst_li = chosen.iter().map(|s| s.id).collect();
     let input_level_li = chosen.iter().map(|s| (s.level, s.id)).collect();

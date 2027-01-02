@@ -15,10 +15,7 @@ use hio_ctrl::{ExpBackoff, retry_cas_with};
 
 use crate::{
   codec::CompactionsRecord,
-  store::{
-    ALLOC_CAS_RETRY_LIMIT, CompactionsStore, find_owned_running, map_obj_err, max_sst_id_in_state,
-    validate_manifest_publish_fence,
-  },
+  store::{ALLOC_CAS_RETRY_LIMIT, CompactionsStore, find_owned_running, map_obj_err},
   subtask::{
     CompactionRange, JobExtMeta, JobTierSpec, SubcompactionCheckpoint, SubcompactionPlanSpec,
   },
@@ -661,6 +658,37 @@ fn validate_plan_fence(
   Ok(())
 }
 
+pub(crate) fn validate_manifest_publish_fence(
+  state: &CompactState,
+  exclude_ids: &[JobId],
+  job_manifest_ver: u64,
+  base_manifest_ver: u64,
+  published_manifest_ver: u64,
+) -> CompactResult<()> {
+  let version_claimed = anydb_spi_compact::is_publish_version_claimed(
+    &state.job_li,
+    exclude_ids,
+    base_manifest_ver,
+    published_manifest_ver,
+  );
+  anydb_spi_compact::validate_manifest_publish_fence(anydb_spi_compact::ManifestPublishFenceReq {
+    cur_manifest_ver: state.manifest_fence.manifest_ver,
+    min_wm_ver: state.watermark.min_manifest_ver,
+    job_manifest_ver,
+    base_manifest_ver,
+    published_manifest_ver,
+    version_claimed,
+  })
+}
+
+pub(crate) fn max_sst_id_in_state(state: &CompactState) -> u64 {
+  state
+    .job_li
+    .iter()
+    .flat_map(|j| j.input_sst_li.iter().chain(j.output_sst_li.iter()))
+    .fold(0_u64, |acc, id| acc.max(id.0))
+}
+
 fn validate_disjoint_specs(
   specs: &[SubcompactionPlanSpec],
   expected_cnt: u32,
@@ -697,4 +725,35 @@ fn validate_disjoint_specs(
     }
   }
   Ok(())
+}
+
+pub(crate) fn validate_manifest_publish_fence(
+  state: &CompactState,
+  exclude_ids: &[JobId],
+  job_manifest_ver: u64,
+  base_manifest_ver: u64,
+  published_manifest_ver: u64,
+) -> CompactResult<()> {
+  let version_claimed = anydb_spi_compact::is_publish_version_claimed(
+    &state.job_li,
+    exclude_ids,
+    base_manifest_ver,
+    published_manifest_ver,
+  );
+  anydb_spi_compact::validate_manifest_publish_fence(anydb_spi_compact::ManifestPublishFenceReq {
+    cur_manifest_ver: state.manifest_fence.manifest_ver,
+    min_wm_ver: state.watermark.min_manifest_ver,
+    job_manifest_ver,
+    base_manifest_ver,
+    published_manifest_ver,
+    version_claimed,
+  })
+}
+
+pub(crate) fn max_sst_id_in_state(state: &CompactState) -> u64 {
+  state
+    .job_li
+    .iter()
+    .flat_map(|j| j.input_sst_li.iter().chain(j.output_sst_li.iter()))
+    .fold(0_u64, |acc, id| acc.max(id.0))
 }

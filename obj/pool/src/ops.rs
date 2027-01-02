@@ -1,7 +1,7 @@
 //! Pool cluster deletion, epoch fencing, paginated listing, and [`ObjStore`] trait bridge.
 
 use core::time::Duration;
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
 use anydb_spi_obj::{
   CodecKind, DeleteCond, DeleteMatch, ListCursor, ListPage, ListPageReq, ObjData, ObjErr, ObjKey,
@@ -9,7 +9,7 @@ use anydb_spi_obj::{
   PackedNeedleRef as SpiPackedNeedleRef, PutCond, PutMatch, RangeSpec, ReadPageReq,
 };
 use anydb_spi_type::Epoch;
-use hio_exec::yield_now;
+use hio_exec::{now_instant, yield_now};
 use ihash::hash128;
 
 use crate::{
@@ -59,6 +59,8 @@ fn to_spi_seal_result(sealed: PackedSealMeta) -> PackSealResult {
 pub struct ListPageStep {
   /// Ordered live object metadata collected in this step (up to `req.limit`).
   pub page: ListPage,
+  /// Furthest logical key scanned before the first live item in `page`, or `cursor_progress` when empty.
+  pub pre_live_cursor: Option<ListCursor>,
   /// Furthest logical key scanned in this step (live or tombstone), safe as a resume cursor.
   pub cursor_progress: Option<ListCursor>,
   /// True when the scan stopped early due to `max_raw_pages` or `max_dur` before reaching `req.limit` or EOF.
@@ -285,9 +287,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           if let DeleteMatch::IfVersion(want_ver) = cond.match_cond {
             let logical_actual = self
               .load_latest_entry(key)
-              .await
-              .ok()
-              .flatten()
+              .await?
               .filter(|e| e.kind == EntryKind::Live)
               .map_or(actual, |e| e.loc.version);
             return Err(PoolErr::VersionConflict {
@@ -424,6 +424,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
           next_cursor: None,
           truncated: false,
         },
+        pre_live_cursor: req.start_after.clone(),
         cursor_progress: req.start_after.clone(),
         exhausted_budget: false,
         raw_pages_scanned: 0,
@@ -433,7 +434,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let meta = self.state.borrow().meta_store.clone();
     let want = req.limit.saturating_add(1);
     let page_budget = max_raw_pages.map(|n| n.max(1));
-    let start_at = Instant::now();
+    let start_at = now_instant();
     let mut scan = ListPageReq {
       prefix: format!("{OBJ_ENTRY_PREFIX}{}", req.prefix).into(),
       start_after: req
@@ -445,6 +446,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let mut item_li = Vec::with_capacity(scan.limit);
     let mut raw_pages_scanned = 0_usize;
     let mut raw_rows_scanned = 0_usize;
+    let mut pre_live_raw: Option<String> = None;
     let mut last_raw_logical: Option<String> = None;
     let mut exhausted_budget = false;
 
@@ -465,6 +467,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         let logical_raw = &raw[OBJ_ENTRY_PREFIX.len()..];
         let entry = PersistedObjEntry::decode(&row.data)?;
         if entry.kind == EntryKind::Live {
+          if item_li.is_empty() {
+            pre_live_raw = last_raw_logical.clone();
+          }
           let key = ObjKey::parse(logical_raw)?;
           item_li.push(loc_to_meta(key, entry.loc));
           if item_li.len() == want {
@@ -481,7 +486,9 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
         return Err(ObjErr::Protocol("invalid catalog page cursor".into()).into());
       }
       let hit_page_cap = page_budget.is_some_and(|cap| raw_pages_scanned >= cap);
-      let hit_dur_cap = max_dur.is_some_and(|dur| start_at.elapsed() >= dur);
+      let elapsed = now_instant().saturating_duration_since(start_at);
+      let hit_dur_cap =
+        max_dur.is_some_and(|dur| elapsed >= dur || (!item_li.is_empty() && elapsed >= dur / 2));
       if hit_page_cap || hit_dur_cap {
         exhausted_budget = true;
         break;
@@ -502,12 +509,18 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     } else {
       last_raw_logical.map(ListCursor::new)
     };
+    let pre_live_cursor = if item_li.is_empty() {
+      cursor_progress.clone()
+    } else {
+      pre_live_raw.map(ListCursor::new)
+    };
     Ok(ListPageStep {
       page: ListPage {
         item_li,
         next_cursor,
         truncated,
       },
+      pre_live_cursor,
       cursor_progress,
       exhausted_budget,
       raw_pages_scanned,

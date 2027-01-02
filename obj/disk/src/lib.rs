@@ -28,21 +28,17 @@ mod vol_bind;
 pub use anydb_spi_obj::DirectBypassReason;
 pub use catalog::{
   CATALOG_DIR, CATALOG_IDX_FILE, CATALOG_IDX_TMP_FILE, CATALOG_LOCK_FILE, CATALOG_WAL_FILE,
-  CatalogCheckpointStats, CatalogCursor, CatalogEntry, CatalogIndex, CatalogScanStats,
-  CheckpointMeta, STANDALONE_VOL_ID, prefix_upper_bound,
+  CatalogCheckpointStats, CatalogCursor, CatalogEntry, CatalogIndex, CatalogPageCacheStats,
+  CatalogScanStats, CheckpointMeta, STANDALONE_VOL_ID, WitnessFile, WitnessFs, WitnessIoFuture,
+  prefix_upper_bound, swap_witness_fs,
 };
-#[doc(hidden)]
-pub use catalog::CatalogPageCacheStats;
-#[doc(hidden)]
+/// Returns `(page_cache_stats, (resident_blocks, max_blocks))` for the current core.
 pub fn catalog_cache_stats() -> (CatalogPageCacheStats, (usize, usize)) {
   (
     catalog::core_page_cache_stats(),
     catalog::core_block_cache_usage(),
   )
 }
-#[doc(hidden)]
-pub use catalog::{WitnessFile, WitnessFs, WitnessIoFuture, swap_witness_fs};
-#[doc(hidden)]
 pub use catalog_sync::SegIndexCheck;
 pub use cfg::{
   DEFAULT_RAW_DEV_DIR, DiskCfg, MAX_RAW_DRIVE_PROBE, SyncPolicy, probe_raw_drive_li,

@@ -11,9 +11,9 @@ use std::{
 };
 
 use anydb_spi_obj::{
-  Checksum, ChecksumHasher, CodecKind, ListCursor, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta,
-  ObjResult, ObjStore, ObjStreamStore, PutCond, PutMatch, StreamGetReq, StreamPutInit,
-  UnsupportedPinned,
+  Checksum, ChecksumHasher, CodecKind, ListCursor, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE,
+  ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutCond, PutMatch, ReadPage,
+  ReadPageReq, StreamGetReq, StreamPutInit, UnsupportedPinned,
 };
 use ihash::{HashMap, HashMapExt, hash64};
 
@@ -21,9 +21,11 @@ use crate::{
   ops::MAX_SUPERSEDED_BLOB_RETRY,
   pin_inline_slots,
   quorum::{INLINE_QUORUM_SLOTS, pick_higher_stale, race_slice},
-  record::{RecordKind, StateEntry, blob_key, meta_key, meta_prefix, strip_meta_key},
+  record::{
+    INLINE_META_MAX, RecordKind, SlotState, StateEntry, blob_key, meta_key, meta_prefix,
+    strip_meta_key,
+  },
   replica::{PayloadWrite, WalRepStore, next_write_ver},
-  slot::read_slot_on,
 };
 
 struct StreamPipe {
@@ -241,13 +243,13 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         });
       }
 
-      type AgreedSlot<S> = Option<(u64, Checksum, S)>;
+      type AgreedSlot = Option<(u64, Checksum, usize)>;
       let mut keys = BTreeSet::new();
-      let mut agreed: HashMap<String, AgreedSlot<B>> = HashMap::new();
+      let mut agreed: HashMap<String, AgreedSlot> = HashMap::new();
       let mut seen_cnt: HashMap<String, usize> = HashMap::new();
       let mut any_more = false;
       let mut min_next: Option<String> = None;
-      for (_, store, page) in &pages {
+      for (page_pos, (_, _, page)) in pages.iter().enumerate() {
         for m in &page.item_li {
           if let Some(logical) = strip_meta_key(m.key.as_str()) {
             keys.insert(logical.to_owned());
@@ -256,7 +258,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
               None => {
                 agreed.insert(
                   logical.to_owned(),
-                  Some((m.size_byte, m.checksum, store.clone())),
+                  Some((m.size_byte, m.checksum, page_pos)),
                 );
               }
               Some(slot @ Some(_)) => {
@@ -281,6 +283,11 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         }
       }
 
+      let mut candidate_keys = Vec::new();
+      let mut fast_meta: Vec<Option<Option<ObjMeta>>> = Vec::new();
+      let mut store_chunks: Vec<(usize, Vec<usize>, Vec<ObjKey>)> = Vec::new();
+      let (mut cur_store, mut cur_idx, mut cur_keys, mut cur_kb, mut cur_db) =
+        (None, Vec::new(), Vec::new(), 0_usize, 0_usize);
       for raw in keys {
         if let Some(ref upper) = min_next
           && meta_prefix(&raw).as_str() > upper.as_str()
@@ -288,23 +295,83 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
           continue;
         }
         let key = ObjKey::parse(&raw)?;
-        let fast_meta = match (seen_cnt.get(&raw), agreed.get(&raw)) {
-          (Some(&cnt), Some(Some((_, _, store)))) if cnt == pages.len() => {
-            let mkey = meta_key(&key)?;
-            match read_slot_on(store, &mkey).await {
-              Ok(Some(snap)) if snap.state.prepared.is_none() => match snap.state.committed {
-                Some(entry) if entry.kind == RecordKind::Live => {
-                  Some(Some(entry.into_meta(key.clone())))
-                }
-                Some(_) => Some(None),
-                None => None,
-              },
-              _ => None,
-            }
+        let pos = candidate_keys.len();
+        candidate_keys.push(key);
+        fast_meta.push(None);
+        if let (Some(&cnt), Some(Some((exp_sz, _, store_pos)))) =
+          (seen_cnt.get(&raw), agreed.get(&raw))
+          && cnt == pages.len()
+        {
+          let mkey = meta_key(&candidate_keys[pos])?;
+          let klen = mkey.as_str().len();
+          let dlen = usize::try_from(*exp_sz)
+            .unwrap_or(MAX_SMALL_OBJ_BYTE)
+            .min(INLINE_META_MAX + 256);
+          if !cur_keys.is_empty()
+            && (cur_store != Some(*store_pos)
+              || cur_keys.len() >= ReadPageReq::MAX_ITEM
+              || cur_kb.saturating_add(klen) > 256 * 1024
+              || cur_db.saturating_add(dlen) > MAX_SMALL_OBJ_BYTE)
+          {
+            let sp = cur_store.unwrap_or(0);
+            store_chunks.push((
+              sp,
+              core::mem::take(&mut cur_idx),
+              core::mem::take(&mut cur_keys),
+            ));
+            (cur_kb, cur_db) = (0, 0);
           }
-          _ => None,
-        };
-        let resolved = match fast_meta {
+          cur_store = Some(*store_pos);
+          cur_kb = cur_kb.saturating_add(klen);
+          cur_db = cur_db.saturating_add(dlen);
+          cur_idx.push(pos);
+          cur_keys.push(mkey);
+        }
+      }
+      if !cur_keys.is_empty() {
+        store_chunks.push((cur_store.unwrap_or(0), cur_idx, cur_keys));
+      }
+
+      if !store_chunks.is_empty() {
+        let mut chunk_res: Vec<Option<ReadPage>> = vec![None; store_chunks.len()];
+        let _ = race_slice(
+          &store_chunks,
+          |cidx, (store_pos, _, mkeys)| {
+            let store = &pages[*store_pos].1;
+            async move { (cidx, store.read_page(ReadPageReq::KeyList(mkeys)).await) }
+          },
+          |_, (cidx, res)| {
+            if let Ok(read_page) = res {
+              chunk_res[cidx] = Some(read_page);
+            }
+            ControlFlow::<()>::Continue(())
+          },
+        )
+        .await;
+        for ((_, item_pos_li, mkeys), read_opt) in store_chunks.into_iter().zip(chunk_res) {
+          let Some(read_page) = read_opt else { continue };
+          let mut k = 0_usize;
+          for row in read_page.item_li {
+            while k < mkeys.len() && mkeys[k] != row.meta.key {
+              k += 1;
+            }
+            if k >= mkeys.len() {
+              break;
+            }
+            let pos = item_pos_li[k];
+            k += 1;
+            fast_meta[pos] = match SlotState::decode(&row.data) {
+              Ok(s) if s.prepared.is_none() => s.committed.map(|e| {
+                (e.kind == RecordKind::Live).then(|| e.into_meta(candidate_keys[pos].clone()))
+              }),
+              _ => None,
+            };
+          }
+        }
+      }
+
+      for (key, fast) in candidate_keys.into_iter().zip(fast_meta) {
+        let resolved = match fast {
           Some(v) => v,
           None => self.resolve_live_meta(&key).await?,
         };
@@ -611,10 +678,6 @@ impl<B: ObjStore + ObjStreamStore + Clone> ObjStreamStore for WalRepStore<B> {
         None => None,
       };
       if let Some(inline) = disc.best_committed_data {
-        if inline.len() as u64 != best.size_byte {
-          return Err(ObjErr::Protocol("wal inline payload size mismatch".into()));
-        }
-        best.checksum.verify(&inline)?;
         if disc.committed_holders.len() < self.quorum() {
           self
             .repair_committed(&req.key, best, &disc.committed_holders, Some(&inline), true)

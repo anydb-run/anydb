@@ -126,11 +126,13 @@ impl ReclaimHook for StoreScratchReclaim {
 
   #[inline]
   fn has_reclaim(&self) -> bool {
-    [&self.write, &self.read, &self.comp].into_iter().any(|weak| {
-      weak
-        .upgrade()
-        .is_some_and(|cell| cell.try_borrow().is_ok_and(|buf| buf.capacity() > 0))
-    })
+    [&self.write, &self.read, &self.comp]
+      .into_iter()
+      .any(|weak| {
+        weak
+          .upgrade()
+          .is_some_and(|cell| cell.try_borrow().is_ok_and(|buf| buf.capacity() > 0))
+      })
   }
 }
 
@@ -155,6 +157,7 @@ pub struct DiskObjStore<V: VolStore = VolBackend> {
   pub(crate) catalog_gate: Mutex<()>,
   pub(crate) reload_gate: Mutex<()>,
   pub(crate) reclaim_epoch: Cell<u64>,
+  pub(crate) manifest_stale: Cell<bool>,
   pub(crate) store_cache_id: u64,
   pub(crate) catalog_cache_epoch: Cell<u64>,
   pub(crate) catalog: RefCell<CatalogState>,
@@ -383,8 +386,7 @@ impl<V: VolStore> DiskObjStore<V> {
     let write_scratch = Rc::new(RefCell::new(Vec::new()));
     let read_scratch = Rc::new(RefCell::new(Vec::new()));
     let comp_scratch = Rc::new(RefCell::new(Vec::new()));
-    let scratch_reclaim =
-      StoreScratchReclaim::new(&write_scratch, &read_scratch, &comp_scratch);
+    let scratch_reclaim = StoreScratchReclaim::new(&write_scratch, &read_scratch, &comp_scratch);
     let store = Self {
       formatted_here,
       cfg,
@@ -396,6 +398,7 @@ impl<V: VolStore> DiskObjStore<V> {
       catalog_gate: Mutex::new(()),
       reload_gate: Mutex::new(()),
       reclaim_epoch: Cell::new(0),
+      manifest_stale: Cell::new(false),
       store_cache_id: alloc_store_cache_id(),
       catalog_cache_epoch: Cell::new(1),
       catalog: RefCell::new(cat),
@@ -447,14 +450,12 @@ impl<V: VolStore> DiskObjStore<V> {
   }
 
   /// Returns whether any retained scratch buffer is still eligible for idle reclamation.
-  #[doc(hidden)]
   #[must_use]
   pub fn scratch_has_reclaim(&self) -> bool {
     self.scratch_reclaim.has_reclaim()
   }
 
   /// Returns `(write_cap, read_cap, comp_cap)` of retained scratch buffers.
-  #[doc(hidden)]
   #[must_use]
   pub fn scratch_caps(&self) -> (usize, usize, usize) {
     (
@@ -464,16 +465,15 @@ impl<V: VolStore> DiskObjStore<V> {
     )
   }
 
-  /// Feeds a caller-owned buffer into `write_scratch` retention for tests.
-  #[doc(hidden)]
-  pub fn restore_write_scratch_for_test(&self, buf: Vec<u8>) {
-    restore_scratch(&self.write_scratch, buf);
-  }
-
   /// Drives the store scratch reclaim hook at `now_ns` for tests.
-  #[doc(hidden)]
   pub fn reclaim_scratch_at(&self, now_ns: u64) {
     self.scratch_reclaim.on_reclaim(now_ns);
+  }
+
+  /// True when the in-memory catalog snapshot must reload from disk before serving reads/writes.
+  #[inline]
+  pub(crate) fn needs_catalog_refresh(&self) -> bool {
+    self.handle_lease.is_shared() || self.manifest_stale.get()
   }
 
   /// Returns the bound volume UUID from the loaded superblock.

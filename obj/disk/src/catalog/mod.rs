@@ -28,7 +28,7 @@ pub(crate) use lsm::{
 };
 pub use page_cache::CatalogPageCacheStats;
 pub(crate) use page_cache::{
-  PageCacheKey, alloc_store_cache_id, core_page_cache_stats, insert_page_cache,
+  PageCacheKey, PageCacheKeyRef, alloc_store_cache_id, core_page_cache_stats, insert_page_cache,
   invalidate_store_pages, lookup_page_cache,
 };
 pub(crate) use seg_log::{

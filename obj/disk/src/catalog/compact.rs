@@ -10,7 +10,6 @@ use std::{
   path::{Path, PathBuf},
   process,
   rc::Rc,
-  sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
 };
 
 use anydb_spi_obj::ObjResult;
@@ -37,11 +36,19 @@ const L0_TOMBSTONE_COMPACT_MIN: u64 = 16;
 const SMALL_SEG_COALESCE_MIN: usize = 4;
 const SMALL_SEG_COALESCE_MIN_TARGET: u64 = 64 * 1024;
 
-static NEXT_COMPACT_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+thread_local! {
+  static NEXT_COMPACT_STAGE_SEQ: Cell<u64> = const { Cell::new(1) };
+}
 
 #[inline]
 fn next_compact_stage_seq() -> u64 {
-  NEXT_COMPACT_STAGE_SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+  NEXT_COMPACT_STAGE_SEQ
+    .try_with(|cell| {
+      let seq = cell.get();
+      cell.set(seq.wrapping_add(1).max(1));
+      seq
+    })
+    .unwrap_or(1)
 }
 
 #[derive(Clone, Debug)]

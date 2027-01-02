@@ -160,5 +160,25 @@ async fn os5_21_remote_fenced_delete_wire_protocol_and_idempotency() -> TestResu
     return Err("expected RpcErr::Status for invalid key".into());
   };
   assert!(matches!(decode_obj_err(code, &msg), ObjErr::InvalidKey));
+
+  // Verify PeerObjClient::delete_with_idem deduplicates failover retries by fixed idem_key.
+  let k3 = ObjKey::parse("delver/idem-client")?;
+  remote.put(&k3, b"retry-del", PutCond::if_absent()).await?;
+  let client_idem = 0x77cc_0042_u64;
+  assert!(
+    remote
+      .delete_with_idem(&k3, DeleteCond::any(), client_idem)
+      .await?
+  );
+  assert!(matches!(backing.head(&k3).await, Err(ObjErr::NotFound)));
+  assert!(
+    remote
+      .delete_with_idem(&k3, DeleteCond::any(), client_idem)
+      .await?
+  );
+  assert_eq!(
+    srv.idem_table().query_status(client_idem).state,
+    IDEM_DONE_OK
+  );
   Ok(())
 }

@@ -45,7 +45,10 @@ struct DirScratchReclaim {
 }
 
 impl DirScratchReclaim {
-  fn new(read: &Rc<RefCell<Option<AlignedBuf>>>, write: &Rc<RefCell<Option<AlignedBuf>>>) -> Rc<Self> {
+  fn new(
+    read: &Rc<RefCell<Option<AlignedBuf>>>,
+    write: &Rc<RefCell<Option<AlignedBuf>>>,
+  ) -> Rc<Self> {
     let this = Rc::new(Self {
       slots: [Rc::downgrade(read), Rc::downgrade(write)],
       last_used_ns: [const { Cell::new(None) }; 2],
@@ -57,7 +60,9 @@ impl DirScratchReclaim {
 
   #[inline]
   fn mark_used(self: &Rc<Self>, idx: usize) {
-    let now_ns = try_cached_now_ns().or_else(|| try_now_ns().ok()).unwrap_or(0);
+    let now_ns = try_cached_now_ns()
+      .or_else(|| try_now_ns().ok())
+      .unwrap_or(0);
     self.last_used_ns[idx].set(Some(now_ns));
     if !self.reclaim.is_armed() {
       let _ = self.reclaim.arm(Rc::new(WeakReclaim::new(self)));
@@ -68,10 +73,20 @@ impl DirScratchReclaim {
 impl ReclaimHook for DirScratchReclaim {
   fn on_reclaim(&self, now_ns: u64) {
     for (weak, last_used) in self.slots.iter().zip(self.last_used_ns.iter()) {
-      let Some(cell) = weak.upgrade() else { last_used.set(None); continue; };
-      let Ok(mut guard) = cell.try_borrow_mut() else { continue; };
-      let Some(buf) = guard.as_ref() else { last_used.set(None); continue; };
-      let expired = last_used.get().is_some_and(|p| now_ns.saturating_sub(p) >= SCRATCH_IDLE_DROP_NS);
+      let Some(cell) = weak.upgrade() else {
+        last_used.set(None);
+        continue;
+      };
+      let Ok(mut guard) = cell.try_borrow_mut() else {
+        continue;
+      };
+      let Some(buf) = guard.as_ref() else {
+        last_used.set(None);
+        continue;
+      };
+      let expired = last_used
+        .get()
+        .is_some_and(|p| now_ns.saturating_sub(p) >= SCRATCH_IDLE_DROP_NS);
       if buf.cap() > SCRATCH_RETAIN_BYTES || expired {
         *guard = None;
         last_used.set(None);
@@ -83,7 +98,10 @@ impl ReclaimHook for DirScratchReclaim {
 
   #[inline]
   fn has_reclaim(&self) -> bool {
-    self.slots.iter().any(|w| w.upgrade().is_some_and(|c| c.try_borrow().is_ok_and(|g| g.is_some())))
+    self.slots.iter().any(|w| {
+      w.upgrade()
+        .is_some_and(|c| c.try_borrow().is_ok_and(|g| g.is_some()))
+    })
   }
 }
 
@@ -215,24 +233,29 @@ impl DirSegVol {
   }
 
   /// Returns whether any retained scratch buffer is still eligible for idle reclamation.
-  #[doc(hidden)]
   #[must_use]
   pub fn scratch_has_reclaim(&self) -> bool {
     self.scratch_reclaim.has_reclaim()
   }
 
   /// Returns `(read_cap, write_cap)` of retained aligned scratch buffers.
-  #[doc(hidden)]
   #[must_use]
   pub fn scratch_caps(&self) -> (usize, usize) {
     (
-      self.read_scratch.borrow().as_ref().map_or(0, AlignedBuf::cap),
-      self.write_scratch.borrow().as_ref().map_or(0, AlignedBuf::cap),
+      self
+        .read_scratch
+        .borrow()
+        .as_ref()
+        .map_or(0, AlignedBuf::cap),
+      self
+        .write_scratch
+        .borrow()
+        .as_ref()
+        .map_or(0, AlignedBuf::cap),
     )
   }
 
   /// Drives the volume scratch reclaim hook at `now_ns` for tests.
-  #[doc(hidden)]
   pub fn reclaim_scratch_at(&self, now_ns: u64) {
     self.scratch_reclaim.on_reclaim(now_ns);
   }
@@ -400,32 +423,6 @@ impl DirSegVol {
       return Err(map_vol_io(err));
     }
     file.close().await.map_err(map_vol_io)
-  }
-
-  /// Preallocates/extends segment coverage up to `new_cap` (used to test online expansion).
-  pub async fn grow_to(&self, new_cap: u64) -> VolResult<()> {
-    let align_u64 = u64::from(self.align);
-    if !new_cap.is_multiple_of(align_u64) || new_cap < self.cap.get() {
-      return Err(VolErr::Unaligned {
-        offset: new_cap,
-        align: self.align,
-      });
-    }
-    let last_off = new_cap.saturating_sub(1);
-    let last_idx = last_off / self.seg_bytes;
-    let needed_len = (last_off % self.seg_bytes) + 1;
-    self.evict_seg_fd(last_idx).await?;
-    let seg_path = seg_file_path(&self.dir, last_idx);
-    let f = self
-      .open_seg_io(&seg_path, true, true)
-      .await
-      .map_err(map_vol_io)?;
-    let stat_res = f.stat().await;
-    Self::finalize_grow_seg(f, stat_res, needed_len.min(self.seg_bytes)).await?;
-    sync_dir(&*hio::current_driver(), &self.dir)
-      .await
-      .map_err(map_vol_io)?;
-    Ok(())
   }
 
   /// Reads `len` bytes at `offset` directly into `abuf` without bounce copying on aligned hits.

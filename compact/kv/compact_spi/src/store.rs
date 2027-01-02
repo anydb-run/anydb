@@ -12,7 +12,7 @@ use hio_ctrl::{ExpBackoff, retry_cas_with};
 
 use crate::{
   codec::{CompactionsRecord, HeadRead, decode_head, encode_record},
-  store_subtask::prune_terminal_records,
+  store_subtask::{max_sst_id_in_state, prune_terminal_records, validate_manifest_publish_fence},
   subtask::JobExtMeta,
 };
 
@@ -415,9 +415,28 @@ impl<B: ObjStore> CompactionsStore<B> {
     now_ms: u64,
     lease_timeout_ms: Option<u64>,
   ) -> CompactResult<Option<ClaimedJob>> {
+    retry_cas_with(
+      ALLOC_CAS_RETRY_LIMIT,
+      ExpBackoff::cas(),
+      |err: &CompactErr| matches!(err, CompactErr::CasConflict),
+      move |_| async move {
+        self
+          .try_reclaim_and_claim_once(worker_id, now_ms, lease_timeout_ms)
+          .await
+      },
+    )
+    .await?
+    .ok_or(CompactErr::CasConflict)
+  }
+
+  async fn try_reclaim_and_claim_once(
+    &self,
+    worker_id: &str,
+    now_ms: u64,
+    lease_timeout_ms: Option<u64>,
+  ) -> CompactResult<Option<ClaimedJob>> {
     let (obj_ver, mut rec) = self.load_record_with_obj_ver().await?;
     let ver = rec.state.version;
-    let mut reclaimed_any = false;
     if let Some(timeout_ms) = lease_timeout_ms {
       for job in &mut rec.state.job_li {
         if job.state == CompactionJobState::Running
@@ -427,7 +446,6 @@ impl<B: ObjStore> CompactionsStore<B> {
           job.worker_id = None;
           job.epoch = Epoch(job.epoch.0.saturating_add(1));
           job.heartbeat_ms = now_ms;
-          reclaimed_any = true;
         }
       }
     }
@@ -437,9 +455,6 @@ impl<B: ObjStore> CompactionsStore<B> {
       .iter_mut()
       .find(|j| j.state == CompactionJobState::Submitted)
     else {
-      if reclaimed_any {
-        self.commit_record_cas(ver, obj_ver, rec).await?;
-      }
       return Ok(None);
     };
     job.state = CompactionJobState::Running;
@@ -737,29 +752,6 @@ pub(crate) fn find_owned_running<'a>(
   Ok(job)
 }
 
-pub(crate) fn validate_manifest_publish_fence(
-  state: &CompactState,
-  exclude_ids: &[JobId],
-  job_manifest_ver: u64,
-  base_manifest_ver: u64,
-  published_manifest_ver: u64,
-) -> CompactResult<()> {
-  let version_claimed = anydb_spi_compact::is_publish_version_claimed(
-    &state.job_li,
-    exclude_ids,
-    base_manifest_ver,
-    published_manifest_ver,
-  );
-  anydb_spi_compact::validate_manifest_publish_fence(anydb_spi_compact::ManifestPublishFenceReq {
-    cur_manifest_ver: state.manifest_fence.manifest_ver,
-    min_wm_ver: state.watermark.min_manifest_ver,
-    job_manifest_ver,
-    base_manifest_ver,
-    published_manifest_ver,
-    version_claimed,
-  })
-}
-
 /// Maps an [`ObjErr`] into [`CompactErr`], preserving stale epoch, CAS, format, and input errors.
 pub fn map_obj_err(err: ObjErr) -> CompactErr {
   match err {
@@ -774,17 +766,4 @@ pub fn map_obj_err(err: ObjErr) -> CompactErr {
     | ObjErr::PayloadTooLarge { .. } => CompactErr::InvalidInput(err.to_string().into()),
     other => CompactErr::Unavailable(other.to_string().into()),
   }
-}
-
-pub(crate) fn max_sst_id_in_state(state: &CompactState) -> u64 {
-  let mut max_id = 0_u64;
-  for job in &state.job_li {
-    for id in &job.input_sst_li {
-      max_id = max_id.max(id.0);
-    }
-    for id in &job.output_sst_li {
-      max_id = max_id.max(id.0);
-    }
-  }
-  max_id
 }

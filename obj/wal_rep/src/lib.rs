@@ -15,9 +15,17 @@ use anydb_spi_obj::{ObjErr, ObjKey, ObjResult, ObjStore};
 pub use gc::{WalGcCfg, WalGcStats};
 pub(crate) use hio_ctrl::pin_inline_slots;
 pub use record::{INLINE_META_MAX, WriteVer};
-use record::{RecordKind, blob_key, meta_key};
+use record::{RecordKind, blob_key, meta_key, unary_etag};
 pub use replica::{ReplicaNode, WalRepStore};
 use slot::read_slot_on;
+
+/// Slot codecs and compact version-bound blob key helpers shared with replica recovery tools.
+pub mod wire {
+  pub use crate::record::{
+    BLOB_PREFIX, RecordKind, SlotState, StateEntry, blob_key, blob_key_str, parse_blob_key,
+    unary_etag,
+  };
+}
 
 /// Local evidence for a small metadata object, never a quorum decision.
 #[derive(Debug, PartialEq, Eq)]
@@ -59,17 +67,18 @@ pub async fn probe_replica<B: ObjStore>(store: &B, key: &ObjKey) -> ObjResult<Re
   let data = if let Some(inline) = slot.state.committed_data {
     inline
   } else {
-    match store.get(&blob_key(key, ver)?).await {
+    let data = match store.get(&blob_key(key, ver)?).await {
       Ok(obj) => obj.data,
       Err(ObjErr::NotFound) => return Ok(ReplicaProbe::Unresolved),
       Err(err) => return Err(err),
+    };
+    if data.len() as u64 != entry.size_byte {
+      return Err(ObjErr::Protocol("replica payload size mismatch".into()));
     }
+    entry.checksum.verify(&data)?;
+    data
   };
-  if data.len() as u64 != entry.size_byte {
-    return Err(ObjErr::Protocol("replica payload size mismatch".into()));
-  }
-  entry.checksum.verify(&data)?;
-  if ops::unary_etag(&data, ver.seq) != entry.etag {
+  if unary_etag(&data, ver.seq) != entry.etag {
     return Err(ObjErr::Protocol("replica unary ETag mismatch".into()));
   }
   Ok(ReplicaProbe::Committed { ver, data })

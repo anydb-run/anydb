@@ -18,7 +18,10 @@ use std::{
 
 use anydb_base::encode_hex;
 use anydb_obj_disk::{DiskCfg, DiskObjStore};
-use anydb_obj_wal_rep::{ReplicaProbe, WriteVer, probe_replica};
+use anydb_obj_wal_rep::{
+  ReplicaProbe, WriteVer, probe_replica,
+  wire::{RecordKind, SlotState, StateEntry, unary_etag},
+};
 use anydb_spi_obj::{Checksum, ChecksumAlg, CodecKind, ObjStore, StreamClass};
 use anydb_spi_type::Epoch;
 use hio::Runtime;
@@ -26,10 +29,7 @@ use ihash::{HashSet, HashSetExt, hash64};
 
 pub use self::sync::{MetaReplicaDrive, ReplicaFlush};
 use self::{
-  codec::{
-    MAX_SLOT_BYTES, RecordKind, SlotState, StateEntry, VOL_OWNER_KEY, layout_cluster_id, parse_key,
-    unary_etag,
-  },
+  codec::{VOL_OWNER_KEY, layout_cluster_id, parse_key},
   sync::{LayoutPlan, phase1_sync_metadata, read_pevo_opt, switch_one_replica},
 };
 use super::{
@@ -435,20 +435,21 @@ pub async fn replace_meta_replica_on<B: ReplicaFlush>(
   };
   let target_slot = SlotState {
     committed: Some(target_entry),
+    committed_data: None,
     prepared: None,
+    prepared_data: None,
   };
-  let mut slot_buf = [0_u8; MAX_SLOT_BYTES];
-  let slot_len = target_slot.encode_into(&mut slot_buf);
+  let target_slot_bytes = target_slot.encode();
 
   let mut switched = 0_usize;
   let mut already_switched = 0_usize;
-  if switch_one_replica(new_drive, &plan, target_entry, &slot_buf[..slot_len]).await? {
+  if switch_one_replica(new_drive, &plan, target_entry, &target_slot_bytes).await? {
     switched += 1;
   } else {
     already_switched += 1;
   }
   for drive in surviving {
-    if switch_one_replica(drive, &plan, target_entry, &slot_buf[..slot_len]).await? {
+    if switch_one_replica(drive, &plan, target_entry, &target_slot_bytes).await? {
       switched += 1;
     } else {
       already_switched += 1;

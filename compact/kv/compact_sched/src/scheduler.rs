@@ -3,7 +3,9 @@
 use core::future::Future;
 use std::collections::{BTreeMap, BTreeSet};
 
-use anydb_kv_compact_spi::{CompactionRange, CompactionsStore, JobTierSpec, PlanJobOpts};
+use anydb_kv_compact_spi::{
+  CompactionRange, CompactionsRecord, CompactionsStore, JobTierSpec, PlanJobOpts,
+};
 use anydb_kv_format::FilterKeyDomain;
 use anydb_spi_compact::{
   CompactErr, CompactResult, CompactScheduler, CompactionJob, CompactionJobState,
@@ -127,13 +129,19 @@ impl<B: ObjStore> CompactionScheduler<B> {
     now_ms: u64,
   ) -> CompactResult<Option<CompactionJob>> {
     validate_sst_bounds(&snap.sst_li, self.planner.domain())?;
-    let state = self.store.load_state().await?;
-    let in_flight = collect_in_flight_ssts(&state.job_li);
-    let Some(plan) = self.planner.plan_with_in_flight(snap, &in_flight) else {
+    let rec = self.store.load_record().await?;
+    let in_flight = collect_in_flight_ssts(&rec.state.job_li);
+    let settled_watermarks = collect_settled_watermarks(&rec, self.planner.max_level());
+    let Some(plan) = self.planner.plan_with_watermarks(
+      snap,
+      &in_flight,
+      self.planner.gc_safe_point(),
+      &settled_watermarks,
+    ) else {
       return Ok(None);
     };
     let job = self
-      .submit_plan(plan, None, state.manifest_fence, now_ms)
+      .submit_plan(plan, None, rec.state.manifest_fence, now_ms)
       .await?;
     Ok(Some(job))
   }
@@ -275,16 +283,20 @@ impl<B: ObjStore> CompactionScheduler<B> {
     now_ms: u64,
   ) -> CompactResult<Option<CompactionJob>> {
     validate_sst_bounds(&snap.sst_li, self.planner.domain())?;
-    let state = self.store.load_state().await?;
-    let in_flight = collect_in_flight_ssts(&state.job_li);
-    let Some((plan, tier_spec)) = self
-      .planner
-      .plan_tiered_with_in_flight(snap, tier, &in_flight)
-    else {
+    let rec = self.store.load_record().await?;
+    let in_flight = collect_in_flight_ssts(&rec.state.job_li);
+    let settled_watermarks = collect_settled_watermarks(&rec, self.planner.max_level());
+    let Some((plan, tier_spec)) = self.planner.plan_tiered_with_watermarks(
+      snap,
+      tier,
+      &in_flight,
+      self.planner.gc_safe_point(),
+      &settled_watermarks,
+    ) else {
       return Ok(None);
     };
     let job = self
-      .submit_plan(plan, Some(tier_spec), state.manifest_fence, now_ms)
+      .submit_plan(plan, Some(tier_spec), rec.state.manifest_fence, now_ms)
       .await?;
     Ok(Some(job))
   }
@@ -300,14 +312,21 @@ impl<B: ObjStore> CompactionScheduler<B> {
   ) -> CompactResult<Option<(u64, Vec<CompactionJob>)>> {
     let planner = self.planner;
     validate_sst_bounds(snap, planner.domain())?;
-    let state = self.store.load_state().await?;
-    let in_flight = collect_in_flight_ssts(&state.job_li);
+    let rec = self.store.load_record().await?;
+    let in_flight = collect_in_flight_ssts(&rec.state.job_li);
+    let settled_watermarks = collect_settled_watermarks(&rec, planner.max_level());
     let level_snap = LevelSnapshot {
       sst_li: snap.to_vec(),
     };
-    let Some(plan) = planner.plan_with_in_flight(&level_snap, &in_flight) else {
+    let Some(plan) = planner.plan_with_watermarks(
+      &level_snap,
+      &in_flight,
+      planner.gc_safe_point(),
+      &settled_watermarks,
+    ) else {
       return Ok(None);
     };
+    let manifest_fence = rec.state.manifest_fence;
     let chosen_set: BTreeSet<SstId> = plan.input_sst_li.iter().copied().collect();
     let chosen_meta: Vec<SstMeta> = snap
       .iter()
@@ -354,7 +373,7 @@ impl<B: ObjStore> CompactionScheduler<B> {
       .plan_subcompactions_at_safe_point(
         self.store.shard(),
         specs,
-        state.manifest_fence,
+        manifest_fence,
         now_ms,
         planner.gc_safe_point(),
       )
@@ -526,4 +545,25 @@ fn collect_in_flight_ssts(job_li: &[CompactionJob]) -> BTreeSet<SstId> {
     }
   }
   in_flight
+}
+
+fn collect_settled_watermarks(rec: &CompactionsRecord, max_level: u8) -> BTreeMap<SstId, u64> {
+  let mut out = BTreeMap::new();
+  for job in &rec.state.job_li {
+    if job.state != CompactionJobState::Committed || job.target_level < max_level {
+      continue;
+    }
+    let Some(ext) = rec.job_ext_li.iter().find(|e| e.job_id == job.id) else {
+      continue;
+    };
+    if let Some(done_sp) = ext.mvcc_safe_point(rec.state.epoch) {
+      for &out_id in &job.output_sst_li {
+        out
+          .entry(out_id)
+          .and_modify(|cur: &mut u64| *cur = (*cur).max(done_sp))
+          .or_insert(done_sp);
+      }
+    }
+  }
+  out
 }

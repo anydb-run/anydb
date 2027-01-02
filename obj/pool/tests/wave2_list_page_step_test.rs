@@ -9,8 +9,8 @@ use anydb_obj_pool::{
   ClusterCfg, DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, single_drive_profile,
 };
 use anydb_spi_obj::{
-  DeleteCond, ListCursor, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult, ObjStore,
-  PutCond, RangeSpec, ReadPage, ReadPageReq,
+  DeleteCond, DeleteMatch, ListCursor, ListPage, ListPageReq, ObjData, ObjKey, ObjMeta, ObjResult,
+  ObjStore, PutCond, PutMatch, RangeSpec, ReadPage, ReadPageReq,
 };
 use anydb_spi_type::{Epoch, PoolId, SetId};
 use hio::{Runtime, time::sleep};
@@ -24,14 +24,31 @@ struct TombstoneRetainingMeta {
   inner: MemObjStore,
   read_page_cnt: Rc<Cell<usize>>,
   read_page_delay: Rc<Cell<Duration>>,
+  inject_delete_conflict_then_get_err: Rc<Cell<bool>>,
+  fail_next_meta_get: Rc<Cell<bool>>,
 }
 
 impl ObjStore for TombstoneRetainingMeta {
   async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
+    if key.as_str().starts_with(OBJ_ENTRY_PREFIX)
+      && matches!(cond.match_cond, PutMatch::IfVersion(_))
+      && self.inject_delete_conflict_then_get_err.replace(false)
+    {
+      self.fail_next_meta_get.set(true);
+      return Err(anydb_spi_obj::ObjErr::VersionConflict {
+        expected: 1,
+        actual: 2,
+      });
+    }
     self.inner.put(key, data, cond).await
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<ObjData> {
+    if key.as_str().starts_with(OBJ_ENTRY_PREFIX) && self.fail_next_meta_get.replace(false) {
+      return Err(anydb_spi_obj::ObjErr::Backend(
+        "injected catalog read error during delete conflict resolution".into(),
+      ));
+    }
     self.inner.get(key).await
   }
 
@@ -206,6 +223,87 @@ fn list_page_ec_step_bounds_raw_pages_across_dense_tombstones_and_resumes() -> T
       dur_step.raw_pages_scanned
     );
     assert!(dur_step.cursor_progress.is_some());
+    Ok(())
+  }))
+}
+
+#[test]
+fn list_page_ec_step_sets_pre_live_cursor_and_propagates_delete_get_error() -> TestResult {
+  Runtime::new()?.block_on(Box::pin(async {
+    let meta = TombstoneRetainingMeta::default();
+    let cfg = make_pool_cfg("w2-prelive");
+    let pool = PoolCluster::open(meta.clone(), ClusterCfg::default(), vec![cfg]).await?;
+    let payload = vec![0x33_u8; 1024];
+
+    // Seed 20 keys; delete 0..16 so 16..20 are live behind dense tombstones.
+    let mut keys = Vec::new();
+    for idx in 0..20_u32 {
+      let key = ObjKey::parse(&format!("pl/item-{idx:04}"))?;
+      pool.put_ec(&key, &payload, PutCond::if_absent()).await?;
+      keys.push(key);
+    }
+    for key in keys.iter().take(16) {
+      assert!(pool.delete_ec(key).await?);
+    }
+
+    // Limit=2 across raw pages capped at 1 page returns tombstones+live or stops early:
+    // check pre_live_cursor sits at item-0015 strictly before first live item-0016 when stopped.
+    meta.read_page_delay.set(Duration::from_millis(12));
+    let step = pool
+      .list_page_ec_step(
+        &ListPageReq::prefix("pl/item-", 16),
+        16,
+        Some(Duration::from_millis(1)),
+      )
+      .await?;
+    assert!(step.exhausted_budget);
+    assert_eq!(step.page.item_li.len(), 4);
+    assert_eq!(step.page.item_li[0].key.as_str(), "pl/item-0016");
+    assert_eq!(
+      step.pre_live_cursor.as_ref().map(ListCursor::as_str),
+      Some("pl/item-0015")
+    );
+    meta.read_page_delay.set(Duration::ZERO);
+
+    // Resuming from pre_live_cursor must NOT skip the first live item-0016.
+    let resumed = pool
+      .list_page_ec(&ListPageReq {
+        prefix: Box::from("pl/item-"),
+        start_after: step.pre_live_cursor,
+        limit: 16,
+      })
+      .await?;
+    assert_eq!(
+      resumed
+        .item_li
+        .iter()
+        .map(|m| m.key.as_str())
+        .collect::<Vec<_>>(),
+      vec![
+        "pl/item-0016",
+        "pl/item-0017",
+        "pl/item-0018",
+        "pl/item-0019",
+      ]
+    );
+
+    // Conditional delete encountering VersionConflict + subsequent meta get error must propagate
+    // the Backend error rather than masking it as VersionConflict.
+    meta.inject_delete_conflict_then_get_err.set(true);
+    let del_err = pool
+      .delete(
+        &keys[16],
+        DeleteCond {
+          fence: None,
+          match_cond: DeleteMatch::IfVersion(1),
+        },
+      )
+      .await
+      .expect_err("injected catalog get failure must propagate");
+    assert!(
+      matches!(del_err, anydb_spi_obj::ObjErr::Backend(_)),
+      "expected ObjErr::Backend propagation, got {del_err:?}"
+    );
     Ok(())
   }))
 }

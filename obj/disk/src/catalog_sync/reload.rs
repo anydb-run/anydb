@@ -36,6 +36,22 @@ impl Drop for CatalogRestoreGuard<'_> {
   }
 }
 
+struct WalReplayInvalidateGuard<'a, V: VolStore> {
+  store: &'a DiskObjStore<V>,
+  saw_apply: bool,
+  saw_reclaim: bool,
+}
+
+impl<V: VolStore> Drop for WalReplayInvalidateGuard<'_, V> {
+  fn drop(&mut self) {
+    if self.saw_reclaim {
+      self.store.bump_reclaim_epoch();
+    } else if self.saw_apply {
+      self.store.invalidate_catalog_page_cache();
+    }
+  }
+}
+
 impl<V: VolStore> DiskObjStore<V> {
   pub(crate) async fn reload_catalog_state_only(
     &self,
@@ -143,6 +159,7 @@ impl<V: VolStore> DiskObjStore<V> {
       self.bump_reclaim_epoch();
       self.wal_writer.lock().await.reset();
       self.sync_group.wal_tail_dirty.set(false);
+      self.manifest_stale.set(false);
       return Ok((true, max_seg, max_end));
     }
 
@@ -152,6 +169,11 @@ impl<V: VolStore> DiskObjStore<V> {
       let mut max_off: Option<u64> = None;
       let mut saw_seg_opened = false;
       let mut lsm_stats = CatalogScanStats::default();
+      let mut invalidate_guard = WalReplayInvalidateGuard {
+        store: self,
+        saw_apply: false,
+        saw_reclaim: false,
+      };
       let mut reader = WalTailReader::open(&wal_path, synced_wal_len, false).await?;
       while let Some(rec) = reader.next_record().await? {
         max_pending_lsn = max_pending_lsn.max(rec.lsn);
@@ -189,12 +211,10 @@ impl<V: VolStore> DiskObjStore<V> {
         apply_wal_record_with_prev(&mut state, rec, Some(&mut fence_cache), prev_lsm_entry)?;
         drop(fence_cache);
         drop(state);
-        if reclaimed {
-          self.bump_reclaim_epoch();
-        } else {
-          self.invalidate_catalog_page_cache();
-        }
+        invalidate_guard.saw_apply = true;
+        invalidate_guard.saw_reclaim |= reclaimed;
       }
+      drop(invalidate_guard);
       let valid_len = reader.finish().await?;
       if valid_len < w_wal_len {
         return Err(ObjErr::Corrupt {
@@ -228,6 +248,7 @@ impl<V: VolStore> DiskObjStore<V> {
           );
         }
       }
+      self.manifest_stale.set(false);
       return Ok((false, max_seg, max_off));
     }
 
@@ -236,6 +257,7 @@ impl<V: VolStore> DiskObjStore<V> {
       state.witness_seq = w_seq;
       state.wal_gen = w_wal_gen;
     }
+    self.manifest_stale.set(false);
     Ok((false, None, None))
   }
 

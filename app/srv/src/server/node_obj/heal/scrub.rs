@@ -1,12 +1,11 @@
 //! Incremental cursor and global scrub step execution for `LoopState` (`GV1_47`).
 
 use core::{cmp::Reverse, time::Duration};
-use std::time::Instant;
 
 use anydb_obj_heal::{HealDeduplicator, IoPressureHook, sweep_stale_stage};
 use anydb_spi_obj::{ListCursor, ListPage, ListPageReq, ObjKey, ObjStore, ObjStreamStore};
 use anydb_spi_type::{PoolId, SetId};
-use hio_exec::{Either, join_wave, select, yield_now};
+use hio_exec::{Either, join_wave, now_instant, select, yield_now};
 use log::warn;
 
 use super::state::{
@@ -69,7 +68,7 @@ where
     self.scrub_prefer_next = false;
     self.in_backoff = false;
     self.scrub_persist_stride = 0;
-    self.next_scrub_at = (Instant::now() + self.cfg.scrub_interval).max(self.startup_ready_at);
+    self.next_scrub_at = (now_instant() + self.cfg.scrub_interval).max(self.startup_ready_at);
     self.reset_scrub_batch();
     self.state_dirty = had_persisted_global || self.partitions.values().any(|p| p.dirty);
   }
@@ -87,7 +86,7 @@ where
     (self.scrub_active, self.in_backoff, self.next_scrub_at) = (
       false,
       true,
-      (Instant::now() + self.cfg.scrub_interval).max(self.startup_ready_at),
+      (now_instant() + self.cfg.scrub_interval).max(self.startup_ready_at),
     );
     self.reset_scrub_batch();
   }
@@ -120,6 +119,15 @@ where
 
   fn catalog_step_scan_bytes(page: &ListPage, raw_rows_scanned: usize) -> u64 {
     Self::catalog_scan_bytes(page).max((raw_rows_scanned as u64).saturating_mul(64))
+  }
+
+  fn scrub_step_bounds(&self) -> (usize, usize) {
+    let mut limit = self.scrub_page_limit.max(1);
+    if let Some(rem_bytes) = self.budget.remaining_scan_byte() {
+      let max_rows = usize::try_from((rem_bytes / 64).max(1)).unwrap_or(usize::MAX);
+      limit = limit.min(max_rows);
+    }
+    (limit, SCRUB_MAX_RAW_PAGES_PER_STEP)
   }
 
   fn advance_global_cursor(&mut self, next: Option<&ListCursor>) -> bool {
@@ -240,20 +248,18 @@ where
     if !self.prepare_list_page_io().await {
       return;
     }
-    let limit = self.scrub_page_limit.max(1);
+    let (limit, max_raw_pages) = self.scrub_step_bounds();
     let req = ListPageReq {
       prefix: "".into(),
       start_after: self.global_cursor.clone(),
       limit,
     };
-    let list_start = Instant::now();
+    let list_start = now_instant();
     let fg_before = self.io_pressure_bps();
     let max_dur = self.budget.remaining_time();
     let step = match select(
       self.stop.wait(),
-      self
-        .pool
-        .list_page_ec_step(&req, SCRUB_MAX_RAW_PAGES_PER_STEP, max_dur),
+      self.pool.list_page_ec_step(&req, max_raw_pages, max_dur),
     )
     .await
     {
@@ -265,30 +271,19 @@ where
       }
       Either::Right(Ok(s)) => s,
     };
-    let list_elapsed = list_start.elapsed();
+    let list_elapsed = now_instant().saturating_duration_since(list_start);
     let page = step.page;
     if !page.valid_for(&req) {
       warn!("ec scrub list_page returned invalid page");
       self.backoff_scrub();
       return;
     }
-    if page.item_li.is_empty() {
-      if !step.exhausted_budget {
-        self.finish_scrub_round();
-        let _ = self.finish_list_page_io(0, list_elapsed, fg_before).await;
-        self.persist_if_progress(true).await;
-        if !self.stop.hit() {
-          self.sweep_stale_stages().await;
-        }
-      } else {
-        let scan_bytes = Self::catalog_step_scan_bytes(&page, step.raw_rows_scanned);
-        let _ = self
-          .finish_list_page_io(scan_bytes, list_elapsed, fg_before)
-          .await;
-        let _ = self.advance_global_cursor(step.cursor_progress.as_ref());
-        if !self.stop.hit() {
-          self.end_exhausted_pass().await;
-        }
+    if page.item_li.is_empty() && !step.exhausted_budget {
+      self.finish_scrub_round();
+      let _ = self.finish_list_page_io(0, list_elapsed, fg_before).await;
+      self.persist_if_progress(true).await;
+      if !self.stop.hit() {
+        self.sweep_stale_stages().await;
       }
       return;
     }
@@ -299,7 +294,13 @@ where
     if self.stop.hit() {
       return;
     }
-    if stop_page_now {
+    if page.item_li.is_empty() || stop_page_now {
+      let advance = if page.item_li.is_empty() {
+        step.cursor_progress.as_ref()
+      } else {
+        step.pre_live_cursor.as_ref()
+      };
+      let _ = self.advance_global_cursor(advance);
       self.end_exhausted_pass().await;
       return;
     }
@@ -510,20 +511,18 @@ where
     if !self.prepare_list_page_io().await {
       return false;
     }
-    let limit = self.scrub_page_limit.max(1);
+    let (limit, max_raw_pages) = self.scrub_step_bounds();
     let req = ListPageReq {
       prefix: "".into(),
       start_after,
       limit,
     };
-    let list_start = Instant::now();
+    let list_start = now_instant();
     let fg_before = self.io_pressure_bps();
     let max_dur = self.budget.remaining_time();
     let step = match select(
       self.stop.wait(),
-      self
-        .pool
-        .list_page_ec_step(&req, SCRUB_MAX_RAW_PAGES_PER_STEP, max_dur),
+      self.pool.list_page_ec_step(&req, max_raw_pages, max_dur),
     )
     .await
     {
@@ -535,45 +534,56 @@ where
       }
       Either::Right(Ok(step)) => step,
     };
-    let list_elapsed = list_start.elapsed();
+    let list_elapsed = now_instant().saturating_duration_since(list_start);
     let page = step.page;
     if !page.valid_for(&req) {
       warn!("ec scrub catchup list_page returned invalid page");
       self.backoff_scrub();
       return false;
     }
-    if page.item_li.is_empty() {
-      let scan_bytes = Self::catalog_step_scan_bytes(&page, step.raw_rows_scanned);
-      let (stop_page_now, saw_fg) = self
-        .finish_list_page_io(scan_bytes, list_elapsed, fg_before)
-        .await;
+    let scan_bytes = Self::catalog_step_scan_bytes(&page, step.raw_rows_scanned);
+    let (stop_page_now, saw_fg) = self
+      .finish_list_page_io(scan_bytes, list_elapsed, fg_before)
+      .await;
+    if page.item_li.is_empty() || stop_page_now {
+      let empty = page.item_li.is_empty();
       self.reset_scrub_batch();
-      if !step.exhausted_budget {
-        let part = self.partitions.entry(pid).or_default();
-        (part.last_key, part.degraded, part.dirty, self.state_dirty) =
-          (Some(lim.to_owned()), false, true, true);
-        if self.stop.hit() {
-          self.persist_state().await;
-          return false;
-        }
-        if stop_page_now || saw_fg || self.io_pressure_bps() > 0 {
-          self.end_exhausted_pass().await;
-          return false;
-        }
-        self.persist_state().await;
-        return true;
-      }
-      if step
-        .cursor_progress
-        .as_ref()
-        .is_some_and(|c| c.as_str() >= lim)
-      {
-        let part = self.partitions.entry(pid).or_default();
-        (part.last_key, part.degraded, part.dirty, self.state_dirty) =
-          (Some(lim.to_owned()), false, true, true);
+      let reached_lim = if empty {
+        !step.exhausted_budget
+          || step
+            .cursor_progress
+            .as_ref()
+            .is_some_and(|c| c.as_str() >= lim)
       } else {
-        if let Some(ref cur) = step.cursor_progress {
-          self.advance_part_last_key(pid, cur.as_str());
+        page.item_li.first().is_some_and(|m| m.key.as_str() > lim)
+      };
+      if reached_lim {
+        let part = self.partitions.entry(pid).or_default();
+        (part.last_key, part.degraded, part.dirty, self.state_dirty) =
+          (Some(lim.to_owned()), false, true, true);
+        if empty
+          && !step.exhausted_budget
+          && !stop_page_now
+          && !self.stop.hit()
+          && !saw_fg
+          && self.io_pressure_bps() == 0
+        {
+          self.persist_state().await;
+          return true;
+        }
+      } else {
+        let advance = if empty {
+          step.cursor_progress.as_ref()
+        } else {
+          step.pre_live_cursor.as_ref()
+        };
+        if let Some(cur) = advance {
+          let capped = if cur.as_str() >= lim {
+            lim
+          } else {
+            cur.as_str()
+          };
+          self.advance_part_last_key(pid, capped);
         }
         let part = self.partitions.entry(pid).or_default();
         (part.degraded, part.dirty, self.state_dirty) = (true, true, true);
@@ -582,17 +592,6 @@ where
         self.persist_state().await;
         return false;
       }
-      self.end_exhausted_pass().await;
-      return false;
-    }
-    let scan_bytes = Self::catalog_step_scan_bytes(&page, step.raw_rows_scanned);
-    let (stop_page_now, saw_fg) = self
-      .finish_list_page_io(scan_bytes, list_elapsed, fg_before)
-      .await;
-    if self.stop.hit() {
-      return false;
-    }
-    if stop_page_now {
       self.end_exhausted_pass().await;
       return false;
     }

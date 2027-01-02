@@ -10,8 +10,7 @@ use anydb_spi_obj::ObjKey;
 use anydb_spi_type::JobId;
 use crc32c_simd::{TAG_TRAILER_LEN, seal_tagged_frame, verify_tagged_frame};
 
-/// Encoded header length for canonical `(space_kind, org_id, space_id, kind_tag)` keys.
-pub const ORD_SPACE_HEADER_LEN: usize = 18;
+const ORD_SPACE_HEADER_LEN: usize = 18;
 /// Magic prefix of one `.ausg` bottommost usage report.
 pub const USAGE_REPORT_MAGIC: [u8; 4] = *b"AUSG";
 /// Wire version of the `.ausg` bottommost usage report layout.

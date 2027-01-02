@@ -12,7 +12,7 @@ const MVCC_TRAILER_LEN: usize = 13;
 
 /// Safe non-zero default per-output SST byte quota (`8 MiB`), fitting within default 16 MiB
 /// object segments while avoiding small-SST fragmentation.
-pub const DEFAULT_MAX_OUTPUT_SST_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_OUTPUT_SST_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Configuration controlling parallel key-range partitioning and incremental SST checkpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +22,7 @@ pub struct SubcompactCfg {
   /// Minimum total input bytes required before splitting into multiple subcompactions.
   pub min_subcompaction_bytes: u64,
   /// Per-output SST byte quota triggering incremental checkpoint persistence (`0` resolves to
-  /// [`DEFAULT_MAX_OUTPUT_SST_BYTES`]).
+  /// the 8 MiB default).
   pub max_output_sst_bytes: u64,
 }
 
@@ -37,7 +37,7 @@ impl Default for SubcompactCfg {
 }
 
 impl SubcompactCfg {
-  /// Resolves `max_output_sst_bytes`, substituting [`DEFAULT_MAX_OUTPUT_SST_BYTES`] when `0`
+  /// Resolves `max_output_sst_bytes`, substituting the 8 MiB default when `0`
   /// and clamping to `stream_cap` when bounded.
   #[must_use]
   pub const fn resolved_max_output_bytes(&self, stream_cap: Option<u64>) -> u64 {

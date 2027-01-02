@@ -136,9 +136,7 @@ fn map_fmt_err(err: FormatErr) -> CompactErr {
   CompactErr::Internal(err.to_string().into())
 }
 
-/// Resolves deterministic `(block_size_byte, CodecKind, FilterPolicy, range_max_len, small_omit)`
-/// from persisted job metadata (`ext_spec`), worker fallback (`cfg`), or level defaults.
-pub fn resolve_builder_params(
+fn resolve_builder_params(
   target_level: u8,
   ext_spec: Option<&JobTierSpec>,
   cfg: Option<&TierCompactCfg>,

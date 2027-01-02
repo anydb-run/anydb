@@ -8,10 +8,8 @@ use core::{
 };
 use std::{net::SocketAddr, rc::Rc};
 
-use anydb_kv_compact_worker::{
-  GcLoopCfg, LoopCfg, WorkerLoopEvent, discover_scope_li, run_worker_and_gc_loop,
-};
-use anydb_spi_compact::{CompactErr, CompactResult};
+use anydb_kv_compact_worker::{GcLoopCfg, LoopCfg, WorkerLoopEvent, run_worker_and_gc_loop};
+use anydb_spi_compact::CompactErr;
 use anydb_spi_obj::{
   DeleteCond, DirectTransferProbe, ListPage, ListPageReq, ObjData, ObjErr, ObjKey, ObjMeta,
   ObjReadSession, ObjResult, ObjStore, ObjStreamStore, PutCond, RangeSpec, StreamGetReq,
@@ -238,11 +236,12 @@ impl ObjStore for FailoverObjClient {
   }
 
   async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
+    let idem_key = self.inner.alloc_idem_key();
     self
       .inner
       .run_op(|client| {
         let cond = cond.clone();
-        async move { client.delete(key, cond).await }
+        async move { client.delete_with_idem(key, cond, idem_key).await }
       })
       .await
   }
@@ -686,11 +685,6 @@ pub async fn connect_and_probe_obj(cfg: &CompactCfg) -> Result<ObjClientHandle, 
   Ok(ObjClientHandle {
     client: SharedObj(Rc::new(FailoverObjClient { inner })),
   })
-}
-
-/// Discovers active compaction scopes from `compactions/<scope>/<ver>.acmp` keys.
-pub async fn discover_scopes<O: ObjStore>(obj: &O) -> CompactResult<Vec<String>> {
-  discover_scope_li(obj).await
 }
 
 /// Runs the async compaction worker loop on the active `hio` runtime until shutdown or reload.

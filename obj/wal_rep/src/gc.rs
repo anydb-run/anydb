@@ -1,11 +1,16 @@
 //! Bounded stale `d/` blob garbage collection preserving `m/` tombstone slots.
 
-use std::time::{Duration, Instant};
+use std::{
+  ops::ControlFlow,
+  time::{Duration, Instant},
+};
 
-use anydb_spi_obj::{DeleteCond, ListCursor, ListPageReq, ObjKey, ObjResult, ObjStore};
+use anydb_spi_obj::{DeleteCond, ListCursor, ListPage, ListPageReq, ObjKey, ObjResult, ObjStore};
+use hio_exec::now_instant;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
+  quorum::race_slice,
   record::{StateEntry, WriteVer, meta_key, parse_blob_key},
   replica::WalRepStore,
   slot::read_slot_on,
@@ -55,6 +60,8 @@ pub struct WalGcStats {
   pub deferred_grace: usize,
   /// Candidate blobs deferred because a required replica was offline or failed a slot read.
   pub deferred_offline: usize,
+  /// Delete operations against a replica blob key that returned an error.
+  pub delete_errs: usize,
   /// True when at least one replica has more `d/` keys left to scan or delete.
   pub has_more: bool,
 }
@@ -228,42 +235,78 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
         .map(|(idx, node)| (idx, node.online, node.store.clone()))
         .collect()
     };
-    self.gc_state.borrow_mut().ensure_len(replicas.len());
+    let online_reps: Vec<(usize, B, Option<ListCursor>, u64)> = {
+      let mut gc = self.gc_state.borrow_mut();
+      gc.ensure_len(replicas.len());
+      replicas
+        .into_iter()
+        .filter(|(_, online, _)| *online)
+        .map(|(rep_idx, _, store)| {
+          let (prev_cursor, pass) = gc.cursor_and_pass(rep_idx);
+          (rep_idx, store, prev_cursor, pass)
+        })
+        .collect()
+    };
+
+    let reqs: Vec<ListPageReq> = online_reps
+      .iter()
+      .map(|(_, _, prev_cursor, _)| ListPageReq {
+        prefix: BLOB_LIST_PREFIX.into(),
+        start_after: prev_cursor.clone(),
+        limit: cfg.max_scan_per_replica,
+      })
+      .collect();
+    let mut fetched: Vec<Option<ObjResult<ListPage>>> =
+      (0..online_reps.len()).map(|_| None).collect();
+    let _ = race_slice(
+      &online_reps,
+      |idx, (_, store, ..)| {
+        let req = &reqs[idx];
+        async move { (idx, store.list_page(req).await) }
+      },
+      |_, (idx, res)| {
+        fetched[idx] = Some(res);
+        ControlFlow::<()>::Continue(())
+      },
+    )
+    .await;
 
     let mut pass_ctx = GcPassCtx {
       cfg,
-      now: Instant::now(),
+      now: now_instant(),
       stats: WalGcStats::default(),
     };
-    for (rep_idx, online, store) in replicas {
-      if !online {
+    for ((rep_idx, store, prev_cursor, pass), page_res) in online_reps.into_iter().zip(fetched) {
+      let Some(res) = page_res else {
         continue;
-      }
-      if self.gc_one_replica(&mut pass_ctx, rep_idx, store).await {
+      };
+      let page = match res {
+        Ok(page) => {
+          self.record_replica_success(rep_idx);
+          page
+        }
+        Err(err) => {
+          self.record_replica_outcome(rep_idx, &Err::<(), _>(err));
+          continue;
+        }
+      };
+      if self
+        .gc_one_replica_page(&mut pass_ctx, rep_idx, store, (prev_cursor, pass, page))
+        .await
+      {
         pass_ctx.stats.has_more = true;
       }
     }
     Ok(pass_ctx.stats)
   }
 
-  async fn gc_one_replica(&self, pass_ctx: &mut GcPassCtx, rep_idx: usize, store: B) -> bool {
-    let (prev_cursor, pass) = self.gc_state.borrow().cursor_and_pass(rep_idx);
-    let req = ListPageReq {
-      prefix: BLOB_LIST_PREFIX.into(),
-      start_after: prev_cursor.clone(),
-      limit: pass_ctx.cfg.max_scan_per_replica,
-    };
-    let page = match store.list_page(&req).await {
-      Ok(page) => {
-        self.record_replica_success(rep_idx);
-        page
-      }
-      Err(err) => {
-        self.record_replica_outcome(rep_idx, &Err::<(), _>(err));
-        return false;
-      }
-    };
-
+  async fn gc_one_replica_page(
+    &self,
+    pass_ctx: &mut GcPassCtx,
+    rep_idx: usize,
+    store: B,
+    (prev_cursor, pass, page): (Option<ListCursor>, u64, ListPage),
+  ) -> bool {
     let mut rep_ctx = ReplicaGcCtx {
       rep_idx,
       store,
@@ -344,22 +387,72 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       return OrphanVerify::Unavailable;
     };
 
-    for (peer_idx, peer_store) in all_replicas {
-      match read_slot_on(&peer_store, mkey).await {
-        Ok(snap) => {
-          self.record_replica_success(peer_idx);
-          let ver_pair = snap.as_ref().map(|s| (s.state.committed, s.state.prepared));
-          if slot_holds_ver(ver_pair.as_ref(), ver) {
-            return OrphanVerify::HeldByReplica;
+    let mut done_cnt = 0_usize;
+    let total = all_replicas.len();
+    race_slice(
+      &all_replicas,
+      |_, (peer_idx, peer_store)| async move {
+        let res = read_slot_on(peer_store, mkey).await;
+        (*peer_idx, res)
+      },
+      |_, (peer_idx, res)| {
+        done_cnt += 1;
+        match res {
+          Ok(snap) => {
+            self.record_replica_success(peer_idx);
+            let ver_pair = snap.as_ref().map(|s| (s.state.committed, s.state.prepared));
+            if slot_holds_ver(ver_pair.as_ref(), ver) {
+              return ControlFlow::Break(OrphanVerify::HeldByReplica);
+            }
+          }
+          Err(err) => {
+            self.record_replica_outcome(peer_idx, &Err::<(), _>(err));
+            return ControlFlow::Break(OrphanVerify::Unavailable);
           }
         }
-        Err(err) => {
-          self.record_replica_outcome(peer_idx, &Err::<(), _>(err));
-          return OrphanVerify::Unavailable;
+        if done_cnt == total {
+          ControlFlow::Break(OrphanVerify::SafeToDelete)
+        } else {
+          ControlFlow::Continue(())
         }
+      },
+    )
+    .await
+    .unwrap_or(OrphanVerify::Unavailable)
+  }
+
+  async fn delete_gc_blob(
+    &self,
+    pass_ctx: &mut GcPassCtx,
+    rep_ctx: &mut ReplicaGcCtx<B>,
+    bkey: &ObjKey,
+    raw_key: &str,
+    kind: SeenKind,
+  ) {
+    let del_res = rep_ctx.store.delete(bkey, DeleteCond::any()).await;
+    self.record_replica_outcome(rep_ctx.rep_idx, &del_res);
+    match del_res {
+      Ok(true) => {
+        match kind {
+          SeenKind::Superseded => pass_ctx.stats.deleted_superseded += 1,
+          SeenKind::Orphan => pass_ctx.stats.deleted_orphan += 1,
+        }
+        rep_ctx.deleted += 1;
+        self
+          .gc_state
+          .borrow_mut()
+          .remove_seen(kind, rep_ctx.rep_idx, raw_key);
+      }
+      Ok(false) => {
+        self
+          .gc_state
+          .borrow_mut()
+          .remove_seen(kind, rep_ctx.rep_idx, raw_key);
+      }
+      Err(_) => {
+        pass_ctx.stats.delete_errs += 1;
       }
     }
-    OrphanVerify::SafeToDelete
   }
 
   async fn gc_one_blob(
@@ -407,25 +500,9 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       if rep_ctx.deleted >= pass_ctx.cfg.max_delete_per_replica {
         return false;
       }
-      let del_res = rep_ctx.store.delete(bkey, DeleteCond::any()).await;
-      self.record_replica_outcome(rep_ctx.rep_idx, &del_res);
-      match del_res {
-        Ok(true) => {
-          pass_ctx.stats.deleted_superseded += 1;
-          rep_ctx.deleted += 1;
-          self
-            .gc_state
-            .borrow_mut()
-            .remove_seen(SeenKind::Superseded, rep_ctx.rep_idx, raw_key);
-        }
-        Ok(false) => {
-          self
-            .gc_state
-            .borrow_mut()
-            .remove_seen(SeenKind::Superseded, rep_ctx.rep_idx, raw_key);
-        }
-        Err(_) => {}
-      }
+      self
+        .delete_gc_blob(pass_ctx, rep_ctx, bkey, raw_key, SeenKind::Superseded)
+        .await;
       return true;
     }
 
@@ -470,25 +547,9 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       }
     }
 
-    let del_res = rep_ctx.store.delete(bkey, DeleteCond::any()).await;
-    self.record_replica_outcome(rep_ctx.rep_idx, &del_res);
-    match del_res {
-      Ok(true) => {
-        pass_ctx.stats.deleted_orphan += 1;
-        rep_ctx.deleted += 1;
-        self
-          .gc_state
-          .borrow_mut()
-          .remove_seen(SeenKind::Orphan, rep_ctx.rep_idx, raw_key);
-      }
-      Ok(false) => {
-        self
-          .gc_state
-          .borrow_mut()
-          .remove_seen(SeenKind::Orphan, rep_ctx.rep_idx, raw_key);
-      }
-      Err(_) => {}
-    }
+    self
+      .delete_gc_blob(pass_ctx, rep_ctx, bkey, raw_key, SeenKind::Orphan)
+      .await;
     true
   }
 }
