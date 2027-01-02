@@ -188,3 +188,141 @@ fn backup_root_manifest_rejects_unknown_caps_and_invalid_wal_or_slot_order()
   );
   Ok(())
 }
+
+#[test]
+fn backup_root_manifest_decode_enforces_anti_oom_keyspace_width_and_invariants()
+-> Result<(), Box<dyn StdError>> {
+  let frame_payload = |payload: &[u8]| -> Result<Vec<u8>, Box<dyn StdError>> {
+    let mut spec = FrameSpec::raw(*b"BKRM", 1);
+    spec.incompat_flags = INCOMPAT_CANONICAL_STRICT;
+    Ok(encode_frame(spec, payload)?)
+  };
+
+  // Valid boundary: wal_replay_start_seq == wal_flushed_seq + 1.
+  let mut boundary = sample_root();
+  boundary.shard_li[0].wal_flushed_seq = 9;
+  boundary.shard_li[0].wal_replay_start_seq = 10;
+  let encoded_boundary = boundary.encode()?;
+  assert_eq!(BackupRootManifest::decode(&encoded_boundary)?, boundary);
+
+  // wal_flushed_seq == u64::MAX must not wrap on checked_add(1).
+  let mut max_flush = sample_root();
+  max_flush.shard_li[0].wal_flushed_seq = u64::MAX;
+  max_flush.shard_li[0].wal_replay_start_seq = u64::MAX;
+  assert_eq!(
+    max_flush.encode(),
+    Err(BackupManifestError::Truncated("shard WAL sequence bounds"))
+  );
+
+  // Decode rejects forged slot_cnt above MAX_MANIFEST_ENTRIES without OOM.
+  let mut payload_oom_count = Vec::new();
+  payload_oom_count.extend_from_slice(&1_u16.to_be_bytes());
+  payload_oom_count.extend_from_slice(&1_u16.to_be_bytes());
+  payload_oom_count.extend_from_slice(&CAP_KNOWN_MASK.to_be_bytes());
+  payload_oom_count.extend_from_slice(&2_u64.to_be_bytes());
+  payload_oom_count.push(0); // parent_root_epoch = None
+  payload_oom_count.extend_from_slice(&2_000_u64.to_be_bytes()); // consistent_read_ts
+  payload_oom_count.extend_from_slice(&1_u64.to_be_bytes()); // cluster_id
+  payload_oom_count.extend_from_slice(&7_u64.to_be_bytes()); // keyspace_id
+  payload_oom_count.extend_from_slice(&u32::MAX.to_be_bytes()); // forged slot_cnt
+  assert_eq!(
+    BackupRootManifest::decode(&frame_payload(&payload_oom_count)?),
+    Err(BackupManifestError::EntryCountOverflow(
+      "backup root slot list"
+    ))
+  );
+
+  // Decode rejects keyspace_id > u32::MAX cleanly.
+  let mut payload_wide_ks = Vec::new();
+  payload_wide_ks.extend_from_slice(&1_u16.to_be_bytes());
+  payload_wide_ks.extend_from_slice(&1_u16.to_be_bytes());
+  payload_wide_ks.extend_from_slice(&CAP_KNOWN_MASK.to_be_bytes());
+  payload_wide_ks.extend_from_slice(&2_u64.to_be_bytes());
+  payload_wide_ks.push(0);
+  payload_wide_ks.extend_from_slice(&2_000_u64.to_be_bytes());
+  payload_wide_ks.extend_from_slice(&1_u64.to_be_bytes());
+  payload_wide_ks.extend_from_slice(&(u64::from(u32::MAX) + 1).to_be_bytes());
+  assert_eq!(
+    BackupRootManifest::decode(&frame_payload(&payload_wide_ks)?),
+    Err(BackupManifestError::Truncated(
+      "backup root keyspace_id exceeds u32"
+    ))
+  );
+
+  // Decode rejects invalid parent flag, invalid slot LSN order, and invalid WAL order.
+  let mut payload_bad_parent = Vec::new();
+  payload_bad_parent.extend_from_slice(&1_u16.to_be_bytes());
+  payload_bad_parent.extend_from_slice(&1_u16.to_be_bytes());
+  payload_bad_parent.extend_from_slice(&CAP_KNOWN_MASK.to_be_bytes());
+  payload_bad_parent.extend_from_slice(&2_u64.to_be_bytes());
+  payload_bad_parent.push(2);
+  assert_eq!(
+    BackupRootManifest::decode(&frame_payload(&payload_bad_parent)?),
+    Err(BackupManifestError::InvalidParentFlag)
+  );
+
+  let build_framed_with = |restart_lsn: u64,
+                           confirmed_flush_lsn: u64,
+                           wal_retained_min_seq: u64,
+                           wal_replay_start_seq: u64,
+                           wal_flushed_seq: u64,
+                           key_ref_bytes: &[u8],
+                           extra_trailing: &[u8]|
+   -> Result<Vec<u8>, Box<dyn StdError>> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&1_u16.to_be_bytes());
+    p.extend_from_slice(&1_u16.to_be_bytes());
+    p.extend_from_slice(&CAP_KNOWN_MASK.to_be_bytes());
+    p.extend_from_slice(&2_u64.to_be_bytes());
+    p.push(0);
+    p.extend_from_slice(&2_000_u64.to_be_bytes());
+    p.extend_from_slice(&1_u64.to_be_bytes());
+    p.extend_from_slice(&7_u64.to_be_bytes());
+    p.extend_from_slice(&1_u32.to_be_bytes()); // slot_cnt
+    p.extend_from_slice(&6_u32.to_be_bytes());
+    p.extend_from_slice(b"repl_a");
+    p.extend_from_slice(&confirmed_flush_lsn.to_be_bytes());
+    p.extend_from_slice(&restart_lsn.to_be_bytes());
+    p.extend_from_slice(&1_u32.to_be_bytes()); // shard_cnt
+    p.extend_from_slice(&10_u64.to_be_bytes());
+    p.extend_from_slice(&101_u64.to_be_bytes());
+    p.extend_from_slice(&wal_replay_start_seq.to_be_bytes());
+    p.extend_from_slice(&wal_retained_min_seq.to_be_bytes());
+    p.extend_from_slice(&wal_flushed_seq.to_be_bytes());
+    p.extend_from_slice(&0_u32.to_be_bytes()); // obj_cnt
+    p.extend_from_slice(&12_i64.to_be_bytes());
+    p.extend_from_slice(&13_i64.to_be_bytes());
+    p.extend_from_slice(&20_001_u32.to_be_bytes());
+    p.extend_from_slice(&0_u32.to_be_bytes()); // preserved_cnt
+    p.extend_from_slice(&9_u64.to_be_bytes());
+    let key_len = u32::try_from(key_ref_bytes.len())?;
+    p.extend_from_slice(&key_len.to_be_bytes());
+    p.extend_from_slice(key_ref_bytes);
+    p.extend_from_slice(extra_trailing);
+    frame_payload(&p)
+  };
+
+  assert_eq!(
+    BackupRootManifest::decode(&build_framed_with(50, 40, 4, 8, 9, b"keys/v1", b"")?),
+    Err(BackupManifestError::Truncated("backup slot LSN order"))
+  );
+  assert_eq!(
+    BackupRootManifest::decode(&build_framed_with(39, 41, 10, 8, 9, b"keys/v1", b"")?),
+    Err(BackupManifestError::Truncated("shard WAL sequence bounds"))
+  );
+  assert_eq!(
+    BackupRootManifest::decode(&build_framed_with(39, 41, 4, 11, 9, b"keys/v1", b"")?),
+    Err(BackupManifestError::Truncated("shard WAL sequence bounds"))
+  );
+  assert_eq!(
+    BackupRootManifest::decode(&build_framed_with(39, 41, 4, 8, 9, b"\xff\xfe", b"")?),
+    Err(BackupManifestError::InvalidUtf8(
+      "backup root key reference"
+    ))
+  );
+  assert_eq!(
+    BackupRootManifest::decode(&build_framed_with(39, 41, 4, 8, 9, b"keys/v1", b"\x00")?),
+    Err(BackupManifestError::TrailingBytes)
+  );
+  Ok(())
+}

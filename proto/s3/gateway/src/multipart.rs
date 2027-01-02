@@ -44,18 +44,14 @@ pub(crate) const MAX_PART_NUMBER: u32 = 10_000;
 #[inline]
 pub(crate) fn etag_matches_str(etag: &[u8; 16], raw: &str) -> bool {
   let trimmed = raw.trim_matches('"').as_bytes();
-  if trimmed.len() != 32 {
+  let (pairs, tail) = trimmed.as_chunks::<2>();
+  if !tail.is_empty() || pairs.len() != etag.len() {
     return false;
   }
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  for (idx, &b) in etag.iter().enumerate() {
-    if trimmed[idx * 2] != HEX[(b >> 4) as usize]
-      || trimmed[idx * 2 + 1] != HEX[(b & 0x0f) as usize]
-    {
-      return false;
-    }
-  }
-  true
+  pairs
+    .iter()
+    .zip(etag)
+    .all(|(&pair, &b)| pair == byte_hex::hex_pair(b))
 }
 
 /// Target coordinates for uploading or copying a single multipart part.

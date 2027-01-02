@@ -115,13 +115,8 @@ fn parse_hex_bits(hex: &str) -> Option<(u64, Vec<u8>)> {
   let bit_cnt = u64::try_from(hex.len().checked_mul(4)?).ok()?;
   let mut packed = vec![0_u8; hex.len().div_ceil(2)];
   for (idx, byte) in hex.bytes().enumerate() {
-    let nibble = match byte {
-      b'0'..=b'9' => byte - b'0',
-      b'a'..=b'f' => byte - b'a' + 10,
-      b'A'..=b'F' => byte - b'A' + 10,
-      _ => return None,
-    };
-    if idx % 2 == 0 {
+    let nibble = pg_bytea::hex_digit(byte)?;
+    if idx.is_multiple_of(2) {
       packed[idx / 2] |= nibble << 4;
     } else {
       packed[idx / 2] |= nibble;

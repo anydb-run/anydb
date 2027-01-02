@@ -308,4 +308,47 @@ fn manual_hex_and_binary_formatter_match_postgres() {
   // `bit` without a modifier is `bit(1)`, so only the low bit survives.
   assert_eq!(bit(5, SqlType::Bit).as_deref(), Some("1"));
   assert_eq!(bit(-1, SqlType::VarBit).map(|text| text.len()), Some(64));
+
+  let cast_text_bit = |raw: &str, to: SqlType, type_mod: i32| {
+    let node_li = [
+      ExprNode::Param(0),
+      ExprNode::Cast {
+        arg: ExprId(0),
+        to,
+        type_mod,
+      },
+    ];
+    eval_param(&node_li, &[], ExprId(1), &[Datum::Text(raw)])
+  };
+  assert_eq!(
+    datum_to_text(
+      cast_text_bit("x0aF", SqlType::VarBit, -1)
+        .expect("hex varbit")
+        .as_datum()
+    )
+    .as_deref(),
+    Some("000010101111")
+  );
+  assert_eq!(
+    datum_to_text(
+      cast_text_bit("  X1f ", SqlType::Bit, 8)
+        .expect("hex bit(8)")
+        .as_datum()
+    )
+    .as_deref(),
+    Some("00011111")
+  );
+  assert_eq!(
+    datum_to_text(
+      cast_text_bit("x", SqlType::VarBit, -1)
+        .expect("empty hex varbit")
+        .as_datum()
+    )
+    .as_deref(),
+    Some("")
+  );
+  assert!(matches!(
+    cast_text_bit("x0g", SqlType::VarBit, -1),
+    Err(Error::InvalidCast(_))
+  ));
 }

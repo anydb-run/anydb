@@ -347,7 +347,6 @@ fn escape(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
 }
 
 fn push_char(ch: char, out: &mut Vec<u8>) -> Result<()> {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
   match ch {
     '"' => push_slice(out, b"\\\""),
     '\\' => push_slice(out, b"\\\\"),
@@ -356,21 +355,17 @@ fn push_char(ch: char, out: &mut Vec<u8>) -> Result<()> {
     '\t' => push_slice(out, b"\\t"),
     '\u{08}' => push_slice(out, b"\\b"),
     '\u{0c}' => push_slice(out, b"\\f"),
-    other if (other as u32) < 0x20 => {
-      let code = (other as u32) as usize;
-      let buf = [
-        b'\\',
-        b'u',
-        b'0',
-        b'0',
-        HEX[(code >> 4) & 0xf],
-        HEX[code & 0xf],
-      ];
-      push_slice(out, &buf)
-    }
     other => {
-      let mut buf = [0u8; 4];
-      push_slice(out, other.encode_utf8(&mut buf).as_bytes())
+      if let Ok(byte) = u8::try_from(u32::from(other))
+        && byte < 0x20
+      {
+        let [hi, lo] = byte_hex::hex_pair(byte);
+        let buf = [b'\\', b'u', b'0', b'0', hi, lo];
+        push_slice(out, &buf)
+      } else {
+        let mut buf = [0u8; 4];
+        push_slice(out, other.encode_utf8(&mut buf).as_bytes())
+      }
     }
   }
 }

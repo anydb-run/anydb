@@ -665,6 +665,71 @@ async fn gv10_01_and_gv10_21_fail_closed_codec_encryption_and_retention()
   // render_retention_xml rejects RetentionMode::None instead of defaulting to GOVERNANCE.
   assert!(render_retention_xml(RetentionMode::None, 1_000).is_err());
 
+  // GV11_40: multipart CompleteMultipartUpload ETag matching via byte_hex::hex_pair.
+  assert_eq!(
+    send_signed((addr, &host), "PUT", "/etag-bkt", creds, &[], b"")
+      .await
+      .status,
+    200
+  );
+  let mp_init = send_signed(
+    (addr, &host),
+    "POST",
+    "/etag-bkt/etag-check.bin?uploads",
+    creds,
+    &[],
+    b"",
+  )
+  .await;
+  assert_eq!(mp_init.status, 200);
+  let uid = xml_tag(mp_init.body_str(), "UploadId").ok_or("missing upload id")?;
+  let up = send_signed(
+    (addr, &host),
+    "PUT",
+    &format!("/etag-bkt/etag-check.bin?partNumber=1&uploadId={uid}"),
+    creds,
+    &[],
+    b"hello-etag",
+  )
+  .await;
+  assert_eq!(up.status, 200);
+  let raw_etag = up.header("etag").ok_or("missing etag")?;
+  let unquoted = raw_etag.trim_matches('"');
+  let bad_upper = unquoted.to_ascii_uppercase();
+  let bad_short = &unquoted[..30];
+  for bad_etag in [bad_upper.as_str(), bad_short] {
+    let xml = format!(
+      "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{bad_etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let resp = send_signed(
+      (addr, &host),
+      "POST",
+      &format!("/etag-bkt/etag-check.bin?uploadId={uid}"),
+      creds,
+      &[],
+      xml.as_bytes(),
+    )
+    .await;
+    assert_eq!(resp.status, 400);
+    assert!(resp.body_str().contains("<Code>InvalidPart</Code>"));
+  }
+  let ok_xml = format!(
+    "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{unquoted}</ETag></Part></CompleteMultipartUpload>"
+  );
+  assert_eq!(
+    send_signed(
+      (addr, &host),
+      "POST",
+      &format!("/etag-bkt/etag-check.bin?uploadId={uid}"),
+      creds,
+      &[],
+      ok_xml.as_bytes(),
+    )
+    .await
+    .status,
+    200
+  );
+
   stop.trigger();
   let _ = srv.await;
   Ok(())

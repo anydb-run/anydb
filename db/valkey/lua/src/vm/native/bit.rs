@@ -111,15 +111,19 @@ fn signed(raw: u32) -> Value {
 }
 
 fn to_hex(raw: u32, width: i32) -> Vec<u8> {
-  const UPPER: &[u8; 16] = b"0123456789ABCDEF";
-  const LOWER: &[u8; 16] = b"0123456789abcdef";
-  let upper = width < 0;
-  let digits = width.unsigned_abs().clamp(1, 8) as usize;
-  let digits_li = if upper { UPPER } else { LOWER };
-  let mut out = Vec::with_capacity(digits);
-  for idx in (0..digits).rev() {
-    let nibble = ((raw >> (idx * 4)) & 0xf) as usize;
-    out.push(digits_li[nibble]);
+  let pair_fn = if width < 0 {
+    byte_hex::hex_pair_upper
+  } else {
+    byte_hex::hex_pair
+  };
+  let mut buf = [0_u8; 8];
+  for (dst, byte) in buf.as_chunks_mut::<2>().0.iter_mut().zip(raw.to_be_bytes()) {
+    *dst = pair_fn(byte);
   }
-  out
+  let digits = width.unsigned_abs().clamp(1, 8);
+  let start = match usize::try_from(digits) {
+    Ok(n) => 8 - n,
+    Err(_) => 0,
+  };
+  buf[start..].to_vec()
 }

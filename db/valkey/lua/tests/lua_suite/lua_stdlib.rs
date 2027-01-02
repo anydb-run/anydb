@@ -73,6 +73,46 @@ fn bit_library_matches_luabitop() {
     text("return bit.tohex(255, 4)"),
     Box::from(b"00ff".as_slice())
   );
+  assert_eq!(
+    text("return bit.tohex(0x12345678, 1)"),
+    Box::from(b"8".as_slice())
+  );
+  assert_eq!(
+    text("return bit.tohex(0x12345678, -1)"),
+    Box::from(b"8".as_slice())
+  );
+  assert_eq!(
+    text("return bit.tohex(0x12345678, 3)"),
+    Box::from(b"678".as_slice())
+  );
+  assert_eq!(
+    text("return bit.tohex(0x12345678, -3)"),
+    Box::from(b"678".as_slice())
+  );
+  assert_eq!(
+    text("return bit.tohex(0x12345678, -5)"),
+    Box::from(b"45678".as_slice())
+  );
+  assert_eq!(
+    text("return bit.tohex(0x12345678, 7)"),
+    Box::from(b"2345678".as_slice())
+  );
+  assert_eq!(
+    text("return bit.tohex(0x12345678, -7)"),
+    Box::from(b"2345678".as_slice())
+  );
+  assert_eq!(
+    text("return bit.tohex(0xabcdef12, -8)"),
+    Box::from(b"ABCDEF12".as_slice())
+  );
+  assert_eq!(
+    text("return bit.tohex(0x1a, 0)"),
+    Box::from(b"a".as_slice())
+  );
+  assert_eq!(
+    text("return bit.tohex(0xabcdef12, -99)"),
+    Box::from(b"ABCDEF12".as_slice())
+  );
 }
 
 #[test]
@@ -149,8 +189,12 @@ fn cjson_handles_null_empty_tables_and_binary_keys() {
     Box::from(b"[]".as_slice())
   );
   let encoded = text("return cjson.encode({['a\\n'] = 1})");
-  let text = str::from_utf8(&encoded).unwrap_or_default();
-  assert!(text.contains("\\n"));
+  let encoded_str = str::from_utf8(&encoded).unwrap_or_default();
+  assert!(encoded_str.contains("\\n"));
+  assert_eq!(
+    text("return cjson.encode(string.char(0, 1, 27, 31))"),
+    Box::from(b"\"\\u0000\\u0001\\u001b\\u001f\"".as_slice())
+  );
 }
 
 #[test]

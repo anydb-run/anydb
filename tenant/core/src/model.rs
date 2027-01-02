@@ -494,12 +494,12 @@ impl AccessKeyId {
   /// Formats this key as `AK2` followed by 48 uppercase hexadecimal digits.
   #[must_use]
   pub fn format_ak2(&self) -> String {
-    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(AK2_PREFIX.len() + ACCESS_KEY_LEN * 2);
     out.push_str(AK2_PREFIX);
     for &b in &self.0 {
-      out.push(HEX_UPPER[usize::from(b >> 4)] as char);
-      out.push(HEX_UPPER[usize::from(b & 0x0f)] as char);
+      let [hi, lo] = byte_hex::hex_pair_upper(b);
+      out.push(char::from(hi));
+      out.push(char::from(lo));
     }
     out
   }
