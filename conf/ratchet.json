@@ -5,8 +5,8 @@
     "max_lines": 800
   },
   "totals": {
-    "let_underscore": 2945,
-    "dot_ok": 1384,
+    "let_underscore": 2935,
+    "dot_ok": 1383,
     "unwrap_or": 2193,
     "unwrap_or_default": 487,
     "err_wildcard": 494,
@@ -14,10 +14,10 @@
     "no_assert": 5,
     "change_detectors": 68,
     "ungated_prod_test_seam": 1,
-    "dup_test_clusters": 514,
-    "swallow_total": 7503,
+    "dup_test_clusters": 513,
+    "swallow_total": 7492,
     "doc_hidden": 168,
-    "near_limit_files": 380
+    "near_limit_files": 375
   },
   "workspaces": {
     "alg/base": {
@@ -333,16 +333,16 @@
       "dup_test_clusters": 203
     },
     "db/valkey": {
-      "let_underscore": 53,
+      "let_underscore": 47,
       "dot_ok": 59,
-      "unwrap_or": 134,
+      "unwrap_or": 133,
       "unwrap_or_default": 44,
       "err_wildcard": 27,
       "expect_attr": 0,
       "no_assert": 0,
       "change_detectors": 5,
       "ungated_prod_test_seam": 0,
-      "dup_test_clusters": 42
+      "dup_test_clusters": 41
     },
     "hio": {
       "let_underscore": 13,
@@ -537,7 +537,7 @@
       "dup_test_clusters": 7
     },
     "obj/pool": {
-      "let_underscore": 32,
+      "let_underscore": 28,
       "dot_ok": 6,
       "unwrap_or": 24,
       "unwrap_or_default": 3,
@@ -659,7 +659,7 @@
     "rel/engine": {
       "let_underscore": 304,
       "dot_ok": 49,
-      "unwrap_or": 72,
+      "unwrap_or": 73,
       "unwrap_or_default": 26,
       "err_wildcard": 6,
       "expect_attr": 0,
@@ -886,7 +886,7 @@
     },
     "sql/plan": {
       "let_underscore": 17,
-      "dot_ok": 248,
+      "dot_ok": 247,
       "unwrap_or": 65,
       "unwrap_or_default": 12,
       "err_wildcard": 2,
@@ -1493,16 +1493,12 @@
     "db/pg/sysview/src/scan/mod.rs": 750,
     "db/pg/sysview/src/source/model.rs": 776,
     "db/valkey/engine/src/storage/bit.rs": 750,
-    "db/valkey/engine/src/storage/list_ops.rs": 768,
-    "db/valkey/engine/src/storage/sort.rs": 768,
-    "db/valkey/engine/tests/function_lib.rs": 781,
-    "db/valkey/engine/tests/replica.rs": 784,
+    "db/valkey/engine/tests/function_lib.rs": 771,
+    "db/valkey/engine/tests/replica.rs": 777,
     "db/valkey/engine/tests/vk3_05_list_chunks_test.rs": 763,
-    "db/valkey/engine/tests/vk3_06_set_members_test.rs": 751,
-    "db/valkey/engine/tests/vk3_07_zset_index_test.rs": 775,
+    "db/valkey/engine/tests/vk3_07_zset_index_test.rs": 755,
     "db/valkey/engine/tests/vk3_09_mset_test.rs": 782,
     "db/valkey/engine/tests/vk3_18_sort_test.rs": 782,
-    "db/valkey/engine/tests/vk3_20_hash_ops_test.rs": 751,
     "db/valkey/engine/tests/vk3_26_set_alg_test.rs": 763,
     "db/valkey/engine/tests/vk3_29_zset_alg_test.rs": 789,
     "db/valkey/engine/tests/vk3_37_pubsub_test.rs": 770,
@@ -1578,7 +1574,7 @@
     "net/tests/framed_stream.rs": 754,
     "net/tests/idle_pool.rs": 763,
     "obj/disk/src/catalog/compact.rs": 761,
-    "obj/disk/src/cfg/sync_group.rs": 774,
+    "obj/disk/src/cfg/sync_group.rs": 758,
     "obj/disk/tests/st1_02_catalog_tail_test.rs": 757,
     "obj/heal/src/heal/windowed.rs": 775,
     "obj/pool/tests/df1_15_catalog_test.rs": 773,
@@ -1623,7 +1619,6 @@
     "rel/engine/autoid/tests/kv_store.rs": 775,
     "rel/engine/catalog/src/catalog/coordination/mod.rs": 783,
     "rel/engine/catalog/src/catalog/mod.rs": 775,
-    "rel/engine/catalog/src/codec/table.rs": 750,
     "rel/engine/ddl/src/executor/index_backfill.rs": 752,
     "rel/engine/ddl/tests/ddl/barrier.rs": 779,
     "rel/engine/ddl/tests/ddl/table/mod.rs": 776,

@@ -152,6 +152,14 @@
       }
     },
     "package_deltas": {
+      "alg/codec/icode": {
+        "comment": [
+          "`icode` exposes optional `#[cfg(feature = \"arc\")]` Encode/Decode impls for `alloc::sync::Arc<T>`",
+          "in `src/builtin/mod.rs` as part of its public serialization trait contract, while all",
+          "locks, atomics, std hashers, disallowed methods/macros and thresholds remain active."
+        ],
+        "exempt_types": ["std::sync::Arc", "alloc::sync::Arc"]
+      },
       "alg/hash/ihash": {
         "comment": [
           "`ihash` implements `IBuildHasher` / `IHasher` over std hashers,",
@@ -164,6 +172,14 @@
           "std::collections::hash_map::DefaultHasher",
           "std::hash::DefaultHasher"
         ]
+      },
+      "alg/net/dane_tlsa": {
+        "comment": [
+          "`dane_tlsa` constructs `Arc<dyn ServerCertVerifier>` and `Arc<ClientConfig>` in",
+          "`src/verifier.rs::build_dane_client_cfg` at the external `rustls` TLS verifier API boundary,",
+          "while all locks, atomics, std hashers, disallowed methods/macros and thresholds remain active."
+        ],
+        "exempt_types": ["std::sync::Arc", "alloc::sync::Arc"]
       },
       "hio/core/ctrl": {
         "comment": [
@@ -317,7 +333,7 @@
           "core::sync::atomic::AtomicUsize"
         ],
         "reason": "Existing AtomicUsize usage in alg/cache/s3fifo pending single-core refactor.",
-        "todo": "CG1_12"
+        "todo": "GV9_19"
       },
       "alg/codec": {
         "exempt_methods": ["std::time::Instant::now"],
@@ -326,18 +342,13 @@
         "reason": "Existing Instant::now, example/bench println!/eprintln!, and type_complexity > 150 in alg/codec.",
         "todo": "CG1_11"
       },
-      "alg/codec/icode": {
-        "exempt_types": ["std::sync::Arc", "alloc::sync::Arc"],
-        "reason": "Existing Arc usage in alg/codec/icode pending refactor.",
-        "todo": "CG1_12"
-      },
       "alg/codec/nt_bench": {
         "exempt_types": [
           "std::sync::atomic::AtomicUsize",
           "core::sync::atomic::AtomicUsize"
         ],
         "reason": "Existing AtomicUsize usage in alg/codec/nt_bench binary/tests.",
-        "todo": "CG1_12"
+        "todo": "FD2_01"
       },
       "alg/dist": {
         "exempt_methods": ["std::time::Instant::now"],
@@ -353,7 +364,7 @@
         ],
         "exempt_methods": ["std::process::Command::new"],
         "reason": "Existing AtomicU8 and test Command::new usage in alg/dist/sd_reload.",
-        "todo": "CG1_12"
+        "todo": "FD2_07"
       },
       "alg/hash": {
         "exempt_methods": ["std::time::Instant::now"],
@@ -369,18 +380,13 @@
         ],
         "exempt_methods": ["std::thread::Builder::spawn"],
         "reason": "Existing AtomicUsize and test Builder::spawn in alg/hash/ihash/tests/adversarial.rs:335.",
-        "todo": "CG1_12"
+        "todo": "GV8_17"
       },
       "alg/net": {
         "exempt_macros": ["std::println"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing example println! and type_complexity > 150 in alg/net.",
-        "todo": "CG1_12"
-      },
-      "alg/net/dane_tlsa": {
-        "exempt_types": ["std::sync::Arc", "alloc::sync::Arc"],
-        "reason": "Existing Arc usage in alg/net/dane_tlsa pending refactor.",
-        "todo": "CG1_12"
+        "todo": "GV9_19"
       },
       "alg/sketch": {
         "exempt_methods": ["std::time::Instant::now"],
@@ -402,7 +408,7 @@
           "core::sync::atomic::AtomicUsize"
         ],
         "reason": "Existing AtomicUsize usage in alg/struct/byte_ancestor.",
-        "todo": "CG1_12"
+        "todo": "GV9_19"
       },
       "alg/text": {
         "exempt_methods": ["std::time::Instant::now"],
@@ -418,7 +424,7 @@
         ],
         "exempt_methods": ["std::process::Command::new"],
         "reason": "Existing AtomicUsize and Command::new usage in alg/text/mcut_bench.",
-        "todo": "CG1_12"
+        "todo": "GV9_19"
       },
       "app": {
         "exempt_methods": ["std::time::Instant::now"],
@@ -436,7 +442,7 @@
         ],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing Command::new, type_complexity > 150, and test AtomicU64/std::thread::spawn in app/cli.",
-        "todo": "CG1_12"
+        "todo": "GV8_17"
       },
       "app/compact": {
         "exempt_types": [
@@ -448,18 +454,18 @@
         "exempt_methods": ["std::thread::spawn"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing type_complexity > 150, test AtomicUsize/AtomicU64, and std::thread::spawn in app/compact.",
-        "todo": "CG1_12"
+        "todo": "GV8_17"
       },
       "app/demo/ops_cert": {
         "exempt_methods": ["std::process::Command::new"],
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing Command::new and type_complexity > 150 in app/demo/ops_cert.",
-        "todo": "CG1_12"
+        "todo": "GV8_17"
       },
       "app/engine/runtime_meta": {
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing type_complexity > 150 in app/engine/runtime_meta.",
-        "todo": "CG1_12"
+        "todo": "GV8_17"
       },
       "app/srv": {
         "exempt_types": [
@@ -603,7 +609,7 @@
       "hio/driver/fsblock": {
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing type_complexity > 150 in hio/driver/fsblock.",
-        "todo": "CG1_12"
+        "todo": "CG1_08"
       },
       "hio/driver/linux": {
         "exempt_methods": ["std::time::Instant::now"],
@@ -647,7 +653,7 @@
         ],
         "exempt_macros": ["std::println"],
         "reason": "Existing println! and test Arc/AtomicBool/AtomicU64 in kv/lsm.",
-        "todo": "CG1_12"
+        "todo": "GV10_24"
       },
       "kv/rpc": {
         "exempt_types": [
@@ -655,12 +661,12 @@
           "core::sync::atomic::AtomicU64"
         ],
         "reason": "Existing AtomicU64 in kv/rpc tests.",
-        "todo": "CG1_12"
+        "todo": "GV10_27"
       },
       "kv/txn": {
         "threshold_overrides": { "too-many-arguments-threshold": 7 },
         "reason": "Existing 7-arg function in kv/txn.",
-        "todo": "CG1_12"
+        "todo": "CG1_14"
       },
       "net": {
         "exempt_methods": ["std::time::Instant::now"],
@@ -679,12 +685,12 @@
           "core::sync::atomic::AtomicU64"
         ],
         "reason": "Existing AtomicU64 usage in obj/disk tests.",
-        "todo": "CG1_12"
+        "todo": "GV10_23"
       },
       "obj/pool": {
         "exempt_macros": ["std::println"],
         "reason": "Existing println! in obj/pool pending logging cleanup.",
-        "todo": "CG1_12"
+        "todo": "FD2_10"
       },
       "obj/server": {
         "exempt_types": [
@@ -694,7 +700,7 @@
           "core::sync::atomic::AtomicUsize"
         ],
         "reason": "Existing Arc/AtomicUsize in obj/server tests.",
-        "todo": "CG1_12"
+        "todo": "FD2_03"
       },
       "plugin": {
         "exempt_methods": ["std::time::Instant::now"],
@@ -716,7 +722,7 @@
       "proto/dns/dns/verify": {
         "exempt_methods": ["std::process::Command::new"],
         "reason": "Existing Command::new usage in proto/dns/dns/verify.",
-        "todo": "CG1_12"
+        "todo": "GV9_05"
       },
       "proto/mail": {
         "exempt_methods": ["std::time::Instant::now"],
@@ -727,7 +733,7 @@
       "proto/mail/mail/server": {
         "exempt_types": ["std::sync::Mutex"],
         "reason": "Existing std::sync::Mutex in proto/mail/mail/server tests.",
-        "todo": "CG1_12"
+        "todo": "GV9_06"
       },
       "proto/s3": {
         "exempt_methods": ["std::time::Instant::now"],
@@ -759,7 +765,7 @@
       "rel/engine/index": {
         "threshold_overrides": { "too-many-arguments-threshold": 7 },
         "reason": "Existing 7-arg functions in rel/engine/index.",
-        "todo": "CG1_12"
+        "todo": "GV7_50"
       },
       "sql": {
         "exempt_methods": ["std::time::Instant::now"],
@@ -782,7 +788,7 @@
       "type/core/base": {
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing type_complexity > 150 in type/core/base tests.",
-        "todo": "CG1_12"
+        "todo": "FD2_48"
       },
       "worker": {
         "exempt_methods": ["std::time::Instant::now"],
@@ -792,7 +798,7 @@
       "worker/host": {
         "threshold_overrides": { "type-complexity-threshold": 250 },
         "reason": "Existing type_complexity > 150 in worker/host.",
-        "todo": "CG1_12"
+        "todo": "GV6_125"
       }
     }
   },

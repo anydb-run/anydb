@@ -1,10 +1,11 @@
+#!/usr/bin/env bun
 // Zero-dependency monotonic quality ratchet scanner and ledger verifier for anydb/.
-import { existsSync, readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { executeRatchetCli } from './ratchetCli.js'
 import {
   REDLINE_PATTERN_MAP,
   SWALLOW_BREAKDOWN_PATTERNS,
-  auditTestFilesCrateZeroDep,
   countFileLines,
   hasReasonAnnotation,
   isGatedTestSeam,
@@ -14,6 +15,7 @@ import {
   stripRustCode,
   walkAnydbRsFiles
 } from './rustScan.js'
+import { auditTestFilesCrateZeroDep } from './testAuditZeroDep.js'
 
 const DEFAULT_ANYDB_DIR = resolve(import.meta.dirname, '../..')
 const DEFAULT_NEAR_LIMIT_MIN = 750
@@ -33,35 +35,31 @@ const MAYBE_PATTERN_RE =
 
 const emptyWorkspaceMetrics = () =>
   Object.fromEntries(RATCHET_METRIC_KEYS.map((k) => [k, 0]))
-
 const sortRecord = (obj) => {
   const out = {}
   for (const k of Object.keys(obj).sort()) out[k] = obj[k]
   return out
 }
+const isWorkerdRel = (rel) =>
+  rel === 'worker/workerd' || rel.startsWith('worker/workerd/')
 
 const resolveAnydbAndRatchetPaths = (opt = {}) => {
-  const anydbDir = resolve(opt.anydb || DEFAULT_ANYDB_DIR)
-  let ratchetPath = ''
-  if (opt.ratchet) {
-    ratchetPath = resolve(opt.ratchet)
-  } else if (existsSync(join(anydbDir, 'conf/ratchet.json'))) {
-    ratchetPath = join(anydbDir, 'conf/ratchet.json')
-  } else if (
-    opt.root &&
-    existsSync(join(resolve(opt.root), 'conf/ratchet.json'))
-  ) {
-    ratchetPath = join(resolve(opt.root), 'conf/ratchet.json')
-  } else if (existsSync(resolve(anydbDir, '../conf/ratchet.json'))) {
-    ratchetPath = resolve(anydbDir, '../conf/ratchet.json')
-  } else {
-    ratchetPath = join(anydbDir, 'conf/ratchet.json')
-  }
-  return {
-    root: opt.root ? resolve(opt.root) : anydbDir,
-    anydbDir,
-    ratchetPath
-  }
+  const root = resolve(opt.root || DEFAULT_ANYDB_DIR)
+  const anydbDir = opt.anydb
+    ? resolve(opt.anydb)
+    : existsSync(join(root, 'anydb'))
+      ? join(root, 'anydb')
+      : root
+  const ratchetPath = opt.ratchet
+    ? resolve(opt.ratchet)
+    : existsSync(join(anydbDir, 'conf/ratchet.json'))
+      ? join(anydbDir, 'conf/ratchet.json')
+      : existsSync(join(root, 'conf/ratchet.json'))
+        ? join(root, 'conf/ratchet.json')
+        : existsSync(resolve(anydbDir, '../conf/ratchet.json'))
+          ? resolve(anydbDir, '../conf/ratchet.json')
+          : join(anydbDir, 'conf/ratchet.json')
+  return { root, anydbDir, ratchetPath }
 }
 
 const scanRatchetFile = (fp, rawText = null) => {
@@ -95,8 +93,9 @@ const scanRatchetFile = (fp, rawText = null) => {
     }
     if (expectAttrRe.test(ln)) counts.expect_attr++
     if (docHiddenRe.test(ln)) docHiddenCount++
-    if (pubTestRe.test(ln) && !isGatedTestSeam(rawLines, i))
+    if (pubTestRe.test(ln) && !isGatedTestSeam(rawLines, i)) {
       counts.ungated_prod_test_seam++
+    }
   }
   return { lineCount, counts, docHiddenCount }
 }
@@ -127,6 +126,9 @@ const scanRatchetState = (anydbDir, opt = {}) => {
   const nearLimitMin = Number(opt.nearLimitMin ?? DEFAULT_NEAR_LIMIT_MIN)
   const maxLines = Number(opt.maxLines ?? DEFAULT_MAX_LINES)
   const includeWorkerdAdapter = opt.includeWorkerdAdapter !== false
+  const workerdAbsent =
+    includeWorkerdAdapter &&
+    !existsSync(join(anydbDir, 'worker/workerd/anydb/rs'))
 
   const srcFiles = walkAnydbRsFiles(anydbDir, {
     kind: 'src',
@@ -154,12 +156,14 @@ const scanRatchetState = (anydbDir, opt = {}) => {
       nearLimitUnsorted[rel] = lineCount
     }
 
-    for (const k of [...LINE_METRIC_KEYS, 'ungated_prod_test_seam'])
+    for (const k of [...LINE_METRIC_KEYS, 'ungated_prod_test_seam']) {
       ws[k] += counts[k]
+    }
     if (docHiddenCount > 0) docHiddenUnsorted[rel] = docHiddenCount
   }
 
   const testByMod = new Map()
+  const hasTestHook = typeof opt.collectTestQualityByMod === 'function'
   for (const { fp, rel } of testFiles) {
     const rawText = readFileSync(fp, 'utf8')
     const lineCount = countFileLines(rawText)
@@ -168,17 +172,35 @@ const scanRatchetState = (anydbDir, opt = {}) => {
     } else if (lineCount >= nearLimitMin) {
       nearLimitUnsorted[rel] = lineCount
     }
-    const mod = modKeyOf(rel)
-    if (!testByMod.has(mod)) testByMod.set(mod, [])
-    testByMod.get(mod).push({ rel, rawText })
+    if (!hasTestHook) {
+      const mod = modKeyOf(rel)
+      if (!testByMod.has(mod)) testByMod.set(mod, [])
+      testByMod.get(mod).push({ rel, rawText })
+    }
   }
 
-  for (const [mod, modTests] of testByMod.entries()) {
-    if (!workspacesMap.has(mod)) workspacesMap.set(mod, emptyWorkspaceMetrics())
-    const ws = workspacesMap.get(mod)
-    const ta = auditTestFilesCrateZeroDep(modTests)
-    ws.no_assert += ta.no_assert.length
-    ws.change_detectors += ta.change_detectors.length
+  const skipped_metrics = []
+  if (hasTestHook) {
+    const testQualityByMod = opt.collectTestQualityByMod(
+      anydbDir,
+      srcFiles,
+      testFiles,
+      includeWorkerdAdapter
+    )
+    for (const [mod, metrics] of testQualityByMod.entries()) {
+      if (!workspacesMap.has(mod)) workspacesMap.set(mod, emptyWorkspaceMetrics())
+      const ws = workspacesMap.get(mod)
+      for (const k of TEST_QUALITY_METRIC_KEYS) ws[k] = metrics[k] ?? 0
+    }
+  } else {
+    skipped_metrics.push('dup_test_clusters')
+    for (const [mod, modTests] of testByMod.entries()) {
+      if (!workspacesMap.has(mod)) workspacesMap.set(mod, emptyWorkspaceMetrics())
+      const ws = workspacesMap.get(mod)
+      const ta = auditTestFilesCrateZeroDep(modTests)
+      ws.no_assert += ta.no_assert.length
+      ws.change_detectors += ta.change_detectors.length
+    }
   }
 
   overLimitFiles.sort((a, b) => a.file.localeCompare(b.file))
@@ -198,12 +220,55 @@ const scanRatchetState = (anydbDir, opt = {}) => {
     near_limit_files,
     workspaces,
     doc_hidden_files,
-    totals
+    totals,
+    skipped_metrics,
+    skipped_tighten_metrics: hasTestHook
+      ? []
+      : ['dup_test_clusters', 'change_detectors'],
+    workerd_absent: workerdAbsent
+  }
+}
+
+const buildRatchetBaseline = (state, prevBaseline = null) => {
+  const prevWhitelist = prevBaseline?.doc_hidden_whitelist ?? {}
+  const doc_hidden_whitelist = {}
+  for (const [rel, count] of Object.entries(state.doc_hidden_files)) {
+    if (count <= 0) continue
+    doc_hidden_whitelist[rel] = {
+      max: count,
+      reason: prevWhitelist[rel]?.reason || 'baseline_stock'
+    }
+  }
+  const workspaces = {}
+  for (const [mod, m] of Object.entries(state.workspaces)) {
+    workspaces[mod] = { ...m }
+  }
+  const near_limit_files = sortRecord(state.near_limit_files)
+  const totals = computeTotals(
+    workspaces,
+    doc_hidden_whitelist,
+    near_limit_files
+  )
+  return {
+    version: 1,
+    thresholds: { ...state.thresholds },
+    totals,
+    workspaces: sortRecord(workspaces),
+    doc_hidden_whitelist: sortRecord(doc_hidden_whitelist),
+    near_limit_files
   }
 }
 
 const evaluateRatchet = (baseline, state, opt = {}) => {
-  const skipMetrics = new Set(opt.skipMetrics ?? [])
+  const skipMetrics = new Set([
+    ...(opt.skipMetrics ?? []),
+    ...(state.skipped_metrics ?? [])
+  ])
+  const skipTightenMetrics = new Set([
+    ...skipMetrics,
+    ...(state.skipped_tighten_metrics ?? [])
+  ])
+  const workerdAbsent = Boolean(state.workerd_absent)
   const violations = []
   const decreases = []
 
@@ -245,6 +310,7 @@ const evaluateRatchet = (baseline, state, opt = {}) => {
     }
   }
   for (const [rel, baseLines] of Object.entries(baseNear)) {
+    if (workerdAbsent && isWorkerdRel(rel)) continue
     if (
       !Object.hasOwn(state.near_limit_files, rel) &&
       !state.over_limit_files.some((x) => x.file === rel)
@@ -286,6 +352,7 @@ const evaluateRatchet = (baseline, state, opt = {}) => {
     }
   }
   for (const [rel, entry] of Object.entries(baseDoc)) {
+    if (workerdAbsent && isWorkerdRel(rel)) continue
     if (!Object.hasOwn(state.doc_hidden_files, rel)) {
       decreases.push({
         kind: 'doc_hidden_cleared',
@@ -312,7 +379,7 @@ const evaluateRatchet = (baseline, state, opt = {}) => {
           baseline: limit,
           detail: `工作区 ${ws} 指标 ${k} 上涨: ${limit} -> ${actual}`
         })
-      } else if (actual < limit) {
+      } else if (actual < limit && !skipTightenMetrics.has(k)) {
         decreases.push({
           kind: 'workspace_metric_decrease',
           workspace: ws,
@@ -323,9 +390,90 @@ const evaluateRatchet = (baseline, state, opt = {}) => {
       }
     }
   }
+  for (const [ws, baseMetrics] of Object.entries(baseWsMap)) {
+    if (workerdAbsent && isWorkerdRel(ws)) continue
+    if (!Object.hasOwn(state.workspaces, ws)) {
+      for (const k of RATCHET_METRIC_KEYS) {
+        if (skipTightenMetrics.has(k)) continue
+        if ((baseMetrics[k] ?? 0) > 0) {
+          decreases.push({
+            kind: 'workspace_metric_decrease',
+            workspace: ws,
+            metric: k,
+            from: baseMetrics[k],
+            to: 0
+          })
+        }
+      }
+    }
+  }
 
   const ok = violations.length === 0
-  return { ok, violations, decreases, changed: ok && decreases.length > 0 }
+  let tightenedBaseline = null
+  if (ok) {
+    const nextWs = {}
+    for (const [ws, baseMetrics] of Object.entries(baseWsMap)) {
+      if (workerdAbsent && isWorkerdRel(ws)) {
+        nextWs[ws] = { ...baseMetrics }
+        continue
+      }
+      const curMetrics = state.workspaces[ws] ?? emptyWorkspaceMetrics()
+      const merged = emptyWorkspaceMetrics()
+      for (const k of RATCHET_METRIC_KEYS) {
+        merged[k] = skipTightenMetrics.has(k)
+          ? (baseMetrics[k] ?? 0)
+          : Math.min(baseMetrics[k] ?? 0, curMetrics[k] ?? 0)
+      }
+      nextWs[ws] = merged
+    }
+    const nextDoc = {}
+    for (const [rel, entry] of Object.entries(baseDoc)) {
+      if (workerdAbsent && isWorkerdRel(rel)) {
+        nextDoc[rel] = { ...entry }
+        continue
+      }
+      const cur = state.doc_hidden_files[rel] ?? 0
+      if (cur > 0) {
+        nextDoc[rel] = {
+          max: Math.min(entry?.max ?? 0, cur),
+          reason: entry?.reason || 'baseline_stock'
+        }
+      }
+    }
+    const nextNear = {}
+    for (const [rel, baseLines] of Object.entries(baseNear)) {
+      if (workerdAbsent && isWorkerdRel(rel)) {
+        nextNear[rel] = baseLines
+        continue
+      }
+      if (Object.hasOwn(state.near_limit_files, rel)) {
+        nextNear[rel] = Math.min(baseLines, state.near_limit_files[rel])
+      }
+    }
+    const sortedWs = sortRecord(nextWs)
+    const sortedDoc = sortRecord(nextDoc)
+    const sortedNear = sortRecord(nextNear)
+    tightenedBaseline = {
+      version: baseline.version ?? 1,
+      thresholds: {
+        near_limit_min:
+          baseline.thresholds?.near_limit_min ?? state.thresholds.near_limit_min,
+        max_lines: baseline.thresholds?.max_lines ?? state.thresholds.max_lines
+      },
+      totals: computeTotals(sortedWs, sortedDoc, sortedNear),
+      workspaces: sortedWs,
+      doc_hidden_whitelist: sortedDoc,
+      near_limit_files: sortedNear
+    }
+  }
+
+  return {
+    ok,
+    violations,
+    decreases,
+    changed: ok && decreases.length > 0,
+    tightenedBaseline
+  }
 }
 
 const checkLineLimits = (
@@ -367,6 +515,7 @@ const checkLineLimits = (
   }
 }
 
+// Incremental ratchet check scoped to changed files and their touched workspaces.
 const checkRatchetIncremental = (anydbDir, baseline, changedRels, opt = {}) => {
   const nearLimitMin =
     baseline?.thresholds?.near_limit_min ??
@@ -457,23 +606,30 @@ const checkRatchetIncremental = (anydbDir, baseline, changedRels, opt = {}) => {
           mod === 'worker/workerd'
             ? `worker/workerd/anydb/rs/${item.rel}`
             : `${mod}/${item.rel}`
-        if (!isProdSrcRel(rel) || modKeyOf(rel) !== mod || seenRel.has(rel))
+        if (!isProdSrcRel(rel) || modKeyOf(rel) !== mod || seenRel.has(rel)) {
           continue
+        }
         seenRel.add(rel)
         srcFiles.push({ fp: item.fp, rel })
       }
     }
 
     const wsTotals = new Map()
-    for (const mod of touchedWorkspaces)
+    for (const mod of touchedWorkspaces) {
       wsTotals.set(mod, emptyWorkspaceMetrics())
+    }
     for (const { fp, rel } of srcFiles) {
       const mod = modKeyOf(rel)
       const ws = wsTotals.get(mod)
-      const text = opt.stagedSet?.has(rel) ? readText(rel) : null
+      let text = null
+      if (opt.stagedSet?.has(rel)) {
+        text = readText(rel)
+        if (text === null) continue
+      }
       const { counts } = scanRatchetFile(fp, text)
-      for (const k of [...LINE_METRIC_KEYS, 'ungated_prod_test_seam'])
+      for (const k of [...LINE_METRIC_KEYS, 'ungated_prod_test_seam']) {
         ws[k] += counts[k]
+      }
     }
     for (const [mod, curMetrics] of wsTotals.entries()) {
       const baseMetrics = baseWsMap[mod] ?? emptyWorkspaceMetrics()
@@ -501,10 +657,32 @@ const checkRatchetIncremental = (anydbDir, baseline, changedRels, opt = {}) => {
   }
 }
 
+const writeRatchetJson = (ratchetPath, data) => {
+  mkdirSync(dirname(ratchetPath), { recursive: true })
+  writeFileSync(ratchetPath, JSON.stringify(data, null, 2) + '\n')
+}
+
 const loadRatchetJson = (ratchetPath) => {
   if (!ratchetPath || !existsSync(ratchetPath)) return null
   return JSON.parse(readFileSync(ratchetPath, 'utf8'))
 }
+
+const runRatchetCli = (argv = process.argv.slice(2), hookOpt = {}) =>
+  executeRatchetCli(
+    {
+      defaultRoot: DEFAULT_ANYDB_DIR,
+      defaultNearLimitMin: DEFAULT_NEAR_LIMIT_MIN,
+      defaultMaxLines: DEFAULT_MAX_LINES,
+      resolveAnydbAndRatchetPaths,
+      loadRatchetJson,
+      scanRatchetState,
+      buildRatchetBaseline,
+      writeRatchetJson,
+      evaluateRatchet
+    },
+    argv,
+    hookOpt
+  )
 
 export {
   DEFAULT_MAX_LINES,
@@ -513,10 +691,24 @@ export {
   RATCHET_METRIC_KEYS,
   SWALLOW_METRIC_KEYS,
   TEST_QUALITY_METRIC_KEYS,
+  buildRatchetBaseline,
   checkRatchetIncremental,
+  emptyWorkspaceMetrics,
   evaluateRatchet,
   loadRatchetJson,
   resolveAnydbAndRatchetPaths,
+  runRatchetCli,
   scanRatchetFile,
-  scanRatchetState
+  scanRatchetState,
+  writeRatchetJson
+}
+
+if (import.meta.main) {
+  try {
+    const out = runRatchetCli()
+    process.exit(out.exitCode)
+  } catch (err) {
+    console.error('错误: ' + (err?.message ?? String(err)))
+    process.exit(2)
+  }
 }

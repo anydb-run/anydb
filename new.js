@@ -20,7 +20,7 @@ import { buildBadgeLine, buildLangBar, updateMdt } from './tool/readme.js'
 
 const ROOT = import.meta.dirname,
   DOC = resolve(ROOT, '../doc'),
-  TEMPLATE = join(ROOT, 'sh/_tmpl/src'),
+  TEMPLATE = join(ROOT, 'conf/tmpl/src'),
   PATH_RE = /^[a-z0-9_-]+(\/[a-z0-9_-]+)*$/,
   RESERVED = new Set([
     'issue',
@@ -233,8 +233,7 @@ const ROOT = import.meta.dirname,
       throw new Error('文档根目录含链接或文件')
     pathCheck(DOC, 'anydb/' + path + '/i18n/zh')
     if (info(zh)) requireFile(zh)
-    // sh itself may be the shared tools link installed by init.sh.
-    pathCheck(join(ROOT, 'sh'), '_tmpl/src')
+    pathCheck(ROOT, 'conf/tmpl/src')
     const dir = await workspaceSelect(path, name),
       file = join(dir, 'Cargo.toml'),
       original = read(file),

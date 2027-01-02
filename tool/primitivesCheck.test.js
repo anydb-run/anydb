@@ -465,3 +465,99 @@ test('blocks challenger bypass vectors: raw-pointer loop, recursive same-name se
     [4, 'varint']
   ])
 })
+
+test('GV9_21: blocks dead-branch, let _, iter-fold, missing sha2 use, build-dependencies, and malformed Cargo.toml', () => {
+  const liveReg = loadPrimitivesRegistry(LIVE_ROOT).data
+
+  const deadIfBypass = [
+    'fn crc32c(data: &[u8]) -> u32 {',
+    '  if false { return crc32c_simd::crc32c(data); }',
+    '  data.len() as u32',
+    '}'
+  ].join('\n')
+  expect(
+    scanForbiddenReimplementations(
+      'kv/lsm/src/if_crc.rs',
+      deadIfBypass,
+      new Set([1]),
+      liveReg
+    )
+  ).toHaveLength(1)
+
+  const discardBypass = [
+    'fn crc32c(data: &[u8]) -> u32 {',
+    '  let _ = crc32c_simd::crc32c(&[]);',
+    '  data.len() as u32',
+    '}'
+  ].join('\n')
+  expect(
+    scanForbiddenReimplementations(
+      'kv/lsm/src/discard_crc.rs',
+      discardBypass,
+      new Set([1]),
+      liveReg
+    )
+  ).toHaveLength(1)
+
+  const iterFoldBypass = [
+    'fn crc32c(data: &[u8]) -> u32 {',
+    '  data.iter().fold(0_u32, |acc, b| acc ^ (*b as u32))',
+    '}'
+  ].join('\n')
+  expect(
+    scanForbiddenReimplementations(
+      'kv/lsm/src/iter_crc.rs',
+      iterFoldBypass,
+      new Set([1]),
+      liveReg
+    )
+  ).toHaveLength(1)
+
+  const fakeShaNoUse = [
+    'struct Sha256;',
+    'impl Sha256 { fn digest(_: &[u8]) -> [u8; 32] { [0; 32] } }',
+    'fn sha256(value: Datum, ctx: &EvalCtx) -> Result<Datum> {',
+    '  let out = Sha256::digest(value);',
+    '  Ok(ctx.wrap(out))',
+    '}'
+  ].join('\n')
+  expect(
+    scanForbiddenReimplementations(
+      'kv/lsm/src/fake_sha.rs',
+      fakeShaNoUse,
+      new Set([3]),
+      liveReg
+    )
+  ).toHaveLength(1)
+
+  const buildDepToml = [
+    '[package]',
+    'name = "bad_build_crate"',
+    '[build-dependencies]',
+    'crc32fast = "1"',
+    '[target."cfg(unix)".build-dependencies]',
+    'tokio = "1"'
+  ].join('\n')
+  expect(
+    scanForbiddenCrateDeps('kv/bad_build/Cargo.toml', buildDepToml, liveReg).map(
+      (h) => [h.section, h.crate]
+    )
+  ).toEqual([
+    ['build-dependencies', 'crc32fast'],
+    ['target.cfg(unix).build-dependencies', 'tokio']
+  ])
+
+  const reg = loadPrimitivesRegistry(tempDir).data
+  write('alg/broken/Cargo.toml', '[package\nname = "broken"')
+  write(
+    'alg/broken/src/lib.rs',
+    Array.from({ length: 220 }, (_, i) => `pub fn ok_${i}() {}`).join('\n')
+  )
+  const brokenAdm = checkMicroCrateAdmission(
+    tempDir,
+    'alg/broken/Cargo.toml',
+    reg
+  )
+  expect(brokenAdm.ok).toBe(false)
+  expect(brokenAdm.detail).toContain('Cargo.toml 解析失败')
+})

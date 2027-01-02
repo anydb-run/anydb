@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -15,11 +16,16 @@ import { join, resolve } from 'node:path'
 import { runFastGate } from './fastGate.js'
 import { brokenLinkClean } from './lib/codegraphSync.js'
 import {
+  isPrimitivesRegistryOrScopeCargoChange,
+  readRepoFileText
+} from './lib/fastGateScan.js'
+import {
   checkRatchetIncremental,
   evaluateRatchet,
   loadRatchetJson,
   scanRatchetState
 } from './lib/ratchet.js'
+import * as rustScanMod from './lib/rustScan.js'
 
 const ANYDB_ROOT = resolve(import.meta.dirname, '..')
 
@@ -367,16 +373,58 @@ fn turbofish_assert_helper() {
         .map((v) => v.line)
     ).toEqual([15])
 
-    gitSync(anydb, 'commit', '-q', '-m', 'add forwarder and multi-line seam')
+    gitSync(anydb, 'commit', '-q', '-m', 'add untracked forwarder and multi-line seam')
     const allRes = await runFastGate({
       anydb,
       ratchet: ratchetPath,
       all: true
     })
-    expect(allRes.ok).toBe(true)
-    expect(allRes.violations).toEqual([])
+    expect(allRes.ok).toBe(false)
     expect(
-      allRes.warnings.some((w) => w.kind === 'cfg_test_path_forwarder')
+      allRes.violations.some(
+        (v) => v.kind === 'cfg_test_in_src' && v.file === 'app/srv/src/gated.rs'
+      )
+    ).toBe(true)
+  })
+
+  // Known tracked legacy exception passes --all with cfg_test_path_forwarder warning.
+  await withGitWorkspace(async ({ anydb, ratchetPath }) => {
+    writeText(
+      join(anydb, 'conf/modules.js'),
+      `export default ["alg/hash", "app", "hio/bench"];\n`
+    )
+    writeText(
+      join(anydb, 'hio/bench/Cargo.toml'),
+      `[workspace]\nmembers = ["suite"]\n[workspace.lints.rust]\nunsafe_op_in_unsafe_fn = "deny"\n`
+    )
+    writeText(
+      join(anydb, 'hio/bench/suite/Cargo.toml'),
+      `[package]\nname = "hio_bench_suite"\nversion = "0.1.0"\n[lints]\nworkspace = true\n`
+    )
+    writeText(join(anydb, 'hio/bench/suite/src/lib.rs'), `pub mod case;\n`)
+    writeText(
+      join(anydb, 'hio/bench/suite/src/case/mod.rs'),
+      `pub mod net;\n`
+    )
+    writeText(
+      join(anydb, 'hio/bench/suite/src/case/net/mod.rs'),
+      `pub mod std_net;\n`
+    )
+    writeText(
+      join(anydb, 'hio/bench/suite/src/case/net/std_net.rs'),
+      `pub fn ok() {}\n#[cfg(all(test, unix))]\n#[path = "../../../tests/unit/std_net.rs"]\nmod test;\n`
+    )
+    gitSync(anydb, 'add', '-A')
+    gitSync(anydb, 'commit', '-q', '-m', 'keep tracked legacy forwarder')
+    const trackedAllRes = await runFastGate({
+      anydb,
+      ratchet: ratchetPath,
+      all: true
+    })
+    expect(trackedAllRes.violations).toEqual([])
+    expect(trackedAllRes.ok).toBe(true)
+    expect(
+      trackedAllRes.warnings.some((w) => w.kind === 'cfg_test_path_forwarder')
     ).toBe(true)
   })
 })
@@ -459,5 +507,175 @@ test('fastGate --staged runs checkLintConfig on staged clippy.toml drift and unr
     const kinds = new Set(stagedRes.violations.map((v) => v.kind))
     expect(kinds.has('clippy_toml_drift')).toBe(true)
     expect(kinds.has('unregistered_clippy_toml')).toBe(true)
+  })
+})
+
+test('governance scripts in tool/ and tool/lib/ stay <= 790 lines without re-export shims', () => {
+  const dirs = [join(ANYDB_ROOT, 'tool'), join(ANYDB_ROOT, 'tool/lib')]
+  for (const dir of dirs) {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      if (!ent.isFile() || !ent.name.endsWith('.js')) continue
+      const full = join(dir, ent.name)
+      const txt = readFileSync(full, 'utf8')
+      const lines = txt.split('\n').length - (txt.endsWith('\n') ? 1 : 0)
+      expect(lines).toBeLessThanOrEqual(790)
+    }
+  }
+  const ratchetTxt = readFileSync(
+    join(ANYDB_ROOT, 'tool/lib/ratchet.js'),
+    'utf8'
+  )
+  const ratchetLines =
+    ratchetTxt.split('\n').length - (ratchetTxt.endsWith('\n') ? 1 : 0)
+  expect(ratchetLines).toBeLessThanOrEqual(720)
+  expect(rustScanMod.auditTestFilesCrateZeroDep).toBeUndefined()
+  expect(rustScanMod.auditTestFileZeroDep).toBeUndefined()
+})
+
+test('GV9_20: staged delete skips disk fallback, --diff lint checks HEAD snapshot, and Cargo.toml M triggers primitives check', async () => {
+  await withGitWorkspace(async ({ anydb, ratchetPath }) => {
+    writeText(
+      join(anydb, 'app/srv/src/extra.rs'),
+      `pub fn extra(r: Result<i32, i32>) -> i32 { let _ = r; 0 }\n`
+    )
+    writeText(
+      join(anydb, 'app/srv/src/lib.rs'),
+      `pub mod extra;\npub fn serve(v: u64) -> u64 { v }\n`
+    )
+    gitSync(anydb, 'add', '-A')
+    gitSync(anydb, 'commit', '-q', '-m', 'add extra.rs')
+    const baseState = scanRatchetState(anydb)
+    writeText(
+      ratchetPath,
+      JSON.stringify(
+        {
+          version: 1,
+          thresholds: baseState.thresholds,
+          totals: baseState.totals,
+          workspaces: baseState.workspaces,
+          doc_hidden_whitelist: {},
+          near_limit_files: {}
+        },
+        null,
+        2
+      ) + '\n'
+    )
+    gitSync(anydb, 'add', 'conf/ratchet.json')
+    gitSync(anydb, 'commit', '-q', '-m', 'refresh ratchet')
+
+    // Stage deletion via git rm --cached (file stays on disk with a new let _ =).
+    gitSync(anydb, 'rm', '--cached', 'app/srv/src/extra.rs')
+    writeText(
+      join(anydb, 'app/srv/src/extra.rs'),
+      `pub fn extra(r: Result<i32, i32>) -> i32 { let _ = r; let _ = r; 0 }\n`
+    )
+    expect(readRepoFileText(anydb, 'app/srv/src/extra.rs', 'staged')).toBeNull()
+    const stagedInc = checkRatchetIncremental(
+      anydb,
+      loadRatchetJson(ratchetPath),
+      ['app/srv/src/extra.rs', 'app/srv/src/lib.rs'],
+      {
+        stagedSet: new Set(['app/srv/src/extra.rs', 'app/srv/src/lib.rs']),
+        readFileText: (rel) => readRepoFileText(anydb, rel, 'staged')
+      }
+    )
+    expect(stagedInc.ok).toBe(true)
+
+    expect(
+      isPrimitivesRegistryOrScopeCargoChange(
+        { status: 'M', path: 'app/srv/Cargo.toml' },
+        {
+          readFileText: () =>
+            '[package]\nname = "app_srv"\n[dependencies]\nalg_base = { path = "../../alg/base" }\n',
+          readBaseFileText: () => '[package]\nname = "app_srv"\n'
+        }
+      )
+    ).toBe(true)
+    expect(
+      isPrimitivesRegistryOrScopeCargoChange(
+        { status: 'M', path: 'worker/workerd/Cargo.toml' },
+        {
+          readFileText: () => '[package]\nname = "x"\n',
+          readBaseFileText: () => '[package]\nname = "y"\n'
+        }
+      )
+    ).toBe(false)
+  })
+})
+
+test('GV9_21: fastGate hard-blocks forbidden_reimplementation on newly added Rust functions', async () => {
+  await withGitWorkspace(async ({ anydb, ratchetPath }) => {
+    for (const rel of [
+      'tool/primitivesCheck.js',
+      'tool/lib/primitivesScan.js',
+      'tool/lib/rustScan.js'
+    ]) {
+      writeText(join(anydb, rel), readFileSync(join(ANYDB_ROOT, rel), 'utf8'))
+    }
+    writeText(
+      join(anydb, 'conf/primitives.json'),
+      JSON.stringify(
+        {
+          version: 1,
+          micro_crate_policy: {
+            min_src_lines: 200,
+            min_prod_callers: 2,
+            micro_crate_threshold: { max_src_files: 2, max_src_lines: 300 },
+            exempt_kinds: []
+          },
+          forbidden_reimplementations: [
+            {
+              id: 'crc32c',
+              canonical_crate: 'alg_hash_a',
+              canonical_path: 'alg/hash/a',
+              canonical_paths: ['alg/hash/a'],
+              canonical_entry: 'alg_hash_a::crc32c',
+              forbidden_fn_patterns: ['fn crc32c('],
+              forbidden_crate_deps: ['crc32fast']
+            }
+          ],
+          summary: {
+            repo_total_crates: 2,
+            scope_total_crates: 1,
+            by_domain: { alg: 1, hio: 0, spi: 0 },
+            micro_crates_in_scope: 1
+          },
+          entries: {
+            'alg/hash/a': {
+              crate: 'alg_hash_a',
+              path: 'alg/hash/a',
+              domain: 'alg',
+              kind: 'library',
+              description: 'hash a',
+              capabilities: ['hash'],
+              canonical_entry: 'alg_hash_a',
+              public_exports: ['hash_u64'],
+              features: [],
+              src_files: 1,
+              src_lines: 1,
+              is_micro_crate: true,
+              prod_callers_count: 1,
+              dev_callers_count: 0,
+              forbidden_alternatives: []
+            }
+          }
+        },
+        null,
+        2
+      ) + '\n'
+    )
+    gitSync(anydb, 'add', '-A')
+    gitSync(anydb, 'commit', '-q', '-m', 'seed primitives')
+
+    writeText(
+      join(anydb, 'app/srv/src/lib.rs'),
+      `pub fn serve(v: u64) -> u64 { alg_hash_a::hash_u64(v) }\npub fn crc32c(data: &[u8]) -> u32 { data.len() as u32 }\n`
+    )
+    gitSync(anydb, 'add', 'app/srv/src/lib.rs')
+    const res = await runFastGate({ anydb, ratchet: ratchetPath, staged: true })
+    expect(res.ok).toBe(false)
+    expect(res.violations.some((v) => v.kind === 'forbidden_reimplementation')).toBe(
+      true
+    )
   })
 })

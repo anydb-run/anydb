@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // Zero-cargo, zero-external-dep sub-2s static gate for pre-commit and CI governance.
 import { existsSync, readFileSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import { basename, join, relative, resolve } from 'node:path'
 import {
   checkAddedTestsViaAudit,
   checkCargoTopology,
@@ -9,6 +9,7 @@ import {
   filterNewForbiddenCrateDeps,
   gitExec,
   isPrimitivesRegistryOrScopeCargoChange,
+  listGitTreeClippyFiles,
   loadAnydbPrimitivesCheck,
   loadPrimitivesRegistrySafe,
   parseNameStatusZ,
@@ -40,13 +41,21 @@ import {
 
 const DEFAULT_ANYDB = resolve(import.meta.dirname, '..')
 
-const runFullBaselineGate = async (anydbDir, ratchetPath, opt = {}) => {
+// TODO(GV9_20/w4h-hio-rpc): remove tracked legacy #[path] test forwarders once Rust lanes migrate them to tests/.
+const TRACKED_CFG_TEST_FORWARDERS = new Set([
+  'hio/bench/suite/src/case/net/std_net.rs',
+  'hio/src/rt/builder.rs',
+  'hio/src/rt/mod.rs'
+])
+
+const runFullBaselineGate = async (anydbDir, rootDir, ratchetPath, opt = {}) => {
   const violations = []
   const warnings = []
   const t0 = performance.now()
   const topoRes = await checkCargoTopology(anydbDir, {
     runFullTopoOrphans: true,
     strictFacade: Boolean(opt.strictFacade),
+    isOrphanIgnored: opt.isOrphanIgnored,
     warnings
   })
   violations.push(...topoRes.violations)
@@ -54,10 +63,20 @@ const runFullBaselineGate = async (anydbDir, ratchetPath, opt = {}) => {
   const ratchet = loadRatchetJson(ratchetPath)
   let ratchetTotals = null
   if (ratchet) {
-    const state = scanRatchetState(anydbDir, ratchet.thresholds)
+    const state = scanRatchetState(anydbDir, {
+      ...ratchet.thresholds,
+      collectTestQualityByMod: opt.collectTestQualityByMod
+    })
     const evalRes = evaluateRatchet(ratchet, state)
     violations.push(...evalRes.violations)
     ratchetTotals = state.totals
+    if (evalRes.changed) {
+      warnings.push({
+        kind: 'ratchet_tightenable',
+        file: ratchetPath,
+        detail: `检测到 ${evalRes.decreases.length} 项指标下降，可运行 ratchet.js --update-ratchet 收紧水位`
+      })
+    }
   }
 
   const srcFiles = walkAnydbRsFiles(anydbDir, { kind: 'src' })
@@ -98,13 +117,17 @@ const runFullBaselineGate = async (anydbDir, ratchetPath, opt = {}) => {
       if (isSrc && hasCfgTestAttr(ln)) {
         const nextWin = `${strippedLines[i + 1] ?? ''}\n${strippedLines[i + 2] ?? ''}`
         const isPathForward = /#\[\s*path\s*=/.test(nextWin)
+        const isTracked =
+          isPathForward && TRACKED_CFG_TEST_FORWARDERS.has(rel)
         const item = {
-          kind: isPathForward ? 'cfg_test_path_forwarder' : 'cfg_test_in_src',
+          kind: isTracked ? 'cfg_test_path_forwarder' : 'cfg_test_in_src',
           file: rel,
           line: i + 1,
-          detail: `${rel}:${i + 1}: 存在 src/ ${isPathForward ? '#[path] 挂载测试入口' : '内联 #[cfg(test)]'}`
+          detail: isTracked
+            ? `${rel}:${i + 1}: 存在待迁出 src/ #[path] 测试入口 (TODO GV9_20/w4h-hio-rpc)`
+            : `${rel}:${i + 1}: 禁止 src/ ${isPathForward ? '#[path] 挂载测试入口' : '内联 #[cfg(test)]'}`
         }
-        if (isPathForward) warnings.push(item)
+        if (isTracked) warnings.push(item)
         else violations.push(item)
       }
       if (isSrc && REDLINE_PATTERN_MAP.std_hashmap.test(ln)) {
@@ -116,6 +139,51 @@ const runFullBaselineGate = async (anydbDir, ratchetPath, opt = {}) => {
         })
       }
     }
+  }
+
+  const clippyFiles = walkFiles(anydbDir, (_, n) => n === 'clippy.toml', [], {
+    skipDirs: new Set(['target', '.git', 'node_modules', 'i18n', 'sh'])
+  })
+  let truncatedClippyCount = 0
+  for (const fp of clippyFiles) {
+    const rel = relative(anydbDir, fp).replaceAll('\\', '/')
+    const bucket = classifyClippyConfig(rel, readFileSync(fp, 'utf8'))
+    if (bucket === 'parse_error') {
+      violations.push({
+        kind: 'clippy_parse_error',
+        file: rel,
+        detail: `${rel}: clippy.toml TOML 解析失败`
+      })
+    } else if (bucket === 'truncated_hash_only') {
+      truncatedClippyCount++
+      if (opt.strictClippy) {
+        violations.push({
+          kind: 'clippy_truncated',
+          file: rel,
+          detail: `${rel}: clippy.toml 为残缺副本 (${bucket})`
+        })
+      }
+    }
+  }
+  if (truncatedClippyCount > 0 && !opt.strictClippy) {
+    warnings.push({
+      kind: 'clippy_drift_advisory',
+      file: 'clippy.toml',
+      detail: `存在 ${truncatedClippyCount} 份残缺 clippy.toml`
+    })
+  }
+
+  if (typeof opt.afterGate === 'function') {
+    await opt.afterGate({
+      root: rootDir,
+      anydbDir,
+      ratchetPath,
+      mode: 'all',
+      changedRels: [],
+      violations,
+      warnings,
+      opt
+    })
   }
 
   return {
@@ -132,9 +200,9 @@ const runFullBaselineGate = async (anydbDir, ratchetPath, opt = {}) => {
 
 const runFastGate = async (opt = {}) => {
   const t0 = performance.now()
-  const { anydbDir, ratchetPath } = resolveAnydbAndRatchetPaths({
+  const { root, anydbDir, ratchetPath } = resolveAnydbAndRatchetPaths({
     ...opt,
-    anydb: opt.anydb || DEFAULT_ANYDB
+    anydb: opt.anydb || (!opt.root ? DEFAULT_ANYDB : '')
   })
   if (!existsSync(anydbDir)) throw new Error(`找不到 anydb 目录: ${anydbDir}`)
 
@@ -142,7 +210,7 @@ const runFastGate = async (opt = {}) => {
     opt.all ||
     (!opt.staged && !opt.diff && (!opt.files || opt.files.length === 0))
   ) {
-    return runFullBaselineGate(anydbDir, ratchetPath, opt)
+    return runFullBaselineGate(anydbDir, root, ratchetPath, opt)
   }
 
   const { mode, changed, addedLinesByFile } = collectGitChanges(anydbDir, {
@@ -179,14 +247,16 @@ const runFastGate = async (opt = {}) => {
   let hasLintConfigChange = false
   let sharedLibTouched = false
   let shouldCheckPrimitives = false
+  const readCurrentFile = (relPath) => readRepoFileText(anydbDir, relPath, mode)
 
   const primMod = await loadAnydbPrimitivesCheck(anydbDir)
   let primitivesData = null
   if (primMod) {
     const regRes = loadPrimitivesRegistrySafe(anydbDir, primMod, {
       staged: Boolean(opt.staged),
+      mode,
       deletedSet,
-      readFileText: (r) => readRepoFileText(anydbDir, r, opt.staged)
+      readFileText: readCurrentFile
     })
     if (!regRes.ok && regRes.violation) {
       violations.push(regRes.violation)
@@ -227,7 +297,12 @@ const runFastGate = async (opt = {}) => {
     if (basename(rel) === 'clippy.toml' || rel === 'conf/lints.json') {
       hasLintConfigChange = true
     }
-    if (isPrimitivesRegistryOrScopeCargoChange(entry)) {
+    if (
+      isPrimitivesRegistryOrScopeCargoChange(entry, {
+        readFileText: readCurrentFile,
+        readBaseFileText
+      })
+    ) {
       shouldCheckPrimitives = true
     }
     if (
@@ -239,7 +314,7 @@ const runFastGate = async (opt = {}) => {
     if (entry.status === 'D') continue
 
     if (basename(rel) === 'clippy.toml') {
-      const txt = readRepoFileText(anydbDir, rel, opt.staged)
+      const txt = readCurrentFile(rel)
       if (txt !== null) {
         const bucket = classifyClippyConfig(rel, txt)
         if (
@@ -289,7 +364,7 @@ const runFastGate = async (opt = {}) => {
       }
 
       if (primMod && primitivesData) {
-        const cargoText = readRepoFileText(anydbDir, rel, opt.staged)
+        const cargoText = readCurrentFile(rel)
         if (cargoText !== null) {
           const depHits = primMod.scanForbiddenCrateDeps(
             rel,
@@ -326,7 +401,7 @@ const runFastGate = async (opt = {}) => {
     if (!rel.endsWith('.rs')) continue
     if (isWorkerdUpstream(rel) && !isWorkerdAdapterRel(rel)) continue
 
-    const rawText = readRepoFileText(anydbDir, rel, opt.staged)
+    const rawText = readCurrentFile(rel)
     if (rawText === null) continue
     fileCache.set(rel, rawText)
     if (isTestRel(rel)) changedTestRels.push(rel)
@@ -348,7 +423,7 @@ const runFastGate = async (opt = {}) => {
         primitivesData
       )
       for (const hit of reimplHits) {
-        warnings.push({
+        violations.push({
           kind: hit.kind || 'forbidden_reimplementation',
           file: hit.file || rel,
           line: hit.line,
@@ -380,6 +455,7 @@ const runFastGate = async (opt = {}) => {
       orphanTouchedRels,
       changedCargoSet,
       strictFacade: Boolean(opt.strictFacade),
+      isOrphanIgnored: opt.isOrphanIgnored,
       warnings
     })
     crateCount = topoRes.crateCount
@@ -391,7 +467,7 @@ const runFastGate = async (opt = {}) => {
     const incRatchet = checkRatchetIncremental(anydbDir, ratchet, changedRels, {
       fileCache,
       stagedSet,
-      readFileText: (rel) => readRepoFileText(anydbDir, rel, opt.staged)
+      readFileText: readCurrentFile
     })
     for (const v of incRatchet.violations) {
       if (v.kind === 'workspace_metric_increase') violations.push(v)
@@ -399,15 +475,16 @@ const runFastGate = async (opt = {}) => {
   }
 
   const lintScript = join(import.meta.dirname, 'generateLintConfig.js')
-  const lintSpecPresent =
-    readRepoFileText(anydbDir, 'conf/lints.json', opt.staged) !== null
+  const lintSpecPresent = readCurrentFile('conf/lints.json') !== null
   if (hasLintConfigChange && lintSpecPresent && existsSync(lintScript)) {
     try {
       const { checkLintConfig } = await import(lintScript)
-      const lintOpt = opt.staged
+      const useSnapshot = mode === 'staged' || mode === 'diff'
+      const lintOpt = useSnapshot
         ? {
-            readFileText: (rel) => readRepoFileText(anydbDir, rel, true),
-            deletedSet,
+            readFileText: readCurrentFile,
+            listClippyFiles: () => listGitTreeClippyFiles(anydbDir, mode),
+            deletedSet: mode === 'staged' ? deletedSet : new Set(),
             addedClippyRels: changed
               .filter(
                 (e) =>
@@ -437,9 +514,23 @@ const runFastGate = async (opt = {}) => {
   if (changedTestRels.length > 0) {
     violations.push(
       ...checkAddedTestsViaAudit(anydbDir, changedTestRels, addedLinesByFile, {
-        fileCache
+        fileCache,
+        readFileText: mode === 'files' ? null : readCurrentFile
       })
     )
+  }
+
+  if (typeof opt.afterGate === 'function') {
+    await opt.afterGate({
+      root,
+      anydbDir,
+      ratchetPath,
+      mode,
+      changedRels,
+      violations,
+      warnings,
+      opt
+    })
   }
 
   const seenKey = new Set()
@@ -472,6 +563,8 @@ const parseCliArgs = (argv) => {
     files: [],
     all: false,
     json: false,
+    noOxlint: false,
+    strictClippy: false,
     strictFacade: false,
     help: false
   }
@@ -481,6 +574,8 @@ const parseCliArgs = (argv) => {
     else if (a === '--staged') opt.staged = true
     else if (a === '--all') opt.all = true
     else if (a === '--json') opt.json = true
+    else if (a === '--no-oxlint') opt.noOxlint = true
+    else if (a === '--strict-clippy') opt.strictClippy = true
     else if (a === '--strict-facade') opt.strictFacade = true
     else if (a === '--diff' && i + 1 < argv.length) opt.diff = argv[++i]
     else if (a.startsWith('--diff=')) opt.diff = a.slice(7)
@@ -520,10 +615,12 @@ const formatFastGateSummary = (res) => {
 }
 
 export {
+  TRACKED_CFG_TEST_FORWARDERS,
   checkAddedTestsViaAudit,
   checkCargoTopology,
   collectGitChanges,
   formatFastGateSummary,
+  parseCliArgs,
   parseNameStatusZ,
   parseUnifiedAddedLines,
   runFastGate,
@@ -535,7 +632,7 @@ if (import.meta.main) {
     const opt = parseCliArgs(process.argv.slice(2))
     if (opt.help) {
       console.log(
-        '用法: bun ./tool/fastGate.js [--staged | --diff <ref> | --files <a,b> | --all] [--anydb <dir>] [--ratchet <json>] [--json]'
+        '用法: bun ./tool/fastGate.js [--staged | --diff <ref> | --files <a,b> | --all] [--anydb <dir>] [--ratchet <json>] [--strict-clippy] [--json]'
       )
       process.exit(0)
     }

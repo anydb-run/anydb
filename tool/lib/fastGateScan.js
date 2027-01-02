@@ -1,12 +1,12 @@
 // Diff-line, Cargo topology, and zero-dep test-quality scanners for anydb/tool/fastGate.js.
 import { existsSync, readFileSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 import cargoPathCheck from './cargoPathCheck.js'
 import {
   ICODE_DEFAULT_RE,
   REDLINE_PATTERN_MAP,
-  auditTestFilesCrateZeroDep,
   countFileLines,
   hasCfgTestAttr,
   hasReasonAnnotation,
@@ -19,22 +19,50 @@ import {
   stripRustCode,
   walkFiles
 } from './rustScan.js'
+import { auditTestFilesCrateZeroDep } from './testAuditZeroDep.js'
 import topoCheck from '../topoCheck.js'
 
 const MULTILINE_STD_COLLECTIONS_RE =
   /\bstd::collections::\{[\s\S]*?\b(?:HashMap|HashSet)\b[\s\S]*?\}/g
-const PRIMITIVES_SCOPE_CARGO_RE = /^(alg|hio|spi)(\/|$)/
 
 const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const insideDir = (root, target) => target === root || target.startsWith(root + sep)
 
-export const isPrimitivesRegistryOrScopeCargoChange = (entry) => {
+const extractPrimitivesCargoSlice = (doc) => ({
+  package: doc?.package ?? null,
+  features: doc?.features ?? null,
+  dependencies: doc?.dependencies ?? null,
+  'dev-dependencies': doc?.['dev-dependencies'] ?? null,
+  'build-dependencies': doc?.['build-dependencies'] ?? null,
+  workspace_dependencies: doc?.workspace?.dependencies ?? null,
+  target: doc?.target ?? null
+})
+
+export const isPrimitivesRegistryOrScopeCargoChange = (entry, opt = {}) => {
   const rel = String(entry?.path ?? '').replaceAll('\\', '/')
   if (rel === 'conf/primitives.json') return true
-  return (
-    (entry?.status === 'A' || entry?.status === 'D') &&
-    basename(rel) === 'Cargo.toml' &&
-    PRIMITIVES_SCOPE_CARGO_RE.test(rel)
-  )
+  if (basename(rel) !== 'Cargo.toml') return false
+  if (isWorkerdUpstream(rel) && !isWorkerdAdapterRel(rel)) return false
+  if (entry?.status === 'A' || entry?.status === 'D') return true
+  if (
+    typeof opt.readFileText === 'function' &&
+    typeof opt.readBaseFileText === 'function'
+  ) {
+    const curText = opt.readFileText(rel)
+    const baseText = opt.readBaseFileText(rel)
+    if (typeof curText !== 'string' || typeof baseText !== 'string') return true
+    try {
+      const curDoc = Bun.TOML.parse(curText)
+      const baseDoc = Bun.TOML.parse(baseText)
+      return !isDeepStrictEqual(
+        extractPrimitivesCargoSlice(curDoc),
+        extractPrimitivesCargoSlice(baseDoc)
+      )
+    } catch {
+      return true
+    }
+  }
+  return true
 }
 
 // Dynamically load anydb/tool/primitivesCheck.js so minimal fixtures without it skip cleanly.
@@ -49,7 +77,10 @@ export const loadAnydbPrimitivesCheck = async (anydbDir) => {
 export const loadPrimitivesRegistrySafe = (anydbDir, primMod, opt = {}) => {
   const rel = 'conf/primitives.json'
   if (opt.deletedSet?.has(rel)) return { ok: true, data: null }
-  if (opt.staged && typeof opt.readFileText === 'function') {
+  if (
+    (opt.staged || opt.mode === 'diff') &&
+    typeof opt.readFileText === 'function'
+  ) {
     const raw = opt.readFileText(rel)
     if (raw === null) return { ok: true, data: null }
     try {
@@ -202,14 +233,44 @@ const parseUnifiedAddedLines = (diffText) => {
   return addedByFile
 }
 
-const readRepoFileText = (repoDir, rel, staged) => {
-  if (staged) {
+// Strict snapshot reader: staged reads index only, diff reads HEAD only, files reads disk.
+const readRepoFileText = (repoDir, rel, modeOrStaged = 'files') => {
+  const mode =
+    modeOrStaged === true
+      ? 'staged'
+      : !modeOrStaged
+        ? 'files'
+        : String(modeOrStaged)
+  if (mode === 'staged') {
     const res = gitExec(repoDir, ['show', `:${rel}`])
-    if (res.code === 0) return res.stdout
+    return res.code === 0 ? res.stdout : null
+  }
+  if (mode === 'diff') {
+    const res = gitExec(repoDir, ['show', `HEAD:${rel}`])
+    return res.code === 0 ? res.stdout : null
   }
   const fp = join(repoDir, rel)
   if (!existsSync(fp)) return null
   return readFileSync(fp, 'utf8')
+}
+
+const listGitTreeClippyFiles = (repoDir, mode) => {
+  const args =
+    mode === 'staged'
+      ? ['ls-files', '--cached', '-z']
+      : ['ls-tree', '-r', '--name-only', '-z', 'HEAD']
+  const res = gitExec(repoDir, args)
+  if (res.code !== 0) return null
+  const out = []
+  for (const raw of res.stdout.split('\0')) {
+    const rel = raw.replaceAll('\\', '/')
+    if (!rel) continue
+    if (rel !== 'clippy.toml' && !rel.endsWith('/clippy.toml')) continue
+    if (rel.startsWith('sh/')) continue
+    if (isWorkerdUpstream(rel) && !isWorkerdAdapterRel(rel)) continue
+    out.push(rel)
+  }
+  return out
 }
 
 const collectGitChanges = (repoDir, { staged, diffRef, files }) => {
@@ -437,6 +498,46 @@ const scanDiffRsLines = (rel, rawText, addedLineSet, opts = {}) => {
   return { violations, warnings }
 }
 
+const findNearestCrateMeta = (anydbDir, relPath) => {
+  let cur = dirname(join(anydbDir, relPath))
+  while (insideDir(anydbDir, cur)) {
+    const cargo = join(cur, 'Cargo.toml')
+    let rawText
+    try {
+      rawText = readFileSync(cargo, 'utf8')
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        if (cur === anydbDir) break
+        cur = dirname(cur)
+        continue
+      }
+      throw new Error(
+        `读取 Cargo.toml 失败 (${cargo}): ${err?.message ?? String(err)}`,
+        { cause: err }
+      )
+    }
+    let doc
+    try {
+      doc = Bun.TOML.parse(rawText)
+    } catch (err) {
+      throw new Error(
+        `解析 Cargo.toml 失败 (${cargo}): ${err?.message ?? String(err)}`,
+        { cause: err }
+      )
+    }
+    if (doc?.package?.name) {
+      return {
+        name: doc.package.name,
+        dir: cur,
+        rel_dir: relative(anydbDir, cur).replaceAll('\\', '/') || '.'
+      }
+    }
+    if (cur === anydbDir) break
+    cur = dirname(cur)
+  }
+  return { name: 'root', dir: anydbDir, rel_dir: '.' }
+}
+
 const checkCargoTopology = async (anydbDir, opt = {}) => {
   const violations = []
   if (!existsSync(join(anydbDir, 'Cargo.toml'))) {
@@ -491,6 +592,9 @@ const checkCargoTopology = async (anydbDir, opt = {}) => {
   }
   const touchedOrphans = new Set(opt.orphanTouchedRels ?? [])
   for (const o of topo.orphan_files) {
+    if (typeof opt.isOrphanIgnored === 'function' && opt.isOrphanIgnored(o.file)) {
+      continue
+    }
     if (opt.runFullTopoOrphans || touchedOrphans.has(o.file)) {
       violations.push({
         kind: 'orphan_rs_file',
@@ -525,12 +629,14 @@ const checkAddedTestsViaAudit = (
   for (const [dirRel, relList] of byTestsDir.entries()) {
     const crateFiles = []
     const seen = new Set()
+    const resolveText = (rel) => {
+      if (opt.fileCache?.has(rel)) return opt.fileCache.get(rel)
+      if (typeof opt.readFileText === 'function') return opt.readFileText(rel)
+      const abs = join(anydbDir, rel)
+      return existsSync(abs) ? readFileSync(abs, 'utf8') : null
+    }
     for (const rel of relList) {
-      const text =
-        opt.fileCache?.get(rel) ??
-        (existsSync(join(anydbDir, rel))
-          ? readFileSync(join(anydbDir, rel), 'utf8')
-          : null)
+      const text = resolveText(rel)
       if (text === null) continue
       seen.add(rel)
       crateFiles.push({ rel, rawText: text })
@@ -541,10 +647,9 @@ const checkAddedTestsViaAudit = (
         const siblingRel = fp.slice(anydbDir.length + 1).replaceAll('\\', '/')
         if (seen.has(siblingRel)) continue
         seen.add(siblingRel)
-        crateFiles.push({
-          rel: siblingRel,
-          rawText: opt.fileCache?.get(siblingRel) ?? readFileSync(fp, 'utf8')
-        })
+        const text = resolveText(siblingRel)
+        if (text === null) continue
+        crateFiles.push({ rel: siblingRel, rawText: text })
       }
     }
     if (crateFiles.length === 0) continue
@@ -596,7 +701,9 @@ export {
   checkAddedTestsViaAudit,
   checkCargoTopology,
   collectGitChanges,
+  findNearestCrateMeta,
   gitExec,
+  listGitTreeClippyFiles,
   parseNameStatusZ,
   parseUnifiedAddedLines,
   readRepoFileText,

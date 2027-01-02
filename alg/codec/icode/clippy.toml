@@ -1,5 +1,6 @@
-# Generated from conf/lints.json by tool/generateLintConfig.js --write.
-# Do not edit manually; register narrow exceptions in conf/lints.json.
+# `icode` exposes optional `#[cfg(feature = "arc")]` Encode/Decode impls for `alloc::sync::Arc<T>`
+# in `src/builtin/mod.rs` as part of its public serialization trait contract, while all
+# locks, atomics, std hashers, disallowed methods/macros and thresholds remain active.
 disallowed-types = [
   "std::sync::Weak",
   "alloc::sync::Weak",

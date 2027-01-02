@@ -152,7 +152,7 @@ test('live repository passes checkLintConfig after single-source generation', as
   expect(res.ok).toBe(true)
   expect(res.violations).toEqual([])
   expect(res.workspaces_checked).toBe(36)
-  expect(res.package_overrides_checked).toBe(12)
+  expect(res.package_overrides_checked).toBe(14)
   expect(res.standalone_checked).toBe(1)
   expect(res.unregistered_clippy_toml).toEqual([])
 
@@ -276,7 +276,7 @@ test('pending_clippy_toml_deltas merges workspace pending exceptions into child 
     'alg/hash/ihash': {
       exempt_types: ['std::sync::atomic::AtomicUsize'],
       reason: 'package atomic pending cleanup',
-      todo: 'CG1_12'
+      todo: 'GV8_17'
     }
   }
   write('conf/lints.json', JSON.stringify(spec, null, 2) + '\n')
@@ -314,4 +314,70 @@ test('pending_clippy_toml_deltas merges workspace pending exceptions into child 
   const kinds = new Set(bad.violations.map((v) => v.kind))
   expect(kinds.has('invalid_pending_delta')).toBe(true)
   expect(kinds.has('invalid_threshold_override')).toBe(true)
+})
+
+test('validateDeltaRefs rejects unknown exempt symbols/groups, unknown fields, invalid omit lints, and misattributed CG1_12', async () => {
+  makeMiniRepo()
+  await writeLintConfig(tempDir)
+  const spec = JSON.parse(
+    readFileSync(join(tempDir, 'conf/lints.json'), 'utf8')
+  )
+  spec.clippy.package_deltas['alg/hash/ihash'] = {
+    comment: ['Invalid exemptions'],
+    exempt_type_groups: ['nonexistent_group'],
+    exempt_types: ['std::sync::NonExistent'],
+    exempt_methods: ['std::thread::NonExistent'],
+    exempt_macros: ['std::nonexistent_macro'],
+    unknown_field: true
+  }
+  spec.clippy.pending_clippy_toml_deltas = {
+    'alg/hash': {
+      exempt_methods: ['std::time::Instant::now'],
+      reason: 'misattributed card',
+      todo: 'CG1_12'
+    }
+  }
+  spec.workspace_lints.workspace_deltas['hio/core'] = {
+    omit_rust: ['missing_rust_lint'],
+    omit_clippy: ['missing_clippy_lint'],
+    extra_key: 1
+  }
+  write('conf/lints.json', JSON.stringify(spec, null, 2) + '\n')
+
+  const res = await checkLintConfig(tempDir)
+  expect(res.ok).toBe(false)
+  const kinds = new Set(res.violations.map((v) => v.kind))
+  expect(kinds.has('invalid_exempt_type_group')).toBe(true)
+  expect(kinds.has('invalid_exempt_type')).toBe(true)
+  expect(kinds.has('invalid_exempt_method')).toBe(true)
+  expect(kinds.has('invalid_exempt_macro')).toBe(true)
+  expect(kinds.has('unknown_delta_field')).toBe(true)
+  expect(kinds.has('invalid_pending_delta')).toBe(true)
+  expect(kinds.has('invalid_omit_rust')).toBe(true)
+  expect(kinds.has('invalid_omit_clippy')).toBe(true)
+
+  // writeLintConfig must fail before writing or unlinking any clippy.toml on disk.
+  expect(existsSync(join(tempDir, 'alg/hash/clippy.toml'))).toBe(true)
+  await expect(writeLintConfig(tempDir)).rejects.toThrow()
+  expect(existsSync(join(tempDir, 'alg/hash/clippy.toml'))).toBe(true)
+})
+
+test('checkLintConfig supports opt.listClippyFiles snapshot enumeration', async () => {
+  makeMiniRepo()
+  await writeLintConfig(tempDir)
+  const res = await checkLintConfig(tempDir, {
+    listClippyFiles: () => [
+      'clippy.toml',
+      'alg/hash/clippy.toml',
+      'alg/hash/ihash/clippy.toml',
+      'hio/core/clippy.toml',
+      'hio/core/ctrl/clippy.toml',
+      'plugin/clippy.toml',
+      'alg/hash/ghost_override/clippy.toml'
+    ]
+  })
+  expect(res.ok).toBe(false)
+  expect(res.unregistered_clippy_toml).toEqual([
+    'alg/hash/ghost_override/clippy.toml'
+  ])
 })

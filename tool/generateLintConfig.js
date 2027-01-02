@@ -7,9 +7,10 @@ import {
   unlinkSync,
   writeFileSync
 } from 'node:fs'
-import { dirname, join, relative, resolve } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { validateDeltaRefs } from './lib/lintConfigValidate.js'
 
 const DEFAULT_ROOT = resolve(import.meta.dirname, '..')
 const SKIP_DIR_SET = new Set([
@@ -311,110 +312,9 @@ const buildExpectedClippyMap = (spec, workspaces) => {
           pkgDeltas[dir],
           pendingClippyDeltas[dir]
         )
-    try {
-      map.set(targetClippyRel(dir), renderClippyToml(spec, merged))
-    } catch {
-      // Invalid delta fields are already reported by validateDeltaRefs.
-    }
+    map.set(targetClippyRel(dir), renderClippyToml(spec, merged))
   }
   return map
-}
-
-const validateDeltaRefs = (root, spec, workspaces, hasRel = null) => {
-  const wsSet = new Set(workspaces)
-  const baseThresholds = spec.clippy?.base?.thresholds ?? {}
-  const checkRel = hasRel ?? ((rel) => existsSync(join(root, rel)))
-  const errors = []
-  const validateClippyDeltaFields = (prefix, dir, delta) => {
-    for (const k of Object.keys(delta?.threshold_overrides ?? {})) {
-      if (!Object.hasOwn(baseThresholds, k)) {
-        errors.push({
-          kind: 'invalid_threshold_override',
-          path: dir,
-          detail: `${prefix}[${dir}] 引用了未知阈值键 ${k}`
-        })
-      }
-    }
-  }
-  for (const [pkgDir, delta] of Object.entries(
-    spec.clippy?.package_deltas ?? {}
-  )) {
-    if (wsSet.has(pkgDir)) {
-      errors.push({
-        kind: 'invalid_package_delta',
-        path: pkgDir,
-        detail: `clippy.package_deltas[${pkgDir}] 与工作区路径重复`
-      })
-    }
-    if (!checkRel(targetCargoRel(pkgDir))) {
-      errors.push({
-        kind: 'dead_delta_link',
-        path: pkgDir,
-        detail: `clippy.package_deltas[${pkgDir}] 缺少 Cargo.toml`
-      })
-    }
-    validateClippyDeltaFields('clippy.package_deltas', pkgDir, delta)
-  }
-  for (const [dir, delta] of Object.entries(
-    spec.clippy?.pending_clippy_toml_deltas ?? {}
-  )) {
-    if (!checkRel(targetCargoRel(dir))) {
-      errors.push({
-        kind: 'dead_delta_link',
-        path: dir,
-        detail: `clippy.pending_clippy_toml_deltas[${dir}] 缺少 Cargo.toml`
-      })
-    }
-    if (typeof delta?.reason !== 'string' || !delta.reason.trim()) {
-      errors.push({
-        kind: 'invalid_pending_delta',
-        path: dir,
-        detail: `clippy.pending_clippy_toml_deltas[${dir}] 缺少 reason 说明`
-      })
-    }
-    if (typeof delta?.todo !== 'string' || !delta.todo.trim()) {
-      errors.push({
-        kind: 'invalid_pending_delta',
-        path: dir,
-        detail: `clippy.pending_clippy_toml_deltas[${dir}] 缺少 todo 跟踪标识`
-      })
-    }
-    validateClippyDeltaFields('clippy.pending_clippy_toml_deltas', dir, delta)
-  }
-  for (const wsDir of Object.keys(
-    spec.workspace_lints?.workspace_deltas ?? {}
-  )) {
-    if (!wsSet.has(wsDir)) {
-      errors.push({
-        kind: 'dead_delta_link',
-        path: wsDir,
-        detail: `workspace_lints.workspace_deltas[${wsDir}] 不在工作区清单中`
-      })
-    }
-  }
-  for (const sDir of Object.keys(
-    spec.workspace_lints?.standalone_workspaces ?? {}
-  )) {
-    if (!checkRel(targetCargoRel(sDir))) {
-      errors.push({
-        kind: 'dead_delta_link',
-        path: sDir,
-        detail: `workspace_lints.standalone_workspaces[${sDir}] 缺少 Cargo.toml`
-      })
-    }
-  }
-  for (const [key, info] of Object.entries(spec.clippy?.pending_deltas ?? {})) {
-    for (const wsDir of info.workspaces ?? []) {
-      if (!wsSet.has(wsDir)) {
-        errors.push({
-          kind: 'dead_delta_link',
-          path: wsDir,
-          detail: `clippy.pending_deltas.${key} 引用了不存在的工作区 ${wsDir}`
-        })
-      }
-    }
-  }
-  return errors
 }
 
 const targetClippyRel = (dir) =>
@@ -432,7 +332,15 @@ export const checkLintConfig = async (base = DEFAULT_ROOT, opt = {}) => {
   const pendingClippyDeltas = spec.clippy?.pending_clippy_toml_deltas ?? {}
   const standalones = spec.workspace_lints?.standalone_workspaces ?? {}
 
-  const expectedClippyMap = buildExpectedClippyMap(spec, workspaces)
+  const hasRenderSchemaErr = violations.some(
+    (v) =>
+      v.kind === 'invalid_exempt_type_group' ||
+      v.kind === 'invalid_threshold_override' ||
+      v.kind === 'invalid_delta_shape'
+  )
+  const expectedClippyMap = hasRenderSchemaErr
+    ? new Map()
+    : buildExpectedClippyMap(spec, workspaces)
 
   for (const [rel, expectedText] of expectedClippyMap.entries()) {
     const actualText = readRel(rel)
@@ -466,8 +374,22 @@ export const checkLintConfig = async (base = DEFAULT_ROOT, opt = {}) => {
     }
   }
 
+  const rawFound =
+    typeof opt.listClippyFiles === 'function'
+      ? opt.listClippyFiles()
+      : walkClippyFiles(root, root)
   const foundSet = new Set(
-    walkClippyFiles(root, root).filter((rel) => !deletedSet.has(rel))
+    (rawFound ?? [])
+      .map((rel) => rel.replaceAll('\\', '/'))
+      .filter(
+        (rel) =>
+          !deletedSet.has(rel) &&
+          !rel.startsWith('sh/') &&
+          !(
+            rel.startsWith(EXTERNAL + '/') &&
+            !rel.startsWith(EXTERNAL_ADAPTER + '/')
+          )
+      )
   )
   for (const rel of opt.addedClippyRels ?? []) {
     const norm = rel.replaceAll('\\', '/')
@@ -484,14 +406,16 @@ export const checkLintConfig = async (base = DEFAULT_ROOT, opt = {}) => {
   }
   const foundClippyRels = [...foundSet].sort()
   const unregisteredClippy = []
-  for (const rel of foundClippyRels) {
-    if (!expectedClippyMap.has(rel)) {
-      unregisteredClippy.push(rel)
-      violations.push({
-        kind: 'unregistered_clippy_toml',
-        file: rel,
-        detail: `${rel}: 未登记的包级 clippy.toml 覆盖（请清理或登记显式 delta）`
-      })
+  if (!hasRenderSchemaErr) {
+    for (const rel of foundClippyRels) {
+      if (!expectedClippyMap.has(rel)) {
+        unregisteredClippy.push(rel)
+        violations.push({
+          kind: 'unregistered_clippy_toml',
+          file: rel,
+          detail: `${rel}: 未登记的包级 clippy.toml 覆盖（请清理或登记显式 delta）`
+        })
+      }
     }
   }
 
@@ -517,6 +441,12 @@ export const checkLintConfig = async (base = DEFAULT_ROOT, opt = {}) => {
       })
       return
     }
+    const hasOmitErr = violations.some(
+      (v) =>
+        (v.kind === 'invalid_omit_rust' || v.kind === 'invalid_omit_clippy') &&
+        v.path === relDir
+    )
+    if (hasOmitErr) return
     const actualLints = standalone ? parsed.lints : parsed.workspace?.lints
     const expectedLints = extractExpectedLintsTable(spec, relDir, standalone)
     if (!isDeepStrictEqual(actualLints, expectedLints)) {
@@ -553,29 +483,25 @@ export const writeLintConfig = async (base = DEFAULT_ROOT) => {
   const pkgDeltas = spec.clippy?.package_deltas ?? {}
   const standalones = spec.workspace_lints?.standalone_workspaces ?? {}
 
+  // Render and validate all TOML payloads in memory before touching disk.
   const expectedClippyMap = buildExpectedClippyMap(spec, workspaces)
-
-  const written = []
-  const removed = []
+  const pendingClippyWrites = []
   for (const [rel, content] of expectedClippyMap.entries()) {
-    // Validate generated TOML parses cleanly before touching disk.
     Bun.TOML.parse(content)
     const abs = join(root, rel)
     const prev = existsSync(abs) ? readFileSync(abs, 'utf8') : null
-    if (prev !== content) {
-      writeFileSync(abs, content, 'utf8')
-      written.push(rel)
-    }
+    if (prev !== content) pendingClippyWrites.push({ rel, abs, content })
   }
 
+  const pendingClippyRemovals = []
   for (const rel of walkClippyFiles(root, root)) {
     if (!expectedClippyMap.has(rel)) {
-      unlinkSync(join(root, rel))
-      removed.push(rel)
+      pendingClippyRemovals.push({ rel, abs: join(root, rel) })
     }
   }
 
-  const writeCargoLints = (relDir, standalone) => {
+  const pendingCargoWrites = []
+  const prepareCargoWrite = (relDir, standalone) => {
     const rel = targetCargoRel(relDir)
     const abs = join(root, rel)
     const rawText = readFileSync(abs, 'utf8')
@@ -585,13 +511,26 @@ export const writeLintConfig = async (base = DEFAULT_ROOT) => {
     const nextText = replaceLintsInCargoToml(rawText, rendered, prefix)
     if (nextText !== rawText) {
       Bun.TOML.parse(nextText)
-      writeFileSync(abs, nextText, 'utf8')
-      written.push(rel)
+      pendingCargoWrites.push({ rel, abs, content: nextText })
     }
   }
+  for (const wsDir of workspaces) prepareCargoWrite(wsDir, false)
+  for (const sDir of Object.keys(standalones)) prepareCargoWrite(sDir, true)
 
-  for (const wsDir of workspaces) writeCargoLints(wsDir, false)
-  for (const sDir of Object.keys(standalones)) writeCargoLints(sDir, true)
+  const written = []
+  const removed = []
+  for (const { rel, abs, content } of pendingClippyWrites) {
+    writeFileSync(abs, content, 'utf8')
+    written.push(rel)
+  }
+  for (const { rel, abs } of pendingClippyRemovals) {
+    unlinkSync(abs)
+    removed.push(rel)
+  }
+  for (const { rel, abs, content } of pendingCargoWrites) {
+    writeFileSync(abs, content, 'utf8')
+    written.push(rel)
+  }
 
   return {
     ok: true,

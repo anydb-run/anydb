@@ -1,5 +1,6 @@
-# Generated from conf/lints.json by tool/generateLintConfig.js --write.
-# Do not edit manually; register narrow exceptions in conf/lints.json.
+# `dane_tlsa` constructs `Arc<dyn ServerCertVerifier>` and `Arc<ClientConfig>` in
+# `src/verifier.rs::build_dane_client_cfg` at the external `rustls` TLS verifier API boundary,
+# while all locks, atomics, std hashers, disallowed methods/macros and thresholds remain active.
 disallowed-types = [
   "std::sync::Weak",
   "alloc::sync::Weak",

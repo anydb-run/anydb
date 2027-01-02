@@ -68,8 +68,8 @@ beforeEach(() => {
   mkdirSync(root)
   copyFileSync(resolve(import.meta.dirname, '../new.js'), join(root, 'new.js'))
   put('tool/readme.js', HELPER)
-  put('sh/_tmpl/src/lib.rs', 'pub mod sub;')
-  put('sh/_tmpl/src/sub/mod.rs', '// module')
+  put('conf/tmpl/src/lib.rs', 'pub mod sub;')
+  put('conf/tmpl/src/sub/mod.rs', '// module')
   put('conf/modules.js', "export default ['hio', 'hio/net', 'worker']")
   put('Cargo.toml', MANIFEST)
   put('hio/Cargo.toml', '[workspace]\nmembers = []\n')
@@ -150,9 +150,9 @@ test('document and template links, missing template and failed writes cannot lea
   put('../doc/anydb/other.txt', 'preserve')
   symlinkSync(temp, join(temp, 'doc/anydb/new'))
   reject('new/pkg')
-  symlinkSync('missing', join(root, 'sh/_tmpl/src/link'))
+  symlinkSync('missing', join(root, 'conf/tmpl/src/link'))
   reject('another/pkg')
-  rmSync(join(root, 'sh/_tmpl/src/link'))
+  rmSync(join(root, 'conf/tmpl/src/link'))
   put(
     'tool/readme.js',
     'export const buildBadgeLine = () => "", buildLangBar = () => "", updateMdt = () => undefined'
@@ -160,7 +160,7 @@ test('document and template links, missing template and failed writes cannot lea
   reject('another/pkg')
   put('tool/readme.js', HELPER)
   expect(run('another/pkg')).toEqual([0, ''])
-  rmSync(join(root, 'sh/_tmpl/src/lib.rs'))
+  rmSync(join(root, 'conf/tmpl/src/lib.rs'))
   reject('again')
 })
 
@@ -187,11 +187,11 @@ test('conflicting identities, invalid manifests and existing pending files never
 
 test('registration rejects symlinked manifest and template parent or untrusted module boundary', () => {
   put('../shadow/src/lib.rs', '// outside')
-  rmSync(join(root, 'sh/_tmpl'), { recursive: true })
-  symlinkSync(join(temp, 'shadow'), join(root, 'sh/_tmpl'))
+  rmSync(join(root, 'conf/tmpl'), { recursive: true })
+  symlinkSync(join(temp, 'shadow'), join(root, 'conf/tmpl'))
   reject('another')
-  rmSync(join(root, 'sh/_tmpl'))
-  put('sh/_tmpl/src/lib.rs', '// restored')
+  rmSync(join(root, 'conf/tmpl'))
+  put('conf/tmpl/src/lib.rs', '// restored')
   put('../shadow/Cargo.toml', MANIFEST)
   rmSync(join(root, 'Cargo.toml'))
   symlinkSync(join(temp, 'shadow/Cargo.toml'), join(root, 'Cargo.toml'))

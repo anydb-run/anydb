@@ -208,12 +208,23 @@ export const checkMicroCrateAdmission = (
   const minProdCallers = policy.min_prod_callers ?? 2
   const maxMicroLines = policy.micro_crate_threshold?.max_src_lines ?? 300
 
+  // Fail closed on Cargo.toml parse error rather than silently continuing.
   let doc = null
   if (existsSync(cargoPath)) {
     try {
       doc = Bun.TOML.parse(readFileSync(cargoPath, 'utf8'))
-    } catch {
-      doc = null
+    } catch (err) {
+      return {
+        ok: false,
+        exempt: false,
+        relDir,
+        totalSrcLines: 0,
+        minSrcLines: minLines,
+        prodCallersCount: 0,
+        minProdCallers,
+        warnings: [],
+        detail: `${normalizedCargo}: Cargo.toml 解析失败: ${err?.message ?? String(err)}`
+      }
     }
   }
   if (doc && !doc.package && !existsSync(srcDir)) {
@@ -366,37 +377,137 @@ const extractUseStatements = (strippedFileText) => {
   return out
 }
 
+const ITER_CHAIN_RE =
+  /\.(?:iter|into_iter|windows|chunks)\s*\([^)]*\)\s*\.(?:fold|try_fold|for_each|map)\s*\(/
+const GUARD_RETURN_NONE_RE =
+  /^if\b[\s\S]*?\{\s*return\s+None\s*;?\s*\}$/
+
+const splitRustStatements = (bodyText) => {
+  const stmts = []
+  let dp = 0
+  let db = 0
+  let dc = 0
+  let start = 0
+  for (let i = 0; i < bodyText.length; i++) {
+    const ch = bodyText[i]
+    if (ch === '(') dp++
+    else if (ch === ')' && dp > 0) dp--
+    else if (ch === '[') db++
+    else if (ch === ']' && db > 0) db--
+    else if (ch === '{') dc++
+    else if (ch === '}' && dc > 0) {
+      dc--
+      if (dc === 0 && dp === 0 && db === 0) {
+        const chunk = bodyText.slice(start, i + 1).trim()
+        const rest = bodyText.slice(i + 1).trimStart()
+        if (
+          (chunk.startsWith('if ') || chunk.startsWith('if(')) &&
+          !rest.startsWith('else') &&
+          !rest.startsWith(';') &&
+          !rest.startsWith('.')
+        ) {
+          if (chunk) stmts.push(chunk)
+          start = i + 1
+        }
+      }
+    } else if (ch === ';' && dp === 0 && db === 0 && dc === 0) {
+      const chunk = bodyText.slice(start, i + 1).trim()
+      if (chunk) stmts.push(chunk)
+      start = i + 1
+    }
+  }
+  const tail = bodyText.slice(start).trim()
+  if (tail) stmts.push(tail)
+  return stmts
+}
+
+const hasDisallowedSelfCall = (fnName, bodyText, markers, useStatements) => {
+  const esc = fnName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const callRe = new RegExp(`\\b${esc}\\s*\\(`, 'g')
+  const symRe = new RegExp(`\\b${esc}\\b`)
+  const importedCanonical =
+    Boolean(markers?.helperCalls?.includes(fnName)) &&
+    useStatements.some(
+      (u) => markers.useRe.test(u) && (symRe.test(u) || u.includes('::*'))
+    )
+  let m
+  while ((m = callRe.exec(bodyText)) !== null) {
+    const pre = bodyText.slice(Math.max(0, m.index - 40), m.index)
+    if (/(?:Self|self|crate)\s*::\s*$/.test(pre)) return true
+    if (/::\s*$/.test(pre)) {
+      const qual = markers?.qualifiedCalls?.some((q) =>
+        (pre + fnName).includes(q)
+      )
+      if (!qual) return true
+      continue
+    }
+    if (!/\.\s*$/.test(pre) && !importedCanonical) return true
+  }
+  return false
+}
+
 const isThinCanonicalWrapper = (
   rule,
+  fnName,
   paramsText,
   bodyText,
   useStatements
 ) => {
-  if (/\b(?:for|while|loop)\b/.test(bodyText)) return false
+  if (/\b(?:for|while|loop|else)\b/.test(bodyText)) return false
+  if (/\blet\s+_\s*=/.test(bodyText)) return false
+  if (ITER_CHAIN_RE.test(bodyText)) return false
+
+  const markers = CANONICAL_DELEGATE_MARKERS[rule.id]
+  if (hasDisallowedSelfCall(fnName, bodyText, markers, useStatements)) {
+    return false
+  }
+
+  const stmts = splitRustStatements(bodyText)
+  const nonGuardStmts = []
+  let guardCount = 0
+  for (const s of stmts) {
+    if (s.startsWith('if ') || s.startsWith('if(')) {
+      if (!GUARD_RETURN_NONE_RE.test(s)) return false
+      guardCount++
+      continue
+    }
+    if (/\bif\b/.test(s)) return false
+    nonGuardStmts.push(s)
+  }
+  if (nonGuardStmts.length === 0 || nonGuardStmts.length > 2) return false
+  const tailBody = nonGuardStmts.join('\n')
 
   // Direct unaligned raw-pointer intrinsic (not a &[u8] slice cursor reimplementation).
   if (
     rule.id === 'byte_cursor_and_prefix' &&
+    guardCount === 0 &&
     /\*(?:const|mut)\b/.test(paramsText) &&
-    /\.read_unaligned\s*\(\s*\)/.test(bodyText)
+    /\.read_unaligned\s*\(\s*\)/.test(tailBody)
   ) {
     return true
   }
 
-  // SQL expression evaluator bridge (Datum + EvalCtx) delegating to digest backend.
+  // SQL expression evaluator bridge (Datum + EvalCtx) delegating to canonical digest backend.
   if (
     rule.id === 'crypto_primitives' &&
+    guardCount === 0 &&
     /\bEvalCtx\b/.test(paramsText) &&
-    /\bSha256::digest\s*\(/.test(bodyText)
+    /\bSha256::digest\s*\(/.test(tailBody) &&
+    useStatements.some((u) =>
+      /\b(?:sha2|crypto_base|anydb_base::crypto)\b/.test(u)
+    )
   ) {
     return true
   }
 
-  const markers = CANONICAL_DELEGATE_MARKERS[rule.id]
   if (!markers) return false
+  if (nonGuardStmts.length === 2 && !/^let\s+/.test(nonGuardStmts[0])) {
+    return false
+  }
 
+  const checkTarget = tailBody
   for (const q of markers.qualifiedCalls) {
-    if (!bodyText.includes(q)) continue
+    if (!checkTarget.includes(q)) continue
     if (q === '.zeroize(') {
       if (useStatements.some((u) => /\bzeroize\b/.test(u))) return true
       continue
@@ -409,7 +520,7 @@ const isThinCanonicalWrapper = (
 
   for (const sym of markers.helperCalls) {
     const callRe = new RegExp(`\\b${sym}\\s*\\(`)
-    if (!callRe.test(bodyText)) continue
+    if (!callRe.test(checkTarget)) continue
     const symRe = new RegExp(`\\b${sym}\\b`)
     if (matchedUses.some((u) => symRe.test(u) || u.includes('::*'))) {
       return true
@@ -488,6 +599,7 @@ export const scanForbiddenReimplementations = (
       if (
         isThinCanonicalWrapper(
           rule,
+          fnName,
           parsed.paramsText,
           parsed.bodyText,
           useStatements
@@ -565,8 +677,13 @@ export const scanForbiddenCrateDeps = (
   }
 
   checkTable(doc.dependencies, 'dependencies')
+  checkTable(doc['build-dependencies'], 'build-dependencies')
   for (const [target, group] of Object.entries(doc.target ?? {})) {
     checkTable(group?.dependencies, `target.${target}.dependencies`)
+    checkTable(
+      group?.['build-dependencies'],
+      `target.${target}.build-dependencies`
+    )
   }
   return hits
 }
