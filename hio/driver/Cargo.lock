@@ -164,11 +164,11 @@ name = "hio_linux_sys"
 version = "0.2.3"
 dependencies = [
  "hio_posix",
+ "hio_queue",
  "hio_slab",
  "hio_trait",
  "ihash",
  "libc",
- "parking_lot",
 ]
 
 [[package]]
@@ -186,7 +186,6 @@ dependencies = [
  "hio_trait",
  "ihash",
  "libc",
- "parking_lot",
 ]
 
 [[package]]
@@ -280,11 +279,11 @@ name = "hio_win"
 version = "0.2.2"
 dependencies = [
  "hio_buf",
+ "hio_fsblock",
  "hio_queue",
  "hio_slab",
  "hio_trait",
  "ihash",
- "parking_lot",
  "windows-sys",
 ]
 

@@ -67,7 +67,14 @@ impl ParkBucket {
     }
   }
 
-  #[cfg(feature = "test-support")]
+  #[cfg(all(
+    feature = "test-support",
+    any(
+      miri,
+      target_os = "macos",
+      not(any(target_os = "linux", target_os = "windows"))
+    )
+  ))]
   #[doc(hidden)]
   pub(crate) fn waiter_cnt(&self) -> usize {
     self

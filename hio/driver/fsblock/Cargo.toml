@@ -27,6 +27,12 @@ all-features = true
 default = []
 test-support = []
 
+[dependencies.hio_queue]
+version = "0.2.2"
+path = "../../core/queue"
+default-features = false
+features = ["std"]
+
 [dependencies.hio_trait]
 version = "0.2.2"
 path = "../../core/trait"
@@ -42,12 +48,6 @@ libc = "0.2.192"
 version = "0.2.2"
 path = "../posix"
 features = ["fs"]
-
-[target."cfg(unix)".dependencies.hio_queue]
-version = "0.2.2"
-path = "../../core/queue"
-default-features = false
-features = ["std"]
 
 [target."cfg(unix)".dependencies.hio_slab]
 version = "0.2.2"

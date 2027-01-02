@@ -40,6 +40,7 @@ uds = ["net"]
 signal = ["windows-sys/Win32_System_Console"]
 fs = [
   "dep:hio_buf",
+  "dep:hio_fsblock",
   "windows-sys/Win32_Security",
   "windows-sys/Win32_Storage_FileSystem",
   "windows-sys/Win32_System_LibraryLoader",
@@ -58,13 +59,14 @@ tty = [
   "windows-sys/Win32_Security"
 ]
 watch = [
+  "dep:hio_fsblock",
   "windows-sys/Win32_Security",
   "windows-sys/Win32_Storage_FileSystem",
   "windows-sys/Win32_System_LibraryLoader",
   "windows-sys/Win32_System_SystemServices",
   "windows-sys/Win32_System_WindowsProgramming"
 ]
-test-support = []
+test-support = ["hio_fsblock?/test-support"]
 
 [[test]]
 name = "signal"
@@ -115,6 +117,11 @@ ihash = { version = "0.3.1", path = "../../../alg/hash/ihash" }
 [target."cfg(target_os = \"windows\")".dependencies.hio_buf]
 path = "../../core/buf"
 version = "0.2.4"
+optional = true
+
+[target."cfg(target_os = \"windows\")".dependencies.hio_fsblock]
+path = "../fsblock"
+version = "0.2.2"
 optional = true
 
 [target."cfg(target_os = \"windows\")".dependencies.hio_queue]

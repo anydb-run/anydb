@@ -104,7 +104,7 @@ fn late_foreign_wake_and_drop_after_close() {
 )]
 fn local_increment_drains_escaped_count() {
   let root = RootWake::new(CountingWake);
-  let cnt = 64_usize;
+  let cnt = RootWake::reclaim_threshold();
   let mut waker_li = Vec::with_capacity(cnt);
   for _ in 0..cnt {
     waker_li.push(root.waker());

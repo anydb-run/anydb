@@ -47,6 +47,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_alg_base"
+version = "0.1.0"
+dependencies = [
+ "fearless_simd",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -282,6 +289,9 @@ version = "0.1.0"
 [[package]]
 name = "byte_varint"
 version = "0.1.0"
+dependencies = [
+ "anydb_alg_base",
+]
 
 [[package]]
 name = "byteorder"
@@ -544,6 +554,9 @@ dependencies = [
 [[package]]
 name = "crc32c_simd"
 version = "0.1.0"
+dependencies = [
+ "anydb_alg_base",
+]
 
 [[package]]
 name = "critical-section"
@@ -963,7 +976,6 @@ dependencies = [
  "hio_http1",
  "hio_http_base",
  "hio_linux",
- "hio_linux_sys",
  "hio_mac",
  "hio_macro",
  "hio_mesh",
@@ -1092,6 +1104,7 @@ dependencies = [
  "hio_sync",
  "hio_tls",
  "hio_trait",
+ "hio_win",
  "ihash",
  "log",
  "rustls",
@@ -1293,6 +1306,7 @@ dependencies = [
  "hio_sync",
  "hio_trait",
  "hio_udp",
+ "hio_win",
  "ihash",
  "itoa",
  "rustls",
@@ -1342,11 +1356,11 @@ name = "hio_linux_sys"
 version = "0.2.3"
 dependencies = [
  "hio_posix",
+ "hio_queue",
  "hio_slab",
  "hio_trait",
  "ihash",
  "libc",
- "parking_lot",
 ]
 
 [[package]]
@@ -1364,7 +1378,6 @@ dependencies = [
  "hio_trait",
  "ihash",
  "libc",
- "parking_lot",
 ]
 
 [[package]]
@@ -1453,6 +1466,7 @@ dependencies = [
  "hio_sync",
  "hio_trait",
  "hio_udp",
+ "hio_win",
  "ihash",
  "rustls",
  "rustls-graviola-quic",
@@ -1493,6 +1507,7 @@ dependencies = [
  "hio_sync",
  "hio_trait",
  "hio_udp",
+ "hio_win",
  "ihash",
  "thiserror",
 ]
@@ -1580,6 +1595,7 @@ dependencies = [
  "hio_sync",
  "hio_trait",
  "hio_udp",
+ "hio_win",
  "icode",
  "ihash",
  "rustls",
@@ -1610,6 +1626,7 @@ version = "0.2.3"
 dependencies = [
  "crypto_base",
  "hio_buf",
+ "hio_chan",
  "hio_compress",
  "hio_dns",
  "hio_exec",
@@ -1634,6 +1651,7 @@ dependencies = [
  "hio_tls",
  "hio_trait",
  "hio_udp",
+ "hio_win",
  "ihash",
  "itoa",
  "log",
@@ -1768,11 +1786,11 @@ name = "hio_win"
 version = "0.2.2"
 dependencies = [
  "hio_buf",
+ "hio_fsblock",
  "hio_queue",
  "hio_slab",
  "hio_trait",
  "ihash",
- "parking_lot",
  "windows-sys 0.101.0",
 ]
 

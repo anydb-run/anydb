@@ -7,11 +7,11 @@
 //! operations each backend forwards to, so Linux `epoll` and macOS `kqueue`
 //! stay free of a file-system copy.
 //!
-//! Every module is gated on `cfg(unix)`, so a non-Unix target compiles this
-//! package to an empty library that still satisfies the workspace checks.
+//! On non-Unix targets (such as Windows), [`OffloadPool`] provides the shared
+//! bounded `SpscSeg` blocking offload worker with close-reservation quota.
 
-#[cfg(not(unix))]
-use hio_trait as _;
+pub mod offload;
+mod worker_exit;
 
 #[cfg(unix)]
 mod file;
@@ -22,6 +22,7 @@ mod pool;
 
 #[cfg(unix)]
 pub use file::BlockFile;
+pub use offload::{OFFLOAD_INFLIGHT_MAX, OffloadPool, OffloadQuota};
 #[cfg(unix)]
 pub use op::{FsBlockHost, run_fd_blocking};
 #[cfg(all(unix, feature = "test-support"))]

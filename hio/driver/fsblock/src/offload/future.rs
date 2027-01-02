@@ -1,4 +1,4 @@
-//! Future of one job submitted to the offload worker.
+//! Future of one job submitted to [`OffloadPool`].
 
 use core::{
   marker::PhantomData,
@@ -8,9 +8,9 @@ use core::{
 };
 use std::{future::Future, io, rc::Rc};
 
-use hio_trait::{IoError, IoResult};
+use hio_trait::{IoError, IoResult, RemoteWake};
 
-use super::{JobRun, Offload, TXT_RESULT_MISMATCH, TXT_WORKER_STOPPED, quota::Quota};
+use super::{JobRun, OffloadPool, OffloadQuota, TXT_RESULT_MISMATCH, TXT_WORKER_STOPPED};
 
 /// Progress of one [`OffloadFuture`].
 enum OffloadFutureState<O> {
@@ -28,16 +28,13 @@ enum OffloadFutureState<O> {
 ///
 /// The payload travels with the future and, when the future is dropped before
 /// the completion, with the orphan entry that the loop releases afterwards, so
-/// a file handle or path the job needs stays alive across a cancellation.
-///
-/// A job first waits for a permit of its budget, so a submission that meets a
-/// saturated worker parks here instead of adding a slot to the queue.
+/// a handle or buffer the job needs stays alive across a cancellation.
 #[must_use = "dropping the future leaves the job running to completion"]
-pub(super) struct OffloadFuture<T: 'static, O: 'static> {
-  /// Worker the permit and the slot belong to.
-  offload: Rc<Offload>,
+pub(super) struct OffloadFuture<W: RemoteWake + Clone + Send + 'static, T: 'static, O: 'static> {
+  /// Worker pool the permit and the slot belong to.
+  offload: Rc<OffloadPool<W>>,
   /// Budget the job is admitted under.
-  quota: Quota,
+  quota: OffloadQuota,
   /// Queue entry of the pending admission, when the future waits for a permit.
   waiter: Option<u64>,
   /// State-machine progress and caller payload.
@@ -46,10 +43,15 @@ pub(super) struct OffloadFuture<T: 'static, O: 'static> {
   _result: PhantomData<fn() -> T>,
 }
 
-impl<T: 'static, O: 'static> OffloadFuture<T, O> {
+impl<W: RemoteWake + Clone + Send + 'static, T: 'static, O: 'static> OffloadFuture<W, T, O> {
   /// Wraps one submission that still waits for its admission permit.
   #[inline]
-  pub(super) fn new(offload: &Rc<Offload>, quota: Quota, owner: O, run: JobRun) -> Self {
+  pub(super) fn new(
+    offload: &Rc<OffloadPool<W>>,
+    quota: OffloadQuota,
+    owner: O,
+    run: JobRun,
+  ) -> Self {
     Self {
       offload: Rc::clone(offload),
       quota,
@@ -62,8 +64,8 @@ impl<T: 'static, O: 'static> OffloadFuture<T, O> {
   /// Wraps one job that already holds its permit and was posted as `posted`.
   #[cfg(feature = "test-support")]
   pub(super) fn posted(
-    offload: &Rc<Offload>,
-    quota: Quota,
+    offload: &Rc<OffloadPool<W>>,
+    quota: OffloadQuota,
     owner: O,
     posted: Result<usize, IoError>,
   ) -> Self {
@@ -83,9 +85,14 @@ impl<T: 'static, O: 'static> OffloadFuture<T, O> {
 
 // The future never pins its payload, so the whole value may move even after it
 // was pinned.
-impl<T: 'static, O: 'static> Unpin for OffloadFuture<T, O> {}
+impl<W: RemoteWake + Clone + Send + 'static, T: 'static, O: 'static> Unpin
+  for OffloadFuture<W, T, O>
+{
+}
 
-impl<T: 'static, O: 'static> Future for OffloadFuture<T, O> {
+impl<W: RemoteWake + Clone + Send + 'static, T: 'static, O: 'static> Future
+  for OffloadFuture<W, T, O>
+{
   type Output = (IoResult<T>, O);
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -149,7 +156,9 @@ impl<T: 'static, O: 'static> Future for OffloadFuture<T, O> {
   }
 }
 
-impl<T: 'static, O: 'static> Drop for OffloadFuture<T, O> {
+impl<W: RemoteWake + Clone + Send + 'static, T: 'static, O: 'static> Drop
+  for OffloadFuture<W, T, O>
+{
   fn drop(&mut self) {
     match replace(&mut self.state, OffloadFutureState::Done) {
       OffloadFutureState::Posted { owner, id } => {

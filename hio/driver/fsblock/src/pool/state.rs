@@ -39,7 +39,7 @@ impl FsPool {
       .spawn(move || {
         // Publish the exit on every path, including a panic inside the loop, so
         // a bounded teardown wakes instead of waiting out its whole deadline.
-        let _exit = WorkerExit(&worker_shared);
+        let _exit = WorkerExitGuard(&worker_shared.exit_bell);
         worker_loop(&worker_shared)
       })?;
     Ok(Rc::new(Self {
@@ -384,7 +384,7 @@ impl Drop for FsPool {
     // can outlive the loop, so the wait is bounded and the worker is detached
     // past it.
     let joined = match self.worker.take() {
-      Some(worker) => join_bounded(&self.shared, worker, DROP_JOIN_WAIT),
+      Some(worker) => join_worker_exit(&self.shared.exit_bell, worker, DROP_JOIN_WAIT),
       // No worker ever started, so no job can outlive this call.
       None => true,
     };
@@ -432,47 +432,6 @@ static DETACHED_WORKER_CNT: AtomicU64 = AtomicU64::new(0);
 #[inline]
 pub fn detached_worker_cnt() -> u64 {
   DETACHED_WORKER_CNT.load(Ordering::Relaxed)
-}
-
-/// Publishes the worker exit epoch when the worker thread returns or unwinds.
-struct WorkerExit<'a>(&'a PoolShared);
-
-impl Drop for WorkerExit<'_> {
-  fn drop(&mut self) {
-    self.0.exit_bell.store(1, Ordering::Release);
-    wake_one(&self.0.exit_bell);
-  }
-}
-
-/// Joins `worker` with a bound, reporting whether it finished in time.
-///
-/// `JoinHandle::join` has no timeout, so the wait blocks on the worker's exit
-/// epoch up to the deadline and detaches past it. Detaching is only sound
-/// because the caller leaks every payload the detached worker can still reach;
-/// a worker that returned in time leaves no such payload and the core state is
-/// released normally.
-fn join_bounded(shared: &PoolShared, worker: JoinHandle<()>, wait: Duration) -> bool {
-  let deadline = Instant::now() + wait;
-  loop {
-    if worker.is_finished() {
-      let _ = worker.join();
-      return true;
-    }
-    let now = Instant::now();
-    if now >= deadline {
-      // Dropping the handle detaches the thread instead of blocking the loop on
-      // a device call that may never return.
-      drop(worker);
-      return false;
-    }
-    // The worker publishes this epoch on every exit path and wakes this wait,
-    // so an idle teardown costs one wake instead of a sleep poll.
-    if shared.exit_bell.load(Ordering::Acquire) != 0 {
-      let _ = worker.join();
-      return true;
-    }
-    let _ = wait_timeout(&shared.exit_bell, 0, deadline - now);
-  }
 }
 
 /// Delivers a finished operation outcome to its slot or collects its orphaned payload.

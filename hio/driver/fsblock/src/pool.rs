@@ -56,15 +56,14 @@ use hio_posix::{
   err::{cancelled_error, invalid_input, iov_limit_err, range_error, retry_eintr_size},
   fs::{MAX_OFF, TXT_PATH_NUL, open_file, path_to_cstring},
 };
-use hio_queue::{
-  Backoff, CoalescedWake, RawQueue, SpscRing,
-  park::{Doorbell, wait_timeout, wake_one},
-};
+use hio_queue::{Backoff, CoalescedWake, RawQueue, SpscRing, park::Doorbell};
 use hio_slab::{CompleteAction, PagedSlab, SlotKey, SlotState};
 use hio_trait::{AuxDrain, IoError, IoResult, IoSliceMutRaw, IoSliceRaw, RemoteWake};
 #[cfg(target_os = "macos")]
 use libc::pthread_self;
 use libc::{c_int, c_uint, c_void, off_t, pread, preadv, pwrite, pwritev, write, writev};
+
+use crate::worker_exit::{WorkerExitGuard, join_worker_exit};
 
 /// Object-safe view of the loop wake handle.
 ///

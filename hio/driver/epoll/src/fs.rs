@@ -52,31 +52,6 @@ impl EpollDriver {
   pub(crate) fn file_target(&self, file: &EpollFile) -> IoResult<Rc<OwnedFd>> {
     op::file_target(self, file.inner_block())
   }
-
-  /// Queries the usable capacity of `file` in bytes.
-  ///
-  /// A block device is queried with `BLKGETSIZE64` on the disk worker, so the
-  /// ioctl never runs on the event-loop thread; a regular file reports its
-  /// `st_size`.
-  pub async fn block_size_byte(&self, file: &EpollFile) -> IoResult<u64> {
-    op::block_size_byte(self, file.inner_block(), block_size_byte_fd).await
-  }
-
-  /// Queries the logical sector size of `file` in bytes.
-  ///
-  /// A block device is queried with `BLKSSZGET` on the disk worker; a regular
-  /// file reports the base page size.
-  pub async fn logical_sector_byte(&self, file: &EpollFile) -> IoResult<u32> {
-    op::logical_sector_byte(self, file.inner_block(), logical_sector_byte_fd).await
-  }
-
-  /// Discards `[offset, offset + len)` of `file`.
-  ///
-  /// `BLKDISCARD` on a block device and `fallocate` hole punching on a regular
-  /// file both run on the disk worker, so neither syscall parks the loop.
-  pub async fn discard_range(&self, file: &EpollFile, offset: u64, len: u64) -> IoResult<()> {
-    op::discard_range(self, file.inner_block(), offset, len, discard_range_fd).await
-  }
 }
 
 hio_fsblock::fs_driver_impl!(

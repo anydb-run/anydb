@@ -156,6 +156,28 @@ macro_rules! fs_ext_driver_impl {
 #[macro_export]
 macro_rules! fs_driver_impl {
   ($driver:ty, $file:ty, block = ($block_fn:path, $sector_fn:path, $discard_fn:path)) => {
+    impl $driver {
+      /// Queries the usable capacity of `file` in bytes on the disk worker.
+      pub async fn block_size_byte(&self, file: &$file) -> ::hio_trait::IoResult<u64> {
+        $crate::op::block_size_byte(self, <$file>::inner_block(file), $block_fn).await
+      }
+
+      /// Queries the logical sector size of `file` in bytes on the disk worker.
+      pub async fn logical_sector_byte(&self, file: &$file) -> ::hio_trait::IoResult<u32> {
+        $crate::op::logical_sector_byte(self, <$file>::inner_block(file), $sector_fn).await
+      }
+
+      /// Discards `[offset, offset + len)` of `file` on the disk worker.
+      pub async fn discard_range(
+        &self,
+        file: &$file,
+        offset: u64,
+        len: u64,
+      ) -> ::hio_trait::IoResult<()> {
+        $crate::op::discard_range(self, <$file>::inner_block(file), offset, len, $discard_fn).await
+      }
+    }
+
     $crate::fs_driver_impl!(
       $driver,
       $file,
