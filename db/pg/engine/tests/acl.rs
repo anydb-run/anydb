@@ -7,6 +7,8 @@ mod auth;
 mod auth_error_classification;
 #[path = "acl/auth.rs"]
 mod auth_test;
+#[path = "acl/gv6_124_alter_view_atomicity_test.rs"]
+mod gv6_124_alter_view_atomicity_test;
 #[path = "acl/gv6_ddl_auth_test.rs"]
 mod gv6_ddl_auth_test;
 #[path = "support/identity.rs"]

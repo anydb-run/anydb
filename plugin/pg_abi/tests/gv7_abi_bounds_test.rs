@@ -67,6 +67,7 @@ unsafe extern "C" {
   fn cstring_to_text_with_len(s: *const c_char, n: c_int) -> *mut c_void;
   fn pq_endtypsend(buf: *mut RawStringInfo) -> *mut c_void;
   fn pg_detoast_datum(datum: *mut c_void) -> *mut c_void;
+  fn pg_detoast_datum_packed(datum: *mut c_void) -> *mut c_void;
   fn uuid_in(fcinfo: *mut FunctionCallInfoBaseData) -> usize;
   fn uuid_out(fcinfo: *mut FunctionCallInfoBaseData) -> usize;
   fn numeric_cmp(fcinfo: *mut FunctionCallInfoBaseData) -> usize;
@@ -321,6 +322,46 @@ fn gv7_34_and_gv7_53_varlena_bounds_maxdim_and_numeric_truncation() {
   unsafe { anydb_abi_call_v1(probe_short_hdr_detoast, null_mut(), &raw mut jumped) };
   assert_eq!(jumped, 1);
   assert!(matches!(take_pending_error(), AbiError::PgError(ref d) if d.sqlstate == "22000"));
+
+  // 5b. pg_detoast_datum_packed must reject external TOAST (0x01), compressed (0x02),
+  // and corrupt 4-byte varlena (total_len < 4), while returning valid 1B short packed datums.
+  unsafe extern "C" fn probe_external_packed(_fc: *mut FunctionCallInfoBaseData) -> usize {
+    let bad = [0x01_u8, 0, 0, 0];
+    // SAFETY: Tests 1B external TOAST header tag rejection inside trampoline.
+    let _ = unsafe { pg_detoast_datum_packed((&raw const bad).cast_mut().cast::<c_void>()) };
+    0
+  }
+  // SAFETY: Protected by C sigsetjmp trampoline.
+  unsafe { anydb_abi_call_v1(probe_external_packed, null_mut(), &raw mut jumped) };
+  assert_eq!(jumped, 1);
+  assert!(matches!(take_pending_error(), AbiError::PgError(ref d) if d.sqlstate == "0A000"));
+
+  unsafe extern "C" fn probe_compressed_packed(_fc: *mut FunctionCallInfoBaseData) -> usize {
+    let bad = 0x02_u32.to_le_bytes();
+    // SAFETY: Tests compressed 4B header tag rejection inside trampoline.
+    let _ = unsafe { pg_detoast_datum_packed((&raw const bad).cast_mut().cast::<c_void>()) };
+    0
+  }
+  // SAFETY: Protected by C sigsetjmp trampoline.
+  unsafe { anydb_abi_call_v1(probe_compressed_packed, null_mut(), &raw mut jumped) };
+  assert_eq!(jumped, 1);
+  assert!(matches!(take_pending_error(), AbiError::PgError(ref d) if d.sqlstate == "0A000"));
+
+  unsafe extern "C" fn probe_short_hdr_packed(_fc: *mut FunctionCallInfoBaseData) -> usize {
+    let bad = (2_u32 << 2).to_le_bytes();
+    // SAFETY: Tests corrupt 4B total_len < VARHDRSZ rejection inside trampoline.
+    let _ = unsafe { pg_detoast_datum_packed((&raw const bad).cast_mut().cast::<c_void>()) };
+    0
+  }
+  // SAFETY: Protected by C sigsetjmp trampoline.
+  unsafe { anydb_abi_call_v1(probe_short_hdr_packed, null_mut(), &raw mut jumped) };
+  assert_eq!(jumped, 1);
+  assert!(matches!(take_pending_error(), AbiError::PgError(ref d) if d.sqlstate == "22000"));
+
+  let packed = [(4_u8 << 1) | 0x01, b'a', b'b', b'c'];
+  let packed_ptr = (&raw const packed).cast_mut().cast::<c_void>();
+  // SAFETY: Valid 1-byte short varlena stays packed in place.
+  assert_eq!(unsafe { pg_detoast_datum_packed(packed_ptr) }, packed_ptr);
 
   // 6. construct_md_array must reject elmlen == -1 && !isnull && datum == 0.
   unsafe extern "C" fn probe_null_varlena_elem(_fc: *mut FunctionCallInfoBaseData) -> usize {

@@ -465,6 +465,44 @@ fn persistent_fenced_finish_returns_lease_fenced_and_preserves_persisted_progres
 #[test]
 fn temporary_finish_safe_point_error_propagates_without_extra_drop_get() {
   let runtime = MockRuntime::new().expect("runtime");
+
+  // 1. Transient `delete_service_safe_point` failure recovers via bounded retry
+  //    without leaking the GC safe point, and keeps `Drop` disarmed.
+  let backend_transient = MockBackend::new();
+  let cfg_transient = config();
+  let mut slot_transient = slot_state("slot_tmp_retry");
+  slot_transient.temporary = true;
+  slot_transient
+    .acquire(cfg_transient.owner_id, 1, 10_000_000)
+    .expect("acquire");
+  backend_transient.seed_slot(&slot_transient);
+  let mut sink_transient = PgReplSink::new(
+    backend_transient.clone(),
+    cfg_transient,
+    slot_transient,
+    setup(),
+  )
+  .expect("sink");
+  backend_transient.fail_delete_safe_point(1);
+
+  runtime
+    .block_on(Box::pin(sink_transient.persist_finish()))
+    .expect("transient safe point delete failure must recover via bounded retry");
+  assert_eq!(backend_transient.delete_li().len(), 1);
+  let gets_after_transient = backend_transient.get_cnt();
+  runtime.block_on(Box::pin(async {
+    drop(sink_transient);
+    for _ in 0..4 {
+      hio::yield_now().await;
+    }
+  }));
+  assert_eq!(
+    backend_transient.get_cnt(),
+    gets_after_transient,
+    "Drop must stay disarmed after temporary slot deletion"
+  );
+
+  // 2. Exhausted retries still propagate the failure and keep `Drop` disarmed.
   let backend = MockBackend::new();
   let cfg = config();
   let mut slot = slot_state("slot_tmp");
@@ -472,11 +510,11 @@ fn temporary_finish_safe_point_error_propagates_without_extra_drop_get() {
   slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
   backend.seed_slot(&slot);
   let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup()).expect("sink");
-  backend.fail_next_delete_safe_point();
+  backend.fail_delete_safe_point(4);
 
   let err = runtime
     .block_on(Box::pin(sink.persist_finish()))
-    .expect_err("safe point delete failure must propagate");
+    .expect_err("safe point delete failure past bounded retries must propagate");
   assert!(matches!(err, Error::Protocol(_)));
   assert!(backend.delete_li().is_empty());
 

@@ -284,6 +284,7 @@ pub(super) fn optimize_plan_with_stats(
   if report.changed {
     narrow_after_reorder(plan, meta_map);
   }
+  restore_vector_to_array_casts(plan);
   report
 }
 
@@ -330,6 +331,7 @@ pub(super) async fn optimize_query_plan<
     let mut opt_plan = (*plan_rc).clone();
     let changed = OptimizerPipeline::optimize_logical(&mut opt_plan, dialect_policy::<PgDialect>());
     return if changed {
+      restore_vector_to_array_casts(&mut opt_plan);
       Ok((Rc::new(opt_plan), ReorderReport::default(), None))
     } else {
       Ok((plan_rc, ReorderReport::default(), None))
@@ -339,6 +341,48 @@ pub(super) async fn optimize_query_plan<
   let mut opt_plan = (*plan_rc).clone();
   let report = optimize_plan_with_stats(&mut opt_plan, params, &stats, &meta_map);
   Ok((Rc::new(opt_plan), report, Some(Rc::new(stats))))
+}
+
+/// Restores explicit inner `int2vector`/`oidvector` casts when constant folding
+/// replaces a vector cast subtree with a literal `Param` slot, so `anydb_expr`
+/// still routes array widening through `cast_catalog_vector_to_array`.
+pub(in crate::sql) fn restore_vector_to_array_casts(plan: &mut PlanIr) {
+  let len = plan.expr_node_li.len();
+  for i in 0..len {
+    let ExprNode::Cast { arg, to, type_mod } = plan.expr_node_li[i] else {
+      continue;
+    };
+    if !to.is_array() || matches!(to, SqlType::Int2Vector | SqlType::OidVector) {
+      continue;
+    }
+    let Some(src_ty) = plan.expr_ty_li.get(arg.index()).copied() else {
+      continue;
+    };
+    if !matches!(src_ty.sql_type, SqlType::Int2Vector | SqlType::OidVector) {
+      continue;
+    }
+    let already_wrapped = matches!(
+      plan.expr_node_li.get(arg.index()),
+      Some(ExprNode::Cast { to: inner_to, .. }) if *inner_to == src_ty.sql_type
+    );
+    if already_wrapped {
+      continue;
+    }
+    if let Ok(wrapped) = plan.push_expr(
+      ExprNode::Cast {
+        arg,
+        to: src_ty.sql_type,
+        type_mod: -1,
+      },
+      src_ty,
+    ) {
+      plan.expr_node_li[i] = ExprNode::Cast {
+        arg: wrapped,
+        to,
+        type_mod,
+      };
+    }
+  }
 }
 
 /// Trims predicate-only columns from filters produced by join reordering.

@@ -7,6 +7,7 @@ use anydb_pg_repl::{
   RestorePlan, RestorePreflightSink, Result, ShardBackupSpan, TSO_ORDER_MASK, export_backup_root,
   preflight_restore, upgrade_and_reexport,
 };
+use anydb_spi_type::{ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT, encode_anyframe_v1};
 use ihash::{HashSet, HashSetExt};
 
 const ALL_CAPS: u64 =
@@ -392,14 +393,14 @@ fn st1_15_restore_preflight_fails_closed_with_zero_sink_writes() {
     BackupRootManifest::decode(&trailing).map_err(Error::from),
     Err(Error::Corrupt("backup root trailing bytes"))
   ));
-  let mut future_bytes = encoded.clone();
-  future_bytes[..2].copy_from_slice(&2_u16.to_be_bytes());
+  let future_bytes = encode_anyframe_v1(*b"BKRM", 2, ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT, b"")
+    .expect("encode future frame");
   assert!(matches!(
     BackupRootManifest::decode(&future_bytes).map_err(Error::from),
     Err(Error::Unsupported("backup root format version"))
   ));
-  let mut zero_bytes = encoded;
-  zero_bytes[..2].copy_from_slice(&0_u16.to_be_bytes());
+  let zero_bytes = encode_anyframe_v1(*b"BKRM", 0, ANYFRAME_V1_INCOMPAT_CANONICAL_STRICT, b"")
+    .expect("encode zero frame");
   assert!(matches!(
     BackupRootManifest::decode(&zero_bytes).map_err(Error::from),
     Err(Error::Unsupported("backup root format version"))

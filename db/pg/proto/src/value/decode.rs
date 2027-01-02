@@ -220,7 +220,7 @@ impl DecodeBuf {
         [1] => Ok(Datum::Bool(true)),
         _ => Err(ProtoError::BadValue("bool")),
       },
-      SqlType::Int1 => Ok(Datum::Int1(fixed::<1>(raw)?[0] as i8)),
+      SqlType::Int1 => Ok(Datum::Int1(i8::from_be_bytes(fixed(raw)?))),
       SqlType::Uint1 => Ok(Datum::Uint1(fixed::<1>(raw)?[0])),
       SqlType::Int2 => Ok(Datum::Int2(i16::from_be_bytes(fixed(raw)?))),
       SqlType::Uint2 => Ok(Datum::Uint2(u16::from_be_bytes(fixed(raw)?))),
@@ -455,11 +455,13 @@ fn parse_vector<'a>(text: &'a str, scratch: &'a mut Vec<f32>) -> Result<&'a [f32
 /// Decodes pgvector's binary form: `i16_be(dim)`, `i16_be(reserved = 0)`, then `f32_be[]`.
 fn decode_vector<'a>(raw: &'a [u8], scratch: &'a mut Vec<f32>) -> Result<&'a [f32]> {
   let mut r = Reader::new(raw);
-  let dim_i16 = r.u16()? as i16;
-  if dim_i16 < 1 || (dim_i16 as usize) > MAX_VECTOR_DIM {
+  let dim_i16 = r.i16()?;
+  let Ok(dim) = usize::try_from(dim_i16) else {
+    return Err(ProtoError::BadValue("vector"));
+  };
+  if dim == 0 || dim > MAX_VECTOR_DIM {
     return Err(ProtoError::BadValue("vector"));
   }
-  let dim = dim_i16 as usize;
   let reserved = r.u16()?;
   if reserved != 0 {
     return Err(ProtoError::BadValue("vector"));
@@ -497,10 +499,10 @@ fn cap_vec<T>(buf: &mut Vec<T>) {
 #[inline]
 fn push_bit_var_u64(out: &mut Vec<u8>, mut value: u64) {
   while value > 0x7f {
-    out.push(((value as u8) & 0x7f) | 0x80);
+    out.push((value.to_le_bytes()[0] & 0x7f) | 0x80);
     value >>= 7;
   }
-  out.push(value as u8);
+  out.push(value.to_le_bytes()[0]);
 }
 
 /// Packs a `'0'`/`'1'` text bit string into compact [`BitRef`] wire bytes.
@@ -540,12 +542,13 @@ fn decode_var_bit_wire(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
   let bit_cnt = r.i32()?;
   let bit_cnt =
     usize::try_from(bit_cnt).map_err(|_| ProtoError::BadNumber("varbit", i64::from(bit_cnt)))?;
+  let bit_cnt_u64 = u64::try_from(bit_cnt).map_err(|_| ProtoError::BadValue("varbit"))?;
   let byte_cnt = bit_cnt.div_ceil(8);
   let byte_li = r.take(byte_cnt)?;
   r.finish()?;
   out.clear();
   out.reserve(10 + byte_cnt);
-  push_bit_var_u64(out, bit_cnt as u64);
+  push_bit_var_u64(out, bit_cnt_u64);
   out.extend_from_slice(byte_li);
   let rem = bit_cnt % 8;
   if rem != 0

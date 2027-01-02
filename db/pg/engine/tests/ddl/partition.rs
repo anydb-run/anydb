@@ -4,11 +4,12 @@ use std::{error, rc::Rc};
 
 use anydb_base::{ColId, DatabaseId, OrgId, TimeoutBudget};
 use anydb_catalog::{
-  Error as CatalogError, PartitionMeta as CatalogPartitionMeta, TableExt, TableExtList, TableMeta,
-  obj_key,
+  Error as CatalogError, OBJ_HEADER_LEN, ObjHeader, PartitionMeta as CatalogPartitionMeta,
+  TableExt, TableExtList, TableMeta, obj_key,
 };
 use anydb_pg_engine::{EngineCtx, Error as EngineError};
 use anydb_spi_tenant::TenantPlaneSpi;
+use anydb_spi_type::{KeyspaceId, RowKeyAad, row_frame_crc32};
 use ddl::new_session;
 use ddl_error::run_err;
 use ddl_query::{cell, run};
@@ -30,12 +31,24 @@ fn hash_ext(algo: u16, layout: u16) -> TableExtList {
   })])
 }
 
+fn reseal_obj_header(raw: &mut [u8]) -> Result<(), Box<dyn error::Error>> {
+  let mut header = ObjHeader::decode(raw)?;
+  let payload_crc = row_frame_crc32(
+    &raw[OBJ_HEADER_LEN - 4..],
+    0,
+    RowKeyAad::new(KeyspaceId::DEFAULT, b""),
+  )
+  .map_err(|e| format!("{e:?}"))?;
+  header.payload_crc = payload_crc;
+  raw[..OBJ_HEADER_LEN].copy_from_slice(&header.encode());
+  Ok(())
+}
+
 fn patch_hash_version(
   raw: &[u8],
   new_algo: u16,
   new_layout: u16,
 ) -> Result<Vec<u8>, Box<dyn error::Error>> {
-  const PG_V1_WIRE: [u8; 4] = [1, 0, 1, 0];
   let (orig_meta, orig_ext) = TableMeta::decode_with_ext(raw)?;
   let orig_part = orig_ext
     .partition()
@@ -46,38 +59,62 @@ fn patch_hash_version(
   {
     return Err("descriptor is not bound to the PG hash v1 layout".into());
   }
-  let mut expected = orig_part;
+  let mut expected = orig_part.clone();
   expected.hash_algo_version = new_algo;
   expected.hash_layout_id = new_layout;
-  for offset in 0..raw.len().saturating_sub(PG_V1_WIRE.len() - 1) {
-    if raw[offset..offset + PG_V1_WIRE.len()] != PG_V1_WIRE {
+
+  let matches_expected = |candidate: &[u8]| -> bool {
+    let Ok((meta, ext)) = TableMeta::decode_with_ext(candidate) else {
+      return false;
+    };
+    meta == orig_meta && ext.partition() == Some(&expected)
+  };
+
+  let orig_le = orig_part.hash_algo_version.to_le_bytes();
+  let new_le = new_algo.to_le_bytes();
+  for offset in OBJ_HEADER_LEN..raw.len().saturating_sub(1) {
+    if raw[offset..offset + 2] != orig_le {
       continue;
     }
     let mut candidate = raw.to_vec();
-    candidate[offset..offset + 2].copy_from_slice(&new_algo.to_le_bytes());
-    candidate[offset + 2..offset + 4].copy_from_slice(&new_layout.to_le_bytes());
-    let Ok((meta, ext)) = TableMeta::decode_with_ext(&candidate) else {
-      continue;
-    };
-    if meta != orig_meta || ext.partition() != Some(&expected) {
-      continue;
+    candidate[offset..offset + 2].copy_from_slice(&new_le);
+    if reseal_obj_header(&mut candidate).is_ok() && matches_expected(&candidate) {
+      return Ok(candidate);
     }
-    return Ok(candidate);
+  }
+  if let (Ok(orig_u8), Ok(new_u8)) = (
+    u8::try_from(orig_part.hash_algo_version),
+    u8::try_from(new_algo),
+  ) {
+    for offset in OBJ_HEADER_LEN..raw.len() {
+      if raw[offset] != orig_u8 {
+        continue;
+      }
+      let mut candidate = raw.to_vec();
+      candidate[offset] = new_u8;
+      if reseal_obj_header(&mut candidate).is_ok() && matches_expected(&candidate) {
+        return Ok(candidate);
+      }
+    }
   }
   Err("encoded hash partition version fields were not found".into())
 }
 
 fn single_diff_offset(left: &[u8], right: &[u8]) -> Result<usize, Box<dyn error::Error>> {
-  if left.len() != right.len() {
+  if left.len() != right.len() || left.len() <= OBJ_HEADER_LEN {
     return Err("legacy partition descriptors have different lengths".into());
   }
   let mut found = None;
-  for (offset, (a, b)) in left.iter().zip(right).enumerate() {
+  for (offset, (a, b)) in left[OBJ_HEADER_LEN..]
+    .iter()
+    .zip(&right[OBJ_HEADER_LEN..])
+    .enumerate()
+  {
     if a != b {
       if found.is_some() {
         return Err("legacy partition descriptors differ in more than the strategy byte".into());
       }
-      found = Some(offset);
+      found = Some(OBJ_HEADER_LEN + offset);
     }
   }
   found.ok_or_else(|| "legacy partition descriptors are identical".into())
@@ -253,6 +290,7 @@ fn catalog_reload_rejects_legacy_unversioned_hash_backup() -> TestResult {
     let offset = single_diff_offset(&range_raw, &list_raw)?;
     let mut legacy_hash = range_raw;
     legacy_hash[offset] = CatalogPartitionMeta::STRATEGY_HASH;
+    reseal_obj_header(&mut legacy_hash)?;
     let (legacy_meta, legacy_ext) = TableMeta::decode_with_ext(&legacy_hash)?;
     assert_eq!(legacy_meta, decoded_meta);
     let legacy_part = legacy_ext

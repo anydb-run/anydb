@@ -36,7 +36,7 @@ struct MockState {
   get_cnt: usize,
   cas_fail: bool,
   atomic_fail: bool,
-  delete_safe_point_fail: bool,
+  delete_safe_point_fail_cnt: u32,
 }
 
 #[derive(Clone, Default)]
@@ -78,8 +78,8 @@ impl MockBackend {
     self.inner.borrow_mut().atomic_fail = true;
   }
 
-  fn fail_next_delete_safe_point(&self) {
-    self.inner.borrow_mut().delete_safe_point_fail = true;
+  fn fail_delete_safe_point(&self, cnt: u32) {
+    self.inner.borrow_mut().delete_safe_point_fail_cnt = cnt;
   }
 
   fn get_cnt(&self) -> usize {
@@ -205,8 +205,8 @@ impl ReplBackend for MockBackend {
 
   async fn delete_service_safe_point(&self, service_id: &str) -> Result<()> {
     let mut state = self.inner.borrow_mut();
-    if state.delete_safe_point_fail {
-      state.delete_safe_point_fail = false;
+    if state.delete_safe_point_fail_cnt > 0 {
+      state.delete_safe_point_fail_cnt -= 1;
       return Err(Error::Protocol(
         "injected GC safe point delete error".into(),
       ));

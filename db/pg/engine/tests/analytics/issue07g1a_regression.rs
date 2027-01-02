@@ -240,7 +240,7 @@ fn ordered_set_aggregates_honor_direction_and_interval() -> TestResult {
     run!(&mut session, "CREATE TABLE piv_us (v interval)")?;
     run!(
       &mut session,
-      "INSERT INTO piv_us VALUES (interval '0'), (interval '00:00:00.000004')",
+      "INSERT INTO piv_us VALUES (interval '00:00:00'), (interval '00:00:00.000004')",
     )?;
     let query = "SELECT (percentile_cont(0.25) WITHIN GROUP (ORDER BY v) \
                  = interval '00:00:00.000001')::text FROM piv_us";

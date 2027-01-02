@@ -324,6 +324,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     parsed: Option<(&Parsed<'_>, StmtId)>,
   ) -> Rc<CachedPlanEntry> {
     let _ = OptimizerPipeline::optimize_logical(&mut raw_plan, dialect_policy::<PgDialect>());
+    super::exec_bridge::restore_vector_to_array_casts(&mut raw_plan);
     let plan = Rc::new(raw_plan);
     let can_fast_exec = is_query_or_dml_plan(&plan) && !is_single_row_routine_call_plan(&plan);
     self.build_cached_entry(original_sql, plan, can_fast_exec, catalog, parsed)

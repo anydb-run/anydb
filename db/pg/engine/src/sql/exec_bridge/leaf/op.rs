@@ -162,6 +162,7 @@ pub(super) fn precompile_leaf_views<B: KvStore + Clone + 'static, P: TenantPlane
     }
     let _optimized =
       OptimizerPipeline::optimize_logical(&mut sub_plan, dialect_policy::<PgDialect>());
+    super::super::restore_vector_to_array_casts(&mut sub_plan);
     for sub_node in PlanIr::as_ref(&sub_plan).node_li {
       match sub_node {
         PlanNode::Scan(scan) => {

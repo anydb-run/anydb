@@ -111,6 +111,7 @@ mod stream;
 mod sys_host;
 
 pub use self::leaf::static_cron_run_bounds;
+pub(in crate::sql) use self::stats::restore_vector_to_array_casts;
 pub(crate) use self::{
   analyze::{AnalyzeTarget, execute_analyze},
   compute_offload::{COMPUTE_OFFLOAD_SLOT_CNT, ComputeSlots},

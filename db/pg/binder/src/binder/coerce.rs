@@ -161,12 +161,32 @@ impl<C: CatalogView> Binder<'_, C> {
     if can_cast(from.sql_type, to, context)
       || (from.sql_type == SqlType::Float8 && to == SqlType::Float4 && self.is_float_literal(expr))
     {
+      // `sysview` emits `int2vector` / `oidvector` columns as space-separated
+      // text; `anydb_expr` requires an explicit inner vector cast node to
+      // trigger `cast_catalog_vector_to_array` when widening to a SQL array.
+      let arg = if matches!(from.sql_type, SqlType::Int2Vector | SqlType::OidVector)
+        && to.is_array()
+        && !matches!(to, SqlType::Int2Vector | SqlType::OidVector)
+        && !matches!(
+          self.plan.expr_node_li.get(expr.index()),
+          Some(ExprNode::Cast { to: inner_to, .. }) if *inner_to == from.sql_type
+        ) {
+        self.make_expr(
+          ExprNode::Cast {
+            arg: expr,
+            to: from.sql_type,
+            type_mod: -1,
+          },
+          ExprTy {
+            sql_type: from.sql_type,
+            nullable: from.nullable,
+          },
+        )?
+      } else {
+        expr
+      };
       return self.make_expr(
-        ExprNode::Cast {
-          arg: expr,
-          to,
-          type_mod,
-        },
+        ExprNode::Cast { arg, to, type_mod },
         ExprTy {
           sql_type: to,
           nullable: from.nullable,

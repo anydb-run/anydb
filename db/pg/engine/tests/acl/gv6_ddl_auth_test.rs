@@ -18,7 +18,7 @@ use crate::{
 
 type TestResult = Result<(), String>;
 
-async fn setup_engine(
+pub(super) async fn setup_engine(
   org_name: &str,
   db_name: &str,
 ) -> Result<
@@ -42,7 +42,7 @@ async fn setup_engine(
   Ok((engine, admin, org_auth))
 }
 
-async fn err_sqlstate(session: &mut MockSession, sql: &str) -> Result<String, String> {
+pub(super) async fn err_sqlstate(session: &mut MockSession, sql: &str) -> Result<String, String> {
   let abort = AbortSource::new();
   let token = abort.token();
   match session
@@ -322,7 +322,10 @@ fn index_partition_like_reindex_and_matview_enforce_ownership() -> TestResult {
   }))
 }
 
-async fn query_rows(session: &mut MockSession, sql: &str) -> Result<Vec<Vec<String>>, String> {
+pub(super) async fn query_rows(
+  session: &mut MockSession,
+  sql: &str,
+) -> Result<Vec<Vec<String>>, String> {
   let abort = AbortSource::new();
   let token = abort.token();
   let out_li = session

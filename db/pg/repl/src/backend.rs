@@ -301,6 +301,24 @@ pub fn fresh_owner_id_from<T: AsRef<[u8]>, E>(
 /// Number of attempts to clear an external GC safe point after CAS slot deletion.
 const SAFE_POINT_DELETE_ATTEMPTS: usize = 4;
 
+/// Removes one GC service safe point with bounded retries.
+pub(crate) async fn delete_service_safe_point_with_retry<B: ReplBackend>(
+  backend: &B,
+  service: &str,
+) -> Result<()> {
+  let mut last_err = None;
+  for _ in 0..SAFE_POINT_DELETE_ATTEMPTS {
+    match backend.delete_service_safe_point(service).await {
+      Ok(()) => return Ok(()),
+      Err(err) => last_err = Some(err),
+    }
+  }
+  match last_err {
+    Some(err) => Err(err),
+    None => Ok(()),
+  }
+}
+
 /// Atomically deletes a replication slot and its snapshot row behind a CAS guard,
 /// then clears its GC service safe point with bounded retries.
 pub(crate) async fn delete_slot_with_safe_point<B: ReplBackend>(
@@ -328,17 +346,8 @@ pub(crate) async fn delete_slot_with_safe_point<B: ReplBackend>(
     state.slot_id,
     state.creation_gen,
   );
-  let mut last_err = None;
-  for _ in 0..SAFE_POINT_DELETE_ATTEMPTS {
-    match backend.delete_service_safe_point(&service).await {
-      Ok(()) => return Ok(true),
-      Err(err) => last_err = Some(err),
-    }
-  }
-  match last_err {
-    Some(err) => Err(err),
-    None => Ok(true),
-  }
+  delete_service_safe_point_with_retry(backend, &service).await?;
+  Ok(true)
 }
 
 /// Whether a table descriptor belongs to the configured session scope.
