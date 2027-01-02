@@ -3,18 +3,20 @@
 use std::borrow::Cow;
 
 use anydb_base::{DatabaseId, SQLSTATE_UNDEFINED_SCHEMA, SchemaId};
+use anydb_partition::PartitionStrategy as Tier2PartitionStrategy;
 use anydb_pg_parser::Node;
 use anydb_pg_plpgsql::ParamMode;
 use anydb_pg_sysview::{
   ANYDB_SCHEMA, ANYDB_SCHEMA_ID, CRON_SCHEMA, CRON_SCHEMA_ID, DefaultAclMeta, INFORMATION_SCHEMA,
-  INFORMATION_SCHEMA_ID, PG_CATALOG, PG_CATALOG_SCHEMA_ID,
+  INFORMATION_SCHEMA_ID, PG_CATALOG, PG_CATALOG_SCHEMA_ID, SharedSnapshotParts,
+  deparse::PartitionStrategy,
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 
 use super::*;
 use crate::{
-  engine::{EngineCtx, ObjAclKind, PgRoleRecord, SysViewSnapKey},
+  engine::{EngineCtx, ObjAclKind, PgRoleRecord},
   tier2::{execute_grantee_li, pl_ret_oid_cached},
 };
 
@@ -59,7 +61,7 @@ impl SchemaOidMap {
       oid_by_name.insert(String::from(name), oid);
       oid_by_lower.insert(String::from(name), oid);
     }
-    for schema in &catalog.schema_li {
+    for schema in catalog.schema_li.iter() {
       let oid = schema_pg_oid(schema.schema_id);
       oid_by_name
         .entry(schema.name.as_str().to_owned())
@@ -173,6 +175,7 @@ fn resolve_pl_param_pg_oid(catalog: &EmbedCatalog, raw: &str) -> Option<u32> {
     })
 }
 
+/// Assembles a [`SnapshotSource`] from `catalog` and `engine`.
 pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   engine: &EngineCtx<B, P>,
   auth: &SessionIdentity,
@@ -185,12 +188,14 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
   let schema_oids = SchemaOidMap::build(catalog);
   let source = SnapshotSource::from_shared(
     org_id,
-    Rc::clone(&catalog.db_li),
-    Rc::clone(&catalog.schema_li),
-    Rc::clone(&catalog.table_li),
-    Rc::clone(&catalog.view_li),
-    Rc::clone(&catalog.sequence_li),
-    Rc::clone(&catalog.enum_li),
+    SharedSnapshotParts {
+      db_li: Rc::clone(&catalog.db_li),
+      schema_li: Rc::clone(&catalog.schema_li),
+      table_li: Rc::clone(&catalog.table_li),
+      view_li: Rc::clone(&catalog.view_li),
+      sequence_li: Rc::clone(&catalog.sequence_li),
+      enum_li: Rc::clone(&catalog.enum_li),
+    },
   )
   .with_catalog_epoch(engine.db_epoch(org_id, db_id));
   let role_member_li: Vec<(String, String)> = catalog
@@ -279,16 +284,16 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
     (ext_meta_li, avail_meta_li, ext_func_li, installed_li)
   };
   let mut used_routine_oids: HashSet<u32> = HashSet::default();
-  for table in &catalog.table_li {
+  for table in catalog.table_li.iter() {
     used_routine_oids.insert(table.meta.pg_oid);
     for index in &table.meta.index_li {
       used_routine_oids.insert(index.pg_oid);
     }
   }
-  for view in &catalog.view_li {
+  for view in catalog.view_li.iter() {
     used_routine_oids.insert(view.view_id);
   }
-  for seq in &catalog.sequence_li {
+  for seq in catalog.sequence_li.iter() {
     used_routine_oids.insert(seq.pg_oid.get());
   }
   for ext in &ext_meta_li {
@@ -561,6 +566,23 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
   let mut inherit_li: Vec<(u32, u32, i32, bool)> = Vec::new();
   let mut table_oid_by_id: Option<HashMap<u64, u32>> = None;
   for table in catalog.table_li.iter() {
+    if let Some(snap) =
+      engine
+        .tier2
+        .part_snapshot_for_table(org_id, db_id, table.meta.table_id.get())
+    {
+      let strategy = match snap.strategy {
+        Tier2PartitionStrategy::Range => PartitionStrategy::Range,
+        Tier2PartitionStrategy::List => PartitionStrategy::List,
+        Tier2PartitionStrategy::Hash { .. } => PartitionStrategy::Hash,
+      };
+      let key_col_li = snap
+        .key_col_li
+        .iter()
+        .filter_map(|&cid| table.meta.column(cid).map(|c| c.name.to_string()))
+        .collect();
+      source.push_partition_key(db_id, table.meta.pg_oid, strategy, key_col_li);
+    }
     let children = engine
       .tier2
       .partition_child_li(org_id, db_id, table.meta.table_id);
@@ -587,7 +609,7 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
   }
   {
     let acl = engine.catalog.acl.borrow();
-    for table in &catalog.table_li {
+    for table in catalog.table_li.iter() {
       if !table.fk_li.is_empty()
         && let Some(embed) = dir.table_by_id(org_id, db_id, table.meta.table_id)
       {
@@ -623,7 +645,7 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
         }
       }
     }
-    for db in &catalog.db_li {
+    for db in catalog.db_li.iter() {
       for grant in acl.obj_acl_grant_li(org_id, db.db_id, ObjAclKind::Database, db.db_id.get()) {
         source.push_obj_acl_grant(
           db.db_id,
@@ -698,43 +720,4 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlane
       .with_available_extension_li(avail_meta_li)
       .with_routine_li(routine_li),
   )
-}
-
-/// Returns an epoch-cached shared [`SnapshotSource`] for `catalog`, rebuilding
-/// only when one of the governing catalog, ACL, routine, partition, or plugin epochs changed.
-pub(super) fn cached_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
-  engine: &EngineCtx<B, P>,
-  auth: &SessionIdentity,
-  catalog: &EmbedCatalog,
-) -> PgResult<Rc<SnapshotSource>> {
-  if !catalog.is_shared {
-    return Ok(Rc::new(build_snapshot_source(engine, auth, catalog)?));
-  }
-  let org_id = OrgId::new(auth.tenant_id.get());
-  let db_id = DatabaseId::new(auth.db_id.get());
-  let role_id = RoleId::new(auth.principal_id.get());
-  let (routine_epoch, part_epoch) = engine.tier2.sysview_epoch();
-  let key = SysViewSnapKey {
-    org_id,
-    db_id,
-    role_id,
-    catalog_epoch: engine.db_epoch(org_id, db_id),
-    acl_epoch: engine.catalog.acl.borrow().epoch(),
-    routine_epoch,
-    part_epoch,
-    plugin_epoch: engine.plugin.host.epoch(),
-  };
-  if let Some(cached) = engine.catalog.sysview_snap_cache.get(&key) {
-    return Ok(cached);
-  }
-  let built = Rc::new(build_snapshot_source(engine, auth, catalog)?);
-  if let Err(err) =
-    engine
-      .catalog
-      .sysview_snap_cache
-      .insert(key, Rc::clone(&built), catalog.approx_bytes())
-  {
-    log::debug!("sysview snapshot cache insert skipped: {err:?}");
-  }
-  Ok(built)
 }

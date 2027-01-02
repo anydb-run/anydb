@@ -11,7 +11,7 @@ use super::{
   context::node_list_part_li,
   parse_util::node_list_name,
   prelude::*,
-  routine::{parse_drop_func_sig, persist_routine_obj, schema_id_for_name},
+  routine::{PersistRoutineReq, parse_drop_func_sig, persist_routine_obj, schema_id_for_name},
 };
 use crate::{
   engine::{ObjAclKind, ObjOwnerPayload, OrgId, RoleId},
@@ -445,10 +445,12 @@ async fn exec_routine_owner<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
   persist_routine_obj(
     engine,
     auth,
-    &schema_name,
-    &sig_text,
-    &src,
-    new_owner,
+    PersistRoutineReq {
+      schema_name: &schema_name,
+      sig_text: &sig_text,
+      src: &src,
+      owner_role_id: new_owner,
+    },
     budget,
   )
   .await

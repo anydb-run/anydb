@@ -20,7 +20,7 @@ use super::{
   },
   database_role::{
     exec_alter_database, exec_alter_role, exec_create_database, exec_create_role,
-    exec_drop_database, exec_drop_role, require_superuser, require_tenant_admin,
+    exec_drop_database, exec_drop_role, require_superuser,
   },
   default_acl::{exec_alter_default_priv, validate_operator_class},
   drop::exec_drop,
@@ -218,21 +218,7 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static, P: TenantPlaneSpi
           Some(String::from("CREATE ORG"))
         }
         CreateObject::Database(def) => {
-          require_tenant_admin(engine, auth, "create database", budget).await?;
-          if !auth.is_superuser {
-            let org_id = OrgId::new(auth.tenant_id.get());
-            let role_id = RoleId::new(auth.principal_id.get());
-            let creator = engine
-              .get_role(org_id, role_id, budget)
-              .await
-              .map_err(store_diag)?;
-            if !creator.is_some_and(|role| role.can_create_db) {
-              return Err(pg_error(
-                SQLSTATE_INSUFFICIENT_PRIVILEGE,
-                "permission denied to create database",
-              ));
-            }
-          }
+          super::database_role::require_create_database(engine, auth, budget).await?;
           Box::pin(exec_create_database(engine, auth, arena, def, budget)).await?;
           Some(String::from("CREATE DATABASE"))
         }

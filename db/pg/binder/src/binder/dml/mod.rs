@@ -5,7 +5,7 @@ use core::ops::Range;
 use anydb_base::{ColId, PrivFlag};
 use anydb_catalog::ColumnMeta;
 use anydb_expr::{CastContext, ExprId, ExprNode};
-use anydb_pg_parser::{Assign, AstArena, Expr, ExprAstId, IndexElem, Node, NodeList};
+use anydb_pg_parser::{Assign, AstArena, Expr, ExprAstId, IndexElem, NodeList};
 use anydb_plan::{
   Error, Result,
   catalog::{CatalogView, TableSnapshot},

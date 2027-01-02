@@ -584,7 +584,8 @@ fn eval_pub_tables_srf<S: MetaSource>(
 
   let scope_li = ctx.scope_li(source);
   let mut row_li = Vec::new();
-  for &scope in &scope_li {
+  for &(org, db) in &scope_li {
+    let scope = Scope { org, db };
     for publication in source.publication_li(scope.org, scope.db) {
       if !pub_names
         .iter()
@@ -632,10 +633,11 @@ fn eval_pub_tables_srf<S: MetaSource>(
 
 fn collect_pub_names(datum: &OwnedDatum, out: &mut Vec<String>) -> Result<()> {
   match datum {
-    OwnedDatum::Text(name) => out.push(name.clone()),
+    OwnedDatum::Text(name) => out.push(name.as_str().to_owned()),
     OwnedDatum::Array(array) => {
-      for idx in 0..array.len() {
-        if let Some(elem) = array.get_owned(idx)
+      let view = array.as_ref();
+      for idx in 0..view.len() {
+        if let Some(elem) = view.get_owned(idx)
           && let Some(name) = datum::as_text(&elem)
         {
           out.push(String::from(name));

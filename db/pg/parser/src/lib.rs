@@ -22,8 +22,8 @@ pub use ast::{
     AlterAction, AlterActionDetail, AlterActionKind, AlterDefaultPrivileges, AlterExtensionAction,
     AlterExtensionDef, AlterObject, AlterOrg, AlterPublication, AlterStmt, AlterSubscription,
     AlterTable, AlterTrigger, AlterTriggerAction, DefaultPrivilegeObject, DropBehavior, DropKind,
-    DropStmt, EnumAnchor, OrgAction, PublicationAction, ReassignOwnedStmt, RlsToggle,
-    SubscriptionAction, TriggerEnable, TriggerTarget,
+    DropStmt, EnumAnchor, OrgAction, PublicationAction, ReassignOwnedStmt, ReplicaIdentityMode,
+    RlsToggle, SubscriptionAction, TriggerEnable, TriggerTarget,
   },
   ddl::{
     ColumnDef, Constraint, CreateExtensionDef, CreateObject, CreateStmt, DatabaseDef, DatabaseOpts,

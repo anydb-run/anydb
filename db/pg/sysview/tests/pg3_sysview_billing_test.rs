@@ -535,7 +535,7 @@ fn pg3_01_auth_members_1000_roles_5000_edges_and_point_lookup() {
 
   // Spot-check point lookup by allocated edge OID matches streamed edge.
   let sample_oid = u32::try_from(datum_i64(&streamed[777][oid_col])).expect("sample oid");
-  let mut edge_point =
+  let edge_point =
     VirtualSysTableScan::new(spec, &source, &ctx, Lookup::by_oid(sample_oid)).collect();
   assert_eq!(edge_point.len(), 1);
   assert_eq!(

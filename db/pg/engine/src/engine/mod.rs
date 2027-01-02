@@ -11,6 +11,7 @@ pub(crate) mod core_state;
 #[cfg(feature = "cron")]
 pub(crate) mod cron;
 mod database;
+pub(crate) use database::CreateDbOptions;
 mod directory;
 mod directory_db;
 pub(crate) mod dns;
@@ -66,9 +67,8 @@ use anydb_base::{
 pub(crate) use anydb_base::{OrgId, RoleId};
 use anydb_catalog::{
   AdvisoryLockManager, CancelReason, Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta,
-  DatabaseMeta, EnumTypeMeta, Error as CatalogError, FIRST_USER_OID, IndexMeta, MeshLockWake,
-  MetaKind, OrgPolicy, RenameDatabaseReq, ReplicaIdentity, SchemaFence, SchemaValidator,
-  TableExtList, TableMeta,
+  DatabaseMeta, EnumTypeMeta, Error as CatalogError, IndexMeta, MeshLockWake, MetaKind, OrgPolicy,
+  RenameDatabaseReq, ReplicaIdentity, SchemaFence, SchemaValidator, TableExtList, TableMeta,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask, SafePointSet};
 use anydb_exec::{AutoIdCache, parallel::ParallelClient};

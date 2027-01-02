@@ -448,6 +448,7 @@ impl<C: CatalogView> Binder<'_, C> {
         record_key: 0,
       });
     }
+    let named_out_cols = ext_def.as_ref().is_some_and(|d| !d.out_col_li.is_empty());
     let col_len = u32::try_from(col_li.len()).unwrap_or(u32::MAX);
     let plan = self.make_node(PlanNode::TableFunc(Box::new(TableFuncNode {
       func,
@@ -467,6 +468,7 @@ impl<C: CatalogView> Binder<'_, C> {
         col_len,
         table_id: None,
       }],
+      named_out_cols,
       lateral: false,
       uses_outer: false,
     })
@@ -611,6 +613,7 @@ impl<C: CatalogView> Binder<'_, C> {
         col_len,
         table_id: None,
       }],
+      named_out_cols: false,
       lateral: false,
       uses_outer: false,
     })
@@ -681,6 +684,7 @@ impl<C: CatalogView> Binder<'_, C> {
         col_len,
         table_id: None,
       }],
+      named_out_cols: false,
       lateral: false,
       uses_outer: false,
     })

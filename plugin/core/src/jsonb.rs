@@ -8,7 +8,7 @@ use anydb_base::{
   write_timestamp,
 };
 use anydb_spi_plugin::{PluginErr, PluginResult};
-use anydb_spi_type::{Datum, InetAddr, JsonbRef, OwnedJsonb};
+use anydb_spi_type::{Datum, InetAddr, JsonbRef, OwnedJsonb, SqlType};
 pub use jsonb_doc::is_json_number;
 use jsonb_doc::{JsonbDoc, JsonbError, JsonbRef as CoreRef, JsonbTag};
 

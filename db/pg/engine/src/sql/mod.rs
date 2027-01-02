@@ -23,7 +23,7 @@ pub(crate) mod exec_bridge;
 pub use exec_bridge::static_cron_run_bounds;
 pub(crate) use exec_bridge::{COMPUTE_OFFLOAD_SLOT_CNT, ComputeSlots};
 mod portal_stream;
-mod repl_pub;
+pub(crate) mod repl_pub;
 pub(crate) use tier2::SessionStmtTriggerReq;
 pub(crate) mod usage_snapshot;
 pub(crate) mod util;

@@ -2,7 +2,7 @@
 
 use anydb_spi_rel::{RelResult, ShardKey};
 use anydb_store::KvRelTable;
-use ihash::{HashSetExt, hash32};
+use ihash::hash32;
 
 use super::*;
 

@@ -4,6 +4,7 @@ use anydb_spi_tenant::TenantPlaneSpi;
 use hio_exec::cold_pin;
 
 use super::*;
+use crate::sql::util::effective_search_path;
 
 impl<B: KvStore + Clone + 'static> Tier2State<B> {
   /// Fires one statement-trigger phase once against `host`.
@@ -637,17 +638,19 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     let resolved_key_li = if parsed.all {
       Vec::new()
     } else {
-      let search_li = crate::sql::util::effective_search_path(Some(&*host.guc.borrow()));
+      let search_li = effective_search_path(Some(&*host.guc.borrow()));
       let user_name = host.auth.borrow().principal_name.clone();
       let trigger_map = self.trigger_map.borrow();
       AfterTriggerState::resolve_constraint_scope_li(
         engine,
         &trigger_map,
-        (org_id, db_id),
-        &search_li,
-        &user_name,
-        &parsed.name_li,
-        parsed.deferred,
+        ResolveConstraintScopeReq {
+          scope: (org_id, db_id),
+          search_li: &search_li,
+          user_name: &user_name,
+          raw_name_li: &parsed.name_li,
+          deferred: parsed.deferred,
+        },
       )?
     };
     after_trigger

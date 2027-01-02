@@ -12,8 +12,9 @@ use anydb_spi_tenant::{CAP_TENANT_ADMIN, CapMask, SessionIdentity, TenantPlaneSp
 use hio_sync::AbortToken;
 
 use super::{
-  host::{EngineClusterRuntime, build_plugin_reg_for_query, plan_needs_sys_host},
-  host_snap::cached_snapshot_source,
+  host::{
+    EngineClusterRuntime, build_plugin_reg_for_query, cached_snapshot_source, plan_needs_sys_host,
+  },
   prelude::*,
   row::build_usage_snapshot,
   *,

@@ -2,10 +2,9 @@
 
 use std::{cell::RefCell, mem, rc::Rc};
 
-use anydb_base::{DatabaseId, LeaseOwnerId, LockStrength, LockWait, OrgId, TableId, now_instant};
+use anydb_base::{LeaseOwnerId, LockStrength, LockWait};
 use anydb_catalog::{
-  Catalog, Error as CatalogError, SchemaFence, TableLockHolderId, TableLockScope,
-  table_lock_holder_key,
+  Catalog, Error as CatalogError, TableLockHolderId, TableLockScope, table_lock_holder_key,
 };
 use anydb_pg_parser::TableLockMode;
 use anydb_pg_proto::pg_error;

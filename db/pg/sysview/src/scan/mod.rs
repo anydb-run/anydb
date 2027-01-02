@@ -35,8 +35,8 @@ use crate::{
   },
   relation::{
     ANYDB_SCHEMA, ANYDB_SCHEMA_ID, BillingKind, CRON_SCHEMA, CRON_SCHEMA_ID, CatalogKind, DictKind,
-    FIRST_NORMAL_OBJECT_ID, INFORMATION_SCHEMA, InfoKind, PG_CATALOG, RELATION_LI, RelKind,
-    RelSource, RelationSpec, relation_by_oid, relation_in,
+    INFORMATION_SCHEMA, InfoKind, PG_CATALOG, RELATION_LI, RelKind, RelSource, RelationSpec,
+    relation_by_oid, relation_in,
   },
   source::{
     ActivityMeta, DefaultAclMeta, ExtensionMeta, MetaSource, OBJ_ACL_DB, OBJ_ACL_SCHEMA,
@@ -392,7 +392,7 @@ pub(crate) struct AuthMemberCursor {
   pub(crate) org_li: Vec<OrgId>,
   pub(crate) org_index: usize,
   pub(crate) index: usize,
-  pub(crate) oid_map: HashMap<(u32, u32), u32>,
+  pub(crate) oid_map: Vec<u32>,
 }
 
 /// Role views stream one org at a time. Only pg_group indexes direct members.
@@ -713,7 +713,7 @@ mod cluster;
 mod column_row;
 mod composite_row;
 mod dict_state;
-mod info_row;
+pub(crate) mod info_row;
 mod info_stream;
 mod info_stream_extra;
 mod oid_state;

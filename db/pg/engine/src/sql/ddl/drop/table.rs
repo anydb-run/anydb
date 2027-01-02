@@ -7,12 +7,13 @@ use super::{
   super::{
     alter_table::fk_targets_index,
     context::resolve_object_schema,
+    database_role::require_table_owner,
     prelude::*,
-    storage::{check_partition_tree_owner, drop_partition_tree_in},
+    storage::{DropPartitionTreeReq, check_partition_tree_owner, drop_partition_tree_in},
   },
   DropLiReq,
 };
-use crate::engine::OrgId;
+use crate::engine::{IndexUsageSyncReq, OrgId};
 
 pub(super) async fn drop_table_li<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
   req: DropLiReq<'_, B, P>,
@@ -76,12 +77,14 @@ pub(super) async fn drop_table_li<B: KvStore + Clone + 'static, P: TenantPlaneSp
     drop_partition_tree_in(
       engine,
       auth,
-      schema_id,
-      &table_name,
-      table_id,
-      old_phys_table_id,
-      &descendant_li,
-      true,
+      DropPartitionTreeReq {
+        schema_id,
+        table_name: &table_name,
+        table_id,
+        old_phys_table_id,
+        descendant_li: &descendant_li,
+        drop_stats: true,
+      },
       budget,
     )
     .await?;

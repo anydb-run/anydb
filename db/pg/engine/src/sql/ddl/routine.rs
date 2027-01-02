@@ -14,7 +14,7 @@ use super::{
 use crate::plugin_txn::revert_plugin_undo;
 use crate::{
   engine::{OrgId, RoleId},
-  tier2::{drop_acl, ensure_default_acl, require_routine_owner},
+  tier2::{canonical_custom_type_name, drop_acl, ensure_default_acl, require_routine_owner},
 };
 
 mod resolve;
@@ -96,7 +96,7 @@ fn resolve_routine_arg_type<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 's
   let part_li = node_list_part_li(arena, tn.name);
   let ref_li: Vec<&str> = part_li.iter().map(String::as_str).collect();
   if enum_oid_of(engine, auth, &ref_li, search_li).is_some() {
-    let custom = crate::tier2::canonical_custom_type_name(arena, tn);
+    let custom = canonical_custom_type_name(arena, tn);
     return Ok((
       if tn.array_dim > 0 {
         (SqlType::AnyArray, Some(SqlType::Text))
@@ -139,6 +139,14 @@ pub(crate) async fn require_routine_replace_owner<
   require_routine_owner(engine, auth, sig_text, owner_role_id, budget).await
 }
 
+/// Parameters for [`persist_routine_obj`].
+pub(crate) struct PersistRoutineReq<'a> {
+  pub(crate) schema_name: &'a str,
+  pub(crate) sig_text: &'a str,
+  pub(crate) src: &'a str,
+  pub(crate) owner_role_id: RoleId,
+}
+
 /// Persists one routine row and records its in-memory identity.
 /// The caller decides `owner_role_id`; the catalog row is written first.
 pub(crate) async fn persist_routine_obj<
@@ -147,12 +155,15 @@ pub(crate) async fn persist_routine_obj<
 >(
   engine: &EngineCtx<B, P>,
   auth: &SessionIdentity,
-  schema_name: &str,
-  sig_text: &str,
-  src: &str,
-  owner_role_id: RoleId,
+  req: PersistRoutineReq<'_>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
+  let PersistRoutineReq {
+    schema_name,
+    sig_text,
+    src,
+    owner_role_id,
+  } = req;
   let schema_id = schema_id_for_name(engine, auth, schema_name)?;
   let existing = engine.tier2.routine_meta_of(
     OrgId::new(auth.tenant_id.get()),
@@ -595,10 +606,12 @@ pub(super) async fn exec_create_function<
   persist_routine_obj(
     engine,
     auth,
-    &routine.schema,
-    &sig_text,
-    &src,
-    owner_role_id,
+    PersistRoutineReq {
+      schema_name: &routine.schema,
+      sig_text: &sig_text,
+      src: &src,
+      owner_role_id,
+    },
     budget,
   )
   .await?;

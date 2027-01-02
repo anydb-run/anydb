@@ -177,16 +177,16 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> EmbedReplBackend<
     let Some(oid_set) = state.cached_oid_set() else {
       return true;
     };
-    if parse_event_key(&event.key).is_some() {
-      let oid = state.pg_oid_for_event(&event.key).or_else(|| {
-        self
-          .dir
-          .as_ref()
-          .and_then(|dir| event_pg_oid(&dir.borrow(), self.org(), self.database(), &event.key))
-      });
-      return oid.is_some_and(|oid| oid_set.contains(&oid));
-    }
-    true
+    let Some(_) = parse_event_key(&event.key) else {
+      return false;
+    };
+    let oid = state.pg_oid_for_event(&event.key).or_else(|| {
+      self
+        .dir
+        .as_ref()
+        .and_then(|dir| event_pg_oid(&dir.borrow(), self.org(), self.database(), &event.key))
+    });
+    oid.is_some_and(|oid| oid_set.contains(&oid))
   }
 
   /// Whether one logical table OID belongs to the bound publication at the

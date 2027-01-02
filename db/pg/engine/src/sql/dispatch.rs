@@ -190,13 +190,17 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         .finish_statement_locks(TimeoutBudget::empty(), Err(diag))
         .await;
     }
-    if self.txn.state == TransactionStatus::Idle
-      && !matches!(parsed.stmt(stmt_id), Stmt::Copy(_))
-      && let Err(diag) = pinned(|| self.guard_statement_table_locks_retry(budget, abort)).await
-    {
-      return self
-        .finish_statement_locks(TimeoutBudget::empty(), Err(diag))
-        .await;
+    if !matches!(parsed.stmt(stmt_id), Stmt::Copy(_) | Stmt::Transaction(_)) {
+      let guard_res = if self.txn.state == TransactionStatus::Idle {
+        pinned(|| self.guard_statement_table_locks_retry(budget, abort)).await
+      } else {
+        pinned(|| self.guard_statement_table_locks(budget)).await
+      };
+      if let Err(diag) = guard_res {
+        return self
+          .finish_statement_locks(TimeoutBudget::empty(), Err(diag))
+          .await;
+      }
     }
     let outcome = pinned(|| self.exec_locked_statement(Some((parsed, stmt_id)), req)).await;
     self.finish_statement_locks(budget, outcome).await

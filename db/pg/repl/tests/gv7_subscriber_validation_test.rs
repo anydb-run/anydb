@@ -25,36 +25,40 @@ impl InboundSink for NoopSink {
     Ok(())
   }
 
-  async fn prepare(&mut self, _gid: &str, _prepare_lsn: u64, _end_lsn: u64) -> Result<()> {
+  async fn relation(&mut self, _rel: &InboundRelation) -> Result<()> {
     Ok(())
   }
 
-  async fn commit_prepared(&mut self, _gid: &str) -> Result<()> {
-    Ok(())
-  }
-
-  async fn rollback_prepared(&mut self, _gid: &str) -> Result<()> {
-    Ok(())
-  }
-
-  async fn insert(&mut self, _rel: &InboundRelation, _row: &[OwnedDatum]) -> Result<()> {
+  async fn insert(&mut self, _rel: &InboundRelation, _row: &InboundRow) -> Result<()> {
     Ok(())
   }
 
   async fn update(
     &mut self,
     _rel: &InboundRelation,
-    _old: Option<&[OwnedDatum]>,
-    _new: &[OwnedDatum],
+    _old: Option<&InboundRow>,
+    _new: &InboundRow,
   ) -> Result<()> {
     Ok(())
   }
 
-  async fn delete(&mut self, _rel: &InboundRelation, _key: &[OwnedDatum]) -> Result<()> {
+  async fn delete(&mut self, _rel: &InboundRelation, _key: &InboundRow) -> Result<()> {
     Ok(())
   }
 
   async fn truncate(&mut self, _rel_id_li: &[u32], _opt: u8) -> Result<()> {
+    Ok(())
+  }
+
+  async fn read_row(
+    &mut self,
+    _rel: &InboundRelation,
+    _key: &InboundRow,
+  ) -> Result<Option<InboundRow>> {
+    Ok(None)
+  }
+
+  async fn set_session_replication_role(&mut self, _replica: bool) -> Result<()> {
     Ok(())
   }
 }

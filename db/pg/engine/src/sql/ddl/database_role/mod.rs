@@ -29,7 +29,10 @@ use super::{
   prelude::*,
   role_sql::{parse_role_def_opt, timeout_opts_from_db_opts},
 };
-use crate::{Error as EmbedError, engine::normalize_db_name};
+use crate::{
+  Error as EmbedError,
+  engine::{CreateDbOptions, normalize_db_name},
+};
 
 const ROLE_PASSWORD_ITER: u32 = 4_096;
 
@@ -45,6 +48,40 @@ pub(super) fn require_superuser(auth: &SessionIdentity, action: &str) -> PgResul
   }
 }
 
+/// Returns whether `auth` holds `CAP_TENANT_ADMIN` directly or via an inherited role grant.
+pub(super) async fn caller_has_tenant_admin<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  engine: &EngineCtx<B, P>,
+  auth: &SessionIdentity,
+  budget: TimeoutBudget,
+) -> PgResult<bool> {
+  if auth.is_superuser || auth.is_system {
+    return Ok(true);
+  }
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let role_id = RoleId::new(auth.principal_id.get());
+  if let Some(role) = engine
+    .get_role(org_id, role_id, budget)
+    .await
+    .map_err(engine_diag)?
+    && role.cap_mask.contains(CapMask::from_raw(CAP_TENANT_ADMIN))
+  {
+    return Ok(true);
+  }
+  let role_li = super::acl_check::caller_effective_role_id_li(engine, auth, budget).await?;
+  let snapshot = engine
+    .org_snapshot(org_id, budget)
+    .await
+    .map_err(engine_diag)?;
+  Ok(role_li.into_iter().any(|rid| {
+    snapshot
+      .pg_role_of(rid)
+      .is_some_and(|role| role.cap_mask.contains(CapMask::from_raw(CAP_TENANT_ADMIN)))
+  }))
+}
+
 /// Allows superusers and roles holding `CAP_TENANT_ADMIN`.
 pub(super) async fn require_tenant_admin<
   B: KvStore + Clone + 'static,
@@ -55,23 +92,42 @@ pub(super) async fn require_tenant_admin<
   action: &str,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  if auth.is_superuser || auth.is_system {
-    return Ok(());
-  }
-  let org_id = OrgId::new(auth.tenant_id.get());
-  let role_id = RoleId::new(auth.principal_id.get());
-  if let Some(role) = engine
-    .get_role(org_id, role_id, budget)
-    .await
-    .map_err(engine_diag)?
-    && role.cap_mask.contains(CapMask::from_raw(CAP_TENANT_ADMIN))
-  {
+  if caller_has_tenant_admin(engine, auth, budget).await? {
     return Ok(());
   }
   Err(pg_error(
     SQLSTATE_INSUFFICIENT_PRIVILEGE,
     format!("permission denied to {action}"),
   ))
+}
+
+/// Authorizes `CREATE DATABASE` for superusers or tenant admins with `CREATEDB`.
+pub(super) async fn require_create_database<
+  B: KvStore + Clone + 'static,
+  P: TenantPlaneSpi + 'static,
+>(
+  engine: &EngineCtx<B, P>,
+  auth: &SessionIdentity,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  if auth.is_superuser || auth.is_system {
+    return Ok(());
+  }
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let role_id = RoleId::new(auth.principal_id.get());
+  let creator = engine
+    .get_role(org_id, role_id, budget)
+    .await
+    .map_err(store_diag)?;
+  if !creator.is_some_and(|role| role.can_create_db)
+    || !caller_has_tenant_admin(engine, auth, budget).await?
+  {
+    return Err(pg_error(
+      SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      "permission denied to create database",
+    ));
+  }
+  Ok(())
 }
 
 /// Rejects a policy or row-security change by a role that does not own `table`.
@@ -174,12 +230,14 @@ pub(super) async fn exec_create_database<
   }
 
   let owner_user_id = Some(UserId::new(owner_role_id.get()));
-  let allow_connections = def.opts.allow_connections.unwrap_or(true);
-  let created = pinned(|| {
-    engine.create_database_with_connections(org_id, &name, owner_role_id, allow_connections, budget)
-  })
-  .await
-  .map_err(|err| map_database_err(err, &name))?;
+  let opts = CreateDbOptions {
+    allow_connections: def.opts.allow_connections.unwrap_or(true),
+    is_template: def.opts.is_template.unwrap_or(false),
+  };
+  let created =
+    pinned(|| engine.create_database_with_options(org_id, &name, owner_role_id, opts, budget))
+      .await
+      .map_err(|err| map_database_err(err, &name))?;
   if let Some(src_db_id) = template_db_id
     && let Err(err) = Box::pin(clone_database_from_template(
       engine,
@@ -230,7 +288,7 @@ pub(super) async fn exec_alter_database<
     ));
   };
   if let Some(raw_target) = def.opts.rename_to.as_deref() {
-    let target = normalize_db_name(&raw_target);
+    let target = normalize_db_name(raw_target);
     if db_id == DatabaseId::new(auth.db_id.get()) {
       return Err(pg_error(
         SQLSTATE_OBJECT_IN_USE,
@@ -414,6 +472,14 @@ pub(super) async fn exec_alter_role<B: KvStore + Clone + 'static, P: TenantPlane
     } else {
       CapMask::EMPTY
     };
+    if !superuser {
+      if opts.can_create_db.is_none() {
+        role.can_create_db = false;
+      }
+      if opts.can_create_role.is_none() {
+        role.can_create_role = false;
+      }
+    }
   }
   apply_timeout_set(&opts.timeout_li, &mut role.timeout_ceiling);
   engine

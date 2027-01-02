@@ -18,7 +18,7 @@ use super::{
   prelude::*,
   routine::{expr_unquoted_text, schema_id_for_name},
 };
-use crate::plugin_txn::revert_plugin_undo_mem;
+use crate::{engine::PRIV_DB_CREATE, plugin_txn::revert_plugin_undo_mem};
 
 /// Installs one built-in extension and commits its catalog row atomically.
 ///
@@ -412,13 +412,19 @@ pub(super) async fn exec_create_extension<
     .map(|list| node_list_name(arena, list))
     .transpose()?;
   let version = expr_unquoted_text(arena, def.version, sql);
-  if let Some(schema_name) = &schema {
-    let _ = schema_id_for_name(engine, auth, schema_name)?;
+  let is_sys_schema = |name: &str| {
+    super::context::SYSTEM_SCHEMA_NAME_LI
+      .iter()
+      .any(|sys| sys.eq_ignore_ascii_case(name))
+  };
+  if let Some(schema_name) = &schema
+    && !is_sys_schema(schema_name)
+  {
+    schema_id_for_name(engine, auth, schema_name)?;
   }
 
   let has_builtin = engine.plugin.reg.borrow().has_builtin(&name);
-  super::acl_check::require_db_privilege(engine, auth, crate::engine::PRIV_DB_CREATE, budget)
-    .await?;
+  super::acl_check::require_db_privilege(engine, auth, PRIV_DB_CREATE, budget).await?;
   let auth_schema = if let Some(schema_name) = &schema {
     schema_name.clone()
   } else if has_builtin {
@@ -432,8 +438,10 @@ pub(super) async fn exec_create_extension<
   } else {
     String::from("public")
   };
-  let auth_schema_id = schema_id_for_name(engine, auth, &auth_schema)?;
-  super::acl_object::require_schema_create_acl(engine, auth, auth_schema_id, budget).await?;
+  if !is_sys_schema(&auth_schema) {
+    let auth_schema_id = schema_id_for_name(engine, auth, &auth_schema)?;
+    super::acl_object::require_schema_create_acl(engine, auth, auth_schema_id, budget).await?;
+  }
   super::database_role::require_superuser(auth, "create extension")?;
   if has_builtin {
     if extension_present_in_db(engine, auth, txn.as_ref(), &name, budget).await? {

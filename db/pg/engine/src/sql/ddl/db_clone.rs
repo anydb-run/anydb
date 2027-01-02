@@ -242,6 +242,8 @@ async fn clone_sequence_li<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'st
       entry
         .current_val
         .saturating_add(entry.meta.increment.saturating_sub(1))
+    } else if entry.binds_column_auto_id && entry.current_val <= 0 && entry.meta.increment > 0 {
+      0
     } else {
       entry.current_val.saturating_sub(1)
     };

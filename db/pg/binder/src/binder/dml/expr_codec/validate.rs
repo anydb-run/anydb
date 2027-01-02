@@ -1,6 +1,6 @@
 //! Exact structural decoder validation for binary canonical index expressions.
 
-use core::str::from_utf8;
+use core::{result::Result as CoreResult, str::from_utf8};
 
 use super::{
   MAX_AST_DEPTH, TAG_ARRAY, TAG_AT_TIME_ZONE, TAG_BETWEEN, TAG_BINARY, TAG_CASE, TAG_CAST,
@@ -10,7 +10,7 @@ use super::{
   TAG_SUBSCRIPT, TAG_UNARY,
 };
 
-pub(super) fn read_u8(buf: &[u8], cursor: &mut usize) -> core::result::Result<u8, &'static str> {
+pub(super) fn read_u8(buf: &[u8], cursor: &mut usize) -> CoreResult<u8, &'static str> {
   let byte = *buf
     .get(*cursor)
     .ok_or("truncated canonical index expression byte")?;
@@ -18,7 +18,7 @@ pub(super) fn read_u8(buf: &[u8], cursor: &mut usize) -> core::result::Result<u8
   Ok(byte)
 }
 
-pub(super) fn read_u16(buf: &[u8], cursor: &mut usize) -> core::result::Result<u16, &'static str> {
+pub(super) fn read_u16(buf: &[u8], cursor: &mut usize) -> CoreResult<u16, &'static str> {
   let end = cursor
     .checked_add(2)
     .filter(|&end| end <= buf.len())
@@ -30,7 +30,7 @@ pub(super) fn read_u16(buf: &[u8], cursor: &mut usize) -> core::result::Result<u
   Ok(u16::from_le_bytes(bytes))
 }
 
-pub(super) fn read_u32(buf: &[u8], cursor: &mut usize) -> core::result::Result<u32, &'static str> {
+pub(super) fn read_u32(buf: &[u8], cursor: &mut usize) -> CoreResult<u32, &'static str> {
   let end = cursor
     .checked_add(4)
     .filter(|&end| end <= buf.len())
@@ -45,7 +45,7 @@ pub(super) fn read_u32(buf: &[u8], cursor: &mut usize) -> core::result::Result<u
 pub(super) fn read_bytes<'a>(
   buf: &'a [u8],
   cursor: &mut usize,
-) -> core::result::Result<&'a [u8], &'static str> {
+) -> CoreResult<&'a [u8], &'static str> {
   let len = usize::try_from(read_u32(buf, cursor)?)
     .map_err(|_| "canonical index expression slice length overflow")?;
   let end = cursor
@@ -57,15 +57,12 @@ pub(super) fn read_bytes<'a>(
   Ok(slice)
 }
 
-pub(super) fn read_str<'a>(
-  buf: &'a [u8],
-  cursor: &mut usize,
-) -> core::result::Result<&'a str, &'static str> {
+pub(super) fn read_str<'a>(buf: &'a [u8], cursor: &mut usize) -> CoreResult<&'a str, &'static str> {
   let bytes = read_bytes(buf, cursor)?;
   from_utf8(bytes).map_err(|_| "non-UTF-8 string in canonical index expression")
 }
 
-pub(super) fn validate_expr_bytes(buf: &[u8]) -> core::result::Result<(), &'static str> {
+pub(super) fn validate_expr_bytes(buf: &[u8]) -> CoreResult<(), &'static str> {
   let mut cursor = 0_usize;
   validate_expr_node(buf, &mut cursor, 0)?;
   if cursor != buf.len() {
@@ -74,7 +71,7 @@ pub(super) fn validate_expr_bytes(buf: &[u8]) -> core::result::Result<(), &'stat
   Ok(())
 }
 
-fn validate_ident_chain(buf: &[u8], cursor: &mut usize) -> core::result::Result<(), &'static str> {
+fn validate_ident_chain(buf: &[u8], cursor: &mut usize) -> CoreResult<(), &'static str> {
   let count = read_u32(buf, cursor)?;
   for _ in 0..count {
     let _part = read_str(buf, cursor)?;
@@ -82,11 +79,7 @@ fn validate_ident_chain(buf: &[u8], cursor: &mut usize) -> core::result::Result<
   Ok(())
 }
 
-fn validate_opt_expr(
-  buf: &[u8],
-  cursor: &mut usize,
-  depth: usize,
-) -> core::result::Result<(), &'static str> {
+fn validate_opt_expr(buf: &[u8], cursor: &mut usize, depth: usize) -> CoreResult<(), &'static str> {
   match read_u8(buf, cursor)? {
     0 => Ok(()),
     1 => validate_expr_node(buf, cursor, depth),
@@ -98,7 +91,7 @@ fn validate_node_item(
   buf: &[u8],
   cursor: &mut usize,
   depth: usize,
-) -> core::result::Result<(), &'static str> {
+) -> CoreResult<(), &'static str> {
   if depth > MAX_AST_DEPTH {
     return Err("canonical index expression exceeds maximum depth");
   }
@@ -157,7 +150,7 @@ fn validate_expr_node(
   buf: &[u8],
   cursor: &mut usize,
   depth: usize,
-) -> core::result::Result<(), &'static str> {
+) -> CoreResult<(), &'static str> {
   if depth > MAX_AST_DEPTH {
     return Err("canonical index expression exceeds maximum depth");
   }

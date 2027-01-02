@@ -224,17 +224,18 @@ fn hnsw_key_col(meta: &TableMeta, index: &IndexMeta) -> Result<ColId> {
 }
 
 fn pv_matches_kind(pv: &PartValue, expected: ValueKind) -> bool {
-  match (pv, expected) {
-    (PartValue::Null, _) | (_, ValueKind::Null) => true,
-    (PartValue::Bool(_), ValueKind::Bool)
-    | (PartValue::Int(_), ValueKind::Int)
-    | (PartValue::Uint(_), ValueKind::Uint)
-    | (PartValue::Float(_), ValueKind::Float)
-    | (PartValue::Decimal(_), ValueKind::Decimal)
-    | (PartValue::Text(_), ValueKind::Text)
-    | (PartValue::Bytes(_), ValueKind::Bytes) => true,
-    _ => false,
-  }
+  matches!(
+    (pv, expected),
+    (PartValue::Null, _)
+      | (_, ValueKind::Null)
+      | (PartValue::Bool(_), ValueKind::Bool)
+      | (PartValue::Int(_), ValueKind::Int)
+      | (PartValue::Uint(_), ValueKind::Uint)
+      | (PartValue::Float(_), ValueKind::Float)
+      | (PartValue::Decimal(_), ValueKind::Decimal)
+      | (PartValue::Text(_), ValueKind::Text)
+      | (PartValue::Bytes(_), ValueKind::Bytes)
+  )
 }
 
 fn validate_partition_snapshot(meta: &TableMeta, part: &PartEntrySnapshot) -> Result<()> {
@@ -311,9 +312,6 @@ pub(crate) fn decode_table_ext(meta: &TableMeta, ext_li: &TableExtList) -> Resul
   if fk_li.len() != meta.foreign_key_li.len() {
     return Err(corrupt("foreign-key count mismatch in table extension"));
   }
-  if fk_conindid_li.len() != meta.foreign_key_li.len() {
-    return Err(corrupt("foreign-key index binding count mismatch"));
-  }
   let mut seen_fk_cid = HashSet::with_capacity(fk_conindid_li.len());
   for &(cid, ..) in &fk_conindid_li {
     if !seen_fk_cid.insert(cid) {
@@ -328,6 +326,9 @@ pub(crate) fn decode_table_ext(meta: &TableMeta, ext_li: &TableExtList) -> Resul
     return Err(corrupt(
       "foreign key is missing its referenced index binding",
     ));
+  }
+  if fk_conindid_li.len() != meta.foreign_key_li.len() {
+    return Err(corrupt("foreign-key index binding count mismatch"));
   }
   let mut decoded = DecodedTableExt {
     identity_col: identity_col.map(ColId::new),

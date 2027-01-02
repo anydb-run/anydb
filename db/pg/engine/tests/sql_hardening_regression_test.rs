@@ -672,7 +672,7 @@ fn gv6_75_table_lock_guard_failure_rejects_lost_holder_without_retry() -> TestRe
     run_sql(&mut sess, "ROLLBACK").await?;
 
     metric.reset();
-    let probe_catalog = engine.probe().catalog.clone();
+    let probe_catalog = engine.probe().kv.clone();
     store_fault_check_guard(&mut sess, &probe_catalog, &metric).await?;
 
     instance.shutdown().await?;

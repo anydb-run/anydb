@@ -14,7 +14,10 @@ use super::{
   prelude::*,
   storage::{drop_one_table_in, rebind_ext_after_truncate},
 };
-use crate::engine::{ObjAclKind, OrgId, RoleId};
+use crate::{
+  catalog_store::codec::decode_view_entry,
+  engine::{ObjAclKind, OrgId, RoleId},
+};
 
 mod staging;
 
@@ -69,7 +72,7 @@ pub(super) async fn exec_create_view<B: KvStore + Clone + 'static, P: TenantPlan
     .map_err(store_diag)?;
   let live_entry = live_view
     .as_ref()
-    .map(catalog_store::decode_view_entry)
+    .map(decode_view_entry)
     .transpose()
     .map_err(store_diag)?;
   let is_existing = existing.is_some() || live_entry.is_some();

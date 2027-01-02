@@ -248,6 +248,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
         DEFAULT_DDL_SHARD_CNT,
         self.applied_control_ts(),
       )?
+      .with_backfill_concurrency(1)
       .with_keyspace_slot(KeyspaceSlot::Engine(EngineId::PG))
       .with_meta_usage(self.runtime.meta_usage.clone())
       .with_sys_backend(self.sys_kv_backend())?

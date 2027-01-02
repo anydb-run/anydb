@@ -4,7 +4,10 @@ use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 
 use super::super::{
-  context::PluginDdl, extension::install_builtin_scope, prelude::*, routine::persist_routine_obj,
+  context::PluginDdl,
+  extension::install_builtin_scope,
+  prelude::*,
+  routine::{PersistRoutineReq, persist_routine_obj},
 };
 use crate::tier2::copy_acl;
 
@@ -96,7 +99,18 @@ pub(super) async fn clone_routine_li<B: KvStore + Clone + 'static, P: TenantPlan
     pending.push((schema_name, sig_text, src, owner));
   }
   for (schema_name, sig, src, owner) in pending {
-    persist_routine_obj(engine, dst_auth, &schema_name, &sig, &src, owner, budget).await?;
+    persist_routine_obj(
+      engine,
+      dst_auth,
+      PersistRoutineReq {
+        schema_name: &schema_name,
+        sig_text: &sig,
+        src: &src,
+        owner_role_id: owner,
+      },
+      budget,
+    )
+    .await?;
     copy_acl(engine, org_id, src_db_id, dst_db_id, &sig, budget).await?;
   }
   Ok(())

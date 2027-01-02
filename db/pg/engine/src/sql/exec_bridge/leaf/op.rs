@@ -160,11 +160,8 @@ pub(super) fn precompile_leaf_views<B: KvStore + Clone + 'static, P: TenantPlane
         .insert(PlanId(index as u32), ViewPrecompile::DiagErr(err));
       continue;
     }
-    if let Err(err) =
-      OptimizerPipeline::optimize_logical(&mut sub_plan, dialect_policy::<PgDialect>())
-    {
-      log::debug!("view subplan optimization skipped: {err}");
-    }
+    let _optimized =
+      OptimizerPipeline::optimize_logical(&mut sub_plan, dialect_policy::<PgDialect>());
     for sub_node in PlanIr::as_ref(&sub_plan).node_li {
       match sub_node {
         PlanNode::Scan(scan) => {

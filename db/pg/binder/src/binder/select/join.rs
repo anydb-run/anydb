@@ -285,6 +285,7 @@ impl<C: CatalogView> Binder<'_, C> {
       plan: left.plan,
       col_li,
       relation_li,
+      named_out_cols: false,
       lateral: left.lateral || right.lateral,
       uses_outer: left.uses_outer || right.uses_outer,
     };

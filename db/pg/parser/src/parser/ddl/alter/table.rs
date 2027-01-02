@@ -1,7 +1,10 @@
 //! ALTER TABLE action parsing.
 
 use super::*;
-use crate::error::{Error, ErrorKind};
+use crate::{
+  ReplicaIdentityMode,
+  error::{Error, ErrorKind},
+};
 
 impl<'a> Parser<'a> {
   /// Parses the body of `ALTER TABLE` and index/view/sequence variants.
@@ -237,6 +240,42 @@ impl<'a> Parser<'a> {
         AlterActionDetail::None
       };
       (AlterActionKind::Rename, NodeList::EMPTY, None, detail)
+    } else if self.eat_word(word::REPLICA)? {
+      self.expect_word("identity")?;
+      if self.eat_word("default")? {
+        (
+          AlterActionKind::ReplicaIdentity,
+          NodeList::EMPTY,
+          None,
+          AlterActionDetail::ReplicaIdentity(ReplicaIdentityMode::Default),
+        )
+      } else if self.eat_word("full")? {
+        (
+          AlterActionKind::ReplicaIdentity,
+          NodeList::EMPTY,
+          None,
+          AlterActionDetail::ReplicaIdentity(ReplicaIdentityMode::Full),
+        )
+      } else if self.eat_word("nothing")? {
+        (
+          AlterActionKind::ReplicaIdentity,
+          NodeList::EMPTY,
+          None,
+          AlterActionDetail::ReplicaIdentity(ReplicaIdentityMode::Nothing),
+        )
+      } else if self.eat_word("using")? {
+        self.expect_word("index")?;
+        let ident = self.parse_ident_any()?;
+        let node = self.arena.push_ident(ident);
+        (
+          AlterActionKind::ReplicaIdentity,
+          self.arena.push_list([node]),
+          None,
+          AlterActionDetail::ReplicaIdentity(ReplicaIdentityMode::UsingIndex),
+        )
+      } else {
+        return Err(self.unexpected());
+      }
     } else if self.eat_kw(word::SET)? {
       (
         AlterActionKind::Set,

@@ -58,7 +58,7 @@ pub(crate) use self::{
   index_build::compile_index_spec,
   preflight::preflight_ddl_li,
   routine::{
-    default_routine_schema, persist_routine_obj, require_routine_replace_owner,
+    PersistRoutineReq, default_routine_schema, persist_routine_obj, require_routine_replace_owner,
     require_schema_create, schema_id_for_name,
   },
   temp::{drop_session_temp_tables, sweep_stale_temp_tables},

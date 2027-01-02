@@ -9,7 +9,7 @@ use core::{cell::RefCell, mem::take};
 use std::rc::Rc;
 
 use anydb_base::{Oid, OidMap, OrgId, OwnedDatum, SchemaId, SqlArray};
-use anydb_catalog::{ConstraintMeta, IndexMeta, ReplicaIdentity, TableMeta};
+use anydb_catalog::{ConstraintKind, ConstraintMeta, IndexMeta, ReplicaIdentity, TableMeta};
 use anydb_plan::TableSnapshot;
 use anydb_spi_type::SqlType;
 use ihash::HashSet;

@@ -106,14 +106,19 @@ fn c_function_ddl_uses_schema_owner_boundary() -> TestResult {
       .and_then(|path| path.to_str().map(str::to_owned))
       .ok_or_else(|| String::from("missing C fixture"))?;
     let mut alice = session(&f.engine, &f.auth, org, "alice").await?;
-    exec_all(&mut alice, &c_func_sql("c_s", &so_path)).await?;
+    // Non-superuser roles cannot create C functions even in their own schema (GV6_65).
+    assert_eq!(
+      exec_err(&mut alice, &c_func_sql("c_s", &so_path)).await?,
+      "42501"
+    );
+    exec_all(&mut admin, &c_func_sql("c_s", &so_path)).await?;
     let baseline = cell_str(&mut admin, "SELECT c_probe(2, 3);")
       .await?
       .ok_or_else(|| String::from("c_probe returned no row"))?;
 
     let mut bob = session(&f.engine, &f.auth, &f.org, "bob").await?;
-    // Bob owns `bypass_s` and may create there, but the name already lives in
-    // Alice's schema, so the replacement must be rejected.
+    // Bob owns `bypass_s`, so without superuser or schema ownership his
+    // qualified/unqualified C-function DDL must be rejected.
     assert_eq!(
       exec_err(&mut bob, &c_func_sql("bypass_s", &so_path)).await?,
       "42501"
@@ -136,10 +141,13 @@ fn c_function_ddl_uses_schema_owner_boundary() -> TestResult {
       Some(baseline.as_str())
     );
 
-    // A superuser maintenance replace keeps the function usable.
+    // Superuser maintenance replace keeps the function usable while non-superuser
+    // schema owner replacement remains denied.
     exec_all(&mut admin, &c_func_sql("c_s", &so_path)).await?;
-    // The schema owner may replace it as well.
-    exec_all(&mut alice, &c_func_sql("c_s", &so_path)).await?;
+    assert_eq!(
+      exec_err(&mut alice, &c_func_sql("c_s", &so_path)).await?,
+      "42501"
+    );
     assert_eq!(
       cell_str(&mut admin, "SELECT c_probe(2, 3);")
         .await?
@@ -147,7 +155,7 @@ fn c_function_ddl_uses_schema_owner_boundary() -> TestResult {
       Some(baseline.as_str())
     );
 
-    // Bob's drop is still denied while Alice may drop it.
+    // Bob's drop attempt is denied; schema owner Alice drops cleanly.
     assert_eq!(
       exec_err(&mut bob, "DROP FUNCTION c_s.c_probe(int4, int4);").await?,
       "42501"
@@ -158,8 +166,8 @@ fn c_function_ddl_uses_schema_owner_boundary() -> TestResult {
       "42883"
     );
 
-    // A superuser may drop a recreated function.
-    exec_all(&mut alice, &c_func_sql("c_s", &so_path)).await?;
+    // A superuser may recreate and drop the function.
+    exec_all(&mut admin, &c_func_sql("c_s", &so_path)).await?;
     exec_all(&mut admin, "DROP FUNCTION c_s.c_probe(int4, int4);").await?;
     assert_eq!(
       exec_err(&mut admin, "SELECT c_probe(2, 3);").await?,

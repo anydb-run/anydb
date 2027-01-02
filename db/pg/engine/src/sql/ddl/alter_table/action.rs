@@ -5,8 +5,8 @@ use anydb_spi_tenant::TenantPlaneSpi;
 
 use super::{
   action_util::{
-    expr_refs_column, index_expr_refs_col, index_incoming_fk_child, pk_incoming_fk_child,
-    rename_column_in,
+    apply_replica_identity, expr_refs_column, index_expr_refs_col, index_incoming_fk_child,
+    pk_incoming_fk_child, rename_column_in,
   },
   *,
 };
@@ -666,6 +666,10 @@ pub(super) async fn apply_alter_action<
     }
     AlterActionKind::DetachPartition => {
       return super::detach::detach_partition(ctx, bridge, action, table_name, embed, dirty).await;
+    }
+    AlterActionKind::ReplicaIdentity => {
+      apply_replica_identity(auth, arena, action, table_name, embed)?;
+      *dirty = true;
     }
     AlterActionKind::TriggerState => {
       let AlterActionDetail::TriggerState { enable, target } = &action.detail else {

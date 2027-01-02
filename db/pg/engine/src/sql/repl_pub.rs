@@ -84,38 +84,24 @@ pub(crate) fn pub_srf_spi_def(name: &str, arg_ty_li: &[SqlType]) -> Option<SpiPl
       }
     }
     "pg_get_publication_tables" => match arg_ty_li {
-      [first]
-        if matches!(
-          first,
-          SqlType::Text | SqlType::Varchar | SqlType::Name | SqlType::Unknown
-        ) =>
-      {
-        Some(
-          SpiPluginFuncDef::static_set(
-            "pg_get_publication_tables",
-            &[SqlType::Text],
-            SqlType::Record,
-            PUB_TABLE_OUT_COL_LI,
-          )
-          .with_strict(false),
+      [SqlType::Text | SqlType::Varchar | SqlType::Name | SqlType::Unknown] => Some(
+        SpiPluginFuncDef::static_set(
+          "pg_get_publication_tables",
+          &[SqlType::Text],
+          SqlType::Record,
+          PUB_TABLE_OUT_COL_LI,
         )
-      }
-      [first]
-        if matches!(
-          first,
-          SqlType::TextArray | SqlType::VarcharArray | SqlType::NameArray
-        ) =>
-      {
-        Some(
-          SpiPluginFuncDef::static_set(
-            "pg_get_publication_tables",
-            &[SqlType::TextArray],
-            SqlType::Record,
-            PUB_TABLE_OUT_COL_LI,
-          )
-          .with_strict(false),
+        .with_strict(false),
+      ),
+      [SqlType::TextArray | SqlType::VarcharArray | SqlType::NameArray] => Some(
+        SpiPluginFuncDef::static_set(
+          "pg_get_publication_tables",
+          &[SqlType::TextArray],
+          SqlType::Record,
+          PUB_TABLE_OUT_COL_LI,
         )
-      }
+        .with_strict(false),
+      ),
       [first, second]
         if matches!(
           first,

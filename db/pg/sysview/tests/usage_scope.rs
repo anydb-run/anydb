@@ -1,9 +1,9 @@
 //! Raw usage counters, buckets and cross-org naming.
 
-use anydb_base::{DatabaseId, OrgId, OwnedDatum};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId};
 use anydb_pg_sysview::{
-  Lookup, MetaSource, SessionAuth, UsageBucket, UsageCounter, UsageDbSummary, UsageOrgSummary,
-  UsageSnapshot, UsageUserSummary, VirtualSysTableScan, relation_in,
+  Lookup, MetaSource, SessionAuth, SysContext, UsageBucket, UsageCounter, UsageDbSummary,
+  UsageOrgSummary, UsageSnapshot, UsageUserSummary, VirtualSysTableScan, relation_in,
 };
 use anydb_spi_tenant::CapMask;
 use ihash::HashMap;

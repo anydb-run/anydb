@@ -527,12 +527,17 @@ impl<C: CatalogView> Binder<'_, C> {
               },
             )));
           }
-          // PostgreSQL has an octet_length(bpchar) overload. bit_length
-          // accepts text instead, so it still strips bpchar padding.
+          // PostgreSQL has an octet_length(bpchar) overload and native bit/varbit
+          // overloads for length/octet_length/bit_length. bit_length accepts text
+          // otherwise so it still strips bpchar padding.
           let raw_len = matches!(
             (func, arg_ty),
             (FuncId::OctetLength | FuncId::BitLength, SqlType::Bytea)
               | (FuncId::OctetLength, SqlType::Bpchar)
+              | (
+                FuncId::Length | FuncId::OctetLength | FuncId::BitLength,
+                SqlType::Bit | SqlType::VarBit
+              )
           );
           if !is_any(target) && !raw_len {
             *expr = self.cast_expr(*expr, target, CastContext::Implicit)?;

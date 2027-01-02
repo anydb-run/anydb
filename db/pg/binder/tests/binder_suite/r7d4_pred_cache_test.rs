@@ -3,7 +3,7 @@
 
 use anydb_base::{DatabaseId, OrgId, SQLSTATE_UNDEFINED_COLUMN};
 use anydb_catalog::TableMeta;
-use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
+use anydb_pg_binder::{CanonicalIndexElem, SchemaSnapshotExt, bind_sql, encode_index_expr_raw};
 use anydb_plan::{BindContext, Error, OFFLINE_DB_NAME, SchemaSnapshot, TableSnapshot};
 use anydb_sql_dialect::PgDialect;
 

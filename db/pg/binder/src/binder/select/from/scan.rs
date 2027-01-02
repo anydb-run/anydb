@@ -44,6 +44,7 @@ impl<C: CatalogView> Binder<'_, C> {
             col_len,
             table_id: None,
           }],
+          named_out_cols: false,
           lateral: false,
           uses_outer: false,
         });
@@ -252,6 +253,7 @@ impl<C: CatalogView> Binder<'_, C> {
         col_len,
         table_id: Some(table.meta.table_id),
       }],
+      named_out_cols: false,
       lateral: false,
       uses_outer: false,
     })
@@ -291,6 +293,7 @@ impl<C: CatalogView> Binder<'_, C> {
         col_len,
         table_id: None,
       }],
+      named_out_cols: false,
       lateral: false,
       uses_outer: false,
     })

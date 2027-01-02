@@ -8,7 +8,9 @@ use super::super::{
   context::{PluginDdl, check_schema_name},
   extension_drop::drop_extension_scope,
   prelude::*,
-  storage::{PartitionDescendant, check_partition_tree_owner, drop_partition_tree_in},
+  storage::{
+    DropPartitionTreeReq, PartitionDescendant, check_partition_tree_owner, drop_partition_tree_in,
+  },
 };
 use crate::engine::{ObjAclKind, OrgId};
 
@@ -162,8 +164,8 @@ pub(in crate::sql::ddl) async fn drop_schema<
   }
   // Pre-check ownership across all tables in the schema and any descendant
   // partitions (which may reside in another schema and belong to another role).
-  let mut drop_plan: Vec<(TableId, String, i64, Vec<PartitionDescendant>)> =
-    Vec::with_capacity(table_li.len());
+  type DropPlanEntry = (TableId, String, i64, Vec<PartitionDescendant>);
+  let mut drop_plan: Vec<DropPlanEntry> = Vec::with_capacity(table_li.len());
   for (table_id, table_name, table_owner, phys_id) in &table_li {
     let descendant_li = check_partition_tree_owner(
       engine,
@@ -179,12 +181,14 @@ pub(in crate::sql::ddl) async fn drop_schema<
     drop_partition_tree_in(
       engine,
       auth,
-      schema_id,
-      table_name,
-      *table_id,
-      *phys_id,
-      descendant_li,
-      false,
+      DropPartitionTreeReq {
+        schema_id,
+        table_name,
+        table_id: *table_id,
+        old_phys_table_id: *phys_id,
+        descendant_li,
+        drop_stats: false,
+      },
       budget,
     )
     .await?;

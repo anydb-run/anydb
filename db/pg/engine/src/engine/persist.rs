@@ -214,6 +214,10 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
     budget: TimeoutBudget,
   ) -> Result<u64> {
     let meta = req.meta;
+    let part_table_id = req
+      .partition
+      .as_ref()
+      .map(|(part_meta, _)| part_meta.table_id);
     let outcome =
       catalog_store::put_table_with_gc(&self.catalog.kv, &self.store.keyspace, req, budget).await?;
     // The stored epoch may already be ahead of this core's floor, so the
@@ -234,12 +238,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
       }
     }
     self.catalog.table_store.borrow_mut().remove(&meta.table_id);
-    if let Some((part_meta, _)) = req.partition {
-      self
-        .catalog
-        .table_store
-        .borrow_mut()
-        .remove(&part_meta.table_id);
+    if let Some(part_table_id) = part_table_id {
+      self.catalog.table_store.borrow_mut().remove(&part_table_id);
     }
     Ok(outcome.commit_ts)
   }

@@ -26,6 +26,15 @@ pub(crate) struct DeferredScope {
 /// Table-and-schema-scoped lowercase constraint name key for `SET CONSTRAINTS` (`GV7_91`).
 pub(crate) type ConstraintScopeKey = (SchemaId, u64, String);
 
+/// Parameters for [`AfterTriggerState::resolve_constraint_scope_li`].
+pub(crate) struct ResolveConstraintScopeReq<'a> {
+  pub(crate) scope: (OrgId, DatabaseId),
+  pub(crate) search_li: &'a [String],
+  pub(crate) user_name: &'a str,
+  pub(crate) raw_name_li: &'a [(Option<String>, String)],
+  pub(crate) deferred: bool,
+}
+
 /// Watermark over the deferred queue only, without touching savepoint or mode state (`GV7_84`).
 #[derive(Clone, Copy)]
 pub(crate) struct DeferredMark {
@@ -492,13 +501,15 @@ impl AfterTriggerState {
   >(
     engine: &EngineCtx<B, P>,
     trigger_map: &HashMap<u64, Rc<TriggerSet>>,
-    scope: (OrgId, DatabaseId),
-    search_li: &[String],
-    user_name: &str,
-    raw_name_li: &[(Option<String>, String)],
-    deferred: bool,
+    req: ResolveConstraintScopeReq<'_>,
   ) -> Result<Vec<ConstraintScopeKey>, Tier2Error> {
-    let (org_id, db_id) = scope;
+    let ResolveConstraintScopeReq {
+      scope: (org_id, db_id),
+      search_li,
+      user_name,
+      raw_name_li,
+      deferred,
+    } = req;
     let dir = engine.catalog.dir.borrow();
     let mut candidate_schema_li: Vec<SchemaId> = Vec::new();
     for entry in search_li {

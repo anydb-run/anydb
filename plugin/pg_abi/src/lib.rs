@@ -73,7 +73,7 @@ pub use crate::{
   error::{AbiError, Result},
   error_shim::{
     has_pending_error, reset_pending_error, reset_pending_error_for_db,
-    reset_pending_error_for_scope,
+    reset_pending_error_for_scope, take_pending_error,
   },
   fmgr::{
     deregister_db_fn_li, deregister_scope_fn_li, fmgr_arg_type, fn_oid_cnt, free_oid_cnt,

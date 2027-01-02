@@ -234,7 +234,12 @@ pub(super) async fn acquire_lock<B: KvStore + Clone + 'static, P: TenantPlaneSpi
       .await
     {
       Ok(grant) => grant,
-      Err(err) if err.is_retryable() && attempt < 16 => {
+      Err(err)
+        if matches!(
+          err,
+          anydb_catalog::Error::Kv(ref kv) if anydb_catalog::is_cas_conflict(kv)
+        ) && attempt < 16 =>
+      {
         attempt = attempt.saturating_add(1);
         maybe_yield().await;
         continue;

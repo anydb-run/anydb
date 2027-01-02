@@ -4,7 +4,6 @@
 
 use core::{
   ffi::{c_char, c_int, c_uint, c_void},
-  mem::size_of,
   ptr::{copy_nonoverlapping, null_mut, write_unaligned},
   slice,
 };

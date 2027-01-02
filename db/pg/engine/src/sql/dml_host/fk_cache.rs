@@ -130,7 +130,7 @@ impl FkRefCache {
       .get(&phys)
       .is_some_and(|owner| *owner != Some(table.table_id))
     {
-      let mut bytes = &mut self.entry_bytes;
+      let bytes = &mut self.entry_bytes;
       self.entries.retain(|key, entry_phys| {
         if *entry_phys == phys {
           *bytes = bytes.saturating_sub(key_heap_bytes(key));

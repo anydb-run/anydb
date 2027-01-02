@@ -1,6 +1,6 @@
 //! Row rekeying for primary-key backfills.
 
-use anydb_base::{DatabaseId, OrgId};
+use anydb_base::DatabaseId;
 use anydb_fts::store::KvGinStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 

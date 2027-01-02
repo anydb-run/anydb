@@ -6,7 +6,7 @@
 //! filtered out. `cron.job` and `cron.job_run_details` are mounted as SQL
 //! `VIEW`s over `anydb.cron_job` and `anydb.cron_run`.
 
-use core::num::NonZeroU32;
+use core::{num::NonZeroU32, result::Result as CoreResult};
 
 use anydb_base::{
   DatabaseId, Hash32, JsonbDoc, OrgId, OwnedDatum, RoleId, SqlArray, StorageTier, TableId,
@@ -30,9 +30,10 @@ use anydb_spi_rel::{
 use anydb_spi_tenant::{SessionIdentity, TenantPlaneSpi, sys_table_id};
 use anydb_spi_type::{
   ArrayRef, ColId, Datum as SpiDatum, DecimalRef, DecodedRow, InetAddr, JsonbRef, KeyspaceId,
-  OwnedDecimal, RowScratch, SchemaId, SchemaVer, SqlType, TenantId,
+  OwnedDatum as SpiOwnedDatum, OwnedDecimal, RowScratch, SchemaId, SchemaVer, SqlType, TenantId,
 };
 use anydb_store::KvRelEngine;
+use anydb_tuple::{decode_decimal, encode_decimal_value};
 use hipstr::LocalHipStr;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 pub(crate) use scan::{BoundedScanReq, StaticScanMap, prepare_static_scans};
@@ -224,13 +225,11 @@ pub(crate) fn to_rel_table_meta(schema: &'static TableSchema) -> RelTableMeta {
   }
 }
 
-/// Converts a borrowed zero-copy `anydb_spi_type::Datum` into `anydb_base::OwnedDatum`.
+/// Converts a borrowed zero-copy `anydb_spi_type::Datum` into `OwnedDatum`.
 ///
 /// Fails closed on out-of-range timestamps, malformed JSONB/numeric/array payloads,
 /// or invalid IP prefix lengths instead of coercing to `NULL` (`GV8_07`).
-pub(crate) fn spi_datum_to_base(
-  datum: SpiDatum<'_>,
-) -> core::result::Result<anydb_base::OwnedDatum, &'static str> {
+pub(crate) fn spi_datum_to_base(datum: SpiDatum<'_>) -> CoreResult<OwnedDatum, &'static str> {
   use anydb_base::{CompactI128, CompactU128, OwnedDatum as B, SqlInterval};
   use anydb_spi_type::Datum as S;
   use uuid::Uuid;
@@ -265,7 +264,7 @@ pub(crate) fn spi_datum_to_base(
     S::Oid(v) => B::Oid(v),
     S::Jsonb(v) => JsonbDoc::from_vec(v.as_bytes().to_vec())
       .map(B::Jsonb)
-      .map_err(|_err| "invalid jsonb payload")?,
+      .ok_or("invalid jsonb payload")?,
     S::Inet(v) => match v {
       InetAddr::V4 { addr, prefix } => Ipv4Net::new(addr.into(), prefix)
         .map(|net| B::Inet(net.into()))
@@ -274,12 +273,12 @@ pub(crate) fn spi_datum_to_base(
         .map(|net| B::Inet(net.into()))
         .map_err(|_err| "invalid IPv6 inet prefix length")?,
     },
-    S::Numeric(v) => anydb_tuple::decode_decimal(v.as_bytes())
+    S::Numeric(v) => decode_decimal(v.as_bytes())
       .map(B::Numeric)
       .map_err(|_err| "invalid numeric datum")?,
     S::Array(v) => SqlArray::from_raw_bytes(v.as_bytes().to_vec().into())
       .map(B::Array)
-      .map_err(|_err| "invalid array datum")?,
+      .ok_or("invalid array datum")?,
     S::MacAddr(v) => B::MacAddr(v),
     S::MacAddr8(v) => B::MacAddr8(v),
     S::Hash16(v) => B::Hash16(v),
@@ -290,13 +289,11 @@ pub(crate) fn spi_datum_to_base(
   })
 }
 
-/// Converts an owned `anydb_spi_type::OwnedDatum` into `anydb_base::OwnedDatum`,
+/// Converts an owned `SpiOwnedDatum` into `OwnedDatum`,
 /// moving owned text/bytea/vector buffers without extra copies.
-pub(crate) fn spi_to_base_datum(
-  datum: anydb_spi_type::OwnedDatum,
-) -> core::result::Result<anydb_base::OwnedDatum, &'static str> {
-  use anydb_base::OwnedDatum as B;
-  use anydb_spi_type::OwnedDatum as S;
+pub(crate) fn spi_to_base_datum(datum: SpiOwnedDatum) -> CoreResult<OwnedDatum, &'static str> {
+  use OwnedDatum as B;
+  use SpiOwnedDatum as S;
   Ok(match datum {
     S::Text(v) => B::Text(v.into_string().into()),
     S::Bytea(v) => B::Bytea(v.into_vec().into()),
@@ -308,16 +305,16 @@ pub(crate) fn spi_to_base_datum(
   })
 }
 
-/// Borrows `anydb_base::OwnedDatum` zero-copy into `anydb_spi_type::Datum`.
+/// Borrows `OwnedDatum` zero-copy into `anydb_spi_type::Datum`.
 ///
 /// Returns `Ok(None)` only for `OwnedDatum::Numeric`, which requires encoding
 /// into a caller-supplied temporary byte scratch buffer. Invalid payloads fail
 /// closed instead of silently coercing to `NULL` (`GV8_07`).
 #[inline]
 pub(crate) fn base_to_spi_datum_borrowed(
-  datum: &anydb_base::OwnedDatum,
-) -> core::result::Result<Option<SpiDatum<'_>>, &'static str> {
-  use anydb_base::OwnedDatum as B;
+  datum: &OwnedDatum,
+) -> CoreResult<Option<SpiDatum<'_>>, &'static str> {
+  use OwnedDatum as B;
   use anydb_spi_type::{CompactI128, CompactU128, SqlInterval, UuidBytes};
   Ok(Some(match datum {
     B::Null => SpiDatum::Null,
@@ -352,11 +349,11 @@ pub(crate) fn base_to_spi_datum_borrowed(
     B::Inet(v) => match v {
       IpNet::V4(net) => SpiDatum::Inet(
         InetAddr::v4(net.addr().octets(), net.prefix_len())
-          .ok_or("invalid IPv4 inet prefix length")?,
+          .map_err(|_err| "invalid IPv4 inet prefix length")?,
       ),
       IpNet::V6(net) => SpiDatum::Inet(
         InetAddr::v6(net.addr().octets(), net.prefix_len())
-          .ok_or("invalid IPv6 inet prefix length")?,
+          .map_err(|_err| "invalid IPv6 inet prefix length")?,
       ),
     },
     B::Numeric(_) => return Ok(None),
@@ -374,17 +371,16 @@ pub(crate) fn base_to_spi_datum_borrowed(
 /// Encodes any `OwnedDatum::Numeric` entries in `arg_li` into `numeric_scratch` and
 /// returns `(arg_idx, start, end)` spans so the caller can populate borrowed [`SpiDatum`] views.
 pub(crate) fn encode_base_numerics(
-  arg_li: &[anydb_base::OwnedDatum],
+  arg_li: &[OwnedDatum],
   numeric_scratch: &mut Vec<u8>,
   span_li: &mut Vec<(usize, usize, usize)>,
-) -> core::result::Result<(), &'static str> {
+) -> CoreResult<(), &'static str> {
   numeric_scratch.clear();
   span_li.clear();
   for (idx, datum) in arg_li.iter().enumerate() {
     if let OwnedDatum::Numeric(dec) = datum {
       let start = numeric_scratch.len();
-      anydb_tuple::encode_decimal_value(dec, numeric_scratch)
-        .map_err(|_| "failed to encode numeric datum")?;
+      encode_decimal_value(dec, numeric_scratch).map_err(|_| "failed to encode numeric datum")?;
       span_li.push((idx, start, numeric_scratch.len()));
     }
   }
@@ -395,11 +391,11 @@ pub(crate) fn encode_base_numerics(
 /// and `span_li` only when `OwnedDatum::Numeric` is present.
 #[inline]
 pub(crate) fn fill_borrowed_spi_args<'a>(
-  arg_li: &'a [anydb_base::OwnedDatum],
+  arg_li: &'a [OwnedDatum],
   out: &mut [SpiDatum<'a>],
   numeric_buf: &'a [u8],
   span_li: &[(usize, usize, usize)],
-) -> core::result::Result<(), &'static str> {
+) -> CoreResult<(), &'static str> {
   debug_assert_eq!(arg_li.len(), out.len());
   let mut span_cursor = 0usize;
   for (idx, datum) in arg_li.iter().enumerate() {
@@ -420,18 +416,15 @@ pub(crate) fn fill_borrowed_spi_args<'a>(
   Ok(())
 }
 
-/// Converts `anydb_base::OwnedDatum` into `anydb_spi_type::OwnedDatum`.
-pub(crate) fn base_to_spi_datum(
-  datum: anydb_base::OwnedDatum,
-) -> core::result::Result<anydb_spi_type::OwnedDatum, &'static str> {
-  use anydb_base::OwnedDatum as B;
-  use anydb_spi_type::OwnedDatum as S;
+/// Converts `OwnedDatum` into `SpiOwnedDatum`.
+pub(crate) fn base_to_spi_datum(datum: OwnedDatum) -> CoreResult<SpiOwnedDatum, &'static str> {
+  use OwnedDatum as B;
+  use SpiOwnedDatum as S;
   Ok(match datum {
     B::Vector(v) => S::Vector(v.into_boxed_slice()),
     B::Numeric(v) => {
       let mut raw = Vec::new();
-      anydb_tuple::encode_decimal_value(&v, &mut raw)
-        .map_err(|_| "failed to encode numeric datum")?;
+      encode_decimal_value(&v, &mut raw).map_err(|_| "failed to encode numeric datum")?;
       S::Numeric(OwnedDecimal::from(raw))
     }
     B::Bit(v) => S::Bit(v),

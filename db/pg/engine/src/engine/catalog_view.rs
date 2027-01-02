@@ -11,7 +11,10 @@ use super::{
   auth::auth_func_arg_names, dns::dns_func_arg_names, mail::mail_func_arg_names,
   s3::s3_func_arg_names, tls_cert::tls_func_arg_names, trigger::trigger_func_arg_names, *,
 };
-use crate::sql::ddl::predefined_role;
+use crate::sql::{
+  ddl::predefined_role,
+  repl_pub::{pub_srf_arg_name_li, pub_srf_spi_def},
+};
 
 /// Maximum table statistics entries retained per core.
 pub(crate) const STATS_CACHE_ENTRY_CAP: usize = 8_192;
@@ -397,17 +400,17 @@ impl EmbedCatalog {
       .saturating_add(self.subscription_li.capacity() * size_of::<SubscriptionMeta>())
       .saturating_add(self.replication_slot_li.capacity() * size_of::<ReplicationSlotMeta>())
       .saturating_add(self.sql_func_li.capacity() * size_of::<SqlRoutine>());
-    for table in &self.table_li {
+    for table in self.table_li.iter() {
       bytes = bytes
         .saturating_add(table.meta.name.len())
         .saturating_add(table.meta.column_li.capacity() * size_of::<ColumnMeta>())
         .saturating_add(table.meta.index_li.capacity() * size_of::<IndexMeta>())
         .saturating_add(table.meta.constraint_li.capacity() * size_of::<ConstraintMeta>());
     }
-    for db in &self.db_li {
+    for db in self.db_li.iter() {
       bytes = bytes.saturating_add(db.name.len());
     }
-    for schema in &self.schema_li {
+    for schema in self.schema_li.iter() {
       bytes = bytes.saturating_add(schema.name.len());
     }
     bytes.max(1)
@@ -515,7 +518,7 @@ impl CatalogView for EmbedCatalog {
     }
     if schema
       .is_none_or(|s| s.eq_ignore_ascii_case("pg_catalog") || s.eq_ignore_ascii_case("public"))
-      && let Some(pub_names) = crate::sql::repl_pub::pub_srf_arg_name_li(name, arg_cnt)
+      && let Some(pub_names) = pub_srf_arg_name_li(name, arg_cnt)
     {
       return Some(pub_names);
     }
@@ -578,7 +581,7 @@ impl CatalogView for EmbedCatalog {
     }
     if schema
       .is_none_or(|s| s.eq_ignore_ascii_case("pg_catalog") || s.eq_ignore_ascii_case("public"))
-      && let Some(pub_def) = crate::sql::repl_pub::pub_srf_spi_def(name, arg_ty_li)
+      && let Some(pub_def) = pub_srf_spi_def(name, arg_ty_li)
     {
       return Some(pub_def);
     }

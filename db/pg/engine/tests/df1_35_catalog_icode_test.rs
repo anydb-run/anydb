@@ -324,7 +324,7 @@ fn cfunc_txn_and_autocommit_cold_reload_roundtrip() -> TestResult {
 
 #[test]
 fn catalog_codec_rejects_truncated_and_corrupt_payloads() -> TestResult {
-  use anydb_catalog::{MetaKind, PartitionMeta, TableExt, TableExtList};
+  use anydb_catalog::{MetaKind, PartitionMeta, TableExt, TableExtList, meta_object_key};
 
   #[derive(icode::Encode, icode::Decode)]
   enum TestRlsNode {
@@ -361,17 +361,32 @@ fn catalog_codec_rejects_truncated_and_corrupt_payloads() -> TestResult {
   );
 
   #[derive(icode::Encode, icode::Decode)]
+  struct TestExtWire(String, String, String, bool, String, bool);
+
+  #[derive(icode::Encode, icode::Decode)]
+  struct TestCFuncWire(String, String, String, Vec<u32>, u32, bool, bool, u8);
+
+  #[derive(icode::Encode, icode::Decode)]
+  struct TestAclGrant(u64, u16, u16, u64);
+
+  #[derive(icode::Encode, icode::Decode)]
+  struct TestDefaultAclWire(u64, u64, u8, u64, u16);
+
+  #[derive(icode::Encode, icode::Decode)]
+  struct TestRoleDefaultWire(u64, Option<u64>, Option<(u64, String)>, Option<String>);
+
+  #[derive(icode::Encode, icode::Decode)]
   enum TestExtPayload {
-    Extension(String, String, String, bool, String, bool),
-    CFunc(String, String, String, Vec<u32>, u32, bool, bool, u8),
+    Extension(TestExtWire),
+    CFunc(TestCFuncWire),
     Routine(String, Option<u64>),
-    TableAcl(u64, Vec<(u64, u16, u16, u64)>),
-    ObjAcl(u8, u64, Vec<(u64, u16, u16, u64)>),
-    ObjOwner(u8, u64, u64),
-    DefaultAcl(u64, u64, u8, u64, u16),
-    RoleDefaultRole(u64, Option<u64>, Option<(u64, String)>, Option<String>),
+    TableAcl((u64, Vec<TestAclGrant>)),
+    ObjAcl((u8, u64, Vec<TestAclGrant>)),
+    ObjOwner((u8, u64, u64)),
+    DefaultAcl(TestDefaultAclWire),
+    RoleDefaultRole(TestRoleDefaultWire),
     DbAclStrict,
-    ColAcl(u64, u32, Vec<(u64, u16, u16, u64)>),
+    ColAcl((u64, u32, Vec<TestAclGrant>)),
   }
 
   #[derive(icode::Encode, icode::Decode)]
@@ -401,21 +416,17 @@ fn catalog_codec_rejects_truncated_and_corrupt_payloads() -> TestResult {
     Default,
   }
 
-  #[derive(icode::Encode, icode::Decode)]
-  struct TestPartTree(
+  type TestPartChild = (
     String,
     u64,
     i64,
-    Vec<u8>,
-    Vec<(
-      String,
-      u64,
-      i64,
-      Option<(u8, u8, u64, u64, u64)>,
-      (u8, u64),
-      TestPartBound,
-    )>,
+    Option<(u8, u8, u64, u64, u64)>,
+    (u8, u64),
+    TestPartBound,
   );
+
+  #[derive(icode::Encode, icode::Decode)]
+  struct TestPartTree(String, u64, i64, Vec<u8>, Vec<TestPartChild>);
 
   let rt = MockRuntime::new().map_err(|e| e.to_string())?;
   rt.block_on(Box::pin(async {
@@ -436,7 +447,7 @@ fn catalog_codec_rejects_truncated_and_corrupt_payloads() -> TestResult {
       &mut sess,
       "CREATE ROLE reader LOGIN PASSWORD 'p' NOSUPERUSER;\
        CREATE TABLE t_hash (id int4 PRIMARY KEY) PARTITION BY HASH (id);\
-       CREATE TABLE t_hash_0 PARTITION OF t_hash FOR VALUES WITH (MODULUS 2, REMAINDER 0);\
+       CREATE TABLE t_hash_0 PARTITION OF t_hash FOR VALUES WITH (MODULUS 4, REMAINDER 0);\
        CREATE TABLE t_rls (id int4 PRIMARY KEY, tag text);\
        ALTER TABLE t_rls ENABLE ROW LEVEL SECURITY;\
        CREATE POLICY p_rls ON t_rls FOR SELECT TO reader USING (id > 0);\
@@ -445,7 +456,7 @@ fn catalog_codec_rejects_truncated_and_corrupt_payloads() -> TestResult {
     )
     .await?;
 
-    let org_id = OrgId::new(sess.identity().tenant_id.get());
+    let org_id = OrgId::new(sess.auth().tenant_id.get());
     let db_id = db.db_id;
     let budget = TimeoutBudget::empty();
     let kv = Rc::clone(engine.probe().kv);
@@ -529,7 +540,7 @@ fn catalog_codec_rejects_truncated_and_corrupt_payloads() -> TestResult {
       }
     }
     let acl_orig = acl_orig.ok_or_else(|| String::from("missing TableAcl MetaObject"))?;
-    let TestExtPayload::TableAcl(tid, mut grants) =
+    let TestExtPayload::TableAcl((tid, mut grants)) =
       icode::decode::<TestExtPayload>(&acl_orig.payload).map_err(|e| e.to_string())?
     else {
       return Err(String::from("unexpected extension variant"));
@@ -537,13 +548,22 @@ fn catalog_codec_rejects_truncated_and_corrupt_payloads() -> TestResult {
     if let Some(first) = grants.first_mut() {
       first.2 = first.1 | 0x0040;
     }
+    let acl_key = meta_object_key(
+      MetaKind::Extension.table_id(),
+      org_id.get(),
+      db_id.get(),
+      acl_orig.schema_id.get(),
+      acl_orig.object_id,
+    );
     let mut acl_bad = acl_orig.clone();
-    acl_bad.payload = icode::encode(&TestExtPayload::TableAcl(tid, grants));
-    kv.put_meta_object(MetaKind::Extension, &acl_bad, budget)
+    acl_bad.payload = icode::encode(&TestExtPayload::TableAcl((tid, grants)));
+    let acl_bad_raw = acl_bad.encode().map_err(|e| e.to_string())?;
+    kv.put_raw(&acl_key, &acl_bad_raw, budget)
       .await
       .map_err(|e| e.to_string())?;
     assert_reload_fails("excessive grant_option_bits").await?;
-    kv.put_meta_object(MetaKind::Extension, &acl_orig, budget)
+    let acl_orig_raw = acl_orig.encode().map_err(|e| e.to_string())?;
+    kv.put_raw(&acl_key, &acl_orig_raw, budget)
       .await
       .map_err(|e| e.to_string())?;
 
@@ -571,7 +591,7 @@ fn catalog_codec_rejects_truncated_and_corrupt_payloads() -> TestResult {
     };
     let bad_ext = TableExtList::new(
       hash_ext
-        .items()
+        .ext_li
         .iter()
         .map(|item| match item {
           TableExt::Partition(_) => TableExt::Partition(bad_part.clone()),

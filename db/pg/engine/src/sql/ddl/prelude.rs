@@ -13,7 +13,7 @@ pub(super) use anydb_base::{
 };
 pub(super) use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, EnumLabelMeta, EnumTypeMeta, GeneratedKind,
-  IndexKeyAttr, IndexKind, IndexMeta, MetaKind, SchemaFence, TableKey, TableMeta,
+  IndexKeyAttr, IndexKind, IndexMeta, MetaKind, ReplicaIdentity, SchemaFence, TableKey, TableMeta,
 };
 pub(super) use anydb_ddl::{DdlCall, HnswBuildCall, HnswBuildTarget, IndexBuildReq};
 pub(super) use anydb_exec::DataRow;
@@ -47,8 +47,8 @@ pub(super) use anydb_pg_parser::{
   AlterTriggerAction, AstArena, Constraint, CreateExtensionDef, CreateObject,
   DefaultPrivilegeObject, DropBehavior, DropKind, DropStmt, Expr, ExprAstId, FunctionDef, IndexDef,
   Literal, Node, NodeId, NodeList, OperatorClassDef, PartitionBound, PartitionBy, PolicyDef,
-  PublicationAction, PublicationDef, ReassignOwnedStmt, RoleDef, SchemaDef, Stmt, StmtOptionValue,
-  SubscriptionAction, SubscriptionDef, TableDef, TablePartition, TriggerDef,
+  PublicationAction, PublicationDef, ReassignOwnedStmt, ReplicaIdentityMode, RoleDef, SchemaDef,
+  Stmt, StmtOptionValue, SubscriptionAction, SubscriptionDef, TableDef, TablePartition, TriggerDef,
   TriggerEnable as ParserTriggerEnable, TriggerTarget as ParserTriggerTarget,
   TriggerTiming as ParserTriggerTiming, TruncateStmt, TypeDef, TypeDefKind, TypeName, UnaryOp,
   ViewDef, parse,

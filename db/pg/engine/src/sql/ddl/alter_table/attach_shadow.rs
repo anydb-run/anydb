@@ -8,10 +8,10 @@ use anydb_index::IndexSpec;
 use anydb_spi_kv::WriteCond;
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::{EngineId, KeyspaceSlot};
-use ihash::{HashMap, HashMapExt, HashSet};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::*;
-use crate::engine::OrgId;
+use crate::{engine::OrgId, sql::ddl::acl_check};
 
 /// Validates child ownership, lineage, persistence matching, identity absence,
 /// and strict parent-to-child column compatibility for every `ATTACH PARTITION`.
@@ -23,7 +23,7 @@ pub(super) async fn check_attach_common<
   parent: &TableMeta,
   child: &TableMeta,
 ) -> PgResult<()> {
-  super::super::acl_check::require_owner_or_inherited(
+  acl_check::require_owner_or_inherited(
     ctx.engine,
     ctx.auth,
     child.owner,
@@ -33,12 +33,16 @@ pub(super) async fn check_attach_common<
   )
   .await?;
   let (org, db) = (parent.org_id, parent.db_id);
-  if ctx
-    .engine
-    .tier2
-    .parent_of_child(org, db, child.table_id)
-    .is_some()
-  {
+  if let Some(existing_parent) = ctx.engine.tier2.parent_of_child(org, db, child.table_id) {
+    if existing_parent == parent.table_id && parent.foreign_key_li.is_empty() {
+      return Err(pg_error(
+        SQLSTATE_DUPLICATE_OBJECT,
+        format!(
+          "partition \"{}\" is already attached to \"{}\"",
+          child.name, parent.name
+        ),
+      ));
+    }
     return Err(pg_error(
       SQLSTATE_WRONG_OBJECT_TYPE,
       format!("relation \"{}\" is already a partition", child.name),
@@ -63,8 +67,13 @@ pub(super) async fn check_attach_common<
   }
   for col in parent.column_li.iter().filter(|col| !col.dropped) {
     let Some(other) = child_col.remove(col.name.as_str()) else {
+      let sqlstate = if col.not_null {
+        SQLSTATE_INVALID_OBJECT_DEFINITION
+      } else {
+        "42804"
+      };
       return Err(pg_error(
-        "42804",
+        sqlstate,
         format!(
           "child table \"{}\" is missing column \"{}\"",
           child.name, col.name
@@ -103,6 +112,14 @@ pub(super) async fn check_attach_common<
   Ok(())
 }
 
+/// Parameters for [`populate_shadow_partition`].
+pub(super) struct ShadowPopulateReq<'a> {
+  pub(super) old_store: &'a TableStore,
+  pub(super) shadow_meta: &'a mut TableMeta,
+  pub(super) new_pk_col_li: Option<&'a [ColId]>,
+  pub(super) row_li: &'a [ChildRowPair],
+}
+
 /// Allocates a shadow `phys_table_id` and writes all child rows plus every
 /// B-Tree index entry (existing and newly inherited) before touching the catalog.
 pub(super) async fn populate_shadow_partition<
@@ -111,12 +128,15 @@ pub(super) async fn populate_shadow_partition<
 >(
   engine: &EngineCtx<B, P>,
   auth: &SessionIdentity,
-  old_store: &TableStore,
-  shadow_meta: &mut TableMeta,
-  new_pk_col_li: Option<&[ColId]>,
-  row_li: &[ChildRowPair],
+  req: ShadowPopulateReq<'_>,
   budget: TimeoutBudget,
 ) -> PgResult<(i64, Vec<(Handle, Handle)>)> {
+  let ShadowPopulateReq {
+    old_store,
+    shadow_meta,
+    new_pk_col_li,
+    row_li,
+  } = req;
   let org_id = OrgId::new(auth.tenant_id.get());
   let db_id = DatabaseId::new(auth.db_id.get());
   let now_ms = tso_physical_ms(engine.store.tso.tso().await.map_err(store_diag)?);

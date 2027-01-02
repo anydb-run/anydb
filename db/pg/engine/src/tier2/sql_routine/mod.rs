@@ -628,6 +628,7 @@ mod scan;
 
 pub(crate) use scan::{canonical_custom_type_name, node_list_schema_name};
 use scan::{
-  is_expr_intro_kw, is_fromless_srf_select, node_list_name, parse_returns_table_col,
-  starts_with_statement_keyword, type_and_elem_of_node,
+  escape_single_quoted_end, is_alias_terminator, is_expr_intro_kw, is_ident_part, is_ident_start,
+  next_non_ws_byte, node_list_name, quoted_end, starts_with_statement_keyword,
+  type_and_elem_of_node,
 };

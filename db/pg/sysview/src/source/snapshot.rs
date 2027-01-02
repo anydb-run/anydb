@@ -33,6 +33,8 @@ type TriggerTableKey = (u64, u64, u32);
 type InheritEdge = (u32, u32, i32, bool);
 /// `(org, database) -> inheritance edges`.
 type InheritMap = HashMap<ScopeKey, Vec<InheritEdge>>;
+/// `(org, database, partitioned table OID) -> (strategy, column names)`.
+type PartitionKeyMap = HashMap<(u64, u64, u32), (PartitionStrategy, Vec<String>)>;
 /// `(org, database, table id) -> explicit ACL entries`.
 type TableAclMap = HashMap<(u64, u64, u64), Vec<TableAclEntry>>;
 /// `(org, database, table id) -> explicit ACL entries with grant_option and grantor`.
@@ -51,6 +53,16 @@ type ObjOwnerMap = HashMap<(u64, u64, u8, u64), RoleId>;
 /// Hash of a relation name used by the name index.
 pub(super) fn name_hash(name: &str) -> u64 {
   ihash::hash64(name.as_bytes())
+}
+
+/// Pre-built immutable catalog slices shared zero-copy with [`SnapshotSource`] (`GV8_14`).
+pub struct SharedSnapshotParts {
+  pub db_li: Rc<[DatabaseMeta]>,
+  pub schema_li: Rc<[SchemaMeta]>,
+  pub table_li: Rc<Vec<TableSnapshot>>,
+  pub view_li: Rc<[ViewMeta]>,
+  pub sequence_li: Rc<[SequenceMeta]>,
+  pub enum_li: Rc<[EnumTypeMeta]>,
 }
 
 /// In-memory [`MetaSource`] used by the executor's offline snapshot and tests.
@@ -93,6 +105,7 @@ pub struct SnapshotSource {
   pub(super) available_extension_map: HashMap<ScopeKey, Vec<AvailableExtensionMeta>>,
   pub(super) trigger_map: HashMap<ScopeKey, Vec<TriggerMeta>>,
   pub(super) inherit_map: InheritMap,
+  pub(super) partition_key_map: PartitionKeyMap,
   pub(super) trigger_table_map: HashMap<TriggerTableKey, Vec<TriggerMeta>>,
   pub(super) publication_map: HashMap<ScopeKey, Vec<PublicationMeta>>,
   pub(super) subscription_map: HashMap<ScopeKey, Vec<SubscriptionMeta>>,
@@ -116,33 +129,27 @@ impl SnapshotSource {
   pub fn from_snapshot(snapshot: &SchemaSnapshot) -> Self {
     Self::from_shared(
       snapshot.org_id(),
-      Rc::from(snapshot.db_li()),
-      Rc::from(snapshot.schema_li()),
-      Rc::new(snapshot.table_li().to_vec()),
-      Rc::from(snapshot.view_li()),
-      Rc::from(snapshot.sequence_li()),
-      Rc::from(snapshot.enum_li()),
+      SharedSnapshotParts {
+        db_li: Rc::from(snapshot.db_li()),
+        schema_li: Rc::from(snapshot.schema_li()),
+        table_li: Rc::new(snapshot.table_li().to_vec()),
+        view_li: Rc::from(snapshot.view_li()),
+        sequence_li: Rc::from(snapshot.sequence_li()),
+        enum_li: Rc::from(snapshot.enum_li()),
+      },
     )
   }
 
   /// Builds a source sharing pre-built immutable catalog slices (`GV8_14`).
-  pub fn from_shared(
-    org_id: OrgId,
-    db_li: Rc<[DatabaseMeta]>,
-    schema_li: Rc<[SchemaMeta]>,
-    table_li: Rc<Vec<TableSnapshot>>,
-    view_li: Rc<[ViewMeta]>,
-    sequence_li: Rc<[SequenceMeta]>,
-    enum_li: Rc<[EnumTypeMeta]>,
-  ) -> Self {
+  pub fn from_shared(org_id: OrgId, parts: SharedSnapshotParts) -> Self {
     let mut source = Self {
       org_id,
-      db_li,
-      schema_li,
-      table_li,
-      view_li,
-      sequence_li,
-      enum_li,
+      db_li: parts.db_li,
+      schema_li: parts.schema_li,
+      table_li: parts.table_li,
+      view_li: parts.view_li,
+      sequence_li: parts.sequence_li,
+      enum_li: parts.enum_li,
       oid_index: HashMap::new(),
       name_index: HashMap::new(),
       table_index: HashMap::new(),
@@ -173,6 +180,7 @@ impl SnapshotSource {
       trigger_map: HashMap::new(),
       trigger_table_map: HashMap::new(),
       inherit_map: HashMap::new(),
+      partition_key_map: HashMap::new(),
       publication_map: HashMap::new(),
       subscription_map: HashMap::new(),
       replication_slot_map: HashMap::new(),
@@ -204,12 +212,14 @@ impl SnapshotSource {
   ) -> Self {
     Self::from_shared(
       org_id,
-      Rc::from(db_li),
-      Rc::from(schema_li),
-      Rc::new(table_li),
-      Rc::from(view_li),
-      Rc::from(sequence_li),
-      Rc::default(),
+      SharedSnapshotParts {
+        db_li: Rc::from(db_li),
+        schema_li: Rc::from(schema_li),
+        table_li: Rc::new(table_li),
+        view_li: Rc::from(view_li),
+        sequence_li: Rc::from(sequence_li),
+        enum_li: Rc::default(),
+      },
     )
   }
 

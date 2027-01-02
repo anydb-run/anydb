@@ -17,7 +17,7 @@ use anydb_spi_tenant::CapMask;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
-  deparse::{TriggerEvent, TriggerTiming},
+  deparse::{PartitionStrategy, TriggerEvent, TriggerTiming},
   error::{Error, Result},
 };
 

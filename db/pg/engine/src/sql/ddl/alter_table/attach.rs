@@ -5,7 +5,9 @@ mod attach_shadow;
 
 use anydb_base::DatabaseId;
 use anydb_spi_tenant::TenantPlaneSpi;
-use attach_shadow::{check_attach_common, enqueue_shadow_gc, populate_shadow_partition};
+use attach_shadow::{
+  ShadowPopulateReq, check_attach_common, enqueue_shadow_gc, populate_shadow_partition,
+};
 
 use super::{
   attach_check::{
@@ -323,10 +325,12 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static, P: TenantPlan
       let (phys_id, pairs) = populate_shadow_partition(
         engine,
         auth,
-        &old_child_store,
-        &mut shadow_embed.meta,
-        pk_arg,
-        &child_row_li,
+        ShadowPopulateReq {
+          old_store: &old_child_store,
+          shadow_meta: &mut shadow_embed.meta,
+          new_pk_col_li: pk_arg,
+          row_li: &child_row_li,
+        },
         budget,
       )
       .await?;

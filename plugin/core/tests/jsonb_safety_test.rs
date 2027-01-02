@@ -4,7 +4,7 @@ use anydb_plugin_core::{
   err_sqlstate, jsonb_build_object, jsonb_from_json_str, try_jsonb_from_vec, try_jsonb_to_string,
   write_datum_json,
 };
-use anydb_spi_type::{Datum, DecimalRef, JsonbRef, OwnedDatum, OwnedJsonb, SqlType};
+use anydb_spi_type::{Datum, DecimalRef, JsonbRef, OwnedJsonb, SqlType};
 
 const COUNT_MASK: u32 = (1 << 30) - 1;
 const OFF_MASK: u32 = (1 << 29) - 1;
@@ -371,17 +371,17 @@ fn r2l8_03_rejects_malformed_number_payloads_and_text() {
 
 #[test]
 fn gv7_33_array_text_preserves_utf8_and_enforces_depth_and_shape() {
-  let utf8_arr = SqlArray::from_text(SqlType::Text, "{\"中\", \"αβ\"}")
+  let utf8_arr = SqlArray::parse_pg_text(SqlType::Text, "{\"中\", \"αβ\"}".as_bytes())
     .expect("quoted multi-byte UTF-8 array elements must decode cleanly");
   let view = SqlArrayRef::from_ref(utf8_arr.as_view()).expect("array view");
-  assert_eq!(view.get_owned(0), Some(OwnedDatum::Text("中".into())));
-  assert_eq!(view.get_owned(1), Some(OwnedDatum::Text("αβ".into())));
+  assert_eq!(view.get_str(0), Some("中"));
+  assert_eq!(view.get_str(1), Some("αβ"));
 
-  let deep_err = SqlArray::from_text(SqlType::Int4, "{{{{{{{1}}}}}}}")
+  let deep_err = SqlArray::parse_pg_text(SqlType::Int4, b"{{{{{{{1}}}}}}}")
     .expect_err("nesting beyond MAX_ARRAY_DIM (6) must fail");
   assert_eq!(err_sqlstate(&deep_err), SQLSTATE_PROGRAM_LIMIT_EXCEEDED);
 
-  let mixed_err = SqlArray::from_text(SqlType::Int4, "{{1}, 2}")
+  let mixed_err = SqlArray::parse_pg_text(SqlType::Int4, b"{{1}, 2}")
     .expect_err("mixed subarray and scalar elements must fail");
   assert_eq!(
     err_sqlstate(&mixed_err),

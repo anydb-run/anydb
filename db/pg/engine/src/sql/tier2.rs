@@ -15,7 +15,9 @@ use super::{param::datum_from_text, prelude::*, routine_arg::*, tier2_lit::*, *}
 use crate::{
   engine::{OrgId, RoleId},
   pl_host::{EmbedRoutineHost, HostReq, RoutineTrampoline},
-  tier2::{HioSpill, StmtTriggerReq, check_execute, definer_identity, type_pg_oid},
+  tier2::{
+    HioSpill, StmtTriggerReq, check_execute, definer_identity, node_list_schema_name, type_pg_oid,
+  },
 };
 
 mod pl_call;
@@ -109,13 +111,12 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
           let is_fn = parsed.as_ref().map_or(def.return_type.is_some(), |func| {
             func.kind == FunctionKind::Function
           });
-          let default_schema =
-            match crate::tier2::node_list_schema_name(&parsed_ast.arena, def.name)
-              .and_then(|(schema, _)| schema)
-            {
-              Some(schema) => schema,
-              None => ddl::default_routine_schema(&self.engine, &self.identity.auth, &search_li)?,
-            };
+          let default_schema = match node_list_schema_name(&parsed_ast.arena, def.name)
+            .and_then(|(schema, _)| schema)
+          {
+            Some(schema) => schema,
+            None => ddl::default_routine_schema(&self.engine, &self.identity.auth, &search_li)?,
+          };
           let (sig_text, sig) = self
             .engine
             .tier2

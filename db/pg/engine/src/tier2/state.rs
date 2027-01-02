@@ -612,6 +612,9 @@ impl<V> TableScopedMap<V> {
   }
 }
 
+/// Reverse index `(org, db, channel) -> subscribed session IDs`.
+type ListenIndexMap = RefCell<HashMap<(OrgId, DatabaseId, LocalHipStr<'static>), HashSet<u64>>>;
+
 /// Cohesive process-local Tier-2 catalog of one engine core.
 ///
 /// Every process-local map lives in this one value so a core owns a single
@@ -623,8 +626,7 @@ pub struct Tier2Catalog<B: KvStore> {
   /// Listener sets and pending deliveries, keyed by session identifier.
   pub(crate) session_map: RefCell<HashMap<u64, session::SessionTier2>>,
   /// Reverse index `(org, db, channel) -> subscribed session IDs` (`GV8_10`).
-  pub(crate) listen_index:
-    RefCell<HashMap<(OrgId, DatabaseId, LocalHipStr<'static>), HashSet<u64>>>,
+  pub(crate) listen_index: ListenIndexMap,
   /// Unified routine catalog storing both PL/pgSQL and SQL routines.
   pub(crate) func_map: RoutineView,
   /// Memoized `pg_proc.prorettype` of PL function bodies, keyed by

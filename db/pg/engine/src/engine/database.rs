@@ -21,6 +21,13 @@ use crate::{
 /// Bounded retry count when a candidate database identifier was already used.
 const DB_CREATE_RETRY_CNT: usize = 8;
 
+/// Database connection/template flags applied atomically on creation.
+#[derive(Clone, Copy)]
+pub(crate) struct CreateDbOptions {
+  pub(crate) allow_connections: bool,
+  pub(crate) is_template: bool,
+}
+
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> {
   /// Ensures one database exists, creating it with `owner_role_id` when missing.
   ///
@@ -177,7 +184,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
       physical_name: name,
       ready: ext.is_some(),
     };
-    let created = install_database_seed(&self.catalog.kv, req, budget).await?;
+    let created =
+      install_database_seed(&self.catalog.kv, &self.catalog.sys_id, req, budget).await?;
     let (meta, ts) = if let Some(new_db) = created {
       new_db
     } else {
@@ -235,19 +243,32 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
     budget: TimeoutBudget,
   ) -> Result<DatabaseMeta> {
     self
-      .create_database_with_connections(org_id, name, owner_role_id, true, budget)
+      .create_database_with_options(
+        org_id,
+        name,
+        owner_role_id,
+        CreateDbOptions {
+          allow_connections: true,
+          is_template: false,
+        },
+        budget,
+      )
       .await
   }
 
   /// Publish the initial connection policy atomically with the database catalog row.
-  pub(crate) async fn create_database_with_connections(
+  pub(crate) async fn create_database_with_options(
     &self,
     org_id: OrgId,
     name: &str,
     owner_role_id: RoleId,
-    allow_connections: bool,
+    opts: CreateDbOptions,
     budget: TimeoutBudget,
   ) -> Result<DatabaseMeta> {
+    let CreateDbOptions {
+      allow_connections,
+      is_template,
+    } = opts;
     let normalized = normalize_db_name(name);
     let prior_local = self.catalog.dir.borrow().database(org_id, normalized);
     let tenant_id = TenantId::new(org_id.get())
@@ -268,6 +289,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EngineCtx<B, P> 
       let (mut meta, schema, marker) =
         database_seed(org_id, normalized, db_id, pg_oid, owner_role_id);
       meta.allow_connections = allow_connections;
+      meta.is_template = is_template;
       match self
         .catalog
         .kv
@@ -448,6 +470,7 @@ async fn check_database_owner(txn: &impl RelTxn, tenant: TenantId, role: RoleId)
 /// Returns the new descriptor and commit timestamp only for the winning installer.
 pub(super) async fn install_database_seed<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
+  sys_id: &SysIdAllocator<KvAutoIdStore<B>>,
   req: PgDbInstall<'_>,
   budget: TimeoutBudget,
 ) -> Result<Option<(DatabaseMeta, Tso)>> {
@@ -459,12 +482,7 @@ pub(super) async fn install_database_seed<B: KvStore + Clone + 'static>(
     ready,
   } = req;
   let pg_oid = if !ready {
-    pinned(|| {
-      catalog
-        .sys_id
-        .next_oid(org_id, DatabaseId::new(0), now_ms(), budget)
-    })
-    .await?
+    pinned(|| sys_id.next_oid(org_id, DatabaseId::new(0), now_ms(), budget)).await?
   } else {
     0
   };

@@ -138,6 +138,8 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         Ok(()) => {
           if self.txn.state == TransactionStatus::Idle {
             pinned(|| self.guard_statement_table_locks_retry(budget, abort)).await
+          } else if !matches!(parsed.stmt(stmt_id), Stmt::Copy(_) | Stmt::Transaction(_)) {
+            pinned(|| self.guard_statement_table_locks(budget)).await
           } else {
             Ok(())
           }

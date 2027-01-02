@@ -412,10 +412,10 @@ fn gv6_74_pub_srf_and_replica_identity_go_through_sql_engine() -> TestResult {
        ORDER BY c.relname",
     )
     .await?;
-    let rel_names: Vec<&str> = pub_tbl_rows.iter().map(|r| cell_txt(r, 0)).collect();
-    assert!(!rel_names.contains(&"gv6_74_part"));
-    assert!(rel_names.contains(&"gv6_74_part_0"));
-    assert!(rel_names.contains(&"gv6_74_probe"));
+    let rel_names: Vec<String> = pub_tbl_rows.iter().map(|r| cell_txt(r, 0)).collect();
+    assert!(!rel_names.iter().any(|name| name == "gv6_74_part"));
+    assert!(rel_names.iter().any(|name| name == "gv6_74_part_0"));
+    assert!(rel_names.iter().any(|name| name == "gv6_74_probe"));
 
     // Verify `pg_get_replica_identity_index` for DEFAULT PK, USING INDEX, and FULL.
     let ri_rows = run_sql(
@@ -452,9 +452,7 @@ fn gv6_29_missing_or_dropped_publication_never_matches_bare_table_names() -> Tes
       .await?;
     let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
-    let auth = try_auth_lookup(org, database, role)
-      .ok_or("auth lookup failed")?
-      .identity;
+    let auth = try_auth_lookup(org, database, role)?.identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     run_sql(

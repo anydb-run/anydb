@@ -12,9 +12,7 @@ use core::{
   str::from_utf8,
 };
 
-use anydb_plugin_core::{
-  SQLSTATE_CHARACTER_NOT_IN_REPERTOIRE, SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED,
-};
+use anydb_plugin_core::{SQLSTATE_CHARACTER_NOT_IN_REPERTOIRE, SQLSTATE_DATA_EXCEPTION};
 use byte_hex::{decode_hex_array, encode_hex_into_fixed};
 
 pub use self::convert::{datum_to_pg_datum, owned_to_pg_datum, pg_datum_to_owned};

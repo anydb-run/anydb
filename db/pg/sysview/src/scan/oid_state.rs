@@ -651,7 +651,7 @@ pub(super) fn non_table_owner_id<S: MetaSource>(
   obj_id: u64,
   schema_id: SchemaId,
 ) -> RoleId {
-  source
+  let resolved = source
     .obj_owner_id(scope.org, scope.db, kind, obj_id)
     .or_else(|| {
       source
@@ -662,8 +662,12 @@ pub(super) fn non_table_owner_id<S: MetaSource>(
       source
         .database_by_id(scope.org, scope.db)
         .map(|database| database.owner_role_id)
-    })
-    .map_or(RoleId::new(10), |id| id)
+    });
+  let mut owner = RoleId::new(10);
+  if let Some(id) = resolved {
+    owner = id;
+  }
+  owner
 }
 
 /// Resolves a role's display name by `RoleId`, returning empty string when absent.
@@ -671,27 +675,4 @@ pub(super) fn role_name_by_id<S: MetaSource>(source: &S, org: OrgId, role_id: Ro
   source
     .role_by_id(org, role_id)
     .map_or(String::new(), |role| role.name.as_str().to_owned())
-}
-
-/// Name of the owning role of a schema-scoped object, following the same
-/// schema-owner-then-database-owner chain.
-///
-/// A missing role row renders as the empty name: the catalog has no role to
-/// report, and inventing the session user would forge the owner.
-pub(super) fn owner_role_name<S: MetaSource>(
-  source: &S,
-  scope: Scope,
-  schema_id: SchemaId,
-) -> String {
-  let role_id = source
-    .schema_by_id(scope.org, scope.db, schema_id)
-    .map(|schema| schema.owner_role_id)
-    .or_else(|| {
-      source
-        .database_by_id(scope.org, scope.db)
-        .map(|database| database.owner_role_id)
-    });
-  role_id.map_or(String::new(), |role_id| {
-    role_name_by_id(source, scope.org, role_id)
-  })
 }

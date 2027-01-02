@@ -24,6 +24,8 @@ use super::{
   routine::{expr_unquoted_text, schema_id_for_name},
 };
 use crate::engine::OrgId;
+#[cfg(feature = "pg_abi")]
+use crate::engine::PRIV_DB_CREATE;
 
 /// Registers every `CREATE TYPE` declared by a native extension script and returns its names.
 ///
@@ -100,13 +102,11 @@ pub(super) async fn install_named_extension<
     budget,
   } = req;
   let db_id = DatabaseId::new(auth.db_id.get());
-  super::acl_check::require_db_privilege(engine, auth, crate::engine::PRIV_DB_CREATE, budget)
-    .await?;
-  let schema_name = match schema {
-    Some(name) => name,
-    None => "public",
+  super::acl_check::require_db_privilege(engine, auth, PRIV_DB_CREATE, budget).await?;
+  let target_schema_id = match schema {
+    Some(schema_name) => schema_id_for_name(engine, auth, schema_name)?,
+    None => schema_id_for_name(engine, auth, "public")?,
   };
-  let target_schema_id = schema_id_for_name(engine, auth, schema_name)?;
   super::acl_object::require_schema_create_acl(engine, auth, target_schema_id, budget).await?;
   super::database_role::require_superuser(auth, "create extension")?;
   // A preinstalled built-in already lives in the registry, so the cascade

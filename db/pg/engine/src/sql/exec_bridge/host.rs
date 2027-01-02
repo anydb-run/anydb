@@ -6,15 +6,17 @@ use std::borrow::Cow;
 use anydb_base::{DatabaseId, now_instant};
 use anydb_pg_sysview::{
   ActivityMeta, AdvisoryRemote, BackendSignal, ClusterRuntime, ClusterSource, ReplicationMeta,
+  SnapshotSource,
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::TenantId;
 
-use super::{prelude::*, *};
+use super::{host_snap::build_snapshot_source, prelude::*, *};
 use crate::{
-  engine::EngineCtx,
+  engine::{EngineCtx, SysViewSnapKey},
   pl_host::{UdfHook, build_udf_def},
+  sql::repl_pub::pub_srf_plugin_def_li,
 };
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> BridgeCtx<'_, B, P> {
@@ -232,7 +234,7 @@ pub(super) fn build_plugin_reg_for_query<
   // mutate the registry of the call context, and a clone of the shared core
   // registry would let one session's GUC escape into sibling sessions.
   let mut merged = engine.plugin.reg.borrow().scoped_view(scope);
-  for def in crate::sql::repl_pub::pub_srf_plugin_def_li() {
+  for def in pub_srf_plugin_def_li() {
     merged.register_func(def);
   }
   for routine in sql_li {
@@ -267,3 +269,42 @@ pub(super) fn build_sql_udf_plugin_def<
 
 pub(super) use super::sys_host::build_sys_host_if_needed_with_pl;
 pub(crate) use super::sys_host::{PartSysHostReq, build_sys_host_for_part};
+
+/// Returns an epoch-cached shared [`SnapshotSource`] for `catalog`, rebuilding
+/// only when one of the governing catalog, ACL, routine, partition, or plugin epochs changed.
+pub(super) fn cached_snapshot_source<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static>(
+  engine: &EngineCtx<B, P>,
+  auth: &SessionIdentity,
+  catalog: &EmbedCatalog,
+) -> PgResult<Rc<SnapshotSource>> {
+  if !catalog.is_shared {
+    return Ok(Rc::new(build_snapshot_source(engine, auth, catalog)?));
+  }
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let db_id = DatabaseId::new(auth.db_id.get());
+  let role_id = RoleId::new(auth.principal_id.get());
+  let (routine_epoch, part_epoch) = engine.tier2.sysview_epoch();
+  let key = SysViewSnapKey {
+    org_id,
+    db_id,
+    role_id,
+    catalog_epoch: engine.db_epoch(org_id, db_id),
+    acl_epoch: engine.catalog.acl.borrow().epoch(),
+    routine_epoch,
+    part_epoch,
+    plugin_epoch: engine.plugin.host.epoch(),
+  };
+  if let Some(cached) = engine.catalog.sysview_snap_cache.get(&key) {
+    return Ok(cached);
+  }
+  let built = Rc::new(build_snapshot_source(engine, auth, catalog)?);
+  if let Err(err) =
+    engine
+      .catalog
+      .sysview_snap_cache
+      .insert(key, Rc::clone(&built), catalog.approx_bytes())
+  {
+    log::debug!("sysview snapshot cache insert skipped: {err:?}");
+  }
+  Ok(built)
+}

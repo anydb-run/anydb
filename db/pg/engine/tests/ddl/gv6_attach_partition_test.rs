@@ -198,7 +198,6 @@ fn failed_attach_rekey_preserves_original_phys_and_rows() -> TestResult {
 fn gv6_97_create_index_on_only_stages_in_txn_and_rejects_concurrently() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (engine, mut session, org_id, db_id) = new_session().await?;
     run(
       &mut session,
@@ -250,9 +249,7 @@ fn gv6_30_drop_partition_tree_checks_child_owner_and_fault_preserves_tier2() -> 
       .await?;
     let org_id = OrgId::new(org.tenant_id);
     let db_id = db.db_id;
-    let admin_auth = try_auth_lookup(org, db, admin_role)
-      .ok_or("admin auth lookup failed")?
-      .identity;
+    let admin_auth = try_auth_lookup(org, db, admin_role)?.identity;
     let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_auth);
     run(
       &mut admin,
@@ -302,8 +299,7 @@ fn gv6_30_drop_partition_tree_checks_child_owner_and_fault_preserves_tier2() -> 
     assert!(
       engine
         .tier2
-        .part_snapshot_for_table(org_id, db_id, parent_id.get())
-        .is_some(),
+        .has_partition_scheme(org_id, db_id, parent_id.get()),
       "parent tier2 partition snapshot must survive failed DROP TABLE"
     );
     assert_eq!(
@@ -314,10 +310,9 @@ fn gv6_30_drop_partition_tree_checks_child_owner_and_fault_preserves_tier2() -> 
     // Retry succeeds cleanly and drops the whole tree.
     run(&mut admin, "DROP TABLE s_part.p").await?;
     assert!(
-      engine
+      !engine
         .tier2
-        .part_snapshot_for_table(org_id, db_id, parent_id.get())
-        .is_none()
+        .has_partition_scheme(org_id, db_id, parent_id.get())
     );
     assert_eq!(
       err_sqlstate(&mut admin, "SELECT * FROM s_part.c").await?,
@@ -342,9 +337,7 @@ fn gv6_126_and_124_atomic_partition_and_view_rename_fault_safe() -> TestResult {
     let (org, db, admin_role) = engine
       .seed("gv6_126_org", "ren_db", "admin", TimeoutCeiling::default())
       .await?;
-    let auth = try_auth_lookup(org, db, admin_role)
-      .ok_or("admin auth lookup failed")?
-      .identity;
+    let auth = try_auth_lookup(org, db, admin_role)?.identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     run(

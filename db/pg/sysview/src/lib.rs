@@ -57,8 +57,8 @@ pub use source::{
   ClusterSource, DefaultAclMeta, ExtensionMeta, MetaSource, PRIV_ALL, PRIV_COLUMN_ALL, PRIV_DELETE,
   PRIV_INSERT, PRIV_REFERENCES, PRIV_SELECT, PRIV_TRIGGER, PRIV_TRUNCATE, PRIV_UPDATE,
   PgRoleConfig, PgRoleEdge, PgRoleMeta, PhysicalClamp, PublicationMeta, PublicationTableMeta,
-  ReplicationMeta, ReplicationSlotMeta, RoutineMeta, SessionAuth, SnapshotSource, SubscriptionMeta,
-  TableAclEntry, TableUsage, TriggerMeta, UsageBucket, UsageCounter, UsageDbSummary,
-  UsageOrgSummary, UsageSnapshot, UsageUserSummary, schema_pg_oid,
+  ReplicationMeta, ReplicationSlotMeta, RoutineMeta, SessionAuth, SharedSnapshotParts,
+  SnapshotSource, SubscriptionMeta, TableAclEntry, TableUsage, TriggerMeta, UsageBucket,
+  UsageCounter, UsageDbSummary, UsageOrgSummary, UsageSnapshot, UsageUserSummary, schema_pg_oid,
 };
 pub use usage::pg_size_pretty;

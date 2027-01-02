@@ -374,6 +374,21 @@ pub enum AlterActionDetail {
   SequenceLogged(bool),
   /// Firing mode of the rewrite rule named by `AlterAction::name`.
   RuleState(TriggerEnable),
+  /// `REPLICA IDENTITY { DEFAULT | FULL | NOTHING | USING INDEX <name> }`.
+  ReplicaIdentity(ReplicaIdentityMode),
+}
+
+/// Target mode of `ALTER TABLE ... REPLICA IDENTITY`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplicaIdentityMode {
+  /// `REPLICA IDENTITY DEFAULT`.
+  Default,
+  /// `REPLICA IDENTITY FULL`.
+  Full,
+  /// `REPLICA IDENTITY NOTHING`.
+  Nothing,
+  /// `REPLICA IDENTITY USING INDEX <name>`.
+  UsingIndex,
 }
 
 /// Firing mode set by `ALTER TABLE ... ENABLE/DISABLE [...] TRIGGER`.
@@ -453,6 +468,8 @@ pub enum AlterActionKind {
   AttachPartition,
   /// `DETACH PARTITION`.
   DetachPartition,
+  /// `REPLICA IDENTITY`.
+  ReplicaIdentity,
   /// Unmodelled action.
   Generic,
 }

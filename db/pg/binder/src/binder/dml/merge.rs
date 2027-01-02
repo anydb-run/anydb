@@ -43,6 +43,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
             col_len,
             table_id: None,
           }],
+          named_out_cols: false,
           lateral: false,
           uses_outer: out.uses_outer,
         }

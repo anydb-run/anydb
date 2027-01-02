@@ -438,6 +438,14 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
       })
   }
 
+  /// Reports whether `root_table_id` owns a loaded partition scheme.
+  pub fn has_partition_scheme(&self, org_id: OrgId, db_id: DatabaseId, root_table_id: u64) -> bool {
+    self
+      .part_map
+      .borrow()
+      .contains_key(&(org_id, db_id, TableId::new(root_table_id)))
+  }
+
   /// Builds a hash partition directory for `table`.
   ///
   /// # Errors

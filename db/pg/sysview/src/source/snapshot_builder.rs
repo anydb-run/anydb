@@ -31,6 +31,7 @@ impl SnapshotSource {
     } else {
       config.global = setting_li;
     }
+    self.catalog_epoch = self.catalog_epoch.saturating_add(1);
   }
 
   /// Attaches the org role membership pairs `(granted role, member role)`.
@@ -83,6 +84,7 @@ impl SnapshotSource {
       }
       None => grant_li.push((role_id, bits, grant_option_bits & bits, grantor)),
     }
+    self.catalog_epoch = self.catalog_epoch.saturating_add(1);
   }
 
   /// Records one explicit column-level grant `(role_id, bits, grant_option_bits, grantor)`.
@@ -106,6 +108,7 @@ impl SnapshotSource {
       }
       None => grant_li.push((role_id, bits, grant_option_bits & bits, grantor)),
     }
+    self.catalog_epoch = self.catalog_epoch.saturating_add(1);
   }
 
   /// Records the bound `(ref_index_oid, ref_is_pk)` for one foreign-key constraint.
@@ -121,6 +124,7 @@ impl SnapshotSource {
       (self.org_id.get(), db_id.get(), table_id.get(), con_oid),
       (ref_index_oid, ref_is_pk),
     );
+    self.catalog_epoch = self.catalog_epoch.saturating_add(1);
   }
 
   /// Records one explicit non-table object grant `(kind, obj_id)` with `grantor`.
@@ -145,6 +149,7 @@ impl SnapshotSource {
       }
       None => grant_li.push((role_id, bits, grant_option_bits & bits, grantor)),
     }
+    self.catalog_epoch = self.catalog_epoch.saturating_add(1);
   }
 
   /// Marks `(kind, obj_id)` as having an explicit (possibly empty) ACL record.
@@ -152,6 +157,7 @@ impl SnapshotSource {
     self
       .obj_acl_explicit
       .insert((self.org_id.get(), db_id.get(), kind, obj_id));
+    self.catalog_epoch = self.catalog_epoch.saturating_add(1);
   }
 
   /// Records the explicit owner role of one non-table object `(kind, obj_id)`.
@@ -159,6 +165,7 @@ impl SnapshotSource {
     self
       .obj_owner_map
       .insert((self.org_id.get(), db_id.get(), kind, obj_id), owner);
+    self.catalog_epoch = self.catalog_epoch.saturating_add(1);
   }
 
   /// Appends one `ALTER DEFAULT PRIVILEGES` entry for `db_id`.
@@ -168,6 +175,22 @@ impl SnapshotSource {
       .entry((self.org_id.get(), db_id.get()))
       .or_default()
       .push(entry);
+    self.catalog_epoch = self.catalog_epoch.saturating_add(1);
+  }
+
+  /// Registers declarative partition strategy and key columns for `table_oid`.
+  pub fn push_partition_key(
+    &mut self,
+    db_id: DatabaseId,
+    table_oid: u32,
+    strategy: PartitionStrategy,
+    key_col_li: Vec<String>,
+  ) {
+    self.partition_key_map.insert(
+      (self.org_id.get(), db_id.get(), table_oid),
+      (strategy, key_col_li),
+    );
+    self.catalog_epoch = self.catalog_epoch.saturating_add(1);
   }
 
   /// Attaches display names for orgs outside the modeled one.
@@ -379,6 +402,7 @@ impl SnapshotSource {
     let slot = self.table_li.len();
     Rc::make_mut(&mut self.table_li).push(table);
     self.index_table(slot);
+    self.catalog_epoch = self.catalog_epoch.saturating_add(1);
   }
 
   /// Records the defining SQL of one view in the first database.

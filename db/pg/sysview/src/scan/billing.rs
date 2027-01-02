@@ -51,7 +51,7 @@ pub(super) fn resolve_state<S: MetaSource>(
       org_li: role_org_li(ctx, source, scope_li),
       org_index: 0,
       index: 0,
-      oid_map: HashMap::default(),
+      oid_map: Vec::new(),
     })),
     RelSource::Catalog(CatalogKind::Role | CatalogKind::AuthId) => {
       State::Role(Box::new(RoleCursor {

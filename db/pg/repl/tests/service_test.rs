@@ -673,29 +673,35 @@ fn gv6_29_failed_start_replication_does_not_overwrite_pub_name_li() {
 
   runtime.block_on(Box::pin(async {
     // Missing slot / invalid protocol version both reject before changing backend pub_name_li.
-    let _ = service
-      .handle_command(
-        &sess,
-        "START_REPLICATION SLOT missing_slot LOGICAL 0/0 (proto_version '4', publication_names 'attacker_pub')",
-        TimeoutBudget::empty(),
-        &abort,
-      )
-      .await
-      .expect_err("missing slot must fail");
+    assert!(
+      service
+        .handle_command(
+          &sess,
+          "START_REPLICATION SLOT missing_slot LOGICAL 0/0 (proto_version '4', publication_names 'attacker_pub')",
+          TimeoutBudget::empty(),
+          &abort,
+        )
+        .await
+        .is_err(),
+      "missing slot must fail"
+    );
     assert_eq!(
       backend.inner.borrow().pub_name_li,
       vec![String::from("kept_pub")]
     );
 
-    let _ = service
-      .handle_command(
-        &sess,
-        "START_REPLICATION SLOT existing_slot LOGICAL 0/0 (proto_version '1', streaming 'on', publication_names 'attacker_pub')",
-        TimeoutBudget::empty(),
-        &abort,
-      )
-      .await
-      .expect_err("v1 + streaming must fail");
+    assert!(
+      service
+        .handle_command(
+          &sess,
+          "START_REPLICATION SLOT existing_slot LOGICAL 0/0 (proto_version '1', streaming 'on', publication_names 'attacker_pub')",
+          TimeoutBudget::empty(),
+          &abort,
+        )
+        .await
+        .is_err(),
+      "v1 + streaming must fail"
+    );
     assert_eq!(
       backend.inner.borrow().pub_name_li,
       vec![String::from("kept_pub")]

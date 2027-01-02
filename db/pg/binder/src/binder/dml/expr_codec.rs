@@ -4,6 +4,8 @@
 //! stripping (`Cast`, `Collate`, `AtTimeZone`, `_ => "expr"`) with a bijective
 //! node-tagged binary representation validated by [`decode_index_expr_raw_exact`].
 
+use core::result::Result as CoreResult;
+
 use anydb_pg_parser::{
   AstArena, Expr, ExprAstId, IndexElem, JsonEncoding, Literal, Node, NodeId, NodeList, OrderByItem,
   TypeName, UnaryOp,
@@ -108,7 +110,7 @@ pub fn encode_index_expr_raw(elem_li: &[CanonicalIndexElem]) -> Vec<u8> {
 /// Decodes and validates a canonical `IndexMeta::expr_raw` payload with exact trailing-byte rejection.
 pub(crate) fn decode_index_expr_raw_exact(
   raw: &[u8],
-) -> core::result::Result<Vec<CanonicalIndexElem>, &'static str> {
+) -> CoreResult<Vec<CanonicalIndexElem>, &'static str> {
   if raw.get(..CANONICAL_MAGIC.len()) != Some(&CANONICAL_MAGIC) {
     return Err("invalid canonical index expression header");
   }
@@ -134,7 +136,10 @@ pub(crate) fn decode_index_expr_raw_exact(
 }
 
 fn push_len(buf: &mut Vec<u8>, len: usize) {
-  let raw = u32::try_from(len).map_or(u32::MAX, |v| v);
+  let mut raw = u32::MAX;
+  if let Ok(v) = u32::try_from(len) {
+    raw = v;
+  }
   buf.extend_from_slice(&raw.to_le_bytes());
 }
 

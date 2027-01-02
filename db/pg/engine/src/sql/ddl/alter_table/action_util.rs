@@ -228,3 +228,80 @@ pub(super) fn rename_column_in(
   embed.meta.column_li[col_idx].name = LocalHipStr::from(new_n);
   Ok(false)
 }
+
+/// Applies `ALTER TABLE ... REPLICA IDENTITY` to `embed` after verifying
+/// ownership, index eligibility, and non-null key columns.
+pub(super) fn apply_replica_identity(
+  auth: &SessionIdentity,
+  arena: &AstArena<'_>,
+  action: &AlterAction,
+  table_name: &str,
+  embed: &mut EmbedTable,
+) -> PgResult<()> {
+  require_table_owner(auth, embed.meta.owner, table_name, "alter table")?;
+  if !action.tail.trim().is_empty() {
+    return Err(pg_error(
+      SQLSTATE_SYNTAX_ERROR,
+      format!("syntax error at or near \"{}\"", action.tail.trim()),
+    ));
+  }
+  let AlterActionDetail::ReplicaIdentity(mode) = action.detail else {
+    return Err(pg_error(
+      SQLSTATE_SYNTAX_ERROR,
+      "invalid REPLICA IDENTITY option",
+    ));
+  };
+  match mode {
+    ReplicaIdentityMode::Default => {
+      embed.meta.replica_identity = ReplicaIdentity::Default;
+      embed.meta.replica_identity_index_id = None;
+    }
+    ReplicaIdentityMode::Full => {
+      embed.meta.replica_identity = ReplicaIdentity::Full;
+      embed.meta.replica_identity_index_id = None;
+    }
+    ReplicaIdentityMode::Nothing => {
+      embed.meta.replica_identity = ReplicaIdentity::Nothing;
+      embed.meta.replica_identity_index_id = None;
+    }
+    ReplicaIdentityMode::UsingIndex => {
+      let idx_name = node_list_name(arena, action.name)?;
+      let idx = embed
+        .meta
+        .index_li
+        .iter()
+        .find(|idx| idx.state.is_public() && idx.name.as_str() == idx_name)
+        .ok_or_else(|| {
+          pg_error(
+            SQLSTATE_UNDEFINED_OBJECT,
+            format!("index \"{idx_name}\" for table \"{table_name}\" does not exist"),
+          )
+        })?;
+      if !idx.unique || !idx.is_btree() || idx.pred_raw.is_some() || idx.expr_raw.is_some() {
+        return Err(pg_error(
+          SQLSTATE_INVALID_OBJECT_DEFINITION,
+          format!("cannot use non-unique index \"{idx_name}\" as replica identity"),
+        ));
+      }
+      for &col_id in &idx.key_col_li {
+        let not_null = embed
+          .meta
+          .column_li
+          .iter()
+          .find(|c| !c.dropped && c.col_id == col_id)
+          .is_some_and(|c| c.not_null);
+        if !not_null {
+          return Err(pg_error(
+            SQLSTATE_INVALID_OBJECT_DEFINITION,
+            format!(
+              "index \"{idx_name}\" cannot be used as replica identity because it contains nullable columns"
+            ),
+          ));
+        }
+      }
+      embed.meta.replica_identity = ReplicaIdentity::Index;
+      embed.meta.replica_identity_index_id = Some(idx.index_id);
+    }
+  }
+  Ok(())
+}

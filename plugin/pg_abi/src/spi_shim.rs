@@ -17,7 +17,7 @@ use anydb_plugin_core::{
   SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
 };
 use anydb_spi_plugin::{PluginErr, PluginHost, PluginSqlResult};
-use anydb_spi_type::{OwnedDatum, SqlType};
+use anydb_spi_type::SqlType;
 
 pub use self::text::datum_to_spi_text;
 pub use crate::spi_status::spi_result_code_string;

@@ -399,11 +399,11 @@ pub unsafe extern "C" fn anydb_abi_define_custom_guc(req: *const DefineCustomGuc
         };
         let guc_key = name_raw.to_ascii_lowercase();
         drop(name_raw);
+        let mut boot = String::new();
         // SAFETY: `cstr_opt` guards null.
-        let boot = match unsafe { cstr_opt(r.str_boot) } {
-          Some(s) => s,
-          None => String::new(),
-        };
+        if let Some(s) = unsafe { cstr_opt(r.str_boot) } {
+          boot = s;
+        }
         let cached = GUC_STORE.with(|store| {
           store
             .borrow()

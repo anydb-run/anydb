@@ -4,15 +4,16 @@ use std::rc::Rc;
 
 use anydb_base::DatabaseId;
 use anydb_exec::{Error as ExecError, PkScanPart, Result as ExecResult};
+use anydb_partition::PartitionDirectory;
 use anydb_plan::opt::index::is_index_usable;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{TenantPlaneSpi, sys_table_id};
 use anydb_spi_type::TableId as SpiTableId;
-use anydb_store::ReadShape;
+use anydb_store::{ReadShape, SqlTxnHandle};
 
 use super::{
   LeafOuter,
-  ctx::{PlanCompileCfg, compile_plan_rc_with_spi},
+  ctx::{GucUpdateLi, PlanCompileCfg, compile_plan_rc_with_spi},
   index_scan::HnswExecCfg,
   prelude::*,
   range::prune_partition_phys_li,
@@ -94,7 +95,7 @@ pub(super) fn scan_out_ty(
 }
 
 struct LeafEnv<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> {
-  txn: SqlTxn<B>,
+  txn: SqlTxnHandle<B>,
   effect: Rc<RefCell<EvalEffect>>,
   auth: SessionIdentity,
   shared_slot: Rc<SlotValue>,
@@ -103,8 +104,8 @@ struct LeafEnv<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> {
   engine_rc: Rc<EngineCtx<B, P>>,
   backend_pid: i32,
   transition_table_map: Option<Rc<TransitionTableMap>>,
-  hnsw_guc: Option<Rc<GucMap>>,
-  hnsw_guc_update_li: Rc<RefCell<GucUpdateLi>>,
+  hnsw_guc: Option<Rc<HashMap<String, String>>>,
+  hnsw_guc_update_li: GucUpdateLi,
   hnsw_budget: TimeoutBudget,
   catalog_opt: Option<Rc<EmbedCatalog>>,
   view_li: Vec<ViewEntry>,

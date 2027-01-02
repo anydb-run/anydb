@@ -10,7 +10,7 @@ use anydb_plan::{SchemaMeta, TableSnapshot, ViewMeta};
 use anydb_spi_kv::KvStore;
 use anydb_trigger::{Event, Level, Timing};
 use hipstr::LocalHipStr;
-use ihash::{HashMap, HashSet, HashSetExt};
+use ihash::{HashMap, HashSet};
 
 use super::{
   util::{alloc_noncolliding_oid, nonzero_u32},

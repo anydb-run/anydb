@@ -4,14 +4,19 @@ use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, TableId, TimeoutBud
 use anydb_catalog::{Catalog, MetaKind, MetaObject, meta_object_key};
 use anydb_spi_kv::KvStore;
 
-use super::codec::corrupt;
+use super::{
+  codec::corrupt,
+  ext_codec::{DecodedExtPayload, decode_ext_payload},
+};
 use crate::{
   Result,
   engine::{
-    ACL_SCHEMA_ID, ColAclPayload, ObjAclKind, ObjAclPayload, ObjOwnerPayload, TableAclGrant,
-    TableAclPayload, seed_id,
+    ColAclPayload, ObjAclKind, ObjAclPayload, ObjOwnerPayload, TableAclGrant, TableAclPayload,
+    seed_id,
   },
 };
+
+const ACL_SCHEMA_ID: SchemaId = SchemaId::new(0);
 
 pub(super) fn acl_object_id(namespace: &str, name: &str) -> u64 {
   u64::MAX - seed_id(namespace, name)
@@ -139,6 +144,8 @@ pub(crate) async fn get_obj_owner<B: KvStore + Clone + 'static>(
     return Ok(None);
   };
   let obj = MetaObject::decode(&raw)?;
-  let wire: ObjOwnerWire = icode::decode_exact(&obj.payload)?;
-  Ok(Some(obj_owner_from_wire(wire)?.owner_role_id))
+  match decode_ext_payload(&obj)? {
+    DecodedExtPayload::ObjOwner(owner) => Ok(Some(owner.owner_role_id)),
+    _ => Err(corrupt("invalid object owner payload")),
+  }
 }

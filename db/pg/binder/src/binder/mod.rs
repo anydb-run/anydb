@@ -159,6 +159,8 @@ pub(crate) struct FromOut {
   pub plan: PlanId,
   pub col_li: Vec<BoundColumn>,
   pub relation_li: Vec<RelationBinding>,
+  /// Whether `col_li` comes from declared `OUT` columns rather than an unnamed scalar return.
+  pub named_out_cols: bool,
   /// Whether this subtree is a `LATERAL` source.
   pub lateral: bool,
   /// Whether this subtree reads an enclosing scope.

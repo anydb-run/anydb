@@ -567,7 +567,7 @@ pub(super) async fn publish_only_part_index_in_txn<
   B: KvStore + Clone + 'static,
   P: TenantPlaneSpi + 'static,
 >(
-  engine: &EngineCtx<B, P>,
+  _engine: &EngineCtx<B, P>,
   auth: &SessionIdentity,
   txn: Option<SqlTxnHandle<B>>,
   index_overlay: Option<&IndexOverlayHandle>,

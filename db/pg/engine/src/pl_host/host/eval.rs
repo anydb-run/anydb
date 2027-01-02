@@ -98,14 +98,11 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedRoutineHost
     // a copy held by a live bridge forks from the base snapshot once.
     let resident = replace(&mut *self.catalog.borrow_mut(), base_catalog);
     let mut next_catalog = Rc::unwrap_or_clone(resident);
+    let table_li = Rc::make_mut(&mut next_catalog.table_li);
     let mut table_map = HashMap::default();
     for (meta, source) in transition_map.values() {
-      next_catalog
-        .table_li
-        .retain(|snap| snap.meta.table_id != meta.table_id);
-      next_catalog
-        .table_li
-        .push(TableSnapshot::from_meta(meta.clone()));
+      table_li.retain(|snap| snap.meta.table_id != meta.table_id);
+      table_li.push(TableSnapshot::from_meta(meta.clone()));
       table_map.insert(meta.table_id, (meta.clone(), Rc::clone(source)));
     }
     *self.catalog.borrow_mut() = Rc::new(next_catalog);

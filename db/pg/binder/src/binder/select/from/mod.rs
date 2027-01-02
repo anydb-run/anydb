@@ -37,6 +37,7 @@ impl<C: CatalogView> Binder<'_, C> {
         plan,
         col_li: Vec::new(),
         relation_li: Vec::new(),
+        named_out_cols: false,
         lateral: false,
         uses_outer: false,
       });
@@ -129,8 +130,10 @@ impl<C: CatalogView> Binder<'_, C> {
     let mut out = bound?;
     // A single-column table function aliased without a column list names its
     // output column after the table alias, matching PostgreSQL.
-    let single_col_tf =
-      matches!(item.kind, FromKind::Function(_)) && !item.with_ordinality && out.col_li.len() == 1;
+    let single_col_tf = matches!(item.kind, FromKind::Function(_))
+      && !item.with_ordinality
+      && !out.named_out_cols
+      && out.col_li.len() == 1;
     if matches!(item.kind, FromKind::Function(_))
       && let Some(PlanNode::TableFunc(tf)) = self.plan.node(out.plan)
       && super::super::agg_scope::is_to_record(tf.func)
@@ -198,6 +201,7 @@ impl<C: CatalogView> Binder<'_, C> {
             col_len,
             table_id: None,
           }],
+          named_out_cols: false,
           lateral: false,
           uses_outer: out.uses_outer,
         }
@@ -241,6 +245,7 @@ impl<C: CatalogView> Binder<'_, C> {
         col_len,
         table_id: None,
       }],
+      named_out_cols: false,
       lateral: false,
       uses_outer: body.uses_outer,
     })

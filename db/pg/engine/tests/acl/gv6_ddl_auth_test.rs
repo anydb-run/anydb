@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use hio::MockRuntime;
@@ -24,7 +25,7 @@ async fn setup_engine(
   (
     Rc<MockEngine>,
     MockSession,
-    PgOrgAuth<anydb_mock_kv::spi::ScopedMemKvStore, support::TestPlane>,
+    PgOrgAuth<ScopedMemKvStore, support::TestPlane>,
   ),
   String,
 > {
@@ -114,6 +115,8 @@ fn create_database_enforces_template_and_owner_privileges() -> TestResult {
       &mut admin,
       "CREATE ROLE alice LOGIN PASSWORD 'p' NOSUPERUSER CREATEDB;\
        CREATE ROLE target_grp NOLOGIN;\
+       GRANT anydb_tenant_admin TO alice;\
+       GRANT CONNECT ON DATABASE ctl_db TO alice;\
        CREATE DATABASE secret_db;\
        CREATE DATABASE tpl_db IS_TEMPLATE true;",
     )
@@ -140,7 +143,7 @@ fn create_database_enforces_template_and_owner_privileges() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .database(OrgId::new(admin.identity().tenant_id.get()), "stolen")
+        .database(OrgId::new(admin.auth().tenant_id.get()), "stolen")
         .is_none()
     );
 
@@ -164,8 +167,6 @@ fn pubsub_ddl_enforces_db_table_and_superuser_privileges() -> TestResult {
        CREATE SCHEMA bob_s AUTHORIZATION bob;\
        GRANT CONNECT ON DATABASE pub_db TO alice, bob;\
        CREATE TABLE bob_s.secret (id int PRIMARY KEY);\
-       CREATE TABLE alice_s.own_t (id int PRIMARY KEY);\
-       CREATE TABLE alice_s.own_t2 (id int PRIMARY KEY);\
        CREATE PUBLICATION bob_pub FOR TABLE bob_s.secret;\
        CREATE PUBLICATION all_pub FOR ALL TABLES;\
        CREATE SUBSCRIPTION admin_sub CONNECTION 'host=127.0.0.1 port=1 dbname=x' PUBLICATION all_pub WITH (enabled = false, connect = false, create_slot = false);",
@@ -176,6 +177,12 @@ fn pubsub_ddl_enforces_db_table_and_superuser_privileges() -> TestResult {
       Rc::clone(&engine),
       login(&org_auth, "gv6_pub_org", "alice", "pub_db").await?,
     );
+    exec_all(
+      &mut alice,
+      "CREATE TABLE alice_s.own_t (id int PRIMARY KEY);\
+       CREATE TABLE alice_s.own_t2 (id int PRIMARY KEY);",
+    )
+    .await?;
     assert_eq!(
       err_sqlstate(&mut alice, "CREATE PUBLICATION p_all FOR ALL TABLES").await?,
       "42501"
@@ -432,8 +439,9 @@ fn gv6_106_alter_role_nosuperuser_clears_cap_mask_and_tenant_grant() -> TestResu
     exec_all(
       &mut admin,
       "CREATE ROLE ops SUPERUSER LOGIN PASSWORD 'p';\
-       CREATE ROLE bob LOGIN PASSWORD 'p' NOSUPERUSER;\
+       CREATE ROLE bob LOGIN PASSWORD 'p' NOSUPERUSER CREATEDB;\
        CREATE ROLE alice LOGIN PASSWORD 'p' NOSUPERUSER;\
+       GRANT CONNECT ON DATABASE main_db TO ops, bob;\
        GRANT anydb_tenant_admin TO bob;\
        ALTER ROLE bob WITH CONNECTION LIMIT 5;\
        ALTER ROLE ops NOSUPERUSER;",
@@ -478,11 +486,7 @@ fn gv6_107_alter_owner_to_requires_new_owner_schema_and_db_create() -> TestResul
        CREATE ROLE bob LOGIN PASSWORD 'p' NOSUPERUSER;\
        GRANT bob TO alice;\
        CREATE SCHEMA alice_s AUTHORIZATION alice;\
-       GRANT CONNECT ON DATABASE main_db TO alice, bob;\
-       CREATE TABLE alice_s.t (id int8);\
-       CREATE VIEW alice_s.v AS SELECT id FROM alice_s.t;\
-       CREATE SEQUENCE alice_s.seq;\
-       CREATE FUNCTION alice_s.fn(x int4) RETURNS int4 AS 'SELECT x' LANGUAGE SQL;",
+       GRANT CONNECT ON DATABASE main_db TO alice, bob;",
     )
     .await?;
 
@@ -490,6 +494,14 @@ fn gv6_107_alter_owner_to_requires_new_owner_schema_and_db_create() -> TestResul
       Rc::clone(&engine),
       login(&org_auth, "gv6_107_org", "alice", "main_db").await?,
     );
+    exec_all(
+      &mut alice,
+      "CREATE TABLE alice_s.t (id int8);\
+       CREATE VIEW alice_s.v AS SELECT id FROM alice_s.t;\
+       CREATE SEQUENCE alice_s.seq;\
+       CREATE FUNCTION alice_s.fn(x int4) RETURNS int4 AS 'SELECT x' LANGUAGE SQL;",
+    )
+    .await?;
     for sql in [
       "ALTER TABLE alice_s.t OWNER TO bob",
       "ALTER VIEW alice_s.v OWNER TO bob",

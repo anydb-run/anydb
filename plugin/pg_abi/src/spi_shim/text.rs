@@ -8,7 +8,7 @@ use anydb_base::{
   write_timestamp,
 };
 use anydb_plugin_core::try_jsonb_to_string;
-use anydb_spi_type::{InetAddr, OwnedDatum};
+use anydb_spi_type::{InetAddr, OwnedDatum, SqlType};
 
 use crate::error::AbiError;
 
@@ -115,7 +115,7 @@ pub fn datum_to_spi_text(val: &OwnedDatum) -> StdResult<Option<String>, AbiError
     OwnedDatum::Numeric(_) | OwnedDatum::Array(_) => {
       return Err(AbiError::UnsupportedType(format!(
         "SPI_getvalue: unsupported {} value without type formatter",
-        val.as_datum().sql_type().name()
+        val.as_datum().sql_type().map_or("unknown", SqlType::name)
       )));
     }
   }))

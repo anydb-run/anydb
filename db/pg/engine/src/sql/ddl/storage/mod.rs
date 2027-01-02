@@ -606,6 +606,16 @@ pub(super) fn check_partition_tree_owner<
   Ok(descendant_li)
 }
 
+/// Parameters for [`drop_partition_tree_in`].
+pub(super) struct DropPartitionTreeReq<'a> {
+  pub(super) schema_id: SchemaId,
+  pub(super) table_name: &'a str,
+  pub(super) table_id: TableId,
+  pub(super) old_phys_table_id: i64,
+  pub(super) descendant_li: &'a [PartitionDescendant],
+  pub(super) drop_stats: bool,
+}
+
 /// Drops a table and its pre-validated descendant partition tree bottom-up,
 /// marking the database stale if an intermediate storage failure occurs so
 /// Tier-2 routes and cached descriptors never diverge from KV (`GV6_30`).
@@ -615,14 +625,17 @@ pub(super) async fn drop_partition_tree_in<
 >(
   engine: &EngineCtx<B, P>,
   auth: &SessionIdentity,
-  schema_id: SchemaId,
-  table_name: &str,
-  table_id: TableId,
-  old_phys_table_id: i64,
-  descendant_li: &[PartitionDescendant],
-  drop_stats: bool,
+  req: DropPartitionTreeReq<'_>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
+  let DropPartitionTreeReq {
+    schema_id,
+    table_name,
+    table_id,
+    old_phys_table_id,
+    descendant_li,
+    drop_stats,
+  } = req;
   let org_id = OrgId::new(auth.tenant_id.get());
   let db_id = DatabaseId::new(auth.db_id.get());
   let mut any_dropped = false;

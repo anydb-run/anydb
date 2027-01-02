@@ -78,10 +78,11 @@ fn gv8_02_role_lookup_requires_exact_case_without_scan_fallback() -> TestResult 
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
       try_auth_lookup(org.clone(), db.clone(), role.clone())
-        .ok_or("admin auth lookup failed")?
+        .map_err(|e| format!("admin auth lookup failed: {e}"))?
         .identity,
     );
     exec_ok(&mut sess, r#"CREATE ROLE "Alice" LOGIN PASSWORD 'secret'"#).await?;
+    exec_ok(&mut sess, r#"GRANT CONNECT ON DATABASE main_db TO "Alice""#).await?;
     // Populate SysOrg hot cache before verifying peek_sys exact-case lookup.
     let _ = exec_rows(&mut sess, "SELECT count(*) FROM pg_roles").await?;
 
@@ -141,7 +142,7 @@ fn gv8_06_database_ddl_consumes_structured_ast_options() -> TestResult {
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
       try_auth_lookup(org, db, role)
-        .ok_or("admin auth lookup failed")?
+        .map_err(|e| format!("admin auth lookup failed: {e}"))?
         .identity,
     );
 
@@ -155,7 +156,7 @@ fn gv8_06_database_ddl_consumes_structured_ast_options() -> TestResult {
       "SELECT datallowconn::text FROM pg_database WHERE datname = 'owner'",
     )
     .await?;
-    assert_eq!(rows, vec![vec![Some(String::from("f"))]]);
+    assert_eq!(rows, vec![vec![Some(String::from("false"))]]);
 
     exec_ok(
       &mut sess,
@@ -207,7 +208,7 @@ fn gv8_07_and_gv8_08_and_gv8_11_dml_validation_and_savepoints() -> TestResult {
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
       try_auth_lookup(org, db, role)
-        .ok_or("admin auth lookup failed")?
+        .map_err(|e| format!("admin auth lookup failed: {e}"))?
         .identity,
     );
 
@@ -363,7 +364,7 @@ fn gv8_10_tier2_listen_and_pending_budgets_and_reverse_index() -> TestResult {
     assert!(
       big_pending
         .iter()
-        .all(|(_, _, payload)| payload.as_ref() != "z"),
+        .all(|(_, _, payload)| payload.as_str() != "z"),
       "smaller trailing notification after overflow must not bypass dropped items"
     );
 
@@ -371,7 +372,7 @@ fn gv8_10_tier2_listen_and_pending_budgets_and_reverse_index() -> TestResult {
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
       try_auth_lookup(org, db, _role)
-        .ok_or("admin auth lookup failed")?
+        .map_err(|e| format!("admin auth lookup failed: {e}"))?
         .identity,
     );
     exec_ok(&mut sess, "LISTEN live_ch").await?;
@@ -419,7 +420,7 @@ fn gv7_91_set_constraints_follows_search_path() -> TestResult {
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
       try_auth_lookup(org, db, role)
-        .ok_or("admin auth lookup failed")?
+        .map_err(|e| format!("admin auth lookup failed: {e}"))?
         .identity,
     );
     exec_ok(

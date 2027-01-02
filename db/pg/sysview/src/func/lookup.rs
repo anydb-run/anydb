@@ -199,16 +199,24 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           .replica_identity_index_id
           .and_then(|target_id| table.meta.index(target_id))
           .map(|idx| idx.pg_oid),
-        ReplicaIdentity::Default => table
-          .meta
-          .index_li
-          .iter()
-          .find(|idx| idx.is_primary)
-          .map(|idx| idx.pg_oid)
-          .or_else(|| {
-            let oid_map = cached_db_oid_map(self.ctx, self.source, org, db);
-            synthesized_pk_index(&table, &oid_map).map(|idx| idx.pg_oid)
-          }),
+        ReplicaIdentity::Default => {
+          let pk_name = table
+            .meta
+            .constraint_li
+            .iter()
+            .find(|c| c.kind == ConstraintKind::PrimaryKey)
+            .map(|pk| pk.name.as_str());
+          table
+            .meta
+            .index_li
+            .iter()
+            .find(|idx| pk_name == Some(idx.name.as_str()))
+            .map(|idx| idx.pg_oid)
+            .or_else(|| {
+              let oid_map = cached_db_oid_map(self.ctx, self.source, org, db);
+              synthesized_pk_index(&table, &oid_map).map(|idx| idx.pg_oid)
+            })
+        }
       };
       return Ok(idx_oid.map_or(OwnedDatum::Null, OwnedDatum::Oid));
     }

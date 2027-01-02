@@ -98,6 +98,27 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     }
   }
 
+  fn remove_portal_drop_budget(&mut self, portal: &str) -> Option<TimeoutBudget> {
+    let mut removed = self.plan.portal.remove(portal)?;
+    if let Some(cache) = removed.cache.take() {
+      self.recycle_output_cache(cache);
+    }
+    let stream = removed.stream.take()?;
+    let budget = (!stream.explicit).then_some(stream.budget);
+    drop(stream);
+    budget
+  }
+
+  async fn discard_idle_portal_txn(&mut self, drop_budget: Option<TimeoutBudget>) -> PgResult<()> {
+    if let Some(budget) = drop_budget
+      && !self.txn.explicit
+      && self.txn.state == TransactionStatus::Idle
+    {
+      hio_exec::cold_pin(|| self.discard_idle_txn(budget)).await?;
+    }
+    Ok(())
+  }
+
   pub(super) async fn execute_simple_mode_inner<'s>(
     &'s mut self,
     sql: &str,
@@ -529,7 +550,6 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
 
   async fn close_stmt(&mut self, stmt: &str) -> PgResult<()> {
     self.plan.prepared.remove(stmt);
-    let mut drop_budget = None;
     let portal_key_li: Vec<String> = self
       .plan
       .portal
@@ -537,43 +557,18 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> SqlSessionSpi
       .filter(|(_, portal)| portal.stmt == stmt)
       .map(|(name, _)| name.clone())
       .collect();
+    let mut drop_budget = None;
     for key in portal_key_li {
-      if let Some(mut removed) = self.plan.portal.remove(&key) {
-        if let Some(cache) = removed.cache.take() {
-          self.recycle_output_cache(cache);
-        }
-        if let Some(stream) = removed.stream.take() {
-          if !stream.explicit {
-            drop_budget = Some(stream.budget);
-          }
-          drop(stream);
-        }
+      if let Some(budget) = self.remove_portal_drop_budget(&key) {
+        drop_budget = Some(budget);
       }
     }
-    if let Some(budget) = drop_budget
-      && !self.txn.explicit
-      && self.txn.state == TransactionStatus::Idle
-    {
-      hio_exec::cold_pin(|| self.discard_idle_txn(budget)).await?;
-    }
-    Ok(())
+    self.discard_idle_portal_txn(drop_budget).await
   }
 
   async fn close_portal(&mut self, portal: &str) -> PgResult<()> {
-    if let Some(mut removed) = self.plan.portal.remove(portal) {
-      if let Some(cache) = removed.cache.take() {
-        self.recycle_output_cache(cache);
-      }
-      if let Some(stream) = removed.stream.take() {
-        let explicit = stream.explicit;
-        let budget = stream.budget;
-        drop(stream);
-        if !explicit && !self.txn.explicit && self.txn.state == TransactionStatus::Idle {
-          hio_exec::cold_pin(|| self.discard_idle_txn(budget)).await?;
-        }
-      }
-    }
-    Ok(())
+    let drop_budget = self.remove_portal_drop_budget(portal);
+    self.discard_idle_portal_txn(drop_budget).await
   }
 
   fn set_foreign_key_checks(&mut self, enabled: bool) {

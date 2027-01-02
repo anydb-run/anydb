@@ -14,7 +14,9 @@ mod after;
 mod fire;
 mod registry;
 
-pub(crate) use after::{AfterQueryFrame, AfterTriggerState, ConstraintScopeKey, DeferredScope};
+pub(crate) use after::{
+  AfterQueryFrame, AfterTriggerState, ConstraintScopeKey, DeferredScope, ResolveConstraintScopeReq,
+};
 
 fn trigger_meta_err(err: EngineError) -> String {
   err.to_string()
@@ -123,7 +125,7 @@ pub(crate) struct InsteadOfRowReq<'a, B: KvStore + Clone + 'static, P: TenantPla
 /// Request parameters for firing pending deferred constraint triggers.
 pub(crate) struct DeferredFireReq<'a, B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> {
   pub(crate) after_trigger: &'a Rc<RefCell<AfterTriggerState>>,
-  pub(crate) filter_key_li: Option<&'a [(SchemaId, String)]>,
+  pub(crate) filter_key_li: Option<&'a [ConstraintScopeKey]>,
   pub(crate) host: &'a mut EmbedRoutineHost<B, P>,
   pub(crate) budget: TimeoutBudget,
   pub(crate) abort: &'a AbortToken,

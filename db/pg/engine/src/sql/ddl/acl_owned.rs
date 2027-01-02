@@ -9,7 +9,6 @@ use super::{
   acl_owner_to::persist_non_table_owner,
   parse_util::{node_list_name, node_name},
   prelude::*,
-  storage::drop_one_table_in,
 };
 use crate::engine::{ObjAclKind, OrgId};
 
@@ -140,13 +139,14 @@ async fn drop_owned_table_li<B: KvStore + Clone + 'static, P: TenantPlaneSpi + '
 ) -> PgResult<()> {
   let org_id = OrgId::new(auth.tenant_id.get());
   let db_id = DatabaseId::new(auth.db_id.get());
-  let drop_target_li: Vec<(
+  type DropTargetEntry = (
     SchemaId,
     TableId,
     String,
     i64,
     Vec<super::storage::PartitionDescendant>,
-  )> = {
+  );
+  let drop_target_li: Vec<DropTargetEntry> = {
     let dir = engine.catalog.dir.borrow();
     dir
       .table_li(org_id, db_id)
@@ -183,12 +183,14 @@ async fn drop_owned_table_li<B: KvStore + Clone + 'static, P: TenantPlaneSpi + '
     super::storage::drop_partition_tree_in(
       engine,
       auth,
-      schema_id,
-      &table_name,
-      table_id,
-      phys_id,
-      &descendant_li,
-      false,
+      super::storage::DropPartitionTreeReq {
+        schema_id,
+        table_name: &table_name,
+        table_id,
+        old_phys_table_id: phys_id,
+        descendant_li: &descendant_li,
+        drop_stats: false,
+      },
       budget,
     )
     .await?;

@@ -27,7 +27,7 @@ use crate::{
   deparse::{PartitionBound, PartitionStrategy, RuleMeta, TriggerMeta as DeparseTriggerMeta},
   is_billing_view, is_org_scope_view, is_readonly_system_id, is_system_schema, relation_by_oid,
   relation_in,
-  scan::{OwnedVirtualSysTableScan, owned_exec_error},
+  scan::{OwnedVirtualSysTableScan, info_row::eval_pub_srf, owned_exec_error},
   source::TableAclGrantEntry,
   system_schema_name_of, system_schema_name_of_id, system_schema_of,
 };
@@ -297,6 +297,16 @@ impl PgSysViewProvider {
   pub fn take_advisory_notify(&self) -> Option<Rc<Notify>> {
     self.ctx.advisory_wait.borrow_mut().take()
   }
+
+  /// Evaluates built-in publication catalog set-returning functions against live metadata.
+  pub fn eval_pub_srf(
+    &self,
+    name: &str,
+    arg_li: &[OwnedDatum],
+  ) -> Option<ExecResult<Vec<Vec<OwnedDatum>>>> {
+    let live = self.live_source();
+    eval_pub_srf(&self.ctx, &live, name, arg_li).map(|res| res.map_err(to_exec_error))
+  }
 }
 
 /// Streaming cursor over one PostgreSQL virtual relation.
@@ -497,16 +507,6 @@ impl SysViewHostSpi for PgSysViewProvider {
     if let Some(remote) = &self.ctx.advisory_remote {
       remote.reset_eval();
     }
-  }
-  /// Evaluates built-in publication catalog set-returning functions against live metadata.
-  pub fn eval_pub_srf(
-    &self,
-    name: &str,
-    arg_li: &[OwnedDatum],
-  ) -> Option<ExecResult<Vec<Vec<OwnedDatum>>>> {
-    let live = self.live_source();
-    crate::scan::info_row::eval_pub_srf(&self.ctx, &live, name, arg_li)
-      .map(|res| res.map_err(to_exec_error))
   }
 }
 

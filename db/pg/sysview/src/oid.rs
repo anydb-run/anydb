@@ -260,10 +260,10 @@ pub(crate) fn build_db_oid_map<S: MetaSource>(
   if collect_pub_rel {
     for publication in &pub_li {
       for table in &publication.table_li {
-        let rel_oid = table_by_name
-          .get(&(table.schema.clone(), table.name.clone()))
-          .copied()
-          .map_or(0, |oid| oid);
+        let mut rel_oid = 0;
+        if let Some(&oid) = table_by_name.get(&(table.schema.clone(), table.name.clone())) {
+          rel_oid = oid;
+        }
         pub_rel_cnt += 1;
         pending.push(PendingOid::PubRel {
           pub_oid: publication.oid,
@@ -482,20 +482,24 @@ fn reserve_db_non_table_oids<S: MetaSource>(
 }
 
 /// Allocates collision-free `pg_auth_members.oid` values per organization (`GV6_96`).
-pub(crate) fn build_auth_member_oid_map<S: MetaSource>(
-  source: &S,
-  org: OrgId,
-) -> HashMap<(u32, u32), u32> {
+pub(crate) fn build_auth_member_oid_map<S: MetaSource>(source: &S, org: OrgId) -> Vec<u32> {
   let edge_li = source.role_edge_li(org);
   let mut used: HashSet<u32> = HashSet::with_capacity(edge_li.len());
   for role in source.role_li(org) {
     used.insert(role.pg_oid);
   }
-  let mut out = HashMap::with_capacity(edge_li.len());
-  for edge in &edge_li {
-    out
-      .entry((edge.role, edge.member))
-      .or_insert_with(|| alloc(&mut used, seed(0x6d, edge.role, edge.member)));
+  let mut occurrence: HashMap<(u32, u32, u32), u32> = HashMap::with_capacity(edge_li.len());
+  let mut out = Vec::with_capacity(edge_li.len());
+  for edge in edge_li {
+    let grantor = edge.grantor.unwrap_or(0);
+    let occ = occurrence
+      .entry((edge.role, edge.member, grantor))
+      .or_insert(0);
+    let tag = 0x6d_u32
+      .wrapping_add(grantor.rotate_left(7))
+      .wrapping_add((*occ).rotate_left(17));
+    *occ = occ.saturating_add(1);
+    out.push(alloc(&mut used, seed(tag, edge.role, edge.member)));
   }
   out
 }

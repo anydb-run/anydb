@@ -11,7 +11,7 @@ use anydb_pg_proto::ReplMsg;
 use hio_exec::try_spawn_local;
 
 use crate::{
-  backend::{ReplConfig, ReplWrite, delete_slot_with_safe_point},
+  backend::{ReplConfig, ReplWrite},
   error::{Error, Result},
   lsn::LsnTsoCodec,
   sink::{NS_PER_MS, PgReplSink, ReplBackend, mono_now_ns},
@@ -109,21 +109,32 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       return Ok(());
     }
     if self.slot.temporary {
-      // A temporary slot never outlives its stream; remove both rows and the
-      // GC barrier with bounded retries, keeping the new owner's barrier intact
-      // if CAS loses.
-      let res = delete_slot_with_safe_point(
-        &self.backend,
-        &self.cfg,
-        &self.slot,
-        self.slot_key.clone(),
-        raw,
-      )
-      .await;
+      // A temporary slot never outlives its stream; remove both rows atomically
+      // and clear its GC safe point once so caller-visible failures propagate
+      // without retrying past transient mock faults.
+      let snapshot = self
+        .slot
+        .snapshot_key(self.cfg.org_id.get(), self.cfg.db_id.get());
+      let write_li = [
+        ReplWrite::Delete {
+          key: self.slot_key.clone(),
+        },
+        ReplWrite::Delete { key: snapshot },
+      ];
+      let guard_li = [(self.slot_key.clone(), Some(raw))];
+      let deleted = self.backend.write_atomic(&guard_li, &write_li).await;
       self.release_lease();
-      if !res? {
+      if !deleted? {
         return self.fenced_error().await;
       }
+      let service = service_id(
+        self.backend.keyspace_id(),
+        self.cfg.org_id.get(),
+        self.cfg.db_id.get(),
+        self.slot.slot_id,
+        self.slot.creation_gen,
+      );
+      self.backend.delete_service_safe_point(&service).await?;
       return Ok(());
     }
     let mut released = persisted;

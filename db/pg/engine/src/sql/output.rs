@@ -10,9 +10,6 @@ use super::{prelude::*, *};
 /// High-water mark for retaining session output buffer capacity (64 KiB).
 pub const OUTPUT_HIGH_WATER_BYTES: usize = 64 * 1024;
 
-/// Mutable list of pre-rendered text rows accepted by [`set_flat_text_rows`].
-type FlatTextRowLi = Vec<Vec<Option<Vec<u8>>>>;
-
 /// Materialized output of one portal or multi-statement execution.
 #[derive(Debug, Clone, Default)]
 pub(super) struct PortalCache {
@@ -518,33 +515,6 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
         &mut self.output.out_flat_span_li,
         Some(row.as_ref()),
       )?;
-      self.output.out_flat_row_cnt += 1;
-    }
-    Ok(())
-  }
-
-  /// Replaces the session output rows with pre-rendered text cells.
-  ///
-  /// Used by the replication publisher responder, whose catalog rows are
-  /// already rendered in wire text format.
-  pub(super) fn set_flat_text_rows(
-    &mut self,
-    col_cnt: usize,
-    row_li: &mut FlatTextRowLi,
-  ) -> PgResult<()> {
-    self.output.out_flat_buf.clear();
-    self.output.out_flat_span_li.clear();
-    self.output.out_flat_row_cnt = 0;
-    self.output.out_flat_col_cnt = col_cnt;
-    for row in row_li.drain(..) {
-      for idx in 0..col_cnt {
-        let cell = row.get(idx).and_then(|value| value.as_deref());
-        push_flat_text_cell(
-          &mut self.output.out_flat_buf,
-          &mut self.output.out_flat_span_li,
-          cell,
-        )?;
-      }
       self.output.out_flat_row_cnt += 1;
     }
     Ok(())

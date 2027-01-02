@@ -10,7 +10,11 @@ use anydb_pg_abi::{
   has_pending_error, mem_stat, owned_from_pg_array, parse_created_type_def, reset_pending_error,
   take_pending_error,
 };
-use anydb_spi_type::{DatabaseId, SqlType, TenantId};
+use anydb_spi_type::{DatabaseId, TenantId};
+
+fn tid(raw: u64) -> TenantId {
+  TenantId::new(raw).expect("non-zero tenant id")
+}
 
 const TEXTOID: u32 = 25;
 const INT4OID: u32 = 23;
@@ -62,7 +66,7 @@ unsafe extern "C" {
   ) -> *mut c_void;
   fn cstring_to_text_with_len(s: *const c_char, n: c_int) -> *mut c_void;
   fn pq_endtypsend(buf: *mut RawStringInfo) -> *mut c_void;
-  unsafe extern "C" fn pg_detoast_datum(datum: *mut c_void) -> *mut c_void;
+  fn pg_detoast_datum(datum: *mut c_void) -> *mut c_void;
   fn uuid_in(fcinfo: *mut FunctionCallInfoBaseData) -> usize;
   fn uuid_out(fcinfo: *mut FunctionCallInfoBaseData) -> usize;
   fn numeric_cmp(fcinfo: *mut FunctionCallInfoBaseData) -> usize;
@@ -118,7 +122,7 @@ unsafe fn make_varlena(payload: &[u8]) -> *mut c_void {
 
 #[test]
 fn gv6_27_clear_db_runtime_clears_pending_error_for_db() {
-  let scope = AbiScope::with_gen(TenantId::new(91), DatabaseId::new(7), 3);
+  let scope = AbiScope::with_gen(tid(91), DatabaseId::new(7), 3);
   let _guard = scope.enter();
 
   unsafe extern "C" fn raise_in_scope(_fc: *mut FunctionCallInfoBaseData) -> usize {
@@ -138,14 +142,14 @@ fn gv6_27_clear_db_runtime_clears_pending_error_for_db() {
   assert_eq!(jumped, 1);
   assert!(has_pending_error());
 
-  clear_db_runtime(TenantId::new(91), DatabaseId::new(7));
+  clear_db_runtime(tid(91), DatabaseId::new(7));
   assert!(!has_pending_error());
 }
 
 #[test]
 fn gv6_28_array_bounds_iterator_free_and_v1_nargs_checks() {
   let _host = PgAbiHost::new();
-  let scope = AbiScope::with_gen(TenantId::new(92), DatabaseId::new(1), 1);
+  let scope = AbiScope::with_gen(tid(92), DatabaseId::new(1), 1);
   let _guard = scope.enter();
 
   // 1. array_free_iterator frees allocated iterator and varlena elements without linear leak.
@@ -223,7 +227,7 @@ fn gv6_28_array_bounds_iterator_free_and_v1_nargs_checks() {
 #[test]
 fn gv7_34_and_gv7_53_varlena_bounds_maxdim_and_numeric_truncation() {
   let _host = PgAbiHost::new();
-  let scope = AbiScope::with_gen(TenantId::new(93), DatabaseId::new(1), 1);
+  let scope = AbiScope::with_gen(tid(93), DatabaseId::new(1), 1);
   let _guard = scope.enter();
 
   // 1. Corrupt 4-byte varlena header with total = 2 (< VARHDRSZ = 4) must be rejected.
@@ -295,7 +299,7 @@ fn gv7_34_and_gv7_53_varlena_bounds_maxdim_and_numeric_truncation() {
   }
 
   // 5. pg_detoast_datum must reject compressed varlena (0x02 tag) with 0A000 and
-  // corrupt 4-byte varlena (total_len < 4) preserving SQLSTATE 22023.
+  // corrupt 4-byte varlena (total_len < 4) preserving SQLSTATE 22000 (data_exception).
   unsafe extern "C" fn probe_compressed_detoast(_fc: *mut FunctionCallInfoBaseData) -> usize {
     let bad = 0x02_u32.to_le_bytes();
     // SAFETY: Tests compressed 4B header tag rejection inside trampoline.
@@ -316,7 +320,7 @@ fn gv7_34_and_gv7_53_varlena_bounds_maxdim_and_numeric_truncation() {
   // SAFETY: Protected by C sigsetjmp trampoline.
   unsafe { anydb_abi_call_v1(probe_short_hdr_detoast, null_mut(), &raw mut jumped) };
   assert_eq!(jumped, 1);
-  assert!(matches!(take_pending_error(), AbiError::PgError(ref d) if d.sqlstate == "22023"));
+  assert!(matches!(take_pending_error(), AbiError::PgError(ref d) if d.sqlstate == "22000"));
 
   // 6. construct_md_array must reject elmlen == -1 && !isnull && datum == 0.
   unsafe extern "C" fn probe_null_varlena_elem(_fc: *mut FunctionCallInfoBaseData) -> usize {

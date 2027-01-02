@@ -275,6 +275,7 @@ fn view_matview_sequence_schema_type_acl_and_owner_to_persistence() -> TestResul
       CREATE ROLE alice LOGIN PASSWORD 'p' NOSUPERUSER;
       CREATE ROLE bob LOGIN PASSWORD 'p' NOSUPERUSER;
       CREATE ROLE carol LOGIN PASSWORD 'p' NOSUPERUSER;
+      GRANT bob TO alice;
       GRANT CONNECT, CREATE ON DATABASE main_db TO alice;
       GRANT CONNECT ON DATABASE main_db TO bob, carol;
       "#,

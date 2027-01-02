@@ -144,6 +144,9 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
       return Some(Ok(()));
     }
     if in_txn && (self.txn.explicit || self.txn.shared.is_some()) {
+      if local_has_durable_guards(locks, session) {
+        return None;
+      }
       let all_held = req_li.iter().all(|&(table_id, mode_mask)| {
         let key = (org_id.get(), db_id.get(), table_id.get());
         let mut bits = mode_mask;

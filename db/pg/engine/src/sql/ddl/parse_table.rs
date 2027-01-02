@@ -24,7 +24,10 @@ use super::{
     },
   },
 };
-use crate::sql::dml_host::require_persistable_column_type;
+use crate::{
+  engine::PRIV_SELECT,
+  sql::{dml_host::require_persistable_column_type, exec_bridge::check_one_table_priv},
+};
 
 /// Maps the parsed `MATCH` kind to the catalog match type.
 fn fk_match(kind: Option<RefMatch>) -> FkMatch {
@@ -259,14 +262,7 @@ where
       .collect::<PgResult<Vec<_>>>()?
   };
   for source in &like_source_li {
-    crate::sql::exec_bridge::check_one_table_priv(
-      engine,
-      auth,
-      None,
-      source,
-      crate::engine::PRIV_SELECT,
-      0,
-    )?;
+    check_one_table_priv(engine, auth, None, source, PRIV_SELECT, 0)?;
   }
   let dir = engine.catalog.dir.borrow();
   let like_ctx = LikeExpandCtx {

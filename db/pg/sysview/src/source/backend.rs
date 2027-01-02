@@ -310,11 +310,17 @@ impl MetaSource for SnapshotSource {
 
   fn partition_key(
     &self,
-    _org: OrgId,
-    _db: DatabaseId,
-    _table_oid: u32,
+    org: OrgId,
+    db: DatabaseId,
+    table_oid: u32,
   ) -> Option<(PartitionStrategy, Vec<String>)> {
-    None
+    if org != self.org_id {
+      return None;
+    }
+    self
+      .partition_key_map
+      .get(&(org.get(), db.get(), table_oid))
+      .cloned()
   }
 
   fn partition_bound(

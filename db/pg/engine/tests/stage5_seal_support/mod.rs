@@ -1,6 +1,6 @@
 //! Shared hosts of the Stage 5 routine and trigger seal test.
 
-use std::{cell::RefCell, rc::Rc, str, time::Instant};
+use std::{borrow::Cow, cell::RefCell, rc::Rc, str, time::Instant};
 
 use anydb_base::{OwnedDatum, TimeoutBudget};
 use anydb_catalog::TableMeta;
@@ -264,7 +264,7 @@ impl TriggerHost for SpillTriggerHost {
       loop {
         match iter.next_row().await {
           Some(Ok(_)) => self.counted = self.counted.saturating_add(1),
-          Some(Err(err)) => return Err(Tier2Error::Message(err.to_string())),
+          Some(Err(err)) => return Err(Tier2Error::Message(Cow::Owned(err.to_string()))),
           None => break,
         }
       }
@@ -288,7 +288,7 @@ impl TriggerHost for SpillTriggerHost {
           | RoutineOutput::TriggerNew
           | RoutineOutput::TriggerOld,
         ) => {}
-        Err(err) => return Err(Tier2Error::Message(err.to_string())),
+        Err(err) => return Err(Tier2Error::Message(Cow::Owned(err.to_string()))),
       }
     }
     Ok(())
@@ -296,12 +296,12 @@ impl TriggerHost for SpillTriggerHost {
 
   async fn checkpoint(&mut self) -> Result<(), Tier2Error> {
     if self.abort.is_aborted() {
-      return Err(Tier2Error::Message(
-        "canceling statement due to user request".to_owned(),
-      ));
+      return Err(Tier2Error::Message(Cow::Borrowed(
+        "canceling statement due to user request",
+      )));
     }
     if let Some(kind) = self.budget.expired_kind(Instant::now()) {
-      return Err(Tier2Error::Message(kind.message().to_owned()));
+      return Err(Tier2Error::Message(Cow::Borrowed(kind.message())));
     }
     Ok(())
   }

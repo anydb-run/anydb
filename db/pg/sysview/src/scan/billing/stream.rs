@@ -1,4 +1,5 @@
 use super::*;
+use crate::oid::build_auth_member_oid_map;
 
 impl<S: MetaSource> VirtualSysTableScan<'_, S> {
   /// Advances one streaming `pg_auth_members` scan with `O(R + M)` org indexing.
@@ -11,11 +12,12 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
         return (None, State::Done);
       };
       if cursor.index == 0 {
-        cursor.oid_map = crate::oid::build_auth_member_oid_map(self.source, org);
+        cursor.oid_map = build_auth_member_oid_map(self.source, org);
       }
       if let Some(edge) = self.source.role_edge_li(org).get(cursor.index) {
+        let oid = cursor.oid_map.get(cursor.index).copied();
         cursor.index += 1;
-        if let Some(&oid) = cursor.oid_map.get(&(edge.role, edge.member))
+        if let Some(oid) = oid
           && let Some(row) = auth_member_row(edge, oid, self.lookup.oid)
         {
           return (Some(row), State::AuthMember(Box::new(cursor)));

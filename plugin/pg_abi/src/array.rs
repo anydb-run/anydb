@@ -85,7 +85,7 @@ pub(crate) unsafe fn validate_array_header(array: *const c_void) -> Result<Valid
     ));
   }
   let total_len = ((vl_raw >> 2) & 0x3FFF_FFFF) as usize;
-  if total_len < ARR_HDR_LEN || total_len > MAX_ALLOC_SIZE {
+  if !(ARR_HDR_LEN..=MAX_ALLOC_SIZE).contains(&total_len) {
     return Err(array_data_err(format!(
       "corrupt ArrayType header: invalid total length {total_len}"
     )));
@@ -338,6 +338,7 @@ pub unsafe fn owned_from_pg_array(ptr: *const c_void) -> Result<OwnedArray> {
     return SqlArray::try_empty(SqlType::Text)
       .map_err(|e| AbiError::UnsupportedType(e.to_string()));
   }
+  // SAFETY: Caller contract guarantees `ptr` points to a readable PG `ArrayType`.
   let hdr = unsafe { validate_array_header(ptr) }?;
   let elem_oid = hdr.elemtype;
   let elem_ty = OidMap::from_oid(Oid(elem_oid))

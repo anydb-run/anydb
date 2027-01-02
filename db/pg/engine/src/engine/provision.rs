@@ -2,6 +2,7 @@
 
 use core::str::from_utf8;
 
+use anydb_autoid::{AutoIdCfg, KvAutoIdStore, SysIdAllocator};
 use anydb_base::{AuthCredential, DatabaseId, MetaUsageCtx, OrgId, RoleId, TimeoutBudget};
 use anydb_catalog::Catalog;
 use anydb_pg_proto::{SCRAM_DEFAULT_ITERATION, ServerSecret};
@@ -72,7 +73,12 @@ impl<B: KvStore + Clone + 'static> PgProvision<B> {
   pub async fn install_db(&self, req: PgDbInstall<'_>, budget: TimeoutBudget) -> Result<()> {
     let catalog =
       Catalog::with_capacity_and_meta_usage(self.client.clone(), 1, self.meta_usage.clone())?;
-    install_database_seed(&catalog, req, budget)
+    let sys_id = SysIdAllocator::new(
+      KvAutoIdStore::new(self.client.clone()),
+      AutoIdCfg::default(),
+    )
+    .map_err(Error::from)?;
+    install_database_seed(&catalog, &sys_id, req, budget)
       .await
       .map(|_| ())
   }

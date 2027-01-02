@@ -6,14 +6,18 @@ use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_spi_type::TableId;
-use anydb_store::SqlTxn;
+use anydb_store::{SqlTxn, SqlTxnHandle};
 use hio_exec::cold_pin;
 
 use super::{
   super::{prelude::*, *},
   budget::{delay_abortable, run_with_budget},
 };
-use crate::{engine::OrgId, pl_host::RoutineTrampoline};
+use crate::{
+  engine::OrgId,
+  pl_host::RoutineTrampoline,
+  sql::dml_host::{CopyInPayload, CopyOutPlan},
+};
 
 impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<B, P> {
   pub(super) async fn run_plan_point_update(
@@ -130,12 +134,14 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     let lock_wait_ms = self.effective_timeout().lock_ms;
     let snap_init = pin_slow_snapshot(
       &txn_handle,
-      &fence_li,
-      fence_armed,
-      explicit,
-      fresh_txn,
-      budget,
-      lock_wait_ms,
+      SlowSnapshotPinReq {
+        fence_li: &fence_li,
+        fence_armed,
+        explicit,
+        fresh_txn,
+        budget,
+        lock_wait_ms,
+      },
     )
     .await;
     let (overlay_empty, stmt_read_ts) = match snap_init {
@@ -390,7 +396,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     SqlTxn::<B>::rollback_stmt_txn_pair(pair).await;
     // Staged `set_config` writes only reach the session when the statement
     // succeeds, so a failed statement leaves no partially applied state.
-    let mut guc_write_li = take(&mut *guc_update_li.borrow_mut());
+    let guc_write_li = take(&mut *guc_update_li.borrow_mut());
     // Check before staging effects. Never hide a completed fast-path commit.
     let outcome = outcome.and_then(|value| {
       if !fast_committed.get() {
@@ -463,7 +469,7 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
     }
   }
 
-  async fn finish_slow_outcome(&mut self, req: SlowOutcomeFinishReq<'_>) -> PgResult<()> {
+  async fn finish_slow_outcome(&mut self, req: SlowOutcomeFinishReq<'_, B, P>) -> PgResult<()> {
     let (mut row_li, row_cnt, tag, auto_id_fetch_cnt, explain_text, copy_out, copy_in) = req.res;
     let streaming_copy = copy_out.is_some() || copy_in.is_some();
     if !req.explicit {
@@ -624,18 +630,18 @@ impl<B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> EmbedSqlSession<
   }
 }
 
-type SlowOutcomeTuple = (
+type SlowOutcomeTuple<B, P> = (
   Vec<Vec<OwnedDatum>>,
   usize,
   String,
   u64,
   Option<String>,
-  Option<exec_bridge::CopyOutPlan>,
-  Option<exec_bridge::CopyInPlan>,
+  Option<CopyOutPlan<B, P>>,
+  Option<CopyInPayload>,
 );
 
-struct SlowOutcomeFinishReq<'a> {
-  res: SlowOutcomeTuple,
+struct SlowOutcomeFinishReq<'a, B: KvStore + Clone + 'static, P: TenantPlaneSpi + 'static> {
+  res: SlowOutcomeTuple<B, P>,
   explicit: bool,
   stream_owns_txn: bool,
   stmt_kind: StmtKind,
@@ -648,7 +654,7 @@ struct SlowOutcomeFinishReq<'a> {
   max_row: Option<usize>,
   guc_write_li: Vec<GucWrite>,
   flat_buf: Vec<u8>,
-  flat_span_li: Vec<output::FlatCellSpan>,
+  flat_span_li: Vec<(u32, u32)>,
   flat_fmt_li: Vec<FormatCode>,
   name_li: Rc<Vec<String>>,
   col_ty_li: Rc<Vec<SqlType>>,
@@ -656,15 +662,27 @@ struct SlowOutcomeFinishReq<'a> {
   result_fmt_li: &'a [FormatCode],
 }
 
-async fn pin_slow_snapshot<B: KvStore + Clone + 'static>(
-  txn_handle: &anydb_store::SqlTxnLeaseHandle<B>,
-  fence_li: &[SchemaFence],
+struct SlowSnapshotPinReq<'a> {
+  fence_li: &'a [SchemaFence],
   fence_armed: bool,
   explicit: bool,
   fresh_txn: bool,
   budget: TimeoutBudget,
   lock_wait_ms: u64,
-) -> PgResult<(bool, i64)> {
+}
+
+async fn pin_slow_snapshot<B: KvStore + Clone + 'static>(
+  txn_handle: &SqlTxnHandle<B>,
+  req: SlowSnapshotPinReq<'_>,
+) -> PgResult<(bool, u64)> {
+  let SlowSnapshotPinReq {
+    fence_li,
+    fence_armed,
+    explicit,
+    fresh_txn,
+    budget,
+    lock_wait_ms,
+  } = req;
   let mut guard = txn_handle.lease().map_err(store_error_diag)?;
   guard.set_budget(budget);
   guard.set_lock_wait_ms(lock_wait_ms);
