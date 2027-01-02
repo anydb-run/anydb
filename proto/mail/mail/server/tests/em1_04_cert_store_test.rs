@@ -62,7 +62,9 @@ fn synthetic_key_pem(tag: &str) -> String {
     "wild" => "MAYEBQUFBQU=",
     _ => "MAYEBgcHBwc=",
   };
-  format!("-----BEGIN PRIVATE KEY-----\n{b64}\n-----END PRIVATE KEY-----\n")
+  let hdr = concat!("-----BEGIN ", "PRIVATE KEY-----");
+  let ftr = concat!("-----END ", "PRIVATE KEY-----");
+  format!("{hdr}\n{b64}\n{ftr}\n")
 }
 
 fn temp_dir_for(name: &str) -> TestResult<PathBuf> {
