@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use hio_exec::{Either, select, timeout};
 use hio_rpc::{
-  CallBudget, CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, MsgKind, RpcErr, RpcFrame, RpcResult,
-  RpcStream, decode_msg, encode_msg, send_rpc_err, write_rpc_frame,
+  CallBudget, CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, IncrementalFrameReader, MsgKind,
+  RpcErr, RpcFrame, RpcResult, RpcStream, decode_msg, encode_msg, send_rpc_err, write_rpc_frame,
 };
 use quepaxa_io::{Snapshot, SnapshotMeta};
 
@@ -22,176 +22,12 @@ use crate::{
   store::SnapPayloadReader,
 };
 
-const RPC_FRAME_VER: u8 = 2;
-const RPC_FLAG_TIMEOUT: u8 = 0x01;
-const RPC_FLAG_HLC: u8 = 0x02;
-const RPC_FLAG_IDEM: u8 = 0x04;
-const RPC_KNOWN_FLAGS: u8 = RPC_FLAG_TIMEOUT | RPC_FLAG_HLC | RPC_FLAG_IDEM;
-const RPC_FIXED_HEAD_LEN: usize = 17;
 const MAX_CREDIT_PAYLOAD_LEN: usize = 4 * 1024;
-const KIND_STREAM_ITEM: u8 = 2;
-const KIND_CANCEL: u8 = 6;
 
 /// Server-side snapshot source streamed either from an inline buffer or an external chunk reader.
 pub(crate) enum ServeSnap<R> {
   Inline(Snapshot),
   External { meta: SnapshotMeta, reader: R },
-}
-
-enum CreditFrameState {
-  FixedHead {
-    buf: [u8; RPC_FIXED_HEAD_LEN],
-    filled: usize,
-  },
-  OptHead {
-    kind_code: u8,
-    payload_len: usize,
-    buf: [u8; 24],
-    total: usize,
-    filled: usize,
-  },
-  Payload {
-    kind_code: u8,
-    buf: Vec<u8>,
-    filled: usize,
-  },
-}
-
-/// Cancel-safe incremental decoder for inbound snapshot control/credit RPC frames.
-///
-/// Every `.await` performs a single `stream.recv_chunk_into` writing directly into
-/// persistent state, so dropping `next_frame` inside `select` never loses partial bytes.
-struct CreditFrameReader {
-  state: CreditFrameState,
-}
-
-impl CreditFrameReader {
-  fn new() -> Self {
-    Self {
-      state: CreditFrameState::FixedHead {
-        buf: [0_u8; RPC_FIXED_HEAD_LEN],
-        filled: 0,
-      },
-    }
-  }
-
-  async fn next_frame<St: RpcStream>(
-    &mut self,
-    stream: &mut St,
-  ) -> RpcResult<Option<(u8, Vec<u8>)>> {
-    loop {
-      match &mut self.state {
-        CreditFrameState::FixedHead { buf, filled } => {
-          let n = stream.recv_chunk_into(&mut buf[*filled..]).await?;
-          if n == 0 {
-            return if *filled == 0 {
-              Ok(None)
-            } else {
-              Err(RpcErr::Closed)
-            };
-          }
-          *filled += n;
-          if *filled < RPC_FIXED_HEAD_LEN {
-            continue;
-          }
-          if buf[0] != RPC_FRAME_VER {
-            return Err(RpcErr::Codec(
-              format!("unsupported rpc frame version {}", buf[0]).into(),
-            ));
-          }
-          let kind_code = buf[1];
-          let flags = buf[2];
-          if flags & !RPC_KNOWN_FLAGS != 0 {
-            return Err(RpcErr::Codec(
-              format!("unknown rpc frame flags 0x{flags:02x}").into(),
-            ));
-          }
-          let payload_len = u32::from_le_bytes([buf[13], buf[14], buf[15], buf[16]]) as usize;
-          if payload_len > MAX_CREDIT_PAYLOAD_LEN {
-            return Err(RpcErr::Codec(Box::from(
-              "snapshot control payload exceeds limit",
-            )));
-          }
-          let opt_cnt = usize::from(flags & RPC_FLAG_TIMEOUT != 0)
-            + usize::from(flags & RPC_FLAG_HLC != 0)
-            + usize::from(flags & RPC_FLAG_IDEM != 0);
-          if opt_cnt > 0 {
-            self.state = CreditFrameState::OptHead {
-              kind_code,
-              payload_len,
-              buf: [0_u8; 24],
-              total: opt_cnt * 8,
-              filled: 0,
-            };
-          } else if payload_len > 0 {
-            self.state = CreditFrameState::Payload {
-              kind_code,
-              buf: vec![0_u8; payload_len],
-              filled: 0,
-            };
-          } else {
-            self.state = CreditFrameState::FixedHead {
-              buf: [0_u8; RPC_FIXED_HEAD_LEN],
-              filled: 0,
-            };
-            return Ok(Some((kind_code, Vec::new())));
-          }
-        }
-        CreditFrameState::OptHead {
-          kind_code,
-          payload_len,
-          buf,
-          total,
-          filled,
-        } => {
-          let n = stream.recv_chunk_into(&mut buf[*filled..*total]).await?;
-          if n == 0 {
-            return Err(RpcErr::Closed);
-          }
-          *filled += n;
-          if *filled < *total {
-            continue;
-          }
-          let kc = *kind_code;
-          let plen = *payload_len;
-          if plen > 0 {
-            self.state = CreditFrameState::Payload {
-              kind_code: kc,
-              buf: vec![0_u8; plen],
-              filled: 0,
-            };
-          } else {
-            self.state = CreditFrameState::FixedHead {
-              buf: [0_u8; RPC_FIXED_HEAD_LEN],
-              filled: 0,
-            };
-            return Ok(Some((kc, Vec::new())));
-          }
-        }
-        CreditFrameState::Payload {
-          kind_code,
-          buf,
-          filled,
-        } => {
-          let n = stream.recv_chunk_into(&mut buf[*filled..]).await?;
-          if n == 0 {
-            return Err(RpcErr::Closed);
-          }
-          *filled += n;
-          if *filled < buf.len() {
-            continue;
-          }
-          let kc = *kind_code;
-          let payload = take(buf);
-          self.state = CreditFrameState::FixedHead {
-            buf: [0_u8; RPC_FIXED_HEAD_LEN],
-            filled: 0,
-          };
-          return Ok(Some((kc, payload)));
-        }
-      }
-    }
-  }
 }
 
 async fn send_snap_err_and_fail<St: RpcStream>(
@@ -317,21 +153,21 @@ async fn read_ext_chunk_exact<R: SnapPayloadReader>(
 }
 
 async fn apply_credit_frame<St: RpcStream>(
-  frame_res: RpcResult<Option<(u8, Vec<u8>)>>,
+  frame_res: RpcResult<Option<RpcFrame>>,
   stream: &mut St,
   peer_win: usize,
   avail_peer: &mut usize,
   held_guard: &mut SnapBudgetGuard,
 ) -> RpcResult<()> {
-  let (kind_code, payload) = match frame_res {
+  let frame = match frame_res {
     Ok(Some(f)) => f,
     Ok(None) => return Err(RpcErr::Closed),
     Err(e) => return Err(e),
   };
-  match kind_code {
-    KIND_CANCEL => Err(RpcErr::Canceled),
-    KIND_STREAM_ITEM => {
-      let credit: SnapCreditMsg = decode_msg(&payload)?;
+  match frame.kind {
+    MsgKind::Cancel => Err(RpcErr::Canceled),
+    MsgKind::StreamItem => {
+      let credit: SnapCreditMsg = decode_msg(&frame.payload)?;
       let grant = credit.grant_bytes as usize;
       let in_flight = peer_win.saturating_sub(*avail_peer);
       if grant == 0 || grant > in_flight {
@@ -356,14 +192,16 @@ async fn apply_credit_frame<St: RpcStream>(
       held_guard.release_partial(grant);
       Ok(())
     }
-    _ => send_snap_err_and_fail(
-      stream,
-      ERR_WITNESS_INTERNAL,
-      "unexpected snapshot control frame",
-      RpcErr::Codec("unexpected snapshot control frame".into()),
-    )
-    .await
-    .map(|_| ()),
+    MsgKind::UnaryReq | MsgKind::StreamEnd | MsgKind::RespOk | MsgKind::RespErr => {
+      send_snap_err_and_fail(
+        stream,
+        ERR_WITNESS_INTERNAL,
+        "unexpected snapshot control frame",
+        RpcErr::Codec("unexpected snapshot control frame".into()),
+      )
+      .await
+      .map(|_| ())
+    }
   }
 }
 
@@ -432,7 +270,7 @@ async fn serve_snap_body<St: RpcStream, R: SnapPayloadReader>(
   .await?;
 
   let mut held_guard = SnapBudgetGuard::empty(budget);
-  let mut credit_reader = CreditFrameReader::new();
+  let mut credit_reader = IncrementalFrameReader::new();
   let mut avail_peer = peer_win;
   let mut seq = 0_u64;
   let mut offset = 0_u64;
@@ -469,7 +307,10 @@ async fn serve_snap_body<St: RpcStream, R: SnapPayloadReader>(
       };
       if avail_peer < want {
         match select(
-          timeout(rem, credit_reader.next_frame(stream)),
+          timeout(
+            rem,
+            credit_reader.next_frame_limited(stream, MAX_CREDIT_PAYLOAD_LEN),
+          ),
           ctx.cancelled(),
         )
         .await
@@ -504,7 +345,7 @@ async fn serve_snap_body<St: RpcStream, R: SnapPayloadReader>(
         ctx.cancelled(),
         select(
           timeout(rem, budget.acquire(want)),
-          credit_reader.next_frame(stream),
+          credit_reader.next_frame_limited(stream, MAX_CREDIT_PAYLOAD_LEN),
         ),
       )
       .await

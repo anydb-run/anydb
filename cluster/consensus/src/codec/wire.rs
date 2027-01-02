@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use crc32c_simd::crc32c;
-use ihash::{HashMap, HashMapExt, hash64};
+use ihash::{HashMap, hash64};
 use memento_hash::NodeId;
 use quepaxa_io::{
   PersistRecord, Proposal, Register, Slot, Snapshot, SnapshotMeta, ValueKey, VoterConfig,
@@ -14,6 +14,8 @@ use crate::error::{DriverErr, DriverResult};
 
 /// Upper bound on tracked `DataId` (`ValueKey`) entries per WAL stream for payload deduplication.
 pub(crate) const MAX_WAL_DEDUP_KEYS: usize = 4096;
+/// Upper bound on cumulative inline payload bytes cached for `DataId` WAL deduplication.
+pub(crate) const MAX_WAL_DEDUP_BYTES: usize = 16 * 1024 * 1024;
 
 /// Compact integrity fingerprint for a non-empty WAL payload keyed by `DataId` (`ValueKey`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,18 +36,47 @@ impl DataDigest {
   }
 }
 
+/// Bounded `(entry count, total bytes)` digest index shared symmetrically across WAL write and read paths.
+#[derive(Default)]
+pub(crate) struct WalDedupIndex {
+  digests: HashMap<ValueKey, DataDigest>,
+  total_bytes: usize,
+}
+
+impl WalDedupIndex {
+  #[inline]
+  pub(crate) fn clear(&mut self) {
+    self.digests.clear();
+    self.total_bytes = 0;
+  }
+
+  #[inline]
+  pub(crate) fn insert_within_budget(&mut self, key: ValueKey, digest: DataDigest) -> bool {
+    if !self.digests.contains_key(&key)
+      && self.digests.len() < MAX_WAL_DEDUP_KEYS
+      && self.total_bytes.saturating_add(digest.len) <= MAX_WAL_DEDUP_BYTES
+    {
+      self.total_bytes = self.total_bytes.saturating_add(digest.len);
+      self.digests.insert(key, digest);
+      true
+    } else {
+      false
+    }
+  }
+}
+
 /// Write-side `DataId` deduplication tracker scoping within-batch and cross-frame WAL payloads.
 pub(crate) struct WalWriteDedup<'a> {
-  persisted: &'a HashMap<ValueKey, DataDigest>,
-  batch: HashMap<ValueKey, DataDigest>,
+  persisted: &'a WalDedupIndex,
+  batch: WalDedupIndex,
   staged: Vec<(ValueKey, DataDigest)>,
 }
 
 impl<'a> WalWriteDedup<'a> {
-  pub(crate) fn new(persisted: &'a HashMap<ValueKey, DataDigest>) -> Self {
+  pub(crate) fn new(persisted: &'a WalDedupIndex) -> Self {
     Self {
       persisted,
-      batch: HashMap::new(),
+      batch: WalDedupIndex::default(),
       staged: Vec::new(),
     }
   }
@@ -56,12 +87,28 @@ impl<'a> WalWriteDedup<'a> {
       return false;
     }
     let digest = DataDigest::of(payload);
-    if self.persisted.get(&key) == Some(&digest) || self.batch.get(&key) == Some(&digest) {
+    if self.persisted.digests.get(&key) == Some(&digest)
+      || self.batch.digests.get(&key) == Some(&digest)
+    {
       return true;
     }
-    if self.persisted.len().saturating_add(self.batch.len()) < MAX_WAL_DEDUP_KEYS
-      && self.batch.insert(key, digest).is_none()
+    if !self.persisted.digests.contains_key(&key)
+      && !self.batch.digests.contains_key(&key)
+      && self
+        .persisted
+        .digests
+        .len()
+        .saturating_add(self.batch.digests.len())
+        < MAX_WAL_DEDUP_KEYS
+      && self
+        .persisted
+        .total_bytes
+        .saturating_add(self.batch.total_bytes)
+        .saturating_add(digest.len)
+        <= MAX_WAL_DEDUP_BYTES
     {
+      self.batch.digests.insert(key, digest);
+      self.batch.total_bytes = self.batch.total_bytes.saturating_add(digest.len);
       self.staged.push((key, digest));
     }
     false
@@ -76,20 +123,17 @@ impl<'a> WalWriteDedup<'a> {
 #[derive(Default)]
 pub(crate) struct WalReadDedup {
   payloads: HashMap<ValueKey, Rc<[u8]>>,
-  digests: HashMap<ValueKey, DataDigest>,
+  index: WalDedupIndex,
 }
 
 impl WalReadDedup {
   pub(crate) fn record_inline(&mut self, key: ValueKey, bytes: &[u8]) {
-    if bytes.is_empty() {
+    if bytes.is_empty() || self.index.digests.contains_key(&key) {
       return;
     }
-    self.payloads.entry(key).or_insert_with(|| Rc::from(bytes));
-    if self.digests.len() < MAX_WAL_DEDUP_KEYS {
-      self
-        .digests
-        .entry(key)
-        .or_insert_with(|| DataDigest::of(bytes));
+    let digest = DataDigest::of(bytes);
+    if self.index.insert_within_budget(key, digest) {
+      self.payloads.insert(key, Rc::from(bytes));
     }
   }
 
@@ -103,8 +147,8 @@ impl WalReadDedup {
       })
   }
 
-  pub(crate) fn into_digests(self) -> HashMap<ValueKey, DataDigest> {
-    self.digests
+  pub(crate) fn into_index(self) -> WalDedupIndex {
+    self.index
   }
 }
 

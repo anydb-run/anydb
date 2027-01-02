@@ -258,13 +258,14 @@ impl<D: UdpDriver + 'static> WitnessServer<D> {
     }
   }
 
-  /// Stops accepting connections and awaits server-side draining.
+  /// Stops accepting connections, drains briefly, and closes all server endpoints and tasks.
   pub(super) async fn shutdown(&self) {
     match self {
       Self::Single(s) => s.shutdown().await,
       Self::Set(s) => {
         s.begin_drain();
         s.wait_drained(SET_SHUTDOWN_DRAIN_BUDGET).await;
+        s.shutdown().await;
       }
     }
   }

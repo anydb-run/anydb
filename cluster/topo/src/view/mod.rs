@@ -113,12 +113,14 @@ pub(crate) struct ShardHintCache {
   order: VecDeque<(ShardId, u64)>,
   seq_by_shard: HashMap<ShardId, u64>,
   next_seq: u64,
+  hint_gen: u64,
 }
 
 impl ShardHintCache {
   pub(crate) fn insert(&mut self, shard: ShardId, entry: OwnerOverride) {
     let seq = self.next_seq;
     self.next_seq = self.next_seq.wrapping_add(1);
+    self.hint_gen = self.hint_gen.wrapping_add(1);
     self.map.insert(shard, entry);
     self.seq_by_shard.insert(shard, seq);
     self.order.push_back((shard, seq));
@@ -138,14 +140,21 @@ impl ShardHintCache {
 
   pub(crate) fn remove(&mut self, shard: ShardId) -> bool {
     self.seq_by_shard.remove(&shard);
-    self.map.remove(&shard).is_some()
+    if self.map.remove(&shard).is_some() {
+      self.hint_gen = self.hint_gen.wrapping_add(1);
+      true
+    } else {
+      false
+    }
   }
 
   pub(crate) fn pop_lru(&mut self) -> Option<ShardId> {
     while let Some((shard, seq)) = self.order.pop_front() {
       if self.seq_by_shard.get(&shard) == Some(&seq) {
         self.seq_by_shard.remove(&shard);
-        self.map.remove(&shard);
+        if self.map.remove(&shard).is_some() {
+          self.hint_gen = self.hint_gen.wrapping_add(1);
+        }
         return Some(shard);
       }
     }
@@ -153,6 +162,7 @@ impl ShardHintCache {
   }
 
   pub(crate) fn retain(&mut self, mut keep: impl FnMut(&ShardId, &mut OwnerOverride) -> bool) {
+    let before = self.map.len();
     let seq_by_shard = &mut self.seq_by_shard;
     self.map.retain(|shard, entry| {
       let ok = keep(shard, entry);
@@ -161,6 +171,9 @@ impl ShardHintCache {
       }
       ok
     });
+    if self.map.len() != before {
+      self.hint_gen = self.hint_gen.wrapping_add(1);
+    }
     self.compact_order();
   }
 
@@ -178,6 +191,7 @@ impl ShardHintCache {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ShardHintStore {
   len: Cell<usize>,
+  hint_gen: Cell<u64>,
   inner: RefCell<ShardHintCache>,
 }
 
@@ -188,8 +202,19 @@ impl ShardHintStore {
   }
 
   #[inline]
+  pub(crate) fn hint_gen(&self) -> u64 {
+    self.hint_gen.get()
+  }
+
+  #[inline]
   pub(crate) fn is_empty(&self) -> bool {
     self.len.get() == 0
+  }
+
+  #[inline]
+  pub(crate) fn with_ref<R>(&self, f: impl FnOnce(&ShardHintCache) -> R) -> R {
+    let cache = self.inner.borrow();
+    f(&cache)
   }
 
   #[inline]
@@ -197,6 +222,7 @@ impl ShardHintStore {
     let mut cache = self.inner.borrow_mut();
     let out = f(&mut cache);
     self.len.set(cache.map.len());
+    self.hint_gen.set(cache.hint_gen);
     out
   }
 
@@ -205,6 +231,7 @@ impl ShardHintStore {
     let cache = self.inner.borrow().clone();
     Self {
       len: Cell::new(cache.map.len()),
+      hint_gen: Cell::new(cache.hint_gen),
       inner: RefCell::new(cache),
     }
   }

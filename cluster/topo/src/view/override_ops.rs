@@ -321,6 +321,13 @@ impl TopoView {
     self.shard_hint.len()
   }
 
+  /// Returns the monotonic generation counter incremented whenever shard hints are written,
+  /// cleared, or evicted.
+  #[inline]
+  pub fn hint_gen(&self) -> u64 {
+    self.shard_hint.hint_gen()
+  }
+
   /// Applies a non-authoritative shard failover hint if its epoch advances past known state.
   pub fn apply_override_hint(&mut self, shard: ShardId, entry: OwnerOverride) -> bool {
     if self
@@ -378,6 +385,26 @@ impl TopoView {
     })
   }
 
+  /// Read-only lookup of an active, non-expired ephemeral hint without modifying LRU order or
+  /// evicting expired entries.
+  #[inline]
+  pub fn peek_shard_hint(&self, shard: ShardId, now_ms: DeadlineMs) -> Option<OwnerOverride> {
+    if self.shard_hint.is_empty() {
+      return None;
+    }
+    self.shard_hint.with_ref(|hints| {
+      let hint = hints.map.get(&shard)?;
+      if hint.is_expired(now_ms)
+        || self
+          .shard_max_epoch_get(shard)
+          .is_some_and(|cur| hint.epoch <= cur)
+      {
+        return None;
+      }
+      Some(*hint)
+    })
+  }
+
   /// Returns `(target_shard, owner, epoch)` for the longest non-expired prefix override matching `key`.
   pub fn match_prefix_override(
     &self,
@@ -419,6 +446,19 @@ impl TopoView {
       .get(&shard)
       .filter(|rec| !rec.entry.is_expired(now_ms))
       .map(|rec| (rec.entry.owner, rec.entry.epoch))
+  }
+
+  /// Read-only lookup of the active non-expired authoritative [`OwnerOverride`] on `shard`.
+  #[inline]
+  pub fn peek_shard_override(&self, shard: ShardId, now_ms: DeadlineMs) -> Option<OwnerOverride> {
+    if self.shard_override.is_empty() {
+      return None;
+    }
+    self
+      .shard_override
+      .get(&shard)
+      .filter(|rec| !rec.entry.is_expired(now_ms))
+      .map(|rec| rec.entry)
   }
 
   /// Evicts expired overrides and hints, recording tombstones strictly above `tombstone_gc_ver`.

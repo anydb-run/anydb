@@ -275,3 +275,117 @@ fn key_only_rec_key(rec: &PersistRecord) -> ValueKey {
     _ => panic!("expected Decided"),
   }
 }
+
+#[hio::test]
+async fn gv10_28_wal_dedup_bounds_keys_and_bytes_symmetrically() {
+  // 1. Key-count bound (> 4096 distinct keys): excess keys stay Inline on write so duplicates
+  //    never reference uncached ByDataId entries during bounded replay.
+  let dir_keys = make_tmp_dir("gv10_28_keys");
+  let id_keys = WalIdentity::new(28, 1).unwrap();
+  let mut log_keys = HioFsDurableLog::open_bound(current_driver(), dir_keys.clone(), id_keys)
+    .await
+    .unwrap();
+  assert!(log_keys.load().await.unwrap().is_empty());
+
+  let mut slot_id = 0_u64;
+  let total_keys = 4200_u64;
+  let mut batch = Vec::with_capacity(200);
+  for seq in 1..=total_keys {
+    batch.push(PersistRecord::Decided {
+      slot: Slot(slot_id),
+      proposal: make_prop(seq, 0x33, 64),
+    });
+    slot_id += 1;
+    if batch.len() == 200 {
+      log_keys.append_batch(&batch).await.unwrap();
+      batch.clear();
+    }
+  }
+  // Repeat key beyond MAX_WAL_DEDUP_KEYS (4096); write side must inline it cleanly.
+  let beyond_key_prop = make_prop(4150, 0x33, 64);
+  log_keys
+    .append_batch(slice::from_ref(&PersistRecord::Decided {
+      slot: Slot(slot_id),
+      proposal: beyond_key_prop.clone(),
+    }))
+    .await
+    .unwrap();
+  log_keys.close().await.unwrap();
+
+  let mut reopen_keys = HioFsDurableLog::open_bound(current_driver(), dir_keys.clone(), id_keys)
+    .await
+    .unwrap();
+  let recs_keys = reopen_keys.load().await.unwrap();
+  assert_eq!(recs_keys.len(), (total_keys + 1) as usize);
+  let PersistRecord::Decided { proposal, .. } = recs_keys.last().unwrap() else {
+    panic!("expected Decided");
+  };
+  assert_eq!(proposal.payload, beyond_key_prop.payload);
+  reopen_keys.close().await.unwrap();
+  let _ = fs::remove_dir_all(&dir_keys);
+
+  // 2. Byte-budget bound (> 16 MiB cumulative inline payloads): once byte cap is reached,
+  //    write side stops emitting ByDataId for new large keys while earlier keys stay deduped.
+  let dir_bytes = make_tmp_dir("gv10_28_bytes");
+  let id_bytes = WalIdentity::new(28, 2).unwrap();
+  let mut log_bytes = HioFsDurableLog::open_bound(current_driver(), dir_bytes.clone(), id_bytes)
+    .await
+    .unwrap();
+  assert!(log_bytes.load().await.unwrap().is_empty());
+
+  let chunk_4m = 4 * 1024 * 1024;
+  // 5 * 4 MiB = 20 MiB > 16 MiB MAX_WAL_DEDUP_BYTES.
+  for seq in 1..=5_u64 {
+    let p = make_prop(seq, (seq as u8) * 17, chunk_4m);
+    log_bytes
+      .append_batch(slice::from_ref(&PersistRecord::Decided {
+        slot: Slot(seq - 1),
+        proposal: p,
+      }))
+      .await
+      .unwrap();
+  }
+  let before_dup_len = fs::metadata(dir_bytes.join("wal.log")).unwrap().len();
+  // Key 1 (within 16 MiB budget) deduplicates via ByDataId (< 200 B).
+  log_bytes
+    .append_batch(slice::from_ref(&PersistRecord::Decided {
+      slot: Slot(5),
+      proposal: make_prop(1, 17, chunk_4m),
+    }))
+    .await
+    .unwrap();
+  let after_dedup_len = fs::metadata(dir_bytes.join("wal.log")).unwrap().len();
+  assert!(
+    after_dedup_len - before_dup_len < 200,
+    "expected ByDataId dedup for key 1, got {} B",
+    after_dedup_len - before_dup_len
+  );
+
+  // Key 5 (exceeded 16 MiB budget) must stay Inline (> 4 MiB) so replay never OOMs or fails.
+  let p5 = make_prop(5, 5 * 17, chunk_4m);
+  log_bytes
+    .append_batch(slice::from_ref(&PersistRecord::Decided {
+      slot: Slot(6),
+      proposal: p5.clone(),
+    }))
+    .await
+    .unwrap();
+  let after_inline_len = fs::metadata(dir_bytes.join("wal.log")).unwrap().len();
+  assert!(
+    after_inline_len - after_dedup_len > chunk_4m as u64,
+    "expected over-budget key 5 to stay inline"
+  );
+  log_bytes.close().await.unwrap();
+
+  let mut reopen_bytes = HioFsDurableLog::open_bound(current_driver(), dir_bytes.clone(), id_bytes)
+    .await
+    .unwrap();
+  let recs_bytes = reopen_bytes.load().await.unwrap();
+  assert_eq!(recs_bytes.len(), 7);
+  let PersistRecord::Decided { proposal: dec5, .. } = &recs_bytes[6] else {
+    panic!("expected Decided");
+  };
+  assert_eq!(dec5.payload, p5.payload);
+  reopen_bytes.close().await.unwrap();
+  let _ = fs::remove_dir_all(&dir_bytes);
+}

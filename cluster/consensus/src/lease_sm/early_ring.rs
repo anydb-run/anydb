@@ -5,8 +5,9 @@ use std::collections::VecDeque;
 use anydb_spi_cluster::{DriverResult as SpiDriverResult, DropReason, LeaseGrant, ValueKey};
 use ihash::{HashMap, HashSet};
 
-/// Outcome stored for a completed local lease proposal ticket.
-pub type TicketOutcome = Result<SpiDriverResult<Option<LeaseGrant>>, DropReason>;
+/// Outcome stored for a completed local lease proposal ticket, atomically carrying the
+/// granted lease and monotonic renewal sequence number.
+pub type TicketOutcome = Result<SpiDriverResult<Option<(LeaseGrant, u64)>>, DropReason>;
 
 const MAX_ABANDONED_KEYS: usize = 1024;
 

@@ -6,7 +6,7 @@ use anydb_cluster_route::{
   ClusterRouter, DirectRouteTarget, FaultDomainPlacer, PlacementPolicy, RouteErr, RouteSource,
   RouteTarget, WeightSource, WeightedPlacementCfg,
 };
-use anydb_cluster_topo::{TopoView, VirtualBucketMap};
+use anydb_cluster_topo::{TopoErr, TopoView, VirtualBucketMap};
 use anydb_spi_cluster::{NodeRoleMask, OverrideLease, OverrideTarget, RouteOverrideSpi};
 use anydb_spi_type::{
   DcId, DeadlineMs, Epoch, Jurisdiction, Locality, NetClass, NodeEndpoint, NodeEndpointSet, NodeId,
@@ -133,18 +133,22 @@ fn fd2_33_fault_domain_weighted_placer_ratios_spread_jurisdiction_and_minimal_ch
   );
 
   // Add NodeId(5) in (Region 1, Dc 2, Rack 2, EU) with weight 200 (25% of total 800).
-  // Minimal-churn placement must move <= 1026 buckets (~1/4) onto NodeId(5).
-  assert_eq!(router.bucket_table().len(), 4096);
+  // Pure-function placement must move close to 25% (~1024) buckets onto NodeId(5) without local history.
+  let table1 = router.bucket_table().clone();
+  assert_eq!(table1.len(), 4096);
   join_with_locality_weight(router.topo_mut(), 5, 1, 2, 2, Jurisdiction::Eu, 200);
-  let report2 = router.placement_report();
+  let table2 = router.bucket_table().clone();
+  let report2 = FaultDomainPlacer::report(router.topo(), &table2, Some(&table1));
   assert_eq!(report2.routable_nodes, 4);
   let c5 = report2.per_node_counts[&NodeId(5)];
   assert_eq!(c5, 1024);
   assert!(
-    report2.moved_buckets <= 1026,
+    report2.moved_buckets <= 1150,
     "excessive churn on node add: moved {} buckets",
     report2.moved_buckets
   );
+  // ClusterRouter::placement_report has no hidden local prev_bucket_table state.
+  assert_eq!(router.placement_report().moved_buckets, 4096);
 }
 
 #[test]
@@ -165,17 +169,18 @@ fn fd2_33_adsf_v2_router_with_online_split_keeps_unrelated_shards_stable() {
   let mut router = ClusterRouter::with_adsf_v2(
     NodeId(1),
     map,
-    topo,
+    topo.clone(),
     PlacementPolicy::FaultDomainWeighted(WeightedPlacementCfg::default()),
   )
   .unwrap();
+  let table_before = router.bucket_table().clone();
 
   let mut stable_before = Vec::new();
   for idx in 0..300_u32 {
     let key = format!("adsf-split-key-{idx}");
     let target = router.route(key.as_bytes(), DeadlineMs(10)).unwrap();
     if target.shard != ShardId(0) {
-      stable_before.push((key, target.shard, target.owner));
+      stable_before.push((key, target.shard));
     }
   }
   assert!(!stable_before.is_empty());
@@ -184,11 +189,28 @@ fn fd2_33_adsf_v2_router_with_online_split_keeps_unrelated_shards_stable() {
   assert_eq!(moved_buckets, 256);
   assert_eq!(router.shard_count(), 9);
 
-  for (key, want_shard, want_owner) in stable_before {
+  for (key, want_shard) in stable_before {
     let target = router.route(key.as_bytes(), DeadlineMs(20)).unwrap();
     assert_eq!(target.shard, want_shard);
-    assert_eq!(target.owner, want_owner);
   }
+
+  let cold_map = VirtualBucketMap::default_folded(9, 0x55AA_1122).unwrap();
+  let cold_router = ClusterRouter::with_adsf_v2(
+    NodeId(1),
+    cold_map,
+    topo,
+    PlacementPolicy::FaultDomainWeighted(WeightedPlacementCfg::default()),
+  )
+  .unwrap();
+  assert_eq!(router.bucket_table(), cold_router.bucket_table());
+
+  let diff_report =
+    FaultDomainPlacer::report(router.topo(), router.bucket_table(), Some(&table_before));
+  assert!(
+    diff_report.moved_buckets <= 2,
+    "unexpected churn on 8 -> 9 split: moved {} shards",
+    diff_report.moved_buckets
+  );
 }
 
 #[test]
@@ -258,7 +280,7 @@ fn fd2_33_apply_delta_invalidates_bucket_table_for_join_and_down() {
 }
 
 #[test]
-fn fd2_33_split_shard_preserves_existing_owners_on_asymmetric_non_divisible_counts() {
+fn fd2_33_split_shard_preserves_determinism_and_quotas_on_asymmetric_non_divisible_counts() {
   let mut topo = TopoView::default();
   join_with_locality_weight(&mut topo, 1, 1, 1, 1, Jurisdiction::Global, 100);
   join_with_locality_weight(&mut topo, 2, 1, 2, 1, Jurisdiction::Global, 200);
@@ -267,42 +289,34 @@ fn fd2_33_split_shard_preserves_existing_owners_on_asymmetric_non_divisible_coun
   let mut router = ClusterRouter::with_adsf_v2(
     NodeId(1),
     map,
-    topo,
+    topo.clone(),
     PlacementPolicy::FaultDomainWeighted(WeightedPlacementCfg::default()),
   )
   .unwrap();
 
-  let before: Vec<NodeId> = (0..5_u64)
-    .map(|sid| {
-      router
-        .route_shard(ShardId(sid), DeadlineMs(10))
-        .unwrap()
-        .owner
-    })
-    .collect();
-  assert_eq!(router.bucket_table().len(), 5);
+  let table_before = router.bucket_table().clone();
+  assert_eq!(table_before.len(), 5);
 
   let moved_buckets = router.split_shard(ShardId(0), ShardId(5)).unwrap();
   assert!(moved_buckets > 0);
   assert_eq!(router.shard_count(), 6);
   assert_eq!(router.bucket_table().len(), 6);
 
-  for (sid, &want_owner) in before.iter().enumerate() {
-    let got = router
-      .route_shard(ShardId(sid as u64), DeadlineMs(20))
-      .unwrap()
-      .owner;
-    assert_eq!(
-      got, want_owner,
-      "existing shard {sid} drifted during asymmetric 5 -> 6 split_shard"
-    );
-  }
+  let cold_map = VirtualBucketMap::default_folded(6, 0xCAFE_1234).unwrap();
+  let cold_router = ClusterRouter::with_adsf_v2(
+    NodeId(1),
+    cold_map,
+    topo,
+    PlacementPolicy::FaultDomainWeighted(WeightedPlacementCfg::default()),
+  )
+  .unwrap();
+  assert_eq!(router.bucket_table(), cold_router.bucket_table());
 
-  let report = router.placement_report();
-  assert_eq!(report.bucket_count, 6);
-  assert_eq!(report.moved_buckets, 1);
-  assert_eq!(report.per_node_counts[&NodeId(1)], 2);
-  assert_eq!(report.per_node_counts[&NodeId(2)], 4);
+  let diff_report =
+    FaultDomainPlacer::report(router.topo(), router.bucket_table(), Some(&table_before));
+  assert_eq!(diff_report.bucket_count, 6);
+  assert_eq!(diff_report.per_node_counts[&NodeId(1)], 2);
+  assert_eq!(diff_report.per_node_counts[&NodeId(2)], 4);
 }
 
 #[test]
@@ -413,4 +427,98 @@ fn fd2_33_direct_route_target_zero_memento_and_override_preserves_bucket_table()
   // Overflow shard beyond MAX_BUCKET_TABLE_LEN routes deterministically via weighted HRW.
   let overflow_owner = FaultDomainPlacer::route_overflow(router.topo(), ShardId(70_000), &cfg);
   assert!(overflow_owner.is_some());
+}
+
+#[test]
+fn gv9_01_fault_domain_placer_is_pure_function_across_histories() {
+  let mut origin = TopoView::default();
+  for id in 1..=3_u64 {
+    join_with_locality_weight(
+      &mut origin,
+      id,
+      1,
+      (id % 2) as u16 + 1,
+      id as u16,
+      Jurisdiction::Global,
+      100 * id as u16,
+    );
+  }
+
+  let cfg = WeightedPlacementCfg {
+    weight_source: WeightSource::EndpointMax,
+    required_jurisdiction: None,
+    hash_seed: 0xABCD_EF01_2345_6789,
+  };
+  let map = VirtualBucketMap::default_folded(256, 0x1122_3344).unwrap();
+  let mut evolved =
+    ClusterRouter::with_adsf_v2_weighted(NodeId(1), map.clone(), origin.clone(), cfg.clone())
+      .unwrap();
+  // Warm BucketTable at v_init before applying subsequent topology mutations.
+  assert_eq!(evolved.bucket_table().len(), 256);
+
+  // Path A (evolved): apply deltas incrementally with BucketTable warmed at every intermediate step.
+  join_with_locality_weight(evolved.topo_mut(), 4, 1, 2, 4, Jurisdiction::Global, 250);
+  assert_eq!(evolved.bucket_table().len(), 256);
+  let snap_mid = evolved.snapshot();
+  let mut mid_skip =
+    ClusterRouter::with_adsf_v2_weighted(NodeId(1), map.clone(), TopoView::default(), cfg.clone())
+      .unwrap();
+  assert!(mid_skip.install_snapshot(&snap_mid).unwrap());
+  assert_eq!(mid_skip.bucket_table().len(), 256);
+
+  let d_drain = evolved
+    .topo_mut()
+    .begin_drain(NodeId(2), 1, DeadlineMs(50))
+    .unwrap();
+  assert_eq!(evolved.bucket_table().len(), 256);
+  join_with_locality_weight(evolved.topo_mut(), 5, 1, 1, 5, Jurisdiction::Global, 350);
+
+  // Path B (mid_skip): skips intermediate BucketTable build between drain and join.
+  assert!(mid_skip.apply_delta(&d_drain).unwrap());
+  join_with_locality_weight(mid_skip.topo_mut(), 5, 1, 1, 5, Jurisdiction::Global, 350);
+
+  // Path C (cold_start): starts empty and installs only the final TopoSnapshot.
+  let snap_final = evolved.snapshot();
+  let mut cold_start =
+    ClusterRouter::with_adsf_v2_weighted(NodeId(1), map, TopoView::default(), cfg).unwrap();
+  assert!(cold_start.install_snapshot(&snap_final).unwrap());
+
+  assert_eq!(evolved.bucket_table(), mid_skip.bucket_table());
+  assert_eq!(evolved.bucket_table(), cold_start.bucket_table());
+  for sid in 0..256_u64 {
+    let a = evolved.route_shard(ShardId(sid), DeadlineMs(100)).unwrap();
+    let b = mid_skip.route_shard(ShardId(sid), DeadlineMs(100)).unwrap();
+    let c = cold_start
+      .route_shard(ShardId(sid), DeadlineMs(100))
+      .unwrap();
+    assert_eq!(a.owner, b.owner, "mid-skip split-brain on shard {sid}");
+    assert_eq!(a.owner, c.owner, "cold-start split-brain on shard {sid}");
+  }
+}
+
+#[test]
+fn gv9_37_non_contiguous_split_shard_rejected_and_no_bucket_table_bypass() {
+  let mut topo = TopoView::default();
+  for id in 1..=3_u64 {
+    join_with_locality_weight(&mut topo, id, 1, 1, id as u16, Jurisdiction::Global, 100);
+  }
+  let map = VirtualBucketMap::default_folded(8, 0x7777_8888).unwrap();
+  let mut router =
+    ClusterRouter::with_adsf_v2_weighted(NodeId(1), map, topo, WeightedPlacementCfg::default())
+      .unwrap();
+
+  // Non-contiguous split (8 shards active -> target ShardId(10) != 8) must fail closed.
+  let err = router.split_shard(ShardId(0), ShardId(10)).unwrap_err();
+  assert!(matches!(err, RouteErr::Topo(TopoErr::InvalidOverride(_))));
+  assert_eq!(router.shard_count(), 8);
+
+  // Out-of-range shard lookup in ADSF v2 must fail closed rather than bypassing BucketTable.
+  let oob = router.route_shard(ShardId(10), DeadlineMs(10)).unwrap_err();
+  assert!(matches!(oob, RouteErr::Topo(TopoErr::InvalidOverride(_))));
+
+  // Contiguous split (0 -> 8) succeeds and extends dense BucketTable to 9.
+  assert_eq!(router.split_shard(ShardId(0), ShardId(8)).unwrap(), 256);
+  assert_eq!(router.shard_count(), 9);
+  assert_eq!(router.bucket_table().len(), 9);
+  assert!(router.route_shard(ShardId(8), DeadlineMs(10)).is_ok());
 }

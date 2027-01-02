@@ -47,7 +47,6 @@ impl<
     h.in_flight_propose = h.in_flight_propose.saturating_sub(1);
     if h.in_flight_propose == 0 {
       h.early_outcomes.clear();
-      h.early_grant_seqs.clear();
     }
   }
 }
@@ -112,7 +111,7 @@ pub(super) enum DrainStatus {
 }
 
 enum WaitStep {
-  Outcome((TicketOutcome, Option<u64>)),
+  Outcome(TicketOutcome),
   NeedDrain,
 }
 
@@ -472,7 +471,7 @@ pub(super) async fn propose_cmd_and_wait<
           let out = h
             .ticket_li
             .remove(&spi_key)
-            .and_then(|s| s.outcome.map(|o| (o, s.seq)))
+            .and_then(|s| s.outcome)
             .or_else(|| h.take_early_outcome(spi_key));
           if out.is_none() {
             h.abandon_key(spi_key);
@@ -480,12 +479,8 @@ pub(super) async fn propose_cmd_and_wait<
           out
         };
         return match settled {
-          Some((Ok(res), seq_opt)) => match res {
-            Ok(Some(g)) => Ok(seq_opt.map(|s| (g, s))),
-            Ok(None) => Ok(None),
-            Err(err) => Err(err),
-          },
-          Some((Err(reason), _)) => {
+          Some(Ok(res)) => res,
+          Some(Err(reason)) => {
             Err(map_drop_reason(host, check_preempt, reason).unwrap_or(SpiDriverErr::NoQuorum))
           }
           None => Err(SpiDriverErr::NoQuorum),
@@ -519,10 +514,10 @@ pub(super) async fn propose_cmd_and_wait<
       }
       h.ticket_li
         .remove(&key)
-        .and_then(|s| s.outcome.map(|o| (o, s.seq)))
+        .and_then(|s| s.outcome)
         .or_else(|| h.take_early_outcome(key))
     };
-    let (outcome, seq_opt) = if let Some(out) = immediate {
+    let outcome = if let Some(out) = immediate {
       drop(_propose_guard);
       out
     } else {
@@ -546,7 +541,6 @@ pub(super) async fn propose_cmd_and_wait<
           key,
           TicketSlot {
             outcome: None,
-            seq: None,
             waker: None,
           },
         );
@@ -577,7 +571,7 @@ pub(super) async fn propose_cmd_and_wait<
           let Some(slot) = h.ticket_li.get_mut(&key) else {
             return Err(SpiDriverErr::Internal("missing ticket slot".into()));
           };
-          slot.outcome.take().map(|o| (o, slot.seq))
+          slot.outcome.take()
         };
         if let Some(out) = settled_now {
           pending_guard.settled = true;
@@ -598,7 +592,7 @@ pub(super) async fn propose_cmd_and_wait<
             return Poll::Ready(Err(SpiDriverErr::Internal("missing ticket slot".into())));
           };
           if let Some(out) = slot.outcome.take() {
-            return Poll::Ready(Ok(WaitStep::Outcome((out, slot.seq))));
+            return Poll::Ready(Ok(WaitStep::Outcome(out)));
           }
           if ev_fut.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Ok(WaitStep::NeedDrain));
@@ -622,13 +616,7 @@ pub(super) async fn propose_cmd_and_wait<
     };
 
     match outcome {
-      Ok(res) => {
-        return match res {
-          Ok(Some(g)) => Ok(seq_opt.map(|s| (g, s))),
-          Ok(None) => Ok(None),
-          Err(err) => Err(err),
-        };
-      }
+      Ok(res) => return res,
       Err(reason) => {
         if let Some(mapped) = map_drop_reason(host, check_preempt, reason) {
           return Err(mapped);

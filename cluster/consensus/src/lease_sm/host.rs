@@ -272,7 +272,6 @@ pub(super) type HostRef<D, L, S, C = PlainConn<D>> = Rc<RefCell<WitnessLeaseHost
 
 pub(super) struct TicketSlot {
   pub(super) outcome: Option<TicketOutcome>,
-  pub(super) seq: Option<u64>,
   pub(super) waker: Option<Waker>,
 }
 
@@ -300,7 +299,6 @@ pub struct WitnessLeaseHost<
   origin_ns: Option<u64>,
   pub(super) ticket_li: HashMap<SpiValueKey, TicketSlot>,
   pub(super) early_outcomes: EarlyOutcomeRing,
-  pub(super) early_grant_seqs: HashMap<SpiValueKey, u64>,
   pub(super) in_flight_propose: usize,
   pub(super) corrupt_err: Option<SpiDriverErr>,
   pub(super) topo_sink: S,
@@ -332,7 +330,6 @@ impl<
       origin_ns: None,
       ticket_li: HashMap::new(),
       early_outcomes: EarlyOutcomeRing::default(),
-      early_grant_seqs: HashMap::new(),
       in_flight_propose: 0,
       corrupt_err: None,
       topo_sink,
@@ -388,18 +385,12 @@ impl<
     self.record_compact_err(WireLeaseErr::NoQuorum);
   }
 
-  pub(super) fn take_early_outcome(
-    &mut self,
-    key: SpiValueKey,
-  ) -> Option<(TicketOutcome, Option<u64>)> {
-    let outcome = self.early_outcomes.take(key)?;
-    let seq = self.early_grant_seqs.remove(&key);
-    Some((outcome, seq))
+  pub(super) fn take_early_outcome(&mut self, key: SpiValueKey) -> Option<TicketOutcome> {
+    self.early_outcomes.take(key)
   }
 
   pub(super) fn abandon_key(&mut self, key: SpiValueKey) {
     self.early_outcomes.abandon(key);
-    self.early_grant_seqs.remove(&key);
   }
 
   pub(super) fn now_ms(&mut self) -> SpiDriverResult<u64> {
@@ -413,12 +404,10 @@ impl<
     &mut self,
     key: SpiValueKey,
     outcome: TicketOutcome,
-    seq: Option<u64>,
     wake_li: &mut Vec<Waker>,
   ) -> bool {
     if let Some(slot) = self.ticket_li.get_mut(&key) {
       slot.outcome = Some(outcome);
-      slot.seq = seq;
       if let Some(w) = slot.waker.take() {
         wake_li.push(w);
       }
@@ -427,16 +416,6 @@ impl<
     if key.origin == self.self_id && self.in_flight_propose > 0 {
       let cap = self.in_flight_propose.saturating_add(MAX_EARLY_OUTCOMES);
       self.early_outcomes.insert(key, outcome, cap);
-      if !self.early_outcomes.is_empty() {
-        if let Some(s) = seq {
-          self.early_grant_seqs.insert(key, s);
-        } else {
-          self.early_grant_seqs.remove(&key);
-        }
-        if self.early_grant_seqs.len() > cap.saturating_mul(2) {
-          self.early_grant_seqs.clear();
-        }
-      }
     }
     false
   }
@@ -458,12 +437,8 @@ impl<
     wake_li: &mut Vec<Waker>,
   ) -> Result<(), SpiDriverErr> {
     let cmd = decode_cmd(raw)?;
-    let (biz_res, seq) = match self.lease_sm.apply_cmd_with_seq(slot, cmd, now_ms)? {
-      Ok(Some((grant, seq))) => (Ok(Some(grant)), Some(seq)),
-      Ok(None) => (Ok(None), None),
-      Err(err) => (Err(err), None),
-    };
-    self.record_outcome(key, Ok(biz_res), seq, wake_li);
+    let biz_res = self.lease_sm.apply_cmd_with_seq(slot, cmd, now_ms)?;
+    self.record_outcome(key, Ok(biz_res), wake_li);
     Ok(())
   }
 
@@ -555,7 +530,7 @@ impl<
           }
         }
         ConsensusEvent::ProposalDropped { key, reason, .. } => {
-          if !self.record_outcome(key, Err(reason), None, &mut wake_li) {
+          if !self.record_outcome(key, Err(reason), &mut wake_li) {
             self.topo_sink.on_proposal_dropped(key, reason);
           }
         }

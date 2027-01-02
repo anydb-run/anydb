@@ -12,8 +12,7 @@ use anyframe::{
   decode_prefix,
 };
 use crc32c_simd::crc32c;
-use ihash::{HashMap, HashMapExt};
-use quepaxa_io::{PersistRecord, ValueKey};
+use quepaxa_io::PersistRecord;
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
   little_endian::{U16, U32, U64},
@@ -27,8 +26,8 @@ use self::{
 pub(crate) use self::{
   tear::{is_torn_frame_tail, probe_frame_header},
   wire::{
-    DataDigest, MAX_WAL_DEDUP_KEYS, WalReadDedup, WalWriteDedup, WireVoterConfig,
-    from_wire_proposal, from_wire_voter_cfg, to_wire_proposal, to_wire_voter_cfg,
+    WalDedupIndex, WalReadDedup, WalWriteDedup, WireVoterConfig, from_wire_proposal,
+    from_wire_voter_cfg, to_wire_proposal, to_wire_voter_cfg,
   },
 };
 use crate::error::{DriverErr, DriverResult};
@@ -262,7 +261,7 @@ pub fn encode_wal_frame(
   spec: FrameSpec,
   records: &[PersistRecord],
 ) -> DriverResult<(Vec<u8>, u32)> {
-  let empty: HashMap<ValueKey, DataDigest> = HashMap::new();
+  let empty = WalDedupIndex::default();
   let mut dedup = WalWriteDedup::new(&empty);
   encode_wal_frame_with_dedup(spec, records, &mut dedup)
 }

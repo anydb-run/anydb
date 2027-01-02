@@ -2,13 +2,12 @@
 
 use hio_buf::AlignedBuf;
 use hio_trait::FsDriver;
-use ihash::HashMap;
-use quepaxa_io::{PersistRecord, ValueKey};
+use quepaxa_io::PersistRecord;
 
 use super::{STREAM_READ_WINDOW_BYTE, map_io};
 use crate::{
   codec::{
-    DataDigest, FRAME_MAGIC, FrameExpect, FrameStep, WAL_FRAME_HEADER_LEN, WalHeaderInfo,
+    FRAME_MAGIC, FrameExpect, FrameStep, WAL_FRAME_HEADER_LEN, WalDedupIndex, WalHeaderInfo,
     WalIdentity, WalReadDedup, is_same_wal_later_frame, is_torn_frame_tail, probe_frame_header,
     try_decode_wal_frame,
   },
@@ -22,7 +21,7 @@ pub(super) struct StreamLoadOut {
   pub(super) next_seq: u64,
   pub(super) tail_crc: u32,
   pub(super) all_obsolete: bool,
-  pub(super) dedup_digests: HashMap<ValueKey, DataDigest>,
+  pub(super) dedup_index: WalDedupIndex,
 }
 
 fn scan_window(
@@ -282,7 +281,7 @@ pub(super) async fn read_stream_aligned<D: FsDriver>(
     next_seq,
     tail_crc,
     all_obsolete: !is_checkpoint && frame_cnt > 0 && !saw_kept_frame,
-    dedup_digests: dedup.into_digests(),
+    dedup_index: dedup.into_index(),
   })
 }
 

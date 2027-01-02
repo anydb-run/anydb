@@ -1,11 +1,14 @@
 //! Deterministic `AnyFrame v1` + compact varint codec for consensus shard lease commands and snapshots.
 
+use core::mem::size_of;
+
 use anydb_spi_cluster::{DriverErr, DriverResult};
 use anyframe::{
   ChecksumAlg, CompAlg, EncAlg, FrameSpec, INCOMPAT_CANONICAL_STRICT, decode_frame, encode_frame,
 };
 use icode::varint::{decode_var_u32, decode_var_u64, push_var_u32, push_var_u64};
 use ihash::{HashMap, HashMapExt};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, little_endian::U64};
 
 const CMD_MAGIC: [u8; 4] = *b"LSC1";
 const SNAP_MAGIC: [u8; 4] = *b"LSS1";
@@ -123,21 +126,61 @@ pub enum LeaseCmd {
   Barrier,
 }
 
-#[inline]
-fn write_u64_le(dst: &mut [u8], val: u64) {
-  dst.copy_from_slice(&val.to_le_bytes());
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct RawBeginHandoff {
+  magic: [u8; 4],
+  tag: u8,
+  shard: U64,
+  owner: U64,
+  expected_epoch: U64,
+  expected_gen: U64,
+  elapsed_ms: U64,
 }
 
-#[inline]
-fn read_u64_le(src: &[u8]) -> DriverResult<u64> {
-  <[u8; 8]>::try_from(src)
-    .map(u64::from_le_bytes)
-    .map_err(|_| DriverErr::Internal("corrupt u64 slice".into()))
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct RawPublish {
+  magic: [u8; 4],
+  tag: u8,
+  shard: U64,
+  owner: U64,
+  epoch: U64,
+  ttl_ms: U64,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct RawRenew {
+  magic: [u8; 4],
+  tag: u8,
+  shard: U64,
+  owner: U64,
+  epoch: U64,
+  prev_gen: U64,
+  ttl_ms: U64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct RawRevoke {
+  magic: [u8; 4],
+  tag: u8,
+  shard: U64,
+  owner: U64,
+  epoch: U64,
+  seq: U64,
+}
+
+const _: () = {
+  assert!(size_of::<RawBeginHandoff>() == CMD_BEGIN_HANDOFF_BYTES);
+  assert!(size_of::<RawPublish>() == CMD_PUBLISH_BYTES);
+  assert!(size_of::<RawRenew>() == CMD_RENEW_BYTES);
+  assert!(size_of::<RawRevoke>() == CMD_REVOKE_BYTES);
+};
 
 /// Encodes a [`LeaseCmd`] directly into stack buffer `dst` with zero heap allocations, returning byte length.
 pub fn encode_cmd_into(cmd: LeaseCmd, dst: &mut [u8; MAX_LEASE_CMD_BYTES]) -> usize {
-  dst[..4].copy_from_slice(&CMD_MAGIC);
   match cmd {
     LeaseCmd::BeginHandoff {
       shard,
@@ -146,12 +189,16 @@ pub fn encode_cmd_into(cmd: LeaseCmd, dst: &mut [u8; MAX_LEASE_CMD_BYTES]) -> us
       expected_gen,
       elapsed_ms,
     } => {
-      dst[4] = CMD_BEGIN_HANDOFF;
-      write_u64_le(&mut dst[5..13], shard);
-      write_u64_le(&mut dst[13..21], owner);
-      write_u64_le(&mut dst[21..29], expected_epoch);
-      write_u64_le(&mut dst[29..37], expected_gen);
-      write_u64_le(&mut dst[37..45], elapsed_ms);
+      let raw = RawBeginHandoff {
+        magic: CMD_MAGIC,
+        tag: CMD_BEGIN_HANDOFF,
+        shard: U64::new(shard),
+        owner: U64::new(owner),
+        expected_epoch: U64::new(expected_epoch),
+        expected_gen: U64::new(expected_gen),
+        elapsed_ms: U64::new(elapsed_ms),
+      };
+      dst[..CMD_BEGIN_HANDOFF_BYTES].copy_from_slice(raw.as_bytes());
       CMD_BEGIN_HANDOFF_BYTES
     }
     LeaseCmd::Publish {
@@ -160,11 +207,15 @@ pub fn encode_cmd_into(cmd: LeaseCmd, dst: &mut [u8; MAX_LEASE_CMD_BYTES]) -> us
       epoch,
       ttl_ms,
     } => {
-      dst[4] = CMD_PUBLISH;
-      write_u64_le(&mut dst[5..13], shard);
-      write_u64_le(&mut dst[13..21], owner);
-      write_u64_le(&mut dst[21..29], epoch);
-      write_u64_le(&mut dst[29..37], ttl_ms);
+      let raw = RawPublish {
+        magic: CMD_MAGIC,
+        tag: CMD_PUBLISH,
+        shard: U64::new(shard),
+        owner: U64::new(owner),
+        epoch: U64::new(epoch),
+        ttl_ms: U64::new(ttl_ms),
+      };
+      dst[..CMD_PUBLISH_BYTES].copy_from_slice(raw.as_bytes());
       CMD_PUBLISH_BYTES
     }
     LeaseCmd::Renew {
@@ -174,12 +225,16 @@ pub fn encode_cmd_into(cmd: LeaseCmd, dst: &mut [u8; MAX_LEASE_CMD_BYTES]) -> us
       prev_gen,
       ttl_ms,
     } => {
-      dst[4] = CMD_RENEW;
-      write_u64_le(&mut dst[5..13], shard);
-      write_u64_le(&mut dst[13..21], owner);
-      write_u64_le(&mut dst[21..29], epoch);
-      write_u64_le(&mut dst[29..37], prev_gen);
-      write_u64_le(&mut dst[37..45], ttl_ms);
+      let raw = RawRenew {
+        magic: CMD_MAGIC,
+        tag: CMD_RENEW,
+        shard: U64::new(shard),
+        owner: U64::new(owner),
+        epoch: U64::new(epoch),
+        prev_gen: U64::new(prev_gen),
+        ttl_ms: U64::new(ttl_ms),
+      };
+      dst[..CMD_RENEW_BYTES].copy_from_slice(raw.as_bytes());
       CMD_RENEW_BYTES
     }
     LeaseCmd::Revoke {
@@ -188,14 +243,19 @@ pub fn encode_cmd_into(cmd: LeaseCmd, dst: &mut [u8; MAX_LEASE_CMD_BYTES]) -> us
       epoch,
       seq,
     } => {
-      dst[4] = CMD_REVOKE;
-      write_u64_le(&mut dst[5..13], shard);
-      write_u64_le(&mut dst[13..21], owner);
-      write_u64_le(&mut dst[21..29], epoch);
-      write_u64_le(&mut dst[29..37], seq);
+      let raw = RawRevoke {
+        magic: CMD_MAGIC,
+        tag: CMD_REVOKE,
+        shard: U64::new(shard),
+        owner: U64::new(owner),
+        epoch: U64::new(epoch),
+        seq: U64::new(seq),
+      };
+      dst[..CMD_REVOKE_BYTES].copy_from_slice(raw.as_bytes());
       CMD_REVOKE_BYTES
     }
     LeaseCmd::Barrier => {
+      dst[..4].copy_from_slice(&CMD_MAGIC);
       dst[4] = CMD_BARRIER;
       CMD_BARRIER_BYTES
     }
@@ -216,49 +276,45 @@ pub fn decode_cmd(raw: &[u8]) -> DriverResult<LeaseCmd> {
   }
   match raw[4] {
     CMD_BEGIN_HANDOFF => {
-      if raw.len() != CMD_BEGIN_HANDOFF_BYTES {
-        return Err(DriverErr::Internal("corrupt lease cmd length".into()));
-      }
+      let cmd = RawBeginHandoff::ref_from_bytes(raw)
+        .map_err(|_| DriverErr::Internal("corrupt lease cmd length".into()))?;
       Ok(LeaseCmd::BeginHandoff {
-        shard: read_u64_le(&raw[5..13])?,
-        owner: read_u64_le(&raw[13..21])?,
-        expected_epoch: read_u64_le(&raw[21..29])?,
-        expected_gen: read_u64_le(&raw[29..37])?,
-        elapsed_ms: read_u64_le(&raw[37..45])?,
+        shard: cmd.shard.get(),
+        owner: cmd.owner.get(),
+        expected_epoch: cmd.expected_epoch.get(),
+        expected_gen: cmd.expected_gen.get(),
+        elapsed_ms: cmd.elapsed_ms.get(),
       })
     }
     CMD_PUBLISH => {
-      if raw.len() != CMD_PUBLISH_BYTES {
-        return Err(DriverErr::Internal("corrupt lease cmd length".into()));
-      }
+      let cmd = RawPublish::ref_from_bytes(raw)
+        .map_err(|_| DriverErr::Internal("corrupt lease cmd length".into()))?;
       Ok(LeaseCmd::Publish {
-        shard: read_u64_le(&raw[5..13])?,
-        owner: read_u64_le(&raw[13..21])?,
-        epoch: read_u64_le(&raw[21..29])?,
-        ttl_ms: read_u64_le(&raw[29..37])?,
+        shard: cmd.shard.get(),
+        owner: cmd.owner.get(),
+        epoch: cmd.epoch.get(),
+        ttl_ms: cmd.ttl_ms.get(),
       })
     }
     CMD_RENEW => {
-      if raw.len() != CMD_RENEW_BYTES {
-        return Err(DriverErr::Internal("corrupt lease cmd length".into()));
-      }
+      let cmd = RawRenew::ref_from_bytes(raw)
+        .map_err(|_| DriverErr::Internal("corrupt lease cmd length".into()))?;
       Ok(LeaseCmd::Renew {
-        shard: read_u64_le(&raw[5..13])?,
-        owner: read_u64_le(&raw[13..21])?,
-        epoch: read_u64_le(&raw[21..29])?,
-        prev_gen: read_u64_le(&raw[29..37])?,
-        ttl_ms: read_u64_le(&raw[37..45])?,
+        shard: cmd.shard.get(),
+        owner: cmd.owner.get(),
+        epoch: cmd.epoch.get(),
+        prev_gen: cmd.prev_gen.get(),
+        ttl_ms: cmd.ttl_ms.get(),
       })
     }
     CMD_REVOKE => {
-      if raw.len() != CMD_REVOKE_BYTES {
-        return Err(DriverErr::Internal("corrupt lease cmd length".into()));
-      }
+      let cmd = RawRevoke::ref_from_bytes(raw)
+        .map_err(|_| DriverErr::Internal("corrupt lease cmd length".into()))?;
       Ok(LeaseCmd::Revoke {
-        shard: read_u64_le(&raw[5..13])?,
-        owner: read_u64_le(&raw[13..21])?,
-        epoch: read_u64_le(&raw[21..29])?,
-        seq: read_u64_le(&raw[29..37])?,
+        shard: cmd.shard.get(),
+        owner: cmd.owner.get(),
+        epoch: cmd.epoch.get(),
+        seq: cmd.seq.get(),
       })
     }
     CMD_BARRIER => {

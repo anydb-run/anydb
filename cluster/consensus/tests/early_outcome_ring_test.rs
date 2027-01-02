@@ -47,3 +47,34 @@ fn repeated_take_and_insert_keeps_ring_bounded() {
   }
   assert!(ring.take(k2).is_some());
 }
+
+#[test]
+fn gv9_17_early_outcome_ring_preserves_seq_atomically_across_churn() {
+  use anydb_spi_cluster::LeaseGrant;
+  use anydb_spi_type::{DeadlineMs, Epoch, ShardId};
+
+  let mut ring = EarlyOutcomeRing::default();
+  let k_target = key(1);
+  ring.track(k_target);
+  let target_grant = LeaseGrant {
+    shard: ShardId(1),
+    owner: NodeId(7),
+    epoch: Epoch(3),
+    expire_ms: DeadlineMs(5_000),
+  };
+  ring.insert(k_target, Ok(Ok(Some((target_grant, 42)))), 4);
+
+  // Churn > 2 * cap untracked keys through the ring; k_target and its seq remain intact.
+  for seq in 100..130_u64 {
+    let g = LeaseGrant {
+      shard: ShardId(seq),
+      owner: NodeId(8),
+      epoch: Epoch(1),
+      expire_ms: DeadlineMs(1_000),
+    };
+    ring.insert(key(seq), Ok(Ok(Some((g, seq)))), 4);
+  }
+
+  let taken = ring.take(k_target).expect("tracked target outcome evicted");
+  assert_eq!(taken, Ok(Ok(Some((target_grant, 42)))));
+}

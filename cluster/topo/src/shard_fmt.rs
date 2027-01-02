@@ -342,13 +342,19 @@ impl VirtualBucketMap {
   ///
   /// Returns the number of virtual buckets reassigned to `new_shard`.
   pub fn split_shard(&mut self, from_shard: ShardId, new_shard: ShardId) -> TopoResult<usize> {
-    if from_shard == new_shard {
+    let cur_shards = u64::from(self.header.shard_count);
+    if from_shard.0 >= cur_shards {
       return Err(TopoErr::InvalidOverride(
-        "split target shard must differ from source shard",
+        "split source shard does not exist",
+      ));
+    }
+    if new_shard.0 != cur_shards {
+      return Err(TopoErr::InvalidOverride(
+        "split destination shard must equal current shard_count",
       ));
     }
     let max_buckets = u64::from(self.bucket_count());
-    if from_shard.0 >= max_buckets || new_shard.0 >= max_buckets {
+    if new_shard.0 >= max_buckets {
       return Err(TopoErr::InvalidOverride("shard id exceeds bucket space"));
     }
     let from_u16 =
@@ -357,11 +363,6 @@ impl VirtualBucketMap {
       u16::try_from(new_shard.0).map_err(|_| TopoErr::InvalidOverride("shard id overflow"))?;
     let mut from_cnt = 0_usize;
     for &sid in self.bucket_to_shard.iter() {
-      if sid == new_u16 {
-        return Err(TopoErr::InvalidOverride(
-          "split destination shard already owns virtual buckets",
-        ));
-      }
       if sid == from_u16 {
         from_cnt += 1;
       }
@@ -424,6 +425,9 @@ impl VirtualBucketMap {
       let sid = u16::from_le_bytes(*pair);
       if usize::from(sid) >= bucket_cnt {
         return Err(TopoErr::Codec("ADSF v2 bucket entry exceeds bucket space"));
+      }
+      if usize::from(sid) >= shard_cnt_usize {
+        return Err(TopoErr::Codec("ADSF v2 bucket entry exceeds shard_count"));
       }
       unique_shards.insert(sid);
       table.push(sid);

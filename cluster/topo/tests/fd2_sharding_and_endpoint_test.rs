@@ -422,3 +422,40 @@ fn fd2_16_dual_stack_ipv6_normalization_and_wire_endpoint_canonicalization() {
     TopoErr::Codec("non-zero flowinfo or scope_id on IPv4-mapped endpoint")
   );
 }
+
+#[test]
+fn gv9_37_virtual_bucket_map_rejects_non_contiguous_split_and_sparse_decode() {
+  let mut map = VirtualBucketMap::default_folded(8, 0xDEAD_BEEF_0000_0002).unwrap();
+
+  // Non-contiguous split targets and out-of-range source shards must fail closed.
+  assert_eq!(
+    map.split_shard(ShardId(0), ShardId(10)).unwrap_err(),
+    TopoErr::InvalidOverride("split destination shard must equal current shard_count")
+  );
+  assert_eq!(
+    map.split_shard(ShardId(0), ShardId(7)).unwrap_err(),
+    TopoErr::InvalidOverride("split destination shard must equal current shard_count")
+  );
+  assert_eq!(
+    map.split_shard(ShardId(8), ShardId(8)).unwrap_err(),
+    TopoErr::InvalidOverride("split source shard does not exist")
+  );
+  assert_eq!(map.shard_count(), 8);
+
+  // Hand-crafted wire map with shard_count=4 containing {0, 1, 2, 10} (sparse gap, 10 < 4096)
+  // must be rejected by decode instead of bypassing dense BucketTable bounds.
+  let sparse_src = VirtualBucketMap::default_folded(4, 0xDEAD_BEEF_0000_0003).unwrap();
+  let mut raw = sparse_src.encode().unwrap();
+  let mut replaced = false;
+  for chunk in raw[ADSF_V2_HEADER_LEN..].as_chunks_mut::<2>().0 {
+    if u16::from_le_bytes(*chunk) == 3 {
+      *chunk = 10_u16.to_le_bytes();
+      replaced = true;
+    }
+  }
+  assert!(replaced);
+  assert_eq!(
+    VirtualBucketMap::decode(&raw).unwrap_err(),
+    TopoErr::Codec("ADSF v2 bucket entry exceeds shard_count")
+  );
+}

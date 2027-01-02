@@ -5,16 +5,26 @@
 pub mod mem_node;
 
 use std::{
+  cell::Cell,
   error::Error,
+  future::Future,
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+  pin::Pin,
+  rc::Rc,
   time::{Duration, Instant},
 };
 
-use anydb_cluster_consensus::{DriverErr, WitnessDriver, WitnessNetCfg, WitnessNode};
+use anydb_cluster_consensus::{
+  DriverErr, WitnessDriver, WitnessNetCfg, WitnessNode, WitnessStreamExtHandler,
+};
 use anydb_mock_cluster::CrashableMemLog;
 use anydb_spi_type::{NetClass, NodeEndpoint, NodeEndpointSet, PlaneMask};
-use hio::{PlatDriver, current_net_core, time::sleep};
-use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainEndpointSet, PlainMode};
+use hio::{PlatDriver, current_net_core, spawn_local, time::sleep};
+use hio_quic_plain::{
+  DcidRoute, PlainCfg, PlainEndpoint, PlainEndpointSet, PlainMode, PlainStream,
+};
+use hio_rpc::{CallCtx, CallOpts, RpcClient, RpcFrame, RpcResult};
+use hio_sync::Notify;
 use mem_node::{cluster_cfg, net_cfg};
 use memento_hash::NodeId;
 use quepaxa_io::Slot;
@@ -325,6 +335,89 @@ async fn p08_net_class_weight_order_ignores_non_control_and_switches_ipv6_nic() 
     assert_eq!(stats.active_peer_tasks, 0);
     assert_eq!(stats.live_shutdown_waiters, 0);
     assert_eq!(node.server_metrics().active_conn_tasks, 0);
+  }
+  Ok(())
+}
+
+struct SlowExtHandler {
+  entered: Rc<Notify>,
+  canceled_or_completed: Rc<Cell<bool>>,
+}
+
+impl WitnessStreamExtHandler<PlainStream<PlatDriver>> for SlowExtHandler {
+  fn handles(&self, service_id: u32) -> bool {
+    service_id == 0x5555
+  }
+
+  fn handle<'a>(
+    &'a self,
+    _ctx: CallCtx,
+    _first: RpcFrame,
+    _stream: PlainStream<PlatDriver>,
+  ) -> Pin<Box<dyn Future<Output = RpcResult<()>> + 'a>> {
+    Box::pin(async move {
+      self.entered.notify_one();
+      sleep(Duration::from_millis(600)).await;
+      self.canceled_or_completed.set(true);
+      Ok(())
+    })
+  }
+}
+
+#[hio::test]
+async fn gv9_16_witness_set_shutdown_closes_endpoints_and_drains_long_conn_tasks() -> TestRes {
+  let members = [NodeId(1)];
+  let cfg = net_cfg();
+  let dual = start_dual_node(NodeId(1), &members, cfg.clone()).await?;
+  let entered = Rc::new(Notify::new());
+  let completed = Rc::new(Cell::new(false));
+  dual
+    .node
+    .set_stream_ext_handler(Some(Rc::new(SlowExtHandler {
+      entered: Rc::clone(&entered),
+      canceled_or_completed: Rc::clone(&completed),
+    })));
+
+  let cli_ep = PlainEndpoint::bind(
+    current_net_core(),
+    v4_loopback(),
+    plain_cfg_for(99, cfg.connect_timeout),
+  )?;
+  let conn = cli_ep.connect(dual.v4).await?;
+  let cli = RpcClient::new(conn.clone());
+  let call_task = spawn_local(async move {
+    let _ = cli
+      .unary_with_opts::<Vec<u8>, Vec<u8>>(
+        0x5555,
+        1,
+        &vec![1_u8, 2, 3],
+        CallOpts::default().with_timeout(Duration::from_secs(2)),
+      )
+      .await;
+  });
+
+  entered.notified().await;
+  assert!(dual.node.server_metrics().active_conn_tasks >= 1);
+
+  let bound_addrs = dual.node.local_addr_li().to_vec();
+  dual.node.shutdown().await;
+
+  // Immediately after shutdown returns (with no polling): all connection tasks are drained,
+  // inbound endpoint dialing is closed, and dropping the node releases every UDP socket.
+  assert_eq!(dual.node.server_metrics().active_conn_tasks, 0);
+  assert!(!completed.get());
+  let post_dial = cli_ep.connect(dual.v4).await;
+  assert!(post_dial.is_err(), "dialing after shutdown must fail");
+
+  call_task.cancel();
+  let _ = call_task.await;
+  conn.close().await;
+  cli_ep.close_now();
+  drop(dual);
+
+  for addr in bound_addrs {
+    let rebound = UdpSocket::bind(addr)?;
+    assert_eq!(rebound.local_addr()?, addr);
   }
   Ok(())
 }

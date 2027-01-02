@@ -7,7 +7,8 @@ use core::{
 use std::error::Error as StdError;
 
 use anydb_cluster_topo::{
-  ApplyOutcome, OverrideReason, OwnerOverride, TopoDelta, TopoSnapshot, TopoView, VirtualBucketMap,
+  ApplyOutcome, OverrideReason, OwnerOverride, TopoDelta, TopoErr, TopoSnapshot, TopoView,
+  VirtualBucketMap,
 };
 use anydb_spi_cluster::NodeRoleMask;
 use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer, colocation_shard_slice};
@@ -149,7 +150,6 @@ pub struct ClusterRouter {
   placement: PlacementPolicy,
   bucket_map: Option<VirtualBucketMap>,
   bucket_table: OnceCell<BucketTable>,
-  prev_bucket_table: Option<BucketTable>,
 }
 
 impl ClusterRouter {
@@ -180,7 +180,6 @@ impl ClusterRouter {
       placement,
       bucket_map: None,
       bucket_table: OnceCell::new(),
-      prev_bucket_table: None,
     })
   }
 
@@ -202,7 +201,6 @@ impl ClusterRouter {
       placement,
       bucket_map: Some(bucket_map),
       bucket_table: OnceCell::new(),
-      prev_bucket_table: None,
     })
   }
 
@@ -223,11 +221,7 @@ impl ClusterRouter {
 
   #[inline]
   pub(crate) fn invalidate_bucket_table(&mut self) {
-    if let Some(prev) = self.bucket_table.take()
-      && !prev.is_empty()
-    {
-      self.prev_bucket_table = Some(prev);
-    }
+    self.bucket_table.take();
   }
 
   fn build_bucket_table(&self) -> BucketTable {
@@ -242,7 +236,7 @@ impl ClusterRouter {
         None => BucketTable::empty(),
       },
       PlacementPolicy::FaultDomainWeighted(cfg) => {
-        FaultDomainPlacer::build(&self.topo, table_len, cfg, self.prev_bucket_table.as_ref())
+        FaultDomainPlacer::build(&self.topo, table_len, cfg)
       }
     }
   }
@@ -271,10 +265,10 @@ impl ClusterRouter {
     Ok(moved)
   }
 
-  /// Computes a [`PlacementReport`] summarizing bucket distribution and churn vs prior table.
+  /// Computes a [`PlacementReport`] summarizing current bucket distribution.
   pub fn placement_report(&self) -> PlacementReport {
     let table = self.bucket_table();
-    FaultDomainPlacer::report(&self.topo, table, self.prev_bucket_table.as_ref())
+    FaultDomainPlacer::report(&self.topo, table, None)
   }
 
   /// Returns the local node identifier.
@@ -342,6 +336,11 @@ impl ClusterRouter {
     }
     if table.is_empty() {
       return Err(RouteErr::NoActiveNode);
+    }
+    if self.bucket_map.is_some() {
+      return Err(RouteErr::Topo(TopoErr::InvalidOverride(
+        "shard id exceeds bucket map shard_count",
+      )));
     }
     match &self.placement {
       PlacementPolicy::DefaultMemento => {

@@ -14,8 +14,7 @@ use std::{
 
 use hio_fs::{AtomicSyncMode, write_atomic_with};
 use hio_trait::{FsDriver, IntoPathView, OpenOpt, SyncMode};
-use ihash::{HashMap, HashMapExt};
-use quepaxa_io::{ConsensusErr, PersistRecord, ValueKey};
+use quepaxa_io::{ConsensusErr, PersistRecord};
 
 pub use self::snap::{FsSnapReader, FsSnapStore, SnapPayloadReader, SnapPayloadStore};
 pub(crate) use self::stream::write_all_at;
@@ -29,7 +28,7 @@ use self::{
 };
 use crate::{
   codec::{
-    DataDigest, FrameSpec, MAX_WAL_DEDUP_KEYS, WalIdentity, WalWriteDedup, encode_wal_frame,
+    FrameSpec, WalDedupIndex, WalIdentity, WalWriteDedup, encode_wal_frame,
     encode_wal_frame_with_dedup,
   },
   error::{DriverErr, DriverResult},
@@ -121,7 +120,7 @@ pub struct HioFsDurableLog<D: FsDriver> {
   wal_len: u64,
   wal_next_seq: u64,
   wal_parent_crc: u32,
-  wal_dedup: HashMap<ValueKey, DataDigest>,
+  wal_dedup: WalDedupIndex,
   identity: WalIdentity,
   require_anchor: bool,
   epoch: u64,
@@ -209,7 +208,7 @@ impl<D: FsDriver> HioFsDurableLog<D> {
       wal_len: 0,
       wal_next_seq: 0,
       wal_parent_crc: 0,
-      wal_dedup: HashMap::new(),
+      wal_dedup: WalDedupIndex::default(),
       identity: WalIdentity::default(),
       require_anchor: false,
       epoch: 0,
@@ -250,7 +249,7 @@ impl<D: FsDriver> HioFsDurableLog<D> {
       wal_len: 0,
       wal_next_seq: 0,
       wal_parent_crc: 0,
-      wal_dedup: HashMap::new(),
+      wal_dedup: WalDedupIndex::default(),
       identity,
       require_anchor: true,
       epoch: 0,
@@ -454,7 +453,7 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
       self.wal_len = wal_out.valid_len;
       self.wal_next_seq = wal_out.next_seq;
       self.wal_parent_crc = wal_out.tail_crc;
-      self.wal_dedup = wal_out.dedup_digests;
+      self.wal_dedup = wal_out.dedup_index;
     }
     self.loaded = true;
     Ok(records)
@@ -499,9 +498,7 @@ impl<D: FsDriver + 'static> DurableLog for HioFsDurableLog<D> {
     self.wal_next_seq = self.wal_next_seq.saturating_add(1);
     self.wal_parent_crc = hdr_crc;
     for (key, digest) in staged_dedup {
-      if self.wal_dedup.len() < MAX_WAL_DEDUP_KEYS {
-        self.wal_dedup.insert(key, digest);
-      }
+      self.wal_dedup.insert_within_budget(key, digest);
     }
     fence.disarm();
     Ok(())

@@ -5,8 +5,8 @@
 mod topo_fixture;
 
 use anydb_cluster_topo::{
-  ApplyOutcome, MAX_RETIRED_SHARD_EPOCHS, OverrideReason, OwnerOverride, TopoDelta, TopoErr,
-  TopoOp, TopoSnapshot, TopoView, WireOverride, WireTopoDelta, WireTopoOp,
+  ApplyOutcome, MAX_RETIRED_SHARD_EPOCHS, MAX_SHARD_HINTS, OverrideReason, OwnerOverride,
+  TopoDelta, TopoErr, TopoOp, TopoSnapshot, TopoView, WireOverride, WireTopoDelta, WireTopoOp,
 };
 use anydb_spi_cluster::{MemberState, NodeRoleMask};
 use anydb_spi_type::{DeadlineMs, Epoch, Locality, NodeId, ShardId, TopoVer};
@@ -270,4 +270,147 @@ fn lr2_33_compact_tombstones_bounds_snapshot_and_retired_epochs() {
   assert_eq!(follower.tombstone_gc_ver(), authority.tombstone_gc_ver());
   assert_eq!(follower.shard_tombstone_len(), 0);
   assert!(follower.snapshot().shard_max_epoch_li.len() <= MAX_RETIRED_SHARD_EPOCHS);
+}
+
+#[test]
+fn gv10_26_peek_shard_hint_and_override_are_readonly_and_hint_gen_tracks_mutations() {
+  let mut view = TopoView::default();
+  add_active_data(&mut view, NodeId(1), 1);
+  add_active_data(&mut view, NodeId(2), 10);
+
+  let mut cur_ver = view.ver();
+  let exp_ov = OwnerOverride {
+    owner: NodeId(2),
+    epoch: Epoch(3),
+    expire_ms: Some(DeadlineMs(500)),
+    reason: OverrideReason::Failover,
+  };
+  cur_ver = view
+    .set_shard_override_at_ver(ShardId(1), exp_ov, cur_ver)
+    .unwrap()
+    .ver;
+  assert_eq!(
+    view.peek_shard_override(ShardId(1), DeadlineMs(0)),
+    Some(exp_ov)
+  );
+  assert_eq!(view.peek_shard_override(ShardId(1), DeadlineMs(500)), None);
+
+  // 1. Applying a hint increments hint_gen; stale/rejected hints do not.
+  let gen0 = view.hint_gen();
+  let exp_hint = OwnerOverride {
+    owner: NodeId(2),
+    epoch: Epoch(5),
+    expire_ms: Some(DeadlineMs(200)),
+    reason: OverrideReason::Failover,
+  };
+  assert!(view.apply_override_hint(ShardId(2), exp_hint));
+  let gen1 = view.hint_gen();
+  assert!(gen1 > gen0);
+  assert!(!view.apply_override_hint(ShardId(2), exp_hint));
+  assert_eq!(view.hint_gen(), gen1);
+
+  // 2. peek_shard_hint at DeadlineMs(u64::MAX) is strictly read-only:
+  //    never evicts active hints, never alters hint_gen, and preserves match_shard_hint.
+  assert_eq!(
+    view.peek_shard_hint(ShardId(2), DeadlineMs(0)),
+    Some(exp_hint)
+  );
+  assert_eq!(view.peek_shard_hint(ShardId(2), DeadlineMs(u64::MAX)), None);
+  assert_eq!(view.shard_hint_len(), 1);
+  assert_eq!(view.hint_gen(), gen1);
+
+  // 3. match_shard_hint touch on live hint does not mutate hint_gen.
+  assert_eq!(
+    view.match_shard_hint(ShardId(2), DeadlineMs(100)),
+    Some((NodeId(2), Epoch(5)))
+  );
+  assert_eq!(view.hint_gen(), gen1);
+
+  // 4. match_shard_hint removing an expired hint increments hint_gen.
+  assert_eq!(view.match_shard_hint(ShardId(2), DeadlineMs(200)), None);
+  let gen2 = view.hint_gen();
+  assert!(gen2 > gen1);
+  assert_eq!(view.shard_hint_len(), 0);
+
+  // 5. clear_shard_hint / clear_shard_hint_if_match increment hint_gen only when removing.
+  assert!(view.apply_override_hint(ShardId(3), exp_hint));
+  let gen3 = view.hint_gen();
+  assert!(gen3 > gen2);
+  assert!(!view.clear_shard_hint_if_match(ShardId(3), NodeId(1), Epoch(5)));
+  assert_eq!(view.hint_gen(), gen3);
+  assert!(view.clear_shard_hint_if_match(ShardId(3), NodeId(2), Epoch(5)));
+  let gen4 = view.hint_gen();
+  assert!(gen4 > gen3);
+  assert!(!view.clear_shard_hint(ShardId(3)));
+  assert_eq!(view.hint_gen(), gen4);
+
+  // 6. gc_expired and authoritative SetShardOverride delta increment hint_gen on removal.
+  assert!(view.apply_override_hint(ShardId(4), exp_hint));
+  assert!(view.apply_override_hint(
+    ShardId(5),
+    OwnerOverride {
+      owner: NodeId(2),
+      epoch: Epoch(6),
+      expire_ms: None,
+      reason: OverrideReason::Failover,
+    },
+  ));
+  let gen5 = view.hint_gen();
+  let _ = view.gc_expired(DeadlineMs(250));
+  let gen6 = view.hint_gen();
+  assert!(gen6 > gen5);
+  assert_eq!(view.shard_hint_len(), 1);
+
+  let _ = view
+    .set_shard_override_at_ver(
+      ShardId(5),
+      OwnerOverride {
+        owner: NodeId(1),
+        epoch: Epoch(6),
+        expire_ms: None,
+        reason: OverrideReason::Failover,
+      },
+      cur_ver,
+    )
+    .unwrap();
+  assert!(view.hint_gen() > gen6);
+  assert_eq!(view.shard_hint_len(), 0);
+
+  // 7. peek_shard_hint does not perturb LRU order when capacity is full.
+  let mut lru_view = TopoView::default();
+  for i in 0..MAX_SHARD_HINTS as u64 {
+    assert!(lru_view.apply_override_hint(
+      ShardId(i),
+      OwnerOverride {
+        owner: NodeId(1),
+        epoch: Epoch(1),
+        expire_ms: None,
+        reason: OverrideReason::Failover,
+      },
+    ));
+  }
+  let gen_full = lru_view.hint_gen();
+  assert!(
+    lru_view
+      .peek_shard_hint(ShardId(0), DeadlineMs(0))
+      .is_some()
+  );
+  assert_eq!(lru_view.hint_gen(), gen_full);
+  assert!(lru_view.apply_override_hint(
+    ShardId(MAX_SHARD_HINTS as u64),
+    OwnerOverride {
+      owner: NodeId(1),
+      epoch: Epoch(1),
+      expire_ms: None,
+      reason: OverrideReason::Failover,
+    },
+  ));
+  assert!(lru_view.hint_gen() > gen_full);
+  // ShardId(0) remained the LRU victim because peek_shard_hint did not touch it.
+  assert_eq!(lru_view.peek_shard_hint(ShardId(0), DeadlineMs(0)), None);
+  assert!(
+    lru_view
+      .peek_shard_hint(ShardId(1), DeadlineMs(0))
+      .is_some()
+  );
 }

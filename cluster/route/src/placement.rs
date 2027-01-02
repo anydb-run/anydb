@@ -173,18 +173,29 @@ fn member_weight(member: &MemberInfo, source: &WeightSource) -> u64 {
   }
 }
 
+#[inline]
+fn neg_ln_q16(h: u64) -> u64 {
+  // Deterministic integer-only fixed-point -ln(h / 2^64) * 65536 using Pade [1/1] for ln(1+x).
+  let lz = u64::from(h.leading_zeros());
+  let shifted = h << lz;
+  let frac = (shifted >> 47) & 0xFFFF;
+  const LN2_Q16: u64 = 45_426;
+  let ln_one_plus = (frac * 131_072) / (131_072 + frac);
+  (lz + 1) * LN2_Q16 - ln_one_plus
+}
+
+#[inline]
+fn weighted_hrw_cost(shard_bytes: &[u8; 8], cand_id: NodeId, weight: u64, hash_seed: u64) -> u128 {
+  let h = hash64_seeded(shard_bytes, hash_seed ^ cand_id.0).max(1);
+  (u128::from(neg_ln_q16(h).max(1)) << 48) / u128::from(weight)
+}
+
 /// Fault-domain and capacity-weight aware deterministic shard placer.
 pub struct FaultDomainPlacer;
 
 impl FaultDomainPlacer {
-  /// Builds a [`BucketTable`] over `table_len` shards using `topo` and `cfg`,
-  /// preserving existing assignments from `prev` up to each node's target weight quota.
-  pub fn build(
-    topo: &TopoView,
-    table_len: usize,
-    cfg: &WeightedPlacementCfg,
-    prev: Option<&BucketTable>,
-  ) -> BucketTable {
+  /// Builds a [`BucketTable`] over `table_len` shards as a pure function of `(topo, table_len, cfg)`.
+  pub fn build(topo: &TopoView, table_len: usize, cfg: &WeightedPlacementCfg) -> BucketTable {
     if table_len == 0 {
       return BucketTable::empty();
     }
@@ -246,11 +257,9 @@ impl FaultDomainPlacer {
       cands[idx].quota += 1;
     }
 
-    let mut id_to_idx: HashMap<NodeId, usize> = HashMap::with_capacity(cands.len());
     let mut dc_quota = vec![0_usize; dc_map.len()];
     let mut rack_quota = vec![0_usize; rack_map.len()];
-    for (idx, c) in cands.iter().enumerate() {
-      id_to_idx.insert(c.id, idx);
+    for c in &cands {
       dc_quota[c.dc_idx] += c.quota;
       rack_quota[c.rack_idx] += c.quota;
     }
@@ -261,75 +270,108 @@ impl FaultDomainPlacer {
       *q = (*q).max(1);
     }
 
-    let fallback_node = cands[0].id;
-    let mut owners: Vec<NodeId> = vec![fallback_node; table_len];
-    let mut filled = vec![false; table_len];
+    let mut owners: Vec<NodeId> = vec![cands[0].id; table_len];
+    let mut owner_idx: Vec<usize> = vec![0; table_len];
+    let mut margins: Vec<u128> = vec![0; table_len];
     let mut dc_assigned = vec![0_usize; dc_map.len()];
     let mut rack_assigned = vec![0_usize; rack_map.len()];
 
-    // 2. Preserve compatible prior assignments up to each node's updated quota for minimal churn.
-    if let Some(old) = prev {
-      for (shard, &old_node) in old.as_slice().iter().take(table_len).enumerate() {
-        if let Some(&idx) = id_to_idx.get(&old_node)
-          && cands[idx].assigned < cands[idx].quota
-        {
-          owners[shard] = old_node;
-          filled[shard] = true;
-          cands[idx].assigned += 1;
-          let c = &cands[idx];
-          dc_assigned[c.dc_idx] += 1;
-          rack_assigned[c.rack_idx] += 1;
-        }
-      }
-    }
-
-    let mut active_cands: Vec<usize> = (0..cands.len())
-      .filter(|&idx| cands[idx].assigned < cands[idx].quota)
-      .collect();
-
-    // 3. Assign remaining shards favoring the least-filled fault domain, breaking ties by HRW.
-    for (shard, is_filled) in filled.iter().enumerate() {
-      if *is_filled || active_cands.is_empty() {
-        continue;
-      }
+    // 2. Pure-function weighted exponential-race HRW keeps shard movement minimal across edits.
+    for shard in 0..table_len {
       let Ok(shard_u64) = u64::try_from(shard) else {
         continue;
       };
       let shard_bytes = shard_u64.to_le_bytes();
-      let mut best_pos = 0_usize;
-      let mut best_key = (u128::MAX, u128::MAX, u64::MAX, u64::MAX);
-      for (pos, &idx) in active_cands.iter().enumerate() {
-        let c = &cands[idx];
-        let Ok(dc_q) = u128::try_from(dc_quota[c.dc_idx]) else {
-          continue;
-        };
-        let Ok(dc_a) = u128::try_from(dc_assigned[c.dc_idx]) else {
-          continue;
-        };
-        let Ok(rack_q) = u128::try_from(rack_quota[c.rack_idx]) else {
-          continue;
-        };
-        let Ok(rack_a) = u128::try_from(rack_assigned[c.rack_idx]) else {
-          continue;
-        };
-        let dc_ratio = (dc_a * 1_000_000) / dc_q;
-        let rack_ratio = (rack_a * 1_000_000) / rack_q;
-        let hrw = hash64_seeded(&shard_bytes, cfg.hash_seed ^ c.id.0);
-        // Minimize (dc_ratio, rack_ratio, !hrw, id) so higher HRW wins deterministically.
-        let key = (dc_ratio, rack_ratio, !hrw, c.id.0);
-        if key < best_key {
-          best_key = key;
-          best_pos = pos;
+      let mut best_idx = 0_usize;
+      let mut best_cost = u128::MAX;
+      let mut second_cost = u128::MAX;
+      for (idx, c) in cands.iter().enumerate() {
+        let cost = weighted_hrw_cost(&shard_bytes, c.id, c.weight, cfg.hash_seed);
+        if cost < best_cost || (cost == best_cost && c.id < cands[best_idx].id) {
+          second_cost = best_cost;
+          best_cost = cost;
+          best_idx = idx;
+        } else if cost < second_cost {
+          second_cost = cost;
         }
       }
-      let best_idx = active_cands[best_pos];
-      let chosen = &mut cands[best_idx];
-      chosen.assigned += 1;
-      owners[shard] = chosen.id;
-      dc_assigned[chosen.dc_idx] += 1;
-      rack_assigned[chosen.rack_idx] += 1;
-      if chosen.assigned >= chosen.quota {
-        active_cands.swap_remove(best_pos);
+      owners[shard] = cands[best_idx].id;
+      owner_idx[shard] = best_idx;
+      margins[shard] = second_cost.saturating_sub(best_cost);
+      cands[best_idx].assigned += 1;
+      dc_assigned[cands[best_idx].dc_idx] += 1;
+      rack_assigned[cands[best_idx].rack_idx] += 1;
+    }
+
+    // 3. Rebalance only over-quota excess shards onto under-quota nodes favoring spread and HRW.
+    let mut under_cands: Vec<usize> = (0..cands.len())
+      .filter(|&idx| cands[idx].assigned < cands[idx].quota)
+      .collect();
+    if !under_cands.is_empty() {
+      let mut per_over: Vec<Vec<(u128, usize)>> = vec![Vec::new(); cands.len()];
+      for (shard, &idx) in owner_idx.iter().enumerate() {
+        if cands[idx].assigned > cands[idx].quota {
+          per_over[idx].push((margins[shard], shard));
+        }
+      }
+      let mut excess_shards = Vec::new();
+      for (idx, shard_li) in per_over.iter_mut().enumerate() {
+        if cands[idx].assigned <= cands[idx].quota {
+          continue;
+        }
+        let excess = cands[idx].assigned - cands[idx].quota;
+        shard_li.sort_unstable();
+        for &(_, shard) in shard_li.iter().take(excess) {
+          cands[idx].assigned -= 1;
+          dc_assigned[cands[idx].dc_idx] -= 1;
+          rack_assigned[cands[idx].rack_idx] -= 1;
+          excess_shards.push(shard);
+        }
+      }
+      excess_shards.sort_unstable();
+
+      for shard in excess_shards {
+        if under_cands.is_empty() {
+          break;
+        }
+        let Ok(shard_u64) = u64::try_from(shard) else {
+          continue;
+        };
+        let shard_bytes = shard_u64.to_le_bytes();
+        let mut best_pos = 0_usize;
+        let mut best_key = (u128::MAX, u128::MAX, u128::MAX, u64::MAX);
+        for (pos, &idx) in under_cands.iter().enumerate() {
+          let c = &cands[idx];
+          let Ok(dc_q) = u128::try_from(dc_quota[c.dc_idx]) else {
+            continue;
+          };
+          let Ok(dc_a) = u128::try_from(dc_assigned[c.dc_idx]) else {
+            continue;
+          };
+          let Ok(rack_q) = u128::try_from(rack_quota[c.rack_idx]) else {
+            continue;
+          };
+          let Ok(rack_a) = u128::try_from(rack_assigned[c.rack_idx]) else {
+            continue;
+          };
+          let dc_ratio = (dc_a * 1_000_000) / dc_q;
+          let rack_ratio = (rack_a * 1_000_000) / rack_q;
+          let cost = weighted_hrw_cost(&shard_bytes, c.id, c.weight, cfg.hash_seed);
+          let key = (dc_ratio, rack_ratio, cost, c.id.0);
+          if key < best_key {
+            best_key = key;
+            best_pos = pos;
+          }
+        }
+        let best_idx = under_cands[best_pos];
+        let chosen = &mut cands[best_idx];
+        chosen.assigned += 1;
+        owners[shard] = chosen.id;
+        dc_assigned[chosen.dc_idx] += 1;
+        rack_assigned[chosen.rack_idx] += 1;
+        if chosen.assigned >= chosen.quota {
+          under_cands.swap_remove(best_pos);
+        }
       }
     }
 
