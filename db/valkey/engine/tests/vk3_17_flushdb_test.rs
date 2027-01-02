@@ -17,7 +17,7 @@ use anydb_valkey_engine::{
   Access, FlushMode, FlushReclaimBlock, FlushReclaimCfg, FlushTaskTarget, Session,
   check_flush_access, list_flush_tasks, load_db_slot, parse_flush_mode, publish_flush_db,
   reclaim_pending_dbs, reclaim_retired_db,
-  replica::{GenerationTracker, ReaderLease, save_reader_lease},
+  replica::{GenerationTracker, ReaderLease, reader_owner, save_reader_lease},
   resolve_db_head,
 };
 use anydb_valkey_lua::ScriptStore;
@@ -488,7 +488,7 @@ fn reader_pin_and_durable_lease_block_reclaim_until_released() -> TestResult {
       &store,
       org,
       resource,
-      7,
+      reader_owner(7, 0),
       &ReaderLease {
         expire_ms: 500,
         generation_li: vec![resource],

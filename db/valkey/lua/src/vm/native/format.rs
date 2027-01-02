@@ -2,16 +2,64 @@
 
 use core::iter::repeat_n;
 
+use super::MAX_LUA_STRING_BYTES;
 use crate::{Error, Result, rt::Value};
+
+const MAX_FORMAT_WIDTH: usize = 1_048_576;
+const FORMAT_OUT_LIMIT_ERR: Error = Error::Runtime("string.format output exceeds size limit");
+
+fn check_out_add(out: &[u8], add: usize) -> Result<()> {
+  if out
+    .len()
+    .checked_add(add)
+    .is_none_or(|n| n > MAX_LUA_STRING_BYTES)
+  {
+    return Err(FORMAT_OUT_LIMIT_ERR);
+  }
+  Ok(())
+}
+
+fn push_byte_checked(out: &mut Vec<u8>, byte: u8) -> Result<()> {
+  check_out_add(out, 1)?;
+  out.push(byte);
+  Ok(())
+}
+
+fn number_arg(value: &Value) -> Result<f64> {
+  value
+    .to_number()
+    .ok_or(Error::Runtime("string.format expects a number"))
+}
+
+fn checked_i64(raw: f64) -> Result<i64> {
+  if !raw.is_finite() || !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&raw)
+  {
+    return Err(Error::Runtime("string.format number out of range"));
+  }
+  Ok(raw as i64)
+}
+
+fn checked_u64(raw: f64) -> Result<u64> {
+  if !raw.is_finite()
+    || !(-9_223_372_036_854_775_808.0..18_446_744_073_709_551_616.0).contains(&raw)
+  {
+    return Err(Error::Runtime("string.format number out of range"));
+  }
+  if raw < 0.0 {
+    Ok((raw as i64) as u64)
+  } else {
+    Ok(raw as u64)
+  }
+}
 
 /// Formats one Lua format string.
 pub(super) fn format(fmt: &[u8], arg_li: &[Value]) -> Result<Vec<u8>> {
-  let mut out = Vec::with_capacity(fmt.len() + 16);
+  let mut out = Vec::with_capacity(fmt.len().min(4096) + 16);
   let mut at = 0usize;
   let mut arg_idx = 0usize;
   while let Some(&ch) = fmt.get(at) {
     if ch != b'%' {
-      out.push(ch);
+      push_byte_checked(&mut out, ch)?;
       at += 1;
       continue;
     }
@@ -33,7 +81,11 @@ pub(super) fn format(fmt: &[u8], arg_li: &[Value]) -> Result<Vec<u8>> {
       if !next.is_ascii_digit() {
         break;
       }
-      width = width * 10 + usize::from(next - b'0');
+      width = width
+        .checked_mul(10)
+        .and_then(|w| w.checked_add(usize::from(next - b'0')))
+        .filter(|&w| w <= MAX_FORMAT_WIDTH)
+        .ok_or(Error::Runtime("invalid format width"))?;
       at += 1;
     }
     let mut prec = None;
@@ -44,7 +96,11 @@ pub(super) fn format(fmt: &[u8], arg_li: &[Value]) -> Result<Vec<u8>> {
         if !next.is_ascii_digit() {
           break;
         }
-        value = value * 10 + usize::from(next - b'0');
+        value = value
+          .checked_mul(10)
+          .and_then(|v| v.checked_add(usize::from(next - b'0')))
+          .filter(|&v| v <= MAX_FORMAT_WIDTH)
+          .ok_or(Error::Runtime("invalid format precision"))?;
         at += 1;
       }
       prec = Some(value.min(64));
@@ -55,7 +111,7 @@ pub(super) fn format(fmt: &[u8], arg_li: &[Value]) -> Result<Vec<u8>> {
     at += 1;
     let value = arg_li.get(arg_idx).cloned().unwrap_or_default();
     match conv {
-      b'%' => out.push(b'%'),
+      b'%' => push_byte_checked(&mut out, b'%')?,
       b's' => {
         arg_idx += 1;
         let text = value
@@ -65,82 +121,84 @@ pub(super) fn format(fmt: &[u8], arg_li: &[Value]) -> Result<Vec<u8>> {
           Some(limit) if text.len() > limit => text.get(..limit).unwrap_or(&text).to_vec(),
           _ => text,
         };
-        pad(&mut out, &text, width, flag.left, false);
+        pad(&mut out, &text, width, flag.left, false)?;
       }
       b'c' => {
         arg_idx += 1;
-        let code = value.to_number().unwrap_or(0.0) as i64;
-        if !(0..=255).contains(&code) {
+        let raw = number_arg(&value)?;
+        if !raw.is_finite() || !(0.0..=255.0).contains(&raw) {
           return Err(Error::Runtime("string.format %c out of range"));
         }
-        out.push(code as u8);
+        push_byte_checked(&mut out, raw as u8)?;
       }
       b'd' | b'i' => {
         arg_idx += 1;
-        let raw = value.to_number().unwrap_or(0.0) as i64;
+        let raw = checked_i64(number_arg(&value)?)?;
         let sign = sign_of(raw < 0, flag);
         let body = raw.unsigned_abs().to_string().into_bytes();
-        numeric(&mut out, &sign, &body, width, &flag);
+        numeric(&mut out, &sign, &body, width, &flag)?;
       }
       b'u' => {
         arg_idx += 1;
-        let raw = value.to_number().unwrap_or(0.0) as i64 as u64;
-        numeric(&mut out, &[], raw.to_string().as_bytes(), width, &flag);
+        let raw = checked_u64(number_arg(&value)?)?;
+        numeric(&mut out, &[], raw.to_string().as_bytes(), width, &flag)?;
       }
       b'o' => {
         arg_idx += 1;
-        let raw = value.to_number().unwrap_or(0.0) as i64 as u64;
+        let raw = checked_u64(number_arg(&value)?)?;
         let mut body = to_base(raw, 8, false);
         if flag.alt {
           body.splice(0..0, *b"0");
         }
-        numeric(&mut out, &[], &body, width, &flag);
+        numeric(&mut out, &[], &body, width, &flag)?;
       }
       b'x' => {
         arg_idx += 1;
-        let raw = value.to_number().unwrap_or(0.0) as i64 as u64;
+        let raw = checked_u64(number_arg(&value)?)?;
         let mut body = to_base(raw, 16, false);
         if flag.alt {
           body.splice(0..0, b"0x".iter().copied());
         }
-        numeric(&mut out, &[], &body, width, &flag);
+        numeric(&mut out, &[], &body, width, &flag)?;
       }
       b'X' => {
         arg_idx += 1;
-        let raw = value.to_number().unwrap_or(0.0) as i64 as u64;
+        let raw = checked_u64(number_arg(&value)?)?;
         let mut body = to_base(raw, 16, true);
         if flag.alt {
           body.splice(0..0, b"0X".iter().copied());
         }
-        numeric(&mut out, &[], &body, width, &flag);
+        numeric(&mut out, &[], &body, width, &flag)?;
       }
       b'f' => {
         arg_idx += 1;
-        let raw = value.to_number().unwrap_or(0.0);
+        let raw = number_arg(&value)?;
         let prec = prec.unwrap_or(6);
         let mut body = fixed(raw.abs(), prec);
         if flag.alt && prec == 0 {
           body.push(b'.');
         }
-        numeric(&mut out, &sign_of(raw < 0.0, flag), &body, width, &flag);
+        numeric(&mut out, &sign_of(raw < 0.0, flag), &body, width, &flag)?;
       }
       b'e' | b'E' => {
         arg_idx += 1;
-        let raw = value.to_number().unwrap_or(0.0);
+        let raw = number_arg(&value)?;
         let prec = prec.unwrap_or(6);
         let body = exponent(raw.abs(), prec, conv == b'E');
-        numeric(&mut out, &sign_of(raw < 0.0, flag), &body, width, &flag);
+        numeric(&mut out, &sign_of(raw < 0.0, flag), &body, width, &flag)?;
       }
       b'g' | b'G' => {
         arg_idx += 1;
-        let raw = value.to_number().unwrap_or(0.0);
+        let raw = number_arg(&value)?;
         let prec = prec.unwrap_or(6).max(1);
         let body = general(raw.abs(), prec, conv == b'G', flag.alt);
-        numeric(&mut out, &sign_of(raw < 0.0, flag), &body, width, &flag);
+        numeric(&mut out, &sign_of(raw < 0.0, flag), &body, width, &flag)?;
       }
       b'q' => {
         arg_idx += 1;
+        let before = out.len();
         quote(&mut out, &value)?;
+        check_out_add(&out[..before], out.len() - before)?;
       }
       _ => return Err(Error::Runtime("invalid format option")),
     }
@@ -169,8 +227,9 @@ fn sign_of(negative: bool, flag: Flags) -> Vec<u8> {
   }
 }
 
-fn pad(out: &mut Vec<u8>, text: &[u8], width: usize, left: bool, zero: bool) {
+fn pad(out: &mut Vec<u8>, text: &[u8], width: usize, left: bool, zero: bool) -> Result<()> {
   let fill = width.saturating_sub(text.len());
+  check_out_add(out, text.len().saturating_add(fill))?;
   if left {
     out.extend_from_slice(text);
     out.extend(repeat_n(b' ', fill));
@@ -178,26 +237,29 @@ fn pad(out: &mut Vec<u8>, text: &[u8], width: usize, left: bool, zero: bool) {
     out.extend(repeat_n(if zero { b'0' } else { b' ' }, fill));
     out.extend_from_slice(text);
   }
+  Ok(())
 }
 
-fn numeric(out: &mut Vec<u8>, sign: &[u8], body: &[u8], width: usize, flag: &Flags) {
-  let total = sign.len() + body.len();
+fn numeric(out: &mut Vec<u8>, sign: &[u8], body: &[u8], width: usize, flag: &Flags) -> Result<()> {
+  let total = sign.len().saturating_add(body.len());
   let fill = width.saturating_sub(total);
+  check_out_add(out, total.saturating_add(fill))?;
   if flag.left {
     out.extend_from_slice(sign);
     out.extend_from_slice(body);
     out.extend(repeat_n(b' ', fill));
-    return;
+    return Ok(());
   }
   if flag.zero {
     out.extend_from_slice(sign);
     out.extend(repeat_n(b'0', fill));
     out.extend_from_slice(body);
-    return;
+    return Ok(());
   }
   out.extend(repeat_n(b' ', fill));
   out.extend_from_slice(sign);
   out.extend_from_slice(body);
+  Ok(())
 }
 
 fn to_base(mut raw: u64, base: u64, upper: bool) -> Vec<u8> {

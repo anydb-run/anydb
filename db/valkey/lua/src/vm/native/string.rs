@@ -5,7 +5,7 @@ use std::rc::Rc;
 use anydb_base::TimeoutBudget;
 
 use super::{
-  arg, bytes_arg,
+  MAX_LUA_STRING_BYTES, arg, bytes_arg,
   format::format,
   number_arg,
   pattern::{self, Capture, Match},
@@ -266,20 +266,21 @@ fn gsub<H: LuaHost>(
       break;
     };
     if found.start > pos {
-      out.extend_from_slice(src.get(pos..found.start).unwrap_or(&[]));
+      let gap = src.get(pos..found.start).unwrap_or(&[]);
+      extend_gsub_checked(&mut out, gap)?;
     }
     let capture_li = capture_item_li(&src, &found);
     let replacement = replacement(thread, ctx, &repl, &src, &found, &capture_li)?;
     match replacement {
-      Some(raw) => out.extend_from_slice(&raw),
-      None => out.extend_from_slice(src.get(found.start..found.end).unwrap_or(&[])),
+      Some(raw) => extend_gsub_checked(&mut out, &raw)?,
+      None => extend_gsub_checked(&mut out, src.get(found.start..found.end).unwrap_or(&[]))?,
     }
     count += 1;
     if found.end > pos {
       pos = found.end;
     } else {
       if let Some(byte) = src.get(pos) {
-        out.push(*byte);
+        extend_gsub_checked(&mut out, &[*byte])?;
       }
       pos += 1;
     }
@@ -287,8 +288,20 @@ fn gsub<H: LuaHost>(
       break;
     }
   }
-  out.extend_from_slice(src.get(pos.min(src.len())..).unwrap_or(&[]));
+  extend_gsub_checked(&mut out, src.get(pos.min(src.len())..).unwrap_or(&[]))?;
   Ok(vec![string_value(out), Value::Number(f64::from(count))])
+}
+
+fn extend_gsub_checked(out: &mut Vec<u8>, slice: &[u8]) -> Result<()> {
+  if out
+    .len()
+    .checked_add(slice.len())
+    .is_none_or(|n| n > MAX_LUA_STRING_BYTES)
+  {
+    return Err(Error::Runtime("string.gsub output exceeds size limit"));
+  }
+  out.extend_from_slice(slice);
+  Ok(())
 }
 
 fn replacement<H: LuaHost>(

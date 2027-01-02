@@ -7,6 +7,7 @@ mod dump;
 mod listpack;
 mod lzf;
 mod model;
+mod str_codec;
 
 mod write;
 
@@ -16,20 +17,22 @@ pub use decode::{
   RdbEntry, RdbItem, RdbLimit, RdbParser, RdbResize, decode_snapshot,
 };
 pub use dump::{
-  DUMP_CHECKSUM_LEN, DUMP_VERSION, DUMP_VERSION_LEN, DumpError, SNAPSHOT_JSON_MAGIC,
-  decode_dump_value, encode_dump_value, json_envelope, json_envelope_payload,
+  DUMP_CHECKSUM_LEN, DUMP_VERSION, DUMP_VERSION_LEN, DumpError, decode_dump_value,
+  encode_dump_value, seal_dump, verify_dump_trailer,
 };
 pub use listpack::{StreamEntryPart, decode_stream_listpack};
 pub use model::{
-  HashField, SnapshotEntry, SnapshotValue, StreamConsumer, StreamGroup, StreamId, StreamListpack,
-  StreamPending, StreamRecord, ZSetItem,
+  HashField, PathHashPath, SnapshotEntry, SnapshotValue, StreamConsumer, StreamGroup, StreamId,
+  StreamListpack, StreamPending, StreamRecord, ZSetItem,
 };
+pub use str_codec::read_rdb_string_exact;
 pub use write::{
   EXPIRY_NONE, INTSET_HEAD_LEN, LISTPACK_HEAD_LEN, RDB_CHECKSUM_LEN, RDB_MAGIC_LEN, RDB_OPCODE_AUX,
   RDB_OPCODE_EOF, RDB_OPCODE_EXPIRETIME, RDB_OPCODE_EXPIRETIME_MS, RDB_OPCODE_FREQ,
-  RDB_OPCODE_FUNCTION2, RDB_OPCODE_IDLE, RDB_OPCODE_RESIZEDB, RDB_OPCODE_SELECTDB,
-  RDB_OPCODE_SLOT_INFO, RDB_OPCODE_UPDATE, RDB_TYPE_HASH, RDB_TYPE_HASH_2, RDB_TYPE_HASH_LISTPACK,
-  RDB_TYPE_LIST, RDB_TYPE_LIST_QUICKLIST_2, RDB_TYPE_SET, RDB_TYPE_SET_INTSET,
-  RDB_TYPE_SET_LISTPACK, RDB_TYPE_STREAM_LISTPACKS_2, RDB_TYPE_STREAM_LISTPACKS_3, RDB_TYPE_STRING,
-  RDB_TYPE_ZSET_2, RDB_TYPE_ZSET_LISTPACK, RdbVersion, RdbWriter, encode_snapshot,
+  RDB_OPCODE_FUNCTION2, RDB_OPCODE_IDLE, RDB_OPCODE_MODULE_AUX, RDB_OPCODE_RESIZEDB,
+  RDB_OPCODE_SELECTDB, RDB_OPCODE_SLOT_INFO, RDB_OPCODE_UPDATE, RDB_TYPE_HASH, RDB_TYPE_HASH_2,
+  RDB_TYPE_HASH_LISTPACK, RDB_TYPE_LIST, RDB_TYPE_LIST_QUICKLIST_2, RDB_TYPE_PATH_HASH,
+  RDB_TYPE_SET, RDB_TYPE_SET_INTSET, RDB_TYPE_SET_LISTPACK, RDB_TYPE_STREAM_LISTPACKS_2,
+  RDB_TYPE_STREAM_LISTPACKS_3, RDB_TYPE_STRING, RDB_TYPE_ZSET_2, RDB_TYPE_ZSET_LISTPACK,
+  RdbVersion, RdbWriter, encode_snapshot, write_rdb_len,
 };

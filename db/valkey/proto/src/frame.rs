@@ -12,9 +12,10 @@ use zmij::Buffer as ZmijBuffer;
 
 pub use crate::frame_cmd::RespCmdCursor;
 use crate::{
+  INLINE_MAX_BYTES,
   command::CmdArgLi,
   error::{Error, Result},
-  frame_cmd::parse_resp_cmd,
+  frame_cmd::{CmdLimit, parse_resp_cmd},
 };
 
 /// Maximum nesting depth accepted by the decoder and encoder.
@@ -178,7 +179,7 @@ fn encode_depth(
     RespFrame::Array(raw) => match raw {
       Some(item_li) => {
         out.put_u8(b'*');
-        put_len(item_li.len(), out)?;
+        put_agg_len(item_li.len(), out)?;
         out.put_slice(CRLF);
         for item in item_li {
           encode_depth(item, version, out, depth + 1)?;
@@ -198,7 +199,7 @@ fn encode_depth(
       match raw {
         Some(item_li) => {
           out.put_u8(b'~');
-          put_len(item_li.len(), out)?;
+          put_agg_len(item_li.len(), out)?;
           out.put_slice(CRLF);
           for item in item_li {
             encode_depth(item, version, out, depth + 1)?;
@@ -227,6 +228,7 @@ fn encode_depth(
     RespFrame::BigNumber(raw) => {
       require_resp3(version)?;
       reject_crlf(raw)?;
+      validate_bignum(raw)?;
       out.put_u8(b'(');
       out.put_slice(raw);
       out.put_slice(CRLF);
@@ -235,7 +237,7 @@ fn encode_depth(
       require_resp3(version)?;
       validate_verbatim(raw)?;
       out.put_u8(b'=');
-      put_len(raw.len(), out)?;
+      put_bulk_len(raw.len(), out)?;
       out.put_slice(CRLF);
       out.put_slice(raw);
       out.put_slice(CRLF);
@@ -243,7 +245,7 @@ fn encode_depth(
     RespFrame::BlobError(raw) => {
       require_resp3(version)?;
       out.put_u8(b'!');
-      put_len(raw.len(), out)?;
+      put_bulk_len(raw.len(), out)?;
       out.put_slice(CRLF);
       out.put_slice(raw);
       out.put_slice(CRLF);
@@ -255,7 +257,7 @@ fn encode_depth(
     RespFrame::Push(item_li) => {
       require_resp3(version)?;
       out.put_u8(b'>');
-      put_len(item_li.len(), out)?;
+      put_agg_len(item_li.len(), out)?;
       out.put_slice(CRLF);
       for item in item_li {
         encode_depth(item, version, out, depth + 1)?;
@@ -269,7 +271,7 @@ fn put_bulk(raw: Option<&[u8]>, out: &mut LocalBufMut) -> Result<()> {
   match raw {
     Some(bytes) => {
       out.put_u8(b'$');
-      put_len(bytes.len(), out)?;
+      put_bulk_len(bytes.len(), out)?;
       out.put_slice(CRLF);
       out.put_slice(bytes);
       out.put_slice(CRLF);
@@ -287,7 +289,7 @@ fn put_pair_list(
   depth: usize,
 ) -> Result<()> {
   out.put_u8(tag);
-  put_len(pair_li.len(), out)?;
+  put_agg_len(pair_li.len(), out)?;
   out.put_slice(CRLF);
   for (key, value) in pair_li {
     encode_depth(key, version, out, depth + 1)?;
@@ -296,10 +298,25 @@ fn put_pair_list(
   Ok(())
 }
 
-/// Validates the RESP3 verbatim framing: a 3-byte format tag plus colon.
+/// Validates the RESP3 verbatim framing: 3 ASCII graphic non-colon tag bytes plus `:`.
 pub(crate) fn validate_verbatim(raw: &[u8]) -> Result<()> {
   if raw.len() < 4 || raw[3] != b':' {
     return Err(Error::Length);
+  }
+  if !raw[..3].iter().all(|&b| b.is_ascii_graphic() && b != b':') {
+    return Err(Error::Length);
+  }
+  Ok(())
+}
+
+/// Validates the RESP3 big-number grammar (`[+-]?[0-9]+`).
+pub(crate) fn validate_bignum(raw: &[u8]) -> Result<()> {
+  let digits = match raw.split_first() {
+    Some((b'-' | b'+', rest)) => rest,
+    _ => raw,
+  };
+  if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+    return Err(Error::Integer);
   }
   Ok(())
 }
@@ -323,6 +340,20 @@ fn require_resp3(version: RespVersion) -> Result<()> {
   } else {
     Err(Error::Resp2Only)
   }
+}
+
+pub(crate) fn put_bulk_len(len: usize, out: &mut LocalBufMut) -> Result<()> {
+  if len > MAX_BULK_LEN {
+    return Err(Error::Length);
+  }
+  put_len(len, out)
+}
+
+pub(crate) fn put_agg_len(len: usize, out: &mut LocalBufMut) -> Result<()> {
+  if len > MAX_AGGREGATE_LEN {
+    return Err(Error::Length);
+  }
+  put_len(len, out)
 }
 
 pub(crate) fn put_len(len: usize, out: &mut LocalBufMut) -> Result<()> {
@@ -362,7 +393,7 @@ pub(crate) fn format_double_text(raw: f64, buf: &mut ZmijBuffer) -> &[u8] {
       b"inf"
     }
   } else if raw == 0.0 {
-    b"0"
+    if raw.is_sign_negative() { b"-0" } else { b"0" }
   } else {
     let text = buf.format_finite(raw);
     text.strip_suffix(".0").unwrap_or(text).as_bytes()
@@ -447,7 +478,7 @@ impl<'a> RespDecoder<'a> {
       cursor.reset();
       return Ok(false);
     }
-    match parse_resp_cmd(rest, cursor, out) {
+    match parse_resp_cmd(rest, cursor, out, CmdLimit::DEFAULT) {
       Ok(used) => {
         self.pos += used;
         cursor.reset();
@@ -480,7 +511,11 @@ impl<'a> RespDecoder<'a> {
         self.expect_crlf()?;
         Ok(RespFrame::Null)
       }
-      b'(' => Ok(RespFrame::BigNumber(self.read_line()?)),
+      b'(' => {
+        let raw = self.read_line()?;
+        validate_bignum(raw)?;
+        Ok(RespFrame::BigNumber(raw))
+      }
       b'=' => self.parse_verbatim().map(RespFrame::Verbatim),
       b'!' => self.parse_blob().map(RespFrame::BlobError),
       b'|' => self.parse_attribute(depth).map(RespFrame::Attribute),
@@ -497,13 +532,33 @@ impl<'a> RespDecoder<'a> {
 
   fn read_line(&mut self) -> Result<&'a [u8]> {
     let rest = self.raw.get(self.pos..).ok_or(Error::Incomplete)?;
-    let end = rest
-      .windows(CRLF.len())
-      .position(|win| win == CRLF)
-      .ok_or(Error::Incomplete)?;
-    let line = &rest[..end];
-    self.pos += end + CRLF.len();
-    Ok(line)
+    let scan_end = rest.len().min(INLINE_MAX_BYTES + CRLF.len());
+    let mut idx = 0_usize;
+    while idx < scan_end {
+      match rest[idx] {
+        b'\r' => {
+          if idx + 1 >= rest.len() {
+            return Err(Error::Incomplete);
+          }
+          if rest[idx + 1] != b'\n' {
+            return Err(Error::Newline);
+          }
+          if idx > INLINE_MAX_BYTES {
+            return Err(Error::Length);
+          }
+          let line = &rest[..idx];
+          self.pos += idx + CRLF.len();
+          return Ok(line);
+        }
+        b'\n' => return Err(Error::Newline),
+        _ => idx += 1,
+      }
+    }
+    if rest.len() > INLINE_MAX_BYTES {
+      Err(Error::Length)
+    } else {
+      Err(Error::Incomplete)
+    }
   }
 
   fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
@@ -521,7 +576,7 @@ impl<'a> RespDecoder<'a> {
     {
       self.pos += CRLF.len();
       Ok(())
-    } else if self.raw.len() < self.pos + CRLF.len() {
+    } else if self.raw.len() - self.pos < CRLF.len() {
       Err(Error::Incomplete)
     } else {
       Err(Error::Length)
@@ -608,6 +663,9 @@ impl<'a> RespDecoder<'a> {
       b"inf" => Ok(RespFrame::Double(f64::INFINITY)),
       b"-inf" => Ok(RespFrame::Double(f64::NEG_INFINITY)),
       _ => {
+        if !is_canonical_double(raw) {
+          return Err(Error::Double);
+        }
         let text = str::from_utf8(raw).map_err(|_| Error::Double)?;
         let value = text.parse::<f64>().map_err(|_| Error::Double)?;
         // Alternative spellings such as `infinity`, `INF` or `NaN` parse to a
@@ -640,14 +698,51 @@ impl<'a> RespDecoder<'a> {
   }
 }
 
-/// Parses a strict decimal `i64`; RESP does not allow a leading plus sign.
+fn is_canonical_double(raw: &[u8]) -> bool {
+  let body = raw.strip_prefix(b"-").unwrap_or(raw);
+  if body.is_empty() {
+    return false;
+  }
+  let exp_pos = body
+    .iter()
+    .position(|&b| b == b'e' || b == b'E')
+    .unwrap_or(body.len());
+  let (mantissa, exp) = body.split_at(exp_pos);
+  if !exp.is_empty() {
+    let exp_digits = exp[1..]
+      .strip_prefix(b"+")
+      .or_else(|| exp[1..].strip_prefix(b"-"))
+      .unwrap_or(&exp[1..]);
+    if exp_digits.is_empty() || !exp_digits.iter().all(u8::is_ascii_digit) {
+      return false;
+    }
+  }
+  match mantissa.iter().position(|&b| b == b'.') {
+    Some(dot) => {
+      let int_part = &mantissa[..dot];
+      let frac_part = &mantissa[dot + 1..];
+      !int_part.is_empty()
+        && !(int_part.len() > 1 && int_part[0] == b'0')
+        && int_part.iter().all(u8::is_ascii_digit)
+        && !frac_part.is_empty()
+        && frac_part.iter().all(u8::is_ascii_digit)
+    }
+    None => {
+      !mantissa.is_empty()
+        && !(mantissa.len() > 1 && mantissa[0] == b'0')
+        && mantissa.iter().all(u8::is_ascii_digit)
+    }
+  }
+}
+
+/// Parses a strict decimal `i64`; RESP rejects `+`, `-0`, and leading zeros.
 pub(crate) fn parse_i64(raw: &[u8]) -> Result<i64> {
   let (negative, digits) = match raw.split_first() {
     Some((b'-', rest)) => (true, rest),
     Some((b'+', _)) => return Err(Error::Integer),
     _ => (false, raw),
   };
-  if digits.is_empty() {
+  if digits.is_empty() || (digits.len() > 1 && digits[0] == b'0') {
     return Err(Error::Integer);
   }
   let mut value = 0_u64;
@@ -661,6 +756,9 @@ pub(crate) fn parse_i64(raw: &[u8]) -> Result<i64> {
       .ok_or(Error::Integer)?;
   }
   if negative {
+    if value == 0 {
+      return Err(Error::Integer);
+    }
     if value == i64::MAX as u64 + 1 {
       Ok(i64::MIN)
     } else {

@@ -361,10 +361,16 @@ fn parse_hello_ver(raw: &[u8]) -> Result<RespVersion> {
     Some((b'-', rest)) => (true, rest),
     _ => (false, raw),
   };
-  if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+  if digits.is_empty()
+    || (digits.len() > 1 && digits[0] == b'0')
+    || !digits.iter().all(u8::is_ascii_digit)
+  {
     return Err(Error::Integer);
   }
   if negative {
+    if digits == b"0" {
+      return Err(Error::Integer);
+    }
     return Err(Error::ProtoVersion);
   }
   let mut value = 0_u32;

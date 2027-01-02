@@ -16,7 +16,7 @@ use crate::{
   command::CmdArgLi,
   error::{Error, Result},
   frame::{RespCmdCursor, RespDecoder, RespFrame},
-  frame_cmd::parse_resp_cmd,
+  frame_cmd::{CmdLimit, parse_resp_cmd},
 };
 
 /// One command argument, borrowed from the request buffer or unescaped inline.
@@ -73,6 +73,9 @@ fn parse_inline_with<'a>(line: &'a [u8], mut push: impl FnMut(CmdArg<'a>)) -> Re
   if line.len() > INLINE_MAX_BYTES {
     return Err(Error::InlineTooLong);
   }
+  if line.contains(&0) {
+    return Err(Error::Inline);
+  }
   let mut idx = 0;
   while idx < line.len() {
     while idx < line.len() && is_blank(line[idx]) {
@@ -104,22 +107,29 @@ fn parse_token(line: &[u8], start: usize) -> Result<(CmdArg<'_>, usize)> {
     }
     let byte = line[idx];
     if in_double {
-      if byte == b'\\'
-        && idx + 3 < line.len()
-        && line[idx + 1] == b'x'
-        && is_hex(line[idx + 2])
-        && is_hex(line[idx + 3])
-      {
-        let decoded = hex_val(line[idx + 2]) * 16 + hex_val(line[idx + 3]);
-        push_byte(&mut owned, line, start, lit_end, decoded);
-        idx += 4;
-      } else if byte == b'\\' && idx + 1 < line.len() {
-        push_byte(&mut owned, line, start, lit_end, unescape(line[idx + 1]));
-        idx += 2;
+      if byte == b'\\' {
+        let Some(&esc) = line.get(idx + 1) else {
+          return Err(Error::Inline);
+        };
+        if esc == b'x' {
+          if idx + 3 >= line.len() || !is_hex(line[idx + 2]) || !is_hex(line[idx + 3]) {
+            return Err(Error::Inline);
+          }
+          let decoded = hex_val(line[idx + 2]) * 16 + hex_val(line[idx + 3]);
+          push_byte(&mut owned, line, start, lit_end, decoded);
+          idx += 4;
+        } else {
+          push_byte(&mut owned, line, start, lit_end, unescape(esc));
+          idx += 2;
+        }
       } else if byte == b'"' {
         materialize(&mut owned, line, start, lit_end);
         in_double = false;
         idx += 1;
+        if idx < line.len() && !is_blank(line[idx]) {
+          return Err(Error::Inline);
+        }
+        break;
       } else {
         push_byte(&mut owned, line, start, lit_end, byte);
         idx += 1;
@@ -132,6 +142,10 @@ fn parse_token(line: &[u8], start: usize) -> Result<(CmdArg<'_>, usize)> {
         materialize(&mut owned, line, start, lit_end);
         in_single = false;
         idx += 1;
+        if idx < line.len() && !is_blank(line[idx]) {
+          return Err(Error::Inline);
+        }
+        break;
       } else {
         push_byte(&mut owned, line, start, lit_end, byte);
         idx += 1;
@@ -143,11 +157,17 @@ fn parse_token(line: &[u8], start: usize) -> Result<(CmdArg<'_>, usize)> {
           break;
         }
         b'"' => {
+          if idx > start {
+            return Err(Error::Inline);
+          }
           materialize(&mut owned, line, start, lit_end);
           in_double = true;
           idx += 1;
         }
         b'\'' => {
+          if idx > start {
+            return Err(Error::Inline);
+          }
           materialize(&mut owned, line, start, lit_end);
           in_single = true;
           idx += 1;
@@ -370,15 +390,21 @@ impl<'a> RequestDecoder<'a> {
 
   /// Decodes the next command directly into a reusable [`CmdArgLi`] slot buffer,
   /// persisting incremental progress in `cursor` across [`Error::Incomplete`].
-  ///
-  /// Returns `Ok(true)` when a command was decoded into `out`, or `Ok(false)` at
-  /// buffer end. Blank inline lines are skipped. On [`Error::Incomplete`],
-  /// [`Self::position`] stays at the start of the incomplete request while
-  /// `cursor` records the resume state relative to that offset.
   pub fn next_cmd_into(
     &mut self,
     cursor: &mut RequestCursor,
     out: &mut CmdArgLi<'a>,
+  ) -> Result<bool> {
+    self.next_cmd_into_limited(cursor, out, CmdLimit::DEFAULT)
+  }
+
+  /// Decodes the next command into `out` while enforcing `limit` on argument
+  /// count and bulk payload length.
+  pub fn next_cmd_into_limited(
+    &mut self,
+    cursor: &mut RequestCursor,
+    out: &mut CmdArgLi<'a>,
+    limit: CmdLimit,
   ) -> Result<bool> {
     let start = self.pos;
     let mut off = start
@@ -399,7 +425,7 @@ impl<'a> RequestDecoder<'a> {
         CursorMode::Idle => {
           if rest[0] == b'*' {
             cursor.resp.reset();
-            match parse_resp_cmd(rest, &mut cursor.resp, out) {
+            match parse_resp_cmd(rest, &mut cursor.resp, out, limit) {
               Ok(used) => {
                 self.pos = off + used;
                 cursor.reset();
@@ -431,6 +457,11 @@ impl<'a> RequestDecoder<'a> {
             return Err(Error::Incomplete);
           };
           parse_inline_into(&rest[..=nl], out).inspect_err(|_| cursor.reset())?;
+          if out.len() > limit.max_agg {
+            out.clear();
+            cursor.reset();
+            return Err(Error::Length);
+          }
           off += nl + 1;
           if !out.is_empty() {
             self.pos = off;
@@ -454,6 +485,11 @@ impl<'a> RequestDecoder<'a> {
           };
           let nl = search_from + rel_nl;
           parse_inline_into(&rest[..=nl], out).inspect_err(|_| cursor.reset())?;
+          if out.len() > limit.max_agg {
+            out.clear();
+            cursor.reset();
+            return Err(Error::Length);
+          }
           off += nl + 1;
           cursor.leading_skip = off - start;
           cursor.mode = CursorMode::Idle;
@@ -463,7 +499,7 @@ impl<'a> RequestDecoder<'a> {
             return Ok(true);
           }
         }
-        CursorMode::Multibulk => match parse_resp_cmd(rest, &mut cursor.resp, out) {
+        CursorMode::Multibulk => match parse_resp_cmd(rest, &mut cursor.resp, out, limit) {
           Ok(used) => {
             self.pos = off + used;
             cursor.reset();

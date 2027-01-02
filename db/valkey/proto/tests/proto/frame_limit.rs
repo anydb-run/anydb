@@ -122,6 +122,8 @@ fn integer_is_strict_decimal() {
     RespFrame::Integer(i64::MIN)
   );
   assert!(matches!(next(b":+5\r\n"), Err(Error::Integer)));
+  assert!(matches!(next(b":-0\r\n"), Err(Error::Integer)));
+  assert!(matches!(next(b":0003\r\n"), Err(Error::Integer)));
   assert!(matches!(next(b":\r\n"), Err(Error::Integer)));
   assert!(matches!(next(b":12x\r\n"), Err(Error::Integer)));
   assert!(matches!(

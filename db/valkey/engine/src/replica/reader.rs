@@ -8,7 +8,7 @@ use core::pin::pin;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use anydb_base::{OrgId, now_ms};
-use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
+use anydb_spi_kv::{KeyRange, KvBatch, KvStore, KvTxn, ScanStatus, WriteCond, WriteItem, WriteOp};
 use anydb_valkey_repl::{Error, Result};
 use hio_sync::Notify;
 
@@ -16,7 +16,7 @@ use super::{control_key, storage};
 use crate::storage::after_key;
 
 const READER_TAG: u8 = b'r';
-const READER_OWNER_LEN: usize = 16;
+const READER_OWNER_LEN: usize = 20;
 const READER_EDGE_LEN: usize = 8;
 const READER_SCAN_PAGE: usize = 128;
 
@@ -32,20 +32,29 @@ pub struct ReaderLease {
   pub generation_li: Vec<u64>,
 }
 
+/// Exact composite identity of one worker core across full 64-bit node IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReaderOwner {
+  /// Full 64-bit node identifier.
+  pub node: u64,
+  /// Worker core index within the node.
+  pub core: u32,
+}
+
 /// One reader lease decoded together with the identity stored in its key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReaderLeaseInfo {
   /// Resource whose generations the lease pins.
   pub resource: u64,
   /// Owning worker core identity.
-  pub owner: u64,
+  pub owner: ReaderOwner,
   /// Decoded lease payload.
   pub lease: ReaderLease,
 }
 
-/// Stable owner identity of one worker core, derived from node and core index.
-pub const fn reader_owner(node: u64, core: u32) -> u64 {
-  (node & 0xffff_ffff) << 32 | core as u64
+/// Stable owner identity of one worker core, preserving full node and core width.
+pub const fn reader_owner(node: u64, core: u32) -> ReaderOwner {
+  ReaderOwner { node, core }
 }
 
 /// Prefix of every reader lease belonging to `(org, resource)`.
@@ -64,9 +73,10 @@ fn reader_prefix_end(org: OrgId, resource: u64) -> Vec<u8> {
 }
 
 /// Control key of the aggregated reader lease of one resource and owner.
-pub fn reader_key(org: OrgId, resource: u64, owner: u64) -> Vec<u8> {
+pub fn reader_key(org: OrgId, resource: u64, owner: ReaderOwner) -> Vec<u8> {
   let mut key = reader_prefix(org, resource);
-  key.extend_from_slice(&owner.to_be_bytes());
+  key.extend_from_slice(&owner.node.to_be_bytes());
+  key.extend_from_slice(&owner.core.to_be_bytes());
   key
 }
 
@@ -119,13 +129,14 @@ fn decode(raw: &[u8]) -> Result<ReaderLease> {
   })
 }
 
-fn decode_identity(org: OrgId, key: &[u8]) -> Option<(u64, u64)> {
+fn decode_identity(org: OrgId, key: &[u8]) -> Option<(u64, ReaderOwner)> {
   let head = control_key(org, READER_TAG);
   let body = key.strip_prefix(head.as_slice())?;
   let body: [u8; READER_OWNER_LEN] = body.try_into().ok()?;
   let resource = u64::from_be_bytes(body[..8].try_into().ok()?);
-  let owner = u64::from_be_bytes(body[8..].try_into().ok()?);
-  Some((resource, owner))
+  let node = u64::from_be_bytes(body[8..16].try_into().ok()?);
+  let core = u32::from_be_bytes(body[16..].try_into().ok()?);
+  Some((resource, ReaderOwner { node, core }))
 }
 
 /// Loads the aggregated reader lease of one resource and owner.
@@ -133,7 +144,7 @@ pub async fn load_reader_lease<K: KvStore>(
   store: &K,
   org: OrgId,
   resource: u64,
-  owner: u64,
+  owner: ReaderOwner,
 ) -> Result<Option<ReaderLease>> {
   validate_org(org)?;
   let raw = store
@@ -150,7 +161,7 @@ pub async fn save_reader_lease<K: KvStore>(
   store: &K,
   org: OrgId,
   resource: u64,
-  owner: u64,
+  owner: ReaderOwner,
   lease: &ReaderLease,
 ) -> Result<()> {
   validate_org(org)?;
@@ -185,17 +196,17 @@ async fn visit_reader_leases_range<T: KvTxn>(
   mut visit: impl FnMut(ReaderLeaseInfo) -> bool,
 ) -> Result<()> {
   let mut cursor = begin;
+  let mut batch = KvBatch::new();
   loop {
     let range = KeyRange::forward(cursor.clone(), end.clone(), READER_SCAN_PAGE);
-    let pair_li = txn.scan(&range, None).await.map_err(storage)?;
-    let Some(last) = pair_li.last() else {
-      break;
-    };
-    let full = pair_li.len() == READER_SCAN_PAGE;
-    let last_key = last.key.clone();
-    for pair in pair_li {
-      let (resource, owner) = decode_identity(org, &pair.key).ok_or(Error::Corrupt)?;
-      let lease = decode(&pair.val)?;
+    let status = txn
+      .scan_into(&range, &mut batch, None)
+      .await
+      .map_err(storage)?;
+    let mut last_key = None;
+    for (raw_key, raw_val) in batch.iter() {
+      let (resource, owner) = decode_identity(org, raw_key).ok_or(Error::Corrupt)?;
+      let lease = decode(raw_val)?;
       if !visit(ReaderLeaseInfo {
         resource,
         owner,
@@ -203,13 +214,17 @@ async fn visit_reader_leases_range<T: KvTxn>(
       }) {
         return Ok(());
       }
+      last_key = Some(raw_key);
     }
-    if !full {
-      break;
-    }
-    cursor = after_key(&last_key);
-    if cursor >= end {
-      break;
+    match status {
+      ScanStatus::Exhausted => break,
+      ScanStatus::More(_) => {
+        let last = last_key.ok_or(Error::Corrupt)?;
+        cursor = after_key(last);
+        if cursor >= end {
+          break;
+        }
+      }
     }
   }
   Ok(())
@@ -342,7 +357,7 @@ type BoardMap = BTreeMap<(u64, u64), BoardEntry>;
 
 #[derive(Clone)]
 pub struct ReaderBoard {
-  owner: u64,
+  owner: ReaderOwner,
   inner: Rc<RefCell<BoardMap>>,
 }
 
@@ -357,7 +372,7 @@ impl ReaderBoard {
 
   /// Durable owner identity written into every lease of this board.
   #[inline]
-  pub const fn owner(&self) -> u64 {
+  pub const fn owner(&self) -> ReaderOwner {
     self.owner
   }
 

@@ -19,20 +19,20 @@ mod query;
 use anydb_spi_kv::{KeyRange, KvBatch, KvStore, KvTxn, ScanStatus};
 use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::CmdArg;
-use anydb_valkey_repl::StreamId;
+use anydb_valkey_repl::{StreamGroup, StreamId};
 use codec::{
   BUSY_GROUP, CREATE_REQUIRES_KEY, NO_GROUP, StreamMeta, ZERO_ID, decode_entry_reply,
   decode_subkey_id, entry_subkey, estimate_entries_read, format_id, parse_group_id,
 };
 pub(super) use codec::{
-  ConsumerMeta, GroupMeta, PelEntry, consumer_subkey, cpel_prefix, cpel_subkey, group_subkey,
-  pel_prefix, pel_subkey,
+  ConsumerMeta, GroupMeta, PelEntry, STREAM_CONSUMER_TAG, STREAM_CPEL_TAG, STREAM_GROUP_TAG,
+  STREAM_PEL_TAG, consumer_subkey, cpel_prefix, cpel_subkey, group_subkey, pel_prefix, pel_subkey,
 };
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
-pub(super) use parse::StreamGroupCmd;
+pub(super) use parse::{AckDelPolicy, StreamGroupCmd};
 use parse::{
-  AckDelPolicy, DeliveryTimeOpt, parse_xack, parse_xackdel, parse_xautoclaim, parse_xclaim,
-  parse_xgroup_create, parse_xgroup_setid,
+  DeliveryTimeOpt, parse_xack, parse_xackdel, parse_xautoclaim, parse_xclaim, parse_xgroup_create,
+  parse_xgroup_setid,
 };
 use pel::{ConsumerCache, GroupRecord, PelTransfer, SCAN_PAGE_SIZE, StreamRef};
 
@@ -291,37 +291,172 @@ impl<'a, K: KvStore> Batch<'a, K> {
     count_reply(acked)
   }
 
-  async fn apply_other_groups_xackdel(
+  async fn apply_groups_del_policy(
     &mut self,
     stream: StreamRef<'_>,
     id: StreamId,
+    entry_exists: bool,
     policy: AckDelPolicy,
-    others: &mut [GroupRecord],
+    groups: &mut [GroupRecord],
   ) -> Result<bool> {
     if matches!(policy, AckDelPolicy::KeepRef) {
       return Ok(false);
     }
-    let mut blocked = false;
-    for record in others.iter_mut() {
+    for record in groups.iter_mut() {
       let other_pel = pel_prefix(stream.key, stream.instance, record.meta.group_id);
-      let Some(existing) = self.sg_load_pel(&other_pel, id).await? else {
-        continue;
-      };
+      let existing = self.sg_load_pel(&other_pel, id).await?;
       match policy {
         AckDelPolicy::Acked => {
-          blocked = true;
-          break;
+          if existing.is_some() || (entry_exists && id > record.meta.last_id) {
+            return Ok(true);
+          }
         }
         AckDelPolicy::DelRef => {
-          self
-            .sg_remove_pel(stream, &mut record.meta, id, &existing, &mut record.cache)
-            .await?;
-          record.dirty = true;
+          if let Some(pel) = existing {
+            self
+              .sg_remove_pel(stream, &mut record.meta, id, &pel, &mut record.cache)
+              .await?;
+            record.dirty = true;
+          }
         }
         AckDelPolicy::KeepRef => {}
       }
     }
-    Ok(blocked)
+    Ok(false)
+  }
+
+  /// Writes consumer groups, consumers, PEL entries, and per-consumer indices for one snapshot.
+  pub(in crate::storage) fn put_stream_snapshot_groups(
+    &mut self,
+    k: &[u8],
+    instance: u128,
+    group_li: &[StreamGroup],
+  ) -> Result<()> {
+    let mut group_names = HashSet::with_capacity(group_li.len());
+    for group in group_li {
+      if !group_names.insert(group.name.as_slice()) {
+        return Err(Failure::Storage);
+      }
+      let group_id = self.next_group_id()?;
+      let mut pending_map: HashMap<StreamId, (u64, u64)> =
+        HashMap::with_capacity(group.pending_li.len());
+      for entry in &group.pending_li {
+        if pending_map
+          .insert(entry.id, (entry.delivery_time_ms, entry.delivery_count))
+          .is_some()
+        {
+          return Err(Failure::Storage);
+        }
+      }
+      let pel_base = pel_prefix(k, instance, group_id);
+      let mut consumer_names = HashSet::with_capacity(group.consumer_li.len());
+      for consumer in &group.consumer_li {
+        if !consumer_names.insert(consumer.name.as_slice()) {
+          return Err(Failure::Storage);
+        }
+        let pel_len = u64::try_from(consumer.pel_id_li.len()).map_err(|_| Failure::Storage)?;
+        let meta = ConsumerMeta {
+          seen_time: consumer.seen_time_ms,
+          active_time: consumer.active_time_ms,
+          pel_len,
+        };
+        self.put(
+          consumer_subkey(k, instance, group_id, &consumer.name),
+          meta.encode(),
+        )?;
+        let cpel_base = cpel_prefix(k, instance, group_id, &consumer.name)?;
+        for &id in &consumer.pel_id_li {
+          let (delivery_time, delivery_count) = pending_map.remove(&id).ok_or(Failure::Storage)?;
+          let pel = PelEntry {
+            delivery_time,
+            delivery_count,
+            consumer: consumer.name.clone(),
+          };
+          self.put(pel_subkey(&pel_base, id), pel.encode()?)?;
+          self.put(cpel_subkey(&cpel_base, id), Vec::new())?;
+        }
+      }
+      if !pending_map.is_empty() {
+        return Err(Failure::Storage);
+      }
+      let meta = GroupMeta {
+        group_id,
+        last_id: group.last_id,
+        entries_read: Some(group.entries_read),
+        pel_len: u64::try_from(group.pending_li.len()).map_err(|_| Failure::Storage)?,
+        consumers_len: u64::try_from(group.consumer_li.len()).map_err(|_| Failure::Storage)?,
+      };
+      self.sg_put_group(k, instance, &group.name, &meta)?;
+    }
+    Ok(())
+  }
+
+  /// Executes `XDELEX` across all consumer groups attached to one live stream.
+  pub(in crate::storage) async fn xdelex_with_groups(
+    &mut self,
+    k: Vec<u8>,
+    policy: AckDelPolicy,
+    ids: &[StreamId],
+  ) -> Result<Vec<i64>> {
+    let Some(mut head) = self.sg_load_stream(&k).await? else {
+      return Ok(vec![-1; ids.len()]);
+    };
+    let mut groups = if matches!(policy, AckDelPolicy::KeepRef) {
+      Vec::new()
+    } else {
+      self.sg_scan_groups(&k, head.instance).await?
+    };
+    let stream = StreamRef {
+      key: &k,
+      instance: head.instance,
+    };
+    let entry_base = instance_subkey_prefix(&k, STREAM_SUBKEY_TAG, head.instance);
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut results = Vec::with_capacity(ids.len());
+    let mut head_dirty = false;
+    let mut touched_first = false;
+    for &id in ids {
+      if !seen.insert(id) {
+        results.push(-1);
+        continue;
+      }
+      let entry_key = entry_subkey(&entry_base, id);
+      let entry_exists = self.txn.get(&entry_key, None).await?.is_some();
+      let blocked = self
+        .apply_groups_del_policy(stream, id, entry_exists, policy, &mut groups)
+        .await?;
+      if blocked {
+        results.push(2);
+        continue;
+      }
+      if !entry_exists {
+        results.push(-1);
+        continue;
+      }
+      self.delete(entry_key)?;
+      head.len = head.len.checked_sub(1).ok_or(Failure::Storage)?;
+      if id > head.max_deleted_id {
+        head.max_deleted_id = id;
+      }
+      if id == head.first_id {
+        touched_first = true;
+      }
+      head_dirty = true;
+      results.push(1);
+    }
+    for group in groups {
+      if group.dirty {
+        self.sg_flush_consumers(&k, head.instance, group.meta.group_id, group.cache)?;
+        self.sg_put_group(&k, head.instance, &group.name, &group.meta)?;
+      }
+    }
+    if head_dirty {
+      if touched_first {
+        self.sg_refresh_first_id(&entry_base, &mut head).await?;
+      }
+      self.sg_put_stream(k, &head)?;
+    }
+    Ok(results)
   }
 
   async fn xackdel(&mut self, args: &[CmdArg<'_>]) -> Result<Reply> {
@@ -373,7 +508,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
         continue;
       }
       let blocked = self
-        .apply_other_groups_xackdel(stream, id, parsed.policy, &mut others)
+        .apply_groups_del_policy(stream, id, true, parsed.policy, &mut others)
         .await?;
       if blocked {
         results.push(Reply::Integer(2));

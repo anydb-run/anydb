@@ -449,3 +449,37 @@ fn stopped_link_rejects_further_bytes() {
   assert!(matches!(client.feed(b"+PONG\r\n"), Err(Error::Link(_))));
   assert!(matches!(client.start(), Err(Error::Link(_))));
 }
+
+#[test]
+fn chunked_large_stream_frame_and_diskless_trailing_garbage_behavior() {
+  let mut client = begin();
+  handshake(&mut client);
+  client.feed(b"+CONTINUE\r\n").unwrap();
+  let big = vec![b'x'; 256 * 1024];
+  let set = command(&[b"SET", b"big", &big]);
+  for chunk in set.chunks(4096) {
+    let actions = client.feed(chunk).unwrap();
+    if actions.is_empty() {
+      continue;
+    }
+    assert!(matches!(
+      actions.as_slice(),
+      [ReplicaAction::Write(write)] if write.arg_li[0] == b"SET" && write.arg_li[2] == big
+    ));
+  }
+  assert_eq!(client.offset(), set.len() as u64);
+
+  // Diskless snapshot with garbage after RDB EOF instead of marker fails closed.
+  let mut bad = begin();
+  handshake(&mut bad);
+  let rdb = snapshot_rdb();
+  let mut payload = format!(
+    "+FULLRESYNC {} 0\r\n$EOF:{}\r\n",
+    String::from_utf8_lossy(&REPL_ID),
+    String::from_utf8_lossy(&REPL_ID)
+  )
+  .into_bytes();
+  payload.extend_from_slice(&rdb);
+  payload.extend_from_slice(&[b'Z'; 48]);
+  assert!(matches!(bad.feed(&payload), Err(Error::Corrupt)));
+}

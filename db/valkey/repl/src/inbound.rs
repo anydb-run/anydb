@@ -6,15 +6,19 @@
 //! frames. It never owns a socket, so the transport loop stays with the caller
 //! and the whole negotiation replays deterministically in tests.
 
-use core::{fmt, str::from_utf8, time::Duration};
+use core::{fmt, time::Duration};
 
-use anydb_valkey_proto::{Error as ProtoError, RespDecoder, RespFrame, RespVersion, encode_vec};
+use anydb_valkey_proto::{
+  CmdArgLi, Error as ProtoError, RespCmdCursor, RespDecoder, RespFrame, RespVersion, encode_vec,
+};
 use itoa::Buffer;
 
+pub(crate) use crate::inbound_parse::command_arg_li;
 use crate::{
   error::{Error, Result},
+  inbound_parse::{find_marker, parse_decimal, parse_full_resync, skip_heartbeat, take_line},
   rdb::{RdbDecoder, RdbEntry, SnapshotEntry},
-  source::{REPL_ID_LEN, ReplPos, is_repl_id},
+  source::{REPL_ID_LEN, ReplPos},
 };
 
 /// Largest status line or payload header accepted before its terminator.
@@ -201,6 +205,7 @@ pub struct ReplicaClient {
   cfg: ReplicaCfg,
   state: ReplicaState,
   input: Vec<u8>,
+  cmd_cursor: RespCmdCursor,
   decoder: RdbDecoder,
   payload: Payload,
   diskless_buf: Vec<u8>,
@@ -228,6 +233,7 @@ impl ReplicaClient {
       cfg,
       state: ReplicaState::Disconnected,
       input: Vec::with_capacity(4096),
+      cmd_cursor: RespCmdCursor::new(),
       decoder: RdbDecoder::new(),
       payload: Payload::None,
       diskless_buf: Vec::new(),
@@ -477,7 +483,13 @@ impl ReplicaClient {
           return Err(Error::Corrupt);
         }
         if let Some(end) = find_marker(&self.diskless_buf, &marker) {
-          Self::feed_rdb(&mut self.decoder, &self.diskless_buf[..end], action_li)?;
+          if self.decoder.is_finished() {
+            if end != 0 || self.decoder.buffered_byte() != 0 {
+              return Err(Error::Corrupt);
+            }
+          } else {
+            Self::feed_rdb(&mut self.decoder, &self.diskless_buf[..end], action_li)?;
+          }
           // The primary may pipeline the first incremental commands right
           // after the marker, so they go back to the stream parser.
           self
@@ -485,12 +497,19 @@ impl ReplicaClient {
             .extend_from_slice(&self.diskless_buf[end + EOF_MARKER_LEN..]);
           self.diskless_buf.clear();
           self.finish_snapshot(action_li)?;
+        } else if self.decoder.is_finished() {
+          if self.decoder.buffered_byte() > 0 || self.diskless_buf.len() >= EOF_MARKER_LEN {
+            return Err(Error::Corrupt);
+          }
         } else {
           let keep = EOF_MARKER_LEN - 1;
           if self.diskless_buf.len() > keep {
             let split = self.diskless_buf.len() - keep;
             Self::feed_rdb(&mut self.decoder, &self.diskless_buf[..split], action_li)?;
             self.diskless_buf.drain(..split);
+            if self.decoder.is_finished() && self.decoder.buffered_byte() > 0 {
+              return Err(Error::Corrupt);
+            }
           }
         }
         Ok(true)
@@ -552,31 +571,38 @@ impl ReplicaClient {
 
   /// Advances the incremental stream by every complete command frame.
   ///
-  /// A local cursor consumes the parsed prefix and the buffer is drained once,
-  /// so a long burst never shifts the remaining bytes per command.
+  /// A persistent [`RespCmdCursor`] resumes partial multibulk frames in O(1)
+  /// across socket chunks, and the consumed prefix is drained once per batch.
   fn pump_stream(&mut self, action_li: &mut Vec<ReplicaAction>) -> Result<bool> {
     let mut progressed = false;
     let mut pos = 0_usize;
+    let mut cmd_args = CmdArgLi::new();
     while pos < self.input.len() {
       // A primary keeps the link warm with bare newline heartbeats. They are
       // out-of-band bytes and never advance the replication offset; an in-line
       // RESP `PING` below does, because it is a real command frame.
-      if self.input[pos] == b'\n' {
+      if self.cmd_cursor.remaining().is_none() && self.input[pos] == b'\n' {
         pos += 1;
         progressed = true;
         continue;
       }
-      let (arg_li, used) = {
+      let used = {
         let mut decoder = RespDecoder::new(&self.input[pos..]);
-        let frame = match decoder.next_frame() {
-          Ok(Some(frame)) => frame,
-          Ok(None) | Err(ProtoError::Incomplete) => break,
+        match decoder.next_cmd_into(&mut self.cmd_cursor, &mut cmd_args) {
+          Ok(true) => decoder.position(),
+          Ok(false) | Err(ProtoError::Incomplete) => break,
           Err(_) => return Err(Error::Corrupt),
-        };
-        let used = decoder.position();
-        (command_arg_li(&frame)?, used)
+        }
       };
       if used == 0 || used > MAX_REPLICA_FRAME_BYTES {
+        return Err(Error::Corrupt);
+      }
+      let arg_li: Vec<Vec<u8>> = cmd_args
+        .arg_li()
+        .iter()
+        .map(|arg| arg.as_bytes().to_vec())
+        .collect();
+      if arg_li.is_empty() {
         return Err(Error::Corrupt);
       }
       pos = pos.checked_add(used).ok_or(Error::Corrupt)?;
@@ -701,82 +727,4 @@ fn is_control_command(arg_li: &[Vec<u8>]) -> bool {
   arg_li
     .first()
     .is_some_and(|n| n.eq_ignore_ascii_case(CMD_PING) || n.eq_ignore_ascii_case(CMD_REPLCONF))
-}
-
-/// Splits one propagated command frame into owned arguments.
-pub(crate) fn command_arg_li(frame: &RespFrame<'_>) -> Result<Vec<Vec<u8>>> {
-  let RespFrame::Array(Some(item_li)) = frame else {
-    return Err(Error::Corrupt);
-  };
-  if item_li.is_empty() {
-    return Err(Error::Corrupt);
-  }
-  let mut arg_li = Vec::with_capacity(item_li.len());
-  for item in item_li {
-    match item {
-      RespFrame::Bulk(Some(raw)) | RespFrame::Simple(raw) => arg_li.push(raw.to_vec()),
-      _ => return Err(Error::Corrupt),
-    }
-  }
-  Ok(arg_li)
-}
-
-/// Drops the bare newline keepalives at the front of the buffer.
-fn skip_heartbeat(input: &mut Vec<u8>) {
-  let cnt = input.iter().take_while(|byte| **byte == b'\n').count();
-  if cnt > 0 {
-    input.drain(..cnt);
-  }
-}
-
-/// Removes and returns one CRLF-terminated line.
-fn take_line(input: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
-  let Some(pos) = input.windows(2).position(|pair| pair == b"\r\n") else {
-    if input.len() > MAX_REPLICA_LINE_BYTES {
-      return Err(Error::Corrupt);
-    }
-    return Ok(None);
-  };
-  if pos > MAX_REPLICA_LINE_BYTES {
-    return Err(Error::Corrupt);
-  }
-  let line = input[..pos].to_vec();
-  input.drain(..pos + 2);
-  Ok(Some(line))
-}
-
-/// Parses `+FULLRESYNC <id> <offset>`.
-fn parse_full_resync(rest: &[u8]) -> Result<([u8; REPL_ID_LEN], u64)> {
-  let mut part_li = rest.split(|byte| *byte == b' ');
-  let repl_id = part_li.next().ok_or(Error::Corrupt)?;
-  let offset = part_li.next().ok_or(Error::Corrupt)?;
-  if part_li.next().is_some() {
-    return Err(Error::Corrupt);
-  }
-  let repl_id: [u8; REPL_ID_LEN] = repl_id.try_into().map_err(|_| Error::Corrupt)?;
-  if !is_repl_id(&repl_id) {
-    return Err(Error::Corrupt);
-  }
-  Ok((repl_id, parse_decimal(offset)?))
-}
-
-/// Parses one strict decimal `u64`.
-fn parse_decimal(raw: &[u8]) -> Result<u64> {
-  if raw.is_empty() || !raw.iter().all(u8::is_ascii_digit) {
-    return Err(Error::Corrupt);
-  }
-  from_utf8(raw)
-    .map_err(|_| Error::Corrupt)?
-    .parse::<u64>()
-    .map_err(|_| Error::Corrupt)
-}
-
-/// Finds the first occurrence of `marker`.
-fn find_marker(raw: &[u8], marker: &[u8]) -> Option<usize> {
-  if raw.len() < marker.len() {
-    return None;
-  }
-  raw
-    .windows(marker.len())
-    .position(|window| window == marker)
 }

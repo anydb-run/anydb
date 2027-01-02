@@ -12,13 +12,14 @@ use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::CmdArg;
 use anydb_valkey_repl::{
   DEFAULT_RDB_BUFFER_BYTES, DEFAULT_RDB_ELEMENT_CNT, DEFAULT_RDB_STRING_BYTES, DUMP_CHECKSUM_LEN,
-  DUMP_VERSION, DUMP_VERSION_LEN, DumpError, HashField, RDB_TYPE_HASH_2, SnapshotValue, ZSetItem,
-  decode_dump_value, encode_dump_value,
+  DUMP_VERSION_LEN, DumpError, HashField, SnapshotValue, ZSetItem, decode_dump_value,
+  encode_dump_value,
 };
 
 use super::{
   Batch, Failure, HASH_SUBKEY_TAG, INTEGER, OK, Result, SYNTAX, TAG_HASH, TAG_LIST, TAG_SET,
-  TAG_STRING, TAG_ZSET, decode_instance_head, instance_subkey_prefix, key, number, prefix_end,
+  TAG_STRING, TAG_ZSET, decode_instance_head, decode_instance_head_ext, instance_subkey_prefix,
+  key, number, prefix_end,
   set::SET_SUBKEY_TAG,
   split,
   zset::{ZSET_SCORE_TAG, parse_score_subkey},
@@ -34,8 +35,6 @@ const MAX_DUMP_PAYLOAD_BYTES: usize = DEFAULT_RDB_BUFFER_BYTES;
 const MAX_DUMP_STRING_BYTES: usize = DEFAULT_RDB_STRING_BYTES;
 /// Upper bound on element count exported inside one collection value.
 const MAX_DUMP_ELEMENTS: u64 = DEFAULT_RDB_ELEMENT_CNT;
-/// Last Redis-compatible RDB version before Valkey-only types (`RDB_TYPE_HASH_2`).
-const MAX_REDIS_RDB_VERSION: u16 = 79;
 /// Byte width of a binary IEEE-754 double score in `RDB_TYPE_ZSET_2`.
 const ZSET_SCORE_WIRE_BYTES: usize = 8;
 
@@ -74,6 +73,18 @@ enum RestoreExpiry {
   AlreadyExpired,
 }
 
+const fn rdb_len_bytes(len: u64) -> usize {
+  if len < (1 << 6) {
+    1
+  } else if len < (1 << 14) {
+    2
+  } else if len <= u32::MAX as u64 {
+    5
+  } else {
+    9
+  }
+}
+
 struct DumpBudget {
   elements: u64,
   bytes: usize,
@@ -103,10 +114,15 @@ impl DumpBudget {
     Ok(())
   }
 
+  fn add_len(&mut self, len: u64) -> Result<()> {
+    self.add_fixed(rdb_len_bytes(len))
+  }
+
   fn add_string(&mut self, raw: &[u8]) -> Result<()> {
     if raw.len() > MAX_DUMP_STRING_BYTES {
       return Err(DUMP_TOO_LARGE);
     }
+    self.add_len(raw.len() as u64)?;
     self.add_fixed(raw.len())
   }
 }
@@ -204,31 +220,13 @@ fn validate_snapshot_value(value: &SnapshotValue) -> Result<()> {
       }
       Ok(())
     }
-    SnapshotValue::Stream(_) => Err(UNSUPPORTED_TYPE),
+    SnapshotValue::Stream(_) | SnapshotValue::PathHash(_) => Err(UNSUPPORTED_TYPE),
   }
 }
 
 fn decode_validated_dump(payload: &[u8]) -> Result<SnapshotValue> {
   if payload.len() > MAX_DUMP_PAYLOAD_BYTES {
     return Err(DUMP_TOO_LARGE);
-  }
-  if payload.len() <= DUMP_TRAILER_LEN {
-    return Err(DUMP_PAYLOAD_ERR);
-  }
-  let body_len = payload.len() - DUMP_TRAILER_LEN;
-  let version_bytes: [u8; DUMP_VERSION_LEN] = payload
-    .get(body_len..body_len + DUMP_VERSION_LEN)
-    .and_then(|raw| raw.try_into().ok())
-    .ok_or(DUMP_PAYLOAD_ERR)?;
-  let version = u16::from_le_bytes(version_bytes);
-  if version == 0 || version > DUMP_VERSION {
-    return Err(DUMP_PAYLOAD_ERR);
-  }
-  // `decode_dump_value` passes RDB 81 to `read_body`, so enforce the
-  // Valkey-only `HASH_2` minimum version against the payload trailer here.
-  let value_type = *payload.first().ok_or(DUMP_PAYLOAD_ERR)?;
-  if value_type == RDB_TYPE_HASH_2 && version <= MAX_REDIS_RDB_VERSION {
-    return Err(DUMP_PAYLOAD_ERR);
   }
   let value = decode_dump_value(payload).map_err(|err| match err {
     DumpError::Check | DumpError::Format => DUMP_PAYLOAD_ERR,
@@ -259,12 +257,19 @@ impl<'a, K: KvStore> Batch<'a, K> {
       return Ok(Reply::NullBulk);
     }
     let mut budget = DumpBudget::new();
+    // Reserve the 1-byte RDB object type and 10-byte version+CRC64 trailer up front.
+    budget.add_fixed(1 + DUMP_TRAILER_LEN)?;
     let value = match tag {
       TAG_STRING => {
         budget.add_string(body)?;
         SnapshotValue::String(body.to_vec())
       }
-      TAG_HASH => self.read_dump_hash(&k, body, &mut budget).await?,
+      TAG_HASH => {
+        let Some(value) = self.read_dump_hash(&k, body, &mut budget).await? else {
+          return Ok(Reply::NullBulk);
+        };
+        value
+      }
       TAG_LIST => self.read_dump_list(&k, &mut budget).await?,
       TAG_SET => self.read_dump_set(&k, body, &mut budget).await?,
       TAG_ZSET => self.read_dump_zset(&k, body, &mut budget).await?,
@@ -323,8 +328,8 @@ impl<'a, K: KvStore> Batch<'a, K> {
     k: &[u8],
     body: &[u8],
     budget: &mut DumpBudget,
-  ) -> Result<SnapshotValue> {
-    let (instance, len) = decode_instance_head(body)?;
+  ) -> Result<Option<SnapshotValue>> {
+    let (instance, len, has_field_ttl) = decode_instance_head_ext(body)?;
     if len == 0 {
       return Err(Failure::Storage);
     }
@@ -332,10 +337,11 @@ impl<'a, K: KvStore> Batch<'a, K> {
     let prefix = instance_subkey_prefix(k, HASH_SUBKEY_TAG, instance);
     let end = prefix_end(&prefix);
     let mut fields = Vec::with_capacity(limit.min(64));
+    let mut scanned = 0_usize;
     let mut cursor = prefix.clone();
     let mut batch = KvBatch::new();
     loop {
-      let remaining = limit.checked_sub(fields.len()).ok_or(Failure::Storage)?;
+      let remaining = limit.checked_sub(scanned).ok_or(Failure::Storage)?;
       let status = self
         .txn
         .scan_into(
@@ -344,10 +350,38 @@ impl<'a, K: KvStore> Batch<'a, K> {
           None,
         )
         .await?;
+      let mut page_fields = Vec::with_capacity(batch.len());
+      let mut page_vals = Vec::with_capacity(batch.len());
       for (raw_key, raw_val) in batch.iter() {
         let field = raw_key
           .strip_prefix(prefix.as_slice())
           .ok_or(Failure::Storage)?;
+        page_fields.push(field);
+        page_vals.push(raw_val);
+      }
+      scanned = scanned
+        .checked_add(page_fields.len())
+        .ok_or(Failure::Storage)?;
+      if scanned > limit {
+        return Err(Failure::Storage);
+      }
+      let expiries = if has_field_ttl && !page_fields.is_empty() {
+        Some(
+          self
+            .batch_load_field_expiries(k, instance, &page_fields)
+            .await?,
+        )
+      } else {
+        None
+      };
+      for (idx, (&field, &raw_val)) in page_fields.iter().zip(page_vals.iter()).enumerate() {
+        let expired = expiries
+          .as_ref()
+          .and_then(|list| list[idx])
+          .is_some_and(|ts| ts <= self.now);
+        if expired {
+          continue;
+        }
         budget.add_element()?;
         budget.add_string(field)?;
         budget.add_string(raw_val)?;
@@ -357,27 +391,29 @@ impl<'a, K: KvStore> Batch<'a, K> {
           expire_at_ms: None,
         });
       }
-      if fields.len() > limit {
-        return Err(Failure::Storage);
-      }
       match status {
         ScanStatus::Exhausted => break,
         ScanStatus::More(_) => {
-          if fields.len() == limit {
+          if scanned == limit {
             return Err(Failure::Storage);
           }
           cursor = advance_scan_cursor(&batch, &end)?;
         }
       }
     }
-    if fields.len() as u64 != len {
+    if scanned as u64 != len {
       return Err(Failure::Storage);
     }
-    Ok(SnapshotValue::Hash(fields))
+    if fields.is_empty() {
+      return Ok(None);
+    }
+    budget.add_len(fields.len() as u64)?;
+    Ok(Some(SnapshotValue::Hash(fields)))
   }
 
   async fn read_dump_list(&self, k: &[u8], budget: &mut DumpBudget) -> Result<SnapshotValue> {
     let head = self.load_list_head(k).await?.ok_or(Failure::Storage)?;
+    budget.add_len(head.len)?;
     let cap = usize::try_from(head.len).map_err(|_| Failure::Storage)?;
     let mut items = Vec::with_capacity(cap.min(64));
     let mut idx = head.head_chunk;
@@ -412,6 +448,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
     if len == 0 {
       return Err(Failure::Storage);
     }
+    budget.add_len(len)?;
     let limit = usize::try_from(len).map_err(|_| Failure::Storage)?;
     let prefix = instance_subkey_prefix(k, SET_SUBKEY_TAG, instance);
     let end = prefix_end(&prefix);
@@ -465,6 +502,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
     if len == 0 {
       return Err(Failure::Storage);
     }
+    budget.add_len(len)?;
     let limit = usize::try_from(len).map_err(|_| Failure::Storage)?;
     let prefix = instance_subkey_prefix(k, ZSET_SCORE_TAG, instance);
     let end = prefix_end(&prefix);

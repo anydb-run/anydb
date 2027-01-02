@@ -16,7 +16,7 @@ fn stream_record() -> StreamRecord {
   StreamRecord {
     listpack_li: vec![StreamListpack {
       id: StreamId::new(1, 0).to_wire(),
-      body: b"listpack".to_vec(),
+      body: listpack(&[b"1", b"0", b"1", b"f", b"0", b"2", b"0", b"0", b"v", b"4"]),
     }],
     length: 1,
     last_id: StreamId::new(1, 0),
@@ -168,13 +168,17 @@ fn v10_round_trips_without_consumer_active_time() {
   for field in field_li {
     field.expire_at_ms = None;
   }
-  let raw = encode_snapshot(&entry_li, RdbVersion::V10, 6, 1).unwrap();
-  let decoded = decode_snapshot(&raw).unwrap();
+  assert!(matches!(
+    encode_snapshot(&entry_li, RdbVersion::V10, 6, 1),
+    Err(Error::Rdb(_))
+  ));
   let SnapshotValue::Stream(record) = &mut entry_li[5].value else {
     panic!("fixture entry must be a stream");
   };
-  // The v10 layout carries no consumer active time, so the decoder reports 0.
+  // RDB 10 cannot represent consumer active time, so zero it before encoding.
   record.group_li[0].consumer_li[0].active_time_ms = 0;
+  let raw = encode_snapshot(&entry_li, RdbVersion::V10, 6, 1).unwrap();
+  let decoded = decode_snapshot(&raw).unwrap();
   assert_eq!(decoded, entry_li);
 }
 
@@ -238,11 +242,18 @@ fn legacy_second_expiry_becomes_milliseconds() {
 }
 
 #[test]
-fn disabled_checksum_is_accepted() {
+fn disabled_checksum_requires_explicit_opt_in() {
   let mut raw = encode_snapshot(&entry_li(), RdbVersion::V11, 6, 1).unwrap();
   let end = raw.len();
   raw[end - 8..].fill(0);
-  let mut decoder = RdbDecoder::new();
+  let mut strict = RdbDecoder::new();
+  strict.feed(&raw).unwrap();
+  assert!(matches!(strict.finish(), Err(Error::Corrupt)));
+
+  let mut decoder = RdbDecoder::with_limit(RdbLimit {
+    allow_zero_checksum: true,
+    ..RdbLimit::default()
+  });
   decoder.feed(&raw).unwrap();
   decoder.finish().unwrap();
   assert_eq!(decoder.checksum(), None);
@@ -443,7 +454,7 @@ fn valkey_81_decodes_intset_listpack_and_quicklist2_bodies() {
   let mut intset = Vec::new();
   intset.extend_from_slice(&2_u32.to_le_bytes());
   intset.extend_from_slice(&3_u32.to_le_bytes());
-  for value in [1_i16, -2, 300] {
+  for value in [-2_i16, 1, 300] {
     intset.extend_from_slice(&value.to_le_bytes());
   }
   body.push(RDB_TYPE_SET_INTSET);
@@ -475,7 +486,7 @@ fn valkey_81_decodes_intset_listpack_and_quicklist2_bodies() {
   let decoded = decode_snapshot(&framed_valkey(&body)).unwrap();
   assert_eq!(
     decoded[0].value,
-    SnapshotValue::Set(vec![b"1".to_vec(), b"-2".to_vec(), b"300".to_vec()])
+    SnapshotValue::Set(vec![b"-2".to_vec(), b"1".to_vec(), b"300".to_vec()])
   );
   assert_eq!(
     decoded[1].value,

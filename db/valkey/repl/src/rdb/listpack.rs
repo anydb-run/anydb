@@ -61,12 +61,12 @@ struct IntsetHead {
   len: LeU32,
 }
 
-/// Decodes one intset body into decimal element strings.
+/// Decodes one intset body into decimal element strings, enforcing strict ascending order.
 pub(super) fn decode_intset(raw: &[u8], limit: u64) -> Result<Vec<Vec<u8>>> {
   let (head, body) = IntsetHead::ref_from_prefix(raw).map_err(|_| Error::Corrupt)?;
   let encoding = head.encoding.get();
   let cnt = usize::try_from(head.len.get()).map_err(|_| Error::Corrupt)?;
-  if !matches!(encoding, 2 | 4 | 8) {
+  if cnt == 0 || !matches!(encoding, 2 | 4 | 8) {
     return Err(Error::Corrupt);
   }
   if u64::try_from(cnt).map_err(|_| Error::Corrupt)? > limit {
@@ -78,6 +78,7 @@ pub(super) fn decode_intset(raw: &[u8], limit: u64) -> Result<Vec<Vec<u8>>> {
     return Err(Error::Corrupt);
   }
   let mut item_li = Vec::with_capacity(cnt);
+  let mut prev: Option<i64> = None;
   for chunk in body.chunks_exact(width) {
     let value = match encoding {
       2 => i64::from(i16::from_le_bytes(
@@ -88,6 +89,10 @@ pub(super) fn decode_intset(raw: &[u8], limit: u64) -> Result<Vec<Vec<u8>>> {
       )),
       _ => i64::from_le_bytes(chunk.try_into().map_err(|_| Error::Corrupt)?),
     };
+    if prev.is_some_and(|p| value <= p) {
+      return Err(Error::Corrupt);
+    }
+    prev = Some(value);
     let mut text = Buffer::new();
     item_li.push(text.format(value).as_bytes().to_vec());
   }
@@ -177,6 +182,7 @@ pub fn decode_stream_listpack(id: &[u8; 16], body: &[u8]) -> Result<Vec<StreamEn
   }
   let mut live_seen = 0_usize;
   let mut deleted_seen = 0_usize;
+  let mut prev_id: Option<StreamId> = None;
   let mut entry_li = Vec::new();
   while at < element_li.len() {
     let flags = next_i64(&element_li, &mut at)?;
@@ -195,14 +201,19 @@ pub fn decode_stream_listpack(id: &[u8; 16], body: &[u8]) -> Result<Vec<StreamEn
         .checked_add_signed(seq_delta)
         .ok_or(Error::Corrupt)?,
     );
+    if prev_id.is_some_and(|prev| id <= prev) {
+      return Err(Error::Corrupt);
+    }
+    prev_id = Some(id);
     let samefield = flags & STREAM_ITEM_FLAG_SAMEFIELDS != 0;
     let mut flat_li = Vec::new();
-    if samefield {
+    let expected_lp_cnt = if samefield {
       flat_li.reserve(field_li.len().saturating_mul(2));
       for field in &field_li {
         flat_li.push(field.clone());
         flat_li.push(next_element(&element_li, &mut at)?);
       }
+      field_li.len().checked_add(3).ok_or(Error::Corrupt)?
     } else {
       let cnt = next_len(&element_li, &mut at)?;
       let remain = element_li.len().saturating_sub(at);
@@ -214,9 +225,15 @@ pub fn decode_stream_listpack(id: &[u8; 16], body: &[u8]) -> Result<Vec<StreamEn
         flat_li.push(next_element(&element_li, &mut at)?);
         flat_li.push(next_element(&element_li, &mut at)?);
       }
+      cnt
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(4))
+        .ok_or(Error::Corrupt)?
+    };
+    let lp_cnt = next_i64(&element_li, &mut at)?;
+    if lp_cnt != i64::try_from(expected_lp_cnt).map_err(|_| Error::Corrupt)? {
+      return Err(Error::Corrupt);
     }
-    // The trailing lp-count is only used for reverse traversal.
-    let _lp_cnt = next_i64(&element_li, &mut at)?;
     if flags & STREAM_ITEM_FLAG_DELETED == 0 {
       if flat_li.is_empty() {
         return Err(Error::Corrupt);
@@ -291,7 +308,7 @@ fn read_entry(raw: &[u8], at: usize) -> Result<(Vec<u8>, usize)> {
   let entry_len = head_len.checked_add(data_len).ok_or(Error::Corrupt)?;
   let backlen_at = at.checked_add(entry_len).ok_or(Error::Corrupt)?;
   let next = backlen_at
-    .checked_add(backlen_width(raw, backlen_at, entry_len)?)
+    .checked_add(verify_backlen(raw, backlen_at, entry_len)?)
     .ok_or(Error::Corrupt)?;
   if next > raw.len() {
     return Err(Error::Corrupt);
@@ -343,24 +360,45 @@ fn read_array<const N: usize>(raw: &[u8], at: usize) -> Result<[u8; N]> {
     .map_err(|_| Error::Corrupt)
 }
 
-/// Width of the reverse-traversal length that follows one entry.
+/// Verifies the reverse-traversal length bytes that follow one entry and returns their width.
 ///
 /// Valkey deliberately widens the encodings of 16,383, 2,097,151 and
-/// 268,435,455, so a reader must accept both widths at those boundaries. The
-/// first backlen byte is zero only in the wide form, which is exactly how the
-/// upstream `lpBacklenBytes` tells them apart.
-fn backlen_width(raw: &[u8], at: usize, entry_len: usize) -> Result<usize> {
+/// 268,435,455, so a reader must accept both widths at those boundaries. Every
+/// byte's continuation bit (`0x80` clear only on the first byte) and the
+/// decoded 7-bit varint value must match `entry_len` exactly.
+fn verify_backlen(raw: &[u8], at: usize, entry_len: usize) -> Result<usize> {
   let len = u64::try_from(entry_len).map_err(|_| Error::Corrupt)?;
-  match len {
-    0..=127 => Ok(1),
-    128..=16_382 => Ok(2),
-    16_383 => boundary_width(raw, at, 3),
-    16_384..=2_097_150 => Ok(3),
-    2_097_151 => boundary_width(raw, at, 4),
-    2_097_152..=268_435_454 => Ok(4),
-    268_435_455 => boundary_width(raw, at, 5),
-    _ => Ok(5),
+  let width = match len {
+    0..=127 => 1,
+    128..=16_382 => 2,
+    16_383 => boundary_width(raw, at, 3)?,
+    16_384..=2_097_150 => 3,
+    2_097_151 => boundary_width(raw, at, 4)?,
+    2_097_152..=268_435_454 => 4,
+    268_435_455 => boundary_width(raw, at, 5)?,
+    268_435_456..=34_359_738_367 => 5,
+    _ => return Err(Error::Corrupt),
+  };
+  let end = at.checked_add(width).ok_or(Error::Corrupt)?;
+  let bytes = raw.get(at..end).ok_or(Error::Corrupt)?;
+  if bytes[0] & 0x80 != 0 {
+    return Err(Error::Corrupt);
   }
+  for &byte in &bytes[1..] {
+    if byte & 0x80 == 0 {
+      return Err(Error::Corrupt);
+    }
+  }
+  let mut decoded = 0_u64;
+  let mut shift = 0_u32;
+  for &byte in bytes.iter().rev() {
+    decoded |= u64::from(byte & 0x7F) << shift;
+    shift += 7;
+  }
+  if decoded != len {
+    return Err(Error::Corrupt);
+  }
+  Ok(width)
 }
 
 /// Resolves the wide and narrow encodings of one boundary backlen.

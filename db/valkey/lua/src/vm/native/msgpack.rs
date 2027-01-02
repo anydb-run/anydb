@@ -89,7 +89,7 @@ fn encode<H: LuaHost>(
     Value::Bool(false) => out.push(0xc2),
     Value::Bool(true) => out.push(0xc3),
     Value::Number(raw) => encode_number(*raw, out),
-    Value::Str(raw) => encode_str(raw, out),
+    Value::Str(raw) => encode_str(raw, out)?,
     Value::Table(table) => encode_table(ctx, table, out, depth + 1, st)?,
     Value::Func(_) | Value::Native(_) | Value::Thread(_) => {
       return Err(Error::Runtime("cannot pack a function value"));
@@ -148,8 +148,25 @@ fn encode_int(raw: i64, out: &mut Vec<u8>) {
   }
 }
 
-fn encode_str(raw: &[u8], out: &mut Vec<u8>) {
+fn encode_str(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
   let len = raw.len();
+  let hdr_len = if len < 32 {
+    1
+  } else if len <= 0xff {
+    2
+  } else if len <= 0xffff {
+    3
+  } else {
+    5
+  };
+  if out
+    .len()
+    .checked_add(hdr_len)
+    .and_then(|n| n.checked_add(len))
+    .is_none_or(|n| n > MAX_OUTPUT_BYTES)
+  {
+    return Err(Error::Runtime("msgpack encoding is too large"));
+  }
   if len < 32 {
     out.push(0xa0 | len as u8);
   } else if len <= 0xff {
@@ -163,6 +180,7 @@ fn encode_str(raw: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&(len as u32).to_be_bytes());
   }
   out.extend_from_slice(raw);
+  Ok(())
 }
 
 fn encode_table<H: LuaHost>(

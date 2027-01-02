@@ -13,8 +13,8 @@ use zmij::Buffer as ZmijBuffer;
 use crate::{
   error::{Error, Result},
   frame::{
-    CRLF, MAX_DEPTH, RespFrame, RespMap, RespVersion, format_double_text, put_double_text, put_i64,
-    put_len, reject_crlf, validate_verbatim,
+    CRLF, MAX_DEPTH, RespFrame, RespMap, RespVersion, format_double_text, put_agg_len,
+    put_bulk_len, put_double_text, put_i64, reject_crlf, validate_bignum, validate_verbatim,
   },
 };
 
@@ -199,7 +199,7 @@ pub fn put_bulk(out: &mut LocalBufMut, value: Option<&[u8]>) -> Result<()> {
   match value {
     Some(raw) => {
       out.put_u8(b'$');
-      put_len(raw.len(), out)?;
+      put_bulk_len(raw.len(), out)?;
       out.put_slice(CRLF);
       out.put_slice(raw);
       out.put_slice(CRLF);
@@ -246,6 +246,7 @@ pub fn put_double(out: &mut LocalBufMut, version: RespVersion, value: f64) -> Re
 /// Writes a big number, downgrading to a bulk string under RESP2.
 pub fn put_bignum(out: &mut LocalBufMut, version: RespVersion, raw: &[u8]) -> Result<()> {
   reject_crlf(raw)?;
+  validate_bignum(raw)?;
   match version {
     RespVersion::Resp3 => {
       out.put_u8(b'(');
@@ -266,7 +267,7 @@ pub fn put_verbatim(out: &mut LocalBufMut, version: RespVersion, raw: &[u8]) -> 
   match version {
     RespVersion::Resp3 => {
       out.put_u8(b'=');
-      put_len(raw.len(), out)?;
+      put_bulk_len(raw.len(), out)?;
       out.put_slice(CRLF);
       out.put_slice(raw);
       out.put_slice(CRLF);
@@ -289,7 +290,7 @@ pub fn put_blob_error(out: &mut LocalBufMut, version: RespVersion, raw: &[u8]) -
   match version {
     RespVersion::Resp3 => {
       out.put_u8(b'!');
-      put_len(raw.len(), out)?;
+      put_bulk_len(raw.len(), out)?;
       out.put_slice(CRLF);
       out.put_slice(raw);
       out.put_slice(CRLF);
@@ -317,7 +318,7 @@ pub fn put_array_len(out: &mut LocalBufMut, len: Option<usize>) -> Result<()> {
   match len {
     Some(cnt) => {
       out.put_u8(b'*');
-      put_len(cnt, out)?;
+      put_agg_len(cnt, out)?;
       out.put_slice(CRLF);
     }
     None => out.put_slice(b"*-1\r\n"),
@@ -330,14 +331,14 @@ pub fn put_map_len(out: &mut LocalBufMut, version: RespVersion, len: Option<usiz
   match (version, len) {
     (RespVersion::Resp3, Some(cnt)) => {
       out.put_u8(b'%');
-      put_len(cnt, out)?;
+      put_agg_len(cnt, out)?;
       out.put_slice(CRLF);
     }
     (RespVersion::Resp3, None) => out.put_slice(b"%-1\r\n"),
     (RespVersion::Resp2, Some(cnt)) => {
       let item_cnt = cnt.checked_mul(2).ok_or(Error::Length)?;
       out.put_u8(b'*');
-      put_len(item_cnt, out)?;
+      put_agg_len(item_cnt, out)?;
       out.put_slice(CRLF);
     }
     (RespVersion::Resp2, None) => out.put_slice(b"*-1\r\n"),
@@ -350,13 +351,13 @@ pub fn put_set_len(out: &mut LocalBufMut, version: RespVersion, len: Option<usiz
   match (version, len) {
     (RespVersion::Resp3, Some(cnt)) => {
       out.put_u8(b'~');
-      put_len(cnt, out)?;
+      put_agg_len(cnt, out)?;
       out.put_slice(CRLF);
     }
     (RespVersion::Resp3, None) => out.put_slice(b"~-1\r\n"),
     (RespVersion::Resp2, Some(cnt)) => {
       out.put_u8(b'*');
-      put_len(cnt, out)?;
+      put_agg_len(cnt, out)?;
       out.put_slice(CRLF);
     }
     (RespVersion::Resp2, None) => out.put_slice(b"*-1\r\n"),
@@ -370,7 +371,7 @@ pub fn put_push_len(out: &mut LocalBufMut, version: RespVersion, len: usize) -> 
     RespVersion::Resp3 => b'>',
     RespVersion::Resp2 => b'*',
   });
-  put_len(len, out)?;
+  put_agg_len(len, out)?;
   out.put_slice(CRLF);
   Ok(())
 }
@@ -379,7 +380,7 @@ pub fn put_push_len(out: &mut LocalBufMut, version: RespVersion, len: usize) -> 
 pub fn put_attribute_len(out: &mut LocalBufMut, version: RespVersion, len: usize) -> Result<()> {
   if version == RespVersion::Resp3 {
     out.put_u8(b'|');
-    put_len(len, out)?;
+    put_agg_len(len, out)?;
     out.put_slice(CRLF);
   }
   Ok(())

@@ -69,6 +69,10 @@ fn resp3_double_specials_decode_back_to_specials() {
   assert_eq!(raw, b",nan\r\n");
   let decoded = RespDecoder::new(&raw).next_frame().unwrap().unwrap();
   assert!(matches!(decoded, RespFrame::Double(value) if value.is_nan()));
+  let raw = encode_vec(&RespFrame::Double(-0.0), RespVersion::Resp3).unwrap();
+  assert_eq!(raw, b",-0\r\n");
+  let decoded = RespDecoder::new(&raw).next_frame().unwrap().unwrap();
+  assert!(matches!(decoded, RespFrame::Double(v) if v == 0.0 && v.is_sign_negative()));
 }
 
 #[test]
@@ -79,6 +83,10 @@ fn resp3_double_rejects_alternative_spellings_and_non_finite_values() {
     b",-nan\r\n",
     b",INF\r\n",
     b",Infinity\r\n",
+    b",+1.5\r\n",
+    b",.5\r\n",
+    b",5.\r\n",
+    b",00.5\r\n",
   ] {
     assert!(
       matches!(RespDecoder::new(wire).next_frame(), Err(Error::Double)),
@@ -86,6 +94,26 @@ fn resp3_double_rejects_alternative_spellings_and_non_finite_values() {
       String::from_utf8_lossy(wire)
     );
   }
+}
+
+#[test]
+fn single_line_frames_reject_bare_cr_lf_and_bad_bignum() {
+  for wire in [b"+\rfoo\r\n".as_slice(), b"+a\nb\r\n", b"-\rerr\r\n"] {
+    assert!(matches!(
+      RespDecoder::new(wire).next_frame(),
+      Err(Error::Newline)
+    ));
+  }
+  for wire in [b"(\r\n".as_slice(), b"(not_num\r\n", b"(\x00\r\n"] {
+    assert!(matches!(
+      RespDecoder::new(wire).next_frame(),
+      Err(Error::Integer)
+    ));
+  }
+  assert!(matches!(
+    RespDecoder::new(b"=4\r\n\x00\x00\x00:\r\n").next_frame(),
+    Err(Error::Length)
+  ));
 }
 
 #[test]

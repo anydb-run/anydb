@@ -42,10 +42,12 @@ fn plain_token_stays_borrowed() {
 }
 
 #[test]
-fn quote_groups_word_and_is_removed() {
+fn quote_groups_word_and_rejects_glued_tokens() {
   check(b"SET \"a b\" 'c d'", [b"SET", b"a b", b"c d"]);
-  check(b"\"foo\"bar", [b"foobar"]);
   check(b"'' \"\"", [b"", b""]);
+  assert!(matches!(parse_inline(b"\"foo\"bar"), Err(Error::Inline)));
+  assert!(matches!(parse_inline(b"foo\"bar\""), Err(Error::Inline)));
+  assert!(matches!(parse_inline(b"'foo'bar"), Err(Error::Inline)));
 }
 
 #[test]
@@ -53,12 +55,13 @@ fn double_quote_escape_decodes() {
   check(b"\"a\\nb\\rc\\td\\be\\af\"", [b"a\nb\rc\td\x08e\x07f"]);
   check(b"\"quote:\\\" slash:\\\\\"", [b"quote:\" slash:\\"]);
   check(b"\"\\x41\\x42\\xff\"", [b"AB\xff"]);
+  check(b"SET \"a\\x00b\" c", [b"SET", b"a\0b", b"c"]);
 }
 
 #[test]
-fn malformed_hex_escape_falls_back_to_the_literal_letter() {
-  check(b"\"\\xZZ\"", [b"xZZ"]);
-  check(b"\"\\x4\"", [b"x4"]);
+fn malformed_hex_escape_is_rejected() {
+  assert!(matches!(parse_inline(b"\"\\xZZ\""), Err(Error::Inline)));
+  assert!(matches!(parse_inline(b"\"\\x4\""), Err(Error::Inline)));
 }
 
 #[test]
@@ -88,13 +91,14 @@ fn oversized_inline_line_is_rejected() {
 }
 
 #[test]
-fn embedded_nul_stays_in_the_argument() {
-  check(b"PING\0TRAIL", [b"PING\0TRAIL"]);
-  check(b"SET key a\0b", [b"SET", b"key", b"a\0b"]);
-  check(b"SET \"a\0b\" c", [b"SET", b"a\0b", b"c"]);
-  check(b"SET 'a\0b' c", [b"SET", b"a\0b", b"c"]);
-  check(b"SET \"a\\x00b\" c", [b"SET", b"a\0b", b"c"]);
-  check(b"\0ONLY", [b"\0ONLY"]);
+fn raw_nul_in_inline_is_rejected() {
+  assert!(matches!(parse_inline(b"PING\0TRAIL"), Err(Error::Inline)));
+  assert!(matches!(parse_inline(b"SET key a\0b"), Err(Error::Inline)));
+  assert!(matches!(
+    parse_inline(b"SET \"a\0b\" c"),
+    Err(Error::Inline)
+  ));
+  assert!(matches!(parse_inline(b"\0ONLY"), Err(Error::Inline)));
 }
 
 #[test]

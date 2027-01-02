@@ -11,8 +11,7 @@
 use core::result::Result as CoreResult;
 
 use anydb_valkey_proto::{Error as ProtoError, RespDecoder};
-use itoa::Buffer;
-use zerocopy::{FromBytes, byteorder::little_endian::U32 as LeU32Wire};
+use zerocopy::{FromBytes, byteorder::little_endian::I32 as LeI32Wire};
 
 use crate::{
   error::{Error, Result},
@@ -20,13 +19,13 @@ use crate::{
   rdb::{
     body::read_body,
     crc64::Crc64,
-    lzf,
     model::{SnapshotEntry, SnapshotValue},
+    str_codec::{Attempt, DecodeBudget, plain_len, read_string},
     write::{
-      RDB_CHECKSUM_LEN, RDB_MAGIC_LEN, RDB_OPCODE_AUX, RDB_OPCODE_EOF, RDB_OPCODE_EXPIRETIME,
-      RDB_OPCODE_EXPIRETIME_MS, RDB_OPCODE_FREQ, RDB_OPCODE_FUNCTION2, RDB_OPCODE_IDLE,
-      RDB_OPCODE_RESIZEDB, RDB_OPCODE_SELECTDB, RDB_OPCODE_SLOT_INFO, RDB_OPCODE_UPDATE, RdbMagic,
-      RdbVersion, read_le_u64,
+      RDB_CHECKSUM_LEN, RDB_MAGIC_LEN, RDB_MODULE_OPCODE_UINT, RDB_OPCODE_AUX, RDB_OPCODE_EOF,
+      RDB_OPCODE_EXPIRETIME, RDB_OPCODE_EXPIRETIME_MS, RDB_OPCODE_FREQ, RDB_OPCODE_FUNCTION2,
+      RDB_OPCODE_IDLE, RDB_OPCODE_MODULE_AUX, RDB_OPCODE_RESIZEDB, RDB_OPCODE_SELECTDB,
+      RDB_OPCODE_SLOT_INFO, RDB_OPCODE_UPDATE, RdbMagic, RdbVersion, read_le_u64,
     },
   },
 };
@@ -37,6 +36,8 @@ pub const DEFAULT_RDB_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_RDB_STRING_BYTES: usize = 64 * 1024 * 1024;
 /// Default cap of one container element count.
 pub const DEFAULT_RDB_ELEMENT_CNT: u64 = 1 << 24;
+/// Cluster slot ceiling enforced on `RDB_OPCODE_SLOT_INFO`.
+const CLUSTER_SLOTS: u64 = 16_384;
 
 /// Element slots preallocated before the payload proves its count.
 pub(super) const PREALLOC_CAP: usize = 64;
@@ -50,6 +51,10 @@ pub struct RdbLimit {
   pub string_bytes: usize,
   /// Largest element count one container may declare.
   pub element_cnt: u64,
+  /// Maximum decoded/decompressed bytes permitted inside one record.
+  pub decompressed_bytes: usize,
+  /// Whether an all-zero trailing CRC-64 disables checksum verification.
+  pub allow_zero_checksum: bool,
 }
 
 impl Default for RdbLimit {
@@ -59,6 +64,8 @@ impl Default for RdbLimit {
       buffer_bytes: DEFAULT_RDB_BUFFER_BYTES,
       string_bytes: DEFAULT_RDB_STRING_BYTES,
       element_cnt: DEFAULT_RDB_ELEMENT_CNT,
+      decompressed_bytes: DEFAULT_RDB_BUFFER_BYTES,
+      allow_zero_checksum: false,
     }
   }
 }
@@ -127,17 +134,6 @@ pub(super) enum Decoded<T> {
   Incomplete,
 }
 
-/// Result of one parsing attempt.
-pub(super) type Attempt<T> = CoreResult<Decoded<T>, Error>;
-
-/// One decoded RDB length: either a plain count or a special encoding selector.
-enum LenValue {
-  /// Plain 6/14/32/64-bit length.
-  Len(u64),
-  /// Special 8/16/32-bit integer or LZF selector.
-  Special(u8),
-}
-
 /// Incremental RDB item parser.
 #[derive(Debug, Clone)]
 pub struct RdbParser {
@@ -147,6 +143,7 @@ pub struct RdbParser {
   limit: RdbLimit,
   version: Option<RdbVersion>,
   header_done: bool,
+  pending_evict: bool,
   eof: bool,
   eof_done: bool,
 }
@@ -175,6 +172,7 @@ impl RdbParser {
       limit,
       version: None,
       header_done: false,
+      pending_evict: false,
       eof: false,
       eof_done: false,
     }
@@ -252,7 +250,11 @@ impl RdbParser {
         self.pos += width;
         self.eof_done = true;
         let computed = self.crc.digest();
-        if stored != 0 && stored != computed {
+        if stored == 0 {
+          if !self.limit.allow_zero_checksum {
+            return Err(Error::Corrupt);
+          }
+        } else if stored != computed {
           return Err(Error::Corrupt);
         }
         return Ok(Some(RdbItem::Eof {
@@ -265,6 +267,9 @@ impl RdbParser {
       let start = self.pos;
       let opcode = self.buf[start];
       if opcode == RDB_OPCODE_EOF {
+        if self.pending_evict {
+          return Err(Error::Corrupt);
+        }
         self.commit(1);
         self.eof = true;
         continue;
@@ -277,6 +282,7 @@ impl RdbParser {
           let Decoded::Done((_, next), _) = plain_len(raw, 0)? else {
             return self.stall();
           };
+          self.pending_evict = true;
           self.commit(1 + next);
           continue;
         }
@@ -284,6 +290,7 @@ impl RdbParser {
           if raw.is_empty() {
             return self.stall();
           }
+          self.pending_evict = true;
           self.commit(2);
           continue;
         }
@@ -309,22 +316,46 @@ impl RdbParser {
       }
       let version = self.version.ok_or(Error::Corrupt)?;
       let item = match opcode {
-        RDB_OPCODE_AUX => aux_item(raw, &self.limit),
-        RDB_OPCODE_SELECTDB => match plain_len(raw, 0)? {
-          Decoded::Done((db_id, next), _) => Ok(Decoded::Done(RdbItem::SelectDb(db_id), next)),
-          Decoded::Incomplete => Ok(Decoded::Incomplete),
-        },
-        RDB_OPCODE_RESIZEDB => resize_item(raw),
+        RDB_OPCODE_AUX => {
+          if self.pending_evict {
+            return Err(Error::Corrupt);
+          }
+          aux_item(raw, &self.limit)
+        }
+        RDB_OPCODE_SELECTDB => {
+          if self.pending_evict {
+            return Err(Error::Corrupt);
+          }
+          match plain_len(raw, 0)? {
+            Decoded::Done((db_id, next), _) => Ok(Decoded::Done(RdbItem::SelectDb(db_id), next)),
+            Decoded::Incomplete => Ok(Decoded::Incomplete),
+          }
+        }
+        RDB_OPCODE_RESIZEDB => {
+          if self.pending_evict {
+            return Err(Error::Corrupt);
+          }
+          resize_item(raw)
+        }
         RDB_OPCODE_EXPIRETIME_MS => expire_item(raw, true),
         RDB_OPCODE_EXPIRETIME => expire_item(raw, false),
         RDB_OPCODE_FUNCTION2 => {
           return Err(Error::Link("replicated functions are not supported"));
+        }
+        RDB_OPCODE_MODULE_AUX => {
+          let Decoded::Done((), _) = module_aux_header(raw)? else {
+            return self.stall();
+          };
+          return Err(Error::Link("module aux data is not supported"));
         }
         value_type => entry_item(raw, value_type, version, &self.limit),
       }?;
       let Decoded::Done(item, next) = item else {
         return self.stall();
       };
+      if matches!(item, RdbItem::Entry { .. }) {
+        self.pending_evict = false;
+      }
       self.commit(1 + next);
       return Ok(Some(item));
     }
@@ -450,12 +481,24 @@ impl RdbDecoder {
         return Ok(None);
       };
       match item {
-        RdbItem::Aux(aux) => self.aux_li.push(aux),
-        RdbItem::SelectDb(db_id) => {
-          self.db_id = db_id;
-          self.expire_at_ms = None;
+        RdbItem::Aux(aux) => {
+          if self.expire_at_ms.is_some() {
+            return Err(Error::Corrupt);
+          }
+          self.aux_li.push(aux);
         }
-        RdbItem::ResizeDb(resize) => self.resize_li.push(resize),
+        RdbItem::SelectDb(db_id) => {
+          if self.expire_at_ms.is_some() {
+            return Err(Error::Corrupt);
+          }
+          self.db_id = db_id;
+        }
+        RdbItem::ResizeDb(resize) => {
+          if self.expire_at_ms.is_some() {
+            return Err(Error::Corrupt);
+          }
+          self.resize_li.push(resize);
+        }
         RdbItem::ExpireAtMs(expire_at_ms) | RdbItem::ExpireAtSec(expire_at_ms) => {
           if self.expire_at_ms.replace(expire_at_ms).is_some() {
             return Err(Error::Corrupt);
@@ -532,144 +575,30 @@ pub(super) fn slice_at(raw: &[u8], at: usize, len: usize) -> Option<&[u8]> {
   at.checked_add(len).and_then(|end| raw.get(at..end))
 }
 
-/// Reads one RDB length, decoding the 6/14/32/64-bit forms and the special
-/// string selector. The returned position is absolute.
-fn read_len_value(raw: &[u8], at: usize) -> Attempt<LenValue> {
-  let Some(&first) = raw.get(at) else {
+/// Validates the framing header of `RDB_OPCODE_MODULE_AUX`.
+fn module_aux_header(raw: &[u8]) -> Attempt<()> {
+  let Decoded::Done((_, after_id), _) = plain_len(raw, 0)? else {
     return Ok(Decoded::Incomplete);
   };
-  let next = at + 1;
-  match first >> 6 {
-    0 => Ok(Decoded::Done(LenValue::Len(u64::from(first & 0x3F)), next)),
-    1 => {
-      let Some(&second) = raw.get(next) else {
-        return Ok(Decoded::Incomplete);
-      };
-      let len = (u64::from(first & 0x3F) << 8) | u64::from(second);
-      Ok(Decoded::Done(LenValue::Len(len), next + 1))
-    }
-    2 => match first {
-      0x80 => {
-        let Some(bytes) = slice_at(raw, next, 4) else {
-          return Ok(Decoded::Incomplete);
-        };
-        let len = u64::from(u32::from_be_bytes(
-          bytes.try_into().map_err(|_| Error::Corrupt)?,
-        ));
-        Ok(Decoded::Done(LenValue::Len(len), next + 4))
-      }
-      0x81 => {
-        let Some(bytes) = slice_at(raw, next, 8) else {
-          return Ok(Decoded::Incomplete);
-        };
-        let len = u64::from_be_bytes(bytes.try_into().map_err(|_| Error::Corrupt)?);
-        Ok(Decoded::Done(LenValue::Len(len), next + 8))
-      }
-      _ => Err(Error::Corrupt),
-    },
-    _ => Ok(Decoded::Done(LenValue::Special(first & 0x3F), next)),
-  }
-}
-
-/// Reads one plain count and its absolute end position.
-pub(super) fn plain_len(raw: &[u8], at: usize) -> Attempt<(u64, usize)> {
-  match read_len_value(raw, at)? {
-    Decoded::Done(LenValue::Len(len), next) => Ok(Decoded::Done((len, next), next)),
-    Decoded::Done(LenValue::Special(_), _) => Err(Error::Corrupt),
-    Decoded::Incomplete => Ok(Decoded::Incomplete),
-  }
-}
-
-/// Reads one element count, rejecting a count above the configured bound.
-pub(super) fn element_cnt(raw: &[u8], at: usize, limit: &RdbLimit) -> Attempt<(usize, usize)> {
-  let Decoded::Done((cnt, next), _) = plain_len(raw, at)? else {
+  let Decoded::Done((when_opcode, after_op), _) = plain_len(raw, after_id)? else {
     return Ok(Decoded::Incomplete);
   };
-  if cnt > limit.element_cnt {
+  if when_opcode != u64::from(RDB_MODULE_OPCODE_UINT) {
     return Err(Error::Corrupt);
   }
-  Ok(Decoded::Done((cnt as usize, next), next))
-}
-
-/// Reads one length-prefixed string, expanding integer and LZF encodings.
-pub(super) fn read_string(raw: &[u8], at: usize, limit: &RdbLimit) -> Attempt<Vec<u8>> {
-  match read_len_value(raw, at)? {
-    Decoded::Incomplete => Ok(Decoded::Incomplete),
-    Decoded::Done(LenValue::Len(len), next) => {
-      if len > limit.string_bytes as u64 {
-        return Err(Error::Corrupt);
-      }
-      let len = len as usize;
-      let Some(bytes) = slice_at(raw, next, len) else {
-        return Ok(Decoded::Incomplete);
-      };
-      Ok(Decoded::Done(bytes.to_vec(), next + len))
-    }
-    Decoded::Done(LenValue::Special(kind), next) => special_string(raw, next, kind, limit),
-  }
-}
-
-/// Decodes one special string form: 8/16/32-bit integer or LZF compressed body.
-fn special_string(raw: &[u8], at: usize, kind: u8, limit: &RdbLimit) -> Attempt<Vec<u8>> {
-  match kind {
-    0 => {
-      let Some(bytes) = slice_at(raw, at, 1) else {
-        return Ok(Decoded::Incomplete);
-      };
-      let value = i64::from(bytes[0] as i8);
-      Ok(Decoded::Done(int_bytes(value), at + 1))
-    }
-    1 => {
-      let Some(bytes) = slice_at(raw, at, 2) else {
-        return Ok(Decoded::Incomplete);
-      };
-      let value = i64::from(i16::from_le_bytes(
-        bytes.try_into().map_err(|_| Error::Corrupt)?,
-      ));
-      Ok(Decoded::Done(int_bytes(value), at + 2))
-    }
-    2 => {
-      let Some(bytes) = slice_at(raw, at, 4) else {
-        return Ok(Decoded::Incomplete);
-      };
-      let value = i64::from(i32::from_le_bytes(
-        bytes.try_into().map_err(|_| Error::Corrupt)?,
-      ));
-      Ok(Decoded::Done(int_bytes(value), at + 4))
-    }
-    3 => {
-      let Decoded::Done((compressed_len, next), _) = plain_len(raw, at)? else {
-        return Ok(Decoded::Incomplete);
-      };
-      let Decoded::Done((plain_len, body_at), _) = plain_len(raw, next)? else {
-        return Ok(Decoded::Incomplete);
-      };
-      if plain_len > limit.string_bytes as u64 || compressed_len > limit.string_bytes as u64 {
-        return Err(Error::Corrupt);
-      }
-      let compressed_len = compressed_len as usize;
-      let Some(compressed) = slice_at(raw, body_at, compressed_len) else {
-        return Ok(Decoded::Incomplete);
-      };
-      let body = lzf::decompress(compressed, plain_len as usize)?;
-      Ok(Decoded::Done(body, body_at + compressed_len))
-    }
-    _ => Err(Error::Corrupt),
-  }
-}
-
-/// Renders one RDB integer string as decimal bytes.
-fn int_bytes(value: i64) -> Vec<u8> {
-  let mut text = Buffer::new();
-  text.format(value).as_bytes().to_vec()
+  let Decoded::Done((_, after_when), _) = plain_len(raw, after_op)? else {
+    return Ok(Decoded::Incomplete);
+  };
+  Ok(Decoded::Done((), after_when))
 }
 
 /// Decodes one AUX pair.
 fn aux_item(raw: &[u8], limit: &RdbLimit) -> Attempt<RdbItem> {
-  let Decoded::Done(key, key_next) = read_string(raw, 0, limit)? else {
+  let mut budget = DecodeBudget::new(limit.decompressed_bytes);
+  let Decoded::Done(key, key_next) = read_string(raw, 0, limit, &mut budget)? else {
     return Ok(Decoded::Incomplete);
   };
-  let Decoded::Done(value, value_next) = read_string(raw, key_next, limit)? else {
+  let Decoded::Done(value, value_next) = read_string(raw, key_next, limit, &mut budget)? else {
     return Ok(Decoded::Incomplete);
   };
   Ok(Decoded::Done(
@@ -686,6 +615,9 @@ fn resize_item(raw: &[u8]) -> Attempt<RdbItem> {
   let Decoded::Done((expires_size, expires_next), _) = plain_len(raw, db_next)? else {
     return Ok(Decoded::Incomplete);
   };
+  if expires_size > db_size {
+    return Err(Error::Corrupt);
+  }
   Ok(Decoded::Done(
     RdbItem::ResizeDb(RdbResize {
       db_size,
@@ -700,12 +632,18 @@ fn slot_info_len(raw: &[u8]) -> Attempt<(u64, usize)> {
   let Decoded::Done((slot_id, first), _) = plain_len(raw, 0)? else {
     return Ok(Decoded::Incomplete);
   };
-  let Decoded::Done((_, second), _) = plain_len(raw, first)? else {
+  if slot_id >= CLUSTER_SLOTS {
+    return Err(Error::Corrupt);
+  }
+  let Decoded::Done((slot_size, second), _) = plain_len(raw, first)? else {
     return Ok(Decoded::Incomplete);
   };
-  let Decoded::Done((_, third), _) = plain_len(raw, second)? else {
+  let Decoded::Done((expires_slot_size, third), _) = plain_len(raw, second)? else {
     return Ok(Decoded::Incomplete);
   };
+  if expires_slot_size > slot_size {
+    return Err(Error::Corrupt);
+  }
   Ok(Decoded::Done((slot_id, third), third))
 }
 
@@ -730,15 +668,20 @@ fn expire_item(raw: &[u8], millisecond: bool) -> Attempt<RdbItem> {
     let Some((value, used)) = read_le_u64(raw) else {
       return Ok(Decoded::Incomplete);
     };
+    if value > i64::MAX as u64 {
+      return Err(Error::Corrupt);
+    }
     Ok(Decoded::Done(RdbItem::ExpireAtMs(value), used))
   } else {
     let Some(bytes) = slice_at(raw, 0, 4) else {
       return Ok(Decoded::Incomplete);
     };
-    let (sec, _) = LeU32Wire::ref_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
-    let value = u64::from(sec.get())
-      .checked_mul(1000)
-      .ok_or(Error::Corrupt)?;
+    let (sec, _) = LeI32Wire::ref_from_prefix(bytes).map_err(|_| Error::Corrupt)?;
+    let sec_i64 = i64::from(sec.get());
+    if sec_i64 < 0 {
+      return Err(Error::Corrupt);
+    }
+    let value = (sec_i64 as u64).checked_mul(1000).ok_or(Error::Corrupt)?;
     Ok(Decoded::Done(RdbItem::ExpireAtSec(value), 4))
   }
 }
@@ -750,10 +693,12 @@ fn entry_item(
   version: RdbVersion,
   limit: &RdbLimit,
 ) -> Attempt<RdbItem> {
-  let Decoded::Done(key, key_next) = read_string(raw, 0, limit)? else {
+  let mut budget = DecodeBudget::new(limit.decompressed_bytes);
+  let Decoded::Done(key, key_next) = read_string(raw, 0, limit, &mut budget)? else {
     return Ok(Decoded::Incomplete);
   };
-  let Decoded::Done(value, body_next) = read_body(raw, key_next, value_type, version, limit)?
+  let Decoded::Done(value, body_next) =
+    read_body(raw, key_next, value_type, version, limit, &mut budget)?
   else {
     return Ok(Decoded::Incomplete);
   };

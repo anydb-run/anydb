@@ -5,7 +5,7 @@ use std::rc::Rc;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::TenantPlaneSpi;
 use anydb_valkey_proto::{
-  CmdArg, CmdArgLi, RequestCursor, RequestDecoder, RespVersion, put_noauth,
+  CmdArg, CmdArgLi, CmdLimit, RequestCursor, RequestDecoder, RespVersion, put_noauth,
 };
 use hio::{
   Either,
@@ -27,7 +27,7 @@ use crate::{
     resolve_wire,
     server::{ClientConnGuard, record_command},
   },
-  decode, fits_output_limit,
+  decode_limited, fits_output_limit,
   pubsub::{PubSubHub, SubHandle},
   replica::ReaderBoard,
   tracking::{TrackingHandle, TrackingHub},
@@ -295,7 +295,12 @@ async fn connection<P: TenantPlaneSpi, K: KvStore, S: AsyncReadRent + AsyncWrite
           needs_maintain = false;
         }
         let start = decoder.position();
-        match decode(&mut decoder, &mut cursor, &mut cmd) {
+        let limit = if login.is_some() {
+          CmdLimit::DEFAULT
+        } else {
+          CmdLimit::UNAUTH
+        };
+        match decode_limited(&mut decoder, &mut cursor, &mut cmd, limit) {
           Ok(true) => {}
           Ok(false) => {
             consumed = decoder.position();

@@ -82,6 +82,8 @@ fn hello_maps_decimal_versions_outside_two_and_three_to_noproto() {
     b"HELLO two".as_slice(),
     b"HELLO 3x",
     b"HELLO +3",
+    b"HELLO 0003",
+    b"HELLO -0",
     b"HELLO -",
   ] {
     let cmd = CmdArgLi::from_inline(line).unwrap();

@@ -7,12 +7,12 @@
 /// Reflected Jones polynomial.
 const POLY: u64 = 0x95AC_9329_AC4B_C9B5;
 
-/// Lookup table generated at compile time.
-const TABLE: [u64; 256] = build_table();
+/// Lookup tables generated at compile time for slice-by-8 folding.
+const TABLE: [[u64; 256]; 8] = build_tables();
 
-/// Builds the reflected CRC-64 lookup table.
-const fn build_table() -> [u64; 256] {
-  let mut table = [0_u64; 256];
+/// Builds the eight reflected CRC-64 slice-by-8 lookup tables.
+const fn build_tables() -> [[u64; 256]; 8] {
+  let mut table = [[0_u64; 256]; 8];
   let mut index = 0_usize;
   while index < 256 {
     let mut crc = index as u64;
@@ -25,8 +25,18 @@ const fn build_table() -> [u64; 256] {
       };
       bit += 1;
     }
-    table[index] = crc;
+    table[0][index] = crc;
     index += 1;
+  }
+  let mut lane = 1_usize;
+  while lane < 8 {
+    let mut idx = 0_usize;
+    while idx < 256 {
+      let prev = table[lane - 1][idx];
+      table[lane][idx] = (prev >> 8) ^ table[0][(prev & 0xFF) as usize];
+      idx += 1;
+    }
+    lane += 1;
   }
   table
 }
@@ -43,12 +53,24 @@ impl Crc64 {
     Self(0)
   }
 
-  /// Feeds one byte slice into the running checksum.
+  /// Feeds one byte slice into the running checksum using slice-by-8.
   pub fn update(&mut self, data: &[u8]) {
     let mut crc = self.0;
-    for byte in data {
-      let index = usize::from((crc as u8) ^ *byte);
-      crc = TABLE[index] ^ (crc >> 8);
+    let (chunks, rem) = data.as_chunks::<8>();
+    for &chunk in chunks {
+      let x = crc ^ u64::from_le_bytes(chunk);
+      crc = TABLE[7][(x & 0xFF) as usize]
+        ^ TABLE[6][((x >> 8) & 0xFF) as usize]
+        ^ TABLE[5][((x >> 16) & 0xFF) as usize]
+        ^ TABLE[4][((x >> 24) & 0xFF) as usize]
+        ^ TABLE[3][((x >> 32) & 0xFF) as usize]
+        ^ TABLE[2][((x >> 40) & 0xFF) as usize]
+        ^ TABLE[1][((x >> 48) & 0xFF) as usize]
+        ^ TABLE[0][((x >> 56) & 0xFF) as usize];
+    }
+    for &byte in rem {
+      let index = usize::from((crc as u8) ^ byte);
+      crc = TABLE[0][index] ^ (crc >> 8);
     }
     self.0 = crc;
   }

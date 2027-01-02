@@ -22,6 +22,9 @@ use crate::{
   rt::{Key, Table, TableRef, Thread, Value},
 };
 
+/// Shared upper bound on string payloads built by `string.format`, `string.gsub`, and `table.concat`.
+pub(super) const MAX_LUA_STRING_BYTES: usize = 8 * 1024 * 1024;
+
 /// Installs the shared read-only standard library into one prototype table.
 ///
 /// `_G`, `KEYS` and `ARGV` are mounted on the per-call environment instead, so

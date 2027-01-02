@@ -6,9 +6,11 @@ use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::CmdArg;
 
 use super::{
-  Batch, Failure, HASH_SUBKEY_TAG, INSTANCE_ID_LEN, InstanceHead, OK, Result, SYNTAX, TAG_HASH,
-  TAG_LIST, TAG_PATHHASH, TAG_SET, TAG_STRING, TAG_ZSET, decode_instance_head,
-  decode_instance_head_ext, instance_subkey_prefix, key,
+  Batch, Failure, HASH_SUBKEY_TAG, HASH_TTL_SUBKEY_TAG, INSTANCE_ID_LEN, InstanceHead, OK, Result,
+  SYNTAX, TAG_HASH, TAG_LIST, TAG_PATHHASH, TAG_SET, TAG_STRING, TAG_ZSET, decode_instance_head,
+  decode_instance_head_ext,
+  expire_index::IndexTarget,
+  instance_subkey_prefix, key,
   list::LIST_SUBKEY_TAG,
   number, pack_tag,
   pathhash::PATHHASH_SUBKEY_TAG,
@@ -16,6 +18,7 @@ use super::{
   set::SET_SUBKEY_TAG,
   split,
   stream::{STREAM_SUBKEY_TAG, StreamHead, TAG_STREAM},
+  stream_group::{STREAM_CONSUMER_TAG, STREAM_CPEL_TAG, STREAM_GROUP_TAG, STREAM_PEL_TAG},
   zset::{ZSET_MEMBER_TAG, ZSET_SCORE_TAG},
 };
 use crate::Access;
@@ -30,8 +33,6 @@ const COPY_PAGE_SIZE: usize = 256;
 type StagedKv = Vec<(Vec<u8>, Vec<u8>)>;
 /// Fixed list header layout: 16-byte instance id plus len, head_chunk, tail_chunk.
 const LIST_HEAD_LEN: usize = INSTANCE_ID_LEN + 24;
-/// Mirrors `hash_ttl::HASH_TTL_SUBKEY_TAG` until `hash_ttl` is wired in `storage/mod.rs`.
-const HASH_TTL_SUBKEY_TAG: u8 = b'E';
 /// Fixed byte width of an encoded hash field millisecond deadline.
 const FIELD_EXPIRY_LEN: usize = 8;
 
@@ -241,6 +242,7 @@ impl<'a, K: KvStore> Batch<'a, K> {
     self
       .clone_value(&src_k, dst_k, (expiry, tag, &body))
       .await?;
+    self.delete_expire_index(&src_k, expiry)?;
     self.delete(src_k)?;
     Ok(if nx {
       Reply::Integer(1)
@@ -267,8 +269,17 @@ impl<'a, K: KvStore> Batch<'a, K> {
     entry: (u64, u8, &[u8]),
   ) -> Result<()> {
     let (expiry, tag, body) = entry;
+    if let Some(prev_raw) = self.txn.get(&dst_k, None).await? {
+      let (prev_expiry, ..) = split(&prev_raw)?;
+      if prev_expiry != 0 && prev_expiry != expiry {
+        self.delete_expire_index(&dst_k, prev_expiry)?;
+      }
+    }
     match tag {
-      TAG_STRING => self.put(dst_k, pack_tag(TAG_STRING, body, expiry)),
+      TAG_STRING => {
+        self.put_expire_index(&dst_k, expiry, IndexTarget::String)?;
+        self.put(dst_k, pack_tag(TAG_STRING, body, expiry))
+      }
       TAG_HASH => self.clone_hash(src_k, dst_k, expiry, body).await,
       TAG_LIST => self.clone_list(src_k, dst_k, expiry, body).await,
       TAG_SET => self.clone_set(src_k, dst_k, expiry, body).await,
@@ -313,6 +324,14 @@ impl<'a, K: KvStore> Batch<'a, K> {
       len,
       has_field_ttl: has_field_ttl && ttl_copied > 0,
     };
+    self.put_expire_index(
+      &dst_k,
+      expiry,
+      IndexTarget::Collection {
+        tag: TAG_HASH,
+        instance: new_inst,
+      },
+    )?;
     self.put_instance_head(dst_k, TAG_HASH, &head)
   }
 
@@ -342,6 +361,14 @@ impl<'a, K: KvStore> Batch<'a, K> {
       return Err(Failure::Storage);
     }
     let new_body = rewrite_list_head(body, new_inst)?;
+    self.put_expire_index(
+      &dst_k,
+      expiry,
+      IndexTarget::Collection {
+        tag: TAG_LIST,
+        instance: new_inst,
+      },
+    )?;
     self.put(dst_k, pack_tag(TAG_LIST, &new_body, expiry))
   }
 
@@ -368,6 +395,14 @@ impl<'a, K: KvStore> Batch<'a, K> {
       len,
       has_field_ttl: false,
     };
+    self.put_expire_index(
+      &dst_k,
+      expiry,
+      IndexTarget::Collection {
+        tag: TAG_SET,
+        instance: new_inst,
+      },
+    )?;
     self.put_instance_head(dst_k, TAG_SET, &head)
   }
 
@@ -402,6 +437,14 @@ impl<'a, K: KvStore> Batch<'a, K> {
       len,
       has_field_ttl: false,
     };
+    self.put_expire_index(
+      &dst_k,
+      expiry,
+      IndexTarget::Collection {
+        tag: TAG_ZSET,
+        instance: new_inst,
+      },
+    )?;
     self.put_instance_head(dst_k, TAG_ZSET, &head)
   }
 
@@ -429,6 +472,14 @@ impl<'a, K: KvStore> Batch<'a, K> {
       len,
       has_field_ttl: false,
     };
+    self.put_expire_index(
+      &dst_k,
+      expiry,
+      IndexTarget::Collection {
+        tag: TAG_PATHHASH,
+        instance: new_inst,
+      },
+    )?;
     self.put_instance_head(dst_k, TAG_PATHHASH, &head)
   }
 
@@ -450,7 +501,27 @@ impl<'a, K: KvStore> Batch<'a, K> {
     if copied != head.len {
       return Err(Failure::Storage);
     }
+    for tag in [
+      STREAM_GROUP_TAG,
+      STREAM_CONSUMER_TAG,
+      STREAM_PEL_TAG,
+      STREAM_CPEL_TAG,
+    ] {
+      let src_tag = instance_subkey_prefix(src_k, tag, old_inst);
+      let dst_tag = instance_subkey_prefix(&dst_k, tag, new_inst);
+      let _ = self
+        .copy_subkey_domain(&src_tag, &dst_tag, SubkeyCheck::None)
+        .await?;
+    }
     head.instance = new_inst;
+    self.put_expire_index(
+      &dst_k,
+      expiry,
+      IndexTarget::Collection {
+        tag: TAG_STREAM,
+        instance: new_inst,
+      },
+    )?;
     self.put(dst_k, pack_tag(TAG_STREAM, &head.encode(), expiry))
   }
 

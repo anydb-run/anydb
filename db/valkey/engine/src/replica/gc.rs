@@ -3,7 +3,8 @@
 use anydb_base::{OrgId, now_ms};
 use anydb_ddl::valkey_gen_range;
 use anydb_spi_kv::{
-  KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem, WriteOp,
+  KeyRange, KvBatch, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, ScanStatus, WriteCond,
+  WriteItem, WriteOp,
 };
 use anydb_valkey_repl::{Error, Result};
 
@@ -449,18 +450,29 @@ async fn reclaim_locked<K: KvStore>(
   let max_batches = cfg.max_batches;
   let mut batch_count = 0_usize;
   let mut total_deleted = 0_u64;
+  let mut batch = KvBatch::new();
   while batch_count < max_batches {
     let range = KeyRange::forward(progress.cursor.clone(), end.clone(), batch_keys);
-    let pair_li = txn.scan(&range, None).await.map_err(storage)?;
-    if pair_li.is_empty() {
+    let status = txn
+      .scan_into(&range, &mut batch, None)
+      .await
+      .map_err(storage)?;
+    if batch.is_empty() {
+      if matches!(status, ScanStatus::More(_)) {
+        return Err(Error::Corrupt);
+      }
       progress.cursor = end.clone();
       progress.done = true;
       persist_progress(store, org, generation, &progress).await?;
       break;
     }
-    let last = pair_li.last().ok_or(Error::Corrupt)?;
-    let short = pair_li.len() < batch_keys;
-    let mut boundary = after_key(&last.key);
+    let last_key = batch
+      .iter()
+      .last()
+      .map(|(raw_key, _)| raw_key)
+      .ok_or(Error::Corrupt)?;
+    let exhausted = matches!(status, ScanStatus::Exhausted);
+    let mut boundary = after_key(last_key);
     if boundary > end {
       boundary = end.clone();
     }
@@ -468,7 +480,7 @@ async fn reclaim_locked<K: KvStore>(
     progress.deleted = progress.deleted.saturating_add(removed);
     total_deleted = total_deleted.saturating_add(removed);
     batch_count += 1;
-    if boundary >= end || short {
+    if boundary >= end || exhausted {
       progress.cursor = end.clone();
       progress.done = true;
     } else {
@@ -500,34 +512,37 @@ async fn scan_lifecycle<T: KvTxn>(txn: &T, org: OrgId) -> Result<Vec<u64>> {
   let begin = control_key(org, b'l');
   let end = control_key(org, b'm');
   let mut cursor = begin.clone();
+  let mut batch = KvBatch::new();
   let mut out = Vec::new();
   loop {
     let range = KeyRange::forward(cursor.clone(), end.clone(), RECLAIM_SCAN_PAGE);
-    let pair_li = txn.scan(&range, None).await.map_err(storage)?;
-    let Some(last) = pair_li.last() else {
-      break;
-    };
-    let full = pair_li.len() == RECLAIM_SCAN_PAGE;
-    let last_key = last.key.clone();
-    for pair in pair_li {
-      let Some(raw) = pair.key.strip_prefix(begin.as_slice()) else {
-        continue;
-      };
-      let Ok(word) = <[u8; 8]>::try_from(raw) else {
-        continue;
-      };
+    let status = txn
+      .scan_into(&range, &mut batch, None)
+      .await
+      .map_err(storage)?;
+    let mut last_key = None;
+    for (raw_key, val) in batch.iter() {
+      let raw = raw_key
+        .strip_prefix(begin.as_slice())
+        .ok_or(Error::Corrupt)?;
+      let word: [u8; 8] = raw.try_into().map_err(|_| Error::Corrupt)?;
       let generation = u64::from_be_bytes(word);
-      if matches!(generation, 0 | u64::MAX) || decode_lifecycle(&pair.val).is_err() {
-        continue;
+      if matches!(generation, 0 | u64::MAX) {
+        return Err(Error::Corrupt);
       }
+      let _ = decode_lifecycle(val)?;
       out.push(generation);
+      last_key = Some(raw_key);
     }
-    if !full {
-      break;
-    }
-    cursor = after_key(&last_key);
-    if cursor >= end {
-      break;
+    match status {
+      ScanStatus::Exhausted => break,
+      ScanStatus::More(_) => {
+        let last = last_key.ok_or(Error::Corrupt)?;
+        cursor = after_key(last);
+        if cursor >= end {
+          break;
+        }
+      }
     }
   }
   Ok(out)

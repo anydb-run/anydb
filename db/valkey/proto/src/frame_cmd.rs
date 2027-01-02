@@ -9,6 +9,37 @@ use crate::{
 };
 
 const INLINE_STACK_SPANS: usize = 8;
+const UNAUTH_MAX_AGGREGATE: usize = 10;
+const UNAUTH_MAX_BULK: usize = 16 * 1024;
+
+/// Aggregate and bulk size bounds enforced during command frame parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CmdLimit {
+  /// Maximum argument count in one RESP command array.
+  pub max_agg: usize,
+  /// Maximum bulk payload length in bytes.
+  pub max_bulk: usize,
+}
+
+impl CmdLimit {
+  /// Standard authenticated connection command bounds.
+  pub const DEFAULT: Self = Self {
+    max_agg: MAX_AGGREGATE_LEN,
+    max_bulk: MAX_BULK_LEN,
+  };
+  /// Tight unauthenticated connection bounds matching Valkey (`networking.c:4176,4263`).
+  pub const UNAUTH: Self = Self {
+    max_agg: UNAUTH_MAX_AGGREGATE,
+    max_bulk: UNAUTH_MAX_BULK,
+  };
+}
+
+impl Default for CmdLimit {
+  #[inline]
+  fn default() -> Self {
+    Self::DEFAULT
+  }
+}
 
 /// Persistent incremental parse state for one in-flight RESP multibulk command.
 ///
@@ -98,28 +129,22 @@ fn collect_remaining_spans(
     let Some(&tag) = rest.get(pos) else {
       break;
     };
+    if tag != b'$' {
+      break;
+    }
     let Some(rel_end) = rest.get(pos + 1..).and_then(find_crlf) else {
       break;
     };
-    if tag == b'+' {
-      let arg_start = pos + 1;
-      let arg_end = arg_start + rel_end;
-      spans.push((arg_start, arg_end));
-      pos = arg_end + CRLF.len();
-    } else if tag == b'$' {
-      let line = &rest[pos + 1..pos + 1 + rel_end];
-      let Ok(Some(len)) = parse_len_bytes(line, MAX_BULK_LEN) else {
-        break;
-      };
-      let arg_start = pos + 1 + rel_end + CRLF.len();
-      let Some(arg_end) = arg_start.checked_add(len) else {
-        break;
-      };
-      spans.push((arg_start, arg_end));
-      pos = arg_end + CRLF.len();
-    } else {
+    let line = &rest[pos + 1..pos + 1 + rel_end];
+    let Ok(Some(len)) = parse_len_bytes(line, MAX_BULK_LEN) else {
       break;
-    }
+    };
+    let arg_start = pos + 1 + rel_end + CRLF.len();
+    let Some(arg_end) = arg_start.checked_add(len) else {
+      break;
+    };
+    spans.push((arg_start, arg_end));
+    pos = arg_end + CRLF.len();
   }
 }
 
@@ -167,6 +192,7 @@ pub(crate) fn parse_resp_cmd<'a>(
   rest: &'a [u8],
   cursor: &mut RespCmdCursor,
   out: &mut CmdArgLi<'a>,
+  limit: CmdLimit,
 ) -> Result<usize> {
   let resuming = cursor.remaining.is_some();
   let (mut pos, mut remaining, mut bulk_len) = match cursor.remaining {
@@ -192,7 +218,7 @@ pub(crate) fn parse_resp_cmd<'a>(
         }
         return Err(Error::Incomplete);
       };
-      let Some(cnt) = parse_len_bytes(&rest[1..1 + rel_end], MAX_AGGREGATE_LEN)? else {
+      let Some(cnt) = parse_len_bytes(&rest[1..1 + rel_end], limit.max_agg)? else {
         return Err(Error::Command);
       };
       let header_end = 1 + rel_end + CRLF.len();
@@ -297,7 +323,7 @@ pub(crate) fn parse_resp_cmd<'a>(
           );
           return Err(Error::Incomplete);
         };
-        let len_res = parse_len_bytes(&after_tag[..rel_end], MAX_BULK_LEN);
+        let len_res = parse_len_bytes(&after_tag[..rel_end], limit.max_bulk);
         let len = match len_res {
           Ok(Some(len)) => len,
           Ok(None) => {
@@ -314,50 +340,8 @@ pub(crate) fn parse_resp_cmd<'a>(
         pos += 1 + rel_end + CRLF.len();
         bulk_len = Some(len);
       }
-      b'+' => {
-        let after_tag = rest.get(pos + 1..).unwrap_or(&[]);
-        let Some(rel_end) = find_crlf(after_tag) else {
-          let pending = after_tag.len() - usize::from(after_tag.last() == Some(&b'\r'));
-          if pending > INLINE_MAX_BYTES {
-            out.clear();
-            cursor.reset();
-            return Err(Error::Length);
-          }
-          save_incomplete(
-            rest,
-            cursor,
-            out,
-            resuming,
-            &PendingState {
-              pos,
-              remaining,
-              bulk_len: None,
-              stack_spans,
-              stack_cnt,
-            },
-          );
-          return Err(Error::Incomplete);
-        };
-        if rel_end > INLINE_MAX_BYTES {
-          out.clear();
-          cursor.reset();
-          return Err(Error::Length);
-        }
-        let arg_start = pos + 1;
-        let arg_end = arg_start + rel_end;
-        pos = arg_end + CRLF.len();
-        remaining -= 1;
-        if resuming {
-          cursor.spans.push((arg_start, arg_end));
-        } else {
-          out.push(CmdArg::Borrowed(&rest[arg_start..arg_end]));
-          if stack_cnt < stack_spans.len() {
-            stack_spans[stack_cnt] = (arg_start, arg_end);
-            stack_cnt += 1;
-          }
-        }
-      }
-      b'-' | b':' | b'*' | b'%' | b'~' | b'#' | b',' | b'_' | b'(' | b'=' | b'!' | b'|' | b'>' => {
+      b'+' | b'-' | b':' | b'*' | b'%' | b'~' | b'#' | b',' | b'_' | b'(' | b'=' | b'!' | b'|'
+      | b'>' => {
         out.clear();
         cursor.reset();
         return Err(Error::Command);
@@ -373,7 +357,12 @@ pub(crate) fn parse_resp_cmd<'a>(
   if resuming {
     out.prepare_slots(cursor.spans.len());
     for &(start, end) in &cursor.spans {
-      out.push(CmdArg::Borrowed(&rest[start..end]));
+      let Some(slice) = rest.get(start..end) else {
+        out.clear();
+        cursor.reset();
+        return Err(Error::Length);
+      };
+      out.push(CmdArg::Borrowed(slice));
     }
   }
   cursor.reset();

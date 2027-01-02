@@ -51,8 +51,6 @@ fn group_info_map(name: Vec<u8>, meta: &GroupMeta, head: &StreamMeta) -> Result<
 
 impl<'a, K: KvStore> Batch<'a, K> {
   /// Returns the `XINFO GROUPS` reply array for a loaded stream instance.
-  ///
-  /// Reusable from `storage/stream/mod.rs` when wiring `XINFO STREAM`.
   pub(super) async fn xinfo_groups_reply(&self, k: &[u8], head: &StreamMeta) -> Result<Reply> {
     let groups = self.sg_scan_groups(k, head.instance).await?;
     let mut out = Vec::with_capacity(groups.len());
@@ -60,6 +58,34 @@ impl<'a, K: KvStore> Batch<'a, K> {
       out.push(group_info_map(group.name, &group.meta, head)?);
     }
     Ok(Reply::Array(out))
+  }
+
+  /// Counts consumer groups attached to one stream instance.
+  pub(in crate::storage) async fn stream_groups_count(
+    &self,
+    k: &[u8],
+    instance: u128,
+  ) -> Result<usize> {
+    Ok(self.sg_scan_groups(k, instance).await?.len())
+  }
+
+  /// Returns `XINFO GROUPS` items using a stream header's instance and `entries_added`.
+  pub(in crate::storage) async fn stream_groups_info(
+    &self,
+    k: &[u8],
+    instance: u128,
+    entries_added: u64,
+  ) -> Result<Reply> {
+    let head = StreamMeta {
+      expiry: 0,
+      instance,
+      len: 0,
+      last_id: StreamId::default(),
+      first_id: StreamId::default(),
+      max_deleted_id: StreamId::default(),
+      entries_added,
+    };
+    self.xinfo_groups_reply(k, &head).await
   }
 
   pub(super) async fn xinfo_groups(&self, access: &Access, args: &[CmdArg<'_>]) -> Result<Reply> {

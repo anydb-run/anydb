@@ -24,7 +24,7 @@ pub use anydb_valkey_proto::{self as proto, RespVersion};
 use hio_buf::LocalBufMut;
 pub use meter::{METERING_ENABLED, Meter};
 use reply_len::fits_output_limit;
-use session_exec::{ExecIo, decode};
+use session_exec::{ExecIo, decode_limited};
 pub use session_exec::{PipelineCursors, PipelineState};
 pub use storage::{
   ScanCursors, blocking,

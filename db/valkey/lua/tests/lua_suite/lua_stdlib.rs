@@ -320,3 +320,81 @@ fn struct_unpack_keeps_unsigned_eight_byte_values_unsigned() {
     1.0
   );
 }
+
+#[test]
+fn table_sort_handles_non_total_comparators_and_nan_without_panic() {
+  assert_eq!(
+    number(
+      "local t = {} for i = 1, 32 do t[i] = i end \
+       local ok = pcall(function() table.sort(t, function() return true end) end) \
+       return ok and #t or 0"
+    ),
+    32.0
+  );
+  assert_eq!(
+    number(
+      "local t = {} for i = 1, 64 do t[i] = (i % 7 == 0) and (0 / 0) or (64 - i) end \
+       local ok = pcall(table.sort, t) \
+       return ok and #t or 0"
+    ),
+    64.0
+  );
+  assert_eq!(
+    number(
+      "local t = {} for i = 1, 32 do t[i] = i end \
+       local n = 0 \
+       local ok = pcall(function() \
+         table.sort(t, function(a, b) n = n + 1 if n == 10 then error('stop') end return a < b end) \
+       end) \
+       return ok and 1 or 0"
+    ),
+    0.0
+  );
+}
+
+#[test]
+fn string_format_concat_gsub_enforce_size_limits_and_number_args() {
+  assert_eq!(
+    number("return pcall(string.format, '%9999999999999999999999s', '') and 1 or 0"),
+    0.0
+  );
+  assert_eq!(
+    number("return pcall(string.format, '%.9999999999999999999999s', '') and 1 or 0"),
+    0.0
+  );
+  assert_eq!(
+    number("return pcall(string.format, '%10000000s', 'x') and 1 or 0"),
+    0.0
+  );
+  assert_eq!(
+    number(
+      "local chunk = string.rep('a', 1048576) \
+       local t = {} for i = 1, 16 do t[i] = chunk end \
+       return pcall(table.concat, t) and 1 or 0"
+    ),
+    0.0
+  );
+  assert_eq!(
+    number(
+      "local chunk = string.rep('b', 1048576) \
+       local src = string.rep('a', 16) \
+       return pcall(string.gsub, src, 'a', chunk) and 1 or 0"
+    ),
+    0.0
+  );
+  for call in [
+    "string.format('%d', 'abc')",
+    "string.format('%x', nil)",
+    "string.format('%u', 'nope')",
+    "string.format('%c', 'bad')",
+    "string.format('%d', 1e30)",
+  ] {
+    assert_eq!(
+      number(&format!(
+        "return pcall(function() return {call} end) and 1 or 0"
+      )),
+      0.0,
+      "expected error for {call}"
+    );
+  }
+}

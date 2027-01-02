@@ -3,7 +3,8 @@
 //! The encoder writes the `valkey-ver` AUX field of a Valkey 9 stream and keeps
 //! the Redis-compatible v10/v11 dialects byte-compatible with their peers.
 
-use core::mem::take;
+use core::{mem::take, str::from_utf8};
+use std::collections::BTreeSet;
 
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
@@ -14,8 +15,9 @@ use crate::{
   error::{Error, Result},
   rdb::{
     crc64::Crc64,
+    lzf,
     model::{
-      HashField, SnapshotEntry, SnapshotValue, StreamConsumer, StreamGroup, StreamId,
+      HashField, PathHashPath, SnapshotEntry, SnapshotValue, StreamConsumer, StreamGroup, StreamId,
       StreamPending, StreamRecord,
     },
   },
@@ -37,6 +39,8 @@ pub const RDB_OPCODE_EOF: u8 = 255;
 pub const RDB_OPCODE_IDLE: u8 = 248;
 /// LFU frequency opcode.
 pub const RDB_OPCODE_FREQ: u8 = 249;
+/// Module auxiliary data opcode.
+pub const RDB_OPCODE_MODULE_AUX: u8 = 247;
 /// Function library opcode.
 pub const RDB_OPCODE_FUNCTION2: u8 = 245;
 /// Foreign per-slot size annotation opcode.
@@ -70,12 +74,18 @@ pub const RDB_TYPE_SET_LISTPACK: u8 = 20;
 pub const RDB_TYPE_STREAM_LISTPACKS_3: u8 = 21;
 /// Hash with per-field deadlines, introduced with Valkey RDB 80.
 pub const RDB_TYPE_HASH_2: u8 = 22;
+/// Path hash introduced with Valkey RDB 81 (9.2).
+pub const RDB_TYPE_PATH_HASH: u8 = 23;
 /// Module object carrying explicit module metadata and opcodes.
 pub(super) const RDB_TYPE_MODULE_2: u8 = 7;
+/// Module opcode carrying an unsigned integer.
+pub(super) const RDB_MODULE_OPCODE_UINT: u8 = 2;
 /// Module opcode carrying one string payload.
 pub(super) const RDB_MODULE_OPCODE_STRING: u8 = 5;
 /// Module opcode terminating module data.
 pub(super) const RDB_MODULE_OPCODE_EOF: u8 = 0;
+
+const MAX_SELECT_DB: u64 = u32::MAX as u64;
 
 /// Magic header width.
 pub const RDB_MAGIC_LEN: usize = 9;
@@ -186,6 +196,13 @@ impl RdbVersion {
     matches!(self, Self::V80 | Self::V81)
   }
 
+  /// Whether `RDB_TYPE_PATH_HASH` (Valkey 9.2) is supported.
+  #[inline]
+  #[must_use]
+  pub const fn supports_path_hash(self) -> bool {
+    self.number() >= 81
+  }
+
   /// Whether the dialect uses the `VALKEY` magic prefix.
   #[inline]
   #[must_use]
@@ -286,16 +303,24 @@ impl RdbWriter {
   }
 
   /// Selects the database of the following keys.
-  fn select_db(&mut self, db_id: u64) {
+  fn select_db(&mut self, db_id: u64) -> Result<()> {
+    if db_id > MAX_SELECT_DB {
+      return Err(Error::Rdb("database id out of range"));
+    }
     self.emit(&[RDB_OPCODE_SELECTDB]);
     self.encoded_len(db_id);
+    Ok(())
   }
 
   /// Writes the key and expiry counts of the selected database.
-  fn resize_db(&mut self, db_size: u64, expires_size: u64) {
+  fn resize_db(&mut self, db_size: u64, expires_size: u64) -> Result<()> {
+    if expires_size > db_size {
+      return Err(Error::Rdb("expires_size exceeds db_size"));
+    }
     self.emit(&[RDB_OPCODE_RESIZEDB]);
     self.encoded_len(db_size);
     self.encoded_len(expires_size);
+    Ok(())
   }
 
   /// Writes one absolute millisecond deadline.
@@ -308,11 +333,16 @@ impl RdbWriter {
   ///
   /// # Errors
   ///
-  /// Rejects a record after [`Self::finish`] and a hash with per-field
-  /// deadlines in a dialect that cannot represent them.
+  /// Rejects a record after [`Self::finish`], an out-of-range expiry, and
+  /// values or dialects that cannot be represented losslessly.
   pub fn entry(&mut self, entry: &SnapshotEntry) -> Result<()> {
     if self.finished {
       return Err(Error::Rdb("writer already finished"));
+    }
+    if let Some(expire_at_ms) = entry.expire_at_ms
+      && (expire_at_ms == 0 || expire_at_ms > i64::MAX as u64)
+    {
+      return Err(Error::Rdb("key deadline is out of range"));
     }
     // The object type is resolved before any byte is written, so a record the
     // dialect cannot represent never leaves a dangling expiry opcode behind.
@@ -370,28 +400,79 @@ impl RdbWriter {
   /// The body is validated before any byte is written, so a rejected value
   /// never leaves a dangling type byte behind.
   fn value_type(&self, value: &SnapshotValue) -> Result<u8> {
-    if let SnapshotValue::Hash(field_li) = value {
-      for field in field_li {
-        if let Some(expire_at_ms) = field.expire_at_ms
-          && expire_at_ms > i64::MAX as u64
-        {
-          return Err(Error::Rdb("hash field deadline is out of range"));
+    match value {
+      SnapshotValue::Hash(field_li) => {
+        let mut seen = BTreeSet::new();
+        for field in field_li {
+          if !seen.insert(field.field.as_slice()) {
+            return Err(Error::Rdb("duplicate hash field"));
+          }
+          if let Some(expire_at_ms) = field.expire_at_ms
+            && (expire_at_ms == 0 || expire_at_ms > i64::MAX as u64)
+          {
+            return Err(Error::Rdb("hash field deadline is out of range"));
+          }
         }
+        self.hash_type(field_li)
       }
+      SnapshotValue::Set(member_li) => {
+        let mut seen = BTreeSet::new();
+        for member in member_li {
+          if !seen.insert(member.as_slice()) {
+            return Err(Error::Rdb("duplicate set member"));
+          }
+        }
+        Ok(RDB_TYPE_SET)
+      }
+      SnapshotValue::ZSet(item_li) => {
+        let mut seen = BTreeSet::new();
+        for item in item_li {
+          if item.score.is_nan() {
+            return Err(Error::Rdb("sorted-set score is NaN"));
+          }
+          if !seen.insert(item.member.as_slice()) {
+            return Err(Error::Rdb("duplicate sorted-set member"));
+          }
+        }
+        Ok(RDB_TYPE_ZSET_2)
+      }
+      SnapshotValue::Stream(record) => {
+        if self.version.number() < 11
+          && record
+            .group_li
+            .iter()
+            .any(|g| g.consumer_li.iter().any(|c| c.active_time_ms != 0))
+        {
+          return Err(Error::Rdb(
+            "this RDB dialect cannot store consumer active time",
+          ));
+        }
+        Ok(self.version.stream_type())
+      }
+      SnapshotValue::PathHash(path_li) => {
+        if !self.version.supports_path_hash() {
+          return Err(Error::Rdb("this RDB dialect cannot store path hashes"));
+        }
+        if path_li.is_empty() {
+          return Err(Error::Rdb("path hash cannot be empty"));
+        }
+        let mut seen_paths = BTreeSet::new();
+        for entry in path_li {
+          if entry.field_li.is_empty() || !seen_paths.insert(entry.path.as_slice()) {
+            return Err(Error::Rdb("invalid or duplicate path-hash path"));
+          }
+          let mut seen_fields = BTreeSet::new();
+          for (field, _) in &entry.field_li {
+            if !seen_fields.insert(field.as_slice()) {
+              return Err(Error::Rdb("duplicate path-hash field"));
+            }
+          }
+        }
+        Ok(RDB_TYPE_PATH_HASH)
+      }
+      SnapshotValue::String(_) => Ok(RDB_TYPE_STRING),
+      SnapshotValue::List(_) => Ok(RDB_TYPE_LIST),
     }
-    if let SnapshotValue::ZSet(item_li) = value
-      && item_li.iter().any(|item| item.score.is_nan())
-    {
-      return Err(Error::Rdb("sorted-set score is NaN"));
-    }
-    Ok(match value {
-      SnapshotValue::String(_) => RDB_TYPE_STRING,
-      SnapshotValue::Hash(field_li) => self.hash_type(field_li)?,
-      SnapshotValue::Set(_) => RDB_TYPE_SET,
-      SnapshotValue::ZSet(_) => RDB_TYPE_ZSET_2,
-      SnapshotValue::List(_) => RDB_TYPE_LIST,
-      SnapshotValue::Stream(_) => self.version.stream_type(),
-    })
   }
 
   /// Writes the body of one value selected by [`Self::value_type`].
@@ -419,6 +500,7 @@ impl RdbWriter {
         }
       }
       SnapshotValue::Stream(record) => self.stream(record),
+      SnapshotValue::PathHash(path_li) => self.path_hash(path_li),
     }
   }
 
@@ -528,32 +610,57 @@ impl RdbWriter {
     }
   }
 
+  /// Writes one Valkey 9.2 path-hash body.
+  fn path_hash(&mut self, path_li: &[PathHashPath]) {
+    self.encoded_len(path_li.len() as u64);
+    for path in path_li {
+      self.raw_string(&path.path);
+      self.encoded_len(path.field_li.len() as u64);
+      for (field, value) in &path.field_li {
+        self.raw_string(field);
+        self.raw_string(value);
+      }
+    }
+  }
+
   /// Writes one 128-bit stream identifier.
   fn stream_id(&mut self, id: StreamId) {
     self.encoded_len(id.ms);
     self.encoded_len(id.seq);
   }
 
-  /// Writes a raw length-prefixed byte string without integer or LZF coding.
+  /// Writes a string using canonical integer coding or LZF compression when smaller.
   fn raw_string(&mut self, value: &[u8]) {
+    if let Some(int_val) = parse_canonical_i32(value) {
+      if let Ok(v) = i8::try_from(int_val) {
+        self.emit(&[0xC0, v as u8]);
+        return;
+      }
+      if let Ok(v) = i16::try_from(int_val) {
+        let b = v.to_le_bytes();
+        self.emit(&[0xC1, b[0], b[1]]);
+        return;
+      }
+      let b = int_val.to_le_bytes();
+      self.emit(&[0xC2, b[0], b[1], b[2], b[3]]);
+      return;
+    }
+    if let Some(compressed) = lzf::compress(value) {
+      self.emit(&[0xC3]);
+      self.encoded_len(compressed.len() as u64);
+      self.encoded_len(value.len() as u64);
+      self.emit(&compressed);
+      return;
+    }
     self.encoded_len(value.len() as u64);
     self.emit(value);
   }
 
   /// Writes one RDB length using the canonical 6/14/32/64-bit encoding.
   fn encoded_len(&mut self, len: u64) {
-    if len < (1 << 6) {
-      self.emit(&[len as u8]);
-    } else if len < (1 << 14) {
-      let high = ((len >> 8) as u8) | 0x40;
-      self.emit(&[high, len as u8]);
-    } else if len <= u64::from(u32::MAX) {
-      self.emit(&[0x80]);
-      self.emit(&(len as u32).to_be_bytes());
-    } else {
-      self.emit(&[0x81]);
-      self.emit(&len.to_be_bytes());
-    }
+    let mut tmp = [0_u8; 9];
+    let used = encode_len_into(len, &mut tmp);
+    self.emit(&tmp[..used]);
   }
 
   /// Appends one little-endian 64-bit word.
@@ -567,6 +674,42 @@ impl RdbWriter {
     self.buf.extend_from_slice(data);
     self.crc.update(data);
   }
+}
+
+fn parse_canonical_i32(raw: &[u8]) -> Option<i32> {
+  if raw.is_empty() || raw.len() > 11 {
+    return None;
+  }
+  if matches!(raw, [b'+', ..] | [b'0', _, ..] | [b'-', b'0', ..]) {
+    return None;
+  }
+  from_utf8(raw).ok()?.parse::<i32>().ok()
+}
+
+fn encode_len_into(len: u64, dst: &mut [u8; 9]) -> usize {
+  if len < (1 << 6) {
+    dst[0] = len as u8;
+    1
+  } else if len < (1 << 14) {
+    dst[0] = ((len >> 8) as u8) | 0x40;
+    dst[1] = len as u8;
+    2
+  } else if len <= u64::from(u32::MAX) {
+    dst[0] = 0x80;
+    dst[1..5].copy_from_slice(&(len as u32).to_be_bytes());
+    5
+  } else {
+    dst[0] = 0x81;
+    dst[1..9].copy_from_slice(&len.to_be_bytes());
+    9
+  }
+}
+
+/// Appends one canonical 6/14/32/64-bit RDB length prefix to `out`.
+pub fn write_rdb_len(out: &mut Vec<u8>, len: u64) {
+  let mut tmp = [0_u8; 9];
+  let used = encode_len_into(len, &mut tmp);
+  out.extend_from_slice(&tmp[..used]);
 }
 
 /// Encodes a complete snapshot with one database selection.
@@ -586,8 +729,8 @@ pub fn encode_snapshot(
   let mut current_db = None;
   for entry in entry_li {
     if current_db != Some(entry.db_id) {
-      writer.select_db(entry.db_id);
-      writer.resize_db(db_size, expires_size);
+      writer.select_db(entry.db_id)?;
+      writer.resize_db(db_size, expires_size)?;
       current_db = Some(entry.db_id);
     }
     writer.entry(entry)?;

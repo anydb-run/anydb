@@ -11,8 +11,8 @@ use anydb_ddl::{VALKEY_SPACE_IDENTITY, VALKEY_SPACE_ROTATION, ValkeyDbHead};
 use anydb_spi_kv::KvStore;
 use anydb_valkey_lua::ScriptReply as Reply;
 use anydb_valkey_proto::{
-  self as proto, CmdArg, CmdArgLi, Error, RequestCursor, RequestDecoder, RespFrame, RespVersion,
-  put_ok,
+  self as proto, CmdArg, CmdArgLi, CmdLimit, Error, RequestCursor, RequestDecoder, RespFrame,
+  RespVersion, put_ok,
 };
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
@@ -21,11 +21,17 @@ use crate::{
   Failure, METERING_ENABLED, Meter, OUTPUT_WATERMARK, PipelineOutcome, ReplySink, Result,
   ScanCursors, Session,
   cmd::{
-    self, CmdDesc, CmdId, ConnClass, EntryFlags, KeyExtract, ResolveErr, ResolvedCmd, WireRoute,
-    resolve_wire, server::record_command,
+    CmdDesc, CmdId, ConnClass, EntryFlags, KeyExtract, ResolveErr, ResolvedCmd, WireRoute, info,
+    resolve_wire,
+    server::{self, record_command},
   },
   meter, script,
-  storage::{self, Batch, blocking, notify_post_commit},
+  storage::{
+    Batch, blocking, flush,
+    key_scan::KeyScanCmd,
+    notify_post_commit,
+    stream_read::{self, StreamReadCmd, StreamReadExec, StreamWaitOutcome},
+  },
   tracking::{CommitInvalidator, KeyScope, TrackingHandle},
   tx,
 };
@@ -35,7 +41,16 @@ pub(crate) fn decode<'a>(
   cursor: &mut RequestCursor,
   out: &mut CmdArgLi<'a>,
 ) -> proto::Result<bool> {
-  match decoder.next_cmd_into(cursor, out) {
+  decode_limited(decoder, cursor, out, CmdLimit::DEFAULT)
+}
+
+pub(crate) fn decode_limited<'a>(
+  decoder: &mut RequestDecoder<'a>,
+  cursor: &mut RequestCursor,
+  out: &mut CmdArgLi<'a>,
+  limit: CmdLimit,
+) -> proto::Result<bool> {
+  match decoder.next_cmd_into_limited(cursor, out, limit) {
     Ok(done) => Ok(done),
     Err(Error::Incomplete) => Ok(false),
     Err(e) => Err(e),
@@ -534,7 +549,7 @@ impl Session {
         } else {
           0
         };
-        let res = hio::cold_pin(|| cmd::server::run(self, store, id, args, now)).await;
+        let res = hio::cold_pin(|| server::run(self, store, id, args, now)).await;
         *batch_now = None;
         res?
       }
@@ -551,7 +566,7 @@ impl Session {
         } else {
           &args[1..]
         };
-        cmd::info::run(id, sub_args)?
+        info::run(id, sub_args)?
       }
       CmdId::Ping => {
         let frame = match args.first() {
@@ -563,8 +578,7 @@ impl Session {
       }
       CmdId::FlushDb => {
         let res =
-          hio::cold_pin(|| storage::flush::exec_flush_db_session(store, self, args, None, abort))
-            .await;
+          hio::cold_pin(|| flush::exec_flush_db_session(store, self, args, None, abort)).await;
         *batch_now = None;
         let reply = res?;
         if let Some(handle) = tracking {
@@ -577,24 +591,24 @@ impl Session {
       }
       CmdId::Xread | CmdId::XreadGroup => {
         let sr_cmd = if id == CmdId::Xread {
-          storage::stream_read::StreamReadCmd::Xread
+          StreamReadCmd::Xread
         } else {
-          storage::stream_read::StreamReadCmd::XreadGroup
+          StreamReadCmd::XreadGroup
         };
-        let wakeup = storage::stream_read::stream_wakeup();
-        let sr_ctx = storage::stream_read::StreamReadExec {
+        let wakeup = stream_read::stream_wakeup();
+        let sr_ctx = StreamReadExec {
           store,
           wakeup: &wakeup,
           cmd: sr_cmd,
           in_script: false,
         };
         let res = hio::cold_pin(|| {
-          storage::stream_read::exec_stream_read_blocking(&sr_ctx, self, args, abort, refresher)
+          stream_read::exec_stream_read_blocking(&sr_ctx, self, args, abort, refresher)
         })
         .await;
         *batch_now = None;
         match res? {
-          storage::stream_read::StreamWaitOutcome::Reply(reply) => {
+          StreamWaitOutcome::Reply(reply) => {
             if id == CmdId::XreadGroup
               && !matches!(reply, Reply::Null | Reply::NullBulk | Reply::NullArray)
               && let Some(handle) = tracking
@@ -605,7 +619,7 @@ impl Session {
             }
             sink.put_frame(&reply.as_frame(self.version), self.version)?;
           }
-          storage::stream_read::StreamWaitOutcome::Aborted => {
+          StreamWaitOutcome::Aborted => {
             return Err(Failure::Command("ERR connection aborted"));
           }
         }
@@ -613,10 +627,10 @@ impl Session {
       }
       CmdId::DbSize | CmdId::Keys | CmdId::RandomKey | CmdId::Scan => {
         let scan_cmd = match id {
-          CmdId::DbSize => storage::key_scan::KeyScanCmd::DbSize,
-          CmdId::Keys => storage::key_scan::KeyScanCmd::Keys,
-          CmdId::RandomKey => storage::key_scan::KeyScanCmd::RandomKey,
-          _ => storage::key_scan::KeyScanCmd::Scan,
+          CmdId::DbSize => KeyScanCmd::DbSize,
+          CmdId::Keys => KeyScanCmd::Keys,
+          CmdId::RandomKey => KeyScanCmd::RandomKey,
+          _ => KeyScanCmd::Scan,
         };
         let now = resolve_now(batch_now);
         let batch = Batch::begin(store, head, now).await?;
@@ -715,35 +729,30 @@ impl Session {
         }
         reply
       }
-      CmdId::Eval
-      | CmdId::EvalRo
-      | CmdId::EvalSha
-      | CmdId::EvalShaRo
-      | CmdId::Fcall
-      | CmdId::FcallRo => {
-        if !self.access.script {
+      _ => {
+        let is_script = matches!(
+          id,
+          CmdId::Eval
+            | CmdId::EvalRo
+            | CmdId::EvalSha
+            | CmdId::EvalShaRo
+            | CmdId::Fcall
+            | CmdId::FcallRo
+        );
+        if is_script && !self.access.script {
           return Err(Failure::Command("NOPERM script access denied"));
         }
         let now = resolve_now(batch_now);
         let mut batch = Batch::begin(store, head, now).await?;
-        let result =
-          hio::cold_pin(|| meter::cpu_time(script::run(self, &mut batch, id, args, abort), cpu))
-            .await;
-        *batch_now = None;
-        let reply = finish_batch(batch, result, sink, self.version).await?;
-        if let Some(handle) = tracking {
-          let mut inv = handle.begin_commit();
-          record_write_tracking(&mut inv, resolved.desc, args);
-          inv.commit();
-        }
-        notify_post_commit(head, id, args, &reply);
-        return Ok(());
-      }
-      _ => {
-        let now = resolve_now(batch_now);
-        let mut batch = Batch::begin(store, head, now).await?;
-        let result =
-          hio::cold_pin(|| batch.run_cmd(&self.access, resolved.desc, args, abort)).await;
+        let result = if is_script {
+          let out =
+            hio::cold_pin(|| meter::cpu_time(script::run(self, &mut batch, id, args, abort), cpu))
+              .await;
+          *batch_now = None;
+          out
+        } else {
+          hio::cold_pin(|| batch.run_cmd(&self.access, resolved.desc, args, abort)).await
+        };
         let reply = finish_batch(batch, result, sink, self.version).await?;
         if let Some(handle) = tracking {
           let mut inv = handle.begin_commit();

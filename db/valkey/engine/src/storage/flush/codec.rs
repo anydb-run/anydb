@@ -10,8 +10,8 @@
 //!   generations (8-byte BE `u64`, strictly in `(FLUSH_GEN_BASE, u64::MAX)` so
 //!   it never collides with `replica::Receiver::reserve` (`b'g'`) or initial
 //!   primary `resource.get()` generations below `FLUSH_GEN_BASE`).
-//! - `b'r' || resource_be8 || owner_be8`: existing worker-core reader leases
-//!   written by `replica::ReaderBoard`.
+//! - `b'r' || resource_be8 || node_be8 || core_be4`: existing worker-core
+//!   reader leases written by `replica::ReaderBoard`.
 
 use anydb_base::OrgId;
 use anydb_ddl::{

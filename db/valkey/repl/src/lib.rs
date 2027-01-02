@@ -2,6 +2,7 @@
 
 mod error;
 mod inbound;
+mod inbound_parse;
 mod rdb;
 mod replica;
 mod source;

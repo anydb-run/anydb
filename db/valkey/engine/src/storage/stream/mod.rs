@@ -25,7 +25,7 @@ use parse::{
 
 use super::{
   Batch, Failure, OK, Result, SYNTAX, WRONGTYPE, count_reply, expire_index::IndexTarget,
-  instance_subkey_prefix, key, pack_tag, prefix_end, split,
+  instance_subkey_prefix, key, pack_tag, prefix_end, split, stream_group::AckDelPolicy,
 };
 use crate::Access;
 
@@ -46,7 +46,7 @@ pub(super) async fn put_stream_snapshot<K: KvStore>(
   record: &StreamRecord,
   expiry: u64,
 ) -> Result<bool> {
-  if expiry > i64::MAX as u64 || !record.group_li.is_empty() {
+  if expiry > i64::MAX as u64 {
     return Err(Failure::Storage);
   }
   let instance = batch.next_instance_id()?;
@@ -71,6 +71,7 @@ pub(super) async fn put_stream_snapshot<K: KvStore>(
   if count != record.length {
     return Err(Failure::Storage);
   }
+  batch.put_stream_snapshot_groups(&k, instance, &record.group_li)?;
   let head = StreamHead {
     expiry,
     instance,
@@ -411,16 +412,12 @@ impl<'a, K: KvStore> Batch<'a, K> {
 
   async fn xdelex(&mut self, k: Vec<u8>, args: &[CmdArg<'_>]) -> Result<Reply> {
     let parsed = parse_xdelex(args)?;
-    // Consumer groups are not stored yet, so KEEPREF, DELREF, and ACKED share deletion semantics.
-    let _policy: DelPolicy = parsed.policy;
-    let Some(mut head) = self.load_stream_head(&k).await? else {
-      return Ok(Reply::Array(vec![Reply::Integer(-1); parsed.ids.len()]));
+    let policy = match parsed.policy {
+      DelPolicy::KeepRef => AckDelPolicy::KeepRef,
+      DelPolicy::DelRef => AckDelPolicy::DelRef,
+      DelPolicy::Acked => AckDelPolicy::Acked,
     };
-    let base = instance_subkey_prefix(&k, STREAM_SUBKEY_TAG, head.instance);
-    let results = self.delete_ids(&base, &mut head, &parsed.ids).await?;
-    if results.contains(&1) {
-      self.put_stream_head(k, &head)?;
-    }
+    let results = self.xdelex_with_groups(k, policy, &parsed.ids).await?;
     Ok(Reply::Array(
       results.into_iter().map(Reply::Integer).collect(),
     ))
@@ -539,10 +536,14 @@ impl<'a, K: KvStore> Batch<'a, K> {
       } else {
         self.scan_entries(&base, &range, false).await?
       };
+      let groups = self
+        .stream_groups_info(&k, head.instance, head.entries_added)
+        .await?;
       pairs.push((Reply::Bulk(b"entries".to_vec()), Reply::Array(entries)));
-      pairs.push((Reply::Bulk(b"groups".to_vec()), Reply::Array(Vec::new())));
+      pairs.push((Reply::Bulk(b"groups".to_vec()), groups));
     } else {
-      pairs.push((Reply::Bulk(b"groups".to_vec()), Reply::Integer(0)));
+      let group_cnt = self.stream_groups_count(&k, head.instance).await?;
+      pairs.push((Reply::Bulk(b"groups".to_vec()), count_reply(group_cnt)?));
       let first_entry = match self.peek_edge(&base, false).await? {
         Some((id, val)) => decode_entry_reply(id, &val)?,
         None => Reply::Null,

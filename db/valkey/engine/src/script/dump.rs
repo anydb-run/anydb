@@ -11,8 +11,8 @@ use anydb_valkey_lua::{
 };
 use anydb_valkey_proto::CmdArg;
 use anydb_valkey_repl::{
-  Crc64, DEFAULT_RDB_STRING_BYTES, DUMP_CHECKSUM_LEN, DUMP_VERSION, DUMP_VERSION_LEN,
-  RDB_OPCODE_FUNCTION2, RDB_TYPE_STRING, SnapshotValue, decode_dump_value,
+  DEFAULT_RDB_STRING_BYTES, RDB_OPCODE_FUNCTION2, read_rdb_string_exact, seal_dump,
+  verify_dump_trailer, write_rdb_len,
 };
 use hio_sync::AbortToken;
 use ihash::{HashSet, HashSetExt};
@@ -28,9 +28,6 @@ const FUNCTION_DIRECTORY_TAG: u8 = b'F';
 const FUNCTION_DIRECTORY_NAME: &[u8] = b"functions";
 const FUNCTION_DIRECTORY_MAGIC: &[u8; 4] = b"VFD1";
 const FUNCTION_SYNC_RETRY_LIMIT: usize = 4;
-
-/// Byte width of the RDB version and CRC-64 trailer.
-const DUMP_TRAILER_LEN: usize = DUMP_VERSION_LEN + DUMP_CHECKSUM_LEN;
 
 /// Upstream Valkey error for a corrupt, truncated or incompatible dump payload.
 pub(crate) const DUMP_PAYLOAD_ERR: Failure =
@@ -447,13 +444,12 @@ pub(crate) fn encode_function_dump<'a>(
     write_rdb_len(&mut out, src.len() as u64);
     out.extend_from_slice(src);
   }
-  seal_trailer(&mut out);
-  Ok(out)
+  Ok(seal_dump(out))
 }
 
 /// Validates the dump trailer and decodes every `RDB_OPCODE_FUNCTION2` source entry.
 pub(crate) fn decode_function_dump(payload: &[u8]) -> Result<Vec<Vec<u8>>> {
-  let body = verify_trailer(payload)?;
+  let (body, _) = verify_dump_trailer(payload).map_err(|_| DUMP_PAYLOAD_ERR)?;
   let mut at = 0usize;
   let mut src_li = Vec::new();
   while at < body.len() {
@@ -462,7 +458,7 @@ pub(crate) fn decode_function_dump(payload: &[u8]) -> Result<Vec<Vec<u8>>> {
       return Err(DUMP_PAYLOAD_ERR);
     }
     at += 1;
-    let src = read_rdb_string(body, &mut at)?;
+    let src = read_rdb_string_exact(body, &mut at).map_err(|_| DUMP_PAYLOAD_ERR)?;
     src_li.push(src);
   }
   Ok(src_li)
@@ -525,140 +521,4 @@ pub(crate) async fn function_restore<K: KvStore>(
   )
   .await?;
   Ok(Reply::status(b"OK"))
-}
-
-/// Appends the little-endian RDB version and CRC-64 trailer to `buf`.
-fn seal_trailer(buf: &mut Vec<u8>) {
-  buf.extend_from_slice(&DUMP_VERSION.to_le_bytes());
-  let mut crc = Crc64::new();
-  crc.update(buf);
-  buf.extend_from_slice(&crc.digest().to_le_bytes());
-}
-
-/// Verifies payload length, RDB version and CRC-64 checksum before parsing entries.
-fn verify_trailer(payload: &[u8]) -> Result<&[u8]> {
-  if payload.len() < DUMP_TRAILER_LEN {
-    return Err(DUMP_PAYLOAD_ERR);
-  }
-  let body_len = payload.len() - DUMP_TRAILER_LEN;
-  let (body, trailer) = payload.split_at(body_len);
-  let (version_raw, crc_raw) = trailer.split_at(DUMP_VERSION_LEN);
-  let version = u16::from_le_bytes(version_raw.try_into().map_err(|_| DUMP_PAYLOAD_ERR)?);
-  if version == 0 || version > DUMP_VERSION {
-    return Err(DUMP_PAYLOAD_ERR);
-  }
-  let stored = u64::from_le_bytes(crc_raw.try_into().map_err(|_| DUMP_PAYLOAD_ERR)?);
-  let mut crc = Crc64::new();
-  crc.update(&payload[..body_len + DUMP_VERSION_LEN]);
-  if crc.digest() != stored {
-    return Err(DUMP_PAYLOAD_ERR);
-  }
-  Ok(body)
-}
-
-/// Writes one canonical 6/14/32/64-bit RDB length prefix.
-fn write_rdb_len(out: &mut Vec<u8>, len: u64) {
-  if len < (1 << 6) {
-    out.push(len as u8);
-  } else if len < (1 << 14) {
-    let high = ((len >> 8) as u8) | 0x40;
-    out.extend_from_slice(&[high, len as u8]);
-  } else if len <= u64::from(u32::MAX) {
-    out.push(0x80);
-    out.extend_from_slice(&(len as u32).to_be_bytes());
-  } else {
-    out.push(0x81);
-    out.extend_from_slice(&len.to_be_bytes());
-  }
-}
-
-/// Reads one plain 6/14/32/64-bit RDB length prefix.
-fn read_plain_len(raw: &[u8], at: &mut usize) -> Result<u64> {
-  let first = *raw.get(*at).ok_or(DUMP_PAYLOAD_ERR)?;
-  let next = (*at).checked_add(1).ok_or(DUMP_PAYLOAD_ERR)?;
-  match first >> 6 {
-    0 => {
-      *at = next;
-      Ok(u64::from(first & 0x3F))
-    }
-    1 => {
-      let second = *raw.get(next).ok_or(DUMP_PAYLOAD_ERR)?;
-      *at = next.checked_add(1).ok_or(DUMP_PAYLOAD_ERR)?;
-      Ok((u64::from(first & 0x3F) << 8) | u64::from(second))
-    }
-    2 => match first {
-      0x80 => {
-        let end = next.checked_add(4).ok_or(DUMP_PAYLOAD_ERR)?;
-        let bytes = raw.get(next..end).ok_or(DUMP_PAYLOAD_ERR)?;
-        *at = end;
-        Ok(u64::from(u32::from_be_bytes(
-          bytes.try_into().map_err(|_| DUMP_PAYLOAD_ERR)?,
-        )))
-      }
-      0x81 => {
-        let end = next.checked_add(8).ok_or(DUMP_PAYLOAD_ERR)?;
-        let bytes = raw.get(next..end).ok_or(DUMP_PAYLOAD_ERR)?;
-        *at = end;
-        Ok(u64::from_be_bytes(
-          bytes.try_into().map_err(|_| DUMP_PAYLOAD_ERR)?,
-        ))
-      }
-      _ => Err(DUMP_PAYLOAD_ERR),
-    },
-    _ => Err(DUMP_PAYLOAD_ERR),
-  }
-}
-
-/// Reads one RDB string, delegating integer and LZF special encodings to `anydb_valkey_repl`.
-fn read_rdb_string(raw: &[u8], at: &mut usize) -> Result<Vec<u8>> {
-  let prefix_at = *at;
-  let first = *raw.get(prefix_at).ok_or(DUMP_PAYLOAD_ERR)?;
-  if first >> 6 == 3 {
-    let kind = first & 0x3F;
-    let body_at = prefix_at.checked_add(1).ok_or(DUMP_PAYLOAD_ERR)?;
-    let (decoded, end) = decode_special_string(raw, body_at, kind)?;
-    *at = end;
-    return Ok(decoded);
-  }
-  let len = read_plain_len(raw, at)?;
-  if len > DEFAULT_RDB_STRING_BYTES as u64 {
-    return Err(DUMP_PAYLOAD_ERR);
-  }
-  let len = usize::try_from(len).map_err(|_| DUMP_PAYLOAD_ERR)?;
-  let end = (*at).checked_add(len).ok_or(DUMP_PAYLOAD_ERR)?;
-  let bytes = raw.get(*at..end).ok_or(DUMP_PAYLOAD_ERR)?;
-  *at = end;
-  Ok(bytes.to_vec())
-}
-
-/// Measures and decodes one special RDB string (8/16/32-bit int or LZF) via `decode_dump_value`.
-fn decode_special_string(raw: &[u8], start: usize, kind: u8) -> Result<(Vec<u8>, usize)> {
-  let prefix_at = start.checked_sub(1).ok_or(DUMP_PAYLOAD_ERR)?;
-  let span_end = match kind {
-    0 => start.checked_add(1).ok_or(DUMP_PAYLOAD_ERR)?,
-    1 => start.checked_add(2).ok_or(DUMP_PAYLOAD_ERR)?,
-    2 => start.checked_add(4).ok_or(DUMP_PAYLOAD_ERR)?,
-    3 => {
-      let mut cursor = start;
-      let compressed_len = read_plain_len(raw, &mut cursor)?;
-      let plain_len = read_plain_len(raw, &mut cursor)?;
-      if compressed_len > DEFAULT_RDB_STRING_BYTES as u64
-        || plain_len > DEFAULT_RDB_STRING_BYTES as u64
-      {
-        return Err(DUMP_PAYLOAD_ERR);
-      }
-      let compressed_len = usize::try_from(compressed_len).map_err(|_| DUMP_PAYLOAD_ERR)?;
-      cursor.checked_add(compressed_len).ok_or(DUMP_PAYLOAD_ERR)?
-    }
-    _ => return Err(DUMP_PAYLOAD_ERR),
-  };
-  let encoded = raw.get(prefix_at..span_end).ok_or(DUMP_PAYLOAD_ERR)?;
-  let mut frame = Vec::with_capacity(1 + encoded.len() + DUMP_TRAILER_LEN);
-  frame.push(RDB_TYPE_STRING);
-  frame.extend_from_slice(encoded);
-  seal_trailer(&mut frame);
-  match decode_dump_value(&frame) {
-    Ok(SnapshotValue::String(bytes)) => Ok((bytes, span_end)),
-    _ => Err(DUMP_PAYLOAD_ERR),
-  }
 }

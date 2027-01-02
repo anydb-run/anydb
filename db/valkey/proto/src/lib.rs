@@ -30,6 +30,7 @@ pub use frame::{
   CRLF, MAX_AGGREGATE_LEN, MAX_BULK_LEN, MAX_DEPTH, RespArray, RespCmdCursor, RespDecoder,
   RespFrame, RespMap, RespMapEntry, RespVersion, encode, encode_vec,
 };
+pub use frame_cmd::CmdLimit;
 pub use inline::{CmdArg, Request, RequestCursor, RequestDecoder, parse_inline};
 pub use reply::{
   ErrReply, put_array_len, put_attribute_len, put_bignum, put_blob_error, put_bool, put_bulk,

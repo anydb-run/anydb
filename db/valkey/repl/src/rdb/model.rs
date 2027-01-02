@@ -143,6 +143,15 @@ pub struct StreamRecord {
   pub group_li: Vec<StreamGroup>,
 }
 
+/// One path group inside a Valkey 9.2 path-hash container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathHashPath {
+  /// Logical path bytes.
+  pub path: Vec<u8>,
+  /// Ordered `(field, value)` pairs stored under `path`.
+  pub field_li: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
 /// Body of one snapshot key.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SnapshotValue {
@@ -158,6 +167,8 @@ pub enum SnapshotValue {
   List(Vec<Vec<u8>>),
   /// Stream body, boxed because it dwarfs every other variant.
   Stream(Box<StreamRecord>),
+  /// Valkey 9.2 path-hash paths and their field/value pairs.
+  PathHash(Vec<PathHashPath>),
 }
 
 /// One key of a consistent MVCC snapshot.

@@ -1,9 +1,8 @@
 //! `table` library.
 
-use core::cmp::Ordering;
 use std::rc::Rc;
 
-use super::{arg, number_arg, string_value, table_arg};
+use super::{MAX_LUA_STRING_BYTES, arg, number_arg, string_value, table_arg};
 use crate::{
   Error, Result,
   builtin::Native,
@@ -126,6 +125,13 @@ fn concat<H: LuaHost>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<Vec<Valu
   for idx in start..=end {
     ctx.charge()?;
     if idx > start {
+      if out
+        .len()
+        .checked_add(sep.len())
+        .is_none_or(|n| n > MAX_LUA_STRING_BYTES)
+      {
+        return Err(Error::Runtime("table.concat output exceeds size limit"));
+      }
       out.extend_from_slice(&sep);
     }
     let item = table
@@ -134,6 +140,13 @@ fn concat<H: LuaHost>(ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<Vec<Valu
     let raw = item
       .to_bytes()
       .ok_or(Error::Runtime("table.concat expects string values"))?;
+    if out
+      .len()
+      .checked_add(raw.len())
+      .is_none_or(|n| n > MAX_LUA_STRING_BYTES)
+    {
+      return Err(Error::Runtime("table.concat output exceeds size limit"));
+    }
     out.extend_from_slice(&raw);
   }
   Ok(vec![string_value(out)])
@@ -170,6 +183,51 @@ fn less<H: LuaHost>(
   }
 }
 
+fn merge_sort<H: LuaHost>(
+  thread: &mut Thread,
+  ctx: &mut Ctx<'_, H>,
+  comparator: &Option<Value>,
+  item_li: &mut [Value],
+) -> Result<()> {
+  let n = item_li.len();
+  if n <= 1 {
+    return Ok(());
+  }
+  let mut scratch = Vec::with_capacity(n);
+  let mut width = 1_usize;
+  while width < n {
+    let mut left = 0_usize;
+    while left < n {
+      let mid = (left + width).min(n);
+      let right = (mid + width).min(n);
+      if mid < right {
+        scratch.clear();
+        let mut i = left;
+        let mut j = mid;
+        while i < mid && j < right {
+          ctx.charge()?;
+          if less(thread, ctx, comparator, &item_li[j], &item_li[i])? {
+            scratch.push(item_li[j].clone());
+            j += 1;
+          } else {
+            scratch.push(item_li[i].clone());
+            i += 1;
+          }
+        }
+        if i < mid {
+          scratch.extend(item_li[i..mid].iter().cloned());
+        } else if j < right {
+          scratch.extend(item_li[j..right].iter().cloned());
+        }
+        item_li[left..right].clone_from_slice(&scratch);
+      }
+      left = right;
+    }
+    width = width.saturating_mul(2);
+  }
+  Ok(())
+}
+
 fn sort<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>, arg_li: &[Value]) -> Result<()> {
   let table = table_arg(arg_li, 0)?;
   if table.borrow().is_readonly() {
@@ -188,30 +246,7 @@ fn sort<H: LuaHost>(thread: &mut Thread, ctx: &mut Ctx<'_, H>, arg_li: &[Value])
     .get(1)
     .cloned()
     .filter(|raw| !matches!(raw, Value::Nil));
-  let mut failure: Option<Error> = None;
-  item_li.sort_by(|left, right| {
-    if failure.is_some() {
-      return Ordering::Equal;
-    }
-    match less(thread, ctx, &comparator, left, right) {
-      Ok(true) => Ordering::Less,
-      Ok(false) => match less(thread, ctx, &comparator, right, left) {
-        Ok(true) => Ordering::Greater,
-        Ok(false) => Ordering::Equal,
-        Err(err) => {
-          failure = Some(err);
-          Ordering::Equal
-        }
-      },
-      Err(err) => {
-        failure = Some(err);
-        Ordering::Equal
-      }
-    }
-  });
-  if let Some(err) = failure {
-    return Err(err);
-  }
+  merge_sort(thread, ctx, &comparator, &mut item_li)?;
   {
     let mut table = table.borrow_mut();
     for (idx, item) in item_li.into_iter().enumerate() {

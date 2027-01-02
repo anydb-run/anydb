@@ -418,6 +418,9 @@ impl<'a, K: KvStore> Batch<'a, K> {
       SnapshotValue::Set(member_li) => set::put_set_snapshot(self, k, member_li, expiry).await,
       SnapshotValue::ZSet(item_li) => zset::put_zset_snapshot(self, k, item_li, expiry).await,
       SnapshotValue::Stream(record) => stream::put_stream_snapshot(self, k, record, expiry).await,
+      SnapshotValue::PathHash(path_li) => {
+        pathhash::put_pathhash_snapshot(self, k, path_li, expiry).await
+      }
     }
   }
   async fn load_key(&self, k: &[u8], tag: u8) -> Result<Option<(u64, Vec<u8>)>> {

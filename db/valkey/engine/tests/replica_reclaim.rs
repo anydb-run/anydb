@@ -9,8 +9,8 @@ use anydb_valkey_engine::{
   replica::{
     Checkpoint, GenerationState, GenerationTracker, READER_LEASE_TTL_MS, ReaderBoard, ReaderLease,
     Receiver, ReclaimBlock, ReclaimCfg, list_generation_info, load_generation, load_reader_lease,
-    load_reclaim_progress, reader_key, reclaim_generation, reclaim_generations, release_lease,
-    save_reader_lease, try_acquire_lease,
+    load_reclaim_progress, reader_key, reader_owner, reclaim_generation, reclaim_generations,
+    release_lease, save_reader_lease, try_acquire_lease,
   },
 };
 use anydb_valkey_lua::ScriptStore;
@@ -712,7 +712,7 @@ fn corrupted_reader_lease_fails_closed_and_blocks_reclaim() -> TestResult {
     let mut current = Receiver::open_for(&store, org, 1, "a:6379").await?;
     current.apply(full(pos, b"cur"), 14).await?;
     let visible = current.checkpoint().ok_or("current snapshot")?;
-    let key = reader_key(org, 1, 77);
+    let key = reader_key(org, 1, reader_owner(77, 0));
     raw_put(&store, key.clone(), vec![0_u8; 7]).await?;
     assert_eq!(
       store.get(&key, None, None).await?.map(|raw| raw.len()),

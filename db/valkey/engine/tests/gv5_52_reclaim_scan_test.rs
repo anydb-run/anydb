@@ -12,7 +12,7 @@ use anydb_spi_kv::{
 use anydb_spi_type::{DeadlineMs, Epoch, HlcTs};
 use anydb_valkey_engine::replica::{
   GenerationState, GenerationTracker, READER_LEASE_TTL_MS, ReaderBoard, ReaderLease, Receiver,
-  ReclaimBlock, ReclaimCfg, reader_key, reclaim_generation, save_reader_lease,
+  ReclaimBlock, ReclaimCfg, reader_key, reader_owner, reclaim_generation, save_reader_lease,
 };
 use anydb_valkey_repl::{ReplPos, ReplicaAction, ReplicaApply, SnapshotEntry, SnapshotValue};
 use hio::MockRuntime;
@@ -63,13 +63,19 @@ impl KvTxn for CountingScanTxn {
     Ok(pairs)
   }
 
-  fn scan_into(
+  async fn scan_into(
     &self,
     range: &KeyRange,
     out: &mut KvBatch,
     deadline: Option<DeadlineMs>,
-  ) -> impl Future<Output = KvResult<ScanStatus>> {
-    self.inner.scan_into(range, out, deadline)
+  ) -> KvResult<ScanStatus> {
+    let status = self.inner.scan_into(range, out, deadline).await?;
+    if range.start.starts_with(&self.reader_prefix) {
+      self
+        .scanned_keys
+        .set(self.scanned_keys.get().saturating_add(out.len()));
+    }
+    Ok(status)
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -236,7 +242,7 @@ fn gv5_52_reclaim_generation_scans_only_target_resource_leases() -> TestResult {
         &mem,
         org,
         2,
-        owner,
+        reader_owner(owner, 0),
         &ReaderLease {
           expire_ms: now_ms() + READER_LEASE_TTL_MS,
           generation_li: vec![retired_gen],
@@ -246,8 +252,8 @@ fn gv5_52_reclaim_generation_scans_only_target_resource_leases() -> TestResult {
     }
     let board = ReaderBoard::new(1, 0);
     let pin = board.pin(&mem, org, 1, retired_gen, now_ms()).await?;
-    let probe_key = reader_key(org, 0, 0);
-    let reader_prefix = probe_key[..probe_key.len() - 16].to_vec();
+    let probe_key = reader_key(org, 0, reader_owner(0, 0));
+    let reader_prefix = probe_key[..probe_key.len() - 20].to_vec();
 
     let scanned = Rc::new(Cell::new(0));
     let counting = CountingScanKv {

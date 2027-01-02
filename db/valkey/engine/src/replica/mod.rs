@@ -34,8 +34,8 @@ pub use lease::{
 };
 mod reader;
 pub use reader::{
-  READER_LEASE_TTL_MS, ReaderBoard, ReaderLease, ReaderLeaseInfo, ReaderPin, list_reader_leases,
-  load_reader_lease, reader_key, reader_owner, save_reader_lease,
+  READER_LEASE_TTL_MS, ReaderBoard, ReaderLease, ReaderLeaseInfo, ReaderOwner, ReaderPin,
+  list_reader_leases, load_reader_lease, reader_key, reader_owner, save_reader_lease,
 };
 
 /// Published position includes SELECT state. A resume must use the same source.

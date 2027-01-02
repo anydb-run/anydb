@@ -16,8 +16,8 @@ use codec::{
 use itoa::Buffer;
 
 use super::{
-  Batch, Failure, InstanceHead, OK, Result, SYNTAX, count_reply, instance_subkey_prefix, key,
-  prefix_end,
+  Batch, Failure, InstanceHead, OK, Result, SYNTAX, count_reply, expire_index::IndexTarget,
+  instance_subkey_prefix, key, prefix_end,
 };
 
 /// Main-key type tag separating path hashes from flat hashes and other types.
@@ -686,6 +686,46 @@ impl<'a, K: KvStore> Batch<'a, K> {
     }
     Ok(Reply::Array(out))
   }
+}
+
+pub(super) async fn put_pathhash_snapshot<K: KvStore>(
+  batch: &mut Batch<'_, K>,
+  k: Vec<u8>,
+  path_li: &[anydb_valkey_repl::PathHashPath],
+  expiry: u64,
+) -> Result<bool> {
+  if path_li.is_empty() || path_li.iter().all(|entry| entry.field_li.is_empty()) {
+    return Ok(false);
+  }
+  let instance = batch.next_instance_id()?;
+  let base = instance_subkey_prefix(&k, PATHHASH_SUBKEY_TAG, instance);
+  let mut unique_paths = BTreeSet::new();
+  for entry in path_li {
+    if entry.field_li.is_empty() {
+      continue;
+    }
+    unique_paths.insert(entry.path.as_slice());
+    for (field, value) in &entry.field_li {
+      batch.put(field_subkey(&base, &entry.path, field), value.clone())?;
+    }
+  }
+  let len = u64::try_from(unique_paths.len()).map_err(|_| Failure::Storage)?;
+  let head = InstanceHead {
+    expiry,
+    instance,
+    len,
+    has_field_ttl: false,
+  };
+  batch.put_expire_index(
+    &k,
+    expiry,
+    IndexTarget::Collection {
+      tag: TAG_PATHHASH,
+      instance,
+    },
+  )?;
+  batch.put_instance_head(k, TAG_PATHHASH, &head)?;
+  Ok(true)
 }
 
 fn empty_scan_reply() -> Reply {
