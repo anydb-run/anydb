@@ -541,11 +541,11 @@ mod tenant_uds {
           false,
         ),
       };
-    let write_res = write_response_frame(&mut stream, &resp).await;
     if should_mark_ready {
       gate.mark_ready();
     }
     drop(init_guard);
+    let write_res = write_response_frame(&mut stream, &resp).await;
     if write_res.is_ok() {
       let _ = stream.shutdown(IoShutdown::Both).await;
     }

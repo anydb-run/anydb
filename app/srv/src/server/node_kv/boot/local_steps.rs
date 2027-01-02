@@ -17,9 +17,7 @@ use anydb_kv_txn::CommitUsageMeter;
 use anydb_spi_type::EngineId;
 #[cfg(not(feature = "quic-mtls"))]
 use anydb_spi_type::NetClass;
-use anydb_spi_type::{
-  Epoch, MAX_NODE_ENDPOINTS, NodeEndpoint, NodeEndpointSet, NodeId, PlaneMask, ShardId,
-};
+use anydb_spi_type::{MAX_NODE_ENDPOINTS, NodeEndpoint, NodeEndpointSet, NodeId, PlaneMask};
 #[cfg(all(
   feature = "role-compact",
   any(feature = "role-sql", feature = "role-s3")
@@ -68,9 +66,9 @@ use super::{
       node::resolve_net_class,
       node_kv_dispatch::{
         KvRpcMultipathSpec, LeaseRenewArgs, NodeCoreKvDispatch, NodeLeaseAuthority, NodeShardMgr,
-        RpcWitnessLeaseAuthority, StartupLease, acquire_startup, build_roster_members,
-        install_shard_coverage_roster, revoke_grants_on_shutdown, spawn_core_kv_mailbox_loop,
-        spawn_kv_rpc_server_multipath, spawn_lease_renew_loop, spawn_shard_ctrl_router,
+        RpcWitnessLeaseAuthority, StartupLease, acquire_startup, revoke_grants_on_shutdown,
+        spawn_core_kv_mailbox_loop, spawn_kv_rpc_server_multipath, spawn_lease_renew_loop,
+        spawn_shard_ctrl_router,
       },
       node_topo::{ROUTE_ALG_MEMENTO_V1, WireShardGrant},
       obj_adapter::NodeObjStore,
@@ -264,40 +262,6 @@ pub(super) fn launch_local_kv_shards<'a>(
         stop,
       )
       .await?;
-      let startup_snap = match mesh.topo.snapshot().await {
-        Ok((_, snap)) => snap,
-        Err(err) => {
-          if !stop.hit() {
-            let grants = mem::take(&mut grant_li);
-            revoke_grants_on_shutdown(&mgr, mesh, &lease_client, grants).await;
-          }
-          return Err(err);
-        }
-      };
-      let member_li = build_roster_members(*spi_node, &startup_snap);
-      let grant_entries: Vec<(u64, Epoch)> = grant_li
-        .iter()
-        .map(|(&shard_id, grant)| (shard_id, grant.epoch))
-        .collect();
-      for (shard_id, epoch) in grant_entries {
-        if let Err(err) =
-          install_shard_coverage_roster(&mgr, ShardId::new(shard_id), epoch, member_li.clone())
-            .await
-        {
-          log::warn!(
-            "shard {shard_id} core {} startup coverage roster install failed: {err}",
-            *core_idx
-          );
-          if !stop.hit() {
-            let grants = mem::take(&mut grant_li);
-            revoke_grants_on_shutdown(&mgr, mesh, &lease_client, grants).await;
-          }
-          return Err(Error::Server(format!(
-            "shard {shard_id} core {} startup coverage roster install failed: {err}",
-            *core_idx
-          )));
-        }
-      }
       let commit_wake = mesh.commit_wake_for_core(*core_idx);
       let dispatch = mesh.dispatch_for_core(*core_idx, *spi_node, Rc::clone(&mgr))?;
       let commit_meter = Rc::new(CommitUsageMeter::new());

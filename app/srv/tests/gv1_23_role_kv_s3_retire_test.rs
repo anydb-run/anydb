@@ -3,6 +3,8 @@
 //! - `ServiceEngineHub` and `NodeEngineHub` share the single service chain definition.
 //! - Pure `role-kv` storage nodes recover and retire interrupted S3 buckets independently on shard takeover without `role-s3` or `role-sql`.
 
+#![recursion_limit = "256"]
+
 #[cfg(any(feature = "role-kv", feature = "role-s3"))]
 #[test]
 fn gv1_23_node_and_service_hubs_register_s3_under_kv_or_s3_roles() {

@@ -5,13 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anydb_net::Shutdown;
 use anydb_spi_cluster::{DriverErr, LeaseGrant, LeaseSpi};
-use anydb_spi_type::{NodeId, ShardId};
+use anydb_spi_type::{Epoch, NodeId, ShardId};
 use hio_exec::{Either, select, sleep, timeout};
 
 use super::{
   super::node_kv::{AcquireErr, AcquireLeaseOpts, KvNodeMesh, acquire_lease_bounded},
+  build_roster_members,
   dispatch::NodeShardMgr,
-  shard_owner_core,
+  install_shard_coverage_roster, shard_owner_core,
 };
 use crate::error::{Error, Result};
 
@@ -220,6 +221,45 @@ pub async fn acquire_startup<L: LeaseSpi + Clone>(
       if !startup.grant_li.contains_key(&sid) {
         mesh.remove_shard_owner(sid).await;
       }
+    }
+    let (_, startup_snap) = startup.drive(topo.snapshot()).await??;
+    let member_li = build_roster_members(spi_node, &startup_snap);
+    let grant_entries: Vec<(u64, Epoch)> = startup
+      .grant_li
+      .iter()
+      .map(|(&shard_id, grant)| (shard_id, grant.epoch))
+      .collect();
+    for (shard_id, epoch) in grant_entries {
+      if !startup.grant_li.contains_key(&shard_id) {
+        continue;
+      }
+      if let Err(err) = startup
+        .drive(install_shard_coverage_roster(
+          mgr,
+          ShardId::new(shard_id),
+          epoch,
+          member_li.clone(),
+        ))
+        .await?
+      {
+        if !startup.grant_li.contains_key(&shard_id) {
+          continue;
+        }
+        return Err(Error::Server(format!(
+          "shard {shard_id} core {core_idx} startup coverage roster install failed: {err}"
+        )));
+      }
+    }
+    loop {
+      let now = startup.now()?;
+      let Some(&(due, sid)) = startup.due_li.first() else {
+        break;
+      };
+      if due > now {
+        break;
+      }
+      startup.due_li.pop_first();
+      startup.renew(sid).await?;
     }
     // A slow witness request may have outlived another shard. Never announce a stale grant.
     let now = startup.now()?;
