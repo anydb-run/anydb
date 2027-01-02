@@ -465,7 +465,7 @@ fn gv5_22_malformed_and_replayed_short_packets_do_not_close_or_hijack_peer() {
     let att_rx = Rc::clone(&att_recv);
     let s3 = Rc::clone(&stop);
     let t3 = spawn_local(async move {
-      let mut buf = vec![0_u8; 1024];
+      let buf = vec![0_u8; 1024];
       if !s3.get()
         && let (Ok((n, _)), _) = att_rx.recv_from(buf).await
         && n > 0
@@ -473,7 +473,14 @@ fn gv5_22_malformed_and_replayed_short_packets_do_not_close_or_hijack_peer() {
         attacker_seen_clone.set(true);
       }
     });
-    let malformed = encode_short_raw(&srv_dcid, 9000, false, &[0x08], PlainMode::Crc32c);
+    // Truncated STREAM+LEN frame (type 0x0a, id=0, len=63 > padded payload) -> decode_ref fails.
+    let malformed = encode_short_raw(
+      &srv_dcid,
+      9000,
+      false,
+      &[0x0a, 0x00, 0x3f],
+      PlainMode::Crc32c,
+    );
     let _ = att_recv.send_to(malformed, srv_addr).await;
     sleep(Duration::from_millis(20)).await;
 
@@ -500,7 +507,13 @@ fn gv5_22_malformed_and_replayed_short_packets_do_not_close_or_hijack_peer() {
     // UDP socket using the real client DCID: client must not mark peer_draining=true.
     let cli_addr = client_addr.get().expect("client addr");
     let cli_dcid = client_dcid.borrow().expect("captured client dcid");
-    let bad_drain = encode_short_raw(&cli_dcid, 9001, true, &[0x08], PlainMode::Crc32c);
+    let bad_drain = encode_short_raw(
+      &cli_dcid,
+      9001,
+      true,
+      &[0x0a, 0x00, 0x3f],
+      PlainMode::Crc32c,
+    );
     let _ = att_recv.send_to(bad_drain, cli_addr).await;
     sleep(Duration::from_millis(15)).await;
     assert!(

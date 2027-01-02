@@ -12,7 +12,7 @@
 use core::sync::atomic::fence;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
-use crate::{backoff::Backoff, pad::CachePad};
+use crate::{backoff::Backoff, barrier::park_fence, pad::CachePad};
 
 /// Target loop is asleep or about to sleep.
 const IDLE: u8 = 0;
@@ -388,18 +388,15 @@ impl CoalescedWake {
   /// Returns `true` iff this call claimed the latch and `wake` returned `Ok`.
   #[inline]
   pub fn notify<E>(&self, wake: impl FnOnce() -> Result<(), E>) -> bool {
-    match self.try_wake(wake) {
-      Ok(woke) => woke,
-      Err(_) => false,
-    }
+    matches!(self.try_wake(wake), Ok(true))
   }
 
-  /// Clears the armed flag and executes [`crate::barrier::park_fence`] before
+  /// Clears the armed flag and executes [`park_fence`] before
   /// the consumer rechecks whether its completion queue is empty.
   #[inline]
   pub fn disarm(&self) {
     self.armed.store(false, Ordering::Release);
-    crate::barrier::park_fence();
+    park_fence();
   }
 
   /// Clears the armed flag before a drain pass paired with [`Self::take`].

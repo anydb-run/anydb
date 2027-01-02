@@ -1,5 +1,6 @@
 #[cfg(target_os = "macos")]
 use core::ptr;
+use std::process::abort;
 
 use super::{job::*, *};
 
@@ -164,7 +165,7 @@ pub(super) fn worker_loop(shared: &PoolShared) {
         }
         // A ring slot is only handed out while a completion slot is free, so
         // the completion ring never fills; abort immediately on corruption.
-        Err(_) => std::process::abort(),
+        Err(_) => abort(),
       }
     }
     if shared.shutdown.load(Ordering::SeqCst) {

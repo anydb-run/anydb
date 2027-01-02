@@ -288,7 +288,7 @@ fn decode_slice_layer(
 }
 
 /// Decodes one coding layer asynchronously, offloading large or high-expansion inputs.
-async fn decode_one_async(
+pub(crate) async fn decode_one_async(
   raw: LocalBuf,
   encoding: Encoding,
   cfg: CompressCfg,
@@ -301,7 +301,7 @@ async fn decode_one_async(
       return Err(DecompressErr::Busy);
     };
     drop(raw);
-    let out = handle.await.map_err(|_| DecompressErr::Corrupt)??;
+    let out = handle.await.map_err(|_| DecompressErr::Busy)??;
     return Ok(LocalBuf::from_vec(out));
   }
   let mut decoder: BuiltinDecoder = key.decoder(limit).map_err(map_decode_err)?;
@@ -326,7 +326,7 @@ async fn decode_one_async(
         return Err(DecompressErr::Busy);
       };
       drop(raw);
-      let out = handle.await.map_err(|_| DecompressErr::Corrupt)??;
+      let out = handle.await.map_err(|_| DecompressErr::Busy)??;
       return Ok(LocalBuf::from_vec(out));
     }
   }

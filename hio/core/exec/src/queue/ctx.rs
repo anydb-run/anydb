@@ -1,7 +1,4 @@
 #[cfg(feature = "std")]
-use core::time::Duration;
-
-#[cfg(feature = "std")]
 pub(super) use super::ctx_wall::{set_wall_clock_us_inner, wall_clock_us_inner};
 use super::{sched::fresh_now_ns, spawn::spawn_task_in, *};
 #[cfg(feature = "std")]

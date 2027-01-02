@@ -721,4 +721,20 @@ pub mod test_support {
     };
     compress_body_async(StatusCode::OK, false, header_li, raw, comp).await
   }
+
+  /// Invokes request decompression for one coding layer and returns the HTTP
+  /// status code on failure (`503` on offload failure).
+  pub async fn decompress_layer_for_test(
+    raw: LocalBuf,
+    encoding: Encoding,
+    cfg: CompressCfg,
+    max_body_len: usize,
+  ) -> Result<LocalBuf, u16> {
+    let limit = hio_compress::DecodeLimit::new()
+      .with_max_output_byte(max_body_len)
+      .with_max_layer_cnt(2);
+    crate::compress_req::decode_one_async(raw, encoding, cfg, limit)
+      .await
+      .map_err(|err| err.status().as_u16())
+  }
 }

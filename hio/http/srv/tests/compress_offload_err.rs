@@ -12,12 +12,13 @@ use core::{
 use std::thread::sleep;
 
 use hio_buf::LocalBuf;
-use hio_compress::Encoding;
+use hio_compress::{BuiltinCodec, Encoding, OneShotEncoder};
 use hio_exec::{BlockingCfg, CoreContext};
 use hio_srv::{
   CompressCfg, HeaderLi,
   compress_test_support::{
-    OFFLOAD_MIN_LEN, compress_body_async_for_test, encode_buf_async_for_test,
+    OFFLOAD_MIN_LEN, compress_body_async_for_test, decompress_layer_for_test,
+    encode_buf_async_for_test,
   },
 };
 
@@ -67,4 +68,99 @@ fn offload_error_keeps_original_body_without_truncation() {
     panic!("encode_buf_async must settle after pool shutdown");
   };
   assert!(matches!(enc_res, Err(orig) if orig.as_slice() == raw.as_slice()));
+}
+
+fn encode_zstd(src: &[u8]) -> Vec<u8> {
+  let mut enc = BuiltinCodec::for_encoding(Encoding::Zstd)
+    .expect("zstd codec")
+    .one_shot()
+    .expect("one-shot encoder");
+  let mut out = Vec::new();
+  enc.compress_into(src, &mut out).expect("zstd encode");
+  out
+}
+
+#[test]
+fn request_decompress_offload_error_maps_to_service_unavailable_503() {
+  let cfg = CompressCfg::new();
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // 1. Large compressed payload (>= 16 KiB) triggering immediate offload.
+  let mut noisy = Vec::with_capacity(24 * 1024);
+  let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+  for _ in 0..(24 * 1024) {
+    state = state
+      .wrapping_mul(6_364_136_223_846_793_005)
+      .wrapping_add(1);
+    noisy.push((state >> 24) as u8);
+  }
+  let large_coded = encode_zstd(&noisy);
+  assert!(large_coded.len() >= 16 * 1024);
+
+  // 2. Small compressed payload (< 16 KiB, > 1 KiB probe chunk) expanding >= 64 KiB
+  // before reaching EOF so probe switches into off-core offload.
+  let mut high_exp = vec![0_u8; 96 * 1024];
+  high_exp.extend_from_slice(&noisy[..3 * 1024]);
+  let probe_coded = encode_zstd(&high_exp);
+  assert!(probe_coded.len() > 1024 && probe_coded.len() < 16 * 1024);
+
+  // Synchronous try_spawn_blocking failure (NoExecutor) maps to 503.
+  let mut no_exec_large = pin!(decompress_layer_for_test(
+    LocalBuf::from_vec(large_coded.clone()),
+    Encoding::Zstd,
+    cfg,
+    1024 * 1024,
+  ));
+  assert_eq!(
+    no_exec_large.as_mut().poll(&mut cx),
+    Poll::Ready(Err(503)),
+    "large offload without executor must return 503 Service Unavailable"
+  );
+
+  let mut no_exec_probe = pin!(decompress_layer_for_test(
+    LocalBuf::from_vec(probe_coded.clone()),
+    Encoding::Zstd,
+    cfg,
+    1024 * 1024,
+  ));
+  assert_eq!(
+    no_exec_probe.as_mut().poll(&mut cx),
+    Poll::Ready(Err(503)),
+    "probe offload without executor must return 503 Service Unavailable"
+  );
+
+  // Queued offload task aborted by pool shutdown (`handle.await -> Err(ExecError)`)
+  // must also return 503 Service Unavailable, never 400 Bad Request.
+  let ctx = CoreContext::new();
+  assert!(ctx.set_blocking_cfg(BlockingCfg::new().with_max_thread(NonZeroUsize::MIN)));
+  let mut fut_large = pin!(decompress_layer_for_test(
+    LocalBuf::from_vec(large_coded),
+    Encoding::Zstd,
+    cfg,
+    1024 * 1024,
+  ));
+  let mut fut_probe = pin!(decompress_layer_for_test(
+    LocalBuf::from_vec(probe_coded),
+    Encoding::Zstd,
+    cfg,
+    1024 * 1024,
+  ));
+  {
+    let _guard = ctx.enter();
+    let _busy = ctx.spawn_blocking(|| sleep(Duration::from_millis(80)));
+    assert!(fut_large.as_mut().poll(&mut cx).is_pending());
+    assert!(fut_probe.as_mut().poll(&mut cx).is_pending());
+  }
+  drop(ctx);
+
+  assert_eq!(
+    fut_large.as_mut().poll(&mut cx),
+    Poll::Ready(Err(503)),
+    "aborted large offload job must map ExecError to 503"
+  );
+  assert_eq!(
+    fut_probe.as_mut().poll(&mut cx),
+    Poll::Ready(Err(503)),
+    "aborted probe offload job must map ExecError to 503"
+  );
 }

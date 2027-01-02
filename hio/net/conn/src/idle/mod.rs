@@ -159,7 +159,7 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
   pub fn new_with_wake(core: NetCore<D>, batch: usize, wake: mpsc::Sender<()>) -> Result<Self> {
     let set = IdleTcpSet::new(core)?;
     let reclaim = Rc::new(ReclaimTick::new(wake));
-    let start_ms = Cell::new(try_exec_now_ms());
+    let start_ms = Cell::new(try_exec_now_ms().ok());
     Ok(Self {
       set,
       slot_handle: IdleSlotHandle::default(),
@@ -186,7 +186,7 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
     if let Some(base) = self.start_ms.get() {
       return Some(base);
     }
-    let now = try_exec_now_ms()?;
+    let now = try_exec_now_ms().ok()?;
     self.start_ms.set(Some(now));
     Some(now)
   }
@@ -195,7 +195,7 @@ impl<D: IdlePollDriver, S: IdleSession> IdleConnPool<D, S> {
   #[inline]
   #[must_use]
   pub fn now_ms(&self) -> u64 {
-    match (self.base_ms(), try_exec_now_ms()) {
+    match (self.base_ms(), try_exec_now_ms().ok()) {
       (Some(base), Some(ms)) => ms.saturating_sub(base),
       _ => 0,
     }

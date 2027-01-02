@@ -148,7 +148,7 @@ fn wake_delivers_directly_and_close_latches() {
 #[test]
 fn unbounded_submit_wait_handles_tight_sq_and_sqpoll() {
   for poll_mode in [
-    hio_trait::PollMode::Auto,
+    hio_trait::PollMode::Interrupt,
     hio_trait::PollMode::SqPoll { idle_us: 1_000 },
   ] {
     let cfg = DriverCfg::new().with_sq_cap(2).with_poll_mode(poll_mode);
