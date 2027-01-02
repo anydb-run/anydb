@@ -406,3 +406,62 @@ test('checkMicroCrateAdmission handles workspace roots, excludes src/tests/, and
     true
   )
 })
+
+test('blocks challenger bypass vectors: raw-pointer loop, recursive same-name self-call, and Fn(...) -> generic arrow', () => {
+  const liveReg = loadPrimitivesRegistry(LIVE_ROOT).data
+
+  // 1. Raw-pointer loop reimplementation must NOT be bypassed.
+  const rawPtrLoop = [
+    'unsafe fn crc32c(ptr: *const u8, len: usize) -> u32 {',
+    '  let mut acc = 0_u32;',
+    '  for i in 0..len { acc ^= *ptr.add(i) as u32; }',
+    '  acc',
+    '}'
+  ].join('\n')
+  expect(
+    scanForbiddenReimplementations(
+      'kv/lsm/src/ptr_crc.rs',
+      rawPtrLoop,
+      new Set([1]),
+      liveReg
+    ).map((h) => [h.line, h.ruleId])
+  ).toEqual([[1, 'crc32c']])
+
+  // 2. Importing another module from anydb_alg_base + recursive self-call must NOT be bypassed.
+  const selfRecursion = [
+    'use anydb_alg_base::varint;',
+    'fn crc32c(data: &[u8]) -> u32 {',
+    '  if data.is_empty() { return 0; }',
+    '  crc32c(&data[1..])',
+    '}'
+  ].join('\n')
+  expect(
+    scanForbiddenReimplementations(
+      'kv/lsm/src/rec_crc.rs',
+      selfRecursion,
+      new Set([2]),
+      liveReg
+    ).map((h) => [h.line, h.ruleId])
+  ).toEqual([[2, 'crc32c']])
+
+  // 3. Generic trait bound with `->` / `=>` inside `<...>` must still match `(` and catch reimplementation.
+  const fnTraitGeneric = [
+    'pub fn crc32c<F: Fn(u8) -> u32>(data: &[u8], _f: F) -> u32 {',
+    '  data.len() as u32',
+    '}',
+    'pub fn encode_var_u64<F: FnOnce(u64) -> Option<usize>>(v: u64, _f: F) -> usize {',
+    '  v as usize',
+    '}'
+  ].join('\n')
+  expect(
+    scanForbiddenReimplementations(
+      'kv/lsm/src/gen_crc.rs',
+      fnTraitGeneric,
+      new Set([1, 4]),
+      liveReg
+    ).map((h) => [h.line, h.ruleId])
+  ).toEqual([
+    [1, 'crc32c'],
+    [4, 'varint']
+  ])
+})

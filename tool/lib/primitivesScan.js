@@ -19,61 +19,64 @@ const EXEMPT_DEP_PATH_RE = /(?:^|\/)(?:bench|benches|tests|examples)(?:\/|$)/
 
 const CANONICAL_DELEGATE_MARKERS = {
   crc32c: {
-    crates: ['crc32c_simd', 'anydb_alg_base'],
-    calls: ['crc32c_simd::', 'anydb_alg_base::', 'crc32c(', 'crc32_ieee(']
+    useRe: /^(?:crc32c_simd\b|anydb_alg_base::(?:\{[^;]*\bcrc32c\b|crc32c\b))/,
+    qualifiedCalls: ['crc32c_simd::', 'anydb_alg_base::crc32c'],
+    helperCalls: ['crc32_ieee', 'crc32c']
   },
   varint: {
-    crates: ['anydb_alg_base', 'byte_varint'],
-    calls: [
-      'anydb_alg_base::',
-      'byte_varint::',
-      'decode_var_u64_raw(',
-      'encode_var_u64(',
-      'decode_var_u64('
+    useRe: /^(?:byte_varint\b|anydb_alg_base::(?:\{[^;]*\bvarint\b|varint\b))/,
+    qualifiedCalls: ['byte_varint::', 'anydb_alg_base::varint'],
+    helperCalls: [
+      'decode_var_u64_raw',
+      'encode_var_u64',
+      'decode_var_u64',
+      'zigzag_encode',
+      'zigzag_decode'
     ]
   },
   byte_cursor_and_prefix: {
-    crates: ['anydb_alg_base', 'aws_sigv4'],
-    calls: [
-      'anydb_alg_base::',
+    useRe:
+      /^(?:aws_sigv4\b|anydb_alg_base::(?:\{[^;]*\b(?:byte_cursor|common_prefix|percent_codec)\b|(?:byte_cursor|common_prefix|percent_codec)\b))/,
+    qualifiedCalls: [
       'aws_sigv4::',
-      'decode_str(',
-      'encode_uri(',
-      'read_u64_le_opt(',
-      'read_u32_le_opt(',
-      'common_prefix_len('
+      'anydb_alg_base::byte_cursor',
+      'anydb_alg_base::common_prefix',
+      'anydb_alg_base::percent_codec'
+    ],
+    helperCalls: [
+      'decode_str',
+      'encode_uri',
+      'read_u64_le_opt',
+      'read_u32_le_opt',
+      'common_prefix_len',
+      'percent_decode',
+      'percent_encode'
     ]
   },
   hex_and_base64: {
-    crates: ['byte_hex', 'byte_b64'],
-    calls: ['byte_hex::', 'byte_b64::', 'decode_hex(', 'encode_hex(']
+    useRe: /^(?:byte_hex|byte_b64)\b/,
+    qualifiedCalls: ['byte_hex::', 'byte_b64::'],
+    helperCalls: ['decode_hex', 'encode_hex', 'decode_b64', 'encode_b64']
   },
   crypto_primitives: {
-    crates: ['crypto_base', 'anydb_base', 'zeroize'],
-    calls: [
-      'crypto_base::',
-      'anydb_base::',
-      'ct_eq(',
-      'hmac_sha256(',
-      '.zeroize('
-    ]
+    useRe: /^(?:crypto_base|anydb_base::crypto|zeroize)\b/,
+    qualifiedCalls: ['crypto_base::', 'anydb_base::crypto', '.zeroize('],
+    helperCalls: ['ct_eq', 'hmac_sha256', 'sha256', 'wipe_bytes']
   },
   hash_and_collections: {
-    crates: ['ihash'],
-    calls: ['ihash::']
+    useRe: /^ihash\b/,
+    qualifiedCalls: ['ihash::'],
+    helperCalls: ['fnv1a64']
   },
   civil_date_and_cidr: {
-    crates: ['civil_date', 'mapped_cidr'],
-    calls: [
-      'civil_date::',
-      'mapped_cidr::',
-      'days_from_civil(',
-      'civil_from_days('
-    ]
+    useRe: /^(?:civil_date|mapped_cidr)\b/,
+    qualifiedCalls: ['civil_date::', 'mapped_cidr::'],
+    helperCalls: ['days_from_civil', 'civil_from_days', 'is_leap_year']
   },
   async_runtime_and_sync: {
-    crates: ['hio_ctrl', 'hio_sync', 'hio'],
-    calls: ['hio_ctrl::', 'hio_sync::', 'hio::']
+    useRe: /^(?:hio_ctrl|hio_sync|hio)\b/,
+    qualifiedCalls: ['hio_ctrl::', 'hio_sync::', 'hio::'],
+    helperCalls: ['cas_backoff_wait', 'equal_jitter_us']
   }
 }
 
@@ -298,6 +301,14 @@ const scanBalanced = (text, openIdx, openCh, closeCh, stopAt) => {
   let depth = 0
   for (let i = openIdx; i < text.length; i++) {
     const ch = text[i]
+    if (
+      openCh === '<' &&
+      ch === '>' &&
+      i > openIdx &&
+      (text[i - 1] === '-' || text[i - 1] === '=')
+    ) {
+      continue
+    }
     if (ch === openCh) depth++
     else if (ch === closeCh) {
       depth--
@@ -345,23 +356,66 @@ const parseFnSignatureAndBody = (stripped, afterNameIdx) => {
   return null
 }
 
+const extractUseStatements = (strippedFileText) => {
+  const out = []
+  const useRe = /\buse\s+([^;]+);/g
+  let m
+  while ((m = useRe.exec(strippedFileText)) !== null) {
+    out.push(m[1].replace(/\s+/g, ' ').trim())
+  }
+  return out
+}
+
 const isThinCanonicalWrapper = (
   rule,
   paramsText,
   bodyText,
-  strippedFileText
+  useStatements
 ) => {
-  if (/\*(?:const|mut)\b/.test(paramsText) || /\bEvalCtx\b/.test(paramsText)) {
+  if (/\b(?:for|while|loop)\b/.test(bodyText)) return false
+
+  // Direct unaligned raw-pointer intrinsic (not a &[u8] slice cursor reimplementation).
+  if (
+    rule.id === 'byte_cursor_and_prefix' &&
+    /\*(?:const|mut)\b/.test(paramsText) &&
+    /\.read_unaligned\s*\(\s*\)/.test(bodyText)
+  ) {
     return true
   }
-  if (/\b(?:for|while|loop)\b/.test(bodyText)) return false
+
+  // SQL expression evaluator bridge (Datum + EvalCtx) delegating to digest backend.
+  if (
+    rule.id === 'crypto_primitives' &&
+    /\bEvalCtx\b/.test(paramsText) &&
+    /\bSha256::digest\s*\(/.test(bodyText)
+  ) {
+    return true
+  }
+
   const markers = CANONICAL_DELEGATE_MARKERS[rule.id]
   if (!markers) return false
-  const hasCrateImport = markers.crates.some((c) =>
-    new RegExp(`\\b${c}\\b`).test(strippedFileText)
-  )
-  if (!hasCrateImport) return false
-  return markers.calls.some((call) => bodyText.includes(call))
+
+  for (const q of markers.qualifiedCalls) {
+    if (!bodyText.includes(q)) continue
+    if (q === '.zeroize(') {
+      if (useStatements.some((u) => /\bzeroize\b/.test(u))) return true
+      continue
+    }
+    return true
+  }
+
+  const matchedUses = useStatements.filter((u) => markers.useRe.test(u))
+  if (matchedUses.length === 0) return false
+
+  for (const sym of markers.helperCalls) {
+    const callRe = new RegExp(`\\b${sym}\\s*\\(`)
+    if (!callRe.test(bodyText)) continue
+    const symRe = new RegExp(`\\b${sym}\\b`)
+    if (matchedUses.some((u) => symRe.test(u) || u.includes('::*'))) {
+      return true
+    }
+  }
+  return false
 }
 
 // Reusable gate helper: detect forbidden primitive reimplementations in newly added Rust lines.
@@ -394,6 +448,7 @@ export const scanForbiddenReimplementations = (
   if (fnRulesByName.size === 0) return []
 
   const stripped = stripRustCode(rawText, { stripAttrs: false })
+  const useStatements = extractUseStatements(stripped)
   const lineAt = (offset) => {
     let line = 1
     for (let i = 0; i < offset; i++) {
@@ -431,7 +486,12 @@ export const scanForbiddenReimplementations = (
 
     for (const rule of candidateRules) {
       if (
-        isThinCanonicalWrapper(rule, parsed.paramsText, parsed.bodyText, stripped)
+        isThinCanonicalWrapper(
+          rule,
+          parsed.paramsText,
+          parsed.bodyText,
+          useStatements
+        )
       ) {
         continue
       }
