@@ -18,6 +18,7 @@ use hio::Runtime;
 use hio_exec::try_set_wall_clock_us;
 
 #[cfg(feature = "cron")]
+#[path = "gv3_50_mail_cron_hardening_test/cron_cases.rs"]
 mod cron_cases;
 #[path = "em1_06/schema.rs"]
 mod mail_schema;
