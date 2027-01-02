@@ -64,6 +64,8 @@ use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 mod relay_and_clock;
 #[path = "cs1_srv_hardening_test/state_and_perf.rs"]
 mod state_and_perf;
+#[path = "cs1_srv_hardening_test/witness_revoke_edge.rs"]
+mod witness_revoke_edge;
 
 pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);

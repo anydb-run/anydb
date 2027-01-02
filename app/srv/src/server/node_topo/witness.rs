@@ -420,7 +420,8 @@ impl WitnessTopoHost {
       );
       if self.state.view.member(nid).is_some_and(|m| {
         m.incarnation > prev_inc
-          || (matches!(m.state, MemberState::Draining | MemberState::Down)
+          || (m.state == MemberState::Down && prev_state != MemberState::Down)
+          || (m.state == MemberState::Draining
             && !matches!(prev_state, MemberState::Draining | MemberState::Down))
       }) {
         let raw = lease_sm

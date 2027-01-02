@@ -63,8 +63,16 @@ pub(super) fn collect_due_pending_revokes(
 
 pub(super) fn release_inflight_revokes(host: &Rc<RefCell<WitnessTopoHost>>, shards: &[(u64, u64)]) {
   let mut h = host.borrow_mut();
+  let mut notify = false;
   for &(sid, _) in shards {
-    h.inflight_revoke_set.remove(&ShardId(sid));
+    let shard = ShardId(sid);
+    h.inflight_revoke_set.remove(&shard);
+    if h.pending_revoke_map.contains_key(&shard) {
+      notify = true;
+    }
+  }
+  if notify {
+    h.hb_wake.notify_one();
   }
 }
 

@@ -320,7 +320,7 @@ fn cs1_31_markdown_clears_overrides_in_single_delta_and_wakes_multiple_waiters()
   }))
 }
 
-async fn publish_test_lease(
+pub(super) async fn publish_test_lease(
   rpc: &RpcClient<PlatDriver>,
   shard: u64,
   owner: u64,
@@ -357,7 +357,7 @@ async fn publish_test_lease(
   Ok(())
 }
 
-async fn view_lease_owner(
+pub(super) async fn view_lease_owner(
   rpc: &RpcClient<PlatDriver>,
   shard: u64,
 ) -> Result<Option<u64>, Box<dyn Error>> {
