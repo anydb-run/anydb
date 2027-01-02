@@ -158,10 +158,6 @@ async fn ensure_local_lease_on_core(
   }
 
   let _reg_guard = if snapshot.read_ts != HlcTs::ZERO {
-    dispatch
-      .local_store
-      .observe_read_ts(snapshot.read_ts)
-      .map_err(|err| map_rpc_to_kv_err(err, Epoch::new(0)))?;
     let guard = dispatch
       .mgr
       .admit_read(
@@ -180,6 +176,12 @@ async fn ensure_local_lease_on_core(
         }
         mapped
       })?;
+    if snapshot.read_ts != LATEST {
+      dispatch
+        .local_store
+        .observe_read_ts(snapshot.read_ts)
+        .map_err(|err| map_rpc_to_kv_err(err, Epoch::new(0)))?;
+    }
     match dispatch.mgr.try_reserve_read_cached(&guard) {
       Ok(true) => {
         spawn_reserve_prefetch(dispatch, target.shard, &guard);

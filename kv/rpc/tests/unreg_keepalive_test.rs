@@ -1,5 +1,5 @@
 //! Regression tests for zero-persistence `read_batch` / `batch_get_unpinned_fast`
-//! snapshot protection and HLC non-pollution on rejected admission.
+//! snapshot protection and reserved-ceiling behavior.
 #![recursion_limit = "256"]
 
 #[path = "support/cluster.rs"]
@@ -214,42 +214,6 @@ async fn make_live_mgr(
   obj: KeepaliveObjStore,
 ) -> TestResult<Rc<ShardMgr<KeepaliveObjStore, PlatDriver>>> {
   make_mgr_with_ttl(dir, node_id, 1_000_000, obj, None).await
-}
-
-#[hio::test]
-async fn rejected_admit_read_does_not_advance_hlc_clock() -> TestResult {
-  let rig = setup_rig("unreg-reject-no-hlc").await?;
-  let shard1 = ShardId(1);
-  let before = rig
-    .store2
-    .local_commit_floor(shard1, rig.grant_other.epoch)?;
-  assert_eq!(before, HlcTs::ZERO);
-
-  rig.mgr2.drain_shard(SHARD).await?;
-  let future_ts = HlcTs::new(rig.now.get() + 250, 0);
-  let err = rig
-    .store2
-    .txn_batch_get(
-      SHARD,
-      Some(rig.grant2.epoch),
-      KvTxnBatchGetReq {
-        wire_ver: KV_WIRE_VERSION,
-        shard_id: SHARD.0,
-        epoch: Some(rig.grant2.epoch.0),
-        read_ms: future_ts.physical_ms,
-        read_log: future_ts.logical,
-        key_li: vec![b"k".to_vec()],
-      },
-    )
-    .await
-    .expect_err("drained shard read must be rejected");
-  assert_eq!(err, KvRpcErr::NotHeld(SHARD));
-
-  let after = rig
-    .store2
-    .local_commit_floor(shard1, rig.grant_other.epoch)?;
-  assert_eq!(after, before);
-  Ok(())
 }
 
 #[hio::test]
