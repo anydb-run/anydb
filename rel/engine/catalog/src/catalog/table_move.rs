@@ -1,6 +1,6 @@
 //! Table move and delete bundle mutations.
 
-use anydb_spi_type::DeadlineMs;
+use anydb_spi_type::{DeadlineMs, KeyspaceId};
 
 use super::{table::validate_table_ext_write, *};
 
@@ -120,7 +120,14 @@ impl<B: KvStore> Catalog<B> {
       .ok_or(Error::InvalidTable {
         reason: "source table descriptor disappeared before the move",
       })?;
-    let (old_meta, _, old_epoch) = TableMeta::decode_with_ext_epoch(&old_raw)?;
+    let (old_meta, _, old_epoch) = TableMeta::decode_with_ext_epoch_for(
+      KeyspaceId::DEFAULT,
+      meta.org_id,
+      meta.db_id,
+      src_schema,
+      meta.table_id,
+      &old_raw,
+    )?;
     if meta.table_version < old_meta.table_version {
       return Err(Error::InvalidTable {
         reason: "moving a table must not regress its version",
@@ -301,7 +308,14 @@ async fn prepare_delete_table_bundle<T: KvTxn>(
   let obj = obj_key(org_id.get(), db_id.get(), schema_id.get(), table_id.get());
   let mut mutation_li = vec![CatalogMutation::delete(&obj)];
   if let Some(old_raw) = txn.get(&obj, deadline).await? {
-    let old_meta = TableMeta::decode(&old_raw)?;
+    let old_meta = TableMeta::decode_for(
+      KeyspaceId::DEFAULT,
+      org_id,
+      db_id,
+      schema_id,
+      table_id,
+      &old_raw,
+    )?;
     mutation_li.push(CatalogMutation::delete(&meta_name_key(
       org_id.get(),
       db_id.get(),

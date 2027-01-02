@@ -1,9 +1,10 @@
 //! Catalog physical-identity scan used by cross-shard backup root watermarks (`ST1_15`).
 
 use anydb_spi_rel::CatalogBackupScan;
+use anydb_spi_type::KeyspaceId;
 
 use super::*;
-use crate::key::table_range;
+use crate::key::{parse_obj_key, table_range};
 
 /// Committed catalog physical-identity scan for backup root export.
 impl<B: KvStore> Catalog<B> {
@@ -23,8 +24,16 @@ impl<B: KvStore> Catalog<B> {
     let mut preserved_phys_id_li = Vec::with_capacity(pair_li.len());
     let mut max_phys_table_id = 0_i64;
     let mut max_pg_oid = 0_u32;
-    for (_, raw) in pair_li {
-      let meta = TableMeta::decode(&raw)?;
+    for (key, raw) in pair_li {
+      let (k_org, k_db, k_schema, k_table) = parse_obj_key(&key).ok_or(Error::CorruptKey)?;
+      let meta = TableMeta::decode_for(
+        KeyspaceId::DEFAULT,
+        OrgId::new(k_org),
+        DatabaseId::new(k_db),
+        SchemaId::new(k_schema),
+        TableId::new(k_table),
+        &raw,
+      )?;
       preserved_phys_id_li.push(meta.phys_table_id);
       max_phys_table_id = max_phys_table_id.max(meta.phys_table_id);
       max_pg_oid = max_pg_oid.max(meta.pg_oid);

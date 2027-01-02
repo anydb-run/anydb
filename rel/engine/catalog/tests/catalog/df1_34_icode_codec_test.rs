@@ -542,5 +542,122 @@ fn gv7_07_rejects_truncated_missing_and_unknown_trailing_fields() -> Result<()> 
     ),
     Err(Error::CorruptValue)
   ));
+  // Wrong org_id, db_id, or schema_id must fail table-level AAD binding.
+  assert!(matches!(
+    TableMeta::decode_for(
+      ks7,
+      OrgId::new(99),
+      tbl.db_id,
+      tbl.schema_id,
+      tbl.table_id,
+      &encoded_ks7
+    ),
+    Err(Error::CorruptValue)
+  ));
+  assert!(matches!(
+    TableMeta::decode_for(
+      ks7,
+      tbl.org_id,
+      DatabaseId::new(99),
+      tbl.schema_id,
+      tbl.table_id,
+      &encoded_ks7
+    ),
+    Err(Error::CorruptValue)
+  ));
+  assert!(matches!(
+    TableMeta::decode_for(
+      ks7,
+      tbl.org_id,
+      tbl.db_id,
+      SchemaId::new(99),
+      tbl.table_id,
+      &encoded_ks7
+    ),
+    Err(Error::CorruptValue)
+  ));
+  // Extension and epoch AAD variants also reject swapped table/keyspace.
+  let ext_li = TableExtList::new(vec![TableExt::Pg(PgTableExt {
+    reloption_raw: b"fillfactor=90".to_vec(),
+    toast_rel_id: 77,
+  })]);
+  let encoded_ext = tbl.encode_with_ext_in(ks7, 15, &ext_li)?;
+  assert_eq!(
+    TableMeta::decode_with_ext_epoch_for(
+      ks7,
+      tbl.org_id,
+      tbl.db_id,
+      tbl.schema_id,
+      tbl.table_id,
+      &encoded_ext,
+    )?,
+    (tbl.clone(), ext_li, 15)
+  );
+  assert!(matches!(
+    TableMeta::decode_with_ext_for(
+      ks7,
+      tbl.org_id,
+      tbl.db_id,
+      tbl.schema_id,
+      TableId::new(99),
+      &encoded_ext,
+    ),
+    Err(Error::CorruptValue)
+  ));
+  assert!(matches!(
+    TableMeta::decode_with_ext_epoch_for(
+      KeyspaceId::new(8).map_err(|_| Error::CorruptValue)?,
+      tbl.org_id,
+      tbl.db_id,
+      tbl.schema_id,
+      tbl.table_id,
+      &encoded_ext,
+    ),
+    Err(Error::CorruptValue)
+  ));
+  // Corrupting hdr_crc, payload_crc, or extended header bytes fails closed.
+  let mut bad_hdr_crc = encoded_ext.clone();
+  bad_hdr_crc[23] ^= 0x01;
+  assert!(matches!(
+    ObjHeader::decode(&bad_hdr_crc),
+    Err(Error::CorruptValue)
+  ));
+  assert!(matches!(
+    TableMeta::decode_with_ext_epoch_for(
+      ks7,
+      tbl.org_id,
+      tbl.db_id,
+      tbl.schema_id,
+      tbl.table_id,
+      &bad_hdr_crc,
+    ),
+    Err(Error::CorruptValue)
+  ));
+  let mut bad_payload_crc = encoded_ext.clone();
+  bad_payload_crc[16] ^= 0x01;
+  assert!(matches!(
+    TableMeta::decode_with_ext_epoch_for(
+      ks7,
+      tbl.org_id,
+      tbl.db_id,
+      tbl.schema_id,
+      tbl.table_id,
+      &bad_payload_crc,
+    ),
+    Err(Error::CorruptValue)
+  ));
+  let mut tampered_ext = encoded_ext;
+  tampered_ext[24] ^= 0x01;
+  assert!(matches!(
+    TableMeta::decode_with_ext_epoch_for(
+      ks7,
+      tbl.org_id,
+      tbl.db_id,
+      tbl.schema_id,
+      tbl.table_id,
+      &tampered_ext,
+    ),
+    Err(Error::CorruptValue)
+  ));
   Ok(())
 }

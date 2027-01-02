@@ -3,6 +3,7 @@
 use core::{num::NonZeroUsize, ops::Range};
 use std::{error, slice};
 
+use anydb_base::ColId;
 use anydb_plan::{
   Error,
   stats::{
@@ -282,6 +283,42 @@ fn gv10_16_and_gv10_17_aad_binding_uniqueness_and_non_restore_sketch_checks() ->
   assert!(decode_analyze_resp_for(ks1, 88, &bound).is_err());
   assert!(decode_analyze_resp_for(ks2, 77, &bound).is_err());
   assert!(TableSample::decode_for(ks1, 88, &bound).is_err());
+  assert!(TableSample::decode_for(ks2, 77, &bound).is_err());
+
+  // Corrupting hdr_crc or payload_crc on bound frames fails closed.
+  let mut bad_bound_hdr = bound.clone();
+  bad_bound_hdr[23] ^= 0x01;
+  assert!(decode_analyze_resp_for(ks1, 77, &bad_bound_hdr).is_err());
+  assert!(TableSample::decode_for(ks1, 77, &bad_bound_hdr).is_err());
+  let mut bad_bound_crc = bound.clone();
+  bad_bound_crc[16] ^= 0x01;
+  assert!(decode_analyze_resp_for(ks1, 77, &bad_bound_crc).is_err());
+  assert!(TableSample::decode_for(ks1, 77, &bad_bound_crc).is_err());
+
+  // Column merge_column_for enforces both keyspace and physical table AAD.
+  let mut col2 = col.clone();
+  col2.column_id = 2;
+  let col2_ks1 = try_encode_sample_in(ks1, 77, 10, slice::from_ref(&col2))?;
+  let col2_ks2 = try_encode_sample_in(ks2, 77, 10, slice::from_ref(&col2))?;
+  let col2_other_tbl = try_encode_sample_in(ks1, 88, 10, slice::from_ref(&col2))?;
+  let mut sample = TableSample::decode_for(ks1, 77, &bound)?;
+  assert!(
+    sample
+      .merge_column_for(ks2, ColId::new(2), &col2_ks1)
+      .is_err()
+  );
+  assert!(
+    sample
+      .merge_column_for(ks1, ColId::new(2), &col2_ks2)
+      .is_err()
+  );
+  assert!(
+    sample
+      .merge_column_for(ks1, ColId::new(2), &col2_other_tbl)
+      .is_err()
+  );
+  sample.merge_column_for(ks1, ColId::new(2), &col2_ks1)?;
+  assert_eq!(sample.column_cnt(), 2);
 
   // Duplicate mcv_li keys must fail decoding.
   let mut dup_mcv = col.clone();

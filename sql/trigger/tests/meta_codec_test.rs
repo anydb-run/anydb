@@ -140,4 +140,34 @@ fn gv10_16_trigger_meta_aad_rejects_table_and_keyspace_swap() {
     TriggerMeta::decode_for(&raw, ks2, 100),
     Err(CatalogError::CorruptValue)
   ));
+
+  // Corrupting hdr_crc, payload_crc, or body bytes fails closed.
+  let mut bad_hdr = raw.clone();
+  bad_hdr[23] ^= 0x01;
+  assert!(matches!(
+    TriggerMeta::decode_for(&bad_hdr, ks1, 100),
+    Err(CatalogError::CorruptValue)
+  ));
+  let mut bad_payload_crc = raw.clone();
+  bad_payload_crc[16] ^= 0x01;
+  assert!(matches!(
+    TriggerMeta::decode_for(&bad_payload_crc, ks1, 100),
+    Err(CatalogError::CorruptValue)
+  ));
+  let mut bad_body = raw.clone();
+  bad_body[24] ^= 0x01;
+  assert!(matches!(
+    TriggerMeta::decode_for(&bad_body, ks1, 100),
+    Err(CatalogError::CorruptValue)
+  ));
+
+  // Forging oid inside body with valid AnyFrame CRCs still fails AAD binding.
+  let mut forged_oid = raw;
+  let swapped_oid = (meta.oid + 1).to_le_bytes();
+  forged_oid[24..32].copy_from_slice(&swapped_oid);
+  recompute_tgm3_crc(&mut forged_oid);
+  assert!(matches!(
+    TriggerMeta::decode_for(&forged_oid, ks1, 100),
+    Err(CatalogError::CorruptValue)
+  ));
 }

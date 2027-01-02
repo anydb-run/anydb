@@ -549,3 +549,135 @@ fn catalog_reject_invalid_table_bound() -> TestResult {
   }))?;
   Ok(())
 }
+
+#[test]
+fn gv10_16_catalog_rejects_swapped_table_descriptor_under_another_key() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let cluster = TestCluster::new();
+    let kv = cluster.store()?;
+    let catalog = Catalog::new(kv)?;
+
+    let org = OrgId::new(7);
+    let db = DatabaseId::new(9);
+    let schema = SchemaId::new(3);
+    let target_schema = SchemaId::new(4);
+    let db_meta = DatabaseMeta {
+      pg_oid: 20_000,
+      db_id: db,
+      owner_role_id: RoleId::new(1),
+      name: "aad_db".into(),
+      datlocale: "en_US".into(),
+      datlocprovider: 'c',
+      encoding: 6,
+      collate: "en_US.utf8".into(),
+      ctype: "en_US.utf8".into(),
+      timeout_ceiling: TimeoutCeiling::default(),
+      max_conn: 0,
+      is_template: false,
+      allow_connections: true,
+      phys_extent_li: Vec::new(),
+      phys_alloc_cursor: 0,
+    };
+    catalog
+      .register_database(org, &db_meta, None, TimeoutBudget::empty())
+      .await?;
+    for (sid, name) in [(schema, "public"), (target_schema, "archive")] {
+      catalog
+        .register_schema(
+          &MetaObject {
+            org_id: org,
+            db_id: db,
+            schema_id: sid,
+            object_id: sid.get(),
+            name: name.into(),
+            pg_oid: 0,
+            version: 1,
+            payload: Vec::new(),
+          },
+          TimeoutBudget::empty(),
+        )
+        .await?;
+    }
+
+    let mut tbl_a = table_meta(org.get(), db.get(), schema.get(), 11, 5120);
+    tbl_a.name = "tbl_a".into();
+    tbl_a.pg_oid = FIRST_USER_OID + 1;
+    let mut tbl_b = table_meta(org.get(), db.get(), schema.get(), 12, 5121);
+    tbl_b.name = "tbl_b".into();
+    tbl_b.pg_oid = FIRST_USER_OID + 2;
+
+    catalog
+      .register_table(&tbl_a, 1, TimeoutBudget::empty())
+      .await?;
+    catalog
+      .register_table(&tbl_b, 1, TimeoutBudget::empty())
+      .await?;
+
+    // Overwrite tbl_b's object key with tbl_a's valid encoded frame (swapped payload).
+    let raw_a = catalog
+      .get_raw(
+        &obj_key(org.get(), db.get(), schema.get(), tbl_a.table_id.get()),
+        TimeoutBudget::empty(),
+      )
+      .await?
+      .ok_or(Error::CorruptKey)?;
+    catalog
+      .put_raw(
+        &obj_key(org.get(), db.get(), schema.get(), tbl_b.table_id.get()),
+        &raw_a,
+        TimeoutBudget::empty(),
+      )
+      .await?;
+    catalog.cache().clear();
+
+    assert!(matches!(
+      catalog
+        .get_table_by_name(org, db, schema, "tbl_b", TimeoutBudget::empty())
+        .await,
+      Err(Error::CorruptValue)
+    ));
+    assert!(matches!(
+      catalog.list_table_li(org, db, TimeoutBudget::empty()).await,
+      Err(Error::CorruptValue)
+    ));
+    assert!(matches!(
+      catalog
+        .list_table_with_ext_li(org, db, TimeoutBudget::empty())
+        .await,
+      Err(Error::CorruptValue)
+    ));
+    assert!(matches!(
+      catalog.backup_catalog_scan(TimeoutBudget::empty()).await,
+      Err(Error::CorruptValue)
+    ));
+
+    let mut moved_b = tbl_b.clone();
+    moved_b.schema_id = target_schema;
+    moved_b.table_version += 1;
+    assert!(matches!(
+      catalog
+        .move_table_with_ext(
+          schema,
+          &moved_b,
+          2,
+          &Default::default(),
+          TimeoutBudget::empty()
+        )
+        .await,
+      Err(Error::CorruptValue)
+    ));
+    assert!(matches!(
+      catalog
+        .delete_table(
+          TableKey::new(org, db, schema, tbl_b.table_id),
+          tbl_b.pg_oid,
+          TimeoutBudget::empty()
+        )
+        .await,
+      Err(Error::CorruptValue)
+    ));
+    Ok::<(), Error>(())
+  }))?;
+  Ok(())
+}

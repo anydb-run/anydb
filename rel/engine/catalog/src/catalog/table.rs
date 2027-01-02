@@ -3,6 +3,7 @@
 use anydb_spi_type::{DeadlineMs, KeyspaceId};
 
 use super::*;
+use crate::key::parse_obj_key;
 
 impl<B: KvStore> Catalog<B> {
   /// Registers a user OID pointing at one logical object.
@@ -331,8 +332,19 @@ impl<B: KvStore> Catalog<B> {
     let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_raw(begin, end, budget).await?;
     let mut table_li = Vec::with_capacity(pair_li.len());
-    for (_, raw) in pair_li {
-      table_li.push(TableMeta::decode(&raw)?);
+    for (key, raw) in pair_li {
+      let (k_org, k_db, k_schema, k_table) = parse_obj_key(&key).ok_or(Error::CorruptKey)?;
+      if k_org != org_id.get() || k_db != db_id.get() {
+        return Err(Error::CorruptKey);
+      }
+      table_li.push(TableMeta::decode_for(
+        KeyspaceId::DEFAULT,
+        org_id,
+        db_id,
+        SchemaId::new(k_schema),
+        TableId::new(k_table),
+        &raw,
+      )?);
     }
     Ok(table_li)
   }
@@ -347,8 +359,19 @@ impl<B: KvStore> Catalog<B> {
     let ts = self.store_ts_u64(budget).await?;
     let pair_li = self.scan_table_at(org_id, db_id, ts, budget).await?;
     let mut table_li = Vec::with_capacity(pair_li.len());
-    for (_, raw) in pair_li {
-      let (meta, ext_li, _) = TableMeta::decode_with_ext_epoch(&raw)?;
+    for (key, raw) in pair_li {
+      let (k_org, k_db, k_schema, k_table) = parse_obj_key(&key).ok_or(Error::CorruptKey)?;
+      if k_org != org_id.get() || k_db != db_id.get() {
+        return Err(Error::CorruptKey);
+      }
+      let (meta, ext_li, _) = TableMeta::decode_with_ext_epoch_for(
+        KeyspaceId::DEFAULT,
+        org_id,
+        db_id,
+        SchemaId::new(k_schema),
+        TableId::new(k_table),
+        &raw,
+      )?;
       table_li.push((meta, ext_li));
     }
     Ok(table_li)
@@ -369,8 +392,19 @@ impl<B: KvStore> Catalog<B> {
   ) -> Result<Vec<(TableMeta, TableExtList, u64)>> {
     let pair_li = self.scan_table_at(org_id, db_id, ts.get(), budget).await?;
     let mut table_li = Vec::with_capacity(pair_li.len());
-    for (_, raw) in pair_li {
-      let (meta, ext_li, catalog_epoch) = TableMeta::decode_with_ext_epoch(&raw)?;
+    for (key, raw) in pair_li {
+      let (k_org, k_db, k_schema, k_table) = parse_obj_key(&key).ok_or(Error::CorruptKey)?;
+      if k_org != org_id.get() || k_db != db_id.get() {
+        return Err(Error::CorruptKey);
+      }
+      let (meta, ext_li, catalog_epoch) = TableMeta::decode_with_ext_epoch_for(
+        KeyspaceId::DEFAULT,
+        org_id,
+        db_id,
+        SchemaId::new(k_schema),
+        TableId::new(k_table),
+        &raw,
+      )?;
       table_li.push((meta, ext_li, catalog_epoch));
     }
     Ok(table_li)
@@ -512,7 +546,14 @@ async fn get_table_in_txn<T: KvTxn>(
   let Some(obj_raw) = txn.get(&obj, deadline).await? else {
     return Ok(None);
   };
-  let (meta, ext_li, _) = TableMeta::decode_with_ext_epoch(&obj_raw)?;
+  let (meta, ext_li, _) = TableMeta::decode_with_ext_epoch_for(
+    KeyspaceId::DEFAULT,
+    org_id,
+    db_id,
+    schema_id,
+    TableId::new(table_id),
+    &obj_raw,
+  )?;
   Ok(Some((meta, ext_li)))
 }
 
