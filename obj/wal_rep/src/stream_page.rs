@@ -4,6 +4,7 @@ use std::{
   cell::{Cell, RefCell},
   collections::{BTreeSet, VecDeque},
   future::{Future, poll_fn},
+  mem::take,
   ops::ControlFlow,
   pin::{Pin, pin},
   rc::Rc,
@@ -314,11 +315,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
               || cur_db.saturating_add(dlen) > MAX_SMALL_OBJ_BYTE)
           {
             let sp = cur_store.unwrap_or(0);
-            store_chunks.push((
-              sp,
-              core::mem::take(&mut cur_idx),
-              core::mem::take(&mut cur_keys),
-            ));
+            store_chunks.push((sp, take(&mut cur_idx), take(&mut cur_keys)));
             (cur_kb, cur_db) = (0, 0);
           }
           cur_store = Some(*store_pos);
@@ -333,7 +330,7 @@ impl<B: ObjStore + Clone> WalRepStore<B> {
       }
 
       if !store_chunks.is_empty() {
-        let mut chunk_res: Vec<Option<ReadPage>> = vec![None; store_chunks.len()];
+        let mut chunk_res: Vec<Option<ReadPage>> = (0..store_chunks.len()).map(|_| None).collect();
         let _ = race_slice(
           &store_chunks,
           |cidx, (store_pos, _, mkeys)| {

@@ -505,15 +505,14 @@ async fn refresh_loop_reads_conf_async_and_deduplicates_invalid_reload_warns()
 async fn gv5_74_failover_delete_preserves_idem_key_across_timeout_retry()
 -> Result<(), Box<dyn Error>> {
   #[derive(Clone)]
-  struct DelayFirstDeleteStore {
+  struct SpyDropReplyDeleteStore {
     inner: MemObjStore,
     del_cnt: Rc<Cell<usize>>,
-    arm_delay: Rc<Cell<bool>>,
-    waiting_del: Rc<Cell<bool>>,
-    release_del: Rc<hio_sync::Notify>,
+    arm_drop_r1: Rc<Cell<bool>>,
+    drop_r1: Rc<Cell<bool>>,
   }
 
-  impl ObjStore for DelayFirstDeleteStore {
+  impl ObjStore for SpyDropReplyDeleteStore {
     async fn put(&self, key: &ObjKey, data: &[u8], cond: PutCond) -> ObjResult<ObjMeta> {
       self.inner.put(key, data, cond).await
     }
@@ -533,18 +532,13 @@ async fn gv5_74_failover_delete_preserves_idem_key_across_timeout_retry()
     async fn delete(&self, key: &ObjKey, cond: DeleteCond) -> ObjResult<bool> {
       self.del_cnt.set(self.del_cnt.get() + 1);
       let res = self.inner.delete(key, cond).await;
-      if self.arm_delay.replace(false) {
-        self.waiting_del.set(true);
-        self.release_del.notified().await;
+      if self.arm_drop_r1.replace(false) {
+        self.drop_r1.set(true);
       }
       res
     }
 
     async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
-      if self.waiting_del.replace(false) {
-        self.release_del.notify_one();
-        sleep(Duration::from_millis(30)).await;
-      }
       self.inner.list_page(req).await
     }
 
@@ -553,7 +547,7 @@ async fn gv5_74_failover_delete_preserves_idem_key_across_timeout_retry()
     }
   }
 
-  impl ObjStreamStore for DelayFirstDeleteStore {
+  impl ObjStreamStore for SpyDropReplyDeleteStore {
     type PinnedFile = UnsupportedPinned;
 
     async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
@@ -587,38 +581,80 @@ async fn gv5_74_failover_delete_preserves_idem_key_across_timeout_retry()
     .put(&key, b"delete-me", PutCond::if_absent())
     .await?;
 
-  let store = DelayFirstDeleteStore {
+  let drop_r1 = Rc::new(Cell::new(false));
+  let store = SpyDropReplyDeleteStore {
     inner: backing.clone(),
     del_cnt: Rc::new(Cell::new(0)),
-    arm_delay: Rc::new(Cell::new(false)),
-    waiting_del: Rc::new(Cell::new(false)),
-    release_del: Rc::new(hio_sync::Notify::new()),
+    arm_drop_r1: Rc::new(Cell::new(false)),
+    drop_r1: Rc::clone(&drop_r1),
   };
   let del_cnt = Rc::clone(&store.del_cnt);
-  let arm_delay = Rc::clone(&store.arm_delay);
+  let arm_drop_r1 = Rc::clone(&store.arm_drop_r1);
 
   let ep = server_ep(v4_loopback(), 112)?;
-  let addr = ep.local_addr()?;
+  let addr_srv = ep.local_addr()?;
   let srv = Rc::new(ObjRpcServer::new(ep, store));
   let srv_run = Rc::clone(&srv);
   let _srv_task = spawn_local(async move {
     let _ = srv_run.serve().await;
   });
 
+  // Two loopback UDP relays pointing at the single `srv` (`idem_table` shared across failovers):
+  // relay 1 drops server replies once attempt 0 executes `delete`, forcing timeout + failover to
+  // relay 2 while `srv` already committed `IDEM_DONE_OK(true)`.
+  let sock_r1 = std::net::UdpSocket::bind(v4_loopback())?;
+  sock_r1.set_nonblocking(true)?;
+  let addr_r1 = sock_r1.local_addr()?;
+  let sock_r2 = std::net::UdpSocket::bind(v4_loopback())?;
+  sock_r2.set_nonblocking(true)?;
+  let addr_r2 = sock_r2.local_addr()?;
+  let stop_relay = Rc::new(Cell::new(false));
+  let stop_relay_task = Rc::clone(&stop_relay);
+  let drop_r1_task = Rc::clone(&drop_r1);
+  let _relay_task = spawn_local(async move {
+    let mut buf = [0_u8; 64 * 1024];
+    let mut cli_r1: Option<SocketAddr> = None;
+    let mut cli_r2: Option<SocketAddr> = None;
+    while !stop_relay_task.get() {
+      while let Ok((n, from)) = sock_r1.recv_from(&mut buf) {
+        if drop_r1_task.get() {
+          continue;
+        }
+        if from == addr_srv {
+          if let Some(c) = cli_r1 {
+            let _ = sock_r1.send_to(&buf[..n], c);
+          }
+        } else {
+          cli_r1 = Some(from);
+          let _ = sock_r1.send_to(&buf[..n], addr_srv);
+        }
+      }
+      while let Ok((n, from)) = sock_r2.recv_from(&mut buf) {
+        if from == addr_srv {
+          if let Some(c) = cli_r2 {
+            let _ = sock_r2.send_to(&buf[..n], c);
+          }
+        } else {
+          cli_r2 = Some(from);
+          let _ = sock_r2.send_to(&buf[..n], addr_srv);
+        }
+      }
+      sleep(Duration::from_millis(1)).await;
+    }
+  });
+
   let dir = temp_conf_dir("failover-del-idem")?;
-  write_conf_files(&dir, &[addr], &[])?;
+  write_conf_files(&dir, &[addr_r1, addr_r2], &[])?;
   let cfg = load_conf_dir(&dir)?;
   let handle = connect_and_probe_obj(&cfg).await?;
 
-  // Attempt 0 deletes on server, stalls until failover probe releases it so server caches
-  // IDEM_DONE_OK(true); Attempt 1 retries with the exact same idem_key and receives true
-  // without re-executing `backing.delete`.
-  arm_delay.set(true);
+  arm_drop_r1.set(true);
   let deleted = handle.store().delete(&key, DeleteCond::any()).await?;
   assert!(deleted);
   assert_eq!(del_cnt.get(), 1);
   assert!(matches!(backing.head(&key).await, Err(ObjErr::NotFound)));
 
+  stop_relay.set(true);
   srv.begin_drain();
   let _ = fs::remove_dir_all(&dir);
   Ok(())

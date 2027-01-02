@@ -19,7 +19,7 @@ use anydb_kv_format::{
   VersionEdit, encode_manifest, encode_version_edit, manifest_edit_key, shard_manifest_key,
 };
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_compact::{CompactErr, SstId};
+use anydb_spi_compact::{CompactErr, CompactScheduler, SstId};
 use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, PutCond};
 use hio::Runtime;
 use sst_decode::decode_sst;

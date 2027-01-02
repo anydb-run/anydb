@@ -1,5 +1,6 @@
 //! Compaction plan generation with key-range overlap closure and canonical version ordering.
 
+use core::mem::take;
 use std::{
   cmp::Reverse,
   collections::{BTreeMap, BTreeSet},
@@ -69,11 +70,6 @@ impl SstMeta {
 
   pub(crate) fn valid_in(&self, domain: FilterKeyDomain) -> bool {
     !domain.cmp_keys(&self.min_key, &self.max_key).is_gt()
-  }
-
-  fn overlaps_range(&self, domain: FilterKeyDomain, min_key: &[u8], max_key: &[u8]) -> bool {
-    !domain.cmp_keys(&self.min_key, max_key).is_gt()
-      && !domain.cmp_keys(min_key, &self.max_key).is_gt()
   }
 }
 
@@ -493,11 +489,11 @@ impl CompactionPlanner {
       let sst = &index.snap.sst_li[idx];
       if cur_max.is_some_and(|m| self.domain.cmp_keys(&sst.min_key, m).is_gt()) {
         if !comp_blocked {
-          run_l0.extend(comp_l0.drain(..));
+          run_l0.append(&mut comp_l0);
         } else {
           comp_l0.clear();
           if run_l0.len() > best_run.len() {
-            best_run = core::mem::take(&mut run_l0);
+            best_run = take(&mut run_l0);
           } else {
             run_l0.clear();
           }
@@ -515,9 +511,9 @@ impl CompactionPlanner {
       }
     }
     if !comp_blocked {
-      run_l0.extend(comp_l0);
+      run_l0.append(&mut comp_l0);
     } else if run_l0.len() > best_run.len() {
-      best_run = core::mem::take(&mut run_l0);
+      best_run = take(&mut run_l0);
     }
     if run_l0.len() > best_run.len() {
       best_run = run_l0;

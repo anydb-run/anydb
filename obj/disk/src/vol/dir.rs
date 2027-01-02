@@ -6,7 +6,7 @@ use std::{
   rc::{Rc, Weak},
 };
 
-use anydb_spi_obj::{PinnedDirectFile, VolErr, VolKind, VolResult, VolStore};
+use anydb_spi_obj::{PinnedDirectFile, VolKind, VolResult, VolStore};
 
 mod extra;
 pub use extra::PinnedSegFile;
