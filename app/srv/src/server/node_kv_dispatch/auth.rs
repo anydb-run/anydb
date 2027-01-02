@@ -220,8 +220,8 @@ impl LeaseAuthority for NodeLeaseAuthority {
       prev_gen,
       ttl_ms,
     };
-    // Keep per-peer renewal failover well under the lease TTL so a dead peer never stalls recovery past expiry.
-    let renew_timeout = Some(Duration::from_millis((ttl_ms / 4).clamp(250, 2_500)));
+    // Scale per-peer renewal failover proportionally so small TTLs (e.g. 500ms) failover before expiry.
+    let renew_timeout = Some(Duration::from_millis((ttl_ms / 4).clamp(40, 2_500)));
     self
       .dispatch_grant(
         shard,

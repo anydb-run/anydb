@@ -69,12 +69,29 @@ use super::{
   NodeKvBootOpts,
 };
 #[cfg(feature = "role-kv")]
-use super::{KvNodeMesh, resolve_lease_ttl_ms};
+use super::{DEFAULT_LEASE_TTL_MS, KvNodeMesh};
 use crate::{
   config::DaemonCfg,
   error::{Error, Result},
   role::ResolvedRoles,
 };
+
+#[cfg(feature = "role-kv")]
+const MIN_LEASE_TTL_MS: u64 = 200;
+
+#[cfg(feature = "role-kv")]
+fn resolve_lease_ttl_ms(cfg: &DaemonCfg) -> Result<u64> {
+  match cfg.dir_services.lease_ttl_ms {
+    Some(0) => Err(Error::Invalid(String::from(
+      "consensus.lease_ttl_ms must be greater than zero",
+    ))),
+    Some(ms) if ms < MIN_LEASE_TTL_MS => Err(Error::Invalid(format!(
+      "consensus.lease_ttl_ms ({ms}) must be at least {MIN_LEASE_TTL_MS}ms"
+    ))),
+    Some(ms) => Ok(ms),
+    None => Ok(DEFAULT_LEASE_TTL_MS),
+  }
+}
 
 #[cfg(not(feature = "quic-mtls"))]
 fn ensure_plain_kv_gateway_allowed(cfg: &DaemonCfg) -> Result<()> {

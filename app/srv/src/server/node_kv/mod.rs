@@ -62,26 +62,12 @@ use super::{
   node_topo::{NodeShardCtrlCmd, NodeTopoCoord, WireShardGrant},
 };
 #[cfg(feature = "role-kv")]
-use crate::{
-  config::DaemonCfg,
-  error::{Error, Result},
-};
+use crate::error::{Error, Result};
 
 // Keep the unconfigured fallback at 15s so failover (<20s) and single-cycle
 // renew (<5.4s) bounds hold; production deployments can override via `consensus.lease_ttl_ms`.
 #[cfg(feature = "role-kv")]
 pub(super) const DEFAULT_LEASE_TTL_MS: u64 = 15_000;
-
-#[cfg(feature = "role-kv")]
-pub(super) fn resolve_lease_ttl_ms(cfg: &DaemonCfg) -> Result<u64> {
-  match cfg.dir_services.lease_ttl_ms {
-    Some(0) => Err(Error::Invalid(String::from(
-      "consensus.lease_ttl_ms must be greater than zero",
-    ))),
-    Some(ms) => Ok(ms),
-    None => Ok(DEFAULT_LEASE_TTL_MS),
-  }
-}
 /// Per-core lease control command (`IF158` fenced drain + acquire).
 #[cfg(feature = "role-kv")]
 pub enum CoreLeaseCmd {

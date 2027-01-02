@@ -8,7 +8,7 @@ use core::{
   result::Result as CoreResult,
   time::Duration,
 };
-use std::{net::SocketAddr, rc::Rc};
+use std::{net::SocketAddr, rc::Rc, time::Instant};
 
 use anydb_kv_shard::lease_rpc::{LeaseRpcResp, SVC_LEASE};
 use anydb_runtime_meta::ResolvedPeerMtlsCfg;
@@ -202,21 +202,31 @@ fn mp_has_live_control(mp: &MultiPathRpcClient<LeaseRpcConn>) -> bool {
     .any(|v| v.state != PathState::CircuitOpen)
 }
 
-async fn dial_lease_conn<Fut, E>(
+async fn dial_lease_conn<E: Display>(
   addr: SocketAddr,
-  fut: Fut,
-) -> CoreResult<(SocketAddr, LeaseRpcConn), String>
-where
-  Fut: Future<Output = CoreResult<LeaseRpcConn, E>>,
-  E: Display,
-{
-  match timeout(LEASE_CONNECT_TIMEOUT, fut).await {
-    Ok(Ok(conn)) => Ok((addr, conn)),
-    Ok(Err(err)) => Err(format!("connect {addr} failed: {err}")),
-    Err(_) => Err(format!(
-      "connect {addr} timed out after {LEASE_CONNECT_TIMEOUT:?}"
-    )),
+  connect_timeout: Duration,
+  fut: impl Future<Output = CoreResult<LeaseRpcConn, E>>,
+) -> CoreResult<(SocketAddr, LeaseRpcConn), String> {
+  let res = timeout(connect_timeout, fut)
+    .await
+    .map_err(|_| format!("connect {addr} timed out after {connect_timeout:?}"))?;
+  res
+    .map(|conn| (addr, conn))
+    .map_err(|err| format!("connect {addr} failed: {err}"))
+}
+
+fn collect_conns(
+  results: Vec<CoreResult<(SocketAddr, LeaseRpcConn), String>>,
+  last_err: &mut Option<String>,
+) -> Vec<(SocketAddr, LeaseRpcConn)> {
+  let mut conns = Vec::new();
+  for res in results {
+    match res {
+      Ok(conn) => conns.push(conn),
+      Err(err) => *last_err = Some(err),
+    }
   }
+  conns
 }
 
 impl RpcWitnessLeaseAuthority {
@@ -447,6 +457,7 @@ impl RpcWitnessLeaseAuthority {
   async fn get_client(
     &self,
     node_id: NodeId,
+    connect_timeout: Duration,
   ) -> CoreResult<Rc<MultiPathRpcClient<LeaseRpcConn>>, String> {
     #[cfg(not(feature = "quic-mtls"))]
     if self.inner.peer_mtls.borrow().is_some() {
@@ -486,17 +497,10 @@ impl RpcWitnessLeaseAuthority {
             RpcNetClass::Public => SpiNetClass::Public,
           },
         );
-        async move { dial_lease_conn(addr, ep.connect_addr(addr, nc, true)).await }
+        async move { dial_lease_conn(addr, connect_timeout, ep.connect_addr(addr, nc, true)).await }
       }))
       .await;
-      let mut conns = Vec::new();
-      for res in results {
-        match res {
-          Ok(conn) => conns.push(conn),
-          Err(err) => last_err = Some(err),
-        }
-      }
-      conns
+      collect_conns(results, &mut last_err)
     };
     #[cfg(not(feature = "quic-mtls"))]
     let fresh_conns: Vec<(SocketAddr, LeaseRpcConn)> = {
@@ -512,20 +516,11 @@ impl RpcWitnessLeaseAuthority {
           Err(err) => last_err = Some(err),
         }
       }
-      let results = join_all(
-        targets
-          .into_iter()
-          .map(|(addr, ep)| async move { dial_lease_conn(addr, ep.connect(addr)).await }),
-      )
+      let results = join_all(targets.into_iter().map(|(addr, ep)| async move {
+        dial_lease_conn(addr, connect_timeout, ep.connect(addr)).await
+      }))
       .await;
-      let mut conns = Vec::new();
-      for res in results {
-        match res {
-          Ok(conn) => conns.push(conn),
-          Err(err) => last_err = Some(err),
-        }
-      }
-      conns
+      collect_conns(results, &mut last_err)
     };
     let mut peers = self.inner.peers.borrow_mut();
     let slot = peers
@@ -649,16 +644,11 @@ impl RpcWitnessLeaseAuthority {
       };
       self.inner.active_idx.set(next);
     };
-    let pin_active = |pid: NodeId| {
-      if let Some(pos) = self
-        .inner
-        .peers
-        .borrow()
-        .iter()
-        .position(|s| s.node_id == pid)
-      {
-        self.inner.active_idx.set(pos);
-      }
+    let multi_peer = active_cnt > 1 || self.inner.peers.borrow().len() > 1;
+    let base_timeout = if multi_peer {
+      LEASE_RPC_TIMEOUT
+    } else {
+      LEASE_SINGLE_TIMEOUT
     };
     for pid in peer_order {
       let slot_live = {
@@ -680,7 +670,14 @@ impl RpcWitnessLeaseAuthority {
         continue;
       }
       active_seen += 1;
-      let mp = match self.get_client(pid).await {
+      let rpc_timeout = rpc_timeout_override
+        .filter(|_| active_cnt > 1)
+        .map_or(base_timeout, |v| v.min(base_timeout));
+      let attempt_dl = Instant::now() + rpc_timeout;
+      let mp = match self
+        .get_client(pid, LEASE_CONNECT_TIMEOUT.min(rpc_timeout))
+        .await
+      {
         Ok(mp) => mp,
         Err(err) => {
           log::warn!(
@@ -693,22 +690,20 @@ impl RpcWitnessLeaseAuthority {
           continue;
         }
       };
-      let multi_peer = active_cnt > 1 || self.inner.peers.borrow().len() > 1;
-      let plan = CallPlan::new(Plane::Control);
-      let rpc_timeout = if !multi_peer {
-        LEASE_SINGLE_TIMEOUT
-      } else if let Some(t) = rpc_timeout_override.filter(|_| active_cnt > 1) {
-        t.min(LEASE_RPC_TIMEOUT)
+      let call_rem = attempt_dl.saturating_duration_since(Instant::now());
+      let fut = mp.unary_with_plan(
+        CallPlan::new(Plane::Control),
+        SVC_LEASE,
+        method_id,
+        req,
+        CallOpts::default().with_timeout(call_rem),
+      );
+      let call_res = if call_rem.is_zero() {
+        Err(())
       } else {
-        LEASE_RPC_TIMEOUT
+        timeout(call_rem, fut).await.map_err(|_| ())
       };
-      let opts = CallOpts::default().with_timeout(rpc_timeout);
-      match timeout(
-        rpc_timeout,
-        mp.unary_with_plan(plan, SVC_LEASE, method_id, req, opts),
-      )
-      .await
-      {
+      match call_res {
         Ok(Ok(LeaseRpcResp::Err(err))) => {
           let derr = DriverErr::from(err);
           if matches!(
@@ -734,7 +729,15 @@ impl RpcWitnessLeaseAuthority {
         }
         Ok(Ok(resp)) => {
           self.clear_fail(pid);
-          pin_active(pid);
+          if let Some(pos) = self
+            .inner
+            .peers
+            .borrow()
+            .iter()
+            .position(|s| s.node_id == pid)
+          {
+            self.inner.active_idx.set(pos);
+          }
           return Ok(resp);
         }
         Err(_)
@@ -754,15 +757,14 @@ impl RpcWitnessLeaseAuthority {
           }
           self.mark_fail(pid);
           step_after(pid);
-          if failover_on_sent_err {
-            last_err.get_or_insert(DriverErr::NoQuorum);
-            continue;
+          if !failover_on_sent_err {
+            return match last_err {
+              Some(err) => Err(err),
+              None => Err(DriverErr::NoQuorum),
+            };
           }
-          return Err(if let Some(err) = last_err {
-            err
-          } else {
-            DriverErr::NoQuorum
-          });
+          last_err.get_or_insert(DriverErr::NoQuorum);
+          continue;
         }
         Ok(Err(err)) => {
           self.drop_conn(pid);

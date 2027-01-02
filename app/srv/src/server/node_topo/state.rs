@@ -199,37 +199,11 @@ impl TopoState {
   }
 
   #[cfg(feature = "role-consensus")]
-  pub(super) fn retired_grants_for(&self, owner: NodeId) -> Vec<(u64, u64)> {
-    self
-      .retired_grant_map
-      .iter()
-      .filter_map(|(&shard, &(grant_owner, epoch))| {
-        (grant_owner == owner).then_some((shard.0, epoch.0))
-      })
-      .collect()
-  }
-
-  #[cfg(feature = "role-consensus")]
-  pub(super) fn owned_grants_for(&self, owner: NodeId) -> Vec<(u64, u64)> {
-    self
-      .shard_override_owner_map
-      .iter()
-      .filter_map(|(&shard, &grant_owner)| {
-        if grant_owner != owner {
-          return None;
-        }
-        let (cur_owner, epoch) = self.view.match_shard_override(shard, DeadlineMs(0))?;
-        (cur_owner == owner).then_some((shard.0, epoch.0))
-      })
-      .collect()
-  }
-
-  #[cfg(feature = "role-consensus")]
   pub(super) fn retire_grant(&mut self, shard: ShardId, owner: NodeId, epoch: Epoch) {
     if self
       .view
       .shard_max_epoch(shard)
-      .is_some_and(|cur| cur >= epoch)
+      .is_some_and(|cur| cur > epoch)
     {
       return;
     }
@@ -244,10 +218,7 @@ impl TopoState {
 
   fn prune_retired_for(&mut self, shard: ShardId) {
     if let Some(&(_, ep)) = self.retired_grant_map.get(&shard)
-      && self
-        .view
-        .shard_max_epoch(shard)
-        .is_some_and(|cur| cur >= ep)
+      && self.view.shard_max_epoch(shard).is_some_and(|cur| cur > ep)
     {
       self.retired_grant_map.remove(&shard);
     }
@@ -256,7 +227,7 @@ impl TopoState {
   fn prune_all_retired(&mut self) {
     self
       .retired_grant_map
-      .retain(|&shard, &mut (_, ep)| self.view.shard_max_epoch(shard).is_none_or(|cur| cur < ep));
+      .retain(|&shard, &mut (_, ep)| self.view.shard_max_epoch(shard).is_none_or(|cur| cur <= ep));
   }
 
   #[cfg(feature = "role-consensus")]
@@ -319,6 +290,7 @@ impl TopoState {
 
   pub(super) fn register_waiter(&mut self, min_ver: u64, reply: SyncWaiterReply) -> RegWaiterOut {
     if self.view.ver().0 > min_ver {
+      // reason: waiter may drop concurrently before receiving immediate snapshot
       let _ = reply.try_send(Ok(self.sync_since(min_ver)));
       return Ok(None);
     }

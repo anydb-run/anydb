@@ -473,3 +473,140 @@ fn cs1_31_revoke_down_leases_orders_by_ttl_ms() -> super::TestResult {
     Ok(())
   }))
 }
+
+#[test]
+fn cs1_31_surviving_witness_takes_over_announced_down_lease_after_proposer_stop()
+-> super::TestResult {
+  Runtime::new()?.block_on(Box::pin(async {
+    let dir1 = TempDir::new("cs1_31_takeover_w1")?;
+    let dir2 = TempDir::new("cs1_31_takeover_w2")?;
+    let dir3 = TempDir::new("cs1_31_takeover_w3")?;
+    let [b1, b2, b3] = [free_peer_block()?, free_peer_block()?, free_peer_block()?];
+    let peers = vec![
+      (1_u32, peer_offset(b1, 2)),
+      (2_u32, peer_offset(b2, 2)),
+      (3_u32, peer_offset(b3, 2)),
+    ];
+
+    let mut handles = Vec::new();
+    let mut stops = Vec::new();
+    for (nid, base, dir) in [
+      (1_u32, b1, dir1.path()),
+      (2_u32, b2, dir2.path()),
+      (3_u32, b3, dir3.path()),
+    ] {
+      let (mut cfg, roles) = witness_cfg(dir, base, Some(8), Some(50))?;
+      cfg.engine.shared.node_id = Some(nid);
+      cfg.node.consensus_peer_li = peers.clone();
+      let stop = Shutdown::new();
+      let h = boot_node_witness_with_relay_and_cluster_identity(
+        &cfg,
+        roles,
+        WitnessBootOpts {
+          node_id: nid,
+          core_idx: 0,
+          relay: Some(WitnessRelayMesh::new(1)),
+          cluster_identity: None,
+        },
+        &stop,
+      )
+      .await?
+      .ok_or("missing witness handle")?;
+      stops.push(stop);
+      handles.push(h);
+    }
+
+    let ep = loopback_ep(24)?;
+    let conn1 = ep.connect(peers[0].1).await?;
+    let conn2 = ep.connect(peers[1].1).await?;
+    let rpc1 = RpcClient::new(conn1.clone());
+    let rpc2 = RpcClient::new(conn2.clone());
+
+    let (loc, ep_li) = wire_net(19_863)?;
+    let alloc: WireAllocIncResp = rpc1
+      .unary_with_opts(
+        SVC_TOPO,
+        M_TOPO_ALLOC_INC,
+        &WireAllocIncReq {
+          id: 9,
+          locality: loc,
+          endpoint_li: ep_li,
+          roles: NodeRoleMask::DATA.raw(),
+          ready_roles: NodeRoleMask::DATA.raw(),
+          active: true,
+          now_ms: 1,
+        },
+        CallOpts::default().with_timeout(TIMEOUT),
+      )
+      .await?;
+    assert!(alloc.ok);
+
+    // Publish and announce shard 3 for node 9 (so shard_max_epoch == epoch).
+    publish_test_lease(&rpc1, 3, 9, 1_000).await?;
+    let upsert: WireSyncResp = rpc1
+      .unary_with_opts(
+        SVC_TOPO,
+        M_TOPO_LIFECYCLE,
+        &WireLifecycleReq::UpsertGrant {
+          shard_id: 3,
+          owner: 9,
+          epoch: 1,
+        },
+        CallOpts::default().with_timeout(TIMEOUT),
+      )
+      .await?;
+    assert!(matches!(upsert, WireSyncResp::Snapshot { .. }));
+
+    // Heartbeat ONLY to w1 so w1 initiates MarkDown(9) when the lease TTL has not expired yet.
+    let hb: WireHeartbeatResp = rpc1
+      .unary_with_opts(
+        SVC_TOPO,
+        M_TOPO_HEARTBEAT,
+        &WireHeartbeatReq {
+          node_id: 9,
+          incarnation: 1,
+        },
+        CallOpts::default().with_timeout(TIMEOUT),
+      )
+      .await?;
+    assert!(hb.ok);
+
+    // Wait until w2 observes node 9 marked Down, then stop w1 immediately before 1_000ms TTL elapses.
+    timeout(Duration::from_secs(12), async {
+      loop {
+        let (_, snap) = fetch_snapshot_from_seeds(&[peers[1].1], 0).await?;
+        if snap
+          .member_li
+          .iter()
+          .any(|m| m.id == NodeId(9) && m.state == MemberState::Down)
+        {
+          break Ok::<_, Box<dyn Error>>(());
+        }
+        sleep(Duration::from_millis(25)).await;
+      }
+    })
+    .await??;
+
+    conn1.close().await;
+    stops[0].trigger();
+    let _ = timeout(TIMEOUT, handles.remove(0)).await?;
+
+    // Surviving quorum (w2/w3) must take over revoke_down_leases and clear shard 3.
+    timeout(Duration::from_secs(12), async {
+      while view_lease_owner(&rpc2, 3).await?.is_some() {
+        sleep(Duration::from_millis(40)).await;
+      }
+      Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+
+    conn2.close().await;
+    for stop in &stops[1..] {
+      stop.trigger();
+    }
+    for h in handles {
+      let _ = timeout(TIMEOUT, h).await?;
+    }
+    Ok(())
+  }))
+}

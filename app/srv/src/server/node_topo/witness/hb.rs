@@ -1,5 +1,8 @@
 //! Heartbeat monitoring, lease revocation on failure, and witness topo proposal helpers.
 
+#[path = "hb/revoke.rs"]
+mod revoke;
+
 use core::{
   cell::{Cell, RefCell},
   future::{Future, pending},
@@ -8,19 +11,20 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_cluster_consensus::lease_sm::{
-  host::{EarlyOutcomeRing, WitnessLeaseOp},
-  rpc::LeaseRpcResp,
-};
+use anydb_cluster_consensus::lease_sm::host::EarlyOutcomeRing;
 use anydb_net::Shutdown;
 use anydb_spi_cluster::MemberState;
 use anydb_spi_type::{NodeId, TopoVer};
 use hio_chan::mpmc;
 use hio_ctrl::{BackoffState, ExpBackoff};
-use hio_exec::{Either, cold_pin, join_wave, select, sleep, try_spawn_local_in};
+use hio_exec::{Either, cold_pin, select, sleep, try_spawn_local_in};
 use hio_sync::{AbortSource, AbortToken, Gate, Notify, Semaphore};
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
+use self::revoke::{
+  claim_pending_revokes_for, collect_due_pending_revokes, release_inflight_revokes,
+  revoke_down_leases,
+};
 use super::{
   super::{
     DEFAULT_VIRTUAL_SHARD_CNT, ROUTE_ALG_MEMENTO_V1,
@@ -29,7 +33,7 @@ use super::{
     state::{TopoMutOut, TopoState},
     witness_rpc::WitnessTopoRpcHandler,
   },
-  DropGuard, HbEntry, WireTopoCmd, WireTopoLog, WitnessTopoHooks, WitnessTopoHost, elapsed_ms_sat,
+  DropGuard, HbEntry, WireTopoCmd, WireTopoLog, WitnessTopoHooks, WitnessTopoHost,
 };
 use crate::{
   config::DaemonCfg,
@@ -53,7 +57,6 @@ const TOMBSTONE_PRESSURE_COOLDOWN: Duration = Duration::from_secs(1);
 const DOWN_RETRY_INIT: Duration = Duration::from_millis(250);
 const DOWN_RETRY_MAX: Duration = Duration::from_secs(10);
 const MAX_HB_INFLIGHT_TASKS: usize = 128;
-const REVOKE_WAVE_WIDTH: usize = 16;
 
 pub(super) fn new_down_retry_backoff() -> BackoffState {
   ExpBackoff::from_duration(DOWN_RETRY_INIT, DOWN_RETRY_MAX).state()
@@ -106,8 +109,21 @@ fn next_sweep_wait(host: &WitnessTopoHost, now: Instant) -> Option<Duration> {
     .view
     .shard_tombstone_len()
     .saturating_add(host.state.view.prefix_tombstone_len());
-  let best: Option<Duration> = (tomb_cnt > 0).then_some(TOPO_GC_INTERVAL);
-  if host.fenced || host.hb_map.is_empty() {
+  let mut best: Option<Duration> = (tomb_cnt > 0).then_some(TOPO_GC_INTERVAL);
+  if host.fenced {
+    return best;
+  }
+  for (&sid, entry) in &host.pending_revoke_map {
+    if host.inflight_revoke_set.contains(&sid) {
+      continue;
+    }
+    let rem = entry
+      .ready_at
+      .saturating_duration_since(now)
+      .max(Duration::from_millis(10));
+    best = Some(best.map_or(rem, |prev| prev.min(rem)));
+  }
+  if host.hb_map.is_empty() {
     return best;
   }
   let mut hb_due = HEARTBEAT_TIMEOUT;
@@ -315,122 +331,6 @@ async fn propose_topo_cmd_inner(
   }
 }
 
-async fn revoke_down_leases(
-  host: &Rc<RefCell<WitnessTopoHost>>,
-  nid: NodeId,
-  shards: Vec<(u64, u64)>,
-  stop: &Shutdown,
-  abort_tok: &AbortToken,
-) {
-  if shards.is_empty() || stop.hit() || abort_tok.is_aborted() {
-    return;
-  }
-  let relay = host.borrow().relay.clone();
-  let view_futs = shards.into_iter().map(|(shard, old_ep)| {
-    let relay = relay.clone();
-    let stop = stop.clone();
-    let abort_tok = abort_tok.clone();
-    async move {
-      let op = WitnessLeaseOp::View { shard, sync: true };
-      let resp = match select(
-        select(stop.wait(), abort_tok.aborted()),
-        relay.call_lease(op),
-      )
-      .await
-      {
-        Either::Left(_) => return None,
-        Either::Right(resp) => resp,
-      };
-      if let LeaseRpcResp::View(Some(lv)) = resp
-        && lv.owner == Some(nid.0)
-        && lv.epoch <= old_ep
-      {
-        Some((shard, old_ep, lv.ttl_ms))
-      } else {
-        None
-      }
-    }
-  });
-  let mut pending: Vec<(u64, u64, u64)> = match select(
-    select(stop.wait(), abort_tok.aborted()),
-    join_wave(view_futs, REVOKE_WAVE_WIDTH),
-  )
-  .await
-  {
-    Either::Left(_) => return,
-    Either::Right(list) => list.into_iter().flatten().collect(),
-  };
-  if pending.is_empty() {
-    return;
-  }
-  pending.sort_unstable_by_key(|&(_, _, ttl_ms)| ttl_ms);
-  let started = Instant::now();
-  let mut idx = 0_usize;
-  while idx < pending.len() {
-    let target_ttl = pending[idx].2;
-    let rem = Duration::from_millis(target_ttl).saturating_sub(started.elapsed());
-    if !rem.is_zero()
-      && matches!(
-        select(select(stop.wait(), abort_tok.aborted()), sleep(rem)).await,
-        Either::Left(_)
-      )
-    {
-      return;
-    }
-    let elapsed_ms = elapsed_ms_sat(started).max(target_ttl);
-    let batch_start = idx;
-    while idx < pending.len() && pending[idx].2 <= elapsed_ms {
-      idx += 1;
-    }
-    let revoke_futs = pending[batch_start..idx].iter().map(|&(shard, old_ep, _)| {
-      let relay = relay.clone();
-      let stop = stop.clone();
-      let abort_tok = abort_tok.clone();
-      async move {
-        let op = WitnessLeaseOp::View { shard, sync: true };
-        let resp = match select(
-          select(stop.wait(), abort_tok.aborted()),
-          relay.call_lease(op),
-        )
-        .await
-        {
-          Either::Left(_) => return,
-          Either::Right(resp) => resp,
-        };
-        if let LeaseRpcResp::View(Some(lv)) = resp
-          && lv.owner == Some(nid.0)
-          && lv.epoch <= old_ep
-        {
-          let rev = WitnessLeaseOp::Revoke {
-            shard,
-            owner: nid.0,
-            epoch: lv.epoch,
-            seq: lv.seq,
-          };
-          if let Either::Right(LeaseRpcResp::Err(err)) = select(
-            select(stop.wait(), abort_tok.aborted()),
-            relay.call_lease(rev),
-          )
-          .await
-          {
-            log::debug!("witness revoke failed for {}: {err:?}", nid.0);
-          }
-        }
-      }
-    });
-    if matches!(
-      select(
-        select(stop.wait(), abort_tok.aborted()),
-        join_wave(revoke_futs, REVOKE_WAVE_WIDTH),
-      )
-      .await,
-      Either::Left(_)
-    ) {
-      return;
-    }
-  }
-}
-
 async fn handle_expired_hb(
   host: Rc<RefCell<WitnessTopoHost>>,
   nid: NodeId,
@@ -438,13 +338,6 @@ async fn handle_expired_hb(
   stop: Shutdown,
   abort_tok: AbortToken,
 ) -> Result<()> {
-  // Snapshot announced overrides before `MarkDown` clears them, then merge any unannounced leases.
-  let mut by_shard: HashMap<u64, u64> = host
-    .borrow()
-    .state
-    .owned_grants_for(nid)
-    .into_iter()
-    .collect();
   let cmd = WireTopoCmd::MarkDown {
     id: nid.0,
     incarnation: inc,
@@ -471,19 +364,13 @@ async fn handle_expired_hb(
       h.hb_wake.notify_one();
     }
     if res.is_ok() {
-      for (sid, ep) in h.state.retired_grants_for(nid) {
-        by_shard
-          .entry(sid)
-          .and_modify(|cur| *cur = (*cur).max(ep))
-          .or_insert(ep);
-      }
-      by_shard.into_iter().collect()
+      claim_pending_revokes_for(&mut h, nid)
     } else {
       Vec::new()
     }
   };
   if !shards.is_empty() {
-    revoke_down_leases(&host, nid, shards, &stop, &abort_tok).await;
+    revoke_down_leases(host, nid, shards, stop, abort_tok).await;
   }
   Ok(())
 }
@@ -514,6 +401,8 @@ pub(in super::super) fn boot_witness_topo_impl(
     committed_slot: None,
     hb_map: HashMap::new(),
     inflight_down_map: HashMap::new(),
+    pending_revoke_map: HashMap::new(),
+    inflight_revoke_set: HashSet::new(),
     hb_wake: Rc::clone(&hb_wake),
     drain_batch: DrainBatchMachine::new(),
     drain_wake: Rc::new(Notify::new()),
@@ -583,6 +472,32 @@ pub(in super::super) fn boot_witness_topo_impl(
             if h.inflight_down_map.get(&nid).copied() == Some(inc) {
               h.inflight_down_map.remove(&nid);
             }
+          }
+        }
+        for (nid, shards) in collect_due_pending_revokes(&sweep_host, Instant::now()) {
+          let Ok(permit) = sweep_sem.try_acquire_owned(1) else {
+            release_inflight_revokes(&sweep_host, &shards);
+            continue;
+          };
+          let Ok(guard) = sweep_gate.enter_owned() else {
+            release_inflight_revokes(&sweep_host, &shards);
+            break;
+          };
+          let task = revoke_down_leases(
+            Rc::clone(&sweep_host),
+            nid,
+            shards.clone(),
+            sweep_stop.clone(),
+            sweep_tok.clone(),
+          );
+          if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
+            let _permit = permit;
+            let _guard = guard;
+            task.await;
+            Ok::<(), Error>(())
+          }) {
+            log::warn!("witness pending revoke spawn failed {}: {err}", nid.0);
+            release_inflight_revokes(&sweep_host, &shards);
           }
         }
         let compact_target = next_compact_target(&sweep_host.borrow(), &mut gc_state);

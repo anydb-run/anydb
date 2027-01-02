@@ -205,6 +205,13 @@ pub async fn acquire_startup<L: LeaseSpi + Clone>(
           );
           continue;
         }
+        Err(AcquireErr::StaleEpoch { detail, .. }) => {
+          log::info!(
+            "kv boot skipping startup shard {sid} on node {}: peer advanced epoch ({detail})",
+            spi_node.0
+          );
+          continue;
+        }
         Err(err) => return Err(Error::Server(err.to_string())),
       }
       startup

@@ -3,7 +3,7 @@
 #[path = "witness/hb.rs"]
 mod hb;
 
-use core::{cell::RefCell, future::Future, pin::Pin};
+use core::{cell::RefCell, future::Future, pin::Pin, time::Duration};
 use std::{rc::Rc, time::Instant};
 
 use anydb_cluster_consensus::{
@@ -15,13 +15,13 @@ use anydb_spi_cluster::{
   DriverErr as SpiDriverErr, DriverResult as SpiDriverResult, MemberState, NodeRoleMask,
   Slot as SpiSlot, ValueKey as SpiValueKey,
 };
-use anydb_spi_type::{Epoch, NodeId, ShardId, TopoVer};
+use anydb_spi_type::{DeadlineMs, Epoch, NodeId, ShardId, TopoVer};
 pub(super) use hb::{boot_witness_topo_impl, propose_topo_cmd, propose_topo_cmd_with_cancel};
 use hio::PlatDriver;
 use hio_quic_plain::PlainStream;
 use hio_rpc::{CallCtx, RpcFrame, RpcResult, RpcStream};
 use hio_sync::Notify;
-use ihash::HashMap;
+use ihash::{HashMap, HashSet};
 
 pub use super::format::{WireIncarnationHwm, WireTopoSnapshotBlob};
 use super::{
@@ -202,6 +202,13 @@ pub(super) struct HbEntry {
 
 pub(super) type ReqKey = (u64, u64);
 
+#[derive(Clone, Copy)]
+pub(super) struct PendingRevoke {
+  pub(super) owner: NodeId,
+  pub(super) epoch: Epoch,
+  pub(super) ready_at: Instant,
+}
+
 pub(super) struct WitnessTopoHost {
   pub(super) node_id: u32,
   pub(super) incarnation: u64,
@@ -216,6 +223,8 @@ pub(super) struct WitnessTopoHost {
   pub(super) committed_slot: Option<SpiSlot>,
   pub(super) hb_map: HashMap<NodeId, HbEntry>,
   pub(super) inflight_down_map: HashMap<NodeId, u64>,
+  pub(super) pending_revoke_map: HashMap<ShardId, PendingRevoke>,
+  pub(super) inflight_revoke_set: HashSet<ShardId>,
   pub(super) hb_wake: Rc<Notify>,
   pub(super) drain_batch: DrainBatchMachine,
   pub(super) drain_wake: Rc<Notify>,
@@ -417,17 +426,88 @@ impl WitnessTopoHost {
         let raw = lease_sm
           .try_export_snapshot()
           .map_err(|e| Error::Server(e.to_string()))?;
+        let queue_revoke = self
+          .state
+          .view
+          .member(nid)
+          .is_some_and(|m| m.state == MemberState::Down || m.incarnation > prev_inc);
+        let take_over_at = Instant::now() + Duration::from_millis(150);
         for (shard, entry) in decode_snapshot(&raw).map_err(|e| Error::Server(e.to_string()))? {
           if let ShardLeaseState::Serviceable { owner, epoch, .. }
           | ShardLeaseState::Pending { owner, epoch } = entry.state
             && owner == nid.0
           {
-            self.state.retire_grant(ShardId(shard), nid, Epoch(epoch));
+            let sid = ShardId(shard);
+            let ep = Epoch(epoch);
+            self.state.retire_grant(sid, nid, ep);
+            if queue_revoke
+              && self
+                .pending_revoke_map
+                .get(&sid)
+                .is_none_or(|prev| prev.owner != nid || ep > prev.epoch)
+            {
+              self.pending_revoke_map.insert(
+                sid,
+                PendingRevoke {
+                  owner: nid,
+                  epoch: ep,
+                  ready_at: take_over_at,
+                },
+              );
+            }
           }
         }
       }
     }
+    self.prune_pending_revokes();
     Ok(out)
+  }
+
+  fn prune_pending_revokes(&mut self) {
+    self.pending_revoke_map.retain(|&sid, entry| {
+      self
+        .state
+        .view
+        .shard_max_epoch(sid)
+        .is_none_or(|cur| cur <= entry.epoch)
+        && self
+          .state
+          .view
+          .match_shard_override(sid, DeadlineMs(0))
+          .is_none_or(|(o, ep)| o == entry.owner && ep <= entry.epoch)
+    });
+  }
+
+  fn seed_pending_revokes_after_snapshot(&mut self) {
+    let now = Instant::now();
+    for (shard, owner, epoch) in self.state.retired_grant_entries() {
+      let sid = ShardId(shard);
+      let nid = NodeId(owner);
+      let ep = Epoch(epoch);
+      if self
+        .state
+        .view
+        .member(nid)
+        .is_some_and(|m| m.state == MemberState::Draining)
+      {
+        continue;
+      }
+      if self
+        .pending_revoke_map
+        .get(&sid)
+        .is_none_or(|prev| prev.owner != nid || ep > prev.epoch)
+      {
+        self.pending_revoke_map.insert(
+          sid,
+          PendingRevoke {
+            owner: nid,
+            epoch: ep,
+            ready_at: now,
+          },
+        );
+      }
+    }
+    self.prune_pending_revokes();
   }
 
   fn encode_snapshot(&self) -> Vec<u8> {
@@ -440,7 +520,9 @@ impl WitnessTopoHost {
       &mut self.drain_batch,
       &self.drain_wake,
       bytes,
-    )
+    )?;
+    self.seed_pending_revokes_after_snapshot();
+    Ok(())
   }
 
   fn shutdown_pending(&mut self, reason: &str) {
@@ -448,6 +530,8 @@ impl WitnessTopoHost {
     self.early_drop_ring = EarlyOutcomeRing::default();
     self.hb_map.clear();
     self.inflight_down_map.clear();
+    self.pending_revoke_map.clear();
+    self.inflight_revoke_set.clear();
     for (_, tx) in self.pending_map.drain() {
       send_mut_reply(tx, Err(Error::Server(reason.to_owned())));
     }
