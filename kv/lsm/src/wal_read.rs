@@ -4,8 +4,8 @@ use core::{cell::RefCell, fmt};
 use std::{collections::BTreeSet, rc::Rc};
 
 use anydb_kv_format::{
-  FormatErr, ShardBackupSpanMeta, WalRecord, decode_sealed_wal_strict, join_bounded,
-  sealed_wal_last_seq, wal_segment_precedes_by_next,
+  FormatErr, SealedWalCheckErr, ShardBackupSpanMeta, WalRecord, decode_sealed_wal_strict,
+  join_bounded, sealed_wal_last_seq, validate_wal_seq_range, wal_segment_precedes_by_next,
 };
 use anydb_spi_cache::BlockCache;
 use anydb_spi_obj::{
@@ -276,31 +276,11 @@ pub struct WalWindowMeta {
   pub pending_li: Vec<WalRecord>,
 }
 
-fn validate_wal_seq_range(expected_start: u64, rec_li: &[WalRecord]) -> LsmResult<()> {
-  let Some(first) = rec_li.first() else {
-    return Err(LsmErr::Format(FormatErr::Truncated));
-  };
-  let mut expected = expected_start;
-  if first.seq != expected {
-    return Err(LsmErr::WalSequence {
-      expected,
-      actual: first.seq,
-    });
+fn map_sealed_wal_err(err: SealedWalCheckErr) -> LsmErr {
+  match err {
+    SealedWalCheckErr::Format(e) => LsmErr::Format(e),
+    SealedWalCheckErr::Sequence { expected, actual } => LsmErr::WalSequence { expected, actual },
   }
-  WalRecord::validate_ops(first.op_li())?;
-  for rec in &rec_li[1..] {
-    expected = expected
-      .checked_add(1)
-      .ok_or(LsmErr::Format(FormatErr::WalTooLarge))?;
-    if rec.seq != expected {
-      return Err(LsmErr::WalSequence {
-        expected,
-        actual: rec.seq,
-      });
-    }
-    WalRecord::validate_ops(rec.op_li())?;
-  }
-  Ok(())
 }
 
 fn sealed_index_snapshot(st: &mut LsmState) -> Rc<[(u64, ObjKey)]> {
@@ -465,7 +445,7 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
       }
       Err(e) => return Err(map_obj_err(e)),
     };
-    let last_seq = sealed_wal_last_seq(&obj_data.data)?;
+    let last_seq = sealed_wal_last_seq(&obj_data.data, first_seq).map_err(map_sealed_wal_err)?;
     Ok(Some(last_seq))
   }
 
@@ -691,8 +671,7 @@ impl<O: ObjStore, D, C> LsmEngine<O, D, C> {
     let byte_len = obj_data.data.len();
     let record_li = decode_sealed_wal_strict(&obj_data.data)?;
     // Validate sequence continuity and entry bounds before admitting into the shared cache.
-    validate_wal_seq_range(first_seq, &record_li)?;
-    let last_seq = record_li.last().map_or(first_seq, |r| r.seq);
+    let last_seq = validate_wal_seq_range(first_seq, &record_li).map_err(map_sealed_wal_err)?;
     let record_li: Rc<[WalRecord]> = Rc::from(record_li);
     let seg = CachedWalSeg {
       first_seq,

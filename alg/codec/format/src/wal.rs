@@ -659,12 +659,55 @@ pub const fn wal_segment_precedes_by_next(next_first_seq: Option<u64>, wm: u64) 
   }
 }
 
-/// Strictly decodes a non-empty sealed WAL segment and returns its highest record sequence number.
-///
-/// Rejects empty payloads, truncated tails (`FormatErr::Truncated`), and any corrupt frame header,
-/// checksum, or operation bounds.
-pub fn sealed_wal_last_seq(raw: &[u8]) -> FormatResult<u64> {
-  let record_li = decode_sealed_wal_strict(raw)?;
-  let last = record_li.last().ok_or(FormatErr::Truncated)?;
-  Ok(last.seq)
+/// Error returned when checking a sealed WAL segment against its expected starting sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SealedWalCheckErr {
+  /// Wire format, CRC, truncation, or column limit violation.
+  Format(FormatErr),
+  /// Frame sequence diverged from the expected contiguous starting sequence.
+  Sequence {
+    /// Expected contiguous WAL sequence number.
+    expected: u64,
+    /// Actual WAL sequence number observed in the decoded frame.
+    actual: u64,
+  },
+}
+
+/// Validates that `rec_li` is non-empty, starts at `expected_start`, increments monotonically
+/// without gaps, and satisfies `WalRecord::validate_ops`, returning the highest sequence.
+pub fn validate_wal_seq_range(
+  expected_start: u64,
+  rec_li: &[WalRecord],
+) -> Result<u64, SealedWalCheckErr> {
+  let Some(first) = rec_li.first() else {
+    return Err(SealedWalCheckErr::Format(FormatErr::Truncated));
+  };
+  let mut expected = expected_start;
+  if first.seq != expected {
+    return Err(SealedWalCheckErr::Sequence {
+      expected,
+      actual: first.seq,
+    });
+  }
+  WalRecord::validate_ops(first.op_li()).map_err(SealedWalCheckErr::Format)?;
+  for rec in &rec_li[1..] {
+    expected = expected
+      .checked_add(1)
+      .ok_or(SealedWalCheckErr::Format(FormatErr::WalTooLarge))?;
+    if rec.seq != expected {
+      return Err(SealedWalCheckErr::Sequence {
+        expected,
+        actual: rec.seq,
+      });
+    }
+    WalRecord::validate_ops(rec.op_li()).map_err(SealedWalCheckErr::Format)?;
+  }
+  Ok(expected)
+}
+
+/// Strictly decodes a sealed WAL segment, validates starting sequence `expected_first_seq`,
+/// strict `+1` sequence continuity, and op bounds, and returns its highest sequence number.
+pub fn sealed_wal_last_seq(raw: &[u8], expected_first_seq: u64) -> Result<u64, SealedWalCheckErr> {
+  let record_li = decode_sealed_wal_strict(raw).map_err(SealedWalCheckErr::Format)?;
+  validate_wal_seq_range(expected_first_seq, &record_li)
 }

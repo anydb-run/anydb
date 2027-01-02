@@ -117,19 +117,6 @@ impl WriteGates {
       .await
   }
 
-  /// Acquires exclusive `(shard_id, key)` serialization gates from borrowed slices in sorted order.
-  pub async fn acquire_key_gate_slices(
-    &self,
-    shard_id: u64,
-    sorted_key_li: &[&[u8]],
-  ) -> Vec<GatePermit> {
-    let mut guard_li = Vec::with_capacity(sorted_key_li.len().saturating_add(1));
-    for &key in sorted_key_li {
-      guard_li.push(self.acquire_key_gate(shard_id, key).await);
-    }
-    guard_li
-  }
-
   /// Acquires exclusive `(shard_id, key)` serialization gates in sorted key order.
   pub async fn acquire_key_gate_li(
     &self,

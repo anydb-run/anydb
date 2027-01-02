@@ -3,7 +3,6 @@
 use core::{
   array,
   cell::OnceCell,
-  cmp::Ordering,
   future::{Future, poll_fn},
   mem,
   pin::Pin,
@@ -27,11 +26,12 @@ use super::{
 use crate::{
   engine::LsmEngine,
   error::{LsmErr, LsmResult},
-  keys::{compare_domain_keys, domain_max, domain_min, sst_obj_key},
+  keys::{domain_max, sst_obj_key},
   read::{
     BlockReq, BlockSlice, decode_data_slice, decode_filter_slice, decode_index_slice,
     record_tier_read,
   },
+  read_tail::FilterProbe,
 };
 
 pub(super) const MAX_INFLIGHT_SLOTS: usize = 8;
@@ -155,12 +155,20 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
       Loaded(BlockSlice<B>),
       Fetch { off: u64, len: u32 },
     }
+    let scan_probe = FilterProbe::Scan {
+      domain: self.domain,
+      start: self.start,
+      end: self.end,
+      min_key: self.meta.min_key.as_slice(),
+      max_key: self.meta.max_key.as_slice(),
+      prefix_hint: self.prefix_hint,
+      point_prefix: self.point_prefix,
+    };
     let (filter_raw, preloaded_index) = if self.point_prefix.is_some() || self.prefix_hint.is_some()
     {
-      let probe_key = self.point_prefix.map(|(pfx, _)| pfx);
       let (footer, tail_meta) = self
         .engine
-        .fetch_footer_inner(obj_key, self.meta, None, probe_key)
+        .fetch_footer_inner(obj_key, self.meta, None, Some(scan_probe))
         .await?;
       let filter_raw = match tail_meta.filter {
         Some(slice) => slice,
@@ -193,32 +201,9 @@ impl<'a, O: ObjStore, D, C: BlockCache> SstStream<'a, O, D, C> {
       (filter_raw, PreloadedIndex::Loaded(index_raw))
     };
     let filter = decode_filter_slice(&filter_raw)?;
-    if filter.key_domain() == self.domain {
-      if let Some((pfx, pfx_hash)) = self.point_prefix
-        && filter.key_domain() == FilterKeyDomain::UserKeyPrefix
-        && !filter.may_contain_prefix_hash(pfx, self.end, pfx_hash)
-      {
-        self.state = SstCursorState::Exhausted;
-        return Ok(());
-      }
-      if let Some(prefix) = self.prefix_hint
-        && !filter.may_contain_prefix(prefix)
-      {
-        self.state = SstCursorState::Exhausted;
-        return Ok(());
-      }
-      let lo = domain_max(self.domain, self.start, self.meta.min_key.as_slice());
-      let hi = if self.end.is_empty() {
-        self.meta.max_key.as_slice()
-      } else {
-        domain_min(self.domain, self.meta.max_key.as_slice(), self.end)
-      };
-      if compare_domain_keys(self.domain, lo, hi) != Ordering::Greater
-        && !filter.may_have_range(lo, hi)
-      {
-        self.state = SstCursorState::Exhausted;
-        return Ok(());
-      }
+    if !scan_probe.matches(&filter) {
+      self.state = SstCursorState::Exhausted;
+      return Ok(());
     }
     let index_raw = match preloaded_index {
       PreloadedIndex::Loaded(slice) => slice,

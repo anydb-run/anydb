@@ -24,6 +24,7 @@ use crate::{
   error::{LsmErr, LsmResult},
   keys::{ObjBlockLoader, SstReadSession, map_obj_err, sst_obj_key},
   point_cands::PointCands,
+  read_tail::FilterProbe,
 };
 
 pub(crate) struct BlockReq {
@@ -286,7 +287,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     let obj_key = sst_obj_key(self.inner.cfg.shard_id, meta)?;
     let sess = SstReadSession::new(&self.inner.obj, &obj_key);
     let (footer, mut tail_meta) = self
-      .fetch_footer_inner(&obj_key, meta, Some(&sess), Some(key))
+      .fetch_footer_inner(&obj_key, meta, Some(&sess), Some(FilterProbe::Exact(key)))
       .await?;
     let filter_raw = match tail_meta.filter.take() {
       Some(slice) => slice,

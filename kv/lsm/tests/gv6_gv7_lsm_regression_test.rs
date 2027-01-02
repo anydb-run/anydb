@@ -3,7 +3,7 @@
 use core::{cell::RefCell, error::Error, future::Future};
 use std::rc::Rc;
 
-use anydb_kv_format::{CodecKind, FormatErr, WalOp, encode_wal_frame_ref};
+use anydb_kv_format::{CodecKind, FilterKeyDomain, FormatErr, WalOp, encode_wal_frame_ref};
 use anydb_kv_lsm::{
   CacheHint, DurabilityMode, LsmCfg, LsmEngine, LsmErr, ScanOpts, SharedWalSegCache, wal_key_str,
 };
@@ -90,6 +90,8 @@ impl ObjStore for SpyObj {
 #[derive(Clone)]
 struct SpyCache {
   inner: Rc<MockHybridCache>,
+  get_kinds: Rc<RefCell<Vec<BlockKind>>>,
+  get_or_load_kinds: Rc<RefCell<Vec<BlockKind>>>,
   put_slice_kinds: Rc<RefCell<Vec<BlockKind>>>,
 }
 
@@ -97,8 +99,16 @@ impl SpyCache {
   fn new() -> Self {
     Self {
       inner: Rc::new(MockHybridCache::new(MockCacheCfg::default())),
+      get_kinds: Rc::new(RefCell::new(Vec::new())),
+      get_or_load_kinds: Rc::new(RefCell::new(Vec::new())),
       put_slice_kinds: Rc::new(RefCell::new(Vec::new())),
     }
+  }
+
+  fn clear_spies(&self) {
+    self.get_kinds.borrow_mut().clear();
+    self.get_or_load_kinds.borrow_mut().clear();
+    self.put_slice_kinds.borrow_mut().clear();
   }
 }
 
@@ -106,6 +116,7 @@ impl BlockCache for SpyCache {
   type Block = <MockHybridCache as BlockCache>::Block;
 
   async fn get(&self, key: BlockKey) -> CacheResult<Option<Self::Block>> {
+    self.get_kinds.borrow_mut().push(key.kind);
     self.inner.get(key).await
   }
 
@@ -115,6 +126,7 @@ impl BlockCache for SpyCache {
     loader: &L,
     hint: CacheHint,
   ) -> CacheResult<Self::Block> {
+    self.get_or_load_kinds.borrow_mut().push(key.kind);
     self.inner.get_or_load(key, loader, hint).await
   }
 
@@ -433,5 +445,202 @@ async fn gv7_36_compaction_floor_uses_fence_and_rejects_u64_overflow() -> TestRe
     matches!(bad_err, LsmErr::Format(_)),
     "expected FormatErr on corrupt next_sst_id width, got {bad_err:?}"
   );
+  Ok(())
+}
+
+fn encode_mvcc_probe_key(user_key: &[u8], ts: u64) -> Vec<u8> {
+  let mut out = Vec::with_capacity(user_key.len() + 13);
+  out.extend_from_slice(user_key);
+  out.extend_from_slice(&(!ts).to_be_bytes());
+  out.extend_from_slice(&(!0_u32).to_be_bytes());
+  out.push(0x01);
+  out
+}
+
+fn encode_mvcc_probe_end(user_key: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(user_key.len() + 13);
+  out.extend_from_slice(user_key);
+  out.extend_from_slice(&[0xFF; 13]);
+  out
+}
+
+#[hio::test]
+async fn r3_cached_user_key_prefix_probe_hits_short_key_without_second_index_read() -> TestResult {
+  let obj = SpyObj::default();
+  let spy_cache = SpyCache::new();
+  let mut cfg = LsmCfg::new(641, Epoch(1));
+  cfg.durability = DurabilityMode::AsyncBatch;
+  cfg.filter_key_domain = FilterKeyDomain::UserKeyPrefix;
+  let eng =
+    LsmEngine::<_, PlatDriver, _>::open_with_cache(cfg, obj.clone(), spy_cache.clone()).await?;
+
+  // Use short <= 13-byte user keys (e.g. `b"k1"`, 2 bytes) that would collapse to empty if
+  // `may_contain(prefix)` mistakenly stripped 13 MVCC suffix bytes.
+  let ops = vec![
+    WalOp::put(encode_mvcc_probe_key(b"a0", 10), b"va".to_vec()),
+    WalOp::put(encode_mvcc_probe_key(b"k1", 20), b"v-k1".to_vec()),
+    WalOp::put(encode_mvcc_probe_key(b"z9", 10), b"vz".to_vec()),
+  ];
+  let _ = eng.write_batch(ops, None).await?;
+  let _ = eng.flush().await?.ok_or("expected flushed SST")?;
+
+  // First query populates Footer/Filter/Index/Data into SpyCache.
+  let hit_seek = encode_mvcc_probe_key(b"k1", 100);
+  let hit_end = encode_mvcc_probe_end(b"k1");
+  let first = eng.get_latest_by_prefix(b"k1", &hit_seek, &hit_end).await?;
+  assert_eq!(
+    first.as_ref().map(|(_, v)| v.as_slice()),
+    Some(b"v-k1".as_slice())
+  );
+
+  // Second query on cached Filter + Index must hit `b"k1"` cleanly and reuse preloaded Index
+  // without issuing a fallback `fetch_block_with_hint(BlockKind::Index)` (`get_or_load`).
+  obj.range_reads.borrow_mut().clear();
+  spy_cache.clear_spies();
+  let warm_hit = eng.get_latest_by_prefix(b"k1", &hit_seek, &hit_end).await?;
+  assert_eq!(
+    warm_hit.as_ref().map(|(_, v)| v.as_slice()),
+    Some(b"v-k1".as_slice())
+  );
+  assert!(obj.range_reads.borrow().is_empty());
+  assert!(
+    !spy_cache
+      .get_or_load_kinds
+      .borrow()
+      .contains(&BlockKind::Index),
+    "cached Filter+Index hit must not trigger fallback Index get_or_load: {:?}",
+    spy_cache.get_or_load_kinds.borrow()
+  );
+  let idx_gets = spy_cache
+    .get_kinds
+    .borrow()
+    .iter()
+    .filter(|&&k| k == BlockKind::Index)
+    .count();
+  assert_eq!(idx_gets, 1, "expected exactly 1 Index cache lookup on hit");
+
+  // Absent short <= 13-byte user key must short-circuit on cached Filter without touching Index.
+  obj.range_reads.borrow_mut().clear();
+  spy_cache.clear_spies();
+  let miss_seek = encode_mvcc_probe_key(b"m5", 100);
+  let miss_end = encode_mvcc_probe_end(b"m5");
+  let miss = eng
+    .get_latest_by_prefix(b"m5", &miss_seek, &miss_end)
+    .await?;
+  assert_eq!(miss, None);
+  assert!(obj.range_reads.borrow().is_empty());
+  assert!(
+    !spy_cache.get_kinds.borrow().contains(&BlockKind::Index),
+    "cached negative Filter probe must skip Index lookup"
+  );
+  {
+    let miss_loads = spy_cache.get_or_load_kinds.borrow();
+    assert!(
+      !miss_loads.contains(&BlockKind::Index)
+        && !miss_loads.contains(&BlockKind::Filter)
+        && !miss_loads.contains(&BlockKind::Data),
+      "cached negative Filter probe must not load Filter/Index/Data: {:?}",
+      miss_loads.as_slice()
+    );
+  }
+
+  eng.close().await?;
+  Ok(())
+}
+
+#[hio::test]
+async fn gv6_55_truncate_wal_before_rejects_mismatched_first_seq_without_deleting() -> TestResult {
+  let obj = MemObjStore::new();
+  let mut cfg = LsmCfg::new(56, Epoch(1));
+  cfg.durability = DurabilityMode::SyncWal;
+  cfg.memtable_max_byte = 4 * 1024 * 1024;
+  let eng = LsmEngine::<_, PlatDriver, _>::open_with_cache(
+    cfg,
+    obj.clone(),
+    MockHybridCache::new(MockCacheCfg::default()),
+  )
+  .await?;
+
+  for i in 1..=4_u32 {
+    eng
+      .put(format!("k{i}").into_bytes(), vec![b'v'; 16])
+      .await?;
+  }
+  let _ = eng.flush().await?.ok_or("expected flushed SST")?;
+  assert_eq!(eng.manifest_snapshot().wal_flushed_seq, 4);
+
+  // Overwrite boundary segment `wal/4` with a CRC-valid frame whose internal seq (1)
+  // mismatches its object key seq (`4`), so naive last_seq (1 < 5) would falsely delete it.
+  let seg1_key = ObjKey::parse(&wal_key_str(56, 1))?;
+  let seg4_key = ObjKey::parse(&wal_key_str(56, 4))?;
+  let bad_payload = encode_wal_frame_ref(1, &[WalOp::put(b"k4".to_vec(), b"bad".to_vec())])?;
+  let seg4_meta = obj.head(&seg4_key).await?;
+  let _ = obj
+    .put(
+      &seg4_key,
+      &bad_payload,
+      PutCond::if_version(seg4_meta.version).with_fence("shard:56", Epoch(1)),
+    )
+    .await?;
+
+  let err = eng
+    .truncate_wal_before(5)
+    .await
+    .err()
+    .ok_or("mismatched first_seq at boundary segment must fail closed")?;
+  assert!(
+    matches!(
+      err,
+      LsmErr::WalSequence {
+        expected: 4,
+        actual: 1
+      }
+    ),
+    "expected WalSequence(4, 1), got {err:?}"
+  );
+  assert!(
+    obj.get(&seg4_key).await.is_ok(),
+    "mismatched wal/4 must not be deleted"
+  );
+  assert!(
+    obj.get(&seg1_key).await.is_ok(),
+    "prior segment must remain intact on error"
+  );
+
+  // Also reject non-contiguous internal frame sequences (4 followed by 6, gap at 5) on `wal/4`.
+  let mut gapped = encode_wal_frame_ref(4, &[WalOp::put(b"k4".to_vec(), b"ok".to_vec())])?;
+  gapped.extend_from_slice(&encode_wal_frame_ref(
+    6,
+    &[WalOp::put(b"k6".to_vec(), b"gap".to_vec())],
+  )?);
+  let seg4_ver = obj.head(&seg4_key).await?.version;
+  let _ = obj
+    .put(
+      &seg4_key,
+      &gapped,
+      PutCond::if_version(seg4_ver).with_fence("shard:56", Epoch(1)),
+    )
+    .await?;
+  let gap_err = eng
+    .truncate_wal_before(5)
+    .await
+    .err()
+    .ok_or("non-contiguous WAL segment must fail closed")?;
+  assert!(
+    matches!(
+      gap_err,
+      LsmErr::WalSequence {
+        expected: 5,
+        actual: 6
+      }
+    ),
+    "expected WalSequence(5, 6), got {gap_err:?}"
+  );
+  assert!(
+    obj.get(&seg4_key).await.is_ok(),
+    "gapped wal/4 must not be deleted"
+  );
+
+  eng.close().await?;
   Ok(())
 }

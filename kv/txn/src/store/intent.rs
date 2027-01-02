@@ -97,18 +97,6 @@ impl KeyGateMgr {
     self.inner.acquire_key_gate(shard_id, key).await
   }
 
-  /// Acquires exclusive serialization gates from borrowed slices in sorted key order.
-  pub async fn acquire_key_gate_slices(
-    &self,
-    shard_id: u64,
-    sorted_key_li: &[&[u8]],
-  ) -> Vec<GatePermit> {
-    self
-      .inner
-      .acquire_key_gate_slices(shard_id, sorted_key_li)
-      .await
-  }
-
   /// Acquires exclusive serialization gates in sorted key order.
   pub async fn acquire_key_gate_li(
     &self,

@@ -49,7 +49,7 @@ pub struct PlanJobOpts {
 }
 
 #[inline]
-fn checked_next_sst_id(id: u64) -> CompactResult<u64> {
+pub(crate) fn checked_next_sst_id(id: u64) -> CompactResult<u64> {
   id.checked_add(1)
     .ok_or_else(|| CompactErr::Internal("next_sst_id u64 overflow".into()))
 }

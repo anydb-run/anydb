@@ -1,11 +1,14 @@
 //! Coalesced SST tail-window footer, filter, and index loading without duplicate cache lookups.
 
-use core::cell::{Cell, RefCell};
+use core::{
+  cell::{Cell, RefCell},
+  cmp::Ordering,
+};
 use std::rc::Rc;
 
 use anydb_kv_format::{
-  FOOTER_LEN, SST_TAIL_PREFETCH_BYTES, SstFilterRef, SstFooter, SstIndexRef, SstMeta,
-  slice_in_window,
+  FOOTER_LEN, FilterKeyDomain, SST_TAIL_PREFETCH_BYTES, SstFilterRef, SstFooter, SstIndexRef,
+  SstMeta, slice_in_window,
 };
 use anydb_obj_common::RetryingObj;
 use anydb_spi_cache::{
@@ -18,9 +21,64 @@ use anydb_spi_type::ShardId;
 use crate::{
   engine::LsmEngine,
   error::{LsmErr, LsmResult},
-  keys::{SstReadSession, map_obj_err},
+  keys::{SstReadSession, compare_domain_keys, domain_max, domain_min, map_obj_err},
   read::{BlockSlice, decode_filter_slice, fallback_origin_load, try_get_cached_block},
 };
+
+/// Filter probe specification matching either an exact domain key or a scan/prefix query.
+#[derive(Clone, Copy)]
+pub(crate) enum FilterProbe<'a> {
+  Exact(&'a [u8]),
+  Scan {
+    domain: FilterKeyDomain,
+    start: &'a [u8],
+    end: &'a [u8],
+    min_key: &'a [u8],
+    max_key: &'a [u8],
+    prefix_hint: Option<&'a [u8]>,
+    point_prefix: Option<(&'a [u8], u64)>,
+  },
+}
+
+impl FilterProbe<'_> {
+  #[inline]
+  pub(crate) fn matches(self, filter: &SstFilterRef<'_>) -> bool {
+    match self {
+      Self::Exact(key) => filter.may_contain(key),
+      Self::Scan {
+        domain,
+        start,
+        end,
+        min_key,
+        max_key,
+        prefix_hint,
+        point_prefix,
+      } => {
+        if filter.key_domain() != domain {
+          return true;
+        }
+        if let Some((pfx, pfx_hash)) = point_prefix
+          && filter.key_domain() == FilterKeyDomain::UserKeyPrefix
+          && !filter.may_contain_prefix_hash(pfx, end, pfx_hash)
+        {
+          return false;
+        }
+        if let Some(prefix) = prefix_hint
+          && !filter.may_contain_prefix(prefix)
+        {
+          return false;
+        }
+        let lo = domain_max(domain, start, min_key);
+        let hi = if end.is_empty() {
+          max_key
+        } else {
+          domain_min(domain, max_key, end)
+        };
+        compare_domain_keys(domain, lo, hi) == Ordering::Greater || filter.may_have_range(lo, hi)
+      }
+    }
+  }
+}
 
 /// Tail-window filter and index slices captured or reused while resolving an SST footer.
 pub(crate) struct TailMeta<B> {
@@ -266,7 +324,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     obj_key: &ObjKey,
     meta: &SstMeta,
     session: Option<&SstReadSession<'_, RetryingObj<O>>>,
-    filter_probe_key: Option<&[u8]>,
+    filter_probe: Option<FilterProbe<'_>>,
   ) -> LsmResult<(SstFooter, TailMeta<C::Block>)> {
     if meta.size_byte < FOOTER_LEN as u64 {
       return Err(LsmErr::Obj(Box::from("sst object smaller than footer")));
@@ -318,13 +376,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
       loader.captured.into_inner()
     } else {
       self
-        .coalesce_evicted_tail_meta(
-          obj_key,
-          meta,
-          (footer_off, &footer),
-          session,
-          filter_probe_key,
-        )
+        .coalesce_evicted_tail_meta(obj_key, meta, (footer_off, &footer), session, filter_probe)
         .await?
     };
     Ok((footer, tail_meta))
@@ -336,7 +388,7 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     meta: &SstMeta,
     footer: (u64, &SstFooter),
     session: Option<&SstReadSession<'_, RetryingObj<O>>>,
-    filter_probe_key: Option<&[u8]>,
+    filter_probe: Option<FilterProbe<'_>>,
   ) -> LsmResult<TailMeta<C::Block>> {
     let shard = ShardId::new(self.inner.cfg.shard_id);
     let (footer_off, footer) = footer;
@@ -373,8 +425,8 @@ impl<O: ObjStore, D, C: BlockCache> LsmEngine<O, D, C> {
     };
     if let Some(filter_block) = try_get_cached_block(&self.inner.cache, filter_key).await? {
       let filter_slice = BlockSlice::Cached(filter_block);
-      if let Some(probe_key) = filter_probe_key
-        && !decode_filter_slice(&filter_slice)?.may_contain(probe_key)
+      if let Some(probe) = filter_probe
+        && !probe.matches(&decode_filter_slice(&filter_slice)?)
       {
         return Ok(TailMeta {
           filter: Some(filter_slice),

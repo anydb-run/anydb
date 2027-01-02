@@ -12,7 +12,10 @@ use hio_ctrl::{ExpBackoff, retry_cas_with};
 
 use crate::{
   codec::{CompactionsRecord, HeadRead, decode_head, encode_record},
-  store_subtask::{max_sst_id_in_state, prune_terminal_records, validate_manifest_publish_fence},
+  store_subtask::{
+    checked_next_sst_id, max_sst_id_in_state, prune_terminal_records,
+    validate_manifest_publish_fence,
+  },
   subtask::JobExtMeta,
 };
 
@@ -192,11 +195,9 @@ impl<B: ObjStore> CompactionsStore<B> {
     next_state
       .manifest_fence
       .validate_epoch(current.state.epoch)?;
+    let state_next = checked_next_sst_id(max_sst_id_in_state(&next_state))?;
     let rec = CompactionsRecord {
-      next_sst_id: current
-        .next_sst_id
-        .max(max_sst_id_in_state(&next_state).saturating_add(1))
-        .max(1),
+      next_sst_id: current.next_sst_id.max(state_next).max(1),
       state: next_state,
       protected_sst_li: current.protected_sst_li,
       next_group_id: current.next_group_id,
@@ -219,10 +220,8 @@ impl<B: ObjStore> CompactionsStore<B> {
   ) -> CompactResult<CompactionsRecord> {
     let next_ver = expected_ver.saturating_add(1);
     rec.state.version = next_ver;
-    rec.next_sst_id = rec
-      .next_sst_id
-      .max(max_sst_id_in_state(&rec.state).saturating_add(1))
-      .max(1);
+    let state_next = checked_next_sst_id(max_sst_id_in_state(&rec.state))?;
+    rec.next_sst_id = rec.next_sst_id.max(state_next).max(1);
     let evicted_audit = prune_terminal_records(&mut rec);
     let payload = encode_record(&rec)?;
     let key = self.head_key()?;

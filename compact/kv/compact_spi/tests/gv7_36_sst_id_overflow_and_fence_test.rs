@@ -166,39 +166,59 @@ fn gv7_36_alloc_job_output_sst_id_rejects_u64_max_in_state_and_counter() -> Test
       manifest_ver: 1,
       min_l0_ulid_ms: 10,
     };
-    let job = store
-      .plan_jobs(ShardId::new(36), vec![SstId(u64::MAX)], 6, fence, 100)
-      .await?;
-    let claimed = store
-      .claim_job("w-overflow", 110)
-      .await?
-      .ok_or("expected claimed job")?;
 
-    // Input SST `u64::MAX` causes `max_sst_id_in_state(&initial_state) + 1` to overflow.
-    let state_overflow_err = store
-      .alloc_job_output_sst_id(job.id, "w-overflow", claimed.epoch, 1)
+    // 1. commit_record_cas (via plan_jobs) and commit_state must reject state containing `SstId(u64::MAX)`.
+    let plan_overflow_err = store
+      .plan_jobs(ShardId::new(36), vec![SstId(u64::MAX)], 6, fence, 100)
       .await
       .err()
-      .ok_or("input SST u64::MAX must fail alloc_job_output_sst_id")?;
-    assert!(matches!(state_overflow_err, CompactErr::Internal(_)));
+      .ok_or("plan_jobs with input SST u64::MAX must fail overflow guard")?;
+    assert!(matches!(plan_overflow_err, CompactErr::Internal(_)));
 
-    // Normal job with counter at `u64::MAX` also fails without appending `u64::MAX` to output_sst_li.
+    let mut bad_job = store
+      .plan_jobs(ShardId::new(36), vec![SstId(1)], 6, fence, 100)
+      .await?;
+    let mut overflow_state = store.load_state().await?;
+    bad_job.input_sst_li = vec![SstId(u64::MAX)];
+    overflow_state.job_li[0] = bad_job;
+    let commit_overflow_err = store
+      .commit_state(overflow_state.version, overflow_state)
+      .await
+      .err()
+      .ok_or("commit_state with u64::MAX SST must fail overflow guard")?;
+    assert!(matches!(commit_overflow_err, CompactErr::Internal(_)));
+
+    // 2. After reserving `u64::MAX - 1` (advancing counter to `u64::MAX`), the next job allocation
+    //    fails closed without appending `u64::MAX` to `output_sst_li`.
     let store2 = CompactionsStore::new(obj, "36-job-2").with_manifest_fence(1, 10);
     let job2 = store2
-      .plan_jobs(ShardId::new(36), vec![SstId(1)], 6, fence, 100)
+      .plan_jobs(ShardId::new(36), vec![SstId(u64::MAX - 2)], 6, fence, 100)
       .await?;
     let claimed2 = store2
       .claim_job("w-overflow-2", 110)
       .await?
       .ok_or("expected claimed job2")?;
-    let err2 = store2
+    let last_valid = store2
+      .alloc_job_output_sst_id(job2.id, "w-overflow-2", claimed2.epoch, 1)
+      .await?;
+    assert_eq!(last_valid, u64::MAX - 1);
+
+    let err_exhausted = store2
+      .alloc_job_output_sst_id(job2.id, "w-overflow-2", claimed2.epoch, 1)
+      .await
+      .err()
+      .ok_or("exhausted u64::MAX counter must fail alloc_job_output_sst_id")?;
+    assert!(matches!(err_exhausted, CompactErr::Internal(_)));
+
+    let err_floor = store2
       .alloc_job_output_sst_id(job2.id, "w-overflow-2", claimed2.epoch, u64::MAX)
       .await
       .err()
       .ok_or("min_floor_id u64::MAX must fail alloc_job_output_sst_id")?;
-    assert!(matches!(err2, CompactErr::Internal(_)));
+    assert!(matches!(err_floor, CompactErr::Internal(_)));
+
     let st2 = store2.load_state().await?;
-    assert!(st2.job_li[0].output_sst_li.is_empty());
+    assert_eq!(st2.job_li[0].output_sst_li, vec![SstId(u64::MAX - 1)]);
     Ok(())
   })
 }
