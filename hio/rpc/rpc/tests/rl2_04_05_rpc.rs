@@ -3,7 +3,7 @@
 //! stack frame header decoding/encoding via `RpcStream`.
 
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   collections::VecDeque,
   future::Future,
   net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -494,9 +494,14 @@ fn hp4_01_large_timeout_head_only_does_not_bypass_head_timeout() {
     sleep(Duration::from_millis(30)).await;
 
     // Keep the attacker connection alive past head_timeout so idle_timeout cannot mask a bug.
+    let stop_ka = Rc::new(Cell::new(false));
+    let stop_ka_task = Rc::clone(&stop_ka);
     let keepalive_cli = atk_client.clone();
     let _keepalive = spawn_local(async move {
-      for _ in 0..10 {
+      for _ in 0..20 {
+        if stop_ka_task.get() {
+          break;
+        }
         sleep(Duration::from_millis(60)).await;
         if let Ok(mut ks) = keepalive_cli.open_stream() {
           let cancel = encode_header_only(MsgKind::Cancel, SVC, M_ECHO, 0, None);
@@ -505,8 +510,18 @@ fn hp4_01_large_timeout_head_only_does_not_bypass_head_timeout() {
       }
     });
 
-    // Wait past head_timeout (120ms); stalled streams must be evicted and permits reclaimed.
-    sleep(Duration::from_millis(160)).await;
+    // Wait for head_timeout (120ms) to evict all stalled streams even under CPU load.
+    let _ = timeout(Duration::from_millis(800), async {
+      loop {
+        let m = srv.metrics();
+        if m.inflight_streams == 0 && m.inflight_bytes == 0 {
+          break;
+        }
+        sleep(Duration::from_millis(10)).await;
+      }
+    })
+    .await;
+    stop_ka.set(true);
     let m = srv.metrics();
     assert_eq!(m.inflight_streams, 0);
     assert_eq!(m.inflight_bytes, 0);

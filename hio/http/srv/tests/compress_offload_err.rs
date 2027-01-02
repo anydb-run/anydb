@@ -7,9 +7,8 @@ use core::{
   num::NonZeroUsize,
   pin::pin,
   task::{Context, Poll, Waker},
-  time::Duration,
 };
-use std::thread::sleep;
+use std::sync::mpsc;
 
 use hio_buf::LocalBuf;
 use hio_compress::{BuiltinCodec, Encoding, OneShotEncoder};
@@ -38,6 +37,8 @@ fn offload_error_keeps_original_body_without_truncation() {
   let mut header_li = HeaderLi::new();
   let mut cx = Context::from_waker(Waker::noop());
 
+  let (start_tx, start_rx) = mpsc::channel::<()>();
+  let (gate_tx, gate_rx) = mpsc::channel::<()>();
   let mut enc_fut = pin!(encode_buf_async_for_test(raw.clone(), encoding, cfg));
   let out = {
     let mut body_fut = pin!(compress_body_async_for_test(
@@ -48,11 +49,19 @@ fn offload_error_keeps_original_body_without_truncation() {
     ));
     {
       let _guard = ctx.enter();
-      let _busy = ctx.spawn_blocking(|| sleep(Duration::from_millis(80)));
+      let _busy = ctx.spawn_blocking(move || {
+        let _ = start_tx.send(());
+        let _ = gate_rx.recv();
+      });
+      start_rx.recv().expect("blocking worker entered gate");
       assert!(body_fut.as_mut().poll(&mut cx).is_pending());
       assert!(enc_fut.as_mut().poll(&mut cx).is_pending());
+      // Queued after the tested jobs: `drop(ctx)` drains & drops this closure
+      // (closing `gate_tx`) only after cancelling queued handles with `Closed`.
+      let _sentinel = ctx.spawn_blocking(move || {
+        let _tx = gate_tx;
+      });
     }
-    // Dropping the context shuts down its blocking pool and fails queued jobs.
     drop(ctx);
 
     let Poll::Ready(out) = body_fut.as_mut().poll(&mut cx) else {
@@ -134,6 +143,8 @@ fn request_decompress_offload_error_maps_to_service_unavailable_503() {
   // must also return 503 Service Unavailable, never 400 Bad Request.
   let ctx = CoreContext::new();
   assert!(ctx.set_blocking_cfg(BlockingCfg::new().with_max_thread(NonZeroUsize::MIN)));
+  let (start_tx, start_rx) = mpsc::channel::<()>();
+  let (gate_tx, gate_rx) = mpsc::channel::<()>();
   let mut fut_large = pin!(decompress_layer_for_test(
     LocalBuf::from_vec(large_coded),
     Encoding::Zstd,
@@ -148,9 +159,16 @@ fn request_decompress_offload_error_maps_to_service_unavailable_503() {
   ));
   {
     let _guard = ctx.enter();
-    let _busy = ctx.spawn_blocking(|| sleep(Duration::from_millis(80)));
+    let _busy = ctx.spawn_blocking(move || {
+      let _ = start_tx.send(());
+      let _ = gate_rx.recv();
+    });
+    start_rx.recv().expect("blocking worker entered gate");
     assert!(fut_large.as_mut().poll(&mut cx).is_pending());
     assert!(fut_probe.as_mut().poll(&mut cx).is_pending());
+    let _sentinel = ctx.spawn_blocking(move || {
+      let _tx = gate_tx;
+    });
   }
   drop(ctx);
 
