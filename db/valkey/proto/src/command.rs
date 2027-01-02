@@ -137,7 +137,7 @@ impl<'a> CmdArgLi<'a> {
     self.overflow.push(arg);
   }
 
-  /// Slices a RESP array of bulk or simple strings into command arguments.
+  /// Slices a RESP array of bulk strings into command arguments.
   pub fn from_frame(frame: &RespFrame<'a>) -> Result<Self> {
     let RespFrame::Array(Some(item_li)) = frame else {
       return Err(Error::Command);
@@ -145,7 +145,7 @@ impl<'a> CmdArgLi<'a> {
     let mut out = Self::with_capacity(item_li.len());
     for item in item_li {
       match item {
-        RespFrame::Bulk(Some(raw)) | RespFrame::Simple(raw) => {
+        RespFrame::Bulk(Some(raw)) => {
           out.push(CmdArg::Borrowed(raw));
         }
         _ => return Err(Error::Command),

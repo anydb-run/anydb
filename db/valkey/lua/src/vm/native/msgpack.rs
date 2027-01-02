@@ -237,7 +237,7 @@ fn encode_table_inner<H: LuaHost>(
   };
   for (key, value) in &entry_li {
     match key {
-      Key::Str(raw) => encode_str(raw, out),
+      Key::Str(raw) => encode_str(raw, out)?,
       Key::Number(bits) => encode_number(f64::from_bits(*bits), out),
       Key::Bool(raw) => out.push(if *raw { 0xc3 } else { 0xc2 }),
       _ => return Err(Error::Runtime("cannot pack a non-scalar key")),

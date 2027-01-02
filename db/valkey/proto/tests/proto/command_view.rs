@@ -200,4 +200,6 @@ fn non_array_request_is_rejected() {
   assert!(matches!(CmdArgLi::from_frame(&frame), Err(Error::Command)));
   let frame = RespFrame::Array(Some(vec![RespFrame::Integer(1)]));
   assert!(matches!(CmdArgLi::from_frame(&frame), Err(Error::Command)));
+  let frame = RespFrame::Array(Some(vec![RespFrame::Simple(b"PING")]));
+  assert!(matches!(CmdArgLi::from_frame(&frame), Err(Error::Command)));
 }

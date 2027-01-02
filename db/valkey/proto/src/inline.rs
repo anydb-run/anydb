@@ -124,7 +124,6 @@ fn parse_token(line: &[u8], start: usize) -> Result<(CmdArg<'_>, usize)> {
         }
       } else if byte == b'"' {
         materialize(&mut owned, line, start, lit_end);
-        in_double = false;
         idx += 1;
         if idx < line.len() && !is_blank(line[idx]) {
           return Err(Error::Inline);
@@ -140,7 +139,6 @@ fn parse_token(line: &[u8], start: usize) -> Result<(CmdArg<'_>, usize)> {
         idx += 2;
       } else if byte == b'\'' {
         materialize(&mut owned, line, start, lit_end);
-        in_single = false;
         idx += 1;
         if idx < line.len() && !is_blank(line[idx]) {
           return Err(Error::Inline);

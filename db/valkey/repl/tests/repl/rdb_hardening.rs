@@ -1,13 +1,14 @@
 //! Regression tests for `FD2_45`, `GV7_45`, `GV7_03`, `GV7_16`, `GV7_17`, `GV7_18`, `GV7_19`, and `GV7_44`.
 
 use anydb_valkey_repl::{
-  DUMP_VERSION, DumpError, Error, HashField, PathHashPath, RDB_OPCODE_AUX, RDB_OPCODE_EXPIRETIME,
-  RDB_OPCODE_EXPIRETIME_MS, RDB_OPCODE_IDLE, RDB_OPCODE_MODULE_AUX, RDB_OPCODE_RESIZEDB,
-  RDB_OPCODE_SELECTDB, RDB_OPCODE_SLOT_INFO, RDB_TYPE_HASH_2, RDB_TYPE_PATH_HASH, RDB_TYPE_SET,
-  RDB_TYPE_SET_INTSET, RDB_TYPE_SET_LISTPACK, RDB_TYPE_STREAM_LISTPACKS_3, RDB_TYPE_STRING,
-  RDB_TYPE_ZSET_2, RdbVersion, SnapshotEntry, SnapshotValue, StreamConsumer, StreamGroup, StreamId,
-  StreamListpack, StreamPending, StreamRecord, ZSetItem, crc64, decode_dump_value, decode_snapshot,
-  decode_stream_listpack, encode_dump_value, encode_snapshot, verify_dump_trailer, write_rdb_len,
+  Crc64, DUMP_VERSION, DumpError, Error, HashField, PathHashPath, RDB_OPCODE_AUX,
+  RDB_OPCODE_EXPIRETIME, RDB_OPCODE_EXPIRETIME_MS, RDB_OPCODE_IDLE, RDB_OPCODE_MODULE_AUX,
+  RDB_OPCODE_RESIZEDB, RDB_OPCODE_SELECTDB, RDB_OPCODE_SLOT_INFO, RDB_TYPE_HASH_2,
+  RDB_TYPE_PATH_HASH, RDB_TYPE_SET, RDB_TYPE_SET_INTSET, RDB_TYPE_SET_LISTPACK,
+  RDB_TYPE_STREAM_LISTPACKS_3, RDB_TYPE_STRING, RDB_TYPE_ZSET_2, RdbVersion, SnapshotEntry,
+  SnapshotValue, StreamConsumer, StreamGroup, StreamId, StreamListpack, StreamPending,
+  StreamRecord, ZSetItem, crc64, decode_dump_value, decode_snapshot, decode_stream_listpack,
+  encode_dump_value, encode_snapshot, verify_dump_trailer, write_rdb_len,
 };
 
 fn rdb_string(raw: &[u8]) -> Vec<u8> {
@@ -57,7 +58,7 @@ fn slice_by_8_crc64_matches_standard_vector_across_alignments() {
     buf.push(i.wrapping_mul(37).wrapping_add(11));
   }
   let full = crc64(&buf);
-  let mut state = anydb_valkey_repl::Crc64::new();
+  let mut state = Crc64::new();
   for chunk in buf.chunks(7) {
     state.update(chunk);
   }

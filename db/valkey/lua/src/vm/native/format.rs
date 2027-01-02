@@ -196,9 +196,7 @@ pub(super) fn format(fmt: &[u8], arg_li: &[Value]) -> Result<Vec<u8>> {
       }
       b'q' => {
         arg_idx += 1;
-        let before = out.len();
         quote(&mut out, &value)?;
-        check_out_add(&out[..before], out.len() - before)?;
       }
       _ => return Err(Error::Runtime("invalid format option")),
     }
@@ -338,6 +336,24 @@ fn quote(out: &mut Vec<u8>, value: &Value) -> Result<()> {
   let raw = value
     .to_bytes()
     .ok_or(Error::Runtime("string.format %q expects a string"))?;
+  let mut expanded = 2_usize;
+  for (idx, byte) in raw.iter().enumerate() {
+    let width = match byte {
+      b'"' | b'\\' | b'\n' | b'\r' => 2,
+      0 => {
+        if raw.get(idx + 1).is_some_and(u8::is_ascii_digit) {
+          4
+        } else {
+          2
+        }
+      }
+      other if *other < 32 || *other == 127 => 4,
+      _ => 1,
+    };
+    expanded = expanded.saturating_add(width);
+  }
+  check_out_add(out, expanded)?;
+  out.reserve(expanded);
   out.push(b'"');
   for (idx, byte) in raw.iter().enumerate() {
     match byte {
@@ -354,7 +370,12 @@ fn quote(out: &mut Vec<u8>, value: &Value) -> Result<()> {
         }
       }
       other if *other < 32 || *other == 127 => {
-        out.extend_from_slice(format!("\\{other:03}").as_bytes());
+        out.extend_from_slice(&[
+          b'\\',
+          b'0' + (*other / 100),
+          b'0' + ((*other / 10) % 10),
+          b'0' + (*other % 10),
+        ]);
       }
       other => out.push(*other),
     }

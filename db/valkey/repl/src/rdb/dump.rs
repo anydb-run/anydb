@@ -12,8 +12,9 @@ use crate::{
   rdb::{
     body::{read_body, read_module_string},
     crc64::Crc64,
-    decode::{DecodeBudget, Decoded, RdbLimit},
+    decode::{Decoded, RdbLimit},
     model::SnapshotValue,
+    str_codec::DecodeBudget,
     write::{RdbVersion, RdbWriter},
   },
 };

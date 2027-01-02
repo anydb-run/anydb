@@ -8,8 +8,6 @@
 //! truncated or oversized frame fails with [`Error::Corrupt`] instead of growing
 //! memory.
 
-use core::result::Result as CoreResult;
-
 use anydb_valkey_proto::{Error as ProtoError, RespDecoder};
 use zerocopy::{FromBytes, byteorder::little_endian::I32 as LeI32Wire};
 

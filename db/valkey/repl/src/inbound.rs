@@ -18,7 +18,7 @@ use crate::{
   error::{Error, Result},
   inbound_parse::{find_marker, parse_decimal, parse_full_resync, skip_heartbeat, take_line},
   rdb::{RdbDecoder, RdbEntry, SnapshotEntry},
-  source::{REPL_ID_LEN, ReplPos},
+  source::{REPL_ID_LEN, ReplPos, is_repl_id},
 };
 
 /// Largest status line or payload header accepted before its terminator.

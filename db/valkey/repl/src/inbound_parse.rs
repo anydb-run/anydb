@@ -21,7 +21,7 @@ pub(crate) fn command_arg_li(frame: &RespFrame<'_>) -> Result<Vec<Vec<u8>>> {
   let mut arg_li = Vec::with_capacity(item_li.len());
   for item in item_li {
     match item {
-      RespFrame::Bulk(Some(raw)) | RespFrame::Simple(raw) => arg_li.push(raw.to_vec()),
+      RespFrame::Bulk(Some(raw)) => arg_li.push(raw.to_vec()),
       _ => return Err(Error::Corrupt),
     }
   }
